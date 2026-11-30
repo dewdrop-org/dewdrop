@@ -214,17 +214,39 @@ Call these functions in Dew as `notify(value)` and `bump(value)`. The two
 quoted strings become the exact Wasm module and field names after decoding
 escapes. Both strings must be nonempty UTF-8 and contain no NUL. On native
 targets the field is the exact undefined linker symbol and the block name
-identifies its provider in source. A foreign `Unit` result uses a void ABI,
+identifies its provider at link time. A foreign `Unit` result uses a void ABI,
 including a zero-result type in Wasm. Use scalar types matching the provider
 signature.
 
-The linker supplies the provider. Use `--link-module NAMESPACE FILE` with
-`scripts/link_wasm.py` for a core Wasm library. Use `--allow-import NAMESPACE`
-to leave an import for the embedding host. Use `--link-object FILE` with
-`scripts/link_native.py` for a target-native object or static archive. Pass the
-artifact from the installed package when the provider comes from a package.
-Source packages that declare or wrap these bindings can be used through
-ordinary Dew selective imports.
+The command linkers look up the exact namespace in the version 1
+`dew.lock`. They use the nearest lockfile above the working directory, stopping
+at a project manifest, or accept an explicit `--lockfile PATH`. Each record's
+`path` is relative to the lockfile and points to the materialized package
+directory or its `dew.json`. The package manifest supplies its name and
+version. The provider comes from the package's target artifact:
+
+| Target | Provider path within the package |
+| --- | --- |
+| Wasm32 | `lib/wasm32.wasm` |
+| Native | `lib/<platform>.a` or `lib/<platform>.o`, in that order |
+
+For example, `extern "@example/math" { ... }` uses the lock entry named
+`@example/math`, with a native provider such as `lib/linux-x86_64.a`. The
+native linker uses `llvm-nm` to verify that the selected provider defines the
+requested symbols. Native symbols share a linker namespace, so a requested
+symbol must have a single provider. The `rt` namespace supplies the built-in
+`ds_*` runtime bindings.
+
+An unmatched namespace becomes a host import on Wasm and gives an unresolved
+namespace error on native. On Wasm, `--link-module NAMESPACE FILE` can supply
+a module for an unmatched namespace explicitly. On native, `--link-object
+FILE` supplies extra objects or archives for unqualified symbols. A locked
+provider must contain the required artifact and symbols. The lockfile
+describes local checkouts and the linker reads the name, version, and path
+fields.
+
+Use ordinary Dew selective imports to share source declarations that wrap
+these bindings.
 
 The single-declaration form `extern fn name(...) -> Type = module.field;`
 also accepts identifier or quoted binding names. Without an explicit binding,

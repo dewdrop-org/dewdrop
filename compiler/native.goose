@@ -796,6 +796,14 @@ fn native_object() {
     let names_name = string_entry(native_sections, ".shstrtab");
     let stack_name = string_entry(native_sections, ".note.GNU-stack");
     let attributes_name = if native_arch == NativeRV64 { string_entry(native_sections, ".riscv.attributes") } else { 0 };
+    var imports: u8[>..] = [];
+    for routine, id in functions {
+        if retained_routines[id] && native_symbols[id].referenced && routine.kind < Private && routine.import_module.len != 0 {
+            string_entry(imports, routine.import_module);
+            string_entry(imports, routine.import_field);
+        }
+    }
+    let imports_name = if imports.len != 0 { string_entry(native_sections, ".dew.extern") } else { 0 };
 
     // ELF64 little-endian relocatable object.
     artifact.append([127, 69, 76, 70, 2, 1, 1]);
@@ -812,7 +820,8 @@ fn native_object() {
     little(artifact, 0, 2);
     little(artifact, 0, 2);
     little(artifact, 64, 2);
-    little(artifact, if native_arch == NativeRV64 { 8 } else { 7 }, 2);
+    let base_sections = if native_arch == NativeRV64 { 8 } else { 7 };
+    little(artifact, base_sections + (if imports.len != 0 { 1 } else { 0 }), 2);
     little(artifact, 5, 2);
 
     let text_at = artifact.len;
@@ -829,6 +838,8 @@ fn native_object() {
     let attributes_at = artifact.len;
     if native_arch == NativeRV64 { riscv_attributes(); }
     let attributes_size = artifact.len - attributes_at;
+    let imports_at = artifact.len;
+    artifact.append(imports);
     zero_align(artifact, 8);
     patch32(artifact, shoff, artifact.len);
 
@@ -842,4 +853,5 @@ fn native_object() {
     if native_arch == NativeRV64 {
         elf_section(attributes_name, 0x70000003, 0, attributes_at, attributes_size, 0, 0, 1, 0);
     }
+    if imports.len != 0 { elf_section(imports_name, 1, 0, imports_at, imports.len, 0, 0, 1, 0); }
 }

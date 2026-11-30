@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from package_link import package_artifact, package_lock
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BINDINGS = ROOT / "runtime" / "wasm"
@@ -22,15 +24,15 @@ COMPILER_HOST = {
 }
 
 
-def uleb(data, pos):
+def uleb(data, pos, bits=32):
     value = 0
-    for shift in range(0, 35, 7):
+    for shift in range(0, bits, 7):
         if pos >= len(data):
             break
         byte = data[pos]
         pos += 1
         value |= (byte & 127) << shift
-        if byte < 128 and value <= 0xffffffff:
+        if byte < 128 and value < 1 << bits:
             return value, pos
     raise ValueError("malformed Wasm index")
 
@@ -65,19 +67,81 @@ def read_name(data, pos):
     return data[start:end].decode(), end
 
 
-def check_command(data, binding, sockets=False, host_imports=()):
-    namespace = "wasi_snapshot_preview1" if binding == "wasi" else "facet"
-    allowed = {namespace, *host_imports}
+def value_type_end(payload, pos):
+    if pos >= len(payload):
+        raise ValueError("truncated Wasm value type")
+    return uleb(payload, pos + 1, 33)[1] if payload[pos] in (0x63, 0x64) else pos + 1
+
+
+def import_limits_end(payload, pos):
+    flags, pos = uleb(payload, pos)
+    bits = 64 if flags & 4 else 32
+    _, pos = uleb(payload, pos, bits)
+    if flags & 1:
+        _, pos = uleb(payload, pos, bits)
+    if flags & 8:
+        _, pos = uleb(payload, pos)
+    return pos
+
+
+def imports(data):
     for section, payload in sections(data):
-        if section == 2:
-            count, pos = uleb(payload, 0)
-            for _ in range(count):
-                module, pos = read_name(payload, pos)
-                name, pos = read_name(payload, pos)
-                wasi_socket = sockets and module.startswith(("wasi:sockets/", "wasi:io/"))
-                if (not wasi_socket and module not in allowed) or pos >= len(payload) or payload[pos] != 0:
-                    raise ValueError(f"unresolved command import {module}.{name}")
+        if section != 2:
+            continue
+        count, pos = uleb(payload, 0)
+        for _ in range(count):
+            module, pos = read_name(payload, pos)
+            name, pos = read_name(payload, pos)
+            if pos >= len(payload):
+                raise ValueError("truncated Wasm import")
+            kind = payload[pos]
+            pos += 1
+            if kind == 0:
+                _, pos = uleb(payload, pos)
+            elif kind == 1:
+                pos = import_limits_end(payload, value_type_end(payload, pos))
+            elif kind == 2:
+                pos = import_limits_end(payload, pos)
+            elif kind == 3:
+                pos = value_type_end(payload, pos) + 1
+            elif kind == 4:
                 _, pos = uleb(payload, pos + 1)
+            else:
+                raise ValueError(f"unknown Wasm import kind {kind}")
+            yield module, name, kind
+        if pos != len(payload):
+            raise ValueError("invalid Wasm import section size")
+
+
+LINKER_NAMESPACES = {"rt", "app", "host", "os", "command"}
+
+
+def resolve_providers(app, args):
+    locked = package_lock(args.lockfile)
+    providers = {}
+    for namespace, module in args.link_module:
+        if not namespace or namespace in LINKER_NAMESPACES or namespace in providers:
+            raise ValueError(f"empty, reserved, or duplicate module namespace {namespace!r}")
+        if namespace in locked:
+            raise ValueError(f"namespace {namespace!r} is supplied by dew.lock")
+        providers[namespace] = Path(module).resolve()
+
+    queue = [app, *(module.read_bytes() for module in providers.values())]
+    for data in queue:
+        for namespace, _, _ in imports(data):
+            if namespace in locked and namespace not in providers:
+                module = package_artifact(locked, namespace, "wasm32")
+                providers[namespace] = module
+                queue.append(module.read_bytes())
+    return providers
+
+
+def check_command(data, providers, host_imports=()):
+    internal = LINKER_NAMESPACES - ({"host"} | set(host_imports))
+    for module, name, kind in imports(data):
+        if module in providers or module in internal or kind != 0:
+            raise ValueError(f"unresolved command import {module}.{name}")
+    for section, payload in sections(data):
         if section == 7 and ("memory", 2, 0) not in exports(payload):
             raise ValueError("the command's host I/O memory must be memory 0")
 
@@ -196,11 +260,8 @@ def link(args):
         raise ValueError("the WASI sockets component is an application command")
     if args.compiler_host and args.facet:
         raise ValueError("the seekable compiler command uses WASI file input")
-    module_names = {"rt", "app", "host", "os", "command"}
-    for namespace, _ in args.link_module:
-        if not namespace or namespace in module_names:
-            raise ValueError(f"empty or duplicate module namespace {namespace!r}")
-        module_names.add(namespace)
+    app = args.module.read_bytes()
+    providers = resolve_providers(app, args)
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
         raw_runtime = work / "runtime.wasm"
@@ -215,15 +276,15 @@ def link(args):
                         "-fno-stack-check", "-fno-stack-protector", *modules, f"-femit-bin={raw_runtime}"), check=True)
         raw_runtime.write_bytes(replace_exports(raw_runtime.read_bytes(), runtime_names))
         host = work / "host.wat"
-        host.write_text("\n".join(host_module(args.module.read_bytes(), args.fixture_host, args.compiler_host)))
+        host.write_text("\n".join(host_module(app, args.fixture_host, args.compiler_host)))
         sources = ((host, "host"), (BINDINGS / f"{binding}.wat", "os"), (BINDINGS / "command.wat", "command"))
         command = [args.wasm_merge, raw_runtime, "rt", args.module, "app"]
         for source, label in sources:
             binary = work / f"{label}.wasm"
             subprocess.run((args.wat2wasm, source, "-o", binary), check=True)
             command.extend((binary, label))
-        for namespace, module in args.link_module:
-            command.extend((Path(module).resolve(), namespace))
+        for namespace, module in providers.items():
+            command.extend((module, namespace))
         combined = work / "combined.wasm"
         subprocess.run((*command, *FEATURES, "--rename-export-conflicts", "-o", combined), check=True)
         selected = {"memory", "_start"}
@@ -236,7 +297,7 @@ def link(args):
         subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
                         combined, "-o", final), check=True)
         command_bytes = final.read_bytes()
-        check_command(command_bytes, binding, bool(args.wasi_sockets_adapter), args.allow_import)
+        check_command(command_bytes, providers, args.allow_import)
         if args.wasi_sockets_adapter:
             embedded = work / "embedded.wasm"
             subprocess.run((args.wasm_tools, "component", "embed", BINDINGS / "sockets-wit",
@@ -258,8 +319,9 @@ def main():
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
                         help="satisfy imports from a core Wasm library module")
+    parser.add_argument("--lockfile", type=Path, help="resolve named externs from this dew.lock")
     parser.add_argument("--allow-import", action="append", default=[], metavar="NAMESPACE",
-                        help="leave function imports for an embedding host to supply")
+                        help="allow an internal linker namespace to remain a host import")
     parser.add_argument("--wat2wasm", default="wat2wasm")
     parser.add_argument("--wasm-merge", default="wasm-merge")
     parser.add_argument("--wasm-opt", default="wasm-opt")

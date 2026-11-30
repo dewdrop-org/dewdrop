@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, runtime_commands
+from package_link import package_artifact, package_lock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,6 +133,54 @@ def translated_assembly(data, machine, platform, fixture, compiler_host=False):
         raise ValueError("the callback fixture must export on_event")
 
 
+def named_providers(parts, args):
+    if ".dew.extern" not in parts:
+        return {}
+    _, data = parts[".dew.extern"]
+    fields = data.decode().split("\0")
+    if len(fields) % 2 != 1 or fields[-1] != "" or any(not field for field in fields[:-1]):
+        raise ValueError("invalid Dew foreign import section")
+    providers = {}
+    owners = {}
+    for namespace, symbol in zip(fields[0:-1:2], fields[1:-1:2]):
+        if namespace == "rt" and symbol.startswith("ds_"):
+            continue
+        if symbol in owners and owners[symbol] != namespace:
+            raise ValueError(f"native symbol {symbol!r} is imported from both {owners[symbol]!r} and {namespace!r}")
+        owners[symbol] = namespace
+        providers.setdefault(namespace, set()).add(symbol)
+    if not providers:
+        return {}
+    packages = package_lock(args.lockfile)
+    for namespace in providers:
+        if namespace not in packages:
+            raise ValueError(f"unresolved native extern namespace {namespace!r}: no matching package in dew.lock")
+    return {package_artifact(packages, name, args.platform): symbols for name, symbols in providers.items()}
+
+
+def defined_symbols(path, nm):
+    command = (nm, "--defined-only", "--extern-only", "--just-symbol-name", path)
+    result = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8")
+    return set(result.stdout.splitlines())
+
+
+def verify_providers(providers, others, args):
+    if not providers:
+        return
+    prefix = "_" if args.platform.startswith("macos-") else ""
+    required = {path: {prefix + name for name in symbols} for path, symbols in providers.items()}
+    requested = set().union(*required.values())
+    for path, symbols in required.items():
+        present = defined_symbols(path, args.nm)
+        if missing := symbols - present:
+            raise ValueError(f"{path} does not define required symbols: {', '.join(sorted(missing))}")
+        if ambiguous := (present & requested) - symbols:
+            raise ValueError(f"{path} also defines symbols owned by another package: {', '.join(sorted(ambiguous))}")
+    for path in others:
+        if ambiguous := defined_symbols(path, args.nm) & requested:
+            raise ValueError(f"{path} also defines locked package symbols: {', '.join(sorted(ambiguous))}")
+
+
 def native_link(args, work):
     def run(*command):
         subprocess.run(command, cwd=ROOT, check=True)
@@ -145,6 +194,8 @@ def native_link(args, work):
     artifact = args.object.resolve()
     output = args.output.resolve()
     foreign_objects = [path.resolve() for path in args.link_object]
+    providers = named_providers(object_sections(artifact.read_bytes(), machine), args)
+    foreign_objects = [path for path in foreign_objects if path not in providers]
     compiler_objects = []
     omit_frame_pointer = args.compiler_host and args.platform == "linux-x86_64"
     if args.compiler_host:
@@ -162,13 +213,13 @@ def native_link(args, work):
                 run(*cc, "-c", source, "-o", obj)
             compiler_objects.append(obj)
     if host == "linux":
-        object_sections(artifact.read_bytes(), machine)
         objects = []
         for obj, command in runtime_commands(zig, cc, arch, work, omit_frame_pointer=omit_frame_pointer):
             run(*command)
             objects.append(obj)
         extra = CALLBACK_HOST if args.fixture_host else ()
-        run(*cc, *C_FLAGS, *LINK_FLAGS, *objects, *compiler_objects, *extra, artifact, *foreign_objects, "-o", output)
+        verify_providers(providers, (*objects, *compiler_objects, artifact, *foreign_objects), args)
+        run(*cc, *C_FLAGS, *LINK_FLAGS, *objects, *compiler_objects, *extra, artifact, *providers, *foreign_objects, "-o", output)
         return
 
     assembly = work / "program.S"
@@ -182,7 +233,8 @@ def native_link(args, work):
         objects.append(obj)
     extra = (CALLBACK_HOST[0],) if args.fixture_host else ()
     link = ("-lSystem",) if host == "macos" else ("-lkernel32", "-Wl,-e,mainCRTStartup")
-    run(*cc, *C_FLAGS, "-nostdlib", *objects, *compiler_objects, assembly, "runtime/bridge.S", *extra, *foreign_objects, *link, "-o", output)
+    verify_providers(providers, (*objects, *compiler_objects, artifact, *foreign_objects), args)
+    run(*cc, *C_FLAGS, "-nostdlib", *objects, *compiler_objects, assembly, "runtime/bridge.S", *extra, *providers, *foreign_objects, *link, "-o", output)
 
 
 def main():
@@ -192,6 +244,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--link-object", type=Path, action="append", default=[], metavar="FILE",
                         help="link a target-native object or static archive")
+    parser.add_argument("--lockfile", type=Path, help="resolve named externs from this dew.lock")
+    parser.add_argument("--nm", default="llvm-nm", help="inspect native package provider symbols")
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)

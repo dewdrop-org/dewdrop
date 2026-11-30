@@ -1,7 +1,9 @@
 """Run foreign declaration blocks through both compilers and linkers."""
 
 import argparse
+import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,7 @@ from check_wasm_runtime import FacetExit, run_wasi
 
 ROOT = Path(__file__).resolve().parents[1]
 NAMESPACE = "services-é/v1"
+PACKAGE = "@fixture/services"
 
 
 def run(*argv, status=0, **kwargs):
@@ -43,6 +46,33 @@ uint32_t increment(uint32_t value) { return value + delta; }
 """)
     run(args.zig, "cc", "-target", "x86_64-linux-gnu", "-c", c, "-o", obj)
     run(args.zig, "ar", "rcs", archive, obj)
+    package = work / "vendor" / "services"
+    library = package / "lib"
+    library.mkdir(parents=True)
+    (package / "dew.json").write_text(json.dumps({"name": PACKAGE, "version": "1.0.0"}))
+    locked_wat = work / "locked-provider.wat"
+    locked_wat.write_text(wat.read_text().replace(
+        "(module", '(module (import "@fixture/helper" "identity" (func $identity (param i32) (result i32)))',
+    ).replace("(i32.add (local.get 0)", "(i32.add (call $identity (local.get 0))"))
+    run("wat2wasm", locked_wat, "-o", library / "wasm32.wasm")
+    shutil.copyfile(archive, library / "linux-x86_64.a")
+    helper = work / "vendor" / "helper"
+    (helper / "lib").mkdir(parents=True)
+    (helper / "dew.json").write_text(json.dumps({"name": "@fixture/helper", "version": "1.0.0"}))
+    (helper / "lib" / "wasm32.wasm").write_bytes(wasmtime.wat2wasm(
+        '(module (func (export "identity") (param i32) (result i32) (local.get 0)))',
+    ))
+    lockfile = work / "dew.lock"
+    lockfile.write_text(json.dumps({"lockfileVersion": 1, "packages": [
+        {"name": PACKAGE, "version": "1.0.0", "path": "vendor/services/dew.json",
+         "source": "file:vendor/services"},
+        {"name": "@fixture/helper", "version": "1.0.0", "path": "vendor/helper",
+         "source": "file:vendor/helper"},
+    ]}))
+    package_fixture = work / "package.dew"
+    package_fixture.write_text(fixture.read_text().replace(NAMESPACE, PACKAGE))
+    child = work / "src"
+    child.mkdir()
     link_wasm = (sys.executable, ROOT / "scripts/link_wasm.py", "--zig", args.zig)
     link_native = (sys.executable, ROOT / "scripts/link_native.py", "--zig", args.zig, "linux-x86_64")
     config = wasmtime.Config()
@@ -62,17 +92,33 @@ uint32_t increment(uint32_t value) { return value + delta; }
         command = work / "command.wasm"
         compile_source(fixture, "wasm32", raw)
         compile_source(fixture, "x86_64", native)
-        run(*link_native, native, work / "app", "--link-object", archive)
-        run(work / "app", status=42)
+        unknown = run(*link_native, native, work / "app", "--lockfile", lockfile,
+                      "--link-object", archive, status=1, capture_output=True)
+        assert b"no matching package in dew.lock" in unknown.stderr
         run(*link_wasm, raw, command, "--link-module", NAMESPACE, provider)
         assert run_wasi(engine, wasmtime.Module.from_file(engine, command), work) == (42, b"", b"")
 
-        run(*link_wasm, raw, command, status=1, capture_output=True)
-        run(*link_wasm, raw, command, "--allow-import", NAMESPACE)
+        run(*link_wasm, raw, command)
         embedded = wasmtime.Module.from_file(engine, command)
         observed = {item.name: item.type for item in embedded.imports if item.module == NAMESPACE}
         assert set(observed) == {"observe", "math.increment"}
         assert len(observed["observe"].params) == 1 and not observed["observe"].results
+
+        compile_source(package_fixture, "wasm32", raw)
+        compile_source(package_fixture, "x86_64", native)
+        run(*link_native, native, work / "app", cwd=child)
+        run(work / "app", status=42)
+        run(*link_wasm, raw, command, "--lockfile", lockfile)
+        assert run_wasi(engine, wasmtime.Module.from_file(engine, command), work) == (42, b"", b"")
+
+        missing = work / "missing.dew"
+        missing.write_text(package_fixture.read_text().replace('"observe"', '"missing-symbol"'))
+        compile_source(missing, "wasm32", raw)
+        compile_source(missing, "x86_64", native)
+        unresolved = run(*link_native, native, work / "app", "--lockfile", lockfile, status=1, capture_output=True)
+        assert b"does not define required symbols: missing-symbol" in unresolved.stderr
+        unresolved = run(*link_wasm, raw, command, "--lockfile", lockfile, status=1, capture_output=True)
+        assert PACKAGE.encode() + b".missing-symbol" in unresolved.stderr
 
         for namespace in ("wasi_snapshot_preview1", "facet"):
             source = work / f"{namespace}.dew"
@@ -129,7 +175,7 @@ def main():
     parser.add_argument("--zig", default="zig")
     with tempfile.TemporaryDirectory(prefix="dewdrop-foreign-") as work:
         check(parser.parse_args(), Path(work))
-    print("Foreign blocks passed with both compilers, native linking, custom Wasm, WASI and Facet")
+    print("Foreign blocks passed with both compilers, locked providers, custom Wasm, WASI and Facet")
 
 
 if __name__ == "__main__":
