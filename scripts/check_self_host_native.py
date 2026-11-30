@@ -36,6 +36,7 @@ REJECTED = {
                                  "match Entry::At(2) { Empty => 0; At(1) => 1 } }\n", None),
     "generic-arity": ("struct Box<t> { value:t }\ntype Bad=Box<U32,Bool>; pub fn main()->U32 { 0 }", "Box<U32,Bool>"),
     "duplicate-type-parameter": ("struct Box<t,t> { value:t }\npub fn main()->U32 { 0 }", "t>"),
+    "malformed-unused-template": ("struct Box<t> { value t }\npub fn main()->U32 { 42 }", "t }"),
     "generic-alias-cycle": ("type A<t> = B<t>; type B<t> = A<t>; type C=A<U32>;\npub fn main()->U32 { 0 }", None),
     "inconsistent-inference": ("struct Pair<t> { left:t; right:t }\n"
                                "pub fn main()->U32 { let p=Pair::{ left:1u32; right:2u64 }; 0 }", None),
