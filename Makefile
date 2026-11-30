@@ -19,7 +19,7 @@ SELF_REBUILD = build/self-rebuild
 SELF_PROBES = simd-lanes simd-loops nested-aggregates generic-types generic-functions growable-arrays dot-calls package-imports guarded-patterns recursive-aggregates return-facts
 SELF_PROBES += generic-matrix pattern-edges recursion-limits loop-carried-branches
 
-.PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild check-self-host-native-rebuild
+.PHONY: all check check-stdlib check-stdlib-self-host check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild check-self-host-native-rebuild
 
 all: build/dewdrop
 
@@ -32,6 +32,16 @@ check:
 		--wasm-validate "$(WASM_VALIDATE)" --wasm2wat "$(WASM2WAT)" \
 		--objdump "$(OBJDUMP)" --readelf "$(READELF)" \
 		--llvm-mc "$(LLVM_MC)" --llvm-objcopy "$(LLVM_OBJCOPY)"
+	$(PYTHON) scripts/check_stdlib.py --compiler build/dewdrop --zig "$(ZIG)" \
+		--wasm-validate "$(WASM_VALIDATE)"
+
+check-stdlib: build/dewdrop
+	$(PYTHON) scripts/check_stdlib.py --compiler build/dewdrop --zig "$(ZIG)" \
+		--wasm-validate "$(WASM_VALIDATE)"
+
+check-stdlib-self-host: self-host
+	$(PYTHON) scripts/check_stdlib.py --compiler build/dewdrop --self-host "$(SELF_HOST_EXE)" \
+		--zig "$(ZIG)" --wasm-validate "$(WASM_VALIDATE)"
 
 check-encoders:
 	$(PYTHON) scripts/check_encoders.py --goose "$(GOOSE)" \
