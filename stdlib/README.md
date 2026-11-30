@@ -72,8 +72,12 @@ fallback and `*_contains` can distinguish a missing key from a stored fallback
 value. String keys are compared by their bytes and copied into the map's
 storage. Those bytes live until the owning array is released.
 
-Run `just check-synthetic-stdlib` with Wasmtime on PATH to check the embedded
-modules through native and WASI application entry points.
+Run `just check-synthetic-stdlib hash json bytes fs deque random codecs heap time`
+with Wasmtime on PATH to exercise the core modules on Linux and WASI. Set
+`DEW_WASI_SOCKETS_ADAPTER` to the path of the Preview 1 command adapter and
+run `just check-synthetic-stdlib` for the complete suite, including TCP and
+HTTP. Add `--check-wasi-compiler` to the test script to compare a consumer
+compiled by native- and WASI-hosted Dew compilers.
 
 `std:json` reads UTF-8 from a borrowed `Array<U8>`. `json_parse` appends
 three `U32` words per token to a caller-owned array: kind, start byte, and
@@ -84,7 +88,9 @@ validates and appends compact JSON to a byte array, preserving object order,
 duplicate keys, string escapes, and number spelling. Both return zero on
 success, the error byte offset plus one for invalid input, and
 `4294967295u32` if input storage exceeds the runtime's temporary buffer limit.
-Validation errors leave the caller's output intact.
+Validation errors leave the caller's output intact. Use
+`json_string_value` with a string token's byte range to append the decoded
+UTF-8. Use `json_quote` to append a JSON string literal from UTF-8 bytes.
 
 `std:bytes` publishes the first-shelf byte helpers along with `ByteBuffer`
 and `StringBuilder`. Create a buffer with `buffer_new`, then borrow it to

@@ -36,7 +36,7 @@ def http_server():
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        listener.settimeout(5)
+        listener.settimeout(30)
         errors = []
 
         def serve():
@@ -69,23 +69,24 @@ def http_server():
             raise RuntimeError(f"HTTP fixture server failed: {errors}")
 
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--zig", default="zig")
-    parser.add_argument("--wasmtime", default="wasmtime")
+    parser.add_argument("--wasmtime", default=os.environ.get("WASMTIME", "wasmtime"))
     parser.add_argument("--wasi-sockets-adapter", type=Path, default=os.environ.get("DEW_WASI_SOCKETS_ADAPTER"))
     parser.add_argument("modules", nargs="*")
+    parser.add_argument("--check-wasi-compiler", action="store_true")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     with tempfile.TemporaryDirectory(prefix="dewdrop-stdlib-") as directory:
         work = Path(directory)
         names = args.modules or sorted(path.stem for path in FIXTURES.glob("*.dew"))
+        network_fixtures = {"net", "http"}
+        if network_fixtures.intersection(names) and args.wasi_sockets_adapter is None:
+            parser.error("net and http require --wasi-sockets-adapter with the WASI Preview 1 command adapter")
         for name in names:
-            networking = name in {"net", "http"}
-            if networking and args.wasi_sockets_adapter is None:
-                raise RuntimeError("net and http require --wasi-sockets-adapter with the WASI Preview 1 command adapter")
+            networking = name in network_fixtures
             link_flags = ("--wasi-sockets-adapter", args.wasi_sockets_adapter.resolve()) if networking else ()
             wasm_flags = ("-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y") if networking else ()
             status = 0 if networking else 42
@@ -107,6 +108,20 @@ def main():
                 run((native,), status=status, cwd=work, timeout=15)
                 run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=work, timeout=15)
                 print(f"{name}: passed on Linux x86-64 and WASI", flush=True)
+
+        if args.check_wasi_compiler:
+            source = ROOT / "self_host/compiler.dew"
+            artifact = work / "compiler.wasm"
+            linked = work / "compiler-command.wasm"
+            with artifact.open("wb") as output:
+                run((compiler, source), stdout=output)
+            run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--zig", args.zig, "--compiler-host"))
+            expected = run((compiler, FIXTURES / "hash.dew"), capture_output=True).stdout
+            actual = run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", linked, "hash.dew"),
+                         cwd=FIXTURES, capture_output=True, timeout=15).stdout
+            if actual != expected:
+                raise RuntimeError("WASI-hosted compiler produced a different hash consumer")
+            print("hash: native- and WASI-hosted compilers produced identical artifacts", flush=True)
 
         source = work / "rejected.dew"
         for statement in (

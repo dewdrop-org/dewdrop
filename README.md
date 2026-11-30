@@ -38,6 +38,7 @@ and Windows adapters. Use `just WINE=/path/to/wine check-desktop` to run the Win
 `just self-host` builds the current Dew-written compiler as a Linux x86-64 executable.
 `just check-self-host-native` checks its Wasm output against the Goose bootstrap and
 records wall time and peak RSS. See the [self-host build and coverage](docs/self-host.md).
+The Dew-written compiler also resolves [embedded standard library imports](stdlib/README.md#embedded-modules).
 
 The checker compares the machine encoders against LLVM's assembler, validates a standalone Wasm module, builds the compiler twice, links and runs the native fixture, runs the Wasm fixture with Wasmtime, compares both with 48 golden bytes, runs the Dew compatibility fixture on both targets, and checks rejection and trap paths. It writes its report and artifacts to `build/`.
 

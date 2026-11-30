@@ -122,7 +122,11 @@ pub fn read(socket: Socket, buffer: []u8) ?usize {
             return null;
         }
         const count = word(&ret, 8);
-        if (count != 0) return count;
+        if (count > buffer.len) return null;
+        if (count != 0) {
+            if (word(&ret, 4) != @intFromPtr(buffer.ptr)) return null;
+            return count;
+        }
     }
 }
 
