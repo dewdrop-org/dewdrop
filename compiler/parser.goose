@@ -527,7 +527,7 @@ fn operator_precedence(word: const u8[:]) -> i64 {
     0
 }
 
-fn reduce_operator(pending: PendingOperator, right: i64) -> i64 {
+fn reduce_operator(pending: PendingOperator, right: i64, start: i64) -> i64 {
     let left = pending.left;
     let token = pending.token;
     let word = spelling(token);
@@ -575,6 +575,10 @@ fn reduce_operator(pending: PendingOperator, right: i64) -> i64 {
     if float_type(left_type) && (op == BitAnd || op == BitOr || op == BitXor || op == ShiftLeft || op == ShiftRight) {
         fail(token, "bitwise operators require integer operands");
     }
+    if integer_type(left_type) {
+        let reassociated = reassociate_wrapping(op, left, right, token, start);
+        if reassociated >= 0 { return reassociated; }
+    }
     let ty = if op >= Equal && op <= GreaterEqual { Bool } else { left_type };
     append_instruction(op, ty, [left, right], sign, 0, token)
 }
@@ -583,6 +587,9 @@ fn reduce_operator(pending: PendingOperator, right: i64) -> i64 {
 // precedences increase unless a right-associative power is pending.
 recursive fn typed_expression(minimum: i64, hint: i64, soft: bool, write_field: bool = false,
                               stop_at_is: bool = false) -> i64 {
+    // Aggregate projections can be exposed later by object-slot forwarding.
+    // This eager rewrite considers producers in the current expression.
+    let start = tape.len;
     var value = unary(hint, soft, write_field);
     if value < 0 { return -1; }
     var stack = [PendingOperator { precedence: 0, token: 0, left: 0 }; 64];
@@ -599,7 +606,7 @@ recursive fn typed_expression(minimum: i64, hint: i64, soft: bool, write_field: 
             if operator.precedence == precedence && (precedence == 6 || precedence == 7) {
                 fail(token, "comparison operators cannot be chained");
             }
-            value = reduce_operator(operator, value);
+            value = reduce_operator(operator, value, start);
         }
         advance_token();
         if word == "&&" || word == "||" {
@@ -616,7 +623,7 @@ recursive fn typed_expression(minimum: i64, hint: i64, soft: bool, write_field: 
     }
     while top > 0 {
         top--;
-        value = reduce_operator(stack[top], value);
+        value = reduce_operator(stack[top], value, start);
     }
     value
 }
