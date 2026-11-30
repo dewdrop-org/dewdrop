@@ -18,7 +18,7 @@ fn plan_object_slots() {
     object_plan_index.resize(0);
     forwarded_loads.resize(0);
     for node, index in tape {
-        if node.op == ObjectAlloc && node.b == 0 {
+        if node.op == ObjectAlloc && node.b == 0 && node.c == 0 {
             if object_plans.len == 0 { object_plan_index.resize(values.len, -1); }
             object_plan_index[instruction_info[index].result] = object_plans.len;
             object_plans.push(ObjectSlots {});

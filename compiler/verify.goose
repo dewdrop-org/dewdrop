@@ -263,6 +263,7 @@ fn verify_function(fn_id: i64, record_calls: bool) {
                 invariant(shape_type(ty));
                 let shape = shapes[ty - CompositeBase];
                 invariant(!shape.array_wrapper && a == shape_words(ty) && (b == 0 || (b == 1 && shape.arena)));
+                invariant(node.c == 0 || (node.c == 1 && b == 0));
             } else if node.op == SlotLoad || node.op == SlotStore {
                 invariant(node.count == (if node.op == SlotLoad { 1 } else { 2 }));
                 let owner = values[operand(node, 0)].ty;

@@ -118,6 +118,8 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
 - [ ] **19. Reduce aggregate copy traffic across private calls.** Pass just the fields a private callee needs, and construct eligible results directly into a caller-owned destination. Account for aliasing and preserve observable scratch-capacity failures independently of whether payload copies are needed. [Dew argument copies](../self_host/scalar_wasm.dew#L424) · [Dew result slots](../self_host/scalar_wasm.dew#L508) · [Object allocation](../runtime/checked.zig#L268)
 
+  - 2026-11-30. Partial. Private calls in tail position now write into the caller-owned result slot, with the original scratch allocation and any argument copy frame intact. The paired Wasm probe is byte exact; both engines keep seven allocations, reduce six payload replacements to four, return 42, and still trap on scratch exhaustion. The first candidate exposed a Dew binding-metadata discrepancy in `aggregate-results`; accepting immutable binding rows resolved it. Bootstrap parity, native self-host rebuild, and Wasmtime fixed point passed. Dew self-build medians of 13 runs were 83.66 → 85.10 ms. Field-demand ABI trimming remains open because private argument copies have no interprocedural field-use summary or scalar field ABI. Evidence: `build/todo-evidence/19-private-results`.
+
 - [ ] **20. End a path at a proven failing guard.** Emit the correct trap at its original point, retain all preceding effects, and mark later operations and return contributions unreachable. Check the recorded trap reason for each guard class. [Goose guard rewriting](../compiler/folding.goose#L360) · [Runtime trap reasons](../runtime/checked.zig#L356)
 
 ## Loops and SIMD

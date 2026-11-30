@@ -1048,6 +1048,31 @@ fn connect_with_result(id: i64, snap: Snapshot, result: i64, token: i64) {
     append_instruction(Jump, 0, [], id, start, token, count);
 }
 
+fn forward_result_destination(value: i64) -> bool {
+    if values[value].block_id != current { return false; }
+    let definition = values[value].definition;
+    if definition < 0 { return false; }
+    let allocation = tape[definition];
+    if allocation.op != ObjectAlloc || allocation.b != 0 { return false; }
+    var site = tape.len - 1;
+    let last = tape[site];
+    if last.op == Call && last.a == rt_restore { site--; }
+    if site <= definition { return false; }
+    let call = tape[site];
+    if call.op != Call || call.count == 0 || operand(call, call.count - 1) != value {
+        return false;
+    }
+    let callee = functions[call.a];
+    if callee.kind != Private || call.count != callee.parameter_count + 1 ||
+       callee.result != values[value].ty || callee.recursive_entry {
+        return false;
+    }
+    // Keep the original allocation at its original size and position.
+    tape[definition].c = 1;
+    inputs[call.c + call.count - 1] = result_destination as u32;
+    true
+}
+
 fn finish_return(value: i64, token: i64) {
     let result = functions[function_id].result;
     if owner_reference(values[value].ty) { fail(token, "owner reference cannot escape in a return"); }
@@ -1057,7 +1082,7 @@ fn finish_return(value: i64, token: i64) {
     require_type(value, result, token);
     var out = value;
     if is_dynamic(result) {
-        call(rt_replace, 0, [result_destination, value], token);
+        if !forward_result_destination(value) { call(rt_replace, 0, [result_destination, value], token); }
         out = result_destination;
     }
     call(rt_restore, 0, [scratch_mark], token);
