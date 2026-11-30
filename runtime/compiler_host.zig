@@ -26,6 +26,7 @@ const source_buffer_min_bytes = 65536;
 // Keep the source working set bounded while alternating between the current
 // token and declarations elsewhere in the input.
 const source_window_size = 32768;
+const small_source_window_size = 8192;
 const source_window_count = 4;
 const invalid = 0xffffffff;
 const prelude = [_][]const u8{
@@ -309,8 +310,14 @@ fn refill(window: *SourceWindow, offset: u32) void {
         diagnostic("dewdrop: source offset out of range\n");
         io.exit(2);
     }
-    const first = file.begin + ((offset - file.begin) & ~@as(u32, source_window_size - 1));
-    const limit = @min(source_window_size, file.end - first);
+    // Keep fewer pages resident for small imports and keep full reads for large scans.
+    const file_size = file.end - file.begin;
+    const window_size: u32 = if (file.begin != 0 and file_size <= source_window_count * source_window_size)
+        small_source_window_size
+    else
+        source_window_size;
+    const first = file.begin + ((offset - file.begin) & ~(window_size - 1));
+    const limit = @min(window_size, file.end - first);
     if (file.file < 0) {
         const embedded = prelude[@intCast(-1 - file.file)];
         @memcpy(window.bytes[0..limit], embedded[first - file.begin ..][0..limit]);

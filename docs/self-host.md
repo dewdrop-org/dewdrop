@@ -23,8 +23,9 @@ artifacts to stdout and accept `--target=wasm32` (the default),
 `--target=x86_64`, or `--target=aarch64`. With WASI, pass the target after the
 filename. Both write diagnostics to stderr and emit an artifact only after
 accepting the entire project.
-The compiler caches four 32 KiB source windows across all files and stages
-16 KiB of output at a time.
+The compiler caches four source windows across all files. It reads 8 KiB windows
+for imports up to 128 KiB. The entry file and larger imports use 32 KiB windows.
+It stages 16 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
 with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appropriate platform from

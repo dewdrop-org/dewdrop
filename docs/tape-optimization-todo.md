@@ -244,6 +244,8 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
   - 2026-11-30 parser metadata follow-up. Once a body has been parsed, its cached tape keeps the row positions of bindings, snapshots, and loop contexts and clears their payloads. The pending return-fact tapes get the same treatment. Across 13 pinned runs on the same source, the maximum RSS fell from 1,884 to 1,756 KiB and the compile-time median was 97.337 → 97.223 ms. Both compilers produced the same Wasm, x86-64, and AArch64 artifacts. Bootstrap parity, native rebuild, and the Wasmtime fixed point passed. Evidence is in `build/rss-investigation/parse-metadata`.
 
+  - 2026-11-30 source cache follow-up. Small imports use 8 KiB reads within the four-window cache. The entry file and large imports keep 32 KiB reads. Across 13 pinned runs on the same source, the maximum RSS fell from 1,756 to 1,628 KiB and the compile-time median was 97.995 → 99.013 ms. Five large-input fixtures kept identical output and median compile times within 0.27 ms of the prior measurements. Bootstrap parity, native rebuild, and the Wasmtime fixed point passed. Evidence is in `build/rss-investigation/source-window`.
+
 ## Suggested implementation order
 
 Fix the native FP bug before expanding CSE, speculation, or dead-code elimination. Start the optimization work with word and SIMD lane simplification (01 and 26), revisiting users after aliasing (03), immutable-load reuse (13 and 14), and dominance-scoped CSE in Dew (07). Integer ranges (05) and private-function effect summaries (28) support several larger loop, memory, and call changes. Complete the verifier work before introducing transformations that rely on moving checked operations or reusing nonadjacent proofs.
