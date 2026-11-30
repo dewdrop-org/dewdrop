@@ -517,6 +517,8 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
         let base = preceding_record_base(node, block_id, index);
         if base >= 0 { return InstructionNode { op: Rebrand, count: 1, a: 0, b: 0, c: base as u32 }; }
     }
+    let initialized = initialized_root_field(node, block_id, index);
+    if initialized >= 0 { return copy_node(initialized); }
     if instruction_info[index].result >= 0 {
         let bits, known = folded_bits(node);
         if known { return constant_node(bits); }

@@ -230,7 +230,8 @@ fn phi_edges_checked(block_id: i64, key: Predicate) -> bool {
         if incoming.kind == Removed { return false; }
         let bits, known = known_bits(incoming.left);
         let obvious = (incoming.kind == CheckNonZero && known && bits != 0) ||
-                      (incoming.kind == CheckNull && literal_offset(incoming.left) >= 0);
+                      (incoming.kind == CheckNull && literal_offset(incoming.left) >= 0) ||
+                      (incoming.kind == RootCheck && reservation_row(incoming.left, incoming.right) >= 0);
         if !obvious && !paths_checked(source, blocks[source].end, incoming, false) { return false; }
     }
     return has_edge;
@@ -278,14 +279,49 @@ recursive fn paths_checked(block_id: i64, index: i64, key: Predicate, substitute
     return true;
 }
 
-fn root_already_checked(node: InstructionNode, block_id: i64, index: i64) -> bool {
-    let id = operand(node, 0);
-    let reserve = definition(id);
-    if reserve.op == Call && reserve.a == rt_reserve {
-        let root, known = known_bits(operand(reserve, 0));
-        if known && root == node.a { return true; }
+fn reservation_row(input: i64, root: i64) -> i64 {
+    var value = input;
+    for hop in 8 {
+        let node = definition(value);
+        if node.op == Rebrand || (node.op == RootCheck && node.a == root) {
+            value = operand(node, 0);
+            continue;
+        }
+        if node.op == Call && node.a == rt_reserve {
+            let owner, known = known_bits(operand(node, 0));
+            if known && owner == (root as u64) { return values[value].definition; }
+        }
+        break;
     }
+    return -1;
+}
+
+fn root_already_checked(node: InstructionNode, block_id: i64, index: i64) -> bool {
+    if reservation_row(operand(node, 0), node.a) >= 0 { return true; }
     return paths_checked(block_id, index, predicate(node));
+}
+
+fn initialized_root_field(node: InstructionNode, block_id: i64, index: i64) -> i64 {
+    if (node.op != Load32 && node.op != Load64) || node.b >= roots.len { return -1; }
+    let address = definition(operand(node, 0));
+    if address.op != RecordAddress || address.a != node.b { return -1; }
+    let reservation = reservation_row(operand(address, 0), node.b);
+    if reservation < blocks[block_id].first { return -1; }
+    let first = layouts[roots[node.b].layout].first;
+    // The original verifier checks each initialization store's position,
+    // root identity, width, and offset relative to the successful reserve.
+    let store = reservation + 2 * (address.b - first + 1);
+    if store >= index { return -1; }
+    let write = tape[store];
+    if !memory_store(write.op) || write.a != node.a || write.b != node.b ||
+       memory_width(write.op) != memory_width(node.op) { return -1; }
+    let destination = tape[store - 1];
+    if destination.op != RecordAddress || destination.b != address.b ||
+        values[operand(destination, 0)].definition != reservation { return -1; }
+    for row in (store + 1)..index {
+        if tape[row].op == Call && tape[row].a != rt_reserve { return -1; }
+    }
+    return operand(write, 1);
 }
 
 fn preceding_record_base(node: InstructionNode, block_id: i64, index: i64) -> i64 {
