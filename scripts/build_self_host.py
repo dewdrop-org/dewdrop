@@ -9,7 +9,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("lexer.dew", "scalar_types.dew", "scalar_wasm.dew", "scalar_tape.dew", "records.dew", "tuples.dew",
            "enums.dew", "control.dew", "wasm_runtime.dew", "type_syntax.dew", "arrays.dew", "byte_sequences.dew",
-           "variables.dew", "loops.dew", "match.dew", "native_bytes.dew", "x86.dew", "native_tape.dew",
+           "variables.dew", "loops.dew", "match.dew", "native_bytes.dew", "x86.dew", "aarch64.dew", "native_machine.dew", "native_tape.dew",
            "elf.dew", "module.dew")
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64", "windows-x86_64")
 
