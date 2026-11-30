@@ -37,13 +37,40 @@ fn join_current(join: i64, state: Snapshot, value: i64, token: i64) {
     saved_values.resize(state.first + state.count);
 }
 
+fn single_arm_expression(block_id: i64, value: i64) -> bool {
+    if value < 0 || values[value].block_id != block_id { return false; }
+    let producer = values[value].definition;
+    if producer < 0 || tape[blocks[block_id].end - 1].op != Jump { return false; }
+    for index in blocks[block_id].first..(blocks[block_id].end - 1) {
+        if index != producer && tape[index].op != Constant { return false; }
+    }
+    return true;
+}
+
+fn shared_arm_expression(yes: i64, no: i64, left: i64, right: i64, token: i64) -> i64 {
+    if !single_arm_expression(yes, left) || !single_arm_expression(no, right) { return -1; }
+    let a = definition(left);
+    let b = definition(right);
+    if a.op != b.op || a.a != b.a || a.count != 2 || b.count != 2 || !cse_operation(a.op) { return -1; }
+    let first = operand(a, 0);
+    let second = operand(a, 1);
+    if !integer_type(values[first].ty) { return -1; }
+    let x = operand(b, 0);
+    let y = operand(b, 1);
+    if (first == x && second == y) || (commutative_operation(a.op) && first == y && second == x) {
+        return append_instruction(a.op, values[left].ty, [first, second], a.a, 0, token);
+    }
+    return -1;
+}
+
 recursive fn if_value(hint: i64, token: i64) -> i64 {
     let condition = typed_expression(1, 0, false, false, true);
     let yes = new_block();
     let no = new_block();
     let state = snapshot(bindings.len);
     let join = value_join(state);
-    if accept("is") {
+    let pattern = accept("is");
+    if pattern {
         if condition < 0 { fail(token, "pattern scrutinee has no value"); }
         accept_pattern_test(boolean_value(true, token), no, token);
         read_pattern(condition, no, state.count);
@@ -81,6 +108,10 @@ recursive fn if_value(hint: i64, token: i64) -> i64 {
     if values[result_phi(join)].ty == 0 { return -1; }
     begin_block(join);
     use_phis(join);
+    if !pattern {
+        let shared = shared_arm_expression(yes, no, yes_tail, no_tail, token);
+        if shared >= 0 { return shared; }
+    }
     result_phi(join)
 }
 
