@@ -1,127 +1,951 @@
-# Dew source compatibility
+# Dew language specification
 
-The source grammar follows the scalar and aggregate portions of the original Dewdrop specification. The reference audit used the local `jtenner/dewdrop` `origin/master` snapshot at `bee06e1db879940c4cefc3d047063790a339cdea`. The Goose frontend lowers these forms directly to the shared SSA tape. Both executable targets use the same type and storage rules.
+This document specifies the Dew source compatibility profile implemented by
+the compiler in this repository. Dew resembles Goose, but it is a distinct
+language and this document, not Goose syntax, defines the accepted profile.
+
+The implementation has two front ends: the Goose bootstrap in `compiler/` and
+the self-hosted compiler in `self_host/`. The bootstrap emits WebAssembly and
+little-endian ELF64 objects for x86-64, AArch64, and RV64. The Dew compiler
+emits WebAssembly, x86-64, and AArch64 objects and compiles its own complete
+source. The bootstrap, self-hosted, native-hosted, and Wasmtime paths are
+required to preserve byte-identical output for an unchanged input and target.
+
+The parser lowers directly into a function-local SSA tape. There is no syntax
+tree between parsing and SSA, and this compiler will not introduce an AST.
+Function bodies are parsed once and retained as packed
+tapes for analysis and target emission. Generics are monomorphized from those
+retained bodies. Compiler rewrites may change the tape, but not the observable
+source semantics in this document.
+
+Normative words such as **must**, **may**, and **traps** describe accepted
+source and observable execution. Implementation notes describe the current
+compiler without adding source features.
+
+## 1. Source text and lexical structure
+
+### 1.1 Source units and modules
+
+A Dew module is the joined contents of one or more `.dew` source files. The
+front end places a logical line break between adjacent files, including empty
+files, before compiling the module. All top-level declarations in the joined
+module share one scope and may refer to declarations in any other file.
+Declaration order does not restrict function or type references.
+
+Top-level names are unique across the joined module. Dew has no source-level
+namespace or source-level import declaration. How a build supplies the files
+that make up a module is a driver concern, not source syntax. WebAssembly
+imports and Dew `extern fn` declarations are unrelated to source files; they
+describe calls across the generated module's host ABI.
+
+Names and keywords are case-sensitive. Source locations are byte offsets and
+diagnostics recover one-based line and column numbers from those offsets.
+
+### 1.2 Whitespace, line breaks, and comments
+
+Space, horizontal tab, carriage return, and line feed are layout characters.
+A CRLF pair counts as one diagnostic line break. A physical line break may end
+a declaration item, block item, field, variant, or match arm. A semicolon may
+be used instead. Semicolons are therefore accepted but generally optional.
+
+An expression continues across a line break when its preceding syntax is
+incomplete, for example after a binary operator, comma, or opening delimiter.
+A line break before a new operator ends a complete outer expression.
+
+`//` starts a comment that continues to the next CR or LF or to end of file.
+Block comments are not supported.
+
+### 1.3 Identifiers and reserved words
+
+An identifier starts with an ASCII letter or `_`, followed by ASCII letters,
+digits, or `_`:
+
+```text
+identifier = ("A".."Z" | "a".."z" | "_")
+             ("A".."Z" | "a".."z" | "0".."9" | "_")*
+```
+
+Keywords, scalar type names, and built-in operation names are reserved where a
+new declaration, parameter, local, type parameter, method, or pattern binding
+is expected. The language keywords are:
+
+```text
+pub mut impl recursive enum match type is true false let var return
+if else while break continue for in const native record struct root fn
+extern export callback ref null
+```
+
+`self` and `Self` have special meanings inside an `impl`. An identifier whose
+first byte is `_` is a wildcard in a pattern and does not create a binding.
+
+### 1.4 Tokens and punctuation
+
+The lexer recognizes the paired punctuation tokens `->`, `=>`, `==`, `!=`,
+`<=`, `>=`, `<<`, `>>`, `::`, `&&`, `||`, and `**`, plus the three-byte token
+`...`. Other punctuation is a single-byte token. In an applied type, `>>` may
+close two nested type argument lists; in an expression it is a shift operator.
+
+Strings, byte strings, comments, and balanced declaration bodies are scanned
+without interpreting braces inside a quoted literal or line comment.
+
+### 1.5 Numeric literals
+
+Integer literals are decimal. `_` may separate digits but may not be leading,
+trailing, or consecutive. Supported suffixes are `u8`, `i32`, `u32`, `U`,
+`i64`, and `u64`. `U` is an alias for `u32`. A leading `-` is a unary operator,
+but the compiler accepts the minimum signed value as one literal expression.
+
+An unsuffixed integer takes an expected integer type when context supplies one.
+Otherwise, a `.dew` source defaults it to `I32`; the historical `.dw` profile
+defaults it to `U32`. The literal must fit its selected type.
+
+Floating literals use decimal fraction or exponent syntax and accept `f32` or
+`f64`. `_` separators must occur between digits. Context selects `F32` or
+`F64`; without a floating expected type, a floating literal is `F64`.
+
+Examples:
 
 ```dew
-pub struct Point<t> {
-  x: t
+let a: U32 = 1_000u32
+let b = -2i64
+let c: F32 = 1.25
+let d = 6.02e23f64
+```
+
+### 1.6 String and byte literals
+
+A regular quoted literal has type `String`. A `b"..."` literal has fixed byte
+array type `[U8; N]`, unless a compatible fixed byte array expected type is
+already present. Quoted literals may not cross a physical line break.
+
+Supported escapes are `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, and `\xHH`, where
+`H` is a hexadecimal digit. Unescaped source bytes are copied verbatim. This
+profile does not perform Unicode normalization or treat a `String` as Unicode
+scalar values; length and indexing are byte operations.
+
+## 2. Module grammar and declarations
+
+The following grammar is descriptive EBNF. `line-end` means a physical line
+break, semicolon, closing brace, or end of input where the parser accepts an
+item boundary.
+
+```text
+module          = declaration*
+declaration     = visibility? function-decl
+                | visibility? struct-decl
+                | visibility? enum-decl
+                | visibility? record-decl
+                | visibility? root-decl
+                | type-decl
+                | impl-decl
+                | extern-decl
+                | export-decl
+                | callback-decl
+visibility      = "pub"
+
+function-decl   = "recursive"? function-head block
+function-head   = "fn" identifier type-params?
+                  "(" parameters? ")" "->" type
+parameters      = parameter ("," parameter)* ","?
+parameter       = identifier ":" type
+type-params     = "<" identifier ("," identifier)* ">"
+
+struct-decl     = "struct" identifier type-params? named-fields
+enum-decl       = "enum" identifier type-params? "{" variant* "}"
+variant         = identifier
+                | identifier "(" types? ")"
+                | identifier named-fields
+types           = type ("," type)* ","?
+named-fields    = "{" named-field* "}"
+named-field     = "mut"? identifier ":" type line-end
+type-decl       = "type" identifier type-params? "=" type line-end
+
+impl-decl       = "impl" type "{" method* "}"
+method          = "pub"? "recursive"? "fn" identifier
+                  "(" method-parameters? ")" "->" type block
+
+extern-decl     = "extern" "callback"? function-head line-end
+export-decl     = "export" function-head block
+callback-decl   = "callback" function-head block
+```
+
+Every function and method declares a result type. Use `Unit` when no value is
+returned. There are at most six declared ABI parameters. Names in one
+parameter list must be distinct. `pub fn main` must have no parameters.
+
+`pub fn` exposes a function only when all parameters and its result have a
+host-representable scalar ABI. A public function with an aggregate signature
+remains callable inside the module but is not exported. `export fn` and
+`callback fn` require scalar ABI signatures. A `callback fn` returns `U32` and
+may only be entered by its host; Dew source cannot call it directly.
+
+An `extern fn` names a native host symbol or a WebAssembly function import. An
+`extern callback fn` marks a foreign call that may synchronously re-enter one
+permitted Dew callback. Foreign and forced-export signatures exclude dynamic
+aggregates, byte sequences, SIMD vectors, and references.
+
+### 2.1 Exact records and roots
+
+The compatibility profile retains the low-level Stage 0 declarations used by
+the compiler tape fixtures:
+
+```text
+record-decl = "record" identifier "(" decimal "," decimal ")"
+              "{" record-field+ "}"
+record-field = identifier ":" ("u8" | "u16" | "u32" | "u64")
+               "@" decimal line-end
+root-decl   = "root" identifier ":" identifier "[" decimal "]" ";"
+```
+
+The two record arguments are exact byte stride and alignment. Stride is from 1
+through 65,536 bytes. Alignment is a power of two, does not exceed the stride,
+and divides it. A record has one through five non-overlapping fields, each
+fully inside the stride. Padding is zero-initialized. Stored fields may be
+unaligned.
+
+A root is an append-only sequence with one exact record layout. A module may
+declare up to eight roots. Each capacity is positive and its total reserved
+extent is at most 32 64-KiB pages. `append`, `load`, `borrow`, `read`, `length`,
+and `emit` are the typed operations over roots. A root ID is a zero-based
+`U32`. Invalid IDs, capacity exhaustion, and stored values that do not fit a
+narrow field trap before publishing a partial record.
+
+These exact records are not ordinary `struct` types and are not accepted in
+ordinary function signatures.
+
+## 3. Types
+
+Type syntax is:
+
+```text
+type         = scalar-type
+             | vector-type
+             | identifier
+             | identifier "<" types ">"
+             | "Array" "<" type ">"
+             | "Ref" "<" type ">"
+             | "[" ("U8" | "u8") ";" decimal "]"
+             | "(" ")"
+             | "(" type ")"
+             | "(" type "," type ("," type)* ","? ")"
+```
+
+`()` in type position is `Unit`. Parentheses around one type are grouping.
+Applied types accept at most six arguments, except that products have their
+separate 32-field limit.
+
+### 3.1 Scalar and vector types
+
+The ordinary scalar types are:
+
+| Type | Meaning |
+| --- | --- |
+| `U8` | Unsigned 8-bit integer |
+| `I32`, `U32` | Signed and unsigned 32-bit integers |
+| `I64`, `U64` | Signed and unsigned 64-bit integers |
+| `F32`, `F64` | IEEE binary32 and binary64 values |
+| `Bool` | `true` or `false` |
+| `Unit` | The single value `()` |
+
+Lowercase `u8`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, and `bool` are
+accepted aliases in type position. The `u16` spelling is available only for an
+exact record field.
+
+The SIMD types are `V128`, `I8x16`, `U8x16`, `I16x8`, `U16x8`, `I32x4`,
+`U32x4`, `I64x2`, `U64x2`, `F16x8`, `F32x4`, and `F64x2`. Their lowercase
+spellings are also accepted. SIMD values may be locals, parameters, and
+results, but not aggregate or product fields. SIMD host signatures are outside
+this profile.
+
+There are no implicit numeric promotions. Binary operands must have exactly
+the same type. In particular, signedness and width never change merely because
+an expression combines two values.
+
+### 3.2 Products
+
+A product type is written `(T, U, ...)` and has 2 through 32 fields. A
+parenthesized single type or expression is grouping, not a one-field product.
+Product values use the corresponding expression syntax and may have a trailing
+comma:
+
+```dew
+let pair: (U32, Bool) = (42, true)
+let nested = (pair, (1i64, 2i64),)
+let (answer, enabled) = pair
+```
+
+Product destructuring is available only in an immutable `let`. It may nest.
+Products require a fixed inline layout, so they cannot directly contain a
+growable array or an array-wrapper struct. The total product layout is limited
+to 256 scalar words.
+
+### 3.3 Structs
+
+A struct is nominal. Fields are stored in declaration order in a packed
+scalar-word layout; the implementation adds no user-visible padding. Every
+field initializer is required. Initializers evaluate in source order, then the
+completed values are installed into their declared fields.
+
+```dew
+struct Point<t> {
+  mut x: t
   y: t
 }
 
-pub enum Answer<t> {
-  Missing
-  Found(t)
-  At {
-    item: t
-    fallback: I32
-  }
-}
-
-fn result(value: Answer<I32>) -> I32 {
-  match value {
-    Found(number) => number
-    At {
-      item: number
-      ...
-    } => number
-    Missing => 0
-  }
-}
-
-pub fn main() -> I32 {
-  result(Answer::Found(42))
-}
+let p: Point<I32> = Point::{ y: 2, x: 1 }
+let q: Point<I32> = { x: 3, y: 4 }
+p.x = 5
 ```
 
-## Supported forms
+`Type::{ ... }` is a named constructor. `{ ... }` is accepted when the expected
+type identifies one struct. Field separators may be line breaks, semicolons,
+or both. Constructor spread and field defaults are not supported.
 
-| Area | Source forms |
-| --- | --- |
-| Declarations | `fn`, `pub fn`, `struct`, `enum`, `type`, concrete inherent `impl` blocks, and forward function and type references. |
-| Blocks and scalars | Newline-delimited items, tail expressions, `let mut`, assignments, `return`, `U8`, `I32`, `U32`, `I64`, `U64`, `F32`, `F64`, `Bool`, and `Unit`. Literals support decimal separators and explicit suffixes. Semicolons and lower-case integer and float names are accepted. |
-| Structs | Named and contextual construction, field access, `mut` fields, nested inline values, and generic declarations. Concrete methods support `self`, `Self`, instance calls, and type-qualified calls. |
-| Enums | Unit, tuple, and named variants, generic and recursive types, qualified and expected-type constructors, and payload-based inference for qualified generic constructors. A small `.dew` prelude supplies `Option<t>` and `Result<t, e>` when the file leaves those names available. |
-| Products and arrays | Structural tuples with 2–32 fields, nested `let` destructuring, typed growable arrays, checked element references, and indexed mutation. |
-| Strings and fixed byte arrays | `String`, `[U8; N]`, escaped literals such as `"line\n"` and `b"\x00\xff"`, contextual `[0, 255]` initializers, `.len`, and checked byte indexing. |
-| SIMD | Raw `V128` values, bit-preserving reinterpretation, signed and unsigned integer lane views, and `F16x8`, `F32x4`, and `F64x2` floating-point views. |
-| Control flow | `if` and `else if` expressions, imperative `while`, scalar-array `for`, `break` and `continue`, and opt-in `recursive fn`. |
-| Patterns | Exhaustive `match`, guarded and comma-separated alternatives with matching bindings, nested payload patterns, wildcard bindings, struct rest patterns and trailing tuple rest patterns. An ungrouped `if value is Pattern(binding)` exposes the binding in its `&&` guard and then block. |
-| Calls and generics | Positional calls, inferred or explicit `name::<Type>(value)` specializations, nested applied type expressions, and transparent aliases. Type parsing splits `>>` into two closers only in an applied type. |
+Only a field declared `mut` may be assigned after construction. A field or
+index assignment is a block item, not a general value expression. A struct may
+wrap one growable array when that array is its only field and the field is not
+`mut`; the wrapper then has the array's dynamic representation. Other direct
+aggregate storage of growable arrays is rejected.
 
-The parser tracks physical line endings and uses an iterative operator stack for binary expressions. Incomplete expressions can continue onto the next line. Arithmetic, comparisons, bitwise operators, shifts, short-circuit operators, and right-associative `**` keep their precedence. The lexer reads regular files through a 64 KiB window and interns token spellings used by the parser. An analysis pass collects module facts. A second pass optimizes and emits each retained body, with symbolic Wasm calls resolved when final function indices are available. Each demanded generic specialization uses the declaration's saved byte range. The limit is 256 function specializations per source file.
+### 3.4 Enums
 
-Context sets the type of an unsuffixed literal when it supplies a scalar hint. Outside that context, unsuffixed integers default to `I32` in `.dew` and `U32` in `.dw`. Decimal and exponent-form floats default to `F64`. `F32` and `F64` support addition, subtraction, multiplication, division, negation, and comparisons. Signed integer division truncates toward zero. Integer division by zero and signed quotient overflow trap. Integer addition, subtraction, multiplication, and nonnegative exponentiation wrap at the operand width. Before encoding, the compiler folds constant arithmetic, comparisons, shifts, and integer powers. Checks that can trap remain in the instruction stream.
-
-Native floating-point operations follow the host's floating-point environment. Native comparisons are quiet for quiet NaNs and signal invalid operation for signaling NaNs. Native arithmetic folds only when a small dyadic proof establishes an exact, normal, nonzero result under every rounding mode. Native comparisons fold for values that avoid denormal and NaN exceptions. Wasm folding uses Wasm floating-point rules.
-
-## Growable arrays and references
+An enum is a nominal tagged union with at most 256 variants. A variant is a
+unit variant, a tuple variant, or a named-field variant:
 
 ```dew
-let numbers: Array<U32> = [10]
-let first: Ref<U32> = &numbers[0]
-let saved: Array<Ref<U32>> = [first]
-numbers.push(20)
-numbers[numbers.length] = 30
-ref_set(saved[0], 42)
-assert(numbers[0] == 42 && numbers.length == 3)
+enum Answer<t> {
+  Missing
+  Found(t)
+  At { item: t, fallback: I32 }
+}
+
+let a: Answer<I32> = Answer::Found(42)
+let b: Answer<I32> = Missing
+let c: Answer<I32> = Answer::At::{ item: 7, fallback: 0 }
 ```
 
-Each array grows independently as storage permits. It supports `.push(value)`,
-`.length` (also `.len`), checked reads, indexed overwrites, and append by assigning at
-the current length. An index beyond the next element traps. `.push()` returns
-the new length. The existing `array_push(array, value)` returns the index assigned
-to the new element. Arrays can contain `Bool`, `U8`, `I32`, `U32`, `I64`,
-`U64`, and references to those element types.
+An expected enum type permits an unqualified variant. A qualified generic
+constructor may infer type arguments from its payload. A unit variant whose
+generic parameters cannot be inferred requires a concrete expected type.
 
-`&array[index]` and `array_ref(array, index)` create a checked `Ref<T>`. Use `ref_get` and `ref_set`
-to read and write the element, or compare references of the same type with
-`==` and `!=`. A reference follows its element through growth. Array arguments
-are still copied by value. Copying a reference preserves its identity. Rebinding
-a variable leaves references to its previous array valid until that storage's
-owning activation ends. A dereference after the owner expires traps. References
-can pass among Dew functions and live in aggregate fields or arrays.
+The tag occupies one scalar word. The payload layout is the maximum of the
+variant layouts. An enum or struct may have at most 256 fields in a single
+form, and its complete inline representation may not exceed 256 scalar words.
 
-Borrow a whole array with `&numbers` and pass it as `Ref<Array<U32>>` to share
-the backing storage with a Dew function. The borrow supports indexing, `.length`,
-and `.push()`. Mutations through the borrow are visible to its owner. The
-runtime validates the owner on each access, and an expired borrow traps.
+### 3.5 Aliases, generics, and `Self`
 
-`u32_pair(low, high)` packs two unsigned words into a `U64`.
-`u32_low(bits)` and `u32_high(bits)` extract them at the original width.
+`type Name = T` is a transparent alias. Aliases may have type parameters, may
+appear during generic inference, and do not create a distinct runtime type.
+Recursive alias cycles are rejected.
 
-## SIMD and loop optimization
+Structs, enums, aliases, and free functions may declare at most six type
+parameters. Generic routines are monomorphized. A call may infer arguments or
+give all of them explicitly:
 
-`simd_v128(low, high)` packs two `U64` halves in little-endian lane order. `reinterpret<F64x2>(bits)` or `reinterpret::<F64x2>(bits)` changes the lane interpretation while preserving all 128 bits. The cast emits no machine instruction. The lane views are `I8x16`, `U8x16`, `I16x8`, `U16x8`, `I32x4`, `U32x4`, `I64x2`, `U64x2`, `F16x8`, `F32x4`, and `F64x2`. Lowercase aliases are accepted.
+```dew
+fn identity<t>(value: t) -> t { value }
 
-`simd_u32x4(a, b, c, d)` packs four lanes in order. `simd_splat<T>(value)` broadcasts a scalar into a specified lane view. Plain `simd_splat(value)` uses the expected vector type when available and otherwise produces `U32x4`. `simd_extract(vector, lane)` and `simd_replace(vector, lane, value)` take an in-range literal index. Signed 8- and 16-bit lanes extract as sign-extended `I32`, unsigned 16-bit lanes extract as `U32`, and half-precision lanes extract as `F32`.
+let a = identity(42u32)
+let b = identity::<U64>(42)
+```
 
-`simd_add` and `simd_sub` operate lane by lane. `simd_mul` supports 16-, 32-, and 64-bit integer lanes and floating-point lanes. `simd_div` takes floating-point vectors. Integer arithmetic wraps at the lane width. `simd_sum` sums four 32-bit integer lanes with wraparound. `simd_and`, `simd_or`, and `simd_xor` operate on the bits of any 128-bit view.
+Inference uses parameter types, nested applied types, aliases, products,
+arrays, references, constructor payloads, and an expected result type. All
+parameters must resolve to concrete types. Conflicting or missing arguments
+are errors. A source file may demand at most 256 function specializations.
+Recursive generic aggregate expansion that changes its arguments is rejected.
 
-`F16x8` reinterpretation, bitwise operations, and extraction work on baseline x86-64, AArch64, RV64 with RVV, and core Wasm. The `-fp16` target variants add hardware or proposal conversions, splat, replace, and packed add, subtract, multiply, and divide. The native profiles require AVX-512 FP16 and VL on x86-64, FP16 on AArch64, and Zvfh on RV64. The Wasm profile requires the [WebAssembly FP16 proposal](https://github.com/WebAssembly/fp16/blob/main/proposals/half-precision/Overview.md).
+Inside a concrete `impl`, `Self` names the implementation type. `Self` takes
+no type arguments.
 
-Vector values can live in bindings and cross source-defined calls. Aggregate fields and host signatures use the existing storage and scalar ABI rules. The native SIMD targets use SSE2 on x86-64, Advanced SIMD on AArch64, and RVV 1.0 on RV64. Wasm uses `v128` and the core SIMD instructions.
+### 3.6 Arrays and references
 
-The compiler fully unrolls eligible single-block counted `while` loops with up to eight known iterations and a unit step. It also vectorizes zero-based `U8` sum, AND, OR, and XOR reductions over immutable byte sequences, including loops with a length computed before entry. These reductions preserve null checks, process 16 bytes per vector iteration, and handle the remainder one byte at a time. Ordinary loops can hoist an invariant byte-length check and eliminate offset bounds checks when an unsigned branch proves them. Wasm emits structured control flow for supported reducible CFG layouts.
+`Array<T>` is a growable, ordered sequence. Supported element types are
+`Bool`, `U8`, `I32`, `U32`, `I64`, `U64`, and the element or whole-array
+reference types supported by this profile.
+The historical bare `Array` spelling is an `Array<U32>` compatibility type.
+Floating-point, SIMD, byte-sequence, and general aggregate elements are not
+supported.
 
-## Storage and interoperability
+An array literal infers its element type from its first element or uses an
+expected array type. An empty literal therefore requires an expected type.
 
-Ordinary inline structs, enums, and tuples use bounded linear scratch storage. They can be passed by value and returned into a caller-owned destination. Struct field values are stored after their initializer expressions run in source order. A direct local alias or `self` receiver sees mutations of the same object. Ordinary by-value parameters receive a copy. Extracting a nested inline value copies it, while a chained field assignment updates the original inline slot.
+```dew
+let values: Array<I32> = [1, 2, 3]
+values.push(4)             // returns the new length
+values[0] = -1
+let n = values.length      // `.len` is equivalent
+```
 
-Strings and fixed byte arrays hold immutable contiguous bytes. Length and indexing operate on bytes. The contextual `null` literal represents an absent string or fixed array, and `== null` and `!= null` test for absence. Length and indexing trap on null, and indexing traps on an out-of-range index. Source-defined functions and aggregate fields can carry byte sequences. Exported and foreign signatures use scalar numeric and Boolean values. Exact-layout records also accept `u64` fields.
+Indexing is checked. Assigning at exactly the current length appends; assigning
+beyond that position traps. `array_push(array, value)` returns the zero-based
+index written, while `.push(value)` returns the new length. `for` and indexed
+operations observe logical elements rather than backing words.
 
-Recursive layout edges use checked handles to snapshots in a per-invocation linear arena. Copies can share those snapshots, and a chained assignment copies the boxed path before mutating it. Extracting a nested aggregate produces a detached value whether the field is inline or boxed. The arena holds up to 256 nodes of up to 256 scalar words each. A recursive call cycle must contain a `recursive fn` entry, and the runtime allows at most 64 live marked entries. Expanding generic recursion and cyclic aliases produce compile errors. Exhausted arenas and recursion depth trap.
+`Ref<T>` is either an element reference for a supported scalar `T` or a borrow
+of an `Array<T>`. `&array[index]` and `array_ref` create an element reference.
+`&array` creates a borrowed array view. `ref_get` and `ref_set` access an
+element reference; ordinary indexing, `.len`, and `.push` work through a
+borrowed array view.
 
-A scalar `pub fn` can use the native or Wasm host ABI. A public aggregate signature is usable inside the compilation unit. The fixture hosts invoke scalar `pub fn main()` when a Stage 1 `run` export is absent. Stage 1 roots, exact-layout records, callbacks, and native code-page operations continue to use the [Stage 0 contracts](stage-0.md).
+A reference contains checked identity, not a raw address. It follows an array
+element when the backing allocation grows. Copying a reference preserves its
+identity, and references of the same type compare by identity with `==` and
+`!=`. Rebinding an owner does not immediately destroy the previous storage;
+it remains live until its owning activation unwinds. Each access validates the
+owner and traps if the reference is stale. A function may return a reference
+into caller-owned storage, but a reference into its own temporary storage will
+be stale after return and traps when used.
 
-The Dew-written compiler accepts top-level package imports such as
-`import { add } from "../math/package.dew";`. Every function declared in a
-dependency can be selected and called by its name. A project can gather its
-own files with `import "lib/math.dew";`. Those files share one project scope.
-The Goose bootstrap takes a single source file. Traits and their implementations, generic impls
-and method-local generics, derives, closures, general iterator protocols, functional
-loop expressions, and package tooling remain outside this compatibility profile.
-The byte-sequence API provides construction, length, and indexing. Inline aggregate
-layouts and match coverage have profile limits. A refutable payload pattern needs a
-full variant arm or a catchall to prove coverage.
+References may be passed among Dew functions and stored in supported arrays or
+aggregate fields. They are rejected at foreign and exported ABI boundaries.
 
-[The executable compatibility fixture](../fixtures/reference.dew) and [the scalar and byte-sequence fixture](../fixtures/scalars.dew) return 42 on both targets. The checker also exercises type and constructor errors, non-exhaustive matches, incompatible pattern bindings, and recursion and arena exhaustion.
+### 3.7 Byte sequences
+
+`String` and `[U8; N]` are immutable contiguous byte sequences. A fixed byte
+array length is part of its type. A contextual list such as `[0, 255]` may
+construct a fixed byte array when `[U8; 2]` is expected.
+
+`.len` returns the byte count and `value[index]` returns `U8`. Mutation is not
+supported. `null` represents an absent byte sequence; without an expected
+fixed-array type it is a null `String`. Equality and inequality on byte
+sequences are defined only when one operand is `null`; there is no content
+comparison operator. Length or indexing on `null`, and out-of-range indexing,
+trap.
+
+## 4. Bindings, blocks, and evaluation
+
+`let` creates a binding that cannot be reassigned. `let mut` and `var` create a
+binding that may be reassigned; the two forms are equivalent in this profile.
+Binding immutability does not freeze referenced contents, mutable struct
+fields, or a growable array.
+
+```dew
+let fixed = 1
+let mut changing = 2
+changing = changing + fixed
+```
+
+A block is a sequence of items surrounded by braces. Its value is its final
+expression when that expression is not terminated as a statement. Otherwise
+its value is `Unit`. Leaving a block removes its local names. Reaching a
+statement after an unconditional return, break, or continue is an error.
+
+Arguments, constructor fields, operands, and array literal elements evaluate
+left to right. `&&` and `||` short-circuit. Assignment first evaluates the
+right-hand side and then replaces the binding or selected storage.
+
+Ordinary scalar values copy. Direct local aliases of a dynamic aggregate or
+array refer to the same local object. By-value function parameters receive a
+copy of dynamic arguments after every argument expression has been evaluated.
+An instance method's `self` receiver is the exception: it refers to the
+receiver so a `mut` field assignment is visible to the caller. Extracting a
+nested aggregate field produces a detached value; a chained field assignment
+updates the original path.
+
+## 5. Expressions and operators
+
+Primary expressions include literals, local names, calls, constructors,
+parenthesized expressions and products, arrays, field and index access, `if`,
+and `match`. `if` and `match` are expressions. Function calls and indexed
+access may be followed by field or method syntax on the same physical
+expression.
+
+Unary `+`, `-`, `!`, and `&` have higher precedence than the binary operators.
+Binary precedence from lowest to highest is:
+
+| Precedence | Operators | Associativity |
+| --- | --- | --- |
+| 1 | `||` | left, short-circuit |
+| 2 | `&&` | left, short-circuit |
+| 3 | `|` | left |
+| 4 | `^` | left |
+| 5 | `&` | left |
+| 6 | `==`, `!=` | non-chaining |
+| 7 | `<`, `<=`, `>`, `>=`, `is` | non-chaining |
+| 8 | `<<`, `>>` | left |
+| 9 | `+`, `-` | left |
+| 10 | `*`, `/`, `%` | left |
+| 11 | `**` | right |
+
+Comparison operators cannot be chained. `is` takes a pattern on its right,
+not a normal expression.
+
+Integer addition, subtraction, multiplication, negation, and nonnegative
+exponentiation wrap at the operand width. Shift counts are masked to 3, 5, or
+6 low bits for `U8`, 32-bit, or 64-bit operands. Right shift is arithmetic for
+signed integers and logical otherwise. A negative signed exponent traps.
+
+Integer division truncates toward zero. Division by zero and the minimum
+signed value divided by `-1` trap. Signed remainder is derived from that
+truncating quotient and has the dividend's sign. Floating point supports
+addition, subtraction, multiplication, division, negation, equality, and
+ordering. Bitwise and remainder operators require integers.
+
+The compiler folds operations only when doing so preserves target behavior and
+required traps. Native floating-point folding is restricted to results proven
+independent of the host rounding mode and exception behavior; Wasm folding
+uses WebAssembly floating-point rules.
+
+`reinterpret<VectorType>(value)` and `reinterpret::<VectorType>(value)` change
+only the SIMD lane view and preserve all 128 bits. They are not general-purpose
+numeric casts.
+
+## 6. Functions, calls, methods, and recursion
+
+A function returns its trailing block value or a value supplied to `return`.
+Bare `return` returns `Unit`. Every reachable path of a non-`Unit` function
+must produce the declared type. Calls are positional and may have a trailing
+comma.
+
+Free functions may be used with dot-call syntax when the receiver is their
+first argument. Concrete inherent methods are declared in an `impl`:
+
+```dew
+struct Box<t> { mut value: t }
+type Counter = Box<U32>
+
+impl Counter {
+  fn get(self) -> U32 { self.value }
+  fn make(value: U32) -> Self { Box::{ value: value } }
+}
+
+let a = Counter::make(42)
+let b = a.get()
+```
+
+`self` must be the first parameter of an instance method. Its type may be
+omitted or must match the concrete implementation owner. A method without
+`self` is called with type-qualified syntax. An `impl` owner is a concrete
+resolved type; generic impl blocks and method-local type parameters are not
+supported.
+
+Recursion is opt-in. Every call-graph cycle must cross at least one function
+declared `recursive fn`. Entering a marked recursive function increments a
+checked runtime depth, and at most 64 marked entries may be live. Direct and
+mutual cycles that do not cross a marked entry are compile errors.
+
+## 7. Control flow
+
+### 7.1 Conditional expressions
+
+`if` requires `Bool`, unless its condition is the special pattern form
+described below. With `else`, both reachable branches must produce the same
+type. Without `else`, the result is `Unit`. `else if` is accepted.
+
+```dew
+let magnitude = if value < 0 { -value } else { value }
+```
+
+The target conditional form is limited to:
+
+```dew
+const if native { ... } else { ... }
+```
+
+It is a block item, not a general expression. The active branch is compiled
+for a native target and the other branch for Wasm. The inactive branch must
+have balanced braces and closed strings, but is otherwise skipped rather than
+type-checked.
+
+### 7.2 Loops
+
+`while condition { ... }` requires a Boolean condition. `for name in array {
+... }` iterates a scalar array or borrowed scalar-array view from index zero to
+the length captured before the loop. The loop variable is an immutable
+pattern binding. General ranges and iterator protocols are not supported.
+
+`break` exits the innermost loop and `continue` enters its next iteration.
+They do not carry values. Mutated outer bindings are joined at loop headers
+and exits with their declared types.
+
+### 7.3 Match expressions
+
+`match` is exhaustive and value-producing:
+
+```dew
+fn result(value: Answer<I32>) -> I32 {
+  match value {
+    Found(number), At { item: number, ... } if number >= 0 => number
+    Missing => 0
+    _ => -1
+  }
+}
+```
+
+Patterns are:
+
+```text
+pattern = literal
+        | identifier
+        | "_"-prefixed-identifier
+        | "(" patterns ")"
+        | struct-name "{" field-patterns "}"
+        | variant
+        | enum-name "::" variant
+        | variant "(" patterns ")"
+        | variant "{" field-patterns "}"
+```
+
+A plain identifier binds the whole value unless it identifies an enum variant
+in the scrutinee type. `_` and every `_`-prefixed name are wildcards. Literal
+patterns support integers and Booleans. Product, struct, and enum patterns may
+nest.
+
+A tuple pattern must account for every payload item. A trailing `...` accounts
+for all remaining tuple items. A named-field pattern must name every field
+unless it contains one `...`. `field` is shorthand for `field: field`.
+
+Comma-separated pattern alternatives share one arm. Every alternative must
+bind exactly the same names with the same types. A guard follows the patterns
+with `if`; it must be `Bool`, may use the pattern bindings, and may not assign
+to an outer local. Guards do not contribute to exhaustiveness.
+
+For an enum or `Bool`, complete unguarded variants establish exhaustiveness.
+A payload pattern that tests only part of a variant does not cover the full
+variant; another complete arm or catchall is required. Scalar and aggregate
+matches other than enum and `Bool` require a catchall. Duplicate complete
+coverage and arms after complete coverage are errors. An empty enum needs no
+arm.
+
+All reachable arm results have one type. An arm body may be an expression, a
+block, or an immediate `return`.
+
+### 7.4 Pattern tests
+
+`value is Pattern` produces `Bool`. Bindings from a standalone pattern test do
+not escape the test. The conditional form exposes bindings in its optional
+guard and then block:
+
+```dew
+if value is Answer::Found(number) && number > 0 {
+  number
+} else {
+  0
+}
+```
+
+This form is ungrouped: the `is` belongs directly to the `if` condition. The
+guard short-circuits after a successful pattern and may not assign to outer
+locals.
+
+## 8. Built-in operations
+
+The compatibility profile exposes built-ins used by its fixtures and compiler:
+
+- Arrays: `array`, `array_get`, `array_set`, `array_push`, `array_length`,
+  `array_ref`, `ref_get`, and `ref_set`.
+- Exact roots: `append`, `load`, `borrow`, `read`, `length`, and `emit`.
+- Layout constants: `size`, `align`, and `offset`.
+- Checks and word operations: `assert`, `depth`, `signed_less`, `u32_pair`,
+  `u32_low`, and `u32_high`.
+- SIMD: `simd_v128`, `simd_u32x4`, `simd_splat`, `simd_extract`,
+  `simd_replace`, `simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_sum`,
+  `simd_and`, `simd_or`, `simd_xor`, and `reinterpret`.
+- Native code capability operations: `code_alloc`, `code_write_stub`,
+  `code_publish`, `code_call`, `code_unlease`, and `code_release`.
+
+`assert(false)` traps. `u32_pair(low, high)` joins two `U32` words into a
+`U64`; `u32_low` and `u32_high` split it.
+
+The SIMD arithmetic operations work lane by lane. Integer lanes wrap.
+`simd_div` is floating-point only; `simd_mul` supports 16-, 32-, and 64-bit
+integer lanes and floating lanes. Extracted signed 8- and 16-bit lanes are
+sign-extended to `I32`; unsigned 16-bit lanes produce `U32`; `F16` lanes
+produce `F32`. Extract and replace lane indices must be in-range literals.
+
+The baseline targets support bit-preserving `F16x8` storage,
+reinterpretation, bitwise operations, and extraction. Targets suffixed
+`-fp16` enable the target's half-precision arithmetic and conversion profile:
+AVX-512 FP16 and VL on x86-64, FP16 on AArch64, Zvfh on RV64, or the
+WebAssembly FP16 proposal.
+
+Native code capabilities are unavailable in Wasm and compile-time selection
+must keep them out of an active Wasm branch. A page moves from writable to
+read/execute on publication. The execution lease must remain live during a
+call, and a leased page cannot be released. These capabilities are scoped to
+one runtime context and cannot appear in source signatures or escape in a
+return.
+
+`share` has no successful form in this profile. Ordinary owner references are
+rejected, and other uses report that shared storage is unavailable.
+
+## 9. Memory and ownership model
+
+Dew has no general garbage collector, tracing heap, destructors, or implicit
+resource finalization. Storage is divided into independent bounded regions
+with checked handles. A trap terminates or poisons the active runtime context;
+it does not unwind Dew frames.
+
+### 9.1 Scalars and inline aggregates
+
+Scalars are carried directly. Ordinary structs, enum payloads, and products
+are sequences of 32-bit scalar words. A 64-bit scalar or byte-sequence
+descriptor occupies two words. Recursive aggregate edges are represented by
+checked handles rather than unbounded inline expansion.
+
+Nonrecursive aggregate temporaries use activation scratch storage. A function
+records the scratch top on entry and restores it on every normal return.
+Dynamic return values use a caller-owned destination allocated below argument
+copies, so the destination survives the callee's restore. There are 64 scratch
+slots per runtime context. Each slot begins with 256 inline words; a growable
+array may acquire a larger power-of-two backing extent. Exhaustion traps.
+
+Recursive aggregate snapshots use a separate linear arena. It holds at most
+256 nodes, each no larger than 256 scalar words, for the command invocation.
+Copies may share a published recursive snapshot. A chained write copies the
+boxed path before changing it, so another copy retains its prior value.
+Extracting a nested aggregate returns a detached snapshot.
+
+### 9.2 Arrays and references
+
+Each growable array owns one scratch slot and grows independently. Its checked
+handle is meaningful only in the current runtime context and while its slot is
+live. Array values are not raw pointers. Element and whole-array references
+encode the slot identity and validate it at every access. Growth preserves the
+identity; slot reuse changes a serial so stale references cannot alias a new
+array accidentally.
+
+There is no individual array deallocation or shrink operation. Normal function
+return releases every scratch slot above the function's mark at once. A by-
+value dynamic argument is copied into call-scoped scratch storage. A borrowed
+`Ref<Array<T>>` shares the caller's storage instead.
+
+### 9.3 Roots, literal bytes, and output
+
+Exact roots are append-only linear regions separate from activation scratch.
+Native runtimes reserve and commit them in 64-KiB granules. A Wasm object
+exports one linear memory per root. Root contents remain live for the command
+and are released with the runtime context.
+
+Literal bytes live in immutable target data. Wasm uses a dedicated fixed-size
+memory when byte data is present. Serialized `emit` output is staged in a
+64-KiB buffer and is written only after a successful top-level return.
+
+### 9.4 Multiple stacks and memories
+
+The machine call stack, Dew scratch-slot stack, recursive arena, exact roots,
+and callback-depth stack are separate resources. Exhausting one does not
+silently consume another. The callback stack has 32 permits and the marked
+recursion stack has 64 entries.
+
+The emitted Wasm object uses the multi-memory proposal: zero or more root
+memories, a scratch memory, an optional literal-byte memory, and an optional
+recursive-arena memory. The linked checked runtime has its own memory and
+mediates access to the application memories through typed imports. Linear
+memory may grow but does not shrink; freed runtime scratch extents are reused.
+
+The native representation provides the same logical separation with virtual
+memory reservations and the native call stack. The safe source profile exposes
+neither raw addresses nor an operation that converts a checked handle into a
+pointer.
+
+### 9.5 Threads and callbacks
+
+One runtime context has one owner thread. Ordinary references, scratch handles,
+and code capabilities cannot cross agents or threads. The current guest
+profile has no worker runtime, shared memory, atomics, or blocking waits.
+
+Before an `extern callback fn` call, the runtime arms one synchronous callback
+permit. A callback must re-enter on the owner thread before the foreign call
+returns and consumes that permit once. Idle, replayed, wrong-thread, and
+unpermitted callback attempts return `U32.max` without entering Dew. Foreign
+unwinding through Dew is outside the contract.
+
+## 10. Runtime and binary contract
+
+### 10.1 Generated object ABI
+
+The native compiler writes deterministic little-endian ELF64 relocatable
+objects for machine IDs 62 (x86-64), 183 (AArch64), and 243 (RV64). Source
+definitions use `dw_` native symbols, host declarations use `dh_`, and checked
+runtime services use `dd_`. Public scalar functions use the target's Dew ABI;
+on Windows x86-64 the Dew ABI deliberately remains System V, so a Win32 API
+call needs an ABI shim.
+
+The compiler supports at most six source parameters. A dynamic result uses a
+hidden caller-owned destination. Native stack alignment is 16 bytes at runtime
+boundaries. The common bridge checks alignment and preserves the required
+callee-saved register bank for x86-64, AArch64, and RV64.
+
+A Wasm object imports checked services from module `rt` and source-declared
+foreign functions from module `host`. Public scalar functions are exported by
+their source names. Root memories, `$scratch`, and optional `$arena` are
+exported for the checked host. WebAssembly source imports in the binary import
+section are host ABI entries and must not be confused with source-file imports.
+
+### 10.2 Native platform interface files
+
+`runtime/platform.zig` is the native OS contract. A platform implementation
+provides:
+
+| Symbol | Requirement |
+| --- | --- |
+| `dd_os_reserve(size, code)` | Reserve a stable, inaccessible 64-KiB-granular range. |
+| `dd_os_commit(address, size, code)` | Make a reserved range read/write. |
+| `dd_os_publish(address, size)` | Synchronize instructions as needed and make prepared code read/execute. |
+| `dd_os_release(address, size)` | Release the complete reservation. |
+| `dd_os_write(fd, address, size)` | Write bytes; `-4` is the normalized interrupted result. |
+| `dd_os_exit(status)` | Terminate the process; runtime traps use status 70. |
+| `dd_os_thread_key()` | Return a stable identity for the current thread. |
+
+The common wrapper retries interrupted and partial writes until the full byte
+span has been written or an error occurs.
+
+The per-architecture and per-OS files are part of the runtime contract:
+
+- `runtime/linux/x86_64.S`, `aarch64.S`, and `riscv64.S` provide libc-free
+  startup, thread identity, memory syscalls, output, and exit. AArch64 performs
+  explicit instruction-cache maintenance; RV64 uses `riscv_flush_icache`.
+- `runtime/linux/entries.S` binds optional Dew entry points and
+  `runtime/bridge.S` supplies the architecture-specific checked call bridge
+  and code-stub template.
+- `runtime/macos/platform.zig` uses libSystem, `MAP_JIT`, pthread identity, and
+  instruction-cache invalidation. Its linked hosts are x86-64 and AArch64.
+- `runtime/windows/platform.zig` uses kernel32 reservation, protection,
+  instruction-cache, console, process, and thread services. The verified host
+  is x86-64; an AArch64 link target exists but is not in the verified CI host
+  matrix.
+- `runtime/linux/compiler_io.S`, `runtime/macos/compiler_io.zig`, and
+  `runtime/windows/compiler_io.zig` implement seekable source input for a
+  self-hosted compiler executable. They are compiler-driver interfaces, not
+  language intrinsics.
+
+The checked policy and memory rules remain in `runtime/checked.zig`; platform
+files do not redefine Dew ownership or trap semantics.
+
+### 10.3 WebAssembly command linking
+
+`scripts/link_wasm.py` links a compiled Dew Wasm object, the checked runtime, a
+generated multi-memory adapter, and a command adapter. WABT and Binaryen are
+used for composition and dead module-element removal.
+
+Without an option, the command binds WASI Preview 1 and leaves only these OS
+imports:
+
+```text
+wasi_snapshot_preview1.fd_write
+wasi_snapshot_preview1.proc_exit
+```
+
+Passing `--facet` selects the Facet 0.1 binding instead:
+
+```text
+facet.stdio_stdout
+facet.stdio_stderr
+facet.fd_write_mem32
+facet.proc_exit
+```
+
+Both forms export `_start` and `memory`, and the host-I/O memory must be memory
+zero. The command adapter invokes `run(U32) -> U32` when present, otherwise
+`main() -> U32`, then exits with the returned status contract.
+
+`--compiler-host` links the seekable Dew compiler driver. It adds WASI argument,
+path-open, file-stat, positional-read, and close imports. Compiler-host linking
+is WASI-only and cannot be combined with `--facet`. The Facet flag changes the
+command's OS binding; it does not change Dew syntax, types, or generated
+application semantics.
+
+### 10.4 Entry and trap behavior
+
+A native linked program selects `run(U32) -> U32` when available or a
+zero-argument `main` otherwise. Wasm command linking follows the same choice.
+The runtime verifies that the top-level activation leaves no scratch slots,
+callback frames, recursion entries, or live native code capability. Runtime
+traps write a `trap: ...` diagnostic and use process status 70 natively. A
+trapped embedded Wasm context is poisoned and must not be reused.
+
+## 11. Compiler limits and deterministic output
+
+The compatibility limits are observable compile-time or runtime checks, not
+suggestions:
+
+| Resource | Limit |
+| --- | --- |
+| Function ABI parameters | 6 |
+| Type parameters or applied type arguments | 6 |
+| Generic function specializations per source file | 256 |
+| Product fields | 32 |
+| Struct fields or one variant's payload fields | 256 |
+| Enum variants | 256 |
+| Inline aggregate size | 256 scalar words |
+| Function basic blocks | 512 |
+| Expression operator nesting | 64 pending operators |
+| Exact roots per module | 8 |
+| Exact-root reserved extent | 32 64-KiB pages each |
+| Scratch slots per context | 64 |
+| Recursive arena nodes | 256 |
+| Marked recursive entries | 64 live |
+| Callback permits | 32 live |
+
+The implementation reads bootstrap sources through a 64-KiB window. The
+self-hosted compiler caches four 32-KiB windows across a joined project. These
+window sizes affect memory use, not token or declaration boundaries.
+
+Compilation collects all declarations before checking bodies. The parser emits
+SSA directly, the analyzer validates all source bodies and derives module
+facts, and reachability retains exported or callback roots plus their callees.
+Native and Wasm back ends consume the same typed semantics. A compiler change
+that is not expressly intended to change emitted code must retain byte parity
+across bootstrap, self-hosted, native-hosted, and Wasmtime builds.
+
+## 12. Explicit non-goals of this compatibility profile
+
+The following are intentionally outside the profile:
+
+- **Traits.** There are no trait declarations, trait bounds, trait objects,
+  vtables, or `impl Trait for Type`. Only concrete inherent `impl` blocks exist.
+- **Source imports.** Source code does not choose or load another source file.
+  Build tooling joins files into one module. WebAssembly function imports and
+  `extern fn` are host ABI mechanisms, not source imports.
+- **Namespaces.** Joined declarations share one module scope. There is no
+  namespace declaration, module qualifier, or source alias. `::` selects an
+  enum variant, a concrete type method, or explicit generic arguments.
+- **Closures.** Blocks are control-flow expressions, not storable function
+  values. Functions cannot capture locals. There are no lambda expressions or
+  closure environments.
+- **Derives.** There is no derive attribute or automatically generated equality,
+  ordering, formatting, cloning, or serialization implementation.
+- Generic impl blocks, method-local generics, general iterator protocols,
+  loop expressions with yielded values, exceptions, destructors, a general
+  allocator, general-purpose casts, threads, shared memory, and atomics.
+
+These exclusions are compatibility commitments. A future feature is not part
+of this profile merely because another Goose-like language has it.
+
+## 13. Current implementation discrepancies and driver extensions
+
+The source compatibility profile above deliberately excludes source imports.
+At revision `c70845d0b06a947211f60df384609d830b8d53ea`, the self-hosted compiler still
+contains a legacy project loader that recognizes:
+
+```dew
+import "relative.dew"
+import { selected, Names } from "../project/package.dew"
+```
+
+The loader opens relative files, appends each file to a virtual source stream
+with a separating line break, and supports selective names across separately
+identified projects. The self-host compiler is itself listed through these
+legacy directives in `self_host/compiler.dew`, and the parity harness tests
+that behavior.
+
+That loader behavior is real and must not be described as rejected by the
+current executable. It is nevertheless a driver extension outside this
+language profile: new portable Dew source must be supplied as a joined module
+and must not depend on `import`, selective project visibility, import aliases,
+or package layout. This is the known owner-ruling/implementation discrepancy;
+the implementation is unchanged by this specification.
+
+The Goose bootstrap has a second compatibility convenience: when compiling a
+`.dew` file, it installs small generic `Option<t>` and `Result<t, e>` enum
+declarations if those names are otherwise unused. The self-hosted front end
+does not define that prelude as a general language facility. Portable modules
+must declare the types they use rather than relying on bootstrap injection.
+
+[Executable aggregate and pattern fixture](../fixtures/reference.dew),
+[generic function fixture](../fixtures/generic-functions.dew),
+[generic type fixture](../fixtures/generic-types.dew), and
+[runtime platform contract](runtime-platform.md) provide implementation
+examples for this specification.
