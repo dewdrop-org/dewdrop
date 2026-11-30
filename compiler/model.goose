@@ -130,6 +130,10 @@ let VectorReinterpret = 64;
 let VectorReplace = 65;
 let VectorDivide = 66;
 let FailGuard = 67; // Lowering only. The reason is in a.
+let DenseMatch = 68;
+
+struct DenseMatchTable { count: i64, fallback: i64, cases: i64[16] }
+var dense_match_tables: DenseMatchTable[>..<] = [];
 
 fn vector_instruction(op: i64) -> bool {
     return (op >= VectorPack && op <= VectorXor) || (op >= VectorReinterpret && op <= VectorDivide);
@@ -240,6 +244,7 @@ fn release_function_ir(account: bool) {
     phi_values.resize(0);
     phi_bindings.resize(0);
     edge_values.resize(0);
+    dense_match_tables.resize(0);
 }
 
 var rt_reserve = -1;

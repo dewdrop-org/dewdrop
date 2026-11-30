@@ -735,7 +735,7 @@ fn can_discard(node: InstructionNode) -> bool {
            op == Rebrand || op == IsNull || op == Negate || op == BitAnd || op == BitOr || op == BitXor ||
            op == ShiftLeft || op == ShiftRight || op == ExtractLow32 || op == ExtractHigh32 ||
            op == Join64 || op == Float32FromBits || op == ShiftRightImmediate || op == KeepLowBits ||
-           vector_instruction(op) || op == ReduceBytes;
+           vector_instruction(op) || op == ReduceBytes || op == DenseMatch;
 }
 
 fn demand_value(input: i64) {

@@ -547,6 +547,19 @@ fn dense_match_width(cases: const ScalarMatchCase[:]) -> i64 {
     return if width * cases.len <= 64 { width } else { -1 };
 }
 
+fn dense_match_switch(value: i64, cases: const ScalarMatchCase[:], fallback: i64, token: i64) -> i64 {
+    if native_target || definition(value).op == Constant { return -1; }
+    let first = cases[0].key;
+    let span = cases[cases.len - 1].key - first + 1;
+    if span > 16 || span > 2 * cases.len { return -1; }
+    var entries = [fallback; 16];
+    for item in cases { entries[item.key - first] = item.value; }
+    let table = dense_match_tables.len;
+    dense_match_tables.push(DenseMatchTable { count: span, fallback: fallback, cases: entries });
+    let index = append_instruction(Subtract, Int, [value, constant(first, token)], 0, 0, token);
+    return append_instruction(DenseMatch, Int, [index], table, 0, token);
+}
+
 fn dense_match(value: i64, cases: const ScalarMatchCase[:], width: i64,
                join: i64, state: Snapshot, token: i64) -> i64 {
     let first = constant(cases[0].key, token);
@@ -581,7 +594,6 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
     if value < 0 { fail(token, "match scrutinee does not return a value"); }
     let ty = values[value].ty;
     let state = snapshot(bindings.len);
-    let join = value_join(state);
     var covered: bool[256] = [false; 256];
     var total = 0;
     let form_count = if enum_type(ty) { shapes[ty - CompositeBase].count }
@@ -597,6 +609,11 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
         let default_value = scalar_match_cases(cases);
         if default_value >= 0 {
             let width = dense_match_width(cases[..]);
+            if width < 0 {
+                let selected = dense_match_switch(value, cases[..], default_value, token);
+                if selected >= 0 { saved_values.resize(state.first); return selected; }
+            }
+            let join = value_join(state);
             let fallback = if width >= 0 { dense_match(value, cases[..], width, join, state, token) }
                            else {
                                let miss = new_block();
@@ -612,6 +629,7 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
         }
         lexer = saved;
     }
+    let join = value_join(state);
     let shared_tag = shared_parameter_tag(value);
     while !accept("}") {
         let at_arm = token_offset();

@@ -143,6 +143,20 @@ fn wasm_store_edge(jump: InstructionNode) {
     }
 }
 
+fn wasm_dense_match(node: InstructionNode) {
+    let table = dense_match_tables[node.a];
+    w(0x02); w(0x7f);
+    for label in table.count + 1 { w(0x02); w(0x40); }
+    wasm_value(operand(node, 0));
+    w(0x0e); w_index(table.count);
+    for label in table.count + 1 { w_index(label); }
+    for label in table.count {
+        w(0x0b); w_const(table.cases[label]);
+        w(0x0c); w_index(table.count - label);
+    }
+    w(0x0b); w_const(table.fallback); w(0x0b);
+}
+
 recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block: i64) {
     let node = emitted_node(index);
     if node.op == Removed { return; }
@@ -151,6 +165,7 @@ recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block
     if node.op == Parameter { local_get(node.a); }
     else if vector_instruction(node.op) { wasm_vector(node, values[result].ty); }
     else if node.op == ReduceBytes { wasm_reduce_bytes(node); }
+    else if node.op == DenseMatch { wasm_dense_match(node); }
     else if node.op == Unreachable { w(0x00); }
     else if node.op == FailGuard { w_const(node.a); wasm_call(rt_numeric_trap); w(0x1a); }
     else if node.op == ShiftRightImmediate || node.op == KeepLowBits {

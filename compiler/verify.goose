@@ -316,6 +316,11 @@ fn verify_function(fn_id: i64, record_calls: bool, prepare: bool = true) {
                 }
             } else if vector_instruction(node.op) {
                 verify_vector(node, result);
+            } else if node.op == DenseMatch {
+                invariant(!native_target && node.count == 1 && a < dense_match_tables.len &&
+                          values[operand(node, 0)].ty == Int && result >= 0 && values[result].ty == Int);
+                let table = dense_match_tables[a];
+                invariant(table.count >= 3 && table.count <= table.cases.len);
             } else if node.op == ReduceBytes {
                 invariant(node.count == 2 && result >= 0);
                 if byte_count_reduction(a) { invariant(values[result].ty == Int); }
