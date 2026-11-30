@@ -640,7 +640,9 @@ class Checker:
         if b"dd_power64" in native_body("dead_power"):
             raise AssertionError("unused unsigned power must disappear")
         record = native_body("record_check")
-        if b"dd_check" in record or record.count(b"dd_field_address") != 1:
+        if b"dd_check" in record or record.count(b"dd_field_address") != 3:
+            raise AssertionError("fresh record IDs must reuse the reservation and retain native address validation")
+        if b"i32.load" in wasm_body("record_check"):
             raise AssertionError("fresh record fields must forward from their verified initialization")
         if b"dd_mark" in native_body("scratchless") or b"dd_restore" in native_body("scratchless"):
             raise AssertionError("private scratch-free function retained bookkeeping")
