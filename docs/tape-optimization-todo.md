@@ -172,6 +172,8 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
 - [ ] **31. Specialize private bodies by argument values.** Create bounded clones when conflicting caller constants would otherwise merge to unknown. A helper called with two constant mode values can drop the mode branch in each clone. Require a meaningful simplification and enforce a module clone budget. Value specialization complements generic type specialization. [Goose module solver](../compiler/module_flow.goose#L133) · [Dew generic routines](../self_host/generic_routines.dew)
 
+  - 2026-11-30. Blocked. Both constant-mode call sites still target the same private function and the callee keeps its branch. The byte-exact Wasm probes each return 42 and call separate host arms in order 1, 2. Goose’s solver merges the two call inputs into a single routine location and Dew’s clone table keys only on type arguments. Value-keyed clones need a per-call parameter proof and code-generation identity so retained effects, recursion flags and reachability follow each distinct body. Bootstrap parity, native self-host rebuild, and Wasmtime fixed point passed. Evidence: `build/todo-evidence/31-value-specialization`.
+
 - [ ] **32. Infer transitive scratch-frame requirements.** Propagate scratch requirements through private calls so scalar helper chains can omit redundant marks and restores. Keep observable export-entry checks, callback boundaries, and recursion depth behavior. [Goose scratch proof](../compiler/effect_proofs.goose#L261) · [Dew frame planning](../self_host/scalar_tape.dew#L753)
 
 ## Lowering and compiler cost
