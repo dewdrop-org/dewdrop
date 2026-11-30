@@ -14,7 +14,7 @@ ZIG ?= zig
 SELF_HOST_PLATFORM ?= linux-x86_64
 SELF_HOST_EXE ?= build/dewdrop-dew
 
-.PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native
+.PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild
 
 all: build/dewdrop
 
@@ -54,3 +54,8 @@ self-host: build/dewdrop
 check-self-host-native: self-host
 	$(PYTHON) scripts/check_self_host_native.py --oracle build/dewdrop --compiler "$(SELF_HOST_EXE)" \
 		--report build/self-host-measurements.json
+
+check-self-host-rebuild: self-host
+	$(PYTHON) scripts/check_self_host_native.py --oracle build/dewdrop --fixtures build/self-rebuild/fixtures
+	$(PYTHON) scripts/check_self_host_wasm.py --compiler "$(SELF_HOST_EXE)" --zig "$(ZIG)" \
+		--fixtures build/self-rebuild/fixtures --output build/self-rebuild

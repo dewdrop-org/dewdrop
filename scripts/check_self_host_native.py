@@ -14,6 +14,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+SELF_SOURCE = "complete-compiler"
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -54,6 +55,8 @@ REJECTED = {
     "immutable-assignment": ("pub fn main()->U32 { let x=1u32; x=2; x }\n", None),
     "assignment-type": ("pub fn main()->U32 { var x=1u32; x=true; x }\n", None),
     "break-outside-loop": ("pub fn main()->U32 { break; }\n", "break"),
+    "nonexhaustive-match": ("pub fn main(x:U32)->U32 { match x { 42 => 1 } }\n", None),
+    "duplicate-match-pattern": ("pub fn main(x:U32)->U32 { match x { 1, 1 => 2; _ => 3 } }\n", None),
 }
 
 
@@ -450,7 +453,7 @@ def run(command, source, output, monitor):
         return process.returncode, elapsed, rss, diagnostic
 
 
-def check(compiler, directory, samples, output_path, launcher=()):
+def check(compiler, directory, samples, output_path, launcher=(), rebuild=False):
     report = {}
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-check-") as tmp:
         actual = Path(tmp) / "output.wasm"
@@ -459,7 +462,8 @@ def check(compiler, directory, samples, output_path, launcher=()):
             monitor = Path(tmp) / "measure-process"
             subprocess.run((os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
                             ROOT / "scripts" / "measure_process.c", "-o", monitor), check=True)
-        for name in CASES:
+        cases = (*CASES, SELF_SOURCE) if rebuild else CASES
+        for name in cases:
             source = directory / (name + ".dew")
             expected = (directory / (name + ".wasm")).read_bytes()
             measurements = []
@@ -494,6 +498,7 @@ def main():
     parser.add_argument("--compiler", type=Path, help="check this native executable")
     parser.add_argument("--fixtures", type=Path, help="persist prepared fixtures or use existing fixtures")
     parser.add_argument("--launcher", action="append", default=[], help="prefix the test executable command")
+    parser.add_argument("--rebuild", action="store_true", help="also compare the complete compiler from prepared fixtures")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -501,13 +506,15 @@ def main():
         parser.error("specify --oracle or --compiler and at least one sample")
     if not args.fixtures and not (args.oracle and args.compiler):
         parser.error("specify --fixtures when preparing and testing separately")
+    if args.rebuild and not (args.compiler and args.fixtures):
+        parser.error("--rebuild requires a compiler and prepared fixtures")
     with ExitStack() as stack:
         directory = (args.fixtures.resolve() if args.fixtures else
                      Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="dewdrop-self-host-cases-"))))
         if args.oracle:
             prepare(args.oracle.resolve(), directory)
         if args.compiler:
-            check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher)
+            check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher, args.rebuild)
 
 
 if __name__ == "__main__":

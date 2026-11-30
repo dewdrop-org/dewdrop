@@ -1,0 +1,150 @@
+"""Run the self-built Dew compiler as a WASI command and verify its output."""
+
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+import wasmtime
+
+from build_self_host import combined_source
+from check_self_host_native import CASES, REJECTED, ROOT, SELF_SOURCE
+
+
+MATCH = """enum Event { Empty; At(U32); }
+fn unpack(event:Event)->U32 { match event { Empty => 0; Event::At(n) => n } }
+pub fn two(a:Bool,n:U32)->U32 { if a { unpack(Event::At(n)) } else { unpack(Event::Empty) } }
+pub fn dispatch(x:U32)->U32 {
+    var value = x;
+    let score = match x {
+        1, 2 => { value = 3; 2u32 };
+        3 => { value = value / 2; 4u32 };
+        _ => 1u32;
+    };
+    value + score
+}
+pub fn while_return(x:U32)->U32 {
+    var i = x;
+    while true { if i == 4 { return i; } i = i+1; }
+    0
+}
+"""
+
+
+def run_wasi(engine, module, source, artifact, diagnostic):
+    wasi = wasmtime.WasiConfig()
+    wasi.argv = ["dewdrop", source.name]
+    wasi.preopen_dir(str(source.parent), "/", wasmtime.DirPerms.READ_ONLY, wasmtime.FilePerms.READ_ONLY)
+    wasi.stdout_file = str(artifact)
+    wasi.stderr_file = str(diagnostic)
+    store = wasmtime.Store(engine)
+    store.set_wasi(wasi)
+    linker = wasmtime.Linker(engine)
+    linker.define_wasi()
+    exports = linker.instantiate(store, module).exports(store)
+    try:
+        exports["_start"](store)
+        status = 0
+    except wasmtime.ExitTrap as exit_call:
+        status = exit_call.code
+    return status, exports["memory"].data_len(store)
+
+
+def native_output(compiler, source, artifact):
+    with source.open("rb") as given, artifact.open("wb") as made:
+        subprocess.run((compiler,), stdin=given, stdout=made, check=True)
+
+
+def check_match(artifact):
+    sys.path.insert(0, str(ROOT / "runtime"))
+    from wasm_host import Host
+
+    host = Host(artifact)
+    exports = host.instance.exports(host.store)
+    for x in range(8):
+        assert exports["two"](host.store, 0, x) == 0
+        assert exports["two"](host.store, 1, x) == x
+        assert exports["dispatch"](host.store, x) == (5 if 1 <= x <= 3 else x + 1)
+        assert host.top == 0
+    for x in range(5):
+        assert exports["while_return"](host.store, x) == 4
+        assert host.top == 0
+
+
+def check_fixtures(compiler, fixtures, runner, directory):
+    artifact = directory / "fixture.wasm"
+    diagnostic = directory / "stderr"
+    for name in CASES:
+        expect_output(runner(fixtures / f"{name}.dew", artifact, diagnostic), artifact, diagnostic,
+                      fixtures / f"{name}.wasm")
+    for name, (text, marker) in REJECTED.items():
+        status, _ = runner(fixtures / f"{name}.dew", artifact, diagnostic)
+        expected = f"byte {text.index(marker)}\n" if marker else r"byte \d+\n"
+        if status != 1 or artifact.stat().st_size or not re.search(expected, diagnostic.read_text()):
+            raise RuntimeError(f"{name}: expected a source diagnostic, status {status}, {diagnostic.read_text()}")
+
+    match_source = directory / "match.dew"
+    match_reference = directory / "match-reference.wasm"
+    match_source.write_bytes(MATCH.encode())
+    native_output(compiler, match_source, match_reference)
+    expect_output(runner(match_source, artifact, diagnostic), artifact, diagnostic, match_reference)
+    check_match(artifact)
+    print(f"{len(CASES)} Goose reference modules, {len(REJECTED)} invalid inputs and match execution passed")
+
+
+def expect_output(result, artifact, diagnostic, expected):
+    status, memory = result
+    if status or diagnostic.stat().st_size or artifact.read_bytes() != expected.read_bytes():
+        raise RuntimeError(f"{expected.stem}: output diverged, status {status}, {diagnostic.read_text()}")
+    return memory
+
+
+def check(compiler, fixtures, output, zig):
+    output.mkdir(parents=True, exist_ok=True)
+    source = fixtures / f"{SELF_SOURCE}.dew"
+    raw = fixtures / f"{SELF_SOURCE}.wasm"
+    linked = output / "dewdrop.wasi.wasm"
+    rebuilt = output / "rebuilt.wasm"
+    source.write_bytes(combined_source(executable=True).encode())
+    start = perf_counter()
+    native_output(compiler, source, raw)
+    native_ms = (perf_counter() - start) * 1000
+    subprocess.run((sys.executable, ROOT / "scripts" / "link_wasm.py", "--zig", zig, "--compiler-host",
+                    raw, linked), check=True)
+    config = wasmtime.Config()
+    config.wasm_multi_memory = True
+    engine = wasmtime.Engine(config)
+    module = wasmtime.Module.from_file(engine, linked)
+
+    def run(source_path, artifact, diagnostic):
+        return run_wasi(engine, module, source_path, artifact, diagnostic)
+
+    with TemporaryDirectory(prefix="dewdrop-rebuild-") as temporary:
+        directory = Path(temporary)
+        diagnostic = directory / "stderr"
+        start = perf_counter()
+        memory = expect_output(run(source, rebuilt, diagnostic), rebuilt, diagnostic, raw)
+        wasi_ms = (perf_counter() - start) * 1000
+        digest = hashlib.sha256(raw.read_bytes()).hexdigest()
+        print(f"Dew reproduced {raw.stat().st_size:,} bytes (SHA-256 {digest})")
+        print(f"Full source compiled in {native_ms:.1f} ms natively and {wasi_ms:.1f} ms under Wasmtime "
+              f"with {memory // 1024:,} KiB in runtime linear memory")
+        check_fixtures(compiler, fixtures, run, directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
+    parser.add_argument("--fixtures", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--zig", default="zig")
+    args = parser.parse_args()
+    check(args.compiler.resolve(), args.fixtures.resolve(), args.output.resolve(), args.zig)
+
+
+if __name__ == "__main__":
+    main()

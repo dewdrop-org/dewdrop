@@ -10,6 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 BINDINGS = ROOT / "runtime" / "wasm"
 FEATURES = ("--enable-multimemory", "--enable-bulk-memory", "--enable-simd", "--enable-multivalue", "--enable-fp16")
 HEADER = b"\0asm\x01\0\0\0"
+COMPILER_HOST = {
+    "source_length": (), "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
+    "source_quote_special": ("i32", "i32"), "artifact_word": ("i32",), "artifact_byte": ("i32",),
+    "artifact_source": ("i32", "i32"), "artifact_chunk": ("i64", "i32"), "artifact_finish": (),
+    "compile_error": ("i32",),
+}
+WASI_COMPILER_INPUT = {"args_sizes_get", "args_get", "path_open", "fd_filestat_get", "fd_pread", "fd_close"}
 
 
 def uleb(data, pos):
@@ -55,12 +62,14 @@ def read_name(data, pos):
     return data[start:end].decode(), end
 
 
-def check_command(data, binding):
+def check_command(data, binding, compiler_host=False):
     allowed = {
         "wasi": ("wasi_snapshot_preview1", {"fd_write", "proc_exit"}),
         "facet": ("facet", {"stdio_stdout", "stdio_stderr", "fd_write_mem32", "proc_exit"}),
     }
     namespace, names = allowed[binding]
+    if compiler_host:
+        names |= WASI_COMPILER_INPUT
     for section, payload in sections(data):
         if section == 2:
             count, pos = uleb(payload, 0)
@@ -111,6 +120,8 @@ def runtime_names(name, kind):
         return "$call"
     if name == "dd_mark_impl":
         return "mark"
+    if name.startswith("dh_") and name.removeprefix("dh_") in COMPILER_HOST:
+        return name
     if name.startswith("dd_") and not name.startswith("dd_code_") and name not in (
         "dd_main", "dd_alignment_trap", "dd_field_address",
     ):
@@ -128,7 +139,7 @@ def dispatch(roots, body, fallback):
     yield f'    {fallback})'
 
 
-def host_module(app, fixture):
+def host_module(app, fixture, compiler_host=False):
     entries = next((list(exports(payload)) for section, payload in sections(app) if section == 7), [])
     roots = [name for name, kind, _ in sorted(entries, key=lambda entry: entry[2])
              if kind == 2 and not name.startswith("$")]
@@ -143,6 +154,12 @@ def host_module(app, fixture):
     signature = "(param i32) " if run else ""
     entry = "run" if run else "main"
     yield f'  (import "app" "{entry}" (func $main {signature}(result i32)))'
+    if compiler_host:
+        for name, types in COMPILER_HOST.items():
+            params = f"(param {' '.join(types)}) " if types else ""
+            yield f'  (import "rt" "dh_{name}" (func ${name} {params}(result i32)))'
+        for name in COMPILER_HOST:
+            yield f'  (export "{name}" (func ${name}))'
     event = "on_event" in functions
     if event:
         yield '  (import "app" "on_event" (func $callback (param i32) (result i32)))'
@@ -174,15 +191,18 @@ def host_module(app, fixture):
 
 def link(args):
     binding = "facet" if args.facet else "wasi"
+    if args.compiler_host and args.facet:
+        raise ValueError("the seekable compiler command uses WASI file input")
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
         raw_runtime = work / "runtime.wasm"
-        subprocess.run((args.zig, "build-exe", ROOT / "runtime" / "checked.zig", "-O", "ReleaseFast",
+        source = "compiler_wasi.zig" if args.compiler_host else "checked.zig"
+        subprocess.run((args.zig, "build-exe", ROOT / "runtime" / source, "-O", "ReleaseFast",
                         "-target", "wasm32-freestanding", "-fno-entry", "-rdynamic", "-fstrip", "--export-memory",
                         "-fno-stack-check", "-fno-stack-protector", f"-femit-bin={raw_runtime}"), check=True)
         raw_runtime.write_bytes(replace_exports(raw_runtime.read_bytes(), runtime_names))
         host = work / "host.wat"
-        host.write_text("\n".join(host_module(args.module.read_bytes(), args.fixture_host)))
+        host.write_text("\n".join(host_module(args.module.read_bytes(), args.fixture_host, args.compiler_host)))
         sources = ((host, "host"), (BINDINGS / f"{binding}.wat", "os"), (BINDINGS / "command.wat", "command"))
         command = [args.wasm_merge, raw_runtime, "rt", args.module, "app"]
         for source, label in sources:
@@ -199,7 +219,7 @@ def link(args):
         subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
                         combined, "-o", final), check=True)
         command_bytes = final.read_bytes()
-        check_command(command_bytes, binding)
+        check_command(command_bytes, binding, args.compiler_host)
         args.output.write_bytes(command_bytes)
 
 
@@ -208,6 +228,7 @@ def main():
     parser.add_argument("module", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--facet", action="store_true", help="bind Facet instead of WASI Preview 1")
+    parser.add_argument("--compiler-host", action="store_true", help="link seekable WASI source input and artifact output")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--wat2wasm", default="wat2wasm")

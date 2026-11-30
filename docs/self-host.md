@@ -1,8 +1,10 @@
 # Dew bootstrap compiler
 
-The implementation under `self_host/` builds into a native executable and
-compiles a subset of Dew to core Wasm. The Goose compiler builds this executable.
-A complete build of the Dew compiler from its own source remains outstanding.
+The implementation under `self_host/` compiles Dew to core Wasm. The bootstrap
+compiler, built with unchanged Goose, generates the first native executable.
+That executable builds the compiler's full Dew source into a Wasm module.
+When linked as a WASI command, the resulting compiler builds its own source
+into the same module byte for byte.
 
 ```sh
 mise install
@@ -10,10 +12,13 @@ make self-host
 printf 'pub fn main()->U32 { 42 }\n' > build/example.dew
 build/dewdrop-dew < build/example.dew > build/example.wasm
 make check-self-host-native
+make check-self-host-rebuild
 ```
 
-The command accepts a seekable source file on stdin and sends the artifact to
-stdout. It sends diagnostics to stderr and emits no artifact for invalid source.
+The native command reads a seekable source file on stdin and sends the artifact
+to stdout. The WASI command takes a source filename relative to the first
+preopened directory. Both write diagnostics to stderr and emit an artifact
+only after accepting the entire source.
 Its driver keeps a 64 KiB source window and stages 16 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
@@ -59,13 +64,17 @@ Structs with scalar fields, tuples with two to four scalar fields, and enums
 with unit, positional, or named scalar payloads can pass through Dew calls.
 Arguments are copied into a call-scoped scratch frame. Results use
 caller-owned slots. The compiler forwards eligible local fields on its tape
-and retains the checked allocation. Match expressions, nested layouts, and
-locals first read before a call and then accessed after it still require
-lowering.
+and retains the checked allocation. Exhaustive `match` supports scalar cases,
+comma-separated scalar alternatives, unit variants, and positional enum
+payload bindings. Nested aggregate layouts, nested patterns, and locals first
+read before a call and then accessed after it still require lowering.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
 artifacts produced by the Goose bootstrap. Its report is
-`build/self-host-measurements.json`. The GitHub workflow builds the five target
-executables and runs the same checks on their target runners. It saves elapsed
-time and peak resident memory with each result.
+`build/self-host-measurements.json`. `make check-self-host-rebuild` uses
+Wasmtime's Python package, Binaryen, and `wat2wasm`. It saves the WASI executable
+and the rebuilt module under `build/self-rebuild/`. The GitHub workflow checks
+the byte-for-byte self-rebuild under Wasmtime and compares every native target's
+output for the complete compiler source. It saves elapsed time and peak RSS
+from each target runner.

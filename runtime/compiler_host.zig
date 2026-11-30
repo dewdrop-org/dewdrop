@@ -1,9 +1,14 @@
+const target = @import("builtin").target;
+const wasm = target.cpu.arch == .wasm32;
 const abi: @import("std").lang.CallingConvention =
-    if (@import("builtin").target.os.tag == .windows) .{ .x86_64_sysv = .{} } else .c;
-const io = @import("platform.zig");
-
-extern fn dd_compiler_size() i64;
-extern fn dd_compiler_read_at(data: [*]u8, size: usize, offset: u64) isize;
+    if (target.os.tag == .windows) .{ .x86_64_sysv = .{} } else .c;
+const io = if (wasm) @import("wasm/platform.zig") else @import("platform.zig");
+const input = if (wasm) @import("wasm/compiler_input.zig") else struct {
+    extern fn dd_compiler_size() i64;
+    extern fn dd_compiler_read_at(data: [*]u8, size: usize, offset: u64) isize;
+    const size = dd_compiler_size;
+    const readAt = dd_compiler_read_at;
+};
 
 const window_size = 65536;
 const invalid = 0xffffffff;
@@ -20,9 +25,9 @@ fn diagnostic(message: []const u8) void {
 }
 
 export fn dh_source_length() callconv(abi) u32 {
-    const size = dd_compiler_size();
+    const size = input.size();
     if (size < 0 or size >= invalid) {
-        diagnostic("dewdrop: expected a seekable input smaller than 4 GiB on stdin\n");
+        diagnostic(if (wasm) "dewdrop: expected a source path in the preopened directory and a file smaller than 4 GiB\n" else "dewdrop: expected a seekable input smaller than 4 GiB on stdin\n");
         return invalid;
     }
     source_size = @intCast(size);
@@ -38,7 +43,7 @@ fn refill(offset: u32) void {
     const limit = @min(window_size, source_size - first);
     extent = 0;
     while (extent < limit) {
-        const count = dd_compiler_read_at(window[extent..].ptr, limit - extent, @as(u64, first) + extent);
+        const count = input.readAt(window[extent..].ptr, limit - extent, @as(u64, first) + extent);
         if (count == -4) continue;
         if (count <= 0 or count > limit - extent) {
             diagnostic("dewdrop: could not read the input window\n");
@@ -141,6 +146,7 @@ export fn dh_artifact_chunk(value: u64, count: u32) callconv(abi) u32 {
 }
 
 export fn dh_artifact_finish() callconv(abi) u32 {
+    if (wasm) input.close();
     flush();
     if (write_failed) {
         diagnostic("dewdrop: could not write the artifact\n");
