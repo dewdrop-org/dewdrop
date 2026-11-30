@@ -68,7 +68,7 @@ def read_name(data, pos):
 
 def check_command(data, binding, compiler_host=False):
     allowed = {
-        "wasi": ("wasi_snapshot_preview1", {"fd_write", "proc_exit"}),
+        "wasi": ("wasi_snapshot_preview1", {"fd_write", "proc_exit", "path_open", "fd_read", "fd_close"}),
         "facet": ("facet", {"stdio_stdout", "stdio_stderr", "fd_write_mem32", "proc_exit"}),
     }
     namespace, names = allowed[binding]

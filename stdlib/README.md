@@ -95,3 +95,11 @@ immutable `String` remains the type of string literals.
 
 The existing first-shelf array and decimal helpers can also be selected from
 `std:arrays` and `std:numbers`.
+
+`std:fs` supports Linux paths and paths relative to WASI Preview 1's first
+preopened directory. `read_file(path, &output, limit)` appends up to the
+specified byte count and rolls back the append on failure. `write_file`
+creates or truncates the file and writes the entire byte array. Both return
+a success flag. `file_line(&input, first)` returns the exclusive line end
+in the low word and the next cursor in the high word. It recognizes LF and
+CRLF and returns all ones at EOF. Line ranges refer to the original bytes.

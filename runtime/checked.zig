@@ -807,6 +807,7 @@ export fn memmove(destination: [*]u8, source: [*]const u8, size: usize) [*]u8 {
 comptime {
     _ = @import("stdlib/json.zig");
     _ = @import("stdlib/bytes.zig");
+    _ = @import("stdlib/files.zig");
 }
 
 pub fn reserveByteView(reference: u64, capacity: u32) bool {
@@ -814,4 +815,10 @@ pub fn reserveByteView(reference: u64, capacity: u32) bool {
     if (capacity > 64 * 1024 * 1024) return false;
     slot.grow(capacity);
     return true;
+}
+
+pub fn truncateByteView(reference: u64, length: u32) void {
+    const slot = borrowedSlot(reference);
+    if (length > slot.length) trap("invalid byte array truncation");
+    slot.length = length;
 }
