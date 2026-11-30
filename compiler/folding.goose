@@ -519,6 +519,8 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
 
 fn can_discard(node: InstructionNode) -> bool {
     let op = node.op;
+    // Immutable reads have explicit, separately observable null and bounds checks.
+    if immutable_byte_read(node) { return true; }
     if native_target && (op == VectorAdd || op == VectorSub || op == VectorMul || op == VectorDivide) &&
        float_vector(values[operand(node, 0)].ty) { return false; }
     if native_fp16 {
@@ -563,7 +565,7 @@ fn remove_unused_values(collect_arguments: bool = false) {
     pending_values.resize(0);
     for node, index in optimized_tape {
         if block_numbers[flow_block[index]] < 0 { continue; }
-        if can_discard(node) || redundant_byte_read(node, index) { continue; }
+        if can_discard(node) { continue; }
         if collect_arguments && node.op == Call && can_trim_parameters(functions[node.a]) { continue; }
         for input in node.count { demand_value(operand(node, input)); }
     }
@@ -592,7 +594,7 @@ fn remove_unused_values(collect_arguments: bool = false) {
     for node, index in optimized_tape {
         let result = instruction_info[index].result;
         dead_nodes[index] = block_numbers[flow_block[index]] < 0 ||
-                            (result >= 0 && !live_values[result] && (can_discard(node) || redundant_byte_read(node, index)));
+                            (result >= 0 && !live_values[result] && can_discard(node));
     }
 }
 

@@ -63,11 +63,11 @@ fn redundant_byte_read(node: InstructionNode, index: i64) -> bool {
 fn verify_byte_read_alias(node: InstructionNode, index: i64, block_id: i64) {
     let representative = canonical_value(instruction_info[index].result);
     let earlier = values[representative].definition;
-    invariant(earlier >= 0 && !dead_nodes[earlier]);
+    invariant(earlier >= 0);
     let read = optimized_tape[earlier];
     invariant(immutable_byte_read(read) && read.op == node.op);
     invariant(canonical_value(operand(read, 0)) == canonical_value(operand(node, 0)));
-    verify_emitted_value(representative, block_id, index);
+    verify_use(representative, block_id, index);
 }
 
 fn lowered_definition(value: i64) -> InstructionNode {

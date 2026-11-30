@@ -114,7 +114,7 @@ fn plan_wasm_locals(params: i64) -> i64 {
             let value = instruction_info[index].result;
             if value < 0 || !live_values[value] || wasm_direct(value) || wasm_uses[value].cross_block { continue; }
             let use = wasm_uses[value];
-            if pending < 0 && use.count == 1 && use.last > index && can_discard(node) {
+            if pending < 0 && use.count == 1 && use.last > index && can_discard(node) && !immutable_byte_read(node) {
                 let consumer = emitted_node(use.last);
                 if stack_first_operand(consumer) && canonical_value(operand(consumer, 0)) == value {
                     wasm_stackified[value] = true;
