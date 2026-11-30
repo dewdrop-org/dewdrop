@@ -90,7 +90,9 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
 ## Memory, checks, and aggregates
 
-- [ ] **13. Value-number immutable sequence lengths and byte loads.** Key a length by immutable owner and a byte load by owner and index. Reuse the value from a dominating successful access. Both compilers currently emit two header reads and two byte reads for `s[i] ^ s[i]`. [Goose immutable extent recognition](../compiler/effect_proofs.goose#L29) · [Dew byte access lowering](../self_host/byte_sequences.dew#L211)
+- [x] **13. Value-number immutable sequence lengths and byte loads.** Key a length by immutable owner and a byte load by owner and index. Reuse the value from a dominating successful access. Both compilers currently emit two header reads and two byte reads for `s[i] ^ s[i]`. [Goose immutable extent recognition](../compiler/effect_proofs.goose#L29) · [Dew byte access lowering](../self_host/byte_sequences.dew#L211)
+
+  2026-11-30. Each compiler reuses the header and payload in the repeated and dominating-access probes. The combined load count fell from 12 to 7, and distinct indices still read separate bytes. Both engines preserve the first bounds trap. Goose if-converts the now-cheap dominating-access arm after load reuse. Dew plans its selects earlier and still emits a branch in that probe. Bootstrap parity, native rebuild, and the Wasmtime fixed point passed. The 13-run self-build median took 79.35 ms before and 79.40 ms after.
 
 - [ ] **14. Separate observable checks from discardable reads.** Drop an unused immutable payload read once nullness, bounds, and lifetime are established. After load reuse and XOR folding, `s[i] ^ s[i]` should keep the required check and return zero without reading the payload. Preserve the first failing access. [Goose discard rules](../compiler/folding.goose#L428) · [Dew active memory operations](../self_host/scalar_tape.dew#L273)
 

@@ -563,7 +563,7 @@ fn remove_unused_values(collect_arguments: bool = false) {
     pending_values.resize(0);
     for node, index in optimized_tape {
         if block_numbers[flow_block[index]] < 0 { continue; }
-        if can_discard(node) { continue; }
+        if can_discard(node) || redundant_byte_read(node, index) { continue; }
         if collect_arguments && node.op == Call && can_trim_parameters(functions[node.a]) { continue; }
         for input in node.count { demand_value(operand(node, input)); }
     }
@@ -592,7 +592,7 @@ fn remove_unused_values(collect_arguments: bool = false) {
     for node, index in optimized_tape {
         let result = instruction_info[index].result;
         dead_nodes[index] = block_numbers[flow_block[index]] < 0 ||
-                            (result >= 0 && !live_values[result] && can_discard(node));
+                            (result >= 0 && !live_values[result] && (can_discard(node) || redundant_byte_read(node, index)));
     }
 }
 
@@ -655,7 +655,11 @@ fn verify_rewrites(id: i64, trim: bool) {
                     invariant(node.op == Constant && node == fold_alias_user(expected));
                 }
             }
-            if dead_nodes[index] { invariant(can_discard(node)); continue; }
+            if dead_nodes[index] {
+                if redundant_byte_read(node, index) { verify_byte_read_alias(node, index, block_id); }
+                else { invariant(can_discard(node)); }
+                continue;
+            }
             for input in node.count { verify_emitted_value(operand(node, input), block_id, index); }
             if node.op == Jump {
                 for edge in node.c {

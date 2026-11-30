@@ -48,6 +48,28 @@ fn dominates(origin: i64, target: i64) -> bool {
     return dominators[target].words[origin >> 6] & (1 as u64) << (origin & 63) != 0;
 }
 
+fn immutable_byte_read(node: InstructionNode) -> bool {
+    if node.op != Load8 && node.op != Load32 { return false; }
+    if node.count != 1 || node.b != roots.len + 1 { return false; }
+    let ty = values[operand(node, 0)].ty;
+    return (node.op == Load32 && node.a == 0 && byte_sequence(ty)) ||
+           (node.op == Load8 && node.a == 4 && ty == ByteAddressType);
+}
+
+fn redundant_byte_read(node: InstructionNode, index: i64) -> bool {
+    return immutable_byte_read(node) && value_aliases[instruction_info[index].result] >= 0;
+}
+
+fn verify_byte_read_alias(node: InstructionNode, index: i64, block_id: i64) {
+    let representative = canonical_value(instruction_info[index].result);
+    let earlier = values[representative].definition;
+    invariant(earlier >= 0 && !dead_nodes[earlier]);
+    let read = optimized_tape[earlier];
+    invariant(immutable_byte_read(read) && read.op == node.op);
+    invariant(canonical_value(operand(read, 0)) == canonical_value(operand(node, 0)));
+    verify_emitted_value(representative, block_id, index);
+}
+
 fn lowered_definition(value: i64) -> InstructionNode {
     let index = values[canonical_value(value)].definition;
     return if index >= 0 { optimized_tape[index] } else { removed_node() };
@@ -118,6 +140,12 @@ fn plan_dominating_aliases() {
             } else if node.op == ExtractLow32 || node.op == ExtractHigh32 || node.op == Join64 {
                 let input = word_alias(node);
                 if input >= 0 && values[input].ty == values[result].ty { value_aliases[result] = input as i32; }
+            } else if node.op == ByteAddress || immutable_byte_read(node) {
+                reuse_expression(expressions, added, result, ExpressionKey {
+                    op: node.op, mode: node.a, ty: values[result].ty,
+                    left: canonical_value(operand(node, 0)),
+                    right: if node.op == ByteAddress { canonical_value(operand(node, 1)) } else { -1 }
+                });
             } else if cse_operation(node.op) && integer_type(values[operand(node, 0)].ty) {
                 var left = canonical_value(operand(node, 0));
                 var right = if node.count == 2 { canonical_value(operand(node, 1)) } else { -1 };
