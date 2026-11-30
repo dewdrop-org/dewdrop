@@ -18,7 +18,7 @@ COMPILER_HOST = {
     "source_quote_special": ("i32", "i32"), "artifact_word": ("i32",), "artifact_byte": ("i32",),
     "artifact_source": ("i32", "i32"), "artifact_chunk": ("i64", "i32"), "artifact_finish": (),
     "compile_error": ("i32",), "source_import": ("i32", "i32", "i32"), "source_file_end": ("i32",),
-    "source_project": ("i32",), "source_prelude": ("i32",),
+    "source_project": ("i32",), "source_prelude": ("i32",), "source_can_import": ("i32", "i32", "i32"),
 }
 WASI_COMPILER_INPUT = {"args_sizes_get", "args_get", "path_open", "fd_filestat_get", "fd_pread", "fd_close"}
 
@@ -201,9 +201,14 @@ def link(args):
         work = Path(temporary)
         raw_runtime = work / "runtime.wasm"
         source = "compiler_wasi.zig" if args.compiler_host else "checked.zig"
-        subprocess.run((args.zig, "build-exe", ROOT / "runtime" / source, "-O", "ReleaseFast",
+        source_path = ROOT / "runtime" / source
+        modules = (
+            ("--dep", "stdlib", f"-Mroot={source_path}", f"-Mstdlib={ROOT / 'stdlib/embedded.zig'}")
+            if args.compiler_host else (source_path,)
+        )
+        subprocess.run((args.zig, "build-exe", "-O", "ReleaseFast",
                         "-target", "wasm32-freestanding", "-fno-entry", "-rdynamic", "-fstrip", "--export-memory",
-                        "-fno-stack-check", "-fno-stack-protector", f"-femit-bin={raw_runtime}"), check=True)
+                        "-fno-stack-check", "-fno-stack-protector", *modules, f"-femit-bin={raw_runtime}"), check=True)
         raw_runtime.write_bytes(replace_exports(raw_runtime.read_bytes(), runtime_names))
         host = work / "host.wat"
         host.write_text("\n".join(host_module(args.module.read_bytes(), args.fixture_host, args.compiler_host)))

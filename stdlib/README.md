@@ -48,3 +48,29 @@ pub fn main() -> I32 {
 Inspection of the emitted Wasm proves the attribution to the analyzers: the
 Goose compiler specializes `safe_divide` to its known call result, while the Dew
 compiler retains the general branch, division, and redundant division trap.
+
+## Embedded modules
+
+The Dew-written compiler resolves selective imports from its embedded library.
+It uses the same project scoping as file imports on native and Wasm compiler
+hosts.
+
+```dew
+import { map_new, map_put, map_get } from "std:hash";
+
+pub fn main() -> I32 {
+    let map = map_new();
+    map_put(&map, 7u64, 42u64);
+    if map_get(&map, 7u64, 0u64) == 42u64 { 42 } else { 1 }
+}
+```
+
+`std:hash` supplies open-addressed maps and sets for `U64` or non-null
+`String` keys. Map values are `U64`. Mutation uses a borrow of the caller's
+array. A put returns whether the key was newly inserted. Lookup accepts a
+fallback and `*_contains` can distinguish a missing key from a stored fallback
+value. String keys are compared by their bytes and copied into the map's
+storage. Those bytes live until the owning array is released.
+
+Run `just check-synthetic-stdlib` with Wasmtime on PATH to check the embedded
+modules through native and WASI application entry points.

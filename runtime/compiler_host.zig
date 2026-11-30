@@ -33,6 +33,7 @@ const prelude = [_][]const u8{
     "enum Option<t> {\n  None\n  Some(t)\n}\n",
     "enum Result<t, e> {\n  Ok(t)\n  Err(e)\n}\n",
 };
+const modules = @import("stdlib").modules;
 const SourceFile = struct {
     file: isize,
     begin: u32,
@@ -164,7 +165,10 @@ fn fileAt(offset: u32) SourceFile {
 
 fn fileName(file: SourceFile) []const u8 {
     if (file.begin == 0) return root_name;
-    if (file.file < 0) return "<prelude>";
+    if (file.file < 0) {
+        const index: usize = @intCast(-1 - file.file);
+        return if (index < prelude.len) "<prelude>" else modules[index - prelude.len].name;
+    }
     return paths.data[file.name_offset..][0..file.name_length];
 }
 
@@ -179,19 +183,53 @@ export fn dh_source_project(position: u32) callconv(abi) u32 {
 
 export fn dh_source_prelude(index: u32) callconv(abi) u32 {
     if (index >= prelude.len) return 0;
+    return installEmbedded(index, prelude[index].len, true);
+}
+
+fn installEmbedded(index: usize, length: usize, shared: bool) u32 {
     const previous = if (sources_len == 0) root.end else sources.data[sources_len - 1].end;
-    const size: u32 = @intCast(prelude[index].len);
+    const size: u32 = @intCast(length);
     if (previous >= invalid - size - 1 or !sources.grow(sources_len, sources_len + 1)) return 0;
     const first = previous + 1;
-    const end = first + size;
     sources.data[sources_len] = .{
         .file = -1 - @as(isize, @intCast(index)),
         .begin = first,
-        .end = end,
-        .project = invalid, // The prelude is shared by all source projects.
+        .end = first + size,
+        .project = if (shared) invalid else first,
     };
     sources_len += 1;
     return first;
+}
+
+fn importEmbedded(name: []const u8, package: u32) u32 {
+    if (package == 0) return importError("expected a selective standard library import ", name);
+    for (modules, 0..) |module, index| {
+        if (!std.mem.eql(u8, module.name, name)) continue;
+        const id = prelude.len + index;
+        const key = -1 - @as(isize, @intCast(id));
+        for (sources.data[0..sources_len]) |file| {
+            if (file.file == key) return file.project;
+        }
+        const project = installEmbedded(id, module.source.len, false);
+        if (project == 0) return importError("could not store standard library import ", name);
+        return project;
+    }
+    return importError("unknown standard library module ", name);
+}
+
+export fn dh_source_can_import(project: u32, first: u32, end: u32) callconv(abi) u32 {
+    const file = fileAt(project);
+    if (file.file >= 0) return 1;
+    const index: usize = @intCast(-1 - file.file);
+    if (index < prelude.len) return 1;
+    var names = std.mem.tokenizeScalar(u8, modules[index - prelude.len].exports, ' ');
+    while (names.next()) |name| {
+        if (end - first != name.len) continue;
+        for (name, 0..) |byte, offset| {
+            if (sourceWindow(first + @as(u32, @intCast(offset)))[0] != byte) break;
+        } else return 1;
+    }
+    return 0;
 }
 
 fn normalizePath(bytes: []u8) []u8 {
@@ -252,6 +290,8 @@ export fn dh_source_import(start: u32, end: u32, package: u32) callconv(abi) u32
         copied += count;
     }
     const relative = path[parent_end..][0..length];
+    if (std.mem.startsWith(u8, relative, "std:")) return importEmbedded(relative, package);
+    if (parent.file < 0) return importError("expected a standard library dependency ", relative);
     if (relative[0] == '/' or std.mem.indexOfAny(u8, relative, "\\:\"\x00\r\n") != null)
         return importError("expected a relative import path with forward slashes", "");
     const name = normalizePath(path[0 .. parent_end + length]);
@@ -320,7 +360,8 @@ fn refill(window: *SourceWindow, offset: u32) void {
     const first = file.begin + ((offset - file.begin) & ~(window_size - 1));
     const limit = @min(window_size, file.end - first);
     if (file.file < 0) {
-        const embedded = prelude[@intCast(-1 - file.file)];
+        const index: usize = @intCast(-1 - file.file);
+        const embedded = if (index < prelude.len) prelude[index] else modules[index - prelude.len].source;
         @memcpy(window.bytes[0..limit], embedded[first - file.begin ..][0..limit]);
         window.first = first;
         window.extent = limit;

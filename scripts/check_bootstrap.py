@@ -108,6 +108,9 @@ class Stage(Host):
     def host_source_project(self, _caller, _position):
         return 0
 
+    def host_source_can_import(self, _caller, _project, _first, _end):
+        return 1
+
     def host_source_prelude(self, _caller, index):
         if index >= len(PRELUDE):
             return 0

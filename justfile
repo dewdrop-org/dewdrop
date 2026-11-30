@@ -126,3 +126,6 @@ _check-self-host-fp:
         {{ quote(PYTHON) }} scripts/check_native_fp_effects.py --oracle build/dewdrop \
             --compiler {{ quote(SELF_REBUILD / "dewdrop-native") }} --cc {{ quote(CC) }}; \
     fi
+
+check-synthetic-stdlib *modules: self-host
+    {{ quote(PYTHON) }} scripts/check_synthetic_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }} {{ modules }}
