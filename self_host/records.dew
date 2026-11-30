@@ -68,6 +68,16 @@ fn aggregate_words(module: Words, ty: U32) -> U32 {
 
 fn inline_aggregate(ty: U32) -> Bool { aggregate_type(ty) && !owned_array(ty) }
 
+fn variant_cycle(module: Words, shape: U32, target: U32) -> Bool {
+    var current = shape;
+    while current != 0 {
+        if module[current + 3] == 4 { return true; }
+        if current == target { return false; }
+        current = module[current + 11];
+    }
+    false
+}
+
 fn collect_shape(module: Words, shape: U32) -> U32 {
     if module[shape + 8] != 0 { return 0; }
     let status = if module[shape + 3] == 3 { collect_record(module, shape) } else { collect_enum(module, shape) };
@@ -115,20 +125,34 @@ fn field_layout(module: Words, fields: U32, count: U32, start: U32, nesting: U32
         if u32_high(parsed) == 4294967295u32 { return parsed; }
         let ty = u32_low(parsed);
         var width = 0u32;
+        var slot = words;
         if inline_aggregate(ty) {
             if nominal_type(ty) {
                 let child = ty - 16384;
-                if module[child + 6] == 1 { return expression_error(location); }
-                let status = layout_shape(module, child, nesting + 1);
-                if status != 0 { return expression_error(status - 1); }
+                if module[child + 6] == 1 {
+                    // A back edge stores one immutable snapshot handle.
+                    if !variant_cycle(module, shape, child) { return expression_error(location); }
+                    module[shape + 16] = 1;
+                    slot = slot | 512u32;
+                    width = 1;
+                } else {
+                    if module[child + 6] == 0 {
+                        module[child + 11] = shape;
+                        let status = layout_shape(module, child, nesting + 1);
+                        if status != 0 { return expression_error(status - 1); }
+                    }
+                    if module[child + 16] != 0 { module[shape + 16] = 1; }
+                    width = aggregate_words(module, ty);
+                }
+            } else {
+                width = aggregate_words(module, ty);
             }
-            width = aggregate_words(module, ty);
         } else if integer_type(ty) || float_type(ty) || ty == 5 || array_reference(ty) {
             width = if is_wide(ty) { 2u32 } else { 1u32 };
         } else { return expression_error(location); }
         if words + width > 256 { return expression_error(location); }
         module[field + 2] = ty;
-        module[field + 3] = words;
+        module[field + 3] = slot;
         words = words + width;
         field = field + 4;
     }
@@ -163,6 +187,7 @@ recursive fn layout_shape(module: Words, shape: U32, nesting: U32) -> U32 {
         }
     }
     module[shape + 9] = words;
+    module[shape + 11] = 0;
     module[shape + 6] = 2;
     0
 }
@@ -170,6 +195,7 @@ recursive fn layout_shape(module: Words, shape: U32, nesting: U32) -> U32 {
 fn materialize_local(tape: Words, owner: U32, module: Words, caller: U32) -> Bool {
     let op = tape[owner];
     if op == 8 || op == 1 || op == 24 || op == 38 || op == 48 || op == 54 || owned_array(tape[owner + 6]) { return true; }
+    if (op == 13 || op == 53) && nominal_type(tape[owner + 6]) { return true; }
     if op != 6 { return false; }
     let words = aggregate_words(module, tape[owner + 6]);
     tape[owner] = 8;
@@ -221,6 +247,12 @@ fn read_inline_field(tape: Words, owner: U32, slot_offset: U32, ty: U32) -> U32 
     let op = tape[owner];
     let proven = (op == 38 || op == 48) && tape[owner + 5] == 1;
     read_inline_member(tape, owner, slot_offset, ty, if proven { 53u32 } else { 13u32 })
+}
+
+fn read_boxed_member(tape: Words, owner: U32, position: U32, ty: U32, opcode: U32) -> U32 {
+    let storage = aggregate_storage(tape, owner);
+    if opcode == 53 { tape[6] = tape[6] | 256u32; }
+    value_node(tape, opcode, u32_low(storage), u32_high(storage) + position, ty)
 }
 
 fn read_inline_member(tape: Words, owner: U32, slot_offset: U32, ty: U32, opcode: U32) -> U32 {
@@ -330,7 +362,12 @@ fn finish_payload(tape: Words, owner: U32, module: Words, fields: U64, caller: U
         let ty = module[descriptor + 2];
         let slot_offset = module[descriptor + 3];
         var parts = 0u64;
-        if inline_aggregate(ty) {
+        if (slot_offset & 512) != 0 {
+            let words = aggregate_words(module, ty);
+            let box = value_node(tape, 8, words | 512u32, 0, ty);
+            append_region(tape, u32_pair(box, 0), aggregate_storage(tape, child), words);
+            store_inline_field(tape, owner, box, slot_offset & 511);
+        } else if inline_aggregate(ty) {
             append_region(tape, u32_pair(owner, slot_offset), aggregate_storage(tape, child), aggregate_words(module, ty));
         } else { parts = store_inline_field(tape, owner, child, slot_offset); }
         tape[field + 2] = u32_low(parts);
@@ -366,8 +403,14 @@ fn select_field(module: Words, tape: Words, record_id: U32, first: U32, stop: U3
     if (tape[2] > record_id || tape[3] > record_id) && !materialize_local(tape, record_id, module, caller) { return 0; }
     let field_type = module[field + 2];
     if tape[record_id] != 6 {
+        let slot = module[field + 3];
+        if (slot & 512) != 0 {
+            use_runtime(module, caller, 512);
+            let box = read_boxed_member(tape, record_id, slot & 511, field_type, 13);
+            return value_node(tape, 48, box, 0, field_type);
+        }
         if !inline_aggregate(field_type) { use_runtime(module, caller, 512); }
-        return read_inline_field(tape, record_id, module[field + 3], field_type);
+        return read_inline_field(tape, record_id, slot, field_type);
     }
     let slot = tape[record_id + 2] + ((field - module[shape + 8]) / 4) * 7;
     let low = tape[slot + 2];

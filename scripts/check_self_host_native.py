@@ -22,7 +22,8 @@ SELF_SOURCE = "complete-compiler"
 NATIVE_TARGETS = ("x86_64", "aarch64")
 PACKAGE_CASE = "package-imports"
 REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
-                 "generic-functions", "growable-arrays", "dot-calls", "guarded-patterns")
+                 "generic-functions", "growable-arrays", "dot-calls", "guarded-patterns",
+                 "recursive-aggregates")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -35,6 +36,8 @@ REJECTED = {
     "mixed-operands": ("pub fn invalid(a:U32, b:U64)->U64 { a + b }\n", None),
     "duplicate-field": ("struct Pair { x:U32; y:Bool }\npub fn invalid()->Bool { Pair::{ x:1; x:2 }.y }\n", None),
     "inline-struct-cycle": ("struct A { b:B }\nstruct B { a:A }\npub fn main()->U32 { 0 }\n", "A }"),
+    "expanding-layout": ("enum Chain<t> { End; Next(Chain<Chain<t>>) }\n"
+                         "pub fn main()->U32 { let x:Chain<U32> = Chain::End; 0 }\n", None),
     "duplicate-pattern-field": ("struct Row { a:U32 }\npub fn main()->U32 {\n"
                                 "let row=Row::{a:0}; match row { Row { a:0; a:_ } => 1; _ => 0 } }\n", "a:_"),
     "partial-variant-coverage": ("enum Entry { Empty; At(U32) }\npub fn main()->U32 {\n"

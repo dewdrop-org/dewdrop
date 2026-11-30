@@ -156,9 +156,13 @@ omit fields with `...`. Variant predicates carry facts about the tested SSA
 value through conditionals and short-circuit Boolean operators. A failed
 payload test alone does not disprove the variant. The compiler uses these
 facts to fold redundant tag tests. DCE drops unused pattern field reads and
-copies introduced for alternative bindings before emitting
-runtime calls. Recursive aggregate layouts still need lowering in the
-Dew-written compiler.
+copies introduced for alternative bindings before emitting runtime calls.
+
+Recursive enum layouts can include generic instantiations and structs.
+Inline fields use fixed offsets, and layout back edges through an enum
+store immutable snapshots in the checked arena. A recursive value can
+cross a call without retaining its source scratch frame. Pattern matching
+checks the enclosing tag before following a boxed payload path.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
