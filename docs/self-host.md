@@ -37,6 +37,14 @@ blocks on the tape. Scalar joins use Wasm locals, and eligible joins use
 `recursive` use the runtime's recursion depth hooks, including mutual calls.
 Loops and mutable local bindings still require lowering.
 
+Type aliases resolve before bodies are checked. Growable scalar arrays support
+literal construction, indexing, assignment, length, and `push`. `&items`
+borrows an array view and `&items[i]` borrows a scalar element. Element
+references can be passed to `ref_get` and `ref_set`, stored in growable arrays,
+and used after their owner grows. Calls copy owned arrays and pass borrowed
+handles by value. `u32_pair`, `u32_low`, and `u32_high` lower to the same word
+operations used by aggregate layout.
+
 Structs with scalar fields, tuples with two to four scalar fields, and enums
 with unit, positional, or named scalar payloads can pass through Dew calls.
 Arguments are copied into a call-scoped scratch frame. Results use

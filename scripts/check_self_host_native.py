@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
-         "short-circuit", "pruned-host-call", "recursive-flow", "deep-control")
+         "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
+         "word-intrinsics")
 REJECTED = {
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
@@ -37,6 +38,10 @@ REJECTED = {
     "branch-type": ("pub fn invalid(flag:Bool)->U32 { if flag { 3 } else { false } }\n", None),
     "rejected-condition": ("pub fn invalid(x:U32)->U32 { if x { return 1; } 2 }\n", None),
     "unmarked-cycle": ("fn turn()->U32 { turn() }\npub fn value()->U32 { turn() }\n", None),
+    "recursive-alias": ("type A = B; type B = A; pub fn main()->U32 { 0 }\n", None),
+    "wrong-array-item": ("pub fn main()->U32 { let x:Array<U32> = [true]; x.len }\n", None),
+    "invalid-reference": ("pub fn main()->U32 { let x=1u32; ref_get(&x) }\n", None),
+    "array-write-in-value": ("pub fn main()->U32 { let xs:Array<U32> = [1]; let x=(xs[0] = 2); 0 }\n", None),
 }
 
 
@@ -243,6 +248,42 @@ def prepare(oracle, directory):
         "pub fn deep(x:U32)->U32 {\n"
         + "".join(f"if x == {i} {{ return {2*i}; }}\n" for i in range(140))
         + "0\n}\n"
+    )
+    (directory / "array-views.dew").write_text(
+        "type A = Ref<Array<U32>>; type Count = Word; type Word = U32;\n"
+        "fn touch(xs:A,i:U32,v:U32)->U32 { let old = xs[i]; xs[i] = v; xs.push(old) }\n"
+        "fn fresh(x:U64,y:U64)->Array<U64> { [x,y] }\n"
+        "fn through(xs:Array<U64>,v:U64)->Array<U64> { xs.push(v); xs }\n"
+        "fn adjust(first:Ref<U64>,x:U64)->U64 { ref_set(first,x) }\n"
+        "fn word_at(xs:Ref<Array<U64>>,idx:U32)->Ref<U64> { &xs[idx] }\n"
+        "pub fn basic(x:U32,y:U32,idx:U32)->Count {\n"
+        "  let xs:Array<Count> = [x,y]; let view = &xs; let first = &xs[0];\n"
+        "  let n = touch(view,idx,x); ref_set(first,y); xs[0]+n+xs.length\n"
+        "}\n"
+        "pub fn wide(x:U64,y:U64,idx:U32)->U64 {\n"
+        "  let xs = fresh(x,y); let ys = through(xs,y); ys[0] = x;\n"
+        "  let v = &ys; let p = word_at(v,idx); let before = ref_get(p); adjust(p,x);\n"
+        "  v.push(x); let count = ys.length; let count2 = v.len; v[count-1] = before;\n"
+        "  ys[count2-1]+ref_get(p)\n"
+        "}\n"
+        "pub fn ref_array(x:U32,y:U32)->U32 {\n"
+        "  let backing:Array<U32> = [x,y]; let first = &backing[0]; let second = &backing[1];\n"
+        "  let pointers:Array<Ref<U32>> = []; pointers.push(first); let view = &pointers;\n"
+        "  view.push(second); view[1] = pointers[0];\n"
+        "  ref_set(view[0],y)+ref_get(pointers[1])+view.length\n"
+        "}\n"
+    )
+    (directory / "array-growth.dew").write_text(
+        "pub fn grow(x:U32)->U32 {\nlet words:Array<U32> = [x];\nlet first = &words[0];\n"
+        + "".join(f"words.push({i});\n" for i in range(4096))
+        + "ref_set(first,x+3);\nwords.length+words[0]+words[4096]\n}\n"
+    )
+    (directory / "word-intrinsics.dew").write_text(
+        "pub fn low(x:U64)->U32 { u32_low(x) }\n"
+        "pub fn high(x:U64)->U32 { u32_high(x) }\n"
+        "pub fn pack(a:U32,b:U32)->U64 { u32_pair(a,b) }\n"
+        "pub fn fixed()->U64 { u32_pair(4294967295,2147483648) }\n"
+        "pub fn raw()->U32 { u32_high(18446744069414584320u64) }\n"
     )
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
