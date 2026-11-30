@@ -4,6 +4,7 @@ import lexer;
 import source;
 import host_io;
 import driver;
+import features;
 import byte_sequences;
 import model;
 import parser;

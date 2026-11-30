@@ -80,15 +80,10 @@ fn valid_host_utf8(bytes: const u8[:]) -> bool {
     true
 }
 
-fn host_binding_name() -> const u8[:] {
-    let token = token_offset();
-    if lexer.current.kind == Identifier {
-        return spelling(name());
-    }
-    if lexer.current.kind != StringLiteral { fail(token, "expected a host binding name"); }
+fn decode_quoted_text(token: i64) -> const u8[:] {
     let word = spelling(token);
     let end, closed = quoted_end(word, 0);
-    if !closed || end != word.len { fail(token, "unterminated host binding name"); }
+    if !closed || end != word.len { fail(token, "unterminated string literal"); }
     var decoded: u8[>..] = [];
     var position = 1;
     while position < end - 1 {
@@ -106,15 +101,23 @@ fn host_binding_name() -> const u8[:] {
         else if escape == 't' { decoded.push('\t'); }
         else if escape == '0' { decoded.push(0); }
         else if escape == '\\' || escape == '"' { decoded.push(escape); }
-        else { fail(token, "unsupported host binding escape"); }
+        else { fail(token, "unsupported string escape"); }
     }
+    return intern_source_text(decoded);
+}
+
+fn host_binding_name() -> const u8[:] {
+    let token = token_offset();
+    if lexer.current.kind == Identifier { return spelling(name()); }
+    if lexer.current.kind != StringLiteral { fail(token, "expected a host binding name"); }
+    let decoded = decode_quoted_text(token);
     if decoded.len == 0 { fail(token, "host binding names cannot be empty"); }
     for byte_value in decoded {
         if byte_value == 0 { fail(token, "host binding names cannot contain NUL"); }
     }
     if !valid_host_utf8(decoded) { fail(token, "host binding name must be valid UTF-8"); }
     advance_token();
-    return intern_source_text(decoded);
+    return decoded;
 }
 
 struct IntegerLiteral { magnitude: u64, ty: i64 }
@@ -406,6 +409,7 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1, for
 
 fn declarations() {
     while lexer.current.kind != End {
+        if lexer.current.kind == Feature && !select_feature_declaration() { continue; }
         let public = accept("pub");
         if accept("record") { read_layout(); }
         else if accept("struct") { read_aggregate(Structure); }

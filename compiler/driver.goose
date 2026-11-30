@@ -3,12 +3,24 @@ import os;
 var artifact: u8[>..] = [];
 
 fn command_line() {
-    if arg_count() < 3 || arg_count() > 4 { usage(); }
     var target: u8[>..] = [];
     var input: u8[>..] = [];
     var output: u8[>..] = [];
-    arg(1, target);
-    arg(2, input);
+    var argument: u8[>..] = [];
+    var positionals = 0;
+    for index in 1..arg_count() {
+        argument.resize(0);
+        arg(index, argument);
+        if argument.len >= 2 && argument[..2] == "-D" {
+            add_feature(argument[2..]);
+        } else {
+            if positionals == 0 { target.append(argument); }
+            else if positionals == 1 { input.append(argument); }
+            else if positionals == 2 { output.append(argument); }
+            else { usage(); }
+            positionals++;
+        }
+    }
     signed_literals = input.len >= 4 && input[(input.len - 4)..] == ".dew";
     let wasm_emitting = target == "wasm32" || target == "wasm32-fp16";
     let x64_half = target == "x86_64-fp16";
@@ -18,8 +30,7 @@ fn command_line() {
     let rv = target == "riscv64" || target == "rv64" || rv_half;
     let native_emitting = target == "x86_64" || x64_half || arm || rv;
     let emitting = native_emitting || wasm_emitting;
-    if arg_count() != (if emitting { 4 } else { 3 }) { usage(); }
-    if emitting { arg(3, output); }
+    if positionals != (if emitting { 3 } else { 2 }) { usage(); }
     let check_arm_half = target == "check-aarch64-fp16" || target == "check-arm64-fp16";
     let check_rv_half = target == "check-riscv64-fp16" || target == "check-rv64-fp16";
     let check_arm = target == "check-aarch64" || target == "check-arm64" || check_arm_half;
@@ -72,7 +83,7 @@ fn command_line() {
 }
 
 fn usage() {
-    print("usage: dewdrop (x86_64|aarch64|riscv64|wasm32)[-fp16] SOURCE OUTPUT");
-    print("       dewdrop check-TARGET SOURCE");
+    print("usage: dewdrop [-Dname=value] (x86_64|aarch64|riscv64|wasm32)[-fp16] SOURCE OUTPUT");
+    print("       dewdrop [-Dname=value] check-TARGET SOURCE");
     exit(2);
 }

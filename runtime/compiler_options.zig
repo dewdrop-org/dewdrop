@@ -15,6 +15,23 @@ pub const Options = extern struct {
     count: usize = 0,
 };
 
+pub const Feature = struct { name: []const u8, value: []const u8 };
+
+fn identifierByte(byte: u8) bool {
+    return std.ascii.isAlphabetic(byte) or byte == '_';
+}
+
+pub fn featureOption(option: []const u8) ?Feature {
+    if (!std.mem.startsWith(u8, option, "-D")) return null;
+    const separator = std.mem.indexOfScalar(u8, option, '=') orelse return null;
+    const name = option[2..separator];
+    if (name.len == 0 or !identifierByte(name[0])) return null;
+    for (name[1..]) |byte| {
+        if (!identifierByte(byte) and !std.ascii.isDigit(byte)) return null;
+    }
+    return .{ .name = name, .value = option[(separator + 1)..] };
+}
+
 pub fn targetOption(option: []const u8) ?u32 {
     const prefix = "--target=";
     if (!std.mem.startsWith(u8, option, prefix)) return null;

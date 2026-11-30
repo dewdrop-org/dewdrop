@@ -27,6 +27,7 @@ fn observed_kind(token: Token) -> U32 {
     let stop = u32_high(token);
     if first == stop { return 4; }
     let head = source_byte(first);
+    if feature_token(token) { return 8; }
     if head == 34 { return 5; }
     if name_token(token) { return 1; }
     if head == 98 { return 6; }
@@ -69,6 +70,12 @@ class Stage(Host):
 
     def host_source_byte(self, _caller, offset):
         return self.source[offset]
+
+    def host_feature_lookup(self, _caller, first, end):
+        return 0
+
+    def host_feature_byte(self, _caller, feature, index):
+        return 256
 
     def host_source_digit_end(self, _caller, start, limit):
         while start < limit and self.source[start] in b"0123456789_":
@@ -174,7 +181,8 @@ def check_lexer(stage, oracle, directory):
     edge = directory / "tokens.dew"
     edge.write_bytes(b'var _first = 123_000u32; 1.5e-20F64 ... .. :: -> => == != <= >= << >> '
                      b'&& || ** // } { "\r\n b"sl\\\"ash" "unterminated\rbranch\n'
-                     + b" " * 65520 + b"token_crossing_the_window /* punctuation */\r\n")
+                     + b" " * 65520 + b"token_crossing_the_window /* punctuation */\r\n"
+                     b'#feature(mode == "fast") #features #feature2\n')
     corpus = (*sorted((ROOT / "fixtures").glob("*.dew")), ROOT / "fixtures/hard_slice.dw", edge)
     for source in corpus:
         stage.source = source.read_bytes()
@@ -235,6 +243,86 @@ def check_scalar(stage, compiler, directory):
     return len(cases)
 
 
+FEATURE_SOURCE = r"""
+pub fn fallback() -> U32 { 1 }
+
+#feature(mode == "fast")
+type ResultWord =
+    U32
+
+#feature(mode == "fast")
+fn choose() -> ResultWord { 42 }
+#feature(mode == "safe")
+fn choose() -> U32 { 12 }
+
+#feature(mode == "fast")
+pub fn selected() -> U32 { choose() }
+#feature(mode == "safe")
+pub fn selected() -> U32 { choose() }
+
+#feature(mode == "f\x61st") #feature(extra == "a=b")
+pub fn both() -> U32 { 7 }
+#feature(empty == "")
+pub fn empty_flag() -> U32 { 9 }
+
+#feature(disabled == "yes")
+pub fn invalid(value: Unknown) -> U32 {
+    missing(1); let s = "{ } //"; // } #feature(ignored)
+    if true { missing_again() }
+}
+#feature(disabled == "yes")
+extern "unused" {
+    fn bad(value: Unknown) -> Unknown = "bad"
+}
+#feature(disabled == "yes")
+extern fn absent(
+    value: Unknown
+) ->
+    Unknown;
+#feature(disabled == "yes")
+type Broken =
+    Unknown<
+        Other<
+            U32
+        >>
+"""
+
+
+def check_feature_flags(directory, compile_source):
+    source = directory / "features.dew"
+    artifact = directory / "features.wasm"
+    source.write_text(FEATURE_SOURCE)
+    for flags, expected in (
+        ((), {"fallback": 1}),
+        (("-Dmode=fast", "-Dextra=a=b", "-Dempty="),
+         {"fallback": 1, "selected": 42, "both": 7, "empty_flag": 9}),
+        (("-Dmode=safe", "-Dextra=a=b"), {"fallback": 1, "selected": 12}),
+        (("-Dmode=FAST",), {"fallback": 1}),
+    ):
+        assert compile_source(source, artifact, flags) == 0, flags
+        program = Host(artifact)
+        exports = program.instance.exports(program.store)
+        functions = {key: exports[key](program.store) for key in exports if not key.startswith("$")}
+        assert functions == expected, (flags, functions)
+
+    for flags in (("-D",), ("-Dmode",), ("-D9mode=fast",), ("-Dmode=fast", "-Dmode=safe")):
+        assert compile_source(source, artifact, flags) == 2, flags
+        assert not artifact.exists() or not artifact.stat().st_size
+
+    assert compile_source(source, artifact, ("-Ddisabled=yes",)) == 1
+    for invalid in (
+        '#feature(mode = "fast") fn fail() -> U32 { 1 }',
+        '#feature(mode == "fast")',
+        '#feature(mode == "fast") fn unclosed() -> U32 {',
+        r'#feature(mode == "\q") fn fail() -> U32 { 1 }',
+        '#feature(mode == "fast") type Alias = U32\ninvalid_outside_the_declaration',
+        'pub fn main() -> U32 { #feature(mode == "fast") 42 }',
+    ):
+        source.write_text(invalid + "\n")
+        assert compile_source(source, artifact, ()) == 1, invalid
+        assert not artifact.exists() or not artifact.stat().st_size
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--goose", default="goose")
@@ -251,7 +339,17 @@ def main():
         stage = Stage(output)
         lexed = check_lexer(stage, oracle, directory)
         binaries = check_scalar(stage, args.compiler, directory)
-    print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules")
+
+        def compile_features(source, artifact, flags):
+            artifact.unlink(missing_ok=True)
+            result = subprocess.run((args.compiler, "wasm32", source, artifact, *flags),
+                                    cwd=ROOT, capture_output=True, timeout=90)
+            if result.returncode not in (0, 1, 2):
+                raise AssertionError((result.returncode, result.stdout, result.stderr))
+            return result.returncode
+
+        check_feature_flags(directory, compile_features)
+    print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules. Feature flags passed.")
 
 
 if __name__ == "__main__":

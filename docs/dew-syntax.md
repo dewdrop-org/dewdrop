@@ -140,7 +140,8 @@ break, semicolon, closing brace, or end of input where the parser accepts an
 item boundary.
 
 ```text
-module          = declaration*
+module          = (feature-test* declaration)*
+feature-test    = "#feature" "(" identifier "==" string-literal ")"
 declaration     = visibility? function-decl
                 | visibility? struct-decl
                 | visibility? enum-decl
@@ -290,6 +291,35 @@ narrow field trap before publishing a partial record.
 
 These exact records are not ordinary `struct` types and are not accepted in
 ordinary function signatures.
+
+### 2.2 Feature flags
+
+Pass `-Dname=value` to set a feature for every source file in a compilation.
+Names follow the identifier grammar and can appear once on the command line.
+Values are case-sensitive strings. An explicit empty value uses `-Dname=`.
+Quote the entire argument in your shell if the value contains spaces.
+
+```dew
+#feature(mode == "fast")
+pub fn selected() -> U32 { 42 }
+
+#feature(mode == "safe")
+pub fn selected() -> U32 { 12 }
+```
+
+```sh
+build/dewdrop-dew -Dmode=fast app.dew > app.wasm
+build/dewdrop -Dmode=fast wasm32 app.dew app.wasm
+```
+
+`#feature` guards the next top-level declaration in the same source file.
+The compiler compares the supplied value with the decoded string literal.
+A missing flag or unequal value excludes that declaration. Multiple
+`#feature` directives can guard the same declaration and must all match.
+
+The lexer skips excluded declarations before parsing or name resolution.
+Keep their outer delimiters and quoted literals closed so the lexer can find
+the next declaration.
 
 ## 3. Types
 

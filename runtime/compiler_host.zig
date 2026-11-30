@@ -88,6 +88,8 @@ fn SourceBuffer(comptime T: type) type {
 var root: SourceFile = .{};
 var sources: SourceBuffer(SourceFile) = .{};
 var sources_len: usize = 0;
+var features: SourceBuffer(options.Feature) = .{};
+var features_len: usize = 0;
 // Keep a small read within a single 4 KiB page. Window metadata is separate
 // so it does not shift each read across two pages.
 var source_storage: [source_window_count][source_window_size]u8 align(small_source_window_size) = undefined;
@@ -159,6 +161,27 @@ fn openSources() bool {
                 return false;
             }
             if (value[0] == '-') {
+                if (std.mem.startsWith(u8, value, "-D")) {
+                    const feature = options.featureOption(value) orelse {
+                        diagnostic("dewdrop: expected -Dname=value with an identifier name\n");
+                        return false;
+                    };
+                    for (features.data[0..features_len]) |earlier| {
+                        if (std.mem.eql(u8, earlier.name, feature.name)) {
+                            diagnostic("dewdrop: duplicate feature: ");
+                            diagnostic(feature.name);
+                            diagnostic("\n");
+                            return false;
+                        }
+                    }
+                    if (!features.grow(features_len, features_len + 1)) {
+                        diagnostic("dewdrop: could not store feature flag\n");
+                        return false;
+                    }
+                    features.data[features_len] = feature;
+                    features_len += 1;
+                    continue;
+                }
                 if (target_seen) {
                     diagnostic("dewdrop: duplicate target option\n");
                     return false;
@@ -245,6 +268,7 @@ fn closeSources() void {
         if (file.file >= 0) input.close(file.file);
     }
     sources.free();
+    features.free();
 }
 
 fn refill(window: *SourceWindow, offset: u32) void {
@@ -310,6 +334,22 @@ inline fn sourceWindow(offset: u32) []const u8 {
 
 export fn dh_source_byte(offset: u32) callconv(abi) u32 {
     return sourceWindow(offset)[0];
+}
+
+export fn dh_feature_lookup(first: u32, end: u32) callconv(abi) u32 {
+    for (features.data[0..features_len], 1..) |feature, id| {
+        if (feature.name.len != end - first) continue;
+        for (feature.name, 0..) |byte, index| {
+            if (sourceWindow(first + @as(u32, @intCast(index)))[0] != byte) break;
+        } else return @intCast(id);
+    }
+    return 0;
+}
+
+export fn dh_feature_byte(id: u32, index: u32) callconv(abi) u32 {
+    if (id == 0 or id > features_len) return 256;
+    const feature = features.data[id - 1];
+    return if (index < feature.value.len) feature.value[index] else 256;
 }
 
 fn sourceWordEnd(start: u32, limit: u32, comptime letters: bool) u32 {

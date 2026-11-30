@@ -12,6 +12,7 @@ from time import perf_counter
 
 import wasmtime
 
+from check_bootstrap import check_feature_flags
 from build_self_host import combined_source, source_files
 from check_self_host_native import (
     CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_source_files, fixture_profile,
@@ -305,6 +306,17 @@ def check(compiler, fixtures, output, zig):
             raise RuntimeError(f"WASI preopen escape produced status {status} and {message!r}")
         check_package(compiler, fixtures, run, directory)
         check_projection_dce(compiler, run, directory)
+
+        def compile_native_features(source, artifact, flags):
+            with artifact.open("wb") as output:
+                return subprocess.run((compiler, *flags, source), stdout=output, stderr=subprocess.PIPE).returncode
+
+        def compile_wasi_features(source, artifact, flags):
+            return run(source, artifact, diagnostic, flags)[0]
+
+        check_feature_flags(directory, compile_native_features)
+        check_feature_flags(directory, compile_wasi_features)
+        print("Feature flags passed on native and WASI compiler hosts.")
     print("Separate source files reproduced the flattened compiler on Wasm, x86-64 and AArch64.")
 
 
