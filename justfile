@@ -92,7 +92,7 @@ check-self-host-native: self-host
         --report build/self-host-measurements.json
 
 check-scoped-tasks: self-host
-    {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} --cc {{ quote(CC) }} --zig {{ quote(ZIG) }}
+    {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} --cc {{ quote(CC) }} --zig {{ quote(ZIG) }} {{ wine_arg }}
 
 check-self-host-rebuild: self-host
     {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --fixtures {{ quote(SELF_REBUILD / "fixtures") }}

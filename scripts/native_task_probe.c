@@ -1,13 +1,19 @@
 #include <stdatomic.h>
 #include <stdint.h>
 
-extern uint64_t dd_task_spawn(uint32_t argument, uintptr_t entry, uint32_t arity);
-extern uint32_t dd_task_join(uint64_t handle, uint32_t outstanding);
+#if defined(_WIN32) && defined(__x86_64__)
+#define DEW_ABI __attribute__((sysv_abi))
+#else
+#define DEW_ABI
+#endif
+
+extern DEW_ABI uint64_t dd_task_spawn(uint32_t argument, uintptr_t entry, uint32_t arity);
+extern DEW_ABI uint32_t dd_task_join(uint64_t handle, uint32_t outstanding);
 extern uintptr_t dd_os_thread_key(void);
-extern uint32_t dd_callback(void);
-extern uint32_t dd_enter(uint32_t permit);
-extern uint32_t dd_leave(void);
-extern uint32_t dw_thread_probe(uint32_t argument);
+extern DEW_ABI uint32_t dd_callback(void);
+extern DEW_ABI uint32_t dd_enter(uint32_t permit);
+extern DEW_ABI uint32_t dd_leave(void);
+extern DEW_ABI uint32_t dw_thread_probe(uint32_t argument);
 
 static _Atomic uint32_t calls[5];
 static _Atomic uintptr_t keys[5];
@@ -16,16 +22,24 @@ static _Atomic uint32_t released;
 static _Atomic uint32_t callback_granted;
 static uint32_t argument_count;
 
-uint32_t dh_task_argument(void) {
+static void spin_hint(void) {
+#if defined(__x86_64__)
+    __asm__ volatile("pause");
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
+}
+
+DEW_ABI uint32_t dh_task_argument(void) {
     ++argument_count;
     return 42;
 }
 
-uint32_t dh_task_argument_count(void) {
+DEW_ABI uint32_t dh_task_argument_count(void) {
     return argument_count;
 }
 
-uint32_t dh_task_rendezvous(uint32_t argument) {
+DEW_ABI uint32_t dh_task_rendezvous(uint32_t argument) {
     atomic_store(&keys[argument], dd_os_thread_key());
     atomic_fetch_add(&calls[argument], 1);
     dd_enter(1);
@@ -33,7 +47,7 @@ uint32_t dh_task_rendezvous(uint32_t argument) {
     dd_leave();
     if (argument <= atomic_load(&hold)) {
         while (!atomic_load(&released)) {
-            __asm__ volatile("pause");
+            spin_hint();
         }
     }
     return argument;
@@ -45,7 +59,7 @@ static uint64_t spawn(uint32_t argument) {
 
 static void wait_until_called(uint32_t argument) {
     while (!atomic_load(&calls[argument])) {
-        __asm__ volatile("pause");
+        spin_hint();
     }
 }
 
@@ -53,7 +67,7 @@ static void wait_until_called(uint32_t argument) {
 #define PROBE_WORKERS 2
 #endif
 
-uint32_t dh_task_probe(void) {
+DEW_ABI uint32_t dh_task_probe(void) {
     const uintptr_t owner = dd_os_thread_key();
     atomic_store(&hold, PROBE_WORKERS);
     const uint64_t first = spawn(1);

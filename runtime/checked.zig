@@ -6,9 +6,16 @@ const platform = if (wasm) @import("wasm/platform.zig") else @import("platform.z
 
 const page = 65536;
 const linux = platform_target.os.tag == .linux;
-const native_tasks = !wasm and platform_target.cpu.arch == .x86_64;
-const parallel_tasks = native_tasks and linux;
-const task_pool = @import("tasks_linux.zig");
+const native_tasks = switch (platform_target.cpu.arch) {
+    .x86_64, .aarch64 => true,
+    else => false,
+};
+const parallel_tasks = native_tasks and switch (platform_target.os.tag) {
+    .linux => platform_target.cpu.arch == .x86_64,
+    .windows, .macos => true,
+    else => false,
+};
+const task_pool = @import("tasks.zig");
 const items = 256;
 const arrays = 64;
 const arena_handle = 1 << 31;
@@ -209,7 +216,14 @@ fn taskExecute(entry: usize, argument: u32, arity: u32, recursion: u32) callconv
         break :reuse saved;
     } else allocate: {
         // Anonymous mappings start zeroed, which is the empty checked context.
-        const mapping = platform.allocateScratch(task_activation_extent) orelse trap("task context exhausted");
+        const mapping = if (linux) platform.allocateScratch(task_activation_extent) orelse trap("task context exhausted") else mapping: {
+            const reserved = platform.reserve(task_activation_extent, false) orelse trap("task context exhausted");
+            if (!platform.commit(reserved, task_activation_extent, false)) {
+                _ = platform.release(reserved, task_activation_extent);
+                trap("task context commit failed");
+            }
+            break :mapping reserved;
+        };
         break :allocate @ptrCast(@alignCast(mapping));
     };
     local.active = activation;
@@ -244,7 +258,7 @@ fn taskFault(reason: task_pool.Fault) callconv(.c) noreturn {
         .invalid_handle => "invalid task handle",
         .missing_task => "task has no outstanding execution",
         .leaked_tasks => "top-level activation leaked tasks",
-        .stack_reclamation => "worker stack reclamation failed",
+        .worker_reclamation => "worker reclamation failed",
     });
 }
 
@@ -270,6 +284,7 @@ comptime {
         @export(&taskExecute, .{ .name = "dd_task_execute" });
         @export(&taskReleaseLocal, .{ .name = "dd_task_release_local" });
         @export(&taskFault, .{ .name = "dd_task_fault" });
+        if (!linux) @export(&task_pool.workerMain, .{ .name = "dd_task_worker_main" });
     }
 }
 
@@ -872,7 +887,7 @@ export fn dd_main(argc: usize, argv: [*]const [*:0]const u8) u32 {
     } else if (argc == 2) {
         if (argumentEquals(argv[1], "trap")) mode = 1 else if (argumentEquals(argv[1], "callback-trap")) mode = 2 else if (argumentEquals(argv[1], "--stats")) stats = true else return 2;
     } else if (argc != 1) return 2;
-    if (parallel_tasks) task_pool.setEnvironment(@ptrCast(argv + argc + 1));
+    if (parallel_tasks and linux) task_pool.setEnvironment(@ptrCast(argv + argc + 1));
     if (dd_before_run) |setup| setup();
     @atomicStore(usize, &owner_key, platform.threadKey(), .release);
     const result = if (dd_run_entry) |run| run(mode) else result: {

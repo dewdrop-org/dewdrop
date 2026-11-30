@@ -1,4 +1,4 @@
-"""Check task semantics on native Linux and the serial WASI backend."""
+"""Check scoped tasks on native hosts and the serial WASI backend."""
 
 import argparse
 import os
@@ -7,11 +7,16 @@ import subprocess
 import sys
 import tempfile
 
+from link_native import FORMATS
 from native_link import C_FLAGS
+from self_host_matrix import native_host_arch, native_host_os
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TIMEOUT = 15
+TIMEOUT = 30
+NATIVE_TARGETS = (
+    "linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64", "windows-aarch64",
+)
 
 REJECT = {
     "call-style-join": "let x = spawn id(3); join(x)",
@@ -68,12 +73,13 @@ def run(command, expected=0, *, output=None, workers=None, capacity=1):
     return result
 
 
-def compile_source(args, source, output, target="x86_64"):
-    run((args.compiler, f"-Dtarget={target}", source), output=output)
+def compile_source(args, source, output, target="x86_64", *, system=None):
+    os_option = (f"-Dos={system}",) if system else ()
+    run((args.compiler, f"-Dtarget={target}", *os_option, source), output=output)
 
 
-def native_link(args, obj, executable, *extra):
-    run((sys.executable, "scripts/link_native.py", "linux-x86_64", obj, executable,
+def native_link(args, obj, executable, *extra, target="linux-x86_64"):
+    run((sys.executable, "scripts/link_native.py", target, obj, executable,
          "--zig", args.zig, *extra))
 
 
@@ -121,28 +127,54 @@ def check(args, directory):
     recursion.write_text(RECURSION_TRAP)
     cases = ((fixture, 42, b""), (trap, 70, b"division by zero"),
              (recursion, 70, b"recursion limit exhausted"))
+    for target in args.native_target or NATIVE_TARGETS:
+        check_native(args, directory / target, target, cases)
+    check_wasi(args, directory, ((source, expected) for source, expected, _ in cases))
+
+
+def check_native(args, directory, target, cases):
+    directory.mkdir()
+    system, arch = target.split("-", 1)
+    suffix = ".exe" if system == "windows" else ""
+    launcher = None
+    if system == native_host_os() and arch == native_host_arch():
+        launcher = ()
+    elif target == "windows-x86_64" and args.wine:
+        launcher = (args.wine,)
+
     for source, expected, diagnostic in cases:
         obj = directory / f"{source.stem}.o"
-        executable = directory / source.stem
-        compile_source(args, source, obj)
-        native_link(args, obj, executable)
+        executable = directory / (source.stem + suffix)
+        compile_source(args, source, obj, arch, system=system)
+        native_link(args, obj, executable, target=target)
+        if launcher is None:
+            continue
         for workers, capacity in ((0, 1), (1, 1), (2, 1), (2, 16)):
-            result = run((executable,), expected, workers=workers, capacity=capacity)
+            result = run((*launcher, executable), expected, workers=workers, capacity=capacity)
             if diagnostic not in result.stderr:
                 raise AssertionError(f"missing child trap with {workers} workers")
 
     probe = directory / "probe.o"
-    compile_source(args, ROOT / "fixtures/scoped-task-probe.dew", probe)
+    compile_source(args, ROOT / "fixtures/scoped-task-probe.dew", probe, arch, system=system)
     for workers in (1, 2):
         host = directory / f"probe-host-{workers}.o"
-        executable = directory / f"probe-{workers}"
-        run((args.cc, *C_FLAGS, f"-DPROBE_WORKERS={workers}", "-c",
+        executable = directory / f"probe-{workers}{suffix}"
+        cc = (args.cc,) if target == "linux-x86_64" and launcher == () else (
+            args.zig, "cc", "-target", FORMATS[target][1],
+        )
+        run((*cc, *C_FLAGS, f"-DPROBE_WORKERS={workers}", "-c",
              "scripts/native_task_probe.c", "-o", host))
-        native_link(args, probe, executable, "--link-object", host)
+        native_link(args, probe, executable, "--link-object", host, target=target)
+        if launcher is None:
+            continue
         for _ in range(4):
-            run((executable,), 42, workers=workers, capacity=workers)
+            run((*launcher, executable), 42, workers=workers, capacity=workers)
 
-    check_wasi(args, directory, ((source, expected) for source, expected, _ in cases))
+    if launcher is None:
+        print(f"{target}: linked task fixtures and overlap probes")
+    else:
+        print(f"{target}: task fixtures and overlap probes passed")
+
 
 
 def main():
@@ -150,11 +182,13 @@ def main():
     parser.add_argument("--compiler", type=Path, default=Path("build/dewdrop-dew"))
     parser.add_argument("--cc", default="cc")
     parser.add_argument("--zig", default="zig")
+    parser.add_argument("--wine")
+    parser.add_argument("--native-target", action="append", choices=NATIVE_TARGETS)
     args = parser.parse_args()
     args.compiler = args.compiler.resolve()
     with tempfile.TemporaryDirectory(prefix="dewdrop-scoped-tasks-") as name:
         check(args, Path(name))
-    print("Scoped tasks passed on Linux x86-64 and WASI")
+    print("WASI serial task fixtures and task diagnostics passed")
 
 
 if __name__ == "__main__":

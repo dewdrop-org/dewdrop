@@ -26,14 +26,19 @@ code publication is unavailable, and the standard command profile has one
 execution thread. A host that exposes an embedder callback is responsible for
 maintaining its own thread and reentrancy boundary.
 
-### Linux x86-64 scoped task executor
+### Native scoped task executor
 
-A program starts its workers on the first spawn. Up to two background workers
-reuse guarded native stacks and a bounded queue of 16 pending jobs. The calling
-thread may execute a new task inline when the queue or the pool of 64 task
-records fills. A join can claim a queued child before waiting. Idle workers
-and waiting joiners sleep on Linux futexes. At command exit the owner checks
-that all task records have been reclaimed and joins the background workers.
+Linux x86-64, macOS, and Windows start workers on the first spawn. The macOS
+and Windows runtimes support both x86-64 and AArch64. Up to two background
+workers reuse 1 MiB native stacks and a bounded queue of 16 pending jobs. The
+calling thread may execute a new task inline when the queue or the pool of
+64 task records fills. A join can claim a queued child before waiting.
+
+Linux starts workers with guarded stack mappings and waits on futexes.
+macOS uses pthreads and Windows uses Win32 threads. Desktop workers use
+OS-provided stack guards and wait on condition variables. At command exit
+the owner checks that all task records have been reclaimed and joins the
+background workers.
 
 Each active task has its own checked scratch and aggregate arena. The
 executor reuses completed task contexts on the same thread. It preserves
@@ -45,8 +50,10 @@ output and checks the call graph for foreign calls.
 Set `DEW_TASK_WORKERS` to 0, 1, or 2 and `DEW_TASK_QUEUE` to a capacity from
 1 through 16 to tune or test scheduling. Zero workers runs tasks inline.
 Run `just check-scoped-tasks` with the dependencies from
-`requirements-check.txt` to exercise native worker scheduling and Wasm serial
-semantics. Run `python3 scripts/benchmark_scoped_tasks.py` to compare
+`requirements-check.txt` to exercise worker scheduling and WASI serial
+semantics. The test also cross-links task probes for the desktop targets.
+On a desktop host, select the host compiler with `SELF_HOST_PLATFORM`.
+The `WINE` variable can point to a launcher for Windows x86-64 probes. Run `python3 scripts/benchmark_scoped_tasks.py` to compare
 direct calls, inline tasks, and the worker pool on a pair of integer kernels.
 The benchmark reports wall time per pair and peak process RSS.
 
