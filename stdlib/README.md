@@ -103,3 +103,7 @@ creates or truncates the file and writes the entire byte array. Both return
 a success flag. `file_line(&input, first)` returns the exclusive line end
 in the low word and the next cursor in the high word. It recognizes LF and
 CRLF and returns all ones at EOF. Line ranges refer to the original bytes.
+
+`std:deque` supplies a growable circular deque for `U64` values. Pushes
+return the new length. Pops and peeks take a fallback for an empty deque.
+Use `deque_len` to distinguish an empty deque from a stored fallback value.
