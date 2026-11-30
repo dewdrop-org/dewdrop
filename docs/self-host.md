@@ -31,6 +31,12 @@ private calls. The backend brackets foreign calls with the runtime's entry and
 exit gates. Division and remainder require a known nonzero divisor, and signed
 division also requires that overflow be ruled out.
 
+Conditionals and short-circuit Boolean operators are lowered to control-flow
+blocks on the tape. Scalar joins use Wasm locals, and eligible joins use
+`select`. Early returns restore the scratch frame. Functions declared
+`recursive` use the runtime's recursion depth hooks, including mutual calls.
+Loops and mutable local bindings still require lowering.
+
 Structs with scalar fields, tuples with two to four scalar fields, and enums
 with unit, positional, or named scalar payloads can pass through Dew calls.
 Arguments are copied into a call-scoped scratch frame. Results use

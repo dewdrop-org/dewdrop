@@ -16,7 +16,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
-         "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters")
+         "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
+         "short-circuit", "pruned-host-call", "recursive-flow", "deep-control")
 REJECTED = {
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
@@ -33,6 +34,9 @@ REJECTED = {
     "unknown-variant": ("enum Event { Ready; }\nfn invalid()->Event { Event::Missing }\n", "Missing"),
     "wrong-variant-payload": ("enum Event { At(U32,U64); }\nfn invalid()->Event { Event::At(1) }\n", None),
     "byte-overflow": ("pub fn invalid()->U8 { 256 }\n", "256"),
+    "branch-type": ("pub fn invalid(flag:Bool)->U32 { if flag { 3 } else { false } }\n", None),
+    "rejected-condition": ("pub fn invalid(x:U32)->U32 { if x { return 1; } 2 }\n", None),
+    "unmarked-cycle": ("fn turn()->U32 { turn() }\npub fn value()->U32 { turn() }\n", None),
 }
 
 
@@ -198,6 +202,47 @@ def prepare(oracle, directory):
         "enum Status { Ok; Fail(U32) }\n"
         "fn carry(a:Status)->Status { a }\n"
         "pub fn tagged(code:U32)->U32 { let status = carry(Status::Fail(code)); 0 }\n"
+    )
+    (directory / "conditional-flow.dew").write_text(
+        "extern fn load_byte(x:U32)->U32;\n"
+        "pub fn choose(p:Bool,a:U32,b:U32)->U32 { if p { a+1 } else { b+2 } }\n"
+        "pub fn wide(p:Bool,a:U64,b:U64)->U64 { let d = if p { a+1 } else { b*2 }; d+5 }\n"
+        "pub fn guard(p:Bool,a:U32)->U32 { if p { return a*2; } a+6 }\n"
+        "pub fn guard_constant(a:U32,b:U32,c:U32)->U32 { if a != b { return a ^ c; } 22 }\n"
+        "pub fn chained(p:Bool,q:Bool,x:U32)->U32 { if p { return x+1; } else if q { return x+2; } x+3 }\n"
+        "pub fn fixed(a:U32)->U32 { if true { a } else { a+2 } }\n"
+        "pub fn both(p:Bool,a:U32)->U32 { if p { return a+4; } else { return a+7; } }\n"
+        "pub fn identical(p:Bool,a:U32)->U32 { if p { a } else { a } }\n"
+        "pub fn simple(p:Bool,a:U32)->U32 { if p { 4 } else { a } }\n"
+        "pub fn side(p:Bool,x:U32)->U32 { if p { let k = load_byte(x); }; 42 }\n"
+        "pub fn cross_block(a:U32,b:U32)->U32 { let v = a+1; if v > b { v+9 } else { v-9 } }\n"
+    )
+    (directory / "short-circuit.dew").write_text(
+        "extern fn read_flag(v:U32)->Bool;\n"
+        "pub fn and_gate(p:Bool,n:U32)->Bool { p && read_flag(n) }\n"
+        "pub fn or_gate(p:Bool,n:U32)->Bool { p || read_flag(n) }\n"
+        "pub fn pure(p:Bool,a:Bool,b:Bool)->Bool { p && a || b }\n"
+        "pub fn dead(n:U32)->Bool { false && read_flag(n) }\n"
+        "pub fn early(p:Bool,n:U32)->U32 { if p && read_flag(n) { return n+1; } n }\n"
+        "pub fn only(n:U32)->U32 { if true { return n+1; } let gone = read_flag(n); n+2 }\n"
+        "pub fn duplicate_constant(p:Bool)->Bool { let unused = false; p || false }\n"
+    )
+    (directory / "pruned-host-call.dew").write_text(
+        "extern fn read_flag(v:U32)->Bool;\n"
+        "pub fn dead(n:U32)->Bool { false && read_flag(n) }\n"
+    )
+    (directory / "recursive-flow.dew").write_text(
+        "recursive fn sum(n:U32)->U32 { if n==0 { return 0; } n+sum(n-1) }\n"
+        "recursive fn ping(n:U32)->Bool { if n==0 { return true; } pong(n-1) }\n"
+        "recursive fn pong(n:U32)->Bool { if n==0 { return false; } ping(n-1) }\n"
+        "pub fn recursion(n:U32)->U32 { sum(n) }\n"
+        "pub fn parity(n:U32)->Bool { ping(n) }\n"
+        "pub fn constant()->U32 { 19 }\n"
+    )
+    (directory / "deep-control.dew").write_text(
+        "pub fn deep(x:U32)->U32 {\n"
+        + "".join(f"if x == {i} {{ return {2*i}; }}\n" for i in range(140))
+        + "0\n}\n"
     )
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
