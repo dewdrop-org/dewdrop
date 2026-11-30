@@ -16,7 +16,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
-         "unreachable-aggregate")
+         "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters")
 REJECTED = {
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
@@ -28,6 +28,11 @@ REJECTED = {
     "tuple-arity": ("pub fn invalid()->U32 { let (a,b,c) = (1u32,2u32); a }\n", None),
     "tuple-member-type": ("fn invalid()->(U32,Bool) { (123,456) }\npub fn one()->U32 { 1 }\n", None),
     "unknown-shape": ("fn missing()->Unknown { 0 }\npub fn one()->U32 { 1 }\n", "Unknown"),
+    "unknown-parameter-type": ("fn missing(a:Unknown)->U32 { 0 }\npub fn one()->U32 { 1 }\n", "Unknown"),
+    "duplicate-variant": ("enum Event { Ready; Ready(U32); }\npub fn one()->U32 { 1 }\n", None),
+    "unknown-variant": ("enum Event { Ready; }\nfn invalid()->Event { Event::Missing }\n", "Missing"),
+    "wrong-variant-payload": ("enum Event { At(U32,U64); }\nfn invalid()->Event { Event::At(1) }\n", None),
+    "byte-overflow": ("pub fn invalid()->U8 { 256 }\n", "256"),
 }
 
 
@@ -153,11 +158,54 @@ def prepare(oracle, directory):
     (directory / "unreachable-aggregate.dew").write_text(
         "pub fn unused()->(U32,Bool) { (2,false) }\n"
     )
+    (directory / "enum-constructors.dew").write_text(
+        "enum Diagnostic { Good; At(U32); Span { start:U32; width:U64; }; Pair(U64,Bool,); }\n"
+        "fn good()->Diagnostic { Diagnostic::Good }\n"
+        "fn at(p:U32)->Diagnostic { Diagnostic::At(p,) }\n"
+        "fn span(p:U32,w:U64)->Diagnostic { Span::{ width:w; start:p } }\n"
+        "fn pair(x:U64,b:Bool)->Diagnostic { Diagnostic::Pair(x,b) }\n"
+        "pub fn active(p:U32,w:U64,b:Bool)->U32 {\n"
+        "    let a = good(); let c = at(p); let d = span(p,w); let e = pair(w,b); 0\n"
+        "}\n"
+        "pub fn folded()->U32 { let local = Diagnostic::At(19); 42 }\n"
+    )
+    (directory / "byte-abi.dew").write_text(
+        "extern fn load_byte(n:U32)->U8;\n"
+        "extern fn consume(n:U8)->U32;\n"
+        "pub fn compare(x:U8,y:U8)->Bool { x < y }\n"
+        "pub fn shift(x:U8,k:U8)->U8 { x << k }\n"
+        "pub fn right(x:U8,k:U8)->U8 { x >> k }\n"
+        "pub fn add(x:U8,y:U8)->U8 { x+y }\n"
+        "pub fn rem(x:U8)->U8 { x%8 }\n"
+        "pub fn div(x:U8)->U8 { x/8 }\n"
+        "pub fn constant()->U8 { 254u8+5 }\n"
+        "pub fn direct(x:U8)->U8 { x >> 2 }\n"
+        "pub fn large(x:U8)->U8 { x << 9 }\n"
+        "pub fn neg(x:U8)->U8 { -x }\n"
+        "pub fn negative()->U8 { -1u8 }\n"
+        "pub fn chain(n:U32)->U32 { consume(load_byte(n)) }\n"
+        "pub fn id(x:U8)->U8 { x }\n"
+        "pub fn ignore(n:U8)->U32 { 0 }\n"
+    )
+    (directory / "aggregate-parameters.dew").write_text(
+        "fn read_data(data:Data)->U64 { data.payload }\n"
+        "fn both(a:Data,b:Data)->Data { b }\n"
+        "fn build(x:U64,f:Bool)->Data { Data::{ on:f; payload:x } }\n"
+        "pub fn chain(a:U64,b:Bool)->U64 { read_data(both(Data::{ on:b; payload:a },build(a,b))) }\n"
+        "struct Data { payload:U64; on:Bool }\n"
+        "fn choose(pair:(U64,Bool))->U64 { let (x,_) = pair; x }\n"
+        "pub fn product(a:U64,b:Bool)->U64 { choose((a,b)) }\n"
+        "enum Status { Ok; Fail(U32) }\n"
+        "fn carry(a:Status)->Status { a }\n"
+        "pub fn tagged(code:U32)->U32 { let status = carry(Status::Fail(code)); 0 }\n"
+    )
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
     for name in CASES:
-        subprocess.run((oracle, "wasm32", directory / (name + ".dew"), directory / (name + ".wasm")),
-                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        result = subprocess.run((oracle, "wasm32", directory / (name + ".dew"), directory / (name + ".wasm")),
+                                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode:
+            raise RuntimeError(f"{name}: Goose compiler status {result.returncode}\n{result.stdout}")
 
 
 def windows_peak_rss(process):

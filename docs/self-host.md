@@ -24,19 +24,20 @@ The module pass indexes declarations by source range, resolves forward private
 calls, and assigns function indices from reachability. The scalar backend
 allocates SSA homes and retains calls even when their return values fold. It
 keeps the current function's tape and replays dynamic bodies during Wasm
-emission. The current coverage includes `Bool`, `U32`, `I32`, `U64`, and `I64`
+emission. The current coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, and `I64`
 parameters and results, scalar comparisons, arithmetic and shifts, immutable
 local bindings, public function calls, ordinary foreign calls, and zero-argument
 private calls. The backend brackets foreign calls with the runtime's entry and
 exit gates. Division and remainder require a known nonzero divisor, and signed
 division also requires that overflow be ruled out.
 
-Structs with scalar fields and tuples with two to four scalar fields can be
-constructed locally and returned from Dew functions. Tuple destructuring and
-struct field reads use the caller's result storage after a call. The compiler
-forwards eligible local fields on its tape and retains the checked allocation.
-Nested layouts, aggregate parameters, and locals first read before a call and
-then accessed after it still require lowering.
+Structs with scalar fields, tuples with two to four scalar fields, and enums
+with unit, positional, or named scalar payloads can pass through Dew calls.
+Arguments are copied into a call-scoped scratch frame. Results use
+caller-owned slots. The compiler forwards eligible local fields on its tape
+and retains the checked allocation. Match expressions, nested layouts, and
+locals first read before a call and then accessed after it still require
+lowering.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
