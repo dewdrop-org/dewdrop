@@ -153,3 +153,7 @@ fragment ranges exclude their delimiters.
 arrays. Base64 uses the standard padded alphabet. Hex emits lowercase and
 accepts either case. Decoders return false for malformed input and leave the
 output unchanged.
+
+`std:heap` supplies a binary min-heap ordered by `U64`. For paired
+priority and payload values, pack the priority into the high word and the
+payload into the low word. Peek and pop take a fallback for an empty heap.

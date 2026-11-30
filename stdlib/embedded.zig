@@ -2,6 +2,7 @@
 pub const Module = struct { name: []const u8, source: []const u8, exports: []const u8 };
 
 pub const modules = [_]Module{
+    .{ .name = "std:heap", .source = @embedFile("heap.dew"), .exports = "BinaryHeap heap_new heap_len heap_push heap_peek heap_pop" },
     .{ .name = "std:url", .source = @embedFile("url.dew"), .exports = "url_parse url_parse_bytes" },
     .{ .name = "std:base64", .source = @embedFile("base64.dew"), .exports = "base64_encode base64_decode" },
     .{ .name = "std:hex", .source = @embedFile("hex.dew"), .exports = "hex_encode hex_decode" },
