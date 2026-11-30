@@ -68,44 +68,24 @@ export fn dd_os_spawn_probe(call: Probe, argument: *anyopaque) c_int {
     return @intFromBool(CloseHandle(thread) != 0);
 }
 
-fn space(value: u16) bool {
-    return value == ' ' or value == '\t';
-}
-
-var args_utf16: [4096]u16 = undefined;
-var args_utf8: [2][3 * args_utf16.len + 1]u8 = undefined;
-
 export fn mainCRTStartup() noreturn {
-    const line = GetCommandLineW();
-    var index: usize = 0;
-    var quoted = false;
-    // argv[0] may be quoted and is otherwise irrelevant to the runtime.
-    while (line[index] != 0 and (quoted or !space(line[index]))) : (index += 1) {
-        if (line[index] == '"') quoted = !quoted;
-    }
-    var argv: [3][*:0]const u8 = .{ "", "", "" };
+    const line = std.mem.span(GetCommandLineW());
+    // Each argument needs at least one code unit plus a separator, and each
+    // code unit needs at most three bytes in the parser's UTF-8 buffer.
+    const argument_capacity = line.len / 2 + 2;
+    const bytes = argument_capacity * @sizeOf([*:0]const u8) + 3 * line.len + 1;
+    // MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE. The OS frees this on exit.
+    const storage = VirtualAlloc(null, bytes, 0x3000, 4) orelse ExitProcess(2);
+    var buffer = std.heap.FixedBufferAllocator.init(storage[0..bytes]);
+    const allocator = buffer.allocator();
+    const argv = allocator.alloc([*:0]const u8, argument_capacity) catch ExitProcess(2);
+    var arguments = std.process.Args.Iterator.Windows.init(allocator, line) catch ExitProcess(2);
+    _ = arguments.skip(); // The runtime ignores argv[0].
+    argv[0] = "";
     var argc: usize = 1;
-    while (true) {
-        while (space(line[index])) : (index += 1) {}
-        if (line[index] == 0) break;
-        if (argc == argv.len) ExitProcess(2);
-        quoted = false;
-        var count: usize = 0;
-        while (line[index] != 0 and (quoted or !space(line[index]))) : (index += 1) {
-            if (line[index] == '"') {
-                quoted = !quoted;
-            } else {
-                if (count == args_utf16.len) ExitProcess(2);
-                args_utf16[count] = line[index];
-                count += 1;
-            }
-        }
-        if (quoted) ExitProcess(2);
-        const bytes = &args_utf8[argc - 1];
-        const length = std.unicode.utf16LeToUtf8(bytes, args_utf16[0..count]) catch ExitProcess(2);
-        bytes[length] = 0;
-        argv[argc] = bytes[0..length :0].ptr;
+    while (arguments.next()) |argument| {
+        argv[argc] = argument.ptr;
         argc += 1;
     }
-    ExitProcess(dd_main(argc, &argv));
+    ExitProcess(dd_main(argc, argv.ptr));
 }
