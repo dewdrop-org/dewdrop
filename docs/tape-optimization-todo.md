@@ -86,6 +86,8 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
 - [ ] **12. Lower scalar and enum matches to shared decision trees or switches.** Use jump tables or Wasm `br_table` for suitable dense cases, balanced trees for sparse cases, and shared tests or projections for repeated tags and paths. Preserve first-match semantics, guard order, and tag checks before boxed payload access. [Goose match construction](../compiler/control.goose#L343) · [Dew match construction](../self_host/match.dew#L595) · [Dew variant facts](../self_host/match.dew#L70)
 
+  2026-11-30. Blocked on multi-successor control and case-order verification. The six-way dense scalar probe and the sparse `1, 100, 10000` probe both retain linear equality and branch chains. The guarded enum probe checks its repeated tag and returns the expected first matching result in both engines. Neither tape represents indexed successor vectors or a verified decision tree with ordered guard continuations. The present CFG and phi verifiers only cover the individual binary tests emitted by the parser.
+
 ## Memory, checks, and aggregates
 
 - [ ] **13. Value-number immutable sequence lengths and byte loads.** Key a length by immutable owner and a byte load by owner and index. Reuse the value from a dominating successful access. Both compilers currently emit two header reads and two byte reads for `s[i] ^ s[i]`. [Goose immutable extent recognition](../compiler/effect_proofs.goose#L29) · [Dew byte access lowering](../self_host/byte_sequences.dew#L211)
