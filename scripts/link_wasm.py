@@ -11,7 +11,7 @@ BINDINGS = ROOT / "runtime" / "wasm"
 FEATURES = ("--enable-multimemory", "--enable-bulk-memory", "--enable-simd", "--enable-multivalue", "--enable-fp16")
 HEADER = b"\0asm\x01\0\0\0"
 COMPILER_HOST = {
-    "source_length": (), "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
+    "source_length": (), "compiler_target": (), "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
     "source_quote_special": ("i32", "i32"), "artifact_word": ("i32",), "artifact_byte": ("i32",),
     "artifact_source": ("i32", "i32"), "artifact_chunk": ("i64", "i32"), "artifact_finish": (),
     "compile_error": ("i32",),

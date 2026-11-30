@@ -62,7 +62,7 @@ def assembly_bytes(data):
         yield ".byte " + ",".join(map(str, data[offset:offset + 32]))
 
 
-def translated_assembly(data, machine, platform, fixture):
+def translated_assembly(data, machine, platform, fixture, compiler_host=False):
     parts = object_sections(data, machine)
     text_index, text = parts[".text"]
     _, names = parts[".strtab"]
@@ -124,6 +124,8 @@ def translated_assembly(data, machine, platform, fixture):
         yield f".globl {prefix}{slot}"
         value = prefix + entry if entry in globals_ else "0"
         yield f"{prefix}{slot}: .quad {value}"
+    yield f".globl {prefix}dd_compiler_target"
+    yield f"{prefix}dd_compiler_target: .quad {prefix + 'dh_requested_target' if compiler_host else '0'}"
     if "dw_run" not in globals_ and "dw_main" not in globals_:
         raise ValueError("the object must export run(u32) or main()")
     if fixture and "dw_on_event" not in globals_:
@@ -166,7 +168,8 @@ def native_link(args, work):
         return
 
     assembly = work / "program.S"
-    assembly.write_text("\n".join(translated_assembly(artifact.read_bytes(), machine, host, args.fixture_host)) + "\n")
+    assembly.write_text("\n".join(translated_assembly(artifact.read_bytes(), machine, host, args.fixture_host,
+                                                      args.compiler_host)) + "\n")
     objects = []
     for source in ("runtime/checked.zig", f"runtime/{host}/platform.zig"):
         obj = work / (Path(source).stem + ".o")

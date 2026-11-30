@@ -26,7 +26,9 @@ def check_freestanding(elf_headers, symbols):
         raise AssertionError("Native fixture has a program interpreter or dynamic dependencies")
     if not re.search(rb"\b_start$", symbols, re.M):
         raise AssertionError("Native fixture does not contain the runtime's entry point")
-    optional_entries = {b"dw_run", b"dw_main", b"dw_on_event", b"dw_bridge_entry", b"dh_before_run"}
+    optional_entries = {
+        b"dw_run", b"dw_main", b"dw_on_event", b"dw_bridge_entry", b"dh_before_run", b"dh_requested_target",
+    }
     undefined = [
         name for binding, name in re.findall(rb"\b(\w+)[ \t]+\w+[ \t]+UND[ \t]+(\S+)$", symbols, re.M)
         if binding != b"WEAK" or name not in optional_entries

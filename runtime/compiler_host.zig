@@ -19,6 +19,11 @@ var extent: usize = 0;
 var artifact: [16384]u8 = undefined;
 var used: usize = 0;
 var write_failed = false;
+export var dh_requested_target: u32 = 0;
+
+export fn dh_compiler_target() callconv(abi) u32 {
+    return if (wasm) input.target() else dh_requested_target;
+}
 
 fn diagnostic(message: []const u8) void {
     _ = io.write(2, message);
