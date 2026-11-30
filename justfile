@@ -1,0 +1,128 @@
+GOOSE := env("GOOSE", "goose")
+CC := env("CC", "gcc")
+PYTHON := env("PYTHON", "python3")
+WASM_VALIDATE := env("WASM_VALIDATE", "wasm-validate")
+WASM2WAT := env("WASM2WAT", "wasm2wat")
+OBJDUMP := env("OBJDUMP", "llvm-objdump")
+LLVM_MC := env("LLVM_MC", "llvm-mc")
+LLVM_OBJCOPY := env("LLVM_OBJCOPY", "llvm-objcopy")
+READELF := env("READELF", "readelf")
+READOBJ := env("READOBJ", "llvm-readobj")
+WASM_TOOLS := env("WASM_TOOLS", "wasm-tools")
+cargo_path := env("HOME", ".") / ".cargo/bin/cargo"
+default_cargo := if path_exists(cargo_path) == "true" { cargo_path } else { "cargo" }
+CARGO := env("CARGO", default_cargo)
+ZIG := env("ZIG", "zig")
+WINE := env("WINE", "")
+wine_arg := if WINE == "" { "" } else { "--wine " + quote(WINE) }
+SELF_HOST_PLATFORM := env("SELF_HOST_PLATFORM", "linux-x86_64")
+SELF_HOST_ARCH := replace_regex(SELF_HOST_PLATFORM, "^[^-]+-", "")
+SELF_HOST_SUFFIX := if SELF_HOST_PLATFORM =~ "^windows-" { ".exe" } else { "" }
+SELF_HOST_EXE := env("SELF_HOST_EXE", "build/dewdrop-dew" + SELF_HOST_SUFFIX)
+SELF_REBUILD := "build/self-rebuild"
+SELF_PARITY_COMPILER := env("SELF_PARITY_COMPILER", SELF_REBUILD / ("dewdrop-native" + SELF_HOST_SUFFIX))
+SELF_PARITY_FIXTURES := env("SELF_PARITY_FIXTURES", SELF_REBUILD / "fixtures")
+SELF_PARITY_PROBE := env("SELF_PARITY_PROBE", SELF_REBUILD / ("probe" + SELF_HOST_SUFFIX))
+SELF_PARITY_PROBE_DIRECTORY := env("SELF_PARITY_PROBE_DIRECTORY", SELF_REBUILD)
+SELF_PARITY_PROBE_SUFFIX := env("SELF_PARITY_PROBE_SUFFIX", SELF_HOST_SUFFIX)
+SELF_PARITY_REPORT := env("SELF_PARITY_REPORT", SELF_REBUILD / "native-measurements.json")
+
+# Build the Goose bootstrap compiler when a source or build input changes.
+build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=build/dewdrop
+    if [[ -x "$output" ]]; then
+        outdated=false
+        for source in justfile .mise.toml compiler compiler/*.{goose,c,build}; do
+            if [[ "$source" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
+    mkdir -p build
+    {{ quote(GOOSE) }} build compiler/dewdrop.goose -O2 -o "$output"
+
+alias all := build
+
+check:
+    {{ quote(PYTHON) }} scripts/check.py --goose {{ quote(GOOSE) }} --cc {{ quote(CC) }} --zig {{ quote(ZIG) }} \
+        --wasm-validate {{ quote(WASM_VALIDATE) }} --wasm2wat {{ quote(WASM2WAT) }} \
+        --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }} \
+        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }}
+    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop --zig {{ quote(ZIG) }} \
+        --wasm-validate {{ quote(WASM_VALIDATE) }}
+
+check-stdlib: build
+    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop --zig {{ quote(ZIG) }} \
+        --wasm-validate {{ quote(WASM_VALIDATE) }}
+
+check-stdlib-self-host: self-host
+    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop --self-host {{ quote(SELF_HOST_EXE) }} \
+        --zig {{ quote(ZIG) }} --wasm-validate {{ quote(WASM_VALIDATE) }}
+
+check-output-parity: build
+    {{ quote(PYTHON) }} scripts/check_bootstrap_output_parity.py --compiler build/dewdrop --goose {{ quote(GOOSE) }}
+
+check-encoders:
+    {{ quote(PYTHON) }} scripts/check_encoders.py --goose {{ quote(GOOSE) }} \
+        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }} \
+        --wasm-tools {{ quote(WASM_TOOLS) }} --wasm-validate {{ quote(WASM_VALIDATE) }} --cargo {{ quote(CARGO) }}
+
+check-cross: build
+    {{ quote(PYTHON) }} scripts/check_cross.py --zig {{ quote(ZIG) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
+
+check-wasm-runtime: build
+    {{ quote(PYTHON) }} scripts/check_wasm_runtime.py --zig {{ quote(ZIG) }}
+
+check-desktop: build
+    {{ quote(PYTHON) }} scripts/check_desktop_runtime.py --zig {{ quote(ZIG) }} --objdump {{ quote(OBJDUMP) }} \
+        --readobj {{ quote(READOBJ) }} {{ wine_arg }}
+
+check-bootstrap: build
+    {{ quote(PYTHON) }} scripts/check_bootstrap.py --goose {{ quote(GOOSE) }}
+
+self-host: build
+    {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }}
+
+check-self-host-native: self-host
+    {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --compiler {{ quote(SELF_HOST_EXE) }} \
+        --report build/self-host-measurements.json
+
+check-self-host-rebuild: self-host
+    {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --fixtures {{ quote(SELF_REBUILD / "fixtures") }}
+    {{ quote(PYTHON) }} scripts/check_self_host_wasm.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }} \
+        --fixtures {{ quote(SELF_REBUILD / "fixtures") }} --output {{ quote(SELF_REBUILD) }}
+
+check-self-host-native-rebuild: check-self-host-rebuild _link-self-host-rebuild check-self-host-parity _check-self-host-fp
+
+_link-self-host-rebuild:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    platform={{ quote(SELF_HOST_PLATFORM) }}
+    arch={{ quote(SELF_HOST_ARCH) }}
+    suffix={{ quote(SELF_HOST_SUFFIX) }}
+    rebuild={{ quote(SELF_REBUILD) }}
+    {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/complete-compiler.$arch.o" \
+        "$rebuild/dewdrop-native$suffix" --compiler-host --zig {{ quote(ZIG) }}
+    {{ quote(SELF_HOST_EXE) }} --target="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
+    {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/probe.o" "$rebuild/probe$suffix" --zig {{ quote(ZIG) }}
+    probes=$({{ quote(PYTHON) }} scripts/self_host_matrix.py execution-probes)
+    for fixture in $probes; do
+        {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/$fixture.$arch.o" \
+            "$rebuild/$fixture$suffix" --zig {{ quote(ZIG) }}
+    done
+
+check-self-host-parity:
+    {{ quote(PYTHON) }} scripts/check_self_host_parity.py --compiler {{ quote(SELF_PARITY_COMPILER) }} \
+        --fixtures {{ quote(SELF_PARITY_FIXTURES) }} --probe {{ quote(SELF_PARITY_PROBE) }} \
+        --execution-probe-directory {{ quote(SELF_PARITY_PROBE_DIRECTORY) }} \
+        --execution-probe-suffix {{ quote(SELF_PARITY_PROBE_SUFFIX) }} --report {{ quote(SELF_PARITY_REPORT) }}
+
+_check-self-host-fp:
+    if [ {{ quote(SELF_HOST_PLATFORM) }} = linux-x86_64 ]; then \
+        {{ quote(PYTHON) }} scripts/check_native_fp_effects.py --oracle build/dewdrop \
+            --compiler {{ quote(SELF_REBUILD / "dewdrop-native") }} --cc {{ quote(CC) }}; \
+    fi

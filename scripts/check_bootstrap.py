@@ -14,6 +14,12 @@ from wasm_host import Host
 from build_self_host import combined_source
 
 
+PRELUDE = (
+    b"enum Option<t> {\n  None\n  Some(t)\n}\n",
+    b"enum Result<t, e> {\n  Ok(t)\n  Err(e)\n}\n",
+)
+
+
 PROBES = """
 extern fn token_seen(first: U32, stop: U32, kind: U32, line_break: Bool) -> U32;
 fn observed_kind(token: Token) -> U32 {
@@ -56,6 +62,7 @@ export fn location_probe(at: U32) -> U32 {
 class Stage(Host):
     def __init__(self, path):
         self.source = b""
+        self.prelude_ends = {}
         self.output_bytes = bytearray()
         self.token = None
         super().__init__(path)
@@ -95,11 +102,19 @@ class Stage(Host):
     def host_source_import(self, _caller, _first, _end, _package):
         return -1
 
-    def host_source_file_end(self, _caller, _first):
-        return -1
+    def host_source_file_end(self, _caller, first):
+        return self.prelude_ends.get(first, -1)
 
     def host_source_project(self, _caller, _position):
         return 0
+
+    def host_source_prelude(self, _caller, index):
+        if index >= len(PRELUDE):
+            return 0
+        first = len(self.source) + 1
+        self.source += b"\n" + PRELUDE[index]
+        self.prelude_ends[first] = len(self.source)
+        return first
 
     def host_source_line_end(self, _caller, start, limit):
         return min((i if i >= 0 else limit) for i in
@@ -139,6 +154,7 @@ class Stage(Host):
 
     def compile(self, source):
         self.source = source
+        self.prelude_ends.clear()
         self.output_bytes.clear()
         status = self.call("compile_scalar", len(source))
         return status, bytes(self.output_bytes)

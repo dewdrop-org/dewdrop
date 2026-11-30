@@ -1036,7 +1036,7 @@ class Checker:
         revision = self.run("git", "rev-parse", "HEAD")[0].decode().strip()
         files = sorted(
             [*ROOT.glob("compiler/*.goose"), *ROOT.glob("runtime/*.*"), *(path for path in ROOT.glob("fixtures/**/*") if path.is_file()),
-             ROOT / "scripts/check.py", ROOT / "requirements-check.txt", ROOT / "Makefile"]
+             ROOT / "scripts/check.py", ROOT / "requirements-check.txt", ROOT / "justfile"]
         )
         tree = hashlib.sha256()
         for path in files:

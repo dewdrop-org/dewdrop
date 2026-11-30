@@ -97,4 +97,4 @@ Reviewed Slipstream revision `a6fadbd773` in the local checkout. No files in tha
 | `src/jit_platform.goose` and `native/host_linux_x86_64.S` | Several scalar helpers fit the platform ABI. The wider bridge suite passes Slipstream-specific slices, module state, and guest runtime pointers. Stage 1 checks the ABI with a scalar representative. |
 | `native/facts_pages.S` | Its TLS, charge transfer, admission, and retained pool semantics are coupled to Slipstream's fact storage. The first Dewdrop tape uses a bounded per-root mapping. |
 
-The golden fixture, grammar rejection examples, trap assertions, and measured results are exercised by `make check`. The report records the actual compiler revision, profile, tools, commands, and artifact fingerprints.
+The golden fixture, grammar rejection examples, trap assertions, and measured results are exercised by `just check`. The report records the actual compiler revision, profile, tools, commands, and artifact fingerprints.

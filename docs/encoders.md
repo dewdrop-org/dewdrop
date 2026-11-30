@@ -3,7 +3,7 @@
 Dewdrop has a small Goose encoder used by the existing compiler backends, plus broader standalone encoding APIs. The standalone checks build the encoders and their fixtures without compiling Dew source or running the compiler suite.
 
 ```sh
-make check-encoders
+just check-encoders
 ```
 
 This uses upstream Goose v2026.4, Python, Cargo, LLVM MC and objcopy, wasm-tools, and WABT. Cargo downloads the locked iced-x86 crates on the first build if its cache is empty. The suite writes its summary to `build/encoders/encoder-report.txt`, along with lists of AArch64 and RISC-V forms without a unique check and LLVM vectors that could not be matched or re-encoded.

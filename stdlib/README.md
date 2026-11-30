@@ -21,10 +21,10 @@ non-decimal bytes, and overflow. Formatting, mutation, and append helpers return
 the resulting array length. They take `Ref<Array<T>>` when mutation must be
 visible because ordinary array arguments are copied by value.
 
-Run `make check-stdlib` to compile the joined fixture for Linux x86-64 and Wasm,
+Run `just check-stdlib` to compile the joined fixture for Linux x86-64 and Wasm,
 execute both, and require the same result.
 
-Run `make check-stdlib-self-host` to repeat those executions with the Dew-written
+Run `just check-stdlib-self-host` to repeat those executions with the Dew-written
 compiler. It also compares its native object and Wasm module byte-for-byte with
 the Goose bootstrap outputs and reports the result as a code-generation probe.
 

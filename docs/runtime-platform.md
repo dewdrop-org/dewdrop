@@ -36,7 +36,7 @@ differential checks against the Goose bootstrap.
 
 ```sh
 mise install
-make
+just
 build/dewdrop x86_64 fixtures/scalars.dew build/scalars.o
 python3 scripts/link_native.py linux-x86_64 build/scalars.o build/scalars
 build/dewdrop wasm32 fixtures/scalars.dew build/scalars.wasm
@@ -61,8 +61,8 @@ use linear memory for memory services.
 [WASI Preview 1 specification](https://github.com/WebAssembly/WASI/tree/main/legacy/preview1)
 [Facet 0.1 specification](https://github.com/jtenner/facet-spec/blob/becd879ae05c9b44d107ba0fb31c24f43fb521c8/SPEC.md)
 
-`make check` and `make check-cross` audit that linked Linux fixtures have no
-program interpreter or dynamic dependencies. `make check-wasm-runtime` runs
+`just check` and `just check-cross` audit that linked Linux fixtures have no
+program interpreter or dynamic dependencies. `just check-wasm-runtime` runs
 golden output and trap paths under Wasmtime with both bindings.
-`make check-desktop` inspects the macOS and Windows imports and runs fixtures on
+`just check-desktop` inspects the macOS and Windows imports and runs fixtures on
 a matching host or on x86-64 Wine when supplied.

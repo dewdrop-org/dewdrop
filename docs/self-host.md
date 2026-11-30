@@ -8,13 +8,13 @@ reproduce the module and both native objects byte for byte.
 
 ```sh
 mise install
-make self-host
+just self-host
 printf 'pub fn main()->U32 { 42 }\n' > build/example.dew
 build/dewdrop-dew < build/example.dew > build/example.wasm
 build/dewdrop-dew --target=x86_64 < build/example.dew > build/example.o
 python3 scripts/link_native.py linux-x86_64 build/example.o build/example
-make check-self-host-native
-make check-self-host-native-rebuild
+just check-self-host-native
+just check-self-host-native-rebuild
 ```
 
 The native command accepts a source path or reads a seekable source file on
@@ -33,7 +33,7 @@ with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appro
 `windows-x86_64`.
 
 To measure the native Linux self-build with the same Wasm target as the parity
-check, run this after `make check-self-host-native-rebuild` with upstream Goose.
+check, run this after `just check-self-host-native-rebuild` with upstream Goose.
 
 ```sh
 cc -O2 scripts/measure_process.c -o build/measure-process
@@ -188,13 +188,13 @@ store immutable snapshots in the checked arena. A recursive value can
 cross a call without retaining its source scratch frame. Pattern matching
 checks the enclosing tag before following a boxed payload path.
 
-`make check-self-host-native` checks multi-function modules, a 32 MiB comment
+`just check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
 artifacts produced by the Goose bootstrap. Its report is
-`build/self-host-measurements.json`. `make check-self-host-rebuild` uses
+`build/self-host-measurements.json`. `just check-self-host-rebuild` uses
 Wasmtime's Python package, Binaryen, and `wat2wasm`. It verifies the three
 output formats and saves its artifacts under `build/self-rebuild/`.
-`make check-self-host-native-rebuild` also links the Dew-generated object,
+`just check-self-host-native-rebuild` also links the Dew-generated object,
 rebuilds all three outputs with that executable, and runs the native probe.
 The GitHub workflow runs those comparisons with Dew-generated executables on
 all five target runners and saves elapsed time and peak RSS. It also executes
