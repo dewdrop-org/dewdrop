@@ -2,6 +2,9 @@
 pub const Module = struct { name: []const u8, source: []const u8, exports: []const u8 };
 
 pub const modules = [_]Module{
+    .{ .name = "std:bytes", .source = @embedFile("bytes.dew") ++ @embedFile("buffers.dew"), .exports = "ByteBuffer StringBuilder buffer_new buffer_len buffer_reserve buffer_push buffer_append builder_new builder_append builder_finish bytes_equal bytes_compare bytes_starts_with bytes_ends_with bytes_find_from bytes_find bytes_contains bytes_append_string bytes_append ascii_lower ascii_upper bytes_append_ascii_lower" },
+    .{ .name = "std:arrays", .source = @embedFile("arrays.dew"), .exports = "array_extend array_repeat array_copy array_copy_range array_reverse array_index_u32 array_contains_u32" },
+    .{ .name = "std:numbers", .source = @embedFile("numbers.dew"), .exports = "parse_u32_decimal parse_i32_decimal parse_u64_decimal parse_i64_decimal append_u32_decimal append_i32_decimal append_u64_decimal append_i64_decimal" },
     .{ .name = "std:json", .source = @embedFile("json.dew"), .exports = "json_parse json_print" },
     .{ .name = "std:hash", .source = @embedFile("hash.dew"), .exports = "HashMap HashSet StringMap StringSet map_new map_put map_get map_contains map_remove map_len set_new set_add set_contains set_remove set_len string_map_new string_map_put string_map_get string_map_contains string_map_remove string_map_len string_set_new string_set_add string_set_contains string_set_remove string_set_len" },
 };

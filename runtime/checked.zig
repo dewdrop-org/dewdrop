@@ -806,4 +806,12 @@ export fn memmove(destination: [*]u8, source: [*]const u8, size: usize) [*]u8 {
 
 comptime {
     _ = @import("stdlib/json.zig");
+    _ = @import("stdlib/bytes.zig");
+}
+
+pub fn reserveByteView(reference: u64, capacity: u32) bool {
+    const slot = borrowedSlot(reference);
+    if (capacity > 64 * 1024 * 1024) return false;
+    slot.grow(capacity);
+    return true;
 }

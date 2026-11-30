@@ -85,3 +85,13 @@ duplicate keys, string escapes, and number spelling. Both return zero on
 success, the error byte offset plus one for invalid input, and
 `4294967295u32` if input storage exceeds the runtime's temporary buffer limit.
 Validation errors leave the caller's output intact.
+
+`std:bytes` publishes the first-shelf byte helpers along with `ByteBuffer`
+and `StringBuilder`. Create a buffer with `buffer_new`, then borrow it to
+reserve capacity, append, or push bytes. `builder_append` adds a `String`.
+`builder_finish` validates UTF-8 and appends a copy to the destination
+`Array<U8>`. The resulting bytes have the destination's lifetime. Dew's
+immutable `String` remains the type of string literals.
+
+The existing first-shelf array and decimal helpers can also be selected from
+`std:arrays` and `std:numbers`.
