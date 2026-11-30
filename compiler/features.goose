@@ -1,5 +1,3 @@
-var features = dictionary<const u8[:], const u8[:]> {};
-
 fn add_feature(definition: const u8[:]) {
     var separator = 0;
     while separator < definition.len && definition[separator] != '=' { separator++; }
@@ -14,27 +12,60 @@ fn add_feature(definition: const u8[:]) {
             exit(2);
         }
     }
-    let key = intern_source_text(definition[..separator]);
-    if features.contains(key) {
+    let key = definition[..separator];
+    let duplicate, _ = find_feature(key);
+    if duplicate >= 0 {
         print("duplicate feature: ", key);
         exit(2);
     }
-    features.insert(key, intern_source_text(definition[(separator + 1)..]));
+    insert_feature(definition, separator);
+}
+
+fn feature_comparison() -> bool {
+    let key = lexer.current;
+    if key.kind != Identifier { fail(token_offset(), "expected a feature name"); }
+    advance_token();
+    let unequal = accept("!=");
+    if !unequal { expect("=="); }
+    if lexer.current.kind != StringLiteral { fail(token_offset(), "expected a quoted feature value"); }
+    var value: u8[>..] = [];
+    decode_quoted_text(lexer.current, value);
+    advance_token();
+
+    var name: u8[>..] = [];
+    for offset in key.start..key.end { name.push(source_byte(offset)); }
+    let node, slot = find_feature(name);
+    var equal = false;
+    if node >= 0 {
+        let binding = feature_nodes[node].keys[slot];
+        equal = feature_text[(binding.separator + 1)..binding.end] == value;
+    }
+    return equal != unequal;
+}
+
+recursive fn feature_expression(min_precedence: i64, nesting: i64) -> bool {
+    if nesting == 32 { fail(token_offset(), "feature expression is nested too deeply"); }
+    var matched = false;
+    if accept("(") {
+        matched = feature_expression(1, nesting + 1);
+        expect(")");
+    } else { matched = feature_comparison(); }
+    while true {
+        let precedence = if at("&&") { 2 } else if at("||") { 1 } else { 0 };
+        if precedence < min_precedence { return matched; }
+        advance_token();
+        let right = feature_expression(precedence + 1, nesting + 1);
+        matched = if precedence == 2 { matched && right } else { matched || right };
+    }
+    return matched;
 }
 
 fn feature_condition() -> bool {
     advance_token();
     expect("(");
-    if lexer.current.kind != Identifier { fail(token_offset(), "expected a feature name"); }
-    let key = token_text(lexer.current);
-    advance_token();
-    expect("==");
-    if lexer.current.kind != StringLiteral { fail(token_offset(), "expected a quoted feature value"); }
-    let value = decode_quoted_text(token_offset());
-    advance_token();
+    let matched = feature_expression(1, 0);
     expect(")");
-    let supplied = features.get(key);
-    return supplied && supplied == value;
+    return matched;
 }
 
 fn declaration_head() -> bool {

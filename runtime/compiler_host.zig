@@ -50,7 +50,7 @@ const SourceWindow = struct {
     }
 };
 
-fn SourceBuffer(comptime T: type) type {
+fn SourceBuffer(comptime T: type, comptime minimum: usize) type {
     return struct {
         data: []T = &.{},
         bytes: usize = 0,
@@ -63,7 +63,7 @@ fn SourceBuffer(comptime T: type) type {
 
         fn grow(self: *@This(), used_slots: usize, needed: usize) bool {
             if (needed <= self.data.len) return true;
-            var bytes = @max(source_buffer_min_bytes, self.bytes);
+            var bytes = @max(minimum, self.bytes);
             while (needed > bytes / @sizeOf(T)) {
                 if (bytes > std.math.maxInt(usize) / 2) return false;
                 bytes *= 2;
@@ -85,11 +85,104 @@ fn SourceBuffer(comptime T: type) type {
     };
 }
 
+// Store up to three bindings per node. Names and values borrow argv, and
+// the node buffer is allocated only when the first flag is supplied.
+const FeatureTree = struct {
+    const Node = struct {
+        keys: [3]options.Feature = undefined,
+        children: [4]u32 = @splat(invalid),
+        count: usize = 0,
+    };
+    const minimum = if (wasm) source_buffer_min_bytes else 4096;
+    nodes: SourceBuffer(Node, minimum) = .{},
+    count: usize = 0,
+    root: u32 = invalid,
+
+    fn newNode(self: *FeatureTree) ?u32 {
+        if (!self.nodes.grow(self.count, self.count + 1)) return null;
+        const index = self.count;
+        self.nodes.data[index] = .{};
+        self.count += 1;
+        return @intCast(index);
+    }
+
+    fn slotFor(node: *const Node, key: anytype, comptime compare: anytype) usize {
+        var slot: usize = 0;
+        while (slot < node.count and compare(key, node.keys[slot].name) == .gt) : (slot += 1) {}
+        return slot;
+    }
+
+    fn find(self: *const FeatureTree, key: anytype, comptime compare: anytype) u32 {
+        var index = self.root;
+        while (index != invalid) {
+            const node = &self.nodes.data[index];
+            const slot = slotFor(node, key, compare);
+            if (slot < node.count and compare(key, node.keys[slot].name) == .eq) {
+                return @intCast(@as(usize, index) * 3 + slot + 1);
+            }
+            index = node.children[slot];
+        }
+        return 0;
+    }
+
+    fn splitChild(self: *FeatureTree, index: u32, slot: usize) bool {
+        const right_index = self.newNode() orelse return false;
+        const parent = &self.nodes.data[index];
+        const left = &self.nodes.data[parent.children[slot]];
+        const right = &self.nodes.data[right_index];
+        right.keys[0] = left.keys[2];
+        right.children[0..2].* = left.children[2..4].*;
+        right.count = 1;
+        left.count = 1;
+        var at = parent.count;
+        while (at > slot) : (at -= 1) {
+            parent.keys[at] = parent.keys[at - 1];
+            parent.children[at + 1] = parent.children[at];
+        }
+        parent.keys[slot] = left.keys[1];
+        parent.children[slot + 1] = right_index;
+        parent.count += 1;
+        return true;
+    }
+
+    fn compareNames(left: []const u8, right: []const u8) std.math.Order {
+        return std.mem.order(u8, left, right);
+    }
+
+    fn insert(self: *FeatureTree, feature: options.Feature) bool {
+        if (self.root == invalid) self.root = self.newNode() orelse return false;
+        if (self.nodes.data[self.root].count == 3) {
+            const parent = self.newNode() orelse return false;
+            self.nodes.data[parent].children[0] = self.root;
+            if (!self.splitChild(parent, 0)) return false;
+            self.root = parent;
+        }
+
+        var index = self.root;
+        while (true) {
+            const node = &self.nodes.data[index];
+            var slot = slotFor(node, feature.name, compareNames);
+            const child = node.children[slot];
+            if (child == invalid) {
+                var at = node.count;
+                while (at > slot) : (at -= 1) node.keys[at] = node.keys[at - 1];
+                node.keys[slot] = feature;
+                node.count += 1;
+                return true;
+            }
+            if (self.nodes.data[child].count == 3) {
+                if (!self.splitChild(index, slot)) return false;
+                if (compareNames(feature.name, self.nodes.data[index].keys[slot].name) == .gt) slot += 1;
+            }
+            index = self.nodes.data[index].children[slot];
+        }
+    }
+};
+
 var root: SourceFile = .{};
-var sources: SourceBuffer(SourceFile) = .{};
+var sources: SourceBuffer(SourceFile, source_buffer_min_bytes) = .{};
 var sources_len: usize = 0;
-var features: SourceBuffer(options.Feature) = .{};
-var features_len: usize = 0;
+var features: FeatureTree = .{};
 // Keep a small read within a single 4 KiB page. Window metadata is separate
 // so it does not shift each read across two pages.
 var source_storage: [source_window_count][source_window_size]u8 align(small_source_window_size) = undefined;
@@ -166,20 +259,16 @@ fn openSources() bool {
                         diagnostic("dewdrop: expected -Dname=value with an identifier name\n");
                         return false;
                     };
-                    for (features.data[0..features_len]) |earlier| {
-                        if (std.mem.eql(u8, earlier.name, feature.name)) {
-                            diagnostic("dewdrop: duplicate feature: ");
-                            diagnostic(feature.name);
-                            diagnostic("\n");
-                            return false;
-                        }
+                    if (features.find(feature.name, FeatureTree.compareNames) != 0) {
+                        diagnostic("dewdrop: duplicate feature: ");
+                        diagnostic(feature.name);
+                        diagnostic("\n");
+                        return false;
                     }
-                    if (!features.grow(features_len, features_len + 1)) {
+                    if (!features.insert(feature)) {
                         diagnostic("dewdrop: could not store feature flag\n");
                         return false;
                     }
-                    features.data[features_len] = feature;
-                    features_len += 1;
                     continue;
                 }
                 if (target_seen) {
@@ -268,7 +357,7 @@ fn closeSources() void {
         if (file.file >= 0) input.close(file.file);
     }
     sources.free();
-    features.free();
+    features.nodes.free();
 }
 
 fn refill(window: *SourceWindow, offset: u32) void {
@@ -336,20 +425,29 @@ export fn dh_source_byte(offset: u32) callconv(abi) u32 {
     return sourceWindow(offset)[0];
 }
 
-export fn dh_feature_lookup(first: u32, end: u32) callconv(abi) u32 {
-    for (features.data[0..features_len], 1..) |feature, id| {
-        if (feature.name.len != end - first) continue;
-        for (feature.name, 0..) |byte, index| {
-            if (sourceWindow(first + @as(u32, @intCast(index)))[0] != byte) break;
-        } else return @intCast(id);
+const FeatureName = struct { first: u32, length: u32 };
+
+fn compareSourceName(key: FeatureName, name: []const u8) std.math.Order {
+    for (name[0..@min(key.length, name.len)], 0..) |byte, index| {
+        const source_byte = sourceWindow(key.first + @as(u32, @intCast(index)))[0];
+        if (source_byte != byte) return std.math.order(source_byte, byte);
     }
-    return 0;
+    return std.math.order(@as(usize, key.length), name.len);
+}
+
+export fn dh_feature_lookup(first: u32, end: u32) callconv(abi) u32 {
+    return features.find(FeatureName{ .first = first, .length = end - first }, compareSourceName);
 }
 
 export fn dh_feature_byte(id: u32, index: u32) callconv(abi) u32 {
-    if (id == 0 or id > features_len) return 256;
-    const feature = features.data[id - 1];
-    return if (index < feature.value.len) feature.value[index] else 256;
+    if (id == 0) return 256;
+    const node_index = (id - 1) / 3;
+    const slot = (id - 1) % 3;
+    if (node_index >= features.count) return 256;
+    const node = &features.nodes.data[node_index];
+    if (slot >= node.count) return 256;
+    const value = node.keys[slot].value;
+    return if (index < value.len) value[index] else 256;
 }
 
 fn sourceWordEnd(start: u32, limit: u32, comptime letters: bool) u32 {

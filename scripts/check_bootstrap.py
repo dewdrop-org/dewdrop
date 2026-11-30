@@ -264,6 +264,12 @@ pub fn selected() -> U32 { choose() }
 pub fn both() -> U32 { 7 }
 #feature(empty == "")
 pub fn empty_flag() -> U32 { 9 }
+#feature(mode != "FAST")
+pub fn not_uppercase() -> U32 { 13 }
+#feature((mode == "fast" || mode == "safe") && extra == "a=b")
+pub fn with_extra() -> U32 { 14 }
+#feature(mode == "fast" || mode == "safe" && extra == "different")
+pub fn precedence() -> U32 { 15 }
 
 #feature(disabled == "yes")
 pub fn invalid(value: Unknown) -> U32 {
@@ -293,10 +299,14 @@ def check_feature_flags(directory, compile_source):
     artifact = directory / "features.wasm"
     source.write_text(FEATURE_SOURCE)
     for flags, expected in (
-        ((), {"fallback": 1}),
+        ((), {"fallback": 1, "not_uppercase": 13}),
         (("-Dmode=fast", "-Dextra=a=b", "-Dempty="),
-         {"fallback": 1, "selected": 42, "both": 7, "empty_flag": 9}),
-        (("-Dmode=safe", "-Dextra=a=b"), {"fallback": 1, "selected": 12}),
+         {"fallback": 1, "selected": 42, "both": 7, "empty_flag": 9,
+          "not_uppercase": 13, "with_extra": 14, "precedence": 15}),
+        (("-Dmode=fast",),
+         {"fallback": 1, "selected": 42, "not_uppercase": 13, "precedence": 15}),
+        (("-Dmode=safe", "-Dextra=a=b"),
+         {"fallback": 1, "selected": 12, "not_uppercase": 13, "with_extra": 14}),
         (("-Dmode=FAST",), {"fallback": 1}),
     ):
         assert compile_source(source, artifact, flags) == 0, flags
@@ -312,6 +322,10 @@ def check_feature_flags(directory, compile_source):
     assert compile_source(source, artifact, ("-Ddisabled=yes",)) == 1
     for invalid in (
         '#feature(mode = "fast") fn fail() -> U32 { 1 }',
+        '#feature(mode == "fast" && mode = "safe") fn fail() -> U32 { 1 }',
+        '#feature(mode != "fast" || mode == ) fn fail() -> U32 { 1 }',
+        '#feature((mode == "fast") fn fail() -> U32 { 1 }',
+        "#feature(" + "(" * 32 + 'mode == "fast"' + ")" * 33 + " fn fail() -> U32 { 1 }",
         '#feature(mode == "fast")',
         '#feature(mode == "fast") fn unclosed() -> U32 {',
         r'#feature(mode == "\q") fn fail() -> U32 { 1 }',
@@ -321,6 +335,19 @@ def check_feature_flags(directory, compile_source):
         source.write_text(invalid + "\n")
         assert compile_source(source, artifact, ()) == 1, invalid
         assert not artifact.exists() or not artifact.stat().st_size
+
+    # Exercise splits at several levels and closely related keys. Every
+    # supplied flag must still be reachable after its node has moved.
+    names = [f"flag{index}" for index in range(192)] + ["flag", "flagA", "flag_"]
+    shuffled = names.copy()
+    random.Random(687).shuffle(shuffled)
+    flags = tuple(f"-D{name}={name}" for name in shuffled)
+    comparisons = " &&\n    ".join(f'{name} == "{name}"' for name in names)
+    source.write_text(f"#feature({comparisons})\npub fn all_flags() -> U32 {{ 42 }}\n")
+    assert compile_source(source, artifact, flags) == 0
+    program = Host(artifact)
+    assert program.instance.exports(program.store)["all_flags"](program.store) == 42
+    assert compile_source(source, artifact, (*flags, "-Dflag=duplicate")) == 2
 
 
 def main():

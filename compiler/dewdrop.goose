@@ -5,6 +5,7 @@ import source;
 import host_io;
 import driver;
 import features;
+import feature_tree;
 import byte_sequences;
 import model;
 import parser;

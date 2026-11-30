@@ -80,44 +80,43 @@ fn valid_host_utf8(bytes: const u8[:]) -> bool {
     true
 }
 
-fn decode_quoted_text(token: i64) -> const u8[:] {
-    let word = spelling(token);
-    let end, closed = quoted_end(word, 0);
-    if !closed || end != word.len { fail(token, "unterminated string literal"); }
-    var decoded: u8[>..] = [];
-    var position = 1;
+fn decode_quoted_text(token: Token, decoded: u8[>..]&) {
+    let end, closed = source_quote_end(token.start, token.end);
+    if !closed || end != token.end { fail(token.start, "unterminated string literal"); }
+    var position = token.start + 1;
     while position < end - 1 {
-        let c = word[position];
+        let c = source_byte(position);
         position++;
         if c != '\\' { decoded.push(c); continue; }
-        let escape = word[position];
+        let escape = source_byte(position);
         position++;
         if escape == 'x' {
-            if position + 2 > end - 1 { fail(token, "hex escape requires two digits"); }
-            decoded.push(((hex_digit(word[position], token) << 4) | hex_digit(word[position + 1], token)) as u8);
+            if position + 2 > end - 1 { fail(token.start, "hex escape requires two digits"); }
+            decoded.push(((hex_digit(source_byte(position), token.start) << 4) |
+                          hex_digit(source_byte(position + 1), token.start)) as u8);
             position += 2;
         } else if escape == 'n' { decoded.push('\n'); }
         else if escape == 'r' { decoded.push('\r'); }
         else if escape == 't' { decoded.push('\t'); }
         else if escape == '0' { decoded.push(0); }
         else if escape == '\\' || escape == '"' { decoded.push(escape); }
-        else { fail(token, "unsupported string escape"); }
+        else { fail(token.start, "unsupported string escape"); }
     }
-    return intern_source_text(decoded);
 }
 
 fn host_binding_name() -> const u8[:] {
     let token = token_offset();
     if lexer.current.kind == Identifier { return spelling(name()); }
     if lexer.current.kind != StringLiteral { fail(token, "expected a host binding name"); }
-    let decoded = decode_quoted_text(token);
+    var decoded: u8[>..] = [];
+    decode_quoted_text(lexer.current, decoded);
     if decoded.len == 0 { fail(token, "host binding names cannot be empty"); }
     for byte_value in decoded {
         if byte_value == 0 { fail(token, "host binding names cannot contain NUL"); }
     }
     if !valid_host_utf8(decoded) { fail(token, "host binding name must be valid UTF-8"); }
     advance_token();
-    return decoded;
+    return intern_source_text(decoded);
 }
 
 struct IntegerLiteral { magnitude: u64, ty: i64 }

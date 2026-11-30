@@ -141,7 +141,11 @@ item boundary.
 
 ```text
 module          = (feature-test* declaration)*
-feature-test    = "#feature" "(" identifier "==" string-literal ")"
+feature-test    = "#feature" "(" feature-or ")"
+feature-or      = feature-and ("||" feature-and)*
+feature-and     = feature-term ("&&" feature-term)*
+feature-term    = identifier ("==" | "!=") string-literal
+                | "(" feature-or ")"
 declaration     = visibility? function-decl
                 | visibility? struct-decl
                 | visibility? enum-decl
@@ -314,8 +318,10 @@ build/dewdrop -Dmode=fast wasm32 app.dew app.wasm
 
 `#feature` guards the next top-level declaration in the same source file.
 The compiler compares the supplied value with the decoded string literal.
-A missing flag or unequal value excludes that declaration. Multiple
-`#feature` directives can guard the same declaration and must all match.
+A missing flag makes `==` false and `!=` true. Use `&&` and `||` to combine
+comparisons. `&&` binds more tightly than `||`, and parentheses can change
+the grouping. Multiple `#feature` directives can guard the same declaration
+and must all match.
 
 The lexer skips excluded declarations before parsing or name resolution.
 Keep their outer delimiters and quoted literals closed so the lexer can find
