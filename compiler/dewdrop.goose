@@ -13,6 +13,7 @@ import aggregates;
 import generics;
 import methods;
 import collections;
+import array_rewrites;
 import control;
 import loop_rewrites;
 import verify;
