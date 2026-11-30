@@ -13,13 +13,11 @@ const Slot = struct {
     serial: u32 = 0,
     has_references: bool = false,
     growable: bool = false,
-    extended: ?[*]align(@alignOf(u32)) u8 = null,
+    storage: ?[*]u32 = null,
     extent: usize = 0,
-    inline_words: [items]u32 = @splat(0),
 
     fn data(slot: *Slot) [*]u32 {
-        if (slot.extended) |buffer| return @ptrCast(buffer);
-        return &slot.inline_words;
+        return slot.storage.?;
     }
 
     fn invalidateReferences(slot: *Slot) void {
@@ -30,13 +28,14 @@ const Slot = struct {
     }
 
     fn release(slot: *Slot) void {
-        if (slot.extended) |buffer| {
+        if (slot.extent != 0) {
+            const buffer: [*]u8 = @ptrCast(slot.storage.?);
             if (wasm) {
                 platform.freeScratch(buffer, slot.extent);
             } else if (!platform.release(buffer, slot.extent)) {
                 trap("array reclamation failed");
             }
-            slot.extended = null;
+            slot.storage = null;
             slot.extent = 0;
         }
     }
@@ -55,10 +54,11 @@ const Slot = struct {
             extent *= 2;
         }
         if (platform_target.os.tag == .linux) {
-            if (slot.extended) |old| {
+            if (slot.extent != 0) {
                 // Array references identify the slot and element, so the mapping may move.
+                const old: [*]u8 = @ptrCast(slot.storage.?);
                 if (platform.resizeScratch(old, slot.extent, extent)) |resized| {
-                    slot.extended = @alignCast(resized);
+                    slot.storage = @ptrCast(@alignCast(resized));
                     slot.extent = extent;
                     return;
                 }
@@ -73,7 +73,7 @@ const Slot = struct {
         const words: [*]u32 = @ptrCast(aligned);
         @memcpy(words[0..slot.length], slot.data()[0..slot.length]);
         slot.release();
-        slot.extended = aligned;
+        slot.storage = words;
         slot.extent = extent;
     }
 };
@@ -102,6 +102,10 @@ const Context = struct {
     recursion: u32 = 0,
     scratch: [arrays]Slot = @splat(.{}),
     arena: [256]Slot = @splat(.{}),
+    // Keep slot metadata compact. Active slots point to their fixed backing
+    // here until a growable array needs a separate mapping.
+    scratch_words: [arrays][items]u32 = @splat(@splat(0)),
+    arena_words: [256][items]u32 = @splat(@splat(0)),
     output: [page]u8 = @splat(0),
     written: usize = 0,
 };
@@ -257,6 +261,7 @@ export fn dd_array() callconv(dew_abi) u32 {
     if (ctx.top == arrays) trap("scratch capacity exhausted");
     const handle = ctx.top;
     const slot = &ctx.scratch[handle];
+    slot.storage = &ctx.scratch_words[handle];
     slot.invalidateReferences();
     slot.growable = true;
     slot.length = 0;
@@ -280,7 +285,9 @@ export fn dd_object(words: u32, arena: u32) callconv(dew_abi) u32 {
     const handle = if (arena != 0) handle: {
         const ctx = context();
         if (ctx.arena_top == ctx.arena.len) trap("recursive aggregate arena exhausted");
-        const handle = arena_handle | ctx.arena_top;
+        const index = ctx.arena_top;
+        const handle = arena_handle | index;
+        ctx.arena[index].storage = &ctx.arena_words[index];
         ctx.arena_top += 1;
         break :handle handle;
     } else dd_array();

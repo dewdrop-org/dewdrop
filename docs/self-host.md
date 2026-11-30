@@ -25,7 +25,7 @@ filename. Both write diagnostics to stderr and emit an artifact only after
 accepting the entire project.
 The compiler caches four source windows across all files. It reads 8 KiB windows
 for imports up to 128 KiB. The entry file and larger imports use 32 KiB windows.
-It stages 16 KiB of output at a time.
+It stages 4 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
 with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appropriate platform from
@@ -33,7 +33,7 @@ with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appro
 `windows-x86_64`.
 
 To measure the native Linux self-build with the same Wasm target as the parity
-check, run this after `make check-self-host-native-rebuild GOOSE=goose++`.
+check, run this after `make check-self-host-native-rebuild` with upstream Goose.
 
 ```sh
 cc -O2 scripts/measure_process.c -o build/measure-process

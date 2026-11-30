@@ -102,7 +102,7 @@ var source_recent: [source_window_count]*SourceWindow = recent: {
     for (&order, 0..) |*entry, i| entry.* = &source_windows[i];
     break :recent order;
 };
-var artifact: [16384]u8 = undefined;
+var artifact: [4096]u8 = undefined;
 var used: usize = 0;
 var write_failed = false;
 export var dh_options: options.Options = .{};
