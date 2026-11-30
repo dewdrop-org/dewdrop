@@ -317,45 +317,127 @@ fn folded_bits(node: InstructionNode) -> u64, bool {
     return fold_integer(node.op, ty, node.a == 1, left, right);
 }
 
-var possible_one_bits: u64[>..<] = [];
+struct KnownBits { zero: u64, one: u64 }
+var known_bits_facts: KnownBits[>..<] = [];
 
-fn node_possible_bits(node: InstructionNode, ty: i64) -> u64 {
+fn join_bits(left: KnownBits, right: KnownBits) -> KnownBits {
+    return KnownBits { zero: left.zero & right.zero, one: left.one & right.one };
+}
+
+fn analysis_bits(value: i64, use_flow: bool) -> u64, bool {
+    if use_flow { return known_folded_bits(value); }
+    return known_bits(value);
+}
+
+fn node_known_bits(node: InstructionNode, ty: i64, use_flow: bool) -> KnownBits {
     let mask = integer_mask(ty);
-    if node.op == Load8 { return 255; }
-    if node.op == Load16 { return 65535; }
+    if node.op == Load8 { return KnownBits { zero: ~(255 as u64), one: 0 }; }
+    if node.op == Load16 { return KnownBits { zero: ~(65535 as u64), one: 0 }; }
+    if node.op == Rebrand {
+        let input = known_bits_facts[operand(node, 0)];
+        return KnownBits { zero: input.zero | ~mask, one: input.one & mask };
+    }
     if node.op == BitAnd || node.op == BitOr || node.op == BitXor {
-        let left = upper_bound(operand(node, 0));
-        let right = upper_bound(operand(node, 1));
-        return if node.op == BitAnd { left & right } else { left | right };
+        let left = known_bits_facts[operand(node, 0)];
+        let right = known_bits_facts[operand(node, 1)];
+        if node.op == BitAnd { return KnownBits { zero: left.zero | right.zero, one: left.one & right.one }; }
+        if node.op == BitOr { return KnownBits { zero: left.zero & right.zero, one: left.one | right.one }; }
+        return KnownBits {
+            zero: (left.zero & right.zero) | (left.one & right.one),
+            one: (left.zero & right.one) | (left.one & right.zero)
+        };
     }
     if node.op == ShiftLeft || node.op == ShiftRight {
-        let left = upper_bound(operand(node, 0));
-        let bits, known = known_folded_bits(operand(node, 1));
+        let left = known_bits_facts[operand(node, 0)];
+        let bits, known = analysis_bits(operand(node, 1), use_flow);
         if known {
             let width = if wide_scalar(ty) { 64 } else if ty == ByteType { 8 } else { 32 };
             let shift = bits & ((width - 1) as u64);
-            if node.op == ShiftLeft { return (left << shift) & mask; }
-            if node.a == 0 || left & signed_minimum(ty) == 0 { return left >> shift; }
+            if node.op == ShiftLeft {
+                return KnownBits { zero: (left.zero << shift) | ((1 as u64 << shift) - 1) | ~mask,
+                                   one: (left.one << shift) & mask };
+            }
+            let sign = signed_minimum(ty);
+            let high = mask & ~(mask >> shift);
+            let zero_fill = if node.a == 0 || left.zero & sign != 0 { high } else { 0 as u64 };
+            let one_fill = if node.a != 0 && left.one & sign != 0 { high } else { 0 as u64 };
+            return KnownBits { zero: ((left.zero & mask) >> shift) | zero_fill | ~mask,
+                               one: (left.one >> shift) | one_fill };
         }
     }
-    return mask;
+    return KnownBits { zero: ~mask, one: 0 };
 }
 
-fn estimate_possible_bits() {
-    possible_one_bits.resize(values.len, 0);
+fn estimate_known_bits(use_flow: bool) {
+    known_bits_facts.resize(values.len, KnownBits { zero: 0, one: 0 });
     for value, index in values {
-        let bits, known = known_folded_bits(index);
-        possible_one_bits[index] = if known { bits } else { integer_mask(value.ty) };
+        let bits, known = analysis_bits(index, use_flow);
+        known_bits_facts[index] = if known { KnownBits { zero: ~bits, one: bits } }
+                                 else { KnownBits { zero: ~integer_mask(value.ty), one: 0 } };
     }
-    for node, index in tape {
-        let value = instruction_info[index].result;
-        if value >= 0 && integer_type(values[value].ty) && flow_facts[value].kind != FlowConstant {
-            possible_one_bits[value] = node_possible_bits(node, values[value].ty);
+    // Unknown backedge inputs initially contribute no facts. Bound the
+    // analysis cost by accepting only information established in four visits.
+    for pass in 4 {
+        var changing = false;
+        for item, block_id in blocks {
+            if item.first < 0 || (use_flow && !executable_blocks[block_id]) { continue; }
+            for slot in item.phi_count {
+                let value = phi_values[item.phi_first + slot];
+                if !integer_type(values[value].ty) || (use_flow && flow_facts[value].kind == FlowConstant) { continue; }
+                var merged = KnownBits { zero: ~(0 as u64), one: ~(0 as u64) };
+                var edge = dominators[block_id].first_predecessor;
+                var has_input = false;
+                while edge >= 0 {
+                    let source = predecessors[edge].block_id;
+                    if !use_flow || executable_edge(source, block_id) {
+                        let jump = tape[blocks[source].end - 1];
+                        merged = join_bits(merged, known_bits_facts[edge_values[jump.b + slot]]);
+                        has_input = true;
+                    }
+                    edge = predecessors[edge].next;
+                }
+                if has_input && merged != known_bits_facts[value] { known_bits_facts[value] = merged; changing = true; }
+            }
+            for index in item.first..item.end {
+                let value = instruction_info[index].result;
+                if value < 0 || !integer_type(values[value].ty) ||
+                   (use_flow && flow_facts[value].kind == FlowConstant) || tape[index].op == Constant { continue; }
+                let next = node_known_bits(tape[index], values[value].ty, use_flow);
+                if next != known_bits_facts[value] { known_bits_facts[value] = next; changing = true; }
+            }
         }
+        if !changing { break; }
     }
 }
 
-fn upper_bound(value: i64) -> u64 { return possible_one_bits[value]; }
+fn upper_bound(value: i64) -> u64 { return ~known_bits_facts[value].zero; }
+
+fn bit_fact_rewrite(node: InstructionNode) -> InstructionNode {
+    let op = node.op;
+    if op != BitAnd && (op < Equal || op > GreaterEqual) { return node; }
+    let left = operand(node, 0);
+    let right = operand(node, 1);
+    let ty = values[left].ty;
+    if !integer_type(ty) { return node; }
+    let a = known_bits_facts[left];
+    let b = known_bits_facts[right];
+    if op == Equal || op == NotEqual {
+        if (a.one & b.zero) != 0 || (a.zero & b.one) != 0 {
+            return constant_node(if op == Equal { 0 } else { 1 });
+        }
+    } else if op == BitAnd {
+        if ~a.zero & ~b.one == 0 { return copy_node(left); }
+        if ~b.zero & ~a.one == 0 { return copy_node(right); }
+    } else if node.a == 1 {
+        let sign = signed_minimum(ty);
+        if ((a.zero & b.zero) | (a.one & b.one)) & sign != 0 {
+            var unsigned = node;
+            unsigned.a = 0;
+            return unsigned;
+        }
+    }
+    return node;
+}
 
 fn proven_guard(node: InstructionNode, block_id: i64, index: i64) -> bool {
     let key = predicate(node);
@@ -420,7 +502,7 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
     if instruction_info[index].result >= 0 {
         let bits, known = folded_bits(node);
         if known { return constant_node(bits); }
-        return integer_peephole(node);
+        return bit_fact_rewrite(integer_peephole(node));
     }
     return node;
 }
@@ -590,13 +672,14 @@ fn analyze_function_flow(id: i64, use_module_facts: bool) {
     for item in blocks {
         for index in item.phi_count { phi_positions[phi_values[item.phi_first + index]] = index; }
     }
+    estimate_known_bits(false);
     propagate_flow(id, use_module_facts);
 }
 
 fn fold_function(id: i64, trim: bool, collect_arguments: bool = false) {
     index_checks();
     analyze_function_flow(id, trim);
-    estimate_possible_bits();
+    estimate_known_bits(true);
     optimized_tape.resize(0);
     optimized_tape.append(tape[..]);
     dead_nodes.resize(0);

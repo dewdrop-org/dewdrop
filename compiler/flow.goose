@@ -100,7 +100,7 @@ fn transfer_flow(node: InstructionNode) -> FlowFact {
     if node.op == Rebrand { return flow_facts[operand(node, 0)]; }
     let bits, known = folded_bits(node);
     if known { return FlowFact { kind: FlowConstant, bits: bits }; }
-    let simplified = integer_peephole(node);
+    let simplified = bit_fact_rewrite(integer_peephole(node));
     if simplified.op == Constant { return FlowFact { kind: FlowConstant, bits: constant_bits(simplified) }; }
     if simplified.op == Rebrand { return flow_facts[operand(simplified, 0)]; }
     for input in node.count {

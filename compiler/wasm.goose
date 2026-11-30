@@ -290,7 +290,11 @@ fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block: i64) {
     }
     if result >= 0 {
         if live_values[result] {
-            if values[result].ty == ByteType { w_const(255); w(0x71); }
+            if values[result].ty == ByteType && node.op != BitAnd && node.op != BitOr &&
+               node.op != BitXor && node.op != KeepLowBits && node.op != ShiftRightImmediate &&
+               (node.op != ShiftRight || node.a != 0) {
+                w_const(255); w(0x71);
+            }
             if wasm_stackified[result] {
                 invariant(wasm_pending_value < 0);
                 wasm_pending_value = result;
