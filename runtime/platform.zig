@@ -12,7 +12,16 @@ pub const commit = dd_os_commit;
 pub const publish = dd_os_publish;
 pub const release = dd_os_release;
 pub const exit = dd_os_exit;
-pub const threadKey = dd_os_thread_key;
+pub inline fn threadKey() usize {
+    const target = @import("builtin").target;
+    if (target.os.tag == .linux and target.cpu.arch == .x86_64) {
+        // Linux x86-64 startup provides the same TLS key as the platform ABI.
+        return asm ("movq %%fs:0, %[key]"
+            : [key] "=r" (-> usize),
+        );
+    }
+    return dd_os_thread_key();
+}
 
 pub fn resizeScratch(address: [*]u8, old_size: usize, new_size: usize) ?[*]u8 {
     const linux = @import("std").os.linux;
