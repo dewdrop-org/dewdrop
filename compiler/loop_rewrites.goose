@@ -54,6 +54,70 @@ fn induction_step(update: i64, index: i64, body: BasicBlock) -> u64 {
     return if known { bits } else { 0 };
 }
 
+fn same_loop_index(value: i64, index: i64) -> bool {
+    if value == index { return true; }
+    let phi = values[value];
+    if phi.definition >= 0 || phi.block_id <= values[index].block_id { return false; }
+    let slot = loop_slot(blocks[phi.block_id], value);
+    if slot < 0 || blocks[phi.block_id].inbound == 0 { return false; }
+    for item in blocks {
+        if item.end <= item.first { continue; }
+        let tail = tape[item.end - 1];
+        if tail.op == Jump && tail.a == phi.block_id && edge_values[tail.b + slot] != index { return false; }
+        if tail.op == Branch && (tail.a == phi.block_id || tail.b == phi.block_id) { return false; }
+    }
+    return true;
+}
+
+fn version_advances_index(update: i64, index: i64) -> bool {
+    let add = definition(update);
+    if add.op != Add { return false; }
+    let left = operand(add, 0);
+    let right = operand(add, 1);
+    let step = if same_loop_index(left, index) { right } else if same_loop_index(right, index) { left } else { -1 };
+    if step < 0 { return false; }
+    let bits, known = known_bits(step);
+    return known && bits == 1;
+}
+
+fn loop_version_inputs(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i64) -> i64, i64 {
+    let head = blocks[head_id];
+    let body = blocks[body_id];
+    if head.inbound != 2 || blocks[done].inbound != 1 || head.end - head.first < 2 ||
+       tape.len - prefix.instructions > 96 ||
+       2 * blocks.len - prefix.blocks_count + 4 > MaxFunctionBlocks { return -1, -1; }
+    let branch = tape[head.end - 1];
+    if branch.op != Branch || branch.a != body_id || operand(branch, 0) != instruction_info[head.end - 2].result {
+        return -1, -1;
+    }
+    let test = tape[head.end - 2];
+    if test.op != Less || test.a != 0 { return -1, -1; }
+    let index = operand(test, 0);
+    let limit = operand(test, 1);
+    let slot = loop_slot(head, index);
+    if slot < 0 || values[index].ty != Int || definition(limit).op != Parameter { return -1, -1; }
+    let entry = tape[prefix.instructions];
+    if !zero_value(edge_values[entry.b + slot]) { return -1, -1; }
+    let back = tape[tape.len - 1];
+    if back.op != Jump || back.a != head_id { return -1, -1; }
+    let update = edge_values[back.b + slot];
+    if !version_advances_index(update, index) { return -1, -1; }
+    for row in head.first..(head.end - 2) { if tape[row].op != Constant { return -1, -1; } }
+    var owner = -1;
+    var checks = 0;
+    for row in body.first..tape.len {
+        let node = tape[row];
+        if node.op == Jump && row + 1 != tape.len && blocks[node.a].first <= row { return -1, -1; }
+        let key = predicate(node);
+        if key.kind != CheckBounds || key.left != index || key.right >= 0 || key.offset > 1 { continue; }
+        let bytes = -1 - key.right;
+        if definition(bytes).op != Parameter || (owner >= 0 && bytes != owner) { return -1, -1; }
+        owner = bytes;
+        checks++;
+    }
+    return if checks < 2 { -1 } else { owner }, limit;
+}
+
 fn optimize_while(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i64, token: i64) -> bool {
     if current >= 0 { return false; }
     if blocks.len != prefix.blocks_count + 4 {

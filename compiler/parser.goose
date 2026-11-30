@@ -1095,7 +1095,8 @@ fn finish_return(value: i64, token: i64) {
     append_instruction(Return, 0, [out], 0, 0, token);
 }
 
-fn while_statement(token: i64) {
+recursive fn while_statement(token: i64, allow_version: bool = true) {
+    let opening = lexer;
     let prefix = loop_prefix();
     let state = snapshot(bindings.len);
     let head = new_block();
@@ -1105,7 +1106,7 @@ fn while_statement(token: i64) {
     snapshot_phis(head, state);
     snapshot_phis(done, state);
     connect(head, state, token);
-    saved_values.resize(state.first);
+    let saved_end = state.first + state.count;
     begin_block(head);
     use_phis(head);
     let condition = expression(1);
@@ -1113,14 +1114,46 @@ fn while_statement(token: i64) {
     branch(condition, body, no, token);
     begin_block(no);
     connect(done, snapshot(state.count), token);
-    saved_values.resize(state.first);
+    saved_values.resize(saved_end);
     begin_block(body);
     loops.push(Loop { header: head, leave: done, bindings: state.count });
     block_value(0);
     loops.resize(loops.len - 1);
     if current >= 0 { connect(head, snapshot(state.count), token); }
+    saved_values.resize(saved_end);
+    if allow_version {
+        let bytes, limit = loop_version_inputs(prefix, head, body, done);
+        if bytes >= 0 {
+            replace_loop(prefix);
+            recover(state);
+            let nonnull = new_block();
+            let fast = new_block();
+            let slow = new_block();
+            let join = new_block();
+            snapshot_phis(join, state);
+            let absent = append_instruction(IsNull, Bool, [bytes], 0, 0, token);
+            branch(absent, slow, nonnull, token);
+            begin_block(nonnull);
+            let length = byte_length(bytes, token);
+            branch(append_instruction(Less, Bool, [limit, length], 0, 0, token), fast, slow, token);
+            begin_block(fast);
+            lexer = opening;
+            while_statement(token, false);
+            connect(join, snapshot(state.count), token);
+            saved_values.resize(saved_end);
+            recover(state);
+            begin_block(slow);
+            lexer = opening;
+            while_statement(token, false);
+            connect(join, snapshot(state.count), token);
+            saved_values.resize(state.first);
+            begin_block(join);
+            use_phis(join);
+            return;
+        }
+    }
     saved_values.resize(state.first);
-    if optimize_while(prefix, head, body, done, token) { return; }
+    if allow_version && optimize_while(prefix, head, body, done, token) { return; }
     hoist_byte_bound(prefix, head);
     hoist_loop_arithmetic(prefix, body);
     begin_block(done);
