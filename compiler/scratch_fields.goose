@@ -140,3 +140,52 @@ fn promote_scratch_joins() -> bool {
     }
     return changed;
 }
+
+fn demanded_parameter_region(owner: i64, words: i64) -> u32 {
+    var first = words;
+    var end = 0;
+    var fields = 0 as u32;
+    for node in tape {
+        for input in node.count {
+            if operand(node, input) != owner { continue; }
+            if input != 0 || (node.op != SlotLoad && node.op != SlotStore) { return 0; }
+            if node.op == SlotLoad {
+                first = min(first, node.a);
+                end = max(end, node.a + 1);
+                fields |= (1 as u32) << node.a;
+            }
+        }
+    }
+    for value in edge_values { if value == owner { return 0; } }
+    if first >= end || end - first >= words { return 0; }
+    let interval = fields >> first;
+    if interval & (interval + 1) != 0 { return 0; }
+    return (first | ((end - first) << 9)) as u32;
+}
+
+fn collect_parameter_regions(id: i64) {
+    let routine = functions[id];
+    if routine.kind != Private || routine.receiver || routine.recursive_entry { return; }
+    for ordinal in routine.parameter_count {
+        let ty = routine.parameter_types[ordinal];
+        if !shape_type(ty) || shapes[ty - CompositeBase].array_wrapper { continue; }
+        let words = shape_words(ty);
+        if words <= 1 || words > 32 { continue; }
+        let input = instruction_info[ordinal].result;
+        invariant(tape[ordinal].op == Parameter && tape[ordinal].a == ordinal);
+        functions[id].parameter_regions[ordinal] = demanded_parameter_region(input, words);
+    }
+}
+
+fn copy_parameter_region(source: i64, region: u32, token: i64) -> i64 {
+    let value = values[source];
+    let definition = value.definition;
+    if definition < 0 || value.block_id != current || tape[definition].op != ObjectAlloc || tape[definition].b != 0 {
+        return call(rt_copy, value.ty, [source], token);
+    }
+    let dest = append_instruction(ObjectAlloc, value.ty, [], shape_words(value.ty), 0, token);
+    let offset = constant(region & 511, token);
+    let words = constant(region >> 9, token);
+    call(rt_region, 0, [dest, offset, source, offset, words], token);
+    return dest;
+}

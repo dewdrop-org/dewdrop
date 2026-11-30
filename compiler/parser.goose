@@ -881,7 +881,9 @@ fn emit_source_call(id: i64, input: i64[6], token: i64) -> i64 {
     for index in signature.parameter_count {
         if (index != 0 || !signature.receiver) && is_dynamic(signature.parameter_types[index]) {
             if mark < 0 { mark = call(rt_mark, Int, [], token); }
-            args[index] = call(rt_copy, signature.parameter_types[index], [args[index]], token);
+            let region = if emit_argument_regions { signature.parameter_regions[index] } else { 0 };
+            args[index] = if region != 0 { copy_parameter_region(args[index], region, token) }
+                          else { call(rt_copy, signature.parameter_types[index], [args[index]], token) };
         }
     }
     let foreign = signature.kind == Host || signature.kind == HostCallback;
@@ -1202,8 +1204,10 @@ recursive fn statement(hint: i64) -> i64 {
 let CheckBodies = 0;
 let AnalyzeBodies = 1;
 let PlanBodies = 2;
+var emit_argument_regions = false;
 
 fn bodies(mode: i64) {
+    emit_argument_regions = mode == PlanBodies;
     let declaration_types = type_spellings.len;
     let known_signatures = functions.len;
     var next = 0;
@@ -1253,6 +1257,7 @@ fn bodies(mode: i64) {
         verify_function(id, mode <= AnalyzeBodies);
         if promote_scratch_joins() { verify_function(id, false, false); }
         if mode == AnalyzeBodies {
+            collect_parameter_regions(id);
             collect_total_leaf(id);
             collect_scratch_dependencies(id);
             if can_trim_parameters(signature) {

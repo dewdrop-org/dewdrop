@@ -8,6 +8,7 @@ struct Signature {
     parameter_names: i64[6], result: i64, kind: i64,
     body: i64, body_end: i64, runtime_name: const u8[:], specialization: i64 = -1, recursive_entry: bool = false,
     owner: i64 = -1, receiver: bool = false, parameter_mask: i64 = 63,
+    parameter_regions: u32[6] = [0; 6],
     import_module: const u8[:] = "", import_field: const u8[:] = ""
 }
 struct Value { ty: i64, block_id: i64, definition: i64 }
@@ -323,7 +324,6 @@ fn install_runtime() {
     rt_array = runtime("array", 0);
     rt_array_length = runtime("array_length", 1);
     rt_object = runtime("object", 2);
-    rt_region = runtime("region", 5);
     rt_power = runtime("power", 3);
     rt_power64 = runtime("power64", 3);
     functions[rt_power64].parameter_types[0] = UInt64;
@@ -370,6 +370,7 @@ fn install_runtime() {
     functions[rt_ref_set64].result = UInt64;
     rt_enter = runtime("enter", 1);
     rt_leave = runtime("leave", 0);
+    rt_region = runtime("region", 5);
     rt_callback = runtime("callback", 0);
     rt_depth = runtime("depth", 0);
     if native_target {
