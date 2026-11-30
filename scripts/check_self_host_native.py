@@ -31,7 +31,7 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
          "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
          "word-intrinsics", "string-calls", "byte-guards", "large-literals", "indexed-quoted", "indexed-listed",
-         "mutable-loops", "numeric-checks", "float-literals", "float-folding", "float-scalars")
+         "mutable-loops", "numeric-checks", "float-literals", "float-folding", "float-scalars", "unit-results")
 REJECTED = {
     "malformed-host-utf8": ('extern fn bad(x:U32)->U32 = "bad-\\xff"."field";\n'
                             'pub fn main()->U32 { bad(1) }\n', '"bad-\\xff"'),
@@ -535,6 +535,11 @@ pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
 ''')
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
+    (directory / "unit-results.dew").write_text("""\
+fn named() -> Unit { }
+fn empty() -> () { return (); }
+pub fn main() -> U32 { named(); empty(); 42 }
+""")
     for name in REBUILD_CASES:
         path = f"{name}.dew"
         (directory / path).write_bytes((ROOT / "fixtures" / path).read_bytes())

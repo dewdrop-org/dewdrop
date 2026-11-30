@@ -181,10 +181,9 @@ export-decl     = "export" function-head block
 callback-decl   = "callback" function-head block
 ```
 
-Every function and method declares a result type. In the full profile, use
-`Unit` or `()` when no value is returned. The current self-hosted front end has
-the narrower result-type behavior recorded in Section 13.3. There are at most
-six declared ABI parameters. Names in one parameter list must be distinct.
+Every function and method declares a result type. Use `Unit` or `()` when no
+value is returned. There are at most six declared ABI parameters. Names in one
+parameter list must be distinct.
 `pub fn main` must have no parameters.
 
 `pub fn` exposes a function only when all parameters and its result have a
@@ -1004,18 +1003,13 @@ At the revision named above, the following differences are verified:
 
 | Construct or target | Goose bootstrap | Dew self-host |
 | --- | --- | --- |
-| No-value function result | Accepts `Unit` and `()` | Rejects both spellings; also requires an explicit result arrow |
 | Free-function dot call `value.f(args)` | Rejects it unless `f` is a concrete inherent method | Rewrites it as `f(value, args)` |
 | Concrete inherent `impl Type { ... }` | Accepted | No `impl` declaration parser |
 | Exact `record` and `root` declarations | Accepted | Not parsed |
 | `callback fn`, `extern callback fn`, `const if native`, and native code capabilities | Accepted | Not parsed or lowered as source facilities |
 | RV64 ELF emission | Accepted | No current RV64 self-host target |
 
-Consequently, a bootstrap module may declare a no-value function as
-`fn touch() -> Unit { }`; changing the result spelling to `()` is also valid
-for the bootstrap. The current self-host rejects each form, so self-hosted
-source must return one of its supported result types. Conversely, the
-self-hosted `dot-calls.dew` fixture is not a bootstrap-accepted source file.
+The self-hosted `dot-calls.dew` fixture is not a bootstrap-accepted source file.
 Concrete methods remain full-profile syntax through the bootstrap `impl`
 implementation; free-function dot calls are the self-hosted spelling pending
 front-end convergence.
