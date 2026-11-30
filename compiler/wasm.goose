@@ -135,7 +135,7 @@ fn wasm_store_edge(jump: InstructionNode) {
     }
 }
 
-fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block: i64) {
+recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block: i64) {
     let node = emitted_node(index);
     if node.op == Removed { return; }
     let result = instruction_info[index].result as i64;

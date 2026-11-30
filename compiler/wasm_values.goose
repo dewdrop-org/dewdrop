@@ -15,9 +15,24 @@ fn wasm_direct(value: i64) -> bool {
 fn note_wasm_use(input: i64, block_id: i64, index: i64) {
     let value = canonical_value(input);
     if wasm_direct(value) { return; }
-    if values[value].block_id != block_id { wasm_uses[value].cross_block = true; }
+    if wasm_value_region(values[value].block_id) != wasm_value_region(block_id) { wasm_uses[value].cross_block = true; }
     wasm_uses[value].last = max(wasm_uses[value].last, index);
     if wasm_uses[value].count < 2 { wasm_uses[value].count++; }
+}
+
+fn wasm_value_region(block_id: i64) -> i64 {
+    let owner = wasm_speculative_owner[block_id];
+    return if owner >= 0 { owner } else { block_id };
+}
+
+fn wasm_select_boundary(block_id: i64, index: i64, node: InstructionNode) -> i64 {
+    if node.op == Branch && wasm_speculative_owner[node.a] == block_id { return blocks[node.b].end - 1; }
+    let owner = wasm_speculative_owner[block_id];
+    if node.op == Jump && owner >= 0 {
+        let branch = emitted_node(blocks[owner].end - 1);
+        return blocks[branch.b].end - 1;
+    }
+    return index;
 }
 
 fn stack_first_operand(node: InstructionNode) -> bool {
@@ -59,10 +74,11 @@ fn plan_wasm_locals(params: i64) -> i64 {
         let item = blocks[block_id];
         for index in item.first..item.end {
             let node = emitted_node(index);
-            for input in node.count { note_wasm_use(operand(node, input), block_id, index); }
+            let boundary = wasm_select_boundary(block_id, index, node);
+            for input in node.count { note_wasm_use(operand(node, input), block_id, boundary); }
             if node.op == Jump {
                 for slot in node.c {
-                    if live_edge_argument(node, slot) { note_wasm_use(edge_values[node.b + slot], block_id, index); }
+                    if live_edge_argument(node, slot) { note_wasm_use(edge_values[node.b + slot], block_id, boundary); }
                 }
             }
         }
@@ -84,6 +100,15 @@ fn plan_wasm_locals(params: i64) -> i64 {
             if node.op == Jump {
                 for slot in node.c {
                     if live_edge_argument(node, slot) { free_wasm_local(edge_values[node.b + slot], index, params, free); }
+                }
+                let owner = wasm_speculative_owner[block_id];
+                if owner >= 0 {
+                    let branch = emitted_node(blocks[owner].end - 1);
+                    if block_id == branch.b {
+                        let left = emitted_node(blocks[branch.a].end - 1);
+                        if live_edge_argument(left, 0) { free_wasm_local(edge_values[left.b], index, params, free); }
+                        free_wasm_local(operand(branch, 0), index, params, free);
+                    }
                 }
             }
             let value = instruction_info[index].result;

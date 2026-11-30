@@ -1,8 +1,8 @@
-// A diamond whose arms only supply SSA values can use select without
-// moving potentially trapping instructions from either arm.
+// An eligible diamond can use select after evaluating a small, total arm.
 var wasm_blocks: i64[>..<] = [];
 var wasm_block_numbers: i64[>..<] = [];
 var wasm_diamond_joins: i64[>..<] = [];
+var wasm_speculative_owner: i64[>..<] = [];
 struct WasmEdge { source: i64, target: i64 }
 var wasm_edges: WasmEdge[>..<] = [];
 var wasm_loop_ends: i64[>..<] = [];
@@ -11,34 +11,49 @@ var wasm_active_labels: i64[>..<] = [];
 var wasm_scope_units: i64[>..<] = [];
 var wasm_structured = false;
 
-fn diamond_arm(block_id: i64, branch_id: i64) -> bool {
+fn diamond_arm(block_id: i64, branch_id: i64) -> i64 {
     let incoming = lowered_incoming[block_id];
     if incoming < 0 || lowered_predecessors[incoming].block_id != branch_id ||
-       lowered_predecessors[incoming].next >= 0 || live_block_arguments(block_id) { return false; }
+       lowered_predecessors[incoming].next >= 0 || live_block_arguments(block_id) { return -1; }
     let item = blocks[block_id];
+    var cost = 0;
     for index in item.first..(item.end - 1) {
         let node = emitted_node(index);
-        if node.op != Removed && node.op != Constant { return false; }
+        if node.op == Removed || node.op == Constant { continue; }
+        if node.count != 2 || !cse_operation(node.op) || !integer_type(values[operand(node, 0)].ty) {
+            return -1;
+        }
+        cost++;
+        if cost > 2 { return -1; }
     }
-    return emitted_node(item.end - 1).op == Jump;
+    return if emitted_node(item.end - 1).op == Jump { cost } else { -1 };
 }
 
 fn plan_wasm_cfg() {
     wasm_blocks.resize(0);
     wasm_diamond_joins.resize(blocks.len, -1);
     wasm_block_numbers.resize(blocks.len, -1);
+    wasm_speculative_owner.resize(0);
+    wasm_speculative_owner.resize(blocks.len, -1);
     for block_id in lowered_blocks {
         wasm_diamond_joins[block_id] = -1;
         wasm_block_numbers[block_id] = 0;
     }
     for block_id in lowered_blocks {
         let branch = emitted_node(blocks[block_id].end - 1);
-        if branch.op != Branch || branch.a == branch.b ||
-           !diamond_arm(branch.a, block_id) || !diamond_arm(branch.b, block_id) { continue; }
+        if branch.op != Branch || branch.a == branch.b { continue; }
+        let yes_cost = diamond_arm(branch.a, block_id);
+        let no_cost = diamond_arm(branch.b, block_id);
+        if yes_cost < 0 || no_cost < 0 { continue; }
         let left = emitted_node(blocks[branch.a].end - 1);
         let right = emitted_node(blocks[branch.b].end - 1);
         if left.a != right.a || left.c != right.c || left.a == block_id || left.a == branch.a || left.a == branch.b {
             continue;
+        }
+        if yes_cost + no_cost > 0 {
+            if left.c != 1 || branch.a >= branch.b || blocks[branch.a].first >= blocks[branch.b].first { continue; }
+            wasm_speculative_owner[branch.a] = block_id;
+            wasm_speculative_owner[branch.b] = block_id;
         }
         wasm_diamond_joins[block_id] = left.a;
         wasm_block_numbers[branch.a] = -1;
@@ -153,9 +168,17 @@ fn wasm_jump(target: i64, next_block: i64, branch_depth: i64, pc: i64) {
     w_index(branch_depth);
 }
 
-fn wasm_diamond(branch: InstructionNode, join: i64, next_block: i64, branch_depth: i64, pc: i64) {
+recursive fn wasm_diamond(branch: InstructionNode, join: i64, next_block: i64, branch_depth: i64, pc: i64) {
     let left = emitted_node(blocks[branch.a].end - 1);
     let right = emitted_node(blocks[branch.b].end - 1);
+    if wasm_speculative_owner[branch.a] >= 0 {
+        for arm in [branch.a, branch.b] {
+            for index in blocks[arm].first..(blocks[arm].end - 1) {
+                wasm_instruction(index, branch_depth, pc, next_block);
+            }
+            invariant(wasm_pending_value < 0);
+        }
+    }
     for slot in left.c {
         if !live_edge_argument(left, slot) { continue; }
         let a = edge_values[left.b + slot];
