@@ -129,7 +129,7 @@ fn wasm_sum_advance(cursor: i64, remaining: i64, count: i64) {
 
 fn wasm_reduce_bytes(node: InstructionNode) {
     let count = byte_count_reduction(node.a);
-    let sum = node.a == Add || count;
+    let sum = node.a == Add || count || node.a == WideByteSum;
     let opcode = if sum { 0x6a } else { match node.a { BitAnd => 0x71, BitOr => 0x72, _ => 0x73 } };
     let cursor = wasm_byte_sum_locals;
     invariant(cursor >= 0);
@@ -139,6 +139,14 @@ fn wasm_reduce_bytes(node: InstructionNode) {
     wasm_byte_memory = true;
     wasm_value(operand(node, 0)); local_set(cursor);
     wasm_value(operand(node, 1)); local_set(remaining);
+    if node.b != 0 {
+        let start = node.b as! i32 as i64;
+        local_get(cursor); w_const(start); w(0x6a); local_set(cursor);
+        local_get(remaining); w_const(start); w(0x4b); // i32.gt_u
+        w(0x04); w(0x7f);
+        local_get(remaining); w_const(start); w(0x6b);
+        w(0x05); w_const(0); w(0x0b); local_set(remaining);
+    }
     w_const(if node.a == BitAnd { -1 } else { 0 });
     w_vector(17); local_set(packed);
     wasm_sum_loop();

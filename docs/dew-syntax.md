@@ -669,7 +669,7 @@ The compatibility profile exposes built-ins used by its fixtures and compiler:
 - Exact roots: `append`, `load`, `borrow`, `read`, `length`, and `emit`.
 - Layout constants: `size`, `align`, and `offset`.
 - Checks and word operations: `assert`, `depth`, `signed_less`, `u32_pair`,
-  `u32_low`, and `u32_high`.
+  `u32_low`, `u32_high`, and `u32_from_u8`.
 - SIMD: `simd_v128`, `simd_u32x4`, `simd_splat`, `simd_extract`,
   `simd_replace`, `simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_sum`,
   `simd_and`, `simd_or`, `simd_xor`, and `reinterpret`.
@@ -678,6 +678,7 @@ The compatibility profile exposes built-ins used by its fixtures and compiler:
 
 `assert(false)` traps. `u32_pair(low, high)` joins two `U32` words into a
 `U64`; `u32_low` and `u32_high` split it.
+`u32_from_u8(value)` converts a `U8` to a `U32`, preserving values 0 through 255.
 
 The SIMD arithmetic operations work lane by lane. Integer lanes wrap.
 `simd_div` is floating-point only; `simd_mul` supports 16-, 32-, and 64-bit

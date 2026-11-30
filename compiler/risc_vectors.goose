@@ -296,7 +296,7 @@ fn risc_step(reg: i64, amount: i64, wide: bool) {
 
 fn risc_reduce_bytes(node: InstructionNode, result: i64) {
     let counting = byte_count_reduction(node.a);
-    let sum = node.a == Add || counting;
+    let sum = node.a == Add || counting || node.a == WideByteSum;
     let ptr = risc_work(0);
     let count = risc_work(1);
     let acc = risc_work(2);
@@ -306,6 +306,16 @@ fn risc_reduce_bytes(node: InstructionNode, result: i64) {
     let needle = risc_vector_work(2);
     risc_move(ptr, risc_read(operand(node, 0), ptr));
     risc_move(count, risc_read(operand(node, 1), count), false);
+    if node.b != 0 {
+        risc_const(work, node.b);
+        risc_binary(ptr, Add, ptr, work, true);
+        let short = risc_cond_jump(Less, count, work);
+        risc_binary(count, Subtract, count, work, false);
+        let ready = risc_jump_placeholder();
+        risc_patch_jump(short, native_text.len);
+        risc_const(count, 0);
+        risc_patch_jump(ready, native_text.len);
+    }
     risc_const(acc, 0);
     if counting {
         risc_const(work, node.a - ByteCountBase);

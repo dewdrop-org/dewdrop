@@ -146,7 +146,7 @@ fn byte_reduction_vector(op: i64) -> i64 {
 fn same_value_storage(left: i64, right: i64) -> bool {
     return left == right || (vector_type(left) && vector_type(right));
 }
-fn pooled_operands(op: i64) -> bool { return op == Call || memory_store(op) || op == VectorPack; }
+fn pooled_operands(op: i64) -> bool { return op == Call || memory_store(op) || op == VectorPack || op == ReduceBytes; }
 
 fn memory_load(op: i64) -> bool { return op == Load8 || op == Load16 || op == Load32 || op == Load64; }
 fn memory_store(op: i64) -> bool { return op >= Store8 && op <= Store64; }

@@ -492,12 +492,31 @@ fn hoist_loop_arithmetic(prefix: LoopPrefix, body_id: i64) {
     }
 }
 
+let WideByteSum = 512;
+
+fn byte_loop_final_index(start: u64, length: i64, token: i64) -> i64 {
+    if start == 0 { return length; }
+    let initial = scalar_constant(Int, start, token);
+    let shorter = append_instruction(Less, Bool, [length, initial], 0, 0, token);
+    let state = snapshot(0);
+    let empty = new_block();
+    let nonempty = new_block();
+    let join = value_join(state);
+    branch(shorter, empty, nonempty, token);
+    begin_block(empty);
+    join_current(join, state, initial, token);
+    begin_block(nonempty);
+    join_current(join, state, length, token);
+    begin_block(join);
+    return result_phi(join);
+}
+
 fn vectorize_byte_loop(shape: CountedLoop, token: i64) -> bool {
     let prefix = shape.prefix;
     let head = shape.head;
     let body = shape.body;
     let start, known = known_bits(edge_values[shape.entry_jump.b + shape.index_slot]);
-    if !known || start != 0 { return false; }
+    if !known || (start != 0 && blocks.len + 3 > MaxFunctionBlocks) { return false; }
     let memory = roots.len + 1;
     let bytes = byte_loop_length(shape.limit, memory);
     if bytes < 0 || bytes >= prefix.values_count { return false; }
@@ -510,61 +529,73 @@ fn vectorize_byte_loop(shape: CountedLoop, token: i64) -> bool {
         if tape[index].op != Constant { return false; }
     }
     if !hoisted && (limit_index <= head.first || limit_index >= head.end - 2) { return false; }
-    var sum_slot = -1;
-    var sum_index = -1;
-    var load_index = -1;
+    var modes = [0; LoopPhiLimit];
+    var covered = [false; LoopBodyLimit];
+    var reductions = 0;
     for slot in head.phi_count {
         let phi = phi_values[head.phi_first + slot];
-        if values[phi].ty != ByteType { continue; }
+        let ty = values[phi].ty;
+        if ty != ByteType && ty != Int { continue; }
         let definition = values[edge_values[shape.backedge.b + slot]].definition;
         if definition < body.first || definition >= body.end - 1 { continue; }
         let add = tape[definition];
-        if !byte_reduction(add.op) { continue; }
+        if !byte_reduction(add.op) || (ty == Int && add.op != Add) { continue; }
         let left = operand(add, 0);
         let right = operand(add, 1);
         if left != phi && right != phi { continue; }
-        let read = values[if left == phi { right } else { left }].definition;
+        let input = if left == phi { right } else { left };
+        var read = values[input].definition;
+        if ty == Int {
+            if read < body.first || read >= definition || tape[read].op != ExtractLow32 ||
+               values[operand(tape[read], 0)].ty != ByteType { continue; }
+            covered[read - body.first] = true;
+            read = values[operand(tape[read], 0)].definition;
+        }
         if read < body.first || read >= definition || tape[read].op != Load8 { continue; }
-        if sum_slot >= 0 { return false; }
-        sum_slot = slot;
-        sum_index = definition;
-        load_index = read;
+        let load = tape[read];
+        let address_index = values[operand(load, 0)].definition;
+        if load.a != 4 || load.b != memory || address_index <= body.first || address_index >= read { return false; }
+        let address = tape[address_index];
+        let bounds = tape[address_index - 1];
+        if address.op != ByteAddress || operand(address, 0) != bytes || operand(address, 1) != shape.index ||
+           bounds.op != CheckBounds || operand(bounds, 0) != shape.index { return false; }
+        let checked_length = operand(bounds, 1);
+        if byte_loop_length(checked_length, memory) != bytes { return false; }
+        let check_index = values[checked_length].definition;
+        for row in [definition, read, address_index, address_index - 1, check_index, check_index - 1] {
+            if row >= body.first { covered[row - body.first] = true; }
+        }
+        if reductions == 2 { return false; }
+        reductions++;
+        modes[slot] = if ty == Int { WideByteSum } else { add.op };
     }
-    if sum_slot < 0 { return false; }
-    let load = tape[load_index];
-    let address_index = values[operand(load, 0)].definition;
-    if load.a != 4 || load.b != memory || address_index <= body.first || address_index >= load_index { return false; }
-    let address = tape[address_index];
-    let bounds = tape[address_index - 1];
-    if address.op != ByteAddress || operand(address, 0) != bytes || operand(address, 1) != shape.index ||
-       bounds.op != CheckBounds || operand(bounds, 0) != shape.index { return false; }
-    let checked_length = operand(bounds, 1);
-    if byte_loop_length(checked_length, memory) != bytes { return false; }
-    let check_index = values[checked_length].definition;
+    if reductions == 0 { return false; }
     let update_index = values[edge_values[shape.backedge.b + shape.index_slot]].definition;
     for index in body.first..(body.end - 1) {
-        if index == sum_index || index == load_index || index == address_index || index == address_index - 1 ||
-           index == check_index || index == check_index - 1 || index == update_index ||
-           tape[index].op == Constant { continue; }
+        if covered[index - body.first] || index == update_index || tape[index].op == Constant { continue; }
         return false;
     }
     var initial = [-1; LoopPhiLimit];
     var labels = [-1; LoopPhiLimit];
     for slot in head.phi_count {
-        if slot != shape.index_slot && slot != sum_slot &&
+        if slot != shape.index_slot && modes[slot] == 0 &&
            edge_values[shape.backedge.b + slot] != phi_values[head.phi_first + slot] { return false; }
         initial[slot] = edge_values[shape.entry_jump.b + slot];
         labels[slot] = phi_bindings[head.phi_first + slot];
     }
     // The header's length check executes even on zero iterations. Inside
     // the loop, bytes are immutable and i is below that checked length.
-    let operation = tape[sum_index].op;
     replace_loop(prefix);
     let limit = if hoisted { shape.limit } else { byte_length(bytes, token) };
-    let reduction = append_instruction(ReduceBytes, ByteType, [bytes, limit], operation, 0, token);
-    let total = append_instruction(operation, ByteType, [initial[sum_slot], reduction], 0, 0, token);
-    initial[shape.index_slot] = limit;
-    initial[sum_slot] = total;
+    for slot in head.phi_count {
+        let mode = modes[slot];
+        if mode == 0 { continue; }
+        let ty = if mode == WideByteSum { Int } else { ByteType };
+        let reduction = append_instruction(ReduceBytes, ty, [bytes, limit], mode, start as i64, token);
+        initial[slot] = append_instruction(if mode == WideByteSum { Add } else { mode }, ty,
+                                           [initial[slot], reduction], 0, 0, token);
+    }
+    initial[shape.index_slot] = byte_loop_final_index(start, limit, token);
     for slot in head.phi_count { bindings[labels[slot]].value = initial[slot]; }
     return true;
 }
@@ -596,7 +627,7 @@ fn vectorize_byte_count(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i6
     if values[sum].ty != Int { return false; }
     let entry = tape[prefix.instructions];
     let start, starts_at_constant = known_bits(edge_values[entry.b + index_slot]);
-    if !starts_at_constant || start != 0 { return false; }
+    if !starts_at_constant || (start != 0 && blocks.len + 3 > MaxFunctionBlocks) { return false; }
     let limit = operand(test, 1);
     let memory = roots.len + 1;
     let bytes = byte_loop_length(limit, memory);
@@ -660,8 +691,8 @@ fn vectorize_byte_count(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i6
     let sum_binding = phi_bindings[head.phi_first + sum_slot];
     replace_loop(prefix);
     let length = if local_length { byte_length(bytes, token) } else { limit };
-    let count = append_instruction(ReduceBytes, Int, [bytes, length], ByteCountBase + needle as i64, 0, token);
-    bindings[index_binding].value = length;
+    let count = append_instruction(ReduceBytes, Int, [bytes, length], ByteCountBase + needle as i64, start as i64, token);
     bindings[sum_binding].value = append_instruction(Add, Int, [initial, count], 0, 0, token);
+    bindings[index_binding].value = byte_loop_final_index(start, length, token);
     return true;
 }

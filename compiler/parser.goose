@@ -237,7 +237,7 @@ fn builtin(word: const u8[:]) -> bool {
            word == "offset" || word == "array" || word == "array_get" || word == "array_set" ||
            word == "array_push" || word == "array_length" ||
            word == "array_ref" || word == "ref_get" || word == "ref_set" ||
-           word == "u32_pair" || word == "u32_low" || word == "u32_high" || word == "assert" || word == "depth" ||
+           word == "u32_pair" || word == "u32_low" || word == "u32_high" || word == "u32_from_u8" || word == "assert" || word == "depth" ||
            code_intrinsic(word) || vector_intrinsic(word) != 0 || word == "share" || word == "signed_less";
 }
 
@@ -786,6 +786,11 @@ fn intrinsic(token: i64, hint: i64) -> i64 {
         return constant(1, token);
     }
     if code_intrinsic(word) { return native_capability(token); }
+    if word == "u32_from_u8" {
+        let value = typed_expression(1, ByteType, true);
+        require_type(value, ByteType, token);
+        return append_instruction(ExtractLow32, Int, [value], 0, 0, token);
+    }
     if word == "u32_pair" {
         let low = int_argument();
         expect(",");

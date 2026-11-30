@@ -323,7 +323,7 @@ fn verify_function(fn_id: i64, record_calls: bool, prepare: bool = true) {
                 invariant(table.count >= 3 && table.count <= table.cases.len);
             } else if node.op == ReduceBytes {
                 invariant(node.count == 2 && result >= 0);
-                if byte_count_reduction(a) { invariant(values[result].ty == Int); }
+                if byte_count_reduction(a) || a == WideByteSum { invariant(values[result].ty == Int); }
                 else { invariant(values[result].ty == ByteType && byte_reduction(a)); }
                 let base = operand(node, 0);
                 let length = operand(node, 1);

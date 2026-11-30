@@ -181,7 +181,7 @@ fn native_loop_back(target: i64, condition: i64 = -1) {
 
 fn native_reduce_bytes(node: InstructionNode) {
     let counting = byte_count_reduction(node.a);
-    let sum = node.a == Add || counting;
+    let sum = node.a == Add || counting || node.a == WideByteSum;
     let packed = if sum { 0xd4 } else { match node.a { BitAnd => 0xdb, BitOr => 0xeb, _ => 0xef } };
     let scalar_op = if sum { x86::IntegerOp.Add } else { match node.a {
         BitAnd => x86::IntegerOp.And, BitOr => x86::IntegerOp.Or, _ => x86::IntegerOp.Xor
@@ -189,6 +189,14 @@ fn native_reduce_bytes(node: InstructionNode) {
     let needle = node.a as i64 - ByteCountBase;
     read_native(0, operand(node, 0)); // rax: address of byte header
     read_native(1, operand(node, 1)); // ecx: number of bytes remaining
+    if node.b != 0 {
+        invariant(x86::mov_imm(native_text, 6, node.b, false));
+        invariant(x86::alu(native_text, x86::IntegerOp.Add, 0, 6, true));
+        invariant(x86::alu(native_text, x86::IntegerOp.Subtract, 1, 6));
+        let positive = jump_over(3); // jae: no unsigned borrow
+        invariant(x86::alu(native_text, x86::IntegerOp.Xor, 1, 1));
+        close_jump(positive);
+    }
     if counting {
         invariant(x86::mov_imm(native_text, 6, needle * 0x01010101, false));
         x86::xmm_bits(native_text, 3, 6, false, true);
