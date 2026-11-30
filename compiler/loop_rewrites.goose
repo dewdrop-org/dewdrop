@@ -42,15 +42,15 @@ fn loop_slot(head: BasicBlock, value: i64) -> i64 {
     return -1;
 }
 
-fn increments_by_one(update: i64, index: i64, body: BasicBlock) -> bool {
+fn induction_step(update: i64, index: i64, body: BasicBlock) -> u64 {
     let at = values[update].definition;
-    if at < body.first || at >= body.end - 1 || tape[at].op != Add { return false; }
+    if at < body.first || at >= body.end - 1 || tape[at].op != Add { return 0; }
     let add = tape[at];
     let left = operand(add, 0);
     let right = operand(add, 1);
-    if left != index && right != index { return false; }
+    if left != index && right != index { return 0; }
     let bits, known = known_bits(if left == index { right } else { left });
-    return known && bits == 1;
+    return if known { bits } else { 0 };
 }
 
 fn optimize_while(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i64, token: i64) -> bool {
@@ -68,20 +68,55 @@ fn optimize_while(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i64, tok
     let compare_index = values[operand(branch, 0)].definition;
     if compare_index != head.end - 2 || compare_index < head.first { return false; }
     let compare = tape[compare_index];
-    if compare.op != Less { return false; }
+    if compare.op != Less && compare.op != LessEqual { return false; }
     let index = operand(compare, 0);
     let slot = loop_slot(head, index);
     let ty = values[index].ty;
-    if slot < 0 || (ty != Int && ty != Signed) || compare.a != (if ty == Signed { 1 } else { 0 }) ||
-       !increments_by_one(edge_values[back.b + slot], index, body) {
+    if slot < 0 || (ty != Int && ty != Signed) || compare.a != (if ty == Signed { 1 } else { 0 }) {
         return false;
     }
+    let step = induction_step(edge_values[back.b + slot], index, body);
     let shape = CountedLoop {
         prefix: prefix, head: head, body: body, entry_jump: entry, backedge: back,
         index: index, index_slot: slot, limit: operand(compare, 1)
     };
+    if ty == Int && step != 0 && remove_empty_loop(shape, step, compare.op == LessEqual, token) { return true; }
+    if step != 1 || compare.op != Less { return false; }
     if ty == Int && vectorize_byte_loop(shape, token) { return true; }
     return unroll_loop(shape);
+}
+
+fn remove_empty_loop(shape: CountedLoop, step: u64, inclusive: bool, token: i64) -> bool {
+    let start, known_start = known_bits(edge_values[shape.entry_jump.b + shape.index_slot]);
+    if !known_start { return false; }
+    let limit, known_limit = known_bits(shape.limit);
+    let use_bound = start == 0 && step == 1 && !inclusive && shape.limit < shape.prefix.values_count;
+    if !use_bound && !known_limit { return false; }
+    var exit = start;
+    if !use_bound {
+        let target = limit + (if inclusive { 1 as u64 } else { 0 });
+        if start < target { exit += ((target - start + step - 1) / step) * step; }
+        if exit > 4294967295 { return false; }
+    }
+    for row in shape.head.first..(shape.head.end - 2) {
+        if tape[row].op != Constant { return false; }
+    }
+    let update = values[edge_values[shape.backedge.b + shape.index_slot]].definition;
+    for row in shape.body.first..(shape.body.end - 1) {
+        if row != update && tape[row].op != Constant { return false; }
+    }
+    var entry_values = [-1; LoopPhiLimit];
+    var labels = [-1; LoopPhiLimit];
+    for slot in shape.head.phi_count {
+        let phi = shape.head.phi_first + slot;
+        if slot != shape.index_slot && edge_values[shape.backedge.b + slot] != phi_values[phi] { return false; }
+        labels[slot] = phi_bindings[phi];
+        entry_values[slot] = edge_values[shape.entry_jump.b + slot];
+    }
+    replace_loop(shape.prefix);
+    entry_values[shape.index_slot] = if use_bound { shape.limit } else { scalar_constant(Int, exit, token) };
+    for slot in shape.head.phi_count { bindings[labels[slot]].value = entry_values[slot]; }
+    true
 }
 
 struct LoopInstruction {
