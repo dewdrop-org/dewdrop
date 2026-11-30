@@ -6,7 +6,7 @@ fn risc_vector_work(index: i64) -> i64 { return if arm_machine() { index } else 
 fn rv_shape(width: i64) {
     if rv_vector_width == width { return; }
     // Fixed 128-bit Dewdrop vectors use only the low lanes of RVV m1.
-    risc_word(0xcc007057 | lane_size(width) << 23 | (16 / width) << 15);
+    invariant(riscv::vector_shape(native_text, width));
     rv_vector_width = width;
     rv_uses_vectors = true;
 }
@@ -172,15 +172,25 @@ fn risc_vec_binary(dst: i64, left: i64, right: i64, op: i64, shape: i64) {
     let width = lane_width(shape);
     if arm_machine() {
         if vector_bitwise(op) {
-            let code = match op { VectorAnd => 0x4e201c00, VectorOr => 0x4ea01c00, _ => 0x6e201c00 };
-            risc_word(code | right << 16 | left << 5 | dst);
-        } else if float_vector(shape) {
-            let code = if shape == F16Vector {
-                match op { VectorAdd => 0x4e401400, VectorSub => 0x4ec01400, VectorMul => 0x6e401c00, _ => 0x6e403c00 }
-            } else {
-                match op { VectorAdd => 0x4e20d400, VectorSub => 0x4ea0d400, VectorMul => 0x6e20dc00, _ => 0x6e20fc00 }
+            let encoded = match op {
+                VectorAnd => aarch64::vector_bitwise(native_text, aarch64::VectorBitwiseOp.And, dst, left, right),
+                VectorOr => aarch64::vector_bitwise(native_text, aarch64::VectorBitwiseOp.Or, dst, left, right),
+                _ => aarch64::vector_bitwise(native_text, aarch64::VectorBitwiseOp.Xor, dst, left, right)
             };
-            risc_word(code | (if width == 8 { 0x400000 } else { 0 }) | right << 16 | left << 5 | dst);
+            invariant(encoded);
+        } else if float_vector(shape) {
+            if shape == F16Vector {
+                let code = match op { VectorAdd => 0x4e401400, VectorSub => 0x4ec01400, VectorMul => 0x6e401c00, _ => 0x6e403c00 };
+                risc_word(code | right << 16 | left << 5 | dst);
+            } else {
+                let encoded = match op {
+                    VectorAdd => aarch64::vector_float(native_text, aarch64::VectorFloatOp.Add, dst, left, right, width),
+                    VectorSub => aarch64::vector_float(native_text, aarch64::VectorFloatOp.Subtract, dst, left, right, width),
+                    VectorMul => aarch64::vector_float(native_text, aarch64::VectorFloatOp.Multiply, dst, left, right, width),
+                    _ => aarch64::vector_float(native_text, aarch64::VectorFloatOp.Divide, dst, left, right, width)
+                };
+                invariant(encoded);
+            }
         } else if op == VectorMul && width == 8 {
             // NEON has no two-lane 64-bit integer multiply.
             for lane in 2 {
@@ -192,20 +202,37 @@ fn risc_vec_binary(dst: i64, left: i64, right: i64, op: i64, shape: i64) {
                 risc_vec_insert(dst, dst, a, 8, lane);
             }
         } else {
-            let code = match op { VectorAdd => 0x4e208400, VectorSub => 0x6e208400, _ => 0x4e209c00 };
-            risc_word(code | lane_size(width) << 22 | right << 16 | left << 5 | dst);
+            let encoded = match op {
+                VectorAdd => aarch64::vector_integer(native_text, aarch64::VectorIntegerOp.Add, dst, left, right, width),
+                VectorSub => aarch64::vector_integer(native_text, aarch64::VectorIntegerOp.Subtract, dst, left, right, width),
+                _ => aarch64::vector_integer(native_text, aarch64::VectorIntegerOp.Multiply, dst, left, right, width)
+            };
+            invariant(encoded);
         }
     } else {
         rv_shape(if vector_bitwise(op) { 1 } else { width });
         if vector_bitwise(op) {
-            let code = match op { VectorAnd => 9, VectorOr => 10, _ => 11 };
-            rv_vop(code, 0, dst, left, right);
+            let encoded = match op {
+                VectorAnd => riscv::vector_bitwise(native_text, riscv::VectorBitwiseOp.And, dst, left, right),
+                VectorOr => riscv::vector_bitwise(native_text, riscv::VectorBitwiseOp.Or, dst, left, right),
+                _ => riscv::vector_bitwise(native_text, riscv::VectorBitwiseOp.Xor, dst, left, right)
+            };
+            invariant(encoded);
         } else if float_vector(shape) {
-            let code = match op { VectorAdd => 0, VectorSub => 2, VectorMul => 36, _ => 32 };
-            rv_vop(code, 1, dst, left, right);
+            let encoded = match op {
+                VectorAdd => riscv::vector_float(native_text, riscv::VectorFloatOp.Add, dst, left, right),
+                VectorSub => riscv::vector_float(native_text, riscv::VectorFloatOp.Subtract, dst, left, right),
+                VectorMul => riscv::vector_float(native_text, riscv::VectorFloatOp.Multiply, dst, left, right),
+                _ => riscv::vector_float(native_text, riscv::VectorFloatOp.Divide, dst, left, right)
+            };
+            invariant(encoded);
         } else {
-            let code = match op { VectorAdd => 0, VectorSub => 2, _ => 37 };
-            rv_vop(code, if op == VectorMul { 2 } else { 0 }, dst, left, right);
+            let encoded = match op {
+                VectorAdd => riscv::vector_integer(native_text, riscv::VectorIntegerOp.Add, dst, left, right),
+                VectorSub => riscv::vector_integer(native_text, riscv::VectorIntegerOp.Subtract, dst, left, right),
+                _ => riscv::vector_integer(native_text, riscv::VectorIntegerOp.Multiply, dst, left, right)
+            };
+            invariant(encoded);
         }
     }
 }

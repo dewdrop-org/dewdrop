@@ -121,6 +121,28 @@ def arm_vectors(rng):
         yield 10, (op, reg), f"{mnemonic} x{reg}"
     for immediate in (0, 1, 0x7FFF, 0x8000, 0xFFFF):
         yield 11, (immediate,), f"brk #{immediate}"
+    lanes = {1: "16b", 2: "8h", 4: "4s", 8: "2d"}
+    for operation, mnemonic in enumerate(("add", "sub", "mul")):
+        widths = (2, 4) if mnemonic == "mul" else (1, 2, 4, 8)
+        for width, _ in product(widths, range(32)):
+            dest, lhs, rhs = rng.sample(range(32), 3)
+            shape = lanes[width]
+            yield 12, (operation, dest, lhs, rhs, width), (
+                f"{mnemonic} v{dest}.{shape}, v{lhs}.{shape}, v{rhs}.{shape}"
+            )
+    for operation, mnemonic in enumerate(("and", "orr", "eor")):
+        for _ in range(48):
+            dest, lhs, rhs = rng.sample(range(32), 3)
+            yield 13, (operation, dest, lhs, rhs), (
+                f"{mnemonic} v{dest}.16b, v{lhs}.16b, v{rhs}.16b"
+            )
+    for operation, mnemonic in enumerate(("fadd", "fsub", "fmul", "fdiv")):
+        for width, _ in product((4, 8), range(32)):
+            dest, lhs, rhs = rng.sample(range(32), 3)
+            shape = "4s" if width == 4 else "2d"
+            yield 14, (operation, dest, lhs, rhs, width), (
+                f"{mnemonic} v{dest}.{shape}, v{lhs}.{shape}, v{rhs}.{shape}"
+            )
     for op, arguments in (
         (0, (0, 0, 4096, 0, 0, 0, 0)), (1, (0, 0, 0, 0, 0, 0, 3, 0)),
         (2, (0, 0, 0, 0, 0, 0, 32)), (3, (32, 0, 0, 0)),
@@ -128,6 +150,8 @@ def arm_vectors(rng):
         (6, (0, 0, 1, 0, 1, 1, 0)), (6, (0, 1, 0, 8, 1, 1, 2)),
         (7, (134217728, 0)), (8, (1048576, 0)), (9, (0, 2, 0, 0)),
         (10, (0, 32)), (11, (65536,)),
+        (12, (0, 32, 0, 0, 4)), (12, (2, 0, 1, 2, 8)),
+        (13, (0, 0, 1, 32)), (14, (0, 0, 1, 2, 2)),
     ):
         yield op, arguments, None
 
@@ -179,10 +203,25 @@ def riscv_vectors(rng):
         return "".join(letter for index, letter in enumerate("iorw") if mask & (8 >> index))
     for pred, succ in product(range(1, 16), repeat=2):
         yield 9, (pred, succ), f"fence {fence_mask(pred)}, {fence_mask(succ)}"
+    for width, shape in ((1, "e8"), (2, "e16"), (4, "e32"), (8, "e64")):
+        yield 10, (width,), f"vsetivli zero, {16 // width}, {shape}, m1, ta, ma"
+    for operation, mnemonic in enumerate(("vadd.vv", "vsub.vv", "vmul.vv")):
+        for _ in range(64):
+            dest, lhs, rhs = rng.sample(range(32), 3)
+            yield 11, (operation, dest, lhs, rhs), f"{mnemonic} v{dest}, v{lhs}, v{rhs}"
+    for operation, mnemonic in enumerate(("vand.vv", "vor.vv", "vxor.vv")):
+        for _ in range(64):
+            dest, lhs, rhs = rng.sample(range(32), 3)
+            yield 12, (operation, dest, lhs, rhs), f"{mnemonic} v{dest}, v{lhs}, v{rhs}"
+    for operation, mnemonic in enumerate(("vfadd.vv", "vfsub.vv", "vfmul.vv", "vfdiv.vv")):
+        for _ in range(64):
+            dest, lhs, rhs = rng.sample(range(32), 3)
+            yield 13, (operation, dest, lhs, rhs), f"{mnemonic} v{dest}, v{lhs}, v{rhs}"
     for op, arguments in (
         (0, (4, 0, 0, 0, 1)), (1, (0, 0, 0, 2048, 0)), (2, (0, 0, 0, 64, 0)),
         (3, (0, 0, 0, 8, 1)), (4, (0, 0, -2049, 4)), (5, (0, 0, 0, 1)),
         (6, (0, 1048576)), (7, (32, 0, 0)), (8, (0, 0x100000, 0)), (9, (0, 16)),
+        (10, (3,)), (11, (0, 32, 0, 0)), (12, (0, 0, 32, 0)), (13, (0, 0, 0, 32)),
     ):
         yield op, arguments, None
 
@@ -194,7 +233,8 @@ def check_typed_encoders(args, directory, run, assemble):
     for arch, triple, generator, directives, flags in (
         ("x86", "x86_64", x86_vectors, ".text", ()),
         ("aarch64", "aarch64", arm_vectors, ".text", ()),
-        ("riscv", "riscv64", riscv_vectors, ".text\n.option norvc\n.option norelax", ("-mattr=+m,-c",)),
+        ("riscv", "riscv64", riscv_vectors, ".text\n.option norvc\n.option norelax",
+         ("-mattr=+m,+f,+d,+v,-c",)),
     ):
         cases = list(dict.fromkeys(generator(random.Random(0xF0))))
         vector = directory / (arch + ".typed")

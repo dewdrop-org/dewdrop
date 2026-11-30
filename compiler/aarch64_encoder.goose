@@ -3,6 +3,9 @@ import bytes;
 
 enum Shift { Left, LogicalRight, ArithmeticRight, RotateRight }
 enum LogicalOp { And, Or, Xor, AndFlags }
+enum VectorIntegerOp { Add, Subtract, Multiply }
+enum VectorBitwiseOp { And, Or, Xor }
+enum VectorFloatOp { Add, Subtract, Multiply, Divide }
 enum WideMove { Zero, Keep, Invert }
 enum PairMode { Offset, PreIndex, PostIndex }
 enum Indirect { Jump, Call, Return }
@@ -50,6 +53,39 @@ fn logical<A>(output: A&, op: LogicalOp, dst: i64, lhs: i64, rhs: i64,
 fn multiply<A>(output: A&, dst: i64, lhs: i64, rhs: i64, wide: bool) -> bool {
     if !gpr(dst) || !gpr(lhs) || !gpr(rhs) { return false; }
     little(output, sf(wide) | 0x1b007c00 | (rhs << 16) | (lhs << 5) | dst, 4);
+    true
+}
+
+// Encode a full-width 128-bit Advanced SIMD integer operation. Multiply is
+// deliberately limited to the 16- and 32-bit lane widths shared with the
+// baseline x86-64 SIMD encoder; AArch64 has no 64-bit integer vector multiply.
+fn vector_integer<A>(output: A&, op: VectorIntegerOp, dst: i64, lhs: i64,
+                     rhs: i64, width: i64) -> bool {
+    if !gpr(dst) || !gpr(lhs) || !gpr(rhs) ||
+       (width != 1 && width != 2 && width != 4 && width != 8) ||
+       (op == VectorIntegerOp.Multiply && width != 2 && width != 4) { return false; }
+    let size = match width { 1 => 0, 2 => 1, 4 => 2, _ => 3 };
+    let opcode = match op { Add => 0x4e208400, Subtract => 0x6e208400, Multiply => 0x4e209c00 };
+    little(output, opcode | (size << 22) | (rhs << 16) | (lhs << 5) | dst, 4);
+    true
+}
+
+fn vector_bitwise<A>(output: A&, op: VectorBitwiseOp, dst: i64, lhs: i64, rhs: i64) -> bool {
+    if !gpr(dst) || !gpr(lhs) || !gpr(rhs) { return false; }
+    let opcode = match op { And => 0x4e201c00, Or => 0x4ea01c00, Xor => 0x6e201c00 };
+    little(output, opcode | (rhs << 16) | (lhs << 5) | dst, 4);
+    true
+}
+
+fn vector_float<A>(output: A&, op: VectorFloatOp, dst: i64, lhs: i64,
+                   rhs: i64, width: i64) -> bool {
+    if !gpr(dst) || !gpr(lhs) || !gpr(rhs) || (width != 4 && width != 8) { return false; }
+    let opcode = match op {
+        Add => 0x4e20d400, Subtract => 0x4ea0d400,
+        Multiply => 0x6e20dc00, Divide => 0x6e20fc00
+    };
+    little(output, opcode | (if width == 8 { 0x400000 } else { 0 }) |
+                   (rhs << 16) | (lhs << 5) | dst, 4);
     true
 }
 

@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import platform
 import re
 import resource
 import shutil
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = (
     "hard_slice.dw", "reference.dew", "scalars.dew", "ir-proofs.dew", "ir-pruning.dew",
     "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
-    "review-regressions.dew", "simd-fp16.dew", "growable-arrays.dew",
+    "review-regressions.dew", "simd-fp16.dew", "simd-encoder-gaps.dew", "growable-arrays.dew",
 )
 
 
@@ -36,17 +37,38 @@ def body(args, obj, function):
     return out
 
 
-def check_target(args, work, target, qemu):
-    arm = target == "aarch64"
-    machine = b"AArch64" if arm else b"RISC-V"
-    relocation = b"R_AARCH64_CALL26" if arm else b"R_RISCV_CALL_PLT"
+def target_runtime(args, work, target):
     cc = [args.zig, "cc", "-target", f"{target}-linux-musl"]
-    if not arm:
+    if target == "riscv64":
         cc += ["-mcpu=baseline_rv64"]
     shared = []
     for output, command in runtime_commands(args.zig, cc, target, work):
         run(*command)
         shared.append(output)
+    return cc, shared
+
+
+def x86_simd_oracle(args, work):
+    target = "x86_64"
+    cc, shared = target_runtime(args, work, target)
+    source = ROOT / "fixtures/simd-encoder-gaps.dew"
+    obj = work / "x86_64-simd-encoder-gaps.o"
+    exe = work / "x86_64-simd-encoder-gaps"
+    run(args.compiler, target, source, obj)
+    run(*cc, *C_FLAGS, *LINK_FLAGS, *shared, obj, "-o", exe)
+    native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
+    command = (exe,) if native else (args.qemu_x86_64, exe)
+    out, err = run(*command)
+    if len(out) != 22 * 16 or err:
+        raise AssertionError(f"x86_64 SIMD oracle produced {len(out)} bytes and {err!r}")
+    return out
+
+
+def check_target(args, work, target, qemu, simd_expected):
+    arm = target == "aarch64"
+    machine = b"AArch64" if arm else b"RISC-V"
+    relocation = b"R_AARCH64_CALL26" if arm else b"R_RISCV_CALL_PLT"
+    cc, shared = target_runtime(args, work, target)
 
     for fixture in FIXTURES:
         obj = work / f"{target}-{fixture}.o"
@@ -73,6 +95,17 @@ def check_target(args, work, target, qemu):
                 attrs, _ = run(args.readelf, "-A", obj)
                 if b"_zvfh1p0" not in attrs or b"vfadd.vv" not in assembly:
                     raise AssertionError(f"missing RVV FP16 arithmetic or attributes in {obj}")
+        if fixture == "simd-encoder-gaps.dew":
+            assembly, _ = run(args.objdump, "-d", obj)
+            required = (
+                (b"add\t", b"sub\t", b"mul\t", b"and\t", b"orr\t", b"eor\t",
+                 b"fadd\t", b"fsub\t", b"fmul\t", b"fdiv\t") if arm else
+                (b"vadd.vv", b"vsub.vv", b"vmul.vv", b"vand.vv", b"vor.vv", b"vxor.vv",
+                 b"vfadd.vv", b"vfsub.vv", b"vfmul.vv", b"vfdiv.vv")
+            )
+            missing = [mnemonic.decode() for mnemonic in required if mnemonic not in assembly]
+            if missing:
+                raise AssertionError(f"{target} SIMD fixture omitted operations: {missing}")
 
         extra = []
         if fixture == "native-registers.dew":
@@ -97,8 +130,10 @@ def check_target(args, work, target, qemu):
         else:
             command = (qemu, "-cpu", "rv64,v=true,vlen=128,elen=64" + features, exe)
         hard = fixture == "hard_slice.dw"
-        expected = bytes.fromhex((ROOT / "fixtures/hard_slice.hex").read_text()) if hard else b""
-        out, err = run(*command, status=0 if hard else 42)
+        simd = fixture == "simd-encoder-gaps.dew"
+        expected = (bytes.fromhex((ROOT / "fixtures/hard_slice.hex").read_text()) if hard else
+                    simd_expected if simd else b"")
+        out, err = run(*command, status=0 if hard or simd else 42)
         if out != expected or err:
             raise AssertionError(f"{target} {fixture} produced {out!r} {err!r}")
         if hard:
@@ -106,9 +141,11 @@ def check_target(args, work, target, qemu):
                 out, err = run(*command, mode, status=70)
                 if out or b"assertion failed" not in err:
                     raise AssertionError(f"{target} {mode} produced {out!r} {err!r}")
-        if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "native-registers.dew", "simd-fp16.dew"):
-            out, err = run(qemu, "-cpu", "rv64,v=true,vlen=256,elen=64" + features, exe, status=42)
-            if out or err:
+        if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
+                                   "simd-fp16.dew", "simd-encoder-gaps.dew"):
+            status = 0 if simd else 42
+            out, err = run(qemu, "-cpu", "rv64,v=true,vlen=256,elen=64" + features, exe, status=status)
+            if out != expected or err:
                 raise AssertionError(f"{fixture} at RVV VLEN=256 produced {out!r} {err!r}")
         if not arm and fixture == "scalars.dew":
             attrs, _ = run(args.readelf, "-A", obj)
@@ -124,14 +161,17 @@ def main():
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--objdump", default="llvm-objdump")
     parser.add_argument("--readelf", default="readelf")
+    parser.add_argument("--qemu-x86-64", default=shutil.which("qemu-x86_64") or
+                        shutil.which("qemu-x86_64-static") or "qemu-x86_64-static")
     parser.add_argument("--qemu-aarch64", default=shutil.which("qemu-aarch64") or "qemu-aarch64-static")
     parser.add_argument("--qemu-riscv64", default=shutil.which("qemu-riscv64") or "qemu-riscv64-static")
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="dewdrop-cross-") as directory:
         work = Path(directory)
-        check_target(args, work, "aarch64", args.qemu_aarch64)
-        check_target(args, work, "riscv64", args.qemu_riscv64)
+        simd_expected = x86_simd_oracle(args, work)
+        check_target(args, work, "aarch64", args.qemu_aarch64, simd_expected)
+        check_target(args, work, "riscv64", args.qemu_riscv64, simd_expected)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,14 @@ This uses upstream Goose v2026.4, Python, Cargo, LLVM MC and objcopy, wasm-tools
 
 The typed Goose scalar APIs in `x86_encoder.goose`, `riscv_encoder.goose`, and `aarch64_encoder.goose` remain available. The `wasm_encoder` module writes ordered module sections and provides helpers for function signatures, imports, exports, code, data segments, canonical integer encodings, float bits, heap types, memory32 and memory64 operands, and SIMD lanes. A caller can supply encoded section payloads for other core sections. The module writer checks framing. A Wasm validator checks type rules, index spaces, and relationships between sections.
 
+## Native SIMD inventory
+
+The small typed native encoders cover the shared arithmetic core used by the compiler. AArch64 Advanced SIMD and RVV 1.0 provide typed integer add/subtract, 16- and 32-bit lane multiply, bitwise AND/OR/XOR, and F32/F64 add/subtract/multiply/divide. AArch64 takes the lane width on each operation. RVV uses `vector_shape` to select the lane width and a VLEN-independent 128-bit `m1` extent before the operation. The production foreign backends call these typed APIs rather than duplicating their instruction words.
+
+The x86-64 backend has the same arithmetic surface through its packed helpers. It additionally synthesizes 64-bit integer vector multiply. The AArch64 production backend synthesizes that operation with scalar lane multiplies, while RVV has it directly. FP16 arithmetic, splat/insert/extract, reductions, and vector loads/stores remain backend-local. Typed lane and memory APIs are therefore the principal remaining encoder gap; arbitrary shuffles are also still x86-specific.
+
+`simd-encoder-gaps.dew` executes every shared typed arithmetic operation and lane-width variant, plus U64x2 multiply through the AArch64 scalar fallback and native RVV path. The cross-target suite writes each result as two little-endian 64-bit halves, runs the AArch64 and RV64 objects under QEMU (including RVV VLEN 128 and 256), and byte-compares their output with an x86-64 Linux execution. The x86-64 oracle runs directly on a matching Linux host and uses configurable QEMU user mode elsewhere.
+
 ## Working with machine catalogs
 
 A catalog is a versioned, sorted table of fixed bits and operand fields. `encoding_catalog::open` checks record bounds, record order, field widths, and overlapping masks before accepting it. `form` and `next_operand` expose field names and bit masks. `machine` checks operand count, width, and directly encoded forbidden values, then appends two or four little-endian bytes.

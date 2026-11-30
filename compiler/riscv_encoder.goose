@@ -9,6 +9,9 @@ enum IntegerOp {
 enum ImmediateOp { Add, Less, LessUnsigned, Xor, Or, And }
 enum ShiftOp { Left, LogicalRight, ArithmeticRight }
 enum BranchOp { Equal, NotEqual, Less, GreaterEqual, LessUnsigned, GreaterEqualUnsigned }
+enum VectorIntegerOp { Add, Subtract, Multiply }
+enum VectorBitwiseOp { And, Or, Xor }
+enum VectorFloatOp { Add, Subtract, Multiply, Divide }
 
 fn gpr(reg: i64) -> bool { return fits_unsigned(reg, 5); }
 
@@ -118,6 +121,39 @@ fn fence<A>(output: A&, predecessor: i64, successor: i64) -> bool {
     if !fits_unsigned(predecessor, 4) || !fits_unsigned(successor, 4) { return false; }
     little(output, (predecessor << 24) | (successor << 20) | 0x0f, 4);
     true
+}
+
+fn vector_word<A>(output: A&, operation: i64, kind: i64,
+                  dst: i64, lhs: i64, rhs: i64) -> bool {
+    if !gpr(dst) || !gpr(lhs) || !gpr(rhs) { return false; }
+    little(output, (operation << 26) | (1 << 25) | (lhs << 20) |
+                   (rhs << 15) | (kind << 12) | (dst << 7) | 0x57, 4);
+    true
+}
+
+// Select exactly the low 128 bits of an RVV m1 register. The resulting code is
+// independent of VLEN as long as the implementation provides at least 128 bits.
+fn vector_shape<A>(output: A&, width: i64) -> bool {
+    if width != 1 && width != 2 && width != 4 && width != 8 { return false; }
+    let size = match width { 1 => 0, 2 => 1, 4 => 2, _ => 3 };
+    little(output, 0xcc007057 | (size << 23) | ((16 / width) << 15), 4);
+    true
+}
+
+fn vector_integer<A>(output: A&, op: VectorIntegerOp, dst: i64, lhs: i64, rhs: i64) -> bool {
+    let operation = match op { Add => 0, Subtract => 2, Multiply => 37 };
+    return vector_word(output, operation, if op == VectorIntegerOp.Multiply { 2 } else { 0 },
+                       dst, lhs, rhs);
+}
+
+fn vector_bitwise<A>(output: A&, op: VectorBitwiseOp, dst: i64, lhs: i64, rhs: i64) -> bool {
+    let operation = match op { And => 9, Or => 10, Xor => 11 };
+    return vector_word(output, operation, 0, dst, lhs, rhs);
+}
+
+fn vector_float<A>(output: A&, op: VectorFloatOp, dst: i64, lhs: i64, rhs: i64) -> bool {
+    let operation = match op { Add => 0, Subtract => 2, Multiply => 36, Divide => 32 };
+    return vector_word(output, operation, 1, dst, lhs, rhs);
 }
 
 fn ecall<A>(output: A&) { little(output, 0x00000073, 4); }
