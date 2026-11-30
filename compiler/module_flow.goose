@@ -11,6 +11,7 @@ var module_expressions: ModuleExpression[>..] = [];
 var summary_values: i32[>..<] = [];
 var summary_queue: i64[>..<] = [];
 var total_leaves: bool[>..<] = [];
+var total_dependencies: ScratchDependency[>..<] = [];
 var total_leaves_ready = false;
 struct InlineLeaf { op: u8 = 0, left: u8 = 0, right: u8 = 0 }
 var inline_leaves: InlineLeaf[>..<] = [];
@@ -33,7 +34,7 @@ fn collect_inline_leaf(id: i64) {
 }
 
 fn inline_leaf_call(call: InstructionNode) -> InstructionNode {
-    if !total_leaves_ready || call.a >= inline_leaves.len { return call; }
+    if !total_leaf(call.a) || call.a >= inline_leaves.len { return call; }
     let leaf = inline_leaves[call.a];
     if leaf.op == 0 { return call; }
     return InstructionNode { op: leaf.op, count: 2, a: 0,
@@ -42,14 +43,22 @@ fn inline_leaf_call(call: InstructionNode) -> InstructionNode {
 
 fn collect_total_leaf(id: i64) {
     let routine = functions[id];
-    if routine.kind != Private || routine.recursive_entry || blocks.len != 1 ||
-       !scalar_flow_type(routine.result) { return; }
+    if routine.kind != Private || routine.recursive_entry || !scalar_flow_type(routine.result) { return; }
     for ordinal in routine.parameter_count {
         if !scalar_flow_type(routine.parameter_types[ordinal]) { return; }
     }
     for node, index in tape {
         let op = node.op;
-        if op == Constant || op == Parameter || op == Return || scratch_call(node, index) { continue; }
+        if op == Removed || op == Constant || op == Parameter || op == Return || scratch_call(node, index) { continue; }
+        if op == Branch || op == Jump {
+            if blocks[node.a].first <= index || (op == Branch && blocks[node.b].first <= index) { return; }
+            continue;
+        }
+        if op == Call {
+            if functions[node.a].kind != Private || functions[node.a].recursive_entry { return; }
+            total_dependencies.push(ScratchDependency { id, node.a });
+            continue;
+        }
         if op != Rebrand && op != ExtractLow32 && op != ExtractHigh32 && op != Join64 && !cse_operation(op) {
             return;
         }
@@ -57,7 +66,22 @@ fn collect_total_leaf(id: i64) {
     }
     if total_leaves.len <= id { total_leaves.resize(id + 1, false); }
     total_leaves[id] = true;
-    collect_inline_leaf(id);
+    if blocks.len == 1 { collect_inline_leaf(id); }
+}
+
+fn solve_total_leaves() {
+    total_leaves.resize(functions.len, false);
+    var changing = true;
+    while changing {
+        changing = false;
+        for edge in total_dependencies {
+            if total_leaves[edge.caller] && !total_leaves[edge.callee] {
+                total_leaves[edge.caller] = false;
+                changing = true;
+            }
+        }
+    }
+    total_leaves_ready = true;
 }
 
 fn private_result_flow(routine: Signature) -> bool {

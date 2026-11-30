@@ -45,6 +45,7 @@ fn fresh_array_origin(value: i64) -> i64 {
 
 fn array_effect_barrier(node: InstructionNode, action: i64, witness: i64, length: bool) -> bool {
     if node.op != Call { return node.op == SlotStore || memory_store(node.op); }
+    if total_leaf(node.a) { return false; }
     if action == 0 { return true; }
     if action != ArrayElementWrite && action != ArrayGrow && action != ArrayReferenceWrite { return false; }
     if length && action == ArrayReferenceWrite { return false; }

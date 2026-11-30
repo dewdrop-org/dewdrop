@@ -146,6 +146,12 @@ fn plan_dominating_aliases() {
                     left: canonical_value(operand(node, 0)),
                     right: if node.op == ByteAddress { canonical_value(operand(node, 1)) } else { -1 }
                 });
+            } else if node.op == Call && node.count <= 2 && total_leaf(node.a) {
+                reuse_expression(expressions, added, result, ExpressionKey {
+                    op: Call, mode: node.a, ty: values[result].ty,
+                    left: if node.count > 0 { canonical_value(operand(node, 0)) } else { -1 },
+                    right: if node.count > 1 { canonical_value(operand(node, 1)) } else { -1 }
+                });
             } else if cse_operation(node.op) && integer_type(values[operand(node, 0)].ty) {
                 var left = canonical_value(operand(node, 0));
                 var right = if node.count == 2 { canonical_value(operand(node, 1)) } else { -1 };
