@@ -12,9 +12,12 @@ WASM_TOOLS ?= wasm-tools
 CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
 ZIG ?= zig
 SELF_HOST_PLATFORM ?= linux-x86_64
-SELF_HOST_EXE ?= build/dewdrop-dew
+SELF_HOST_EXE ?= build/dewdrop-dew$(SELF_HOST_SUFFIX)
+SELF_HOST_ARCH = $(word 2,$(subst -, ,$(SELF_HOST_PLATFORM)))
+SELF_HOST_SUFFIX = $(if $(filter windows-%,$(SELF_HOST_PLATFORM)),.exe)
+SELF_REBUILD = build/self-rebuild
 
-.PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild
+.PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild check-self-host-native-rebuild
 
 all: build/dewdrop
 
@@ -56,6 +59,15 @@ check-self-host-native: self-host
 		--report build/self-host-measurements.json
 
 check-self-host-rebuild: self-host
-	$(PYTHON) scripts/check_self_host_native.py --oracle build/dewdrop --fixtures build/self-rebuild/fixtures
+	$(PYTHON) scripts/check_self_host_native.py --oracle build/dewdrop --fixtures $(SELF_REBUILD)/fixtures
 	$(PYTHON) scripts/check_self_host_wasm.py --compiler "$(SELF_HOST_EXE)" --zig "$(ZIG)" \
-		--fixtures build/self-rebuild/fixtures --output build/self-rebuild
+		--fixtures $(SELF_REBUILD)/fixtures --output $(SELF_REBUILD)
+
+check-self-host-native-rebuild: check-self-host-rebuild
+	$(PYTHON) scripts/link_native.py "$(SELF_HOST_PLATFORM)" $(SELF_REBUILD)/fixtures/complete-compiler.$(SELF_HOST_ARCH).o \
+		$(SELF_REBUILD)/dewdrop-native$(SELF_HOST_SUFFIX) --compiler-host --zig "$(ZIG)"
+	"$(SELF_HOST_EXE)" --target=$(SELF_HOST_ARCH) < fixtures/self-host-native.dew > $(SELF_REBUILD)/probe.o
+	$(PYTHON) scripts/link_native.py "$(SELF_HOST_PLATFORM)" $(SELF_REBUILD)/probe.o $(SELF_REBUILD)/probe$(SELF_HOST_SUFFIX) --zig "$(ZIG)"
+	$(PYTHON) scripts/check_self_host_native.py --compiler $(SELF_REBUILD)/dewdrop-native$(SELF_HOST_SUFFIX) \
+		--fixtures $(SELF_REBUILD)/fixtures --rebuild --rebuild-native x86_64 --rebuild-native aarch64 \
+		--probe $(SELF_REBUILD)/probe$(SELF_HOST_SUFFIX) --report $(SELF_REBUILD)/native-measurements.json

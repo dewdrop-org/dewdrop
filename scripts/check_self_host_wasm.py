@@ -12,7 +12,7 @@ from time import perf_counter
 import wasmtime
 
 from build_self_host import combined_source
-from check_self_host_native import CASES, REJECTED, ROOT, SELF_SOURCE
+from check_self_host_native import CASES, NATIVE_TARGETS, REJECTED, ROOT, SELF_SOURCE
 
 
 MATCH = """enum Event { Empty; At(U32); }
@@ -35,9 +35,9 @@ pub fn while_return(x:U32)->U32 {
 """
 
 
-def run_wasi(engine, module, source, artifact, diagnostic):
+def run_wasi(engine, module, source, artifact, diagnostic, arguments=()):
     wasi = wasmtime.WasiConfig()
-    wasi.argv = ["dewdrop", source.name]
+    wasi.argv = ["dewdrop", source.name, *arguments]
     wasi.preopen_dir(str(source.parent), "/", wasmtime.DirPerms.READ_ONLY, wasmtime.FilePerms.READ_ONLY)
     wasi.stdout_file = str(artifact)
     wasi.stderr_file = str(diagnostic)
@@ -54,9 +54,9 @@ def run_wasi(engine, module, source, artifact, diagnostic):
     return status, exports["memory"].data_len(store)
 
 
-def native_output(compiler, source, artifact):
+def native_output(compiler, source, artifact, arguments=()):
     with source.open("rb") as given, artifact.open("wb") as made:
-        subprocess.run((compiler,), stdin=given, stdout=made, check=True)
+        subprocess.run((compiler, *arguments), stdin=given, stdout=made, check=True)
 
 
 def check_match(artifact):
@@ -133,6 +133,17 @@ def check(compiler, fixtures, output, zig):
         print(f"Dew reproduced {raw.stat().st_size:,} bytes (SHA-256 {digest})")
         print(f"Full source compiled in {native_ms:.1f} ms natively and {wasi_ms:.1f} ms under Wasmtime "
               f"with {memory // 1024:,} KiB in runtime linear memory")
+        for target in NATIVE_TARGETS:
+            arguments = (f"--target={target}",)
+            native = fixtures / f"{SELF_SOURCE}.{target}.o"
+            object_output = directory / f"{target}.o"
+            native_output(compiler, source, native, arguments)
+            start = perf_counter()
+            result = run_wasi(engine, module, source, object_output, diagnostic, arguments)
+            memory = expect_output(result, object_output, diagnostic, native)
+            elapsed = (perf_counter() - start) * 1000
+            print(f"Dew reproduced the {native.stat().st_size:,}-byte {target} object under Wasmtime "
+                  f"in {elapsed:.1f} ms with {memory // 1024:,} KiB in runtime linear memory")
         check_fixtures(compiler, fixtures, run, directory)
 
 

@@ -15,6 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
+NATIVE_TARGETS = ("x86_64", "aarch64")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -453,7 +454,7 @@ def run(command, source, output, monitor):
         return process.returncode, elapsed, rss, diagnostic
 
 
-def check(compiler, directory, samples, output_path, launcher=(), rebuild=False):
+def check(compiler, directory, samples, output_path, launcher=(), rebuild=False, targets=(), probe=None):
     report = {}
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-check-") as tmp:
         actual = Path(tmp) / "output.wasm"
@@ -462,18 +463,21 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False)
             monitor = Path(tmp) / "measure-process"
             subprocess.run((os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
                             ROOT / "scripts" / "measure_process.c", "-o", monitor), check=True)
-        cases = (*CASES, SELF_SOURCE) if rebuild else CASES
-        for name in cases:
+        names = (*CASES, SELF_SOURCE) if rebuild else CASES
+        cases = [(name, name, name + ".wasm", ()) for name in names]
+        cases.extend((f"{SELF_SOURCE}-{target}", SELF_SOURCE, f"{SELF_SOURCE}.{target}.o", (f"--target={target}",))
+                     for target in targets)
+        for key, name, artifact, arguments in cases:
             source = directory / (name + ".dew")
-            expected = (directory / (name + ".wasm")).read_bytes()
+            expected = (directory / artifact).read_bytes()
             measurements = []
             for _ in range(samples):
-                status, elapsed, rss, diagnostic = run((*launcher, compiler), source, actual, monitor)
+                status, elapsed, rss, diagnostic = run((*launcher, compiler, *arguments), source, actual, monitor)
                 if status != 0 or actual.read_bytes() != expected:
-                    raise RuntimeError(f"{name}: compiler status {status}, diagnostic {diagnostic!r}, "
+                    raise RuntimeError(f"{key}: compiler status {status}, diagnostic {diagnostic!r}, "
                                        f"expected {len(expected)} artifact bytes")
                 measurements.append((elapsed, rss))
-            report[name] = {
+            report[key] = {
                 "input_bytes": source.stat().st_size,
                 "output_bytes": len(expected),
                 "median_ms": round(statistics.median(t for t, _ in measurements) / 1e6, 3),
@@ -483,9 +487,17 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False)
         for name, (source, marker) in REJECTED.items():
             rejected = directory / (name + ".dew")
             expected_position = f"byte {source.index(marker)}\n".encode() if marker else rb"byte \d+\n"
-            status, _, _, diagnostic = run((*launcher, compiler), rejected, actual, monitor)
-            if status != 1 or actual.stat().st_size or not re.search(expected_position, diagnostic):
-                raise RuntimeError(f"{name}: invalid module produced status {status} and {diagnostic!r}")
+            for arguments in ((), *((f"--target={target}",) for target in targets)):
+                status, _, _, diagnostic = run((*launcher, compiler, *arguments), rejected, actual, monitor)
+                if status != 1 or actual.stat().st_size or not re.search(expected_position, diagnostic):
+                    raise RuntimeError(f"{name} {arguments}: invalid module produced status {status} and {diagnostic!r}")
+    if probe:
+        for arguments, status, diagnostic in (((), 0, b""), (("trap",), 70, b"trap: division by zero\n"),
+                                              (("callback-trap",), 70, b"trap: signed division overflow\n")):
+            observed = subprocess.run((*launcher, probe, *arguments), capture_output=True, timeout=60)
+            if (observed.returncode, observed.stdout, observed.stderr) != (status, b"", diagnostic):
+                raise RuntimeError(f"native execution {arguments}: got {observed.returncode}, "
+                                   f"{observed.stdout!r}, {observed.stderr!r}")
     result = json.dumps(report, indent=2)
     print(result)
     if output_path:
@@ -499,6 +511,9 @@ def main():
     parser.add_argument("--fixtures", type=Path, help="persist prepared fixtures or use existing fixtures")
     parser.add_argument("--launcher", action="append", default=[], help="prefix the test executable command")
     parser.add_argument("--rebuild", action="store_true", help="also compare the complete compiler from prepared fixtures")
+    parser.add_argument("--rebuild-native", choices=NATIVE_TARGETS, action="append", default=[],
+                        help="compare a native compiler object from prepared fixtures")
+    parser.add_argument("--probe", type=Path, help="run the linked native instruction and trap fixture")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -506,7 +521,7 @@ def main():
         parser.error("specify --oracle or --compiler and at least one sample")
     if not args.fixtures and not (args.oracle and args.compiler):
         parser.error("specify --fixtures when preparing and testing separately")
-    if args.rebuild and not (args.compiler and args.fixtures):
+    if (args.rebuild or args.rebuild_native) and not (args.compiler and args.fixtures):
         parser.error("--rebuild requires a compiler and prepared fixtures")
     with ExitStack() as stack:
         directory = (args.fixtures.resolve() if args.fixtures else
@@ -514,7 +529,8 @@ def main():
         if args.oracle:
             prepare(args.oracle.resolve(), directory)
         if args.compiler:
-            check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher, args.rebuild)
+            check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher,
+                  args.rebuild, args.rebuild_native, args.probe.resolve() if args.probe else None)
 
 
 if __name__ == "__main__":

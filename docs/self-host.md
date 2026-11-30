@@ -1,36 +1,42 @@
 # Dew bootstrap compiler
 
-The implementation under `self_host/` compiles Dew to core Wasm. The bootstrap
-compiler, built with unchanged Goose, generates the first native executable.
-That executable builds the compiler's full Dew source into a Wasm module.
-When linked as a WASI command, the resulting compiler builds its own source
-into the same module byte for byte.
+The implementation under `self_host/` compiles Dew to Wasm and to relocatable
+x86-64 and AArch64 objects. The bootstrap compiler, built with unchanged Goose,
+generates the first native executable. Dew then compiles its full source into
+the objects used by the native and WASI rebuild checks. The rebuilt compilers
+reproduce the module and both native objects byte for byte.
 
 ```sh
 mise install
 make self-host
 printf 'pub fn main()->U32 { 42 }\n' > build/example.dew
 build/dewdrop-dew < build/example.dew > build/example.wasm
+build/dewdrop-dew --target=x86_64 < build/example.dew > build/example.o
+python3 scripts/link_native.py linux-x86_64 build/example.o build/example
 make check-self-host-native
-make check-self-host-rebuild
+make check-self-host-native-rebuild
 ```
 
-The native command reads a seekable source file on stdin and sends the artifact
-to stdout. The WASI command takes a source filename relative to the first
-preopened directory. Both write diagnostics to stderr and emit an artifact
-only after accepting the entire source.
+The native command reads a seekable source file on stdin. The WASI command
+takes a source filename relative to the first preopened directory. Both write
+artifacts to stdout and accept `--target=wasm32` (the default),
+`--target=x86_64`, or `--target=aarch64`. With WASI, pass the target after the
+filename. Both write diagnostics to stderr and emit an artifact only after
+accepting the entire source.
 Its driver keeps a 64 KiB source window and stages 16 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
-with `scripts/build_self_host.py` and the appropriate platform from
+with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appropriate platform from
 `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and
 `windows-x86_64`.
 
 The module pass indexes declarations by source range, resolves forward private
 calls, and assigns function indices from reachability. The scalar backend
 allocates SSA homes and retains calls even when their return values fold. It
-keeps the current function's tape and replays dynamic bodies during Wasm
-emission. The current coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, and `I64`
+keeps the current function's tape and replays dynamic bodies for emission.
+The native backend uses callee-saved registers for its first four homes,
+reuses spill slots, and resolves calls within the generated text. The current
+coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, and `I64`
 parameters and results, scalar comparisons, arithmetic and shifts, public and
 private calls, and ordinary foreign calls. The backend brackets foreign calls
 with the runtime's entry and exit gates. It emits checks for division by zero,
@@ -39,7 +45,8 @@ their result is discarded.
 
 Conditionals and short-circuit Boolean operators are lowered to control-flow
 blocks on the tape. Scalar joins use Wasm locals, and eligible joins use
-`select`. Mutable locals use SSA values across branch joins, `while` loops,
+`select`. The native targets emit branches and use conditional moves or
+selects for eligible joins. Mutable locals use SSA values across branch joins, `while` loops,
 `break`, and `continue`. Edge transfers read their inputs before writing
 destinations, so mutually dependent loop variables can exchange values.
 Early returns restore the scratch frame. Functions declared `recursive` use
@@ -73,8 +80,9 @@ read before a call and then accessed after it still require lowering.
 workload that crosses source windows, and a 4,096-term expression against
 artifacts produced by the Goose bootstrap. Its report is
 `build/self-host-measurements.json`. `make check-self-host-rebuild` uses
-Wasmtime's Python package, Binaryen, and `wat2wasm`. It saves the WASI executable
-and the rebuilt module under `build/self-rebuild/`. The GitHub workflow checks
-the byte-for-byte self-rebuild under Wasmtime and compares every native target's
-output for the complete compiler source. It saves elapsed time and peak RSS
-from each target runner.
+Wasmtime's Python package, Binaryen, and `wat2wasm`. It verifies the three
+output formats and saves its artifacts under `build/self-rebuild/`.
+`make check-self-host-native-rebuild` also links the Dew-generated object,
+rebuilds all three outputs with that executable, and runs the native probe.
+The GitHub workflow runs those comparisons with Dew-generated executables on
+all five target runners and saves elapsed time and peak RSS.
