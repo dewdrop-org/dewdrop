@@ -33,6 +33,8 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "word-intrinsics", "string-calls", "byte-guards", "large-literals", "indexed-quoted", "indexed-listed",
          "mutable-loops", "numeric-checks", "float-literals", "float-folding", "float-scalars")
 REJECTED = {
+    "malformed-host-utf8": ('extern fn bad(x:U32)->U32 = "bad-\\xff"."field";\n'
+                            'pub fn main()->U32 { bad(1) }\n', '"bad-\\xff"'),
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
     "mixed-operands": ("pub fn invalid(a:U32, b:U64)->U64 { a + b }\n", None),
@@ -238,7 +240,9 @@ def prepare(oracle, directory):
         "extern fn load_byte(index:U32)->U32;\n"
         "extern fn combine(a:U32,b:U32,c:U32)->U32;\n"
         "extern fn unused(a:U32)->U32;\n"
+        "extern fn rebound(a:U32)->U32 = \"services-é\".\"math\\x2eincrement\";\n"
         "fn load_private()->U32 { load_byte(3) }\n"
+        "pub fn use_rebound(a:U32)->U32 { rebound(a) }\n"
         "pub fn effect(a:U32)->U32 { combine(load_private(), a+2, load_byte(a)) + load_private() }\n"
         "fn known()->U32 { let ignored = load_byte(19); 41 }\n"
         "pub fn use_known()->U32 { known()+1 }\n"

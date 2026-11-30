@@ -49,6 +49,75 @@ fn name() -> i64 {
     token
 }
 
+fn valid_host_utf8(bytes: const u8[:]) -> bool {
+    var index = 0;
+    while index < bytes.len {
+        let first = bytes[index];
+        index++;
+        if first < 0x80 { continue; }
+        var remaining = 0;
+        var lower = 0x80;
+        var upper = 0xbf;
+        if first >= 0xc2 && first <= 0xdf { remaining = 1; }
+        else if first == 0xe0 { remaining = 2; lower = 0xa0; }
+        else if (first >= 0xe1 && first <= 0xec) || (first >= 0xee && first <= 0xef) { remaining = 2; }
+        else if first == 0xed { remaining = 2; upper = 0x9f; }
+        else if first == 0xf0 { remaining = 3; lower = 0x90; }
+        else if first >= 0xf1 && first <= 0xf3 { remaining = 3; }
+        else if first == 0xf4 { remaining = 3; upper = 0x8f; }
+        else { return false; }
+        while remaining > 0 {
+            if index == bytes.len { return false; }
+            let continuation = bytes[index];
+            if continuation < lower || continuation > upper { return false; }
+            index++;
+            remaining--;
+            lower = 0x80;
+            upper = 0xbf;
+        }
+    }
+    true
+}
+
+fn host_binding_name() -> const u8[:] {
+    let token = token_offset();
+    if lexer.current.kind == Identifier {
+        let value = spelling(token);
+        advance_token();
+        return value;
+    }
+    if lexer.current.kind != StringLiteral { fail(token, "expected a host binding name"); }
+    let word = spelling(token);
+    let end, closed = quoted_end(word, 0);
+    if !closed || end != word.len { fail(token, "unterminated host binding name"); }
+    var decoded: u8[>..] = [];
+    var position = 1;
+    while position < end - 1 {
+        let c = word[position];
+        position++;
+        if c != '\\' { decoded.push(c); continue; }
+        let escape = word[position];
+        position++;
+        if escape == 'x' {
+            if position + 2 > end - 1 { fail(token, "hex escape requires two digits"); }
+            decoded.push(((hex_digit(word[position], token) << 4) | hex_digit(word[position + 1], token)) as u8);
+            position += 2;
+        } else if escape == 'n' { decoded.push('\n'); }
+        else if escape == 'r' { decoded.push('\r'); }
+        else if escape == 't' { decoded.push('\t'); }
+        else if escape == '0' { decoded.push(0); }
+        else if escape == '\\' || escape == '"' { decoded.push(escape); }
+        else { fail(token, "unsupported host binding escape"); }
+    }
+    if decoded.len == 0 { fail(token, "host binding names cannot be empty"); }
+    for byte_value in decoded {
+        if byte_value == 0 { fail(token, "host binding names cannot contain NUL"); }
+    }
+    if !valid_host_utf8(decoded) { fail(token, "host binding name must be valid UTF-8"); }
+    advance_token();
+    return intern_source_text(decoded);
+}
+
 struct IntegerLiteral { magnitude: u64, ty: i64 }
 
 fn integer_literal() -> IntegerLiteral {
@@ -301,7 +370,14 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1) {
     }
     var first = -1;
     var end = -1;
+    var import_module: const u8[:] = "";
+    var import_field: const u8[:] = "";
     if kind == Host || kind == HostCallback {
+        if accept("=") {
+            import_module = host_binding_name();
+            expect(".");
+            import_field = host_binding_name();
+        }
         item_end();
     } else {
         first = token_offset();
@@ -311,7 +387,8 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1) {
     let signature = Signature {
         name: token, parameter_count: count, parameter_types: types, parameter_names: formal_names,
         result: result, kind: if type_parameters.count > 0 { Private } else { kind },
-        body: first, body_end: end, runtime_name: "", recursive_entry: recursive_entry, owner: owner, receiver: receiver
+        body: first, body_end: end, runtime_name: "", recursive_entry: recursive_entry, owner: owner, receiver: receiver,
+        import_module: import_module, import_field: import_field
     };
     if type_parameters.count == 0 {
         if owner < 0 { declare_name(token, FunctionDeclaration, functions.len); }
