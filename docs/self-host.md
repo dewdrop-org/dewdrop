@@ -36,12 +36,18 @@ allocates SSA homes and retains calls even when their return values fold. It
 keeps the current function's tape and replays dynamic bodies for emission.
 The native backend uses callee-saved registers for its first four homes,
 reuses spill slots, and resolves calls within the generated text. The current
-coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, and `I64`
-parameters and results, scalar comparisons, arithmetic and shifts, public and
-private calls, and ordinary foreign calls. The backend brackets foreign calls
-with the runtime's entry and exit gates. It emits checks for division by zero,
-signed division overflow, and failing assertions. The checks remain live when
-their result is discarded.
+coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, `I64`, `F32`, and `F64`
+parameters and results, public and private calls, and ordinary foreign calls.
+The backends emit scalar comparisons, integer and floating-point arithmetic,
+and integer shifts. The native backends pass mixed integer and floating-point
+arguments in the platform ABI's separate register classes. The compiler rounds
+decimal literals directly to their requested width with ties to even. Wasm
+constant folding follows the same rounding rule. Native folding uses exactness
+proofs that preserve the caller's floating-point environment.
+
+The backend brackets foreign calls with the runtime's entry and exit gates.
+It emits checks for integer division by zero, signed integer division overflow,
+and failing assertions. The checks remain live when their result is discarded.
 
 Conditionals and short-circuit Boolean operators are lowered to control-flow
 blocks on the tape. Scalar joins use Wasm locals, and eligible joins use
@@ -69,6 +75,7 @@ their index. Dynamic reads retain null and bounds checks.
 
 Structs with scalar fields, tuples with two to four scalar fields, and enums
 with unit, positional, or named scalar payloads can pass through Dew calls.
+These layouts support floating-point fields and preserve their bits in storage.
 Arguments are copied into a call-scoped scratch frame. Results use
 caller-owned slots. The compiler forwards eligible local fields on its tape
 and retains the checked allocation. Exhaustive `match` supports scalar cases,

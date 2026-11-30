@@ -1,0 +1,392 @@
+// Decimal conversion and constant folding use exact integers. Limbs are in
+// base 2^32, with the least significant word first.
+fn big_used(number: Words) -> U32 {
+    var used = number.length;
+    while used != 0 && number[used - 1] == 0 { used = used - 1; }
+    used
+}
+
+fn big_bits(number: Words) -> U32 {
+    let used = big_used(number);
+    if used == 0 { return 0; }
+    var top = number[used - 1];
+    var digits = (used - 1) * 32;
+    while top != 0 { digits = digits + 1; top = top >> 1; }
+    digits
+}
+
+fn big_mul_add(number: Words, factor: U32, addend: U32) -> U32 {
+    let multiplier = u32_pair(factor, 0);
+    var carry = addend;
+    var limb = 0u32;
+    let end = number.length;
+    while limb < end {
+        let chunk = u32_pair(number[limb], 0) * multiplier + u32_pair(carry, 0);
+        number[limb] = u32_low(chunk);
+        carry = u32_high(chunk);
+        limb = limb + 1;
+    }
+    if carry != 0 { number.push(carry); }
+    0
+}
+
+fn shifted_limb(number: Words, count: U32, index: U32, shift: U32) -> U32 {
+    let skip = shift >> 5;
+    if index < skip { return 0; }
+    let limb = index - skip;
+    let bits = shift & 31;
+    let low = if limb < count { number[limb] << bits } else { 0u32 };
+    let high = if bits != 0 && limb != 0 && limb <= count { number[limb - 1] >> (32u32 - bits) } else { 0u32 };
+    low | high
+}
+
+// Compare a with b << shift. Return 0 for less, 1 for equal, and 2 for greater.
+fn big_order(a: Words, b: Words, shift: U32) -> U32 {
+    let a_used = big_used(a);
+    let b_used = big_used(b);
+    let max_b = b_used + (shift >> 5) + (if (shift & 31) == 0 || b_used == 0 { 0u32 } else { 1u32 });
+    var index = if a_used >= max_b { a_used } else { max_b };
+    while index != 0 {
+        index = index - 1;
+        let x = if index < a_used { a[index] } else { 0u32 };
+        let y = shifted_limb(b, b_used, index, shift);
+        if x != y { return if x < y { 0u32 } else { 2u32 }; }
+    }
+    1
+}
+
+fn big_shift(number: Words, shift: U32) -> U32 {
+    if shift == 0 { return 0; }
+    let used = big_used(number);
+    if used == 0 { return 0; }
+    var index = used + ((shift + 31) >> 5);
+    while number.length < index { number.push(0); }
+    while index != 0 {
+        index = index - 1;
+        number[index] = shifted_limb(number, used, index, shift);
+    }
+    0
+}
+
+fn big_subtract(a: Words, b: Words, shift: U32) -> U32 {
+    let used = big_used(b);
+    var index = shift >> 5;
+    var debt = 0u64;
+    while index < a.length {
+        let difference = u32_pair(a[index], 0) - u32_pair(shifted_limb(b, used, index, shift), 0) - debt;
+        a[index] = u32_low(difference);
+        debt = difference >> 63;
+        index = index + 1;
+    }
+    0
+}
+
+fn big_add(a: Words, b: Words) -> U32 {
+    let count = big_used(b);
+    var carry = 0u32;
+    var index = 0u32;
+    while index < count || carry != 0 {
+        let left = if index < a.length { a[index] } else { 0u32 };
+        let right = if index < count { b[index] } else { 0u32 };
+        let sum = u32_pair(left, 0) + u32_pair(right, 0) + u32_pair(carry, 0);
+        a[index] = u32_low(sum);
+        carry = u32_high(sum);
+        index = index + 1;
+    }
+    0
+}
+
+fn small_magnitude(value: Words) -> U64 {
+    let low = if value.length == 0 { 0u32 } else { value[0] };
+    let high = if value.length < 2 { 0u32 } else { value[1] };
+    u32_pair(low, high)
+}
+
+// The callers scale the ratio to at most 53 fraction bits before division.
+fn rounded_quotient(a: Words, b: Words) -> U64 {
+    let a_bits = big_bits(a);
+    let b_bits = big_bits(b);
+    if a_bits <= 64 && b_bits <= 64 {
+        let numerator = small_magnitude(a);
+        let denominator = small_magnitude(b);
+        let result = numerator / denominator;
+        let rest = numerator % denominator;
+        let other = denominator - rest;
+        if rest > other || (rest == other && (result & 1) != 0) { return result + 1; }
+        return result;
+    }
+    var quotient = 0u64;
+    var index = if a_bits < b_bits { 0u32 } else { a_bits - b_bits + 1 };
+    assert(index <= 54);
+    while index != 0 {
+        index = index - 1;
+        if big_order(a, b, index) != 0 {
+            big_subtract(a, b, index);
+            quotient = quotient | (1u64 << u32_pair(index, 0));
+        }
+    }
+    let round = big_order(b, a, 1); // compare denominator with twice the remainder
+    if round == 0 || (round == 1 && (quotient & 1) != 0) { quotient = quotient + 1; }
+    quotient
+}
+
+fn fp_fraction(ty: U32) -> U32 { if ty == 8 { 23u32 } else { 52u32 } }
+fn fp_bias(ty: U32) -> U32 { if ty == 8 { 127u32 } else { 1023u32 } }
+fn fp_hidden(ty: U32) -> U64 { 1u64 << u32_pair(fp_fraction(ty), 0) }
+fn fp_inf(ty: U32) -> U64 { u32_pair(fp_bias(ty) * 2 + 1, 0) << u32_pair(fp_fraction(ty), 0) }
+
+// Convert (a / b) * 2^(scale - 8192) using round-to-nearest, ties-to-even.
+// The two scratch numbers are consumed by the quotient calculation.
+fn fp_ratio(a: Words, b: Words, ty: U32, scale: U32) -> U64 {
+    let top = big_bits(a);
+    if top == 0 { return 0u64; }
+    let estimate = 8192u32 + top - big_bits(b);
+    let below = if estimate >= 8192 { big_order(a, b, estimate - 8192) == 0 }
+                else { big_order(b, a, 8192u32 - estimate) == 2 };
+    let exponent = estimate + scale - 8192 - (if below { 1u32 } else { 0u32 });
+    let max_exponent = 8192u32 + fp_bias(ty);
+    if exponent > max_exponent { return fp_inf(ty); }
+    let min_exponent = 8193u32 - fp_bias(ty);
+    let fraction = fp_fraction(ty);
+    if exponent + fraction + 1 < min_exponent { return 0u64; }
+    var plane = if exponent >= min_exponent { exponent } else { min_exponent };
+    let shift = 8192u32 + fraction + scale - plane;
+    if shift >= 8192 { big_shift(a, shift - 8192); }
+    else { big_shift(b, 8192u32 - shift); }
+    var bits = rounded_quotient(a, b);
+    let hidden = fp_hidden(ty);
+    if bits >= hidden * 2 { plane = plane + 1; bits = bits >> 1; }
+    if plane > max_exponent { return fp_inf(ty); }
+    if bits < hidden { return bits; }
+    let stored = plane + fp_bias(ty) - 8192;
+    (u32_pair(stored, 0) << u32_pair(fraction, 0)) | (bits - hidden)
+}
+
+fn fp_significand(bits: U64, ty: U32) -> U64 {
+    let hidden = fp_hidden(ty);
+    (bits & (hidden - 1)) | (if bits >= hidden { hidden } else { 0u64 })
+}
+
+fn fp_scale(bits: U64, ty: U32) -> U32 {
+    let field = u32_low(bits >> u32_pair(fp_fraction(ty), 0));
+    (if field == 0 { 1u32 } else { field }) + 8192 - fp_bias(ty) - fp_fraction(ty)
+}
+
+fn fp_compare(op: U32, left: U64, right: U64, sign: U64, infinity: U64) -> U64 {
+    let a = left & (sign - 1);
+    let b = right & (sign - 1);
+    if a > infinity || b > infinity { return if op == 257 { 1u64 } else { 0u64 }; }
+    let equal = left == right || (a == 0 && b == 0);
+    let less = if (left & sign) == 0 { (right & sign) == 0 && a < b }
+               else { (right & sign) == 0 || a > b };
+    let result = match op {
+        256 => equal; 257 => !equal; 258 => !equal && less;
+        259 => equal || less; 260 => !equal && !less; _ => equal || !less;
+    };
+    if result { 1u64 } else { 0u64 }
+}
+
+fn fp_add_bits(ty: U32, a: U64, b: U64, negative_a: U64, negative_b: U64) -> U64 {
+    if a == 0 && b == 0 { return negative_a & negative_b; }
+    if a == 0 { return b | negative_b; }
+    if b == 0 { return a | negative_a; }
+    let larger = a >= b;
+    let left = if larger { a } else { b };
+    let right = if larger { b } else { a };
+    let sign = if larger { negative_a } else { negative_b };
+    let sum = negative_a == negative_b;
+    let l = fp_significand(left, ty);
+    let r = fp_significand(right, ty);
+    let aligned: Array<U32> = [u32_low(l), u32_high(l)];
+    let other: Array<U32> = [u32_low(r), u32_high(r)];
+    let unit: Array<U32> = [1];
+    let scale = fp_scale(right, ty);
+    big_shift(&aligned, fp_scale(left, ty) - scale);
+    if sum { big_add(&aligned, &other); }
+    else { big_subtract(&aligned, &other, 0); }
+    let result = fp_ratio(&aligned, &unit, ty, scale);
+    result | (if result == 0 && !sum { 0u64 } else { sign })
+}
+
+fn fp_product_bits(ty: U32, a: U64, b: U64) -> U64 {
+    let left = fp_significand(a, ty);
+    let right = fp_significand(b, ty);
+    let low_a = u32_pair(u32_low(left), 0);
+    let low_b = u32_pair(u32_low(right), 0);
+    let high_a = left >> 32;
+    let high_b = right >> 32;
+    let low = low_a * low_b;
+    let middle = low_a * high_b + high_a * low_b + (low >> 32);
+    let high = high_a * high_b + (middle >> 32);
+    let product: Array<U32> = [u32_low(low), u32_low(middle), u32_low(high), u32_high(high)];
+    let unit: Array<U32> = [1];
+    fp_ratio(&product, &unit, ty, fp_scale(a, ty) + fp_scale(b, ty) - 8192)
+}
+
+fn fp_divide_bits(ty: U32, a: U64, b: U64) -> U64 {
+    let left = fp_significand(a, ty);
+    let right = fp_significand(b, ty);
+    let numerator: Array<U32> = [u32_low(left), u32_high(left)];
+    let denominator: Array<U32> = [u32_low(right), u32_high(right)];
+    fp_ratio(&numerator, &denominator, ty, fp_scale(a, ty) + 8192 - fp_scale(b, ty))
+}
+
+fn fp_fold(op: U32, ty: U32, left: U64, right: U64) -> U64 {
+    let sign = sign_bit(ty);
+    let infinity = fp_inf(ty);
+    if comparison(op) { return fp_compare(op, left, right, sign, infinity); }
+    let a = left & (sign - 1);
+    let b = right & (sign - 1);
+    let quiet = fp_hidden(ty) >> 1;
+    if a > infinity { return left | quiet; }
+    if b > infinity { return right | quiet; }
+    let minus_left = left & sign;
+    let minus_right = (right & sign) ^ (if op == 45 { sign } else { 0u64 });
+    let result_sign = minus_left ^ minus_right;
+    let invalid = sign | infinity | quiet;
+    if op == 43 || op == 45 {
+        if a == infinity && b == infinity && result_sign != 0 { return invalid; }
+        if a == infinity { return left; }
+        if b == infinity { return infinity | minus_right; }
+        return fp_add_bits(ty, a, b, minus_left, minus_right);
+    }
+    if op == 42 {
+        if (a == 0 && b == infinity) || (b == 0 && a == infinity) { return invalid; }
+        if a == infinity || b == infinity { return infinity | result_sign; }
+        if a == 0 || b == 0 { return result_sign; }
+        return fp_product_bits(ty, a, b) | result_sign;
+    }
+    if (a == 0 && b == 0) || (a == infinity && b == infinity) { return invalid; }
+    if a == infinity || b == 0 { return infinity | result_sign; }
+    if b == infinity || a == 0 { return result_sign; }
+    fp_divide_bits(ty, a, b) | result_sign
+}
+
+fn fp_quiet_comparison(bits: U64, ty: U32) -> Bool {
+    let magnitude = bits & (sign_bit(ty) - 1);
+    let hidden = fp_hidden(ty);
+    (magnitude >= hidden && magnitude < fp_inf(ty)) || (magnitude & (hidden - 1)) == 0
+}
+
+fn fp_units(bits: U64, ty: U32) -> U64 {
+    let magnitude = bits & (sign_bit(ty) - 1);
+    let hidden = fp_hidden(ty);
+    if magnitude < hidden || magnitude >= fp_inf(ty) { return 0u64; }
+    let scale = fp_scale(magnitude, ty);
+    if scale > 8184 || scale + fp_fraction(ty) < 8184 { return 0u64; }
+    let shift = u32_pair(8184u32 - scale, 0);
+    let mantissa = fp_significand(magnitude, ty);
+    let count = mantissa >> shift;
+    if count > 16777216u64 || (count << shift) != mantissa { return 0u64; }
+    count
+}
+
+// Native folding preserves the caller's floating-point environment. Fold
+// only normal, nonzero exact results established in integer units of 1/256.
+fn fp_exact_native(op: U32, ty: U32, a: U64, b: U64) -> Bool {
+    if comparison(op) { return fp_quiet_comparison(a, ty) && fp_quiet_comparison(b, ty); }
+    let left = fp_units(a, ty);
+    let right = fp_units(b, ty);
+    if left == 0 || right == 0 { return false; }
+    let same_sign = ((a ^ b) & sign_bit(ty)) == 0;
+    var count = 0u64;
+    if op == 43 || op == 45 {
+        count = if same_sign == (op == 43) { left + right }
+                else if left >= right { left - right } else { right - left };
+    } else if op == 42 { count = left * right; }
+    else {
+        let scaled = left * 256;
+        count = scaled / right;
+        if count * right != scaled { return false; }
+    }
+    if count == 0 { return false; }
+    while (count & 1) == 0 { count = count >> 1; }
+    count < fp_hidden(ty) * 2
+}
+
+fn fp_decimal_power(number: Words, count: U32, power: U64, ty: U32) -> U64 {
+    let bias = 17179869184u64;
+    let order = power + u32_pair(count, 0);
+    let max_order = if ty == 8 { 39u64 } else { 309u64 };
+    let min_order = if ty == 8 { 46u64 } else { 324u64 };
+    if order > bias + max_order { return fp_inf(ty); }
+    if order < bias - min_order { return 0u64; }
+    let denominator: Array<U32> = [1];
+    let positive = power >= bias;
+    var magnitude = u32_low(if positive { power - bias } else { bias - power });
+    let scale = if positive { 8192u32 + magnitude } else { 8192u32 - magnitude };
+    let factor = if positive { number } else { &denominator };
+    // 5^13 fits in one limb. Work in batches to avoid one pass per digit.
+    while magnitude >= 13 { big_mul_add(factor, 1220703125, 0); magnitude = magnitude - 13; }
+    var rest = 1u32;
+    while magnitude != 0 { rest = rest * 5; magnitude = magnitude - 1; }
+    if rest != 1 { big_mul_add(factor, rest, 0); }
+    fp_ratio(number, &denominator, ty, scale)
+}
+
+fn fp_digit_separator(at: U32, first: U32, stop: U32) -> Bool {
+    at > first && at + 1 < stop && digit(source_byte(at - 1)) && digit(source_byte(at + 1))
+}
+
+fn float_literal(tape: Words, first: U32, stop: U32, hint: U32, negative: Bool) -> U64 {
+    let suffix = if stop - first >= 3 { scalar_type(stop - 3, stop, true) } else { 0u32 };
+    let ty = if float_type(suffix) { suffix } else if float_type(hint) { hint } else { 9u32 };
+    let end = if float_type(suffix) { stop - 3 } else { stop };
+    let mantissa: Array<U32> = [0];
+    var cursor = first;
+    var point = false;
+    var fraction = 0u32;
+    var kept = 0u32;
+    var dropped = 0u32;
+    var sticky = false;
+    var batch = 0u32;
+    var pending = 0u32;
+    while cursor < end {
+        let ch = source_byte(cursor);
+        if ch == 101 || ch == 69 { break; }
+        if ch == 46 && !point { point = true; }
+        else if digit(ch) {
+            if point { fraction = fraction + 1; }
+            if kept != 0 || ch != 48 {
+                if kept < 800 {
+                    batch = batch * 10 + ch - 48;
+                    pending = pending + 1;
+                    kept = kept + 1;
+                    if pending == 9 { big_mul_add(&mantissa, 1000000000, batch); pending = 0; batch = 0; }
+                } else { dropped = dropped + 1; sticky = sticky || ch != 48; }
+            }
+        } else if ch != 95 || !fp_digit_separator(cursor, first, end) { return expression_error(cursor); }
+        cursor = cursor + 1;
+    }
+    var exponent = 0u64;
+    var exponent_negative = false;
+    if cursor < end {
+        cursor = cursor + 1;
+        if cursor == end { return expression_error(cursor); }
+        let sign = source_byte(cursor);
+        if sign == 45 || sign == 43 { exponent_negative = sign == 45; cursor = cursor + 1; }
+        if cursor == end || !digit(source_byte(cursor)) { return expression_error(cursor); }
+        let first_digit = cursor;
+        while cursor < end {
+            let ch = source_byte(cursor);
+            if digit(ch) {
+                let next = exponent * 10 + u32_pair(ch - 48, 0);
+                exponent = if next > 4294968320u64 { 4294968320u64 } else { next };
+            } else if ch != 95 || !fp_digit_separator(cursor, first_digit, end) { return expression_error(cursor); }
+            cursor = cursor + 1;
+        }
+    }
+    let sign = if negative { sign_bit(ty) } else { 0u64 };
+    if kept == 0 { return u32_pair(constant_node(tape, ty, sign), stop); }
+    if pending != 0 {
+        var multiplier = 1u32;
+        while pending != 0 { multiplier = multiplier * 10; pending = pending - 1; }
+        big_mul_add(&mantissa, multiplier, batch);
+    }
+    var power = 17179869184u64 + u32_pair(dropped, 0);
+    power = if exponent_negative { power - exponent } else { power + exponent };
+    power = power - u32_pair(fraction, 0);
+    if sticky { big_mul_add(&mantissa, 10, 1); kept = kept + 1; power = power - 1; }
+    let bits = fp_decimal_power(&mantissa, kept, power, ty);
+    u32_pair(constant_node(tape, ty, sign | bits), stop)
+}

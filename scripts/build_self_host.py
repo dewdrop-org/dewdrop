@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("lexer.dew", "scalar_types.dew", "scalar_wasm.dew", "scalar_tape.dew", "records.dew", "tuples.dew",
+SOURCES = ("lexer.dew", "scalar_types.dew", "float_bits.dew", "scalar_wasm.dew", "scalar_tape.dew", "records.dew", "tuples.dew",
            "enums.dew", "control.dew", "wasm_runtime.dew", "type_syntax.dew", "arrays.dew", "byte_sequences.dew",
            "variables.dew", "loops.dew", "match.dew", "native_bytes.dew", "x86.dew", "aarch64.dew", "native_machine.dew", "native_tape.dew",
            "elf.dew", "module.dew")

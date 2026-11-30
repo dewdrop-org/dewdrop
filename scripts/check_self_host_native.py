@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+from random import Random
 import re
 import signal
 import statistics
@@ -21,7 +22,7 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
          "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
          "word-intrinsics", "string-calls", "byte-guards", "large-literals", "indexed-quoted", "indexed-listed",
-         "mutable-loops", "numeric-checks")
+         "mutable-loops", "numeric-checks", "float-literals", "float-folding", "float-scalars")
 REJECTED = {
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
@@ -58,11 +59,53 @@ REJECTED = {
     "break-outside-loop": ("pub fn main()->U32 { break; }\n", "break"),
     "nonexhaustive-match": ("pub fn main(x:U32)->U32 { match x { 42 => 1 } }\n", None),
     "duplicate-match-pattern": ("pub fn main(x:U32)->U32 { match x { 1, 1 => 2; _ => 3 } }\n", None),
+    "mixed-float-widths": ("pub fn bad(a:F32,b:F64)->F64 { a + b }\n", None),
+    "float-remainder": ("pub fn bad(a:F32,b:F32)->F32 { a % b }\n", None),
+    "float-exponent": ("pub fn bad()->F64 { 1.5e+ }\n", None),
+    "float-separator": ("pub fn bad()->F64 { 1.5e+_2 }\n", None),
 }
+
+
+def prepare_floats(directory):
+    random = Random(5041)
+    with (directory / "float-literals.dew").open("w", newline="\n") as out:
+        for ty in ("F32", "F64"):
+            cases = ["1.000000059604644775390625", "1.00000005960464477539062500000001",
+                     "1.00000005960464477539062499999999", "0", "-0.0", "5e-324", "2e-324", "3e-324",
+                     "1e400", "-1e400", "3.40282356779733661637539395458142568448e38",
+                     "1.7976931348623157e308", "1.7976931348623159e308", "1_234.56_78e+0_2",
+                     "1.000000059604644775390625" + "0" * 800 + "1"]
+            for _ in range(340):
+                digits = "".join(str(random.randint(0, 9)) for _ in range(random.randint(1, 32)))
+                point = random.randint(1, len(digits))
+                sign = "-" if random.random() < 0.5 else ""
+                cases.append(f"{sign}{digits[:point]}.{digits[point:] or '0'}e{random.randint(-365,345)}")
+            for index, literal in enumerate(cases):
+                out.write(f"pub fn literal_{ty}_{index}()->{ty} {{ {literal} }}\n")
+
+    random = Random(2891)
+    with (directory / "float-folding.dew").open("w", newline="\n") as out:
+        for ty, low, high in (("f32", -52, 42), ("f64", -328, 309)):
+            for index in range(320):
+                a = f"{random.randint(0,9)}.{random.randint(0,10**19):019d}e{random.randint(low,high)}{ty}"
+                b = f"{random.randint(0,9)}.{random.randint(0,10**19):019d}e{random.randint(low,high)}{ty}"
+                operator = random.choice("+-*/")
+                a = "-" + a if random.random() < 0.45 else a
+                b = "-" + b if random.random() < 0.45 else b
+                out.write(f"pub fn fold_{ty}_{index}()->{ty.upper()} {{ {a} {operator} {b} }}\n")
+
+    (directory / "float-scalars.dew").write_text('''pub fn half()->F64 { 1.5 * 2.5 + 4.0 }
+pub fn power()->F32 { 6.1e1f32 }
+pub fn subnormal()->F64 { 5e-324 }
+pub fn signed_zero()->F32 { -0.0 }
+pub fn mixed(x:F32,y:F64,k:U32)->F64 { if k != 0 && x < 1.5 { y + 10 } else { -y } }
+pub fn arithmetic(a:F64,b:F64)->F64 { ((a+2.5)*b) / (a-b) }
+''')
 
 
 def prepare(oracle, directory):
     directory.mkdir(parents=True, exist_ok=True)
+    prepare_floats(directory)
     large_source = directory / "large-source.dew"
     with large_source.open("wb") as stream:
         # Cross cache windows with each comment. The input never resides in RAM
