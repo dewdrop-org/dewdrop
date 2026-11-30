@@ -148,7 +148,8 @@ fn unroll_loop(shape: CountedLoop) -> bool {
         return false;
     }
     let trips = if start < end { end - start } else { 0 };
-    if trips > UnrollLimit { return false; }
+    let partial = trips > UnrollLimit;
+    if partial && (trips & 1 != 0 || head.phi_count > 8) { return false; }
     for index in head.first..(head.end - 2) {
         if tape[index].op != Constant { return false; }
     }
@@ -166,10 +167,12 @@ fn unroll_loop(shape: CountedLoop) -> bool {
         available[slot] = true;
     }
     let count = body.end - body.first - 1;
+    var operations = 0;
     for offset in count {
         let index = body.first + offset;
         let node = tape[index];
         if !unrollable(node.op) { return false; }
+        if node.op != Constant { operations++; }
         let info = instruction_info[index];
         let result = info.result as i64;
         var args = [0; 6];
@@ -187,9 +190,25 @@ fn unroll_loop(shape: CountedLoop) -> bool {
         let value = carried[slot];
         if value >= prefix.values_count && !available[value - prefix.values_count] { return false; }
     }
-    replace_loop(prefix);
+    if partial {
+        if operations > 12 { return false; }
+        // An even number of trips makes every second copy executable. The
+        // original body runs first and supplies the cloned body's inputs.
+        for slot in head.phi_count { mapped[slot] = carried[slot]; }
+        let tail = body.end - 1;
+        let update = edge_values[shape.backedge.b + shape.index_slot];
+        let body_id = values[update].block_id;
+        invariant(tail + 1 == tape.len && shape.backedge.b + shape.backedge.c == edge_values.len);
+        tape.resize(tail);
+        instruction_info.resize(tail);
+        edge_values.resize(shape.backedge.b);
+        blocks[shape.backedge.a].inbound--;
+        blocks[body_id].end = -1;
+        current = body_id;
+    } else { replace_loop(prefix); }
     var next = [-1; LoopPhiLimit];
-    for iteration in trips {
+    let copies = if partial { 1 as u64 } else { trips };
+    for iteration in copies {
         for offset in count {
             let instruction = clones[offset];
             var args = [0; 6];
@@ -200,6 +219,12 @@ fn unroll_loop(shape: CountedLoop) -> bool {
         }
         for slot in head.phi_count { next[slot] = loop_value(carried[slot], prefix.values_count, mapped); }
         for slot in head.phi_count { mapped[slot] = next[slot]; }
+    }
+    if partial {
+        let first = edge_values.len;
+        for slot in head.phi_count { edge_values.push(mapped[slot]); }
+        append_instruction(Jump, 0, [], shape.backedge.a, first, clones[0].source, head.phi_count);
+        return false; // Keep the loop and its original exit.
     }
     for slot in head.phi_count { bindings[labels[slot]].value = mapped[slot]; }
     return true;
