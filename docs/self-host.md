@@ -24,12 +24,17 @@ The module pass indexes declarations by source range, resolves forward private
 calls, and assigns function indices from reachability. The scalar backend
 allocates SSA homes and retains calls even when their return values fold. It
 keeps the current function's tape and replays dynamic bodies during Wasm
-emission. The current coverage includes `U32` parameters and results, immutable
-local bindings, unsigned arithmetic and shifts, public function calls, ordinary
-foreign calls, and zero-argument private calls. The backend brackets foreign
-calls with the runtime's entry and exit gates. Division and remainder require
-a known nonzero divisor.
-The checker verifies selected modules byte for byte.
+emission. The current coverage includes `Bool`, `U32`, `I32`, `U64`, and `I64`
+parameters and results, scalar comparisons, arithmetic and shifts, immutable
+local bindings, public function calls, ordinary foreign calls, and zero-argument
+private calls. The backend brackets foreign calls with the runtime's entry and
+exit gates. Division and remainder require a known nonzero divisor, and signed
+division also requires that overflow be ruled out.
+
+Local structs support scalar fields, immutable construction, and field reads.
+The compiler forwards eligible field values on its tape and retains the checked
+allocation. Layouts containing other aggregates, aggregate parameters and
+returns, and fields accessed across a call still require lowering.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against

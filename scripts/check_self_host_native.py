@@ -14,7 +14,16 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls")
+CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
+         "typed-scalars", "typed-signatures", "local-records")
+REJECTED = {
+    "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
+    "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
+    "mixed-operands": ("pub fn invalid(a:U32, b:U64)->U64 { a + b }\n", None),
+    "duplicate-field": ("struct Pair { x:U32; y:Bool }\npub fn invalid()->Bool { Pair::{ x:1; x:2 }.y }\n", None),
+    "cross-call-record": ("struct Counter { n:U32 }\nextern fn read()->U32;\n"
+                          "pub fn invalid()->U32 { let value = Counter::{ n:read() }; value.n }\n", None),
+}
 
 
 def prepare(oracle, directory):
@@ -69,9 +78,50 @@ def prepare(oracle, directory):
             for i in range(140)
         )
     )
-    (directory / "rejected.dew").write_text(
-        "pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n"
+    (directory / "typed-scalars.dew").write_text(
+        "pub fn truth()->Bool { true }\n"
+        "pub fn negate(a:Bool)->Bool { !a }\n"
+        "pub fn test_bool(a:Bool,b:Bool)->Bool { a != b }\n"
+        "pub fn test_u(a:U64,b:U64)->Bool { a >= b }\n"
+        "pub fn test_s(a:I64,b:I64)->Bool { a < b }\n"
+        "pub fn signed32(a:I32)->I32 { (-a + -19) >> 1 }\n"
+        "pub fn signed64(a:I64)->I64 { (a * -3) / 7 }\n"
+        "pub fn wrap64()->U64 { 18446744073709551615u64 + 7 }\n"
+        "pub fn big64()->U64 { 17000000000000000000u64 }\n"
+        "pub fn min64()->I64 { -9223372036854775808i64 }\n"
+        "pub fn const_s()->I64 { -19i64 % 7 }\n"
+        "extern fn wide(a:U64,b:Bool)->I64;\n"
+        "extern fn small(a:I64,b:U32)->I32;\n"
+        "extern fn flag(x:I32,z:U64)->Bool;\n"
+        "pub fn shared(a:U64,b:U32)->Bool {\n"
+        "    let x = wide(a+5,true); let y = small(x,b); let z = wide(a,false);\n"
+        "    flag(y,a) == (x <= z)\n"
+        "}\n"
+        "fn wide_const()->U64 { 18446744073709551615u64 }\n"
+        "pub fn from_call()->U64 { wide_const() / 2 }\n"
+        "pub fn ignored(a:U32)->U64 { let x = small(3,a+2); let y = small(3,2u32+a); 42 }\n"
     )
+    with (directory / "typed-signatures.dew").open("w", newline="\n") as stream:
+        # Generate enough Wasm types for type indices to cross the ULEB boundary.
+        for arity in range(7):
+            for mask in range(1 << arity):
+                types = ["U64" if mask & (1 << i) else "U32" for i in range(arity)]
+                args = ",".join(f"a{i}:{ty}" for i, ty in enumerate(types))
+                for result in ("U32", "U64"):
+                    stream.write(f"pub fn sig_{arity}_{mask}_{result}({args})->{result} {{ 0 }}\n")
+    (directory / "local-records.dew").write_text(
+        "struct Pair { x:U64; y:Bool; }\n"
+        "pub fn field(a:U64)->U64 { let p = Pair::{ x:a; y:true }; p.x }\n"
+        "pub fn folded()->Bool { let p = Pair::{ y:false; x:3u64 }; p.y }\n"
+        "struct Empty {}\n"
+        "pub fn no_fields()->U32 { let e = Empty::{}; 42 }\n"
+        "struct Plain { x:U32; y:I32; }\n"
+        "pub fn arithmetic(a:U32)->U32 { let p = Plain::{ x:a+1; y:4 }; p.x+5 }\n"
+        "extern fn pick(a:U32,b:I32)->Bool;\n"
+        "pub fn pass_fields(a:U32)->Bool { let p = Plain::{ x:a; y:-4 }; pick(p.x,p.y) }\n"
+    )
+    for name, (source, _) in REJECTED.items():
+        (directory / (name + ".dew")).write_bytes(source.encode())
     for name in CASES:
         subprocess.run((oracle, "wasm32", directory / (name + ".dew"), directory / (name + ".wasm")),
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
@@ -152,11 +202,12 @@ def check(compiler, directory, samples, output_path, launcher=()):
                 "max_rss_bytes": max(rss for _, rss in measurements),
                 "samples": len(measurements),
             }
-        rejected = directory / "rejected.dew"
-        expected_position = f"byte {rejected.read_bytes().index(b'missing')}\n".encode()
-        status, _, _, diagnostic = run((*launcher, compiler), rejected, actual, monitor)
-        if status != 1 or actual.stat().st_size or expected_position not in diagnostic:
-            raise RuntimeError(f"invalid module produced status {status} and {diagnostic!r}")
+        for name, (source, marker) in REJECTED.items():
+            rejected = directory / (name + ".dew")
+            expected_position = f"byte {source.index(marker)}\n".encode() if marker else rb"byte \d+\n"
+            status, _, _, diagnostic = run((*launcher, compiler), rejected, actual, monitor)
+            if status != 1 or actual.stat().st_size or not re.search(expected_position, diagnostic):
+                raise RuntimeError(f"{name}: invalid module produced status {status} and {diagnostic!r}")
     result = json.dumps(report, indent=2)
     print(result)
     if output_path:

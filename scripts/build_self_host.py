@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("lexer.dew", "scalar_wasm.dew", "scalar_tape.dew", "module.dew")
+SOURCES = ("lexer.dew", "scalar_types.dew", "scalar_wasm.dew", "scalar_tape.dew", "records.dew", "module.dew")
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64", "windows-x86_64")
 
 
