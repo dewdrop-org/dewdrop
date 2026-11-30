@@ -79,6 +79,24 @@ fn parse_vector_lane(shape: i64) -> i64 {
     return lane;
 }
 
+fn integer_lane_direct(shape: i64) -> bool {
+    return !float_vector(shape) && shape != RawVector && (lane_width(shape) >= 4 || shape == U8Vector);
+}
+
+fn projected_vector_lane(input: i64, lane: i64) -> i64 {
+    var value = input;
+    for depth in 16 {
+        let node = definition(value);
+        if node.op == VectorSplat { return operand(node, 0); }
+        if node.op == VectorPack { return operand(node, lane); }
+        if node.op == VectorReplace && node.a == lane { return operand(node, 1); }
+        if node.op != VectorReplace && node.op != Rebrand { break; }
+        value = operand(node, 0);
+        if values[value].ty != values[input].ty { break; }
+    }
+    -1
+}
+
 fn parse_typed_vector_intrinsic(token: i64) -> i64 {
     accept("::");
     expect("<");
@@ -120,6 +138,17 @@ fn parse_vector_intrinsic(op: i64, token: i64, hint: i64) -> i64 {
             let ty = if op == VectorReplace { lane_type(shape) } else { shape };
             args[1] = typed_expression(1, ty, true);
             require_type(args[1], ty, token);
+        }
+    }
+    if op == VectorExtract && integer_lane_direct(shape) {
+        let projected = projected_vector_lane(args[0], lane);
+        if projected >= 0 { return projected; }
+    }
+    if op == VectorReplace && !float_vector(shape) {
+        for depth in 16 {
+            let previous = definition(args[0]);
+            if previous.op != VectorReplace || previous.a != lane { break; }
+            args[0] = operand(previous, 0);
         }
     }
     let detail = if op == VectorSplat { shape } else { lane };
