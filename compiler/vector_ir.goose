@@ -97,6 +97,29 @@ fn projected_vector_lane(input: i64, lane: i64) -> i64 {
     -1
 }
 
+fn packed_lane_operation(args: const i64[4]&, token: i64) -> i64 {
+    let scalar = definition(args[0]).op;
+    let vector = match scalar {
+        Add => VectorAdd, Subtract => VectorSub, Multiply => VectorMul,
+        BitAnd => VectorAnd, BitOr => VectorOr, BitXor => VectorXor, _ => 0
+    };
+    if vector == 0 { return -1; }
+    var inputs = [-1; 2];
+    for lane in 4 {
+        let row = definition(args[lane]);
+        if row.op != scalar { return -1; }
+        for ordinal in 2 {
+            let extract = definition(operand(row, ordinal));
+            if extract.op != VectorExtract || extract.a != lane { return -1; }
+            let input = operand(extract, 0);
+            if values[input].ty != Vector4 { return -1; }
+            if lane == 0 { inputs[ordinal] = input; }
+            else if inputs[ordinal] != input { return -1; }
+        }
+    }
+    return append_instruction(vector, Vector4, inputs[..], 0, 0, token);
+}
+
 fn parse_typed_vector_intrinsic(token: i64) -> i64 {
     accept("::");
     expect("<");
@@ -139,6 +162,10 @@ fn parse_vector_intrinsic(op: i64, token: i64, hint: i64) -> i64 {
             args[1] = typed_expression(1, ty, true);
             require_type(args[1], ty, token);
         }
+    }
+    if op == VectorPack && shape == Vector4 {
+        let packed = packed_lane_operation(args, token);
+        if packed >= 0 { return packed; }
     }
     if op == VectorExtract && integer_lane_direct(shape) {
         let projected = projected_vector_lane(args[0], lane);
