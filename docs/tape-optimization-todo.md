@@ -6,6 +6,24 @@ This checklist captures the optimization audit of revision `c70845d0`. Goose's b
 
 - [ ] **Preserve observable native floating-point effects in the self-host.** Compile `export fn fp_discard(x:F64,y:F64)->U32 { x / y; 1u32 }` to x86-64 with each compiler. Call it with `1.0` and `0.0` after clearing MXCSR exception flags and masking exceptions. Both versions returned `1` in the audit. Goose emitted `divsd` and set the divide-by-zero flag. Dew discarded the divide and left the flag clear. The probe used inert scratch-frame hooks to isolate the arithmetic. Add a regression test and give tape operations a target-aware effect classification that liveness, CSE, and speculation share. Audit scalar arithmetic, comparisons, SIMD arithmetic, and FP16 conversions against the host floating-point contract. [Dew purity classification](../self_host/scalar_tape.dew#L260) · [Goose discard rules](../compiler/folding.goose#L428) · [Native floating-point contract](dew-syntax.md#L55)
 
+## Front-end compatibility bugs found by the swarm
+
+These analyzer findings reproduce with the `c70845d0` compilers targeting Wasm.
+
+- [ ] **Align availability of `Option` and `Result`.** In a `.dew` file, use `let n: Option<U32> = Option::Some(42);` inside `pub fn main() -> U32` and return the payload with `match n { Some(value) => value; None => 0; }`. The Goose bootstrap injects the enum, and its Wasm program returns 42. The Dew compiler rejects the unresolved type. `Result<U32, U32>` and `Result::Ok(42)` exhibit the same difference. Resolve the prelude contract and cover it with a test for both compilers. [Bootstrap prelude](../compiler/parser.goose#L347)
+
+- [ ] **Align no-value function result syntax.** Compile `fn touch() -> Unit { }` followed by `pub fn main() -> U32 { touch(); 42 }`. The Goose bootstrap accepts the program, and its Wasm program returns 42. The Dew compiler rejects the declaration. Replacing `Unit` with `()` still succeeds in Goose and fails in Dew. Add paired coverage for the result spellings. [Dew type parsing](../self_host/type_syntax.dew)
+
+- [ ] **Align free-function dot-call resolution.** Declare `fn biased(x: U32, y: U32) -> U32 { x + y }` and return `value.biased(2u32)` from `main` with `value` set to `40u32`. The Dew compiler accepts the call, and its Wasm program returns 42. The Goose bootstrap reports `unknown instance method` at `biased`. Add a cross-compiler check that distinguishes free-function dot calls from inherent methods. [Dot-call fixture](../fixtures/dot-calls.dew)
+
+## Analyzer output-parity gaps found by the swarm
+
+These two inputs produced different artifact bytes in the Goose bootstrap and Dew compiler on Wasm and x86-64. They give small reproducers for the optimization work below.
+
+- [ ] **Preserve private-call argument facts for guarded division.** Use `fn safe_divide(value: U32, divisor: U32) -> U32 { if divisor != 0u32 { value / divisor } else { 0u32 } }` with one call, `safe_divide(84u32, 2u32)`. Goose specializes the helper to return 42. Dew emits the general function and retains a redundant zero check on the guarded path. Both programs return 42. This exercises items 05 and 30. [Goose module facts](../compiler/module_flow.goose) · [Goose guard proofs](../compiler/effect_proofs.goose)
+
+- [ ] **Reuse a dominating nonnull check for byte-sequence length.** Use `fn safe_length(value: String) -> U32 { if value == null { 0u32 } else { value.len } }` and call `safe_length("x")`. Goose removes the implicit null check before the length read. Dew emits a second null check and trap on the nonnull path. This exercises item 14. [Goose guard proofs](../compiler/effect_proofs.goose) · [Dew byte-sequence lowering](../self_host/byte_sequences.dew)
+
 ## Verifier support
 
 - [ ] **Verify dominating proofs for transformed checked operations.** The Goose verifier expects adjacent guard, length, address, and load rows for checked byte accesses, and adjacent guards for integer division. Its lowering verifier reconstructs expected rewrites per original row. Retain type, dominance, liveness, and effect checks while allowing a transformed operation to cite a dominating proof. Verify the proof on all executable paths, including first entries into loops. This supports code motion, partial redundancy elimination, and loop versioning. The first group of local rewrites can mostly use stable row IDs and aliases in the existing lowering view. [Checked memory and division](../compiler/verify.goose#L131) · [Lowering verification](../compiler/folding.goose#L547)
