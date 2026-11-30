@@ -23,7 +23,8 @@ NATIVE_TARGETS = ("x86_64", "aarch64")
 PACKAGE_CASE = "package-imports"
 REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
                  "generic-functions", "growable-arrays", "dot-calls", "guarded-patterns",
-                 "recursive-aggregates", "return-facts")
+                 "recursive-aggregates", "return-facts", "generic-matrix", "pattern-edges",
+                 "recursion-limits", "loop-carried-branches")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
