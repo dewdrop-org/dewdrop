@@ -3,6 +3,7 @@ var wasm_uses: WasmUse[>..<] = [];
 var wasm_stackified: bool[>..<] = [];
 var wasm_free_next: i64[>..<] = [];
 var wasm_pending_value = -1;
+var wasm_pending_right = -1;
 
 fn wasm_direct(value: i64) -> bool {
     if immediate_value(value) { return true; }
@@ -41,6 +42,23 @@ fn stack_first_operand(node: InstructionNode) -> bool {
            (op == Return || op == Call || op == Rebrand || op == Divide || op == Remainder ||
             (cse_operation(op) && op != Negate && !(values[operand(node, 0)].ty == ByteType &&
               (op == ShiftLeft || op == ShiftRight))));
+}
+
+fn stackable_integer_binary(node: InstructionNode) -> bool {
+    if (node.op < Add || node.op > Multiply) && node.op != BitAnd && node.op != BitOr && node.op != BitXor {
+        return false;
+    }
+    return integer_type(values[operand(node, 0)].ty);
+}
+
+fn direct_stack_gap(first: i64, last: i64) -> bool {
+    if last - first > 4 { return false; }
+    for row in (first + 1)..last {
+        let node = emitted_node(row);
+        if node.op != Removed && node.op != Constant &&
+           (node.op != Parameter || !wasm_direct(instruction_info[row].result)) { return false; }
+    }
+    return true;
 }
 
 fn add_wasm_local(ty: u8) -> i64 {
@@ -119,6 +137,15 @@ fn plan_wasm_locals(params: i64) -> i64 {
                 if stack_first_operand(consumer) && canonical_value(operand(consumer, 0)) == value {
                     wasm_stackified[value] = true;
                     pending = value;
+                    continue;
+                }
+            }
+            if pending >= 0 && use.count == 1 && use.last == wasm_uses[pending].last &&
+               stackable_integer_binary(node) && direct_stack_gap(values[pending].definition, index) &&
+               direct_stack_gap(index, use.last) {
+                let consumer = emitted_node(use.last);
+                if stackable_integer_binary(consumer) && canonical_value(operand(consumer, 1)) == value {
+                    wasm_stackified[value] = true;
                     continue;
                 }
             }

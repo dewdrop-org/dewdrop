@@ -110,6 +110,11 @@ fn wasm_call(id: i64) {
 fn wasm_value(input: i64) {
     let value = canonical_value(input);
     if value == wasm_pending_value { wasm_pending_value = -1; return; }
+    if value == wasm_pending_right {
+        invariant(wasm_pending_value < 0);
+        wasm_pending_right = -1;
+        return;
+    }
     if immediate_value(value) {
         w_scalar_constant(values[value].ty, flow_facts[value].bits);
         return;
@@ -297,8 +302,11 @@ recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block
                 w_const(255); w(0x71);
             }
             if wasm_stackified[result] {
-                invariant(wasm_pending_value < 0);
-                wasm_pending_value = result;
+                if wasm_pending_value < 0 { wasm_pending_value = result; }
+                else {
+                    invariant(wasm_pending_right < 0);
+                    wasm_pending_right = result;
+                }
             } else { local_set(wasm_value_locals[result]); }
         } else { w(0x1a); }
     }
@@ -328,7 +336,7 @@ fn emit_wasm_block(ordinal: i64, branch_depth: i64, pc: i64) {
     let item = blocks[wasm_blocks[ordinal]];
     let next_block = if ordinal + 1 < wasm_blocks.len { wasm_blocks[ordinal + 1] } else { -1 };
     for index in item.first..item.end { wasm_instruction(index, branch_depth, pc, next_block); }
-    invariant(wasm_pending_value < 0);
+    invariant(wasm_pending_value < 0 && wasm_pending_right < 0);
 }
 
 fn wasm_function(id: i64) {
@@ -354,6 +362,7 @@ fn wasm_function(id: i64) {
     plan_wasm_vector_locals(params);
     wasm_body.resize(0);
     wasm_pending_value = -1;
+    wasm_pending_right = -1;
     wasm_locals();
     if dispatch {
         // A structured dispatcher maps arbitrary checked edges to Wasm blocks.

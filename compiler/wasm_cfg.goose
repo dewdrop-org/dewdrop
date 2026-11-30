@@ -176,7 +176,7 @@ recursive fn wasm_diamond(branch: InstructionNode, join: i64, next_block: i64, b
             for index in blocks[arm].first..(blocks[arm].end - 1) {
                 wasm_instruction(index, branch_depth, pc, next_block);
             }
-            invariant(wasm_pending_value < 0);
+            invariant(wasm_pending_value < 0 && wasm_pending_right < 0);
         }
     }
     for slot in left.c {
