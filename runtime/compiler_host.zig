@@ -348,6 +348,24 @@ export fn dh_source_word_end(start: u32, limit: u32) callconv(abi) u32 {
     return sourceWordEnd(start, limit, true);
 }
 
+export fn dh_source_layout_end(start: u32, limit: u32) callconv(abi) u32 {
+    var offset = start;
+    while (offset < limit) {
+        const view = sourceWindow(offset);
+        const bytes = view[0..@min(view.len, limit - offset)];
+        var index: usize = 0;
+        while (index < bytes.len) : (index += 1) {
+            const byte = bytes[index];
+            if (byte != '\n' and byte != '\r' and byte != ' ' and byte != '\t') break;
+        }
+        offset += @intCast(index);
+        if (index == bytes.len) continue;
+        if (bytes[index] != '/' or offset + 1 >= limit or sourceWindow(offset + 1)[0] != '/') return offset;
+        offset = sourceUntil(offset + 2, limit, "\n\r");
+    }
+    return offset;
+}
+
 export fn dh_source_name_hash(start: u32, limit: u32) callconv(abi) u32 {
     var hash: u32 = 2166136261;
     var offset = start;

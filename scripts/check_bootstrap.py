@@ -73,6 +73,16 @@ class Stage(Host):
             start += 1
         return start
 
+    def host_source_layout_end(self, _caller, start, limit):
+        while start < limit:
+            if self.source[start] in b"\r\n \t":
+                start += 1
+            elif start + 1 < limit and self.source[start:start + 2] == b"//":
+                start = self.host_source_line_end(_caller, start + 2, limit)
+            else:
+                break
+        return start
+
     def host_source_name_hash(self, _caller, start, limit):
         value = 2166136261
         for byte in self.source[start:limit]:
@@ -157,6 +167,12 @@ def check_lexer(stage, oracle, directory):
             assert stage.token == expected, (source, stage.token, expected)
         assert stage.token[2] == 4 and offset == len(stage.source)
 
+    # A slash just beyond the bounded view must not turn the last visible slash
+    # into a comment opener.
+    stage.source = b"//"
+    stage.call("lex_probe", 0, 1)
+    assert stage.token == (0, 1, 3, 0), stage.token
+
     for source, expected in (
         (b'{a { b"\\\"}" } // }\n }tail', (1, 21, 1, 0)),
         (b'{ { }', (1, 5, 2, 0)),
@@ -169,7 +185,7 @@ def check_lexer(stage, oracle, directory):
     for offset, expected in ((0, (1, 1)), (3, (2, 1)), (5, (3, 1)), (10, (4, 4))):
         stage.call("location_probe", offset)
         assert stage.token == (*expected, 0, 0)
-    return len(corpus)
+    return len(corpus) + 1
 
 
 def check_scalar(stage, compiler, directory):
