@@ -505,6 +505,8 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
         invariant(x86::mov_imm(native_text, abi_arguments[3], 0));
         invariant(x86::mov_imm(native_text, abi_arguments[4], 1));
         native_call(rt_field_address);
+    } else if node.op == FailGuard {
+        native_trap(node.a);
     } else if node.op == Unreachable {
         machine(InvalidInstruction, 0, 0);
     } else if node.op == Return {

@@ -25,7 +25,7 @@ fn lowering_callee(node: InstructionNode) -> i64 {
         SlotStore => rt_set,
         RootCheck => rt_check,
         RecordAddress => if native_target { rt_field_address } else { -1 },
-        CheckNonZero, CheckDivisionOverflow, CheckNull, CheckBounds, CheckTrue => rt_numeric_trap,
+        CheckNonZero, CheckDivisionOverflow, CheckNull, CheckBounds, CheckTrue, FailGuard => rt_numeric_trap,
         _ => -1
     };
 }

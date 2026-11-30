@@ -491,6 +491,18 @@ fn scratch_call(node: InstructionNode, index: i64) -> bool {
 
 fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> InstructionNode {
     let node = tape[index];
+    let failure = block_guard_failure(block_id);
+    if failure >= 0 && index >= failure {
+        if index == failure {
+            let reason = failing_guard_reason(node);
+            invariant(reason >= 0);
+            return InstructionNode { op: FailGuard, count: 0, a: reason as u32, b: 0, c: 0 };
+        }
+        if index + 1 == blocks[block_id].end {
+            return InstructionNode { op: Unreachable, count: 0, a: 0, b: 0, c: 0 };
+        }
+        return removed_node();
+    }
     if node.op == Parameter {
         let bits, known = known_folded_bits(instruction_info[index].result);
         if known { return constant_node(bits); }

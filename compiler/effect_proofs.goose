@@ -29,6 +29,32 @@ fn literal_length(offset: i64) -> i64 {
     return length;
 }
 
+fn guard_constant(value: i64) -> u64, bool {
+    let node = definition(value);
+    if node.op == Constant { return constant_bits(node), true; }
+    if node.op == Load32 && node.a == 0 && node.b == roots.len + 1 {
+        let offset = literal_offset(operand(node, 0));
+        if offset >= 0 { return literal_length(offset) as u64, true; }
+    }
+    return 0, false;
+}
+
+fn failing_guard_reason(node: InstructionNode) -> i64 {
+    let op = node.op;
+    if op != CheckNonZero && op != CheckNull && op != CheckTrue &&
+       op != CheckBounds && op != CheckDivisionOverflow { return -1; }
+    let left, known = guard_constant(operand(node, 0));
+    if !known { return -1; }
+    if op == CheckNonZero || op == CheckNull || op == CheckTrue {
+        return if left != 0 { -1 } else if op == CheckNonZero { 0 } else if op == CheckNull { 2 } else { 4 };
+    }
+    let right, right_known = guard_constant(operand(node, 1));
+    if !right_known { return -1; }
+    if op == CheckBounds { return if left >= right { 3 } else { -1 }; }
+    let ty = values[operand(node, 0)].ty;
+    return if left == signed_minimum(ty) && right == integer_mask(ty) { 1 } else { -1 };
+}
+
 // Loads of the header of the same immutable sequence yield the same length.
 fn bounds_extent(value: i64) -> i64 {
     let producer = definition(value);

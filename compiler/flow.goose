@@ -16,6 +16,11 @@ var flow_queue: i32[>..<] = [];
 var flow_block: i32[>..<] = [];
 var executable_edges: u8[>..<] = [];
 var executable_blocks: bool[>..<] = [];
+var first_failing_guard: i32[>..<] = [];
+
+fn block_guard_failure(id: i64) -> i64 {
+    return if first_failing_guard.len == 0 { -1 } else { first_failing_guard[id] };
+}
 
 fn join_flow(left: FlowFact, right: FlowFact) -> FlowFact {
     if left == right || right.kind == FlowBottom { return left; }
@@ -46,10 +51,12 @@ fn activate_block(id: i64) {
     let item = blocks[id];
     if !executable_blocks[id] {
         executable_blocks[id] = true;
-        for index in item.first..(item.end - 1) {
+        let failure = block_guard_failure(id);
+        let limit = if failure < 0 { item.end - 1 } else { failure };
+        for index in item.first..limit {
             if instruction_info[index].result >= 0 { flow_queue.push(index as i32); }
         }
-        flow_queue.push((item.end - 1) as i32);
+        if failure < 0 { flow_queue.push((item.end - 1) as i32); }
     }
     // Every newly executable predecessor can change the join.
     for slot in item.phi_count { flow_queue.push((-1 - phi_values[item.phi_first + slot]) as i32); }
@@ -121,11 +128,18 @@ fn propagate_flow(id: i64, use_module_facts: bool) {
     executable_edges.resize(blocks.len, 0);
     executable_blocks.resize(0);
     executable_blocks.resize(blocks.len, false);
+    first_failing_guard.resize(0);
     for item, id in blocks {
         if item.first < 0 { continue; }
         for index in item.first..item.end {
             let node = tape[index];
             flow_block[index] = id as i32;
+            if block_guard_failure(id) >= 0 { continue; }
+            if failing_guard_reason(node) >= 0 {
+                if first_failing_guard.len == 0 { first_failing_guard.resize(blocks.len, -1); }
+                first_failing_guard[id] = index as i32;
+                continue;
+            }
             if instruction_info[index].result >= 0 || node.op == Branch {
                 for input in node.count { add_flow_use(operand(node, input), index); }
             }
@@ -177,7 +191,7 @@ fn propagate_flow(id: i64, use_module_facts: bool) {
         }
     }
     for item, block_id in blocks {
-        if !executable_blocks[block_id] { continue; }
+        if !executable_blocks[block_id] || block_guard_failure(block_id) >= 0 { continue; }
         let tail = tape[item.end - 1];
         if tail.op == Branch {
             let fact = flow_facts[operand(tail, 0)];

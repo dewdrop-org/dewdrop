@@ -211,6 +211,7 @@ fn lower_risc(index: i64, routine: Signature, next_block: i64) {
     if vector_instruction(op) { risc_vector(node, result); return; }
     if op == ReduceBytes { risc_reduce_bytes(node, result); return; }
     if op == Call { risc_call_node(node, result); return; }
+    if op == FailGuard { risc_trap(node.a); return; }
     if op == Unreachable { risc_break(); return; }
     if op == Return { risc_return(operand(node, 0)); return; }
     if op == Jump {

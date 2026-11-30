@@ -100,6 +100,8 @@ fn collect_module_flow(id: i64) {
     summary_queue.resize(0);
     for node_block, index in flow_block {
         if !executable_blocks[node_block] { continue; }
+        let failure = block_guard_failure(node_block);
+        if failure >= 0 && index >= failure { continue; }
         let node = tape[index];
         if node.op == Call && functions[node.a].kind == Private {
             for ordinal in functions[node.a].parameter_count {

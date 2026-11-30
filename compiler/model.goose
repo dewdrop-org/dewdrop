@@ -128,6 +128,7 @@ let ReduceBytes = 63;
 let VectorReinterpret = 64;
 let VectorReplace = 65;
 let VectorDivide = 66;
+let FailGuard = 67; // Lowering only. The reason is in a.
 
 fn vector_instruction(op: i64) -> bool {
     return (op >= VectorPack && op <= VectorXor) || (op >= VectorReinterpret && op <= VectorDivide);

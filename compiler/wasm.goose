@@ -144,6 +144,7 @@ recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block
     else if vector_instruction(node.op) { wasm_vector(node, values[result].ty); }
     else if node.op == ReduceBytes { wasm_reduce_bytes(node); }
     else if node.op == Unreachable { w(0x00); }
+    else if node.op == FailGuard { w_const(node.a); wasm_call(rt_numeric_trap); w(0x1a); }
     else if node.op == ShiftRightImmediate || node.op == KeepLowBits {
         let value = operand(node, 0);
         let ty = values[value].ty;
