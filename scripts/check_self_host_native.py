@@ -31,7 +31,8 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "unreachable-aggregate", "enum-constructors", "byte-abi", "compacted-byte-shift", "aggregate-parameters",
          "conditional-flow", "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
          "word-intrinsics", "string-calls", "byte-guards", "large-literals", "indexed-quoted", "indexed-listed",
-         "mutable-loops", "numeric-checks", "float-literals", "float-folding", "float-scalars", "unit-results")
+         "mutable-loops", "numeric-checks", "private-argument-facts", "float-literals", "float-folding", "float-scalars",
+         "unit-results")
 REJECTED = {
     "malformed-host-utf8": ('extern fn bad(x:U32)->U32 = "bad-\\xff"."field";\n'
                             'pub fn main()->U32 { bad(1) }\n', '"bad-\\xff"'),
@@ -531,6 +532,12 @@ pub fn swaps(n:U32,a:U32,b:U32)->U32 {
     while i<n { let saved=left; left=right; right=saved; i=i+1; }
     left
 }
+''')
+    (directory / "private-argument-facts.dew").write_text('''\
+fn safe_divide(value:U32, divisor:U32)->U32 {
+    if divisor != 0u32 { value / divisor } else { 0u32 }
+}
+pub fn main()->U32 { safe_divide(84u32, 2u32) }
 ''')
     (directory / "numeric-checks.dew").write_text('''pub fn uquot(a:U64,b:U64)->U64 { a / b }
 pub fn squot(a:I64,b:I64)->I64 { a / b }

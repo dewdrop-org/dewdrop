@@ -48,14 +48,12 @@ fn read_parameter(symbol: Token, limit: U32, table: Words) -> U64 {
     u32_pair(u32_high(parsed), if ty > 6 { 7u32 } else { ty })
 }
 
-fn bind_parameter(first: U32, limit: U32, ordinal: U32, tape: Words, ty: U32) -> U32 {
+fn bind_parameter(first: U32, limit: U32, value: U32, tape: Words) -> U32 {
     let symbol = scan_range(first, limit);
     if local_binding(tape, u32_low(symbol), u32_high(symbol)) != 0 { return 4294967295u32; }
     let parameter = read_parameter(symbol, limit, tape);
     if parameter == 0 { return 4294967295u32; }
-    let op = if ty == 6 { 15u32 } else { 1u32 };
-    if vector_type(ty) { tape[6] = tape[6] | 64u32; }
-    bind_scalar(tape, u32_low(symbol), u32_high(symbol), value_node(tape, op, ordinal, 0, ty));
+    bind_scalar(tape, u32_low(symbol), u32_high(symbol), value);
     let separator = scan_range(u32_low(parameter), limit);
     u32_high(separator)
 }
@@ -572,14 +570,22 @@ fn parse_binding(first: U32, limit: U32, nesting: U32, module: Words, row: U32, 
     u32_pair(node, if semicolon { u32_high(tail) } else { u32_low(tail) })
 }
 
-fn parse_body(row: U32, module: Words, nesting: U32, tape: Words) -> U64 {
+fn parse_body(row: U32, module: Words, nesting: U32, tape: Words, facts: U32) -> U64 {
     let arity = module[row + 2];
     let parameter_stop = module[row + 13];
     var cursor = module[row + 12];
     var parameter = 0u32;
+    let exact = if facts == 0 { 0u32 } else { module[facts + 2] };
     while parameter < arity {
         let start = cursor;
-        cursor = bind_parameter(start, parameter_stop, parameter, tape, parameter_type(module, row, parameter));
+        let ty = parameter_type(module, row, parameter);
+        let op = if ty == 6 { 15u32 } else { 1u32 };
+        if vector_type(ty) { tape[6] = tape[6] | 64u32; }
+        let value = if (exact & (1u32 << parameter)) != 0 {
+            let slot = facts + 3 + 2 * parameter;
+            constant_node(tape, ty, u32_pair(module[slot], module[slot + 1]))
+        } else { value_node(tape, op, parameter, 0, ty) };
+        cursor = bind_parameter(start, parameter_stop, value, tape);
         if cursor == 4294967295u32 { return expression_error(start); }
         parameter = parameter + 1;
     }
@@ -848,17 +854,25 @@ fn clear_parser_metadata(tape: Words) -> U32 {
     0
 }
 
-fn evaluate_function(row: U32, module: Words) -> U32 {
-    if module[row + 6] >= 2 || module[row + 3] >= 2 { return 0; }
+fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 {
+    if facts == 0 && (module[row + 6] >= 2 || module[row + 3] >= 2) { return 0; }
     let depth_slot = module_info(module) + 6;
     let active = module[depth_slot];
     if module[row + 6] == 1 || active >= 32 { return module[row] + 1; }
+    if facts != 0 {
+        // Calls have already been laid out. Keep the established ABI while
+        // rebuilding the body and its effect summary with exact parameters.
+        module[row + 11] = 0;
+        module[row + 14] = 0;
+        module[row + 17] = 0;
+        module[row + 22] = module[row + 22] & 29360128u32;
+    }
     module[row + 6] = 1;
     module[depth_slot] = active + 1;
     let nodes: Array<U32> = [];
     let tape = &nodes;
     value_node(tape, 2, 0, 0, 0); // scope anchor
-    let result = parse_body(row, module, 0, tape);
+    let result = parse_body(row, module, 0, tape, facts);
     module[depth_slot] = active;
     if u32_high(result) == 4294967295u32 { return u32_low(result) + 1; }
     record_parameter_regions(tape, module, row, u32_low(result));
@@ -886,19 +900,26 @@ fn evaluate_function(row: U32, module: Words) -> U32 {
     if early_canonicalization { canonicalize_nodes(tape, module, target); }
     let demanded = if rooted_liveness { prune_dead_values(tape, initial, target, module) } else { 0u32 };
     let early_return = record_body_effects(tape, module, row, target, initial);
-    let effects = module[row + 8] != 0 || module[row + 14] != 0 || module[row + 22] != 0;
+    let effects = module[row + 8] != 0 || module[row + 14] != 0 || (module[row + 22] & 127) != 0;
     if !early_canonicalization && (early_return || tape[initial] != 0 || effects) { canonicalize_nodes(tape, module, target); }
     let result_node = unalias(tape, initial);
     if total { record_total_leaf(tape, module, row, result_node); }
     record_frame_summary(module, row);
-    if trim { record_scalar_parameters(module, row, demanded); }
-    let facts = collect_return_facts(tape, module, row, result_node, early_return);
-    if facts != 2 || effects || early_return || recursive_function(module, row) {
+    if trim && facts == 0 { record_scalar_parameters(module, row, demanded); }
+    let returns = collect_return_facts(tape, module, row, result_node, early_return);
+    if facts != 0 || returns != 2 || effects || early_return || recursive_function(module, row) {
         module[row + 11] = save_final_body(module, tape, result_node);
         module[row + 14] = module[row + 14] | 1u32;
     }
-    module[row + 6] = facts;
+    if facts == 0 && returns == 3 && trim && argument_fact_candidate(tape) {
+        module[row + 22] = module[row + 22] | 134217728u32;
+    }
+    module[row + 6] = returns;
     0
+}
+
+fn evaluate_function(row: U32, module: Words) -> U32 {
+    evaluate_function_with_arguments(row, module, 0)
 }
 
 fn install_prelude(module: Words, imports: Words, error_at: Ref<U32>) -> U32 {
@@ -943,11 +964,12 @@ fn index_symbols(module: Words, imports: Words) -> U32 {
     // Head, tail, and count of the concrete generic routine list.
     module.push(0); module.push(0); module.push(0);
     // Project IDs parallel the symbol slots when selective imports are present.
-    let projects = if imports.length != 0 { module.length + 4 } else { 0u32 };
+    let projects = if imports.length != 0 { module.length + 5 } else { 0u32 };
     module.push(projects);
     module.push(0); // deferred recursive return equations
     module.push(0); // bodies waiting on late return facts
     module.push(0); // demanded aggregate parameter regions
+    module.push(0); // private parameter facts
     if projects != 0 {
         cursor = 0;
         while cursor < capacity {
@@ -1149,6 +1171,8 @@ fn compile_module(root_end: U32, target: U32) -> U32 {
         refresh_late_body(module, module[pending], module[pending + 1], target);
         pending = module[pending + 2];
     }
+    let arguments = replay_private_argument_facts(module);
+    if arguments != 0 { return arguments; }
     let reachable: Array<U32> = [];
     let routines = &reachable;
     let planned = plan_reachability(module, routines);
