@@ -70,3 +70,45 @@ export fn ds_json_compact(input: u64, output: u64) callconv(mem.abi) u32 {
     }
     return 0;
 }
+
+export fn ds_json_string(input: u64, first: u32, end: u32, output: u64) callconv(mem.abi) bool {
+    const buffer = mem.Buffer.snapshot(input) orelse return false;
+    defer buffer.deinit();
+    if (first >= end or end > buffer.bytes.len or buffer.bytes[first] != '"') return false;
+    const bytes = buffer.bytes[first..end];
+    if (bytes[bytes.len - 1] != '"' or scan(bytes, null) != 0) return false;
+
+    // The validated top-level string needs no nesting allocations.
+    var allocator = std.heap.FixedBufferAllocator.init(&.{});
+    var scanner = std.json.Scanner.initCompleteInput(allocator.allocator(), bytes);
+    defer scanner.deinit();
+    while (true) {
+        switch (scanner.next() catch unreachable) {
+            .string => |value| {
+                mem.append(output, value);
+                return true;
+            },
+            .partial_string => |value| mem.append(output, value),
+            .partial_string_escaped_1 => |value| mem.append(output, &value),
+            .partial_string_escaped_2 => |value| mem.append(output, &value),
+            .partial_string_escaped_3 => |value| mem.append(output, &value),
+            .partial_string_escaped_4 => |value| mem.append(output, &value),
+            else => unreachable,
+        }
+    }
+}
+
+export fn ds_json_quote(input: u64, output: u64) callconv(mem.abi) bool {
+    const buffer = mem.Buffer.snapshot(input) orelse return false;
+    defer buffer.deinit();
+    if (!std.unicode.utf8ValidateSlice(buffer.bytes)) return false;
+    const digits = "0123456789abcdef";
+    _ = mem.push(output, '"');
+    for (buffer.bytes) |byte| switch (byte) {
+        '"', '\\' => mem.append(output, &.{ '\\', byte }),
+        0...31 => mem.append(output, &.{ '\\', 'u', '0', '0', digits[byte >> 4], digits[byte & 15] }),
+        else => _ = mem.push(output, byte),
+    };
+    _ = mem.push(output, '"');
+    return true;
+}
