@@ -5,9 +5,31 @@ const dew_abi: @import("std").lang.CallingConvention =
 const platform = if (wasm) @import("wasm/platform.zig") else @import("platform.zig");
 
 const page = 65536;
+const linux = platform_target.os.tag == .linux;
 const items = 256;
 const arrays = 64;
 const arena_handle = 1 << 31;
+
+// The active context owns one spare Linux mapping. Discarding its pages
+// releases the old data and keeps the virtual range ready for the next array.
+var spare_scratch: ?[*]u8 = null;
+
+fn recycleScratch(buffer: [*]u8, extent: usize) bool {
+    if (extent != page or spare_scratch != null or !platform.discardScratch(buffer, extent)) return false;
+    spare_scratch = buffer;
+    return true;
+}
+
+fn takeScratch(extent: usize) ?[*]u8 {
+    if (linux and extent == page) {
+        if (spare_scratch) |buffer| {
+            spare_scratch = null;
+            return buffer;
+        }
+    }
+    return platform.allocateScratch(extent);
+}
+
 const Slot = struct {
     length: u32 = 0,
     serial: u32 = 0,
@@ -32,7 +54,7 @@ const Slot = struct {
             const buffer: [*]u8 = @ptrCast(slot.storage.?);
             if (wasm) {
                 platform.freeScratch(buffer, slot.extent);
-            } else if (!platform.release(buffer, slot.extent)) {
+            } else if (!(linux and recycleScratch(buffer, slot.extent)) and !platform.release(buffer, slot.extent)) {
                 trap("array reclamation failed");
             }
             slot.storage = null;
@@ -53,7 +75,7 @@ const Slot = struct {
             if (extent > ~@as(usize, 0) / 2) trap("array storage exhausted");
             extent *= 2;
         }
-        if (platform_target.os.tag == .linux) {
+        if (linux) {
             if (slot.extent != 0) {
                 // Array references identify the slot and element, so the mapping may move.
                 const old: [*]u8 = @ptrCast(slot.storage.?);
@@ -64,8 +86,8 @@ const Slot = struct {
                 }
             }
         }
-        const buffer = if (wasm or platform_target.os.tag == .linux)
-            platform.allocateScratch(extent) orelse trap("array storage exhausted")
+        const buffer = if (wasm or linux)
+            takeScratch(extent) orelse trap("array storage exhausted")
         else buffer: {
             const reservation = platform.reserve(extent, false) orelse trap("array storage exhausted");
             if (!platform.commit(reservation, extent, false)) trap("array commit failed");

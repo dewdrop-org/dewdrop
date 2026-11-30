@@ -29,6 +29,11 @@ pub fn allocateScratch(size: usize) ?[*]u8 {
     return if (linux.errno(result) == .SUCCESS) @ptrFromInt(result) else null;
 }
 
+pub fn discardScratch(address: [*]u8, size: usize) bool {
+    const linux = @import("std").os.linux;
+    return linux.errno(linux.madvise(address, size, linux.MADV.DONTNEED)) == .SUCCESS;
+}
+
 pub fn resizeScratch(address: [*]u8, old_size: usize, new_size: usize) ?[*]u8 {
     const linux = @import("std").os.linux;
     const result = linux.mremap(address, old_size, new_size, .{ .MAYMOVE = true }, null);
