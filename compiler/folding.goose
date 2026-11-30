@@ -671,7 +671,7 @@ fn verify_rewrites(id: i64, trim: bool) {
             let node = optimized_tape[index];
             let original = tape[index];
             let proof = guard_proofs[index];
-            if proof >= 0 { verify_guard_proof(index, block_id, proof); }
+            if proof != NoGuardProof { verify_guard_proof(index, block_id, proof); }
             else if node != original {
                 let expected = candidate_rewrite(index, block_id, erase_frame);
                 if trim && expected.op == Call { verify_call_arguments(expected, node); }

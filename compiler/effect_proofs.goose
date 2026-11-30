@@ -4,9 +4,47 @@ struct CheckSite { block_id: i64, index: i64, next: i64 }
 
 var check_sites: CheckSite[>..<] = [];
 var first_check = dictionary<Predicate, i64> {};
-// Each entry names an earlier row in the same checked tape. Lowered aliases
-// can establish equivalence without changing the IDs of the checked operands.
+// Each entry names a retained guard in the same checked tape, or requests an
+// all-path proof against the final lowering view.
+let NoGuardProof = -1;
+let IncomingGuardProof = -2;
 var guard_proofs: i32[>..<] = [];
+
+fn guard_covered_on_entry(index: i64, key: Predicate) -> bool {
+    let target = flow_block[index];
+    let left_origin = values[key.left].block_id;
+    let right_origin = if key.kind == CheckBounds || key.kind == CheckDivisionOverflow {
+        values[key.right].block_id
+    } else { -1 };
+    if target == 0 || target == left_origin || target == right_origin { return false; }
+    var seen = [false; MaxFunctionBlocks];
+    var pending: i64[..MaxFunctionBlocks] = [target];
+    seen[target] = true;
+    var cursor = 0;
+    while cursor < pending.len {
+        let block_id = pending[cursor];
+        cursor++;
+        var edge = lowered_incoming[block_id];
+        while edge >= 0 {
+            let predecessor = lowered_predecessors[edge];
+            edge = predecessor.next;
+            let source = predecessor.block_id;
+            if seen[source] { continue; }
+            seen[source] = true;
+            let item = blocks[source];
+            var covered = false;
+            // Only earlier retained rows can be witnesses. In particular,
+            // the proof cannot rely on itself through a loop backedge.
+            for row in item.first..min(item.end, index) {
+                if canonical_guard(emitted_node(row)) == key { covered = true; break; }
+            }
+            if covered { continue; }
+            if source == 0 || source == left_origin || source == right_origin { return false; }
+            pending.push(source);
+        }
+    }
+    return true;
+}
 
 fn hash(key: Predicate) -> u64 {
     return hash_combine(hash(key.kind), hash_combine(hash(key.left), hash_combine(hash(key.right), hash(key.offset))));
@@ -111,7 +149,7 @@ fn canonical_guard(node: InstructionNode) -> Predicate {
 
 fn plan_guard_proofs() {
     guard_proofs.resize(0);
-    guard_proofs.resize(tape.len, -1);
+    guard_proofs.resize(tape.len, NoGuardProof);
     var available = dictionary<Predicate, i64> {};
     for node, index in optimized_tape {
         let key = canonical_guard(node);
@@ -120,17 +158,24 @@ fn plan_guard_proofs() {
         if earlier && dominates(flow_block[earlier], flow_block[index]) {
             guard_proofs[index] = earlier as i32;
             optimized_tape[index] = removed_node();
+        } else if earlier && guard_covered_on_entry(index, key) {
+            guard_proofs[index] = IncomingGuardProof;
+            optimized_tape[index] = removed_node();
         } else { available.insert(key, index); }
     }
 }
 
 fn verify_guard_proof(index: i64, block_id: i64, proof: i64) {
-    invariant(proof >= 0 && proof < index && emitted_node(index).op == Removed);
-    let origin = flow_block[proof];
-    invariant(block_numbers[origin] >= 0 && dominates(origin, block_id));
+    invariant(proof < index && emitted_node(index).op == Removed);
     let wanted = canonical_guard(tape[index]);
-    let witness = canonical_guard(emitted_node(proof));
-    invariant(wanted.kind != Removed && witness == wanted);
+    invariant(wanted.kind != Removed);
+    if proof == IncomingGuardProof { invariant(guard_covered_on_entry(index, wanted)); }
+    else {
+        invariant(proof >= 0);
+        let origin = flow_block[proof];
+        invariant(block_numbers[origin] >= 0 && dominates(origin, block_id));
+        invariant(canonical_guard(emitted_node(proof)) == wanted);
+    }
     // Dominance includes the loop's entry edges. The witness must check
     // this canonical value instance before the original guard could execute.
     let original = tape[index];
