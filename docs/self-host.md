@@ -146,11 +146,14 @@ The receiver is evaluated before the remaining arguments. Dot calls support
 generic inference and explicit type arguments, such as
 `value.method::<U32>(arg)`, and use the same ownership rules as other calls.
 
-Exhaustive `match` supports scalar cases, comma-separated scalar alternatives,
-unit variants, and nested tuple, struct, and enum patterns. Named patterns
-can omit fields with `...`. A variant that tests part of its payload still
-needs a covering arm. Recursive aggregate layouts still need lowering in
-the Dew-written compiler.
+Exhaustive `match` supports scalar cases and nested tuple, struct, and enum
+patterns. Comma-separated alternatives bind the same names and types. An
+arm guard runs once after the first matching alternative, and an unguarded
+pattern must cover any case a guard can reject. Standalone `value is Pattern`
+produces a Boolean. In `if value is Pattern(binding) && test(binding)`, the
+binding is available to the guard and the then block. Named patterns can
+omit fields with `...`. Recursive aggregate layouts still need lowering
+in the Dew-written compiler.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against

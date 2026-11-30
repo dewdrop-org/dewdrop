@@ -22,7 +22,7 @@ SELF_SOURCE = "complete-compiler"
 NATIVE_TARGETS = ("x86_64", "aarch64")
 PACKAGE_CASE = "package-imports"
 REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
-                 "generic-functions", "growable-arrays", "dot-calls")
+                 "generic-functions", "growable-arrays", "dot-calls", "guarded-patterns")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -85,6 +85,16 @@ REJECTED = {
     "break-outside-loop": ("pub fn main()->U32 { break; }\n", "break"),
     "nonexhaustive-match": ("pub fn main(x:U32)->U32 { match x { 42 => 1 } }\n", None),
     "duplicate-match-pattern": ("pub fn main(x:U32)->U32 { match x { 1, 1 => 2; _ => 3 } }\n", None),
+    "guarded-match-coverage": ("pub fn bad(flag:Bool)->U32 { match flag { true if true => 1; false => 0 } }\n", None),
+    "non-bool-guard": ("pub fn bad(x:U32)->U32 { match x { _ if 1u32 => 1; _ => 0 } }\n", None),
+    "guard-outer-assignment": ("pub fn bad(flag:Bool)->U32 { var x=0u32; match flag { "
+                               "_ if if flag { x=1; true } else { false } => 1; _ => 0 } }\n", None),
+    "alternative-binding-name": ("enum E { Left(U32); Right(U32) }\n"
+                                 "fn bad(e:E)->U32 { match e { Left(x), Right(y) => 0 } }\n", "Right(y)"),
+    "alternative-binding-type": ("enum E { Left(U32); Right(U64) }\n"
+                                 "fn bad(e:E)->U32 { match e { Left(x), Right(x) => 0 } }\n", "Right(x)"),
+    "if-pattern-binding-scope": ("pub fn bad(input:U32)->U32 { if input is x { x } else { x } }\n", None),
+    "is-binding-scope": ("pub fn bad(input:U32)->U32 { let yes = input is x; x }\n", "x }"),
     "mixed-float-widths": ("pub fn bad(a:F32,b:F64)->F64 { a + b }\n", None),
     "float-remainder": ("pub fn bad(a:F32,b:F32)->F32 { a % b }\n", None),
     "float-exponent": ("pub fn bad()->F64 { 1.5e+ }\n", None),
