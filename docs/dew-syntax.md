@@ -245,8 +245,8 @@ provider must contain the required artifact and symbols. The lockfile
 describes local checkouts and the linker reads the name, version, and path
 fields.
 
-Use ordinary Dew selective imports to share source declarations that wrap
-these bindings.
+Supply reusable declaration files alongside the other source files in the same
+build. Every file in the joined module can call their declared names directly.
 
 The single-declaration form `extern fn name(...) -> Type = module.field;`
 also accepts identifier or quoted binding names. Without an explicit binding,
@@ -894,12 +894,11 @@ generated multi-memory adapter, and a command adapter. WABT and Binaryen are
 used for composition and dead module-element removal.
 
 The command uses WASI Preview 1 by default. Pass `--facet` to select
-Facet 0.1. The Dew-written compiler exposes the raw host declarations through
-`std:wasi` and `std:facet`. For example:
+Facet 0.1. Include `stdlib/wasi.dew` or `stdlib/facet.dew` in the source files
+for the program. For example, an application built with `stdlib/wasi.dew`
+can call its declarations directly:
 
 ```dew
-import { proc_exit, sched_yield } from "std:wasi";
-
 pub fn main() -> U32 {
     sched_yield();
     proc_exit(42);
@@ -907,10 +906,17 @@ pub fn main() -> U32 {
 }
 ```
 
-A Facet application can select `abi_version` or `proc_exit` from `std:facet`
-and link with `--facet`. The files declare functions within Dew's current
-foreign ABI of up to six scalar parameters and at most one scalar result.
-Use `std:fs`, `std:time`, and `std:net` for the portable library interfaces.
+From the repository root, join a declaration file and the application source
+before compiling:
+
+```sh
+cat stdlib/wasi.dew app.dew > build/app-with-wasi.dew
+build/dewdrop-dew build/app-with-wasi.dew > build/app.wasm
+python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
+```
+
+The declaration files cover the current foreign ABI of up to six scalar
+parameters and at most one scalar result.
 
 Both forms export `_start` and `memory`, and the host-I/O memory must be
 memory zero. The command adapter invokes `run(U32) -> U32` when present,

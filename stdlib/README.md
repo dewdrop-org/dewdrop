@@ -49,11 +49,29 @@ Inspection of the emitted Wasm proves the attribution to the analyzers: the
 Goose compiler specializes `safe_divide` to its known call result, while the Dew
 compiler retains the general branch, division, and redundant division trap.
 
+## Host declaration files
+
+Join `wasi.dew` or `facet.dew` with the application's sources to use the
+WASI Preview 1 or Facet 0.1 ABI. For example, from the repository root:
+
+```sh
+cat stdlib/wasi.dew app.dew > build/app-with-wasi.dew
+build/dewdrop-dew build/app-with-wasi.dew > build/app.wasm
+python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
+```
+
+Call functions such as `fd_close` or `proc_exit` by name from the app.
+For Facet, use `stdlib/facet.dew` and pass `--facet` to the linker. WASI
+pointer arguments are byte offsets in memory zero. Facet linear-memory calls
+take an explicit memory index. The files cover up to six scalar parameters
+and zero or one scalar result. Facet operations such as `stdio_stdout` and
+WASI operations such as `path_open` require a wider foreign ABI.
+
 ## Embedded modules
 
-The Dew-written compiler resolves selective imports from its embedded library.
-It uses the same project scoping as file imports on native and Wasm compiler
-hosts.
+The legacy self-host loader resolves selective imports from its embedded
+library. It uses the same project scoping as file imports on native and Wasm
+compiler hosts.
 
 ```dew
 import { map_new, map_put, map_get } from "std:hash";
@@ -64,20 +82,6 @@ pub fn main() -> I32 {
     if map_get(&map, 7u64, 0u64) == 42u64 { 42 } else { 1 }
 }
 ```
-
-`std:wasi` and `std:facet` are declaration-only modules for WASI Preview 1
-and Facet 0.1. Select the host function names directly:
-
-```dew
-import { fd_close, proc_exit } from "std:wasi";
-```
-
-Use the default Wasm command linker for WASI and pass `--facet` for Facet.
-The declarations preserve the host ABI. WASI pointer arguments are byte
-offsets in memory zero. Facet linear-memory calls take an explicit memory
-index. These modules cover functions with up to six scalar parameters and
-zero or one scalar result. Facet operations such as `stdio_stdout` and WASI
-operations such as `path_open` require a wider foreign ABI.
 
 `std:hash` supplies open-addressed maps and sets for `U64` or non-null
 `String` keys. Map values are `U64`. Mutation uses a borrow of the caller's
