@@ -99,6 +99,9 @@ def check_fixtures(compiler, fixtures, runner, directory):
     native_output(compiler, match_source, match_reference)
     expect_output(runner(match_source, artifact, diagnostic), artifact, diagnostic, match_reference)
     check_match(artifact)
+    inherent = Host(fixtures / "inherent-method.wasm")
+    if inherent.instance.exports(inherent.store)["main"](inherent.store) != 42:
+        raise RuntimeError("bootstrap instance call failed")
     print(f"{len(CASES)} Goose reference modules, {len(REJECTED)} invalid inputs and match execution passed")
 
 

@@ -20,7 +20,9 @@ These analyzer findings reproduce with the `c70845d0` compilers targeting Wasm.
 
   2026-11-30. Dew originally rejected `Unit` at byte 14 and `()` at byte 15. Both now emit byte-exact Goose Wasm and return 42. The early bare return and explicit empty tuple probes also return 42. Bootstrap parity, native rebuild, and the Wasmtime fixed point passed. The 13-run self-build median took 68.14 ms before and 68.21 ms after.
 
-- [ ] **Align free-function dot-call resolution.** Declare `fn biased(x: U32, y: U32) -> U32 { x + y }` and return `value.biased(2u32)` from `main` with `value` set to `40u32`. The Dew compiler accepts the call, and its Wasm program returns 42. The Goose bootstrap reports `unknown instance method` at `biased`. Add a cross-compiler check that distinguishes free-function dot calls from inherent methods. [Dot-call fixture](../fixtures/dot-calls.dew)
+- [x] **Align free-function dot-call resolution.** Declare `fn biased(x: U32, y: U32) -> U32 { x + y }` and return `value.biased(2u32)` from `main` with `value` set to `40u32`. The Dew compiler accepts the call, and its Wasm program returns 42. The Goose bootstrap reports `unknown instance method` at `biased`. Add a cross-compiler check that distinguishes free-function dot calls from inherent methods. [Dot-call fixture](../fixtures/dot-calls.dew)
+
+  2026-11-30. The shared profile uses positional free-function calls, pending owner ratification. Dew previously returned 42 for the dot call and now rejects it at `biased`, matching Goose's rejection. Goose's inherent `impl U32` probe still returns 42. Dew's separate inherent-method parser gap is open. In Dew the positional spelling emits the same bytes as the former shorthand. Bootstrap parity, native rebuild, and the Wasmtime fixed point passed. The 13-run self-build median took 68.54 ms before and 68.83 ms after.
 
 ## Analyzer output-parity gaps found by the swarm
 

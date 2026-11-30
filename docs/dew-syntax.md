@@ -528,8 +528,9 @@ Bare `return` returns `Unit`. Every reachable path of a non-`Unit` function
 must produce the declared type. Calls are positional and may have a trailing
 comma.
 
-Free functions may be used with dot-call syntax when the receiver is their
-first argument. Concrete inherent methods are declared in an `impl`:
+Call a free function with ordinary positional arguments, as in `f(value, arg)`.
+An instance call such as `value.f(arg)` resolves an inherent method declared
+in the receiver type's `impl`:
 
 ```dew
 struct Box<t> { mut value: t }
@@ -1003,16 +1004,14 @@ At the revision named above, the following differences are verified:
 
 | Construct or target | Goose bootstrap | Dew self-host |
 | --- | --- | --- |
-| Free-function dot call `value.f(args)` | Rejects it unless `f` is a concrete inherent method | Rewrites it as `f(value, args)` |
 | Concrete inherent `impl Type { ... }` | Accepted | No `impl` declaration parser |
 | Exact `record` and `root` declarations | Accepted | Not parsed |
 | `callback fn`, `extern callback fn`, `const if native`, and native code capabilities | Accepted | Not parsed or lowered as source facilities |
 | RV64 ELF emission | Accepted | No current RV64 self-host target |
 
-The self-hosted `dot-calls.dew` fixture is not a bootstrap-accepted source file.
-Concrete methods remain full-profile syntax through the bootstrap `impl`
-implementation; free-function dot calls are the self-hosted spelling pending
-front-end convergence.
+Both compilers require positional calls for free functions. Concrete inherent
+methods are implemented in the Goose bootstrap. Array member operations such
+as `values.push(value)` are available in both compilers.
 
 The exact-record, callback, conditional-native, and executable-code forms are
 low-level Stage 0 facilities, not evidence for traits, source imports,

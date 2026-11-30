@@ -10,7 +10,7 @@ import { plus, MathBox, wrap, identity } from "../math/package.dew";
 import { triple } from "../more/package.dew";
 pub fn main() -> U32 {
     let box: MathBox<U32> = wrap(5u32);
-    let left = box.value.identity().plus(2);
+    let left = plus(identity(box.value), 2);
     left + triple(7)
 }
 """,

@@ -59,6 +59,8 @@ REJECTED = {
     "generic-call-conflict": ("fn both<t>(x:t, y:t)->t { x }\npub fn main()->U32 { both(1u32,true) }", None),
     "generic-call-ambiguous": ("fn phantom<t>()->U32 { 42 }\npub fn main()->U32 { phantom() }", None),
     "duplicate-generic-formal": ("fn unused<t>(x:t,x:t)->t { x }\npub fn main()->U32 { 42 }", None),
+    "free-function-dot-call": ("fn biased(x:U32,y:U32)->U32 { x+y }\n"
+                               "pub fn main()->U32 { let value=40u32; value.biased(2u32) }", "biased(2u32)"),
     "dot-wrong-receiver": ("fn make(x:Bool)->U32 { 0 }\npub fn main()->U32 { (42u32).make() }", None),
     "dot-missing-argument": ("fn add_to(x:U32,y:U32)->U32 { x+y }\npub fn main()->U32 { (42u32).add_to() }", None),
     "dot-arity-zero": ("fn make()->U32 { 0 }\npub fn main()->U32 { true.make() }", None),
@@ -535,6 +537,17 @@ pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
 ''')
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
+    free_dot = subprocess.run((oracle, "wasm32", directory / "free-function-dot-call.dew",
+                               directory / "free-function-dot-call.wasm"), cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if free_dot.returncode != 1 or b"unknown instance method" not in free_dot.stdout:
+        raise RuntimeError(f"unexpected bootstrap dot-call diagnostic: {free_dot.stdout!r}")
+    inherent = directory / "inherent-method.dew"
+    inherent.write_text("""\
+impl U32 { fn biased(self, amount: U32) -> U32 { self + amount } }
+pub fn main() -> U32 { let value = 40u32; value.biased(2u32) }
+""")
+    subprocess.run((oracle, "wasm32", inherent, directory / "inherent-method.wasm"), cwd=ROOT, check=True)
     (directory / "unit-results.dew").write_text("""\
 fn named() -> Unit { }
 fn empty() -> () { return (); }
