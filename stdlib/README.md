@@ -74,3 +74,14 @@ storage. Those bytes live until the owning array is released.
 
 Run `just check-synthetic-stdlib` with Wasmtime on PATH to check the embedded
 modules through native and WASI application entry points.
+
+`std:json` reads UTF-8 from a borrowed `Array<U8>`. `json_parse` appends
+three `U32` words per token to a caller-owned array: kind, start byte, and
+exclusive end byte. Kinds 1–9 are object begin, object end, array begin, array
+end, string, number, true, false, and null. String token ranges include the
+quotes, and object keys precede their values in the stream. `json_print`
+validates and appends compact JSON to a byte array, preserving object order,
+duplicate keys, string escapes, and number spelling. Both return zero on
+success, the error byte offset plus one for invalid input, and
+`4294967295u32` if input storage exceeds the runtime's temporary buffer limit.
+Validation errors leave the caller's output intact.

@@ -18,7 +18,7 @@ COMPILER_HOST = {
     "source_quote_special": ("i32", "i32"), "artifact_word": ("i32",), "artifact_byte": ("i32",),
     "artifact_source": ("i32", "i32"), "artifact_chunk": ("i64", "i32"), "artifact_finish": (),
     "compile_error": ("i32",), "source_import": ("i32", "i32", "i32"), "source_file_end": ("i32",),
-    "source_project": ("i32",), "source_prelude": ("i32",), "source_can_import": ("i32", "i32", "i32"),
+    "source_project": ("i32",), "source_prelude": ("i32",), "source_can_import": ("i32", "i32", "i32"), "source_is_stdlib": ("i32",),
 }
 WASI_COMPILER_INPUT = {"args_sizes_get", "args_get", "path_open", "fd_filestat_get", "fd_pread", "fd_close"}
 
@@ -124,6 +124,8 @@ def runtime_names(name, kind):
         return "$call"
     if name == "dd_mark_impl":
         return "mark"
+    if name.startswith("ds_"):
+        return name
     if name.startswith("dh_") and name.removeprefix("dh_") in COMPILER_HOST:
         return name
     if name.startswith("dd_") and not name.startswith("dd_code_") and name not in (

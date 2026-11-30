@@ -1,6 +1,6 @@
 const platform_target = @import("builtin").target;
 const wasm = platform_target.cpu.arch == .wasm32;
-const dew_abi: @import("std").lang.CallingConvention =
+pub const dew_abi: @import("std").lang.CallingConvention =
     if (platform_target.os.tag == .windows and platform_target.cpu.arch == .x86_64) .{ .x86_64_sysv = .{} } else .c;
 const platform = if (wasm) @import("wasm/platform.zig") else @import("platform.zig");
 
@@ -495,7 +495,7 @@ export fn dd_open_array(reference: u64) callconv(dew_abi) u32 {
     return @as(u32, @truncate(reference >> 32)) & (arrays - 1);
 }
 
-export fn dd_view_len(reference: u64) callconv(dew_abi) u32 {
+pub export fn dd_view_len(reference: u64) callconv(dew_abi) u32 {
     return borrowedSlot(reference).length;
 }
 
@@ -503,7 +503,7 @@ export fn dd_view_len64(reference: u64) callconv(dew_abi) u32 {
     return borrowedSlot(reference).length / 2;
 }
 
-export fn dd_view_get(reference: u64, index: u32) callconv(dew_abi) u32 {
+pub export fn dd_view_get(reference: u64, index: u32) callconv(dew_abi) u32 {
     const slot = borrowedSlot(reference);
     return readElement(slot, wordOffset(slot, index, 1), u32);
 }
@@ -521,7 +521,7 @@ export fn dd_view_set64(reference: u64, index: u32, value: u64) callconv(dew_abi
     return setElement(borrowedSlot(reference), index, value);
 }
 
-export fn dd_view_push(reference: u64, value: u32) callconv(dew_abi) u32 {
+pub export fn dd_view_push(reference: u64, value: u32) callconv(dew_abi) u32 {
     return pushElement(borrowedSlot(reference), value);
 }
 
@@ -802,4 +802,8 @@ export fn memmove(destination: [*]u8, source: [*]const u8, size: usize) [*]u8 {
         out[index] = source[index];
     }
     return destination;
+}
+
+comptime {
+    _ = @import("stdlib/json.zig");
 }

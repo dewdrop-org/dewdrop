@@ -217,6 +217,10 @@ fn importEmbedded(name: []const u8, package: u32) u32 {
     return importError("unknown standard library module ", name);
 }
 
+export fn dh_source_is_stdlib(position: u32) callconv(abi) u32 {
+    return @intFromBool(fileAt(position).file < -@as(isize, prelude.len));
+}
+
 export fn dh_source_can_import(project: u32, first: u32, end: u32) callconv(abi) u32 {
     const file = fileAt(project);
     if (file.file >= 0) return 1;
