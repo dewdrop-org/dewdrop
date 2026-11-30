@@ -17,6 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
 NATIVE_TARGETS = ("x86_64", "aarch64")
+SIMD_CASES = ("simd-lanes", "simd-loops", "simd-fp16")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -63,7 +64,15 @@ REJECTED = {
     "float-remainder": ("pub fn bad(a:F32,b:F32)->F32 { a % b }\n", None),
     "float-exponent": ("pub fn bad()->F64 { 1.5e+ }\n", None),
     "float-separator": ("pub fn bad()->F64 { 1.5e+_2 }\n", None),
+    "simd-lane-range": ("pub fn bad(a:U32x4)->U32 { simd_extract(a, 4) }\n", "4) }"),
+    "simd-lane-type": ("pub fn bad(a:F64x2)->F64 { simd_extract(simd_replace(a, 0, 1u64), 1) }\n", None),
+    "simd-half-profile": ("pub fn bad(a:F32)->F16x8 { simd_splat(a) }\n", "simd_splat"),
+    "simd-scalar-view": ("pub fn bad(a:U64)->V128 { reinterpret::<V128>(a) }\n", None),
 }
+
+
+def simd_profile(name, target):
+    return f"--target={target}-fp16" if name == "simd-fp16" else f"--target={target}"
 
 
 def prepare_floats(directory):
@@ -441,6 +450,9 @@ pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
 ''')
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
+    for name in SIMD_CASES:
+        path = f"{name}.dew"
+        (directory / path).write_bytes((ROOT / "fixtures" / path).read_bytes())
     for name in CASES:
         result = subprocess.run((oracle, "wasm32", directory / (name + ".dew"), directory / (name + ".wasm")),
                                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -497,7 +509,8 @@ def run(command, source, output, monitor):
         return process.returncode, elapsed, rss, diagnostic
 
 
-def check(compiler, directory, samples, output_path, launcher=(), rebuild=False, targets=(), probe=None):
+def check(compiler, directory, samples, output_path, launcher=(), rebuild=False, targets=(), probe=None,
+          simd_probes=()):
     report = {}
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-check-") as tmp:
         actual = Path(tmp) / "output.wasm"
@@ -510,6 +523,10 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
         cases = [(name, name, name + ".wasm", ()) for name in names]
         cases.extend((f"{SELF_SOURCE}-{target}", SELF_SOURCE, f"{SELF_SOURCE}.{target}.o", (f"--target={target}",))
                      for target in targets)
+        if rebuild:
+            cases.extend((name, name, f"{name}.wasm", (simd_profile(name, "wasm32"),)) for name in SIMD_CASES)
+        cases.extend((f"{name}-{target}", name, f"{name}.{target}.o", (simd_profile(name, target),))
+                     for target in targets for name in SIMD_CASES)
         for key, name, artifact, arguments in cases:
             source = directory / (name + ".dew")
             expected = (directory / artifact).read_bytes()
@@ -541,6 +558,10 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
             if (observed.returncode, observed.stdout, observed.stderr) != (status, b"", diagnostic):
                 raise RuntimeError(f"native execution {arguments}: got {observed.returncode}, "
                                    f"{observed.stdout!r}, {observed.stderr!r}")
+    for executable in simd_probes:
+        observed = subprocess.run((*launcher, executable), capture_output=True, timeout=60)
+        if (observed.returncode, observed.stdout, observed.stderr) != (42, b"", b""):
+            raise RuntimeError(f"{executable.name}: got {observed.returncode}, {observed.stdout!r}, {observed.stderr!r}")
     result = json.dumps(report, indent=2)
     print(result)
     if output_path:
@@ -557,6 +578,7 @@ def main():
     parser.add_argument("--rebuild-native", choices=NATIVE_TARGETS, action="append", default=[],
                         help="compare a native compiler object from prepared fixtures")
     parser.add_argument("--probe", type=Path, help="run the linked native instruction and trap fixture")
+    parser.add_argument("--simd-probe", type=Path, action="append", default=[], help="run a linked SIMD fixture")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -573,7 +595,8 @@ def main():
             prepare(args.oracle.resolve(), directory)
         if args.compiler:
             check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher,
-                  args.rebuild, args.rebuild_native, args.probe.resolve() if args.probe else None)
+                  args.rebuild, args.rebuild_native, args.probe.resolve() if args.probe else None,
+                  [path.resolve() for path in args.simd_probe])
 
 
 if __name__ == "__main__":

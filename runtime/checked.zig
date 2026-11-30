@@ -681,7 +681,14 @@ export fn dd_main(argc: usize, argv: [*]const [*:0]const u8) u32 {
     var stats = false;
     if (argc == 2) {
         if (dd_compiler_target) |target| {
-            if (argumentEquals(argv[1], "--target=x86_64")) target.* = 1 else if (argumentEquals(argv[1], "--target=aarch64")) target.* = 2 else if (!argumentEquals(argv[1], "--target=wasm32")) return 2;
+            const option = argv[1];
+            target.* = if (argumentEquals(option, "--target=x86_64")) 1
+                else if (argumentEquals(option, "--target=aarch64")) 2
+                else if (argumentEquals(option, "--target=wasm32-fp16")) 4
+                else if (argumentEquals(option, "--target=x86_64-fp16")) 5
+                else if (argumentEquals(option, "--target=aarch64-fp16")) 6
+                else if (argumentEquals(option, "--target=wasm32")) 0
+                else return 2;
         } else if (argumentEquals(argv[1], "trap")) mode = 1 else if (argumentEquals(argv[1], "callback-trap")) mode = 2 else if (argumentEquals(argv[1], "--stats")) stats = true else return 2;
     } else if (argc != 1) return 2;
     if (dd_before_run) |setup| setup();

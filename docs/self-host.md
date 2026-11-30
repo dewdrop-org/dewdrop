@@ -45,6 +45,16 @@ decimal literals directly to their requested width with ties to even. Wasm
 constant folding follows the same rounding rule. Native folding uses exactness
 proofs that preserve the caller's floating-point environment.
 
+The SIMD intrinsics construct, reinterpret, and operate on `V128` and the
+integer and floating-point lane types. Wasm uses `v128` locals. x86-64 uses
+SSE2 and AArch64 uses Advanced SIMD. Both native targets keep vectors in
+registers when their homes fit and their values do not cross calls, and use
+16-byte stack homes for the rest. Parallel copies preserve vector loop
+variables on backedges. Baseline targets extract `F16x8` lanes as `F32`.
+The `-fp16` target suffix enables packed half-precision arithmetic on Wasm,
+x86-64, and AArch64. Those targets require engine support for the Wasm FP16
+proposal, AVX-512 FP16 with VL, or the AArch64 FP16 extension, respectively.
+
 The backend brackets foreign calls with the runtime's entry and exit gates.
 It emits checks for integer division by zero, signed integer division overflow,
 and failing assertions. The checks remain live when their result is discarded.
@@ -92,4 +102,5 @@ output formats and saves its artifacts under `build/self-rebuild/`.
 `make check-self-host-native-rebuild` also links the Dew-generated object,
 rebuilds all three outputs with that executable, and runs the native probe.
 The GitHub workflow runs those comparisons with Dew-generated executables on
-all five target runners and saves elapsed time and peak RSS.
+all five target runners and saves elapsed time and peak RSS. It also executes
+the baseline SIMD fixtures on each native runner and under Wasmtime.

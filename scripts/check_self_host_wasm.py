@@ -12,7 +12,7 @@ from time import perf_counter
 import wasmtime
 
 from build_self_host import combined_source
-from check_self_host_native import CASES, NATIVE_TARGETS, REJECTED, ROOT, SELF_SOURCE
+from check_self_host_native import CASES, NATIVE_TARGETS, REJECTED, ROOT, SELF_SOURCE, SIMD_CASES, simd_profile
 
 
 MATCH = """enum Event { Empty; At(U32); }
@@ -96,6 +96,34 @@ def check_fixtures(compiler, fixtures, runner, directory):
     print(f"{len(CASES)} Goose reference modules, {len(REJECTED)} invalid inputs and match execution passed")
 
 
+def check_simd(compiler, fixtures, runner, directory):
+    sys.path.insert(0, str(ROOT / "runtime"))
+    from wasm_host import Host
+
+    artifact = directory / "simd-output"
+    diagnostic = directory / "simd-stderr"
+    for name in SIMD_CASES:
+        source = fixtures / f"{name}.dew"
+        for target in ("wasm32", *NATIVE_TARGETS):
+            suffix = "wasm" if target == "wasm32" else f"{target}.o"
+            reference = fixtures / f"{name}.{suffix}"
+            arguments = (simd_profile(name, target),)
+            native_output(compiler, source, reference, arguments)
+            expect_output(runner(source, artifact, diagnostic, arguments), artifact, diagnostic, reference)
+        wasm = fixtures / f"{name}.wasm"
+        if name == "simd-fp16":
+            payload = wasm.read_bytes()
+            for op in (288, 289, 290, 317, 318, 319, 320):
+                marker = bytes((253, (op & 127) | 128, op >> 7))
+                if marker not in payload:
+                    raise RuntimeError(f"missing Wasm FP16 proposal instruction {op:#x}")
+        else:
+            host = Host(wasm)
+            if host.instance.exports(host.store)["main"](host.store) != 42:
+                raise RuntimeError(f"{name}: Wasmtime SIMD fixture failed")
+    print("SIMD fixtures reproduced on Wasm, x86-64 and AArch64. Baseline Wasm fixtures passed under Wasmtime.")
+
+
 def expect_output(result, artifact, diagnostic, expected):
     status, memory = result
     if status or diagnostic.stat().st_size or artifact.read_bytes() != expected.read_bytes():
@@ -120,8 +148,8 @@ def check(compiler, fixtures, output, zig):
     engine = wasmtime.Engine(config)
     module = wasmtime.Module.from_file(engine, linked)
 
-    def run(source_path, artifact, diagnostic):
-        return run_wasi(engine, module, source_path, artifact, diagnostic)
+    def run(source_path, artifact, diagnostic, arguments=()):
+        return run_wasi(engine, module, source_path, artifact, diagnostic, arguments)
 
     with TemporaryDirectory(prefix="dewdrop-rebuild-") as temporary:
         directory = Path(temporary)
@@ -145,6 +173,7 @@ def check(compiler, fixtures, output, zig):
             print(f"Dew reproduced the {native.stat().st_size:,}-byte {target} object under Wasmtime "
                   f"in {elapsed:.1f} ms with {memory // 1024:,} KiB in runtime linear memory")
         check_fixtures(compiler, fixtures, run, directory)
+        check_simd(compiler, fixtures, run, directory)
 
 
 def main():

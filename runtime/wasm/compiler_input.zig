@@ -18,7 +18,13 @@ pub fn size() i64 {
         wasi.args_get(&args, &storage) != .SUCCESS) return -1;
     if (arg_count == 3) {
         const option = std.mem.span(args[2]);
-        if (std.mem.eql(u8, option, "--target=x86_64")) requested_target = 1 else if (std.mem.eql(u8, option, "--target=aarch64")) requested_target = 2 else if (!std.mem.eql(u8, option, "--target=wasm32")) return -1;
+        requested_target = if (std.mem.eql(u8, option, "--target=x86_64")) 1
+            else if (std.mem.eql(u8, option, "--target=aarch64")) 2
+            else if (std.mem.eql(u8, option, "--target=wasm32-fp16")) 4
+            else if (std.mem.eql(u8, option, "--target=x86_64-fp16")) 5
+            else if (std.mem.eql(u8, option, "--target=aarch64-fp16")) 6
+            else if (std.mem.eql(u8, option, "--target=wasm32")) 0
+            else return -1;
     }
 
     const name = std.mem.span(args[1]);
