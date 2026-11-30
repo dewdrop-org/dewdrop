@@ -21,6 +21,7 @@ REJECT = {
     "passed-handle": "let x = spawn id(3); id(x)",
     "borrowed-input": "let n = 3u32; let x = spawn id(&n); join(x)",
     "wrong-arity": "let x = spawn two(3, 4); join(x)",
+    "shadowed-worker": "let id = 1; let x = spawn id(3); join(x)",
     "conditional-join": "let x = spawn id(3); if seed == 0 { join(x); }\njoin(x)",
     "loop-rejoin": "let x = spawn id(3); var n = seed; while n != 0 { join(x); n = n - 1; }\n0",
     "transitive-extern": "let x = spawn indirect(seed); join(x)",
