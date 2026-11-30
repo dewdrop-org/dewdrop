@@ -129,3 +129,6 @@ _check-self-host-fp:
 
 check-synthetic-stdlib *modules: self-host
     {{ quote(PYTHON) }} scripts/check_synthetic_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }} {{ modules }}
+
+check-foreign-imports: self-host
+    {{ quote(PYTHON) }} scripts/check_foreign_imports.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }}

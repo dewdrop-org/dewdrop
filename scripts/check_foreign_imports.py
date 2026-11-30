@@ -1,0 +1,136 @@
+"""Run foreign declaration blocks through both compilers and linkers."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import wasmtime
+
+from check_wasm_runtime import FacetExit, run_wasi
+
+
+ROOT = Path(__file__).resolve().parents[1]
+NAMESPACE = "services-é/v1"
+
+
+def run(*argv, status=0, **kwargs):
+    result = subprocess.run(argv, **kwargs)
+    if result.returncode != status:
+        raise RuntimeError(f"{argv} returned {result.returncode}, expected {status}")
+    return result
+
+
+def check(args, work):
+    fixture = ROOT / "fixtures/foreign-block.dew"
+    wat = work / "provider.wat"
+    provider = work / "provider.wasm"
+    wat.write_text("""(module
+      (global $delta (mut i32) (i32.const 0))
+      (func (export "observe") (param i32) (global.set $delta (local.get 0)))
+      (func (export "math.increment") (param i32) (result i32)
+        (i32.add (local.get 0) (global.get $delta))))""")
+    run("wat2wasm", wat, "-o", provider)
+    c = work / "provider.c"
+    obj = work / "provider.o"
+    archive = work / "provider.a"
+    c.write_text("""#include <stdint.h>
+static uint32_t delta;
+void observe(uint32_t value) { delta = value; }
+uint32_t increment(uint32_t value) __asm__("math.increment");
+uint32_t increment(uint32_t value) { return value + delta; }
+""")
+    run(args.zig, "cc", "-target", "x86_64-linux-gnu", "-c", c, "-o", obj)
+    run(args.zig, "ar", "rcs", archive, obj)
+    link_wasm = (sys.executable, ROOT / "scripts/link_wasm.py", "--zig", args.zig)
+    link_native = (sys.executable, ROOT / "scripts/link_native.py", "--zig", args.zig, "linux-x86_64")
+    config = wasmtime.Config()
+    config.wasm_multi_memory = True
+    engine = wasmtime.Engine(config)
+
+    for compiler, self_hosted in ((args.bootstrap, False), (args.compiler, True)):
+        def compile_source(source, target, output, status=0):
+            if self_hosted:
+                with output.open("wb") as artifact:
+                    run(compiler, f"--target={target}", source, stdout=artifact, status=status)
+            else:
+                run(compiler, target, source, output, status=status)
+
+        raw = work / "app.wasm"
+        native = work / "app.o"
+        command = work / "command.wasm"
+        compile_source(fixture, "wasm32", raw)
+        compile_source(fixture, "x86_64", native)
+        run(*link_native, native, work / "app", "--link-object", archive)
+        run(work / "app", status=42)
+        run(*link_wasm, raw, command, "--link-module", NAMESPACE, provider)
+        assert run_wasi(engine, wasmtime.Module.from_file(engine, command), work) == (42, b"", b"")
+
+        run(*link_wasm, raw, command, status=1, capture_output=True)
+        run(*link_wasm, raw, command, "--allow-import", NAMESPACE)
+        embedded = wasmtime.Module.from_file(engine, command)
+        observed = {item.name: item.type for item in embedded.imports if item.module == NAMESPACE}
+        assert set(observed) == {"observe", "math.increment"}
+        assert len(observed["observe"].params) == 1 and not observed["observe"].results
+
+        for namespace in ("wasi_snapshot_preview1", "facet"):
+            source = work / f"{namespace}.dew"
+            wasi = namespace == "wasi_snapshot_preview1"
+            yield_decl = '    fn yield_now() -> I32 = "sched_yield"\n' if wasi else ""
+            yield_call = "assert(yield_now() == 0); " if wasi else ""
+            source.write_text(f'extern "{namespace}" {{\n{yield_decl}    fn finish(code: U32) -> Unit = "proc_exit"\n'
+                              f'}}\npub fn main() -> U32 {{ {yield_call}finish(42); 1 }}\n')
+            compile_source(source, "wasm32", raw)
+            run(*link_wasm, raw, command, *(() if wasi else ("--facet",)))
+            linked = wasmtime.Module.from_file(engine, command)
+            if wasi:
+                assert run_wasi(engine, linked, work) == (42, b"", b"")
+            else:
+                store = wasmtime.Store(engine)
+                imports = []
+
+                def finish(code):
+                    raise FacetExit(code)
+
+                for item in linked.imports:
+                    implementation = finish if item.name == "proc_exit" else lambda *_: None
+                    imports.append(wasmtime.Func(store, item.type, implementation))
+                instance = wasmtime.Instance(store, linked, imports)
+                try:
+                    instance.exports(store)["_start"](store)
+                except FacetExit as exit_call:
+                    assert exit_call.status == 42
+                else:
+                    raise AssertionError("Facet command did not call proc_exit")
+
+        if self_hosted:
+            dependency = work / "installed.dew"
+            dependency.write_text(f'extern "{NAMESPACE}" {{ fn add(value: U32) -> U32 = "math.increment" }}\n')
+            consumer = work / "consumer.dew"
+            consumer.write_text('import { add } from "installed.dew";\npub fn main() -> U32 { add(42) }\n')
+            compile_source(consumer, "wasm32", raw)
+            run(*link_wasm, raw, command, "--link-module", NAMESPACE, provider)
+            assert run_wasi(engine, wasmtime.Module.from_file(engine, command), work) == (42, b"", b"")
+
+        invalid = work / "invalid.dew"
+        for declaration in ('extern "" { fn f() -> U32 = "f" }',
+                            'extern "host" { fn f() -> U32 = "\\x00" }',
+                            'extern "host" { fn f() -> U32 = f }',
+                            'extern "host" { fn f() -> U32 = "f"'):
+            invalid.write_text(declaration)
+            compile_source(invalid, "wasm32", work / "invalid.wasm", status=1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bootstrap", type=Path, default=ROOT / "build/dewdrop")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
+    parser.add_argument("--zig", default="zig")
+    with tempfile.TemporaryDirectory(prefix="dewdrop-foreign-") as work:
+        check(parser.parse_args(), Path(work))
+    print("Foreign blocks passed with both compilers, native linking, custom Wasm, WASI and Facet")
+
+
+if __name__ == "__main__":
+    main()

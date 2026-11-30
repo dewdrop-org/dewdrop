@@ -265,7 +265,9 @@ fn verify_function(fn_id: i64, record_calls: bool, prepare: bool = true) {
                     if hidden == 1 {
                         invariant(values[operand(node, callee.parameter_count)].ty == callee.result);
                     }
-                    invariant(callee.kind != Callback && values[result].ty == callee.result);
+                    invariant(callee.kind != Callback);
+                    if foreign_void(callee) { invariant(result < 0); }
+                    else { invariant(result >= 0 && values[result].ty == callee.result); }
                 } else {
                     for arg in node.count {
                         let actual = values[operand(node, arg)].ty;

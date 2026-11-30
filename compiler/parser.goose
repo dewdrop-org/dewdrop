@@ -324,7 +324,7 @@ fn skip_block() {
     if !skip_braced() { fail(token_offset(), "unterminated block"); }
 }
 
-fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1) {
+fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1, foreign_namespace: const u8[:] = "") {
     expect("fn");
     let token = name();
     if owner < 0 { check_top_name(token); }
@@ -373,7 +373,12 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1) {
     var import_module: const u8[:] = "";
     var import_field: const u8[:] = "";
     if kind == Host || kind == HostCallback {
-        if accept("=") {
+        if foreign_namespace.len != 0 {
+            expect("=");
+            if lexer.current.kind != StringLiteral { fail(token_offset(), "expected a quoted foreign symbol"); }
+            import_module = foreign_namespace;
+            import_field = host_binding_name();
+        } else if accept("=") {
             import_module = host_binding_name();
             expect(".");
             import_field = host_binding_name();
@@ -413,8 +418,14 @@ fn declarations() {
         }
         else if accept("root") { read_root(); }
         else if accept("extern") {
-            let kind = if accept("callback") { HostCallback } else { Host };
-            read_signature(kind);
+            if lexer.current.kind == StringLiteral {
+                let foreign_namespace = host_binding_name();
+                expect("{");
+                while !accept("}") { read_signature(Host, false, -1, foreign_namespace); }
+            } else {
+                let kind = if accept("callback") { HostCallback } else { Host };
+                read_signature(kind);
+            }
         } else if accept("export") { read_signature(Export); }
         else if accept("callback") { read_signature(Callback); }
         else if accept("recursive") { read_signature(if public { Public } else { Private }, true); }
@@ -900,9 +911,11 @@ fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
         let permitted = constant(if signature.kind == HostCallback { 1 } else { 0 }, token);
         call(rt_enter, 0, [permitted], token);
     }
-    let returned = call(id, signature.result, args[0..count], token);
+    let void_foreign = foreign_void(signature);
+    let returned = call(id, if void_foreign { 0 } else { signature.result }, args[0..count], token);
     if foreign { call(rt_leave, 0, [], token); }
     if mark >= 0 { call(rt_restore, 0, [mark], token); }
+    if void_foreign { return unit_value(token); }
     return if result >= 0 { result } else { returned };
 }
 

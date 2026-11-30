@@ -497,6 +497,10 @@ fn branch(condition: i64, yes: i64, no: i64, token: i64) {
     append_instruction(Branch, 0, [condition], yes, no, token);
 }
 
+fn foreign_void(routine: Signature) -> bool {
+    return (routine.kind == Host || routine.kind == HostCallback) && routine.result == Unit;
+}
+
 fn exposed(routine: Signature) -> bool {
     if routine.kind == Export || routine.kind == Callback { return true; }
     if routine.kind != Public || is_dynamic(routine.result) || byte_sequence(routine.result) || vector_type(routine.result) || array_reference(routine.result) { return false; }

@@ -144,6 +144,7 @@ def native_link(args, work):
         cc += ("-mcpu=baseline_rv64",)
     artifact = args.object.resolve()
     output = args.output.resolve()
+    foreign_objects = [path.resolve() for path in args.link_object]
     compiler_objects = []
     omit_frame_pointer = args.compiler_host and args.platform == "linux-x86_64"
     if args.compiler_host:
@@ -167,7 +168,7 @@ def native_link(args, work):
             run(*command)
             objects.append(obj)
         extra = CALLBACK_HOST if args.fixture_host else ()
-        run(*cc, *C_FLAGS, *LINK_FLAGS, *objects, *compiler_objects, *extra, artifact, "-o", output)
+        run(*cc, *C_FLAGS, *LINK_FLAGS, *objects, *compiler_objects, *extra, artifact, *foreign_objects, "-o", output)
         return
 
     assembly = work / "program.S"
@@ -181,7 +182,7 @@ def native_link(args, work):
         objects.append(obj)
     extra = (CALLBACK_HOST[0],) if args.fixture_host else ()
     link = ("-lSystem",) if host == "macos" else ("-lkernel32", "-Wl,-e,mainCRTStartup")
-    run(*cc, *C_FLAGS, "-nostdlib", *objects, *compiler_objects, assembly, "runtime/bridge.S", *extra, *link, "-o", output)
+    run(*cc, *C_FLAGS, "-nostdlib", *objects, *compiler_objects, assembly, "runtime/bridge.S", *extra, *foreign_objects, *link, "-o", output)
 
 
 def main():
@@ -189,6 +190,8 @@ def main():
     parser.add_argument("platform", choices=FORMATS)
     parser.add_argument("object", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--link-object", type=Path, action="append", default=[], metavar="FILE",
+                        help="link a target-native object or static archive")
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)

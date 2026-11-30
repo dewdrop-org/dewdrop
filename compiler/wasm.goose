@@ -304,7 +304,7 @@ recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block
         for index in node.count { wasm_value(operand(node, index)); }
         if node.op == Call {
             wasm_call(node.a);
-            if result < 0 { w(0x1a); }
+            if result < 0 && !foreign_void(functions[node.a]) { w(0x1a); }
         } else if node.op == Return { w(0x0f); }
         else if node.op != Rebrand {
             let ty = values[operand(node, 0)].ty;
@@ -460,7 +460,7 @@ fn wasm_module() {
         let parameters = routine.parameter_count + (if is_dynamic(routine.result) { 1 } else { 0 });
         var parameter_types: u8[6] = [0x7f; 6];
         for param in routine.parameter_count { parameter_types[param] = wasm_type(routine.parameter_types[param]); }
-        let result = wasm_type(routine.result);
+        let result = if foreign_void(routine) { 0 as u8 } else { wasm_type(routine.result) };
         var key = (result as u64) << 48;
         for param in parameters { key |= (parameter_types[param] as u64) << (param * 8); }
         let existing = signatures.get(key);
@@ -470,7 +470,9 @@ fn wasm_module() {
             type_index = type_count;
             signatures.insert(key, type_index);
             type_count++;
-            invariant(wasm_encode::function_type(wasm_types, parameter_types[..parameters], [result]));
+            let results = [result];
+            let count = if result == 0 { 0 } else { 1 };
+            invariant(wasm_encode::function_type(wasm_types, parameter_types[..parameters], results[..count]));
         }
         if routine.kind < Private {
             if routine.kind == Runtime {

@@ -149,6 +149,7 @@ declaration     = visibility? function-decl
                 | type-decl
                 | impl-decl
                 | extern-decl
+                | extern-block
                 | export-decl
                 | callback-decl
 visibility      = "pub"
@@ -175,6 +176,8 @@ method          = "pub"? "recursive"? "fn" identifier
                   "(" method-parameters? ")" "->" type block
 
 extern-decl     = "extern" "callback"? function-head host-binding? line-end
+extern-block    = "extern" string-literal "{" extern-member* "}"
+extern-member   = function-head "=" string-literal line-end
 host-binding    = "=" host-name "." host-name
 host-name       = identifier | string-literal
 export-decl     = "export" function-head block
@@ -197,22 +200,36 @@ An `extern fn` names a native host symbol or a WebAssembly function import. An
 permitted Dew callback. Foreign and forced-export signatures exclude dynamic
 aggregates, byte sequences, SIMD vectors, and references.
 
-An external function can select its host binding explicitly.
+Use an `extern` block to group bindings supplied by one foreign library or
+Wasm import namespace.
 
 ```dew
-extern fn host_increment(value:U32)->U32 = "services-é"."math.increment";
+extern "services-é/v1" {
+    fn notify(value: U32) -> Unit = "observe"
+    fn bump(value: U32) -> U32 = "math.increment"
+}
 ```
 
-On Wasm this declares the function import `services-é.math.increment`. The local
-Dew name is independent of both binding names. On native targets the field name
-(`math.increment`) is the exact undefined link symbol. The module name has no
-native meaning. Module and field names may be identifiers or quoted strings
-with the ordinary string escapes. Decoded names must be nonempty, valid UTF-8,
-and contain no NUL. The same source contract therefore produces valid Wasm
-names and remains representable as a native ELF symbol. An external declaration
-without `= module.field` retains the compatibility binding
-`host.<function-name>` on Wasm and `dh_<function-name>` on native targets.
-Calls use the existing foreign entry and exit gates in either form.
+Call these functions in Dew as `notify(value)` and `bump(value)`. The two
+quoted strings become the exact Wasm module and field names after decoding
+escapes. Both strings must be nonempty UTF-8 and contain no NUL. On native
+targets the field is the exact undefined linker symbol and the block name
+identifies its provider in source. A foreign `Unit` result uses a void ABI,
+including a zero-result type in Wasm. Use scalar types matching the provider
+signature.
+
+The linker supplies the provider. Use `--link-module NAMESPACE FILE` with
+`scripts/link_wasm.py` for a core Wasm library. Use `--allow-import NAMESPACE`
+to leave an import for the embedding host. Use `--link-object FILE` with
+`scripts/link_native.py` for a target-native object or static archive. Pass the
+artifact from the installed package when the provider comes from a package.
+Source packages that declare or wrap these bindings can be used through
+ordinary Dew selective imports.
+
+The single-declaration form `extern fn name(...) -> Type = module.field;`
+also accepts identifier or quoted binding names. Without an explicit binding,
+the compatibility ABI uses `host.<function-name>` on Wasm and
+`dh_<function-name>` on native. The forms share the foreign entry and exit gates.
 
 ### 2.1 Exact records and roots
 
@@ -854,32 +871,26 @@ files do not redefine Dew ownership or trap semantics.
 generated multi-memory adapter, and a command adapter. WABT and Binaryen are
 used for composition and dead module-element removal.
 
-Without an option, the command binds WASI Preview 1 and leaves only these OS
-imports:
+The command uses WASI Preview 1 by default. Its runtime imports
+`wasi_snapshot_preview1.fd_write` and `wasi_snapshot_preview1.proc_exit` when
+those services are reached. Explicit function bindings in
+`wasi_snapshot_preview1` also pass through to the engine. For example:
 
-```text
-wasi_snapshot_preview1.fd_write
-wasi_snapshot_preview1.proc_exit
+```dew
+extern "wasi_snapshot_preview1" {
+    fn exit_process(status: U32) -> Unit = "proc_exit"
+}
 ```
 
-Passing `--facet` selects the Facet 0.1 binding instead:
+Passing `--facet` selects the Facet 0.1 binding. Its runtime uses
+`facet.stdio_stdout`, `facet.stdio_stderr`, `facet.fd_write_mem32` and
+`facet.proc_exit`. An `extern "facet" { ... }` block can declare other
+Facet function imports using the supported scalar ABI.
 
-```text
-facet.stdio_stdout
-facet.stdio_stderr
-facet.fd_write_mem32
-facet.proc_exit
-```
-
-Both forms export `_start` and `memory`, and the host-I/O memory must be memory
-zero. The command adapter invokes `run(U32) -> U32` when present, otherwise
-`main() -> U32`, then exits with the returned status contract.
-
-`--compiler-host` links the seekable Dew compiler driver. It adds WASI argument,
-path-open, file-stat, positional-read, and close imports. Compiler-host linking
-is WASI-only and cannot be combined with `--facet`. The Facet flag changes the
-command's OS binding; it does not change Dew syntax, types, or generated
-application semantics.
+Both forms export `_start` and `memory`, and the host-I/O memory must be
+memory zero. The command adapter invokes `run(U32) -> U32` when present,
+otherwise `main() -> U32`, then exits with the returned status.
+`--compiler-host` links the seekable WASI compiler driver.
 
 ### 10.4 Entry and trap behavior
 

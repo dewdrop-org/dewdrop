@@ -20,7 +20,6 @@ COMPILER_HOST = {
     "compile_error": ("i32",), "source_import": ("i32", "i32", "i32"), "source_file_end": ("i32",),
     "source_project": ("i32",), "source_prelude": ("i32",), "source_can_import": ("i32", "i32", "i32"), "source_is_stdlib": ("i32",),
 }
-WASI_COMPILER_INPUT = {"args_sizes_get", "args_get", "path_open", "fd_filestat_get", "fd_pread", "fd_close"}
 
 
 def uleb(data, pos):
@@ -66,14 +65,9 @@ def read_name(data, pos):
     return data[start:end].decode(), end
 
 
-def check_command(data, binding, compiler_host=False, sockets=False):
-    allowed = {
-        "wasi": ("wasi_snapshot_preview1", {"fd_write", "proc_exit", "path_open", "fd_read", "fd_close", "clock_time_get"}),
-        "facet": ("facet", {"stdio_stdout", "stdio_stderr", "fd_write_mem32", "proc_exit"}),
-    }
-    namespace, names = allowed[binding]
-    if compiler_host:
-        names |= WASI_COMPILER_INPUT
+def check_command(data, binding, sockets=False, host_imports=()):
+    namespace = "wasi_snapshot_preview1" if binding == "wasi" else "facet"
+    allowed = {namespace, *host_imports}
     for section, payload in sections(data):
         if section == 2:
             count, pos = uleb(payload, 0)
@@ -81,7 +75,7 @@ def check_command(data, binding, compiler_host=False, sockets=False):
                 module, pos = read_name(payload, pos)
                 name, pos = read_name(payload, pos)
                 wasi_socket = sockets and module.startswith(("wasi:sockets/", "wasi:io/"))
-                if (not wasi_socket and (module != namespace or name not in names)) or pos >= len(payload) or payload[pos] != 0:
+                if (not wasi_socket and module not in allowed) or pos >= len(payload) or payload[pos] != 0:
                     raise ValueError(f"unresolved command import {module}.{name}")
                 _, pos = uleb(payload, pos + 1)
         if section == 7 and ("memory", 2, 0) not in exports(payload):
@@ -202,6 +196,11 @@ def link(args):
         raise ValueError("the WASI sockets component is an application command")
     if args.compiler_host and args.facet:
         raise ValueError("the seekable compiler command uses WASI file input")
+    module_names = {"rt", "app", "host", "os", "command"}
+    for namespace, _ in args.link_module:
+        if not namespace or namespace in module_names:
+            raise ValueError(f"empty or duplicate module namespace {namespace!r}")
+        module_names.add(namespace)
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
         raw_runtime = work / "runtime.wasm"
@@ -223,6 +222,8 @@ def link(args):
             binary = work / f"{label}.wasm"
             subprocess.run((args.wat2wasm, source, "-o", binary), check=True)
             command.extend((binary, label))
+        for namespace, module in args.link_module:
+            command.extend((Path(module).resolve(), namespace))
         combined = work / "combined.wasm"
         subprocess.run((*command, *FEATURES, "--rename-export-conflicts", "-o", combined), check=True)
         selected = {"memory", "_start"}
@@ -235,7 +236,7 @@ def link(args):
         subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
                         combined, "-o", final), check=True)
         command_bytes = final.read_bytes()
-        check_command(command_bytes, binding, args.compiler_host, bool(args.wasi_sockets_adapter))
+        check_command(command_bytes, binding, bool(args.wasi_sockets_adapter), args.allow_import)
         if args.wasi_sockets_adapter:
             embedded = work / "embedded.wasm"
             subprocess.run((args.wasm_tools, "component", "embed", BINDINGS / "sockets-wit",
@@ -255,6 +256,10 @@ def main():
     parser.add_argument("--compiler-host", action="store_true", help="link seekable WASI source input and artifact output")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--zig", default="zig")
+    parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
+                        help="satisfy imports from a core Wasm library module")
+    parser.add_argument("--allow-import", action="append", default=[], metavar="NAMESPACE",
+                        help="leave function imports for an embedding host to supply")
     parser.add_argument("--wat2wasm", default="wat2wasm")
     parser.add_argument("--wasm-merge", default="wasm-merge")
     parser.add_argument("--wasm-opt", default="wasm-opt")
