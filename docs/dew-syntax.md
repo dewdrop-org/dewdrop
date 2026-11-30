@@ -113,6 +113,14 @@ Recursive layout edges use checked handles to snapshots in a per-invocation line
 
 A scalar `pub fn` can use the native or Wasm host ABI. A public aggregate signature is usable inside the compilation unit. The fixture hosts invoke scalar `pub fn main()` when a Stage 1 `run` export is absent. Stage 1 roots, exact-layout records, callbacks, and native code-page operations continue to use the [Stage 0 contracts](stage-0.md).
 
+An external function can select its host binding explicitly:
+
+```dew
+extern fn host_increment(value:U32)->U32 = "services-v1"."math.increment";
+```
+
+On Wasm this declares the function import `services-v1.math.increment`; the local Dew name is independent of both binding names. On native targets the field name (`math.increment`) is the exact undefined link symbol; the module name has no native meaning. Module and field names may be identifiers or quoted byte strings with the ordinary string escapes. They must be nonempty and cannot contain NUL, because the same declaration must remain representable as a native ELF symbol. An external declaration without `= module.field` retains the compatibility binding `host.<function-name>` on Wasm and `dh_<function-name>` on native targets. Calls use the existing foreign entry and exit gates in either form.
+
 The Dew-written compiler accepts top-level package imports such as
 `import { add } from "../math/package.dew";`. Every function declared in a
 dependency can be selected and called by its name. A project can gather its

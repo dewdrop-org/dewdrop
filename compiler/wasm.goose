@@ -444,7 +444,9 @@ fn wasm_module() {
             if routine.kind == Runtime {
                 invariant(wasm_encode::function_import(wasm_imports, "rt", routine.runtime_name, type_index));
             } else {
-                invariant(wasm_encode::function_import(wasm_imports, "host", spelling(routine.name), type_index));
+                let module_name = if routine.import_module.len != 0 { routine.import_module } else { "host" };
+                let field_name = if routine.import_module.len != 0 { routine.import_field } else { spelling(routine.name) };
+                invariant(wasm_encode::function_import(wasm_imports, module_name, field_name, type_index));
             }
         } else {
             invariant(wasm_encode::function_definition(wasm_functions, type_index));

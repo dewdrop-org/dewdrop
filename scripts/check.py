@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures/hard_slice.dw"
 REFERENCE = ROOT / "fixtures/reference.dew"
 SCALARS = ROOT / "fixtures/scalars.dew"
+WASM_IMPORTS = ROOT / "fixtures/wasm-imports.dew"
 IR_PROOFS = ROOT / "fixtures/ir-proofs.dew"
 IR_PRUNING = ROOT / "fixtures/ir-pruning.dew"
 SSA_FOLLOWUPS = ROOT / "fixtures/ssa-followups.dew"
@@ -403,6 +404,33 @@ class Checker:
                            "\nrecursive fn step_96()->u32 { return step_0(); }")
         for target in ("x86_64", "wasm32"):
             self.run(self.compiler, f"check-{target}", source)
+
+    def check_declared_import(self):
+        wasm, _ = self.compile(WASM_IMPORTS, "wasm-imports", "wasm32")
+        self.run(self.args.wasm_validate, wasm)
+        engine = wasmtime.Engine()
+        store = wasmtime.Store(engine)
+        module = wasmtime.Module.from_file(engine, str(wasm))
+        observed = [(item.module, item.name) for item in module.imports]
+        if ("services-v1", "math.increment") not in observed or ("host", "host_increment") in observed:
+            raise AssertionError(f"declared Wasm import binding was not preserved: {observed}")
+
+        imports = []
+        for item in module.imports:
+            def implementation(*values, binding=(item.module, item.name)):
+                if binding == ("services-v1", "math.increment"):
+                    return values[0] + 2
+                return 0
+            imports.append(wasmtime.Func(store, item.type, implementation))
+        exports = wasmtime.Instance(store, module, imports).exports(store)
+        if exports["main"](store) != 42:
+            raise AssertionError("declared Wasm import did not execute through Wasmtime")
+
+        native, _ = self.compile(WASM_IMPORTS, "native-imports", "x86_64")
+        symbols, _, _ = self.run(self.args.readelf, "-sW", native)
+        undefined = {line.split()[-1] for line in symbols.splitlines() if b" UND " in line}
+        if b"math.increment" not in undefined or b"dh_host_increment" in undefined:
+            raise AssertionError(f"declared native import did not use its link symbol: {sorted(undefined)!r}")
 
     def check_compiler_failures(self):
         cases = dict(COMPILE_FAILURES)
@@ -904,6 +932,7 @@ class Checker:
         self.check_streaming_lexer()
         self.check_streaming_parser()
         self.check_forward_calls()
+        self.check_declared_import()
         reference = self.check_reference()
         self.check_review_regressions()
         self.check_scalars()

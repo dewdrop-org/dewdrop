@@ -728,6 +728,8 @@ fn native_object() {
         if routine.kind == Runtime {
             native_strings.append("dd_");
             string_entry(native_strings, routine.runtime_name);
+        } else if routine.kind < Private && routine.import_module.len != 0 {
+            string_entry(native_strings, routine.import_field);
         } else {
             native_strings.append(if routine.kind >= Private { "dw_" } else { "dh_" });
             if routine.specialization < 0 && routine.owner < 0 {

@@ -7,7 +7,8 @@ struct Signature {
     name: i64, parameter_count: i64, parameter_types: i64[6],
     parameter_names: i64[6], result: i64, kind: i64,
     body: i64, body_end: i64, runtime_name: const u8[:], specialization: i64 = -1, recursive_entry: bool = false,
-    owner: i64 = -1, receiver: bool = false, parameter_mask: i64 = 63
+    owner: i64 = -1, receiver: bool = false, parameter_mask: i64 = 63,
+    import_module: const u8[:] = "", import_field: const u8[:] = ""
 }
 struct Value { ty: i64, block_id: i64, definition: i64 }
 // Nitrous-style opcode and three role-dependent words. Single inputs are
