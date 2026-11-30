@@ -812,6 +812,7 @@ comptime {
     _ = @import("stdlib/http.zig");
     _ = @import("stdlib/url.zig");
     _ = @import("stdlib/codecs.zig");
+    _ = @import("stdlib/time.zig");
 }
 
 pub fn reserveByteView(reference: u64, capacity: u32) bool {

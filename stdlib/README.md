@@ -157,3 +157,10 @@ output unchanged.
 `std:heap` supplies a binary min-heap ordered by `U64`. For paired
 priority and payload values, pack the priority into the high word and the
 payload into the low word. Peek and pop take a fallback for an empty heap.
+
+`std:time` exposes signed Unix seconds and monotonic nanoseconds on Linux
+and WASI. Clock failure yields the minimum `I64` for `epoch_seconds` or the
+maximum `U64` for `monotonic_nanos`. Durations use unsigned nanoseconds.
+Overflow or reversed instants yield the maximum `U64`. `time_iso_utc` appends
+a UTC timestamp for years 0000 through 9999, with nine fractional digits when
+the nanosecond argument is nonzero.
