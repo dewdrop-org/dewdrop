@@ -2,6 +2,27 @@ fn copy_node(value: i64) -> InstructionNode {
     return InstructionNode { op: Rebrand, count: 1, a: 0, b: 0, c: value as u32 };
 }
 
+fn signed_power_division(left: i64, right: i64, remainder: bool, token: i64) -> i64 {
+    let ty = values[left].ty;
+    let bits, known = known_bits(right);
+    if !known { return -1; }
+    let negative = bits & signed_minimum(ty) != 0;
+    let magnitude = if negative { (0 - bits) & integer_mask(ty) } else { bits };
+    if magnitude <= 1 || (magnitude & (magnitude - 1)) != 0 { return -1; }
+    let width: u64 = if wide_scalar(ty) { 64 } else { 32 };
+    let last_bit = scalar_constant(ty, width - 1, token);
+    let sign = append_instruction(ShiftRight, ty, [left, last_bit], 1, 0, token);
+    let bias = append_instruction(BitAnd, ty, [sign, scalar_constant(ty, magnitude - 1, token)], 1, 0, token);
+    let biased = append_instruction(Add, ty, [left, bias], 1, 0, token);
+    let shift = scalar_constant(ty, (63 - clz(magnitude)) as u64, token);
+    let quotient = append_instruction(ShiftRight, ty, [biased, shift], 1, 0, token);
+    if remainder {
+        let product = append_instruction(ShiftLeft, ty, [quotient, shift], 1, 0, token);
+        return append_instruction(Subtract, ty, [left, product], 1, 0, token);
+    }
+    return if negative { append_instruction(Negate, ty, [quotient], 0, 0, token) } else { quotient };
+}
+
 fn cancel_wrapping_pair(value: i64, repeated: i64, op: i64, start: i64) -> i64 {
     if values[value].definition < start { return -1; }
     let inner = definition(value);

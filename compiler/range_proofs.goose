@@ -117,6 +117,15 @@ fn range_proven(test: RangeTest, block_id: i64, index: i64) -> bool {
 }
 
 fn range_flow(node: InstructionNode, block_id: i64, index: i64) -> FlowFact {
+    if node.op == ShiftRight && node.a == 1 {
+        let value = operand(node, 0);
+        let ty = values[value].ty;
+        let shift, known = known_bits(operand(node, 1));
+        let top: u64 = if wide_scalar(ty) { 63 } else { 31 };
+        if known && shift == top && range_proven(RangeTest { value, GreaterEqual, signed_minimum(ty) }, block_id, index) {
+            return FlowFact { kind: FlowConstant, bits: 0 };
+        }
+    }
     let test = range_comparison(node, true);
     if test.value < 0 { return FlowFact {}; }
     if range_proven(test, block_id, index) { return FlowFact { kind: FlowConstant, bits: 1 }; }

@@ -560,6 +560,10 @@ fn reduce_operator(pending: PendingOperator, right: i64, start: i64) -> i64 {
         if float_type(left_type) {
             if word == "%" { fail(token, "integer remainder requires integer operands"); }
         } else {
+            if sign != 0 {
+                let reduced = signed_power_division(left, right, word == "%", token);
+                if reduced >= 0 { return reduced; }
+            }
             append_instruction(CheckNonZero, 0, [right], 0, 0, token);
             if word == "/" && sign != 0 { append_instruction(CheckDivisionOverflow, 0, [left, right], 0, 0, token); }
         }
