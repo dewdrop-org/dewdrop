@@ -8,7 +8,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("lexer.dew", "scalar_types.dew", "scalar_wasm.dew", "scalar_tape.dew", "records.dew", "tuples.dew",
-           "enums.dew", "control.dew", "wasm_runtime.dew", "type_syntax.dew", "arrays.dew", "module.dew")
+           "enums.dew", "control.dew", "wasm_runtime.dew", "type_syntax.dew", "arrays.dew", "byte_sequences.dew",
+           "module.dew")
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64", "windows-x86_64")
 
 

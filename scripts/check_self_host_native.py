@@ -18,7 +18,7 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
          "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
-         "word-intrinsics")
+         "word-intrinsics", "string-calls", "byte-guards", "large-literals")
 REJECTED = {
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
@@ -42,6 +42,11 @@ REJECTED = {
     "wrong-array-item": ("pub fn main()->U32 { let x:Array<U32> = [true]; x.len }\n", None),
     "invalid-reference": ("pub fn main()->U32 { let x=1u32; ref_get(&x) }\n", None),
     "array-write-in-value": ("pub fn main()->U32 { let xs:Array<U32> = [1]; let x=(xs[0] = 2); 0 }\n", None),
+    "invalid-escape": (r'pub fn main()->U32 { "\x00\q".len }' + "\n", None),
+    "escaped-final-quote": ('pub fn main()->U32 { "\\"\n', None),
+    "fixed-byte-width": ('pub fn main()->U32 { let bytes:[U8;2] = b"ABC"; bytes.len }\n', None),
+    "fixed-byte-element": ('pub fn main()->U32 { let bytes:[U8;2] = [1,256]; bytes.len }\n', None),
+    "string-comparison": ('pub fn main()->Bool { "A" == "B" }\n', None),
 }
 
 
@@ -285,6 +290,31 @@ def prepare(oracle, directory):
         "pub fn fixed()->U64 { u32_pair(4294967295,2147483648) }\n"
         "pub fn raw()->U32 { u32_high(18446744069414584320u64) }\n"
     )
+    (directory / "string-calls.dew").write_text(r'''fn measure(text:String)->U32 { text.len }
+fn fetch(text:String,pos:U32)->U8 { text[pos] }
+fn make(p:Bool)->String { if p { "hello" } else { "world" } }
+pub fn constant()->U8 { "x\n".len; "hello"[1] }
+pub fn len_of(p:Bool)->U32 { measure(make(p)) }
+pub fn byte_at(p:Bool,pos:U32)->U8 { fetch(make(p),pos) }
+pub fn nullish(p:Bool)->Bool { let text = if p { "hello" } else { null }; text == null }
+pub fn arr()->U8 { let x:[U8;3] = b"A\x00B"; x[2] }
+''')
+    (directory / "byte-guards.dew").write_text(r'''type Three = [U8;3];
+pub fn list()->U8 { let words:Three = [255u8,1,0,]; words[0] }
+pub fn empty()->U32 { "".len }
+pub fn escapes()->U32 { "\\\"\n\r\t\0\x7f".len }
+pub fn read_fixed(pos:U32)->U8 { let x:Three = b"A\x00B"; x[pos] }
+pub fn read_string(pos:I32)->U8 { "carriage\r"[pos] }
+pub fn nil_len()->U32 { let s:String = null; s.len }
+pub fn oob()->U8 { "x"[1] }
+pub fn both_len(p:Bool)->U32 { let s = if p { "hello" } else { null }; s.len+s.len }
+''')
+    with (directory / "large-literals.dew").open("wb") as stream:
+        stream.write(b'pub fn head(i:U32)->U8 { "')
+        chunk = b"x" * 65536
+        for _ in range(16):
+            stream.write(chunk)
+        stream.write(b'"[i] }\npub fn tail(i:U32)->U8 { b"A\\x00B"[i] }\n')
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
     for name in CASES:

@@ -26,8 +26,8 @@ allocates SSA homes and retains calls even when their return values fold. It
 keeps the current function's tape and replays dynamic bodies during Wasm
 emission. The current coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, and `I64`
 parameters and results, scalar comparisons, arithmetic and shifts, immutable
-local bindings, public function calls, ordinary foreign calls, and zero-argument
-private calls. The backend brackets foreign calls with the runtime's entry and
+local bindings, public and private calls, and ordinary foreign calls. The
+backend brackets foreign calls with the runtime's entry and
 exit gates. Division and remainder require a known nonzero divisor, and signed
 division also requires that overflow be ruled out.
 
@@ -44,6 +44,11 @@ references can be passed to `ref_get` and `ref_set`, stored in growable arrays,
 and used after their owner grows. Calls copy owned arrays and pass borrowed
 handles by value. `u32_pair`, `u32_low`, and `u32_high` lower to the same word
 operations used by aggregate layout.
+
+Immutable strings and fixed `[U8; N]` arrays support literals, `.len`,
+indexing, and `null` checks. The compiler stores source ranges for literals
+and streams their headers and payloads into a dedicated Wasm data segment.
+It folds known byte reads and retains null and bounds checks for dynamic reads.
 
 Structs with scalar fields, tuples with two to four scalar fields, and enums
 with unit, positional, or named scalar payloads can pass through Dew calls.

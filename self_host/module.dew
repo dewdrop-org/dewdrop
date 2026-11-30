@@ -119,6 +119,7 @@ fn store_declaration(decls: Words, symbol: Token, flags: U64, signature: U64, pa
     decls.push(0);
     decls.push(u32_low(signature)); decls.push(0); decls.push(0); decls.push(u32_high(signature));
     decls.push(0);
+    decls.push(0); decls.push(0); decls.push(0);
     0
 }
 
@@ -126,7 +127,7 @@ fn store_declaration(decls: Words, symbol: Token, flags: U64, signature: U64, pa
 // A row holds the name range, arity, visibility, body range, evaluation state,
 // folded low word, call edges, emitted index and size, parameter range, replay
 // flags, packed parameter types, folded high word, emitted type index, result
-// type and optional table of full parameter types.
+// type, optional table of full parameter types, literal links and byte effects.
 fn declaration(first: U32, limit: U32, decls: Words, error_at: Ref<U32>) -> U32 {
     var token = next_token(first, limit);
     if token.kind == 4 { return 0; }
@@ -223,7 +224,9 @@ fn declaration(first: U32, limit: U32, decls: Words, error_at: Ref<U32>) -> U32 
         ref_set(error_at, u32_low(result));
         return 4294967295u32;
     }
-    if !named_result && aggregate_type(u32_low(result)) && (visible == 2 || arity == 6 || explicit_export) {
+    let direct = u32_low(result);
+    if !named_result && ((!exposed_type(direct) && (visible == 2 || explicit_export)) ||
+        (aggregate_type(direct) && arity == 6)) {
         ref_set(error_at, start_type.start);
         return 4294967295u32;
     }
@@ -269,7 +272,11 @@ fn use_runtime(module: Words, row: U32, flags: U32) -> U32 {
     0
 }
 
-fn runtime_flags(module: Words) -> U32 { module[module[0] + module[1]] }
+fn module_info(module: Words) -> U32 { module[0] + module[1] }
+fn runtime_flags(module: Words) -> U64 {
+    let info = module_info(module);
+    u32_pair(module[info], module[info + 1])
+}
 
 fn restore_index(guarded_module: Bool) -> U32 { if guarded_module { 3u32 } else { 1u32 } }
 
@@ -332,6 +339,7 @@ fn parse_body(row: U32, module: Words, nesting: U32, tape: Words) -> U64 {
         parameter = parameter + 1;
     }
     tape[5] = tape.length; // the frame follows entry parameter normalization
+    tape[4] = module[row + 20]; // next literal when replaying the body
     let limit = module[row + 5];
     let start = module[row + 4];
     let result = block_items(u32_pair(start, limit), (module[row + 18] << 1) | 1, nesting, module, row, tape);
@@ -344,8 +352,9 @@ fn parse_body(row: U32, module: Words, nesting: U32, tape: Words) -> U64 {
 
 fn record_body_effects(tape: Words, module: Words, caller: U32) -> Bool {
     if tape[2] == 0 && tape[6] == 0 { return false; }
-    let control = tape[6] != 0;
+    let control = (tape[6] & 1) != 0;
     var flags = if control { 0u32 } else { module[caller + 14] };
+    var byte_flags = 0u32;
     var early_return = false;
     let end = tape.length;
     var row = 7u32;
@@ -353,6 +362,8 @@ fn record_body_effects(tape: Words, module: Words, caller: U32) -> Bool {
         let op = tape[row];
         if op == 4 { record_invoke(module, caller, tape[row + 1]); }
         if op == 28 { flags = flags | (1u32 << tape[row + 1]); }
+        if op == 30 || op == 32 { byte_flags = byte_flags | 1u32; }
+        if op == 31 || op == 34 { byte_flags = byte_flags | 2u32; }
         if op == 25 { early_return = true; }
         if control {
             if op == 6 || op == 8 { flags = flags | 64u32; }
@@ -364,6 +375,7 @@ fn record_body_effects(tape: Words, module: Words, caller: U32) -> Bool {
         row = row + 7;
     }
     module[caller + 14] = flags;
+    module[caller + 22] = byte_flags;
     early_return
 }
 
@@ -376,17 +388,18 @@ fn evaluate_function(row: U32, module: Words, nesting: U32) -> U32 {
     value_node(tape, 2, 0, 0, 0); // scope anchor
     let result = parse_body(row, module, nesting, tape);
     if u32_high(result) == 4294967295u32 { return u32_low(result) + 1; }
-    let tail_live = tape[6] == 0 || simplify_control(tape) != 0;
+    let tail_live = (tape[6] & 1) == 0 || simplify_control(tape) != 0;
     let initial = if tail_live { u32_low(result) } else { 0u32 };
     let early_return = record_body_effects(tape, module, row);
-    if early_return || tape[initial] != 0 || module[row + 8] != 0 || module[row + 14] != 0 { canonicalize_nodes(tape); }
+    let effects = module[row + 8] != 0 || module[row + 14] != 0 || module[row + 22] != 0;
+    if early_return || tape[initial] != 0 || effects { canonicalize_nodes(tape); }
     let result_node = unalias(tape, initial);
     let constant_result = tape[result_node] == 0 && !early_return;
     if constant_result {
         module[row + 7] = tape[result_node + 1];
         module[row + 16] = tape[result_node + 2];
     }
-    if !constant_result || module[row + 8] != 0 || module[row + 14] != 0 || recursive_function(module, row) {
+    if !constant_result || effects || recursive_function(module, row) {
         let encoding: Array<U32> = [];
         module[row + 11] = encode_scalar(tape, result_node, &encoding, row, module);
         module[row + 14] = module[row + 14] | 1u32;
@@ -402,7 +415,7 @@ fn replay_scalar(row: U32, module: Words) -> U32 {
     let result = parse_body(row, module, 0, tape);
     let encoding: Array<U32> = [];
     let view = &encoding;
-    let tail_live = tape[6] == 0 || simplify_control(tape) != 0;
+    let tail_live = (tape[6] & 1) == 0 || simplify_control(tape) != 0;
     canonicalize_nodes(tape);
     let size_bytes = encode_scalar(tape, if tail_live { u32_low(result) } else { 0u32 }, view, row, module);
     assert(size_bytes == module[row + 11]);
@@ -416,7 +429,7 @@ fn replay_scalar(row: U32, module: Words) -> U32 {
 
 fn index_symbols(module: Words) -> U32 {
     let end = module.length;
-    let count = (end - 2) / 20;
+    let count = (end - 2) / 23;
     var capacity = 2u32;
     while capacity / 2 < count { capacity = capacity * 2; }
     module[0] = end;
@@ -426,14 +439,15 @@ fn index_symbols(module: Words) -> U32 {
         module.push(0);
         cursor = cursor + 1;
     }
-    module.push(0); // module-wide runtime flags, set after reachability
+    // Runtime flags, literal list bounds, payload size, and byte memory flag.
+    module.push(0); module.push(0); module.push(0); module.push(0); module.push(0); module.push(0);
     var row = 2u32;
     while row < end {
         let first = module[row];
         let slot = find_symbol(module, first, module[row + 1]);
         if module[slot] != 0 { return first + 1; }
         module[slot] = row;
-        row = row + 20;
+        row = row + 23;
     }
     0
 }
@@ -447,11 +461,14 @@ fn plan_reachability(module: Words) -> U32 {
             module[row + 10] = 1;
             queue.push(row);
         }
-        row = row + 20;
+        row = row + 23;
     }
     var head = 0u32;
     while head < queue.length {
-        var edge = module[queue[head] + 8];
+        let caller = queue[head];
+        let status = link_function_literals(module, caller);
+        if status != 0 { return status; }
+        var edge = module[caller + 8];
         while edge != 0 {
             let target = module[edge];
             if module[target + 10] == 0 {
@@ -463,19 +480,24 @@ fn plan_reachability(module: Words) -> U32 {
         head = head + 1;
     }
     var flags = 9u32; // mark and restore
+    var byte_flags = 0u32;
     row = 2;
     while row < end {
         if module[row + 10] != 0 {
             if module[row + 3] == 2 { flags = flags | 2147483648u32; }
             else {
                 flags = flags | (module[row + 14] & 4294967294u32);
+                byte_flags = byte_flags | module[row + 22];
                 if recursive_function(module, row) { flags = flags | 6u32; }
             }
         }
-        row = row + 20;
+        row = row + 23;
     }
-    module[module[0] + module[1]] = flags;
-    var index = runtime_index(flags, 32);
+    let info = module_info(module);
+    module[info] = flags;
+    module[info + 1] = byte_flags & 1;
+    module[info + 5] = byte_flags & 2;
+    var index = runtime_index(u32_pair(flags, byte_flags & 1), 32);
     if (flags & 2147483648u32) != 0 { index = index + 1; }
     row = 2;
     while row < end {
@@ -483,7 +505,7 @@ fn plan_reachability(module: Words) -> U32 {
             module[row + 10] = index;
             index = index + 1;
         }
-        row = row + 20;
+        row = row + 23;
     }
     row = 2;
     while row < end {
@@ -491,7 +513,7 @@ fn plan_reachability(module: Words) -> U32 {
             module[row + 10] = index;
             index = index + 1;
         }
-        row = row + 20;
+        row = row + 23;
     }
     0
 }
@@ -534,14 +556,15 @@ export fn compile_scalar(limit: U32) -> U32 {
             let status = resolve_parameter_types(module, row);
             if status != 0 { return status; }
         }
-        row = row + 20;
+        row = row + 23;
     }
     row = 2;
     while row < end {
         let status = evaluate_function(row, module, 0);
         if status != 0 { return status; }
-        row = row + 20;
+        row = row + 23;
     }
-    plan_reachability(module);
+    let planned = plan_reachability(module);
+    if planned != 0 { return planned; }
     emit_module(module)
 }
