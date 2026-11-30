@@ -68,6 +68,21 @@ fn arm_case<A>(output: A&, op: i64, args: i64[8]) -> bool {
         return aarch64::branch_reg(output, operations[a], b);
     }
     if op == 11 { return aarch64::breakpoint(output, a); }
+    if op == 12 {
+        let operations = [aarch64::VectorIntegerOp.Add, aarch64::VectorIntegerOp.Subtract,
+                          aarch64::VectorIntegerOp.Multiply];
+        return aarch64::vector_integer(output, operations[a], b, c, d, e);
+    }
+    if op == 13 {
+        let operations = [aarch64::VectorBitwiseOp.And, aarch64::VectorBitwiseOp.Or,
+                          aarch64::VectorBitwiseOp.Xor];
+        return aarch64::vector_bitwise(output, operations[a], b, c, d);
+    }
+    if op == 14 {
+        let operations = [aarch64::VectorFloatOp.Add, aarch64::VectorFloatOp.Subtract,
+                          aarch64::VectorFloatOp.Multiply, aarch64::VectorFloatOp.Divide];
+        return aarch64::vector_float(output, operations[a], b, c, d, e);
+    }
     return false;
 }
 
@@ -109,6 +124,22 @@ fn rv_case<A>(output: A&, op: i64, args: i64[8]) -> bool {
     if op == 7 { return riscv::jalr(output, a, b, c); }
     if op == 8 { return riscv::upper(output, a, b, c != 0); }
     if op == 9 { return riscv::fence(output, a, b); }
+    if op == 10 { return riscv::vector_shape(output, a); }
+    if op == 11 {
+        let operations = [riscv::VectorIntegerOp.Add, riscv::VectorIntegerOp.Subtract,
+                          riscv::VectorIntegerOp.Multiply];
+        return riscv::vector_integer(output, operations[a], b, c, d);
+    }
+    if op == 12 {
+        let operations = [riscv::VectorBitwiseOp.And, riscv::VectorBitwiseOp.Or,
+                          riscv::VectorBitwiseOp.Xor];
+        return riscv::vector_bitwise(output, operations[a], b, c, d);
+    }
+    if op == 13 {
+        let operations = [riscv::VectorFloatOp.Add, riscv::VectorFloatOp.Subtract,
+                          riscv::VectorFloatOp.Multiply, riscv::VectorFloatOp.Divide];
+        return riscv::vector_float(output, operations[a], b, c, d);
+    }
     return false;
 }
 
