@@ -726,19 +726,8 @@ export fn dd_main(argc: usize, argv: [*]const [*:0]const u8) u32 {
     var mode: u32 = 0;
     var stats = false;
     if (dd_compiler_options) |options| {
-        if (argc == 0 or argc > 3) return 2;
-        var target_seen = false;
-        for (argv[1..argc]) |arg| {
-            const value = compiler_options.argument(arg) orelse return 2;
-            if (value.len != 0 and value[0] == '-') {
-                if (target_seen) return 2;
-                options.target = compiler_options.targetOption(value) orelse return 2;
-                target_seen = true;
-            } else {
-                if (options.source != null or value.len == 0) return 2;
-                options.source = arg;
-            }
-        }
+        if (argc == 0) return 2;
+        options.* = .{ .arguments = argv + 1, .count = argc - 1 };
     } else if (argc == 2) {
         if (argumentEquals(argv[1], "trap")) mode = 1 else if (argumentEquals(argv[1], "callback-trap")) mode = 2 else if (argumentEquals(argv[1], "--stats")) stats = true else return 2;
     } else if (argc != 1) return 2;

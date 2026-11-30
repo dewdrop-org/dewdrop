@@ -29,12 +29,11 @@ def run(command, expected=0, quiet=False):
         )
 
 
-def compile_self_host(compiler, target, source, output):
-    with source.open("rb") as input_file, output.open("wb") as output_file:
+def compile_self_host(compiler, target, sources, output):
+    with output.open("wb") as output_file:
         completed = subprocess.run(
-            (compiler, f"--target={target}"),
+            (compiler, f"--target={target}", *sources),
             cwd=ROOT,
-            stdin=input_file,
             stdout=output_file,
             stderr=subprocess.PIPE,
         )
@@ -68,9 +67,10 @@ def main():
 
     output = ROOT / "build/stdlib"
     output.mkdir(parents=True, exist_ok=True)
+    sources = (*LIBRARY, FIXTURE)
     source = output / "joined.dew"
     source.write_text(
-        "\n".join(path.read_text(encoding="utf-8") for path in (*LIBRARY, FIXTURE)),
+        "\n".join(path.read_text(encoding="utf-8") for path in sources),
         encoding="utf-8",
         newline="\n",
     )
@@ -91,8 +91,8 @@ def main():
         self_object = output / "stdlib.self-host.x86_64.o"
         self_executable = output / "stdlib-self-host"
         self_wasm = output / "stdlib.self-host.wasm"
-        compile_self_host(args.self_host, "x86_64", source, self_object)
-        compile_self_host(args.self_host, "wasm32", source, self_wasm)
+        compile_self_host(args.self_host, "x86_64", sources, self_object)
+        compile_self_host(args.self_host, "wasm32", sources, self_wasm)
         run((sys.executable, "scripts/link_native.py", "linux-x86_64", self_object,
              self_executable, "--zig", args.zig))
         run((args.wasm_validate, self_wasm))

@@ -12,11 +12,11 @@ from time import perf_counter
 
 import wasmtime
 
-from build_self_host import ENTRY, combined_source
+from build_self_host import combined_source, source_files
 from check_self_host_native import (
-    CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_import_graph, fixture_profile,
+    CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_source_files, fixture_profile,
 )
-from package_import_fixture import check_package_rejections, prepare_package
+from package_source_fixture import prepare_package
 
 sys.path.insert(0, str(ROOT / "runtime"))
 from wasm_host import Host
@@ -44,8 +44,9 @@ pub fn while_return(x:U32)->U32 {
 
 def run_wasi(engine, module, source, artifact, diagnostic, arguments=(), preopen=None):
     wasi = wasmtime.WasiConfig()
-    preopen = preopen or source.parent
-    wasi.argv = ["dewdrop", source.relative_to(preopen).as_posix(), *arguments]
+    sources = (source,) if isinstance(source, Path) else source
+    preopen = preopen or sources[0].parent
+    wasi.argv = ["dewdrop", *(path.relative_to(preopen).as_posix() for path in sources), *arguments]
     wasi.preopen_dir(str(preopen), "/", wasmtime.DirPerms.READ_ONLY, wasmtime.FilePerms.READ_ONLY)
     wasi.stdout_file = str(artifact)
     wasi.stderr_file = str(diagnostic)
@@ -166,27 +167,27 @@ def expect_output(result, artifact, diagnostic, expected):
 
 def check_package(compiler, fixtures, runner, directory):
     preopen = fixtures / PACKAGE_CASE
-    source = prepare_package(preopen)
+    sources = prepare_package(preopen)
     artifact = directory / "package-output"
     diagnostic = directory / "package-stderr"
 
-    def compile_file(path, target):
-        status, _ = runner(path, artifact, diagnostic, (f"--target={target}",), preopen)
+    def compile_files(paths, target):
+        status, _ = runner(paths, artifact, diagnostic, (f"--target={target}",), preopen)
         return status, artifact.read_bytes(), diagnostic.read_bytes()
 
     for target in ("wasm32", *NATIVE_TARGETS):
         suffix = "wasm" if target == "wasm32" else f"{target}.o"
         reference = fixtures / f"{PACKAGE_CASE}.{suffix}"
         with reference.open("wb") as output:
-            subprocess.run((compiler, f"--target={target}", source), stdout=output, check=True)
-        status, data, message = compile_file(source, target)
+            subprocess.run((compiler, f"--target={target}", *sources), stdout=output, check=True)
+        status, data, message = compile_files(sources, target)
         if status or message or not data or data != reference.read_bytes():
-            raise RuntimeError(f"package import {target}: status {status}, {message!r}")
+            raise RuntimeError(f"package sources {target}: status {status}, {message!r}")
     host = Host(fixtures / f"{PACKAGE_CASE}.wasm")
     exports = host.instance.exports(host.store)
-    if exports["main"](host.store) != 42 or "unused" in exports or "plus" in exports:
-        raise RuntimeError("package imports produced an incorrect program or ABI exports")
-    check_package_rejections(source, compile_file)
+    if (exports["main"](host.store) != 42 or exports["twice"](host.store, 21) != 42 or
+            "unused" in exports or "plus" in exports):
+        raise RuntimeError("package sources produced an incorrect program or ABI exports")
 
 
 def check_projection_dce(compiler, runner, directory):
@@ -272,7 +273,9 @@ def check(compiler, fixtures, output, zig):
         print(f"Dew reproduced {raw.stat().st_size:,} bytes (SHA-256 {digest})")
         print(f"Full source compiled in {native_ms:.1f} ms natively and {wasi_ms:.1f} ms under Wasmtime "
               f"with {memory // 1024:,} KiB in runtime linear memory")
-        expect_output(run(ENTRY, rebuilt, diagnostic), rebuilt, diagnostic, raw)
+        compiler_sources = tuple(source_files(executable=True))
+        preopen = ROOT / "self_host"
+        expect_output(run(compiler_sources, rebuilt, diagnostic, preopen=preopen), rebuilt, diagnostic, raw)
         for target in NATIVE_TARGETS:
             arguments = (f"--target={target}",)
             native = fixtures / f"{SELF_SOURCE}.{target}.o"
@@ -284,27 +287,25 @@ def check(compiler, fixtures, output, zig):
             elapsed = (perf_counter() - start) * 1000
             print(f"Dew reproduced the {native.stat().st_size:,}-byte {target} object under Wasmtime "
                   f"in {elapsed:.1f} ms with {memory // 1024:,} KiB in runtime linear memory")
-            expect_output(run(ENTRY, object_output, diagnostic, arguments), object_output, diagnostic, native)
+            expect_output(run(compiler_sources, object_output, diagnostic, arguments, preopen), object_output, diagnostic, native)
         check_fixtures(compiler, fixtures, run, directory)
         check_execution_fixtures(compiler, fixtures, run, directory)
-        artifact = directory / "import-output"
+        artifact = directory / "source-output"
+        project = directory / "sources"
 
-        def compile_file(source, target):
-            status, _ = run(source, artifact, diagnostic, (f"--target={target}",))
+        def compile_files(sources, target):
+            status, _ = run(sources, artifact, diagnostic, (f"--target={target}",), project)
             return status, artifact.read_bytes(), diagnostic.read_bytes()
 
-        project = directory / "imports"
-        check_import_graph(project, compile_file, ("wasm32", *NATIVE_TARGETS))
+        check_source_files(project, compile_files, ("wasm32", *NATIVE_TARGETS))
         outside = directory / "outside.dew"
-        outside.write_text("fn outside()->U32 { 42 }\n", encoding="utf-8")
-        entry = project / "escape.dew"
-        entry.write_text('import "../outside.dew"\npub fn main()->U32 { outside() }\n', encoding="utf-8")
-        status, data, message = compile_file(entry, "wasm32")
-        if status != 1 or data or b"could not open import" not in message:
+        outside.write_text("pub fn main()->U32 { 42 }\n", encoding="utf-8")
+        status, data, message = compile_files((project / ".." / outside.name,), "wasm32")
+        if status != 2 or data or b"could not open seekable source" not in message:
             raise RuntimeError(f"WASI preopen escape produced status {status} and {message!r}")
         check_package(compiler, fixtures, run, directory)
         check_projection_dce(compiler, run, directory)
-    print("File imports reproduced the flattened compiler on Wasm, x86-64 and AArch64.")
+    print("Separate source files reproduced the flattened compiler on Wasm, x86-64 and AArch64.")
 
 
 def main():

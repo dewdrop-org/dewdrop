@@ -11,7 +11,8 @@ pub fn argument(value: [*:0]const u8) ?[:0]const u8 {
 
 pub const Options = extern struct {
     target: u32 = 0,
-    source: ?[*:0]const u8 = null,
+    arguments: ?[*]const [*:0]const u8 = null,
+    count: usize = 0,
 };
 
 pub fn targetOption(option: []const u8) ?u32 {

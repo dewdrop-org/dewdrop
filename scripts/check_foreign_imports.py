@@ -80,10 +80,10 @@ uint32_t increment(uint32_t value) { return value + delta; }
     engine = wasmtime.Engine(config)
 
     for compiler, self_hosted in ((args.bootstrap, False), (args.compiler, True)):
-        def compile_source(source, target, output, status=0):
+        def compile_source(source, target, output, status=0, declarations=()):
             if self_hosted:
                 with output.open("wb") as artifact:
-                    run(compiler, f"--target={target}", source, stdout=artifact, status=status)
+                    run(compiler, f"--target={target}", source, *declarations, stdout=artifact, status=status)
             else:
                 run(compiler, target, source, output, status=status)
 
@@ -126,9 +126,13 @@ uint32_t increment(uint32_t value) { return value + delta; }
             declaration_file = ROOT / "stdlib" / ("wasi.dew" if wasi else "facet.dew")
             check = "sched_yield" if wasi else "abi_version"
             expected = 0 if wasi else 1
-            source.write_text(declaration_file.read_text() + "\n"
-                              f'pub fn main() -> U32 {{ assert({check}() == {expected}); proc_exit(42); 1 }}\n')
-            compile_source(source, "wasm32", raw)
+            main = f'pub fn main() -> U32 {{ assert({check}() == {expected}); proc_exit(42); 1 }}\n'
+            if self_hosted:
+                source.write_text(main)
+                compile_source(source, "wasm32", raw, declarations=(declaration_file,))
+            else:
+                source.write_text(declaration_file.read_text() + "\n" + main)
+                compile_source(source, "wasm32", raw)
             app = wasmtime.Module.from_file(engine, raw)
             assert {item.name for item in app.imports if item.module == namespace} == {check, "proc_exit"}
             run(*link_wasm, raw, command, *(() if wasi else ("--facet",)))
@@ -163,16 +167,28 @@ uint32_t increment(uint32_t value) { return value + delta; }
             dependency = work / "installed.dew"
             dependency.write_text(f'extern "{NAMESPACE}" {{ fn add(value: U32) -> U32 = "math.increment" }}\n')
             consumer = work / "consumer.dew"
-            consumer.write_text('import { add } from "installed.dew";\npub fn main() -> U32 { add(42) }\n')
-            compile_source(consumer, "wasm32", raw)
+            consumer.write_text('pub fn main() -> U32 { add(42) }\n')
+            compile_source(consumer, "wasm32", raw, declarations=(dependency,))
             run(*link_wasm, raw, command, "--link-module", NAMESPACE, provider)
             assert run_wasi(engine, wasmtime.Module.from_file(engine, command), work) == (42, b"", b"")
+
+        source = work / "quoted-keyword.dew"
+        source.write_text('extern "import" { fn from_host() -> U32 = "import" }\n'
+                          'pub fn main() -> U32 { from_host() }\n')
+        compile_source(source, "wasm32", raw)
+        imports = wasmtime.Module.from_file(engine, raw).imports
+        assert any(item.module == "import" and item.name == "import" for item in imports)
 
         invalid = work / "invalid.dew"
         for declaration in ('extern "" { fn f() -> U32 = "f" }',
                             'extern "host" { fn f() -> U32 = "\\x00" }',
                             'extern "host" { fn f() -> U32 = f }',
-                            'extern "host" { fn f() -> U32 = "f"'):
+                            'extern "host" { fn f() -> U32 = "f"',
+                            'extern "host" { fn f(x: Ref<Array<U8>>) -> U32 = "ds_f" }',
+                            'import "file.dew"\npub fn main() -> U32 { 42 }',
+                            'import { f } from "file.dew"\npub fn main() -> U32 { 42 }',
+                            'pub fn import() -> U32 { 42 }',
+                            'pub fn main() -> U32 { let import = 42; import }'):
             invalid.write_text(declaration)
             compile_source(invalid, "wasm32", work / "invalid.wasm", status=1)
 

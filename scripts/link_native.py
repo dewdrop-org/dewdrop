@@ -206,9 +206,8 @@ def native_link(args, work):
             obj = work / (Path(source).stem + ".o")
             if source.endswith(".zig"):
                 frame_flags = ("-fomit-frame-pointer",) if omit_frame_pointer else ()
-                run(zig, "build-obj", "-O", "ReleaseFast", "-target", triple, "-fno-stack-check",
-                    "-fno-stack-protector", *frame_flags, "--dep", "stdlib", f"-Mroot={source}",
-                    "-Mstdlib=stdlib/embedded.zig", f"-femit-bin={obj}")
+                run(zig, "build-obj", source, "-O", "ReleaseFast", "-target", triple, "-fno-stack-check",
+                    "-fno-stack-protector", *frame_flags, f"-femit-bin={obj}")
             else:
                 run(*cc, "-c", source, "-o", obj)
             compiler_objects.append(obj)

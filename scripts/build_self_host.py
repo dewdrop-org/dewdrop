@@ -9,16 +9,13 @@ import tempfile
 from self_host_matrix import HOST_PLATFORMS
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRY = ROOT / "self_host" / "compiler.dew"
+SOURCES = ROOT / "self_host" / "sources.txt"
 PLATFORMS = HOST_PLATFORMS
 
 
 def source_files(executable=False):
-    for line in ENTRY.read_text(encoding="utf-8").splitlines():
-        prefix, quote, name = line.partition('"')
-        if prefix != "import " or not quote or not name.endswith('";'):
-            raise ValueError(f"malformed bootstrap import {line!r}")
-        path = ENTRY.with_name(name[:-2])
+    for name in SOURCES.read_text(encoding="utf-8").splitlines():
+        path = SOURCES.with_name(name)
         if executable or path.name != "main.dew":
             yield path
 
@@ -35,7 +32,8 @@ def build(compiler, platform, output, zig, self_hosted=False):
         output.parent.mkdir(parents=True, exist_ok=True)
         if self_hosted:
             with obj.open("wb") as made:
-                subprocess.run((compiler, f"--target={arch}", ENTRY), stdout=made, cwd=ROOT, check=True)
+                subprocess.run((compiler, f"--target={arch}", *source_files(executable=True)),
+                               stdout=made, cwd=ROOT, check=True)
         else:
             source.write_bytes(combined_source(executable=True).encode())
             subprocess.run((compiler, arch, source, obj), cwd=ROOT, check=True)

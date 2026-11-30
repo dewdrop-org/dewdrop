@@ -20,7 +20,7 @@ EXECUTION_PROBES = (
     "generic-functions",
     "growable-arrays",
     "dot-calls",
-    "package-imports",
+    "package-sources",
     "guarded-patterns",
     "recursive-aggregates",
     "return-facts",

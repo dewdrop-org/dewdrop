@@ -45,6 +45,7 @@ fn item_end() {
 fn name() -> i64 {
     if lexer.current.kind != Identifier { fail(token_offset(), "expected a name"); }
     let token = token_offset();
+    if at("import") { fail(token, "reserved keyword"); }
     advance_token();
     token
 }
@@ -82,9 +83,7 @@ fn valid_host_utf8(bytes: const u8[:]) -> bool {
 fn host_binding_name() -> const u8[:] {
     let token = token_offset();
     if lexer.current.kind == Identifier {
-        let value = spelling(token);
-        advance_token();
-        return value;
+        return spelling(name());
     }
     if lexer.current.kind != StringLiteral { fail(token, "expected a host binding name"); }
     let word = spelling(token);
@@ -249,7 +248,7 @@ fn reserved(token: i64) -> bool {
            word == "return" || word == "if" || word == "else" || word == "while" ||
            word == "break" || word == "continue" || word == "for" || word == "in" || word == "const" || word == "native" ||
            word == "record" || word == "struct" || word == "root" || word == "fn" ||
-           word == "extern" || word == "export" || word == "callback" || word == "ref" || word == "null";
+           word == "extern" || word == "import" || word == "export" || word == "callback" || word == "ref" || word == "null";
 }
 
 fn check_top_name(token: i64) {
@@ -459,7 +458,9 @@ fn declarations() {
         let local = item.kind == Private || item.kind == Public;
         for parameter in item.parameter_count {
             let ty = resolve_type(item.parameter_types[parameter], context);
-            if !local && (is_dynamic(ty) || byte_sequence(ty) || vector_type(ty) || array_reference(ty)) {
+            let checked_array = array_reference(ty) && item.kind == Host && item.import_module == "rt" &&
+                item.import_field.len >= 3 && item.import_field[0..3] == "ds_";
+            if !local && !checked_array && (is_dynamic(ty) || byte_sequence(ty) || vector_type(ty) || array_reference(ty)) {
                 fail(item.parameter_names[parameter], "foreign and exported parameters must be scalar");
             }
             if item.receiver && parameter == 0 && ty != context.owner {

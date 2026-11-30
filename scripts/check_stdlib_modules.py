@@ -1,4 +1,4 @@
-"""Compile, link and run synthetic import consumers on Linux and WASI."""
+"""Compile, link and run standard library consumers on Linux and WASI."""
 
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -11,9 +11,27 @@ import tempfile
 import threading
 import time
 
+from build_self_host import source_files
+
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures" / "stdlib"
+
+
+LIBRARY_FILES = {
+    "bytes": ("bytes", "buffers"),
+    "codecs": ("url", "base64", "hex", "bytes"),
+    "fs": ("files", "bytes"),
+    "http": ("http", "bytes"),
+    "net": ("net", "bytes"),
+}
+
+
+def library_sources(name):
+    paths = tuple(ROOT / "stdlib" / f"{module}.dew" for module in LIBRARY_FILES.get(name, (name,)))
+    if name == "hash":
+        paths += (FIXTURES / "deps/hash_read.dew", FIXTURES / "deps/hash_write.dew")
+    return paths
 
 
 def run(argv, status=0, **kwargs):
@@ -102,7 +120,7 @@ def main():
                 command = work / f"{name}-wasi.wasm"
                 for target, output in (("x86_64", obj), ("wasm32", wasm_obj)):
                     with output.open("wb") as artifact:
-                        run((compiler, f"--target={target}", source), stdout=artifact)
+                        run((compiler, f"--target={target}", source, *library_sources(name)), stdout=artifact)
                 run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native, "--zig", args.zig))
                 run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--zig", args.zig, *link_flags))
                 run((native,), status=status, cwd=work, timeout=15)
@@ -110,29 +128,19 @@ def main():
                 print(f"{name}: passed on Linux x86-64 and WASI", flush=True)
 
         if args.check_wasi_compiler:
-            source = ROOT / "self_host/compiler.dew"
             artifact = work / "compiler.wasm"
             linked = work / "compiler-command.wasm"
             with artifact.open("wb") as output:
-                run((compiler, source), stdout=output)
+                run((compiler, *source_files(executable=True)), stdout=output)
             run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--zig", args.zig, "--compiler-host"))
-            expected = run((compiler, FIXTURES / "hash.dew"), capture_output=True).stdout
-            actual = run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", linked, "hash.dew"),
-                         cwd=FIXTURES, capture_output=True, timeout=15).stdout
+            paths = (FIXTURES / "hash.dew", *library_sources("hash"))
+            expected = run((compiler, *paths), capture_output=True).stdout
+            relative = tuple(path.relative_to(ROOT) for path in paths)
+            actual = run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", linked, *relative),
+                         cwd=ROOT, capture_output=True, timeout=15).stdout
             if actual != expected:
                 raise RuntimeError("WASI-hosted compiler produced a different hash consumer")
             print("hash: native- and WASI-hosted compilers produced identical artifacts", flush=True)
-
-        source = work / "rejected.dew"
-        for statement in (
-            'import { missing } from "std:missing";',
-            'import { table_find } from "std:hash";',
-            'import "std:hash";',
-        ):
-            source.write_text(statement + "\npub fn main() -> I32 { 42 }\n")
-            result = run((compiler, source), status=1, capture_output=True)
-            if result.stdout or b"at byte" not in result.stderr:
-                raise RuntimeError(f"expected an import diagnostic for {statement}")
 
 
 if __name__ == "__main__":

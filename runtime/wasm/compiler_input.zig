@@ -3,19 +3,15 @@ const wasi = std.os.wasi;
 const options = @import("../compiler_options.zig");
 
 var storage: [8192]u8 = undefined;
+var args: [storage.len][*:0]u8 = undefined;
 
 pub fn configure() ?options.Options {
     var arg_count: usize = 0;
     var arg_bytes: usize = 0;
-    var args: [3][*:0]u8 = undefined;
     if (wasi.args_sizes_get(&arg_count, &arg_bytes) != .SUCCESS or
         arg_count < 2 or arg_count > args.len or arg_bytes > storage.len or
         wasi.args_get(&args, &storage) != .SUCCESS) return null;
-    const target = if (arg_count == 3)
-        options.targetOption(options.argument(args[2]) orelse return null) orelse return null
-    else
-        0;
-    return .{ .source = args[1], .target = target };
+    return .{ .arguments = args[1..].ptr, .count = arg_count - 1 };
 }
 
 pub fn open(path: [:0]const u8) isize {

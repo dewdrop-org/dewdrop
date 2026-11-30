@@ -33,14 +33,11 @@ const prelude = [_][]const u8{
     "enum Option<t> {\n  None\n  Some(t)\n}\n",
     "enum Result<t, e> {\n  Ok(t)\n  Err(e)\n}\n",
 };
-const modules = @import("stdlib").modules;
 const SourceFile = struct {
-    file: isize,
-    begin: u32,
-    end: u32,
-    project: u32 = 0,
-    name_offset: usize = 0,
-    name_length: usize = 0,
+    file: isize = -1,
+    begin: u32 = 0,
+    end: u32 = 0,
+    name: []const u8 = "",
 };
 
 const SourceWindow = struct {
@@ -88,14 +85,9 @@ fn SourceBuffer(comptime T: type) type {
     };
 }
 
-var root: SourceFile = undefined;
-var root_path: [options.path_capacity]u8 = undefined;
-var import_path: [options.path_capacity]u8 = undefined;
-var root_name: []const u8 = "";
+var root: SourceFile = .{};
 var sources: SourceBuffer(SourceFile) = .{};
-var paths: SourceBuffer(u8) = .{};
 var sources_len: usize = 0;
-var paths_used: usize = 0;
 var source_windows: [source_window_count]SourceWindow = @splat(.{});
 // Most recently used first. Only a change of window needs to adjust the order.
 var source_recent: [source_window_count]*SourceWindow = recent: {
@@ -116,37 +108,94 @@ fn diagnostic(message: []const u8) void {
     _ = io.write(2, message);
 }
 
-export fn dh_source_length() callconv(abi) u32 {
-    if (wasm) dh_options = input.configure() orelse {
-        diagnostic("dewdrop: expected a source path in the preopened directory\n");
-        return invalid;
-    };
-    const file = if (dh_options.source) |path| open_root: {
-        const name = options.argument(path) orelse {
-            diagnostic("dewdrop: invalid source path length\n");
-            return invalid;
-        };
-        if (name.len == 0) {
-            diagnostic("dewdrop: empty source path\n");
-            return invalid;
+fn lastSourceEnd() u32 {
+    return if (sources_len == 0) root.end else sources.data[sources_len - 1].end;
+}
+
+fn appendSource(file: SourceFile) bool {
+    if (!sources.grow(sources_len, sources_len + 1)) return false;
+    sources.data[sources_len] = file;
+    sources_len += 1;
+    return true;
+}
+
+fn openSource(name: [:0]const u8, first: bool) bool {
+    const handle = input.open(name);
+    if (handle < 0) return false;
+    const size = input.size(handle);
+    const begin = if (first) 0 else @as(u64, lastSourceEnd()) + 1;
+    if (size < 0 or @as(u64, @intCast(size)) + begin >= invalid) {
+        input.close(handle);
+        return false;
+    }
+    const file: SourceFile = .{ .file = handle, .begin = @intCast(begin), .end = @intCast(begin + @as(u64, @intCast(size))), .name = name };
+    if (first) {
+        root = file;
+    } else if (!appendSource(file)) {
+        input.close(handle);
+        return false;
+    }
+    return true;
+}
+
+fn openSources() bool {
+    var target_seen = false;
+    var first = true;
+    if (dh_options.arguments) |arguments| {
+        for (arguments[0..dh_options.count]) |arg| {
+            const value = options.argument(arg) orelse {
+                diagnostic("dewdrop: source argument is too long\n");
+                return false;
+            };
+            if (value.len == 0) {
+                diagnostic("dewdrop: empty source path\n");
+                return false;
+            }
+            if (value[0] == '-') {
+                if (target_seen) {
+                    diagnostic("dewdrop: duplicate target option\n");
+                    return false;
+                }
+                dh_options.target = options.targetOption(value) orelse {
+                    diagnostic("dewdrop: unknown compiler option\n");
+                    return false;
+                };
+                target_seen = true;
+                continue;
+            }
+            if (!openSource(value, first)) {
+                diagnostic("dewdrop: could not open seekable source ");
+                diagnostic(value);
+                diagnostic("\n");
+                return false;
+            }
+            first = false;
         }
-        @memcpy(root_path[0..name.len], name);
-        const normalized = normalizePath(root_path[0..name.len]);
-        root_name = normalized;
-        root_path[normalized.len] = 0;
-        break :open_root input.open(root_path[0..normalized.len :0]);
-    } else if (wasm) unreachable else input.stdin();
+    }
+    if (!first) return true;
+    if (wasm) {
+        diagnostic("dewdrop: expected source paths in the preopened directory\n");
+        return false;
+    }
+    const file = input.stdin();
     const size = if (file >= 0) input.size(file) else -1;
     if (size < 0 or size >= invalid) {
-        if (file >= 0 and dh_options.source != null) input.close(file);
-        if (dh_options.source != null) {
-            diagnostic("dewdrop: could not open seekable source ");
-            diagnostic(root_name);
-            diagnostic("\n");
-        } else diagnostic("dewdrop: expected a seekable input smaller than 4 GiB on stdin\n");
+        diagnostic("dewdrop: expected a seekable input smaller than 4 GiB on stdin\n");
+        return false;
+    }
+    root = .{ .file = file, .end = @intCast(size) };
+    return true;
+}
+
+export fn dh_source_length() callconv(abi) u32 {
+    if (wasm) dh_options = input.configure() orelse {
+        diagnostic("dewdrop: expected source paths in the preopened directory\n");
+        return invalid;
+    };
+    if (!openSources()) {
+        closeSources();
         return invalid;
     }
-    root = .{ .file = file, .begin = 0, .end = @intCast(size) };
     return root.end;
 }
 
@@ -163,183 +212,31 @@ fn fileAt(offset: u32) SourceFile {
     return sources.data[@min(lo, sources_len - 1)];
 }
 
-fn fileName(file: SourceFile) []const u8 {
-    if (file.begin == 0) return root_name;
-    if (file.file < 0) {
-        const index: usize = @intCast(-1 - file.file);
-        return if (index < prelude.len) "<prelude>" else modules[index - prelude.len].name;
-    }
-    return paths.data[file.name_offset..][0..file.name_length];
-}
-
 export fn dh_source_file_end(start: u32) callconv(abi) u32 {
     const found = fileAt(start);
     return if (start == found.begin) found.end else invalid;
 }
 
-export fn dh_source_project(position: u32) callconv(abi) u32 {
-    return fileAt(position).project;
-}
-
 export fn dh_source_prelude(index: u32) callconv(abi) u32 {
     if (index >= prelude.len) return 0;
-    return installEmbedded(index, prelude[index].len, true);
-}
-
-fn installEmbedded(index: usize, length: usize, shared: bool) u32 {
-    const previous = if (sources_len == 0) root.end else sources.data[sources_len - 1].end;
-    const size: u32 = @intCast(length);
-    if (previous >= invalid - size - 1 or !sources.grow(sources_len, sources_len + 1)) return 0;
+    const size: u32 = @intCast(prelude[index].len);
+    const previous = lastSourceEnd();
+    if (previous >= invalid - size - 1) return 0;
     const first = previous + 1;
-    sources.data[sources_len] = .{
+    if (!appendSource(.{
         .file = -1 - @as(isize, @intCast(index)),
         .begin = first,
         .end = first + size,
-        .project = if (shared) invalid else first,
-    };
-    sources_len += 1;
+        .name = "<prelude>",
+    })) return 0;
     return first;
 }
 
-fn importEmbedded(name: []const u8, package: u32) u32 {
-    if (package == 0) return importError("expected a selective standard library import ", name);
-    for (modules, 0..) |module, index| {
-        if (!std.mem.eql(u8, module.name, name)) continue;
-        const id = prelude.len + index;
-        const key = -1 - @as(isize, @intCast(id));
-        for (sources.data[0..sources_len]) |file| {
-            if (file.file == key) return file.project;
-        }
-        const project = installEmbedded(id, module.source.len, false);
-        if (project == 0) return importError("could not store standard library import ", name);
-        return project;
-    }
-    return importError("unknown standard library module ", name);
-}
-
-export fn dh_source_is_stdlib(position: u32) callconv(abi) u32 {
-    return @intFromBool(fileAt(position).file < -@as(isize, prelude.len));
-}
-
-export fn dh_source_can_import(project: u32, first: u32, end: u32) callconv(abi) u32 {
-    const file = fileAt(project);
-    if (file.file >= 0) return 1;
-    const index: usize = @intCast(-1 - file.file);
-    if (index < prelude.len) return 1;
-    var names = std.mem.tokenizeScalar(u8, modules[index - prelude.len].exports, ' ');
-    while (names.next()) |name| {
-        if (end - first != name.len) continue;
-        for (name, 0..) |byte, offset| {
-            if (sourceWindow(first + @as(u32, @intCast(offset)))[0] != byte) break;
-        } else return 1;
-    }
-    return 0;
-}
-
-fn normalizePath(bytes: []u8) []u8 {
-    if (windows) for (bytes) |*byte| {
-        if (byte.* == '\\') byte.* = '/';
-    };
-    const volume = if (windows) std.fs.path.diskDesignatorWindows(bytes).len else 0;
-    const absolute = volume < bytes.len and bytes[volume] == '/';
-    const prefix = volume + @as(usize, @intFromBool(absolute));
-    var out = prefix;
-    var floor = prefix;
-    var parts = std.mem.tokenizeScalar(u8, bytes[prefix..], '/');
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, ".")) continue;
-        const parent = std.mem.eql(u8, part, "..");
-        if (parent and out > floor) {
-            out = if (std.mem.lastIndexOfScalar(u8, bytes[floor..out], '/')) |separator| floor + separator else floor;
-            continue;
-        }
-        if (parent and absolute) continue;
-        if (out > prefix) {
-            bytes[out] = '/';
-            out += 1;
-        }
-        @memmove(bytes[out..][0..part.len], part);
-        out += part.len;
-        if (parent) floor = out;
-    }
-    if (out == 0) {
-        bytes[0] = '.';
-        return bytes[0..1];
-    }
-    return bytes[0..out];
-}
-
-fn importError(message: []const u8, name: []const u8) u32 {
-    diagnostic("dewdrop: ");
-    diagnostic(message);
-    diagnostic(name);
-    diagnostic("\n");
-    return invalid;
-}
-
-export fn dh_source_import(start: u32, end: u32, package: u32) callconv(abi) u32 {
-    const parent = fileAt(start);
-    const parent_name = fileName(parent);
-    const parent_end = if (std.mem.lastIndexOfScalar(u8, parent_name, '/')) |slash| slash + 1 else if (windows) std.fs.path.diskDesignatorWindows(parent_name).len else 0;
-    const path = &import_path;
-    const length = end - start;
-    if (length == 0 or length >= path.len - parent_end)
-        return importError("invalid import path length", "");
-    @memcpy(path[0..parent_end], parent_name[0..parent_end]);
-    var copied: usize = 0;
-    while (copied < length) {
-        const view = sourceWindow(start + @as(u32, @intCast(copied)));
-        const count = @min(view.len, length - copied);
-        @memcpy(path[parent_end + copied ..][0..count], view[0..count]);
-        copied += count;
-    }
-    const relative = path[parent_end..][0..length];
-    if (std.mem.startsWith(u8, relative, "std:")) return importEmbedded(relative, package);
-    if (parent.file < 0) return importError("expected a standard library dependency ", relative);
-    if (relative[0] == '/' or std.mem.indexOfAny(u8, relative, "\\:\"\x00\r\n") != null)
-        return importError("expected a relative import path with forward slashes", "");
-    const name = normalizePath(path[0 .. parent_end + length]);
-    if ((package != 0 or parent.project == 0) and std.mem.eql(u8, root_name, name)) return 0;
-    for (sources.data[0..sources_len]) |file| {
-        const candidate = if (package != 0) file.begin == file.project else file.project == parent.project;
-        if (candidate and std.mem.eql(u8, fileName(file), name)) return file.project;
-    }
-
-    path[name.len] = 0;
-    const file = input.open(path[0..name.len :0]);
-    if (file < 0) return importError("could not open import ", name);
-    const size = input.size(file);
-    const previous = if (sources_len == 0) root.end else sources.data[sources_len - 1].end;
-    if (size < 0 or size >= invalid - @as(u64, previous) - 1) {
-        input.close(file);
-        return importError("invalid input size for import ", name);
-    }
-    if (!sources.grow(sources_len, sources_len + 1) or paths_used > std.math.maxInt(usize) - name.len or
-        !paths.grow(paths_used, paths_used + name.len))
-    {
-        input.close(file);
-        return importError("could not store import ", name);
-    }
-    @memcpy(paths.data[paths_used..][0..name.len], name);
-    sources.data[sources_len] = .{
-        .file = file,
-        .begin = previous + 1,
-        .end = previous + 1 + @as(u32, @intCast(size)),
-        .project = if (package != 0) previous + 1 else parent.project,
-        .name_offset = paths_used,
-        .name_length = name.len,
-    };
-    sources_len += 1;
-    paths_used += name.len;
-    return sources.data[sources_len - 1].project;
-}
-
 fn closeSources() void {
-    if (dh_options.source != null) input.close(root.file);
+    if (root.name.len != 0) input.close(root.file);
     for (sources.data[0..sources_len]) |file| {
         if (file.file >= 0) input.close(file.file);
     }
-    paths.free();
     sources.free();
 }
 
@@ -355,7 +252,7 @@ fn refill(window: *SourceWindow, offset: u32) void {
         diagnostic("dewdrop: source offset out of range\n");
         io.exit(2);
     }
-    // Keep fewer pages resident for small imports and keep full reads for large scans.
+    // Keep fewer pages resident for small files and keep full reads for large scans.
     const file_size = file.end - file.begin;
     const window_size: u32 = if (file.begin != 0 and file_size <= source_window_count * source_window_size)
         small_source_window_size
@@ -365,7 +262,7 @@ fn refill(window: *SourceWindow, offset: u32) void {
     const limit = @min(window_size, file.end - first);
     if (file.file < 0) {
         const index: usize = @intCast(-1 - file.file);
-        const embedded = if (index < prelude.len) prelude[index] else modules[index - prelude.len].source;
+        const embedded = prelude[index];
         @memcpy(window.bytes[0..limit], embedded[first - file.begin ..][0..limit]);
         window.first = first;
         window.extent = limit;
@@ -585,7 +482,7 @@ export fn dh_compile_error(position: u32) callconv(abi) u32 {
     }
     diagnostic("dewdrop: unsupported or invalid source at byte ");
     diagnostic(digits[begin..]);
-    const name = fileName(file);
+    const name = file.name;
     if (name.len != 0) {
         diagnostic(" in ");
         diagnostic(name);

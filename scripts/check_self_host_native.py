@@ -14,14 +14,14 @@ import sys
 import tempfile
 import time
 
-from build_self_host import ENTRY, source_files
-from package_import_fixture import check_package_rejections
+from build_self_host import source_files
+from package_source_fixture import package_sources
 from self_host_matrix import EXECUTION_PROBES, SELF_HOST_NATIVE_TARGETS
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
 NATIVE_TARGETS = SELF_HOST_NATIVE_TARGETS
-PACKAGE_CASE = "package-imports"
+PACKAGE_CASE = "package-sources"
 REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
                  "generic-functions", "growable-arrays", "dot-calls", "guarded-patterns",
                  "recursive-aggregates", "return-facts", "generic-matrix", "pattern-edges",
@@ -34,6 +34,10 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "mutable-loops", "numeric-checks", "private-argument-facts", "float-literals", "float-folding", "float-scalars",
          "unit-results")
 REJECTED = {
+    "source-import": ('import "file.dew";\npub fn main()->U32 { 42 }', "import"),
+    "selective-import": ('import { helper } from "file.dew";\npub fn main()->U32 { 42 }', "import"),
+    "reserved-import-function": ("pub fn import()->U32 { 42 }", "import"),
+    "reserved-import-binding": ("pub fn main()->U32 { let import=42; import }", "import=42"),
     "malformed-host-utf8": ('extern fn bad(x:U32)->U32 = "bad-\\xff"."field";\n'
                             'pub fn main()->U32 { bad(1) }\n', '"bad-\\xff"'),
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
@@ -120,45 +124,45 @@ def fixture_profile(name, target):
     return f"--target={target}-fp16" if name == "simd-fp16" else f"--target={target}"
 
 
-def check_import_graph(directory, compile_file, targets):
+def check_source_files(directory, compile_files, targets):
     library = directory / "lib"
     library.mkdir(parents=True)
-    entry = directory / "import root.dew"
-    comment = "//" + "x" * (65522 - 3) + "\n"
-    main = "pub fn main()->U32 { answer_from_import() }\n"
-    answer = "fn answer_from_import()->U32 { base() + 2 }"
+    entry = directory / "entry point.dew"
+    empty = directory / "empty.dew"
+    part = library / "part.dew"
+    data = directory / "donnée.dew"
+    main = "pub fn main()->U32 { answer() }\n"
+    answer = "fn answer()->U32 { base() + 2 }"
     base = "fn base()->U32 { 40 }// end of file"
-    entry.write_text(comment + 'import "lib/part.dew";\nimport "./lib/../lib/part.dew"\n'
-                     'import "empty.dew"\n' + main, encoding="utf-8", newline="\n")
-    dependency_imports = 'import "../import root.dew"\nimport "../donnée.dew"\n'
-    # Split the imported declaration's name across the 32 KiB source window.
-    padding = "//" + "x" * (32760 - len(dependency_imports.encode("utf-8"))) + "\n"
-    (library / "part.dew").write_text(dependency_imports + padding + answer, encoding="utf-8", newline="\n")
-    (directory / "donnée.dew").write_text(base, encoding="utf-8")
-    (directory / "empty.dew").touch()
+    entry.write_text(main, encoding="utf-8")
+    empty.touch()
+    # Split the second declaration's name across a source window boundary.
+    padding = "//" + "x" * 32759 + "\n"
+    part.write_text(padding + answer, encoding="utf-8")
+    data.write_text(base, encoding="utf-8")
     flattened = directory / "flattened.dew"
     flattened.write_text(main + answer + "\n" + base, encoding="utf-8")
     for target in targets:
-        status, expected, diagnostic = compile_file(flattened, target)
-        observed = compile_file(entry, target)
+        status, expected, diagnostic = compile_files((flattened,), target)
+        observed = compile_files((entry, empty, part, data), target)
         if status or diagnostic or not expected or observed != (0, expected, b""):
-            raise RuntimeError(f"{target}: import output diverged, status {observed[0]}, {observed[2]!r}")
+            raise RuntimeError(f"{target}: multiple sources diverged, status {observed[0]}, {observed[2]!r}")
 
-    (directory / "incomplete.dew").write_text("fn unfinished()->U32 {", encoding="utf-8")
-    (directory / "tail.dew").write_text("42 }", encoding="utf-8")
-    failures = {
-        "missing": ('import "absent.dew"\n', b"could not open import", b"missing.dew\n"),
-        "absolute": ('import "/outside.dew"\n', b"relative import path", b"absolute.dew\n"),
-        "alias": ('import "empty.dew" as library\n', b"invalid source", b"alias.dew\n"),
-        "in-function": ('fn bad()->U32 { import "empty.dew"; 42 }\n', b"invalid source", b"in-function.dew\n"),
-        "file-boundary": ('import "incomplete.dew"\nimport "tail.dew"\n', b"invalid source", b"incomplete.dew\n"),
-    }
-    for name, (text, message, location) in failures.items():
-        source = directory / (name + ".dew")
-        source.write_text(text + main, encoding="utf-8")
-        status, artifact, diagnostic = compile_file(source, "wasm32")
-        if status != 1 or artifact or message not in diagnostic or not diagnostic.endswith(location):
-            raise RuntimeError(f"{name}: expected import source diagnostic, status {status}, {diagnostic!r}")
+    incomplete = directory / "incomplete.dew"
+    tail = directory / "tail.dew"
+    duplicate = directory / "duplicate.dew"
+    incomplete.write_text("fn unfinished()->U32 {", encoding="utf-8")
+    tail.write_text("42 }", encoding="utf-8")
+    duplicate.write_text(base, encoding="utf-8")
+    failures = (
+        ((entry, directory / "absent.dew"), 2, b"could not open seekable source", b"absent.dew"),
+        ((incomplete, tail), 1, b"invalid source", b"incomplete.dew"),
+        ((entry, part, data, duplicate), 1, b"invalid source", b"duplicate.dew"),
+    )
+    for sources, expected_status, message, location in failures:
+        status, artifact, diagnostic = compile_files(sources, "wasm32")
+        if status != expected_status or artifact or message not in diagnostic or not diagnostic.endswith(location + b"\n"):
+            raise RuntimeError(f"{location!r}: expected source diagnostic, status {status}, {diagnostic!r}")
 
 
 def prepare_floats(directory):
@@ -645,7 +649,8 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
         names = (*CASES, SELF_SOURCE) if rebuild else CASES
         cases = [(name, directory / f"{name}.dew", name + ".wasm", ()) for name in names]
         combined = directory / f"{SELF_SOURCE}.dew"
-        package = directory / PACKAGE_CASE / "app" / "main.dew"
+        compiler_sources = tuple(source_files(executable=True))
+        package = package_sources(directory / PACKAGE_CASE)
         cases.extend((f"{SELF_SOURCE}-{target}", combined, f"{SELF_SOURCE}.{target}.o", (f"--target={target}",))
                      for target in targets)
         if rebuild:
@@ -653,10 +658,10 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
                          for name in REBUILD_CASES)
             for target in ("wasm32", *targets):
                 suffix = "wasm" if target == "wasm32" else f"{target}.o"
-                cases.append((f"{SELF_SOURCE}-imports-{target}", ENTRY, f"{SELF_SOURCE}.{suffix}",
-                              (f"--target={target}", ENTRY)))
-                cases.append((f"{PACKAGE_CASE}-{target}", package, f"{PACKAGE_CASE}.{suffix}",
-                              (f"--target={target}", package)))
+                cases.append((f"{SELF_SOURCE}-sources-{target}", combined, f"{SELF_SOURCE}.{suffix}",
+                              (f"--target={target}", *compiler_sources)))
+                cases.append((f"{PACKAGE_CASE}-{target}", package[0], f"{PACKAGE_CASE}.{suffix}",
+                              (f"--target={target}", *package)))
         cases.extend((f"{name}-{target}", directory / f"{name}.dew", f"{name}.{target}.o",
                       (fixture_profile(name, target),))
                      for target in targets for name in REBUILD_CASES)
@@ -669,12 +674,8 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
                     raise RuntimeError(f"{key}: compiler status {status}, diagnostic {diagnostic!r}, "
                                        f"expected {len(expected)} artifact bytes")
                 measurements.append((elapsed, rss))
-            input_bytes = source.stat().st_size
-            if source == ENTRY:
-                input_bytes += sum(path.stat().st_size for path in source_files(executable=True))
-            elif source == package:
-                input_bytes += sum(path.stat().st_size for path in package.parent.parent.glob("*/package.dew"))
-                input_bytes += (package.parent.parent / "math" / "math.dew").stat().st_size
+            paths = [argument for argument in arguments if isinstance(argument, Path)]
+            input_bytes = sum(path.stat().st_size for path in paths or [source])
             report[key] = {
                 "input_bytes": input_bytes,
                 "output_bytes": len(expected),
@@ -690,14 +691,12 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
                 if status != 1 or actual.stat().st_size or not re.search(expected_position, diagnostic):
                     raise RuntimeError(f"{name} {arguments}: invalid module produced status {status} and {diagnostic!r}")
 
-        def compile_file(source, target):
-            status, _, _, diagnostic = run((*launcher, compiler, f"--target={target}", source),
-                                           source, actual, monitor)
+        def compile_files(sources, target):
+            status, _, _, diagnostic = run((*launcher, compiler, f"--target={target}", *sources),
+                                           sources[0], actual, monitor)
             return status, actual.read_bytes(), diagnostic
 
-        check_import_graph(Path(tmp) / "imports", compile_file, ("wasm32", *targets))
-        if rebuild:
-            check_package_rejections(package, compile_file)
+        check_source_files(Path(tmp) / "sources", compile_files, ("wasm32", *targets))
     if probe:
         for arguments, status, diagnostic in (((), 0, b""), (("trap",), 70, b"trap: division by zero\n"),
                                               (("callback-trap",), 70, b"trap: signed division overflow\n")):

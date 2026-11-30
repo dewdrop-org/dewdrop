@@ -127,8 +127,8 @@ _check-self-host-fp:
             --compiler {{ quote(SELF_REBUILD / "dewdrop-native") }} --cc {{ quote(CC) }}; \
     fi
 
-check-synthetic-stdlib *modules: self-host
-    {{ quote(PYTHON) }} scripts/check_synthetic_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }} {{ modules }}
+check-stdlib-modules *modules: self-host
+    {{ quote(PYTHON) }} scripts/check_stdlib_modules.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }} {{ modules }}
 
 check-foreign-imports: self-host
     {{ quote(PYTHON) }} scripts/check_foreign_imports.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }}

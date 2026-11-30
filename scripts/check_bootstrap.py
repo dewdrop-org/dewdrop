@@ -99,20 +99,8 @@ class Stage(Host):
     def host_source_name_equal(self, _caller, first, other, length):
         return int(self.source[first:first + length] == self.source[other:other + length])
 
-    def host_source_import(self, _caller, _first, _end, _package):
-        return -1
-
     def host_source_file_end(self, _caller, first):
         return self.prelude_ends.get(first, -1)
-
-    def host_source_project(self, _caller, _position):
-        return 0
-
-    def host_source_is_stdlib(self, _caller, _position):
-        return 0
-
-    def host_source_can_import(self, _caller, _project, _first, _end):
-        return 1
 
     def host_source_prelude(self, _caller, index):
         if index >= len(PRELUDE):
