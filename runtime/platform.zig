@@ -23,6 +23,12 @@ pub inline fn threadKey() usize {
     return dd_os_thread_key();
 }
 
+pub fn allocateScratch(size: usize) ?[*]u8 {
+    const linux = @import("std").os.linux;
+    const result = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    return if (linux.errno(result) == .SUCCESS) @ptrFromInt(result) else null;
+}
+
 pub fn resizeScratch(address: [*]u8, old_size: usize, new_size: usize) ?[*]u8 {
     const linux = @import("std").os.linux;
     const result = linux.mremap(address, old_size, new_size, .{ .MAYMOVE = true }, null);

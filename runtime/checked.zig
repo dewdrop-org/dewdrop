@@ -64,7 +64,9 @@ const Slot = struct {
                 }
             }
         }
-        const buffer = if (wasm) platform.allocateScratch(extent) orelse trap("array storage exhausted") else buffer: {
+        const buffer = if (wasm or platform_target.os.tag == .linux)
+            platform.allocateScratch(extent) orelse trap("array storage exhausted")
+        else buffer: {
             const reservation = platform.reserve(extent, false) orelse trap("array storage exhausted");
             if (!platform.commit(reservation, extent, false)) trap("array commit failed");
             break :buffer reservation;
