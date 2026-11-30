@@ -17,6 +17,7 @@ import control;
 import loop_rewrites;
 import verify;
 import effect_proofs;
+import range_proofs;
 import folding;
 import peepholes;
 import value_rewrites;

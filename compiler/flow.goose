@@ -169,7 +169,8 @@ fn propagate_flow(id: i64, use_module_facts: bool) {
             let value = instruction_info[action].result;
             if value >= 0 {
                 let stored = slot_definition(action);
-                let fact = if use_module_facts { module_fact(id, node) } else { FlowFact {} };
+                var fact = if use_module_facts { module_fact(id, node) } else { FlowFact {} };
+                if fact.kind == FlowBottom { fact = range_flow(node, block_id, action); }
                 update_flow(value, if fact.kind != FlowBottom { fact }
                                    else if stored >= 0 { flow_facts[stored] } else { transfer_flow(node) });
             }

@@ -445,6 +445,12 @@ fn proven_guard(node: InstructionNode, block_id: i64, index: i64) -> bool {
     let left, left_known = known_folded_bits(operand(node, 0));
     if node.op == CheckNonZero || node.op == CheckTrue {
         if left_known && left != 0 { return true; }
+        if node.op == CheckNonZero {
+            let value = operand(node, 0);
+            let ty = values[value].ty;
+            let test = RangeTest { value, NotEqual, ordered_integer(ty, 0) };
+            if range_proven(test, block_id, index) { return true; }
+        }
         if node.op == CheckTrue {
             let compare = definition(operand(node, 0));
             if compare.op == LessEqual && compare.a == 0 && integer_type(values[operand(compare, 0)].ty) {
@@ -457,6 +463,10 @@ fn proven_guard(node: InstructionNode, block_id: i64, index: i64) -> bool {
     } else if node.op == CheckBounds {
         let length, known = known_folded_bits(operand(node, 1));
         if known && ((left_known && left < length) || upper_bound(operand(node, 0)) < length) { return true; }
+        let value = operand(node, 0);
+        if known && !signed_type(values[value].ty) && range_proven(RangeTest { value, Less, length }, block_id, index) {
+            return true;
+        }
     } else {
         let ty = values[key.left].ty;
         let right, right_known = known_folded_bits(operand(node, 1));
@@ -673,6 +683,7 @@ fn analyze_function_flow(id: i64, use_module_facts: bool) {
         for index in item.phi_count { phi_positions[phi_values[item.phi_first + index]] = index; }
     }
     estimate_known_bits(false);
+    index_range_assertions();
     propagate_flow(id, use_module_facts);
 }
 
