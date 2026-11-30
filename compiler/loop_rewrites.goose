@@ -85,7 +85,7 @@ fn optimize_while(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i64, tok
     if step == 1 && compare.op == Less && reduce_scaled_index(shape, head_id, body_id, token) { return false; }
     if step != 1 || compare.op != Less || (ty != Int && ty != Signed) { return false; }
     if ty == Int && vectorize_byte_loop(shape, token) { return true; }
-    return unroll_loop(shape);
+    return unroll_loop(shape, done, token);
 }
 
 fn reduce_scaled_index(shape: CountedLoop, head_id: i64, body_id: i64, token: i64) -> bool {
@@ -202,18 +202,66 @@ fn loop_value(value: i64, prefix: i64, mapped: const i64[LoopValueLimit]&) -> i6
     return translated;
 }
 
-fn unroll_loop(shape: CountedLoop) -> bool {
+fn clone_loop_iteration(prefix: i64, clones: const LoopInstruction[:], carried: const i64[:], mapped: i64[LoopValueLimit]&) {
+    for instruction in clones {
+        var args = [0; 6];
+        let node = instruction.node;
+        for ordinal in node.count { args[ordinal] = loop_value(instruction.args[ordinal], prefix, mapped); }
+        let result = append_instruction(node.op, instruction.ty, args[..node.count], node.a, node.b, instruction.source);
+        if result >= 0 { mapped[instruction.result - prefix] = result; }
+    }
+    var next = [-1; LoopPhiLimit];
+    for value, slot in carried { next[slot] = loop_value(value, prefix, mapped); }
+    for slot in carried.len { mapped[slot] = next[slot]; }
+}
+
+fn peel_unrolled_tail(shape: CountedLoop, done: i64, clones: const LoopInstruction[:], carried: const i64[:],
+                     labels: const i64[:], runtime_bound: bool, token: i64) {
+    begin_block(done);
+    use_phis(done);
+    var mapped = [-1; LoopValueLimit];
+    for label, slot in labels { mapped[slot] = bindings[label].value; }
+    if !runtime_bound {
+        clone_loop_iteration(shape.prefix.values_count, clones, carried, mapped);
+        for label, slot in labels { bindings[label].value = mapped[slot]; }
+        return;
+    }
+
+    let odd = append_instruction(BitAnd, Int, [shape.limit, constant(1, token)], 0, 0, token);
+    let test = append_instruction(NotEqual, Bool, [odd, constant(0, token)], 0, 0, token);
+    let yes = new_block();
+    let no = new_block();
+    let join = new_block();
+    let state = snapshot(bindings.len);
+    snapshot_phis(join, state);
+    branch(test, yes, no, token);
+    begin_block(yes);
+    clone_loop_iteration(shape.prefix.values_count, clones, carried, mapped);
+    for label, slot in labels { bindings[label].value = mapped[slot]; }
+    connect(join, snapshot(state.count), token);
+    begin_block(no);
+    connect(join, state, token);
+    saved_values.resize(state.first);
+    begin_block(join);
+    use_phis(join);
+}
+
+fn unroll_loop(shape: CountedLoop, done: i64, token: i64) -> bool {
     let prefix = shape.prefix;
     let head = shape.head;
     let body = shape.body;
     let start, known_start = known_bits(edge_values[shape.entry_jump.b + shape.index_slot]);
     let end, known_end = known_bits(shape.limit);
-    if !known_start || !known_end || (values[shape.index].ty == Signed && (start > 2147483647 || end > 2147483647)) {
+    let runtime_bound = !known_end;
+    let ty = values[shape.index].ty;
+    if !known_start || (runtime_bound && (start != 0 || ty != Int || shape.limit >= prefix.values_count)) ||
+       (ty == Signed && (start > 2147483647 || end > 2147483647)) {
         return false;
     }
     let trips = if start < end { end - start } else { 0 };
-    let partial = trips > UnrollLimit;
-    if partial && (trips & 1 != 0 || head.phi_count > 8) { return false; }
+    let partial = runtime_bound || trips > UnrollLimit;
+    let peel = runtime_bound || (partial && trips & 1 != 0);
+    if partial && head.phi_count > (if runtime_bound { 4 } else { 8 }) { return false; }
     for index in head.first..(head.end - 2) {
         if tape[index].op != Constant { return false; }
     }
@@ -232,11 +280,15 @@ fn unroll_loop(shape: CountedLoop) -> bool {
     }
     let count = body.end - body.first - 1;
     var operations = 0;
+    var simple_prefix = true;
     for offset in count {
         let index = body.first + offset;
         let node = tape[index];
         if !unrollable(node.op) { return false; }
-        if node.op != Constant { operations++; }
+        if node.op != Constant {
+            operations++;
+            if (node.op < Add || node.op > Multiply) || !integer_type(values[operand(node, 0)].ty) { simple_prefix = false; }
+        }
         let info = instruction_info[index];
         let result = info.result as i64;
         var args = [0; 6];
@@ -254,11 +306,14 @@ fn unroll_loop(shape: CountedLoop) -> bool {
         let value = carried[slot];
         if value >= prefix.values_count && !available[value - prefix.values_count] { return false; }
     }
+    let prefix_peel = peel && !runtime_bound && simple_prefix && count <= LoopHoistSlots;
     if partial {
-        if operations > 12 { return false; }
-        // An even number of trips makes every second copy executable. The
-        // original body runs first and supplies the cloned body's inputs.
-        for slot in head.phi_count { mapped[slot] = carried[slot]; }
+        // Leave tiny runtime loops alone when the remainder branch costs
+        // more than the loop control saved on short inputs.
+        if runtime_bound && operations < 3 { return false; }
+        if operations > (if runtime_bound { 8 } else { 12 }) { return false; }
+        // The doubled body runs up to an even trip count. Its original
+        // iteration supplies the cloned iteration's input values.
         let tail = body.end - 1;
         let update = edge_values[shape.backedge.b + shape.index_slot];
         let body_id = values[update].block_id;
@@ -269,25 +324,40 @@ fn unroll_loop(shape: CountedLoop) -> bool {
         blocks[shape.backedge.a].inbound--;
         blocks[body_id].end = -1;
         current = body_id;
+        if prefix_peel {
+            let first_new = tape.len;
+            clone_loop_iteration(prefix.values_count, clones[..count], carried[..head.phi_count], mapped);
+            for row in tape.len - first_new {
+                move_instruction_before(first_new + row, prefix.instructions + row, prefix.entry);
+            }
+            let arguments = tape[blocks[prefix.entry].end - 1].b;
+            for slot in head.phi_count { edge_values[arguments + slot] = mapped[slot]; }
+        } else if peel {
+            let first_new = tape.len;
+            let limit = if runtime_bound {
+                let mask = constant(4294967294, token);
+                append_instruction(BitAnd, Int, [shape.limit, mask], 0, 0, token)
+            } else { scalar_constant(ty, end - 1, token) };
+            tape[head.end - 2].b = limit as u32;
+            for row in (if runtime_bound { 2 } else { 1 }) {
+                move_instruction_before(first_new + row, prefix.instructions + row, prefix.entry);
+            }
+        }
+        for slot in head.phi_count { mapped[slot] = carried[slot]; }
     } else { replace_loop(prefix); }
-    var next = [-1; LoopPhiLimit];
     let copies = if partial { 1 as u64 } else { trips };
     for iteration in copies {
-        for offset in count {
-            let instruction = clones[offset];
-            var args = [0; 6];
-            let node = instruction.node;
-            for ordinal in node.count { args[ordinal] = loop_value(instruction.args[ordinal], prefix.values_count, mapped); }
-            let result = append_instruction(node.op, instruction.ty, args[..node.count], node.a, node.b, instruction.source);
-            if result >= 0 { mapped[instruction.result - prefix.values_count] = result; }
-        }
-        for slot in head.phi_count { next[slot] = loop_value(carried[slot], prefix.values_count, mapped); }
-        for slot in head.phi_count { mapped[slot] = next[slot]; }
+        clone_loop_iteration(prefix.values_count, clones[..count], carried[..head.phi_count], mapped);
     }
     if partial {
         let first = edge_values.len;
         for slot in head.phi_count { edge_values.push(mapped[slot]); }
         append_instruction(Jump, 0, [], shape.backedge.a, first, clones[0].source, head.phi_count);
+        if peel && !prefix_peel {
+            peel_unrolled_tail(shape, done, clones[..count], carried[..head.phi_count], labels[..head.phi_count],
+                               runtime_bound, token);
+            return true;
+        }
         return false; // Keep the loop and its original exit.
     }
     for slot in head.phi_count { bindings[labels[slot]].value = mapped[slot]; }
