@@ -83,15 +83,20 @@ Raw bytes copy directly from the source window. Escaped and listed bytes use
 one source checkpoint per 256 decoded bytes so constant reads can seek near
 their index. Dynamic reads retain null and bounds checks.
 
-Structs with scalar fields, tuples with two to four scalar fields, and enums
-with unit, positional, or named scalar payloads can pass through Dew calls.
-These layouts support floating-point fields and preserve their bits in storage.
-Arguments are copied into a call-scoped scratch frame. Results use
-caller-owned slots. The compiler forwards eligible local fields on its tape
-and retains the checked allocation. Exhaustive `match` supports scalar cases,
-comma-separated scalar alternatives, unit variants, and positional enum
-payload bindings. Nested aggregate layouts, nested patterns, and locals first
-read before a call and then accessed after it still require lowering.
+Structs and enum payloads can nest structs, enums, and tuples with two to four
+scalar fields. Layout resolution handles forward declarations and aliases.
+Scalar fields preserve their bits in storage, including floats. Arguments are
+copied into a call-scoped scratch frame and results use caller-owned slots.
+Field reads can forward SSA values or use offsets into an existing object.
+The compiler tracks which nested copies need storage and retains the checked
+allocations. Aggregate values can also flow through conditionals, mutable
+locals, and match results.
+
+Exhaustive `match` supports scalar cases, comma-separated scalar alternatives,
+unit variants, and nested tuple, struct, and enum patterns. Named patterns
+can omit fields with `...`. A variant that tests part of its payload still
+needs a covering arm. Recursive layouts and generic types still need lowering
+in the Dew-written compiler.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
@@ -103,4 +108,5 @@ output formats and saves its artifacts under `build/self-rebuild/`.
 rebuilds all three outputs with that executable, and runs the native probe.
 The GitHub workflow runs those comparisons with Dew-generated executables on
 all five target runners and saves elapsed time and peak RSS. It also executes
-the baseline SIMD fixtures on each native runner and under Wasmtime.
+the baseline SIMD and nested aggregate fixtures on each native runner and
+under Wasmtime.

@@ -17,7 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
 NATIVE_TARGETS = ("x86_64", "aarch64")
-SIMD_CASES = ("simd-lanes", "simd-loops", "simd-fp16")
+REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -29,9 +29,11 @@ REJECTED = {
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
     "mixed-operands": ("pub fn invalid(a:U32, b:U64)->U64 { a + b }\n", None),
     "duplicate-field": ("struct Pair { x:U32; y:Bool }\npub fn invalid()->Bool { Pair::{ x:1; x:2 }.y }\n", None),
-    "reused-local-record": ("struct Counter { n:U32 }\nextern fn read()->U32;\n"
-                            "pub fn unsupported()->U32 { let value = Counter::{ n:1 };\n"
-                            "let initial = value.n; let ignored = read(); initial + value.n }\n", None),
+    "inline-struct-cycle": ("struct A { b:B }\nstruct B { a:A }\npub fn main()->U32 { 0 }\n", "A }"),
+    "duplicate-pattern-field": ("struct Row { a:U32 }\npub fn main()->U32 {\n"
+                                "let row=Row::{a:0}; match row { Row { a:0; a:_ } => 1; _ => 0 } }\n", "a:_"),
+    "partial-variant-coverage": ("enum Entry { Empty; At(U32) }\npub fn main()->U32 {\n"
+                                 "match Entry::At(2) { Empty => 0; At(1) => 1 } }\n", None),
     "tuple-arity": ("pub fn invalid()->U32 { let (a,b,c) = (1u32,2u32); a }\n", None),
     "tuple-member-type": ("fn invalid()->(U32,Bool) { (123,456) }\npub fn one()->U32 { 1 }\n", None),
     "unknown-shape": ("fn missing()->Unknown { 0 }\npub fn one()->U32 { 1 }\n", "Unknown"),
@@ -71,7 +73,7 @@ REJECTED = {
 }
 
 
-def simd_profile(name, target):
+def fixture_profile(name, target):
     return f"--target={target}-fp16" if name == "simd-fp16" else f"--target={target}"
 
 
@@ -450,7 +452,7 @@ pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
 ''')
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
-    for name in SIMD_CASES:
+    for name in REBUILD_CASES:
         path = f"{name}.dew"
         (directory / path).write_bytes((ROOT / "fixtures" / path).read_bytes())
     for name in CASES:
@@ -510,7 +512,7 @@ def run(command, source, output, monitor):
 
 
 def check(compiler, directory, samples, output_path, launcher=(), rebuild=False, targets=(), probe=None,
-          simd_probes=()):
+          execution_probes=()):
     report = {}
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-check-") as tmp:
         actual = Path(tmp) / "output.wasm"
@@ -524,9 +526,9 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
         cases.extend((f"{SELF_SOURCE}-{target}", SELF_SOURCE, f"{SELF_SOURCE}.{target}.o", (f"--target={target}",))
                      for target in targets)
         if rebuild:
-            cases.extend((name, name, f"{name}.wasm", (simd_profile(name, "wasm32"),)) for name in SIMD_CASES)
-        cases.extend((f"{name}-{target}", name, f"{name}.{target}.o", (simd_profile(name, target),))
-                     for target in targets for name in SIMD_CASES)
+            cases.extend((name, name, f"{name}.wasm", (fixture_profile(name, "wasm32"),)) for name in REBUILD_CASES)
+        cases.extend((f"{name}-{target}", name, f"{name}.{target}.o", (fixture_profile(name, target),))
+                     for target in targets for name in REBUILD_CASES)
         for key, name, artifact, arguments in cases:
             source = directory / (name + ".dew")
             expected = (directory / artifact).read_bytes()
@@ -558,7 +560,7 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
             if (observed.returncode, observed.stdout, observed.stderr) != (status, b"", diagnostic):
                 raise RuntimeError(f"native execution {arguments}: got {observed.returncode}, "
                                    f"{observed.stdout!r}, {observed.stderr!r}")
-    for executable in simd_probes:
+    for executable in execution_probes:
         observed = subprocess.run((*launcher, executable), capture_output=True, timeout=60)
         if (observed.returncode, observed.stdout, observed.stderr) != (42, b"", b""):
             raise RuntimeError(f"{executable.name}: got {observed.returncode}, {observed.stdout!r}, {observed.stderr!r}")
@@ -578,7 +580,8 @@ def main():
     parser.add_argument("--rebuild-native", choices=NATIVE_TARGETS, action="append", default=[],
                         help="compare a native compiler object from prepared fixtures")
     parser.add_argument("--probe", type=Path, help="run the linked native instruction and trap fixture")
-    parser.add_argument("--simd-probe", type=Path, action="append", default=[], help="run a linked SIMD fixture")
+    parser.add_argument("--execution-probe", "--simd-probe", type=Path, action="append", default=[],
+                        help="run a linked fixture that returns 42")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -596,7 +599,7 @@ def main():
         if args.compiler:
             check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher,
                   args.rebuild, args.rebuild_native, args.probe.resolve() if args.probe else None,
-                  [path.resolve() for path in args.simd_probe])
+                  [path.resolve() for path in args.execution_probe])
 
 
 if __name__ == "__main__":

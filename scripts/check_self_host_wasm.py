@@ -12,7 +12,7 @@ from time import perf_counter
 import wasmtime
 
 from build_self_host import combined_source
-from check_self_host_native import CASES, NATIVE_TARGETS, REJECTED, ROOT, SELF_SOURCE, SIMD_CASES, simd_profile
+from check_self_host_native import CASES, NATIVE_TARGETS, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, fixture_profile
 
 
 MATCH = """enum Event { Empty; At(U32); }
@@ -96,18 +96,18 @@ def check_fixtures(compiler, fixtures, runner, directory):
     print(f"{len(CASES)} Goose reference modules, {len(REJECTED)} invalid inputs and match execution passed")
 
 
-def check_simd(compiler, fixtures, runner, directory):
+def check_execution_fixtures(compiler, fixtures, runner, directory):
     sys.path.insert(0, str(ROOT / "runtime"))
     from wasm_host import Host
 
-    artifact = directory / "simd-output"
-    diagnostic = directory / "simd-stderr"
-    for name in SIMD_CASES:
+    artifact = directory / "fixture-output"
+    diagnostic = directory / "fixture-stderr"
+    for name in REBUILD_CASES:
         source = fixtures / f"{name}.dew"
         for target in ("wasm32", *NATIVE_TARGETS):
             suffix = "wasm" if target == "wasm32" else f"{target}.o"
             reference = fixtures / f"{name}.{suffix}"
-            arguments = (simd_profile(name, target),)
+            arguments = (fixture_profile(name, target),)
             native_output(compiler, source, reference, arguments)
             expect_output(runner(source, artifact, diagnostic, arguments), artifact, diagnostic, reference)
         wasm = fixtures / f"{name}.wasm"
@@ -120,8 +120,8 @@ def check_simd(compiler, fixtures, runner, directory):
         else:
             host = Host(wasm)
             if host.instance.exports(host.store)["main"](host.store) != 42:
-                raise RuntimeError(f"{name}: Wasmtime SIMD fixture failed")
-    print("SIMD fixtures reproduced on Wasm, x86-64 and AArch64. Baseline Wasm fixtures passed under Wasmtime.")
+                raise RuntimeError(f"{name}: Wasmtime execution fixture failed")
+    print("SIMD and aggregate fixtures reproduced on Wasm, x86-64 and AArch64. Baseline Wasm fixtures passed under Wasmtime.")
 
 
 def expect_output(result, artifact, diagnostic, expected):
@@ -173,7 +173,7 @@ def check(compiler, fixtures, output, zig):
             print(f"Dew reproduced the {native.stat().st_size:,}-byte {target} object under Wasmtime "
                   f"in {elapsed:.1f} ms with {memory // 1024:,} KiB in runtime linear memory")
         check_fixtures(compiler, fixtures, run, directory)
-        check_simd(compiler, fixtures, run, directory)
+        check_execution_fixtures(compiler, fixtures, run, directory)
 
 
 def main():
