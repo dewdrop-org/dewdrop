@@ -470,6 +470,89 @@ fn shared_parameter_tag(value: i64) -> i64 {
     return -1;
 }
 
+struct ScalarMatchCase { key: i64, value: i64 }
+
+fn scalar_match_literal() -> i64 {
+    if lexer.current.kind != Number { return -1; }
+    let word = token_text(lexer.current);
+    var value = 0;
+    var index = 0;
+    while index < word.len && digit(word[index]) {
+        value = value * 10 + word[index] - 48;
+        if value > 4294967295 { return -1; }
+        index++;
+    }
+    if index == 0 || (index < word.len && word[index..] != "u32") { return -1; }
+    advance_token();
+    return value;
+}
+
+fn scalar_match_cases(cases: ScalarMatchCase[..16]&) -> i64 {
+    while !at("_") {
+        let key = scalar_match_literal();
+        if key < 0 || cases.len == 16 || (cases.len != 0 && key <= cases[cases.len - 1].key) ||
+           !accept("=>") { return -1; }
+        let value = scalar_match_literal();
+        if value < 0 || (!accept(";") && !new_line()) { return -1; }
+        cases.push(ScalarMatchCase { key: key, value: value });
+    }
+    if cases.len < 3 { return -1; }
+    advance_token();
+    if !accept("=>") { return -1; }
+    let value = scalar_match_literal();
+    if value < 0 { return -1; }
+    accept(";");
+    return if accept("}") { value } else { -1 };
+}
+
+recursive fn scalar_match_tree(value: i64, cases: const ScalarMatchCase[:], fallback: i64,
+                              join: i64, state: Snapshot, token: i64) {
+    let middle = cases.len / 2;
+    let leaf = cases.len == 1;
+    let key = constant(cases[middle].key, token);
+    let condition = append_instruction(Equal, Bool, [value, key], 0, 0, token);
+    let hit = new_block();
+    let miss = if leaf { fallback } else { new_block() };
+    append_instruction(Branch, 0, [condition], hit, miss, token);
+    begin_block(hit);
+    join_current(join, state, constant(cases[middle].value, token), token);
+    if leaf { return; }
+    begin_block(miss);
+    if middle + 1 == cases.len {
+        scalar_match_tree(value, cases[..middle], fallback, join, state, token);
+        return;
+    }
+    let lower = append_instruction(Less, Bool, [value, key], 0, 0, token);
+    let left = new_block();
+    let right = new_block();
+    append_instruction(Branch, 0, [lower], left, right, token);
+    begin_block(left);
+    scalar_match_tree(value, cases[..middle], fallback, join, state, token);
+    begin_block(right);
+    scalar_match_tree(value, cases[middle + 1..], fallback, join, state, token);
+}
+
+fn affine_match_cases(cases: const ScalarMatchCase[:]) -> bool {
+    for index in 1..cases.len {
+        if cases[index].key - cases[0].key != index || cases[index].value - cases[0].value != index { return false; }
+    }
+    return true;
+}
+
+fn affine_match(value: i64, cases: const ScalarMatchCase[:], join: i64, state: Snapshot, token: i64) -> i64 {
+    let first = constant(cases[0].key, token);
+    let index = append_instruction(Subtract, Int, [value, first], 0, 0, token);
+    let size = constant(cases.len, token);
+    let valid = append_instruction(Less, Bool, [index, size], 0, 0, token);
+    let hit = new_block();
+    let fallback = new_block();
+    append_instruction(Branch, 0, [valid], hit, fallback, token);
+    begin_block(hit);
+    let base = constant(cases[0].value, token);
+    join_current(join, state, append_instruction(Add, Int, [index, base], 0, 0, token), token);
+    return fallback;
+}
+
 recursive fn match_value(hint: i64, token: i64) -> i64 {
     let value = expression(1);
     if value < 0 { fail(token, "match scrutinee does not return a value"); }
@@ -483,6 +566,28 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
                      else { 0 };
     var catch_all = false;
     expect("{");
+    // A complete scan proves there are no overlapping labels, guards or
+    // arm effects before choosing a different test order.
+    if ty == Int && hint == Int && lexer.current.kind == Number {
+        let saved = lexer;
+        var cases: ScalarMatchCase[..16] = [];
+        let default_value = scalar_match_cases(cases);
+        if default_value >= 0 {
+            let fallback = if affine_match_cases(cases[..]) { affine_match(value, cases[..], join, state, token) }
+                           else {
+                               let miss = new_block();
+                               scalar_match_tree(value, cases[..], miss, join, state, token);
+                               miss
+                           };
+            begin_block(fallback);
+            join_current(join, state, constant(default_value, token), token);
+            saved_values.resize(state.first);
+            begin_block(join);
+            use_phis(join);
+            return result_phi(join);
+        }
+        lexer = saved;
+    }
     let shared_tag = shared_parameter_tag(value);
     while !accept("}") {
         let at_arm = token_offset();
