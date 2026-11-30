@@ -344,6 +344,73 @@ fn thread_incoming_branches() -> bool {
     return threaded_joins.len != 0;
 }
 
+let ForwardingArgumentLimit = 16;
+
+// Read outgoing arguments from the original forwarding block. Substituting
+// against the entire incoming vector preserves parallel moves such as swaps.
+fn forwarding_arguments(node: InstructionNode, index: i64, arguments: i64[ForwardingArgumentLimit]&) -> InstructionNode {
+    if node.op != Jump || node.c == 0 { return node; }
+    let forwarder = blocks[node.a];
+    if forwarder.first <= index || forwarder.end != forwarder.first + 1 { return node; }
+    let outgoing = tape[forwarder.first];
+    if outgoing.op != Jump || outgoing.a == node.a || outgoing.c == 0 ||
+       outgoing.c > ForwardingArgumentLimit { return node; }
+    let source = flow_block[index];
+    if blocks[outgoing.a].first <= index && !dominates(outgoing.a, source) { return node; }
+    var substituted = false;
+    for slot in outgoing.c {
+        let input = edge_values[outgoing.b + slot];
+        let value = values[input];
+        if value.block_id == node.a {
+            let ordinal = phi_positions[input];
+            if value.definition >= 0 || ordinal >= node.c { return node; }
+            arguments[slot] = edge_values[node.b + ordinal];
+            substituted = true;
+        } else {
+            if value.block_id == source {
+                if value.definition >= index { return node; }
+            } else if !dominates(value.block_id, source) { return node; }
+            arguments[slot] = input;
+        }
+    }
+    return if substituted && !join_value_escapes(node.a) { outgoing } else { node };
+}
+
+fn thread_forwarding_edges() -> bool {
+    if tape.len > 128 { return false; }
+    var changed = false;
+    for block_id in lowered_blocks {
+        let index = blocks[block_id].end - 1;
+        let node = optimized_tape[index];
+        var arguments = [0; ForwardingArgumentLimit];
+        var forwarded = forwarding_arguments(node, index, arguments);
+        if forwarded != node {
+            forwarded.b = edge_values.len as u32;
+            edge_values.append(arguments[..forwarded.c]);
+            optimized_tape[index] = forwarded;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+fn verified_forwarding_edge(original: InstructionNode, node: InstructionNode, index: i64) -> bool {
+    if tape.len > 128 || original.op != Jump || node.op != Jump { return false; }
+    var arguments = [0; ForwardingArgumentLimit];
+    let forwarded = forwarding_arguments(original, index, arguments);
+    if forwarded == original { return false; }
+    let expected = threaded_node(forwarded);
+    if expected != forwarded { return node == expected; }
+    if node.a != expected.a || node.c != expected.c || node.count != 0 || node.b + node.c > edge_values.len { return false; }
+    for slot in node.c {
+        let value = edge_values[node.b + slot];
+        if value != arguments[slot] { return false; }
+        let phi = phi_values[blocks[node.a].phi_first + slot];
+        invariant(values[phi].ty == values[value].ty);
+    }
+    return true;
+}
+
 fn thread_empty_blocks() -> bool {
     jump_targets.resize(blocks.len, 0);
     for block_id in blocks.len { jump_targets[block_id] = block_id; }
