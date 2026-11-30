@@ -2,6 +2,9 @@
 pub const Module = struct { name: []const u8, source: []const u8, exports: []const u8 };
 
 pub const modules = [_]Module{
+    .{ .name = "std:url", .source = @embedFile("url.dew"), .exports = "url_parse url_parse_bytes" },
+    .{ .name = "std:base64", .source = @embedFile("base64.dew"), .exports = "base64_encode base64_decode" },
+    .{ .name = "std:hex", .source = @embedFile("hex.dew"), .exports = "hex_encode hex_decode" },
     .{ .name = "std:random", .source = @embedFile("random.dew"), .exports = "random_seed random_next_u64 random_next_u32 random_bounded" },
     .{ .name = "std:http", .source = @embedFile("http.dew"), .exports = "http_request" },
     .{ .name = "std:net", .source = @embedFile("net.dew"), .exports = "tcp_resolve tcp_resolve_bytes tcp_connect tcp_listen tcp_accept tcp_port tcp_read tcp_write tcp_close" },

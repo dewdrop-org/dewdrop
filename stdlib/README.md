@@ -141,3 +141,15 @@ and size failures return zero and leave the two output arrays intact.
 result of `random_seed` in a caller-owned `U64` and pass a reference to
 `random_next_u64`, `random_next_u32`, or `random_bounded`. Bounded draws
 are uniform in the range from zero through one less than the nonzero bound.
+
+`std:url` parses absolute ASCII URLs with an authority, including bracketed
+IPv6 hosts and optional ports. `url_parse` and `url_parse_bytes` append
+13 words: start and exclusive end offsets for scheme, authority, host, path,
+query and fragment, then the numeric port. An absent query, fragment or port
+is represented by all ones. The offsets refer to the input, and query and
+fragment ranges exclude their delimiters.
+
+`std:base64` and `std:hex` append encoded or decoded bytes to caller-owned
+arrays. Base64 uses the standard padded alphabet. Hex emits lowercase and
+accepts either case. Decoders return false for malformed input and leave the
+output unchanged.
