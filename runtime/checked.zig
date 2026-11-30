@@ -6,6 +6,9 @@ const platform = if (wasm) @import("wasm/platform.zig") else @import("platform.z
 
 const page = 65536;
 const linux = platform_target.os.tag == .linux;
+const native_tasks = !wasm and platform_target.cpu.arch == .x86_64;
+const parallel_tasks = native_tasks and linux;
+const task_pool = @import("tasks_linux.zig");
 const items = 256;
 const arrays = 64;
 const arena_handle = 1 << 31;
@@ -16,7 +19,7 @@ var spare_scratch: [2][*]u8 = undefined;
 var spare_count: usize = 0;
 
 fn recycleScratch(buffer: [*]u8, extent: usize, words: u32) bool {
-    if (extent != page or spare_count == spare_scratch.len) return false;
+    if ((parallel_tasks and !isOwner()) or extent != page or spare_count == spare_scratch.len) return false;
     if (words > 1024 and !platform.discardScratch(buffer, extent)) return false;
     spare_scratch[spare_count] = buffer;
     spare_count += 1;
@@ -24,7 +27,7 @@ fn recycleScratch(buffer: [*]u8, extent: usize, words: u32) bool {
 }
 
 fn takeScratch(extent: usize) ?[*]u8 {
-    if (linux and extent == page and spare_count != 0) {
+    if (linux and (!parallel_tasks or isOwner()) and extent == page and spare_count != 0) {
         spare_count -= 1;
         return spare_scratch[spare_count];
     }
@@ -139,6 +142,18 @@ var state: Context = .{};
 var owner_key: usize = 0;
 var command_started = false;
 
+const TaskActivation = struct {
+    context: Context,
+    next: ?*TaskActivation,
+};
+const task_activation_extent = ((@sizeOf(TaskActivation) + page - 1) / page) * page;
+var owner_task_local: task_pool.Local = .{};
+
+fn taskLocal() ?*task_pool.Local {
+    if (isOwner()) return &owner_task_local;
+    return task_pool.local(platform.threadKey());
+}
+
 const Entry = *const fn (u32) callconv(dew_abi) u32;
 const Main = *const fn () callconv(dew_abi) u32;
 extern const dd_run_entry: ?Entry;
@@ -173,8 +188,89 @@ fn isOwner() bool {
 }
 
 fn context() *Context {
-    if (!isOwner()) trap("no active context on this thread");
-    return &state;
+    if (parallel_tasks) {
+        if (taskLocal()) |local| {
+            if (local.active) |active| {
+                const activation: *TaskActivation = @ptrCast(@alignCast(active));
+                return &activation.context;
+            }
+            if (local == &owner_task_local) return &state;
+        }
+    } else if (isOwner()) return &state;
+    trap("no active context on this thread");
+}
+
+fn taskExecute(entry: usize, argument: u32, arity: u32, recursion: u32) callconv(.c) u32 {
+    const local = taskLocal() orelse trap("no active task thread");
+    const previous = local.active;
+    const activation: *TaskActivation = if (local.spare) |spare| reuse: {
+        const saved: *TaskActivation = @ptrCast(@alignCast(spare));
+        local.spare = saved.next;
+        break :reuse saved;
+    } else allocate: {
+        // Anonymous mappings start zeroed, which is the empty checked context.
+        const mapping = platform.allocateScratch(task_activation_extent) orelse trap("task context exhausted");
+        break :allocate @ptrCast(@alignCast(mapping));
+    };
+    local.active = activation;
+    const ctx = &activation.context;
+    ctx.recursion = recursion;
+    const result = (task_pool.Call{ .entry = entry, .argument = argument, .arity = arity, .recursion = recursion }).invoke();
+    if (ctx.top != 0 or ctx.depth != 0 or ctx.recursion != recursion)
+        trap("task activation leaked storage");
+    while (ctx.arena_top != 0) {
+        ctx.arena_top -= 1;
+        ctx.arena[ctx.arena_top].release();
+    }
+    local.active = previous;
+    activation.next = if (local.spare) |spare| @ptrCast(@alignCast(spare)) else null;
+    local.spare = activation;
+    return result;
+}
+
+fn taskReleaseLocal() callconv(.c) void {
+    const local = taskLocal() orelse trap("no active task thread");
+    var next = local.spare;
+    local.spare = null;
+    while (next) |spare| {
+        const activation: *TaskActivation = @ptrCast(@alignCast(spare));
+        next = activation.next;
+        if (!platform.release(@ptrCast(activation), task_activation_extent)) trap("task context reclamation failed");
+    }
+}
+
+fn taskFault(reason: task_pool.Fault) callconv(.c) noreturn {
+    trap(switch (reason) {
+        .invalid_handle => "invalid task handle",
+        .missing_task => "task has no outstanding execution",
+        .leaked_tasks => "top-level activation leaked tasks",
+        .stack_reclamation => "worker stack reclamation failed",
+    });
+}
+
+fn taskSpawn(argument: u32, entry: usize, arity: u32) callconv(dew_abi) u64 {
+    const recursion = if (parallel_tasks) context().recursion else 0;
+    const call = task_pool.Call{ .entry = entry, .argument = argument, .arity = arity, .recursion = recursion };
+    if (parallel_tasks) return task_pool.spawn(call, isOwner());
+    return task_pool.completed(call.invoke());
+}
+
+fn taskJoin(handle: u64, outstanding: u32) callconv(dew_abi) u32 {
+    if (outstanding == 0) return 0;
+    if (parallel_tasks) return task_pool.join(handle);
+    return @truncate(handle >> 1);
+}
+
+comptime {
+    if (native_tasks) {
+        @export(&taskSpawn, .{ .name = "dd_task_spawn" });
+        @export(&taskJoin, .{ .name = "dd_task_join" });
+    }
+    if (parallel_tasks) {
+        @export(&taskExecute, .{ .name = "dd_task_execute" });
+        @export(&taskReleaseLocal, .{ .name = "dd_task_release_local" });
+        @export(&taskFault, .{ .name = "dd_task_fault" });
+    }
 }
 
 fn rootAt(index: u32) *Root {
@@ -776,6 +872,7 @@ export fn dd_main(argc: usize, argv: [*]const [*:0]const u8) u32 {
     } else if (argc == 2) {
         if (argumentEquals(argv[1], "trap")) mode = 1 else if (argumentEquals(argv[1], "callback-trap")) mode = 2 else if (argumentEquals(argv[1], "--stats")) stats = true else return 2;
     } else if (argc != 1) return 2;
+    if (parallel_tasks) task_pool.setEnvironment(@ptrCast(argv + argc + 1));
     if (dd_before_run) |setup| setup();
     @atomicStore(usize, &owner_key, platform.threadKey(), .release);
     const result = if (dd_run_entry) |run| run(mode) else result: {
@@ -785,6 +882,10 @@ export fn dd_main(argc: usize, argv: [*]const [*:0]const u8) u32 {
     };
     if (state.top != 0 or state.depth != 0 or state.code.data != null or state.recursion != 0)
         trap("top-level activation leaked storage");
+    if (parallel_tasks) {
+        task_pool.shutdown();
+        taskReleaseLocal();
+    }
     @atomicStore(usize, &owner_key, 0, .release);
     if (stats) reportStatistics();
     for (state.roots) |root| {
