@@ -15,6 +15,7 @@ make check-self-host-native
 The command accepts a seekable source file on stdin and sends the artifact to
 stdout. It sends diagnostics to stderr and emits no artifact for invalid source.
 Its driver keeps a 64 KiB source window and stages 16 KiB of output at a time.
+The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
 with `scripts/build_self_host.py` and the appropriate platform from
 `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and

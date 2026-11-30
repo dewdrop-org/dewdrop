@@ -16,10 +16,28 @@ from build_self_host import combined_source
 
 PROBES = """
 extern fn token_seen(first: U32, stop: U32, kind: U32, line_break: Bool) -> U32;
+fn observed_kind(token: Token) -> U32 {
+    let first = u32_low(token);
+    let stop = u32_high(token);
+    if first == stop { return 4; }
+    let head = source_byte(first);
+    if head == 34 { return 5; }
+    if name_token(token) { return 1; }
+    if head == 98 { return 6; }
+    if digit(head) {
+        let tail = digit_end(first + 1, stop);
+        if tail < stop {
+            let suffix = source_byte(tail);
+            if suffix == 46 || suffix == 101 || suffix == 69 { return 7; }
+        }
+        return 2;
+    }
+    3
+}
 export fn lex_probe(at: U32, limit: U32) -> U32 {
-    let token = next_token(at, limit);
-    token_seen(token.start, token.end, token.kind, token.line_break);
-    token.end
+    let token = scan_range(at, limit);
+    token_seen(u32_low(token), u32_high(token), observed_kind(token), line_before(at, token));
+    u32_high(token)
 }
 export fn brace_probe(at: U32, limit: U32) -> U32 {
     match brace_end(at, limit) {

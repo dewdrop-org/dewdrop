@@ -72,6 +72,7 @@ def prepare(oracle, directory):
         for index in range(4096):
             stream.write(f"pub fn symbol_{index}(ignored:U32)->U32 {{ {index} + 98304u32 }}\n")
     (directory / "forward-calls.dew").write_text(
+        "pub fn deep()->U32 { " + "(" * 20 + "chain_0()" + ")" * 20 + " }\n"
         "pub fn main()->U32 { double() + other() + 1 }\n"
         "fn unused()->U32 { 999 }\n"
         "fn double()->U32 { base() * 2 }\n"
