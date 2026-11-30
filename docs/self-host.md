@@ -31,6 +31,10 @@ with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appro
 `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and
 `windows-x86_64`.
 
+The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
+16,384 input-dependent public routines and records raw wall-time and peak-RSS
+samples for both Wasm and x86-64 emission.
+
 ## Project imports
 
 Select names from a dependency project by its entry file.
