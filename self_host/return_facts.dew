@@ -168,58 +168,153 @@ fn refresh_late_body(module: Words, function: U32, original: U32, target: U32) -
 }
 
 fn argument_fact_candidate(tape: Words) -> Bool {
-    // Start with small scalar arithmetic routines that have no calls and no
-    // loop backedges. Replaying these cannot introduce new call sites.
+    // Replaying these small scalar bodies can remove tests and division
+    // guards. With no calls or backedges it cannot add a call site.
     if tape[2] != 0 || tape.length > 448 || (tape[6] & 131080) != 0 { return false; }
     var row = 7u32;
     while row < tape.length {
         let op = tape[row];
-        if (op >= 109 && op <= 112) || (op >= 127 && op <= 130) { return true; }
+        if op == 22 || op == 26 || (op >= 109 && op <= 112) || (op >= 127 && op <= 130) { return true; }
         row = row + 7;
     }
     false
 }
 
-fn merge_private_argument_facts(tape: Words, module: Words, callee: U32, first: U32) -> U32 {
-    let arity = module[callee + 2];
-    var facts = module[callee + 17];
-    let fresh = facts == 0;
-    if fresh {
-        let head = module_info(module) + 18;
-        facts = module.length;
-        module.push(module[head]);
-        module.push(callee);
-        module.push((1u32 << arity) - 1);
-        module[head] = facts;
-        module[callee + 17] = facts;
+fn private_argument_record(module: Words, routine: U32) -> U32 {
+    let head = module_info(module) + 18;
+    var facts = module[head];
+    while facts != 0 {
+        if module[facts + 1] == routine { return facts; }
+        facts = module[facts];
     }
-    var mask = module[facts + 2];
+    facts = module.length;
+    module.push(module[head]);
+    module.push(routine);
+    module.push(0); // exact ordinals, followed by two words per argument
+    var ordinal = 0u32;
+    while ordinal < module[routine + 2] {
+        module.push(0);
+        module.push(0);
+        ordinal = ordinal + 1;
+    }
+    module.push(0); // varying ordinals
+    module[head] = facts;
+    facts
+}
+
+fn varying_arguments(module: Words, facts: U32) -> U32 { facts + 3 + 2 * module[module[facts + 1] + 2] }
+
+// Each fact progresses from unseen to exact to varying, or from unseen
+// directly to varying. Keep exact bits separate from both states.
+fn merge_argument_fact(module: Words, facts: U32, ordinal: U32, bits: U64, known: Bool) -> Bool {
+    let bit = 1u32 << ordinal;
+    let varying = varying_arguments(module, facts);
+    if (module[varying] & bit) != 0 { return false; }
+    let exact = module[facts + 2];
+    let slot = facts + 3 + 2 * ordinal;
+    if known {
+        if (exact & bit) == 0 {
+            module[facts + 2] = exact | bit;
+            module[slot] = u32_low(bits);
+            module[slot + 1] = u32_high(bits);
+            return true;
+        }
+        if bits == u32_pair(module[slot], module[slot + 1]) { return false; }
+    }
+    module[facts + 2] = exact & (4294967295u32 ^ bit);
+    module[varying] = module[varying] | bit;
+    true
+}
+
+fn record_argument_inputs(tape: Words, module: Words, caller: U32, callee: U32, first: U32) -> U32 {
+    let facts = private_argument_record(module, callee);
+    let arity = module[callee + 2];
     var link = first;
     var ordinal = 0u32;
     while ordinal < arity {
-        let bit = 1u32 << ordinal;
-        if (mask & bit) != 0 {
-            let value = unalias(tape, tape[link + 1]);
-            let bits = if tape[value] == 0 { constant_bits_at(tape, value) } else { 0u64 };
-            let slot = facts + 3 + 2 * ordinal;
-            if fresh { module.push(u32_low(bits)); module.push(u32_high(bits)); }
-            if tape[value] != 0 || (!fresh && bits != u32_pair(module[slot], module[slot + 1])) {
-                mask = mask ^ bit;
+        let value = unalias(tape, tape[link + 1]);
+        let op = tape[value];
+        if op == 0 {
+            merge_argument_fact(module, facts, ordinal, constant_bits_at(tape, value), true);
+        } else if (op == 1 || op == 15) && can_trim_scalar_parameters(module, caller) {
+            if (module[varying_arguments(module, facts)] & (1u32 << ordinal)) == 0 {
+                let parent = private_argument_record(module, caller);
+                let head = module_info(module) + 19;
+                let equation = module.length;
+                module.push(module[head]);
+                module.push(parent);
+                module.push(tape[value + 1]);
+                module.push(facts);
+                module.push(ordinal);
+                module[head] = equation;
+                module[caller + 22] = module[caller + 22] | 268435456u32;
             }
+        } else {
+            merge_argument_fact(module, facts, ordinal, 0, false);
         }
         link = tape[link + 2];
         ordinal = ordinal + 1;
     }
-    module[facts + 2] = mask;
+    0
+}
+
+fn solve_argument_inputs(module: Words) -> U32 {
+    let first = module[module_info(module) + 19];
+    var changed = first != 0;
+    var finalize = false;
+    while changed {
+        changed = false;
+        var edge = first;
+        while edge != 0 {
+            let source = module[edge + 1];
+            let ordinal = module[edge + 2];
+            let bit = 1u32 << ordinal;
+            let known = (module[source + 2] & bit) != 0;
+            if known || finalize || (module[varying_arguments(module, source)] & bit) != 0 {
+                let slot = source + 3 + 2 * ordinal;
+                let bits = u32_pair(module[slot], module[slot + 1]);
+                if merge_argument_fact(module, module[edge + 3], module[edge + 4], bits, known) { changed = true; }
+            }
+            edge = module[edge];
+        }
+        if !changed && !finalize { finalize = true; changed = true; }
+    }
+    0
+}
+
+fn substitute_forwarded_parameters(module: Words, routine: U32, facts: U32) -> U32 {
+    let body = module[routine + 11];
+    if body == 0 { return 0; }
+    let nodes: Array<U32> = [];
+    let tape = &nodes;
+    let result = load_body(module, body, tape);
+    let exact = module[facts + 2];
+    var row = 7u32;
+    while row < tape[5] {
+        let op = tape[row];
+        let ordinal = tape[row + 1];
+        if (op == 1 || op == 15) && (exact & (1u32 << ordinal)) != 0 {
+            let slot = facts + 3 + 2 * ordinal;
+            tape[row] = 0;
+            tape[row + 1] = module[slot];
+            tape[row + 2] = module[slot + 1];
+        }
+        row = row + 7;
+    }
+    module[routine + 11] = save_final_body(module, tape, result);
     0
 }
 
 fn replay_private_argument_facts(module: Words) -> U32 {
+    solve_argument_inputs(module);
     var facts = module[module_info(module) + 18];
     while facts != 0 {
+        let routine = module[facts + 1];
         if module[facts + 2] != 0 {
-            let status = evaluate_function_with_arguments(module[facts + 1], module, facts);
-            if status != 0 { return status; }
+            if (module[routine + 22] & 134217728u32) != 0 {
+                let status = evaluate_function_with_arguments(routine, module, facts);
+                if status != 0 { return status; }
+            } else { substitute_forwarded_parameters(module, routine, facts); }
         }
         facts = module[facts];
     }

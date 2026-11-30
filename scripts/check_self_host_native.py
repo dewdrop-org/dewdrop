@@ -537,7 +537,9 @@ pub fn swaps(n:U32,a:U32,b:U32)->U32 {
 fn safe_divide(value:U32, divisor:U32)->U32 {
     if divisor != 0u32 { value / divisor } else { 0u32 }
 }
-pub fn main()->U32 { safe_divide(84u32, 2u32) }
+fn forward(divisor:U32, value:U32)->U32 { safe_divide(value, divisor) }
+fn dispatch(value:U32, divisor:U32)->U32 { forward(divisor, value) }
+pub fn main()->U32 { dispatch(84u32, 2u32) }
 ''')
     (directory / "numeric-checks.dew").write_text('''pub fn uquot(a:U64,b:U64)->U64 { a / b }
 pub fn squot(a:I64,b:I64)->I64 { a / b }
