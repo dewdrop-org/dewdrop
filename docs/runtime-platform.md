@@ -11,7 +11,7 @@ provide these services to that runtime.
 | Publish code | Synchronize the instruction cache where necessary and transition prepared code from writable to executable. The runtime publishes each reservation once and keeps it alive while leased. |
 | Write | Write an entire byte span to stdout or stderr, retrying partial writes and interruptions. Report failure if the span cannot be written. |
 | Exit | Terminate the process with the supplied status. Traps exit with status 70. |
-| Spawn probe | Run one callback on a foreign thread and wait for it to finish. The checker uses this service to verify that a callback permit cannot cross threads. Normal programs never spawn a thread through the runtime. |
+| Spawn probe | Run one callback on a foreign thread and wait for it to finish. The checker uses this service to verify that a callback permit cannot cross threads. The probe supplies its own foreign thread independently of the scoped task executor. |
 
 Native startup supplies the arguments and establishes a per-thread identity for
 the callback gate. Linux provides its own `_start` and uses five common syscalls
@@ -25,6 +25,38 @@ In Wasm, reservation and commit are bounded linear-memory operations. Native
 code publication is unavailable, and the standard command profile has one
 execution thread. A host that exposes an embedder callback is responsible for
 maintaining its own thread and reentrancy boundary.
+
+### Native scoped task executor
+
+On x86-64 and AArch64, the Linux, macOS, and Windows runtimes start workers
+on the first spawn. Up to two background
+workers reuse 1 MiB native stacks and a bounded queue of 16 pending jobs. The
+calling thread may execute a new task inline when the queue or the pool of
+64 task records fills. A join can claim a queued child before waiting.
+
+Linux starts workers with guarded stack mappings and waits on futexes.
+macOS uses pthreads and Windows uses Win32 threads. Desktop workers use
+OS-provided stack guards and wait on condition variables. At command exit
+the owner checks that all task records have been reclaimed and joins the
+background workers.
+
+Each active task has its own checked scratch and aggregate arena. The
+executor reuses completed task contexts on the same thread. It preserves
+the parent's context when a join runs a child inline and passes the caller's
+recursion depth to the child. Callback permits remain bound to the command
+owner. The self-hosted compiler restricts tasks to a scalar input and scalar
+output and checks the call graph for foreign calls.
+
+Set `DEW_TASK_WORKERS` to 0, 1, or 2 and `DEW_TASK_QUEUE` to a capacity from
+1 through 16 to tune or test scheduling. Zero workers runs tasks inline.
+Run `just check-scoped-tasks` with the dependencies from
+`requirements-check.txt` to exercise worker scheduling and WASI serial
+semantics. The test also cross-links task probes for the desktop targets.
+On a desktop host, select the host compiler with `SELF_HOST_PLATFORM`.
+The test uses QEMU for Linux AArch64 when available on a Linux host. The
+`WINE` variable can point to a launcher for Windows x86-64 probes. Run `python3 scripts/benchmark_scoped_tasks.py` to compare
+direct calls, inline tasks, and the worker pool on a pair of integer kernels.
+The benchmark reports wall time per pair and peak process RSS.
 
 The Goose bootstrap driver keeps argument processing, source I/O, diagnostics,
 and artifact writes in `compiler/driver.goose` and `compiler/host_io.goose`. The

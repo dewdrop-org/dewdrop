@@ -6,6 +6,9 @@ const read_write = 3;
 const read_exec = 5;
 const read_write_exec = 7;
 
+const c = @import("std").c;
+const worker_stack_size = 1024 * 1024;
+extern fn dd_task_worker_main(index: usize) u8;
 const Thread = *anyopaque;
 const Probe = *const fn (*anyopaque) callconv(.c) void;
 const ProbeTask = struct { call: Probe, argument: *anyopaque };
@@ -19,6 +22,16 @@ extern "System" fn __error() *c_int;
 extern "System" fn pthread_self() Thread;
 extern "System" fn pthread_create(thread: *Thread, attributes: ?*anyopaque, routine: *const fn (*anyopaque) callconv(.c) ?*anyopaque, argument: *anyopaque) c_int;
 extern "System" fn pthread_join(thread: Thread, result: ?*?*anyopaque) c_int;
+extern "System" fn pthread_attr_init(attributes: *c.pthread_attr_t) c_int;
+extern "System" fn pthread_attr_setstacksize(attributes: *c.pthread_attr_t, size: usize) c_int;
+extern "System" fn pthread_attr_destroy(attributes: *c.pthread_attr_t) c_int;
+extern "System" fn pthread_mutex_lock(mutex: *c.pthread_mutex_t) c_int;
+extern "System" fn pthread_mutex_unlock(mutex: *c.pthread_mutex_t) c_int;
+extern "System" fn pthread_cond_wait(condition: *c.pthread_cond_t, mutex: *c.pthread_mutex_t) c_int;
+extern "System" fn pthread_cond_broadcast(condition: *c.pthread_cond_t) c_int;
+extern "System" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+var task_wait_mutex: c.pthread_mutex_t = .{};
+var task_condition: c.pthread_cond_t = .{};
 extern "System" fn pthread_jit_write_protect_supported_np() c_int;
 extern "System" fn pthread_jit_write_protect_np(enabled: c_int) void;
 extern "System" fn sys_icache_invalidate(address: [*]u8, size: usize) void;
@@ -79,6 +92,47 @@ export fn dd_os_spawn_probe(call: Probe, argument: *anyopaque) c_int {
     if (pthread_create(&thread, null, probeEntry, &task) != 0) return 0;
     if (pthread_join(thread, null) != 0) dd_os_exit(70);
     return 1;
+}
+
+fn taskEntry(argument: *anyopaque) callconv(.c) ?*anyopaque {
+    _ = dd_task_worker_main(@intFromPtr(argument) - 1);
+    return null;
+}
+
+export fn dd_os_task_start(index: usize) ?Thread {
+    var attributes: c.pthread_attr_t = undefined;
+    if (pthread_attr_init(&attributes) != 0) return null;
+    defer if (pthread_attr_destroy(&attributes) != 0) dd_os_exit(70);
+    if (pthread_attr_setstacksize(&attributes, worker_stack_size) != 0) return null;
+    var thread: Thread = undefined;
+    if (pthread_create(&thread, &attributes, taskEntry, @ptrFromInt(index + 1)) != 0) return null;
+    return thread;
+}
+
+export fn dd_os_task_join(worker: Thread) bool {
+    return pthread_join(worker, null) == 0;
+}
+
+export fn dd_os_task_wait(address: *const u32, expected: u32) void {
+    if (pthread_mutex_lock(&task_wait_mutex) != 0) dd_os_exit(70);
+    if (@atomicLoad(u32, address, .acquire) == expected and
+        pthread_cond_wait(&task_condition, &task_wait_mutex) != 0) dd_os_exit(70);
+    if (pthread_mutex_unlock(&task_wait_mutex) != 0) dd_os_exit(70);
+}
+
+export fn dd_os_task_wake() void {
+    if (pthread_mutex_lock(&task_wait_mutex) != 0) dd_os_exit(70);
+    if (pthread_cond_broadcast(&task_condition) != 0) dd_os_exit(70);
+    if (pthread_mutex_unlock(&task_wait_mutex) != 0) dd_os_exit(70);
+}
+
+export fn dd_os_task_option(name: [*:0]const u8, buffer: [*]u8, capacity: usize) usize {
+    const value = getenv(name) orelse return 0;
+    for (0..capacity) |i| {
+        if (value[i] == 0) return i;
+        buffer[i] = value[i];
+    }
+    return 0;
 }
 
 export fn main(argc: c_int, argv: [*]const [*:0]const u8) c_int {
