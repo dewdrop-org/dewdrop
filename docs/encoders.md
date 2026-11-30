@@ -25,7 +25,7 @@ The small typed native encoders cover the shared arithmetic core used by the com
 
 The x86-64 backend has the same arithmetic surface through its packed helpers. It additionally synthesizes 64-bit integer vector multiply. The AArch64 production backend synthesizes that operation with scalar lane multiplies, while RVV has it directly. FP16 arithmetic, splat/insert/extract, reductions, and vector loads/stores remain backend-local. Typed lane and memory APIs are therefore the principal remaining encoder gap; arbitrary shuffles are also still x86-specific.
 
-`simd-encoder-gaps.dew` executes every shared typed arithmetic operation and lane-width variant. The cross-target suite writes each result as two little-endian 64-bit halves, runs the AArch64 and RV64 objects under QEMU (including RVV VLEN 128 and 256), and byte-compares their output with a native x86-64 execution.
+`simd-encoder-gaps.dew` executes every shared typed arithmetic operation and lane-width variant, plus U64x2 multiply through the AArch64 scalar fallback and native RVV path. The cross-target suite writes each result as two little-endian 64-bit halves, runs the AArch64 and RV64 objects under QEMU (including RVV VLEN 128 and 256), and byte-compares their output with an x86-64 Linux execution. The x86-64 oracle runs directly on a matching Linux host and uses configurable QEMU user mode elsewhere.
 
 ## Working with machine catalogs
 

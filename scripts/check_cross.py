@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import platform
 import re
 import resource
 import shutil
@@ -55,8 +56,10 @@ def x86_simd_oracle(args, work):
     exe = work / "x86_64-simd-encoder-gaps"
     run(args.compiler, target, source, obj)
     run(*cc, *C_FLAGS, *LINK_FLAGS, *shared, obj, "-o", exe)
-    out, err = run(exe)
-    if len(out) != 21 * 16 or err:
+    native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
+    command = (exe,) if native else (args.qemu_x86_64, exe)
+    out, err = run(*command)
+    if len(out) != 22 * 16 or err:
         raise AssertionError(f"x86_64 SIMD oracle produced {len(out)} bytes and {err!r}")
     return out
 
@@ -158,6 +161,8 @@ def main():
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--objdump", default="llvm-objdump")
     parser.add_argument("--readelf", default="readelf")
+    parser.add_argument("--qemu-x86-64", default=shutil.which("qemu-x86_64") or
+                        shutil.which("qemu-x86_64-static") or "qemu-x86_64-static")
     parser.add_argument("--qemu-aarch64", default=shutil.which("qemu-aarch64") or "qemu-aarch64-static")
     parser.add_argument("--qemu-riscv64", default=shutil.which("qemu-riscv64") or "qemu-riscv64-static")
     args = parser.parse_args()
