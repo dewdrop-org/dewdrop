@@ -64,28 +64,80 @@ fn forward_edges_only() -> bool {
     return true;
 }
 
-fn unused_region_copy(copy: InstructionNode, index: i64) -> bool {
+struct RegionExtent { offset: u64 = 0, origin: u64 = 0, words: u64 = 0, valid: bool = false }
+
+fn fixed_region_extent(copy: InstructionNode, index: i64) -> RegionExtent {
     let dest = operand(copy, 0);
     let source = operand(copy, 2);
     let target = values[dest];
     let origin = values[source];
     if instruction_info[index].result >= 0 || target.definition < 0 || origin.definition < 0 ||
-       target.block_id != origin.block_id || index >= blocks[target.block_id].end { return false; }
+       target.block_id != origin.block_id || index >= blocks[target.block_id].end { return RegionExtent {}; }
     let dest_alloc = tape[target.definition];
     let source_alloc = tape[origin.definition];
     if dest_alloc.op != ObjectAlloc || dest_alloc.b != 0 || dest_alloc.c != 0 ||
-       source_alloc.op != ObjectAlloc || source_alloc.b != 0 || source_alloc.c != 0 { return false; }
+       source_alloc.op != ObjectAlloc || source_alloc.b != 0 || source_alloc.c != 0 { return RegionExtent {}; }
     let offset, offset_known = known_bits(operand(copy, 1));
     let start, start_known = known_bits(operand(copy, 3));
     let words, words_known = known_bits(operand(copy, 4));
     if !offset_known || !start_known || !words_known || offset > dest_alloc.a || start > source_alloc.a ||
-       words > dest_alloc.a - offset || words > source_alloc.a - start { return false; }
+       words > dest_alloc.a - offset || words > source_alloc.a - start { return RegionExtent {}; }
     // Both handles remain valid and keep their original extents in this
     // interval. The allocation checks stay even when the copy is dropped.
     for row in (min(target.definition, origin.definition) + 1)..index {
         let node = tape[row];
-        if node.op == Call && node.a != rt_region { return false; }
+        if node.op == Call && node.a != rt_region { return RegionExtent {}; }
     }
+    return RegionExtent { offset: offset, origin: start, words: words, valid: true };
+}
+
+fn trim_region_copies() -> bool {
+    if tape.len > 256 { return false; }
+    var changed = false;
+    for copy, index in tape {
+        if copy.op != Call || copy.a != rt_region || operand(copy, 0) == operand(copy, 2) { continue; }
+        let extent = fixed_region_extent(copy, index);
+        if !extent.valid || extent.words < 2 { continue; }
+        let dest = operand(copy, 0);
+        let offset = operand(copy, 1);
+        let origin = operand(copy, 3);
+        let words = operand(copy, 4);
+        if offset == origin || offset == words || origin == words || definition(offset).op != Constant ||
+           definition(origin).op != Constant || definition(words).op != Constant { continue; }
+        var first = extent.words;
+        var end = 0 as u64;
+        var safe = true;
+        for node, row in tape {
+            if row == index { continue; }
+            for input in node.count {
+                let value = operand(node, input);
+                if value == offset || value == origin || value == words { safe = false; break; }
+                if value != dest { continue; }
+                if input != 0 || (node.op != SlotLoad && node.op != SlotStore) { safe = false; break; }
+                if node.op == SlotLoad && node.a >= extent.offset && node.a - extent.offset < extent.words {
+                    let slot = node.a - extent.offset;
+                    first = min(first, slot);
+                    end = max(end, slot + 1);
+                }
+            }
+            if !safe { break; }
+        }
+        if !safe || end <= first || end - first == extent.words { continue; }
+        for value in edge_values {
+            if value == dest || value == offset || value == origin || value == words { safe = false; break; }
+        }
+        if !safe { continue; }
+        tape[values[offset].definition] = constant_node(extent.offset + first);
+        tape[values[origin].definition] = constant_node(extent.origin + first);
+        tape[values[words].definition] = constant_node(end - first);
+        changed = true;
+    }
+    return changed;
+}
+
+fn unused_region_copy(copy: InstructionNode, index: i64) -> bool {
+    if !fixed_region_extent(copy, index).valid { return false; }
+    let dest = operand(copy, 0);
     for node, row in tape {
         if row == index || elided_copies[row] { continue; }
         for input in node.count {
