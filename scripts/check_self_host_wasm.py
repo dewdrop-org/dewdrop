@@ -124,6 +124,27 @@ def check_execution_fixtures(compiler, fixtures, runner, directory):
             host = Host(wasm)
             if host.instance.exports(host.store)["main"](host.store) != 42:
                 raise RuntimeError(f"{name}: Wasmtime execution fixture failed")
+        if name in ("simd-loops", "return-facts"):
+            wat = subprocess.check_output(("wasm-dis", "--enable-multimemory", wasm), text=True)
+            export = "unrolled" if name == "simd-loops" else "mu_observer"
+            symbol = re.search(rf'\(export "{export}" \(func ([^\s)]+)\)\)', wat).group(1)
+            body = re.search(rf'^ \(func {re.escape(symbol)}\s.*?^ \)$', wat, re.M | re.S).group()
+            if name == "simd-loops" and ("(loop " in body or "(v128.load " not in wat):
+                raise RuntimeError("Dew did not unroll the counted loop or vectorize the byte reduction")
+            if name == "simd-loops":
+                cycle = re.search(r'\(export "discarded_cycle" \(func ([^\s)]+)\)\)', wat).group(1)
+                cycle_body = re.search(rf'^ \(func {re.escape(cycle)}\s.*?^ \)$', wat, re.M | re.S).group()
+                if "(i32.const 777)" in cycle_body or "(i32.const 888)" in cycle_body:
+                    raise RuntimeError("Dew retained an unused cycle of loop values")
+                try:
+                    host.instance.exports(host.store)["null_iteration"](host.store)
+                except wasmtime.Trap as error:
+                    if "null reference" not in str(error):
+                        raise
+                else:
+                    raise RuntimeError("hoisting a loop bound lost its entry null check")
+            if name == "return-facts" and ("(i64.const 4294967338)" not in body or not re.search(r'\(call \$\d+\b', body)):
+                raise RuntimeError("Dew did not substitute the recursive return fact while retaining the call")
     print("Execution fixtures reproduced on Wasm, x86-64 and AArch64. Baseline Wasm fixtures passed under Wasmtime.")
 
 

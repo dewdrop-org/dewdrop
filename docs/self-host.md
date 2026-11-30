@@ -23,7 +23,7 @@ artifacts to stdout and accept `--target=wasm32` (the default),
 `--target=x86_64`, or `--target=aarch64`. With WASI, pass the target after the
 filename. Both write diagnostics to stderr and emit an artifact only after
 accepting the entire project.
-The compiler keeps one 64 KiB source window across all files and stages
+The compiler caches four 32 KiB source windows across all files and stages
 16 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
@@ -70,7 +70,9 @@ The rebuild checks compare the artifacts from both forms byte for byte.
 The module pass indexes declarations by source range, resolves forward private
 calls, and assigns function indices from reachability. The scalar backend
 allocates SSA homes and retains calls even when their return values fold. It
-keeps the current function's tape and replays dynamic bodies for emission.
+keeps packed analyzed tapes for emission. It derives exact result facts from
+reachable returns, including fall-through, and solves recursive return
+equations before materializing facts at call sites. Calls retain their effects.
 The native backend uses callee-saved registers for its first four homes,
 reuses spill slots, and resolves calls within the generated text. The current
 coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, `I64`, `F32`, and `F64`
@@ -88,6 +90,9 @@ SSE2 and AArch64 uses Advanced SIMD. Both native targets keep vectors in
 registers when their homes fit and their values do not cross calls, and use
 16-byte stack homes for the rest. Parallel copies preserve vector loop
 variables on backedges. Baseline targets extract `F16x8` lanes as `F32`.
+The compiler fully unrolls eligible unit-step counted loops with up to eight
+iterations. It vectorizes zero-based `U8` sum, AND, OR, and XOR reductions over
+immutable strings, with a scalar remainder over the checked range.
 The `-fp16` target suffix enables packed half-precision arithmetic on Wasm,
 x86-64, and AArch64. Those targets require engine support for the Wasm FP16
 proposal, AVX-512 FP16 with VL, or the AArch64 FP16 extension, respectively.

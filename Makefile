@@ -16,7 +16,7 @@ SELF_HOST_EXE ?= build/dewdrop-dew$(SELF_HOST_SUFFIX)
 SELF_HOST_ARCH = $(word 2,$(subst -, ,$(SELF_HOST_PLATFORM)))
 SELF_HOST_SUFFIX = $(if $(filter windows-%,$(SELF_HOST_PLATFORM)),.exe)
 SELF_REBUILD = build/self-rebuild
-SELF_PROBES = simd-lanes simd-loops nested-aggregates generic-types generic-functions growable-arrays dot-calls package-imports guarded-patterns recursive-aggregates
+SELF_PROBES = simd-lanes simd-loops nested-aggregates generic-types generic-functions growable-arrays dot-calls package-imports guarded-patterns recursive-aggregates return-facts
 
 .PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild check-self-host-native-rebuild
 
