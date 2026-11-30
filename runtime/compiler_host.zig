@@ -188,6 +188,7 @@ export fn dh_source_prelude(index: u32) callconv(abi) u32 {
         .file = -1 - @as(isize, @intCast(index)),
         .begin = first,
         .end = end,
+        .project = invalid, // The prelude is shared by all source projects.
     };
     sources_len += 1;
     return first;

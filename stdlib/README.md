@@ -7,8 +7,7 @@ exactly that so it also exercises cross-file forward visibility.
 
 - `numbers.dew`: checked whole-string decimal parsers and append-based decimal
   formatting for `U32`, `I32`, `U64`, and `I64`.
-- `option.dew`: the `Option<T>` declaration used by checked parsers and search
-  helpers, explicit so the same joined sources work with both compilers.
+- `option.dew`: an optional explicit declaration of the prelude's `Option<T>`.
 - `arrays.dew`: extend, repeat, copy, range-copy, reverse, and `U32` search
   helpers for growable arrays.
 - `bytes.dew`: equality, ordering, prefix/suffix/search, ASCII case conversion,
@@ -30,11 +29,8 @@ the Goose bootstrap outputs and reports the result as a code-generation probe.
 
 ## Self-host compatibility notes
 
-The Dew self-host does not yet synthesize the bootstrap's implicit `Option` and
-`Result` declarations, and it rejects a concrete `Unit` result signature. This
-shelf therefore carries its `Option` declaration and has mutating helpers return
-their resulting length. The minimal rejected signatures are
-`fn missing() -> Option<U32> { Option::None }` and `fn noop() -> Unit {}`.
+Both compilers supply `Option` and `Result` through the shared prelude. Mutating
+helpers return their resulting length.
 
 The artifact probe currently reports a pre-existing analyzer/code-generation
 difference even though all four shelf executables return 42. This smaller case

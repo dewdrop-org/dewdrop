@@ -987,16 +987,17 @@ the implementation is unchanged by this specification.
 
 ### 13.2 `Option` and `Result` prelude
 
-A Dew module starts with two generic enum declarations when their names are
-available in the module scope.
+`Option` and `Result` are global prelude types. Every Dew module can use them
+without an import or a declaration, including files in dependency projects.
 
 ```dew
 enum Option<t> { None; Some(t) }
 enum Result<t, e> { Ok(t); Err(e) }
 ```
 
-A top-level declaration using either name replaces that prelude declaration
-for the module. This follows the Goose bootstrap behavior for `.dew` sources.
+A top-level declaration using either name shadows that prelude name in its
+own project. Projects that use the implicit types share the same declarations,
+including when passing values across a project boundary.
 
 ### 13.3 Front-end coverage differences
 

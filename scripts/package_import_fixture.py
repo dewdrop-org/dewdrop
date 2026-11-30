@@ -8,10 +8,14 @@ def prepare_package(directory: Path) -> Path:
         "app/main.dew": """
 import { plus, MathBox, wrap, identity } from "../math/package.dew";
 import { triple } from "../more/package.dew";
+enum Option<t> { Local(t) }
 pub fn main() -> U32 {
     let box: MathBox<U32> = wrap(5u32);
     let left = plus(identity(box.value), 2);
-    left + triple(7)
+    let local: Option<U32> = Option::Local(left);
+    let outcome: Result<U32, U32> = triple(7);
+    let right = match outcome { Result::Ok(value) => value; Result::Err(_) => 0 };
+    match local { Option::Local(value) => value + right }
 }
 """,
         "math/package.dew": """
@@ -25,15 +29,18 @@ pub fn main() -> U32 { 7 }
 """,
         "math/math.dew": """
 fn helper(x: U32) -> U32 { x * 2 }
-fn plus(value: U32, addend: U32) -> U32 { helper(value) + plus_one(addend) + 8 }
+fn plus(value: U32, addend: U32) -> U32 {
+    let adjustment: Option<U32> = plus_one(addend);
+    match adjustment { Option::Some(n) => helper(value) + n + 8; Option::None => 0 }
+}
 """,
         "base/package.dew": """
 import { identity } from "../math/package.dew";
-fn plus_one(value: U32) -> U32 { identity(value) + 1 }
+fn plus_one(value: U32) -> Option<U32> { Option::Some(identity(value) + 1) }
 """,
         "more/package.dew": """
 fn helper(x: U32) -> U32 { x * 3 }
-fn triple(x: U32) -> U32 { helper(x) }
+fn triple(x: U32) -> Result<U32, U32> { Result::Ok(helper(x)) }
 """,
         "app/unselected.dew": """
 import { plus } from "../math/package.dew";
