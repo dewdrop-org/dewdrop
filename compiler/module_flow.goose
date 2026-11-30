@@ -10,8 +10,33 @@ var module_uses: FlowUse[>..] = [];
 var module_expressions: ModuleExpression[>..] = [];
 var summary_values: i32[>..<] = [];
 var summary_queue: i64[>..<] = [];
+var total_leaves: bool[>..<] = [];
+var total_leaves_ready = false;
 
 fn scalar_flow_type(ty: i64) -> bool { return integer_type(ty) || ty == Bool; }
+
+fn total_leaf(id: i64) -> bool {
+    return total_leaves_ready && id < total_leaves.len && total_leaves[id];
+}
+
+fn collect_total_leaf(id: i64) {
+    let routine = functions[id];
+    if routine.kind != Private || routine.recursive_entry || blocks.len != 1 ||
+       !scalar_flow_type(routine.result) { return; }
+    for ordinal in routine.parameter_count {
+        if !scalar_flow_type(routine.parameter_types[ordinal]) { return; }
+    }
+    for node, index in tape {
+        let op = node.op;
+        if op == Constant || op == Parameter || op == Return || scratch_call(node, index) { continue; }
+        if op != Rebrand && op != ExtractLow32 && op != ExtractHigh32 && op != Join64 && !cse_operation(op) {
+            return;
+        }
+        if !scalar_flow_type(values[operand(node, 0)].ty) { return; }
+    }
+    if total_leaves.len <= id { total_leaves.resize(id + 1, false); }
+    total_leaves[id] = true;
+}
 
 fn private_result_flow(routine: Signature) -> bool {
     return routine.kind == Private && scalar_flow_type(routine.result);

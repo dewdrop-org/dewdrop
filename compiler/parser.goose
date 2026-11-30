@@ -1252,6 +1252,7 @@ fn bodies(mode: i64) {
         invariant(mode < PlanBodies || functions.len == known_signatures);
         verify_function(id, mode <= AnalyzeBodies);
         if mode == AnalyzeBodies {
+            collect_total_leaf(id);
             if can_trim_parameters(signature) {
                 fold_function(id, false, true);
                 collect_argument_flow(id);

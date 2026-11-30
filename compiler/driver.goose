@@ -44,6 +44,7 @@ fn command_line() {
     if emitting {
         bodies(AnalyzeBodies);
         verify_recursion();
+        total_leaves_ready = true;
         solve_module_flow();
         solve_argument_flow();
         literal_data.resize(0);

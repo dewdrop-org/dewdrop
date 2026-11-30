@@ -541,6 +541,7 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
 
 fn can_discard(node: InstructionNode) -> bool {
     let op = node.op;
+    if op == Call && total_leaf(node.a) { return true; }
     // Immutable reads have explicit, separately observable null and bounds checks.
     if immutable_byte_read(node) { return true; }
     if native_target && (op == VectorAdd || op == VectorSub || op == VectorMul || op == VectorDivide) &&

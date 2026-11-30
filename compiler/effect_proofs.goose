@@ -371,6 +371,7 @@ fn scratch_frame_is_noop(id: i64) -> bool {
         if node.op == ObjectAlloc { return false; }
         if node.op != Call { continue; }
         let callee = node.a;
+        if total_leaf(callee) { continue; }
         if callee == rt_mark && index == values[scratch_mark].definition { continue; }
         if callee == rt_restore && operand(node, 0) == scratch_mark { continue; }
         if callee >= rt_view_len && callee <= rt_view_push64 { continue; }
