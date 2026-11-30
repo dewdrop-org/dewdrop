@@ -325,15 +325,56 @@ export fn dh_source_byte(offset: u32) callconv(abi) u32 {
     return sourceWindow(offset)[0];
 }
 
-export fn dh_source_line_end(start: u32, limit: u32) callconv(abi) u32 {
-    return sourceUntil(start, limit, false);
+fn sourceWordEnd(start: u32, limit: u32, comptime letters: bool) u32 {
+    var offset = start;
+    while (offset < limit) {
+        const view = sourceWindow(offset);
+        const bytes = view[0..@min(view.len, limit - offset)];
+        for (bytes, 0..) |byte, i| {
+            const digit = byte >= '0' and byte <= '9';
+            const letter = letters and ((byte | 32) -% 'a') <= 'z' - 'a';
+            if (!digit and !letter and byte != '_') return offset + @as(u32, @intCast(i));
+        }
+        offset += @intCast(bytes.len);
+    }
+    return offset;
 }
 
-export fn dh_source_quote_special(start: u32, limit: u32) callconv(abi) u32 {
-    return sourceUntil(start, limit, true);
+export fn dh_source_digit_end(start: u32, limit: u32) callconv(abi) u32 {
+    return sourceWordEnd(start, limit, false);
 }
 
-fn sourceUntil(start: u32, limit: u32, comptime quoted: bool) u32 {
+export fn dh_source_word_end(start: u32, limit: u32) callconv(abi) u32 {
+    return sourceWordEnd(start, limit, true);
+}
+
+export fn dh_source_name_hash(start: u32, limit: u32) callconv(abi) u32 {
+    var hash: u32 = 2166136261;
+    var offset = start;
+    while (offset < limit) {
+        const view = sourceWindow(offset);
+        const bytes = view[0..@min(view.len, limit - offset)];
+        for (bytes) |byte| hash = (hash ^ byte) *% 16777619;
+        offset += @intCast(bytes.len);
+    }
+    return hash;
+}
+
+export fn dh_source_name_equal(first: u32, other: u32, length: u32) callconv(abi) u32 {
+    comptime std.debug.assert(source_window_count >= 2);
+    var compared: u32 = 0;
+    while (compared < length) {
+        // The first window is most recent and stays live during the second lookup.
+        const left = sourceWindow(first + compared);
+        const right = sourceWindow(other + compared);
+        const count = @min(left.len, right.len, length - compared);
+        if (!std.mem.eql(u8, left[0..count], right[0..count])) return 0;
+        compared += @intCast(count);
+    }
+    return 1;
+}
+
+fn sourceUntil(start: u32, limit: u32, comptime stops: []const u8) u32 {
     var offset = start;
     while (offset < limit) {
         const view = sourceWindow(offset);
@@ -341,20 +382,32 @@ fn sourceUntil(start: u32, limit: u32, comptime quoted: bool) u32 {
         // Eight bytes at a time. Verify the first candidate word bytewise
         // so subtraction borrows between lanes cannot affect the answer.
         var index: usize = 0;
-        while (index + 8 <= bytes.len) : (index += 8) {
+        scan: while (index + 8 <= bytes.len) : (index += 8) {
             const packed_bytes = @as(*align(1) const u64, @ptrCast(bytes.ptr + index)).*;
-            if (hasZero(packed_bytes ^ 0x0a0a0a0a0a0a0a0a) or hasZero(packed_bytes ^ 0x0d0d0d0d0d0d0d0d) or
-                (quoted and (hasZero(packed_bytes ^ 0x2222222222222222) or hasZero(packed_bytes ^ 0x5c5c5c5c5c5c5c5c))))
-                break;
+            inline for (stops) |stop| {
+                if (hasZero(packed_bytes ^ (@as(u64, stop) * 0x0101010101010101))) break :scan;
+            }
         }
         while (index < bytes.len) : (index += 1) {
-            const ch = bytes[index];
-            if (ch == '\n' or ch == '\r' or (quoted and (ch == '"' or ch == '\\')))
-                return offset + @as(u32, @intCast(index));
+            inline for (stops) |stop| {
+                if (bytes[index] == stop) return offset + @as(u32, @intCast(index));
+            }
         }
         offset += @intCast(bytes.len);
     }
     return offset;
+}
+
+export fn dh_source_line_end(start: u32, limit: u32) callconv(abi) u32 {
+    return sourceUntil(start, limit, "\n\r");
+}
+
+export fn dh_source_quote_special(start: u32, limit: u32) callconv(abi) u32 {
+    return sourceUntil(start, limit, "\n\r\"\\");
+}
+
+export fn dh_source_brace_special(start: u32, limit: u32) callconv(abi) u32 {
+    return sourceUntil(start, limit, "{}\"/");
 }
 
 fn hasZero(value: u64) bool {

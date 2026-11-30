@@ -41,8 +41,12 @@ const Slot = struct {
         }
     }
 
-    fn grow(slot: *Slot, length: u32) void {
+    inline fn grow(slot: *Slot, length: u32) void {
         if (length <= items or @as(u64, length) * 4 <= slot.extent) return;
+        slot.expand(length);
+    }
+
+    noinline fn expand(slot: *Slot, length: u32) void {
         if (!slot.growable) trap("fixed aggregate storage cannot grow");
         const bytes = @as(u64, length) * 4;
         var extent: usize = @max(page, slot.extent);
@@ -440,7 +444,7 @@ export fn dd_borrow_array(handle: u32) callconv(dew_abi) u64 {
     return arrayIdentity(slot, handle) | 0xffffffff;
 }
 
-fn borrowedSlot(reference: u64) *Slot {
+inline fn borrowedSlot(reference: u64) *Slot {
     if (@as(u32, @truncate(reference)) != 0xffffffff) trap("expected an array borrow");
     return referenceSlot(reference);
 }

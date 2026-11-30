@@ -118,13 +118,15 @@ def check_import_graph(directory, compile_file, targets):
     library.mkdir(parents=True)
     entry = directory / "import root.dew"
     comment = "//" + "x" * (65522 - 3) + "\n"
-    main = "pub fn main()->U32 { answer() }\n"
-    answer = "fn answer()->U32 { base() + 2 }"
+    main = "pub fn main()->U32 { answer_from_import() }\n"
+    answer = "fn answer_from_import()->U32 { base() + 2 }"
     base = "fn base()->U32 { 40 }// end of file"
     entry.write_text(comment + 'import "lib/part.dew";\nimport "./lib/../lib/part.dew"\n'
                      'import "empty.dew"\n' + main, encoding="utf-8", newline="\n")
-    (library / "part.dew").write_text('import "../import root.dew"\nimport "../donnée.dew"\n' + answer,
-                                    encoding="utf-8", newline="\n")
+    dependency_imports = 'import "../import root.dew"\nimport "../donnée.dew"\n'
+    # Split the imported declaration's name across the 32 KiB source window.
+    padding = "//" + "x" * (32760 - len(dependency_imports.encode("utf-8"))) + "\n"
+    (library / "part.dew").write_text(dependency_imports + padding + answer, encoding="utf-8", newline="\n")
     (directory / "donnée.dew").write_text(base, encoding="utf-8")
     (directory / "empty.dew").touch()
     flattened = directory / "flattened.dew"

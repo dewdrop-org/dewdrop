@@ -25,7 +25,7 @@ fn observed_kind(token: Token) -> U32 {
     if name_token(token) { return 1; }
     if head == 98 { return 6; }
     if digit(head) {
-        let tail = digit_end(first + 1, stop);
+        let tail = source_digit_end(first + 1, stop);
         if tail < stop {
             let suffix = source_byte(tail);
             if suffix == 46 || suffix == 101 || suffix == 69 { return 7; }
@@ -63,6 +63,25 @@ class Stage(Host):
     def host_source_byte(self, _caller, offset):
         return self.source[offset]
 
+    def host_source_digit_end(self, _caller, start, limit):
+        while start < limit and self.source[start] in b"0123456789_":
+            start += 1
+        return start
+
+    def host_source_word_end(self, _caller, start, limit):
+        while start < limit and (self.source[start:start + 1].isalnum() or self.source[start] == 95):
+            start += 1
+        return start
+
+    def host_source_name_hash(self, _caller, start, limit):
+        value = 2166136261
+        for byte in self.source[start:limit]:
+            value = ((value ^ byte) * 16777619) & 0xffffffff
+        return value
+
+    def host_source_name_equal(self, _caller, first, other, length):
+        return int(self.source[first:first + length] == self.source[other:other + length])
+
     def host_source_import(self, _caller, _first, _end, _package):
         return -1
 
@@ -80,6 +99,10 @@ class Stage(Host):
         return min((i if i >= 0 else limit) for i in
                    (self.source.find(b"\r", start, limit), self.source.find(b"\n", start, limit),
                     self.source.find(b'"', start, limit), self.source.find(b"\\", start, limit)))
+
+    def host_source_brace_special(self, _caller, start, limit):
+        return min((i if i >= 0 else limit) for i in
+                   (self.source.find(byte, start, limit) for byte in (b"{", b"}", b'"', b"/")))
 
     def host_artifact_word(self, _caller, byte):
         self.output_bytes.append(byte)
