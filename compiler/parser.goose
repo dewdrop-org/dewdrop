@@ -49,6 +49,36 @@ fn name() -> i64 {
     token
 }
 
+fn valid_host_utf8(bytes: const u8[:]) -> bool {
+    var index = 0;
+    while index < bytes.len {
+        let first = bytes[index];
+        index++;
+        if first < 0x80 { continue; }
+        var remaining = 0;
+        var lower = 0x80;
+        var upper = 0xbf;
+        if first >= 0xc2 && first <= 0xdf { remaining = 1; }
+        else if first == 0xe0 { remaining = 2; lower = 0xa0; }
+        else if (first >= 0xe1 && first <= 0xec) || (first >= 0xee && first <= 0xef) { remaining = 2; }
+        else if first == 0xed { remaining = 2; upper = 0x9f; }
+        else if first == 0xf0 { remaining = 3; lower = 0x90; }
+        else if first >= 0xf1 && first <= 0xf3 { remaining = 3; }
+        else if first == 0xf4 { remaining = 3; upper = 0x8f; }
+        else { return false; }
+        while remaining > 0 {
+            if index == bytes.len { return false; }
+            let continuation = bytes[index];
+            if continuation < lower || continuation > upper { return false; }
+            index++;
+            remaining--;
+            lower = 0x80;
+            upper = 0xbf;
+        }
+    }
+    true
+}
+
 fn host_binding_name() -> const u8[:] {
     let token = token_offset();
     if lexer.current.kind == Identifier {
@@ -83,6 +113,7 @@ fn host_binding_name() -> const u8[:] {
     for byte_value in decoded {
         if byte_value == 0 { fail(token, "host binding names cannot contain NUL"); }
     }
+    if !valid_host_utf8(decoded) { fail(token, "host binding name must be valid UTF-8"); }
     advance_token();
     return intern_source_text(decoded);
 }

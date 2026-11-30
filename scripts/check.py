@@ -24,6 +24,7 @@ FIXTURE = ROOT / "fixtures/hard_slice.dw"
 REFERENCE = ROOT / "fixtures/reference.dew"
 SCALARS = ROOT / "fixtures/scalars.dew"
 WASM_IMPORTS = ROOT / "fixtures/wasm-imports.dew"
+INVALID_WASM_IMPORT = ROOT / "fixtures/wasm-import-invalid-utf8.dew"
 IR_PROOFS = ROOT / "fixtures/ir-proofs.dew"
 IR_PRUNING = ROOT / "fixtures/ir-pruning.dew"
 SSA_FOLLOWUPS = ROOT / "fixtures/ssa-followups.dew"
@@ -412,13 +413,13 @@ class Checker:
         store = wasmtime.Store(engine)
         module = wasmtime.Module.from_file(engine, str(wasm))
         observed = [(item.module, item.name) for item in module.imports]
-        if ("services-v1", "math.increment") not in observed or ("host", "host_increment") in observed:
+        if ("services-é", "math.increment") not in observed or ("host", "host_increment") in observed:
             raise AssertionError(f"declared Wasm import binding was not preserved: {observed}")
 
         imports = []
         for item in module.imports:
             def implementation(*values, binding=(item.module, item.name)):
-                if binding == ("services-v1", "math.increment"):
+                if binding == ("services-é", "math.increment"):
                     return values[0] + 2
                 return 0
             imports.append(wasmtime.Func(store, item.type, implementation))
@@ -431,6 +432,15 @@ class Checker:
         undefined = {line.split()[-1] for line in symbols.splitlines() if b" UND " in line}
         if b"math.increment" not in undefined or b"dh_host_increment" in undefined:
             raise AssertionError(f"declared native import did not use its link symbol: {sorted(undefined)!r}")
+        executable, _ = self.link(native, "native-imports-exe", ROOT / "scripts/native_import_host.c")
+        self.run(executable, status=42)
+
+        for target in ("x86_64", "wasm32"):
+            artifact = self.work / f"invalid-import-{target}"
+            out, err, _ = self.run(self.compiler, target, INVALID_WASM_IMPORT, artifact, status=1)
+            diagnostic = (out + err).decode()
+            if "host binding name must be valid UTF-8" not in diagnostic or artifact.exists():
+                raise AssertionError(f"malformed host import name was not rejected for {target}: {diagnostic}")
 
     def check_compiler_failures(self):
         cases = dict(COMPILE_FAILURES)
