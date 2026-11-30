@@ -127,6 +127,22 @@ recursive fn scalarize_vector_lane(input: i64, lane: i64, fuel: i64, token: i64)
     return append_instruction(op, lane_type(shape), [left, right], 0, 0, token);
 }
 
+fn common_lane_vector(values_in: const i64[4]&) -> i64 {
+    var source = -1;
+    for lane in 4 {
+        let extract = definition(values_in[lane]);
+        if extract.op != VectorExtract || extract.a != lane { return -1; }
+        let input = operand(extract, 0);
+        if values[input].ty != Vector4 || (lane != 0 && source != input) { return -1; }
+        source = input;
+    }
+    return source;
+}
+
+fn broadcast_lanes(values_in: const i64[4]&) -> bool {
+    return values_in[0] == values_in[1] && values_in[0] == values_in[2] && values_in[0] == values_in[3];
+}
+
 fn packed_lane_operation(args: const i64[4]&, token: i64) -> i64 {
     let scalar = definition(args[0]).op;
     let vector = match scalar {
@@ -134,18 +150,30 @@ fn packed_lane_operation(args: const i64[4]&, token: i64) -> i64 {
         BitAnd => VectorAnd, BitOr => VectorOr, BitXor => VectorXor, _ => 0
     };
     if vector == 0 { return -1; }
-    var inputs = [-1; 2];
+    var lanes = [[-1; 4]; 2];
     for lane in 4 {
         let row = definition(args[lane]);
         if row.op != scalar { return -1; }
         for ordinal in 2 {
-            let extract = definition(operand(row, ordinal));
-            if extract.op != VectorExtract || extract.a != lane { return -1; }
-            let input = operand(extract, 0);
-            if values[input].ty != Vector4 { return -1; }
-            if lane == 0 { inputs[ordinal] = input; }
-            else if inputs[ordinal] != input { return -1; }
+            lanes[ordinal][lane] = operand(row, ordinal);
         }
+    }
+    var inputs = [common_lane_vector(lanes[0]), common_lane_vector(lanes[1])];
+    let broadcasts = [broadcast_lanes(lanes[0]), broadcast_lanes(lanes[1])];
+    if broadcasts[0] && broadcasts[1] { return append_instruction(VectorSplat, Vector4, [args[0]], Vector4, 0, token); }
+    if !broadcasts[0] && !broadcasts[1] && (inputs[0] < 0 || inputs[1] < 0) { return -1; }
+    for ordinal in 2 {
+        if inputs[ordinal] < 0 && !broadcasts[ordinal] {
+            // Keep permuted extracts scalar. Packing an already checked
+            // sequence of scalar values costs at most the original pack.
+            for value in lanes[ordinal] { if definition(value).op == VectorExtract { return -1; } }
+        }
+    }
+    for ordinal in 2 {
+        if inputs[ordinal] >= 0 { continue; }
+        inputs[ordinal] = if broadcasts[ordinal] {
+            append_instruction(VectorSplat, Vector4, [lanes[ordinal][0]], Vector4, 0, token)
+        } else { append_instruction(VectorPack, Vector4, lanes[ordinal][..], 0, 0, token) };
     }
     return append_instruction(vector, Vector4, inputs[..], 0, 0, token);
 }
