@@ -30,7 +30,9 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
 - [ ] **Preserve private-call argument facts for guarded division.** Use `fn safe_divide(value: U32, divisor: U32) -> U32 { if divisor != 0u32 { value / divisor } else { 0u32 } }` with one call, `safe_divide(84u32, 2u32)`. Goose specializes the helper to return 42. Dew emits the general function and retains a redundant zero check on the guarded path. Both programs return 42. This exercises items 05 and 30. [Goose module facts](../compiler/module_flow.goose) · [Goose guard proofs](../compiler/effect_proofs.goose)
 
-- [ ] **Reuse a dominating nonnull check for byte-sequence length.** Use `fn safe_length(value: String) -> U32 { if value == null { 0u32 } else { value.len } }` and call `safe_length("x")`. Goose removes the implicit null check before the length read. Dew emits a second null check and trap on the nonnull path. This exercises item 14. [Goose guard proofs](../compiler/effect_proofs.goose) · [Dew byte-sequence lowering](../self_host/byte_sequences.dew)
+- [x] **Reuse a dominating nonnull check for byte-sequence length.** Use `fn safe_length(value: String) -> U32 { if value == null { 0u32 } else { value.len } }` and call `safe_length("x")`. Goose removes the implicit null check before the length read. Dew emits a second null check and trap on the nonnull path. This exercises item 14. [Goose guard proofs](../compiler/effect_proofs.goose) · [Dew byte-sequence lowering](../self_host/byte_sequences.dew)
+
+  2026-11-30. Item 14 removes Dew's second null check and trap on both Wasm and x86-64. The Wasm is byte-exact to Goose and both return 1. The paired dynamic probe returns zero for a null input. The item 14 gates and timing apply to this analyzer finding.
 
 ## Verifier support
 
