@@ -1117,6 +1117,7 @@ fn while_statement(token: i64) {
     saved_values.resize(state.first);
     if optimize_while(prefix, head, body, done, token) { return; }
     hoist_byte_bound(prefix, head);
+    hoist_loop_arithmetic(prefix, body);
     begin_block(done);
     use_phis(done);
 }

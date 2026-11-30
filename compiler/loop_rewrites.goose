@@ -204,6 +204,48 @@ fn hoist_byte_bound(prefix: LoopPrefix, head_id: i64) {
     blocks[head_id].first += 2;
 }
 
+fn hoist_loop_arithmetic(prefix: LoopPrefix, body_id: i64) {
+    if blocks.len != prefix.blocks_count + 4 || blocks[prefix.entry].end != prefix.instructions + 1 { return; }
+    let body = blocks[body_id];
+    if body.end <= body.first || body.end - blocks[prefix.entry].end > 96 { return; }
+    var moved = 0;
+    for index in body.first..(body.end - 1) {
+        let node = tape[index];
+        let op = node.op;
+        if (op < Add || op > Multiply) && op != BitAnd && op != BitOr && op != BitXor &&
+           op != ShiftLeft && op != ShiftRight { continue; }
+        let left = operand(node, 0);
+        let right = operand(node, 1);
+        if !integer_type(values[left].ty) ||
+           (left >= prefix.values_count && values[left].block_id != prefix.entry) ||
+           (right >= prefix.values_count && values[right].block_id != prefix.entry) { continue; }
+
+        // Rotate the pure row just before the preheader jump. Operands and
+        // edge arguments use stable value IDs, so only row offsets move.
+        let entry = blocks[prefix.entry].end - 1;
+        let info = instruction_info[index];
+        var cursor = index;
+        while cursor > entry {
+            tape[cursor] = tape[cursor - 1];
+            let previous = instruction_info[cursor - 1];
+            instruction_info[cursor] = previous;
+            if previous.result >= 0 { values[previous.result].definition = cursor; }
+            cursor--;
+        }
+        tape[entry] = node;
+        instruction_info[entry] = info;
+        values[info.result].definition = entry;
+        values[info.result].block_id = prefix.entry;
+        for id in prefix.entry..blocks.len {
+            let item = blocks[id];
+            if item.first > entry && item.first <= index { blocks[id].first++; }
+            if item.end > entry && item.end <= index { blocks[id].end++; }
+        }
+        moved++;
+        if moved == 2 { break; }
+    }
+}
+
 fn vectorize_byte_loop(shape: CountedLoop, token: i64) -> bool {
     let prefix = shape.prefix;
     let head = shape.head;
