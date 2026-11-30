@@ -26,7 +26,7 @@ const source_buffer_min_bytes = 65536;
 // Keep the source working set bounded while alternating between the current
 // token and declarations elsewhere in the input.
 const source_window_size = 32768;
-const small_source_window_size = 8192;
+const small_source_window_size = 4096;
 const source_window_count = 4;
 const invalid = 0xffffffff;
 const prelude = [_][]const u8{
