@@ -39,6 +39,10 @@ fn range_comparison(node: InstructionNode, truth: bool) -> RangeTest {
     let right = operand(node, 1);
     let ty = values[left].ty;
     if !integer_type(ty) { return RangeTest {}; }
+    // Legacy signed_less compares U32 bit patterns in signed order.
+    // Only the type's ordinary ordering shares these interval coordinates.
+    if node.op != Equal && node.op != NotEqual &&
+       (node.a == 1) != signed_type(ty) { return RangeTest {}; }
     let op = if truth { node.op as i64 } else { negate_comparison(node.op) };
     let a, left_known = known_bits(left);
     let b, right_known = known_bits(right);
