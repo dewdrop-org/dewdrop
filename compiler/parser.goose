@@ -1253,6 +1253,7 @@ fn bodies(mode: i64) {
         verify_function(id, mode <= AnalyzeBodies);
         if mode == AnalyzeBodies {
             collect_total_leaf(id);
+            collect_scratch_dependencies(id);
             if can_trim_parameters(signature) {
                 fold_function(id, false, true);
                 collect_argument_flow(id);

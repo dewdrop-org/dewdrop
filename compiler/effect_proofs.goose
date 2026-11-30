@@ -363,22 +363,56 @@ fn preceding_record_base(node: InstructionNode, block_id: i64, index: i64) -> i6
     return -1;
 }
 
-fn scratch_frame_is_noop(id: i64) -> bool {
-    // Private functions are reached through generated calls in an active
-    // context. Keep the entry/export checks provided by the runtime mark.
-    if functions[id].kind != Private { return false; }
-    for node, index in tape {
-        if node.op == ObjectAlloc { return false; }
-        if node.op != Call { continue; }
-        let callee = node.a;
-        if total_leaf(callee) { continue; }
-        if callee == rt_mark && index == values[scratch_mark].definition { continue; }
-        if callee == rt_restore && operand(node, 0) == scratch_mark { continue; }
-        if callee >= rt_view_len && callee <= rt_view_push64 { continue; }
-        if callee == rt_get || callee == rt_set || callee == rt_push || callee == rt_array_length ||
+struct ScratchDependency { caller: i64, callee: i64 }
+var scratch_neutral: bool[>..<] = [];
+var scratch_dependencies: ScratchDependency[>..<] = [];
+var scratch_summaries_ready = false;
+
+fn scratch_neutral_call(node: InstructionNode, index: i64) -> bool {
+    let callee = node.a;
+    if scratch_call(node, index) || (callee >= rt_view_len && callee <= rt_view_push64) { return true; }
+    return callee == rt_get || callee == rt_set || callee == rt_push || callee == rt_array_length ||
            callee == rt_length || callee == rt_emit || callee == rt_reserve ||
            callee == rt_power || callee == rt_power64 || callee == rt_depth ||
-           callee == rt_recur_enter || callee == rt_recur_leave { continue; }
+           callee == rt_recur_enter || callee == rt_recur_leave;
+}
+
+fn collect_scratch_dependencies(id: i64) {
+    if functions[id].kind != Private || functions[id].recursive_entry { return; }
+    for node, index in tape {
+        if node.op == ObjectAlloc { return; }
+        if node.op != Call || scratch_neutral_call(node, index) { continue; }
+        let callee = node.a;
+        if functions[callee].kind != Private { return; }
+        scratch_dependencies.push(ScratchDependency { id, callee });
+    }
+    if scratch_neutral.len <= id { scratch_neutral.resize(id + 1, false); }
+    scratch_neutral[id] = true;
+}
+
+fn solve_scratch_dependencies() {
+    scratch_neutral.resize(functions.len, false);
+    var changed = true;
+    while changed {
+        changed = false;
+        for edge in scratch_dependencies {
+            if scratch_neutral[edge.caller] && !scratch_neutral[edge.callee] {
+                scratch_neutral[edge.caller] = false;
+                changed = true;
+            }
+        }
+    }
+    scratch_summaries_ready = true;
+}
+
+fn scratch_frame_is_noop(id: i64) -> bool {
+    // Private callees inherit an active context from their caller.
+    if functions[id].kind != Private { return false; }
+    if scratch_summaries_ready && scratch_neutral[id] { return true; }
+    for node, index in tape {
+        if node.op == ObjectAlloc { return false; }
+        if node.op != Call || scratch_neutral_call(node, index) { continue; }
+        if total_leaf(node.a) || (scratch_summaries_ready && scratch_neutral[node.a]) { continue; }
         return false;
     }
     return true;

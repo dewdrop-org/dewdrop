@@ -174,7 +174,9 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
   - 2026-11-30. Blocked. Both constant-mode call sites still target the same private function and the callee keeps its branch. The byte-exact Wasm probes each return 42 and call separate host arms in order 1, 2. Goose’s solver merges the two call inputs into a single routine location and Dew’s clone table keys only on type arguments. Value-keyed clones need a per-call parameter proof and code-generation identity so retained effects, recursion flags and reachability follow each distinct body. Bootstrap parity, native self-host rebuild, and Wasmtime fixed point passed. Evidence: `build/todo-evidence/31-value-specialization`.
 
-- [ ] **32. Infer transitive scratch-frame requirements.** Propagate scratch requirements through private calls so scalar helper chains can omit redundant marks and restores. Keep observable export-entry checks, callback boundaries, and recursion depth behavior. [Goose scratch proof](../compiler/effect_proofs.goose#L261) · [Dew frame planning](../self_host/scalar_tape.dew#L753)
+- [x] **32. Infer transitive scratch-frame requirements.** Propagate scratch requirements through private calls so scalar helper chains can omit redundant marks and restores. Keep observable export-entry checks, callback boundaries, and recursion depth behavior. [Goose scratch proof](../compiler/effect_proofs.goose#L261) · [Dew frame planning](../self_host/scalar_tape.dew#L753)
+
+  - 2026-11-30. Both compilers propagate scratch requirements through private calls. The scalar chain shrank from three mark/restore pairs to one, emits byte-exact Wasm, and has one x86-64 mark relocation instead of three. The scratch-allocating chain still has three pairs. Native and Wasm recursion-limit fixtures passed alongside bootstrap parity, the native self-host rebuild, and the Wasmtime fixed point. Dew self-build medians of 13 runs were 89.14 → 83.87 ms. Evidence: `build/todo-evidence/32-scratch-frames`.
 
 ## Lowering and compiler cost
 

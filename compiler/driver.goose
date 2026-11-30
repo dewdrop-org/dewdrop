@@ -45,6 +45,7 @@ fn command_line() {
         bodies(AnalyzeBodies);
         verify_recursion();
         total_leaves_ready = true;
+        solve_scratch_dependencies();
         solve_module_flow();
         solve_argument_flow();
         literal_data.resize(0);
