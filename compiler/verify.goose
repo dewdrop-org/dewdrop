@@ -100,17 +100,43 @@ fn check_matches(node: InstructionNode, op: i64, left: i64, right: i64) -> bool 
     return right < 0 || operand(node, 1) == right;
 }
 
+fn has_check_before(op: i64, left: i64, right: i64, block_id: i64, end: i64) -> bool {
+    for row in blocks[block_id].first..end {
+        if check_matches(tape[row], op, left, right) { return true; }
+    }
+    return false;
+}
+
 fn has_dominating_check(op: i64, left: i64, right: i64, block_id: i64, index: i64) -> bool {
     let item = blocks[block_id];
     if index > item.first && check_matches(tape[index - 1], op, left, right) { return true; }
-    for source, source_id in blocks {
-        if source.first < 0 || !dominates(source_id, block_id) { continue; }
-        let end = if source_id == block_id { index } else { source.end };
-        for row in source.first..end {
-            if check_matches(tape[row], op, left, right) { return true; }
+    if has_check_before(op, left, right, block_id, index) { return true; }
+
+    let left_definition = values[left].block_id;
+    let right_definition = if right >= 0 { values[right].block_id } else { -1 };
+    var seen = [false; MaxFunctionBlocks];
+    var pending: i64[..MaxFunctionBlocks] = [block_id];
+    seen[block_id] = true;
+    var cursor = 0;
+    while cursor < pending.len {
+        let target = pending[cursor];
+        cursor++;
+        // Every path must reach a matching guard before entry or a new value instance.
+        if target == 0 || target == left_definition || target == right_definition { return false; }
+        var edge = dominators[target].first_predecessor;
+        while edge >= 0 {
+            let predecessor = predecessors[edge];
+            let source = predecessor.block_id;
+            if !seen[source] {
+                seen[source] = true;
+                if !has_check_before(op, left, right, source, blocks[source].end) {
+                    pending.push(source);
+                }
+            }
+            edge = predecessor.next;
         }
     }
-    return false;
+    return true;
 }
 
 fn verify_memory(node: InstructionNode, index: i64, block_id: i64, result: i64) {
