@@ -22,7 +22,11 @@ const native = struct {
 };
 const input = if (wasm) @import("wasm/compiler_input.zig") else native;
 
-const window_size = 65536;
+const source_buffer_min_bytes = 65536;
+// Keep the source working set bounded while alternating between the current
+// token and declarations elsewhere in the input.
+const source_window_size = 32768;
+const source_window_count = 4;
 const invalid = 0xffffffff;
 const SourceFile = struct {
     file: isize,
@@ -31,6 +35,16 @@ const SourceFile = struct {
     project: u32 = 0,
     name_offset: usize = 0,
     name_length: usize = 0,
+};
+
+const SourceWindow = struct {
+    first: u32 = 0,
+    extent: u32 = 0,
+    bytes: [source_window_size]u8 = undefined,
+
+    fn contains(self: *const SourceWindow, offset: u32) bool {
+        return offset -% self.first < self.extent;
+    }
 };
 
 fn SourceBuffer(comptime T: type) type {
@@ -46,7 +60,7 @@ fn SourceBuffer(comptime T: type) type {
 
         fn grow(self: *@This(), used_slots: usize, needed: usize) bool {
             if (needed <= self.data.len) return true;
-            var bytes = @max(window_size, self.bytes);
+            var bytes = @max(source_buffer_min_bytes, self.bytes);
             while (needed > bytes / @sizeOf(T)) {
                 if (bytes > std.math.maxInt(usize) / 2) return false;
                 bytes *= 2;
@@ -76,9 +90,13 @@ var sources: SourceBuffer(SourceFile) = .{};
 var paths: SourceBuffer(u8) = .{};
 var sources_len: usize = 0;
 var paths_used: usize = 0;
-var window: [window_size]u8 = undefined;
-var first: u32 = 0;
-var extent: usize = 0;
+var source_windows: [source_window_count]SourceWindow = @splat(.{});
+// Most recently used first. Only a change of window needs to adjust the order.
+var source_recent: [source_window_count]*SourceWindow = recent: {
+    var order: [source_window_count]*SourceWindow = undefined;
+    for (&order, 0..) |*entry, i| entry.* = &source_windows[i];
+    break :recent order;
+};
 var artifact: [16384]u8 = undefined;
 var used: usize = 0;
 var write_failed = false;
@@ -256,23 +274,23 @@ fn closeSources() void {
     sources.free();
 }
 
-fn refill(offset: u32) void {
+fn refill(window: *SourceWindow, offset: u32) void {
     const file = fileAt(offset);
     if (offset >= file.end) {
         if (offset == file.end and sources_len != 0 and offset < sources.data[sources_len - 1].end) {
-            first = offset;
-            extent = 1;
-            window[0] = '\n';
+            window.first = offset;
+            window.extent = 1;
+            window.bytes[0] = '\n';
             return;
         }
         diagnostic("dewdrop: source offset out of range\n");
         io.exit(2);
     }
-    first = file.begin + ((offset - file.begin) & ~@as(u32, window_size - 1));
-    const limit = @min(window_size, file.end - first);
-    extent = 0;
+    const first = file.begin + ((offset - file.begin) & ~@as(u32, source_window_size - 1));
+    const limit = @min(source_window_size, file.end - first);
+    var extent: u32 = 0;
     while (extent < limit) {
-        const count = input.readAt(file.file, window[extent..].ptr, limit - extent, @as(u64, first - file.begin) + extent);
+        const count = input.readAt(file.file, window.bytes[extent..].ptr, limit - extent, @as(u64, first - file.begin) + extent);
         if (count == -4) continue;
         if (count <= 0 or count > limit - extent) {
             diagnostic("dewdrop: could not read the input window\n");
@@ -280,11 +298,27 @@ fn refill(offset: u32) void {
         }
         extent += @intCast(count);
     }
+    window.first = first;
+    window.extent = extent;
 }
 
-fn sourceWindow(offset: u32) []const u8 {
-    if (offset < first or offset - first >= extent) refill(offset);
-    return window[offset - first .. extent];
+noinline fn selectSourceWindow(offset: u32) *SourceWindow {
+    var i: usize = 1;
+    while (i < source_recent.len and !source_recent[i].contains(offset)) : (i += 1) {}
+    if (i == source_recent.len) {
+        i -= 1;
+        refill(source_recent[i], offset);
+    }
+    const selected = source_recent[i];
+    while (i > 0) : (i -= 1) source_recent[i] = source_recent[i - 1];
+    source_recent[0] = selected;
+    return selected;
+}
+
+inline fn sourceWindow(offset: u32) []const u8 {
+    const current = source_recent[0];
+    const window = if (current.contains(offset)) current else selectSourceWindow(offset);
+    return window.bytes[offset - window.first .. window.extent];
 }
 
 export fn dh_source_byte(offset: u32) callconv(abi) u32 {
