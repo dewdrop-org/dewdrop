@@ -50,7 +50,9 @@ operations used by aggregate layout.
 Immutable strings and fixed `[U8; N]` arrays support literals, `.len`,
 indexing, and `null` checks. The compiler stores source ranges for literals
 and streams their headers and payloads into a dedicated Wasm data segment.
-It folds known byte reads and retains null and bounds checks for dynamic reads.
+Raw bytes copy directly from the source window. Escaped and listed bytes use
+one source checkpoint per 256 decoded bytes so constant reads can seek near
+their index. Dynamic reads retain null and bounds checks.
 
 Structs with scalar fields, tuples with two to four scalar fields, and enums
 with unit, positional, or named scalar payloads can pass through Dew calls.

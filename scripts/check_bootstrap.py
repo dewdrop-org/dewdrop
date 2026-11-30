@@ -49,11 +49,24 @@ class Stage(Host):
         return min((i if i >= 0 else limit) for i in
                    (self.source.find(b"\r", start, limit), self.source.find(b"\n", start, limit)))
 
+    def host_source_quote_special(self, _caller, start, limit):
+        return min((i if i >= 0 else limit) for i in
+                   (self.source.find(b"\r", start, limit), self.source.find(b"\n", start, limit),
+                    self.source.find(b'"', start, limit), self.source.find(b"\\", start, limit)))
+
     def host_artifact_word(self, _caller, byte):
         self.output_bytes.append(byte)
         return 0
 
     host_artifact_byte = host_artifact_word
+
+    def host_artifact_source(self, _caller, start, count):
+        self.output_bytes.extend(self.source[start:start + count])
+        return 0
+
+    def host_artifact_chunk(self, _caller, bits, count):
+        self.output_bytes.extend(bits.to_bytes(8, "little")[:count])
+        return 0
 
     def host_token_seen(self, _caller, first, stop, kind, line_break):
         self.token = first, stop, kind, line_break

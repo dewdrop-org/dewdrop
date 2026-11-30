@@ -18,7 +18,8 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
          "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
-         "word-intrinsics", "string-calls", "byte-guards", "large-literals", "mutable-loops", "numeric-checks")
+         "word-intrinsics", "string-calls", "byte-guards", "large-literals", "indexed-quoted", "indexed-listed",
+         "mutable-loops", "numeric-checks")
 REJECTED = {
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
@@ -46,6 +47,9 @@ REJECTED = {
     "escaped-final-quote": ('pub fn main()->U32 { "\\"\n', None),
     "fixed-byte-width": ('pub fn main()->U32 { let bytes:[U8;2] = b"ABC"; bytes.len }\n', None),
     "fixed-byte-element": ('pub fn main()->U32 { let bytes:[U8;2] = [1,256]; bytes.len }\n', None),
+    "fixed-byte-suffix": ('pub fn main()->U32 { let bytes:[U8;1] = [1u8u8]; bytes.len }\n', None),
+    "fixed-byte-separator": ('pub fn main()->U32 { let bytes:[U8;2] = [1 2]; bytes.len }\n', None),
+    "fixed-byte-underscore": ('pub fn main()->U32 { let bytes:[U8;1] = [1__2]; bytes.len }\n', None),
     "string-comparison": ('pub fn main()->Bool { "A" == "B" }\n', None),
     "immutable-assignment": ("pub fn main()->U32 { let x=1u32; x=2; x }\n", None),
     "assignment-type": ("pub fn main()->U32 { var x=1u32; x=true; x }\n", None),
@@ -318,6 +322,29 @@ pub fn both_len(p:Bool)->U32 { let s = if p { "hello" } else { null }; s.len+s.l
         for _ in range(16):
             stream.write(chunk)
         stream.write(b'"[i] }\npub fn tail(i:U32)->U8 { b"A\\x00B"[i] }\n')
+    with (directory / "indexed-quoted.dew").open("wb") as stream:
+        header = b'pub fn get(i:U32)->U8 { let data = "'
+        prefix = 65535 - len(header)
+        stream.write(header + b"A" * prefix)
+        # Place the first escape across a source window boundary and vary its
+        # distance from checkpoints. The final escapes leave a short batch.
+        for page in range(32):
+            stream.write(b"\\x40" + b"B" * (255 - page) + b"\\n" + b"C" * (256 + page))
+        stream.write(b'\\x00\\\\";\nlet check = ')
+        offsets = [0, prefix - 1, prefix, prefix + 255, prefix + 256, prefix + 257,
+                   prefix + 31 * 513, prefix + 32 * 513, prefix + 32 * 513 + 1]
+        stream.write(b" ^ ".join(f"data[{offset}]".encode() for offset in offsets))
+        stream.write(b";\nif i == 0 { check } else { data[i] }\n}\n")
+    with (directory / "indexed-listed.dew").open("w", newline="\n") as stream:
+        stream.write("pub fn get(i:U32)->U8 { let data:[U8;32769] = [\n")
+        for index in range(32768):
+            value = (index + index // 256) & 255
+            stream.write(f"{value}u8, " if index % 4 == 0 else f"{value}, ")
+            if index % 32 == 31:
+                stream.write("// line ending and trivia\n")
+        stream.write("2_5_5u8\n];\nlet check = ")
+        stream.write(" ^ ".join(f"data[{offset}]" for offset in (0, 254, 255, 256, 257, 16383, 16384, 32768)))
+        stream.write("; if i == 0 { check } else { data[i] } }\n")
     (directory / "mutable-loops.dew").write_text('''pub fn count_up(n:U32)->U32 {
     var i = 0u32;
     while i < n { i = i+1; }

@@ -58,6 +58,14 @@ export fn dh_source_byte(offset: u32) callconv(abi) u32 {
 }
 
 export fn dh_source_line_end(start: u32, limit: u32) callconv(abi) u32 {
+    return sourceUntil(start, limit, false);
+}
+
+export fn dh_source_quote_special(start: u32, limit: u32) callconv(abi) u32 {
+    return sourceUntil(start, limit, true);
+}
+
+fn sourceUntil(start: u32, limit: u32, comptime quoted: bool) u32 {
     var offset = start;
     while (offset < limit) {
         const view = sourceWindow(offset);
@@ -67,11 +75,14 @@ export fn dh_source_line_end(start: u32, limit: u32) callconv(abi) u32 {
         var index: usize = 0;
         while (index + 8 <= bytes.len) : (index += 8) {
             const packed_bytes = @as(*align(1) const u64, @ptrCast(bytes.ptr + index)).*;
-            if (hasZero(packed_bytes ^ 0x0a0a0a0a0a0a0a0a) or hasZero(packed_bytes ^ 0x0d0d0d0d0d0d0d0d))
+            if (hasZero(packed_bytes ^ 0x0a0a0a0a0a0a0a0a) or hasZero(packed_bytes ^ 0x0d0d0d0d0d0d0d0d) or
+                (quoted and (hasZero(packed_bytes ^ 0x2222222222222222) or hasZero(packed_bytes ^ 0x5c5c5c5c5c5c5c5c))))
                 break;
         }
         while (index < bytes.len) : (index += 1) {
-            if (bytes[index] == '\n' or bytes[index] == '\r') return offset + @as(u32, @intCast(index));
+            const ch = bytes[index];
+            if (ch == '\n' or ch == '\r' or (quoted and (ch == '"' or ch == '\\')))
+                return offset + @as(u32, @intCast(index));
         }
         offset += @intCast(bytes.len);
     }
@@ -96,6 +107,37 @@ export fn dh_artifact_word(byte: u32) callconv(abi) u32 {
 
 export fn dh_artifact_byte(byte: u32) callconv(abi) u32 {
     return dh_artifact_word(byte);
+}
+
+fn appendArtifact(bytes: []const u8) void {
+    var rest = bytes;
+    while (rest.len != 0) {
+        if (used == artifact.len) flush();
+        const count = @min(rest.len, artifact.len - used);
+        @memcpy(artifact[used..][0..count], rest[0..count]);
+        used += count;
+        rest = rest[count..];
+    }
+}
+
+export fn dh_artifact_source(first_byte: u32, count: u32) callconv(abi) u32 {
+    var offset = first_byte;
+    var remaining = count;
+    while (remaining != 0) {
+        const view = sourceWindow(offset);
+        const amount = @min(view.len, remaining);
+        appendArtifact(view[0..amount]);
+        offset += @intCast(amount);
+        remaining -= @intCast(amount);
+    }
+    return 0;
+}
+
+export fn dh_artifact_chunk(value: u64, count: u32) callconv(abi) u32 {
+    var chunk: [8]u8 = undefined;
+    @import("std").mem.writeInt(u64, &chunk, value, .little);
+    appendArtifact(chunk[0..count]);
+    return 0;
 }
 
 export fn dh_artifact_finish() callconv(abi) u32 {
