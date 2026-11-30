@@ -13,6 +13,55 @@ var object_plan_index: i64[>..<] = [];
 var slot_definitions = dictionary<i64, i64> {};
 var forwarded_loads: i32[>..<] = [];
 var elided_copies: bool[>..<] = [];
+var overwritten_stores: bool[>..<] = [];
+
+recursive fn overwrites_slot(index: i64, owner: i64, slot: i64, budget: i64&) -> bool {
+    var row = index;
+    while row < tape.len && budget > 0 {
+        budget--;
+        let node = tape[row];
+        if node.op == Call || node.op == Return || node.op == Unreachable { return false; }
+        if node.op == Branch {
+            let yes = blocks[node.a].first;
+            let no = blocks[node.b].first;
+            return yes > row && no > row && overwrites_slot(yes, owner, slot, budget) &&
+                   overwrites_slot(no, owner, slot, budget);
+        }
+        if node.op == Jump {
+            let next = blocks[node.a].first;
+            if next <= row { return false; }
+            for arg in node.c { if edge_values[node.b + arg] == owner { return false; } }
+            row = next;
+            continue;
+        }
+        for operand_index in node.count {
+            if operand(node, operand_index) != owner { continue; }
+            if operand_index != 0 || (node.op != SlotLoad && node.op != SlotStore) { return false; }
+            if node.a == slot {
+                return node.op == SlotStore && operand(node, 1) != owner;
+            }
+        }
+        row++;
+    }
+    return false;
+}
+
+fn overwritten_slot_store(node: InstructionNode, index: i64) -> bool {
+    let owner = operand(node, 0);
+    let object = values[owner];
+    if object.definition < 0 || index >= blocks[object.block_id].end { return false; }
+    let allocation = tape[object.definition];
+    if allocation.op != ObjectAlloc || allocation.b != 0 || allocation.c != 0 { return false; }
+    for row in (object.definition + 1)..index {
+        let earlier = tape[row];
+        if earlier.op == Call { return false; }
+        for arg in earlier.count {
+            if operand(earlier, arg) == owner && (arg != 0 || (earlier.op != SlotLoad && earlier.op != SlotStore)) { return false; }
+        }
+    }
+    var budget = 128;
+    return operand(node, 1) != owner && overwrites_slot(index + 1, owner, node.a, budget);
+}
 
 recursive fn copied_word(owner: i64, slot: i64, block_id: i64, before: i64, depth: i64, forward_cfg: bool) -> i64 {
     let allocation = values[owner].definition;
@@ -167,6 +216,7 @@ fn plan_object_slots() {
     object_plan_index.resize(0);
     forwarded_loads.resize(0);
     elided_copies.resize(0);
+    overwritten_stores.resize(0);
     for node, index in tape {
         if node.op == ObjectAlloc && node.b == 0 && node.c == 0 {
             if object_plans.len == 0 { object_plan_index.resize(values.len, -1); }
@@ -175,6 +225,12 @@ fn plan_object_slots() {
         }
     }
     if object_plans.len == 0 { return; }
+    if tape.len <= 256 {
+        overwritten_stores.resize(tape.len, false);
+        for node, row in tape {
+            if node.op == SlotStore { overwritten_stores[row] = overwritten_slot_store(node, row); }
+        }
+    }
     var has_call = false;
     var has_region = false;
     for node, index in tape {
@@ -677,6 +733,7 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
         if known { return jump_to(if condition != 0 { node.a } else { node.b }); }
     }
     if node.op == ObjectAlloc || node.op == SlotLoad || node.op == SlotStore {
+        if overwritten_stores.len != 0 && overwritten_stores[index] { return removed_node(); }
         let stored = slot_definition(index);
         if stored >= 0 {
             let bits, known = known_folded_bits(stored);

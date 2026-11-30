@@ -11,15 +11,20 @@ fn declared_field(module: Words, fields: U64, first: U32, stop: U32) -> U32 {
     var field = u32_low(fields);
     let end = field + 4 * u32_high(fields);
     while field < end {
-        if same_name(first, stop, module[field], module[field + 1]) { return field; }
+        let a = module[field];
+        let b = module[field + 1];
+        let writable = a > b;
+        if same_name(first, stop, if writable { b } else { a }, if writable { a } else { b }) { return field; }
         field = field + 4;
     }
     0
 }
 
 fn declare_named_field(module: Words, fields: U64, start: U32, limit: U32) -> U64 {
-    let symbol = scan_range(start, limit);
+    var symbol = scan_range(start, limit);
     if u32_low(symbol) == u32_high(symbol) { return u32_pair(0, limit); }
+    let writable = mut_spelling(u32_low(symbol), u32_high(symbol));
+    if writable { symbol = scan_range(u32_high(symbol), limit); }
     if !name_token(symbol) || u32_high(fields) == 256 ||
         declared_field(module, fields, u32_low(symbol), u32_high(symbol)) != 0 { return expression_error(u32_low(symbol)); }
     let colon = scan_range(u32_high(symbol), limit);
@@ -32,8 +37,9 @@ fn declare_named_field(module: Words, fields: U64, start: U32, limit: U32) -> U6
     let tail = scan_range(stop, limit);
     let semicolon = token_tag(tail) == 59;
     if !semicolon && !line_before(stop, tail) && u32_low(tail) != u32_high(tail) { return expression_error(u32_low(tail)); }
-    module.push(u32_low(symbol));
-    module.push(u32_high(symbol));
+    // Reverse the name bounds for a mutable field without shrinking source offsets.
+    module.push(if writable { u32_high(symbol) } else { u32_low(symbol) });
+    module.push(if writable { u32_low(symbol) } else { u32_high(symbol) });
     module.push(type_at);
     module.push(stop);
     u32_pair(1, if semicolon { u32_high(tail) } else { u32_low(tail) })
@@ -325,7 +331,73 @@ fn observed_region_extent(tape: Words, copy: U32, result: U32) -> U32 {
     (dest_start + first) | ((origin + first) << 9) | ((end - first) << 18)
 }
 
+recursive fn overwrites_slot(tape: Words, first: U32, owner: U32, slot: U32, nesting: U32) -> Bool {
+    if nesting == 6 { return false; }
+    var row = first;
+    while row < tape.length {
+        let op = tape[row];
+        if op == 4 || op == 14 || op == 19 || op == 20 || op == 25 || op == 28 { return false; }
+        if op == 22 {
+            let yes = tape[row + 2];
+            let no = tape[row + 6];
+            return yes > row && no > row && overwrites_slot(tape, yes + 7, owner, slot, nesting + 1) &&
+                   overwrites_slot(tape, no + 7, owner, slot, nesting + 1);
+        }
+        if op == 23 {
+            let target = tape[row + 2];
+            if target <= row { return false; }
+            if tape[row + 1] == owner { return false; }
+            var move = tape[row + 3];
+            while move != 0 {
+                if tape[move + 1] == owner { return false; }
+                move = tape[move + 2];
+            }
+            row = target + 7;
+            continue;
+        }
+        if op != 37 && op != 38 && op != 39 && uses_scratch_owner(tape, row, owner) {
+            if tape[row + 1] != owner { return false; }
+            if op == 12 && tape[row + 2] != owner {
+                if tape[row + 6] == slot { return true; }
+            } else if op == 13 || op == 53 {
+                if tape[row + 2] == slot { return false; }
+            } else { return false; }
+        }
+        row = row + 7;
+    }
+    false
+}
+
+fn drop_overwritten_stores(tape: Words) -> U32 {
+    let end = tape.length;
+    if end > 1799 { return 0; }
+    var row = 7u32;
+    while row < end {
+        if tape[row] == 12 {
+            let owner = tape[row + 1];
+            if tape[owner] == 8 && tape[owner + 1] <= 256 && tape[row + 2] != owner {
+                var earlier = owner + 7;
+                while earlier < row {
+                    let op = tape[earlier];
+                    if op == 4 || op == 19 || op == 20 || op == 21 || op == 22 || op == 23 || op == 25 || op == 28 ||
+                        (uses_scratch_owner(tape, earlier, owner) &&
+                         (tape[earlier + 1] != owner || (op != 12 && op != 13 && op != 53) ||
+                          (op == 12 && tape[earlier + 2] == owner))) { break; }
+                    earlier = earlier + 7;
+                }
+                if earlier == row && overwrites_slot(tape, row + 7, owner, tape[row + 6], 0) { tape[row] = 27; }
+            }
+        }
+        row = row + 7;
+    }
+    0
+}
+
 fn retain_regions(tape: Words, module: Words, caller: U32, result: U32) -> U32 {
+    if (tape[6] & 262144) != 0 {
+        drop_overwritten_stores(tape);
+        tape[6] = tape[6] & 4294705151u32;
+    }
     if (tape[6] & 128) == 0 { return 0; }
     // A child is initialized before any region copy can read it.
     var at = tape.length;
@@ -730,13 +802,45 @@ fn record_literal(bounds: U64, nesting: U32, module: Words, targets: U64, tape: 
     result
 }
 
-fn select_field(module: Words, tape: Words, record_id: U32, first: U32, stop: U32, caller: U32) -> U32 {
+fn record_field(module: Words, tape: Words, record_id: U32, name: U64) -> U32 {
     let ty = tape[record_id + 6];
     if ty < 16384 || fixed_bytes(ty) { return 0; }
     let shape = ty - 16384;
     if module[shape + 3] != 3 { return 0; }
-    let field = declared_field(module, u32_pair(module[shape + 8], module[shape + 2]), first, stop);
+    declared_field(module, u32_pair(module[shape + 8], module[shape + 2]), u32_low(name), u32_high(name))
+}
+
+fn prepare_field_write(module: Words, tape: Words, record_id: U32, caller: U32) -> Bool {
+    let owner = u32_low(aggregate_storage(tape, record_id));
+    if !materialize_local(tape, owner, module, caller) { return false; }
+    if tape[owner] == 8 { tape[owner + 4] = 0; }
+    use_runtime(module, caller, 1024);
+    tape[6] = tape[6] | 262144u32;
+    true
+}
+
+fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, value: U32) -> U32 {
+    let storage = aggregate_storage(tape, record_id);
+    let owner = u32_low(storage);
+    let field_type = module[field + 2];
+    let slot = module[field + 3];
+    let slot_offset = u32_high(storage) + (slot & 511);
+    if (slot & 512) != 0 {
+        let words = aggregate_words(module, field_type);
+        let box = value_node(tape, 8, words | 512u32, 0, field_type);
+        append_region(tape, u32_pair(box, 0), aggregate_storage(tape, value), words);
+        store_inline_field(tape, owner, box, slot_offset);
+    } else if inline_aggregate(field_type) {
+        append_region(tape, u32_pair(owner, slot_offset), aggregate_storage(tape, value), aggregate_words(module, field_type));
+    } else { store_inline_field(tape, owner, value, slot_offset); }
+    0
+}
+
+fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U32, writing: Bool) -> U32 {
+    let field = record_field(module, tape, record_id, name);
     if field == 0 { return 0; }
+    let shape = tape[record_id + 6] - 16384;
+    if writing && !prepare_field_write(module, tape, record_id, caller) { return 0; }
     let cross_block = tape[3] > record_id;
     let after_call = tape[2] > record_id;
     if cross_block || after_call {
@@ -752,6 +856,14 @@ fn select_field(module: Words, tape: Words, record_id: U32, first: U32, stop: U3
         if (slot & 512) != 0 {
             use_runtime(module, caller, 512);
             let box = read_boxed_member(tape, record_id, slot & 511, field_type, 13);
+            if writing {
+                let words = aggregate_words(module, field_type);
+                let copy = value_node(tape, 8, words | 512u32, 0, field_type);
+                append_region(tape, u32_pair(copy, 0), u32_pair(box, 0), words);
+                let storage = aggregate_storage(tape, record_id);
+                store_inline_field(tape, u32_low(storage), copy, u32_high(storage) + (slot & 511));
+                return value_node(tape, 48, copy, 0, field_type);
+            }
             return value_node(tape, 48, box, 0, field_type);
         }
         if !inline_aggregate(field_type) {
