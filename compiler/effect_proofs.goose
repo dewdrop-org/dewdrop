@@ -164,7 +164,10 @@ fn zero_value(value: i64) -> bool {
 
 fn fixed_bounds_extent(key: Predicate) -> i64 {
     if key.kind != CheckBounds || key.right >= 0 { return -1; }
-    let ty = values[-1 - key.right].ty;
+    let owner = -1 - key.right;
+    let literal = literal_offset(owner);
+    if literal >= 0 { return literal_length(literal); }
+    let ty = values[owner].ty;
     return if byte_array(ty) { ty - ByteArrayBase } else { -1 };
 }
 
