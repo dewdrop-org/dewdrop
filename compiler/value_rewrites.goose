@@ -48,6 +48,24 @@ fn dominates(origin: i64, target: i64) -> bool {
     return dominators[target].words[origin >> 6] & (1 as u64) << (origin & 63) != 0;
 }
 
+fn lowered_definition(value: i64) -> InstructionNode {
+    let index = values[canonical_value(value)].definition;
+    return if index >= 0 { optimized_tape[index] } else { removed_node() };
+}
+
+fn word_alias(node: InstructionNode) -> i64 {
+    let left = lowered_definition(operand(node, 0));
+    if node.op != Join64 {
+        if left.op != Join64 { return -1; }
+        return canonical_value(operand(left, if node.op == ExtractLow32 { 0 } else { 1 }));
+    }
+    if left.op != ExtractLow32 { return -1; }
+    let right = lowered_definition(operand(node, 1));
+    if right.op != ExtractHigh32 { return -1; }
+    let original = canonical_value(operand(left, 0));
+    return if original == canonical_value(operand(right, 0)) { original } else { -1 };
+}
+
 fn plan_dominating_aliases() {
     var first_child = [-1; MaxFunctionBlocks];
     var next_sibling = [-1; MaxFunctionBlocks];
@@ -97,6 +115,9 @@ fn plan_dominating_aliases() {
             } else if node.op == Rebrand || node.op == VectorReinterpret {
                 let input = canonical_value(operand(node, 0));
                 if same_value_storage(values[input].ty, values[result].ty) { value_aliases[result] = input as i32; }
+            } else if node.op == ExtractLow32 || node.op == ExtractHigh32 || node.op == Join64 {
+                let input = word_alias(node);
+                if input >= 0 && values[input].ty == values[result].ty { value_aliases[result] = input as i32; }
             } else if cse_operation(node.op) && integer_type(values[operand(node, 0)].ty) {
                 var left = canonical_value(operand(node, 0));
                 var right = if node.count == 2 { canonical_value(operand(node, 1)) } else { -1 };

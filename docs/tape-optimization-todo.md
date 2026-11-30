@@ -40,7 +40,9 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
 ## Scalar values and control flow
 
-- [ ] **01. Fold word construction and projection in both directions.** Rewrite `low(pair(a,b))` to `a`, `high(pair(a,b))` to `b`, and `pair(low(x),high(x))` to `x`, including through aliases. Keep observable evaluation of discarded components. Both compilers currently build and extract a word for `u32_high(u32_pair(a,b))`, a pattern used in the self-host's token and span handling. [Dew word lowering](../self_host/scalar_wasm.dew#L69) · [Goose folding](../compiler/folding.goose#L290)
+- [x] **01. Fold word construction and projection in both directions.** Rewrite `low(pair(a,b))` to `a`, `high(pair(a,b))` to `b`, and `pair(low(x),high(x))` to `x`, including through aliases. Keep observable evaluation of discarded components. Both compilers currently build and extract a word for `u32_high(u32_pair(a,b))`, a pattern used in the self-host's token and span handling. [Dew word lowering](../self_host/scalar_wasm.dew#L69) · [Goose folding](../compiler/folding.goose#L290)
+
+  2026-11-30. Both compilers removed all 16 word-building and projection instructions in the combined probe and emitted byte-exact Wasm. Execution preserved the selected result, the 64-bit round trip, and the division-by-zero trap in a discarded component. Bootstrap parity, native rebuild, and the Wasmtime fixed point passed. The 13-run self-build median took 67.40 ms before and 67.08 ms after.
 
 - [ ] **02. Combine and cancel wrapping integer expressions.** Combine constants in add, multiply, AND, OR, and XOR chains. Handle `(x+3)+5`, `(x+y)-y`, `(a^b)^b`, and `(a&m1)&m2` using the actual 8-, 32-, or 64-bit width. The first two examples currently emit both arithmetic instructions in both compilers. [Goose peepholes](../compiler/peepholes.goose#L5) · [Dew peepholes](../self_host/scalar_tape.dew#L52)
 
