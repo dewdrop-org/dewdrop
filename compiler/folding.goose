@@ -13,6 +13,56 @@ var object_plan_index: i64[>..<] = [];
 var slot_definitions = dictionary<i64, i64> {};
 var forwarded_loads: i32[>..<] = [];
 
+recursive fn copied_word(owner: i64, slot: i64, block_id: i64, before: i64, depth: i64, forward_cfg: bool) -> i64 {
+    let allocation = values[owner].definition;
+    if depth == 4 || allocation < 0 || before <= allocation || before - allocation > 256 { return -1; }
+    let home = values[owner].block_id;
+    if home != block_id && (depth == 0 || !forward_cfg || home != 0) { return -1; }
+    let fresh = tape[allocation];
+    if fresh.op != ObjectAlloc || fresh.b != 0 || fresh.c != 0 || slot >= fresh.a { return -1; }
+    var index = before;
+    var result = -1;
+    var reached_write = false;
+    while index > allocation + 1 {
+        index--;
+        let node = tape[index];
+        if node.op == Call && node.a != rt_region { return -1; }
+        for input in node.count {
+            if operand(node, input) != owner { continue; }
+            if node.op == SlotStore && input == 0 {
+                if !reached_write && node.a == slot {
+                    if index >= blocks[home].end { return -1; }
+                    result = if depth != 0 { operand(node, 1) } else { -1 };
+                    reached_write = true;
+                }
+            } else if node.op == Call && node.a == rt_region && (input == 0 || input == 2) {
+                if !reached_write && input == 0 {
+                    let start, start_known = known_bits(operand(node, 1));
+                    let words, words_known = known_bits(operand(node, 4));
+                    if !start_known || !words_known { return -1; }
+                    if start <= slot as u64 && (slot as u64) - start < words {
+                        if index >= blocks[home].end { return -1; }
+                        let origin, origin_known = known_bits(operand(node, 3));
+                        if !origin_known || origin > 255 { return -1; }
+                        result = copied_word(operand(node, 2), (origin + (slot as u64) - start) as i64,
+                                             home, index, depth + 1, forward_cfg);
+                        reached_write = true;
+                    }
+                }
+            } else if node.op != SlotLoad || input != 0 { return -1; }
+        }
+    }
+    return result;
+}
+
+fn forward_edges_only() -> bool {
+    for node, index in tape {
+        if (node.op == Jump || node.op == Branch) && blocks[node.a].first <= index { return false; }
+        if node.op == Branch && blocks[node.b].first <= index { return false; }
+    }
+    return true;
+}
+
 fn plan_object_slots() {
     object_plans.resize(0);
     object_plan_index.resize(0);
@@ -26,8 +76,12 @@ fn plan_object_slots() {
     }
     if object_plans.len == 0 { return; }
     var has_call = false;
+    var has_region = false;
     for node, index in tape {
-        if node.op == Call && !scratch_call(node, index) { has_call = true; break; }
+        if node.op == Call && !scratch_call(node, index) {
+            has_call = true;
+            if node.a == rt_region { has_region = true; break; }
+        }
     }
     for item, block_id in blocks {
         if item.first < 0 { continue; }
@@ -56,13 +110,23 @@ fn plan_object_slots() {
     }
     // Each eligible allocation has its own slot definitions. Connecting a
     // load to its reaching store also lets DCE remove unobserved storage.
+    let forward_cfg = has_region && forward_edges_only();
     slot_definitions.clear();
     forwarded_loads.resize(tape.len, -1);
     for node, index in tape {
         if node.op != SlotLoad && node.op != SlotStore { continue; }
         let owner = operand(node, 0);
         let plan = object_plan_index[owner];
-        if plan < 0 || !object_plans[plan].eligible { continue; }
+        if plan < 0 { continue; }
+        if !object_plans[plan].eligible {
+            if has_region && node.op == SlotLoad {
+                let stored = copied_word(owner, node.a, values[instruction_info[index].result].block_id, index, 0, forward_cfg);
+                if stored >= 0 && values[stored].ty == values[instruction_info[index].result].ty {
+                    forwarded_loads[index] = stored as i32;
+                }
+            }
+            continue;
+        }
         let slot = owner * 256 + node.a;
         if node.op == SlotStore {
             slot_definitions.insert(slot, operand(node, 1));
