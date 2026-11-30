@@ -12,7 +12,9 @@ This checklist captures the optimization audit of revision `c70845d0`. Goose's b
 
 These analyzer findings reproduce with the `c70845d0` compilers targeting Wasm.
 
-- [ ] **Align availability of `Option` and `Result`.** In a `.dew` file, use `let n: Option<U32> = Option::Some(42);` inside `pub fn main() -> U32` and return the payload with `match n { Some(value) => value; None => 0; }`. The Goose bootstrap injects the enum, and its Wasm program returns 42. The Dew compiler rejects the unresolved type. `Result<U32, U32>` and `Result::Ok(42)` exhibit the same difference. Resolve the prelude contract and cover it with a test for both compilers. [Bootstrap prelude](../compiler/parser.goose#L347)
+- [x] **Align availability of `Option` and `Result`.** In a `.dew` file, use `let n: Option<U32> = Option::Some(42);` inside `pub fn main() -> U32` and return the payload with `match n { Some(value) => value; None => 0; }`. The Goose bootstrap injects the enum, and its Wasm program returns 42. The Dew compiler rejects the unresolved type. `Result<U32, U32>` and `Result::Ok(42)` exhibit the same difference. Resolve the prelude contract and cover it with a test for both compilers. [Bootstrap prelude](../compiler/parser.goose#L425)
+
+  2026-11-30. The shared profile follows the bootstrap prelude, pending owner ratification. Both reproducers previously failed in Dew at byte 34 and now return 42 in both engines. Each compiler emits exactly its own existing output for the equivalent explicit declaration. The existing match lowerings differ in their final discriminant test. Bootstrap parity, native rebuild, and the Wasmtime fixed point passed. The 13-run self-build median took 66.93 ms before and 68.36 ms after.
 
 - [ ] **Align no-value function result syntax.** Compile `fn touch() -> Unit { }` followed by `pub fn main() -> U32 { touch(); 42 }`. The Goose bootstrap accepts the program, and its Wasm program returns 42. The Dew compiler rejects the declaration. Replacing `Unit` with `()` still succeeds in Goose and fails in Dew. Add paired coverage for the result spellings. [Dew type parsing](../self_host/type_syntax.dew)
 

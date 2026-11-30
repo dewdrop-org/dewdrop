@@ -124,6 +124,12 @@ def check_execution_fixtures(compiler, fixtures, runner, directory):
             host = Host(wasm)
             if host.instance.exports(host.store)["main"](host.store) != 42:
                 raise RuntimeError(f"{name}: Wasmtime execution fixture failed")
+        if name == "prelude":
+            bootstrap = Host(fixtures / "prelude.bootstrap.wasm")
+            for engine in (bootstrap, host):
+                exports = engine.instance.exports(engine.store)
+                if any(exports[entry](engine.store) != 42 for entry in ("option", "result")):
+                    raise RuntimeError("compiler prelude did not expose both enums")
         if name in ("simd-loops", "return-facts"):
             wat = subprocess.check_output(("wasm-dis", "--enable-multimemory", wasm), text=True)
             export = "unrolled" if name == "simd-loops" else "mu_observer"

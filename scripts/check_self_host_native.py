@@ -25,7 +25,7 @@ PACKAGE_CASE = "package-imports"
 REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
                  "generic-functions", "growable-arrays", "dot-calls", "guarded-patterns",
                  "recursive-aggregates", "return-facts", "generic-matrix", "pattern-edges",
-                 "recursion-limits", "loop-carried-branches")
+                 "recursion-limits", "loop-carried-branches", "prelude")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -538,6 +538,8 @@ pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
     for name in REBUILD_CASES:
         path = f"{name}.dew"
         (directory / path).write_bytes((ROOT / "fixtures" / path).read_bytes())
+    subprocess.run((oracle, "wasm32", directory / "prelude.dew", directory / "prelude.bootstrap.wasm"),
+                   cwd=ROOT, check=True)
     for name in CASES:
         result = subprocess.run((oracle, "wasm32", directory / (name + ".dew"), directory / (name + ".wasm")),
                                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

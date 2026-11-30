@@ -28,6 +28,10 @@ const source_buffer_min_bytes = 65536;
 const source_window_size = 32768;
 const source_window_count = 4;
 const invalid = 0xffffffff;
+const prelude = [_][]const u8{
+    "enum Option<t> {\n  None\n  Some(t)\n}\n",
+    "enum Result<t, e> {\n  Ok(t)\n  Err(e)\n}\n",
+};
 const SourceFile = struct {
     file: isize,
     begin: u32,
@@ -159,6 +163,7 @@ fn fileAt(offset: u32) SourceFile {
 
 fn fileName(file: SourceFile) []const u8 {
     if (file.begin == 0) return root_name;
+    if (file.file < 0) return "<prelude>";
     return paths.data[file.name_offset..][0..file.name_length];
 }
 
@@ -169,6 +174,22 @@ export fn dh_source_file_end(start: u32) callconv(abi) u32 {
 
 export fn dh_source_project(position: u32) callconv(abi) u32 {
     return fileAt(position).project;
+}
+
+export fn dh_source_prelude(index: u32) callconv(abi) u32 {
+    if (index >= prelude.len) return 0;
+    const previous = if (sources_len == 0) root.end else sources.data[sources_len - 1].end;
+    const size: u32 = @intCast(prelude[index].len);
+    if (previous >= invalid - size - 1 or !sources.grow(sources_len, sources_len + 1)) return 0;
+    const first = previous + 1;
+    const end = first + size;
+    sources.data[sources_len] = .{
+        .file = -1 - @as(isize, @intCast(index)),
+        .begin = first,
+        .end = end,
+    };
+    sources_len += 1;
+    return first;
 }
 
 fn normalizePath(bytes: []u8) []u8 {
@@ -269,7 +290,9 @@ export fn dh_source_import(start: u32, end: u32, package: u32) callconv(abi) u32
 
 fn closeSources() void {
     if (dh_options.source != null) input.close(root.file);
-    for (sources.data[0..sources_len]) |file| input.close(file.file);
+    for (sources.data[0..sources_len]) |file| {
+        if (file.file >= 0) input.close(file.file);
+    }
     paths.free();
     sources.free();
 }
@@ -288,6 +311,13 @@ fn refill(window: *SourceWindow, offset: u32) void {
     }
     const first = file.begin + ((offset - file.begin) & ~@as(u32, source_window_size - 1));
     const limit = @min(source_window_size, file.end - first);
+    if (file.file < 0) {
+        const embedded = prelude[@intCast(-1 - file.file)];
+        @memcpy(window.bytes[0..limit], embedded[first - file.begin ..][0..limit]);
+        window.first = first;
+        window.extent = limit;
+        return;
+    }
     var extent: u32 = 0;
     while (extent < limit) {
         const count = input.readAt(file.file, window.bytes[extent..].ptr, limit - extent, @as(u64, first - file.begin) + extent);

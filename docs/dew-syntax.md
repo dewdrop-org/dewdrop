@@ -985,13 +985,18 @@ and must not depend on `import`, selective project visibility, import aliases,
 or package layout. This is the known owner-ruling/implementation discrepancy;
 the implementation is unchanged by this specification.
 
-### 13.2 Bootstrap `Option` and `Result` prelude
+### 13.2 `Option` and `Result` prelude
 
-The Goose bootstrap has a compatibility convenience: when compiling a
-`.dew` file, it installs small generic `Option<t>` and `Result<t, e>` enum
-declarations if those names are otherwise unused. The self-hosted front end
-does not define that prelude as a general language facility. Portable modules
-must declare the types they use rather than relying on bootstrap injection.
+A Dew module starts with two generic enum declarations when their names are
+available in the module scope.
+
+```dew
+enum Option<t> { None; Some(t) }
+enum Result<t, e> { Ok(t); Err(e) }
+```
+
+A top-level declaration using either name replaces that prelude declaration
+for the module. This follows the Goose bootstrap behavior for `.dew` sources.
 
 ### 13.3 Front-end coverage differences
 
