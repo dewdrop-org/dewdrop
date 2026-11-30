@@ -83,12 +83,37 @@ fn verify_control_flow(name: i64) {
     }
 }
 
-fn verify_memory(node: InstructionNode, index: i64, block_start: i64, result: i64) {
-    invariant(index > block_start);
+fn check_matches(node: InstructionNode, op: i64, left: i64, right: i64) -> bool {
+    if node.op != op || operand(node, 0) != left { return false; }
+    if op == CheckBounds {
+        let extent = values[operand(node, 1)].definition;
+        if extent < 0 { return false; }
+        let load = tape[extent];
+        return load.op == Load32 && load.a == 0 && load.b == roots.len + 1 && operand(load, 0) == right;
+    }
+    return right < 0 || operand(node, 1) == right;
+}
+
+fn has_dominating_check(op: i64, left: i64, right: i64, block_id: i64, index: i64) -> bool {
+    let item = blocks[block_id];
+    if index > item.first && check_matches(tape[index - 1], op, left, right) { return true; }
+    for source, source_id in blocks {
+        if source.first < 0 || !dominates(source_id, block_id) { continue; }
+        let end = if source_id == block_id { index } else { source.end };
+        for row in source.first..end {
+            if check_matches(tape[row], op, left, right) { return true; }
+        }
+    }
+    return false;
+}
+
+fn verify_memory(node: InstructionNode, index: i64, block_id: i64, result: i64) {
+    let block_start = blocks[block_id].first;
     let address = operand(node, 0);
     let base = values[address];
     let width = memory_width(node.op);
     if base.ty == RecordAddressType {
+        invariant(index > block_start);
         invariant(base.definition == index - 1);
         let record_address = tape[base.definition];
         invariant(record_address.op == RecordAddress && record_address.a == node.b);
@@ -118,29 +143,23 @@ fn verify_memory(node: InstructionNode, index: i64, block_start: i64, result: i6
     } else {
         invariant(node.count == 1 && node.b == roots.len + 1);
         if base.ty == ByteAddressType {
-            invariant(node.op == Load8 && node.a == 4 && base.definition == index - 1 &&
+            invariant(node.op == Load8 && node.a == 4 && base.definition >= 0 &&
                       tape[base.definition].op == ByteAddress && values[result].ty == ByteType);
         } else {
             invariant(byte_sequence(base.ty) && node.op == Load32 && node.a == 0 && values[result].ty == Int);
-            let check = tape[index - 1];
-            invariant(check.op == CheckNull && operand(check, 0) == address);
+            invariant(has_dominating_check(CheckNull, address, -1, block_id, index));
         }
     }
 }
 
-fn verify_byte_address(node: InstructionNode, index: i64, block_start: i64) {
-    invariant(node.count == 2 && index >= block_start + 2);
+fn verify_byte_address(node: InstructionNode, index: i64, block_id: i64) {
+    invariant(node.count == 2);
     let bytes = operand(node, 0);
     invariant(byte_sequence(values[bytes].ty));
-    let check = tape[index - 1];
-    invariant(check.op == CheckBounds && operand(check, 0) == operand(node, 1));
-    let length = values[operand(check, 1)];
-    invariant(length.definition == index - 2);
-    let load = tape[length.definition];
-    invariant(load.op == Load32 && operand(load, 0) == bytes);
+    invariant(has_dominating_check(CheckBounds, operand(node, 1), bytes, block_id, index));
 }
 
-fn verify_division(node: InstructionNode, index: i64, block_start: i64) {
+fn verify_division(node: InstructionNode, index: i64, block_id: i64) {
     invariant(node.count == 2);
     let left = operand(node, 0);
     let right = operand(node, 1);
@@ -150,13 +169,13 @@ fn verify_division(node: InstructionNode, index: i64, block_start: i64) {
     if float_type(ty) { invariant(node.op == Divide); return; }
     invariant(integer_type(ty));
     let signed_division = node.op == Divide && signed_type(ty);
-    let guard_index = index - (if signed_division { 2 } else { 1 });
-    invariant(guard_index >= block_start);
-    let nonzero = tape[guard_index];
-    invariant(nonzero.op == CheckNonZero && operand(nonzero, 0) == right);
+    let first = blocks[block_id].first;
+    let zero_before = if signed_division && index > first && check_matches(tape[index - 1], CheckDivisionOverflow, left, right) {
+        index - 1
+    } else { index };
+    invariant(has_dominating_check(CheckNonZero, right, -1, block_id, zero_before));
     if signed_division {
-        let overflow = tape[index - 1];
-        invariant(overflow.op == CheckDivisionOverflow && operand(overflow, 0) == left && operand(overflow, 1) == right);
+        invariant(has_dominating_check(CheckDivisionOverflow, left, right, block_id, index));
     }
 }
 
@@ -283,7 +302,7 @@ fn verify_function(fn_id: i64, record_calls: bool, prepare: bool = true) {
                 let record = values[operand(node, 0)];
                 invariant(record.ty == Int || record.ty == ReferenceBase + a);
             } else if memory_load(node.op) || memory_store(node.op) {
-                verify_memory(node, index, item.first, result);
+                verify_memory(node, index, block_id, result);
             } else if node.op == DataAddress {
                 invariant(a % 4 == 0 && a + 4 <= literal_data.len && byte_sequence(values[result].ty));
                 let length, ok = binary::read_u32le(literal_data, a);
@@ -299,9 +318,9 @@ fn verify_function(fn_id: i64, record_calls: bool, prepare: bool = true) {
                 let index_type = values[operand(node, 0)].ty;
                 invariant(index_type == Int || index_type == Signed);
             } else if node.op == ByteAddress {
-                verify_byte_address(node, index, item.first);
+                verify_byte_address(node, index, block_id);
             } else if node.op == Divide || node.op == Remainder {
-                verify_division(node, index, item.first);
+                verify_division(node, index, block_id);
             } else if node.op == Branch {
                 invariant(node.count == 1 && values[operand(node, 0)].ty == Bool);
             } else if node.op == Jump {
