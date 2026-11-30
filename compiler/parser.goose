@@ -274,8 +274,10 @@ fn read_layout() {
     expect("{");
     let first = fields.len;
     while !accept("}") {
+        let selected = lexer.current.kind != Feature || feature_conditions_match();
         let field = name();
         expect(":");
+        if !selected { skip_feature_extent(false, true); continue; }
         let type_token = name();
         let ty = spelling(type_token);
         let width = if ty == "u8" { 1 } else if ty == "u16" { 2 } else if ty == "u32" { 4 }

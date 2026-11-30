@@ -295,6 +295,98 @@ type Broken =
 """
 
 
+FEATURE_FIELDS = """
+struct Packet<t> {
+    #feature(mode == "fast") #feature(extra == "on") mut head: t;
+    #feature(mode != "fast" || extra != "on") head: U32
+    #feature(disabled == "yes") skipped:
+        Missing<Other<(U32, [U8; 2])>> // nested delimiters and semicolon
+    tail: U32
+}
+
+enum Reply {
+    Data {
+        #feature(mode == "fast" && extra == "on") bonus: U32;
+        common: U32
+        #feature(disabled == "yes") skipped: Unknown
+    }
+}
+
+#feature(mode == "fast" && extra == "on")
+pub fn field_selection() -> U32 {
+    let packet: Packet<U64> = Packet::{head: 0; tail: 40};
+    packet.head = 42u64;
+    let reply = Reply::Data::{common: packet.tail; bonus: 2};
+    match reply { Data {common: value; bonus: extra} => if packet.head == 42u64 { value + extra } else { 0 } }
+}
+
+#feature(mode != "fast" || extra != "on")
+pub fn field_selection() -> U32 {
+    let packet: Packet<U64> = Packet::{head: 10; tail: 2};
+    let reply = Reply::Data::{common: packet.tail};
+    match reply { Data {common: value} => value + packet.head }
+}
+"""
+
+
+def check_feature_fields(directory, compile_source):
+    source = directory / "feature-fields.dew"
+    artifact = directory / "feature-fields.wasm"
+    source.write_text(FEATURE_FIELDS)
+    for flags, expected in (((), 12), (("-Dmode=fast",), 12), (("-Dmode=fast", "-Dextra=on"), 42)):
+        assert compile_source(source, artifact, flags) == 0, flags
+        program = Host(artifact)
+        assert program.instance.exports(program.store)["field_selection"](program.store) == expected, flags
+
+    assert compile_source(source, artifact, ("-Ddisabled=yes",)) == 1
+    source.write_text('struct Empty { #feature(extra == "on") value: U32 }\n'
+                      'pub fn field_selection() -> U32 { let empty = Empty::{}; 42 }\n')
+    assert compile_source(source, artifact, ()) == 0
+    for invalid in (
+        'struct Bad { #feature(mode == "fast") }',
+        'struct Bad { #feature(mode == "fast") field: }',
+        'struct Bad { #feature(mode == "fast") #feature(mode = "safe") field: U32 }',
+        'struct Bad { #feature(mode == "fast") field: Outer<Inner<U32> }',
+        'struct Bad { #feature(mode == "fast") field: "unclosed\nother: U32 }',
+        'struct Bad { #feature(mode == "fast") field: U32 other: U32 }',
+        'struct Bad { #feature(mode == "fast") field: U32 #feature(mode != "fast") other: U32 }',
+        'struct Bad { field: U32; #feature(mode != "fast") field: U32 }',
+        'struct Packet { #feature(mode == "fast") absent: U32; present: U32 }\n'
+        'pub fn main() -> U32 { let packet = Packet::{absent: 1; present: 2}; packet.present }',
+        'struct Packet { #feature(mode == "fast") absent: U32; present: U32 }\n'
+        'pub fn main() -> U32 { let packet = Packet::{present: 2}; packet.absent }',
+    ):
+        source.write_text(invalid + "\n")
+        assert compile_source(source, artifact, ()) == 1, invalid
+        assert not artifact.exists() or not artifact.stat().st_size
+
+
+def check_exact_record_feature_fields(directory, compile_source):
+    source = directory / "feature-record-fields.dew"
+    artifact = directory / "feature-record-fields.wasm"
+    source.write_text("""
+record Packed(8, 4) {
+    #feature(mode == "wide") value: u32 @ 0
+    #feature(mode != "wide") value: u16
+        @
+        2;
+    tail: u32 @ 4
+    #feature(overlap == "yes") overlap: u8 @ 7
+}
+root packets: Packed[1];
+
+pub fn record_selection() -> U32 {
+    let row = append(packets, 40, 2);
+    load(packets, row, value) + load(packets, row, tail)
+}
+""")
+    for flags in ((), ("-Dmode=wide",)):
+        assert compile_source(source, artifact, flags) == 0, flags
+        program = Host(artifact)
+        assert program.instance.exports(program.store)["record_selection"](program.store) == 42, flags
+    assert compile_source(source, artifact, ("-Doverlap=yes",)) == 1
+
+
 def check_feature_flags(directory, compile_source):
     source = directory / "features.dew"
     artifact = directory / "features.wasm"
@@ -349,6 +441,7 @@ def check_feature_flags(directory, compile_source):
     program = Host(artifact)
     assert program.instance.exports(program.store)["all_flags"](program.store) == 42
     assert compile_source(source, artifact, (*flags, "-Dflag=duplicate")) == 2
+    check_feature_fields(directory, compile_source)
 
 
 def check_target_flags(directory, compile_source, default_target, native_os):
@@ -420,8 +513,11 @@ def main():
                 raise AssertionError((result.returncode, result.stdout, result.stderr))
             return result.returncode
 
-        check_feature_flags(directory, lambda source, artifact, flags:
-                            compile_features(source, artifact, ("-Dtarget=wasm32-unknown", *flags)))
+        def compile_wasm_features(source, artifact, flags):
+            return compile_features(source, artifact, ("-Dtarget=wasm32-unknown", *flags))
+
+        check_feature_flags(directory, compile_wasm_features)
+        check_exact_record_feature_fields(directory, compile_wasm_features)
         check_target_flags(directory, compile_features, native_host_arch(), native_host_os())
     print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules. "
           "Feature, target, and OS flags passed.")

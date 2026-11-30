@@ -173,7 +173,7 @@ variant         = identifier
                 | identifier named-fields
 types           = type ("," type)* ","?
 named-fields    = "{" named-field* "}"
-named-field     = "mut"? identifier ":" type line-end
+named-field     = feature-test* "mut"? identifier ":" type line-end
 type-decl       = "type" identifier type-params? "=" type line-end
 
 impl-decl       = "impl" type "{" method* "}"
@@ -275,7 +275,7 @@ the compiler tape fixtures:
 ```text
 record-decl = "record" identifier "(" decimal "," decimal ")"
               "{" record-field+ "}"
-record-field = identifier ":" ("u8" | "u16" | "u32" | "u64")
+record-field = feature-test* identifier ":" ("u8" | "u16" | "u32" | "u64")
                "@" decimal line-end
 root-decl   = "root" identifier ":" identifier "[" decimal "]" ";"
 ```
@@ -316,7 +316,8 @@ build/dewdrop-dew -Dtarget=wasm32-unknown -Dmode=fast app.dew > app.wasm
 build/dewdrop -Dtarget=wasm32-unknown -Dmode=fast app.dew app.wasm
 ```
 
-`#feature` guards the next top-level declaration in the same source file.
+`#feature` guards the next top-level declaration in the same source file or
+the next named field inside a struct, enum variant, or exact record.
 The compiler compares the feature value with the decoded string literal.
 `target` is always defined and matches the selected output target, such as
 `"wasm32-unknown"`, `"wasm32-wasi"`, or `"aarch64-fp16"`. A native compiler
@@ -337,11 +338,25 @@ target and OS combinations.
 For other flags, a missing value makes `==` false and `!=` true. Use `&&` and
 `||` to combine comparisons. `&&` binds more tightly than `||`, and parentheses
 can change the grouping. Multiple `#feature` directives can guard the same
-declaration and must all match.
+declaration or field and must all match.
 
 The lexer skips excluded declarations before parsing or name resolution.
 Keep their outer delimiters and quoted literals closed so the lexer can find
 the next declaration.
+
+Only selected fields participate in duplicate-name checks, layout,
+construction, and field access. The compiler skips an excluded field's type
+after checking its name and colon. Keep the type's delimiters balanced. For
+an exact record, the declared stride and offsets still apply, and at least one
+field must be selected.
+
+```dew
+struct Entry<t> {
+    value: t
+    #feature(mode == "fast")
+    mut cache: U64
+}
+```
 
 ## 3. Types
 

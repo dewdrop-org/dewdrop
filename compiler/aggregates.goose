@@ -90,13 +90,15 @@ fn read_named_fields(allow_mutation: bool) {
     expect("{");
     let start = member_decls.len;
     while !accept("}") {
+        let selected = lexer.current.kind != Feature || feature_conditions_match();
         if allow_mutation && at("private") && !following(":") { expect("private"); }
         let writable = allow_mutation && at("mut") && !following(":") && accept("mut");
         let token = name();
+        expect(":");
+        if !selected { skip_feature_extent(false, true); continue; }
         for index in start..member_decls.len {
             if spelling(member_decls[index].name) == spelling(token) { fail(token, "duplicate field"); }
         }
-        expect(":");
         let syntax = read_type();
         if member_decls.len - start == 256 { fail(token, "at most 256 aggregate fields"); }
         member_decls.push(MemberDecl { name: token, syntax: syntax, writable: writable });

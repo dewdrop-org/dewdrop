@@ -93,21 +93,29 @@ fn skip_feature_declaration() {
         else if at("export") || at("callback") || at("recursive") {
             advance_token();
             expect("fn");
-            skip_feature_extent(true);
+            skip_feature_extent(true, false);
             return;
         } else if !declaration_head() || lexer.current.kind == Feature { fail(token_offset(), "expected a declaration after #feature"); }
         advance_token();
     }
-    skip_feature_extent(braced);
+    skip_feature_extent(braced, false);
 }
 
-fn skip_feature_extent(braced: bool) {
+fn skip_feature_extent(braced: bool, field: bool) {
+    if field && (lexer.current.kind == End || lexer.current.kind == Feature || at(";") || at("}")) {
+        fail(token_offset(), "expected a field type after ':'");
+    }
     var parens = 0;
     var brackets = 0;
     var angles = 0;
     var continued = true;
     while lexer.current.kind != End {
-        if parens == 0 && brackets == 0 && angles == 0 {
+        let outer = parens == 0 && brackets == 0 && angles == 0;
+        if field && (at("{") || at("}")) {
+            if outer && at("}") { return; }
+            fail(token_offset(), "unbalanced inactive field");
+        }
+        if outer {
             if braced && at("{") {
                 if !skip_braced() { fail(token_offset(), "unterminated inactive declaration"); }
                 return;
@@ -119,9 +127,19 @@ fn skip_feature_extent(braced: bool) {
                 }
             } else if lexer.current.kind == Feature ||
                       (new_line() && !continued &&
-                       !(at("(") || at("[") || at("<") || at("=") || at("->") || at(":") || at("."))) {
+                       !(at("(") || at("[") || at("<") || at("=") || at("->") || at(":") || at(".") ||
+                         (field && at("@")))) {
+                if field && !new_line() { fail(token_offset(), "expected a line break"); }
                 return;
             }
+            if field && lexer.current.kind == Identifier && following(":") {
+                fail(token_offset(), "expected a field type or separator");
+            }
+        }
+        if field && (lexer.current.kind == StringLiteral || lexer.current.kind == BytesLiteral) {
+            let opening = token_offset() + (if lexer.current.kind == BytesLiteral { 1 } else { 0 });
+            let _, closed = source_quote_end(opening, lexer.current.end);
+            if !closed { fail(opening, "unterminated string literal"); }
         }
         if at("(") { parens++; }
         else if at(")") { parens--; }
@@ -131,7 +149,7 @@ fn skip_feature_extent(braced: bool) {
         else if !braced && at(">") { angles--; }
         else if !braced && at(">>") { angles -= 2; }
         if parens < 0 || brackets < 0 || angles < 0 { fail(token_offset(), "unbalanced inactive declaration"); }
-        if !braced { continued = at("=") || at("->") || at(":") || at("."); }
+        if !braced { continued = at("=") || at("->") || at(":") || at(".") || (field && at("@")); }
         advance_token();
     }
     if braced || parens != 0 || brackets != 0 || angles != 0 {
@@ -139,12 +157,17 @@ fn skip_feature_extent(braced: bool) {
     }
 }
 
-fn select_feature_declaration() -> bool {
+fn feature_conditions_match() -> bool {
     var matched = true;
     while lexer.current.kind == Feature {
         let current = feature_condition();
         matched = matched && current;
     }
+    return matched;
+}
+
+fn select_feature_declaration() -> bool {
+    let matched = feature_conditions_match();
     if lexer.current.kind == End { fail(token_offset(), "expected a declaration after #feature"); }
     if !matched { skip_feature_declaration(); }
     return matched;
