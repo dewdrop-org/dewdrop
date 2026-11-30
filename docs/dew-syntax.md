@@ -617,8 +617,8 @@ results. Traps terminate the whole program.
 
 The task may begin before the parent executes its next statement. The runtime
 may also execute the task inline at spawn or join. Programs can rely on
-completion at join or block exit. Linux x86-64 and the macOS and Windows
-runtimes on x86-64 and AArch64 can run tasks in parallel. Other self-hosted
+completion at join or block exit. Linux, macOS, and Windows on x86-64
+and AArch64 can run tasks in parallel. Other self-hosted
 targets execute them serially.
 
 ## 5. Expressions and operators

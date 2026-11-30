@@ -1,4 +1,4 @@
-// The libc-free Linux x86-64 runtime supplies its own guarded worker stacks.
+// The libc-free Linux runtime supplies its own guarded worker stacks.
 const std = @import("std");
 const linux = std.os.linux;
 const platform = @import("platform.zig");
@@ -9,7 +9,7 @@ const Entry = *const fn (usize) callconv(.c) u8;
 var environment: ?[*:null]const ?[*:0]const u8 = null;
 
 pub const Worker = extern struct {
-    key: usize = 0, // FS:0 holds this address.
+    key: usize = 0, // The TLS base points to this field, which holds its own address on x86-64.
     tid: i32 = 0,
     mapping: ?[*]u8 = null,
 

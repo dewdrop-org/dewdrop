@@ -11,8 +11,7 @@ const native_tasks = switch (platform_target.cpu.arch) {
     else => false,
 };
 const parallel_tasks = native_tasks and switch (platform_target.os.tag) {
-    .linux => platform_target.cpu.arch == .x86_64,
-    .windows, .macos => true,
+    .linux, .windows, .macos => true,
     else => false,
 };
 const task_pool = @import("tasks.zig");

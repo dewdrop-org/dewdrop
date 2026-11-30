@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,7 +16,8 @@ from self_host_matrix import native_host_arch, native_host_os
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 30
 NATIVE_TARGETS = (
-    "linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64", "windows-aarch64",
+    "linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64",
+    "windows-x86_64", "windows-aarch64",
 )
 
 REJECT = {
@@ -29,7 +31,7 @@ REJECT = {
     "borrowed-input": "let n = 3u32; let x = spawn id(&n); join x",
     "wrong-arity": "let x = spawn two(3, 4); join x",
     "shadowed-worker": "let id = 1; let x = spawn id(3); join x",
-    "conditional-join": "let x = spawn id(3); if seed == 0 { join x; }\njoin(x)",
+    "conditional-join": "let x = spawn id(3); if seed == 0 { join x; }\njoin x",
     "loop-rejoin": "let x = spawn id(3); var n = seed; while n != 0 { join x; n = n - 1; }\n0",
     "transitive-extern": "let x = spawn indirect(seed); join x",
 }
@@ -139,6 +141,8 @@ def check_native(args, directory, target, cases):
     launcher = None
     if system == native_host_os() and arch == native_host_arch():
         launcher = ()
+    elif target == "linux-aarch64" and native_host_os() == "linux" and args.qemu_aarch64:
+        launcher = (args.qemu_aarch64,)
     elif target == "windows-x86_64" and args.wine:
         launcher = (args.wine,)
 
@@ -183,6 +187,8 @@ def main():
     parser.add_argument("--cc", default="cc")
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--wine")
+    parser.add_argument("--qemu-aarch64", default=shutil.which("qemu-aarch64") or
+                        shutil.which("qemu-aarch64-static"))
     parser.add_argument("--native-target", action="append", choices=NATIVE_TARGETS)
     args = parser.parse_args()
     args.compiler = args.compiler.resolve()

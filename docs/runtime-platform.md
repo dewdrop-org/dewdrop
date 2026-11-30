@@ -28,8 +28,8 @@ maintaining its own thread and reentrancy boundary.
 
 ### Native scoped task executor
 
-Linux x86-64, macOS, and Windows start workers on the first spawn. The macOS
-and Windows runtimes support both x86-64 and AArch64. Up to two background
+On x86-64 and AArch64, the Linux, macOS, and Windows runtimes start workers
+on the first spawn. Up to two background
 workers reuse 1 MiB native stacks and a bounded queue of 16 pending jobs. The
 calling thread may execute a new task inline when the queue or the pool of
 64 task records fills. A join can claim a queued child before waiting.
@@ -53,7 +53,8 @@ Run `just check-scoped-tasks` with the dependencies from
 `requirements-check.txt` to exercise worker scheduling and WASI serial
 semantics. The test also cross-links task probes for the desktop targets.
 On a desktop host, select the host compiler with `SELF_HOST_PLATFORM`.
-The `WINE` variable can point to a launcher for Windows x86-64 probes. Run `python3 scripts/benchmark_scoped_tasks.py` to compare
+The test uses QEMU for Linux AArch64 when available on a Linux host. The
+`WINE` variable can point to a launcher for Windows x86-64 probes. Run `python3 scripts/benchmark_scoped_tasks.py` to compare
 direct calls, inline tasks, and the worker pool on a pair of integer kernels.
 The benchmark reports wall time per pair and peak process RSS.
 
