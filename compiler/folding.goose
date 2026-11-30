@@ -12,6 +12,7 @@ var object_plans: ObjectSlots[>..<] = [];
 var object_plan_index: i64[>..<] = [];
 var slot_definitions = dictionary<i64, i64> {};
 var forwarded_loads: i32[>..<] = [];
+var elided_copies: bool[>..<] = [];
 
 recursive fn copied_word(owner: i64, slot: i64, block_id: i64, before: i64, depth: i64, forward_cfg: bool) -> i64 {
     let allocation = values[owner].definition;
@@ -63,10 +64,57 @@ fn forward_edges_only() -> bool {
     return true;
 }
 
+fn unused_region_copy(copy: InstructionNode, index: i64) -> bool {
+    let dest = operand(copy, 0);
+    let source = operand(copy, 2);
+    let target = values[dest];
+    let origin = values[source];
+    if instruction_info[index].result >= 0 || target.definition < 0 || origin.definition < 0 ||
+       target.block_id != origin.block_id || index >= blocks[target.block_id].end { return false; }
+    let dest_alloc = tape[target.definition];
+    let source_alloc = tape[origin.definition];
+    if dest_alloc.op != ObjectAlloc || dest_alloc.b != 0 || dest_alloc.c != 0 ||
+       source_alloc.op != ObjectAlloc || source_alloc.b != 0 || source_alloc.c != 0 { return false; }
+    let offset, offset_known = known_bits(operand(copy, 1));
+    let start, start_known = known_bits(operand(copy, 3));
+    let words, words_known = known_bits(operand(copy, 4));
+    if !offset_known || !start_known || !words_known || offset > dest_alloc.a || start > source_alloc.a ||
+       words > dest_alloc.a - offset || words > source_alloc.a - start { return false; }
+    // Both handles remain valid and keep their original extents in this
+    // interval. The allocation checks stay even when the copy is dropped.
+    for row in (min(target.definition, origin.definition) + 1)..index {
+        let node = tape[row];
+        if node.op == Call && node.a != rt_region { return false; }
+    }
+    for node, row in tape {
+        if row == index || elided_copies[row] { continue; }
+        for input in node.count {
+            if operand(node, input) != dest { continue; }
+            if input != 0 || (node.op != SlotStore && (node.op != SlotLoad || forwarded_loads[row] < 0)) {
+                return false;
+            }
+        }
+    }
+    for value in edge_values { if value == dest { return false; } }
+    return true;
+}
+
+fn plan_unused_region_copies() {
+    if tape.len > 256 { return; }
+    elided_copies.resize(tape.len, false);
+    var index = tape.len;
+    while index > 0 {
+        index--;
+        let node = tape[index];
+        if node.op == Call && node.a == rt_region { elided_copies[index] = unused_region_copy(node, index); }
+    }
+}
+
 fn plan_object_slots() {
     object_plans.resize(0);
     object_plan_index.resize(0);
     forwarded_loads.resize(0);
+    elided_copies.resize(0);
     for node, index in tape {
         if node.op == ObjectAlloc && node.b == 0 && node.c == 0 {
             if object_plans.len == 0 { object_plan_index.resize(values.len, -1); }
@@ -139,6 +187,7 @@ fn plan_object_slots() {
             }
         }
     }
+    if has_region { plan_unused_region_copies(); }
 }
 
 fn slot_definition(index: i64) -> i64 {
@@ -584,7 +633,8 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
         }
         return compact_object_access(node, instruction_info[index].result);
     }
-    if (erase_frame && scratch_call(node, index)) || proven_guard(node, block_id, index) { return removed_node(); }
+    if (elided_copies.len != 0 && elided_copies[index]) || (erase_frame && scratch_call(node, index)) ||
+       proven_guard(node, block_id, index) { return removed_node(); }
     if node.op == RootCheck && root_already_checked(node, block_id, index) {
         // The checked record ID is unchanged. Keep its reference type and ID.
         return InstructionNode { op: Rebrand, count: 1, a: 0, b: 0, c: node.c };
