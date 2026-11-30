@@ -136,3 +136,8 @@ lines and the decoded body to separate arrays. It handles content-length,
 chunked and close-delimited responses, and bodyless HEAD, 204 and 304
 responses. It opens one connection per request. Transport, URL, framing
 and size failures return zero and leave the two output arrays intact.
+
+`std:random` supplies the deterministic SplitMix64 sequence. Store the
+result of `random_seed` in a caller-owned `U64` and pass a reference to
+`random_next_u64`, `random_next_u32`, or `random_bounded`. Bounded draws
+are uniform in the range from zero through one less than the nonzero bound.
