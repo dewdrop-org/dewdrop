@@ -207,6 +207,7 @@ var block_numbers: i64[>..<] = [];
 var lowered_incoming: i64[>..<] = [];
 var lowered_predecessors: Predecessor[>..<] = [];
 var jump_targets: i64[>..<] = [];
+var threaded_joins: i64[>..<] = [];
 
 fn jump_to(block_id: i64) -> InstructionNode {
     return InstructionNode { op: Jump, count: 0, a: block_id as u32, b: 0, c: 0 };
@@ -278,6 +279,69 @@ fn threaded_node(node: InstructionNode) -> InstructionNode {
         if result.a == result.b { return jump_to(result.a); }
     }
     return result;
+}
+
+fn join_value_escapes(block_id: i64) -> bool {
+    for node, index in optimized_tape {
+        if flow_block[index] == block_id { continue; }
+        for input in node.count {
+            let value = operand(node, input);
+            if values[value].block_id == block_id || values[canonical_value(value)].block_id == block_id { return true; }
+        }
+        if node.op == Jump {
+            for slot in node.c {
+                let value = edge_values[node.b + slot];
+                if values[value].block_id == block_id || values[canonical_value(value)].block_id == block_id { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+fn incoming_branch_node(node: InstructionNode, index: i64) -> InstructionNode {
+    if tape.len > 64 || node.op != Jump || node.c != 1 { return node; }
+    let join_id = node.a as i64;
+    let join = blocks[join_id];
+    if join.first <= index || join.phi_count != 1 || join.end - join.first > 4 { return node; }
+    let branch = tape[join.end - 1];
+    if branch.op != Branch { return node; }
+    let comparison = operand(branch, 0);
+    let test = values[comparison].definition;
+    if test < join.first || test >= join.end - 1 { return node; }
+    let condition = tape[test];
+    if condition.op != Equal && condition.op != NotEqual { return node; }
+    var left = operand(condition, 0);
+    var right = operand(condition, 1);
+    let phi = phi_values[join.phi_first];
+    if right == phi { left = right; right = operand(condition, 0); }
+    if left != phi || (!integer_type(values[phi].ty) && values[phi].ty != Bool) { return node; }
+    for step in join.first..(join.end - 1) {
+        if step != test && tape[step].op != Constant { return node; }
+    }
+    let input, exact = known_bits(edge_values[node.b]);
+    let expected, literal = known_bits(right);
+    if !exact || !literal { return node; }
+    let mask = integer_mask(values[phi].ty);
+    let taken = ((input & mask) == (expected & mask)) == (condition.op == Equal);
+    let destination = if taken { branch.a } else { branch.b };
+    if blocks[destination].first <= join.end - 1 || blocks[destination].phi_count != 0 ||
+       join_value_escapes(join_id) { return node; }
+    return jump_to(destination);
+}
+
+fn thread_incoming_branches() -> bool {
+    threaded_joins.resize(0);
+    if tape.len > 64 { return false; }
+    for block_id in lowered_blocks {
+        let index = blocks[block_id].end - 1;
+        let node = optimized_tape[index];
+        let threaded = incoming_branch_node(node, index);
+        if threaded != node {
+            optimized_tape[index] = threaded;
+            threaded_joins.push(node.a);
+        }
+    }
+    return threaded_joins.len != 0;
 }
 
 fn thread_empty_blocks() -> bool {

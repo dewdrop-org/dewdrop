@@ -741,7 +741,7 @@ fn verify_rewrites(id: i64, trim: bool) {
                 if trim && expected.op == Call { verify_call_arguments(expected, node); }
                 else if trim && expected.op == Parameter {
                     invariant(node == rewrite_parameter(expected, functions[id].parameter_mask));
-                } else if node != threaded_node(expected) {
+                } else if node != threaded_node(expected) && node != threaded_node(incoming_branch_node(expected, index)) {
                     invariant(node.op == Constant && node == fold_alias_user(expected));
                 }
             }
@@ -811,8 +811,16 @@ fn fold_function(id: i64, trim: bool, collect_arguments: bool = false) {
     }
     remove_unused_values(collect_arguments);
     if collect_arguments { return; }
-    if thread_empty_blocks() {
+    let incoming_threaded = thread_incoming_branches();
+    if thread_empty_blocks() || incoming_threaded {
         rebuild_lowered_cfg(true);
+        for block_id in threaded_joins {
+            if lowered_incoming[block_id] < 0 { continue; }
+            let phi = phi_values[blocks[block_id].phi_first];
+            if !live_values[phi] || value_aliases[phi] >= 0 || immediate_value(phi) { continue; }
+            let input = common_phi_input(phi, 0, block_id);
+            if input >= 0 { value_aliases[phi] = input as i32; }
+        }
         remove_unused_values();
     }
     verify_rewrites(id, trim);
