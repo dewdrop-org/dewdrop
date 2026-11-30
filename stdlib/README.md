@@ -1,9 +1,8 @@
 # Dew standard library: first shelf
 
-These files are ordinary members of a joined Dew module. They declare no
-imports or namespaces. Join the needed files with an application's sources
-before passing the result to the bootstrap compiler; the fixture harness does
-exactly that so it also exercises cross-file forward visibility.
+Pass the needed standard-library files alongside your application's sources.
+All declarations share the package's scope. For the Goose bootstrap compiler,
+concatenate the sources into one file with line breaks between them.
 
 - `numbers.dew`: checked whole-string decimal parsers and append-based decimal
   formatting for `U32`, `I32`, `U64`, and `I64`.
@@ -51,12 +50,11 @@ compiler retains the general branch, division, and redundant division trap.
 
 ## Host declaration files
 
-Join `wasi.dew` or `facet.dew` with the application's sources to use the
+Pass `wasi.dew` or `facet.dew` alongside the application's sources to use the
 WASI Preview 1 or Facet 0.1 ABI. For example, from the repository root:
 
 ```sh
-cat stdlib/wasi.dew app.dew > build/app-with-wasi.dew
-build/dewdrop-dew build/app-with-wasi.dew > build/app.wasm
+build/dewdrop-dew app.dew stdlib/wasi.dew > build/app.wasm
 python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
 ```
 
@@ -67,15 +65,12 @@ take an explicit memory index. The files cover up to six scalar parameters
 and zero or one scalar result. Facet operations such as `stdio_stdout` and
 WASI operations such as `path_open` require a wider foreign ABI.
 
-## Embedded modules
+## Library modules
 
-The legacy self-host loader resolves selective imports from its embedded
-library. It uses the same project scoping as file imports on native and Wasm
-compiler hosts.
+For example, save this program as `app.dew` and pass `stdlib/hash.dew` when
+you compile it.
 
 ```dew
-import { map_new, map_put, map_get } from "std:hash";
-
 pub fn main() -> I32 {
     let map = map_new();
     map_put(&map, 7u64, 42u64);
@@ -83,21 +78,28 @@ pub fn main() -> I32 {
 }
 ```
 
-`std:hash` supplies open-addressed maps and sets for `U64` or non-null
+```sh
+build/dewdrop-dew app.dew stdlib/hash.dew > build/app.wasm
+```
+
+Include `bytes.dew` with `buffers.dew`, `files.dew`, `net.dew`, `http.dew`,
+or `url.dew`.
+
+`hash.dew` supplies open-addressed maps and sets for `U64` or non-null
 `String` keys. Map values are `U64`. Mutation uses a borrow of the caller's
 array. A put returns whether the key was newly inserted. Lookup accepts a
 fallback and `*_contains` can distinguish a missing key from a stored fallback
 value. String keys are compared by their bytes and copied into the map's
 storage. Those bytes live until the owning array is released.
 
-Run `just check-synthetic-stdlib hash json bytes fs deque random codecs heap time`
+Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time`
 with Wasmtime on PATH to exercise the core modules on Linux and WASI. Set
 `DEW_WASI_SOCKETS_ADAPTER` to the path of the Preview 1 command adapter and
-run `just check-synthetic-stdlib` for the complete suite, including TCP and
+run `just check-stdlib-modules` for the complete suite, including TCP and
 HTTP. Add `--check-wasi-compiler` to the test script to compare a consumer
 compiled by native- and WASI-hosted Dew compilers.
 
-`std:json` reads UTF-8 from a borrowed `Array<U8>`. `json_parse` appends
+`json.dew` reads UTF-8 from a borrowed `Array<U8>`. `json_parse` appends
 three `U32` words per token to a caller-owned array: kind, start byte, and
 exclusive end byte. Kinds 1–9 are object begin, object end, array begin, array
 end, string, number, true, false, and null. String token ranges include the
@@ -110,17 +112,13 @@ Validation errors leave the caller's output intact. Use
 `json_string_value` with a string token's byte range to append the decoded
 UTF-8. Use `json_quote` to append a JSON string literal from UTF-8 bytes.
 
-`std:bytes` publishes the first-shelf byte helpers along with `ByteBuffer`
-and `StringBuilder`. Create a buffer with `buffer_new`, then borrow it to
+`buffers.dew` supplies `ByteBuffer` and `StringBuilder`. Create a buffer with `buffer_new`, then borrow it to
 reserve capacity, append, or push bytes. `builder_append` adds a `String`.
 `builder_finish` validates UTF-8 and appends a copy to the destination
 `Array<U8>`. The resulting bytes have the destination's lifetime. Dew's
 immutable `String` remains the type of string literals.
 
-The existing first-shelf array and decimal helpers can also be selected from
-`std:arrays` and `std:numbers`.
-
-`std:fs` supports Linux paths and paths relative to WASI Preview 1's first
+`files.dew` supports Linux paths and paths relative to WASI Preview 1's first
 preopened directory. `read_file(path, &output, limit)` appends up to the
 specified byte count and rolls back the append on failure. `write_file`
 creates or truncates the file and writes the entire byte array. Both return
@@ -128,11 +126,11 @@ a success flag. `file_line(&input, first)` returns the exclusive line end
 in the low word and the next cursor in the high word. It recognizes LF and
 CRLF and returns all ones at EOF. Line ranges refer to the original bytes.
 
-`std:deque` supplies a growable circular deque for `U64` values. Pushes
+`deque.dew` supplies a growable circular deque for `U64` values. Pushes
 return the new length. Pops and peeks take a fallback for an empty deque.
 Use `deque_len` to distinguish an empty deque from a stored fallback value.
 
-`std:net` provides blocking IPv4 TCP on Linux and WASI 0.2. Resolve a host
+`net.dew` provides blocking IPv4 TCP on Linux and WASI 0.2. Resolve a host
 with `tcp_resolve`, which returns the address in the low word and a success
 flag in the high word. Connection and listener handles are checked and zero
 indicates failure. `tcp_port` reads the bound port, including after binding
@@ -151,9 +149,9 @@ the imported subsets of the WASI 0.2 sockets and I/O interfaces. The compiler
 and applications without sockets can use the core Preview 1 link path.
 
 Run the networking fixtures with
-`python3 scripts/check_synthetic_stdlib.py --wasi-sockets-adapter path/to/adapter.wasm net`.
+`python3 scripts/check_stdlib_modules.py --wasi-sockets-adapter path/to/adapter.wasm net`.
 
-`std:http` provides a blocking, cleartext HTTP/1.1 client over `std:net`.
+`http.dew` provides a blocking, cleartext HTTP/1.1 client over the runtime TCP implementation.
 `http_request(url, method, &request_body, &headers, &response_body, max_body)`
 returns the final status code. It appends CRLF-terminated response header
 lines and the decoded body to separate arrays. It handles content-length,
@@ -161,28 +159,28 @@ chunked and close-delimited responses, and bodyless HEAD, 204 and 304
 responses. It opens one connection per request. Transport, URL, framing
 and size failures return zero and leave the two output arrays intact.
 
-`std:random` supplies the deterministic SplitMix64 sequence. Store the
+`random.dew` supplies the deterministic SplitMix64 sequence. Store the
 result of `random_seed` in a caller-owned `U64` and pass a reference to
 `random_next_u64`, `random_next_u32`, or `random_bounded`. Bounded draws
 are uniform in the range from zero through one less than the nonzero bound.
 
-`std:url` parses absolute ASCII URLs with an authority, including bracketed
+`url.dew` parses absolute ASCII URLs with an authority, including bracketed
 IPv6 hosts and optional ports. `url_parse` and `url_parse_bytes` append
 13 words: start and exclusive end offsets for scheme, authority, host, path,
 query and fragment, then the numeric port. An absent query, fragment or port
 is represented by all ones. The offsets refer to the input, and query and
 fragment ranges exclude their delimiters.
 
-`std:base64` and `std:hex` append encoded or decoded bytes to caller-owned
+`base64.dew` and `hex.dew` append encoded or decoded bytes to caller-owned
 arrays. Base64 uses the standard padded alphabet. Hex emits lowercase and
 accepts either case. Decoders return false for malformed input and leave the
 output unchanged.
 
-`std:heap` supplies a binary min-heap ordered by `U64`. For paired
+`heap.dew` supplies a binary min-heap ordered by `U64`. For paired
 priority and payload values, pack the priority into the high word and the
 payload into the low word. Peek and pop take a fallback for an empty heap.
 
-`std:time` exposes signed Unix seconds and monotonic nanoseconds on Linux
+`time.dew` exposes signed Unix seconds and monotonic nanoseconds on Linux
 and WASI. Clock failure yields the minimum `I64` for `epoch_seconds` or the
 maximum `U64` for `monotonic_nanos`. Durations use unsigned nanoseconds.
 Overflow or reversed instants yield the maximum `U64`. `time_iso_utc` appends

@@ -17,14 +17,13 @@ just check-self-host-native
 just check-self-host-native-rebuild
 ```
 
-The native command accepts a source path or reads a seekable source file on
-stdin. The WASI command takes a source filename relative to the first preopened directory. Both write
-artifacts to stdout and accept `--target=wasm32` (the default),
-`--target=x86_64`, or `--target=aarch64`. With WASI, pass the target after the
-filename. Both write diagnostics to stderr and emit an artifact only after
-accepting the entire project.
-The compiler caches four source windows across all files. It reads 8 KiB windows
-for imports up to 128 KiB. The entry file and larger imports use 32 KiB windows.
+The native command accepts one or more source paths. With no paths it reads
+a seekable source file on stdin. The WASI command takes source paths relative
+to the first preopened directory. Both accept `--target=wasm32` (the default),
+`--target=x86_64`, or `--target=aarch64`. They write diagnostics to stderr and
+emit an artifact to stdout after accepting the entire package.
+The compiler caches four source windows across all files. The first file and
+files larger than 128 KiB use 32 KiB windows. The other files use 4 KiB windows.
 It stages 4 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
@@ -38,7 +37,7 @@ check, run this after `just check-self-host-native-rebuild` with upstream Goose.
 ```sh
 cc -O2 scripts/measure_process.c -o build/measure-process
 build/measure-process build/self-rebuild/dewdrop-native --target=wasm32 \
-  self_host/compiler.dew > build/self-build-budget.wasm
+  $(sed 's|^|self_host/|' self_host/sources.txt) > build/self-build-budget.wasm
 ```
 
 The monitor reports elapsed nanoseconds and peak RSS in bytes for the compiler
@@ -50,39 +49,24 @@ The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
 16,384 input-dependent public routines and records raw wall-time and peak-RSS
 samples for both Wasm and x86-64 emission.
 
-## Project imports
+## Package sources
 
-Select names from a dependency project by its entry file.
-
-```dew
-import { add, clamp } from "../math/package.dew";
-
-pub fn main() -> U32 { clamp(add(20, 22), 0, 100) }
-```
-
-Every function declared in the dependency is available for selection,
-including plain `fn` declarations. The same syntax selects types. Use
-selected names directly. Each dependency resolves its own references in
-its project scope and can have helpers with the same names as helpers in
-other projects. Pick distinct names within the importing project. The
-entry project controls the compiled program's ABI exports.
-
-A project entry can gather its own source files with `import "file.dew";`.
-Those declarations share the project's scope, so functions in different
-files within it call each other directly. Paths use forward slashes and
-resolve relative to the file containing the statement. Paths from stdin
-resolve relative to the working directory. Pass a named entry to deduplicate
-a cycle back to that file. With WASI, preopen a directory containing both the
-entry project and its dependencies.
+Pass the package's source paths together. Top-level declarations in any of
+these files can refer to each other directly. Native paths resolve from the
+working directory. For the WASI compiler, preopen the directory containing
+the sources.
 
 ```sh
-build/dewdrop-dew main.dew > project.wasm
-build/dewdrop-dew --target=x86_64 main.dew > project.o
+build/dewdrop-dew main.dew math.dew > project.wasm
+build/dewdrop-dew --target=x86_64 main.dew math.dew > project.o
 ```
 
-The Dew compiler builds from `self_host/compiler.dew`, which imports its
-source files. The Goose bootstrap reads a flattened copy of these files.
-The rebuild checks compare the artifacts from both forms byte for byte.
+Use [`extern`](dew-syntax.md#2-module-grammar-and-declarations) for calls to an installed
+package or a host binding. The compiler reserves the `import` keyword.
+
+The Dew compiler's ordered file list is in `self_host/sources.txt`. The Goose
+bootstrap reads a concatenated copy of those files. The rebuild checks compare
+the artifacts from both forms byte for byte.
 
 ## Compiler coverage
 

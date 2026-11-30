@@ -42,11 +42,9 @@ files, before compiling the module. All top-level declarations in the joined
 module share one scope and may refer to declarations in any other file.
 Declaration order does not restrict function or type references.
 
-Top-level names are unique across the joined module. Dew has no source-level
-namespace or source-level import declaration. How a build supplies the files
-that make up a module is a driver concern, not source syntax. WebAssembly
-imports and Dew `extern fn` declarations are unrelated to source files; they
-describe calls across the generated module's host ABI.
+Top-level names are unique across the joined module. Build tooling supplies
+the source files and the compiler resolves all their declarations together.
+Declare calls across a package or host ABI with `extern`.
 
 Names and keywords are case-sensitive. Source locations are byte offsets and
 diagnostics recover one-based line and column numbers from those offsets.
@@ -82,8 +80,10 @@ is expected. The language keywords are:
 ```text
 pub mut impl recursive enum match type is true false let var return
 if else while break continue for in const native record struct root fn
-extern export callback ref null
+extern export import callback ref null
 ```
+
+`import` is reserved for future use and has no grammar production.
 
 `self` and `Self` have special meanings inside an `impl`. An identifier whose
 first byte is `_` is a wildcard in a pattern and does not create a binding.
@@ -198,7 +198,9 @@ may only be entered by its host; Dew source cannot call it directly.
 An `extern fn` names a native host symbol or a WebAssembly function import. An
 `extern callback fn` marks a foreign call that may synchronously re-enter one
 permitted Dew callback. Foreign and forced-export signatures exclude dynamic
-aggregates, byte sequences, SIMD vectors, and references.
+aggregates, byte sequences, SIMD vectors, and references. The compiler's
+standard-library bindings in the `rt` namespace with names beginning in
+`ds_` can take checked array references.
 
 Use an `extern` block to group bindings supplied by one foreign library or
 Wasm import namespace.
@@ -979,9 +981,6 @@ The following are intentionally outside the profile:
 
 - **Traits.** There are no trait declarations, trait bounds, trait objects,
   vtables, or `impl Trait for Type`. Only concrete inherent `impl` blocks exist.
-- **Source imports.** Source code does not choose or load another source file.
-  Build tooling joins files into one module. WebAssembly function imports and
-  `extern fn` are host ABI mechanisms, not source imports.
 - **Namespaces.** Joined declarations share one module scope. There is no
   namespace declaration, module qualifier, or source alias. `::` selects an
   enum variant, a concrete type method, or explicit generic arguments.
@@ -1004,47 +1003,22 @@ front ends do not yet accept the same complete set. These differences are
 part of the current implementation contract rather than permission to infer
 new syntax from one parser.
 
-### 13.1 Legacy self-host project imports
+### 13.1 `Option` and `Result` prelude
 
-The source compatibility profile above deliberately excludes source imports.
-At revision `c70845d0b06a947211f60df384609d830b8d53ea`, the self-hosted compiler still
-contains a legacy project loader that recognizes:
-
-```dew
-import "relative.dew"
-import { selected, Names } from "../project/package.dew"
-```
-
-The loader opens relative files, appends each file to a virtual source stream
-with a separating line break, and supports selective names across separately
-identified projects. The self-host compiler is itself listed through these
-legacy directives in `self_host/compiler.dew`, and the parity harness tests
-that behavior.
-
-That loader behavior is real and must not be described as rejected by the
-current executable. It is nevertheless a driver extension outside this
-language profile: new portable Dew source must be supplied as a joined module
-and must not depend on `import`, selective project visibility, import aliases,
-or package layout. This is the known owner-ruling/implementation discrepancy;
-the implementation is unchanged by this specification.
-
-### 13.2 `Option` and `Result` prelude
-
-`Option` and `Result` are global prelude types. Every Dew module can use them
-without an import or a declaration, including files in dependency projects.
+`Option` and `Result` are prelude types available in every source file of a
+Dew module.
 
 ```dew
 enum Option<t> { None; Some(t) }
 enum Result<t, e> { Ok(t); Err(e) }
 ```
 
-A top-level declaration using either name shadows that prelude name in its
-own project. Projects that use the implicit types share the same declarations,
-including when passing values across a project boundary.
+A top-level declaration using either name shadows that prelude name throughout
+the module.
 
-### 13.3 Front-end coverage differences
+### 13.2 Front-end coverage differences
 
-At the revision named above, the following differences are verified:
+The front ends differ in the following constructs and targets.
 
 | Construct or target | Goose bootstrap | Dew self-host |
 | --- | --- | --- |
