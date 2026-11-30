@@ -107,3 +107,24 @@ CRLF and returns all ones at EOF. Line ranges refer to the original bytes.
 `std:deque` supplies a growable circular deque for `U64` values. Pushes
 return the new length. Pops and peeks take a fallback for an empty deque.
 Use `deque_len` to distinguish an empty deque from a stored fallback value.
+
+`std:net` provides blocking IPv4 TCP on Linux and WASI 0.2. Resolve a host
+with `tcp_resolve`, which returns the address in the low word and a success
+flag in the high word. Connection and listener handles are checked and zero
+indicates failure. `tcp_port` reads the bound port, including after binding
+port zero. `tcp_read` appends up to the requested count and returns the
+number read, zero at EOF with a positive limit, or -1 on error.
+`tcp_write` sends the entire byte array. Call `tcp_close` on each handle.
+Linux uses syscalls and resolves IPv4 through numeric addresses, `/etc/hosts`,
+and UDP DNS from `/etc/resolv.conf`.
+
+Link applications that reach these functions with
+`scripts/link_wasm.py … --wasi-sockets-adapter path/to/wasi_snapshot_preview1.command.wasm`.
+Use the command adapter from the Wasmtime release and grant the component
+network access. For Wasmtime, the test uses `-S inherit-network=y` and
+`-S allow-ip-name-lookup=y`. The WIT in `runtime/wasm/sockets-wit` contains
+the imported subsets of the WASI 0.2 sockets and I/O interfaces. The compiler
+and applications without sockets can use the core Preview 1 link path.
+
+Run the networking fixtures with
+`python3 scripts/check_synthetic_stdlib.py --wasi-sockets-adapter path/to/adapter.wasm net`.

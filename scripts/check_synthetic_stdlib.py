@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--wasmtime", default="wasmtime")
+    parser.add_argument("--wasi-sockets-adapter", type=Path)
     parser.add_argument("modules", nargs="*")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
@@ -30,6 +31,12 @@ def main():
         work = Path(directory)
         names = args.modules or sorted(path.stem for path in FIXTURES.glob("*.dew"))
         for name in names:
+            networking = name in {"net", "http"}
+            if networking and args.wasi_sockets_adapter is None:
+                raise RuntimeError("net and http require --wasi-sockets-adapter with the WASI Preview 1 command adapter")
+            link_flags = ("--wasi-sockets-adapter", args.wasi_sockets_adapter.resolve()) if networking else ()
+            wasm_flags = ("-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y") if networking else ()
+            status = 0 if networking else 42
             source = FIXTURES / f"{name}.dew"
             native = work / name
             obj = native.with_suffix(".o")
@@ -39,9 +46,9 @@ def main():
                 with output.open("wb") as artifact:
                     run((compiler, f"--target={target}", source), stdout=artifact)
             run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native, "--zig", args.zig))
-            run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--zig", args.zig))
-            run((native,), status=42, cwd=work)
-            run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", command), status=42, cwd=work)
+            run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--zig", args.zig, *link_flags))
+            run((native,), status=status, cwd=work, timeout=15)
+            run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=work, timeout=15)
             print(f"{name}: passed on Linux x86-64 and WASI", flush=True)
 
         source = work / "rejected.dew"

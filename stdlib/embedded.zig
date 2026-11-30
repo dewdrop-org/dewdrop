@@ -2,6 +2,7 @@
 pub const Module = struct { name: []const u8, source: []const u8, exports: []const u8 };
 
 pub const modules = [_]Module{
+    .{ .name = "std:net", .source = @embedFile("net.dew"), .exports = "tcp_resolve tcp_resolve_bytes tcp_connect tcp_listen tcp_accept tcp_port tcp_read tcp_write tcp_close" },
     .{ .name = "std:deque", .source = @embedFile("deque.dew"), .exports = "Deque deque_new deque_len deque_push_back deque_push_front deque_pop_front deque_pop_back deque_peek_front deque_peek_back" },
     .{ .name = "std:fs", .source = @embedFile("files.dew"), .exports = "read_file write_file file_line" },
     .{ .name = "std:bytes", .source = @embedFile("bytes.dew") ++ @embedFile("buffers.dew"), .exports = "ByteBuffer StringBuilder buffer_new buffer_len buffer_reserve buffer_push buffer_append builder_new builder_append builder_finish bytes_equal bytes_compare bytes_starts_with bytes_ends_with bytes_find_from bytes_find bytes_contains bytes_append_string bytes_append ascii_lower ascii_upper bytes_append_ascii_lower" },

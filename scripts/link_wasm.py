@@ -66,7 +66,7 @@ def read_name(data, pos):
     return data[start:end].decode(), end
 
 
-def check_command(data, binding, compiler_host=False):
+def check_command(data, binding, compiler_host=False, sockets=False):
     allowed = {
         "wasi": ("wasi_snapshot_preview1", {"fd_write", "proc_exit", "path_open", "fd_read", "fd_close"}),
         "facet": ("facet", {"stdio_stdout", "stdio_stderr", "fd_write_mem32", "proc_exit"}),
@@ -80,7 +80,8 @@ def check_command(data, binding, compiler_host=False):
             for _ in range(count):
                 module, pos = read_name(payload, pos)
                 name, pos = read_name(payload, pos)
-                if module != namespace or name not in names or pos >= len(payload) or payload[pos] != 0:
+                wasi_socket = sockets and module.startswith(("wasi:sockets/", "wasi:io/"))
+                if (not wasi_socket and (module != namespace or name not in names)) or pos >= len(payload) or payload[pos] != 0:
                     raise ValueError(f"unresolved command import {module}.{name}")
                 _, pos = uleb(payload, pos + 1)
         if section == 7 and ("memory", 2, 0) not in exports(payload):
@@ -124,7 +125,7 @@ def runtime_names(name, kind):
         return "$call"
     if name == "dd_mark_impl":
         return "mark"
-    if name.startswith("ds_"):
+    if name.startswith("ds_") or name == "cabi_realloc":
         return name
     if name.startswith("dh_") and name.removeprefix("dh_") in COMPILER_HOST:
         return name
@@ -197,6 +198,8 @@ def host_module(app, fixture, compiler_host=False):
 
 def link(args):
     binding = "facet" if args.facet else "wasi"
+    if args.wasi_sockets_adapter and (args.facet or args.compiler_host or args.fixture_host):
+        raise ValueError("the WASI sockets component is an application command")
     if args.compiler_host and args.facet:
         raise ValueError("the seekable compiler command uses WASI file input")
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
@@ -225,13 +228,23 @@ def link(args):
         selected = {"memory", "_start"}
         if args.fixture_host:
             selected.add("$call")
+        if args.wasi_sockets_adapter:
+            selected.add("cabi_realloc")
         combined.write_bytes(replace_exports(combined.read_bytes(), lambda name, _: name if name in selected else None))
         final = work / "linked.wasm"
         subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
                         combined, "-o", final), check=True)
         command_bytes = final.read_bytes()
-        check_command(command_bytes, binding, args.compiler_host)
-        args.output.write_bytes(command_bytes)
+        check_command(command_bytes, binding, args.compiler_host, bool(args.wasi_sockets_adapter))
+        if args.wasi_sockets_adapter:
+            embedded = work / "embedded.wasm"
+            subprocess.run((args.wasm_tools, "component", "embed", BINDINGS / "sockets-wit",
+                            final, "-o", embedded), check=True)
+            subprocess.run((args.wasm_tools, "component", "new", embedded, "--adapt",
+                            f"wasi_snapshot_preview1={args.wasi_sockets_adapter}", "--realloc-via-memory-grow",
+                            "-o", args.output), check=True)
+        else:
+            args.output.write_bytes(command_bytes)
 
 
 def main():
@@ -245,6 +258,9 @@ def main():
     parser.add_argument("--wat2wasm", default="wat2wasm")
     parser.add_argument("--wasm-merge", default="wasm-merge")
     parser.add_argument("--wasm-opt", default="wasm-opt")
+    parser.add_argument("--wasm-tools", default="wasm-tools")
+    parser.add_argument("--wasi-sockets-adapter", type=Path, metavar="PREVIEW1_COMMAND_ADAPTER",
+                        help="link as a WASI 0.2 command component with sockets")
     try:
         link(parser.parse_args())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
