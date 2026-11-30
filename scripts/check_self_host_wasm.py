@@ -1,6 +1,7 @@
 """Run the self-built Dew compiler as a WASI command and verify its output."""
 
 import argparse
+from collections import Counter
 import hashlib
 from pathlib import Path
 import re
@@ -158,6 +159,59 @@ def check_package(compiler, fixtures, runner, directory):
     check_package_rejections(source, compile_file)
 
 
+def check_projection_dce(compiler, runner, directory):
+    baseline = """struct Page { number: U32 }
+enum Item { Pair(Page, U64); Single(Bool, Page, U64); Empty; }
+fn selected(item: Item) -> U32 {
+    match item { Pair(_, _), Single(_, _, _) => 6; Empty => 0 }
+}
+pub fn probe(flag: Bool) -> U32 {
+    let item = if flag { Item::Pair(Page::{ number: 1 }, 2u64) } else { Item::Empty };
+    selected(item)
+}
+"""
+    bound = baseline.replace("Pair(_, _), Single(_, _, _) => 6", """
+        Pair(page, bits), Single(_, page, bits) => {
+            let dead_page = page.number;
+            let dead_bits = bits + 1u64;
+            6
+        }""")
+
+    class MemoryProbe(Host):
+        def __init__(self, artifact):
+            self.operations = Counter()
+            super().__init__(artifact)
+
+        def rt_object(self, *args):
+            self.operations["object"] += 1
+            return super().rt_object(*args)
+
+        def rt_get(self, *args):
+            self.operations["get"] += 1
+            return super().rt_get(*args)
+
+        def rt_region(self, *args):
+            self.operations["region"] += 1
+            return super().rt_region(*args)
+
+    effects = []
+    for name, text in (("wildcard", baseline), ("unused", bound)):
+        source = directory / f"projection-{name}.dew"
+        reference = directory / f"projection-{name}.wasm"
+        artifact = directory / "projection.actual"
+        diagnostic = directory / "projection.stderr"
+        source.write_text(text, encoding="utf-8")
+        native_output(compiler, source, reference)
+        expect_output(runner(source, artifact, diagnostic), artifact, diagnostic, reference)
+        host = MemoryProbe(artifact)
+        probe = host.instance.exports(host.store)["probe"]
+        if probe(host.store, 1) != 6 or probe(host.store, 0) != 0 or host.top != 0 or host.recursion != 0:
+            raise RuntimeError("incorrect result or leaked frame after projection DCE")
+        effects.append(host.operations)
+    if effects[0] != effects[1]:
+        raise RuntimeError(f"unused pattern bindings retained memory operations: {effects}")
+
+
 def check(compiler, fixtures, output, zig):
     output.mkdir(parents=True, exist_ok=True)
     source = fixtures / f"{SELF_SOURCE}.dew"
@@ -219,6 +273,7 @@ def check(compiler, fixtures, output, zig):
         if status != 1 or data or b"could not open import" not in message:
             raise RuntimeError(f"WASI preopen escape produced status {status} and {message!r}")
         check_package(compiler, fixtures, run, directory)
+        check_projection_dce(compiler, run, directory)
     print("File imports reproduced the flattened compiler on Wasm, x86-64 and AArch64.")
 
 

@@ -152,8 +152,13 @@ arm guard runs once after the first matching alternative, and an unguarded
 pattern must cover any case a guard can reject. Standalone `value is Pattern`
 produces a Boolean. In `if value is Pattern(binding) && test(binding)`, the
 binding is available to the guard and the then block. Named patterns can
-omit fields with `...`. Recursive aggregate layouts still need lowering
-in the Dew-written compiler.
+omit fields with `...`. Variant predicates carry facts about the tested SSA
+value through conditionals and short-circuit Boolean operators. A failed
+payload test alone does not disprove the variant. The compiler uses these
+facts to fold redundant tag tests. DCE drops unused pattern field reads and
+copies introduced for alternative bindings before emitting
+runtime calls. Recursive aggregate layouts still need lowering in the
+Dew-written compiler.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
