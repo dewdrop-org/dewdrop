@@ -29,9 +29,15 @@ class Root:
 @dataclass
 class Slot:
     words: array = field(default_factory=lambda: array("I"))
-    serial: int = 1
+    serial: int = 0
     has_references: bool = False
     growable: bool = False
+
+    def identity(self, handle):
+        if self.serial == 0:
+            self.serial = 1
+        self.has_references = True
+        return ((self.serial << 6) | handle) << 32
 
     def invalidate_references(self):
         if not self.has_references:
@@ -358,8 +364,7 @@ class Host:
         slot = self.slot(handle)
         if not slot.growable:
             trap("invalid array reference")
-        slot.has_references = True
-        return (((slot.serial << 6) | handle) << 32) | U32_MAX
+        return slot.identity(handle) | U32_MAX
 
     def rt_open_array(self, _caller, reference):
         if reference & U32_MAX != U32_MAX:
@@ -395,8 +400,7 @@ class Host:
         if not slot.growable or width not in (1, 2):
             trap("invalid array reference")
         self.word_offset(slot, index, width)
-        slot.has_references = True
-        return (((slot.serial << 6) | handle) << 32) | index
+        return slot.identity(handle) | index
 
     def reference_slot(self, reference):
         identity = reference >> 32

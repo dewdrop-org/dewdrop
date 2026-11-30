@@ -25,8 +25,10 @@ calls, and assigns function indices from reachability. The scalar backend
 allocates SSA homes and retains calls even when their return values fold. It
 keeps the current function's tape and replays dynamic bodies during Wasm
 emission. The current coverage includes `U32` parameters and results, immutable
-local bindings, unsigned arithmetic and shifts, and zero-argument private calls
-with constant results. Division and remainder require a known nonzero divisor.
+local bindings, unsigned arithmetic and shifts, public function calls, ordinary
+foreign calls, and zero-argument private calls. The backend brackets foreign
+calls with the runtime's entry and exit gates. Division and remainder require
+a known nonzero divisor.
 The checker verifies selected modules byte for byte.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment

@@ -14,7 +14,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters")
+CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls")
 
 
 def prepare(oracle, directory):
@@ -55,6 +55,19 @@ def prepare(oracle, directory):
         "pub fn divide(a:U32)->U32 { a / 8 }\n"
         "pub fn remainder(a:U32)->U32 { a % 32 }\n"
         "pub fn with_lets(a:U32)->U32 { let b = a+2; let c = b*b; c+b }\n"
+    )
+    (directory / "foreign-calls.dew").write_text(
+        "extern fn load_byte(index:U32)->U32;\n"
+        "extern fn combine(a:U32,b:U32,c:U32)->U32;\n"
+        "extern fn unused(a:U32)->U32;\n"
+        "fn load_private()->U32 { load_byte(3) }\n"
+        "pub fn effect(a:U32)->U32 { combine(load_private(), a+2, load_byte(a)) + load_private() }\n"
+        "fn known()->U32 { let ignored = load_byte(19); 41 }\n"
+        "pub fn use_known()->U32 { known()+1 }\n"
+        + "".join(
+            f"extern fn host_{i}(x:U32)->U32; pub fn use_{i}(x:U32)->U32 {{ host_{i}(x) }}\n"
+            for i in range(140)
+        )
     )
     (directory / "rejected.dew").write_text(
         "pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n"

@@ -10,12 +10,12 @@ const arrays = 64;
 const arena_handle = 1 << 31;
 const Slot = struct {
     length: u32 = 0,
-    serial: u32 = 1,
+    serial: u32 = 0,
     has_references: bool = false,
     growable: bool = false,
     extended: ?[*]align(@alignOf(u32)) u8 = null,
     extent: usize = 0,
-    inline_words: [items]u32 = undefined,
+    inline_words: [items]u32 = @splat(0),
 
     fn data(slot: *Slot) [*]u32 {
         if (slot.extended) |buffer| return @ptrCast(buffer);
@@ -79,16 +79,16 @@ const CodePage = struct {
 };
 const Context = struct {
     code: CodePage = .{},
-    code_serial: u32 = 1,
+    code_serial: u32 = 0,
     roots: [8]Root = @splat(.{}),
-    armed: [32]bool = undefined,
+    armed: [32]bool = @splat(false),
     depth: u32 = 0,
     top: u32 = 0,
     arena_top: u32 = 0,
     recursion: u32 = 0,
     scratch: [arrays]Slot = @splat(.{}),
     arena: [256]Slot = @splat(.{}),
-    output: [page]u8 = undefined,
+    output: [page]u8 = @splat(0),
     written: usize = 0,
 };
 
@@ -426,6 +426,7 @@ export fn dd_push64(handle: u32, value: u64) callconv(dew_abi) u32 {
 }
 
 fn arrayIdentity(slot: *Slot, handle: u32) u64 {
+    if (slot.serial == 0) slot.serial = 1;
     slot.has_references = true;
     return @as(u64, (slot.serial << 6) | handle) << 32;
 }
