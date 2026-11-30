@@ -145,6 +145,7 @@ def native_link(args, work):
     artifact = args.object.resolve()
     output = args.output.resolve()
     compiler_objects = []
+    omit_frame_pointer = args.compiler_host and args.platform == "linux-x86_64"
     if args.compiler_host:
         if args.platform in ("linux-riscv64", "windows-aarch64"):
             raise ValueError("the compiler driver does not support this platform")
@@ -152,15 +153,16 @@ def native_link(args, work):
         for source in (sources[0], sources[1] + (".S" if host == "linux" else ".zig")):
             obj = work / (Path(source).stem + ".o")
             if source.endswith(".zig"):
+                frame_flags = ("-fomit-frame-pointer",) if omit_frame_pointer else ()
                 run(zig, "build-obj", source, "-O", "ReleaseFast", "-target", triple, "-fno-stack-check",
-                    "-fno-stack-protector", f"-femit-bin={obj}")
+                    "-fno-stack-protector", *frame_flags, f"-femit-bin={obj}")
             else:
                 run(*cc, "-c", source, "-o", obj)
             compiler_objects.append(obj)
     if host == "linux":
         object_sections(artifact.read_bytes(), machine)
         objects = []
-        for obj, command in runtime_commands(zig, cc, arch, work):
+        for obj, command in runtime_commands(zig, cc, arch, work, omit_frame_pointer=omit_frame_pointer):
             run(*command)
             objects.append(obj)
         extra = CALLBACK_HOST if args.fixture_host else ()
