@@ -689,6 +689,28 @@ export fn dh_artifact_finish() callconv(abi) u32 {
 }
 
 export fn dh_compile_error(position: u32) callconv(abi) u32 {
+    return compileError(position, "unsupported or invalid source");
+}
+
+export fn dh_compile_dependency_error(position: u32, dependency: u32) callconv(abi) u32 {
+    return compileError(position, switch (dependency) {
+        1 => "raw binding requires freestanding compilation",
+        2 => "freestanding foreign call requires an explicit platform binding",
+        3 => "raw operation is unsupported on this target",
+        4 => "invalid raw operand or result type",
+        5 => "freestanding routine requires checked recursion accounting",
+        6 => "freestanding declarations must use machine scalars",
+        7 => "implicit checked-runtime dependency for scratch or aggregate storage",
+        8 => "implicit checked-runtime dependency for byte storage",
+        9 => "implicit checked-runtime dependency: numeric_trap",
+        10 => "platform symbol resolves back into this freestanding unit",
+        64 + 5, 64 + 8, 64 + 9, 64 + 10 => "implicit checked-runtime dependency for checked array access",
+        64 + 35, 64 + 36 => "implicit checked-runtime dependency for task execution",
+        else => "implicit checked-runtime dependency for reference or runtime services",
+    });
+}
+
+fn compileError(position: u32, message: []const u8) u32 {
     var digits: [10]u8 = undefined;
     var begin = digits.len;
     const file = fileAt(position);
@@ -699,7 +721,9 @@ export fn dh_compile_error(position: u32) callconv(abi) u32 {
         value /= 10;
         if (value == 0) break;
     }
-    diagnostic("dewdrop: unsupported or invalid source at byte ");
+    diagnostic("dewdrop: ");
+    diagnostic(message);
+    diagnostic(" at byte ");
     diagnostic(digits[begin..]);
     const name = file.name;
     if (name.len != 0) {

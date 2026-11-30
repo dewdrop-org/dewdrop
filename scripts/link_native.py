@@ -93,7 +93,7 @@ def assembly_bytes(data):
         yield ".byte " + ",".join(map(str, data[offset:offset + 32]))
 
 
-def translated_assembly(data, machine, platform, fixture, compiler_host=False):
+def translated_assembly(data, machine, platform, fixture=False, compiler_host=False, *, runtime_unit=False):
     parts = object_sections(data, machine)
     text_index, text = parts[".text"]
     _, names = parts[".strtab"]
@@ -126,13 +126,25 @@ def translated_assembly(data, machine, platform, fixture, compiler_host=False):
             name = assembly_symbol(prefix + read_string(names, record[0]))
         kind = info & 0xffffffff
         if machine == 62:
-            if kind != 4 or addend != -4 or not offset or text[offset - 1:offset + 4] != b"\xe8\0\0\0\0":
+            if kind == 4 and addend == -4 and offset and text[offset - 1:offset + 4] == b"\xe8\0\0\0\0":
+                patches[offset - 1] = (f"callq {name}", 5)
+            elif (kind == 2 and addend == -4 and offset >= 3 and
+                  text[offset - 3:offset + 4] == b"\x48\x8d\x05\0\0\0\0"):
+                patches[offset - 3] = (f"leaq {name}(%rip), %rax", 7)
+            else:
                 raise ValueError("unsupported x86-64 relocation")
-            patches[offset - 1] = (f"callq {name}", 5)
         else:
-            if kind != 283 or addend != 0 or text[offset:offset + 4] != b"\0\0\0\x94":
+            instruction = text[offset:offset + 4]
+            if addend == 0 and kind == 283 and instruction == b"\0\0\0\x94":
+                patches[offset] = (f"bl {name}", 4)
+            elif addend == 0 and kind == 275 and instruction == b"\0\0\0\x90":
+                expression = f"{name}@PAGE" if platform == "macos" else name
+                patches[offset] = (f"adrp x0, {expression}", 4)
+            elif addend == 0 and kind == 277 and instruction == b"\0\0\0\x91":
+                expression = f"{name}@PAGEOFF" if platform == "macos" else f":lo12:{name}"
+                patches[offset] = (f"add x0, x0, {expression}", 4)
+            else:
                 raise ValueError("unsupported AArch64 relocation")
-            patches[offset] = (f"bl {name}", 4)
 
     yield ".text"
     yield ".p2align 4"
@@ -149,6 +161,8 @@ def translated_assembly(data, machine, platform, fixture, compiler_host=False):
         else:
             pos = point
     yield from assembly_bytes(text[pos:])
+    if runtime_unit:
+        return
     yield '.section __DATA_CONST,__const' if platform == "macos" else '.section .rdata,"dr"'
     yield ".p2align 3"
     for slot, entry in ENTRIES.items():

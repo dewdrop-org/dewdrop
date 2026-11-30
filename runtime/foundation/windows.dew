@@ -1,0 +1,152 @@
+extern "dew.platform" {
+    fn win_allocate(base: Address, count: U64, flags: U32, protections: U32) -> Address = "ddf_win_allocate";
+    fn win_protect(base: Address, count: U64, protections: U32, previous: Address) -> U32 = "ddf_win_protect";
+    fn win_release(base: Address, count: U64, flags: U32) -> U32 = "ddf_win_release";
+    fn win_flush(process: U64, base: Address, count: U64) -> U32 = "ddf_win_flush";
+    fn win_current_process() -> U64 = "ddf_win_process";
+    fn win_current_thread() -> U32 = "ddf_win_thread";
+    fn win_standard_handle(which: U32) -> U64 = "ddf_win_standard";
+    fn win_write(handle: U64, base: Address, count: U32, written: Address, overlapped: Address) -> U32 = "ddf_win_write";
+    fn process_exit(status: U32) -> Unit = "ddf_win_exit";
+
+    fn win_create_thread(attributes: Address, count: U64, entry: U64, context: Address, flags: U32, tid: Address) -> U64 =
+        "ddf_win_create_thread";
+    fn thread_body_address() -> U64 = "ddf_worker_address";
+    fn win_wait(handle: U64, milliseconds: U32) -> U32 = "ddf_win_wait";
+    fn win_close(handle: U64) -> U32 = "ddf_win_close";
+    fn win_command_line() -> Address = "ddf_win_command_line";
+    fn win_environment(key: Address, out: Address, capacity: U32) -> U32 = "ddf_win_environment";
+    fn win_lock(lock: Address) -> Unit = "ddf_win_lock";
+    fn win_unlock(lock: Address) -> Unit = "ddf_win_unlock";
+    fn win_wait_condition(condition: Address, lock: Address, ms: U32, flags: U32) -> U32 = "ddf_win_wait_condition";
+    fn win_notify_condition(condition: Address) -> Unit = "ddf_win_notify_condition";
+
+
+    fn win_open(path: Address) -> U64 = "ddf_win_open";
+    fn win_file_size(handle: U64, out: Address) -> U32 = "ddf_win_file_size";
+    fn win_seek(handle: U64, position: U64, resulting_position: Address, origin: U32) -> U32 = "ddf_win_seek";
+    fn win_read(handle: U64, base: Address, count: U32, received: Address, overlapped: Address) -> U32 = "ddf_win_read";
+    fn win_wide(codepage: U32, flags: U32, path: Address, path_bytes: U32, wide: Address, wide_units: U32) -> U32 =
+        "ddf_win_wide";
+}
+
+fn reserve_pages(count: U64, code: Bool) -> Address {
+    win_allocate(0, count, 8192, 1) // MEM_RESERVE, PAGE_NOACCESS
+}
+
+fn commit_pages(base: Address, count: U64, code: Bool) -> Bool {
+    win_allocate(base, count, 4096, 4) == base // MEM_COMMIT, PAGE_READWRITE
+}
+
+fn publish_pages(base: Address, count: U64) -> Bool {
+    // The command owner lends a writable result cell from the raw context.
+    let previous = static_context() + 32;
+    win_protect(base, count, 32, previous) != 0 &&
+        win_flush(win_current_process(), base, count) != 0
+}
+
+fn release_pages(base: Address, count: U64) -> Bool {
+    win_release(base, 0, 32768) != 0 // MEM_RELEASE requires a zero size
+}
+
+fn write_all(fd: U32, base: Address, count: U64, scratch: Address) -> Bool {
+    let handle = win_standard_handle(if fd == 1 { 4294967285u32 } else { 4294967284u32 });
+    if handle == 0 || handle == 18446744073709551615u64 { return false; }
+    var sent = 0u64;
+    while sent < count {
+        let remaining = count - sent;
+        let chunk = if remaining > 4294967295u64 { 4294967295u32 } else { u32_low(remaining) };
+        if win_write(handle, base + sent, chunk, scratch, 0) == 0 { return false; }
+        let n = raw_load32(scratch);
+        if n == 0 || n > chunk { return false; }
+        sent = sent + u32_pair(n, 0);
+    }
+    true
+}
+
+fn source_prefix(path: Address, out: Address, scratch: Address) -> U64 {
+    let handle = win_open(path);
+    if handle == 0 || handle == 18446744073709551615u64 { return 18446744073709551615u64; }
+    var at = 0u32;
+    if win_file_size(handle, scratch) != 0 && win_seek(handle, 0, 0, 0) != 0 {
+        while at < 8 {
+            if win_read(handle, out + u32_pair(at, 0), 8 - at, scratch, 0) == 0 {
+                at = 4294967295u32;
+                break;
+            }
+            let n = raw_load32(scratch);
+            if n == 0 { break; }
+            if n > 8 - at { at = 4294967295u32; break; }
+            at = at + n;
+        }
+    } else { at = 4294967295u32; }
+    let closed = win_close(handle) != 0;
+    if closed && at <= 8 { u32_pair(at, 0) } else { 18446744073709551615u64 }
+}
+
+// Convert compiler UTF-8 paths before opening them. The caller supplies
+// units+1 UTF-16 cells and retains their storage through the open call.
+export fn ddf_wide_path(path: Address, path_bytes: U32, out: Address, units: U32) -> U32 {
+    if path_bytes == 0 || path_bytes > 2147483647u32 || units < 2 || units > 2147483647u32 { return 0; }
+    let n = win_wide(65001, 8, path, path_bytes, out, units - 1); // CP_UTF8, MB_ERR_INVALID_CHARS
+    if n != 0 { raw_store16(out + u32_pair(n, 0) * 2, 0); }
+    n
+}
+
+export fn ddf_worker(context: Address) -> U32 {
+    store_release(context + 8, if win_current_thread() != 0 { 42u32 } else { 1u32 });
+    win_lock(context + 64);
+    win_notify_condition(context + 128);
+    win_unlock(context + 64);
+    0
+}
+
+fn run_worker(context: Address) -> Bool {
+    let lock = context + 64;
+    let condition = context + 128;
+    // SRWLOCK and CONDITION_VARIABLE have documented all-zero initializers.
+    raw_store64(lock, 0);
+    raw_store64(condition, 0);
+    store_relaxed(context + 8, 0);
+    let handle = win_create_thread(0, 1048576, thread_body_address(), context, 65536, 0);
+    if handle == 0 { return false; }
+    win_lock(lock);
+    while load_acquire(context + 8) == 0 {
+        if win_wait_condition(condition, lock, 4294967295u32, 0) == 0 { process_exit(70); return false; }
+    }
+    win_unlock(lock);
+    if win_wait(handle, 4294967295u32) != 0 { process_exit(70); return false; }
+    win_close(handle) != 0 && load_acquire(context + 8) == 42
+}
+
+fn environment_fixture(key: Address, scratch: Address) -> Bool {
+    win_environment(key, scratch, 16) == 1 && raw_load8(scratch) == 49 && raw_load8(scratch + 1) == 0
+}
+
+export fn mainCRTStartup() -> U32 {
+    let line = win_command_line();
+    var units = 0u32;
+    while units < 32767 && raw_load16(line + u32_pair(units, 0) * 2) != 0 {
+        units = units + 1;
+    }
+    if units == 0 || units == 32767 { process_exit(2); return 2; }
+    let table_bytes = u32_pair(units + 2, 0) * 8;
+    let scratch_bytes = u32_pair(units + 1, 0) * 2;
+    let total = table_bytes + scratch_bytes + u32_pair(units * 4 + 2, 0);
+    let storage = win_allocate(0, total, 12288, 4);
+    if storage == 0 { process_exit(2); return 2; }
+    let scratch = storage + table_bytes;
+    let argc = ddf_windows_argv(line, storage, scratch + scratch_bytes, scratch);
+    var status = 2u32;
+    if argc == 2 {
+        let path = raw_load64(storage + 8);
+        var path_bytes = 0u32;
+        while raw_load8(path + u32_pair(path_bytes, 0)) != 0 { path_bytes = path_bytes + 1; }
+        if ddf_wide_path(path, path_bytes, scratch, units + 1) != 0 {
+            status = desktop_witness(scratch);
+        }
+    }
+    release_pages(storage, total);
+    process_exit(status);
+    status
+}

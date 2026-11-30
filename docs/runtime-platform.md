@@ -1,5 +1,7 @@
 # Dewdrop runtime platform contract
 
+The [freestanding Dew foundation](runtime-foundation.md) documents the new standalone build and the remaining migration.
+
 Dewdrop's checked runtime owns root layout and extents, scratch and aggregate lifetimes,
 callback permits, code leases, trap messages, and staged output. Platform bindings
 provide these services to that runtime.

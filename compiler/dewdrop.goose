@@ -20,6 +20,7 @@ import scratch_fields;
 import control;
 import loop_rewrites;
 import verify;
+import freestanding;
 import effect_proofs;
 import range_proofs;
 import folding;

@@ -135,6 +135,8 @@ scalar values; length and indexing are byte operations.
 
 ## 2. Module grammar and declarations
 
+Trusted runtime units can start with `freestanding;`. The [foundation contract](runtime-foundation.md#compilation-and-effect-contract) specifies its scalar ABI, permitted raw bindings, and rejection of implicit runtime dependencies.
+
 The following grammar is descriptive EBNF. `line-end` means a physical line
 break, semicolon, closing brace, or end of input where the parser accepts an
 item boundary.

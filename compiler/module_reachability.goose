@@ -19,7 +19,7 @@ fn start_reachability() {
 
 fn lowering_callee(node: InstructionNode) -> i64 {
     return match node.op {
-        Call => node.a,
+        Call => if functions[node.a].raw_op == 0 || functions[node.a].raw_op == RawSymbolAddress { node.a } else { -1 },
         ObjectAlloc => rt_object,
         SlotLoad => rt_get,
         SlotStore => rt_set,

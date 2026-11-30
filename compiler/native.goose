@@ -1,6 +1,6 @@
 import x86_encoder;
 
-struct Relocation { offset: i64, routine: i64 }
+struct Relocation { offset: i64, routine: i64, kind: i64 = 0, anchor: i64 = 0 }
 struct Fixup { displacement: i64, target: i64, register: i64 = 0 }
 struct MachineValue {
     last_use: i64 = -1, crosses_edge: bool = false, location: i64 = -1,
@@ -559,7 +559,12 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
             else if floating { x64_fp_argument(reg, value); }
             else { read_native(reg, value); }
         }
-        machine(Invoke, node.a, 0);
+        if callee.raw_op == RawSymbolAddress {
+            native_text.append([0x48, 0x8d, 0x05]); // lea rax, [rip+disp32]
+            native_relocations.push(Relocation { offset: native_text.len, routine: node.a, kind: 2 });
+            little(native_text, 0, 4);
+        } else if callee.raw_op != 0 { emit_x64_raw(callee.raw_op); }
+        else { machine(Invoke, node.a, 0); }
         if vector_type(callee.result) {
             if result >= 0 && live_values[result] { write_vector(result, 0); }
             return;
@@ -754,7 +759,7 @@ fn elf_symbol(id: i64, global_symbol: bool) {
     }
     native_symbols[id].index = native_symtab.len / 24;
     little(native_symtab, symbol.name, 4);
-    byte(native_symtab, if global_symbol { 0x12 } else { 0x02 });
+    byte(native_symtab, if routine.raw_op == RawSymbolAddress { 0x10 } else if global_symbol { 0x12 } else { 0x02 });
     byte(native_symtab, if variant { 0x80 } else { 0 }); // STO_RISCV_VARIANT_CC
     little(native_symtab, if routine.kind >= Private { 1 } else { 0 }, 2);
     little(native_symtab, symbol.start, 8);
@@ -771,9 +776,13 @@ fn elf_mapping_symbol(name: const u8[:], offset: i64) {
 
 fn riscv_attributes() {
     let arch = if rv_uses_vectors && native_fp16 {
-        "rv64i2p1_m2p0_f2p2_d2p2_v1p0_zfhmin1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvfh1p0_zvfhmin1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0"
+        if rv_raw_atomic_extension { "rv64i2p1_m2p0_a2p1_f2p2_d2p2_v1p0_zfhmin1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvfh1p0_zvfhmin1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0" }
+        else { "rv64i2p1_m2p0_f2p2_d2p2_v1p0_zfhmin1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvfh1p0_zvfhmin1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0" }
     } else if rv_uses_vectors {
-        "rv64i2p1_m2p0_f2p2_d2p2_v1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0"
+        if rv_raw_atomic_extension { "rv64i2p1_m2p0_a2p1_f2p2_d2p2_v1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0" }
+        else { "rv64i2p1_m2p0_f2p2_d2p2_v1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0" }
+    } else if rv_raw_atomic_extension {
+        "rv64i2p1_m2p0_a2p1_f2p2_d2p2_zicsr2p0_zmmul1p0"
     } else { "rv64i2p1_m2p0_f2p2_d2p2_zicsr2p0_zmmul1p0" };
     let file_size = 5 + 2 + 1 + arch.len + 1;
     byte(artifact, 65); // attributes format A
@@ -813,7 +822,9 @@ fn native_object() {
         } else if routine.kind < Private && routine.import_module.len != 0 {
             string_entry(native_strings, routine.import_field);
         } else {
-            native_strings.append(if routine.kind >= Private { "dw_" } else { "dh_" });
+            if !freestanding || !exposed(routine) {
+                native_strings.append(if routine.kind >= Private { "dw_" } else { "dh_" });
+            }
             if routine.specialization < 0 && routine.owner < 0 {
                 string_entry(native_strings, spelling(routine.name));
             } else {
@@ -854,6 +865,17 @@ fn native_object() {
     for routine, id in functions {
         if retained_routines[id] && routine.kind >= Private && !exposed(routine) { elf_symbol(id, false); }
     }
+    if native_arch == NativeRV64 {
+        for relocation, index in native_relocations {
+            if relocation.kind != 24 { continue; } // R_RISCV_PCREL_LO12_I
+            native_relocations[index].anchor = native_symtab.len / 24;
+            little(native_symtab, 0, 4); // unnamed STB_LOCAL, STT_NOTYPE
+            little(native_symtab, 0, 2);
+            little(native_symtab, 1, 2); // .text
+            little(native_symtab, relocation.offset - 4, 8);
+            little(native_symtab, 0, 8);
+        }
+    }
     let first_global = native_symtab.len / 24;
     for routine, id in functions {
         if !retained_routines[id] { continue; }
@@ -863,8 +885,10 @@ fn native_object() {
     }
     for relocation in native_relocations {
         little(native_rela, relocation.offset, 8);
-        let kind = if native_arch == NativeAArch64 { 283 } else if native_arch == NativeRV64 { 19 } else { 4 };
-        little(native_rela, (native_symbols[relocation.routine].index << 32) | kind, 8);
+        let kind = if relocation.kind != 0 { relocation.kind }
+                   else if native_arch == NativeAArch64 { 283 } else if native_arch == NativeRV64 { 19 } else { 4 };
+        let symbol = if relocation.anchor != 0 { relocation.anchor } else { native_symbols[relocation.routine].index };
+        little(native_rela, (symbol << 32) | kind, 8);
         little(native_rela, if native_arch == NativeX64 { -4 } else { 0 }, 8);
     }
 
@@ -878,7 +902,7 @@ fn native_object() {
     let attributes_name = if native_arch == NativeRV64 { string_entry(native_sections, ".riscv.attributes") } else { 0 };
     var imports: u8[>..] = [];
     for routine, id in functions {
-        if retained_routines[id] && native_symbols[id].referenced && routine.kind < Private && routine.import_module.len != 0 {
+        if !freestanding && retained_routines[id] && native_symbols[id].referenced && routine.kind < Private && routine.import_module.len != 0 {
             string_entry(imports, routine.import_module);
             string_entry(imports, routine.import_field);
         }

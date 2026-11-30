@@ -53,7 +53,32 @@ dd_compiler_read_at:
     mov x8, #67
     svc #0
     ret
+#elif defined(__riscv) && __riscv_xlen == 64
+dd_compiler_stdin:
+    li a0, 0
+    ret
+dd_compiler_open:
+    mv a1, a0
+    li a0, -100
+    li a2, 0x80800
+    li a7, 56
+    ecall
+    ret
+dd_compiler_close:
+    li a7, 57
+    ecall
+    ret
+dd_compiler_size:
+    li a1, 0
+    li a2, 2
+    li a7, 62
+    ecall
+    ret
+dd_compiler_read_at:
+    li a7, 67
+    ecall
+    ret
 #else
-#error Unsupported compiler host architecture
+#error Unsupported compiler I/O architecture
 #endif
 .section .note.GNU-stack,"",%progbits

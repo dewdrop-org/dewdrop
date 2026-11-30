@@ -303,7 +303,9 @@ recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block
     } else {
         for index in node.count { wasm_value(operand(node, index)); }
         if node.op == Call {
-            wasm_call(node.a);
+            let raw = functions[node.a].raw_op;
+            if raw != 0 { emit_wasm_raw(raw); }
+            else { wasm_call(node.a); }
             if result < 0 && !foreign_void(functions[node.a]) { w(0x1a); }
         } else if node.op == Return { w(0x0f); }
         else if node.op != Rebrand {
@@ -439,7 +441,7 @@ fn wasm_module() {
     var imports = 0;
     var definitions = 0;
     let arena = uses_recursive_arena();
-    let visible_memories = roots.len + (if arena { 2 } else { 1 });
+    let visible_memories = if freestanding { 2 } else { roots.len + (if arena { 2 } else { 1 }) };
     let memory_count = visible_memories + (if wasm_byte_memory { 1 } else { 0 });
     var exports = visible_memories;
     for routine, id in functions {
@@ -498,8 +500,15 @@ fn wasm_module() {
         invariant(wasm_encode::memory32(wasm_memories, 0, pages));
         invariant(wasm_encode::export_entry(wasm_exports, spelling(root.name), 2, id));
     }
-    invariant(wasm_encode::memory32(wasm_memories, 1, 1));
-    invariant(wasm_encode::export_entry(wasm_exports, "$scratch", 2, roots.len));
+    if freestanding {
+        invariant(wasm_encode::memory32(wasm_memories, 1));
+        invariant(wasm_encode::memory32(wasm_memories, 1));
+        invariant(wasm_encode::export_entry(wasm_exports, "memory", 2, 0));
+        invariant(wasm_encode::export_entry(wasm_exports, "$application", 2, 1));
+    } else {
+        invariant(wasm_encode::memory32(wasm_memories, 1, 1));
+        invariant(wasm_encode::export_entry(wasm_exports, "$scratch", 2, roots.len));
+    }
     if wasm_byte_memory {
         let pages = (literal_data.len + 4 + 65535) / 65536;
         invariant(wasm_encode::memory32(wasm_memories, pages, pages));

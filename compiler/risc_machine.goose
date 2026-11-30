@@ -406,6 +406,21 @@ fn risc_float(dst: i64, op: i64, a: i64, b: i64, wide: bool) {
     }
 }
 
+fn risc_symbol_address(id: i64) {
+    if arm_machine() {
+        native_relocations.push(Relocation { offset: native_text.len, routine: id, kind: 275 });
+        risc_word(0x90000000); // adrp x0, symbol@PAGE
+        native_relocations.push(Relocation { offset: native_text.len, routine: id, kind: 277 });
+        risc_word(0x91000000); // add x0, x0, symbol@PAGEOFF
+    } else {
+        // LO12 names the local instruction carrying PCREL_HI20.
+        native_relocations.push(Relocation { offset: native_text.len, routine: id, kind: 23 });
+        invariant(riscv::upper(native_text, 10, 0, true));
+        native_relocations.push(Relocation { offset: native_text.len, routine: id, kind: 24 });
+        invariant(riscv::alu_imm(native_text, riscv::ImmediateOp.Add, 10, 10, 0));
+    }
+}
+
 fn risc_call(id: i64) {
     invariant(retained_routines[id]);
     native_relocations.push(Relocation { offset: native_text.len, routine: id });

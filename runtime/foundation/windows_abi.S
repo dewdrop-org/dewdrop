@@ -1,0 +1,194 @@
+/* Dew's native integer ABI is SysV on x64. Win32 consumes four register
+ * arguments and caller-provided shadow space, with later arguments on stack.
+ * On Windows ARM64 the signatures below use the same register ABI as Dew. */
+.text
+#if defined(__x86_64__)
+.macro win name, target
+#ifdef __ELF__
+    .pushsection .text.ddf_win_\name,"ax",@progbits
+#else
+    .seh_proc ddf_win_\name
+#endif
+    .globl ddf_win_\name
+ddf_win_\name:
+    sub $56, %rsp
+#ifndef __ELF__
+    .seh_stackalloc 56
+    .seh_endprologue
+#endif
+    mov %r8, 32(%rsp)
+    mov %r9, 40(%rsp)
+    mov %rcx, %r9
+    mov %rdx, %r8
+    mov %rsi, %rdx
+    mov %rdi, %rcx
+    call \target
+    add $56, %rsp
+    ret
+#ifdef __ELF__
+    .popsection
+#else
+    .seh_endproc
+#endif
+.endm
+
+#ifndef __ELF__
+.seh_proc ddf_win_open
+#endif
+.globl ddf_win_open
+ddf_win_open:
+    sub $56, %rsp
+#ifndef __ELF__
+    .seh_stackalloc 56
+    .seh_endprologue
+#endif
+    mov %rdi, %rcx
+    mov $0x80000000, %edx
+    mov $1, %r8d
+    xor %r9d, %r9d
+    movq $3, 32(%rsp)
+    movq $0x80, 40(%rsp)
+    movq $0, 48(%rsp)
+    call CreateFileW
+    add $56, %rsp
+    ret
+#ifndef __ELF__
+.seh_endproc
+#endif
+
+.globl ddf_worker_address
+ddf_worker_address:
+    lea .Lworker(%rip), %rax
+    ret
+
+#ifndef __ELF__
+.seh_proc .Lworker
+#endif
+.Lworker:
+    /* The Windows caller owns these registers across the call. A Dew
+     * callee uses SysV preservation and can freely modify all of them. */
+    push %rdi
+#ifndef __ELF__
+    .seh_pushreg %rdi
+#endif
+    push %rsi
+#ifndef __ELF__
+    .seh_pushreg %rsi
+#endif
+    sub $168, %rsp
+#ifndef __ELF__
+    .seh_stackalloc 168
+#endif
+    movdqu %xmm6, 0(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm6, 0
+#endif
+    movdqu %xmm7, 16(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm7, 16
+#endif
+    movdqu %xmm8, 32(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm8, 32
+#endif
+    movdqu %xmm9, 48(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm9, 48
+#endif
+    movdqu %xmm10, 64(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm10, 64
+#endif
+    movdqu %xmm11, 80(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm11, 80
+#endif
+    movdqu %xmm12, 96(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm12, 96
+#endif
+    movdqu %xmm13, 112(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm13, 112
+#endif
+    movdqu %xmm14, 128(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm14, 128
+#endif
+    movdqu %xmm15, 144(%rsp)
+#ifndef __ELF__
+    .seh_savexmm %xmm15, 144
+#endif
+#ifndef __ELF__
+    .seh_endprologue
+#endif
+    mov %rcx, %rdi
+    call ddf_worker
+    movdqu 0(%rsp), %xmm6
+    movdqu 16(%rsp), %xmm7
+    movdqu 32(%rsp), %xmm8
+    movdqu 48(%rsp), %xmm9
+    movdqu 64(%rsp), %xmm10
+    movdqu 80(%rsp), %xmm11
+    movdqu 96(%rsp), %xmm12
+    movdqu 112(%rsp), %xmm13
+    movdqu 128(%rsp), %xmm14
+    movdqu 144(%rsp), %xmm15
+    add $168, %rsp
+    pop %rsi
+    pop %rdi
+    ret
+#ifndef __ELF__
+.seh_endproc
+#endif
+
+#elif defined(__aarch64__)
+.macro win name, target
+    .globl ddf_win_\name
+ddf_win_\name:
+    b \target
+.endm
+.globl ddf_win_open
+ddf_win_open:
+    mov w1, #0x80000000
+    mov w2, #1
+    mov x3, xzr
+    mov w4, #3
+    mov w5, #0x80
+    mov x6, xzr
+    b CreateFileW
+
+.globl ddf_worker_address
+ddf_worker_address:
+    adrp x0, ddf_worker
+    add x0, x0, :lo12:ddf_worker
+    ret
+#endif
+
+win allocate, VirtualAlloc
+win protect, VirtualProtect
+win release, VirtualFree
+win flush, FlushInstructionCache
+win process, GetCurrentProcess
+win thread, GetCurrentThreadId
+win standard, GetStdHandle
+win write, WriteFile
+win exit, ExitProcess
+win create_thread, CreateThread
+win wait, WaitForSingleObject
+win close, CloseHandle
+win command_line, GetCommandLineW
+win file_size, GetFileSizeEx
+win seek, SetFilePointerEx
+win read, ReadFile
+win wide, MultiByteToWideChar
+win environment, GetEnvironmentVariableA
+win lock, AcquireSRWLockExclusive
+win unlock, ReleaseSRWLockExclusive
+win wait_condition, SleepConditionVariableSRW
+win notify_condition, WakeAllConditionVariable
+
+
+#ifdef __ELF__
+.section .note.GNU-stack,"",%progbits
+#endif

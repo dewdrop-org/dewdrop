@@ -57,6 +57,10 @@ build:
 
 alias all := build
 
+# Build and execute a fresh freestanding runtime foundation with no Zig commands.
+check-foundation *args:
+    {{ quote(PYTHON) }} scripts/check_foundation.py --goose {{ quote(GOOSE) }} {{ args }}
+
 check:
     {{ quote(PYTHON) }} scripts/check.py --goose {{ quote(GOOSE) }} --cc {{ quote(CC) }} --zig {{ quote(ZIG) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }} --wasm2wat {{ quote(WASM2WAT) }} \
