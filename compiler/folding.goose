@@ -559,7 +559,9 @@ fn verify_rewrites(id: i64, trim: bool) {
                 if trim && expected.op == Call { verify_call_arguments(expected, node); }
                 else if trim && expected.op == Parameter {
                     invariant(node == rewrite_parameter(expected, functions[id].parameter_mask));
-                } else { invariant(node == threaded_node(expected)); }
+                } else if node != threaded_node(expected) {
+                    invariant(node.op == Constant && node == fold_alias_user(expected));
+                }
             }
             if dead_nodes[index] { invariant(can_discard(node)); continue; }
             for input in node.count { verify_emitted_value(operand(node, input), block_id, index); }
@@ -613,7 +615,10 @@ fn fold_function(id: i64, trim: bool, collect_arguments: bool = false) {
     }
     rebuild_lowered_cfg();
     plan_value_rewrites();
-    if !collect_arguments { plan_guard_proofs(); }
+    if !collect_arguments {
+        plan_alias_user_folds();
+        plan_guard_proofs();
+    }
     remove_unused_values(collect_arguments);
     if collect_arguments { return; }
     if thread_empty_blocks() {

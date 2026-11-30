@@ -178,3 +178,68 @@ fn plan_value_rewrites() {
         }
     }
 }
+
+fn alias_foldable(node: InstructionNode) -> bool {
+    let op = node.op;
+    return node.count == 2 &&
+           ((op >= Add && op <= GreaterEqual) || op == BitAnd || op == BitOr || op == BitXor ||
+            op == ShiftLeft || op == ShiftRight) &&
+           integer_type(values[operand(node, 0)].ty);
+}
+
+fn fold_alias_user(node: InstructionNode) -> InstructionNode {
+    if !alias_foldable(node) { return node; }
+    let left = canonical_value(operand(node, 0));
+    let right = canonical_value(operand(node, 1));
+    let op = node.op;
+    if left == right {
+        if op == BitXor || op == Subtract || op == NotEqual || op == Less || op == Greater {
+            return constant_node(0);
+        }
+        if op == Equal || op == LessEqual || op == GreaterEqual { return constant_node(1); }
+    }
+    let a = lowered_definition(left);
+    if a.op != Constant { return node; }
+    let b = lowered_definition(right);
+    if b.op != Constant { return node; }
+    let ty = values[operand(node, 0)].ty;
+    let bits, exact = fold_integer(op, ty, node.a == 1, constant_bits(a), constant_bits(b));
+    invariant(exact);
+    return constant_node(bits);
+}
+
+fn plan_alias_user_folds() {
+    // The original executable-edge analysis has finished. Reuse its
+    // worklist storage, with use lists keyed by the final alias roots.
+    flow_users.resize(0);
+    flow_users.resize(values.len, -1);
+    flow_uses.resize(0);
+    flow_queue.resize(0);
+    for node, index in optimized_tape {
+        if !alias_foldable(node) || block_numbers[flow_block[index]] < 0 { continue; }
+        let left = operand(node, 0);
+        let right = operand(node, 1);
+        let a = canonical_value(left);
+        let b = canonical_value(right);
+        add_flow_use(a, index);
+        if b != a { add_flow_use(b, index); }
+        if a != left || b != right { flow_queue.push(index as i32); }
+    }
+    var head = 0;
+    // Each producer becomes a constant at most once, so each use edge
+    // can enqueue its instruction at most once after the initial seeds.
+    while head < flow_queue.len {
+        let index = flow_queue[head];
+        head++;
+        let node = optimized_tape[index];
+        let folded = fold_alias_user(node);
+        if folded == node { continue; }
+        optimized_tape[index] = folded;
+        var use = flow_users[instruction_info[index].result];
+        while use >= 0 {
+            let user = flow_uses[use];
+            flow_queue.push(user.action);
+            use = user.next;
+        }
+    }
+}
