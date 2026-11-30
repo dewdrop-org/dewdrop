@@ -552,7 +552,9 @@ fn verify_rewrites(id: i64, trim: bool) {
         for index in item.first..item.end {
             let node = optimized_tape[index];
             let original = tape[index];
-            if node != original {
+            let proof = guard_proofs[index];
+            if proof >= 0 { verify_guard_proof(index, block_id, proof); }
+            else if node != original {
                 let expected = candidate_rewrite(index, block_id, erase_frame);
                 if trim && expected.op == Call { verify_call_arguments(expected, node); }
                 else if trim && expected.op == Parameter {
@@ -611,6 +613,7 @@ fn fold_function(id: i64, trim: bool, collect_arguments: bool = false) {
     }
     rebuild_lowered_cfg();
     plan_value_rewrites();
+    if !collect_arguments { plan_guard_proofs(); }
     remove_unused_values(collect_arguments);
     if collect_arguments { return; }
     if thread_empty_blocks() {

@@ -4,6 +4,9 @@ struct CheckSite { block_id: i64, index: i64, next: i64 }
 
 var check_sites: CheckSite[>..<] = [];
 var first_check = dictionary<Predicate, i64> {};
+// Each entry names an earlier row in the same checked tape. Lowered aliases
+// can establish equivalence without changing the IDs of the checked operands.
+var guard_proofs: i32[>..<] = [];
 
 fn hash(key: Predicate) -> u64 {
     return hash_combine(hash(key.kind), hash_combine(hash(key.left), hash_combine(hash(key.right), hash(key.offset))));
@@ -69,6 +72,43 @@ fn predicate(node: InstructionNode) -> Predicate {
     if node.op == CheckDivisionOverflow { return Predicate { CheckDivisionOverflow, operand(node, 0), operand(node, 1) }; }
     if node.op == RootCheck { return Predicate { RootCheck, operand(node, 0), node.a }; }
     return Predicate { Removed, 0, 0 };
+}
+
+fn canonical_guard(node: InstructionNode) -> Predicate {
+    let op = node.op;
+    if op != CheckNonZero && op != CheckDivisionOverflow && op != CheckNull && op != CheckBounds && op != CheckTrue {
+        return Predicate { Removed, 0, 0 };
+    }
+    return Predicate { op, canonical_value(operand(node, 0)),
+                       if node.count == 2 { canonical_value(operand(node, 1)) } else { 0 } };
+}
+
+fn plan_guard_proofs() {
+    guard_proofs.resize(0);
+    guard_proofs.resize(tape.len, -1);
+    var available = dictionary<Predicate, i64> {};
+    for node, index in optimized_tape {
+        let key = canonical_guard(node);
+        if key.kind == Removed || block_numbers[flow_block[index]] < 0 { continue; }
+        let earlier = available.get(key);
+        if earlier && dominates(flow_block[earlier], flow_block[index]) {
+            guard_proofs[index] = earlier as i32;
+            optimized_tape[index] = removed_node();
+        } else { available.insert(key, index); }
+    }
+}
+
+fn verify_guard_proof(index: i64, block_id: i64, proof: i64) {
+    invariant(proof >= 0 && proof < index && emitted_node(index).op == Removed);
+    let origin = flow_block[proof];
+    invariant(block_numbers[origin] >= 0 && dominates(origin, block_id));
+    let wanted = canonical_guard(tape[index]);
+    let witness = canonical_guard(emitted_node(proof));
+    invariant(wanted.kind != Removed && witness == wanted);
+    // Dominance includes the loop's entry edges. The witness must check
+    // this canonical value instance before the original guard could execute.
+    let original = tape[index];
+    for input in original.count { verify_emitted_value(operand(original, input), block_id, index); }
 }
 
 fn index_checks() {
