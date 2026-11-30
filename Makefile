@@ -93,6 +93,10 @@ check-self-host-native-rebuild: check-self-host-rebuild
 			"$(SELF_REBUILD)/$$fixture$(SELF_HOST_SUFFIX)" --zig "$(ZIG)"; \
 	done
 	$(MAKE) check-self-host-parity
+ifeq ($(SELF_HOST_PLATFORM),linux-x86_64)
+	$(PYTHON) scripts/check_native_fp_effects.py --oracle build/dewdrop \
+		--compiler "$(SELF_REBUILD)/dewdrop-native" --cc "$(CC)"
+endif
 
 check-self-host-parity:
 	$(PYTHON) scripts/check_self_host_parity.py --compiler "$(SELF_PARITY_COMPILER)" \
