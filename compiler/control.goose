@@ -268,7 +268,7 @@ fn bind_pattern(token: i64, value: i64, scope: i64) {
 
 // -2 covers the whole input. A nonnegative value covers one complete enum
 // variant. -1 indicates a test that covers only part of its input.
-recursive fn read_pattern(value: i64, reject: i64, scope: i64) -> i64 {
+recursive fn read_pattern(value: i64, reject: i64, scope: i64, shared_tag: i64 = -1) -> i64 {
     let token = token_offset();
     let ty = values[value].ty;
     if at_number() || at("-") || at("true") || at("false") {
@@ -324,7 +324,7 @@ recursive fn read_pattern(value: i64, reject: i64, scope: i64) -> i64 {
         bind_pattern(identifier, value, scope);
         return -2;
     }
-    let actual = load_slot(value, 0, Int, token);
+    let actual = if shared_tag >= 0 { shared_tag } else { load_slot(value, 0, Int, token) };
     let expected = constant(tag, token);
     let test = append_instruction(Equal, Bool, [actual, expected], 0, 0, token);
     accept_pattern_test(test, reject, token);
@@ -415,14 +415,14 @@ fn connect_alternative(join: i64, names: i64, scope: i64, token: i64) {
     append_instruction(Jump, 0, [], join, start, token, target.phi_count);
 }
 
-fn pattern_choices(value: i64, scope: i64, token: i64) -> PatternChoices {
+fn pattern_choices(value: i64, scope: i64, token: i64, shared_tag: i64) -> PatternChoices {
     var result = PatternChoices { otherwise: new_block(), all: false, covered: [false; 256] };
     let names = alternative_names.len;
     var join = -1;
     while true {
         let at_pattern = token_offset();
         accept_pattern_test(boolean_value(true, at_pattern), result.otherwise, at_pattern);
-        let coverage = read_pattern(value, result.otherwise, scope);
+        let coverage = read_pattern(value, result.otherwise, scope, shared_tag);
         if coverage == -2 { result.all = true; }
         if coverage >= 0 { result.covered[coverage] = true; }
         let alternative = accept(",");
@@ -448,6 +448,28 @@ fn pattern_choices(value: i64, scope: i64, token: i64) -> PatternChoices {
     result
 }
 
+fn shared_parameter_tag(value: i64) -> i64 {
+    let ty = values[value].ty;
+    let index = values[value].definition;
+    if !enum_type(ty) || index < 0 || tape[index].op != Parameter || lexer.current.kind != Identifier { return -1; }
+    let shape = shapes[ty - CompositeBase];
+    if shape.count < 2 { return -1; }
+    // Start at a variant test that would read the tag on every path.
+    // An enum parameter is a value snapshot even across a guard call.
+    let first = token_text(lexer.current);
+    let declaration = aggregate_decls[shape.declaration];
+    if token_matches(lexer.next, "::") {
+        if first == spelling(declaration.name) { return load_slot(value, 0, Int, token_offset()); }
+    } else {
+        for slot in shape.count {
+            if first == spelling(shape_forms[shape.first + slot].name) {
+                return load_slot(value, 0, Int, token_offset());
+            }
+        }
+    }
+    return -1;
+}
+
 recursive fn match_value(hint: i64, token: i64) -> i64 {
     let value = expression(1);
     if value < 0 { fail(token, "match scrutinee does not return a value"); }
@@ -461,10 +483,11 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
                      else { 0 };
     var catch_all = false;
     expect("{");
+    let shared_tag = shared_parameter_tag(value);
     while !accept("}") {
         let at_arm = token_offset();
         if catch_all || (form_count > 0 && total == form_count) { fail(at_arm, "unreachable match arm"); }
-        let patterns = pattern_choices(value, state.count, at_arm);
+        let patterns = pattern_choices(value, state.count, at_arm, shared_tag);
         let reject = patterns.otherwise;
         if accept("if") {
             let guard_value = expression(1);
