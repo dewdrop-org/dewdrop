@@ -95,15 +95,15 @@ The linked command passes a no-result `_start` to the host and exposes runtime m
 | Linux x86-64 | ELF64 | ELF64 | Checked and native tasks, native compiler driver | Both front ends compile and link, native execution |
 | Linux AArch64 | ELF64 | ELF64 | Checked and native tasks, native compiler driver | Both compile and link, QEMU execution |
 | Linux RV64 | ELF64 | Unavailable | Checked runtime from bootstrap objects, serial tasks, no native compiler driver | Bootstrap compile and link, QEMU execution |
-| macOS x86-64 | ELF64 translated to Mach-O | Same | Checked and native tasks, compiler driver | Both compile and translate. SDK link and native execution configured in CI |
-| macOS AArch64 | ELF64 translated to Mach-O | Same | Checked and native tasks, compiler driver | Both compile and translate. SDK link and native execution configured in CI |
-| Windows x86-64 | ELF64 translated to COFF | Same | Checked and native tasks, compiler driver | Both compile and link. Local ABI and argument parser probes passed. Native execution configured in CI |
-| Windows AArch64 | ELF64 translated to COFF | Same | Checked and native tasks, Windows AArch64 compiler driver unavailable | Both compile and link. Native execution configured in CI |
+| macOS x86-64 | ELF64 translated to Mach-O | Same | Checked and native tasks, compiler driver | Both compile and translate. SDK link and native execution passed in CI |
+| macOS AArch64 | ELF64 translated to Mach-O | Same | Checked and native tasks, compiler driver | Both compile and translate. SDK link and native execution passed in CI |
+| Windows x86-64 | ELF64 translated to COFF | Same | Checked and native tasks, compiler driver | Both compile and link. Local ABI and argument parser probes and native CI execution passed |
+| Windows AArch64 | ELF64 translated to COFF | Same | Checked and native tasks, Windows AArch64 compiler driver unavailable | Both compile and link. Native execution passed in CI |
 | Wasm Preview 1 | Core module | Core module | Checked serial runtime and WASI compiler driver | Both compile, link and execute with Wasmtime |
 | Wasm Facet | Core module | Core module | Checked serial runtime, compiler driver unavailable | Both compile, link and execute with the existing Facet test host |
 | Wasm component sockets | Core module plus adapters | Core module plus adapters | Checked serial socket integration, WASI compiler driver uses Preview 1 | Both compile, link, validate and run a WASI socket loopback exchange |
 
-Both local runs exercised freestanding source rejection, memory widths and signed or floating bit patterns, overlap and zero-length operations, storage addresses, failed allocation and growth, Linux trap output and status, file EOF, native code publication, thread join, and Wasm hardware and bounds faults. The Wasm output tests exercise interrupted writes, partial writes and zero progress. Existing bootstrap parity, native and WASI self-rebuild, foreign imports, stdlib modules including HTTP and TCP, and scoped tasks also passed locally. The new native desktop execution jobs have yet to run.
+Both local runs exercised freestanding source rejection, memory widths and signed or floating bit patterns, overlap and zero-length operations, storage addresses, failed allocation and growth, Linux trap output and status, file EOF, native code publication, thread join, and Wasm hardware and bounds faults. The Wasm output tests exercise interrupted writes, partial writes and zero progress. Existing bootstrap parity, native and WASI self-rebuild, foreign imports, stdlib modules including HTTP and TCP, and scoped tasks also passed locally. All eight native desktop foundation jobs passed in [the CI run for `39f5fc7c`](https://github.com/jtenner/dewdrop/actions/runs/46538930030).
 
 ## Remaining migration
 

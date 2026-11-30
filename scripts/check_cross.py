@@ -14,6 +14,7 @@ from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
 
 ROOT = Path(__file__).resolve().parents[1]
+RVV_CPU = "rv64,v=true,vext_spec=v1.0,elen=64"
 FIXTURES = (
     "hard_slice.dw", "reference.dew", "scalars.dew", "ir-proofs.dew", "ir-pruning.dew",
     "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
@@ -33,8 +34,21 @@ def run(*args, status=0):
 
 
 def body(args, obj, function):
-    out, _ = run(args.objdump, "-d", f"--disassemble-symbols=dw_{function}", obj)
-    if f"<dw_{function}>:".encode() not in out or b"<unknown>" in out:
+    name = f"dw_{function}"
+    symbols, _ = run(args.readelf, "-Ws", obj)
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[3] == b"FUNC" and fields[-1] == name.encode():
+            start = int(fields[1], 16)
+            size = int(fields[2])
+            if size:
+                break
+    else:
+        raise AssertionError(f"{obj}: missing function extent for {name}")
+    # Older LLVM decodes trailing constant data even with --disassemble-symbols.
+    out, _ = run(args.objdump, "-d", f"--disassemble-symbols={name}",
+                 f"--stop-address={start + size:#x}", obj)
+    if f"<{name}>:".encode() not in out or b"<unknown>" in out:
         raise AssertionError(out.decode())
     return out
 
@@ -145,7 +159,7 @@ def check_target(args, work, target, qemu, simd_expected):
         if arm:
             command = (qemu, "-cpu", "max", exe) if half else (qemu, exe)
         else:
-            command = (qemu, "-cpu", "rv64,v=true,vlen=128,elen=64" + features, exe)
+            command = (qemu, "-cpu", f"{RVV_CPU},vlen=128{features}", exe)
         hard = fixture == "hard_slice.dw"
         simd = fixture == "simd-encoder-gaps.dew"
         expected = (bytes.fromhex((ROOT / "fixtures/hard_slice.hex").read_text()) if hard else
@@ -161,7 +175,7 @@ def check_target(args, work, target, qemu, simd_expected):
         if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
                                    "simd-fp16.dew", "simd-encoder-gaps.dew"):
             status = 0 if simd else 42
-            out, err = run(qemu, "-cpu", "rv64,v=true,vlen=256,elen=64" + features, exe, status=status)
+            out, err = run(qemu, "-cpu", f"{RVV_CPU},vlen=256{features}", exe, status=status)
             if out != expected or err:
                 raise AssertionError(f"{fixture} at RVV VLEN=256 produced {out!r} {err!r}")
         if not arm and fixture == "scalars.dew":
