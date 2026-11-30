@@ -60,7 +60,7 @@ def benchmark(args, directory):
             source.write_text(KERNEL.format(
                 steps=steps, rounds=rounds,
                 left="let left = spawn kernel(seed)" if scoped else "let left = kernel(seed)",
-                result="join(left)" if scoped else "left",
+                result="join left" if scoped else "left",
             ))
             compile_source(args, source, obj)
             native_link(args, obj, program)

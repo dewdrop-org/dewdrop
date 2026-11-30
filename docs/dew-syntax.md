@@ -603,12 +603,13 @@ fn square(value: U32) -> U32 { value * value }
 pub fn main() -> U32 {
     let left = spawn square(3)
     let right = square(4)
-    join(left) + right
+    join left + right
 }
 ```
 
 The task binding belongs to its declaring block. The binding's only expression
-use is `join(name)`, which waits for the result and consumes the task.
+use is the unary expression `join name`, which waits for the result and
+consumes the task. It binds more tightly than binary operators.
 An explicit join requires an outstanding task on every incoming control-flow
 path. Every exit from the declaring block, including `return`, `break`, and
 `continue`, waits for any outstanding tasks in that block and discards their

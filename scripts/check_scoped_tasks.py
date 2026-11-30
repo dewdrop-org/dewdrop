@@ -14,17 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 15
 
 REJECT = {
-    "double-join": "let x = spawn id(3); join(x); join(x)",
-    "copy-handle": "let x = spawn id(3); let y = x; join(y)",
+    "call-style-join": "let x = spawn id(3); join(x)",
+    "ordinary-join-operand": "let x = 3u32; join x",
+    "double-join": "let x = spawn id(3); join x; join x",
+    "copy-handle": "let x = spawn id(3); let y = x; join y",
     "escape-handle": "let x = spawn id(3); x",
-    "mutable-handle": "var x = spawn id(3); join(x)",
+    "mutable-handle": "var x = spawn id(3); join x",
     "passed-handle": "let x = spawn id(3); id(x)",
-    "borrowed-input": "let n = 3u32; let x = spawn id(&n); join(x)",
-    "wrong-arity": "let x = spawn two(3, 4); join(x)",
-    "shadowed-worker": "let id = 1; let x = spawn id(3); join(x)",
-    "conditional-join": "let x = spawn id(3); if seed == 0 { join(x); }\njoin(x)",
-    "loop-rejoin": "let x = spawn id(3); var n = seed; while n != 0 { join(x); n = n - 1; }\n0",
-    "transitive-extern": "let x = spawn indirect(seed); join(x)",
+    "borrowed-input": "let n = 3u32; let x = spawn id(&n); join x",
+    "wrong-arity": "let x = spawn two(3, 4); join x",
+    "shadowed-worker": "let id = 1; let x = spawn id(3); join x",
+    "conditional-join": "let x = spawn id(3); if seed == 0 { join x; }\njoin(x)",
+    "loop-rejoin": "let x = spawn id(3); var n = seed; while n != 0 { join x; n = n - 1; }\n0",
+    "transitive-extern": "let x = spawn indirect(seed); join x",
 }
 
 DECLARATIONS = """
@@ -45,7 +47,7 @@ pub fn main() -> U32 { ignore(0) }
 RECURSION_TRAP = """recursive fn descend(remaining: U32) -> U32 {
     if remaining == 0 { return 1; }
     let child = spawn descend(remaining - 1)
-    join(child)
+    join child
 }
 pub fn main() -> U32 { descend(64) }
 """
