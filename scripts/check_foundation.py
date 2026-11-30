@@ -104,7 +104,7 @@ def check_linux(args, compiler, self_hosted, work, arch):
     sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", "linux.dew", "linux_services.dew", "native_scratch.dew")]
     if has_worker:
         sources.append(FOUNDATION / "linux_worker.dew")
-    sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "linux.dew"))
+    sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "native_indirect.dew", FIXTURES / "linux.dew"))
     obj = work / f"linux-{arch}.o"
     compile_unit(compiler, self_hosted, (f"-Dtarget={arch}", "-Dos=linux"), sources, obj)
     parts = object_sections(obj.read_bytes(), MACHINES[arch])
@@ -200,7 +200,7 @@ def check_desktop(args, compiler, self_hosted, work, platform):
     sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", f"{host}.dew", "native_scratch.dew")]
     if not macho:
         sources.append(FOUNDATION / "windows_arguments.dew")
-    sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "desktop.dew"))
+    sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "native_indirect.dew", FIXTURES / "desktop.dew"))
     elf = work / f"{platform}.o"
     compile_unit(compiler, self_hosted, (f"-Dtarget={arch}", f"-Dos={host}"), sources, elf)
     data = elf.read_bytes()

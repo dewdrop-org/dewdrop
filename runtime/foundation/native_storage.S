@@ -72,16 +72,23 @@ SYMBOL(ddf_success): .ascii "foundation ok\n"
 SYMBOL(ddf_environment_key): .asciz "DEW_FOUNDATION_VERIFY"
 .balign 4
 SYMBOL(ddf_code):
+    /* Clobber volatile registers while incrementing the input. The caller's
+       addend must survive the indirect call. */
 #if defined(__x86_64__)
+    xor %ecx, %ecx
     lea 1(%rdi), %eax
     ret
-    .zero 4
+    .zero 10
 #elif defined(__aarch64__)
+    mov x15, xzr
+    mov x16, xzr
     add w0, w0, #1
     ret
 #elif defined(__riscv)
     .option push
     .option norvc
+    li t5, 0
+    li t6, 0
     addiw a0, a0, 1
     ret
     .option pop

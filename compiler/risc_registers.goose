@@ -36,6 +36,9 @@ fn risc_caller_saved(reg: i64) -> bool {
     return if arm_machine() { reg >= 13 && reg <= 16 } else { reg >= 30 };
 }
 fn risc_returns_from_call(node: InstructionNode) -> bool {
+    // A raw indirect call clobbers caller-saved registers without referencing
+    // a symbol that needs to appear in the output object.
+    if node.op == Call && functions[node.a].raw_op == RawCallU32 { return true; }
     let callee = lowering_callee(node);
     return callee >= 0 && callee != rt_numeric_trap;
 }

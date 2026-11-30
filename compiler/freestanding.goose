@@ -1,6 +1,7 @@
 // The raw declarations stay effectful Call nodes through SSA optimization.
 // Only machine emission replaces them, so unused loads may still fault.
 var freestanding = false;
+let RawCallU32 = 273;
 let RawSymbolAddress = 283;
 
 fn raw_address_type() -> i64 { return if native_target { UInt64 } else { Int }; }
@@ -33,7 +34,7 @@ fn raw_opcode(name: const u8[:]) -> i64 {
     if name == "atomic_exchange32_acquire" { return 270; }
     if name == "atomic_exchange32_release" { return 271; }
     if name == "atomic_compare_exchange32_acquire" { return 272; }
-    if name == "call_u32" { return 273; }
+    if name == "call_u32" { return RawCallU32; }
     if name == "hardware_trap" { return 274; }
     if name == "i32_bits" { return 275; }
     if name == "i64_bits" { return 276; }
@@ -205,7 +206,7 @@ fn emit_x64_raw(op: i64) {
     else if op == 270 { native_text.append([0x89, 0xf0, 0x87, 0x07]); } // atomic_exchange32_acquire
     else if op == 271 { native_text.append([0x89, 0xf0, 0x87, 0x07]); } // atomic_exchange32_release
     else if op == 272 { native_text.append([0x89, 0xf0, 0xf0, 0x0f, 0xb1, 0x17]); } // atomic_compare_exchange32_acquire
-    else if op == 273 { native_text.append([0x48, 0x89, 0xf8, 0x89, 0xf7, 0xff, 0xd0]); } // call_u32
+    else if op == RawCallU32 { native_text.append([0x48, 0x89, 0xf8, 0x89, 0xf7, 0xff, 0xd0]); }
     else if op == 274 { native_text.append([0x0f, 0x0b]); } // hardware_trap
     else if op == 275 { native_text.append([0x89, 0xf8]); } // i32_bits
     else if op == 276 { native_text.append([0x48, 0x89, 0xf8]); } // i64_bits
@@ -259,7 +260,7 @@ fn emit_risc_raw(op: i64) {
             risc_word(0xd5033f5f);
             risc_word(0x2a0903e0);
         }
-        else if op == 273 { // call_u32
+        else if op == RawCallU32 {
             risc_word(0xaa0003f0);
             risc_word(0x2a0103e0);
             risc_word(0xd63f0200);
@@ -288,7 +289,7 @@ fn emit_risc_raw(op: i64) {
             risc_word(0xfe031ae3);
             risc_word(0x00028513);
         }
-        else if op == 273 { // call_u32
+        else if op == RawCallU32 {
             risc_word(0x00050293);
             risc_word(0x00058513);
             risc_word(0x000280e7);
