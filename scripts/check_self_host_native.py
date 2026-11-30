@@ -28,8 +28,8 @@ REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "
                  "recursion-limits", "loop-carried-branches", "prelude")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
-         "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
-         "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
+         "unreachable-aggregate", "enum-constructors", "byte-abi", "compacted-byte-shift", "aggregate-parameters",
+         "conditional-flow", "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
          "word-intrinsics", "string-calls", "byte-guards", "large-literals", "indexed-quoted", "indexed-listed",
          "mutable-loops", "numeric-checks", "float-literals", "float-folding", "float-scalars", "unit-results")
 REJECTED = {
@@ -351,6 +351,15 @@ def prepare(oracle, directory):
         "pub fn chain(n:U32)->U32 { consume(load_byte(n)) }\n"
         "pub fn id(x:U8)->U8 { x }\n"
         "pub fn ignore(n:U8)->U32 { 0 }\n"
+    )
+    (directory / "compacted-byte-shift.dew").write_text(
+        "export fn shift(x:U8) -> U8 {\n"
+        "    var i0 = 0u32; while i0 < 5u32 { i0 = i0 + 1; }\n"
+        "    var i1 = 0u32; while i1 < 5u32 { i1 = i1 + 1; }\n"
+        "    var i2 = 0u32; while i2 < 5u32 { i2 = i2 + 1; }\n"
+        "    var i3 = 0u32; while i3 < 5u32 { i3 = i3 + 1; }\n"
+        "    x / 8u8\n"
+        "}\n"
     )
     (directory / "aggregate-parameters.dew").write_text(
         "fn read_data(data:Data)->U64 { data.payload }\n"
