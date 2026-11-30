@@ -14,6 +14,12 @@ pub const release = dd_os_release;
 pub const exit = dd_os_exit;
 pub const threadKey = dd_os_thread_key;
 
+pub fn resizeScratch(address: [*]u8, old_size: usize, new_size: usize) ?[*]u8 {
+    const linux = @import("std").os.linux;
+    const result = linux.mremap(address, old_size, new_size, .{ .MAYMOVE = true }, null);
+    return if (linux.errno(result) == .SUCCESS) @ptrFromInt(result) else null;
+}
+
 pub fn write(fd: u32, bytes: []const u8) bool {
     var offset: usize = 0;
     while (offset < bytes.len) {

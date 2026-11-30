@@ -54,6 +54,16 @@ const Slot = struct {
             if (extent > ~@as(usize, 0) / 2) trap("array storage exhausted");
             extent *= 2;
         }
+        if (platform_target.os.tag == .linux) {
+            if (slot.extended) |old| {
+                // Array references identify the slot and element, so the mapping may move.
+                if (platform.resizeScratch(old, slot.extent, extent)) |resized| {
+                    slot.extended = @alignCast(resized);
+                    slot.extent = extent;
+                    return;
+                }
+            }
+        }
         const buffer = if (wasm) platform.allocateScratch(extent) orelse trap("array storage exhausted") else buffer: {
             const reservation = platform.reserve(extent, false) orelse trap("array storage exhausted");
             if (!platform.commit(reservation, extent, false)) trap("array commit failed");
