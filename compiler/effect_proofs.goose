@@ -218,6 +218,14 @@ fn fixed_bounds_extent(key: Predicate) -> i64 {
 
 fn offset_bound(left: i64, right: i64, key: Predicate) -> bool {
     if key.left != left { return false; }
+    let quotient = definition(right);
+    if quotient.op == ShiftRight && values[right].ty == Int && quotient.a == 0 &&
+       bounds_extent(operand(quotient, 0)) == key.right {
+        let shift, known = known_folded_bits(operand(quotient, 1));
+        // If i < length / d for d >= 2, there is at least one whole
+        // group of d bytes and i + (d - 1) is below length without wrapping.
+        if known && shift > 0 && shift < 32 && key.offset < (1 as u64) << shift { return true; }
+    }
     let bound, known_bound = known_folded_bits(right);
     if !known_bound || bound == 0 { return false; }
     if key.right >= 0 {
