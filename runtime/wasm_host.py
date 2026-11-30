@@ -374,6 +374,31 @@ class Host:
     def rt_view_len(self, caller, reference):
         return self.rt_array_length(caller, self.rt_open_array(caller, reference))
 
+    def rt_ds_compiler_append_code(self, caller, reference, bits, count):
+        data = self.slot(self.rt_open_array(caller, reference)).words
+        if len(data) < 2 or not 1 <= count <= 4:
+            trap("invalid packed code buffer")
+        extent = data[0]
+        if extent > U32_MAX - count or len(data) != 2 + (extent + 3) // 4:
+            trap("invalid packed code buffer")
+        word, lane = divmod(extent, 4)
+        if lane == 0:
+            data.append(bits)
+        else:
+            data[word + 2] |= (bits << (lane * 8)) & U32_MAX
+            if lane + count > 4:
+                data.append(bits >> ((4 - lane) * 8))
+        data[0] = extent + count
+        return extent
+
+    def rt_ds_compiler_copy_words(self, caller, dest, first, src, start, count):
+        output = self.slot(self.rt_open_array(caller, dest)).words
+        incoming = self.slot(self.rt_open_array(caller, src)).words
+        if first > len(output) or count > U32_MAX - first or start + count > len(incoming):
+            trap("invalid compiler copy range")
+        output[first:first + count] = incoming[start:start + count]
+        return 0
+
     def rt_view_len64(self, caller, reference):
         return self.rt_array_length64(caller, self.rt_open_array(caller, reference))
 

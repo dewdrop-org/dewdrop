@@ -198,6 +198,7 @@ def native_link(args, work):
     foreign_objects = [path for path in foreign_objects if path not in providers]
     compiler_objects = []
     omit_frame_pointer = args.compiler_host and args.platform == "linux-x86_64"
+    section_gc = args.compiler_host and host == "linux"
     if args.compiler_host:
         if args.platform in ("linux-riscv64", "windows-aarch64"):
             raise ValueError("the compiler driver does not support this platform")
@@ -206,19 +207,23 @@ def native_link(args, work):
             obj = work / (Path(source).stem + ".o")
             if source.endswith(".zig"):
                 frame_flags = ("-fomit-frame-pointer",) if omit_frame_pointer else ()
+                section_flags = ("-ffunction-sections", "-fdata-sections") if section_gc else ()
                 run(zig, "build-obj", source, "-O", "ReleaseFast", "-target", triple, "-fno-stack-check",
-                    "-fno-stack-protector", *frame_flags, f"-femit-bin={obj}")
+                    "-fno-stack-protector", *frame_flags, *section_flags, f"-femit-bin={obj}")
             else:
                 run(*cc, "-c", source, "-o", obj)
             compiler_objects.append(obj)
     if host == "linux":
         objects = []
-        for obj, command in runtime_commands(zig, cc, arch, work, omit_frame_pointer=omit_frame_pointer):
+        for obj, command in runtime_commands(zig, cc, arch, work, omit_frame_pointer=omit_frame_pointer,
+                                             section_gc=section_gc):
             run(*command)
             objects.append(obj)
         extra = CALLBACK_HOST if args.fixture_host else ()
         verify_providers(providers, (*objects, *compiler_objects, artifact, *foreign_objects), args)
-        run(*cc, *C_FLAGS, *LINK_FLAGS, *objects, *compiler_objects, *extra, artifact, *providers, *foreign_objects, "-o", output)
+        gc_flags = ("-Wl,--gc-sections",) if section_gc else ()
+        run(*cc, *C_FLAGS, *LINK_FLAGS, *gc_flags, *objects, *compiler_objects, *extra, artifact, *providers,
+            *foreign_objects, "-o", output)
         return
 
     assembly = work / "program.S"

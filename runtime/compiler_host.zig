@@ -43,7 +43,7 @@ const SourceFile = struct {
 const SourceWindow = struct {
     first: u32 = 0,
     extent: u32 = 0,
-    bytes: [source_window_size]u8 = undefined,
+    bytes: *[source_window_size]u8,
 
     fn contains(self: *const SourceWindow, offset: u32) bool {
         return offset -% self.first < self.extent;
@@ -88,7 +88,14 @@ fn SourceBuffer(comptime T: type) type {
 var root: SourceFile = .{};
 var sources: SourceBuffer(SourceFile) = .{};
 var sources_len: usize = 0;
-var source_windows: [source_window_count]SourceWindow = @splat(.{});
+// Keep a small read within a single 4 KiB page. Window metadata is separate
+// so it does not shift each read across two pages.
+var source_storage: [source_window_count][source_window_size]u8 align(small_source_window_size) = undefined;
+var source_windows: [source_window_count]SourceWindow = buffers: {
+    var entries: [source_window_count]SourceWindow = undefined;
+    for (&entries, 0..) |*window, i| window.* = .{ .bytes = &source_storage[i] };
+    break :buffers entries;
+};
 // Most recently used first. Only a change of window needs to adjust the order.
 var source_recent: [source_window_count]*SourceWindow = recent: {
     var order: [source_window_count]*SourceWindow = undefined;
@@ -457,6 +464,15 @@ export fn dh_artifact_chunk(value: u64, count: u32) callconv(abi) u32 {
     @import("std").mem.writeInt(u64, &chunk, value, .little);
     appendArtifact(chunk[0..count]);
     return 0;
+}
+
+extern fn dewdrop_compiler_packed_words(reference: u64, first: u32, count: u32) callconv(abi) [*]const u32;
+
+export fn ds_compiler_emit_packed(reference: u64, first: u32, bytes: u32) callconv(abi) u32 {
+    const count = (bytes >> 2) + @as(u32, @intFromBool(bytes & 3 != 0));
+    const words = dewdrop_compiler_packed_words(reference, first, count);
+    appendArtifact(std.mem.sliceAsBytes(words[0..count])[0..bytes]);
+    return first + count;
 }
 
 export fn dh_artifact_finish() callconv(abi) u32 {

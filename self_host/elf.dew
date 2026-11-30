@@ -11,50 +11,42 @@ fn align_to(value: U32, boundary: U32) -> U32 {
     (value + boundary - 1) & (0u32 - boundary)
 }
 
+// A plan counts entries and name bytes. Later passes write either table
+// directly, using the same ordering and offsets as the plan.
 fn elf_symbol(table: Words, name: U32, info: U32, start: U32, extent_bytes: U32) -> U32 {
-    let index = (table.length - 1) / 6;
-    table.push(name); table.push(info); table.push(start); table.push(0); table.push(extent_bytes); table.push(0);
+    let index = table[0];
+    table[0] = index + 1;
+    if table[1] != 0 {
+        artifact_chunk(u32_pair(name, info), 8);
+        emit_little(start, 8);
+        emit_little(extent_bytes, 8);
+    }
     index
 }
 
 fn elf_symbol_name(strings: Words, prefix: U32, first: U32, stop: U32, exact: Bool) -> U32 {
     let start = strings[0];
-    strings.push(if exact { 2u32 } else { prefix }); strings.push(first); strings.push(stop);
     strings[0] = start + (if exact { 1u32 + host_name_extent(first, stop) } else { 4u32 + stop - first });
+    if strings[1] != 0 {
+        if exact { emit_host_name_bytes(first, stop); }
+        else { emit_little(prefix, 3); artifact_source(first, stop - first); }
+        artifact_word(0);
+    }
     start
 }
 
 fn elf_service_name(strings: Words, service: U32) -> U32 {
     let name = runtime_name(service);
     let start = strings[0];
-    strings.push(0); strings.push(service); strings.push(0);
     strings[0] = start + 4 + name.len;
+    if strings[1] != 0 { bytes("dd_"); bytes(name); artifact_word(0); }
     start
-}
-
-fn emit_elf_names(strings: Words) -> U32 {
-    artifact_word(0);
-    var at = 1u32;
-    while at < strings.length {
-        let prefix = strings[at];
-        let first = strings[at + 1];
-        if prefix == 0 { bytes("dd_"); bytes(runtime_name(first)); }
-        else if prefix == 1 { bytes(if first == 0 { "$x" } else { "$d" }); }
-        else if prefix == 2 { emit_host_name_bytes(first, strings[at + 2]); }
-        else {
-            emit_little(prefix, 3);
-            artifact_source(first, strings[at + 2] - first);
-        }
-        artifact_word(0);
-        at = at + 3;
-    }
-    0
 }
 
 fn elf_mapping(table: Words, strings: Words, kind: U32, at: U32) -> U32 {
     let name = strings[0];
-    strings.push(1); strings.push(kind); strings.push(0);
     strings[0] = name + 3;
+    if strings[1] != 0 { bytes(if kind == 0 { "$x" } else { "$d" }); artifact_word(0); }
     elf_symbol(table, name, 65536, at, 0) // STT_NOTYPE in .text
 }
 
@@ -87,7 +79,7 @@ fn elf_symbols(module: Words, table: Words, strings: Words, indices: Words, mapp
         }
         ordinal = ordinal + 1;
     }
-    let globals = (table.length - 1) / 6;
+    let globals = table[0];
     var service = 0u32;
     while service <= 34 {
         if service_present(flags, service) {
@@ -123,7 +115,12 @@ fn emit_section(name: U32, kind: U32, flags: U32, extent: U64, links: U64, sizes
     emit_little(u32_low(sizes), 8); emit_little(u32_high(sizes), 8)
 }
 
-fn resolve_native_calls(code: Words, fixups: Words, module: Words, routines: Words) -> U32 {
+// After a native routine has encoded, its declaration stores the byte
+// offset in .text (+11), the retired cache location (+12), the end of its
+// fixups (+13), its cached byte count (+16), and its total byte count (+17).
+// The spill offset is in +4, the first fixup in +5, and a suffix placed
+// in another retired tape has its word offset in +7.
+fn patch_native_text(module: Words, routines: Words, overflow: Words, fixups: Words, layout: U64) -> U64 {
     let addresses: Array<U32> = [];
     var ordinal = 0u32;
     let end = routines.length;
@@ -136,38 +133,114 @@ fn resolve_native_calls(code: Words, fixups: Words, module: Words, routines: Wor
         }
         ordinal = ordinal + 1;
     }
-    var position = 0u32;
-    var count = 0u32;
-    while position < fixups.length {
-        if fixups[position] == 0 {
-            let index = fixups[position + 2];
-            let address = if index < addresses.length { addresses[index] } else { 0u32 };
-            if address != 0 && native_patch_call(code, fixups[position + 1], address - 1) { fixups[position] = 3; }
-            else { count = count + 1; }
+
+    let data = u32_low(layout);
+    let arm = u32_high(layout) != 0;
+    var payload = 0u32;
+    var relocations = 0u32;
+    ordinal = 0;
+    while ordinal < end {
+        let row = routines[ordinal];
+        if module[row + 3] < 2 {
+            let text_at = module[row + 11];
+            let cached = module[row + 12];
+            let cached_bytes = module[row + 16];
+            let spill = module[row + 4];
+            let suffix = module[row + 7];
+            var patch = module[row + 5];
+            let stop = module[row + 13];
+            while patch < stop {
+                let header = fixups[patch];
+                let wide = header >= 3221225472u32;
+                let kind = if wide { header & 3 } else { header >> 30 };
+                let position = if wide { fixups[patch + 1] } else { header & 65535 };
+                let destination = if wide { fixups[patch + 2] } else { (header >> 16) & 16383 };
+                let from = text_at + position;
+                let in_cache = position < cached_bytes;
+                let storage = if in_cache || suffix != 0 { module } else { overflow };
+                let first = if in_cache { cached } else if suffix != 0 { suffix } else { spill };
+                let at = if in_cache { position } else { position - cached_bytes };
+                if kind == 0 {
+                    let address = if destination < addresses.length { addresses[destination] } else { 0u32 };
+                    if address == 0 || !native_patch_call(storage, first, at, address - 1 - from, arm) {
+                        // Leave the relative offset intact for the relocation writer.
+                        fixups[patch] = header | (if wide { 2u32 } else { 2147483648u32 });
+                        relocations = relocations + 1;
+                    }
+                } else {
+                    payload = module[module_info(module) + 4];
+                    native_patch_literal(storage, first, at, data + destination - from, arm);
+                }
+                patch = patch + (if wide { 3u32 } else { 1u32 });
+            }
         }
-        position = position + 3;
+        ordinal = ordinal + 1;
     }
-    count
+    u32_pair(relocations, payload)
 }
 
-fn emit_elf(code: Words, fixups: Words, module: Words, routines: Words) -> U32 {
-    let info = module_info(module);
-    let arm = arm_target(code);
-    let data = align_to(code[0], 4);
-    var payload = 0u32;
-    let relocations = resolve_native_calls(code, fixups, module, routines);
-    var patch = 0u32;
-    while patch < fixups.length {
-        if fixups[patch] == 1 {
-            payload = module[info + 4];
-            native_patch_literal(code, fixups[patch + 1], data + fixups[patch + 2]);
+fn emit_native_text(module: Words, routines: Words, overflow: Words) -> U32 {
+    var ordinal = 0u32;
+    while ordinal < routines.length {
+        let row = routines[ordinal];
+        if module[row + 3] < 2 {
+            let cached = module[row + 12];
+            let cached_bytes = module[row + 16];
+            let count = module[row + 17];
+            if cached_bytes != 0 { emit_packed_words(module, cached, cached_bytes); }
+            if count != cached_bytes {
+                let suffix = module[row + 7];
+                if suffix != 0 { emit_packed_words(module, suffix, count - cached_bytes); }
+                else { emit_packed_words(overflow, module[row + 4], count - cached_bytes); }
+            }
         }
-        patch = patch + 3;
+        ordinal = ordinal + 1;
     }
-    if data > 2147483647u32 || payload > 2147483647u32 - data { return 1; }
-    let text_size = if payload == 0 { code[0] } else { data + payload };
-    let symbols: Array<U32> = [0];
-    let names: Array<U32> = [1];
+    0
+}
+
+fn emit_native_relocations(module: Words, routines: Words, fixups: Words, indices: Words, arm: Bool) -> U32 {
+    var ordinal = 0u32;
+    while ordinal < routines.length {
+        let row = routines[ordinal];
+        if module[row + 3] < 2 {
+            let text_at = module[row + 11];
+            var patch = module[row + 5];
+            let stop = module[row + 13];
+            while patch < stop {
+                let header = fixups[patch];
+                let wide = header >= 3221225472u32;
+                let kind = if wide { header & 3 } else { header >> 30 };
+                if kind == 2 {
+                    let position = if wide { fixups[patch + 1] } else { header & 65535 };
+                    let destination = if wide { fixups[patch + 2] } else { (header >> 16) & 16383 };
+                    let index = indices[destination];
+                    assert(index != 0);
+                    emit_little(text_at + position, 8);
+                    artifact_chunk(u32_pair(if arm { 283u32 } else { 4u32 }, index), 8); // CALL26 / PLT32
+                    artifact_chunk(if arm { 0u64 } else { 18446744073709551612u64 }, 8);
+                }
+                patch = patch + (if wide { 3u32 } else { 1u32 });
+            }
+        }
+        ordinal = ordinal + 1;
+    }
+    0
+}
+
+fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text: U64) -> U32 {
+    let info = module_info(module);
+    let arm = u32_high(text) == 2;
+    let code_extent = u32_low(text);
+    let data = align_to(code_extent, 4);
+    if data > 2147483647u32 { return 1; }
+    let layout = patch_native_text(module, routines, overflow, fixups, u32_pair(data, if arm { 1u32 } else { 0u32 }));
+    let relocations = u32_low(layout);
+    let payload = u32_high(layout);
+    if payload > 2147483647u32 - data { return 1; }
+    let text_size = if payload == 0 { code_extent } else { data + payload };
+    let symbols: Array<U32> = [0, 0];
+    let names: Array<U32> = [1, 0];
     let mapping: Array<U32> = [];
     let indices = &mapping;
     let mapping_info = u32_pair(if arm { 1u32 } else { 0u32 }, if payload != 0 { data } else { 0u32 });
@@ -187,7 +260,7 @@ fn emit_elf(code: Words, fixups: Words, module: Words, routines: Words) -> U32 {
     let section_names_size = sections.len + (if import_size != 0 { import_section.len } else { 0u32 });
     let rela_at = align_to(64u32 + text_size, 8);
     let sym_at = rela_at + relocations * 24;
-    let sym_size = (symbols.length - 1) * 4;
+    let sym_size = symbols[0] * 24;
     let str_at = sym_at + sym_size;
     let names_at = str_at + names[0];
     let imports_at = names_at + section_names_size;
@@ -198,29 +271,18 @@ fn emit_elf(code: Words, fixups: Words, module: Words, routines: Words) -> U32 {
     zero_bytes(16); emit_little(table_at, 8); zero_bytes(4);
     emit_little(64, 2); zero_bytes(4);
     emit_little(64, 2); emit_little(if import_size != 0 { 8u32 } else { 7u32 }, 2); emit_little(5, 2);
-    emit_packed_words(code, 2, code[0]);
-    if payload != 0 { zero_bytes(data - code[0]); emit_literal_payload(module, info); }
+    emit_native_text(module, routines, overflow);
+    if payload != 0 { zero_bytes(data - code_extent); emit_literal_payload(module, info); }
     zero_bytes(rela_at - 64 - text_size);
 
-    patch = 0;
-    while patch < fixups.length {
-        if fixups[patch] == 0 {
-            let index = indices[fixups[patch + 2]];
-            assert(index != 0);
-            emit_little(fixups[patch + 1], 8);
-            artifact_chunk(u32_pair(if arm { 283u32 } else { 4u32 }, index), 8); // CALL26 / PLT32
-            artifact_chunk(if arm { 0u64 } else { 18446744073709551612u64 }, 8);
-        }
-        patch = patch + 3;
-    }
-    var cell = 1u32;
-    while cell < symbols.length {
-        artifact_chunk(u32_pair(symbols[cell], symbols[cell + 1]), 8);
-        artifact_chunk(u32_pair(symbols[cell + 2], symbols[cell + 3]), 8);
-        artifact_chunk(u32_pair(symbols[cell + 4], symbols[cell + 5]), 8);
-        cell = cell + 6;
-    }
-    emit_elf_names(&names); bytes(sections);
+    emit_native_relocations(module, routines, fixups, indices, arm);
+    symbols[0] = 0; symbols[1] = 1; names[0] = 1;
+    elf_symbols(module, &symbols, &names, indices, mapping_info, routines);
+
+    symbols[0] = 0; symbols[1] = 0; names[0] = 1; names[1] = 1;
+    artifact_word(0);
+    elf_symbols(module, &symbols, &names, indices, mapping_info, routines);
+    bytes(sections);
     if import_size != 0 {
         bytes(import_section);
         ordinal = 0;
@@ -247,8 +309,58 @@ fn emit_elf(code: Words, fixups: Words, module: Words, routines: Words) -> U32 {
     0
 }
 
-fn emit_native_body(code: Words, fixups: Words, row: U32, module: Words) -> U32 {
-    let start = code[0];
+// Local fixups are in code order. End the cached prefix on a word boundary
+// that no patch straddles so each patch can target a single buffer.
+fn native_cached_prefix(fixups: Words, extent: U32, arm: Bool) -> U32 {
+    if extent == 0 { return 0; }
+    var first = 0u32;
+    var stop = fixups.length / 3;
+    while first < stop {
+        let middle = first + (stop - first) / 2;
+        if fixups[middle * 3 + 1] < extent { first = middle + 1; }
+        else { stop = middle; }
+    }
+    var prefix = extent;
+    while first != 0 {
+        first = first - 1;
+        let position = fixups[first * 3 + 1];
+        let width = if arm && fixups[first * 3] == 1 { 12u32 } else { 4u32 };
+        if position + width <= prefix { break; }
+        prefix = position & 4294967292u32;
+    }
+    prefix
+}
+
+// Look for the smallest retired span that can hold this suffix. Keeping
+// larger spans available lets them serve later routines.
+fn reuse_native_span(spans: Ref<Array<U64>>, count: U32) -> U32 {
+    let end = spans.length;
+    var index = 0u32;
+    var best = end;
+    var room = 4294967295u32;
+    while index < end {
+        let available = u32_high(spans[index]);
+        if available >= count && available < room {
+            best = index;
+            room = available;
+            if room == count { break; }
+        }
+        index = index + 1;
+    }
+    if best == end { return 0; }
+    let first = u32_low(spans[best]);
+    spans[best] = u32_pair(first + count, room - count);
+    first
+}
+
+fn emit_native_body(module: Words, row: U32, overflow: Words, fixups: Words, spans: Ref<Array<U64>>, target: U32) -> U32 {
+    let buffer: Array<U32> = [0, target];
+    let first_fixup = fixups.length;
+    let spill_at = overflow.length;
+    let code = &buffer;
+    let packed = module[row + 11];
+    var prefix = 0u32;
+    var available = 0u32;
     if (module[row + 14] & 1) == 0 {
         let ty = module[row + 18];
         native_immediate(code, 0, u32_pair(module[row + 7], module[row + 16]), is_wide(ty));
@@ -257,27 +369,69 @@ fn emit_native_body(code: Words, fixups: Words, row: U32, module: Words) -> U32 
     } else {
         let nodes: Array<U32> = [];
         let tape = &nodes;
-        let value = load_body(module, module[row + 11], tape);
-        encode_native(code, tape, value, fixups, row, module);
+        let loaded = load_body_extent(module, packed, tape);
+        available = u32_high(loaded) - packed;
+        module[row + 16] = available * 4;
+        prefix = encode_native(code, tape, u32_low(loaded), fixups, row, module);
     }
-    module[row + 11] = start;
-    module[row + 17] = code[0] - start;
-    0
+
+    // Reuse the packed tape for as much of the generated code as fits.
+    let count = code[0];
+    let cached_words = (prefix + 3) / 4;
+    if cached_words != 0 { copy_code_words(module, packed, code, 2, cached_words); }
+    let spill_words = code.length - 2 - cached_words;
+    if cached_words < available {
+        spans.push(u32_pair(packed + cached_words, available - cached_words));
+    }
+    let suffix = if spill_words == 0 { 0u32 } else { reuse_native_span(spans, spill_words) };
+    if spill_words != 0 {
+        if suffix != 0 { copy_code_words(module, suffix, code, 2 + cached_words, spill_words); }
+        else { copy_code_words(overflow, spill_at, code, 2 + cached_words, spill_words); }
+    }
+
+    module[row + 4] = spill_at;
+    module[row + 5] = first_fixup;
+    module[row + 7] = suffix;
+    module[row + 11] = 0;
+    module[row + 12] = packed;
+    module[row + 13] = fixups.length;
+    module[row + 16] = prefix;
+    module[row + 17] = count;
+    count
 }
 
 fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
-    let buffer: Array<U32> = [0, target];
+    let overflow: Array<U32> = [];
     let patches: Array<U32> = [];
-    let code = &buffer;
-    let fixups = &patches;
-    var ordinal = 0u32;
+    let spans: Array<U64> = [];
     let end = routines.length;
+    var ordinal = 0u32;
+    // Decode large bodies before accumulating the emitted bytes and fixups
+    // of smaller ones. File order is assigned after both passes.
     while ordinal < end {
         let row = routines[ordinal];
-        if module[row + 3] < 2 {
-            emit_native_body(code, fixups, row, module);
+        if module[row + 3] < 2 && (module[row + 14] & 1) != 0 {
+            let packed = module[row + 11];
+            if module[packed + 1] >= 4096 {
+                emit_native_body(module, row, &overflow, &patches, &spans, target);
+            }
         }
         ordinal = ordinal + 1;
     }
-    emit_elf(code, fixups, module, routines)
+    var extent = 0u32;
+    ordinal = 0;
+    while ordinal < end {
+        let row = routines[ordinal];
+        if module[row + 3] < 2 {
+            if (module[row + 14] & 1) == 0 || module[row + 11] != 0 {
+                emit_native_body(module, row, &overflow, &patches, &spans, target);
+            }
+            module[row + 11] = extent;
+            let count = module[row + 17];
+            if count > 2147483647u32 - extent { return 1; }
+            extent = extent + count;
+        }
+        ordinal = ordinal + 1;
+    }
+    emit_elf(&overflow, &patches, module, routines, u32_pair(extent, target))
 }

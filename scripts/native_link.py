@@ -10,13 +10,14 @@ CALLBACK_HOST = ("scripts/native_callback_host.c", "scripts/native_probe.S")
 REGISTER_HOST = "scripts/native_register_host.c"
 
 
-def runtime_commands(zig, cc, target, work, *, omit_frame_pointer=False):
+def runtime_commands(zig, cc, target, work, *, omit_frame_pointer=False, section_gc=False):
     cpu = ("-mcpu=baseline_rv64",) if target == "riscv64" else ()
     frame_flags = ("-fomit-frame-pointer",) if omit_frame_pointer else ()
+    section_flags = ("-ffunction-sections", "-fdata-sections") if section_gc else ()
     runtime = work / f"{target}-runtime.o"
     yield runtime, (zig, "build-obj", "runtime/checked.zig", "-O", "ReleaseFast",
                     "-target", target + "-linux-gnu", *cpu, "-fno-stack-check",
-                    "-fno-stack-protector", *frame_flags, f"-femit-bin={runtime}")
+                    "-fno-stack-protector", *frame_flags, *section_flags, f"-femit-bin={runtime}")
     for source in (f"runtime/linux/{target}.S", "runtime/linux/entries.S", "runtime/bridge.S"):
         obj = work / f"{target}-{Path(source).stem}.o"
         yield obj, (*cc, "-c", source, "-o", obj)

@@ -10,22 +10,23 @@ const items = 256;
 const arrays = 64;
 const arena_handle = 1 << 31;
 
-// The active context owns one spare Linux mapping. Discarding its pages
-// releases the old data and keeps the virtual range ready for the next array.
-var spare_scratch: ?[*]u8 = null;
+// Keep two Linux scratch mappings for routines that build a tape and encode
+// its body in the same frame. A spare from a large array releases its pages.
+var spare_scratch: [2][*]u8 = undefined;
+var spare_count: usize = 0;
 
-fn recycleScratch(buffer: [*]u8, extent: usize) bool {
-    if (extent != page or spare_scratch != null or !platform.discardScratch(buffer, extent)) return false;
-    spare_scratch = buffer;
+fn recycleScratch(buffer: [*]u8, extent: usize, words: u32) bool {
+    if (extent != page or spare_count == spare_scratch.len) return false;
+    if (words > 1024 and !platform.discardScratch(buffer, extent)) return false;
+    spare_scratch[spare_count] = buffer;
+    spare_count += 1;
     return true;
 }
 
 fn takeScratch(extent: usize) ?[*]u8 {
-    if (linux and extent == page) {
-        if (spare_scratch) |buffer| {
-            spare_scratch = null;
-            return buffer;
-        }
+    if (linux and extent == page and spare_count != 0) {
+        spare_count -= 1;
+        return spare_scratch[spare_count];
     }
     return platform.allocateScratch(extent);
 }
@@ -54,7 +55,7 @@ const Slot = struct {
             const buffer: [*]u8 = @ptrCast(slot.storage.?);
             if (wasm) {
                 platform.freeScratch(buffer, slot.extent);
-            } else if (!(linux and recycleScratch(buffer, slot.extent)) and !platform.release(buffer, slot.extent)) {
+            } else if (!(linux and recycleScratch(buffer, slot.extent, slot.length)) and !platform.release(buffer, slot.extent)) {
                 trap("array reclamation failed");
             }
             slot.storage = null;
@@ -527,6 +528,50 @@ pub export fn dd_view_push(reference: u64, value: u32) callconv(dew_abi) u32 {
 
 export fn dd_view_push64(reference: u64, value: u64) callconv(dew_abi) u32 {
     return pushElement(borrowedSlot(reference), value);
+}
+
+export fn ds_compiler_append_code(reference: u64, bits: u32, count: u32) callconv(dew_abi) u32 {
+    const slot = borrowedSlot(reference);
+    if (slot.length < 2 or count == 0 or count > 4) trap("invalid packed code buffer");
+    const extent = slot.data()[0];
+    if (extent > 0xffffffff - count or slot.length != 2 + (extent >> 2) + @as(u32, @intFromBool(extent & 3 != 0)))
+        trap("invalid packed code buffer");
+    const end = extent + count;
+    const length = 2 + (end >> 2) + @as(u32, @intFromBool(end & 3 != 0));
+    slot.grow(length);
+    const data = slot.data();
+    const word = 2 + (extent >> 2);
+    const lane = extent & 3;
+    if (lane == 0) {
+        data[word] = bits;
+    } else {
+        const shift: u5 = @intCast(lane * 8);
+        data[word] |= bits << shift;
+        if (length > slot.length) data[word + 1] = bits >> @as(u5, @intCast(32 - @as(u32, shift)));
+    }
+    data[0] = end;
+    slot.length = length;
+    return extent;
+}
+
+export fn ds_compiler_copy_words(dest: u64, first: u32, src: u64, start: u32, count: u32) callconv(dew_abi) u32 {
+    const output = borrowedSlot(dest);
+    const input = borrowedSlot(src);
+    if (first > output.length or count > 0xffffffff - first or start > input.length or count > input.length - start)
+        trap("invalid compiler copy range");
+    const length = @max(output.length, first + count);
+    output.grow(length);
+    @memmove(output.data()[first..][0..count], input.data()[start..][0..count]);
+    output.length = length;
+    return 0;
+}
+
+// Internal to the compiler runtime. The artifact writer consumes the range
+// immediately, before an array can grow or a checked borrow can expire.
+export fn dewdrop_compiler_packed_words(reference: u64, first: u32, count: u32) callconv(dew_abi) [*]const u32 {
+    const slot = borrowedSlot(reference);
+    if (first > slot.length or count > slot.length - first) trap("invalid compiler output range");
+    return slot.data() + first;
 }
 
 export fn dd_array_ref(handle: u32, index: u32, width: u32) callconv(dew_abi) u64 {

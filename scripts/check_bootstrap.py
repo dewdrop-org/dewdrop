@@ -137,6 +137,15 @@ class Stage(Host):
         self.output_bytes.extend(bits.to_bytes(8, "little")[:count])
         return 0
 
+    def rt_ds_compiler_emit_packed(self, caller, reference, first, count):
+        data = self.slot(self.rt_open_array(caller, reference)).words
+        stop = first + (count + 3) // 4
+        if stop > len(data):
+            raise ValueError("invalid compiler output range")
+        packed = b"".join(word.to_bytes(4, "little") for word in data[first:stop])
+        self.output_bytes.extend(packed[:count])
+        return stop
+
     def host_token_seen(self, _caller, first, stop, kind, line_break):
         self.token = first, stop, kind, line_break
         return 0
