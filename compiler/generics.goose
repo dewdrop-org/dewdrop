@@ -148,6 +148,41 @@ fn specialize(generic: i64, context: ResolveContext, token: i64) -> i64 {
     id
 }
 
+struct ValueVariant { source: i64, routine: i64, bits: u64 }
+var value_variants: ValueVariant[>..<] = [];
+
+fn first_parameter_dispatch(routine: Signature) -> bool {
+    let saved = lexer;
+    start_lexer(routine.body, routine.body_end);
+    let matches = accept("{") && accept("if") && accept(spelling(routine.parameter_names[0])) &&
+                  accept("==") && lexer.current.kind == Number && token_text(lexer.next) == "{";
+    lexer = saved;
+    return matches;
+}
+
+fn specialize_call_value(id: i64, input: i64[6]) -> i64 {
+    let routine = functions[id];
+    if routine.kind != Private || routine.specialization >= 0 || routine.owner >= 0 || routine.recursive_entry ||
+       routine.parameter_count < 2 || routine.result != Int || routine.parameter_types[0] != Int ||
+       routine.body_end - routine.body > 242 || id == function_id || definition(input[0]).op != Constant { return id; }
+    let bits = constant_bits(definition(input[0]));
+    var count = 0;
+    for variant in value_variants {
+        if variant.source != id { continue; }
+        if variant.bits == bits { return variant.routine; }
+        count++;
+    }
+    if emit_argument_regions || count == 2 || value_variants.len == 16 { return id; }
+    for ty in routine.parameter_types[0..routine.parameter_count] { if ty != Int { return id; } }
+    if !first_parameter_dispatch(routine) { return id; }
+    var clone = routine;
+    clone.value_variant = value_variants.len;
+    let target = functions.len;
+    value_variants.push(ValueVariant { source: id, routine: target, bits: bits });
+    functions.push(clone);
+    return target;
+}
+
 fn parse_generic_call(generic: i64, hint: i64, explicit: bool, token: i64) -> i64 {
     let item = generic_routines[generic];
     var context = ResolveContext { names: item.names, types: [0; 6], count: item.count };

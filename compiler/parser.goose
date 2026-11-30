@@ -872,7 +872,8 @@ fn resolved_call(id: i64, token: i64, receiver: i64 = -1) -> i64 {
     emit_source_call(id, args, token)
 }
 
-fn emit_source_call(id: i64, input: i64[6], token: i64) -> i64 {
+fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
+    let id = specialize_call_value(source_id, input);
     if emit_argument_regions && id < inline_bodies.len && inline_bodies[id].cost > 0 {
         return emit_inline_body(id, input, token);
     }
@@ -1266,7 +1267,9 @@ fn bodies(mode: i64) {
         begin_block(new_block());
         for index in signature.parameter_count {
             let ty = signature.parameter_types[index];
-            let value = append_instruction(Parameter, ty, [], index, 0, signature.name);
+            let value = if index == 0 && signature.value_variant >= 0 {
+                scalar_constant(ty, value_variants[signature.value_variant].bits, signature.name)
+            } else { append_instruction(Parameter, ty, [], index, 0, signature.name) };
             bindings.push(Binding { name: signature.parameter_names[index], value: value, mutable: false });
         }
         if is_dynamic(signature.result) {

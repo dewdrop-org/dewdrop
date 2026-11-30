@@ -7,6 +7,7 @@ struct Signature {
     name: i64, parameter_count: i64, parameter_types: i64[6],
     parameter_names: i64[6], result: i64, kind: i64,
     body: i64, body_end: i64, runtime_name: const u8[:], specialization: i64 = -1, recursive_entry: bool = false,
+    value_variant: i64 = -1,
     owner: i64 = -1, receiver: bool = false, parameter_mask: i64 = 63,
     parameter_regions: u32[6] = [0; 6],
     import_module: const u8[:] = "", import_field: const u8[:] = ""
@@ -402,7 +403,8 @@ fn is_dynamic(ty: i64) -> bool {
 }
 
 fn can_trim_parameters(routine: Signature) -> bool {
-    if routine.kind != Private || routine.receiver || routine.parameter_count == 0 || is_dynamic(routine.result) {
+    if routine.kind != Private || routine.receiver || routine.value_variant >= 0 ||
+       routine.parameter_count == 0 || is_dynamic(routine.result) {
         return false;
     }
     for index in routine.parameter_count {
