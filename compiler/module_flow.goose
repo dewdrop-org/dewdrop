@@ -1,0 +1,164 @@
+// The module retains scalar locations and bounded expression summaries.
+// A function tape is released as soon as its constraints are collected.
+let ReturnLocation = 6;
+let MaxSummaryValues = 1024;
+struct ModuleCell { fact: FlowFact = FlowFact {}, first_user: i32 = -1, expression: i32 = -1 }
+struct ModuleExpression { op: u8, signed: bool, ty: i64, left: i32, right: i32 }
+var module_cells: ModuleCell[>..] = [];
+var module_locations: i32[>..] = [];
+var module_uses: FlowUse[>..] = [];
+var module_expressions: ModuleExpression[>..] = [];
+var summary_values: i32[>..<] = [];
+var summary_queue: i64[>..<] = [];
+
+fn scalar_flow_type(ty: i64) -> bool { return integer_type(ty) || ty == Bool; }
+
+fn private_result_flow(routine: Signature) -> bool {
+    return routine.kind == Private && scalar_flow_type(routine.result);
+}
+
+fn private_parameter_flow(routine: Signature, ordinal: i64) -> bool {
+    return routine.kind == Private && ordinal < routine.parameter_count && scalar_flow_type(routine.parameter_types[ordinal]);
+}
+
+fn new_module_cell() -> i32 {
+    let id = module_cells.len;
+    module_cells.push(ModuleCell {});
+    return id as i32;
+}
+
+fn module_location(routine: i64, ordinal: i64) -> i32 {
+    return module_locations[routine * 7 + ordinal];
+}
+
+fn seed_location(location: i64, fact: FlowFact) {
+    module_cells[location].fact = join_flow(module_cells[location].fact, fact);
+}
+
+fn link_locations(source: i64, target: i64) {
+    if source == target { return; }
+    module_uses.push(FlowUse { action: target as i32, next: module_cells[source].first_user });
+    module_cells[source].first_user = (module_uses.len - 1) as i32;
+}
+
+fn summary_location(value: i64) -> i32 {
+    if summary_values[value] >= 0 { return summary_values[value]; }
+    if summary_queue.len == MaxSummaryValues { return 0; } // Unknown cell.
+    let loc = new_module_cell();
+    summary_values[value] = loc;
+    summary_queue.push(value);
+    return loc;
+}
+
+fn collect_summary_value(id: i64, value: i64) {
+    let target = summary_values[value];
+    let fact = flow_facts[value];
+    if fact.kind == FlowConstant { seed_location(target, fact); return; }
+    let index = values[value].definition;
+    if index < 0 {
+        let block_id = values[value].block_id;
+        var edge = dominators[block_id].first_predecessor;
+        while edge >= 0 {
+            let predecessor = predecessors[edge];
+            if executable_edge(predecessor.block_id, block_id) {
+                let jump = tape[blocks[predecessor.block_id].end - 1];
+                invariant(jump.op == Jump && phi_positions[value] < jump.c);
+                link_locations(summary_location(edge_values[jump.b + phi_positions[value]]), target);
+            }
+            edge = predecessor.next;
+        }
+        return;
+    }
+    let node = tape[index];
+    let stored = slot_definition(index);
+    if stored >= 0 { link_locations(summary_location(stored), target); }
+    else if node.op == Rebrand && scalar_flow_type(values[operand(node, 0)].ty) {
+        link_locations(summary_location(operand(node, 0)), target);
+    } else if node.op == Parameter && private_parameter_flow(functions[id], node.a) {
+        link_locations(module_location(id, node.a), target);
+    } else if node.op == Call && private_result_flow(functions[node.a]) {
+        link_locations(module_location(node.a, ReturnLocation), target);
+    } else if cse_operation(node.op) && scalar_flow_type(values[operand(node, 0)].ty) {
+        let left = summary_location(operand(node, 0));
+        let right = if node.count == 2 { summary_location(operand(node, 1)) } else { -1 };
+        module_cells[target].expression = module_expressions.len as i32;
+        module_expressions.push(ModuleExpression {
+            op: node.op, signed: node.a == 1, ty: values[operand(node, 0)].ty, left: left, right: right
+        });
+        link_locations(left, target);
+        if right >= 0 && right != left { link_locations(right, target); }
+    } else { seed_location(target, FlowFact { kind: FlowVarying }); }
+}
+
+fn collect_module_flow(id: i64) {
+    if module_cells.len == 0 {
+        module_cells.push(ModuleCell { fact: FlowFact { kind: FlowVarying } });
+    }
+    while module_locations.len < functions.len * 7 { module_locations.push(new_module_cell()); }
+    summary_values.resize(0);
+    summary_values.resize(values.len, -1);
+    summary_queue.resize(0);
+    for node_block, index in flow_block {
+        if !executable_blocks[node_block] { continue; }
+        let node = tape[index];
+        if node.op == Call && functions[node.a].kind == Private {
+            for ordinal in functions[node.a].parameter_count {
+                if private_parameter_flow(functions[node.a], ordinal) {
+                    link_locations(summary_location(operand(node, ordinal)), module_location(node.a, ordinal));
+                }
+            }
+        } else if node.op == Return && private_result_flow(functions[id]) {
+            link_locations(summary_location(operand(node, 0)), module_location(id, ReturnLocation));
+        }
+    }
+    var head = 0;
+    while head < summary_queue.len {
+        collect_summary_value(id, summary_queue[head]);
+        head++;
+    }
+}
+
+fn module_expression_fact(expression: ModuleExpression) -> FlowFact {
+    let left = module_cells[expression.left].fact;
+    let right = if expression.right < 0 { FlowFact { kind: FlowConstant } } else { module_cells[expression.right].fact };
+    if left.kind == FlowBottom || right.kind == FlowBottom { return FlowFact {}; }
+    if left.kind != FlowConstant || right.kind != FlowConstant { return FlowFact { kind: FlowVarying }; }
+    if expression.op == Negate {
+        return FlowFact { kind: FlowConstant, bits: (0 - left.bits) & integer_mask(expression.ty) };
+    }
+    let bits, known = fold_integer(expression.op, expression.ty, expression.signed, left.bits, right.bits);
+    return FlowFact { kind: if known { FlowConstant } else { FlowVarying }, bits: bits };
+}
+
+fn solve_module_flow() {
+    var queue: i32[>..] = [];
+    for cell, location in module_cells {
+        if cell.fact.kind != FlowBottom { queue.push(location as i32); }
+    }
+    var head = 0;
+    while head < queue.len {
+        let location = queue[head];
+        head++;
+        var edge = module_cells[location].first_user;
+        while edge >= 0 {
+            let link = module_uses[edge];
+            let target = module_cells[link.action];
+            let fact = if target.expression < 0 { module_cells[location].fact }
+                       else { module_expression_fact(module_expressions[target.expression]) };
+            let next = join_flow(target.fact, fact);
+            if next != target.fact { module_cells[link.action].fact = next; queue.push(link.action); }
+            edge = link.next;
+        }
+    }
+}
+
+fn module_fact(id: i64, node: InstructionNode) -> FlowFact {
+    var location: i32 = -1;
+    if node.op == Parameter && private_parameter_flow(functions[id], node.a) {
+        location = module_location(id, node.a);
+    } else if node.op == Call && private_result_flow(functions[node.a]) {
+        location = module_location(node.a, ReturnLocation);
+    }
+    if location >= 0 && module_cells[location].fact.kind == FlowConstant { return module_cells[location].fact; }
+    return FlowFact {};
+}

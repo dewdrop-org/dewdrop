@@ -1,0 +1,159 @@
+// Aliases preserve the checked value IDs and are resolved only in the
+// lowering view. Every alias has the same type and dominates the old value.
+var value_aliases: i32[>..<] = [];
+
+struct ExpressionKey { op: u8, mode: u32, ty: i64, left: i64, right: i64 }
+
+fn hash(key: ExpressionKey) -> u64 {
+    return hash_combine(hash_combine(hash(key.op as i64), hash(key.mode as i64)),
+                        hash_combine(hash(key.ty), hash_combine(hash(key.left), hash(key.right))));
+}
+
+fn canonical_value(value: i64) -> i64 {
+    var root = value;
+    while value_aliases[root] >= 0 { root = value_aliases[root]; }
+    var current_value = value;
+    while value_aliases[current_value] >= 0 && value_aliases[current_value] != root {
+        let next = value_aliases[current_value];
+        value_aliases[current_value] = root as i32;
+        current_value = next;
+    }
+    return root;
+}
+
+fn immediate_value(value: i64) -> bool {
+    if flow_facts[value].kind != FlowConstant { return false; }
+    let index = values[value].definition;
+    // Keep an effectful call in the tape while substituting its exact result.
+    return index < 0 || optimized_tape[index].op == Call;
+}
+
+fn cse_operation(op: i64) -> bool {
+    return (op >= Add && op <= GreaterEqual) || op == BitAnd || op == BitOr || op == BitXor ||
+           op == ShiftLeft || op == ShiftRight || op == Negate || op == ShiftRightImmediate || op == KeepLowBits;
+}
+
+fn commutative_operation(op: i64) -> bool {
+    return op == Add || op == Multiply || op == Equal || op == NotEqual || op == BitAnd || op == BitOr || op == BitXor;
+}
+
+fn reuse_expression(expressions: dictionary<ExpressionKey, i64>&, added: ExpressionKey[>..<]&,
+                    result: i64, key: ExpressionKey) {
+    let available = expressions.get(key);
+    if available { value_aliases[result] = available as i32; }
+    else { expressions.insert(key, result); added.push(key); }
+}
+
+fn dominates(origin: i64, target: i64) -> bool {
+    return dominators[target].words[origin >> 6] & (1 as u64) << (origin & 63) != 0;
+}
+
+fn plan_dominating_aliases() {
+    var first_child = [-1; MaxFunctionBlocks];
+    var next_sibling = [-1; MaxFunctionBlocks];
+    for block_id in lowered_blocks {
+        if block_id == 0 { continue; }
+        var parent = 0;
+        for word in (blocks.len + 63) >> 6 {
+            var ancestors = dominators[block_id].words[word];
+            while ancestors != 0 {
+                let candidate = word * 64 + ctz(ancestors);
+                ancestors &= ancestors - 1;
+                if candidate != block_id && block_numbers[candidate] >= 0 && dominates(parent, candidate) {
+                    parent = candidate;
+                }
+            }
+        }
+        next_sibling[block_id] = first_child[parent];
+        first_child[parent] = block_id;
+    }
+    var expressions = dictionary<ExpressionKey, i64> {};
+    var added: ExpressionKey[>..<] = [];
+    var starts = [0; MaxFunctionBlocks];
+    var pending: i64[..MaxFunctionBlocks * 2] = [0];
+    while pending.len > 0 {
+        let event = pending[pending.len - 1];
+        pending.pop();
+        if event < 0 {
+            let start = starts[-1 - event];
+            for index in start..added.len { expressions.remove(added[index]); }
+            added.resize(start);
+            continue;
+        }
+        let block_id = event;
+        starts[block_id] = added.len;
+        pending.push(-1 - block_id);
+        var child = first_child[block_id];
+        while child >= 0 { pending.push(child); child = next_sibling[child]; }
+        let item = blocks[block_id];
+        for index in item.first..item.end {
+            let node = optimized_tape[index];
+            let result = instruction_info[index].result;
+            if result < 0 { continue; }
+            if node.op == Constant {
+                reuse_expression(expressions, added, result, ExpressionKey {
+                    op: node.op, mode: node.a, ty: values[result].ty, left: node.b, right: -1
+                });
+            } else if node.op == Rebrand || node.op == VectorReinterpret {
+                let input = canonical_value(operand(node, 0));
+                if same_value_storage(values[input].ty, values[result].ty) { value_aliases[result] = input as i32; }
+            } else if cse_operation(node.op) && integer_type(values[operand(node, 0)].ty) {
+                var left = canonical_value(operand(node, 0));
+                var right = if node.count == 2 { canonical_value(operand(node, 1)) } else { -1 };
+                if commutative_operation(node.op) && left > right {
+                    let swap = left;
+                    left = right;
+                    right = swap;
+                }
+                reuse_expression(expressions, added, result, ExpressionKey {
+                    op: node.op, mode: node.a, ty: values[result].ty, left: left, right: right
+                });
+            }
+        }
+    }
+}
+
+fn common_phi_input(value: i64, slot: i64, block_id: i64) -> i64 {
+    var representative = -1;
+    var edge = lowered_incoming[block_id];
+    while edge >= 0 {
+        let predecessor = lowered_predecessors[edge];
+        let jump = optimized_tape[blocks[predecessor.block_id].end - 1];
+        invariant(jump.op == Jump && slot < jump.c);
+        let input = canonical_value(edge_values[jump.b + slot]);
+        edge = predecessor.next;
+        if input == value { continue; }
+        if representative >= 0 && representative != input { return -1; }
+        representative = input;
+    }
+    if representative >= 0 {
+        let origin = values[representative].block_id;
+        invariant(same_value_storage(values[representative].ty, values[value].ty));
+        if origin != block_id && dominates(origin, block_id) {
+            return representative;
+        }
+    }
+    return -1;
+}
+
+fn plan_value_rewrites() {
+    value_aliases.resize(0);
+    value_aliases.resize(values.len, -1);
+    plan_dominating_aliases();
+    var changed = true;
+    while changed {
+        changed = false;
+        for block_id in lowered_blocks {
+            let item = blocks[block_id];
+            for slot in item.phi_count {
+                let value = phi_values[item.phi_first + slot];
+                if value_aliases[value] >= 0 || immediate_value(value) { continue; }
+                let input = common_phi_input(value, slot, block_id);
+                if input >= 0 {
+                    value_aliases[value] = input as i32;
+                    changed = true;
+                }
+            }
+        }
+    }
+}

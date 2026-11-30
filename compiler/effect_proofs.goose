@@ -1,0 +1,278 @@
+// Proofs refer to the checked, unmodified tape and the verifier's CFG.
+struct Predicate { kind: i64, left: i64, right: i64, offset: u64 = 0 }
+struct CheckSite { block_id: i64, index: i64, next: i64 }
+
+var check_sites: CheckSite[>..<] = [];
+var first_check = dictionary<Predicate, i64> {};
+
+fn hash(key: Predicate) -> u64 {
+    return hash_combine(hash(key.kind), hash_combine(hash(key.left), hash_combine(hash(key.right), hash(key.offset))));
+}
+
+fn definition(value: i64) -> InstructionNode {
+    let index = values[value].definition;
+    if index >= 0 { return tape[index]; }
+    return InstructionNode { op: Removed, count: 0, a: 0, b: 0, c: 0 };
+}
+
+fn literal_offset(value: i64) -> i64 {
+    let node = definition(value);
+    return if node.op == DataAddress { node.a } else { -1 };
+}
+
+fn literal_length(offset: i64) -> i64 {
+    let length, ok = binary::read_u32le(literal_data, offset);
+    invariant(ok && offset + 4 + length <= literal_data.len);
+    return length;
+}
+
+// Loads of the header of the same immutable sequence yield the same length.
+fn bounds_extent(value: i64) -> i64 {
+    let producer = definition(value);
+    if producer.op == Load32 && producer.a == 0 && producer.b == roots.len + 1 {
+        let base = operand(producer, 0);
+        if byte_sequence(values[base].ty) { return -1 - base; }
+    }
+    return value;
+}
+
+fn predicate(node: InstructionNode) -> Predicate {
+    if node.op == CheckNonZero { return Predicate { CheckNonZero, operand(node, 0), 0 }; }
+    if node.op == CheckTrue {
+        let value = operand(node, 0);
+        let compare = definition(value);
+        if compare.op == NotEqual {
+            let left = operand(compare, 0);
+            let right = operand(compare, 1);
+            if integer_type(values[left].ty) {
+                if zero_value(right) { return Predicate { CheckNonZero, left, 0 }; }
+                if zero_value(left) { return Predicate { CheckNonZero, right, 0 }; }
+            }
+        }
+        return Predicate { CheckNonZero, value, 0 };
+    }
+    if node.op == CheckNull { return Predicate { CheckNull, operand(node, 0), 0 }; }
+    if node.op == CheckBounds {
+        let index = operand(node, 0);
+        let extent = bounds_extent(operand(node, 1));
+        let add = definition(index);
+        if add.op == Add && values[index].ty == Int {
+            let left = operand(add, 0);
+            let right = operand(add, 1);
+            let r, known_right = known_bits(right);
+            if known_right { return Predicate { CheckBounds, left, extent, r }; }
+            let l, known_left = known_bits(left);
+            if known_left { return Predicate { CheckBounds, right, extent, l }; }
+        }
+        return Predicate { CheckBounds, index, extent };
+    }
+    if node.op == CheckDivisionOverflow { return Predicate { CheckDivisionOverflow, operand(node, 0), operand(node, 1) }; }
+    if node.op == RootCheck { return Predicate { RootCheck, operand(node, 0), node.a }; }
+    return Predicate { Removed, 0, 0 };
+}
+
+fn index_checks() {
+    first_check.clear();
+    check_sites.resize(0);
+    for item, block_id in blocks {
+        if item.first < 0 { continue; }
+        for index in item.first..item.end {
+            let key = predicate(tape[index]);
+            if key.kind == Removed { continue; }
+            let previous = first_check.get(key);
+            var next = -1;
+            if previous {
+                next = previous;
+                if check_sites[next].block_id == block_id { continue; }
+            }
+            first_check.insert(key, check_sites.len);
+            check_sites.push(CheckSite { block_id: block_id, index: index, next: next });
+        }
+    }
+}
+
+fn zero_value(value: i64) -> bool {
+    let bits, known = known_bits(value);
+    return known && bits == 0;
+}
+
+fn fixed_bounds_extent(key: Predicate) -> i64 {
+    if key.kind != CheckBounds || key.right >= 0 { return -1; }
+    let ty = values[-1 - key.right].ty;
+    return if byte_array(ty) { ty - ByteArrayBase } else { -1 };
+}
+
+fn offset_bound(left: i64, right: i64, key: Predicate) -> bool {
+    if key.left != left { return false; }
+    let bound, known_bound = known_folded_bits(right);
+    if !known_bound || bound == 0 { return false; }
+    if key.right >= 0 {
+        let limit, known_limit = known_folded_bits(key.right);
+        return known_limit && bound <= limit && key.offset <= limit - bound;
+    }
+    let size = fixed_bounds_extent(key);
+    if size < 0 { return false; }
+    let limit = size as u64;
+    return bound <= limit && key.offset <= limit - bound;
+}
+
+fn branch_proves(source: i64, target: i64, key: Predicate) -> bool {
+    let branch = tape[blocks[source].end - 1];
+    if branch.op != Branch || branch.a == branch.b { return false; }
+    let taken = branch.a == target;
+    let condition = operand(branch, 0);
+    let compare = definition(condition);
+    if key.kind == CheckNull {
+        if compare.op == IsNull { return !taken && operand(compare, 0) == key.left; }
+        if compare.op == Equal && zero_value(operand(compare, 1)) {
+            let null_test = definition(operand(compare, 0));
+            return taken && null_test.op == IsNull && operand(null_test, 0) == key.left;
+        }
+    } else if key.kind == CheckNonZero {
+        if taken && condition == key.left { return true; }
+        if (compare.op == Equal && !taken) || (compare.op == NotEqual && taken) {
+            return (operand(compare, 0) == key.left && zero_value(operand(compare, 1))) ||
+                   (operand(compare, 1) == key.left && zero_value(operand(compare, 0)));
+        }
+    } else if key.kind == CheckBounds {
+        if compare.a == 0 && ((compare.op == Less && taken) || (compare.op == GreaterEqual && !taken)) {
+            let left = operand(compare, 0);
+            let right = operand(compare, 1);
+            return (key.offset == 0 && left == key.left && bounds_extent(right) == key.right) || offset_bound(left, right, key);
+        }
+    }
+    return false;
+}
+
+fn starts_value_instance(key: Predicate, block_id: i64) -> bool {
+    if values[key.left].block_id == block_id { return true; }
+    if key.kind != CheckBounds && key.kind != CheckDivisionOverflow { return false; }
+    if fixed_bounds_extent(key) >= 0 { return false; }
+    let right = if key.right < 0 { -1 - key.right } else { key.right };
+    return values[right].block_id == block_id;
+}
+
+fn value_on_edge(value: i64, source: i64, target: i64) -> i64 {
+    if values[value].block_id != target { return value; }
+    if values[value].definition >= 0 { return -1; }
+    let jump = tape[blocks[source].end - 1];
+    let block_params = blocks[target];
+    if jump.op != Jump || jump.a != target { return -1; }
+    for slot in block_params.phi_count {
+        if phi_values[block_params.phi_first + slot] == value { return edge_values[jump.b + slot]; }
+    }
+    return -1;
+}
+
+fn predicate_on_edge(key: Predicate, source: i64, target: i64) -> Predicate {
+    let left = value_on_edge(key.left, source, target);
+    if left < 0 { return Predicate { Removed, 0, 0 }; }
+    var right = key.right;
+    if (key.kind == CheckBounds || key.kind == CheckDivisionOverflow) && fixed_bounds_extent(key) < 0 {
+        let header = right < 0;
+        right = value_on_edge(if header { -1 - right } else { right }, source, target);
+        if right < 0 { return Predicate { Removed, 0, 0 }; }
+        if header { right = -1 - right; }
+    }
+    return Predicate { key.kind, left, right, key.offset };
+}
+
+fn phi_edges_checked(block_id: i64, key: Predicate) -> bool {
+    var edge = dominators[block_id].first_predecessor;
+    var has_edge = false;
+    while edge >= 0 {
+        let predecessor = predecessors[edge];
+        let source = predecessor.block_id;
+        edge = predecessor.next;
+        if !executable_edge(source, block_id) { continue; }
+        has_edge = true;
+        let incoming = predicate_on_edge(key, source, block_id);
+        if incoming.kind == Removed { return false; }
+        let bits, known = known_bits(incoming.left);
+        let obvious = (incoming.kind == CheckNonZero && known && bits != 0) ||
+                      (incoming.kind == CheckNull && literal_offset(incoming.left) >= 0);
+        if !obvious && !paths_checked(source, blocks[source].end, incoming, false) { return false; }
+    }
+    return has_edge;
+}
+
+recursive fn paths_checked(block_id: i64, index: i64, key: Predicate, substitute_phi: bool = true) -> bool {
+    if !executable_blocks[block_id] { return false; }
+    var covered: bool[MaxFunctionBlocks] = [false; MaxFunctionBlocks];
+    let head = first_check.get(key);
+    var site = -1;
+    if head { site = head; }
+    while site >= 0 {
+        let occurrence = check_sites[site];
+        let origin = occurrence.block_id;
+        if origin == block_id {
+            if occurrence.index < index { return true; }
+        } else { covered[origin] = true; }
+        site = occurrence.next;
+    }
+    if block_id == 0 { return false; }
+    if starts_value_instance(key, block_id) { return substitute_phi && phi_edges_checked(block_id, key); }
+    // Walk backward looking for an unchecked entry path. A backedge alone
+    // cannot establish a fact for the loop's first visit.
+    var seen: bool[MaxFunctionBlocks] = [false; MaxFunctionBlocks];
+    var pending: i64[..MaxFunctionBlocks] = [block_id];
+    seen[block_id] = true;
+    var cursor = 0;
+    while cursor < pending.len {
+        let target = pending[cursor];
+        cursor++;
+        var edge = dominators[target].first_predecessor;
+        while edge >= 0 {
+            let predecessor = predecessors[edge];
+            let source = predecessor.block_id;
+            if executable_edge(source, target) && !covered[source] && !seen[source] && !branch_proves(source, target, key) {
+                if source == 0 { return false; }
+                seen[source] = true;
+                if starts_value_instance(key, source) {
+                    if !substitute_phi || !phi_edges_checked(source, key) { return false; }
+                } else { pending.push(source); }
+            }
+            edge = predecessor.next;
+        }
+    }
+    return true;
+}
+
+fn root_already_checked(node: InstructionNode, block_id: i64, index: i64) -> bool {
+    let id = operand(node, 0);
+    let reserve = definition(id);
+    if reserve.op == Call && reserve.a == rt_reserve {
+        let root, known = known_bits(operand(reserve, 0));
+        if known && root == node.a { return true; }
+    }
+    return paths_checked(block_id, index, predicate(node));
+}
+
+fn preceding_record_base(node: InstructionNode, block_id: i64, index: i64) -> i64 {
+    if index < blocks[block_id].first + 2 || !memory_store(tape[index - 1].op) { return -1; }
+    let previous = tape[index - 2];
+    // The raw store cannot change the root, its layout, or the reserved ID.
+    if previous.op == RecordAddress && previous.a == node.a && operand(previous, 0) == operand(node, 0) {
+        return instruction_info[index - 2].result;
+    }
+    return -1;
+}
+
+fn scratch_frame_is_noop(id: i64) -> bool {
+    // Private functions are reached through generated calls in an active
+    // context. Keep the entry/export checks provided by the runtime mark.
+    if functions[id].kind != Private { return false; }
+    for node, index in tape {
+        if node.op == ObjectAlloc { return false; }
+        if node.op != Call { continue; }
+        let callee = node.a;
+        if callee == rt_mark && index == values[scratch_mark].definition { continue; }
+        if callee == rt_restore && operand(node, 0) == scratch_mark { continue; }
+        if callee == rt_get || callee == rt_set || callee == rt_push || callee == rt_array_length ||
+           callee == rt_length || callee == rt_emit || callee == rt_reserve ||
+           callee == rt_power || callee == rt_power64 || callee == rt_depth ||
+           callee == rt_recur_enter || callee == rt_recur_leave { continue; }
+        return false;
+    }
+    return true;
+}

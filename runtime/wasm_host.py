@@ -1,0 +1,399 @@
+"""Wasmtime host for the Stage 1 Dewdrop profile."""
+
+import argparse
+import struct
+import sys
+import threading
+from dataclasses import dataclass
+
+import wasmtime
+
+PAGE = 65_536
+ARRAYS = 64
+ITEMS = 256
+MAX_DEPTH = 32
+ARENA_SLOTS = 256
+ARENA_HANDLE = 1 << 31
+RECURSION_LIMIT = 64
+U32_MAX = (1 << 32) - 1
+
+
+@dataclass
+class Root:
+    name: str
+    count: int = 0
+    stride: int = 0
+    capacity: int = 0
+
+
+def trap(reason):
+    raise wasmtime.Trap(reason)
+
+
+class Host:
+    def __init__(self, path):
+        config = wasmtime.Config()
+        config.wasm_multi_memory = True
+        engine = wasmtime.Engine(config)
+        module = wasmtime.Module.from_file(engine, path)
+        self.store = wasmtime.Store(engine)
+        self.roots = [
+            Root(export.name)
+            for export in module.exports
+            if isinstance(export.type, wasmtime.MemoryType) and not export.name.startswith("$")
+        ]
+        self.top = 0
+        self.recursion = 0
+        self.exit_code = 0
+        self.lengths = [0] * ARRAYS
+        self.arena_lengths = []
+        self.armed = []
+        self.output = bytearray()
+        self.owner = threading.get_ident()
+        self.running = False
+        self.poisoned = False
+        linker = wasmtime.Linker(engine)
+        for item in module.imports:
+            prefix = {"rt": "rt_", "host": "host_"}[item.module]
+            implementation = getattr(self, prefix + item.name)
+            linker.define_func(
+                item.module, item.name, item.type, self.wrap(implementation, item.type), access_caller=True
+            )
+        self.instance = linker.instantiate(self.store, module)
+        example_callback = self.instance.exports(self.store).get("on_event")
+        if example_callback is not None and example_callback(self.store, 99) != -1:
+            trap("idle callback gate failed")
+
+    @staticmethod
+    def wrap(implementation, signature):
+        def width(ty):
+            if ty == wasmtime.ValType.i32():
+                return 32
+            if ty == wasmtime.ValType.i64():
+                return 64
+            return 0
+
+        widths = tuple(width(ty) for ty in signature.params)
+        result_width = width(signature.results[0])
+
+        def invoke(caller, *args):
+            value = implementation(caller, *(arg & ((1 << bits) - 1) if bits else arg
+                                             for arg, bits in zip(args, widths)))
+            if not result_width:
+                return value
+            value &= (1 << result_width) - 1
+            return value if value < (1 << (result_width - 1)) else value - (1 << result_width)
+
+        return invoke
+
+    @staticmethod
+    def rt_power64(caller, base, exponent, signed):
+        if signed and exponent >= 1 << 63:
+            trap("negative integer exponent")
+        return pow(base, exponent, 1 << 64)
+
+    @staticmethod
+    def rt_numeric_trap(caller, reason):
+        messages = ("division by zero", "signed division overflow", "null reference", "byte index out of bounds",
+                    "assertion failed")
+        trap(messages[reason] if reason < len(messages) else "invalid check failure")
+
+    def run(self, mode=0):
+        if self.poisoned:
+            raise RuntimeError("cannot reuse a trapped context")
+        if self.running or threading.get_ident() != self.owner:
+            raise RuntimeError("invalid invocation context")
+        self.running = True
+        self.arena_lengths.clear()
+        try:
+            exports = self.instance.exports(self.store)
+            entry = exports.get("run")
+            if entry is not None:
+                result = entry(self.store, mode)
+            elif mode:
+                trap("missing executable entry")
+            else:
+                result = exports["main"](self.store)
+            if (entry is not None and result) or self.top or self.armed or self.recursion:
+                trap("top-level activation failed or leaked storage")
+        except BaseException:
+            self.poisoned = True
+            self.output.clear()
+            raise
+        finally:
+            self.running = False
+        self.exit_code = result & 255
+        output = bytes(self.output)
+        self.output.clear()
+        return output
+
+    def root(self, index):
+        if index >= len(self.roots):
+            trap("invalid root")
+        return self.roots[index]
+
+    def rt_reserve(self, caller, root, stride, capacity):
+        tape = self.root(root)
+        if not stride or not capacity or stride * capacity > 32 * PAGE:
+            trap("root extent overflow")
+        if tape.stride and (tape.stride != stride or tape.capacity != capacity):
+            trap("root layout changed")
+        if tape.count >= capacity:
+            trap("root capacity exhausted")
+        memory = caller[tape.name]
+        offset = tape.count * stride
+        pages = (offset + stride + PAGE - 1) // PAGE
+        if pages > memory.size(caller):
+            memory.grow(caller, pages - memory.size(caller))
+        memory.write(caller, bytes(stride), offset)
+        tape.stride = stride
+        tape.capacity = capacity
+        tape.count += 1
+        return tape.count - 1
+
+    def rt_check(self, caller, root, index):
+        if index >= self.root(root).count:
+            trap("invalid record ID")
+        return index
+
+    def record(self, caller, root, index, stride):
+        self.rt_check(caller, root, index)
+        tape = self.root(root)
+        if stride != tape.stride:
+            trap("root stride mismatch")
+        return caller[tape.name], index * stride
+
+    def rt_length(self, _caller, root):
+        return self.root(root).count
+
+    def rt_emit(self, caller, root, index, stride):
+        memory, offset = self.record(caller, root, index, stride)
+        if len(self.output) + stride > PAGE:
+            trap("output capacity exhausted")
+        self.output.extend(memory.read(caller, offset, offset + stride))
+        return 0
+
+    def rt_recur_enter(self, _caller):
+        if self.recursion == RECURSION_LIMIT:
+            trap("recursion limit exhausted")
+        self.recursion += 1
+        return self.recursion
+
+    def rt_recur_leave(self, _caller):
+        if not self.recursion:
+            trap("unmatched recursive frame")
+        self.recursion -= 1
+        return self.recursion
+
+    def rt_mark(self, _caller):
+        return self.top
+
+    def rt_restore(self, _caller, mark):
+        if mark > self.top:
+            trap("invalid scratch mark")
+        self.top = mark
+        return 0
+
+    def rt_array(self, _caller):
+        if self.top == ARRAYS:
+            trap("scratch capacity exhausted")
+        handle = self.top
+        self.lengths[handle] = 0
+        self.top += 1
+        return handle
+
+    def bounds(self, handle):
+        arena = bool(handle & ARENA_HANDLE)
+        lengths = self.arena_lengths if arena else self.lengths
+        index = handle & (ARENA_HANDLE - 1)
+        if index >= (len(lengths) if arena else self.top):
+            trap("expired aggregate handle" if arena else "expired array handle")
+        return lengths, index
+
+    @staticmethod
+    def address(caller, handle, offset=0):
+        name = "$arena" if handle & ARENA_HANDLE else "$scratch"
+        index = handle & (ARENA_HANDLE - 1)
+        return caller[name], (index * ITEMS + offset) * 4
+
+    def rt_object(self, caller, words, arena):
+        if words > ITEMS:
+            trap("aggregate is too large")
+        if arena:
+            if len(self.arena_lengths) == ARENA_SLOTS:
+                trap("recursive aggregate arena exhausted")
+            handle = ARENA_HANDLE | len(self.arena_lengths)
+            self.arena_lengths.append(words)
+        else:
+            handle = self.rt_array(caller)
+            self.lengths[handle] = words
+        if words:
+            memory, offset = self.address(caller, handle)
+            memory.write(caller, bytes(words * 4), offset)
+        return handle
+
+    def copy_words(self, caller, dest, offset, src, origin, words):
+        if words:
+            source, start = self.address(caller, src, origin)
+            target, destination = self.address(caller, dest, offset)
+            target.write(caller, source.read(caller, start, start + words * 4), destination)
+
+    def rt_region(self, caller, dest, offset, src, origin, words):
+        if offset + words > self.array_length(dest) or origin + words > self.array_length(src):
+            trap("invalid aggregate field extent")
+        self.copy_words(caller, dest, offset, src, origin, words)
+        return 0
+
+    @staticmethod
+    def divide(left, right, signed):
+        if not right:
+            trap("division by zero")
+        if signed:
+            left = left if left < (1 << 31) else left - (1 << 32)
+            right = right if right < (1 << 31) else right - (1 << 32)
+        quotient = abs(left) // abs(right)
+        return (-quotient if (left < 0) != (right < 0) else quotient), left, right
+
+    def rt_div(self, _caller, left, right, signed):
+        quotient, _, _ = self.divide(left, right, signed)
+        if signed and quotient > (1 << 31) - 1:
+            trap("signed division overflow")
+        return quotient & U32_MAX
+
+    def rt_rem(self, _caller, left, right, signed):
+        quotient, dividend, divisor = self.divide(left, right, signed)
+        return (dividend - quotient * divisor) & U32_MAX
+
+    def rt_power(self, _caller, base, exponent, signed):
+        if signed and exponent >= 1 << 31:
+            trap("negative integer exponent")
+        return pow(base, exponent, 1 << 32)
+
+    def rt_array_length(self, _caller, handle):
+        return self.array_length(handle)
+
+    def array_length(self, handle):
+        lengths, slot = self.bounds(handle)
+        return lengths[slot]
+
+    def rt_replace(self, caller, dest, src):
+        lengths, slot = self.bounds(dest)
+        length = self.array_length(src)
+        if dest != src:
+            self.copy_words(caller, dest, 0, src, 0, length)
+        lengths[slot] = length
+        return dest
+
+    def rt_copy(self, caller, src):
+        words = self.array_length(src)
+        dest = self.rt_object(caller, words, 1) if src & ARENA_HANDLE else self.rt_array(caller)
+        return self.rt_replace(caller, dest, src)
+
+    def rt_get(self, caller, handle, index):
+        if index >= self.array_length(handle):
+            trap("array index out of bounds")
+        memory, offset = self.address(caller, handle, index)
+        return struct.unpack("<I", memory.read(caller, offset, offset + 4))[0]
+
+    def rt_set(self, caller, handle, index, value):
+        if index >= self.array_length(handle):
+            trap("array index out of bounds")
+        self.store_item(caller, handle, index, value)
+        return value
+
+    def store_item(self, caller, handle, index, value):
+        memory, offset = self.address(caller, handle, index)
+        memory.write(caller, struct.pack("<I", value), offset)
+
+    def rt_push(self, caller, handle, value):
+        lengths, slot = self.bounds(handle)
+        length = lengths[slot]
+        if length == ITEMS:
+            trap("array capacity exhausted")
+        self.store_item(caller, handle, length, value)
+        lengths[slot] += 1
+        return length
+
+    def rt_assert(self, _caller, condition):
+        if not condition:
+            trap("assertion failed")
+        return condition
+
+    def rt_enter(self, _caller, permit):
+        if len(self.armed) == MAX_DEPTH:
+            trap("callback depth exhausted")
+        self.armed.append(bool(permit))
+        return 0
+
+    def rt_leave(self, _caller):
+        if not self.armed:
+            trap("unmatched host return")
+        self.armed.pop()
+        return 0
+
+    def rt_callback(self, _caller):
+        if (
+            threading.get_ident() != self.owner
+            or not self.running
+            or self.poisoned
+            or not self.armed
+            or not self.armed[-1]
+        ):
+            return 0
+        self.armed[-1] = False
+        return 1
+
+    def rt_depth(self, _caller):
+        return len(self.armed)
+
+    def host_host_event(self, caller, level):
+        before = self.top, len(self.armed)
+        result = caller["on_event"](caller, level)
+        if before != (self.top, len(self.armed)):
+            trap("callback leaked scratch or entry state")
+        if caller["on_event"](caller, 99) != -1:
+            trap("host entry permit reused")
+        return result & U32_MAX
+
+    def host_denied_probe(self, caller, level):
+        return caller["on_event"](caller, level) & U32_MAX
+
+    def host_host_abi(self, _caller, a, b, c, d, e, f):
+        return (a + 10 * b + 100 * c + 1000 * d + 10000 * e + 100000 * f) & U32_MAX
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("artifact")
+    parser.add_argument("--trap", choices=(1, 2), type=int)
+    parser.add_argument("--stats", action="store_true")
+    args = parser.parse_args()
+    host = Host(args.artifact)
+    if args.trap:
+        try:
+            host.run(args.trap)
+        except wasmtime.Trap as error:
+            if "assertion failed" not in str(error) or host.output:
+                raise
+            try:
+                host.run()
+            except RuntimeError as state:
+                print(f"trap: {error}. {state}", file=sys.stderr)
+                return 70
+        raise RuntimeError("runtime accepted a failed invocation")
+    try:
+        sys.stdout.buffer.write(host.run())
+    except wasmtime.Trap as error:
+        print(f"trap: {error}", file=sys.stderr)
+        return 70
+    if args.stats:
+        exports = host.instance.exports(host.store)
+        live = sum(root.count * root.stride for root in host.roots)
+        addressable = sum(exports[root.name].size(host.store) * PAGE for root in host.roots)
+        print(f"root live {live} B, addressable {addressable} B, scratch extents {PAGE} B",
+              file=sys.stderr)
+    return host.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

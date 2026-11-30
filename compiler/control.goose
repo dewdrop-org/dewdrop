@@ -1,0 +1,454 @@
+recursive fn block_value(hint: i64) -> i64 {
+    expect("{");
+    let limit = bindings.len;
+    var tail = -1;
+    while !accept("}") {
+        if current < 0 { fail(token_offset(), "unreachable statement"); }
+        tail = statement(hint);
+    }
+    bindings.resize(limit);
+    tail
+}
+
+fn value_join(state: Snapshot) -> i64 {
+    let join = new_block();
+    snapshot_phis(join, state);
+    phi_values.push(add_value(0, join, -1));
+    phi_bindings.push(-1);
+    blocks[join].phi_count++;
+    join
+}
+
+fn result_phi(join: i64) -> i64 {
+    let item = blocks[join];
+    return phi_values[item.phi_first + item.phi_count - 1];
+}
+
+fn connect_value(join: i64, state: Snapshot, value: i64, token: i64) {
+    let result = result_phi(join);
+    if values[result].ty == 0 { values[result].ty = values[value].ty; }
+    else { require_type(value, values[result].ty, token); }
+    connect_with_result(join, state, value, token);
+}
+
+fn join_current(join: i64, state: Snapshot, value: i64, token: i64) {
+    let snapshot_at_edge = snapshot(state.count);
+    connect_value(join, snapshot_at_edge, value, token);
+    saved_values.resize(state.first + state.count);
+}
+
+recursive fn if_value(hint: i64, token: i64) -> i64 {
+    let condition = typed_expression(1, 0, false, false, true);
+    let yes = new_block();
+    let no = new_block();
+    let state = snapshot(bindings.len);
+    let join = value_join(state);
+    if accept("is") {
+        if condition < 0 { fail(token, "pattern scrutinee has no value"); }
+        accept_pattern_test(boolean_value(true, token), no, token);
+        read_pattern(condition, no, state.count);
+        if accept("&&") {
+            let guard_value = typed_expression(2, Bool, false);
+            require_type(guard_value, Bool, token);
+            require_unchanged_guard(state, token);
+            branch(guard_value, yes, no, token);
+        } else { plain_jump(yes, token); }
+    } else {
+        require_type(condition, Bool, token);
+        branch(condition, yes, no, token);
+    }
+    begin_block(yes);
+    let yes_tail = block_value(hint);
+    let has_else = accept("else");
+    if current >= 0 {
+        let value = if has_else && yes_tail >= 0 { yes_tail } else { unit_value(token) };
+        join_current(join, state, value, token);
+    }
+    bindings.resize(state.count);
+    recover(state);
+    begin_block(no);
+    var no_tail = -1;
+    if has_else {
+        let expected = if hint != 0 { hint } else { values[result_phi(join)].ty };
+        if accept("if") { no_tail = if_value(expected, lexer.previous.start); }
+        else { no_tail = block_value(expected); }
+    }
+    if current >= 0 {
+        let value = if no_tail >= 0 { no_tail } else { unit_value(token) };
+        join_current(join, state, value, token);
+    }
+    saved_values.resize(state.first);
+    if values[result_phi(join)].ty == 0 { return -1; }
+    begin_block(join);
+    use_phis(join);
+    result_phi(join)
+}
+
+fn plain_jump(target: i64, token: i64) {
+    append_instruction(Jump, 0, [], target, edge_values.len, token);
+}
+
+fn boolean_value(value: bool, token: i64) -> i64 {
+    return append_instruction(Constant, Bool, [], if value { 1 } else { 0 }, 0, token);
+}
+
+fn require_unchanged_guard(state: Snapshot, token: i64) {
+    for index in state.count {
+        if bindings[index].value != saved_values[state.first + index] {
+            fail(token, "pattern guards cannot assign to outer locals");
+        }
+    }
+}
+
+fn pattern_test(value: i64, token: i64) -> i64 {
+    let reject = new_block();
+    let state = snapshot(bindings.len);
+    let join = value_join(state);
+    accept_pattern_test(boolean_value(true, token), reject, token);
+    read_pattern(value, reject, state.count);
+    bindings.resize(state.count);
+    join_current(join, state, boolean_value(true, token), token);
+    begin_block(reject);
+    join_current(join, state, boolean_value(false, token), token);
+    saved_values.resize(state.first);
+    begin_block(join);
+    use_phis(join);
+    result_phi(join)
+}
+
+fn logical_rhs(left: i64, conjunction: bool, precedence: i64, soft: bool, token: i64) -> i64 {
+    require_type(left, Bool, token);
+    let rhs = new_block();
+    let short = new_block();
+    let state = snapshot(bindings.len);
+    let join = value_join(state);
+    branch(left, if conjunction { rhs } else { short },
+           if conjunction { short } else { rhs }, token);
+    begin_block(short);
+    join_current(join, state, left, token);
+    begin_block(rhs);
+    let right = typed_expression(precedence, Bool, soft);
+    if current >= 0 {
+        require_type(right, Bool, token);
+        join_current(join, state, right, token);
+    }
+    saved_values.resize(state.first);
+    begin_block(join);
+    use_phis(join);
+    result_phi(join)
+}
+
+fn accept_pattern_test(condition: i64, reject: i64, token: i64) {
+    let matched = new_block();
+    branch(condition, matched, reject, token);
+    begin_block(matched);
+}
+
+fn wildcard_token(token: i64) -> bool {
+    let word = spelling(token);
+    return word.len > 0 && word[0] == '_';
+}
+
+fn bind_pattern(token: i64, value: i64, scope: i64) {
+    if wildcard_token(token) { return; }
+    if reserved(token) { fail(token, "reserved pattern binding"); }
+    for index in scope..bindings.len {
+        if spelling(bindings[index].name) == spelling(token) { fail(token, "duplicate pattern binding"); }
+    }
+    bindings.push(Binding { name: token, value: value, mutable: false });
+}
+
+// -2 covers the whole input. A nonnegative value covers one complete enum
+// variant. -1 indicates a test that covers only part of its input.
+recursive fn read_pattern(value: i64, reject: i64, scope: i64) -> i64 {
+    let token = token_offset();
+    let ty = values[value].ty;
+    if at_number() || at("-") || at("true") || at("false") {
+        let literal = unary(ty, false);
+        require_type(literal, ty, token);
+        let test = append_instruction(Equal, Bool, [value, literal], 0, 0, token);
+        accept_pattern_test(test, reject, token);
+        if ty == Bool { return if spelling(token) == "true" { 1 } else { 0 }; }
+        return -1;
+    }
+    if accept("(") {
+        if accept(")") {
+            if ty != Unit { fail(token, "expected a Unit pattern"); }
+            return -2;
+        }
+        if !product_type(ty) { fail(token, "product pattern requires a product value"); }
+        let form = shape_forms[shapes[ty - CompositeBase].first];
+        let complete = tuple_pattern(value, form, reject, scope, token);
+        return if complete { -2 } else { -1 };
+    }
+    let identifier = name();
+    if wildcard_token(identifier) { return -2; }
+    if !shape_type(ty) || shapes[ty - CompositeBase].declaration < 0 {
+        bind_pattern(identifier, value, scope);
+        return -2;
+    }
+    let shape = shapes[ty - CompositeBase];
+    let declaration = aggregate_decls[shape.declaration];
+    if declaration.kind == Structure {
+        if !at("{") {
+            bind_pattern(identifier, value, scope);
+            return -2;
+        }
+        if spelling(identifier) != spelling(declaration.name) { fail(identifier, "wrong struct pattern type"); }
+        if shape.array_wrapper { fail(identifier, "use field access on an array wrapper"); }
+        let complete = field_pattern(value, shape_forms[shape.first], reject, scope, token);
+        return if complete { -2 } else { -1 };
+    }
+    let qualified = accept("::");
+    if qualified && spelling(identifier) != spelling(declaration.name) {
+        fail(identifier, "wrong enum pattern type");
+    }
+    let variant = if qualified { name() } else { identifier };
+    var tag = -1;
+    for index in shape.count {
+        if spelling(shape_forms[shape.first + index].name) == spelling(variant) { tag = index; break; }
+    }
+    if tag < 0 {
+        let first = spelling(variant)[0];
+        if qualified || at("(") || at("{") || (first >= 'A' && first <= 'Z') {
+            fail(variant, "unknown enum variant");
+        }
+        bind_pattern(identifier, value, scope);
+        return -2;
+    }
+    let actual = load_slot(value, 0, Int, token);
+    let expected = constant(tag, token);
+    let test = append_instruction(Equal, Bool, [actual, expected], 0, 0, token);
+    accept_pattern_test(test, reject, token);
+    let form = shape_forms[shape.first + tag];
+    var complete = true;
+    if form.kind == TupleVariant {
+        expect("(");
+        complete = tuple_pattern(value, form, reject, scope, token);
+    } else if form.kind == NamedVariant {
+        complete = field_pattern(value, form, reject, scope, token);
+    }
+    return if complete { tag } else { -1 };
+}
+
+fn tuple_pattern(value: i64, form: ShapeForm, reject: i64, scope: i64, token: i64) -> bool {
+    var complete = true;
+    var index = 0;
+    while !at(")") {
+        if accept("...") { index = form.count; accept(","); break; }
+        if index >= form.count { fail(token_offset(), "too many tuple pattern items"); }
+        let field = shape_fields[form.first + index];
+        if read_pattern(load_member(value, field, token), reject, scope) != -2 { complete = false; }
+        index++;
+        if !accept(",") { break; }
+    }
+    if index != form.count { fail(token, "tuple pattern is missing a payload item"); }
+    expect(")");
+    complete
+}
+
+fn field_pattern(value: i64, form: ShapeForm, reject: i64, scope: i64, token: i64) -> bool {
+    expect("{");
+    var seen: bool[256] = [false; 256];
+    var count = 0;
+    var complete = true;
+    var rest = false;
+    while !accept("}") {
+        if accept("...") {
+            if rest { fail(lexer.previous.start, "duplicate rest pattern"); }
+            rest = true;
+        } else {
+            let field_token = name();
+            let slot = shape_named_field(form, field_token);
+            if seen[slot - form.first] { fail(field_token, "duplicate pattern field"); }
+            seen[slot - form.first] = true;
+            count++;
+            let member = load_member(value, shape_fields[slot], field_token);
+            if accept(":") {
+                if read_pattern(member, reject, scope) != -2 { complete = false; }
+            } else { bind_pattern(field_token, member, scope); }
+        }
+        item_end();
+    }
+    if !rest && count != form.count { fail(token, "struct pattern is missing a field"); }
+    complete
+}
+
+struct PatternChoices { otherwise: i64, all: bool, covered: bool[256] }
+var alternative_names: i64[>..<] = [];
+
+fn remember_alternative(join: i64, scope: i64) {
+    let first = phi_values.len;
+    blocks[join].phi_first = first;
+    for index in scope..bindings.len {
+        let binding = bindings[index];
+        alternative_names.push(binding.name);
+        phi_values.push(add_value(values[binding.value].ty, join, -1));
+        phi_bindings.push(index);
+    }
+    blocks[join].phi_count = phi_values.len - first;
+}
+
+fn connect_alternative(join: i64, names: i64, scope: i64, token: i64) {
+    let target = blocks[join];
+    if bindings.len - scope != target.phi_count { fail(token, "alternatives must bind the same names"); }
+    let start = edge_values.len;
+    for index in target.phi_count {
+        let match_name = spelling(alternative_names[names + index]);
+        var match_value = -1;
+        for entry in scope..bindings.len {
+            let binding = bindings[entry];
+            if spelling(binding.name) == match_name { match_value = binding.value; break; }
+        }
+        if match_value < 0 { fail(token, "alternatives must bind the same names"); }
+        require_type(match_value, values[phi_values[target.phi_first + index]].ty, token);
+        edge_values.push(match_value);
+    }
+    append_instruction(Jump, 0, [], join, start, token, target.phi_count);
+}
+
+fn pattern_choices(value: i64, scope: i64, token: i64) -> PatternChoices {
+    var result = PatternChoices { otherwise: new_block(), all: false, covered: [false; 256] };
+    let names = alternative_names.len;
+    var join = -1;
+    while true {
+        let at_pattern = token_offset();
+        accept_pattern_test(boolean_value(true, at_pattern), result.otherwise, at_pattern);
+        let coverage = read_pattern(value, result.otherwise, scope);
+        if coverage == -2 { result.all = true; }
+        if coverage >= 0 { result.covered[coverage] = true; }
+        let alternative = accept(",");
+        if join < 0 {
+            if !alternative { return result; }
+            join = new_block();
+            remember_alternative(join, scope);
+        }
+        connect_alternative(join, names, scope, token);
+        bindings.resize(scope);
+        if !alternative { break; }
+        if result.all { fail(token_offset(), "unreachable pattern alternative"); }
+        begin_block(result.otherwise);
+        result.otherwise = new_block();
+    }
+    begin_block(join);
+    let target = blocks[join];
+    for index in target.phi_count {
+        bindings.push(Binding { name: alternative_names[names + index],
+                                value: phi_values[target.phi_first + index], mutable: false });
+    }
+    alternative_names.resize(names);
+    result
+}
+
+recursive fn match_value(hint: i64, token: i64) -> i64 {
+    let value = expression(1);
+    if value < 0 { fail(token, "match scrutinee does not return a value"); }
+    let ty = values[value].ty;
+    let state = snapshot(bindings.len);
+    let join = value_join(state);
+    var covered: bool[256] = [false; 256];
+    var total = 0;
+    let form_count = if enum_type(ty) { shapes[ty - CompositeBase].count }
+                     else if ty == Bool { 2 }
+                     else { 0 };
+    var catch_all = false;
+    expect("{");
+    while !accept("}") {
+        let at_arm = token_offset();
+        if catch_all || (form_count > 0 && total == form_count) { fail(at_arm, "unreachable match arm"); }
+        let patterns = pattern_choices(value, state.count, at_arm);
+        let reject = patterns.otherwise;
+        if accept("if") {
+            let guard_value = expression(1);
+            require_type(guard_value, Bool, at_arm);
+            require_unchanged_guard(state, at_arm);
+            accept_pattern_test(guard_value, reject, at_arm);
+        } else {
+            catch_all = patterns.all;
+            for index in form_count {
+                if !patterns.covered[index] { continue; }
+                if covered[index] { fail(at_arm, "variant already covered"); }
+                covered[index] = true;
+                total++;
+            }
+        }
+        expect("=>");
+        let expected = if hint == 0 { values[result_phi(join)].ty } else { hint };
+        var tail = -1;
+        if at("{") { tail = block_value(expected); }
+        else if at("return") { statement(expected); }
+        else { tail = typed_expression(1, expected, false); }
+        if current >= 0 {
+            let result = if tail >= 0 { tail } else { unit_value(at_arm) };
+            join_current(join, state, result, at_arm);
+        }
+        item_end();
+        bindings.resize(state.count);
+        recover(state);
+        begin_block(reject);
+    }
+    if !catch_all && (form_count == 0 || total != form_count) && !empty_enum(ty) {
+        fail(token, "non-exhaustive match");
+    }
+    append_instruction(Unreachable, 0, [], 0, 0, token);
+    saved_values.resize(state.first);
+    if values[result_phi(join)].ty == 0 { return -1; }
+    begin_block(join);
+    use_phis(join);
+    result_phi(join)
+}
+
+fn empty_enum(ty: i64) -> bool {
+    return enum_type(ty) && shapes[ty - CompositeBase].count == 0;
+}
+
+fn for_statement(token: i64) {
+    let item = name();
+    expect("in");
+    let iterable = expression(1);
+    if iterable < 0 { fail(token, "iterable has no value"); }
+    let element = array_element(values[iterable].ty);
+    if element == 0 { fail(token, "for requires a scalar array"); }
+    let length = call(rt_array_length, Int, [iterable], token);
+    let outer = bindings.len;
+    bindings.push(Binding { name: -1, value: constant(0, token), mutable: true });
+    let state = snapshot(bindings.len);
+    let head = new_block();
+    let body = new_block();
+    let latch = new_block();
+    let stop = new_block();
+    let done = new_block();
+    snapshot_phis(head, state);
+    snapshot_phis(latch, state);
+    snapshot_phis(done, state);
+    connect(head, state, token);
+    begin_block(head);
+    use_phis(head);
+    let index = bindings[outer].value;
+    let more = append_instruction(Less, Bool, [index, length], 0, 0, token);
+    branch(more, body, stop, token);
+    begin_block(stop);
+    connect(done, snapshot(state.count), token);
+    saved_values.resize(state.first + state.count);
+    begin_block(body);
+    let value = call(rt_get, element, [iterable, index], token);
+    bind_pattern(item, value, state.count);
+    loops.push(Loop { header: latch, leave: done, bindings: state.count });
+    block_value(0);
+    loops.resize(loops.len - 1);
+    bindings.resize(state.count);
+    if current >= 0 { connect(latch, snapshot(state.count), token); }
+    saved_values.resize(state.first + state.count);
+    if blocks[latch].inbound > 0 {
+        begin_block(latch);
+        use_phis(latch);
+        let previous = bindings[outer].value;
+        let one = constant(1, token);
+        bindings[outer].value = append_instruction(Add, Int, [previous, one], 0, 0, token);
+        connect(head, snapshot(state.count), token);
+    }
+    saved_values.resize(state.first);
+    begin_block(done);
+    use_phis(done);
+    bindings.resize(outer);
+}

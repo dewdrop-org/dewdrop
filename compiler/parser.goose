@@ -1,0 +1,1108 @@
+var signed_literals = false;
+
+let LayoutDeclaration = 1;
+let RootDeclaration = 2;
+let FunctionDeclaration = 3;
+let GenericDeclaration = 4;
+let AggregateDeclaration = 5;
+
+struct NamedDeclaration { kind: i64, index: i64 }
+
+// Keys are interned source text. Declaration arrays keep
+// their original order for resolution and emission.
+var top_names = dictionary<const u8[:], NamedDeclaration> {};
+
+fn declaration_index(token: i64, kind: i64) -> i64 {
+    let item = top_names.get(spelling(token));
+    if item && item.kind == kind { return item.index; }
+    return -1;
+}
+
+fn declare_name(token: i64, kind: i64, index: i64) {
+    invariant(top_names.insert(spelling(token), NamedDeclaration { kind: kind, index: index }));
+}
+
+fn accept(word: const u8[:]) -> bool {
+    if !at(word) { return false; }
+    advance_token();
+    true
+}
+
+fn require_token(word: const u8[:]) {
+    if !at(word) {
+        print("expected `", word, "`");
+        fail(token_offset(), "unexpected token");
+    }
+}
+
+fn expect(word: const u8[:]) {
+    require_token(word);
+    advance_token();
+}
+
+fn item_end() {
+    if accept(";") || lexer.current.kind == End || at("}") || new_line() { return; }
+    fail(token_offset(), "expected a line break");
+}
+
+fn name() -> i64 {
+    if lexer.current.kind != Identifier { fail(token_offset(), "expected a name"); }
+    let token = token_offset();
+    advance_token();
+    token
+}
+
+struct IntegerLiteral { magnitude: u64, ty: i64 }
+
+fn integer_literal() -> IntegerLiteral {
+    let token = token_offset();
+    if lexer.current.kind != Number { fail(token, "expected decimal u32"); }
+    let word = spelling(token);
+    var magnitude: u64 = 0;
+    var last_separator = false;
+    var end = 0;
+    while end < word.len {
+        let c = word[end];
+        if c == '_' {
+            if last_separator { fail(token, "consecutive numeric separators"); }
+            last_separator = true;
+        } else if digit(c) {
+            let digit_value = c as u64 - 48;
+            if magnitude > (18446744073709551615 - digit_value) / 10 { fail(token, "integer exceeds u64"); }
+            magnitude = magnitude * 10 + digit_value;
+            last_separator = false;
+        } else { break; }
+        end++;
+    }
+    if last_separator { fail(token, "numeric separator must precede a digit"); }
+    let suffix = word[end..];
+    let ty = if suffix == "i32" { Signed }
+             else if suffix == "u32" || suffix == "U" { Int }
+             else if suffix == "u8" { ByteType }
+             else if suffix == "i64" { Int64 }
+             else if suffix == "u64" { UInt64 }
+             else { 0 };
+    if suffix.len != 0 && ty == 0 { fail(token, "unsupported integer suffix"); }
+    IntegerLiteral { magnitude: magnitude, ty: ty }
+}
+
+fn number() -> i64 {
+    let token = token_offset();
+    let literal = integer_literal();
+    if literal.magnitude > 4294967295 { fail(token, "integer exceeds u32"); }
+    advance_token();
+    return literal.magnitude as i64;
+}
+
+fn number_value(hint: i64, negative: bool) -> i64 {
+    let token = token_offset();
+    let word = spelling(token);
+    let suffix = if word.len >= 3 { word[(word.len - 3)..] } else { word[0..0] };
+    let explicit_float = suffix == "f32" || suffix == "f64";
+    let explicit_integer = suffix == "i32" || suffix == "u32" || suffix == "i64" || suffix == "u64" ||
+                           word[word.len - 1] == 'U' || (word.len >= 2 && word[(word.len - 2)..] == "u8");
+    if explicit_float || lexer.current.kind == FloatLiteral || (float_type(hint) && !explicit_integer) {
+        let ty = if suffix == "f32" { Float32 } else if suffix == "f64" { Float64 }
+                 else if float_type(hint) { hint } else { Float64 };
+        let end = word.len - (if explicit_float { 3 } else { 0 });
+        var normalized: u8[>..] = [];
+        if negative { normalized.push('-'); }
+        for i in end {
+            if word[i] == '_' {
+                if i == 0 || i + 1 == end || !digit(word[i - 1]) || !digit(word[i + 1]) {
+                    fail(token, "numeric separator must be between digits");
+                }
+            } else { normalized.push(word[i]); }
+        }
+        // Short literals cannot offset a saturated exponent, and take the
+        // standard parser's fast path without another copy.
+        var bounded: u8[>..] = [];
+        if normalized.len > 64 && !normalize_decimal(normalized, bounded) { fail(token, "invalid float literal"); }
+        let decimal = if bounded.len > 0 { bounded[..] } else { normalized[..] };
+        let value, ok = parse_flt(decimal);
+        if !ok { fail(token, "invalid float literal"); }
+        advance_token();
+        let bits = if ty == Float32 { round_f32_literal(decimal, value) as u64 } else { binary::bits_of_f64(value) };
+        return scalar_constant(ty, bits, token);
+    }
+    let literal = integer_literal();
+    let ty = if literal.ty != 0 { literal.ty } else if integer_type(hint) { hint }
+             else if signed_literals || negative { Signed } else { Int };
+    var max: u64 = 4294967295;
+    if ty == Int64 { max = 9223372036854775807 + (if negative { 1 as u64 } else { 0 as u64 }); }
+    else if ty == UInt64 { max = 18446744073709551615; }
+    else if ty == Signed { max = if negative { 2147483648 } else { 2147483647 }; }
+    else if ty == ByteType { max = 255; }
+    if literal.magnitude > max {
+        fail(token, if ty == Signed { "integer exceeds I32" } else if ty == Int64 { "integer exceeds I64" }
+                    else if ty == ByteType { "integer exceeds U8" } else { "integer exceeds u32" });
+    }
+    // Two's complement without an overflowing negation of the minimum value.
+    let bits = if negative && literal.magnitude != 0 { ~literal.magnitude + 1 } else { literal.magnitude };
+    let mask: u64 = if wide_scalar(ty) { 18446744073709551615 } else if ty == ByteType { 255 } else { 4294967295 };
+    advance_token();
+    return scalar_constant(ty, bits & mask, token);
+}
+
+fn layout_named(token: i64) -> i64 {
+    return declaration_index(token, LayoutDeclaration);
+}
+
+fn root_named(token: i64) -> i64 {
+    return declaration_index(token, RootDeclaration);
+}
+
+fn function_named(token: i64) -> i64 {
+    return declaration_index(token, FunctionDeclaration);
+}
+
+fn field_named(layout_id: i64, token: i64) -> i64 {
+    let layout = layouts[layout_id];
+    for id in layout.first..(layout.first + layout.count) {
+        if spelling(fields[id].name) == spelling(token) { return id; }
+    }
+    fail(token, "unknown field");
+    -1
+}
+
+fn builtin(word: const u8[:]) -> bool {
+    return word == "append" || word == "load" || word == "borrow" || word == "read" ||
+           word == "length" || word == "emit" || word == "size" || word == "align" ||
+           word == "offset" || word == "array" || word == "array_get" || word == "array_set" ||
+           word == "array_push" || word == "array_length" || word == "assert" || word == "depth" ||
+           code_intrinsic(word) || vector_intrinsic(word) != 0 || word == "share" || word == "signed_less";
+}
+
+fn reserved(token: i64) -> bool {
+    let word = spelling(token);
+    return builtin(word) || scalar_type(word) != 0 || word == "reinterpret" ||
+           word == "pub" || word == "mut" || word == "impl" || word == "recursive" || word == "enum" || word == "match" || word == "type" || word == "is" ||
+           word == "true" || word == "false" || word == "let" || word == "var" ||
+           word == "return" || word == "if" || word == "else" || word == "while" ||
+           word == "break" || word == "continue" || word == "for" || word == "in" || word == "const" || word == "native" ||
+           word == "record" || word == "struct" || word == "root" || word == "fn" ||
+           word == "extern" || word == "export" || word == "callback" || word == "ref" || word == "null";
+}
+
+fn check_top_name(token: i64) {
+    if reserved(token) || top_names.contains(spelling(token)) {
+        fail(token, "duplicate or reserved declaration");
+    }
+}
+
+fn read_layout() {
+    let token = name();
+    check_top_name(token);
+    expect("(");
+    let size = number();
+    expect(",");
+    let alignment = number();
+    expect(")");
+    if size == 0 || size > 65536 || alignment == 0 || alignment > size ||
+       (alignment & (alignment - 1)) != 0 || size % alignment != 0 {
+        fail(token, "invalid exact size, stride, or alignment");
+    }
+    expect("{");
+    let first = fields.len;
+    while !accept("}") {
+        let field = name();
+        expect(":");
+        let type_token = name();
+        let ty = spelling(type_token);
+        let width = if ty == "u8" { 1 } else if ty == "u16" { 2 } else if ty == "u32" { 4 }
+                    else if ty == "u64" { 8 } else { 0 };
+        if width == 0 { fail(type_token, "expected stored field type u8, u16, u32, or u64"); }
+        expect("@");
+        let offset = number();
+        if offset + width > size { fail(field, "field extends beyond its record"); }
+        for id in first..fields.len {
+            let previous = fields[id];
+            if spelling(previous.name) == spelling(field) { fail(field, "duplicate field"); }
+            if offset < previous.offset + previous.width && previous.offset < offset + width {
+                fail(field, "overlapping exact-layout fields");
+            }
+        }
+        if fields.len - first == 5 { fail(field, "at most five fixture fields per record"); }
+        fields.push(Field { name: field, width: width, offset: offset });
+        item_end();
+    }
+    if first == fields.len { fail(token, "record requires at least one field"); }
+    declare_name(token, LayoutDeclaration, layouts.len);
+    layouts.push(Layout { name: token, size: size, alignment: alignment, first: first,
+                          count: fields.len - first });
+}
+
+fn read_root() {
+    let token = name();
+    check_top_name(token);
+    expect(":");
+    let type_token = name();
+    let layout = layout_named(type_token);
+    if layout < 0 { fail(type_token, "expected an exact record type"); }
+    expect("[");
+    let capacity = number();
+    expect("]");
+    expect(";");
+    if capacity == 0 || capacity * layouts[layout].size > 32 * 65536 {
+        fail(token, "root exceeds profile capacity (32 pages)");
+    }
+    if roots.len == 8 { fail(token, "profile supports at most eight roots"); }
+    declare_name(token, RootDeclaration, roots.len);
+    roots.push(Root { name: token, layout: layout, capacity: capacity });
+}
+
+fn skip_block() {
+    require_token("{");
+    if !skip_braced() { fail(token_offset(), "unterminated block"); }
+}
+
+fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1) {
+    expect("fn");
+    let token = name();
+    if owner < 0 { check_top_name(token); }
+    else if reserved(token) && !builtin(spelling(token)) { fail(token, "reserved method name"); }
+    let type_parameters = type_parameter_list();
+    if owner >= 0 && type_parameters.count != 0 { fail(token, "method-local generics are outside this profile"); }
+    if type_parameters.count != 0 && kind != Private && kind != Public {
+        fail(token, "foreign signatures cannot have type parameters");
+    }
+    expect("(");
+    var formal_names = [0, 0, 0, 0, 0, 0];
+    var types = [0, 0, 0, 0, 0, 0];
+    var count = 0;
+    var receiver = false;
+    if !at(")") {
+        while true {
+            if count == 6 { fail(token_offset(), "at most six ABI parameters"); }
+            let parameter = name();
+            if reserved(parameter) { fail(parameter, "reserved parameter name"); }
+            for index in count {
+                if spelling(formal_names[index]) == spelling(parameter) {
+                    fail(parameter, "duplicate parameter");
+                }
+            }
+            formal_names[count] = parameter;
+            if owner >= 0 && spelling(parameter) == "self" {
+                if count != 0 { fail(parameter, "self must be the first method parameter"); }
+                receiver = true;
+                types[count] = if accept(":") { read_type() } else { owner };
+            } else {
+                expect(":");
+                types[count] = read_type();
+            }
+            count++;
+            if !accept(",") || at(")") { break; }
+        }
+    }
+    expect(")");
+    expect("->");
+    let result = read_type();
+    if kind == Public && spelling(token) == "main" && count != 0 {
+        fail(token, "public main requires zero parameters");
+    }
+    var first = -1;
+    var end = -1;
+    if kind == Host || kind == HostCallback {
+        item_end();
+    } else {
+        first = token_offset();
+        skip_block();
+        end = lexer.previous.end;
+    }
+    let signature = Signature {
+        name: token, parameter_count: count, parameter_types: types, parameter_names: formal_names,
+        result: result, kind: if type_parameters.count > 0 { Private } else { kind },
+        body: first, body_end: end, runtime_name: "", recursive_entry: recursive_entry, owner: owner, receiver: receiver
+    };
+    if type_parameters.count == 0 {
+        if owner < 0 { declare_name(token, FunctionDeclaration, functions.len); }
+        functions.push(signature);
+    } else {
+        declare_name(token, GenericDeclaration, generic_routines.len);
+        generic_routines.push(GenericRoutine { declaration: signature, names: type_parameters.names,
+                                              count: type_parameters.count });
+    }
+}
+
+fn declarations() {
+    while lexer.current.kind != End {
+        let public = accept("pub");
+        if accept("record") { read_layout(); }
+        else if accept("struct") { read_aggregate(Structure); }
+        else if accept("enum") { read_aggregate(Enumeration); }
+        else if accept("type") { read_aggregate(Alias); }
+        else if accept("impl") {
+            if public { fail(lexer.previous.start, "implementations cannot be public"); }
+            read_implementation();
+        }
+        else if accept("root") { read_root(); }
+        else if accept("extern") {
+            let kind = if accept("callback") { HostCallback } else { Host };
+            read_signature(kind);
+        } else if accept("export") { read_signature(Export); }
+        else if accept("callback") { read_signature(Callback); }
+        else if accept("recursive") { read_signature(if public { Public } else { Private }, true); }
+        else if at("fn") { read_signature(if public { Public } else { Private }); }
+        else { fail(token_offset(), "expected a declaration"); }
+    }
+    if signed_literals {
+        install_enum("Option", "enum Option<t> {\n  None\n  Some(t)\n}\n");
+        install_enum("Result", "enum Result<t, e> {\n  Ok(t)\n  Err(e)\n}\n");
+    }
+    for declaration, index in aggregate_decls {
+        if declaration.parameter_count == 0 {
+            resolve_aggregate(index, [0, 0, 0, 0, 0, 0], declaration.name);
+        }
+    }
+    for index in functions.len {
+        let item = functions[index];
+        if item.kind == Runtime { continue; }
+        var context = no_type_bindings();
+        if item.owner >= 0 {
+            let owner = resolve_type(item.owner, context);
+            context.owner = owner;
+            functions[index].owner = owner;
+            for previous in index {
+                if functions[previous].owner == owner &&
+                   spelling(functions[previous].name) == spelling(item.name) {
+                    fail(item.name, "duplicate method");
+                }
+            }
+        }
+        let local = item.kind == Private || item.kind == Public;
+        for parameter in item.parameter_count {
+            let ty = resolve_type(item.parameter_types[parameter], context);
+            if !local && (is_dynamic(ty) || byte_sequence(ty) || vector_type(ty)) {
+                fail(item.parameter_names[parameter], "foreign and exported parameters must be scalar");
+            }
+            if item.receiver && parameter == 0 && ty != context.owner {
+                fail(item.parameter_names[parameter], "self type must match its implementation");
+            }
+            functions[index].parameter_types[parameter] = ty;
+        }
+        let result = resolve_type(item.result, context);
+        if !local && (byte_sequence(result) || vector_type(result)) { fail(item.name, "foreign and exported results must be scalar"); }
+        if item.kind == Callback && result != Int { fail(item.name, "callback result must be u32"); }
+        if is_dynamic(result) && (!local || item.parameter_count == 6) {
+            fail(item.name, "dynamic result requires a local signature and a destination parameter");
+        }
+        functions[index].result = result;
+    }
+}
+
+fn install_enum(name: const u8[:], declaration: const u8[:]) {
+    if top_names.contains(name) { return; }
+    for item in functions {
+        if item.owner >= 0 && spelling(item.name) == name { return; }
+    }
+    source_suffix.push(0x0a);
+    let start = source_length();
+    source_suffix.append(declaration);
+    start_lexer(start, source_length());
+    expect("enum");
+    read_aggregate(Enumeration);
+}
+
+fn bound_name(token: i64) -> i64 {
+    let word = spelling(token);
+    var index = bindings.len;
+    while index > 0 {
+        index--;
+        if bindings[index].name >= 0 && spelling(bindings[index].name) == word { return index; }
+    }
+    -1
+}
+
+fn lookup(token: i64) -> i64 {
+    let binding = bound_name(token);
+    if binding < 0 { fail(token, "unknown local"); }
+    binding
+}
+
+fn require_type(value: i64, ty: i64, token: i64) {
+    if value < 0 || values[value].ty != ty { fail(token, "type mismatch"); }
+}
+
+fn root_argument() -> i64 {
+    let token = name();
+    let root = root_named(token);
+    if root < 0 { fail(token, "unknown tape root"); }
+    root
+}
+
+recursive fn expression(minimum: i64) -> i64 {
+    return typed_expression(minimum, 0, false);
+}
+
+struct PendingOperator { precedence: i64, token: i64, left: i64 }
+
+fn operator_precedence(word: const u8[:]) -> i64 {
+    if word == "||" { return 1; }
+    if word == "&&" { return 2; }
+    if word == "|" { return 3; }
+    if word == "^" { return 4; }
+    if word == "&" { return 5; }
+    if word == "==" || word == "!=" { return 6; }
+    if word == "<" || word == "<=" || word == ">" || word == ">=" || word == "is" { return 7; }
+    if word == "<<" || word == ">>" { return 8; }
+    if word == "+" || word == "-" { return 9; }
+    if word == "*" || word == "/" || word == "%" { return 10; }
+    if word == "**" { return 11; }
+    0
+}
+
+fn reduce_operator(pending: PendingOperator, right: i64) -> i64 {
+    let left = pending.left;
+    let token = pending.token;
+    let word = spelling(token);
+    let left_type = values[left].ty;
+    let equality = word == "==" || word == "!=";
+    if equality && byte_sequence(left_type) && byte_sequence(values[right].ty) {
+        let left_bits, left_known = known_bits(left);
+        let right_bits, right_known = known_bits(right);
+        if !(left_known && left_bits == 0) && !(right_known && right_bits == 0) {
+            fail(token, "byte sequence comparisons require a null operand");
+        }
+        let value = if left_known && left_bits == 0 { right } else { left };
+        let is_null = append_instruction(IsNull, Bool, [value], 0, 0, token);
+        if word == "==" { return is_null; }
+        let zero = scalar_constant(Bool, 0, token);
+        return append_instruction(Equal, Bool, [is_null, zero], 0, 0, token);
+    }
+    if !integer_type(left_type) && !float_type(left_type) && !(equality && left_type == Bool) {
+        fail(token, "operator requires scalar operands");
+    }
+    require_type(right, left_type, token);
+    let sign = if signed_type(left_type) { 1 } else { 0 };
+    if word == "**" {
+        if !integer_type(left_type) || left_type == ByteType { fail(token, "power requires 32- or 64-bit integers"); }
+        let mode = constant(sign, token);
+        let runtime = if wide_scalar(left_type) { rt_power64 } else { rt_power };
+        return call(runtime, left_type, [left, right, mode], token);
+    }
+    if word == "/" || word == "%" {
+        if float_type(left_type) {
+            if word == "%" { fail(token, "integer remainder requires integer operands"); }
+        } else {
+            append_instruction(CheckNonZero, 0, [right], 0, 0, token);
+            if word == "/" && sign != 0 { append_instruction(CheckDivisionOverflow, 0, [left, right], 0, 0, token); }
+        }
+        return append_instruction(if word == "/" { Divide } else { Remainder }, left_type, [left, right], sign, 0, token);
+    }
+    let op = if word == "+" { Add } else if word == "-" { Subtract }
+             else if word == "*" { Multiply } else if word == "==" { Equal }
+             else if word == "!=" { NotEqual } else if word == "<" { Less }
+             else if word == "<=" { LessEqual } else if word == ">" { Greater }
+             else if word == ">=" { GreaterEqual } else if word == "&" { BitAnd }
+             else if word == "|" { BitOr } else if word == "^" { BitXor }
+             else if word == "<<" { ShiftLeft } else { ShiftRight };
+    if float_type(left_type) && (op == BitAnd || op == BitOr || op == BitXor || op == ShiftLeft || op == ShiftRight) {
+        fail(token, "bitwise operators require integer operands");
+    }
+    let ty = if op >= Equal && op <= GreaterEqual { Bool } else { left_type };
+    append_instruction(op, ty, [left, right], sign, 0, token)
+}
+
+// Alternate between reading a value and reading an operator. Pending
+// precedences increase unless a right-associative power is pending.
+recursive fn typed_expression(minimum: i64, hint: i64, soft: bool, write_field: bool = false,
+                              stop_at_is: bool = false) -> i64 {
+    var value = unary(hint, soft, write_field);
+    if value < 0 { return -1; }
+    var stack = [PendingOperator { precedence: 0, token: 0, left: 0 }; 64];
+    var top = 0;
+    while soft || !new_line() {
+        let token = token_offset();
+        let word = spelling(token);
+        let precedence = operator_precedence(word);
+        if precedence < minimum || (stop_at_is && word == "is") { break; }
+        while top > 0 && (stack[top - 1].precedence > precedence ||
+                         (stack[top - 1].precedence == precedence && word != "**")) {
+            top--;
+            let operator = stack[top];
+            if operator.precedence == precedence && (precedence == 6 || precedence == 7) {
+                fail(token, "comparison operators cannot be chained");
+            }
+            value = reduce_operator(operator, value);
+        }
+        advance_token();
+        if word == "&&" || word == "||" {
+            value = logical_rhs(value, word == "&&", precedence + 1, soft, token);
+        } else if word == "is" {
+            value = pattern_test(value, token);
+        } else {
+            if top == stack.len { fail(token, "operator nesting exceeds 64"); }
+            stack[top] = PendingOperator { precedence: precedence, token: token, left: value };
+            top++;
+            value = unary(values[value].ty, soft);
+            if value < 0 { fail(token, "operand has no value"); }
+        }
+    }
+    while top > 0 {
+        top--;
+        value = reduce_operator(stack[top], value);
+    }
+    value
+}
+
+recursive fn unary(hint: i64, soft: bool, write_field: bool = false) -> i64 {
+    let token = token_offset();
+    if accept("-") {
+        if at_number() { return number_value(hint, true); }
+        let value = unary(hint, soft);
+        if value < 0 || (!integer_type(values[value].ty) && !float_type(values[value].ty)) {
+            fail(token, "negation requires a number");
+        }
+        return append_instruction(Negate, values[value].ty, [value], 0, 0, token);
+    }
+    if accept("+") { return unary(hint, soft); }
+    if accept("!") {
+        let value = unary(Bool, soft);
+        require_type(value, Bool, token);
+        let zero = append_instruction(Constant, Bool, [], 0, 0, token);
+        return append_instruction(Equal, Bool, [value, zero], 0, 0, token);
+    }
+    primary(hint, soft, write_field)
+}
+
+fn unit_value(token: i64) -> i64 {
+    return append_instruction(Constant, Unit, [], 0, 0, token);
+}
+
+fn int_argument() -> i64 {
+    let token = token_offset();
+    let value = typed_expression(1, Int, true);
+    require_type(value, Int, token);
+    value
+}
+
+fn layout_argument() -> i64 {
+    let token = name();
+    let layout = layout_named(token);
+    if layout < 0 { fail(token, "expected an exact record layout"); }
+    layout
+}
+
+fn read_field(root: i64, id: i64, field_token: i64, token: i64) -> i64 {
+    let layout_id = roots[root].layout;
+    let field = field_named(layout_id, field_token);
+    let reference = if values[id].ty == Int { append_instruction(RootCheck, ReferenceBase + root, [id], root, 0, token) } else { id };
+    let address = append_instruction(RecordAddress, RecordAddressType, [reference], root, field, token);
+    let stored = fields[field];
+    let op = match stored.width { 1 => Load8, 2 => Load16, 4 => Load32, _ => Load64 };
+    return append_instruction(op, if stored.width == 8 { UInt64 } else { Int }, [address], stored.offset, root, token);
+}
+
+fn tape_builtin(token: i64) -> i64 {
+    let word = spelling(token);
+    if word == "read" {
+        let reference = expression(1);
+        if reference < 0 || !owner_reference(values[reference].ty) { fail(token, "expected a tape reference"); }
+        let root = values[reference].ty - ReferenceBase;
+        expect(",");
+        return read_field(root, reference, name(), token);
+    }
+    let root = root_argument();
+    let root_value = constant(root, token);
+    if word == "length" { return call(rt_length, Int, [root_value], token); }
+    let layout = layouts[roots[root].layout];
+    let stride = constant(layout.size, token);
+    expect(",");
+    if word == "append" {
+        var contents = [0, 0, 0, 0, 0];
+        for index in layout.count {
+            if index > 0 { expect(","); }
+            let ty = if fields[layout.first + index].width == 8 { UInt64 } else { Int };
+            contents[index] = typed_expression(1, ty, true);
+            require_type(contents[index], ty, token);
+        }
+        // Validate every field before growing or modifying the destination.
+        for index in layout.count {
+            let width = fields[layout.first + index].width;
+            if width < 4 {
+                let maximum = constant(if width == 1 { 255 } else { 65535 }, token);
+                let fits = append_instruction(LessEqual, Bool, [contents[index], maximum], 0, 0, token);
+                append_instruction(CheckTrue, 0, [fits], 0, 0, token);
+            }
+        }
+        let capacity = constant(roots[root].capacity, token);
+        let id = call(rt_reserve, Int, [root_value, stride, capacity], token);
+        for index in layout.count {
+            let field = layout.first + index;
+            let stored = fields[field];
+            let address = append_instruction(RecordAddress, RecordAddressType, [id], root, field, token);
+            let op = match stored.width { 1 => Store8, 2 => Store16, 4 => Store32, _ => Store64 };
+            append_instruction(op, 0, [address, contents[index]], stored.offset, root, token);
+        }
+        return id;
+    }
+    let id = int_argument();
+    if word == "borrow" { return append_instruction(RootCheck, ReferenceBase + root, [id], root, 0, token); }
+    if word == "emit" { return call(rt_emit, Int, [root_value, id, stride], token); }
+    expect(",");
+    return read_field(root, id, name(), token);
+}
+
+fn code_intrinsic(word: const u8[:]) -> bool {
+    return word == "code_alloc" || word == "code_write_stub" || word == "code_publish" ||
+           word == "code_call" || word == "code_unlease" || word == "code_release";
+}
+
+fn native_capability(token: i64) -> i64 {
+    if !native_target { fail(token, "native code publication is unavailable in wasm32"); }
+    let word = spelling(token);
+    if word == "code_alloc" { return call(rt_code_alloc, CodePage, [], token); }
+    let handle = expression(1);
+    let execute = word == "code_call" || word == "code_unlease";
+    require_type(handle, if execute { CodeLease } else { CodePage }, token);
+    if word == "code_publish" { return call(rt_code_publish, CodeLease, [handle], token); }
+    if word == "code_unlease" { return call(rt_code_unlease, Int, [handle], token); }
+    if word == "code_release" { return call(rt_code_release, Int, [handle], token); }
+    expect(",");
+    if word == "code_call" { return call(rt_code_call, Int, [handle, int_argument()], token); }
+    let entry_token = name();
+    let entry = function_named(entry_token);
+    if spelling(entry_token) != "bridge_entry" || entry < 0 ||
+       functions[entry].kind != Export || functions[entry].parameter_count != 1 ||
+       functions[entry].parameter_types[0] != Int || functions[entry].result != Int {
+        fail(entry_token, "stub requires export fn bridge_entry(value: u32) -> u32");
+    }
+    expect(",");
+    return call(rt_code_write_stub, Int, [handle, int_argument()], token);
+}
+
+fn intrinsic(token: i64, hint: i64) -> i64 {
+    let word = spelling(token);
+    let vector_op = vector_intrinsic(word);
+    if vector_op != 0 { return parse_vector_intrinsic(vector_op, token, hint); }
+    if word == "append" || word == "load" || word == "borrow" || word == "read" ||
+       word == "length" || word == "emit" { return tape_builtin(token); }
+    if word == "size" || word == "align" || word == "offset" {
+        let layout = layout_argument();
+        if word == "size" { return constant(layouts[layout].size, token); }
+        if word == "align" { return constant(layouts[layout].alignment, token); }
+        expect(",");
+        return constant(fields[field_named(layout, name())].offset, token);
+    }
+    if word == "array" { return call(rt_array, Array, [], token); }
+    if word == "depth" { return call(rt_depth, Int, [], token); }
+    if word == "signed_less" {
+        let left = int_argument();
+        expect(",");
+        return append_instruction(Less, Bool, [left, int_argument()], 1, 0, token);
+    }
+    if word == "assert" {
+        let value = expression(1);
+        require_type(value, Bool, token);
+        append_instruction(CheckTrue, 0, [value], 0, 0, token);
+        return constant(1, token);
+    }
+    if code_intrinsic(word) { return native_capability(token); }
+    let value = expression(1);
+    if word == "share" {
+        if owner_reference(values[value].ty) {
+            fail(token, "ordinary owner reference cannot cross agents");
+        }
+        fail(token, "shared storage is unavailable in this profile");
+    }
+    let element = if value >= 0 { array_element(values[value].ty) } else { 0 };
+    if element == 0 { fail(token, "expected an array"); }
+    if word == "array_length" { return call(rt_array_length, Int, [value], token); }
+    expect(",");
+    if word == "array_push" {
+        let item = typed_expression(1, element, true);
+        require_type(item, element, token);
+        return call(rt_push, Int, [value, item], token);
+    }
+    let item = array_index();
+    if word == "array_get" { return call(rt_get, element, [value, item], token); }
+    expect(",");
+    let replacement = typed_expression(1, element, true);
+    require_type(replacement, element, token);
+    return call(rt_set, element, [value, item, replacement], token);
+}
+
+fn source_call(token: i64, hint: i64) -> i64 {
+    if builtin(spelling(token)) { return intrinsic(token, hint); }
+    let declaration = aggregate_named(token);
+    if declaration >= 0 && aggregate_decls[declaration].kind == Structure {
+        let ty = aggregate_for_constructor(declaration, hint, token);
+        if !shapes[ty - CompositeBase].array_wrapper { fail(token, "use Type::{ ... } to construct a struct"); }
+        let array = typed_expression(1, Array, true);
+        require_type(array, Array, token);
+        return append_instruction(Rebrand, ty, [array], 0, 0, token);
+    }
+    let id = function_named(token);
+    if id < 0 { fail(token, "unknown function"); }
+    resolved_call(id, token)
+}
+
+fn resolved_call(id: i64, token: i64, receiver: i64 = -1) -> i64 {
+    let signature = functions[id];
+    if signature.kind == Callback { fail(token, "callback entry may only be called by its host"); }
+    var args = [0; 6];
+    let first = if receiver >= 0 { 1 } else { 0 };
+    if receiver >= 0 { args[0] = receiver; }
+    for index in first..signature.parameter_count {
+        if index > first { expect(","); }
+        if at(")") { fail(token_offset(), "wrong number of arguments"); }
+        let arg = typed_expression(1, signature.parameter_types[index], true);
+        require_type(arg, signature.parameter_types[index], token);
+        args[index] = arg;
+    }
+    if signature.parameter_count > first { accept(","); }
+    if !at(")") { fail(token_offset(), "wrong number of arguments"); }
+    emit_source_call(id, args, token)
+}
+
+fn emit_source_call(id: i64, input: i64[6], token: i64) -> i64 {
+    let signature = functions[id];
+    var args = input;
+    var count = signature.parameter_count;
+    let result = if is_dynamic(signature.result) { alloc_value(signature.result, token) }
+                 else { -1 };
+    if result >= 0 { args[count] = result; count++; }
+
+    // Take copies only after arguments have been evaluated. The call-scoped
+    // mark is above the result destination and below every argument copy.
+    var mark = -1;
+    for index in signature.parameter_count {
+        if (index != 0 || !signature.receiver) && is_dynamic(signature.parameter_types[index]) {
+            if mark < 0 { mark = call(rt_mark, Int, [], token); }
+            args[index] = call(rt_copy, signature.parameter_types[index], [args[index]], token);
+        }
+    }
+    let foreign = signature.kind == Host || signature.kind == HostCallback;
+    if foreign {
+        let permitted = constant(if signature.kind == HostCallback { 1 } else { 0 }, token);
+        call(rt_enter, 0, [permitted], token);
+    }
+    let returned = call(id, signature.result, args[0..count], token);
+    if foreign { call(rt_leave, 0, [], token); }
+    if mark >= 0 { call(rt_restore, 0, [mark], token); }
+    return if result >= 0 { result } else { returned };
+}
+
+fn primary(hint: i64, soft: bool, write_field: bool) -> i64 {
+    let token = token_offset();
+    var value = -1;
+    if lexer.current.kind == StringLiteral || lexer.current.kind == BytesLiteral {
+        value = quoted_value(hint);
+    } else if at_number() {
+        value = number_value(hint, false);
+    } else if accept("null") {
+        value = scalar_constant(if byte_sequence(hint) { hint } else { StringType }, 0, token);
+    } else if accept("true") || accept("false") {
+        let bit = if spelling(token) == "true" { 1 } else { 0 };
+        value = append_instruction(Constant, Bool, [], bit, 0, token);
+    } else if accept("if") { value = if_value(hint, token); }
+    else if accept("match") { value = match_value(hint, token); }
+    else if accept("(") { value = product_expression(hint, token); }
+    else if accept("[") { value = if byte_array(hint) { byte_array_value(hint, token) } else { array_expression(hint, token) }; }
+    else if at("{") && shape_type(hint) {
+        let shape = shapes[hint - CompositeBase];
+        if shape.declaration < 0 || aggregate_decls[shape.declaration].kind != Structure {
+            fail(token, "an object literal requires a struct type");
+        }
+        value = alloc_value(hint, token);
+        named_constructor(value, shape_forms[shape.first], token);
+    } else {
+        let id = name();
+        let continues = soft || !new_line();
+        let qualified = continues && at("::");
+        let invocation = continues && at("(");
+        let generic = if qualified || invocation { generic_named(id) } else { -1 };
+        if continues && (qualified || at("<")) && (spelling(id) == "reinterpret" || spelling(id) == "simd_splat") {
+            value = parse_typed_vector_intrinsic(id);
+        } else if generic >= 0 {
+            if invocation { advance_token(); }
+            value = parse_generic_call(generic, hint, qualified, id);
+        } else if qualified { value = qualified_value(id, hint); }
+        else if shape_type(hint) && bound_name(id) < 0 && function_named(id) < 0 &&
+                aggregate_named(id) < 0 && !builtin(spelling(id)) &&
+                enum_type(hint) {
+            value = construct(hint, shape_named_form(hint, id), id);
+        } else if invocation {
+            advance_token();
+            value = source_call(id, hint);
+            expect(")");
+        } else { value = bindings[lookup(id)].value; }
+    }
+    while value >= 0 && (soft || !new_line()) {
+        if at(".") {
+            if byte_sequence(values[value].ty) {
+                expect(".");
+                expect("len");
+                value = byte_length(value, token);
+            } else { value = field_access(value, soft, write_field); }
+        }
+        else if accept("[") {
+            if byte_sequence(values[value].ty) {
+                let index = array_index();
+                expect("]");
+                if !new_line() && at("=") { fail(token_offset(), "byte sequences are immutable"); }
+                let length = byte_length(value, token);
+                append_instruction(CheckBounds, 0, [index, length], 0, 0, token);
+                let address = append_instruction(ByteAddress, ByteAddressType, [value, index], 0, 0, token);
+                value = append_instruction(Load8, ByteType, [address], 4, roots.len + 1, token);
+                continue;
+            }
+            let element = array_element(values[value].ty);
+            if element == 0 { fail(token_offset(), "indexing requires an array"); }
+            let index = array_index();
+            expect("]");
+            if !new_line() && accept("=") {
+                if !write_field { fail(token, "an index assignment must be a block item"); }
+                let replacement = typed_expression(1, element, false);
+                require_type(replacement, element, token);
+                call(rt_set, 0, [value, index, replacement], token);
+                return unit_value(token);
+            }
+            value = call(rt_get, element, [value, index], token);
+        } else { break; }
+    }
+    value
+}
+
+fn snapshot(count: i64) -> Snapshot {
+    let first = saved_values.len;
+    for index in count { saved_values.push(bindings[index].value); }
+    return Snapshot { first: first, count: count };
+}
+
+fn recover(snapshot: Snapshot) {
+    for index in snapshot.count { bindings[index].value = saved_values[snapshot.first + index]; }
+}
+
+fn snapshot_phis(id: i64, snap: Snapshot) {
+    let first = phi_values.len;
+    blocks[id].phi_first = first;
+    for index in snap.count {
+        if !bindings[index].mutable { continue; }
+        let value = saved_values[snap.first + index];
+        phi_values.push(add_value(values[value].ty, id, -1));
+        phi_bindings.push(index);
+    }
+    blocks[id].phi_count = phi_values.len - first;
+}
+
+fn use_phis(id: i64) {
+    let offset = blocks[id].phi_first;
+    for index in offset..(offset + blocks[id].phi_count) {
+        let binding = phi_bindings[index];
+        if binding >= 0 { bindings[binding].value = phi_values[index]; }
+    }
+}
+
+fn connect(id: i64, snap: Snapshot, token: i64) {
+    connect_with_result(id, snap, -1, token);
+}
+
+fn connect_with_result(id: i64, snap: Snapshot, result: i64, token: i64) {
+    let start = edge_values.len;
+    let first = blocks[id].phi_first;
+    let count = blocks[id].phi_count;
+    for index in first..(first + count) {
+        let binding = phi_bindings[index];
+        edge_values.push(if binding >= 0 { saved_values[snap.first + binding] } else { result });
+    }
+    append_instruction(Jump, 0, [], id, start, token, count);
+}
+
+fn finish_return(value: i64, token: i64) {
+    let result = functions[function_id].result;
+    if owner_reference(values[value].ty) { fail(token, "owner reference cannot escape in a return"); }
+    if values[value].ty == CodePage || values[value].ty == CodeLease {
+        fail(token, "native code capability cannot escape in a return");
+    }
+    require_type(value, result, token);
+    var out = value;
+    if is_dynamic(result) {
+        call(rt_replace, 0, [result_destination, value], token);
+        out = result_destination;
+    }
+    call(rt_restore, 0, [scratch_mark], token);
+    if functions[function_id].recursive_entry { call(rt_recur_leave, 0, [], token); }
+    append_instruction(Return, 0, [out], 0, 0, token);
+}
+
+fn while_statement(token: i64) {
+    let prefix = loop_prefix();
+    let state = snapshot(bindings.len);
+    let head = new_block();
+    let body = new_block();
+    let no = new_block();
+    let done = new_block();
+    snapshot_phis(head, state);
+    snapshot_phis(done, state);
+    connect(head, state, token);
+    saved_values.resize(state.first);
+    begin_block(head);
+    use_phis(head);
+    let condition = expression(1);
+    require_type(condition, Bool, token);
+    branch(condition, body, no, token);
+    begin_block(no);
+    connect(done, snapshot(state.count), token);
+    saved_values.resize(state.first);
+    begin_block(body);
+    loops.push(Loop { header: head, leave: done, bindings: state.count });
+    block_value(0);
+    loops.resize(loops.len - 1);
+    if current >= 0 { connect(head, snapshot(state.count), token); }
+    saved_values.resize(state.first);
+    if optimize_while(prefix, head, body, done, token) { return; }
+    hoist_byte_bound(prefix, head);
+    begin_block(done);
+    use_phis(done);
+}
+
+recursive fn statement(hint: i64) -> i64 {
+    let token = token_offset();
+    if accept("while") { while_statement(token); return -1; }
+    if accept("for") { for_statement(token); return -1; }
+    if accept("const") {
+        expect("if");
+        expect("native");
+        if native_target { block_value(0); } else { skip_block(); }
+        if accept("else") {
+            if native_target { skip_block(); } else { block_value(0); }
+        }
+        return -1;
+    }
+    if accept("return") {
+        let result = functions[function_id].result;
+        let value = if at(";") || at("}") || new_line() { unit_value(token) }
+                    else { typed_expression(1, result, false) };
+        item_end();
+        if current >= 0 { finish_return(value, token); }
+        return -1;
+    }
+    if accept("break") || accept("continue") {
+        if loops.len == 0 { fail(token, "loop control outside a loop"); }
+        let loop_scope = loops[loops.len - 1];
+        let state = snapshot(loop_scope.bindings);
+        let target = if spelling(token) == "break" { loop_scope.leave } else { loop_scope.header };
+        item_end();
+        connect(target, state, token);
+        saved_values.resize(state.first);
+        return -1;
+    }
+    if accept("let") || accept("var") {
+        let mutable = spelling(token) == "var" || accept("mut");
+        if at("(") {
+            if mutable { fail(token, "product bindings are immutable"); }
+            let start = let_patterns.len;
+            let destructure = read_let_tuple();
+            let ty = if accept(":") { parse_type() } else { 0 };
+            expect("=");
+            let value = typed_expression(1, ty, false);
+            if value < 0 { fail(token, "binding initializer does not return a value"); }
+            if ty != 0 { require_type(value, ty, token); }
+            bind_let_tuple(destructure, value, bindings.len);
+            let_patterns.resize(start);
+            item_end();
+            return -1;
+        }
+        let binding = name();
+        if reserved(binding) { fail(binding, "reserved local name"); }
+        var ty = 0;
+        if accept(":") { ty = parse_type(); }
+        expect("=");
+        let value = typed_expression(1, ty, false);
+        if value < 0 { fail(binding, "binding initializer does not return a value"); }
+        if ty > 0 { require_type(value, ty, binding); }
+        item_end();
+        bindings.push(Binding { name: binding, value: value, mutable: mutable });
+        return -1;
+    }
+    if lexer.current.kind == Identifier && following("=") && !lexer.next.line_break {
+        let id = lookup(name());
+        if !bindings[id].mutable { fail(token, "cannot assign to let binding"); }
+        expect("=");
+        let ty = values[bindings[id].value].ty;
+        let value = typed_expression(1, ty, false);
+        require_type(value, ty, token);
+        item_end();
+        bindings[id].value = value;
+        return -1;
+    }
+    let value = typed_expression(1, hint, false, true);
+    if accept(";") { return -1; }
+    // Stage 1 allowed adjacent statements after a complete if block.
+    if spelling(token) != "if" { item_end(); }
+    return value;
+}
+
+let CheckBodies = 0;
+let AnalyzeBodies = 1;
+let PlanBodies = 2;
+
+fn bodies(mode: i64) {
+    let declaration_types = type_spellings.len;
+    let known_signatures = functions.len;
+    var next = 0;
+    while next < (if mode == PlanBodies { routines_to_plan.len } else { functions.len }) {
+        let id = if mode == PlanBodies { routines_to_plan[next] } else { next };
+        next++;
+        if functions[id].kind < Private { continue; }
+        let signature = functions[id];
+        if signature.specialization < 0 {
+            active_types = no_type_bindings();
+            if signature.owner >= 0 { active_types.owner = signature.owner; }
+        } else { active_types = specializations[signature.specialization].context; }
+        start_lexer(signature.body, signature.body_end);
+        function_id = id;
+        begin_block(new_block());
+        for index in signature.parameter_count {
+            let ty = signature.parameter_types[index];
+            let value = append_instruction(Parameter, ty, [], index, 0, signature.name);
+            bindings.push(Binding { name: signature.parameter_names[index], value: value, mutable: false });
+        }
+        if is_dynamic(signature.result) {
+            result_destination = append_instruction(Parameter, signature.result, [],
+                                                    signature.parameter_count, 0, signature.name);
+        }
+        if signature.kind == Callback {
+            let allowed = call(rt_callback, Bool, [], signature.name);
+            let enter = new_block();
+            let reject = new_block();
+            branch(allowed, enter, reject, signature.name);
+            begin_block(reject);
+            let error = constant(4294967295, signature.name);
+            append_instruction(Return, 0, [error], 0, 0, signature.name);
+            begin_block(enter);
+        }
+        if signature.recursive_entry { call(rt_recur_enter, 0, [], signature.name); }
+        scratch_mark = call(rt_mark, Int, [], signature.name);
+        let tail = block_value(signature.result);
+        if current >= 0 {
+            if signature.result == Unit { finish_return(unit_value(lexer.previous.start), lexer.previous.start); }
+            else if tail < 0 || values[tail].ty == Unit {
+                fail(lexer.previous.start, "function can reach its end without returning");
+            } else { finish_return(tail, lexer.previous.start); }
+        }
+        invariant(lexer.current.kind == End && lexer.previous.end == signature.body_end);
+        bindings.resize(0);
+        invariant(mode < PlanBodies || functions.len == known_signatures);
+        verify_function(id, mode <= AnalyzeBodies);
+        if mode == AnalyzeBodies {
+            if can_trim_parameters(signature) {
+                fold_function(id, false, true);
+                collect_argument_flow(id);
+            } else { analyze_function_flow(id, false); }
+            collect_module_flow(id);
+        }
+        if mode == PlanBodies {
+            fold_function(id, true);
+            follow_routine_references();
+            if native_target {
+                if native_arch == NativeX64 { native_function(id); }
+                else { risc_function(id); }
+            }
+            else { wasm_function(id); }
+        }
+        release_function_ir(mode <= AnalyzeBodies);
+        invariant(type_spellings.len == declaration_types);
+    }
+}

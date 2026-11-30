@@ -1,5 +1,35 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# dewdrop
+# Dewdrop
 
-Created in [T3 Code](https://t3.codes).
+Dewdrop is an ahead-of-time compiler written in Goose. It compiles a forward-parsed, checked SSA tape to Linux x86-64, AArch64, and RV64 ELF objects or multi-memory WebAssembly modules.
+
+Build with upstream Goose v2026.4, a C compiler, and `make`. If you use mise, run `mise trust && mise install` in this checkout to select the pinned Goose release. Prefix a target with `check-` to validate a source file without emitting an object.
+
+```sh
+make
+build/dewdrop x86_64 fixtures/hard_slice.dw build/hard_slice.o
+build/dewdrop aarch64 fixtures/hard_slice.dw build/hard_slice-arm.o
+build/dewdrop riscv64 fixtures/hard_slice.dw build/hard_slice-rv.o
+build/dewdrop wasm32 fixtures/hard_slice.dw build/hard_slice.wasm
+```
+
+AArch64 uses Advanced SIMD. RV64 uses the LP64D ABI and requires RVV 1.0 with VLEN of at least 128 bits for objects that use SIMD. Add `-fp16` to select packed F16 arithmetic. The x86-64 profile requires AVX-512 FP16 and VL, AArch64 requires the FP16 extension, RV64 requires Zvfh, and Wasm requires the FP16 proposal.
+
+Run `make check-cross` with Zig, LLVM objdump, GNU readelf, and QEMU user-mode AArch64 and RV64 emulators. It links the generated objects with the Linux runtime and checks SIMD and SSA behavior, register pressure, the C ABI, and callback and trap paths.
+
+The [Dew source compatibility profile](docs/dew-syntax.md) supports structs, algebraic enums, pattern matching, and generics using the reference Dew syntax. See the [executable example](fixtures/reference.dew).
+
+Run `make check-encoders` for the standalone suite covering the broad x86, AArch64, RISC-V, and Wasm encoding APIs. See the [encoder documentation](docs/encoders.md) for dependencies, opcode coverage, and regeneration instructions.
+
+Run the checker with upstream Goose, GCC, GNU BFD ld, LLVM objdump, llvm-mc, llvm-objcopy, GNU readelf, WABT, and a Python environment with the pinned Wasmtime binding.
+
+```sh
+python3 -m venv build/check-env
+build/check-env/bin/python -m pip install -r requirements-check.txt
+make check PYTHON=build/check-env/bin/python
+```
+
+The checker compares the machine encoders against LLVM's assembler, validates a standalone Wasm module, builds the compiler twice, links and runs the native fixture, runs the Wasm fixture with Wasmtime, compares both with 48 golden bytes, runs the Dew compatibility fixture on both targets, and checks rejection and trap paths. It writes its report and artifacts to `build/`.
+
+See the [Stage 0 contract](docs/stage-0.md) for the original hard-slice grammar, ownership model, host ABI, and Slipstream reuse audit.

@@ -1,0 +1,314 @@
+let MaxFunctionBlocks = 512;
+let DominanceWords = MaxFunctionBlocks / 64;
+struct BlockDominance { words: u64[DominanceWords], first_predecessor: i64 = -1 }
+struct Predecessor { block_id: i64, next: i64 }
+
+var dominators: BlockDominance[>..<] = [];
+var predecessors: Predecessor[>..<] = [];
+
+struct CallDependencies { first_caller: i64 = -1, pending_callees: i64 = 0 }
+struct Caller { routine: i64, next: i64 }
+var dependencies: CallDependencies[>..] = [];
+var callers: Caller[>..] = [];
+
+fn needs_recursion_check(id: i64) -> bool {
+    return functions[id].kind >= Private && !functions[id].recursive_entry;
+}
+
+fn record_call(caller: i64, callee: i64) {
+    dependencies[caller].pending_callees++;
+    let first = dependencies[callee].first_caller;
+    dependencies[callee].first_caller = callers.len;
+    callers.push(Caller { routine: caller, next: first });
+}
+
+fn verify_use(id: i64, block_id: i64, instruction: i64) {
+    invariant(id >= 0 && id < values.len);
+    let value = values[id];
+    if value.block_id == block_id { invariant(value.definition < instruction); }
+    else {
+        let producer = value.block_id;
+        invariant(dominators[block_id].words[producer >> 6] & (1 as u64) << (producer & 63) != 0);
+    }
+}
+
+fn verify_edge(source_block: i64, target: i64, arity: i64) {
+    invariant(target > 0 && target < blocks.len);
+    invariant(blocks[target].first >= 0 && blocks[target].phi_count == arity);
+    let first = dominators[target].first_predecessor;
+    dominators[target].first_predecessor = predecessors.len;
+    predecessors.push(Predecessor { block_id: source_block, next: first });
+}
+
+fn verify_control_flow(name: i64) {
+    let count = blocks.len;
+    if count > MaxFunctionBlocks { fail(name, "profile supports at most 512 blocks per function"); }
+    dominators.resize(0);
+    predecessors.resize(0);
+    dominators.resize(count, BlockDominance { words: [0xffffffffffffffff; DominanceWords] });
+    dominators[0].words = [1, 0, 0, 0, 0, 0, 0, 0];
+    for item, block_id in blocks {
+        if item.first < 0 { continue; } // Both arms returned before this join.
+        invariant(item.end > item.first);
+        let tail = tape[item.end - 1];
+        if tail.op == Jump { verify_edge(block_id, tail.a, tail.c); }
+        else if tail.op == Branch {
+            verify_edge(block_id, tail.a, 0);
+            verify_edge(block_id, tail.b, 0);
+        } else { invariant(tail.op == Return || tail.op == Unreachable); }
+    }
+    let words = (count + 63) >> 6;
+    var changing = true;
+    while changing {
+        changing = false;
+        for row in 1..count {
+            if blocks[row].first < 0 { continue; }
+            var edge = dominators[row].first_predecessor;
+            invariant(edge >= 0);
+            var intersection = dominators[predecessors[edge].block_id].words;
+            edge = predecessors[edge].next;
+            while edge >= 0 {
+                let predecessor = predecessors[edge];
+                for word in words { intersection[word] &= dominators[predecessor.block_id].words[word]; }
+                edge = predecessor.next;
+            }
+            intersection[row >> 6] |= (1 as u64) << (row & 63);
+            for word in words {
+                if dominators[row].words[word] != intersection[word] {
+                    dominators[row].words[word] = intersection[word];
+                    changing = true;
+                }
+            }
+        }
+    }
+}
+
+fn verify_memory(node: InstructionNode, index: i64, block_start: i64, result: i64) {
+    invariant(index > block_start);
+    let address = operand(node, 0);
+    let base = values[address];
+    let width = memory_width(node.op);
+    if base.ty == RecordAddressType {
+        invariant(base.definition == index - 1);
+        let record_address = tape[base.definition];
+        invariant(record_address.op == RecordAddress && record_address.a == node.b);
+        let field = fields[record_address.b];
+        invariant(node.a == field.offset && width == field.width);
+        let id = values[operand(record_address, 0)];
+        let ty = if width == 8 { UInt64 } else { Int };
+        if memory_store(node.op) {
+            invariant(node.count == 2 && values[operand(node, 1)].ty == ty);
+            invariant(id.ty == Int && id.definition >= block_start);
+            let reserve = tape[id.definition];
+            invariant(reserve.op == Call && reserve.a == rt_reserve);
+            let root_constant = tape[values[operand(reserve, 0)].definition];
+            invariant(root_constant.op == Constant && root_constant.a == node.b);
+            let first_field = layouts[roots[node.b].layout].first;
+            invariant(index - id.definition == 2 * (record_address.b - first_field + 1));
+            for before in (id.definition + 1)..(index - 1) {
+                if (before - id.definition) & 1 != 0 {
+                    let earlier = tape[before];
+                    invariant(earlier.op == RecordAddress && earlier.a == node.b &&
+                              operand(earlier, 0) == operand(record_address, 0));
+                } else { invariant(memory_store(tape[before].op)); }
+            }
+        } else {
+            invariant(node.count == 1 && id.ty == ReferenceBase + node.b && values[result].ty == ty);
+        }
+    } else {
+        invariant(node.count == 1 && node.b == roots.len + 1);
+        if base.ty == ByteAddressType {
+            invariant(node.op == Load8 && node.a == 4 && base.definition == index - 1 &&
+                      tape[base.definition].op == ByteAddress && values[result].ty == ByteType);
+        } else {
+            invariant(byte_sequence(base.ty) && node.op == Load32 && node.a == 0 && values[result].ty == Int);
+            let check = tape[index - 1];
+            invariant(check.op == CheckNull && operand(check, 0) == address);
+        }
+    }
+}
+
+fn verify_byte_address(node: InstructionNode, index: i64, block_start: i64) {
+    invariant(node.count == 2 && index >= block_start + 2);
+    let bytes = operand(node, 0);
+    invariant(byte_sequence(values[bytes].ty));
+    let check = tape[index - 1];
+    invariant(check.op == CheckBounds && operand(check, 0) == operand(node, 1));
+    let length = values[operand(check, 1)];
+    invariant(length.definition == index - 2);
+    let load = tape[length.definition];
+    invariant(load.op == Load32 && operand(load, 0) == bytes);
+}
+
+fn verify_division(node: InstructionNode, index: i64, block_start: i64) {
+    invariant(node.count == 2);
+    let left = operand(node, 0);
+    let right = operand(node, 1);
+    let ty = values[left].ty;
+    invariant(ty == values[right].ty);
+    invariant(node.a == (if signed_type(ty) { 1 } else { 0 }));
+    if float_type(ty) { invariant(node.op == Divide); return; }
+    invariant(integer_type(ty));
+    let signed_division = node.op == Divide && signed_type(ty);
+    let guard_index = index - (if signed_division { 2 } else { 1 });
+    invariant(guard_index >= block_start);
+    let nonzero = tape[guard_index];
+    invariant(nonzero.op == CheckNonZero && operand(nonzero, 0) == right);
+    if signed_division {
+        let overflow = tape[index - 1];
+        invariant(overflow.op == CheckDivisionOverflow && operand(overflow, 0) == left && operand(overflow, 1) == right);
+    }
+}
+
+fn verify_function(fn_id: i64, record_calls: bool) {
+    let routine = functions[fn_id];
+    let check_calls = record_calls && !routine.recursive_entry;
+    // Parsing this body may have appended signatures for generic callees.
+    if record_calls {
+        while dependencies.len < functions.len { dependencies.push(CallDependencies {}); }
+    }
+    verify_control_flow(routine.name);
+    for block_id in blocks.len {
+        let item = blocks[block_id];
+        if item.first < 0 { continue; }
+        for index in item.first..item.end {
+            let node = tape[index];
+            let info = instruction_info[index];
+            invariant(info.source >= 0 && info.source < source_length());
+            let result = info.result as i64;
+            let a = node.a as i64;
+            let b = node.b as i64;
+            if result >= 0 {
+                invariant(values[result].block_id == block_id && values[result].definition == index);
+            }
+            for input_index in node.count { verify_use(operand(node, input_index), block_id, index); }
+            if node.op == Call {
+                invariant(a >= 0 && a < functions.len);
+                let callee = functions[a];
+                if check_calls && needs_recursion_check(a) { record_call(fn_id, a); }
+                let hidden = if is_dynamic(callee.result) { 1 } else { 0 };
+                invariant(node.count == callee.parameter_count + hidden);
+                if callee.kind != Runtime {
+                    for arg in callee.parameter_count {
+                        invariant(values[operand(node, arg)].ty == callee.parameter_types[arg]);
+                    }
+                    if hidden == 1 {
+                        invariant(values[operand(node, callee.parameter_count)].ty == callee.result);
+                    }
+                    invariant(callee.kind != Callback && values[result].ty == callee.result);
+                } else {
+                    for arg in node.count {
+                        let actual = values[operand(node, arg)].ty;
+                        let expected = callee.parameter_types[arg];
+                        invariant(!byte_sequence(actual) && wasm_type(actual) == wasm_type(expected));
+                    }
+                    if result >= 0 {
+                        let actual = values[result].ty;
+                        invariant(!byte_sequence(actual) && wasm_type(actual) == wasm_type(callee.result));
+                    }
+                    if a == rt_power || a == rt_power64 {
+                        let ty = values[operand(node, 0)].ty;
+                        let mode, known = known_bits(operand(node, 2));
+                        invariant(integer_type(ty) && ty == values[operand(node, 1)].ty && result >= 0 && values[result].ty == ty);
+                        invariant(known && mode == (if signed_type(ty) { 1 } else { 0 }));
+                    }
+                }
+            } else if vector_instruction(node.op) {
+                verify_vector(node, result);
+            } else if node.op == ReduceBytes {
+                invariant(node.count == 2 && result >= 0 && values[result].ty == ByteType && byte_reduction(a));
+                let base = operand(node, 0);
+                let length = operand(node, 1);
+                invariant(byte_sequence(values[base].ty) && values[length].ty == Int);
+                invariant(byte_loop_length(length, roots.len + 1) == base);
+            } else if node.op == Parameter {
+                invariant(block_id == 0 && node.count == 0 && result >= 0);
+                if a == routine.parameter_count {
+                    invariant(is_dynamic(routine.result) && values[result].ty == routine.result);
+                } else { invariant(a < routine.parameter_count && values[result].ty == routine.parameter_types[a]); }
+            } else if node.op == ObjectAlloc {
+                invariant(node.count == 0 && result >= 0);
+                let ty = values[result].ty;
+                invariant(shape_type(ty));
+                let shape = shapes[ty - CompositeBase];
+                invariant(!shape.array_wrapper && a == shape_words(ty) && (b == 0 || (b == 1 && shape.arena)));
+            } else if node.op == SlotLoad || node.op == SlotStore {
+                invariant(node.count == (if node.op == SlotLoad { 1 } else { 2 }));
+                let owner = values[operand(node, 0)].ty;
+                invariant(shape_type(owner) && !shapes[owner - CompositeBase].array_wrapper && a < shape_words(owner));
+                let value = if node.op == SlotLoad { result } else { operand(node, 1) };
+                invariant(value >= 0 && (node.op == SlotLoad || result < 0));
+                let ty = values[value].ty;
+                invariant(wasm_type(ty) == 0x7f && !byte_sequence(ty));
+            } else if node.op == RootCheck {
+                invariant(a < roots.len && node.count == 1);
+                invariant(values[operand(node, 0)].ty == Int && values[result].ty == ReferenceBase + a);
+            } else if node.op == RecordAddress {
+                invariant(a < roots.len && node.count == 1 && values[result].ty == RecordAddressType);
+                let layout = layouts[roots[a].layout];
+                invariant(b >= layout.first && b < layout.first + layout.count);
+                let record = values[operand(node, 0)];
+                invariant(record.ty == Int || record.ty == ReferenceBase + a);
+            } else if memory_load(node.op) || memory_store(node.op) {
+                verify_memory(node, index, item.first, result);
+            } else if node.op == DataAddress {
+                invariant(a % 4 == 0 && a + 4 <= literal_data.len && byte_sequence(values[result].ty));
+                let length, ok = binary::read_u32le(literal_data, a);
+                invariant(ok && a + 4 + length <= literal_data.len);
+                if byte_array(values[result].ty) { invariant(length == values[result].ty - ByteArrayBase); }
+            } else if node.op == CheckNull || node.op == IsNull {
+                invariant(node.count == 1 && byte_sequence(values[operand(node, 0)].ty));
+                invariant(if node.op == CheckNull { result < 0 } else { result >= 0 && values[result].ty == Bool });
+            } else if node.op == CheckTrue {
+                invariant(node.count == 1 && values[operand(node, 0)].ty == Bool);
+            } else if node.op == CheckBounds {
+                invariant(node.count == 2 && values[operand(node, 1)].ty == Int);
+                let index_type = values[operand(node, 0)].ty;
+                invariant(index_type == Int || index_type == Signed);
+            } else if node.op == ByteAddress {
+                verify_byte_address(node, index, item.first);
+            } else if node.op == Divide || node.op == Remainder {
+                verify_division(node, index, item.first);
+            } else if node.op == Branch {
+                invariant(node.count == 1 && values[operand(node, 0)].ty == Bool);
+            } else if node.op == Jump {
+                let target = blocks[a];
+                invariant(b + node.c <= edge_values.len);
+                for index_in_edge in node.c {
+                    let from = edge_values[b + index_in_edge];
+                    let to = phi_values[target.phi_first + index_in_edge];
+                    verify_use(from, block_id, index);
+                    invariant(values[to].ty == values[from].ty && values[to].block_id == a);
+                }
+            } else if node.op == Return {
+                invariant(node.count == 1);
+                let value = values[operand(node, 0)];
+                invariant(value.ty == routine.result || (routine.kind == Callback && value.ty == Int));
+            }
+        }
+    }
+}
+
+fn verify_recursion() {
+    var ready: i64[>..] = [];
+    // A cycle must cross a checked recursion entry. Count only edges between
+    // unchecked routines and work back from routines with no such callees.
+    for entry, id in dependencies {
+        if entry.pending_callees == 0 && entry.first_caller >= 0 { ready.push(id); }
+    }
+    var head = 0;
+    while head < ready.len {
+        var edge = dependencies[ready[head]].first_caller;
+        head++;
+        while edge >= 0 {
+            let caller = callers[edge];
+            dependencies[caller.routine].pending_callees--;
+            if dependencies[caller.routine].pending_callees == 0 &&
+               dependencies[caller.routine].first_caller >= 0 { ready.push(caller.routine); }
+            edge = caller.next;
+        }
+    }
+    for entry, id in dependencies {
+        if entry.pending_callees > 0 { fail(functions[id].name, "recursive call cycle requires a recursive fn"); }
+    }
+}

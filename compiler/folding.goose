@@ -1,0 +1,623 @@
+// The emitter folds only pure operations and guards proven to succeed.
+// Definitions and value IDs remain stable for the checked block graph.
+let Removed = 0;
+var optimized_tape: InstructionNode[>..<] = [];
+var dead_nodes: bool[>..<] = [];
+var live_values: bool[>..<] = [];
+var phi_positions: i64[>..<] = [];
+var pending_values: i64[>..<] = [];
+
+struct ObjectSlots { eligible: bool = true, read: u64[4] = [0; 4] }
+var object_plans: ObjectSlots[>..<] = [];
+var object_plan_index: i64[>..<] = [];
+var slot_definitions = dictionary<i64, i64> {};
+var forwarded_loads: i32[>..<] = [];
+
+fn plan_object_slots() {
+    object_plans.resize(0);
+    object_plan_index.resize(0);
+    forwarded_loads.resize(0);
+    for node, index in tape {
+        if node.op == ObjectAlloc && node.b == 0 {
+            if object_plans.len == 0 { object_plan_index.resize(values.len, -1); }
+            object_plan_index[instruction_info[index].result] = object_plans.len;
+            object_plans.push(ObjectSlots {});
+        }
+    }
+    if object_plans.len == 0 { return; }
+    for item, block_id in blocks {
+        if item.first < 0 { continue; }
+        var last_call = item.first - 1;
+        for index in item.first..item.end {
+            let node = tape[index];
+            if node.op == Call { last_call = index; }
+            for input_index in node.count {
+                let owner = operand(node, input_index);
+                let plan = object_plan_index[owner];
+                if plan < 0 { continue; }
+                // Only the original handle in its defining block can access
+                // this storage. A call may change the handle's lifetime.
+                if input_index != 0 || (node.op != SlotLoad && node.op != SlotStore) ||
+                   values[owner].block_id != block_id || values[owner].definition <= last_call {
+                    object_plans[plan].eligible = false;
+                }
+            }
+        }
+    }
+    for owner in edge_values {
+        let plan = object_plan_index[owner];
+        if plan >= 0 { object_plans[plan].eligible = false; }
+    }
+    // Each eligible allocation has its own slot definitions. Connecting a
+    // load to its reaching store also lets DCE remove unobserved storage.
+    slot_definitions.clear();
+    forwarded_loads.resize(tape.len, -1);
+    for node, index in tape {
+        if node.op != SlotLoad && node.op != SlotStore { continue; }
+        let owner = operand(node, 0);
+        let plan = object_plan_index[owner];
+        if plan < 0 || !object_plans[plan].eligible { continue; }
+        let slot = owner * 256 + node.a;
+        if node.op == SlotStore {
+            slot_definitions.insert(slot, operand(node, 1));
+        } else {
+            let stored = slot_definitions.get(slot);
+            if stored && values[stored].ty == values[instruction_info[index].result].ty {
+                forwarded_loads[index] = stored as i32;
+            } else {
+                object_plans[plan].read[node.a >> 6] |= (1 as u64) << (node.a & 63);
+            }
+        }
+    }
+}
+
+fn slot_definition(index: i64) -> i64 {
+    return if forwarded_loads.len != 0 { forwarded_loads[index] } else { -1 };
+}
+
+fn constant_node(bits: u64) -> InstructionNode {
+    return InstructionNode { op: Constant, count: 0, a: bits as! u32, b: (bits >> 32) as u32, c: 0 };
+}
+
+fn rank_slots(slots: ObjectSlots, end: i64) -> u32 {
+    var count: u32 = 0;
+    for word in (end + 63) >> 6 {
+        let remaining = end - word * 64;
+        var bits = slots.read[word];
+        if remaining < 64 { bits &= ((1 as u64) << remaining) - 1; }
+        while bits != 0 { bits &= bits - 1; count++; }
+    }
+    return count;
+}
+
+fn compact_object_access(node: InstructionNode, result: i64) -> InstructionNode {
+    if object_plans.len == 0 { return node; }
+    let owner = if node.op == ObjectAlloc { result } else { operand(node, 0) };
+    let index = object_plan_index[owner];
+    if index < 0 { return node; }
+    let plan = object_plans[index];
+    if !plan.eligible { return node; }
+    // Keep the allocation, even for zero words, to preserve capacity traps.
+    if node.op == SlotStore && plan.read[node.a >> 6] & (1 as u64) << (node.a & 63) == 0 {
+        return removed_node();
+    }
+    var rewritten = node;
+    rewritten.a = rank_slots(plan, node.a);
+    return rewritten;
+}
+
+fn known_bits(value: i64) -> u64, bool {
+    let definition = values[value].definition;
+    if definition < 0 || tape[definition].op != Constant { return 0, false; }
+    return constant_bits(tape[definition]), true;
+}
+
+fn known_folded_bits(value: i64) -> u64, bool {
+    let fact = flow_facts[value];
+    return fact.bits, fact.kind == FlowConstant;
+}
+
+fn emitted_node(index: i64) -> InstructionNode {
+    if dead_nodes[index] { return removed_node(); }
+    return optimized_tape[index];
+}
+
+fn removed_node() -> InstructionNode {
+    return InstructionNode { op: Removed, count: 0, a: 0, b: 0, c: 0 };
+}
+
+fn integer_mask(ty: i64) -> u64 {
+    if wide_scalar(ty) { return 18446744073709551615; }
+    return if ty == ByteType { 255 } else { 4294967295 };
+}
+
+fn signed_bits(ty: i64, bits: u64) -> i64 {
+    return if wide_scalar(ty) { bits as! i64 } else { bits as! i32 };
+}
+
+fn signed_minimum(ty: i64) -> u64 {
+    return if wide_scalar(ty) { 1 as u64 << 63 } else { 1 as u64 << 31 };
+}
+
+fn compare_values<T>(op: i64, left: T, right: T) -> bool {
+    return match op {
+        Equal => left == right, NotEqual => left != right,
+        Less => left < right, LessEqual => left <= right,
+        Greater => left > right, _ => left >= right
+    };
+}
+
+fn float_math<T>(op: i64, left: T, right: T) -> T {
+    return match op { Add => left + right, Subtract => left - right, Multiply => left * right, _ => left / right };
+}
+
+fn fp_fraction_bits(ty: i64) -> i64 { return if ty == Float32 { 23 } else { 52 }; }
+fn fp_max_exponent(ty: i64) -> u64 { return if ty == Float32 { 255 } else { 2047 }; }
+
+fn fp_exponent(ty: i64, bits: u64) -> u64 {
+    return (bits >> fp_fraction_bits(ty)) & fp_max_exponent(ty);
+}
+
+fn fp_comparable(ty: i64, bits: u64) -> bool {
+    let exponent = fp_exponent(ty, bits);
+    let fraction = bits & ((1 as u64 << fp_fraction_bits(ty)) - 1);
+    return (exponent != 0 && exponent != fp_max_exponent(ty)) || fraction == 0;
+}
+
+// Represent a small normal value exactly as integer units of 1/256. This
+// conservative proof avoids depending on the caller's MXCSR rounding, DAZ,
+// FTZ, or exception flags. All accepted exact results are normal and nonzero.
+fn fp_units(ty: i64, bits: u64) -> i64, bool {
+    let fraction_bits = fp_fraction_bits(ty);
+    let exponent = fp_exponent(ty, bits);
+    if exponent == 0 || exponent == fp_max_exponent(ty) { return 0, false; }
+    let bias = (fp_max_exponent(ty) >> 1) as i64;
+    let shift = (exponent as i64) - bias - fraction_bits + 8;
+    if shift > 0 || shift < -fraction_bits { return 0, false; }
+    let significand = (bits & ((1 as u64 << fraction_bits) - 1)) | (1 as u64 << fraction_bits);
+    let units = significand >> -shift;
+    if units > 16777216 || (units << -shift) != significand { return 0, false; }
+    let negative = bits & signed_minimum(ty) != 0;
+    return if negative { -(units as i64) } else { units as i64 }, true;
+}
+
+fn exact_native_float(op: i64, ty: i64, left: u64, right: u64) -> bool {
+    if op >= Equal && op <= GreaterEqual { return fp_comparable(ty, left) && fp_comparable(ty, right); }
+    let l, valid_left = fp_units(ty, left);
+    let r, valid_right = fp_units(ty, right);
+    if !valid_left || !valid_right { return false; }
+    var numerator = 0;
+    if op == Add { numerator = l + r; }
+    else if op == Subtract { numerator = l - r; }
+    else if op == Multiply { numerator = l * r; }
+    else {
+        let scaled = l * 256;
+        numerator = scaled / r;
+        if numerator * r != scaled { return false; }
+    }
+    if numerator == 0 { return false; } // Cancellation can change the sign of zero.
+    while numerator & 1 == 0 { numerator >>= 1; }
+    let max_significand = 1 << (fp_fraction_bits(ty) + 1);
+    return numerator > -max_significand && numerator < max_significand;
+}
+
+fn fold_float(op: i64, ty: i64, left: u64, right: u64) -> u64 {
+    let comparing = op >= Equal && op <= GreaterEqual;
+    if ty == Float32 {
+        let l = binary::f32_of_bits(left as! u32);
+        let r = binary::f32_of_bits(right as! u32);
+        if comparing { return if compare_values(op, l, r) { 1 } else { 0 }; }
+        return binary::bits_of_f32(float_math(op, l, r));
+    }
+    let l = binary::f64_of_bits(left);
+    let r = binary::f64_of_bits(right);
+    if comparing { return if compare_values(op, l, r) { 1 } else { 0 }; }
+    return binary::bits_of_f64(float_math(op, l, r));
+}
+
+fn fold_integer(op: i64, ty: i64, signed: bool, left: u64, right: u64) -> u64, bool {
+    let mask = integer_mask(ty);
+    let shift = (right & (if wide_scalar(ty) { 63 } else if ty == ByteType { 7 } else { 31 })) as i64;
+    if op == Divide || op == Remainder {
+        if right == 0 { return 0, false; }
+        if signed && left == signed_minimum(ty) && right == mask { return 0, op == Remainder; }
+        if signed {
+            let l = signed_bits(ty, left);
+            let r = signed_bits(ty, right);
+            // Goose's % is Euclidean. The emitted remainder truncates toward zero.
+            let quotient = l / r;
+            return ((if op == Divide { quotient } else { l - quotient * r }) as! u64) & mask, true;
+        }
+        return if op == Divide { left / right } else { left % right }, true;
+    }
+    let result = match op {
+        Add => left + right,
+        Subtract => left - right,
+        Multiply => left * right,
+        BitAnd => left & right,
+        BitOr => left | right,
+        BitXor => left ^ right,
+        ShiftLeft => left << shift,
+        ShiftRight => if signed { (signed_bits(ty, left) >> shift) as! u64 } else { left >> shift },
+        _ => block {
+            let test = if signed { compare_values(op, signed_bits(ty, left), signed_bits(ty, right)) }
+                       else { compare_values(op, left, right) };
+            if test { 1 as u64 } else { 0 as u64 }
+        }
+    };
+    return result & mask, true;
+}
+
+fn fold_power(node: InstructionNode) -> u64, bool {
+    let base, base_known = known_folded_bits(operand(node, 0));
+    let exponent, exponent_known = known_folded_bits(operand(node, 1));
+    let mode, mode_known = known_folded_bits(operand(node, 2));
+    if !base_known || !exponent_known || !mode_known { return 0, false; }
+    let ty = values[operand(node, 0)].ty;
+    if mode != 0 && signed_bits(ty, exponent) < 0 { return 0, false; }
+    var power = base;
+    var count = exponent;
+    var result: u64 = 1;
+    while count != 0 {
+        if count & 1 != 0 { result *= power; }
+        power *= power;
+        count >>= 1;
+    }
+    return result & integer_mask(ty), true;
+}
+
+fn folded_memory(node: InstructionNode) -> u64, bool {
+    let input = operand(node, 0);
+    if node.op == Load32 && node.a == 0 && node.b == roots.len + 1 && byte_sequence(values[input].ty) {
+        let offset = flow_literal(input);
+        if offset >= 0 { return literal_length(offset) as u64, true; }
+        let ty = values[input].ty;
+        // The original null check remains required unless separately proven.
+        if byte_array(ty) { return (ty - ByteArrayBase) as u64, true; }
+    } else if node.op == Load8 && node.a == 4 && node.b == roots.len + 1 {
+        let address = definition(input);
+        if address.op == ByteAddress {
+            let offset = flow_literal(operand(address, 0));
+            let index, known = known_folded_bits(operand(address, 1));
+            if offset >= 0 && known && index < (literal_length(offset) as u64) {
+                return literal_data[offset + 4 + (index as i64)], true;
+            }
+        }
+    }
+    return 0, false;
+}
+
+fn folded_bits(node: InstructionNode) -> u64, bool {
+    if node.op == Load8 || node.op == Load32 { return folded_memory(node); }
+    if node.op == Call && (node.a == rt_power || node.a == rt_power64) { return fold_power(node); }
+    let binary_op = (node.op >= Add && node.op <= GreaterEqual) ||
+                    node.op == BitAnd || node.op == BitOr || node.op == BitXor ||
+                    node.op == ShiftLeft || node.op == ShiftRight || node.op == Divide || node.op == Remainder;
+    if !binary_op && node.op != Negate && node.op != ExtractLow32 && node.op != ExtractHigh32 &&
+       node.op != Float32FromBits && node.op != Join64 && node.op != IsNull { return 0, false; }
+    let input = operand(node, 0);
+    let ty = values[input].ty;
+    if node.op == IsNull && flow_non_null(input) { return 0, true; }
+    let left, known_left = known_folded_bits(input);
+    if !known_left { return 0, false; }
+    if node.op == IsNull { return if left == 0 { 1 } else { 0 }, true; }
+    if node.op == ExtractLow32 || node.op == Float32FromBits { return left & 0xffffffff, true; }
+    if node.op == ExtractHigh32 { return left >> 32, true; }
+    if node.op == Negate {
+        if float_type(ty) { return left ^ signed_minimum(ty), true; }
+        return (0 - left) & integer_mask(ty), true;
+    }
+    let right, known_right = known_folded_bits(operand(node, 1));
+    if !known_right { return 0, false; }
+    if node.op == Join64 { return left | right << 32, true; }
+    if float_type(ty) {
+        if native_target && !exact_native_float(node.op, ty, left, right) { return 0, false; }
+        return fold_float(node.op, ty, left, right), true;
+    }
+    return fold_integer(node.op, ty, node.a == 1, left, right);
+}
+
+var possible_one_bits: u64[>..<] = [];
+
+fn node_possible_bits(node: InstructionNode, ty: i64) -> u64 {
+    let mask = integer_mask(ty);
+    if node.op == Load8 { return 255; }
+    if node.op == Load16 { return 65535; }
+    if node.op == BitAnd || node.op == BitOr || node.op == BitXor {
+        let left = upper_bound(operand(node, 0));
+        let right = upper_bound(operand(node, 1));
+        return if node.op == BitAnd { left & right } else { left | right };
+    }
+    if node.op == ShiftLeft || node.op == ShiftRight {
+        let left = upper_bound(operand(node, 0));
+        let bits, known = known_folded_bits(operand(node, 1));
+        if known {
+            let width = if wide_scalar(ty) { 64 } else if ty == ByteType { 8 } else { 32 };
+            let shift = bits & ((width - 1) as u64);
+            if node.op == ShiftLeft { return (left << shift) & mask; }
+            if node.a == 0 || left & signed_minimum(ty) == 0 { return left >> shift; }
+        }
+    }
+    return mask;
+}
+
+fn estimate_possible_bits() {
+    possible_one_bits.resize(values.len, 0);
+    for value, index in values {
+        let bits, known = known_folded_bits(index);
+        possible_one_bits[index] = if known { bits } else { integer_mask(value.ty) };
+    }
+    for node, index in tape {
+        let value = instruction_info[index].result;
+        if value >= 0 && integer_type(values[value].ty) && flow_facts[value].kind != FlowConstant {
+            possible_one_bits[value] = node_possible_bits(node, values[value].ty);
+        }
+    }
+}
+
+fn upper_bound(value: i64) -> u64 { return possible_one_bits[value]; }
+
+fn proven_guard(node: InstructionNode, block_id: i64, index: i64) -> bool {
+    let key = predicate(node);
+    if key.kind == Removed || key.kind == RootCheck { return false; }
+    let left, left_known = known_folded_bits(operand(node, 0));
+    if node.op == CheckNonZero || node.op == CheckTrue {
+        if left_known && left != 0 { return true; }
+        if node.op == CheckTrue {
+            let compare = definition(operand(node, 0));
+            if compare.op == LessEqual && compare.a == 0 && integer_type(values[operand(compare, 0)].ty) {
+                let limit, known = known_folded_bits(operand(compare, 1));
+                if known && upper_bound(operand(compare, 0)) <= limit { return true; }
+            }
+        }
+    } else if node.op == CheckNull {
+        if flow_non_null(key.left) { return true; }
+    } else if node.op == CheckBounds {
+        let length, known = known_folded_bits(operand(node, 1));
+        if known && ((left_known && left < length) || upper_bound(operand(node, 0)) < length) { return true; }
+    } else {
+        let ty = values[key.left].ty;
+        let right, right_known = known_folded_bits(operand(node, 1));
+        if (left_known && left != signed_minimum(ty)) || (right_known && right != integer_mask(ty)) { return true; }
+    }
+    return paths_checked(block_id, index, key);
+}
+
+fn scratch_call(node: InstructionNode, index: i64) -> bool {
+    if node.op != Call { return false; }
+    if node.a == rt_mark { return index == values[scratch_mark].definition; }
+    return node.a == rt_restore && operand(node, 0) == scratch_mark;
+}
+
+fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> InstructionNode {
+    let node = tape[index];
+    if node.op == Parameter {
+        let bits, known = known_folded_bits(instruction_info[index].result);
+        if known { return constant_node(bits); }
+    }
+    if node.op == Branch && executable_blocks[block_id] {
+        let condition, known = known_folded_bits(operand(node, 0));
+        if known { return jump_to(if condition != 0 { node.a } else { node.b }); }
+    }
+    if node.op == ObjectAlloc || node.op == SlotLoad || node.op == SlotStore {
+        let stored = slot_definition(index);
+        if stored >= 0 {
+            let bits, known = known_folded_bits(stored);
+            if known { return constant_node(bits); }
+            return InstructionNode { op: Rebrand, count: 1, a: 0, b: 0, c: stored as u32 };
+        }
+        return compact_object_access(node, instruction_info[index].result);
+    }
+    if (erase_frame && scratch_call(node, index)) || proven_guard(node, block_id, index) { return removed_node(); }
+    if node.op == RootCheck && root_already_checked(node, block_id, index) {
+        // The checked record ID is unchanged. Keep its reference type and ID.
+        return InstructionNode { op: Rebrand, count: 1, a: 0, b: 0, c: node.c };
+    }
+    if node.op == RecordAddress {
+        let base = preceding_record_base(node, block_id, index);
+        if base >= 0 { return InstructionNode { op: Rebrand, count: 1, a: 0, b: 0, c: base as u32 }; }
+    }
+    if instruction_info[index].result >= 0 {
+        let bits, known = folded_bits(node);
+        if known { return constant_node(bits); }
+        return integer_peephole(node);
+    }
+    return node;
+}
+
+fn can_discard(node: InstructionNode) -> bool {
+    let op = node.op;
+    if native_target && (op == VectorAdd || op == VectorSub || op == VectorMul || op == VectorDivide) &&
+       float_vector(values[operand(node, 0)].ty) { return false; }
+    if native_fp16 {
+        if op == VectorSplat && node.a == F16Vector { return false; }
+        if (op == VectorExtract || op == VectorReplace) && values[operand(node, 0)].ty == F16Vector { return false; }
+    }
+    if op == Call {
+        if node.a != rt_power && node.a != rt_power64 { return false; }
+        let mode, mode_known = known_bits(operand(node, 2));
+        if !mode_known { return false; }
+        if mode == 0 { return true; }
+        let exponent = operand(node, 1);
+        let bits, known = known_folded_bits(exponent);
+        return (known && signed_bits(values[exponent].ty, bits) >= 0) ||
+               upper_bound(exponent) < signed_minimum(values[exponent].ty);
+    }
+    // Explicit integer guards stay live when the division result is dead.
+    if (op >= Add && op <= GreaterEqual) || op == Divide || op == Remainder {
+        return !native_target || !float_type(values[operand(node, 0)].ty);
+    }
+    return op == Constant || op == DataAddress || op == ByteAddress || op == Parameter ||
+           op == Rebrand || op == IsNull || op == Negate || op == BitAnd || op == BitOr || op == BitXor ||
+           op == ShiftLeft || op == ShiftRight || op == ExtractLow32 || op == ExtractHigh32 ||
+           op == Join64 || op == Float32FromBits || op == ShiftRightImmediate || op == KeepLowBits ||
+           vector_instruction(op) || op == ReduceBytes;
+}
+
+fn demand_value(input: i64) {
+    let value = canonical_value(input);
+    if immediate_value(value) || live_values[value] { return; }
+    live_values[value] = true;
+    pending_values.push(value);
+}
+
+fn live_edge_argument(jump: InstructionNode, index: i64) -> bool {
+    return live_values[phi_values[blocks[jump.a].phi_first + index]];
+}
+
+fn remove_unused_values(collect_arguments: bool = false) {
+    live_values.resize(0);
+    live_values.resize(values.len, false);
+    pending_values.resize(0);
+    for node, index in optimized_tape {
+        if block_numbers[flow_block[index]] < 0 { continue; }
+        if can_discard(node) { continue; }
+        if collect_arguments && node.op == Call && can_trim_parameters(functions[node.a]) { continue; }
+        for input in node.count { demand_value(operand(node, input)); }
+    }
+    // Seed from effects and terminators. This also drops cycles of block
+    // arguments and pure producers that have no path to an observable use.
+    var cursor = 0;
+    while cursor < pending_values.len {
+        let value = pending_values[cursor];
+        cursor++;
+        let definition = values[value].definition;
+        if definition >= 0 {
+            let node = optimized_tape[definition];
+            if collect_arguments && node.op == Call && can_trim_parameters(functions[node.a]) { continue; }
+            for input in node.count { demand_value(operand(node, input)); }
+        } else {
+            var edge = lowered_incoming[values[value].block_id];
+            while edge >= 0 {
+                let predecessor = lowered_predecessors[edge];
+                let jump = optimized_tape[blocks[predecessor.block_id].end - 1];
+                invariant(jump.op == Jump && phi_positions[value] < jump.c);
+                demand_value(edge_values[jump.b + phi_positions[value]]);
+                edge = predecessor.next;
+            }
+        }
+    }
+    for node, index in optimized_tape {
+        let result = instruction_info[index].result;
+        dead_nodes[index] = block_numbers[flow_block[index]] < 0 ||
+                            (result >= 0 && !live_values[result] && can_discard(node));
+    }
+}
+
+fn rewrite_call_arguments(node: InstructionNode) -> InstructionNode {
+    let mask = functions[node.a].parameter_mask;
+    if mask == 63 { return node; }
+    var call = node;
+    call.count = 0;
+    call.c = inputs.len as u32;
+    for ordinal in node.count {
+        if parameter_kept(mask, ordinal) {
+            inputs.push(operand(node, ordinal) as u32);
+            call.count++;
+        }
+    }
+    return call;
+}
+
+fn rewrite_parameter(node: InstructionNode, mask: i64) -> InstructionNode {
+    if mask == 63 { return node; }
+    if !parameter_kept(mask, node.a) { return removed_node(); }
+    var parameter = node;
+    parameter.a = 0;
+    for ordinal in node.a {
+        if parameter_kept(mask, ordinal) { parameter.a++; }
+    }
+    return parameter;
+}
+
+fn verify_call_arguments(original: InstructionNode, node: InstructionNode) {
+    invariant(node.op == Call && node.a == original.a && node.b == original.b);
+    let routine = functions[node.a];
+    invariant(can_trim_parameters(routine) && node.count == abi_signature(routine).parameter_count);
+    var argument = 0;
+    for ordinal in original.count {
+        if parameter_kept(routine.parameter_mask, ordinal) {
+            invariant(argument < node.count && operand(original, ordinal) == operand(node, argument));
+            argument++;
+        }
+    }
+    invariant(argument == node.count);
+}
+
+fn verify_rewrites(id: i64, trim: bool) {
+    plan_object_slots();
+    let erase_frame = scratch_frame_is_noop(id);
+    for block_id in lowered_blocks {
+        let item = blocks[block_id];
+        for index in item.first..item.end {
+            let node = optimized_tape[index];
+            let original = tape[index];
+            if node != original {
+                let expected = candidate_rewrite(index, block_id, erase_frame);
+                if trim && expected.op == Call { verify_call_arguments(expected, node); }
+                else if trim && expected.op == Parameter {
+                    invariant(node == rewrite_parameter(expected, functions[id].parameter_mask));
+                } else { invariant(node == threaded_node(expected)); }
+            }
+            if dead_nodes[index] { invariant(can_discard(node)); continue; }
+            for input in node.count { verify_emitted_value(operand(node, input), block_id, index); }
+            if node.op == Jump {
+                for edge in node.c {
+                    if live_edge_argument(node, edge) { verify_emitted_value(edge_values[node.b + edge], block_id, index); }
+                }
+            }
+        }
+    }
+}
+
+fn verify_emitted_value(input: i64, block_id: i64, index: i64) {
+    let value = canonical_value(input);
+    invariant(same_value_storage(values[value].ty, values[input].ty));
+    verify_use(value, block_id, index);
+    if immediate_value(value) { return; }
+    let producer = values[value].definition;
+    if producer >= 0 { invariant(emitted_node(producer).op != Removed); }
+    else { invariant(live_values[value]); }
+}
+
+fn analyze_function_flow(id: i64, use_module_facts: bool) {
+    plan_object_slots();
+    phi_positions.resize(values.len, 0);
+    for item in blocks {
+        for index in item.phi_count { phi_positions[phi_values[item.phi_first + index]] = index; }
+    }
+    propagate_flow(id, use_module_facts);
+}
+
+fn fold_function(id: i64, trim: bool, collect_arguments: bool = false) {
+    index_checks();
+    analyze_function_flow(id, trim);
+    estimate_possible_bits();
+    optimized_tape.resize(0);
+    optimized_tape.append(tape[..]);
+    dead_nodes.resize(0);
+    dead_nodes.resize(tape.len, false);
+    let erase_frame = scratch_frame_is_noop(id);
+    for item, block_id in blocks {
+        if item.first < 0 { continue; }
+        for index in item.first..item.end {
+            var node = candidate_rewrite(index, block_id, erase_frame);
+            if trim {
+                if node.op == Call { node = rewrite_call_arguments(node); }
+                else if node.op == Parameter { node = rewrite_parameter(node, functions[id].parameter_mask); }
+            }
+            optimized_tape[index] = node;
+        }
+    }
+    rebuild_lowered_cfg();
+    plan_value_rewrites();
+    remove_unused_values(collect_arguments);
+    if collect_arguments { return; }
+    if thread_empty_blocks() {
+        rebuild_lowered_cfg(true);
+        remove_unused_values();
+    }
+    verify_rewrites(id, trim);
+}
+
+
