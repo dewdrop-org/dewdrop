@@ -338,8 +338,8 @@ class Checker:
         return output
 
     def compile(self, source, name, target, compiler=None):
-        output = self.work / (name + (".wasm" if target.startswith("wasm32") else ".o"))
-        out, _, sample = self.run(compiler or self.compiler, target, source, output, measured=True)
+        output = self.work / (name + (".wasm" if target.startswith("wasm32-") else ".o"))
+        out, _, sample = self.run(compiler or self.compiler, f"-Dtarget={target}", source, output, measured=True)
         if source == FIXTURE and name == "hard_slice":
             telemetry = out.decode().splitlines()[-1]
             if not telemetry.startswith("parser lookahead 1,"):
@@ -366,7 +366,7 @@ class Checker:
             source = self.file(f"lexing-{repeats}",
                                "fn small()->u32 { const if native {} else { // }\r"
                                + "{ " + "x;" * repeats + " // {{{\r\n} } return 42; }")
-            output, _, _ = self.run(self.compiler, "check-x86_64", source)
+            output, _, _ = self.run(self.compiler, "--check", "-Dtarget=x86_64", source)
             summary = output.decode().splitlines()[-1].partition(", source ")[0]
             counts.append(summary)
         if counts[0] != counts[1]:
@@ -374,7 +374,7 @@ class Checker:
 
     def check_streaming_parser(self):
         # Repeating identical bodies changes module size without growing the function arenas.
-        for target in ("x86_64", "wasm32"):
+        for target in ("x86_64", "wasm32-unknown"):
             peaks = []
             for count in (1, 140):
                 label = f"streaming-{count}"
@@ -384,14 +384,14 @@ class Checker:
                 )
                 source = self.file(label, bodies + "\nextern fn unused(x:u32)->u32;\n"
                                    "fn identity<t>(value:t)->t { return value; }")
-                artifact = self.work / (label + (".wasm" if target == "wasm32" else ".o"))
-                output, _, _ = self.run(self.compiler, target, source, artifact)
+                artifact = self.work / (label + (".wasm" if target == "wasm32-unknown" else ".o"))
+                output, _, _ = self.run(self.compiler, f"-Dtarget={target}", source, artifact)
                 telemetry = output.decode().splitlines()[-1]
                 if ", node size 16 B, " not in telemetry:
                     raise AssertionError(f"unexpected instruction node size: {telemetry}")
                 _, _, peak = telemetry.partition(", peak function IR ")
                 peaks.append(int(peak.split(" B", 1)[0]))
-                if target == "wasm32":
+                if target == "wasm32-unknown":
                     self.run(self.args.wasm_validate, artifact)
             if peaks[0] != peaks[1] or peaks[0] == 0:
                 raise AssertionError(f"function IR grew with the module ({target}): {peaks}")
@@ -404,11 +404,11 @@ class Checker:
         )
         source = self.file("forward-calls", chain +
                            "\nrecursive fn step_96()->u32 { return step_0(); }")
-        for target in ("x86_64", "wasm32"):
-            self.run(self.compiler, f"check-{target}", source)
+        for target in ("x86_64", "wasm32-unknown"):
+            self.run(self.compiler, "--check", f"-Dtarget={target}", source)
 
     def check_declared_import(self):
-        wasm, _ = self.compile(WASM_IMPORTS, "wasm-imports", "wasm32")
+        wasm, _ = self.compile(WASM_IMPORTS, "wasm-imports", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         engine = wasmtime.Engine()
         store = wasmtime.Store(engine)
@@ -436,9 +436,9 @@ class Checker:
         executable, _ = self.link(native, "native-imports-exe", ROOT / "scripts/native_import_host.c")
         self.run(executable, status=42)
 
-        for target in ("x86_64", "wasm32"):
+        for target in ("x86_64", "wasm32-unknown"):
             artifact = self.work / f"invalid-import-{target}"
-            out, err, _ = self.run(self.compiler, target, INVALID_WASM_IMPORT, artifact, status=1)
+            out, err, _ = self.run(self.compiler, f"-Dtarget={target}", INVALID_WASM_IMPORT, artifact, status=1)
             diagnostic = (out + err).decode()
             if "host binding name must be valid UTF-8" not in diagnostic or artifact.exists():
                 raise AssertionError(f"malformed host import name was not rejected for {target}: {diagnostic}")
@@ -447,9 +447,9 @@ class Checker:
         cases = dict(COMPILE_FAILURES)
         for name, (source, expected) in cases.items():
             input_file = self.file(name, source)
-            for target in ("x86_64", "wasm32"):
+            for target in ("x86_64", "wasm32-unknown"):
                 artifact = self.work / (name + ".output")
-                out, err, _ = self.run(self.compiler, target, input_file, artifact, status=1)
+                out, err, _ = self.run(self.compiler, f"-Dtarget={target}", input_file, artifact, status=1)
                 diagnostic = (out + err).decode()
                 if expected not in diagnostic or "line " not in diagnostic or artifact.exists():
                     raise AssertionError(f"{name} ({target}): {diagnostic}")
@@ -458,9 +458,9 @@ class Checker:
             "export fn bridge_entry(x:u32)->u32 { return x; } "
             "fn probe()->u32 { code_alloc(); return 0; }",
         )
-        self.run(self.compiler, "check-x86_64", publication)
+        self.run(self.compiler, "--check", "-Dtarget=x86_64", publication)
         artifact = self.work / "unavailable.wasm"
-        out, err, _ = self.run(self.compiler, "wasm32", publication, artifact, status=1)
+        out, err, _ = self.run(self.compiler, "-Dtarget=wasm32-unknown", publication, artifact, status=1)
         if b"native code publication is unavailable" not in out + err or artifact.exists():
             raise AssertionError(f"capability rejection failed: {out + err!r}")
 
@@ -469,7 +469,7 @@ class Checker:
             input_file = self.file(name, source)
             obj, _ = self.compile(input_file, name, "x86_64")
             exe, _ = self.link(obj, name)
-            wasm, _ = self.compile(input_file, name, "wasm32")
+            wasm, _ = self.compile(input_file, name, "wasm32-unknown")
             for command in ((exe,), (sys.executable, WASM_HOST, wasm)):
                 out, err, _ = self.run(*command, status=70)
                 if out or expected.encode() not in err:
@@ -492,7 +492,7 @@ class Checker:
         source = ROOT / "fixtures" / "growable-arrays.dew"
         obj, _ = self.compile(source, "growable-arrays", "x86_64")
         exe, _ = self.link(obj, "growable-arrays")
-        wasm, _ = self.compile(source, "growable-arrays", "wasm32")
+        wasm, _ = self.compile(source, "growable-arrays", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         for command in ((exe,), (sys.executable, WASM_HOST, wasm)):
             out, err, _ = self.run(*command, status=42)
@@ -508,7 +508,7 @@ class Checker:
         )
         obj, _ = self.compile(source, "unaligned", "x86_64")
         exe, _ = self.link(obj, "unaligned")
-        wasm, _ = self.compile(source, "unaligned", "wasm32")
+        wasm, _ = self.compile(source, "unaligned", "wasm32-unknown")
         for command in ((exe,), (sys.executable, WASM_HOST, wasm)):
             out, _, _ = self.run(*command)
             if out != bytes.fromhex("00 78 56 34 12 00"):
@@ -556,7 +556,7 @@ class Checker:
     def check_reference(self):
         native, _ = self.compile(REFERENCE, "reference", "x86_64")
         executable, _ = self.link(native, "reference")
-        wasm, _ = self.compile(REFERENCE, "reference", "wasm32")
+        wasm, _ = self.compile(REFERENCE, "reference", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         for command in ((executable,), (sys.executable, WASM_HOST, wasm)):
             out, err, _ = self.run(*command, status=42)
@@ -568,7 +568,7 @@ class Checker:
     def check_scalars(self):
         obj, _ = self.compile(SCALARS, "scalars", "x86_64")
         exe, _ = self.link(obj, "scalars")
-        wasm, _ = self.compile(SCALARS, "scalars", "wasm32")
+        wasm, _ = self.compile(SCALARS, "scalars", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         for command in ((exe,), (sys.executable, WASM_HOST, wasm)):
             out, err, _ = self.run(*command, status=42)
@@ -598,7 +598,7 @@ class Checker:
         source = ROOT / "fixtures/review-regressions.dew"
         obj, _ = self.compile(source, "review-regressions", "x86_64")
         native, _ = self.link(obj, "review-regressions")
-        wasm, _ = self.compile(source, "review-regressions", "wasm32")
+        wasm, _ = self.compile(source, "review-regressions", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         self.run(native, status=42)
         self.run(sys.executable, WASM_HOST, wasm, status=42)
@@ -609,7 +609,7 @@ class Checker:
     def check_ir_proofs(self):
         obj, _ = self.compile(IR_PROOFS, "ir-proofs", "x86_64")
         native, _ = self.link(obj, "ir-proofs")
-        wasm, _ = self.compile(IR_PROOFS, "ir-proofs", "wasm32")
+        wasm, _ = self.compile(IR_PROOFS, "ir-proofs", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         self.run(native, status=42)
         self.run(sys.executable, WASM_HOST, wasm, status=42)
@@ -652,7 +652,7 @@ class Checker:
             raise AssertionError("export must retain its runtime entry validation")
 
         source = self.file("dead-static-data", 'pub fn main()->u32 { b"*" .len; return 42; }')
-        module, _ = self.compile(source, "dead-static-data", "wasm32")
+        module, _ = self.compile(source, "dead-static-data", "wasm32-unknown")
         self.run(self.args.wasm_validate, module)
         wat, _, _ = self.run(self.args.wasm2wat, module)
         if b"(data" in wat or b"(memory (;1;)" in wat:
@@ -674,7 +674,7 @@ class Checker:
     def check_ir_pruning(self):
         obj, _ = self.compile(IR_PRUNING, "ir-pruning", "x86_64")
         native, _ = self.link(obj, "ir-pruning")
-        wasm, _ = self.compile(IR_PRUNING, "ir-pruning", "wasm32")
+        wasm, _ = self.compile(IR_PRUNING, "ir-pruning", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         self.run(native, status=42)
         self.run(sys.executable, WASM_HOST, wasm, status=42)
@@ -747,7 +747,7 @@ class Checker:
     def check_ssa_followups(self):
         obj, _ = self.compile(SSA_FOLLOWUPS, "ssa-followups", "x86_64")
         native, _ = self.link(obj, "ssa-followups")
-        wasm, _ = self.compile(SSA_FOLLOWUPS, "ssa-followups", "wasm32")
+        wasm, _ = self.compile(SSA_FOLLOWUPS, "ssa-followups", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         self.run(native, status=42)
         self.run(sys.executable, WASM_HOST, wasm, status=42)
@@ -813,7 +813,7 @@ class Checker:
         )
         obj, _ = self.compile(source, "decimal-cancellation", "x86_64")
         native, _ = self.link(obj, "decimal-cancellation")
-        wasm, _ = self.compile(source, "decimal-cancellation", "wasm32")
+        wasm, _ = self.compile(source, "decimal-cancellation", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         self.run(native, status=42)
         self.run(sys.executable, WASM_HOST, wasm, status=42)
@@ -821,7 +821,7 @@ class Checker:
     def check_simd_and_loops(self):
         obj, _ = self.compile(SIMD_LOOPS, "simd-loops", "x86_64")
         native, _ = self.link(obj, "simd-loops")
-        wasm, _ = self.compile(SIMD_LOOPS, "simd-loops", "wasm32")
+        wasm, _ = self.compile(SIMD_LOOPS, "simd-loops", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         self.run(native, status=42)
         self.run(sys.executable, WASM_HOST, wasm, status=42)
@@ -851,7 +851,7 @@ class Checker:
     def check_simd_lanes(self):
         obj, _ = self.compile(SIMD_LANES, "simd-lanes", "x86_64")
         native, _ = self.link(obj, "simd-lanes")
-        wasm, _ = self.compile(SIMD_LANES, "simd-lanes", "wasm32")
+        wasm, _ = self.compile(SIMD_LANES, "simd-lanes", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         self.run(native, status=42)
         self.run(sys.executable, WASM_HOST, wasm, status=42)
@@ -868,8 +868,8 @@ class Checker:
             if op not in wat:
                 raise AssertionError(f"missing typed SIMD instruction: {op!r}")
 
-        fp16, _ = self.compile(SIMD_FP16, "simd-fp16", "wasm32-fp16")
-        self.run(self.compiler, "check-wasm32-fp16", SIMD_FP16)
+        fp16, _ = self.compile(SIMD_FP16, "simd-fp16", "wasm32-unknown-fp16")
+        self.run(self.compiler, "--check", "-Dtarget=wasm32-unknown-fp16", SIMD_FP16)
         contents = fp16.read_bytes()
         # 0x120..0x122: lane operations. 0x13d..0x140: arithmetic.
         for opcode in (0x120, 0x121, 0x122, 0x13D, 0x13E, 0x13F, 0x140):
@@ -908,7 +908,7 @@ class Checker:
         )
         obj, native_emit = self.compile(FIXTURE, "hard_slice", "x86_64")
         exe, native_link = self.link(obj, "hard_slice")
-        wasm, wasm_emit = self.compile(FIXTURE, "hard_slice", "wasm32")
+        wasm, wasm_emit = self.compile(FIXTURE, "hard_slice", "wasm32-unknown")
         self.run(self.args.wasm_validate, wasm)
         wat, _, _ = self.run(self.args.wasm2wat, wasm)
         if b"(memory (;1;)" not in wat or b"i32.store 1 offset=12 align=1" not in wat:
@@ -974,7 +974,7 @@ class Checker:
         self.run(self.args.goose, "build", "compiler/dewdrop.goose", "-O2", "-o", rebuilt)
         obj_again, _ = self.compile(FIXTURE, "repeat", "x86_64", rebuilt)
         exe_again, _ = self.link(obj_again, "repeat")
-        wasm_again, _ = self.compile(FIXTURE, "repeat", "wasm32", rebuilt)
+        wasm_again, _ = self.compile(FIXTURE, "repeat", "wasm32-unknown", rebuilt)
         repeated = [(obj, obj_again), (exe, exe_again), (wasm, wasm_again)]
         cross_objects = {}
         for target in BOOTSTRAP_NATIVE_TARGETS:

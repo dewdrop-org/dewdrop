@@ -22,6 +22,10 @@ fn feature_key(binding: FeatureBinding) -> const u8[:] {
     return feature_text[binding.first..binding.separator];
 }
 
+fn feature_value(binding: FeatureBinding) -> const u8[:] {
+    return feature_text[(binding.separator + 1)..binding.end];
+}
+
 fn feature_slot(node: i64, key: const u8[:]) -> i64 {
     var slot = 0;
     while slot < feature_nodes[node].count && feature_order(key, feature_key(feature_nodes[node].keys[slot])) > 0 {

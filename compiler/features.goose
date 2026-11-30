@@ -37,8 +37,11 @@ fn feature_comparison() -> bool {
     let node, slot = find_feature(name);
     var equal = false;
     if node >= 0 {
-        let binding = feature_nodes[node].keys[slot];
-        equal = feature_text[(binding.separator + 1)..binding.end] == value;
+        equal = feature_value(feature_nodes[node].keys[slot]) == value;
+    } else if name == "target" {
+        equal = default_compile_target() == value;
+    } else if name == "os" {
+        equal = default_output_os == value;
     }
     return equal != unequal;
 }

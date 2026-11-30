@@ -66,12 +66,15 @@ pub fn main() -> U32 {
 ```
 
 ```sh
-build/dewdrop-dew app.dew > build/app.wasm
+build/dewdrop-dew -Dtarget=wasm32-wasi app.dew > build/app.wasm
 python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
 ```
 
-Change the namespace to `std:facet` to build the same example for Facet with
-the same commands. The linker selects the command adapter from the host imports.
+For Facet, change the namespace to `std:facet` and compile with
+`-Dtarget=wasm32-unknown -Dos=facet`. A shared source file can use
+`#feature(os == "facet")` or `#feature(os == "wasi")` on the corresponding
+extern declarations. The linker selects the command adapter from the host
+imports.
 
 `wasi.dew` and `facet.dew` contain reusable signatures. WASI pointers are byte
 offsets in memory zero. Facet linear-memory calls take an explicit memory
@@ -93,7 +96,7 @@ pub fn main() -> I32 {
 ```
 
 ```sh
-build/dewdrop-dew app.dew stdlib/hash.dew > build/app.wasm
+build/dewdrop-dew -Dtarget=wasm32-unknown app.dew stdlib/hash.dew > build/app.wasm
 ```
 
 Include `bytes.dew` with `buffers.dew`, `files.dew`, `net.dew`, `http.dew`,

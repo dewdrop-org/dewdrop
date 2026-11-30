@@ -241,7 +241,7 @@ version. The provider comes from the package's target artifact:
 
 | Target | Provider path within the package |
 | --- | --- |
-| Wasm32 | `lib/wasm32.wasm` |
+| `wasm32-unknown` or `wasm32-wasi` | `lib/wasm32.wasm` |
 | Native | `lib/<platform>.a` or `lib/<platform>.o`, in that order |
 
 For example, `extern "@example/math" { ... }` uses the lock entry named
@@ -312,16 +312,32 @@ pub fn selected() -> U32 { 12 }
 ```
 
 ```sh
-build/dewdrop-dew -Dmode=fast app.dew > app.wasm
-build/dewdrop -Dmode=fast wasm32 app.dew app.wasm
+build/dewdrop-dew -Dtarget=wasm32-unknown -Dmode=fast app.dew > app.wasm
+build/dewdrop -Dtarget=wasm32-unknown -Dmode=fast app.dew app.wasm
 ```
 
 `#feature` guards the next top-level declaration in the same source file.
-The compiler compares the supplied value with the decoded string literal.
-A missing flag makes `==` false and `!=` true. Use `&&` and `||` to combine
-comparisons. `&&` binds more tightly than `||`, and parentheses can change
-the grouping. Multiple `#feature` directives can guard the same declaration
-and must all match.
+The compiler compares the feature value with the decoded string literal.
+`target` is always defined and matches the selected output target, such as
+`"wasm32-unknown"`, `"wasm32-wasi"`, or `"aarch64-fp16"`. A native compiler
+defaults to its own architecture. The WASI-hosted compiler defaults to
+`"wasm32-wasi"`.
+
+`os` is also always defined. For native output it defaults to the compiler
+host's OS (`"linux"`, `"macos"`, or `"windows"`) or `"unknown"` when the
+host has no supported native OS. Use `-Dos=macos`, for example, to select
+macOS declarations when cross-compiling native code. Native targets also
+accept an explicit `-Dos=unknown`.
+
+`wasm32-wasi` sets `os` to `"wasi"`. `wasm32-unknown` sets it to `"unknown"`
+and accepts `-Dos=facet` for code guarded by `#feature(os == "facet")`. These
+rules also apply to the FP16 profiles. The compiler rejects unsupported
+target and OS combinations.
+
+For other flags, a missing value makes `==` false and `!=` true. Use `&&` and
+`||` to combine comparisons. `&&` binds more tightly than `||`, and parentheses
+can change the grouping. Multiple `#feature` directives can guard the same
+declaration and must all match.
 
 The lexer skips excluded declarations before parsing or name resolution.
 Keep their outer delimiters and quoted literals closed so the lexer can find
@@ -959,7 +975,7 @@ pub fn main() -> U32 {
 From the repository root, compile and link this source as a command.
 
 ```sh
-build/dewdrop-dew app.dew > build/app.wasm
+build/dewdrop-dew -Dtarget=wasm32-wasi app.dew > build/app.wasm
 python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
 ```
 

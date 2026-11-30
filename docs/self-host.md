@@ -10,18 +10,26 @@ reproduce the module and both native objects byte for byte.
 mise install
 just self-host
 printf 'pub fn main()->U32 { 42 }\n' > build/example.dew
-build/dewdrop-dew < build/example.dew > build/example.wasm
-build/dewdrop-dew --target=x86_64 < build/example.dew > build/example.o
+build/dewdrop-dew -Dtarget=wasm32-unknown < build/example.dew > build/example.wasm
+build/dewdrop-dew < build/example.dew > build/example.o
 python3 scripts/link_native.py linux-x86_64 build/example.o build/example
 just check-self-host-native
 just check-self-host-native-rebuild
 ```
 
-The native command accepts one or more source paths. With no paths it reads
-a seekable source file on stdin. The WASI command takes source paths relative
-to the first preopened directory. Both accept `--target=wasm32` (the default),
-`--target=x86_64`, or `--target=aarch64`. They write diagnostics to stderr and
-emit an artifact to stdout after accepting the entire package.
+The native command defaults to the architecture it was built for, either
+x86-64 or AArch64. It accepts one or more source paths and reads a seekable
+source file on stdin when given no paths. The WASI command defaults to
+`wasm32-wasi` and takes source paths relative to the first preopened directory.
+Use `-Dtarget=TARGET` to select `x86_64`, `aarch64`, `wasm32-unknown`, or
+`wasm32-wasi`. Add `-fp16` to the target value for the FP16 profile.
+Guards such as `#feature(target == "wasm32-wasi")` use the selected target.
+Use `-Dos=OS` to override the [output environment](dew-syntax.md#22-feature-flags)
+seen by feature guards.
+Both Wasm targets emit a core module. Link it with `scripts/link_wasm.py`
+to produce a WASI command.
+Both commands write diagnostics to stderr and emit an artifact to stdout after
+accepting the entire package.
 The compiler caches four source windows across all files. The first file and
 files larger than 128 KiB use 32 KiB windows. The other files use 4 KiB windows.
 It stages 4 KiB of output at a time.
@@ -36,7 +44,7 @@ check, run this after `just check-self-host-native-rebuild` with upstream Goose.
 
 ```sh
 cc -O2 scripts/measure_process.c -o build/measure-process
-build/measure-process build/self-rebuild/dewdrop-native --target=wasm32 \
+build/measure-process build/self-rebuild/dewdrop-native -Dtarget=wasm32-wasi \
   $(sed 's|^|self_host/|' self_host/sources.txt) > build/self-build-budget.wasm
 ```
 
@@ -57,8 +65,8 @@ working directory. For the WASI compiler, preopen the directory containing
 the sources.
 
 ```sh
-build/dewdrop-dew main.dew math.dew > project.wasm
-build/dewdrop-dew --target=x86_64 main.dew math.dew > project.o
+build/dewdrop-dew main.dew math.dew > project.o
+build/dewdrop-dew -Dtarget=wasm32-unknown main.dew math.dew > project.wasm
 ```
 
 Use [`extern`](dew-syntax.md#2-module-grammar-and-declarations) for calls to an installed

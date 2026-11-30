@@ -1,49 +1,95 @@
 import os;
 
+extern fn dewdrop_host_target() -> i64;
+extern fn dewdrop_host_os() -> i64;
+
 var artifact: u8[>..] = [];
+var default_output_os: const u8[:] = "unknown";
+
+fn default_compile_target() -> const u8[:] {
+    let host = dewdrop_host_target();
+    if host == 0 { return "wasm32-unknown"; }
+    if host == 1 { return "x86_64"; }
+    if host == 2 { return "aarch64"; }
+    if host == 3 { return "riscv64"; }
+    if host == 4 { return "wasm32-wasi"; }
+    return "";
+}
+
+fn native_output_os() -> const u8[:] {
+    let host = dewdrop_host_os();
+    if host == 1 { return "linux"; }
+    if host == 2 { return "macos"; }
+    if host == 3 { return "windows"; }
+    return "unknown";
+}
+
+fn configure_output_os(target: const u8[:], wasi: bool) {
+    default_output_os = if native_target { native_output_os() } else if wasi { "wasi" } else { "unknown" };
+    let node, slot = find_feature("os");
+    if node < 0 { return; }
+    let value = feature_value(feature_nodes[node].keys[slot]);
+    let compatible = if value == "linux" || value == "macos" || value == "windows" { native_target }
+        else if value == "unknown" { !wasi }
+        else if value == "wasi" { wasi }
+        else if value == "facet" { !native_target && !wasi }
+        else {
+            print("unknown os: ", value);
+            exit(2);
+            false
+        };
+    if !compatible {
+        print("os ", value, " is incompatible with target ", target);
+        exit(2);
+    }
+}
 
 fn command_line() {
-    var target: u8[>..] = [];
     var input: u8[>..] = [];
     var output: u8[>..] = [];
     var argument: u8[>..] = [];
     var positionals = 0;
+    var checking = false;
     for index in 1..arg_count() {
         argument.resize(0);
         arg(index, argument);
         if argument.len >= 2 && argument[..2] == "-D" {
             add_feature(argument[2..]);
+        } else if argument == "--check" && !checking {
+            checking = true;
         } else {
-            if positionals == 0 { target.append(argument); }
-            else if positionals == 1 { input.append(argument); }
-            else if positionals == 2 { output.append(argument); }
+            if argument.len == 0 || argument[0] == '-' { usage(); }
+            if positionals == 0 { input.append(argument); }
+            else if positionals == 1 { output.append(argument); }
             else { usage(); }
             positionals++;
         }
     }
+    let emitting = !checking;
+    if positionals != (if emitting { 2 } else { 1 }) { usage(); }
+    let node, slot = find_feature("target");
+    let target = if node >= 0 { feature_value(feature_nodes[node].keys[slot]) } else { default_compile_target() };
+    if node < 0 && target.len == 0 {
+        print("no default target for this host, specify -Dtarget=TARGET");
+        exit(2);
+    }
     signed_literals = input.len >= 4 && input[(input.len - 4)..] == ".dew";
-    let wasm_emitting = target == "wasm32" || target == "wasm32-fp16";
+    let wasi = target == "wasm32-wasi" || target == "wasm32-wasi-fp16";
+    wasm_fp16 = target == "wasm32-unknown-fp16" || target == "wasm32-wasi-fp16";
+    let wasm = target == "wasm32-unknown" || wasi || wasm_fp16;
     let x64_half = target == "x86_64-fp16";
     let arm_half = target == "aarch64-fp16" || target == "arm64-fp16";
     let rv_half = target == "riscv64-fp16" || target == "rv64-fp16";
     let arm = target == "aarch64" || target == "arm64" || arm_half;
     let rv = target == "riscv64" || target == "rv64" || rv_half;
-    let native_emitting = target == "x86_64" || x64_half || arm || rv;
-    let emitting = native_emitting || wasm_emitting;
-    if positionals != (if emitting { 3 } else { 2 }) { usage(); }
-    let check_arm_half = target == "check-aarch64-fp16" || target == "check-arm64-fp16";
-    let check_rv_half = target == "check-riscv64-fp16" || target == "check-rv64-fp16";
-    let check_arm = target == "check-aarch64" || target == "check-arm64" || check_arm_half;
-    let check_rv = target == "check-riscv64" || target == "check-rv64" || check_rv_half;
-    let check_x64_half = target == "check-x86_64-fp16";
-    native_target = native_emitting || target == "check-x86_64" || check_x64_half || check_arm || check_rv;
-    native_arch = if arm || check_arm { NativeAArch64 } else if rv || check_rv { NativeRV64 } else { NativeX64 };
-    native_fp16 = x64_half || arm_half || rv_half || check_x64_half || check_arm_half || check_rv_half;
-    wasm_fp16 = target == "wasm32-fp16" || target == "check-wasm32-fp16";
-    if !native_target && !wasm_emitting && target != "check-wasm32" && target != "check-wasm32-fp16" {
+    native_target = target == "x86_64" || x64_half || arm || rv;
+    native_arch = if arm { NativeAArch64 } else if rv { NativeRV64 } else { NativeX64 };
+    native_fp16 = x64_half || arm_half || rv_half;
+    if !native_target && !wasm {
         print("unknown target: ", target);
         exit(2);
     }
+    configure_output_os(target, wasi);
     if !open_source(input) {
         print("cannot read ", input);
         exit(2);
@@ -66,9 +112,9 @@ fn command_line() {
         bodies(CheckBodies);
         verify_recursion();
     }
-    if native_emitting { native_object(); }
-    if wasm_emitting { initialize_wasm_indices(); wasm_module(); }
     if emitting {
+        if native_target { native_object(); }
+        else { initialize_wasm_indices(); wasm_module(); }
         if !write_file_atomic(output, artifact) {
             print("cannot write ", output);
             exit(2);
@@ -83,7 +129,7 @@ fn command_line() {
 }
 
 fn usage() {
-    print("usage: dewdrop [-Dname=value] (x86_64|aarch64|riscv64|wasm32)[-fp16] SOURCE OUTPUT");
-    print("       dewdrop [-Dname=value] check-TARGET SOURCE");
+    print("usage: dewdrop [-Dtarget=TARGET] [-Dname=value] SOURCE OUTPUT");
+    print("       dewdrop --check [-Dtarget=TARGET] [-Dname=value] SOURCE");
     exit(2);
 }

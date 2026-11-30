@@ -27,7 +27,7 @@ def check(args, directory):
         platform.machine(), platform.machine())
     for arch in ("x86_64", "aarch64"):
         program = directory / f"{arch}.o"
-        run(args.compiler, arch, ROOT / "fixtures" / "hard_slice.dw", program)
+        run(args.compiler, f"-Dtarget={arch}", ROOT / "fixtures" / "hard_slice.dw", program)
         for host in ("macos", "windows"):
             target = f"{host}-{arch}"
             exe = directory / (target + (".exe" if host == "windows" else ""))
@@ -58,7 +58,7 @@ def check(args, directory):
                 if output or b"trap: assertion failed" not in errors.splitlines():
                     raise AssertionError(f"{target} {mode} produced {output!r} and {errors!r}")
             arrays = directory / f"{target}-arrays.o"
-            run(args.compiler, arch, ROOT / "fixtures" / "growable-arrays.dew", arrays)
+            run(args.compiler, f"-Dtarget={arch}", ROOT / "fixtures" / "growable-arrays.dew", arrays)
             executable = directory / (f"{target}-arrays" + (".exe" if host == "windows" else ""))
             run(sys.executable, ROOT / "scripts" / "link_native.py", target, arrays, executable, "--zig", args.zig)
             output, errors = run(*launcher[:-1], executable, status=42)

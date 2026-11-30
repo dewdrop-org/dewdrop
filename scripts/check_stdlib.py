@@ -32,7 +32,7 @@ def run(command, expected=0, quiet=False):
 def compile_self_host(compiler, target, sources, output):
     with output.open("wb") as output_file:
         completed = subprocess.run(
-            (compiler, f"--target={target}", *sources),
+            (compiler, f"-Dtarget={target}", *sources),
             cwd=ROOT,
             stdout=output_file,
             stderr=subprocess.PIPE,
@@ -78,10 +78,10 @@ def main():
     native_object = output / "stdlib.x86_64.o"
     native_executable = output / "stdlib"
     wasm = output / "stdlib.wasm"
-    run((args.compiler, "x86_64", source, native_object))
+    run((args.compiler, "-Dtarget=x86_64", source, native_object))
     run((sys.executable, "scripts/link_native.py", "linux-x86_64", native_object,
          native_executable, "--zig", args.zig))
-    run((args.compiler, "wasm32", source, wasm))
+    run((args.compiler, "-Dtarget=wasm32-unknown", source, wasm))
     run((args.wasm_validate, wasm))
     run((native_executable,), expected=42, quiet=True)
     run((sys.executable, "runtime/wasm_host.py", wasm), expected=42, quiet=True)
@@ -92,7 +92,7 @@ def main():
         self_executable = output / "stdlib-self-host"
         self_wasm = output / "stdlib.self-host.wasm"
         compile_self_host(args.self_host, "x86_64", sources, self_object)
-        compile_self_host(args.self_host, "wasm32", sources, self_wasm)
+        compile_self_host(args.self_host, "wasm32-unknown", sources, self_wasm)
         run((sys.executable, "scripts/link_native.py", "linux-x86_64", self_object,
              self_executable, "--zig", args.zig))
         run((args.wasm_validate, self_wasm))

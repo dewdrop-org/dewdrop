@@ -7,6 +7,34 @@
 
 static int source_fd = -1;
 
+int64_t dewdrop_host_target(void) {
+#if defined(__wasi__)
+    return 4;
+#elif defined(__wasm32__)
+    return 0;
+#elif defined(__x86_64__) || defined(_M_X64)
+    return 1;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return 2;
+#elif defined(__riscv) && __riscv_xlen == 64
+    return 3;
+#else
+    return -1;
+#endif
+}
+
+int64_t dewdrop_host_os(void) {
+#if defined(__linux__)
+    return 1;
+#elif defined(__APPLE__) && defined(__MACH__)
+    return 2;
+#elif defined(_WIN32)
+    return 3;
+#else
+    return 0;
+#endif
+}
+
 int64_t dewdrop_open_source(const uint8_t *path) {
     struct stat info;
     if (stat((const char *)path, &info) != 0 || !S_ISREG(info.st_mode)) return -1;

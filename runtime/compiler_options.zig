@@ -9,8 +9,42 @@ pub fn argument(value: [*:0]const u8) ?[:0]const u8 {
     return null;
 }
 
+pub const Os = enum(u32) { unknown, linux, macos, windows, wasi, facet };
+
+pub const Target = enum(u32) {
+    @"wasm32-unknown",
+    @"wasm32-wasi",
+    x86_64,
+    aarch64,
+    @"wasm32-unknown-fp16",
+    @"wasm32-wasi-fp16",
+    @"x86_64-fp16",
+    @"aarch64-fp16",
+
+    // The Dew emitters use bits 0–1 for the architecture and bit 2 for FP16.
+    pub fn emitter(self: Target) u32 {
+        return switch (self) {
+            .@"wasm32-unknown", .@"wasm32-wasi" => 0,
+            .x86_64 => 1,
+            .aarch64 => 2,
+            .@"wasm32-unknown-fp16", .@"wasm32-wasi-fp16" => 4,
+            .@"x86_64-fp16" => 5,
+            .@"aarch64-fp16" => 6,
+        };
+    }
+
+    pub fn wasmOs(self: Target) ?Os {
+        return switch (self) {
+            .@"wasm32-unknown", .@"wasm32-unknown-fp16" => .unknown,
+            .@"wasm32-wasi", .@"wasm32-wasi-fp16" => .wasi,
+            else => null,
+        };
+    }
+};
+
 pub const Options = extern struct {
-    target: u32 = 0,
+    target: Target = .@"wasm32-unknown",
+    os: Os = .unknown,
     arguments: ?[*]const [*:0]const u8 = null,
     count: usize = 0,
 };
@@ -30,15 +64,4 @@ pub fn featureOption(option: []const u8) ?Feature {
         if (!identifierByte(byte) and !std.ascii.isDigit(byte)) return null;
     }
     return .{ .name = name, .value = option[(separator + 1)..] };
-}
-
-pub fn targetOption(option: []const u8) ?u32 {
-    const prefix = "--target=";
-    if (!std.mem.startsWith(u8, option, prefix)) return null;
-    const name = option[prefix.len..];
-    const targets = [_][]const u8{ "wasm32", "x86_64", "aarch64", "", "wasm32-fp16", "x86_64-fp16", "aarch64-fp16" };
-    for (targets, 0..) |candidate, index| {
-        if (candidate.len != 0 and std.mem.eql(u8, candidate, name)) return @intCast(index);
-    }
-    return null;
 }

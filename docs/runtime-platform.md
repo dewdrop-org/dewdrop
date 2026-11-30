@@ -37,9 +37,9 @@ differential checks against the Goose bootstrap.
 ```sh
 mise install
 just
-build/dewdrop x86_64 fixtures/scalars.dew build/scalars.o
+build/dewdrop -Dtarget=x86_64 fixtures/scalars.dew build/scalars.o
 python3 scripts/link_native.py linux-x86_64 build/scalars.o build/scalars
-build/dewdrop wasm32 fixtures/scalars.dew build/scalars.wasm
+build/dewdrop -Dtarget=wasm32-wasi fixtures/scalars.dew build/scalars.wasm
 python3 scripts/link_wasm.py build/scalars.wasm build/scalars-wasi.wasm
 wasmtime build/scalars-wasi.wasm
 ```

@@ -1,6 +1,7 @@
 """Shared target and fixture matrix for self-host parity checks."""
 
 import argparse
+import platform
 
 
 HOST_PLATFORMS = (
@@ -29,6 +30,15 @@ EXECUTION_PROBES = (
     "recursion-limits",
     "loop-carried-branches",
 )
+
+
+def native_host_arch():
+    arch = platform.machine().lower()
+    return {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
+
+
+def native_host_os():
+    return {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}.get(platform.system(), "unknown")
 
 
 def main():

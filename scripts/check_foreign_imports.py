@@ -80,17 +80,17 @@ uint32_t increment(uint32_t value) { return value + delta; }
     engine = wasmtime.Engine(config)
 
     for compiler, self_hosted in ((args.bootstrap, False), (args.compiler, True)):
-        def compile_source(source, target, output, status=0, declarations=()):
+        def compile_source(source, target, output, status=0, declarations=(), flags=()):
             if self_hosted:
                 with output.open("wb") as artifact:
-                    run(compiler, f"--target={target}", source, *declarations, stdout=artifact, status=status)
+                    run(compiler, f"-Dtarget={target}", *flags, source, *declarations, stdout=artifact, status=status)
             else:
-                run(compiler, target, source, output, status=status)
+                run(compiler, f"-Dtarget={target}", *flags, source, output, status=status)
 
         raw = work / "app.wasm"
         native = work / "app.o"
         command = work / "command.wasm"
-        compile_source(fixture, "wasm32", raw)
+        compile_source(fixture, "wasm32-unknown", raw)
         compile_source(fixture, "x86_64", native)
         unknown = run(*link_native, native, work / "app", "--lockfile", lockfile,
                       "--link-object", archive, status=1, capture_output=True)
@@ -104,7 +104,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
         assert set(observed) == {"observe", "math.increment"}
         assert len(observed["observe"].params) == 1 and not observed["observe"].results
 
-        compile_source(package_fixture, "wasm32", raw)
+        compile_source(package_fixture, "wasm32-unknown", raw)
         compile_source(package_fixture, "x86_64", native)
         run(*link_native, native, work / "app", cwd=child)
         run(work / "app", status=42)
@@ -113,39 +113,47 @@ uint32_t increment(uint32_t value) { return value + delta; }
 
         missing = work / "missing.dew"
         missing.write_text(package_fixture.read_text().replace('"observe"', '"missing-symbol"'))
-        compile_source(missing, "wasm32", raw)
+        compile_source(missing, "wasm32-unknown", raw)
         compile_source(missing, "x86_64", native)
         unresolved = run(*link_native, native, work / "app", "--lockfile", lockfile, status=1, capture_output=True)
         assert b"does not define required symbols: missing-symbol" in unresolved.stderr
         unresolved = run(*link_wasm, raw, command, "--lockfile", lockfile, status=1, capture_output=True)
         assert PACKAGE.encode() + b".missing-symbol" in unresolved.stderr
 
+        bindings = {
+            "wasi": 'extern "std:wasi" {\n    fn host_probe() -> U32 = "sched_yield"\n'
+                    '    fn exit_app(status: U32) -> Unit = "proc_exit"\n}\n',
+            "facet": 'extern "std:facet" {\n    fn host_probe() -> U32 = "abi_version"\n'
+                     '    fn exit_app(status: U32) -> Unit = "proc_exit"\n}\n',
+        }
+        guarded_bindings = "".join(f'#feature(os == "{host}")\n{block}' for host, block in bindings.items())
         for alias, namespace in (("std:wasi", "wasi_snapshot_preview1"), ("std:facet", "facet")):
             source = work / f"{namespace}.dew"
             wasi = namespace == "wasi_snapshot_preview1"
-            declaration_file = ROOT / "stdlib" / ("wasi.dew" if wasi else "facet.dew")
+            target = "wasm32-wasi" if wasi else "wasm32-unknown"
+            host = "wasi" if wasi else "facet"
+            flags = () if wasi else ("-Dos=facet",)
+            declaration_file = ROOT / "stdlib" / f"{host}.dew"
             check = "sched_yield" if wasi else "abi_version"
             expected = 0 if wasi else 1
             main = f'pub fn main() -> U32 {{ assert({check}() == {expected}); proc_exit(42); 1 }}\n'
             if self_hosted:
                 source.write_text(main)
-                compile_source(source, "wasm32", raw, declarations=(declaration_file,))
+                compile_source(source, target, raw, declarations=(declaration_file,), flags=flags)
             else:
                 source.write_text(declaration_file.read_text() + "\n" + main)
-                compile_source(source, "wasm32", raw)
+                compile_source(source, target, raw, flags=flags)
             app = wasmtime.Module.from_file(engine, raw)
             assert {item.name for item in app.imports if item.module == namespace} == {check, "proc_exit"}
 
-            source.write_text(f'extern "{alias}" {{\n'
-                              f'    fn host_probe() -> U32 = "{check}"\n'
-                              '    fn exit_app(status: U32) -> Unit = "proc_exit"\n'
-                              '}\n'
-                              f'pub fn main() -> U32 {{ assert(host_probe() == {expected}); exit_app(42); 1 }}\n')
-            compile_source(source, "wasm32", raw)
+            main = f'pub fn main() -> U32 {{ assert(host_probe() == {expected}); exit_app(42); 1 }}\n'
+            source.write_text(guarded_bindings + main)
+            compile_source(source, target, raw, flags=flags)
             app = wasmtime.Module.from_file(engine, raw)
             assert {(item.module, item.name) for item in app.imports if item.module != "rt"} == {
                 (namespace, check), (namespace, "proc_exit"),
             }
+            source.write_text(bindings[host] + main)
             compile_source(source, "x86_64", native)
             unresolved = run(*link_native, native, work / "app", status=1, capture_output=True)
             assert f"unresolved native extern namespace {alias!r}".encode() in unresolved.stderr
@@ -183,7 +191,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
             dependency.write_text(f'extern "{NAMESPACE}" {{ fn add(value: U32) -> U32 = "math.increment" }}\n')
             consumer = work / "consumer.dew"
             consumer.write_text('pub fn main() -> U32 { add(42) }\n')
-            compile_source(consumer, "wasm32", raw, declarations=(dependency,))
+            compile_source(consumer, "wasm32-unknown", raw, declarations=(dependency,))
             run(*link_wasm, raw, command, "--link-module", NAMESPACE, provider)
             assert run_wasi(engine, wasmtime.Module.from_file(engine, command), work) == (42, b"", b"")
 
@@ -192,7 +200,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
                           'extern "std:wasi-extra" { fn other() -> U32 = "other" }\n'
                           'extern fn yield_host() -> U32 = "std:\\x77asi"."sched_yield";\n'
                           'pub fn main() -> U32 { from_host() + other() + yield_host() }\n')
-        compile_source(source, "wasm32", raw)
+        compile_source(source, "wasm32-unknown", raw)
         imports = wasmtime.Module.from_file(engine, raw).imports
         assert {(item.module, item.name) for item in imports if item.module != "rt"} == {
             ("import", "import"), ("std:wasi-extra", "other"), ("wasi_snapshot_preview1", "sched_yield"),
@@ -209,7 +217,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
                             'pub fn import() -> U32 { 42 }',
                             'pub fn main() -> U32 { let import = 42; import }'):
             invalid.write_text(declaration)
-            compile_source(invalid, "wasm32", work / "invalid.wasm", status=1)
+            compile_source(invalid, "wasm32-unknown", work / "invalid.wasm", status=1)
 
 
 def main():

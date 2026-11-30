@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 from wasm_host import Host
 from build_self_host import combined_source
+from self_host_matrix import native_host_arch, native_host_os
 
 
 PRELUDE = (
@@ -235,7 +236,7 @@ def check_scalar(stage, compiler, directory):
     ))
     for case in cases:
         source.write_bytes(case)
-        action(compiler, "wasm32", source, object_path)
+        action(compiler, "-Dtarget=wasm32-unknown", source, object_path)
         assert stage.compile(case) == (0, object_path.read_bytes()), case
     for expression in ("1__2", "12_u32", "4294967296", "1i32", "1.5", "(1", ""):
         status, output = stage.compile((header + expression + ";\n}\n").encode())
@@ -350,6 +351,50 @@ def check_feature_flags(directory, compile_source):
     assert compile_source(source, artifact, (*flags, "-Dflag=duplicate")) == 2
 
 
+def check_target_flags(directory, compile_source, default_target, native_os):
+    source = directory / "target-feature.dew"
+    artifact = directory / "target-feature.out"
+    cases = [(default_target, "wasi" if default_target == "wasm32-wasi" else native_os, ())]
+    for suffix in ("", "-fp16"):
+        wasi = f"wasm32-wasi{suffix}"
+        unknown = f"wasm32-unknown{suffix}"
+        cases.extend((
+            (wasi, "wasi", (f"-Dtarget={wasi}",)),
+            (unknown, "unknown", (f"-Dtarget={unknown}",)),
+            (unknown, "facet", ("-Dos=facet", f"-Dtarget={unknown}")),
+        ))
+    cases.extend((target, native_os, (f"-Dtarget={target}",)) for target in ("x86_64", "aarch64"))
+    cases.extend(("aarch64", os, ("-Dtarget=aarch64", f"-Dos={os}"))
+                 for os in ("linux", "macos", "windows", "unknown"))
+    cases.append(("wasm32-wasi", "wasi", ("-Dtarget=wasm32-wasi", "-Dos=wasi")))
+    elf_machines = {"x86_64": 62, "aarch64": 183, "riscv64": 243}
+    for target, os, flags in cases:
+        source.write_text(
+            f'#feature(target == "{target}" && os == "{os}")\npub fn main() -> U32 {{ 42 }}\n'
+            f'#feature(target != "{target}" || os != "{os}")\npub fn invalid() -> U32 {{ unknown() }}\n',
+            encoding="utf-8",
+        )
+        assert compile_source(source, artifact, flags) == 0, flags
+        data = artifact.read_bytes()
+        if target.startswith("wasm32-"):
+            assert data.startswith(b"\x00asm"), flags
+            program = Host(artifact)
+            assert program.instance.exports(program.store)["main"](program.store) == 42
+        else:
+            assert data.startswith(b"\x7fELF") and int.from_bytes(data[18:20], "little") == elf_machines[target], flags
+
+    for flags in (
+        ("-Dtarget=",), ("-Dtarget=invalid",), ("-Dtarget=wasm32",), ("-Dtarget=wasm32-fp16",),
+        ("-Dtarget=wasm32-unknown", "-Dtarget=wasm32-wasi"), ("--target=wasm32-wasi",),
+        ("-Dos=",), ("-Dos=darwin",), ("-Dos=facet", "-Dos=unknown", "-Dtarget=wasm32-unknown"),
+        ("-Dos=facet", "-Dtarget=wasm32-wasi"), ("-Dos=unknown", "-Dtarget=wasm32-wasi-fp16"),
+        ("-Dos=wasi", "-Dtarget=wasm32-unknown"), ("-Dos=linux", "-Dtarget=wasm32-unknown"),
+        ("-Dos=facet", "-Dtarget=x86_64"), ("-Dos=wasi", "-Dtarget=x86_64"),
+    ):
+        assert compile_source(source, artifact, flags) == 2, flags
+        assert not artifact.exists() or not artifact.stat().st_size
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--goose", default="goose")
@@ -362,21 +407,24 @@ def main():
         oracle = directory / "lexer"
         source.write_text(combined_source() + PROBES)
         action(args.goose, "build", "compiler/check_bootstrap_lexer.goose", "-O2", "-o", oracle)
-        action(args.compiler, "wasm32", source, output)
+        action(args.compiler, "-Dtarget=wasm32-unknown", source, output)
         stage = Stage(output)
         lexed = check_lexer(stage, oracle, directory)
         binaries = check_scalar(stage, args.compiler, directory)
 
         def compile_features(source, artifact, flags):
             artifact.unlink(missing_ok=True)
-            result = subprocess.run((args.compiler, "wasm32", source, artifact, *flags),
+            result = subprocess.run((args.compiler, *flags, source, artifact),
                                     cwd=ROOT, capture_output=True, timeout=90)
             if result.returncode not in (0, 1, 2):
                 raise AssertionError((result.returncode, result.stdout, result.stderr))
             return result.returncode
 
-        check_feature_flags(directory, compile_features)
-    print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules. Feature flags passed.")
+        check_feature_flags(directory, lambda source, artifact, flags:
+                            compile_features(source, artifact, ("-Dtarget=wasm32-unknown", *flags)))
+        check_target_flags(directory, compile_features, native_host_arch(), native_host_os())
+    print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules. "
+          "Feature, target, and OS flags passed.")
 
 
 if __name__ == "__main__":

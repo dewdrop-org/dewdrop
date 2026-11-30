@@ -118,9 +118,9 @@ def main():
                 obj = native.with_suffix(".o")
                 wasm_obj = native.with_suffix(".wasm")
                 command = work / f"{name}-wasi.wasm"
-                for target, output in (("x86_64", obj), ("wasm32", wasm_obj)):
+                for target, output in (("x86_64", obj), ("wasm32-wasi", wasm_obj)):
                     with output.open("wb") as artifact:
-                        run((compiler, f"--target={target}", source, *library_sources(name)), stdout=artifact)
+                        run((compiler, f"-Dtarget={target}", source, *library_sources(name)), stdout=artifact)
                 run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native, "--zig", args.zig))
                 run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--zig", args.zig, *link_flags))
                 run((native,), status=status, cwd=work, timeout=15)
@@ -131,10 +131,10 @@ def main():
             artifact = work / "compiler.wasm"
             linked = work / "compiler-command.wasm"
             with artifact.open("wb") as output:
-                run((compiler, *source_files(executable=True)), stdout=output)
+                run((compiler, "-Dtarget=wasm32-wasi", *source_files(executable=True)), stdout=output)
             run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--zig", args.zig, "--compiler-host"))
             paths = (FIXTURES / "hash.dew", *library_sources("hash"))
-            expected = run((compiler, *paths), capture_output=True).stdout
+            expected = run((compiler, "-Dtarget=wasm32-wasi", *paths), capture_output=True).stdout
             relative = tuple(path.relative_to(ROOT) for path in paths)
             actual = run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", linked, *relative),
                          cwd=ROOT, capture_output=True, timeout=15).stdout

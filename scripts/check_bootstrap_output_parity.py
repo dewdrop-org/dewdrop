@@ -9,7 +9,7 @@ from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT_TARGETS = ("wasm32", *BOOTSTRAP_NATIVE_TARGETS)
+OUTPUT_TARGETS = ("wasm32-unknown", "wasm32-wasi", *BOOTSTRAP_NATIVE_TARGETS)
 
 
 def run(command):
@@ -23,11 +23,11 @@ def run(command):
 
 def check(first, second, source, directory):
     for target in OUTPUT_TARGETS:
-        suffix = ".wasm" if target == "wasm32" else ".o"
+        suffix = ".wasm" if target.startswith("wasm32-") else ".o"
         artifacts = []
         for ordinal, compiler in enumerate((first, second), 1):
             artifact = directory / f"build-{ordinal}-{target}{suffix}"
-            run((compiler, target, source, artifact))
+            run((compiler, f"-Dtarget={target}", source, artifact))
             artifacts.append(artifact)
         if artifacts[0].read_bytes() != artifacts[1].read_bytes():
             raise RuntimeError(f"{target}: independently built bootstrap compilers emitted different bytes")

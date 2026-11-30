@@ -4,14 +4,15 @@
 
 Dewdrop is an ahead-of-time compiler written in Goose. It compiles a forward-parsed, checked SSA tape to Linux x86-64, AArch64, and RV64 ELF objects or multi-memory WebAssembly modules.
 
-Build with upstream Goose v2026.4, a C compiler, Bash, and `just`. If you use mise, run `mise trust && mise install` in this checkout to install the pinned tools. Run `just --list` to see the available recipes. Prefix a compiler target with `check-` to validate a source file without emitting an object.
+Build with upstream Goose v2026.4, a C compiler, Bash, and `just`. If you use mise, run `mise trust && mise install` in this checkout to install the pinned tools. Run `just --list` to see the available recipes. Use `-Dtarget=TARGET` to select an output target explicitly. Use `--check` with the bootstrap compiler to validate a source file without emitting an object.
 
 ```sh
 just
-build/dewdrop x86_64 fixtures/hard_slice.dw build/hard_slice.o
-build/dewdrop aarch64 fixtures/hard_slice.dw build/hard_slice-arm.o
-build/dewdrop riscv64 fixtures/hard_slice.dw build/hard_slice-rv.o
-build/dewdrop wasm32 fixtures/hard_slice.dw build/hard_slice.wasm
+build/dewdrop -Dtarget=x86_64 fixtures/hard_slice.dw build/hard_slice.o
+build/dewdrop -Dtarget=aarch64 fixtures/hard_slice.dw build/hard_slice-arm.o
+build/dewdrop -Dtarget=riscv64 fixtures/hard_slice.dw build/hard_slice-rv.o
+build/dewdrop -Dtarget=wasm32-unknown fixtures/hard_slice.dw build/hard_slice.wasm
+build/dewdrop -Dtarget=wasm32-wasi fixtures/hard_slice.dw build/hard_slice-wasi.wasm
 ```
 
 AArch64 uses Advanced SIMD. RV64 uses the LP64D ABI and requires RVV 1.0 with VLEN of at least 128 bits for objects that use SIMD. Add `-fp16` to select packed F16 arithmetic. The x86-64 profile requires AVX-512 FP16 and VL, AArch64 requires the FP16 extension, RV64 requires Zvfh, and Wasm requires the FP16 proposal.

@@ -4,6 +4,19 @@ const wasm = target.cpu.arch == .wasm32;
 const windows = target.os.tag == .windows;
 const abi: std.lang.CallingConvention = if (windows) .{ .x86_64_sysv = .{} } else .c;
 const options = @import("compiler_options.zig");
+// The Wasm compiler command gets its file I/O from the linked WASI adapter.
+const default_target: options.Target = switch (target.cpu.arch) {
+    .wasm32 => .@"wasm32-wasi",
+    .x86_64 => .x86_64,
+    .aarch64 => .aarch64,
+    else => @compileError("unsupported compiler host architecture"),
+};
+const native_host_os: options.Os = switch (target.os.tag) {
+    .linux => .linux,
+    .macos => .macos,
+    .windows => .windows,
+    else => .unknown,
+};
 const io = if (wasm) @import("wasm/platform.zig") else @import("platform.zig");
 const native = struct {
     extern fn dd_compiler_stdin() isize;
@@ -29,6 +42,8 @@ const source_window_size = 32768;
 const small_source_window_size = 4096;
 const source_window_count = 4;
 const invalid = 0xffffffff;
+const target_feature_id = invalid;
+const os_feature_id = invalid - 1;
 const prelude = [_][]const u8{
     "enum Option<t> {\n  None\n  Some(t)\n}\n",
     "enum Result<t, e> {\n  Ok(t)\n  Err(e)\n}\n",
@@ -86,7 +101,7 @@ fn SourceBuffer(comptime T: type, comptime minimum: usize) type {
 }
 
 // Store up to three bindings per node. Names and values borrow argv, and
-// the node buffer is allocated only when the first flag is supplied.
+// the node buffer is allocated only when the first custom flag is supplied.
 const FeatureTree = struct {
     const Node = struct {
         keys: [3]options.Feature = undefined,
@@ -203,7 +218,7 @@ var write_failed = false;
 export var dh_options: options.Options = .{};
 
 export fn dh_compiler_target() callconv(abi) u32 {
-    return dh_options.target;
+    return dh_options.target.emitter();
 }
 
 fn diagnostic(message: []const u8) void {
@@ -240,8 +255,31 @@ fn openSource(name: [:0]const u8, first: bool) bool {
     return true;
 }
 
+fn setOutputOs(override: ?options.Os) bool {
+    const wasm_os = dh_options.target.wasmOs();
+    const selected = override orelse wasm_os orelse native_host_os;
+    const compatible = switch (selected) {
+        .linux, .macos, .windows => wasm_os == null,
+        .unknown => wasm_os != .wasi,
+        .wasi => wasm_os == .wasi,
+        .facet => wasm_os == .unknown,
+    };
+    if (!compatible) {
+        diagnostic("dewdrop: os ");
+        diagnostic(@tagName(selected));
+        diagnostic(" is incompatible with target ");
+        diagnostic(@tagName(dh_options.target));
+        diagnostic("\n");
+        return false;
+    }
+    dh_options.os = selected;
+    return true;
+}
+
 fn openSources() bool {
+    dh_options.target = default_target;
     var target_seen = false;
+    var os_override: ?options.Os = null;
     var first = true;
     if (dh_options.arguments) |arguments| {
         for (arguments[0..dh_options.count]) |arg| {
@@ -254,11 +292,38 @@ fn openSources() bool {
                 return false;
             }
             if (value[0] == '-') {
-                if (std.mem.startsWith(u8, value, "-D")) {
-                    const feature = options.featureOption(value) orelse {
-                        diagnostic("dewdrop: expected -Dname=value with an identifier name\n");
+                if (!std.mem.startsWith(u8, value, "-D")) {
+                    diagnostic("dewdrop: unknown compiler option\n");
+                    return false;
+                }
+                const feature = options.featureOption(value) orelse {
+                    diagnostic("dewdrop: expected -Dname=value with an identifier name\n");
+                    return false;
+                };
+                if (std.mem.eql(u8, feature.name, "target")) {
+                    if (target_seen) {
+                        diagnostic("dewdrop: duplicate feature: target\n");
+                        return false;
+                    }
+                    dh_options.target = std.meta.stringToEnum(options.Target, feature.value) orelse {
+                        diagnostic("dewdrop: unknown target: ");
+                        diagnostic(feature.value);
+                        diagnostic("\n");
                         return false;
                     };
+                    target_seen = true;
+                } else if (std.mem.eql(u8, feature.name, "os")) {
+                    if (os_override != null) {
+                        diagnostic("dewdrop: duplicate feature: os\n");
+                        return false;
+                    }
+                    os_override = std.meta.stringToEnum(options.Os, feature.value) orelse {
+                        diagnostic("dewdrop: unknown os: ");
+                        diagnostic(feature.value);
+                        diagnostic("\n");
+                        return false;
+                    };
+                } else {
                     if (features.find(feature.name, FeatureTree.compareNames) != 0) {
                         diagnostic("dewdrop: duplicate feature: ");
                         diagnostic(feature.name);
@@ -269,17 +334,7 @@ fn openSources() bool {
                         diagnostic("dewdrop: could not store feature flag\n");
                         return false;
                     }
-                    continue;
                 }
-                if (target_seen) {
-                    diagnostic("dewdrop: duplicate target option\n");
-                    return false;
-                }
-                dh_options.target = options.targetOption(value) orelse {
-                    diagnostic("dewdrop: unknown compiler option\n");
-                    return false;
-                };
-                target_seen = true;
                 continue;
             }
             if (!openSource(value, first)) {
@@ -291,6 +346,7 @@ fn openSources() bool {
             first = false;
         }
     }
+    if (!setOutputOs(os_override)) return false;
     if (!first) return true;
     if (wasm) {
         diagnostic("dewdrop: expected source paths in the preopened directory\n");
@@ -436,17 +492,26 @@ fn compareSourceName(key: FeatureName, name: []const u8) std.math.Order {
 }
 
 export fn dh_feature_lookup(first: u32, end: u32) callconv(abi) u32 {
-    return features.find(FeatureName{ .first = first, .length = end - first }, compareSourceName);
+    const name: FeatureName = .{ .first = first, .length = end - first };
+    if (name.length == "target".len and compareSourceName(name, "target") == .eq) return target_feature_id;
+    if (name.length == "os".len and compareSourceName(name, "os") == .eq) return os_feature_id;
+    return features.find(name, compareSourceName);
 }
 
 export fn dh_feature_byte(id: u32, index: u32) callconv(abi) u32 {
-    if (id == 0) return 256;
-    const node_index = (id - 1) / 3;
-    const slot = (id - 1) % 3;
-    if (node_index >= features.count) return 256;
-    const node = &features.nodes.data[node_index];
-    if (slot >= node.count) return 256;
-    const value = node.keys[slot].value;
+    const value: []const u8 = switch (id) {
+        0 => return 256,
+        target_feature_id => @tagName(dh_options.target),
+        os_feature_id => @tagName(dh_options.os),
+        else => tree: {
+            const node_index = (id - 1) / 3;
+            const slot = (id - 1) % 3;
+            if (node_index >= features.count) return 256;
+            const node = &features.nodes.data[node_index];
+            if (slot >= node.count) return 256;
+            break :tree node.keys[slot].value;
+        },
+    };
     return if (index < value.len) value[index] else 256;
 }
 

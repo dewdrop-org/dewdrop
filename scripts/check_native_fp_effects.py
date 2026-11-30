@@ -80,10 +80,10 @@ def main():
             artifact = root / f"{name}.o"
             executable = root / name
             if name == "Goose":
-                subprocess.run((args.oracle.resolve(), "x86_64", source, artifact), check=True)
+                subprocess.run((args.oracle.resolve(), "-Dtarget=x86_64", source, artifact), check=True)
             else:
                 with artifact.open("wb") as output:
-                    subprocess.run((args.compiler.resolve(), "--target=x86_64", source),
+                    subprocess.run((args.compiler.resolve(), "-Dtarget=x86_64", source),
                                    stdout=output, check=True)
             subprocess.run((args.cc, "-O2", host, artifact, "-o", executable), check=True)
             print(name, flush=True)

@@ -16,7 +16,7 @@ import time
 
 from build_self_host import source_files
 from package_source_fixture import package_sources
-from self_host_matrix import EXECUTION_PROBES, SELF_HOST_NATIVE_TARGETS
+from self_host_matrix import EXECUTION_PROBES, SELF_HOST_NATIVE_TARGETS, native_host_arch, native_host_os
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
@@ -121,7 +121,7 @@ REJECTED = {
 
 
 def fixture_profile(name, target):
-    return f"--target={target}-fp16" if name == "simd-fp16" else f"--target={target}"
+    return f"-Dtarget={target}-fp16" if name == "simd-fp16" else f"-Dtarget={target}"
 
 
 def check_source_files(directory, compile_files, targets):
@@ -160,7 +160,7 @@ def check_source_files(directory, compile_files, targets):
         ((entry, part, data, duplicate), 1, b"invalid source", b"duplicate.dew"),
     )
     for sources, expected_status, message, location in failures:
-        status, artifact, diagnostic = compile_files(sources, "wasm32")
+        status, artifact, diagnostic = compile_files(sources, "wasm32-wasi")
         if status != expected_status or artifact or message not in diagnostic or not diagnostic.endswith(location + b"\n"):
             raise RuntimeError(f"{location!r}: expected source diagnostic, status {status}, {diagnostic!r}")
 
@@ -559,7 +559,7 @@ pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
 ''')
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
-    free_dot = subprocess.run((oracle, "wasm32", directory / "free-function-dot-call.dew",
+    free_dot = subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / "free-function-dot-call.dew",
                                directory / "free-function-dot-call.wasm"), cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if free_dot.returncode != 1 or b"unknown instance method" not in free_dot.stdout:
@@ -569,7 +569,7 @@ pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
 impl U32 { fn biased(self, amount: U32) -> U32 { self + amount } }
 pub fn main() -> U32 { let value = 40u32; value.biased(2u32) }
 """)
-    subprocess.run((oracle, "wasm32", inherent, directory / "inherent-method.wasm"), cwd=ROOT, check=True)
+    subprocess.run((oracle, "-Dtarget=wasm32-wasi", inherent, directory / "inherent-method.wasm"), cwd=ROOT, check=True)
     (directory / "unit-results.dew").write_text("""\
 fn named() -> Unit { }
 fn empty() -> () { return (); }
@@ -578,10 +578,10 @@ pub fn main() -> U32 { named(); empty(); 42 }
     for name in REBUILD_CASES:
         path = f"{name}.dew"
         (directory / path).write_bytes((ROOT / "fixtures" / path).read_bytes())
-    subprocess.run((oracle, "wasm32", directory / "prelude.dew", directory / "prelude.bootstrap.wasm"),
+    subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / "prelude.dew", directory / "prelude.bootstrap.wasm"),
                    cwd=ROOT, check=True)
     for name in CASES:
-        result = subprocess.run((oracle, "wasm32", directory / (name + ".dew"), directory / (name + ".wasm")),
+        result = subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / (name + ".dew"), directory / (name + ".wasm")),
                                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if result.returncode:
             raise RuntimeError(f"{name}: Goose compiler status {result.returncode}\n{result.stdout}")
@@ -647,21 +647,35 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
             subprocess.run((os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
                             ROOT / "scripts" / "measure_process.c", "-o", monitor), check=True)
         names = (*CASES, SELF_SOURCE) if rebuild else CASES
-        cases = [(name, directory / f"{name}.dew", name + ".wasm", ()) for name in names]
+        cases = [(name, directory / f"{name}.dew", name + ".wasm", ("-Dtarget=wasm32-wasi",)) for name in names]
         combined = directory / f"{SELF_SOURCE}.dew"
         compiler_sources = tuple(source_files(executable=True))
         package = package_sources(directory / PACKAGE_CASE)
-        cases.extend((f"{SELF_SOURCE}-{target}", combined, f"{SELF_SOURCE}.{target}.o", (f"--target={target}",))
+        cases.extend((f"{SELF_SOURCE}-{target}", combined, f"{SELF_SOURCE}.{target}.o", (f"-Dtarget={target}",))
                      for target in targets)
         if rebuild:
-            cases.extend((name, directory / f"{name}.dew", f"{name}.wasm", (fixture_profile(name, "wasm32"),))
+            if not launcher:
+                host_arch = native_host_arch()
+                if host_arch in targets:
+                    cases.append((f"{SELF_SOURCE}-default", combined, f"{SELF_SOURCE}.{host_arch}.o",
+                                  compiler_sources))
+                    host_source = Path(tmp) / "host-os.dew"
+                    host_source.write_text(
+                        f'#feature(os != "{native_host_os()}")\npub fn invalid() -> U32 {{ unknown() }}\n'
+                        'pub fn main() -> U32 { 42 }\n',
+                        encoding="utf-8",
+                    )
+                    status, _, _, diagnostic = run((compiler,), host_source, actual, monitor)
+                    if status or not actual.read_bytes().startswith(b"\x7fELF"):
+                        raise RuntimeError(f"default host OS: compiler status {status}, diagnostic {diagnostic!r}")
+            cases.extend((name, directory / f"{name}.dew", f"{name}.wasm", (fixture_profile(name, "wasm32-wasi"),))
                          for name in REBUILD_CASES)
-            for target in ("wasm32", *targets):
-                suffix = "wasm" if target == "wasm32" else f"{target}.o"
+            for target in ("wasm32-wasi", *targets):
+                suffix = "wasm" if target == "wasm32-wasi" else f"{target}.o"
                 cases.append((f"{SELF_SOURCE}-sources-{target}", combined, f"{SELF_SOURCE}.{suffix}",
-                              (f"--target={target}", *compiler_sources)))
+                              (f"-Dtarget={target}", *compiler_sources)))
                 cases.append((f"{PACKAGE_CASE}-{target}", package[0], f"{PACKAGE_CASE}.{suffix}",
-                              (f"--target={target}", *package)))
+                              (f"-Dtarget={target}", *package)))
         cases.extend((f"{name}-{target}", directory / f"{name}.dew", f"{name}.{target}.o",
                       (fixture_profile(name, target),))
                      for target in targets for name in REBUILD_CASES)
@@ -686,17 +700,17 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
         for name, (source, marker) in REJECTED.items():
             rejected = directory / (name + ".dew")
             expected_position = f"byte {source.index(marker)}\n".encode() if marker else rb"byte \d+\n"
-            for arguments in ((), *((f"--target={target}",) for target in targets)):
+            for arguments in ((), *((f"-Dtarget={target}",) for target in ("wasm32-wasi", *targets))):
                 status, _, _, diagnostic = run((*launcher, compiler, *arguments), rejected, actual, monitor)
                 if status != 1 or actual.stat().st_size or not re.search(expected_position, diagnostic):
                     raise RuntimeError(f"{name} {arguments}: invalid module produced status {status} and {diagnostic!r}")
 
         def compile_files(sources, target):
-            status, _, _, diagnostic = run((*launcher, compiler, f"--target={target}", *sources),
+            status, _, _, diagnostic = run((*launcher, compiler, f"-Dtarget={target}", *sources),
                                            sources[0], actual, monitor)
             return status, actual.read_bytes(), diagnostic
 
-        check_source_files(Path(tmp) / "sources", compile_files, ("wasm32", *targets))
+        check_source_files(Path(tmp) / "sources", compile_files, ("wasm32-wasi", *targets))
     if probe:
         for arguments, status, diagnostic in (((), 0, b""), (("trap",), 70, b"trap: division by zero\n"),
                                               (("callback-trap",), 70, b"trap: signed division overflow\n")):

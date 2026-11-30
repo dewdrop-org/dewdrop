@@ -80,7 +80,8 @@ def check(args, directory):
         source = ROOT / "fixtures" / fixture
         raw = directory / f"{fixture}.wasm"
         final = directory / f"{fixture}.command.wasm"
-        subprocess.run((args.compiler, "wasm32", source, raw), check=True, stdout=subprocess.DEVNULL)
+        target = "wasm32-unknown" if facet else "wasm32-wasi"
+        subprocess.run((args.compiler, f"-Dtarget={target}", source, raw), check=True, stdout=subprocess.DEVNULL)
         command = [sys.executable, ROOT / "scripts" / "link_wasm.py", "--zig", args.zig, raw, final]
         if facet:
             command.append("--facet")

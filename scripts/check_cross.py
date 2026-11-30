@@ -55,7 +55,7 @@ def x86_simd_oracle(args, work):
     source = ROOT / "fixtures/simd-encoder-gaps.dew"
     obj = work / "x86_64-simd-encoder-gaps.o"
     exe = work / "x86_64-simd-encoder-gaps"
-    run(args.compiler, target, source, obj)
+    run(args.compiler, f"-Dtarget={target}", source, obj)
     run(*cc, *C_FLAGS, *LINK_FLAGS, *shared, obj, "-o", exe)
     native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
     command = (exe,) if native else (args.qemu_x86_64, exe)
@@ -75,7 +75,8 @@ def check_target(args, work, target, qemu, simd_expected):
         obj = work / f"{target}-{fixture}.o"
         exe = work / f"{target}-{fixture}"
         half = fixture == "simd-fp16.dew"
-        run(args.compiler, target + "-fp16" if half else target, ROOT / "fixtures" / fixture, obj)
+        profile = target + "-fp16" if half else target
+        run(args.compiler, f"-Dtarget={profile}", ROOT / "fixtures" / fixture, obj)
         header, _ = run(args.readelf, "-hrW", obj)
         if not re.search(rb"Machine:\s+" + machine + rb"\b", header):
             raise AssertionError(f"wrong ELF machine in {obj}")

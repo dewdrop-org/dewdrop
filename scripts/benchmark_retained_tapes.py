@@ -49,7 +49,7 @@ def build_monitor(output, cc):
 
 
 def run_compiler(monitor, compiler, source, artifact, target, cpu):
-    command = [str(monitor), str(compiler), f"--target={target}", str(source)]
+    command = [str(monitor), str(compiler), f"-Dtarget={target}", str(source)]
     if cpu is not None:
         command = ["taskset", "--cpu-list", str(cpu), *command]
     with artifact.open("wb") as stdout:
@@ -104,7 +104,7 @@ def benchmark(compiler, counts, samples, warmups, target, cpu, cc, fixture_direc
     with tempfile.TemporaryDirectory(prefix="dewdrop-retained-tapes-") as temporary:
         scratch = Path(temporary)
         monitor = scratch / "measure-process"
-        artifact = scratch / ("artifact.wasm" if target == "wasm32" else "artifact.o")
+        artifact = scratch / ("artifact.wasm" if target.startswith("wasm32-") else "artifact.o")
         build_monitor(monitor, cc)
         fixture_root = fixture_directory.resolve() if fixture_directory else scratch / "fixtures"
         fixture_root.mkdir(parents=True, exist_ok=True)
@@ -168,7 +168,8 @@ def main():
     parser.add_argument("--counts", type=parse_counts, default=parse_counts("0,256,512,1024,2048,4096,8192"))
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
-    parser.add_argument("--target", choices=("wasm32", "x86_64", "aarch64"), default="wasm32")
+    parser.add_argument("--target", choices=("wasm32-unknown", "wasm32-wasi", "x86_64", "aarch64"),
+                        default="wasm32-unknown")
     parser.add_argument("--cpu", type=int)
     parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
     parser.add_argument("--fixture-directory", type=Path)

@@ -12,12 +12,13 @@ from time import perf_counter
 
 import wasmtime
 
-from check_bootstrap import check_feature_flags
+from check_bootstrap import check_feature_flags, check_target_flags
 from build_self_host import combined_source, source_files
 from check_self_host_native import (
     CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_source_files, fixture_profile,
 )
 from package_source_fixture import prepare_package
+from self_host_matrix import native_host_arch, native_host_os
 
 sys.path.insert(0, str(ROOT / "runtime"))
 from wasm_host import Host
@@ -64,7 +65,7 @@ def run_wasi(engine, module, source, artifact, diagnostic, arguments=(), preopen
     return status, exports["memory"].data_len(store)
 
 
-def native_output(compiler, source, artifact, arguments=()):
+def native_output(compiler, source, artifact, arguments=("-Dtarget=wasm32-wasi",)):
     with source.open("rb") as given, artifact.open("wb") as made:
         subprocess.run((compiler, *arguments), stdin=given, stdout=made, check=True)
 
@@ -112,8 +113,8 @@ def check_execution_fixtures(compiler, fixtures, runner, directory):
     diagnostic = directory / "fixture-stderr"
     for name in REBUILD_CASES:
         source = fixtures / f"{name}.dew"
-        for target in ("wasm32", *NATIVE_TARGETS):
-            suffix = "wasm" if target == "wasm32" else f"{target}.o"
+        for target in ("wasm32-wasi", *NATIVE_TARGETS):
+            suffix = "wasm" if target == "wasm32-wasi" else f"{target}.o"
             reference = fixtures / f"{name}.{suffix}"
             arguments = (fixture_profile(name, target),)
             native_output(compiler, source, reference, arguments)
@@ -173,14 +174,14 @@ def check_package(compiler, fixtures, runner, directory):
     diagnostic = directory / "package-stderr"
 
     def compile_files(paths, target):
-        status, _ = runner(paths, artifact, diagnostic, (f"--target={target}",), preopen)
+        status, _ = runner(paths, artifact, diagnostic, (f"-Dtarget={target}",), preopen)
         return status, artifact.read_bytes(), diagnostic.read_bytes()
 
-    for target in ("wasm32", *NATIVE_TARGETS):
-        suffix = "wasm" if target == "wasm32" else f"{target}.o"
+    for target in ("wasm32-wasi", *NATIVE_TARGETS):
+        suffix = "wasm" if target == "wasm32-wasi" else f"{target}.o"
         reference = fixtures / f"{PACKAGE_CASE}.{suffix}"
         with reference.open("wb") as output:
-            subprocess.run((compiler, f"--target={target}", *sources), stdout=output, check=True)
+            subprocess.run((compiler, f"-Dtarget={target}", *sources), stdout=output, check=True)
         status, data, message = compile_files(sources, target)
         if status or message or not data or data != reference.read_bytes():
             raise RuntimeError(f"package sources {target}: status {status}, {message!r}")
@@ -278,7 +279,7 @@ def check(compiler, fixtures, output, zig):
         preopen = ROOT / "self_host"
         expect_output(run(compiler_sources, rebuilt, diagnostic, preopen=preopen), rebuilt, diagnostic, raw)
         for target in NATIVE_TARGETS:
-            arguments = (f"--target={target}",)
+            arguments = (f"-Dtarget={target}", f"-Dos={native_host_os()}")
             native = fixtures / f"{SELF_SOURCE}.{target}.o"
             object_output = directory / f"{target}.o"
             native_output(compiler, source, native, arguments)
@@ -295,13 +296,13 @@ def check(compiler, fixtures, output, zig):
         project = directory / "sources"
 
         def compile_files(sources, target):
-            status, _ = run(sources, artifact, diagnostic, (f"--target={target}",), project)
+            status, _ = run(sources, artifact, diagnostic, (f"-Dtarget={target}",), project)
             return status, artifact.read_bytes(), diagnostic.read_bytes()
 
-        check_source_files(project, compile_files, ("wasm32", *NATIVE_TARGETS))
+        check_source_files(project, compile_files, ("wasm32-wasi", *NATIVE_TARGETS))
         outside = directory / "outside.dew"
         outside.write_text("pub fn main()->U32 { 42 }\n", encoding="utf-8")
-        status, data, message = compile_files((project / ".." / outside.name,), "wasm32")
+        status, data, message = compile_files((project / ".." / outside.name,), "wasm32-wasi")
         if status != 2 or data or b"could not open seekable source" not in message:
             raise RuntimeError(f"WASI preopen escape produced status {status} and {message!r}")
         check_package(compiler, fixtures, run, directory)
@@ -314,9 +315,12 @@ def check(compiler, fixtures, output, zig):
         def compile_wasi_features(source, artifact, flags):
             return run(source, artifact, diagnostic, flags)[0]
 
-        check_feature_flags(directory, compile_native_features)
+        check_feature_flags(directory, lambda source, artifact, flags:
+                            compile_native_features(source, artifact, ("-Dtarget=wasm32-wasi", *flags)))
         check_feature_flags(directory, compile_wasi_features)
-        print("Feature flags passed on native and WASI compiler hosts.")
+        check_target_flags(directory, compile_native_features, native_host_arch(), native_host_os())
+        check_target_flags(directory, compile_wasi_features, "wasm32-wasi", "unknown")
+        print("Feature, target, and OS flags passed on native and WASI compiler hosts.")
     print("Separate source files reproduced the flattened compiler on Wasm, x86-64 and AArch64.")
 
 

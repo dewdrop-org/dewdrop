@@ -25,18 +25,19 @@ def combined_source(executable=False):
 
 
 def build(compiler, platform, output, zig, self_hosted=False):
-    arch = platform.split("-", 1)[1]
+    os, arch = platform.split("-", 1)
+    options = (f"-Dtarget={arch}", f"-Dos={os}")
     with tempfile.TemporaryDirectory(prefix="dewdrop-self-host-") as directory:
         source = Path(directory) / "compiler.dew"
         obj = Path(directory) / "compiler.o"
         output.parent.mkdir(parents=True, exist_ok=True)
         if self_hosted:
             with obj.open("wb") as made:
-                subprocess.run((compiler, f"--target={arch}", *source_files(executable=True)),
+                subprocess.run((compiler, *options, *source_files(executable=True)),
                                stdout=made, cwd=ROOT, check=True)
         else:
             source.write_bytes(combined_source(executable=True).encode())
-            subprocess.run((compiler, arch, source, obj), cwd=ROOT, check=True)
+            subprocess.run((compiler, *options, source, obj), cwd=ROOT, check=True)
         subprocess.run((sys.executable, ROOT / "scripts" / "link_native.py", platform, obj,
                         output, "--zig", zig, "--compiler-host"), cwd=ROOT, check=True)
 

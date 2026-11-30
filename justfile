@@ -107,7 +107,7 @@ _link-self-host-rebuild:
     rebuild={{ quote(SELF_REBUILD) }}
     {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/complete-compiler.$arch.o" \
         "$rebuild/dewdrop-native$suffix" --compiler-host --zig {{ quote(ZIG) }}
-    {{ quote(SELF_HOST_EXE) }} --target="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
+    {{ quote(SELF_HOST_EXE) }} -Dtarget="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
     {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/probe.o" "$rebuild/probe$suffix" --zig {{ quote(ZIG) }}
     probes=$({{ quote(PYTHON) }} scripts/self_host_matrix.py execution-probes)
     for fixture in $probes; do
