@@ -12,11 +12,32 @@ var summary_values: i32[>..<] = [];
 var summary_queue: i64[>..<] = [];
 var total_leaves: bool[>..<] = [];
 var total_leaves_ready = false;
+struct InlineLeaf { op: u8 = 0, left: u8 = 0, right: u8 = 0 }
+var inline_leaves: InlineLeaf[>..<] = [];
 
 fn scalar_flow_type(ty: i64) -> bool { return integer_type(ty) || ty == Bool; }
 
 fn total_leaf(id: i64) -> bool {
     return total_leaves_ready && id < total_leaves.len && total_leaves[id];
+}
+
+fn collect_inline_leaf(id: i64) {
+    let value = definition(operand(tape[tape.len - 1], 0));
+    if (value.op < Add || value.op > Multiply) && value.op != BitAnd && value.op != BitOr &&
+       value.op != BitXor { return; }
+    let left = definition(operand(value, 0));
+    let right = definition(operand(value, 1));
+    if left.op != Parameter || right.op != Parameter { return; }
+    if inline_leaves.len <= id { inline_leaves.resize(id + 1, InlineLeaf {}); }
+    inline_leaves[id] = InlineLeaf { value.op, left.a as u8, right.a as u8 };
+}
+
+fn inline_leaf_call(call: InstructionNode) -> InstructionNode {
+    if !total_leaves_ready || call.a >= inline_leaves.len { return call; }
+    let leaf = inline_leaves[call.a];
+    if leaf.op == 0 { return call; }
+    return InstructionNode { op: leaf.op, count: 2, a: 0,
+        b: operand(call, leaf.right) as u32, c: operand(call, leaf.left) as u32 };
 }
 
 fn collect_total_leaf(id: i64) {
@@ -36,6 +57,7 @@ fn collect_total_leaf(id: i64) {
     }
     if total_leaves.len <= id { total_leaves.resize(id + 1, false); }
     total_leaves[id] = true;
+    collect_inline_leaf(id);
 }
 
 fn private_result_flow(routine: Signature) -> bool {

@@ -532,9 +532,10 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
     let initialized = initialized_root_field(node, block_id, index);
     if initialized >= 0 { return copy_node(initialized); }
     if instruction_info[index].result >= 0 {
-        let bits, known = folded_bits(node);
+        let candidate = if node.op == Call { inline_leaf_call(node) } else { node };
+        let bits, known = folded_bits(candidate);
         if known { return constant_node(bits); }
-        return bit_fact_rewrite(integer_peephole(node));
+        return bit_fact_rewrite(integer_peephole(candidate));
     }
     return node;
 }
