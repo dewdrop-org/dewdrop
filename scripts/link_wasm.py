@@ -125,14 +125,17 @@ def resolve_providers(app, args):
             raise ValueError(f"namespace {namespace!r} is supplied by dew.lock")
         providers[namespace] = Path(module).resolve()
 
+    namespaces = set()
     queue = [app, *(module.read_bytes() for module in providers.values())]
     for data in queue:
-        for namespace, _, _ in imports(data):
+        for namespace, _, kind in imports(data):
+            if kind == 0:
+                namespaces.add(namespace)
             if namespace in locked and namespace not in providers:
                 module = package_artifact(locked, namespace, "wasm32")
                 providers[namespace] = module
                 queue.append(module.read_bytes())
-    return providers
+    return providers, namespaces - providers.keys()
 
 
 def check_command(data, providers, host_imports=()):
@@ -254,13 +257,15 @@ def host_module(app, fixture, compiler_host=False):
 
 
 def link(args):
-    binding = "facet" if args.facet else "wasi"
     if args.wasi_sockets_adapter and (args.facet or args.compiler_host or args.fixture_host):
         raise ValueError("the WASI sockets component is an application command")
     if args.compiler_host and args.facet:
         raise ValueError("the seekable compiler command uses WASI file input")
     app = args.module.read_bytes()
-    providers = resolve_providers(app, args)
+    providers, namespaces = resolve_providers(app, args)
+    wasi_command = args.compiler_host or args.wasi_sockets_adapter
+    facet_imports = "facet" in namespaces and "wasi_snapshot_preview1" not in namespaces
+    binding = "facet" if args.facet or (facet_imports and not wasi_command) else "wasi"
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
         raw_runtime = work / "runtime.wasm"
@@ -307,7 +312,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("module", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--facet", action="store_true", help="bind Facet instead of WASI Preview 1")
+    parser.add_argument("--facet", action="store_true", help="select the Facet command adapter explicitly")
     parser.add_argument("--compiler-host", action="store_true", help="link seekable WASI source input and artifact output")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--zig", default="zig")

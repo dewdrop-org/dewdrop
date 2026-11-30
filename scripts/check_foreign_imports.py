@@ -120,7 +120,7 @@ uint32_t increment(uint32_t value) { return value + delta; }
         unresolved = run(*link_wasm, raw, command, "--lockfile", lockfile, status=1, capture_output=True)
         assert PACKAGE.encode() + b".missing-symbol" in unresolved.stderr
 
-        for namespace in ("wasi_snapshot_preview1", "facet"):
+        for alias, namespace in (("std:wasi", "wasi_snapshot_preview1"), ("std:facet", "facet")):
             source = work / f"{namespace}.dew"
             wasi = namespace == "wasi_snapshot_preview1"
             declaration_file = ROOT / "stdlib" / ("wasi.dew" if wasi else "facet.dew")
@@ -135,8 +135,23 @@ uint32_t increment(uint32_t value) { return value + delta; }
                 compile_source(source, "wasm32", raw)
             app = wasmtime.Module.from_file(engine, raw)
             assert {item.name for item in app.imports if item.module == namespace} == {check, "proc_exit"}
-            run(*link_wasm, raw, command, *(() if wasi else ("--facet",)))
+
+            source.write_text(f'extern "{alias}" {{\n'
+                              f'    fn host_probe() -> U32 = "{check}"\n'
+                              '    fn exit_app(status: U32) -> Unit = "proc_exit"\n'
+                              '}\n'
+                              f'pub fn main() -> U32 {{ assert(host_probe() == {expected}); exit_app(42); 1 }}\n')
+            compile_source(source, "wasm32", raw)
+            app = wasmtime.Module.from_file(engine, raw)
+            assert {(item.module, item.name) for item in app.imports if item.module != "rt"} == {
+                (namespace, check), (namespace, "proc_exit"),
+            }
+            compile_source(source, "x86_64", native)
+            unresolved = run(*link_native, native, work / "app", status=1, capture_output=True)
+            assert f"unresolved native extern namespace {alias!r}".encode() in unresolved.stderr
+            run(*link_wasm, raw, command)
             linked = wasmtime.Module.from_file(engine, command)
+            assert {item.module for item in linked.imports} == {namespace}
             if wasi:
                 assert run_wasi(engine, linked, work) == (42, b"", b"")
             else:
@@ -174,10 +189,14 @@ uint32_t increment(uint32_t value) { return value + delta; }
 
         source = work / "quoted-keyword.dew"
         source.write_text('extern "import" { fn from_host() -> U32 = "import" }\n'
-                          'pub fn main() -> U32 { from_host() }\n')
+                          'extern "std:wasi-extra" { fn other() -> U32 = "other" }\n'
+                          'extern fn yield_host() -> U32 = "std:\\x77asi"."sched_yield";\n'
+                          'pub fn main() -> U32 { from_host() + other() + yield_host() }\n')
         compile_source(source, "wasm32", raw)
         imports = wasmtime.Module.from_file(engine, raw).imports
-        assert any(item.module == "import" and item.name == "import" for item in imports)
+        assert {(item.module, item.name) for item in imports if item.module != "rt"} == {
+            ("import", "import"), ("std:wasi-extra", "other"), ("wasi_snapshot_preview1", "sched_yield"),
+        }
 
         invalid = work / "invalid.dew"
         for declaration in ('extern "" { fn f() -> U32 = "f" }',

@@ -478,7 +478,11 @@ fn wasm_module() {
             if routine.kind == Runtime {
                 invariant(wasm_encode::function_import(wasm_imports, "rt", routine.runtime_name, type_index));
             } else {
-                let module_name = if routine.import_module.len != 0 { routine.import_module } else { "host" };
+                let binding = routine.import_module;
+                let module_name = if binding.len == 0 { "host" }
+                    else if binding == "std:wasi" { "wasi_snapshot_preview1" }
+                    else if binding == "std:facet" { "facet" }
+                    else { binding };
                 let field_name = if routine.import_module.len != 0 { routine.import_field } else { spelling(routine.name) };
                 invariant(wasm_encode::function_import(wasm_imports, module_name, field_name, type_index));
             }

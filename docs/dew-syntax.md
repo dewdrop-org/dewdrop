@@ -212,13 +212,20 @@ extern "services-é/v1" {
 }
 ```
 
-Call these functions in Dew as `notify(value)` and `bump(value)`. The two
-quoted strings become the exact Wasm module and field names after decoding
-escapes. Both strings must be nonempty UTF-8 and contain no NUL. On native
-targets the field is the exact undefined linker symbol and the block name
-identifies its provider at link time. A foreign `Unit` result uses a void ABI,
-including a zero-result type in Wasm. Use scalar types matching the provider
-signature.
+Call these functions in Dew as `notify(value)` and `bump(value)`. Both quoted
+names must be nonempty UTF-8 and contain no NUL. The compiler decodes escapes
+in both names and emits the exact Wasm field name. The Wasm module name is
+also exact, with two standard aliases.
+
+| Dew namespace | Wasm import module |
+| --- | --- |
+| `std:wasi` | `wasi_snapshot_preview1` |
+| `std:facet` | `facet` |
+
+On native targets the field is the exact undefined linker symbol and the
+block name identifies its provider at link time. A foreign `Unit` result uses a
+void ABI, including a zero-result type in Wasm. Use scalar types matching the
+provider signature.
 
 The command linkers look up the exact namespace in the version 1
 `dew.lock`. They use the nearest lockfile above the working directory, stopping
@@ -895,30 +902,34 @@ files do not redefine Dew ownership or trap semantics.
 generated multi-memory adapter, and a command adapter. WABT and Binaryen are
 used for composition and dead module-element removal.
 
-The command uses WASI Preview 1 by default. Pass `--facet` to select
-Facet 0.1. Include `stdlib/wasi.dew` or `stdlib/facet.dew` in the source files
-for the program. For example, an application built with `stdlib/wasi.dew`
-can call its declarations directly:
+Declare the host functions used by your application with `extern "std:wasi"`
+or `extern "std:facet"`. The linker selects the Facet 0.1 command adapter when
+the program imports Facet alone. WASI Preview 1 is the default, and
+`--facet` explicitly selects Facet for commands with no direct host calls.
 
 ```dew
+extern "std:wasi" {
+    fn yield_to_host() -> U32 = "sched_yield"
+    fn exit_app(status: U32) -> Unit = "proc_exit"
+}
+
 pub fn main() -> U32 {
-    sched_yield();
-    proc_exit(42);
+    yield_to_host();
+    exit_app(42);
     0
 }
 ```
 
-From the repository root, join a declaration file and the application source
-before compiling:
+From the repository root, compile and link this source as a command.
 
 ```sh
-cat stdlib/wasi.dew app.dew > build/app-with-wasi.dew
-build/dewdrop-dew build/app-with-wasi.dew > build/app.wasm
+build/dewdrop-dew app.dew > build/app.wasm
 python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
 ```
 
-The declaration files cover the current foreign ABI of up to six scalar
-parameters and at most one scalar result.
+`stdlib/wasi.dew` and `stdlib/facet.dew` provide reusable declarations for
+functions within the current foreign ABI of up to six scalar parameters and
+at most one scalar result.
 
 Both forms export `_start` and `memory`, and the host-I/O memory must be
 memory zero. The command adapter invokes `run(U32) -> U32` when present,

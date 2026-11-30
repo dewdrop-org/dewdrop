@@ -55,9 +55,10 @@ Win32 function with the system ABI.
 [Win32 VirtualProtect documentation](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect)
 
 `link_wasm.py` uses WABT and Binaryen to compose the application with the runtime.
-It binds `fd_write` and `proc_exit` in WASI Preview 1. Pass `--facet` to select the
-Facet 0.1 host binding. Both builds expose the same command entry point and
-use linear memory for memory services.
+It uses the Facet 0.1 adapter for programs with Facet host imports alone and
+defaults to WASI Preview 1. Use `--facet` to select the Facet adapter explicitly.
+Both builds expose the same command entry point and use linear memory for
+memory services.
 [WASI Preview 1 specification](https://github.com/WebAssembly/WASI/tree/main/legacy/preview1)
 [Facet 0.1 specification](https://github.com/jtenner/facet-spec/blob/becd879ae05c9b44d107ba0fb31c24f43fb521c8/SPEC.md)
 

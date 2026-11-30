@@ -48,22 +48,36 @@ Inspection of the emitted Wasm proves the attribution to the analyzers: the
 Goose compiler specializes `safe_divide` to its known call result, while the Dew
 compiler retains the general branch, division, and redundant division trap.
 
-## Host declaration files
+## WASI and Facet declarations
 
-Pass `wasi.dew` or `facet.dew` alongside the application's sources to use the
-WASI Preview 1 or Facet 0.1 ABI. For example, from the repository root:
+Use `extern "std:wasi"` for WASI Preview 1 and `extern "std:facet"` for Facet
+0.1. Declare the bindings you need in your application. For example, this
+`app.dew` calls the host's `proc_exit` function.
+
+```dew
+extern "std:wasi" {
+    fn exit_app(status: U32) -> Unit = "proc_exit"
+}
+
+pub fn main() -> U32 {
+    exit_app(42);
+    0
+}
+```
 
 ```sh
-build/dewdrop-dew app.dew stdlib/wasi.dew > build/app.wasm
+build/dewdrop-dew app.dew > build/app.wasm
 python3 scripts/link_wasm.py build/app.wasm build/app-command.wasm
 ```
 
-Call functions such as `fd_close` or `proc_exit` by name from the app.
-For Facet, use `stdlib/facet.dew` and pass `--facet` to the linker. WASI
-pointer arguments are byte offsets in memory zero. Facet linear-memory calls
-take an explicit memory index. The files cover up to six scalar parameters
-and zero or one scalar result. Facet operations such as `stdio_stdout` and
-WASI operations such as `path_open` require a wider foreign ABI.
+Change the namespace to `std:facet` to build the same example for Facet with
+the same commands. The linker selects the command adapter from the host imports.
+
+`wasi.dew` and `facet.dew` contain reusable signatures. WASI pointers are byte
+offsets in memory zero. Facet linear-memory calls take an explicit memory
+index. The files cover up to six scalar parameters and zero or one scalar
+result. Facet operations such as `stdio_stdout` and WASI operations such as
+`path_open` require a wider foreign ABI.
 
 ## Library modules
 
