@@ -6,9 +6,11 @@ import subprocess
 import sys
 import tempfile
 
+from self_host_matrix import HOST_PLATFORMS
+
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "self_host" / "compiler.dew"
-PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64", "windows-x86_64")
+PLATFORMS = HOST_PLATFORMS
 
 
 def source_files(executable=False):

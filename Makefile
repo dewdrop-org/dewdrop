@@ -16,9 +16,15 @@ SELF_HOST_EXE ?= build/dewdrop-dew$(SELF_HOST_SUFFIX)
 SELF_HOST_ARCH = $(word 2,$(subst -, ,$(SELF_HOST_PLATFORM)))
 SELF_HOST_SUFFIX = $(if $(filter windows-%,$(SELF_HOST_PLATFORM)),.exe)
 SELF_REBUILD = build/self-rebuild
-SELF_PROBES = simd-lanes simd-loops nested-aggregates generic-types generic-functions growable-arrays dot-calls package-imports guarded-patterns recursive-aggregates return-facts
+SELF_PROBES = $(shell $(PYTHON) scripts/self_host_matrix.py execution-probes)
+SELF_PARITY_COMPILER ?= $(SELF_REBUILD)/dewdrop-native$(SELF_HOST_SUFFIX)
+SELF_PARITY_FIXTURES ?= $(SELF_REBUILD)/fixtures
+SELF_PARITY_PROBE ?= $(SELF_REBUILD)/probe$(SELF_HOST_SUFFIX)
+SELF_PARITY_PROBE_DIRECTORY ?= $(SELF_REBUILD)
+SELF_PARITY_PROBE_SUFFIX ?= $(SELF_HOST_SUFFIX)
+SELF_PARITY_REPORT ?= $(SELF_REBUILD)/native-measurements.json
 
-.PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild check-self-host-native-rebuild
+.PHONY: all check check-output-parity check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild check-self-host-native-rebuild check-self-host-parity
 
 all: build/dewdrop
 
@@ -31,6 +37,9 @@ check:
 		--wasm-validate "$(WASM_VALIDATE)" --wasm2wat "$(WASM2WAT)" \
 		--objdump "$(OBJDUMP)" --readelf "$(READELF)" \
 		--llvm-mc "$(LLVM_MC)" --llvm-objcopy "$(LLVM_OBJCOPY)"
+
+check-output-parity: build/dewdrop
+	$(PYTHON) scripts/check_bootstrap_output_parity.py --compiler build/dewdrop --goose "$(GOOSE)"
 
 check-encoders:
 	$(PYTHON) scripts/check_encoders.py --goose "$(GOOSE)" \
@@ -73,7 +82,10 @@ check-self-host-native-rebuild: check-self-host-rebuild
 		$(PYTHON) scripts/link_native.py "$(SELF_HOST_PLATFORM)" "$(SELF_REBUILD)/fixtures/$$fixture.$(SELF_HOST_ARCH).o" \
 			"$(SELF_REBUILD)/$$fixture$(SELF_HOST_SUFFIX)" --zig "$(ZIG)"; \
 	done
-	$(PYTHON) scripts/check_self_host_native.py --compiler $(SELF_REBUILD)/dewdrop-native$(SELF_HOST_SUFFIX) \
-		--fixtures $(SELF_REBUILD)/fixtures --rebuild --rebuild-native x86_64 --rebuild-native aarch64 \
-		--probe $(SELF_REBUILD)/probe$(SELF_HOST_SUFFIX) $(foreach probe,$(SELF_PROBES),--execution-probe $(SELF_REBUILD)/$(probe)$(SELF_HOST_SUFFIX)) \
-		--report $(SELF_REBUILD)/native-measurements.json
+	$(MAKE) check-self-host-parity
+
+check-self-host-parity:
+	$(PYTHON) scripts/check_self_host_parity.py --compiler "$(SELF_PARITY_COMPILER)" \
+		--fixtures "$(SELF_PARITY_FIXTURES)" \
+		--probe "$(SELF_PARITY_PROBE)" --execution-probe-directory "$(SELF_PARITY_PROBE_DIRECTORY)" \
+		--execution-probe-suffix "$(SELF_PARITY_PROBE_SUFFIX)" --report "$(SELF_PARITY_REPORT)"
