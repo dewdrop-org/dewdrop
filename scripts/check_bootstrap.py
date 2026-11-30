@@ -113,7 +113,7 @@ def check_scalar(stage, compiler, directory):
     inputs = ("0", "63", "64", "127", "128", "8_191", "8192u32", "16_383U", "16384",
               "0u32 - 1", "0 - 63", "0 - 64", "0 - 65", "2147483647", "2147483648u32",
               "4294967295", "4294967295u32 + 1", "2 + 3 * 9", "(2 + 3) * 9",
-              "91 % 17 + 89 / 5", "64 >> 33 | 12 ^ 1 & 7", "3 << (2 + 1)")
+              "91 % 17 + 89 / 5", "64 >> 33 | 12 ^ 1 & 7", "3 << (2 + 1)", "1 / 0")
     rng = random.Random(30401)
     inputs += tuple(f"{rng.getrandbits(32)}u32 {rng.choice(('+', '-', '*', '^', '|', '&'))} "
                     f"{rng.getrandbits(32)}u32" for _ in range(40))
@@ -131,7 +131,7 @@ def check_scalar(stage, compiler, directory):
         source.write_bytes(case)
         action(compiler, "wasm32", source, object_path)
         assert stage.compile(case) == (0, object_path.read_bytes()), case
-    for expression in ("1 / 0", "1__2", "12_u32", "4294967296", "1i32", "1.5", "(1", ""):
+    for expression in ("1__2", "12_u32", "4294967296", "1i32", "1.5", "(1", ""):
         status, output = stage.compile((header + expression + ";\n}\n").encode())
         assert status and not output, expression
     return len(cases)

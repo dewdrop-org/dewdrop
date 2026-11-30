@@ -25,17 +25,19 @@ calls, and assigns function indices from reachability. The scalar backend
 allocates SSA homes and retains calls even when their return values fold. It
 keeps the current function's tape and replays dynamic bodies during Wasm
 emission. The current coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, and `I64`
-parameters and results, scalar comparisons, arithmetic and shifts, immutable
-local bindings, public and private calls, and ordinary foreign calls. The
-backend brackets foreign calls with the runtime's entry and
-exit gates. Division and remainder require a known nonzero divisor, and signed
-division also requires that overflow be ruled out.
+parameters and results, scalar comparisons, arithmetic and shifts, public and
+private calls, and ordinary foreign calls. The backend brackets foreign calls
+with the runtime's entry and exit gates. It emits checks for division by zero,
+signed division overflow, and failing assertions. The checks remain live when
+their result is discarded.
 
 Conditionals and short-circuit Boolean operators are lowered to control-flow
 blocks on the tape. Scalar joins use Wasm locals, and eligible joins use
-`select`. Early returns restore the scratch frame. Functions declared
-`recursive` use the runtime's recursion depth hooks, including mutual calls.
-Loops and mutable local bindings still require lowering.
+`select`. Mutable locals use SSA values across branch joins, `while` loops,
+`break`, and `continue`. Edge transfers read their inputs before writing
+destinations, so mutually dependent loop variables can exchange values.
+Early returns restore the scratch frame. Functions declared `recursive` use
+the runtime's recursion depth hooks, including mutual calls.
 
 Type aliases resolve before bodies are checked. Growable scalar arrays support
 literal construction, indexing, assignment, length, and `push`. `&items`

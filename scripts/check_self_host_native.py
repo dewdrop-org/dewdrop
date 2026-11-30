@@ -18,7 +18,7 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
          "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
-         "word-intrinsics", "string-calls", "byte-guards", "large-literals")
+         "word-intrinsics", "string-calls", "byte-guards", "large-literals", "mutable-loops", "numeric-checks")
 REJECTED = {
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
@@ -47,6 +47,9 @@ REJECTED = {
     "fixed-byte-width": ('pub fn main()->U32 { let bytes:[U8;2] = b"ABC"; bytes.len }\n', None),
     "fixed-byte-element": ('pub fn main()->U32 { let bytes:[U8;2] = [1,256]; bytes.len }\n', None),
     "string-comparison": ('pub fn main()->Bool { "A" == "B" }\n', None),
+    "immutable-assignment": ("pub fn main()->U32 { let x=1u32; x=2; x }\n", None),
+    "assignment-type": ("pub fn main()->U32 { var x=1u32; x=true; x }\n", None),
+    "break-outside-loop": ("pub fn main()->U32 { break; }\n", "break"),
 }
 
 
@@ -315,6 +318,52 @@ pub fn both_len(p:Bool)->U32 { let s = if p { "hello" } else { null }; s.len+s.l
         for _ in range(16):
             stream.write(chunk)
         stream.write(b'"[i] }\npub fn tail(i:U32)->U8 { b"A\\x00B"[i] }\n')
+    (directory / "mutable-loops.dew").write_text('''pub fn count_up(n:U32)->U32 {
+    var i = 0u32;
+    while i < n { i = i+1; }
+    i
+}
+pub fn add_up(n:U32,x:U64)->U64 {
+    var i = 0u32;
+    let mut sum = x;
+    while i < n { sum = sum+3; i = i+1; }
+    sum
+}
+pub fn stop_early(n:U32)->U32 {
+    var i = 0u32;
+    while i < n {
+        i = i+1;
+        if i == 2 { continue; }
+        if i == 5 { break; }
+        if i == 6 { return 99; }
+    }
+    i
+}
+pub fn bump(p:Bool,x:U32)->U32 {
+    var v = x;
+    if p { v = v+2; }
+    v
+}
+pub fn swaps(n:U32,a:U32,b:U32)->U32 {
+    let mut left = a;
+    var right = b;
+    var i=0u32;
+    while i<n { let saved=left; left=right; right=saved; i=i+1; }
+    left
+}
+''')
+    (directory / "numeric-checks.dew").write_text('''pub fn uquot(a:U64,b:U64)->U64 { a / b }
+pub fn squot(a:I64,b:I64)->I64 { a / b }
+pub fn squot32(a:I32,b:I32)->I32 { a / b }
+pub fn srem(a:I64,b:I64)->I64 { a % b }
+pub fn sneg(a:I32)->I32 { a / -1 }
+pub fn fixed_right(a:I64)->I64 { a / 117 }
+pub fn ignored(a:U32,b:U32)->U32 { let discarded=a/b; 9 }
+pub fn assertion(p:Bool)->U32 { assert(p); 17 }
+pub fn asserted(p:Bool)->U32 { assert(p) }
+pub fn zero()->U32 { 3u32/0u32 }
+pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
+''')
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
     for name in CASES:
