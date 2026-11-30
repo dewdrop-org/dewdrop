@@ -8,8 +8,18 @@ The implementation has two front ends: the Goose bootstrap in `compiler/` and
 the self-hosted compiler in `self_host/`. The bootstrap emits WebAssembly and
 little-endian ELF64 objects for x86-64, AArch64, and RV64. The Dew compiler
 emits WebAssembly, x86-64, and AArch64 objects and compiles its own complete
-source. The bootstrap, self-hosted, native-hosted, and Wasmtime paths are
-required to preserve byte-identical output for an unchanged input and target.
+source. A construct described below is an implemented Dew construct when the
+front end identified for it accepts it; Section 13 records the remaining
+front-end differences and the extensions excluded from the compatibility
+profile.
+
+Byte identity is an enforced gate, not a claim that the two front ends always
+choose identical code for every accepted program. The checked bootstrap,
+self-host, native-hosted, and Wasmtime fixture paths must reproduce their
+reference bytes. The Dew compiler also reaches a true fixed point: under
+Wasmtime it recompiles its complete source to the same module byte for byte.
+Optimizer choices outside those parity fixtures may legitimately differ
+between front ends while preserving the specified source behavior.
 
 The parser lowers directly into a function-local SSA tape. There is no syntax
 tree between parsing and SSA, and this compiler will not introduce an AST.
@@ -169,9 +179,11 @@ export-decl     = "export" function-head block
 callback-decl   = "callback" function-head block
 ```
 
-Every function and method declares a result type. Use `Unit` when no value is
-returned. There are at most six declared ABI parameters. Names in one
-parameter list must be distinct. `pub fn main` must have no parameters.
+Every function and method declares a result type. In the full profile, use
+`Unit` or `()` when no value is returned. The current self-hosted front end has
+the narrower result-type behavior recorded in Section 13.3. There are at most
+six declared ABI parameters. Names in one parameter list must be distinct.
+`pub fn main` must have no parameters.
 
 `pub fn` exposes a function only when all parameters and its result have a
 host-representable scalar ABI. A public function with an aggregate signature
@@ -886,9 +898,16 @@ window sizes affect memory use, not token or declaration boundaries.
 Compilation collects all declarations before checking bodies. The parser emits
 SSA directly, the analyzer validates all source bodies and derives module
 facts, and reachability retains exported or callback roots plus their callees.
-Native and Wasm back ends consume the same typed semantics. A compiler change
-that is not expressly intended to change emitted code must retain byte parity
-across bootstrap, self-hosted, native-hosted, and Wasmtime builds.
+Native and Wasm back ends consume the same typed semantics.
+
+An unchanged compiler and unchanged input produce deterministic output on one
+selected path. Repository gates additionally compare the exact reference
+bytes for their bootstrap and self-host fixtures, native-hosted rebuilds, and
+Wasmtime rebuilds. The complete Dew-written compiler is a byte-identical
+Wasmtime fixed point. Changes not intended to alter emission must keep those
+measured parity sets byte-identical. This invariant does not require the
+bootstrap and self-host optimizers to emit the same bytes for every program
+outside the compared fixture sets.
 
 ## 12. Explicit non-goals of this compatibility profile
 
@@ -916,6 +935,13 @@ of this profile merely because another Goose-like language has it.
 
 ## 13. Current implementation discrepancies and driver extensions
 
+The grammar above describes all implemented profile constructs, but the two
+front ends do not yet accept the same complete set. These differences are
+part of the current implementation contract rather than permission to infer
+new syntax from one parser.
+
+### 13.1 Legacy self-host project imports
+
 The source compatibility profile above deliberately excludes source imports.
 At revision `c70845d0b06a947211f60df384609d830b8d53ea`, the self-hosted compiler still
 contains a legacy project loader that recognizes:
@@ -938,11 +964,39 @@ and must not depend on `import`, selective project visibility, import aliases,
 or package layout. This is the known owner-ruling/implementation discrepancy;
 the implementation is unchanged by this specification.
 
-The Goose bootstrap has a second compatibility convenience: when compiling a
+### 13.2 Bootstrap `Option` and `Result` prelude
+
+The Goose bootstrap has a compatibility convenience: when compiling a
 `.dew` file, it installs small generic `Option<t>` and `Result<t, e>` enum
 declarations if those names are otherwise unused. The self-hosted front end
 does not define that prelude as a general language facility. Portable modules
 must declare the types they use rather than relying on bootstrap injection.
+
+### 13.3 Front-end coverage differences
+
+At the revision named above, the following differences are verified:
+
+| Construct or target | Goose bootstrap | Dew self-host |
+| --- | --- | --- |
+| No-value function result | Accepts `Unit` and `()` | Rejects both spellings; also requires an explicit result arrow |
+| Free-function dot call `value.f(args)` | Rejects it unless `f` is a concrete inherent method | Rewrites it as `f(value, args)` |
+| Concrete inherent `impl Type { ... }` | Accepted | No `impl` declaration parser |
+| Exact `record` and `root` declarations | Accepted | Not parsed |
+| `callback fn`, `extern callback fn`, `const if native`, and native code capabilities | Accepted | Not parsed or lowered as source facilities |
+| RV64 ELF emission | Accepted | No current RV64 self-host target |
+
+Consequently, a bootstrap module may declare a no-value function as
+`fn touch() -> Unit { }`; changing the result spelling to `()` is also valid
+for the bootstrap. The current self-host rejects each form, so self-hosted
+source must return one of its supported result types. Conversely, the
+self-hosted `dot-calls.dew` fixture is not a bootstrap-accepted source file.
+Concrete methods remain full-profile syntax through the bootstrap `impl`
+implementation; free-function dot calls are the self-hosted spelling pending
+front-end convergence.
+
+The exact-record, callback, conditional-native, and executable-code forms are
+low-level Stage 0 facilities, not evidence for traits, source imports,
+namespaces, closures, or derives. The implementation has no such inference.
 
 [Executable aggregate and pattern fixture](../fixtures/reference.dew),
 [generic function fixture](../fixtures/generic-functions.dew),
