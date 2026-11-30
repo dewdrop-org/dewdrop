@@ -1,9 +1,9 @@
 const target = @import("builtin").target;
 const mem = @import("memory.zig");
 const wasi = target.cpu.arch == .wasm32;
-const supported = wasi or target.os.tag == .linux;
+pub const supported = wasi or target.os.tag == .linux;
 const native = @import("linux_tcp.zig");
-const tcp = if (wasi) @import("wasi_tcp.zig") else native;
+pub const tcp = if (wasi) @import("wasi_tcp.zig") else native;
 
 const Slot = struct { socket: ?tcp.Socket = null, serial: u32 = 0 };
 var sockets: [64]Slot = @splat(.{});
@@ -25,6 +25,21 @@ fn lookup(handle: u32) ?*Slot {
     return if (slot.serial == handle >> 6 and slot.socket != null) slot else null;
 }
 
+pub fn resolveHost(host: []const u8) ?u32 {
+    if (host.len == 0 or host.len > 253) return null;
+    return native.ipv4(host) orelse tcp.resolve(host);
+}
+
+pub fn writeAll(socket: tcp.Socket, bytes: []const u8) bool {
+    var rest = bytes;
+    while (rest.len != 0) {
+        const count = tcp.write(socket, rest) orelse return false;
+        if (count == 0 or count > rest.len) return false;
+        rest = rest[count..];
+    }
+    return true;
+}
+
 export fn ds_tcp_resolve(name: u64) callconv(mem.abi) u64 {
     if (!supported) return 0;
     const length = mem.length(name);
@@ -32,7 +47,7 @@ export fn ds_tcp_resolve(name: u64) callconv(mem.abi) u64 {
     var buffer: [253]u8 = undefined;
     for (buffer[0..length], 0..) |*byte, i| byte.* = @truncate(mem.get(name, @intCast(i)));
     const host = buffer[0..length];
-    const ip = native.ipv4(host) orelse tcp.resolve(host) orelse return 0;
+    const ip = resolveHost(host) orelse return 0;
     return (@as(u64, 1) << 32) | ip;
 }
 
@@ -77,12 +92,7 @@ export fn ds_tcp_write(handle: u32, input: u64) callconv(mem.abi) bool {
     while (at < length) {
         const chunk = storage[0..@min(storage.len, length - at)];
         for (chunk, 0..) |*byte, i| byte.* = @truncate(mem.get(input, at + @as(u32, @intCast(i))));
-        var rest: []const u8 = chunk;
-        while (rest.len != 0) {
-            const count = tcp.write(slot.socket.?, rest) orelse return false;
-            if (count == 0 or count > rest.len) return false;
-            rest = rest[count..];
-        }
+        if (!writeAll(slot.socket.?, chunk)) return false;
         at += @intCast(chunk.len);
     }
     return true;

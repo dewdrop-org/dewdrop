@@ -128,3 +128,11 @@ and applications without sockets can use the core Preview 1 link path.
 
 Run the networking fixtures with
 `python3 scripts/check_synthetic_stdlib.py --wasi-sockets-adapter path/to/adapter.wasm net`.
+
+`std:http` provides a blocking, cleartext HTTP/1.1 client over `std:net`.
+`http_request(url, method, &request_body, &headers, &response_body, max_body)`
+returns the final status code. It appends CRLF-terminated response header
+lines and the decoded body to separate arrays. It handles content-length,
+chunked and close-delimited responses, and bodyless HEAD, 204 and 304
+responses. It opens one connection per request. Transport, URL, framing
+and size failures return zero and leave the two output arrays intact.

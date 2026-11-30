@@ -1,10 +1,15 @@
 """Compile, link and run synthetic import consumers on Linux and WASI."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
+import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,12 +23,59 @@ def run(argv, status=0, **kwargs):
     return result
 
 
+@contextmanager
+def http_server():
+    responses = (
+        (b"GET", b"", (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r",
+                        b"\nhe\r\n3;example=yes\r\nllo\r\n0\r\nX-Trailer: value\r\n\r\n")),
+        (b"POST", b"AB", (b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\n", b"OK")),
+        (b"HEAD", b"", (b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n",)),
+        (b"GET", b"", (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n!",)),
+        (b"GET", b"", (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n?",)),
+    )
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        errors = []
+
+        def serve():
+            try:
+                for method, expected_body, chunks in responses * 2:
+                    peer, _ = listener.accept()
+                    with peer, peer.makefile("rb") as incoming:
+                        peer.settimeout(5)
+                        if incoming.readline(8192) != method + b" /resource?q=%20 HTTP/1.1\r\n":
+                            raise RuntimeError("HTTP request line differed")
+                        headers = {}
+                        while (line := incoming.readline(8192)) != b"\r\n":
+                            name, value = line.split(b":", 1)
+                            headers[name.lower()] = value.strip()
+                        if headers[b"host"] != f"localhost:{listener.getsockname()[1]}".encode():
+                            raise RuntimeError("HTTP Host header differed")
+                        if incoming.read(int(headers[b"content-length"])) != expected_body:
+                            raise RuntimeError("HTTP request body differed")
+                        for chunk in chunks:
+                            peer.sendall(chunk)
+                            time.sleep(0.01)
+            except (OSError, ValueError, KeyError, RuntimeError) as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        yield listener.getsockname()[1]
+        thread.join(timeout=6)
+        if thread.is_alive() or errors:
+            raise RuntimeError(f"HTTP fixture server failed: {errors}")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--wasmtime", default="wasmtime")
-    parser.add_argument("--wasi-sockets-adapter", type=Path)
+    parser.add_argument("--wasi-sockets-adapter", type=Path, default=os.environ.get("DEW_WASI_SOCKETS_ADAPTER"))
     parser.add_argument("modules", nargs="*")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
@@ -37,19 +89,24 @@ def main():
             link_flags = ("--wasi-sockets-adapter", args.wasi_sockets_adapter.resolve()) if networking else ()
             wasm_flags = ("-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y") if networking else ()
             status = 0 if networking else 42
-            source = FIXTURES / f"{name}.dew"
-            native = work / name
-            obj = native.with_suffix(".o")
-            wasm_obj = native.with_suffix(".wasm")
-            command = work / f"{name}-wasi.wasm"
-            for target, output in (("x86_64", obj), ("wasm32", wasm_obj)):
-                with output.open("wb") as artifact:
-                    run((compiler, f"--target={target}", source), stdout=artifact)
-            run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native, "--zig", args.zig))
-            run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--zig", args.zig, *link_flags))
-            run((native,), status=status, cwd=work, timeout=15)
-            run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=work, timeout=15)
-            print(f"{name}: passed on Linux x86-64 and WASI", flush=True)
+            with http_server() if name == "http" else nullcontext() as port:
+                source = FIXTURES / f"{name}.dew"
+                if port is not None:
+                    path = work / source.name
+                    path.write_text(source.read_text().replace("HTTP_TEST_PORT", str(port)))
+                    source = path
+                native = work / name
+                obj = native.with_suffix(".o")
+                wasm_obj = native.with_suffix(".wasm")
+                command = work / f"{name}-wasi.wasm"
+                for target, output in (("x86_64", obj), ("wasm32", wasm_obj)):
+                    with output.open("wb") as artifact:
+                        run((compiler, f"--target={target}", source), stdout=artifact)
+                run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native, "--zig", args.zig))
+                run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--zig", args.zig, *link_flags))
+                run((native,), status=status, cwd=work, timeout=15)
+                run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=work, timeout=15)
+                print(f"{name}: passed on Linux x86-64 and WASI", flush=True)
 
         source = work / "rejected.dew"
         for statement in (
