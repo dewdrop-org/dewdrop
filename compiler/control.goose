@@ -532,14 +532,23 @@ recursive fn scalar_match_tree(value: i64, cases: const ScalarMatchCase[:], fall
     scalar_match_tree(value, cases[middle + 1..], fallback, join, state, token);
 }
 
-fn affine_match_cases(cases: const ScalarMatchCase[:]) -> bool {
+fn dense_match_width(cases: const ScalarMatchCase[:]) -> i64 {
+    var affine = true;
+    var occupied = cases[0].value;
     for index in 1..cases.len {
-        if cases[index].key - cases[0].key != index || cases[index].value - cases[0].value != index { return false; }
+        let item = cases[index];
+        if item.key - cases[0].key != index { return -1; }
+        affine = affine && item.value - cases[0].value == index;
+        occupied |= item.value;
     }
-    return true;
+    if affine { return 0; }
+    var width = 1;
+    while occupied >> width != 0 { width++; }
+    return if width * cases.len <= 64 { width } else { -1 };
 }
 
-fn affine_match(value: i64, cases: const ScalarMatchCase[:], join: i64, state: Snapshot, token: i64) -> i64 {
+fn dense_match(value: i64, cases: const ScalarMatchCase[:], width: i64,
+               join: i64, state: Snapshot, token: i64) -> i64 {
     let first = constant(cases[0].key, token);
     let index = append_instruction(Subtract, Int, [value, first], 0, 0, token);
     let size = constant(cases.len, token);
@@ -548,8 +557,22 @@ fn affine_match(value: i64, cases: const ScalarMatchCase[:], join: i64, state: S
     let fallback = new_block();
     append_instruction(Branch, 0, [valid], hit, fallback, token);
     begin_block(hit);
-    let base = constant(cases[0].value, token);
-    join_current(join, state, append_instruction(Add, Int, [index, base], 0, 0, token), token);
+    var result = -1;
+    if width == 0 {
+        result = append_instruction(Add, Int, [index, constant(cases[0].value, token)], 0, 0, token);
+    } else {
+        // The range check bounds the variable shift to the chosen packed field.
+        var packed = 0 as u64;
+        for item, slot in cases { packed |= (item.value as u64) << (slot * width); }
+        let factor = constant(width, token);
+        let shift = append_instruction(Multiply, Int, [index, factor], 0, 0, token);
+        let widened = append_instruction(Join64, UInt64, [shift, constant(0, token)], 0, 0, token);
+        let table = scalar_constant(UInt64, packed, token);
+        let entry = append_instruction(ShiftRight, UInt64, [table, widened], 0, 0, token);
+        let lower = append_instruction(ExtractLow32, Int, [entry], 0, 0, token);
+        result = append_instruction(BitAnd, Int, [lower, constant((1 << width) - 1, token)], 0, 0, token);
+    }
+    join_current(join, state, result, token);
     return fallback;
 }
 
@@ -573,7 +596,8 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
         var cases: ScalarMatchCase[..16] = [];
         let default_value = scalar_match_cases(cases);
         if default_value >= 0 {
-            let fallback = if affine_match_cases(cases[..]) { affine_match(value, cases[..], join, state, token) }
+            let width = dense_match_width(cases[..]);
+            let fallback = if width >= 0 { dense_match(value, cases[..], width, join, state, token) }
                            else {
                                let miss = new_block();
                                scalar_match_tree(value, cases[..], miss, join, state, token);
