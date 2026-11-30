@@ -121,7 +121,7 @@ def check_execution_fixtures(compiler, fixtures, runner, directory):
             host = Host(wasm)
             if host.instance.exports(host.store)["main"](host.store) != 42:
                 raise RuntimeError(f"{name}: Wasmtime execution fixture failed")
-    print("SIMD and aggregate fixtures reproduced on Wasm, x86-64 and AArch64. Baseline Wasm fixtures passed under Wasmtime.")
+    print("Execution fixtures reproduced on Wasm, x86-64 and AArch64. Baseline Wasm fixtures passed under Wasmtime.")
 
 
 def expect_output(result, artifact, diagnostic, expected):

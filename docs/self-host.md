@@ -92,11 +92,18 @@ The compiler tracks which nested copies need storage and retains the checked
 allocations. Aggregate values can also flow through conditionals, mutable
 locals, and match results.
 
+Generic structs, enums, and transparent aliases accept up to six type
+parameters. Applied types can nest, including adjacent `>>` closers.
+The compiler interns each concrete type by its declaration and argument IDs
+and resolves its layout once. Qualified constructors use an expected type
+when supplied and can infer type arguments from field and payload types.
+Later fields can use the types inferred from earlier initializers.
+
 Exhaustive `match` supports scalar cases, comma-separated scalar alternatives,
 unit variants, and nested tuple, struct, and enum patterns. Named patterns
 can omit fields with `...`. A variant that tests part of its payload still
-needs a covering arm. Recursive layouts and generic types still need lowering
-in the Dew-written compiler.
+needs a covering arm. Recursive layouts and generic functions still need
+lowering in the Dew-written compiler.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
@@ -108,5 +115,5 @@ output formats and saves its artifacts under `build/self-rebuild/`.
 rebuilds all three outputs with that executable, and runs the native probe.
 The GitHub workflow runs those comparisons with Dew-generated executables on
 all five target runners and saves elapsed time and peak RSS. It also executes
-the baseline SIMD and nested aggregate fixtures on each native runner and
-under Wasmtime.
+the baseline SIMD, nested aggregate, and generic type fixtures on each native
+runner and under Wasmtime.

@@ -16,6 +16,7 @@ SELF_HOST_EXE ?= build/dewdrop-dew$(SELF_HOST_SUFFIX)
 SELF_HOST_ARCH = $(word 2,$(subst -, ,$(SELF_HOST_PLATFORM)))
 SELF_HOST_SUFFIX = $(if $(filter windows-%,$(SELF_HOST_PLATFORM)),.exe)
 SELF_REBUILD = build/self-rebuild
+SELF_PROBES = simd-lanes simd-loops nested-aggregates generic-types
 
 .PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native check-self-host-rebuild check-self-host-native-rebuild
 
@@ -68,11 +69,11 @@ check-self-host-native-rebuild: check-self-host-rebuild
 		$(SELF_REBUILD)/dewdrop-native$(SELF_HOST_SUFFIX) --compiler-host --zig "$(ZIG)"
 	"$(SELF_HOST_EXE)" --target=$(SELF_HOST_ARCH) < fixtures/self-host-native.dew > $(SELF_REBUILD)/probe.o
 	$(PYTHON) scripts/link_native.py "$(SELF_HOST_PLATFORM)" $(SELF_REBUILD)/probe.o $(SELF_REBUILD)/probe$(SELF_HOST_SUFFIX) --zig "$(ZIG)"
-	$(PYTHON) scripts/link_native.py "$(SELF_HOST_PLATFORM)" $(SELF_REBUILD)/fixtures/simd-lanes.$(SELF_HOST_ARCH).o $(SELF_REBUILD)/simd-lanes$(SELF_HOST_SUFFIX) --zig "$(ZIG)"
-	$(PYTHON) scripts/link_native.py "$(SELF_HOST_PLATFORM)" $(SELF_REBUILD)/fixtures/simd-loops.$(SELF_HOST_ARCH).o $(SELF_REBUILD)/simd-loops$(SELF_HOST_SUFFIX) --zig "$(ZIG)"
-	$(PYTHON) scripts/link_native.py "$(SELF_HOST_PLATFORM)" $(SELF_REBUILD)/fixtures/nested-aggregates.$(SELF_HOST_ARCH).o $(SELF_REBUILD)/nested-aggregates$(SELF_HOST_SUFFIX) --zig "$(ZIG)"
+	set -e; for fixture in $(SELF_PROBES); do \
+		$(PYTHON) scripts/link_native.py "$(SELF_HOST_PLATFORM)" "$(SELF_REBUILD)/fixtures/$$fixture.$(SELF_HOST_ARCH).o" \
+			"$(SELF_REBUILD)/$$fixture$(SELF_HOST_SUFFIX)" --zig "$(ZIG)"; \
+	done
 	$(PYTHON) scripts/check_self_host_native.py --compiler $(SELF_REBUILD)/dewdrop-native$(SELF_HOST_SUFFIX) \
 		--fixtures $(SELF_REBUILD)/fixtures --rebuild --rebuild-native x86_64 --rebuild-native aarch64 \
-		--probe $(SELF_REBUILD)/probe$(SELF_HOST_SUFFIX) --execution-probe $(SELF_REBUILD)/simd-lanes$(SELF_HOST_SUFFIX) \
-		--execution-probe $(SELF_REBUILD)/simd-loops$(SELF_HOST_SUFFIX) \
-		--execution-probe $(SELF_REBUILD)/nested-aggregates$(SELF_HOST_SUFFIX) --report $(SELF_REBUILD)/native-measurements.json
+		--probe $(SELF_REBUILD)/probe$(SELF_HOST_SUFFIX) $(foreach probe,$(SELF_PROBES),--execution-probe $(SELF_REBUILD)/$(probe)$(SELF_HOST_SUFFIX)) \
+		--report $(SELF_REBUILD)/native-measurements.json

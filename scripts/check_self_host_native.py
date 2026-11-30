@@ -17,7 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
 NATIVE_TARGETS = ("x86_64", "aarch64")
-REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates")
+REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -34,6 +34,14 @@ REJECTED = {
                                 "let row=Row::{a:0}; match row { Row { a:0; a:_ } => 1; _ => 0 } }\n", "a:_"),
     "partial-variant-coverage": ("enum Entry { Empty; At(U32) }\npub fn main()->U32 {\n"
                                  "match Entry::At(2) { Empty => 0; At(1) => 1 } }\n", None),
+    "generic-arity": ("struct Box<t> { value:t }\ntype Bad=Box<U32,Bool>; pub fn main()->U32 { 0 }", "Box<U32,Bool>"),
+    "duplicate-type-parameter": ("struct Box<t,t> { value:t }\npub fn main()->U32 { 0 }", "t>"),
+    "generic-alias-cycle": ("type A<t> = B<t>; type B<t> = A<t>; type C=A<U32>;\npub fn main()->U32 { 0 }", None),
+    "inconsistent-inference": ("struct Pair<t> { left:t; right:t }\n"
+                               "pub fn main()->U32 { let p=Pair::{ left:1u32; right:2u64 }; 0 }", None),
+    "uninferred-phantom": ("struct Phantom<t> { value:U32 }\npub fn main()->U32 { Phantom::{ value:42 }.value }", None),
+    "wrong-instance": ("struct Box<t> { value:t }\nfn get(v:Box<Bool>)->Bool { v.value }\n"
+                       "pub fn main()->Bool { let b:Box<U32> = {value:42}; get(b) }", None),
     "tuple-arity": ("pub fn invalid()->U32 { let (a,b,c) = (1u32,2u32); a }\n", None),
     "tuple-member-type": ("fn invalid()->(U32,Bool) { (123,456) }\npub fn one()->U32 { 1 }\n", None),
     "unknown-shape": ("fn missing()->Unknown { 0 }\npub fn one()->U32 { 1 }\n", "Unknown"),
