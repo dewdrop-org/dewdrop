@@ -11,6 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 from wasm_host import Host
+from build_self_host import combined_source
 
 
 PROBES = """
@@ -43,6 +44,10 @@ class Stage(Host):
 
     def host_source_byte(self, _caller, offset):
         return self.source[offset]
+
+    def host_source_line_end(self, _caller, start, limit):
+        return min((i if i >= 0 else limit) for i in
+                   (self.source.find(b"\r", start, limit), self.source.find(b"\n", start, limit)))
 
     def host_artifact_word(self, _caller, byte):
         self.output_bytes.append(byte)
@@ -127,7 +132,8 @@ def check_scalar(stage, compiler, directory):
         action(compiler, "wasm32", source, object_path)
         assert stage.compile(case) == (0, object_path.read_bytes()), case
     for expression in ("1 / 0", "1__2", "12_u32", "4294967296", "1i32", "1.5", "(1", ""):
-        assert stage.compile((header + expression + ";\n}\n").encode()) == (1, b""), expression
+        status, output = stage.compile((header + expression + ";\n}\n").encode())
+        assert status and not output, expression
     return len(cases)
 
 
@@ -141,8 +147,7 @@ def main():
         source = directory / "stage1.dew"
         output = directory / "stage1.wasm"
         oracle = directory / "lexer"
-        stage_sources = [ROOT / "self_host" / name for name in ("lexer.dew", "scalar_wasm.dew")]
-        source.write_text("\n".join(p.read_text() for p in stage_sources) + PROBES)
+        source.write_text(combined_source() + PROBES)
         action(args.goose, "build", "compiler/check_bootstrap_lexer.goose", "-O2", "-o", oracle)
         action(args.compiler, "wasm32", source, output)
         stage = Stage(output)

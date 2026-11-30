@@ -206,7 +206,23 @@ fn verify_function(fn_id: i64, record_calls: bool) {
                         let actual = values[result].ty;
                         invariant(!byte_sequence(actual) && wasm_type(actual) == wasm_type(callee.result));
                     }
-                    if a == rt_array_ref {
+                    if a == rt_borrow_array {
+                        let ty = values[operand(node, 0)].ty;
+                        invariant(array_element(ty) > 0 && result >= 0 && values[result].ty == ArrayBorrowBase + ty);
+                    } else if a == rt_open_array {
+                        let ty = values[operand(node, 0)].ty;
+                        invariant(borrowed_array(ty) && result >= 0 && values[result].ty == reference_target(ty));
+                    } else if a == rt_view_len || a == rt_view_len64 || a == rt_view_get || a == rt_view_get64 ||
+                              a == rt_view_set || a == rt_view_set64 || a == rt_view_push || a == rt_view_push64 {
+                        let ty = values[operand(node, 0)].ty;
+                        invariant(borrowed_array(ty));
+                        let element = receiver_element(ty);
+                        if a == rt_view_get || a == rt_view_get64 || a == rt_view_set || a == rt_view_set64 {
+                            invariant(result < 0 || values[result].ty == element);
+                        }
+                        if a == rt_view_set || a == rt_view_set64 { invariant(values[operand(node, 2)].ty == element); }
+                        if a == rt_view_push || a == rt_view_push64 { invariant(values[operand(node, 1)].ty == element); }
+                    } else if a == rt_array_ref {
                         let element = array_element(values[operand(node, 0)].ty);
                         let width, known = known_bits(operand(node, 2));
                         invariant(scalar_array_element(element) && known && width == array_width(element) as u64);
@@ -214,7 +230,7 @@ fn verify_function(fn_id: i64, record_calls: bool) {
                     } else if a == rt_ref_get || a == rt_ref_get64 || a == rt_ref_set || a == rt_ref_set64 {
                         let reference = values[operand(node, 0)].ty;
                         let element = reference - ArrayRefBase;
-                        invariant(array_reference(reference) && scalar_array_element(element));
+                        invariant(element_reference(reference) && scalar_array_element(element));
                         invariant(wide_scalar(element) == (a == rt_ref_get64 || a == rt_ref_set64));
                         if result >= 0 { invariant(values[result].ty == element); }
                         if a == rt_ref_set || a == rt_ref_set64 {

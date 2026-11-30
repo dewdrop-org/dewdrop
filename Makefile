@@ -11,8 +11,10 @@ READOBJ ?= llvm-readobj
 WASM_TOOLS ?= wasm-tools
 CARGO ?= $(if $(wildcard $(HOME)/.cargo/bin/cargo),$(HOME)/.cargo/bin/cargo,cargo)
 ZIG ?= zig
+SELF_HOST_PLATFORM ?= linux-x86_64
+SELF_HOST_EXE ?= build/dewdrop-dew
 
-.PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap
+.PHONY: all check check-encoders check-cross check-wasm-runtime check-desktop check-bootstrap self-host check-self-host-native
 
 all: build/dewdrop
 
@@ -44,3 +46,11 @@ check-desktop: build/dewdrop
 
 check-bootstrap: build/dewdrop
 	$(PYTHON) scripts/check_bootstrap.py --goose "$(GOOSE)"
+
+
+self-host: build/dewdrop
+	$(PYTHON) scripts/build_self_host.py "$(SELF_HOST_PLATFORM)" "$(SELF_HOST_EXE)" --zig "$(ZIG)"
+
+check-self-host-native: self-host
+	$(PYTHON) scripts/check_self_host_native.py --oracle build/dewdrop --compiler "$(SELF_HOST_EXE)" \
+		--report build/self-host-measurements.json

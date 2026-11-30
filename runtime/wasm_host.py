@@ -354,6 +354,42 @@ class Host:
     def rt_push64(self, _caller, handle, value):
         return self.push(handle, value, 2)
 
+    def rt_borrow_array(self, _caller, handle):
+        slot = self.slot(handle)
+        if not slot.growable:
+            trap("invalid array reference")
+        slot.has_references = True
+        return (((slot.serial << 6) | handle) << 32) | U32_MAX
+
+    def rt_open_array(self, _caller, reference):
+        if reference & U32_MAX != U32_MAX:
+            trap("expected an array borrow")
+        return self.reference_slot(reference)[1]
+
+    def rt_view_len(self, caller, reference):
+        return self.rt_array_length(caller, self.rt_open_array(caller, reference))
+
+    def rt_view_len64(self, caller, reference):
+        return self.rt_array_length64(caller, self.rt_open_array(caller, reference))
+
+    def rt_view_get(self, caller, reference, index):
+        return self.rt_get(caller, self.rt_open_array(caller, reference), index)
+
+    def rt_view_get64(self, caller, reference, index):
+        return self.rt_get64(caller, self.rt_open_array(caller, reference), index)
+
+    def rt_view_set(self, caller, reference, index, value):
+        return self.rt_set(caller, self.rt_open_array(caller, reference), index, value)
+
+    def rt_view_set64(self, caller, reference, index, value):
+        return self.rt_set64(caller, self.rt_open_array(caller, reference), index, value)
+
+    def rt_view_push(self, caller, reference, value):
+        return self.rt_push(caller, self.rt_open_array(caller, reference), value)
+
+    def rt_view_push64(self, caller, reference, value):
+        return self.rt_push64(caller, self.rt_open_array(caller, reference), value)
+
     def rt_array_ref(self, _caller, handle, index, width):
         slot = self.slot(handle)
         if not slot.growable or width not in (1, 2):
@@ -362,15 +398,19 @@ class Host:
         slot.has_references = True
         return (((slot.serial << 6) | handle) << 32) | index
 
-    def reference(self, reference, width):
-        identity, index = reference >> 32, reference & U32_MAX
+    def reference_slot(self, reference):
+        identity = reference >> 32
         handle = identity & (ARRAYS - 1)
         if handle >= self.top:
             trap("expired array reference")
         slot = self.scratch[handle]
         if not slot.growable or not slot.has_references or slot.serial != identity >> 6:
             trap("expired array reference")
-        return slot, self.word_offset(slot, index, width)
+        return slot, handle
+
+    def reference(self, reference, width):
+        slot, _ = self.reference_slot(reference)
+        return slot, self.word_offset(slot, reference & U32_MAX, width)
 
     def rt_ref_get(self, _caller, reference):
         slot, offset = self.reference(reference, 1)

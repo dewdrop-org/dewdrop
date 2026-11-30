@@ -390,14 +390,18 @@ export fn dd_get(handle: u32, index: u32) callconv(dew_abi) u32 {
     return readElement(slot, wordOffset(slot, index, 1), u32);
 }
 
-export fn dd_set(handle: u32, index: u32, value: u32) callconv(dew_abi) u32 {
-    const slot = slotAt(handle);
-    if (slot.growable and index == slot.length) {
+fn setElement(slot: *Slot, index: u32, value: anytype) @TypeOf(value) {
+    const width = @sizeOf(@TypeOf(value)) / 4;
+    if (slot.growable and index == slot.length / width) {
         _ = pushElement(slot, value);
     } else {
-        writeElement(slot, wordOffset(slot, index, 1), value);
+        writeElement(slot, wordOffset(slot, index, width), value);
     }
     return value;
+}
+
+export fn dd_set(handle: u32, index: u32, value: u32) callconv(dew_abi) u32 {
+    return setElement(slotAt(handle), index, value);
 }
 
 export fn dd_push(handle: u32, value: u32) callconv(dew_abi) u32 {
@@ -414,25 +418,74 @@ export fn dd_get64(handle: u32, index: u32) callconv(dew_abi) u64 {
 }
 
 export fn dd_set64(handle: u32, index: u32, value: u64) callconv(dew_abi) u64 {
-    const slot = slotAt(handle);
-    if (slot.growable and index == slot.length / 2) {
-        _ = pushElement(slot, value);
-    } else {
-        writeElement(slot, wordOffset(slot, index, 2), value);
-    }
-    return value;
+    return setElement(slotAt(handle), index, value);
 }
 
 export fn dd_push64(handle: u32, value: u64) callconv(dew_abi) u32 {
     return pushElement(slotAt(handle), value);
 }
 
+fn arrayIdentity(slot: *Slot, handle: u32) u64 {
+    slot.has_references = true;
+    return @as(u64, (slot.serial << 6) | handle) << 32;
+}
+
+export fn dd_borrow_array(handle: u32) callconv(dew_abi) u64 {
+    const slot = slotAt(handle);
+    if (!slot.growable) trap("invalid array reference");
+    // A full-array borrow uses the index that no element can occupy.
+    return arrayIdentity(slot, handle) | 0xffffffff;
+}
+
+fn borrowedSlot(reference: u64) *Slot {
+    if (@as(u32, @truncate(reference)) != 0xffffffff) trap("expected an array borrow");
+    return referenceSlot(reference);
+}
+
+export fn dd_open_array(reference: u64) callconv(dew_abi) u32 {
+    _ = borrowedSlot(reference);
+    return @as(u32, @truncate(reference >> 32)) & (arrays - 1);
+}
+
+export fn dd_view_len(reference: u64) callconv(dew_abi) u32 {
+    return borrowedSlot(reference).length;
+}
+
+export fn dd_view_len64(reference: u64) callconv(dew_abi) u32 {
+    return borrowedSlot(reference).length / 2;
+}
+
+export fn dd_view_get(reference: u64, index: u32) callconv(dew_abi) u32 {
+    const slot = borrowedSlot(reference);
+    return readElement(slot, wordOffset(slot, index, 1), u32);
+}
+
+export fn dd_view_get64(reference: u64, index: u32) callconv(dew_abi) u64 {
+    const slot = borrowedSlot(reference);
+    return readElement(slot, wordOffset(slot, index, 2), u64);
+}
+
+export fn dd_view_set(reference: u64, index: u32, value: u32) callconv(dew_abi) u32 {
+    return setElement(borrowedSlot(reference), index, value);
+}
+
+export fn dd_view_set64(reference: u64, index: u32, value: u64) callconv(dew_abi) u64 {
+    return setElement(borrowedSlot(reference), index, value);
+}
+
+export fn dd_view_push(reference: u64, value: u32) callconv(dew_abi) u32 {
+    return pushElement(borrowedSlot(reference), value);
+}
+
+export fn dd_view_push64(reference: u64, value: u64) callconv(dew_abi) u32 {
+    return pushElement(borrowedSlot(reference), value);
+}
+
 export fn dd_array_ref(handle: u32, index: u32, width: u32) callconv(dew_abi) u64 {
     const slot = slotAt(handle);
     if (!slot.growable or (width != 1 and width != 2)) trap("invalid array reference");
     if (index >= slot.length / width) trap("array index out of bounds");
-    slot.has_references = true;
-    return (@as(u64, (slot.serial << 6) | handle) << 32) | index;
+    return arrayIdentity(slot, handle) | index;
 }
 
 fn referenceSlot(reference: u64) *Slot {

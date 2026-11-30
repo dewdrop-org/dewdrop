@@ -88,7 +88,7 @@ recursive fn infer_type_pattern(type_index: i64, concrete: i64, context: Resolve
         return;
     }
     if spelling(syntax.token) == "Ref" && syntax.count == 1 && array_reference(concrete) {
-        infer_type_pattern(syntax.arguments[0], concrete - ArrayRefBase, context, token, aliases, frame);
+        infer_type_pattern(syntax.arguments[0], reference_target(concrete), context, token, aliases, frame);
         return;
     }
     let declaration = aggregate_named(syntax.token);

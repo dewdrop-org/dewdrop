@@ -81,6 +81,14 @@ a variable leaves references to its previous array valid until that storage's
 owning activation ends. A dereference after the owner expires traps. References
 can pass among Dew functions and live in aggregate fields or arrays.
 
+Borrow a whole array with `&numbers` and pass it as `Ref<Array<U32>>` to share
+the backing storage with a Dew function. The borrow supports indexing, `.length`,
+and `.push()`. Mutations through the borrow are visible to its owner. The
+runtime validates the owner on each access, and an expired borrow traps.
+
+`u32_pair(low, high)` packs two unsigned words into a `U64`.
+`u32_low(bits)` and `u32_high(bits)` extract them at the original width.
+
 ## SIMD and loop optimization
 
 `simd_v128(low, high)` packs two `U64` halves in little-endian lane order. `reinterpret<F64x2>(bits)` or `reinterpret::<F64x2>(bits)` changes the lane interpretation while preserving all 128 bits. The cast emits no machine instruction. The lane views are `I8x16`, `U8x16`, `I16x8`, `U16x8`, `I32x4`, `U32x4`, `I64x2`, `U64x2`, `F16x8`, `F32x4`, and `F64x2`. Lowercase aliases are accepted.

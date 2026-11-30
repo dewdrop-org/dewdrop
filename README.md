@@ -35,8 +35,9 @@ commands. The Linux runtime links with no libc on x86-64, AArch64, and RV64.
 `make check-wasm-runtime` runs the linked WASI and Facet commands. `make check-desktop` checks the macOS
 and Windows adapters, and can run the Windows x86-64 command with `WINE=/path/to/wine`.
 
-`make check-bootstrap` compares the current Dew-written lexer and scalar Wasm compiler with the Goose
-bootstrap. The rest of the compiler still builds with Goose.
+`make self-host` builds the current Dew-written compiler as a Linux x86-64 executable.
+`make check-self-host-native` checks its Wasm output against the Goose bootstrap and
+records wall time and peak RSS. See the [self-host build and coverage](docs/self-host.md).
 
 The checker compares the machine encoders against LLVM's assembler, validates a standalone Wasm module, builds the compiler twice, links and runs the native fixture, runs the Wasm fixture with Wasmtime, compares both with 48 golden bytes, runs the Dew compatibility fixture on both targets, and checks rejection and trap paths. It writes its report and artifacts to `build/`.
 

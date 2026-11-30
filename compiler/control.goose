@@ -405,8 +405,9 @@ fn empty_enum(ty: i64) -> bool {
 fn for_statement(token: i64) {
     let item = name();
     expect("in");
-    let iterable = expression(1);
-    if iterable < 0 { fail(token, "iterable has no value"); }
+    let collection = expression(1);
+    if collection < 0 { fail(token, "iterable has no value"); }
+    let iterable = open_array(collection, token);
     let element = array_element(values[iterable].ty);
     if element == 0 { fail(token, "for requires a scalar array"); }
     let length = call(array_length(element), Int, [iterable], token);

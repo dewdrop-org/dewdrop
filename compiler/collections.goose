@@ -31,15 +31,42 @@ fn scalar_array_element(ty: i64) -> bool {
 }
 
 fn construct_reference_type(element: i64, token: i64) -> i64 {
-    if !scalar_array_element(element) { fail(token, "Ref requires a scalar array element type"); }
+    if array_element(element) > 0 { return ArrayBorrowBase + element; }
+    if !scalar_array_element(element) { fail(token, "Ref requires an array or scalar array element type"); }
     return ArrayRefBase + element;
 }
 
+fn reference_target(ty: i64) -> i64 {
+    return ty - (if borrowed_array(ty) { ArrayBorrowBase } else { ArrayRefBase });
+}
+
+fn open_array(value: i64, token: i64) -> i64 {
+    let ty = values[value].ty;
+    if !borrowed_array(ty) { return value; }
+    return call(rt_open_array, reference_target(ty), [value], token);
+}
+
+fn receiver_element(ty: i64) -> i64 {
+    return array_element(if borrowed_array(ty) { reference_target(ty) } else { ty });
+}
+
 fn array_width(element: i64) -> i64 { return if wide_scalar(element) { 2 } else { 1 }; }
-fn array_get(element: i64) -> i64 { return if wide_scalar(element) { rt_get64 } else { rt_get }; }
-fn array_set(element: i64) -> i64 { return if wide_scalar(element) { rt_set64 } else { rt_set }; }
-fn array_push(element: i64) -> i64 { return if wide_scalar(element) { rt_push64 } else { rt_push }; }
-fn array_length(element: i64) -> i64 { return if wide_scalar(element) { rt_array_length64 } else { rt_array_length }; }
+fn array_get(element: i64, view: bool = false) -> i64 {
+    if view { return if wide_scalar(element) { rt_view_get64 } else { rt_view_get }; }
+    return if wide_scalar(element) { rt_get64 } else { rt_get };
+}
+fn array_set(element: i64, view: bool = false) -> i64 {
+    if view { return if wide_scalar(element) { rt_view_set64 } else { rt_view_set }; }
+    return if wide_scalar(element) { rt_set64 } else { rt_set };
+}
+fn array_push(element: i64, view: bool = false) -> i64 {
+    if view { return if wide_scalar(element) { rt_view_push64 } else { rt_view_push }; }
+    return if wide_scalar(element) { rt_push64 } else { rt_push };
+}
+fn array_length(element: i64, view: bool = false) -> i64 {
+    if view { return if wide_scalar(element) { rt_view_len64 } else { rt_view_len }; }
+    return if wide_scalar(element) { rt_array_length64 } else { rt_array_length };
+}
 
 fn construct_array_type(element: i64, token: i64) -> i64 {
     if !scalar_array_element(element) && !array_reference(element) {
@@ -164,8 +191,9 @@ fn array_expression(hint: i64, token: i64) -> i64 {
 }
 
 fn borrow_array_element(owner: i64, index: i64, element: i64, token: i64) -> i64 {
+    if !scalar_array_element(element) { fail(token, "array element borrow requires a scalar element type"); }
     let ty = construct_reference_type(element, token);
-    return call(rt_array_ref, ty, [owner, index, constant(array_width(element), token)], token);
+    return call(rt_array_ref, ty, [open_array(owner, token), index, constant(array_width(element), token)], token);
 }
 
 fn array_index() -> i64 {

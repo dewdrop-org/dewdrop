@@ -51,6 +51,7 @@ let ArrayRefBase = 50;
 let CompositeBase = 100;
 let ReferenceBase = 10000;
 let ByteArrayBase = 20000;
+let ArrayBorrowBase = 1 << 40;
 
 let Runtime = 0;
 let Host = 1;
@@ -147,11 +148,13 @@ fn memory_width(op: i64) -> i64 {
 }
 
 fn float_type(ty: i64) -> bool { return ty == Float32 || ty == Float64; }
-fn array_reference(ty: i64) -> bool { return ty > ArrayRefBase && ty < CompositeBase; }
+fn element_reference(ty: i64) -> bool { return ty > ArrayRefBase && ty < CompositeBase; }
+fn borrowed_array(ty: i64) -> bool { return ty >= ArrayBorrowBase; }
+fn array_reference(ty: i64) -> bool { return element_reference(ty) || borrowed_array(ty); }
 fn wide_scalar(ty: i64) -> bool { return ty == UInt64 || ty == Int64 || ty == Float64 || array_reference(ty); }
 fn signed_type(ty: i64) -> bool { return ty == Signed || ty == Int64; }
 fn integer_type(ty: i64) -> bool { return ty == Int || ty == Signed || ty == UInt64 || ty == Int64 || ty == ByteType; }
-fn byte_array(ty: i64) -> bool { return ty >= ByteArrayBase; }
+fn byte_array(ty: i64) -> bool { return ty >= ByteArrayBase && ty < ArrayBorrowBase; }
 fn byte_sequence(ty: i64) -> bool { return ty == StringType || byte_array(ty); }
 fn two_word(ty: i64) -> bool { return wide_scalar(ty) || byte_sequence(ty); }
 fn owner_reference(ty: i64) -> bool { return ty >= ReferenceBase && ty < ByteArrayBase; }
@@ -262,6 +265,16 @@ var rt_get64 = -1;
 var rt_set64 = -1;
 var rt_push64 = -1;
 var rt_array_ref = -1;
+var rt_borrow_array = -1;
+var rt_open_array = -1;
+var rt_view_len = -1;
+var rt_view_len64 = -1;
+var rt_view_get = -1;
+var rt_view_get64 = -1;
+var rt_view_set = -1;
+var rt_view_set64 = -1;
+var rt_view_push = -1;
+var rt_view_push64 = -1;
 var rt_ref_get = -1;
 var rt_ref_set = -1;
 var rt_ref_get64 = -1;
@@ -285,6 +298,14 @@ fn runtime(name: u8[:], count: i64) -> i64 {
         body: -1, body_end: -1, runtime_name: name
     });
     index
+}
+
+fn view_runtime(name: const u8[:], count: i64, wide: i64 = 0, result: i64 = Int) -> i64 {
+    let id = runtime(name, count);
+    functions[id].parameter_types[0] = UInt64;
+    if wide != 0 { functions[id].parameter_types[wide] = UInt64; }
+    functions[id].result = result;
+    id
 }
 
 fn install_runtime() {
@@ -322,6 +343,18 @@ fn install_runtime() {
     functions[rt_push64].parameter_types[1] = UInt64;
     rt_array_ref = runtime("array_ref", 3);
     functions[rt_array_ref].result = UInt64;
+    rt_borrow_array = runtime("borrow_array", 1);
+    functions[rt_borrow_array].result = UInt64;
+    rt_open_array = runtime("open_array", 1);
+    functions[rt_open_array].parameter_types[0] = UInt64;
+    rt_view_len = view_runtime("view_len", 1);
+    rt_view_len64 = view_runtime("view_len64", 1);
+    rt_view_get = view_runtime("view_get", 2);
+    rt_view_get64 = view_runtime("view_get64", 2, 0, UInt64);
+    rt_view_set = view_runtime("view_set", 3);
+    rt_view_set64 = view_runtime("view_set64", 3, 2, UInt64);
+    rt_view_push = view_runtime("view_push", 2);
+    rt_view_push64 = view_runtime("view_push64", 2, 1);
     rt_ref_get = runtime("ref_get", 1);
     functions[rt_ref_get].parameter_types[0] = UInt64;
     rt_ref_set = runtime("ref_set", 2);

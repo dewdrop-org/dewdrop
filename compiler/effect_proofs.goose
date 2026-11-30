@@ -268,6 +268,7 @@ fn scratch_frame_is_noop(id: i64) -> bool {
         let callee = node.a;
         if callee == rt_mark && index == values[scratch_mark].definition { continue; }
         if callee == rt_restore && operand(node, 0) == scratch_mark { continue; }
+        if callee >= rt_view_len && callee <= rt_view_push64 { continue; }
         if callee == rt_get || callee == rt_set || callee == rt_push || callee == rt_array_length ||
            callee == rt_length || callee == rt_emit || callee == rt_reserve ||
            callee == rt_power || callee == rt_power64 || callee == rt_depth ||

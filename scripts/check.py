@@ -49,8 +49,8 @@ COMPILE_FAILURES = {
         "fn bad()->F32 { return simd_extract(reinterpret<F16x8>(simd_v128(0u64, 0u64)), 8); }",
         "SIMD lane index is out of range",
     ),
-    "borrow_without_element": (
-        "fn bad(a:Array<U32>)->U32 { &a; return 0; }", "expected an indexed array element after &",
+    "borrow_scalar": (
+        "fn bad(a:U32)->U32 { &a; return 0; }", "expected an array or indexed array element after &",
     ),
     "borrow_immutable_byte": (
         'fn bad()->U32 { &"x"[0]; return 0; }', "cannot borrow an immutable byte sequence",
@@ -275,6 +275,12 @@ RUNTIME_FAILURES = {
         "fn temporary()->Ref<U32> { let a:Array<U32> = [7]; return &a[0]; } "
         "export fn run(mode:u32)->u32 { let r = temporary(); let reused:Array<U32> = [42]; "
         "assert(ref_get(array_ref(reused, 0)) == 42); return ref_get(r); }",
+        "expired array reference",
+    ),
+    "expired_array_borrow": (
+        "fn temporary()->Ref<Array<U32>> { let a:Array<U32> = [7]; return &a; } "
+        "export fn run(mode:u32)->u32 { let r = temporary(); let reused:Array<U32> = [42]; "
+        "assert((&reused) != r); return r.length; }",
         "expired array reference",
     ),
     "borrow_out_of_bounds": (

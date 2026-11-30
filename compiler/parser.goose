@@ -167,7 +167,8 @@ fn builtin(word: const u8[:]) -> bool {
            word == "length" || word == "emit" || word == "size" || word == "align" ||
            word == "offset" || word == "array" || word == "array_get" || word == "array_set" ||
            word == "array_push" || word == "array_length" ||
-           word == "array_ref" || word == "ref_get" || word == "ref_set" || word == "assert" || word == "depth" ||
+           word == "array_ref" || word == "ref_get" || word == "ref_set" ||
+           word == "u32_pair" || word == "u32_low" || word == "u32_high" || word == "assert" || word == "depth" ||
            code_intrinsic(word) || vector_intrinsic(word) != 0 || word == "share" || word == "signed_less";
 }
 
@@ -697,6 +698,18 @@ fn intrinsic(token: i64, hint: i64) -> i64 {
         return constant(1, token);
     }
     if code_intrinsic(word) { return native_capability(token); }
+    if word == "u32_pair" {
+        let low = int_argument();
+        expect(",");
+        let high = int_argument();
+        return append_instruction(Join64, UInt64, [low, high], 0, 0, token);
+    }
+    if word == "u32_low" || word == "u32_high" {
+        let value = typed_expression(1, UInt64, true);
+        require_type(value, UInt64, token);
+        return append_instruction(if word == "u32_low" { ExtractLow32 } else { ExtractHigh32 },
+                                  Int, [value], 0, 0, token);
+    }
     let value = expression(1);
     if word == "share" {
         if owner_reference(values[value].ty) || array_reference(values[value].ty) {
@@ -705,7 +718,7 @@ fn intrinsic(token: i64, hint: i64) -> i64 {
         fail(token, "shared storage is unavailable in this profile");
     }
     if word == "ref_get" || word == "ref_set" {
-        if value < 0 || !array_reference(values[value].ty) { fail(token, "expected an array element reference"); }
+        if value < 0 || !element_reference(values[value].ty) { fail(token, "expected an array element reference"); }
         let ty = values[value].ty - ArrayRefBase;
         if word == "ref_get" { return call(if wide_scalar(ty) { rt_ref_get64 } else { rt_ref_get }, ty, [value], token); }
         expect(",");
@@ -713,22 +726,24 @@ fn intrinsic(token: i64, hint: i64) -> i64 {
         require_type(replacement, ty, token);
         return call(if wide_scalar(ty) { rt_ref_set64 } else { rt_ref_set }, ty, [value, replacement], token);
     }
-    let element = if value >= 0 { array_element(values[value].ty) } else { 0 };
+    let ty = if value >= 0 { values[value].ty } else { 0 };
+    let element = receiver_element(ty);
+    let view = borrowed_array(ty);
     if element == 0 { fail(token, "expected an array"); }
-    if word == "array_length" { return call(array_length(element), Int, [value], token); }
+    if word == "array_length" { return call(array_length(element, view), Int, [value], token); }
     expect(",");
     if word == "array_push" {
         let item = typed_expression(1, element, true);
         require_type(item, element, token);
-        return call(array_push(element), Int, [value, item], token);
+        return call(array_push(element, view), Int, [value, item], token);
     }
     let item = array_index();
     if word == "array_ref" { return borrow_array_element(value, item, element, token); }
-    if word == "array_get" { return call(array_get(element), element, [value, item], token); }
+    if word == "array_get" { return call(array_get(element, view), element, [value, item], token); }
     expect(",");
     let replacement = typed_expression(1, element, true);
     require_type(replacement, element, token);
-    return call(array_set(element), element, [value, item, replacement], token);
+    return call(array_set(element, view), element, [value, item, replacement], token);
 }
 
 fn source_call(token: i64, hint: i64) -> i64 {
@@ -839,19 +854,21 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
     }
     while value >= 0 && (soft || !new_line()) {
         if at(".") {
-            let element = array_element(values[value].ty);
+            let receiver = values[value].ty;
+            let view = borrowed_array(receiver);
+            let element = receiver_element(receiver);
             if element > 0 {
                 expect(".");
                 let member = name();
                 let word = spelling(member);
                 if word == "len" || word == "length" {
-                    value = call(array_length(element), Int, [value], member);
+                    value = call(array_length(element, view), Int, [value], member);
                 } else if word == "push" {
                     expect("(");
                     let item = typed_expression(1, element, true);
                     require_type(item, element, member);
                     expect(")");
-                    let index = call(array_push(element), Int, [value, item], member);
+                    let index = call(array_push(element, view), Int, [value, item], member);
                     value = append_instruction(Add, Int, [index, constant(1, member)], 0, 0, member);
                 } else { fail(member, "unknown array member"); }
             } else if byte_sequence(values[value].ty) {
@@ -872,7 +889,9 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
                 value = append_instruction(Load8, ByteType, [address], 4, roots.len + 1, token);
                 continue;
             }
-            let element = array_element(values[value].ty);
+            let receiver = values[value].ty;
+            let view = borrowed_array(receiver);
+            let element = receiver_element(receiver);
             if element == 0 { fail(token_offset(), "indexing requires an array"); }
             let index = array_index();
             expect("]");
@@ -881,13 +900,18 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
                 if !write_field { fail(token, "an index assignment must be a block item"); }
                 let replacement = typed_expression(1, element, false);
                 require_type(replacement, element, token);
-                call(array_set(element), 0, [value, index, replacement], token);
+                call(array_set(element, view), 0, [value, index, replacement], token);
                 return unit_value(token);
             }
-            value = call(array_get(element), element, [value, index], token);
+            value = call(array_get(element, view), element, [value, index], token);
         } else { break; }
     }
-    if borrow >= 0 { fail(borrow, "expected an indexed array element after &"); }
+    if borrow >= 0 {
+        if value >= 0 && array_element(values[value].ty) > 0 {
+            return call(rt_borrow_array, ArrayBorrowBase + values[value].ty, [value], borrow);
+        }
+        fail(borrow, "expected an array or indexed array element after &");
+    }
     value
 }
 

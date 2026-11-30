@@ -1,0 +1,37 @@
+# Dew bootstrap compiler
+
+The implementation under `self_host/` builds into a native executable and
+compiles a subset of Dew to core Wasm. The Goose compiler builds this executable.
+A complete build of the Dew compiler from its own source remains outstanding.
+
+```sh
+mise install
+make self-host
+printf 'pub fn main()->U32 { 42 }\n' > build/example.dew
+build/dewdrop-dew < build/example.dew > build/example.wasm
+make check-self-host-native
+```
+
+The command accepts a seekable source file on stdin and sends the artifact to
+stdout. It sends diagnostics to stderr and emits no artifact for invalid source.
+Its driver keeps a 64 KiB source window and stages 16 KiB of output at a time.
+Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
+with `scripts/build_self_host.py` and the appropriate platform from
+`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and
+`windows-x86_64`.
+
+The module pass indexes declarations by source range, resolves forward private
+calls, and assigns function indices from reachability. The scalar backend
+allocates SSA homes and retains calls even when their return values fold. It
+keeps the current function's tape and replays dynamic bodies during Wasm
+emission. The current coverage includes `U32` parameters and results, immutable
+local bindings, unsigned arithmetic and shifts, and zero-argument private calls
+with constant results. Division and remainder require a known nonzero divisor.
+The checker verifies selected modules byte for byte.
+
+`make check-self-host-native` checks multi-function modules, a 32 MiB comment
+workload that crosses source windows, and a 4,096-term expression against
+artifacts produced by the Goose bootstrap. Its report is
+`build/self-host-measurements.json`. The GitHub workflow builds the five target
+executables and runs the same checks on their target runners. It saves elapsed
+time and peak resident memory with each result.
