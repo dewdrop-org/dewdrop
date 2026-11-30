@@ -7,7 +7,7 @@ var live_values: bool[>..<] = [];
 var phi_positions: i64[>..<] = [];
 var pending_values: i64[>..<] = [];
 
-struct ObjectSlots { eligible: bool = true, read: u64[4] = [0; 4] }
+struct ObjectSlots { eligible: bool = true, cross_block: bool = false, read: u64[4] = [0; 4] }
 var object_plans: ObjectSlots[>..<] = [];
 var object_plan_index: i64[>..<] = [];
 var slot_definitions = dictionary<i64, i64> {};
@@ -25,6 +25,10 @@ fn plan_object_slots() {
         }
     }
     if object_plans.len == 0 { return; }
+    var has_call = false;
+    for node, index in tape {
+        if node.op == Call && !scratch_call(node, index) { has_call = true; break; }
+    }
     for item, block_id in blocks {
         if item.first < 0 { continue; }
         var last_call = item.first - 1;
@@ -35,12 +39,14 @@ fn plan_object_slots() {
                 let owner = operand(node, input_index);
                 let plan = object_plan_index[owner];
                 if plan < 0 { continue; }
-                // Only the original handle in its defining block can access
-                // this storage. A call may change the handle's lifetime.
+                let original_block = values[owner].block_id == block_id;
+                // A call may change the allocation's lifetime. Cross-block
+                // forwarding only uses writes from the dominating owner block.
                 if input_index != 0 || (node.op != SlotLoad && node.op != SlotStore) ||
-                   values[owner].block_id != block_id || values[owner].definition <= last_call {
+                   (original_block && values[owner].definition <= last_call) ||
+                   (!original_block && (node.op != SlotLoad || has_call)) {
                     object_plans[plan].eligible = false;
-                }
+                } else if !original_block { object_plans[plan].cross_block = true; }
             }
         }
     }
@@ -97,6 +103,8 @@ fn compact_object_access(node: InstructionNode, result: i64) -> InstructionNode 
     if index < 0 { return node; }
     let plan = object_plans[index];
     if !plan.eligible { return node; }
+    // Keep the original capacity check and storage for cross-block owners.
+    if plan.cross_block { return node; }
     // Keep the allocation, even for zero words, to preserve capacity traps.
     if node.op == SlotStore && plan.read[node.a >> 6] & (1 as u64) << (node.a & 63) == 0 {
         return removed_node();
