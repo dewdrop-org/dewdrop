@@ -13,12 +13,12 @@ fn joined_scratch_field(plan: JoinedScratchFields&, slot: i64) -> i64 {
     return -1;
 }
 
-fn collect_joined_scratch_fields(owner: i64, id: i64, plan: JoinedScratchFields&) -> bool {
+fn collect_joined_scratch_fields(owner: i64, id: i64, opcode: i64, plan: JoinedScratchFields&) -> bool {
     let join = blocks[id];
     for node, index in tape {
         for input in node.count {
             if operand(node, input) != owner { continue; }
-            if input != 0 || node.op != SlotLoad || index < join.first || index >= join.end { return false; }
+            if input != 0 || node.op != opcode || index < join.first || index >= join.end { return false; }
             let ty = values[instruction_info[index].result].ty;
             let field = joined_scratch_field(plan, node.a);
             if field >= 0 {
@@ -71,11 +71,13 @@ fn collect_incoming_scratch_fields(source: i64, slot: i64, plan: JoinedScratchFi
 fn replace_scratch_edge(source: i64, slot: i64, allocation: i64, fields: i64[:]) {
     let tail = blocks[source].end - 1;
     let jump = tape[tail];
-    let owner = instruction_info[allocation].result;
-    tape[allocation].c = 1; // Preserve the original capacity check.
-    for index in (allocation + 1)..tail {
-        let node = tape[index];
-        if node.op == SlotStore && operand(node, 0) == owner { tape[index] = removed_node(); }
+    if allocation >= 0 {
+        let owner = instruction_info[allocation].result;
+        tape[allocation].c = 1; // Preserve the original capacity check.
+        for index in (allocation + 1)..tail {
+            let node = tape[index];
+            if node.op == SlotStore && operand(node, 0) == owner { tape[index] = removed_node(); }
+        }
     }
     tape[tail].b = edge_values.len as u32;
     for position in jump.c {
@@ -85,17 +87,39 @@ fn replace_scratch_edge(source: i64, slot: i64, allocation: i64, fields: i64[:])
     tape[tail].c = (jump.c - 1 + fields.len) as u32;
 }
 
+fn collect_incoming_vector_lanes(source: i64, slot: i64, plan: JoinedScratchFields&,
+                                 fields: i64[ScratchJoinLimit]&) -> bool {
+    let edge = tape[blocks[source].end - 1];
+    let vector = edge_values[edge.b + slot];
+    for field in plan.count {
+        let value = projected_vector_lane(vector, plan.slots[field]);
+        if value < 0 || values[value].ty != plan.types[field] { return false; }
+        fields[field] = value;
+    }
+    return true;
+}
+
 fn promote_scratch_join(id: i64, slot: i64, left: i64, right: i64) -> bool {
     let join = blocks[id];
     let owner = phi_values[join.phi_first + slot];
-    if !shape_type(values[owner].ty) { return false; }
+    let ty = values[owner].ty;
+    let vector = vector_type(ty) && integer_lane_direct(ty);
+    if !shape_type(ty) && !vector { return false; }
+    let opcode = if vector { VectorExtract } else { SlotLoad };
     var plan = JoinedScratchFields {};
-    if !collect_joined_scratch_fields(owner, id, plan) { return false; }
+    if !collect_joined_scratch_fields(owner, id, opcode, plan) { return false; }
     var left_values = [-1; ScratchJoinLimit];
     var right_values = [-1; ScratchJoinLimit];
-    let a = collect_incoming_scratch_fields(left, slot, plan, left_values);
-    let b = collect_incoming_scratch_fields(right, slot, plan, right_values);
-    if a < 0 || b < 0 { return false; }
+    var a = -1;
+    var b = -1;
+    if vector {
+        if !collect_incoming_vector_lanes(left, slot, plan, left_values) ||
+           !collect_incoming_vector_lanes(right, slot, plan, right_values) { return false; }
+    } else {
+        a = collect_incoming_scratch_fields(left, slot, plan, left_values);
+        b = collect_incoming_scratch_fields(right, slot, plan, right_values);
+        if a < 0 || b < 0 { return false; }
+    }
 
     blocks[id].phi_first = phi_values.len;
     blocks[id].phi_count = join.phi_count - 1 + plan.count;
@@ -115,7 +139,7 @@ fn promote_scratch_join(id: i64, slot: i64, left: i64, right: i64) -> bool {
     replace_scratch_edge(right, slot, b, right_values[..plan.count]);
     for index in join.first..join.end {
         let node = tape[index];
-        if node.op == SlotLoad && operand(node, 0) == owner {
+        if node.op == opcode && operand(node, 0) == owner {
             let field = joined_scratch_field(plan, node.a);
             invariant(field >= 0);
             tape[index] = copy_node(scalar_phis[field]);

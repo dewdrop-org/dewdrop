@@ -97,6 +97,36 @@ fn projected_vector_lane(input: i64, lane: i64) -> i64 {
     -1
 }
 
+recursive fn scalarize_vector_lane(input: i64, lane: i64, fuel: i64, token: i64) -> i64 {
+    let shape = values[input].ty;
+    if fuel == 0 || !vector_type(shape) || !integer_lane_direct(shape) { return -1; }
+    let direct = projected_vector_lane(input, lane);
+    if direct >= 0 { return direct; }
+    let node = definition(input);
+    if node.op == VectorReplace || node.op == Rebrand {
+        return scalarize_vector_lane(operand(node, 0), lane, fuel - 1, token);
+    }
+    if node.op == VectorReinterpret {
+        let source = operand(node, 0);
+        if lane_width(values[source].ty) != lane_width(shape) { return -1; }
+        let scalar = scalarize_vector_lane(source, lane, fuel - 1, token);
+        if scalar < 0 { return -1; }
+        if values[scalar].ty == lane_type(shape) { return scalar; }
+        let bits, known = known_bits(scalar);
+        return if known { scalar_constant(lane_type(shape), bits, token) } else { -1 };
+    }
+    let op = match node.op {
+        VectorAdd => Add, VectorSub => Subtract, VectorMul => Multiply,
+        VectorAnd => BitAnd, VectorOr => BitOr, VectorXor => BitXor, _ => 0
+    };
+    if op == 0 { return -1; }
+    let left = scalarize_vector_lane(operand(node, 0), lane, fuel - 1, token);
+    if left < 0 { return -1; }
+    let right = scalarize_vector_lane(operand(node, 1), lane, fuel - 1, token);
+    if right < 0 { return -1; }
+    return append_instruction(op, lane_type(shape), [left, right], 0, 0, token);
+}
+
 fn packed_lane_operation(args: const i64[4]&, token: i64) -> i64 {
     let scalar = definition(args[0]).op;
     let vector = match scalar {
@@ -168,7 +198,7 @@ fn parse_vector_intrinsic(op: i64, token: i64, hint: i64) -> i64 {
         if packed >= 0 { return packed; }
     }
     if op == VectorExtract && integer_lane_direct(shape) {
-        let projected = projected_vector_lane(args[0], lane);
+        let projected = scalarize_vector_lane(args[0], lane, 5, token);
         if projected >= 0 { return projected; }
     }
     if op == VectorReplace && !float_vector(shape) {
