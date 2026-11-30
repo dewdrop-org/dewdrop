@@ -16,10 +16,11 @@ import time
 
 from build_self_host import ENTRY, source_files
 from package_import_fixture import check_package_rejections
+from self_host_matrix import EXECUTION_PROBES, SELF_HOST_NATIVE_TARGETS
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
-NATIVE_TARGETS = ("x86_64", "aarch64")
+NATIVE_TARGETS = SELF_HOST_NATIVE_TARGETS
 PACKAGE_CASE = "package-imports"
 REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
                  "generic-functions", "growable-arrays", "dot-calls", "guarded-patterns",
@@ -679,11 +680,18 @@ def main():
     parser.add_argument("--fixtures", type=Path, help="persist prepared fixtures or use existing fixtures")
     parser.add_argument("--launcher", action="append", default=[], help="prefix the test executable command")
     parser.add_argument("--rebuild", action="store_true", help="also compare the complete compiler from prepared fixtures")
-    parser.add_argument("--rebuild-native", choices=NATIVE_TARGETS, action="append", default=[],
-                        help="compare a native compiler object from prepared fixtures")
+    native_rebuild = parser.add_mutually_exclusive_group()
+    native_rebuild.add_argument("--rebuild-native", choices=NATIVE_TARGETS, action="append", default=[],
+                                help="compare a native compiler object from prepared fixtures")
+    native_rebuild.add_argument("--rebuild-native-all", action="store_true",
+                                help="compare every native object emitted by the Dew-written compiler")
     parser.add_argument("--probe", type=Path, help="run the linked native instruction and trap fixture")
     parser.add_argument("--execution-probe", "--simd-probe", type=Path, action="append", default=[],
                         help="run a linked fixture that returns 42")
+    parser.add_argument("--execution-probe-directory", type=Path,
+                        help="run the standard linked fixture matrix from this directory")
+    parser.add_argument("--execution-probe-suffix", default="",
+                        help="suffix on standard linked fixtures, such as .exe")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -691,8 +699,14 @@ def main():
         parser.error("specify --oracle or --compiler and at least one sample")
     if not args.fixtures and not (args.oracle and args.compiler):
         parser.error("specify --fixtures when preparing and testing separately")
-    if (args.rebuild or args.rebuild_native) and not (args.compiler and args.fixtures):
+    if (args.rebuild or args.rebuild_native or args.rebuild_native_all) and not (args.compiler and args.fixtures):
         parser.error("--rebuild requires a compiler and prepared fixtures")
+    rebuild_native = NATIVE_TARGETS if args.rebuild_native_all else args.rebuild_native
+    execution_probes = list(args.execution_probe)
+    if args.execution_probe_directory:
+        execution_probes.extend(
+            args.execution_probe_directory / (name + args.execution_probe_suffix) for name in EXECUTION_PROBES
+        )
     with ExitStack() as stack:
         directory = (args.fixtures.resolve() if args.fixtures else
                      Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="dewdrop-self-host-cases-"))))
@@ -700,8 +714,8 @@ def main():
             prepare(args.oracle.resolve(), directory)
         if args.compiler:
             check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher,
-                  args.rebuild, args.rebuild_native, args.probe.resolve() if args.probe else None,
-                  [path.resolve() for path in args.execution_probe])
+                  args.rebuild, rebuild_native, args.probe.resolve() if args.probe else None,
+                  [path.resolve() for path in execution_probes])
 
 
 if __name__ == "__main__":

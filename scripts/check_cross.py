@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, runtime_commands
+from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -170,8 +171,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dewdrop-cross-") as directory:
         work = Path(directory)
         simd_expected = x86_simd_oracle(args, work)
-        check_target(args, work, "aarch64", args.qemu_aarch64, simd_expected)
-        check_target(args, work, "riscv64", args.qemu_riscv64, simd_expected)
+        launchers = {"aarch64": args.qemu_aarch64, "riscv64": args.qemu_riscv64}
+        for target in BOOTSTRAP_NATIVE_TARGETS:
+            if target != "x86_64":
+                check_target(args, work, target, launchers[target], simd_expected)
 
 
 if __name__ == "__main__":

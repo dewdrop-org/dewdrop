@@ -17,6 +17,7 @@ import time
 
 import wasmtime
 from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, runtime_commands
+from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -933,12 +934,23 @@ class Checker:
         obj_again, _ = self.compile(FIXTURE, "repeat", "x86_64", rebuilt)
         exe_again, _ = self.link(obj_again, "repeat")
         wasm_again, _ = self.compile(FIXTURE, "repeat", "wasm32", rebuilt)
-        for original, repeat in ((obj, obj_again), (exe, exe_again), (wasm, wasm_again)):
+        repeated = [(obj, obj_again), (exe, exe_again), (wasm, wasm_again)]
+        cross_objects = {}
+        for target in BOOTSTRAP_NATIVE_TARGETS:
+            if target == "x86_64":
+                continue
+            original, _ = self.compile(FIXTURE, f"hard_slice-{target}", target)
+            repeat, _ = self.compile(FIXTURE, f"repeat-{target}", target, rebuilt)
+            repeated.append((original, repeat))
+            cross_objects[target] = original
+        for original, repeat in repeated:
             if original.read_bytes() != repeat.read_bytes():
                 raise AssertionError(f"{original.name} is not reproducible")
         self.hashes = {
             "Compiler": digest(self.compiler),
             "Native object": digest(obj),
+            "AArch64 object": digest(cross_objects["aarch64"]),
+            "RV64 object": digest(cross_objects["riscv64"]),
             "Linked ELF": digest(exe),
             "Wasm module": digest(wasm),
             "Portable output": hashlib.sha256(expected).hexdigest(),
@@ -966,7 +978,7 @@ class Checker:
             "H13 Exhaustion and overflow": "Both profiles rejected a maximal ID, expired references, invalid array indexes, and exhausted root and scratch capacity. Independent arrays grew past 75,000 elements with live references.",
             "H14 Trap handling": "Top-level and callback traps produced zero output. Native exited with 70 and Wasmtime refused a second invocation.",
             "H15 Parser and SSA": "Both verified forward calls, nested control, break/continue, simultaneous edge copies, dominance, and effect order. Invalid forms reported source locations.",
-            "H16 Repeatability": "Two independent compiler builds emitted identical ELF objects, linked executables, and Wasm modules. Portable fixture bytes matched both targets.",
+            "H16 Repeatability": "Two independent compiler builds emitted identical x86-64, AArch64, and RV64 ELF objects, linked x86-64 executables, and Wasm modules. Portable fixture bytes matched both executed targets.",
         }
         # Persist the primary artifacts outside the temporary checking directory.
         for original in (self.compiler, obj, exe, wasm, *reference):
