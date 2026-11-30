@@ -47,6 +47,7 @@ let U64Vector = 24;
 let F16Vector = 25;
 let F32Vector = 26;
 let F64Vector = 27;
+let ArrayRefBase = 50;
 let CompositeBase = 100;
 let ReferenceBase = 10000;
 let ByteArrayBase = 20000;
@@ -146,7 +147,8 @@ fn memory_width(op: i64) -> i64 {
 }
 
 fn float_type(ty: i64) -> bool { return ty == Float32 || ty == Float64; }
-fn wide_scalar(ty: i64) -> bool { return ty == UInt64 || ty == Int64 || ty == Float64; }
+fn array_reference(ty: i64) -> bool { return ty > ArrayRefBase && ty < CompositeBase; }
+fn wide_scalar(ty: i64) -> bool { return ty == UInt64 || ty == Int64 || ty == Float64 || array_reference(ty); }
 fn signed_type(ty: i64) -> bool { return ty == Signed || ty == Int64; }
 fn integer_type(ty: i64) -> bool { return ty == Int || ty == Signed || ty == UInt64 || ty == Int64 || ty == ByteType; }
 fn byte_array(ty: i64) -> bool { return ty >= ByteArrayBase; }
@@ -255,6 +257,15 @@ var rt_replace = -1;
 var rt_get = -1;
 var rt_set = -1;
 var rt_push = -1;
+var rt_array_length64 = -1;
+var rt_get64 = -1;
+var rt_set64 = -1;
+var rt_push64 = -1;
+var rt_array_ref = -1;
+var rt_ref_get = -1;
+var rt_ref_set = -1;
+var rt_ref_get64 = -1;
+var rt_ref_set64 = -1;
 var rt_enter = -1;
 var rt_leave = -1;
 var rt_callback = -1;
@@ -301,6 +312,27 @@ fn install_runtime() {
     rt_get = runtime("get", 2);
     rt_set = runtime("set", 3);
     rt_push = runtime("push", 2);
+    rt_array_length64 = runtime("array_length64", 1);
+    rt_get64 = runtime("get64", 2);
+    functions[rt_get64].result = UInt64;
+    rt_set64 = runtime("set64", 3);
+    functions[rt_set64].parameter_types[2] = UInt64;
+    functions[rt_set64].result = UInt64;
+    rt_push64 = runtime("push64", 2);
+    functions[rt_push64].parameter_types[1] = UInt64;
+    rt_array_ref = runtime("array_ref", 3);
+    functions[rt_array_ref].result = UInt64;
+    rt_ref_get = runtime("ref_get", 1);
+    functions[rt_ref_get].parameter_types[0] = UInt64;
+    rt_ref_set = runtime("ref_set", 2);
+    functions[rt_ref_set].parameter_types[0] = UInt64;
+    rt_ref_get64 = runtime("ref_get64", 1);
+    functions[rt_ref_get64].parameter_types[0] = UInt64;
+    functions[rt_ref_get64].result = UInt64;
+    rt_ref_set64 = runtime("ref_set64", 2);
+    functions[rt_ref_set64].parameter_types[0] = UInt64;
+    functions[rt_ref_set64].parameter_types[1] = UInt64;
+    functions[rt_ref_set64].result = UInt64;
     rt_enter = runtime("enter", 1);
     rt_leave = runtime("leave", 0);
     rt_callback = runtime("callback", 0);
@@ -315,18 +347,13 @@ fn install_runtime() {
     }
 }
 
-fn fail(token: i64, message: u8[:]) {
+fn fail(token: i64, message: u8[:], expected: const u8[:] = []) {
     let line, column = token_location(token);
-    print("line ", line, ":", column, ": ", message,
-          " (at `", spelling(token), "`)");
-    exit(1);
+    report_diagnostic(line, column, message, spelling(token), expected);
 }
 
 fn invariant(ok: bool) {
-    if !ok {
-        print("internal error: invalid checked tape");
-        exit(1);
-    }
+    if !ok { internal_error(); }
 }
 
 fn is_dynamic(ty: i64) -> bool {
@@ -429,10 +456,10 @@ fn branch(condition: i64, yes: i64, no: i64, token: i64) {
 
 fn exposed(routine: Signature) -> bool {
     if routine.kind == Export || routine.kind == Callback { return true; }
-    if routine.kind != Public || is_dynamic(routine.result) || byte_sequence(routine.result) || vector_type(routine.result) { return false; }
+    if routine.kind != Public || is_dynamic(routine.result) || byte_sequence(routine.result) || vector_type(routine.result) || array_reference(routine.result) { return false; }
     for index in routine.parameter_count {
         let ty = routine.parameter_types[index];
-        if is_dynamic(ty) || byte_sequence(ty) || vector_type(ty) { return false; }
+        if is_dynamic(ty) || byte_sequence(ty) || vector_type(ty) || array_reference(ty) { return false; }
     }
     true
 }

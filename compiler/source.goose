@@ -1,10 +1,6 @@
 // The source file is seekable during body replay. Intern only text the
 // parser asks to keep so token slices remain valid after a window refill.
 let SourceWindowBytes = 65536;
-extern fn dewdrop_open_source(path: const u8&) -> i64;
-extern fn dewdrop_read_source(offset: i64, out: u8&, bytes: i64) -> i64;
-extern fn dewdrop_close_source();
-
 var source_file_size = -1;
 var source_window_first = 0;
 var source_window_size = 0;
@@ -15,24 +11,12 @@ var source_chars = [0 as u8; 256];
 struct SourceText { first: i64, length: i64 }
 var source_words = dictionary<const u8[:], SourceText> {};
 
-fn open_source(path: const u8[:]) -> bool {
-    for index in source_chars.len { source_chars[index] = index as u8; }
-    var name: u8[>..] = [];
-    name.append(path);
-    name.push(0);
-    source_file_size = dewdrop_open_source(name[0]);
-    return source_file_size >= 0 || read_file(path, source_suffix);
-}
-
 fn source_length() -> i64 { return max(source_file_size, 0) + source_suffix.len; }
 
 fn fill_source_window(offset: i64) {
     source_window_first = offset & -SourceWindowBytes;
     source_window_size = min(SourceWindowBytes, source_file_size - source_window_first);
-    if dewdrop_read_source(source_window_first, source_window[0], source_window_size) != source_window_size {
-        print("cannot read source range at byte ", source_window_first);
-        exit(1);
-    }
+    read_source_window(source_window_first, source_window[0], source_window_size);
 }
 
 fn source_byte(offset: i64) -> u8 {

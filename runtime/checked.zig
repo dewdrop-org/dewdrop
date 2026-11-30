@@ -1,0 +1,690 @@
+const platform_target = @import("builtin").target;
+const wasm = platform_target.cpu.arch == .wasm32;
+const dew_abi: @import("std").lang.CallingConvention =
+    if (platform_target.os.tag == .windows and platform_target.cpu.arch == .x86_64) .{ .x86_64_sysv = .{} } else .c;
+const platform = if (wasm) @import("wasm/platform.zig") else @import("platform.zig");
+
+const page = 65536;
+const items = 256;
+const arrays = 64;
+const arena_handle = 1 << 31;
+const Slot = struct {
+    length: u32 = 0,
+    serial: u32 = 1,
+    has_references: bool = false,
+    growable: bool = false,
+    extended: ?[*]align(@alignOf(u32)) u8 = null,
+    extent: usize = 0,
+    inline_words: [items]u32 = undefined,
+
+    fn data(slot: *Slot) [*]u32 {
+        if (slot.extended) |buffer| return @ptrCast(buffer);
+        return &slot.inline_words;
+    }
+
+    fn invalidateReferences(slot: *Slot) void {
+        if (!slot.has_references) return;
+        if (slot.serial == 0x03ffffff) trap("array reference identity exhausted");
+        slot.serial += 1;
+        slot.has_references = false;
+    }
+
+    fn release(slot: *Slot) void {
+        if (slot.extended) |buffer| {
+            if (wasm) {
+                platform.freeScratch(buffer, slot.extent);
+            } else if (!platform.release(buffer, slot.extent)) {
+                trap("array reclamation failed");
+            }
+            slot.extended = null;
+            slot.extent = 0;
+        }
+    }
+
+    fn grow(slot: *Slot, length: u32) void {
+        if (length <= items or @as(u64, length) * 4 <= slot.extent) return;
+        if (!slot.growable) trap("fixed aggregate storage cannot grow");
+        const bytes = @as(u64, length) * 4;
+        var extent: usize = @max(page, slot.extent);
+        while (extent < bytes) {
+            if (extent > ~@as(usize, 0) / 2) trap("array storage exhausted");
+            extent *= 2;
+        }
+        const buffer = if (wasm) platform.allocateScratch(extent) orelse trap("array storage exhausted") else buffer: {
+            const reservation = platform.reserve(extent, false) orelse trap("array storage exhausted");
+            if (!platform.commit(reservation, extent, false)) trap("array commit failed");
+            break :buffer reservation;
+        };
+        const aligned: [*]align(@alignOf(u32)) u8 = @alignCast(buffer);
+        const words: [*]u32 = @ptrCast(aligned);
+        @memcpy(words[0..slot.length], slot.data()[0..slot.length]);
+        slot.release();
+        slot.extended = aligned;
+        slot.extent = extent;
+    }
+};
+const Root = struct {
+    data: ?[*]u8 = null,
+    count: u32 = 0,
+    stride: u32 = 0,
+    capacity: u32 = 0,
+    committed: usize = 0,
+    reserved: usize = 0,
+};
+const CodePage = struct {
+    data: ?[*]u8 = null,
+    ready: bool = false,
+    published: bool = false,
+    leased: bool = false,
+};
+const Context = struct {
+    code: CodePage = .{},
+    code_serial: u32 = 1,
+    roots: [8]Root = @splat(.{}),
+    armed: [32]bool = undefined,
+    depth: u32 = 0,
+    top: u32 = 0,
+    arena_top: u32 = 0,
+    recursion: u32 = 0,
+    scratch: [arrays]Slot = @splat(.{}),
+    arena: [256]Slot = @splat(.{}),
+    output: [page]u8 = undefined,
+    written: usize = 0,
+};
+
+var state: Context = .{};
+var owner_key: usize = 0;
+var command_started = false;
+
+const Entry = *const fn (u32) callconv(dew_abi) u32;
+const Main = *const fn () callconv(dew_abi) u32;
+extern const dd_run_entry: ?Entry;
+extern const dd_main_entry: ?Main;
+extern const dd_event_entry: ?Entry;
+extern const dd_bridge_entry: ?Entry;
+extern const dd_before_run: ?*const fn () callconv(.c) void;
+extern fn dd_bridge(entry: Entry, value: u32) callconv(dew_abi) u32;
+extern const dd_stub_start: u8;
+extern const dd_stub_target: u8;
+extern const dd_stub_bias: u8;
+extern const dd_stub_end: u8;
+
+fn trap(reason: []const u8) noreturn {
+    var message: [128]u8 = undefined;
+    @memcpy(message[0..6], "trap: ");
+    @memcpy(message[6..][0..reason.len], reason);
+    message[6 + reason.len] = '\n';
+    _ = platform.write(2, message[0 .. 7 + reason.len]);
+    platform.exit(70);
+}
+
+export fn dd_alignment_trap() callconv(dew_abi) noreturn {
+    trap("misaligned stack at native call");
+}
+
+fn isOwner() bool {
+    const key = if (wasm) owner_key else @atomicLoad(usize, &owner_key, .acquire);
+    return key != 0 and key == platform.threadKey();
+}
+
+fn context() *Context {
+    if (!isOwner()) trap("no active context on this thread");
+    return &state;
+}
+
+fn rootAt(index: u32) *Root {
+    const ctx = context();
+    if (index >= ctx.roots.len) trap("invalid root");
+    return &ctx.roots[index];
+}
+
+fn pageRound(bytes: usize) usize {
+    return (bytes + page - 1) & ~@as(usize, page - 1);
+}
+
+export fn dd_reserve(root: u32, stride: u32, capacity: u32) callconv(dew_abi) u32 {
+    const tape = rootAt(root);
+    const bytes = @as(u64, stride) * capacity;
+    if (stride == 0 or capacity == 0 or bytes > 32 * page) trap("root extent overflow");
+    if (tape.stride == 0) {
+        const reserved = pageRound(@intCast(bytes));
+        const mapping = if (wasm) null else platform.reserve(reserved, false) orelse trap("root reservation failed");
+        tape.* = .{ .data = mapping, .stride = stride, .capacity = capacity, .reserved = reserved };
+    }
+    if (tape.stride != stride or tape.capacity != capacity) trap("root layout changed");
+    if (tape.count >= capacity) trap("root capacity exhausted");
+    const offset = @as(usize, tape.count) * stride;
+    const next = pageRound(offset + stride);
+    if (next > tape.committed) {
+        const committed = if (wasm) platform.commitRoot(root, @intCast(next / page)) else platform.commit(tape.data.? + tape.committed, next - tape.committed, false);
+        if (!committed) trap("root commit failed");
+        tape.committed = next;
+    }
+    if (wasm) {
+        platform.clearRoot(root, @intCast(offset), stride);
+    } else {
+        @memset(tape.data.?[offset..][0..stride], 0);
+    }
+    const id = tape.count;
+    tape.count += 1;
+    return id;
+}
+
+export fn dd_check(root: u32, id: u32) callconv(dew_abi) u32 {
+    if (id >= rootAt(root).count) trap("invalid record ID");
+    return id;
+}
+
+fn recordOffset(root: u32, id: u32, stride: u32) usize {
+    const tape = rootAt(root);
+    if (id >= tape.count) trap("invalid record ID");
+    if (stride != tape.stride) trap("root stride mismatch");
+    return @as(usize, id) * stride;
+}
+
+export fn dd_field_address(root: u32, id: u32, stride: u32, offset: u32, width: u32) callconv(dew_abi) [*]u8 {
+    if ((width != 1 and width != 2 and width != 4) or width > stride or offset > stride - width)
+        trap("invalid field extent");
+    if (wasm) trap("native addresses are unavailable");
+    const base = recordOffset(root, id, stride);
+    return rootAt(root).data.? + base + offset;
+}
+
+export fn dd_length(root: u32) callconv(dew_abi) u32 {
+    return rootAt(root).count;
+}
+
+export fn dd_emit(root: u32, id: u32, stride: u32) callconv(dew_abi) u32 {
+    const ctx = context();
+    const offset = recordOffset(root, id, stride);
+    if (stride > ctx.output.len - ctx.written) trap("output capacity exhausted");
+    const output = ctx.output[ctx.written..][0..stride];
+    if (wasm) {
+        platform.copyRoot(root, @intCast(offset), output.ptr, stride);
+    } else {
+        @memcpy(output, rootAt(root).data.?[offset..][0..stride]);
+    }
+    ctx.written += stride;
+    return 0;
+}
+
+export fn dd_recur_enter() callconv(dew_abi) u32 {
+    const ctx = context();
+    if (ctx.recursion == 64) trap("recursion limit exhausted");
+    ctx.recursion += 1;
+    return ctx.recursion;
+}
+
+export fn dd_recur_leave() callconv(dew_abi) u32 {
+    const ctx = context();
+    if (ctx.recursion == 0) trap("unmatched recursive frame");
+    ctx.recursion -= 1;
+    return ctx.recursion;
+}
+
+export fn dd_mark_impl() callconv(dew_abi) u32 {
+    return context().top;
+}
+
+export fn dd_restore(mark: u32) callconv(dew_abi) u32 {
+    const ctx = context();
+    if (mark > ctx.top) trap("invalid scratch mark");
+    while (ctx.top != mark) {
+        ctx.top -= 1;
+        ctx.scratch[ctx.top].release();
+    }
+    return 0;
+}
+
+export fn dd_array() callconv(dew_abi) u32 {
+    const ctx = context();
+    if (ctx.top == arrays) trap("scratch capacity exhausted");
+    const handle = ctx.top;
+    const slot = &ctx.scratch[handle];
+    slot.invalidateReferences();
+    slot.growable = true;
+    slot.length = 0;
+    ctx.top += 1;
+    return handle;
+}
+
+fn slotAt(handle: u32) *Slot {
+    const ctx = context();
+    if (handle & arena_handle != 0) {
+        const index = handle & ~@as(u32, arena_handle);
+        if (index >= ctx.arena_top) trap("expired aggregate handle");
+        return &ctx.arena[index];
+    }
+    if (handle >= ctx.top) trap("expired array handle");
+    return &ctx.scratch[handle];
+}
+
+export fn dd_object(words: u32, arena: u32) callconv(dew_abi) u32 {
+    if (words > items) trap("aggregate is too large");
+    const handle = if (arena != 0) handle: {
+        const ctx = context();
+        if (ctx.arena_top == ctx.arena.len) trap("recursive aggregate arena exhausted");
+        const handle = arena_handle | ctx.arena_top;
+        ctx.arena_top += 1;
+        break :handle handle;
+    } else dd_array();
+    const slot = slotAt(handle);
+    slot.growable = false;
+    @memset(slot.data()[0..words], 0);
+    slot.length = words;
+    return handle;
+}
+
+export fn dd_array_length(handle: u32) callconv(dew_abi) u32 {
+    return slotAt(handle).length;
+}
+
+export fn dd_replace(to: u32, from: u32) callconv(dew_abi) u32 {
+    const target = slotAt(to);
+    const source = slotAt(from);
+    if (target != source) {
+        target.grow(source.length);
+        if (target.growable) target.invalidateReferences();
+        @memcpy(target.data()[0..source.length], source.data()[0..source.length]);
+        target.length = source.length;
+    }
+    return to;
+}
+
+export fn dd_copy(from: u32) callconv(dew_abi) u32 {
+    const source = slotAt(from);
+    const dest = if (source.growable) dd_array() else dd_object(source.length, @intFromBool(from & arena_handle != 0));
+    return dd_replace(dest, from);
+}
+
+export fn dd_region(to: u32, offset: u32, from: u32, origin: u32, words: u32) callconv(dew_abi) u32 {
+    const target = slotAt(to);
+    const source = slotAt(from);
+    if (offset > target.length or origin > source.length or
+        words > target.length - offset or words > source.length - origin)
+        trap("invalid aggregate field extent");
+    const dest = target.data()[offset..][0..words];
+    const input = source.data()[origin..][0..words];
+    @memmove(dest, input);
+    return 0;
+}
+
+fn signed32(value: u32) i64 {
+    return @as(i32, @bitCast(value));
+}
+
+export fn dd_div(left: u32, right: u32, signed: u32) callconv(dew_abi) u32 {
+    if (right == 0) trap("division by zero");
+    if (signed == 0) return left / right;
+    const quotient = @divTrunc(signed32(left), signed32(right));
+    if (quotient > 2147483647) trap("signed division overflow");
+    return @bitCast(@as(i32, @intCast(quotient)));
+}
+
+export fn dd_rem(left: u32, right: u32, signed: u32) callconv(dew_abi) u32 {
+    if (right == 0) trap("division by zero");
+    if (signed == 0) return left % right;
+    return @bitCast(@as(i32, @intCast(@rem(signed32(left), signed32(right)))));
+}
+
+fn power(comptime Word: type, base: Word, exponent: Word, signed: u32) Word {
+    if (signed != 0 and exponent >> (@bitSizeOf(Word) - 1) != 0) trap("negative integer exponent");
+    var remaining = exponent;
+    var factor = base;
+    var result: Word = 1;
+    while (remaining != 0) : (remaining >>= 1) {
+        if (remaining & 1 != 0) result *%= factor;
+        factor *%= factor;
+    }
+    return result;
+}
+
+export fn dd_power(base: u32, exponent: u32, signed: u32) callconv(dew_abi) u32 {
+    return power(u32, base, exponent, signed);
+}
+
+export fn dd_power64(base: u64, exponent: u64, signed: u32) callconv(dew_abi) u64 {
+    return power(u64, base, exponent, signed);
+}
+
+export fn dd_numeric_trap(reason: u32) callconv(dew_abi) u32 {
+    trap(switch (reason) {
+        0 => "division by zero",
+        1 => "signed division overflow",
+        2 => "null reference",
+        3 => "byte index out of bounds",
+        4 => "assertion failed",
+        else => "invalid check failure",
+    });
+}
+
+fn wordOffset(slot: *Slot, index: u32, comptime width: u32) u32 {
+    if (index >= slot.length / width) trap("array index out of bounds");
+    return index * width;
+}
+
+fn readElement(slot: *Slot, offset: u32, comptime Word: type) Word {
+    const data = slot.data();
+    if (Word == u32) return data[offset];
+    return @as(u64, data[offset]) | (@as(u64, data[offset + 1]) << 32);
+}
+
+fn writeElement(slot: *Slot, offset: u32, value: anytype) void {
+    const data = slot.data();
+    data[offset] = @truncate(value);
+    if (@TypeOf(value) == u64) data[offset + 1] = @truncate(value >> 32);
+}
+
+fn pushElement(slot: *Slot, value: anytype) u32 {
+    const width = @sizeOf(@TypeOf(value)) / 4;
+    const offset = slot.length;
+    if (!slot.growable or offset > 0xffffffff - width) trap("array storage exhausted");
+    slot.grow(offset + width);
+    writeElement(slot, offset, value);
+    slot.length += width;
+    return offset / width;
+}
+
+export fn dd_get(handle: u32, index: u32) callconv(dew_abi) u32 {
+    const slot = slotAt(handle);
+    return readElement(slot, wordOffset(slot, index, 1), u32);
+}
+
+export fn dd_set(handle: u32, index: u32, value: u32) callconv(dew_abi) u32 {
+    const slot = slotAt(handle);
+    if (slot.growable and index == slot.length) {
+        _ = pushElement(slot, value);
+    } else {
+        writeElement(slot, wordOffset(slot, index, 1), value);
+    }
+    return value;
+}
+
+export fn dd_push(handle: u32, value: u32) callconv(dew_abi) u32 {
+    return pushElement(slotAt(handle), value);
+}
+
+export fn dd_array_length64(handle: u32) callconv(dew_abi) u32 {
+    return slotAt(handle).length / 2;
+}
+
+export fn dd_get64(handle: u32, index: u32) callconv(dew_abi) u64 {
+    const slot = slotAt(handle);
+    return readElement(slot, wordOffset(slot, index, 2), u64);
+}
+
+export fn dd_set64(handle: u32, index: u32, value: u64) callconv(dew_abi) u64 {
+    const slot = slotAt(handle);
+    if (slot.growable and index == slot.length / 2) {
+        _ = pushElement(slot, value);
+    } else {
+        writeElement(slot, wordOffset(slot, index, 2), value);
+    }
+    return value;
+}
+
+export fn dd_push64(handle: u32, value: u64) callconv(dew_abi) u32 {
+    return pushElement(slotAt(handle), value);
+}
+
+export fn dd_array_ref(handle: u32, index: u32, width: u32) callconv(dew_abi) u64 {
+    const slot = slotAt(handle);
+    if (!slot.growable or (width != 1 and width != 2)) trap("invalid array reference");
+    if (index >= slot.length / width) trap("array index out of bounds");
+    slot.has_references = true;
+    return (@as(u64, (slot.serial << 6) | handle) << 32) | index;
+}
+
+fn referenceSlot(reference: u64) *Slot {
+    const identity: u32 = @truncate(reference >> 32);
+    const handle = identity & (arrays - 1);
+    const ctx = context();
+    if (handle >= ctx.top) trap("expired array reference");
+    const slot = &ctx.scratch[handle];
+    if (!slot.growable or !slot.has_references or slot.serial != identity >> 6) trap("expired array reference");
+    return slot;
+}
+
+export fn dd_ref_get(reference: u64) callconv(dew_abi) u32 {
+    const slot = referenceSlot(reference);
+    return readElement(slot, wordOffset(slot, @truncate(reference), 1), u32);
+}
+
+export fn dd_ref_set(reference: u64, value: u32) callconv(dew_abi) u32 {
+    const slot = referenceSlot(reference);
+    writeElement(slot, wordOffset(slot, @truncate(reference), 1), value);
+    return value;
+}
+
+export fn dd_ref_get64(reference: u64) callconv(dew_abi) u64 {
+    const slot = referenceSlot(reference);
+    return readElement(slot, wordOffset(slot, @truncate(reference), 2), u64);
+}
+
+export fn dd_ref_set64(reference: u64, value: u64) callconv(dew_abi) u64 {
+    const slot = referenceSlot(reference);
+    writeElement(slot, wordOffset(slot, @truncate(reference), 2), value);
+    return value;
+}
+
+export fn dd_assert(ok: u32) callconv(dew_abi) u32 {
+    if (ok == 0) trap("assertion failed");
+    return ok;
+}
+
+export fn dd_enter(permit: u32) callconv(dew_abi) u32 {
+    const ctx = context();
+    if (ctx.depth == ctx.armed.len) trap("callback depth exhausted");
+    ctx.armed[ctx.depth] = permit != 0;
+    ctx.depth += 1;
+    return 0;
+}
+
+export fn dd_leave() callconv(dew_abi) u32 {
+    const ctx = context();
+    if (ctx.depth == 0) trap("unmatched host return");
+    ctx.depth -= 1;
+    ctx.armed[ctx.depth] = false;
+    return 0;
+}
+
+export fn dd_callback() callconv(dew_abi) u32 {
+    if (!isOwner() or state.depth == 0 or !state.armed[state.depth - 1]) return 0;
+    state.armed[state.depth - 1] = false;
+    return 1;
+}
+
+export fn dd_depth() callconv(dew_abi) u32 {
+    return context().depth;
+}
+
+fn codePage(handle: u32) *CodePage {
+    const ctx = context();
+    if (ctx.code.data == null or handle != ctx.code_serial) trap("invalid code capability");
+    return &ctx.code;
+}
+
+export fn dd_code_alloc() callconv(dew_abi) u32 {
+    if (wasm) trap("native code publication is unavailable");
+    const ctx = context();
+    if (ctx.code.data != null or ctx.code_serial == 0xffffffff) trap("code page capacity exhausted");
+    const data = platform.reserve(page, true) orelse trap("code page allocation failed");
+    if (!platform.commit(data, page, true)) trap("code page commit failed");
+    ctx.code = .{ .data = data };
+    ctx.code_serial += 1;
+    return ctx.code_serial;
+}
+
+export fn dd_code_write_stub(handle: u32, bias: u32) callconv(dew_abi) u32 {
+    if (wasm) trap("native code publication is unavailable");
+    const code = codePage(handle);
+    if (code.published or code.leased) return 0;
+    const address = @intFromPtr(dd_bridge_entry orelse trap("missing typed code entry"));
+    const start = @intFromPtr(&dd_stub_start);
+    const size = @intFromPtr(&dd_stub_end) - start;
+    const bytes: [*]const u8 = @ptrCast(&dd_stub_start);
+    if (size > page) trap("code stub exceeds page");
+    const data = code.data.?;
+    @memcpy(data[0..size], bytes[0..size]);
+    const target_offset = @intFromPtr(&dd_stub_target) - start;
+    const bias_offset = @intFromPtr(&dd_stub_bias) - start;
+    @memcpy(data[target_offset..][0..@sizeOf(usize)], @as(*const [@sizeOf(usize)]u8, @ptrCast(&address)));
+    @memcpy(data[bias_offset..][0..@sizeOf(u32)], @as(*const [@sizeOf(u32)]u8, @ptrCast(&bias)));
+    code.ready = true;
+    return 1;
+}
+
+export fn dd_code_publish(handle: u32) callconv(dew_abi) u32 {
+    if (wasm) trap("native code publication is unavailable");
+    const code = codePage(handle);
+    if (!code.ready or code.published or code.leased) trap("invalid code publication state");
+    if (!platform.publish(code.data.?, page)) trap("code publication failed");
+    code.published = true;
+    code.leased = true;
+    return handle;
+}
+
+export fn dd_code_call(lease: u32, value: u32) callconv(dew_abi) u32 {
+    if (wasm) trap("native code publication is unavailable");
+    const code = codePage(lease);
+    if (!code.leased) trap("execution lease is closed");
+    const entry: Entry = @ptrFromInt(@intFromPtr(code.data.?));
+    return dd_bridge(entry, value);
+}
+
+export fn dd_code_unlease(lease: u32) callconv(dew_abi) u32 {
+    if (wasm) trap("native code publication is unavailable");
+    const code = codePage(lease);
+    if (!code.leased) return 0;
+    code.leased = false;
+    return 1;
+}
+
+export fn dd_code_release(handle: u32) callconv(dew_abi) u32 {
+    if (wasm) trap("native code publication is unavailable");
+    const code = codePage(handle);
+    if (code.leased) return 0;
+    if (!platform.release(code.data.?, page)) trap("code page reclamation failed");
+    code.* = .{};
+    return 1;
+}
+
+fn argumentEquals(argument: [*:0]const u8, expected: []const u8) bool {
+    for (expected, 0..) |byte, index| {
+        if (argument[index] != byte) return false;
+    }
+    return argument[expected.len] == 0;
+}
+
+fn statistic(out: []u8, start: usize, label: []const u8, value: usize) usize {
+    @memcpy(out[start..][0..label.len], label);
+    const first = start + label.len;
+    var end = first;
+    var remaining = value;
+    while (true) {
+        out[end] = '0' + @as(u8, @intCast(remaining % 10));
+        end += 1;
+        remaining /= 10;
+        if (remaining == 0) break;
+    }
+    var left = first;
+    var right = end - 1;
+    while (left < right) {
+        const byte = out[left];
+        out[left] = out[right];
+        out[right] = byte;
+        left += 1;
+        right -= 1;
+    }
+    return end;
+}
+
+fn reportStatistics() void {
+    var live: usize = 0;
+    var committed: usize = 0;
+    var reserved: usize = 0;
+    for (state.roots) |root| {
+        live += @as(usize, root.count) * root.stride;
+        committed += root.committed;
+        reserved += root.reserved;
+    }
+    var message: [160]u8 = undefined;
+    var end = statistic(&message, 0, "root live ", live);
+    end = statistic(&message, end, " B, committed ", committed);
+    end = statistic(&message, end, " B, reserved ", reserved);
+    end = statistic(&message, end, " B, scratch extents ", arrays * items * @sizeOf(u32));
+    @memcpy(message[end..][0..3], " B\n");
+    _ = platform.write(2, message[0 .. end + 3]);
+}
+
+export fn dd_main(argc: usize, argv: [*]const [*:0]const u8) u32 {
+    if (wasm) return 2;
+    if (dd_event_entry) |event| {
+        if (event(99) != 0xffffffff) trap("idle callback gate failed");
+    }
+    var mode: u32 = 0;
+    var stats = false;
+    if (argc == 2) {
+        if (argumentEquals(argv[1], "trap")) mode = 1 else if (argumentEquals(argv[1], "callback-trap")) mode = 2 else if (argumentEquals(argv[1], "--stats")) stats = true else return 2;
+    } else if (argc != 1) return 2;
+    if (dd_before_run) |setup| setup();
+    @atomicStore(usize, &owner_key, platform.threadKey(), .release);
+    const result = if (dd_run_entry) |run| run(mode) else result: {
+        if (mode != 0) trap("missing executable entry");
+        const main = dd_main_entry orelse trap("missing executable entry");
+        break :result main();
+    };
+    if (state.top != 0 or state.depth != 0 or state.code.data != null or state.recursion != 0)
+        trap("top-level activation leaked storage");
+    @atomicStore(usize, &owner_key, 0, .release);
+    if (stats) reportStatistics();
+    for (state.roots) |root| {
+        if (root.data) |data| {
+            if (!platform.release(data, root.reserved)) trap("root reclamation failed");
+        }
+    }
+    if (dd_run_entry != null and result != 0) return 1;
+    if (!platform.write(1, state.output[0..state.written])) return 1;
+    return result & 255;
+}
+
+export fn dd_wasm_run(mode: u32) u32 {
+    if (!wasm) return 2;
+    if (command_started) trap("command already invoked");
+    command_started = true;
+    if (platform.event(99) != 0xffffffff) trap("idle callback gate failed");
+    owner_key = platform.threadKey();
+    const run = platform.hasRun();
+    const result = platform.invoke(mode);
+    if (state.top != 0 or state.depth != 0 or state.recursion != 0)
+        trap("top-level activation leaked storage");
+    owner_key = 0;
+    if (run and result != 0) trap("top-level activation failed");
+    if (!platform.write(1, state.output[0..state.written])) return 1;
+    return result & 255;
+}
+
+// LLVM may lower bulk operations to these symbols. Volatile accesses keep the
+// implementations from being recognized as calls to the same symbols.
+export fn memcpy(destination: [*]u8, source: [*]const u8, size: usize) [*]u8 {
+    const out: [*]volatile u8 = destination;
+    for (0..size) |index| out[index] = source[index];
+    return destination;
+}
+
+export fn memset(destination: [*]u8, byte: c_int, size: usize) [*]u8 {
+    const out: [*]volatile u8 = destination;
+    for (0..size) |index| out[index] = @truncate(@as(c_uint, @bitCast(byte)));
+    return destination;
+}
+
+export fn memmove(destination: [*]u8, source: [*]const u8, size: usize) [*]u8 {
+    if (@intFromPtr(destination) <= @intFromPtr(source)) return memcpy(destination, source, size);
+    const out: [*]volatile u8 = destination;
+    var index = size;
+    while (index != 0) {
+        index -= 1;
+        out[index] = source[index];
+    }
+    return destination;
+}

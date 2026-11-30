@@ -22,13 +22,21 @@ The [Dew source compatibility profile](docs/dew-syntax.md) supports structs, alg
 
 Run `make check-encoders` for the standalone suite covering the broad x86, AArch64, RISC-V, and Wasm encoding APIs. See the [encoder documentation](docs/encoders.md) for dependencies, opcode coverage, and regeneration instructions.
 
-Run the checker with upstream Goose, GCC, GNU BFD ld, LLVM objdump, llvm-mc, llvm-objcopy, GNU readelf, WABT, and a Python environment with the pinned Wasmtime binding.
+Run the checker with upstream Goose, Zig, GCC, GNU BFD ld, LLVM objdump, llvm-mc, llvm-objcopy, GNU readelf, WABT, and a Python environment with the pinned Wasmtime binding.
 
 ```sh
 python3 -m venv build/check-env
 build/check-env/bin/python -m pip install -r requirements-check.txt
 make check PYTHON=build/check-env/bin/python
 ```
+
+The [runtime platform contract](docs/runtime-platform.md) describes how to link native, WASI, and Facet
+commands. The Linux runtime links with no libc on x86-64, AArch64, and RV64.
+`make check-wasm-runtime` runs the linked WASI and Facet commands. `make check-desktop` checks the macOS
+and Windows adapters, and can run the Windows x86-64 command with `WINE=/path/to/wine`.
+
+`make check-bootstrap` compares the current Dew-written lexer and scalar Wasm compiler with the Goose
+bootstrap. The rest of the compiler still builds with Goose.
 
 The checker compares the machine encoders against LLVM's assembler, validates a standalone Wasm module, builds the compiler twice, links and runs the native fixture, runs the Wasm fixture with Wasmtime, compares both with 48 golden bytes, runs the Dew compatibility fixture on both targets, and checks rejection and trap paths. It writes its report and artifacts to `build/`.
 

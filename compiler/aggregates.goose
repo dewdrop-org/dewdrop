@@ -183,6 +183,9 @@ recursive fn resolve_type(type_index: i64, environment: ResolveContext) -> i64 {
     if word == "Array" && syntax.count == 1 {
         return construct_array_type(resolve_type(syntax.arguments[0], environment), token);
     }
+    if word == "Ref" && syntax.count == 1 {
+        return construct_reference_type(resolve_type(syntax.arguments[0], environment), token);
+    }
     for index in environment.count {
         if spelling(environment.names[index]) != word { continue; }
         if syntax.count != 0 { fail(token, "type parameter cannot take arguments"); }

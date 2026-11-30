@@ -409,7 +409,7 @@ fn for_statement(token: i64) {
     if iterable < 0 { fail(token, "iterable has no value"); }
     let element = array_element(values[iterable].ty);
     if element == 0 { fail(token, "for requires a scalar array"); }
-    let length = call(rt_array_length, Int, [iterable], token);
+    let length = call(array_length(element), Int, [iterable], token);
     let outer = bindings.len;
     bindings.push(Binding { name: -1, value: constant(0, token), mutable: true });
     let state = snapshot(bindings.len);
@@ -431,7 +431,7 @@ fn for_statement(token: i64) {
     connect(done, snapshot(state.count), token);
     saved_values.resize(state.first + state.count);
     begin_block(body);
-    let value = call(rt_get, element, [iterable, index], token);
+    let value = call(array_get(element), element, [iterable, index], token);
     bind_pattern(item, value, state.count);
     loops.push(Loop { header: latch, leave: done, bindings: state.count });
     block_value(0);

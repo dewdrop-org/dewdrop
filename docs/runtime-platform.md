@@ -1,0 +1,68 @@
+# Dewdrop runtime platform contract
+
+Dewdrop's checked runtime owns root layout and extents, scratch and aggregate lifetimes,
+callback permits, code leases, trap messages, and staged output. Platform bindings
+provide these services to that runtime.
+
+| Service | Contract |
+| --- | --- |
+| Reserve memory | Reserve a zero-filled, 64 KiB-granular region as data or future code. The address must remain stable through commit and use. The matching release returns the whole reservation to the platform. |
+| Commit memory | Make an aligned subrange of a reservation accessible for reading and writing. Code preparation uses this service before publication. |
+| Publish code | Synchronize the instruction cache where necessary and transition prepared code from writable to executable. The runtime publishes each reservation once and keeps it alive while leased. |
+| Write | Write an entire byte span to stdout or stderr, retrying partial writes and interruptions. Report failure if the span cannot be written. |
+| Exit | Terminate the process with the supplied status. Traps exit with status 70. |
+| Spawn probe | Run one callback on a foreign thread and wait for it to finish. The checker uses this service to verify that a callback permit cannot cross threads. Normal programs never spawn a thread through the runtime. |
+
+Native startup supplies the arguments and establishes a per-thread identity for
+the callback gate. Linux provides its own `_start` and uses five common syscalls
+for reservation, protection, release, output, and termination. x86-64 setup uses
+`arch_prctl` to install the owner thread key. RV64 publication uses
+`riscv_flush_icache` so code remains valid across migration. The Linux foreign
+thread probe lives in the checker. Buffer copies, zeroing, integer formatting, profile validation,
+and compiler passes live outside the platform files.
+
+In Wasm, reservation and commit are bounded linear-memory operations. Native
+code publication is unavailable, and the standard command profile has one
+execution thread. A host that exposes an embedder callback is responsible for
+maintaining its own thread and reentrancy boundary.
+
+The Goose bootstrap driver keeps argument processing, source I/O, diagnostics,
+and artifact writes in `compiler/driver.goose` and `compiler/host_io.goose`. The
+Dew-written compiler slice accepts source bytes and returns artifact bytes through
+host functions. Its lexer and constant unsigned-integer Wasm compiler have
+differential checks against the Goose bootstrap.
+
+## Linking commands
+
+```sh
+mise install
+make
+build/dewdrop x86_64 fixtures/scalars.dew build/scalars.o
+python3 scripts/link_native.py linux-x86_64 build/scalars.o build/scalars
+build/dewdrop wasm32 fixtures/scalars.dew build/scalars.wasm
+python3 scripts/link_wasm.py build/scalars.wasm build/scalars-wasi.wasm
+wasmtime build/scalars-wasi.wasm
+```
+
+The native linker also takes `linux-aarch64`, `linux-riscv64`, `macos-x86_64`,
+`macos-aarch64`, `windows-x86_64`, and `windows-aarch64` for objects of the matching
+architecture. macOS links libSystem and uses `MAP_JIT` for code publication.
+Windows imports kernel32 and publishes code with `VirtualProtect` and
+`FlushInstructionCache`. Dew's x86-64 functions use the System V ABI on Windows,
+so foreign Win32 functions need a shim that receives Dew arguments and calls the
+Win32 function with the system ABI.
+[Apple JIT documentation](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon)
+[Win32 VirtualProtect documentation](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect)
+
+`link_wasm.py` uses WABT and Binaryen to compose the application with the runtime.
+It binds `fd_write` and `proc_exit` in WASI Preview 1. Pass `--facet` to select the
+Facet 0.1 host binding. Both builds expose the same command entry point and
+use linear memory for memory services.
+[WASI Preview 1 specification](https://github.com/WebAssembly/WASI/tree/main/legacy/preview1)
+[Facet 0.1 specification](https://github.com/jtenner/facet-spec/blob/becd879ae05c9b44d107ba0fb31c24f43fb521c8/SPEC.md)
+
+`make check` and `make check-cross` audit that linked Linux fixtures have no
+program interpreter or dynamic dependencies. `make check-wasm-runtime` runs
+golden output and trap paths under Wasmtime with both bindings.
+`make check-desktop` inspects the macOS and Windows imports and runs fixtures on
+a matching host or on x86-64 Wine when supplied.

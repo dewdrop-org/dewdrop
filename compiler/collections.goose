@@ -26,9 +26,24 @@ fn array_element(ty: i64) -> i64 {
     0
 }
 
+fn scalar_array_element(ty: i64) -> bool {
+    return ty == Int || ty == Signed || ty == Bool || ty == ByteType || ty == Int64 || ty == UInt64;
+}
+
+fn construct_reference_type(element: i64, token: i64) -> i64 {
+    if !scalar_array_element(element) { fail(token, "Ref requires a scalar array element type"); }
+    return ArrayRefBase + element;
+}
+
+fn array_width(element: i64) -> i64 { return if wide_scalar(element) { 2 } else { 1 }; }
+fn array_get(element: i64) -> i64 { return if wide_scalar(element) { rt_get64 } else { rt_get }; }
+fn array_set(element: i64) -> i64 { return if wide_scalar(element) { rt_set64 } else { rt_set }; }
+fn array_push(element: i64) -> i64 { return if wide_scalar(element) { rt_push64 } else { rt_push }; }
+fn array_length(element: i64) -> i64 { return if wide_scalar(element) { rt_array_length64 } else { rt_array_length }; }
+
 fn construct_array_type(element: i64, token: i64) -> i64 {
-    if element != Int && element != Signed && element != Bool {
-        fail(token, "the scalar array profile supports I32, U32, and Bool");
+    if !scalar_array_element(element) && !array_reference(element) {
+        fail(token, "array elements require a supported integer, Bool, or Ref type");
     }
     for shape, index in shapes {
         if shape.declaration == ScalarArrayShape && shape.arguments[0] == element {
@@ -141,11 +156,16 @@ fn array_expression(hint: i64, token: i64) -> i64 {
             owner = alloc_value(ty, token);
         }
         require_type(item, array_element(ty), token);
-        call(rt_push, 0, [owner, item], token);
+        call(array_push(array_element(ty)), 0, [owner, item], token);
         if !accept(",") { expect("]"); break; }
     }
     if owner < 0 { fail(token, "empty array requires an expected element type"); }
     owner
+}
+
+fn borrow_array_element(owner: i64, index: i64, element: i64, token: i64) -> i64 {
+    let ty = construct_reference_type(element, token);
+    return call(rt_array_ref, ty, [owner, index, constant(array_width(element), token)], token);
 }
 
 fn array_index() -> i64 {

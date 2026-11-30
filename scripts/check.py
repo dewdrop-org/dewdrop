@@ -16,7 +16,7 @@ import tempfile
 import time
 
 import wasmtime
-from check_cross import HOST as NATIVE_REGISTER_HOST
+from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, runtime_commands
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,10 +31,6 @@ SIMD_LANES = ROOT / "fixtures/simd-lanes.dew"
 SIMD_FP16 = ROOT / "fixtures/simd-fp16.dew"
 WASM_HOST = ROOT / "runtime/wasm_host.py"
 BUILD = ROOT / "build"
-LINK_FLAGS = (
-    "-std=c11", "-O2", "-march=x86-64", "-Wall", "-Wextra", "-Werror",
-    "-fuse-ld=bfd", "-Wl,--build-id=none", "-pthread", "runtime/native.c", "runtime/bridge.S",
-)
 
 COMPILE_FAILURES = {
     "simd_reinterpret_value": (
@@ -52,6 +48,22 @@ COMPILE_FAILURES = {
     "simd_half_lane": (
         "fn bad()->F32 { return simd_extract(reinterpret<F16x8>(simd_v128(0u64, 0u64)), 8); }",
         "SIMD lane index is out of range",
+    ),
+    "borrow_without_element": (
+        "fn bad(a:Array<U32>)->U32 { &a; return 0; }", "expected an indexed array element after &",
+    ),
+    "borrow_immutable_byte": (
+        'fn bad()->U32 { &"x"[0]; return 0; }', "cannot borrow an immutable byte sequence",
+    ),
+    "foreign_reference": (
+        "extern fn borrow_here(x:Ref<U32>)->U32;", "foreign and exported parameters must be scalar",
+    ),
+    "exported_reference": (
+        "export fn borrow_here()->Ref<U32> { let a:Array<U32> = [1]; array_ref(a, 0) }",
+        "foreign and exported results must be scalar",
+    ),
+    "wrong_reference_type": (
+        "fn wrong(a:Array<I32>, r:Ref<U32>)->U32 { ref_set(r, a[0]); return 0; }", "type mismatch",
     ),
     "simd_lane": ("fn bad()->u32 { return simd_extract(simd_splat(1), 4); }", "U32x4 lane must be in 0..3"),
     "simd_foreign": ("extern fn bad(value:U32x4)->u32;", "foreign and exported parameters must be scalar"),
@@ -255,10 +267,19 @@ RUNTIME_FAILURES = {
         "export fn run(mode:u32)->u32 { append(a, 256); return 0; }",
         "assertion failed",
     ),
-    "array_capacity": (
-        "export fn run(mode:u32)->u32 { let a = array(); var i = 0; "
-        "while i < 257 { array_push(a, i); i = i + 1; } return 0; }",
-        "array capacity exhausted",
+    "array_gap": (
+        "export fn run(mode:u32)->u32 { let a = array(); a[1] = 99; return 0; }",
+        "array index out of bounds",
+    ),
+    "expired_element_reference": (
+        "fn temporary()->Ref<U32> { let a:Array<U32> = [7]; return &a[0]; } "
+        "export fn run(mode:u32)->u32 { let r = temporary(); let reused:Array<U32> = [42]; "
+        "assert(ref_get(array_ref(reused, 0)) == 42); return ref_get(r); }",
+        "expired array reference",
+    ),
+    "borrow_out_of_bounds": (
+        "export fn run(mode:u32)->u32 { let a:Array<U32> = [7]; &a[1]; return 0; }",
+        "array index out of bounds",
     ),
     "scratch_capacity": (
         "export fn run(mode:u32)->u32 { var i = 0; "
@@ -317,9 +338,16 @@ class Checker:
             self.output.append(f"- {target} compiler. {telemetry}.")
         return output, sample
 
-    def link(self, obj, name):
+    def link(self, obj, name, *extra):
         output = self.work / name
-        _, _, sample = self.run(self.args.cc, *LINK_FLAGS, obj, "-o", output, measured=True)
+        if name in ("hard_slice", "repeat"):
+            extra = (*extra, *CALLBACK_HOST)
+        _, _, sample = self.run(self.args.cc, *C_FLAGS, "-march=x86-64", "-fuse-ld=bfd",
+                                *LINK_FLAGS, *self.native_runtime, *extra, obj, "-o", output,
+                                measured=True)
+        headers, _, _ = self.run(self.args.readelf, "-ldW", output)
+        symbols, _, _ = self.run(self.args.readelf, "-sW", output)
+        check_freestanding(headers, symbols)
         return output, sample
 
     def check_streaming_lexer(self):
@@ -415,6 +443,17 @@ class Checker:
         if out or b"execution lease is closed" not in err:
             raise AssertionError(f"closed lease: {out!r} {err!r}")
 
+    def check_growable_arrays(self):
+        source = ROOT / "fixtures" / "growable-arrays.dew"
+        obj, _ = self.compile(source, "growable-arrays", "x86_64")
+        exe, _ = self.link(obj, "growable-arrays")
+        wasm, _ = self.compile(source, "growable-arrays", "wasm32")
+        self.run(self.args.wasm_validate, wasm)
+        for command in ((exe,), (sys.executable, WASM_HOST, wasm)):
+            out, err, _ = self.run(*command, status=42)
+            if out or err:
+                raise AssertionError(f"unexpected array fixture output: {out!r} {err!r}")
+
     def check_unaligned(self):
         source = self.file(
             "unaligned",
@@ -507,8 +546,7 @@ class Checker:
         host.write_text("#include <stdint.h>\n"
                         "double dh_mix(float a, uint64_t b, double c, int64_t d) {\n"
                         "    return b == UINT64_MAX && d == -9 ? a + c : 0.0;\n}\n")
-        exe = self.work / "scalar-ffi"
-        self.run(self.args.cc, *LINK_FLAGS, host, obj, "-o", exe)
+        exe, _ = self.link(obj, "scalar-ffi", host)
         self.run(exe, status=42)
 
     def check_review_regressions(self):
@@ -520,10 +558,7 @@ class Checker:
         self.run(native, status=42)
         self.run(sys.executable, WASM_HOST, wasm, status=42)
         obj, _ = self.compile(ROOT / "fixtures/native-registers.dew", "native-registers", "x86_64")
-        host = self.work / "native-register-host.c"
-        host.write_text(NATIVE_REGISTER_HOST)
-        exe = self.work / "native-registers"
-        self.run(self.args.cc, *LINK_FLAGS, host, obj, "-lm", "-o", exe)
+        exe, _ = self.link(obj, "native-registers", REGISTER_HOST)
         self.run(exe, status=42)
 
     def check_ir_proofs(self):
@@ -584,10 +619,9 @@ class Checker:
         obj, _ = self.compile(source, "rounded", "x86_64")
         rounding = self.work / "rounding.c"
         rounding.write_text("#include <xmmintrin.h>\n"
-                            "__attribute__((constructor)) static void upward(void) {\n"
+                            "void dh_before_run(void) {\n"
                             "    _MM_SET_ROUNDING_MODE(_MM_ROUND_UP);\n}\n")
-        native = self.work / "rounding"
-        self.run(self.args.cc, *LINK_FLAGS, rounding, obj, "-o", native)
+        native, _ = self.link(obj, "rounding", rounding)
         self.run(native, status=42)
 
     def check_ir_pruning(self):
@@ -720,8 +754,7 @@ class Checker:
             ".globl dh_pass_flag\ndh_pass_flag: movl $256, %edi\njmp dw_decode\n"
             '.section .note.GNU-stack,"",@progbits\n'
         )
-        executable = self.work / "bool-abi"
-        self.run(self.args.cc, *LINK_FLAGS, host, obj, "-o", executable)
+        executable, _ = self.link(obj, "bool-abi", host)
         self.run(executable, status=42)
 
         large = "0." + "0" * 999_999 + "1e1000000"
@@ -817,6 +850,10 @@ class Checker:
                 """, fp16)
 
     def suite(self):
+        self.native_runtime = []
+        for output, command in runtime_commands(self.args.zig, [self.args.cc], "x86_64", self.work):
+            self.run(*command)
+            self.native_runtime.append(output)
         self.run(self.args.goose, "check", "compiler/dewdrop.goose")
         _, _, compiler_build = self.run(
             self.args.goose, "build", "compiler/dewdrop.goose", "-O2", "-o", self.compiler,
@@ -871,6 +908,7 @@ class Checker:
         self.check_simd_and_loops()
         self.check_simd_lanes()
         self.check_unaligned()
+        self.check_growable_arrays()
         self.check_compiler_failures()
         self.check_runtime_failures()
 
@@ -902,7 +940,7 @@ class Checker:
         self.stats[:0] = [
             ("Goose compiler build", *compiler_build),
             ("Native emission", *native_emit),
-            ("Native link including host compilation", *native_link),
+            ("Native link including checker host compilation", *native_link),
             ("Native emission plus link", native_emit[0] + native_link[0], max(native_emit[1], native_link[1])),
             ("Wasm emission", *wasm_emit),
         ]
@@ -919,7 +957,7 @@ class Checker:
             "H10 ABI": "llvm-objdump decoded the object. Native assembly checked six preserved registers and stack alignment. Six-argument source and foreign calls and cyclic edge copies ran correctly.",
             "H11 Capability and entry rejection": "Wasm rejected active code-page operations. Both gates rejected idle, unmarked, and replayed entry. Native also rejected a real foreign thread.",
             "H12 Ownership rejection": "Both compiler profiles rejected a returned tape borrow and a cross-agent owner reference.",
-            "H13 Exhaustion and overflow": "Both profiles rejected a maximal ID, exceeded root, scratch, and array bounds safely, and rejected bad declarations and literals before emission.",
+            "H13 Exhaustion and overflow": "Both profiles rejected a maximal ID, expired references, invalid array indexes, and exhausted root and scratch capacity. Independent arrays grew past 75,000 elements with live references.",
             "H14 Trap handling": "Top-level and callback traps produced zero output. Native exited with 70 and Wasmtime refused a second invocation.",
             "H15 Parser and SSA": "Both verified forward calls, nested control, break/continue, simultaneous edge copies, dominance, and effect order. Invalid forms reported source locations.",
             "H16 Repeatability": "Two independent compiler builds emitted identical ELF objects, linked executables, and Wasm modules. Portable fixture bytes matched both targets.",
@@ -954,7 +992,7 @@ class Checker:
             f"- Source input SHA-256 `{tree.hexdigest()}`.",
             f"- Host {platform.system()} {platform.release()} {platform.machine()}, {platform_cpu}.",
             f"- Compiler bootstrap `{version}`, release build with `-O2`.",
-            f"- Native Linux x86-64 System V ELF64, base ISA, `{compiler}`, `{linker}`, `{decoder}`.",
+            f"- Libc-free native Linux x86-64 System V ELF64, base ISA, `{compiler}`, `{linker}`, `{decoder}`.",
             f"- Wasm multi-memory memory32, WABT `{validator}`, "
             f"Wasmtime `{importlib.metadata.version('wasmtime')}`, Python `{platform.python_version()}`.",
             "- Both guest profiles omit threads, shared capabilities, and blocking waits. Native code-page publication applies to Linux only.",
@@ -997,6 +1035,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--goose", default="goose")
     parser.add_argument("--cc", default="gcc")
+    parser.add_argument("--zig", default="zig")
     parser.add_argument("--wasm-validate", default="wasm-validate")
     parser.add_argument("--wasm2wat", default="wasm2wat")
     parser.add_argument("--objdump", default="llvm-objdump")

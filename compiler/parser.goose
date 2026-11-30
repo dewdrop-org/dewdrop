@@ -29,10 +29,7 @@ fn accept(word: const u8[:]) -> bool {
 }
 
 fn require_token(word: const u8[:]) {
-    if !at(word) {
-        print("expected `", word, "`");
-        fail(token_offset(), "unexpected token");
-    }
+    if !at(word) { fail(token_offset(), "unexpected token", word); }
 }
 
 fn expect(word: const u8[:]) {
@@ -169,13 +166,14 @@ fn builtin(word: const u8[:]) -> bool {
     return word == "append" || word == "load" || word == "borrow" || word == "read" ||
            word == "length" || word == "emit" || word == "size" || word == "align" ||
            word == "offset" || word == "array" || word == "array_get" || word == "array_set" ||
-           word == "array_push" || word == "array_length" || word == "assert" || word == "depth" ||
+           word == "array_push" || word == "array_length" ||
+           word == "array_ref" || word == "ref_get" || word == "ref_set" || word == "assert" || word == "depth" ||
            code_intrinsic(word) || vector_intrinsic(word) != 0 || word == "share" || word == "signed_less";
 }
 
 fn reserved(token: i64) -> bool {
     let word = spelling(token);
-    return builtin(word) || scalar_type(word) != 0 || word == "reinterpret" ||
+    return builtin(word) || scalar_type(word) != 0 || word == "Ref" || word == "reinterpret" ||
            word == "pub" || word == "mut" || word == "impl" || word == "recursive" || word == "enum" || word == "match" || word == "type" || word == "is" ||
            word == "true" || word == "false" || word == "let" || word == "var" ||
            word == "return" || word == "if" || word == "else" || word == "while" ||
@@ -372,7 +370,7 @@ fn declarations() {
         let local = item.kind == Private || item.kind == Public;
         for parameter in item.parameter_count {
             let ty = resolve_type(item.parameter_types[parameter], context);
-            if !local && (is_dynamic(ty) || byte_sequence(ty) || vector_type(ty)) {
+            if !local && (is_dynamic(ty) || byte_sequence(ty) || vector_type(ty) || array_reference(ty)) {
                 fail(item.parameter_names[parameter], "foreign and exported parameters must be scalar");
             }
             if item.receiver && parameter == 0 && ty != context.owner {
@@ -381,7 +379,7 @@ fn declarations() {
             functions[index].parameter_types[parameter] = ty;
         }
         let result = resolve_type(item.result, context);
-        if !local && (byte_sequence(result) || vector_type(result)) { fail(item.name, "foreign and exported results must be scalar"); }
+        if !local && (byte_sequence(result) || vector_type(result) || array_reference(result)) { fail(item.name, "foreign and exported results must be scalar"); }
         if item.kind == Callback && result != Int { fail(item.name, "callback result must be u32"); }
         if is_dynamic(result) && (!local || item.parameter_count == 6) {
             fail(item.name, "dynamic result requires a local signature and a destination parameter");
@@ -469,7 +467,7 @@ fn reduce_operator(pending: PendingOperator, right: i64) -> i64 {
         let zero = scalar_constant(Bool, 0, token);
         return append_instruction(Equal, Bool, [is_null, zero], 0, 0, token);
     }
-    if !integer_type(left_type) && !float_type(left_type) && !(equality && left_type == Bool) {
+    if !integer_type(left_type) && !float_type(left_type) && !(equality && (left_type == Bool || array_reference(left_type))) {
         fail(token, "operator requires scalar operands");
     }
     require_type(right, left_type, token);
@@ -556,6 +554,7 @@ recursive fn unary(hint: i64, soft: bool, write_field: bool = false) -> i64 {
         return append_instruction(Negate, values[value].ty, [value], 0, 0, token);
     }
     if accept("+") { return unary(hint, soft); }
+    if accept("&") { return primary(0, soft, false, token); }
     if accept("!") {
         let value = unary(Bool, soft);
         require_type(value, Bool, token);
@@ -700,26 +699,36 @@ fn intrinsic(token: i64, hint: i64) -> i64 {
     if code_intrinsic(word) { return native_capability(token); }
     let value = expression(1);
     if word == "share" {
-        if owner_reference(values[value].ty) {
+        if owner_reference(values[value].ty) || array_reference(values[value].ty) {
             fail(token, "ordinary owner reference cannot cross agents");
         }
         fail(token, "shared storage is unavailable in this profile");
     }
+    if word == "ref_get" || word == "ref_set" {
+        if value < 0 || !array_reference(values[value].ty) { fail(token, "expected an array element reference"); }
+        let ty = values[value].ty - ArrayRefBase;
+        if word == "ref_get" { return call(if wide_scalar(ty) { rt_ref_get64 } else { rt_ref_get }, ty, [value], token); }
+        expect(",");
+        let replacement = typed_expression(1, ty, true);
+        require_type(replacement, ty, token);
+        return call(if wide_scalar(ty) { rt_ref_set64 } else { rt_ref_set }, ty, [value, replacement], token);
+    }
     let element = if value >= 0 { array_element(values[value].ty) } else { 0 };
     if element == 0 { fail(token, "expected an array"); }
-    if word == "array_length" { return call(rt_array_length, Int, [value], token); }
+    if word == "array_length" { return call(array_length(element), Int, [value], token); }
     expect(",");
     if word == "array_push" {
         let item = typed_expression(1, element, true);
         require_type(item, element, token);
-        return call(rt_push, Int, [value, item], token);
+        return call(array_push(element), Int, [value, item], token);
     }
     let item = array_index();
-    if word == "array_get" { return call(rt_get, element, [value, item], token); }
+    if word == "array_ref" { return borrow_array_element(value, item, element, token); }
+    if word == "array_get" { return call(array_get(element), element, [value, item], token); }
     expect(",");
     let replacement = typed_expression(1, element, true);
     require_type(replacement, element, token);
-    return call(rt_set, element, [value, item, replacement], token);
+    return call(array_set(element), element, [value, item, replacement], token);
 }
 
 fn source_call(token: i64, hint: i64) -> i64 {
@@ -783,7 +792,7 @@ fn emit_source_call(id: i64, input: i64[6], token: i64) -> i64 {
     return if result >= 0 { result } else { returned };
 }
 
-fn primary(hint: i64, soft: bool, write_field: bool) -> i64 {
+fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
     let token = token_offset();
     var value = -1;
     if lexer.current.kind == StringLiteral || lexer.current.kind == BytesLiteral {
@@ -830,7 +839,22 @@ fn primary(hint: i64, soft: bool, write_field: bool) -> i64 {
     }
     while value >= 0 && (soft || !new_line()) {
         if at(".") {
-            if byte_sequence(values[value].ty) {
+            let element = array_element(values[value].ty);
+            if element > 0 {
+                expect(".");
+                let member = name();
+                let word = spelling(member);
+                if word == "len" || word == "length" {
+                    value = call(array_length(element), Int, [value], member);
+                } else if word == "push" {
+                    expect("(");
+                    let item = typed_expression(1, element, true);
+                    require_type(item, element, member);
+                    expect(")");
+                    let index = call(array_push(element), Int, [value, item], member);
+                    value = append_instruction(Add, Int, [index, constant(1, member)], 0, 0, member);
+                } else { fail(member, "unknown array member"); }
+            } else if byte_sequence(values[value].ty) {
                 expect(".");
                 expect("len");
                 value = byte_length(value, token);
@@ -838,6 +862,7 @@ fn primary(hint: i64, soft: bool, write_field: bool) -> i64 {
         }
         else if accept("[") {
             if byte_sequence(values[value].ty) {
+                if borrow >= 0 { fail(borrow, "cannot borrow an immutable byte sequence"); }
                 let index = array_index();
                 expect("]");
                 if !new_line() && at("=") { fail(token_offset(), "byte sequences are immutable"); }
@@ -851,16 +876,18 @@ fn primary(hint: i64, soft: bool, write_field: bool) -> i64 {
             if element == 0 { fail(token_offset(), "indexing requires an array"); }
             let index = array_index();
             expect("]");
+            if borrow >= 0 { return borrow_array_element(value, index, element, borrow); }
             if !new_line() && accept("=") {
                 if !write_field { fail(token, "an index assignment must be a block item"); }
                 let replacement = typed_expression(1, element, false);
                 require_type(replacement, element, token);
-                call(rt_set, 0, [value, index, replacement], token);
+                call(array_set(element), 0, [value, index, replacement], token);
                 return unit_value(token);
             }
-            value = call(rt_get, element, [value, index], token);
+            value = call(array_get(element), element, [value, index], token);
         } else { break; }
     }
+    if borrow >= 0 { fail(borrow, "expected an indexed array element after &"); }
     value
 }
 

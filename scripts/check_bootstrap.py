@@ -1,0 +1,155 @@
+"""Compare the Dew bootstrap lexer and scalar Wasm slice with the Goose compiler."""
+
+import argparse
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "runtime"))
+from wasm_host import Host
+
+
+PROBES = """
+extern fn token_seen(first: U32, stop: U32, kind: U32, line_break: Bool) -> U32;
+export fn lex_probe(at: U32, limit: U32) -> U32 {
+    let token = next_token(at, limit);
+    token_seen(token.start, token.end, token.kind, token.line_break);
+    token.end
+}
+export fn brace_probe(at: U32, limit: U32) -> U32 {
+    match brace_end(at, limit) {
+        Closed(stop) => { token_seen(at, stop, 1, false) };
+        Unclosed => { token_seen(at, limit, 2, false) };
+        UnterminatedQuote(opening) => { token_seen(opening, 0, 3, false) };
+    }
+}
+export fn location_probe(at: U32) -> U32 {
+    let (line, column) = token_location(at);
+    token_seen(line, column, 0, false)
+}
+"""
+
+
+class Stage(Host):
+    def __init__(self, path):
+        self.source = b""
+        self.output_bytes = bytearray()
+        self.token = None
+        super().__init__(path)
+
+    def host_source_byte(self, _caller, offset):
+        return self.source[offset]
+
+    def host_artifact_word(self, _caller, byte):
+        self.output_bytes.append(byte)
+        return 0
+
+    host_artifact_byte = host_artifact_word
+
+    def host_token_seen(self, _caller, first, stop, kind, line_break):
+        self.token = first, stop, kind, line_break
+        return 0
+
+    def call(self, name, *args):
+        result = self.instance.exports(self.store)[name](self.store, *args)
+        assert self.top == 0 and not self.armed and self.recursion == 0
+        return result
+
+    def compile(self, source):
+        self.source = source
+        self.output_bytes.clear()
+        status = self.call("compile_scalar", len(source))
+        return status, bytes(self.output_bytes)
+
+
+def action(*args):
+    result = subprocess.run(args, cwd=ROOT, capture_output=True, timeout=90)
+    if result.returncode:
+        raise AssertionError(f"{args!r} failed: {(result.stdout + result.stderr).decode(errors='replace')}")
+    return result.stdout
+
+
+def check_lexer(stage, oracle, directory):
+    edge = directory / "tokens.dew"
+    edge.write_bytes(b'var _first = 123_000u32; 1.5e-20F64 ... .. :: -> => == != <= >= << >> '
+                     b'&& || ** // } { "\r\n b"sl\\\"ash" "unterminated\rbranch\n'
+                     + b" " * 65520 + b"token_crossing_the_window /* punctuation */\r\n")
+    corpus = (*sorted((ROOT / "fixtures").glob("*.dew")), ROOT / "fixtures/hard_slice.dw", edge)
+    for source in corpus:
+        stage.source = source.read_bytes()
+        original = action(oracle, source).splitlines()
+        offset = 0
+        for line in original:
+            expected = tuple(map(int, line.split()))
+            offset = stage.call("lex_probe", offset, len(stage.source))
+            assert stage.token == expected, (source, stage.token, expected)
+        assert stage.token[2] == 4 and offset == len(stage.source)
+
+    for source, expected in (
+        (b'{a { b"\\\"}" } // }\n }tail', (1, 21, 1, 0)),
+        (b'{ { }', (1, 5, 2, 0)),
+        (b'{ "unterminated\r}', (2, 0, 3, 0)),
+    ):
+        stage.source = source
+        stage.call("brace_probe", 1, len(source))
+        assert stage.token == expected, (source, stage.token, expected)
+    stage.source = b"a\r\nb\rc\nxyz"
+    for offset, expected in ((0, (1, 1)), (3, (2, 1)), (5, (3, 1)), (10, (4, 4))):
+        stage.call("location_probe", offset)
+        assert stage.token == (*expected, 0, 0)
+    return len(corpus)
+
+
+def check_scalar(stage, compiler, directory):
+    inputs = ("0", "63", "64", "127", "128", "8_191", "8192u32", "16_383U", "16384",
+              "0u32 - 1", "0 - 63", "0 - 64", "0 - 65", "2147483647", "2147483648u32",
+              "4294967295", "4294967295u32 + 1", "2 + 3 * 9", "(2 + 3) * 9",
+              "91 % 17 + 89 / 5", "64 >> 33 | 12 ^ 1 & 7", "3 << (2 + 1)")
+    rng = random.Random(30401)
+    inputs += tuple(f"{rng.getrandbits(32)}u32 {rng.choice(('+', '-', '*', '^', '|', '&'))} "
+                    f"{rng.getrandbits(32)}u32" for _ in range(40))
+    source = directory / "scalar.dew"
+    object_path = directory / "expected.wasm"
+    header = "pub fn main() -> U32 {\r\n  // expression\r\n  return "
+    cases = [(header + expression + ";\n}\n").encode() for expression in inputs]
+    long_name = "variable_length_symbol_" * 7
+    cases.extend((
+        b"export fn run(mode:U32)->u32 { return 42; }",
+        b"pub fn arithmetic()->u32 { (7 + 3) * 2 }",
+        f"export fn {long_name}(input:U32)->U32 {{ 3 + 65_536 }}".encode(),
+    ))
+    for case in cases:
+        source.write_bytes(case)
+        action(compiler, "wasm32", source, object_path)
+        assert stage.compile(case) == (0, object_path.read_bytes()), case
+    for expression in ("1 / 0", "1__2", "12_u32", "4294967296", "1i32", "1.5", "(1", ""):
+        assert stage.compile((header + expression + ";\n}\n").encode()) == (1, b""), expression
+    return len(cases)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--goose", default="goose")
+    parser.add_argument("--compiler", default=ROOT / "build" / "dewdrop")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="dewdrop-bootstrap-") as temporary:
+        directory = Path(temporary)
+        source = directory / "stage1.dew"
+        output = directory / "stage1.wasm"
+        oracle = directory / "lexer"
+        stage_sources = [ROOT / "self_host" / name for name in ("lexer.dew", "scalar_wasm.dew")]
+        source.write_text("\n".join(p.read_text() for p in stage_sources) + PROBES)
+        action(args.goose, "build", "compiler/check_bootstrap_lexer.goose", "-O2", "-o", oracle)
+        action(args.compiler, "wasm32", source, output)
+        stage = Stage(output)
+        lexed = check_lexer(stage, oracle, directory)
+        binaries = check_scalar(stage, args.compiler, directory)
+    print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules")
+
+
+if __name__ == "__main__":
+    main()

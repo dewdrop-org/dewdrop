@@ -1,10 +1,10 @@
 """Wasmtime host for the Stage 1 Dewdrop profile."""
 
 import argparse
-import struct
 import sys
 import threading
-from dataclasses import dataclass
+from array import array
+from dataclasses import dataclass, field
 
 import wasmtime
 
@@ -26,6 +26,22 @@ class Root:
     capacity: int = 0
 
 
+@dataclass
+class Slot:
+    words: array = field(default_factory=lambda: array("I"))
+    serial: int = 1
+    has_references: bool = False
+    growable: bool = False
+
+    def invalidate_references(self):
+        if not self.has_references:
+            return
+        if self.serial == (1 << 26) - 1:
+            trap("array reference identity exhausted")
+        self.serial += 1
+        self.has_references = False
+
+
 def trap(reason):
     raise wasmtime.Trap(reason)
 
@@ -45,8 +61,8 @@ class Host:
         self.top = 0
         self.recursion = 0
         self.exit_code = 0
-        self.lengths = [0] * ARRAYS
-        self.arena_lengths = []
+        self.scratch = [Slot() for _ in range(ARRAYS)]
+        self.arena = []
         self.armed = []
         self.output = bytearray()
         self.owner = threading.get_ident()
@@ -104,7 +120,7 @@ class Host:
         if self.running or threading.get_ident() != self.owner:
             raise RuntimeError("invalid invocation context")
         self.running = True
-        self.arena_lengths.clear()
+        self.arena.clear()
         try:
             exports = self.instance.exports(self.store)
             entry = exports.get("run")
@@ -191,57 +207,48 @@ class Host:
     def rt_restore(self, _caller, mark):
         if mark > self.top:
             trap("invalid scratch mark")
-        self.top = mark
+        while self.top != mark:
+            self.top -= 1
+            self.scratch[self.top].words = array("I")
         return 0
 
     def rt_array(self, _caller):
         if self.top == ARRAYS:
             trap("scratch capacity exhausted")
         handle = self.top
-        self.lengths[handle] = 0
+        slot = self.scratch[handle]
+        slot.invalidate_references()
+        slot.growable = True
         self.top += 1
         return handle
 
-    def bounds(self, handle):
+    def slot(self, handle):
         arena = bool(handle & ARENA_HANDLE)
-        lengths = self.arena_lengths if arena else self.lengths
         index = handle & (ARENA_HANDLE - 1)
-        if index >= (len(lengths) if arena else self.top):
+        if index >= (len(self.arena) if arena else self.top):
             trap("expired aggregate handle" if arena else "expired array handle")
-        return lengths, index
-
-    @staticmethod
-    def address(caller, handle, offset=0):
-        name = "$arena" if handle & ARENA_HANDLE else "$scratch"
-        index = handle & (ARENA_HANDLE - 1)
-        return caller[name], (index * ITEMS + offset) * 4
+        return (self.arena if arena else self.scratch)[index]
 
     def rt_object(self, caller, words, arena):
         if words > ITEMS:
             trap("aggregate is too large")
         if arena:
-            if len(self.arena_lengths) == ARENA_SLOTS:
+            if len(self.arena) == ARENA_SLOTS:
                 trap("recursive aggregate arena exhausted")
-            handle = ARENA_HANDLE | len(self.arena_lengths)
-            self.arena_lengths.append(words)
+            handle = ARENA_HANDLE | len(self.arena)
+            self.arena.append(Slot())
         else:
             handle = self.rt_array(caller)
-            self.lengths[handle] = words
-        if words:
-            memory, offset = self.address(caller, handle)
-            memory.write(caller, bytes(words * 4), offset)
+        slot = self.slot(handle)
+        slot.growable = False
+        slot.words = array("I", [0]) * words
         return handle
 
-    def copy_words(self, caller, dest, offset, src, origin, words):
-        if words:
-            source, start = self.address(caller, src, origin)
-            target, destination = self.address(caller, dest, offset)
-            target.write(caller, source.read(caller, start, start + words * 4), destination)
-
-    def rt_region(self, caller, dest, offset, src, origin, words):
-        if offset + words > self.array_length(dest) or origin + words > self.array_length(src):
+    def rt_region(self, _caller, dest, offset, src, origin, words):
+        target, source = self.slot(dest).words, self.slot(src).words
+        if offset + words > len(target) or origin + words > len(source):
             trap("invalid aggregate field extent")
-        self.copy_words(caller, dest, offset, src, origin, words)
+        target[offset:offset + words] = source[origin:origin + words]
         return 0
 
     @staticmethod
@@ -270,49 +277,116 @@ class Host:
         return pow(base, exponent, 1 << 32)
 
     def rt_array_length(self, _caller, handle):
-        return self.array_length(handle)
+        return len(self.slot(handle).words)
 
-    def array_length(self, handle):
-        lengths, slot = self.bounds(handle)
-        return lengths[slot]
+    def rt_array_length64(self, _caller, handle):
+        return len(self.slot(handle).words) // 2
 
-    def rt_replace(self, caller, dest, src):
-        lengths, slot = self.bounds(dest)
-        length = self.array_length(src)
+    def rt_replace(self, _caller, dest, src):
+        target, source = self.slot(dest), self.slot(src)
         if dest != src:
-            self.copy_words(caller, dest, 0, src, 0, length)
-        lengths[slot] = length
+            if target.growable:
+                target.invalidate_references()
+            target.words = source.words[:]
         return dest
 
     def rt_copy(self, caller, src):
-        words = self.array_length(src)
-        dest = self.rt_object(caller, words, 1) if src & ARENA_HANDLE else self.rt_array(caller)
+        source = self.slot(src)
+        dest = self.rt_array(caller) if source.growable else self.rt_object(caller, len(source.words), src & ARENA_HANDLE)
         return self.rt_replace(caller, dest, src)
 
-    def rt_get(self, caller, handle, index):
-        if index >= self.array_length(handle):
+    @staticmethod
+    def word_offset(slot, index, width):
+        if index >= len(slot.words) // width:
             trap("array index out of bounds")
-        memory, offset = self.address(caller, handle, index)
-        return struct.unpack("<I", memory.read(caller, offset, offset + 4))[0]
+        return index * width
 
-    def rt_set(self, caller, handle, index, value):
-        if index >= self.array_length(handle):
-            trap("array index out of bounds")
-        self.store_item(caller, handle, index, value)
+    @staticmethod
+    def read_element(slot, offset, width):
+        value = slot.words[offset]
+        return value if width == 1 else value | (slot.words[offset + 1] << 32)
+
+    @staticmethod
+    def write_element(slot, offset, value, width):
+        slot.words[offset] = value & U32_MAX
+        if width == 2:
+            slot.words[offset + 1] = value >> 32
         return value
 
-    def store_item(self, caller, handle, index, value):
-        memory, offset = self.address(caller, handle, index)
-        memory.write(caller, struct.pack("<I", value), offset)
+    def rt_get(self, _caller, handle, index):
+        slot = self.slot(handle)
+        return self.read_element(slot, self.word_offset(slot, index, 1), 1)
 
-    def rt_push(self, caller, handle, value):
-        lengths, slot = self.bounds(handle)
-        length = lengths[slot]
-        if length == ITEMS:
-            trap("array capacity exhausted")
-        self.store_item(caller, handle, length, value)
-        lengths[slot] += 1
-        return length
+    def rt_set(self, _caller, handle, index, value):
+        slot = self.slot(handle)
+        if slot.growable and index == len(slot.words) // 1:
+            self.push(handle, value, 1)
+            return value
+        return self.write_element(slot, self.word_offset(slot, index, 1), value, 1)
+
+    def rt_get64(self, _caller, handle, index):
+        slot = self.slot(handle)
+        return self.read_element(slot, self.word_offset(slot, index, 2), 2)
+
+    def rt_set64(self, _caller, handle, index, value):
+        slot = self.slot(handle)
+        if slot.growable and index == len(slot.words) // 2:
+            self.push(handle, value, 2)
+            return value
+        return self.write_element(slot, self.word_offset(slot, index, 2), value, 2)
+
+    def push(self, handle, value, width):
+        slot = self.slot(handle)
+        offset = len(slot.words)
+        if not slot.growable or offset > U32_MAX - width:
+            trap("array storage exhausted")
+        try:
+            slot.words.append(value & U32_MAX)
+            if width == 2:
+                slot.words.append(value >> 32)
+        except MemoryError:
+            trap("array storage exhausted")
+        return offset // width
+
+    def rt_push(self, _caller, handle, value):
+        return self.push(handle, value, 1)
+
+    def rt_push64(self, _caller, handle, value):
+        return self.push(handle, value, 2)
+
+    def rt_array_ref(self, _caller, handle, index, width):
+        slot = self.slot(handle)
+        if not slot.growable or width not in (1, 2):
+            trap("invalid array reference")
+        self.word_offset(slot, index, width)
+        slot.has_references = True
+        return (((slot.serial << 6) | handle) << 32) | index
+
+    def reference(self, reference, width):
+        identity, index = reference >> 32, reference & U32_MAX
+        handle = identity & (ARRAYS - 1)
+        if handle >= self.top:
+            trap("expired array reference")
+        slot = self.scratch[handle]
+        if not slot.growable or not slot.has_references or slot.serial != identity >> 6:
+            trap("expired array reference")
+        return slot, self.word_offset(slot, index, width)
+
+    def rt_ref_get(self, _caller, reference):
+        slot, offset = self.reference(reference, 1)
+        return self.read_element(slot, offset, 1)
+
+    def rt_ref_set(self, _caller, reference, value):
+        slot, offset = self.reference(reference, 1)
+        return self.write_element(slot, offset, value, 1)
+
+    def rt_ref_get64(self, _caller, reference):
+        slot, offset = self.reference(reference, 2)
+        return self.read_element(slot, offset, 2)
+
+    def rt_ref_set64(self, _caller, reference, value):
+        slot, offset = self.reference(reference, 2)
+        return self.write_element(slot, offset, value, 2)
 
     def rt_assert(self, _caller, condition):
         if not condition:

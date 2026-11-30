@@ -41,7 +41,7 @@ pub fn main() -> I32 {
 | Blocks and scalars | Newline-delimited items, tail expressions, `let mut`, assignments, `return`, `U8`, `I32`, `U32`, `I64`, `U64`, `F32`, `F64`, `Bool`, and `Unit`. Literals support decimal separators and explicit suffixes. Semicolons and lower-case integer and float names are accepted. |
 | Structs | Named and contextual construction, field access, `mut` fields, nested inline values, and generic declarations. Concrete methods support `self`, `Self`, instance calls, and type-qualified calls. |
 | Enums | Unit, tuple, and named variants, generic and recursive types, qualified and expected-type constructors, and payload-based inference for qualified generic constructors. A small `.dew` prelude supplies `Option<t>` and `Result<t, e>` when the file leaves those names available. |
-| Products and arrays | Structural tuples with 2–32 fields, nested `let` destructuring, scalar `Array<I32>`, `Array<U32>`, and `Array<Bool>` literals and indexing, and indexed mutation. |
+| Products and arrays | Structural tuples with 2–32 fields, nested `let` destructuring, typed growable arrays, checked element references, and indexed mutation. |
 | Strings and fixed byte arrays | `String`, `[U8; N]`, escaped literals such as `"line\n"` and `b"\x00\xff"`, contextual `[0, 255]` initializers, `.len`, and checked byte indexing. |
 | SIMD | Raw `V128` values, bit-preserving reinterpretation, signed and unsigned integer lane views, and `F16x8`, `F32x4`, and `F64x2` floating-point views. |
 | Control flow | `if` and `else if` expressions, imperative `while`, scalar-array `for`, `break` and `continue`, and opt-in `recursive fn`. |
@@ -53,6 +53,33 @@ The parser tracks physical line endings and uses an iterative operator stack for
 Context sets the type of an unsuffixed literal when it supplies a scalar hint. Outside that context, unsuffixed integers default to `I32` in `.dew` and `U32` in `.dw`. Decimal and exponent-form floats default to `F64`. `F32` and `F64` support addition, subtraction, multiplication, division, negation, and comparisons. Signed integer division truncates toward zero. Integer division by zero and signed quotient overflow trap. Integer addition, subtraction, multiplication, and nonnegative exponentiation wrap at the operand width. Before encoding, the compiler folds constant arithmetic, comparisons, shifts, and integer powers. Checks that can trap remain in the instruction stream.
 
 Native floating-point operations follow the host's floating-point environment. Native comparisons are quiet for quiet NaNs and signal invalid operation for signaling NaNs. Native arithmetic folds only when a small dyadic proof establishes an exact, normal, nonzero result under every rounding mode. Native comparisons fold for values that avoid denormal and NaN exceptions. Wasm folding uses Wasm floating-point rules.
+
+## Growable arrays and references
+
+```dew
+let numbers: Array<U32> = [10]
+let first: Ref<U32> = &numbers[0]
+let saved: Array<Ref<U32>> = [first]
+numbers.push(20)
+numbers[numbers.length] = 30
+ref_set(saved[0], 42)
+assert(numbers[0] == 42 && numbers.length == 3)
+```
+
+Each array grows independently as storage permits. It supports `.push(value)`,
+`.length` (also `.len`), checked reads, indexed overwrites, and append by assigning at
+the current length. An index beyond the next element traps. `.push()` returns
+the new length. The existing `array_push(array, value)` returns the index assigned
+to the new element. Arrays can contain `Bool`, `U8`, `I32`, `U32`, `I64`,
+`U64`, and references to those element types.
+
+`&array[index]` and `array_ref(array, index)` create a checked `Ref<T>`. Use `ref_get` and `ref_set`
+to read and write the element, or compare references of the same type with
+`==` and `!=`. A reference follows its element through growth. Array arguments
+are still copied by value. Copying a reference preserves its identity. Rebinding
+a variable leaves references to its previous array valid until that storage's
+owning activation ends. A dereference after the owner expires traps. References
+can pass among Dew functions and live in aggregate fields or arrays.
 
 ## SIMD and loop optimization
 
@@ -78,6 +105,6 @@ Recursive layout edges use checked handles to snapshots in a per-invocation line
 
 A scalar `pub fn` can use the native or Wasm host ABI. A public aggregate signature is usable inside the compilation unit. The fixture hosts invoke scalar `pub fn main()` when a Stage 1 `run` export is absent. Stage 1 roots, exact-layout records, callbacks, and native code-page operations continue to use the [Stage 0 contracts](stage-0.md).
 
-The current compiler covers a single source file. Traits and their implementations, generic impls and method-local generics, derives, closures, module imports, general iterator protocols, functional loop expressions, and package tooling remain outside this compatibility profile. The byte-sequence API provides construction, length, and indexing. Scalar-array storage and match coverage are deliberately bounded. A refutable payload pattern needs a full variant arm or a catchall to prove coverage.
+The current compiler covers a single source file. Traits and their implementations, generic impls and method-local generics, derives, closures, module imports, general iterator protocols, functional loop expressions, and package tooling remain outside this compatibility profile. The byte-sequence API provides construction, length, and indexing. Inline aggregate layouts and match coverage have profile limits. A refutable payload pattern needs a full variant arm or a catchall to prove coverage.
 
 [The executable compatibility fixture](../fixtures/reference.dew) and [the scalar and byte-sequence fixture](../fixtures/scalars.dew) return 42 on both targets. The checker also exercises type and constructor errors, non-exhaustive matches, incompatible pattern bindings, and recursion and arena exhaustion.

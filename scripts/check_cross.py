@@ -8,34 +8,15 @@ import shutil
 import subprocess
 import tempfile
 
+from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, runtime_commands
+
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = (
     "hard_slice.dw", "reference.dew", "scalars.dew", "ir-proofs.dew", "ir-pruning.dew",
     "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
-    "review-regressions.dew", "simd-fp16.dew",
+    "review-regressions.dew", "simd-fp16.dew", "growable-arrays.dew",
 )
-HOST = """\
-#include <fenv.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <string.h>
-extern uint32_t dw_clobber(uint32_t);
-uint32_t dh_tick(uint32_t a) {
-    return dw_clobber(a) == 5u * a + 6u ? a + 7u : 0u;
-}
-double dh_mix(float a, uint64_t b, double c, int64_t d) {
-    return b == UINT64_MAX && d == -9 ? a + c : 0.0;
-}
-float dh_nan(bool signaling) {
-    uint32_t bits = signaling ? 0x7f800001u : 0x7fc00001u;
-    float value;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-uint32_t dh_clear_fp_flags(void) { return feclearexcept(FE_ALL_EXCEPT); }
-bool dh_invalid_fp(void) { return fetestexcept(FE_INVALID) != 0; }
-"""
 
 
 def run(*args, status=0):
@@ -62,13 +43,9 @@ def check_target(args, work, target, qemu):
     cc = [args.zig, "cc", "-target", f"{target}-linux-musl"]
     if not arm:
         cc += ["-mcpu=baseline_rv64"]
-    flags = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread"]
-    host = work / "host.c"
-    host.write_text(HOST)
     shared = []
-    for source in ("runtime/native.c", "runtime/bridge.S"):
-        output = work / f"{target}-{Path(source).stem}.o"
-        run(*cc, *flags, "-c", source, "-o", output)
+    for output, command in runtime_commands(args.zig, cc, target, work):
+        run(*command)
         shared.append(output)
 
     for fixture in FIXTURES:
@@ -99,7 +76,7 @@ def check_target(args, work, target, qemu):
 
         extra = []
         if fixture == "native-registers.dew":
-            extra.append(host)
+            extra.append(REGISTER_HOST)
             if re.search(rb"\bsp\b", body(args, obj, "leaf")):
                 raise AssertionError(f"scalar leaf allocated a stack frame in {obj}")
             pressure = body(args, obj, "pressure")
@@ -108,7 +85,12 @@ def check_target(args, work, target, qemu):
             if not re.search(stack_store, pressure) or vec_store not in pressure or vec_load not in pressure:
                 raise AssertionError(f"register-pressure fixture failed to exercise spills in {obj}")
 
-        run(*cc, *flags, "-static", *shared, *extra, obj, "-lm", "-o", exe)
+        if fixture == "hard_slice.dw":
+            extra.extend(CALLBACK_HOST)
+        run(*cc, *C_FLAGS, *LINK_FLAGS, *shared, *extra, obj, "-o", exe)
+        headers, _ = run(args.readelf, "-ldW", exe)
+        symbols, _ = run(args.readelf, "-sW", exe)
+        check_freestanding(headers, symbols)
         features = ",zvfh=true,zfhmin=true" if half else ""
         if arm:
             command = (qemu, "-cpu", "max", exe) if half else (qemu, exe)
