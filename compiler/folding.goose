@@ -875,8 +875,14 @@ fn verify_rewrites(id: i64, trim: bool, threaded: bool) {
             }
             for input in node.count { verify_emitted_value(operand(node, input), block_id, index); }
             if node.op == Jump {
+                let target = blocks[node.a];
+                invariant(node.b + node.c <= edge_values.len);
                 for edge in node.c {
-                    if live_edge_argument(node, edge) { verify_emitted_value(edge_values[node.b + edge], block_id, index); }
+                    let from = edge_values[node.b + edge];
+                    let to = phi_values[target.phi_first + edge];
+                    invariant(from >= 0 && from < values.len &&
+                              values[to].block_id == node.a && values[from].ty == values[to].ty);
+                    if live_edge_argument(node, edge) { verify_emitted_value(from, block_id, index); }
                 }
             }
         }

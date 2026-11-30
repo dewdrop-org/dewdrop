@@ -89,15 +89,33 @@ fn verify_control_flow(name: i64) {
     close_dominators(dominators, predecessors[..]);
 }
 
+fn extent_of(value: i64, owner: i64) -> bool {
+    let index = values[value].definition;
+    if index < 0 { return false; }
+    let load = tape[index];
+    return load.op == Load32 && load.a == 0 && load.b == roots.len + 1 && operand(load, 0) == owner;
+}
+
 fn check_matches(node: InstructionNode, op: i64, left: i64, right: i64) -> bool {
     if node.op != op || operand(node, 0) != left { return false; }
-    if op == CheckBounds {
-        let extent = values[operand(node, 1)].definition;
-        if extent < 0 { return false; }
-        let load = tape[extent];
-        return load.op == Load32 && load.a == 0 && load.b == roots.len + 1 && operand(load, 0) == right;
-    }
+    if op == CheckBounds { return extent_of(operand(node, 1), right); }
     return right < 0 || operand(node, 1) == right;
+}
+
+fn checked_edge(source: i64, target: i64, op: i64, left: i64, right: i64) -> bool {
+    let branch = tape[blocks[source].end - 1];
+    if branch.op != Branch || branch.a == branch.b { return false; }
+    let test = definition(operand(branch, 0));
+    let taken = branch.a == target;
+    if op == CheckNull { return !taken && test.op == IsNull && operand(test, 0) == left; }
+    if op == CheckBounds {
+        let comparison = if taken { Less } else { GreaterEqual };
+        return test.op == comparison && test.a == 0 && operand(test, 0) == left && extent_of(operand(test, 1), right);
+    }
+    if op != CheckNonZero || test.op != (if taken { NotEqual } else { Equal }) { return false; }
+    let a = operand(test, 0);
+    let b = operand(test, 1);
+    return (a == left && zero_value(b)) || (b == left && zero_value(a));
 }
 
 fn has_check_before(op: i64, left: i64, right: i64, block_id: i64, end: i64) -> bool {
@@ -127,7 +145,7 @@ fn has_dominating_check(op: i64, left: i64, right: i64, block_id: i64, index: i6
         while edge >= 0 {
             let predecessor = predecessors[edge];
             let source = predecessor.block_id;
-            if !seen[source] {
+            if !seen[source] && !checked_edge(source, target, op, left, right) {
                 seen[source] = true;
                 if !has_check_before(op, left, right, source, blocks[source].end) {
                     pending.push(source);
