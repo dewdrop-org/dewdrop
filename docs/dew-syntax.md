@@ -893,21 +893,24 @@ files do not redefine Dew ownership or trap semantics.
 generated multi-memory adapter, and a command adapter. WABT and Binaryen are
 used for composition and dead module-element removal.
 
-The command uses WASI Preview 1 by default. Its runtime imports
-`wasi_snapshot_preview1.fd_write` and `wasi_snapshot_preview1.proc_exit` when
-those services are reached. Explicit function bindings in
-`wasi_snapshot_preview1` also pass through to the engine. For example:
+The command uses WASI Preview 1 by default. Pass `--facet` to select
+Facet 0.1. The Dew-written compiler exposes the raw host declarations through
+`std:wasi` and `std:facet`. For example:
 
 ```dew
-extern "wasi_snapshot_preview1" {
-    fn exit_process(status: U32) -> Unit = "proc_exit"
+import { proc_exit, sched_yield } from "std:wasi";
+
+pub fn main() -> U32 {
+    sched_yield();
+    proc_exit(42);
+    0
 }
 ```
 
-Passing `--facet` selects the Facet 0.1 binding. Its runtime uses
-`facet.stdio_stdout`, `facet.stdio_stderr`, `facet.fd_write_mem32` and
-`facet.proc_exit`. An `extern "facet" { ... }` block can declare other
-Facet function imports using the supported scalar ABI.
+A Facet application can select `abi_version` or `proc_exit` from `std:facet`
+and link with `--facet`. The files declare functions within Dew's current
+foreign ABI of up to six scalar parameters and at most one scalar result.
+Use `std:fs`, `std:time`, and `std:net` for the portable library interfaces.
 
 Both forms export `_start` and `memory`, and the host-I/O memory must be
 memory zero. The command adapter invokes `run(U32) -> U32` when present,

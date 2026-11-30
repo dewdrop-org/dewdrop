@@ -65,6 +65,20 @@ pub fn main() -> I32 {
 }
 ```
 
+`std:wasi` and `std:facet` are declaration-only modules for WASI Preview 1
+and Facet 0.1. Select the host function names directly:
+
+```dew
+import { fd_close, proc_exit } from "std:wasi";
+```
+
+Use the default Wasm command linker for WASI and pass `--facet` for Facet.
+The declarations preserve the host ABI. WASI pointer arguments are byte
+offsets in memory zero. Facet linear-memory calls take an explicit memory
+index. These modules cover functions with up to six scalar parameters and
+zero or one scalar result. Facet operations such as `stdio_stdout` and WASI
+operations such as `path_open` require a wider foreign ABI.
+
 `std:hash` supplies open-addressed maps and sets for `U64` or non-null
 `String` keys. Map values are `U64`. Mutation uses a borrow of the caller's
 array. A put returns whether the key was newly inserted. Lookup accepts a

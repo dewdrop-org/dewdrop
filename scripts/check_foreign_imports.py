@@ -123,11 +123,21 @@ uint32_t increment(uint32_t value) { return value + delta; }
         for namespace in ("wasi_snapshot_preview1", "facet"):
             source = work / f"{namespace}.dew"
             wasi = namespace == "wasi_snapshot_preview1"
-            yield_decl = '    fn yield_now() -> I32 = "sched_yield"\n' if wasi else ""
-            yield_call = "assert(yield_now() == 0); " if wasi else ""
-            source.write_text(f'extern "{namespace}" {{\n{yield_decl}    fn finish(code: U32) -> Unit = "proc_exit"\n'
-                              f'}}\npub fn main() -> U32 {{ {yield_call}finish(42); 1 }}\n')
+            if self_hosted:
+                module = "wasi" if wasi else "facet"
+                check = "sched_yield" if wasi else "abi_version"
+                expected = 0 if wasi else 1
+                source.write_text(f'import {{ {check}, proc_exit }} from "std:{module}";\n'
+                                  f'pub fn main() -> U32 {{ assert({check}() == {expected}); proc_exit(42); 1 }}\n')
+            else:
+                yield_decl = '    fn yield_now() -> I32 = "sched_yield"\n' if wasi else ""
+                yield_call = "assert(yield_now() == 0); " if wasi else ""
+                source.write_text(f'extern "{namespace}" {{\n{yield_decl}    fn finish(code: U32) -> Unit = "proc_exit"\n'
+                                  f'}}\npub fn main() -> U32 {{ {yield_call}finish(42); 1 }}\n')
             compile_source(source, "wasm32", raw)
+            if self_hosted:
+                app = wasmtime.Module.from_file(engine, raw)
+                assert {item.name for item in app.imports if item.module == namespace} == {check, "proc_exit"}
             run(*link_wasm, raw, command, *(() if wasi else ("--facet",)))
             linked = wasmtime.Module.from_file(engine, command)
             if wasi:
@@ -139,9 +149,15 @@ uint32_t increment(uint32_t value) { return value + delta; }
                 def finish(code):
                     raise FacetExit(code)
 
+                def abi_version():
+                    return 1
+
+                def unused(*_):
+                    raise AssertionError("unexpected Facet host call")
+
+                implementations = {"proc_exit": finish, "abi_version": abi_version}
                 for item in linked.imports:
-                    implementation = finish if item.name == "proc_exit" else lambda *_: None
-                    imports.append(wasmtime.Func(store, item.type, implementation))
+                    imports.append(wasmtime.Func(store, item.type, implementations.get(item.name, unused)))
                 instance = wasmtime.Instance(store, linked, imports)
                 try:
                     instance.exports(store)["_start"](store)
