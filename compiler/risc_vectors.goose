@@ -295,17 +295,22 @@ fn risc_step(reg: i64, amount: i64, wide: bool) {
 }
 
 fn risc_reduce_bytes(node: InstructionNode, result: i64) {
-    let sum = node.a == Add;
+    let counting = byte_count_reduction(node.a);
+    let sum = node.a == Add || counting;
     let ptr = risc_work(0);
     let count = risc_work(1);
     let acc = risc_work(2);
     let work = risc_work(3);
     let data = risc_vector_work(0);
     let packed = risc_vector_work(1);
+    let needle = risc_vector_work(2);
     risc_move(ptr, risc_read(operand(node, 0), ptr));
     risc_move(count, risc_read(operand(node, 1), count), false);
     risc_const(acc, 0);
-    if !sum {
+    if counting {
+        risc_const(work, node.a - ByteCountBase);
+        risc_vec_splat(needle, work, 1);
+    } else if !sum {
         risc_const(work, if node.a == BitAnd { 255 as u64 } else { 0 as u64 });
         risc_vec_splat(packed, work, 1);
     }
@@ -315,7 +320,15 @@ fn risc_reduce_bytes(node: InstructionNode, result: i64) {
     // The sum loop can re-enter after switching from e8 to e16.
     if sum { rv_vector_width = 0; }
     risc_vec_mem(data, ptr, 4, true);
-    if sum {
+    if counting && !arm_machine() {
+        rv_vop(24, 0, 0, data, needle); // vmseq.vv v0,data,needle
+        rv_vop(16, 2, work, 0, 16);    // vcpop.m work,v0
+        risc_binary(acc, Add, acc, work, false);
+    } else if sum {
+        if counting {
+            risc_word(0x6e208c00 | needle << 16 | data << 5 | data); // cmeq
+            risc_word(0x6e20b800 | data << 5 | data);                // neg
+        }
         if arm_machine() { risc_word(0x6e303800 | data << 5 | packed); }
         else {
             rv_vop(23, 4, packed, 0, 0);
@@ -342,7 +355,12 @@ fn risc_reduce_bytes(node: InstructionNode, result: i64) {
     let done = risc_cond_jump(Equal, count, risc_zero());
     let scalar = native_text.len;
     risc_mem(work, ptr, 4, 1, true);
-    risc_binary(acc, node.a, acc, work, false);
+    if counting {
+        let literal = risc_address_reg();
+        risc_const(literal, node.a - ByteCountBase);
+        risc_compare(work, Equal, work, literal, false, false);
+    }
+    risc_binary(acc, if sum { Add } else { node.a }, acc, work, false);
     risc_step(ptr, 1, true);
     risc_step(count, -1, false);
     risc_patch_jump(risc_cond_jump(NotEqual, count, risc_zero()), scalar);

@@ -85,6 +85,9 @@ def check_target(args, work, target, qemu, simd_expected):
             asm = body(args, obj, "sum_bytes")
             if (b"uaddlv" if arm else b"vwredsumu.vs") not in asm:
                 raise AssertionError(f"missing SIMD byte reduction in {obj}")
+            count = body(args, obj, "count_x")
+            if (b"cmeq" if arm else b"vcpop.m") not in count:
+                raise AssertionError(f"missing SIMD predicate reduction in {obj}")
             vector_loop = body(args, obj, "vector_loop")
             if re.search(rb"\b(?:ldr|str)\s+q\d+\b|\bv[ls]e8\.v\b", vector_loop):
                 raise AssertionError(f"vector phi loop spilled in {obj}")

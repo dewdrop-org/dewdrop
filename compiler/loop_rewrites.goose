@@ -57,7 +57,7 @@ fn induction_step(update: i64, index: i64, body: BasicBlock) -> u64 {
 fn optimize_while(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i64, token: i64) -> bool {
     if current >= 0 { return false; }
     if blocks.len != prefix.blocks_count + 4 {
-        return !native_target && blocks.len == prefix.blocks_count + 7 &&
+        return blocks.len == prefix.blocks_count + 7 &&
                vectorize_byte_count(prefix, head_id, body_id, done, token);
     }
     let head = blocks[head_id];

@@ -180,19 +180,33 @@ fn native_loop_back(target: i64, condition: i64 = -1) {
 }
 
 fn native_reduce_bytes(node: InstructionNode) {
-    let sum = node.a == Add;
-    let packed = match node.a { Add => 0xd4, BitAnd => 0xdb, BitOr => 0xeb, _ => 0xef };
-    let scalar_op = match node.a {
-        Add => x86::IntegerOp.Add, BitAnd => x86::IntegerOp.And, BitOr => x86::IntegerOp.Or, _ => x86::IntegerOp.Xor
-    };
+    let counting = byte_count_reduction(node.a);
+    let sum = node.a == Add || counting;
+    let packed = if sum { 0xd4 } else { match node.a { BitAnd => 0xdb, BitOr => 0xeb, _ => 0xef } };
+    let scalar_op = if sum { x86::IntegerOp.Add } else { match node.a {
+        BitAnd => x86::IntegerOp.And, BitOr => x86::IntegerOp.Or, _ => x86::IntegerOp.Xor
+    } };
+    let needle = node.a as i64 - ByteCountBase;
     read_native(0, operand(node, 0)); // rax: address of byte header
     read_native(1, operand(node, 1)); // ecx: number of bytes remaining
+    if counting {
+        invariant(x86::mov_imm(native_text, 6, needle * 0x01010101, false));
+        x86::xmm_bits(native_text, 3, 6, false, true);
+        x86::vector_shuffle(native_text, 3, 3, 0);
+        invariant(x86::mov_imm(native_text, 6, 0x01010101, false));
+        x86::xmm_bits(native_text, 4, 6, false, true);
+        x86::vector_shuffle(native_text, 4, 4, 0);
+    }
     if sum { x86::packed(native_text, 0xef, 1, 1); }
     x86::packed(native_text, if node.a == BitAnd { 0x76 } else { 0xef }, 2, 2);
     let vectors = native_text.len;
     x86::arith_imm8(native_text, 7, 1, 16); // cmp ecx,16
     let tail = jump_over(2); // jb
     invariant(x86::vector_memory(native_text, 0, 0, 4, false));
+    if counting {
+        x86::packed(native_text, 0x74, 0, 3); // pcmpeqb
+        x86::packed(native_text, 0xdb, 0, 4); // pand maps matched bytes to one
+    }
     if sum { x86::packed(native_text, 0xf6, 0, 1); } // psadbw against zero
     x86::packed(native_text, packed, 2, 0);
     x86::arith_imm8(native_text, 0, 0, 16, true);
@@ -217,6 +231,10 @@ fn native_reduce_bytes(node: InstructionNode) {
     let done = jump_over(4);
     let scalar = native_text.len;
     invariant(x86::memory(native_text, 6, 0, 4, 1, false)); // movzx esi, byte [rax+4]
+    if counting {
+        native_text.append([0x40, 0x80, 0xfe, needle as u8]); // cmp sil,imm8
+        invariant(x86::setcc(native_text, 4, 6));          // upper bits of esi are zero
+    }
     invariant(x86::alu(native_text, scalar_op, 2, 6));
     x86::arith_imm8(native_text, 0, 0, 1, true);
     x86::arith_imm8(native_text, 5, 1, 1);
