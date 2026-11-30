@@ -1,6 +1,8 @@
 // Rows store an opcode, two input offsets (or literal bits), demand count,
 // last consumer, local home and source type. Constants and parameters are rematerialized.
 // Binding and alias rows carry metadata and do not emit instructions.
+// Object allocation is 6 (storage eliminated) or 8 (retained). Operations
+// 12 through 14 are word store, word load, and object replacement.
 fn value_node(tape: Words, op: U32, left: U32, right: U32, ty: U32) -> U32 {
     let row = tape.length;
     tape.push(op);
@@ -128,8 +130,8 @@ fn canonicalize_nodes(tape: Words) -> U32 {
     var row = 7u32; // skip the scope anchor
     while row < end {
         let op = tape[row];
-        if op == 5 || (op >= 9 && op <= 11) { tape[row + 1] = unalias(tape, tape[row + 1]); }
-        if op == 11 { tape[row + 2] = unalias(tape, tape[row + 2]); }
+        if op == 5 || (op >= 9 && op <= 14) { tape[row + 1] = unalias(tape, tape[row + 1]); }
+        if op == 11 || op == 12 || op == 14 { tape[row + 2] = unalias(tape, tape[row + 2]); }
         if op == 0 || op >= 65 {
             var left = tape[row + 1];
             var right = tape[row + 2];
@@ -171,13 +173,17 @@ fn home_last_use(tape: Words, input: U32, consumer: U32) -> U32 {
 
 fn pure_instruction(op: U32) -> Bool { (op >= 9 && op <= 11) || op >= 65 }
 
-fn is_instruction(op: U32) -> Bool { op == 4 || pure_instruction(op) }
+fn is_instruction(op: U32) -> Bool { op == 4 || op == 8 || op == 13 || pure_instruction(op) }
 
-fn binary_instruction(op: U32) -> Bool { op >= 65 || op == 11 }
+fn binary_instruction(op: U32) -> Bool { op >= 65 || op == 11 || op == 12 || op == 14 }
+
+fn active_memory_op(tape: Words, row: U32, op: U32) -> Bool {
+    op == 13 || op == 14 || (op == 12 && tape[tape[row + 1]] == 8)
+}
 
 fn first_operand(tape: Words, row: U32) -> U32 {
     let op = tape[row];
-    if op >= 9 && op <= 11 { return 4294967295u32; }
+    if op >= 8 && op <= 14 { return 4294967295u32; }
     if op != 4 { return tape[row + 1]; }
     let head = tape[row + 2];
     if head == 0 { return 4294967295u32; }
@@ -224,7 +230,7 @@ fn plan_scalar(tape: Words, result_node: U32, arity: U32, frame: Bool, locals: W
                 demand(tape, tape[item + 1], row);
                 item = tape[item + 2];
             }
-        } else if pure_instruction(op) && tape[row + 3] != 0 {
+        } else if active_memory_op(tape, row, op) || (pure_instruction(op) && tape[row + 3] != 0) {
             demand(tape, tape[row + 1], row);
             if binary_instruction(op) { demand(tape, tape[row + 2], row); }
         }
@@ -239,10 +245,10 @@ fn plan_scalar(tape: Words, result_node: U32, arity: U32, frame: Bool, locals: W
     while row < end {
         let op = tape[row];
         let used = tape[row + 3];
-        if op == 4 || (pure_instruction(op) && used != 0) {
+        if op == 4 || op == 8 || active_memory_op(tape, row, op) || (pure_instruction(op) && used != 0) {
             if pending != end && tape[pending + 4] == row { pending = end; }
             if op == 4 { available = free_arguments(tape, row, next, available, arity); }
-            else {
+            else if op != 8 {
                 let left = tape[row + 1];
                 let right = tape[row + 2];
                 available = release_local(tape, left, row, next, available, arity);
@@ -328,6 +334,21 @@ fn encode_primitive(encoding: Words, tape: Words, row: U32, op: U32) -> U32 {
     encoding.push(op)
 }
 
+fn encode_memory_op(encoding: Words, tape: Words, row: U32, flags: U32) -> U32 {
+    let op = tape[row];
+    encode_value(encoding, tape, tape[row + 1]);
+    if op == 14 { encode_value(encoding, tape, tape[row + 2]); }
+    else {
+        encoding.push(65);
+        let slot_offset = if op == 12 { tape[row + 6] } else { tape[row + 2] };
+        write_sleb(encoding, u32_pair(slot_offset, 0), 1);
+        if op == 12 { encode_value(encoding, tape, tape[row + 2]); }
+    }
+    let service = if op == 14 { 4u32 } else if op == 13 { 8u32 } else { 16u32 };
+    encoding.push(16);
+    encoding.push(runtime_index(flags, service))
+}
+
 fn local_declarations(encoding: Words, locals: Words) -> U32 {
     var groups = 0u32;
     var previous = 0u32;
@@ -351,11 +372,11 @@ fn local_declarations(encoding: Words, locals: Words) -> U32 {
     0
 }
 
-fn encode_scalar(tape: Words, result_node: U32, encoding: Words, function: U64, module: Words) -> U32 {
-    let arity = u32_low(function);
-    let row_id = u32_high(function);
-    let frame = module[row_id + 3] != 0 || module[row_id + 8] != 0 || (module[row_id + 14] & 2) != 0;
-    let enter_index = if (module[1] & 2147483648u32) != 0 { 3u32 } else { 2u32 };
+fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, module: Words) -> U32 {
+    let arity = abi_arity(module[row_id + 2], module[row_id + 18]);
+    let frame = module[row_id + 3] != 0 || module[row_id + 8] != 0 || (module[row_id + 14] & 30) != 0;
+    let flags = runtime_flags(module);
+    let enter_index = runtime_index(flags, 32);
     let result = unalias(tape, result_node);
     let locals: Array<U32> = [];
     let local_layout = &locals;
@@ -370,12 +391,16 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, function: U64, 
     while row < end {
         let op = tape[row];
         let used = tape[row + 3];
-        if op == 6 {
+        if op == 6 || op == 8 {
             // The checked allocation remains visible even after removing every field store.
+            encoding.push(65);
+            write_sleb(encoding, u32_pair(if op == 8 { tape[row + 1] } else { 0u32 }, 0), 1);
             encoding.push(65); encoding.push(0);
-            encoding.push(65); encoding.push(0);
-            encoding.push(16); encoding.push(2); encoding.push(26);
-        } else if op == 4 || (pure_instruction(op) && used != 0) {
+            encoding.push(16); encoding.push(2);
+            let home = tape[row + 5];
+            if home == 0 { encoding.push(26); }
+            else { encoding.push(33); write_uleb(encoding, home); }
+        } else if op == 4 || active_memory_op(tape, row, op) || (pure_instruction(op) && used != 0) {
             var foreign_call = false;
             if op == 4 {
                 foreign_call = module[tape[row + 1] + 3] == 2;
@@ -390,12 +415,13 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, function: U64, 
                 }
                 encoding.push(16);
                 write_uleb(encoding, module[tape[row + 1] + 10]);
-            } else { encode_primitive(encoding, tape, row, op); }
+            } else if op >= 12 && op <= 14 { encode_memory_op(encoding, tape, row, flags); }
+            else { encode_primitive(encoding, tape, row, op); }
             let local = tape[row + 5];
             if local != 0 {
                 encoding.push(33);
                 write_uleb(encoding, local);
-            } else if op == 4 && used == 0 { encoding.push(26); }
+            } else if used == 0 { encoding.push(26); }
             if foreign_call { encoding.push(16); encoding.push(enter_index + 1); encoding.push(26); }
         }
         row = row + 7;

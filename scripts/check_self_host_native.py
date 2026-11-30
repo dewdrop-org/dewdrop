@@ -15,14 +15,19 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
-         "typed-scalars", "typed-signatures", "local-records")
+         "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
+         "unreachable-aggregate")
 REJECTED = {
     "undefined-name": ("pub fn main()->U32 { 42 }\nfn bad()->U32 { missing() }\n", "missing"),
     "overflowing-literal": ("pub fn big()->U64 { 18446744073709551616u64 }\n", None),
     "mixed-operands": ("pub fn invalid(a:U32, b:U64)->U64 { a + b }\n", None),
     "duplicate-field": ("struct Pair { x:U32; y:Bool }\npub fn invalid()->Bool { Pair::{ x:1; x:2 }.y }\n", None),
-    "cross-call-record": ("struct Counter { n:U32 }\nextern fn read()->U32;\n"
-                          "pub fn invalid()->U32 { let value = Counter::{ n:read() }; value.n }\n", None),
+    "reused-local-record": ("struct Counter { n:U32 }\nextern fn read()->U32;\n"
+                            "pub fn unsupported()->U32 { let value = Counter::{ n:1 };\n"
+                            "let initial = value.n; let ignored = read(); initial + value.n }\n", None),
+    "tuple-arity": ("pub fn invalid()->U32 { let (a,b,c) = (1u32,2u32); a }\n", None),
+    "tuple-member-type": ("fn invalid()->(U32,Bool) { (123,456) }\npub fn one()->U32 { 1 }\n", None),
+    "unknown-shape": ("fn missing()->Unknown { 0 }\npub fn one()->U32 { 1 }\n", "Unknown"),
 }
 
 
@@ -119,6 +124,34 @@ def prepare(oracle, directory):
         "pub fn arithmetic(a:U32)->U32 { let p = Plain::{ x:a+1; y:4 }; p.x+5 }\n"
         "extern fn pick(a:U32,b:I32)->Bool;\n"
         "pub fn pass_fields(a:U32)->Bool { let p = Plain::{ x:a; y:-4 }; pick(p.x,p.y) }\n"
+    )
+    (directory / "tuple-results.dew").write_text(
+        "pub fn choose(n:U64,k:U32)->(U64,Bool) { (n,k != 0) }\n"
+        "pub fn call_choose(n:U64,k:U32)->Bool { let (value, flag) = choose(n,k); flag != (value == n) }\n"
+        "fn constant()->(U32,Bool) { ((1,true,)) }\n"
+        "pub fn through()->U32 { let (i,_) = constant(); i+3 }\n"
+        "fn pack(a:U32,b:I64,c:Bool,d:I32)->(U32,I64,Bool,I32) { return (a,b,c,d); }\n"
+        "fn relay(a:U32,b:I64,c:Bool,d:I32)->(U32,I64,Bool,I32) { pack(a,b,c,d) }\n"
+        "pub fn fourth(a:U32,b:I64,c:Bool,d:I32)->I32 { let (_,_,_,t,) = relay(a,b,c,d); t }\n"
+        "pub fn local(a:U32)->U32 { let (x,_ignored):(U32,Bool) = (a+1,true); x }\n"
+    )
+    (directory / "aggregate-results.dew").write_text(
+        "fn assemble(x:U64,f:Bool)->Data { Data::{ on:f; payload:x; } }\n"
+        "fn relay(x:U64,f:Bool)->Data { let pair = assemble(x,f); pair }\n"
+        "pub fn via_call(x:U64,f:Bool)->U64 { let value:Data = relay(x,f); value.payload }\n"
+        "pub fn flag(x:U64,f:Bool)->Bool { assemble(x,f).on }\n"
+        "struct Data { payload:U64; on:Bool }\n"
+        "struct Empty {}\n"
+        "fn empty()->Empty { Empty::{} }\n"
+        "pub fn use_empty()->U32 { let value = empty(); 17 }\n"
+        "extern fn fetch(a:U32)->U64;\n"
+        "pub fn constructor_effect(x:U32)->U64 { let value = Data::{ on:false; payload:fetch(x) }; value.payload }\n"
+        "pub fn first_read_after_call(x:U64,y:U32)->U64 {\n"
+        "    let value = Data::{ payload:x; on:false }; let ignored = fetch(y); value.payload\n"
+        "}\n"
+    )
+    (directory / "unreachable-aggregate.dew").write_text(
+        "pub fn unused()->(U32,Bool) { (2,false) }\n"
     )
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())

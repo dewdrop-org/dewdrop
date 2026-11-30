@@ -31,10 +31,12 @@ private calls. The backend brackets foreign calls with the runtime's entry and
 exit gates. Division and remainder require a known nonzero divisor, and signed
 division also requires that overflow be ruled out.
 
-Local structs support scalar fields, immutable construction, and field reads.
-The compiler forwards eligible field values on its tape and retains the checked
-allocation. Layouts containing other aggregates, aggregate parameters and
-returns, and fields accessed across a call still require lowering.
+Structs with scalar fields and tuples with two to four scalar fields can be
+constructed locally and returned from Dew functions. Tuple destructuring and
+struct field reads use the caller's result storage after a call. The compiler
+forwards eligible local fields on its tape and retains the checked allocation.
+Nested layouts, aggregate parameters, and locals first read before a call and
+then accessed after it still require lowering.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
