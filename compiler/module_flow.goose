@@ -2,6 +2,8 @@
 // A function tape is released as soon as its constraints are collected.
 let ReturnLocation = 6;
 let MaxSummaryValues = 1024;
+let InlineBudget = 4;
+let InlineRowBudget = 16;
 struct ModuleCell { fact: FlowFact = FlowFact {}, first_user: i32 = -1, expression: i32 = -1 }
 struct ModuleExpression { op: u8, signed: bool, ty: i64, left: i32, right: i32 }
 var module_cells: ModuleCell[>..] = [];
@@ -15,6 +17,10 @@ var total_dependencies: ScratchDependency[>..<] = [];
 var total_leaves_ready = false;
 struct InlineLeaf { op: u8 = 0, left: u8 = 0, right: u8 = 0 }
 var inline_leaves: InlineLeaf[>..<] = [];
+struct InlineStep { node: InstructionNode, ty: i64, left: i64 = -1, right: i64 = -1 }
+struct InlineBody { first: i64 = 0, count: i64 = 0, result: i64 = -1, cost: i64 = 0 }
+var inline_steps: InlineStep[>..<] = [];
+var inline_bodies: InlineBody[>..<] = [];
 
 fn scalar_flow_type(ty: i64) -> bool { return integer_type(ty) || ty == Bool; }
 
@@ -39,6 +45,85 @@ fn inline_leaf_call(call: InstructionNode) -> InstructionNode {
     if leaf.op == 0 { return call; }
     return InstructionNode { op: leaf.op, count: 2, a: 0,
         b: operand(call, leaf.right) as u32, c: operand(call, leaf.left) as u32 };
+}
+
+fn collect_inline_body(id: i64) {
+    if values.len > InlineRowBudget || (id < inline_leaves.len && inline_leaves[id].op != 0) { return; }
+    var mapped = [-1; InlineRowBudget];
+    let first = inline_steps.len;
+    var result = -1;
+    var cost = 0;
+    for node, index in tape {
+        let op = node.op;
+        if op == Removed || scratch_call(node, index) { continue; }
+        if op == Return { result = mapped[operand(node, 0)]; continue; }
+        if op != Constant && op != Parameter {
+            if (op != Call && (op < Add || op > Multiply) && op != BitAnd && op != BitOr && op != BitXor) ||
+               node.count > 2 || cost == InlineBudget {
+                inline_steps.resize(first);
+                return;
+            }
+            cost++;
+        }
+        let value = instruction_info[index].result;
+        invariant(value >= 0);
+        mapped[value] = inline_steps.len - first;
+        inline_steps.push(InlineStep { node: node, ty: values[value].ty,
+            left: if node.count > 0 { mapped[operand(node, 0)] } else { -1 },
+            right: if node.count > 1 { mapped[operand(node, 1)] } else { -1 }
+        });
+    }
+    if cost == 0 || result < 0 { inline_steps.resize(first); return; }
+    if inline_bodies.len <= id { inline_bodies.resize(id + 1, InlineBody {}); }
+    inline_bodies[id] = InlineBody { first: first, count: inline_steps.len - first, result: result };
+}
+
+fn inline_body_cost(id: i64) -> i64 {
+    if !total_leaf(id) { return 0; }
+    if id < inline_leaves.len && inline_leaves[id].op != 0 { return 1; }
+    return if id < inline_bodies.len { inline_bodies[id].cost } else { 0 };
+}
+
+fn solve_inline_bodies() {
+    var changed = true;
+    while changed {
+        changed = false;
+        for body, id in inline_bodies {
+            if body.count == 0 || body.cost != 0 || !total_leaf(id) { continue; }
+            var cost = 0;
+            for row in body.first..(body.first + body.count) {
+                let node = inline_steps[row].node;
+                if node.op == Parameter || node.op == Constant { continue; }
+                let extra = if node.op == Call { inline_body_cost(node.a) } else { 1 };
+                if extra == 0 { cost = InlineBudget + 1; break; }
+                cost += extra;
+            }
+            if cost <= InlineBudget { inline_bodies[id].cost = cost; changed = true; }
+        }
+    }
+}
+
+recursive fn emit_inline_body(id: i64, arguments: const i64[6]&, token: i64) -> i64 {
+    if id < inline_leaves.len && inline_leaves[id].op != 0 {
+        let leaf = inline_leaves[id];
+        return append_instruction(leaf.op, functions[id].result, [arguments[leaf.left], arguments[leaf.right]], 0, 0, token);
+    }
+    let body = inline_bodies[id];
+    var mapped = [-1; InlineRowBudget];
+    for offset in body.count {
+        let step = inline_steps[body.first + offset];
+        let node = step.node;
+        if node.op == Parameter { mapped[offset] = arguments[node.a]; }
+        else if node.op == Constant { mapped[offset] = scalar_constant(step.ty, constant_bits(node), token); }
+        else {
+            var args = [0; 6];
+            if node.count > 0 { args[0] = mapped[step.left]; }
+            if node.count > 1 { args[1] = mapped[step.right]; }
+            mapped[offset] = if node.op == Call { emit_inline_body(node.a, args, token) }
+                             else { append_instruction(node.op, step.ty, args[..node.count], node.a, 0, token) };
+        }
+    }
+    return mapped[body.result];
 }
 
 fn collect_total_leaf(id: i64) {
@@ -66,7 +151,7 @@ fn collect_total_leaf(id: i64) {
     }
     if total_leaves.len <= id { total_leaves.resize(id + 1, false); }
     total_leaves[id] = true;
-    if blocks.len == 1 { collect_inline_leaf(id); }
+    if blocks.len == 1 { collect_inline_leaf(id); collect_inline_body(id); }
 }
 
 fn solve_total_leaves() {
@@ -82,6 +167,7 @@ fn solve_total_leaves() {
         }
     }
     total_leaves_ready = true;
+    solve_inline_bodies();
 }
 
 fn private_result_flow(routine: Signature) -> bool {

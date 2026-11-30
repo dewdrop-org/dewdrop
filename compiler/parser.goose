@@ -868,6 +868,9 @@ fn resolved_call(id: i64, token: i64, receiver: i64 = -1) -> i64 {
 }
 
 fn emit_source_call(id: i64, input: i64[6], token: i64) -> i64 {
+    if emit_argument_regions && id < inline_bodies.len && inline_bodies[id].cost > 0 {
+        return emit_inline_body(id, input, token);
+    }
     let signature = functions[id];
     var args = input;
     var count = signature.parameter_count;
