@@ -173,7 +173,7 @@ fn verify_guard_proof(index: i64, block_id: i64, proof: i64) {
     else {
         invariant(proof >= 0);
         let origin = flow_block[proof];
-        invariant(block_numbers[origin] >= 0 && dominates(origin, block_id));
+        invariant(block_numbers[origin] >= 0 && lowered_dominates(origin, block_id));
         invariant(canonical_guard(emitted_node(proof)) == wanted);
     }
     // Dominance includes the loop's entry edges. The witness must check

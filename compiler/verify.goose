@@ -40,6 +40,32 @@ fn verify_edge(source_block: i64, target: i64, arity: i64) {
     predecessors.push(Predecessor { block_id: source_block, next: first });
 }
 
+fn close_dominators(sets: BlockDominance[>..<]&, links: const Predecessor[:]) {
+    let words = (sets.len + 63) >> 6;
+    var changing = true;
+    while changing {
+        changing = false;
+        for row in 1..sets.len {
+            var edge = sets[row].first_predecessor;
+            if edge < 0 { continue; }
+            var intersection = sets[links[edge].block_id].words;
+            edge = links[edge].next;
+            while edge >= 0 {
+                let predecessor = links[edge];
+                for word in words { intersection[word] &= sets[predecessor.block_id].words[word]; }
+                edge = predecessor.next;
+            }
+            intersection[row >> 6] |= (1 as u64) << (row & 63);
+            for word in words {
+                if sets[row].words[word] != intersection[word] {
+                    sets[row].words[word] = intersection[word];
+                    changing = true;
+                }
+            }
+        }
+    }
+}
+
 fn verify_control_flow(name: i64) {
     let count = blocks.len;
     if count > MaxFunctionBlocks { fail(name, "profile supports at most 512 blocks per function"); }
@@ -57,30 +83,10 @@ fn verify_control_flow(name: i64) {
             verify_edge(block_id, tail.b, 0);
         } else { invariant(tail.op == Return || tail.op == Unreachable); }
     }
-    let words = (count + 63) >> 6;
-    var changing = true;
-    while changing {
-        changing = false;
-        for row in 1..count {
-            if blocks[row].first < 0 { continue; }
-            var edge = dominators[row].first_predecessor;
-            invariant(edge >= 0);
-            var intersection = dominators[predecessors[edge].block_id].words;
-            edge = predecessors[edge].next;
-            while edge >= 0 {
-                let predecessor = predecessors[edge];
-                for word in words { intersection[word] &= dominators[predecessor.block_id].words[word]; }
-                edge = predecessor.next;
-            }
-            intersection[row >> 6] |= (1 as u64) << (row & 63);
-            for word in words {
-                if dominators[row].words[word] != intersection[word] {
-                    dominators[row].words[word] = intersection[word];
-                    changing = true;
-                }
-            }
-        }
+    for row in 1..count {
+        invariant(blocks[row].first < 0 || dominators[row].first_predecessor >= 0);
     }
+    close_dominators(dominators, predecessors[..]);
 }
 
 fn check_matches(node: InstructionNode, op: i64, left: i64, right: i64) -> bool {

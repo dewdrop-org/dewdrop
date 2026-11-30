@@ -726,7 +726,26 @@ fn verify_call_arguments(original: InstructionNode, node: InstructionNode) {
     invariant(argument == node.count);
 }
 
-fn verify_rewrites(id: i64, trim: bool) {
+var lowered_dominators: BlockDominance[>..<] = [];
+
+fn verify_lowered_dominance(threaded: bool) {
+    lowered_dominators.resize(0);
+    // Taking an original edge out of the graph cannot weaken dominance.
+    // Threading adds edges, so verify with the final predecessor lists.
+    if !threaded { return; }
+    lowered_dominators.resize(blocks.len, BlockDominance { words: [0xffffffffffffffff; DominanceWords] });
+    lowered_dominators[0].words = [1, 0, 0, 0, 0, 0, 0, 0];
+    for id in lowered_blocks { lowered_dominators[id].first_predecessor = lowered_incoming[id]; }
+    close_dominators(lowered_dominators, lowered_predecessors[..]);
+}
+
+fn lowered_dominates(origin: i64, target: i64) -> bool {
+    if lowered_dominators.len == 0 { return dominates(origin, target); }
+    return lowered_dominators[target].words[origin >> 6] & (1 as u64) << (origin & 63) != 0;
+}
+
+fn verify_rewrites(id: i64, trim: bool, threaded: bool) {
+    verify_lowered_dominance(threaded);
     plan_object_slots();
     let erase_frame = scratch_frame_is_noop(id);
     for block_id in lowered_blocks {
@@ -766,6 +785,7 @@ fn verify_emitted_value(input: i64, block_id: i64, index: i64) {
     let value = canonical_value(input);
     invariant(same_value_storage(values[value].ty, values[input].ty));
     verify_use(value, block_id, index);
+    invariant(lowered_dominates(values[value].block_id, block_id));
     if immediate_value(value) { return; }
     let producer = values[value].definition;
     if producer >= 0 { invariant(emitted_node(producer).op != Removed); }
@@ -814,7 +834,8 @@ fn fold_function(id: i64, trim: bool, collect_arguments: bool = false) {
     if collect_arguments { return; }
     let incoming_threaded = thread_incoming_branches();
     let forwarding_threaded = thread_forwarding_edges();
-    if thread_empty_blocks() || incoming_threaded || forwarding_threaded {
+    let threaded = thread_empty_blocks() || incoming_threaded || forwarding_threaded;
+    if threaded {
         rebuild_lowered_cfg(true);
         for block_id in threaded_joins {
             if lowered_incoming[block_id] < 0 { continue; }
@@ -825,7 +846,7 @@ fn fold_function(id: i64, trim: bool, collect_arguments: bool = false) {
         }
         remove_unused_values();
     }
-    verify_rewrites(id, trim);
+    verify_rewrites(id, trim, threaded);
 }
 
 
