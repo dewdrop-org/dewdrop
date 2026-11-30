@@ -168,6 +168,7 @@ fn verify_function(fn_id: i64, record_calls: bool) {
         while dependencies.len < functions.len { dependencies.push(CallDependencies {}); }
     }
     verify_control_flow(routine.name);
+    hoist_partially_redundant_products();
     for block_id in blocks.len {
         let item = blocks[block_id];
         if item.first < 0 { continue; }

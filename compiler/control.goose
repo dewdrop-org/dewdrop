@@ -63,6 +63,81 @@ fn shared_arm_expression(yes: i64, no: i64, left: i64, right: i64, token: i64) -
     return -1;
 }
 
+fn move_wrapping_instruction(index: i64, place: i64, block_id: i64) {
+    let node = tape[index];
+    let info = instruction_info[index];
+    var cursor = index;
+    while cursor > place {
+        tape[cursor] = tape[cursor - 1];
+        let previous = instruction_info[cursor - 1];
+        instruction_info[cursor] = previous;
+        if previous.result >= 0 { values[previous.result].definition = cursor; }
+        cursor--;
+    }
+    tape[place] = node;
+    instruction_info[place] = info;
+    values[info.result].definition = place;
+    values[info.result].block_id = block_id;
+    for item, id in blocks {
+        if item.first > place && item.first <= index { blocks[id].first++; }
+        if item.end > place && item.end <= index { blocks[id].end++; }
+    }
+}
+
+fn small_pre_arm(id: i64, entry: i64) -> bool {
+    let item = blocks[id];
+    let predecessor = predecessors[dominators[id].first_predecessor];
+    return predecessor.block_id == entry && predecessor.next < 0 &&
+           item.end - item.first <= 12 && tape[item.end - 1].op == Jump;
+}
+
+fn pre_arm_product(id: i64, left: i64, right: i64) -> i64 {
+    let item = blocks[id];
+    for index in item.first..(item.end - 1) {
+        let node = tape[index];
+        if node.op == Multiply {
+            let a = operand(node, 0);
+            let b = operand(node, 1);
+            if (a == left && b == right) || (a == right && b == left) { return index; }
+        }
+    }
+    return -1;
+}
+
+fn hoist_partially_redundant_products() {
+    for block_id in blocks.len {
+        let item = blocks[block_id];
+        if item.first < 0 { continue; }
+        let terminal = item.end - 1;
+        let branch = tape[terminal];
+        if branch.op != Branch || branch.a == branch.b ||
+           !small_pre_arm(branch.a, block_id) || !small_pre_arm(branch.b, block_id) { continue; }
+        let join = tape[blocks[branch.a].end - 1].a;
+        if join != tape[blocks[branch.b].end - 1].a || blocks[join].first <= terminal { continue; }
+        let first = dominators[join].first_predecessor;
+        let second = predecessors[first].next;
+        if second < 0 || predecessors[second].next >= 0 { continue; }
+        let next = blocks[join];
+        for row in next.first..min(next.end - 1, next.first + 8) {
+            let node = tape[row];
+            if node.op != Multiply { continue; }
+            let left = operand(node, 0);
+            let right = operand(node, 1);
+            if !integer_type(values[left].ty) ||
+               !dominates(values[left].block_id, block_id) || !dominates(values[right].block_id, block_id) { continue; }
+            let yes = pre_arm_product(branch.a, left, right);
+            let no = pre_arm_product(branch.b, left, right);
+            // One product was unconditional at the join. Hoisting puts it
+            // on the missing path and also supplies the redundant arm use.
+            if (yes < 0) == (no < 0) { continue; }
+            let redundant = max(yes, no);
+            if redundant <= terminal { continue; }
+            move_wrapping_instruction(redundant, terminal, block_id);
+            break;
+        }
+    }
+}
+
 recursive fn if_value(hint: i64, token: i64) -> i64 {
     let condition = typed_expression(1, 0, false, false, true);
     let yes = new_block();

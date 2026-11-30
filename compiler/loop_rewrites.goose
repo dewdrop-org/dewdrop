@@ -283,24 +283,7 @@ fn hoist_loop_arithmetic(prefix: LoopPrefix, body_id: i64) {
         // Rotate the pure row just before the preheader jump. Operands and
         // edge arguments use stable value IDs, so only row offsets move.
         let entry = blocks[prefix.entry].end - 1;
-        let info = instruction_info[index];
-        var cursor = index;
-        while cursor > entry {
-            tape[cursor] = tape[cursor - 1];
-            let previous = instruction_info[cursor - 1];
-            instruction_info[cursor] = previous;
-            if previous.result >= 0 { values[previous.result].definition = cursor; }
-            cursor--;
-        }
-        tape[entry] = node;
-        instruction_info[entry] = info;
-        values[info.result].definition = entry;
-        values[info.result].block_id = prefix.entry;
-        for id in prefix.entry..blocks.len {
-            let item = blocks[id];
-            if item.first > entry && item.first <= index { blocks[id].first++; }
-            if item.end > entry && item.end <= index { blocks[id].end++; }
-        }
+        move_wrapping_instruction(index, entry, prefix.entry);
         moved++;
         if moved == 2 { break; }
     }
