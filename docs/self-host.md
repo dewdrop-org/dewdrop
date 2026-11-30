@@ -98,12 +98,22 @@ The compiler interns each concrete type by its declaration and argument IDs
 and resolves its layout once. Qualified constructors use an expected type
 when supplied and can infer type arguments from field and payload types.
 Later fields can use the types inferred from earlier initializers.
+Generic functions specialize on demand from explicit `name::<Type>(...)`
+arguments, value arguments, and expected result types. They share the
+ordinary call ABI, and the compiler keeps at most 256 routine specializations
+per module. An opt-in recursive specialization can invoke itself using the
+same runtime recursion guard as a non-generic routine.
+
+`value.method(arg)` calls the free function `method(value, arg)`.
+The receiver is evaluated before the remaining arguments. Dot calls support
+generic inference and explicit type arguments, such as
+`value.method::<U32>(arg)`, and use the same ownership rules as other calls.
 
 Exhaustive `match` supports scalar cases, comma-separated scalar alternatives,
 unit variants, and nested tuple, struct, and enum patterns. Named patterns
 can omit fields with `...`. A variant that tests part of its payload still
-needs a covering arm. Recursive layouts and generic functions still need
-lowering in the Dew-written compiler.
+needs a covering arm. Recursive aggregate layouts still need lowering in
+the Dew-written compiler.
 
 `make check-self-host-native` checks multi-function modules, a 32 MiB comment
 workload that crosses source windows, and a 4,096-term expression against
@@ -115,5 +125,5 @@ output formats and saves its artifacts under `build/self-rebuild/`.
 rebuilds all three outputs with that executable, and runs the native probe.
 The GitHub workflow runs those comparisons with Dew-generated executables on
 all five target runners and saves elapsed time and peak RSS. It also executes
-the baseline SIMD, nested aggregate, and generic type fixtures on each native
-runner and under Wasmtime.
+the baseline SIMD, nested aggregate, generic type and function,
+growable-array, and dot-call fixtures on each native runner and under Wasmtime.

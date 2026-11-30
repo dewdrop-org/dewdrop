@@ -17,7 +17,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
 NATIVE_TARGETS = ("x86_64", "aarch64")
-REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types")
+REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
+                 "generic-functions", "growable-arrays", "dot-calls")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "aggregate-parameters", "conditional-flow",
@@ -43,6 +44,15 @@ REJECTED = {
     "uninferred-phantom": ("struct Phantom<t> { value:U32 }\npub fn main()->U32 { Phantom::{ value:42 }.value }", None),
     "wrong-instance": ("struct Box<t> { value:t }\nfn get(v:Box<Bool>)->Bool { v.value }\n"
                        "pub fn main()->Bool { let b:Box<U32> = {value:42}; get(b) }", None),
+    "generic-call-arity": ("fn id<t>(x:t)->t { x }\npub fn main()->U32 { id::<U32,Bool>(42) }", None),
+    "generic-call-conflict": ("fn both<t>(x:t, y:t)->t { x }\npub fn main()->U32 { both(1u32,true) }", None),
+    "generic-call-ambiguous": ("fn phantom<t>()->U32 { 42 }\npub fn main()->U32 { phantom() }", None),
+    "duplicate-generic-formal": ("fn unused<t>(x:t,x:t)->t { x }\npub fn main()->U32 { 42 }", None),
+    "dot-wrong-receiver": ("fn make(x:Bool)->U32 { 0 }\npub fn main()->U32 { (42u32).make() }", None),
+    "dot-missing-argument": ("fn add_to(x:U32,y:U32)->U32 { x+y }\npub fn main()->U32 { (42u32).add_to() }", None),
+    "dot-arity-zero": ("fn make()->U32 { 0 }\npub fn main()->U32 { true.make() }", None),
+    "unmarked-generic-cycle": ("fn loop_back<t>(x:t)->t { loop_back(x) }\n"
+                               "pub fn main()->U32 { loop_back(42u32) }", "loop_back"),
     "tuple-arity": ("pub fn invalid()->U32 { let (a,b,c) = (1u32,2u32); a }\n", None),
     "tuple-member-type": ("fn invalid()->(U32,Bool) { (123,456) }\npub fn one()->U32 { 1 }\n", None),
     "unknown-shape": ("fn missing()->Unknown { 0 }\npub fn one()->U32 { 1 }\n", "Unknown"),
