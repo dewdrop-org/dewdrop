@@ -4,6 +4,7 @@ let UnrollLimit = 8;
 let LoopValueLimit = 96;
 let LoopPhiLimit = 32;
 let LoopBodyLimit = 24;
+let LoopHoistSlots = 5;
 
 struct LoopPrefix {
     entry: i64, instructions: i64, values_count: i64, blocks_count: i64,
@@ -248,28 +249,29 @@ fn hoist_byte_bound(prefix: LoopPrefix, head_id: i64) {
     if length < 0 { return; }
     let base = byte_loop_length(length, roots.len + 1);
     if base < 0 || base >= prefix.values_count { return; }
-    // The null check was the header's first effect. Preserve its position
-    // relative to the entry and run it once even when the body never runs.
-    let entry_jump = tape[entry];
-    let entry_info = instruction_info[entry];
-    tape[entry] = tape[entry + 1];
-    tape[entry + 1] = tape[entry + 2];
-    tape[entry + 2] = entry_jump;
-    instruction_info[entry] = instruction_info[entry + 1];
-    instruction_info[entry + 1] = instruction_info[entry + 2];
-    instruction_info[entry + 2] = entry_info;
-    values[length].definition = entry + 1;
-    values[length].block_id = prefix.entry;
-    blocks[prefix.entry].end += 2;
-    blocks[head_id].first += 2;
+    var count = 2;
+    let check = tape[head.first + 2];
+    if check.op == CheckBounds && operand(check, 1) == length {
+        // A checked byte address and its load travel with the guards. A
+        // loop-carried index cannot be checked before the loop header.
+        if head.end - head.first < 6 || operand(check, 0) >= prefix.values_count { return; }
+        let address = tape[head.first + 3];
+        let load = tape[head.first + 4];
+        if address.op != ByteAddress || operand(address, 0) != base || operand(address, 1) != operand(check, 0) ||
+           load.op != Load8 || values[operand(load, 0)].definition != head.first + 3 { return; }
+        count = LoopHoistSlots;
+    }
+    // The entry jump always reaches this header, before any other effect.
+    // Moving the checked prefix preserves even a zero-trip loop's checks.
+    for row in count { move_instruction_before(entry + row + 1, entry + row, prefix.entry); }
 }
 
 fn hoist_loop_arithmetic(prefix: LoopPrefix, body_id: i64) {
-    if blocks.len != prefix.blocks_count + 4 || blocks[prefix.entry].end != prefix.instructions + 1 { return; }
     let body = blocks[body_id];
-    if body.end <= body.first || body.end - blocks[prefix.entry].end > 96 { return; }
+    let budget = min(4, LoopHoistSlots - (blocks[prefix.entry].end - prefix.instructions - 1));
+    if body.first < 0 || tape.len - blocks[prefix.entry].end > 96 || budget <= 0 { return; }
     var moved = 0;
-    for index in body.first..(body.end - 1) {
+    for index in body.first..tape.len {
         let node = tape[index];
         let op = node.op;
         if (op < Add || op > Multiply) && op != BitAnd && op != BitOr && op != BitXor &&
@@ -283,9 +285,9 @@ fn hoist_loop_arithmetic(prefix: LoopPrefix, body_id: i64) {
         // Rotate the pure row just before the preheader jump. Operands and
         // edge arguments use stable value IDs, so only row offsets move.
         let entry = blocks[prefix.entry].end - 1;
-        move_wrapping_instruction(index, entry, prefix.entry);
+        move_instruction_before(index, entry, prefix.entry);
         moved++;
-        if moved == 2 { break; }
+        if moved == budget { break; }
     }
 }
 

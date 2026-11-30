@@ -63,7 +63,7 @@ fn shared_arm_expression(yes: i64, no: i64, left: i64, right: i64, token: i64) -
     return -1;
 }
 
-fn move_wrapping_instruction(index: i64, place: i64, block_id: i64) {
+fn move_instruction_before(index: i64, place: i64, block_id: i64) {
     let node = tape[index];
     let info = instruction_info[index];
     var cursor = index;
@@ -76,8 +76,10 @@ fn move_wrapping_instruction(index: i64, place: i64, block_id: i64) {
     }
     tape[place] = node;
     instruction_info[place] = info;
-    values[info.result].definition = place;
-    values[info.result].block_id = block_id;
+    if info.result >= 0 {
+        values[info.result].definition = place;
+        values[info.result].block_id = block_id;
+    }
     for item, id in blocks {
         if item.first > place && item.first <= index { blocks[id].first++; }
         if item.end > place && item.end <= index { blocks[id].end++; }
@@ -132,7 +134,7 @@ fn hoist_partially_redundant_products() {
             if (yes < 0) == (no < 0) { continue; }
             let redundant = max(yes, no);
             if redundant <= terminal { continue; }
-            move_wrapping_instruction(redundant, terminal, block_id);
+            move_instruction_before(redundant, terminal, block_id);
             break;
         }
     }
