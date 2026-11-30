@@ -238,6 +238,24 @@ fn offset_bound(left: i64, right: i64, key: Predicate) -> bool {
     return bound <= limit && key.offset <= limit - bound;
 }
 
+fn enclosing_byte_limit(source: i64, bound: i64, key: Predicate) -> bool {
+    // Using entry SSA values keeps the outer test valid on every revisit of
+    // the inner loop. One incoming edge makes its taken arm a witness.
+    if blocks.len > 128 || key.right >= 0 || key.offset > 1 || values[bound].block_id != 0 ||
+       values[-1 - key.right].block_id != 0 { return false; }
+    for candidate, id in blocks {
+        if candidate.first < 0 || id == source || !dominates(id, source) { continue; }
+        let branch = tape[candidate.end - 1];
+        if branch.op != Branch || branch.a == branch.b { continue; }
+        let compare = definition(operand(branch, 0));
+        if compare.op != Less || compare.a != 0 || operand(compare, 0) != bound ||
+           bounds_extent(operand(compare, 1)) != key.right || !dominates(branch.a, source) { continue; }
+        let edge = dominators[branch.a].first_predecessor;
+        if edge >= 0 && predecessors[edge].block_id == id && predecessors[edge].next < 0 { return true; }
+    }
+    return false;
+}
+
 fn branch_proves(source: i64, target: i64, key: Predicate) -> bool {
     let branch = tape[blocks[source].end - 1];
     if branch.op != Branch || branch.a == branch.b { return false; }
@@ -260,7 +278,8 @@ fn branch_proves(source: i64, target: i64, key: Predicate) -> bool {
         if compare.a == 0 && ((compare.op == Less && taken) || (compare.op == GreaterEqual && !taken)) {
             let left = operand(compare, 0);
             let right = operand(compare, 1);
-            return (key.offset == 0 && left == key.left && bounds_extent(right) == key.right) || offset_bound(left, right, key);
+            return left == key.left && ((key.offset == 0 && bounds_extent(right) == key.right) ||
+                   offset_bound(left, right, key) || enclosing_byte_limit(source, right, key));
         }
     }
     return false;
