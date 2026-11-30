@@ -28,6 +28,7 @@ const SourceFile = struct {
     file: isize,
     begin: u32,
     end: u32,
+    project: u32 = 0,
     name_offset: usize = 0,
     name_length: usize = 0,
 };
@@ -148,6 +149,10 @@ export fn dh_source_file_end(start: u32) callconv(abi) u32 {
     return if (start == found.begin) found.end else invalid;
 }
 
+export fn dh_source_project(position: u32) callconv(abi) u32 {
+    return fileAt(position).project;
+}
+
 fn normalizePath(bytes: []u8) []u8 {
     if (windows) for (bytes) |*byte| {
         if (byte.* == '\\') byte.* = '/';
@@ -186,10 +191,10 @@ fn importError(message: []const u8, name: []const u8) u32 {
     diagnostic(message);
     diagnostic(name);
     diagnostic("\n");
-    return 1;
+    return invalid;
 }
 
-export fn dh_source_import(start: u32, end: u32) callconv(abi) u32 {
+export fn dh_source_import(start: u32, end: u32, package: u32) callconv(abi) u32 {
     const parent = fileAt(start);
     const parent_name = fileName(parent);
     const parent_end = if (std.mem.lastIndexOfScalar(u8, parent_name, '/')) |slash| slash + 1 else if (windows) std.fs.path.diskDesignatorWindows(parent_name).len else 0;
@@ -209,9 +214,10 @@ export fn dh_source_import(start: u32, end: u32) callconv(abi) u32 {
     if (relative[0] == '/' or std.mem.indexOfAny(u8, relative, "\\:\"\x00\r\n") != null)
         return importError("expected a relative import path with forward slashes", "");
     const name = normalizePath(path[0 .. parent_end + length]);
-    if (std.mem.eql(u8, root_name, name)) return 0;
+    if ((package != 0 or parent.project == 0) and std.mem.eql(u8, root_name, name)) return 0;
     for (sources.data[0..sources_len]) |file| {
-        if (std.mem.eql(u8, fileName(file), name)) return 0;
+        const candidate = if (package != 0) file.begin == file.project else file.project == parent.project;
+        if (candidate and std.mem.eql(u8, fileName(file), name)) return file.project;
     }
 
     path[name.len] = 0;
@@ -234,12 +240,13 @@ export fn dh_source_import(start: u32, end: u32) callconv(abi) u32 {
         .file = file,
         .begin = previous + 1,
         .end = previous + 1 + @as(u32, @intCast(size)),
+        .project = if (package != 0) previous + 1 else parent.project,
         .name_offset = paths_used,
         .name_length = name.len,
     };
     sources_len += 1;
     paths_used += name.len;
-    return 0;
+    return sources.data[sources_len - 1].project;
 }
 
 fn closeSources() void {

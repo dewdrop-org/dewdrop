@@ -63,11 +63,14 @@ class Stage(Host):
     def host_source_byte(self, _caller, offset):
         return self.source[offset]
 
-    def host_source_import(self, _caller, _first, _end):
-        return 1
+    def host_source_import(self, _caller, _first, _end, _package):
+        return -1
 
     def host_source_file_end(self, _caller, _first):
         return -1
+
+    def host_source_project(self, _caller, _position):
+        return 0
 
     def host_source_line_end(self, _caller, start, limit):
         return min((i if i >= 0 else limit) for i in

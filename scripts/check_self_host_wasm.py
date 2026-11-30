@@ -13,8 +13,12 @@ import wasmtime
 
 from build_self_host import ENTRY, combined_source
 from check_self_host_native import (
-    CASES, NATIVE_TARGETS, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_import_graph, fixture_profile,
+    CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_import_graph, fixture_profile,
 )
+from package_import_fixture import check_package_rejections, prepare_package
+
+sys.path.insert(0, str(ROOT / "runtime"))
+from wasm_host import Host
 
 
 MATCH = """enum Event { Empty; At(U32); }
@@ -37,10 +41,11 @@ pub fn while_return(x:U32)->U32 {
 """
 
 
-def run_wasi(engine, module, source, artifact, diagnostic, arguments=()):
+def run_wasi(engine, module, source, artifact, diagnostic, arguments=(), preopen=None):
     wasi = wasmtime.WasiConfig()
-    wasi.argv = ["dewdrop", source.name, *arguments]
-    wasi.preopen_dir(str(source.parent), "/", wasmtime.DirPerms.READ_ONLY, wasmtime.FilePerms.READ_ONLY)
+    preopen = preopen or source.parent
+    wasi.argv = ["dewdrop", source.relative_to(preopen).as_posix(), *arguments]
+    wasi.preopen_dir(str(preopen), "/", wasmtime.DirPerms.READ_ONLY, wasmtime.FilePerms.READ_ONLY)
     wasi.stdout_file = str(artifact)
     wasi.stderr_file = str(diagnostic)
     store = wasmtime.Store(engine)
@@ -62,9 +67,6 @@ def native_output(compiler, source, artifact, arguments=()):
 
 
 def check_match(artifact):
-    sys.path.insert(0, str(ROOT / "runtime"))
-    from wasm_host import Host
-
     host = Host(artifact)
     exports = host.instance.exports(host.store)
     for x in range(8):
@@ -100,9 +102,6 @@ def check_fixtures(compiler, fixtures, runner, directory):
 
 
 def check_execution_fixtures(compiler, fixtures, runner, directory):
-    sys.path.insert(0, str(ROOT / "runtime"))
-    from wasm_host import Host
-
     artifact = directory / "fixture-output"
     diagnostic = directory / "fixture-stderr"
     for name in REBUILD_CASES:
@@ -134,6 +133,31 @@ def expect_output(result, artifact, diagnostic, expected):
     return memory
 
 
+def check_package(compiler, fixtures, runner, directory):
+    preopen = fixtures / PACKAGE_CASE
+    source = prepare_package(preopen)
+    artifact = directory / "package-output"
+    diagnostic = directory / "package-stderr"
+
+    def compile_file(path, target):
+        status, _ = runner(path, artifact, diagnostic, (f"--target={target}",), preopen)
+        return status, artifact.read_bytes(), diagnostic.read_bytes()
+
+    for target in ("wasm32", *NATIVE_TARGETS):
+        suffix = "wasm" if target == "wasm32" else f"{target}.o"
+        reference = fixtures / f"{PACKAGE_CASE}.{suffix}"
+        with reference.open("wb") as output:
+            subprocess.run((compiler, f"--target={target}", source), stdout=output, check=True)
+        status, data, message = compile_file(source, target)
+        if status or message or not data or data != reference.read_bytes():
+            raise RuntimeError(f"package import {target}: status {status}, {message!r}")
+    host = Host(fixtures / f"{PACKAGE_CASE}.wasm")
+    exports = host.instance.exports(host.store)
+    if exports["main"](host.store) != 42 or "unused" in exports or "plus" in exports:
+        raise RuntimeError("package imports produced an incorrect program or ABI exports")
+    check_package_rejections(source, compile_file)
+
+
 def check(compiler, fixtures, output, zig):
     output.mkdir(parents=True, exist_ok=True)
     source = fixtures / f"{SELF_SOURCE}.dew"
@@ -151,8 +175,8 @@ def check(compiler, fixtures, output, zig):
     engine = wasmtime.Engine(config)
     module = wasmtime.Module.from_file(engine, linked)
 
-    def run(source_path, artifact, diagnostic, arguments=()):
-        return run_wasi(engine, module, source_path, artifact, diagnostic, arguments)
+    def run(source_path, artifact, diagnostic, arguments=(), preopen=None):
+        return run_wasi(engine, module, source_path, artifact, diagnostic, arguments, preopen)
 
     with TemporaryDirectory(prefix="dewdrop-rebuild-") as temporary:
         directory = Path(temporary)
@@ -194,6 +218,7 @@ def check(compiler, fixtures, output, zig):
         status, data, message = compile_file(entry, "wasm32")
         if status != 1 or data or b"could not open import" not in message:
             raise RuntimeError(f"WASI preopen escape produced status {status} and {message!r}")
+        check_package(compiler, fixtures, run, directory)
     print("File imports reproduced the flattened compiler on Wasm, x86-64 and AArch64.")
 
 

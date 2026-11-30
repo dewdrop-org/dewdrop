@@ -113,9 +113,11 @@ Recursive layout edges use checked handles to snapshots in a per-invocation line
 
 A scalar `pub fn` can use the native or Wasm host ABI. A public aggregate signature is usable inside the compilation unit. The fixture hosts invoke scalar `pub fn main()` when a Stage 1 `run` export is absent. Stage 1 roots, exact-layout records, callbacks, and native code-page operations continue to use the [Stage 0 contracts](stage-0.md).
 
-The Dew-written compiler accepts top-level file imports such as `import "lib/math.dew";`.
-Declarations in the entry file and its imports share one module scope. The Goose
-bootstrap takes a single source file. Traits and their implementations, generic impls
+The Dew-written compiler accepts top-level package imports such as
+`import { add } from "../math/package.dew";`. Every function declared in a
+dependency can be selected and called by its name. A project can gather its
+own files with `import "lib/math.dew";`. Those files share one project scope.
+The Goose bootstrap takes a single source file. Traits and their implementations, generic impls
 and method-local generics, derives, closures, general iterator protocols, functional
 loop expressions, and package tooling remain outside this compatibility profile.
 The byte-sequence API provides construction, length, and indexing. Inline aggregate

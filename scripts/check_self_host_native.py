@@ -15,10 +15,12 @@ import tempfile
 import time
 
 from build_self_host import ENTRY, source_files
+from package_import_fixture import check_package_rejections
 
 ROOT = Path(__file__).resolve().parents[1]
 SELF_SOURCE = "complete-compiler"
 NATIVE_TARGETS = ("x86_64", "aarch64")
+PACKAGE_CASE = "package-imports"
 REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
                  "generic-functions", "growable-arrays", "dot-calls")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
@@ -584,6 +586,7 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
         names = (*CASES, SELF_SOURCE) if rebuild else CASES
         cases = [(name, directory / f"{name}.dew", name + ".wasm", ()) for name in names]
         combined = directory / f"{SELF_SOURCE}.dew"
+        package = directory / PACKAGE_CASE / "app" / "main.dew"
         cases.extend((f"{SELF_SOURCE}-{target}", combined, f"{SELF_SOURCE}.{target}.o", (f"--target={target}",))
                      for target in targets)
         if rebuild:
@@ -593,6 +596,8 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
                 suffix = "wasm" if target == "wasm32" else f"{target}.o"
                 cases.append((f"{SELF_SOURCE}-imports-{target}", ENTRY, f"{SELF_SOURCE}.{suffix}",
                               (f"--target={target}", ENTRY)))
+                cases.append((f"{PACKAGE_CASE}-{target}", package, f"{PACKAGE_CASE}.{suffix}",
+                              (f"--target={target}", package)))
         cases.extend((f"{name}-{target}", directory / f"{name}.dew", f"{name}.{target}.o",
                       (fixture_profile(name, target),))
                      for target in targets for name in REBUILD_CASES)
@@ -605,9 +610,14 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
                     raise RuntimeError(f"{key}: compiler status {status}, diagnostic {diagnostic!r}, "
                                        f"expected {len(expected)} artifact bytes")
                 measurements.append((elapsed, rss))
+            input_bytes = source.stat().st_size
+            if source == ENTRY:
+                input_bytes += sum(path.stat().st_size for path in source_files(executable=True))
+            elif source == package:
+                input_bytes += sum(path.stat().st_size for path in package.parent.parent.glob("*/package.dew"))
+                input_bytes += (package.parent.parent / "math" / "math.dew").stat().st_size
             report[key] = {
-                "input_bytes": source.stat().st_size + (sum(path.stat().st_size for path in source_files(executable=True))
-                                                        if source == ENTRY else 0),
+                "input_bytes": input_bytes,
                 "output_bytes": len(expected),
                 "median_ms": round(statistics.median(t for t, _ in measurements) / 1e6, 3),
                 "max_rss_bytes": max(rss for _, rss in measurements),
@@ -627,6 +637,8 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
             return status, actual.read_bytes(), diagnostic
 
         check_import_graph(Path(tmp) / "imports", compile_file, ("wasm32", *targets))
+        if rebuild:
+            check_package_rejections(package, compile_file)
     if probe:
         for arguments, status, diagnostic in (((), 0, b""), (("trap",), 70, b"trap: division by zero\n"),
                                               (("callback-trap",), 70, b"trap: signed division overflow\n")):

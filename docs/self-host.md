@@ -31,17 +31,30 @@ with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appro
 `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and
 `windows-x86_64`.
 
-## File imports
+## Project imports
 
-At the top level of a Dew file, write `import "path/to/file.dew";`.
-All files share one module scope. Imported declarations can refer to
-declarations in the entry file and in other imports. Use distinct names for
-distinct declarations.
+Select names from a dependency project by its entry file.
 
-Import paths use forward slashes and resolve relative to the declaring file.
-Imports from stdin resolve relative to the working directory. WASI confines
-file access to its preopened directory. The compiler loads each normalized
-path once, including when imports form a cycle.
+```dew
+import { add, clamp } from "../math/package.dew";
+
+pub fn main() -> U32 { clamp(add(20, 22), 0, 100) }
+```
+
+Every function declared in the dependency is available for selection,
+including plain `fn` declarations. The same syntax selects types. Use
+selected names directly. Each dependency resolves its own references in
+its project scope and can have helpers with the same names as helpers in
+other projects. Pick distinct names within the importing project. The
+entry project controls the compiled program's ABI exports.
+
+A project entry can gather its own source files with `import "file.dew";`.
+Those declarations share the project's scope, so functions in different
+files within it call each other directly. Paths use forward slashes and
+resolve relative to the file containing the statement. Paths from stdin
+resolve relative to the working directory. Pass a named entry to deduplicate
+a cycle back to that file. With WASI, preopen a directory containing both the
+entry project and its dependencies.
 
 ```sh
 build/dewdrop-dew main.dew > project.wasm
