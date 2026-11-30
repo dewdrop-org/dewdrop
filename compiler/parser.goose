@@ -1,4 +1,6 @@
 var signed_literals = false;
+var expression_nesting = 0;
+var bound_names = dictionary<const u8[:], i64> {};
 
 let LayoutDeclaration = 1;
 let RootDeclaration = 2;
@@ -453,11 +455,9 @@ fn declarations() {
             let owner = resolve_type(item.owner, context);
             context.owner = owner;
             functions[index].owner = owner;
-            for previous in index {
-                if functions[previous].owner == owner &&
-                   spelling(functions[previous].name) == spelling(item.name) {
-                    fail(item.name, "duplicate method");
-                }
+            let method_name = intern_source_text(spelling(item.name));
+            if !method_names.insert(MethodKey { owner: owner, name: method_name }, index) {
+                fail(item.name, "duplicate method");
             }
         }
         let local = item.kind == Private || item.kind == Public;
@@ -485,9 +485,6 @@ fn declarations() {
 
 fn install_enum(name: const u8[:], declaration: const u8[:]) {
     if top_names.contains(name) { return; }
-    for item in functions {
-        if item.owner >= 0 && spelling(item.name) == name { return; }
-    }
     source_suffix.push(0x0a);
     let start = source_length();
     source_suffix.append(declaration);
@@ -497,13 +494,32 @@ fn install_enum(name: const u8[:], declaration: const u8[:]) {
 }
 
 fn bound_name(token: i64) -> i64 {
-    let word = spelling(token);
-    var index = bindings.len;
-    while index > 0 {
-        index--;
-        if bindings[index].name >= 0 && spelling(bindings[index].name) == word { return index; }
+    let binding = bound_names.get(spelling(token));
+    return if binding { binding } else { -1 };
+}
+
+fn push_binding(item: Binding) {
+    var binding = item;
+    let index = bindings.len;
+    if binding.name >= 0 {
+        let word = spelling(binding.name);
+        let previous = bound_names.get(word);
+        binding.previous = if previous { previous } else { -1 };
+        bound_names.insert(word, index);
     }
-    -1
+    bindings.push(binding);
+}
+
+fn resize_bindings(limit: i64) {
+    while bindings.len > limit {
+        let binding = bindings[bindings.len - 1];
+        if binding.name >= 0 {
+            let word = spelling(binding.name);
+            if binding.previous >= 0 { bound_names.insert(word, binding.previous); }
+            else { bound_names.remove(word); }
+        }
+        bindings.pop();
+    }
 }
 
 fn lookup(token: i64) -> i64 {
@@ -651,6 +667,9 @@ recursive fn typed_expression(minimum: i64, hint: i64, soft: bool, write_field: 
 
 recursive fn unary(hint: i64, soft: bool, write_field: bool = false) -> i64 {
     let token = token_offset();
+    if expression_nesting == 256 { fail(token, "expression is nested too deeply"); }
+    expression_nesting++;
+    defer expression_nesting--;
     if accept("-") {
         if at_number() { return number_value(hint, true); }
         let value = unary(hint, soft);
@@ -862,8 +881,10 @@ fn source_call(token: i64, hint: i64) -> i64 {
     if declaration >= 0 && aggregate_decls[declaration].kind == Structure {
         let ty = aggregate_for_constructor(declaration, hint, token);
         if !shapes[ty - CompositeBase].array_wrapper { fail(token, "use Type::{ ... } to construct a struct"); }
-        let array = typed_expression(1, Array, true);
-        require_type(array, Array, token);
+        let form = shape_forms[shapes[ty - CompositeBase].first];
+        let wrapped = shape_fields[form.first].ty;
+        let array = typed_expression(1, wrapped, true);
+        require_type(array, wrapped, token);
         return append_instruction(Rebrand, ty, [array], 0, 0, token);
     }
     let id = function_named(token);
@@ -988,11 +1009,17 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
                     expect(")");
                     let index = call(array_push(element, view), Int, [value, item], member);
                     value = append_instruction(Add, Int, [index, constant(1, member)], 0, 0, member);
+                } else if at("(") {
+                    value = receiver_call(value, member);
                 } else { fail(member, "unknown array member"); }
             } else if byte_sequence(values[value].ty) {
                 expect(".");
-                expect("len");
-                value = byte_length(value, token);
+                let member = name();
+                if spelling(member) == "len" {
+                    value = byte_length(value, token);
+                } else if at("(") {
+                    value = receiver_call(value, member);
+                } else { fail(member, "unknown byte-sequence member"); }
             } else { value = field_access(value, soft, write_field); }
         }
         else if accept("[") {
@@ -1241,7 +1268,7 @@ recursive fn statement(hint: i64) -> i64 {
         if value < 0 { fail(binding, "binding initializer does not return a value"); }
         if ty > 0 { require_type(value, ty, binding); }
         item_end();
-        bindings.push(Binding { name: binding, value: value, mutable: mutable });
+        push_binding(Binding { name: binding, value: value, mutable: mutable });
         return -1;
     }
     if lexer.current.kind == Identifier && following("=") && !lexer.next.line_break {
@@ -1289,7 +1316,7 @@ fn bodies(mode: i64) {
             let value = if index == 0 && signature.value_variant >= 0 {
                 scalar_constant(ty, value_variants[signature.value_variant].bits, signature.name)
             } else { append_instruction(Parameter, ty, [], index, 0, signature.name) };
-            bindings.push(Binding { name: signature.parameter_names[index], value: value, mutable: false });
+            push_binding(Binding { name: signature.parameter_names[index], value: value, mutable: false });
         }
         if is_dynamic(signature.result) {
             result_destination = append_instruction(Parameter, signature.result, [],
@@ -1315,7 +1342,7 @@ fn bodies(mode: i64) {
             } else { finish_return(tail, lexer.previous.start); }
         }
         invariant(lexer.current.kind == End && lexer.previous.end == signature.body_end);
-        bindings.resize(0);
+        resize_bindings(0);
         invariant(mode < PlanBodies || functions.len == known_signatures);
         verify_function(id, mode <= AnalyzeBodies);
         let promoted = promote_scratch_joins();

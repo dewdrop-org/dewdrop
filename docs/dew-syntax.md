@@ -867,7 +867,7 @@ checked handles rather than unbounded inline expansion.
 Nonrecursive aggregate temporaries use activation scratch storage. A function
 records the scratch top on entry and restores it on every normal return.
 Dynamic return values use a caller-owned destination allocated below argument
-copies, so the destination survives the callee's restore. There are 64 scratch
+copies, so the destination survives the callee's restore. There are 80 scratch
 slots per runtime context. Each slot begins with 256 inline words; a growable
 array may acquire a larger power-of-two backing extent. Exhaustion traps.
 
@@ -1063,13 +1063,13 @@ suggestions:
 | Expression operator nesting | 64 pending operators |
 | Exact roots per module | 8 |
 | Exact-root reserved extent | 32 64-KiB pages each |
-| Scratch slots per context | 64 |
+| Scratch slots per context | 80 |
 | Recursive arena nodes | 256 |
-| Marked recursive entries | 64 live |
+| Marked recursive entries | 256 live |
 | Callback permits | 32 live |
 
 The implementation reads bootstrap sources through a 64-KiB window. The
-self-hosted compiler caches four 32-KiB windows across a joined project. These
+self-hosted compiler caches three 32-KiB windows across a joined project. These
 window sizes affect memory use, not token or declaration boundaries.
 
 Compilation collects all declarations before checking bodies. The parser emits

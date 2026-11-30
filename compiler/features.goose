@@ -81,6 +81,7 @@ fn declaration_head() -> bool {
 // its signature and body never reach the parser or the declaration index.
 fn skip_feature_declaration() {
     var braced = true;
+    accept("pub");
     if accept("extern") {
         braced = lexer.current.kind == StringLiteral;
         if !braced {
@@ -88,7 +89,6 @@ fn skip_feature_declaration() {
             expect("fn");
         } else { advance_token(); }
     } else {
-        accept("pub");
         if at("type") || at("root") { braced = false; }
         else if at("export") || at("callback") || at("recursive") {
             advance_token();

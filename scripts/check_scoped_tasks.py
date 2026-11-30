@@ -56,7 +56,7 @@ RECURSION_TRAP = """recursive fn descend(remaining: U32) -> U32 {
     let child = spawn descend(remaining - 1)
     join child
 }
-pub fn main() -> U32 { descend(64) }
+pub fn main() -> U32 { descend(256) }
 """
 
 

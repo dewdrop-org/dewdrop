@@ -27,6 +27,22 @@ fn mov_imm<A>(output: A&, dst: i64, value: i64, wide: bool = false) -> bool {
     if !gpr(dst) || (!wide && !fits_signed(value, 32) && !fits_unsigned(value, 32)) {
         return false;
     }
+    if wide && fits_unsigned(value, 32) {
+        // A 32-bit register write clears the upper half and is shorter than
+        // movabs for every zero-extended 32-bit constant.
+        rex(output, 0, dst, false);
+        byte(output, 0xb8 | (dst & 7));
+        little(output, value, 4);
+        return true;
+    }
+    if wide && fits_signed(value, 32) {
+        // C7 /0 sign-extends imm32 to the 64-bit destination.
+        rex(output, 0, dst, true);
+        byte(output, 0xc7);
+        byte(output, modrm(3, 0, dst));
+        little(output, value, 4);
+        return true;
+    }
     rex(output, 0, dst, wide);
     byte(output, 0xb8 | (dst & 7));
     little(output, value, if wide { 8 } else { 4 });

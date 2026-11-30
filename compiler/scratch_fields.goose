@@ -5,6 +5,31 @@ struct JoinedScratchFields {
     types: i64[ScratchJoinLimit] = [0; ScratchJoinLimit],
     count: i64 = 0
 }
+struct ScratchFieldUse { index: i64, input: i64, next: i64 }
+var scratch_field_use_heads: i64[>..<] = [];
+var scratch_field_uses: ScratchFieldUse[>..<] = [];
+
+fn index_scratch_field_uses() {
+    scratch_field_use_heads.resize(0);
+    scratch_field_use_heads.resize(values.len, -1);
+    scratch_field_uses.resize(0);
+    for node, index in tape {
+        for input in node.count {
+            let value = operand(node, input);
+            scratch_field_uses.push(ScratchFieldUse { index: index, input: input,
+                                                     next: scratch_field_use_heads[value] });
+            scratch_field_use_heads[value] = scratch_field_uses.len - 1;
+        }
+        if node.op == Jump {
+            for position in node.c {
+                let value = edge_values[node.b + position];
+                scratch_field_uses.push(ScratchFieldUse { index: index, input: -(position as i64) - 1,
+                                                         next: scratch_field_use_heads[value] });
+                scratch_field_use_heads[value] = scratch_field_uses.len - 1;
+            }
+        }
+    }
+}
 
 fn joined_scratch_field(plan: JoinedScratchFields&, slot: i64) -> i64 {
     for field in plan.count {
@@ -15,26 +40,23 @@ fn joined_scratch_field(plan: JoinedScratchFields&, slot: i64) -> i64 {
 
 fn collect_joined_scratch_fields(owner: i64, id: i64, opcode: i64, plan: JoinedScratchFields&) -> bool {
     let join = blocks[id];
-    for node, index in tape {
-        for input in node.count {
-            if operand(node, input) != owner { continue; }
-            if input != 0 || node.op != opcode || index < join.first || index >= join.end { return false; }
-            let ty = values[instruction_info[index].result].ty;
-            let field = joined_scratch_field(plan, node.a);
-            if field >= 0 {
-                if plan.types[field] != ty { return false; }
-            } else {
-                if plan.count == ScratchJoinLimit { return false; }
-                plan.slots[plan.count] = node.a;
-                plan.types[plan.count] = ty;
-                plan.count++;
-            }
+    var use = scratch_field_use_heads[owner];
+    while use >= 0 {
+        let item = scratch_field_uses[use];
+        if item.input != 0 { return false; }
+        let node = tape[item.index];
+        if node.op != opcode || item.index < join.first || item.index >= join.end { return false; }
+        let ty = values[instruction_info[item.index].result].ty;
+        let field = joined_scratch_field(plan, node.a);
+        if field >= 0 {
+            if plan.types[field] != ty { return false; }
+        } else {
+            if plan.count == ScratchJoinLimit { return false; }
+            plan.slots[plan.count] = node.a;
+            plan.types[plan.count] = ty;
+            plan.count++;
         }
-        if node.op == Jump {
-            for slot in node.c {
-                if edge_values[node.b + slot] == owner { return false; }
-            }
-        }
+        use = item.next;
     }
     return plan.count != 0;
 }
@@ -47,24 +69,24 @@ fn collect_incoming_scratch_fields(source: i64, slot: i64, plan: JoinedScratchFi
     let def = values[owner].definition;
     if def < 0 || values[owner].block_id != source || tape[def].op != ObjectAlloc ||
        tape[def].b != 0 || tape[def].c != 0 { return -1; }
-    for index in (def + 1)..tape.len {
+    var use = scratch_field_use_heads[owner];
+    while use >= 0 {
+        let item = scratch_field_uses[use];
+        let index = item.index;
         let node = tape[index];
-        for input in node.count {
-            if operand(node, input) != owner { continue; }
-            if input != 0 || node.op != SlotStore || index >= tail { return -1; }
+        if item.input >= 0 {
+            if item.input != 0 || node.op != SlotStore || index <= def || index >= tail { return -1; }
             let field = joined_scratch_field(plan, node.a);
-            if field >= 0 { fields[field] = operand(node, 1); }
-        }
-        if node.op == Jump {
-            for position in node.c {
-                if edge_values[node.b + position] == owner && (index != tail || position != slot) { return -1; }
-            }
-        }
+            // Uses are indexed newest first. Keep the first store seen for a
+            // field so promotion transports its final value, not its initializer.
+            if field >= 0 && fields[field] < 0 { fields[field] = operand(node, 1); }
+        } else if index != tail || -item.input - 1 != slot { return -1; }
+        use = item.next;
     }
     for field in plan.count {
         let value = fields[field];
         if value < 0 || values[value].ty != plan.types[field] { return -1; }
-    }
+        }
     return def;
 }
 
@@ -150,6 +172,7 @@ fn promote_scratch_join(id: i64, slot: i64, left: i64, right: i64) -> bool {
 
 fn promote_scratch_joins() -> bool {
     var changed = false;
+    index_scratch_field_uses();
     for item, id in blocks {
         if item.phi_count == 0 || item.first < 0 { continue; }
         let first = dominators[id].first_predecessor;
@@ -159,7 +182,11 @@ fn promote_scratch_joins() -> bool {
         let right = predecessors[second].block_id;
         if left == right || blocks[left].end > item.first || blocks[right].end > item.first { continue; }
         for slot in item.phi_count {
-            if promote_scratch_join(id, slot, left, right) { changed = true; break; }
+            if promote_scratch_join(id, slot, left, right) {
+                changed = true;
+                index_scratch_field_uses();
+                break;
+            }
         }
     }
     return changed;

@@ -40,7 +40,7 @@ const source_buffer_min_bytes = 65536;
 // token and declarations elsewhere in the input.
 const source_window_size = 32768;
 const small_source_window_size = 4096;
-const source_window_count = 4;
+const source_window_count = 2;
 const invalid = 0xffffffff;
 const target_feature_id = invalid;
 const os_feature_id = invalid - 1;
@@ -212,7 +212,7 @@ var source_recent: [source_window_count]*SourceWindow = recent: {
     for (&order, 0..) |*entry, i| entry.* = &source_windows[i];
     break :recent order;
 };
-var artifact: [4096]u8 = undefined;
+var artifact: [3072]u8 = undefined;
 var used: usize = 0;
 var write_failed = false;
 export var dh_options: options.Options = .{};

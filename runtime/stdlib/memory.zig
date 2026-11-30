@@ -13,12 +13,27 @@ pub const length = checked.dd_view_len;
 pub const get = checked.dd_view_get;
 pub const push = checked.dd_view_push;
 
+const small_size = 4096;
+const small_count = 3;
+var small_buffers: [small_count][small_size]u8 = undefined;
+var small_used: u8 = 0;
+
 pub const Buffer = struct {
     bytes: []u8,
     extent: usize,
+    small: u8 = std.math.maxInt(u8),
 
     pub fn init(size: usize) ?Buffer {
         if (size > max_bytes) return null;
+        if (!wasm and size <= small_size) {
+            for (&small_buffers, 0..) |*storage, index| {
+                const bit = @as(u8, 1) << @intCast(index);
+                if ((small_used & bit) == 0) {
+                    small_used |= bit;
+                    return .{ .bytes = storage[0..size], .extent = 0, .small = @intCast(index) };
+                }
+            }
+        }
         var extent: usize = 65536;
         while (extent < size) extent *= 2;
         const p = if (wasm or linux)
@@ -35,7 +50,13 @@ pub const Buffer = struct {
     }
 
     pub fn deinit(self: Buffer) void {
-        if (wasm) platform.freeScratch(self.bytes.ptr, self.extent) else _ = platform.release(self.bytes.ptr, self.extent);
+        if (self.small != std.math.maxInt(u8)) {
+            small_used &= ~(@as(u8, 1) << @intCast(self.small));
+        } else if (wasm) {
+            platform.freeScratch(self.bytes.ptr, self.extent);
+        } else {
+            _ = platform.release(self.bytes.ptr, self.extent);
+        }
     }
 
     pub fn snapshot(reference: u64) ?Buffer {

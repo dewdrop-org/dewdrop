@@ -7,12 +7,22 @@ const wasi = std.os.wasi;
 const wasm = target.cpu.arch == .wasm32;
 const supported = wasm or target.os.tag == .linux;
 
+fn firstPreopen() ?wasi.fd_t {
+    for (3..64) |candidate| {
+        const fd: wasi.fd_t = @intCast(candidate);
+        var prestat: wasi.prestat_t = undefined;
+        if (wasi.fd_prestat_get(fd, &prestat) == .SUCCESS and prestat.pr_type == .DIR) return fd;
+    }
+    return null;
+}
+
 fn open(path: [:0]const u8, writing: bool) ?i32 {
     if (wasm) {
         const rights: wasi.rights_t = if (writing) .{ .FD_WRITE = true } else .{ .FD_READ = true };
         const flags: wasi.oflags_t = if (writing) .{ .CREAT = true, .TRUNC = true } else .{};
         var fd: wasi.fd_t = undefined;
-        if (wasi.path_open(3, .{ .SYMLINK_FOLLOW = true }, path.ptr, path.len, flags, rights, .{}, .{}, &fd) != .SUCCESS) return null;
+        const directory = firstPreopen() orelse return null;
+        if (wasi.path_open(directory, .{ .SYMLINK_FOLLOW = true }, path.ptr, path.len, flags, rights, .{}, .{}, &fd) != .SUCCESS) return null;
         return fd;
     }
     const flags: linux.O = if (writing) .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true } else .{ .CLOEXEC = true };

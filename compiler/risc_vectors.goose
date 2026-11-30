@@ -307,8 +307,11 @@ fn risc_reduce_bytes(node: InstructionNode, result: i64) {
     risc_move(ptr, risc_read(operand(node, 0), ptr));
     risc_move(count, risc_read(operand(node, 1), count), false);
     if node.b != 0 {
-        risc_const(work, node.b);
+        // Pointer arithmetic needs an XLEN-wide zero-extended U32. Reload the
+        // canonical narrow value afterwards for the existing U32 comparison.
+        risc_const(work, node.b, !arm_machine());
         risc_binary(ptr, Add, ptr, work, true);
+        if !arm_machine() { risc_const(work, node.b); }
         let short = risc_cond_jump(Less, count, work);
         risc_binary(count, Subtract, count, work, false);
         let ready = risc_jump_placeholder();

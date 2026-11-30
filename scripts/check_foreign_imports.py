@@ -1,5 +1,8 @@
 """Run foreign declaration blocks through both compilers and linkers."""
 
+if not __debug__:
+    raise SystemExit("check_foreign_imports.py requires assertions; do not run Python with -O")
+
 import argparse
 import json
 from pathlib import Path
@@ -11,6 +14,7 @@ import tempfile
 import wasmtime
 
 from check_wasm_runtime import FacetExit, run_wasi
+from link_wasm import HEADER, check_command
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +83,24 @@ uint32_t increment(uint32_t value) { return value + delta; }
     config.wasm_multi_memory = True
     engine = wasmtime.Engine(config)
 
+    try:
+        check_command(HEADER, {})
+    except ValueError as error:
+        assert "host I/O memory" in str(error)
+    else:
+        raise AssertionError("a command without an exported memory was accepted")
+
+    invalid = work / "invalid-input"
+    invalid.write_bytes(b"invalid")
+    stale_wasm = work / "stale.wasm"
+    stale_wasm.write_bytes(b"stale")
+    run(*link_wasm, invalid, stale_wasm, status=1, capture_output=True)
+    assert not stale_wasm.exists()
+    stale_native = work / "stale-native"
+    stale_native.write_bytes(b"stale")
+    run(*link_native, invalid, stale_native, status=1, capture_output=True)
+    assert not stale_native.exists()
+
     for compiler, self_hosted in ((args.bootstrap, False), (args.compiler, True)):
         def compile_source(source, target, output, status=0, declarations=(), flags=()):
             if self_hosted:
@@ -92,6 +114,19 @@ uint32_t increment(uint32_t value) { return value + delta; }
         command = work / "command.wasm"
         compile_source(fixture, "wasm32-unknown", raw)
         compile_source(fixture, "x86_64", native)
+        if not self_hosted:
+            wasm_alias = work / "wasm-provider-alias.wasm"
+            shutil.copyfile(provider, wasm_alias)
+            wasm_before = wasm_alias.read_bytes()
+            run(*link_wasm, raw, wasm_alias, "--link-module", NAMESPACE, wasm_alias,
+                status=1, capture_output=True)
+            assert wasm_alias.read_bytes() == wasm_before
+            native_alias = work / "native-provider-alias.a"
+            shutil.copyfile(archive, native_alias)
+            native_before = native_alias.read_bytes()
+            run(*link_native, native, native_alias, "--link-object", native_alias,
+                status=1, capture_output=True)
+            assert native_alias.read_bytes() == native_before
         unknown = run(*link_native, native, work / "app", "--lockfile", lockfile,
                       "--link-object", archive, status=1, capture_output=True)
         assert b"no matching package in dew.lock" in unknown.stderr
@@ -218,6 +253,20 @@ uint32_t increment(uint32_t value) { return value + delta; }
                             'pub fn main() -> U32 { let import = 42; import }'):
             invalid.write_text(declaration)
             compile_source(invalid, "wasm32-unknown", work / "invalid.wasm", status=1)
+
+        command_invalid = work / "command-invalid.dew"
+        for source_text, diagnostic in (
+            ('pub fn _start()->U32 { 7 } pub fn main()->U32 { 42 }',
+             b"export name '_start' is reserved"),
+            ('pub fn run()->U32 { 1 } pub fn main()->U32 { 42 }',
+             b"run has an incompatible command entry signature"),
+            ('pub fn main()->F64 { 42.0f64 }',
+             b"main has an incompatible command entry signature"),
+        ):
+            command_invalid.write_text(source_text)
+            compile_source(command_invalid, "wasm32-wasi", raw)
+            rejected = run(*link_wasm, raw, command, status=1, capture_output=True)
+            assert diagnostic in rejected.stderr, rejected.stderr
 
 
 def main():

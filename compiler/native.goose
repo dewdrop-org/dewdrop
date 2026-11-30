@@ -13,7 +13,45 @@ let Ret = 11;
 let InvalidInstruction = 12;
 
 var machine_values: MachineValue[>..<] = [];
-var spill_ends: i64[>..<] = [];
+struct SpillInterval { end: i64, slot: i64 }
+
+fn spill_heap_push(heap: SpillInterval[>..<]&, item: SpillInterval) {
+    heap.push(item);
+    var child = heap.len - 1;
+    while child != 0 {
+        let parent = (child - 1) >> 1;
+        if heap[parent].end <= heap[child].end { break; }
+        let swap = heap[parent]; heap[parent] = heap[child]; heap[child] = swap;
+        child = parent;
+    }
+}
+
+fn spill_heap_pop(heap: SpillInterval[>..<]&) -> SpillInterval {
+    let result = heap[0];
+    let tail = heap.pop();
+    if heap.len != 0 {
+        heap[0] = tail;
+        var parent = 0;
+        while true {
+            let left = parent * 2 + 1;
+            if left >= heap.len { break; }
+            let right = left + 1;
+            let child = if right < heap.len && heap[right].end < heap[left].end { right } else { left };
+            if heap[parent].end <= heap[child].end { break; }
+            let swap = heap[parent]; heap[parent] = heap[child]; heap[child] = swap;
+            parent = child;
+        }
+    }
+    result
+}
+
+fn assign_spill_slot(active: SpillInterval[>..<]&, free: i64[>..<]&, count: i64&,
+                     first: i64, end: i64) -> i64 {
+    while active.len != 0 && active[0].end < first { free.push(spill_heap_pop(active).slot); }
+    let slot = if free.len != 0 { free.pop() } else { let value = count; count++; value };
+    spill_heap_push(active, SpillInterval { end: end, slot: slot });
+    slot
+}
 var native_text: u8[>..<] = [];
 var native_rela: u8[>..] = [];
 var native_symtab: u8[>..] = [];
@@ -32,7 +70,14 @@ let saved_registers = [3, 12];           // ebx, r12d
 let FirstStackSlot = 16;
 
 let MachineCopyTemp = -3;
-struct MachineCopy { value: i64, source: i64, destination: i64, vector: bool, floating: bool = false, pending: bool = true }
+struct MachineLocation { home: i64, vector: bool, floating: bool }
+fn hash(location: MachineLocation) -> u64 {
+    return hash_combine(hash_combine(hash(location.home), hash(location.vector)), hash(location.floating));
+}
+struct MachineCopy {
+    value: i64, source: i64, destination: i64, vector: bool,
+    floating: bool = false, pending: bool = true, next_source: i64 = -1
+}
 var machine_copies: MachineCopy[>..<] = [];
 
 fn emit_machine_copy(destination: i64, source: i64, vector: bool, floating: bool, value: i64) {
@@ -41,31 +86,67 @@ fn emit_machine_copy(destination: i64, source: i64, vector: bool, floating: bool
 }
 
 fn resolve_machine_copies() {
+    var source_counts = dictionary<MachineLocation, i64> {};
+    var source_heads = dictionary<MachineLocation, i64> {};
+    var destinations = dictionary<MachineLocation, i64> {};
+    var ready: i64[>..<] = [];
+    for copy, index in machine_copies {
+        let source = MachineLocation { home: copy.source, vector: copy.vector, floating: copy.floating };
+        let previous = source_heads.get(source);
+        machine_copies[index].next_source = if previous { previous - 1 } else { -1 };
+        source_heads.insert(source, index + 1);
+        let count = source_counts.get(source);
+        source_counts.insert(source, if count { count + 1 } else { 1 });
+        let destination = MachineLocation { home: copy.destination, vector: copy.vector, floating: copy.floating };
+        invariant(!destinations.get(destination));
+        destinations.insert(destination, index + 1);
+    }
+    for copy, index in machine_copies {
+        let destination = MachineLocation { home: copy.destination, vector: copy.vector, floating: copy.floating };
+        if !source_counts.get(destination) { ready.push(index); }
+    }
     var left = machine_copies.len;
-    while left > 0 {
-        var cycle = -1;
-        for copy, index in machine_copies {
-            if !copy.pending { continue; }
-            cycle = index;
-            var blocked = false;
-            for other in machine_copies {
-                if other.pending && other.source == copy.destination && other.vector == copy.vector && other.floating == copy.floating { blocked = true; break; }
-            }
-            if blocked { continue; }
-            emit_machine_copy(copy.destination, copy.source, copy.vector, copy.floating, copy.value);
-            machine_copies[index].pending = false;
-            left--;
-            cycle = -1;
-            break;
-        }
-        if cycle >= 0 {
+    var cycle = 0;
+    while left != 0 {
+        if ready.len == 0 {
+            while !machine_copies[cycle].pending { cycle++; }
             let copy = machine_copies[cycle];
+            let source = MachineLocation { home: copy.source, vector: copy.vector, floating: copy.floating };
+            let temporary = MachineLocation { home: MachineCopyTemp, vector: copy.vector, floating: copy.floating };
             emit_machine_copy(MachineCopyTemp, copy.source, copy.vector, copy.floating, copy.value);
-            for other, index in machine_copies {
-                if other.pending && other.source == copy.source && other.vector == copy.vector && other.floating == copy.floating {
+            var moved = 0;
+            let first = source_heads.get(source);
+            var index = -1;
+            if first { index = first - 1; } else { invariant(false); }
+            while index >= 0 {
+                let next = machine_copies[index].next_source;
+                if machine_copies[index].pending {
                     machine_copies[index].source = MachineCopyTemp;
+                    moved++;
                 }
+                index = next;
             }
+            source_counts.insert(source, 0);
+            let temporary_count = source_counts.get(temporary);
+            source_counts.insert(temporary, (if temporary_count { temporary_count } else { 0 }) + moved);
+            let unblocked = destinations.get(source);
+            if unblocked { ready.push(unblocked - 1); } else { invariant(false); }
+        }
+        let index = ready.pop();
+        let copy = machine_copies[index];
+        if !copy.pending { continue; }
+        emit_machine_copy(copy.destination, copy.source, copy.vector, copy.floating, copy.value);
+        machine_copies[index].pending = false;
+        left--;
+        let source = MachineLocation { home: copy.source, vector: copy.vector, floating: copy.floating };
+        let count = source_counts.get(source);
+        var remaining = -1;
+        if count { remaining = count - 1; } else { invariant(false); }
+        invariant(remaining >= 0);
+        source_counts.insert(source, remaining);
+        if remaining == 0 {
+            let unblocked = destinations.get(source);
+            if unblocked { ready.push(unblocked - 1); }
         }
     }
 }
@@ -183,7 +264,9 @@ fn plan_frame() -> i64 {
         var register_ends = [-1, -1];
         var float_ends = [-1; 16];
         var next_call = item.first;
-        spill_ends.resize(0);
+        var active_spills: SpillInterval[>..<] = [];
+        var free_spills: i64[>..<] = [];
+        var spill_count = 0;
         for index in item.first..item.end {
             if next_call <= index {
                 next_call = index + 1;
@@ -212,13 +295,10 @@ fn plan_frame() -> i64 {
                 }
             }
             if machine_location(id) >= 0 { continue; }
-            var spill = 0;
-            while spill < spill_ends.len && spill_ends[spill] >= index { spill++; }
-            if spill == spill_ends.len { spill_ends.push(last); }
-            else { spill_ends[spill] = last; }
+            let spill = assign_spill_slot(active_spills, free_spills, spill_count, index, last);
             machine_values[id].location = FirstStackSlot + fixed_slots + spill;
         }
-        if spill_ends.len > peak_spills { peak_spills = spill_ends.len; }
+        if spill_count > peak_spills { peak_spills = spill_count; }
     }
     return ((fixed_slots + peak_spills) * 8 + 15) & -16;
 }
@@ -231,9 +311,9 @@ fn move_location(dst: i64, src: i64, wide: bool = false) {
     if src == dst { return; }
     let width = if wide { 8 } else { 4 };
     if src >= FirstStackSlot {
-        invariant(x86::memory(native_text, dst, 5, x64_slot_disp(src, width), width, false, true));
+        invariant(x86::memory(native_text, dst, 5, x64_slot_disp(src, width), width, false));
     } else if dst >= FirstStackSlot {
-        invariant(x86::memory(native_text, src, 5, x64_slot_disp(dst, width), width, true, true));
+        invariant(x86::memory(native_text, src, 5, x64_slot_disp(dst, width), width, true));
     } else { invariant(x86::mov_register(native_text, dst, src, wide)); }
 }
 

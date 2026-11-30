@@ -10,12 +10,8 @@ fn read_implementation() {
 }
 
 fn method_named(owner: i64, token: i64) -> i64 {
-    for routine, index in functions {
-        if routine.owner == owner && routine.name >= 0 && spelling(routine.name) == spelling(token) {
-            return index;
-        }
-    }
-    -1
+    let method = method_names.get(MethodKey { owner: owner, name: intern_source_text(spelling(token)) });
+    return if method { method } else { -1 };
 }
 
 fn qualified_owner(token: i64, hint: i64) -> i64 {
@@ -48,3 +44,6 @@ fn receiver_call(receiver: i64, token: i64) -> i64 {
     expect(")");
     result
 }
+struct MethodKey { owner: i64, name: const u8[:] }
+fn hash(key: MethodKey) -> u64 { hash_combine(hash(key.owner), hash(key.name)) }
+var method_names = dictionary<MethodKey, i64> {};

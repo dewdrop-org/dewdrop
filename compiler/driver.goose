@@ -94,6 +94,11 @@ fn command_line() {
         print("cannot read ", input);
         exit(2);
     }
+    if emitting && output_is_source(output) {
+        dewdrop_close_source();
+        print("input and output paths must differ");
+        exit(2);
+    }
     let input_size = source_length();
     start_lexer(0, input_size);
     install_runtime();

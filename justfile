@@ -13,6 +13,7 @@ cargo_path := env("HOME", ".") / ".cargo/bin/cargo"
 default_cargo := if path_exists(cargo_path) == "true" { cargo_path } else { "cargo" }
 CARGO := env("CARGO", default_cargo)
 ZIG := env("ZIG", "zig")
+STRIP := env("STRIP", "strip")
 WINE := env("WINE", "")
 wine_arg := if WINE == "" { "" } else { "--wine " + quote(WINE) }
 SELF_HOST_PLATFORM := env("SELF_HOST_PLATFORM", "linux-x86_64")
@@ -32,7 +33,12 @@ build:
     #!/usr/bin/env bash
     set -euo pipefail
     output=build/dewdrop
-    if [[ -x "$output" ]]; then
+    stamp=build/dewdrop.goose-toolchain
+    stamp_tmp=build/dewdrop.goose-toolchain.tmp
+    goose_path=$(command -v {{ quote(GOOSE) }})
+    goose_version=$({{ quote(GOOSE) }} --version)
+    toolchain="$goose_path|$goose_version"
+    if [[ -x "$output" && -f "$stamp" && "$(command cat "$stamp")" == "$toolchain" ]]; then
         outdated=false
         for source in justfile .mise.toml compiler compiler/*.{goose,c,build}; do
             if [[ "$source" -nt "$output" ]]; then
@@ -43,7 +49,11 @@ build:
         if [[ "$outdated" == false ]]; then exit 0; fi
     fi
     mkdir -p build
-    {{ quote(GOOSE) }} build compiler/dewdrop.goose -O2 -o "$output"
+    temporary=build/dewdrop.tmp
+    {{ quote(GOOSE) }} build compiler/dewdrop.goose -O2 -o "$temporary"
+    mv "$temporary" "$output"
+    printf '%s\n' "$toolchain" > "$stamp_tmp"
+    mv "$stamp_tmp" "$stamp"
 
 alias all := build
 
@@ -86,6 +96,31 @@ check-bootstrap: build
 
 self-host: build
     {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }}
+
+# Produce the compact Linux x86-64 release while retaining the unstripped
+# self-hosted compiler for debugging and core-dump symbolization.
+release-linux: self-host
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ {{ quote(SELF_HOST_PLATFORM) }} != linux-x86_64 ]]; then
+        echo "release-linux requires SELF_HOST_PLATFORM=linux-x86_64" >&2
+        exit 2
+    fi
+    input={{ quote(SELF_HOST_EXE) }}
+    output=build/dewdrop-dew-stripped
+    temporary=$(mktemp build/dewdrop-dew-stripped.XXXXXX)
+    expected=$(mktemp build/dewdrop-release-expected.XXXXXX)
+    actual=$(mktemp build/dewdrop-release-actual.XXXXXX)
+    trap 'rm -f -- "$temporary" "$expected" "$actual"' EXIT
+    cp --preserve=mode -- "$input" "$temporary"
+    {{ quote(STRIP) }} -s --strip-section-headers \
+        --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment "$temporary"
+    mapfile -t sources < <(sed 's|^|self_host/|' self_host/sources.txt)
+    "$input" -Dtarget=wasm32-wasi "${sources[@]}" > "$expected"
+    "$temporary" -Dtarget=wasm32-wasi "${sources[@]}" > "$actual"
+    cmp "$expected" "$actual"
+    mv "$temporary" "$output"
+    printf 'built %s: %s -> %s bytes\n' "$output" "$(wc -c < "$input")" "$(wc -c < "$output")"
 
 check-self-host-native: self-host
     {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --compiler {{ quote(SELF_HOST_EXE) }} \

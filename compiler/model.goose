@@ -19,7 +19,7 @@ struct Value { ty: i64, block_id: i64, definition: i64 }
 struct InstructionNode { op: u8, count: u8, pad 2, a: u32, b: u32, c: u32 }
 struct InstructionInfo { result: i32, source: i64 }
 struct BasicBlock { first: i64 = -1, end: i64 = -1, phi_first: i64 = 0, phi_count: i64 = 0, inbound: i64 = 0 }
-struct Binding { name: i64, value: i64, mutable: bool }
+struct Binding { name: i64, value: i64, mutable: bool, previous: i64 = -1 }
 struct Loop { header: i64, leave: i64, bindings: i64 }
 struct Snapshot { first: i64, count: i64 }
 

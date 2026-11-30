@@ -59,6 +59,14 @@ int64_t dewdrop_read_source(int64_t offset, uint8_t *buffer, int64_t count) {
     return total;
 }
 
+int64_t dewdrop_output_is_source(const uint8_t *path) {
+    struct stat source;
+    struct stat output;
+    if (source_fd < 0 || fstat(source_fd, &source) != 0) return 0;
+    if (stat((const char *)path, &output) != 0) return 0;
+    return source.st_dev == output.st_dev && source.st_ino == output.st_ino;
+}
+
 void dewdrop_close_source(void) {
     if (source_fd >= 0) close(source_fd);
     source_fd = -1;

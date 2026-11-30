@@ -15,7 +15,17 @@ build/dewdrop-dew < build/example.dew > build/example.o
 python3 scripts/link_native.py linux-x86_64 build/example.o build/example
 just check-self-host-native
 just check-self-host-native-rebuild
+just release-linux
 ```
+
+`just release-linux` leaves the debuggable compiler at `build/dewdrop-dew` and
+writes the compact release to `build/dewdrop-dew-stripped`. It applies GNU
+`strip -s --strip-section-headers` and removes `.eh_frame`, `.eh_frame_hdr`, and
+`.comment`, then requires the stripped and unstripped compilers to reproduce the
+same self-hosted Wasm byte for byte. Set `STRIP` to select a compatible GNU
+strip executable. The compact artifact intentionally has no symbols, unwind
+metadata, or ELF section table; retain the unstripped binary for debugging and
+core-dump symbolization.
 
 The native command defaults to the architecture it was built for, either
 x86-64 or AArch64. It accepts one or more source paths and reads a seekable
@@ -30,9 +40,9 @@ Both Wasm targets emit a core module. Link it with `scripts/link_wasm.py`
 to produce a WASI command.
 Both commands write diagnostics to stderr and emit an artifact to stdout after
 accepting the entire package.
-The compiler caches four source windows across all files. The first file and
-files larger than 128 KiB use 32 KiB windows. The other files use 4 KiB windows.
-It stages 4 KiB of output at a time.
+The compiler caches two source windows across all files. The first file and
+files larger than 64 KiB use 32 KiB windows. The other files use 4 KiB windows.
+It stages 3 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
 with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appropriate platform from

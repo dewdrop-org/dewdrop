@@ -17,6 +17,7 @@ import time
 
 import wasmtime
 from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, runtime_commands
+from link_native import translated_assembly
 from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
 
@@ -99,6 +100,11 @@ COMPILE_FAILURES = {
         "match value { X(p), Y(q) => p; } }",
         "alternatives must bind the same names",
     ),
+    "duplicate_pattern_alternative": (
+        "enum E { Left; Right; } fn bad(value:E)->u32 { "
+        "match value { Left, Left => 1; Right => 2; } }",
+        "duplicate pattern alternative",
+    ),
     "not_a_receiver": (
         "struct R {} impl R { fn func()->I32 { 0 } } "
         "fn bad(value:R)->I32 { value.func() }",
@@ -163,6 +169,10 @@ COMPILE_FAILURES = {
     ),
     "generic_syntax": ("fn bad<T(x:u32)->u32 { return x; }", "expected `>`"),
     "ambiguous_expression": ("fn bad()->u32 { return 1 < <2; }", "expected a name"),
+    "expression_nesting": (
+        "fn bad()->u32 { " + "(" * 300 + "1u32" + ")" * 300 + " }",
+        "expression is nested too deeply",
+    ),
     "loop_control": ("fn bad()->u32 { break; }", "loop control outside a loop"),
     "immutable_assignment": ("fn bad()->u32 { let x = 4; x = 5; return x; }", "cannot assign to let"),
     "recursion": (
@@ -237,6 +247,13 @@ RUNTIME_FAILURES = {
     "byte_bounds": (
         'export fn run(mode:u32)->u32 { b"one"[3]; return 0; }', "byte index out of bounds",
     ),
+    "offset_bounds_cache": (
+        "fn probe(bytes:String,count:u32)->u32 { var total=0; if count < bytes.len { var i=0; "
+        "while i < count { total=total+u32_from_u8(bytes[i]); "
+        "total=total+u32_from_u8(bytes[i+2]); i=i+1; } } return total; } "
+        'export fn run(mode:u32)->u32 { probe("abc",2); return 0; }',
+        "byte index out of bounds",
+    ),
     "division_by_zero": (
         "export fn run(mode:u32)->u32 { 12u64 / 0; return 0; }", "division by zero",
     ),
@@ -292,7 +309,7 @@ RUNTIME_FAILURES = {
     ),
     "scratch_capacity": (
         "export fn run(mode:u32)->u32 { var i = 0; "
-        "while i < 65 { array(); i = i + 1; } return 0; }",
+        "while i < 81 { array(); i = i + 1; } return 0; }",
         "scratch capacity exhausted",
     ),
     "array_bounds": (
@@ -433,6 +450,11 @@ class Checker:
         undefined = {line.split()[-1] for line in symbols.splitlines() if b" UND " in line}
         if b"math.increment" not in undefined or b"dh_host_increment" in undefined:
             raise AssertionError(f"declared native import did not use its link symbol: {sorted(undefined)!r}")
+        for platform, expected in (("macos", 'callq "_math.increment"'),
+                                   ("windows", 'callq "math.increment"')):
+            assembly = "\n".join(translated_assembly(native.read_bytes(), 62, platform, False))
+            if expected not in assembly:
+                raise AssertionError(f"{platform} translation lost exact native symbol spelling")
         executable, _ = self.link(native, "native-imports-exe", ROOT / "scripts/native_import_host.c")
         self.run(executable, status=42)
 
@@ -1034,13 +1056,17 @@ class Checker:
         validator = self.run(self.args.wasm_validate, "--version")[0].decode().strip()
         decoder = self.run(self.args.objdump, "--version")[0].decode().splitlines()[1].strip()
         revision = self.run("git", "rev-parse", "HEAD")[0].decode().strip()
-        files = sorted(
-            [*ROOT.glob("compiler/*.goose"), *ROOT.glob("runtime/*.*"), *(path for path in ROOT.glob("fixtures/**/*") if path.is_file()),
-             ROOT / "scripts/check.py", ROOT / "requirements-check.txt", ROOT / "justfile"]
-        )
+        names = self.run("git", "ls-files", "-z")[0].decode().split("\0")
+        files = [ROOT / name for name in names if name]
         tree = hashlib.sha256()
         for path in files:
-            tree.update(str(path.relative_to(ROOT)).encode() + b"\0" + path.read_bytes())
+            relative = str(path.relative_to(ROOT)).encode()
+            if path.is_file():
+                mode = path.stat().st_mode & 0o777
+                tree.update(relative + b"\0" + f"{mode:o}".encode() + b"\0" + path.read_bytes())
+            else:
+                tree.update(relative + b"\0missing\0")
+        dirty = bool(self.run("git", "status", "--porcelain", "--untracked-files=all")[0])
         platform_cpu = next(
             line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
             if line.startswith("model name")
@@ -1048,6 +1074,7 @@ class Checker:
         content = [
             "# Dewdrop checker report", "",
             f"- Git base revision `{revision}`.",
+            f"- Working tree `{'dirty' if dirty else 'clean'}`.",
             f"- Source input SHA-256 `{tree.hexdigest()}`.",
             f"- Host {platform.system()} {platform.release()} {platform.machine()}, {platform_cpu}.",
             f"- Compiler bootstrap `{version}`, release build with `-O2`.",

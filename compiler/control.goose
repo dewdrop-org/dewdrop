@@ -6,7 +6,7 @@ recursive fn block_value(hint: i64) -> i64 {
         if current < 0 { fail(token_offset(), "unreachable statement"); }
         tail = statement(hint);
     }
-    bindings.resize(limit);
+    resize_bindings(limit);
     tail
 }
 
@@ -168,7 +168,7 @@ recursive fn if_value(hint: i64, token: i64) -> i64 {
         let value = if has_else && yes_tail >= 0 { yes_tail } else { unit_value(token) };
         join_current(join, state, value, token);
     }
-    bindings.resize(state.count);
+    resize_bindings(state.count);
     recover(state);
     begin_block(no);
     var no_tail = -1;
@@ -214,7 +214,7 @@ fn pattern_test(value: i64, token: i64) -> i64 {
     let join = value_join(state);
     accept_pattern_test(boolean_value(true, token), reject, token);
     read_pattern(value, reject, state.count);
-    bindings.resize(state.count);
+    resize_bindings(state.count);
     join_current(join, state, boolean_value(true, token), token);
     begin_block(reject);
     join_current(join, state, boolean_value(false, token), token);
@@ -263,7 +263,7 @@ fn bind_pattern(token: i64, value: i64, scope: i64) {
     for index in scope..bindings.len {
         if spelling(bindings[index].name) == spelling(token) { fail(token, "duplicate pattern binding"); }
     }
-    bindings.push(Binding { name: token, value: value, mutable: false });
+    push_binding(Binding { name: token, value: value, mutable: false });
 }
 
 // -2 covers the whole input. A nonnegative value covers one complete enum
@@ -402,13 +402,9 @@ fn connect_alternative(join: i64, names: i64, scope: i64, token: i64) {
     if bindings.len - scope != target.phi_count { fail(token, "alternatives must bind the same names"); }
     let start = edge_values.len;
     for index in target.phi_count {
-        let match_name = spelling(alternative_names[names + index]);
-        var match_value = -1;
-        for entry in scope..bindings.len {
-            let binding = bindings[entry];
-            if spelling(binding.name) == match_name { match_value = binding.value; break; }
-        }
-        if match_value < 0 { fail(token, "alternatives must bind the same names"); }
+        let entry = bound_name(alternative_names[names + index]);
+        if entry < scope { fail(token, "alternatives must bind the same names"); }
+        let match_value = bindings[entry].value;
         require_type(match_value, values[phi_values[target.phi_first + index]].ty, token);
         edge_values.push(match_value);
     }
@@ -424,7 +420,18 @@ fn pattern_choices(value: i64, scope: i64, token: i64, shared_tag: i64) -> Patte
         accept_pattern_test(boolean_value(true, at_pattern), result.otherwise, at_pattern);
         let coverage = read_pattern(value, result.otherwise, scope, shared_tag);
         if coverage == -2 { result.all = true; }
-        if coverage >= 0 { result.covered[coverage] = true; }
+        if coverage >= 0 {
+            let ty = values[value].ty;
+            let unit = enum_type(ty) &&
+                shape_forms[shapes[ty - CompositeBase].first + coverage].kind == UnitVariant;
+            // Complete payload alternatives may bind the same variant through
+            // different fields. A repeated unit/Bool alternative is necessarily
+            // identical and cannot contribute a different binding.
+            if result.covered[coverage] && (ty == Bool || unit) {
+                fail(at_pattern, "duplicate pattern alternative");
+            }
+            result.covered[coverage] = true;
+        }
         let alternative = accept(",");
         if join < 0 {
             if !alternative { return result; }
@@ -432,7 +439,7 @@ fn pattern_choices(value: i64, scope: i64, token: i64, shared_tag: i64) -> Patte
             remember_alternative(join, scope);
         }
         connect_alternative(join, names, scope, token);
-        bindings.resize(scope);
+        resize_bindings(scope);
         if !alternative { break; }
         if result.all { fail(token_offset(), "unreachable pattern alternative"); }
         begin_block(result.otherwise);
@@ -441,8 +448,8 @@ fn pattern_choices(value: i64, scope: i64, token: i64, shared_tag: i64) -> Patte
     begin_block(join);
     let target = blocks[join];
     for index in target.phi_count {
-        bindings.push(Binding { name: alternative_names[names + index],
-                                value: phi_values[target.phi_first + index], mutable: false });
+        push_binding(Binding { name: alternative_names[names + index],
+                               value: phi_values[target.phi_first + index], mutable: false });
     }
     alternative_names.resize(names);
     result
@@ -661,7 +668,7 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
             join_current(join, state, result, at_arm);
         }
         item_end();
-        bindings.resize(state.count);
+        resize_bindings(state.count);
         recover(state);
         begin_block(reject);
     }
@@ -690,7 +697,7 @@ fn for_statement(token: i64) {
     if element == 0 { fail(token, "for requires a scalar array"); }
     let length = call(array_length(element), Int, [iterable], token);
     let outer = bindings.len;
-    bindings.push(Binding { name: -1, value: constant(0, token), mutable: true });
+    push_binding(Binding { name: -1, value: constant(0, token), mutable: true });
     let state = snapshot(bindings.len);
     let head = new_block();
     let body = new_block();
@@ -715,7 +722,7 @@ fn for_statement(token: i64) {
     loops.push(Loop { header: latch, leave: done, bindings: state.count });
     block_value(0);
     loops.resize(loops.len - 1);
-    bindings.resize(state.count);
+    resize_bindings(state.count);
     if current >= 0 { connect(latch, snapshot(state.count), token); }
     saved_values.resize(state.first + state.count);
     if blocks[latch].inbound > 0 {
@@ -729,5 +736,5 @@ fn for_statement(token: i64) {
     saved_values.resize(state.first);
     begin_block(done);
     use_phis(done);
-    bindings.resize(outer);
+    resize_bindings(outer);
 }

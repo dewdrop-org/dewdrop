@@ -9,12 +9,14 @@ from dataclasses import dataclass, field
 import wasmtime
 
 PAGE = 65_536
-ARRAYS = 64
+ARRAYS = 80
+SCRATCH_BITS = 7
+SCRATCH_MASK = (1 << SCRATCH_BITS) - 1
 ITEMS = 256
 MAX_DEPTH = 32
 ARENA_SLOTS = 256
 ARENA_HANDLE = 1 << 31
-RECURSION_LIMIT = 64
+RECURSION_LIMIT = 256
 U32_MAX = (1 << 32) - 1
 
 
@@ -37,12 +39,12 @@ class Slot:
         if self.serial == 0:
             self.serial = 1
         self.has_references = True
-        return ((self.serial << 6) | handle) << 32
+        return ((self.serial << SCRATCH_BITS) | handle) << 32
 
     def invalidate_references(self):
         if not self.has_references:
             return
-        if self.serial == (1 << 26) - 1:
+        if self.serial == (1 << 25) - 1:
             trap("array reference identity exhausted")
         self.serial += 1
         self.has_references = False
@@ -96,11 +98,13 @@ class Host:
             return 0
 
         widths = tuple(width(ty) for ty in signature.params)
-        result_width = width(signature.results[0])
+        result_width = width(signature.results[0]) if signature.results else None
 
         def invoke(caller, *args):
             value = implementation(caller, *(arg & ((1 << bits) - 1) if bits else arg
                                              for arg, bits in zip(args, widths)))
+            if result_width is None:
+                return None
             if not result_width:
                 return value
             value &= (1 << result_width) - 1
@@ -429,11 +433,11 @@ class Host:
 
     def reference_slot(self, reference):
         identity = reference >> 32
-        handle = identity & (ARRAYS - 1)
+        handle = identity & SCRATCH_MASK
         if handle >= self.top:
             trap("expired array reference")
         slot = self.scratch[handle]
-        if not slot.growable or not slot.has_references or slot.serial != identity >> 6:
+        if not slot.growable or not slot.has_references or slot.serial != identity >> SCRATCH_BITS:
             trap("expired array reference")
         return slot, handle
 

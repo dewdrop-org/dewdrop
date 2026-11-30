@@ -1,5 +1,8 @@
 """Exercise the linked WASI and Facet command profiles under Wasmtime."""
 
+if not __debug__:
+    raise SystemExit("check_wasm_runtime.py requires assertions; do not run Python with -O")
+
 import argparse
 from pathlib import Path
 import subprocess
@@ -8,8 +11,10 @@ import tempfile
 
 import wasmtime
 
-
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "runtime"))
+from wasm_host import Host
+
 EXPECTED = bytes.fromhex((ROOT / "fixtures" / "hard_slice.hex").read_text())
 
 
@@ -72,6 +77,9 @@ def run_wasi(engine, module, directory, mode=0):
 
 
 def check(args, directory):
+    void_signature = wasmtime.FuncType([wasmtime.ValType.i32()], [])
+    wrapped_void = Host.wrap(lambda _caller, _value: None, void_signature)
+    assert wrapped_void(None, 7) is None
     config = wasmtime.Config()
     config.wasm_multi_memory = True
     engine = wasmtime.Engine(config)

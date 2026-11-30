@@ -156,14 +156,29 @@ fn collect_total_leaf(id: i64) {
 
 fn solve_total_leaves() {
     total_leaves.resize(functions.len, false);
-    var changing = true;
-    while changing {
-        changing = false;
-        for edge in total_dependencies {
-            if total_leaves[edge.caller] && !total_leaves[edge.callee] {
-                total_leaves[edge.caller] = false;
-                changing = true;
+    var heads: i32[>..<] = [];
+    heads.resize(functions.len, -1);
+    var uses: ScratchDependency[>..] = [];
+    for edge in total_dependencies {
+        uses.push(ScratchDependency { caller: edge.caller, callee: heads[edge.callee] });
+        heads[edge.callee] = (uses.len - 1) as i32;
+    }
+    var queue: i64[>..] = [];
+    for candidate, id in total_leaves {
+        if !candidate { queue.push(id); }
+    }
+    var head = 0;
+    while head < queue.len {
+        let callee = queue[head];
+        head++;
+        var use = heads[callee];
+        while use >= 0 {
+            let caller = uses[use].caller;
+            if total_leaves[caller] {
+                total_leaves[caller] = false;
+                queue.push(caller);
             }
+            use = uses[use].callee as i32;
         }
     }
     total_leaves_ready = true;

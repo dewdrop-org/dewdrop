@@ -1,10 +1,19 @@
 struct RangeTest { value: i64 = -1, op: i64 = Equal, bound: u64 = 0 }
+fn hash(test: RangeTest) -> u64 {
+    return hash_combine(hash_combine(hash(test.value), hash(test.op)), hash(test.bound));
+}
+struct RangeProofKey { test: RangeTest, block_id: i64, index: i64 }
+fn hash(key: RangeProofKey) -> u64 {
+    return hash_combine(hash_combine(hash(key.test), hash(key.block_id)), hash(key.index));
+}
 var range_assertions: CheckSite[>..<] = [];
 var block_assertions: i64[>..<] = [];
+var range_proof_cache = dictionary<RangeProofKey, i64> {};
 
 fn index_range_assertions() {
     range_assertions.resize(0);
     block_assertions.resize(0);
+    range_proof_cache.clear();
     block_assertions.resize(blocks.len, -1);
     for item, block_id in blocks {
         if item.first < 0 { continue; }
@@ -75,7 +84,7 @@ fn range_implies(test: RangeTest, low: u64, high: u64) -> bool {
     };
 }
 
-fn range_proven(test: RangeTest, block_id: i64, index: i64) -> bool {
+fn scan_range_proof(test: RangeTest, block_id: i64, index: i64) -> bool {
     let maximum = integer_mask(values[test.value].ty);
     if range_implies(test, 0, maximum) { return true; }
     if block_assertions[block_id] < 0 && (block_id == 0 || values[test.value].block_id == block_id) { return false; }
@@ -118,6 +127,15 @@ fn range_proven(test: RangeTest, block_id: i64, index: i64) -> bool {
         }
     }
     return true;
+}
+
+fn range_proven(test: RangeTest, block_id: i64, index: i64) -> bool {
+    let key = RangeProofKey { test: test, block_id: block_id, index: index };
+    let known = range_proof_cache.get(key);
+    if known { return known == 1; }
+    let proven = scan_range_proof(test, block_id, index);
+    range_proof_cache.insert(key, if proven { 1 } else { 2 });
+    return proven;
 }
 
 fn range_flow(node: InstructionNode, block_id: i64, index: i64) -> FlowFact {

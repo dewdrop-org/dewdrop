@@ -6,7 +6,10 @@ const platform = if (wasm) @import("wasm/platform.zig") else @import("platform.z
 
 const page = 65536;
 const linux = platform_target.os.tag == .linux;
-const native_tasks = switch (platform_target.cpu.arch) {
+pub const dew_tasks = true;
+const root_module = @import("root");
+const task_support = if (@hasDecl(root_module, "dew_tasks")) root_module.dew_tasks else true;
+const native_tasks = task_support and switch (platform_target.cpu.arch) {
     .x86_64, .aarch64 => true,
     else => false,
 };
@@ -16,7 +19,11 @@ const parallel_tasks = native_tasks and switch (platform_target.os.tag) {
 };
 const task_pool = @import("tasks.zig");
 const items = 256;
-const arrays = 64;
+const arrays = 80;
+const fixed_arrays = 64;
+const overflow_items = 8;
+const scratch_bits = 7;
+const scratch_mask = (1 << scratch_bits) - 1;
 const arena_handle = 1 << 31;
 
 // Keep two Linux scratch mappings for routines that build a tape and encode
@@ -47,6 +54,7 @@ const Slot = struct {
     growable: bool = false,
     storage: ?[*]u32 = null,
     extent: usize = 0,
+    inline_capacity: u32 = items,
 
     fn data(slot: *Slot) [*]u32 {
         return slot.storage.?;
@@ -54,7 +62,7 @@ const Slot = struct {
 
     fn invalidateReferences(slot: *Slot) void {
         if (!slot.has_references) return;
-        if (slot.serial == 0x03ffffff) trap("array reference identity exhausted");
+        if (slot.serial == 0x01ffffff) trap("array reference identity exhausted");
         slot.serial += 1;
         slot.has_references = false;
     }
@@ -73,7 +81,7 @@ const Slot = struct {
     }
 
     inline fn grow(slot: *Slot, length: u32) void {
-        if (length <= items or @as(u64, length) * 4 <= slot.extent) return;
+        if (length <= slot.inline_capacity or @as(u64, length) * 4 <= slot.extent) return;
         slot.expand(length);
     }
 
@@ -138,9 +146,10 @@ const Context = struct {
     arena: [256]Slot = @splat(.{}),
     // Keep slot metadata compact. Active slots point to their fixed backing
     // here until a growable array needs a separate mapping.
-    scratch_words: [arrays][items]u32 = @splat(@splat(0)),
+    scratch_words: [fixed_arrays][items]u32 = @splat(@splat(0)),
+    overflow_words: [arrays - fixed_arrays][overflow_items]u32 = @splat(@splat(0)),
     arena_words: [256][items]u32 = @splat(@splat(0)),
-    output: [page]u8 = @splat(0),
+    output: ?[*]u8 = null,
     written: usize = 0,
 };
 
@@ -352,8 +361,17 @@ export fn dd_length(root: u32) callconv(dew_abi) u32 {
 export fn dd_emit(root: u32, id: u32, stride: u32) callconv(dew_abi) u32 {
     const ctx = context();
     const offset = recordOffset(root, id, stride);
-    if (stride > ctx.output.len - ctx.written) trap("output capacity exhausted");
-    const output = ctx.output[ctx.written..][0..stride];
+    if (stride > page - ctx.written) trap("output capacity exhausted");
+    if (ctx.output == null) {
+        ctx.output = if (wasm or linux)
+            platform.allocateScratch(page) orelse trap("output storage exhausted")
+        else output: {
+            const reservation = platform.reserve(page, false) orelse trap("output storage exhausted");
+            if (!platform.commit(reservation, page, false)) trap("output storage exhausted");
+            break :output reservation;
+        };
+    }
+    const output = ctx.output.?[ctx.written..][0..stride];
     if (wasm) {
         platform.copyRoot(root, @intCast(offset), output.ptr, stride);
     } else {
@@ -363,9 +381,19 @@ export fn dd_emit(root: u32, id: u32, stride: u32) callconv(dew_abi) u32 {
     return 0;
 }
 
+fn writeOutput() bool {
+    if (state.written == 0) return true;
+    const output = state.output.?;
+    const ok = platform.write(1, output[0..state.written]);
+    if (wasm) platform.freeScratch(output, page) else _ = platform.release(output, page);
+    state.output = null;
+    state.written = 0;
+    return ok;
+}
+
 export fn dd_recur_enter() callconv(dew_abi) u32 {
     const ctx = context();
-    if (ctx.recursion == 64) trap("recursion limit exhausted");
+    if (ctx.recursion == 256) trap("recursion limit exhausted");
     ctx.recursion += 1;
     return ctx.recursion;
 }
@@ -396,7 +424,13 @@ export fn dd_array() callconv(dew_abi) u32 {
     if (ctx.top == arrays) trap("scratch capacity exhausted");
     const handle = ctx.top;
     const slot = &ctx.scratch[handle];
-    slot.storage = &ctx.scratch_words[handle];
+    if (handle < fixed_arrays) {
+        slot.storage = &ctx.scratch_words[handle];
+        slot.inline_capacity = items;
+    } else {
+        slot.storage = &ctx.overflow_words[handle - fixed_arrays];
+        slot.inline_capacity = overflow_items;
+    }
     slot.invalidateReferences();
     slot.growable = true;
     slot.length = 0;
@@ -427,6 +461,7 @@ export fn dd_object(words: u32, arena: u32) callconv(dew_abi) u32 {
         break :handle handle;
     } else dd_array();
     const slot = slotAt(handle);
+    slot.grow(words);
     slot.growable = false;
     @memset(slot.data()[0..words], 0);
     slot.length = words;
@@ -586,7 +621,7 @@ export fn dd_push64(handle: u32, value: u64) callconv(dew_abi) u32 {
 fn arrayIdentity(slot: *Slot, handle: u32) u64 {
     if (slot.serial == 0) slot.serial = 1;
     slot.has_references = true;
-    return @as(u64, (slot.serial << 6) | handle) << 32;
+    return @as(u64, (slot.serial << scratch_bits) | handle) << 32;
 }
 
 export fn dd_borrow_array(handle: u32) callconv(dew_abi) u64 {
@@ -603,7 +638,7 @@ inline fn borrowedSlot(reference: u64) *Slot {
 
 export fn dd_open_array(reference: u64) callconv(dew_abi) u32 {
     _ = borrowedSlot(reference);
-    return @as(u32, @truncate(reference >> 32)) & (arrays - 1);
+    return @as(u32, @truncate(reference >> 32)) & scratch_mask;
 }
 
 pub export fn dd_view_len(reference: u64) callconv(dew_abi) u32 {
@@ -693,11 +728,11 @@ export fn dd_array_ref(handle: u32, index: u32, width: u32) callconv(dew_abi) u6
 
 fn referenceSlot(reference: u64) *Slot {
     const identity: u32 = @truncate(reference >> 32);
-    const handle = identity & (arrays - 1);
+    const handle = identity & scratch_mask;
     const ctx = context();
     if (handle >= ctx.top) trap("expired array reference");
     const slot = &ctx.scratch[handle];
-    if (!slot.growable or !slot.has_references or slot.serial != identity >> 6) trap("expired array reference");
+    if (!slot.growable or !slot.has_references or slot.serial != identity >> scratch_bits) trap("expired array reference");
     return slot;
 }
 
@@ -868,7 +903,9 @@ fn reportStatistics() void {
     var end = statistic(&message, 0, "root live ", live);
     end = statistic(&message, end, " B, committed ", committed);
     end = statistic(&message, end, " B, reserved ", reserved);
-    end = statistic(&message, end, " B, scratch extents ", arrays * items * @sizeOf(u32));
+    const inline_scratch_bytes =
+        (fixed_arrays * items + (arrays - fixed_arrays) * overflow_items) * @sizeOf(u32);
+    end = statistic(&message, end, " B, scratch extents ", inline_scratch_bytes);
     @memcpy(message[end..][0..3], " B\n");
     _ = platform.write(2, message[0 .. end + 3]);
 }
@@ -908,7 +945,7 @@ export fn dd_main(argc: usize, argv: [*]const [*:0]const u8) u32 {
         }
     }
     if (dd_run_entry != null and result != 0) return 1;
-    if (!platform.write(1, state.output[0..state.written])) return 1;
+    if (!writeOutput()) return 1;
     return result & 255;
 }
 
@@ -924,7 +961,7 @@ export fn dd_wasm_run(mode: u32) u32 {
         trap("top-level activation leaked storage");
     owner_key = 0;
     if (run and result != 0) trap("top-level activation failed");
-    if (!platform.write(1, state.output[0..state.written])) return 1;
+    if (!writeOutput()) return 1;
     return result & 255;
 }
 

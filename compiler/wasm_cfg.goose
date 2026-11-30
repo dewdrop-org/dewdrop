@@ -102,14 +102,20 @@ fn plan_wasm_structure() -> bool {
     }
     // Source layout must keep loop regions nested, with outside edges
     // entering only at the header. Other layouts use the dispatcher.
-    for end, head in wasm_loop_ends {
-        if end < 0 { continue; }
-        for child in (head + 1)..(end + 1) {
-            if wasm_loop_ends[child] > end { return false; }
+    var enclosing: i64[>..<] = [];
+    enclosing.resize(wasm_blocks.len, -1);
+    var loops: i64[>..<] = [];
+    for end, ordinal in wasm_loop_ends {
+        while loops.len != 0 && wasm_loop_ends[loops[loops.len - 1]] < ordinal { loops.pop(); }
+        if loops.len != 0 { enclosing[ordinal] = loops[loops.len - 1]; }
+        if end >= 0 {
+            if loops.len != 0 && end > wasm_loop_ends[loops[loops.len - 1]] { return false; }
+            loops.push(ordinal);
         }
-        for edge in wasm_edges {
-            if edge.target > head && edge.target <= end && (edge.source < head || edge.source > end) { return false; }
-        }
+    }
+    for edge in wasm_edges {
+        let header = enclosing[edge.target];
+        if header >= 0 && (edge.source < header || edge.source > wasm_loop_ends[header]) { return false; }
     }
     wasm_active_labels.resize(0);
     wasm_scope_units.resize(0);

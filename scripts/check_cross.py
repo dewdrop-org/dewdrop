@@ -18,6 +18,7 @@ FIXTURES = (
     "hard_slice.dw", "reference.dew", "scalars.dew", "ir-proofs.dew", "ir-pruning.dew",
     "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
     "review-regressions.dew", "simd-fp16.dew", "simd-encoder-gaps.dew", "growable-arrays.dew",
+    "rvv-variant-pressure.dew",
 )
 
 
@@ -111,6 +112,17 @@ def check_target(args, work, target, qemu, simd_expected):
             missing = [mnemonic.decode() for mnemonic in required if mnemonic not in assembly]
             if missing:
                 raise AssertionError(f"{target} SIMD fixture omitted operations: {missing}")
+        if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
+                                   "simd-fp16.dew", "simd-encoder-gaps.dew"):
+            assembly, _ = run(args.objdump, "-d", obj)
+            if re.search(rb"\bv(?:2[4-9]|3[01])\b", assembly):
+                raise AssertionError(f"RV64 variant-CC function clobbers v24-v31 in {obj}")
+        if not arm and fixture == "rvv-variant-pressure.dew":
+            assembly = body(args, obj, "clobber_vec")
+            if re.search(rb"\bv(?:2[4-9]|3[01])\b", assembly):
+                raise AssertionError(f"RV64 variant-CC pressure function clobbers v24-v31 in {obj}")
+            if b"vse8.v" not in assembly or b"vle8.v" not in assembly:
+                raise AssertionError(f"RV64 variant-CC pressure fixture did not exercise vector spills in {obj}")
 
         extra = []
         if fixture == "native-registers.dew":

@@ -30,6 +30,24 @@ ENTRIES = {
 }
 
 
+class OutputAliasesInput(ValueError):
+    pass
+
+
+def protect_output(output, inputs):
+    output = output.resolve()
+    for path in inputs:
+        if path is None:
+            continue
+        candidate = Path(path).resolve()
+        try:
+            same = output.samefile(candidate)
+        except FileNotFoundError:
+            same = output == candidate
+        if same:
+            raise OutputAliasesInput(f"output path aliases input {candidate}")
+
+
 def object_sections(data, machine):
     if not data.startswith(b"\x7fELF\x02\x01\x01"):
         raise ValueError("expected a Dew ELF64 little-endian object")
@@ -51,11 +69,23 @@ def read_string(table, offset):
     return table[offset:end].decode()
 
 
-def symbol_name(name):
-    # Prevent arbitrary assembler input from being interpreted as a directive.
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
+def undefined_symbols(parts):
+    _, names = parts[".strtab"]
+    _, raw_symbols = parts[".symtab"]
+    return {
+        read_string(names, name_offset)
+        for name_offset, _, _, section, _, _ in struct.iter_unpack("<IBBHQQ", raw_symbols)
+        if name_offset != 0 and section == 0
+    }
+
+
+def assembly_symbol(name):
+    """Quote an exact ELF symbol without permitting assembler injection."""
+    if any(ord(character) < 32 or ord(character) == 127 for character in name):
         raise ValueError(f"unsupported native symbol {name!r}")
-    return name
+    if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
+        return name
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def assembly_bytes(data):
@@ -78,8 +108,8 @@ def translated_assembly(data, machine, platform, fixture, compiler_host=False):
         if section != text_index or info & 15 != 2:
             continue
         if info >> 4 == 1:
-            name = symbol_name(read_string(names, name_offset))
-            label = prefix + name
+            name = read_string(names, name_offset)
+            label = assembly_symbol(prefix + name)
             globals_.add(name)
             labels.setdefault(value, []).append(".globl " + label)
         else:
@@ -93,7 +123,7 @@ def translated_assembly(data, machine, platform, fixture, compiler_host=False):
         name = defined_names.get(symbol_index)
         if name is None:
             record = symbols[symbol_index]
-            name = prefix + symbol_name(read_string(names, record[0]))
+            name = assembly_symbol(prefix + read_string(names, record[0]))
         kind = info & 0xffffffff
         if machine == 62:
             if kind != 4 or addend != -4 or not offset or text[offset - 1:offset + 4] != b"\xe8\0\0\0\0":
@@ -194,8 +224,19 @@ def native_link(args, work):
     artifact = args.object.resolve()
     output = args.output.resolve()
     foreign_objects = [path.resolve() for path in args.link_object]
-    providers = named_providers(object_sections(artifact.read_bytes(), machine), args)
+    parts = object_sections(artifact.read_bytes(), machine)
+    providers = named_providers(parts, args)
+    task_symbols = {"dd_task_spawn", "dd_task_join"}
+    required_tasks = undefined_symbols(parts) & task_symbols
+    if required_tasks and required_tasks != task_symbols:
+        raise ValueError("native object must use task spawn and join together")
+    # Desktop platform adapters expose an OS thread entry that refers to the
+    # worker shim unconditionally. Linux can omit the pool when generated code
+    # has no spawn/join relocations.
+    uses_tasks = bool(required_tasks) or host != "linux"
     foreign_objects = [path for path in foreign_objects if path not in providers]
+    protect_output(output, (artifact, args.lockfile, *args.link_object, *providers))
+    args.output.unlink(missing_ok=True)
     compiler_objects = []
     omit_frame_pointer = args.compiler_host and args.platform == "linux-x86_64"
     section_gc = args.compiler_host and host == "linux"
@@ -216,7 +257,7 @@ def native_link(args, work):
     if host == "linux":
         objects = []
         for obj, command in runtime_commands(zig, cc, arch, work, omit_frame_pointer=omit_frame_pointer,
-                                             section_gc=section_gc):
+                                             section_gc=section_gc, tasks=uses_tasks):
             run(*command)
             objects.append(obj)
         extra = CALLBACK_HOST if args.fixture_host else ()
@@ -230,7 +271,8 @@ def native_link(args, work):
     assembly.write_text("\n".join(translated_assembly(artifact.read_bytes(), machine, host, args.fixture_host,
                                                       args.compiler_host)) + "\n")
     objects = []
-    for source in ("runtime/checked.zig", f"runtime/{host}/platform.zig"):
+    checked = "runtime/checked.zig" if uses_tasks else "runtime/checked_serial.zig"
+    for source in (checked, f"runtime/{host}/platform.zig"):
         obj = work / (Path(source).stem + ".o")
         run(zig, "build-obj", source, "-O", "ReleaseFast", "-target", triple, "-fno-stack-check",
             "-fno-stack-protector", f"-femit-bin={obj}")
@@ -256,8 +298,15 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-") as temporary:
         try:
+            protect_output(args.output, (args.object, args.lockfile, *args.link_object))
             native_link(args, Path(temporary))
+        except OutputAliasesInput as error:
+            parser.exit(1, f"{error}\n")
         except (OSError, ValueError, KeyError, struct.error, subprocess.CalledProcessError) as error:
+            try:
+                args.output.unlink(missing_ok=True)
+            except OSError:
+                pass
             parser.exit(1, f"{error}\n")
 
 

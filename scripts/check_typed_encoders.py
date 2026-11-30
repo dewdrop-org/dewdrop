@@ -21,9 +21,13 @@ def x86_vectors(rng):
         for wide, values in [(0, (-2147483648, -1, 0, 127, 128, 0xFFFFFFFF)),
                              (1, (-(1 << 63), -1, 0, 0x100000000, (1 << 63) - 1))]:
             for immediate in values:
-                yield 1, (reg, immediate, wide), (
-                    f"movabsq ${immediate}, %{q[reg]}" if wide else f"movl ${immediate}, %{d[reg]}"
-                )
+                if not wide or 0 <= immediate <= 0xFFFFFFFF:
+                    assembly = f"movl ${immediate}, %{d[reg]}"
+                elif -(1 << 31) <= immediate < 0:
+                    assembly = f"movq ${immediate}, %{q[reg]}"
+                else:
+                    assembly = f"movabsq ${immediate}, %{q[reg]}"
+                yield 1, (reg, immediate, wide), assembly
         for (wide, (regs, suffix)), (op, mnemonic) in product(
             enumerate(((d, "l"), (q, "q"))), enumerate(("shl", "shr", "sar"))
         ):

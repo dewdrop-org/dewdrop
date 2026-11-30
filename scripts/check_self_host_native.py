@@ -228,6 +228,26 @@ def prepare(oracle, directory):
         + "".join(f"fn chain_{i}()->U32 {{ chain_{i+1}() }}\n" for i in range(18))
         + "fn chain_18()->U32 { 13 }\n"
     )
+    (directory / "deep-forward.dew").write_text(
+        "pub fn main()->U32 { chain_0() }\n"
+        + "".join(f"fn chain_{i}()->U32 {{ chain_{i+1}() }}\n" for i in range(40))
+        + "fn chain_40()->U32 { 42 }\n"
+    )
+    nested_type = "U32"
+    for _ in range(65):
+        nested_type = f"Box<{nested_type}>"
+    nested_if = "1u32"
+    for index in range(65):
+        nested_if = f"if x == {index}u32 {{ {index}u32 }} else {{ {nested_if} }}"
+    (directory / "deep-types.dew").write_text(
+        "struct Box<t> { value:t }\n"
+        + "".join(f"struct S{i} {{ value:S{i+1} }}\n" for i in range(32))
+        + "struct S32 { value:U32 }\n"
+        + f"fn typed(value:{nested_type})->U32 {{ 7 }}\n"
+        + "fn laid_out(value:S0)->U32 { 11 }\n"
+        + f"fn deep(x:U32)->U32 {{ {nested_if} }}\n"
+        + "pub fn main()->U32 { deep(0u32) }\n"
+    )
     (directory / "long-expression.dew").write_text(
         "pub fn main()->U32 { " + " + ".join(f"{n}u32" for n in range(4096)) + " }\n"
     )

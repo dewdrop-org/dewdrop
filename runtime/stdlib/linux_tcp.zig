@@ -17,6 +17,25 @@ pub fn connect(ip: u32, service: u16) ?Socket {
     const addr = address(ip, service);
     const result = os.connect(fd, &addr, @sizeOf(os.sockaddr.in));
     if (os.errno(result) == .SUCCESS) return .{ .fd = fd, .connected = true };
+    if (os.errno(result) == .INTR) {
+        var ready = [1]os.pollfd{.{ .fd = fd, .events = os.POLL.OUT, .revents = 0 }};
+        var completed = false;
+        while (true) {
+            const count = os.poll(&ready, 1, -1);
+            switch (os.errno(count)) {
+                .SUCCESS => if (count == 1) {
+                    completed = true;
+                    break;
+                } else continue,
+                .INTR => continue,
+                else => break,
+            }
+        }
+        var status: i32 = 0;
+        var length: os.socklen_t = @sizeOf(i32);
+        if (completed and os.errno(os.getsockopt(fd, os.SOL.SOCKET, os.SO.ERROR, std.mem.asBytes(&status).ptr, &length)) == .SUCCESS and
+            length == @sizeOf(i32) and status == 0) return .{ .fd = fd, .connected = true };
+    }
     _ = os.close(fd);
     return null;
 }
@@ -123,6 +142,63 @@ fn dnsNameEnd(bytes: []const u8, start: usize) ?usize {
     return null;
 }
 
+fn readExact(sock: Socket, bytes: []u8) bool {
+    var used: usize = 0;
+    while (used < bytes.len) {
+        const count = read(sock, bytes[used..]) orelse return false;
+        if (count == 0 or count > bytes.len - used) return false;
+        used += count;
+    }
+    return true;
+}
+
+fn writeAll(sock: Socket, bytes: []const u8) bool {
+    var used: usize = 0;
+    while (used < bytes.len) {
+        const count = write(sock, bytes[used..]) orelse return false;
+        if (count == 0 or count > bytes.len - used) return false;
+        used += count;
+    }
+    return true;
+}
+
+fn dnsAnswer(query: []const u8, response: []const u8, entropy: *const [2]u8) ?u32 {
+    const end = query.len;
+    if (response.len < end or response.len < 12) return null;
+    if (!std.mem.eql(u8, entropy, response[0..2]) or (response[2] & 0x80) == 0 or
+        (response[2] & 0x78) != 0 or (response[2] & 2) != 0 or
+        (response[3] & 15) != 0 or response[4] != 0 or response[5] != 1 or
+        !std.ascii.eqlIgnoreCase(query[12..end], response[12..end])) return null;
+    const answers = std.mem.readInt(u16, response[6..8], .big);
+    var at = end;
+    for (0..answers) |_| {
+        at = dnsNameEnd(response, at) orelse return null;
+        if (response.len - at < 10) return null;
+        const kind = std.mem.readInt(u16, response[at..][0..2], .big);
+        const class = std.mem.readInt(u16, response[at + 2 ..][0..2], .big);
+        const size = std.mem.readInt(u16, response[at + 8 ..][0..2], .big);
+        at += 10;
+        if (size > response.len - at) return null;
+        if (kind == 1 and class == 1 and size == 4) return std.mem.readInt(u32, response[at..][0..4], .big);
+        at += size;
+    }
+    return null;
+}
+
+fn dnsTcp(query: []const u8, server: u32, entropy: *const [2]u8) ?u32 {
+    const sock = connect(server, 53) orelse return null;
+    defer _ = close(sock);
+    var prefix: [2]u8 = undefined;
+    std.mem.writeInt(u16, &prefix, @intCast(query.len), .big);
+    if (!writeAll(sock, &prefix) or !writeAll(sock, query)) return null;
+    if (!readExact(sock, &prefix)) return null;
+    const size = std.mem.readInt(u16, &prefix, .big);
+    if (size < query.len) return null;
+    var response: [65535]u8 = undefined;
+    if (!readExact(sock, response[0..size])) return null;
+    return dnsAnswer(query, response[0..size], entropy);
+}
+
 fn dnsQuery(name: []const u8, server: u32) ?u32 {
     var query: [272]u8 = @splat(0);
     if (name.len == 0 or name.len > 253) return null;
@@ -152,26 +228,12 @@ fn dnsQuery(name: []const u8, server: u32) ?u32 {
     var ready = [1]os.pollfd{.{ .fd = fd, .events = os.POLL.IN, .revents = 0 }};
     if (os.poll(&ready, 1, 1500) != 1 or (ready[0].revents & os.POLL.IN) == 0) return null;
     var response: [512]u8 = undefined;
-    const count = os.read(fd, &response, response.len);
+    const received = os.read(fd, &response, response.len);
+    if (os.errno(received) != .SUCCESS) return null;
+    const count: usize = received;
     if (count < end or count > response.len) return null;
-    if (!std.mem.eql(u8, &entropy, response[0..2]) or (response[2] & 0xfa) != 0x80 or
-        (response[3] & 15) != 0 or response[4] != 0 or response[5] != 1 or
-        !std.ascii.eqlIgnoreCase(query[12..end], response[12..end])) return null;
-    const bytes = response[0..count];
-    const answers = std.mem.readInt(u16, response[6..8], .big);
-    var at = end;
-    for (0..answers) |_| {
-        at = dnsNameEnd(bytes, at) orelse return null;
-        if (bytes.len - at < 10) return null;
-        const kind = std.mem.readInt(u16, bytes[at..][0..2], .big);
-        const class = std.mem.readInt(u16, bytes[at + 2 ..][0..2], .big);
-        const size = std.mem.readInt(u16, bytes[at + 8 ..][0..2], .big);
-        at += 10;
-        if (size > bytes.len - at) return null;
-        if (kind == 1 and class == 1 and size == 4) return std.mem.readInt(u32, bytes[at..][0..4], .big);
-        at += size;
-    }
-    return null;
+    if ((response[2] & 2) != 0) return dnsTcp(query[0..end], server, &entropy);
+    return dnsAnswer(query[0..end], response[0..count], &entropy);
 }
 
 pub fn resolve(name: []const u8) ?u32 {

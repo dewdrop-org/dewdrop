@@ -4,6 +4,18 @@ struct CheckSite { block_id: i64, index: i64, next: i64 }
 
 var check_sites: CheckSite[>..<] = [];
 var first_check = dictionary<Predicate, i64> {};
+struct PathProofKey { block_id: i64, index: i64, predicate: Predicate, substitute_phi: bool }
+fn hash(key: PathProofKey) -> u64 {
+    return hash_combine(hash(key.block_id), hash_combine(hash(key.index),
+           hash_combine(hash(key.predicate), hash(key.substitute_phi))));
+}
+var path_proof_cache = dictionary<PathProofKey, i64> {};
+struct ByteLimitKey { source: i64, bound: i64, right: i64, offset: u64 }
+fn hash(key: ByteLimitKey) -> u64 {
+    return hash_combine(hash(key.source), hash_combine(hash(key.bound),
+                        hash_combine(hash(key.right), hash(key.offset))));
+}
+var byte_limit_cache = dictionary<ByteLimitKey, i64> {};
 // Each entry names a retained guard in the same checked tape, or requests an
 // all-path proof against the final lowering view.
 let NoGuardProof = -1;
@@ -184,6 +196,8 @@ fn verify_guard_proof(index: i64, block_id: i64, proof: i64) {
 
 fn index_checks() {
     first_check.clear();
+    path_proof_cache.clear();
+    byte_limit_cache.clear();
     check_sites.resize(0);
     for item, block_id in blocks {
         if item.first < 0 { continue; }
@@ -238,7 +252,7 @@ fn offset_bound(left: i64, right: i64, key: Predicate) -> bool {
     return bound <= limit && key.offset <= limit - bound;
 }
 
-fn enclosing_byte_limit(source: i64, bound: i64, key: Predicate) -> bool {
+fn scan_enclosing_byte_limit(source: i64, bound: i64, key: Predicate) -> bool {
     // Using entry SSA values keeps the outer test valid on every revisit of
     // the inner loop. One incoming edge makes its taken arm a witness.
     if blocks.len > 128 || key.right >= 0 || key.offset > 1 || values[bound].block_id != 0 ||
@@ -254,6 +268,15 @@ fn enclosing_byte_limit(source: i64, bound: i64, key: Predicate) -> bool {
         if edge >= 0 && predecessors[edge].block_id == id && predecessors[edge].next < 0 { return true; }
     }
     return false;
+}
+
+fn enclosing_byte_limit(source: i64, bound: i64, key: Predicate) -> bool {
+    let cache_key = ByteLimitKey { source: source, bound: bound, right: key.right, offset: key.offset };
+    let known = byte_limit_cache.get(cache_key);
+    if known { return known == 1; }
+    let result = scan_enclosing_byte_limit(source, bound, key);
+    byte_limit_cache.insert(cache_key, if result { 1 } else { 2 });
+    result
 }
 
 fn branch_proves(source: i64, target: i64, key: Predicate) -> bool {
@@ -339,6 +362,16 @@ fn phi_edges_checked(block_id: i64, key: Predicate) -> bool {
 }
 
 recursive fn paths_checked(block_id: i64, index: i64, key: Predicate, substitute_phi: bool = true) -> bool {
+    let cache_key = PathProofKey { block_id: block_id, index: index,
+                                  predicate: key, substitute_phi: substitute_phi };
+    let known = path_proof_cache.get(cache_key);
+    if known { return known == 1; }
+    let result = paths_checked_uncached(block_id, index, key, substitute_phi);
+    path_proof_cache.insert(cache_key, if result { 1 } else { 2 });
+    result
+}
+
+fn paths_checked_uncached(block_id: i64, index: i64, key: Predicate, substitute_phi: bool) -> bool {
     if !executable_blocks[block_id] { return false; }
     var covered: bool[MaxFunctionBlocks] = [false; MaxFunctionBlocks];
     let head = first_check.get(key);

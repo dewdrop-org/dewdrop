@@ -5,6 +5,9 @@ let RiscSpill = -2;
 struct RiscUse { block_id: i64, index: i64, next: i64 }
 struct RiscPredecessor { block_id: i64, next: i64 }
 struct RiscRange { first: i64, last: i64, across_call: bool = false, next: i64 = -1 }
+struct RiscPathKey { definition: i64, use: i64 }
+fn hash(key: RiscPathKey) -> u64 { hash_combine(hash(key.definition), hash(key.use)) }
+struct RiscPathSummary { last: i64 = -1, across_call: bool = false, reaches_definition: bool = false }
 var risc_ranges: RiscRange[>..<] = [];
 var risc_range_heads: i64[>..<] = [];
 var risc_block_fp: u64[>..<] = [];
@@ -17,9 +20,8 @@ var risc_predecessor_heads: i64[>..<] = [];
 var risc_predecessors: RiscPredecessor[>..<] = [];
 var risc_first_call: i64[>..<] = [];
 var risc_last_call: i64[>..<] = [];
-var risc_seen: i64[>..<] = [];
-var risc_pending: i64[>..<] = [];
-var risc_spill_ends: i64[>..<] = [];
+var risc_path_cache = dictionary<RiscPathKey, i64> {};
+var risc_path_summaries: RiscPathSummary[>..<] = [];
 var risc_saved_fp: i64[>..<] = [];
 var risc_saved: i64[>..<] = [];
 var risc_frame = 0;
@@ -67,16 +69,36 @@ fn risc_add_predecessor(block_id: i64, target: i64) {
     risc_predecessors.push(RiscPredecessor { block_id: block_id, next: head });
 }
 
-fn risc_queue_predecessors(block_id: i64, value: i64) {
-    var edge = risc_predecessor_heads[block_id];
+fn risc_path_summary(definition: i64, use: i64) -> RiscPathSummary {
+    let key = RiscPathKey { definition: definition, use: use };
+    let known = risc_path_cache.get(key);
+    if known { return risc_path_summaries[known - 1]; }
+    var result = RiscPathSummary {};
+    var seen = [false; MaxFunctionBlocks];
+    var pending: i64[..MaxFunctionBlocks] = [];
+    var edge = risc_predecessor_heads[use];
     while edge >= 0 {
-        let pred = risc_predecessors[edge];
-        if risc_seen[pred.block_id] != value {
-            risc_seen[pred.block_id] = value;
-            risc_pending.push(pred.block_id);
-        }
-        edge = pred.next;
+        let source = risc_predecessors[edge].block_id;
+        if !seen[source] { seen[source] = true; pending.push(source); }
+        edge = risc_predecessors[edge].next;
     }
+    var cursor = 0;
+    while cursor < pending.len {
+        let block_id = pending[cursor];
+        cursor++;
+        if block_id == definition { result.reaches_definition = true; continue; }
+        result.last = max(result.last, blocks[block_id].end - 1);
+        if risc_first_call[block_id] >= 0 { result.across_call = true; }
+        edge = risc_predecessor_heads[block_id];
+        while edge >= 0 {
+            let source = risc_predecessors[edge].block_id;
+            if !seen[source] { seen[source] = true; pending.push(source); }
+            edge = risc_predecessors[edge].next;
+        }
+    }
+    risc_path_summaries.push(result);
+    risc_path_cache.insert(key, risc_path_summaries.len);
+    result
 }
 
 fn risc_extend_range(range: RiscRange&, first: i64, last: i64) {
@@ -91,7 +113,6 @@ fn risc_value_range(value: i64) -> RiscRange {
     let first = max(def_index, blocks[def_block].first);
     var range = RiscRange { first: first, last: first };
     if definition.definition < 0 {
-        // The home is written by each incoming edge's parallel copy.
         var edge = risc_predecessor_heads[def_block];
         while edge >= 0 {
             let pred = risc_predecessors[edge];
@@ -100,9 +121,6 @@ fn risc_value_range(value: i64) -> RiscRange {
             edge = pred.next;
         }
     }
-    // The range covers every block on a backward path from a use to its
-    // definition, including any loop through an earlier numbered block.
-    risc_pending.resize(0);
     var use = risc_use_heads[value];
     while use >= 0 {
         let item = risc_uses[use];
@@ -117,23 +135,15 @@ fn risc_value_range(value: i64) -> RiscRange {
             risc_extend_range(range, blocks[item.block_id].first, item.index);
             let call = risc_first_call[item.block_id];
             if call >= 0 && call < item.index { range.across_call = true; }
-            risc_queue_predecessors(item.block_id, value);
+            let path = risc_path_summary(def_block, item.block_id);
+            if path.last >= 0 { risc_extend_range(range, first, path.last); }
+            if path.across_call { range.across_call = true; }
+            if path.reaches_definition {
+                risc_extend_range(range, first, blocks[def_block].end - 1);
+                if risc_last_call[def_block] > def_index { range.across_call = true; }
+            }
         }
         use = item.next;
-    }
-    var pending = 0;
-    while pending < risc_pending.len {
-        let block_id = risc_pending[pending];
-        pending++;
-        let item = blocks[block_id];
-        if block_id == def_block {
-            risc_extend_range(range, first, item.end - 1);
-            if risc_last_call[def_block] > def_index { range.across_call = true; }
-        } else {
-            risc_extend_range(range, item.first, item.end - 1);
-            if risc_first_call[block_id] >= 0 { range.across_call = true; }
-            risc_queue_predecessors(block_id, value);
-        }
     }
     return range;
 }
@@ -147,7 +157,10 @@ fn risc_fp_saved(reg: i64) -> bool {
 }
 
 fn risc_register_eligible(reg: i64, bank: i64, across_call: bool, tier: i64) -> bool {
-    if bank == 2 { return tier == 0 && !across_call && reg >= 16; }
+    // RVV's variant calling convention makes v24-v31 callee-saved. Until the
+    // frame planner saves full vector registers, keep vector homes in the
+    // volatile v16-v23 bank. ARM's vector bank remains v16-v31.
+    if bank == 2 { return tier == 0 && !across_call && reg >= 16 && (arm_machine() || reg < 24); }
     if bank == 1 {
         // ARM SIMD and scalar FP share physical registers. Keep the
         // scalar bank below the full-width vector homes.
@@ -203,7 +216,9 @@ fn risc_plan_fixed() -> i64 {
     var gpr = [-1; 32];
     var vr = [-1; 32];
     var fp = [-1; 32];
-    risc_spill_ends.resize(0);
+    var active_spills: SpillInterval[>..<] = [];
+    var free_spills: i64[>..<] = [];
+    var spill_count = 0;
     for first in tape.len {
         var id = risc_range_heads[first];
         while id >= 0 {
@@ -212,16 +227,14 @@ fn risc_plan_fixed() -> i64 {
                             else if bank == 1 { risc_assign_fixed(id, fp, bank) }
                             else { risc_assign_fixed(id, gpr, bank) };
             if !allocated {
-                var slot = 0;
-                while slot < risc_spill_ends.len && risc_spill_ends[slot] >= first { slot++; }
-                if slot == risc_spill_ends.len { risc_spill_ends.push(risc_ranges[id].last); }
-                else { risc_spill_ends[slot] = risc_ranges[id].last; }
+                let slot = assign_spill_slot(active_spills, free_spills, spill_count,
+                                             first, risc_ranges[id].last);
                 risc_values[id].location = RiscSlot + slot;
             }
             id = risc_ranges[id].next;
         }
     }
-    return risc_spill_ends.len;
+    return spill_count;
 }
 
 fn risc_allocate(value: i64, index: i64, next_call: i64, owners: i64[32]&,
@@ -266,8 +279,8 @@ fn risc_plan_frame() {
     risc_first_call.resize(blocks.len, -1);
     risc_last_call.resize(0);
     risc_last_call.resize(blocks.len, -1);
-    risc_seen.resize(0);
-    risc_seen.resize(blocks.len, -1);
+    risc_path_cache.clear();
+    risc_path_summaries.resize(0);
     risc_saved.resize(0);
     risc_saved_fp.resize(0);
     var has_call = false;
@@ -314,17 +327,17 @@ fn risc_plan_frame() {
             else if bank == 1 { risc_allocate(id, index, next_call, fp, risc_block_fp[block_id], bank); }
             else { risc_allocate(id, index, next_call, gpr, risc_block_gpr[block_id], bank); }
         }
-        risc_spill_ends.resize(0);
+        var active_spills: SpillInterval[>..<] = [];
+        var free_spills: i64[>..<] = [];
+        var spill_count = 0;
         for index in item.first..item.end {
             let id = instruction_info[index].result as i64;
             if emitted_node(index).op == Removed || id < 0 || risc_home(id) != RiscSpill { continue; }
-            var slot = 0;
-            while slot < risc_spill_ends.len && risc_spill_ends[slot] >= index { slot++; }
-            if slot == risc_spill_ends.len { risc_spill_ends.push(risc_values[id].last_use); }
-            else { risc_spill_ends[slot] = risc_values[id].last_use; }
+            let slot = assign_spill_slot(active_spills, free_spills, spill_count,
+                                         index, risc_values[id].last_use);
             risc_values[id].location = RiscSlot + fixed_slots + slot;
         }
-        peak = max(peak, risc_spill_ends.len);
+        peak = max(peak, spill_count);
     }
     var touched = [false; 32];
     var touched_fp = [false; 32];

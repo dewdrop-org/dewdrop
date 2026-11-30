@@ -2,9 +2,18 @@ let ProductShape = -1;
 let ScalarArrayShape = -2;
 
 struct ProductEntry { ty: i64, members: i64[32], count: i64 }
+struct ProductKey { members: i64[32], count: i64 }
+
+fn hash(key: ProductKey) -> u64 {
+    var result = hash(key.count);
+    for index in key.count { result = hash_combine(result, hash(key.members[index])); }
+    result
+}
 struct LetPattern { name: i64, end: i64, arity: i64 }
 
 var products: ProductEntry[>..] = [];
+var product_types = dictionary<ProductKey, i64> {};
+var scalar_array_types = dictionary<i64, i64> {};
 var let_patterns: LetPattern[>..<] = [];
 
 fn product_type(ty: i64) -> bool {
@@ -72,22 +81,20 @@ fn construct_array_type(element: i64, token: i64) -> i64 {
     if !scalar_array_element(element) && !array_reference(element) {
         fail(token, "array elements require a supported integer, Bool, or Ref type");
     }
-    for shape, index in shapes {
-        if shape.declaration == ScalarArrayShape && shape.arguments[0] == element {
-            return index + CompositeBase;
-        }
-    }
+    let known = scalar_array_types.get(element);
+    if known { return known; }
     let ty = shapes.len + CompositeBase;
     if ty >= ReferenceBase { fail(token, "too many concrete aggregate types"); }
     shapes.push(Shape { declaration: ScalarArrayShape, arguments: [element, 0, 0, 0, 0, 0],
                         first: -1, count: 0, words: 0, array_wrapper: true, complete: true });
+    scalar_array_types.insert(element, ty);
     ty
 }
 
 fn construct_product_type(members: i64[32], count: i64, token: i64) -> i64 {
-    for item in products {
-        if item.count == count && item.members == members { return item.ty; }
-    }
+    let key = ProductKey { members: members, count: count };
+    let known = product_types.get(key);
+    if known { return known; }
     let ty = shapes.len + CompositeBase;
     if ty >= ReferenceBase { fail(token, "too many concrete aggregate types"); }
     let first = shape_forms.len;
@@ -108,6 +115,7 @@ fn construct_product_type(members: i64[32], count: i64, token: i64) -> i64 {
     shapes.push(Shape { declaration: ProductShape, arguments: [0; 6], first: first,
                         count: 1, words: offset, array_wrapper: false, complete: true });
     products.push(ProductEntry { ty: ty, members: members, count: count });
+    product_types.insert(key, ty);
     ty
 }
 

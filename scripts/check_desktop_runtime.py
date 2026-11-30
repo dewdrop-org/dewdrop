@@ -1,5 +1,8 @@
 """Cross-link the desktop runtime and run the hard slice when a loader is available."""
 
+if not __debug__:
+    raise SystemExit("check_desktop_runtime.py requires assertions; do not run Python with -O")
+
 import argparse
 from pathlib import Path
 import platform

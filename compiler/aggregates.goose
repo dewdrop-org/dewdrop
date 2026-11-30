@@ -18,6 +18,13 @@ struct Shape {
 }
 struct ShapeForm { name: i64, kind: i64, first: i64, count: i64 }
 struct ShapeField { name: i64, ty: i64, offset: i64, writable: bool, indirect: bool = false }
+struct AggregateKey { declaration: i64, arguments: i64[6] }
+
+fn hash(key: AggregateKey) -> u64 {
+    var result = hash(key.declaration);
+    for argument in key.arguments { result = hash_combine(result, hash(argument)); }
+    result
+}
 struct ResolveContext { names: i64[6], types: i64[6], count: i64, owner: i64 = 0 }
 
 var type_spellings: TypeSpelling[>..<] = [];
@@ -25,10 +32,14 @@ var aggregate_decls: AggregateDecl[>..] = [];
 var form_decls: FormDecl[>..] = [];
 var member_decls: MemberDecl[>..] = [];
 var shapes: Shape[>..] = [];
+var aggregate_shapes = dictionary<AggregateKey, i64> {};
+var active_aggregate_shapes: i64[>..<] = [];
 var shape_forms: ShapeForm[>..] = [];
 var shape_fields: ShapeField[>..] = [];
 var pending_type_close = false;
-var alias_stack: i64[>..<] = [];
+var type_nesting = 0;
+var alias_types = dictionary<AggregateKey, i64> {};
+var active_aliases = dictionary<i64, bool> {};
 
 fn aggregate_named(token: i64) -> i64 {
     return declaration_index(token, AggregateDeclaration);
@@ -36,6 +47,9 @@ fn aggregate_named(token: i64) -> i64 {
 
 recursive fn type_spelling() -> i64 {
     let token = token_offset();
+    if type_nesting == 128 { fail(token, "type is nested too deeply"); }
+    type_nesting++;
+    defer type_nesting--;
     var args = [0; 32];
     var count = 0;
     if accept("[") {
@@ -212,27 +226,32 @@ recursive fn resolve_aggregate(id: i64, args: i64[6], token: i64) -> i64 {
     let environment = ResolveContext { names: declaration.parameters, types: args,
                                        count: declaration.parameter_count };
     if declaration.kind == Alias {
-        for item in alias_stack {
-            if item == id { fail(token, "recursive type alias"); }
-        }
-        alias_stack.push(id);
+        let key = AggregateKey { declaration: id, arguments: args };
+        let known = alias_types.get(key);
+        if known { return known; }
+        if active_aliases.contains(id) { fail(token, "recursive type alias"); }
+        active_aliases.insert(id, true);
         let result = resolve_type(declaration.target, environment);
-        alias_stack.resize(alias_stack.len - 1);
+        active_aliases.remove(id);
+        alias_types.insert(key, result);
         return result;
     }
-    for item, slot in shapes {
-        if item.declaration != id { continue; }
-        if item.arguments == args {
-            if !item.complete { shapes[slot].arena = true; }
-            return slot + CompositeBase;
-        }
-        if !item.complete { fail(token, "recursive type expands its generic arguments"); }
+    let key = AggregateKey { declaration: id, arguments: args };
+    let known = aggregate_shapes.get(key);
+    if known {
+        if !shapes[known].complete { shapes[known].arena = true; }
+        return known + CompositeBase;
+    }
+    for active in active_aggregate_shapes {
+        if shapes[active].declaration == id { fail(token, "recursive type expands its generic arguments"); }
     }
     if shapes.len + CompositeBase >= ReferenceBase { fail(token, "too many concrete aggregate types"); }
     let slot = shapes.len;
     let first = shape_forms.len;
     shapes.push(Shape { declaration: id, arguments: args, first: first, count: declaration.count,
                         words: 0, array_wrapper: false, complete: false });
+    aggregate_shapes.insert(key, slot);
+    active_aggregate_shapes.push(slot);
     for index in declaration.count {
         let form = form_decls[declaration.first + index];
         let start = shape_fields.len;
@@ -268,6 +287,8 @@ recursive fn resolve_aggregate(id: i64, args: i64[6], token: i64) -> i64 {
     if size > 256 { fail(token, "inline aggregate exceeds 256 scalar words"); }
     shapes[slot].words = size;
     shapes[slot].complete = true;
+    invariant(active_aggregate_shapes[active_aggregate_shapes.len - 1] == slot);
+    active_aggregate_shapes.pop();
     slot + CompositeBase
 }
 

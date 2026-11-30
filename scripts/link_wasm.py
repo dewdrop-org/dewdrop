@@ -1,7 +1,10 @@
 """Link a Dew wasm32 object as a standalone WASI or Facet command."""
 
 import argparse
+import hashlib
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -22,6 +25,28 @@ COMPILER_HOST = {
     "compile_error": ("i32",), "source_file_end": ("i32",), "source_prelude": ("i32",),
     "feature_lookup": ("i32", "i32"), "feature_byte": ("i32", "i32"),
 }
+RUNTIME_BUILD_FLAGS = (
+    "-O", "ReleaseFast", "-target", "wasm32-freestanding", "-fno-entry", "-rdynamic", "-fstrip",
+    "--export-memory", "-fno-stack-check", "-fno-stack-protector",
+)
+
+
+class OutputAliasesInput(ValueError):
+    pass
+
+
+def protect_output(output, inputs):
+    output = output.resolve()
+    for path in inputs:
+        if path is None:
+            continue
+        candidate = Path(path).resolve()
+        try:
+            same = output.samefile(candidate)
+        except FileNotFoundError:
+            same = output == candidate
+        if same:
+            raise OutputAliasesInput(f"output path aliases input {candidate}")
 
 
 def uleb(data, pos, bits=32):
@@ -113,6 +138,74 @@ def imports(data):
             raise ValueError("invalid Wasm import section size")
 
 
+def value_types(payload, pos):
+    count, pos = uleb(payload, pos)
+    result = []
+    for _ in range(count):
+        end = value_type_end(payload, pos)
+        result.append(bytes(payload[pos:end]))
+        pos = end
+    return tuple(result), pos
+
+
+def function_signatures(data):
+    types = []
+    function_types = []
+    exported = {}
+    for section, payload in sections(data):
+        if section == 1:
+            count, pos = uleb(payload, 0)
+            for _ in range(count):
+                if pos >= len(payload) or payload[pos] != 0x60:
+                    raise ValueError("unsupported Wasm function type")
+                params, pos = value_types(payload, pos + 1)
+                results, pos = value_types(payload, pos)
+                types.append((params, results))
+            if pos != len(payload):
+                raise ValueError("invalid Wasm type section size")
+        elif section == 2:
+            count, pos = uleb(payload, 0)
+            for _ in range(count):
+                _, pos = read_name(payload, pos)
+                _, pos = read_name(payload, pos)
+                if pos >= len(payload):
+                    raise ValueError("truncated Wasm import")
+                kind = payload[pos]
+                pos += 1
+                if kind == 0:
+                    type_index, pos = uleb(payload, pos)
+                    function_types.append(type_index)
+                elif kind == 1:
+                    pos = import_limits_end(payload, value_type_end(payload, pos))
+                elif kind == 2:
+                    pos = import_limits_end(payload, pos)
+                elif kind == 3:
+                    pos = value_type_end(payload, pos) + 1
+                elif kind == 4:
+                    _, pos = uleb(payload, pos + 1)
+                else:
+                    raise ValueError(f"unknown Wasm import kind {kind}")
+            if pos != len(payload):
+                raise ValueError("invalid Wasm import section size")
+        elif section == 3:
+            count, pos = uleb(payload, 0)
+            for _ in range(count):
+                type_index, pos = uleb(payload, pos)
+                function_types.append(type_index)
+            if pos != len(payload):
+                raise ValueError("invalid Wasm function section size")
+        elif section == 7:
+            for name, kind, index in exports(payload):
+                if kind == 0:
+                    exported[name] = index
+    result = {}
+    for name, index in exported.items():
+        if index >= len(function_types) or function_types[index] >= len(types):
+            raise ValueError("invalid Wasm function type index")
+        result[name] = types[function_types[index]]
+    return result
+
+
 LINKER_NAMESPACES = {"rt", "app", "host", "os", "command"}
 
 
@@ -144,9 +237,19 @@ def check_command(data, providers, host_imports=()):
     for module, name, kind in imports(data):
         if module in providers or module in internal or kind != 0:
             raise ValueError(f"unresolved command import {module}.{name}")
+    memory_exported = False
+    start_exported = False
     for section, payload in sections(data):
-        if section == 7 and ("memory", 2, 0) not in exports(payload):
-            raise ValueError("the command's host I/O memory must be memory 0")
+        if section == 7:
+            entries = list(exports(payload))
+            memory_exported = ("memory", 2, 0) in entries
+            start_exported = any(name == "_start" and kind == 0 for name, kind, _ in entries)
+            if not memory_exported:
+                raise ValueError("the command's host I/O memory must be memory 0")
+    if not memory_exported:
+        raise ValueError("the command's host I/O memory must be memory 0")
+    if not start_exported or function_signatures(data).get("_start") != ((), ()):
+        raise ValueError("the command must export _start as () -> ()")
 
 
 def exports(payload):
@@ -175,6 +278,37 @@ def replace_exports(data, select):
             payload = encode(len(items)) + b"".join(items)
         module.extend(bytes([section]) + encode(len(payload)) + payload)
     return bytes(module)
+
+
+def cached_runtime(args, source):
+    """Build the checked runtime once for each source/toolchain combination."""
+    zig = shutil.which(args.zig) or args.zig
+    version = subprocess.run((zig, "version"), check=True, capture_output=True).stdout
+    digest = hashlib.sha256()
+    digest.update(b"dewdrop-wasm-runtime\0" + source.encode())
+    digest.update(os.fsencode(str(Path(zig).resolve())))
+    digest.update(b"\0" + version)
+    digest.update(b"\0" + "\0".join(RUNTIME_BUILD_FLAGS).encode())
+    digest.update(b"\0" + Path(__file__).read_bytes())
+    for path in sorted((ROOT / "runtime").rglob("*.zig")):
+        digest.update(b"\0" + os.fsencode(str(path.relative_to(ROOT))))
+        digest.update(b"\0" + path.read_bytes())
+    cache = ROOT / "build" / "cache" / "wasm-runtime"
+    cache.mkdir(parents=True, exist_ok=True)
+    artifact = cache / f"{source.removesuffix('.zig')}-{digest.hexdigest()}.wasm"
+    if artifact.is_file() and artifact.read_bytes().startswith(HEADER):
+        return artifact
+    with tempfile.NamedTemporaryFile(prefix=artifact.stem + ".", suffix=".wasm",
+                                     dir=cache, delete=False) as temporary:
+        pending = Path(temporary.name)
+    try:
+        subprocess.run((zig, "build-exe", ROOT / "runtime" / source, *RUNTIME_BUILD_FLAGS,
+                        f"-femit-bin={pending}"), check=True)
+        pending.write_bytes(replace_exports(pending.read_bytes(), runtime_names))
+        os.replace(pending, artifact)
+    finally:
+        pending.unlink(missing_ok=True)
+    return artifact
 
 
 def runtime_names(name, kind):
@@ -209,18 +343,27 @@ def dispatch(roots, body, fallback):
 
 def host_module(app, fixture, compiler_host=False):
     entries = next((list(exports(payload)) for section, payload in sections(app) if section == 7), [])
+    if any(name == "_start" for name, _, _ in entries):
+        raise ValueError("application export name '_start' is reserved by the command adapter")
     roots = [name for name, kind, _ in sorted(entries, key=lambda entry: entry[2])
              if kind == 2 and not name.startswith("$")]
     functions = {name for name, kind, _ in entries if kind == 0}
+    signatures = function_signatures(app)
+    i32 = b"\x7f"
     run = "run" in functions
     if not run and "main" not in functions:
         raise ValueError("the module must export run(u32) or main()")
+    entry = "run" if run else "main"
+    expected = ((i32,), (i32,)) if run else ((), (i32,))
+    if signatures[entry] != expected:
+        raise ValueError(f"{entry} has an incompatible command entry signature")
+    if "on_event" in functions and signatures["on_event"] != ((i32,), (i32,)):
+        raise ValueError("on_event has an incompatible callback signature")
     yield "(module"
     yield '  (import "rt" "memory" (memory $runtime 0))'
     for index, name in enumerate(roots):
         yield f'  (import "app" {wat_name(name)} (memory $root{index} 0))'
     signature = "(param i32) " if run else ""
-    entry = "run" if run else "main"
     yield f'  (import "app" "{entry}" (func $main {signature}(result i32)))'
     if compiler_host:
         for name, types in COMPILER_HOST.items():
@@ -264,17 +407,16 @@ def link(args):
         raise ValueError("the seekable compiler command uses WASI file input")
     app = args.module.read_bytes()
     providers, namespaces = resolve_providers(app, args)
+    protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter,
+                                 *(module for _, module in args.link_module), *providers.values()))
+    args.output.unlink(missing_ok=True)
     wasi_command = args.compiler_host or args.wasi_sockets_adapter
     facet_imports = "facet" in namespaces and "wasi_snapshot_preview1" not in namespaces
     binding = "facet" if args.facet or (facet_imports and not wasi_command) else "wasi"
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
-        raw_runtime = work / "runtime.wasm"
         source = "compiler_wasi.zig" if args.compiler_host else "checked.zig"
-        subprocess.run((args.zig, "build-exe", ROOT / "runtime" / source, "-O", "ReleaseFast",
-                        "-target", "wasm32-freestanding", "-fno-entry", "-rdynamic", "-fstrip", "--export-memory",
-                        "-fno-stack-check", "-fno-stack-protector", f"-femit-bin={raw_runtime}"), check=True)
-        raw_runtime.write_bytes(replace_exports(raw_runtime.read_bytes(), runtime_names))
+        raw_runtime = cached_runtime(args, source)
         host = work / "host.wat"
         host.write_text("\n".join(host_module(app, args.fixture_host, args.compiler_host)))
         sources = ((host, "host"), (BINDINGS / f"{binding}.wat", "os"), (BINDINGS / "command.wat", "command"))
@@ -328,9 +470,18 @@ def main():
     parser.add_argument("--wasm-tools", default="wasm-tools")
     parser.add_argument("--wasi-sockets-adapter", type=Path, metavar="PREVIEW1_COMMAND_ADAPTER",
                         help="link as a WASI 0.2 command component with sockets")
+    args = parser.parse_args()
     try:
-        link(parser.parse_args())
+        protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter,
+                                     *(module for _, module in args.link_module)))
+        link(args)
+    except OutputAliasesInput as error:
+        parser.exit(1, f"{error}\n")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        try:
+            args.output.unlink(missing_ok=True)
+        except OSError:
+            pass
         parser.exit(1, f"{error}\n")
 
 

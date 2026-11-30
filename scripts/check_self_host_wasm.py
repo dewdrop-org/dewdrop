@@ -1,5 +1,8 @@
 """Run the self-built Dew compiler as a WASI command and verify its output."""
 
+if not __debug__:
+    raise SystemExit("check_self_host_wasm.py requires assertions; do not run Python with -O")
+
 import argparse
 from collections import Counter
 import hashlib
@@ -89,6 +92,18 @@ def check_fixtures(compiler, fixtures, runner, directory):
     for name in CASES:
         expect_output(runner(fixtures / f"{name}.dew", artifact, diagnostic), artifact, diagnostic,
                       fixtures / f"{name}.wasm")
+    for name, expected in (("deep-forward", 42), ("deep-types", 0)):
+        source = fixtures / f"{name}.dew"
+        for compiler_name, compile_module in (
+                ("native", lambda: native_output(compiler, source, artifact)),
+                ("WASI", lambda: runner(source, artifact, diagnostic))):
+            result = compile_module()
+            if result is not None and (result[0] != 0 or diagnostic.stat().st_size):
+                raise RuntimeError(f"{name}: {compiler_name} compiler failed: {diagnostic.read_text()}")
+            host = Host(artifact)
+            actual = host.instance.exports(host.store)["main"](host.store)
+            if actual != expected:
+                raise RuntimeError(f"{name}: {compiler_name} compiler produced main() == {actual}, expected {expected}")
     for name, (text, marker) in REJECTED.items():
         status, _ = runner(fixtures / f"{name}.dew", artifact, diagnostic)
         position = str(text.index(marker)) if marker else r"\d+"

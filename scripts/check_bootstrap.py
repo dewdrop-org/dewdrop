@@ -1,5 +1,8 @@
 """Compare the Dew bootstrap lexer and scalar Wasm slice with the Goose compiler."""
 
+if not __debug__:
+    raise SystemExit("check_bootstrap.py requires assertions; do not run Python with -O")
+
 import argparse
 from pathlib import Path
 import random
@@ -287,6 +290,10 @@ extern fn absent(
 ) ->
     Unknown;
 #feature(disabled == "yes")
+pub extern fn public_absent(value: Unknown) -> Unknown;
+#feature(disabled == "yes")
+pub extern callback fn callback_absent(value: Unknown) -> Unknown;
+#feature(disabled == "yes")
 type Broken =
     Unknown<
         Other<
@@ -488,6 +495,53 @@ def check_target_flags(directory, compile_source, default_target, native_os):
         assert not artifact.exists() or not artifact.stat().st_size
 
 
+def check_frontend_regressions(directory, compiler):
+    source = directory / "frontend-regressions.dew"
+    artifact = directory / "frontend-regressions.wasm"
+    source.write_text("""
+struct Box {}
+impl Box { fn Option(self: Self) -> U32 { 1u32 } }
+struct Bytes { items: Array<U8> }
+impl Array<U8> { fn first(self: Self) -> U8 { self[0] } }
+enum Choice { Left(U32, U32); Empty; }
+fn optional(value: Option<U32>) -> U32 { match value { Some(item) => item; None => 0u32 } }
+fn overlap(value: Choice) -> U32 {
+    match value { Left(x, _), Left(_, x) if x == 42u32 => x; _ => 0u32 }
+}
+pub fn main() -> U32 {
+    let wrapped: Bytes = Bytes([1u8])
+    let values: Array<U8> = [42u8]
+    if u32_from_u8(wrapped.items[0]) == 1u32 &&
+       u32_from_u8(values.first()) == 42u32 && optional(Option::Some(42u32)) == 42u32 &&
+       overlap(Choice::Left(42u32, 0u32)) == 42u32 {
+        42u32
+    } else { 0u32 }
+}
+""")
+    action(compiler, "-Dtarget=wasm32-unknown", source, artifact)
+    program = Host(artifact)
+    assert program.instance.exports(program.store)["main"](program.store) == 42
+
+    legacy = directory / "method.dw"
+    legacy.write_text("struct Box { value:U32; } "
+                      "impl Box { fn get(self:Self)->U32 { self.value } } "
+                      "pub fn main()->U32 { let b:Box=Box::{value:42}; b.get() }")
+    action(compiler, "--check", legacy)
+    piped = subprocess.run((compiler, "--check", "/dev/stdin"), input=legacy.read_bytes(),
+                           cwd=ROOT, capture_output=True, timeout=90)
+    assert piped.returncode == 0, piped.stdout + piped.stderr
+
+    deep = directory / "deep-type.dew"
+    deep.write_text("pub fn main()->U32 { let x:" + "(" * 129 + "U32" + ")" * 129 + "=0u32; x }")
+    rejected = subprocess.run((compiler, "--check", deep), cwd=ROOT, capture_output=True, timeout=90)
+    assert rejected.returncode == 1 and b"type is nested too deeply" in rejected.stdout + rejected.stderr
+
+    aliases = directory / "aliases.dew"
+    aliases.write_text("type T0=U32\n" + "".join(f"type T{i}=T{i-1}\n" for i in range(1, 1000)) +
+                       "pub fn main()->U32 { let x:T999=42u32; x }\n")
+    action(compiler, "--check", aliases)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--goose", default="goose")
@@ -501,6 +555,13 @@ def main():
         source.write_text(combined_source() + PROBES)
         action(args.goose, "build", "compiler/check_bootstrap_lexer.goose", "-O2", "-o", oracle)
         action(args.compiler, "-Dtarget=wasm32-unknown", source, output)
+        original = source.read_bytes()
+        same = subprocess.run((args.compiler, source, source), cwd=ROOT, capture_output=True, timeout=90)
+        assert same.returncode == 2 and source.read_bytes() == original
+        alias = directory / "stage1-alias.dew"
+        alias.hardlink_to(source)
+        linked = subprocess.run((args.compiler, source, alias), cwd=ROOT, capture_output=True, timeout=90)
+        assert linked.returncode == 2 and source.read_bytes() == original and alias.read_bytes() == original
         stage = Stage(output)
         lexed = check_lexer(stage, oracle, directory)
         binaries = check_scalar(stage, args.compiler, directory)
@@ -519,6 +580,7 @@ def main():
         check_feature_flags(directory, compile_wasm_features)
         check_exact_record_feature_fields(directory, compile_wasm_features)
         check_target_flags(directory, compile_features, native_host_arch(), native_host_os())
+        check_frontend_regressions(directory, args.compiler)
     print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules. "
           "Feature, target, and OS flags passed.")
 
