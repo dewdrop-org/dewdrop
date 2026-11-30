@@ -113,6 +113,13 @@ Recursive layout edges use checked handles to snapshots in a per-invocation line
 
 A scalar `pub fn` can use the native or Wasm host ABI. A public aggregate signature is usable inside the compilation unit. The fixture hosts invoke scalar `pub fn main()` when a Stage 1 `run` export is absent. Stage 1 roots, exact-layout records, callbacks, and native code-page operations continue to use the [Stage 0 contracts](stage-0.md).
 
-The current compiler covers a single source file. Traits and their implementations, generic impls and method-local generics, derives, closures, module imports, general iterator protocols, functional loop expressions, and package tooling remain outside this compatibility profile. The byte-sequence API provides construction, length, and indexing. Inline aggregate layouts and match coverage have profile limits. A refutable payload pattern needs a full variant arm or a catchall to prove coverage.
+The Dew-written compiler accepts top-level file imports such as `import "lib/math.dew";`.
+Declarations in the entry file and its imports share one module scope. The Goose
+bootstrap takes a single source file. Traits and their implementations, generic impls
+and method-local generics, derives, closures, general iterator protocols, functional
+loop expressions, and package tooling remain outside this compatibility profile.
+The byte-sequence API provides construction, length, and indexing. Inline aggregate
+layouts and match coverage have profile limits. A refutable payload pattern needs a
+full variant arm or a catchall to prove coverage.
 
 [The executable compatibility fixture](../fixtures/reference.dew) and [the scalar and byte-sequence fixture](../fixtures/scalars.dew) return 42 on both targets. The checker also exercises type and constructor errors, non-exhaustive matches, incompatible pattern bindings, and recursion and arena exhaustion.

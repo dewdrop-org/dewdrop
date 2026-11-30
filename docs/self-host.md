@@ -17,18 +17,42 @@ make check-self-host-native
 make check-self-host-native-rebuild
 ```
 
-The native command reads a seekable source file on stdin. The WASI command
-takes a source filename relative to the first preopened directory. Both write
+The native command accepts a source path or reads a seekable source file on
+stdin. The WASI command takes a source filename relative to the first preopened directory. Both write
 artifacts to stdout and accept `--target=wasm32` (the default),
 `--target=x86_64`, or `--target=aarch64`. With WASI, pass the target after the
 filename. Both write diagnostics to stderr and emit an artifact only after
-accepting the entire source.
-Its driver keeps a 64 KiB source window and stages 16 KiB of output at a time.
+accepting the entire project.
+The compiler keeps one 64 KiB source window across all files and stages
+16 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
 Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
 with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appropriate platform from
 `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and
 `windows-x86_64`.
+
+## File imports
+
+At the top level of a Dew file, write `import "path/to/file.dew";`.
+All files share one module scope. Imported declarations can refer to
+declarations in the entry file and in other imports. Use distinct names for
+distinct declarations.
+
+Import paths use forward slashes and resolve relative to the declaring file.
+Imports from stdin resolve relative to the working directory. WASI confines
+file access to its preopened directory. The compiler loads each normalized
+path once, including when imports form a cycle.
+
+```sh
+build/dewdrop-dew main.dew > project.wasm
+build/dewdrop-dew --target=x86_64 main.dew > project.o
+```
+
+The Dew compiler builds from `self_host/compiler.dew`, which imports its
+source files. The Goose bootstrap reads a flattened copy of these files.
+The rebuild checks compare the artifacts from both forms byte for byte.
+
+## Compiler coverage
 
 The module pass indexes declarations by source range, resolves forward private
 calls, and assigns function indices from reachability. The scalar backend

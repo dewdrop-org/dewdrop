@@ -14,7 +14,7 @@ COMPILER_HOST = {
     "source_length": (), "compiler_target": (), "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
     "source_quote_special": ("i32", "i32"), "artifact_word": ("i32",), "artifact_byte": ("i32",),
     "artifact_source": ("i32", "i32"), "artifact_chunk": ("i64", "i32"), "artifact_finish": (),
-    "compile_error": ("i32",),
+    "compile_error": ("i32",), "source_import": ("i32", "i32"), "source_file_end": ("i32",),
 }
 WASI_COMPILER_INPUT = {"args_sizes_get", "args_get", "path_open", "fd_filestat_get", "fd_pread", "fd_close"}
 

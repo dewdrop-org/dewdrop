@@ -11,8 +11,10 @@ from time import perf_counter
 
 import wasmtime
 
-from build_self_host import combined_source
-from check_self_host_native import CASES, NATIVE_TARGETS, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, fixture_profile
+from build_self_host import ENTRY, combined_source
+from check_self_host_native import (
+    CASES, NATIVE_TARGETS, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_import_graph, fixture_profile,
+)
 
 
 MATCH = """enum Event { Empty; At(U32); }
@@ -83,7 +85,8 @@ def check_fixtures(compiler, fixtures, runner, directory):
                       fixtures / f"{name}.wasm")
     for name, (text, marker) in REJECTED.items():
         status, _ = runner(fixtures / f"{name}.dew", artifact, diagnostic)
-        expected = f"byte {text.index(marker)}\n" if marker else r"byte \d+\n"
+        position = str(text.index(marker)) if marker else r"\d+"
+        expected = f"byte {position}" + re.escape(f" in {name}.dew\n")
         if status != 1 or artifact.stat().st_size or not re.search(expected, diagnostic.read_text()):
             raise RuntimeError(f"{name}: expected a source diagnostic, status {status}, {diagnostic.read_text()}")
 
@@ -161,6 +164,7 @@ def check(compiler, fixtures, output, zig):
         print(f"Dew reproduced {raw.stat().st_size:,} bytes (SHA-256 {digest})")
         print(f"Full source compiled in {native_ms:.1f} ms natively and {wasi_ms:.1f} ms under Wasmtime "
               f"with {memory // 1024:,} KiB in runtime linear memory")
+        expect_output(run(ENTRY, rebuilt, diagnostic), rebuilt, diagnostic, raw)
         for target in NATIVE_TARGETS:
             arguments = (f"--target={target}",)
             native = fixtures / f"{SELF_SOURCE}.{target}.o"
@@ -172,8 +176,25 @@ def check(compiler, fixtures, output, zig):
             elapsed = (perf_counter() - start) * 1000
             print(f"Dew reproduced the {native.stat().st_size:,}-byte {target} object under Wasmtime "
                   f"in {elapsed:.1f} ms with {memory // 1024:,} KiB in runtime linear memory")
+            expect_output(run(ENTRY, object_output, diagnostic, arguments), object_output, diagnostic, native)
         check_fixtures(compiler, fixtures, run, directory)
         check_execution_fixtures(compiler, fixtures, run, directory)
+        artifact = directory / "import-output"
+
+        def compile_file(source, target):
+            status, _ = run(source, artifact, diagnostic, (f"--target={target}",))
+            return status, artifact.read_bytes(), diagnostic.read_bytes()
+
+        project = directory / "imports"
+        check_import_graph(project, compile_file, ("wasm32", *NATIVE_TARGETS))
+        outside = directory / "outside.dew"
+        outside.write_text("fn outside()->U32 { 42 }\n", encoding="utf-8")
+        entry = project / "escape.dew"
+        entry.write_text('import "../outside.dew"\npub fn main()->U32 { outside() }\n', encoding="utf-8")
+        status, data, message = compile_file(entry, "wasm32")
+        if status != 1 or data or b"could not open import" not in message:
+            raise RuntimeError(f"WASI preopen escape produced status {status} and {message!r}")
+    print("File imports reproduced the flattened compiler on Wasm, x86-64 and AArch64.")
 
 
 def main():

@@ -124,8 +124,8 @@ def translated_assembly(data, machine, platform, fixture, compiler_host=False):
         yield f".globl {prefix}{slot}"
         value = prefix + entry if entry in globals_ else "0"
         yield f"{prefix}{slot}: .quad {value}"
-    yield f".globl {prefix}dd_compiler_target"
-    yield f"{prefix}dd_compiler_target: .quad {prefix + 'dh_requested_target' if compiler_host else '0'}"
+    yield f".globl {prefix}dd_compiler_options"
+    yield f"{prefix}dd_compiler_options: .quad {prefix + 'dh_options' if compiler_host else '0'}"
     if "dw_run" not in globals_ and "dw_main" not in globals_:
         raise ValueError("the object must export run(u32) or main()")
     if fixture and "dw_on_event" not in globals_:

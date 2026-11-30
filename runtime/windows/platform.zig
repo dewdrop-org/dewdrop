@@ -1,6 +1,7 @@
 // The process uses only kernel32. Dew functions retain the compiler's
 // documented native ABI; these bindings use the Windows system ABI.
 const Handle = *anyopaque;
+const std = @import("std");
 const Probe = *const fn (*anyopaque) callconv(.c) void;
 const ProbeTask = struct { call: Probe, argument: *anyopaque };
 
@@ -71,6 +72,9 @@ fn space(value: u16) bool {
     return value == ' ' or value == '\t';
 }
 
+var args_utf16: [4096]u16 = undefined;
+var args_utf8: [2][3 * args_utf16.len + 1]u8 = undefined;
+
 export fn mainCRTStartup() noreturn {
     const line = GetCommandLineW();
     var index: usize = 0;
@@ -79,26 +83,29 @@ export fn mainCRTStartup() noreturn {
     while (line[index] != 0 and (quoted or !space(line[index]))) : (index += 1) {
         if (line[index] == '"') quoted = !quoted;
     }
-    while (space(line[index])) : (index += 1) {}
-    var argv: [2][*:0]const u8 = .{ "", "" };
-    if (line[index] == 0) ExitProcess(dd_main(1, &argv));
-
-    var option: [32]u8 = undefined;
-    quoted = line[index] == '"';
-    if (quoted) index += 1;
-    var count: usize = 0;
-    while (line[index] != 0 and (if (quoted) line[index] != '"' else !space(line[index]))) : (index += 1) {
-        if (line[index] > 127 or count == option.len - 1) ExitProcess(2);
-        option[count] = @intCast(line[index]);
-        count += 1;
+    var argv: [3][*:0]const u8 = .{ "", "", "" };
+    var argc: usize = 1;
+    while (true) {
+        while (space(line[index])) : (index += 1) {}
+        if (line[index] == 0) break;
+        if (argc == argv.len) ExitProcess(2);
+        quoted = false;
+        var count: usize = 0;
+        while (line[index] != 0 and (quoted or !space(line[index]))) : (index += 1) {
+            if (line[index] == '"') {
+                quoted = !quoted;
+            } else {
+                if (count == args_utf16.len) ExitProcess(2);
+                args_utf16[count] = line[index];
+                count += 1;
+            }
+        }
+        if (quoted) ExitProcess(2);
+        const bytes = &args_utf8[argc - 1];
+        const length = std.unicode.utf16LeToUtf8(bytes, args_utf16[0..count]) catch ExitProcess(2);
+        bytes[length] = 0;
+        argv[argc] = bytes[0..length :0].ptr;
+        argc += 1;
     }
-    if (quoted) {
-        if (line[index] != '"') ExitProcess(2);
-        index += 1;
-    }
-    while (space(line[index])) : (index += 1) {}
-    if (line[index] != 0) ExitProcess(2);
-    option[count] = 0;
-    argv[1] = option[0..count :0].ptr;
-    ExitProcess(dd_main(2, &argv));
+    ExitProcess(dd_main(argc, &argv));
 }

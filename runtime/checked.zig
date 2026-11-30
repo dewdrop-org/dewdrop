@@ -103,7 +103,8 @@ extern const dd_main_entry: ?Main;
 extern const dd_event_entry: ?Entry;
 extern const dd_bridge_entry: ?Entry;
 extern const dd_before_run: ?*const fn () callconv(.c) void;
-extern const dd_compiler_target: ?*u32;
+const compiler_options = @import("compiler_options.zig");
+extern const dd_compiler_options: ?*compiler_options.Options;
 extern fn dd_bridge(entry: Entry, value: u32) callconv(dew_abi) u32;
 extern const dd_stub_start: u8;
 extern const dd_stub_target: u8;
@@ -679,17 +680,22 @@ export fn dd_main(argc: usize, argv: [*]const [*:0]const u8) u32 {
     }
     var mode: u32 = 0;
     var stats = false;
-    if (argc == 2) {
-        if (dd_compiler_target) |target| {
-            const option = argv[1];
-            target.* = if (argumentEquals(option, "--target=x86_64")) 1
-                else if (argumentEquals(option, "--target=aarch64")) 2
-                else if (argumentEquals(option, "--target=wasm32-fp16")) 4
-                else if (argumentEquals(option, "--target=x86_64-fp16")) 5
-                else if (argumentEquals(option, "--target=aarch64-fp16")) 6
-                else if (argumentEquals(option, "--target=wasm32")) 0
-                else return 2;
-        } else if (argumentEquals(argv[1], "trap")) mode = 1 else if (argumentEquals(argv[1], "callback-trap")) mode = 2 else if (argumentEquals(argv[1], "--stats")) stats = true else return 2;
+    if (dd_compiler_options) |options| {
+        if (argc == 0 or argc > 3) return 2;
+        var target_seen = false;
+        for (argv[1..argc]) |arg| {
+            const value = compiler_options.argument(arg) orelse return 2;
+            if (value.len != 0 and value[0] == '-') {
+                if (target_seen) return 2;
+                options.target = compiler_options.targetOption(value) orelse return 2;
+                target_seen = true;
+            } else {
+                if (options.source != null or value.len == 0) return 2;
+                options.source = arg;
+            }
+        }
+    } else if (argc == 2) {
+        if (argumentEquals(argv[1], "trap")) mode = 1 else if (argumentEquals(argv[1], "callback-trap")) mode = 2 else if (argumentEquals(argv[1], "--stats")) stats = true else return 2;
     } else if (argc != 1) return 2;
     if (dd_before_run) |setup| setup();
     @atomicStore(usize, &owner_key, platform.threadKey(), .release);

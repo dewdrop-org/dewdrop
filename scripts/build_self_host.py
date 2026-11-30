@@ -7,16 +7,22 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("lexer.dew", "scalar_types.dew", "float_bits.dew", "simd.dew", "scalar_wasm.dew", "scalar_tape.dew", "records.dew", "tuples.dew",
-           "enums.dew", "control.dew", "wasm_runtime.dew", "type_syntax.dew", "generic_types.dew", "generic_routines.dew", "arrays.dew", "byte_sequences.dew",
-           "variables.dew", "loops.dew", "match.dew", "native_bytes.dew", "x86.dew", "aarch64.dew", "native_machine.dew", "native_simd.dew", "native_tape.dew",
-           "elf.dew", "module.dew")
+ENTRY = ROOT / "self_host" / "compiler.dew"
 PLATFORMS = ("linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64", "windows-x86_64")
 
 
+def source_files(executable=False):
+    for line in ENTRY.read_text(encoding="utf-8").splitlines():
+        prefix, quote, name = line.partition('"')
+        if prefix != "import " or not quote or not name.endswith('";'):
+            raise ValueError(f"malformed bootstrap import {line!r}")
+        path = ENTRY.with_name(name[:-2])
+        if executable or path.name != "main.dew":
+            yield path
+
+
 def combined_source(executable=False):
-    names = (*SOURCES, "main.dew") if executable else SOURCES
-    return "\n".join((ROOT / "self_host" / name).read_text() for name in names)
+    return "\n".join(path.read_text(encoding="utf-8") for path in source_files(executable))
 
 
 def build(compiler, platform, output, zig, self_hosted=False):
@@ -24,12 +30,12 @@ def build(compiler, platform, output, zig, self_hosted=False):
     with tempfile.TemporaryDirectory(prefix="dewdrop-self-host-") as directory:
         source = Path(directory) / "compiler.dew"
         obj = Path(directory) / "compiler.o"
-        source.write_bytes(combined_source(executable=True).encode())
         output.parent.mkdir(parents=True, exist_ok=True)
         if self_hosted:
-            with source.open("rb") as given, obj.open("wb") as made:
-                subprocess.run((compiler, f"--target={arch}"), stdin=given, stdout=made, cwd=ROOT, check=True)
+            with obj.open("wb") as made:
+                subprocess.run((compiler, f"--target={arch}", ENTRY), stdout=made, cwd=ROOT, check=True)
         else:
+            source.write_bytes(combined_source(executable=True).encode())
             subprocess.run((compiler, arch, source, obj), cwd=ROOT, check=True)
         subprocess.run((sys.executable, ROOT / "scripts" / "link_native.py", platform, obj,
                         output, "--zig", zig, "--compiler-host"), cwd=ROOT, check=True)
