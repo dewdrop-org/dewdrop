@@ -91,6 +91,9 @@ check-self-host-native: self-host
     {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --compiler {{ quote(SELF_HOST_EXE) }} \
         --report build/self-host-measurements.json
 
+check-scoped-tasks: self-host
+    {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} --cc {{ quote(CC) }} --zig {{ quote(ZIG) }}
+
 check-self-host-rebuild: self-host
     {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --fixtures {{ quote(SELF_REBUILD / "fixtures") }}
     {{ quote(PYTHON) }} scripts/check_self_host_wasm.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }} \

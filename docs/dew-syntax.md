@@ -588,6 +588,37 @@ receiver so a `mut` field assignment is visible to the caller. Extracting a
 nested aggregate field produces a detached value; a chained field assignment
 updates the original path.
 
+### 4.1 Scoped tasks
+
+The self-hosted compiler accepts `let name = spawn worker(argument)`. The
+worker is a directly named Dew function with signature `(U32) -> U32`. Its
+call graph must consist of Dew functions and checked language operations.
+Each task receives a copy of its scalar input after the parent evaluates the
+argument once. The worker may use local arrays and call other worker
+functions, including functions that spawn children of their own.
+
+```dew
+fn square(value: U32) -> U32 { value * value }
+
+pub fn main() -> U32 {
+    let left = spawn square(3)
+    let right = square(4)
+    join(left) + right
+}
+```
+
+The task binding belongs to its declaring block. The binding's only expression
+use is `join(name)`, which waits for the result and consumes the task.
+An explicit join requires an outstanding task on every incoming control-flow
+path. Every exit from the declaring block, including `return`, `break`, and
+`continue`, waits for any outstanding tasks in that block and discards their
+results. Traps terminate the whole program.
+
+The task may begin before the parent executes its next statement. The runtime
+may also execute the task inline at spawn or join. Programs can rely on
+completion at join or block exit. Linux x86-64 can run tasks in parallel.
+Other self-hosted targets execute them serially.
+
 ## 5. Expressions and operators
 
 Primary expressions include literals, local names, calls, constructors,
@@ -1103,6 +1134,7 @@ The front ends differ in the following constructs and targets.
 | Concrete inherent `impl Type { ... }` | Accepted | No `impl` declaration parser |
 | Exact `record` and `root` declarations | Accepted | Not parsed |
 | `callback fn`, `extern callback fn`, `const if native`, and native code capabilities | Accepted | Not parsed or lowered as source facilities |
+| Scoped tasks | Outside bootstrap grammar | Accepted |
 | RV64 ELF emission | Accepted | No current RV64 self-host target |
 
 Both compilers require positional calls for free functions. Concrete inherent
