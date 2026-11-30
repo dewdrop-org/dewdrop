@@ -154,9 +154,9 @@ These two inputs produced different artifact bytes in the Goose bootstrap and De
 
 - [ ] **27. Vectorize independent straight-line scalar operations.** Group same-width operations on adjacent data into vectors after field and load forwarding. Target fixed-size records and manually unrolled code. Require proven extents and account for pack, extract, and spill costs. [Goose vector operations](../compiler/model.goose#L116) · [Existing loop vectorizer](../compiler/loop_rewrites.goose#L207)
 
-## Calls and module analysis
-
   - 2026-11-30. Partial. A straight-line U32x4 repack of four matching lane-wise arithmetic or bitwise expressions now uses one vector operation when both inputs already occupy vector homes. The matching probe changes four scalar adds to one `i32x4.add` and one x86-64 `paddd` in both compilers. The transformed function’s WAT is identical. A mismatched lane permutation remains scalar, and runtime wrap and lane order match. Bootstrap parity, native self-host rebuild, and Wasmtime fixed point passed. Dew self-build medians of 13 runs were 88.28 → 88.67 ms. Automatically finding and grouping scalar record fields or memory lanes still requires an extent and pack/spill profitability model. Evidence: `build/todo-evidence/27-straight-line-simd`.
+
+## Calls and module analysis
 
 - [ ] **28. Infer private-function effects, traps, and termination.** Distinguish total arithmetic leaves from functions that may allocate, mutate a borrow, invoke foreign code, change native FP state, trap, or diverge. Use summaries for dead-call elimination, repeated-call reuse, and precise memory invalidation. Both compilers retain `mix(x)` in `mix(x); x` when the private helper only computes `x * 7`. [Goose call discard policy](../compiler/folding.goose#L436) · [Dew effect collection](../self_host/module.dew#L475)
 
