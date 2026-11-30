@@ -761,51 +761,86 @@ fn compact_cached_tape(tape: Words, result: U32) -> U64 {
     u32_pair(relocate_cached_row(positions, result, end), dest)
 }
 
+// These four words hold the common seven-cell width patterns, 14 bits
+// each. Tag 2 reads the full pattern from the escape table after the values.
+fn cached_row_pattern(tag: U32) -> U32 {
+    let patterns: U64 = match tag >> 2 {
+        0 => 18194718483697701u64;
+        1 => 36210217579135041u64;
+        2 => 18199117872857089u64;
+        _ => 181420760907813u64;
+    };
+    u32_low(patterns >> u32_pair((tag & 3) * 14, 0)) & 16383
+}
+
 fn save_body_words(module: Words, tape: Words, value: U32, count: U32) -> U32 {
     let start = module.length;
     module.push(value);
     module.push(count);
-    // Keep the width tags together so the payload needs padding only once
-    // per body except at an escape. Widths cover small types and row offsets.
-    var group = start + 2;
-    let payload_start = group + (count + 15) / 16;
+    module.push(0); // start of escaped width patterns
+    var group = start + 3;
+    let payload_start = group + (count + 55) / 56;
     var slot = group;
     while slot < payload_start { module.push(0); slot = slot + 1; }
-    var cursor = 0u32;
+    let escapes: Array<U32> = [];
+    var escape_pair = 0u32;
+    var unpaired = false;
+    var row = 0u32;
     var payload = 0u64;
     var used = 0u32;
-    while cursor < count {
-        var mask = 0u32;
-        var code_at = 0u32;
-        while code_at < 32 && cursor < count {
-            let word = tape[cursor];
-            if word != 0 {
-                let code = if word <= 63 { 1u32 } else if word <= 4095 { 2u32 } else { 3u32 };
-                let width = if code == 3 { 19u32 } else { 6 * code };
-                let escape = word >= 524287;
-                let bits = if escape { 524287u32 } else { word };
-                mask = mask | (code << code_at);
-                payload = payload | (u32_pair(bits, 0) << u32_pair(used, 0));
-                used = used + width;
-                if used >= 32 {
-                    module.push(u32_low(payload));
-                    payload = payload >> 32;
-                    used = used - 32;
+    while row < count {
+        var tags = 0u32;
+        var at = 0u32;
+        while at < 32 && row < count {
+            var mask = 0u32;
+            var field = 0u32;
+            let op = tape[row];
+            // Parser metadata keeps its row and opcode in the cached tape.
+            // Its fields are dead once the enclosing function has parsed.
+            let fields = if row != 0 && (op == 2 || op == 37 || op == 39 || op == 45) { 1u32 } else { 7u32 };
+            while field < fields {
+                let word = if field == 0 { op } else { tape[row + field] };
+                if word != 0 {
+                    let code = if word <= 63 { 1u32 } else if word <= 4095 { 2u32 } else { 3u32 };
+                    mask = mask | (code << (field * 2));
+                    let width = if code == 3 { 19u32 } else { 6 * code };
+                    let escape = word >= 524287;
+                    let bits = if escape { 524287u32 } else { word };
+                    payload = payload | (u32_pair(bits, 0) << u32_pair(used, 0));
+                    used = used + width;
+                    if used >= 32 {
+                        module.push(u32_low(payload));
+                        payload = payload >> 32;
+                        used = used - 32;
+                    }
+                    if escape {
+                        if used != 0 { module.push(u32_low(payload)); }
+                        module.push(word);
+                        payload = 0u64;
+                        used = 0;
+                    }
                 }
-                if escape {
-                    if used != 0 { module.push(u32_low(payload)); }
-                    module.push(word);
-                    payload = 0u64;
-                    used = 0;
-                }
+                field = field + 1;
             }
-            cursor = cursor + 1;
-            code_at = code_at + 2;
+            let key = (((mask ^ (mask >> 6)) * 137) >> 4) & 15;
+            let tag = if cached_row_pattern(key) == mask && key != 2 { key } else { 2u32 };
+            tags = tags | (tag << at);
+            if tag == 2 {
+                if unpaired { escapes.push(escape_pair | (mask << 14)); }
+                else { escape_pair = mask; }
+                unpaired = !unpaired;
+            }
+            row = row + 7;
+            at = at + 4;
         }
-        module[group] = mask;
+        module[group] = tags;
         group = group + 1;
     }
     if used != 0 { module.push(u32_low(payload)); }
+    module[start + 2] = module.length;
+    slot = 0;
+    while slot < escapes.length { module.push(escapes[slot]); slot = slot + 1; }
+    if unpaired { module.push(escape_pair); }
     start
 }
 
@@ -821,64 +856,62 @@ fn save_final_body(module: Words, tape: Words, value: U32) -> U32 {
 fn load_body_extent(module: Words, start: U32, tape: Words) -> U64 {
     let count = module[start + 1];
     var loaded = 0u32;
-    var group = start + 2;
-    var cursor = group + (count + 15) / 16;
+    var group = start + 3;
+    var cursor = group + (count + 55) / 56;
+    var escape_at = module[start + 2];
+    var escape_pair = 0u32;
+    var unpaired = false;
     var payload = 0u64;
     var available = 0u32;
     while loaded < count {
-        var mask = module[group];
+        var tags = module[group];
         group = group + 1;
-        let end = if count - loaded >= 16 { loaded + 16 } else { count };
+        let end = if count - loaded >= 56 { loaded + 56 } else { count };
         while loaded < end {
-            let code = mask & 3;
-            var word = 0u32;
-            if code != 0 {
-                let width = if code == 3 { 19u32 } else { 6 * code };
-                if available < width {
-                    payload = payload | (u32_pair(module[cursor], 0) << u32_pair(available, 0));
-                    cursor = cursor + 1;
-                    available = available + 32;
+            let tag = tags & 15;
+            var mask = 0u32;
+            if tag == 2 {
+                if !unpaired {
+                    escape_pair = module[escape_at];
+                    escape_at = escape_at + 1;
                 }
-                word = u32_low(payload) & ((1u32 << width) - 1);
-                payload = payload >> u32_pair(width, 0);
-                available = available - width;
-                if word == 524287 {
-                    word = module[cursor];
-                    cursor = cursor + 1;
-                    payload = 0u64;
-                    available = 0;
+                mask = escape_pair & 16383;
+                escape_pair = escape_pair >> 14;
+                unpaired = !unpaired;
+            } else { mask = cached_row_pattern(tag); }
+            let next_row = loaded + 7;
+            while loaded < next_row {
+                let code = mask & 3;
+                var word = 0u32;
+                if code != 0 {
+                    let width = if code == 3 { 19u32 } else { 6 * code };
+                    if available < width {
+                        payload = payload | (u32_pair(module[cursor], 0) << u32_pair(available, 0));
+                        cursor = cursor + 1;
+                        available = available + 32;
+                    }
+                    word = u32_low(payload) & ((1u32 << width) - 1);
+                    payload = payload >> u32_pair(width, 0);
+                    available = available - width;
+                    if word == 524287 {
+                        word = module[cursor];
+                        cursor = cursor + 1;
+                        payload = 0u64;
+                        available = 0;
+                    }
                 }
+                tape.push(word);
+                loaded = loaded + 1;
+                mask = mask >> 2;
             }
-            tape.push(word);
-            loaded = loaded + 1;
-            mask = mask >> 2;
+            tags = tags >> 4;
         }
     }
-    u32_pair(module[start], cursor)
+    u32_pair(module[start], escape_at)
 }
 
 fn load_body(module: Words, start: U32, tape: Words) -> U32 {
     u32_low(load_body_extent(module, start, tape))
-}
-
-fn clear_parser_metadata(tape: Words) -> U32 {
-    let end = tape.length;
-    var row = 7u32;
-    while row < end {
-        let op = tape[row];
-        // Bindings, snapshots, loop contexts and pattern bindings have
-        // no payload readers after parsing. Keep their row positions.
-        if op == 2 || op == 37 || op == 39 || op == 45 {
-            tape[row + 1] = 0;
-            tape[row + 2] = 0;
-            tape[row + 3] = 0;
-            tape[row + 4] = 0;
-            tape[row + 5] = 0;
-            tape[row + 6] = 0;
-        }
-        row = row + 7;
-    }
-    0
 }
 
 fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 {
@@ -903,7 +936,6 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
     module[depth_slot] = active;
     if u32_high(result) == 4294967295u32 { return u32_low(result) + 1; }
     record_parameter_regions(tape, module, row, u32_low(result));
-    clear_parser_metadata(tape);
     if (tape[6] & 1) != 0 {
         hoist_partially_redundant_products(tape);
         promote_scratch_joins(tape, u32_low(result));
@@ -913,10 +945,7 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
         // Control simplification consumes edges and their phi inputs.
         // Keep the pre-control view for callers waiting on return equations.
         let original = save_body(module, tape, u32_low(result));
-        let head = module_info(module) + 16;
-        let pending = module.length;
-        module.push(row); module.push(original); module.push(module[head]);
-        module[head] = pending;
+        queue_pending_body(module, row, original, tape);
     }
     let tail_live = (tape[6] & 32769) == 0 || simplify_control(tape, u32_low(result)) != 0;
     let initial = if tail_live { u32_low(result) } else { 0u32 };
@@ -1200,7 +1229,9 @@ fn compile_module(root_end: U32, target: U32) -> U32 {
     solve_return_facts(module);
     var pending = module[module_info(module) + 16];
     while pending != 0 {
-        refresh_late_body(module, module[pending], module[pending + 1], target);
+        if has_late_call_fact(module, pending) {
+            refresh_late_body(module, module[pending], module[pending + 1], target);
+        }
         pending = module[pending + 2];
     }
     let arguments = replay_private_argument_facts(module);
