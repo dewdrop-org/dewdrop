@@ -14,6 +14,7 @@ import generics;
 import methods;
 import collections;
 import array_rewrites;
+import scratch_fields;
 import control;
 import loop_rewrites;
 import verify;

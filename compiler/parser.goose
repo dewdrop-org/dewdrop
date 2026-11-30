@@ -1251,6 +1251,7 @@ fn bodies(mode: i64) {
         bindings.resize(0);
         invariant(mode < PlanBodies || functions.len == known_signatures);
         verify_function(id, mode <= AnalyzeBodies);
+        if promote_scratch_joins() { verify_function(id, false, false); }
         if mode == AnalyzeBodies {
             collect_total_leaf(id);
             collect_scratch_dependencies(id);

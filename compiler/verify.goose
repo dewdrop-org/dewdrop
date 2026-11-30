@@ -160,7 +160,7 @@ fn verify_division(node: InstructionNode, index: i64, block_start: i64) {
     }
 }
 
-fn verify_function(fn_id: i64, record_calls: bool) {
+fn verify_function(fn_id: i64, record_calls: bool, prepare: bool = true) {
     let routine = functions[fn_id];
     let check_calls = record_calls && !routine.recursive_entry;
     // Parsing this body may have appended signatures for generic callees.
@@ -168,7 +168,7 @@ fn verify_function(fn_id: i64, record_calls: bool) {
         while dependencies.len < functions.len { dependencies.push(CallDependencies {}); }
     }
     verify_control_flow(routine.name);
-    hoist_partially_redundant_products();
+    if prepare { hoist_partially_redundant_products(); }
     for block_id in blocks.len {
         let item = blocks[block_id];
         if item.first < 0 { continue; }
