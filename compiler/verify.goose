@@ -273,7 +273,9 @@ fn verify_function(fn_id: i64, record_calls: bool, prepare: bool = true) {
             } else if vector_instruction(node.op) {
                 verify_vector(node, result);
             } else if node.op == ReduceBytes {
-                invariant(node.count == 2 && result >= 0 && values[result].ty == ByteType && byte_reduction(a));
+                invariant(node.count == 2 && result >= 0);
+                if byte_count_reduction(a) { invariant(!native_target && values[result].ty == Int); }
+                else { invariant(values[result].ty == ByteType && byte_reduction(a)); }
                 let base = operand(node, 0);
                 let length = operand(node, 1);
                 invariant(byte_sequence(values[base].ty) && values[length].ty == Int);

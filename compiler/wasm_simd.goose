@@ -128,8 +128,9 @@ fn wasm_sum_advance(cursor: i64, remaining: i64, count: i64) {
 }
 
 fn wasm_reduce_bytes(node: InstructionNode) {
-    let sum = node.a == Add;
-    let opcode = match node.a { Add => 0x6a, BitAnd => 0x71, BitOr => 0x72, _ => 0x73 };
+    let count = byte_count_reduction(node.a);
+    let sum = node.a == Add || count;
+    let opcode = if sum { 0x6a } else { match node.a { BitAnd => 0x71, BitOr => 0x72, _ => 0x73 } };
     let cursor = wasm_byte_sum_locals;
     invariant(cursor >= 0);
     let remaining = cursor + 1;
@@ -146,6 +147,10 @@ fn wasm_reduce_bytes(node: InstructionNode) {
     local_get(packed);
     local_get(cursor); w_vector(0); // v128.load
     invariant(wasm_encode::memarg32(wasm_body, roots.len + 1, 4, 0));
+    if count {
+        w_const(node.a - ByteCountBase); w_vector(15); // i8x16.splat
+        w_vector(35); w_vector(97); // i8x16.eq, i8x16.neg maps -1 to 1
+    }
     if sum {
         w_vector(125); // i16x8.extadd_pairwise_i8x16_u
         w_vector(127); // i32x4.extadd_pairwise_i16x8_u
@@ -171,6 +176,7 @@ fn wasm_reduce_bytes(node: InstructionNode) {
     local_get(total);
     local_get(cursor); w(0x2d); // i32.load8_u
     invariant(wasm_encode::memarg32(wasm_body, roots.len + 1, 4, 0));
+    if count { w_const(node.a - ByteCountBase); w(0x46); } // i32.eq
     w(opcode); local_set(total);
     wasm_sum_advance(cursor, remaining, 1);
     local_get(total);
