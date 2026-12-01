@@ -5,9 +5,9 @@ Linux x86-64 remains the qualified first usable slice. Other platform rows recor
 | Output | Compiler | Passing evidence | Undecided |
 | --- | --- | --- | --- |
 | Linux x86-64 thread control | Dew | A native worker breakpoint interrupts an owner step. Step-out lets the worker unblock the owner. Pause stops both OS threads during a blocking foreign read, and a second pause leaves the process stopped. Task stepping follows two short children from the same statement with zero, one, and two workers, and checks the child thread and result. | |
-| Linux AArch64 | Bootstrap and Dew | Linux QEMU user mode, DWARF verification, stock LLDB and lldb-dap source stops, initialized locals, parent frames, stepping, exact integer, floating-point and SIMD values, checked fault code 38 before exit, stale handles and relocated arrays | Real-host thread stops, permissions, failure delivery and installation |
+| Linux AArch64 | Bootstrap and Dew | Linux QEMU user mode, split DWARF and build ID verification, stock LLDB and lldb-dap source stops, initialized locals, parent frames, stepping, exact integer, floating-point and SIMD values, checked fault code 38 before exit, stale handles and relocated arrays | Real-host thread stops, permissions, failure delivery and installation |
 | Linux AArch64 scoped tasks | Dew | Nested inline parent and child contexts, task entry and bounded history with zero workers. LLDB stops on a real guest worker, selects its Dew frame and reads the worker's checked array. The fixture exits successfully with 0, 1 and 2 workers under QEMU | Native thread stop and task frame inspection on an AArch64 runner |
-| Linux RV64 | Bootstrap | Linux QEMU user mode with LP64D and 128-bit RVV, DWARF verification, stock LLDB and lldb-dap source/value tests, checked fault code 38 before exit and relocated arrays | Real-host process control and installation. Scoped tasks remain unsupported |
+| Linux RV64 | Bootstrap | Linux QEMU user mode with LP64D and 128-bit RVV, split DWARF and build ID verification, stock LLDB and lldb-dap source/value tests, checked fault code 38 before exit and relocated arrays | Real-host process control and installation. Scoped tasks remain unsupported |
 | macOS x86-64 and AArch64 | Bootstrap and Dew | Portable Mach-O application and runtime objects, verified DWARF, dSYM UUID pairing, unwind records, runtime inspection descriptor, and mapped breakpoint resolution for source, callback, attach, and worker fixtures in Linux-hosted LLDB | Native SDK link, execution, signing, launch and attach, checked-value runtime inspection, callback and installation tests |
 | Windows x86-64 and AArch64 applications | Bootstrap and Dew | Portable PE/PDB archives, GUID and age pairing, native unwind tables, mapped source and lexical ranges, checked type and runtime descriptors, and task and worker breakpoint resolution in Linux-hosted LLDB | Native execution, breakpoint and process control, runtime values and worker stops, callback and installation tests. The AArch64 compiler driver remains outside the release matrix |
 
@@ -20,7 +20,14 @@ python3 scripts/check_windows_debug.py
 python3 scripts/check_debug_bundle.py
 ```
 
-On an AArch64 or RV64 Linux runner, add `--native` to use local process control.
+The Linux RISC suite can replay linked fixtures without the compiler that emitted them. It checks matching build IDs and reads source and locals through split ELF symbols. Replay uses QEMU by default. Add `--native` on a matching Linux runner to use local process control and run the Dew DAP source check.
+
+```sh
+python3 scripts/check_risc_debug.py --output build/risc-debug-tests
+python3 scripts/check_risc_debug.py --native --verify-artifacts build/risc-debug-tests
+```
+
+The RV64 fixtures use the Bootstrap compiler. AArch64 includes the Dew task and worker cases.
 
 Stage the macOS debug fixture objects on the compiler host and replay them with the target runner's SDK. The runner links against libSystem, ad hoc signs the temporary targets with the debug entitlement, and verifies the signatures. The harness checks source breakpoints after deleting the linker input copies and rejects an unrelated dSYM. The execution cases cover source stepping, checked values and pre-exit failure, the owner callback bridge, attach and detach, and worker frame inspection. A replay on Linux cross-links with dynamic lookup to verify symbols and source breakpoint resolution.
 

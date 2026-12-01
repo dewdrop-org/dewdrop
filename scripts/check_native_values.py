@@ -55,9 +55,9 @@ def range_model():
     expect(child.children[0].bindings[0].ranges, ())
 
 
-def cli_values(lldb, program, connect=None):
+def cli_values(lldb, program, connect=None, *, settings=()):
     actions = (
-        *SETTINGS,
+        *SETTINGS, *settings,
         "breakpoint set --file values.dew --line 22",
         "breakpoint set --file values.dew --line 31",
         "breakpoint set --file values.dew --line 33",
@@ -99,12 +99,12 @@ def dap_variables(client, frame):
             for item in read_variables(client, scope["variablesReference"])}
 
 
-def dap_values(adapter, program, connect=None):
+def dap_values(adapter, program, connect=None, *, settings=()):
     with subprocess.Popen((adapter,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=ROOT) as process:
         client = DapClient(process)
         try:
             client.request("initialize", adapterID="lldb-dap", linesStartAt1=True, columnsStartAt1=True)
-            launch = dap_start(client, program, connect)
+            launch = dap_start(client, program, connect, settings)
             client.event("initialized")
             reply = client.request("setBreakpoints", source={"path": str(VALUES)},
                                    breakpoints=[{"line": row} for row in (22, 31, 33)])

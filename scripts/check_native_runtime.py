@@ -105,7 +105,7 @@ def roots_and_code(compiler, lldb, work):
     lldb_check(lldb, program, actions, ("root-and-lease",))
 
 
-def build_callback_bridge(compiler, clang, work, platform):
+def build_callback_bridge(compiler, clang, work, platform, *options):
     _, arch = platform.split("-", 1)
     flags = ("-march=rv64imafd", "-mabi=lp64d") if arch == "riscv64" else ()
     provider = work / f"{platform}-callback-host.o"
@@ -113,7 +113,7 @@ def build_callback_bridge(compiler, clang, work, platform):
         "-fomit-frame-pointer", "-fno-optimize-sibling-calls", "-funwind-tables",
         "-c", SOURCES / "bridge_callback_host.c", "-o", provider)
     program = work / f"{platform}-callback-bridge"
-    build(compiler, "bootstrap", program, "--debug-runtime", "inspect", "--link-object", provider,
+    build(compiler, "bootstrap", program, "--debug-runtime", "inspect", "--link-object", provider, *options,
           sources=(SOURCES / "bridge_callback.dew",), platform=platform)
     return program
 
