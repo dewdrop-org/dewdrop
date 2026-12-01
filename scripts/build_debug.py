@@ -86,8 +86,8 @@ def build(args):
     host, arch = args.platform.split("-", 1)
     if arch == "riscv64" and args.compiler_kind != "bootstrap":
         raise ValueError("RV64 source debugging requires the Goose bootstrap compiler")
-    if host != "linux" and not args.bundle:
-        raise ValueError("use --bundle to publish the desktop executable and matching symbols together")
+    if host != "linux" and not (args.bundle or args.directory):
+        raise ValueError("use --bundle or --directory to publish the desktop executable and matching symbols together")
     if args.bundle and args.output.suffix != ".zip":
         raise ValueError("a debug bundle output must end in .zip")
     machine, _ = FORMATS[args.platform]
@@ -97,6 +97,8 @@ def build(args):
     lockfile = args.lockfile.resolve(strict=True) if args.lockfile else None
     output = args.output.resolve()
     protect_output(output, (compiler, *sources, *extras, lockfile))
+    if args.directory and output.exists():
+        raise ValueError("a debug output directory must be new")
     output.parent.mkdir(parents=True, exist_ok=True)
     flags = [
         f"-Dtarget={arch}", f"-Dos={host}", "--opt=debug",
@@ -119,10 +121,13 @@ def build(args):
             raise ValueError("compiler emitted an object without a native debug model")
         providers = named_providers(parts, SimpleNamespace(lockfile=lockfile, platform=args.platform))
         protect_output(output, providers)
+        payload = work / output.name if args.directory else work
+        if args.directory:
+            payload.mkdir()
         name = output.stem if args.bundle else output.name
         if host == "windows" and not name.lower().endswith(".exe"):
             name += ".exe"
-        program = work / name
+        program = payload / name
         runtime = "--runtime-bootstrap" if args.compiler_kind == "bootstrap" else "--runtime-dew"
         command = [sys.executable, ROOT / "scripts" / "link_native.py", args.platform, artifact, program, runtime, compiler]
         for item in extras:
@@ -138,12 +143,15 @@ def build(args):
             raise ValueError("linked executable is missing its Dew runtime inspection descriptor")
         if host == "linux":
             note = verify_linux(program, machine)
-            if not args.bundle:
+            if not (args.bundle or args.directory):
                 os.replace(program, output)
                 return
             symbols = split_elf(program, machine, args.objcopy, note)
         else:
             symbols = verify_desktop(args, program, host, machine)
+        if args.directory:
+            os.rename(payload, output)
+            return
         archive = work / "package.zip"
         package(archive, program, symbols)
         os.replace(archive, output)
@@ -162,7 +170,10 @@ def main():
     parser.add_argument("--debug-prefix-map", action="append", default=[], metavar="OLD=NEW")
     parser.add_argument("--link-object", action="append", type=Path, default=[])
     parser.add_argument("--lockfile", type=Path)
-    parser.add_argument("--bundle", action="store_true", help="publish an executable and its matching symbols in one ZIP")
+    delivery = parser.add_mutually_exclusive_group()
+    delivery.add_argument("--bundle", action="store_true", help="publish an executable and its matching symbols in one ZIP")
+    delivery.add_argument("--directory", action="store_true",
+                          help="publish an executable and its symbols to a new directory")
     parser.add_argument("--macos-sdk", type=Path)
     parser.add_argument("--objcopy", default="llvm-objcopy")
     parser.add_argument("--readobj", default="llvm-readobj")

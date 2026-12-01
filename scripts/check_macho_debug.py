@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from build_self_host import write_debug_source_package
-from check_debug_bundle import bundle
+from check_debug_bundle import bundle, configure_source_breakpoints
 from check_debug_probe import expect, run
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_failure
@@ -69,6 +69,7 @@ def check(args, work, compiler, kind, arch, native):
     for position in ("main.dew:7:13", "bump.dew:2:5"):
         if f" at {position}" not in lldb:
             raise AssertionError(lldb)
+    configure_source_breakpoints(program)
     if native:
         cli_check(args.lldb, program)
         dap_check(args.adapter, program)

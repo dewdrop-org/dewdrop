@@ -7,7 +7,7 @@ import re
 import shutil
 import tempfile
 
-from check_debug_bundle import bundle
+from check_debug_bundle import build_package, bundle, configure_source_breakpoints
 from check_debug_probe import run
 from check_native_debug import MAIN, BUMP, SOURCES
 from check_native_runtime import check_arrays, check_failure, check_tasks
@@ -44,7 +44,10 @@ def check(args, compiler, kind, work, target, execute):
     scopes = lldb(args, program, f"image lookup -v -a {address[1]}")
     if scopes.count('name = "total"') != 2 or 'name = "input"' not in scopes or "DW_OP_breg" not in scopes:
         raise AssertionError(scopes)
-    values = bundle(compiler, kind, target, work, "checked-values", (SOURCES / "runtime_values.dew",))
+    configure_source_breakpoints(program)
+    directory = work / "checked-values"
+    build_package(compiler, kind, target, directory, (SOURCES / "runtime_values.dew",), "--directory")
+    values = directory / "checked-values.exe"
     if not debug_image(values.read_bytes())[2]:
         raise AssertionError("the checked type table is absent from the linked PE")
     mismatched = work / "wrong-symbols"

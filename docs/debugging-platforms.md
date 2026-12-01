@@ -25,6 +25,8 @@ To build a Linux AArch64 or RV64 module for the command line, pass `--platform l
 
 Pass `--bundle --output program.zip` to publish the executable and its matching symbols together. Linux bundles carry split DWARF and a GNU debug link, macOS bundles carry a dSYM, and Windows bundles carry a PDB. Keep the extracted files together when opening the executable in LLDB or setting the VS Code `program` path. Cross-linking a macOS bundle requires `--macos-sdk`. On a macOS host the linker uses the local SDK and generates the dSYM before removing its temporary objects.
 
+`--directory --output program` publishes the same files into a new directory. For automatic macOS and Windows builds, the VS Code extension uses a per-session directory so the matching symbols stay with the executable through launch.
+
 Windows local locations use CodeView register-relative ranges. The PE image carries the unwind records and the PDB signature. [LLVM CodeView symbol records](https://llvm.org/docs/PDB/CodeViewSymbols.html) · [Microsoft CodeView record definitions](https://github.com/microsoft/microsoft-pdb/blob/master/include/cvinfo.h)
 
 The Windows harness rejects an unrelated PDB and compares two bundles built under different temporary directories. The Linux bundle harness extracts a split-symbol build and checks source stepping through stock LLDB and lldb-dap, plus checked array reads.

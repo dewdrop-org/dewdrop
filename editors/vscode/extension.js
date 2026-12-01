@@ -1,5 +1,6 @@
 const childProcess = require('node:child_process');
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const vscode = require('vscode');
@@ -27,18 +28,32 @@ function options(root) {
   return { cwd: root, env: { ...process.env, PYTHONPATH: searchPath } };
 }
 
-function buildTask(extension, folder, configuration, name) {
-  const root = checkout(extension, configuration);
-  const linuxArch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
-  if (process.platform !== 'linux' || !linuxArch) {
-    throw new Error('The Dew debug build task requires a supported Linux host.');
+function nativePlatform() {
+  const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
+  const host = { linux: 'linux', darwin: 'macos', win32: 'windows' }[process.platform];
+  if (!arch || !host) {
+    throw new Error('The Dew debug build task requires a supported native host.');
   }
+  return { host, arch };
+}
+
+function buildTask(extension, folder, configuration, name, stagedDirectory) {
+  const root = checkout(extension, configuration);
+  const { host, arch } = nativePlatform();
   const compilerKind = configuration.compilerKind || 'dew';
-  const compilerName = compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew';
+  const compilerName = (compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew') +
+    (host === 'windows' ? '.exe' : '');
   const compiler = configuration.compiler ? workspacePath(folder, configuration.compiler) : path.join(root, 'build', compilerName);
+  const program = workspacePath(folder, configuration.program);
+  const output = stagedDirectory || (host === 'linux' ? program : `${program}.zip`);
   const args = [path.join(root, 'scripts', 'build_debug.py'), '--compiler', compiler,
-    '--compiler-kind', compilerKind, '--platform', `linux-${linuxArch}`, '--output', workspacePath(folder, configuration.program),
+    '--compiler-kind', compilerKind, '--platform', `${host}-${arch}`, '--output', output,
     '--debug-runtime', configuration.runtimeInspection === false ? 'off' : 'inspect'];
+  if (stagedDirectory) {
+    args.push('--directory');
+  } else if (host !== 'linux') {
+    args.push('--bundle');
+  }
   for (const source of configuration.sources) {
     args.push('--source', workspacePath(folder, source));
   }
@@ -140,6 +155,14 @@ class TasksView {
 
 function activate(extension) {
   const taskView = new TasksView();
+  const stagedPrograms = new Map();
+  async function removeStagedProgram(program) {
+    const staging = stagedPrograms.get(program);
+    if (staging) {
+      stagedPrograms.delete(program);
+      await fs.rm(staging, { recursive: true, force: true });
+    }
+  }
   extension.subscriptions.push(taskView.changed, vscode.window.registerTreeDataProvider('dewdrop.tasks', taskView));
   extension.subscriptions.push(vscode.tasks.registerTaskProvider('dewdrop', {
     provideTasks: () => [],
@@ -176,7 +199,20 @@ function activate(extension) {
           if (!Array.isArray(config.sources) || config.sources.length === 0) {
             throw new Error('List the Dew input files in the sources setting.');
           }
-          await executeBuild(buildTask(extension, folder, config, `Build ${path.basename(config.program)}`));
+          const { host } = nativePlatform();
+          const name = path.basename(config.program);
+          const title = `Build ${name}`;
+          if (host === 'linux') {
+            await executeBuild(buildTask(extension, folder, config, title));
+          } else {
+            config.cwd ||= folder?.uri.fsPath || process.cwd();
+            const staging = await fs.mkdtemp(path.join(os.tmpdir(), 'dewdrop-editor-'));
+            const directory = path.join(staging, name);
+            const filename = host === 'windows' && !name.toLowerCase().endsWith('.exe') ? `${name}.exe` : name;
+            config.program = path.join(directory, filename);
+            stagedPrograms.set(config.program, staging);
+            await executeBuild(buildTask(extension, folder, config, title, directory));
+          }
         }
         if (!config.preLaunchTask) {
           await fs.access(config.program).catch(() => {
@@ -185,6 +221,7 @@ function activate(extension) {
         }
         return config;
       } catch (error) {
+        await removeStagedProgram(config.program).catch(() => {});
         vscode.window.showErrorMessage(error.message);
         return undefined;
       }
@@ -202,10 +239,14 @@ function activate(extension) {
         await fs.access(path.join(root, 'debugger', 'adapter.py'));
         await execFile(python, [...args, '--check-engine'], { ...runtime, timeout: 10000 });
       } catch (error) {
+        await removeStagedProgram(config.program).catch(() => {});
         throw new Error(`Dew debugger needs its service and matching LLDB Python bindings. ${error.stderr?.trim() || error.message}`);
       }
       return new vscode.DebugAdapterExecutable(python, args, runtime);
     },
+  }));
+  extension.subscriptions.push(vscode.debug.onDidTerminateDebugSession((session) => {
+    void removeStagedProgram(session.configuration.program).catch(() => {});
   }));
   extension.subscriptions.push(vscode.debug.registerDebugAdapterTrackerFactory('dewdrop', {
     createDebugAdapterTracker(session) {
