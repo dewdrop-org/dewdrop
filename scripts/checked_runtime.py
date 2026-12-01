@@ -1,0 +1,185 @@
+"""Build the freestanding serial checked runtime and its raw storage adapter."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CHECKED = ROOT / "runtime" / "checked"
+FOUNDATION = ROOT / "runtime" / "foundation"
+DRIVER = ROOT / "runtime" / "driver"
+SHARED = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes",
+          "codecs", "url", "json", "time", "net", "http")
+DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "artifact", "tape")
+CONTEXT_BYTES = 339456
+COMMAND_STRINGS = (
+    "trap", "callback-trap", "--stats", "root live ", " B, committed ",
+    " B, reserved ", " B, scratch extents ", " B\n",
+)
+
+
+def add_runtime_selection(parser):
+    runtime = parser.add_mutually_exclusive_group()
+    runtime.add_argument("--runtime-bootstrap", type=Path, metavar="COMPILER",
+                         help="use the Dew serial runtime compiled by the Goose bootstrap")
+    runtime.add_argument("--runtime-dew", type=Path, metavar="COMPILER",
+                         help="use the Dew serial runtime compiled by the self-hosted compiler")
+    parser.add_argument("-Dvectors_enabled", dest="vectors_enabled", default="true",
+                        choices=("true", "false"), help="select SIMD in the Dew runtime byte scanner (default: true)")
+
+
+def runtime_compiler(args):
+    return (args.runtime_dew or args.runtime_bootstrap or ROOT / "build" / "dewdrop").resolve()
+
+
+def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
+    files = [FOUNDATION / "unit.dew"]
+    if host != "wasm":
+        files.append(FOUNDATION / "native_memory.dew")
+    files.extend(CHECKED / f"{name}.dew" for name in SHARED)
+    if host == "wasm":
+        files.append(CHECKED / "wasm.dew")
+    else:
+        files.extend((CHECKED / "native.dew", CHECKED / f"{host}.dew"))
+        if host != "linux":
+            files.extend((FOUNDATION / f"{host}_platform.dew", CHECKED / "desktop_memory.dew"))
+        if host == "windows":
+            files.append(FOUNDATION / "windows_arguments.dew")
+    io = "linux" if host == "linux" else "wasi" if wasi else "unsupported"
+    files.append(CHECKED / f"stdlib_io_{io}.dew")
+    if io != "unsupported":
+        files.append(CHECKED / "files.dew")
+    network = "linux" if host == "linux" else "wasi" if host == "wasm" else "unsupported"
+    files.append(CHECKED / f"net_{network}.dew")
+    if args.compiler_host:
+        files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
+    if tasks:
+        files.extend((CHECKED / "tasks.dew", CHECKED / f"tasks_{host}.dew"))
+    suffix = ".wasm" if host == "wasm" else ".o"
+    options = [f"-Dtarget={target}", f"-Dvectors_enabled={args.vectors_enabled}"]
+    if host != "wasm":
+        options.append(f"-Dos={host}")
+    if tasks:
+        options.append("-Dtasks_enabled=true")
+    compiler = runtime_compiler(args)
+    source_text = [path.read_bytes() for path in files]
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(os.fsencode(compiler))
+    with compiler.open("rb") as stream:
+        digest.update(hashlib.file_digest(stream, "sha256").digest())
+    digest.update(b"dew" if args.runtime_dew else b"bootstrap")
+    digest.update("\0".join(options).encode())
+    for path, contents in zip(files, source_text, strict=True):
+        digest.update(b"\0" + os.fsencode(path.relative_to(ROOT)) + b"\0" + contents)
+    cache = ROOT / "build" / "cache" / "dew-runtime"
+    cache.mkdir(parents=True, exist_ok=True)
+    artifact = cache / f"{host}-{target}-{digest.hexdigest()}{suffix}"
+    magic = b"\0asm" if host == "wasm" else b"\x7fELF"
+    if artifact.is_file():
+        with artifact.open("rb") as stream:
+            if stream.read(4) == magic:
+                return artifact
+    with tempfile.NamedTemporaryFile(prefix=f"{host}-{target}-", suffix=suffix, dir=cache, delete=False) as pending:
+        output = Path(pending.name)
+    try:
+        if args.runtime_dew is None:
+            source = work / "checked.dew"
+            source.write_bytes(b"\n".join(source_text))
+            subprocess.run((compiler, *options, source, output), cwd=ROOT, check=True)
+        else:
+            with output.open("wb") as stream:
+                subprocess.run((compiler, *options, *files), cwd=ROOT, stdout=stream, check=True)
+        with output.open("rb") as stream:
+            if stream.read(4) != magic:
+                raise ValueError(f"{compiler} did not produce a checked runtime object")
+        os.replace(output, artifact)
+    finally:
+        output.unlink(missing_ok=True)
+    return artifact
+
+
+def strings(records, width):
+    data = bytearray()
+    for text in records:
+        encoded = text.encode("ascii")
+        if len(encoded) >= width:
+            raise ValueError(f"checked runtime record exceeds {width} bytes: {text!r}")
+        data.extend(encoded.ljust(width, b"\0"))
+    return bytes(data)
+
+
+def diagnostic_records():
+    reasons = (CHECKED / "messages.txt").read_text(encoding="ascii").splitlines()
+    return strings((f"trap: {reason}\n" for reason in reasons), 64)
+
+
+def compiler_records():
+    return strings(json.loads((DRIVER / "text.json").read_text(encoding="ascii")), 128)
+
+
+def native_storage(work, host, *, compiler_host=False, tasks=False):
+    prefix = "_" if host == "macos" else ""
+
+    def data(symbol, contents):
+        symbol = prefix + symbol
+        yield f".globl {symbol}"
+        yield f"{symbol}:"
+        for start in range(0, len(contents), 32):
+            yield ".byte " + ",".join(map(str, contents[start:start + 32]))
+
+    def zero(symbol, bytes):
+        symbol = prefix + symbol
+        return [".balign 64", f".globl {symbol}", f"{symbol}:", f".zero {bytes}"]
+
+    source = work / "checked-storage.S"
+    lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + 32),
+             *zero("dd_checked_stats_buffer", 160)]
+    if compiler_host:
+        lines.extend(zero("dh_options", 512))
+    if tasks:
+        lines.extend(zero("dd_task_state", 2304))
+    sections = {"macos": ".section __TEXT,__const", "windows": '.section .rdata,"dr"',
+                "linux": ".section .rodata"}
+    lines.extend((sections[host], ".balign 8", *data("dd_checked_messages", diagnostic_records()),
+                  *data("dd_checked_command_data", strings(COMMAND_STRINGS, 32))))
+    if compiler_host:
+        lines.extend(data("dh_text", compiler_records()))
+    if host == "linux":
+        lines.append('.section .note.GNU-stack,"",%progbits')
+    source.write_text("\n".join(lines) + "\n", encoding="ascii")
+    return source
+
+
+def wasm_storage(work, compiler_host=False):
+    source = work / "checked-host.wat"
+    entries = (
+        ("root_commit", 2, True), ("root_clear", 3, False), ("root_copy", 4, False),
+        ("entry_is_run", 0, True), ("entry_invoke", 1, True), ("entry_event", 1, True),
+    )
+    # This alias keeps generated application-only imports out of raw units.
+    imports = ['  (import "rt" "memory" (memory $runtime 1))']
+    exports = []
+    for name, count, result in entries:
+        params = f" (param {' '.join(['i32'] * count)})" if count else ""
+        returns = " (result i32)" if result else ""
+        imports.append(f'  (import "host" "{name}" (func ${name}{params}{returns}))')
+        exports.append(f'  (export "{name}" (func ${name}))')
+    messages = diagnostic_records()
+    if len(messages) > 65536 - 1024:
+        raise ValueError("checked diagnostics do not fit in the runtime static page")
+    def init(position, data):
+        encoded = "".join(f"\\{byte:02x}" for byte in data)
+        return f'  (data (memory $runtime) (i32.const {position}) "{encoded}")'
+
+    data = [init(1024, messages)]
+    if compiler_host:
+        records = compiler_records()
+        if len(records) > 8192:
+            raise ValueError("compiler diagnostics do not fit in the runtime static page")
+        data.append(init(16384, records))
+    source.write_text("\n".join(["(module", *imports, *exports, *data, ")"]), encoding="ascii")
+    return source

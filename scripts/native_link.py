@@ -2,6 +2,9 @@
 
 from pathlib import Path
 import re
+import subprocess
+
+from checked_runtime import ROOT, compile_checked, native_storage
 
 
 C_FLAGS = ("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-stack-protector")
@@ -10,18 +13,29 @@ CALLBACK_HOST = ("scripts/native_callback_host.c", "scripts/native_probe.S")
 REGISTER_HOST = "scripts/native_register_host.c"
 
 
-def runtime_commands(zig, cc, target, work, *, omit_frame_pointer=False, section_gc=False, tasks=True):
-    cpu = ("-mcpu=baseline_rv64",) if target == "riscv64" else ()
-    frame_flags = ("-fomit-frame-pointer",) if omit_frame_pointer else ()
-    section_flags = ("-ffunction-sections", "-fdata-sections") if section_gc else ()
-    runtime = work / f"{target}-runtime.o"
-    checked = "runtime/checked.zig" if tasks else "runtime/checked_serial.zig"
-    yield runtime, (zig, "build-obj", checked, "-O", "ReleaseFast",
-                    "-target", target + "-linux-gnu", *cpu, "-fno-stack-check",
-                    "-fno-stack-protector", *frame_flags, *section_flags, f"-femit-bin={runtime}")
-    for source in (f"runtime/linux/{target}.S", "runtime/linux/entries.S", "runtime/bridge.S"):
+def assemble_linux(clang, target, work, sources):
+    compiler = (clang, f"--target={target}-linux-gnu")
+    if target == "riscv64":
+        compiler += ("-march=rv64imafd", "-mabi=lp64d")
+    objects = []
+    for source in sources:
         obj = work / f"{target}-{Path(source).stem}.o"
-        yield obj, (*cc, "-c", source, "-o", obj)
+        subprocess.run((*compiler, *C_FLAGS, "-c", source, "-o", obj), cwd=ROOT, check=True)
+        objects.append(obj)
+    return objects
+
+
+def linux_objects(args, work, target, *, tasks=False):
+    runtime = compile_checked(args, work, target, "linux", tasks=tasks)
+    sources = [f"runtime/linux/{target}.S", "runtime/linux/entries.S", "runtime/bridge.S",
+               "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
+               "runtime/checked/stdlib_io_linux.S", "runtime/checked/net_linux.S",
+               native_storage(work, "linux", compiler_host=args.compiler_host, tasks=tasks)]
+    if args.compiler_host:
+        sources.append("runtime/linux/compiler_io.S")
+    if tasks:
+        sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
+    return [runtime, *assemble_linux(args.clang, target, work, sources)]
 
 
 def check_freestanding(elf_headers, symbols):

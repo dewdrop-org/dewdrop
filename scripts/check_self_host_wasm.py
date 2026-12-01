@@ -260,7 +260,7 @@ pub fn probe(flag: Bool) -> U32 {
         raise RuntimeError(f"unused pattern bindings retained memory operations: {effects}")
 
 
-def check(compiler, fixtures, output, zig):
+def check(compiler, fixtures, output):
     output.mkdir(parents=True, exist_ok=True)
     source = fixtures / f"{SELF_SOURCE}.dew"
     raw = fixtures / f"{SELF_SOURCE}.wasm"
@@ -270,7 +270,7 @@ def check(compiler, fixtures, output, zig):
     start = perf_counter()
     native_output(compiler, source, raw)
     native_ms = (perf_counter() - start) * 1000
-    subprocess.run((sys.executable, ROOT / "scripts" / "link_wasm.py", "--zig", zig, "--compiler-host",
+    subprocess.run((sys.executable, ROOT / "scripts" / "link_wasm.py", "--compiler-host", "--runtime-dew", compiler,
                     raw, linked), check=True)
     config = wasmtime.Config()
     config.wasm_multi_memory = True
@@ -344,9 +344,8 @@ def main():
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--fixtures", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--zig", default="zig")
     args = parser.parse_args()
-    check(args.compiler.resolve(), args.fixtures.resolve(), args.output.resolve(), args.zig)
+    check(args.compiler.resolve(), args.fixtures.resolve(), args.output.resolve())
 
 
 if __name__ == "__main__":

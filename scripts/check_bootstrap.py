@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
-from wasm_host import Host
+from wasm_host import Host, U32_MAX, trap
 from build_self_host import combined_source
 from self_host_matrix import native_host_arch, native_host_os
 
@@ -71,6 +71,33 @@ class Stage(Host):
         self.output_bytes = bytearray()
         self.token = None
         super().__init__(path)
+
+    def rt_ds_compiler_save_tape(self, caller, cache, tape, result, count):
+        output = self.slot(self.rt_open_array(caller, cache)).words
+        source = self.slot(self.rt_open_array(caller, tape)).words
+        start = len(output)
+        if output is source or not count or count % 7 or count > len(source) or start + 2 + count > U32_MAX:
+            trap("invalid compiler copy range")
+        # The bootstrap oracle keeps the private cache uncompressed.
+        output.extend((result, count))
+        output.extend(source[:count])
+        for row in range(start + 9, len(output), 7):
+            if output[row] in (2, 37, 39, 45):
+                for field in range(1, 7):
+                    output[row + field] = 0
+        return start
+
+    def rt_ds_compiler_load_tape(self, caller, cache, start, tape):
+        source = self.slot(self.rt_open_array(caller, cache)).words
+        output = self.slot(self.rt_open_array(caller, tape)).words
+        if output is source or start + 2 > len(source):
+            trap("invalid compiler copy range")
+        result, count = source[start:start + 2]
+        end = start + 2 + count
+        if not count or count % 7 or end > len(source) or len(output) + count > U32_MAX:
+            trap("invalid compiler copy range")
+        output.extend(source[start + 2:end])
+        return (end << 32) | result
 
     def host_source_byte(self, _caller, offset):
         return self.source[offset]

@@ -90,7 +90,7 @@ def check(args, directory):
         final = directory / f"{fixture}.command.wasm"
         target = "wasm32-unknown" if facet else "wasm32-wasi"
         subprocess.run((args.compiler, f"-Dtarget={target}", source, raw), check=True, stdout=subprocess.DEVNULL)
-        command = [sys.executable, ROOT / "scripts" / "link_wasm.py", "--zig", args.zig, raw, final]
+        command = [sys.executable, ROOT / "scripts" / "link_wasm.py", raw, final]
         if facet:
             command.append("--facet")
         if fixture_host:
@@ -114,7 +114,6 @@ def check(args, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default=ROOT / "build" / "dewdrop")
-    parser.add_argument("--zig", default="zig")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-check-") as temporary:
         check(args, Path(temporary))

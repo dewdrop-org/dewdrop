@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from benchmark_retained_tapes import MEASUREMENT, build_monitor, cpu_model
-from check_scoped_tasks import ROOT, TIMEOUT, compile_source, native_link
+from check_scoped_tasks import ROOT, TIMEOUT, add_task_link_options, compile_source, native_link
 
 
 KERNEL = """fn kernel(seed: U32) -> U32 {{
@@ -89,7 +89,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--cc", default="cc")
-    parser.add_argument("--zig", default="zig")
+    add_task_link_options(parser)
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")

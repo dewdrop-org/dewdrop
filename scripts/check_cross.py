@@ -1,6 +1,7 @@
 """Run the native AArch64 and RV64 regression fixtures under Linux QEMU user mode."""
 
 import argparse
+import os
 from pathlib import Path
 import platform
 import re
@@ -9,11 +10,13 @@ import shutil
 import subprocess
 import tempfile
 
-from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, runtime_commands
+from checked_runtime import add_runtime_selection
+from native_link import CALLBACK_HOST, REGISTER_HOST, assemble_linux, check_freestanding, linux_objects
 from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
 
 ROOT = Path(__file__).resolve().parents[1]
+RVV_CPU = "rv64,v=true,vext_spec=v1.0,elen=64"
 FIXTURES = (
     "hard_slice.dw", "reference.dew", "scalars.dew", "ir-proofs.dew", "ir-pruning.dew",
     "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
@@ -33,31 +36,38 @@ def run(*args, status=0):
 
 
 def body(args, obj, function):
-    out, _ = run(args.objdump, "-d", f"--disassemble-symbols=dw_{function}", obj)
-    if f"<dw_{function}>:".encode() not in out or b"<unknown>" in out:
+    name = f"dw_{function}"
+    symbols, _ = run(args.readelf, "-Ws", obj)
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[3] == b"FUNC" and fields[-1] == name.encode():
+            start = int(fields[1], 16)
+            size = int(fields[2])
+            if size:
+                break
+    else:
+        raise AssertionError(f"{obj}: missing function extent for {name}")
+    # Older LLVM decodes trailing constant data even with --disassemble-symbols.
+    out, _ = run(args.objdump, "-d", f"--disassemble-symbols={name}",
+                 f"--stop-address={start + size:#x}", obj)
+    if f"<{name}>:".encode() not in out or b"<unknown>" in out:
         raise AssertionError(out.decode())
     return out
 
 
-def target_runtime(args, work, target):
-    cc = [args.zig, "cc", "-target", f"{target}-linux-musl"]
-    if target == "riscv64":
-        cc += ["-mcpu=baseline_rv64"]
-    shared = []
-    for output, command in runtime_commands(args.zig, cc, target, work):
-        run(*command)
-        shared.append(output)
-    return cc, shared
+def link_program(args, work, target, shared, obj, exe, extra=()):
+    probes = assemble_linux(args.clang, target, work, extra)
+    run(args.lld, "-flavor", "gnu", "-static", "--build-id=none", *shared, *probes, obj, "-o", exe)
 
 
 def x86_simd_oracle(args, work):
     target = "x86_64"
-    cc, shared = target_runtime(args, work, target)
+    shared = linux_objects(args, work, target)
     source = ROOT / "fixtures/simd-encoder-gaps.dew"
     obj = work / "x86_64-simd-encoder-gaps.o"
     exe = work / "x86_64-simd-encoder-gaps"
     run(args.compiler, f"-Dtarget={target}", source, obj)
-    run(*cc, *C_FLAGS, *LINK_FLAGS, *shared, obj, "-o", exe)
+    link_program(args, work, target, shared, obj, exe)
     native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
     command = (exe,) if native else (args.qemu_x86_64, exe)
     out, err = run(*command)
@@ -70,7 +80,7 @@ def check_target(args, work, target, qemu, simd_expected):
     arm = target == "aarch64"
     machine = b"AArch64" if arm else b"RISC-V"
     relocation = b"R_AARCH64_CALL26" if arm else b"R_RISCV_CALL_PLT"
-    cc, shared = target_runtime(args, work, target)
+    shared = linux_objects(args, work, target)
 
     for fixture in FIXTURES:
         obj = work / f"{target}-{fixture}.o"
@@ -137,7 +147,7 @@ def check_target(args, work, target, qemu, simd_expected):
 
         if fixture == "hard_slice.dw":
             extra.extend(CALLBACK_HOST)
-        run(*cc, *C_FLAGS, *LINK_FLAGS, *shared, *extra, obj, "-o", exe)
+        link_program(args, work, target, shared, obj, exe, extra)
         headers, _ = run(args.readelf, "-ldW", exe)
         symbols, _ = run(args.readelf, "-sW", exe)
         check_freestanding(headers, symbols)
@@ -145,7 +155,7 @@ def check_target(args, work, target, qemu, simd_expected):
         if arm:
             command = (qemu, "-cpu", "max", exe) if half else (qemu, exe)
         else:
-            command = (qemu, "-cpu", "rv64,v=true,vlen=128,elen=64" + features, exe)
+            command = (qemu, "-cpu", f"{RVV_CPU},vlen=128{features}", exe)
         hard = fixture == "hard_slice.dw"
         simd = fixture == "simd-encoder-gaps.dew"
         expected = (bytes.fromhex((ROOT / "fixtures/hard_slice.hex").read_text()) if hard else
@@ -161,7 +171,7 @@ def check_target(args, work, target, qemu, simd_expected):
         if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
                                    "simd-fp16.dew", "simd-encoder-gaps.dew"):
             status = 0 if simd else 42
-            out, err = run(qemu, "-cpu", "rv64,v=true,vlen=256,elen=64" + features, exe, status=status)
+            out, err = run(qemu, "-cpu", f"{RVV_CPU},vlen=256{features}", exe, status=status)
             if out != expected or err:
                 raise AssertionError(f"{fixture} at RVV VLEN=256 produced {out!r} {err!r}")
         if not arm and fixture == "scalars.dew":
@@ -175,7 +185,9 @@ def check_target(args, work, target, qemu, simd_expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default=ROOT / "build/dewdrop")
-    parser.add_argument("--zig", default="zig")
+    add_runtime_selection(parser)
+    parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
+    parser.add_argument("--lld", default=os.environ.get("LLD", "lld"))
     parser.add_argument("--objdump", default="llvm-objdump")
     parser.add_argument("--readelf", default="readelf")
     parser.add_argument("--qemu-x86-64", default=shutil.which("qemu-x86_64") or
@@ -183,6 +195,9 @@ def main():
     parser.add_argument("--qemu-aarch64", default=shutil.which("qemu-aarch64") or "qemu-aarch64-static")
     parser.add_argument("--qemu-riscv64", default=shutil.which("qemu-riscv64") or "qemu-riscv64-static")
     args = parser.parse_args()
+    args.compiler_host = False
+    if args.runtime_bootstrap is None and args.runtime_dew is None:
+        args.runtime_bootstrap = Path(args.compiler)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="dewdrop-cross-") as directory:
         work = Path(directory)

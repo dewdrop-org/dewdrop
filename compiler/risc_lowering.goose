@@ -106,7 +106,9 @@ fn risc_return(input: i64) {
 fn risc_call_node(node: InstructionNode, result: i64) {
     let callee = abi_signature(functions[node.a]);
     for index in node.count { risc_to_abi(risc_abi_register(callee, index), operand(node, index)); }
-    risc_call(node.a);
+    if callee.raw_op == RawSymbolAddress { risc_symbol_address(node.a); }
+    else if callee.raw_op != 0 { emit_risc_raw(callee.raw_op); }
+    else { risc_call(node.a); }
     if result < 0 || !live_values[result] || risc_rematerialize(result) { return; }
     if vector_type(callee.result) { risc_write_vector(result, risc_vec_arg(0)); }
     else if float_type(callee.result) { risc_write_fp(result, risc_fp_arg(0)); }
@@ -148,8 +150,12 @@ fn risc_lower_memory(node: InstructionNode, reg: i64, base: i64) {
         let stride = layouts[roots[node.b].layout].size;
         while stride % part != 0 || node.a % part != 0 { part /= 2; }
     }
+    risc_memory_parts(reg, base, node.a, width, part, load);
+}
+
+fn risc_memory_parts(reg: i64, base: i64, displacement: i64, width: i64, part: i64, load: bool) {
     if part == width {
-        risc_mem(reg, base, node.a, width, load);
+        risc_mem(reg, base, displacement, width, load);
         return;
     }
     // Exact-layout records may be packed. Use naturally aligned chunks
@@ -157,22 +163,22 @@ fn risc_lower_memory(node: InstructionNode, reg: i64, base: i64) {
     let accum = risc_work(2);
     let scratch = risc_work(3);
     if load {
-        risc_mem(accum, base, node.a, part, true);
+        risc_mem(accum, base, displacement, part, true);
         if part == 4 { risc_keep_bits(accum, accum, 32, true); }
         for index in 1..(width / part) {
             let offset = index * part;
-            risc_mem(scratch, base, node.a + offset, part, true);
+            risc_mem(scratch, base, displacement + offset, part, true);
             risc_shift(scratch, scratch, offset * 8, true, true);
             risc_binary(accum, BitOr, accum, scratch, true);
         }
         if width == 4 { rv_sign32(reg, accum); }
         else { risc_move(reg, accum); }
     } else {
-        risc_mem(reg, base, node.a, part, false);
+        risc_mem(reg, base, displacement, part, false);
         for index in 1..(width / part) {
             let offset = index * part;
             risc_shift(scratch, reg, offset * 8, false, true);
-            risc_mem(scratch, base, node.a + offset, part, false);
+            risc_mem(scratch, base, displacement + offset, part, false);
         }
     }
 }

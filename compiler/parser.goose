@@ -335,6 +335,7 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1, for
     if owner < 0 { check_top_name(token); }
     else if reserved(token) && !builtin(spelling(token)) { fail(token, "reserved method name"); }
     let type_parameters = type_parameter_list();
+    if freestanding && type_parameters.count != 0 { fail(token, "freestanding routines cannot be generic"); }
     if owner >= 0 && type_parameters.count != 0 { fail(token, "method-local generics are outside this profile"); }
     if type_parameters.count != 0 && kind != Private && kind != Public {
         fail(token, "foreign signatures cannot have type parameters");
@@ -411,9 +412,14 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1, for
 }
 
 fn declarations() {
+    freestanding = accept("freestanding");
+    if freestanding { expect(";"); }
     while lexer.current.kind != End {
         if lexer.current.kind == Feature && !select_feature_declaration() { continue; }
         let public = accept("pub");
+        if freestanding && (at("record") || at("root") || at("struct") || at("enum") || at("impl")) {
+            fail(token_offset(), "freestanding declarations must use scalar storage");
+        }
         if accept("record") { read_layout(); }
         else if accept("struct") { read_aggregate(Structure); }
         else if accept("enum") { read_aggregate(Enumeration); }
@@ -438,7 +444,7 @@ fn declarations() {
         else if at("fn") { read_signature(if public { Public } else { Private }); }
         else { fail(token_offset(), "expected a declaration"); }
     }
-    if signed_literals {
+    if signed_literals && !freestanding {
         install_enum("Option", "enum Option<t> {\n  None\n  Some(t)\n}\n");
         install_enum("Result", "enum Result<t, e> {\n  Ok(t)\n  Err(e)\n}\n");
     }
@@ -480,6 +486,7 @@ fn declarations() {
             fail(item.name, "dynamic result requires a local signature and a destination parameter");
         }
         functions[index].result = result;
+        check_raw_signature(index);
     }
 }
 
@@ -912,6 +919,9 @@ fn resolved_call(id: i64, token: i64, receiver: i64 = -1) -> i64 {
 
 fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
     let id = specialize_call_value(source_id, input);
+    if freestanding && emit_argument_regions && raw_inline_candidate(id) {
+        return emit_raw_inline_body(id, input, token, 2 * RawInlineRows);
+    }
     if emit_argument_regions && id < inline_bodies.len && inline_bodies[id].cost > 0 {
         return emit_inline_body(id, input, token);
     }
@@ -933,7 +943,7 @@ fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
                           else { call(rt_copy, signature.parameter_types[index], [args[index]], token) };
         }
     }
-    let foreign = signature.kind == Host || signature.kind == HostCallback;
+    let foreign = !freestanding && (signature.kind == Host || signature.kind == HostCallback);
     if foreign {
         let permitted = constant(if signature.kind == HostCallback { 1 } else { 0 }, token);
         call(rt_enter, 0, [permitted], token);
@@ -1142,7 +1152,7 @@ fn finish_return(value: i64, token: i64) {
         if !forward_result_destination(value) { call(rt_replace, 0, [result_destination, value], token); }
         out = result_destination;
     }
-    call(rt_restore, 0, [scratch_mark], token);
+    if !freestanding { call(rt_restore, 0, [scratch_mark], token); }
     if functions[function_id].recursive_entry { call(rt_recur_leave, 0, [], token); }
     append_instruction(Return, 0, [out], 0, 0, token);
 }
@@ -1333,7 +1343,7 @@ fn bodies(mode: i64) {
             begin_block(enter);
         }
         if signature.recursive_entry { call(rt_recur_enter, 0, [], signature.name); }
-        scratch_mark = call(rt_mark, Int, [], signature.name);
+        if !freestanding { scratch_mark = call(rt_mark, Int, [], signature.name); }
         let tail = block_value(signature.result);
         if current >= 0 {
             if signature.result == Unit { finish_return(unit_value(lexer.previous.start), lexer.previous.start); }
@@ -1344,11 +1354,13 @@ fn bodies(mode: i64) {
         invariant(lexer.current.kind == End && lexer.previous.end == signature.body_end);
         resize_bindings(0);
         invariant(mode < PlanBodies || functions.len == known_signatures);
+        if freestanding { verify_freestanding(); }
         verify_function(id, mode <= AnalyzeBodies);
         let promoted = promote_scratch_joins();
         let trimmed = trim_region_copies();
         if promoted || trimmed { verify_function(id, false, false); }
         if mode == AnalyzeBodies {
+            if freestanding { collect_raw_inline_body(id); }
             collect_parameter_regions(id);
             collect_total_leaf(id);
             collect_scratch_dependencies(id);

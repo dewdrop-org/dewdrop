@@ -50,7 +50,7 @@ with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appro
 `windows-x86_64`.
 
 To measure the native Linux self-build with the same Wasm target as the parity
-check, run this after `just check-self-host-native-rebuild` with upstream Goose.
+check, run this after `just check-self-host-native-rebuild` with Goose and the Dew runtime.
 
 ```sh
 cc -O2 scripts/measure_process.c -o build/measure-process
@@ -59,9 +59,7 @@ build/measure-process build/self-rebuild/dewdrop-native -Dtarget=wasm32-wasi \
 ```
 
 The monitor reports elapsed nanoseconds and peak RSS in bytes for the compiler
-process. For the Linux x86-64 benchmark, each run must stay below 100,000,000 ns
-and 1,700,000 bytes. Release Linux x86-64 compiler hosts omit frame pointers in
-the Zig runtime and I/O driver.
+process. The [migration performance record](runtime-migration.md#performance) describes comparable build and execution measurements. The former Linux x86-64 budgets are recorded in the [optimization history](tape-optimization-todo.md).
 
 The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
 16,384 input-dependent public routines and records raw wall-time and peak-RSS

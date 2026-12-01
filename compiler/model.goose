@@ -10,6 +10,7 @@ struct Signature {
     value_variant: i64 = -1,
     owner: i64 = -1, receiver: bool = false, parameter_mask: i64 = 63,
     parameter_regions: u32[6] = [0; 6],
+    raw_op: i64 = 0,
     import_module: const u8[:] = "", import_field: const u8[:] = ""
 }
 struct Value { ty: i64, block_id: i64, definition: i64 }

@@ -65,6 +65,22 @@ fn alu<A>(output: A&, op: IntegerOp, dst: i64, src: i64, wide: bool = false) -> 
     true
 }
 
+fn alu_immediate<A>(output: A&, op: IntegerOp, dst: i64, value: i64, wide: bool) -> bool {
+    if !gpr(dst) || !fits_signed(value, 32) { return false; }
+    let group = match op {
+        Add => 0, Or => 1, And => 4, Subtract => 5, Xor => 6, Compare => 7, _ => -1
+    };
+    if group < 0 { return false; }
+    if fits_signed(value, 8) { arith_imm8(output, group, dst, value, wide); }
+    else {
+        rex(output, 0, dst, wide);
+        byte(output, 0x81);
+        byte(output, modrm(3, group, dst));
+        little(output, value, 4);
+    }
+    true
+}
+
 fn xmm_bits<A>(output: A&, xmm: i64, reg: i64, wide: bool, to_xmm: bool) {
     byte(output, 0x66);
     rex(output, xmm, reg, wide);
@@ -114,10 +130,10 @@ fn negate<A>(output: A&, wide: bool) {
     output.append([0xf7, 0xd8]);
 }
 
-fn shift_imm<A>(output: A&, dst: i64, amount: i64, right: bool, wide: bool) {
+fn shift_imm<A>(output: A&, dst: i64, amount: i64, right: bool, wide: bool, signed: bool = false) {
     rex(output, 0, dst, wide);
     byte(output, 0xc1);
-    byte(output, modrm(3, if right { 5 } else { 4 }, dst));
+    byte(output, modrm(3, if !right { 4 } else if signed { 7 } else { 5 }, dst));
     byte(output, amount);
 }
 

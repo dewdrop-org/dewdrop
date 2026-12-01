@@ -1,6 +1,6 @@
 import x86_encoder;
 
-struct Relocation { offset: i64, routine: i64 }
+struct Relocation { offset: i64, routine: i64, kind: i64 = 0, anchor: i64 = 0 }
 struct Fixup { displacement: i64, target: i64, register: i64 = 0 }
 struct MachineValue {
     last_use: i64 = -1, crosses_edge: bool = false, location: i64 = -1,
@@ -64,9 +64,12 @@ var native_labels: i64[>..<] = [];
 var native_symbols: NativeSymbol[>..] = [];
 var machine_branch_compare: i64[>..<] = [];
 var machine_fused_compare: bool[>..<] = [];
+struct X64MemoryAddress { base: i64 = -1, displacement: i64 = 0 }
+var x64_memory_addresses: X64MemoryAddress[>..<] = [];
+var x64_fused_address: bool[>..<] = [];
 
 let abi_arguments = [7, 6, 2, 1, 8, 9];  // edi, esi, edx, ecx, r8d, r9d
-let saved_registers = [3, 12];           // ebx, r12d
+let saved_registers = [3, 12, 13, 14];   // rbx, r12–r14
 let FirstStackSlot = 16;
 
 let MachineCopyTemp = -3;
@@ -187,8 +190,8 @@ fn x64_edge_moves(node: InstructionNode) {
         if !live_edge_argument(node, edge) { continue; }
         let input = canonical_value(edge_values[node.b + edge]);
         let phi = phi_values[blocks[node.a].phi_first + edge];
-        if immediate_value(phi) { continue; }
-        let source = if immediate_value(input) { -1 } else { machine_location(input) };
+        if x64_machine_immediate(phi) { continue; }
+        let source = if x64_machine_immediate(input) { -1 } else { machine_location(input) };
         let dest = machine_location(phi);
         invariant(dest >= 0);
         if source != dest {
@@ -198,9 +201,17 @@ fn x64_edge_moves(node: InstructionNode) {
     resolve_machine_copies();
 }
 
+fn x64_machine_immediate(value: i64) -> bool {
+    if immediate_value(value) { return true; }
+    if !freestanding || native_arch != NativeX64 || flow_facts[value].kind != FlowConstant ||
+        float_type(values[value].ty) || vector_type(values[value].ty) { return false; }
+    let index = values[value].definition;
+    return index >= 0 && emitted_node(index).op == Constant;
+}
+
 fn note_use(input: i64, block_id: i64, index: i64) {
     let value = canonical_value(input);
-    if immediate_value(value) { return; }
+    if x64_machine_immediate(value) { return; }
     if values[value].block_id != block_id { machine_values[value].crosses_edge = true; }
     if index > machine_values[value].last_use { machine_values[value].last_use = index; }
     if machine_values[value].uses < 2 { machine_values[value].uses++; }
@@ -233,6 +244,42 @@ fn plan_machine_branches(homes: const MachineValue[:]) {
     }
 }
 
+fn x64_raw_memory_width(op: i64) -> i64 {
+    return if op == 264 || op == 265 || op == 267 || op == 268 { 4 }
+        else if op == 266 || op == 269 { 8 } else { raw_memory_width(op) };
+}
+
+fn plan_x64_raw_addresses() {
+    x64_memory_addresses.resize(0);
+    x64_fused_address.resize(0);
+    x64_fused_address.resize(tape.len, false);
+    if !freestanding { return; }
+    x64_memory_addresses.resize(tape.len, X64MemoryAddress {});
+    for block_id in lowered_blocks {
+        let item = blocks[block_id];
+        for index in item.first..item.end {
+            let node = emitted_node(index);
+            if node.op != Call || x64_raw_memory_width(functions[node.a].raw_op) == 0 { continue; }
+            let address = canonical_value(operand(node, 0));
+            x64_memory_addresses[index].base = address;
+            let def = values[address].definition;
+            if def < item.first || machine_values[address].uses != 1 { continue; }
+            let add = emitted_node(def);
+            if add.op != Add { continue; }
+            let left = canonical_value(operand(add, 0));
+            let right = canonical_value(operand(add, 1));
+            let constant = if x64_machine_immediate(right) { right } else if x64_machine_immediate(left) { left } else { -1 };
+            if constant < 0 { continue; }
+            let displacement = flow_facts[constant].bits as! i64;
+            if !fits_signed(displacement, 32) { continue; }
+            let base = if constant == right { left } else { right };
+            x64_memory_addresses[index] = X64MemoryAddress { base: base, displacement: displacement };
+            x64_fused_address[def] = true;
+            note_use(base, block_id, index);
+        }
+    }
+}
+
 fn plan_frame() -> i64 {
     machine_values.resize(0);
     machine_values.resize(values.len, MachineValue {});
@@ -250,9 +297,19 @@ fn plan_frame() -> i64 {
         }
     }
     plan_machine_branches(machine_values);
+    plan_x64_raw_addresses();
+    let saved_count = if freestanding { 4 } else { 2 };
+    var fixed_registers = 0;
     var fixed_slots = 0;
     for id in values.len {
+        if freestanding && x64_machine_immediate(id) { continue; }
         if ((values[id].definition < 0 || vector_type(values[id].ty)) && live_values[id]) || machine_values[id].crosses_edge {
+            if freestanding && fixed_registers < 2 && live_values[id] &&
+                !float_type(values[id].ty) && !vector_type(values[id].ty) {
+                machine_values[id].location = saved_registers[2 + fixed_registers];
+                fixed_registers++;
+                continue;
+            }
             machine_values[id].location = FirstStackSlot + fixed_slots;
             fixed_slots += if vector_type(values[id].ty) { 2 } else { 1 };
         }
@@ -261,7 +318,8 @@ fn plan_frame() -> i64 {
     for block_id in lowered_blocks {
         let item = blocks[block_id];
         if item.first < 0 { continue; }
-        var register_ends = [-1, -1];
+        var register_ends = [-1, -1, -1, -1];
+        var caller_end = -1;
         var float_ends = [-1; 16];
         var next_call = item.first;
         var active_spills: SpillInterval[>..<] = [];
@@ -272,9 +330,10 @@ fn plan_frame() -> i64 {
                 next_call = index + 1;
                 while next_call < item.end && !risc_returns_from_call(emitted_node(next_call)) { next_call++; }
             }
-            if emitted_node(index).op == Removed || machine_fused_compare[index] { continue; }
+            if emitted_node(index).op == Removed || machine_fused_compare[index] || x64_fused_address[index] { continue; }
             let id = instruction_info[index].result as i64;
-            if id < 0 || !live_values[id] || machine_location(id) >= 0 { continue; }
+            if id < 0 || !live_values[id] || machine_location(id) >= 0 ||
+                (freestanding && x64_machine_immediate(id)) { continue; }
             let last = machine_values[id].last_use;
             machine_values[id].across_call = last > next_call;
             if float_type(values[id].ty) {
@@ -287,7 +346,13 @@ fn plan_frame() -> i64 {
                     }
                 }
             } else {
-                for reg in saved_registers.len {
+                if freestanding && last <= next_call && caller_end < index {
+                    machine_values[id].location = 10;
+                    caller_end = last;
+                    continue;
+                }
+                for reg in saved_count {
+                    if reg >= 2 && reg < 2 + fixed_registers { continue; }
                     if register_ends[reg] >= index { continue; }
                     machine_values[id].location = saved_registers[reg];
                     register_ends[reg] = last;
@@ -303,8 +368,10 @@ fn plan_frame() -> i64 {
     return ((fixed_slots + peak_spills) * 8 + 15) & -16;
 }
 
+fn x64_extra_saved_bytes() -> i64 { return if freestanding { 16 } else { 0 }; }
+
 fn x64_slot_disp(home: i64, width: i64) -> i64 {
-    return if width == 16 { vector_home_disp(home) } else { -24 - 8 * (home - FirstStackSlot) };
+    return if width == 16 { vector_home_disp(home) } else { -24 - x64_extra_saved_bytes() - 8 * (home - FirstStackSlot) };
 }
 
 fn move_location(dst: i64, src: i64, wide: bool = false) {
@@ -325,8 +392,8 @@ fn machine_storage_width(ty: i64) -> i64 {
 
 fn verify_x64_homes(frame: i64) {
     for value, id in values {
-        if !live_values[id] || immediate_value(id) ||
-           (value.definition >= 0 && machine_fused_compare[value.definition]) { continue; }
+        if !live_values[id] || x64_machine_immediate(id) ||
+           (value.definition >= 0 && (machine_fused_compare[value.definition] || x64_fused_address[value.definition])) { continue; }
         let home = machine_location(id);
         invariant(home >= 0);
         if home >= FirstStackSlot {
@@ -337,7 +404,9 @@ fn verify_x64_homes(frame: i64) {
             // remain free while calls and copies are being lowered.
             invariant(home >= 6 && !machine_values[id].across_call);
         } else {
-            invariant(!vector_type(value.ty) && (home == saved_registers[0] || home == saved_registers[1]));
+            invariant(!vector_type(value.ty));
+            invariant(home == 3 || home == 12 || (freestanding && (home == 13 || home == 14 ||
+                (home == 10 && !machine_values[id].across_call && !machine_values[id].crosses_edge))));
         }
     }
 }
@@ -345,7 +414,7 @@ fn verify_x64_homes(frame: i64) {
 fn read_native(reg: i64, input: i64) {
     let value = canonical_value(input);
     let wide = native_wide(values[value].ty);
-    if immediate_value(value) { invariant(x86::mov_imm(native_text, reg, flow_facts[value].bits as! i64, wide)); }
+    if x64_machine_immediate(value) { invariant(x86::mov_imm(native_text, reg, flow_facts[value].bits as! i64, wide)); }
     else {
         let home = machine_location(value);
         if float_type(values[value].ty) && home < FirstStackSlot {
@@ -354,7 +423,16 @@ fn read_native(reg: i64, input: i64) {
     }
 }
 
+fn x64_input_register(input: i64, scratch: i64) -> i64 {
+    let value = canonical_value(input);
+    let home = machine_location(value);
+    if !x64_machine_immediate(value) && home >= 0 && home < FirstStackSlot { return home; }
+    read_native(scratch, value);
+    return scratch;
+}
+
 fn write_native(value: i64, reg: i64) {
+    if freestanding && x64_machine_immediate(value) { return; }
     let home = machine_location(value);
     let ty = values[value].ty;
     var bits = reg;
@@ -420,6 +498,31 @@ fn comparison(op: i64, signed: bool) -> i64 {
     return if signed { 0x9d } else { 0x93 };
 }
 
+fn x64_integer_operation(op: i64) -> x86::IntegerOp {
+    return if op == Add { x86::IntegerOp.Add }
+        else if op == Subtract { x86::IntegerOp.Subtract }
+        else if op == Multiply { x86::IntegerOp.Multiply }
+        else if op == BitAnd { x86::IntegerOp.And }
+        else if op == BitOr { x86::IntegerOp.Or }
+        else if op == BitXor { x86::IntegerOp.Xor }
+        else { x86::IntegerOp.Compare };
+}
+
+fn x64_integer_rhs(op: x86::IntegerOp, dst: i64, input: i64, wide: bool) {
+    let value = canonical_value(input);
+    if x64_machine_immediate(value) {
+        let bits = flow_facts[value].bits;
+        let immediate = if wide { bits as! i64 } else { (bits as! i32) as i64 };
+        if op == x86::IntegerOp.Compare && immediate == 0 {
+            invariant(x86::alu(native_text, x86::IntegerOp.Test, dst, dst, wide));
+            return;
+        }
+        if x86::alu_immediate(native_text, op, dst, immediate, wide) { return; }
+    }
+    let right = x64_input_register(input, 1);
+    invariant(x86::alu(native_text, op, dst, right, wide));
+}
+
 fn native_arithmetic(op: i64, signed: bool, wide: bool = false) {
     if op == ShiftLeft || op == ShiftRight {
         let shift = if op == ShiftLeft { x86::ShiftOp.Left }
@@ -428,18 +531,49 @@ fn native_arithmetic(op: i64, signed: bool, wide: bool = false) {
         invariant(x86::shift_cl(native_text, shift, 0, wide));
         return;
     }
-    let operation = if op == Add { x86::IntegerOp.Add }
-                    else if op == Subtract { x86::IntegerOp.Subtract }
-                    else if op == Multiply { x86::IntegerOp.Multiply }
-                    else if op == BitAnd { x86::IntegerOp.And }
-                    else if op == BitOr { x86::IntegerOp.Or }
-                    else if op == BitXor { x86::IntegerOp.Xor }
-                    else { x86::IntegerOp.Compare };
+    let operation = x64_integer_operation(op);
     invariant(x86::alu(native_text, operation, 0, 1, wide));
     if operation == x86::IntegerOp.Compare {
         invariant(x86::setcc(native_text, comparison(op, signed) & 15, 0));
         invariant(x86::extend_byte(native_text, 0, 0));
     }
+}
+
+fn x64_freestanding_arithmetic(node: InstructionNode, result: i64) {
+    let left = operand(node, 0);
+    let right = canonical_value(operand(node, 1));
+    let ty = values[left].ty;
+    let wide = wide_scalar(ty);
+    let signed = node.a == 1;
+    let op = node.op;
+    let home = machine_location(result);
+    let dest = if home >= 0 && home < FirstStackSlot &&
+        (home != machine_location(right) || canonical_value(left) == right) { home } else { 0 };
+    if op == ShiftLeft || op == ShiftRight {
+        read_native(dest, left);
+        if x64_machine_immediate(right) {
+            let mask = if ty == ByteType { 7 } else if wide { 63 } else { 31 };
+            x86::shift_imm(native_text, dest, (flow_facts[right].bits as! i64) & mask, op == ShiftRight, wide, signed);
+        } else {
+            read_native(1, right);
+            if ty == ByteType { x86::arith_imm8(native_text, 4, 1, 7); }
+            let shift = if op == ShiftLeft { x86::ShiftOp.Left }
+                else if signed { x86::ShiftOp.ArithmeticRight } else { x86::ShiftOp.LogicalRight };
+            invariant(x86::shift_cl(native_text, shift, dest, wide));
+        }
+    } else {
+        let operation = x64_integer_operation(op);
+        if operation == x86::IntegerOp.Compare {
+            let reg = x64_input_register(left, 0);
+            x64_integer_rhs(operation, reg, right, wide);
+            invariant(x86::setcc(native_text, comparison(op, signed) & 15, dest));
+            invariant(x86::extend_byte(native_text, dest, dest));
+        } else {
+            read_native(dest, left);
+            x64_integer_rhs(operation, dest, right, wide);
+        }
+    }
+    if live_values[result] { write_native(result, dest); }
 }
 
 fn native_call(id: i64) {
@@ -509,8 +643,9 @@ fn native_integer_division(op: i64, signed: bool, wide: bool) {
 
 fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i64) {
     let node = emitted_node(index);
-    if node.op == Removed || machine_fused_compare[index] { return; }
+    if node.op == Removed || machine_fused_compare[index] || x64_fused_address[index] { return; }
     let result = instruction_info[index].result as i64;
+    if freestanding && node.op == Constant && x64_machine_immediate(result) { return; }
     if vector_instruction(node.op) {
         native_vector(node, result);
         return;
@@ -547,11 +682,26 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
         if node.op == ExtractHigh32 { x86::shift_imm(native_text, 0, 32, true, true); }
     } else if node.op == Join64 {
         read_native(0, operand(node, 0));
-        read_native(1, operand(node, 1));
-        x86::shift_imm(native_text, 1, 32, false, true);
-        invariant(x86::alu(native_text, x86::IntegerOp.Or, 0, 1, true));
+        let high = canonical_value(operand(node, 1));
+        if !freestanding || !x64_machine_immediate(high) || flow_facts[high].bits != 0 {
+            read_native(1, high);
+            x86::shift_imm(native_text, 1, 32, false, true);
+            invariant(x86::alu(native_text, x86::IntegerOp.Or, 0, 1, true));
+        }
     } else if node.op == Call {
         let callee = abi_signature(functions[node.a]);
+        if freestanding && x64_memory_addresses[index].base >= 0 {
+            let address = x64_memory_addresses[index];
+            let base = x64_input_register(address.base, 0);
+            let store = node.count == 2;
+            let home = if result >= 0 { machine_location(result) } else { -1 };
+            let reg = if store { x64_input_register(operand(node, 1), 1) }
+                else if home >= 0 && home < FirstStackSlot { home } else { 0 };
+            invariant(x86::memory(native_text, reg, base, address.displacement,
+                                  x64_raw_memory_width(callee.raw_op), store));
+            if !store && result >= 0 && live_values[result] { write_native(result, reg); }
+            return;
+        }
         for index in node.count {
             let value = operand(node, index);
             let reg, floating = abi_register(callee, index);
@@ -559,7 +709,12 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
             else if floating { x64_fp_argument(reg, value); }
             else { read_native(reg, value); }
         }
-        machine(Invoke, node.a, 0);
+        if callee.raw_op == RawSymbolAddress {
+            native_text.append([0x48, 0x8d, 0x05]); // lea rax, [rip+disp32]
+            native_relocations.push(Relocation { offset: native_text.len, routine: node.a, kind: 2 });
+            little(native_text, 0, 4);
+        } else if callee.raw_op != 0 { emit_x64_raw(callee.raw_op); }
+        else { machine(Invoke, node.a, 0); }
         if vector_type(callee.result) {
             if result >= 0 && live_values[result] { write_vector(result, 0); }
             return;
@@ -604,9 +759,15 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
         if fused >= 0 {
             let compare = emitted_node(fused);
             let left = operand(compare, 0);
-            read_native(0, left);
-            read_native(1, operand(compare, 1));
-            invariant(x86::alu(native_text, x86::IntegerOp.Compare, 0, 1, native_wide(values[left].ty)));
+            let wide = native_wide(values[left].ty);
+            if freestanding {
+                let reg = x64_input_register(left, 0);
+                x64_integer_rhs(x86::IntegerOp.Compare, reg, operand(compare, 1), wide);
+            } else {
+                read_native(0, left);
+                read_native(1, operand(compare, 1));
+                invariant(x86::alu(native_text, x86::IntegerOp.Compare, 0, 1, wide));
+            }
             condition = comparison(compare.op, compare.a == 1) & 15;
         } else {
             read_native(0, operand(node, 0));
@@ -671,6 +832,9 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
         native_trap(1);
         close_jump(not_minimum);
         close_jump(not_negative_one);
+    } else if freestanding && node.op != Divide && node.op != Remainder {
+        x64_freestanding_arithmetic(node, result);
+        return;
     } else {
         let left = operand(node, 0);
         let ty = values[left].ty;
@@ -699,6 +863,10 @@ fn machine(op: i64, a: i64, b: i64) {
         x86::ud2(native_text);
     } else if op == Ret {
         if a != 0 { invariant(x86::adjust_rsp(native_text, a, false)); }
+        if freestanding {
+            invariant(x86::stack_register(native_text, 14, true));
+            invariant(x86::stack_register(native_text, 13, true));
+        }
         invariant(x86::stack_register(native_text, 12, true));
         invariant(x86::stack_register(native_text, 3, true));
         invariant(x86::stack_register(native_text, 5, true));
@@ -719,6 +887,10 @@ fn native_function(id: i64) {
     invariant(x86::mov_register(native_text, 5, 4, true));
     invariant(x86::stack_register(native_text, 3, false));
     invariant(x86::stack_register(native_text, 12, false));
+    if freestanding {
+        invariant(x86::stack_register(native_text, 13, false));
+        invariant(x86::stack_register(native_text, 14, false));
+    }
     if frame_bytes != 0 { invariant(x86::adjust_rsp(native_text, frame_bytes, true)); }
     native_labels.resize(blocks.len, -1);
     for block_id, ordinal in lowered_blocks {
@@ -754,7 +926,7 @@ fn elf_symbol(id: i64, global_symbol: bool) {
     }
     native_symbols[id].index = native_symtab.len / 24;
     little(native_symtab, symbol.name, 4);
-    byte(native_symtab, if global_symbol { 0x12 } else { 0x02 });
+    byte(native_symtab, if routine.raw_op == RawSymbolAddress { 0x10 } else if global_symbol { 0x12 } else { 0x02 });
     byte(native_symtab, if variant { 0x80 } else { 0 }); // STO_RISCV_VARIANT_CC
     little(native_symtab, if routine.kind >= Private { 1 } else { 0 }, 2);
     little(native_symtab, symbol.start, 8);
@@ -771,9 +943,13 @@ fn elf_mapping_symbol(name: const u8[:], offset: i64) {
 
 fn riscv_attributes() {
     let arch = if rv_uses_vectors && native_fp16 {
-        "rv64i2p1_m2p0_f2p2_d2p2_v1p0_zfhmin1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvfh1p0_zvfhmin1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0"
+        if rv_raw_atomic_extension { "rv64i2p1_m2p0_a2p1_f2p2_d2p2_v1p0_zfhmin1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvfh1p0_zvfhmin1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0" }
+        else { "rv64i2p1_m2p0_f2p2_d2p2_v1p0_zfhmin1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvfh1p0_zvfhmin1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0" }
     } else if rv_uses_vectors {
-        "rv64i2p1_m2p0_f2p2_d2p2_v1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0"
+        if rv_raw_atomic_extension { "rv64i2p1_m2p0_a2p1_f2p2_d2p2_v1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0" }
+        else { "rv64i2p1_m2p0_f2p2_d2p2_v1p0_zicsr2p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0" }
+    } else if rv_raw_atomic_extension {
+        "rv64i2p1_m2p0_a2p1_f2p2_d2p2_zicsr2p0_zmmul1p0"
     } else { "rv64i2p1_m2p0_f2p2_d2p2_zicsr2p0_zmmul1p0" };
     let file_size = 5 + 2 + 1 + arch.len + 1;
     byte(artifact, 65); // attributes format A
@@ -813,7 +989,9 @@ fn native_object() {
         } else if routine.kind < Private && routine.import_module.len != 0 {
             string_entry(native_strings, routine.import_field);
         } else {
-            native_strings.append(if routine.kind >= Private { "dw_" } else { "dh_" });
+            if !freestanding || !exposed(routine) {
+                native_strings.append(if routine.kind >= Private { "dw_" } else { "dh_" });
+            }
             if routine.specialization < 0 && routine.owner < 0 {
                 string_entry(native_strings, spelling(routine.name));
             } else {
@@ -854,6 +1032,17 @@ fn native_object() {
     for routine, id in functions {
         if retained_routines[id] && routine.kind >= Private && !exposed(routine) { elf_symbol(id, false); }
     }
+    if native_arch == NativeRV64 {
+        for relocation, index in native_relocations {
+            if relocation.kind != 24 { continue; } // R_RISCV_PCREL_LO12_I
+            native_relocations[index].anchor = native_symtab.len / 24;
+            little(native_symtab, 0, 4); // unnamed STB_LOCAL, STT_NOTYPE
+            little(native_symtab, 0, 2);
+            little(native_symtab, 1, 2); // .text
+            little(native_symtab, relocation.offset - 4, 8);
+            little(native_symtab, 0, 8);
+        }
+    }
     let first_global = native_symtab.len / 24;
     for routine, id in functions {
         if !retained_routines[id] { continue; }
@@ -863,8 +1052,10 @@ fn native_object() {
     }
     for relocation in native_relocations {
         little(native_rela, relocation.offset, 8);
-        let kind = if native_arch == NativeAArch64 { 283 } else if native_arch == NativeRV64 { 19 } else { 4 };
-        little(native_rela, (native_symbols[relocation.routine].index << 32) | kind, 8);
+        let kind = if relocation.kind != 0 { relocation.kind }
+                   else if native_arch == NativeAArch64 { 283 } else if native_arch == NativeRV64 { 19 } else { 4 };
+        let symbol = if relocation.anchor != 0 { relocation.anchor } else { native_symbols[relocation.routine].index };
+        little(native_rela, (symbol << 32) | kind, 8);
         little(native_rela, if native_arch == NativeX64 { -4 } else { 0 }, 8);
     }
 
@@ -878,7 +1069,7 @@ fn native_object() {
     let attributes_name = if native_arch == NativeRV64 { string_entry(native_sections, ".riscv.attributes") } else { 0 };
     var imports: u8[>..] = [];
     for routine, id in functions {
-        if retained_routines[id] && native_symbols[id].referenced && routine.kind < Private && routine.import_module.len != 0 {
+        if !freestanding && retained_routines[id] && native_symbols[id].referenced && routine.kind < Private && routine.import_module.len != 0 {
             string_entry(imports, routine.import_module);
             string_entry(imports, routine.import_field);
         }

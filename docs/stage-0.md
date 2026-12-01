@@ -15,7 +15,7 @@ The first profile targets the checked workload in [hard_slice.dw](../fixtures/ha
 | Threads and shared storage | Absent from the guest profile | Absent from the guest profile |
 | Trap | Process exits with status 70, discarding the active context | Embedding poisons the instance context and refuses reuse |
 
-The CPU baseline is base x86-64. The ELF emitter writes machine instructions, section tables, symbols, and PC-relative relocations. The checker uses GCC and GNU BFD ld to link the libc-free runtime with `--build-id=none`. Zig builds the shared runtime logic. The verified toolchain uses GNU Binutils 2.47. LLVM objdump independently decodes the object. WABT validates and disassembles the module. Wasmtime 39.0.0 executes it and calls into the same instance through a real host import with multi-memory enabled.
+The CPU baseline is base x86-64. The ELF emitter writes machine instructions, section tables, symbols, and PC-relative relocations. The checker uses GCC and GNU BFD ld to link the libc-free runtime with `--build-id=none`. Dewdrop builds the shared runtime logic from freestanding Dew sources. The verified toolchain uses GNU Binutils 2.47. LLVM objdump independently decodes the object. WABT validates and disassembles the module. Wasmtime 39.0.0 executes it and calls into the same instance through a real host import with multi-memory enabled.
 
 ## Original hard-slice grammar and scalar operations
 
