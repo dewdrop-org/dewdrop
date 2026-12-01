@@ -17,10 +17,10 @@ from check_dew_debugger import (build_thread_control, check_attach_wait, checked
                                 check_thread_control, compound_values, generic_breakpoints, hardware_fault,
                                 mismatched_attach, output_bytes, restart_and_disconnect, short_task_steps,
                                 source_steps, source_values, statement_steps, task_steps)
-from check_native_debug import MAIN, BUMP, SETTINGS, SOURCES, build, cli_check, dap_check
+from check_native_debug import MAIN, BUMP, SOURCES, build, cli_check, dap_check
 from check_native_runtime import (build_callback_bridge, check_arrays, check_callback_bridge,
-                                  check_failure, check_tasks, check_worker_frame, lldb_check,
-                                  source_breakpoint)
+                                  check_failure, check_instruction_frames, check_tasks,
+                                  check_worker_frame, lldb_check, source_breakpoint)
 from check_native_values import VALUES, cli_values, dap_values
 from link_native import FORMATS, ROOT, object_sections
 from native_link import C_FLAGS
@@ -85,28 +85,6 @@ def check_artifact(args, target, program, emulator, cpu, status, cli, dap):
         cli(args.lldb, program, connect, settings=SOURCE_SETTINGS)
     with guest(emulator, cpu, program, status) as connect:
         dap(args.adapter, program, connect, settings=SOURCE_SETTINGS)
-
-
-def check_frames(lldb, program, connect):
-    disassembly = run(lldb, "--batch", "--no-lldbinit", program, "-o", "disassemble -n bump",
-                      capture_output=True, text=True).stdout
-    entry = re.search(r"(0x[0-9a-f]+)\]? <\+0>:", disassembly)
-    returned = re.search(r"(0x[0-9a-f]+)\]? <\+\d+>:\s+ret(?:\s|$)", disassembly)
-    if entry is None or returned is None:
-        raise AssertionError(disassembly)
-    launch = connect or "process launch --stop-at-entry"
-    actions = (*SETTINGS, *SOURCE_SETTINGS, launch, "image show-unwind -n _start",
-               f"breakpoint set -a {entry[1]}", f"breakpoint set -a {returned[1]}",
-               "continue", "thread backtrace", "stepi", "thread backtrace", "continue",
-               "thread backtrace", "breakpoint delete 1 2", "continue")
-    options = [part for command in actions for part in ("-o", command)]
-    result = subprocess.run((lldb, "--batch", "--no-lldbinit", program, *options),
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=TIMEOUT)
-    output = result.stdout
-    rows = re.findall(r"frame #1: .*caller\(input=4\) at main.dew:7:13", output)
-    if (result.returncode or len(rows) != 3 or "eh_frame UnwindPlan:" not in output or
-            "exited with status = 75" not in output):
-        raise AssertionError(output)
 
 
 def check_code_publish(lldb, program, connect):
@@ -202,7 +180,8 @@ def check(args, target, kind, work, emulator, cpu):
             test(program, SOURCE_MAP)
             print(f"{target} {kind}: Dew DAP {description} passed")
     with guest(emulator, cpu, source, 75) as connect:
-        check_frames(args.lldb, source, connect)
+        check_instruction_frames(args.lldb, source, connect, settings=SOURCE_SETTINGS, check_start=True)
+    print(f"{target} {kind}: caller frames and saved registers passed through every callee instruction")
     check_artifact(args, target, values, emulator, cpu, 42, cli_values, dap_values)
     print(f"{target} {kind}: split DWARF, exit, stock LLDB and lldb-dap source/value checks passed")
     with guest(emulator, cpu, work / "failure", 70, failure=True) as connect:

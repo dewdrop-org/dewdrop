@@ -36,6 +36,20 @@ def lldb_check(lldb, program, actions, checks, *, status=42, settings=()):
     return output
 
 
+def check_instruction_frames(lldb, program, connect=None, *, settings=(), check_start=False):
+    point = "breakpoint set --name bump --skip-prologue false"
+    if check_start:
+        entry = connect or "process launch --stop-at-entry"
+        launch = (entry, "image show-unwind -n _start", point, "continue")
+    else:
+        launch = (point, "run")
+    actions = (*launch, "@instruction-frames", "breakpoint delete 1", "continue")
+    output = lldb_check(lldb, program, actions, ("instruction-frames",), status=75, settings=settings)
+    if check_start and "eh_frame UnwindPlan:" not in output:
+        raise AssertionError(output)
+    return output
+
+
 def source_breakpoint(file, line):
     return f'breakpoint set --file "{SOURCES / file}" --line {line}'
 
@@ -233,6 +247,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-runtime-") as directory:
         work = Path(directory)
         for compiler, kind in ((args.bootstrap.resolve(), "bootstrap"), (args.compiler.resolve(), "dew")):
+            program = work / f"{kind}-frames"
+            build(compiler, kind, program)
+            check_instruction_frames(args.lldb, program, check_start=True)
+            print(f"{kind}: caller frames and saved registers passed through every callee instruction")
             marker_only(compiler, kind, work)
             failures(compiler, kind, args.lldb, work)
             arrays(compiler, kind, args.lldb, work)

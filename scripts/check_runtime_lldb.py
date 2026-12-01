@@ -54,9 +54,76 @@ def check_clone_returns(debugger, file_address):
     print("DEW RUNTIME CHECK PASSED clone-returns")
 
 
+def check_instruction_frames(debugger):
+    import lldb
+
+    target = debugger.GetSelectedTarget()
+    thread = target.GetProcess().GetSelectedThread()
+    triple = target.GetTriple()
+    architecture = triple.split("-", 1)[0]
+    if architecture == "x86_64":
+        registers = ("rbp", "rbx", "r12", "r13", "r14", "r15")
+    elif architecture in ("aarch64", "arm64"):
+        registers = (*(f"x{number}" for number in range(19, 29)), "fp")
+    else:
+        expect(architecture, "riscv64")
+        registers = tuple(f"s{number}" for number in range(12))
+
+    entry = thread.GetFrameAtIndex(0)
+    expect(entry.GetPCAddress().GetFileAddress(), entry.GetFunction().GetStartAddress().GetFileAddress())
+    saved = [entry.FindRegister(name).GetValue() for name in registers]
+    if any(value is None for value in saved):
+        raise AssertionError(f"missing saved-register values at callee entry: {dict(zip(registers, saved))}")
+    caller = thread.GetFrameAtIndex(1)
+    return_pc, caller_cfa = caller.GetPC(), caller.GetCFA()
+    if not 0 < return_pc < lldb.LLDB_INVALID_ADDRESS or not 0 < caller_cfa < lldb.LLDB_INVALID_ADDRESS:
+        raise AssertionError(f"invalid caller return address or CFA: {return_pc:#x}, {caller_cfa:#x}")
+    visited = set()
+    checked_parameter = False
+    for _ in range(128):
+        callee = thread.GetFrameAtIndex(0)
+        pc = callee.GetPC()
+        expect((callee.GetFunctionName() or "").removeprefix("dw_"), "bump")
+        if pc in visited:
+            raise AssertionError(f"the instruction step revisited {pc:#x}")
+        visited.add(pc)
+        instruction = target.ReadInstructions(callee.GetPCAddress(), 1).GetInstructionAtIndex(0)
+        mnemonic = instruction.GetMnemonic(target)
+        if not mnemonic:
+            raise AssertionError(f"no instruction at {pc:#x}")
+        caller = thread.GetFrameAtIndex(1)
+        source = caller.GetLineEntry()
+        locals_ = [caller.FindVariable(name).GetValue() for name in ("input", "total")]
+        recovered = [caller.FindRegister(name).GetValue() for name in registers]
+        observed = ((caller.GetFunctionName() or "").removeprefix("dw_"),
+                    source.GetFileSpec().GetFilename(), source.GetLine(), caller.GetPC(), caller.GetCFA(),
+                    locals_, recovered)
+        expected = ("caller", "main.dew", 7, return_pc, caller_cfa, ["4", "8"], saved)
+        if observed != expected:
+            raise AssertionError(f"{mnemonic} at {pc:#x} lost the caller frame: {observed!r}, wanted {expected!r}")
+        if "windows" not in triple:
+            expect(source.GetColumn(), 13)
+        if not checked_parameter and callee.GetLineEntry().GetLine() == 2:
+            expect(callee.FindVariable("input").GetValue(), "8")
+            checked_parameter = True
+        status = lldb.SBError()
+        thread.StepInstruction(True, status)
+        if status.Fail():
+            raise AssertionError(f"step over {mnemonic} at {pc:#x} failed: {status.GetCString()}")
+        if mnemonic in ("ret", "retq"):
+            expect(checked_parameter, True)
+            expect(thread.GetFrameAtIndex(0).GetPC(), return_pc)
+            print(f"DEW RUNTIME CHECK PASSED instruction-frames ({len(visited)} instruction stops)")
+            return
+    raise AssertionError("the instruction walk did not reach the callee return")
+
+
 def check(debugger, mode):
     import lldb
 
+    if mode == "instruction-frames":
+        check_instruction_frames(debugger)
+        return
     target = debugger.GetSelectedTarget()
     process = target.GetProcess()
     thread = process.GetSelectedThread()

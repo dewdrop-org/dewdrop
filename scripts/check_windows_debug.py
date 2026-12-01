@@ -18,7 +18,8 @@ from check_dew_debugger import (adapter, check_attach_wait, checked_data, checke
                                 request_and_stop, restart_and_disconnect, run_entry, short_task_steps, source_steps,
                                 source_values, start, statement_steps, stopped, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
-from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
+from check_native_runtime import (check_arrays, check_callback_bridge, check_failure, check_instruction_frames,
+                                  check_tasks, check_worker_frame)
 from check_native_values import VALUES, cli_values, dap_values
 from debug_runtime_layout import MAGIC
 from native_image import debug_image, pe_columns
@@ -181,6 +182,7 @@ def check(args, kind, artifacts, work, target, execute):
     if " at aggregates.dew:19" not in stops:
         raise AssertionError(stops)
     if execute:
+        check_instruction_frames(args.lldb, program, settings=SOURCE_SETTINGS)
         source_steps(program, SOURCE_MAP)
         cli_values(args.lldb, scalar_program, settings=SOURCE_SETTINGS, windows=True)
         dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS, windows=True)
