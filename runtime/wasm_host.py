@@ -395,6 +395,16 @@ class Host:
         data[0] = extent + count
         return extent
 
+    def rt_ds_compiler_append_tape_row(self, caller, reference, first, second, third, last):
+        words = self.slot(self.rt_open_array(caller, reference)).words
+        start = len(words)
+        if start > U32_MAX - 7:
+            trap("invalid compiler word range")
+        for pair in (first, second, third):
+            words.extend((pair & U32_MAX, pair >> 32))
+        words.append(last)
+        return start
+
     def rt_ds_compiler_copy_words(self, caller, dest, first, src, start, count):
         output = self.slot(self.rt_open_array(caller, dest)).words
         incoming = self.slot(self.rt_open_array(caller, src)).words
