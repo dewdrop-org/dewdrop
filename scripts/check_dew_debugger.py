@@ -770,7 +770,12 @@ def check_attach_wait(program, source_map=(), *, running=None, pause=True, trace
             client.request("continue", threadId=thread)
         target.stdin.write(b"x")
         target.stdin.flush()
-        event = stopped(client, "breakpoint")
+        try:
+            event = stopped(client, "breakpoint")
+        except TimeoutError:
+            messages = [item["body"] for item in client.pending if item.get("event") == "output"]
+            print(f"Attach target exit status: {target.poll()}; DAP output: {messages}", file=sys.stderr)
+            raise
         expect(event["threadId"], thread)
         expect(event["hitBreakpointIds"], [point["id"]])
         current = frame(client, thread, "main", 5)

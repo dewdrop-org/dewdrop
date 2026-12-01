@@ -280,7 +280,7 @@ def check(args, kind, artifacts, work, target, execute):
             failed_attach(program)
             mismatched_attach(attach, program, SOURCE_MAP)
             print(f"{target} {kind}: checking native attach and detach during host I/O")
-            check_attach_wait(attach, SOURCE_MAP, pause=False)
+            check_attach_wait(attach, SOURCE_MAP, pause=False, trace_packets=True)
             print(f"{target} {kind}: checking native pause and resume during host I/O")
             check_attach_wait(attach, SOURCE_MAP, trace_packets=True)
             output_bytes(programs["output"])
