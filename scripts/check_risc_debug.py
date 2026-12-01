@@ -13,7 +13,8 @@ import time
 from build_debug import verify_linux
 from check_debug_bundle import configure_source_breakpoints
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import check_attach_wait, checked_failure, hardware_fault, mismatched_attach, output_bytes
+from check_dew_debugger import (build_thread_control, check_attach_wait, checked_failure, check_thread_control,
+                                hardware_fault, mismatched_attach, output_bytes)
 from check_native_debug import MAIN, BUMP, SETTINGS, SOURCES, build, cli_check, dap_check
 from check_native_runtime import (build_callback_bridge, check_arrays, check_callback_bridge,
                                   check_failure, check_tasks, check_worker_frame, lldb_check,
@@ -161,12 +162,14 @@ def stage(args, target, compiler, kind, work):
                 "-funwind-tables", "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
             build(compiler, kind, work / "worker", "--debug-runtime", "inspect", "--link-object", provider,
                   *SOURCE_OPTIONS, sources=(FIXTURES / "scoped-task-probe.dew",), platform=target)
+            control = build_thread_control(compiler, args.clang, scratch, target, *SOURCE_OPTIONS)
+            control.rename(work / "thread-control")
 
 
 def check(args, target, kind, work, emulator, cpu):
     source, values = (work / name / name for name in ("source", "values"))
     # Artifact transfer may drop executable permissions. Restore them in the replay copy.
-    cases = ("bridge-callback", *CONTROL_CASES) if kind == "bootstrap" else ("tasks", "worker")
+    cases = ("bridge-callback", *CONTROL_CASES) if kind == "bootstrap" else ("tasks", "worker", "thread-control")
     if target == "linux-riscv64":
         cases += ("root_values",)
     for program in (source, values, *(work / name for name in ("failure", "runtime_values", *cases))):
@@ -209,6 +212,9 @@ def check(args, target, kind, work, emulator, cpu):
             check_tasks(args.lldb, tasks, connect, settings=SOURCE_SETTINGS)
         with guest(emulator, cpu, worker, 42, workers=1) as connect:
             check_worker_frame(args.lldb, worker, connect, linux_root=True)
+        if emulator is None:
+            check_thread_control(work / "thread-control", SOURCE_MAP)
+            print(f"{target} {kind}: local DAP worker interruption, stepping and host-call pause passed")
     print(f"{target} {kind}: checked failure, array relocation and applicable task checks passed")
 
 

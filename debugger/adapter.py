@@ -1068,15 +1068,13 @@ class Adapter:
             if final:
                 self.send_output(category, b"", decoder, final=True)
 
-    def stopped_threads(self):
-        threads = list(self.process)
+    def report_thread_changes(self, threads):
         current = {thread.GetThreadID() for thread in threads}
         for changed in sorted(current - self.threads_seen):
             self.writer.event("thread", {"reason": "started", "threadId": changed})
         for changed in sorted(self.threads_seen - current):
             self.writer.event("thread", {"reason": "exited", "threadId": changed})
         self.threads_seen = current
-        return threads
 
     def task_breakpoint(self, role, thread):
         frame = thread.GetFrameAtIndex(0)
@@ -1241,11 +1239,17 @@ class Adapter:
         generation = self.process.GetStopID()
         if generation == self.last_stop:
             return
+        threads = list(self.process)
+        # LLDB can still report a stopped state as the process resumes.
+        # Thread enumeration is unavailable until the run lock permits reads.
+        if (not threads or any(not thread.IsValid() for thread in threads) or
+                self.process.GetStopID() != generation or self.process.GetState() != engine.eStateStopped):
+            return
         opening = self.last_stop < 0
         self.last_stop = generation
         self.output()
-        threads = self.stopped_threads()
-        all_stopped = bool(threads) and all(thread.IsStopped() or thread.IsSuspended() for thread in threads)
+        self.report_thread_changes(threads)
+        all_stopped = all(thread.IsStopped() or thread.IsSuspended() for thread in threads)
         if all_stopped and not self.runtime_ready:
             try:
                 self.inspector.start()

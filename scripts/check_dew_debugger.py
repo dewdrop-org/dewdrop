@@ -17,7 +17,7 @@ import tempfile
 from threading import Thread
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from check_debug_probe import DapClient, TIMEOUT, expect, run
 from check_native_debug import SOURCES, build
@@ -85,7 +85,8 @@ def start(client):
 
 def stopped(client, reason):
     event = client.event("stopped")
-    expect((event["reason"], event["allThreadsStopped"]), (reason, True))
+    if event["reason"] != reason or not event["allThreadsStopped"]:
+        raise AssertionError(f"expected an all-thread {reason} stop, got {event}")
     return event
 
 
@@ -613,22 +614,27 @@ def check_native_thread_stop(client, process_id, expected_threads):
             raise AssertionError(f"native thread {thread_id} kept running at an all-thread stop")
 
 
-def thread_control(compiler, work):
+def build_thread_control(compiler, clang, work, platform, *options):
+    arch = platform.removeprefix("linux-")
     provider = work / "thread-control.o"
-    run("clang", "--target=x86_64-linux-gnu", *C_FLAGS, "-fno-omit-frame-pointer", "-funwind-tables",
+    run(clang, f"--target={arch}-linux-gnu", *C_FLAGS, "-fno-omit-frame-pointer", "-funwind-tables",
         "-c", SOURCES / "thread_control_host.c", "-o", provider)
     program = work / "thread-control"
-    source = "thread_control.dew"
-    build(compiler, "dew", program, "--debug-runtime", "inspect", "--link-object", provider,
-          sources=(SOURCES / source,))
+    build(compiler, "dew", program, "--debug-runtime", "inspect", "--link-object", provider, *options,
+          sources=(SOURCES / "thread_control.dew",), platform=platform)
+    return program
 
+
+def check_thread_control(program, source_map=()):
+    source = "thread_control.dew"
     for interrupt_step in (True, False):
-        channel = work / f"host-input-{interrupt_step}"
+        channel = program.with_name(f"host-input-{interrupt_step}")
         os.mkfifo(channel)
         marker = os.open(channel, os.O_RDWR | os.O_NONBLOCK)
         try:
             with adapter() as (_, client):
-                prepare(client, program, stdin=str(channel), env={"DEW_TASK_WORKERS": "1", "DEW_TASK_QUEUE": "1"})
+                prepare(client, program, stdin=str(channel), sourceMap=list(source_map),
+                        env={"DEW_TASK_WORKERS": "1", "DEW_TASK_QUEUE": "1"})
                 points = breakpoints(client, source, 23, 10) if interrupt_step else breakpoints(client, source, 23)
                 expect(all(point["verified"] for point in points), True)
                 client.request("configurationDone")
@@ -677,6 +683,7 @@ def thread_control(compiler, work):
                 expect([message for message in client.pending if message.get("event") == "stopped"], [])
         finally:
             os.close(marker)
+            channel.unlink()
 
 
 def restart_and_disconnect(program):
@@ -784,6 +791,15 @@ def failed_attach(program):
 
 
 def models():
+    process = MagicMock()
+    process.GetStopID.return_value = 14
+    session = SimpleNamespace(lldb=SimpleNamespace(eStateStopped=5), process=process, last_stop=13,
+                              state="running", writer=Mock(), output=Mock())
+    Adapter.report_stop(session)
+    expect((session.last_stop, session.state), (13, "running"))
+    session.writer.event.assert_not_called()
+    session.output.assert_not_called()
+
     engine = SimpleNamespace(eStopReasonException=1, eStopReasonSignal=2)
     thread = Mock()
     file = thread.GetFrameAtIndex.return_value.GetModule.return_value.GetFileSpec.return_value
@@ -890,7 +906,7 @@ def main():
         print("Dew DAP attached to a host-call waiter, inspected the mapped Dew local, and detached at the breakpoint")
         mismatched_attach(attach, work / "step")
         print("Dew DAP rejected unrelated and replaced executables and preserved the running target")
-        thread_control(args.compiler.resolve(), work)
+        check_thread_control(build_thread_control(args.compiler.resolve(), "clang", work, "linux-x86_64"))
         print("Dew DAP worker progress, cross-thread step interruption, and pause inside a host call passed")
         controller_loss(work / "pause")
         print("Dew DAP editor EOF terminated its target; forced Linux controller loss released the trace")
