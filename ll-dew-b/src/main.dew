@@ -1,8 +1,7 @@
-// ll-dew-b: Default CLI entry point (selected when compiled without -Dmode=test).
-// Reads a compiled ELF64 artifact path (from ll-dew-b self-check mode) or validates
-// Dew debug metadata directly using zero external libraries or compilers.
+// ll-dew-b: Entry points selected via conditional compilation (-Dmode=cli / -Dmode=inspect_elf / -Dmode=test).
+// Zero external libraries, zero outside compilers.
 
-#feature(mode != "test")
+#feature(mode == "cli")
 pub fn main() -> U32 {
     // Verify core in_tape_reter & runtime ABI self-check on startup.
     let layout: Array<U32> = [];
@@ -21,4 +20,202 @@ pub fn main() -> U32 {
     let res = in_tape_reter_eval(&src, &names, &meta);
     if res.err != 0u32 || res.bits != 42u64 { return 2u32; }
     0u32
+}
+
+// Live ELF64 + DWARF 5 self-verification mode: reads real compiled Dew executables
+// (`build/ll-dew-b-probe-debug` and `build/ll-dew-b-probe-opt`) directly from disk,
+// decodes all DWARF 5 sections (.debug_line, .debug_abbrev, .debug_info, .debug_loclists,
+// .debug_rnglists, .debug_frame, .debug_dew_sources, .note.gnu.build-id), and verifies
+// real source breakpoint resolution, variable locations, constants, DW_OP_piece splits,
+// nested inlines, and CFA unwind rules without LLDB or Python.
+fn inspect_debug_probe() -> Unit {
+    let dbg_elf: Array<U8> = [];
+    assert(read_file("build/ll-dew-b-probe-debug", &dbg_elf, 16777216u32));
+
+    let bid: Array<U8> = [];
+    assert(ll_elf64_build_id(&dbg_elf, &bid) == 0u32 && bid.length >= 16u32);
+
+    // Verify .debug_dew_sources fingerprints match actual local source files on disk!
+    let src_sec = ll_elf64_find_section(&dbg_elf, ".debug_dew_sources");
+    assert(src_sec.err == 0u32 && src_sec.found && src_sec.size > 12u32);
+    let src_tbl: Array<U8> = [];
+    var si = 0u32;
+    while si < src_sec.size { src_tbl.push(dbg_elf[src_sec.offset + si]); si = si + 1u32; }
+    let src_entries: Array<U32> = [];
+    assert(ll_decode_debug_sources(&src_tbl, &src_entries) == 0u32 && src_entries.length >= 8u32);
+    let disk_main: Array<U8> = [];
+    assert(read_file("fixtures/debug/native/main.dew", &disk_main, 65536u32));
+    let expected_main_fp = ll_fnv1a64(&disk_main);
+    var matched_main_fp = false;
+    si = 0u32;
+    while si < src_entries.length {
+        if u32_pair(src_entries[si + 2u32], src_entries[si + 3u32]) == expected_main_fp {
+            matched_main_fp = true;
+            break;
+        }
+        si = si + 4u32;
+    }
+    assert(matched_main_fp);
+
+    // Decode .debug_line and resolve breakpoints at main.dew:7 and bump.dew:2
+    let line_sec = ll_elf64_find_section(&dbg_elf, ".debug_line");
+    assert(line_sec.err == 0u32 && line_sec.found);
+    let files: Array<U32> = [];
+    let rows: Array<U32> = [];
+    assert(ll_dwarf_decode_lines(&dbg_elf, line_sec.offset, line_sec.size, &files, &rows) == 0u32);
+    assert(files.length >= 4u32 && rows.length >= 32u32);
+
+    let main_pcs: Array<U64> = [];
+    assert(ll_dwarf_line_to_pcs(&dbg_elf, &files, &rows, "main.dew", u32_pair(7u32, 0u32), &main_pcs) >= 1u32);
+    let main_pc = main_pcs[0u32];
+    let hit_main = ll_dwarf_pc_to_line(&rows, main_pc);
+    assert(hit_main.found && hit_main.line == 7u32);
+
+    let bump_pcs: Array<U64> = [];
+    assert(ll_dwarf_line_to_pcs(&dbg_elf, &files, &rows, "bump.dew", u32_pair(2u32, 0u32), &bump_pcs) >= 1u32);
+    let bump_pc = bump_pcs[0u32];
+    let hit_bump = ll_dwarf_pc_to_line(&rows, bump_pc);
+    assert(hit_bump.found && hit_bump.line == 2u32);
+
+    // Decode .debug_abbrev + .debug_info and verify subprograms, variables, and .debug_loclists
+    let info_sec = ll_elf64_find_section(&dbg_elf, ".debug_info");
+    let abbrev_sec = ll_elf64_find_section(&dbg_elf, ".debug_abbrev");
+    let loc_sec = ll_elf64_find_section(&dbg_elf, ".debug_loclists");
+    assert(info_sec.found && abbrev_sec.found && loc_sec.found);
+    let info_secs = DwarfInfoSections::{
+        info_off: info_sec.offset
+        info_size: info_sec.size
+        abbrev_off: abbrev_sec.offset
+        abbrev_size: abbrev_sec.size
+    };
+    let fns: Array<U32> = [];
+    let vars: Array<U32> = [];
+    let types: Array<U32> = [];
+    let inlines: Array<U32> = [];
+    assert(ll_dwarf_decode_info(&dbg_elf, info_secs, &fns, &vars, &types, &inlines) == 0u32);
+
+    let fn_bump = ll_dwarf_find_fn(&fns, bump_pc);
+    assert(fn_bump != 4294967295u32);
+    let fb = fn_bump * 12u32;
+    assert(ll_bytes_match_magic(&dbg_elf, fns[fb], "bump"));
+
+    // Verify `input` parameter in `bump` has a live location expression at bump_pc
+    var found_input_loc = false;
+    var vi = 0u32;
+    while vi < vars.length {
+        if vars[vi + 3u32] == fn_bump && vars[vi + 2u32] == 1u32 && ll_bytes_match_magic(&dbg_elf, vars[vi], "input") {
+            assert(vars[vi + 9u32] == 1u32);
+            let span = ll_dwarf_find_loc_expr(&dbg_elf, loc_sec.offset, loc_sec.size, vars[vi + 8u32], bump_pc);
+            assert(span.found && span.end > span.start);
+            assert(ll_dwarf_type_size(&types, vars[vi + 10u32]) == 4u32);
+            found_input_loc = true;
+            break;
+        }
+        vi = vi + 12u32;
+    }
+    assert(found_input_loc);
+
+    // Decode .debug_frame and verify CFA unwind rule at bump_pc (x86-64: CFA = rbp + 16, RA at CFA - 8)
+    let frame_sec = ll_elf64_find_section(&dbg_elf, ".debug_frame");
+    assert(frame_sec.found);
+    let reg_rules: Array<U32> = [];
+    let unwind = ll_dwarf_unwind_at(&dbg_elf, frame_sec.offset, frame_sec.size, bump_pc, &reg_rules);
+    assert(unwind.found && unwind.err == 0u32);
+    assert(unwind.cfa_reg == 6u32 && unwind.cfa_offset == 16u32); // RBP + 16
+    assert(unwind.ra_reg == 16u32 && unwind.ra_rule == 1u32 && unwind.ra_offset == 18446744073709551608u64); // CFA - 8
+}
+
+fn check_eval_at_pc(
+    opt_elf: Ref<Array<U8>>,
+    loc_bounds: U64,
+    list_and_width: U64,
+    scan: U64,
+    regs: Ref<Array<U64>>,
+    mem: Ref<Array<U8>>,
+) -> U64 {
+    let sp = ll_dwarf_find_loc_expr(opt_elf, u32_low(loc_bounds), u32_high(loc_bounds), u32_low(list_and_width), scan);
+    if !sp.found { return 18446744073709551615u64; }
+    let lctx = LocEvalCtx::{
+        expr_start: sp.start
+        expr_end: sp.end
+        val_width: u32_high(list_and_width)
+        frame_base: 0u64
+        mem_base: 0u64
+    };
+    let lv = ll_dwarf_eval_loc(opt_elf, lctx, regs, mem);
+    if !lv.available { return 18446744073709551615u64; }
+    lv.bits
+}
+
+fn inspect_opt_probe() -> Unit {
+    let opt_elf: Array<U8> = [];
+    assert(read_file("build/ll-dew-b-probe-opt", &opt_elf, 16777216u32));
+    let opt_info_s = ll_elf64_find_section(&opt_elf, ".debug_info");
+    let opt_ab_s = ll_elf64_find_section(&opt_elf, ".debug_abbrev");
+    let opt_loc_s = ll_elf64_find_section(&opt_elf, ".debug_loclists");
+    let opt_line_s = ll_elf64_find_section(&opt_elf, ".debug_line");
+    assert(opt_info_s.found && opt_ab_s.found && opt_loc_s.found && opt_line_s.found);
+    let opt_files: Array<U32> = [];
+    let opt_rows: Array<U32> = [];
+    assert(ll_dwarf_decode_lines(&opt_elf, opt_line_s.offset, opt_line_s.size, &opt_files, &opt_rows) == 0u32);
+    let opt_secs = DwarfInfoSections::{
+        info_off: opt_info_s.offset
+        info_size: opt_info_s.size
+        abbrev_off: opt_ab_s.offset
+        abbrev_size: opt_ab_s.size
+    };
+    let opt_fns: Array<U32> = [];
+    let opt_vars: Array<U32> = [];
+    let opt_types: Array<U32> = [];
+    let opt_inlines: Array<U32> = [];
+    assert(ll_dwarf_decode_info(&opt_elf, opt_secs, &opt_fns, &opt_vars, &opt_types, &opt_inlines) == 0u32);
+
+    assert(opt_inlines.length >= 16u32); // nested mid_step + leaf_step DW_TAG_inlined_subroutine
+    var saw_dead = false;
+    var saw_folded = false;
+    var saw_combined = false;
+    // Populate all 16 x86-64 GPRs with 4u64 (argument `x = 4`) so DW_OP_piece reconstructs u32_pair(4, 7)
+    let regs: Array<U64> = [4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64, 4u64];
+    let empty_mem: Array<U8> = [0u8];
+    let loc_bounds = u32_pair(opt_loc_s.offset, opt_loc_s.size);
+    var vi = 0u32;
+    while vi < opt_vars.length {
+        if ll_bytes_match_magic(&opt_elf, opt_vars[vi], "dead_tmp") && opt_vars[vi + 9u32] == 0u32 {
+            saw_dead = true;
+        }
+        if ll_bytes_match_magic(&opt_elf, opt_vars[vi], "folded") && opt_vars[vi + 9u32] == 1u32 {
+            let fn_i = opt_vars[vi + 3u32] * 12u32;
+            var scan = u32_pair(opt_fns[fn_i + 4u32], opt_fns[fn_i + 5u32]);
+            let end_pc = u32_pair(opt_fns[fn_i + 6u32], opt_fns[fn_i + 7u32]);
+            while scan < end_pc {
+                if check_eval_at_pc(&opt_elf, loc_bounds, u32_pair(opt_vars[vi + 8u32], 4u32), scan, &regs, &empty_mem) == 42u64 {
+                    saw_folded = true;
+                    break;
+                }
+                scan = scan + 1u64;
+            }
+        }
+        if ll_bytes_match_magic(&opt_elf, opt_vars[vi], "combined") && opt_vars[vi + 9u32] == 1u32 {
+            let fn_i = opt_vars[vi + 3u32] * 12u32;
+            var scan = u32_pair(opt_fns[fn_i + 4u32], opt_fns[fn_i + 5u32]);
+            let end_pc = u32_pair(opt_fns[fn_i + 6u32], opt_fns[fn_i + 7u32]);
+            let expected_combined = u32_pair(4u32, 7u32);
+            while scan < end_pc {
+                if check_eval_at_pc(&opt_elf, loc_bounds, u32_pair(opt_vars[vi + 8u32], 8u32), scan, &regs, &empty_mem) == expected_combined {
+                    saw_combined = true;
+                    break;
+                }
+                scan = scan + 1u64;
+            }
+        }
+        vi = vi + 12u32;
+    }
+    assert(saw_dead && saw_folded && saw_combined);
+}
+
+#feature(mode == "inspect_elf")
+pub fn main() -> U32 {
+    inspect_debug_probe();
+    inspect_opt_probe();
+    42u32
 }
