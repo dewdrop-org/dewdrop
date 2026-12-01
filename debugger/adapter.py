@@ -3,6 +3,7 @@
 import argparse
 import base64
 import codecs
+from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -666,12 +667,18 @@ class Adapter:
         for index in range(first, min(total, first + min(count, 256))):
             frame = thread.GetFrameAtIndex(index)
             line = frame.GetLineEntry()
-            info = {"id": self.handles.put("frame", frame), "name": frame.GetFunctionName() or "<native>",
+            name = frame.GetFunctionName() or "<native>"
+            user_frame = self.user_source(frame)
+            if self.inspector.host == "windows" and user_frame and name.startswith("dw_"):
+                symbol = frame.GetSymbol()
+                if symbol.IsValid() and symbol.IsExternal() and symbol.GetName() == name:
+                    name = name.removeprefix("dw_")
+            info = {"id": self.handles.put("frame", frame), "name": name,
                     "line": self.out_line(line.GetLine()) if line.IsValid() else 0,
                     "column": self.out_column(line.GetColumn()) if line.IsValid() else 0}
             if line.IsValid():
                 info["source"] = self.make_source(line.GetFileSpec())
-            if not self.user_source(frame):
+            if not user_frame:
                 info["presentationHint"] = "subtle"
             frames.append(info)
         return {"stackFrames": frames, "totalFrames": total}
@@ -1064,7 +1071,15 @@ class Adapter:
             self.writer.event("output", event)
 
     def output(self, *, final=False):
-        for category, stream, decoder in self.outputs:
+        for index, (category, stream, decoder) in enumerate(self.outputs):
+            if final and sys.platform == "win32":
+                # A reader opened before LLDB launches can still see EOF
+                # after the target writes. Drain a fresh handle at our offset.
+                position, path = stream.tell(), stream.name
+                stream.close()
+                stream = open(path, "rb")
+                self.outputs[index] = category, stream, decoder
+                stream.seek(position)
             while data := stream.read(16384):
                 self.send_output(category, data, decoder)
                 if not final:
@@ -1215,12 +1230,18 @@ class Adapter:
         if not opening and self.pause_pending is None:
             return None
         if self.inspector.host == "windows":
-            if reason != self.lldb.eStopReasonException or not re.match(r"Exception 0x80000003\b", message):
+            if reason == self.lldb.eStopReasonSignal:
+                signal = self.process.GetUnixSignals().GetSignalAsCString(number)
+                if self.pause_pending is not None and (signal == "SIGSTOP" or message == "interrupt"):
+                    return "pause"
+                if not opening or signal != "SIGTRAP":
+                    return None
+            elif reason != self.lldb.eStopReasonException or not re.match(r"Exception 0x80000003\b", message):
                 return None
             module = thread.GetFrameAtIndex(0).GetModule().GetFileSpec().GetFilename()
             if (module or "").casefold() != "ntdll.dll":
                 return None
-            # Windows LLDB uses a system breakpoint for initial stops and DebugBreakProcess.
+            # Both the native plugin and lldb-server report the initial system breakpoint.
             return "pause" if self.pause_pending is not None else "entry"
         if reason == self.lldb.eStopReasonSignal:
             signal = self.process.GetUnixSignals().GetSignalAsCString(number)
@@ -1387,21 +1408,10 @@ def read_requests(stream, queue):
         queue.put(error)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lldb", default=os.environ.get("LLDB", "lldb"))
-    parser.add_argument("--check-engine", action="store_true")
-    args = parser.parse_args()
-    try:
-        lldb = import_lldb(args.lldb)
-    except (ImportError, OSError, subprocess.SubprocessError, ValueError) as error:
-        parser.exit(2, f"Dew debugger could not load LLDB: {error}\n")
-    if args.check_engine:
-        print(lldb.SBDebugger.GetVersionString())
-        return
+def serve(lldb, writer):
     lldb.SBDebugger.Initialize()
     try:
-        adapter = Adapter(lldb, Writer(sys.stdout.buffer))
+        adapter = Adapter(lldb, writer)
         queue = Queue(maxsize=128)
         threading.Thread(target=read_requests, args=(Input(sys.stdin.fileno()), queue), daemon=True).start()
         try:
@@ -1419,10 +1429,33 @@ def main():
                 adapter.poll()
         finally:
             adapter.close()
-    except (BrokenPipeError, ProtocolError, RequestError) as error:
-        parser.exit(2, f"Dew debugger: {error}\n")
     finally:
         lldb.SBDebugger.Terminate()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lldb", default=os.environ.get("LLDB", "lldb"))
+    parser.add_argument("--check-engine", action="store_true")
+    args = parser.parse_args()
+    try:
+        with ExitStack() as resources:
+            if not args.check_engine:
+                stdout = sys.stdout.fileno()
+                stream = resources.enter_context(os.fdopen(os.dup(stdout), "wb"))
+                # Native diagnostics, including lldb-server's stdout, go to stderr.
+                os.set_inheritable(stream.fileno(), False)
+                os.dup2(sys.stderr.fileno(), stdout)
+            try:
+                lldb = import_lldb(args.lldb)
+            except (ImportError, OSError, subprocess.SubprocessError, ValueError) as error:
+                parser.exit(2, f"Dew debugger could not load LLDB: {error}\n")
+            if args.check_engine:
+                print(lldb.SBDebugger.GetVersionString())
+            else:
+                serve(lldb, Writer(stream))
+    except (OSError, ProtocolError, RequestError) as error:
+        parser.exit(2, f"Dew debugger: {error}\n")
 
 
 if __name__ == "__main__":

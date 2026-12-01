@@ -804,17 +804,24 @@ def models():
     thread = Mock()
     file = thread.GetFrameAtIndex.return_value.GetModule.return_value.GetFileSpec.return_value
     file.GetFilename.return_value = "NTDLL.DLL"
-    session = SimpleNamespace(lldb=engine, inspector=SimpleNamespace(host="windows"), pause_pending=None)
+    session = SimpleNamespace(lldb=engine, inspector=SimpleNamespace(host="windows"), pause_pending=None,
+                              process=Mock())
+    session.process.GetUnixSignals.return_value.GetSignalAsCString.side_effect = {5: "SIGTRAP", 19: "SIGCONT"}.get
     control = Adapter.native_control_stop
     breakpoint = "Exception 0x80000003 encountered at address 0x100000"
     expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, True), "entry")
     expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), None)
+    expect(control(session, thread, engine.eStopReasonSignal, 5, "signal SIGTRAP", True), "entry")
     session.pause_pending = 42
     expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), "pause")
     expect(control(session, thread, engine.eStopReasonException, 0, "Exception 0xc0000005", False), None)
+    expect(control(session, thread, engine.eStopReasonSignal, 19, "interrupt", False), "pause")
+    expect(control(session, thread, engine.eStopReasonSignal, 19, "signal SIGCONT", False), None)
+    expect(control(session, thread, engine.eStopReasonSignal, 5, "signal SIGTRAP", False), None)
     expect(Adapter.native_exception_id(session, 0, "Exception 0xC000001D at 0x100000"), "native.0xc000001d")
     file.GetFilename.return_value = "program.exe"
     expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), None)
+    expect(control(session, thread, engine.eStopReasonSignal, 5, "signal SIGTRAP", True), None)
     session.inspector.host = "macos"
     session.process = Mock()
     names = {2: "SIGINT", 17: "SIGSTOP", 19: "SIGCONT"}

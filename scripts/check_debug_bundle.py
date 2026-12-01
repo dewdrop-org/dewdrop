@@ -1,4 +1,4 @@
-"""Verify that an extracted Linux debug package restores source and values."""
+"""Verify that an extracted debug package restores source and values."""
 
 import argparse
 from pathlib import Path
@@ -80,24 +80,27 @@ def configure_source_breakpoints(program, source_map=(), *, execute=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
+    host = native_host_os()
+    arch = native_host_arch()
+    windows = host == "windows"
+    suffix = ".exe" if windows else ""
+    parser.add_argument("--compiler", type=Path, default=ROOT / f"build/dewdrop-dew{suffix}")
     parser.add_argument("--compiler-kind", choices=("dew", "bootstrap"), default="dew")
     parser.add_argument("--lldb", default="lldb")
     parser.add_argument("--adapter", default="lldb-dap")
     parser.add_argument("--objcopy", default="llvm-objcopy")
     args = parser.parse_args()
-    arch = native_host_arch()
-    if native_host_os() != "linux" or arch not in BOOTSTRAP_NATIVE_TARGETS:
-        parser.error("the split ELF bundle check requires a supported Linux target")
+    if (host, arch) != ("windows", "x86_64") and (host != "linux" or arch not in BOOTSTRAP_NATIVE_TARGETS):
+        parser.error("the bundle check requires a supported Linux target or Windows x86-64")
     if arch == "riscv64" and args.compiler_kind != "bootstrap":
         parser.error("the RV64 bundle check requires --compiler-kind bootstrap and a Bootstrap compiler")
-    platform = f"linux-{arch}"
+    platform = f"{host}-{arch}"
     options = ("--objcopy", args.objcopy)
     with tempfile.TemporaryDirectory(prefix="dew-debug-bundle-") as directory:
         work = Path(directory)
         program = bundle(args.compiler, args.compiler_kind, platform, work, "debuggee", (MAIN, BUMP), *options)
         configure_source_breakpoints(program, execute=True)
-        cli_check(args.lldb, program)
+        cli_check(args.lldb, program, columns=not windows)
         dap_check(args.adapter, program)
         values = bundle(args.compiler, args.compiler_kind, platform, work, "arrays",
                         (SOURCES / "runtime_values.dew",), *options)
@@ -106,13 +109,13 @@ def main():
         recorded = "/dew-bundle-fixtures"
         build_package(args.compiler, args.compiler_kind, platform, directory, (MAIN, BUMP), "--directory",
                       *options, "--debug-prefix-map", f"{SOURCES}={recorded}")
-        staged = directory / directory.name
+        staged = directory / f"{directory.name}{suffix}"
         mappings = ((recorded, SOURCES.as_posix()),)
         settings = (f'settings set target.source-map "{recorded}" "{SOURCES.as_posix()}"',)
         configure_source_breakpoints(staged, mappings, execute=True)
-        cli_check(args.lldb, staged, settings=settings)
+        cli_check(args.lldb, staged, columns=not windows, settings=settings)
         dap_check(args.adapter, staged, settings=settings)
-    print("Extracted split ELF symbols restored full source stepping and checked array inspection")
+    print("Extracted debug symbols restored full source stepping and checked array inspection")
 
 
 if __name__ == "__main__":

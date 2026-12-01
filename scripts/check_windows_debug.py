@@ -11,7 +11,8 @@ import tempfile
 from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import check_attach_wait, checked_failure, hardware_fault, mismatched_attach, output_bytes
+from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, hardware_fault, mismatched_attach,
+                                output_bytes, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
@@ -140,6 +141,7 @@ def check(args, kind, artifacts, work, target, execute):
                 expect((result.returncode, result.stdout, result.stderr), (42, b"", b""))
             check_tasks(args.lldb, tasks, settings=SOURCE_SETTINGS)
             check_worker_frame(args.lldb, worker)
+            task_steps(tasks, SOURCE_MAP)
     else:
         callback = programs["bridge-callback"]
         stops = lldb(args, callback, "breakpoint set -n dd_bridge --skip-prologue false",
@@ -169,6 +171,7 @@ def check(args, kind, artifacts, work, target, execute):
         cli_check(args.lldb, program, columns=False, settings=SOURCE_SETTINGS)
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
         check_arrays(args.lldb, values, settings=SOURCE_SETTINGS)
+        checked_data(values, SOURCE_MAP)
         check_failure(args.lldb, programs["checked-failure"])
         checked_failure(programs["checked-failure"], SOURCE_MAP)
     print(f"{target} {kind}: PDB ID, source stops, local scopes, checked descriptor and PE unwind passed"
