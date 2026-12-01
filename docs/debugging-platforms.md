@@ -19,7 +19,7 @@ The Linux x86-64 test also stops the parent and child at the same instruction ju
 
 The AArch64 Linux guest used system-mode QEMU 11.1.2, Linux 6.18.66 and the official LLVM 23.1.3 build. Stock LLDB used the guest kernel's local process control and verified the parent and child at the shared clone return, followed by a worker stop with the checked array available. An unprivileged replay with `ptrace_scope=1` also passed the Dew DAP source, attach, pause, detach, wrong-build, fault and output checks.
 
-The AArch64 replay also stages a two-thread DAP fixture. A focused unprivileged run verified that a worker breakpoint interrupts an owner step, step-out lets the worker unblock the owner, and pause stops both OS threads while the owner waits in a host call. The test checks each thread state through the guest's `/proc`.
+The full unprivileged AArch64 replay also verified that a worker breakpoint interrupts an owner step, step-out lets the worker unblock the owner, and pause stops both OS threads while the owner waits in a host call. The test checks each thread state through the guest's `/proc`.
 
 The RV64 code publication probe stops in the cache-flush wrapper at entry, after the stack allocation and at the shared return. It also stops at that return through the commit path. LLDB recovers the calling Dew line and the wrapper's canonical frame address at each stop. After publication the same session reads the checked record, lease extent and stub bytes. The release wrapper object is byte-identical to its earlier build.
 
