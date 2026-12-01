@@ -387,8 +387,15 @@ case. The runner exits with a nonzero status if any test fails.
 
 ```sh
 just test math.dew math_tests.dew
-just test -Dtarget=wasm32-wasi math.dew math_tests.dew
+just test -Druntime=wasmtime math.dew math_tests.dew
+just test -Druntime=native math.dew math_tests.dew
 ```
+
+The default runtime is Wasmtime, which targets `wasm32-wasi`.
+`-Druntime=native` targets the host by default. An explicit `-Dtarget`
+selects the matching runtime when `-Druntime` is omitted. When both are
+supplied, the target must be compatible with the runtime. Test sources can
+check the selected runtime with `#feature(runtime == "wasmtime")`.
 
 Supply all package sources, including any library declarations the tests
 use. The WASI command uses Wasmtime and the existing Wasm linker tools.

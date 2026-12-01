@@ -27,8 +27,10 @@ test "twice \x22n\x22" {
     assert(items[0] == 42)
 }
 test "traps" { assert(false) }
-#feature(extra == "yes")
-test "feature guard" { assert(twice(5) == 10) }
+#feature(extra == "yes" && runtime == "wasmtime" && target == "wasm32-wasi")
+test "wasmtime" { assert(twice(5) == 10) }
+#feature(extra == "yes" && runtime == "native" && target == "x86_64")
+test "native" { assert(twice(5) == 10) }
 #feature(extra == "no")
 test "inactive" { missing_function() }
 ''')
@@ -44,13 +46,23 @@ test "inactive" { missing_function() }
         flag = f"-Dtarget={target}"
         regular = subprocess.check_output((COMPILER, flag, app))
         assert subprocess.check_output((COMPILER, flag, first, second, bad)) == regular
-        command = (sys.executable, RUNNER, flag, "-Dextra=yes")
+        result = subprocess.run((COMPILER, "--test", flag, first, bad), capture_output=True)
+        assert result.returncode == 1 and not result.stdout and b"bad.dew" in result.stderr, result
+
+    configurations = (
+        ("wasmtime", ()),
+        ("wasmtime", ("-Druntime=wasmtime", "-Dtarget=wasm32-wasi")),
+        ("native", ("-Druntime=native",)),
+        ("native", ("-Dtarget=x86_64",)),
+    )
+    for runtime, flags in configurations:
+        command = (sys.executable, RUNNER, *flags, "-Dextra=yes")
         result = subprocess.run((*command, first, second), capture_output=True)
         assert result.returncode == 1, result
         assert result.stdout.decode().splitlines() == [
             'test \'twice "n"\' ... ok',
             "test 'traps' ... FAILED",
-            "test 'feature guard' ... ok",
+            f"test {runtime!r} ... ok",
             'test \'twice "n"\' ... ok',
             "test 'unicode: é' ... ok",
             "4 passed, 1 failed",
@@ -59,8 +71,15 @@ test "inactive" { missing_function() }
 
         result = subprocess.run((*command, app, second), capture_output=True)
         assert (result.returncode, result.stdout.decode().splitlines()[-1]) == (0, "2 passed, 0 failed"), result
-        result = subprocess.run((COMPILER, "--test", flag, first, bad), capture_output=True)
-        assert result.returncode == 1 and not result.stdout and b"bad.dew" in result.stderr, result
+
+    for flags, diagnostic in (
+        (("-Druntime=unknown",), b"unknown test runtime"),
+        (("-Druntime=wasmtime", "-Druntime=native"), b"duplicate feature: runtime"),
+        (("-Druntime=wasmtime", "-Dtarget=x86_64"), b"requires a wasm32-wasi target"),
+        (("-Druntime=native", "-Dtarget=wasm32-wasi"), b"requires a supported native target"),
+    ):
+        result = subprocess.run((sys.executable, RUNNER, *flags, app), capture_output=True)
+        assert result.returncode == 1 and not result.stdout and diagnostic in result.stderr, result
 
     obj = work / "bootstrap.o"
     subprocess.run((BOOTSTRAP, first, obj), check=True, capture_output=True)

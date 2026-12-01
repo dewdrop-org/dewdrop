@@ -33,19 +33,39 @@ def test_cases(data, platform):
 
 
 def run_tests(args):
+    defines = {}
+    for define in args.defines:
+        name, separator, value = define.partition("=")
+        if not separator:
+            raise ValueError(f"expected -Dname=value, got -D{define}")
+        if name in defines:
+            raise ValueError(f"duplicate feature: {name}")
+        defines[name] = value
+
     arch = native_host_arch()
-    target = next((define[7:] for define in args.defines if define.startswith("target=")), arch)
-    platform = None if target.removesuffix("-fp16") == "wasm32-wasi" else f"{native_host_os()}-{arch}"
-    if platform is not None and (platform not in FORMATS or target.removesuffix("-fp16") != arch):
-        raise ValueError("select the host's native target or -Dtarget=wasm32-wasi")
+    requested_target = defines.get("target", "").removesuffix("-fp16")
+    default_runtime = "native" if requested_target and requested_target == arch else "wasmtime"
+    runtime = defines.setdefault("runtime", default_runtime)
+    if runtime == "wasmtime":
+        platform = None
+        target = defines.setdefault("target", "wasm32-wasi")
+        if target.removesuffix("-fp16") != "wasm32-wasi":
+            raise ValueError("-Druntime=wasmtime requires a wasm32-wasi target")
+    elif runtime == "native":
+        platform = f"{native_host_os()}-{arch}"
+        target = defines.setdefault("target", arch)
+        if platform not in FORMATS or target.removesuffix("-fp16") != arch:
+            raise ValueError("-Druntime=native requires a supported native target for this host")
+    else:
+        raise ValueError(f"unknown test runtime {runtime!r}, expected wasmtime or native")
 
     compiler = args.compiler.resolve(strict=True)
+    options = [f"-D{name}={value}" for name, value in defines.items()]
     with tempfile.TemporaryDirectory(prefix="dewdrop-tests-") as directory:
         work = Path(directory)
         artifact = work / "tests"
         with artifact.open("wb") as output:
-            subprocess.run((compiler, "--test", *(f"-D{define}" for define in args.defines), *args.sources),
-                           stdout=output, check=True)
+            subprocess.run((compiler, "--test", *options, *args.sources), stdout=output, check=True)
         cases = test_cases(artifact.read_bytes(), platform)
         linker = [sys.executable]
         if platform is None:
@@ -80,7 +100,8 @@ def run_tests(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sources", nargs="+", type=Path)
-    parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE")
+    parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
+                        help="set a feature, target, or test runtime (wasmtime by default, or native)")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--lockfile", type=Path)
     args = parser.parse_intermixed_args()
