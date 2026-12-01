@@ -25,6 +25,7 @@ from check_native_debug import SOURCES, build
 from check_native_values import EXACT, SCALARS, VALUES, VECTORS, dap_variables
 from link_native import ROOT
 from native_link import C_FLAGS
+from self_host_matrix import native_host_arch
 
 sys.path.insert(0, str(ROOT))
 from debugger.adapter import Adapter, RequestError
@@ -898,6 +899,16 @@ def check_thread_control(program, source_map=()):
                 request_and_stop(client, "stepOut", "step", threadId=owner)
                 joined = frame(client, owner, "main", 24)
                 expect(expression(client, "published", joined["id"]), "42")
+            host_breakpoint, = client.request("setFunctionBreakpoints", breakpoints=[
+                {"name": "dh_wait_for_host_input"},
+            ])["breakpoints"]
+            expect(host_breakpoint["verified"], True)
+            client.request("continue", threadId=owner)
+            entry = stopped(client, "breakpoint")
+            expect((entry["threadId"], entry["hitBreakpointIds"]), (owner, [host_breakpoint["id"]]))
+            entry_frames = client.request("stackTrace", threadId=owner)["stackFrames"]
+            expect(entry_frames[0]["name"], "dh_wait_for_host_input")
+            expect(client.request("setFunctionBreakpoints", breakpoints=[])["breakpoints"], [])
             stopped_threads = client.request("threads")["threads"]
             client.request("continue", threadId=owner)
             marker = client.event("output")
@@ -907,7 +918,12 @@ def check_thread_control(program, source_map=()):
             request_and_stop(client, "pause", "pause", threadId=owner)
             check_native_thread_stop(client, process_id, threads)
             frames = client.request("stackTrace", threadId=owner)["stackFrames"]
-            if "dh_wait_for_host_input" not in [item["name"] for item in frames]:
+            names = {item["name"] for item in frames}
+            # On Windows ARM64, LLDB can omit the C frame inside system I/O.
+            system_read = (sys.platform == "win32" and native_host_arch() == "aarch64" and
+                           frames and frames[0]["name"] == "NtReadFile")
+            blocked = "dh_wait_for_host_input" in names or system_read
+            if not blocked:
                 raise AssertionError(f"the native owner was not in its blocking host call: {frames}")
             caller, = [item for item in frames if item["name"] == "main"]
             expect((caller["source"]["name"], caller["line"]), (source, 25))
