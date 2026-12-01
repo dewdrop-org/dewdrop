@@ -1,19 +1,64 @@
 """Check the paired PE/PDB, symbol scopes and unwind for Dew Windows output."""
 
 import argparse
+import os
 from pathlib import Path
-import platform
 import re
 import shutil
+import subprocess
 import tempfile
 
-from check_debug_bundle import build_package, bundle, configure_source_breakpoints
-from check_debug_probe import run
+from build_debug import verify_desktop
+from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
+from check_debug_probe import TIMEOUT, expect, run
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
-from check_native_runtime import check_arrays, check_failure, check_tasks
+from check_native_runtime import check_arrays, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
 from native_image import debug_image
-from link_native import ROOT
+from link_native import FORMATS, ROOT
+from native_link import C_FLAGS
+from self_host_matrix import native_host_arch, native_host_os
+
+
+FIXTURES = ROOT / "fixtures"
+RECORDED_SOURCE = "/dew-debug-fixtures"
+SOURCE_MAP = ((RECORDED_SOURCE, FIXTURES.as_posix()),)
+SOURCE_SETTINGS = (f'settings set target.source-map "{RECORDED_SOURCE}" "{FIXTURES.as_posix()}"',)
+ARCHITECTURES = ("x86_64", "aarch64")
+
+
+def cases(kind):
+    fixtures = {
+        "debuggee": (MAIN, BUMP),
+        "checked-values": (SOURCES / "runtime_values.dew",),
+        "checked-failure": (SOURCES / "failure.dew",),
+    }
+    if kind == "dew":
+        fixtures["scoped-tasks"] = (SOURCES / "tasks.dew",)
+        fixtures["worker"] = (FIXTURES / "scoped-task-probe.dew",)
+    return fixtures
+
+
+def stage(compiler, kind, target, directory, clang):
+    directory.mkdir(parents=True)
+    mapping = f"{FIXTURES}={RECORDED_SOURCE}"
+    with tempfile.TemporaryDirectory(prefix="dew-windows-build-") as temporary:
+        work = Path(temporary)
+        for name, sources in cases(kind).items():
+            options = ()
+            if name == "worker":
+                provider = work / "worker.obj"
+                arch = target.removeprefix("windows-")
+                run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, "-DPROBE_WORKERS=1",
+                    "-fno-omit-frame-pointer", "-funwind-tables",
+                    "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
+                options = ("--link-object", provider)
+            build_package(compiler, kind, target, directory / f"{name}.zip", sources, "--bundle",
+                          "--debug-prefix-map", mapping, *options)
+        repeat = work / "debuggee.zip"
+        build_package(compiler, kind, target, repeat, (MAIN, BUMP), "--bundle", "--debug-prefix-map", mapping)
+        if repeat.read_bytes() != (directory / repeat.name).read_bytes():
+            raise AssertionError("Windows debug bundle changed across temporary build paths")
 
 
 def lldb(args, program, *commands):
@@ -21,11 +66,15 @@ def lldb(args, program, *commands):
     return run(args.lldb, "--batch", "--no-lldbinit", program, *options, capture_output=True, text=True).stdout
 
 
-def check(args, compiler, kind, work, target, execute):
-    program = bundle(compiler, kind, target, work, "debuggee", (MAIN, BUMP))
-    data = program.read_bytes()
-    if MAGIC not in data:
-        raise AssertionError("the PE inspection descriptor was not linked")
+def check(args, kind, artifacts, work, target, execute):
+    programs = {}
+    for name in cases(kind):
+        program = unpack_bundle(artifacts / f"{name}.zip", work / name, target)
+        verify_desktop(args, program, "windows", FORMATS[target][0])
+        if MAGIC not in program.read_bytes():
+            raise AssertionError(f"{name} has no linked PE inspection descriptor")
+        programs[name] = program
+    program = programs["debuggee"]
     pdb = run(args.pdbutil, "dump", "-summary", "-symbols", "-types", "-l", program.with_suffix(".pdb"),
               capture_output=True, text=True).stdout
     unwind = run(args.readobj, "--unwind", program, capture_output=True, text=True).stdout
@@ -44,10 +93,8 @@ def check(args, compiler, kind, work, target, execute):
     scopes = lldb(args, program, f"image lookup -v -a {address[1]}")
     if scopes.count('name = "total"') != 2 or 'name = "input"' not in scopes or "DW_OP_breg" not in scopes:
         raise AssertionError(scopes)
-    configure_source_breakpoints(program)
-    directory = work / "checked-values"
-    build_package(compiler, kind, target, directory, (SOURCES / "runtime_values.dew",), "--directory")
-    values = directory / "checked-values.exe"
+    configure_source_breakpoints(program, SOURCE_MAP, execute=execute)
+    values = programs["checked-values"]
     if not debug_image(values.read_bytes())[2]:
         raise AssertionError("the checked type table is absent from the linked PE")
     mismatched = work / "wrong-symbols"
@@ -58,46 +105,80 @@ def check(args, compiler, kind, work, target, execute):
     rejected = lldb(args, alien_program, "breakpoint set -f main.dew -l 7")
     if "no locations" not in rejected:
         raise AssertionError(rejected)
-    repeat = work / "rebuild"
-    repeat.mkdir()
-    bundle(compiler, kind, target, repeat, "debuggee", (MAIN, BUMP))
-    if (repeat / "debuggee.zip").read_bytes() != (work / "debuggee.zip").read_bytes():
-        raise AssertionError("Windows debug bundle changed across temporary build paths")
     if kind == "dew":
-        tasks = bundle(compiler, kind, target, work, "scoped-tasks", (SOURCES / "tasks.dew",))
+        tasks = programs["scoped-tasks"]
         stops = lldb(args, tasks, "breakpoint set -f tasks.dew -l 3", "breakpoint set -n dd_debug_task_entry",
                      "breakpoint list 1")
         if "no locations" in stops or "tasks.dew" not in stops or "Breakpoint 2:" not in stops:
             raise AssertionError(stops)
+        worker = programs["worker"]
+        stop = lldb(args, worker, "breakpoint set -n dh_task_rendezvous")
+        if "no locations" in stop or "Breakpoint 1:" not in stop:
+            raise AssertionError(stop)
         if execute:
-            check_tasks(args.lldb, tasks)
+            for workers in (0, 1, 2):
+                env = os.environ | {"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"}
+                result = subprocess.run((tasks,), env=env, timeout=TIMEOUT, capture_output=True)
+                expect((result.returncode, result.stdout, result.stderr), (42, b"", b""))
+            check_tasks(args.lldb, tasks, settings=SOURCE_SETTINGS)
+            check_worker_frame(args.lldb, worker)
     if execute:
-        cli_check(args.lldb, program, columns=False)
-        dap_check(args.adapter, program)
-        check_arrays(args.lldb, values)
-        failure = bundle(compiler, kind, target, work, "checked-failure", (SOURCES / "failure.dew",))
-        check_failure(args.lldb, failure)
+        cli_check(args.lldb, program, columns=False, settings=SOURCE_SETTINGS)
+        dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
+        check_arrays(args.lldb, values, settings=SOURCE_SETTINGS)
+        check_failure(args.lldb, programs["checked-failure"])
     print(f"{target} {kind}: PDB ID, source stops, local scopes, checked descriptor and PE unwind passed"
           + ("; native checked inspection passed" if execute else " (cross-link only)"))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    executable = ".exe" if platform.system() == "Windows" else ""
+    windows = native_host_os() == "windows"
+    executable = ".exe" if windows else ""
     parser.add_argument("--bootstrap", default=ROOT / f"build/dewdrop{executable}", type=Path)
     parser.add_argument("--compiler", default=ROOT / f"build/dewdrop-dew{executable}", type=Path)
-    parser.add_argument("--arch", choices=("x86_64", "aarch64"), action="append")
+    parser.add_argument("--arch", choices=ARCHITECTURES, action="append")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--output", type=Path, help="build portable debug bundles into a new directory")
+    mode.add_argument("--verify-artifacts", type=Path, help="check bundles produced by --output")
+    parser.add_argument("--native", action="store_true", help="require process execution on a matching Windows host")
     parser.add_argument("--lldb", default="lldb")
     parser.add_argument("--adapter", default="lldb-dap")
     parser.add_argument("--pdbutil", default="llvm-pdbutil")
     parser.add_argument("--readobj", default="llvm-readobj")
+    parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"), help="compiler for the worker probe provider")
     args = parser.parse_args()
-    native = {"AMD64": "x86_64", "ARM64": "aarch64"}.get(platform.machine().upper())
-    for arch in args.arch or ("x86_64", "aarch64"):
-        for compiler, kind in ((args.bootstrap, "bootstrap"), (args.compiler, "dew")):
-            with tempfile.TemporaryDirectory(prefix="dew-windows-debug-") as directory:
-                check(args, compiler, kind, Path(directory), f"windows-{arch}",
-                      platform.system() == "Windows" and native == arch)
+    host_arch = native_host_arch()
+    native = host_arch if windows and host_arch in ARCHITECTURES else None
+    if args.native and (args.output or not native or args.arch and any(arch != native for arch in args.arch)):
+        parser.error("--native requires a matching Windows host and an execution test")
+    arches = args.arch or ((native,) if args.native else ARCHITECTURES)
+    compilers = {"bootstrap": args.bootstrap, "dew": args.compiler}
+    if args.output:
+        output = args.output.resolve()
+        if output.exists():
+            parser.error("--output must be a new directory")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".dew-windows-stage-", dir=output.parent) as temporary:
+            staged = Path(temporary) / "artifacts"
+            for arch in arches:
+                target = f"windows-{arch}"
+                for kind, compiler in compilers.items():
+                    stage(compiler, kind, target, staged / target / kind, args.clang)
+            staged.rename(output)
+        print(f"Windows debug acceptance bundles written to {output}")
+        return
+    for arch in arches:
+        target = f"windows-{arch}"
+        for kind, compiler in compilers.items():
+            with tempfile.TemporaryDirectory(prefix="dew-windows-debug-") as temporary:
+                work = Path(temporary)
+                if args.verify_artifacts:
+                    artifacts = args.verify_artifacts / target / kind
+                else:
+                    artifacts = work / "artifacts"
+                    stage(compiler, kind, target, artifacts, args.clang)
+                check(args, kind, artifacts, work, target, native == arch)
 
 
 if __name__ == "__main__":

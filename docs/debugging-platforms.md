@@ -9,7 +9,7 @@ Linux x86-64 remains the qualified first usable slice. Other platform rows recor
 | Linux AArch64 scoped tasks | Dew | Nested inline parent and child contexts, task entry and bounded history with zero workers. LLDB stops on a real guest worker, selects its Dew frame and reads the worker's checked array. The fixture exits successfully with 0, 1 and 2 workers under QEMU | Native thread stop and task frame inspection on an AArch64 runner |
 | Linux RV64 | Bootstrap | Linux QEMU user mode with LP64D and 128-bit RVV, DWARF verification, stock LLDB and lldb-dap source/value tests, checked fault code 38 before exit and relocated arrays | Real-host process control and installation. Scoped tasks remain unsupported |
 | macOS x86-64 and AArch64 | Bootstrap and Dew | Cross-assembled application and runtime objects, verified DWARF, dSYM UUID pairing, unwind records, runtime inspection descriptor, and source breakpoint resolution in Linux-hosted LLDB | Native SDK link, execution, signing, launch and attach, checked-value runtime inspection, callback and installation tests |
-| Windows x86-64 and AArch64 applications | Bootstrap and Dew | Cross-linked PE/PDB archives, GUID and age pairing, native unwind tables, source and lexical ranges, checked type and runtime descriptors, and task breakpoint resolution in Linux-hosted LLDB | Native execution, breakpoint and process control, runtime values and worker stops, callback and installation tests. The AArch64 compiler driver remains outside the release matrix |
+| Windows x86-64 and AArch64 applications | Bootstrap and Dew | Portable PE/PDB archives, GUID and age pairing, native unwind tables, mapped source and lexical ranges, checked type and runtime descriptors, and task and worker breakpoint resolution in Linux-hosted LLDB | Native execution, breakpoint and process control, runtime values and worker stops, callback and installation tests. The AArch64 compiler driver remains outside the release matrix |
 
 The Linux tests used LLVM and LLDB 23.1.3 and QEMU 11.1.2. They use a private Unix socket for each guest and assert the caller frame at callee entry, after the first prologue instruction and at return. The Bootstrap compiler's owner-callback fixture also stops at those points in the native indirect-call bridge and inside the callback. LLDB reads the original Dew caller's local through the bridge on Linux x86-64 and on AArch64 and RV64 under QEMU. The bridge's Mach-O CFI and Windows unwind records passed object and link checks. Native desktop callback execution remains undecided.
 
@@ -21,6 +21,15 @@ python3 scripts/check_debug_bundle.py
 ```
 
 On an AArch64 or RV64 Linux runner, add `--native` to use local process control. Run the Mach-O suite on a macOS runner with its SDK and one of `--arch x86_64` or `--arch aarch64` to add linked source stepping, checked values and task tests. On other hosts the harness stages real Dew Mach-O objects and cross-links them using dynamic lookup for the unavailable system library. The Windows suite adds linked source stepping and checked runtime tests when its target matches the Windows runner.
+
+Build the Windows acceptance artifacts on a machine with both compilers, then copy the output directory to the target runner. The replay uses the matching checkout for source files and remaps the recorded fixture root. Native replay requires a matching Windows host, LLDB with its Python bindings, lldb-dap, and the PDB inspection tools.
+
+```sh
+python3 scripts/check_windows_debug.py --arch aarch64 --output build/windows-debug-tests
+python3 scripts/check_windows_debug.py --native --verify-artifacts build/windows-debug-tests
+```
+
+The replay verifies the architecture and PE/PDB identity before using the debugger. Its native checks cover source stepping, checked failure and array reads, task runs with zero, one, and two workers, and frame inspection on a separate worker. Artifact verification also works on Linux for static checks.
 
 To build a Linux AArch64 or RV64 module for the command line, pass `--platform linux-aarch64` or `--platform linux-riscv64` to `scripts/build_debug.py`. Choose `--compiler-kind bootstrap` for RV64. Use `--debug-runtime inspect` for checked values and the pre-exit failure hook.
 

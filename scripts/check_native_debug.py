@@ -28,16 +28,16 @@ def cli_start(connect):
     return (connect, "continue") if connect else ("run",)
 
 
-def dap_start(client, program, connect):
-    common = dict(program=str(program), cwd=str(ROOT), stopOnEntry=False, initCommands=SETTINGS)
+def dap_start(client, program, connect, settings=()):
+    common = dict(program=str(program), cwd=str(ROOT), stopOnEntry=False, initCommands=[*SETTINGS, *settings])
     if connect:
         return client.send("attach", **common, attachCommands=[connect])
     return client.send("launch", **common, disableASLR=False)
 
 
-def cli_check(lldb, program, connect=None, *, columns=True):
+def cli_check(lldb, program, connect=None, *, columns=True, settings=()):
     actions = (
-        *SETTINGS,
+        *SETTINGS, *settings,
         "breakpoint set -f main.dew -l 2", "breakpoint set -f main.dew -l 6",
         *cli_start(connect), "frame variable",
         "next", "frame variable",
@@ -97,12 +97,12 @@ def cli_check(lldb, program, connect=None, *, columns=True):
         raise AssertionError("the callee local was visible before initialization")
 
 
-def dap_check(adapter, program, connect=None):
+def dap_check(adapter, program, connect=None, *, settings=()):
     with subprocess.Popen((adapter,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=ROOT) as process:
         client = DapClient(process)
         try:
             client.request("initialize", adapterID="lldb-dap", linesStartAt1=True, columnsStartAt1=True)
-            launch = dap_start(client, program, connect)
+            launch = dap_start(client, program, connect, settings)
             client.event("initialized")
             reply = client.request("setBreakpoints", source={"path": str(MAIN)},
                                    breakpoints=[{"line": 2}, {"line": 6}])

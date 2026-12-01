@@ -15,9 +15,9 @@ from link_native import FORMATS, ROOT, object_sections
 from native_link import C_FLAGS
 
 
-def lldb_check(lldb, program, actions, checks, *, status=42):
+def lldb_check(lldb, program, actions, checks, *, status=42, settings=()):
     imports = f"import sys; sys.path.insert(0, {str(ROOT / 'scripts')!r}); import check_runtime_lldb"
-    commands = (*SETTINGS, f"script {imports}", *actions)
+    commands = (*SETTINGS, *settings, f"script {imports}", *actions)
     commands = [f"script check_runtime_lldb.check(lldb.debugger, {item[1:]!r})" if item.startswith("@") else item
                 for item in commands]
     options = [element for command in commands for element in ("-o", command)]
@@ -89,13 +89,13 @@ def arrays(compiler, kind, lldb, work):
     check_arrays(lldb, program)
 
 
-def check_arrays(lldb, program, connect=None):
+def check_arrays(lldb, program, connect=None, *, settings=()):
     actions = (
         source_breakpoint("runtime_values.dew", 2), *cli_start(connect), "@array-before", "breakpoint delete 1",
         "breakpoint set --name dd_debug_update_end", "continue", "@array-update", "breakpoint delete 2",
         source_breakpoint("runtime_values.dew", 8), "continue", "@array-after", "continue",
     )
-    lldb_check(lldb, program, actions, ("array-before", "array-update", "array-after"))
+    lldb_check(lldb, program, actions, ("array-before", "array-update", "array-after"), settings=settings)
 
 
 def roots_and_code(compiler, lldb, work):
@@ -147,7 +147,7 @@ def tasks(compiler, lldb, work):
     check_tasks(lldb, program)
 
 
-def check_tasks(lldb, program, connect=None):
+def check_tasks(lldb, program, connect=None, *, settings=()):
     actions = (
         "settings set target.env-vars DEW_TASK_WORKERS=0 DEW_TASK_QUEUE=1",
         "breakpoint set --name debug_task_parent", *cli_start(connect), "@task-updating", "breakpoint delete 1",
@@ -158,7 +158,15 @@ def check_tasks(lldb, program, connect=None):
         "breakpoint set --name dd_debug_task_entry", "continue", "@task-entry", "breakpoint delete 6",
         source_breakpoint("tasks.dew", 21), "continue", "@task-history", "continue",
     )
-    lldb_check(lldb, program, actions, ("task-updating", "task-announced", "task-entry", "nested-inline", "task-history"))
+    lldb_check(lldb, program, actions, ("task-updating", "task-announced", "task-entry", "nested-inline", "task-history"),
+               settings=settings)
+
+
+def check_worker_frame(lldb, program, connect=None):
+    actions = ("settings set target.env-vars DEW_TASK_WORKERS=1 DEW_TASK_QUEUE=1",
+               "breakpoint set --name dh_task_rendezvous", *cli_start(connect),
+               "@worker-frame", "breakpoint delete 1", "continue")
+    lldb_check(lldb, program, actions, ("worker-frame",))
 
 
 def worker_probes(compiler, lldb, clang, work):
@@ -179,9 +187,7 @@ def worker_probes(compiler, lldb, clang, work):
     compile_probe("fixtures/scoped-task-probe.dew", "scripts/native_task_probe.c", "two-workers", 2,
                   "-DPROBE_WORKERS=2")
     compile_probe("fixtures/checked/task-records.dew", "fixtures/checked/task-records.c", "records", 1)
-    actions = ("settings set target.env-vars DEW_TASK_WORKERS=1 DEW_TASK_QUEUE=1",
-               "breakpoint set --name dh_task_rendezvous", "run", "@worker-frame", "breakpoint delete 1", "continue")
-    lldb_check(lldb, one, actions, ("worker-frame",))
+    check_worker_frame(lldb, one)
 
 
 def main():
