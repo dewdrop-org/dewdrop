@@ -88,6 +88,13 @@ Pending breakpoints update when a matching module loads. Run
 and parameter types of generic instances. DAP clients can page through a
 single breakpoint's locations with `dewdrop/breakpointInstances`.
 
+Statement stepping visits each executable action on a shared source line,
+including successive loop iterations and the next caller action after a
+return. Explicit line stepping groups the actions on that line. User
+breakpoints and exceptions can interrupt either mode. On an interruption
+the adapter discards its pending step before accepting another resume
+request. [LLDB stepping plans](https://lldb.llvm.org/use/tutorial.html#controlling-your-program)
+
 Restart launches a new process with the session's breakpoint definitions
 and fresh hit counts, frames and values. An attach session can detach
 while preserving the target. On Linux x86-64, losing the editor connection

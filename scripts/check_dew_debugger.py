@@ -158,6 +158,62 @@ def source_steps(program):
         finish(client, 75)
 
 
+def statement_steps(program):
+    source = "statement_steps.dew"
+    with adapter() as (_, client):
+        prepare(client, program)
+        point, = breakpoints(client, source, {"line": 7, "column": 5})
+        expect((point["verified"], point["column"]), (True, 5))
+        start(client)
+        thread = stopped(client, "breakpoint")["threadId"]
+
+        def values_at(function, row, column, variables):
+            snapshot = frame(client, thread, function, row)
+            expect(snapshot["column"], column)
+            expect(client.values(snapshot), variables)
+
+        def step(command, function, row, column, **variables):
+            request_and_stop(client, command, "step", threadId=thread)
+            values_at(function, row, column, {name: str(value) for name, value in variables.items()})
+
+        values_at("main", 7, 5, {})
+        step("next", "main", 7, 23, state=7)
+        step("next", "main", 7, 45, state=9)
+        step("stepIn", "add", 2, 5, input=9)
+        step("stepOut", "main", 7, 65, state=10)
+        step("next", "main", 8, 5, state=11)
+        step("next", "main", 9, 5, state=11, index=0)
+        step("next", "main", 9, 26, state=11, index=0)
+        user, = breakpoints(client, source, {"line": 9, "column": 49})
+        stopped_at_user = request_and_stop(client, "next", "breakpoint", threadId=thread)
+        expect(stopped_at_user["hitBreakpointIds"], [user["id"]])
+        values_at("main", 9, 49, {"state": "11", "index": "0"})
+        expect(breakpoints(client, source), [])
+        step("next", "main", 9, 26, state=11, index=1)
+        step("next", "main", 9, 49, state=12, index=1)
+        step("next", "main", 10, 5, state=12, index=2)
+        step("stepIn", "add", 2, 5, input=12)
+        step("stepOut", "main", 13, 5, state=12, index=2, answer=13)
+        client.request("continue", threadId=thread)
+        finish(client, 42)
+
+    with adapter() as (_, client):
+        prepare(client, program)
+        points = breakpoints(client, source, {"line": 7, "column": 5}, {"line": 17, "column": 38})
+        expect([entry["verified"] for entry in points], [True, True])
+        start(client)
+        thread = stopped(client, "breakpoint")["threadId"]
+        request_and_stop(client, "next", "step", threadId=thread, granularity="line")
+        values_at("main", 8, 5, {"state": "11"})
+        stop = request_and_stop(client, "continue", "breakpoint", threadId=thread)
+        expect(stop["hitBreakpointIds"], [points[1]["id"]])
+        values_at("climb", 17, 38, {"input": "3"})
+        expect(breakpoints(client, source), [])
+        step("next", "climb", 17, 74, input=3, previous=2)
+        client.request("continue", threadId=thread)
+        finish(client, 42)
+
+
 def generic_breakpoints(program):
     source = "generic_breakpoints.dew"
     with adapter() as (_, client):
@@ -498,6 +554,10 @@ def main():
             build(compiler.resolve(), kind, binary, sources=(SOURCES / "generic_breakpoints.dew",))
             generic_breakpoints(binary)
             print(f"Dew DAP {kind} exact source and generic instance breakpoints passed")
+            statements = work / f"{kind}-statement-steps"
+            build(compiler.resolve(), kind, statements, sources=(SOURCES / "statement_steps.dew",))
+            statement_steps(statements)
+            print(f"Dew DAP {kind} same-line statements, loop iterations, and multi-line call stepping passed")
         late_breakpoint(args.compiler.resolve(), work)
         print("Dew DAP pending breakpoint resolved when a native module loaded")
         failed_attach(work / "pause")

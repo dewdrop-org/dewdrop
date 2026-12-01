@@ -133,6 +133,7 @@ class Adapter:
         self.breakpoints = {}
         self.groups = {}
         self.internal = {}
+        self.statement_breakpoints = set()
         self.checked_exceptions = True
         self.exception = None
         self.pause_pending = False
@@ -737,6 +738,41 @@ class Adapter:
         line = frame.GetLineEntry()
         return frame.GetCFA(), line.GetFileSpec().fullpath, line.GetLine(), line.GetColumn()
 
+    def watch_statement_locations(self, thread, frame):
+        # LLDB's native stepping can traverse all the entries on one source
+        # line in a single operation. Catch actual entries on that line, in
+        # either direction through the control-flow graph.
+        if frame.GetCFA() in (0, self.lldb.LLDB_INVALID_ADDRESS) or not self.user_source(frame):
+            return
+        function = frame.GetFunction()
+        unit = frame.GetCompileUnit()
+        if not function.IsValid() or not unit.IsValid():
+            return
+        current = frame.GetLineEntry()
+        source, row = current.GetFileSpec(), current.GetLine()
+        first = function.GetStartAddress().GetFileAddress() + function.GetPrologueByteSize()
+        end = function.GetEndAddress().GetFileAddress()
+        addresses = {}
+        for index in range(unit.GetNumLineEntries()):
+            line = unit.GetLineEntryAtIndex(index)
+            if line.GetLine() != row or line.GetFileSpec() != source:
+                continue
+            address = line.GetStartAddress()
+            pc = address.GetFileAddress()
+            if first <= pc < end and pc < line.GetEndAddress().GetFileAddress():
+                addresses[pc] = address
+        if len(addresses) < 2:
+            return
+        for address in addresses.values():
+            breakpoint = self.target.BreakpointCreateBySBAddress(address)
+            if not breakpoint.IsValid() or not breakpoint.GetNumLocations():
+                if breakpoint.IsValid():
+                    self.target.BreakpointDelete(breakpoint.GetID())
+                self.cancel_plan()
+                raise RequestError("LLDB could not watch the Dew statement location")
+            breakpoint.SetThreadID(thread.GetThreadID())
+            self.statement_breakpoints.add(breakpoint.GetID())
+
     def task_root(self, thread):
         runtime = self.inspector.runtime
         frame = thread.GetFrameAtIndex(0)
@@ -800,8 +836,11 @@ class Adapter:
             self.begin_resume()
             self.resume_status(self.process.Continue(), "LLDB could not follow Dew task completion")
         else:
-            caller = thread.GetFrameAtIndex(1) if command == "stepOut" else None
-            self.plan = (command, thread_id, self.position(caller) if caller and caller.IsValid() else None, 0)
+            frame = thread.GetFrameAtIndex(1 if command == "stepOut" else 0)
+            position = self.position(frame) if frame.IsValid() else None
+            self.plan = (command, thread_id, position, 0)
+            if frame.IsValid() and arguments.get("granularity", "statement") == "statement":
+                self.watch_statement_locations(thread, frame)
             self.begin_resume()
             error = self.lldb.SBError()
             if command == "next":
@@ -832,9 +871,21 @@ class Adapter:
         return {}
 
     def cancel_plan(self):
+        plan = self.plan
         self.plan = None
+        for key in self.statement_breakpoints:
+            self.target.BreakpointDelete(key)
+        self.statement_breakpoints.clear()
         for role in ("task-spawn", "task-entry", "task-body", "task-complete"):
             self.remove_internal(role)
+        if plan is not None and len(plan) == 4 and self.process.GetState() == self.lldb.eStateStopped:
+            thread = self.process.GetThreadByID(plan[1])
+            if thread.IsValid():
+                # An interrupted LLDB step may still be queued. Index zero
+                # is the base plan. There may be no remaining user step.
+                result = self.lldb.SBCommandReturnObject()
+                context = self.lldb.SBExecutionContext(thread)
+                self.debugger.GetCommandInterpreter().HandleCommand("thread plan discard 1", context, result)
 
     def disconnect(self, arguments, _):
         if self.process and self.process.IsValid() and self.state != "exited":
@@ -988,6 +1039,11 @@ class Adapter:
                         return "step", "Dew task completed" if role == "task-complete" else "spawned Dew task", []
                 except (ValueError, OSError) as error:
                     return "step", str(error), []
+        if self.statement_breakpoints.intersection(ids) and self.plan is not None:
+            _, thread_id, previous, _ = self.plan
+            if previous is not None and thread.GetThreadID() == thread_id and frame.GetCFA() == previous[0]:
+                # An exact statement stop requires no caller-line follow-up.
+                return "step", None, []
         return None
 
     def complete_source_step(self, thread):
@@ -1058,7 +1114,7 @@ class Adapter:
             reasons.append((self.process.GetSelectedThread(), "pause", "partial native stop", []))
         order = {"exception": 0, "breakpoint": 1, "entry": 2, "pause": 3, "step": 4}
         thread, reason, message, hit = min(reasons, key=lambda item: order[item[1]])
-        if reason == "step" and not message and all_stopped and self.complete_source_step(thread):
+        if reason == "step" and message == "" and all_stopped and self.complete_source_step(thread):
             return
         self.cancel_plan()
         self.state = "stopped"
