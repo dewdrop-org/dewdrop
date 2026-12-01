@@ -76,7 +76,7 @@ def check_wasm(args, work, runtime):
     config.wasm_multi_memory = True
     engine = wasmtime.Engine(config)
 
-    def build(fixture, *options):
+    def build(fixture, *options, engine=engine):
         name = Path(fixture).stem
         raw = work / f"{name}.wasm"
         linked = work / f"{name}-command.wasm"
@@ -93,7 +93,20 @@ def check_wasm(args, work, runtime):
             assert run(module, mode) == (70, b"", TRAP)
     for fixture in ("growable-arrays.dew", *BYTE_PROBES):
         assert run_wasi(engine, build(fixture), work) == (42, b"", b"")
-    assert run_wasi(engine, build("checked/utf8.dew", "-Dvectors_enabled=false"), work) == (42, b"", b"")
+    scalar_config = wasmtime.Config()
+    scalar_config.wasm_multi_memory = True
+    scalar_config.wasm_relaxed_simd = False
+    scalar_config.wasm_simd = False
+    scalar_engine = wasmtime.Engine(scalar_config)
+    scalar_fixture = build("checked/utf8.dew", "-Dvectors_enabled=false", engine=scalar_engine)
+    assert run_wasi(scalar_engine, scalar_fixture, work) == (42, b"", b"")
+    try:
+        build("checked/utf8.dew", engine=scalar_engine)
+    except wasmtime.WasmtimeError as error:
+        if "simd" not in str(error).lower():
+            raise
+    else:
+        raise AssertionError("default UTF-8 runtime did not require SIMD")
     print("WASI Preview 1 and Facet: compiled, linked and executed")
 
 
