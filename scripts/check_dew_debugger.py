@@ -202,7 +202,7 @@ def source_steps(program, source_map=()):
         loaded = client.request("loadedSources")["sources"]
         source = next(item for item in loaded if item["path"] == str(SOURCES / "main.dew"))
         contents = client.request("source", sourceReference=source["sourceReference"])["content"]
-        expect(contents, (SOURCES / "main.dew").read_text())
+        expect(contents, (SOURCES / "main.dew").read_bytes().decode("utf-8"))
         expect(client.request("modules", startModule=0, moduleCount=1)["modules"][0]["path"], str(program))
         expect(breakpoints(client, "main.dew"), [])
         function, = client.request("setFunctionBreakpoints", breakpoints=[{"name": "bump", "condition": "input == 25"}])["breakpoints"]
