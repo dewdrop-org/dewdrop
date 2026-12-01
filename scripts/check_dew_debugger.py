@@ -2,7 +2,7 @@
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from io import BytesIO
 import json
 import os
@@ -873,7 +873,7 @@ def watch_exit(pid):
             _winapi.CloseHandle(process)
         return
     if sys.platform == "darwin":
-        with select.kqueue() as queue:
+        with closing(select.kqueue()) as queue:
             event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
             queue.control([event], 0)
             yield lambda: any(ready.fflags & select.KQ_NOTE_EXIT for ready in queue.control(None, 1, TIMEOUT))
