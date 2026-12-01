@@ -1,6 +1,7 @@
 """Check the paired PE/PDB, symbol scopes and unwind for Dew Windows output."""
 
 import argparse
+import faulthandler
 import os
 from pathlib import Path
 import re
@@ -187,6 +188,7 @@ def check(args, kind, artifacts, work, target, execute):
     if " at aggregates.dew:19" not in stops:
         raise AssertionError(stops)
     if execute:
+        print(f"{target} {kind}: checking native instruction unwind and Dew source and value behavior")
         check_instruction_frames(args.lldb, program, settings=SOURCE_SETTINGS)
         source_steps(program, SOURCE_MAP)
         cli_values(args.lldb, scalar_program, settings=SOURCE_SETTINGS, windows=True)
@@ -194,7 +196,9 @@ def check(args, kind, artifacts, work, target, execute):
         source_values(scalar_program, SOURCE_MAP)
         compound_values(aggregates, SOURCE_MAP)
         run_entry(entry, SOURCE_MAP)
+        print(f"{target} {kind}: checking native arguments, environment, working directory and redirected input")
         launch_settings(launch)
+        print(f"{target} {kind}: checking native restart, disconnect and editor loss")
         restart_and_disconnect(program, SOURCE_MAP)
         editor_loss(program, SOURCE_MAP)
     values = programs["checked-values"]
@@ -275,6 +279,7 @@ def check(args, kind, artifacts, work, target, execute):
             check_callback_bridge(args.lldb, callback, settings=SOURCE_SETTINGS, require_eh_frame=False)
             failed_attach(program)
             mismatched_attach(attach, program, SOURCE_MAP)
+            print(f"{target} {kind}: checking native attach, pause and detach during host I/O")
             check_attach_wait(attach, SOURCE_MAP)
             output_bytes(programs["output"])
             hardware_fault(fault, SOURCE_MAP, exception_id="native.0xc000001d")
@@ -336,7 +341,14 @@ def main():
                 else:
                     artifacts = work / "artifacts"
                     stage(compiler, kind, target, artifacts, args.clang)
-                check(args, kind, artifacts, work, target, native == arch)
+                execute = native == arch
+                if execute:
+                    faulthandler.dump_traceback_later(90, repeat=True)
+                try:
+                    check(args, kind, artifacts, work, target, execute)
+                finally:
+                    if execute:
+                        faulthandler.cancel_dump_traceback_later()
 
 
 if __name__ == "__main__":
