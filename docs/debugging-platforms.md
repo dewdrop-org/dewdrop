@@ -19,7 +19,7 @@ python3 scripts/check_windows_debug.py
 python3 scripts/check_debug_bundle.py
 ```
 
-Run the Mach-O suite on a macOS runner with its SDK and one of `--arch x86_64` or `--arch aarch64` to add a linked application launch and stepping check through LLDB and lldb-dap. On other hosts the harness stages real Dew Mach-O objects and cross-links them using dynamic lookup for the unavailable system library.
+On an AArch64 or RV64 Linux runner, add `--native` to use local process control. Run the Mach-O suite on a macOS runner with its SDK and one of `--arch x86_64` or `--arch aarch64` to add linked source stepping, checked values and task tests. On other hosts the harness stages real Dew Mach-O objects and cross-links them using dynamic lookup for the unavailable system library. The Windows suite adds linked source stepping and checked runtime tests when its target matches the Windows runner.
 
 To build a Linux AArch64 or RV64 module for the command line, pass `--platform linux-aarch64` or `--platform linux-riscv64` to `scripts/build_debug.py`. Choose `--compiler-kind bootstrap` for RV64. Use `--debug-runtime inspect` for checked values and the pre-exit failure hook.
 
@@ -30,3 +30,12 @@ Pass `--bundle --output program.zip` to publish the executable and its matching 
 Windows local locations use CodeView register-relative ranges. The PE image carries the unwind records and the PDB signature. [LLVM CodeView symbol records](https://llvm.org/docs/PDB/CodeViewSymbols.html) · [Microsoft CodeView record definitions](https://github.com/microsoft/microsoft-pdb/blob/master/include/cvinfo.h)
 
 The Windows harness rejects an unrelated PDB and compares two bundles built under different temporary directories. The Linux bundle harness extracts a split-symbol build and checks source stepping through stock LLDB and lldb-dap, plus checked array reads.
+
+## Issues found during qualification
+
+| Side | Issue | Result |
+| --- | --- | --- |
+| Compiler | Bootstrap emitted duplicate line rows for a frameless function. ARM64 PE frames placed some saved registers beyond the Windows unwind encoding. The initial Dew epilogue change also exceeded Dew's six-parameter ABI limit. | Corrected and retested with the RISC, Mach-O, Windows and release suites. |
+| Debugger service and link integration | Linux-hosted LLDB required a PDB ID stream and function-classified inspection hooks. Temporary linker paths also changed the PDB identity across builds. | Added function IDs and hook symbols, stabilized link metadata, and passed breakpoint resolution, PDB rejection and bundle reproducibility checks. |
+| Test harness | The initial tests expected one signed-byte rendering, tried to compile scoped tasks through Bootstrap, and placed raw address breakpoints before the remote module was loaded. | Normalized byte formatting, used the Dew task compiler and placed raw breakpoints after the guest connected. All affected tests passed. |
+| Test environment | The local machine runs Linux x86-64. Desktop execution, signing, attach, callback behavior and installation require the corresponding OS runners. | Undecided. |

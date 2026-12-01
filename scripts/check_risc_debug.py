@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import platform as system_platform
 import re
 import subprocess
 import tempfile
@@ -19,6 +20,9 @@ from native_link import C_FLAGS
 
 @contextmanager
 def guest(emulator, cpu, program, status, *, workers=None, failure=False):
+    if emulator is None:
+        yield None
+        return
     with tempfile.TemporaryDirectory(prefix="dew-gdb-") as directory:
         socket = Path(directory) / "guest.sock"
         environment = os.environ | ({"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"}
@@ -50,7 +54,8 @@ def check_artifact(args, program, emulator, cpu, status, cli, dap):
     verified = run(args.dwarfdump, "--verify", program, capture_output=True, text=True)
     if "No errors." not in verified.stdout:
         raise AssertionError(verified.stdout)
-    expect(subprocess.run((emulator, *cpu, program), timeout=TIMEOUT).returncode, status)
+    command = (emulator, *cpu, program) if emulator else (program,)
+    expect(subprocess.run(command, timeout=TIMEOUT).returncode, status)
     with guest(emulator, cpu, program, status) as connect:
         cli(args.lldb, program, connect)
     with guest(emulator, cpu, program, status) as connect:
@@ -64,7 +69,8 @@ def check_frames(lldb, program, connect):
     returned = re.search(r"(0x[0-9a-f]+)\]? <\+\d+>:\s+ret(?:\s|$)", disassembly)
     if entry is None or returned is None:
         raise AssertionError(disassembly)
-    actions = (*SETTINGS, connect, f"breakpoint set -a {entry[1]}", f"breakpoint set -a {returned[1]}",
+    launch = connect or "process launch --stop-at-entry"
+    actions = (*SETTINGS, launch, f"breakpoint set -a {entry[1]}", f"breakpoint set -a {returned[1]}",
                "continue", "thread backtrace", "stepi", "thread backtrace", "continue",
                "thread backtrace", "breakpoint delete 1 2", "continue")
     options = [part for command in actions for part in ("-o", command)]
@@ -76,15 +82,17 @@ def check_frames(lldb, program, connect):
         raise AssertionError(output)
 
 
-def check_worker(args, compiler, work):
+def check_worker(args, compiler, work, emulator):
     provider = work / "worker.o"
     run(args.clang, "--target=aarch64-linux-gnu", *C_FLAGS, "-DPROBE_WORKERS=1",
         "-fno-omit-frame-pointer", "-funwind-tables", "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
     program = work / "worker"
     build(compiler, "dew", program, "--debug-runtime", "inspect", "--link-object", provider,
           sources=(ROOT / "fixtures/scoped-task-probe.dew",), platform="linux-aarch64")
-    with guest(args.qemu_aarch64, (), program, 42, workers=1) as connect:
-        actions = ("breakpoint set --name dh_task_rendezvous", connect, "continue",
+    with guest(emulator, (), program, 42, workers=1) as connect:
+        launch = (connect, "continue") if connect else ("run",)
+        actions = ("settings set target.env-vars DEW_TASK_WORKERS=1 DEW_TASK_QUEUE=1",
+                   "breakpoint set --name dh_task_rendezvous", *launch,
                    "@worker-frame", "breakpoint delete 1", "continue")
         lldb_check(args.lldb, program, actions, ("worker-frame",))
 
@@ -99,6 +107,7 @@ def main():
     parser.add_argument("--adapter", default="lldb-dap")
     parser.add_argument("--dwarfdump", default="llvm-dwarfdump")
     parser.add_argument("--clang", default="clang")
+    parser.add_argument("--native", action="store_true", help="use local Linux process control on AArch64 or RV64")
     args = parser.parse_args()
     targets = (
         ("linux-aarch64", args.qemu_aarch64, (), args.bootstrap, "bootstrap"),
@@ -106,6 +115,11 @@ def main():
         ("linux-riscv64", args.qemu_riscv64, ("-cpu", "rv64,v=true,vext_spec=v1.0,vlen=128,elen=64"),
          args.bootstrap, "bootstrap"),
     )
+    if args.native:
+        host = f"{system_platform.system().lower()}-{system_platform.machine()}"
+        targets = tuple((target, None, (), compiler, kind) for target, _, _, compiler, kind in targets if target == host)
+        if not targets:
+            parser.error("--native requires an AArch64 or RV64 Linux host")
     with tempfile.TemporaryDirectory(prefix="dewdrop-risc-debug-") as directory:
         for platform, emulator, cpu, compiler, kind in targets:
             source = Path(directory) / f"{platform}-{kind}-source"
@@ -127,10 +141,11 @@ def main():
                 build_profile(compiler, kind, tasks, "tasks.dew", platform=platform)
                 for workers in (0, 1, 2):
                     env = os.environ | {"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"}
-                    expect(subprocess.run((emulator, *cpu, tasks), env=env, timeout=TIMEOUT).returncode, 42)
+                    command = (emulator, *cpu, tasks) if emulator else (tasks,)
+                    expect(subprocess.run(command, env=env, timeout=TIMEOUT).returncode, 42)
                 with guest(emulator, cpu, tasks, 42, workers=0) as connect:
                     check_tasks(args.lldb, tasks, connect)
-                check_worker(args, compiler, Path(directory))
+                check_worker(args, compiler, Path(directory), emulator)
             print(f"{platform} {kind}: checked failure, array relocation and applicable task checks passed")
 
 

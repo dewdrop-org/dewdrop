@@ -12,7 +12,7 @@ from build_self_host import write_debug_source_package
 from check_debug_bundle import bundle, configure_source_breakpoints
 from check_debug_probe import expect, run
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
-from check_native_runtime import check_failure
+from check_native_runtime import check_arrays, check_failure, check_tasks
 from debug_runtime_layout import MAGIC
 from link_native import ROOT
 
@@ -73,8 +73,13 @@ def check(args, work, compiler, kind, arch, native):
     if native:
         cli_check(args.lldb, program)
         dap_check(args.adapter, program)
+        values = bundle(compiler, kind, target, work, "checked-values", (SOURCES / "runtime_values.dew",))
+        check_arrays(args.lldb, values)
         failure = bundle(compiler, kind, target, work, "checked-failure", (SOURCES / "failure.dew",))
         check_failure(args.lldb, failure)
+        if kind == "dew":
+            tasks = bundle(compiler, kind, target, work, "scoped-tasks", (SOURCES / "tasks.dew",))
+            check_tasks(args.lldb, tasks)
     print(f"{target} {kind}: Mach-O DWARF, dSYM UUID, locations, unwind and breakpoint resolution passed"
           + ("; native LLDB and DAP execution passed" if native else " (cross-link only)"))
 

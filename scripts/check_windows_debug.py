@@ -9,7 +9,7 @@ import tempfile
 
 from check_debug_bundle import build_package, bundle, configure_source_breakpoints
 from check_debug_probe import run
-from check_native_debug import MAIN, BUMP, SOURCES
+from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_failure, check_tasks
 from debug_runtime_layout import MAGIC
 from native_image import debug_image
@@ -72,6 +72,8 @@ def check(args, compiler, kind, work, target, execute):
         if execute:
             check_tasks(args.lldb, tasks)
     if execute:
+        cli_check(args.lldb, program, columns=False)
+        dap_check(args.adapter, program)
         check_arrays(args.lldb, values)
         failure = bundle(compiler, kind, target, work, "checked-failure", (SOURCES / "failure.dew",))
         check_failure(args.lldb, failure)
@@ -86,6 +88,7 @@ def main():
     parser.add_argument("--compiler", default=ROOT / f"build/dewdrop-dew{executable}", type=Path)
     parser.add_argument("--arch", choices=("x86_64", "aarch64"), action="append")
     parser.add_argument("--lldb", default="lldb")
+    parser.add_argument("--adapter", default="lldb-dap")
     parser.add_argument("--pdbutil", default="llvm-pdbutil")
     parser.add_argument("--readobj", default="llvm-readobj")
     args = parser.parse_args()

@@ -35,7 +35,7 @@ def dap_start(client, program, connect):
     return client.send("launch", **common, disableASLR=False)
 
 
-def cli_check(lldb, program, connect=None):
+def cli_check(lldb, program, connect=None, *, columns=True):
     actions = (
         *SETTINGS,
         "breakpoint set -f main.dew -l 2", "breakpoint set -f main.dew -l 6",
@@ -71,6 +71,8 @@ def cli_check(lldb, program, connect=None):
     )
     remaining = output
     for pattern in expected_frames:
+        if not columns:
+            pattern = re.sub(r":([0-9]+)$", r"(?::\1)?(?!\d)", pattern)
         match = re.search(pattern, remaining)
         if match is None:
             raise AssertionError(f"missing {pattern!r}:\n{output}")
@@ -114,7 +116,7 @@ def dap_check(adapter, program, connect=None):
             def stack(*expected):
                 frames = client.request("stackTrace", threadId=thread_id)["stackFrames"]
                 for frame, (function, path, row) in zip(frames[:len(expected)], expected, strict=True):
-                    expect(frame["name"].split("(")[0], function)
+                    expect(frame["name"].split("(")[0].removeprefix("dw_"), function)
                     expect(Path(frame["source"]["path"]).resolve(), path)
                     expect(frame["line"], row)
                 return frames
