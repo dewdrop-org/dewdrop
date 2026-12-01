@@ -44,7 +44,7 @@ temporary locations and their compiler smoke tests ran there.
 | --- | --- | --- | --- | --- | --- | --- |
 | Linux x86-64 | Goose, Dew | ELF | Native | Checked, stdlib, sockets, callback and code lease, native tasks | Native, rebuild and fixed point | Native package and extracted smoke |
 | Linux ARM64 | Goose, Dew | ELF | Native CI and QEMU | Checked, ABI and emitted executable probes | Native compiler and output parity | Native package and extracted smoke |
-| Linux RV64 | Goose | ELF | QEMU | Checked, foundation, instruction and cross-target probes | Unsupported | Compiler package unavailable |
+| Linux RV64 | Goose | ELF | QEMU | Checked, foundation and cross-target probes. Scoped tasks unavailable. | Unsupported | Compiler package unavailable |
 | macOS x86-64 | Goose, Dew | Native SDK | Native CI | Foundation, checked, native tasks | Native compiler and output parity | Native package and extracted smoke |
 | macOS ARM64 | Goose, Dew | Native SDK | Native CI | Foundation, checked, native tasks | Native compiler and output parity | Native package and extracted smoke |
 | Windows x86-64 | Goose, Dew | COFF and system DLL imports | Native CI | Foundation, checked, native tasks | Native compiler and output parity | Native package and extracted smoke |
@@ -90,6 +90,39 @@ pinned core after two warmups.
 | --- | ---: | ---: | ---: |
 | Zig reference | 100.42 ms | 100.24–104.03 ms | 1.57 MiB |
 | Production Dew checkpoint | 227.37 ms | 226.90–230.10 ms | 1.64 MiB |
+
+The optimized release compiler batches row appends and packs retained tapes
+in the Dew driver. The upstream Goose x86-64 emitter inlines bounded
+freestanding helpers and reduces scalar register traffic. The table below
+uses the extracted Linux x86-64 release package built by `just release-linux`
+at `b8fc8235`. The repeated run on the frozen reference inputs controls for
+changes in the compiler source. The release and the separately Dew-rebuilt
+compiler both reproduced the Zig reference's output on each input set.
+
+| Input and compiler | Median wall time | Sample range | Peak RSS observed |
+| --- | ---: | ---: | ---: |
+| Frozen source, Zig reference | 100.69 ms | 100.30–102.43 ms | 1,642,496 bytes |
+| Frozen source, Dew release | 128.62 ms | 127.04–131.88 ms | 1,900,544 bytes |
+| Current source, Zig reference | 99.79 ms | 99.66–102.45 ms | 1,638,400 bytes |
+| Current source, Dew release | 126.02 ms | 125.79–126.59 ms | 1,900,544 bytes |
+| Current source, Dew-rebuilt compiler | 215.19 ms | 214.47–222.83 ms | 1,900,544 bytes |
+
+The revised Linux release budgets are 150 ms median and 2,000,000 bytes
+peak RSS. The release met both on the frozen and current sources. The
+Dew-rebuilt compiler passed the fixed-point and memory checks and exceeded
+the wall-time budget. Its compilation path currently uses the simpler
+self-host native emitter.
+
+To measure the current source on the same core after `just release-linux`,
+run the following commands in Bash. The monitor prints elapsed nanoseconds
+and peak RSS in bytes to stderr.
+
+```bash
+cc -O2 scripts/measure_process.c -o build/measure-process
+mapfile -t dewdrop_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
+taskset -c 8 build/measure-process build/dewdrop-dew-stripped \
+    -Dtarget=wasm32-wasi "${dewdrop_sources[@]}" > build/timed.wasm
+```
 
 Other paired timings below were collected during the individual module
 ports, with equivalent release configurations for each pair. They describe

@@ -103,7 +103,7 @@ The linked command passes a no-result `_start` to the host and exposes runtime m
 | --- | --- | --- | --- | --- |
 | Linux x86-64 | ELF64 | ELF64 | Checked and native tasks, native compiler driver | Both front ends compile and link, native execution |
 | Linux AArch64 | ELF64 | ELF64 | Checked and native tasks, native compiler driver | Both compile and link, QEMU execution |
-| Linux RV64 | ELF64 | Unavailable | Checked runtime from bootstrap objects, serial tasks, no native compiler driver | Bootstrap compile and link, QEMU execution |
+| Linux RV64 | ELF64 | Unavailable | Checked runtime from bootstrap objects. Scoped tasks and native compiler driver unavailable. | Bootstrap compile and link, QEMU execution |
 | macOS x86-64 | ELF64 translated to Mach-O | Same | Checked and native tasks, compiler driver | Both compile and translate. SDK link and native execution passed in CI |
 | macOS AArch64 | ELF64 translated to Mach-O | Same | Checked and native tasks, compiler driver | Both compile and translate. SDK link and native execution passed in CI |
 | Windows x86-64 | ELF64 translated to COFF | Same | Checked and native tasks, compiler driver | Both compile and link. Local ABI and argument parser probes and native CI execution passed |
