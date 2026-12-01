@@ -19,12 +19,18 @@ independent of the checked Dew aggregate layout.
 | 76800 | 16 scratch buffers of eight U32 words each |
 | 77312 | 256 arena buffers of 256 U32 words each |
 
-A slot stores its U32 word length at offset 0, generation at 4, flags at 8,
-inline word capacity at 12, zero-extended storage address at 16, and
-allocated extent in bytes at 24. Flag bit 0 allows growth. Bit 1 records that
-a generation has been observed. A root stores its U64 address at offset 0
-and U32 count, stride, capacity, committed bytes, and reserved bytes at
-offsets 8, 12, 16, 20, and 24.
+A slot stores its U32 word length at offset 0, generation and flags at 4,
+live identity at 8, word capacity at 12, zero-extended storage address at
+16, and allocated extent in bytes at 24. The low 25 bits of the generation
+word hold the generation. Bit 30 records that it has been observed and bit
+31 allows growth. The live identity is the complement of the high word of
+the public reference, or zero when the slot has no live reference. Scratch
+restoration clears the live identity before releasing memory. Reuse advances
+the generation before issuing a new reference. Mapped capacity is the extent
+in words, saturated at the largest U32 length.
+
+A root stores its U64 address at offset 0 and U32 count, stride, capacity,
+committed bytes, and reserved bytes at offsets 8, 12, 16, 20, and 24.
 
 The owner context ends at byte 339456. Linux places its two reusable scratch
 addresses and a count directly after that context. Wasm addresses stored in

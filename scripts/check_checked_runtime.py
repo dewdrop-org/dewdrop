@@ -12,7 +12,7 @@ import wasmtime
 
 from check_foundation import verify_process
 from check_wasm_runtime import EXPECTED, run_facet, run_wasi
-from native_link import check_freestanding
+from native_link import assemble_linux, check_freestanding
 from self_host_matrix import native_host_arch
 
 
@@ -20,7 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 LINUX_PROBES = ("hard_slice.dw", "growable-arrays.dew", "review-regressions.dew")
 BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew")
+REFERENCE_PROBE = "checked/reference-lifetime.dew"
 TRAP = b"trap: assertion failed\n"
+EXPIRED = b"trap: expired array reference\n"
 
 
 def execute(*args, capture=False):
@@ -41,7 +43,7 @@ def check_native(args, work, runtime):
             if not qemu and args.require_emulators:
                 raise RuntimeError(f"missing QEMU for {target}")
             emulator = None if not qemu else (qemu,)
-        for fixture in (*LINUX_PROBES, *BYTE_PROBES):
+        for fixture in (*LINUX_PROBES, *BYTE_PROBES, REFERENCE_PROBE):
             name = Path(fixture).stem
             subdir = work / f"{target}-{name}"
             subdir.mkdir()
@@ -52,6 +54,9 @@ def check_native(args, work, runtime):
             for number, variant in enumerate(variants):
                 executable = subdir / f"program-{number}"
                 options = ("--fixture-host",) if hard else ()
+                if fixture == REFERENCE_PROBE:
+                    (host,) = assemble_linux(args.clang, target, subdir, (FIXTURES / "checked/reference-lifetime.c",))
+                    options += ("--link-object", host)
                 execute(sys.executable, ROOT / "scripts/link_native.py", f"linux-{target}", obj,
                         executable, "--clang", args.clang, "--lld", args.lld, *runtime, *options, *variant)
                 check_freestanding(execute(args.readelf, "-lWd", executable, capture=True),
@@ -62,12 +67,15 @@ def check_native(args, work, runtime):
                 if target == "riscv64" and not variant:
                     launcher += ("-cpu", "rv64,v=true,vlen=128,vext_spec=v1.0")
                 command = (*launcher, executable)
-                verify_process(command, 0 if hard else 42, EXPECTED if hard else b"")
+                verify_process(command, 0 if hard or fixture == REFERENCE_PROBE else 42, EXPECTED if hard else b"")
                 if hard:
                     for mode in ("trap", "callback-trap"):
                         verify_process((*command, mode), 70, stderr=TRAP)
                     verify_process((*command, "--stats"), 0, EXPECTED,
                                    b"root live 196672 B, committed 327680 B, reserved 327680 B, scratch extents 66048 B\n")
+                if fixture == REFERENCE_PROBE:
+                    for mode in ("trap", "callback-trap"):
+                        verify_process((*command, mode), 70, stderr=EXPIRED)
         print(f"linux-{target}: compiled and linked" + (", executed" if emulator is not None else ""))
 
 
@@ -93,6 +101,10 @@ def check_wasm(args, work, runtime):
             assert run(module, mode) == (70, b"", TRAP)
     for fixture in ("growable-arrays.dew", *BYTE_PROBES):
         assert run_wasi(engine, build(fixture), work) == (42, b"", b"")
+    references = build(REFERENCE_PROBE, "--fixture-host")
+    assert run_wasi(engine, references, work) == (0, b"", b"")
+    for mode in (1, 2):
+        assert run_wasi(engine, references, work, mode) == (70, b"", EXPIRED)
     scalar_config = wasmtime.Config()
     scalar_config.wasm_multi_memory = True
     scalar_config.wasm_relaxed_simd = False
