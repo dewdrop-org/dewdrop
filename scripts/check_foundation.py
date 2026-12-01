@@ -327,6 +327,8 @@ def check_wasm(args, compiler, self_hosted, work, facet):
             if binding.module != "os":
                 linker.define_func(binding.module, binding.name, binding.type, lambda *_: 44)
     instance = linker.instantiate(store, core_module).exports(store)
+    if instance["foundation_constant"](store, 7) != -(1 << 63):
+        raise AssertionError("freestanding constant export failed")
     for entry, message in (("foundation_oob", "out of bounds memory access"),
                            ("foundation_hardware", "unreachable")):
         try:
