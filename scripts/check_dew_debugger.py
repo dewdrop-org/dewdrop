@@ -1085,6 +1085,8 @@ def models():
     file.GetFilename.return_value = "program.exe"
     expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), None)
     expect(control(session, thread, engine.eStopReasonSignal, 5, "signal SIGTRAP", True), None)
+    expect(control(session, thread, engine.eStopReasonSignal, 5, "Windows loader breakpoint", True), "entry")
+    expect(control(session, thread, engine.eStopReasonSignal, 5, "Windows loader breakpoint", False), None)
     session.inspector.host = "macos"
     session.process = Mock()
     names = {2: "SIGINT", 17: "SIGSTOP", 19: "SIGCONT"}

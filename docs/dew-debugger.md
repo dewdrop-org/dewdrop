@@ -28,8 +28,9 @@ remain unsupported on RV64. [Platform test evidence](debugging-platforms.md)
 ### Windows LLDB server
 
 The Windows debugger uses the LLVM 23.1.3 client and Python bindings with a
-separately built `lldb-server.exe`. This server releases LLDB's thread
-suspensions on detach so an independently started program can continue.
+separately built `lldb-server.exe`. This server labels the Windows loader
+breakpoint and releases LLDB's thread suspensions on detach so an
+independently started program can continue.
 
 Build the server on Linux x86-64 with Clang, CMake, Ninja, `curl`, and `patch`.
 Use `aarch64` for native Windows on ARM.

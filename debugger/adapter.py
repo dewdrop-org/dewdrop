@@ -1347,6 +1347,8 @@ class Adapter:
         if not opening and self.pause_pending is None:
             return None
         if self.inspector.host == "windows":
+            if opening and message == "Windows loader breakpoint":
+                return "entry"
             if reason == self.lldb.eStopReasonSignal:
                 signal = self.process.GetUnixSignals().GetSignalAsCString(number)
                 if self.pause_pending is not None and (signal == "SIGSTOP" or message == "interrupt"):
@@ -1511,8 +1513,8 @@ def configure_windows_server():
     if not server.is_file():
         raise RequestError("install Dew's Windows LLDB server or set LLDB_DEBUGSERVER_PATH to its executable")
     result = subprocess.run((server, "version"), capture_output=True, text=True, timeout=10)
-    if result.returncode or not result.stderr.startswith("lldb version 23.1.3-dew-windows-detach"):
-        raise RequestError("Windows debugging requires the LLDB 23.1.3 server with Dew's detach fix")
+    if result.returncode or not result.stderr.startswith("lldb version 23.1.3-dew-windows-control"):
+        raise RequestError("Windows debugging requires the LLDB 23.1.3 server with Dew's process-control fixes")
     os.environ["LLDB_DEBUGSERVER_PATH"] = str(server)
 
 

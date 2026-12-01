@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the pinned LLDB process server with the Windows detach fix.
+# Build the pinned LLDB server with the Windows process-control fixes.
 set -euo pipefail
 
 if [[ $# != 2 || $(uname -sm) != 'Linux x86_64' ]]; then
@@ -74,7 +74,7 @@ EOF
 cmake -S "$source/llvm" -B "$work/windows" -G Ninja "${common[@]}" \
     -DCMAKE_TOOLCHAIN_FILE="$work/windows.cmake" -DLLVM_TARGETS_TO_BUILD="$llvm_target" \
     -DLLVM_NATIVE_TOOL_DIR="$work/native/bin" -DLLVM_ENABLE_DIA_SDK=OFF \
-    -DLLDB_VERSION_SUFFIX=-dew-windows-detach \
+    -DLLDB_VERSION_SUFFIX=-dew-windows-control \
     -DLLVM_FORCE_VC_REVISION=0d261d1ca552c95a8f007e061c787ac7132fbcbc \
     -DLLVM_FORCE_VC_REPOSITORY=https://github.com/llvm/llvm-project
 cmake --build "$work/windows" --parallel "$jobs" --target lldb-server
