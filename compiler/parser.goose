@@ -919,6 +919,9 @@ fn resolved_call(id: i64, token: i64, receiver: i64 = -1) -> i64 {
 
 fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
     let id = specialize_call_value(source_id, input);
+    if freestanding && emit_argument_regions && raw_inline_candidate(id) {
+        return emit_raw_inline_body(id, input, token, 2 * RawInlineRows);
+    }
     if emit_argument_regions && id < inline_bodies.len && inline_bodies[id].cost > 0 {
         return emit_inline_body(id, input, token);
     }
@@ -1357,6 +1360,7 @@ fn bodies(mode: i64) {
         let trimmed = trim_region_copies();
         if promoted || trimmed { verify_function(id, false, false); }
         if mode == AnalyzeBodies {
+            if freestanding { collect_raw_inline_body(id); }
             collect_parameter_regions(id);
             collect_total_leaf(id);
             collect_scratch_dependencies(id);

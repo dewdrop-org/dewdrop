@@ -2,6 +2,7 @@
 // Only machine emission replaces them, so unused loads may still fault.
 var freestanding = false;
 let RawCallU32 = 273;
+let RawHardwareTrap = 274;
 let RawSymbolAddress = 283;
 let RawUnsignedDivide = 284;
 let RawUnsignedRemainder = 285;
@@ -190,6 +191,94 @@ fn verify_freestanding() {
                  functions[callee].runtime_name);
         }
     }
+}
+
+// Retain small forward-only bodies for native inlining. Their only phi
+// arguments are Unit and they have a single final return. The final block
+// becomes the caller's continuation. The verifier checks the expanded tape.
+let RawInlineRows = 64;
+let RawInlineBlocks = 16;
+struct RawInlineBody { first: i64 = 0, count: i64 = 0, blocks: i64 = 0 }
+struct RawInlineStep {
+    node: InstructionNode, result: i64, ty: i64, entry: i64 = -1,
+    unit_phi: i64 = -1, arguments: i64[6] = [-1; 6]
+}
+var raw_inline_bodies: RawInlineBody[>..<] = [];
+var raw_inline_steps: RawInlineStep[>..<] = [];
+
+fn collect_raw_inline_body(id: i64) {
+    if !native_target || native_arch != NativeX64 || functions[id].kind != Private ||
+        tape.len == 0 || tape.len > RawInlineRows || blocks.len > RawInlineBlocks ||
+        values.len > RawInlineRows || tape[tape.len - 1].op != Return { return; }
+    var starts = [-1; RawInlineRows];
+    var unit_phis = [-1; RawInlineRows];
+    for entry, index in blocks {
+        if entry.first < 0 || entry.phi_count > 1 { return; }
+        if entry.phi_count == 1 {
+            let value = phi_values[entry.phi_first];
+            if values[value].ty != Unit { return; }
+            unit_phis[entry.first] = value;
+        }
+        starts[entry.first] = index;
+    }
+    for node, index in tape {
+        if node.op == Call && functions[node.a].raw_op == RawHardwareTrap { return; }
+        if node.op == Branch || node.op == Jump {
+            if blocks[node.a].first <= index || (node.op == Branch && blocks[node.b].first <= index) { return; }
+        } else if node.op == Return || node.op == Unreachable {
+            if index != tape.len - 1 { return; }
+        } else if node.op != Parameter && node.op != Constant && node.op != Call &&
+            node.op != Rebrand && node.op != ExtractLow32 && node.op != ExtractHigh32 &&
+            node.op != Join64 && !cse_operation(node.op) { return; }
+    }
+    let first = raw_inline_steps.len;
+    for node, index in tape {
+        let result = instruction_info[index].result;
+        var step = RawInlineStep { node: node, result: result,
+            ty: if result >= 0 { values[result].ty } else { 0 }, entry: starts[index], unit_phi: unit_phis[index] };
+        for arg in node.count { step.arguments[arg] = operand(node, arg); }
+        raw_inline_steps.push(step);
+    }
+    if raw_inline_bodies.len <= id { raw_inline_bodies.resize(id + 1, RawInlineBody {}); }
+    raw_inline_bodies[id] = RawInlineBody { first: first, count: tape.len, blocks: blocks.len };
+}
+
+fn raw_inline_candidate(id: i64) -> bool {
+    return id < raw_inline_bodies.len && raw_inline_bodies[id].count != 0;
+}
+
+recursive fn emit_raw_inline_body(id: i64, args: const i64[6]&, token: i64, budget: i64) -> i64 {
+    let body = raw_inline_bodies[id];
+    var block_map = [-1; RawInlineBlocks];
+    for entry in 1..body.blocks { block_map[entry] = new_block(); }
+    var mapped = [-1; RawInlineRows];
+    var remaining = budget - body.count;
+    for offset in body.first..(body.first + body.count) {
+        let step = raw_inline_steps[offset];
+        let node = step.node;
+        if step.entry > 0 { begin_block(block_map[step.entry]); }
+        if step.unit_phi >= 0 { mapped[step.unit_phi] = unit_value(token); }
+        if node.op == Parameter { mapped[step.result] = args[node.a]; continue; }
+        if node.op == Return { return mapped[step.arguments[0]]; }
+        var input = [0; 6];
+        for arg in node.count { input[arg] = mapped[step.arguments[arg]]; }
+        if node.op == Branch { branch(input[0], block_map[node.a], block_map[node.b], token); }
+        else if node.op == Jump { plain_jump(block_map[node.a], token); }
+        else {
+            var result = -1;
+            if node.op == Call && raw_inline_candidate(node.a) &&
+                raw_inline_bodies[node.a].count <= remaining {
+                let count = raw_inline_bodies[node.a].count;
+                result = emit_raw_inline_body(node.a, input, token, count);
+                remaining -= count;
+            } else {
+                result = append_instruction(node.op, step.ty, input[..node.count], node.a, node.b, token);
+            }
+            if step.result >= 0 { mapped[step.result] = result; }
+        }
+    }
+    invariant(false);
+    return -1;
 }
 
 fn emit_wasm_raw(op: i64) {
