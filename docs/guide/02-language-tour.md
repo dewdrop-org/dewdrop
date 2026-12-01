@@ -1,0 +1,289 @@
+# A Tour of Dew
+
+This tour introduces Dew's syntax, expression model, strict numeric rules, control flow, explicit recursion, and conditional compilation. Every example works with the self-hosted compiler (`./dew`).
+
+---
+
+## 1. Syntax Style: Clean, Line-Oriented, Case-Sensitive
+
+- **Comments:** Line comments start with `//` and run to the end of the line. Block comments (`/* ... */`) do not exist.
+- **Semicolons are optional:** A physical line break ends a statement, declaration, struct field, enum variant, or match arm. You can still use `;` to put multiple items on one line (for example, `enum Flag { Off; On }`).
+- **Line continuations:** An expression automatically continues onto the next line after a binary operator, comma, or opening delimiter (`(`, `[`, `{`). A line break *before* an operator ends the expression.
+- **Identifiers:** Start with an ASCII letter or `_`, followed by ASCII letters, digits, or `_`. Names and keywords are case-sensitive. Identifiers starting with `_` act as wildcards in patterns.
+
+---
+
+## 2. Bindings: `let`, `let mut`, and `var`
+
+Dew bindings are immutable by default:
+
+```dew
+let fixed = 10            // cannot be reassigned
+let mut counter = 0       // mutable binding
+var total = 0             // exact synonym for `let mut`
+
+counter = counter + 1
+total = total + fixed
+```
+
+> **Important distinction:** `let` prevents reassigning the *variable* itself, not mutating its contents. A `let` binding holding a growable `Array<T>` can still have elements pushed or overwritten, and a `let` struct can still update fields marked `mut`.
+
+Function bodies, `if`/`else` branches, and `match` arm blocks `{ ... }` introduce a lexical scope and evaluate to their final expression (or `Unit` if ended with a statement or semicolon):
+
+```dew
+fn compute_score(boost: Bool) -> I32 {
+    if boost {
+        let base = 20
+        let bonus = 22
+        base + bonus      // branch block evaluates to 42
+    } else {
+        0
+    }
+}
+```
+
+*(Note: In general expression position such as `let x = { ... }`, braces construct a contextual struct literal rather than a standalone statement block.)*
+
+Unreachable statements after an unconditional `return`, `break`, or `continue` are compile-time errors.
+
+---
+
+## 3. Literals & Strict Numeric Typing
+
+### Integer literals
+
+Integer literals are decimal and may use `_` between digits for readability (`1_000_000`). Supported type suffixes are `u8`, `i32`, `u32`, `U` (alias for `u32`), `i64`, and `u64`:
+
+```dew
+let byte: U8 = 255u8
+let signed = -42i32
+let unsigned = 1_000u32
+let alias_u32 = 1_000U
+let wide = 9_000_000_000u64
+let min_i32: I32 = -2147483648
+```
+
+When an integer literal has **no suffix**:
+1. If context supplies an expected integer type (e.g., `let n: U64 = 42`, a function argument, or the other side of a binary operator), the literal adopts that type.
+2. Otherwise, it defaults to `I32`.
+3. The literal must fit inside the chosen type, or compilation fails.
+
+### Floating-point literals
+
+Floating literals use a decimal point or exponent and support `f32` and `f64` suffixes. Without a suffix or expected type, they default to `F64`:
+
+```dew
+let half: F32 = 0.5
+let avogadro = 6.02e23f64
+let quarter = 0.25f32
+```
+
+The compiler rounds decimal literals directly to IEEE-754 binary32 or binary64 using round-to-nearest-even.
+
+### Strings and byte literals
+
+- `"hello\n"` has type `String` — an immutable, contiguous sequence of bytes.
+- `b"ABC"` has fixed byte array type `[U8; 3]`.
+- Supported escapes: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, and `\xHH` (two hex digits).
+- Strings cannot span raw physical newlines.
+- `.len` returns byte length (`U32`) and `s[i]` returns a `U8` byte. Indexing out of range traps.
+
+### No implicit numeric promotions
+
+One of Dew's core rules is **zero implicit type conversions**. Both sides of a binary operator must have the **exact same type**:
+
+```dew
+let a: U32 = 10
+let b: U64 = 20
+// a + b          <-- COMPILE ERROR: U32 and U64 cannot be mixed!
+```
+
+When you intentionally convert widths, use Dew's explicit helpers:
+- `u32_from_u8(byte)` converts `U8` → `U32`.
+- `u32_pair(low, high)` packs two `U32`s into a `U64`; `u32_low(x)` and `u32_high(x)` unpack them.
+- `reinterpret::<VectorType>(v)` reinterprets 128-bit SIMD lane views.
+
+---
+
+## 4. Operators & Overflow Semantics
+
+### Precedence (lowest to highest)
+
+| Precedence | Operators | Notes |
+| --- | --- | --- |
+| 1 | `\|\|` | Short-circuit logical OR |
+| 2 | `&&` | Short-circuit logical AND |
+| 3 | `\|` | Bitwise OR (integers) |
+| 4 | `^` | Bitwise XOR (integers) |
+| 5 | `&` | Bitwise AND (integers) |
+| 6 | `==`, `!=` | Non-chaining equality |
+| 7 | `<`, `<=`, `>`, `>=`, `is` | Non-chaining ordering & pattern test |
+| 8 | `<<`, `>>` | Bit shifts (integers) |
+| 9 | `+`, `-` | Addition, subtraction |
+| 10 | `*`, `/`, `%` | Multiplication, division, remainder |
+| 11 | `**` | **Right-associative** exponentiation (`2 ** 3 ** 2 == 512`) |
+| Unary | `+`, `-`, `!`, `&`, `join` | Bind tighter than all binary operators |
+
+### Predictable integer behavior
+
+Dew specifies exact semantics across every target (x86-64, AArch64, RV64, Wasm):
+
+- **Wrapping math:** `+`, `-`, `*`, unary `-`, and nonnegative `**` wrap silently at the operand width (`U8`, 32-bit, or 64-bit).
+- **Masked shifts:** Shift counts are masked to the low 3 bits (`U8`), 5 bits (32-bit), or 6 bits (64-bit). Right shift (`>>`) is arithmetic for signed integers and logical for unsigned integers.
+- **Trapping operations:**
+  - Division or remainder by `0` **traps**.
+  - Signed minimum divided by `-1` (e.g., `I32::MIN / -1`) **traps**.
+  - A negative signed exponent in `**` **traps**.
+- **Division & remainder:** Integer division truncates toward zero; remainder has the sign of the dividend (`-9 / 2 == -4`, `-9 % 2 == -1`).
+
+---
+
+## 5. Functions
+
+Functions declare parameter types and a return type explicitly. Use `Unit` or `()` when a function does not return a value:
+
+```dew
+fn add(a: I32, b: I32) -> I32 {
+    a + b
+}
+
+fn check_positive(n: I32) -> Unit {
+    assert(n > 0)
+}
+```
+
+Key rules:
+- **Maximum 6 ABI parameters** per function.
+- **Explicit early return:** `return expr` exits early; bare `return` returns `Unit`.
+- **Visibility:** `pub fn` exports a function at the native/Wasm ABI boundary *if* its parameters and return type are host-representable scalars (otherwise it remains callable within the Dew package).
+- **Evaluation order:** Function arguments, struct initializers, array elements, and binary operands always evaluate strictly **left to right**.
+
+---
+
+## 6. Control Flow
+
+### `if` / `else` expressions
+
+`if` is an expression. The condition must be `Bool` (unless using an [`if x is Pattern` test](03-types-and-patterns.md#7-pattern-tests-with-is)). When `else` is present, both branches must produce the same type; without `else`, the result is `Unit`:
+
+```dew
+fn abs_i32(n: I32) -> I32 {
+    if n < 0 { -n } else { n }
+}
+
+fn classify(n: I32) -> U32 {
+    if n < 0 {
+        0
+    } else if n == 0 {
+        1
+    } else {
+        2
+    }
+}
+```
+
+### `while` loops
+
+```dew
+fn sum_up_to(limit: U32) -> U32 {
+    var i = 0u32
+    var total = 0u32
+    while i < limit {
+        i = i + 1
+        if i == 3 {
+            continue
+        }
+        if i > 10 {
+            break
+        }
+        total = total + i
+    }
+    total
+}
+```
+
+`break` and `continue` target the innermost loop and do not carry values.
+
+### Iterating over arrays
+
+In the self-hosted compiler, iterate over a growable `Array<T>` or borrowed `Ref<Array<T>>` with an indexed `while` loop:
+
+```dew
+fn sum_array(items: Ref<Array<I32>>) -> I32 {
+    var i = 0u32
+    var total = 0
+    while i < items.len {
+        total = total + items[i]
+        i = i + 1
+    }
+    total
+}
+```
+
+> **Note:** Dew does not have general range syntax (`0..10`) or iterator protocols. `for entry in array { ... }` is accepted by the Goose bootstrap compiler, while indexed `while` loops work in both compilers.
+
+---
+
+## 7. Opt-In Recursion (`recursive fn`)
+
+In Dew, recursion is **forbidden by default**. Any direct or mutual call cycle must pass through at least one function explicitly marked `recursive fn`:
+
+```dew
+recursive fn factorial(n: U32) -> U32 {
+    if n <= 1 {
+        1
+    } else {
+        n * factorial(n - 1)
+    }
+}
+```
+
+Why?
+1. **Intentional call-graph safety:** Accidental infinite recursion is caught at compile time if you didn't opt in.
+2. **Checked runtime depth:** Entering a `recursive fn` increments a dedicated runtime recursion counter. Exceeding the live recursion limit deterministically traps instead of silently overflowing the native machine stack.
+
+---
+
+## 8. Conditional Compilation (`#feature`)
+
+Use `#feature(...)` to conditionally include top-level declarations or struct/enum fields based on compile-time `-Dname=value` flags:
+
+```dew
+#feature(mode == "fast")
+fn factor() -> U32 { 10 }
+
+#feature(mode != "fast")
+fn factor() -> U32 { 1 }
+
+struct Config {
+    limit: U32
+    #feature(debug == "on")
+    trace_id: U32
+}
+```
+
+Pass values on the CLI:
+
+```sh
+./dew -Dmode=fast -Ddebug=on app.dew > app.o
+```
+
+Built-in features always defined by the compiler:
+- `target` — e.g., `"x86_64"`, `"aarch64"`, `"wasm32-wasi"`, `"wasm32-unknown"`, or their `"-fp16"` variants.
+- `os` — `"linux"`, `"macos"`, `"windows"`, `"wasi"`, `"facet"`, or `"unknown"`.
+- `runtime` — set automatically by `dew test` (`"native"`, `"wasmtime"`, or `"slipstream"`).
+
+Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses. Unset custom flags make `==` false and `!=` true. Excluded declarations are skipped by the lexer, so keep their braces and string literals balanced.
+
+---
+
+## 9. Five Things That Surprise Newcomers
+
+1. **Strings don't support `==` on content:** `a == b` on `String` is only valid when comparing against `null` (`s != null`). Use `bytes_equal(a, b)` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings-builders-stdlibbytesdew-stdlibbuffersdew) to compare string contents.
+2. **Named fields use newlines or `;`, not commas:** Write `Point::{ x: 1; y: 2 }` (or put each field on its own line), never `Point::{ x: 1, y: 2 }`. The same rule applies to struct definitions, named enum variants, and named patterns.
+3. **Arrays are copied on by-value calls:** Passing `items: Array<U32>` gives the callee an independent copy! To mutate an array—or avoid copying it—pass `&items` to a parameter of type `Ref<Array<U32>>`.
+4. **No implicit integer widening:** `1u8 + 1u32` is a compile error. Write `u32_from_u8(1u8) + 1u32`.
+5. **Unsuffixed integers default to `I32`, not `U32`:** When writing a `U32` loop counter without a type annotation, write `var i = 0u32` (or `var i: U32 = 0`).
+6. **No `import` statements:** Pass all files belonging to your package (including any `stdlib/*.dew` modules you use) together on the command line.
+
+**Next:** [Data Modeling, Generics & Pattern Matching →](03-types-and-patterns.md)

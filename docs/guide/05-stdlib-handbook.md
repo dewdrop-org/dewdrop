@@ -1,0 +1,356 @@
+# Standard Library Handbook
+
+Dew's standard library lives in [`stdlib/`](../../stdlib/) as ordinary `.dew` source files—some implemented in pure Dew, and others backed by fast, checked runtime intrinsics (`extern "rt"`).
+
+---
+
+## 1. How to Include Standard Library Modules
+
+Pass the `.dew` files you need alongside your application sources:
+
+```sh
+./dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
+```
+
+### Dependency rule (only one!)
+
+Only **`stdlib/bytes.dew`** is required by other stdlib modules:
+
+| If you use... | Also include |
+| --- | --- |
+| `buffers.dew`, `files.dew`, `http.dew`, `net.dew`, `url.dew` | `stdlib/bytes.dew` |
+| `arrays.dew`, `base64.dew`, `deque.dew`, `facet.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `numbers.dew`, `option.dew`, `random.dew`, `sort.dew`, `time.dew`, `wasi.dew` | *(standalone — `Option` is built into the compiler prelude)* |
+
+*(For `net.dew` and `http.dew` on WebAssembly, also link with `--wasi-sockets-adapter`; see [Networking & HTTP](#9-networking-http-stdlibnetdew-stdlibhttpdew).)*
+
+---
+
+## 2. Shared Conventions
+
+The entire standard library follows a consistent, zero-surprise style:
+
+1. **Append to caller-owned buffers:** Formatting, encoding, decoding, and reading functions take `output: Ref<Array<U8>>` (or `Ref<Array<U32>>`) and **append** to it. That lets you assemble large outputs into one buffer with zero extra allocations.
+2. **Atomic rollback on error:** Fallible appending functions (`base64_decode`, `hex_decode`, `read_file`, `builder_finish`, `json_parse`, `json_print`, `url_parse`, `http_request`, `time_iso_utc`) leave your output array **completely intact** when they fail.
+3. **Mutating helpers return the new length:** Functions like `array_extend`, `bytes_append_string`, `append_u32_decimal`, `sort_u32`, `deque_push_back`, and `heap_push` return the resulting `U32` length.
+4. **Fallback-based containers:** `hash`, `deque`, and `heap` lookups/pops take a caller-chosen `fallback: U64` so they stay lightweight and non-allocating; use `*_contains` or `*_len` when you need to distinguish an empty/missing entry from a stored fallback value.
+
+---
+
+## 3. Numbers & Decimal Formatting (`stdlib/numbers.dew`)
+
+Checked whole-string decimal parsers (rejecting `null`, empty strings, lone `-`, non-digits, and overflow) and append-based formatters:
+
+| Function | Signature | Notes |
+| --- | --- | --- |
+| `parse_u32_decimal` / `parse_u64_decimal` | `(text: String) -> Option<U32 \| U64>` | Returns `None` on invalid text or overflow |
+| `parse_i32_decimal` / `parse_i64_decimal` | `(text: String) -> Option<I32 \| I64>` | Accepts leading `-`, including `MIN` values |
+| `append_u32_decimal` / `append_u64_decimal` | `(output: Ref<Array<U8>>, value: U32 \| U64) -> U32` | Appends ASCII digits; returns new length |
+| `append_i32_decimal` / `append_i64_decimal` | `(output: Ref<Array<U8>>, value: I32 \| I64) -> U32` | Appends optional `-` + digits; returns new length |
+
+```dew
+test "parse and format integers" {
+    let parsed = parse_i32_decimal("-42")
+    assert(parsed is Some(-42))
+    assert(parse_u32_decimal("999999999999") is None)
+
+    let out: Array<U8> = []
+    append_i32_decimal(&out, -42)
+    assert(out.len == 3 && out[0] == 45u8 && out[1] == 52u8 && out[2] == 50u8)
+}
+```
+
+---
+
+## 4. Arrays & Sorting (`stdlib/arrays.dew`, `stdlib/sort.dew`)
+
+### `stdlib/arrays.dew`
+
+| Function | Signature | Notes |
+| --- | --- | --- |
+| `array_extend<t>` | `(output: Ref<Array<t>>, input: Array<t>) -> U32` | Appends all items from `input` |
+| `array_repeat<t>` | `(output: Ref<Array<t>>, value: t, count: U32) -> U32` | Pushes `value` `count` times |
+| `array_copy<t>` | `(input: Array<t>) -> Array<t>` | Returns an independent copy |
+| `array_copy_range<t>` | `(input: Array<t>, first: U32, stop: U32) -> Array<t>` | Copies `[first, stop)`; asserts valid bounds |
+| `array_reverse<t>` | `(items: Ref<Array<t>>) -> U32` | Reverses in place |
+| `array_index_u32` | `(items: Array<U32>, sought: U32) -> Option<U32>` | First matching index |
+| `array_contains_u32` | `(items: Array<U32>, sought: U32) -> Bool` | Membership test |
+
+### `stdlib/sort.dew`
+
+Stable ascending **bottom-up merge sort** for every ordered integer array type:
+
+- `sort_u8(items: Ref<Array<U8>>) -> U32`
+- `sort_u32(items: Ref<Array<U32>>) -> U32`
+- `sort_i32(items: Ref<Array<I32>>) -> U32`
+- `sort_u64(items: Ref<Array<U64>>) -> U32`
+- `sort_i64(items: Ref<Array<I64>>) -> U32`
+
+```dew
+test "sorting and reversing arrays" {
+    let nums: Array<I32> = [30, -5, 42, 0]
+    sort_i32(&nums)
+    assert(nums[0] == -5 && nums[1] == 0 && nums[2] == 30 && nums[3] == 42)
+    array_reverse(&nums)
+    assert(nums[0] == 42 && nums[3] == -5)
+}
+```
+
+---
+
+## 5. Bytes, Strings & Builders (`stdlib/bytes.dew`, `stdlib/buffers.dew`)
+
+### `stdlib/bytes.dew`
+
+| Function | Signature | Notes |
+| --- | --- | --- |
+| `bytes_equal` | `(left: String, right: String) -> Bool` | Null-safe (`null == null` is `true`) |
+| `bytes_compare` | `(left: String, right: String) -> I32` | Asserts non-null; returns `-1`, `0`, or `1` |
+| `bytes_starts_with` / `bytes_ends_with` | `(value: String, affix: String) -> Bool` | Returns `false` if either is `null` |
+| `bytes_find` / `bytes_find_from` | `(value: String, needle: String[, first: U32]) -> Option<U32>` | Linear-time KMP substring search |
+| `bytes_contains` | `(value: String, needle: String) -> Bool` | Substring test |
+| `bytes_append_string` | `(output: Ref<Array<U8>>, value: String) -> U32` | Asserts `value != null`; copies bytes into `output` |
+| `bytes_append` | `(output: Ref<Array<U8>>, value: Array<U8>) -> U32` | Appends an `Array<U8>` |
+| `ascii_lower` / `ascii_upper` | `(byte: U8) -> U8` | ASCII letter case conversion |
+| `bytes_append_ascii_lower` | `(output: Ref<Array<U8>>, value: String) -> U32` | Asserts non-null; appends lowercased bytes |
+
+### `stdlib/buffers.dew` *(requires `bytes.dew`)*
+
+Types: `type ByteBuffer = Array<U8>`, `type StringBuilder = Array<U8>`.
+
+| Function | Signature | Notes |
+| --- | --- | --- |
+| `buffer_new` | `() -> ByteBuffer` | Empty byte buffer |
+| `buffer_len` | `(buffer: Ref<Array<U8>>) -> U32` | Current byte length |
+| `buffer_reserve` | `(buffer: Ref<Array<U8>>, capacity: U32) -> Bool` | Pre-reserves capacity in runtime storage |
+| `buffer_push` | `(buffer: Ref<Array<U8>>, byte: U8) -> U32` | Appends one byte |
+| `buffer_append` | `(buffer: Ref<Array<U8>>, input: Ref<Array<U8>>) -> U32` | Safe even for self-append (`buffer_append(&b, &b)`) |
+| `builder_new` | `() -> StringBuilder` | Empty UTF-8 string builder |
+| `builder_append` | `(builder: Ref<Array<U8>>, text: String) -> U32` | Appends a `String` |
+| `builder_finish` | `(builder: Ref<Array<U8>>, utf8: Ref<Array<U8>>) -> Bool` | Validates UTF-8 (SIMD-accelerated); appends copy to `utf8` or returns `false` leaving `utf8` untouched |
+
+```dew
+test "building validated UTF-8 text" {
+    let b = builder_new()
+    builder_append(&b, "dew")
+    builder_append(&b, "drop")
+    let out: Array<U8> = []
+    assert(builder_finish(&b, &out))
+    assert(out.len == 7 && out[0] == 100u8)
+}
+```
+
+---
+
+## 6. Collections (`stdlib/hash.dew`, `stdlib/deque.dew`, `stdlib/heap.dew`)
+
+### Hash Maps & Sets (`stdlib/hash.dew`)
+
+Open-addressed hash tables with backward-shift deletion. String keys must be non-null (`assert(key != null)`) and are copied into the map's backing `Array<U64>` storage.
+
+Types: `HashMap`, `HashSet`, `StringMap`, `StringSet` (all aliases for `Array<U64>`; borrow parameter alias `Table = Ref<Array<U64>>`).
+
+| Family | Operations |
+| --- | --- |
+| **`U64` → `U64` Map** | `map_new()`, `map_put(&m, k, v) -> Bool` (`true` if newly inserted), `map_get(&m, k, fallback) -> U64`, `map_contains(&m, k) -> Bool`, `map_remove(&m, k) -> Bool`, `map_len(&m) -> U32` |
+| **`U64` Set** | `set_new()`, `set_add(&s, k) -> Bool`, `set_contains(&s, k) -> Bool`, `set_remove(&s, k) -> Bool`, `set_len(&s) -> U32` |
+| **`String` → `U64` Map** | `string_map_new()`, `string_map_put(&m, k, v)`, `string_map_get(&m, k, fallback)`, `string_map_contains(&m, k)`, `string_map_remove(&m, k)`, `string_map_len(&m)` |
+| **`String` Set** | `string_set_new()`, `string_set_add(&s, k)`, `string_set_contains(&s, k)`, `string_set_remove(&s, k)`, `string_set_len(&s)` |
+
+```dew
+test "string hash map" {
+    let scores = string_map_new()
+    assert(string_map_put(&scores, "alice", 42u64))
+    assert(!string_map_put(&scores, "alice", 100u64)) // updated existing key
+    assert(string_map_get(&scores, "alice", 0u64) == 100u64)
+    assert(string_map_contains(&scores, "alice"))
+    assert(string_map_remove(&scores, "alice"))
+    assert(string_map_len(&scores) == 0)
+}
+```
+
+### Circular Deque (`stdlib/deque.dew`)
+
+Growable ring buffer of `U64` values (`type Deque = Array<U64>`, `type Ring = Ref<Array<U64>>`):
+
+- `deque_new() -> Deque`
+- `deque_len(queue: Ring) -> U32`
+- `deque_push_front(queue: Ring, value: U64) -> U32` / `deque_push_back(queue: Ring, value: U64) -> U32`
+- `deque_peek_front(queue: Ring, fallback: U64) -> U64` / `deque_peek_back(queue: Ring, fallback: U64) -> U64`
+- `deque_pop_front(queue: Ring, fallback: U64) -> U64` / `deque_pop_back(queue: Ring, fallback: U64) -> U64`
+
+### Binary Min-Heap (`stdlib/heap.dew`)
+
+1-indexed binary min-heap ordered by `U64` (`type BinaryHeap = Array<U64>`, `type Heap = Ref<Array<U64>>`):
+
+- `heap_new() -> BinaryHeap`, `heap_len(heap: Heap) -> U32`
+- `heap_push(heap: Heap, value: U64) -> U32`
+- `heap_peek(heap: Heap, fallback: U64) -> U64`
+- `heap_pop(heap: Heap, fallback: U64) -> U64`
+
+> **Priority queue tip:** Pack `(payload, priority)` with `u32_pair(payload, priority)` so priority occupies the high 32 bits! Smaller priorities pop first, and `u32_low(item)` recovers your payload.
+
+---
+
+## 7. Codecs, URLs & JSON (`base64.dew`, `hex.dew`, `url.dew`, `json.dew`)
+
+### Base64 & Hex (`stdlib/base64.dew`, `stdlib/hex.dew`)
+
+All four return `Bool` and leave `output` intact on malformed input:
+- `base64_encode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` (standard padded alphabet)
+- `base64_decode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool`
+- `hex_encode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` (lowercase hex)
+- `hex_decode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` (accepts upper or lower case)
+
+### URL Parser (`stdlib/url.dew`, requires `bytes.dew`)
+
+- `url_parse(input: String, output: Ref<Array<U32>>) -> Bool`
+- `url_parse_bytes(input: Ref<Array<U8>>, output: Ref<Array<U32>>) -> Bool`
+
+Parses absolute ASCII URLs with an authority (including bracketed IPv6 hosts and optional ports) and appends **13 `U32` words** to `output`:
+
+| Index (relative) | Meaning |
+| --- | --- |
+| `0, 1` | `scheme` start, exclusive end |
+| `2, 3` | `authority` start, exclusive end |
+| `4, 5` | `host` start, exclusive end |
+| `6, 7` | `path` start, exclusive end |
+| `8, 9` | `query` start, exclusive end (without `?`; `4294967295u32` if absent) |
+| `10, 11` | `fragment` start, exclusive end (without `#`; `4294967295u32` if absent) |
+| `12` | numeric `port` (`4294967295u32` if absent) |
+
+### JSON Tokenizer & Compactor (`stdlib/json.dew`)
+
+Instead of building a heap-allocated DOM, `json.dew` parses UTF-8 JSON into a flat **token tape** of 3 `U32`s per token: `(kind, start_byte, end_byte_excl)`.
+
+| Function | Signature | Return value |
+| --- | --- | --- |
+| `json_parse` | `(input: Ref<Array<U8>>, tokens: Ref<Array<U32>>) -> U32` | `0` = OK; `offset + 1` = syntax error; `4294967295u32` = input exceeds temp buffer limit |
+| `json_print` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> U32` | Validates & appends compact JSON; same return codes |
+| `json_string_value` | `(input: Ref<Array<U8>>, first: U32, end: U32, output: Ref<Array<U8>>) -> Bool` | Unescapes a string token range into UTF-8 bytes |
+| `json_quote` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` | Appends a quoted JSON string literal from UTF-8 bytes |
+
+Token `kind` codes: `1` = `{`, `2` = `}`, `3` = `[`, `4` = `]`, `5` = string *(range includes quotes)*, `6` = number, `7` = `true`, `8` = `false`, `9` = `null`.
+
+```dew
+test "tokenize and decode JSON string" {
+    let raw: Array<U8> = []
+    bytes_append_string(&raw, "{\"name\":\"dew\"}")
+
+    let tokens: Array<U32> = []
+    assert(json_parse(&raw, &tokens) == 0)
+    // Tokens: 0:{, 1:"name", 2:"dew", 3:}  (4 tokens * 3 words = 12 words)
+    assert(tokens.len == 12 && tokens[3] == 5 && tokens[6] == 5)
+
+    let decoded: Array<U8> = []
+    assert(json_string_value(&raw, tokens[7], tokens[8], &decoded))
+    assert(decoded.len == 3 && decoded[0] == 100u8) // 'd'
+}
+```
+
+---
+
+## 8. Files & Time (`stdlib/files.dew`, `stdlib/time.dew`)
+
+### Files (`stdlib/files.dew`, requires `bytes.dew`)
+
+Works on Linux paths and paths relative to WASI Preview 1's first preopened directory (`--dir=.`):
+
+- `read_file(path: String, output: Ref<Array<U8>>, limit: U32) -> Bool` — appends up to `limit` bytes; returns `false` (rolling back `output`) on error or if file exceeds `limit`.
+- `write_file(path: String, input: Ref<Array<U8>>) -> Bool` — creates or truncates and writes the entire array.
+- `file_line(input: Ref<Array<U8>>, first: U32) -> U64` — scans the next line starting at `first`, handling both LF and CRLF. Returns `18446744073709551615u64` (`U64::MAX`) at EOF; otherwise `u32_low(res)` is the exclusive line end (excluding `\r\n`/`\n`) and `u32_high(res)` is the next cursor.
+
+```dew
+// Iterate every line in a byte buffer without copying lines
+var cursor = 0u32
+var lines = 0u32
+while true {
+    let span = file_line(&content, cursor)
+    if span == 18446744073709551615u64 { break }
+    let line_end = u32_low(span)
+    cursor = u32_high(span)
+    lines = lines + 1
+}
+```
+
+### Clocks & Durations (`stdlib/time.dew`)
+
+Supported on Linux and WASI:
+- `epoch_seconds() -> I64` — signed Unix seconds (`I64::MIN` on clock error).
+- `monotonic_nanos() -> U64` — monotonic clock in nanoseconds (`U64::MAX` on error).
+- `duration_between(start: U64, end: U64) -> U64` — elapsed nanoseconds (`U64::MAX` if reversed or invalid).
+- `duration_add(left: U64, right: U64) -> U64` — adds durations (`U64::MAX` on overflow).
+- `duration_seconds(nanos: U64) -> U64` and `duration_subsecond_nanos(nanos: U64) -> U32`.
+- `time_iso_utc(seconds: I64, nanos: U32, output: Ref<Array<U8>>) -> Bool` — appends ISO-8601 UTC timestamp for years `0000`–`9999` (adds 9 fractional digits iff `nanos != 0`).
+
+---
+
+## 9. Networking & HTTP (`stdlib/net.dew`, `stdlib/http.dew`)
+
+### Blocking IPv4 TCP (`stdlib/net.dew`, requires `bytes.dew`)
+
+Works on Linux (direct syscalls, `/etc/hosts`, and UDP DNS from `/etc/resolv.conf`) and WASI 0.2:
+
+| Function | Signature | Notes |
+| --- | --- | --- |
+| `tcp_resolve` | `(name: String) -> U64` | `u32_low` = IPv4 `U32` (`127.0.0.1` is `2130706433u32`); `u32_high` = `1` on success |
+| `tcp_resolve_bytes` | `(name: Ref<Array<U8>>) -> U64` | Byte-array variant of `tcp_resolve` |
+| `tcp_connect` | `(address: U32, port: U32) -> U32` | Returns socket handle (`0` on failure) |
+| `tcp_listen` | `(address: U32, port: U32, backlog: U32) -> U32` | `port == 0` binds an ephemeral port; `0` on failure |
+| `tcp_accept` | `(listener: U32) -> U32` | Accepts one connection (`0` on failure) |
+| `tcp_port` | `(socket: U32) -> U32` | Reads bound port (`0` on failure) |
+| `tcp_read` | `(socket: U32, output: Ref<Array<U8>>, limit: U32) -> I32` | Appends up to `limit`; returns bytes read, `0` at EOF, `-1` on error |
+| `tcp_write` | `(socket: U32, input: Ref<Array<U8>>) -> Bool` | Sends entire array |
+| `tcp_close` | `(socket: U32) -> Bool` | Always close every socket & listener handle |
+
+### Blocking Cleartext HTTP/1.1 (`stdlib/http.dew`, requires `bytes.dew`)
+
+```dew
+pub fn http_request(
+    address: String,
+    method: String,
+    input: Ref<Array<U8>>,
+    headers: Ref<Array<U8>>,
+    output: Ref<Array<U8>>,
+    limit: U32,
+) -> U32
+```
+
+Returns the final HTTP status code (or `0` on transport/URL/framing/size failure, leaving `headers` and `output` untouched). Handles `Content-Length`, chunked transfer encoding, close-delimited bodies, and bodyless `HEAD`/`204`/`304` responses.
+
+**Linking for WASI 0.2 sockets:**
+
+```sh
+./dew -Dtarget=wasm32-wasi app.dew stdlib/http.dew stdlib/bytes.dew > build/app.wasm
+python3 scripts/link_wasm.py build/app.wasm build/app-sockets.wasm \
+  --wasi-sockets-adapter path/to/wasi_snapshot_preview1.command.wasm
+wasmtime run -S inherit-network=y -S allow-ip-name-lookup=y build/app-sockets.wasm
+```
+
+---
+
+## 10. Randomness & Host Declarations (`random.dew`, `wasi.dew`, `facet.dew`, `option.dew`)
+
+### Deterministic PRNG (`stdlib/random.dew`)
+
+SplitMix64 generator using caller-owned `U64` state borrowed from a 1-element array:
+
+- `random_seed(seed: U64) -> U64`
+- `random_next_u64(state: Ref<U64>) -> U64`
+- `random_next_u32(state: Ref<U64>) -> U32`
+- `random_bounded(state: Ref<U64>, bound: U32) -> U32` — unbiased draw in `[0, bound)` (asserts `bound != 0`)
+
+```dew
+test "deterministic PRNG" {
+    let rng: Array<U64> = [random_seed(42u64)]
+    let roll = random_bounded(&rng[0], 6u32)
+    assert(roll < 6u32)
+}
+```
+
+### Reusable WASI & Facet Imports (`stdlib/wasi.dew`, `stdlib/facet.dew`)
+
+- `stdlib/wasi.dew` declares 40 `extern "std:wasi"` Preview 1 imports (args, environ, clocks, `proc_exit`, `random_get`, `fd_*`, `path_*`, `sock_*`).
+- `stdlib/facet.dew` declares 29 `extern "std:facet"` Facet 0.1 imports (`abi_version`, `proc_exit`, `sleep_for`, `fd_*`, `path_*`, `socket_*`, `poll_*`).
+- `stdlib/option.dew` provides an optional explicit `enum Option<t> { None, Some(t) }` matching the compiler prelude.
+
+**Next:** [Testing, Targets, Linking & Foreign Functions →](06-testing-targets-and-ffi.md)

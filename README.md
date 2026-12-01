@@ -4,6 +4,8 @@
 
 Dewdrop is an ahead-of-time compiler written in Goose. It compiles a forward-parsed, checked SSA tape to Linux x86-64, AArch64, and RV64 ELF objects or multi-memory WebAssembly modules.
 
+**New to Dewdrop?** Start with the [Documentation Hub](docs/README.md) — covering [Getting Started](docs/guide/01-getting-started.md), the [Language Tour](docs/guide/02-language-tour.md), [Memory & Checked References](docs/guide/04-memory-arrays-and-references.md), the [Standard Library Handbook](docs/guide/05-stdlib-handbook.md), [Scoped Concurrency & SIMD](docs/guide/07-concurrency-and-simd.md), [Freestanding Dew & Compiler Internals](docs/guide/08-freestanding-and-internals.md), and the [Quick Reference Cheat Sheet](docs/guide/09-cheat-sheet.md).
+
 Build the bootstrap with Goose v2026.4, a C compiler, Bash, and `just`. Install Python 3.11 or newer, Clang and LLD to build and link the checked Dew runtime. Install WABT and Binaryen 133 for Wasm linking. If you use mise, run `mise trust && mise install` in this checkout to install the pinned tools. Run `just --list` to see the available recipes. Use `-Dtarget=TARGET` to select an output target explicitly. Use `--check` with the bootstrap compiler to validate a source file without emitting an object.
 
 ```sh
