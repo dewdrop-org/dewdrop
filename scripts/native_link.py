@@ -40,6 +40,8 @@ def linux_objects(args, work, target, *, tasks=False):
                native_storage(work, "linux", compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)]
     if args.compiler_host:
         sources.append("runtime/linux/compiler_io.S")
+    if getattr(args, "debugger_host", False):
+        sources.append("ll-dew-b/native/linux_ptrace.S")
     if tasks:
         sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
     flags = ("-DDEW_DEBUG_UNWIND",) if getattr(args, "native_debug_info", "none") != "none" else ()

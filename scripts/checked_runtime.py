@@ -62,6 +62,8 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_d
     files.append(CHECKED / f"net_{network}.dew")
     if args.compiler_host:
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
+    if getattr(args, "debugger_host", False) and host == "linux":
+        files.append(ROOT / "ll-dew-b" / "native" / "ptrace_host.dew")
     if tasks:
         files.extend((CHECKED / "tasks.dew", CHECKED / f"tasks_{host}.dew"))
     inspect = getattr(args, "native_debug_inspect", False)

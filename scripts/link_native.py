@@ -341,6 +341,7 @@ def main():
     parser.add_argument("--lld", default=os.environ.get("LLD", "lld"), help="link the freestanding Dew runtime")
     add_desktop_options(parser)
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
+    parser.add_argument("--debugger-host", action="store_true", help="link the ll-dew-b Linux ptrace host adapter")
     parser.add_argument("--emit-macos-objects", action="store_true",
                         help="stage Mach-O objects in the output directory for linking with a macOS SDK")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
