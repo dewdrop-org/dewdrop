@@ -873,7 +873,7 @@ class Adapter:
         self.require_stopped()
         frame = self.handles.get(arguments["frameId"], "frame")
         runtime = self.inspector.runtime
-        if runtime is None or not self.user_source(frame):
+        if runtime is None or frame.GetFrameID() != 0 or not self.user_source(frame):
             return {"targets": []}
         line = frame.GetLineEntry()
         path = Path(self.source_map.local(line.GetFileSpec().fullpath))
@@ -883,9 +883,20 @@ class Adapter:
             source = stream.read(512 * 1024 + 1)
         if len(source) > 512 * 1024:
             return {"targets": []}
-        lines = source.splitlines()
-        token = lines[line.GetLine() - 1] if 0 < line.GetLine() <= len(lines) else ""
-        method = re.search(r"\bspawn\s+([A-Za-z_]\w*)", token)
+        lines = source.splitlines(keepends=True)
+        row = line.GetLine() - 1
+        if not 0 <= row < len(lines):
+            return {"targets": []}
+        # Debug locations use UTF-16 columns. Start at this statement, even
+        # when another action shares the line or the spawn spans several lines.
+        offset = 2 * max(0, line.GetColumn() - 1)
+        statement = lines[row].encode("utf-16-le")[offset:].decode("utf-16-le", errors="ignore")
+        if not statement.strip():
+            return {"targets": []}
+        layout = r"(?:\s|//[^\n]*\n)*"
+        name = r"[A-Za-z_][A-Za-z_0-9]*"
+        method = re.match(rf"\s*let\b{layout}{name}{layout}={layout}spawn\b{layout}({name}){layout}\(",
+                          statement + "".join(lines[row + 1:]))
         if method is None:
             return {"targets": []}
         target = self.handles.put("step-target", (frame.GetThread().GetThreadID(), frame.GetCFA()))

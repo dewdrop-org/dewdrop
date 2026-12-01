@@ -60,8 +60,9 @@ bindings from the selected frame. Checked arrays expose paged elements.
 Expand a variant to see its tag and active payload. The Dew Tasks view lists
 logical tasks and their relationships. Clicking a running task selects its
 native frame in the service and opens that source location. Use **Step Into
-Targets** on a spawn statement to follow its child task. An unrelated stop
-cancels the pending task step.
+Targets** when paused on a spawn statement to follow its child task. When
+several statements share a line, advance to the spawn first. An unrelated
+stop cancels the pending task step.
 
 ## Command line
 

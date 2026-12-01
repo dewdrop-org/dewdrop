@@ -416,6 +416,55 @@ def task_steps(program):
         finish(client, 42)
 
 
+def short_task_steps(program):
+    source = "short_tasks.dew"
+    for workers in (0, 1, 2):
+        channel = program.parent / f"short-task-input-{workers}"
+        os.mkfifo(channel)
+        # Holding both ends permits a release byte before the inline case reaches the read.
+        with channel.open("r+b", buffering=0) as gate, adapter() as (_, client):
+            prepare(client, program, stdin=str(channel),
+                    env={"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"})
+            breakpoints(client, source, 5)
+            start(client)
+            owner = stopped(client, "breakpoint")["threadId"]
+            initial = frame(client, owner, "main", 5)
+            expect(client.request("stepInTargets", frameId=initial["id"])["targets"], [])
+            breakpoints(client, source, 7)
+            for identity in (1, 2):
+                client.request("continue", threadId=owner)
+                expect(stopped(client, "breakpoint")["threadId"], owner)
+                before = frame(client, owner, "main", 7)
+                expect(client.request("stepInTargets", frameId=before["id"])["targets"], [])
+                breakpoints(client, source)
+                request_and_stop(client, "next", "step", threadId=owner)
+                spawn = frame(client, owner, "main", 7)
+                target, = client.request("stepInTargets", frameId=spawn["id"])["targets"]
+                expect(target["label"], "Enter spawned task tiny")
+                child = request_and_stop(client, "stepIn", "step", threadId=owner, targetId=target["id"])
+                expect(child["description"], "spawned Dew task")
+                thread = child["threadId"]
+                expect(thread == owner, workers == 0)
+                expect(len(client.request("threads")["threads"]), workers + 1)
+                leaf = frame(client, thread, "tiny", 1)
+                expect(expression(client, "input", leaf["id"]), str(39 + identity))
+                stack = client.request("stackTrace", threadId=thread)["stackFrames"]
+                expect(any(item["name"] == "main" for item in stack), workers == 0)
+                active = client.request("dewdrop/tasks")["tasks"]
+                task, = (task for task in active if task["state"] == "running")
+                expect((task["id"], task["threadId"], task["line"]), (str(identity), thread, 7))
+                complete = request_and_stop(client, "stepOut", "step", threadId=thread)
+                expect(complete["description"], "Dew task completed")
+                history = client.request("dewdrop/tasks")["tasks"]
+                task, = (task for task in history if task["id"] == str(identity))
+                expect((task["result"], task["threadId"]), (str(40 + identity), None))
+                expect(gate.write(b"x"), 1)
+                if identity == 1:
+                    breakpoints(client, source, 7)
+            client.request("continue", threadId=owner)
+            finish(client, 42)
+
+
 def pause_and_attach(program):
     with adapter() as (_, client):
         prepare(client, program, stopOnEntry=True)
@@ -715,6 +764,11 @@ def main():
         provider = work / "attach-wait.o"
         run("clang", "--target=x86_64-linux-gnu", *C_FLAGS, "-funwind-tables",
             "-c", SOURCES / "attach_wait_host.c", "-o", provider)
+        short_tasks = work / "short-tasks"
+        build(args.compiler.resolve(), "dew", short_tasks, "--debug-runtime", "inspect", "--link-object", provider,
+              sources=(SOURCES / "short_tasks.dew",))
+        short_task_steps(short_tasks)
+        print("Dew DAP followed two short children from the same statement with zero, one, and two workers")
         attach = work / "attach-wait"
         recorded = "/dew-attach-fixtures"
         build(args.bootstrap.resolve(), "bootstrap", attach, "--debug-runtime", "inspect", "--link-object", provider,
