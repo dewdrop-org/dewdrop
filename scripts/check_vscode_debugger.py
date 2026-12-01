@@ -113,7 +113,7 @@ def main():
               "--debug-prefix-map", f"{SOURCES}=/dew-build/sources", "--link-object", provider, *delivery,
               sources=(attach_source,), platform=f"{host}-{arch}")
         macos_editor = macos_editor_binary(args.code) if host == "macos" else None
-        launcher = (macos_editor,) if macos_editor else (args.code, "--wait")
+        launcher = ((macos_editor, "--force-disable-user-env") if macos_editor else (args.code, "--wait"))
         command = (*launcher, "--new-window", "--disable-workspace-trust", "--skip-welcome",
             f"--user-data-dir={scratch / 'profile'}", f"--extensions-dir={scratch / 'extensions'}",
             f"--extensionDevelopmentPath={extension}", f"--extensionTestsPath={extension / 'test/smoke.js'}",
