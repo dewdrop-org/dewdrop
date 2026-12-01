@@ -1,6 +1,7 @@
 """Archive a Dewdrop compiler and smoke-test the unpacked package."""
 
 import argparse
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -9,6 +10,10 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEBUG_TOOL_PATHS = (
+    "debugger", "editors/vscode", "fixtures/debug", "fixtures/scoped-task-probe.dew", "fixtures/checked/task-records.c",
+    "fixtures/checked/task-records.dew", "runtime", "scripts", "docs/dew-debugger.md", "docs/debugging*.md",
+)
 
 
 def add_file(archive, name, data, permissions):
@@ -17,6 +22,12 @@ def add_file(archive, name, data, permissions):
     info.external_attr = (stat.S_IFREG | permissions) << 16
     info.compress_type = zipfile.ZIP_DEFLATED
     archive.writestr(info, data)
+
+
+def add_debug_tools(archive):
+    names = subprocess.check_output(("git", "ls-files", "-z", "--", *DEBUG_TOOL_PATHS), cwd=ROOT)
+    for name in sorted(os.fsdecode(item) for item in names.split(b"\0") if item):
+        add_file(archive, name, (ROOT / name).read_bytes(), 0o644)
 
 
 def package(args):
@@ -32,6 +43,8 @@ def package(args):
         with zipfile.ZipFile(pending, "w") as archive:
             add_file(archive, name, compiler.read_bytes(), 0o755)
             add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644)
+            if args.with_debug_tools:
+                add_debug_tools(archive)
         extracted = work / "extracted"
         with zipfile.ZipFile(pending) as archive:
             archive.extractall(extracted)
@@ -57,9 +70,13 @@ def main():
     format_ = parser.add_mutually_exclusive_group()
     format_.add_argument("--wasi", action="store_true")
     format_.add_argument("--windows", action="store_true")
+    parser.add_argument("--with-debug-tools", action="store_true",
+                        help="include the native debugger, editor extension, runtime sources and debug fixtures")
     parser.add_argument("--wasmtime", default="wasmtime")
     parser.add_argument("--launcher", action="append", default=[], help="native emulator command prefix")
     args = parser.parse_args()
+    if args.wasi and args.with_debug_tools:
+        parser.error("--with-debug-tools requires a native compiler package")
     package(args)
 
 

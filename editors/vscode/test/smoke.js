@@ -22,6 +22,7 @@ function waitFor(register, predicate) {
 
 async function smoke() {
   const root = process.env.DEW_VSCODE_REPO;
+  const compiler = process.env.DEW_VSCODE_COMPILER;
   const folder = vscode.workspace.workspaceFolders[0];
   const extension = vscode.extensions.getExtension('dewdrop.dewdrop-debug');
   await extension.activate();
@@ -41,7 +42,7 @@ async function smoke() {
     const arrival = waitFor(received.event, ({ message }) => message.event === 'stopped');
     assert.equal(await vscode.debug.startDebugging(folder, {
       name: 'Dew launch smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
-      build: true, sources: [file.fsPath], program: path.join(folder.uri.fsPath, 'launch'), runtimeInspection: true,
+      build: true, compiler, sources: [file.fsPath], program: path.join(folder.uri.fsPath, 'launch'), runtimeInspection: true,
     }), true);
     const { session, message } = await arrival;
     assert.equal(message.body.reason, 'breakpoint');
@@ -61,7 +62,7 @@ async function smoke() {
       let taskStop = waitFor(received.event, ({ message }) => message.event === 'stopped');
       assert.equal(await vscode.debug.startDebugging(folder, {
         name: 'Dew tasks smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
-        build: true, sources: [tasks.fsPath], program: path.join(folder.uri.fsPath, 'tasks'),
+        build: true, compiler, sources: [tasks.fsPath], program: path.join(folder.uri.fsPath, 'tasks'),
         runtimeInspection: true, env: { DEW_TASK_WORKERS: '0' },
       }), true);
       const beforeSpawn = await taskStop;

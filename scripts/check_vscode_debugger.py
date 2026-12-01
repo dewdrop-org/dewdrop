@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--code", default="code")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
     args = parser.parse_args()
+    compiler = args.compiler.resolve()
     extension = ROOT / "editors/vscode"
     with tempfile.TemporaryDirectory(prefix="dewdrop-vscode-") as directory:
         scratch = Path(directory)
@@ -24,7 +25,7 @@ def main():
         source_dir = workspace / "moved sources"
         source_dir.mkdir()
         (source_dir / "pause.dew").write_bytes((SOURCES / "pause.dew").read_bytes())
-        build(args.compiler.resolve(), "dew", workspace / "attach", "--debug-runtime", "inspect",
+        build(compiler, "dew", workspace / "attach", "--debug-runtime", "inspect",
               "--debug-prefix-map", f"{SOURCES}=/dew-build/sources",
               sources=(SOURCES / "pause.dew",))
         result = subprocess.run((
@@ -32,8 +33,9 @@ def main():
             f"--user-data-dir={scratch / 'profile'}", f"--extensions-dir={scratch / 'extensions'}",
             f"--extensionDevelopmentPath={extension}", f"--extensionTestsPath={extension / 'test/smoke.js'}",
             workspace,
-        ), cwd=ROOT, timeout=90, env=os.environ | {"DEW_VSCODE_REPO": str(ROOT), "DEW_VSCODE_REPORT": str(report)},
-                               capture_output=True, text=True)
+        ), cwd=ROOT, timeout=90, env=os.environ | {
+            "DEW_VSCODE_REPO": str(ROOT), "DEW_VSCODE_REPORT": str(report), "DEW_VSCODE_COMPILER": str(compiler),
+        }, capture_output=True, text=True)
         evidence = report.read_text() if report.is_file() else "VS Code test host produced no report"
         if result.returncode or "DEW VSCODE SMOKE PASSED" not in evidence:
             raise AssertionError(f"VS Code status {result.returncode}\n{evidence}\n{result.stdout}{result.stderr}")

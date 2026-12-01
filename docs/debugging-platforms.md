@@ -67,6 +67,8 @@ Windows local locations use CodeView register-relative ranges. The PE image carr
 
 The Windows harness rejects an unrelated PDB and compares two bundles built under different temporary directories. The Linux bundle harness extracts a split-symbol build and checks source stepping through stock LLDB and lldb-dap, plus checked array reads.
 
+An opt-in native compiler archive includes the debugger, editor extension, runtime sources and fixtures. The Linux x86-64 installation probe ran from an extracted directory outside the checkout. It built and unpacked a split-symbol application, mapped the original source root, inspected a Dew local through DAP, and passed the VS Code build, watch, task and attach smoke tests. The default compiler archive matched its baseline bytes. [Native archive setup](dew-debugger.md#native-archive)
+
 ## Issues found during qualification
 
 | Side | Issue | Result |

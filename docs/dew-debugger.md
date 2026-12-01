@@ -4,6 +4,22 @@ Build the compiler with `just self-host` and use LLVM 23.1.3's LLDB Python
 bindings. Run `python3 -m debugger.adapter --check-engine` from the Dewdrop
 checkout to check that they load under your selected Python interpreter.
 
+## Native archive
+
+Use the release packager to include the Dew debugger, editor extension,
+runtime sources, and debugger fixtures with the native compiler.
+
+```sh
+python3 scripts/package_release.py build/dewdrop-dew build/dewdrop-debug-tools.zip --with-debug-tools
+unzip build/dewdrop-debug-tools.zip -d dewdrop-debug-tools
+cd dewdrop-debug-tools
+python3 -m debugger.adapter --check-engine
+```
+
+Install the debugger and linker tools on the machine that will run the
+archive. Open the extracted directory with the VS Code command below and
+set `"compiler": "${workspaceFolder}/dewdrop"` in the launch configuration.
+
 ## VS Code
 
 Open the checkout with `code --extensionDevelopmentPath=editors/vscode .`.
