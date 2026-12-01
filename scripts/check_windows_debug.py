@@ -11,7 +11,7 @@ import tempfile
 from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import check_attach_wait
+from check_dew_debugger import check_attach_wait, mismatched_attach
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
@@ -138,6 +138,7 @@ def check(args, kind, artifacts, work, target, execute):
             raise AssertionError(stops)
         if execute:
             check_attach_wait(attach, SOURCE_MAP)
+            mismatched_attach(attach, program, SOURCE_MAP)
     if execute:
         cli_check(args.lldb, program, columns=False, settings=SOURCE_SETTINGS)
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)

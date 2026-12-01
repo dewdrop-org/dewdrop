@@ -34,8 +34,10 @@ existing executable and a separate `preLaunchTask`.
 ```
 
 For attach, use `"request": "attach"`, the linked executable as `program`,
-and the process ID as `processId`. An omitted process ID opens a prompt. Linux
-process ownership and ptrace permissions apply. The extension selects the
+and the process ID as `processId`. An omitted process ID opens a prompt. The
+running executable must match the selected build identity. A copy with the
+same identity also works. Linux process ownership and ptrace permissions
+apply. The extension selects the
 compiler, Python interpreter, and LLDB path through the corresponding launch
 options. `dewdropRoot` identifies the checkout or installation when the
 extension lives outside it.

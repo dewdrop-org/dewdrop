@@ -247,8 +247,13 @@ class Adapter:
             self.inspector = Inspector(self.lldb, self.target, program)
             if self.inspector.host == "macos":
                 self.load_macos_symbols(program)
-            if self.target.GetModuleAtIndex(0).GetNumCompileUnits() == 0:
+            module = self.target.GetModuleAtIndex(0)
+            if module.GetNumCompileUnits() == 0:
                 raise ValueError("no matching source symbols were loaded for this executable")
+            if not self.owns_process:
+                self.attach_identity = module.GetUUIDString()
+                if not self.attach_identity:
+                    raise ValueError("Dew attach requires an executable with a build identity")
         except (ValueError, OSError) as error:
             self.debugger.DeleteTarget(self.target)
             self.target = None
@@ -258,15 +263,17 @@ class Adapter:
         self.state = "configuring"
         self.after.append(("initialized", None))
 
+    def build_identities(self, path):
+        modules = self.lldb.SBModuleSpecList.GetModuleSpecifications(str(path))
+        return {self.lldb.SBModule(modules.GetSpecAtIndex(index)).GetUUIDString() for index in range(modules.GetSize())}
+
     def load_macos_symbols(self, program):
         companion = program.with_name(program.name + ".dSYM") / "Contents" / "Resources" / "DWARF" / program.name
         if not companion.is_file():
             return
         module = self.target.GetModuleAtIndex(0)
         identity = module.GetUUIDString()
-        candidates = self.lldb.SBModuleSpecList.GetModuleSpecifications(str(companion))
-        if not identity or not any(self.lldb.SBModule(candidates.GetSpecAtIndex(index)).GetUUIDString() == identity
-                                   for index in range(candidates.GetSize())):
+        if not identity or identity not in self.build_identities(companion):
             raise ValueError("dSYM UUID does not match the linked Dew executable")
         if module.GetSymbolFileSpec().fullpath == str(companion):
             return
@@ -291,6 +298,46 @@ class Adapter:
     def remove_internal(self, role):
         if role in self.internal:
             self.target.BreakpointDelete(self.internal.pop(role))
+
+    def attach_process(self):
+        engine = self.lldb
+        message = "running executable does not match the selected Dew build"
+        # The Linux kernel link still names the executing inode after a
+        # rebuild replaces the executable on disk.
+        live_path = Path(f"/proc/{self.pid}/exe") if self.inspector.host == "linux" and sys.platform == "linux" else None
+        if live_path is not None:
+            live_identities = self.build_identities(live_path)
+            if self.attach_identity not in live_identities:
+                self.state = "attach-failed"
+                raise RequestError(message if live_identities else "could not verify the running executable's identity")
+        attach = engine.SBAttachInfo(self.pid)
+        attach.SetListener(self.listener)
+        breakpoints = [self.target.GetBreakpointAtIndex(index) for index in range(self.target.GetNumBreakpoints())]
+        enabled = [point for point in breakpoints if point.IsEnabled()]
+        for point in enabled:
+            point.SetEnabled(False)
+        error = engine.SBError()
+        self.debugger.SetAsync(False)
+        try:
+            self.process = self.target.Attach(attach, error)
+        finally:
+            self.debugger.SetAsync(True)
+        if error.Fail():
+            for point in enabled:
+                point.SetEnabled(True)
+            self.require_status(error, "LLDB could not attach to the Dew process")
+
+        module = self.target.FindModule(self.target.GetExecutable())
+        if (module.GetUUIDString() != self.attach_identity or
+                live_path is not None and self.attach_identity not in self.build_identities(live_path)):
+            self.state = "attach-failed"
+            detached = self.process.Detach(False)
+            if detached.Fail():
+                raise RequestError(f"{message}. LLDB could not detach: {detached.GetCString()}")
+            self.process = None
+            raise RequestError(message)
+        for point in enabled:
+            point.SetEnabled(True)
 
     def configuration_done(self, _, __):
         if self.state != "configuring":
@@ -325,9 +372,7 @@ class Adapter:
                 self.outputs.append((category, path.open("rb"), decoder))
             self.process = self.target.Launch(launch, error)
         else:
-            attach = engine.SBAttachInfo(self.pid)
-            attach.SetListener(self.listener)
-            self.process = self.target.Attach(attach, error)
+            self.attach_process()
         self.require_status(error, "LLDB could not start the debuggee")
         self.state = "running"
         self.after.append(("process", {"name": self.program.name, "systemProcessId": self.process.GetProcessID(),
@@ -377,7 +422,7 @@ class Adapter:
             raise RequestError(error.GetCString() or message)
 
     def require_target(self):
-        if self.target is None or self.state in ("new", "initialized", "exited", "disconnected"):
+        if self.target is None or self.state in ("new", "initialized", "attach-failed", "exited", "disconnected"):
             raise RequestError("no active Dew debug target")
 
     def require_stopped(self, *, inspect=False):
@@ -1244,7 +1289,7 @@ class Adapter:
         self.writer.event("stopped", body)
 
     def poll(self):
-        if self.process is None or self.state in ("disconnected", "exited", "configuring"):
+        if self.process is None or self.state in ("disconnected", "exited", "configuring", "attach-failed"):
             return
         event = self.lldb.SBEvent()
         for _ in range(64):

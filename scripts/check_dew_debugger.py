@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -502,57 +503,86 @@ def pause_and_attach(program):
                         target.wait(timeout=TIMEOUT)
 
 
-def check_attach_wait(program, source_map=()):
-    with adapter() as (engine, client):
-        command = (program,)
-        if sys.platform == "linux":
-            grant = ("import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, int(sys.argv[1]), 0, 0, 0); "
-                     "os.execv(sys.argv[2], [sys.argv[2]])")
-            command = (sys.executable, "-c", grant, str(engine.pid), program)
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as target:
-            def wait_marker():
-                ready = Queue(maxsize=1)
-                Thread(target=lambda: ready.put(target.stdout.read(1)), daemon=True).start()
-                try:
-                    expect(ready.get(timeout=TIMEOUT), b"R")
-                except Empty:
-                    raise TimeoutError("the attach fixture did not enter its host call") from None
+def wait_marker(target):
+    ready = Queue(maxsize=1)
+    Thread(target=lambda: ready.put(target.stdout.read(1)), daemon=True).start()
+    try:
+        expect(ready.get(timeout=TIMEOUT), b"R")
+    except Empty:
+        raise TimeoutError("the attach fixture did not enter its host call") from None
 
-            try:
-                wait_marker()
-                prepare(client, program, command="attach", processId=target.pid, sourceMap=list(source_map))
-                point, = breakpoints(client, "attach_wait.dew", 5)
+
+@contextmanager
+def launch_waiter(engine, program):
+    command = (program,)
+    if sys.platform == "linux":
+        grant = ("import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, int(sys.argv[1]), 0, 0, 0); "
+                 "os.execv(sys.argv[2], [sys.argv[2]])")
+        command = (sys.executable, "-c", grant, str(engine.pid), program)
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as target:
+        try:
+            wait_marker(target)
+            yield target
+        finally:
+            if target.poll() is None:
+                target.kill()
+
+
+def check_attach_wait(program, source_map=(), *, running=None):
+    with adapter() as (engine, client), launch_waiter(engine, running or program) as target:
+        prepare(client, program, command="attach", processId=target.pid, sourceMap=list(source_map))
+        point, = breakpoints(client, "attach_wait.dew", 5)
+        expect(point["verified"], True)
+        start(client)
+        stopped(client, "entry")
+        owners = []
+        for candidate in client.request("threads")["threads"]:
+            stack = client.request("stackTrace", threadId=candidate["id"])["stackFrames"]
+            if any(item["name"] == "dh_attach_wait" for item in stack):
+                owners.append(candidate["id"])
+        thread, = owners
+        client.request("continue", threadId=thread)
+        paused = request_and_stop(client, "pause", "pause", threadId=thread)
+        expect(paused["threadId"], thread)
+        client.request("continue", threadId=thread)
+        target.stdin.write(b"x")
+        target.stdin.flush()
+        event = stopped(client, "breakpoint")
+        expect(event["threadId"], thread)
+        expect(event["hitBreakpointIds"], [point["id"]])
+        current = frame(client, thread, "main", 5)
+        expect(Path(current["source"]["path"]).resolve(), SOURCES / "attach_wait.dew")
+        expect(expression(client, "result", current["id"]), "42")
+        client.request("disconnect", terminateDebuggee=False)
+        client.event("terminated")
+        wait_marker(target)
+        expect(target.poll(), None)
+        target.stdin.write(b"x")
+        target.stdin.flush()
+        expect(target.wait(timeout=TIMEOUT), 42)
+
+
+def mismatched_attach(program, unrelated, source_map=()):
+    cases = (False, True) if sys.platform == "linux" else (False,)
+    for replaced in cases:
+        with adapter() as (engine, client), tempfile.TemporaryDirectory(prefix="dew-wrong-attach-") as temporary:
+            running = program
+            if replaced:
+                running = Path(shutil.copy2(program, temporary))
+            with launch_waiter(engine, running) as target:
+                if replaced:
+                    replacement = Path(shutil.copy2(unrelated, Path(temporary) / "replacement"))
+                    replacement.replace(running)
+                prepare(client, running if replaced else unrelated, command="attach",
+                        processId=target.pid, sourceMap=list(source_map))
+                point, = breakpoints(client, "main.dew", 7)
                 expect(point["verified"], True)
-                start(client)
-                stopped(client, "entry")
-                owners = []
-                for candidate in client.request("threads")["threads"]:
-                    stack = client.request("stackTrace", threadId=candidate["id"])["stackFrames"]
-                    if any(item["name"] == "dh_attach_wait" for item in stack):
-                        owners.append(candidate["id"])
-                thread, = owners
-                client.request("continue", threadId=thread)
-                paused = request_and_stop(client, "pause", "pause", threadId=thread)
-                expect(paused["threadId"], thread)
-                client.request("continue", threadId=thread)
-                target.stdin.write(b"x")
-                target.stdin.flush()
-                event = stopped(client, "breakpoint")
-                expect(event["threadId"], thread)
-                expect(event["hitBreakpointIds"], [point["id"]])
-                current = frame(client, thread, "main", 5)
-                expect(Path(current["source"]["path"]).resolve(), SOURCES / "attach_wait.dew")
-                expect(expression(client, "result", current["id"]), "42")
+                failure(client, "configurationDone", "running executable does not match the selected Dew build")
+                failure(client, "modules", "no active Dew debug target")
                 client.request("disconnect", terminateDebuggee=False)
-                client.event("terminated")
-                wait_marker()
                 expect(target.poll(), None)
-                target.stdin.write(b"x")
-                target.stdin.flush()
-                expect(target.wait(timeout=TIMEOUT), 42)
-            finally:
-                if target.poll() is None:
-                    target.kill()
+                expect(target.communicate(b"xx", timeout=TIMEOUT), (b"R", None))
+                expect(target.returncode, 42)
 
 
 def check_native_thread_stop(client, process_id, expected_threads):
@@ -820,8 +850,11 @@ def main():
         recorded = "/dew-attach-fixtures"
         build(args.bootstrap.resolve(), "bootstrap", attach, "--debug-runtime", "inspect", "--link-object", provider,
               "--debug-prefix-map", f"{SOURCES}={recorded}", sources=(SOURCES / "attach_wait.dew",))
-        check_attach_wait(attach, ((recorded, SOURCES.as_posix()),))
+        relocated = Path(shutil.copy2(attach, work / "relocated-attach-wait"))
+        check_attach_wait(attach, ((recorded, SOURCES.as_posix()),), running=relocated)
         print("Dew DAP attached to a host-call waiter, inspected the mapped Dew local, and detached at the breakpoint")
+        mismatched_attach(attach, work / "step")
+        print("Dew DAP rejected unrelated and replaced executables and preserved the running target")
         thread_control(args.compiler.resolve(), work)
         print("Dew DAP worker progress, cross-thread step interruption, and pause inside a host call passed")
         controller_loss(work / "pause")

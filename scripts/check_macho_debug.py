@@ -14,7 +14,7 @@ from build_debug import verify_desktop
 from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import adapter, check_attach_wait, failure
+from check_dew_debugger import adapter, check_attach_wait, failure, mismatched_attach
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
@@ -171,6 +171,7 @@ def check(args, work, artifacts, kind, arch, native):
         if kind == "bootstrap":
             check_callback_bridge(args.lldb, callback, settings=SOURCE_SETTINGS, require_eh_frame=False)
             check_attach_wait(attach, SOURCE_MAP)
+            mismatched_attach(attach, program, SOURCE_MAP)
         else:
             for workers in (0, 1, 2):
                 env = os.environ | {"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"}
