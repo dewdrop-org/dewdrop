@@ -15,7 +15,8 @@ from check_debug_bundle import configure_source_breakpoints
 from check_debug_probe import TIMEOUT, expect, run
 from check_native_debug import MAIN, BUMP, SETTINGS, SOURCES, build, cli_check, dap_check
 from check_native_runtime import (build_callback_bridge, check_arrays, check_callback_bridge,
-                                  check_failure, check_tasks, check_worker_frame)
+                                  check_failure, check_tasks, check_worker_frame, lldb_check,
+                                  source_breakpoint)
 from check_native_values import VALUES, cli_values, dap_values
 from link_native import FORMATS, ROOT, object_sections
 from native_link import C_FLAGS
@@ -102,6 +103,27 @@ def check_frames(lldb, program, connect):
         raise AssertionError(output)
 
 
+def check_code_publish(lldb, program, connect):
+    disassembly = run(lldb, "--no-lldbinit", "--batch", program, "-o", "disassemble -n dd_os_publish",
+                      capture_output=True, text=True).stdout
+    returned = re.search(r"(0x[0-9a-f]+)\]? <\+\d+>:\s+ret(?:\s|$)", disassembly)
+    if returned is None:
+        raise AssertionError(disassembly)
+    launch = connect or "process launch --stop-at-entry"
+    actions = (
+        launch, "image show-unwind -n dd_os_publish",
+        f"breakpoint set --address {returned[1]}", "continue", "@commit-return", "breakpoint disable 1",
+        "breakpoint set --name dd_os_publish --skip-prologue false", source_breakpoint("root_values.dew", 12),
+        "continue", "@publish-entry", "breakpoint enable 1",
+        "stepi", "@publish-prologue", "continue", "@publish-return",
+        "continue", "@root-and-lease", "breakpoint delete 1 2 3", "continue",
+    )
+    checks = ("commit-return", "publish-entry", "publish-prologue", "publish-return", "root-and-lease")
+    output = lldb_check(lldb, program, actions, checks, settings=SOURCE_SETTINGS)
+    if "eh_frame UnwindPlan:" not in output:
+        raise AssertionError(output)
+
+
 def stage(args, target, compiler, kind, work):
     work.mkdir(parents=True)
     for name, sources in (("source", (MAIN, BUMP)), ("values", (VALUES,))):
@@ -109,6 +131,9 @@ def stage(args, target, compiler, kind, work):
     for name in ("failure", "runtime_values"):
         build(compiler, kind, work / name, "--debug-runtime", "inspect", *SOURCE_OPTIONS,
               sources=(SOURCES / f"{name}.dew",), platform=target)
+    if target == "linux-riscv64":
+        build(compiler, kind, work / "root_values", "--debug-runtime", "inspect", *SOURCE_OPTIONS,
+              sources=(SOURCES / "root_values.dew",), platform=target)
     with tempfile.TemporaryDirectory(prefix="dew-risc-provider-", dir=work) as temporary:
         scratch = Path(temporary)
         if kind == "bootstrap":
@@ -128,6 +153,8 @@ def check(args, target, kind, work, emulator, cpu):
     source, values = (work / name / name for name in ("source", "values"))
     # Artifact transfer may drop executable permissions. Restore them in the replay copy.
     cases = ("bridge-callback",) if kind == "bootstrap" else ("tasks", "worker")
+    if target == "linux-riscv64":
+        cases += ("root_values",)
     for program in (source, values, *(work / name for name in ("failure", "runtime_values", *cases))):
         program.chmod(0o755)
     check_artifact(args, target, source, emulator, cpu, 75, cli_check, dap_check)
@@ -145,6 +172,10 @@ def check(args, target, kind, work, emulator, cpu):
         with guest(emulator, cpu, work / "bridge-callback", 42) as connect:
             check_callback_bridge(args.lldb, work / "bridge-callback", connect, settings=SOURCE_SETTINGS)
         print(f"{target} {kind}: owner callback and indirect bridge unwind passed")
+        if target == "linux-riscv64":
+            with guest(emulator, cpu, work / "root_values", 42) as connect:
+                check_code_publish(args.lldb, work / "root_values", connect)
+            print(f"{target} {kind}: code publication unwind and read-only lease inspection passed")
     else:
         tasks, worker = work / "tasks", work / "worker"
         for workers in (0, 1, 2):

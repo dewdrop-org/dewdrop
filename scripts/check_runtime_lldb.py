@@ -183,16 +183,29 @@ def check(debugger, mode):
         expect(site.GetLineEntry().GetLine(), 3)
         expect(site.FindVariable("before").GetValueAsUnsigned(), 42)
         expect(site.FindVariable("input").GetValueAsUnsigned(), 41)
-    elif mode == "root-and-lease":
+    elif mode == "commit-return":
+        wrapper = thread.GetFrameAtIndex(0)
+        expect(wrapper.GetFunctionName(), "dd_os_publish")
+        expect(wrapper.GetCFA(), wrapper.GetSP())
+        expect(frame("checked_commit_root").GetFrameID(), 1)
+        expect(frame("main").GetLineEntry().GetLine(), 7)
+    elif mode in ("publish-entry", "publish-prologue", "publish-return", "root-and-lease"):
         item = frame("main")
         owner = context(item)
-        record = runtime.value(owner, *variable(item, "item"))
-        expect(record, {"half": 513, "wide": 18446744073709551614, "word": 42})
-        lease = runtime.value(owner, *variable(item, "lease"))
-        expect((lease["state"], lease["extent"]), ("leased", 65536))
-        raw = runtime.bytes(lease["address"], 8)
-        if raw == bytes(8):
-            raise AssertionError("the published Dew code lease did not contain its stub bytes")
+        reference = variable(item, "item")
+        if mode == "root-and-lease":
+            expect(runtime.value(owner, *reference), {"half": 513, "wide": 18446744073709551614, "word": 42})
+            lease = runtime.value(owner, *variable(item, "lease"))
+            expect((lease["state"], lease["extent"]), ("leased", 65536))
+            raw = runtime.bytes(lease["address"], 8)
+            if raw == bytes(8):
+                raise AssertionError("the published Dew code lease did not contain its stub bytes")
+        else:
+            wrapper = thread.GetFrameAtIndex(0)
+            expect(wrapper.GetFunctionName(), "dd_os_publish")
+            expect(item.GetLineEntry().GetLine(), 11)
+            expect(wrapper.GetCFA() - wrapper.GetSP(), 16 if mode == "publish-prologue" else 0)
+            inspection_error(lambda: runtime.value(owner, *reference), "Dew checked context update in progress")
     elif mode in ("bridge-entry", "bridge-prologue", "bridge-callback", "bridge-return"):
         names = ["dd_bridge", "dh_bridge_event", "main"]
         if mode == "bridge-callback":

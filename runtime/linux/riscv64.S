@@ -48,11 +48,22 @@ dd_os_reserve:
 1:  ret
 
 .globl dd_os_commit, dd_os_publish
+#ifdef DEW_DEBUG_UNWIND
+.type dd_os_commit,@function
+.type dd_os_publish,@function
+#endif
 dd_os_commit:
+#ifdef DEW_DEBUG_UNWIND
+    // Commit jumps into the publish wrapper after the stack is restored.
+    .cfi_startproc
+#endif
     li a2, 3                        # PROT_READ | PROT_WRITE
     j .Lprotect
 dd_os_publish:
     addi sp, sp, -16
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 16
+#endif
     sd a0, 0(sp)
     sd a1, 8(sp)
     add a1, a1, a0                   # exclusive end of the code range
@@ -63,6 +74,9 @@ dd_os_publish:
     mv t0, a0
     ld a0, 0(sp)
     addi sp, sp, 16
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 0
+#endif
     bnez t0, 1f
     li a2, 5                        # PROT_READ | PROT_EXEC
 .Lprotect:
@@ -72,6 +86,11 @@ dd_os_publish:
     ret
 1:  li a0, 0
     ret
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_endproc
+    .size dd_os_commit, dd_os_publish-dd_os_commit
+    .size dd_os_publish, .-dd_os_publish
+#endif
 
 .globl dd_os_release
 dd_os_release:
