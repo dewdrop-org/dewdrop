@@ -12,7 +12,8 @@ import time
 
 from check_debug_probe import TIMEOUT, expect, run
 from check_native_debug import MAIN, BUMP, SETTINGS, build, cli_check, dap_check
-from check_native_runtime import build_profile, check_arrays, check_failure, check_tasks, lldb_check
+from check_native_runtime import (build_callback_bridge, build_profile, check_arrays, check_callback_bridge,
+                                  check_failure, check_tasks, lldb_check)
 from check_native_values import VALUES, cli_values, dap_values
 from link_native import ROOT
 from native_link import C_FLAGS
@@ -136,6 +137,11 @@ def main():
                 build_profile(compiler, kind, program, fixture, platform=platform)
                 with guest(emulator, cpu, program, status, failure=status == 70) as connect:
                     check(args.lldb, program, connect)
+            if kind == "bootstrap":
+                bridge = build_callback_bridge(compiler, args.clang, Path(directory), platform)
+                with guest(emulator, cpu, bridge, 42) as connect:
+                    check_callback_bridge(args.lldb, bridge, connect)
+                print(f"{platform} {kind}: owner callback and indirect bridge unwind passed")
             if platform == "linux-aarch64" and kind == "dew":
                 tasks = source.with_name(f"{source.stem}-tasks")
                 build_profile(compiler, kind, tasks, "tasks.dew", platform=platform)

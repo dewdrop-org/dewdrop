@@ -50,6 +50,8 @@ def desktop_objects(args, work, arch, artifact, translate, *, tasks=False):
     if args.fixture_host:
         sources.append(ROOT / CALLBACK_HOST[0])
     defines = ["-DDEW_CHECKED_RUNTIME"]
+    if getattr(args, "native_debug_info", "none") != "none":
+        defines.append("-DDEW_DEBUG_UNWIND")
     if args.compiler_host:
         defines.append("-DDEW_COMPILER_HOST")
     if tasks:

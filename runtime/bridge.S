@@ -16,6 +16,39 @@
 #endif
 #endif
 
+// Mach-O CFI location deltas must stay within the same atom.
+#if defined(DEW_DEBUG_UNWIND) && defined(__APPLE__)
+#define LOCAL(name) L##name
+#else
+#define LOCAL(name) .L##name
+#endif
+
+.macro bridge_start
+#if defined(DEW_DEBUG_UNWIND) && defined(_WIN32)
+    .seh_proc SYMBOL(dd_bridge)
+#endif
+SYMBOL(dd_bridge):
+#if defined(DEW_DEBUG_UNWIND) && !defined(_WIN32)
+    .cfi_startproc
+#endif
+.endm
+
+.macro bridge_body
+#if defined(DEW_DEBUG_UNWIND) && defined(_WIN32)
+    .seh_endprologue
+#endif
+.endm
+
+.macro bridge_end
+#ifdef DEW_DEBUG_UNWIND
+#ifdef _WIN32
+    .seh_endproc
+#else
+    .cfi_endproc
+#endif
+#endif
+.endm
+
 .text
 #if defined(__x86_64__)
 .globl SYMBOL(dd_mark)
@@ -34,14 +67,42 @@ SIZE(dd_mark)
 
 .globl SYMBOL(dd_bridge)
 TYPE(dd_bridge)
-SYMBOL(dd_bridge):
-    push %rbp
-    push %rbx
-    push %r12
-    push %r13
-    push %r14
-    push %r15
+.macro bridge_push reg, offset
+    push \reg
+#ifdef DEW_DEBUG_UNWIND
+#ifdef _WIN32
+    .seh_pushreg \reg
+#else
+    .cfi_adjust_cfa_offset 8
+    .cfi_offset \reg, \offset
+#endif
+#endif
+.endm
+
+.macro bridge_pop reg
+    pop \reg
+#if defined(DEW_DEBUG_UNWIND) && !defined(_WIN32)
+    .cfi_adjust_cfa_offset -8
+    .cfi_restore \reg
+#endif
+.endm
+
+bridge_start
+    bridge_push %rbp, -16
+    bridge_push %rbx, -24
+    bridge_push %r12, -32
+    bridge_push %r13, -40
+    bridge_push %r14, -48
+    bridge_push %r15, -56
     sub $8, %rsp
+#ifdef DEW_DEBUG_UNWIND
+#ifdef _WIN32
+    .seh_stackalloc 8
+#else
+    .cfi_adjust_cfa_offset 8
+#endif
+#endif
+    bridge_body
     mov $17, %ebp
     mov $19, %ebx
     mov $23, %r12d
@@ -52,29 +113,33 @@ SYMBOL(dd_bridge):
     mov %esi, %edi
     call *%r11
     cmp $17, %rbp
-    jne .Lcorrupt
+    jne LOCAL(corrupt)
     cmp $19, %rbx
-    jne .Lcorrupt
+    jne LOCAL(corrupt)
     cmp $23, %r12
-    jne .Lcorrupt
+    jne LOCAL(corrupt)
     cmp $29, %r13
-    jne .Lcorrupt
+    jne LOCAL(corrupt)
     cmp $31, %r14
-    jne .Lcorrupt
+    jne LOCAL(corrupt)
     cmp $37, %r15
-    jne .Lcorrupt
-    jmp .Lrestore
-.Lcorrupt:
+    jne LOCAL(corrupt)
+    jmp LOCAL(restore)
+LOCAL(corrupt):
     mov $-1, %eax
-.Lrestore:
+LOCAL(restore):
     add $8, %rsp
-    pop %r15
-    pop %r14
-    pop %r13
-    pop %r12
-    pop %rbx
-    pop %rbp
+#if defined(DEW_DEBUG_UNWIND) && !defined(_WIN32)
+    .cfi_adjust_cfa_offset -8
+#endif
+    bridge_pop %r15
+    bridge_pop %r14
+    bridge_pop %r13
+    bridge_pop %r12
+    bridge_pop %rbx
+    bridge_pop %rbp
     ret
+    bridge_end
 SIZE(dd_bridge)
 
 #elif defined(__aarch64__)
@@ -112,31 +177,87 @@ TYPE(dd_bridge)
 .endm
 .macro arm_verify reg, value
     cmp \reg, #\value
-    b.ne .Lcorrupt
+    b.ne LOCAL(corrupt)
 .endm
-SYMBOL(dd_bridge):
+
+.macro arm_saved first, second, offset
+#ifdef DEW_DEBUG_UNWIND
+#ifdef _WIN32
+    .if \offset == 0
+        .seh_save_regp_x \first, 96
+    .elseif \offset == 80
+        .seh_save_fplr \offset
+    .else
+        .seh_save_regp \first, \offset
+    .endif
+#else
+    .cfi_offset \first, \offset - 96
+    .cfi_offset \second, \offset - 88
+#endif
+#endif
+.endm
+
+.macro arm_restored first, second, offset
+#ifdef DEW_DEBUG_UNWIND
+#ifdef _WIN32
+    arm_saved \first, \second, \offset
+#else
+    .cfi_restore \first
+    .cfi_restore \second
+#endif
+#endif
+.endm
+
+bridge_start
     stp x19, x20, [sp, #-96]!
+#if defined(DEW_DEBUG_UNWIND) && !defined(_WIN32)
+    .cfi_def_cfa_offset 96
+#endif
+    arm_saved x19, x20, 0
     stp x21, x22, [sp, #16]
+    arm_saved x21, x22, 16
     stp x23, x24, [sp, #32]
+    arm_saved x23, x24, 32
     stp x25, x26, [sp, #48]
+    arm_saved x25, x26, 48
     stp x27, x28, [sp, #64]
+    arm_saved x27, x28, 64
     stp x29, x30, [sp, #80]
+    arm_saved x29, x30, 80
+    bridge_body
     arm_bridge_registers arm_seed
     mov x9, x0
     mov w0, w1
     blr x9
     arm_bridge_registers arm_verify
-    b .Lrestore
-.Lcorrupt:
+    b LOCAL(restore)
+LOCAL(corrupt):
     mov w0, #-1
-.Lrestore:
+LOCAL(restore):
+#if defined(DEW_DEBUG_UNWIND) && defined(_WIN32)
+    .seh_startepilogue
+#endif
     ldp x29, x30, [sp, #80]
+    arm_restored x29, x30, 80
     ldp x27, x28, [sp, #64]
+    arm_restored x27, x28, 64
     ldp x25, x26, [sp, #48]
+    arm_restored x25, x26, 48
     ldp x23, x24, [sp, #32]
+    arm_restored x23, x24, 32
     ldp x21, x22, [sp, #16]
+    arm_restored x21, x22, 16
     ldp x19, x20, [sp], #96
+    arm_restored x19, x20, 0
+#ifdef DEW_DEBUG_UNWIND
+#ifdef _WIN32
+    .seh_endepilogue
+#else
+    .cfi_def_cfa_offset 0
+#endif
+#endif
     ret
+    bridge_end
 SIZE(dd_bridge)
 
 #elif defined(__riscv) && __riscv_xlen == 64
@@ -177,13 +298,25 @@ TYPE(dd_bridge)
 .endm
 .macro rv_save reg, index
     sd \reg, (8 * \index)(sp)
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_offset \reg, (8 * \index - 112)
+#endif
 .endm
 .macro rv_load reg, index
     ld \reg, (8 * \index)(sp)
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_restore \reg
+#endif
 .endm
-SYMBOL(dd_bridge):
+bridge_start
     addi sp, sp, -112
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 112
+#endif
     sd ra, 96(sp)
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_offset ra, -16
+#endif
     rv_bridge_registers rv_save
     rv_bridge_registers rv_seed
     mv t0, a0
@@ -196,8 +329,15 @@ SYMBOL(dd_bridge):
 .Lrestore:
     rv_bridge_registers rv_load
     ld ra, 96(sp)
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_restore ra
+#endif
     addi sp, sp, 112
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 0
+#endif
     ret
+    bridge_end
 SIZE(dd_bridge)
 #endif
 

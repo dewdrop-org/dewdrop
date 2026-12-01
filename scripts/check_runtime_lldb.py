@@ -154,6 +154,14 @@ def check(debugger, mode):
         raw = runtime.bytes(lease["address"], 8)
         if raw == bytes(8):
             raise AssertionError("the published Dew code lease did not contain its stub bytes")
+    elif mode in ("bridge-entry", "bridge-prologue", "bridge-callback", "bridge-return"):
+        names = ["dd_bridge", "dh_bridge_event", "main"]
+        if mode == "bridge-callback":
+            names.insert(0, "on_event")
+            expect(frame("on_event").FindVariable("input").GetValueAsUnsigned(), 41)
+        expect([(thread.GetFrameAtIndex(index).GetFunctionName() or "").removeprefix("dw_")
+                for index in range(len(names))], names)
+        expect(frame("main").FindVariable("incoming").GetValueAsUnsigned(), 41)
     else:
         raise AssertionError(f"unknown LLDB runtime check {mode!r}")
     print(f"DEW RUNTIME CHECK PASSED {mode}")

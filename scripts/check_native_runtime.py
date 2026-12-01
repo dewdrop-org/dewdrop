@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,38 @@ def roots_and_code(compiler, lldb, work):
     lldb_check(lldb, program, actions, ("root-and-lease",))
 
 
+def build_callback_bridge(compiler, clang, work, platform):
+    _, arch = platform.split("-", 1)
+    flags = ("-march=rv64imafd", "-mabi=lp64d") if arch == "riscv64" else ()
+    provider = work / f"{platform}-callback-host.o"
+    run(clang, f"--target={arch}-linux-gnu", *flags, *C_FLAGS,
+        "-fomit-frame-pointer", "-fno-optimize-sibling-calls", "-funwind-tables",
+        "-c", SOURCES / "bridge_callback_host.c", "-o", provider)
+    program = work / f"{platform}-callback-bridge"
+    build(compiler, "bootstrap", program, "--debug-runtime", "inspect", "--link-object", provider,
+          sources=(SOURCES / "bridge_callback.dew",), platform=platform)
+    return program
+
+
+def check_callback_bridge(lldb, program, connect=None):
+    disassembly = run(lldb, "--no-lldbinit", "--batch", program, "-o", "disassemble -n dd_bridge",
+                      capture_output=True, text=True).stdout
+    ret = re.search(r"(0x[0-9a-f]+)\]? <\+\d+>:\s+retq?(?:\s|$)", disassembly)
+    if ret is None:
+        raise AssertionError(disassembly)
+    launch = connect or "process launch --stop-at-entry"
+    actions = (
+        launch, "image show-unwind -n dd_bridge",
+        "breakpoint set --name dd_bridge --skip-prologue false", f"breakpoint set --address {ret[1]}",
+        source_breakpoint("bridge_callback.dew", 4), "continue", "@bridge-entry",
+        "stepi", "@bridge-prologue", "continue", "@bridge-callback", "continue", "@bridge-return",
+        "breakpoint delete 1 2 3", "continue",
+    )
+    output = lldb_check(lldb, program, actions, ("bridge-entry", "bridge-prologue", "bridge-callback", "bridge-return"))
+    if "eh_frame UnwindPlan:" not in output:
+        raise AssertionError(output)
+
+
 def tasks(compiler, lldb, work):
     program = work / "tasks"
     build_profile(compiler, "dew", program, "tasks.dew")
@@ -167,6 +200,9 @@ def main():
             print(f"{kind}: pre-exit checked failure, exact arrays, stale references, and interrupted publication passed")
         roots_and_code(args.bootstrap.resolve(), args.lldb, work)
         print("bootstrap: exact root records and read-only code lease inspection passed")
+        bridge = build_callback_bridge(args.bootstrap.resolve(), args.clang, work, "linux-x86_64")
+        check_callback_bridge(args.lldb, bridge)
+        print("bootstrap: owner callback and indirect bridge unwind passed")
         tasks(args.compiler.resolve(), args.lldb, work)
         worker_probes(args.compiler.resolve(), args.lldb, args.clang, work)
         print("dew: zero, one, and two-worker runs, task entry, nested frame contexts, and bounded history passed")

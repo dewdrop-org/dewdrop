@@ -42,10 +42,10 @@ def linux_objects(args, work, target, *, tasks=False):
         sources.append("runtime/linux/compiler_io.S")
     if tasks:
         sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
-    flags = ()
+    flags = ("-DDEW_DEBUG_UNWIND",) if getattr(args, "native_debug_info", "none") != "none" else ()
     if inspect:
         write_mutation_wrappers(work)
-        flags = ("-DDEW_DEBUG_INSPECT", f"-I{work}", *assembly_constants())
+        flags += ("-DDEW_DEBUG_INSPECT", f"-I{work}", *assembly_constants())
         inspection = "debug_inspect" if target == "x86_64" else f"debug_inspect_{target}"
         sources.append(f"runtime/linux/{inspection}.S")
     return [runtime, *assemble_linux(args.clang, target, work, sources, flags=flags)]
