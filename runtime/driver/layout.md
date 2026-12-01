@@ -40,3 +40,23 @@ Native storage uses loader zero-fill. On WASI, this record begins in the
 reserved static part of the runtime memory. The compiler's text constants
 are initialized by the linker with matching addresses. The lifetime of all
 borrowed argument spans includes source opening, parsing, and final output.
+
+## Retained compiler tapes
+
+`ds_compiler_save_tape` appends a retained body to a checked word view.
+The first three words hold the result, uncompressed word count, and packed
+byte count. Each seven-word row starts with a width tag. Two bits per field
+select zero or a one-, two-, or four-byte little-endian value. A tag byte
+of zero describes an opcode-only row. Bytes 1 through 127 encode
+`(tag ^ 4096) + 1`. Other tags put the low seven bits in the first byte
+with its top bit set and the remaining seven bits in the second byte.
+The body is padded to a word boundary. Parser metadata rows after the
+first row retain the opcode alone because their fields have no readers
+after parsing.
+
+`ds_compiler_load_tape` appends decoded words to a distinct checked view
+and returns the original result and the packed body's end word index. It
+checks each read against the cached byte count and commits the output
+length after the entire body is decoded. Both functions keep raw storage
+addresses inside the call. The compiler can reuse the packed space for
+emitted code after the last reader finishes.
