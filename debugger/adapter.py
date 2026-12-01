@@ -1504,6 +1504,18 @@ class Adapter:
         self.lldb.SBDebugger.Destroy(self.debugger)
 
 
+def configure_windows_server():
+    bundled = Path(__file__).with_name("llvm") / "lldb-server.exe"
+    configured = os.environ.get("LLDB_DEBUGSERVER_PATH")
+    server = Path(configured).resolve() if configured else bundled
+    if not server.is_file():
+        raise RequestError("install Dew's Windows LLDB server or set LLDB_DEBUGSERVER_PATH to its executable")
+    result = subprocess.run((server, "version"), capture_output=True, text=True, timeout=10)
+    if result.returncode or not result.stderr.startswith("lldb version 23.1.3-dew-windows-detach"):
+        raise RequestError("Windows debugging requires the LLDB 23.1.3 server with Dew's detach fix")
+    os.environ["LLDB_DEBUGSERVER_PATH"] = str(server)
+
+
 def import_lldb(executable):
     try:
         import lldb
@@ -1569,6 +1581,8 @@ def main():
                 os.dup2(sys.stderr.fileno(), stdout)
             try:
                 lldb = import_lldb(args.lldb)
+                if sys.platform == "win32":
+                    configure_windows_server()
             except (ImportError, OSError, subprocess.SubprocessError, ValueError) as error:
                 parser.exit(2, f"Dew debugger could not load LLDB: {error}\n")
             if args.check_engine:

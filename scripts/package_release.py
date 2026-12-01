@@ -14,6 +14,7 @@ DEBUG_TOOL_PATHS = (
     "debugger", "editors/vscode", "fixtures/debug", "fixtures/scoped-task-probe.dew", "fixtures/checked/task-records.c",
     "fixtures/checked/task-records.dew", "runtime", "scripts", "docs/dew-debugger.md", "docs/debugging*.md",
 )
+WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENSE.txt", "MinGW-w64-runtime-LICENSE.txt")
 
 
 def add_file(archive, name, data, permissions):
@@ -45,6 +46,10 @@ def package(args):
             add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644)
             if args.with_debug_tools:
                 add_debug_tools(archive)
+            if args.windows_debug_server:
+                for filename in WINDOWS_SERVER_FILES:
+                    path = args.windows_debug_server / filename
+                    add_file(archive, f"debugger/llvm/{filename}", path.read_bytes(), 0o644)
         extracted = work / "extracted"
         with zipfile.ZipFile(pending) as archive:
             archive.extractall(extracted)
@@ -80,11 +85,15 @@ def main():
     format_.add_argument("--windows", action="store_true")
     parser.add_argument("--with-debug-tools", action="store_true",
                         help="include the native debugger, editor extension, runtime sources and debug fixtures")
+    parser.add_argument("--windows-debug-server", type=Path,
+                        help="include a Windows LLDB server built by scripts/build_windows_debug_server.sh")
     parser.add_argument("--wasmtime", default="wasmtime")
     parser.add_argument("--launcher", action="append", default=[], help="native emulator command prefix")
     args = parser.parse_args()
     if args.wasi and args.with_debug_tools:
         parser.error("--with-debug-tools requires a native compiler package")
+    if args.windows_debug_server and not (args.windows and args.with_debug_tools):
+        parser.error("--windows-debug-server requires --windows and --with-debug-tools")
     package(args)
 
 

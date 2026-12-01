@@ -25,6 +25,30 @@ For an RV64 Bootstrap compiler archive, pass `--compiler-kind bootstrap` to
 `scripts/build_debug.py` and select `--platform linux-riscv64`. Scoped tasks
 remain unsupported on RV64. [Platform test evidence](debugging-platforms.md)
 
+### Windows LLDB server
+
+The Windows debugger uses the LLVM 23.1.3 client and Python bindings with a
+separately built `lldb-server.exe`. This server releases LLDB's thread
+suspensions on detach so an independently started program can continue.
+
+Build the server on Linux x86-64 with Clang, CMake, Ninja, `curl`, and `patch`.
+Use `aarch64` for native Windows on ARM.
+
+```sh
+bash scripts/build_windows_debug_server.sh x86_64 build/windows-debug-server
+```
+
+On Windows, set `LLDB_DEBUGSERVER_PATH` to the absolute path of the resulting
+`lldb-server.exe` before launching VS Code or LLDB. A Windows compiler archive
+can include the server and its licenses. The Dew VS Code extension picks up
+the bundled server automatically from the extracted archive.
+
+```powershell
+python scripts/package_release.py dewdrop.exe dewdrop-debug-tools.zip --windows --with-debug-tools --windows-debug-server C:\path\to\windows-debug-server
+$env:LLDB_DEBUGSERVER_PATH = 'C:\path\to\dewdrop-debug-tools\debugger\llvm\lldb-server.exe'
+python -m debugger.adapter --check-engine
+```
+
 ## VS Code
 
 Open the checkout with `code --extensionDevelopmentPath=editors/vscode .`.
