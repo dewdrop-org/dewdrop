@@ -21,8 +21,11 @@ def lldb_check(lldb, program, actions, checks, *, status=42, settings=()):
     commands = [f"script check_runtime_lldb.check(lldb.debugger, {item[1:]!r})" if item.startswith("@") else item
                 for item in commands]
     options = [element for command in commands for element in ("-o", command)]
-    output = run(lldb, "--no-lldbinit", "--batch", program, *options,
-                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    try:
+        output = run(lldb, "--no-lldbinit", "--batch", program, *options,
+                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    except subprocess.CalledProcessError as error:
+        raise AssertionError(error.stdout) from error
     expected = [f"DEW RUNTIME CHECK PASSED {name}" for name in checks]
     if (any(marker not in output for marker in expected) or "Traceback (most recent call last)" in output or
             f"exited with status = {status}" not in output):
@@ -171,10 +174,23 @@ def check_worker_frame(lldb, program, connect=None, *, linux_root=False):
     environment = "settings set target.env-vars DEW_TASK_WORKERS=1 DEW_TASK_QUEUE=1"
     rendezvous = "breakpoint set --name dh_task_rendezvous"
     if linux_root:
-        actions = (environment, "breakpoint set --name ddf_clone --skip-prologue false", rendezvous,
-                   *cli_start(connect), "@worker-create", "breakpoint delete 1", "continue", "@worker-frame",
-                   "image show-unwind -n ddf_clone", "breakpoint delete 2", "continue")
-        output = lldb_check(lldb, program, actions, ("worker-create", "worker-frame"))
+        checks = ("worker-create", "worker-frame")
+        verify_returns = ()
+        worker_breakpoint = 2
+        # QEMU user mode can time out when both clone paths hit this PC.
+        if connect is None:
+            disassembly = run(lldb, "--no-lldbinit", "--batch", program, "-o", "disassemble -n ddf_clone",
+                              capture_output=True, text=True).stdout
+            returned = re.search(r"\s(?:syscall|svc)\b[^\n]*\n[^\n]*\[(0x[0-9a-f]+)\]", disassembly)
+            if returned is None:
+                raise AssertionError(disassembly)
+            verify_returns = (f"script check_runtime_lldb.check_clone_returns(lldb.debugger, {returned[1]})",)
+            checks += ("clone-returns",)
+            worker_breakpoint = 3
+        actions = (environment, "breakpoint set --name ddf_clone --skip-prologue false", *cli_start(connect),
+                   "@worker-create", "breakpoint delete 1", *verify_returns, rendezvous, "continue", "@worker-frame",
+                   "image show-unwind -n ddf_clone", f"breakpoint delete {worker_breakpoint}", "continue")
+        output = lldb_check(lldb, program, actions, checks)
         if "eh_frame UnwindPlan:" not in output or not re.search(r"\b(?:rip|x30)=\?", output):
             raise AssertionError(output)
         return

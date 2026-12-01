@@ -24,7 +24,6 @@
 .macro child_stack stack, return_pc
 #ifdef DEW_DEBUG_UNWIND
     // The child stack begins with the entry and argument, with no caller.
-    .cfi_remember_state
     .cfi_def_cfa \stack, 0
     .cfi_undefined \return_pc
 #endif
@@ -47,6 +46,14 @@ begin_unwind ddf_clone  /* stack top, entry, argument, tid address, TLS */
     mov %rcx, %r10
     mov $56, %eax
     syscall
+#ifdef DEW_DEBUG_UNWIND
+    // Both sides return here. The parent has a nonzero result even on
+    // error. Until the branch, express CFA as rsp + 8*(rax != 0) and
+    // the return PC as *rsp * (rax != 0).
+    .cfi_remember_state
+    .cfi_escape 0x0f, 9, 0x77, 0, 0x70, 0, 0x30, 0x2e, 0x38, 0x1e, 0x22
+    .cfi_escape 0x16, 16, 8, 0x77, 0, 0x06, 0x70, 0, 0x30, 0x2e, 0x1e
+#endif
     test %rax, %rax
     jnz 1f
     child_stack %rsp, %rip
@@ -82,6 +89,11 @@ begin_unwind ddf_clone
     mov x4, x2
     mov x8, #220
     svc #0
+#ifdef DEW_DEBUG_UNWIND
+    // CFA stays at sp. Until the branch, the return PC is x30 * (x0 != 0).
+    .cfi_remember_state
+    .cfi_escape 0x16, 30, 7, 0x8e, 0, 0x70, 0, 0x30, 0x2e, 0x1e
+#endif
     cbnz x0, 1f
     child_stack sp, x30
     mov x29, xzr

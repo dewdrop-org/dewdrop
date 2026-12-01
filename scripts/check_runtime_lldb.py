@@ -24,6 +24,36 @@ def inspection_error(action, expected):
         raise AssertionError(f"inspection accepted an invalid value, expected {expected}")
 
 
+def check_clone_returns(debugger, file_address):
+    target = debugger.GetSelectedTarget()
+    process = target.GetProcess()
+    address = target.ResolveFileAddress(file_address)
+    stop = target.BreakpointCreateBySBAddress(address)
+    expect(stop.GetNumLocations(), 1)
+    register = "rax" if target.GetTriple().startswith("x86_64") else "x0"
+    seen = set()
+    for _ in range(2):
+        status = process.Continue()
+        if status.Fail():
+            raise AssertionError(f"clone return stops seen ({seen}): {status.GetCString()}")
+        for thread in process:
+            top = thread.GetFrameAtIndex(0)
+            if top.GetPC() != address.GetLoadAddress(target):
+                continue
+            child = top.FindRegister(register).GetValueAsUnsigned() == 0
+            expect(child, thread.GetThreadID() != process.GetProcessID())
+            if child:
+                expect(thread.GetNumFrames(), 1)
+            else:
+                expect(thread.GetFrameAtIndex(1).GetFunctionName(), "task_worker_start")
+            seen.add(child)
+        if seen == {False, True}:
+            break
+    expect(seen, {False, True})
+    expect(target.BreakpointDelete(stop.GetID()), True)
+    print("DEW RUNTIME CHECK PASSED clone-returns")
+
+
 def check(debugger, mode):
     import lldb
 

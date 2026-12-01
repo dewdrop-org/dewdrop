@@ -15,6 +15,8 @@ The Linux tests used LLVM and LLDB 23.1.3 and QEMU 11.1.2. They use a private Un
 
 The Linux worker probe checks the parent at clone entry and the child inside its rendezvous. The parent stack reaches `_start`. The worker stack ends at `ddf_clone`, where the debug unwind record marks the return address undefined. This passed on Linux x86-64 and under AArch64 QEMU. The macOS worker and probe callback records passed assembly and cross-link checks.
 
+The Linux x86-64 test also stops the parent and child at the same instruction just after the clone syscall. The parent retains its caller and the child has one frame. The AArch64 object carries the corresponding return rule. QEMU user mode timed out when resuming into the shared instruction breakpoint, so the instruction-stop result on AArch64 is undecided pending a native run.
+
 ```sh
 python3 scripts/check_risc_debug.py
 python3 scripts/check_macho_debug.py
