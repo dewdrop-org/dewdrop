@@ -76,6 +76,9 @@ async function executeBuild(task) {
   try {
     await vscode.tasks.executeTask(task);
     const code = await completed;
+    if (code === undefined) {
+      throw new Error('VS Code ended the Dew build task before it reported a process exit code. Check the task terminal.');
+    }
     if (code !== 0) {
       throw new Error('Dew build failed. The build task terminal has the compiler and linker diagnostics.');
     }

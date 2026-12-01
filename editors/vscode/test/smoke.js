@@ -26,6 +26,7 @@ function waitFor(label, register, predicate) {
 async function smoke() {
   const root = process.env.DEW_VSCODE_REPO;
   const compiler = process.env.DEW_VSCODE_COMPILER;
+  const python = process.env.DEW_VSCODE_PYTHON;
   const folder = vscode.workspace.workspaceFolders[0];
   const extension = vscode.extensions.getExtension('dewdrop.dewdrop-debug');
   await extension.activate();
@@ -45,12 +46,13 @@ async function smoke() {
     const arrival = waitFor('the launch breakpoint', received.event, ({ message }) => message.event === 'stopped');
     assert.equal(await vscode.debug.startDebugging(folder, {
       name: 'Dew launch smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
-      build: true, compiler, sources: [file.fsPath], program: path.join(folder.uri.fsPath, 'launch'), runtimeInspection: true,
+      build: true, compiler, python, sources: [file.fsPath], program: path.join(folder.uri.fsPath, 'launch'),
+      runtimeInspection: true,
     }), true);
     const { session, message } = await arrival;
     assert.equal(message.body.reason, 'breakpoint');
     const { stackFrames: [frame] } = await session.customRequest('stackTrace', { threadId: message.body.threadId, levels: 1 });
-    assert.equal(frame.source.path, file.fsPath);
+    assert.equal(vscode.Uri.file(frame.source.path).fsPath, file.fsPath);
     assert.equal(frame.line, 2);
     const watch = await session.customRequest('evaluate', { frameId: frame.id, expression: 'data[1] + first', context: 'watch' });
     assert.equal(watch.result, '9223372036854775851');
@@ -66,7 +68,7 @@ async function smoke() {
       let taskStop = waitFor('the task spawn breakpoint', received.event, ({ message }) => message.event === 'stopped');
       assert.equal(await vscode.debug.startDebugging(folder, {
         name: 'Dew tasks smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
-        build: true, compiler, sources: [tasks.fsPath], program: path.join(folder.uri.fsPath, 'tasks'),
+        build: true, compiler, python, sources: [tasks.fsPath], program: path.join(folder.uri.fsPath, 'tasks'),
         runtimeInspection: true, env: { DEW_TASK_WORKERS: '0' },
       }), true);
       const beforeSpawn = await taskStop;
@@ -89,19 +91,20 @@ async function smoke() {
       vscode.debug.removeBreakpoints([taskBreakpoint]);
     }
 
-    const program = path.join(folder.uri.fsPath, 'attach');
+    const program = process.env.DEW_VSCODE_ATTACH_PROGRAM;
     const attachFile = vscode.Uri.file(path.join(folder.uri.fsPath, 'moved sources', 'attach_wait.dew'));
     const attachBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(attachFile, new vscode.Position(4, 0)));
     vscode.debug.addBreakpoints([attachBreakpoint]);
     const grant = 'import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0); os.execv(sys.argv[1],[sys.argv[1]])';
-    const attached = spawn('python3', ['-c', grant, program], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const command = process.platform === 'linux' ? [python, '-c', grant, program] : [program];
+    const attached = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'ignore'] });
     try {
       const [ready] = await once(attached.stdout, 'data', { signal: AbortSignal.timeout(eventTimeout) });
       assert.equal(ready.toString(), 'R');
       const arrival = waitFor('the attach entry stop', received.event, ({ message }) => message.event === 'stopped');
       assert.equal(await vscode.debug.startDebugging(folder, {
         name: 'Dew attach smoke test', type: 'dewdrop', request: 'attach', program,
-        processId: attached.pid, dewdropRoot: root, sourceMap: [['/dew-build/sources', 'moved sources']],
+        processId: attached.pid, python, dewdropRoot: root, sourceMap: [['/dew-build/sources', 'moved sources']],
       }), true);
       const { session, message } = await arrival;
       assert.equal(message.body.reason, 'entry');
@@ -113,7 +116,7 @@ async function smoke() {
       const { stackFrames: [frame] } = await session.customRequest('stackTrace', {
         threadId: stop.message.body.threadId, levels: 1,
       });
-      assert.equal(frame.source.path, attachFile.fsPath);
+      assert.equal(vscode.Uri.file(frame.source.path).fsPath, attachFile.fsPath);
       assert.equal(frame.line, 5);
       const watch = await session.customRequest('evaluate', { frameId: frame.id, expression: 'result', context: 'watch' });
       assert.equal(watch.result, '42');

@@ -87,6 +87,8 @@ The RV64 guest extracted a Bootstrap compiler archive as an unprivileged user un
 
 The Windows x86-64 compiler archive was extracted into a directory with spaces outside the checkout. `python scripts/check_debug_bundle.py --compiler ./dewdrop.exe` passed under Wine with LLVM 23.1.3. It built and extracted the PE/PDB bundle, stepped through remapped sources and read a local and checked arrays.
 
+The Windows editor check runs from the same extracted archive with `python scripts/check_vscode_debugger.py --compiler ./dewdrop.exe --code C:\path\to\Code.exe`. It builds a paired PE/PDB attach target and passes the check's Python interpreter to both the editor build and the adapter. Under Wine, VS Code 1.148.0 loaded the test extension but ended the pre-launch task without reporting an exit code or invoking the compiler. The editor smoke result on Windows remains undecided.
+
 ## Issues found during qualification
 
 | Side | Issue | Result |
@@ -113,6 +115,7 @@ The Windows x86-64 compiler archive was extracted into a directory with spaces o
 | Test harness | RV64 LLDB 23.1.3 and 23.1.6 could finish a series of batch `-o` commands at the first Python `script` command, including a plain print. | The runtime harness uses a sourced command file. The pinned RV64 local runtime replay passed. |
 | Test harness | The release packager expected the compiler to write Wasm to stdout. The first RV64 install image omitted the Alpine linker's `libscudo.so` dependency. | The packager now tests the selected compiler's output convention. The guest with the signed linker dependency passed the clean install replay. |
 | Test harness | The VS Code attach fixture selected x86-64 and relied on a finite loop to keep the process alive after detach. Desktop emulation also exceeded the default editor and event deadlines. | The smoke test builds for its Linux host and uses two pipe-controlled waits to verify attach and detach. The configurable deadlines retain diagnostics and identify the pending event. Both Linux editor replays passed. |
+| Test environment or VS Code task service | Under Wine, the VS Code build task ended without a process exit code. The CLI setup for the same check built the PE/PDB attach target successfully. | The extension reports an interrupted task separately from a nonzero compiler exit. The cause of Wine's task termination and behavior on a Windows host remain undecided. |
 | Test harness | The scalar CLI check used an invalid regex substitution when CodeView omitted columns. | Fixed the optional-column match and replayed it against both x86-64 Windows builds under Wine. |
-| Debugger backend or test environment | An attached Windows x86-64 target exited after detach under Wine. A freestanding Clang C program reproduced the premature exit through both Windows LLDB plugins. | The source of the backend or environment behavior and detach on Windows remain undecided. |
+| Debugger backend | A freestanding Clang C program exited early after detach through both Windows LLDB plugins under Wine. The server trace shows a five-second wait for detach completion followed by an `OK` response after the wait timed out. | Direct Win32 detach controls kept the same test target alive. The Windows kernel replay is required to determine whether the LLDB failure also occurs outside Wine. |
 | Test environment | The local machine runs Linux x86-64. Desktop execution, signing, attach, callback behavior and installation require the corresponding OS runners. | Undecided. |
