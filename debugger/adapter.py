@@ -245,6 +245,8 @@ class Adapter:
                                                          self.debugger.GetInstanceName())
                 self.require_status(error, "LLDB could not configure the Dew source map")
             self.inspector = Inspector(self.lldb, self.target, program)
+            if self.inspector.host == "macos":
+                self.load_macos_symbols(program)
             if self.target.GetModuleAtIndex(0).GetNumCompileUnits() == 0:
                 raise ValueError("no matching source symbols were loaded for this executable")
         except (ValueError, OSError) as error:
@@ -255,6 +257,26 @@ class Adapter:
                                                self.lldb.SBTarget.eBroadcastBitBreakpointChanged)
         self.state = "configuring"
         self.after.append(("initialized", None))
+
+    def load_macos_symbols(self, program):
+        companion = program.with_name(program.name + ".dSYM") / "Contents" / "Resources" / "DWARF" / program.name
+        if not companion.is_file():
+            return
+        module = self.target.GetModuleAtIndex(0)
+        identity = module.GetUUIDString()
+        candidates = self.lldb.SBModuleSpecList.GetModuleSpecifications(str(companion))
+        if not identity or not any(self.lldb.SBModule(candidates.GetSpecAtIndex(index)).GetUUIDString() == identity
+                                   for index in range(candidates.GetSize())):
+            raise ValueError("dSYM UUID does not match the linked Dew executable")
+        if module.GetSymbolFileSpec().fullpath == str(companion):
+            return
+        if any(char in str(companion) for char in "\r\n`"):
+            raise ValueError("invalid dSYM companion path")
+        path = str(companion).replace("\\", "\\\\").replace('"', '\\"')
+        result = self.lldb.SBCommandReturnObject()
+        self.debugger.GetCommandInterpreter().HandleCommand(f'target symbols add "{path}"', result)
+        if not result.Succeeded():
+            raise ValueError(result.GetError() or "LLDB could not load the dSYM companion")
 
     def internal_breakpoint(self, role, symbol):
         if role in self.internal:

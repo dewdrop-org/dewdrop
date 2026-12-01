@@ -118,22 +118,27 @@ def build_callback_bridge(compiler, clang, work, platform):
     return program
 
 
-def check_callback_bridge(lldb, program, connect=None):
+def check_callback_bridge(lldb, program, connect=None, *, settings=(), require_eh_frame=True):
     disassembly = run(lldb, "--no-lldbinit", "--batch", program, "-o", "disassemble -n dd_bridge",
                       capture_output=True, text=True).stdout
     ret = re.search(r"(0x[0-9a-f]+)\]? <\+\d+>:\s+retq?(?:\s|$)", disassembly)
     if ret is None:
         raise AssertionError(disassembly)
     launch = connect or "process launch --stop-at-entry"
+    return_point = (f"script target = lldb.debugger.GetSelectedTarget(); "
+                    f"point = target.BreakpointCreateBySBAddress(target.ResolveFileAddress({ret[1]})); "
+                    'assert point.GetNumLocations() == 1; print("DEW BRIDGE RETURN BREAKPOINT SET")')
     actions = (
         launch, "image show-unwind -n dd_bridge",
-        "breakpoint set --name dd_bridge --skip-prologue false", f"breakpoint set --address {ret[1]}",
+        "breakpoint set --name dd_bridge --skip-prologue false", return_point,
         source_breakpoint("bridge_callback.dew", 4), "continue", "@bridge-entry",
         "stepi", "@bridge-prologue", "continue", "@bridge-callback", "continue", "@bridge-return",
         "breakpoint delete 1 2 3", "continue",
     )
-    output = lldb_check(lldb, program, actions, ("bridge-entry", "bridge-prologue", "bridge-callback", "bridge-return"))
-    if "eh_frame UnwindPlan:" not in output:
+    output = lldb_check(lldb, program, actions, ("bridge-entry", "bridge-prologue", "bridge-callback", "bridge-return"),
+                        settings=settings)
+    if ("\nDEW BRIDGE RETURN BREAKPOINT SET" not in output or
+            require_eh_frame and "eh_frame UnwindPlan:" not in output):
         raise AssertionError(output)
 
 

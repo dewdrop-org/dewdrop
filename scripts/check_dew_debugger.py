@@ -449,6 +449,39 @@ def pause_and_attach(program):
                         target.wait(timeout=TIMEOUT)
 
 
+def check_attach_wait(program, source_map=()):
+    with adapter() as (engine, client):
+        command = (program,)
+        if sys.platform == "linux":
+            grant = ("import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, int(sys.argv[1]), 0, 0, 0); "
+                     "os.execv(sys.argv[2], [sys.argv[2]])")
+            command = (sys.executable, "-c", grant, str(engine.pid), program)
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as target:
+            try:
+                if not select.select([target.stdout], [], [], TIMEOUT)[0]:
+                    raise TimeoutError("the attach fixture did not enter its host call")
+                expect(target.stdout.read(1), b"R")
+                prepare(client, program, command="attach", processId=target.pid, sourceMap=list(source_map))
+                point, = breakpoints(client, "attach_wait.dew", 5)
+                expect(point["verified"], True)
+                start(client)
+                thread = stopped(client, "entry")["threadId"]
+                client.request("continue", threadId=thread)
+                target.stdin.write(b"x")
+                target.stdin.flush()
+                event = stopped(client, "breakpoint")
+                expect(event["hitBreakpointIds"], [point["id"]])
+                current = frame(client, thread, "main", 5)
+                expect(Path(current["source"]["path"]).resolve(), SOURCES / "attach_wait.dew")
+                expect(expression(client, "result", current["id"]), "42")
+                client.request("disconnect", terminateDebuggee=False)
+                client.event("terminated")
+                expect(target.wait(timeout=TIMEOUT), 42)
+            finally:
+                if target.poll() is None:
+                    target.kill()
+
+
 def check_native_thread_stop(client, process_id, expected_threads):
     native = Path(f"/proc/{process_id}/task")
     expect({int(task.name) for task in native.iterdir()}, expected_threads)
@@ -679,6 +712,15 @@ def main():
             print(f"Dew DAP {name} passed")
         restart_and_disconnect(work / "step")
         print("Dew DAP restart, fresh process and handles, and owned disconnect passed")
+        provider = work / "attach-wait.o"
+        run("clang", "--target=x86_64-linux-gnu", *C_FLAGS, "-funwind-tables",
+            "-c", SOURCES / "attach_wait_host.c", "-o", provider)
+        attach = work / "attach-wait"
+        recorded = "/dew-attach-fixtures"
+        build(args.bootstrap.resolve(), "bootstrap", attach, "--debug-runtime", "inspect", "--link-object", provider,
+              "--debug-prefix-map", f"{SOURCES}={recorded}", sources=(SOURCES / "attach_wait.dew",))
+        check_attach_wait(attach, ((recorded, SOURCES.as_posix()),))
+        print("Dew DAP attached to a host-call waiter, inspected the mapped Dew local, and detached at the breakpoint")
         thread_control(args.compiler.resolve(), work)
         print("Dew DAP worker progress, cross-thread step interruption, and pause inside a host call passed")
         controller_loss(work / "pause")
