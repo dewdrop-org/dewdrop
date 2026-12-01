@@ -11,9 +11,9 @@ import tempfile
 from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, failed_attach, generic_breakpoints,
-                                hardware_fault, mismatched_attach, output_bytes, short_task_steps, source_steps,
-                                source_values, statement_steps, task_steps)
+from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, checked_lldb_commands,
+                                compound_values, failed_attach, generic_breakpoints, hardware_fault, mismatched_attach,
+                                output_bytes, short_task_steps, source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from check_native_values import VALUES, cli_values, dap_values
@@ -37,6 +37,7 @@ def cases(kind):
         "source-values": (VALUES,),
         "statement-steps": (SOURCES / "statement_steps.dew",),
         "generic-breakpoints": (SOURCES / "generic_breakpoints.dew",),
+        "aggregates": (SOURCES / "aggregates.dew",),
         "checked-values": (SOURCES / "runtime_values.dew",),
         "checked-failure": (SOURCES / "failure.dew",),
     }
@@ -134,14 +135,23 @@ def check(args, kind, artifacts, work, target, execute):
         raise AssertionError(stops)
     statement_steps(programs["statement-steps"], SOURCE_MAP, execute=execute)
     generic_breakpoints(programs["generic-breakpoints"], SOURCE_MAP, execute=execute, restart=True)
+    aggregates = programs["aggregates"]
+    if not debug_image(aggregates.read_bytes())[2]:
+        raise AssertionError("the aggregate type table is absent from the linked PE")
+    stops = lldb(args, aggregates, "breakpoint set -f aggregates.dew -l 19", "breakpoint list 1")
+    if " at aggregates.dew:19" not in stops:
+        raise AssertionError(stops)
     if execute:
         source_steps(program, SOURCE_MAP)
         cli_values(args.lldb, scalar_program, settings=SOURCE_SETTINGS, windows=True)
         dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS, windows=True)
         source_values(scalar_program, SOURCE_MAP)
+        compound_values(aggregates, SOURCE_MAP)
     values = programs["checked-values"]
     if not debug_image(values.read_bytes())[2]:
         raise AssertionError("the checked type table is absent from the linked PE")
+    if execute:
+        checked_lldb_commands(args.lldb, values, SOURCE_SETTINGS)
     mismatched = work / "wrong-symbols"
     mismatched.mkdir()
     alien_program = mismatched / program.name

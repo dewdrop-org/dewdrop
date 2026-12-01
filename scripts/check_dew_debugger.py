@@ -431,6 +431,24 @@ def checked_data(program, source_map=()):
         finish(client, 42)
 
 
+def checked_lldb_commands(lldb, program, settings=()):
+    script = (ROOT / "debugger/lldb_commands.py").as_posix()
+    commands = ("settings set target.disable-aslr false", *settings, f'command script import "{script}"',
+                "breakpoint set --file runtime_values.dew --line 2", "run",
+                "dew eval data[1] + first", "dew values", "continue")
+    with tempfile.TemporaryDirectory(prefix="dew-lldb-commands-") as directory:
+        source = Path(directory) / "check.lldb"
+        source.write_text("\n".join(commands) + "\n", encoding="utf-8")
+        try:
+            output = run(lldb, "--no-lldbinit", "--batch", program, "--source", source,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        except subprocess.CalledProcessError as error:
+            raise AssertionError(error.stdout) from error
+    for expected in ("(U64) 9223372036854775851", "(Ref<Array>) data = 2 elements", "exited with status = 42"):
+        if expected not in output:
+            raise AssertionError(output)
+
+
 def compound_values(program, source_map=()):
     with adapter() as (_, client):
         prepare(client, program, sourceMap=list(source_map))
@@ -439,6 +457,7 @@ def compound_values(program, source_map=()):
         thread = stopped(client, "breakpoint")["threadId"]
         item = frame(client, thread, "inspect", 19)
         expect(expression(client, "payload.choice.point.weight", item["id"]), "-9007199254740993")
+        expect(expression(client, "payload.serial", item["id"]), "18446744073709551614")
         expect(expression(client, "payload.choice.tag == 1 && payload.choice.marked", item["id"]), "true")
         expect(expression(client, "product.1", item["id"]), "-2.5")
         failure(client, "evaluate", "no field", frameId=item["id"], expression="absent.point.position")
@@ -1056,15 +1075,7 @@ def main():
               sources=(SOURCES / "hardware_fault.dew",))
         hardware_fault(program)
         print("Dew DAP hardware fault and failed attach passed")
-        script = ROOT / "debugger/lldb_commands.py"
-        program = work / "runtime"
-        command = (args.lldb, "--batch", "--no-lldbinit", program,
-                   "-o", "settings set target.disable-aslr false", "-o", f'command script import "{script}"',
-                   "-o", "breakpoint set --file runtime_values.dew --line 2", "-o", "run",
-                   "-o", "dew eval data[1] + first", "-o", "dew values", "-o", "continue")
-        result = run(*command, stdout=subprocess.PIPE, text=True).stdout
-        if "(U64) 9223372036854775851" not in result or "(Ref<Array>) data = 2 elements" not in result:
-            raise AssertionError(result)
+        checked_lldb_commands(args.lldb, work / "runtime")
         print("Dew read-only LLDB commands passed")
 
 

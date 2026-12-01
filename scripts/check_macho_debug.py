@@ -13,15 +13,16 @@ from build_debug import package, verify_desktop
 from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, failure, generic_breakpoints,
-                                hardware_fault, mismatched_attach, output_bytes, short_task_steps, source_steps,
-                                source_values, statement_steps, task_steps)
+from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, checked_lldb_commands,
+                                compound_values, failure, generic_breakpoints, hardware_fault, mismatched_attach,
+                                output_bytes, short_task_steps, source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from check_native_values import VALUES, cli_values, dap_values
 from debug_runtime_layout import MAGIC
 from link_checked_desktop import link_macos_objects, macos_sdk, sign_macos_debug_target
 from link_native import FORMATS, ROOT
+from native_image import debug_image
 from native_link import C_FLAGS
 from self_host_matrix import native_host_arch, native_host_os
 
@@ -39,6 +40,7 @@ def cases(kind):
         "source-values": (VALUES,),
         "statement-steps": (SOURCES / "statement_steps.dew",),
         "generic-breakpoints": (SOURCES / "generic_breakpoints.dew",),
+        "aggregates": (SOURCES / "aggregates.dew",),
         "checked-values": (SOURCES / "runtime_values.dew",),
         "checked-failure": (SOURCES / "failure.dew",),
     }
@@ -174,6 +176,12 @@ def check(args, work, artifacts, kind, arch, native):
         raise AssertionError(stops)
     statement_steps(programs["statement-steps"], SOURCE_MAP, execute=native)
     generic_breakpoints(programs["generic-breakpoints"], SOURCE_MAP, execute=native)
+    aggregates = programs["aggregates"]
+    if not debug_image(aggregates.read_bytes())[2]:
+        raise AssertionError("the aggregate type table is absent from the linked Mach-O")
+    stops = static_stops(args, aggregates, "breakpoint set -f aggregates.dew -l 19", "breakpoint list 1")
+    if " at aggregates.dew:19" not in stops:
+        raise AssertionError(stops)
     if kind == "bootstrap":
         callback = programs["bridge-callback"]
         attach = programs["attach-wait"]
@@ -195,7 +203,9 @@ def check(args, work, artifacts, kind, arch, native):
         cli_values(args.lldb, scalar_program, settings=SOURCE_SETTINGS)
         dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS)
         source_values(scalar_program, SOURCE_MAP)
+        compound_values(aggregates, SOURCE_MAP)
         check_arrays(args.lldb, programs["checked-values"], settings=SOURCE_SETTINGS)
+        checked_lldb_commands(args.lldb, programs["checked-values"], SOURCE_SETTINGS)
         checked_data(programs["checked-values"], SOURCE_MAP)
         check_failure(args.lldb, programs["checked-failure"])
         checked_failure(programs["checked-failure"], SOURCE_MAP)
