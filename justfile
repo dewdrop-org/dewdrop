@@ -107,7 +107,7 @@ self-host: build
 # Run top-level Dew tests from the supplied package sources.
 [positional-arguments]
 test *args: self-host
-    {{ quote(PYTHON) }} scripts/test_dew.py --compiler {{ quote(SELF_HOST_EXE) }} "$@"
+    {{ quote(PYTHON) }} dew test --compiler {{ quote(SELF_HOST_EXE) }} "$@"
 
 # Produce the compact Linux x86-64 release while retaining the unstripped
 # self-hosted compiler for debugging and core-dump symbolization.

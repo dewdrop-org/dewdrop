@@ -1,8 +1,11 @@
 """Compile and run top-level Dew tests."""
 
 import argparse
+import json
+import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -14,6 +17,31 @@ from self_host_matrix import native_host_arch, native_host_os
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def default_compiler():
+    suffix = ".exe" if os.name == "nt" else ""
+    packaged = ROOT / f"dewdrop{suffix}"
+    return packaged if packaged.is_file() else ROOT / "build" / f"dewdrop-dew{suffix}"
+
+
+def project_sources(directory):
+    root = next((path for path in (directory, *directory.parents) if (path / "dew.json").is_file()), directory)
+    source = root / "src"
+    paths = source.rglob("*.dew") if source.is_dir() else root.glob("*.dew")
+    files = sorted(path.relative_to(root) for path in (*paths, *(root / "tests").rglob("*.dew")) if path.is_file())
+    if not files:
+        raise ValueError(f"no Dew sources found in {root}, or supply source paths explicitly")
+    return root, files
+
+
+def tool_environment():
+    env = os.environ.copy()
+    if (ROOT / ".mise.toml").is_file() and shutil.which("mise"):
+        result = subprocess.run(("mise", "env", "--json"), cwd=ROOT, capture_output=True, text=True)
+        if result.returncode == 0:
+            env["PATH"] = json.loads(result.stdout).get("PATH", env.get("PATH", os.defpath))
+    return env
 
 
 def test_cases(data, platform):
@@ -42,48 +70,58 @@ def run_tests(args):
             raise ValueError(f"duplicate feature: {name}")
         defines[name] = value
 
+    # Accept the short WASI spelling used by the CLI and pass the canonical
+    # target to the compiler so target guards see the same value.
+    if defines.get("target") == "wasm-wasi":
+        defines["target"] = "wasm32-wasi"
     arch = native_host_arch()
     requested_target = defines.get("target", "").removesuffix("-fp16")
     default_runtime = "native" if requested_target and requested_target == arch else "wasmtime"
     runtime = defines.setdefault("runtime", default_runtime)
-    if runtime == "wasmtime":
+    if runtime in ("wasmtime", "slipstream"):
         platform = None
         target = defines.setdefault("target", "wasm32-wasi")
         if target.removesuffix("-fp16") != "wasm32-wasi":
-            raise ValueError("-Druntime=wasmtime requires a wasm32-wasi target")
+            raise ValueError(f"-Druntime={runtime} requires a wasm32-wasi target")
     elif runtime == "native":
         platform = f"{native_host_os()}-{arch}"
         target = defines.setdefault("target", arch)
         if platform not in FORMATS or target.removesuffix("-fp16") != arch:
             raise ValueError("-Druntime=native requires a supported native target for this host")
     else:
-        raise ValueError(f"unknown test runtime {runtime!r}, expected wasmtime or native")
+        raise ValueError(f"unknown test runtime {runtime!r}, expected wasmtime, slipstream or native")
 
     compiler = args.compiler.resolve(strict=True)
+    lockfile = args.lockfile.resolve() if args.lockfile else None
+    project, sources = (Path.cwd(), args.sources) if args.sources else project_sources(Path.cwd())
+    env = tool_environment()
     options = [f"-D{name}={value}" for name, value in defines.items()]
     with tempfile.TemporaryDirectory(prefix="dewdrop-tests-") as directory:
         work = Path(directory)
         artifact = work / "tests"
         with artifact.open("wb") as output:
-            subprocess.run((compiler, "--test", *options, *args.sources), stdout=output, check=True)
+            subprocess.run((compiler, "--test", *options, *sources), cwd=project, stdout=output, check=True)
         cases = test_cases(artifact.read_bytes(), platform)
         linker = [sys.executable]
         if platform is None:
             linker.append(ROOT / "scripts" / "link_wasm.py")
             executable = work / "test.wasm"
-            command = ("wasmtime", "run", "-W", "multi-memory=y", "--dir=.", executable)
+            if runtime == "slipstream":
+                command = (env.get("DEW_SLIPSTREAM", "slip"), "run", "--dir=.=.", executable)
+            else:
+                command = ("wasmtime", "run", "-W", "multi-memory=y", "--dir=.", executable)
         else:
             linker.extend((ROOT / "scripts" / "link_native.py", platform))
             executable = work / ("test.exe" if platform.startswith("windows-") else "test")
             command = (executable,)
         linker.extend((artifact, executable, "--runtime-dew", compiler))
-        if args.lockfile:
-            linker.extend(("--lockfile", args.lockfile))
+        if lockfile:
+            linker.extend(("--lockfile", lockfile))
 
         failed = 0
         for _, symbol, description in cases:
-            subprocess.run((*linker, "--test-entry", symbol), check=True)
-            result = subprocess.run(command, capture_output=True)
+            subprocess.run((*linker, "--test-entry", symbol), cwd=project, env=env, check=True)
+            result = subprocess.run(command, cwd=project, env=env, capture_output=True)
             print(f"test {description!r} ... {'FAILED' if result.returncode else 'ok'}", flush=True)
             if result.returncode:
                 failed += 1
@@ -97,20 +135,21 @@ def run_tests(args):
         return int(failed != 0)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sources", nargs="+", type=Path)
+def main(argv=None, *, prog=None):
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
+    parser.add_argument("sources", nargs="*", type=Path,
+                        help="source files (default: discover sources in the current project)")
     parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
-                        help="set a feature, target, or test runtime (wasmtime by default, or native)")
-    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
+                        help="set a feature, target, or test runtime (wasmtime by default, slipstream, or native)")
+    parser.add_argument("--compiler", type=Path, default=default_compiler())
     parser.add_argument("--lockfile", type=Path)
-    args = parser.parse_intermixed_args()
+    args = parser.parse_intermixed_args(argv)
     try:
         return run_tests(args)
     except subprocess.CalledProcessError as error:
         return error.returncode if error.returncode > 0 else 1
     except (OSError, ValueError, KeyError, struct.error) as error:
-        parser.exit(1, f"dewdrop test: {error}\n")
+        parser.exit(1, f"dew test: {error}\n")
 
 
 if __name__ == "__main__":

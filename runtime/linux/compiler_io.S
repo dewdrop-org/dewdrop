@@ -2,6 +2,11 @@
 .globl dd_compiler_stdin, dd_compiler_open, dd_compiler_close
 .globl dd_compiler_size, dd_compiler_read_at
 #if defined(__x86_64__)
+.globl dd_compiler_exec
+dd_compiler_exec:
+    mov $59, %eax
+    syscall
+    ret
 dd_compiler_stdin:
     xor %eax, %eax
     ret
@@ -28,6 +33,11 @@ dd_compiler_read_at:
     syscall
     ret
 #elif defined(__aarch64__)
+.globl dd_compiler_exec
+dd_compiler_exec:
+    mov x8, #221
+    svc #0
+    ret
 dd_compiler_stdin:
     mov x0, #0
     ret

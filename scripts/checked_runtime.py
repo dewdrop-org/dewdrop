@@ -57,6 +57,8 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
     files.append(CHECKED / f"net_{network}.dew")
     if args.compiler_host:
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
+        if host in ("linux", "macos"):
+            files.append(DRIVER / "test_command.dew")
     if tasks:
         files.extend((CHECKED / "tasks.dew", CHECKED / f"tasks_{host}.dew"))
     suffix = ".wasm" if host == "wasm" else ".o"
@@ -75,7 +77,12 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
     digest.update("\0".join(options).encode())
     for path, contents in zip(files, source_text, strict=True):
         digest.update(b"\0" + os.fsencode(path.relative_to(ROOT)) + b"\0" + contents)
-    cache = ROOT / "build" / "cache" / "dew-runtime"
+    if (ROOT / "self_host").is_dir():
+        cache = ROOT / "build" / "cache" / "dew-runtime"
+    else:
+        cache_env = "LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME"
+        cache_home = Path(os.environ.get(cache_env) or Path.home() / ".cache")
+        cache = cache_home / "dewdrop" / "dew-runtime"
     cache.mkdir(parents=True, exist_ok=True)
     artifact = cache / f"{host}-{target}-{digest.hexdigest()}{suffix}"
     magic = b"\0asm" if host == "wasm" else b"\x7fELF"
@@ -148,6 +155,8 @@ def native_storage(work, host, *, compiler_host=False, tasks=False):
                   *data("dd_checked_command_data", strings(COMMAND_STRINGS, 32))))
     if compiler_host:
         lines.extend(data("dh_text", compiler_records()))
+        if host in ("linux", "macos"):
+            lines.extend(data("dh_test_launcher", (ROOT / "scripts" / "compiler_test_command.py").read_bytes() + b"\0"))
     if host == "linux":
         lines.append('.section .note.GNU-stack,"",%progbits')
     source.write_text("\n".join(lines) + "\n", encoding="ascii")

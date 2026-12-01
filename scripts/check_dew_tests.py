@@ -1,15 +1,20 @@
 """Exercise Dew test declarations and the test runner."""
 
 from pathlib import Path
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
+
+from test_dew import tool_environment
 
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "build" / "dewdrop-dew"
 BOOTSTRAP = ROOT / "build" / "dewdrop"
-RUNNER = ROOT / "scripts" / "test_dew.py"
+CLI = ROOT / "dew"
 
 APP = b"""pub fn main() -> U32 { 42 }
 pub fn run(mode: U32) -> U32 { mode + 1 }
@@ -29,6 +34,8 @@ test "twice \x22n\x22" {
 test "traps" { assert(false) }
 #feature(extra == "yes" && runtime == "wasmtime" && target == "wasm32-wasi")
 test "wasmtime" { assert(twice(5) == 10) }
+#feature(extra == "yes" && runtime == "slipstream" && target == "wasm32-wasi")
+test "slipstream" { assert(twice(5) == 10) }
 #feature(extra == "yes" && runtime == "native" && target == "x86_64")
 test "native" { assert(twice(5) == 10) }
 #feature(extra == "no")
@@ -49,14 +56,16 @@ test "inactive" { missing_function() }
         result = subprocess.run((COMPILER, "--test", flag, first, bad), capture_output=True)
         assert result.returncode == 1 and not result.stdout and b"bad.dew" in result.stderr, result
 
-    configurations = (
+    configurations = [
         ("wasmtime", ()),
-        ("wasmtime", ("-Druntime=wasmtime", "-Dtarget=wasm32-wasi")),
+        ("wasmtime", ("-Druntime=wasmtime", "-Dtarget=wasm-wasi")),
         ("native", ("-Druntime=native",)),
         ("native", ("-Dtarget=x86_64",)),
-    )
+    ]
+    if shutil.which(os.environ.get("DEW_SLIPSTREAM", "slip")):
+        configurations.append(("slipstream", ("-Druntime=slipstream", "-Dtarget=wasm-wasi")))
     for runtime, flags in configurations:
-        command = (sys.executable, RUNNER, *flags, "-Dextra=yes")
+        command = (COMPILER, "test", *flags, "-Dextra=yes")
         result = subprocess.run((*command, first, second), capture_output=True)
         assert result.returncode == 1, result
         assert result.stdout.decode().splitlines() == [
@@ -78,7 +87,7 @@ test "inactive" { missing_function() }
         (("-Druntime=wasmtime", "-Dtarget=x86_64"), b"requires a wasm32-wasi target"),
         (("-Druntime=native", "-Dtarget=wasm32-wasi"), b"requires a supported native target"),
     ):
-        result = subprocess.run((sys.executable, RUNNER, *flags, app), capture_output=True)
+        result = subprocess.run((COMPILER, "test", *flags, app), capture_output=True)
         assert result.returncode == 1 and not result.stdout and diagnostic in result.stderr, result
 
     obj = work / "bootstrap.o"
@@ -86,6 +95,37 @@ test "inactive" { missing_function() }
     for command in ((COMPILER, malformed), (BOOTSTRAP, malformed, obj)):
         result = subprocess.run(command, capture_output=True)
         assert result.returncode == 1, result
+
+    project = work / "project"
+    source = project / "src"
+    tests = project / "tests"
+    source.mkdir(parents=True)
+    tests.mkdir()
+    (project / "dew.json").write_text('{"name":"@fixture/project","version":"1.0.0"}')
+    (source / "math.dew").write_text("fn double(n: U32) -> U32 { n * 2 }")
+    (tests / "math_test.dew").write_text(
+        '#feature(runtime == "wasmtime")\ntest "discovered test" { assert(double(21) == 42) }'
+    )
+    for command in ((COMPILER, "test"), (sys.executable, CLI, "test")):
+        result = subprocess.run(command, cwd=tests, capture_output=True)
+        assert (result.returncode, result.stdout.splitlines(), result.stderr) == (
+            0, [b"test 'discovered test' ... ok", b"1 passed, 0 failed"], b"",
+        ), result
+
+    archive = work / "dewdrop.zip"
+    subprocess.run((sys.executable, ROOT / "scripts" / "package_release.py", COMPILER, archive),
+                   check=True, capture_output=True)
+    release = work / "release"
+    with zipfile.ZipFile(archive) as packaged:
+        packaged.extractall(release)
+    binary = release / "dewdrop"
+    binary.chmod(0o755)
+    env = tool_environment()
+    env["XDG_CACHE_HOME"] = str(work / "cache")
+    result = subprocess.run((binary, "test"), cwd=project, env=env, capture_output=True)
+    assert (result.returncode, result.stdout.splitlines(), result.stderr) == (
+        0, [b"test 'discovered test' ... ok", b"1 passed, 0 failed"], b"",
+    ), result
 
 
 if __name__ == "__main__":

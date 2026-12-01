@@ -386,21 +386,30 @@ passes the test. A trap fails the test, and the runner continues to the next
 case. The runner exits with a nonzero status if any test fails.
 
 ```sh
-just test math.dew math_tests.dew
-just test -Druntime=wasmtime math.dew math_tests.dew
-just test -Druntime=native math.dew math_tests.dew
+dew test
+dew test math.dew math_tests.dew
+dew test -Druntime=native
+dew test -Druntime=slipstream -Dtarget=wasm-wasi
 ```
+
+With no source arguments, `dew test` looks for the nearest `dew.json` in the
+current directory or its parents. It uses that directory as the project root
+and falls back to the current directory when there is no manifest. It reads
+`src/**/*.dew` or, when there is no `src` directory, `*.dew` at the root.
+It also includes `tests/**/*.dew`. It sorts the paths before compilation.
+Pass source paths explicitly to control which files compile together.
 
 The default runtime is Wasmtime, which targets `wasm32-wasi`.
 `-Druntime=native` targets the host by default. An explicit `-Dtarget`
 selects the matching runtime when `-Druntime` is omitted. When both are
-supplied, the target must be compatible with the runtime. Test sources can
-check the selected runtime with `#feature(runtime == "wasmtime")`.
+supplied, the target must be compatible with the runtime.
+`wasm-wasi` is a CLI alias for `wasm32-wasi`. Slipstream uses the `slip`
+executable on PATH. Set `DEW_SLIPSTREAM` to use a specific binary.
+Test sources can check the selected runtime with `#feature(runtime == "wasmtime")`.
 
-Supply all package sources, including any library declarations the tests
-use. The WASI command uses Wasmtime and the existing Wasm linker tools.
-The runner also accepts an existing self-hosted compiler via
-`python3 scripts/test_dew.py --compiler PATH SOURCE...`.
+Supply any additional library declarations as source paths. WASI test
+execution needs WABT, Binaryen and the selected runtime. Native test
+execution uses the platform tools for the [native linker](runtime-platform.md).
 
 ## 3. Types
 

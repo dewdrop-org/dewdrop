@@ -42,7 +42,10 @@ records wall time and peak RSS. See the [self-host build and coverage](docs/self
 The [build and verification matrix](docs/runtime-migration.md) records platform and packaging coverage.
 Pass [standard library source files](stdlib/README.md#library-modules) alongside your application.
 
-Declare package tests with `test "description" { ... }` and run them under Wasmtime with `just test source.dew`.
+Declare package tests with `test "description" { ... }` and run them from your project with
+`dew test`. Native compiler archives include the `dew` command. From a source
+checkout, build with `just self-host` and put the checkout directory on PATH
+or link its `dew` entry into a PATH directory.
 See [Test declarations](docs/dew-syntax.md#23-test-declarations) for test builds and WASI execution.
 
 The checker compares the machine encoders against LLVM's assembler, validates a standalone Wasm module, builds the compiler twice, links and runs the native fixture, runs the Wasm fixture with Wasmtime, compares both with 48 golden bytes, runs the Dew compatibility fixture on both targets, and checks rejection and trap paths. It writes its report and artifacts to `build/`.

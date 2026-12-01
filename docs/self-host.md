@@ -40,6 +40,12 @@ Both Wasm targets emit a core module. Link it with `scripts/link_wasm.py`
 to produce a WASI command.
 Both commands write diagnostics to stderr and emit an artifact to stdout after
 accepting the entire package.
+
+Native compiler archives include the `dew` CLI and the files it needs to link
+and run tests. Add the extracted directory to PATH to run `dew test` from a
+project. On Linux and macOS, the compiler binary also accepts `test` directly,
+for example `build/dewdrop-dew test source.dew` in a checkout.
+
 The compiler caches two source windows across all files. The first file and
 files larger than 64 KiB use 32 KiB windows. The other files use 4 KiB windows.
 It stages 3 KiB of output at a time.
