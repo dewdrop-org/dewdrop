@@ -94,6 +94,12 @@ def check(args, kind, artifacts, work, target, execute):
             raise AssertionError(f"missing {symbol} in the linked Dew PDB")
     if "RuntimeFunction" not in unwind or ("PUSH_NONVOL" not in unwind and "Prologue [" not in unwind):
         raise AssertionError("the linked PE has no generated runtime unwind records")
+    startup = lldb(args, program, "disassemble -n mainCRTStartup",
+                   "breakpoint set --name dd_debug_windows_main --skip-prologue false")
+    entry = re.search(r"Breakpoint 1: .*address = (0x[0-9a-f]+)", startup)
+    calls = re.findall(r"\b(?:callq?|bl)\s+(0x[0-9a-f]+)", startup)
+    if entry is None or int(entry[1], 16) not in {int(address, 16) for address in calls}:
+        raise AssertionError(f"Windows startup does not enter the Dew inspection wrapper:\n{startup}")
     lines = lldb(args, program, "breakpoint set -f main.dew -l 7", "breakpoint set -f bump.dew -l 2",
                  "breakpoint set -n bump --skip-prologue false")
     for position in ("main.dew:7", "bump.dew:2", "bump.dew:1"):

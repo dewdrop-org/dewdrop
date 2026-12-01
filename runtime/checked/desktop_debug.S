@@ -42,6 +42,14 @@
 #endif
 .endm
 
+.macro debug_main_entry
+#ifdef _WIN32
+    export_code dd_debug_windows_main
+    .set dd_debug_windows_main, dd_main
+#endif
+    framed SYMBOL(dd_main)
+.endm
+
 .macro boundary name
     export_code \name
 \name:
@@ -96,7 +104,7 @@ framed _dd_debug_thread_id
 end_frame
 #endif
 
-framed SYMBOL(dd_main)
+debug_main_entry
     stack_alloc 24
     end_prologue
     mov %rdi, (%rsp)
@@ -227,7 +235,7 @@ framed _dd_debug_thread_id
 end_frame
 #endif
 
-framed SYMBOL(dd_main)
+debug_main_entry
     stack_alloc 32
     end_prologue
     stp x0, x1, [sp, #16]
