@@ -1,6 +1,6 @@
 fn vector_home_disp(slot: i64) -> i64 {
     invariant(slot >= FirstStackSlot);
-    return -24 - 8 * (slot - FirstStackSlot + 1);
+    return -24 - x64_extra_saved_bytes() - 8 * (slot - FirstStackSlot + 1);
 }
 
 fn read_vector(reg: i64, input: i64) {
