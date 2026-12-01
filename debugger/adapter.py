@@ -279,21 +279,21 @@ class Adapter:
         modules = self.lldb.SBModuleSpecList.GetModuleSpecifications(str(path))
         return {self.lldb.SBModule(modules.GetSpecAtIndex(index)).GetUUIDString() for index in range(modules.GetSize())}
 
-    def running_build_identities(self):
+    def running_image(self):
         if self.inspector.host == "linux" and sys.platform == "linux":
             # The kernel link keeps naming the executing inode after a replacement.
-            return self.build_identities(Path(f"/proc/{self.pid}/exe"))
-        if self.inspector.host == "windows" and sys.platform == "win32":
-            from .windows_process import running_pe_identity as read_identity
-        elif self.inspector.host == "macos" and sys.platform == "darwin":
-            from .macos_process import running_macho_identity as read_identity
-        else:
-            return None
-
+            return self.build_identities(Path(f"/proc/{self.pid}/exe")), None
         try:
-            return {read_identity(self.pid)}
+            if self.inspector.host == "windows" and sys.platform == "win32":
+                from .windows_process import running_pe_image
+                identity, base = running_pe_image(self.pid)
+                return {identity}, base
+            if self.inspector.host == "macos" and sys.platform == "darwin":
+                from .macos_process import running_macho_identity
+                return {running_macho_identity(self.pid)}, None
         except (OSError, ValueError):
-            return set()
+            return set(), None
+        return None, None
 
     def load_macos_symbols(self, program):
         companion = program.with_name(program.name + ".dSYM") / "Contents" / "Resources" / "DWARF" / program.name
@@ -332,7 +332,7 @@ class Adapter:
     def attach_process(self):
         engine = self.lldb
         message = "running executable does not match the selected Dew build"
-        live_identities = self.running_build_identities()
+        live_identities, _ = self.running_image()
         if live_identities is not None and self.attach_identity not in live_identities:
             self.state = "attach-failed"
             raise RequestError(message if live_identities else "could not verify the running executable's identity")
@@ -354,16 +354,31 @@ class Adapter:
             self.require_status(error, "LLDB could not attach to the Dew process")
 
         module = self.target.FindModule(self.target.GetExecutable())
+        identities, base = self.running_image()
         if (module.GetUUIDString() != self.attach_identity or
-                live_identities is not None and self.attach_identity not in self.running_build_identities()):
-            self.state = "attach-failed"
-            detached = self.process.Detach(False)
-            if detached.Fail():
-                raise RequestError(f"{message}. LLDB could not detach: {detached.GetCString()}")
-            self.process = None
-            raise RequestError(message)
+                identities is not None and self.attach_identity not in identities):
+            self.reject_attached_process(message)
+        if base is not None:
+            header = module.GetObjectFileHeaderAddress()
+            if header.GetLoadAddress(self.target) != base:
+                # LLDB's Windows loader can see a DOS short path for the same image.
+                preferred = header.GetFileAddress()
+                if preferred == engine.LLDB_INVALID_ADDRESS:
+                    self.reject_attached_process("LLDB could not find the Dew PE header")
+                slide = (base - preferred) % (1 << 64)
+                error = self.target.SetModuleLoadAddress(module, slide)
+                if error.Fail() or header.GetLoadAddress(self.target) != base:
+                    self.reject_attached_process(error.GetCString() or "LLDB could not map the running Dew executable")
         for point in enabled:
             point.SetEnabled(True)
+
+    def reject_attached_process(self, message):
+        self.state = "attach-failed"
+        detached = self.process.Detach(False)
+        if detached.Fail():
+            raise RequestError(f"{message}. LLDB could not detach: {detached.GetCString()}")
+        self.process = None
+        raise RequestError(message)
 
     def redirect_launch_streams(self, launch):
         if not launch.AddOpenFileAction(0, str(self.launch.stdin), True, False):

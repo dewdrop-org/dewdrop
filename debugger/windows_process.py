@@ -1,4 +1,4 @@
-"""Read the build identity of a running Windows process without debugger control."""
+"""Read the main PE image's build identity and base without debugger control."""
 
 import ctypes
 from ctypes import wintypes
@@ -10,7 +10,7 @@ class ModuleInfo(ctypes.Structure):
     _fields_ = [("base", ctypes.c_void_p), ("size", wintypes.DWORD), ("entry", ctypes.c_void_p)]
 
 
-def running_pe_identity(pid):
+def running_pe_image(pid):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     open_process = kernel.OpenProcess
     open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
@@ -54,6 +54,6 @@ def running_pe_identity(pid):
                 raise ValueError("truncated running PE debug information")
             return data.raw
 
-        return mapped_pe_identity(read)
+        return mapped_pe_identity(read), image.base
     finally:
         close_handle(process)
