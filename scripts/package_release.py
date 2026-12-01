@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEBUG_TOOL_PATHS = (
     "debugger", "editors/vscode", "fixtures/debug", "fixtures/scoped-task-probe.dew", "fixtures/checked/task-records.c",
     "fixtures/checked/task-records.dew", "runtime", "scripts", "docs/dew-debugger.md", "docs/debugging*.md",
+    "docs/ll-dew-b.md",
 )
 WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENSE.txt", "MinGW-w64-runtime-LICENSE.txt")
 

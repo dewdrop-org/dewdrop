@@ -37,6 +37,7 @@ class Value:
     index: object = None
     count: int = 0
     names: tuple = ()
+    page: object = None
 
 
 def integer(kind, data):

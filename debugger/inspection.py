@@ -179,8 +179,12 @@ class Inspector:
                 _, values = runtime.checked_page(context, layouts, key, decoded.handle, index, 1)
                 return self.member(context, layouts, member, values[0], runtime)
 
+            def elements_page(start, count):
+                _, values = runtime.checked_page(context, layouts, key, decoded.handle, start, count)
+                return [self.member(context, layouts, member, item, runtime) for item in values]
+
             return Value("Ref<Array>" if decoded.borrowed else "Array", f"{decoded.length} elements",
-                         index=element, count=decoded.length)
+                         index=element, count=decoded.length, page=elements_page)
         if kind == 6:
             element = layout["forms"][0]["fields"][0]
             return self.member(context, layouts, element, decoded, runtime)

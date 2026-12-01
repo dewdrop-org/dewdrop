@@ -263,8 +263,27 @@ in `self_host/module.dew` or other `self_host/` files.
 For the planned Dew-native, Python-free debugger core and migration roadmap, see
 [ll-dew-b architecture and migration specification](ll-dew-b.md).
 
+## Guides, limits, and traceability
+
+- [User tutorial](debugging-tutorial.md) — end-to-end native, checked-array, task, split-symbol,
+  optimized, self-host compiler, Wasmtime, and clean-install walkthroughs with exact expected values.
+- [Performance, resource limits, and overhead (T97)](debugging-performance.md) — measured compiler,
+  runtime, and interactive DAP latency budgets plus enforced `cap` / `cap + 1` bounds.
+- [Maintenance guide](debugging-maintenance.md) — side-table versioning (`DEWDBG02`/`DEWTYP01`/`DEWSRC01`),
+  toolchain pins, regression fixture policy, and `ll-dew-b` parity rules.
+- [Requirements-to-evidence manifest](debugging-manifest.md) — complete traceability for all 77
+  requirement IDs (`GOAL-*` through `WASM-*`) and `T01`–`T97`, including verified vs. undecided items.
+
 ## Checks
 
+- `python3 scripts/check_p9_reliability.py` runs the DAP protocol fault suite (`T55`–`T61`),
+  deterministic metadata/reader/evaluator fuzzing and `cap`/`cap + 1` bounds (`T94`–`T95`), and the
+  repeated-session leak check (`T96`).
+- `python3 scripts/benchmark_debug_p9.py` measures compiler build overhead, debug-runtime execution
+  cost, and interactive DAP latency budgets (`T97`).
+- `python3 scripts/check_clean_install_debug.py` packages a `--with-debug-tools` release archive,
+  extracts it outside the repository checkout, and runs `--check-engine`, `check_debug_bundle.py`,
+  and an external user project build and DAP session.
 - `python3 scripts/check_optimized_debug.py` verifies release code identity (`BUILD-04`), live
   optimized values, `DW_OP_piece` splits, unavailable removed locals, nested inline call chains,
   stripped/missing/mismatched symbol pairing, original source content fingerprints, and live

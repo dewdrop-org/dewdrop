@@ -7,6 +7,7 @@ import struct
 
 TYPE_MAGIC = b"DEWTYP01"
 MAX_TYPE_BYTES = 16 * 1024 * 1024
+MAX_TYPES = 4096
 HANDLE_TYPE = re.compile(r"DewHandle_([0-9a-f]{16})_([1-9][0-9]{0,9})\Z")
 VECTOR_ELEMENTS = {
     "V128": ("U8", 1, 7), "I8x16": ("I8", 1, 5), "U8x16": ("U8", 1, 7),
@@ -33,9 +34,15 @@ def read_type_tables(data):
         end = start + 12 + size
         if size > MAX_TYPE_BYTES or end > len(data):
             raise ValueError("invalid Dew type table extent")
-        table = json.loads(data[start + 12:end])
-        namespace, layouts = table["namespace"], table["types"]
-        if not re.fullmatch(r"[0-9a-f]{16}", namespace) or not isinstance(layouts, dict):
+        try:
+            table = json.loads(data[start + 12:end].decode("utf-8"))
+        except (ValueError, UnicodeError, RecursionError) as error:
+            raise ValueError("invalid Dew type table JSON") from error
+        if not isinstance(table, dict):
+            raise ValueError("invalid Dew type table object")
+        namespace, layouts = table.get("namespace"), table.get("types")
+        if (not isinstance(namespace, str) or not re.fullmatch(r"[0-9a-f]{16}", namespace) or
+                not isinstance(layouts, dict) or len(layouts) > MAX_TYPES):
             raise ValueError("invalid Dew type table identity")
         if tables.setdefault(namespace, layouts) != layouts:
             raise ValueError("conflicting Dew type tables")

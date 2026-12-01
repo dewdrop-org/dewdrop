@@ -209,6 +209,8 @@ class Adapter:
         self.after = []
         name = request["command"]
         try:
+            if self.state == "disconnected":
+                raise RequestError("the Dew debug session is disconnected")
             if self.state == "new" and name != "initialize":
                 raise RequestError("initialize the Dew debug session first")
             operation = self.REQUESTS.get(name)
@@ -1055,7 +1057,17 @@ class Adapter:
         else:
             value = self.handles.get(key, "children")
             size = value.count if value.index is not None else len(value.names)
-            for index in range(first, min(size, first + count)):
+            stop = min(size, first + count)
+            if value.page is not None and stop > first:
+                try:
+                    batch = value.page(first, stop - first)
+                except (ValueError, OSError, KeyError):
+                    batch = None
+                if batch is not None and len(batch) == stop - first:
+                    for offset, element in enumerate(batch):
+                        results.append(self.render_value(f"[{first + offset}]", element))
+                    return {"variables": results}
+            for index in range(first, stop):
                 name = f"[{index}]" if value.index is not None else value.names[index]
                 try:
                     element = value.index(index) if value.index is not None else value.field(name)

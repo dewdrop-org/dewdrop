@@ -10,6 +10,7 @@ from dew_debug_types import decode_aggregate, scalar
 U64_LIMIT = 1 << 64
 MAX_READ = 65536
 MAX_PAGE = 256
+MAX_DEPTH = 32
 
 
 class InspectionError(ValueError):
@@ -193,7 +194,10 @@ class Runtime:
         self.stable(context)
         return Slot(words, capacity, storage, serial, live, bool(generation & (1 << 31)))
 
-    def aggregate(self, context, layouts, key, handle):
+    def aggregate(self, context, layouts, key, handle, *, depth=0):
+        if depth > MAX_DEPTH:
+            raise InspectionError("Dew value nesting exceeds its limit")
+
         def packed(type_key, item):
             layout = layouts.get(str(type_key))
             if layout is None:
@@ -205,7 +209,7 @@ class Runtime:
             return self.bytes(slot.storage, size)
 
         result = decode_aggregate(layouts, key, packed(key, handle), indirect=packed,
-                                  checked=lambda nested, value: self.value(context, layouts, nested, value))
+                                  checked=lambda nested, value: self.value(context, layouts, nested, value, depth=depth + 1))
         self.stable(context)
         return result
 
@@ -286,16 +290,18 @@ class Runtime:
         self.bound(storage, reserved)
         return self.bytes
 
-    def value(self, context, layouts, key, bits):
+    def value(self, context, layouts, key, bits, *, depth=0):
+        if depth > MAX_DEPTH:
+            raise InspectionError("Dew value nesting exceeds its limit")
         key = str(key)
         layout = layouts.get(key)
         if layout is None:
             raise InspectionError("unknown Dew checked value type")
         kind = layout["kind"]
         if kind in (1, 2, 3):
-            return self.aggregate(context, layouts, key, bits)
+            return self.aggregate(context, layouts, key, bits, depth=depth)
         if kind in (4, 5):
-            length, _ = self.checked_page(context, layouts, key, bits, 0, 0)
+            length, _ = self.checked_page(context, layouts, key, bits, 0, 0, depth=depth)
             return ArrayValue(length, key, bits, kind == 5)
         if kind == 6:
             element = layout["forms"][0]["fields"][0]
@@ -306,7 +312,9 @@ class Runtime:
             return self.root(context, layout, bits)
         raise InspectionError("unsupported Dew checked value type")
 
-    def checked_page(self, context, layouts, key, bits, start, count):
+    def checked_page(self, context, layouts, key, bits, start, count, *, depth=0):
+        if depth > MAX_DEPTH:
+            raise InspectionError("Dew value nesting exceeds its limit")
         layout = layouts.get(str(key))
         if layout is None or layout["kind"] not in (4, 5):
             raise InspectionError("expected a Dew array type")
@@ -323,5 +331,5 @@ class Runtime:
         decoder = None
         if element["encoding"] == 258:
             def decoder(raw):
-                return self.value(context, layouts, element["type"], int.from_bytes(raw, "little"))
+                return self.value(context, layouts, element["type"], int.from_bytes(raw, "little"), depth=depth + 1)
         return self.elements(context, slot, element["encoding"], element["size"], start, count, decoder)

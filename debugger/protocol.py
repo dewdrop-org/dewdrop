@@ -54,10 +54,12 @@ def read_message(stream):
                 return None
             raise ProtocolError("incomplete DAP header")
         remaining -= len(line)
-        if remaining < 0 or len(headers) >= MAX_FIELDS or not line.endswith(b"\r\n"):
+        if remaining < 0 or not line.endswith(b"\r\n"):
             raise ProtocolError("invalid DAP header extent")
         if line == b"\r\n":
             break
+        if len(headers) >= MAX_FIELDS:
+            raise ProtocolError("invalid DAP header extent")
         try:
             name, value = line[:-2].decode("ascii").split(":", 1)
         except (ValueError, UnicodeError) as error:

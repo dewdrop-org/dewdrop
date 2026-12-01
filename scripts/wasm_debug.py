@@ -100,6 +100,8 @@ def source_model(module):
         model = section[start:]
     if model is None:
         return None
+    if len(model) > 16 * 1024 * 1024:
+        raise ValueError("Dew Wasm source model exceeds its size limit")
 
     version, at = read_uleb(model, 0)
     if version not in (SOURCE_VERSION, VALUE_VERSION, TASK_SOURCE_VERSION, TASK_VALUE_VERSION):
@@ -107,6 +109,8 @@ def source_model(module):
     full = version in (VALUE_VERSION, TASK_VALUE_VERSION)
     type_model = DebugRecords(model, layout_stream=True)
     source_count, at = read_uleb(model, at)
+    if source_count > len(model) - at:
+        raise ValueError("invalid Dew Wasm source count")
     sources = []
     for _ in range(source_count):
         path, at = read_name(model, at)
@@ -115,6 +119,8 @@ def source_model(module):
         sources.append(Source(path, int.from_bytes(model[at:at + 8], "little")))
         at += 8
     count, at = read_uleb(model, at)
+    if count > len(model) - at:
+        raise ValueError("invalid Dew Wasm routine count")
     routines = []
     previous = -1
     for _ in range(count):
@@ -128,6 +134,8 @@ def source_model(module):
         bindings = []
         if full:
             binding_count, at = read_uleb(model, at)
+            if binding_count > len(model) - at:
+                raise ValueError("invalid Dew Wasm binding count")
             for _ in range(binding_count):
                 binding, at = read_name(model, at)
                 type_name, at = read_name(model, at)
@@ -151,6 +159,8 @@ def source_model(module):
                 bindings.append(Binding(binding, type_name, local, wasm_type, width, encoding,
                                         binding_file, binding_line, bool(parameter), layout))
         row_count, at = read_uleb(model, at)
+        if row_count > len(model) - at:
+            raise ValueError("invalid Dew Wasm statement count")
         rows = []
         for _ in range(row_count):
             pc, at = read_uleb(model, at)
@@ -162,6 +172,8 @@ def source_model(module):
             active = []
             if full:
                 active_count, at = read_uleb(model, at)
+                if active_count > len(bindings) or active_count > len(model) - at:
+                    raise ValueError("invalid live Dew Wasm binding count")
                 for _ in range(active_count):
                     binding, at = read_uleb(model, at)
                     if binding >= len(bindings) or (active and binding <= active[-1]):
@@ -171,6 +183,8 @@ def source_model(module):
         tasks = []
         if version >= TASK_SOURCE_VERSION:
             task_count, at = read_uleb(model, at)
+            if task_count > len(model) - at:
+                raise ValueError("invalid Dew Wasm serial task count")
             for _ in range(task_count):
                 pc, at = read_uleb(model, at)
                 phase, at = read_uleb(model, at)
@@ -211,6 +225,8 @@ def code_bodies(module):
         if kind != 10:
             continue
         count, at = read_uleb(data, 0)
+        if count > len(data) - at:
+            raise ValueError("invalid Wasm function body count")
         bodies = []
         for _ in range(count):
             size, body = read_uleb(data, at)
@@ -218,6 +234,8 @@ def code_bodies(module):
             if not size or at > len(data) or data[at - 1] != 0x0b:
                 raise ValueError("invalid Wasm function body extent")
             groups, first = read_uleb(data, body)
+            if groups > at - first:
+                raise ValueError("invalid Wasm local group count")
             for _ in range(groups):
                 _, first = read_uleb(data, first)
                 first = value_type_end(data, first)
@@ -289,7 +307,10 @@ def image_model(module):
             if name == IMAGE_SECTION:
                 if len(section) - pos > 1024 * 1024:
                     raise ValueError("Dew Wasm debug image is too large")
-                models.append(json.loads(section[pos:]))
+                try:
+                    models.append(json.loads(section[pos:].decode("utf-8")))
+                except (ValueError, UnicodeError, RecursionError) as error:
+                    raise ValueError("invalid Dew Wasm debug image JSON") from error
     if len(models) != 1 or not isinstance(models[0], dict):
         raise ValueError("expected one Dew Wasm debug image from the final WASI link")
     check_memory_types(module)

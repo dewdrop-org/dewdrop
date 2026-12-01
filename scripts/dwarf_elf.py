@@ -15,6 +15,9 @@ RELA = struct.Struct("<QQq")
 DEBUG_INSPECT = 8
 DEBUG_OPTIMIZED = 16
 SOURCE_MAGIC = b"DEWSRC01"
+MAX_METADATA_BYTES = 16 * 1024 * 1024
+MAX_LAYOUTS = 4096
+MAX_ELF_SECTIONS = 65536
 
 
 @dataclass(frozen=True)
@@ -767,6 +770,8 @@ class DebugElf:
     """Extend a Dew ELF relocatable without rewriting its allocated sections."""
 
     def __init__(self, data):
+        if len(data) < ELF_HEADER.size:
+            raise ValueError("truncated ELF64 header")
         self.data = bytearray(data)
         self.header = list(ELF_HEADER.unpack_from(data))
         identity, kind, machine = self.header[:3]
@@ -775,7 +780,9 @@ class DebugElf:
         self.machine = machine
         headers = self.header[6]
         entry_size, count, self.string_index = self.header[11:]
-        if entry_size != SECTION_HEADER.size or not 0 < self.string_index < count:
+        if (entry_size != SECTION_HEADER.size or not 0 < self.string_index < count or
+                count > MAX_ELF_SECTIONS or headers > len(data) or
+                count * entry_size > len(data) - headers):
             raise ValueError("invalid ELF section table")
         self.sections = [
             list(SECTION_HEADER.unpack_from(data, headers + index * entry_size))
@@ -785,22 +792,45 @@ class DebugElf:
         self.by_name = {}
         for index, header in enumerate(self.sections):
             first = header[0]
-            end = self.names.index(0, first)
-            self.by_name[self.names[first:end].decode()] = index
+            if first >= len(self.names):
+                raise ValueError("invalid ELF section name offset")
+            end = self.names.find(0, first)
+            if end < 0:
+                raise ValueError("unterminated ELF section name")
+            try:
+                self.by_name[self.names[first:end].decode("utf-8")] = index
+            except UnicodeDecodeError as error:
+                raise ValueError("invalid UTF-8 in ELF section name") from error
 
     def contents(self, index):
+        if not 0 <= index < len(self.sections):
+            raise ValueError("invalid ELF section index")
         header = self.sections[index]
         start, size = header[4:6]
+        if header[1] == 8:  # SHT_NOBITS
+            return bytearray()
+        if start > len(self.data) or size > len(self.data) - start:
+            raise ValueError("ELF section exceeds object bounds")
         return self.data[start:start + size]
 
     def linkage_names(self):
+        if ".symtab" not in self.by_name or ".text" not in self.by_name:
+            raise ValueError("ELF object is missing .symtab or .text")
         symtab = self.by_name[".symtab"]
+        symtab_bytes = self.contents(symtab)
+        if len(symtab_bytes) % SYMBOL.size:
+            raise ValueError("invalid ELF symbol table extent")
         string_table = self.contents(self.sections[symtab][6])
         text = self.by_name[".text"]
         result = {}
-        for name, info, _, section, value, size in SYMBOL.iter_unpack(self.contents(symtab)):
+        for name, info, _, section, value, size in SYMBOL.iter_unpack(symtab_bytes):
             if name and info & 15 == 2 and section == text and size:
-                result[value] = string_table[name:string_table.index(0, name)].decode("utf-8")
+                if name >= len(string_table):
+                    raise ValueError("invalid ELF symbol name offset")
+                end = string_table.find(0, name)
+                if end < 0:
+                    raise ValueError("unterminated ELF symbol name")
+                result[value] = string_table[name:end].decode("utf-8")
         return result
 
     def wrap_functions(self, names):
@@ -898,6 +928,8 @@ def add_dwarf(data, sources, functions):
 
 class DebugRecords:
     def __init__(self, data, *, layout_stream=False):
+        if len(data) > MAX_METADATA_BYTES:
+            raise ValueError("Dew native debug metadata exceeds its size limit")
         self.data = data
         self.offset = 0
         self.layouts = {}
@@ -911,9 +943,9 @@ class DebugRecords:
         self.byte()
 
     def take(self, count):
-        end = self.offset + count
-        if end > len(self.data):
+        if count < 0 or count > len(self.data) - self.offset:
             raise ValueError("truncated Dew native debug model")
+        end = self.offset + count
         result = self.data[self.offset:end]
         self.offset = end
         return result
@@ -983,6 +1015,8 @@ class DebugRecords:
         layout = {"name": name, "kind": kind, "size": size, "forms": forms}
         if detail is not None:
             layout["selector"] = detail
+        if key not in self.layouts and len(self.layouts) >= MAX_LAYOUTS:
+            raise ValueError("Dew type table exceeds its limit")
         if self.layouts.setdefault(key, layout) != layout:
             raise ValueError("conflicting layouts for one Dew type identity")
 
