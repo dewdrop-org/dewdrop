@@ -1,0 +1,97 @@
+# Dew debugger on Linux x86-64
+
+Build the compiler with `just self-host` and use LLVM 23.1.3's LLDB Python
+bindings. Run `python3 -m debugger.adapter --check-engine` from the Dewdrop
+checkout to check that they load under your selected Python interpreter.
+
+## VS Code
+
+Open the checkout with `code --extensionDevelopmentPath=editors/vscode .`.
+Choose **Debug Dew with inspection** in Run and Debug. Set `sources` to the
+application's original Dew files. The extension runs a build task, links the
+executable, and hands it to the Dew service. The build terminal retains
+compiler and linker diagnostics. A launch configuration can also name an
+existing executable and a separate `preLaunchTask`.
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug the Dew loop",
+      "type": "dewdrop",
+      "request": "launch",
+      "build": true,
+      "sources": [
+        "${workspaceFolder}/fixtures/debug/native/main.dew",
+        "${workspaceFolder}/fixtures/debug/native/bump.dew"
+      ],
+      "program": "${workspaceFolder}/build/debug/loop",
+      "runtimeInspection": true
+    }
+  ]
+}
+```
+
+For attach, use `"request": "attach"`, the linked executable as `program`,
+and the process ID as `processId`. An omitted process ID opens a prompt. Linux
+process ownership and ptrace permissions apply. The extension selects the
+compiler, Python interpreter, and LLDB path through the corresponding launch
+options. `dewdropRoot` identifies the checkout or installation when the
+extension lives outside it.
+
+Set Dew breakpoints in the gutter. The Variables and Watch panes read source
+bindings from the selected frame. Checked arrays expose paged elements.
+Expand a variant to see its tag and active payload. The Dew Tasks view lists
+logical tasks and their relationships. Clicking a running task selects its
+native frame in the service and opens that source location. Use **Step Into
+Targets** on a spawn statement to follow its child task. An unrelated stop
+cancels the pending task step.
+
+## Command line
+
+Use the same inspection build with stock LLDB. Load the supplied inspector
+commands and use ordinary LLDB source breakpoints and stepping.
+
+```text
+(lldb) command script import debugger/lldb_commands.py
+(lldb) settings set target.disable-aslr false
+(lldb) run
+(lldb) dew values
+(lldb) dew eval data[1] + first
+(lldb) dew tasks
+```
+
+`dew values` and `dew eval` use the selected native frame. The ordinary
+`frame variable` workflow remains available for the static debug profile.
+The [runtime contract](debugging-runtime.md) describes the pre-exit checked
+failure breakpoint and task boundary symbols.
+
+## Watches, conditions, and logpoints
+
+The evaluator handles source names, numeric and Boolean values, grouping,
+field and array access, and Dew scalar operators. Debugger-side numeric
+conversions use `U32(value)`, `I64(value)`, or another scalar type name.
+Evaluation is bounded and read-only. Target function calls, assignments,
+and debugger-driven memory changes are outside the supported expression
+subset. Use `&&` and `||` to short-circuit reads.
+
+Breakpoint hit conditions accept `N` for an exact hit count, `>=N` for a
+minimum, or `%N` for every Nth hit. Logpoints interpolate expressions inside
+braces. A failed condition reports a stop. A failed logpoint interpolation
+prints an error in that placeholder. An independently satisfied breakpoint
+at the same location remains visible.
+
+The adapter uses separate byte streams for the program and DAP. Output
+events carry display text and preserve each raw chunk in `data.bytes` as
+base64. Frame and value handles expire before execution resumes. Optional
+native instruction controls, memory editing, and reverse execution stay
+disabled.
+
+## Checks
+
+- `python3 scripts/check_dew_debugger.py` runs the headless DAP sessions and
+  the LLDB command-line inspector against linked Dew executables.
+- `python3 scripts/check_vscode_debugger.py` opens an isolated VS Code
+  instance and exercises the build task, source stop, exact watch, task
+  selection, and attach. The smoke test uses the available desktop session.

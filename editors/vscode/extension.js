@@ -1,0 +1,238 @@
+const childProcess = require('node:child_process');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { promisify } = require('node:util');
+const vscode = require('vscode');
+
+const execFile = promisify(childProcess.execFile);
+
+function launchTemplate() {
+  return {
+    name: 'Debug Dew with inspection', type: 'dewdrop', request: 'launch', build: true,
+    sources: ['${file}'], program: '${workspaceFolder}/build/debug/dewapp',
+    cwd: '${workspaceFolder}', runtimeInspection: true,
+  };
+}
+
+function checkout(extension, configuration) {
+  return path.resolve(configuration.dewdropRoot || path.join(extension.extensionPath, '../..'));
+}
+
+function workspacePath(folder, value) {
+  return path.resolve(folder?.uri.fsPath || process.cwd(), value);
+}
+
+function options(root) {
+  const searchPath = [root, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter);
+  return { cwd: root, env: { ...process.env, PYTHONPATH: searchPath } };
+}
+
+function buildTask(extension, folder, configuration, name) {
+  const root = checkout(extension, configuration);
+  const compilerKind = configuration.compilerKind || 'dew';
+  const compilerName = compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew';
+  const compiler = configuration.compiler ? workspacePath(folder, configuration.compiler) : path.join(root, 'build', compilerName);
+  const args = [path.join(root, 'scripts', 'build_debug.py'), '--compiler', compiler,
+    '--compiler-kind', compilerKind, '--platform', 'linux-x86_64', '--output', workspacePath(folder, configuration.program),
+    '--debug-runtime', configuration.runtimeInspection === false ? 'off' : 'inspect'];
+  for (const source of configuration.sources) {
+    args.push('--source', workspacePath(folder, source));
+  }
+  const definition = { ...configuration, type: 'dewdrop' };
+  const task = new vscode.Task(definition, folder || vscode.TaskScope.Workspace, name, 'dewdrop',
+    new vscode.ProcessExecution(configuration.python || 'python3', args, options(root)), []);
+  task.group = vscode.TaskGroup.Build;
+  return task;
+}
+
+async function executeBuild(task) {
+  let subscription;
+  const completed = new Promise((resolve) => {
+    subscription = vscode.tasks.onDidEndTaskProcess((event) => {
+      if (event.execution.task.name === task.name && event.execution.task.source === task.source) {
+        resolve(event.exitCode);
+      }
+    });
+  });
+  try {
+    await vscode.tasks.executeTask(task);
+    const code = await completed;
+    if (code !== 0) {
+      throw new Error('Dew build failed. The build task terminal has the compiler and linker diagnostics.');
+    }
+  } finally {
+    subscription.dispose();
+  }
+}
+
+class TasksView {
+  constructor() {
+    this.changed = new vscode.EventEmitter();
+    this.onDidChangeTreeData = this.changed.event;
+    this.records = [];
+    this.generation = 0;
+    this.dropped = '0';
+  }
+
+  async stop(session) {
+    const generation = ++this.generation;
+    try {
+      const update = await session.customRequest('dewdrop/tasks');
+      if (generation === this.generation) {
+        this.records = update.tasks;
+        this.dropped = update.droppedHistory;
+        this.changed.fire();
+      }
+    } catch {
+      if (generation === this.generation) {
+        this.clear();
+      }
+    }
+  }
+
+  clear() {
+    ++this.generation;
+    this.records = [];
+    this.dropped = '0';
+    this.changed.fire();
+  }
+
+  getChildren(item) {
+    if (item) {
+      return item.id ? this.records.filter((record) => record.parentId === item.id) : [];
+    }
+    const ids = new Set(this.records.map((record) => record.id));
+    const roots = this.records.filter((record) => !ids.has(record.parentId));
+    if (this.dropped !== '0') {
+      roots.push({ label: `${this.dropped} older joined tasks dropped` });
+    }
+    return roots;
+  }
+
+  getTreeItem(record) {
+    if (!record.id) {
+      return new vscode.TreeItem(record.label);
+    }
+    const expandable = this.records.some((child) => child.parentId === record.id);
+    const item = new vscode.TreeItem(`Task ${record.id}`,
+      expandable ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
+    item.id = `dewdrop-task-${record.id}`;
+    item.description = record.threadId ? `${record.state}, thread ${record.threadId}` : record.state;
+    const details = [`Parent task ${record.parentId}`];
+    if (record.state === 'running') {
+      details.push(`Activation ${record.id}`);
+      item.command = { command: 'dewdrop.selectTask', title: 'Select task frame', arguments: [record.id] };
+    }
+    if (record.source) {
+      details.push(`Spawned at ${record.source.name}:${record.line}`);
+    }
+    if (record.result !== null) {
+      details.push(`Result ${record.result}`);
+    }
+    item.tooltip = details.join('\n');
+    return item;
+  }
+}
+
+function activate(extension) {
+  const taskView = new TasksView();
+  extension.subscriptions.push(taskView.changed, vscode.window.registerTreeDataProvider('dewdrop.tasks', taskView));
+  extension.subscriptions.push(vscode.tasks.registerTaskProvider('dewdrop', {
+    provideTasks: () => [],
+    resolveTask(task) {
+      if (!task.definition.sources || !task.definition.program) {
+        return undefined;
+      }
+      return buildTask(extension, task.scope?.uri ? task.scope : undefined, task.definition, task.name);
+    },
+  }));
+  extension.subscriptions.push(vscode.debug.registerDebugConfigurationProvider('dewdrop', {
+    resolveDebugConfiguration(_folder, config) {
+      if (!config.type && vscode.window.activeTextEditor?.document.languageId === 'dew') {
+        return launchTemplate();
+      }
+      return config;
+    },
+    async resolveDebugConfigurationWithSubstitutedVariables(folder, config) {
+      try {
+        if (!config.program || config.program.endsWith('.o')) {
+          throw new Error('Select the path to a linked Dew executable in the program setting.');
+        }
+        config.program = workspacePath(folder, config.program);
+        if (config.request === 'attach') {
+          const input = config.processId ?? await vscode.window.showInputBox({ prompt: 'Native Dew process ID' });
+          if (input === undefined) {
+            return undefined;
+          }
+          config.processId = Number(input);
+          if (!Number.isSafeInteger(config.processId) || config.processId <= 0) {
+            throw new Error('Enter a positive process ID for the Dew process.');
+          }
+        } else if (config.build && !config.preLaunchTask) {
+          if (!Array.isArray(config.sources) || config.sources.length === 0) {
+            throw new Error('List the Dew input files in the sources setting.');
+          }
+          await executeBuild(buildTask(extension, folder, config, `Build ${path.basename(config.program)}`));
+        }
+        if (!config.preLaunchTask) {
+          await fs.access(config.program).catch(() => {
+            throw new Error(`Dew executable is missing: ${config.program}`);
+          });
+        }
+        return config;
+      } catch (error) {
+        vscode.window.showErrorMessage(error.message);
+        return undefined;
+      }
+    },
+  }));
+  extension.subscriptions.push(vscode.debug.registerDebugAdapterDescriptorFactory('dewdrop', {
+    async createDebugAdapterDescriptor(session) {
+      const config = session.configuration;
+      const root = checkout(extension, config);
+      const python = config.python || 'python3';
+      const lldb = config.lldb || process.env.LLDB || 'lldb';
+      const args = ['-m', 'debugger.adapter', '--lldb', lldb];
+      const runtime = options(root);
+      try {
+        await fs.access(path.join(root, 'debugger', 'adapter.py'));
+        await execFile(python, [...args, '--check-engine'], { ...runtime, timeout: 10000 });
+      } catch (error) {
+        throw new Error(`Dew debugger needs its service and matching LLDB Python bindings. ${error.stderr?.trim() || error.message}`);
+      }
+      return new vscode.DebugAdapterExecutable(python, args, runtime);
+    },
+  }));
+  extension.subscriptions.push(vscode.debug.registerDebugAdapterTrackerFactory('dewdrop', {
+    createDebugAdapterTracker(session) {
+      return {
+        onDidSendMessage(message) {
+          if (message.event === 'stopped') {
+            void taskView.stop(session);
+          } else if (['continued', 'exited', 'terminated'].includes(message.event)) {
+            taskView.clear();
+          }
+        },
+      };
+    },
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.selectTask', async (taskId) => {
+    const session = vscode.debug.activeDebugSession;
+    if (!session || session.type !== 'dewdrop') {
+      return;
+    }
+    try {
+      const frame = await session.customRequest('dewdrop/selectTask', { taskId });
+      if (frame.source?.path) {
+        const row = Math.max(0, frame.line - 1);
+        await vscode.window.showTextDocument(vscode.Uri.file(frame.source.path), {
+          selection: new vscode.Range(row, 0, row, 0), preserveFocus: true,
+        });
+      }
+    } catch (error) {
+      vscode.window.showErrorMessage(error.message);
+    }
+  }));
+}
+
+module.exports = { activate };

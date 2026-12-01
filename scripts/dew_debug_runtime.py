@@ -85,6 +85,8 @@ class Runtime:
             return b""
         try:
             result = self.read_memory(address, count)
+        except InspectionError:
+            raise
         except (OSError, ValueError) as error:
             raise InspectionError("Dew target memory is unreadable") from error
         if not isinstance(result, bytes) or len(result) != count:

@@ -1,0 +1,381 @@
+"""Exercise the Dew-owned DAP service through real native sessions."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+from io import BytesIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+from check_debug_probe import DapClient, TIMEOUT, expect, run
+from check_native_debug import SOURCES, build
+from check_native_values import dap_variables
+from link_native import ROOT
+
+sys.path.insert(0, str(ROOT))
+from debugger.evaluate import EvaluationError, evaluate, text
+from debugger.protocol import Input, ProtocolError, read_message
+
+
+@contextmanager
+def adapter():
+    with subprocess.Popen((sys.executable, "-m", "debugger.adapter"), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, cwd=ROOT) as process:
+        try:
+            yield process, DapClient(process)
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        expect(process.returncode, 0)
+
+
+def failure(client, command, message, **arguments):
+    sent = client.send(command, **arguments)
+    response = client.receive(lambda item: item.get("request_seq") == sent)
+    expect(response["success"], False)
+    if message not in response.get("message", ""):
+        raise AssertionError(response)
+
+
+def prepare(client, program, *, zero_based=False, command="launch", **options):
+    initialized = client.send("initialize", adapterID="dewdrop", linesStartAt1=not zero_based,
+                              columnsStartAt1=not zero_based)
+    first = client.receive(lambda _: True)
+    expect(first["request_seq"], initialized)
+    capabilities = first["body"]
+    for feature in ("supportsConfigurationDoneRequest", "supportsConditionalBreakpoints", "supportsLogPoints"):
+        expect(capabilities.get(feature), True)
+    for unsupported in ("supportsSetVariable", "supportsWriteMemoryRequest", "supportsStepBack", "supportsGotoTargetsRequest"):
+        expect(capabilities.get(unsupported, False), False)
+    launch = client.send(command, program=str(program), **options)
+    reply = client.receive(lambda _: True)
+    expect((reply["request_seq"], reply["success"]), (launch, True))
+    client.event("initialized")
+
+
+def breakpoints(client, file, *items):
+    specifications = [item if isinstance(item, dict) else {"line": item} for item in items]
+    return client.request("setBreakpoints", source={"path": str(SOURCES / file)},
+                          breakpoints=specifications)["breakpoints"]
+
+
+def start(client):
+    client.request("configurationDone")
+    client.event("process")
+
+
+def stopped(client, reason):
+    event = client.event("stopped")
+    expect((event["reason"], event["allThreadsStopped"]), (reason, True))
+    return event
+
+
+def request_and_stop(client, command, reason, **arguments):
+    number = client.send(command, **arguments)
+    response = client.receive(lambda item: item.get("request_seq") == number or item.get("event") == "stopped")
+    if response.get("request_seq") != number or not response.get("success"):
+        raise AssertionError(response)
+    return stopped(client, reason)
+
+
+def frame(client, thread, function, line, depth=0):
+    result = client.request("stackTrace", threadId=thread, startFrame=depth, levels=1)
+    current, = result["stackFrames"]
+    expect((current["name"], current["line"]), (function, line))
+    return current
+
+
+def expression(client, source, frame_id=None):
+    arguments = {"frameId": frame_id} if frame_id is not None else {}
+    return client.request("evaluate", expression=source, context="watch", **arguments)["result"]
+
+
+def finish(client, exit_status):
+    expect(client.event("exited")["exitCode"], exit_status)
+    client.event("terminated")
+    client.request("disconnect")
+
+
+def source_steps(program):
+    with adapter() as (_, client):
+        prepare(client, program, zero_based=True)
+        group = breakpoints(client, "main.dew", {"line": 5, "column": 12, "condition": "false"},
+                            {"line": 5, "column": 12, "logMessage": "Dew total {total + 1u32}"},
+                            {"line": 5, "column": 12, "condition": "total == 7", "hitCondition": "%1"})
+        expect([(item["line"], item["column"], item["verified"]) for item in group], [(5, 12, True)] * 3)
+        locations = client.request("breakpointLocations", source={"path": str(SOURCES / "main.dew")}, line=5)
+        if {"line": 5, "column": 12} not in locations["breakpoints"]:
+            raise AssertionError(locations)
+        start(client)
+        result = stopped(client, "breakpoint")
+        expect(result["hitBreakpointIds"], [group[2]["id"]])
+        expect(client.event("output")["output"], "Dew total 8\n")
+        thread = result["threadId"]
+        initial = frame(client, thread, "caller", 5)
+        expect(expression(client, "total", initial["id"]), "7")
+        variables = client.request("scopes", frameId=initial["id"])["scopes"]
+        reference = variables[-1]["variablesReference"]
+        request_and_stop(client, "next", "step", threadId=thread)
+        current = frame(client, thread, "caller", 6)
+        expect(expression(client, "total", current["id"]), "8")
+        failure(client, "variables", "stale", variablesReference=reference)
+        failure(client, "scopes", "stale", frameId=initial["id"])
+        failure(client, "evaluate", "function calls", frameId=current["id"], expression="bump(total)")
+        failure(client, "setVariable", "unsupported", variablesReference=reference, name="total", value="0")
+        failure(client, "stepBack", "unsupported", threadId=thread)
+        request_and_stop(client, "stepIn", "step", threadId=thread)
+        frame(client, thread, "bump", 1)
+        parent = frame(client, thread, "caller", 6, 1)
+        expect(expression(client, "total", parent["id"]), "8")
+        request_and_stop(client, "stepOut", "step", threadId=thread)
+        final = frame(client, thread, "caller", 8)
+        expect(expression(client, "bonus == 17u32 && total == 7", final["id"]), "true")
+        loaded = client.request("loadedSources")["sources"]
+        source = next(item for item in loaded if item["path"] == str(SOURCES / "main.dew"))
+        contents = client.request("source", sourceReference=source["sourceReference"])["content"]
+        expect(contents, (SOURCES / "main.dew").read_text())
+        expect(client.request("modules", startModule=0, moduleCount=1)["modules"][0]["path"], str(program))
+        expect(breakpoints(client, "main.dew"), [])
+        function, = client.request("setFunctionBreakpoints", breakpoints=[{"name": "bump", "condition": "input == 25"}])["breakpoints"]
+        expect(function["verified"], True)
+        hit = request_and_stop(client, "continue", "breakpoint", threadId=thread)
+        expect(hit["hitBreakpointIds"], [function["id"]])
+        expect(expression(client, "input", frame(client, thread, "bump", 1)["id"]), "25")
+        expect(client.request("setFunctionBreakpoints", breakpoints=[])["breakpoints"], [])
+        client.request("continue", threadId=thread)
+        finish(client, 75)
+
+
+def checked_data(program):
+    with adapter() as (_, client):
+        prepare(client, program)
+        rows = breakpoints(client, "runtime_values.dew", {"line": 2, "condition": "no_such_value == 1"}, 8)
+        expect(len(rows), 2)
+        start(client)
+        result = stopped(client, "breakpoint")
+        if "unknown Dew binding" not in result["description"]:
+            raise AssertionError(result)
+        thread = result["threadId"]
+        item = frame(client, thread, "inspect", 2)
+        expect(expression(client, "data[1] + first", item["id"]), "9223372036854775851")
+        expect(expression(client, "false && data[999] == 0u64", item["id"]), "false")
+        failure(client, "evaluate", "out of bounds", frameId=item["id"], expression="data[2]")
+        failure(client, "evaluate", "division by zero", frameId=item["id"], expression="first / 0u64")
+        request_and_stop(client, "continue", "breakpoint", threadId=thread)
+        item = frame(client, thread, "inspect", 8)
+        values = dap_variables(client, item)
+        expect(values["data"]["indexedVariables"], 142)
+        page = client.request("variables", variablesReference=values["data"]["variablesReference"], start=140, count=2)
+        expect([value["value"] for value in page["variables"]], ["18446744073709551614"] * 2)
+        client.request("continue", threadId=thread)
+        finish(client, 42)
+
+
+def compound_values(program):
+    with adapter() as (_, client):
+        prepare(client, program)
+        breakpoints(client, "aggregates.dew", 19)
+        start(client)
+        thread = stopped(client, "breakpoint")["threadId"]
+        item = frame(client, thread, "inspect", 19)
+        expect(expression(client, "payload.choice.point.weight", item["id"]), "-9007199254740993")
+        expect(expression(client, "payload.choice.tag == 1 && payload.choice.marked", item["id"]), "true")
+        expect(expression(client, "product.1", item["id"]), "-2.5")
+        failure(client, "evaluate", "no field", frameId=item["id"], expression="absent.point.position")
+        client.request("continue", threadId=thread)
+        finish(client, 42)
+
+
+def checked_failure(program):
+    with adapter() as (_, client):
+        prepare(client, program)
+        expect(client.request("setExceptionBreakpoints", filters=["dewChecked"])["breakpoints"], [{"verified": True}])
+        start(client)
+        result = stopped(client, "exception")
+        thread = result["threadId"]
+        info = client.request("exceptionInfo", threadId=thread)
+        expect(info["exceptionId"], "dew.checked.38")
+        stack = client.request("stackTrace", threadId=thread)["stackFrames"]
+        user = next(item for item in stack if item["name"] == "checked_failure")
+        expect((user["line"], expression(client, "before", user["id"])), (3, "42"))
+        client.request("continue", threadId=thread)
+        output = client.event("output")
+        expect(base64.b64decode(output["data"]["bytes"]), b"trap: assertion failed\n")
+        finish(client, 70)
+
+
+def task_steps(program):
+    with adapter() as (_, client):
+        prepare(client, program, env={"DEW_TASK_WORKERS": "0", "DEW_TASK_QUEUE": "1"})
+        breakpoints(client, "tasks.dew", 17)
+        start(client)
+        thread = stopped(client, "breakpoint")["threadId"]
+        parent = frame(client, thread, "main", 17)
+        target, = client.request("stepInTargets", frameId=parent["id"])["targets"]
+        stopped_task = request_and_stop(client, "stepIn", "step", threadId=thread, targetId=target["id"])
+        expect(stopped_task["description"], "spawned Dew task")
+        frame(client, thread, "branch", 7)
+        task, = client.request("dewdrop/tasks")["tasks"]
+        expect((task["id"], task["threadId"], task["state"]), ("1", thread, "running"))
+        selected = client.request("dewdrop/selectTask", taskId="1")
+        expect((selected["threadId"], selected["line"]), (thread, 7))
+        expect(expression(client, "seed"), "23")
+        completed = request_and_stop(client, "stepOut", "step", threadId=thread)
+        expect(completed["description"], "Dew task completed")
+        after, child = client.request("dewdrop/tasks")["tasks"]
+        expect((after["state"], after["result"], after["threadId"]), ("completed", "42", None))
+        expect((child["parentId"], child["state"], child["result"]), ("1", "joined", "30"))
+        failure(client, "dewdrop/selectTask", "no live frame", taskId="1")
+        breakpoints(client, "tasks.dew")
+        client.request("continue", threadId=thread)
+        finish(client, 42)
+
+
+def pause_and_attach(program):
+    with adapter() as (_, client):
+        prepare(client, program, stopOnEntry=True)
+        start(client)
+        thread = stopped(client, "entry")["threadId"]
+        for _ in range(2):
+            client.request("continue", threadId=thread)
+            request_and_stop(client, "pause", "pause", threadId=thread)
+        client.request("terminate")
+        client.event("exited")
+        client.event("terminated")
+        client.request("disconnect")
+    with adapter() as (engine, client):
+        grant = "import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, int(sys.argv[1]), 0, 0, 0); os.execv(sys.argv[2], [sys.argv[2]])"
+        with subprocess.Popen((sys.executable, "-c", grant, str(engine.pid), str(program))) as target:
+            try:
+                prepare(client, program, command="attach", processId=target.pid)
+                start(client)
+                stopped(client, "entry")
+                client.request("disconnect", terminateDebuggee=False)
+                client.event("terminated")
+                expect(target.poll(), None)
+            finally:
+                if target.poll() is None:
+                    target.terminate()
+                    try:
+                        target.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        target.kill()
+                        target.wait(timeout=TIMEOUT)
+
+
+def output_bytes(program):
+    with adapter() as (_, client):
+        prepare(client, program)
+        start(client)
+        message = client.event("output")
+        expect(message["category"], "stdout")
+        expect(base64.b64decode(message["data"]["bytes"]), b"\x00\xffA")
+        finish(client, 42)
+
+
+def hardware_fault(program):
+    with adapter() as (_, client):
+        prepare(client, program)
+        start(client)
+        event = stopped(client, "exception")
+        thread = event["threadId"]
+        info = client.request("exceptionInfo", threadId=thread)
+        expect(info["exceptionId"], "native.4")
+        stack = client.request("stackTrace", threadId=thread)["stackFrames"]
+        parent = next(item for item in stack if item["name"] == "main")
+        expect((parent["line"], expression(client, "before", parent["id"])), (5, "42"))
+        client.request("disconnect", terminateDebuggee=True)
+
+
+def failed_attach(program):
+    with adapter() as (_, client):
+        prepare(client, program, command="attach", processId=1 << 28)
+        request = client.send("configurationDone")
+        response = client.receive(lambda item: item.get("request_seq") == request)
+        expect(response["success"], False)
+        if not response.get("message"):
+            raise AssertionError(response)
+        client.request("disconnect")
+
+
+def models():
+    def missing(name):
+        raise EvaluationError(f"unknown {name}")
+
+    for sample, expected in (("18446744073709551615u64 + 2u64", "1"), ("-7i64 / 3i64", "-2"),
+                             ("-7i64 % 3i64", "-1"), ("2u32 ** 3u32 ** 2u32", "512"),
+                             ("true || unknown", "true"), ("1u32 << 33", "2"), ("U32(-1i64)", "4294967295")):
+        expect(text(evaluate(sample, missing)), expected)
+    request = json.dumps({"seq": 1, "type": "request", "command": "initialize", "arguments": {"label": "Dew λ"}},
+                         ensure_ascii=False).encode()
+    packet = f"Content-Length: {len(request)}\r\n\r\n".encode() + request
+    stream = BytesIO(packet + packet)
+    expect(read_message(stream)["arguments"]["label"], "Dew λ")
+    expect(read_message(stream)["seq"], 1)
+    expect(read_message(stream), None)
+    with patch("debugger.protocol.os.read", side_effect=[packet[:8], packet[8:37], packet[37:], b""]):
+        source = Input(0)
+        expect(read_message(source)["arguments"]["label"], "Dew λ")
+        expect(read_message(source), None)
+    for malformed in (packet[:-1], b"Content-Length: 2000000\r\n\r\n", b"Content-Length: 1\r\nContent-Length: 1\r\n\r\na"):
+        try:
+            read_message(BytesIO(malformed))
+        except ProtocolError:
+            continue
+        raise AssertionError("malformed DAP framing was accepted")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
+    parser.add_argument("--bootstrap", type=Path, default=ROOT / "build/dewdrop")
+    parser.add_argument("--lldb", default="lldb")
+    args = parser.parse_args()
+    models()
+    with tempfile.TemporaryDirectory(prefix="dewdrop-dap-check-") as directory:
+        work = Path(directory)
+        for name, files, test in (("step", ("main.dew", "bump.dew"), source_steps),
+                                  ("runtime", ("runtime_values.dew",), checked_data),
+                                  ("compound", ("aggregates.dew",), compound_values),
+                                  ("failure", ("failure.dew",), checked_failure), ("tasks", ("tasks.dew",), task_steps),
+                                  ("pause", ("pause.dew",), pause_and_attach), ("output", ("output.dew",), output_bytes)):
+            kind = "bootstrap" if name == "output" else "dew"
+            compiler = args.bootstrap if kind == "bootstrap" else args.compiler
+            binary = work / name
+            build(compiler.resolve(), kind, binary, "--debug-runtime", "inspect", sources=tuple(SOURCES / file for file in files))
+            test(binary)
+            print(f"Dew DAP {name} passed")
+        failed_attach(work / "pause")
+        assembly = work / "hardware_fault.S"
+        assembly.write_text(".text\n.globl dh_user_fault\n.type dh_user_fault,@function\ndh_user_fault:\n"
+                            ".cfi_startproc\nud2\n.cfi_endproc\n.size dh_user_fault,.-dh_user_fault\n"
+                            '.section .note.GNU-stack,"",@progbits\n')
+        host = work / "hardware_fault.o"
+        run("clang", "--target=x86_64-linux-gnu", "-c", assembly, "-o", host)
+        program = work / "hardware-fault"
+        build(args.compiler.resolve(), "dew", program, "--debug-runtime", "inspect", "--link-object", host,
+              sources=(SOURCES / "hardware_fault.dew",))
+        hardware_fault(program)
+        print("Dew DAP hardware fault and failed attach passed")
+        script = ROOT / "debugger/lldb_commands.py"
+        program = work / "runtime"
+        command = (args.lldb, "--batch", "--no-lldbinit", program,
+                   "-o", "settings set target.disable-aslr false", "-o", f'command script import "{script}"',
+                   "-o", "breakpoint set --file runtime_values.dew --line 2", "-o", "run",
+                   "-o", "dew eval data[1] + first", "-o", "dew values", "-o", "continue")
+        result = run(*command, stdout=subprocess.PIPE, text=True).stdout
+        if "(U64) 9223372036854775851" not in result or "(Ref<Array>) data = 2 elements" not in result:
+            raise AssertionError(result)
+        print("Dew read-only LLDB commands passed")
+
+
+if __name__ == "__main__":
+    main()

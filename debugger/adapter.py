@@ -1,0 +1,1060 @@
+"""Dew's Linux x86-64 DAP service on the LLDB engine API."""
+
+import argparse
+import base64
+import codecs
+from dataclasses import dataclass
+from pathlib import Path
+from queue import Empty, Queue
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from .evaluate import EvaluationError, evaluate, text
+from .protocol import Input, ProtocolError, Writer, read_message
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from dew_debug_runtime import InspectionError
+from .inspection import Handles, Inspector
+
+
+class RequestError(ValueError):
+    pass
+
+
+@dataclass
+class Breakpoint:
+    engine: object
+    condition: str = ""
+    hit_condition: str = ""
+    log_message: str = ""
+    hits: int = 0
+
+
+def integer(arguments, key, default=None, low=0, high=1 << 31):
+    value = arguments.get(key, default)
+    if type(value) is not int or not low <= value < high:
+        raise RequestError(f"invalid {key}")
+    return value
+
+
+def strings(values, label, maximum=1024):
+    if not isinstance(values, list) or len(values) > maximum or any(
+            not isinstance(item, str) or "\0" in item or len(item) > 65536 for item in values):
+        raise RequestError(f"invalid {label}")
+    return values
+
+
+def hit_filter(rule, hits):
+    if not rule:
+        return True
+    match = re.fullmatch(r"\s*(>=|%)?\s*([1-9][0-9]{0,8})\s*", rule)
+    if match is None:
+        raise RequestError("hit condition must be N, >=N, or %N")
+    operation, amount = match[1], int(match[2])
+    if operation == ">=":
+        return hits >= amount
+    if operation == "%":
+        return hits % amount == 0
+    return hits == amount
+
+
+class Adapter:
+    REQUESTS = {
+        "initialize": "initialize", "launch": "prepare", "attach": "prepare",
+        "configurationDone": "configuration_done", "disconnect": "disconnect", "terminate": "terminate",
+        "setBreakpoints": "source_breakpoints", "setFunctionBreakpoints": "function_breakpoints",
+        "setExceptionBreakpoints": "exception_breakpoints", "breakpointLocations": "breakpoint_locations",
+        "continue": "continue_request", "next": "step", "stepIn": "step", "stepOut": "step", "pause": "pause",
+        "stepInTargets": "step_targets", "threads": "threads", "stackTrace": "stack", "scopes": "scopes",
+        "variables": "variables", "evaluate": "evaluate_request", "exceptionInfo": "exception_info",
+        "loadedSources": "loaded_sources", "source": "source", "modules": "modules", "dewdrop/tasks": "tasks",
+        "dewdrop/selectTask": "select_task",
+    }
+
+    def __init__(self, lldb, writer):
+        self.lldb = lldb
+        self.writer = writer
+        self.debugger = lldb.SBDebugger.Create(False)
+        self.debugger.SetAsync(True)
+        self.listener = self.debugger.GetListener()
+        settings = self.debugger.GetCommandInterpreter()
+        for command in ("settings set target.load-script-from-symbol-file false",
+                        "settings set symbols.enable-external-lookup false",
+                        "settings set target.process.thread.step-avoid-regexp ^(dd_|dh_|ds_)"):
+            result = lldb.SBCommandReturnObject()
+            settings.HandleCommand(command, result)
+            if not result.Succeeded():
+                raise RequestError(result.GetError() or "cannot configure LLDB safely")
+        self.state = "new"
+        self.target = None
+        self.process = None
+        self.inspector = None
+        self.runtime_ready = False
+        self.handles = Handles()
+        self.source_handles = {}
+        self.source_paths = {}
+        self.breakpoints = {}
+        self.groups = {}
+        self.internal = {}
+        self.checked_exceptions = True
+        self.exception = None
+        self.pause_pending = False
+        self.plan = None
+        self.last_stop = -1
+        self.threads_seen = set()
+        self.after = []
+        self.stop_epoch = 0
+        self.all_threads_stopped = False
+        self.outputs = []
+        self.temp = tempfile.TemporaryDirectory(prefix="dewdrop-debug-session-")
+
+    def dispatch(self, request):
+        self.after = []
+        name = request["command"]
+        try:
+            if self.state == "new" and name != "initialize":
+                raise RequestError("initialize the Dew debug session first")
+            operation = self.REQUESTS.get(name)
+            if operation is None:
+                raise RequestError(f"unsupported Dew debug request {name!r}")
+            body = getattr(self, operation)(request.get("arguments", {}), name)
+        except (ValueError, OSError, TypeError, IndexError, KeyError, RuntimeError) as error:
+            self.writer.reply(request, error=error)
+        else:
+            self.writer.reply(request, body)
+            for event, event_body in self.after:
+                self.writer.event(event, event_body)
+
+    def initialize(self, arguments, _):
+        if self.state != "new":
+            raise RequestError("the Dew session is already initialized")
+        self.line_base = 1 if arguments.get("linesStartAt1", True) else 0
+        self.column_base = 1 if arguments.get("columnsStartAt1", True) else 0
+        if arguments.get("pathFormat", "path") != "path":
+            raise RequestError("Dew debugging requires filesystem paths")
+        self.state = "initialized"
+        return {"supportsConfigurationDoneRequest": True, "supportsTerminateRequest": True,
+                "supportsFunctionBreakpoints": True, "supportsConditionalBreakpoints": True,
+                "supportsHitConditionalBreakpoints": True, "supportsLogPoints": True,
+                "supportsEvaluateForHovers": True, "supportsStepInTargetsRequest": True,
+                "supportsBreakpointLocationsRequest": True, "supportsModulesRequest": True,
+                "supportsLoadedSourcesRequest": True, "supportsExceptionInfoRequest": True,
+                "exceptionBreakpointFilters": [{"filter": "dewChecked", "label": "Dew checked failures", "default": True}]}
+
+    def prepare(self, arguments, command):
+        if self.state != "initialized":
+            raise RequestError("the Dew debug session already has a target")
+        program = Path(arguments["program"]).resolve(strict=True)
+        if not program.is_file():
+            raise RequestError("Dew debug target must be a linked executable")
+        self.owns_process = command == "launch"
+        if self.owns_process:
+            self.launch_arguments = strings(arguments.get("args", []), "launch arguments")
+            self.cwd = Path(arguments.get("cwd", program.parent)).resolve(strict=True)
+            if not self.cwd.is_dir():
+                raise RequestError("invalid working directory")
+            self.environ = arguments.get("env", {})
+            if not isinstance(self.environ, dict) or len(self.environ) > 1024 or any(
+                    not isinstance(key, str) or not key or "=" in key or "\0" in key or
+                    value is not None and (not isinstance(value, str) or "\0" in value)
+                    for key, value in self.environ.items()):
+                raise RequestError("invalid environment overrides")
+            self.stdin = Path(arguments.get("stdin", "/dev/null")).resolve(strict=True)
+            self.stop_on_entry = bool(arguments.get("stopOnEntry", False))
+        else:
+            self.pid = integer(arguments, "processId", low=1)
+            self.stop_on_entry = bool(arguments.get("stopOnEntry", True))
+        self.include_runtime = bool(arguments.get("debugRuntimeSource", False))
+        self.program = program
+        self.target = self.debugger.CreateTarget(str(program))
+        if not self.target.IsValid():
+            raise RequestError("LLDB could not open the linked Dew executable")
+        try:
+            self.inspector = Inspector(self.lldb, self.target, program)
+        except (ValueError, OSError) as error:
+            self.debugger.DeleteTarget(self.target)
+            self.target = None
+            raise RequestError(f"expected a linked Linux x86-64 Dew executable: {error}") from error
+        self.state = "configuring"
+        self.after.append(("initialized", None))
+
+    def internal_breakpoint(self, role, symbol):
+        if role in self.internal:
+            return self.internal[role]
+        breakpoint = self.target.BreakpointCreateByName(symbol)
+        if breakpoint.GetNumLocations() == 0:
+            self.target.BreakpointDelete(breakpoint.GetID())
+            return None
+        self.internal[role] = breakpoint.GetID()
+        return breakpoint.GetID()
+
+    def remove_internal(self, role):
+        if role in self.internal:
+            self.target.BreakpointDelete(self.internal.pop(role))
+
+    def configuration_done(self, _, __):
+        if self.state != "configuring":
+            raise RequestError("no Dew debug target is being configured")
+        engine = self.lldb
+        if self.checked_exceptions:
+            self.internal_breakpoint("fault", "dd_debug_checked_fault")
+        if self.owns_process and self.stop_on_entry:
+            entry = self.internal_breakpoint("entry", "dw_run") or self.internal_breakpoint("entry", "dw_main")
+            if entry is None:
+                raise RequestError("the Dew user entry could not be resolved")
+        error = engine.SBError()
+        if self.owns_process:
+            launch = engine.SBLaunchInfo(self.launch_arguments)
+            launch.SetListener(self.listener)
+            launch.SetWorkingDirectory(str(self.cwd))
+            environment = dict(os.environ)
+            for name, value in self.environ.items():
+                if value is None:
+                    environment.pop(name, None)
+                else:
+                    environment[name] = value
+            launch.SetEnvironmentEntries([f"{name}={value}" for name, value in environment.items()], False)
+            launch.SetLaunchFlags(launch.GetLaunchFlags() & ~engine.eLaunchFlagDisableASLR)
+            launch.AddOpenFileAction(0, str(self.stdin), True, False)
+            for fd, category in ((1, "stdout"), (2, "stderr")):
+                path = Path(self.temp.name, category)
+                path.touch()
+                launch.AddOpenFileAction(fd, str(path), False, True)
+                decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                self.outputs.append((category, path.open("rb"), decoder))
+            self.process = self.target.Launch(launch, error)
+        else:
+            attach = engine.SBAttachInfo(self.pid)
+            attach.SetListener(self.listener)
+            self.process = self.target.Attach(attach, error)
+        self.require_status(error, "LLDB could not start the debuggee")
+        self.state = "running"
+        self.after.append(("process", {"name": self.program.name, "systemProcessId": self.process.GetProcessID(),
+                                       "isLocalProcess": True, "startMethod": "launch" if self.owns_process else "attach"}))
+        return {}
+
+    @staticmethod
+    def require_status(error, message):
+        if error.Fail():
+            raise RequestError(error.GetCString() or message)
+
+    def require_target(self):
+        if self.target is None or self.state in ("new", "initialized", "exited", "disconnected"):
+            raise RequestError("no active Dew debug target")
+
+    def require_stopped(self, *, inspect=False):
+        if self.state != "stopped" or self.process.GetState() != self.lldb.eStateStopped:
+            raise RequestError("Dew inspection requires a stopped process")
+        if inspect and not self.all_threads_stopped:
+            raise RequestError("Dew value inspection requires all native threads to stop")
+
+    def public_breakpoint(self, bp, requested=None):
+        result = {"id": bp.GetID(), "verified": False}
+        for location in bp:
+            line = location.GetAddress().GetLineEntry()
+            if line.IsValid():
+                result.update(verified=True, line=self.out_line(line.GetLine()),
+                              column=self.out_column(line.GetColumn()), source=self.make_source(line.GetFileSpec()))
+                break
+        if not result["verified"] and requested is None and bp.GetNumLocations():
+            result["verified"] = True
+        if not result["verified"]:
+            result["message"] = "no executable Dew location resolved in this loaded image"
+            if requested is not None:
+                result["line"] = self.out_line(requested)
+        return result
+
+    def replace_breakpoints(self, group, specs, factory):
+        self.require_target()
+        if not isinstance(specs, list) or len(specs) > 128 or any(not isinstance(item, dict) for item in specs):
+            raise RequestError("invalid Dew breakpoint list")
+        for spec in specs:
+            strings([spec.get(key, "") for key in ("condition", "hitCondition", "logMessage")], "breakpoint options", 3)
+            hit_filter(spec.get("hitCondition", ""), 0)
+        previous = self.groups.get(group, [])
+        created = []
+        result = []
+        try:
+            for spec in specs:
+                bp, row = factory(spec)
+                created.append(bp.GetID())
+                self.breakpoints[bp.GetID()] = Breakpoint(bp, spec.get("condition", ""),
+                                                         spec.get("hitCondition", ""), spec.get("logMessage", ""))
+                result.append(self.public_breakpoint(bp, row))
+        except Exception:
+            for key in created:
+                self.target.BreakpointDelete(key)
+                self.breakpoints.pop(key, None)
+            raise
+        for key in previous:
+            self.target.BreakpointDelete(key)
+            self.breakpoints.pop(key, None)
+        self.groups[group] = created
+        return {"breakpoints": result}
+
+    def source_breakpoints(self, arguments, _):
+        path = str(Path(arguments["source"]["path"]).resolve())
+
+        def make(spec):
+            row = self.in_line(spec)
+            column = spec.get("column")
+            source = self.lldb.SBFileSpec(path)
+            if column is None:
+                return self.target.BreakpointCreateByLocation(source, row), row
+            position = integer(spec, "column", low=self.column_base) - self.column_base + 1
+            return self.target.BreakpointCreateByLocation(source, row, position, 0, self.lldb.SBFileSpecList()), row
+
+        return self.replace_breakpoints(path, arguments.get("breakpoints", []), make)
+
+    def function_breakpoints(self, arguments, _):
+        def make(spec):
+            name, = strings([spec["name"]], "function name", 1)
+            if not name:
+                raise RequestError("missing Dew function name")
+            return self.target.BreakpointCreateByName(name), None
+
+        return self.replace_breakpoints(None, arguments.get("breakpoints", []), make)
+
+    def exception_breakpoints(self, arguments, _):
+        self.require_target()
+        filters = strings(arguments.get("filters", []), "exception filters")
+        if any(name != "dewChecked" for name in filters):
+            raise RequestError("unsupported Dew exception filter")
+        self.checked_exceptions = "dewChecked" in filters
+        if self.checked_exceptions:
+            self.internal_breakpoint("fault", "dd_debug_checked_fault")
+        else:
+            self.remove_internal("fault")
+        return {"breakpoints": [{"verified": "fault" in self.internal}]} if filters else {"breakpoints": []}
+
+    def in_line(self, arguments, key="line"):
+        return integer(arguments, key, low=self.line_base) - self.line_base + 1
+
+    def out_line(self, row):
+        return max(0, row - 1 + self.line_base)
+
+    def out_column(self, column):
+        return max(0, column - 1 + self.column_base)
+
+    def make_source(self, file):
+        if not file.IsValid() or not file.fullpath:
+            return None
+        path = file.fullpath
+        if path not in self.source_paths:
+            ref = len(self.source_paths) + 1
+            if ref > 4096:
+                raise RequestError("Dew source table exceeds its limit")
+            self.source_paths[path] = ref
+            self.source_handles[ref] = path
+        reference = 0 if Path(path).is_absolute() and Path(path).is_file() else self.source_paths[path]
+        return {"name": file.GetFilename(), "path": path, "sourceReference": reference}
+
+    def loaded_sources(self, _, __):
+        self.require_target()
+        for module in self.target.module_iter():
+            for unit in module.compile_unit_iter():
+                self.make_source(unit.GetFileSpec())
+                for index in range(unit.GetNumSupportFiles()):
+                    self.make_source(unit.GetSupportFileAtIndex(index))
+        return {"sources": [{"name": Path(path).name, "path": path, "sourceReference": ref}
+                            for path, ref in self.source_paths.items()]}
+
+    def source(self, arguments, _):
+        key = integer(arguments, "sourceReference", low=1)
+        path = self.source_handles.get(key)
+        if path is None or not Path(path).is_file():
+            raise RequestError("original Dew source is unavailable")
+        with Path(path).open("rb") as stream:
+            content = stream.read(512 * 1024 + 1)
+        if len(content) > 512 * 1024:
+            raise RequestError("Dew source exceeds its read limit")
+        return {"content": content.decode("utf-8"), "mimeType": "text/plain"}
+
+    def modules(self, arguments, _):
+        self.require_target()
+        start = integer(arguments, "startModule", 0)
+        count = integer(arguments, "moduleCount", 0, high=4097) or 256
+        total = self.target.GetNumModules()
+        result = []
+        for index in range(start, min(total, start + count)):
+            module = self.target.GetModuleAtIndex(index)
+            file = module.GetFileSpec()
+            result.append({"id": index + 1, "name": file.GetFilename(), "path": file.fullpath,
+                           "version": module.GetUUIDString() or ""})
+        return {"modules": result, "totalModules": total}
+
+    def breakpoint_locations(self, arguments, _):
+        self.require_target()
+        path = str(Path(arguments["source"]["path"]).resolve())
+        first = self.in_line(arguments)
+        last = self.in_line(arguments, "endLine") if "endLine" in arguments else first
+        if last < first or last - first > 256:
+            raise RequestError("breakpoint location range exceeds its limit")
+        locations = set()
+        for module in self.target.module_iter():
+            for unit in module.compile_unit_iter():
+                for index in range(unit.GetNumLineEntries()):
+                    line = unit.GetLineEntryAtIndex(index)
+                    if first <= line.GetLine() <= last and line.GetFileSpec().fullpath == path:
+                        locations.add((self.out_line(line.GetLine()), self.out_column(line.GetColumn())))
+        return {"breakpoints": [{"line": line, "column": column} for line, column in sorted(locations)]}
+
+    def engine_thread(self, arguments):
+        thread_id = integer(arguments, "threadId", low=1)
+        thread = self.process.GetThreadByID(thread_id)
+        if not thread.IsValid():
+            raise RequestError("unknown native thread")
+        return thread
+
+    def threads(self, _, __):
+        self.require_stopped()
+        return {"threads": [{"id": thread.GetThreadID(),
+                             "name": thread.GetName() or f"Thread {thread.GetThreadID()}"}
+                            for thread in self.process]}
+
+    def stack(self, arguments, _):
+        self.require_stopped()
+        thread = self.engine_thread(arguments)
+        first = integer(arguments, "startFrame", 0)
+        count = integer(arguments, "levels", 0, high=8193) or 128
+        total = thread.GetNumFrames()
+        frames = []
+        for index in range(first, min(total, first + min(count, 256))):
+            frame = thread.GetFrameAtIndex(index)
+            line = frame.GetLineEntry()
+            info = {"id": self.handles.put("frame", frame), "name": frame.GetFunctionName() or "<native>",
+                    "line": self.out_line(line.GetLine()) if line.IsValid() else 0,
+                    "column": self.out_column(line.GetColumn()) if line.IsValid() else 0}
+            if line.IsValid():
+                info["source"] = self.make_source(line.GetFileSpec())
+            if not self.user_source(frame):
+                info["presentationHint"] = "subtle"
+            frames.append(info)
+        return {"stackFrames": frames, "totalFrames": total}
+
+    def scopes(self, arguments, _):
+        self.require_stopped()
+        frame = self.handles.get(arguments["frameId"], "frame")
+        groups = (("Arguments", "arguments", True, False), ("Locals", "locals", False, True))
+        scopes = []
+        for label, hint, arguments, locals_ in groups:
+            values = frame.GetVariables(arguments, locals_, False, True)
+            scopes.append({"name": label, "presentationHint": hint, "expensive": False,
+                           "namedVariables": values.GetSize(),
+                           "variablesReference": self.handles.put("variables", (frame, values))})
+        return {"scopes": scopes}
+
+    def render_value(self, name, value):
+        result = {"name": name, "value": text(value), "type": value.kind, "variablesReference": 0}
+        if value.count or value.names:
+            result["variablesReference"] = self.handles.put("children", value)
+            if value.index is not None:
+                result["indexedVariables"] = value.count
+            if value.field is not None:
+                result["namedVariables"] = len(value.names)
+        return result
+
+    def unavailable(self, name, error):
+        return {"name": name, "value": f"<unavailable: {error}>", "variablesReference": 0}
+
+    def variables(self, arguments, _):
+        self.require_stopped(inspect=True)
+        self.inspector.reset()
+        key = integer(arguments, "variablesReference", low=1)
+        first = integer(arguments, "start", 0)
+        count = min(integer(arguments, "count", 0) or 256, 256)
+        selected = self.handles.items.get(key)
+        results = []
+        if selected is None:
+            raise RequestError("stale or invalid debugger handle")
+        if selected[0] == "variables":
+            frame, items = self.handles.get(key, "variables")
+            for index in range(first, min(items.GetSize(), first + count)):
+                entry = items.GetValueAtIndex(index)
+                name = entry.GetName() or "<unnamed>"
+                try:
+                    rendered = self.render_value(name, self.inspector.native(frame, entry))
+                except (ValueError, OSError, KeyError) as error:
+                    rendered = self.unavailable(name, error)
+                results.append(rendered)
+        else:
+            value = self.handles.get(key, "children")
+            size = value.count if value.index is not None else len(value.names)
+            for index in range(first, min(size, first + count)):
+                name = f"[{index}]" if value.index is not None else value.names[index]
+                try:
+                    element = value.index(index) if value.index is not None else value.field(name)
+                    rendered = self.render_value(name, element)
+                except (ValueError, OSError, KeyError) as error:
+                    rendered = self.unavailable(name, error)
+                results.append(rendered)
+        return {"variables": results}
+
+    def evaluate_in_frame(self, frame, expression):
+        if not isinstance(expression, str):
+            raise RequestError("Dew expression must be text")
+        self.inspector.reset(evaluation=True)
+        return evaluate(expression, lambda name: self.inspector.resolve(frame, name))
+
+    def evaluate_request(self, arguments, _):
+        self.require_stopped(inspect=True)
+        if arguments.get("context", "watch") not in ("watch", "hover", "repl", "clipboard", "variables"):
+            raise RequestError("unsupported Dew expression context")
+        if "frameId" in arguments:
+            frame = self.handles.get(arguments["frameId"], "frame")
+        else:
+            frame = self.process.GetSelectedThread().GetSelectedFrame()
+        value = self.evaluate_in_frame(frame, arguments["expression"])
+        result = self.render_value("", value)
+        result["result"] = result.pop("value")
+        result.pop("name")
+        return result
+
+    def exception_info(self, arguments, _):
+        self.require_stopped()
+        self.engine_thread(arguments)
+        if self.exception is None:
+            raise RequestError("the current stop is not a Dew exception")
+        return self.exception
+
+    def task_sources(self, task):
+        address = self.target.ResolveLoadAddress(task.site - 1) if task.site else None
+        if address and address.IsValid():
+            line = address.GetLineEntry()
+            if line.IsValid():
+                return self.make_source(line.GetFileSpec()), self.out_line(line.GetLine())
+        return None, None
+
+    def tasks(self, arguments, _):
+        self.require_stopped(inspect=True)
+        self.inspector.reset()
+        runtime = self.inspector.runtime
+        if runtime is None:
+            raise RequestError("Dew tasks require a runtime inspection build")
+        active, history, dropped = runtime.tasks()
+        names = {1: "queued", 2: "context transition", 3: "running", 4: "completed", 5: "joined"}
+        records = []
+        for task in (*active, *history):
+            item = {"id": str(task.id), "parentId": str(task.parent), "enclosingId": str(task.enclosing),
+                    "state": names[task.status], "input": str(task.input) if task.arity else None,
+                    "result": str(task.result) if task.status in (4, 5) else None,
+                    "threadId": task.thread if task.status == 3 else None}
+            source, line = self.task_sources(task)
+            if source is not None:
+                item.update(source=source, line=line)
+            records.append(item)
+        return {"tasks": records, "droppedHistory": str(dropped)}
+
+    def select_task(self, arguments, _):
+        self.require_stopped(inspect=True)
+        task_id = arguments.get("taskId", "")
+        if not isinstance(task_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", task_id):
+            raise RequestError("invalid Dew task identity")
+        self.inspector.reset()
+        runtime = self.inspector.runtime
+        if runtime is None:
+            raise RequestError("Dew tasks require a runtime inspection build")
+        active, _, _ = runtime.tasks(history=False)
+        task = next((item for item in active if str(item.id) == task_id and item.status == 3), None)
+        if task is None:
+            raise RequestError("the Dew task has no live frame")
+        thread = self.process.GetThreadByID(task.thread)
+        if thread.IsValid():
+            bounds = [item for item in active if item.thread == task.thread and item.status == 3]
+            for index, frame in enumerate(thread):
+                if index >= 256:
+                    break
+                candidates = [item for item in bounds if frame.GetCFA() < item.boundary]
+                if not self.user_source(frame) or not candidates or min(candidates, key=lambda item: item.boundary).id != task.id:
+                    continue
+                self.process.SetSelectedThread(thread)
+                thread.SetSelectedFrame(index)
+                line = frame.GetLineEntry()
+                return {"threadId": task.thread, "frameId": self.handles.put("frame", frame), "frameIndex": index,
+                        "line": self.out_line(line.GetLine()), "source": self.make_source(line.GetFileSpec())}
+        raise RequestError("the Dew task's native frame is unavailable")
+
+    def begin_resume(self):
+        self.handles.clear()
+        self.exception = None
+        self.state = "running"
+
+    def resume_status(self, error, message):
+        if error.Fail():
+            if self.process.GetState() == self.lldb.eStateStopped:
+                self.state = "stopped"
+            self.cancel_plan()
+            self.require_status(error, message)
+
+    def continue_request(self, arguments, _):
+        self.require_stopped()
+        thread = self.engine_thread(arguments)
+        if arguments.get("singleThread"):
+            raise RequestError("Dew debugging resumes all native threads")
+        self.cancel_plan()
+        self.begin_resume()
+        self.resume_status(self.process.Continue(), "LLDB could not resume the debuggee")
+        self.after.append(("continued", {"threadId": thread.GetThreadID(), "allThreadsContinued": True}))
+        return {"allThreadsContinued": True}
+
+    def user_source(self, frame):
+        line = frame.GetLineEntry()
+        if not line.IsValid() or line.GetLine() == 0:
+            return False
+        path = line.GetFileSpec().fullpath or ""
+        return path.endswith((".dew", ".dw")) and (self.include_runtime or "/runtime/checked/" not in path)
+
+    @staticmethod
+    def position(frame):
+        line = frame.GetLineEntry()
+        return frame.GetCFA(), line.GetFileSpec().fullpath, line.GetLine(), line.GetColumn()
+
+    def task_root(self, thread):
+        runtime = self.inspector.runtime
+        frame = thread.GetFrameAtIndex(0)
+        function = frame.GetFunction()
+        if runtime is None or not function.IsValid() or not self.all_threads_stopped:
+            return False
+        self.inspector.reset()
+        pc = function.GetStartAddress().GetLoadAddress(self.target)
+        active, _, _ = runtime.tasks(history=False)
+        same_thread = [item for item in active if item.status == 3 and item.thread == thread.GetThreadID() and
+                       frame.GetCFA() < item.boundary]
+        if not same_thread:
+            return False
+        task = min(same_thread, key=lambda item: item.boundary)
+        if task.entry != pc or self.internal_breakpoint("task-complete", "dd_debug_task_completion") is None:
+            return False
+        self.plan = ("task-complete", task.id)
+        return True
+
+    def step_targets(self, arguments, _):
+        self.require_stopped()
+        frame = self.handles.get(arguments["frameId"], "frame")
+        runtime = self.inspector.runtime
+        if runtime is None or not self.user_source(frame):
+            return {"targets": []}
+        line = frame.GetLineEntry()
+        path = Path(line.GetFileSpec().fullpath)
+        if not path.is_file():
+            return {"targets": []}
+        with path.open(encoding="utf-8") as stream:
+            source = stream.read(512 * 1024 + 1)
+        if len(source) > 512 * 1024:
+            return {"targets": []}
+        lines = source.splitlines()
+        token = lines[line.GetLine() - 1] if 0 < line.GetLine() <= len(lines) else ""
+        method = re.search(r"\bspawn\s+([A-Za-z_]\w*)", token)
+        if method is None:
+            return {"targets": []}
+        target = self.handles.put("step-target", (frame.GetThread().GetThreadID(), frame.GetCFA()))
+        return {"targets": [{"id": target, "label": f"Enter spawned task {method[1]}"}]}
+
+    def step(self, arguments, command):
+        self.require_stopped()
+        if arguments.get("singleThread"):
+            raise RequestError("Dew stepping permits other native threads to make progress")
+        if arguments.get("granularity", "statement") not in ("statement", "line"):
+            raise RequestError("this Dew session supports source stepping")
+        thread = self.engine_thread(arguments)
+        thread_id = thread.GetThreadID()
+        self.cancel_plan()
+        if command == "stepIn" and "targetId" in arguments:
+            wanted_thread, cfa = self.handles.get(arguments["targetId"], "step-target")
+            if wanted_thread != thread_id:
+                raise RequestError("task step target belongs to a different thread")
+            if self.internal_breakpoint("task-spawn", "dd_debug_task_announced") is None:
+                raise RequestError("the Dew task announcement hook is unavailable")
+            self.plan = ("task-spawn", thread_id, cfa)
+            self.begin_resume()
+            self.resume_status(self.process.Continue(), "LLDB could not follow the task spawn")
+        elif command == "stepOut" and self.task_root(thread):
+            self.begin_resume()
+            self.resume_status(self.process.Continue(), "LLDB could not follow Dew task completion")
+        else:
+            caller = thread.GetFrameAtIndex(1) if command == "stepOut" else None
+            self.plan = (command, thread_id, self.position(caller) if caller and caller.IsValid() else None, 0)
+            self.begin_resume()
+            error = self.lldb.SBError()
+            if command == "next":
+                thread.StepOver(self.lldb.eAllThreads, error)
+            elif command == "stepIn":
+                thread.StepInto(self.lldb.eAllThreads)
+            else:
+                thread.StepOut(error)
+            self.resume_status(error, "LLDB could not step the debuggee")
+        self.after.append(("continued", {"threadId": thread_id, "allThreadsContinued": True}))
+        return {}
+
+    def pause(self, arguments, _):
+        if self.state == "stopped":
+            return {}
+        if self.state != "running":
+            raise RequestError("no running Dew debuggee")
+        thread_id = integer(arguments, "threadId", low=1)
+        if thread_id not in self.threads_seen and thread_id != self.process.GetProcessID():
+            raise RequestError("unknown native thread")
+        if not self.pause_pending:
+            self.pause_pending = True
+            if self.process.GetState() != self.lldb.eStateStopped:
+                error = self.process.Stop()
+                if error.Fail():
+                    self.pause_pending = False
+                    self.require_status(error, "LLDB could not pause the debuggee")
+        return {}
+
+    def cancel_plan(self):
+        self.plan = None
+        for role in ("task-spawn", "task-entry", "task-body", "task-complete"):
+            self.remove_internal(role)
+
+    def disconnect(self, arguments, _):
+        if self.process and self.process.IsValid() and self.state != "exited":
+            terminate = arguments.get("terminateDebuggee", self.owns_process)
+            error = self.process.Kill() if terminate else self.process.Detach(False)
+            self.require_status(error, "LLDB could not release the debuggee")
+        if self.state != "exited":
+            self.after.append(("terminated", {}))
+        self.state = "disconnected"
+        self.handles.clear()
+        return {}
+
+    def terminate(self, _, __):
+        if not self.owns_process:
+            raise RequestError("detach to release an attached Dew process")
+        self.require_target()
+        if self.process is None or not self.process.IsValid():
+            raise RequestError("no Dew debuggee to terminate")
+        self.require_status(self.process.Kill(), "LLDB could not terminate the debuggee")
+        return {}
+
+    def send_output(self, category, data, decoder, *, final=False):
+        output = decoder.decode(data, final)
+        if output or data:
+            event = {"category": category, "output": output}
+            if data:
+                event["data"] = {"encoding": "base64", "bytes": base64.b64encode(data).decode("ascii")}
+            self.writer.event("output", event)
+
+    def output(self, *, final=False):
+        for category, stream, decoder in self.outputs:
+            while data := stream.read(16384):
+                self.send_output(category, data, decoder)
+                if not final:
+                    break
+            if final:
+                self.send_output(category, b"", decoder, final=True)
+
+    def stopped_threads(self):
+        threads = list(self.process)
+        current = {thread.GetThreadID() for thread in threads}
+        for changed in sorted(current - self.threads_seen):
+            self.writer.event("thread", {"reason": "started", "threadId": changed})
+        for changed in sorted(self.threads_seen - current):
+            self.writer.event("thread", {"reason": "exited", "threadId": changed})
+        self.threads_seen = current
+        return threads
+
+    def task_breakpoint(self, role, thread):
+        frame = thread.GetFrameAtIndex(0)
+        if self.plan is None or self.plan[0] != role:
+            return False
+        if role == "task-spawn":
+            _, owner, boundary = self.plan
+            if thread.GetThreadID() != owner or not any(item.GetCFA() == boundary for item in thread):
+                return False
+            identity = frame.FindRegister("rdi").GetValueAsUnsigned()
+            if identity == 0 or self.internal_breakpoint("task-entry", "dd_debug_task_entry") is None:
+                raise RequestError("Dew cannot follow the selected task entry")
+            self.remove_internal("task-spawn")
+            self.plan = ("task-entry", identity)
+        elif role == "task-entry":
+            identity = frame.FindRegister("rdi").GetValueAsUnsigned()
+            if identity != self.plan[1]:
+                return False
+            pc = frame.FindRegister("rsi").GetValueAsUnsigned()
+            address = self.target.ResolveLoadAddress(pc)
+            if not address.IsValid() or not address.GetLineEntry().IsValid():
+                raise RequestError("Dew task entry has no executable source location")
+            function = address.GetFunction()
+            symbol = function.GetName() if function.IsValid() else ""
+            if symbol:
+                breakpoint = self.internal_breakpoint("task-body", symbol)
+            else:
+                found = self.target.BreakpointCreateByAddress(pc)
+                breakpoint = found.GetID()
+                self.internal["task-body"] = breakpoint
+            if breakpoint is None:
+                raise RequestError("Dew task entry breakpoint did not resolve")
+            self.target.FindBreakpointByID(breakpoint).SetThreadID(thread.GetThreadID())
+            self.remove_internal("task-entry")
+            self.plan = ("task-body", thread.GetThreadID())
+        elif role == "task-complete":
+            return frame.FindRegister("rdi").GetValueAsUnsigned() == self.plan[1]
+        return role == "task-body"
+
+    def logpoint(self, frame, template):
+        if len(template) > 4096:
+            return "<logpoint exceeds the length limit>"
+
+        remaining = 32
+        deadline = time.monotonic() + 0.2
+
+        def format_part(match):
+            nonlocal remaining
+            remaining -= 1
+            if remaining < 0 or time.monotonic() > deadline:
+                return "<logpoint evaluation limit>"
+            try:
+                return text(self.evaluate_in_frame(frame, match[1]))[:512]
+            except (ValueError, OSError, KeyError) as error:
+                return f"<error: {str(error)[:256]}>"
+
+        return re.sub(r"\{([^{}]*)\}", format_part, template)[:8192]
+
+    def inspect_breakpoints(self, thread, ids, all_stopped):
+        frame = thread.GetFrameAtIndex(0)
+        roles = {role for role, entry in self.internal.items() if entry in ids}
+        if "fault" in roles:
+            code = frame.FindRegister("edi").GetValueAsUnsigned()
+            messages = (ROOT / "runtime/checked/messages.txt").read_text(encoding="utf-8").splitlines()
+            description = messages[code] if code < len(messages) else f"checked runtime error {code}"
+            self.exception = {"exceptionId": f"dew.checked.{code}", "description": description, "breakMode": "always"}
+            return "exception", f"Dew checked failure {code}: {description}", []
+        passing = []
+        condition_error = ""
+        for key in dict.fromkeys(ids):
+            logical = self.breakpoints.get(key)
+            if logical is None:
+                continue
+            logical.hits += 1
+            if not hit_filter(logical.hit_condition, logical.hits):
+                continue
+            try:
+                if logical.condition:
+                    if not all_stopped:
+                        raise InspectionError("other threads have not stopped")
+                    result = self.evaluate_in_frame(frame, logical.condition)
+                    if result.kind != "Bool":
+                        raise EvaluationError("Dew breakpoint condition requires Bool")
+                    if not result.data:
+                        continue
+                if logical.log_message:
+                    message = self.logpoint(frame, logical.log_message) if all_stopped else "<partial native stop>"
+                    self.writer.event("output", {"category": "console", "output": message + "\n"})
+                    continue
+            except (ValueError, OSError, KeyError) as error:
+                condition_error = f"Dew breakpoint condition: {error}"
+            passing.append(key)
+        if passing:
+            if "entry" in roles:
+                self.remove_internal("entry")
+            return "breakpoint", condition_error, passing
+        if "entry" in roles:
+            self.remove_internal("entry")
+            return "entry", "", []
+        for role in ("task-spawn", "task-entry", "task-body", "task-complete"):
+            if role in roles:
+                try:
+                    if self.task_breakpoint(role, thread):
+                        return "step", "Dew task completed" if role == "task-complete" else "spawned Dew task", []
+                except (ValueError, OSError) as error:
+                    return "step", str(error), []
+        return None
+
+    def complete_source_step(self, thread):
+        if self.plan is None or len(self.plan) != 4:
+            return False
+        command, thread_id, previous, count = self.plan
+        if thread_id != thread.GetThreadID() or count >= 32:
+            return False
+        frame = thread.GetFrameAtIndex(0)
+        error = self.lldb.SBError()
+        if not self.user_source(frame):
+            thread.StepOut(error)
+        elif command == "stepOut" and self.position(frame) == previous:
+            thread.StepOver(self.lldb.eAllThreads, error)
+        else:
+            return False
+        if error.Fail():
+            return False
+        self.plan = command, thread_id, previous, count + 1
+        return True
+
+    def report_stop(self):
+        engine = self.lldb
+        generation = self.process.GetStopID()
+        if generation == self.last_stop:
+            return
+        self.last_stop = generation
+        self.output()
+        threads = self.stopped_threads()
+        all_stopped = bool(threads) and all(thread.IsStopped() or thread.IsSuspended() for thread in threads)
+        if all_stopped and not self.runtime_ready:
+            try:
+                self.inspector.start()
+            except (ValueError, OSError) as error:
+                self.writer.event("output", {"category": "console", "output": f"Dew runtime inspection unavailable: {error}\n"})
+            self.runtime_ready = True
+        reasons = []
+        for thread in threads:
+            reason = thread.GetStopReason()
+            description = None
+            if reason == engine.eStopReasonBreakpoint:
+                ids = [thread.GetStopReasonDataAtIndex(index) for index in range(0, thread.GetStopReasonDataCount(), 2)]
+                description = self.inspect_breakpoints(thread, ids, all_stopped)
+            elif reason in (engine.eStopReasonSignal, engine.eStopReasonException):
+                signal = thread.GetStopReasonDataAtIndex(0)
+                if not self.owns_process and self.stop_on_entry and signal == 19:
+                    description = "entry", "attached to Dew process", []
+                elif not (self.pause_pending and signal in (2, 19)):
+                    message = thread.GetStopDescription(256) or "native hardware exception"
+                    self.exception = {"exceptionId": f"native.{signal}", "description": message, "breakMode": "always"}
+                    description = "exception", message, []
+            elif reason in (engine.eStopReasonPlanComplete, engine.eStopReasonTrace):
+                description = "step", "", []
+            elif reason not in (engine.eStopReasonNone, engine.eStopReasonInvalid):
+                description = "pause", thread.GetStopDescription(256) or "", []
+            if description is not None:
+                reasons.append((thread, *description))
+        if self.pause_pending:
+            reasons.append((self.process.GetSelectedThread(), "pause", "", []))
+        if not reasons and not self.owns_process and self.stop_on_entry:
+            reasons.append((self.process.GetSelectedThread(), "entry", "attached to Dew process", []))
+        if not reasons and all_stopped:
+            error = self.process.Continue()
+            if error.Success():
+                return
+            reasons.append((self.process.GetSelectedThread(), "pause", error.GetCString() or "resume failed", []))
+        if not reasons:
+            reasons.append((self.process.GetSelectedThread(), "pause", "partial native stop", []))
+        order = {"exception": 0, "breakpoint": 1, "entry": 2, "pause": 3, "step": 4}
+        thread, reason, message, hit = min(reasons, key=lambda item: order[item[1]])
+        if reason == "step" and not message and all_stopped and self.complete_source_step(thread):
+            return
+        self.cancel_plan()
+        self.state = "stopped"
+        self.all_threads_stopped = all_stopped
+        self.pause_pending = False
+        self.stop_on_entry = False
+        self.stop_epoch += 1
+        self.handles.clear()
+        if thread.IsValid():
+            self.process.SetSelectedThread(thread)
+        body = {"reason": reason, "threadId": thread.GetThreadID(), "allThreadsStopped": all_stopped}
+        if message:
+            body["description"] = message
+        if hit:
+            body["hitBreakpointIds"] = hit
+        self.writer.event("stopped", body)
+
+    def poll(self):
+        if self.process is None or self.state in ("disconnected", "exited", "configuring"):
+            return
+        event = self.lldb.SBEvent()
+        for _ in range(64):
+            if not self.listener.GetNextEvent(event):
+                break
+            if not self.lldb.SBProcess.EventIsProcessEvent(event):
+                continue
+            state = self.lldb.SBProcess.GetStateFromEvent(event)
+            if state == self.lldb.eStateStopped and not self.lldb.SBProcess.GetRestartedFromEvent(event):
+                if self.process.GetState() == self.lldb.eStateStopped:
+                    self.report_stop()
+            elif state == self.lldb.eStateExited:
+                self.output(final=True)
+                self.state = "exited"
+                self.handles.clear()
+                self.writer.event("exited", {"exitCode": self.process.GetExitStatus()})
+                self.writer.event("terminated", {})
+                break
+        if self.state != "exited":
+            self.output()
+            if self.state == "running" and self.process.GetState() == self.lldb.eStateStopped:
+                self.report_stop()
+
+    def close(self):
+        if self.process and self.process.IsValid() and self.state not in ("exited", "disconnected"):
+            if self.owns_process:
+                self.process.Kill()
+            else:
+                self.process.Detach(False)
+        for _, stream, _ in self.outputs:
+            stream.close()
+        self.temp.cleanup()
+        self.lldb.SBDebugger.Destroy(self.debugger)
+
+
+def import_lldb(executable):
+    try:
+        import lldb
+    except ImportError:
+        location = subprocess.run((executable, "-P"), check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+        if location:
+            sys.path.insert(0, location)
+        import lldb
+    if not hasattr(lldb, "SBDebugger"):
+        raise RequestError("LLDB Python bindings are unavailable")
+    version = lldb.SBDebugger.GetVersionString()
+    if re.search(r"\blldb version 23\.1\.3\b", version) is None:
+        raise RequestError(f"Dew requires LLDB 23.1.3 Python bindings, found {version}")
+    return lldb
+
+
+def read_requests(stream, queue):
+    try:
+        while request := read_message(stream):
+            queue.put(request)
+        queue.put(None)
+    except (ProtocolError, OSError) as error:
+        queue.put(error)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lldb", default=os.environ.get("LLDB", "lldb"))
+    parser.add_argument("--check-engine", action="store_true")
+    args = parser.parse_args()
+    try:
+        lldb = import_lldb(args.lldb)
+    except (ImportError, OSError, subprocess.SubprocessError, ValueError) as error:
+        parser.exit(2, f"Dew debugger could not load LLDB: {error}\n")
+    if args.check_engine:
+        print(lldb.SBDebugger.GetVersionString())
+        return
+    lldb.SBDebugger.Initialize()
+    try:
+        adapter = Adapter(lldb, Writer(sys.stdout.buffer))
+        queue = Queue(maxsize=128)
+        threading.Thread(target=read_requests, args=(Input(sys.stdin.fileno()), queue), daemon=True).start()
+        try:
+            while adapter.state != "disconnected":
+                try:
+                    message = queue.get(timeout=0.02)
+                except Empty:
+                    adapter.poll()
+                    continue
+                if message is None:
+                    break
+                if isinstance(message, Exception):
+                    raise message
+                adapter.dispatch(message)
+                adapter.poll()
+        finally:
+            adapter.close()
+    except (BrokenPipeError, ProtocolError, RequestError) as error:
+        parser.exit(2, f"Dew debugger: {error}\n")
+    finally:
+        lldb.SBDebugger.Terminate()
+
+
+if __name__ == "__main__":
+    main()
