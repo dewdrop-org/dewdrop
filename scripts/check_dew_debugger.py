@@ -19,6 +19,7 @@ from check_debug_probe import DapClient, TIMEOUT, expect, run
 from check_native_debug import SOURCES, build
 from check_native_values import dap_variables
 from link_native import ROOT
+from native_link import C_FLAGS
 
 sys.path.insert(0, str(ROOT))
 from debugger.evaluate import EvaluationError, evaluate, text
@@ -448,6 +449,83 @@ def pause_and_attach(program):
                         target.wait(timeout=TIMEOUT)
 
 
+def check_native_thread_stop(client, process_id, expected_threads):
+    native = Path(f"/proc/{process_id}/task")
+    expect({int(task.name) for task in native.iterdir()}, expected_threads)
+    reported = client.request("threads")["threads"]
+    expect({thread["id"] for thread in reported}, expected_threads)
+    for thread_id in expected_threads:
+        fields = dict(line.split(":", 1) for line in (native / str(thread_id) / "status").read_text().splitlines())
+        if fields["State"].strip()[0] not in "Tt":
+            raise AssertionError(f"native thread {thread_id} kept running at an all-thread stop")
+
+
+def thread_control(compiler, work):
+    provider = work / "thread-control.o"
+    run("clang", "--target=x86_64-linux-gnu", *C_FLAGS, "-fno-omit-frame-pointer", "-funwind-tables",
+        "-c", SOURCES / "thread_control_host.c", "-o", provider)
+    program = work / "thread-control"
+    source = "thread_control.dew"
+    build(compiler, "dew", program, "--debug-runtime", "inspect", "--link-object", provider,
+          sources=(SOURCES / source,))
+
+    for interrupt_step in (True, False):
+        channel = work / f"host-input-{interrupt_step}"
+        os.mkfifo(channel)
+        marker = os.open(channel, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            with adapter() as (_, client):
+                prepare(client, program, stdin=str(channel), env={"DEW_TASK_WORKERS": "1", "DEW_TASK_QUEUE": "1"})
+                points = breakpoints(client, source, 23, 10) if interrupt_step else breakpoints(client, source, 23)
+                expect(all(point["verified"] for point in points), True)
+                client.request("configurationDone")
+                process_id = client.event("process")["systemProcessId"]
+                current = stopped(client, "breakpoint")
+                owner = current["threadId"]
+                expect(owner, process_id)
+                expect(current["hitBreakpointIds"], [points[0]["id"]])
+                task, = client.request("dewdrop/tasks")["tasks"]
+                worker = task["threadId"]
+                expect(task["state"], "running")
+                if owner == worker or worker is None:
+                    raise AssertionError(f"worker was not scheduled on a separate native thread: {task}")
+                threads = {owner, worker}
+                check_native_thread_stop(client, process_id, threads)
+                failure(client, "next", "other native threads", threadId=owner, singleThread=True)
+                failure(client, "continue", "all native threads", threadId=owner, singleThread=True)
+                if interrupt_step:
+                    client.request("next", threadId=owner)
+                    resumed = client.event("continued")
+                    expect((resumed["threadId"], resumed["allThreadsContinued"]), (owner, True))
+                    competing = stopped(client, "breakpoint")
+                    expect((competing["threadId"], competing["hitBreakpointIds"]), (worker, [points[1]["id"]]))
+                    check_native_thread_stop(client, process_id, threads)
+                    waiting = frame(client, worker, "debug_worker", 10)
+                    expect(expression(client, "received", waiting["id"]), "41")
+                    expect(breakpoints(client, source), [])
+                else:
+                    request_and_stop(client, "stepIn", "step", threadId=owner)
+                    frame(client, owner, "owner_wait", 15)
+                    request_and_stop(client, "stepOut", "step", threadId=owner)
+                    joined = frame(client, owner, "main", 24)
+                    expect(expression(client, "published", joined["id"]), "42")
+                client.request("continue", threadId=owner)
+                expect(base64.b64decode(client.event("output")["data"]["bytes"]), b"W")
+                request_and_stop(client, "pause", "pause", threadId=owner)
+                check_native_thread_stop(client, process_id, threads)
+                frames = client.request("stackTrace", threadId=owner)["stackFrames"]
+                if "dh_wait_for_host_input" not in [item["name"] for item in frames]:
+                    raise AssertionError(f"the native owner was not in its blocking host call: {frames}")
+                client.request("pause", threadId=owner)
+                check_native_thread_stop(client, process_id, threads)
+                expect(os.write(marker, b"x"), 1)
+                client.request("continue", threadId=owner)
+                finish(client, 42)
+                expect([message for message in client.pending if message.get("event") == "stopped"], [])
+        finally:
+            os.close(marker)
+
+
 def restart_and_disconnect(program):
     with adapter() as (_, client):
         prepare(client, program)
@@ -601,6 +679,8 @@ def main():
             print(f"Dew DAP {name} passed")
         restart_and_disconnect(work / "step")
         print("Dew DAP restart, fresh process and handles, and owned disconnect passed")
+        thread_control(args.compiler.resolve(), work)
+        print("Dew DAP worker progress, cross-thread step interruption, and pause inside a host call passed")
         controller_loss(work / "pause")
         print("Dew DAP editor EOF terminated its target; forced Linux controller loss released the trace")
         for compiler, kind in ((args.bootstrap, "bootstrap"), (args.compiler, "dew")):

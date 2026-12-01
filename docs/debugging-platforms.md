@@ -4,6 +4,7 @@ Linux x86-64 remains the qualified first usable slice. Other platform rows recor
 
 | Output | Compiler | Passing evidence | Undecided |
 | --- | --- | --- | --- |
+| Linux x86-64 thread control | Dew | A native worker breakpoint interrupts an owner step. Step-out lets the worker unblock the owner. Pause stops both OS threads during a blocking foreign read, and a second pause leaves the process stopped. | |
 | Linux AArch64 | Bootstrap and Dew | Linux QEMU user mode, DWARF verification, stock LLDB and lldb-dap source stops, initialized locals, parent frames, stepping, exact integer, floating-point and SIMD values, checked fault code 38 before exit, stale handles and relocated arrays | Real-host thread stops, permissions, failure delivery and installation |
 | Linux AArch64 scoped tasks | Dew | Nested inline parent and child contexts, task entry and bounded history with zero workers. LLDB stops on a real guest worker, selects its Dew frame and reads the worker's checked array. The fixture exits successfully with 0, 1 and 2 workers under QEMU | Native thread stop and task frame inspection on an AArch64 runner |
 | Linux RV64 | Bootstrap | Linux QEMU user mode with LP64D and 128-bit RVV, DWARF verification, stock LLDB and lldb-dap source/value tests, checked fault code 38 before exit and relocated arrays | Real-host process control and installation. Scoped tasks remain unsupported |
