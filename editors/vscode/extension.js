@@ -45,10 +45,14 @@ function buildCommand(extension, folder, configuration, platform, stagedDirector
     (host === 'windows' ? '.exe' : '');
   const compiler = configuration.compiler ? workspacePath(folder, configuration.compiler) : path.join(root, 'build', compilerName);
   const program = workspacePath(folder, configuration.program);
+  const wasm = program.endsWith('.wasm');
+  if (wasm && (host !== 'linux' || arch !== 'x86_64')) {
+    throw new Error('The Wasmtime debugger requires Linux x86-64.');
+  }
   const output = stagedDirectory || (host === 'linux' ? program : `${program}.zip`);
   const args = [path.join(root, 'scripts', 'build_debug.py'), '--compiler', compiler,
-    '--compiler-kind', compilerKind, '--platform', `${host}-${arch}`, '--output', output,
-    '--debug-runtime', configuration.runtimeInspection === false ? 'off' : 'inspect'];
+    '--compiler-kind', compilerKind, '--platform', wasm ? 'wasm32-wasi' : `${host}-${arch}`, '--output', output,
+    '--debug-runtime', wasm || configuration.runtimeInspection === false ? 'off' : 'inspect'];
   if (stagedDirectory) {
     args.push('--directory');
   } else if (host !== 'linux') {
@@ -258,6 +262,9 @@ function activate(extension) {
           throw new Error('Select the path to a linked Dew executable in the program setting.');
         }
         config.program = workspacePath(folder, config.program);
+        if (typeof config.wasmtime === 'string' && /[\\/]/.test(config.wasmtime)) {
+          config.wasmtime = workspacePath(folder, config.wasmtime);
+        }
         if (config.sourceMap !== undefined) {
           if (!Array.isArray(config.sourceMap) || config.sourceMap.some((pair) =>
             !Array.isArray(pair) || pair.length !== 2 || pair.some((part) => typeof part !== 'string' || !part))) {
@@ -266,6 +273,9 @@ function activate(extension) {
           config.sourceMap = config.sourceMap.map(([source, local]) => [source, workspacePath(folder, local)]);
         }
         if (config.request === 'attach') {
+          if (config.program.endsWith('.wasm')) {
+            throw new Error('Use a launch configuration for the Wasmtime debugger.');
+          }
           const input = config.processId ?? await vscode.window.showInputBox({ prompt: 'Native Dew process ID' });
           if (input === undefined) {
             return undefined;

@@ -1,4 +1,4 @@
-"""Dew's native DAP service on the LLDB engine API."""
+"""Dew's DAP service on the LLDB engine API."""
 
 import argparse
 import base64
@@ -152,6 +152,7 @@ class Adapter:
         "variables": "variables", "evaluate": "evaluate_request", "exceptionInfo": "exception_info",
         "loadedSources": "loaded_sources", "source": "source", "modules": "modules", "dewdrop/tasks": "tasks",
         "dewdrop/selectTask": "select_task",
+        "dewdrop/wasmMemories": "wasm_memories", "dewdrop/readWasmMemory": "read_wasm_memory",
     }
 
     def __init__(self, lldb, writer):
@@ -173,6 +174,8 @@ class Adapter:
         self.process = None
         self.macos_resume_identity = None
         self.inspector = None
+        self.wasm = None
+        self.wasm_tasks = None
         self.column_module = None
         self.column_resolver_loaded = False
         self.runtime_ready = False
@@ -248,7 +251,14 @@ class Adapter:
         self.source_map = SourceMap.read(arguments.get("sourceMap", []), base)
         self.include_runtime = bool(arguments.get("debugRuntimeSource", False))
         self.program = program
-        self.target = self.debugger.CreateTarget(str(program))
+        executable = program
+        if program.suffix == ".wasm" or "wasmtime" in arguments:
+            if not self.owns_process:
+                raise RequestError("the Wasmtime debug backend requires launch")
+            from .wasmtime import WasmtimeInspector
+            self.wasm = WasmtimeInspector(self.lldb, program, arguments.get("wasmtime"))
+            executable = self.wasm.executable
+        self.target = self.debugger.CreateTarget(str(executable))
         if not self.target.IsValid():
             raise RequestError("LLDB could not open the linked Dew executable")
         try:
@@ -256,11 +266,15 @@ class Adapter:
                 error = self.debugger.SetInternalVariable("target.source-map", self.source_map.engine_value(),
                                                          self.debugger.GetInstanceName())
                 self.require_status(error, "LLDB could not configure the Dew source map")
-            self.inspector = Inspector(self.lldb, self.target, program)
+            self.inspector = self.wasm or Inspector(self.lldb, self.target, program)
+            if self.wasm:
+                from .wasm_tasks import SerialTasks
+                self.wasm.target = self.target
+                self.wasm_tasks = SerialTasks(self.wasm.model.get("tasks", []))
             if self.inspector.host == "macos":
                 self.load_macos_symbols(program)
             module = self.target.GetModuleAtIndex(0)
-            if module.GetNumCompileUnits() == 0:
+            if not self.wasm and module.GetNumCompileUnits() == 0:
                 raise ValueError("no matching source symbols were loaded for this executable")
             self.column_module = module if self.inspector.columns else None
             if not self.owns_process:
@@ -270,6 +284,8 @@ class Adapter:
         except (ValueError, OSError) as error:
             self.debugger.DeleteTarget(self.target)
             self.target = None
+            self.wasm = None
+            self.wasm_tasks = None
             raise RequestError(f"could not read the linked Dew executable: {error}") from error
         self.listener.StartListeningForEvents(self.target.GetBroadcaster(),
                                                self.lldb.SBTarget.eBroadcastBitBreakpointChanged)
@@ -314,12 +330,16 @@ class Adapter:
         if not result.Succeeded():
             raise ValueError(result.GetError() or "LLDB could not load the dSYM companion")
 
-    def internal_breakpoint(self, role, symbol=None, *, address=None):
+    def internal_breakpoint(self, role, symbol=None, *, address=None, location=None, pending=False):
         if role in self.internal:
             return self.internal[role]
-        breakpoint = (self.target.BreakpointCreateByName(symbol) if address is None
-                      else self.target.BreakpointCreateBySBAddress(address))
-        if not breakpoint.IsValid() or breakpoint.GetNumLocations() == 0:
+        if location is not None:
+            breakpoint = self.target.BreakpointCreateByLocation(*location)
+        elif address is not None:
+            breakpoint = self.target.BreakpointCreateBySBAddress(address)
+        else:
+            breakpoint = self.target.BreakpointCreateByName(symbol)
+        if not breakpoint.IsValid() or not pending and breakpoint.GetNumLocations() == 0:
             if breakpoint.IsValid():
                 self.target.BreakpointDelete(breakpoint.GetID())
             return None
@@ -407,13 +427,18 @@ class Adapter:
             raise RequestError("no Dew debug target is being configured")
         engine = self.lldb
         if self.checked_exceptions:
-            self.internal_breakpoint("fault", "dd_debug_checked_fault")
+            self.fault_breakpoint()
+        if self.wasm_tasks and self.wasm_tasks.events:
+            from wasm_debug import TASK_SOURCE
+            for event in self.wasm_tasks.events:
+                self.internal_breakpoint(f"wasm-task:{event}", location=(TASK_SOURCE, event), pending=True)
         if self.owns_process and self.stop_on_entry and self.user_entry_breakpoint() is None:
             raise RequestError("the Dew user entry could not be resolved")
         error = engine.SBError()
         if self.owns_process:
             self.launch_count += 1
-            launch = engine.SBLaunchInfo(self.launch.args)
+            args = self.wasm.launch_arguments(self.launch.args) if self.wasm else self.launch.args
+            launch = engine.SBLaunchInfo(args)
             launch.SetListener(self.listener)
             launch.SetWorkingDirectory(str(self.launch.cwd))
             environment = dict(os.environ)
@@ -424,6 +449,9 @@ class Adapter:
                     environment.pop(name, None)
                 else:
                     environment[name] = value
+            if self.wasm:
+                from .wasmtime import HOST_ENVIRONMENT
+                environment.update(HOST_ENVIRONMENT)
             launch.SetEnvironmentEntries([f"{name}={value}" for name, value in environment.items()], False)
             launch.SetLaunchFlags(launch.GetLaunchFlags() & ~engine.eLaunchFlagDisableASLR)
             self.redirect_launch_streams(launch)
@@ -439,6 +467,12 @@ class Adapter:
         return {}
 
     def user_entry_breakpoint(self):
+        if self.wasm:
+            entry = self.wasm.model.get("entry")
+            if (not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[0], str) or
+                    type(entry[1]) is not int or not 0 < entry[1] < 1 << 31):
+                return None
+            return self.internal_breakpoint("entry", location=(self.source_map.local(entry[0]), entry[1]), pending=True)
         if self.inspector.host != "windows":
             return self.internal_breakpoint("entry", "dw_run") or self.internal_breakpoint("entry", "dw_main")
         module = self.target.GetModuleAtIndex(0)
@@ -470,6 +504,8 @@ class Adapter:
         launch = Launch.read(options, self.program)
         if SourceMap.read(options.get("sourceMap", []), launch.cwd) != self.source_map:
             raise RequestError("use a new debug session to change sourceMap")
+        if self.wasm and options.get("wasmtime") != self.launch_options.get("wasmtime"):
+            raise RequestError("use a new debug session to change the Wasmtime executable")
         self.require_status(self.process.Kill(), "LLDB could not retire the previous Dew process")
         self.output(final=True)
         self.close_output()
@@ -478,6 +514,8 @@ class Adapter:
         self.handles.clear()
         self.native_threads.clear()
         self.inspector.runtime = None
+        if self.wasm_tasks:
+            self.wasm_tasks.clear()
         self.runtime_ready = False
         self.all_threads_stopped = False
         self.pause_pending = None
@@ -664,10 +702,16 @@ class Adapter:
             raise RequestError("unsupported Dew exception filter")
         self.checked_exceptions = "dewChecked" in filters
         if self.checked_exceptions:
-            self.internal_breakpoint("fault", "dd_debug_checked_fault")
+            self.fault_breakpoint()
         else:
             self.remove_internal("fault")
         return {"breakpoints": [{"verified": "fault" in self.internal}]} if filters else {"breakpoints": []}
+
+    def fault_breakpoint(self):
+        if self.wasm:
+            from wasm_debug import FAULT_SOURCE
+            return self.internal_breakpoint("fault", location=(FAULT_SOURCE, 1), pending=True)
+        return self.internal_breakpoint("fault", "dd_debug_checked_fault")
 
     def in_line(self, arguments, key="line"):
         return integer(arguments, key, low=self.line_base) - self.line_base + 1
@@ -780,6 +824,7 @@ class Adapter:
         for index in range(first, min(total, first + min(count, 256))):
             frame = thread.GetFrameAtIndex(index)
             line = frame.GetLineEntry()
+            task_site = self.wasm_tasks.source_site(frame) if self.wasm_tasks else None
             name = frame.GetFunctionName() or "<native>"
             user_frame = self.user_source(frame)
             if self.inspector.host == "windows" and user_frame and name.startswith("dw_"):
@@ -789,7 +834,10 @@ class Adapter:
             info = {"id": self.handles.put("frame", frame), "name": name,
                     "line": self.out_line(line.GetLine()) if line.IsValid() else 0,
                     "column": self.out_column(self.line_column(line)) if line.IsValid() else 0}
-            if line.IsValid():
+            if task_site:
+                info.update(source=self.make_source(self.lldb.SBFileSpec(task_site.source)),
+                            line=self.out_line(task_site.line), column=self.out_column(task_site.column))
+            elif line.IsValid():
                 info["source"] = self.make_source(line.GetFileSpec())
             if not user_frame:
                 info["presentationHint"] = "subtle"
@@ -803,6 +851,12 @@ class Adapter:
         scopes = []
         for label, hint, arguments, locals_ in groups:
             values = frame.GetVariables(arguments, locals_, False, True)
+            if self.wasm:
+                guest = self.lldb.SBValueList()
+                for item in values:
+                    if item.GetName() != "__vmctx":
+                        guest.Append(item)
+                values = guest
             scopes.append({"name": label, "presentationHint": hint, "expensive": False,
                            "namedVariables": values.GetSize(),
                            "variablesReference": self.handles.put("variables", (frame, values))})
@@ -860,6 +914,28 @@ class Adapter:
         self.inspector.reset(evaluation=True)
         return evaluate(expression, lambda name: self.inspector.resolve(frame, name))
 
+    def wasm_memories(self, arguments, _):
+        self.require_stopped(inspect=True)
+        if self.wasm is None:
+            raise RequestError("this is a native Dew debug session")
+        frame = self.handles.get(arguments["frameId"], "frame")
+        self.wasm.reset()
+        memories = []
+        for identity, namespace, name in self.wasm.memories(frame):
+            _, length = self.wasm.memory_bounds(identity)
+            memories.append({"id": self.handles.put("wasm-memory", identity), "index": identity.index,
+                             "module": namespace, "name": name, "byteLength": length})
+        return {"memories": memories}
+
+    def read_wasm_memory(self, arguments, _):
+        self.require_stopped(inspect=True)
+        memory = self.handles.get(arguments["id"], "wasm-memory")
+        offset = integer(arguments, "offset", low=0, high=(1 << 32) + 1)
+        count = integer(arguments, "count", low=0, high=4097)
+        self.wasm.reset()
+        data = self.wasm.read_guest_memory(memory, offset, count)
+        return {"data": base64.b64encode(data).decode("ascii")}
+
     def evaluate_request(self, arguments, _):
         context = arguments.get("context", "watch")
         if context == "repl" and arguments["expression"].strip() == ":breakpoints":
@@ -910,6 +986,8 @@ class Adapter:
 
     def tasks(self, arguments, _):
         self.require_stopped(inspect=True)
+        if self.wasm_tasks:
+            return self.wasm_tasks.snapshot(self)
         self.inspector.reset()
         runtime = self.inspector.runtime
         if runtime is None:
@@ -933,6 +1011,21 @@ class Adapter:
         task_id = arguments.get("taskId", "")
         if not isinstance(task_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", task_id):
             raise RequestError("invalid Dew task identity")
+        if self.wasm_tasks:
+            for task in self.wasm_tasks.running:
+                if task.id == task_id:
+                    thread = self.process.GetThreadByID(task.thread)
+                    child = self.wasm_tasks.frame(task, thread)
+                    if child:
+                        frame = child.GetFrameID()
+                        thread.SetSelectedFrame(frame)
+                        self.process.SetSelectedThread(thread)
+                        site = self.wasm_tasks.source_site(child)
+                        location = child.GetLineEntry()
+                        source = self.lldb.SBFileSpec(site.source) if site else location.GetFileSpec()
+                        return {"threadId": task.thread, "frameId": self.handles.put("frame", child),
+                                "source": self.make_source(source), "line": self.out_line(site.line if site else location.GetLine())}
+            raise RequestError("the Dew task has no live frame")
         self.inspector.reset()
         runtime = self.inspector.runtime
         if runtime is None:
@@ -981,6 +1074,8 @@ class Adapter:
         return {"allThreadsContinued": True}
 
     def user_source(self, frame):
+        if self.wasm_tasks and self.wasm_tasks.source_site(frame):
+            return True
         line = frame.GetLineEntry()
         if not line.IsValid() or line.GetLine() == 0:
             return False
@@ -1052,6 +1147,12 @@ class Adapter:
     def step_targets(self, arguments, _):
         self.require_stopped()
         frame = self.handles.get(arguments["frameId"], "frame")
+        if self.wasm_tasks:
+            site = self.wasm_tasks.spawn_site(frame, self.source_map) if frame.GetFrameID() == 0 else None
+            if site is None:
+                return {"targets": []}
+            target = self.handles.put("wasm-step-target", (frame.GetThread().GetThreadID(), frame.GetCFA(), site.number))
+            return {"targets": [{"id": target, "label": f"Enter spawned task {site.callee}"}]}
         runtime = self.inspector.runtime
         if runtime is None or frame.GetFrameID() != 0 or not self.user_source(frame):
             return {"targets": []}
@@ -1091,7 +1192,14 @@ class Adapter:
         thread = self.engine_thread(arguments)
         thread_id = thread.GetThreadID()
         self.cancel_plan()
-        if command == "stepIn" and "targetId" in arguments:
+        if command == "stepIn" and "targetId" in arguments and self.wasm_tasks:
+            wanted_thread, cfa, event = self.handles.get(arguments["targetId"], "wasm-step-target")
+            if wanted_thread != thread_id:
+                raise RequestError("task step target belongs to a different thread")
+            self.plan = ("wasm-task-spawn", thread_id, (cfa, event))
+            self.begin_resume()
+            self.resume_status(self.process.Continue(), "LLDB could not follow the serial Dew task")
+        elif command == "stepIn" and "targetId" in arguments:
             wanted_thread, cfa = self.handles.get(arguments["targetId"], "step-target")
             if wanted_thread != thread_id:
                 raise RequestError("task step target belongs to a different thread")
@@ -1100,7 +1208,7 @@ class Adapter:
             self.plan = ("task-spawn", thread_id, cfa)
             self.begin_resume()
             self.resume_status(self.process.Continue(), "LLDB could not follow the task spawn")
-        elif command == "stepOut" and self.task_root(thread):
+        elif command == "stepOut" and (self.wasm_task_root(thread) or self.task_root(thread)):
             self.begin_resume()
             self.resume_status(self.process.Continue(), "LLDB could not follow Dew task completion")
         else:
@@ -1144,7 +1252,7 @@ class Adapter:
         for key in self.statement_breakpoints:
             self.target.BreakpointDelete(key)
         self.statement_breakpoints.clear()
-        for role in ("task-spawn", "task-entry", "task-body", "task-complete"):
+        for role in ("task-spawn", "task-entry", "task-body", "task-complete", "wasm-task-entry"):
             self.remove_internal(role)
         if plan is not None and len(plan) == 4 and self.process.GetState() == self.lldb.eStateStopped:
             thread = self.process.GetThreadByID(plan[1])
@@ -1300,8 +1408,22 @@ class Adapter:
     def inspect_breakpoints(self, thread, ids, all_stopped):
         frame = thread.GetFrameAtIndex(0)
         roles = {role for role, entry in self.internal.items() if entry in ids}
+        if self.wasm_tasks:
+            try:
+                task_stop = self.wasm_task_breakpoint(thread, frame, roles)
+            except (ValueError, OSError) as error:
+                return "step", str(error), []
+        else:
+            task_stop = None
         if "fault" in roles:
-            code = self.inspector.argument(frame, 0) & 0xffffffff
+            try:
+                code = self.inspector.argument(frame, 0) & 0xffffffff
+            except (ValueError, OSError) as error:
+                message = f"Dew checked failure code unavailable: {error}"
+                self.exceptions[thread.GetThreadID()] = {
+                    "exceptionId": "dew.checked.unavailable", "description": message, "breakMode": "always",
+                }
+                return "exception", message, []
             messages = (ROOT / "runtime/checked/messages.txt").read_text(encoding="utf-8").splitlines()
             description = messages[code] if code < len(messages) else f"checked runtime error {code}"
             self.exceptions[thread.GetThreadID()] = {
@@ -1340,6 +1462,8 @@ class Adapter:
         if "entry" in roles:
             self.remove_internal("entry")
             return "entry", "", []
+        if task_stop is not None:
+            return "step", task_stop, []
         for role in ("task-spawn", "task-entry", "task-body", "task-complete"):
             if role in roles:
                 try:
@@ -1354,6 +1478,36 @@ class Adapter:
                 return "step", None, []
         return None
 
+    def wasm_task_breakpoint(self, thread, frame, roles):
+        for number in sorted(int(role.partition(":")[2]) for role in roles if role.startswith("wasm-task:")):
+            task = self.wasm_tasks.event(number, frame, self.wasm)
+            if task and self.plan == ("wasm-task-spawn", thread.GetThreadID(), (frame.GetCFA(), number)):
+                path, line = task.site.entry
+                point = self.internal_breakpoint("wasm-task-entry", location=(self.source_map.local(path), line))
+                if point is None:
+                    raise RequestError("the serial Dew task entry location is unavailable")
+                self.target.FindBreakpointByID(point).SetThreadID(thread.GetThreadID())
+                self.plan = ("wasm-task-entry", task.id)
+            if task and self.plan == ("wasm-task-complete", task.id) and task.state == "completed":
+                return "Dew task completed"
+        if "wasm-task-entry" in roles and self.wasm_tasks.running:
+            task = self.wasm_tasks.running[-1]
+            if self.plan == ("wasm-task-entry", task.id) and self.wasm_tasks.frame(task, thread):
+                return "spawned Dew task"
+        return None
+
+    def wasm_task_root(self, thread):
+        if not self.wasm_tasks or not self.wasm_tasks.running:
+            return False
+        task = self.wasm_tasks.running[-1]
+        if task.thread != thread.GetThreadID():
+            return False
+        child = self.wasm_tasks.frame(task, thread)
+        if child is None or child.GetFrameID() != 0:
+            return False
+        self.plan = ("wasm-task-complete", task.id)
+        return True
+
     def complete_source_step(self, thread):
         if self.plan is None or len(self.plan) != 4:
             return False
@@ -1366,6 +1520,8 @@ class Adapter:
             thread.StepOut(error)
         elif command == "stepOut" and self.position(frame) == previous:
             thread.StepOver(self.lldb.eAllThreads, error)
+        elif self.wasm and command == "stepIn" and self.position(frame) == previous:
+            thread.StepInto(self.lldb.eAllThreads)
         else:
             return False
         if error.Fail():

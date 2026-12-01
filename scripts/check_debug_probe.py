@@ -118,11 +118,11 @@ class DapClient:
         except Exception as error:
             self.messages.put(error)
 
-    def receive(self, matches):
+    def receive(self, matches, *, timeout=TIMEOUT):
         for index, message in enumerate(self.pending):
             if matches(message):
                 return self.pending.pop(index)
-        deadline = time.monotonic() + TIMEOUT
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 message = self.messages.get(timeout=max(0, deadline - time.monotonic()))

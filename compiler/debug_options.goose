@@ -96,7 +96,7 @@ fn require_debug_output_available() {
     let native_desktop = native_target && !native_fp16 && native_arch != NativeRV64 &&
                          (os_name == "macos" || os_name == "windows");
     if (debug_inspection() && !(native_linux || native_desktop)) ||
-       ((debug_profile & 3) != 0 && (!debug_optimization() || !(native_linux || native_desktop))) {
+       ((debug_profile & 3) != 0 && !(wasm_source_debug() || (debug_optimization() && (native_linux || native_desktop)))) {
         debug_option_error("requested debug profile is unavailable", "");
     }
     debug_windows_output = native_desktop && os_name == "windows" && (debug_profile & 3) != 0;
@@ -105,3 +105,10 @@ fn require_debug_output_available() {
 fn debug_optimization() -> bool { return (debug_profile & DebugOpt) != 0; }
 
 fn debug_inspection() -> bool { return (debug_profile & DebugRuntimeInspect) != 0; }
+
+fn wasm_source_debug() -> bool {
+    return !native_target && !wasm_fp16 && default_output_os == "wasi" &&
+           (debug_profile & 3) != 0 && debug_optimization();
+}
+
+fn wasm_value_debug() -> bool { return wasm_source_debug() && (debug_profile & 3) == DebugInfoFull; }

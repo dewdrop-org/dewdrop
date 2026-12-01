@@ -1,4 +1,4 @@
-"""Build a native Dew debug executable or a package with matching symbols."""
+"""Build a Dew debug executable, matching native symbols or a core WASI command."""
 
 import argparse
 import os
@@ -92,7 +92,55 @@ def package(output, program, symbols):
                 shutil.copyfileobj(src, dest)
 
 
+def compile_object(args, compiler, sources, artifact, flags):
+    if args.compiler_kind == "bootstrap":
+        source = artifact.with_suffix(".dew")
+        mapping = artifact.with_suffix(".sources")
+        write_debug_source_package(sources, source, mapping)
+        subprocess.run((compiler, *flags, "--debug-source-map", mapping, source, artifact), check=True)
+    else:
+        with artifact.open("wb") as stream:
+            subprocess.run((compiler, *flags, *sources), stdout=stream, check=True)
+
+
+def build_wasm(args):
+    from link_wasm import resolve_providers, protect_output as protect_wasm_output
+    from wasm_debug import image_model
+
+    if args.bundle or args.directory or args.link_object or args.macos_sdk or args.debug_runtime == "inspect":
+        raise ValueError("build a single core WASI command with --link-module for Wasm dependencies")
+    compiler = args.compiler.resolve(strict=True)
+    sources = [source.resolve(strict=True) for source in args.source]
+    output = args.output.resolve()
+    protect_wasm_output(output, (compiler, *sources, args.lockfile,
+                                 *(module for _, module in args.link_module)))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    flags = ["-Dtarget=wasm32-wasi", "--opt=debug", f"--debug-info={args.debug_info}",
+             *(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)]
+    with tempfile.TemporaryDirectory(prefix=".dewdrop-debug-", dir=output.parent) as directory:
+        work = Path(directory)
+        artifact = work / "program.object.wasm"
+        compile_object(args, compiler, sources, artifact, flags)
+        providers, _ = resolve_providers(artifact.read_bytes(), args)
+        protect_wasm_output(output, providers.values())
+        program = work / "command.wasm"
+        runtime = "--runtime-bootstrap" if args.compiler_kind == "bootstrap" else "--runtime-dew"
+        command = [sys.executable, ROOT / "scripts" / "link_wasm.py", artifact, program, "--debug-dwarf", runtime, compiler]
+        for namespace, module in args.link_module:
+            command.extend(("--link-module", namespace, module))
+        if args.lockfile:
+            command.extend(("--lockfile", args.lockfile))
+        subprocess.run(command, check=True)
+        image_model(program.read_bytes())
+        os.replace(program, output)
+
+
 def build(args):
+    if args.platform == "wasm32-wasi":
+        build_wasm(args)
+        return
+    if args.link_module:
+        raise ValueError("--link-module requires --platform wasm32-wasi")
     host, arch = args.platform.split("-", 1)
     if arch == "riscv64" and args.compiler_kind != "bootstrap":
         raise ValueError("RV64 source debugging requires the Goose bootstrap compiler")
@@ -118,13 +166,7 @@ def build(args):
     with tempfile.TemporaryDirectory(prefix=".dewdrop-debug-", dir=output.parent) as directory:
         work = Path(directory)
         artifact = work / "program.o"
-        if args.compiler_kind == "bootstrap":
-            source, mapping = work / "package.dew", work / "package.sources"
-            write_debug_source_package(sources, source, mapping)
-            subprocess.run((compiler, *flags, "--debug-source-map", mapping, source, artifact), check=True)
-        else:
-            with artifact.open("wb") as stream:
-                subprocess.run((compiler, *flags, *sources), stdout=stream, check=True)
+        compile_object(args, compiler, sources, artifact, flags)
 
         parts = object_sections(artifact.read_bytes(), machine)
         if ".dew.debug" not in parts:
@@ -172,13 +214,14 @@ def main():
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--compiler-kind", choices=("dew", "bootstrap"), default="dew",
                         help="compiler driver to invoke (default: dew)")
-    parser.add_argument("--platform", choices=FORMATS, required=True)
+    parser.add_argument("--platform", choices=(*FORMATS, "wasm32-wasi"), required=True)
     parser.add_argument("--source", action="append", required=True, type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--debug-info", choices=("line", "full"), default="full")
     parser.add_argument("--debug-runtime", choices=("off", "inspect"), default="off")
     parser.add_argument("--debug-prefix-map", action="append", default=[], metavar="OLD=NEW")
     parser.add_argument("--link-object", action="append", type=Path, default=[])
+    parser.add_argument("--link-module", action="append", nargs=2, metavar=("NAMESPACE", "WASM"), default=[])
     parser.add_argument("--lockfile", type=Path)
     delivery = parser.add_mutually_exclusive_group()
     delivery.add_argument("--bundle", action="store_true", help="publish an executable and its matching symbols in one ZIP")

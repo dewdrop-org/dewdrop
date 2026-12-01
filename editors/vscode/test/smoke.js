@@ -64,6 +64,48 @@ async function checkBuildCancellation(folder, config) {
   }
 }
 
+async function checkWasmLaunch(folder, received, root, compiler, python, record) {
+  const wasmtime = process.env.DEW_VSCODE_WASMTIME;
+  if (!wasmtime) {
+    return;
+  }
+  const source = vscode.Uri.file(path.join(root, 'fixtures/debug/p0/scalar.dew'));
+  const breakpoint = new vscode.SourceBreakpoint(new vscode.Location(source, new vscode.Position(6, 0)));
+  vscode.debug.addBreakpoints([breakpoint]);
+  try {
+    const arrival = waitFor('the Wasmtime source breakpoint', received.event, ({ message }) => message.event === 'stopped');
+    assert.equal(await vscode.debug.startDebugging(folder, {
+      name: 'Dew Wasmtime smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
+      build: true, compiler, python, wasmtime, sources: [source.fsPath],
+      program: path.join(folder.uri.fsPath, 'launch.wasm'),
+    }), true);
+    const { session, message } = await arrival;
+    assert.equal(message.body.reason, 'breakpoint');
+    const threadId = message.body.threadId;
+    const getFrame = async () => (await session.customRequest('stackTrace', { threadId, levels: 1 })).stackFrames[0];
+    const frame = await getFrame();
+    assert.equal(vscode.Uri.file(frame.source.path).fsPath, source.fsPath);
+    assert.equal(frame.line, 7);
+    const stepping = waitFor('the Wasmtime next statement', received.event, ({ message }) => message.event === 'stopped');
+    await session.customRequest('next', { threadId });
+    assert.equal((await stepping).message.body.reason, 'step');
+    const updated = await getFrame();
+    assert.equal(updated.line, 8);
+    const watch = await session.customRequest('evaluate', { frameId: updated.id, expression: 'original', context: 'watch' });
+    assert.equal(watch.result, '7');
+    const exited = waitFor('the Wasmtime exit code', received.event,
+      ({ session: owner, message }) => owner.id === session.id && message.event === 'exited');
+    const ended = waitFor('Wasmtime session termination', vscode.debug.onDidTerminateDebugSession,
+      (value) => value.id === session.id);
+    await session.customRequest('continue', { threadId });
+    assert.equal((await exited).message.body.exitCode, 22);
+    await ended;
+    await record('Dew Wasmtime build, source breakpoint, step, watch, and exit passed');
+  } finally {
+    vscode.debug.removeBreakpoints([breakpoint]);
+  }
+}
+
 async function smoke(record) {
   const root = process.env.DEW_VSCODE_REPO;
   const compiler = process.env.DEW_VSCODE_COMPILER;
@@ -119,6 +161,7 @@ async function smoke(record) {
     await session.customRequest('continue', { threadId: message.body.threadId });
     await ended;
     await record('Dew build, source breakpoint, exact watch, and launch exit passed');
+    await checkWasmLaunch(folder, received, root, compiler, python, record);
 
     const tasks = vscode.Uri.file(path.join(root, 'fixtures/debug/native/tasks.dew'));
     const taskBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(tasks, new vscode.Position(16, 0)));

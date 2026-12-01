@@ -181,6 +181,47 @@ base64. Frame and value handles expire before execution resumes. Optional
 native instruction controls, memory editing, and reverse execution stay
 disabled.
 
+## Core WASI on Linux x86-64
+
+Use Wasmtime 39.0.0 (`56b81c98a`), LLVM 23.1.3 with its LLDB Python bindings,
+WABT 1.0.42, and Binaryen 133. Build a linked command with `build_debug.py`.
+Separate providers can use `--link-module NAMESPACE OBJECT.wasm` or a
+`dew.lock` file. Compile a Dew provider with `--opt=debug -g` to keep its
+original source locations through the merge.
+
+```sh
+python3 scripts/build_debug.py --compiler build/dewdrop-dew --platform wasm32-wasi \
+  --source fixtures/debug/p0/scalar.dew --output build/debug/scalar.wasm
+```
+
+Choose **Dewdrop: Launch Wasmtime** in VS Code. Set `program` to the linked
+`.wasm`, and set `wasmtime` if the pinned engine is outside `PATH`. A launch
+with `build: true` builds the listed Dew files first. The adapter steps by
+Dew source statements and displays serial tasks in **Dew Tasks**. The named
+host uses the native guest-plus-host transport and supports owned launches.
+
+Stock LLDB can set Dew source breakpoints and step through the command.
+The `dew` commands read checked values and memory identities from a stopped
+instance. For a checked failure, set a breakpoint on `dd_debug_checked_fault`
+before launch, then use `dew failure` at the stop.
+
+```text
+$ TOKIO_WORKER_THREADS=1 lldb "$(mise which wasmtime)"
+(lldb) settings set target.disable-aslr false
+(lldb) command script import debugger/lldb_commands.py
+(lldb) dew wasm build/debug/scalar.wasm
+(lldb) breakpoint set --file scalar.dew --line 8
+(lldb) run run -C cache=n -C parallel-compilation=n -W multi-memory=y -D debug-info=y -O opt-level=0 build/debug/scalar.wasm
+(lldb) dew eval original
+(lldb) dew memories
+```
+
+`thread step-inst` steps native JIT instructions in this transport.
+The `dew` evaluator and memory reader use stopped-process reads. The build
+maps runtime, root, and provider memories by final module index, and the
+reader reacquires the extent at each stop. Browser and component debugging
+require a separately qualified host.
+
 ## Checks
 
 - `python3 scripts/check_dew_debugger.py` runs the headless DAP sessions and
@@ -188,3 +229,7 @@ disabled.
 - `python3 scripts/check_vscode_debugger.py` opens an isolated VS Code
   instance and exercises the build task, source stop, exact watch, task
   selection, and attach. The smoke test uses the available desktop session.
+- `python3 scripts/check_wasm_debug.py --wasmtime "$(mise which wasmtime)"`
+  checks the final Wasmtime command through LLDB and Dew DAP. Pass the same
+  `--wasmtime` option to the editor smoke test to replay the Wasmtime build
+  and launch workflow.

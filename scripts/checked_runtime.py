@@ -39,7 +39,7 @@ def runtime_compiler(args):
     return (args.runtime_dew or args.runtime_bootstrap or ROOT / "build" / "dewdrop").resolve()
 
 
-def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
+def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_debug=False):
     cache = ROOT / "build" / "cache" / "dew-runtime"
     cache.mkdir(parents=True, exist_ok=True)
     files = [FOUNDATION / "unit.dew"]
@@ -69,13 +69,15 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
         files.append(CHECKED / "debug_inspect.dew")
         if tasks:
             files.extend((CHECKED / "debug_tasks.dew", CHECKED / "tasks_inspect.dew", dew_layout(cache)))
+    if wasm_debug:
+        files.append(CHECKED / "debug_wasm.dew")
     suffix = ".wasm" if host == "wasm" else ".o"
     options = [f"-Dtarget={target}", f"-Dvectors_enabled={args.vectors_enabled}"]
     if host != "wasm":
         options.append(f"-Dos={host}")
     if tasks:
         options.append("-Dtasks_enabled=true")
-    if inspect:
+    if inspect or wasm_debug:
         options.append("-Ddebug_inspection=true")
     debug_info = getattr(args, "native_debug_info", "none")
     if debug_info != "none":
@@ -180,7 +182,7 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
     return source
 
 
-def wasm_storage(work, compiler_host=False):
+def wasm_storage(work, compiler_host=False, debug_fault=None):
     source = work / "checked-host.wat"
     entries = (
         ("root_commit", 2, True), ("root_clear", 3, False), ("root_copy", 4, False),
@@ -207,5 +209,12 @@ def wasm_storage(work, compiler_host=False):
         if len(records) > 8192:
             raise ValueError("compiler diagnostics do not fit in the runtime static page")
         data.append(init(16384, records))
+    if debug_fault:
+        data.extend(('  (memory $debug_state (export "debug-state") 1 1)',
+                     '  (global $fault_marker (mut i32) (i32.const 0))',
+                     '  (func $debug_checked_fault (export "debug_checked_fault") '
+                     f'(export "{debug_fault}") (param i32) '
+                     'i32.const 0 local.get 0 i32.store $debug_state '
+                     'i32.const 1 global.set $fault_marker)'))
     source.write_text("\n".join(["(module", *imports, *exports, *data, ")"]), encoding="ascii")
     return source

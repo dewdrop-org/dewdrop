@@ -83,11 +83,14 @@ def main():
                         default=ROOT / ("build/dewdrop-dew.exe" if windows else "build/dewdrop-dew"))
     parser.add_argument("--timeout", type=int, default=90, help="editor timeout in seconds (default: 90)")
     parser.add_argument("--event-timeout", type=int, default=20, help="debug event timeout in seconds (default: 20)")
+    parser.add_argument("--wasmtime", type=Path, help="also replay the Wasmtime launch and build workflow on Linux x86-64")
     args = parser.parse_args()
     if min(args.timeout, args.event_timeout) < 1:
         parser.error("--timeout and --event-timeout must be positive")
     if (host, arch) != ("windows", "x86_64") and (host not in ("linux", "macos") or arch not in ("x86_64", "aarch64")):
         parser.error("the VS Code smoke test requires Linux or macOS x86-64 or AArch64, or Windows x86-64")
+    if args.wasmtime and (host, arch) != ("linux", "x86_64"):
+        parser.error("the Wasmtime editor replay requires Linux x86-64")
     compiler = args.compiler.resolve()
     extension = ROOT / "editors/vscode"
     with tempfile.TemporaryDirectory(prefix="dewdrop-vscode-", ignore_cleanup_errors=windows) as directory:
@@ -124,6 +127,8 @@ def main():
             "DEW_VSCODE_EVENT_TIMEOUT": str(args.event_timeout), "DEW_VSCODE_PYTHON": sys.executable,
             "DEW_VSCODE_ATTACH_PROGRAM": str(attach_program),
         }
+        if args.wasmtime:
+            env["DEW_VSCODE_WASMTIME"] = str(args.wasmtime.resolve(strict=True))
         debugserver_log = scratch / "debugserver.log"
         if host == "macos":
             # Compare the exact editor binary in a headless session first.

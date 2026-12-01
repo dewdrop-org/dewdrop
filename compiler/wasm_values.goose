@@ -118,6 +118,8 @@ fn plan_wasm_locals(params: i64) -> i64 {
     wasm_stackified.resize(values.len, false);
     wasm_teed.resize(0);
     wasm_teed.resize(values.len, false);
+    let debug_homes = wasm_value_debug();
+    if debug_homes { wasm_source_note_uses(); }
     for block_id in lowered_blocks {
         let item = blocks[block_id];
         for index in item.first..item.end {
@@ -164,7 +166,7 @@ fn plan_wasm_locals(params: i64) -> i64 {
             if value < 0 || !live_values[value] || wasm_direct(value) || wasm_uses[value].cross_block { continue; }
             if wasm_stackified[value] { continue; }
             let use = wasm_uses[value];
-            if pending < 0 && use.count == 1 && use.last > index && can_discard(node) && !immutable_byte_read(node) {
+            if !debug_homes && pending < 0 && use.count == 1 && use.last > index && can_discard(node) && !immutable_byte_read(node) {
                 let consumer = emitted_node(use.last);
                 if stack_first_operand(consumer) && canonical_value(operand(consumer, 0)) == value {
                     wasm_stackified[value] = true;
@@ -183,7 +185,7 @@ fn plan_wasm_locals(params: i64) -> i64 {
                     continue;
                 }
             }
-            if pending < 0 && use.count == 2 && use.first < use.last && direct_stack_gap(index, use.first) &&
+            if !debug_homes && pending < 0 && use.count == 2 && use.first < use.last && direct_stack_gap(index, use.first) &&
                stackable_integer_binary(node) {
                 let consumer = emitted_node(use.first);
                 if stackable_integer_binary(consumer) && canonical_value(operand(consumer, 0)) == value {

@@ -44,6 +44,7 @@ import risc_vectors;
 import aarch64_encoder;
 import riscv_encoder;
 import wasm;
+import wasm_debug;
 import wasm_simd;
 import wasm_values;
 import wasm_cfg;

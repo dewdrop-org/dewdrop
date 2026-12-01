@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 
@@ -17,7 +18,7 @@ COMPILER_HOST = {
     "source_length": (), "compiler_target": (), "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
     "compiler_debug_profile": (), "compiler_debug_unavailable": (),
     "debug_prepare_sources": (), "debug_valid_span": ("i32", "i32"),
-    "debug_source_coordinate": ("i32", "i32"), "debug_native_header": (),
+    "debug_source_coordinate": ("i32", "i32"), "debug_native_header": (), "debug_wasm_header": (),
     "debug_native_allowed": (), "debug_native_begin": ("i32", "i32", "i32"),
     "debug_native_word": ("i32", "i32"), "debug_native_source": ("i32", "i32"),
     "debug_native_pc": ("i32",), "debug_native_end": ("i32",),
@@ -305,6 +306,11 @@ def wat_name(text):
     return '"' + "".join(f"\\{byte:02x}" for byte in text.encode()) + '"'
 
 
+def root_exports(entries):
+    return [name for name, kind, _ in sorted(entries, key=lambda entry: entry[2])
+            if kind == 2 and not name.startswith("$")]
+
+
 def dispatch(roots, body, fallback):
     for index in range(len(roots)):
         yield f'    (if (i32.eq (local.get $root) (i32.const {index})) (then {body(index)}))'
@@ -315,8 +321,7 @@ def host_module(app, fixture, compiler_host=False):
     entries = next((list(exports(payload)) for section, payload in sections(app) if section == 7), [])
     if any(name == "_start" for name, _, _ in entries):
         raise ValueError("application export name '_start' is reserved by the command adapter")
-    roots = [name for name, kind, _ in sorted(entries, key=lambda entry: entry[2])
-             if kind == 2 and not name.startswith("$")]
+    roots = root_exports(entries)
     functions = {name for name, kind, _ in entries if kind == 0}
     signatures = function_signatures(app)
     i32 = b"\x7f"
@@ -380,31 +385,49 @@ def link(args):
     protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter,
                                  runtime_compiler(args),
                                  *(module for _, module in args.link_module), *providers.values()))
-    args.output.unlink(missing_ok=True)
+    if not args.debug_dwarf:
+        args.output.unlink(missing_ok=True)
     wasi_command = args.compiler_host or args.wasi_sockets_adapter
     facet_imports = "facet" in namespaces and "wasi_snapshot_preview1" not in namespaces
     binding = "facet" if args.facet or (facet_imports and not wasi_command) else "wasi"
+    debug = None
+    if args.debug_dwarf:
+        if binding != "wasi" or args.wasi_sockets_adapter or args.compiler_host:
+            raise ValueError("Wasm debugging requires a core WASI application command")
+        from wasm_debug import DebugLink, FAULT_EXPORT, LINK_EXPORT_PREFIX
+        debug = DebugLink(app, args.module, args.wasm_objdump)
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
-        runtime = compile_checked(args, work, "wasm32-wasi", "wasm", wasi=binding == "wasi")
+        runtime = compile_checked(args, work, "wasm32-wasi", "wasm", wasi=binding == "wasi", wasm_debug=debug is not None)
         raw_runtime = work / "rt.wasm"
-        raw_runtime.write_bytes(replace_exports(runtime.read_bytes(), runtime_names))
+        runtime_data = replace_exports(runtime.read_bytes(), runtime_names)
+        raw_runtime.write_bytes(debug.track_memories(runtime_data, "rt") if debug else runtime_data)
         host = work / "host.wat"
         host.write_text("\n".join(host_module(app, args.fixture_host, args.compiler_host)))
         sources = ((host, "host"), (BINDINGS / f"{binding}.wat", "os"), (BINDINGS / "command.wat", "command"))
         foundation = ROOT / "runtime" / "foundation"
-        sources += ((wasm_storage(work, args.compiler_host), "checked.host"),
+        sources += ((wasm_storage(work, args.compiler_host, FAULT_EXPORT if debug else None), "checked.host"),
                     (foundation / "socket_abi.wat", "socket_abi"))
         if binding == "wasi":
             sources += ((ROOT / "runtime" / "checked" / "stdlib_io_wasi.wat", "stdlib.io"),)
         if args.compiler_host:
             sources += ((foundation / "wasi_input.wat", "driver.io"),)
-        command = [args.wasm_merge, raw_runtime, "rt", args.module, "app"]
+        app_module = args.module
+        if debug:
+            app_module = work / "debug-app.wasm"
+            app_module.write_bytes(debug.instrumented)
+        command = [args.wasm_merge, raw_runtime, "rt", app_module, "app"]
         for source, label in sources:
             binary = work / f"{label}.wasm"
             subprocess.run((args.wat2wasm, source, "-o", binary), check=True)
+            if debug:
+                binary.write_bytes(debug.track_memories(binary.read_bytes(), label, instrumented=label == "checked.host"))
             command.extend((binary, label))
         for namespace, module in providers.items():
+            if debug:
+                provider = work / f"debug-provider-{len(command)}.wasm"
+                provider.write_bytes(debug.add_sources(module.read_bytes(), module, namespace))
+                module = provider
             command.extend((module, namespace))
         combined = work / "combined.wasm"
         subprocess.run((*command, *FEATURES, "--rename-export-conflicts", "-o", combined), check=True)
@@ -413,11 +436,16 @@ def link(args):
             selected.add("$call")
         if args.wasi_sockets_adapter:
             selected.add("cabi_realloc")
-        combined.write_bytes(replace_exports(combined.read_bytes(), lambda name, _: name if name in selected else None))
+        def keep_export(name, _):
+            if name in selected or (debug and name.startswith(LINK_EXPORT_PREFIX)):
+                return name
+            return None
+
+        combined.write_bytes(replace_exports(combined.read_bytes(), keep_export))
         final = work / "linked.wasm"
         subprocess.run((args.wasm_opt, *FEATURES, "--remove-unused-module-elements",
                         combined, "-o", final), check=True)
-        command_bytes = final.read_bytes()
+        command_bytes = debug.finalize(final) if debug else final.read_bytes()
         check_command(command_bytes, providers, args.allow_import)
         if args.wasi_sockets_adapter:
             embedded = work / "embedded.wasm"
@@ -426,6 +454,15 @@ def link(args):
             subprocess.run((args.wasm_tools, "component", "new", embedded, "--adapt",
                             f"wasi_snapshot_preview1={args.wasi_sockets_adapter}", "--realloc-via-memory-grow",
                             "-o", args.output), check=True)
+        elif debug:
+            with tempfile.NamedTemporaryFile(prefix=".dewdrop-wasm-", dir=args.output.parent, delete=False) as stream:
+                pending = Path(stream.name)
+                try:
+                    stream.write(command_bytes)
+                    stream.close()
+                    os.replace(pending, args.output)
+                finally:
+                    pending.unlink(missing_ok=True)
         else:
             args.output.write_bytes(command_bytes)
 
@@ -446,6 +483,8 @@ def main():
     parser.add_argument("--wat2wasm", default="wat2wasm")
     parser.add_argument("--wasm-merge", default="wasm-merge")
     parser.add_argument("--wasm-opt", default="wasm-opt")
+    parser.add_argument("--wasm-objdump", default="wasm-objdump")
+    parser.add_argument("--debug-dwarf", action="store_true", help="rebuild source DWARF for the linked WASI command")
     parser.add_argument("--wasm-tools", default="wasm-tools")
     parser.add_argument("--wasi-sockets-adapter", type=Path, metavar="PREVIEW1_COMMAND_ADAPTER",
                         help="link as a WASI 0.2 command component with sockets")

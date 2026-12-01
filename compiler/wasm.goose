@@ -353,13 +353,20 @@ fn wasm_locals() {
 }
 
 fn emit_wasm_block(ordinal: i64, branch_depth: i64, pc: i64) {
-    let item = blocks[wasm_blocks[ordinal]];
+    let block_id = wasm_blocks[ordinal];
+    let item = blocks[block_id];
     let next_block = if ordinal + 1 < wasm_blocks.len { wasm_blocks[ordinal + 1] } else { -1 };
-    for index in item.first..item.end { wasm_instruction(index, branch_depth, pc, next_block); }
+    let debugging = wasm_source_debug();
+    for index in item.first..item.end {
+        if debugging { wasm_source_at(index, block_id); }
+        wasm_instruction(index, branch_depth, pc, next_block);
+    }
     invariant(wasm_pending_values.len == 0 && wasm_pending_tee < 0);
 }
 
 fn wasm_function(id: i64) {
+    let debugging = wasm_source_debug();
+    if debugging { wasm_source_begin(id); }
     let calls = wasm_calls.len;
     let routine = abi_signature(functions[id]);
     plan_wasm_cfg();
@@ -380,6 +387,7 @@ fn wasm_function(id: i64) {
     let pc = plan_wasm_locals(params);
     if dispatch { wasm_local_types.push(0x7f); }
     plan_wasm_vector_locals(params);
+    if wasm_value_debug() { wasm_source_plan_homes(id, params); }
     wasm_body.resize(0);
     wasm_pending_values.resize(0);
     wasm_pending_tee = -1;
@@ -413,9 +421,12 @@ fn wasm_function(id: i64) {
     wasm_records[id] = WasmBodyRecord { start: wasm_unlinked_body.len, size: wasm_body.len,
                                        calls: calls, call_end: wasm_calls.len };
     wasm_unlinked_body.append(wasm_body);
+    if debugging { wasm_source_routines[id].end = wasm_source_rows.len; }
 }
 
 fn wasm_link_functions() {
+    let debugging = wasm_source_debug();
+    if debugging { wasm_source_header(); }
     for signature, id in functions {
         if signature.kind < Private || !retained_routines[id] { continue; }
         let body = wasm_records[id];
@@ -431,6 +442,7 @@ fn wasm_link_functions() {
         }
         wasm_body.append(bytes[from..]);
         invariant(wasm_encode::body(wasm_code, wasm_body));
+        if debugging { wasm_source_function(id, body); }
     }
     wasm_unlinked_body.resize(0);
     wasm_calls.resize(0);
@@ -533,5 +545,8 @@ fn wasm_module() {
         wasm_data.push(1);
         invariant(wasm_encode::data_segment32(wasm_data, literal_data, roots.len + 1, 4));
         invariant(wasm_encode::section(module, artifact, wasm_encode::Data, wasm_data));
+    }
+    if wasm_source_debug() {
+        invariant(wasm_encode::section(module, artifact, wasm_encode::Custom, wasm_source_payload));
     }
 }

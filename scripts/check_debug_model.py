@@ -113,14 +113,21 @@ def check_windows_source_prefix(compiler, bootstrap, work):
 
 
 def check_self_sources(bootstrap, dew, work):
+    from wasm_debug import source_model
+
     sources = tuple(source_files(executable=True))
     combined, mapping = work / "self-host.dew", work / "self-host.map"
     write_debug_source_package(sources, combined, mapping)
     success(invoke(bootstrap, "--check", "-g", "--opt=debug", "--debug-source-map", mapping, combined))
-    for optimization in ("release", "debug"):
-        result = invoke(dew, "-Dtarget=wasm32-wasi", "-g", f"--opt={optimization}", *sources)
-        if (result.returncode, result.stdout, result.stderr) != (2, b"", UNAVAILABLE):
-            raise AssertionError(f"self-hosted compiler source model under {optimization}: {result}")
+    result = invoke(dew, "-Dtarget=wasm32-wasi", "-g", "--opt=release", *sources)
+    if (result.returncode, result.stdout, result.stderr) != (2, b"", UNAVAILABLE):
+        raise AssertionError(f"unexpected optimized Wasm debug model ({result.returncode}): {result.stderr!r}")
+    result = invoke(dew, "-Dtarget=wasm32-wasi", "-g", "--opt=debug", *sources)
+    if result.returncode or result.stderr:
+        raise AssertionError(f"self-hosted compiler Wasm debug compilation ({result.returncode}): {result.stderr!r}")
+    files, routines, _ = source_model(result.stdout)
+    if {Path(file.path) for file in files if not file.path.startswith("<prelude")} != set(sources) or not routines:
+        raise AssertionError("self-hosted compiler emitted a partial Wasm debug source model")
 
 
 def check(bootstrap, dew, baseline, work):

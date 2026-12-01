@@ -168,37 +168,38 @@ class Inspector:
             return Value(f"I{width * 8}", number)
         return Value(f"U{width * 8}", self.unsigned(source))
 
-    def checked(self, context, layouts, key, decoded):
+    def checked(self, context, layouts, key, decoded, runtime=None):
+        runtime = self.runtime if runtime is None else runtime
         layout = layouts[str(key)]
         kind = layout["kind"]
         if isinstance(decoded, ArrayValue):
             member = layout["forms"][0]["fields"][0]
 
             def element(index):
-                _, values = self.runtime.checked_page(context, layouts, key, decoded.handle, index, 1)
-                return self.member(context, layouts, member, values[0])
+                _, values = runtime.checked_page(context, layouts, key, decoded.handle, index, 1)
+                return self.member(context, layouts, member, values[0], runtime)
 
             return Value("Ref<Array>" if decoded.borrowed else "Array", f"{decoded.length} elements",
                          index=element, count=decoded.length)
         if kind == 6:
             element = layout["forms"][0]["fields"][0]
-            return self.member(context, layouts, element, decoded)
+            return self.member(context, layouts, element, decoded, runtime)
         if kind == 7:
             children = {name: Value("U64" if isinstance(value, int) else "State", value)
                         for name, value in decoded.items()}
             return self.object("CodeLease" if layout["selector"] else "CodePage", decoded["state"], children)
         variant = decoded["tag"] if kind == 2 else 0
         fields = decoded["fields"] if kind == 2 else decoded
-        children = {entry["name"]: self.member(context, layouts, entry, fields[entry["name"]])
+        children = {entry["name"]: self.member(context, layouts, entry, fields[entry["name"]], runtime)
                     for entry in layout["forms"][variant]["fields"]}
         if kind == 2:
             children = {"tag": Value("U32", variant), **children}
         label = layout["name"] or "Tuple"
         return self.object(label, decoded["variant"] if kind == 2 else label, children)
 
-    def member(self, context, layouts, entry, data):
+    def member(self, context, layouts, entry, data, runtime=None):
         if entry["type"]:
-            return self.checked(context, layouts, entry["type"], data)
+            return self.checked(context, layouts, entry["type"], data, runtime)
         encoding = entry["encoding"]
         if encoding == 2:
             return Value("Bool", data)

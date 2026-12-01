@@ -271,16 +271,20 @@ class Runtime:
             raise InspectionError("corrupt Dew root layout")
         if not 0 <= index < length:
             raise InspectionError("Dew record index is out of bounds")
-        self.bound(storage, reserved)
+        reader = self.root_reader(selector, storage, reserved, committed)
         base = storage + index * stride
         values = {}
         for item in layout["forms"][0]["fields"]:
             offset, size = item["offset"], item["size"]
             if not 0 <= offset < stride or not 0 < size <= stride - offset:
                 raise InspectionError("Dew record field is out of bounds")
-            values[item["name"]] = scalar(item["encoding"], self.bytes(base + offset, size))
+            values[item["name"]] = scalar(item["encoding"], reader(base + offset, size))
         self.stable(context)
         return values
+
+    def root_reader(self, selector, storage, reserved, committed):
+        self.bound(storage, reserved)
+        return self.bytes
 
     def value(self, context, layouts, key, bits):
         key = str(key)

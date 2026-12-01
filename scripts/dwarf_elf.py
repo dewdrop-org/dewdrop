@@ -691,14 +691,17 @@ def add_dwarf(data, sources, functions):
 
 
 class DebugRecords:
-    def __init__(self, data):
+    def __init__(self, data, *, layout_stream=False):
         self.data = data
         self.offset = 0
+        self.layouts = {}
+        if layout_stream:
+            self.layout_namespace = hashlib.sha256(data).hexdigest()[:16]
+            return
         self.flags = native_debug_flags(data)
         magic = self.take(8)
         self.source_ranges = magic == b"DEWDBG02"
         self.layout_namespace = hashlib.sha256(data).hexdigest()[:16] if self.source_ranges else ""
-        self.layouts = {}
         self.byte()
 
     def take(self, count):

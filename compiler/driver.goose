@@ -122,7 +122,7 @@ fn command_line() {
     start_lexer(0, input_size);
     install_runtime();
     declarations();
-    if emitting && (native_debug_enabled() || debug_inspection()) { native_debug_header(); }
+    if emitting && native_target && (native_debug_enabled() || debug_inspection()) { native_debug_header(); }
     if emitting {
         bodies(AnalyzeBodies);
         verify_recursion();
