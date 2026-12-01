@@ -3,23 +3,22 @@
 import argparse
 import os
 from pathlib import Path
-import plistlib
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
-from build_debug import verify_desktop
+from build_debug import package, verify_desktop
 from build_self_host import write_debug_source_package
-from check_debug_bundle import configure_source_breakpoints
+from check_debug_bundle import configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (adapter, check_attach_wait, checked_failure, failure, hardware_fault,
-                                mismatched_attach, output_bytes)
+from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, failure, hardware_fault,
+                                mismatched_attach, output_bytes, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
-from link_checked_desktop import link_macos_objects, macos_sdk
+from link_checked_desktop import link_macos_objects, macos_sdk, sign_macos_debug_target
 from link_native import FORMATS, ROOT
 from native_link import C_FLAGS
 from self_host_matrix import native_host_arch, native_host_os
@@ -96,10 +95,7 @@ def link_case(args, arch, objects, program, native):
         inputs = [Path(shutil.copy2(obj, work)) for obj in sorted(objects.glob("*.obj"))]
         if native:
             link_macos_objects(args, arch, macos_sdk(args.macos_sdk), inputs, program)
-            entitlements = work / "debug.entitlements"
-            entitlements.write_bytes(plistlib.dumps({"com.apple.security.get-task-allow": True}))
-            run(args.codesign, "--force", "--sign", "-", "--entitlements", entitlements, program)
-            run(args.codesign, "--verify", "--strict", program)
+            sign_macos_debug_target(program, work, args.codesign)
         else:
             # The cross-link witness uses dynamic lookup for unavailable SDK libraries.
             linker_arch = "arm64" if arch == "aarch64" else arch
@@ -146,6 +142,15 @@ def check(args, work, artifacts, kind, arch, native):
                          capture_output=True, text=True).stdout
             if values.count("DW_TAG_variable") != 2 or values.count("DW_OP_fbreg") < 2:
                 raise AssertionError(values)
+            archive = work / f"{name}.zip"
+            package(archive, program, symbols)
+            program.unlink()
+            shutil.rmtree(symbols)
+            target = f"macos-{arch}"
+            programs[name] = unpack_bundle(archive, work / "extracted", target)
+            verify_desktop(args, programs[name], "macos", FORMATS[target][0])
+            if native:
+                run(args.codesign, "--verify", "--strict", programs[name])
     program = programs["debuggee"]
     unwind = run(args.dwarfdump, "--eh-frame", program, capture_output=True, text=True).stdout
     if "FDE" not in unwind or "DW_CFA_def_cfa" not in unwind:
@@ -172,6 +177,7 @@ def check(args, work, artifacts, kind, arch, native):
         cli_check(args.lldb, program, settings=SOURCE_SETTINGS)
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
         check_arrays(args.lldb, programs["checked-values"], settings=SOURCE_SETTINGS)
+        checked_data(programs["checked-values"], SOURCE_MAP)
         check_failure(args.lldb, programs["checked-failure"])
         checked_failure(programs["checked-failure"], SOURCE_MAP)
         if kind == "bootstrap":
@@ -187,6 +193,7 @@ def check(args, work, artifacts, kind, arch, native):
                 expect((result.returncode, result.stdout, result.stderr), (42, b"", b""))
             check_tasks(args.lldb, tasks, settings=SOURCE_SETTINGS)
             check_worker_frame(args.lldb, worker)
+            task_steps(tasks, SOURCE_MAP)
     print(f"macos-{arch} {kind}: Mach-O DWARF, dSYM UUID, unwind and mapped source stops passed"
           + ("; native signing, LLDB and DAP execution passed" if native else " (cross-link only)"))
 

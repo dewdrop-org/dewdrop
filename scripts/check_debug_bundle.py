@@ -36,6 +36,11 @@ def unpack_bundle(output, extracted, platform):
     with ZipFile(output) as archive:
         if windows:
             expect(sorted(archive.namelist()), [f"{name}.exe", f"{name}.pdb"])
+        elif platform.startswith("macos-"):
+            contents = f"{name}.dSYM/Contents"
+            expected = {name, f"{contents}/Info.plist", f"{contents}/Resources/DWARF/{name}"}
+            if expected - set(archive.namelist()):
+                raise AssertionError(f"debug bundle is missing its executable or dSYM: {archive.namelist()}")
         expect(archive.testzip(), None)
         archive.extractall(extracted)
     program.chmod(0o755)
@@ -90,8 +95,9 @@ def main():
     parser.add_argument("--adapter", default="lldb-dap")
     parser.add_argument("--objcopy", default="llvm-objcopy")
     args = parser.parse_args()
-    if (host, arch) != ("windows", "x86_64") and (host != "linux" or arch not in BOOTSTRAP_NATIVE_TARGETS):
-        parser.error("the bundle check requires a supported Linux target or Windows x86-64")
+    desktop = (("windows", "x86_64"), ("macos", "x86_64"), ("macos", "aarch64"))
+    if (host, arch) not in desktop and (host != "linux" or arch not in BOOTSTRAP_NATIVE_TARGETS):
+        parser.error("the bundle check requires a supported Linux or macOS target or Windows x86-64")
     if arch == "riscv64" and args.compiler_kind != "bootstrap":
         parser.error("the RV64 bundle check requires --compiler-kind bootstrap and a Bootstrap compiler")
     platform = f"{host}-{arch}"

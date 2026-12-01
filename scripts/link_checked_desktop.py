@@ -2,8 +2,9 @@
 
 import platform
 from pathlib import Path
-import subprocess
+import plistlib
 import shutil
+import subprocess
 
 from checked_runtime import ROOT, CHECKED, FOUNDATION, compile_checked, native_storage
 from debug_runtime_layout import MUTATION_ENTRIES, assembly_constants, write_mutation_wrappers
@@ -89,6 +90,13 @@ def link_macos_objects(args, arch, sdk, inputs, output):
                 *inputs, "-lSystem", "-o", output)
 
 
+def sign_macos_debug_target(program, work, codesign="codesign"):
+    entitlements = work / "debug.entitlements"
+    entitlements.write_bytes(plistlib.dumps({"com.apple.security.get-task-allow": True}))
+    command(codesign, "--force", "--sign", "-", "--entitlements", entitlements, program)
+    command(codesign, "--verify", "--strict", program)
+
+
 def desktop_symbols(output, host):
     return output.with_name(output.name + ".dSYM") if host == "macos" else output.with_suffix(".pdb")
 
@@ -104,6 +112,8 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
     if host == "macos":
         link_macos_objects(args, arch, sdk, inputs, output)
         if getattr(args, "native_debug_info", "none") != "none":
+            if platform.system() == "Darwin":
+                sign_macos_debug_target(output, work)
             command(args.dsymutil, output, "-o", desktop_symbols(output, host))
         return
 
