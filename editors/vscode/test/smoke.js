@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -192,8 +192,28 @@ async function smoke(record) {
       ]);
       const detached = Promise.all([ended, resumed]);
       detached.catch(() => {});
-      await vscode.debug.stopDebugging(session);
-      const [, [nextReady]] = await detached;
+      let response;
+      const disconnect = received.event(({ session: owner, message: reply }) => {
+        if (owner.id === session.id && reply.type === 'response' && reply.command === 'disconnect') {
+          response = reply;
+        }
+      });
+      let nextReady;
+      try {
+        await vscode.debug.stopDebugging(session);
+        [, [nextReady]] = await detached;
+      } catch (error) {
+        await record(`Dew attach disconnect response ${JSON.stringify(response ?? null)}`);
+        if (process.platform === 'darwin') {
+          const status = spawnSync('/bin/ps', ['-p', String(attached.pid), '-o', 'state='], {
+            encoding: 'utf8', timeout: 2000,
+          });
+          await record(`Attached target state ${status.stdout?.trim() || 'unavailable'}`);
+        }
+        throw error;
+      } finally {
+        disconnect.dispose();
+      }
       assert.equal(nextReady.toString(), 'R');
       assert.equal(attached.exitCode, null);
       attached.stdin.end('x');

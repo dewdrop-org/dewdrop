@@ -4,6 +4,7 @@ import argparse
 from contextlib import ExitStack
 import io
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
@@ -95,22 +96,24 @@ class DapClient:
         self.messages = Queue()
         self.pending = []
         self.seq = 0
-        threading.Thread(target=self.read_messages, daemon=True).start()
+        # The reader must not lock Popen's stream while the parent closes it.
+        stream = os.fdopen(os.dup(process.stdout.fileno()), "rb")
+        threading.Thread(target=self.read_messages, args=(stream,), daemon=True).start()
 
-    def read_messages(self):
-        stream = self.process.stdout
+    def read_messages(self, stream):
         try:
-            while first_line := stream.readline():
-                headers = {}
-                line = first_line
-                while line != b"\r\n":
-                    name, value = line.decode("ascii").split(":", 1)
-                    headers[name.lower()] = value.strip()
-                    line = stream.readline()
-                length = int(headers["content-length"])
-                if not 0 < length <= 1024 * 1024:
-                    raise ValueError(f"unexpected DAP payload size {length}")
-                self.messages.put(json.loads(stream.read(length)))
+            with stream:
+                while first_line := stream.readline():
+                    headers = {}
+                    line = first_line
+                    while line != b"\r\n":
+                        name, value = line.decode("ascii").split(":", 1)
+                        headers[name.lower()] = value.strip()
+                        line = stream.readline()
+                    length = int(headers["content-length"])
+                    if not 0 < length <= 1024 * 1024:
+                        raise ValueError(f"unexpected DAP payload size {length}")
+                    self.messages.put(json.loads(stream.read(length)))
             self.messages.put(EOFError("lldb-dap closed stdout"))
         except Exception as error:
             self.messages.put(error)
