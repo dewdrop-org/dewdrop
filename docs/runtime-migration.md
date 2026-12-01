@@ -28,3 +28,84 @@ Run `just check-checked-runtime --require-emulators` to build and test ordinary 
 The normal Linux, desktop, and Wasm linkers build the production checked runtime from Dew using `build/dewdrop` by default. The `--runtime-bootstrap COMPILER` and `--runtime-dew COMPILER` selectors choose a different compiler build. The same source lists drive the initial build, the self-host upgrade, and the application runtime.
 
 The selected Dew runtime passes `-Dvectors_enabled=true` by default. Pass `-Dvectors_enabled=false` for the SWAR path. The SIMD implementation uses JSON-AS's approach of classifying a wide block before examining special lanes, adapted from UTF-16 string scanning to UTF-8 checked byte views. The SWAR implementation scans eight byte slots at once. Both validate boundary-crossing sequences without reading beyond the view. [JSON-AS SIMD string scanner](https://github.com/JairusSW/json-as/blob/c8910f03bff5f1b5b58b8dcb9f1258444190ee09/assembly/deserialize/simd/string.ts#L298)
+
+## Production verification
+
+The clean source build used upstream Goose v2026.4. The source bootstrap
+built the initial compiler and runtime. The resulting Dew compiler rebuilt
+the compiler and runtime, then the existing parity checks compared the
+emitted fixtures and complete compiler artifacts. The CI run traced
+process creation during the source bootstrap and checked that the checkout
+contained no Zig sources. The native and WASI packages were extracted into
+temporary locations and their compiler smoke tests ran there.
+[Compiler and release CI](https://github.com/jtenner/dewdrop/actions/runs/46548232426)
+
+| Target | Compile | Link | Execute | Production-runtime tests | Compiler-driver tests | Packaging |
+| --- | --- | --- | --- | --- | --- | --- |
+| Linux x86-64 | Goose, Dew | ELF | Native | Checked, stdlib, sockets, callback and code lease, native tasks | Native, rebuild and fixed point | Native package and extracted smoke |
+| Linux ARM64 | Goose, Dew | ELF | Native CI and QEMU | Checked, ABI and emitted executable probes | Native compiler and output parity | Native package and extracted smoke |
+| Linux RV64 | Goose | ELF | QEMU | Checked, foundation, instruction and cross-target probes | Unsupported | Compiler package unavailable |
+| macOS x86-64 | Goose, Dew | Native SDK | Native CI | Foundation, checked, native tasks | Native compiler and output parity | Native package and extracted smoke |
+| macOS ARM64 | Goose, Dew | Native SDK | Native CI | Foundation, checked, native tasks | Native compiler and output parity | Native package and extracted smoke |
+| Windows x86-64 | Goose, Dew | COFF and system DLL imports | Native CI | Foundation, checked, native tasks | Native compiler and output parity | Native package and extracted smoke |
+| Windows ARM64 | Goose, Dew | COFF and system DLL imports | Native CI | Foundation, checked, native tasks | Unsupported | Compiler package unavailable |
+| Wasm WASI Preview 1 | Goose, Dew | Command module | Wasmtime | Checked, SIMD and SWAR UTF-8, stdlib, serial tasks | WASI compiler, positional I/O, rebuild and parity | WASI compiler package and extracted smoke |
+| Wasm WASI component sockets | Goose, Dew | Component and command adapter | Wasmtime | Loopback transport and resource ownership, plus a synthetic canonical ABI test | Compiler uses Preview 1 | Component construction tested |
+| Wasm Facet | Goose, Dew | Linked module | Facet fixture host under Wasmtime | Exact imports, multi-result host adapter, distinct memories and checked command | Compiler uses Preview 1 | Linked module tested |
+
+Desktop foundation and production-runtime execution ran on all four native
+desktop runners. These checks are separate from the compiler-driver jobs.
+[Foundation and native runtime CI](https://github.com/jtenner/dewdrop/actions/runs/46548232428)
+
+From a clean checkout with the configured tools and Python requirements
+installed, run the Linux source bootstrap and rebuild gate with the
+following commands. The real component-socket test also needs
+`DEW_WASI_SOCKETS_ADAPTER` set to the Preview 1 command adapter pinned in CI.
+
+```bash
+just self-host
+just check check-bootstrap check-encoders check-cross check-output-parity
+just check-wasm-runtime check-desktop check-foreign-imports check-scoped-tasks
+just check-stdlib-modules --check-wasi-compiler
+just check-checked-runtime --require-emulators --dew build/dewdrop-dew
+python3 scripts/check_wasi_socket_abi.py --dew build/dewdrop-dew
+just check-self-host-native-rebuild
+just release-linux
+python3 scripts/package_release.py build/dewdrop-dew-stripped build/dewdrop-linux-x86_64.zip
+python3 scripts/package_release.py build/self-rebuild/dewdrop.wasi.wasm build/dewdrop-wasi.zip --wasi
+```
+
+The supported application and compiler build paths have no remaining Zig
+dependency. The reference checkout and paired runs are migration evidence.
+
+## Performance measurements
+
+Measurements are from the Linux x86-64 release build on a Ryzen 7 8845HS.
+Each compiler sample built the complete multi-file self-host source to
+Wasm. Both executables used the same compiled compiler code and produced
+byte-identical output. Seven recorded runs per build alternated on one
+pinned core after two warmups.
+
+| Runtime | Compiler wall time, median | Sample range | Peak RSS observed |
+| --- | ---: | ---: | ---: |
+| Zig reference | 100.42 ms | 100.24–104.03 ms | 1.57 MiB |
+| Production Dew checkpoint | 227.37 ms | 226.90–230.10 ms | 1.64 MiB |
+
+Other paired timings below were collected during the individual module
+ports, with equivalent release configurations for each pair. They describe
+those checkpoints.
+
+| Workload | Zig median | Dew median | Zig / Dew peak RSS |
+| --- | ---: | ---: | ---: |
+| Task, 8192 steps, one worker | 9.47 µs | 9.09 µs | — |
+| Task, 8192 steps, two workers | 9.15 µs | 9.36 µs | — |
+| JSON parse and compact, 100 × 600 objects | 65.25 ms | 115.63 ms | 724 / 700 KiB |
+| Base64 encode, 30 × 64 KiB | 15.17 ms | 11.55 ms | 924 / 704 KiB |
+| Base64 decode, 30 × 64 KiB | 10.11 ms | 12.06 ms | 732 / 704 KiB |
+| Hex encode, 30 × 64 KiB | 17.68 ms | 14.85 ms | 960 / 796 KiB |
+| Hex decode, 30 × 64 KiB | 9.29 ms | 7.44 ms | 704 / 704 KiB |
+
+The JSON runs ranged from 63.3 to 66.8 ms on Zig and 114.0 to 117.5 ms on
+Dew. The task results use five paired samples. The zero-work task benchmark
+is especially sensitive to scheduling. It measured 0.46 / 0.30 µs on Zig
+and 0.56 / 0.58 µs on Dew for one / two workers.
