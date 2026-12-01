@@ -186,6 +186,13 @@ function activate(extension) {
           throw new Error('Select the path to a linked Dew executable in the program setting.');
         }
         config.program = workspacePath(folder, config.program);
+        if (config.sourceMap !== undefined) {
+          if (!Array.isArray(config.sourceMap) || config.sourceMap.some((pair) =>
+            !Array.isArray(pair) || pair.length !== 2 || pair.some((part) => typeof part !== 'string' || !part))) {
+            throw new Error('Dew sourceMap requires pairs of source prefixes and local directories.');
+          }
+          config.sourceMap = config.sourceMap.map(([source, local]) => [source, workspacePath(folder, local)]);
+        }
         if (config.request === 'attach') {
           const input = config.processId ?? await vscode.window.showInputBox({ prompt: 'Native Dew process ID' });
           if (input === undefined) {

@@ -276,6 +276,60 @@ def late_breakpoint(compiler, work):
         finish(client, 42)
 
 
+def mapped_sources(compiler, kind, work):
+    home = work / f"{kind}-sources"
+    home.mkdir()
+    original = home / "build-machine"
+    original.mkdir()
+    recorded = home / '"source package"'
+    recorded.mkdir()
+    local = recorded / 'workspace café "sources"'
+    virtual = str(recorded)
+    names = ("main.dew", "bump.dew")
+    for name in names:
+        content = (SOURCES / name).read_bytes().replace(b"\n", b"\r\n")
+        (original / name).write_bytes("// café 😀\r\n".encode() + content)
+    program = home / "program"
+    build(compiler, kind, program, "--debug-prefix-map", f"{original}={virtual}",
+          sources=tuple(original / name for name in names))
+    original.rename(local)
+
+    with adapter() as (_, client):
+        prepare(client, program)
+        sources = client.request("loadedSources")["sources"]
+        missing = next(source for source in sources if source["path"] == f"{virtual}/main.dew")
+        failure(client, "source", "original Dew source is unavailable", sourceReference=missing["sourceReference"])
+        unmapped, = client.request("setBreakpoints", source={"sourceReference": missing["sourceReference"]},
+                                   breakpoints=[{"line": 8}])["breakpoints"]
+        expect(unmapped["verified"], True)
+        client.request("disconnect")
+
+    with adapter() as (_, client):
+        prepare(client, program, cwd=str(home), sourceMap=[[virtual, str(local.relative_to(home))]])
+        caller_source = str(local / "main.dew")
+        callee_source = str(local / "bump.dew")
+        found = client.request("breakpointLocations", source={"path": caller_source}, line=8)
+        expect(found["breakpoints"], [{"line": 8, "column": 13}])
+        breakpoint, = client.request("setBreakpoints", source={"path": caller_source},
+                                     breakpoints=[{"line": 8}])["breakpoints"]
+        expect((breakpoint["verified"], breakpoint["source"]["path"]), (True, caller_source))
+        start(client)
+        thread = stopped(client, "breakpoint")["threadId"]
+        caller = frame(client, thread, "caller", 8)
+        expect(caller["source"]["path"], caller_source)
+        request_and_stop(client, "stepIn", "step", threadId=thread)
+        callee = frame(client, thread, "bump", 3)
+        expect(callee["source"]["path"], callee_source)
+        expect(expression(client, "input", callee["id"]), "8")
+        sources = client.request("loadedSources")["sources"]
+        source = next(source for source in sources if source["path"] == callee_source)
+        contents = client.request("source", sourceReference=source["sourceReference"])["content"]
+        expect(contents, (local / "bump.dew").read_bytes().decode())
+        expect(client.request("setBreakpoints", source={"path": f"{virtual}/main.dew"}, breakpoints=[])["breakpoints"], [])
+        client.request("continue", threadId=thread)
+        finish(client, 75)
+
+
 def checked_data(program):
     with adapter() as (_, client):
         prepare(client, program)
@@ -558,6 +612,8 @@ def main():
             build(compiler.resolve(), kind, statements, sources=(SOURCES / "statement_steps.dew",))
             statement_steps(statements)
             print(f"Dew DAP {kind} same-line statements, loop iterations, and multi-line call stepping passed")
+            mapped_sources(compiler.resolve(), kind, work)
+            print(f"Dew DAP {kind} rebased source paths, missing-source response, and CRLF reads passed")
         late_breakpoint(args.compiler.resolve(), work)
         print("Dew DAP pending breakpoint resolved when a native module loaded")
         failed_attach(work / "pause")

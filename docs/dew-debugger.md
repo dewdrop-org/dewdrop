@@ -40,6 +40,21 @@ compiler, Python interpreter, and LLDB path through the corresponding launch
 options. `dewdropRoot` identifies the checkout or installation when the
 extension lives outside it.
 
+For a build that records a different source root, add `sourceMap` to the
+launch or attach configuration. Supply pairs in order, with the prefix
+recorded in the executable first and the directory in the debugger's
+workspace second. VS Code resolves relative local directories in that
+workspace. A DAP client can use an absolute local directory or a path
+relative to the launch working directory or attach executable's directory.
+Paths LLDB has already resolved within a listed local directory stay local.
+[LLDB DAP source mapping](https://lldb.llvm.org/use/lldbdap.html#common-configurations)
+
+```json
+{
+  "sourceMap": [["/dew-build/sources", "${workspaceFolder}/src"]]
+}
+```
+
 Set Dew breakpoints in the gutter. The Variables and Watch panes read source
 bindings from the selected frame. Checked arrays expose paged elements.
 Expand a variant to see its tag and active payload. The Dew Tasks view lists
@@ -64,6 +79,8 @@ commands and use ordinary LLDB source breakpoints and stepping.
 
 `dew values` and `dew eval` use the selected native frame. The ordinary
 `frame variable` workflow remains available for the static debug profile.
+For rebased source paths in LLDB, use `settings set target.source-map`
+with the recorded prefix followed by the local directory.
 The [runtime contract](debugging-runtime.md) describes the pre-exit checked
 failure breakpoint and task boundary symbols.
 

@@ -21,7 +21,11 @@ def main():
         workspace = scratch / "workspace"
         workspace.mkdir()
         report = scratch / "result.txt"
+        source_dir = workspace / "moved sources"
+        source_dir.mkdir()
+        (source_dir / "pause.dew").write_bytes((SOURCES / "pause.dew").read_bytes())
         build(args.compiler.resolve(), "dew", workspace / "attach", "--debug-runtime", "inspect",
+              "--debug-prefix-map", f"{SOURCES}=/dew-build/sources",
               sources=(SOURCES / "pause.dew",))
         result = subprocess.run((
             args.code, "--new-window", "--wait", "--disable-workspace-trust", "--skip-welcome",
@@ -33,7 +37,7 @@ def main():
         evidence = report.read_text() if report.is_file() else "VS Code test host produced no report"
         if result.returncode or "DEW VSCODE SMOKE PASSED" not in evidence:
             raise AssertionError(f"VS Code status {result.returncode}\n{evidence}\n{result.stdout}{result.stderr}")
-        print("VS Code launch, pre-launch build, Dew breakpoint, exact watch, task selection, and attach passed")
+        print("VS Code launch, pre-launch build, Dew breakpoint, exact watch, task selection, and mapped attach passed")
 
 
 if __name__ == "__main__":

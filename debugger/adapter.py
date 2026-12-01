@@ -5,7 +5,7 @@ import base64
 import codecs
 from dataclasses import dataclass
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from queue import Empty, Queue
 import os
 import re
@@ -63,6 +63,43 @@ class Launch:
             raise RequestError("invalid environment overrides")
         stdin = Path(arguments["stdin"]).resolve(strict=True) if "stdin" in arguments else os.devnull
         return cls(args, cwd, environment, stdin, bool(arguments.get("stopOnEntry", False)))
+
+
+@dataclass(frozen=True)
+class SourceMap:
+    entries: tuple
+
+    @classmethod
+    def read(cls, mappings, base):
+        if not isinstance(mappings, list) or len(mappings) > 128:
+            raise RequestError("sourceMap must be a list of source prefix and local directory pairs")
+        entries = []
+        for pair in mappings:
+            if not isinstance(pair, list) or len(pair) != 2 or any(
+                    not isinstance(value, str) or not value or len(value) > 4096 or
+                    any(ord(char) < 32 for char in value) for value in pair):
+                raise RequestError("sourceMap must contain nonempty source prefix and local directory strings")
+            recorded, local = pair
+            path_type = PureWindowsPath if re.match(r"^(?:[a-zA-Z]:|\\\\)", recorded) else PurePosixPath
+            entries.append((recorded, path_type(recorded), (base / local).resolve()))
+        return cls(tuple(entries))
+
+    def local(self, path):
+        # LLDB remaps some frame locations itself. A reported file already
+        # under the debugger's destination directory is local.
+        if self.entries and any(Path(path).is_relative_to(directory) for _, _, directory in self.entries):
+            return path
+        for _, prefix, directory in self.entries:
+            recorded = type(prefix)(path)
+            if recorded.is_relative_to(prefix):
+                suffix = recorded.relative_to(prefix)
+                if ".." not in suffix.parts:
+                    return str(directory.joinpath(*suffix.parts))
+        return path
+
+    def engine_value(self):
+        paths = (value for recorded, _, local in self.entries for value in (recorded, str(local)))
+        return " ".join('"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"' for path in paths)
 
 
 def integer(arguments, key, default=None, low=0, high=1 << 31):
@@ -195,12 +232,18 @@ class Adapter:
         else:
             self.pid = integer(arguments, "processId", low=1)
             self.stop_on_entry = bool(arguments.get("stopOnEntry", True))
+        base = self.launch.cwd if self.owns_process else program.parent
+        self.source_map = SourceMap.read(arguments.get("sourceMap", []), base)
         self.include_runtime = bool(arguments.get("debugRuntimeSource", False))
         self.program = program
         self.target = self.debugger.CreateTarget(str(program))
         if not self.target.IsValid():
             raise RequestError("LLDB could not open the linked Dew executable")
         try:
+            if self.source_map.entries:
+                error = self.debugger.SetInternalVariable("target.source-map", self.source_map.engine_value(),
+                                                         self.debugger.GetInstanceName())
+                self.require_status(error, "LLDB could not configure the Dew source map")
             self.inspector = Inspector(self.lldb, self.target, program)
             if self.target.GetModuleAtIndex(0).GetNumCompileUnits() == 0:
                 raise ValueError("no matching source symbols were loaded for this executable")
@@ -282,6 +325,8 @@ class Adapter:
         if Path(options["program"]).resolve(strict=True) != self.program:
             raise RequestError("use a new debug session to change the Dew executable")
         launch = Launch.read(options, self.program)
+        if SourceMap.read(options.get("sourceMap", []), launch.cwd) != self.source_map:
+            raise RequestError("use a new debug session to change sourceMap")
         self.require_status(self.process.Kill(), "LLDB could not retire the previous Dew process")
         self.output(final=True)
         self.close_output()
@@ -367,8 +412,17 @@ class Adapter:
         self.groups[group] = created
         return {"breakpoints": result}
 
+    def source_path(self, source):
+        reference = integer(source, "sourceReference", 0)
+        if reference:
+            path = self.source_handles.get(reference)
+            if path is None:
+                raise RequestError("unknown Dew source reference")
+            return path
+        return str(Path(self.source_map.local(source["path"])).resolve())
+
     def source_breakpoints(self, arguments, _):
-        path = str(Path(arguments["source"]["path"]).resolve())
+        path = self.source_path(arguments["source"])
 
         def make(spec):
             row = self.in_line(spec)
@@ -450,7 +504,7 @@ class Adapter:
     def make_source(self, file):
         if not file.IsValid() or not file.fullpath:
             return None
-        path = file.fullpath
+        path = self.source_map.local(file.fullpath)
         if path not in self.source_paths:
             ref = len(self.source_paths) + 1
             if ref > 4096:
@@ -496,7 +550,7 @@ class Adapter:
 
     def breakpoint_locations(self, arguments, _):
         self.require_target()
-        path = str(Path(arguments["source"]["path"]).resolve())
+        path = self.source_path(arguments["source"])
         first = self.in_line(arguments)
         last = self.in_line(arguments, "endLine") if "endLine" in arguments else first
         if last < first or last - first > 256:
@@ -506,7 +560,8 @@ class Adapter:
             for unit in module.compile_unit_iter():
                 for index in range(unit.GetNumLineEntries()):
                     line = unit.GetLineEntryAtIndex(index)
-                    if first <= line.GetLine() <= last and line.GetFileSpec().fullpath == path:
+                    source = line.GetFileSpec().fullpath
+                    if first <= line.GetLine() <= last and source and self.source_map.local(source) == path:
                         locations.add((self.out_line(line.GetLine()), self.out_column(line.GetColumn())))
         return {"breakpoints": [{"line": line, "column": column} for line, column in sorted(locations)]}
 
@@ -730,7 +785,7 @@ class Adapter:
         line = frame.GetLineEntry()
         if not line.IsValid() or line.GetLine() == 0:
             return False
-        path = line.GetFileSpec().fullpath or ""
+        path = self.source_map.local(line.GetFileSpec().fullpath or "").replace("\\", "/")
         return path.endswith((".dew", ".dw")) and (self.include_runtime or "/runtime/checked/" not in path)
 
     @staticmethod
@@ -799,7 +854,7 @@ class Adapter:
         if runtime is None or not self.user_source(frame):
             return {"targets": []}
         line = frame.GetLineEntry()
-        path = Path(line.GetFileSpec().fullpath)
+        path = Path(self.source_map.local(line.GetFileSpec().fullpath))
         if not path.is_file():
             return {"targets": []}
         with path.open(encoding="utf-8") as stream:

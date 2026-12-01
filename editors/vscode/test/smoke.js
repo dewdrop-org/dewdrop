@@ -84,21 +84,34 @@ async function smoke() {
     }
 
     const program = path.join(folder.uri.fsPath, 'attach');
+    const attachFile = vscode.Uri.file(path.join(folder.uri.fsPath, 'moved sources', 'pause.dew'));
+    const attachBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(attachFile, new vscode.Position(3, 0)));
+    vscode.debug.addBreakpoints([attachBreakpoint]);
     const grant = 'import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0); os.execv(sys.argv[1],[sys.argv[1]])';
     const attached = spawn('python3', ['-c', grant, program], { stdio: 'ignore' });
     try {
       const arrival = waitFor(received.event, ({ message }) => message.event === 'stopped');
       assert.equal(await vscode.debug.startDebugging(folder, {
         name: 'Dew attach smoke test', type: 'dewdrop', request: 'attach', program,
-        processId: attached.pid, dewdropRoot: root,
+        processId: attached.pid, dewdropRoot: root, sourceMap: [['/dew-build/sources', 'moved sources']],
       }), true);
       const { session, message } = await arrival;
       assert.equal(message.body.reason, 'entry');
+      const sourceStop = waitFor(received.event, ({ session: owner, message: event }) =>
+        owner.id === session.id && event.event === 'stopped' && event.body.reason === 'breakpoint');
+      await session.customRequest('continue', { threadId: message.body.threadId });
+      const stop = await sourceStop;
+      const { stackFrames: [frame] } = await session.customRequest('stackTrace', {
+        threadId: stop.message.body.threadId, levels: 1,
+      });
+      assert.equal(frame.source.path, attachFile.fsPath);
+      assert.equal(frame.line, 4);
       const ended = waitFor(vscode.debug.onDidTerminateDebugSession, (value) => value.id === session.id);
       await vscode.debug.stopDebugging(session);
       await ended;
       assert.equal(attached.exitCode, null);
     } finally {
+      vscode.debug.removeBreakpoints([attachBreakpoint]);
       attached.kill();
     }
     console.log('DEW VSCODE SMOKE PASSED');
