@@ -81,7 +81,8 @@ def stage(compiler, kind, target, directory, clang):
                           "thread-control", "worker-failure"):
                 provider = work / f"{name}.obj"
                 host = {"short-tasks": "attach_wait", "worker-failure": "thread_control"}.get(name, name.replace("-", "_"))
-                frame_flags = ("-fno-omit-frame-pointer",) if host == "thread_control" else ()
+                frame_flags = (("-fno-omit-frame-pointer", "-g", "-gcodeview", f"-fdebug-prefix-map={mapping}")
+                               if host == "thread_control" else ())
                 run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, *frame_flags, "-fno-optimize-sibling-calls",
                     "-funwind-tables", "-c", SOURCES / f"{host}_host.c", "-o", provider)
                 options = ("--link-object", provider)

@@ -909,6 +909,9 @@ def check_thread_control(program, source_map=()):
             frames = client.request("stackTrace", threadId=owner)["stackFrames"]
             if "dh_wait_for_host_input" not in [item["name"] for item in frames]:
                 raise AssertionError(f"the native owner was not in its blocking host call: {frames}")
+            caller, = [item for item in frames if item["name"] == "main"]
+            expect((caller["source"]["name"], caller["line"]), (source, 25))
+            expect(expression(client, "published", caller["id"]), "42")
             client.request("pause", threadId=owner)
             check_native_thread_stop(client, process_id, threads)
             expect(release(), 1)
