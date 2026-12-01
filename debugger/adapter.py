@@ -1529,7 +1529,7 @@ def configure_windows_server():
         raise RequestError("install Dew's Windows LLDB server or set LLDB_DEBUGSERVER_PATH to its executable")
     result = subprocess.run((server, "version"), capture_output=True, text=True, timeout=10)
     version = result.stderr.split(maxsplit=3)[:3]
-    if result.returncode or version != ["lldb", "version", "23.1.3-dew-windows-control.2"]:
+    if result.returncode or version != ["lldb", "version", "23.1.3-dew-windows-control.3"]:
         raise RequestError("Windows debugging requires the LLDB 23.1.3 server with Dew's process-control fixes")
     os.environ["LLDB_DEBUGSERVER_PATH"] = str(server)
 

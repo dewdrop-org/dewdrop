@@ -74,7 +74,7 @@ EOF
 cmake -S "$source/llvm" -B "$work/windows" -G Ninja "${common[@]}" \
     -DCMAKE_TOOLCHAIN_FILE="$work/windows.cmake" -DLLVM_TARGETS_TO_BUILD="$llvm_target" \
     -DLLVM_NATIVE_TOOL_DIR="$work/native/bin" -DLLVM_ENABLE_DIA_SDK=OFF \
-    -DLLDB_VERSION_SUFFIX=-dew-windows-control.2 \
+    -DLLDB_VERSION_SUFFIX=-dew-windows-control.3 \
     -DLLVM_FORCE_VC_REVISION=0d261d1ca552c95a8f007e061c787ac7132fbcbc \
     -DLLVM_FORCE_VC_REPOSITORY=https://github.com/llvm/llvm-project
 cmake --build "$work/windows" --parallel "$jobs" --target lldb-server
