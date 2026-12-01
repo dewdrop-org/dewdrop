@@ -63,7 +63,14 @@ class Launch:
                 value is not None and (not isinstance(value, str) or "\0" in value)
                 for key, value in environment.items()):
             raise RequestError("invalid environment overrides")
-        stdin = Path(arguments["stdin"]).resolve(strict=True) if "stdin" in arguments else os.devnull
+        stdin = os.devnull
+        if "stdin" in arguments:
+            path, = strings([arguments["stdin"]], "standard input", 1)
+            if sys.platform == "win32" and path.casefold().startswith("\\\\.\\pipe\\"):
+                # Resolving a named pipe as a file can consume its connection.
+                stdin = path
+            else:
+                stdin = Path(path).resolve(strict=True)
         return cls(args, cwd, environment, stdin, bool(arguments.get("stopOnEntry", False)))
 
 
@@ -272,6 +279,19 @@ class Adapter:
         modules = self.lldb.SBModuleSpecList.GetModuleSpecifications(str(path))
         return {self.lldb.SBModule(modules.GetSpecAtIndex(index)).GetUUIDString() for index in range(modules.GetSize())}
 
+    def running_build_identities(self):
+        if self.inspector.host == "linux" and sys.platform == "linux":
+            # The kernel link keeps naming the executing inode after a replacement.
+            return self.build_identities(Path(f"/proc/{self.pid}/exe"))
+        if self.inspector.host == "windows" and sys.platform == "win32":
+            from .windows_process import running_pe_identity
+
+            try:
+                return {running_pe_identity(self.pid)}
+            except (OSError, ValueError):
+                return set()
+        return None
+
     def load_macos_symbols(self, program):
         companion = program.with_name(program.name + ".dSYM") / "Contents" / "Resources" / "DWARF" / program.name
         if not companion.is_file():
@@ -290,12 +310,14 @@ class Adapter:
         if not result.Succeeded():
             raise ValueError(result.GetError() or "LLDB could not load the dSYM companion")
 
-    def internal_breakpoint(self, role, symbol):
+    def internal_breakpoint(self, role, symbol=None, *, address=None):
         if role in self.internal:
             return self.internal[role]
-        breakpoint = self.target.BreakpointCreateByName(symbol)
-        if breakpoint.GetNumLocations() == 0:
-            self.target.BreakpointDelete(breakpoint.GetID())
+        breakpoint = (self.target.BreakpointCreateByName(symbol) if address is None
+                      else self.target.BreakpointCreateBySBAddress(address))
+        if not breakpoint.IsValid() or breakpoint.GetNumLocations() == 0:
+            if breakpoint.IsValid():
+                self.target.BreakpointDelete(breakpoint.GetID())
             return None
         self.internal[role] = breakpoint.GetID()
         return breakpoint.GetID()
@@ -307,14 +329,10 @@ class Adapter:
     def attach_process(self):
         engine = self.lldb
         message = "running executable does not match the selected Dew build"
-        # The Linux kernel link still names the executing inode after a
-        # rebuild replaces the executable on disk.
-        live_path = Path(f"/proc/{self.pid}/exe") if self.inspector.host == "linux" and sys.platform == "linux" else None
-        if live_path is not None:
-            live_identities = self.build_identities(live_path)
-            if self.attach_identity not in live_identities:
-                self.state = "attach-failed"
-                raise RequestError(message if live_identities else "could not verify the running executable's identity")
+        live_identities = self.running_build_identities()
+        if live_identities is not None and self.attach_identity not in live_identities:
+            self.state = "attach-failed"
+            raise RequestError(message if live_identities else "could not verify the running executable's identity")
         attach = engine.SBAttachInfo(self.pid)
         attach.SetListener(self.listener)
         breakpoints = [self.target.GetBreakpointAtIndex(index) for index in range(self.target.GetNumBreakpoints())]
@@ -334,7 +352,7 @@ class Adapter:
 
         module = self.target.FindModule(self.target.GetExecutable())
         if (module.GetUUIDString() != self.attach_identity or
-                live_path is not None and self.attach_identity not in self.build_identities(live_path)):
+                live_identities is not None and self.attach_identity not in self.running_build_identities()):
             self.state = "attach-failed"
             detached = self.process.Detach(False)
             if detached.Fail():
@@ -1148,6 +1166,25 @@ class Adapter:
             self.writer.event("thread", {"reason": "exited", "threadId": changed})
         self.threads_seen = current
 
+    def task_body_breakpoint(self, address):
+        function = address.GetFunction()
+        if function.IsValid() and self.column_module is not None:
+            module = address.GetModule()
+            if module.GetUUIDString() == self.column_module.GetUUIDString():
+                # A CodeView function declaration can share the body line.
+                # Only a statement address has initialized parameter homes.
+                base = module.GetObjectFileHeaderAddress().GetFileAddress()
+                first = function.GetStartAddress().GetFileAddress() - base
+                end = function.GetEndAddress().GetFileAddress() - base
+                statement = min((rva for rva in self.inspector.columns if first <= rva < end), default=None)
+                if statement is None:
+                    return None
+                return self.internal_breakpoint("task-body", address=module.ResolveFileAddress(base + statement))
+        name = function.GetName() if function.IsValid() else ""
+        if name:
+            return self.internal_breakpoint("task-body", name)
+        return self.internal_breakpoint("task-body", address=address)
+
     def task_breakpoint(self, role, thread):
         frame = thread.GetFrameAtIndex(0)
         if self.plan is None or self.plan[0] != role:
@@ -1169,14 +1206,7 @@ class Adapter:
             address = self.target.ResolveLoadAddress(pc)
             if not address.IsValid() or not address.GetLineEntry().IsValid():
                 raise RequestError("Dew task entry has no executable source location")
-            function = address.GetFunction()
-            symbol = function.GetName() if function.IsValid() else ""
-            if symbol:
-                breakpoint = self.internal_breakpoint("task-body", symbol)
-            else:
-                found = self.target.BreakpointCreateByAddress(pc)
-                breakpoint = found.GetID()
-                self.internal["task-body"] = breakpoint
+            breakpoint = self.task_body_breakpoint(address)
             if breakpoint is None:
                 raise RequestError("Dew task entry breakpoint did not resolve")
             self.target.FindBreakpointByID(breakpoint).SetThreadID(thread.GetThreadID())

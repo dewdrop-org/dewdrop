@@ -1,6 +1,7 @@
 """Read architecture and Dew layout bytes from a linked native image."""
 
 import struct
+from uuid import UUID
 
 from codeview import COLUMN_MAGIC, COLUMN_SECTION
 from link_native import object_sections
@@ -74,6 +75,33 @@ def pe_columns(data):
             columns[address] = column
         offset = end
     return columns
+
+
+def mapped_pe_identity(read):
+    dos = read(0, 64)
+    if dos[:2] != b"MZ":
+        raise ValueError("running image has no PE header")
+    offset, = struct.unpack_from("<I", dos, 60)
+    header = read(offset, 24)
+    machine, = struct.unpack_from("<H", header, 4)
+    optional_size, = struct.unpack_from("<H", header, 20)
+    if header[:4] != b"PE\0\0" or machine not in PE_MACHINES or optional_size < 168:
+        raise ValueError("invalid running PE header")
+    optional = read(offset + 24, 168)
+    magic, = struct.unpack_from("<H", optional)
+    directories, = struct.unpack_from("<I", optional, 108)
+    start, size = struct.unpack_from("<II", optional, 160)
+    if magic != 0x20B or directories < 7 or not start or not 0 < size <= 28 * 64 or size % 28:
+        raise ValueError("invalid running PE debug directory")
+    for kind, length, record in struct.iter_unpack("<12xIII4x", read(start, size)):
+        if kind != 2 or length < 24 or not record:
+            continue
+        data = read(record, 24)
+        if data[:4] == b"RSDS":
+            guid = str(UUID(bytes_le=data[4:20])).upper()
+            age, = struct.unpack_from("<I", data, 20)
+            return f"{guid}-{age:08X}" if age else guid
+    raise ValueError("running PE has no CodeView build identity")
 
 
 def debug_image(data):

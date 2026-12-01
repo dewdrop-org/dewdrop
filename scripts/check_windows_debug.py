@@ -11,8 +11,9 @@ import tempfile
 from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, generic_breakpoints, hardware_fault,
-                                mismatched_attach, output_bytes, source_steps, source_values, statement_steps, task_steps)
+from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, failed_attach, generic_breakpoints,
+                                hardware_fault, mismatched_attach, output_bytes, short_task_steps, source_steps,
+                                source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from check_native_values import VALUES, cli_values, dap_values
@@ -41,6 +42,7 @@ def cases(kind):
     }
     if kind == "dew":
         fixtures["scoped-tasks"] = (SOURCES / "tasks.dew",)
+        fixtures["short-tasks"] = (SOURCES / "short_tasks.dew",)
         fixtures["worker"] = (FIXTURES / "scoped-task-probe.dew",)
     else:
         fixtures["bridge-callback"] = (SOURCES / "bridge_callback.dew",)
@@ -64,10 +66,11 @@ def stage(compiler, kind, target, directory, clang):
                     "-fno-omit-frame-pointer", "-funwind-tables",
                     "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
                 options = ("--link-object", provider)
-            elif name in ("attach-wait", "bridge-callback", "hardware-fault"):
+            elif name in ("attach-wait", "bridge-callback", "hardware-fault", "short-tasks"):
                 provider = work / f"{name}.obj"
+                host = "attach_wait" if name == "short-tasks" else name.replace("-", "_")
                 run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, "-fno-optimize-sibling-calls",
-                    "-funwind-tables", "-c", SOURCES / f'{name.replace("-", "_")}_host.c', "-o", provider)
+                    "-funwind-tables", "-c", SOURCES / f"{host}_host.c", "-o", provider)
                 options = ("--link-object", provider)
             build_package(compiler, kind, target, directory / f"{name}.zip", sources, "--bundle",
                           "--debug-prefix-map", mapping, *options)
@@ -157,6 +160,11 @@ def check(args, kind, artifacts, work, target, execute):
         stop = lldb(args, worker, "breakpoint set -n dh_task_rendezvous")
         if "no locations" in stop or "Breakpoint 1:" not in stop:
             raise AssertionError(stop)
+        short = programs["short-tasks"]
+        stops = lldb(args, short, "breakpoint set -f short_tasks.dew -l 7", "breakpoint set -n dd_debug_task_entry",
+                     "breakpoint list 1")
+        if "no locations" in stops or "short_tasks.dew:7" not in stops or "Breakpoint 2:" not in stops:
+            raise AssertionError(stops)
         if execute:
             for workers in (0, 1, 2):
                 env = os.environ | {"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"}
@@ -165,6 +173,7 @@ def check(args, kind, artifacts, work, target, execute):
             check_tasks(args.lldb, tasks, settings=SOURCE_SETTINGS)
             check_worker_frame(args.lldb, worker)
             task_steps(tasks, SOURCE_MAP)
+            short_task_steps(short, SOURCE_MAP)
     else:
         callback = programs["bridge-callback"]
         stops = lldb(args, callback, "breakpoint set -n dd_bridge --skip-prologue false",
@@ -186,8 +195,9 @@ def check(args, kind, artifacts, work, target, execute):
             raise AssertionError(stops)
         if execute:
             check_callback_bridge(args.lldb, callback, settings=SOURCE_SETTINGS, require_eh_frame=False)
-            check_attach_wait(attach, SOURCE_MAP)
+            failed_attach(program)
             mismatched_attach(attach, program, SOURCE_MAP)
+            check_attach_wait(attach, SOURCE_MAP)
             output_bytes(programs["output"])
             hardware_fault(fault, SOURCE_MAP, exception_id="native.0xc000001d")
     if execute:

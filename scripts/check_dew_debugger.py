@@ -18,6 +18,7 @@ from threading import Thread
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
+from uuid import uuid4
 
 from check_debug_probe import DapClient, TIMEOUT, expect, run
 from check_native_debug import SOURCES, build
@@ -488,14 +489,66 @@ def task_steps(program, source_map=()):
         finish(client, 42)
 
 
+@contextmanager
+def short_task_gate(channel):
+    if sys.platform != "win32":
+        os.mkfifo(channel)
+        # Holding both ends permits a release byte before the inline case reaches the read.
+        try:
+            with channel.open("r+b", buffering=0) as gate:
+                yield str(channel), lambda: gate.write(b"x")
+        finally:
+            channel.unlink()
+        return
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateNamedPipeW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p)
+    create.restype = wintypes.HANDLE
+    connect = kernel.ConnectNamedPipe
+    connect.argtypes = (wintypes.HANDLE, ctypes.c_void_p)
+    connect.restype = wintypes.BOOL
+    write = kernel.WriteFile
+    write.argtypes = (wintypes.HANDLE, ctypes.c_char_p, wintypes.DWORD,
+                      ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
+    write.restype = wintypes.BOOL
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+
+    path = rf"\\.\pipe\dew-short-task-{uuid4().hex}"
+    handle = create(path, 2, 1, 1, 4096, 0, 0, None)  # PIPE_ACCESS_OUTBOUND, PIPE_NOWAIT
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    connected = False
+
+    def release():
+        nonlocal connected
+        if not connected:
+            if not connect(handle, None) and ctypes.get_last_error() != 535:  # ERROR_PIPE_CONNECTED
+                raise ctypes.WinError(ctypes.get_last_error())
+            connected = True
+        written = wintypes.DWORD()
+        if not write(handle, b"x", 1, ctypes.byref(written), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return written.value
+
+    try:
+        yield path, release
+    finally:
+        close(handle)
+
+
 def short_task_steps(program, source_map=()):
     source = "short_tasks.dew"
     for workers in (0, 1, 2):
         channel = program.parent / f"short-task-input-{workers}"
-        os.mkfifo(channel)
-        # Holding both ends permits a release byte before the inline case reaches the read.
-        with channel.open("r+b", buffering=0) as gate, adapter() as (_, client):
-            prepare(client, program, stdin=str(channel), sourceMap=list(source_map),
+        with short_task_gate(channel) as (stdin, release), adapter() as (_, client):
+            prepare(client, program, stdin=stdin, sourceMap=list(source_map),
                     env={"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"})
             breakpoints(client, source, 5)
             start(client)
@@ -530,7 +583,7 @@ def short_task_steps(program, source_map=()):
                 history = client.request("dewdrop/tasks")["tasks"]
                 task, = (task for task in history if task["id"] == str(identity))
                 expect((task["result"], task["threadId"]), (str(40 + identity), None))
-                expect(gate.write(b"x"), 1)
+                expect(release(), 1)
                 if identity == 1:
                     breakpoints(client, source, 7)
             client.request("continue", threadId=owner)
