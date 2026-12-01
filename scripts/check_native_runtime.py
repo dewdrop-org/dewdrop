@@ -8,9 +8,9 @@ import sys
 import tempfile
 
 from check_debug_probe import TIMEOUT, expect, run
-from check_native_debug import SETTINGS, SOURCES, build
+from check_native_debug import SETTINGS, SOURCES, build, cli_start
 from debug_runtime_layout import MAGIC
-from link_native import ROOT, object_sections
+from link_native import FORMATS, ROOT, object_sections
 from native_link import C_FLAGS
 
 
@@ -33,9 +33,9 @@ def source_breakpoint(file, line):
     return f'breakpoint set --file "{SOURCES / file}" --line {line}'
 
 
-def build_profile(compiler, kind, program, source, mode="inspect"):
-    build(compiler, kind, program, "--debug-runtime", mode, sources=(SOURCES / source,))
-    object_data = object_sections(program.read_bytes(), 62, kind=2)
+def build_profile(compiler, kind, program, source, mode="inspect", *, platform="linux-x86_64"):
+    build(compiler, kind, program, "--debug-runtime", mode, sources=(SOURCES / source,), platform=platform)
+    object_data = object_sections(program.read_bytes(), FORMATS[platform][0], kind=2)
     expect(MAGIC in object_data[".rodata"][1], mode == "inspect")
 
 
@@ -68,20 +68,29 @@ def failures(compiler, kind, lldb, work):
     off = program.with_name(program.name + "-off")
     build_profile(compiler, kind, program, "failure.dew")
     build_profile(compiler, kind, off, "failure.dew", "off")
-    actions = ("breakpoint set --name dd_debug_checked_fault", "run", "@checked-failure", "continue")
-    output = lldb_check(lldb, program, actions, ("checked-failure",), status=70)
-    if output.index("trap: assertion failed") < output.index("DEW RUNTIME CHECK PASSED checked-failure"):
-        raise AssertionError("the checked failure was reported before the debugger stop")
+    check_failure(lldb, program)
     for build_path in (program, off):
         result = subprocess.run((build_path,), capture_output=True, timeout=TIMEOUT)
         expect((result.returncode, result.stdout, result.stderr), (70, b"", b"trap: assertion failed\n"))
 
 
+def check_failure(lldb, program, connect=None):
+    actions = ("breakpoint set --name dd_debug_checked_fault", *cli_start(connect), "@checked-failure", "continue")
+    output = lldb_check(lldb, program, actions, ("checked-failure",), status=70)
+    # With a remote stub, the test harness collects output from the emulator.
+    if not connect and output.index("trap: assertion failed") < output.index("DEW RUNTIME CHECK PASSED checked-failure"):
+        raise AssertionError("the checked failure was reported before the debugger stop")
+
+
 def arrays(compiler, kind, lldb, work):
     program = work / f"{kind}-arrays"
     build_profile(compiler, kind, program, "runtime_values.dew")
+    check_arrays(lldb, program)
+
+
+def check_arrays(lldb, program, connect=None):
     actions = (
-        source_breakpoint("runtime_values.dew", 2), "run", "@array-before", "breakpoint delete 1",
+        source_breakpoint("runtime_values.dew", 2), *cli_start(connect), "@array-before", "breakpoint delete 1",
         "breakpoint set --name dd_debug_update_end", "continue", "@array-update", "breakpoint delete 2",
         source_breakpoint("runtime_values.dew", 8), "continue", "@array-after", "continue",
     )
@@ -102,9 +111,13 @@ def tasks(compiler, lldb, work):
         environment = os.environ | {"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"}
         result = subprocess.run((program,), capture_output=True, timeout=TIMEOUT, env=environment)
         expect((result.returncode, result.stdout, result.stderr), (42, b"", b""))
+    check_tasks(lldb, program)
+
+
+def check_tasks(lldb, program, connect=None):
     actions = (
         "settings set target.env-vars DEW_TASK_WORKERS=0 DEW_TASK_QUEUE=1",
-        "breakpoint set --name debug_task_parent", "run", "@task-updating", "breakpoint delete 1",
+        "breakpoint set --name debug_task_parent", *cli_start(connect), "@task-updating", "breakpoint delete 1",
         "breakpoint set --name dd_debug_task_announced", "continue", "@task-announced", "breakpoint delete 2",
         "breakpoint set --name dd_debug_task_entry", "continue", "@task-entry", "breakpoint delete 3",
         source_breakpoint("tasks.dew", 3), "continue", "@nested-inline", "breakpoint delete 4",

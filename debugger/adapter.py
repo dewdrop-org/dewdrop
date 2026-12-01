@@ -1,4 +1,4 @@
-"""Dew's Linux x86-64 DAP service on the LLDB engine API."""
+"""Dew's native DAP service on the LLDB engine API."""
 
 import argparse
 import base64
@@ -167,7 +167,7 @@ class Adapter:
                     value is not None and (not isinstance(value, str) or "\0" in value)
                     for key, value in self.environ.items()):
                 raise RequestError("invalid environment overrides")
-            self.stdin = Path(arguments.get("stdin", "/dev/null")).resolve(strict=True)
+            self.stdin = Path(arguments["stdin"]).resolve(strict=True) if "stdin" in arguments else os.devnull
             self.stop_on_entry = bool(arguments.get("stopOnEntry", False))
         else:
             self.pid = integer(arguments, "processId", low=1)
@@ -179,10 +179,12 @@ class Adapter:
             raise RequestError("LLDB could not open the linked Dew executable")
         try:
             self.inspector = Inspector(self.lldb, self.target, program)
+            if self.target.GetModuleAtIndex(0).GetNumCompileUnits() == 0:
+                raise ValueError("no matching source symbols were loaded for this executable")
         except (ValueError, OSError) as error:
             self.debugger.DeleteTarget(self.target)
             self.target = None
-            raise RequestError(f"expected a linked Linux x86-64 Dew executable: {error}") from error
+            raise RequestError(f"could not read the linked Dew executable: {error}") from error
         self.state = "configuring"
         self.after.append(("initialized", None))
 
@@ -408,7 +410,7 @@ class Adapter:
         return {"breakpoints": [{"line": line, "column": column} for line, column in sorted(locations)]}
 
     def engine_thread(self, arguments):
-        thread_id = integer(arguments, "threadId", low=1)
+        thread_id = integer(arguments, "threadId", low=1, high=1 << 53)
         thread = self.process.GetThreadByID(thread_id)
         if not thread.IsValid():
             raise RequestError("unknown native thread")
@@ -699,7 +701,7 @@ class Adapter:
             return {}
         if self.state != "running":
             raise RequestError("no running Dew debuggee")
-        thread_id = integer(arguments, "threadId", low=1)
+        thread_id = integer(arguments, "threadId", low=1, high=1 << 53)
         if thread_id not in self.threads_seen and thread_id != self.process.GetProcessID():
             raise RequestError("unknown native thread")
         if not self.pause_pending:
@@ -771,16 +773,16 @@ class Adapter:
             _, owner, boundary = self.plan
             if thread.GetThreadID() != owner or not any(item.GetCFA() == boundary for item in thread):
                 return False
-            identity = frame.FindRegister("rdi").GetValueAsUnsigned()
+            identity = self.inspector.argument(frame, 0)
             if identity == 0 or self.internal_breakpoint("task-entry", "dd_debug_task_entry") is None:
                 raise RequestError("Dew cannot follow the selected task entry")
             self.remove_internal("task-spawn")
             self.plan = ("task-entry", identity)
         elif role == "task-entry":
-            identity = frame.FindRegister("rdi").GetValueAsUnsigned()
+            identity = self.inspector.argument(frame, 0)
             if identity != self.plan[1]:
                 return False
-            pc = frame.FindRegister("rsi").GetValueAsUnsigned()
+            pc = self.inspector.argument(frame, 1)
             address = self.target.ResolveLoadAddress(pc)
             if not address.IsValid() or not address.GetLineEntry().IsValid():
                 raise RequestError("Dew task entry has no executable source location")
@@ -798,7 +800,7 @@ class Adapter:
             self.remove_internal("task-entry")
             self.plan = ("task-body", thread.GetThreadID())
         elif role == "task-complete":
-            return frame.FindRegister("rdi").GetValueAsUnsigned() == self.plan[1]
+            return self.inspector.argument(frame, 0) == self.plan[1]
         return role == "task-body"
 
     def logpoint(self, frame, template):
@@ -824,7 +826,7 @@ class Adapter:
         frame = thread.GetFrameAtIndex(0)
         roles = {role for role, entry in self.internal.items() if entry in ids}
         if "fault" in roles:
-            code = frame.FindRegister("edi").GetValueAsUnsigned()
+            code = self.inspector.argument(frame, 0) & 0xffffffff
             messages = (ROOT / "runtime/checked/messages.txt").read_text(encoding="utf-8").splitlines()
             description = messages[code] if code < len(messages) else f"checked runtime error {code}"
             self.exception = {"exceptionId": f"dew.checked.{code}", "description": description, "breakMode": "always"}

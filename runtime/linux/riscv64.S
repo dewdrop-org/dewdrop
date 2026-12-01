@@ -8,6 +8,10 @@ _start:
     la tp, .Lmain_tls
     .option pop
     mv s0, zero
+#if defined(DEW_DEBUG_INSPECT)
+    mv a0, sp
+    call dd_debug_root_enter
+#endif
     ld a0, 0(sp)
     addi a1, sp, 8
     call dd_main

@@ -4,8 +4,12 @@ from check_debug_probe import expect
 from debug_runtime_layout import SYMBOL
 from dew_debug_runtime import InspectionError, Runtime
 from dew_debug_types import handle_type, read_type_tables
-from link_native import object_sections
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from debugger.inspection import integer_argument
+from native_image import debug_image
 
 
 snapshots = {}
@@ -40,11 +44,11 @@ def check(debugger, mode):
     descriptor = matches.GetContextAtIndex(0).GetSymbol().GetStartAddress().GetLoadAddress(target)
     runtime = Runtime(read_memory, descriptor)
     image = Path(target.GetExecutable().fullpath)
-    parts = object_sections(image.read_bytes(), 62, kind=2)
-    tables = read_type_tables(parts[".debug_dew_types"][1]) if ".debug_dew_types" in parts else {}
+    host, machine, layouts = debug_image(image.read_bytes())
+    tables = read_type_tables(layouts)
 
     def frame(suffix):
-        matches = [frame for frame in thread if frame.GetFunctionName() == suffix]
+        matches = [frame for frame in thread if (frame.GetFunctionName() or "").removeprefix("dw_") == suffix]
         expect(len(matches), 1)
         return matches[0]
 
@@ -55,7 +59,9 @@ def check(debugger, mode):
         value = frame.FindVariable(name)
         if not value.IsValid():
             raise AssertionError(f"missing {name!r} in {frame.GetFunctionName()}")
-        namespace, key = handle_type(value.GetTypeName())
+        namespace, key = handle_type(value.GetTypeName().removeprefix("struct "))
+        if host == "windows":
+            value = value.GetChildMemberWithName("handle")
         return tables[namespace], key, value.GetValueAsUnsigned()
 
     def page(frame, name, start, count):
@@ -102,7 +108,7 @@ def check(debugger, mode):
         expect([(item.parent, item.result, item.status) for item in history[-2:]], [(0, 42, 5), (263, 30, 5)])
     elif mode == "task-announced":
         item = thread.GetFrameAtIndex(0)
-        task_id = item.FindRegister("rdi").GetValueAsUnsigned()
+        task_id = integer_argument(machine, item, 0)
         active, _, _ = runtime.tasks()
         task, = (record for record in active if record.id == task_id)
         expect((task.status, task.thread, task.context), (1, 0, 0))
@@ -114,7 +120,7 @@ def check(debugger, mode):
         snapshots["announce_site"] = task.site
     elif mode == "task-entry":
         item = thread.GetFrameAtIndex(0)
-        task_id = item.FindRegister("rdi").GetValueAsUnsigned()
+        task_id = integer_argument(machine, item, 0)
         expect(task_id, snapshots["announced"])
         active, _, _ = runtime.tasks()
         task, = (record for record in active if record.id == task_id)
@@ -133,7 +139,7 @@ def check(debugger, mode):
     elif mode == "checked-failure":
         fault = thread.GetFrameAtIndex(0)
         expect(fault.GetPC(), runtime.fault)
-        expect(fault.FindRegister("edi").GetValueAsUnsigned(), 38)
+        expect(integer_argument(machine, fault, 0) & 0xffffffff, 38)
         site = frame("checked_failure")
         expect(site.GetLineEntry().GetLine(), 3)
         expect(site.FindVariable("before").GetValueAsUnsigned(), 42)

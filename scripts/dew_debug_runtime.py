@@ -105,7 +105,7 @@ class Runtime:
             nested = [record for record in on_thread if record.status == 3 and 0 < cfa < record.boundary]
             if nested:
                 return min(nested, key=lambda record: record.boundary).context
-        tid = self.number(self.state, "state_owner_tid")
+        tid = self.number(self.state, "state_owner_tid", 8)
         owner_boundary = self.number(self.state, "state_owner_boundary", 8)
         if thread == tid and 0 < cfa <= owner_boundary:
             return self.owner
@@ -136,7 +136,7 @@ class Runtime:
     def task_records(self, layout, count, *, joined):
         size = LAYOUT["task_size"]
         base = self.state + LAYOUT[layout]
-        wide = ("id", "parent", "entry", "context", "boundary", "enclosing", "site")
+        wide = ("id", "parent", "entry", "context", "boundary", "thread", "enclosing", "site")
         rows = []
         for start in range(0, count, MAX_PAGE):
             data = self.bytes(base + start * size, min(count - start, MAX_PAGE) * size)

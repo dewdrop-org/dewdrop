@@ -6,7 +6,7 @@ import re
 import subprocess
 import tempfile
 
-from check_native_debug import SETTINGS, SOURCES, build
+from check_native_debug import SETTINGS, SOURCES, build, cli_start, dap_start
 from check_debug_probe import DapClient, TIMEOUT, expect, run
 from dwarf_elf import Binding, Source, source_scopes, validate_scope
 from link_native import ROOT
@@ -34,6 +34,15 @@ def require_values(actual, expected):
         expect(actual.get(name), value)
 
 
+def signed_byte_lane(value):
+    # LLDB can render the same signed-byte lane differently on remote targets.
+    rendered = re.fullmatch(r"0x([0-9a-fA-F]{2})|'\\x([0-9a-fA-F]{2})'", value)
+    if rendered:
+        number = int(rendered[1] or rendered[2], 16)
+        return str(number - 256 if number >= 128 else number)
+    return value
+
+
 def range_model():
     outer = Binding("outer", "U32", 4, 7, 0, 1, 104, 150, -8)
     omitted = Binding("omitted", "U32", 4, 7, 0, 2, 0xFFFFFFFF, 150, -16)
@@ -46,13 +55,13 @@ def range_model():
     expect(child.children[0].bindings[0].ranges, ())
 
 
-def cli_values(lldb, program):
+def cli_values(lldb, program, connect=None):
     actions = (
         *SETTINGS,
         "breakpoint set --file values.dew --line 22",
         "breakpoint set --file values.dew --line 31",
         "breakpoint set --file values.dew --line 33",
-        "run", "frame variable wide", "next", "frame variable",
+        *cli_start(connect), "frame variable wide", "next", "frame variable",
         "step", "frame select 1", "frame variable", "frame select 0",
         "finish", "next", "frame variable returned",
         "continue", "frame variable", "continue", "frame variable", "continue",
@@ -69,6 +78,8 @@ def cli_values(lldb, program):
     expect(old, {"wide": f"({EXACT}, {EXACT})"})
     rendered = {name: f"({', '.join(lanes)})" for name, lanes in VECTORS.items()}
     for values in (before_call, caller):
+        narrow = values.get("narrow", "").removeprefix("(").removesuffix(")").split(", ")
+        values["narrow"] = f"({', '.join(map(signed_byte_lane, narrow))})"
         require_values(values, SCALARS | rendered)
         expect(values.get("returned"), None)
     expect(after_return, {"returned": "67"})
@@ -88,13 +99,12 @@ def dap_variables(client, frame):
             for item in read_variables(client, scope["variablesReference"])}
 
 
-def dap_values(adapter, program):
+def dap_values(adapter, program, connect=None):
     with subprocess.Popen((adapter,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=ROOT) as process:
         client = DapClient(process)
         try:
             client.request("initialize", adapterID="lldb-dap", linesStartAt1=True, columnsStartAt1=True)
-            launch = client.send("launch", program=str(program), cwd=str(ROOT), stopOnEntry=False,
-                                 disableASLR=False, initCommands=SETTINGS)
+            launch = dap_start(client, program, connect)
             client.event("initialized")
             reply = client.request("setBreakpoints", source={"path": str(VALUES)},
                                    breakpoints=[{"line": row} for row in (22, 31, 33)])
@@ -116,14 +126,14 @@ def dap_values(adapter, program):
                 expect(frame["line"], row)
                 return dap_variables(client, frame)
 
-            def lanes(variable, expected):
+            def lanes(variable, expected, decode=str):
                 children = read_variables(client, variable["variablesReference"])
-                expect([child["value"] for child in children], expected)
+                expect([decode(child["value"]) for child in children], expected)
 
             def reported_values(current):
                 require_values({name: item["value"] for name, item in current.items()}, SCALARS)
                 for name, values in VECTORS.items():
-                    lanes(current[name], values)
+                    lanes(current[name], values, signed_byte_lane if name == "narrow" else str)
                 expect(current.get("returned"), None)
 
             original = variables("inspect_values", 22)

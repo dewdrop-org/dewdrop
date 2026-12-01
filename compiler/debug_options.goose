@@ -18,6 +18,7 @@ struct DebugPathMap {
 }
 
 var debug_profile = 0;
+var debug_windows_output = false;
 var seen_debug_options = 0;
 var debug_path_maps: DebugPathMap[>..] = [];
 var debug_path_map_text: u8[>..] = [];
@@ -91,11 +92,14 @@ fn set_debug_option(option: i64, value: const u8[:]) {
 fn require_debug_output_available() {
     let node, slot = find_feature("os");
     let os_name = if node >= 0 { feature_value(feature_nodes[node].keys[slot]) } else { default_output_os };
-    let native_linux_x64 = native_target && native_arch == NativeX64 && !native_fp16 && os_name == "linux";
-    if (debug_inspection() && !native_linux_x64) ||
-       ((debug_profile & 3) != 0 && (!debug_optimization() || !native_linux_x64)) {
+    let native_linux = native_target && !native_fp16 && os_name == "linux";
+    let native_desktop = native_target && !native_fp16 && native_arch != NativeRV64 &&
+                         (os_name == "macos" || os_name == "windows");
+    if (debug_inspection() && !(native_linux || native_desktop)) ||
+       ((debug_profile & 3) != 0 && (!debug_optimization() || !(native_linux || native_desktop))) {
         debug_option_error("requested debug profile is unavailable", "");
     }
+    debug_windows_output = native_desktop && os_name == "windows" && (debug_profile & 3) != 0;
 }
 
 fn debug_optimization() -> bool { return (debug_profile & DebugOpt) != 0; }

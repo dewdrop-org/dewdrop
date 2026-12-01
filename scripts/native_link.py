@@ -46,7 +46,8 @@ def linux_objects(args, work, target, *, tasks=False):
     if inspect:
         write_mutation_wrappers(work)
         flags = ("-DDEW_DEBUG_INSPECT", f"-I{work}", *assembly_constants())
-        sources.append("runtime/linux/debug_inspect.S")
+        inspection = "debug_inspect" if target == "x86_64" else f"debug_inspect_{target}"
+        sources.append(f"runtime/linux/{inspection}.S")
     return [runtime, *assemble_linux(args.clang, target, work, sources, flags=flags)]
 
 

@@ -190,7 +190,8 @@ fn plan_native_debug_events() {
         let local = index - function.first_event;
         native_debug_next[local] = native_debug_heads[event.instruction];
         native_debug_heads[event.instruction] = local;
-        if !native_debug_full() || event.value < 0 || event.binding < 0 || event.block_id < 0 ||
+        if native_arch != NativeX64 || !native_debug_full() ||
+           event.value < 0 || event.binding < 0 || event.block_id < 0 ||
            block_numbers[event.block_id] < 0 { continue; }
         let _, width, _ = native_debug_type(values[event.value].ty);
         if width == 0 || values[event.value].ty == Unit { continue; }
@@ -198,6 +199,22 @@ fn plan_native_debug_events() {
         let definition = values[value].definition;
         if definition >= 0 && emitted_node(definition).op == Removed && !x64_machine_immediate(value) { continue; }
         note_use(value, event.block_id, event.instruction);
+    }
+}
+
+fn risc_debug_note_uses(instruction: i64, block_id: i64) {
+    let function = debug_functions[debug_functions.len - 1];
+    var local = native_debug_heads[instruction];
+    while local >= 0 {
+        let event = debug_events[function.first_event + local];
+        local = native_debug_next[local];
+        if event.block_id != block_id || event.value < 0 || event.binding < 0 { continue; }
+        let value = canonical_value(event.value);
+        let ty = values[value].ty;
+        let _, width, _ = native_debug_type(ty);
+        let definition = values[value].definition;
+        if ty == Unit || width == 0 || (definition >= 0 && emitted_node(definition).op == Removed) { continue; }
+        risc_note_use(value, block_id, instruction);
     }
 }
 
@@ -215,7 +232,8 @@ fn native_debug_begin(frame: i64) -> i64 {
         } else {
             homes += if width == 16 { 2 } else { 1 };
             native_debug_bindings.push(NativeDebugBinding {
-                displacement: -16 - x64_extra_saved_bytes() - frame - homes * 8
+                displacement: if native_arch == NativeX64 { -16 - x64_extra_saved_bytes() - frame - homes * 8 }
+                              else { -risc_debug_frame_header() - homes * 8 }
             });
         }
     }
@@ -261,6 +279,17 @@ fn native_debug_rule(operation: i64, reg: i64 = 0, value: i64 = 0) {
     little(native_debug_records, value, 4);
 }
 
+fn risc_debug_home(value: i64, ty: i64, width: i64, displacement: i64) {
+    let offset = risc_frame + risc_debug_frame_header() + displacement;
+    if width == 16 {
+        let reg = risc_read_vector(value, risc_vector_work(0));
+        risc_vec_mem(reg, risc_sp(), offset, false);
+    } else {
+        let reg = if ty == Unit { risc_zero() } else { risc_read(value, risc_work(0)) };
+        risc_mem(reg, risc_sp(), offset, if width == 8 { 8 } else { 4 }, false);
+    }
+}
+
 fn native_debug_at(instruction: i64, block_id: i64) {
     let function = debug_functions[debug_functions.len - 1];
     var local = native_debug_heads[instruction];
@@ -272,7 +301,8 @@ fn native_debug_at(instruction: i64, block_id: i64) {
             native_debug_line(event.first, if native_debug_entered_source { 1 } else { 3 });
             if native_debug_full() { native_debug_point(event.first); }
             native_debug_entered_source = true;
-            x86::nop(native_text);
+            if native_arch == NativeX64 { x86::nop(native_text); }
+            else { risc_word(if arm_machine() { 0xd503201f } else { 0x13 }); }
         } else if native_debug_full() && event.binding >= 0 {
             if event.kind == DebugLifetimeEnd {
                 native_debug_point(event.first);
@@ -284,12 +314,15 @@ fn native_debug_at(instruction: i64, block_id: i64) {
             let ty = debug_bindings[event.binding].ty;
             let value = canonical_value(event.value);
             let definition = values[value].definition;
+            let immediate = if native_arch == NativeX64 { x64_machine_immediate(value) } else { risc_rematerialize(value) };
             if ty != Unit && (block_numbers[values[value].block_id] < 0 ||
-               (definition >= 0 && emitted_node(definition).op == Removed && !x64_machine_immediate(value))) {
+               (definition >= 0 && emitted_node(definition).op == Removed && !immediate)) {
                 continue;
             }
             let _, width, _ = native_debug_type(ty);
-            if width == 16 {
+            if native_arch != NativeX64 {
+                risc_debug_home(value, ty, width, binding.displacement);
+            } else if width == 16 {
                 read_vector(0, value);
                 invariant(x86::vector_memory(native_text, 0, 5, binding.displacement, true));
             } else {

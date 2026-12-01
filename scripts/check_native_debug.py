@@ -16,19 +16,30 @@ MAIN, BUMP = SOURCES / "main.dew", SOURCES / "bump.dew"
 SETTINGS = ["settings set target.disable-aslr false", "settings set symbols.enable-external-lookup false"]
 
 
-def build(compiler, kind, program, *args, sources=(MAIN, BUMP)):
+def build(compiler, kind, program, *args, sources=(MAIN, BUMP), platform="linux-x86_64"):
     command = [sys.executable, ROOT / "scripts" / "build_debug.py", "--compiler", compiler,
-               "--compiler-kind", kind, "--platform", "linux-x86_64", "--output", program]
+               "--compiler-kind", kind, "--platform", platform, "--output", program]
     for source in sources:
         command.extend(("--source", source))
     run(*command, *args)
 
 
-def cli_check(lldb, program):
+def cli_start(connect):
+    return (connect, "continue") if connect else ("run",)
+
+
+def dap_start(client, program, connect):
+    common = dict(program=str(program), cwd=str(ROOT), stopOnEntry=False, initCommands=SETTINGS)
+    if connect:
+        return client.send("attach", **common, attachCommands=[connect])
+    return client.send("launch", **common, disableASLR=False)
+
+
+def cli_check(lldb, program, connect=None):
     actions = (
         *SETTINGS,
         "breakpoint set -f main.dew -l 2", "breakpoint set -f main.dew -l 6",
-        "run", "frame variable",
+        *cli_start(connect), "frame variable",
         "next", "frame variable",
         "continue", "frame variable",
         "next", "frame variable total",
@@ -84,13 +95,12 @@ def cli_check(lldb, program):
         raise AssertionError("the callee local was visible before initialization")
 
 
-def dap_check(adapter, program):
+def dap_check(adapter, program, connect=None):
     with subprocess.Popen((adapter,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=ROOT) as process:
         client = DapClient(process)
         try:
             client.request("initialize", adapterID="lldb-dap", linesStartAt1=True, columnsStartAt1=True)
-            launch = client.send("launch", program=str(program), cwd=str(ROOT), stopOnEntry=False,
-                                 disableASLR=False, initCommands=SETTINGS)
+            launch = dap_start(client, program, connect)
             client.event("initialized")
             reply = client.request("setBreakpoints", source={"path": str(MAIN)},
                                    breakpoints=[{"line": 2}, {"line": 6}])

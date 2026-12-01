@@ -10,10 +10,14 @@ import subprocess
 import tempfile
 
 from checked_runtime import add_runtime_selection, runtime_compiler
-from dwarf_elf import DEBUG_INSPECT, materialize_dwarf, native_debug_flags
-from link_checked_desktop import add_desktop_options, desktop_objects, link_checked_desktop
+from codeview import CodeView
+from dwarf_elf import (DEBUG_INSPECT, DebugElf, DebugRecords, materialize_dwarf, native_debug_flags,
+                       object_debug_model, validate_debug_model)
+from dwarf_macho import assembly_sections as macho_debug_sections, debug_model as macho_debug_model, unwind_directives
+from link_checked_desktop import add_desktop_options, desktop_objects, desktop_symbols, link_checked_desktop
 from native_link import CALLBACK_HOST, assemble_linux, linux_objects
 from package_link import package_artifact, package_lock
+from windows_unwind import unwind_directives as windows_unwind_directives
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,7 +110,11 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
     _, raw_symbols = parts[".symtab"]
     symbols = list(struct.iter_unpack("<IBBHQQ", raw_symbols))
     prefix = "_" if platform == "macos" else ""
+    static_debug = ".dew.debug" in parts and (native_debug_flags(parts[".dew.debug"][1]) & 3) != 0
+    macho_debug = platform == "macos" and static_debug
+    windows_debug = platform == "windows" and static_debug
     labels = {}
+    function_labels = {}
     defined_names = {}
     globals_ = set()
     for symbol_index, (name_offset, info, _, section, value, _) in enumerate(symbols):
@@ -118,9 +126,11 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
             globals_.add(name)
             labels.setdefault(value, []).append(".globl " + label)
         else:
-            label = f".Ldew_{symbol_index}"
+            label = f"dew_debug_local_{symbol_index}" if macho_debug else f".Ldew_{symbol_index}"
         defined_names[symbol_index] = label
         labels.setdefault(value, []).append(label + ":")
+        if macho_debug:
+            function_labels[value] = label
 
     patches = {}
     for offset, info, addend in struct.iter_unpack("<QQq", relocations):
@@ -151,14 +161,38 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
             else:
                 raise ValueError("unsupported AArch64 relocation")
 
+    directives = {}
+    sections = {}
+    codeview = ()
+    if macho_debug:
+        functions, sections = macho_debug_model(data)
+        directives = unwind_directives(functions)
+    if windows_debug:
+        elf = DebugElf(data)
+        records = DebugRecords(parts[".dew.debug"][1])
+        sources, functions, text_size = object_debug_model(elf, records)
+        if functions or text_size:
+            validate_debug_model(sources, functions, text_size)
+            writer = CodeView(sources, functions, machine, assembly_bytes)
+            codeview = list(writer.assembly(globals_))
+            if layout := records.layout_section(functions):
+                codeview.extend(('.section .dewdbg,"dr"', *assembly_bytes(layout.data)))
+            directives = windows_unwind_directives(functions, text, machine, writer.point)
+            for point, entries in writer.points.items():
+                labels.setdefault(point, []).extend(entries)
     yield ".text"
     yield ".p2align 4"
     pos = 0
-    for point in sorted(labels.keys() | patches.keys()):
+    for point in sorted(labels.keys() | patches.keys() | directives.keys()):
         if not pos <= point <= len(text):
             raise ValueError("overlapping native labels or relocations")
         yield from assembly_bytes(text[pos:point])
+        unwind = directives.get(point, ())
+        if unwind and unwind[0] in (".cfi_endproc", ".seh_endproc"):
+            yield unwind[0]
+            unwind = unwind[1:]
         yield from labels.get(point, ())
+        yield from unwind
         if point in patches:
             instruction, width = patches[point]
             yield instruction
@@ -166,6 +200,8 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
         else:
             pos = point
     yield from assembly_bytes(text[pos:])
+    yield from macho_debug_sections(sections, function_labels, assembly_bytes)
+    yield from codeview
     if runtime_unit:
         return
     yield '.section __DATA_CONST,__const' if platform == "macos" else '.section .rdata,"dr"'
@@ -259,15 +295,17 @@ def native_link(args, work):
     args.native_debug_info = "none"
     args.native_debug_inspect = False
     if ".dew.debug" in parts:
-        if args.platform != "linux-x86_64":
-            raise ValueError("native debug objects require the Linux x86-64 link path")
         # Runtime frames need source lines and unwind rules in the first
         # profile. Full value locations are for the application.
         args.native_debug_info = "line"
         args.native_debug_inspect = bool(native_debug_flags(parts[".dew.debug"][1]) & DEBUG_INSPECT)
-        enriched = work / "application-debug.o"
-        enriched.write_bytes(materialize_dwarf(artifact.read_bytes()))
-        artifact = enriched
+        if host != "linux" and not args.emit_macos_objects:
+            protect_output(desktop_symbols(output, host),
+                           (output, artifact, args.lockfile, runtime_compiler(args), *args.link_object, *providers))
+        if host == "linux":
+            enriched = work / "application-debug.o"
+            enriched.write_bytes(materialize_dwarf(artifact.read_bytes()))
+            artifact = enriched
     if args.emit_macos_objects:
         if host != "macos" or providers or foreign_objects:
             raise ValueError("macOS object bundles require a macOS input without separate foreign objects")

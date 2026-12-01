@@ -164,7 +164,7 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
     if tasks:
         lines.extend(zero("dd_task_state", 2304))
     if inspect:
-        debug_state, debug_descriptor = storage_sections(tasks)
+        debug_state, debug_descriptor = storage_sections(tasks, host)
         lines.extend(debug_state)
     sections = {"macos": ".section __TEXT,__const", "windows": '.section .rdata,"dr"',
                 "linux": ".section .rodata"}

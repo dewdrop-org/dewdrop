@@ -4,6 +4,9 @@ The [Dew DAP service and VS Code extension](dew-debugger.md) add watches,
 compound values, and task inspection. The commands below use stock LLDB and
 lldb-dap to exercise the first slice directly.
 
+The [platform evidence and symbol package guide](debugging-platforms.md)
+records the current AArch64, RV64, macOS and Windows verification.
+
 Build the Dew-written compiler with `just self-host`. Install the matching LLVM 23.1.3 LLDB and lldb-dap tools. The [P0 toolchain record](debugging-p0.md) gives the versions and Linux launch settings used by the tests.
 
 ## Build and run in LLDB

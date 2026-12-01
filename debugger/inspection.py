@@ -6,7 +6,7 @@ import struct
 from debug_runtime_layout import SYMBOL
 from dew_debug_runtime import ArrayValue, InspectionError, Runtime
 from dew_debug_types import handle_type, read_type_tables
-from link_native import object_sections
+from native_image import debug_image
 
 from .evaluate import EvaluationError, Value
 
@@ -15,6 +15,11 @@ SIGNED_TYPES = {"char", "signed char", "short", "int", "long", "long long", "__i
 UNSIGNED_TYPES = {"unsigned char", "unsigned short", "unsigned int", "unsigned long",
                   "unsigned long long", "unsigned __int128"}
 FLOAT_NAMES = {"float": "F32", "double": "F64", "__fp16": "F16"}
+INTEGER_ARGUMENTS = {62: ("rdi", "rsi"), 183: ("x0", "x1"), 243: ("a0", "a1")}
+
+
+def integer_argument(machine, frame, index):
+    return frame.FindRegister(INTEGER_ARGUMENTS[machine][index]).GetValueAsUnsigned()
 
 
 class Handles:
@@ -44,8 +49,8 @@ class Inspector:
         self.lldb = lldb
         self.target = target
         self.program = Path(program)
-        parts = object_sections(self.program.read_bytes(), 62, kind=2)
-        self.layouts = read_type_tables(parts[".debug_dew_types"][1]) if ".debug_dew_types" in parts else {}
+        self.host, self.machine, layouts = debug_image(self.program.read_bytes())
+        self.layouts = read_type_tables(layouts)
         self.reads = 0
         self.bytes_read = 0
         self.read_limit = 0
@@ -69,6 +74,9 @@ class Inspector:
             raise OSError(error.GetCString())
         return data
 
+    def argument(self, frame, index):
+        return integer_argument(self.machine, frame, index)
+
     def start(self):
         self.reset()
         symbols = self.target.FindSymbols(SYMBOL)
@@ -85,7 +93,7 @@ class Inspector:
         type_name = source.GetTypeName() or "unknown"
         if source.GetError().Fail():
             raise InspectionError(source.GetError().GetCString() or "Dew value unavailable")
-        if handle := handle_type(type_name):
+        if handle := handle_type(type_name.removeprefix("struct ")):
             if self.runtime is None:
                 raise InspectionError("Dew checked value needs an inspection build")
             namespace, key = handle
@@ -93,7 +101,7 @@ class Inspector:
             if layouts is None or key not in layouts:
                 raise InspectionError("Dew checked value type table is missing")
             context = self.runtime.context(frame.GetThread().GetThreadID(), frame.GetCFA())
-            raw = self.unsigned(source)
+            raw = self.unsigned(source.GetChildMemberWithName("handle") if self.host == "windows" else source)
             return self.checked(context, layouts, key, self.runtime.value(context, layouts, key, raw))
         canonical = source.GetType().GetCanonicalType().GetName() or type_name
         width = source.GetByteSize()

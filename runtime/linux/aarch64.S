@@ -6,6 +6,10 @@ _start:
     mov x30, xzr
     adr x9, .Lmain_tls
     msr tpidr_el0, x9
+#if defined(DEW_DEBUG_INSPECT)
+    mov x0, sp
+    bl dd_debug_root_enter
+#endif
     ldr x0, [sp]
     add x1, sp, #8
     bl dd_main

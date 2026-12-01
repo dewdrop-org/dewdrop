@@ -1,4 +1,4 @@
-"""Encode Dew's Linux x86-64 source model as relocatable DWARF 5."""
+"""Encode Dew's native source model as relocatable DWARF 5."""
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
@@ -13,6 +13,23 @@ SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
 RELA = struct.Struct("<QQq")
 DEBUG_INSPECT = 8
+
+
+@dataclass(frozen=True)
+class Architecture:
+    stack: int
+    return_address: int
+    entry_cfa: int
+    frame_base: int
+    absolute64: int
+    absolute32: int
+
+
+ARCHITECTURES = {
+    62: Architecture(7, 16, 8, 0x56, 1, 10),       # x86-64: RBP-relative locations
+    183: Architecture(31, 30, 0, 0x9C, 257, 258),   # AArch64: DW_OP_call_frame_cfa
+    243: Architecture(2, 1, 0, 0x9C, 2, 1),         # RV64: DW_OP_call_frame_cfa
+}
 
 
 def native_debug_flags(data):
@@ -193,9 +210,11 @@ VECTOR_ELEMENTS = {
 }
 
 
-def abbreviations():
+def abbreviations(*, address_base=False):
     out = Section()
     for code, (tag, children, attributes) in enumerate(ABBREVIATIONS, start=1):
+        if code == 1 and address_base:
+            attributes += ((0x73, 0x17),)  # DW_AT_addr_base / DW_FORM_sec_offset
         out.uleb(code)
         out.uleb(tag)
         out.put(children)
@@ -359,7 +378,7 @@ def dwarf_list():
     return out
 
 
-def debug_info(sources, functions):
+def debug_info(sources, functions, architecture, *, address_base=False):
     info = Section()
     info.word(0)
     info.word(5, 2)
@@ -371,6 +390,8 @@ def debug_info(sources, functions):
     info.reference(".debug_line")
     info.address(functions[0].first)
     info.word(functions[-1].end - functions[0].first)
+    if address_base:
+        info.reference(".debug_addr", 8)
 
     types = {}
     for fn in functions:
@@ -388,7 +409,7 @@ def debug_info(sources, functions):
         info.uleb(fn.line)
         info.address(fn.first)
         info.word(fn.end - fn.first)
-        info.put(1, 0x56)  # DW_OP_reg6, x86-64 RBP
+        info.put(1, architecture.frame_base)
         if has_bindings:
             write_scope(info, locations, ranges, types, fn.scope, subprogram=True)
     info.put(0)
@@ -398,13 +419,16 @@ def debug_info(sources, functions):
     return info, locations, ranges
 
 
-def debug_frames(functions):
+def debug_frames(functions, architecture):
     out = Section()
     out.word(0)
     out.word(0xFFFFFFFF)
-    out.put(4, 0, 8, 0, 1, 0x78, 16)
-    # DW_CFA_def_cfa RSP+8, DW_CFA_offset RIP -8.
-    out.put(0x0C, 7, 8, 0x90, 1)
+    out.put(4, 0, 8, 0, 1, 0x78, architecture.return_address)
+    out.put(0x0C, architecture.stack, architecture.entry_cfa)
+    if architecture.entry_cfa:
+        out.put(0x80 | architecture.return_address, 1)
+    else:
+        out.put(8, architecture.return_address)  # DW_CFA_same_value, live link register
     while out.tell() % 8:
         out.put(0)
     out.finish_length(0)
@@ -429,14 +453,22 @@ def debug_frames(functions):
                 out.uleb(rule.reg)
                 out.uleb(rule.value)
             elif rule.operation == 0x80:  # offset from CFA, given in bytes
-                if rule.reg >= 64 or rule.value < 0 or rule.value % 8:
-                    raise ValueError("invalid x86-64 saved register rule")
-                out.put(rule.operation | rule.reg)
+                if not 0 <= rule.reg < 128 or rule.value < 0 or rule.value % 8:
+                    raise ValueError("invalid native saved register rule")
+                if rule.reg < 64:
+                    out.put(rule.operation | rule.reg)
+                else:
+                    out.put(5)  # DW_CFA_offset_extended
+                    out.uleb(rule.reg)
                 out.uleb(rule.value // 8)
             elif rule.operation == 0xC0:  # restore
-                if rule.reg >= 64:
-                    raise ValueError("invalid x86-64 restored register")
-                out.put(rule.operation | rule.reg)
+                if not 0 <= rule.reg < 128:
+                    raise ValueError("invalid native restored register")
+                if rule.reg < 64:
+                    out.put(rule.operation | rule.reg)
+                else:
+                    out.put(6)  # DW_CFA_restore_extended
+                    out.uleb(rule.reg)
             elif rule.operation in (0x0A, 0x0B):  # remember_state, restore_state
                 out.put(rule.operation)
             else:
@@ -484,7 +516,7 @@ def validate_scope(scope, sources, parent, depth=0):
         validate_scope(child, sources, intervals, depth + 1)
 
 
-def debug_sections(sources, functions, text_size):
+def validate_debug_model(sources, functions, text_size):
     if not sources or not functions:
         raise ValueError("native debug information has no sources or functions")
     previous = 0
@@ -504,16 +536,29 @@ def debug_sections(sources, functions, text_size):
                 raise ValueError("invalid native call frame rule address")
             pc = rule.pc
         validate_scope(fn.scope, sources, ((fn.first, fn.end),))
-    info, locations, ranges = debug_info(sources, functions)
+
+
+def debug_sections(sources, functions, text_size, machine, *, address_base=False):
+    validate_debug_model(sources, functions, text_size)
+    architecture = ARCHITECTURES[machine]
+    info, locations, ranges = debug_info(sources, functions, architecture, address_base=address_base)
     sections = {
-        ".debug_abbrev": abbreviations(),
+        ".debug_abbrev": abbreviations(address_base=address_base),
         ".debug_info": info,
         ".debug_line": line_table(sources, functions),
         ".debug_loclists": locations,
-        ".debug_frame": debug_frames(functions),
+        ".debug_frame": debug_frames(functions, architecture),
     }
     if ranges.tell() > 12:
         sections[".debug_rnglists"] = ranges
+    if address_base:
+        addresses = Section()
+        addresses.word(0)
+        addresses.word(5, 2)
+        addresses.put(8, 0)
+        addresses.address(functions[0].first)
+        addresses.finish_length(0)
+        sections[".debug_addr"] = addresses
     return sections
 
 
@@ -524,8 +569,9 @@ class DebugElf:
         self.data = bytearray(data)
         self.header = list(ELF_HEADER.unpack_from(data))
         identity, kind, machine = self.header[:3]
-        if identity[:7] != b"\x7fELF\x02\x01\x01" or kind != 1 or machine != 62:
-            raise ValueError("Dew native DWARF requires x86-64 ELF relocatable input")
+        if identity[:7] != b"\x7fELF\x02\x01\x01" or kind != 1 or machine not in ARCHITECTURES:
+            raise ValueError("Dew native DWARF requires a supported ELF64 relocatable input")
+        self.machine = machine
         headers = self.header[6]
         entry_size, count, self.string_index = self.header[11:]
         if entry_size != SECTION_HEADER.size or not 0 < self.string_index < count:
@@ -629,7 +675,8 @@ class DebugElf:
             if section.fixups:
                 table = bytearray()
                 for fixup in section.fixups:
-                    kind = 1 if fixup.width == 8 else 10  # R_X86_64_64 or R_X86_64_32
+                    architecture = ARCHITECTURES[self.machine]
+                    kind = architecture.absolute64 if fixup.width == 8 else architecture.absolute32
                     info = (symbol_index[fixup.section] << 32) | kind
                     table.extend(RELA.pack(fixup.offset, info, fixup.value))
                 relocs = self.add(".rela" + name, kind=4, alignment=8, link=symtab,
@@ -645,7 +692,7 @@ class DebugElf:
 def add_dwarf(data, sources, functions):
     elf = DebugElf(data)
     text_size = elf.sections[elf.by_name[".text"]][5]
-    return elf.extend(debug_sections(sources, functions, text_size))
+    return elf.extend(debug_sections(sources, functions, text_size, elf.machine))
 
 
 class DebugRecords:
@@ -909,6 +956,26 @@ def source_scopes(first, end, declarations, anchors, changes):
     return root
 
 
+def object_debug_model(elf, records):
+    sources = records.sources()
+    linkage = elf.linkage_names()
+    functions = []
+    while records.offset < len(records.data):
+        functions.append(records.function(linkage))
+    text_size = elf.sections[elf.by_name[".text"]][5]
+    return sources, functions, text_size
+
+
+def object_debug_sections(elf, records, *, address_base=False):
+    sources, functions, text_size = object_debug_model(elf, records)
+    if not functions and not text_size:
+        return functions, {}
+    sections = debug_sections(sources, functions, text_size, elf.machine, address_base=address_base)
+    if layouts := records.layout_section(functions):
+        sections[".debug_dew_types"] = layouts
+    return functions, sections
+
+
 def materialize_dwarf(data, *, wrap=()):
     elf = DebugElf(data)
     index = elf.by_name.get(".dew.debug")
@@ -922,15 +989,5 @@ def materialize_dwarf(data, *, wrap=()):
         if records.offset != len(records.data):
             raise ValueError("inspection-only Dew marker contains unexpected static debug records")
         return elf.extend({})
-    sources = records.sources()
-    linkage = elf.linkage_names()
-    functions = []
-    while records.offset < len(records.data):
-        functions.append(records.function(linkage))
-    text_size = elf.sections[elf.by_name[".text"]][5]
-    if not functions and not text_size:
-        return data
-    sections = debug_sections(sources, functions, text_size)
-    if layouts := records.layout_section(functions):
-        sections[".debug_dew_types"] = layouts
-    return elf.extend(sections)
+    _, sections = object_debug_sections(elf, records)
+    return elf.extend(sections) if sections else data

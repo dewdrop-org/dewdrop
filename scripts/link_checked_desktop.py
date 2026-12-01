@@ -3,13 +3,17 @@
 import platform
 from pathlib import Path
 import subprocess
+import shutil
 
 from checked_runtime import ROOT, CHECKED, FOUNDATION, compile_checked, native_storage
+from debug_runtime_layout import MUTATION_ENTRIES, assembly_constants, write_mutation_wrappers
+from dwarf_elf import DebugElf
 from native_link import CALLBACK_HOST, C_FLAGS
 
 
 def add_desktop_options(parser):
     parser.add_argument("--macos-sdk", type=Path, help="use this macOS SDK for a Dew desktop link")
+    parser.add_argument("--dsymutil", default="dsymutil", help="build the macOS debug symbol bundle")
     parser.add_argument("--llvm-dlltool", default="llvm-dlltool", help="build the kernel32 import library")
 
 
@@ -23,14 +27,20 @@ def desktop_objects(args, work, arch, artifact, translate, *, tasks=False):
     machine = 62 if arch == "x86_64" else 183
     triple = f"{arch}-apple-macos12" if macho else f"{arch}-windows-gnu"
     runtime = compile_checked(args, work, arch, host, tasks=tasks)
+    inspect = getattr(args, "native_debug_inspect", False)
+    runtime_data = runtime.read_bytes()
+    if inspect:
+        elf = DebugElf(runtime_data)
+        elf.wrap_functions((*MUTATION_ENTRIES, "dd_main"))
+        runtime_data = elf.extend({})
     program_source = work / "program.S"
     program_source.write_text("\n".join(translate(
         artifact.read_bytes(), machine, host, args.fixture_host, args.compiler_host)) + "\n",
         encoding="utf-8")
     runtime_source = work / "runtime.S"
     runtime_source.write_text("\n".join(translate(
-        runtime.read_bytes(), machine, host, runtime_unit=True)) + "\n", encoding="utf-8")
-    storage = native_storage(work, host, compiler_host=args.compiler_host, tasks=tasks)
+        runtime_data, machine, host, runtime_unit=True)) + "\n", encoding="utf-8")
+    storage = native_storage(work, host, compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)
     sources = [program_source, runtime_source, storage,
                CHECKED / "desktop_entry.S", ROOT / "runtime" / "bridge.S"]
     if not macho:
@@ -44,6 +54,10 @@ def desktop_objects(args, work, arch, artifact, translate, *, tasks=False):
         defines.append("-DDEW_COMPILER_HOST")
     if tasks:
         defines.append("-DDEW_TASKS")
+    if inspect:
+        write_mutation_wrappers(work, desktop=host)
+        defines.extend((f"-I{work}", *assembly_constants()))
+        sources.append(CHECKED / "desktop_debug.S")
     objects = []
     for source in sources:
         obj = work / f"{source.stem}.obj"
@@ -73,6 +87,10 @@ def link_macos_objects(args, arch, sdk, inputs, output):
                 *inputs, "-lSystem", "-o", output)
 
 
+def desktop_symbols(output, host):
+    return output.with_name(output.name + ".dSYM") if host == "macos" else output.with_suffix(".pdb")
+
+
 def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects, *,
                          translate, verify_providers, tasks=False):
     host = args.platform.split("-", 1)[0]
@@ -83,10 +101,24 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
     output = args.output.resolve()
     if host == "macos":
         link_macos_objects(args, arch, sdk, inputs, output)
+        if getattr(args, "native_debug_info", "none") != "none":
+            command(args.dsymutil, output, "-o", desktop_symbols(output, host))
         return
 
     library = work / "kernel32.lib"
     command(args.llvm_dlltool, "-m", "arm64" if arch == "aarch64" else "i386:x86-64",
             "-d", FOUNDATION / "kernel32.def", "-l", library)
+    if getattr(args, "native_debug_info", "none") != "none":
+        staged = Path("linked") / output.name
+        symbols = desktop_symbols(staged, host)
+        (work / staged.parent).mkdir()
+        debug = ("/debug:full", "/Brepro", f"/pdb:{symbols}", "/pdbaltpath:%_PDB%",
+                 "/pdbsourcepath:/dew-build")
+        staged_inputs = tuple(path.relative_to(work) if path.is_relative_to(work) else path for path in inputs)
+        subprocess.run((args.lld, "-flavor", "link", "/entry:mainCRTStartup", "/subsystem:console",
+                        "/nodefaultlib", f"/out:{staged}", *debug, *staged_inputs, library.name), cwd=work, check=True)
+        shutil.move(work / symbols, desktop_symbols(output, host))
+        shutil.move(work / staged, output)
+        return
     command(args.lld, "-flavor", "link", "/entry:mainCRTStartup", "/subsystem:console",
             "/nodefaultlib", f"/out:{output}", *inputs, library)

@@ -29,11 +29,15 @@ function options(root) {
 
 function buildTask(extension, folder, configuration, name) {
   const root = checkout(extension, configuration);
+  const linuxArch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
+  if (process.platform !== 'linux' || !linuxArch) {
+    throw new Error('The Dew debug build task requires a supported Linux host.');
+  }
   const compilerKind = configuration.compilerKind || 'dew';
   const compilerName = compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew';
   const compiler = configuration.compiler ? workspacePath(folder, configuration.compiler) : path.join(root, 'build', compilerName);
   const args = [path.join(root, 'scripts', 'build_debug.py'), '--compiler', compiler,
-    '--compiler-kind', compilerKind, '--platform', 'linux-x86_64', '--output', workspacePath(folder, configuration.program),
+    '--compiler-kind', compilerKind, '--platform', `linux-${linuxArch}`, '--output', workspacePath(folder, configuration.program),
     '--debug-runtime', configuration.runtimeInspection === false ? 'off' : 'inspect'];
   for (const source of configuration.sources) {
     args.push('--source', workspacePath(folder, source));
