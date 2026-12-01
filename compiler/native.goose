@@ -1108,7 +1108,7 @@ fn native_object() {
         }
     }
     let imports_name = if imports.len != 0 { string_entry(native_sections, ".dew.extern") } else { 0 };
-    let debug_name = if native_debug_enabled() { string_entry(native_sections, ".dew.debug") } else { 0 };
+    let debug_name = if native_debug_payload.len != 0 { string_entry(native_sections, ".dew.debug") } else { 0 };
 
     // ELF64 little-endian relocatable object.
     artifact.append([127, 69, 76, 70, 2, 1, 1]);

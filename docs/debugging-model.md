@@ -6,7 +6,7 @@ The [debugging plan](../dewdrop-debugging-plan.pdf) separates compiler source me
 
 Both drivers recognize `--debug-info=none|line|full`, `-g`, `--opt=release|debug`, `--debug-runtime=off|inspect`, and repeated `--debug-prefix-map OLD=NEW`. Value options accept both separate arguments and equals forms. The default profile remains `--opt=release --debug-info=none --debug-runtime=off`. Debug optimization keeps source calls and parameters in the compiler model and skips transformations such as loop versioning, alias-driven folding, and cross-block threading where they would move or erase source locations. Operand normalization and control-flow validation still run.
 
-P1 qualified `--opt=debug` application execution on Linux x86-64 before the DWARF writer was added. The Dew driver checks the source model through retained-tape reload. The bootstrap can check it directly with `--check -g`. Runtime inspection remains unavailable until the runtime and debugger service packages.
+P1 qualified `--opt=debug` application execution on Linux x86-64 before the DWARF writer was added. The Dew driver checks the source model through retained-tape reload. The bootstrap can check it directly with `--check -g`. The [Linux inspection runtime](debugging-runtime.md) uses a separate build option.
 
 ## Source identity
 
@@ -47,7 +47,9 @@ Work-in-progress failures were attributed to the compiler or test harness. Compi
 ## Native debug object records
 
 For Linux x86-64, the debug object contains a `.dew.debug` section headed by
-`DEWDBG02` and a one-byte debug level (`1` for line, `2` for full). All words
+`DEWDBG02` and a one-byte debug profile. Bits zero and one select none, line,
+or full. Bit three requests runtime inspection. A marker with only bit three
+set carries no static source or function records. All words
 in the following records are little-endian U32s. A string is a word byte
 count followed by its UTF-8 bytes. File numbers start at zero, source lines
 and columns start at one, and code addresses are `.text` offsets. An end
@@ -78,22 +80,28 @@ uses relocatable `.debug_rnglists` for disjoint block ranges. A binding with
 no machine home has an empty location list. The frame base for a Debug
 profile Linux x86-64 function is RBP.
 
-The aggregate kinds are structure (1), variant (2), and tuple (3). Each
+The aggregate kinds are structure (1), variant (2), and tuple (3). Kind 4
+describes an owned array, kind 5 an array view, and kind 6 a checked reference.
+Their one field describes the element. Kind 7 describes a code page or lease,
+and kind 8 a root record. Kinds 7 and 8 carry an additional selector word after
+the form count, for the lease flag or root ordinal. Each
 type record has a word count of forms followed by each form's name string
 and word field count. A variant tag is the zero-based form index in its
 first U32. A field stores its name, byte offset, encoding, byte width,
 optional nested aggregate type ID, and an indirect flag for recursive
 checked storage. Zero-width nested types are permitted. Unnamed fields take
 their element index. Integers, Boolean values and floats use their DWARF
-encodings. Binding encoding 256 identifies a four-byte checked handle.
+encodings. Binding encoding 256 identifies a checked handle. Array views and
+element references use eight bytes. The other checked handles use four bytes.
 Field encoding 0 identifies a nested aggregate. Field encoding 257 reserves
-an opaque checked value for runtime inspection.
+an opaque checked value. Field encoding 258 identifies a field with its own
+checked handle and type ID.
 
 The linker emits compound locally stored values as `DewHandle_<namespace>_<id>`
-typedefs of U32 and records logical type data in `.debug_dew_types`. Each
+typedefs of U32 or U64 and records logical type data in `.debug_dew_types`. Each
 table starts with `DEWTYP01`, a little-endian U32 JSON byte count, and the
 table JSON. The namespace is derived from the input debug model and keys the
 layouts to the correct object when the linker concatenates several tables.
 The packed-value decoder accepts bounded bytes supplied by the debugger and
-checks each enum tag before selecting the active payload. Resolving the
-checked handle to live storage belongs to the runtime inspection package.
+checks each enum tag before selecting the active payload. The [runtime reader](debugging-runtime.md)
+resolves live storage through the owning context.

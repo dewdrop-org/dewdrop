@@ -12,6 +12,19 @@ ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
 RELA = struct.Struct("<QQq")
+DEBUG_INSPECT = 8
+
+
+def native_debug_flags(data):
+    if len(data) < 9 or data[:8] not in (b"DEWDBG01", b"DEWDBG02"):
+        raise ValueError("unrecognized Dew native debug model")
+    flags = data[8]
+    level = flags & 3
+    if flags & ~(3 | DEBUG_INSPECT) or level == 3 or flags == 0:
+        raise ValueError("unrecognized Dew native debug profile")
+    if data[:8] == b"DEWDBG01" and flags & DEBUG_INSPECT:
+        raise ValueError("Dew native debug model version 1 has no inspection profile")
+    return flags
 
 
 @dataclass(frozen=True)
@@ -269,7 +282,7 @@ def write_type(info, types, key):
         info.word(types[element])
         info.put(width, 9, width // element[1], 0)
     elif encoding == 256:
-        underlying = ("U32", 4, 7)
+        underlying = ("U32", 4, 7) if width == 4 else ("U64", 8, 7)
         write_type(info, types, underlying)
         types[key] = info.tell()
         info.put(11)
@@ -458,7 +471,7 @@ def validate_scope(scope, sources, parent, depth=0):
     for binding in scope.bindings:
         is_vector = binding.encoding == 0 and binding.width == 16 and binding.type_name in VECTOR_ELEMENTS
         is_scalar = binding.encoding in (2, 4, 5, 7) and binding.width in (1, 2, 4, 8)
-        is_handle = binding.encoding == 256 and binding.width == 4 and binding.layout != 0
+        is_handle = binding.encoding == 256 and binding.width in (4, 8) and binding.layout != 0
         is_unit = binding.encoding == 128 and binding.width == 1 and binding.type_name == "Unit"
         if (not 0 <= binding.file < len(sources) or binding.line < 1 or
                 not (is_vector or is_scalar or is_handle or is_unit) or binding.displacement >= 0):
@@ -543,6 +556,27 @@ class DebugElf:
                 result[value] = string_table[name:string_table.index(0, name)].decode("utf-8")
         return result
 
+    def wrap_functions(self, names):
+        symtab = self.by_name[".symtab"]
+        strtab = self.sections[symtab][6]
+        strings = bytearray(self.contents(strtab))
+        table = bytearray(self.contents(symtab))
+        pending = set(names)
+        for index, (name, info, other, section, _, length) in enumerate(SYMBOL.iter_unpack(table)):
+            if not name or info != 0x12 or section != self.by_name[".text"] or not length:
+                continue
+            label = strings[name:strings.index(0, name)].decode("utf-8")
+            if label in pending:
+                symbol = index * SYMBOL.size
+                struct.pack_into("<I", table, symbol, len(strings))
+                table[symbol + 5] = (other & ~3) | 2  # STV_HIDDEN
+                strings.extend(f"dew_debug_impl_{label}\0".encode("ascii"))
+                pending.remove(label)
+        if pending:
+            raise ValueError(f"Dew inspection wrappers lack runtime functions: {', '.join(sorted(pending))}")
+        self.replace(symtab, table)
+        self.replace(strtab, strings)
+
     def append_data(self, data, alignment):
         self.data.extend(bytes((-len(self.data)) % alignment))
         offset = len(self.data)
@@ -618,15 +652,12 @@ class DebugRecords:
     def __init__(self, data):
         self.data = data
         self.offset = 0
+        self.flags = native_debug_flags(data)
         magic = self.take(8)
-        if magic not in (b"DEWDBG01", b"DEWDBG02"):
-            raise ValueError("unrecognized Dew native debug model")
         self.source_ranges = magic == b"DEWDBG02"
         self.layout_namespace = hashlib.sha256(data).hexdigest()[:16] if self.source_ranges else ""
         self.layouts = {}
-        level = self.byte()
-        if level not in (1, 2):
-            raise ValueError("unrecognized Dew native debug level")
+        self.byte()
 
     def take(self, count):
         end = self.offset + count
@@ -659,45 +690,65 @@ class DebugRecords:
         key, kind, size = self.words(3)
         name = self.string()
         count, = self.words(1)
-        if key == 0 or kind not in (1, 2, 3) or size > 1024 or size % 4 or count > 256:
+        if key == 0 or not 1 <= kind <= 8 or size > 2097152 or count > 256:
             raise ValueError("invalid Dew aggregate type")
+        if kind <= 6 and (size > 1024 or size % 4) or kind == 7 and size != 0 or kind == 8 and not size:
+            raise ValueError("invalid Dew type extent")
         if kind == 2 and (not name or not count or size < 4) or kind != 2 and count != 1:
             raise ValueError("invalid Dew aggregate form count")
+        detail = None
+        if kind in (7, 8):
+            detail, = self.words(1)
+            if detail >= (2 if kind == 7 else 8):
+                raise ValueError("invalid Dew checked type selector")
         forms = []
         for _ in range(count):
             form = self.string()
             fields, = self.words(1)
-            if fields > 256 or (bool(form) != (kind == 2)):
+            if (fields > 256 or bool(form) != (kind == 2) or
+                    (4 <= kind <= 6 and (fields != 1 or size not in (4, 8))) or kind == 7 and fields):
                 raise ValueError("invalid Dew aggregate fields")
             members = []
             end = 4 if kind == 2 else 0
             for index in range(fields):
                 field_name = self.string() or str(index)
                 offset, encoding, width, nested, flags = self.words(5)
-                if (offset < end or offset % 4 or width > size - offset or
+                if ((kind != 8 and (offset < end or offset % 4)) or width > size - offset or
                         flags not in (0, 1) or flags and (width != 4 or nested == 0) or
-                        (encoding == 0) != bool(nested) or
-                        encoding not in (0, 2, 4, 5, 7, 128, 257) or (not nested and width not in (1, 2, 4, 8))):
+                        (encoding in (0, 258)) != bool(nested) or
+                        encoding not in (0, 2, 4, 5, 7, 128, 257, 258) or
+                        (encoding != 0 and width not in (1, 2, 4, 8))):
                     raise ValueError("invalid Dew aggregate field layout")
                 members.append({"name": field_name, "offset": offset, "encoding": encoding,
                                 "size": width, "type": nested, "indirect": bool(flags)})
                 end = offset + width
+            if kind == 8:
+                end = 0
+                for member in sorted(members, key=lambda field: field["offset"]):
+                    if member["offset"] < end:
+                        raise ValueError("overlapping Dew root fields")
+                    end = member["offset"] + member["size"]
             forms.append({"name": form, "fields": members})
         layout = {"name": name, "kind": kind, "size": size, "forms": forms}
+        if detail is not None:
+            layout["selector"] = detail
         if self.layouts.setdefault(key, layout) != layout:
             raise ValueError("conflicting layouts for one Dew type identity")
 
     def layout_section(self, functions):
         for fn in functions:
             for binding in all_bindings(fn.scope):
-                if binding.layout and binding.layout not in self.layouts:
-                    raise ValueError("Dew local references a missing aggregate type")
+                if binding.layout:
+                    layout = self.layouts.get(binding.layout)
+                    if layout is None or binding.width != (8 if layout["kind"] in (5, 6) else 4):
+                        raise ValueError("Dew local references an incompatible checked type")
         for layout in self.layouts.values():
             for form in layout["forms"]:
                 for field in form["fields"]:
                     if field["type"]:
                         nested = self.layouts.get(field["type"])
-                        if nested is None or (not field["indirect"] and nested["size"] != field["size"]):
+                        if nested is None or (field["encoding"] == 0 and not field["indirect"] and
+                                              nested["size"] != field["size"]):
                             raise ValueError("Dew aggregate references an incompatible member type")
         if not self.layouts:
             return None
@@ -858,12 +909,19 @@ def source_scopes(first, end, declarations, anchors, changes):
     return root
 
 
-def materialize_dwarf(data):
+def materialize_dwarf(data, *, wrap=()):
     elf = DebugElf(data)
     index = elf.by_name.get(".dew.debug")
     if index is None:
         raise ValueError("Dew ELF object has no native debug model")
     records = DebugRecords(elf.contents(index))
+    if wrap:
+        elf.wrap_functions(wrap)
+    elf.sections[index][2] |= 0x80000000  # SHF_EXCLUDE, the link uses standard DWARF.
+    if (records.flags & 3) == 0:
+        if records.offset != len(records.data):
+            raise ValueError("inspection-only Dew marker contains unexpected static debug records")
+        return elf.extend({})
     sources = records.sources()
     linkage = elf.linkage_names()
     functions = []
@@ -872,7 +930,6 @@ def materialize_dwarf(data):
     text_size = elf.sections[elf.by_name[".text"]][5]
     if not functions and not text_size:
         return data
-    elf.sections[index][2] |= 0x80000000  # SHF_EXCLUDE, the link uses standard DWARF.
     sections = debug_sections(sources, functions, text_size)
     if layouts := records.layout_section(functions):
         sections[".debug_dew_types"] = layouts

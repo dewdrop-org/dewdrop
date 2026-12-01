@@ -10,6 +10,7 @@ import tempfile
 from types import SimpleNamespace
 
 from build_self_host import write_debug_source_package
+from debug_runtime_layout import MAGIC as RUNTIME_DEBUG_MAGIC
 from link_native import ROOT, named_providers, object_sections, protect_output
 
 
@@ -59,6 +60,8 @@ def build(args):
         note = linked[".note.gnu.build-id"][1]
         if len(note) != 36 or struct.unpack_from("<III4s", note) != (4, 20, 3, b"GNU\0"):
             raise ValueError("linked ELF has an invalid GNU build ID")
+        if args.debug_runtime == "inspect" and RUNTIME_DEBUG_MAGIC not in linked[".rodata"][1]:
+            raise ValueError("linked ELF is missing its Dew runtime inspection descriptor")
         os.replace(program, output)
 
 
@@ -71,7 +74,7 @@ def main():
     parser.add_argument("--source", action="append", required=True, type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--debug-info", choices=("line", "full"), default="full")
-    parser.add_argument("--debug-runtime", choices=("off",), default="off")
+    parser.add_argument("--debug-runtime", choices=("off", "inspect"), default="off")
     parser.add_argument("--debug-prefix-map", action="append", default=[], metavar="OLD=NEW")
     parser.add_argument("--link-object", action="append", type=Path, default=[])
     parser.add_argument("--lockfile", type=Path)

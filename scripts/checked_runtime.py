@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from build_self_host import write_debug_source_package
+from debug_runtime_layout import dew_layout, storage_sections
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +40,8 @@ def runtime_compiler(args):
 
 
 def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
+    cache = ROOT / "build" / "cache" / "dew-runtime"
+    cache.mkdir(parents=True, exist_ok=True)
     files = [FOUNDATION / "unit.dew"]
     if host != "wasm":
         files.append(FOUNDATION / "native_memory.dew")
@@ -61,16 +64,25 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
     if tasks:
         files.extend((CHECKED / "tasks.dew", CHECKED / f"tasks_{host}.dew"))
+    inspect = getattr(args, "native_debug_inspect", False)
+    if inspect:
+        files.append(CHECKED / "debug_inspect.dew")
+        if tasks:
+            files.extend((CHECKED / "debug_tasks.dew", CHECKED / "tasks_inspect.dew", dew_layout(cache)))
     suffix = ".wasm" if host == "wasm" else ".o"
     options = [f"-Dtarget={target}", f"-Dvectors_enabled={args.vectors_enabled}"]
     if host != "wasm":
         options.append(f"-Dos={host}")
     if tasks:
         options.append("-Dtasks_enabled=true")
+    if inspect:
+        options.append("-Ddebug_inspection=true")
     debug_info = getattr(args, "native_debug_info", "none")
     if debug_info != "none":
         options.extend(("--opt=debug", f"--debug-info={debug_info}", "--debug-runtime=off"))
         options.extend(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)
+        if inspect and tasks:
+            options.append(f"--debug-prefix-map={files[-1].parent}=<dew-generated>")
     compiler = runtime_compiler(args)
     source_text = [path.read_bytes() for path in files]
     digest = hashlib.sha256(Path(__file__).read_bytes())
@@ -81,8 +93,6 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
     digest.update("\0".join(options).encode())
     for path, contents in zip(files, source_text, strict=True):
         digest.update(b"\0" + os.fsencode(path.relative_to(ROOT)) + b"\0" + contents)
-    cache = ROOT / "build" / "cache" / "dew-runtime"
-    cache.mkdir(parents=True, exist_ok=True)
     artifact = cache / f"{host}-{target}-{digest.hexdigest()}{suffix}"
     magic = b"\0asm" if host == "wasm" else b"\x7fELF"
     if artifact.is_file():
@@ -132,7 +142,7 @@ def compiler_records():
     return strings(json.loads((DRIVER / "text.json").read_text(encoding="ascii")), 128)
 
 
-def native_storage(work, host, *, compiler_host=False, tasks=False):
+def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=False):
     prefix = "_" if host == "macos" else ""
 
     def data(symbol, contents):
@@ -153,10 +163,15 @@ def native_storage(work, host, *, compiler_host=False, tasks=False):
         lines.extend(zero("dh_options", 512))
     if tasks:
         lines.extend(zero("dd_task_state", 2304))
+    if inspect:
+        debug_state, debug_descriptor = storage_sections(tasks)
+        lines.extend(debug_state)
     sections = {"macos": ".section __TEXT,__const", "windows": '.section .rdata,"dr"',
                 "linux": ".section .rodata"}
     lines.extend((sections[host], ".balign 8", *data("dd_checked_messages", diagnostic_records()),
                   *data("dd_checked_command_data", strings(COMMAND_STRINGS, 32))))
+    if inspect:
+        lines.extend(debug_descriptor)
     if compiler_host:
         lines.extend(data("dh_text", compiler_records()))
     if host == "linux":

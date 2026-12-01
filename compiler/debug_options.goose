@@ -92,10 +92,12 @@ fn require_debug_output_available() {
     let node, slot = find_feature("os");
     let os_name = if node >= 0 { feature_value(feature_nodes[node].keys[slot]) } else { default_output_os };
     let native_linux_x64 = native_target && native_arch == NativeX64 && !native_fp16 && os_name == "linux";
-    if (debug_profile & DebugRuntimeInspect) != 0 ||
+    if (debug_inspection() && !native_linux_x64) ||
        ((debug_profile & 3) != 0 && (!debug_optimization() || !native_linux_x64)) {
         debug_option_error("requested debug profile is unavailable", "");
     }
 }
 
 fn debug_optimization() -> bool { return (debug_profile & DebugOpt) != 0; }
+
+fn debug_inspection() -> bool { return (debug_profile & DebugRuntimeInspect) != 0; }

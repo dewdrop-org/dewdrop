@@ -34,7 +34,7 @@ The wrapper builds an application and a compatible checked runtime with debug op
 
 On the first stop at line 6, the outer `total` is 7 and `index` is 0. Stepping to line 7 introduces the inner `total` with value 8. Step into `bump.dew` and inspect its `input`, which is 8. The caller frame can still show its inner `total`, also 8. After `finish`, stock LLDB stops at the suspended call site. Advance once to reach line 9 and inspect `bonus = 17` and the outer `total = 7`. Continue to line 6 again to see `total = 24` and `index = 1`. The process exits with status 75.
 
-Use LLDB's `frame variable` and VS Code's Variables view for read-only inspection. Both compilers emit signed and unsigned scalars, Boolean and Unit values, and SIMD lanes at source stops. The Linux tests exercise exact 64-bit values, binary16 lanes, assignment timing, caller values, and variant and tuple layout. Stock LLDB shows compound checked values as typed handles. Dew watches, checked-object expansion, tasks, and checked-failure stops require the Dew debugger service and runtime inspection.
+Use LLDB's `frame variable` and VS Code's Variables view for read-only inspection. Both compilers emit signed and unsigned scalars, Boolean and Unit values, and SIMD lanes at source stops. The Linux tests exercise exact 64-bit values, binary16 lanes, assignment timing, caller values, and variant and tuple layout. Stock LLDB shows compound checked values as typed handles. Enable runtime inspection to use the checked-failure and task hooks from LLDB. [Linux runtime inspection](debugging-runtime.md)
 
 ## VS Code
 

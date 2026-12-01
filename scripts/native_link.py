@@ -5,6 +5,7 @@ import re
 import subprocess
 
 from checked_runtime import ROOT, compile_checked, native_storage
+from debug_runtime_layout import MUTATION_ENTRIES, assembly_constants, write_mutation_wrappers
 from dwarf_elf import materialize_dwarf
 
 
@@ -14,8 +15,8 @@ CALLBACK_HOST = ("scripts/native_callback_host.c", "scripts/native_probe.S")
 REGISTER_HOST = "scripts/native_register_host.c"
 
 
-def assemble_linux(clang, target, work, sources):
-    compiler = (clang, f"--target={target}-linux-gnu")
+def assemble_linux(clang, target, work, sources, *, flags=()):
+    compiler = (clang, f"--target={target}-linux-gnu", *flags)
     if target == "riscv64":
         compiler += ("-march=rv64imafd", "-mabi=lp64d")
     objects = []
@@ -28,19 +29,25 @@ def assemble_linux(clang, target, work, sources):
 
 def linux_objects(args, work, target, *, tasks=False):
     runtime = compile_checked(args, work, target, "linux", tasks=tasks)
+    inspect = getattr(args, "native_debug_inspect", False)
     if getattr(args, "native_debug_info", "none") != "none":
         output = work / "runtime-debug.o"
-        output.write_bytes(materialize_dwarf(runtime.read_bytes()))
+        output.write_bytes(materialize_dwarf(runtime.read_bytes(), wrap=MUTATION_ENTRIES if inspect else ()))
         runtime = output
     sources = [f"runtime/linux/{target}.S", "runtime/linux/entries.S", "runtime/bridge.S",
                "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
                "runtime/checked/stdlib_io_linux.S", "runtime/checked/net_linux.S",
-               native_storage(work, "linux", compiler_host=args.compiler_host, tasks=tasks)]
+               native_storage(work, "linux", compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)]
     if args.compiler_host:
         sources.append("runtime/linux/compiler_io.S")
     if tasks:
         sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
-    return [runtime, *assemble_linux(args.clang, target, work, sources)]
+    flags = ()
+    if inspect:
+        write_mutation_wrappers(work)
+        flags = ("-DDEW_DEBUG_INSPECT", f"-I{work}", *assembly_constants())
+        sources.append("runtime/linux/debug_inspect.S")
+    return [runtime, *assemble_linux(args.clang, target, work, sources, flags=flags)]
 
 
 def check_freestanding(elf_headers, symbols):

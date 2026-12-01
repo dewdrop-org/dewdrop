@@ -37,7 +37,7 @@ fn native_debug_string(output: u8[>..]&, value: const u8[:]) {
 
 fn native_debug_header() {
     native_debug_payload.append("DEWDBG02");
-    byte(native_debug_payload, debug_profile & 3);
+    byte(native_debug_payload, debug_profile & (3 | DebugRuntimeInspect));
     for source in debug_sources {
         byte(native_debug_payload, 1);
         let path = debug_source_paths[source.display.first..(source.display.first + source.display.length)];
@@ -68,6 +68,9 @@ fn native_debug_type(ty: i64) -> const u8[:], i64, i64 {
     if ty == F16Vector { return "F16x8", 16, 0; }
     if ty == F32Vector { return "F32x4", 16, 0; }
     if ty == F64Vector { return "F64x2", 16, 0; }
+    if array_reference(ty) { return "", 8, 256; }
+    if array_element(ty) != 0 { return "", 4, 256; }
+    if owner_reference(ty) || ty == CodePage || ty == CodeLease { return "", 4, 256; }
     if shape_type(ty) && !shapes[ty - CompositeBase].array_wrapper { return "", 4, 256; }
     return "", 0, 0;
 }
@@ -76,18 +79,79 @@ fn native_debug_name(token: i64) {
     native_debug_string(native_debug_payload, if token < 0 { "" } else { spelling(token) });
 }
 
+fn native_debug_layout_id(ty: i64) -> i64 {
+    return if borrowed_array(ty) { 0x40000000 | reference_target(ty) } else { ty };
+}
+
+fn native_debug_list_type(ty: i64) -> i64, i64 {
+    if element_reference(ty) { return 6, reference_target(ty); }
+    if borrowed_array(ty) { return 5, receiver_element(ty); }
+    let element = array_element(ty);
+    if element == 0 { return 0, 0; }
+    return 4, element;
+}
+
+fn native_debug_layout_header(ty: i64, kind: i64, size_bytes: i64, name: i64, forms: i64) {
+    byte(native_debug_payload, 8);
+    little(native_debug_payload, native_debug_layout_id(ty), 4);
+    little(native_debug_payload, kind, 4);
+    little(native_debug_payload, size_bytes, 4);
+    native_debug_name(name);
+    little(native_debug_payload, forms, 4);
+}
+
+fn native_debug_root(ty: i64) {
+    let index = ty - ReferenceBase;
+    let root = roots[index];
+    let layout = layouts[root.layout];
+    native_debug_layout_header(ty, 8, layout.size, root.name, 1);
+    little(native_debug_payload, index, 4);
+    native_debug_name(-1);
+    little(native_debug_payload, layout.count, 4);
+    for field_index in layout.first..(layout.first + layout.count) {
+        let field = fields[field_index];
+        native_debug_name(field.name);
+        little(native_debug_payload, field.offset, 4);
+        little(native_debug_payload, 7, 4);
+        little(native_debug_payload, field.width, 4);
+        little(native_debug_payload, 0, 4);
+        little(native_debug_payload, 0, 4);
+    }
+}
+
 recursive fn native_debug_shape(ty: i64) {
-    if !shape_type(ty) || shapes[ty - CompositeBase].array_wrapper || native_debug_layouts.contains(ty) { return; }
+    let _, _, format = native_debug_type(ty);
+    if format != 256 || native_debug_layouts.contains(ty) { return; }
     native_debug_layouts.insert(ty, true);
+    if owner_reference(ty) { native_debug_root(ty); return; }
+    if ty == CodePage || ty == CodeLease {
+        native_debug_layout_header(ty, 7, 0, -1, 1);
+        little(native_debug_payload, if ty == CodeLease { 1 } else { 0 }, 4);
+        native_debug_name(-1);
+        little(native_debug_payload, 0, 4);
+        return;
+    }
+    let list_kind, element = native_debug_list_type(ty);
+    if list_kind != 0 {
+        let _, element_width, encoding = native_debug_type(element);
+        let typed = encoding == 256;
+        native_debug_layout_header(ty, list_kind, max(4, element_width), -1, 1);
+        native_debug_name(-1);
+        little(native_debug_payload, 1, 4);
+        native_debug_name(-1);
+        little(native_debug_payload, 0, 4);
+        little(native_debug_payload, if typed { 258 } else { encoding }, 4);
+        little(native_debug_payload, element_width, 4);
+        little(native_debug_payload, if typed { native_debug_layout_id(element) } else { 0 }, 4);
+        little(native_debug_payload, 0, 4);
+        if typed { native_debug_shape(element); }
+        return;
+    }
     let shape = shapes[ty - CompositeBase];
     let declaration = shape.declaration;
     let kind = if declaration < 0 { 3 } else if aggregate_decls[declaration].kind == Enumeration { 2 } else { 1 };
-    byte(native_debug_payload, 8);
-    little(native_debug_payload, ty, 4);
-    little(native_debug_payload, kind, 4);
-    little(native_debug_payload, shape.words * 4, 4);
-    native_debug_name(if declaration < 0 { -1 } else { aggregate_decls[declaration].name });
-    little(native_debug_payload, shape.count, 4);
+    native_debug_layout_header(ty, kind, shape.words * 4,
+                               if declaration < 0 { -1 } else { aggregate_decls[declaration].name }, shape.count);
     for index in shape.first..(shape.first + shape.count) {
         let form = shape_forms[index];
         native_debug_name(if kind == 2 { form.name } else { -1 });
@@ -95,12 +159,13 @@ recursive fn native_debug_shape(ty: i64) {
         for field_index in form.first..(form.first + form.count) {
             let field = shape_fields[field_index];
             let _, width, encoding = native_debug_type(field.ty);
-            let nested = encoding == 256;
+            let checked = encoding == 256;
+            let nested = checked && shape_type(field.ty) && array_element(field.ty) == 0;
             native_debug_name(field.name);
             little(native_debug_payload, field.offset * 4, 4);
-            little(native_debug_payload, if nested { 0 } else if width == 0 { 257 } else { encoding }, 4);
+            little(native_debug_payload, if nested { 0 } else if checked { 258 } else if width == 0 { 257 } else { encoding }, 4);
             little(native_debug_payload, if field.indirect { 4 } else if nested || width == 0 { shape_words(field.ty) * 4 } else { width }, 4);
-            little(native_debug_payload, if nested { field.ty } else { 0 }, 4);
+            little(native_debug_payload, if checked { native_debug_layout_id(field.ty) } else { 0 }, 4);
             little(native_debug_payload, if field.indirect { 1 } else { 0 }, 4);
         }
     }
@@ -268,7 +333,7 @@ fn native_debug_finish(start: i64) {
         little(native_debug_payload, slot.displacement, 4);
         little(native_debug_payload, if item.parameter { 1 } else { 0 }, 4);
         little(native_debug_payload, index, 4);
-        little(native_debug_payload, if encoding == 256 { item.ty } else { 0 }, 4);
+        little(native_debug_payload, if encoding == 256 { native_debug_layout_id(item.ty) } else { 0 }, 4);
         if encoding == 256 { native_debug_shape(item.ty); }
     }
 }

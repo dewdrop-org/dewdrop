@@ -70,7 +70,7 @@ def check_options(compiler, bootstrap, source, work):
     cases = (
         (("--debug-info=incorrect",), b"invalid debug-profile option value"),
         (("--debug-info=none", "-g"), b"duplicate compiler option"),
-        (("--debug-runtime=inspect",), UNAVAILABLE),
+        (("-Dtarget=wasm32-wasi", "--debug-runtime=inspect"), UNAVAILABLE),
         (("--debug-prefix-map=without-equals",), b"expected --debug-prefix-map OLD=NEW"),
         (("--opt",), b"missing debug-profile option value"),
     )

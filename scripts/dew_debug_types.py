@@ -42,7 +42,7 @@ def handle_type(name):
     return match.groups() if match else None
 
 
-def decode_aggregate(layouts, key, data, *, indirect=None, limit=4096):
+def decode_aggregate(layouts, key, data, *, indirect=None, checked=None, limit=4096):
     """Decode a bounded payload. An optional reader resolves recursive handles."""
     remaining = limit
 
@@ -59,6 +59,8 @@ def decode_aggregate(layouts, key, data, *, indirect=None, limit=4096):
         forms = layout["forms"]
         kind = layout["kind"]
         tag = int.from_bytes(payload[:4], "little") if kind == 2 else 0
+        if kind not in (1, 2, 3, 8):
+            raise ValueError("expected a packed Dew aggregate type")
         if not 0 <= tag < len(forms):
             raise ValueError(f"invalid Dew variant tag {tag}")
         form = forms[tag]
@@ -75,6 +77,10 @@ def decode_aggregate(layouts, key, data, *, indirect=None, limit=4096):
                 handle = int.from_bytes(contents, "little")
                 value = {"unavailable": "checked storage is required"} if indirect is None else decode(
                     field["type"], indirect(field["type"], handle), depth + 1)
+            elif field["encoding"] == 258:
+                handle = int.from_bytes(contents, "little")
+                value = {"unavailable": "checked storage is required"} if checked is None else checked(
+                    field["type"], handle)
             elif field["type"]:
                 value = decode(field["type"], contents, depth + 1)
             else:

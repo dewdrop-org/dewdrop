@@ -1,0 +1,153 @@
+"""Read-only checks called inside LLDB by check_native_runtime.py."""
+
+from check_debug_probe import expect
+from debug_runtime_layout import SYMBOL
+from dew_debug_runtime import InspectionError, Runtime
+from dew_debug_types import handle_type, read_type_tables
+from link_native import object_sections
+from pathlib import Path
+
+
+snapshots = {}
+
+
+def inspection_error(action, expected):
+    try:
+        action()
+    except InspectionError as error:
+        expect(str(error), expected)
+    else:
+        raise AssertionError(f"inspection accepted an invalid value, expected {expected}")
+
+
+def check(debugger, mode):
+    import lldb
+
+    target = debugger.GetSelectedTarget()
+    process = target.GetProcess()
+    thread = process.GetSelectedThread()
+    thread_id = thread.GetThreadID()
+
+    def read_memory(address, count):
+        status = lldb.SBError()
+        data = process.ReadMemory(address, count, status)
+        if status.Fail():
+            raise OSError(status.GetCString())
+        return data
+
+    matches = target.FindSymbols(SYMBOL)
+    expect(matches.GetSize(), 1)
+    descriptor = matches.GetContextAtIndex(0).GetSymbol().GetStartAddress().GetLoadAddress(target)
+    runtime = Runtime(read_memory, descriptor)
+    image = Path(target.GetExecutable().fullpath)
+    parts = object_sections(image.read_bytes(), 62, kind=2)
+    tables = read_type_tables(parts[".debug_dew_types"][1]) if ".debug_dew_types" in parts else {}
+
+    def frame(suffix):
+        matches = [frame for frame in thread if frame.GetFunctionName() == suffix]
+        expect(len(matches), 1)
+        return matches[0]
+
+    def context(frame):
+        return runtime.context(thread_id, frame.GetCFA())
+
+    def variable(frame, name):
+        value = frame.FindVariable(name)
+        if not value.IsValid():
+            raise AssertionError(f"missing {name!r} in {frame.GetFunctionName()}")
+        namespace, key = handle_type(value.GetTypeName())
+        return tables[namespace], key, value.GetValueAsUnsigned()
+
+    def page(frame, name, start, count):
+        return runtime.checked_page(context(frame), *variable(frame, name), start, count)
+
+    if mode == "array-before":
+        item = frame("inspect")
+        owner = context(item)
+        expect(owner, runtime.owner)
+        expect(page(item, "data", 0, 2), (2, [42, 9223372036854775809]))
+        layouts, key, reference = variable(item, "first")
+        expect(runtime.value(owner, layouts, key, reference), 42)
+        inspection_error(lambda: runtime.value(owner, layouts, key, 0), "null Dew checked reference")
+        inspection_error(lambda: runtime.value(owner, layouts, key, reference ^ (1 << 40)), "stale Dew checked reference")
+        inspection_error(lambda: page(item, "data", 2, 1), "Dew array page is out of bounds")
+        _, _, view = variable(item, "data")
+        snapshots["old_storage"] = runtime.slot(owner, (view >> 32) & 127).storage
+    elif mode == "array-update":
+        item = frame("inspect")
+        inspection_error(lambda: page(item, "data", 0, 1), "Dew checked context update in progress")
+    elif mode == "array-after":
+        item = frame("inspect")
+        owner = context(item)
+        expect(page(item, "data", 140, 2), (142, [18446744073709551614] * 2))
+        expect(runtime.value(owner, *variable(item, "first")), 42)
+        _, _, view = variable(item, "data")
+        if runtime.slot(owner, (view >> 32) & 127).storage == snapshots["old_storage"]:
+            raise AssertionError("wide array backing storage did not move")
+    elif mode == "nested-inline":
+        leaf, branch, main = frame("leaf"), frame("branch"), frame("main")
+        expect([page(item, "values", 0, 1) for item in (leaf, branch, main)],
+               [(1, [30]), (1, [12]), (1, [100])])
+        active, history, dropped = runtime.tasks()
+        expect((len(active), history, dropped), (2, (), 0))
+        outer, inner = active
+        expect((outer.id, outer.parent, outer.enclosing, outer.thread, outer.status), (1, 0, 0, thread_id, 3))
+        expect((inner.id, inner.parent, inner.enclosing, inner.thread, inner.status), (2, 1, 1, thread_id, 3))
+        expect((outer.context, inner.context, runtime.owner), (context(branch), context(leaf), context(main)))
+        expect(len({outer.context, inner.context, runtime.owner}), 3)
+    elif mode == "task-history":
+        active, history, dropped = runtime.tasks()
+        expect((active, len(history), dropped), ((), 128, 136))
+        expect([item.id for item in history], list(range(137, 265)))
+        expect([(item.parent, item.result, item.status) for item in history[-2:]], [(0, 42, 5), (263, 30, 5)])
+    elif mode == "task-announced":
+        item = thread.GetFrameAtIndex(0)
+        task_id = item.FindRegister("rdi").GetValueAsUnsigned()
+        active, _, _ = runtime.tasks()
+        task, = (record for record in active if record.id == task_id)
+        expect((task.status, task.thread, task.context), (1, 0, 0))
+        if "announced" in snapshots:
+            expect(task.site, snapshots["announce_site"])
+            if task_id <= snapshots["announced"]:
+                raise AssertionError("the next spawn reused a debug task identity")
+        snapshots["announced"] = task_id
+        snapshots["announce_site"] = task.site
+    elif mode == "task-entry":
+        item = thread.GetFrameAtIndex(0)
+        task_id = item.FindRegister("rdi").GetValueAsUnsigned()
+        expect(task_id, snapshots["announced"])
+        active, _, _ = runtime.tasks()
+        task, = (record for record in active if record.id == task_id)
+        expect((task.status, task.thread), (3, thread_id))
+        expect(runtime.context(thread_id, item.GetCFA()), task.context)
+    elif mode == "task-updating":
+        inspection_error(runtime.tasks, "Dew task publication in progress")
+    elif mode == "worker-frame":
+        if thread_id == process.GetProcessID():
+            raise AssertionError("the task rendezvous stopped in the command owner")
+        item = frame("thread_probe")
+        expect(page(item, "items", 299, 2), (301, [299, 300]))
+        active, _, _ = runtime.tasks()
+        current, = (record for record in active if record.thread == thread_id and record.status == 3)
+        expect((current.input, current.parent, current.enclosing, current.context), (1, 0, 0, context(item)))
+    elif mode == "checked-failure":
+        fault = thread.GetFrameAtIndex(0)
+        expect(fault.GetPC(), runtime.fault)
+        expect(fault.FindRegister("edi").GetValueAsUnsigned(), 38)
+        site = frame("checked_failure")
+        expect(site.GetLineEntry().GetLine(), 3)
+        expect(site.FindVariable("before").GetValueAsUnsigned(), 42)
+        expect(site.FindVariable("input").GetValueAsUnsigned(), 41)
+    elif mode == "root-and-lease":
+        item = frame("main")
+        owner = context(item)
+        record = runtime.value(owner, *variable(item, "item"))
+        expect(record, {"half": 513, "wide": 18446744073709551614, "word": 42})
+        lease = runtime.value(owner, *variable(item, "lease"))
+        expect((lease["state"], lease["extent"]), ("leased", 65536))
+        raw = runtime.bytes(lease["address"], 8)
+        if raw == bytes(8):
+            raise AssertionError("the published Dew code lease did not contain its stub bytes")
+    else:
+        raise AssertionError(f"unknown LLDB runtime check {mode!r}")
+    print(f"DEW RUNTIME CHECK PASSED {mode}")

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from checked_runtime import add_runtime_selection, runtime_compiler
-from dwarf_elf import materialize_dwarf
+from dwarf_elf import DEBUG_INSPECT, materialize_dwarf, native_debug_flags
 from link_checked_desktop import add_desktop_options, desktop_objects, link_checked_desktop
 from native_link import CALLBACK_HOST, assemble_linux, linux_objects
 from package_link import package_artifact, package_lock
@@ -257,12 +257,14 @@ def native_link(args, work):
     foreign_objects = [path for path in foreign_objects if path not in providers]
     protect_output(output, (artifact, args.lockfile, runtime_compiler(args), *args.link_object, *providers))
     args.native_debug_info = "none"
+    args.native_debug_inspect = False
     if ".dew.debug" in parts:
         if args.platform != "linux-x86_64":
             raise ValueError("native debug objects require the Linux x86-64 link path")
         # Runtime frames need source lines and unwind rules in the first
         # profile. Full value locations are for the application.
         args.native_debug_info = "line"
+        args.native_debug_inspect = bool(native_debug_flags(parts[".dew.debug"][1]) & DEBUG_INSPECT)
         enriched = work / "application-debug.o"
         enriched.write_bytes(materialize_dwarf(artifact.read_bytes()))
         artifact = enriched

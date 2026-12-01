@@ -11,6 +11,10 @@ _start:
     syscall
     test %rax, %rax
     jne .Lstartup_failed
+#if defined(DEW_DEBUG_INSPECT)
+    mov %rsp, %rdi
+    call dd_debug_root_enter
+#endif
     mov (%r12), %rdi
     lea 8(%r12), %rsi
     call dd_main

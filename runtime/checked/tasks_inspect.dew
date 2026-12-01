@@ -1,0 +1,116 @@
+// These entry points track debug publication without changing the task record
+// or code path used for a release runtime.
+fn task_execute(local: Address, entry: Address, argument: U32, arity: U32, recursion: U32, debug_index: U32) -> U32 {
+    if local == 0 { checked_trap(61); }
+    let previous = raw_load64(local);
+    debug_task_transition(debug_index);
+    let spare = raw_load64(local + 8);
+    var context = spare;
+    if spare == 0 {
+        context = task_new_activation();
+    } else {
+        raw_store64(local + 8, raw_load64(spare + 339456));
+    }
+    raw_store64(local, context);
+    raw_store32(context + 8, recursion);
+    debug_task_started(debug_index, context, previous, debug_frame_boundary());
+    let result = if arity == 0 { call_main(entry) } else { invoke_u32(entry, argument) };
+    if raw_load32(context) != 0 || raw_load32(context + 8) != recursion || raw_load32(context + 12) != 0 {
+        checked_trap(64);
+    }
+    debug_task_transition(debug_index);
+    release_arena(context);
+    raw_store64(local, previous);
+    raw_store64(context + 339456, raw_load64(local + 8));
+    raw_store64(local + 8, context);
+    debug_task_finished(debug_index, result);
+    result
+}
+
+fn task_finish(task: Address, local: Address) -> Unit {
+    let debug_index = raw_load32(debug_at(task, debug_layout_task_runtime_index()));
+    let result = task_execute(local, raw_load64(task + 8), raw_load32(task + 16),
+                              raw_load32(task + 20), raw_load32(task + 24), debug_index);
+    raw_store32(task + 4, result);
+    if exchange_release(task, 3) == 4 { task_wake(task, false); }
+}
+
+export fn dd_task_spawn(argument: U32, entry: Address, arity: U32) -> U64 {
+    let state = task_state();
+    let local = task_current_local(state);
+    if local == 0 { checked_trap(61); }
+    let active = raw_load64(local);
+    let context = if active == 0 { checked_owner_context() } else { active };
+    let recursion = raw_load32(context + 8);
+    let debug_index = debug_task_create(entry, argument, arity, context, debug_caller_pc());
+    if local == state + 40 && raw_load32(state + 20) == 0 { task_start(state); }
+    if raw_load32(state + 12) == 0 {
+        let value = task_execute(local, entry, argument, arity, recursion, debug_index);
+        return task_completed(value) | (u32_pair(debug_index, 0) << 33);
+    }
+    task_lock(state);
+    let count = load_relaxed(state + 4);
+    let available = raw_load64(state + 32);
+    if count >= raw_load32(state + 16) || available == 0 {
+        task_unlock(state);
+        let value = task_execute(local, entry, argument, arity, recursion, debug_index);
+        return task_completed(value) | (u32_pair(debug_index, 0) << 33);
+    }
+    let index = task_free_index(available);
+    raw_store64(state + 32, available & (available - 1));
+    let task = task_record(state, index);
+    raw_store64(task + 8, entry);
+    raw_store32(task + 16, argument);
+    raw_store32(task + 20, arity);
+    raw_store32(task + 24, recursion);
+    raw_store32(debug_at(task, debug_layout_task_runtime_index()), debug_index);
+    debug_task_slot(debug_index, index + 1);
+    store_release(task, 1);
+    raw_store32(task_queue_cell(state, count), index);
+    store_relaxed(state + 4, count + 1);
+    let sleeping = raw_load32(state + 8) != 0;
+    task_unlock(state);
+    if sleeping { task_wake(state + 4, false); }
+    u32_pair(index + 1, 0) << 1
+}
+
+fn task_collect(state: Address, task: Address, index: U32) -> U32 {
+    let result = raw_load32(task + 4);
+    task_lock(state);
+    let debug_index = raw_load32(debug_at(task, debug_layout_task_runtime_index()));
+    debug_task_joined(debug_index);
+    raw_store32(debug_at(task, debug_layout_task_runtime_index()), 0);
+    store_release(task, 0);
+    let bit = 1u64 << u32_pair(index, 0);
+    raw_store64(state + 32, raw_load64(state + 32) | bit);
+    task_unlock(state);
+    result
+}
+
+export fn dd_task_join(handle: U64, outstanding: U32) -> U32 {
+    if outstanding == 0 { return 0; }
+    if (handle & 1) != 0 {
+        debug_task_joined(u32_low(handle >> 33));
+        return u32_low(handle >> 1);
+    }
+    if handle == 0 || handle > 128 { checked_trap(66); }
+    let state = task_state();
+    let index = u32_low(handle >> 1) - 1;
+    let task = task_record(state, index);
+    if load_acquire(task) == 1 && task_claim(state, index) {
+        task_finish(task, task_current_local(state));
+        return task_collect(state, task, index);
+    }
+    var phase = load_acquire(task);
+    var polls = 0u32;
+    while phase == 2 && polls < 512 {
+        phase = load_acquire(task);
+        polls = polls + 1;
+    }
+    while phase == 2 || phase == 4 {
+        if phase == 4 || compare_exchange(task, 2, 4) == 2 { task_wait(task, 4); }
+        phase = load_acquire(task);
+    }
+    if phase != 3 { checked_trap(67); }
+    task_collect(state, task, index)
+}
