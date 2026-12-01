@@ -75,13 +75,19 @@ def check_rejections(compiler, self_hosted, work):
          'export fn entry() -> U32 { helper() }\n', b"cycle"),
         ('freestanding;\nextern "dew.platform" { fn alias() -> U32 = "entry"; }\n'
          'export fn entry() -> U32 { alias() }\n', b"resolves back"),
+        ('freestanding;\nextern "dew.raw" { fn key() -> U32 = "linux_thread_key"; }\n', b"invalid raw"),
     ]
-    for index, (example, reason) in enumerate(examples):
+    linux_options = ("-Dtarget=x86_64", "-Dos=linux")
+    cases = [(example, reason, linux_options) for example, reason in examples]
+    thread_key = 'freestanding;\nextern "dew.raw" { fn key() -> U64 = "linux_thread_key"; }\n'
+    cases.extend((thread_key, b"unsupported", options) for options in (
+        ("-Dtarget=x86_64", "-Dos=windows"), ("-Dtarget=wasm32-wasi",),
+    ))
+    for index, (example, reason, options) in enumerate(cases):
         source = work / f"reject-{index}.input.dew"
         source.write_text(example, encoding="utf-8")
         output = work / f"reject-{index}.o"
-        result = compile_unit(compiler, self_hosted, ("-Dtarget=x86_64", "-Dos=linux"),
-                              [source], output, check=False)
+        result = compile_unit(compiler, self_hosted, options, [source], output, check=False)
         diagnostic = (result.stdout or b"") + result.stderr
         if result.returncode == 0 or output.exists() and output.stat().st_size != 0:
             raise AssertionError(f"{source}: invalid unit was accepted")

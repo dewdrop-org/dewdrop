@@ -46,6 +46,13 @@ Raw memory, atomics, platform calls and indirect calls remain effectful calls in
 
 `u32_div_nonzero` and `u32_rem_nonzero` take two U32 operands and return the unsigned quotient or remainder. Trusted callers must first establish that the divisor is nonzero. The checked runtime uses these operations after handling invalid inputs and signed-division overflow itself. They emit the target's integer instructions without inserting a managed numeric check. A zero divisor has no portable result or diagnostic under the raw contract.
 
+`linux_thread_key` takes no arguments and returns the thread key as U64.
+The Linux entry and worker adapters establish its representation before
+entering Dew. The x86-64 emitter loads the thread's self pointer from
+`fs:0`, AArch64 reads `TPIDR_EL0`, and RV64 reads `tp`. The checked
+runtime compares this key with the recorded owner before accessing state.
+The operation is available in freestanding Linux units.
+
 Native `memcpy` requires separate spans. `memmove` handles either direction of overlap. `memset` truncates the byte and works for zeroing. A zero native count performs no access. Wasm uses the engine's bulk-memory range checks, including zero-length offsets at the end of memory. `move` handles overlap within runtime memory. `fill` writes runtime memory. `copy_from_application` and `copy_to_application` encode distinct indices in source and destination order as specified by `memory.copy`. `application_load8` and `application_store8` explicitly select memory 1. Both memories start at one page. `*_size` and `*_grow` return page counts. A failed grow returns all ones and leaves that memory unchanged. Releasing a scratch allocation makes its page reusable.
 
 `hardware_trap` emits an illegal instruction on x86-64, a breakpoint instruction on AArch64 and RV64, or `unreachable` on Wasm. It has no language diagnostic contract. The Linux Dew `dd_numeric_trap` writes the existing messages to stderr, including the newline, and terminates with status 70.

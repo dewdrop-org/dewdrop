@@ -5,6 +5,7 @@ let RawCallU32 = 273;
 let RawSymbolAddress = 283;
 let RawUnsignedDivide = 284;
 let RawUnsignedRemainder = 285;
+let RawLinuxThreadKey = 286;
 
 fn raw_address_type() -> i64 { return if native_target { UInt64 } else { Int }; }
 
@@ -48,6 +49,7 @@ fn raw_opcode(name: const u8[:]) -> i64 {
     if name == "f64_from_bits" { return 282; }
     if name == "u32_div_nonzero" { return RawUnsignedDivide; }
     if name == "u32_rem_nonzero" { return RawUnsignedRemainder; }
+    if name == "linux_thread_key" { return RawLinuxThreadKey; }
     return 0;
 }
 
@@ -102,6 +104,16 @@ fn check_raw_signature(id: i64) {
         return;
     }
     let op = raw_opcode(signature.import_field);
+    if op == RawLinuxThreadKey {
+        let node, slot = find_feature("os");
+        let os = if node < 0 { default_output_os } else { feature_value(feature_nodes[node].keys[slot]) };
+        if !native_target || os != "linux" { fail(token, "raw operation is unsupported on this target", signature.import_field); }
+        if signature.result != UInt64 || signature.parameter_count != 0 {
+            fail(token, "invalid raw operation signature", signature.import_field);
+        }
+        functions[id].raw_op = op;
+        return;
+    }
     if op == RawUnsignedDivide || op == RawUnsignedRemainder {
         if signature.result != Int || signature.parameter_count != 2 ||
             signature.parameter_types[0] != Int || signature.parameter_types[1] != Int {
@@ -234,6 +246,7 @@ fn emit_x64_raw(op: i64) {
         native_text.append([0x89, 0xf8, 0x31, 0xd2, 0xf7, 0xf6]); // mov eax,edi; xor edx,edx; div esi
         if op == RawUnsignedRemainder { native_text.append([0x89, 0xd0]); }
     }
+    else if op == RawLinuxThreadKey { native_text.append([0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]); }
     else { invariant(false); }
 }
 
@@ -293,6 +306,7 @@ fn emit_risc_raw(op: i64) {
             risc_word(0x1ac10809); // udiv w9,w0,w1
             risc_word(0x1b018120); // msub w0,w9,w1,w0
         }
+        else if op == RawLinuxThreadKey { risc_word(0xd53bd040); } // mrs x0,tpidr_el0
         else if op >= 275 && op <= 278 { return; } // Integer reinterpretation keeps x0/a0.
         else { invariant(false); }
     } else {
@@ -324,6 +338,7 @@ fn emit_risc_raw(op: i64) {
         else if op == 282 { risc_word(0xf2050553); } // f64_from_bits
         else if op == RawUnsignedDivide { risc_word(0x02b5553b); } // divuw a0,a0,a1
         else if op == RawUnsignedRemainder { risc_word(0x02b5753b); } // remuw a0,a0,a1
+        else if op == RawLinuxThreadKey { risc_word(0x00020513); } // mv a0,tp
         else if op >= 275 && op <= 278 { return; } // Integer reinterpretation keeps x0/a0.
         else { invariant(false); }
     }
