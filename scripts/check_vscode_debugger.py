@@ -1,11 +1,15 @@
 """Run the Dew extension in an isolated VS Code development window."""
 
 import argparse
+from contextlib import suppress
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from unittest.mock import patch
 
 from check_debug_probe import run
@@ -14,6 +18,50 @@ from check_native_debug import SOURCES, build
 from link_native import ROOT
 from native_link import C_FLAGS
 from self_host_matrix import native_host_arch, native_host_os
+
+
+PASSED = "DEW VSCODE SMOKE PASSED\n"
+
+
+def macos_editor_binary(command):
+    path = Path(shutil.which(command) or command).resolve()
+    if path.parts[-5:] == ("Contents", "Resources", "app", "bin", "code"):
+        path = path.parents[3] / "MacOS" / "Electron"
+    if path.parent.name == "MacOS" and path.name == "Electron" and path.is_file():
+        return path
+    return None
+
+
+def wait_macos_editor(command, env, output, report, timeout):
+    deadline = time.monotonic() + timeout
+    # Start the packaged editor itself in a private process group. The VS Code
+    # CLI can otherwise stay alive waiting for its window after the test ends.
+    with subprocess.Popen(command, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT,
+                          start_new_session=True) as editor:
+        try:
+            while editor.poll() is None:
+                if report.is_file() and report.read_text(encoding="utf-8").endswith(PASSED):
+                    try:
+                        editor.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        print("VS Code test host finished. Closing its isolated editor window.", flush=True)
+                        return
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                time.sleep(min(0.1, remaining))
+            if editor.returncode:
+                raise subprocess.CalledProcessError(editor.returncode, command)
+        finally:
+            if editor.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(editor.pid, signal.SIGTERM)
+                try:
+                    editor.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(editor.pid, signal.SIGKILL)
 
 
 def main():
@@ -54,8 +102,9 @@ def main():
         build(compiler, "dew", attach_output, "--debug-runtime", "inspect",
               "--debug-prefix-map", f"{SOURCES}=/dew-build/sources", "--link-object", provider, *delivery,
               sources=(attach_source,), platform=f"{host}-{arch}")
-        command = (
-            args.code, "--new-window", "--wait", "--disable-workspace-trust", "--skip-welcome",
+        macos_editor = macos_editor_binary(args.code) if host == "macos" else None
+        launcher = (macos_editor,) if macos_editor else (args.code, "--wait")
+        command = (*launcher, "--new-window", "--disable-workspace-trust", "--skip-welcome",
             f"--user-data-dir={scratch / 'profile'}", f"--extensions-dir={scratch / 'extensions'}",
             f"--extensionDevelopmentPath={extension}", f"--extensionTestsPath={extension / 'test/smoke.js'}",
             workspace,
@@ -83,12 +132,15 @@ def main():
         with tempfile.TemporaryFile() as output:
             failed = None
             try:
-                subprocess.run(command, cwd=ROOT, timeout=args.timeout, env=env, check=True,
-                               stdout=output, stderr=subprocess.STDOUT)
+                if macos_editor:
+                    wait_macos_editor(command, env, output, report, args.timeout)
+                else:
+                    subprocess.run(command, cwd=ROOT, timeout=args.timeout, env=env, check=True,
+                                   stdout=output, stderr=subprocess.STDOUT)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 failed = str(error)
             evidence = report.read_text(encoding="utf-8") if report.is_file() else "VS Code test host produced no report"
-            if failed or "DEW VSCODE SMOKE PASSED" not in evidence:
+            if failed or not evidence.endswith(PASSED):
                 output.seek(0)
                 details = output.read().decode("utf-8", errors="replace")
                 print_debugserver_log(debugserver_log)
