@@ -33,8 +33,24 @@ from debugger.protocol import Input, ProtocolError, read_message
 
 
 @contextmanager
-def adapter(expected_exit=0):
-    with subprocess.Popen((sys.executable, "-m", "debugger.adapter"), stdin=subprocess.PIPE,
+def adapter(expected_exit=0, *, trace_packets=False):
+    command = ("-m", "debugger.adapter")
+    if trace_packets:
+        command = ("-c", """
+from debugger import adapter
+
+
+class TracedAdapter(adapter.Adapter):
+    def __init__(self, lldb, writer):
+        super().__init__(lldb, writer)
+        if not self.debugger.EnableLog("gdb-remote", ["packets", "process"]):
+            raise RuntimeError("could not enable LLDB remote packet tracing")
+
+
+adapter.Adapter = TracedAdapter
+adapter.main()
+""")
+    with subprocess.Popen((sys.executable, *command), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, cwd=ROOT) as process:
         try:
             yield process, DapClient(process)
@@ -728,10 +744,10 @@ def launch_waiter(engine, program):
             target.stdout.close()
 
 
-def check_attach_wait(program, source_map=(), *, running=None):
+def check_attach_wait(program, source_map=(), *, running=None, pause=True, trace_packets=False):
     # Close the controller first if attach or stepping fails. Windows can
     # hold a terminated debuggee until the controller handles its exit event.
-    with ExitStack() as waiters, adapter() as (engine, client):
+    with ExitStack() as waiters, adapter(trace_packets=trace_packets) as (engine, client):
         target, thread = waiters.enter_context(launch_waiter(engine, running or program))
         prepare(client, program, command="attach", processId=target.pid, sourceMap=list(source_map))
         point, = breakpoints(client, "attach_wait.dew", 5)
@@ -748,9 +764,10 @@ def check_attach_wait(program, source_map=(), *, running=None):
             thread, = owners
         expect(thread in threads, True)
         client.request("continue", threadId=thread)
-        paused = request_and_stop(client, "pause", "pause", threadId=thread)
-        expect(paused["threadId"], thread)
-        client.request("continue", threadId=thread)
+        if pause:
+            paused = request_and_stop(client, "pause", "pause", threadId=thread)
+            expect(paused["threadId"], thread)
+            client.request("continue", threadId=thread)
         target.stdin.write(b"x")
         target.stdin.flush()
         event = stopped(client, "breakpoint")
