@@ -7,14 +7,16 @@ import re
 import shutil
 import subprocess
 import tempfile
+from unittest.mock import patch
 
 from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, checked_lldb_commands,
-                                compound_values, editor_loss, failed_attach, generic_breakpoints, hardware_fault,
-                                mismatched_attach, output_bytes, restart_and_disconnect, run_entry, short_task_steps,
-                                source_steps, source_values, statement_steps, task_steps)
+from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, checked_lldb_commands,
+                                compound_values, editor_loss, expression, failed_attach, finish, frame,
+                                generic_breakpoints, hardware_fault, mismatched_attach, output_bytes, prepare,
+                                request_and_stop, restart_and_disconnect, run_entry, short_task_steps, source_steps,
+                                source_values, start, statement_steps, stopped, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from check_native_values import VALUES, cli_values, dap_values
@@ -36,6 +38,7 @@ def cases(kind):
     fixtures = {
         "debuggee": (MAIN, BUMP),
         "run-entry": (SOURCES / "entry_run.dew",),
+        "launch-settings": (SOURCES / "launch_settings.dew",),
         "source-values": (VALUES,),
         "statement-steps": (SOURCES / "statement_steps.dew",),
         "generic-breakpoints": (SOURCES / "generic_breakpoints.dew",),
@@ -69,7 +72,7 @@ def stage(compiler, kind, target, directory, clang):
                     "-fno-omit-frame-pointer", "-funwind-tables",
                     "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
                 options = ("--link-object", provider)
-            elif name in ("attach-wait", "bridge-callback", "hardware-fault", "short-tasks"):
+            elif name in ("attach-wait", "bridge-callback", "hardware-fault", "launch-settings", "short-tasks"):
                 provider = work / f"{name}.obj"
                 host = "attach_wait" if name == "short-tasks" else name.replace("-", "_")
                 run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, "-fno-optimize-sibling-calls",
@@ -86,6 +89,32 @@ def stage(compiler, kind, target, directory, clang):
 def lldb(args, program, *commands):
     options = [part for command in commands for part in ("-o", command)]
     return run(args.lldb, "--batch", "--no-lldbinit", program, *options, capture_output=True, text=True).stdout
+
+
+def launch_settings(program):
+    inherited = {"DEW_DEBUG_UPDATE": "x", "DEW_DEBUG_REMOVE": "r"}
+    overrides = {"dew_debug_update": "y", "DeW_DeBuG_ReMoVe": None, "dew_debug_add": "a"}
+    with (
+        tempfile.TemporaryDirectory(prefix="dew launch café ") as temporary,
+        patch.dict(os.environ, inherited),
+        adapter() as (_, client),
+    ):
+        cwd = Path(temporary)
+        (cwd / "working directory.txt").write_bytes(b"c")
+        stdin = cwd / "input with spaces.txt"
+        stdin.write_bytes(b"i")
+        prepare(client, program, args=["callback-trap"], cwd=str(cwd), stdin=str(stdin), stopOnEntry=True,
+                sourceMap=list(SOURCE_MAP), env=overrides)
+        start(client)
+        thread = stopped(client, "entry")["threadId"]
+        initial = frame(client, thread, "run", 4)
+        expect(Path(initial["source"]["path"]), SOURCES / "launch_settings.dew")
+        expect(expression(client, "mode", initial["id"]), "2")
+        request_and_stop(client, "next", "step", threadId=thread)
+        current = frame(client, thread, "run", 5)
+        expect(expression(client, "observed", current["id"]), "42")
+        client.request("continue", threadId=thread)
+        finish(client, 0)
 
 
 def check(args, kind, artifacts, work, target, execute):
@@ -130,6 +159,10 @@ def check(args, kind, artifacts, work, target, execute):
     stops = lldb(args, entry, "breakpoint set -f entry_run.dew -l 2", "breakpoint list 1")
     if "entry_run.dew:2" not in stops or "no locations" in stops:
         raise AssertionError(stops)
+    launch = programs["launch-settings"]
+    stops = lldb(args, launch, "breakpoint set -f launch_settings.dew -l 5", "breakpoint list 1")
+    if "launch_settings.dew:5" not in stops or "no locations" in stops:
+        raise AssertionError(stops)
     scalar_program = programs["source-values"]
     records = run(args.pdbutil, "dump", "-types", scalar_program.with_suffix(".pdb"),
                   capture_output=True, text=True).stdout
@@ -154,6 +187,7 @@ def check(args, kind, artifacts, work, target, execute):
         source_values(scalar_program, SOURCE_MAP)
         compound_values(aggregates, SOURCE_MAP)
         run_entry(entry, SOURCE_MAP)
+        launch_settings(launch)
         restart_and_disconnect(program, SOURCE_MAP)
         editor_loss(program, SOURCE_MAP)
     values = programs["checked-values"]

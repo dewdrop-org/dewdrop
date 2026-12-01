@@ -393,6 +393,8 @@ class Adapter:
             launch.SetWorkingDirectory(str(self.launch.cwd))
             environment = dict(os.environ)
             for name, value in self.launch.environment.items():
+                if sys.platform == "win32":
+                    name = name.upper()
                 if value is None:
                     environment.pop(name, None)
                 else:

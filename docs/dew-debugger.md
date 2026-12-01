@@ -63,6 +63,10 @@ compiler, Python interpreter, and LLDB path through the corresponding launch
 options. `dewdropRoot` identifies the checkout or installation when the
 extension lives outside it.
 
+For launch, supply `args` as an array and `cwd` as the program's working
+directory. `env` overrides inherited values. Set an entry to `null` to
+remove it. Windows compares environment names case-insensitively.
+
 For a build that records a different source root, add `sourceMap` to the
 launch or attach configuration. Supply pairs in order, with the prefix
 recorded in the executable first and the directory in the debugger's
