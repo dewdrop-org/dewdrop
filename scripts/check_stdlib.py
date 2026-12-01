@@ -60,7 +60,6 @@ def parity_description(bootstrap, self_host):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", default="build/dewdrop")
-    parser.add_argument("--zig", default="zig")
     parser.add_argument("--wasm-validate", default="wasm-validate")
     parser.add_argument("--self-host", help="Dew compiler executable to check for byte parity")
     args = parser.parse_args()
@@ -80,7 +79,7 @@ def main():
     wasm = output / "stdlib.wasm"
     run((args.compiler, "-Dtarget=x86_64", source, native_object))
     run((sys.executable, "scripts/link_native.py", "linux-x86_64", native_object,
-         native_executable, "--zig", args.zig))
+         native_executable))
     run((args.compiler, "-Dtarget=wasm32-unknown", source, wasm))
     run((args.wasm_validate, wasm))
     run((native_executable,), expected=42, quiet=True)
@@ -94,7 +93,7 @@ def main():
         compile_self_host(args.self_host, "x86_64", sources, self_object)
         compile_self_host(args.self_host, "wasm32-unknown", sources, self_wasm)
         run((sys.executable, "scripts/link_native.py", "linux-x86_64", self_object,
-             self_executable, "--zig", args.zig))
+             self_executable))
         run((args.wasm_validate, self_wasm))
         run((self_executable,), expected=42, quiet=True)
         run((sys.executable, "runtime/wasm_host.py", self_wasm), expected=42, quiet=True)

@@ -1,6 +1,7 @@
 """Run the native AArch64 and RV64 regression fixtures under Linux QEMU user mode."""
 
 import argparse
+import os
 from pathlib import Path
 import platform
 import re
@@ -9,7 +10,8 @@ import shutil
 import subprocess
 import tempfile
 
-from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, runtime_commands
+from checked_runtime import add_runtime_selection
+from native_link import CALLBACK_HOST, REGISTER_HOST, assemble_linux, check_freestanding, linux_objects
 from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
 
@@ -53,25 +55,19 @@ def body(args, obj, function):
     return out
 
 
-def target_runtime(args, work, target):
-    cc = [args.zig, "cc", "-target", f"{target}-linux-musl"]
-    if target == "riscv64":
-        cc += ["-mcpu=baseline_rv64"]
-    shared = []
-    for output, command in runtime_commands(args.zig, cc, target, work):
-        run(*command)
-        shared.append(output)
-    return cc, shared
+def link_program(args, work, target, shared, obj, exe, extra=()):
+    probes = assemble_linux(args.clang, target, work, extra)
+    run(args.lld, "-flavor", "gnu", "-static", "--build-id=none", *shared, *probes, obj, "-o", exe)
 
 
 def x86_simd_oracle(args, work):
     target = "x86_64"
-    cc, shared = target_runtime(args, work, target)
+    shared = linux_objects(args, work, target)
     source = ROOT / "fixtures/simd-encoder-gaps.dew"
     obj = work / "x86_64-simd-encoder-gaps.o"
     exe = work / "x86_64-simd-encoder-gaps"
     run(args.compiler, f"-Dtarget={target}", source, obj)
-    run(*cc, *C_FLAGS, *LINK_FLAGS, *shared, obj, "-o", exe)
+    link_program(args, work, target, shared, obj, exe)
     native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
     command = (exe,) if native else (args.qemu_x86_64, exe)
     out, err = run(*command)
@@ -84,7 +80,7 @@ def check_target(args, work, target, qemu, simd_expected):
     arm = target == "aarch64"
     machine = b"AArch64" if arm else b"RISC-V"
     relocation = b"R_AARCH64_CALL26" if arm else b"R_RISCV_CALL_PLT"
-    cc, shared = target_runtime(args, work, target)
+    shared = linux_objects(args, work, target)
 
     for fixture in FIXTURES:
         obj = work / f"{target}-{fixture}.o"
@@ -151,7 +147,7 @@ def check_target(args, work, target, qemu, simd_expected):
 
         if fixture == "hard_slice.dw":
             extra.extend(CALLBACK_HOST)
-        run(*cc, *C_FLAGS, *LINK_FLAGS, *shared, *extra, obj, "-o", exe)
+        link_program(args, work, target, shared, obj, exe, extra)
         headers, _ = run(args.readelf, "-ldW", exe)
         symbols, _ = run(args.readelf, "-sW", exe)
         check_freestanding(headers, symbols)
@@ -189,7 +185,9 @@ def check_target(args, work, target, qemu, simd_expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default=ROOT / "build/dewdrop")
-    parser.add_argument("--zig", default="zig")
+    add_runtime_selection(parser)
+    parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
+    parser.add_argument("--lld", default=os.environ.get("LLD", "lld"))
     parser.add_argument("--objdump", default="llvm-objdump")
     parser.add_argument("--readelf", default="readelf")
     parser.add_argument("--qemu-x86-64", default=shutil.which("qemu-x86_64") or
@@ -197,6 +195,9 @@ def main():
     parser.add_argument("--qemu-aarch64", default=shutil.which("qemu-aarch64") or "qemu-aarch64-static")
     parser.add_argument("--qemu-riscv64", default=shutil.which("qemu-riscv64") or "qemu-riscv64-static")
     args = parser.parse_args()
+    args.compiler_host = False
+    if args.runtime_bootstrap is None and args.runtime_dew is None:
+        args.runtime_bootstrap = Path(args.compiler)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="dewdrop-cross-") as directory:
         work = Path(directory)

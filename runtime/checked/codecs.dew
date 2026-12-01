@@ -1,0 +1,213 @@
+// Each byte of a checked view occupies the low byte of a U32 slot. Keep
+// destination lengths unchanged until an entire codec operation succeeds.
+fn codec_reserve_output(reference: U64, count: U32) -> Address {
+    let slot = borrowed_slot(reference);
+    let previous = raw_load32(slot);
+    if count > 4294967295u32 - previous { checked_trap(3); }
+    grow_slot(slot, previous + count);
+    slot
+}
+
+fn codec_base64_character(sextet: U32) -> U32 {
+    if sextet < 26 { return 65 + sextet; }
+    if sextet < 52 { return 97 + sextet - 26; }
+    if sextet < 62 { return 48 + sextet - 52; }
+    if sextet == 62 { 43 } else { 47 }
+}
+
+fn codec_base64_value(byte: U32) -> U32 {
+    if byte >= 65 && byte <= 90 { return byte - 65; }
+    if byte >= 97 && byte <= 122 { return byte - 97 + 26; }
+    if byte >= 48 && byte <= 57 { return byte - 48 + 52; }
+    if byte == 43 { return 62; }
+    if byte == 47 { return 63; }
+    64
+}
+
+fn codec_base64_emit(out: Address, bits: U32, present: U32) -> Unit {
+    raw_store32(out, codec_base64_character(bits >> 18));
+    raw_store32(out + 4, codec_base64_character((bits >> 12) & 63));
+    raw_store32(out + 8, if present >= 2 { codec_base64_character((bits >> 6) & 63) } else { 61 });
+    raw_store32(out + 12, if present == 3 { codec_base64_character(bits & 63) } else { 61 });
+}
+
+export fn ds_base64_encode(input: U64, output: U64) -> Bool {
+    let source = borrowed_slot(input);
+    let count = raw_load32(source);
+    if count > 67108864 { return false; }
+    if count == 0 { return true; }
+    let encoded = divide_nonzero(count + 2, 3) << 2;
+    if encoded > 67108864 { return false; }
+
+    // Grow the destination first. Source and destination may be the same
+    // checked slot, whose backing address can change during that growth.
+    let dest = codec_reserve_output(output, encoded);
+    let start = raw_load32(dest);
+    var out = slot_word(dest, start);
+    var read_at = raw_load64(source + 16);
+    var left = count;
+    while left >= 3 {
+        let bits = (raw_load8(read_at) << 16) | (raw_load8(read_at + 4) << 8) | raw_load8(read_at + 8);
+        codec_base64_emit(out, bits, 3);
+        read_at = read_at + 12;
+        out = out + 16;
+        left = left - 3;
+    }
+    if left != 0 {
+        let last = if left == 2 { raw_load8(read_at + 4) << 8 } else { 0u32 };
+        codec_base64_emit(out, (raw_load8(read_at) << 16) | last, left);
+    }
+    raw_store32(dest, start + encoded);
+    true
+}
+
+fn codec_valid_base64(base: Address, data_count: U32, padding: U32) -> Bool {
+    let end = base + word_bytes(data_count);
+    var at = base;
+    let lanes = u32_pair(65537, 65537);
+    let marker = lanes * 256;
+    while end - at >= 16 {
+        // Subtract independently in four U16 lanes. A marker is set when
+        // an inclusive range holds and clears when that test fails.
+        let first = raw_load64(at);
+        let second = raw_load64(at + 8);
+        let bytes = (first & 255) | ((first >> 16) & (255u64 << 16)) |
+                    ((second & 255) << 32) | ((second & (255u64 << 32)) << 16);
+        let lower = bytes | (lanes * 32);
+        let digits = ((bytes | marker) - lanes * 48) & (marker + lanes * 57 - bytes);
+        let letters = ((lower | marker) - lanes * 97) & (marker + lanes * 122 - lower);
+        let symbols = marker - ((bytes & (lanes * 251)) ^ (lanes * 43));
+        if ((digits | letters | symbols) & marker) != marker { return false; }
+        at = at + 16;
+    }
+    while at < end {
+        if codec_base64_value(raw_load8(at)) == 64 { return false; }
+        at = at + 4;
+    }
+    // The unused bits in the last sextet must be zero.
+    if padding == 0 { return true; }
+    let tail = codec_base64_value(raw_load8(end - 4));
+    (padding != 1 || (tail & 3) == 0) && (padding != 2 || (tail & 15) == 0)
+}
+
+fn codec_base64_quad(first: U64, second: U64) -> U32 {
+    // Pack four checked byte slots into four U16 lanes. Input is already
+    // validated. Bit 6 marks letters, bit 5 identifies lowercase letters,
+    // and bit 4 distinguishes digits from + and /.
+    let first_pair = (first & 255) | ((first >> 16) & (255u64 << 16));
+    let second_pair = (second & 255) | ((second >> 16) & (255u64 << 16));
+    let bytes = first_pair | (second_pair << 32);
+    let one = u32_pair(65537, 65537);
+    let letter = (bytes >> 6) & one;
+    let lowercase = (bytes >> 5) & letter;
+    let symbol = one ^ (((bytes >> 4) | letter) & one);
+    let slash = (bytes >> 2) & symbol;
+    let addend = one * 4 + symbol * 15 - slash * 3;
+    let values = bytes + addend - letter * 69 - lowercase * 6;
+    let left = u32_low(values);
+    let right = u32_high(values);
+    ((left & 63) << 18) | ((left >> 16) << 12) | ((right & 63) << 6) | (right >> 16)
+}
+
+export fn ds_base64_decode(input: U64, output: U64) -> Bool {
+    let source = borrowed_slot(input);
+    let count = raw_load32(source);
+    if count > 67108864 || (count & 3) != 0 { return false; }
+    if count == 0 { return true; }
+    let base = raw_load64(source + 16);
+    let last = base + word_bytes(count - 1);
+    let padding = if raw_load8(last) == 61 {
+        if raw_load8(last - 4) == 61 { 2u32 } else { 1u32 }
+    } else { 0u32 };
+    if !codec_valid_base64(base, count - padding, padding) { return false; }
+
+    let decoded = (count >> 2) * 3 - padding;
+    let dest = codec_reserve_output(output, decoded);
+    let start = raw_load32(dest);
+    var out = slot_word(dest, start);
+    var read_at = raw_load64(source + 16);
+    let end = read_at + word_bytes(count - 4);
+    while read_at < end {
+        let bits = codec_base64_quad(raw_load64(read_at), raw_load64(read_at + 8));
+        raw_store32(out, bits >> 16);
+        raw_store32(out + 4, (bits >> 8) & 255);
+        raw_store32(out + 8, bits & 255);
+        read_at = read_at + 16;
+        out = out + 12;
+    }
+    let a = codec_base64_value(raw_load8(read_at));
+    let b = codec_base64_value(raw_load8(read_at + 4));
+    raw_store32(out, (a << 2) | (b >> 4));
+    if padding < 2 {
+        let c = codec_base64_value(raw_load8(read_at + 8));
+        raw_store32(out + 4, ((b & 15) << 4) | (c >> 2));
+        if padding == 0 {
+            let d = codec_base64_value(raw_load8(read_at + 12));
+            raw_store32(out + 8, ((c & 3) << 6) | d);
+        }
+    }
+    raw_store32(dest, start + decoded);
+    true
+}
+
+fn codec_hex_character(nibble: U32) -> U32 {
+    if nibble < 10 { 48 + nibble } else { 97 + nibble - 10 }
+}
+
+export fn ds_hex_encode(input: U64, output: U64) -> Bool {
+    let source = borrowed_slot(input);
+    let count = raw_load32(source);
+    if count > 67108864 { return false; }
+    if count == 0 { return true; }
+    let encoded = count << 1;
+    let dest = codec_reserve_output(output, encoded);
+    let start = raw_load32(dest);
+    var out = slot_word(dest, start);
+    var read_at = raw_load64(source + 16);
+    let end = read_at + word_bytes(count);
+    while read_at < end {
+        let byte = raw_load8(read_at);
+        raw_store32(out, codec_hex_character(byte >> 4));
+        raw_store32(out + 4, codec_hex_character(byte & 15));
+        read_at = read_at + 4;
+        out = out + 8;
+    }
+    raw_store32(dest, start + encoded);
+    true
+}
+
+export fn ds_hex_decode(input: U64, output: U64) -> Bool {
+    let source = borrowed_slot(input);
+    let count = raw_load32(source);
+    if count > 67108864 || (count & 1) != 0 { return false; }
+    if count == 0 { return true; }
+    var read_at = raw_load64(source + 16);
+    let span = word_bytes(count);
+    var end = read_at + span;
+    let marker = u32_pair(32768, 32768);
+    while read_at < end {
+        let bytes = raw_load64(read_at) & u32_pair(255, 255);
+        let lower = bytes | u32_pair(32, 32);
+        let digits = ((bytes | marker) - u32_pair(48, 48)) & (marker + u32_pair(57, 57) - bytes);
+        let letters = ((lower | marker) - u32_pair(97, 97)) & (marker + u32_pair(102, 102) - lower);
+        if ((digits | letters) & marker) != marker { return false; }
+        read_at = read_at + 8;
+    }
+
+    let decoded = count >> 1;
+    let dest = codec_reserve_output(output, decoded);
+    let start = raw_load32(dest);
+    var out = slot_word(dest, start);
+    read_at = raw_load64(source + 16);
+    end = read_at + span;
+    while read_at < end {
+        // For either letter case, bit 6 adds nine to the low nibble.
+        let bytes = raw_load64(read_at);
+        let nibbles = (bytes & u32_pair(15, 15)) + ((bytes >> 6) & u32_pair(1, 1)) * 9;
+        raw_store32(out, (u32_low(nibbles) << 4) | u32_high(nibbles));
+        read_at = read_at + 8;
+        out = out + 4;
+    }
+    raw_store32(dest, start + decoded);
+    true
+}

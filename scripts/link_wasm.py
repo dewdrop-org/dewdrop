@@ -1,14 +1,11 @@
 """Link a Dew wasm32 object as a standalone WASI or Facet command."""
 
 import argparse
-import hashlib
-import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 
-from checked_runtime import add_runtime_selection, compile_checked, uses_dew_runtime, wasm_storage
+from checked_runtime import add_runtime_selection, compile_checked, runtime_compiler, wasm_storage
 from package_link import package_artifact, package_lock
 
 
@@ -26,10 +23,6 @@ COMPILER_HOST = {
     "compile_error": ("i32",), "compile_dependency_error": ("i32", "i32"), "source_file_end": ("i32",), "source_prelude": ("i32",),
     "feature_lookup": ("i32", "i32"), "feature_byte": ("i32", "i32"),
 }
-RUNTIME_BUILD_FLAGS = (
-    "-O", "ReleaseFast", "-target", "wasm32-freestanding", "-fno-entry", "-rdynamic", "-fstrip",
-    "--export-memory", "-fno-stack-check", "-fno-stack-protector",
-)
 
 
 class OutputAliasesInput(ValueError):
@@ -207,7 +200,7 @@ def function_signatures(data):
     return result
 
 
-LINKER_NAMESPACES = {"rt", "app", "host", "os", "command", "checked.host"}
+LINKER_NAMESPACES = {"rt", "app", "host", "os", "command", "checked.host", "driver.io", "stdlib.io", "socket_abi"}
 
 
 def resolve_providers(app, args):
@@ -279,37 +272,6 @@ def replace_exports(data, select):
             payload = encode(len(items)) + b"".join(items)
         module.extend(bytes([section]) + encode(len(payload)) + payload)
     return bytes(module)
-
-
-def cached_runtime(args, source):
-    """Build the checked runtime once for each source/toolchain combination."""
-    zig = shutil.which(args.zig) or args.zig
-    version = subprocess.run((zig, "version"), check=True, capture_output=True).stdout
-    digest = hashlib.sha256()
-    digest.update(b"dewdrop-wasm-runtime\0" + source.encode())
-    digest.update(os.fsencode(str(Path(zig).resolve())))
-    digest.update(b"\0" + version)
-    digest.update(b"\0" + "\0".join(RUNTIME_BUILD_FLAGS).encode())
-    digest.update(b"\0" + Path(__file__).read_bytes())
-    for path in sorted((ROOT / "runtime").rglob("*.zig")):
-        digest.update(b"\0" + os.fsencode(str(path.relative_to(ROOT))))
-        digest.update(b"\0" + path.read_bytes())
-    cache = ROOT / "build" / "cache" / "wasm-runtime"
-    cache.mkdir(parents=True, exist_ok=True)
-    artifact = cache / f"{source.removesuffix('.zig')}-{digest.hexdigest()}.wasm"
-    if artifact.is_file() and artifact.read_bytes().startswith(HEADER):
-        return artifact
-    with tempfile.NamedTemporaryFile(prefix=artifact.stem + ".", suffix=".wasm",
-                                     dir=cache, delete=False) as temporary:
-        pending = Path(temporary.name)
-    try:
-        subprocess.run((zig, "build-exe", ROOT / "runtime" / source, *RUNTIME_BUILD_FLAGS,
-                        f"-femit-bin={pending}"), check=True)
-        pending.write_bytes(replace_exports(pending.read_bytes(), runtime_names))
-        os.replace(pending, artifact)
-    finally:
-        pending.unlink(missing_ok=True)
-    return artifact
 
 
 def runtime_names(name, kind):
@@ -409,7 +371,7 @@ def link(args):
     app = args.module.read_bytes()
     providers, namespaces = resolve_providers(app, args)
     protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter,
-                                 args.runtime_bootstrap, args.runtime_dew,
+                                 runtime_compiler(args),
                                  *(module for _, module in args.link_module), *providers.values()))
     args.output.unlink(missing_ok=True)
     wasi_command = args.compiler_host or args.wasi_sockets_adapter
@@ -417,20 +379,19 @@ def link(args):
     binding = "facet" if args.facet or (facet_imports and not wasi_command) else "wasi"
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
-        dew_runtime = uses_dew_runtime(args)
-        if dew_runtime:
-            if args.compiler_host or args.wasi_sockets_adapter:
-                raise ValueError("the Dew serial runtime does not yet include the compiler host or sockets")
-            raw_runtime = compile_checked(args, work, "wasm32-wasi", "wasm")
-            raw_runtime.write_bytes(replace_exports(raw_runtime.read_bytes(), runtime_names))
-        else:
-            source = "compiler_wasi.zig" if args.compiler_host else "checked.zig"
-            raw_runtime = cached_runtime(args, source)
+        runtime = compile_checked(args, work, "wasm32-wasi", "wasm", wasi=binding == "wasi")
+        raw_runtime = work / "rt.wasm"
+        raw_runtime.write_bytes(replace_exports(runtime.read_bytes(), runtime_names))
         host = work / "host.wat"
         host.write_text("\n".join(host_module(app, args.fixture_host, args.compiler_host)))
         sources = ((host, "host"), (BINDINGS / f"{binding}.wat", "os"), (BINDINGS / "command.wat", "command"))
-        if dew_runtime:
-            sources += ((wasm_storage(work), "checked.host"),)
+        foundation = ROOT / "runtime" / "foundation"
+        sources += ((wasm_storage(work, args.compiler_host), "checked.host"),
+                    (foundation / "socket_abi.wat", "socket_abi"))
+        if binding == "wasi":
+            sources += ((ROOT / "runtime" / "checked" / "stdlib_io_wasi.wat", "stdlib.io"),)
+        if args.compiler_host:
+            sources += ((foundation / "wasi_input.wat", "driver.io"),)
         command = [args.wasm_merge, raw_runtime, "rt", args.module, "app"]
         for source, label in sources:
             binary = work / f"{label}.wasm"
@@ -469,7 +430,6 @@ def main():
     parser.add_argument("--facet", action="store_true", help="select the Facet command adapter explicitly")
     parser.add_argument("--compiler-host", action="store_true", help="link seekable WASI source input and artifact output")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--zig", default="zig")
     add_runtime_selection(parser)
     parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
                         help="satisfy imports from a core Wasm library module")
@@ -484,7 +444,7 @@ def main():
                         help="link as a WASI 0.2 command component with sockets")
     args = parser.parse_args()
     try:
-        protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter,
+        protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter, runtime_compiler(args),
                                      *(module for _, module in args.link_module)))
         link(args)
     except OutputAliasesInput as error:

@@ -960,7 +960,7 @@ entries.
 
 ### 10.2 Native platform interface files
 
-`runtime/platform.zig` is the native OS contract. A platform implementation
+The [runtime platform contract](runtime-platform.md) specifies the native OS boundary. A platform implementation
 provides:
 
 | Symbol | Requirement |
@@ -984,18 +984,18 @@ The per-architecture and per-OS files are part of the runtime contract:
 - `runtime/linux/entries.S` binds optional Dew entry points and
   `runtime/bridge.S` supplies the architecture-specific checked call bridge
   and code-stub template.
-- `runtime/macos/platform.zig` uses libSystem, `MAP_JIT`, pthread identity, and
+- `runtime/checked/macos.dew` uses libSystem, `MAP_JIT`, pthread identity, and
   instruction-cache invalidation. Its linked hosts are x86-64 and AArch64.
-- `runtime/windows/platform.zig` uses kernel32 reservation, protection,
+- `runtime/checked/windows.dew` uses kernel32 reservation, protection,
   instruction-cache, console, process, and thread services. The verified host
   is x86-64; an AArch64 link target exists but is not in the verified CI host
   matrix.
-- `runtime/linux/compiler_io.S`, `runtime/macos/compiler_io.zig`, and
-  `runtime/windows/compiler_io.zig` implement seekable source input for a
+- `runtime/linux/compiler_io.S`, `runtime/driver/macos.dew`, and
+  `runtime/driver/windows.dew` implement seekable source input for a
   self-hosted compiler executable. They are compiler-driver interfaces, not
   language intrinsics.
 
-The checked policy and memory rules remain in `runtime/checked.zig`; platform
+The checked policy and memory rules remain in `runtime/checked/`; platform
 files do not redefine Dew ownership or trap semantics.
 
 ### 10.3 WebAssembly command linking

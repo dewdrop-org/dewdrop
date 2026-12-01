@@ -48,8 +48,8 @@ void observe(uint32_t value) { delta = value; }
 uint32_t increment(uint32_t value) __asm__("math.increment");
 uint32_t increment(uint32_t value) { return value + delta; }
 """)
-    run(args.zig, "cc", "-target", "x86_64-linux-gnu", "-c", c, "-o", obj)
-    run(args.zig, "ar", "rcs", archive, obj)
+    run(args.clang, "--target=x86_64-linux-gnu", "-c", c, "-o", obj)
+    run(args.ar, "rcs", archive, obj)
     package = work / "vendor" / "services"
     library = package / "lib"
     library.mkdir(parents=True)
@@ -77,8 +77,8 @@ uint32_t increment(uint32_t value) { return value + delta; }
     package_fixture.write_text(fixture.read_text().replace(NAMESPACE, PACKAGE))
     child = work / "src"
     child.mkdir()
-    link_wasm = (sys.executable, ROOT / "scripts/link_wasm.py", "--zig", args.zig)
-    link_native = (sys.executable, ROOT / "scripts/link_native.py", "--zig", args.zig, "linux-x86_64")
+    link_wasm = (sys.executable, ROOT / "scripts/link_wasm.py")
+    link_native = (sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64")
     config = wasmtime.Config()
     config.wasm_multi_memory = True
     engine = wasmtime.Engine(config)
@@ -273,7 +273,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bootstrap", type=Path, default=ROOT / "build/dewdrop")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
-    parser.add_argument("--zig", default="zig")
+    parser.add_argument("--clang", default="clang")
+    parser.add_argument("--ar", default="llvm-ar")
     with tempfile.TemporaryDirectory(prefix="dewdrop-foreign-") as work:
         check(parser.parse_args(), Path(work))
     print("Foreign blocks passed with both compilers, locked providers, custom Wasm, WASI and Facet")

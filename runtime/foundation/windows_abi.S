@@ -56,15 +56,11 @@ ddf_win_open:
 .seh_endproc
 #endif
 
-.globl ddf_worker_address
-ddf_worker_address:
-    lea .Lworker(%rip), %rax
-    ret
-
+.macro dew_entry name, target, count
 #ifndef __ELF__
-.seh_proc .Lworker
+.seh_proc \name
 #endif
-.Lworker:
+\name:
     /* The Windows caller owns these registers across the call. A Dew
      * callee uses SysV preservation and can freely modify all of them. */
     push %rdi
@@ -123,7 +119,10 @@ ddf_worker_address:
     .seh_endprologue
 #endif
     mov %rcx, %rdi
-    call ddf_worker
+    .if \count > 1
+    mov %rdx, %rsi
+    .endif
+    call \target
     movdqu 0(%rsp), %xmm6
     movdqu 16(%rsp), %xmm7
     movdqu 32(%rsp), %xmm8
@@ -140,6 +139,23 @@ ddf_worker_address:
     ret
 #ifndef __ELF__
 .seh_endproc
+#endif
+.endm
+
+#ifdef DEW_CHECKED_RUNTIME
+.globl dd_os_spawn_probe
+dew_entry dd_os_spawn_probe, dd_checked_spawn_probe, 2
+#ifdef DEW_TASKS
+.globl ddc_task_start
+dew_entry ddc_task_start, dd_task_worker_main, 1
+#endif
+#else
+.globl ddf_worker_address
+ddf_worker_address:
+    lea .Lworker(%rip), %rax
+    ret
+
+dew_entry .Lworker, ddf_worker, 1
 #endif
 
 #elif defined(__aarch64__)
@@ -158,11 +174,22 @@ ddf_win_open:
     mov x6, xzr
     b CreateFileW
 
+#ifdef DEW_CHECKED_RUNTIME
+.globl dd_os_spawn_probe
+dd_os_spawn_probe:
+    b dd_checked_spawn_probe
+#ifdef DEW_TASKS
+.globl ddc_task_start
+ddc_task_start:
+    b dd_task_worker_main
+#endif
+#else
 .globl ddf_worker_address
 ddf_worker_address:
     adrp x0, ddf_worker
     add x0, x0, :lo12:ddf_worker
     ret
+#endif
 #endif
 
 win allocate, VirtualAlloc

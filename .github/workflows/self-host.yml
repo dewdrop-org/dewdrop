@@ -1,4 +1,4 @@
-name: Dew compiler
+name: Dew compiler and no-Zig release
 
 on:
   push:
@@ -18,11 +18,13 @@ jobs:
         with:
           python-version: '3.12'
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
+        with:
+          cache: false
       - name: Install compiler test tools
         run: |
           python -m pip install -r requirements-check.txt
           sudo apt-get update
-          sudo apt-get install -y llvm
+          sudo apt-get install -y clang lld llvm strace
           # Ubuntu 24.04's QEMU predates the RVV Zvfh execution tests.
           qemu_package=qemu-user_10.2.1+ds-1ubuntu3_amd64.deb
           curl --fail --location --retry 3 --output "$RUNNER_TEMP/$qemu_package" "https://archive.ubuntu.com/ubuntu/pool/universe/q/qemu/$qemu_package"
@@ -34,12 +36,25 @@ jobs:
           printf '%s  %s\n' '2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489' "$RUNNER_TEMP/$archive" | sha256sum --check
           tar -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/binaryen-version_133/bin" >> "$GITHUB_PATH"
-      - run: just build
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/wasi-adapter.wasm" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v39.0.0/wasi_snapshot_preview1.command.wasm"
+          printf '%s  %s\n' '739efea30214660695b7a1e97ece162a79dc111ca280366263a985a5483605b4' "$RUNNER_TEMP/wasi-adapter.wasm" | sha256sum --check
+          echo "DEW_WASI_SOCKETS_ADAPTER=$RUNNER_TEMP/wasi-adapter.wasm" >> "$GITHUB_ENV"
+      - name: Bootstrap with Zig unavailable
+        run: |
+          if command -v zig; then exit 1; fi
+          test ! -e build/dewdrop && test ! -e build/cache
+          strace -f -e trace=execve -o "$RUNNER_TEMP/dew-exec.log" just self-host
+          if rg 'execve\("[^"]*/zig(?:\.exe)?"' "$RUNNER_TEMP/dew-exec.log"; then exit 1; fi
+          if git grep -n -E 'zi[g] (build-obj|build-exe|cc|ar)|--zi[g]|zi[g]@' -- scripts runtime justfile .mise.toml .github; then exit 1; fi
       - name: Run compiler, stdlib, and linker checks
         run: |
           just check
           just check-bootstrap
-          just check-stdlib-modules bytes codecs deque fs hash heap json random time
+          just check-stdlib-modules --check-wasi-compiler
+          just check-scoped-tasks
+          just check-checked-runtime --require-emulators --dew build/dewdrop-dew
+          python scripts/check_wasi_socket_abi.py --dew build/dewdrop-dew
       - name: Run encoder and cross-target checks
         run: |
           just check-encoders
@@ -54,6 +69,7 @@ jobs:
           just release-linux
           mkdir -p artifacts/linux-x86_64
           cp build/dewdrop-dew-stripped artifacts/linux-x86_64/dewdrop-stripped
+          python scripts/package_release.py build/dewdrop-dew-stripped artifacts/packages/dewdrop-linux-x86_64-stripped.zip
       - name: Check bootstrap output parity on every emitter
         run: just check-output-parity
       - name: Build the bootstrap compiler and reference fixtures
@@ -62,20 +78,28 @@ jobs:
           python scripts/check_self_host_native.py --oracle build/dewdrop --fixtures artifacts/fixtures
       - name: Verify the self-rebuild and link the Dew-generated objects
         run: |
+          just check-self-host-native-rebuild
           python scripts/check_self_host_wasm.py --compiler build/bootstrap-dew \
             --fixtures artifacts/fixtures --output artifacts/wasi
+          python scripts/check_driver_failures.py --native build/bootstrap-dew --wasi artifacts/wasi/dewdrop.wasi.wasm
+          python scripts/package_release.py artifacts/wasi/dewdrop.wasi.wasm artifacts/packages/dewdrop-wasi.zip --wasi
           for target in $(python scripts/self_host_matrix.py self-host-native-targets); do
             build/bootstrap-dew -Dtarget="$target" < fixtures/self-host-native.dew > "build/probe.$target.o"
           done
           for platform in $(python scripts/self_host_matrix.py host-platforms); do
             suffix=""
+            link_options=()
             if [[ "$platform" == windows-* ]]; then suffix=".exe"; fi
+            if [[ "$platform" == macos-* ]]; then
+              suffix=".objects"
+              link_options=(--emit-macos-objects)
+            fi
             mkdir -p "artifacts/$platform"
             python scripts/build_self_host.py "$platform" "artifacts/$platform/dewdrop$suffix" \
-              --dew-compiler build/bootstrap-dew
-            python scripts/link_native.py "$platform" "build/probe.${platform#*-}.o" "artifacts/$platform/probe$suffix"
+              --dew-compiler build/bootstrap-dew "${link_options[@]}"
+            python scripts/link_native.py "$platform" "build/probe.${platform#*-}.o" "artifacts/$platform/probe$suffix" "${link_options[@]}"
             for name in $(python scripts/self_host_matrix.py execution-probes); do
-              python scripts/link_native.py "$platform" "artifacts/fixtures/$name.${platform#*-}.o" "artifacts/$platform/$name$suffix"
+              python scripts/link_native.py "$platform" "artifacts/fixtures/$name.${platform#*-}.o" "artifacts/$platform/$name$suffix" "${link_options[@]}"
             done
           done
       - name: Include Dewdrop license with the artifacts
@@ -125,6 +149,15 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           EXECUTABLE: ${{ matrix.executable }}
         run: |
+          if command -v zig; then exit 1; fi
+          if [[ "$PLATFORM" == macos-* ]]; then
+            sdk=$(xcrun --sdk macosx --show-sdk-path)
+            arch="${PLATFORM#*-}"
+            for bundle in "artifacts/$PLATFORM/"*.objects; do
+              clang --target="$arch-apple-macos12" -isysroot "$sdk" -nostdlib \
+                "$bundle"/*.obj -lSystem -o "${bundle%.objects}"
+            done
+          fi
           binary="artifacts/$PLATFORM/$EXECUTABLE"
           probe="artifacts/$PLATFORM/probe${EXECUTABLE#dewdrop}"
           if [[ "$PLATFORM" != windows-* ]]; then chmod +x "$binary" "$probe"; fi
@@ -139,7 +172,12 @@ jobs:
             --execution-probe-directory "artifacts/$PLATFORM" \
             --execution-probe-suffix "${EXECUTABLE#dewdrop}" \
             --report report.json
+          options=()
+          if [[ "$PLATFORM" == windows-* ]]; then options=(--windows); fi
+          python scripts/package_release.py "$binary" "dewdrop-$PLATFORM.zip" "${options[@]}"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: compile-measurements-${{ matrix.platform }}
-          path: report.json
+          path: |
+            report.json
+            dewdrop-${{ matrix.platform }}.zip

@@ -50,6 +50,10 @@ def http_server():
         (b"HEAD", b"", (b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n",)),
         (b"GET", b"", (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n!",)),
         (b"GET", b"", (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n?",)),
+        (b"GET", b"", (b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\n",)),
+        (b"GET", b"", (b"HTTP/1.0 202 Accepted\r\nCONTENT-LENGTH: 02\r\ncontent-length:\t2 \t\r\n\r\nYZ",)),
+        (b"GET", b"", (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ChUnKeD\r\n\r\n1\r\nx\r\n0\r\ninvalid trailer\r\n\r\n",)),
+        (b"GET", b"", (b"HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n",)),
     )
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -90,7 +94,6 @@ def http_server():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
-    parser.add_argument("--zig", default="zig")
     parser.add_argument("--wasmtime", default=os.environ.get("WASMTIME", "wasmtime"))
     parser.add_argument("--wasi-sockets-adapter", type=Path, default=os.environ.get("DEW_WASI_SOCKETS_ADAPTER"))
     parser.add_argument("modules", nargs="*")
@@ -121,8 +124,8 @@ def main():
                 for target, output in (("x86_64", obj), ("wasm32-wasi", wasm_obj)):
                     with output.open("wb") as artifact:
                         run((compiler, f"-Dtarget={target}", source, *library_sources(name)), stdout=artifact)
-                run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native, "--zig", args.zig))
-                run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, "--zig", args.zig, *link_flags))
+                run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native))
+                run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, *link_flags))
                 run((native,), status=status, cwd=work, timeout=15)
                 run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=work, timeout=15)
                 print(f"{name}: passed on Linux x86-64 and WASI", flush=True)
@@ -132,7 +135,7 @@ def main():
             linked = work / "compiler-command.wasm"
             with artifact.open("wb") as output:
                 run((compiler, "-Dtarget=wasm32-wasi", *source_files(executable=True)), stdout=output)
-            run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--zig", args.zig, "--compiler-host"))
+            run((sys.executable, ROOT / "scripts/link_wasm.py", artifact, linked, "--compiler-host"))
             paths = (FIXTURES / "hash.dew", *library_sources("hash"))
             expected = run((compiler, "-Dtarget=wasm32-wasi", *paths), capture_output=True).stdout
             relative = tuple(path.relative_to(ROOT) for path in paths)

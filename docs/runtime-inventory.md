@@ -2,7 +2,7 @@
 
 The bootstrap compiler and Dew compiler parse directly into per-function SSA or retained tapes. The native emitters write ELF relocatables. The desktop linker translates those objects to Mach-O or COFF, and the Wasm linker composes the application, checked runtime, host adapter and command entry. The existing runtime and compiler-host entry points in the following table are the behavior reference.
 
-**A** denotes compiler-emitted machine operations, **B** denotes platform bindings and ABI adapters, **C** denotes Dew runtime routines, and **U** denotes unavailable capabilities. Verification describes the intended acceptance evidence. See the foundation design for executed checks.
+**A** denotes compiler-emitted machine operations, **B** denotes platform bindings and ABI adapters, **C** denotes Dew runtime routines, and **U** denotes unavailable capabilities. Verification describes acceptance evidence. The former Zig source names are retained here to map dependencies to the production Dew ports. See the [migration ledger](runtime-migration.md) for executed checks and build paths.
 
 | Existing dependency | Required behavior | Proposed implementation | Targets | ABI and memory contract | Verification |
 | --- | --- | --- | --- | --- | --- |
@@ -35,10 +35,9 @@ The bootstrap compiler and Dew compiler parse directly into per-function SSA or 
 | Native executable memory and native wait/wake on Wasm | Fail explicitly outside supported execution model | U | WASI, component and Facet | No native threads, executable pages, or os handles in linear memory | Negative capability tests |
 
 
-## Implemented evidence and remaining runtime work
+## Implemented evidence
 
-- The freestanding compiler tests exercise machine memory and bit operations, native atomics, fixed indirect calls, native symbol relocations and Wasm memory selection. Native raw data and callback entry are supplied by narrowly scoped adapters. Source-declared raw buffers and layouts remain open.
-- The Linux Dew unit implements memory movement and scratch resizing, the numeric trap messages, positional file input, full writes, environment lookup, clock and entropy and TCP loopback. The existing entry, TLS and VM adapters are reused. The independent worker exercises clone, guarded stacks, publication and final reclamation. DNS, the checked task queue and callback permits still use the existing runtime.
-- The macOS and Windows Dew units compile platform VM, JIT publication, positioned source input, stream output, environment access and condition-based worker waits. Windows includes argument decoding and UTF conversion. The translated desktop objects provide link evidence for Windows and native SDK fixtures for macOS. Desktop execution remains subject to the matrix in the design.
-- The Wasm Dew unit exercises runtime/application memory, page reuse, Preview 1 argument and file input and Facet output. The socket component uses the canonical result records, WAT adapters, caller-lent realloc and resource drops in an executed loopback test. Existing host dispatch, the full socket API, DNS, and the checked root and scratch policy still use the current runtime.
-- Checked root and reference generations, recursion accounting, callback permit state, code leases, staged compiler I/O, the checked Wasm runtime and Zig-backed stdlib algorithms are separately tracked migration work. The ordinary linker, compiler bootstrap and packaging paths still use Zig.
+The [foundation design](runtime-foundation.md) records the primitive
+contracts and standalone platform probes. The [production migration
+ledger](runtime-migration.md) maps these dependencies to the working build
+paths and concrete execution tests.

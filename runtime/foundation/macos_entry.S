@@ -6,3 +6,5 @@ _main:
 #elif defined(__aarch64__)
     b _ddf_macos_main
 #endif
+
+#include "macos_open.inc"

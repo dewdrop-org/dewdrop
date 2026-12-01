@@ -197,7 +197,8 @@ def check_desktop(args, compiler, self_hosted, work, platform):
     host, arch = platform.split("-")
     macho = host == "macos"
     triple = f"{arch}-apple-macos12" if macho else f"{arch}-windows-gnu"
-    sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", f"{host}.dew", "native_scratch.dew")]
+    sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", f"{host}_platform.dew",
+                                               f"{host}.dew", "native_scratch.dew")]
     if not macho:
         sources.append(FOUNDATION / "windows_arguments.dew")
     sources.extend((FIXTURES / "scalar_bits.dew", FIXTURES / "native_indirect.dew", FIXTURES / "desktop.dew"))

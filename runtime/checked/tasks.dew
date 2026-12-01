@@ -1,0 +1,308 @@
+// Bounded scoped task executor. Layout and synchronization are documented
+// in tasks-layout.md. The target supplies the worker and wait/wake adapters.
+extern "dew.address" {
+    fn task_state() -> Address = "dd_task_state";
+    fn task_option_names() -> Address = "dd_task_option_names";
+}
+
+fn task_worker_record(state: Address, index: U32) -> Address {
+    state + 104 + u32_pair(index * 24, 0)
+}
+
+fn task_worker_local(state: Address, index: U32) -> Address {
+    state + 56 + u32_pair(index * 16, 0)
+}
+
+fn task_worker_key(state: Address, index: U32) -> Address {
+    state + 88 + u32_pair(index * 8, 0)
+}
+
+fn task_record(state: Address, index: U32) -> Address {
+    state + 224 + u32_pair(index * 32, 0)
+}
+
+fn task_queue_cell(state: Address, position: U32) -> Address {
+    state + 152 + u32_pair(position * 4, 0)
+}
+
+fn task_current_local(state: Address) -> Address {
+    let key = checked_thread_key();
+    if key == 0 { return 0; }
+    if key == load_owner(checked_owner_context() + 48) { return state + 40; }
+    if key == load_owner(task_worker_key(state, 0)) { return task_worker_local(state, 0); }
+    if key == load_owner(task_worker_key(state, 1)) { return task_worker_local(state, 1); }
+    0
+}
+
+fn task_context() -> Address {
+    let state = task_state();
+    let local = task_current_local(state);
+    if local != 0 {
+        let active = raw_load64(local);
+        if active != 0 { return active; }
+        if local == state + 40 { return checked_owner_context(); }
+    }
+    checked_trap(19);
+    0
+}
+
+fn task_lock(state: Address) -> Unit {
+    if compare_exchange(state, 0, 1) != 0 {
+        while exchange_acquire(state, 2) != 0 {
+            task_wait(state, 2);
+        }
+    }
+}
+
+fn task_unlock(state: Address) -> Unit {
+    if exchange_release(state, 0) == 2 { task_wake(state, false); }
+}
+
+fn task_option(index: U32, limit: U32) -> U32 {
+    let name = task_option_names() + u32_pair(index * 32, 0);
+    let value = task_environment(name);
+    if value == 0 { return 4294967295u32; }
+    var result = 0u32;
+    var at = 0u64;
+    while at < 16 {
+        let digit = raw_load8(value + at);
+        if digit == 0 && at != 0 { return result; }
+        if digit < 48 || digit > 57 { return 4294967295u32; }
+        result = result * 10 + digit - 48;
+        if result > limit { return 4294967295u32; }
+        at = at + 1;
+    }
+    4294967295u32
+}
+
+fn task_configure(argc: U64, argv: Address) -> Unit {
+    task_worker_configure(argc, argv);
+}
+
+fn task_start(state: Address) -> Unit {
+    if raw_load32(state + 20) != 0 { return; }
+    raw_store32(state + 20, 1);
+    raw_store64(state + 32, 18446744073709551615u64);
+    let queue_option = task_option(1, 16);
+    raw_store32(state + 16, if queue_option == 0 || queue_option > 16 { 16u32 } else { queue_option });
+    let worker_option = task_option(0, 2);
+    let worker_limit = if worker_option > 2 { 2u32 } else { worker_option };
+    var count = 0u32;
+    while count < worker_limit {
+        if !task_worker_start(count) { break; }
+        count = count + 1;
+        raw_store32(state + 12, count);
+    }
+}
+
+#feature(os == "linux")
+fn task_new_activation() -> Address {
+    let context = checked_take_scratch(393216);
+    if context == 0 { checked_trap(62); }
+    context
+}
+
+#feature(os != "linux")
+fn task_new_activation() -> Address {
+    let context = reserve_pages(393216, false);
+    if context == 0 { checked_trap(62); }
+    if !commit_pages(context, 393216, false) {
+        release_pages(context, 393216);
+        checked_trap(63);
+    }
+    context
+}
+
+fn task_execute(local: Address, entry: Address, argument: U32, arity: U32, recursion: U32) -> U32 {
+    if local == 0 { checked_trap(61); }
+    let previous = raw_load64(local);
+    let spare = raw_load64(local + 8);
+    var context = spare;
+    if spare == 0 {
+        context = task_new_activation();
+    } else {
+        raw_store64(local + 8, raw_load64(spare + 339456));
+    }
+    raw_store64(local, context);
+    raw_store32(context + 8, recursion);
+    let result = if arity == 0 { call_main(entry) } else { invoke_u32(entry, argument) };
+    if raw_load32(context) != 0 || raw_load32(context + 8) != recursion ||
+        raw_load32(context + 12) != 0 {
+        checked_trap(64);
+    }
+    release_arena(context);
+    raw_store64(local, previous);
+    raw_store64(context + 339456, raw_load64(local + 8));
+    raw_store64(local + 8, context);
+    result
+}
+
+fn task_release_local(local: Address) -> Unit {
+    var next = raw_load64(local + 8);
+    raw_store64(local + 8, 0);
+    while next != 0 {
+        let saved = next;
+        next = raw_load64(saved + 339456);
+        if !release_pages(saved, 393216) { checked_trap(65); }
+    }
+}
+
+fn task_remove_queued(state: Address, position: U32, count: U32) -> Address {
+    let cell = task_queue_cell(state, position);
+    let task = task_record(state, raw_load32(cell));
+    raw_store32(cell, raw_load32(task_queue_cell(state, count - 1)));
+    store_relaxed(state + 4, count - 1);
+    store_release(task, 2);
+    task
+}
+
+fn task_finish(task: Address, local: Address) -> Unit {
+    let result = task_execute(local, raw_load64(task + 8), raw_load32(task + 16),
+                              raw_load32(task + 20), raw_load32(task + 24));
+    raw_store32(task + 4, result);
+    store_release(task, 3);
+    task_wake(task, false);
+}
+
+export fn dd_task_worker_main(worker_index: U64) -> U32 {
+    let state = task_state();
+    let index = u32_low(worker_index);
+    let key = task_worker_key(state, index);
+    let local = task_worker_local(state, index);
+    store_owner(key, checked_thread_key());
+    while true {
+        task_lock(state);
+        let count = load_relaxed(state + 4);
+        if count == 4294967295u32 {
+            task_unlock(state);
+            task_release_local(local);
+            store_owner(key, 0);
+            return 0;
+        }
+        if count != 0 {
+            let task = task_remove_queued(state, count - 1, count);
+            task_unlock(state);
+            task_finish(task, local);
+        } else {
+            raw_store32(state + 8, raw_load32(state + 8) + 1);
+            task_unlock(state);
+            task_wait(state + 4, 0);
+            task_lock(state);
+            raw_store32(state + 8, raw_load32(state + 8) - 1);
+            task_unlock(state);
+        }
+    }
+    0
+}
+
+fn task_completed(result: U32) -> U64 { (u32_pair(result, 0) << 1) | 1 }
+
+// The free mask is nonzero. Find the lowest set bit in bounded steps.
+fn task_free_index(available: U64) -> U32 {
+    var bits = available;
+    var index = 0u32;
+    if u32_low(bits) == 0 { index = 32; bits = bits >> 32; }
+    if (bits & 65535) == 0 { index = index + 16; bits = bits >> 16; }
+    if (bits & 255) == 0 { index = index + 8; bits = bits >> 8; }
+    if (bits & 15) == 0 { index = index + 4; bits = bits >> 4; }
+    if (bits & 3) == 0 { index = index + 2; bits = bits >> 2; }
+    if (bits & 1) == 0 { index + 1 } else { index }
+}
+
+export fn dd_task_spawn(argument: U32, entry: Address, arity: U32) -> U64 {
+    let state = task_state();
+    let local = task_current_local(state);
+    if local == 0 { checked_trap(61); }
+    let active = raw_load64(local);
+    let context = if active == 0 { checked_owner_context() } else { active };
+    let recursion = raw_load32(context + 8);
+    if local == state + 40 { task_start(state); }
+    task_lock(state);
+    let count = load_relaxed(state + 4);
+    let available = raw_load64(state + 32);
+    if raw_load32(state + 12) == 0 || count >= raw_load32(state + 16) || available == 0 {
+        task_unlock(state);
+        return task_completed(task_execute(local, entry, argument, arity, recursion));
+    }
+    let index = task_free_index(available);
+    raw_store64(state + 32, available & (available - 1));
+    let task = task_record(state, index);
+    raw_store64(task + 8, entry);
+    raw_store32(task + 16, argument);
+    raw_store32(task + 20, arity);
+    raw_store32(task + 24, recursion);
+    store_release(task, 1);
+    raw_store32(task_queue_cell(state, count), index);
+    store_relaxed(state + 4, count + 1);
+    let sleeping = raw_load32(state + 8) != 0;
+    task_unlock(state);
+    if sleeping { task_wake(state + 4, false); }
+    u32_pair(index + 1, 0) << 1
+}
+
+fn task_claim(state: Address, index: U32) -> Bool {
+    task_lock(state);
+    let count = load_relaxed(state + 4);
+    var position = 0u32;
+    while position < count {
+        if raw_load32(task_queue_cell(state, position)) == index {
+            task_remove_queued(state, position, count);
+            task_unlock(state);
+            return true;
+        }
+        position = position + 1;
+    }
+    task_unlock(state);
+    false
+}
+
+fn task_collect(state: Address, task: Address, index: U32) -> U32 {
+    let result = raw_load32(task + 4);
+    task_lock(state);
+    store_release(task, 0);
+    let bit = 1u64 << u32_pair(index, 0);
+    raw_store64(state + 32, raw_load64(state + 32) | bit);
+    task_unlock(state);
+    result
+}
+
+export fn dd_task_join(handle: U64, outstanding: U32) -> U32 {
+    if outstanding == 0 { return 0; }
+    if (handle & 1) != 0 { return u32_low(handle >> 1); }
+    if handle == 0 || handle > 128 { checked_trap(66); }
+    let state = task_state();
+    let index = u32_low(handle >> 1) - 1;
+    let task = task_record(state, index);
+    if load_acquire(task) == 1 && task_claim(state, index) {
+        task_finish(task, task_current_local(state));
+        return task_collect(state, task, index);
+    }
+    var phase = load_acquire(task);
+    while phase == 2 {
+        task_wait(task, 2);
+        phase = load_acquire(task);
+    }
+    if phase != 3 { checked_trap(67); }
+    task_collect(state, task, index)
+}
+
+fn task_shutdown() -> Unit {
+    let state = task_state();
+    let count = raw_load32(state + 12);
+    if count != 0 {
+        task_lock(state);
+        if raw_load64(state + 32) != 18446744073709551615u64 { checked_trap(68); }
+        // Set the sentinel before waking to close the race between unlock
+        // and wait. Workers cannot wait on the former pending value.
+        store_relaxed(state + 4, 4294967295u32);
+        task_unlock(state);
+        task_wake(state + 4, true);
+        var index = 0u32;
+        while index < count {
+            if !task_worker_join(index) { checked_trap(69); }
+            index = index + 1;
+        }
+    }
+    task_release_local(state + 40);
+    task_worker_cleanup();
+}

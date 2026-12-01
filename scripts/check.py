@@ -16,7 +16,7 @@ import tempfile
 import time
 
 import wasmtime
-from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, runtime_commands
+from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, REGISTER_HOST, check_freestanding, linux_objects
 from link_native import translated_assembly
 from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
@@ -919,15 +919,16 @@ class Checker:
                 """, fp16)
 
     def suite(self):
-        self.native_runtime = []
-        for output, command in runtime_commands(self.args.zig, [self.args.cc], "x86_64", self.work):
-            self.run(*command)
-            self.native_runtime.append(output)
         self.run(self.args.goose, "check", "compiler/dewdrop.goose")
         _, _, compiler_build = self.run(
             self.args.goose, "build", "compiler/dewdrop.goose", "-O2", "-o", self.compiler,
             measured=True,
         )
+        self.args.runtime_bootstrap = self.compiler
+        self.args.runtime_dew = None
+        self.args.compiler_host = False
+        self.args.vectors_enabled = "true"
+        self.native_runtime = linux_objects(self.args, self.work, "x86_64")
         obj, native_emit = self.compile(FIXTURE, "hard_slice", "x86_64")
         exe, native_link = self.link(obj, "hard_slice")
         wasm, wasm_emit = self.compile(FIXTURE, "hard_slice", "wasm32-unknown")
@@ -1121,7 +1122,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--goose", default="goose")
     parser.add_argument("--cc", default="gcc")
-    parser.add_argument("--zig", default="zig")
+    parser.add_argument("--clang", default="clang")
     parser.add_argument("--wasm-validate", default="wasm-validate")
     parser.add_argument("--wasm2wat", default="wasm2wat")
     parser.add_argument("--objdump", default="llvm-objdump")

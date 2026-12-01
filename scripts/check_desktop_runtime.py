@@ -1,18 +1,31 @@
-"""Cross-link the desktop runtime and run the hard slice when a loader is available."""
+"""Build and run the checked Dew runtime on desktop platforms."""
 
 if not __debug__:
     raise SystemExit("check_desktop_runtime.py requires assertions; do not run Python with -O")
 
 import argparse
+import os
 from pathlib import Path
-import platform
 import re
 import subprocess
 import sys
 import tempfile
 
+from checked_runtime import add_runtime_selection
+from link_checked_desktop import (
+    add_desktop_options,
+    desktop_objects,
+    link_checked_desktop,
+    link_macos_objects,
+    macos_sdk,
+)
+from link_native import translated_assembly, verify_providers
+from self_host_matrix import native_host_arch, native_host_os
+
 
 ROOT = Path(__file__).resolve().parents[1]
+PLATFORMS = ("macos-x86_64", "macos-aarch64", "windows-x86_64", "windows-aarch64")
+SOURCES = ("hard_slice.dw", "growable-arrays.dew")
 
 
 def run(*args, status=0):
@@ -23,64 +36,124 @@ def run(*args, status=0):
     return process.stdout, process.stderr
 
 
-def check(args, directory):
-    expected = bytes.fromhex((ROOT / "fixtures" / "hard_slice.hex").read_text())
-    executed = []
-    host_machine = {"AMD64": "x86_64", "ARM64": "aarch64", "arm64": "aarch64"}.get(
-        platform.machine(), platform.machine())
-    for arch in ("x86_64", "aarch64"):
-        program = directory / f"{arch}.o"
-        run(args.compiler, f"-Dtarget={arch}", ROOT / "fixtures" / "hard_slice.dw", program)
-        for host in ("macos", "windows"):
-            target = f"{host}-{arch}"
-            exe = directory / (target + (".exe" if host == "windows" else ""))
-            command = [sys.executable, ROOT / "scripts" / "link_native.py", target, program, exe,
-                       "--zig", args.zig, "--fixture-host"]
-            run(*command)
-            if host == "macos":
-                imports, _ = run(args.objdump, "--macho", "--dylibs-used", exe)
-                assert re.findall(rb"^\s+(/[^ ]+)", imports, re.M) == [b"/usr/lib/libSystem.B.dylib"]
-            else:
-                imports, _ = run(args.readobj, "--coff-imports", exe)
-                assert re.findall(rb"Name: (\S+\.dll)", imports, re.I) == [b"KERNEL32.dll"]
-                for name in (b"VirtualAlloc", b"VirtualProtect", b"WriteFile", b"ExitProcess", b"CreateThread"):
-                    assert name in imports
-            print(f"{target}: linked and system imports verified")
+def executable(directory, platform, source):
+    suffix = ".exe" if platform.startswith("windows-") else ""
+    return directory / platform / Path(source).stem / f"app{suffix}"
 
-            if arch == host_machine and (host, sys.platform) in (("macos", "darwin"), ("windows", "win32")):
-                launcher = (exe,)
-            elif host == "windows" and arch == "x86_64" and args.wine:
-                launcher = (args.wine, exe)
-            else:
+
+def archive(args, directory, platform):
+    host, arch = platform.split("-")
+    args.platform = platform
+    needs_sdk = host == "macos" and native_host_os() != "macos" and args.macos_sdk is None
+    for source in SOURCES:
+        output = executable(directory, platform, source)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        obj = output.with_suffix(".o")
+        run(args.compiler, f"-Dtarget={arch}", f"-Dos={host}", ROOT / "fixtures" / source, obj)
+        args.fixture_host = source == "hard_slice.dw"
+        args.output = output
+        if needs_sdk:
+            objects = desktop_objects(args, output.parent, arch, obj, translated_assembly)
+            for item in objects:
+                headers, _ = run(args.readobj, "--file-header", item)
+                assert b"Mach-O" in headers, headers
+        else:
+            link_checked_desktop(args, output.parent, arch, obj, {}, (),
+                                 translate=translated_assembly, verify_providers=verify_providers)
+    if needs_sdk:
+        print(f"{platform}: compiled and translated to Mach-O, SDK link unavailable")
+
+
+def verify(args, directory, platform):
+    host, arch = platform.split("-")
+    hard_slice = executable(directory, platform, SOURCES[0])
+    arrays = executable(directory, platform, SOURCES[1])
+    if host == "macos":
+        if native_host_os() != "macos" and args.macos_sdk is None:
+            return
+        sdk = macos_sdk(args.macos_sdk)
+        run(args.clang, f"--target={arch}-apple-macos12", "-isysroot", sdk, "-fsyntax-only",
+            ROOT / "fixtures" / "foundation" / "macos_layout_probe.c")
+        for output in (hard_slice, arrays):
+            if output.is_file():
                 continue
-            output, errors = run(*launcher)
-            if output != expected or b"trap:" in errors:
-                raise AssertionError(f"{target} hard slice produced {output.hex()} and {errors!r}")
-            for mode in ("trap", "callback-trap"):
-                output, errors = run(*launcher, mode, status=70)
-                if output or b"trap: assertion failed" not in errors.splitlines():
-                    raise AssertionError(f"{target} {mode} produced {output!r} and {errors!r}")
-            arrays = directory / f"{target}-arrays.o"
-            run(args.compiler, f"-Dtarget={arch}", ROOT / "fixtures" / "growable-arrays.dew", arrays)
-            executable = directory / (f"{target}-arrays" + (".exe" if host == "windows" else ""))
-            run(sys.executable, ROOT / "scripts" / "link_native.py", target, arrays, executable, "--zig", args.zig)
-            output, errors = run(*launcher[:-1], executable, status=42)
-            if output or b"trap:" in errors:
-                raise AssertionError(f"{target} arrays produced {output!r} and {errors!r}")
-            executed.append(target)
-    print("Executed hard-slice and trap modes on " + (", ".join(executed) if executed else "no desktop loader"))
+            objects = sorted(output.parent.glob("*.obj"))
+            if not objects:
+                raise ValueError(f"no translated macOS objects in {output.parent}")
+            link_macos_objects(args, arch, sdk, objects, output)
+        tool = ("xcrun", "otool", "-L") if native_host_os() == "macos" else (
+            args.objdump, "--macho", "--dylibs-used",
+        )
+        imports, _ = run(*tool, hard_slice)
+        assert re.findall(rb"^\s+(/[^ ]+)", imports, re.M) == [b"/usr/lib/libSystem.B.dylib"]
+    elif not args.skip_windows_import_audit:
+        imports, _ = run(args.readobj, "--coff-imports", hard_slice)
+        assert [name.lower() for name in re.findall(rb"Name: (\S+\.dll)", imports, re.I)] == [b"kernel32.dll"]
+        for name in (b"VirtualAlloc", b"VirtualProtect", b"WriteFile", b"ExitProcess", b"CreateThread"):
+            assert name in imports
+    if host != "windows" or not args.skip_windows_import_audit:
+        print(f"{platform}: linked and system imports verified")
+
+    if arch == native_host_arch() and host == native_host_os():
+        launcher = ()
+    elif host == "windows" and arch == "x86_64" and args.wine:
+        launcher = (args.wine,)
+    else:
+        print(f"{platform}: native execution unavailable")
+        return
+
+    expected = bytes.fromhex((ROOT / "fixtures" / "hard_slice.hex").read_text())
+    output, errors = run(*launcher, hard_slice)
+    if output != expected or b"trap:" in errors:
+        raise AssertionError(f"{platform} hard slice produced {output.hex()} and {errors!r}")
+    for mode in ("trap", "callback-trap"):
+        output, errors = run(*launcher, hard_slice, mode, status=70)
+        if output or b"trap: assertion failed" not in errors.splitlines():
+            raise AssertionError(f"{platform} {mode} produced {output!r} and {errors!r}")
+    output, errors = run(*launcher, arrays, status=42)
+    if output or b"trap:" in errors:
+        raise AssertionError(f"{platform} arrays produced {output!r} and {errors!r}")
+    print(f"{platform}: hard slice, trap modes and arrays passed" + (" under Wine" if launcher else " natively"))
+
+
+def check(args, directory):
+    for platform in args.target or PLATFORMS:
+        if args.verify_artifacts is None:
+            archive(args, directory, platform)
+        verify(args, directory, platform)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", default=ROOT / "build" / "dewdrop")
-    parser.add_argument("--zig", default="zig")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop")
+    parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
+    parser.add_argument("--lld", default=os.environ.get("LLD", "lld"))
     parser.add_argument("--objdump", default="llvm-objdump")
     parser.add_argument("--readobj", default="llvm-readobj")
     parser.add_argument("--wine")
+    parser.add_argument("--target", action="append", choices=PLATFORMS)
+    directories = parser.add_mutually_exclusive_group()
+    directories.add_argument("--output", type=Path, help="keep the test artifacts for native verification")
+    directories.add_argument("--verify-artifacts", type=Path, help="verify a directory created with --output")
+    parser.add_argument("--skip-windows-import-audit", action="store_true",
+                        help="execute Windows artifacts whose producer audited their PE imports")
+    add_runtime_selection(parser)
+    add_desktop_options(parser)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="dewdrop-desktop-") as temporary:
-        check(args, Path(temporary))
+    if args.skip_windows_import_audit and args.verify_artifacts is None:
+        parser.error("--skip-windows-import-audit requires --verify-artifacts")
+    args.compiler = args.compiler.resolve()
+    args.compiler_host = False
+    if args.runtime_bootstrap is None and args.runtime_dew is None:
+        args.runtime_bootstrap = args.compiler
+    if args.verify_artifacts is not None:
+        check(args, args.verify_artifacts.resolve(strict=True))
+    elif args.output is not None:
+        args.output.mkdir(parents=True, exist_ok=False)
+        check(args, args.output.resolve())
+    else:
+        with tempfile.TemporaryDirectory(prefix="dewdrop-desktop-") as temporary:
+            check(args, Path(temporary))
 
 
 if __name__ == "__main__":

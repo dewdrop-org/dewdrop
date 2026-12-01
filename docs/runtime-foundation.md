@@ -1,6 +1,6 @@
 # Freestanding Dew runtime foundation
 
-The bootstrap and Dew-written compilers accept freestanding units. Their existing SSA and retained tape lower the unit directly to ELF or core Wasm. A standalone build can link those units using Clang, LLD, WABT, Binaryen, and the available SDK inputs. The normal checked application and compiler-host paths still use Zig.
+The bootstrap and Dew-written compilers accept freestanding units. Their existing SSA and retained tape lower the unit directly to ELF or core Wasm. A standalone build can link those units using Clang, LLD, WABT, Binaryen, and the available SDK inputs. The checked application and compiler-host paths use the same freestanding compiler and platform contracts.
 
 The [dependency inventory](runtime-inventory.md) lists the existing runtime contracts, their proposed owners, and the evidence needed for a migration.
 
@@ -10,7 +10,7 @@ The [dependency inventory](runtime-inventory.md) lists the existing runtime cont
 | --- | --- |
 | A · Compiler | Direct scalar memory operations, bit reinterpretation, atomic access, fixed-signature indirect calls, explicit host calls and hardware traps. Preserve machine stack frames, scalar ABI and observable effects. |
 | B · Platform | Kernel and host ABI calls, data and function addresses, process/thread entry and stack switching, VM, output, file input, code publication and cleanup. The fixed assembly and WAT adapters own the register, data-section and ABI details. |
-| C · Runtime | Byte ranges and movement, full writes, file reading, trap diagnostics, worker state and join, and serial Wasm page reuse. Checked root and handle policy, the task pool and the compiler driver continue to use their existing implementation. |
+| C · Runtime | Byte ranges and movement, full writes, file reading, trap diagnostics, worker state and join, and serial Wasm page reuse. Checked root and handle policy, the task pool and the compiler driver use these services in the production Dew runtime. |
 
 Native startup establishes a stack and thread identity before entering Dew. Static storage has loader lifetime. The native witness initializes its context before starting a worker and retains it until join. It reserves and commits mappings before storing to them, and publishes code before invocation. The Wasm command gets two initialized memories before invoking Dew. The first runtime page holds command records and free-list metadata. Returned scratch pages begin beyond that page. A future checked layer can initialize its roots, arenas and callbacks after these platform services are available.
 
@@ -90,7 +90,7 @@ The linked command passes a no-result `_start` to the host and exposes runtime m
 
 `just check-foundation` builds fresh objects from the Goose bootstrap. It uses Python with `requirements-check.txt`, Clang, LLD, readelf, WABT, Binaryen and Wasmtime. The default uses a fresh temporary tree and has no cache. `--output DIR` retains the complete test artifacts in a new directory. `--require-no-zig` also requires Zig absent from PATH and builds the bootstrap from source. `--require-emulators` requires QEMU for Linux architectures other than the host. `--desktop` accepts the four desktop targets and uses llvm-dlltool plus the checked-in kernel32 import list for Windows. `--macos-sdk` supplies the macOS SDK. `--wasi-adapter` selects a Preview 1 command adapter for the socket component test and additionally requires wasm-tools.
 
-`scripts/check_foundation.py --dew-compiler build/dewdrop-dew` compiles the same witnesses with an existing native Dew compiler. Its native Linux compiler build still comes from `scripts/build_self_host.py` and uses Zig. CI builds the foundation artifacts from both compilers with a PATH without Zig. The `--verify-desktop TARGET ARTIFACTS` check links the translated objects against the runner's macOS SDK or runs the linked Windows executable. It exercises the worker lifecycle twice, scratch growth, code publication, and file input from a Unicode path. It checks exit status for missing or short files, missing or extra arguments, and an unset environment variable.
+`scripts/check_foundation.py --dew-compiler build/dewdrop-dew` compiles the same witnesses with an existing native Dew compiler. Use `just self-host` to build that compiler from the Goose bootstrap and the Dew runtime. CI builds the foundation artifacts from both compilers with a PATH without Zig. The `--verify-desktop TARGET ARTIFACTS` check links the translated objects against the runner's macOS SDK or runs the linked Windows executable. It exercises the worker lifecycle twice, scratch growth, code publication, and file input from a Unicode path. It checks exit status for missing or short files, missing or extra arguments, and an unset environment variable.
 
 | Target | Bootstrap emission | Dew emission | Existing runtime and compiler driver | Foundation evidence |
 | --- | --- | --- | --- | --- |
@@ -107,8 +107,11 @@ The linked command passes a no-result `_start` to the host and exposes runtime m
 
 Both local runs exercised freestanding source rejection, memory widths and signed or floating bit patterns, overlap and zero-length operations, storage addresses, failed allocation and growth, Linux trap output and status, file EOF, native code publication, thread join, and Wasm hardware and bounds faults. The Wasm output tests exercise interrupted writes, partial writes and zero progress. Existing bootstrap parity, native and WASI self-rebuild, foreign imports, stdlib modules including HTTP and TCP, and scoped tasks also passed locally. All eight native desktop foundation jobs passed in [the CI run for `39f5fc7c`](https://github.com/jtenner/dewdrop/actions/runs/46538930030).
 
-## Remaining migration
+## Production integration
 
-The normal linkers still build `runtime/checked.zig` or `checked_serial.zig`, the checked task executor and OS worker bindings, the desktop platform and compiler I/O shims, and the native or WASI compiler host. The standard library still pulls in the Zig JSON, bytes, file, time, codecs, URL, HTTP and network implementations. The ordinary build, compiler rebuild, runtime tests, release and packaging paths still use these products and Zig's link tools.
-
-The standalone foundation witnesses cover platform calls and representative ownership and error paths. The checked reference and scratch identity algorithms, callback permits, code lease registry, task queue and context reclamation, staged compiler output and source buffering, and stdlib algorithms require their own migration. Remaining foundation work includes source declarations for raw data and fixed stack buffers, first-class raw pointer and layout types, broader typed indirect ABI declarations, and production integration of the platform bindings. RV64 self-host emission, Windows AArch64 compiler-driver support and Wasm threads are outside the current support matrix.
+The normal linkers compile the checked context, storage, scheduler, platform
+bindings, compiler host, and standard-library services from Dew. The
+[production matrix](runtime-migration.md) records the validation and support
+limits. The [checked storage layout](../runtime/checked/layout.md) and
+[compiler host layout](../runtime/driver/layout.md) specify the raw records.
+The runtime uses explicit fixed storage and platform adapters.

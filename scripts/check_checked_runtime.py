@@ -19,6 +19,7 @@ from self_host_matrix import native_host_arch
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 LINUX_PROBES = ("hard_slice.dw", "growable-arrays.dew", "review-regressions.dew")
+BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew")
 TRAP = b"trap: assertion failed\n"
 
 
@@ -40,7 +41,7 @@ def check_native(args, work, runtime):
             if not qemu and args.require_emulators:
                 raise RuntimeError(f"missing QEMU for {target}")
             emulator = None if not qemu else (qemu,)
-        for fixture in (*LINUX_PROBES, "checked/utf8.dew"):
+        for fixture in (*LINUX_PROBES, *BYTE_PROBES):
             name = Path(fixture).stem
             subdir = work / f"{target}-{name}"
             subdir.mkdir()
@@ -90,9 +91,9 @@ def check_wasm(args, work, runtime):
         assert run(module, 0) == (0, EXPECTED, b"")
         for mode in (1, 2):
             assert run(module, mode) == (70, b"", TRAP)
-    for fixture, options in (("growable-arrays.dew", ()), ("checked/utf8.dew", ()),
-                             ("checked/utf8.dew", ("-Dvectors_enabled=false",))):
-        assert run_wasi(engine, build(fixture, *options), work) == (42, b"", b"")
+    for fixture in ("growable-arrays.dew", *BYTE_PROBES):
+        assert run_wasi(engine, build(fixture), work) == (42, b"", b"")
+    assert run_wasi(engine, build("checked/utf8.dew", "-Dvectors_enabled=false"), work) == (42, b"", b"")
     print("WASI Preview 1 and Facet: compiled, linked and executed")
 
 

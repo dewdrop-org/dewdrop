@@ -12,7 +12,6 @@ WASM_TOOLS := env("WASM_TOOLS", "wasm-tools")
 cargo_path := env("HOME", ".") / ".cargo/bin/cargo"
 default_cargo := if path_exists(cargo_path) == "true" { cargo_path } else { "cargo" }
 CARGO := env("CARGO", default_cargo)
-ZIG := env("ZIG", "zig")
 STRIP := env("STRIP", "strip")
 WINE := env("WINE", "")
 wine_arg := if WINE == "" { "" } else { "--wine " + quote(WINE) }
@@ -66,20 +65,20 @@ check-checked-runtime *args: build
     {{ quote(PYTHON) }} scripts/check_checked_runtime.py --bootstrap build/dewdrop {{ args }}
 
 check:
-    {{ quote(PYTHON) }} scripts/check.py --goose {{ quote(GOOSE) }} --cc {{ quote(CC) }} --zig {{ quote(ZIG) }} \
+    {{ quote(PYTHON) }} scripts/check.py --goose {{ quote(GOOSE) }} --cc {{ quote(CC) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }} --wasm2wat {{ quote(WASM2WAT) }} \
         --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }} \
         --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }}
-    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop --zig {{ quote(ZIG) }} \
+    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
 
 check-stdlib: build
-    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop --zig {{ quote(ZIG) }} \
+    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
 
 check-stdlib-self-host: self-host
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop --self-host {{ quote(SELF_HOST_EXE) }} \
-        --zig {{ quote(ZIG) }} --wasm-validate {{ quote(WASM_VALIDATE) }}
+        --wasm-validate {{ quote(WASM_VALIDATE) }}
 
 check-output-parity: build
     {{ quote(PYTHON) }} scripts/check_bootstrap_output_parity.py --compiler build/dewdrop --goose {{ quote(GOOSE) }}
@@ -90,20 +89,20 @@ check-encoders:
         --wasm-tools {{ quote(WASM_TOOLS) }} --wasm-validate {{ quote(WASM_VALIDATE) }} --cargo {{ quote(CARGO) }}
 
 check-cross: build
-    {{ quote(PYTHON) }} scripts/check_cross.py --zig {{ quote(ZIG) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
+    {{ quote(PYTHON) }} scripts/check_cross.py --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
 check-wasm-runtime: build
-    {{ quote(PYTHON) }} scripts/check_wasm_runtime.py --zig {{ quote(ZIG) }}
+    {{ quote(PYTHON) }} scripts/check_wasm_runtime.py
 
 check-desktop: build
-    {{ quote(PYTHON) }} scripts/check_desktop_runtime.py --zig {{ quote(ZIG) }} --objdump {{ quote(OBJDUMP) }} \
+    {{ quote(PYTHON) }} scripts/check_desktop_runtime.py --objdump {{ quote(OBJDUMP) }} \
         --readobj {{ quote(READOBJ) }} {{ wine_arg }}
 
 check-bootstrap: build
     {{ quote(PYTHON) }} scripts/check_bootstrap.py --goose {{ quote(GOOSE) }}
 
 self-host: build
-    {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }}
+    {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }}
 
 # Produce the compact Linux x86-64 release while retaining the unstripped
 # self-hosted compiler for debugging and core-dump symbolization.
@@ -135,11 +134,11 @@ check-self-host-native: self-host
         --report build/self-host-measurements.json
 
 check-scoped-tasks: self-host
-    {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} --cc {{ quote(CC) }} --zig {{ quote(ZIG) }} {{ wine_arg }}
+    {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} {{ wine_arg }}
 
 check-self-host-rebuild: self-host
     {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --fixtures {{ quote(SELF_REBUILD / "fixtures") }}
-    {{ quote(PYTHON) }} scripts/check_self_host_wasm.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }} \
+    {{ quote(PYTHON) }} scripts/check_self_host_wasm.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --fixtures {{ quote(SELF_REBUILD / "fixtures") }} --output {{ quote(SELF_REBUILD) }}
 
 check-self-host-native-rebuild: check-self-host-rebuild _link-self-host-rebuild check-self-host-parity _check-self-host-fp
@@ -152,13 +151,13 @@ _link-self-host-rebuild:
     suffix={{ quote(SELF_HOST_SUFFIX) }}
     rebuild={{ quote(SELF_REBUILD) }}
     {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/complete-compiler.$arch.o" \
-        "$rebuild/dewdrop-native$suffix" --compiler-host --zig {{ quote(ZIG) }}
+        "$rebuild/dewdrop-native$suffix" --compiler-host --runtime-dew {{ quote(SELF_HOST_EXE) }}
     {{ quote(SELF_HOST_EXE) }} -Dtarget="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
-    {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/probe.o" "$rebuild/probe$suffix" --zig {{ quote(ZIG) }}
+    {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/probe.o" "$rebuild/probe$suffix"
     probes=$({{ quote(PYTHON) }} scripts/self_host_matrix.py execution-probes)
     for fixture in $probes; do
         {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/$fixture.$arch.o" \
-            "$rebuild/$fixture$suffix" --zig {{ quote(ZIG) }}
+            "$rebuild/$fixture$suffix"
     done
 
 check-self-host-parity:
@@ -174,7 +173,7 @@ _check-self-host-fp:
     fi
 
 check-stdlib-modules *modules: self-host
-    {{ quote(PYTHON) }} scripts/check_stdlib_modules.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }} {{ modules }}
+    {{ quote(PYTHON) }} scripts/check_stdlib_modules.py --compiler {{ quote(SELF_HOST_EXE) }} {{ modules }}
 
 check-foreign-imports: self-host
-    {{ quote(PYTHON) }} scripts/check_foreign_imports.py --compiler {{ quote(SELF_HOST_EXE) }} --zig {{ quote(ZIG) }}
+    {{ quote(PYTHON) }} scripts/check_foreign_imports.py --compiler {{ quote(SELF_HOST_EXE) }}

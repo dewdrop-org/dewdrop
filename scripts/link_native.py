@@ -1,14 +1,17 @@
 """Link a Dew ELF object against the matching native platform runtime."""
 
 import argparse
+import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
 
-from checked_runtime import add_runtime_selection, compile_checked, linux_storage, uses_dew_runtime
-from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, runtime_commands
+from checked_runtime import add_runtime_selection, runtime_compiler
+from link_checked_desktop import add_desktop_options, desktop_objects, link_checked_desktop
+from native_link import CALLBACK_HOST, assemble_linux, linux_objects
 from package_link import package_artifact, package_lock
 
 
@@ -226,35 +229,18 @@ def verify_providers(providers, others, args):
             raise ValueError(f"{path} also defines locked package symbols: {', '.join(sorted(ambiguous))}")
 
 
-def link_dew_serial(args, work, arch, artifact, providers, foreign_objects):
-    compiler = (args.clang, f"--target={arch}-linux-gnu")
-    if arch == "riscv64":
-        compiler += ("-march=rv64imafd", "-mabi=lp64d")
-    objects = [compile_checked(args, work, arch, "linux")]
-    sources = [f"runtime/linux/{arch}.S", "runtime/linux/entries.S", "runtime/bridge.S",
-               "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
-               linux_storage(work)]
+def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, tasks):
+    objects = linux_objects(args, work, arch, tasks=tasks)
     if args.fixture_host:
-        sources.extend(CALLBACK_HOST)
-    for source in sources:
-        obj = work / f"{Path(source).stem}.o"
-        subprocess.run((*compiler, *C_FLAGS, "-c", source, "-o", obj), cwd=ROOT, check=True)
-        objects.append(obj)
+        objects.extend(assemble_linux(args.clang, arch, work, CALLBACK_HOST))
     verify_providers(providers, (*objects, artifact, *foreign_objects), args)
     subprocess.run((args.lld, "-flavor", "gnu", "-static", "--build-id=none", *objects,
                     artifact, *providers, *foreign_objects, "-o", args.output.resolve()), cwd=ROOT, check=True)
 
 
 def native_link(args, work):
-    def run(*command):
-        subprocess.run(command, cwd=ROOT, check=True)
-
-    machine, triple = FORMATS[args.platform]
+    machine, _ = FORMATS[args.platform]
     host, arch = args.platform.split("-", 1)
-    zig = args.zig
-    cc = (zig, "cc", "-target", triple)
-    if arch == "riscv64":
-        cc += ("-mcpu=baseline_rv64",)
     artifact = args.object.resolve()
     output = args.output.resolve()
     foreign_objects = [path.resolve() for path in args.link_object]
@@ -264,63 +250,25 @@ def native_link(args, work):
     required_tasks = undefined_symbols(parts) & task_symbols
     if required_tasks and required_tasks != task_symbols:
         raise ValueError("native object must use task spawn and join together")
-    # Desktop platform adapters expose an OS thread entry that refers to the
-    # worker shim unconditionally. Linux can omit the pool when generated code
-    # has no spawn/join relocations.
-    uses_tasks = bool(required_tasks) or host != "linux"
+    if args.compiler_host and args.platform in ("linux-riscv64", "windows-aarch64"):
+        raise ValueError("the compiler driver does not support this platform")
     foreign_objects = [path for path in foreign_objects if path not in providers]
-    protect_output(output, (artifact, args.lockfile, args.runtime_bootstrap, args.runtime_dew,
-                            *args.link_object, *providers))
+    protect_output(output, (artifact, args.lockfile, runtime_compiler(args), *args.link_object, *providers))
+    if args.emit_macos_objects:
+        if host != "macos" or providers or foreign_objects:
+            raise ValueError("macOS object bundles require a macOS input without separate foreign objects")
+        objects = desktop_objects(args, work, arch, artifact, translated_assembly, tasks=bool(required_tasks))
+        output.mkdir(parents=True, exist_ok=False)
+        for obj in objects:
+            shutil.copy2(obj, output / obj.name)
+        return
     args.output.unlink(missing_ok=True)
-    if uses_dew_runtime(args):
-        if host != "linux" or required_tasks or args.compiler_host:
-            raise ValueError("the Dew serial runtime currently requires a task-free Linux application")
-        link_dew_serial(args, work, arch, artifact, providers, foreign_objects)
-        return
-    compiler_objects = []
-    omit_frame_pointer = args.compiler_host and args.platform == "linux-x86_64"
-    section_gc = args.compiler_host and host == "linux"
-    if args.compiler_host:
-        if args.platform in ("linux-riscv64", "windows-aarch64"):
-            raise ValueError("the compiler driver does not support this platform")
-        sources = ("runtime/compiler_host.zig", f"runtime/{host}/compiler_io")
-        for source in (sources[0], sources[1] + (".S" if host == "linux" else ".zig")):
-            obj = work / (Path(source).stem + ".o")
-            if source.endswith(".zig"):
-                frame_flags = ("-fomit-frame-pointer",) if omit_frame_pointer else ()
-                section_flags = ("-ffunction-sections", "-fdata-sections") if section_gc else ()
-                run(zig, "build-obj", source, "-O", "ReleaseFast", "-target", triple, "-fno-stack-check",
-                    "-fno-stack-protector", *frame_flags, *section_flags, f"-femit-bin={obj}")
-            else:
-                run(*cc, "-c", source, "-o", obj)
-            compiler_objects.append(obj)
     if host == "linux":
-        objects = []
-        for obj, command in runtime_commands(zig, cc, arch, work, omit_frame_pointer=omit_frame_pointer,
-                                             section_gc=section_gc, tasks=uses_tasks):
-            run(*command)
-            objects.append(obj)
-        extra = CALLBACK_HOST if args.fixture_host else ()
-        verify_providers(providers, (*objects, *compiler_objects, artifact, *foreign_objects), args)
-        gc_flags = ("-Wl,--gc-sections",) if section_gc else ()
-        run(*cc, *C_FLAGS, *LINK_FLAGS, *gc_flags, *objects, *compiler_objects, *extra, artifact, *providers,
-            *foreign_objects, "-o", output)
-        return
-
-    assembly = work / "program.S"
-    assembly.write_text("\n".join(translated_assembly(artifact.read_bytes(), machine, host, args.fixture_host,
-                                                      args.compiler_host)) + "\n")
-    objects = []
-    checked = "runtime/checked.zig" if uses_tasks else "runtime/checked_serial.zig"
-    for source in (checked, f"runtime/{host}/platform.zig"):
-        obj = work / (Path(source).stem + ".o")
-        run(zig, "build-obj", source, "-O", "ReleaseFast", "-target", triple, "-fno-stack-check",
-            "-fno-stack-protector", f"-femit-bin={obj}")
-        objects.append(obj)
-    extra = (CALLBACK_HOST[0],) if args.fixture_host else ()
-    link = ("-lSystem",) if host == "macos" else ("-lkernel32", "-Wl,-e,mainCRTStartup")
-    verify_providers(providers, (*objects, *compiler_objects, artifact, *foreign_objects), args)
-    run(*cc, *C_FLAGS, "-nostdlib", *objects, *compiler_objects, assembly, "runtime/bridge.S", *extra, *providers, *foreign_objects, *link, "-o", output)
+        link_dew_linux(args, work, arch, artifact, providers, foreign_objects, tasks=bool(required_tasks))
+    else:
+        link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
+                             translate=translated_assembly, verify_providers=verify_providers,
+                             tasks=bool(required_tasks))
 
 
 def main():
@@ -332,22 +280,25 @@ def main():
                         help="link a target-native object or static archive")
     parser.add_argument("--lockfile", type=Path, help="resolve named externs from this dew.lock")
     parser.add_argument("--nm", default="llvm-nm", help="inspect native package provider symbols")
-    parser.add_argument("--zig", default="zig")
     add_runtime_selection(parser)
-    parser.add_argument("--clang", default="clang", help="assemble Dew runtime adapters")
-    parser.add_argument("--lld", default="lld", help="link the freestanding Dew runtime")
+    parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"), help="assemble Dew runtime adapters")
+    parser.add_argument("--lld", default=os.environ.get("LLD", "lld"), help="link the freestanding Dew runtime")
+    add_desktop_options(parser)
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
+    parser.add_argument("--emit-macos-objects", action="store_true",
+                        help="stage Mach-O objects in the output directory for linking with a macOS SDK")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-") as temporary:
         try:
-            protect_output(args.output, (args.object, args.lockfile, *args.link_object))
+            protect_output(args.output, (args.object, args.lockfile, runtime_compiler(args), *args.link_object))
             native_link(args, Path(temporary))
         except OutputAliasesInput as error:
             parser.exit(1, f"{error}\n")
         except (OSError, ValueError, KeyError, struct.error, subprocess.CalledProcessError) as error:
             try:
-                args.output.unlink(missing_ok=True)
+                if not args.emit_macos_objects:
+                    args.output.unlink(missing_ok=True)
             except OSError:
                 pass
             parser.exit(1, f"{error}\n")

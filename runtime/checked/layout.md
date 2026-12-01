@@ -11,6 +11,7 @@ independent of the checked Dew aggregate layout.
 | 32, 40 | U64 staged output address and U32 bytes written |
 | 48, 56 | U64 command thread key and U32 Wasm command entry flag |
 | 64 | 32 one-byte callback permits |
+| 96 | Per-activation clock result storage |
 | 128 | Eight 32-byte roots |
 | 512 | 80 scratch slots, each 32 bytes |
 | 3072 | 256 arena slots, each 32 bytes |

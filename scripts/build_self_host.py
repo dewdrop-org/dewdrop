@@ -24,7 +24,7 @@ def combined_source(executable=False):
     return "\n".join(path.read_text(encoding="utf-8") for path in source_files(executable))
 
 
-def build(compiler, platform, output, zig, self_hosted=False):
+def build(compiler, platform, output, self_hosted=False, *, tools=()):
     os, arch = platform.split("-", 1)
     options = (f"-Dtarget={arch}", f"-Dos={os}")
     with tempfile.TemporaryDirectory(prefix="dewdrop-self-host-") as directory:
@@ -38,8 +38,9 @@ def build(compiler, platform, output, zig, self_hosted=False):
         else:
             source.write_bytes(combined_source(executable=True).encode())
             subprocess.run((compiler, *options, source, obj), cwd=ROOT, check=True)
+        runtime = "--runtime-dew" if self_hosted else "--runtime-bootstrap"
         subprocess.run((sys.executable, ROOT / "scripts" / "link_native.py", platform, obj,
-                        output, "--zig", zig, "--compiler-host"), cwd=ROOT, check=True)
+                        output, "--compiler-host", runtime, compiler, *tools), cwd=ROOT, check=True)
 
 
 def main():
@@ -49,10 +50,21 @@ def main():
     compilers = parser.add_mutually_exclusive_group()
     compilers.add_argument("--compiler", default=ROOT / "build" / "dewdrop", help="Goose bootstrap")
     compilers.add_argument("--dew-compiler", type=Path, help="build with an existing Dew compiler")
-    parser.add_argument("--zig", default="zig")
+    parser.add_argument("--macos-sdk", type=Path)
+    parser.add_argument("--clang")
+    parser.add_argument("--lld")
+    parser.add_argument("--llvm-dlltool")
+    parser.add_argument("--emit-macos-objects", action="store_true")
     args = parser.parse_args()
     compiler = args.dew_compiler.resolve() if args.dew_compiler else args.compiler
-    build(compiler, args.platform, args.output.resolve(), args.zig, args.dew_compiler is not None)
+    tools = []
+    for option in ("macos_sdk", "clang", "lld", "llvm_dlltool"):
+        value = getattr(args, option)
+        if value is not None:
+            tools.extend(("--" + option.replace("_", "-"), value))
+    if args.emit_macos_objects:
+        tools.append("--emit-macos-objects")
+    build(compiler, args.platform, args.output.resolve(), args.dew_compiler is not None, tools=tools)
 
 
 if __name__ == "__main__":
