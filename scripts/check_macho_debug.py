@@ -14,7 +14,7 @@ from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, checked_lldb_commands,
-                                compound_values, editor_loss, failure, generic_breakpoints, hardware_fault,
+                                compound_values, editor_loss, failed_attach, failure, generic_breakpoints, hardware_fault,
                                 mismatched_attach, output_bytes, restart_and_disconnect, run_entry, short_task_steps,
                                 source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
@@ -218,8 +218,11 @@ def check(args, work, artifacts, kind, arch, native):
         checked_failure(programs["checked-failure"], SOURCE_MAP)
         if kind == "bootstrap":
             check_callback_bridge(args.lldb, callback, settings=SOURCE_SETTINGS, require_eh_frame=False)
-            check_attach_wait(attach, SOURCE_MAP)
+            failed_attach(program)
             mismatched_attach(attach, program, SOURCE_MAP)
+            relocated = work / "running executable"
+            shutil.copy2(attach, relocated)
+            check_attach_wait(attach, SOURCE_MAP, running=relocated)
             output_bytes(programs["output"])
             hardware_fault(fault, SOURCE_MAP, exception_id=None)
         else:

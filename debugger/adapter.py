@@ -284,13 +284,16 @@ class Adapter:
             # The kernel link keeps naming the executing inode after a replacement.
             return self.build_identities(Path(f"/proc/{self.pid}/exe"))
         if self.inspector.host == "windows" and sys.platform == "win32":
-            from .windows_process import running_pe_identity
+            from .windows_process import running_pe_identity as read_identity
+        elif self.inspector.host == "macos" and sys.platform == "darwin":
+            from .macos_process import running_macho_identity as read_identity
+        else:
+            return None
 
-            try:
-                return {running_pe_identity(self.pid)}
-            except (OSError, ValueError):
-                return set()
-        return None
+        try:
+            return {read_identity(self.pid)}
+        except (OSError, ValueError):
+            return set()
 
     def load_macos_symbols(self, program):
         companion = program.with_name(program.name + ".dSYM") / "Contents" / "Resources" / "DWARF" / program.name

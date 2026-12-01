@@ -702,7 +702,7 @@ def check_attach_wait(program, source_map=(), *, running=None):
 
 
 def mismatched_attach(program, unrelated, source_map=()):
-    cases = (False, True) if sys.platform == "linux" else (False,)
+    cases = (False, True) if sys.platform in ("linux", "darwin") else (False,)
     for replaced in cases:
         with adapter() as (engine, client), tempfile.TemporaryDirectory(prefix="dew-wrong-attach-") as temporary:
             running = program
@@ -711,9 +711,16 @@ def mismatched_attach(program, unrelated, source_map=()):
             with launch_waiter(engine, running) as target:
                 if replaced:
                     replacement = Path(shutil.copy2(unrelated, Path(temporary) / "replacement"))
-                    symbols = unrelated.with_name(unrelated.name + ".debug")
-                    if symbols.is_file():
-                        shutil.copy2(symbols, temporary)
+                    if sys.platform == "darwin":
+                        dwarf = Path("Contents/Resources/DWARF")
+                        symbols = unrelated.with_name(unrelated.name + ".dSYM") / dwarf / unrelated.name
+                        selected = running.with_name(running.name + ".dSYM") / dwarf / running.name
+                        selected.parent.mkdir(parents=True)
+                        shutil.copy2(symbols, selected)
+                    else:
+                        symbols = unrelated.with_name(unrelated.name + ".debug")
+                        if symbols.is_file():
+                            shutil.copy2(symbols, temporary)
                     replacement.replace(running)
                 prepare(client, running if replaced else unrelated, command="attach",
                         processId=target.pid, sourceMap=list(source_map))
@@ -956,6 +963,38 @@ def failed_attach(program):
 
 
 def models():
+    from debugger import macos_process
+
+    identity = "192E9902-2AD3-4CAD-BB3A-EF0123456789"
+    raw_uuid = bytes.fromhex(identity.replace("-", ""))
+
+    def process_info(pid, flavor, flags, buffer, size):
+        expect((pid, flavor, flags, size), (1729, 17, 0, 56))
+        buffer[:len(raw_uuid)] = raw_uuid
+        return size
+
+    lookup = Mock(side_effect=process_info)
+    with patch.object(macos_process.ctypes, "CDLL", return_value=SimpleNamespace(proc_pidinfo=lookup)):
+        expect(macos_process.running_macho_identity(1729), identity)
+        rejected = Adapter.__new__(Adapter)
+        rejected.inspector = SimpleNamespace(host="macos")
+        rejected.pid = 1729
+        rejected.attach_identity = "CD63AF16-CF97-43AB-A25C-57080425CCE2"
+        rejected.lldb = Mock()
+        with patch.object(sys, "platform", "darwin"):
+            for response, message in ((process_info, "running executable does not match the selected Dew build"),
+                                      (lambda *args: 16, "could not verify the running executable's identity"),
+                                      (lambda *args: 56, "could not verify the running executable's identity")):
+                lookup.side_effect = response
+                try:
+                    rejected.attach_process()
+                except RequestError as error:
+                    expect(str(error), message)
+                else:
+                    raise AssertionError("an unverified macOS process was accepted for attach")
+                expect(rejected.state, "attach-failed")
+                rejected.lldb.SBAttachInfo.assert_not_called()
+
     process = MagicMock()
     process.GetStopID.return_value = 14
     session = SimpleNamespace(lldb=SimpleNamespace(eStateStopped=5), process=process, last_stop=13,
