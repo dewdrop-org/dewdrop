@@ -67,7 +67,8 @@ def prepare(client, program, *, zero_based=False, command="launch", **options):
         expect(capabilities.get(unsupported, False), False)
     launch = client.send(command, program=str(program), **options)
     reply = client.receive(lambda _: True)
-    expect((reply["request_seq"], reply["success"]), (launch, True))
+    if reply["request_seq"] != launch or not reply["success"]:
+        raise AssertionError(reply)
     client.event("initialized")
 
 
@@ -585,6 +586,9 @@ def mismatched_attach(program, unrelated, source_map=()):
             with launch_waiter(engine, running) as target:
                 if replaced:
                     replacement = Path(shutil.copy2(unrelated, Path(temporary) / "replacement"))
+                    symbols = unrelated.with_name(unrelated.name + ".debug")
+                    if symbols.is_file():
+                        shutil.copy2(symbols, temporary)
                     replacement.replace(running)
                 prepare(client, running if replaced else unrelated, command="attach",
                         processId=target.pid, sourceMap=list(source_map))

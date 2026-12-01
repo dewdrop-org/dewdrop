@@ -13,6 +13,7 @@ import time
 from build_debug import verify_linux
 from check_debug_bundle import configure_source_breakpoints
 from check_debug_probe import TIMEOUT, expect, run
+from check_dew_debugger import check_attach_wait, checked_failure, hardware_fault, mismatched_attach, output_bytes
 from check_native_debug import MAIN, BUMP, SETTINGS, SOURCES, build, cli_check, dap_check
 from check_native_runtime import (build_callback_bridge, check_arrays, check_callback_bridge,
                                   check_failure, check_tasks, check_worker_frame, lldb_check,
@@ -28,6 +29,7 @@ RECORDED_SOURCE = "/dew-debug-fixtures"
 SOURCE_OPTIONS = ("--debug-prefix-map", f"{FIXTURES}={RECORDED_SOURCE}")
 SOURCE_MAP = ((RECORDED_SOURCE, FIXTURES.as_posix()),)
 SOURCE_SETTINGS = (f'settings set target.source-map "{RECORDED_SOURCE}" "{FIXTURES.as_posix()}"',)
+CONTROL_CASES = ("attach_wait", "hardware_fault", "output")
 
 
 @contextmanager
@@ -139,6 +141,18 @@ def stage(args, target, compiler, kind, work):
         if kind == "bootstrap":
             callback = build_callback_bridge(compiler, args.clang, scratch, target, *SOURCE_OPTIONS)
             callback.rename(work / "bridge-callback")
+            arch = target.removeprefix("linux-")
+            flags = ("-march=rv64imafd", "-mabi=lp64d") if arch == "riscv64" else ()
+            for name in CONTROL_CASES:
+                options = ()
+                if name != "output":
+                    provider = scratch / f"{name}.o"
+                    run(args.clang, f"--target={arch}-linux-gnu", *flags, *C_FLAGS,
+                        "-fno-optimize-sibling-calls", "-funwind-tables",
+                        "-c", SOURCES / f"{name}_host.c", "-o", provider)
+                    options = ("--link-object", provider)
+                build(compiler, kind, work / name, "--debug-runtime", "inspect", *SOURCE_OPTIONS, *options,
+                      sources=(SOURCES / f"{name}.dew",), platform=target)
         else:
             build(compiler, kind, work / "tasks", "--debug-runtime", "inspect", *SOURCE_OPTIONS,
                   sources=(SOURCES / "tasks.dew",), platform=target)
@@ -152,7 +166,7 @@ def stage(args, target, compiler, kind, work):
 def check(args, target, kind, work, emulator, cpu):
     source, values = (work / name / name for name in ("source", "values"))
     # Artifact transfer may drop executable permissions. Restore them in the replay copy.
-    cases = ("bridge-callback",) if kind == "bootstrap" else ("tasks", "worker")
+    cases = ("bridge-callback", *CONTROL_CASES) if kind == "bootstrap" else ("tasks", "worker")
     if target == "linux-riscv64":
         cases += ("root_values",)
     for program in (source, values, *(work / name for name in ("failure", "runtime_values", *cases))):
@@ -166,9 +180,18 @@ def check(args, target, kind, work, emulator, cpu):
     print(f"{target} {kind}: split DWARF, exit, stock LLDB and lldb-dap source/value checks passed")
     with guest(emulator, cpu, work / "failure", 70, failure=True) as connect:
         check_failure(args.lldb, work / "failure", connect)
+    if emulator is None:
+        checked_failure(work / "failure", SOURCE_MAP)
     with guest(emulator, cpu, work / "runtime_values", 42) as connect:
         check_arrays(args.lldb, work / "runtime_values", connect, settings=SOURCE_SETTINGS)
     if kind == "bootstrap":
+        if emulator is None:
+            attach = work / "attach_wait"
+            check_attach_wait(attach, SOURCE_MAP)
+            mismatched_attach(attach, source, SOURCE_MAP)
+            output_bytes(work / "output")
+            hardware_fault(work / "hardware_fault", SOURCE_MAP)
+            print(f"{target} {kind}: local attach, pause, detach, native fault and binary output checks passed")
         with guest(emulator, cpu, work / "bridge-callback", 42) as connect:
             check_callback_bridge(args.lldb, work / "bridge-callback", connect, settings=SOURCE_SETTINGS)
         print(f"{target} {kind}: owner callback and indirect bridge unwind passed")

@@ -191,7 +191,7 @@ def check_worker_frame(lldb, program, connect=None, *, linux_root=False):
                    "@worker-create", "breakpoint delete 1", *verify_returns, rendezvous, "continue", "@worker-frame",
                    "image show-unwind -n ddf_clone", f"breakpoint delete {worker_breakpoint}", "continue")
         output = lldb_check(lldb, program, actions, checks)
-        if "eh_frame UnwindPlan:" not in output or not re.search(r"\b(?:rip|x30)=\?", output):
+        if "eh_frame UnwindPlan:" not in output or not re.search(r"\b(?:rip|lr|x30)=\?", output):
             raise AssertionError(output)
         return
     actions = (environment, rendezvous, *cli_start(connect),
