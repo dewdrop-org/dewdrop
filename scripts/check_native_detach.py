@@ -10,7 +10,7 @@ from threading import Thread
 
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import wait_marker
-from link_checked_desktop import sign_macos_debug_target
+from link_checked_desktop import macos_sdk, sign_macos_debug_target
 
 
 SOURCE = """
@@ -108,7 +108,8 @@ def main():
         source = work / "control.c"
         source.write_text(SOURCE, encoding="ascii")
         program = work / "control"
-        run(args.clang, "-g", "-O0", source, "-o", program)
+        sdk = ("-isysroot", macos_sdk(None)) if sys.platform == "darwin" else ()
+        run(args.clang, *sdk, "-g", "-O0", source, "-o", program)
         if sys.platform == "darwin":
             sign_macos_debug_target(program, work)
         detach(args.lldb, program, work / "entry.log", breakpoint=False)
