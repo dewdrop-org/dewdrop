@@ -481,6 +481,39 @@ def checked_failure(program, source_map=()):
         output_until_exit(client, 70, stderr=b"trap: assertion failed\n")
 
 
+def checked_worker_failure(program, source_map=()):
+    with adapter() as (_, client):
+        prepare(client, program, sourceMap=list(source_map), env={"DEW_TASK_WORKERS": "1", "DEW_TASK_QUEUE": "1"})
+        start(client)
+        worker = stopped(client, "exception")["threadId"]
+        info = client.request("exceptionInfo", threadId=worker)
+        expect(info["exceptionId"], "dew.checked.38")
+        stack = client.request("stackTrace", threadId=worker)["stackFrames"]
+        user, = (item for item in stack if item["name"] == "debug_worker")
+        expect((user["line"], Path(user["source"]["path"])), (8, SOURCES / "worker_failure.dew"))
+        expect(expression(client, "snapshot[0]", user["id"]), "42")
+        expect(expression(client, "limit", user["id"]), "41")
+
+        task, = client.request("dewdrop/tasks")["tasks"]
+        expect((task["id"], task["state"], task["threadId"], task["input"]), ("1", "running", worker, "41"))
+        selected = client.request("dewdrop/selectTask", taskId=task["id"])
+        expect((selected["threadId"], selected["line"]), (worker, 8))
+        expect(expression(client, "snapshot[0]", selected["frameId"]), "42")
+        owners = []
+        for thread in client.request("threads")["threads"]:
+            owner = thread["id"]
+            if owner == worker:
+                continue
+            stack = client.request("stackTrace", threadId=owner)["stackFrames"]
+            owners.extend((owner, item) for item in stack if item["name"] == "main")
+        (owner, owner_frame), = owners
+        expect((owner_frame["line"], expression(client, "snapshot[0]", owner_frame["id"])), (17, "99"))
+        failure(client, "exceptionInfo", "Dew exception", threadId=owner)
+
+        client.request("continue", threadId=worker)
+        output_until_exit(client, 70, stderr=b"trap: assertion failed\n")
+
+
 def task_steps(program, source_map=()):
     with adapter() as (_, client):
         prepare(client, program, sourceMap=list(source_map), env={"DEW_TASK_WORKERS": "0", "DEW_TASK_QUEUE": "1"})
@@ -753,15 +786,18 @@ def check_native_thread_stop(client, process_id, expected_threads):
             raise AssertionError(f"native thread {thread_id} kept running at an all-thread stop")
 
 
-def build_thread_control(compiler, clang, work, platform, *options):
+def build_thread_fixtures(compiler, clang, work, platform, *options):
     arch = platform.removeprefix("linux-")
     provider = work / "thread-control.o"
     run(clang, f"--target={arch}-linux-gnu", *C_FLAGS, "-fno-omit-frame-pointer", "-funwind-tables",
         "-c", SOURCES / "thread_control_host.c", "-o", provider)
-    program = work / "thread-control"
-    build(compiler, "dew", program, "--debug-runtime", "inspect", "--link-object", provider, *options,
-          sources=(SOURCES / "thread_control.dew",), platform=platform)
-    return program
+    programs = []
+    for fixture in ("thread_control", "worker_failure"):
+        program = work / fixture.replace("_", "-")
+        build(compiler, "dew", program, "--debug-runtime", "inspect", "--link-object", provider, *options,
+              sources=(SOURCES / f"{fixture}.dew",), platform=platform)
+        programs.append(program)
+    return programs
 
 
 def check_thread_control(program, source_map=()):
@@ -1128,7 +1164,10 @@ def main():
         print("Dew DAP attached to a host-call waiter, inspected the mapped Dew local, and detached at the breakpoint")
         mismatched_attach(attach, work / "step")
         print("Dew DAP rejected unrelated and replaced executables and preserved the running target")
-        check_thread_control(build_thread_control(args.compiler.resolve(), "clang", work, "linux-x86_64"))
+        control, worker_failure = build_thread_fixtures(args.compiler.resolve(), "clang", work, "linux-x86_64")
+        check_thread_control(control)
+        checked_worker_failure(worker_failure)
+        print("Dew DAP checked worker failure preserved both owning contexts and reported the failing thread")
         print("Dew DAP worker progress, cross-thread step interruption, and pause inside a host call passed")
         controller_loss(work / "pause")
         print("Dew DAP editor EOF terminated its target; forced Linux controller loss released the trace")

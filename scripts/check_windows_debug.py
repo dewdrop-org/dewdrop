@@ -13,7 +13,8 @@ from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import (adapter, check_attach_wait, check_thread_control, checked_data, checked_failure,
-                                checked_lldb_commands, compound_values, editor_loss, expression, failed_attach, finish, frame,
+                                checked_lldb_commands, checked_worker_failure, compound_values, editor_loss,
+                                expression, failed_attach, finish, frame,
                                 generic_breakpoints, hardware_fault, mismatched_attach, output_bytes, prepare,
                                 request_and_stop, restart_and_disconnect, run_entry, short_task_steps, source_steps,
                                 source_values, start, statement_steps, stopped, task_steps)
@@ -51,6 +52,7 @@ def cases(kind):
         fixtures["scoped-tasks"] = (SOURCES / "tasks.dew",)
         fixtures["short-tasks"] = (SOURCES / "short_tasks.dew",)
         fixtures["thread-control"] = (SOURCES / "thread_control.dew",)
+        fixtures["worker-failure"] = (SOURCES / "worker_failure.dew",)
         fixtures["worker"] = (FIXTURES / "scoped-task-probe.dew",)
     else:
         fixtures["bridge-callback"] = (SOURCES / "bridge_callback.dew",)
@@ -74,10 +76,11 @@ def stage(compiler, kind, target, directory, clang):
                     "-fno-omit-frame-pointer", "-funwind-tables",
                     "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
                 options = ("--link-object", provider)
-            elif name in ("attach-wait", "bridge-callback", "hardware-fault", "launch-settings", "short-tasks", "thread-control"):
+            elif name in ("attach-wait", "bridge-callback", "hardware-fault", "launch-settings", "short-tasks",
+                          "thread-control", "worker-failure"):
                 provider = work / f"{name}.obj"
-                host = "attach_wait" if name == "short-tasks" else name.replace("-", "_")
-                frame_flags = ("-fno-omit-frame-pointer",) if name == "thread-control" else ()
+                host = {"short-tasks": "attach_wait", "worker-failure": "thread_control"}.get(name, name.replace("-", "_"))
+                frame_flags = ("-fno-omit-frame-pointer",) if host == "thread_control" else ()
                 run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, *frame_flags, "-fno-optimize-sibling-calls",
                     "-funwind-tables", "-c", SOURCES / f"{host}_host.c", "-o", provider)
                 options = ("--link-object", provider)
@@ -227,6 +230,11 @@ def check(args, kind, artifacts, work, target, execute):
                      "breakpoint set -n dh_wait_for_host_input")
         if "no locations" in stops or "thread_control.dew:23" not in stops:
             raise AssertionError(stops)
+        worker_failure = programs["worker-failure"]
+        stops = lldb(args, worker_failure, "breakpoint set -f worker_failure.dew -l 8", "breakpoint list 1",
+                     "breakpoint set -n dd_debug_checked_fault")
+        if "no locations" in stops or "worker_failure.dew:8" not in stops:
+            raise AssertionError(stops)
         if execute:
             for workers in (0, 1, 2):
                 env = os.environ | {"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"}
@@ -237,6 +245,7 @@ def check(args, kind, artifacts, work, target, execute):
             task_steps(tasks, SOURCE_MAP)
             short_task_steps(short, SOURCE_MAP)
             check_thread_control(control, SOURCE_MAP)
+            checked_worker_failure(worker_failure, SOURCE_MAP)
     else:
         callback = programs["bridge-callback"]
         stops = lldb(args, callback, "breakpoint set -n dd_bridge --skip-prologue false",

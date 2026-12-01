@@ -13,8 +13,8 @@ import time
 from build_debug import verify_linux
 from check_debug_bundle import configure_source_breakpoints
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (build_thread_control, check_attach_wait, checked_data, checked_failure,
-                                check_thread_control, compound_values, generic_breakpoints, hardware_fault,
+from check_dew_debugger import (build_thread_fixtures, check_attach_wait, check_thread_control, checked_data,
+                                checked_failure, checked_worker_failure, compound_values, generic_breakpoints, hardware_fault,
                                 mismatched_attach, output_bytes, restart_and_disconnect, short_task_steps,
                                 source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, build, cli_check, dap_check
@@ -147,8 +147,8 @@ def stage(args, target, compiler, kind, work):
                 "-funwind-tables", "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
             build(compiler, kind, work / "worker", "--debug-runtime", "inspect", "--link-object", provider,
                   *SOURCE_OPTIONS, sources=(FIXTURES / "scoped-task-probe.dew",), platform=target)
-            control = build_thread_control(compiler, args.clang, scratch, target, *SOURCE_OPTIONS)
-            control.rename(work / "thread-control")
+            for program in build_thread_fixtures(compiler, args.clang, scratch, target, *SOURCE_OPTIONS):
+                program.rename(work / program.name)
             input_provider = scratch / "task-input.o"
             run(args.clang, "--target=aarch64-linux-gnu", *C_FLAGS, "-funwind-tables",
                 "-c", SOURCES / "attach_wait_host.c", "-o", input_provider)
@@ -160,7 +160,7 @@ def check(args, target, kind, work, emulator, cpu):
     source, values = (work / name / name for name in ("source", "values"))
     # Artifact transfer may drop executable permissions. Restore them in the replay copy.
     cases = (("bridge-callback", *CONTROL_CASES) if kind == "bootstrap"
-             else ("tasks", "worker", "thread-control", "short_tasks"))
+             else ("tasks", "worker", "thread-control", "worker-failure", "short_tasks"))
     if target == "linux-riscv64":
         cases += ("root_values",)
     for program in (source, values, *(work / name for name in ("failure", "runtime_values", *DAP_FIXTURES, *cases))):
@@ -218,6 +218,8 @@ def check(args, target, kind, work, emulator, cpu):
         if emulator is None:
             check_thread_control(work / "thread-control", SOURCE_MAP)
             print(f"{target} {kind}: local DAP worker interruption, stepping and host-call pause passed")
+            checked_worker_failure(work / "worker-failure", SOURCE_MAP)
+            print(f"{target} {kind}: checked worker failure, owning contexts and thread-specific exception passed")
             task_steps(tasks, SOURCE_MAP)
             short_task_steps(work / "short_tasks", SOURCE_MAP)
             print(f"{target} {kind}: Dew DAP task entry, history and short-child stops with zero, one and two workers passed")

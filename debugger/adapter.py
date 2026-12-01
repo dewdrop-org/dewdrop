@@ -183,7 +183,7 @@ class Adapter:
         self.internal = {}
         self.statement_breakpoints = set()
         self.checked_exceptions = True
-        self.exception = None
+        self.exceptions = {}
         self.pause_pending = None
         self.plan = None
         self.last_stop = -1
@@ -459,7 +459,7 @@ class Adapter:
         self.runtime_ready = False
         self.all_threads_stopped = False
         self.pause_pending = None
-        self.exception = None
+        self.exceptions.clear()
         self.last_stop = -1
         for breakpoint in self.breakpoints.values():
             breakpoint.hits = 0
@@ -873,10 +873,11 @@ class Adapter:
 
     def exception_info(self, arguments, _):
         self.require_stopped()
-        self.engine_thread(arguments)
-        if self.exception is None:
-            raise RequestError("the current stop is not a Dew exception")
-        return self.exception
+        thread = self.engine_thread(arguments)
+        info = self.exceptions.get(thread.GetThreadID())
+        if info is None:
+            raise RequestError("the requested thread is not stopped on a Dew exception")
+        return info
 
     def task_sources(self, task):
         address = self.target.ResolveLoadAddress(task.site - 1) if task.site else None
@@ -937,7 +938,7 @@ class Adapter:
 
     def begin_resume(self):
         self.handles.clear()
-        self.exception = None
+        self.exceptions.clear()
         self.state = "running"
 
     def resume_status(self, error, message):
@@ -1269,7 +1270,9 @@ class Adapter:
             code = self.inspector.argument(frame, 0) & 0xffffffff
             messages = (ROOT / "runtime/checked/messages.txt").read_text(encoding="utf-8").splitlines()
             description = messages[code] if code < len(messages) else f"checked runtime error {code}"
-            self.exception = {"exceptionId": f"dew.checked.{code}", "description": description, "breakMode": "always"}
+            self.exceptions[thread.GetThreadID()] = {
+                "exceptionId": f"dew.checked.{code}", "description": description, "breakMode": "always",
+            }
             return "exception", f"Dew checked failure {code}: {description}", []
         passing = []
         condition_error = ""
@@ -1382,6 +1385,7 @@ class Adapter:
             return
         opening = self.last_stop < 0
         self.last_stop = generation
+        self.exceptions.clear()
         self.output()
         self.report_thread_changes(threads)
         all_stopped = all(thread.IsStopped() or thread.IsSuspended() for thread in threads)
@@ -1405,8 +1409,10 @@ class Adapter:
                 if control == "entry" and not self.owns_process and self.stop_on_entry:
                     description = "entry", "attached to Dew process", []
                 elif control is None:
-                    self.exception = {"exceptionId": self.native_exception_id(number, message),
-                                      "description": message, "breakMode": "always"}
+                    self.exceptions[thread.GetThreadID()] = {
+                        "exceptionId": self.native_exception_id(number, message),
+                        "description": message, "breakMode": "always",
+                    }
                     description = "exception", message, []
             elif reason in (engine.eStopReasonPlanComplete, engine.eStopReasonTrace):
                 description = "step", "", []
