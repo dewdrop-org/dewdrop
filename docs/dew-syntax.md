@@ -149,6 +149,7 @@ feature-and     = feature-term ("&&" feature-term)*
 feature-term    = identifier ("==" | "!=") string-literal
                 | "(" feature-or ")"
 declaration     = visibility? function-decl
+                | test-decl
                 | visibility? struct-decl
                 | visibility? enum-decl
                 | visibility? record-decl
@@ -167,6 +168,7 @@ function-head   = "fn" identifier type-params?
 parameters      = parameter ("," parameter)* ","?
 parameter       = identifier ":" type
 type-params     = "<" identifier ("," identifier)* ">"
+test-decl       = "test" string-literal block
 
 struct-decl     = "struct" identifier type-params? named-fields
 enum-decl       = "enum" identifier type-params? "{" variant* "}"
@@ -359,6 +361,39 @@ struct Entry<t> {
     mut cache: U64
 }
 ```
+
+### 2.3 Test declarations
+
+A test is a top-level block in a checked source unit. It has the body semantics
+of a function with no parameters and a `Unit` result. It can call private and
+public functions in any source file in the package. The quoted description
+uses the usual string escapes. Descriptions may repeat.
+
+```dew
+fn double(value: U32) -> U32 { value * 2 }
+
+test "double handles a nonzero input" {
+    assert(double(21) == 42)
+}
+```
+
+Normal builds, including builds by the Goose bootstrap, recognize the
+declaration and skip its body. The self-hosted compiler's `--test` option
+checks and emits each active test as a separate entry. `#feature` controls
+whether a test participates. The runner compiles the suite once, then links
+and runs each entry in a fresh process in source order. A normal return
+passes the test. A trap fails the test, and the runner continues to the next
+case. The runner exits with a nonzero status if any test fails.
+
+```sh
+just test math.dew math_tests.dew
+just test -Dtarget=wasm32-wasi math.dew math_tests.dew
+```
+
+Supply all package sources, including any library declarations the tests
+use. The WASI command uses Wasmtime and the existing Wasm linker tools.
+The runner also accepts an existing self-hosted compiler via
+`python3 scripts/test_dew.py --compiler PATH SOURCE...`.
 
 ## 3. Types
 

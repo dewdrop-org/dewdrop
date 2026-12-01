@@ -14,7 +14,8 @@ BINDINGS = ROOT / "runtime" / "wasm"
 FEATURES = ("--enable-multimemory", "--enable-bulk-memory", "--enable-simd", "--enable-multivalue", "--enable-fp16")
 HEADER = b"\0asm\x01\0\0\0"
 COMPILER_HOST = {
-    "source_length": (), "compiler_target": (), "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
+    "source_length": (), "compiler_target": (), "compiler_testing": (),
+    "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
     "source_digit_end": ("i32", "i32"), "source_word_end": ("i32", "i32"), "source_layout_end": ("i32", "i32"),
     "source_name_hash": ("i32", "i32"), "source_name_equal": ("i32", "i32", "i32"),
     "source_brace_special": ("i32", "i32"),
@@ -304,7 +305,7 @@ def dispatch(roots, body, fallback):
     yield f'    {fallback})'
 
 
-def host_module(app, fixture, compiler_host=False):
+def host_module(app, fixture, compiler_host=False, *, test_entry=None):
     entries = next((list(exports(payload)) for section, payload in sections(app) if section == 7), [])
     if any(name == "_start" for name, _, _ in entries):
         raise ValueError("application export name '_start' is reserved by the command adapter")
@@ -314,9 +315,14 @@ def host_module(app, fixture, compiler_host=False):
     signatures = function_signatures(app)
     i32 = b"\x7f"
     run = "run" in functions
-    if not run and "main" not in functions:
+    if test_entry is not None:
+        if not test_entry.startswith(".test.") or test_entry not in functions:
+            raise ValueError(f"unknown Dew test entry {test_entry!r}")
+        if functions & {"run", "main"}:
+            raise ValueError("Dew test entries require a module built with --test")
+    elif not run and "main" not in functions:
         raise ValueError("the module must export run(u32) or main()")
-    entry = "run" if run else "main"
+    entry = test_entry or ("run" if run else "main")
     expected = ((i32,), (i32,)) if run else ((), (i32,))
     if signatures[entry] != expected:
         raise ValueError(f"{entry} has an incompatible command entry signature")
@@ -327,7 +333,7 @@ def host_module(app, fixture, compiler_host=False):
     for index, name in enumerate(roots):
         yield f'  (import "app" {wat_name(name)} (memory $root{index} 0))'
     signature = "(param i32) " if run else ""
-    yield f'  (import "app" "{entry}" (func $main {signature}(result i32)))'
+    yield f'  (import "app" {wat_name(entry)} (func $main {signature}(result i32)))'
     if compiler_host:
         for name, types in COMPILER_HOST.items():
             params = f"(param {' '.join(types)}) " if types else ""
@@ -383,7 +389,7 @@ def link(args):
         raw_runtime = work / "rt.wasm"
         raw_runtime.write_bytes(replace_exports(runtime.read_bytes(), runtime_names))
         host = work / "host.wat"
-        host.write_text("\n".join(host_module(app, args.fixture_host, args.compiler_host)))
+        host.write_text("\n".join(host_module(app, args.fixture_host, args.compiler_host, test_entry=args.test_entry)))
         sources = ((host, "host"), (BINDINGS / f"{binding}.wat", "os"), (BINDINGS / "command.wat", "command"))
         foundation = ROOT / "runtime" / "foundation"
         sources += ((wasm_storage(work, args.compiler_host), "checked.host"),
@@ -429,6 +435,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--facet", action="store_true", help="select the Facet command adapter explicitly")
     parser.add_argument("--compiler-host", action="store_true", help="link seekable WASI source input and artifact output")
+    parser.add_argument("--test-entry", help="use the named Dew test export as the command entry")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
     add_runtime_selection(parser)
     parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),

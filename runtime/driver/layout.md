@@ -18,6 +18,7 @@ and mutation of this record belong to the compiler host.
 | 160 | U64 workspace address |
 | 168, 176 | U64 address and extent of the WASI-owned argument allocation |
 | 184 | U32 WASI directory preopen |
+| 192 | U32 test-build flag |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16 and U32 path size at 24. On a

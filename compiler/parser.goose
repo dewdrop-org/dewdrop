@@ -420,7 +420,14 @@ fn declarations() {
         if freestanding && (at("record") || at("root") || at("struct") || at("enum") || at("impl")) {
             fail(token_offset(), "freestanding declarations must use scalar storage");
         }
-        if accept("record") { read_layout(); }
+        if accept("test") {
+            if public || freestanding { fail(lexer.previous.start, "test declarations require checked code and no visibility"); }
+            if lexer.current.kind != StringLiteral { fail(token_offset(), "expected a test description"); }
+            var description: u8[>..] = [];
+            decode_quoted_text(lexer.current, description);
+            advance_token();
+            skip_block();
+        } else if accept("record") { read_layout(); }
         else if accept("struct") { read_aggregate(Structure); }
         else if accept("enum") { read_aggregate(Enumeration); }
         else if accept("type") { read_aggregate(Alias); }
