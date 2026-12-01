@@ -30,7 +30,7 @@ def main():
         parser.error("the VS Code smoke test requires Linux or macOS x86-64 or AArch64, or Windows x86-64")
     compiler = args.compiler.resolve()
     extension = ROOT / "editors/vscode"
-    with tempfile.TemporaryDirectory(prefix="dewdrop-vscode-") as directory:
+    with tempfile.TemporaryDirectory(prefix="dewdrop-vscode-", ignore_cleanup_errors=windows) as directory:
         scratch = Path(directory).resolve()
         workspace = scratch / "workspace"
         workspace.mkdir()
@@ -63,15 +63,20 @@ def main():
             "DEW_VSCODE_EVENT_TIMEOUT": str(args.event_timeout), "DEW_VSCODE_PYTHON": sys.executable,
             "DEW_VSCODE_ATTACH_PROGRAM": str(attach_program),
         }
-        try:
-            result = subprocess.run(command, cwd=ROOT, timeout=args.timeout, env=env, capture_output=True, text=True)
-        except subprocess.TimeoutExpired as error:
-            evidence = report.read_text() if report.is_file() else "VS Code test host produced no report"
-            output = (error.stdout or b"") + (error.stderr or b"")
-            raise AssertionError(f"{error}\n{evidence}\n{output.decode(errors='replace')}") from None
-        evidence = report.read_text() if report.is_file() else "VS Code test host produced no report"
-        if result.returncode or "DEW VSCODE SMOKE PASSED" not in evidence:
-            raise AssertionError(f"VS Code status {result.returncode}\n{evidence}\n{result.stdout}{result.stderr}")
+        # The editor starts descendants that can keep an output pipe open
+        # after its launcher exits. A file lets the wait honor its deadline.
+        with tempfile.TemporaryFile() as output:
+            failed = None
+            try:
+                subprocess.run(command, cwd=ROOT, timeout=args.timeout, env=env, check=True,
+                               stdout=output, stderr=subprocess.STDOUT)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                failed = str(error)
+            evidence = report.read_text(encoding="utf-8") if report.is_file() else "VS Code test host produced no report"
+            if failed or "DEW VSCODE SMOKE PASSED" not in evidence:
+                output.seek(0)
+                details = output.read().decode("utf-8", errors="replace")
+                raise AssertionError(f"{failed or 'VS Code exited without a passing report'}\n{evidence}\n{details}")
         print(evidence, end="")
 
 
