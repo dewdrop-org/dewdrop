@@ -1,0 +1,743 @@
+// ll-dew-b: in_tape_reter — direct-to-tape bounded read-only Dew expression engine.
+// Zero AST, zero closures, zero target calls, zero external libraries.
+// Compiles an expression directly into a flat 4-word-per-instruction tape
+// (op, arg0, arg1, arg2) and executes it on an explicit value stack with
+// strict P9 bounds (4096 bytes, 256 tokens, depth 32, 512 ops).
+
+// Value kinds:
+//   0 = Unit
+//   1 = Bool      (bits: 0 or 1)
+//   2 = U8        (bits: 0..255)
+//   3 = I32       (bits: low 32 bits, two's complement)
+//   4 = U32       (bits: low 32 bits)
+//   5 = I64       (bits: 64 bits, two's complement)
+//   6 = U64       (bits: 64 bits)
+//   7 = Literal   (unsuffixed integer 0..2^64-1, adopts peer width)
+//   8 = Handle    (opaque struct/array handle for field/index callbacks)
+
+// Evaluation error codes (0 = OK):
+//   1 = empty or exceeds 4096-byte length limit
+//   2 = unsupported character
+//   3 = too many tokens (> 256)
+//   4 = nesting depth exceeds 32
+//   5 = syntax error / unexpected token
+//   6 = target function calls are unsupported
+//   7 = chained comparisons are unsupported
+//   8 = invalid integer literal or overflow
+//   9 = type mismatch (no implicit promotions)
+//  10 = division or remainder by zero
+//  11 = signed division overflow (MIN / -1)
+//  12 = negative integer exponent
+//  13 = evaluation operation limit exceeded (> 512)
+//  14 = unknown binding / field / out-of-bounds index
+
+// Tape opcodes (each instruction is 4 U32 words: [op, a, b, c]):
+//   1 = PUSH_LIT      (a=kind, b=lo32, c=hi32)
+//   2 = LOAD_NAME     (a=start, b=end, c=0)
+//   3 = UNARY         (a=op_code: 1=neg, 2=pos, 3=not)
+//   4 = BINARY        (a=bin_op)
+//   5 = CAST          (a=target_kind)
+//   6 = FIELD         (a=start, b=end, c=0)
+//   7 = INDEX         (a=0, b=0, c=0)
+//   8 = JMP_IF_FALSE  (a=target_ip, keeps top Bool if false, pops if true)
+//   9 = JMP_IF_TRUE   (a=target_ip, keeps top Bool if true, pops if false)
+//  10 = CHECK_BOOL    (a=0, validates top of stack is Bool)
+
+// Token kinds (each token is 4 U32 words: [kind, start, end, extra]):
+//   0 = END
+//   1 = INT_LIT   (extra = suffix kind: 7=unsuffixed, 2=U8, 3=I32, 4=U32, 5=I64, 6=U64)
+//   2 = NAME
+//   3 = LPAREN    '('
+//   4 = RPAREN    ')'
+//   5 = LBRACKET  '['
+//   6 = RBRACKET  ']'
+//   7 = DOT       '.'
+//   8 = NOT       '!'
+//  10..27 = Binary operators:
+//   10 = OR_OR     '||' (prec 1)
+//   11 = AND_AND   '&&' (prec 2)
+//   12 = PIPE      '|'  (prec 3)
+//   13 = CARET     '^'  (prec 4)
+//   14 = AMP       '&'  (prec 5)
+//   15 = EQ_EQ     '==' (prec 6)
+//   16 = BANG_EQ   '!=' (prec 6)
+//   17 = LT        '<'  (prec 7)
+//   18 = LE        '<=' (prec 7)
+//   19 = GT        '>'  (prec 7)
+//   20 = GE        '>=' (prec 7)
+//   21 = SHL       '<<' (prec 8)
+//   22 = SHR       '>>' (prec 8)
+//   23 = PLUS      '+'  (prec 9)
+//   24 = MINUS     '-'  (prec 9)
+//   25 = STAR      '*'  (prec 10)
+//   26 = SLASH     '/'  (prec 10)
+//   27 = PERCENT   '%'  (prec 10)
+//   28 = STAR_STAR '**' (prec 11, right-assoc)
+
+pub struct EvalValue {
+    kind: U32
+    bits: U64
+    err: U32
+}
+
+pub fn eval_ok(kind: U32, bits: U64) -> EvalValue {
+    EvalValue::{ kind: kind; bits: bits; err: 0u32 }
+}
+
+pub fn eval_err(code: U32) -> EvalValue {
+    EvalValue::{ kind: 0u32; bits: 0u64; err: code }
+}
+
+fn eval_is_space(b: U8) -> Bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn eval_is_digit(b: U8) -> Bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn eval_is_hex(b: U8) -> Bool {
+    eval_is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn eval_hex_val(b: U8) -> U64 {
+    if b >= 48u8 && b <= 57u8 { return u32_pair(u32_from_u8(b) - 48u32, 0u32); }
+    if b >= 65u8 && b <= 70u8 { return u32_pair(u32_from_u8(b) - 55u32, 0u32); }
+    u32_pair(u32_from_u8(b) - 87u32, 0u32)
+}
+
+fn eval_is_alpha(b: U8) -> Bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn eval_is_ident(b: U8) -> Bool {
+    eval_is_alpha(b) || eval_is_digit(b)
+}
+
+fn eval_byte_eq_ci(a: U8, upper: U8) -> Bool {
+    a == upper || (a >= 97u8 && a <= 122u8 && u32_from_u8(a) - 32u32 == u32_from_u8(upper))
+}
+
+fn eval_slice_eq(src: Ref<Array<U8>>, start: U32, end: U32, literal: String) -> Bool {
+    if end - start != literal.len { return false; }
+    var i = 0u32;
+    while i < literal.len {
+        if src[start + i] != literal[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn eval_cast_kind(src: Ref<Array<U8>>, start: U32, end: U32) -> U32 {
+    let n = end - start;
+    if n == 2u32 {
+        if eval_byte_eq_ci(src[start], 85u8) && src[start + 1u32] == 56u8 { return 2u32; } // U8
+        return 0u32;
+    }
+    if n == 3u32 {
+        let b0 = src[start];
+        let b1 = src[start + 1u32];
+        let b2 = src[start + 2u32];
+        if eval_byte_eq_ci(b0, 73u8) && b1 == 51u8 && b2 == 50u8 { return 3u32; } // I32
+        if eval_byte_eq_ci(b0, 85u8) && b1 == 51u8 && b2 == 50u8 { return 4u32; } // U32
+        if eval_byte_eq_ci(b0, 73u8) && b1 == 54u8 && b2 == 52u8 { return 5u32; } // I64
+        if eval_byte_eq_ci(b0, 85u8) && b1 == 54u8 && b2 == 52u8 { return 6u32; } // U64
+    }
+    0u32
+}
+
+fn eval_push_tok(tokens: Ref<Array<U32>>, kind: U32, start: U32, end: U32, extra: U32) -> U32 {
+    if tokens.length >= 256u32 * 4u32 { return 3u32; }
+    tokens.push(kind);
+    tokens.push(start);
+    tokens.push(end);
+    tokens.push(extra);
+    0u32
+}
+
+pub fn in_tape_reter_tokenize(src: Ref<Array<U8>>, tokens: Ref<Array<U32>>) -> U32 {
+    if src.length == 0u32 || src.length > 4096u32 { return 1u32; }
+    var pos = 0u32;
+    while pos < src.length && eval_is_space(src[pos]) { pos = pos + 1u32; }
+    if pos == src.length { return 1u32; }
+    while pos < src.length {
+        while pos < src.length && eval_is_space(src[pos]) { pos = pos + 1u32; }
+        if pos >= src.length { break; }
+        let start = pos;
+        let b = src[pos];
+        if eval_is_digit(b) {
+            var num_end = pos;
+            if b == 48u8 && pos + 1u32 < src.length && (src[pos + 1u32] == 120u8 || src[pos + 1u32] == 88u8) {
+                pos = pos + 2u32;
+                while pos < src.length && (eval_is_hex(src[pos]) || src[pos] == 95u8) { pos = pos + 1u32; }
+                num_end = pos;
+            } else if b == 48u8 && pos + 1u32 < src.length && (src[pos + 1u32] == 98u8 || src[pos + 1u32] == 66u8) {
+                pos = pos + 2u32;
+                while pos < src.length && (src[pos] == 48u8 || src[pos] == 49u8 || src[pos] == 95u8) { pos = pos + 1u32; }
+                num_end = pos;
+            } else {
+                while pos < src.length && (eval_is_digit(src[pos]) || src[pos] == 95u8) { pos = pos + 1u32; }
+                num_end = pos;
+            }
+            var suffix = 7u32;
+            if pos < src.length && eval_is_alpha(src[pos]) {
+                let s_start = pos;
+                while pos < src.length && eval_is_ident(src[pos]) { pos = pos + 1u32; }
+                suffix = eval_cast_kind(src, s_start, pos);
+                if suffix == 0u32 { return 8u32; }
+            }
+            let e = eval_push_tok(tokens, 1u32, start, num_end, suffix);
+            if e != 0u32 { return e; }
+        } else if eval_is_alpha(b) {
+            pos = pos + 1u32;
+            while pos < src.length && eval_is_ident(src[pos]) { pos = pos + 1u32; }
+            let e = eval_push_tok(tokens, 2u32, start, pos, 0u32);
+            if e != 0u32 { return e; }
+        } else {
+            let next = if pos + 1u32 < src.length { src[pos + 1u32] } else { 0u8 };
+            var kind = 0u32;
+            var step = 1u32;
+            if b == 124u8 && next == 124u8 { kind = 10u32; step = 2u32; }
+            else if b == 38u8 && next == 38u8 { kind = 11u32; step = 2u32; }
+            else if b == 61u8 && next == 61u8 { kind = 15u32; step = 2u32; }
+            else if b == 33u8 && next == 61u8 { kind = 16u32; step = 2u32; }
+            else if b == 60u8 && next == 61u8 { kind = 18u32; step = 2u32; }
+            else if b == 62u8 && next == 61u8 { kind = 20u32; step = 2u32; }
+            else if b == 60u8 && next == 60u8 { kind = 21u32; step = 2u32; }
+            else if b == 62u8 && next == 62u8 { kind = 22u32; step = 2u32; }
+            else if b == 42u8 && next == 42u8 { kind = 28u32; step = 2u32; }
+            else if b == 40u8 { kind = 3u32; }
+            else if b == 41u8 { kind = 4u32; }
+            else if b == 91u8 { kind = 5u32; }
+            else if b == 93u8 { kind = 6u32; }
+            else if b == 46u8 { kind = 7u32; }
+            else if b == 33u8 { kind = 8u32; }
+            else if b == 124u8 { kind = 12u32; }
+            else if b == 94u8 { kind = 13u32; }
+            else if b == 38u8 { kind = 14u32; }
+            else if b == 60u8 { kind = 17u32; }
+            else if b == 62u8 { kind = 19u32; }
+            else if b == 43u8 { kind = 23u32; }
+            else if b == 45u8 { kind = 24u32; }
+            else if b == 42u8 { kind = 25u32; }
+            else if b == 47u8 { kind = 26u32; }
+            else if b == 37u8 { kind = 27u32; }
+            else { return 2u32; }
+            pos = pos + step;
+            let e = eval_push_tok(tokens, kind, start, pos, 0u32);
+            if e != 0u32 { return e; }
+        }
+    }
+    tokens.push(0u32);
+    tokens.push(src.length);
+    tokens.push(src.length);
+    tokens.push(0u32);
+    0u32
+}
+
+fn eval_parse_int_lit(src: Ref<Array<U8>>, start: U32, end: U32, suffix: U32) -> EvalValue {
+    var pos = start;
+    var base = 10u64;
+    if end - start >= 2u32 && src[start] == 48u8 && (src[start + 1u32] == 120u8 || src[start + 1u32] == 88u8) {
+        base = 16u64;
+        pos = start + 2u32;
+    } else if end - start >= 2u32 && src[start] == 48u8 && (src[start + 1u32] == 98u8 || src[start + 1u32] == 66u8) {
+        base = 2u64;
+        pos = start + 2u32;
+    }
+    var digits = 0u32;
+    var acc = 0u64;
+    let max_u64 = 18446744073709551615u64;
+    while pos < end {
+        let b = src[pos];
+        pos = pos + 1u32;
+        if b == 95u8 { continue; }
+        let d = eval_hex_val(b);
+        if d >= base { return eval_err(8u32); }
+        if acc > (max_u64 - d) / base { return eval_err(8u32); }
+        acc = acc * base + d;
+        digits = digits + 1u32;
+    }
+    if digits == 0u32 { return eval_err(8u32); }
+    if suffix == 2u32 && acc > 255u64 { return eval_err(8u32); }
+    if (suffix == 3u32 || suffix == 4u32) && acc > 4294967295u64 { return eval_err(8u32); }
+    eval_ok(suffix, acc)
+}
+
+fn eval_precedence(kind: U32) -> U32 {
+    if kind == 10u32 { return 1u32; }
+    if kind == 11u32 { return 2u32; }
+    if kind == 12u32 { return 3u32; }
+    if kind == 13u32 { return 4u32; }
+    if kind == 14u32 { return 5u32; }
+    if kind == 15u32 || kind == 16u32 { return 6u32; }
+    if kind >= 17u32 && kind <= 20u32 { return 7u32; }
+    if kind == 21u32 || kind == 22u32 { return 8u32; }
+    if kind == 23u32 || kind == 24u32 { return 9u32; }
+    if kind >= 25u32 && kind <= 27u32 { return 10u32; }
+    if kind == 28u32 { return 11u32; }
+    0u32
+}
+
+fn eval_is_cmp(kind: U32) -> Bool {
+    kind >= 15u32 && kind <= 20u32
+}
+
+fn eval_emit(tape: Ref<Array<U32>>, op: U32, a: U32, b: U32, c: U32) -> U32 {
+    let ip = tape.length / 4u32;
+    tape.push(op);
+    tape.push(a);
+    tape.push(b);
+    tape.push(c);
+    ip
+}
+
+// Lower directly from token stream to instruction tape.
+// state[0] = cursor (token index), state[1] = last_was_cmp (0 or 1).
+recursive fn eval_lower_expr(
+    src: Ref<Array<U8>>,
+    tokens: Ref<Array<U32>>,
+    state: Ref<Array<U32>>,
+    tape: Ref<Array<U32>>,
+    min_prec: U32,
+    depth: U32,
+) -> U32 {
+    if depth > 32u32 { return 4u32; }
+    let idx = state[0u32] * 4u32;
+    let kind = tokens[idx];
+    let start = tokens[idx + 1u32];
+    let end = tokens[idx + 2u32];
+    let extra = tokens[idx + 3u32];
+    state[0u32] = state[0u32] + 1u32;
+
+    var lhs_was_cmp = 0u32;
+    if kind == 24u32 || kind == 23u32 || kind == 8u32 {
+        let u_op = if kind == 24u32 { 1u32 } else if kind == 23u32 { 2u32 } else { 3u32 };
+        let e = eval_lower_expr(src, tokens, state, tape, 12u32, depth + 1u32);
+        if e != 0u32 { return e; }
+        eval_emit(tape, 3u32, u_op, 0u32, 0u32);
+    } else if kind == 3u32 {
+        let e = eval_lower_expr(src, tokens, state, tape, 1u32, depth + 1u32);
+        if e != 0u32 { return e; }
+        let close = tokens[state[0u32] * 4u32];
+        if close != 4u32 { return 5u32; }
+        state[0u32] = state[0u32] + 1u32;
+    } else if kind == 1u32 {
+        let lit = eval_parse_int_lit(src, start, end, extra);
+        if lit.err != 0u32 { return lit.err; }
+        eval_emit(tape, 1u32, lit.kind, u32_low(lit.bits), u32_high(lit.bits));
+    } else if kind == 2u32 {
+        let peek = tokens[state[0u32] * 4u32];
+        if peek == 3u32 {
+            let target = eval_cast_kind(src, start, end);
+            if target == 0u32 { return 6u32; }
+            state[0u32] = state[0u32] + 1u32;
+            let e = eval_lower_expr(src, tokens, state, tape, 1u32, depth + 1u32);
+            if e != 0u32 { return e; }
+            if tokens[state[0u32] * 4u32] != 4u32 { return 5u32; }
+            state[0u32] = state[0u32] + 1u32;
+            eval_emit(tape, 5u32, target, 0u32, 0u32);
+        } else if eval_slice_eq(src, start, end, "true") {
+            eval_emit(tape, 1u32, 1u32, 1u32, 0u32);
+        } else if eval_slice_eq(src, start, end, "false") {
+            eval_emit(tape, 1u32, 1u32, 0u32, 0u32);
+        } else {
+            eval_emit(tape, 2u32, start, end, 0u32);
+        }
+    } else {
+        return 5u32;
+    }
+
+    while true {
+        let cur = state[0u32] * 4u32;
+        let sym = tokens[cur];
+        if sym == 7u32 {
+            state[0u32] = state[0u32] + 1u32;
+            let m_idx = state[0u32] * 4u32;
+            let m_kind = tokens[m_idx];
+            if m_kind == 2u32 || (m_kind == 1u32 && tokens[m_idx + 3u32] == 7u32) {
+                eval_emit(tape, 6u32, tokens[m_idx + 1u32], tokens[m_idx + 2u32], 0u32);
+                state[0u32] = state[0u32] + 1u32;
+                lhs_was_cmp = 0u32;
+            } else {
+                return 5u32;
+            }
+        } else if sym == 5u32 {
+            state[0u32] = state[0u32] + 1u32;
+            let e = eval_lower_expr(src, tokens, state, tape, 1u32, depth + 1u32);
+            if e != 0u32 { return e; }
+            if tokens[state[0u32] * 4u32] != 6u32 { return 5u32; }
+            state[0u32] = state[0u32] + 1u32;
+            eval_emit(tape, 7u32, 0u32, 0u32, 0u32);
+            lhs_was_cmp = 0u32;
+        } else if sym == 3u32 {
+            return 6u32;
+        } else {
+            let prec = eval_precedence(sym);
+            if prec < min_prec {
+                state[1u32] = lhs_was_cmp;
+                return 0u32;
+            }
+            if eval_is_cmp(sym) && lhs_was_cmp != 0u32 { return 7u32; }
+            state[0u32] = state[0u32] + 1u32;
+            let next_min = if sym == 28u32 { prec } else { prec + 1u32 };
+            if sym == 10u32 || sym == 11u32 {
+                let jmp_op = if sym == 11u32 { 8u32 } else { 9u32 };
+                let jmp_ip = eval_emit(tape, jmp_op, 0u32, 0u32, 0u32);
+                let e = eval_lower_expr(src, tokens, state, tape, next_min, depth + 1u32);
+                if e != 0u32 { return e; }
+                eval_emit(tape, 10u32, 0u32, 0u32, 0u32);
+                let target_ip = tape.length / 4u32;
+                tape[jmp_ip * 4u32 + 1u32] = target_ip;
+                lhs_was_cmp = 0u32;
+            } else {
+                let e = eval_lower_expr(src, tokens, state, tape, next_min, depth + 1u32);
+                if e != 0u32 { return e; }
+                if eval_is_cmp(sym) && state[1u32] != 0u32 { return 7u32; }
+                eval_emit(tape, 4u32, sym, 0u32, 0u32);
+                lhs_was_cmp = if eval_is_cmp(sym) { 1u32 } else { 0u32 };
+            }
+        }
+    }
+    0u32
+}
+
+pub fn in_tape_reter_compile(src: Ref<Array<U8>>, tape: Ref<Array<U32>>) -> U32 {
+    let tokens: Array<U32> = [];
+    let tok_err = in_tape_reter_tokenize(src, &tokens);
+    if tok_err != 0u32 { return tok_err; }
+    let state: Array<U32> = [0u32, 0u32];
+    let err = eval_lower_expr(src, &tokens, &state, tape, 1u32, 0u32);
+    if err != 0u32 { return err; }
+    if tokens[state[0u32] * 4u32] != 0u32 { return 5u32; }
+    0u32
+}
+
+fn eval_mask_int(kind: U32, bits: U64) -> U64 {
+    if kind == 2u32 { return bits & 255u64; }
+    if kind == 3u32 || kind == 4u32 { return bits & 4294967295u64; }
+    bits
+}
+
+fn eval_is_int_kind(kind: U32) -> Bool {
+    kind >= 2u32 && kind <= 6u32
+}
+
+fn eval_is_signed_kind(kind: U32) -> Bool {
+    kind == 3u32 || kind == 5u32
+}
+
+fn eval_width(kind: U32) -> U32 {
+    if kind == 2u32 { return 8u32; }
+    if kind == 3u32 || kind == 4u32 { return 32u32; }
+    64u32
+}
+
+fn eval_sign_extend_64(kind: U32, bits: U64) -> U64 {
+    if kind == 3u32 && (bits & 2147483648u64) != 0u64 {
+        return bits | 18446744069414584320u64;
+    }
+    bits
+}
+
+fn eval_signed_lt(kind: U32, a: U64, b: U64) -> Bool {
+    if kind == 3u32 {
+        return signed_less(u32_low(a), u32_low(b));
+    }
+    // 64-bit signed comparison via sign bit flip
+    let sign = 9223372036854775808u64;
+    (a ^ sign) < (b ^ sign)
+}
+
+fn eval_cast_value(val: EvalValue, target: U32) -> EvalValue {
+    if !eval_is_int_kind(val.kind) && val.kind != 7u32 { return eval_err(9u32); }
+    let extended = if val.kind == 3u32 { eval_sign_extend_64(3u32, val.bits) } else { val.bits };
+    eval_ok(target, eval_mask_int(target, extended))
+}
+
+fn eval_neg_bits(kind: U32, bits: U64) -> U64 {
+    eval_mask_int(kind, (0u64 - bits))
+}
+
+fn eval_is_neg(kind: U32, bits: U64) -> Bool {
+    if kind == 3u32 { return (bits & 2147483648u64) != 0u64; }
+    if kind == 5u32 { return (bits & 9223372036854775808u64) != 0u64; }
+    false
+}
+
+fn eval_abs_u64(kind: U32, bits: U64) -> U64 {
+    let ext = eval_sign_extend_64(kind, bits);
+    if (ext & 9223372036854775808u64) != 0u64 { return 0u64 - ext; }
+    ext
+}
+
+fn eval_pow_mod(kind: U32, base_in: U64, exp_in: U64) -> EvalValue {
+    if eval_is_signed_kind(kind) && eval_is_neg(kind, exp_in) {
+        return eval_err(12u32);
+    }
+    var result = 1u64;
+    var base = eval_mask_int(kind, base_in);
+    var exp = eval_mask_int(kind, exp_in);
+    while exp != 0u64 {
+        if (exp & 1u64) != 0u64 {
+            result = eval_mask_int(kind, result * base);
+        }
+        exp = exp >> 1u64;
+        if exp != 0u64 {
+            base = eval_mask_int(kind, base * base);
+        }
+    }
+    eval_ok(kind, result)
+}
+
+fn eval_apply_binary(sym: U32, left_in: EvalValue, right_in: EvalValue) -> EvalValue {
+    var left = left_in;
+    var right = right_in;
+    if left.kind == 7u32 || right.kind == 7u32 {
+        let peer = if left.kind == 7u32 { right.kind } else { left.kind };
+        let chosen = if peer == 7u32 { 4u32 } else { peer };
+        if left.kind == 7u32 {
+            left = eval_cast_value(left, chosen);
+            if left.err != 0u32 { return left; }
+        }
+        if right.kind == 7u32 {
+            right = eval_cast_value(right, chosen);
+            if right.err != 0u32 { return right; }
+        }
+    }
+    if left.kind != right.kind { return eval_err(9u32); }
+    let kind = left.kind;
+    let a = left.bits;
+    let b = right.bits;
+
+    if eval_is_cmp(sym) {
+        if kind == 1u32 {
+            if sym == 15u32 { return eval_ok(1u32, if a == b { 1u64 } else { 0u64 }); }
+            if sym == 16u32 { return eval_ok(1u32, if a != b { 1u64 } else { 0u64 }); }
+            return eval_err(9u32);
+        }
+        if !eval_is_int_kind(kind) { return eval_err(9u32); }
+        let signed = eval_is_signed_kind(kind);
+        let lt = if signed { eval_signed_lt(kind, a, b) } else { a < b };
+        let gt = if signed { eval_signed_lt(kind, b, a) } else { a > b };
+        let res = if sym == 15u32 { a == b }
+            else if sym == 16u32 { a != b }
+            else if sym == 17u32 { lt }
+            else if sym == 18u32 { !gt }
+            else if sym == 19u32 { gt }
+            else { !lt };
+        return eval_ok(1u32, if res { 1u64 } else { 0u64 });
+    }
+
+    if !eval_is_int_kind(kind) { return eval_err(9u32); }
+    if sym == 23u32 { return eval_ok(kind, eval_mask_int(kind, a + b)); }
+    if sym == 24u32 { return eval_ok(kind, eval_mask_int(kind, a - b)); }
+    if sym == 25u32 { return eval_ok(kind, eval_mask_int(kind, a * b)); }
+    if sym == 14u32 { return eval_ok(kind, eval_mask_int(kind, a & b)); }
+    if sym == 12u32 { return eval_ok(kind, eval_mask_int(kind, a | b)); }
+    if sym == 13u32 { return eval_ok(kind, eval_mask_int(kind, a ^ b)); }
+    if sym == 28u32 { return eval_pow_mod(kind, a, b); }
+
+    if sym == 21u32 || sym == 22u32 {
+        let shift_mask = u32_pair(eval_width(kind) - 1u32, 0u32);
+        let sh = b & shift_mask;
+        if sym == 21u32 { return eval_ok(kind, eval_mask_int(kind, a << sh)); }
+        if eval_is_signed_kind(kind) {
+            let ext = eval_sign_extend_64(kind, a);
+            if (ext & 9223372036854775808u64) != 0u64 && sh != 0u64 {
+                let fill = 18446744073709551615u64 << (64u64 - sh);
+                return eval_ok(kind, eval_mask_int(kind, (ext >> sh) | fill));
+            }
+            return eval_ok(kind, eval_mask_int(kind, ext >> sh));
+        }
+        return eval_ok(kind, eval_mask_int(kind, a >> sh));
+    }
+
+    if sym == 26u32 || sym == 27u32 {
+        if b == 0u64 { return eval_err(10u32); }
+        if eval_is_signed_kind(kind) {
+            let min_bits = if kind == 3u32 { 2147483648u64 } else { 9223372036854775808u64 };
+            let neg_one = if kind == 3u32 { 4294967295u64 } else { 18446744073709551615u64 };
+            if a == min_bits && b == neg_one { return eval_err(11u32); }
+            let abs_a = eval_abs_u64(kind, a);
+            let abs_b = eval_abs_u64(kind, b);
+            var q = abs_a / abs_b;
+            let neg_a = eval_is_neg(kind, a);
+            let neg_b = eval_is_neg(kind, b);
+            if neg_a != neg_b { q = 0u64 - q; }
+            if sym == 26u32 { return eval_ok(kind, eval_mask_int(kind, q)); }
+            let ext_a = eval_sign_extend_64(kind, a);
+            let ext_b = eval_sign_extend_64(kind, b);
+            return eval_ok(kind, eval_mask_int(kind, ext_a - q * ext_b));
+        }
+        if sym == 26u32 { return eval_ok(kind, eval_mask_int(kind, a / b)); }
+        return eval_ok(kind, eval_mask_int(kind, a % b));
+    }
+    eval_err(9u32)
+}
+
+// Flat environment table for standalone/differential evaluation:
+//   env_names: concatenated UTF-8 binding names
+//   env_meta:  5 U32 words per binding: [name_start, name_end, kind, bits_lo, bits_hi]
+pub fn in_tape_reter_env_add(
+    env_names: Ref<Array<U8>>,
+    env_meta: Ref<Array<U32>>,
+    name: String,
+    kind: U32,
+    bits: U64,
+) -> U32 {
+    let start = env_names.length;
+    var i = 0u32;
+    while i < name.len {
+        env_names.push(name[i]);
+        i = i + 1u32;
+    }
+    let end = env_names.length;
+    env_meta.push(start);
+    env_meta.push(end);
+    env_meta.push(kind);
+    env_meta.push(u32_low(bits));
+    env_meta.push(u32_high(bits));
+    env_meta.length / 5u32
+}
+
+fn eval_env_lookup(
+    src: Ref<Array<U8>>,
+    start: U32,
+    end: U32,
+    env_names: Ref<Array<U8>>,
+    env_meta: Ref<Array<U32>>,
+) -> EvalValue {
+    let want_len = end - start;
+    var i = 0u32;
+    while i < env_meta.length {
+        let n_start = env_meta[i];
+        let n_end = env_meta[i + 1u32];
+        if n_end - n_start == want_len {
+            var k = 0u32;
+            var same = true;
+            while k < want_len {
+                if src[start + k] != env_names[n_start + k] {
+                    same = false;
+                    break;
+                }
+                k = k + 1u32;
+            }
+            if same {
+                return eval_ok(env_meta[i + 2u32], u32_pair(env_meta[i + 3u32], env_meta[i + 4u32]));
+            }
+        }
+        i = i + 5u32;
+    }
+    eval_err(14u32)
+}
+
+fn eval_stack_push(
+    stack_kind: Ref<Array<U32>>,
+    stack_bits: Ref<Array<U64>>,
+    sp: U32,
+    kind: U32,
+    bits: U64,
+) -> U32 {
+    if sp < stack_kind.length {
+        stack_kind[sp] = kind;
+        stack_bits[sp] = bits;
+    } else {
+        stack_kind.push(kind);
+        stack_bits.push(bits);
+    }
+    sp + 1u32
+}
+
+pub fn in_tape_reter_run_tape(
+    src: Ref<Array<U8>>,
+    tape: Ref<Array<U32>>,
+    env_names: Ref<Array<U8>>,
+    env_meta: Ref<Array<U32>>,
+) -> EvalValue {
+    let count = tape.length / 4u32;
+    let stack_kind: Array<U32> = [];
+    let stack_bits: Array<U64> = [];
+    var sp = 0u32;
+    var ip = 0u32;
+    var ops = 0u32;
+    while ip < count {
+        ops = ops + 1u32;
+        if ops > 512u32 { return eval_err(13u32); }
+        let base = ip * 4u32;
+        let op = tape[base];
+        let a = tape[base + 1u32];
+        let b = tape[base + 2u32];
+        let c = tape[base + 3u32];
+        ip = ip + 1u32;
+        if op == 1u32 {
+            sp = eval_stack_push(&stack_kind, &stack_bits, sp, a, u32_pair(b, c));
+        } else if op == 2u32 {
+            let v = eval_env_lookup(src, a, b, env_names, env_meta);
+            if v.err != 0u32 { return v; }
+            sp = eval_stack_push(&stack_kind, &stack_bits, sp, v.kind, v.bits);
+        } else if op == 3u32 {
+            if sp == 0u32 { return eval_err(5u32); }
+            let top = sp - 1u32;
+            let k = stack_kind[top];
+            let v = stack_bits[top];
+            if a == 3u32 {
+                if k != 1u32 { return eval_err(9u32); }
+                stack_bits[top] = if v == 0u64 { 1u64 } else { 0u64 };
+            } else {
+                if !eval_is_int_kind(k) && k != 7u32 { return eval_err(9u32); }
+                if a == 1u32 {
+                    stack_bits[top] = eval_neg_bits(k, v);
+                }
+            }
+        } else if op == 4u32 {
+            if sp < 2u32 { return eval_err(5u32); }
+            let r_idx = sp - 1u32;
+            let l_idx = sp - 2u32;
+            let lhs_v = eval_ok(stack_kind[l_idx], stack_bits[l_idx]);
+            let rhs_v = eval_ok(stack_kind[r_idx], stack_bits[r_idx]);
+            let res = eval_apply_binary(a, lhs_v, rhs_v);
+            if res.err != 0u32 { return res; }
+            stack_kind[l_idx] = res.kind;
+            stack_bits[l_idx] = res.bits;
+            sp = sp - 1u32;
+        } else if op == 5u32 {
+            if sp == 0u32 { return eval_err(5u32); }
+            let top = sp - 1u32;
+            let cur_v = eval_ok(stack_kind[top], stack_bits[top]);
+            let res = eval_cast_value(cur_v, a);
+            if res.err != 0u32 { return res; }
+            stack_kind[top] = res.kind;
+            stack_bits[top] = res.bits;
+        } else if op == 8u32 || op == 9u32 {
+            if sp == 0u32 { return eval_err(5u32); }
+            let top = sp - 1u32;
+            if stack_kind[top] != 1u32 { return eval_err(9u32); }
+            let want_jump = if op == 8u32 { stack_bits[top] == 0u64 } else { stack_bits[top] != 0u64 };
+            if want_jump {
+                ip = a;
+            } else {
+                sp = sp - 1u32;
+            }
+        } else if op == 10u32 {
+            if sp == 0u32 { return eval_err(5u32); }
+            let top = sp - 1u32;
+            if stack_kind[top] != 1u32 { return eval_err(9u32); }
+        } else {
+            return eval_err(14u32);
+        }
+    }
+    if sp != 1u32 { return eval_err(5u32); }
+    eval_ok(stack_kind[0u32], stack_bits[0u32])
+}
+
+pub fn in_tape_reter_eval(
+    src: Ref<Array<U8>>,
+    env_names: Ref<Array<U8>>,
+    env_meta: Ref<Array<U32>>,
+) -> EvalValue {
+    let tape: Array<U32> = [];
+    let err = in_tape_reter_compile(src, &tape);
+    if err != 0u32 { return eval_err(err); }
+    in_tape_reter_run_tape(src, &tape, env_names, env_meta)
+}

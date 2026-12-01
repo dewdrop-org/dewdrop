@@ -1,54 +1,62 @@
-# `ll-dew-b`: Dew-native debugger architecture and migration specification
+# `ll-dew-b`: 100% Self-Hosted Dew-Native Debugger Specification
 
-`ll-dew-b` is Dewdrop's Dew-native debugger implementation. Its goal is to move Dew-specific
-expression evaluation, checked-runtime inspection, binary metadata decoding, and Debug Adapter
-Protocol (DAP) session policy out of the Python reference adapter (`debugger/`) into portable Dew
-modules compiled to WebAssembly, paired with a minimal native process-control helper over the
-pinned LLDB SB API.
+`ll-dew-b` is Dewdrop's **100% self-hosted**, Dew-native debugger implementation. It is written
+entirely in Dew, compiled exclusively by Dewdrop (`build/dewdrop-dew`), and uses **zero outside
+libraries and zero outside compilers**.
 
-Normal editing and qualified debugging under `ll-dew-b` do not require Python at runtime. Python
-remains permitted only in developer verification harnesses and the frozen reference oracle during
-migration.
+Normal editing and qualified debugging under `ll-dew-b` require no Python, no C/C++ toolchain, and
+no third-party libraries at runtime. The existing Python adapter (`debugger/`) remains frozen solely
+as an executable differential parity oracle until full cutover.
 
 ---
 
 ## 1. Design contract
 
 `ll-dew-b` preserves all completed compiler, runtime, and binary contracts established through
-Phase 8 without redesigning wire or object formats during the port:
+Phase 9 without redesigning wire or object formats during the port:
 
-1. **Direct-to-SSA, no AST:** Expression parsing and analysis in `ll-dew-b` lower directly to a
-   bounded instruction tape and explicit evaluation stack, consistent with Dewdrop's compiler
-   architecture.
-2. **Preserved binary contracts:** `ll-dew-b` consumes the existing `DEWDBG02` compiler model,
+1. **100% self-hosted Dew, zero outside libraries or compilers:** Every `ll-dew-b` component is
+   written in Dew (ordinary checked Dew for portable core modules and `freestanding;` Dew + OS
+   syscall adapters for native process control) and compiled directly by `build/dewdrop-dew` to
+   static zero-libc native executables (`x86_64`, `aarch64`) and WebAssembly (`wasm32-wasi` /
+   `wasm32-unknown`).
+2. **Direct-to-SSA tape, never an AST:** Expression parsing and analysis in `ll-dew-b` lower
+   directly to a bounded instruction tape (`ll-dew-b/src/in_tape_reter.dew`, the **`in_tape_reter`**
+   subsystem) with explicit conditional jump patching for short-circuit `&&` and `||`, matching
+   Dewdrop's compiler architecture.
+3. **Preserved binary contracts:** `ll-dew-b` consumes the existing `DEWDBG02` compiler model,
    DWARF 5 sections (`.debug_info`, `.debug_line`, `.debug_loclists`, `.debug_frame`,
    `DW_OP_piece`, `DW_TAG_inlined_subroutine`), `.debug_dew_types` (`DEWTYP01`),
-   `.debug_dew_sources` (`DEWSRC01`), ELF `.note.gnu.build-id` / Mach-O UUID / PE-PDB GUID+age
-   identities, and the versioned checked-runtime inspection descriptor.
-3. **Read-only target inspection:** Target memory remains strictly read-only. Watches,
+   `.debug_dew_sources` (`DEWSRC01`), `.dewcol` (`DEWCOL01`), ELF `.note.gnu.build-id` / Mach-O
+   UUID / PE-PDB GUID+age identities, and the versioned checked-runtime inspection descriptor
+   (`DEWRT01\0`).
+4. **Read-only target inspection:** Target memory remains strictly read-only. Watches,
    conditional breakpoints, and logpoints never invoke target functions or mutate target state.
-4. **Explicit stop-epoch and handle invariants:** Every stop increments a monotonic stop epoch.
+5. **Explicit stop-epoch and handle invariants:** Every stop increments a monotonic stop epoch.
    Frame, variable, exception, and pending-evaluation handles expire before execution resumes, and
-   late memory replies from an earlier stop are discarded.
-5. **Truthful unavailability:** Optimized-out, clobbered, stale, or corrupt values report explicit
+   late replies from an earlier stop are discarded.
+6. **Truthful unavailability:** Optimized-out, clobbered, stale, or corrupt values report explicit
    unavailable or diagnostic states rather than plausible fabricated values.
-6. **Verified symbol and source identity:** Split symbol companions (`.debug`, `.dSYM`, `.pdb`)
+7. **Verified symbol and source identity:** Split symbol companions (`.debug`, `.dSYM`, `.pdb`)
    must match the executable's build identity. Original source files are verified against their
    compiled 64-bit FNV-1a content fingerprints (`DEWSRC01`), flagging modified files unless an
    explicit override (`allowModifiedSources`) is requested.
 
 ---
 
-## 2. System architecture and component ownership
+## 2. System architecture and package layout (`ll-dew-b/`)
 
-`ll-dew-b` separates portable Dew semantics from OS/LLDB process control and editor UI transport:
+`ll-dew-b` separates portable Dew debugger semantics from OS process-control syscalls, with every
+layer written in Dew and compiled by Dewdrop:
 
-| Component | Implementation language & host | Responsibilities |
+| Module | Path | Responsibilities |
 | --- | --- | --- |
-| **`ll-dew-b` core** | Dew compiled to reusable Wasm (`wasm32-unknown` / WASI service) | Bounded read-only expression tape evaluator; `DEWTYP01` type/layout decoder; `DEWSRC01` source-fingerprint verifier; checked-runtime descriptor, reference, array, variant, root, and logical-task reader; resumable `NeedMemory` continuation state; DAP session policy, handle tables, breakpoint ownership, and task stepping state machine. |
-| **`ll-dew-b` native engine helper** | C++ / native binary linked against pinned LLDB 23.1.3 SB API | Isolated external process owning all `lldb::SB*` objects; framed typed RPC channel; image/symbol loading and build-identity verification; pre-attach running-image identity checks; launch/attach/pause/continue/step/restart; breakpoint address management; stopped-frame/register/bounded-memory reads; process stdout/stderr stream isolation. |
-| **Editor & CLI host** | Thin TypeScript VS Code extension + headless CLI host | Worker lifecycle management (separate workers for language service and each `ll-dew-b` debug session); DAP transport framing; URI-to-local path translation and `sourceMap` resolution; Tasks view and Launch/Attach UI; spawning the native helper in trusted native workspaces. |
-| **Frozen reference oracle** | Existing Python adapter (`debugger/`) | Executable behavioral reference during migration. Parity tests replay identical fixtures against both `debugger/` and `ll-dew-b`; a live session selects one implementation end-to-end and never falls back per request. |
+| **`in_tape_reter` (expression tape engine)** | `ll-dew-b/src/in_tape_reter.dew` | Direct-to-tape Pratt parser and stack interpreter (`in_tape_reter`); exact `U8`/`I32`/`U32`/`I64`/`U64`/`Bool`/`Unit` Dew arithmetic, explicit casts, field/index lookup, short-circuit jumps, strict P9 caps (4,096 chars, 256 tokens, depth 32, 512 ops), zero target calls. |
+| **Binary & metadata decoders** | `ll-dew-b/src/formats.dew` | 64-bit FNV-1a hashing; `DEWSRC01`, `DEWCOL01`, `DEWTYP01`, `DEWDBG02`, and bounds-checked ELF64 section / `.note.gnu.build-id` decoders with strict pre-allocation caps (`16 MiB`, `4,096` types, `65,536` sections). |
+| **Checked-runtime inspector** | `ll-dew-b/src/runtime.dew` | `dd_debug_runtime_descriptor` (`DEWRT01\0` v1 ABI 2) validation, activation context resolution (`context(tid, cfa)`), generational scratch/arena slot & handle validation, batched checked-array page reads (`MAX_PAGE = 256`), seqlock-protected logical task snapshots, cycle depth limits (`MAX_DEPTH = 32`), and per-request read budgets. |
+| **DAP framing & session core** | `ll-dew-b/src/protocol.dew` | Bounded ASCII/UTF-8 `Content-Length` framing (`MAX_PACKET = 1 MiB` rejected before reading payload, `MAX_HEADER = 8 KiB`, `MAX_FIELDS = 32`), `stdlib/json.dew` envelope validation, monotonic stop-epoch opaque handles (`MAX_HANDLES = 8,192`), `hit_filter` (`N`, `>=N`, `%N`), 0/1-based coordinate conversion, and DAP session state machine enforcing Section 18.3 non-goals. |
+| **Native OS process controller** *(next milestone)* | `ll-dew-b/src/native_linux.dew` + `runtime/linux/` | Self-hosted `freestanding;` Dew Linux `ptrace`/`wait4`/`fork`/`execve`/`process_vm_readv` process control, software trap insertion/restore, register/CFA reads, and DWARF 5 line/unwind/location evaluation with zero external libraries. |
+| **Frozen reference oracle** | `debugger/` | Existing Python adapter kept frozen for differential parity verification until `ll-dew-b` passes all P0–P9 gates. |
 
 ---
 

@@ -1,0 +1,425 @@
+// ll-dew-b: Pure-Dew bounded DAP framing, opaque stop-epoch handles, and session state machine.
+// Zero external libraries, zero outside compilers.
+// Enforces all Phase 9 DAP bounds:
+//   MAX_PACKET  = 1 MiB (1048576) — rejected BEFORE reading payload
+//   MAX_HEADER  = 8 KiB (8192)
+//   MAX_FIELDS  = 32
+//   MAX_HANDLES = 8192 per stop epoch
+
+pub struct FrameParse {
+    status: U32      // 0 = complete, 1 = need_more_bytes, >=2 = protocol error
+    body_start: U32
+    body_end: U32
+    next_cursor: U32
+    content_len: U32
+}
+
+fn dap_lower(b: U8) -> U8 {
+    if b >= 65u8 && b <= 90u8 {
+        match b {
+            65u8 => 97u8; 66u8 => 98u8; 67u8 => 99u8; 68u8 => 100u8; 69u8 => 101u8;
+            70u8 => 102u8; 71u8 => 103u8; 72u8 => 104u8; 73u8 => 105u8; 74u8 => 106u8;
+            75u8 => 107u8; 76u8 => 108u8; 77u8 => 109u8; 78u8 => 110u8; 79u8 => 111u8;
+            80u8 => 112u8; 81u8 => 113u8; 82u8 => 114u8; 83u8 => 115u8; 84u8 => 116u8;
+            85u8 => 117u8; 86u8 => 118u8; 87u8 => 119u8; 88u8 => 120u8; 89u8 => 121u8;
+            _ => 122u8;
+        }
+    } else {
+        b
+    }
+}
+
+fn dap_name_eq_ci(buf: Ref<Array<U8>>, start: U32, end: U32, lower_target: String) -> Bool {
+    if end - start != lower_target.len { return false; }
+    var i = 0u32;
+    while i < lower_target.len {
+        if dap_lower(buf[start + i]) != lower_target[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn dap_names_eq_ci(buf: Ref<Array<U8>>, s1: U32, e1: U32, s2: U32, e2: U32) -> Bool {
+    if e1 - s1 != e2 - s2 { return false; }
+    var i = 0u32;
+    let n = e1 - s1;
+    while i < n {
+        if dap_lower(buf[s1 + i]) != dap_lower(buf[s2 + i]) { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Parse one DAP frame starting at `cursor` inside `buf` without allocating payload bytes.
+// Rejects oversized Content-Length (> 1 MiB) immediately on header completion, before body arrives.
+pub fn ll_dap_parse_frame(buf: Ref<Array<U8>>, cursor: U32) -> FrameParse {
+    let max_packet = 1048576u32;
+    let max_header = 8192u32;
+    let max_fields = 32u32;
+
+    if cursor >= buf.length {
+        return FrameParse::{ status: 1u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+    }
+    var pos = cursor;
+    var header_bytes = 0u32;
+    var field_count = 0u32;
+    let seen_starts: Array<U32> = [];
+    let seen_ends: Array<U32> = [];
+    var has_length = false;
+    var content_len = 0u32;
+
+    while true {
+        var line_end = pos;
+        var found_lf = false;
+        while line_end < buf.length && header_bytes + (line_end - pos) <= max_header {
+            if buf[line_end] == 10u8 {
+                found_lf = true;
+                break;
+            }
+            line_end = line_end + 1u32;
+        }
+        if !found_lf {
+            if header_bytes + (line_end - pos) > max_header {
+                return FrameParse::{ status: 2u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+            }
+            return FrameParse::{ status: 1u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+        }
+        let line_len = (line_end - pos) + 1u32;
+        header_bytes = header_bytes + line_len;
+        if header_bytes > max_header {
+            return FrameParse::{ status: 2u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+        }
+        if line_len < 2u32 || buf[line_end - 1u32] != 13u8 {
+            return FrameParse::{ status: 3u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+        }
+        if line_len == 2u32 {
+            pos = line_end + 1u32;
+            break;
+        }
+        if field_count >= max_fields {
+            return FrameParse::{ status: 4u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+        }
+        // Validate ASCII and find ':'
+        var colon = line_end - 1u32;
+        var found_colon = false;
+        var p = pos;
+        while p < line_end - 1u32 {
+            let ch = buf[p];
+            if ch >= 128u8 {
+                return FrameParse::{ status: 5u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+            }
+            if !found_colon && ch == 58u8 {
+                colon = p;
+                found_colon = true;
+            }
+            p = p + 1u32;
+        }
+        if !found_colon || colon == pos {
+            return FrameParse::{ status: 5u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+        }
+        // Reject duplicate headers (case-insensitive)
+        var s_idx = 0u32;
+        while s_idx < seen_starts.length {
+            if dap_names_eq_ci(buf, seen_starts[s_idx], seen_ends[s_idx], pos, colon) {
+                return FrameParse::{ status: 6u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+            }
+            s_idx = s_idx + 1u32;
+        }
+        seen_starts.push(pos);
+        seen_ends.push(colon);
+        field_count = field_count + 1u32;
+
+        if dap_name_eq_ci(buf, pos, colon, "content-length") {
+            var vs = colon + 1u32;
+            var ve = line_end - 1u32;
+            while vs < ve && (buf[vs] == 32u8 || buf[vs] == 9u8) { vs = vs + 1u32; }
+            while ve > vs && (buf[ve - 1u32] == 32u8 || buf[ve - 1u32] == 9u8) { ve = ve - 1u32; }
+            let vlen = ve - vs;
+            if vlen == 0u32 || vlen > 7u32 {
+                return FrameParse::{ status: 7u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+            }
+            var acc = 0u32;
+            var vi = vs;
+            while vi < ve {
+                let d = buf[vi];
+                if d < 48u8 || d > 57u8 {
+                    return FrameParse::{ status: 7u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+                }
+                acc = acc * 10u32 + (u32_from_u8(d) - 48u32);
+                vi = vi + 1u32;
+            }
+            if acc == 0u32 || acc > max_packet {
+                return FrameParse::{ status: 8u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: acc };
+            }
+            content_len = acc;
+            has_length = true;
+        }
+        pos = line_end + 1u32;
+    }
+
+    if !has_length {
+        return FrameParse::{ status: 7u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: 0u32 };
+    }
+    if buf.length - pos < content_len {
+        return FrameParse::{ status: 1u32; body_start: 0u32; body_end: 0u32; next_cursor: cursor; content_len: content_len };
+    }
+    FrameParse::{
+        status: 0u32
+        body_start: pos
+        body_end: pos + content_len
+        next_cursor: pos + content_len
+        content_len: content_len
+    }
+}
+
+// Validate a framed DAP request JSON payload using stdlib/json.dew.
+// Returns 0 if valid request envelope (object with type=="request", 0 < seq < 2^31, 0 < len(command) <= 128),
+// non-zero otherwise. Writes command byte range [cmd_start, cmd_end] and seq into `out_meta` (3 U32 words).
+pub fn ll_dap_validate_request(
+    payload: Ref<Array<U8>>,
+    out_meta: Ref<Array<U32>>,
+) -> U32 {
+    if payload.length == 0u32 || payload.length > 1048576u32 { return 1u32; }
+    let tokens: Array<U32> = [];
+    let err = json_parse(payload, &tokens);
+    if err != 0u32 || tokens.length < 6u32 || tokens[0u32] != 1u32 { return 2u32; }
+
+    var has_type = false;
+    var has_seq = false;
+    var has_cmd = false;
+    var seq_val = 0u32;
+    var cmd_start = 0u32;
+    var cmd_end = 0u32;
+
+    var ti = 3u32;
+    var depth = 1u32;
+    while ti < tokens.length && depth > 0u32 {
+        let tk = tokens[ti];
+        let ts = tokens[ti + 1u32];
+        let te = tokens[ti + 2u32];
+        if tk == 1u32 || tk == 3u32 {
+            depth = depth + 1u32;
+        } else if tk == 2u32 || tk == 4u32 {
+            depth = depth - 1u32;
+        } else if depth == 1u32 && tk == 5u32 {
+            if te - ts == 6u32 && ll_bytes_match_magic(payload, ts, "\"type\"") {
+                if ti + 3u32 >= tokens.length || tokens[ti + 3u32] != 5u32 { return 3u32; }
+                let vs = tokens[ti + 4u32];
+                let ve = tokens[ti + 5u32];
+                if ve - vs != 9u32 || !ll_bytes_match_magic(payload, vs, "\"request\"") { return 3u32; }
+                has_type = true;
+                ti = ti + 3u32;
+            } else if te - ts == 5u32 && ll_bytes_match_magic(payload, ts, "\"seq\"") {
+                if ti + 3u32 >= tokens.length || tokens[ti + 3u32] != 6u32 { return 4u32; }
+                let vs = tokens[ti + 4u32];
+                let ve = tokens[ti + 5u32];
+                if ve <= vs || ve - vs > 10u32 { return 4u32; }
+                var acc = 0u64;
+                var vi = vs;
+                while vi < ve {
+                    let b = payload[vi];
+                    if b < 48u8 || b > 57u8 { return 4u32; }
+                    acc = acc * 10u64 + u32_pair(u32_from_u8(b) - 48u32, 0u32);
+                    vi = vi + 1u32;
+                }
+                if acc == 0u64 || acc >= 2147483648u64 { return 4u32; }
+                seq_val = u32_low(acc);
+                has_seq = true;
+                ti = ti + 3u32;
+            } else if te - ts == 9u32 && ll_bytes_match_magic(payload, ts, "\"command\"") {
+                if ti + 3u32 >= tokens.length || tokens[ti + 3u32] != 5u32 { return 5u32; }
+                let vs = tokens[ti + 4u32];
+                let ve = tokens[ti + 5u32];
+                if ve - vs <= 2u32 || ve - vs > 130u32 { return 5u32; }
+                cmd_start = vs + 1u32;
+                cmd_end = ve - 1u32;
+                has_cmd = true;
+                ti = ti + 3u32;
+            } else if te - ts == 11u32 && ll_bytes_match_magic(payload, ts, "\"arguments\"") {
+                if ti + 3u32 >= tokens.length || tokens[ti + 3u32] != 1u32 { return 6u32; }
+            }
+        }
+        ti = ti + 3u32;
+    }
+    if !has_type || !has_seq || !has_cmd { return 7u32; }
+    out_meta.push(seq_val);
+    out_meta.push(cmd_start);
+    out_meta.push(cmd_end);
+    0u32
+}
+
+// Monotonic stop-epoch opaque handle table (cap 8192 live handles per epoch).
+// Table layout:
+//   meta[0] = current_epoch (starts at 1)
+//   meta[1] = next_id (starts at 1, monotonically increasing)
+//   meta[2] = active_count
+//   entries: 4 U32 words per entry: [id, epoch, kind, payload]
+pub fn ll_handles_init(meta: Ref<Array<U32>>) -> U32 {
+    meta.push(1u32);
+    meta.push(1u32);
+    meta.push(0u32);
+    0u32
+}
+
+pub fn ll_handles_invalidate(meta: Ref<Array<U32>>) -> U32 {
+    meta[0u32] = meta[0u32] + 1u32;
+    meta[2u32] = 0u32;
+    meta[0u32]
+}
+
+pub fn ll_handles_put(
+    meta: Ref<Array<U32>>,
+    entries: Ref<Array<U32>>,
+    kind: U32,
+    payload: U32,
+) -> U32 {
+    if meta[2u32] >= 8192u32 || meta[1u32] >= 2147483647u32 { return 0u32; }
+    let id = meta[1u32];
+    meta[1u32] = id + 1u32;
+    let slot = meta[2u32] * 4u32;
+    meta[2u32] = meta[2u32] + 1u32;
+    if slot < entries.length {
+        entries[slot] = id;
+        entries[slot + 1u32] = meta[0u32];
+        entries[slot + 2u32] = kind;
+        entries[slot + 3u32] = payload;
+    } else {
+        entries.push(id);
+        entries.push(meta[0u32]);
+        entries.push(kind);
+        entries.push(payload);
+    }
+    id
+}
+
+// Look up opaque handle. Returns 0 on success (payload written to out_payload[0]), non-zero if stale/invalid/wrong-kind.
+pub fn ll_handles_get(
+    meta: Ref<Array<U32>>,
+    entries: Ref<Array<U32>>,
+    id: U32,
+    want_kind: U32,
+    out_payload: Ref<Array<U32>>,
+) -> U32 {
+    if id == 0u32 { return 1u32; }
+    let active = meta[2u32];
+    let epoch = meta[0u32];
+    var i = 0u32;
+    while i < active {
+        let base = i * 4u32;
+        if entries[base] == id {
+            if entries[base + 1u32] != epoch || entries[base + 2u32] != want_kind {
+                return 2u32;
+            }
+            if out_payload.length > 0u32 { out_payload[0u32] = entries[base + 3u32]; } else { out_payload.push(entries[base + 3u32]); }
+            return 0u32;
+        }
+        i = i + 1u32;
+    }
+    1u32
+}
+
+// Breakpoint hit-condition filter matching debugger/adapter.py::hit_filter:
+// Accepts empty (always true), N, >=N, or %N (1 <= N <= 999999999).
+// Returns: 0 = false, 1 = true, 2 = invalid syntax.
+pub fn ll_hit_filter(rule: Ref<Array<U8>>, hits: U32) -> U32 {
+    var start = 0u32;
+    var end = rule.length;
+    while start < end && (rule[start] == 32u8 || rule[start] == 9u8) { start = start + 1u32; }
+    while end > start && (rule[end - 1u32] == 32u8 || rule[end - 1u32] == 9u8) { end = end - 1u32; }
+    if start == end { return 1u32; }
+    var op = 0u32; // 0 = eq, 1 = ge, 2 = mod
+    if end - start >= 2u32 && rule[start] == 62u8 && rule[start + 1u32] == 61u8 {
+        op = 1u32;
+        start = start + 2u32;
+    } else if rule[start] == 37u8 {
+        op = 2u32;
+        start = start + 1u32;
+    }
+    while start < end && (rule[start] == 32u8 || rule[start] == 9u8) { start = start + 1u32; }
+    let digits = end - start;
+    if digits == 0u32 || digits > 9u32 || rule[start] < 49u8 || rule[start] > 57u8 { return 2u32; }
+    var amount = 0u32;
+    var p = start;
+    while p < end {
+        let ch = rule[p];
+        if ch < 48u8 || ch > 57u8 { return 2u32; }
+        amount = amount * 10u32 + (u32_from_u8(ch) - 48u32);
+        p = p + 1u32;
+    }
+    if op == 1u32 { return if hits >= amount { 1u32 } else { 0u32 }; }
+    if op == 2u32 { return if hits % amount == 0u32 { 1u32 } else { 0u32 }; }
+    if hits == amount { 1u32 } else { 0u32 }
+}
+
+// Coordinate conversion honoring client linesStartAt1 / columnsStartAt1 (DAP-08).
+pub fn ll_out_coord(one_based: U32, client_base: U32) -> U32 {
+    if one_based == 0u32 { return 0u32; }
+    (one_based - 1u32) + client_base
+}
+
+pub fn ll_in_coord(client_coord: U32, client_base: U32) -> U32 {
+    if client_coord < client_base { return 0u32; }
+    (client_coord - client_base) + 1u32
+}
+
+// DAP command whitelist & Section 18.3 non-goal guard (DAP-10).
+// Returns:
+//   0 = unsupported / forbidden (e.g. setVariable, writeMemory, reverseContinue, stepBack, goto, restartFrame, setDataBreakpoints)
+//   1 = initialize
+//   2 = launch / attach
+//   3 = configurationDone / setBreakpoints / setFunctionBreakpoints / setExceptionBreakpoints / breakpointLocations / loadedSources / source / modules / dewdrop/breakpointInstances
+//   4 = continue / next / stepIn / stepOut / pause / stepInTargets / threads / stackTrace / scopes / variables / evaluate / exceptionInfo / dewdrop/tasks / dewdrop/selectTask / dewdrop/wasmMemories / dewdrop/readWasmMemory
+//   5 = disconnect / terminate / restart
+pub fn ll_dap_command_class(payload: Ref<Array<U8>>, start: U32, end: U32) -> U32 {
+    let n = end - start;
+    if n == 10u32 && ll_bytes_match_magic(payload, start, "initialize") { return 1u32; }
+    if (n == 6u32 && ll_bytes_match_magic(payload, start, "launch"))
+        || (n == 6u32 && ll_bytes_match_magic(payload, start, "attach")) { return 2u32; }
+    if (n == 17u32 && ll_bytes_match_magic(payload, start, "configurationDone"))
+        || (n == 14u32 && ll_bytes_match_magic(payload, start, "setBreakpoints"))
+        || (n == 22u32 && ll_bytes_match_magic(payload, start, "setFunctionBreakpoints"))
+        || (n == 23u32 && ll_bytes_match_magic(payload, start, "setExceptionBreakpoints"))
+        || (n == 19u32 && ll_bytes_match_magic(payload, start, "breakpointLocations"))
+        || (n == 13u32 && ll_bytes_match_magic(payload, start, "loadedSources"))
+        || (n == 6u32 && ll_bytes_match_magic(payload, start, "source"))
+        || (n == 7u32 && ll_bytes_match_magic(payload, start, "modules"))
+        || (n == 27u32 && ll_bytes_match_magic(payload, start, "dewdrop/breakpointInstances")) { return 3u32; }
+    if (n == 8u32 && ll_bytes_match_magic(payload, start, "continue"))
+        || (n == 4u32 && ll_bytes_match_magic(payload, start, "next"))
+        || (n == 6u32 && ll_bytes_match_magic(payload, start, "stepIn"))
+        || (n == 7u32 && ll_bytes_match_magic(payload, start, "stepOut"))
+        || (n == 5u32 && ll_bytes_match_magic(payload, start, "pause"))
+        || (n == 13u32 && ll_bytes_match_magic(payload, start, "stepInTargets"))
+        || (n == 7u32 && ll_bytes_match_magic(payload, start, "threads"))
+        || (n == 10u32 && ll_bytes_match_magic(payload, start, "stackTrace"))
+        || (n == 6u32 && ll_bytes_match_magic(payload, start, "scopes"))
+        || (n == 9u32 && ll_bytes_match_magic(payload, start, "variables"))
+        || (n == 8u32 && ll_bytes_match_magic(payload, start, "evaluate"))
+        || (n == 13u32 && ll_bytes_match_magic(payload, start, "exceptionInfo"))
+        || (n == 13u32 && ll_bytes_match_magic(payload, start, "dewdrop/tasks"))
+        || (n == 18u32 && ll_bytes_match_magic(payload, start, "dewdrop/selectTask"))
+        || (n == 20u32 && ll_bytes_match_magic(payload, start, "dewdrop/wasmMemories"))
+        || (n == 22u32 && ll_bytes_match_magic(payload, start, "dewdrop/readWasmMemory")) { return 4u32; }
+    if (n == 10u32 && ll_bytes_match_magic(payload, start, "disconnect"))
+        || (n == 9u32 && ll_bytes_match_magic(payload, start, "terminate"))
+        || (n == 7u32 && ll_bytes_match_magic(payload, start, "restart")) { return 5u32; }
+    0u32
+}
+
+// Session state machine transition check (DAP-02 / DAP-10 / DAP-12):
+// States: 0=new, 1=initialized, 2=configuring, 3=running, 4=stopped, 5=exited, 6=disconnected.
+// Returns 0 if permitted, non-zero error code if rejected.
+pub fn ll_dap_check_state(state: U32, cmd_class: U32) -> U32 {
+    if state == 6u32 { return 100u32; } // session disconnected
+    if cmd_class == 0u32 { return 101u32; } // unsupported request
+    if state == 0u32 {
+        return if cmd_class == 1u32 { 0u32 } else { 102u32 };
+    }
+    if cmd_class == 1u32 { return 103u32; } // duplicate initialize
+    if cmd_class == 2u32 {
+        return if state == 1u32 { 0u32 } else { 104u32 }; // already has target
+    }
+    if cmd_class == 5u32 { return 0u32; }
+    if state < 2u32 || state == 5u32 { return 105u32; } // no active target
+    0u32
+}
