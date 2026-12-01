@@ -459,7 +459,7 @@ def main():
     parser.add_argument("--wine")
     parser.add_argument("--wasi-adapter", type=lambda name: Path(name).resolve(),
                         help="WASI Preview 1 command adapter for the socket component test")
-    for name, default in (("goose", "goose++"), ("clang", "clang"), ("lld", "lld"),
+    for name, default in (("goose", "goose"), ("clang", "clang"), ("lld", "lld"),
                           ("readelf", "readelf"), ("wat2wasm", "wat2wasm"),
                           ("wasm-merge", "wasm-merge"), ("wasmtime", "wasmtime"),
                           ("llvm-dlltool", "llvm-dlltool"), ("llvm-readobj", "llvm-readobj"),

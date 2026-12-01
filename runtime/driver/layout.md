@@ -48,8 +48,9 @@ The first three words hold the result, uncompressed word count, and packed
 byte count. Each seven-word row starts with a width tag. Two bits per field
 select zero or a one-, two-, or four-byte little-endian value. Tag bytes
 zero through three encode metadata opcodes 2, 37, 39, and 45 directly.
-Bytes 4 through 127 encode `(tag ^ 4096) + 4`. Other tags put the low seven bits in the first byte
-with its top bit set and the remaining seven bits in the second byte.
+Bytes 4 through 127 encode `(tag ^ 4096) + 4`. Other tags put the low seven
+bits in the first byte with its top bit set and the remaining seven bits in
+the second byte.
 The body is padded to a word boundary. Parser metadata rows after the
 first row retain the opcode alone because their fields have no readers
 after parsing.
