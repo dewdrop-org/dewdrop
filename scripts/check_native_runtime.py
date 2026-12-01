@@ -20,12 +20,15 @@ def lldb_check(lldb, program, actions, checks, *, status=42, settings=()):
     commands = (*SETTINGS, *settings, f"script {imports}", *actions)
     commands = [f"script check_runtime_lldb.check(lldb.debugger, {item[1:]!r})" if item.startswith("@") else item
                 for item in commands]
-    options = [element for command in commands for element in ("-o", command)]
-    try:
-        output = run(lldb, "--no-lldbinit", "--batch", program, *options,
-                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
-    except subprocess.CalledProcessError as error:
-        raise AssertionError(error.stdout) from error
+    with tempfile.TemporaryDirectory(prefix="dew-lldb-commands-") as directory:
+        # Some LLDB builds finish a sequence of -o commands at the first Python script.
+        source = Path(directory) / "check.lldb"
+        source.write_text("\n".join(commands) + "\n", encoding="utf-8")
+        try:
+            output = run(lldb, "--no-lldbinit", "--batch", program, "--source", source,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        except subprocess.CalledProcessError as error:
+            raise AssertionError(error.stdout) from error
     expected = [f"DEW RUNTIME CHECK PASSED {name}" for name in checks]
     if (any(marker not in output for marker in expected) or "Traceback (most recent call last)" in output or
             f"exited with status = {status}" not in output):
