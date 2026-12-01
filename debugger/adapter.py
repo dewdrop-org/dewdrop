@@ -383,10 +383,8 @@ class Adapter:
         engine = self.lldb
         if self.checked_exceptions:
             self.internal_breakpoint("fault", "dd_debug_checked_fault")
-        if self.owns_process and self.stop_on_entry:
-            entry = self.internal_breakpoint("entry", "dw_run") or self.internal_breakpoint("entry", "dw_main")
-            if entry is None:
-                raise RequestError("the Dew user entry could not be resolved")
+        if self.owns_process and self.stop_on_entry and self.user_entry_breakpoint() is None:
+            raise RequestError("the Dew user entry could not be resolved")
         error = engine.SBError()
         if self.owns_process:
             self.launch_count += 1
@@ -412,6 +410,23 @@ class Adapter:
         self.after.append(("process", {"name": self.program.name, "systemProcessId": self.process.GetProcessID(),
                                        "isLocalProcess": True, "startMethod": "launch" if self.owns_process else "attach"}))
         return {}
+
+    def user_entry_breakpoint(self):
+        if self.inspector.host != "windows":
+            return self.internal_breakpoint("entry", "dw_run") or self.internal_breakpoint("entry", "dw_main")
+        module = self.target.GetModuleAtIndex(0)
+        # NativePDB function lookup uses the source name. The linked symbol keeps the entry prefix.
+        symbol = module.FindSymbol("dw_run")
+        if not symbol.IsValid():
+            symbol = module.FindSymbol("dw_main")
+        address = symbol.GetStartAddress()
+        if not address.GetFunction().IsValid():
+            return None
+        if self.column_module is not None:
+            address = self.first_statement_address(address)
+            if address is None:
+                return None
+        return self.internal_breakpoint("entry", address=address)
 
     def restart(self, request, _):
         self.require_target()
@@ -1166,20 +1181,27 @@ class Adapter:
             self.writer.event("thread", {"reason": "exited", "threadId": changed})
         self.threads_seen = current
 
+    def first_statement_address(self, address):
+        function = address.GetFunction()
+        module = address.GetModule()
+        # CodeView declaration rows can share the body line. The first statement has initialized homes.
+        base = module.GetObjectFileHeaderAddress().GetFileAddress()
+        first = function.GetStartAddress().GetFileAddress() - base
+        end = function.GetEndAddress().GetFileAddress() - base
+        statement = min((rva for rva in self.inspector.columns if first <= rva < end), default=None)
+        if statement is not None:
+            return module.ResolveFileAddress(base + statement)
+        return None
+
     def task_body_breakpoint(self, address):
         function = address.GetFunction()
         if function.IsValid() and self.column_module is not None:
             module = address.GetModule()
             if module.GetUUIDString() == self.column_module.GetUUIDString():
-                # A CodeView function declaration can share the body line.
-                # Only a statement address has initialized parameter homes.
-                base = module.GetObjectFileHeaderAddress().GetFileAddress()
-                first = function.GetStartAddress().GetFileAddress() - base
-                end = function.GetEndAddress().GetFileAddress() - base
-                statement = min((rva for rva in self.inspector.columns if first <= rva < end), default=None)
-                if statement is None:
+                address = self.first_statement_address(address)
+                if address is None:
                     return None
-                return self.internal_breakpoint("task-body", address=module.ResolveFileAddress(base + statement))
+                return self.internal_breakpoint("task-body", address=address)
         name = function.GetName() if function.IsValid() else ""
         if name:
             return self.internal_breakpoint("task-body", name)

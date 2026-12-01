@@ -14,8 +14,9 @@ from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, checked_lldb_commands,
-                                compound_values, failure, generic_breakpoints, hardware_fault, mismatched_attach,
-                                output_bytes, short_task_steps, source_steps, source_values, statement_steps, task_steps)
+                                compound_values, editor_loss, failure, generic_breakpoints, hardware_fault,
+                                mismatched_attach, output_bytes, restart_and_disconnect, run_entry, short_task_steps,
+                                source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from check_native_values import VALUES, cli_values, dap_values
@@ -37,6 +38,7 @@ SOURCE_SETTINGS = (f'settings set target.source-map "{RECORDED_SOURCE}" "{FIXTUR
 def cases(kind):
     fixtures = {
         "debuggee": (MAIN, BUMP),
+        "run-entry": (SOURCES / "entry_run.dew",),
         "source-values": (VALUES,),
         "statement-steps": (SOURCES / "statement_steps.dew",),
         "generic-breakpoints": (SOURCES / "generic_breakpoints.dew",),
@@ -169,6 +171,8 @@ def check(args, work, artifacts, kind, arch, native):
         if f" at {position}" not in lines:
             raise AssertionError(lines)
     configure_source_breakpoints(program, SOURCE_MAP, execute=native)
+    entry = programs["run-entry"]
+    static_stops(args, entry, "breakpoint set -n dw_run", "breakpoint set -f entry_run.dew -l 2")
     reject_unrelated_symbols(program, programs["checked-values"], work / "wrong symbols")
     scalar_program = programs["source-values"]
     stops = static_stops(args, scalar_program, "breakpoint set -f values.dew -l 23")
@@ -204,6 +208,9 @@ def check(args, work, artifacts, kind, arch, native):
         dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS)
         source_values(scalar_program, SOURCE_MAP)
         compound_values(aggregates, SOURCE_MAP)
+        run_entry(entry, SOURCE_MAP)
+        restart_and_disconnect(program, SOURCE_MAP)
+        editor_loss(program, SOURCE_MAP)
         check_arrays(args.lldb, programs["checked-values"], settings=SOURCE_SETTINGS)
         checked_lldb_commands(args.lldb, programs["checked-values"], SOURCE_SETTINGS)
         checked_data(programs["checked-values"], SOURCE_MAP)

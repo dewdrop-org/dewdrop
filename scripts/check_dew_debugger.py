@@ -810,6 +810,30 @@ def check_thread_control(program, source_map=()):
             channel.unlink()
 
 
+@contextmanager
+def watch_exit(pid):
+    if sys.platform == "win32":
+        import _winapi
+
+        process = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+        try:
+            yield lambda: _winapi.WaitForSingleObject(process, TIMEOUT * 1000) == _winapi.WAIT_OBJECT_0
+        finally:
+            _winapi.CloseHandle(process)
+        return
+    if sys.platform == "darwin":
+        with select.kqueue() as queue:
+            event = select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+            queue.control([event], 0)
+            yield lambda: any(ready.fflags & select.KQ_NOTE_EXIT for ready in queue.control(None, 1, TIMEOUT))
+        return
+    descriptor = os.pidfd_open(pid)
+    try:
+        yield lambda: bool(select.select([descriptor], [], [], TIMEOUT)[0])
+    finally:
+        os.close(descriptor)
+
+
 def restart_and_disconnect(program, source_map=()):
     with adapter() as (_, client):
         prepare(client, program, sourceMap=list(source_map))
@@ -821,19 +845,21 @@ def restart_and_disconnect(program, source_map=()):
         original = frame(client, first["threadId"], "caller", 2)
         failure(client, "restart", "invalid environment", arguments={"env": {"": "invalid"}})
         expect(expression(client, "input", original["id"]), "4")
-        client.request("restart")
-        second_pid = client.event("process")["systemProcessId"]
-        if first_pid == second_pid or Path(f"/proc/{first_pid}").exists():
-            raise AssertionError("restart kept the old native process")
+        with watch_exit(first_pid) as exited:
+            client.request("restart")
+            second_pid = client.event("process")["systemProcessId"]
+            if second_pid == first_pid or not exited():
+                raise AssertionError("restart kept the old native process")
         second = stopped(client, "breakpoint")
         expect(second["hitBreakpointIds"], [point["id"]])
         failure(client, "scopes", "stale", frameId=original["id"])
         current = frame(client, second["threadId"], "caller", 2)
         expect(expression(client, "input", current["id"]), "4")
-        client.request("disconnect")
-        client.event("terminated")
-        if Path(f"/proc/{second_pid}").exists():
-            raise AssertionError("disconnect kept the session-owned native process")
+        with watch_exit(second_pid) as exited:
+            client.request("disconnect")
+            client.event("terminated")
+            if not exited():
+                raise AssertionError("disconnect kept the session-owned native process")
 
 
 def wait_untraced(process_id):
@@ -847,19 +873,34 @@ def wait_untraced(process_id):
     raise AssertionError(f"LLDB left test process {process_id} stopped or traced")
 
 
-def controller_loss(program):
+def editor_loss(program, source_map=()):
     with adapter() as (engine, client):
-        prepare(client, program, stopOnEntry=True)
-        client.request("configurationDone")
-        pid = client.event("process")["systemProcessId"]
+        prepare(client, program, stopOnEntry=True, sourceMap=list(source_map))
+        pid = start(client)["systemProcessId"]
         stopped(client, "entry")
-        descriptor = os.pidfd_open(pid)
-        try:
+        with watch_exit(pid) as exited:
             engine.stdin.close()
             expect(engine.wait(timeout=TIMEOUT), 0)
-            expect(select.select([descriptor], [], [], TIMEOUT)[0], [descriptor])
-        finally:
-            os.close(descriptor)
+            if not exited():
+                raise AssertionError("editor loss kept the session-owned native process")
+
+
+def run_entry(program, source_map=()):
+    with adapter() as (_, client):
+        prepare(client, program, stopOnEntry=True, sourceMap=list(source_map))
+        start(client)
+        thread = stopped(client, "entry")["threadId"]
+        current = frame(client, thread, "run", 2)
+        expect(Path(current["source"]["path"]), SOURCES / "entry_run.dew")
+        if sys.platform == "win32":
+            expect(current["column"], 32)
+        expect(expression(client, "mode", current["id"]), "0")
+        client.request("continue", threadId=thread)
+        finish(client, 0)
+
+
+def controller_loss(program):
+    editor_loss(program)
     with adapter(-signal.SIGKILL) as (engine, client):
         prepare(client, program, stopOnEntry=True)
         client.request("configurationDone")

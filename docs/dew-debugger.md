@@ -137,11 +137,14 @@ the adapter discards its pending step before accepting another resume
 request. [LLDB stepping plans](https://lldb.llvm.org/use/tutorial.html#controlling-your-program)
 
 Restart launches a new process with the session's breakpoint definitions
-and fresh hit counts, frames and values. An attach session can detach
-while preserving the target. On Linux x86-64, losing the editor connection
-ends a session-owned target through normal cleanup. A forced termination
-of the adapter itself released the trace and resumed the stopped target
-in the Linux test. [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/specification)
+and fresh hit counts, frames and values. Normal disconnect from an attached
+session is intended to preserve the target. On Linux x86-64 and Windows
+x86-64 under Wine, losing the editor connection ended a session-owned target
+through normal cleanup. Forcibly terminating the adapter released the trace
+and resumed the stopped target in the Linux test. Under Wine, forced
+termination also ended the target, including when it was independently
+launched and attached. Native Windows and macOS crash behavior remains
+undecided. [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/specification)
 
 The adapter uses separate byte streams for the program and DAP. Output
 events carry display text and preserve each raw chunk in `data.bytes` as

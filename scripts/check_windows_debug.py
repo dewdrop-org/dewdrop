@@ -12,8 +12,9 @@ from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, checked_lldb_commands,
-                                compound_values, failed_attach, generic_breakpoints, hardware_fault, mismatched_attach,
-                                output_bytes, short_task_steps, source_steps, source_values, statement_steps, task_steps)
+                                compound_values, editor_loss, failed_attach, generic_breakpoints, hardware_fault,
+                                mismatched_attach, output_bytes, restart_and_disconnect, run_entry, short_task_steps,
+                                source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from check_native_values import VALUES, cli_values, dap_values
@@ -34,6 +35,7 @@ ARCHITECTURES = ("x86_64", "aarch64")
 def cases(kind):
     fixtures = {
         "debuggee": (MAIN, BUMP),
+        "run-entry": (SOURCES / "entry_run.dew",),
         "source-values": (VALUES,),
         "statement-steps": (SOURCES / "statement_steps.dew",),
         "generic-breakpoints": (SOURCES / "generic_breakpoints.dew",),
@@ -124,6 +126,10 @@ def check(args, kind, artifacts, work, target, execute):
     if scopes.count('name = "total"') != 2 or 'name = "input"' not in scopes or "DW_OP_breg" not in scopes:
         raise AssertionError(scopes)
     configure_source_breakpoints(program, SOURCE_MAP, execute=execute)
+    entry = programs["run-entry"]
+    stops = lldb(args, entry, "breakpoint set -f entry_run.dew -l 2", "breakpoint list 1")
+    if "entry_run.dew:2" not in stops or "no locations" in stops:
+        raise AssertionError(stops)
     scalar_program = programs["source-values"]
     records = run(args.pdbutil, "dump", "-types", scalar_program.with_suffix(".pdb"),
                   capture_output=True, text=True).stdout
@@ -147,6 +153,9 @@ def check(args, kind, artifacts, work, target, execute):
         dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS, windows=True)
         source_values(scalar_program, SOURCE_MAP)
         compound_values(aggregates, SOURCE_MAP)
+        run_entry(entry, SOURCE_MAP)
+        restart_and_disconnect(program, SOURCE_MAP)
+        editor_loss(program, SOURCE_MAP)
     values = programs["checked-values"]
     if not debug_image(values.read_bytes())[2]:
         raise AssertionError("the checked type table is absent from the linked PE")
