@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from build_self_host import write_debug_source_package
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKED = ROOT / "runtime" / "checked"
@@ -14,7 +16,7 @@ FOUNDATION = ROOT / "runtime" / "foundation"
 DRIVER = ROOT / "runtime" / "driver"
 SHARED = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes",
           "codecs", "url", "json", "time", "net", "http")
-DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "debug_source", "artifact", "tape")
+DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "debug_source", "debug_native", "artifact", "tape")
 CONTEXT_BYTES = 339456
 COMMAND_STRINGS = (
     "trap", "callback-trap", "--stats", "root live ", " B, committed ",
@@ -65,6 +67,10 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
         options.append(f"-Dos={host}")
     if tasks:
         options.append("-Dtasks_enabled=true")
+    debug_info = getattr(args, "native_debug_info", "none")
+    if debug_info != "none":
+        options.extend(("--opt=debug", f"--debug-info={debug_info}", "--debug-runtime=off"))
+        options.extend(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)
     compiler = runtime_compiler(args)
     source_text = [path.read_bytes() for path in files]
     digest = hashlib.sha256(Path(__file__).read_bytes())
@@ -88,7 +94,12 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
     try:
         if args.runtime_dew is None:
             source = work / "checked.dew"
-            source.write_bytes(b"\n".join(source_text))
+            if debug_info == "none":
+                source.write_bytes(b"\n".join(source_text))
+            else:
+                mapping = work / "checked.sources"
+                write_debug_source_package(files, source, mapping)
+                options.extend(("--debug-source-map", mapping))
             subprocess.run((compiler, *options, source, output), cwd=ROOT, check=True)
         else:
             with output.open("wb") as stream:

@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from checked_runtime import add_runtime_selection, runtime_compiler
+from dwarf_elf import materialize_dwarf
 from link_checked_desktop import add_desktop_options, desktop_objects, link_checked_desktop
 from native_link import CALLBACK_HOST, assemble_linux, linux_objects
 from package_link import package_artifact, package_lock
@@ -52,14 +53,14 @@ def protect_output(output, inputs):
             raise OutputAliasesInput(f"output path aliases input {candidate}")
 
 
-def object_sections(data, machine):
+def object_sections(data, machine, *, kind=1):
     if not data.startswith(b"\x7fELF\x02\x01\x01"):
         raise ValueError("expected a Dew ELF64 little-endian object")
     fields = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
-    kind, actual = fields[:2]
+    actual_kind, actual = fields[:2]
     table = fields[5]
     size, count, string_index = fields[10:]
-    if kind != 1 or actual != machine or size != 64 or count <= string_index:
+    if actual_kind != kind or actual != machine or size != 64 or count <= string_index:
         raise ValueError("ELF object does not match the selected architecture")
     headers = [struct.unpack_from("<IIQQQQIIQQ", data, table + size * index) for index in range(count)]
     strings = headers[string_index]
@@ -234,7 +235,8 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
     if args.fixture_host:
         objects.extend(assemble_linux(args.clang, arch, work, CALLBACK_HOST))
     verify_providers(providers, (*objects, artifact, *foreign_objects), args)
-    subprocess.run((args.lld, "-flavor", "gnu", "-static", "--build-id=none", *objects,
+    build_id = "sha1" if getattr(args, "native_debug_info", "none") != "none" else "none"
+    subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *objects,
                     artifact, *providers, *foreign_objects, "-o", args.output.resolve()), cwd=ROOT, check=True)
 
 
@@ -254,6 +256,16 @@ def native_link(args, work):
         raise ValueError("the compiler driver does not support this platform")
     foreign_objects = [path for path in foreign_objects if path not in providers]
     protect_output(output, (artifact, args.lockfile, runtime_compiler(args), *args.link_object, *providers))
+    args.native_debug_info = "none"
+    if ".dew.debug" in parts:
+        if args.platform != "linux-x86_64":
+            raise ValueError("native debug objects require the Linux x86-64 link path")
+        # Runtime frames need source lines and unwind rules in the first
+        # profile. Full value locations are for the application.
+        args.native_debug_info = "line"
+        enriched = work / "application-debug.o"
+        enriched.write_bytes(materialize_dwarf(artifact.read_bytes()))
+        artifact = enriched
     if args.emit_macos_objects:
         if host != "macos" or providers or foreign_objects:
             raise ValueError("macOS object bundles require a macOS input without separate foreign objects")
@@ -282,6 +294,8 @@ def main():
     parser.add_argument("--nm", default="llvm-nm", help="inspect native package provider symbols")
     add_runtime_selection(parser)
     parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"), help="assemble Dew runtime adapters")
+    parser.add_argument("--debug-prefix-map", action="append", default=[], metavar="OLD=NEW",
+                        help="remap source paths recorded in the native debug runtime")
     parser.add_argument("--lld", default=os.environ.get("LLD", "lld"), help="link the freestanding Dew runtime")
     add_desktop_options(parser)
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")

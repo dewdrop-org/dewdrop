@@ -84,7 +84,6 @@ fn command_line() {
     }
     let emitting = !checking;
     if positionals != (if emitting { 2 } else { 1 }) { usage(); }
-    if emitting { require_debug_output_available(); }
     let node, slot = find_feature("target");
     let target = if node >= 0 { feature_value(feature_nodes[node].keys[slot]) } else { default_compile_target() };
     if node < 0 && target.len == 0 {
@@ -108,6 +107,7 @@ fn command_line() {
         exit(2);
     }
     configure_output_os(target, wasi);
+    if emitting { require_debug_output_available(); }
     if !open_source(input) {
         print("cannot read ", input);
         exit(2);
@@ -122,6 +122,7 @@ fn command_line() {
     start_lexer(0, input_size);
     install_runtime();
     declarations();
+    if emitting && native_debug_enabled() { native_debug_header(); }
     if emitting {
         bodies(AnalyzeBodies);
         verify_recursion();

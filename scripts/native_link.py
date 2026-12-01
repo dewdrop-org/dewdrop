@@ -5,6 +5,7 @@ import re
 import subprocess
 
 from checked_runtime import ROOT, compile_checked, native_storage
+from dwarf_elf import materialize_dwarf
 
 
 C_FLAGS = ("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-stack-protector")
@@ -27,6 +28,10 @@ def assemble_linux(clang, target, work, sources):
 
 def linux_objects(args, work, target, *, tasks=False):
     runtime = compile_checked(args, work, target, "linux", tasks=tasks)
+    if getattr(args, "native_debug_info", "none") != "none":
+        output = work / "runtime-debug.o"
+        output.write_bytes(materialize_dwarf(runtime.read_bytes()))
+        runtime = output
     sources = [f"runtime/linux/{target}.S", "runtime/linux/entries.S", "runtime/bridge.S",
                "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
                "runtime/checked/stdlib_io_linux.S", "runtime/checked/net_linux.S",

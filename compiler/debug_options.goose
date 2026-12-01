@@ -89,7 +89,11 @@ fn set_debug_option(option: i64, value: const u8[:]) {
 }
 
 fn require_debug_output_available() {
-    if (debug_profile & (3 | DebugRuntimeInspect)) != 0 {
+    let node, slot = find_feature("os");
+    let os_name = if node >= 0 { feature_value(feature_nodes[node].keys[slot]) } else { default_output_os };
+    let native_linux_x64 = native_target && native_arch == NativeX64 && !native_fp16 && os_name == "linux";
+    if (debug_profile & DebugRuntimeInspect) != 0 ||
+       ((debug_profile & 3) != 0 && (!debug_optimization() || !native_linux_x64)) {
         debug_option_error("requested debug profile is unavailable", "");
     }
 }

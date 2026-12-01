@@ -35,6 +35,7 @@ import argument_flow;
 import module_reachability;
 import bytes;
 import native;
+import native_debug;
 import native_simd;
 import risc_machine;
 import risc_registers;

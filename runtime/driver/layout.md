@@ -25,6 +25,9 @@ and mutation of this record belong to the compiler host.
 | 336, 344 | U64 debug line-start index address and extent |
 | 352, 360 | U64 debug UTF-16 adjustments address and extent |
 | 368, 372 | U32 debug line and adjustment counts |
+| 376 | U32 number of native debug bytes used |
+| 384, 392 | U64 native debug buffer address and extent |
+| 400, 404 | U32 current machine function start and end-address patch position |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16 and U32 path size at 24. On a
@@ -60,6 +63,11 @@ FNV-1a 64-bit content fingerprint, the selected prefix map index plus one,
 and a generated-source flag. Line starts are U32 positions in the compiler's
 virtual source space. UTF-16 adjustments store the end of a UTF-8 scalar
 and its cumulative byte excess within the file.
+
+The native debug buffer holds the compiler's private `.dew.debug` section.
+Every machine function patches its end address after emission. The driver
+releases the buffer with the source package. Release profiles do not allocate
+the buffer.
 
 ## Retained compiler tapes
 

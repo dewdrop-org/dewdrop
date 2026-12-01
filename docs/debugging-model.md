@@ -1,12 +1,12 @@
 # Compiler source model (P1)
 
-The [debugging plan](../dewdrop-debugging-plan.pdf) separates compiler source metadata from instruction locations and debugger behavior. P1 prepares the source and retained metadata and checks it before emission. P2 supplies the production Linux x86-64 source and scalar debug output. The earlier [P0 compatibility probe](debugging-p0.md) uses fixture-specific metadata to test stock LLDB and lldb-dap.
+The [debugging plan](../dewdrop-debugging-plan.pdf) separates compiler source metadata from instruction locations and debugger behavior. P1 prepares the source and retained metadata and checks it before emission. [P2](debugging.md) connects the model to Linux x86-64 source and scalar debug output. The earlier [P0 compatibility probe](debugging-p0.md) uses fixture-specific metadata to test stock LLDB and lldb-dap.
 
 ## Build controls
 
 Both drivers recognize `--debug-info=none|line|full`, `-g`, `--opt=release|debug`, `--debug-runtime=off|inspect`, and repeated `--debug-prefix-map OLD=NEW`. Value options accept both separate arguments and equals forms. The default profile remains `--opt=release --debug-info=none --debug-runtime=off`. Debug optimization keeps source calls and parameters in the compiler model and skips transformations such as loop versioning, alias-driven folding, and cross-block threading where they would move or erase source locations. Operand normalization and control-flow validation still run.
 
-This checkpoint qualifies `--opt=debug` application execution on Linux x86-64. Both drivers still issue a capability diagnostic for requests to emit static debug sections. The Dew driver checks the source model through retained-tape reload first. The bootstrap can check it directly with `--check -g`. Runtime inspection remains unavailable until the runtime and debugger service packages.
+P1 qualified `--opt=debug` application execution on Linux x86-64 before the DWARF writer was added. The Dew driver checks the source model through retained-tape reload. The bootstrap can check it directly with `--check -g`. Runtime inspection remains unavailable until the runtime and debugger service packages.
 
 ## Source identity
 
@@ -36,10 +36,33 @@ The Dew compiler represents source-model records with optional opcode 16. The no
 | 11 | Spawn | Callee routine ID | — |
 | 12 | Join | Task binding link | Task value link |
 
-A record's code anchor is its position in that routine's tape. During compaction, the field mask pins and relocates tape links. It leaves source positions, routine IDs, and type IDs intact. The packed tape preserves the metadata fields and reloads them before verification. Parser binding links identify a declaration within its routine. The type and declaration span are copied to debug records because the ordinary packed binding row can discard its fields. Producer locations, machine PCs, and final symbol encodings are P2 work.
+A record's code anchor is its position in that routine's tape. During compaction, the field mask pins and relocates tape links. It leaves source positions, routine IDs, and type IDs intact. The packed tape preserves the metadata fields and reloads them before verification. Parser binding links identify a declaration within its routine. The type and declaration span are copied to debug records because the ordinary packed binding row can discard its fields.
 
 ## Validation
 
 `python3 scripts/check_debug_model.py --baseline-build build/debug-p0/release-baseline/build` qualifies both drivers using the plan's pinned revision built in that directory. It exercises 24 fixture and target combinations for byte identity under default and explicit release settings, six debug-optimization executions through the real Linux linker, multi-file and CRLF source preparation, shadowing, a generic instance, retained-tape verification over the compiler's own sources, malformed map handling, and option diagnostics. The base compiler checks and the P0 probe remain independent tests.
 
 Work-in-progress failures were attributed to the compiler or test harness. Compiler fixes covered lost metadata during tape canonicalization, non-binding analysis rows in mutable scopes, debug optimization omitting essential alias normalization, and decoded-body scratch allocations accumulating across routines. The initial package test used the wrong explicit generic call spelling. The test now uses `ident::<U32>(x)`.
+
+## Native debug object records
+
+For Linux x86-64, the debug object contains a `.dew.debug` section headed by
+`DEWDBG01` and a one-byte debug level (`1` for line, `2` for full). All words
+in the following records are little-endian U32s. A string is a word byte
+count followed by its UTF-8 bytes. File numbers start at zero, source lines
+and columns start at one, and code addresses are `.text` offsets. An end
+address is exclusive.
+
+| Tag byte | Following fields |
+| --- | --- |
+| 1 | Source path string and a U64 content fingerprint |
+| 2 | Function start and end, source file and line, and function name string |
+| 3 | Code address, source file, line, column, and line flags |
+| 4 | Binding name and type strings, byte width, DWARF encoding, source file and line, live start and end, signed CFA-relative displacement, and parameter flag |
+| 5 | Code address, DWARF CFA operation, register, and operand |
+
+All source records precede the functions. Each function owns the subsequent
+line, binding, and frame records up to the next function or section end. Line
+flags set bits zero, one, and two for statement, prologue end, and epilogue
+begin. The linker converts the records to DWARF and excludes the private
+section from the executable.

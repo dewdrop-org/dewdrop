@@ -99,7 +99,7 @@ def check_self_sources(bootstrap, dew, work):
     write_debug_source_package(sources, combined, mapping)
     success(invoke(bootstrap, "--check", "-g", "--opt=debug", "--debug-source-map", mapping, combined))
     for optimization in ("release", "debug"):
-        result = invoke(dew, "-g", f"--opt={optimization}", *sources)
+        result = invoke(dew, "-Dtarget=wasm32-wasi", "-g", f"--opt={optimization}", *sources)
         if (result.returncode, result.stdout, result.stderr) != (2, b"", UNAVAILABLE):
             raise AssertionError(f"self-hosted compiler source model under {optimization}: {result}")
 
