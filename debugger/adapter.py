@@ -187,7 +187,7 @@ class Adapter:
         self.pause_pending = None
         self.plan = None
         self.last_stop = -1
-        self.threads_seen = set()
+        self.native_threads = {}
         self.after = []
         self.stop_epoch = 0
         self.all_threads_stopped = False
@@ -454,7 +454,7 @@ class Adapter:
         self.cancel_plan()
         self.remove_internal("entry")
         self.handles.clear()
-        self.threads_seen.clear()
+        self.native_threads.clear()
         self.inspector.runtime = None
         self.runtime_ready = False
         self.all_threads_stopped = False
@@ -744,10 +744,9 @@ class Adapter:
         return thread
 
     def threads(self, _, __):
-        self.require_stopped()
-        return {"threads": [{"id": thread.GetThreadID(),
-                             "name": thread.GetName() or f"Thread {thread.GetThreadID()}"}
-                            for thread in self.process]}
+        # LLDB's thread iterator requires the stop lock. The editor can ask for
+        # thread identities while running, including to pick a pause target.
+        return {"threads": [{"id": thread_id, "name": name} for thread_id, name in self.native_threads.items()]}
 
     def stack(self, arguments, _):
         self.require_stopped()
@@ -1106,7 +1105,7 @@ class Adapter:
         if self.state != "running":
             raise RequestError("no running Dew debuggee")
         thread_id = integer(arguments, "threadId", low=1, high=1 << 53)
-        if thread_id not in self.threads_seen and thread_id != self.process.GetProcessID():
+        if thread_id not in self.native_threads and thread_id != self.process.GetProcessID():
             raise RequestError("unknown native thread")
         if self.pause_pending is None:
             self.pause_pending = thread_id
@@ -1143,6 +1142,7 @@ class Adapter:
             self.after.append(("terminated", {}))
         self.state = "disconnected"
         self.handles.clear()
+        self.native_threads.clear()
         return {}
 
     def terminate(self, _, __):
@@ -1180,12 +1180,16 @@ class Adapter:
                 self.send_output(category, b"", decoder, final=True)
 
     def report_thread_changes(self, threads):
-        current = {thread.GetThreadID() for thread in threads}
-        for changed in sorted(current - self.threads_seen):
+        previous = self.native_threads
+        current = {}
+        for thread in threads:
+            thread_id = thread.GetThreadID()
+            current[thread_id] = thread.GetName() or f"Thread {thread_id}"
+        self.native_threads = current
+        for changed in sorted(current.keys() - previous.keys()):
             self.writer.event("thread", {"reason": "started", "threadId": changed})
-        for changed in sorted(self.threads_seen - current):
+        for changed in sorted(previous.keys() - current.keys()):
             self.writer.event("thread", {"reason": "exited", "threadId": changed})
-        self.threads_seen = current
 
     def first_statement_address(self, address):
         function = address.GetFunction()
@@ -1475,6 +1479,7 @@ class Adapter:
                 self.output(final=True)
                 self.state = "exited"
                 self.handles.clear()
+                self.native_threads.clear()
                 self.writer.event("exited", {"exitCode": self.process.GetExitStatus()})
                 self.writer.event("terminated", {})
                 break

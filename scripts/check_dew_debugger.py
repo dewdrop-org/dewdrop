@@ -841,9 +841,12 @@ def check_thread_control(program, source_map=()):
                 request_and_stop(client, "stepOut", "step", threadId=owner)
                 joined = frame(client, owner, "main", 24)
                 expect(expression(client, "published", joined["id"]), "42")
+            stopped_threads = client.request("threads")["threads"]
             client.request("continue", threadId=owner)
             marker = client.event("output")
             expect((marker["category"], base64.b64decode(marker["data"]["bytes"])), ("stdout", b"W"))
+            expect(client.request("threads")["threads"], stopped_threads)
+            failure(client, "stackTrace", "requires a stopped process", threadId=owner)
             request_and_stop(client, "pause", "pause", threadId=owner)
             check_native_thread_stop(client, process_id, threads)
             frames = client.request("stackTrace", threadId=owner)["stackFrames"]
