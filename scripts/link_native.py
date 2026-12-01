@@ -12,7 +12,7 @@ import tempfile
 
 from checked_runtime import add_runtime_selection, runtime_compiler
 from link_checked_desktop import add_desktop_options, desktop_objects, link_checked_desktop
-from native_link import CALLBACK_HOST, assemble_linux, linux_objects
+from native_link import CALLBACK_HOST, COMPILER_HOT_PATHS, assemble_linux, compiler_hot_paths, linux_objects
 from package_link import package_artifact, package_lock
 
 
@@ -250,7 +250,8 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
         objects.extend(assemble_linux(args.clang, arch, work, CALLBACK_HOST))
     verify_providers(providers, (*objects, artifact, *foreign_objects), args)
     entry = (f"--defsym=dw_main={args.test_entry}",) if args.test_entry else ()
-    subprocess.run((args.lld, "-flavor", "gnu", "-static", "--build-id=none", *entry, *objects,
+    wraps = tuple(f"--wrap={name}" for name in COMPILER_HOT_PATHS) if compiler_hot_paths(args, arch, tasks) else ()
+    subprocess.run((args.lld, "-flavor", "gnu", "-static", "--build-id=none", *entry, *wraps, *objects,
                     artifact, *providers, *foreign_objects, "-o", args.output.resolve()), cwd=ROOT, check=True)
 
 
