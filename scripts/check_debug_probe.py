@@ -1,12 +1,15 @@
 """Qualify stock LLDB and lldb-dap on the P0 Dew x86-64 DWARF fixture."""
 
 import argparse
+from contextlib import ExitStack
+import io
 import json
 from pathlib import Path
 from queue import Empty, Queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -18,7 +21,35 @@ TIMEOUT = 15
 
 
 def run(*command, **kwargs):
-    return subprocess.run(command, check=True, cwd=ROOT, timeout=TIMEOUT, **kwargs)
+    if sys.platform != "win32":
+        return subprocess.run(command, check=True, cwd=ROOT, timeout=TIMEOUT, **kwargs)
+    if kwargs.pop("capture_output", False):
+        if kwargs.get("stdout") is not None or kwargs.get("stderr") is not None:
+            raise ValueError("capture_output cannot be combined with stdout or stderr")
+        kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with ExitStack() as resources:
+        captures = {}
+        # A server that keeps an inherited pipe open can prevent Windows
+        # subprocess.run from returning after it kills the timed-out client.
+        for name in ("stdout", "stderr"):
+            if kwargs.get(name) == subprocess.PIPE:
+                captures[name] = kwargs[name] = resources.enter_context(tempfile.TemporaryFile())
+        try:
+            result = subprocess.run(command, cwd=ROOT, timeout=TIMEOUT, **kwargs)
+        except subprocess.TimeoutExpired as error:
+            for name, capture in captures.items():
+                capture.seek(0)
+                setattr(error, name, capture.read())
+            raise
+        text = any(kwargs.get(key) for key in ("text", "universal_newlines", "encoding", "errors"))
+        for name, capture in captures.items():
+            capture.seek(0)
+            if text:
+                capture = resources.enter_context(io.TextIOWrapper(
+                    capture, encoding=kwargs.get("encoding"), errors=kwargs.get("errors")))
+            setattr(result, name, capture.read())
+        result.check_returncode()
+        return result
 
 
 def cli_check(lldb, program):
