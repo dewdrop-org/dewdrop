@@ -4,6 +4,7 @@ import argparse
 from contextlib import suppress
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import signal
 import subprocess
@@ -26,10 +27,19 @@ PASSED = "DEW VSCODE SMOKE PASSED\n"
 def macos_editor_binary(command):
     path = Path(shutil.which(command) or command).resolve()
     if path.parts[-5:] == ("Contents", "Resources", "app", "bin", "code"):
-        path = path.parents[3] / "MacOS" / "Electron"
-    if path.parent.name == "MacOS" and path.name == "Electron" and path.is_file():
-        return path
-    return None
+        contents = path.parents[3]
+    elif path.parent.name == "MacOS" and path.parents[1].name == "Contents":
+        contents = path.parents[1]
+    else:
+        return None
+    with (contents / "Info.plist").open("rb") as manifest:
+        name = plistlib.load(manifest)["CFBundleExecutable"]
+    if not name or Path(name).name != name:
+        raise ValueError("invalid macOS editor executable name")
+    executable = contents / "MacOS" / name
+    if not executable.is_file():
+        raise FileNotFoundError(f"macOS editor executable is missing: {executable}")
+    return executable
 
 
 def wait_macos_editor(command, env, output, report, timeout):
