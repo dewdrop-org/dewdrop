@@ -3,6 +3,8 @@
 var freestanding = false;
 let RawCallU32 = 273;
 let RawSymbolAddress = 283;
+let RawUnsignedDivide = 284;
+let RawUnsignedRemainder = 285;
 
 fn raw_address_type() -> i64 { return if native_target { UInt64 } else { Int }; }
 
@@ -44,6 +46,8 @@ fn raw_opcode(name: const u8[:]) -> i64 {
     if name == "f64_bits" { return 280; }
     if name == "f32_from_bits" { return 281; }
     if name == "f64_from_bits" { return 282; }
+    if name == "u32_div_nonzero" { return RawUnsignedDivide; }
+    if name == "u32_rem_nonzero" { return RawUnsignedRemainder; }
     return 0;
 }
 
@@ -98,6 +102,14 @@ fn check_raw_signature(id: i64) {
         return;
     }
     let op = raw_opcode(signature.import_field);
+    if op == RawUnsignedDivide || op == RawUnsignedRemainder {
+        if signature.result != Int || signature.parameter_count != 2 ||
+            signature.parameter_types[0] != Int || signature.parameter_types[1] != Int {
+            fail(token, "invalid raw operation signature", signature.import_field);
+        }
+        functions[id].raw_op = op;
+        return;
+    }
     if op >= 274 {
         let required = match op {
             274 => Unit,
@@ -169,7 +181,9 @@ fn verify_freestanding() {
 }
 
 fn emit_wasm_raw(op: i64) {
-    if op >= 274 {
+    if op == RawUnsignedDivide || op == RawUnsignedRemainder {
+        w(if op == RawUnsignedDivide { 0x6e } else { 0x70 });
+    } else if op >= 274 {
         if op == 274 { w(0); }
         else if op >= 279 { w(0xbc + op - 279); }
     } else if op >= 0x100 && op <= 0x103 {
@@ -216,6 +230,10 @@ fn emit_x64_raw(op: i64) {
     else if op == 280 { native_text.append([0x66, 0x48, 0x0f, 0x7e, 0xc0]); } // f64_bits
     else if op == 281 { native_text.append([0x66, 0x0f, 0x6e, 0xc7]); } // f32_from_bits
     else if op == 282 { native_text.append([0x66, 0x48, 0x0f, 0x6e, 0xc7]); } // f64_from_bits
+    else if op == RawUnsignedDivide || op == RawUnsignedRemainder {
+        native_text.append([0x89, 0xf8, 0x31, 0xd2, 0xf7, 0xf6]); // mov eax,edi; xor edx,edx; div esi
+        if op == RawUnsignedRemainder { native_text.append([0x89, 0xd0]); }
+    }
     else { invariant(false); }
 }
 
@@ -270,6 +288,11 @@ fn emit_risc_raw(op: i64) {
         else if op == 280 { risc_word(0x9e660000); } // f64_bits
         else if op == 281 { risc_word(0x1e270000); } // f32_from_bits
         else if op == 282 { risc_word(0x9e670000); } // f64_from_bits
+        else if op == RawUnsignedDivide { risc_word(0x1ac10800); } // udiv w0,w0,w1
+        else if op == RawUnsignedRemainder {
+            risc_word(0x1ac10809); // udiv w9,w0,w1
+            risc_word(0x1b018120); // msub w0,w9,w1,w0
+        }
         else if op >= 275 && op <= 278 { return; } // Integer reinterpretation keeps x0/a0.
         else { invariant(false); }
     } else {
@@ -299,6 +322,8 @@ fn emit_risc_raw(op: i64) {
         else if op == 280 { risc_word(0xe2050553); } // f64_bits
         else if op == 281 { risc_word(0xf0050553); } // f32_from_bits
         else if op == 282 { risc_word(0xf2050553); } // f64_from_bits
+        else if op == RawUnsignedDivide { risc_word(0x02b5553b); } // divuw a0,a0,a1
+        else if op == RawUnsignedRemainder { risc_word(0x02b5753b); } // remuw a0,a0,a1
         else if op >= 275 && op <= 278 { return; } // Integer reinterpretation keeps x0/a0.
         else { invariant(false); }
     }

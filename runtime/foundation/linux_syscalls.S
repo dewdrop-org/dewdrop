@@ -31,4 +31,6 @@ linux_call ddf_sendto, 44, 206
 linux_call ddf_recvfrom, 45, 207
 linux_call ddf_close, 3, 57
 linux_call ddf_madvise, 28, 233
+linux_call ddf_mmap, 9, 222
+linux_call ddf_mremap, 25, 216
 .section .note.GNU-stack,"",%progbits

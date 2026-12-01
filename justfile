@@ -61,6 +61,10 @@ alias all := build
 check-foundation *args:
     {{ quote(PYTHON) }} scripts/check_foundation.py --goose {{ quote(GOOSE) }} {{ args }}
 
+# Run ordinary checked fixtures against the Dew serial runtime in development.
+check-checked-runtime *args: build
+    {{ quote(PYTHON) }} scripts/check_checked_runtime.py --bootstrap build/dewdrop {{ args }}
+
 check:
     {{ quote(PYTHON) }} scripts/check.py --goose {{ quote(GOOSE) }} --cc {{ quote(CC) }} --zig {{ quote(ZIG) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }} --wasm2wat {{ quote(WASM2WAT) }} \

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
+from checked_runtime import add_runtime_selection, compile_checked, uses_dew_runtime, wasm_storage
 from package_link import package_artifact, package_lock
 
 
@@ -206,7 +207,7 @@ def function_signatures(data):
     return result
 
 
-LINKER_NAMESPACES = {"rt", "app", "host", "os", "command"}
+LINKER_NAMESPACES = {"rt", "app", "host", "os", "command", "checked.host"}
 
 
 def resolve_providers(app, args):
@@ -408,6 +409,7 @@ def link(args):
     app = args.module.read_bytes()
     providers, namespaces = resolve_providers(app, args)
     protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter,
+                                 args.runtime_bootstrap, args.runtime_dew,
                                  *(module for _, module in args.link_module), *providers.values()))
     args.output.unlink(missing_ok=True)
     wasi_command = args.compiler_host or args.wasi_sockets_adapter
@@ -415,11 +417,20 @@ def link(args):
     binding = "facet" if args.facet or (facet_imports and not wasi_command) else "wasi"
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-") as temporary:
         work = Path(temporary)
-        source = "compiler_wasi.zig" if args.compiler_host else "checked.zig"
-        raw_runtime = cached_runtime(args, source)
+        dew_runtime = uses_dew_runtime(args)
+        if dew_runtime:
+            if args.compiler_host or args.wasi_sockets_adapter:
+                raise ValueError("the Dew serial runtime does not yet include the compiler host or sockets")
+            raw_runtime = compile_checked(args, work, "wasm32-wasi", "wasm")
+            raw_runtime.write_bytes(replace_exports(raw_runtime.read_bytes(), runtime_names))
+        else:
+            source = "compiler_wasi.zig" if args.compiler_host else "checked.zig"
+            raw_runtime = cached_runtime(args, source)
         host = work / "host.wat"
         host.write_text("\n".join(host_module(app, args.fixture_host, args.compiler_host)))
         sources = ((host, "host"), (BINDINGS / f"{binding}.wat", "os"), (BINDINGS / "command.wat", "command"))
+        if dew_runtime:
+            sources += ((wasm_storage(work), "checked.host"),)
         command = [args.wasm_merge, raw_runtime, "rt", args.module, "app"]
         for source, label in sources:
             binary = work / f"{label}.wasm"
@@ -459,6 +470,7 @@ def main():
     parser.add_argument("--compiler-host", action="store_true", help="link seekable WASI source input and artifact output")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--zig", default="zig")
+    add_runtime_selection(parser)
     parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
                         help="satisfy imports from a core Wasm library module")
     parser.add_argument("--lockfile", type=Path, help="resolve named externs from this dew.lock")

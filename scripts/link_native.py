@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 
+from checked_runtime import add_runtime_selection, compile_checked, linux_storage, uses_dew_runtime
 from native_link import CALLBACK_HOST, C_FLAGS, LINK_FLAGS, runtime_commands
 from package_link import package_artifact, package_lock
 
@@ -225,6 +226,25 @@ def verify_providers(providers, others, args):
             raise ValueError(f"{path} also defines locked package symbols: {', '.join(sorted(ambiguous))}")
 
 
+def link_dew_serial(args, work, arch, artifact, providers, foreign_objects):
+    compiler = (args.clang, f"--target={arch}-linux-gnu")
+    if arch == "riscv64":
+        compiler += ("-march=rv64imafd", "-mabi=lp64d")
+    objects = [compile_checked(args, work, arch, "linux")]
+    sources = [f"runtime/linux/{arch}.S", "runtime/linux/entries.S", "runtime/bridge.S",
+               "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
+               linux_storage(work)]
+    if args.fixture_host:
+        sources.extend(CALLBACK_HOST)
+    for source in sources:
+        obj = work / f"{Path(source).stem}.o"
+        subprocess.run((*compiler, *C_FLAGS, "-c", source, "-o", obj), cwd=ROOT, check=True)
+        objects.append(obj)
+    verify_providers(providers, (*objects, artifact, *foreign_objects), args)
+    subprocess.run((args.lld, "-flavor", "gnu", "-static", "--build-id=none", *objects,
+                    artifact, *providers, *foreign_objects, "-o", args.output.resolve()), cwd=ROOT, check=True)
+
+
 def native_link(args, work):
     def run(*command):
         subprocess.run(command, cwd=ROOT, check=True)
@@ -249,8 +269,14 @@ def native_link(args, work):
     # has no spawn/join relocations.
     uses_tasks = bool(required_tasks) or host != "linux"
     foreign_objects = [path for path in foreign_objects if path not in providers]
-    protect_output(output, (artifact, args.lockfile, *args.link_object, *providers))
+    protect_output(output, (artifact, args.lockfile, args.runtime_bootstrap, args.runtime_dew,
+                            *args.link_object, *providers))
     args.output.unlink(missing_ok=True)
+    if uses_dew_runtime(args):
+        if host != "linux" or required_tasks or args.compiler_host:
+            raise ValueError("the Dew serial runtime currently requires a task-free Linux application")
+        link_dew_serial(args, work, arch, artifact, providers, foreign_objects)
+        return
     compiler_objects = []
     omit_frame_pointer = args.compiler_host and args.platform == "linux-x86_64"
     section_gc = args.compiler_host and host == "linux"
@@ -307,6 +333,9 @@ def main():
     parser.add_argument("--lockfile", type=Path, help="resolve named externs from this dew.lock")
     parser.add_argument("--nm", default="llvm-nm", help="inspect native package provider symbols")
     parser.add_argument("--zig", default="zig")
+    add_runtime_selection(parser)
+    parser.add_argument("--clang", default="clang", help="assemble Dew runtime adapters")
+    parser.add_argument("--lld", default="lld", help="link the freestanding Dew runtime")
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
