@@ -128,6 +128,11 @@ def check(debugger, mode):
         expect(runtime.context(thread_id, item.GetCFA()), task.context)
     elif mode == "task-updating":
         inspection_error(runtime.tasks, "Dew task publication in progress")
+    elif mode == "worker-create":
+        expect(thread_id, process.GetProcessID())
+        expect([thread.GetFrameAtIndex(index).GetFunctionName() for index in range(2)],
+               ["ddf_clone", "task_worker_start"])
+        expect(thread.GetFrameAtIndex(thread.GetNumFrames() - 1).GetFunctionName(), "_start")
     elif mode == "worker-frame":
         if thread_id == process.GetProcessID():
             raise AssertionError("the task rendezvous stopped in the command owner")
@@ -136,6 +141,10 @@ def check(debugger, mode):
         active, _, _ = runtime.tasks()
         current, = (record for record in active if record.thread == thread_id and record.status == 3)
         expect((current.input, current.parent, current.enclosing, current.context), (1, 0, 0, context(item)))
+        if host == "linux":
+            expect(thread.GetFrameAtIndex(thread.GetNumFrames() - 1).GetFunctionName(), "ddf_clone")
+        elif host == "macos":
+            frame("ddc_task_start")
     elif mode == "checked-failure":
         fault = thread.GetFrameAtIndex(0)
         expect(fault.GetPC(), runtime.fault)

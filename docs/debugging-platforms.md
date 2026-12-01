@@ -13,6 +13,8 @@ Linux x86-64 remains the qualified first usable slice. Other platform rows recor
 
 The Linux tests used LLVM and LLDB 23.1.3 and QEMU 11.1.2. They use a private Unix socket for each guest and assert the caller frame at callee entry, after the first prologue instruction and at return. The Bootstrap compiler's owner-callback fixture also stops at those points in the native indirect-call bridge and inside the callback. LLDB reads the original Dew caller's local through the bridge on Linux x86-64 and on AArch64 and RV64 under QEMU. The bridge's Mach-O CFI and Windows unwind records passed object and link checks. Native desktop callback execution remains undecided.
 
+The Linux worker probe checks the parent at clone entry and the child inside its rendezvous. The parent stack reaches `_start`. The worker stack ends at `ddf_clone`, where the debug unwind record marks the return address undefined. This passed on Linux x86-64 and under AArch64 QEMU. The macOS worker and probe callback records passed assembly and cross-link checks.
+
 ```sh
 python3 scripts/check_risc_debug.py
 python3 scripts/check_macho_debug.py
@@ -61,6 +63,7 @@ The Windows harness rejects an unrelated PDB and compares two bundles built unde
 | --- | --- | --- |
 | Compiler | Bootstrap emitted duplicate line rows for a frameless function. ARM64 PE frames placed some saved registers beyond the Windows unwind encoding. The initial Dew epilogue change also exceeded Dew's six-parameter ABI limit. | Corrected and retested with the RISC, Mach-O, Windows and release suites. |
 | Runtime | The indirect-call bridge lacked unwind records and reuses the frame register. Mach-O requires private branch labels to keep CFI location deltas inside the function's atom. | Added debug-only unwind records and verified the original caller through the bridge. Release bridge objects matched byte for byte on all seven target triples. |
+| Runtime | Linux entry and worker wrappers and the macOS thread callbacks lacked unwind records. The Linux clone heuristic treated a worker stack slot as a return address. | Added debug-only records for the parent and worker paths and for macOS callback frame changes. All 11 checked release object and target combinations matched byte for byte. |
 | Debugger service and link integration | Linux-hosted LLDB required a PDB ID stream and function-classified inspection hooks. Temporary linker paths also changed the PDB identity across builds. | Added function IDs and hook symbols, stabilized link metadata, and passed breakpoint resolution, PDB rejection and bundle reproducibility checks. |
 | Debugger service | Linux-hosted LLDB could resolve Mach-O source through the linker inputs and did not reliably load or reject an adjacent dSYM by itself. | The adapter matches the companion UUID and loads it explicitly. The Mach-O replay removes the linker inputs before checking mapped breakpoints. |
 | Debugger service | A task step target could come from a comment or a different statement on the same line. | The adapter checks the current source location for a spawn declaration. The native regression covers both false targets and repeated children. |

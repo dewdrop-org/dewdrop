@@ -2,6 +2,10 @@
 .globl _start
 .type _start,%function
 _start:
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_startproc
+    .cfi_undefined x30
+#endif
     mov x29, xzr
     mov x30, xzr
     adr x9, .Lmain_tls
@@ -14,6 +18,9 @@ _start:
     add x1, sp, #8
     bl dd_main
     b dd_os_exit
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_endproc
+#endif
 .Lmain_tls:
     nop
 .size _start, .-_start

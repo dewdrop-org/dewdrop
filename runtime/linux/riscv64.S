@@ -2,6 +2,10 @@
 .globl _start
 .type _start,@function
 _start:
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_startproc
+    .cfi_undefined ra
+#endif
     .option push
     .option norelax
     la gp, __global_pointer$
@@ -16,6 +20,9 @@ _start:
     addi a1, sp, 8
     call dd_main
     tail dd_os_exit
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_endproc
+#endif
 .Lmain_tls:
     nop
 .size _start, .-_start

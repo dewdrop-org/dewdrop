@@ -3,8 +3,41 @@
  * before the syscall. The child exits only its own thread. */
 .text
 .globl ddf_clone, ddf_futex_word
+
+.macro begin_unwind name
+#ifdef DEW_DEBUG_UNWIND
+    .type \name, %function
+#endif
+\name:
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_startproc
+#endif
+.endm
+
+.macro end_unwind name
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_endproc
+    .size \name, .-\name
+#endif
+.endm
+
+.macro child_stack stack, return_pc
+#ifdef DEW_DEBUG_UNWIND
+    // The child stack begins with the entry and argument, with no caller.
+    .cfi_remember_state
+    .cfi_def_cfa \stack, 0
+    .cfi_undefined \return_pc
+#endif
+.endm
+
+.macro parent_stack
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_restore_state
+#endif
+.endm
+
 #if defined(__x86_64__)
-ddf_clone:              /* stack top, entry, argument, tid address, TLS */
+begin_unwind ddf_clone  /* stack top, entry, argument, tid address, TLS */
     sub $16, %rdi
     mov %rsi, (%rdi)
     mov %rdx, 8(%rdi)
@@ -16,6 +49,7 @@ ddf_clone:              /* stack top, entry, argument, tid address, TLS */
     syscall
     test %rax, %rax
     jnz 1f
+    child_stack %rsp, %rip
     xor %ebp, %ebp
     mov 8(%rsp), %rdi
     call *(%rsp)
@@ -23,18 +57,22 @@ ddf_clone:              /* stack top, entry, argument, tid address, TLS */
     mov $60, %eax
     syscall
     ud2
-1:  ret
+1:
+    parent_stack
+    ret
+end_unwind ddf_clone
 
-ddf_futex_word:
+begin_unwind ddf_futex_word
     xor %r10d, %r10d
     xor %r8d, %r8d
     xor %r9d, %r9d
     mov $202, %eax
     syscall
     ret
+end_unwind ddf_futex_word
 
 #elif defined(__aarch64__)
-ddf_clone:
+begin_unwind ddf_clone
     stp x1, x2, [x0, #-16]!
     mov x1, x0
     movz x0, #0x0f00
@@ -45,6 +83,7 @@ ddf_clone:
     mov x8, #220
     svc #0
     cbnz x0, 1f
+    child_stack sp, x30
     mov x29, xzr
     ldp x9, x0, [sp]
     blr x9
@@ -52,15 +91,19 @@ ddf_clone:
     mov x8, #93
     svc #0
     brk #0
-1:  ret
+1:
+    parent_stack
+    ret
+end_unwind ddf_clone
 
-ddf_futex_word:
+begin_unwind ddf_futex_word
     mov x3, xzr
     mov x4, xzr
     mov x5, xzr
     mov x8, #98
     svc #0
     ret
+end_unwind ddf_futex_word
 
 #else
 #error No foundation worker adapter for this architecture

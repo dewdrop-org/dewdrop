@@ -88,7 +88,8 @@ def check_frames(lldb, program, connect):
     if entry is None or returned is None:
         raise AssertionError(disassembly)
     launch = connect or "process launch --stop-at-entry"
-    actions = (*SETTINGS, *SOURCE_SETTINGS, launch, f"breakpoint set -a {entry[1]}", f"breakpoint set -a {returned[1]}",
+    actions = (*SETTINGS, *SOURCE_SETTINGS, launch, "image show-unwind -n _start",
+               f"breakpoint set -a {entry[1]}", f"breakpoint set -a {returned[1]}",
                "continue", "thread backtrace", "stepi", "thread backtrace", "continue",
                "thread backtrace", "breakpoint delete 1 2", "continue")
     options = [part for command in actions for part in ("-o", command)]
@@ -96,7 +97,8 @@ def check_frames(lldb, program, connect):
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=TIMEOUT)
     output = result.stdout
     rows = re.findall(r"frame #1: .*caller\(input=4\) at main.dew:7:13", output)
-    if result.returncode or len(rows) != 3 or "exited with status = 75" not in output:
+    if (result.returncode or len(rows) != 3 or "eh_frame UnwindPlan:" not in output or
+            "exited with status = 75" not in output):
         raise AssertionError(output)
 
 
@@ -152,7 +154,7 @@ def check(args, target, kind, work, emulator, cpu):
         with guest(emulator, cpu, tasks, 42, workers=0) as connect:
             check_tasks(args.lldb, tasks, connect, settings=SOURCE_SETTINGS)
         with guest(emulator, cpu, worker, 42, workers=1) as connect:
-            check_worker_frame(args.lldb, worker, connect)
+            check_worker_frame(args.lldb, worker, connect, linux_root=True)
     print(f"{target} {kind}: checked failure, array relocation and applicable task checks passed")
 
 

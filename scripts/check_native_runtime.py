@@ -167,9 +167,18 @@ def check_tasks(lldb, program, connect=None, *, settings=()):
                settings=settings)
 
 
-def check_worker_frame(lldb, program, connect=None):
-    actions = ("settings set target.env-vars DEW_TASK_WORKERS=1 DEW_TASK_QUEUE=1",
-               "breakpoint set --name dh_task_rendezvous", *cli_start(connect),
+def check_worker_frame(lldb, program, connect=None, *, linux_root=False):
+    environment = "settings set target.env-vars DEW_TASK_WORKERS=1 DEW_TASK_QUEUE=1"
+    rendezvous = "breakpoint set --name dh_task_rendezvous"
+    if linux_root:
+        actions = (environment, "breakpoint set --name ddf_clone --skip-prologue false", rendezvous,
+                   *cli_start(connect), "@worker-create", "breakpoint delete 1", "continue", "@worker-frame",
+                   "image show-unwind -n ddf_clone", "breakpoint delete 2", "continue")
+        output = lldb_check(lldb, program, actions, ("worker-create", "worker-frame"))
+        if "eh_frame UnwindPlan:" not in output or not re.search(r"\b(?:rip|x30)=\?", output):
+            raise AssertionError(output)
+        return
+    actions = (environment, rendezvous, *cli_start(connect),
                "@worker-frame", "breakpoint delete 1", "continue")
     lldb_check(lldb, program, actions, ("worker-frame",))
 
@@ -192,7 +201,7 @@ def worker_probes(compiler, lldb, clang, work):
     compile_probe("fixtures/scoped-task-probe.dew", "scripts/native_task_probe.c", "two-workers", 2,
                   "-DPROBE_WORKERS=2")
     compile_probe("fixtures/checked/task-records.dew", "fixtures/checked/task-records.c", "records", 1)
-    check_worker_frame(lldb, one)
+    check_worker_frame(lldb, one, linux_root=True)
 
 
 def main():
