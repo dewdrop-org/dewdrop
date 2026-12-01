@@ -52,13 +52,19 @@ def package(args):
         binary.chmod(0o755)
         source = extracted / "smoke.dew"
         source.write_text("pub fn main() -> U32 { 42 }\n", encoding="ascii")
+        artifact = extracted / "smoke.wasm"
         if args.wasi:
             command = (args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", binary, source.name)
         else:
             command = (*args.launcher, binary, "-Dtarget=wasm32-wasi", source)
+        if args.compiler_kind == "bootstrap":
+            command = (*command, artifact.name)
         result = subprocess.run(command, cwd=extracted, capture_output=True, timeout=60)
-        if result.returncode or result.stderr or not result.stdout.startswith(b"\0asm\x01\0\0\0"):
+        if result.returncode or result.stderr:
             raise RuntimeError(f"packaged compiler smoke failed with status {result.returncode}: {result.stderr!r}")
+        wasm = artifact.read_bytes() if args.compiler_kind == "bootstrap" else result.stdout
+        if not wasm.startswith(b"\0asm\x01\0\0\0"):
+            raise RuntimeError("packaged compiler smoke did not emit WebAssembly")
         pending.replace(output)
     print(f"Built and smoke-tested {output}")
 
@@ -67,6 +73,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--compiler-kind", choices=("dew", "bootstrap"), default="dew",
+                        help="compiler driver to invoke for the package smoke test (default: dew)")
     format_ = parser.add_mutually_exclusive_group()
     format_.add_argument("--wasi", action="store_true")
     format_.add_argument("--windows", action="store_true")

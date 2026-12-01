@@ -11,6 +11,7 @@ from check_debug_probe import DapClient, TIMEOUT, expect, run
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays
 from link_native import ROOT
+from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS, native_host_arch, native_host_os
 
 
 def build_package(compiler, kind, platform, output, sources, mode, *options):
@@ -22,9 +23,9 @@ def build_package(compiler, kind, platform, output, sources, mode, *options):
     run(*command)
 
 
-def bundle(compiler, kind, platform, work, name, sources):
+def bundle(compiler, kind, platform, work, name, sources, *options):
     output = work / f"{name}.zip"
-    build_package(compiler, kind, platform, output, sources, "--bundle")
+    build_package(compiler, kind, platform, output, sources, "--bundle", *options)
     return unpack_bundle(output, work / name, platform)
 
 
@@ -80,21 +81,31 @@ def configure_source_breakpoints(program, source_map=(), *, execute=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
+    parser.add_argument("--compiler-kind", choices=("dew", "bootstrap"), default="dew")
     parser.add_argument("--lldb", default="lldb")
     parser.add_argument("--adapter", default="lldb-dap")
+    parser.add_argument("--objcopy", default="llvm-objcopy")
     args = parser.parse_args()
+    arch = native_host_arch()
+    if native_host_os() != "linux" or arch not in BOOTSTRAP_NATIVE_TARGETS:
+        parser.error("the split ELF bundle check requires a supported Linux target")
+    if arch == "riscv64" and args.compiler_kind != "bootstrap":
+        parser.error("the RV64 bundle check requires --compiler-kind bootstrap and a Bootstrap compiler")
+    platform = f"linux-{arch}"
+    options = ("--objcopy", args.objcopy)
     with tempfile.TemporaryDirectory(prefix="dew-debug-bundle-") as directory:
         work = Path(directory)
-        program = bundle(args.compiler, "dew", "linux-x86_64", work, "debuggee", (MAIN, BUMP))
+        program = bundle(args.compiler, args.compiler_kind, platform, work, "debuggee", (MAIN, BUMP), *options)
         configure_source_breakpoints(program, execute=True)
         cli_check(args.lldb, program)
         dap_check(args.adapter, program)
-        values = bundle(args.compiler, "dew", "linux-x86_64", work, "arrays", (SOURCES / "runtime_values.dew",))
+        values = bundle(args.compiler, args.compiler_kind, platform, work, "arrays",
+                        (SOURCES / "runtime_values.dew",), *options)
         check_arrays(args.lldb, values)
         directory = work / "staged"
         recorded = "/dew-bundle-fixtures"
-        build_package(args.compiler, "dew", "linux-x86_64", directory, (MAIN, BUMP), "--directory",
-                      "--debug-prefix-map", f"{SOURCES}={recorded}")
+        build_package(args.compiler, args.compiler_kind, platform, directory, (MAIN, BUMP), "--directory",
+                      *options, "--debug-prefix-map", f"{SOURCES}={recorded}")
         staged = directory / directory.name
         mappings = ((recorded, SOURCES.as_posix()),)
         settings = (f'settings set target.source-map "{recorded}" "{SOURCES.as_posix()}"',)

@@ -20,6 +20,11 @@ Install the debugger and linker tools on the machine that will run the
 archive. Open the extracted directory with the VS Code command below and
 set `"compiler": "${workspaceFolder}/dewdrop"` in the launch configuration.
 
+For an RV64 Bootstrap compiler archive, pass `--compiler-kind bootstrap` to
+`scripts/package_release.py`. Use the same compiler kind with
+`scripts/build_debug.py` and select `--platform linux-riscv64`. Scoped tasks
+remain unsupported on RV64. [Platform test evidence](debugging-platforms.md)
+
 ## VS Code
 
 Open the checkout with `code --extensionDevelopmentPath=editors/vscode .`.
