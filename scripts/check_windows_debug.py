@@ -11,6 +11,7 @@ import tempfile
 from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
+from check_dew_debugger import check_attach_wait
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
@@ -36,6 +37,8 @@ def cases(kind):
     if kind == "dew":
         fixtures["scoped-tasks"] = (SOURCES / "tasks.dew",)
         fixtures["worker"] = (FIXTURES / "scoped-task-probe.dew",)
+    else:
+        fixtures["attach-wait"] = (SOURCES / "attach_wait.dew",)
     return fixtures
 
 
@@ -52,6 +55,12 @@ def stage(compiler, kind, target, directory, clang):
                 run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, "-DPROBE_WORKERS=1",
                     "-fno-omit-frame-pointer", "-funwind-tables",
                     "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
+                options = ("--link-object", provider)
+            elif name == "attach-wait":
+                provider = work / "attach-wait.obj"
+                arch = target.removeprefix("windows-")
+                run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, "-fno-optimize-sibling-calls",
+                    "-funwind-tables", "-c", SOURCES / "attach_wait_host.c", "-o", provider)
                 options = ("--link-object", provider)
             build_package(compiler, kind, target, directory / f"{name}.zip", sources, "--bundle",
                           "--debug-prefix-map", mapping, *options)
@@ -122,6 +131,13 @@ def check(args, kind, artifacts, work, target, execute):
                 expect((result.returncode, result.stdout, result.stderr), (42, b"", b""))
             check_tasks(args.lldb, tasks, settings=SOURCE_SETTINGS)
             check_worker_frame(args.lldb, worker)
+    else:
+        attach = programs["attach-wait"]
+        stops = lldb(args, attach, "breakpoint set -n dh_attach_wait", "breakpoint set -f attach_wait.dew -l 5")
+        if "no locations" in stops or "attach_wait.dew:5" not in stops:
+            raise AssertionError(stops)
+        if execute:
+            check_attach_wait(attach, SOURCE_MAP)
     if execute:
         cli_check(args.lldb, program, columns=False, settings=SOURCE_SETTINGS)
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
@@ -146,7 +162,7 @@ def main():
     parser.add_argument("--adapter", default="lldb-dap")
     parser.add_argument("--pdbutil", default="llvm-pdbutil")
     parser.add_argument("--readobj", default="llvm-readobj")
-    parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"), help="compiler for the worker probe provider")
+    parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"), help="compiler for the fixture providers")
     args = parser.parse_args()
     host_arch = native_host_arch()
     native = host_arch if windows and host_arch in ARCHITECTURES else None

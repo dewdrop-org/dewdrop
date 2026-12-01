@@ -43,7 +43,7 @@ python3 scripts/check_windows_debug.py --arch aarch64 --output build/windows-deb
 python3 scripts/check_windows_debug.py --native --verify-artifacts build/windows-debug-tests
 ```
 
-The replay verifies the architecture and PE/PDB identity before using the debugger. Its native checks cover source stepping, checked failure and array reads, task runs with zero, one, and two workers, and frame inspection on a separate worker. Artifact verification also works on Linux for static checks.
+The replay verifies the architecture and PE/PDB identity before using the debugger. Its native checks cover source stepping, checked failure and array reads, task runs with zero, one, and two workers, and frame inspection on a separate worker. The attach fixture uses inherited pipes to hold the target in a host call. It checks pause, stops on mapped Dew source to read a local, and verifies the target resumes after detach. Artifact verification also works on Linux for static checks.
 
 To build a Linux AArch64 or RV64 module for the command line, pass `--platform linux-aarch64` or `--platform linux-riscv64` to `scripts/build_debug.py`. Choose `--compiler-kind bootstrap` for RV64. Use `--debug-runtime inspect` for checked values and the pre-exit failure hook.
 
@@ -64,5 +64,6 @@ The Windows harness rejects an unrelated PDB and compares two bundles built unde
 | Debugger service and link integration | Linux-hosted LLDB required a PDB ID stream and function-classified inspection hooks. Temporary linker paths also changed the PDB identity across builds. | Added function IDs and hook symbols, stabilized link metadata, and passed breakpoint resolution, PDB rejection and bundle reproducibility checks. |
 | Debugger service | Linux-hosted LLDB could resolve Mach-O source through the linker inputs and did not reliably load or reject an adjacent dSYM by itself. | The adapter matches the companion UUID and loads it explicitly. The Mach-O replay removes the linker inputs before checking mapped breakpoints. |
 | Debugger service | A task step target could come from a comment or a different statement on the same line. | The adapter checks the current source location for a spawn declaration. The native regression covers both false targets and repeated children. |
+| Debugger service | The adapter assumed Linux signal numbers for attach and pause. Windows LLDB can report its control breakpoint as a system exception. | Control stops use the engine's Unix signal names and the Windows system breakpoint form. The Linux attach and pause session and platform classification fixtures pass. Native macOS and Windows execution remains undecided. |
 | Test harness | The initial tests expected one signed-byte rendering, tried to compile scoped tasks through Bootstrap, and placed raw address breakpoints before the remote module was loaded. | Normalized byte formatting, used the Dew task compiler and placed raw breakpoints after the guest connected. All affected tests passed. |
 | Test environment | The local machine runs Linux x86-64. Desktop execution, signing, attach, callback behavior and installation require the corresponding OS runners. | Undecided. |

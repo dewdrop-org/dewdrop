@@ -7,13 +7,16 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import select
 import signal
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from check_debug_probe import DapClient, TIMEOUT, expect, run
 from check_native_debug import SOURCES, build
@@ -22,6 +25,7 @@ from link_native import ROOT
 from native_link import C_FLAGS
 
 sys.path.insert(0, str(ROOT))
+from debugger.adapter import Adapter
 from debugger.evaluate import EvaluationError, evaluate, text
 from debugger.protocol import Input, ProtocolError, read_message
 
@@ -506,25 +510,45 @@ def check_attach_wait(program, source_map=()):
                      "os.execv(sys.argv[2], [sys.argv[2]])")
             command = (sys.executable, "-c", grant, str(engine.pid), program)
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as target:
+            def wait_marker():
+                ready = Queue(maxsize=1)
+                Thread(target=lambda: ready.put(target.stdout.read(1)), daemon=True).start()
+                try:
+                    expect(ready.get(timeout=TIMEOUT), b"R")
+                except Empty:
+                    raise TimeoutError("the attach fixture did not enter its host call") from None
+
             try:
-                if not select.select([target.stdout], [], [], TIMEOUT)[0]:
-                    raise TimeoutError("the attach fixture did not enter its host call")
-                expect(target.stdout.read(1), b"R")
+                wait_marker()
                 prepare(client, program, command="attach", processId=target.pid, sourceMap=list(source_map))
                 point, = breakpoints(client, "attach_wait.dew", 5)
                 expect(point["verified"], True)
                 start(client)
-                thread = stopped(client, "entry")["threadId"]
+                stopped(client, "entry")
+                owners = []
+                for candidate in client.request("threads")["threads"]:
+                    stack = client.request("stackTrace", threadId=candidate["id"])["stackFrames"]
+                    if any(item["name"] == "dh_attach_wait" for item in stack):
+                        owners.append(candidate["id"])
+                thread, = owners
+                client.request("continue", threadId=thread)
+                paused = request_and_stop(client, "pause", "pause", threadId=thread)
+                expect(paused["threadId"], thread)
                 client.request("continue", threadId=thread)
                 target.stdin.write(b"x")
                 target.stdin.flush()
                 event = stopped(client, "breakpoint")
+                expect(event["threadId"], thread)
                 expect(event["hitBreakpointIds"], [point["id"]])
                 current = frame(client, thread, "main", 5)
                 expect(Path(current["source"]["path"]).resolve(), SOURCES / "attach_wait.dew")
                 expect(expression(client, "result", current["id"]), "42")
                 client.request("disconnect", terminateDebuggee=False)
                 client.event("terminated")
+                wait_marker()
+                expect(target.poll(), None)
+                target.stdin.write(b"x")
+                target.stdin.flush()
                 expect(target.wait(timeout=TIMEOUT), 42)
             finally:
                 if target.poll() is None:
@@ -713,6 +737,29 @@ def failed_attach(program):
 
 
 def models():
+    engine = SimpleNamespace(eStopReasonException=1, eStopReasonSignal=2)
+    thread = Mock()
+    file = thread.GetFrameAtIndex.return_value.GetModule.return_value.GetFileSpec.return_value
+    file.GetFilename.return_value = "NTDLL.DLL"
+    session = SimpleNamespace(lldb=engine, inspector=SimpleNamespace(host="windows"), pause_pending=None)
+    control = Adapter.native_control_stop
+    breakpoint = "Exception 0x80000003 encountered at address 0x100000"
+    expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, True), "entry")
+    expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), None)
+    session.pause_pending = 42
+    expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), "pause")
+    expect(control(session, thread, engine.eStopReasonException, 0, "Exception 0xc0000005", False), None)
+    file.GetFilename.return_value = "program.exe"
+    expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), None)
+    session.inspector.host = "macos"
+    session.process = Mock()
+    names = {2: "SIGINT", 17: "SIGSTOP", 19: "SIGCONT"}
+    session.process.GetUnixSignals.return_value.GetSignalAsCString.side_effect = names.get
+    expect(control(session, thread, engine.eStopReasonSignal, 2, "", False), "pause")
+    session.pause_pending = None
+    expect(control(session, thread, engine.eStopReasonSignal, 17, "", True), "entry")
+    expect(control(session, thread, engine.eStopReasonSignal, 19, "", True), None)
+
     def missing(name):
         raise EvaluationError(f"unknown {name}")
 

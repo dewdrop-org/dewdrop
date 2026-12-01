@@ -173,7 +173,7 @@ class Adapter:
         self.statement_breakpoints = set()
         self.checked_exceptions = True
         self.exception = None
-        self.pause_pending = False
+        self.pause_pending = None
         self.plan = None
         self.last_stop = -1
         self.threads_seen = set()
@@ -359,7 +359,7 @@ class Adapter:
         self.inspector.runtime = None
         self.runtime_ready = False
         self.all_threads_stopped = False
-        self.pause_pending = False
+        self.pause_pending = None
         self.exception = None
         self.last_stop = -1
         for breakpoint in self.breakpoints.values():
@@ -949,12 +949,12 @@ class Adapter:
         thread_id = integer(arguments, "threadId", low=1, high=1 << 53)
         if thread_id not in self.threads_seen and thread_id != self.process.GetProcessID():
             raise RequestError("unknown native thread")
-        if not self.pause_pending:
-            self.pause_pending = True
+        if self.pause_pending is None:
+            self.pause_pending = thread_id
             if self.process.GetState() != self.lldb.eStateStopped:
                 error = self.process.Stop()
                 if error.Fail():
-                    self.pause_pending = False
+                    self.pause_pending = None
                     self.require_status(error, "LLDB could not pause the debuggee")
         return {}
 
@@ -1153,11 +1153,31 @@ class Adapter:
         self.plan = command, thread_id, previous, count + 1
         return True
 
+    def native_control_stop(self, thread, reason, number, message, opening):
+        if not opening and self.pause_pending is None:
+            return None
+        if self.inspector.host == "windows":
+            if reason != self.lldb.eStopReasonException or not re.match(r"Exception 0x80000003\b", message):
+                return None
+            module = thread.GetFrameAtIndex(0).GetModule().GetFileSpec().GetFilename()
+            if (module or "").casefold() != "ntdll.dll":
+                return None
+            # Windows LLDB uses a system breakpoint for initial stops and DebugBreakProcess.
+            return "pause" if self.pause_pending is not None else "entry"
+        if reason == self.lldb.eStopReasonSignal:
+            signal = self.process.GetUnixSignals().GetSignalAsCString(number)
+            if self.pause_pending is not None and signal in ("SIGINT", "SIGSTOP"):
+                return "pause"
+            if opening and signal == "SIGSTOP":
+                return "entry"
+        return None
+
     def report_stop(self):
         engine = self.lldb
         generation = self.process.GetStopID()
         if generation == self.last_stop:
             return
+        opening = self.last_stop < 0
         self.last_stop = generation
         self.output()
         threads = self.stopped_threads()
@@ -1176,12 +1196,13 @@ class Adapter:
                 ids = [thread.GetStopReasonDataAtIndex(index) for index in range(0, thread.GetStopReasonDataCount(), 2)]
                 description = self.inspect_breakpoints(thread, ids, all_stopped)
             elif reason in (engine.eStopReasonSignal, engine.eStopReasonException):
-                signal = thread.GetStopReasonDataAtIndex(0)
-                if not self.owns_process and self.stop_on_entry and signal == 19:
+                number = thread.GetStopReasonDataAtIndex(0)
+                message = thread.GetStopDescription(256) or "native hardware exception"
+                control = self.native_control_stop(thread, reason, number, message, opening)
+                if control == "entry" and not self.owns_process and self.stop_on_entry:
                     description = "entry", "attached to Dew process", []
-                elif not (self.pause_pending and signal in (2, 19)):
-                    message = thread.GetStopDescription(256) or "native hardware exception"
-                    self.exception = {"exceptionId": f"native.{signal}", "description": message, "breakMode": "always"}
+                elif control is None:
+                    self.exception = {"exceptionId": f"native.{number}", "description": message, "breakMode": "always"}
                     description = "exception", message, []
             elif reason in (engine.eStopReasonPlanComplete, engine.eStopReasonTrace):
                 description = "step", "", []
@@ -1189,8 +1210,10 @@ class Adapter:
                 description = "pause", thread.GetStopDescription(256) or "", []
             if description is not None:
                 reasons.append((thread, *description))
-        if self.pause_pending:
-            reasons.append((self.process.GetSelectedThread(), "pause", "", []))
+        if self.pause_pending is not None:
+            requested = self.process.GetThreadByID(self.pause_pending)
+            stopped = requested if requested.IsValid() else self.process.GetSelectedThread()
+            reasons.append((stopped, "pause", "", []))
         if not reasons and not self.owns_process and self.stop_on_entry:
             reasons.append((self.process.GetSelectedThread(), "entry", "attached to Dew process", []))
         if not reasons and all_stopped:
@@ -1207,7 +1230,7 @@ class Adapter:
         self.cancel_plan()
         self.state = "stopped"
         self.all_threads_stopped = all_stopped
-        self.pause_pending = False
+        self.pause_pending = None
         self.stop_on_entry = False
         self.stop_epoch += 1
         self.handles.clear()
