@@ -47,7 +47,7 @@ Work-in-progress failures were attributed to the compiler or test harness. Compi
 ## Native debug object records
 
 For Linux x86-64, the debug object contains a `.dew.debug` section headed by
-`DEWDBG01` and a one-byte debug level (`1` for line, `2` for full). All words
+`DEWDBG02` and a one-byte debug level (`1` for line, `2` for full). All words
 in the following records are little-endian U32s. A string is a word byte
 count followed by its UTF-8 bytes. File numbers start at zero, source lines
 and columns start at one, and code addresses are `.text` offsets. An end
@@ -58,11 +58,42 @@ address is exclusive.
 | 1 | Source path string and a U64 content fingerprint |
 | 2 | Function start and end, source file and line, and function name string |
 | 3 | Code address, source file, line, column, and line flags |
-| 4 | Binding name and type strings, byte width, DWARF encoding, source file and line, live start and end, signed CFA-relative displacement, and parameter flag |
+| 4 | Binding name and type strings, byte width, encoding, source file and line, initialization PC, source visibility start and end, signed frame-base displacement, parameter flag, binding ID, and optional aggregate type ID |
 | 5 | Code address, DWARF CFA operation, register, and operand |
+| 6 | Code address and original virtual source byte position |
+| 7 | Code address immediately after an assignment or join-home update, and the updated binding ID |
+| 8 | Aggregate type ID, kind, packed size in bytes, source type name, and field lists |
 
 All source records precede the functions. Each function owns the subsequent
 line, binding, and frame records up to the next function or section end. Line
 flags set bits zero, one, and two for statement, prologue end, and epilogue
 begin. The linker converts the records to DWARF and excludes the private
 section from the executable.
+
+Version 1 objects used a single machine interval per binding. The linker can
+still read them. In version 2, statement and binding anchors describe the
+source environment at distinct machine PCs. The linker computes lexical
+block ranges from those anchors. It splits value locations at writes and
+uses relocatable `.debug_rnglists` for disjoint block ranges. A binding with
+no machine home has an empty location list. The frame base for a Debug
+profile Linux x86-64 function is RBP.
+
+The aggregate kinds are structure (1), variant (2), and tuple (3). Each
+type record has a word count of forms followed by each form's name string
+and word field count. A variant tag is the zero-based form index in its
+first U32. A field stores its name, byte offset, encoding, byte width,
+optional nested aggregate type ID, and an indirect flag for recursive
+checked storage. Zero-width nested types are permitted. Unnamed fields take
+their element index. Integers, Boolean values and floats use their DWARF
+encodings. Binding encoding 256 identifies a four-byte checked handle.
+Field encoding 0 identifies a nested aggregate. Field encoding 257 reserves
+an opaque checked value for runtime inspection.
+
+The linker emits compound locally stored values as `DewHandle_<namespace>_<id>`
+typedefs of U32 and records logical type data in `.debug_dew_types`. Each
+table starts with `DEWTYP01`, a little-endian U32 JSON byte count, and the
+table JSON. The namespace is derived from the input debug model and keys the
+layouts to the correct object when the linker concatenates several tables.
+The packed-value decoder accepts bounded bytes supplied by the debugger and
+checks each enum tag before selecting the active payload. Resolving the
+checked handle to live storage belongs to the runtime inspection package.

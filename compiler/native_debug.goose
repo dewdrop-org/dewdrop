@@ -2,7 +2,6 @@
 // Linux debug link path converts it to standard relocatable DWARF.
 struct NativeDebugBinding {
     first: i64 = -1,
-    end: i64 = -1,
     displacement: i64 = 0
 }
 
@@ -11,6 +10,7 @@ var native_debug_records: u8[>..<] = [];
 var native_debug_bindings: NativeDebugBinding[>..<] = [];
 var native_debug_heads: i64[>..<] = [];
 var native_debug_next: i64[>..<] = [];
+var native_debug_layouts = dictionary<i64, bool> {};
 var native_debug_entered_source = false;
 var native_debug_last_position = -1;
 var native_debug_last_pc = -1;
@@ -36,7 +36,7 @@ fn native_debug_string(output: u8[>..]&, value: const u8[:]) {
 }
 
 fn native_debug_header() {
-    native_debug_payload.append("DEWDBG01");
+    native_debug_payload.append("DEWDBG02");
     byte(native_debug_payload, debug_profile & 3);
     for source in debug_sources {
         byte(native_debug_payload, 1);
@@ -52,10 +52,64 @@ fn native_debug_type(ty: i64) -> const u8[:], i64, i64 {
     if ty == UInt64 { return "U64", 8, 7; }
     if ty == Int64 { return "I64", 8, 5; }
     if ty == Bool { return "Bool", 1, 2; }
+    if ty == Unit { return "Unit", 1, 128; }
     if ty == ByteType { return "U8", 1, 7; }
     if ty == Float32 { return "F32", 4, 4; }
     if ty == Float64 { return "F64", 8, 4; }
+    if ty == RawVector { return "V128", 16, 0; }
+    if ty == I8Vector { return "I8x16", 16, 0; }
+    if ty == U8Vector { return "U8x16", 16, 0; }
+    if ty == I16Vector { return "I16x8", 16, 0; }
+    if ty == U16Vector { return "U16x8", 16, 0; }
+    if ty == I32Vector { return "I32x4", 16, 0; }
+    if ty == Vector4 { return "U32x4", 16, 0; }
+    if ty == I64Vector { return "I64x2", 16, 0; }
+    if ty == U64Vector { return "U64x2", 16, 0; }
+    if ty == F16Vector { return "F16x8", 16, 0; }
+    if ty == F32Vector { return "F32x4", 16, 0; }
+    if ty == F64Vector { return "F64x2", 16, 0; }
+    if shape_type(ty) && !shapes[ty - CompositeBase].array_wrapper { return "", 4, 256; }
     return "", 0, 0;
+}
+
+fn native_debug_name(token: i64) {
+    native_debug_string(native_debug_payload, if token < 0 { "" } else { spelling(token) });
+}
+
+recursive fn native_debug_shape(ty: i64) {
+    if !shape_type(ty) || shapes[ty - CompositeBase].array_wrapper || native_debug_layouts.contains(ty) { return; }
+    native_debug_layouts.insert(ty, true);
+    let shape = shapes[ty - CompositeBase];
+    let declaration = shape.declaration;
+    let kind = if declaration < 0 { 3 } else if aggregate_decls[declaration].kind == Enumeration { 2 } else { 1 };
+    byte(native_debug_payload, 8);
+    little(native_debug_payload, ty, 4);
+    little(native_debug_payload, kind, 4);
+    little(native_debug_payload, shape.words * 4, 4);
+    native_debug_name(if declaration < 0 { -1 } else { aggregate_decls[declaration].name });
+    little(native_debug_payload, shape.count, 4);
+    for index in shape.first..(shape.first + shape.count) {
+        let form = shape_forms[index];
+        native_debug_name(if kind == 2 { form.name } else { -1 });
+        little(native_debug_payload, form.count, 4);
+        for field_index in form.first..(form.first + form.count) {
+            let field = shape_fields[field_index];
+            let _, width, encoding = native_debug_type(field.ty);
+            let nested = encoding == 256;
+            native_debug_name(field.name);
+            little(native_debug_payload, field.offset * 4, 4);
+            little(native_debug_payload, if nested { 0 } else if width == 0 { 257 } else { encoding }, 4);
+            little(native_debug_payload, if field.indirect { 4 } else if nested || width == 0 { shape_words(field.ty) * 4 } else { width }, 4);
+            little(native_debug_payload, if nested { field.ty } else { 0 }, 4);
+            little(native_debug_payload, if field.indirect { 1 } else { 0 }, 4);
+        }
+    }
+    for index in shape.first..(shape.first + shape.count) {
+        let form = shape_forms[index];
+        for field_index in form.first..(form.first + form.count) {
+            native_debug_shape(shape_fields[field_index].ty);
+        }
+    }
 }
 
 fn plan_native_debug_events() {
@@ -72,8 +126,9 @@ fn plan_native_debug_events() {
         native_debug_next[local] = native_debug_heads[event.instruction];
         native_debug_heads[event.instruction] = local;
         if !native_debug_full() || event.value < 0 || event.binding < 0 || event.block_id < 0 ||
-           block_numbers[event.block_id] < 0 || !integer_type(values[event.value].ty) &&
-           !float_type(values[event.value].ty) && values[event.value].ty != Bool { continue; }
+           block_numbers[event.block_id] < 0 { continue; }
+        let _, width, _ = native_debug_type(values[event.value].ty);
+        if width == 0 || values[event.value].ty == Unit { continue; }
         let value = canonical_value(event.value);
         let definition = values[value].definition;
         if definition >= 0 && emitted_node(definition).op == Removed && !x64_machine_immediate(value) { continue; }
@@ -93,7 +148,7 @@ fn native_debug_begin(frame: i64) -> i64 {
         if width == 0 {
             native_debug_bindings.push(NativeDebugBinding {});
         } else {
-            homes++;
+            homes += if width == 16 { 2 } else { 1 };
             native_debug_bindings.push(NativeDebugBinding {
                 displacement: -16 - x64_extra_saved_bytes() - frame - homes * 8
             });
@@ -121,6 +176,18 @@ fn native_debug_epilogue() {
     }
 }
 
+fn native_debug_point(position: i64) {
+    byte(native_debug_records, 6);
+    little(native_debug_records, native_text.len, 4);
+    little(native_debug_records, position, 4);
+}
+
+fn native_debug_write(binding: i64) {
+    byte(native_debug_records, 7);
+    little(native_debug_records, native_text.len, 4);
+    little(native_debug_records, binding, 4);
+}
+
 fn native_debug_rule(operation: i64, reg: i64 = 0, value: i64 = 0) {
     byte(native_debug_records, 5);
     little(native_debug_records, native_text.len, 4);
@@ -138,26 +205,37 @@ fn native_debug_at(instruction: i64, block_id: i64) {
         if event.block_id != block_id { continue; }
         if event.kind == DebugStatement {
             native_debug_line(event.first, if native_debug_entered_source { 1 } else { 3 });
+            if native_debug_full() { native_debug_point(event.first); }
             native_debug_entered_source = true;
             x86::nop(native_text);
         } else if native_debug_full() && event.binding >= 0 {
+            if event.kind == DebugLifetimeEnd {
+                native_debug_point(event.first);
+                continue;
+            }
             let id = event.binding - function.first_binding;
             let binding = native_debug_bindings[id];
             if binding.displacement == 0 { continue; }
-            if event.kind == DebugLifetimeEnd {
-                native_debug_bindings[id].end = native_text.len;
-                continue;
-            }
+            let ty = debug_bindings[event.binding].ty;
             let value = canonical_value(event.value);
             let definition = values[value].definition;
-            if block_numbers[values[value].block_id] < 0 ||
-               (definition >= 0 && emitted_node(definition).op == Removed && !x64_machine_immediate(value)) {
+            if ty != Unit && (block_numbers[values[value].block_id] < 0 ||
+               (definition >= 0 && emitted_node(definition).op == Removed && !x64_machine_immediate(value))) {
                 continue;
             }
-            read_native(0, value);
-            let _, width, _ = native_debug_type(values[value].ty);
-            invariant(x86::memory(native_text, 0, 5, binding.displacement, if width == 8 { 8 } else { 4 }, true));
-            if event.kind == DebugInitialize { native_debug_bindings[id].first = native_text.len; }
+            let _, width, _ = native_debug_type(ty);
+            if width == 16 {
+                read_vector(0, value);
+                invariant(x86::vector_memory(native_text, 0, 5, binding.displacement, true));
+            } else {
+                if ty == Unit { invariant(x86::mov_imm(native_text, 0, 0)); }
+                else { read_native(0, value); }
+                invariant(x86::memory(native_text, 0, 5, binding.displacement, if width == 8 { 8 } else { 4 }, true));
+            }
+            if event.kind == DebugInitialize {
+                native_debug_bindings[id].first = native_text.len;
+                if !debug_bindings[event.binding].parameter { native_debug_point(event.first); }
+            } else { native_debug_write(id); }
         }
     }
 }
@@ -173,8 +251,7 @@ fn native_debug_finish(start: i64) {
     native_debug_string(native_debug_payload, spelling(function.declaration));
     native_debug_payload.append(native_debug_records[..]);
     for slot, index in native_debug_bindings {
-        let end = if slot.end < 0 { native_text.len } else { slot.end };
-        if slot.first < 0 || slot.first >= end { continue; }
+        if slot.displacement == 0 { continue; }
         let item = debug_bindings[function.first_binding + index];
         let location = debug_source_location(item.first);
         let type_name, width, encoding = native_debug_type(item.ty);
@@ -186,8 +263,12 @@ fn native_debug_finish(start: i64) {
         little(native_debug_payload, location.file, 4);
         little(native_debug_payload, location.line, 4);
         little(native_debug_payload, slot.first, 4);
-        little(native_debug_payload, end, 4);
+        little(native_debug_payload, item.initialized_at, 4);
+        little(native_debug_payload, debug_scopes[item.scope].end, 4);
         little(native_debug_payload, slot.displacement, 4);
         little(native_debug_payload, if item.parameter { 1 } else { 0 }, 4);
+        little(native_debug_payload, index, 4);
+        little(native_debug_payload, if encoding == 256 { item.ty } else { 0 }, 4);
+        if encoding == 256 { native_debug_shape(item.ty); }
     }
 }

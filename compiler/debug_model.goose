@@ -25,6 +25,7 @@ struct DebugBinding {
     scope: i64,
     first: i64,
     end: i64,
+    initialized_at: i64,
     ty: i64,
     parameter: bool
 }
@@ -83,11 +84,12 @@ fn debug_bind(item: Binding, parameter: bool) {
         id = debug_bindings.len;
         let file = debug_sources[debug_source_file(item.name)];
         let name = lexeme(item.name, file.end);
+        let initialized_at = if parameter { name.end } else { lexer.previous.end };
         debug_bindings.push(DebugBinding {
             scope: debug_scope, first: item.name, end: name.end,
-            ty: values[item.value].ty, parameter: parameter
+            initialized_at: initialized_at, ty: values[item.value].ty, parameter: parameter
         });
-        debug_event(DebugInitialize, if parameter { name.end } else { lexer.previous.end }, id, item.value);
+        debug_event(DebugInitialize, initialized_at, id, item.value);
     }
     debug_active_bindings.push(id);
 }

@@ -34,7 +34,7 @@ The wrapper builds an application and a compatible checked runtime with debug op
 
 On the first stop at line 6, the outer `total` is 7 and `index` is 0. Stepping to line 7 introduces the inner `total` with value 8. Step into `bump.dew` and inspect its `input`, which is 8. The caller frame can still show its inner `total`, also 8. After `finish`, stock LLDB stops at the suspended call site. Advance once to reach line 9 and inspect `bonus = 17` and the outer `total = 7`. Continue to line 6 again to see `total = 24` and `index = 1`. The process exits with status 75.
 
-Use LLDB's `frame variable` and VS Code's Variables view for read-only inspection. Dew watches, checked objects, tasks, and checked-failure stops require the planned Dew debugger service. The qualified slice uses scalar U32 values and sequenced source statements. When a scope requires noncontiguous binding lifetimes, the current writer can reject it with a diagnostic. The full value and scope suite is P3.
+Use LLDB's `frame variable` and VS Code's Variables view for read-only inspection. Both compilers emit signed and unsigned scalars, Boolean and Unit values, and SIMD lanes at source stops. The Linux tests exercise exact 64-bit values, binary16 lanes, assignment timing, caller values, and variant and tuple layout. Stock LLDB shows compound checked values as typed handles. Dew watches, checked-object expansion, tasks, and checked-failure stops require the Dew debugger service and runtime inspection.
 
 ## VS Code
 
@@ -113,3 +113,23 @@ The first slice uses Linux x86-64 and `--opt=debug`. Optimized static informatio
 | `just check-wasm-runtime` | Existing Wasm runtime and self-host fixed point |
 
 LLDB and lldb-dap both qualified at version 23.1.3. Two compiler issues surfaced during implementation. The emitter initially placed a loop exit before the loop body, which made an outer value unavailable during the body. Debug emission now keeps the block order from the parsed tape. The initial contiguous lifetime encoding also encountered overlapping intervals in runtime source. The P2 runtime build uses line and unwind information while the application fixture qualifies full scalar locations.
+
+### P3 value checks
+
+`python3 scripts/check_native_values.py` checks Debug profile values through
+stock LLDB and lldb-dap. It checks assignment boundaries, returning through a
+callee that uses several registers, branch-local visibility, vectors and exact
+integer values. It also checks disjoint range construction and empty location
+lists in the metadata model.
+
+`python3 scripts/check_native_aggregates.py` checks the type tables and raw
+handle locations. It uses lldb-dap's read-only memory request on a task-free
+fixture and compares the packed bytes at a source breakpoint with the emitted
+layout. It covers nested structures, the active enum payload, a tuple,
+destructured and pattern bindings, and rejection of an invalid tag in a host
+copy. Runtime-wide context discovery and checked-reference validation are P4.
+
+Source anchors now distinguish the branch and outer binding in the runtime
+lifetime case found in P2. Full-value DWARF for both runtime objects verifies
+independently. The debug wrapper continues to build the runtime with lines and
+unwind by default.

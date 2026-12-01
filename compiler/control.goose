@@ -150,6 +150,7 @@ recursive fn if_value(hint: i64, token: i64) -> i64 {
     let join = value_join(state);
     let pattern = accept("is");
     if pattern {
+        if debug_recording { debug_begin_scope(token); }
         if condition < 0 { fail(token, "pattern scrutinee has no value"); }
         accept_pattern_test(boolean_value(true, token), no, token);
         read_pattern(condition, no, state.count);
@@ -165,12 +166,14 @@ recursive fn if_value(hint: i64, token: i64) -> i64 {
     }
     begin_block(yes);
     let yes_tail = block_value(hint);
+    let yes_end = lexer.previous.end;
     let has_else = accept("else");
     if current >= 0 {
         let value = if has_else && yes_tail >= 0 { yes_tail } else { unit_value(token) };
         join_current(join, state, value, token);
     }
     resize_bindings(state.count);
+    if pattern && debug_recording { debug_end_scope(yes_end); }
     recover(state);
     begin_block(no);
     var no_tail = -1;
@@ -214,9 +217,11 @@ fn pattern_test(value: i64, token: i64) -> i64 {
     let reject = new_block();
     let state = snapshot(bindings.len);
     let join = value_join(state);
+    if debug_recording { debug_begin_scope(token); }
     accept_pattern_test(boolean_value(true, token), reject, token);
     read_pattern(value, reject, state.count);
     resize_bindings(state.count);
+    if debug_recording { debug_end_scope(lexer.previous.end); }
     join_current(join, state, boolean_value(true, token), token);
     begin_block(reject);
     join_current(join, state, boolean_value(false, token), token);
@@ -643,6 +648,7 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
     while !accept("}") {
         let at_arm = token_offset();
         if catch_all || (form_count > 0 && total == form_count) { fail(at_arm, "unreachable match arm"); }
+        if debug_recording { debug_begin_scope(at_arm); }
         let patterns = pattern_choices(value, state.count, at_arm, shared_tag);
         let reject = patterns.otherwise;
         if accept("if") {
@@ -664,13 +670,17 @@ recursive fn match_value(hint: i64, token: i64) -> i64 {
         var tail = -1;
         if at("{") { tail = block_value(expected); }
         else if at("return") { statement(expected); }
-        else { tail = typed_expression(1, expected, false); }
+        else {
+            if debug_recording { debug_event(DebugStatement, token_offset()); }
+            tail = typed_expression(1, expected, false);
+        }
         if current >= 0 {
             let result = if tail >= 0 { tail } else { unit_value(at_arm) };
             join_current(join, state, result, at_arm);
         }
         item_end();
         resize_bindings(state.count);
+        if debug_recording { debug_end_scope(lexer.previous.end); }
         recover(state);
         begin_block(reject);
     }
@@ -720,11 +730,13 @@ fn for_statement(token: i64) {
     saved_values.resize(state.first + state.count);
     begin_block(body);
     let value = call(array_get(element), element, [iterable, index], token);
+    if debug_recording { debug_begin_scope(token); }
     bind_pattern(item, value, state.count);
     loops.push(Loop { header: latch, leave: done, bindings: state.count });
     block_value(0);
     loops.resize(loops.len - 1);
     resize_bindings(state.count);
+    if debug_recording { debug_end_scope(lexer.previous.end); }
     if current >= 0 { connect(latch, snapshot(state.count), token); }
     saved_values.resize(state.first + state.count);
     if blocks[latch].inbound > 0 {

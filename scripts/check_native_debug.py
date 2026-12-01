@@ -16,10 +16,10 @@ MAIN, BUMP = SOURCES / "main.dew", SOURCES / "bump.dew"
 SETTINGS = ["settings set target.disable-aslr false", "settings set symbols.enable-external-lookup false"]
 
 
-def build(compiler, kind, program, *args):
+def build(compiler, kind, program, *args, sources=(MAIN, BUMP)):
     command = [sys.executable, ROOT / "scripts" / "build_debug.py", "--compiler", compiler,
                "--compiler-kind", kind, "--platform", "linux-x86_64", "--output", program]
-    for source in (MAIN, BUMP):
+    for source in sources:
         command.extend(("--source", source))
     run(*command, *args)
 

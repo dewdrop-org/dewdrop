@@ -1,7 +1,11 @@
 """Encode Dew's Linux x86-64 source model as relocatable DWARF 5."""
 
-from dataclasses import dataclass, field
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field, replace
+import hashlib
 import struct
+
+from dew_debug_types import encode_types
 
 
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
@@ -39,6 +43,8 @@ class Binding:
     end: int
     displacement: int
     parameter: bool = False
+    ranges: tuple | None = None
+    layout: int = 0
 
 
 @dataclass
@@ -47,6 +53,7 @@ class Scope:
     end: int
     bindings: list = field(default_factory=list)
     children: list = field(default_factory=list)
+    ranges: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -153,7 +160,24 @@ ABBREVIATIONS = (
     # DW_TAG_lexical_block
     (0x0B, True, ((0x11, 1), (0x12, 6))),
     (0x2E, False, ((3, 8), (0x6E, 8), (0x3A, 0x0F), (0x3B, 0x0F), (0x11, 1), (0x12, 6), (0x40, 0x18))),
+    # DW_TAG_array_type / DW_TAG_subrange_type for fixed-width SIMD values.
+    (1, True, ((3, 8), (0x49, 0x13), (0x0B, 0x0B), (0x2107, 0x19))),
+    (0x21, False, ((0x37, 0x0B),)),
+    # DW_TAG_lexical_block with DW_AT_ranges for disjoint machine ranges.
+    (0x0B, True, ((0x55, 0x17),)),
+    # DW_TAG_typedef for Dew checked handles. The underlying type is U32.
+    (0x16, False, ((3, 8), (0x49, 0x13))),
+    # DW_TAG_enumeration_type / DW_TAG_enumerator for the sole Unit value.
+    (4, True, ((3, 8), (0x49, 0x13), (0x0B, 0x0B))),
+    (0x28, False, ((3, 8), (0x1C, 0x0B))),
 )
+
+VECTOR_ELEMENTS = {
+    "V128": ("U8", 1, 7), "I8x16": ("I8", 1, 5), "U8x16": ("U8", 1, 7),
+    "I16x8": ("I16", 2, 5), "U16x8": ("U16", 2, 7), "F16x8": ("F16", 2, 4),
+    "I32x4": ("I32", 4, 5), "U32x4": ("U32", 4, 7), "F32x4": ("F32", 4, 4),
+    "I64x2": ("I64", 8, 5), "U64x2": ("U64", 8, 7), "F64x2": ("F64", 8, 4),
+}
 
 
 def abbreviations():
@@ -202,10 +226,13 @@ def line_table(sources, functions):
                 out.put(4)
                 out.uleb(row.file)
                 file = row.file
-            if row.line != line:
+            # LLDB can bind source breakpoints to non-statement rows. An
+            # epilogue has unwind rules and a line flag, but no user action.
+            row_line = 0 if row.epilogue_begin else row.line
+            if row_line != line:
                 out.put(3)
-                out.sleb(row.line - line)
-                line = row.line
+                out.sleb(row_line - line)
+                line = row_line
             if row.column != column:
                 out.put(5)
                 out.uleb(row.column)
@@ -229,6 +256,42 @@ def type_key(binding):
     return binding.type_name, binding.width, binding.encoding
 
 
+def write_type(info, types, key):
+    if key in types:
+        return
+    name, width, encoding = key
+    if encoding == 0:
+        element = VECTOR_ELEMENTS[name]
+        write_type(info, types, element)
+        types[key] = info.tell()
+        info.put(8)
+        info.string(name)
+        info.word(types[element])
+        info.put(width, 9, width // element[1], 0)
+    elif encoding == 256:
+        underlying = ("U32", 4, 7)
+        write_type(info, types, underlying)
+        types[key] = info.tell()
+        info.put(11)
+        info.string(name)
+        info.word(types[underlying])
+    elif encoding == 128:
+        underlying = ("U8", 1, 7)
+        write_type(info, types, underlying)
+        types[key] = info.tell()
+        info.put(12)
+        info.string(name)
+        info.word(types[underlying])
+        info.put(1, 13)
+        info.string("()")
+        info.put(0, 0)
+    else:
+        types[key] = info.tell()
+        info.put(2)
+        info.string(name)
+        info.put(encoding, width)
+
+
 def all_bindings(scope):
     yield from scope.bindings
     for child in scope.children:
@@ -243,24 +306,44 @@ def write_binding(info, locations, types, binding):
     info.word(types[type_key(binding)])
     info.reference(".debug_loclists", locations.tell())
     expression = bytes((0x91,)) + sleb(binding.displacement)  # DW_OP_fbreg
-    locations.put(7)  # DW_LLE_start_end
-    locations.address(binding.first)
-    locations.address(binding.end)
-    locations.uleb(len(expression))
-    locations.data.extend(expression)
+    intervals = binding.ranges if binding.ranges is not None else ((binding.first, binding.end),)
+    for begin, end in intervals:
+        locations.put(7)  # DW_LLE_start_end
+        locations.address(begin)
+        locations.address(end)
+        locations.uleb(len(expression))
+        locations.data.extend(expression)
     locations.put(0)
 
 
-def write_scope(info, locations, types, scope, subprogram=False):
+def write_scope(info, locations, ranges, types, scope, subprogram=False):
     if not subprogram:
-        info.put(6)
-        info.address(scope.first)
-        info.word(scope.end - scope.first)
+        if scope.ranges and len(scope.ranges) > 1:
+            info.put(10)
+            info.reference(".debug_rnglists", ranges.tell())
+            for begin, end in scope.ranges:
+                ranges.put(6)  # DW_RLE_start_end
+                ranges.address(begin)
+                ranges.address(end)
+            ranges.put(0)
+        else:
+            info.put(6)
+            info.address(scope.first)
+            info.word(scope.end - scope.first)
     for binding in scope.bindings:
         write_binding(info, locations, types, binding)
     for child in scope.children:
-        write_scope(info, locations, types, child)
+        write_scope(info, locations, ranges, types, child)
     info.put(0)
+
+
+def dwarf_list():
+    out = Section()
+    out.word(0)
+    out.word(5, 2)
+    out.put(8, 0)
+    out.word(0)  # No offset table. DIEs use DW_FORM_sec_offset.
+    return out
 
 
 def debug_info(sources, functions):
@@ -279,18 +362,10 @@ def debug_info(sources, functions):
     types = {}
     for fn in functions:
         for binding in all_bindings(fn.scope):
-            key = type_key(binding)
-            if key not in types:
-                types[key] = info.tell()
-                info.put(2)
-                info.string(binding.type_name)
-                info.put(binding.encoding, binding.width)
+            write_type(info, types, type_key(binding))
 
-    locations = Section()
-    locations.word(0)
-    locations.word(5, 2)
-    locations.put(8, 0)
-    locations.word(0)  # No offset table. DIEs use DW_FORM_sec_offset.
+    locations = dwarf_list()
+    ranges = dwarf_list()
     for fn in functions:
         has_bindings = bool(fn.scope.bindings or fn.scope.children)
         info.put(3 if has_bindings else 7)
@@ -302,11 +377,12 @@ def debug_info(sources, functions):
         info.word(fn.end - fn.first)
         info.put(1, 0x56)  # DW_OP_reg6, x86-64 RBP
         if has_bindings:
-            write_scope(info, locations, types, fn.scope, subprogram=True)
+            write_scope(info, locations, ranges, types, fn.scope, subprogram=True)
     info.put(0)
     info.finish_length(0)
     locations.finish_length(0)
-    return info, locations
+    ranges.finish_length(0)
+    return info, locations, ranges
 
 
 def debug_frames(functions):
@@ -358,20 +434,41 @@ def debug_frames(functions):
     return out
 
 
+def check_ranges(ranges, parent):
+    previous = -1
+    containing = iter(parent)
+    outer = next(containing, None)
+    for begin, end in ranges:
+        while outer is not None and outer[1] <= begin:
+            outer = next(containing, None)
+        if previous > begin or outer is None or not outer[0] <= begin < end <= outer[1]:
+            raise ValueError("invalid or overlapping native debug ranges")
+        previous = end
+
+
+def scope_ranges(scope):
+    return scope.ranges or ((scope.first, scope.end),)
+
+
 def validate_scope(scope, sources, parent, depth=0):
-    if depth > 128 or not parent.first <= scope.first < scope.end <= parent.end:
+    if depth > 128:
         raise ValueError("invalid native debug scope")
+    intervals = scope_ranges(scope)
+    check_ranges(intervals, parent)
     for binding in scope.bindings:
-        if (not scope.first <= binding.first < binding.end <= scope.end or
-                not 0 <= binding.file < len(sources) or binding.line < 1 or
-                binding.width not in (1, 2, 4, 8) or binding.displacement >= 0):
+        is_vector = binding.encoding == 0 and binding.width == 16 and binding.type_name in VECTOR_ELEMENTS
+        is_scalar = binding.encoding in (2, 4, 5, 7) and binding.width in (1, 2, 4, 8)
+        is_handle = binding.encoding == 256 and binding.width == 4 and binding.layout != 0
+        is_unit = binding.encoding == 128 and binding.width == 1 and binding.type_name == "Unit"
+        if (not 0 <= binding.file < len(sources) or binding.line < 1 or
+                not (is_vector or is_scalar or is_handle or is_unit) or binding.displacement >= 0):
             raise ValueError("invalid native debug binding")
-    previous = scope.first
+        locations = binding.ranges if binding.ranges is not None else ((binding.first, binding.end),)
+        check_ranges(locations, intervals)
+    children = sorted(interval for child in scope.children for interval in scope_ranges(child))
+    check_ranges(children, intervals)
     for child in scope.children:
-        if child.first < previous:
-            raise ValueError("overlapping native debug scopes")
-        validate_scope(child, sources, scope, depth + 1)
-        previous = child.end
+        validate_scope(child, sources, intervals, depth + 1)
 
 
 def debug_sections(sources, functions, text_size):
@@ -393,15 +490,18 @@ def debug_sections(sources, functions, text_size):
             if not pc <= rule.pc < fn.end:
                 raise ValueError("invalid native call frame rule address")
             pc = rule.pc
-        validate_scope(fn.scope, sources, fn)
-    info, locations = debug_info(sources, functions)
-    return {
+        validate_scope(fn.scope, sources, ((fn.first, fn.end),))
+    info, locations, ranges = debug_info(sources, functions)
+    sections = {
         ".debug_abbrev": abbreviations(),
         ".debug_info": info,
         ".debug_line": line_table(sources, functions),
         ".debug_loclists": locations,
         ".debug_frame": debug_frames(functions),
     }
+    if ranges.tell() > 12:
+        sections[".debug_rnglists"] = ranges
+    return sections
 
 
 class DebugElf:
@@ -518,8 +618,12 @@ class DebugRecords:
     def __init__(self, data):
         self.data = data
         self.offset = 0
-        if self.take(8) != b"DEWDBG01":
+        magic = self.take(8)
+        if magic not in (b"DEWDBG01", b"DEWDBG02"):
             raise ValueError("unrecognized Dew native debug model")
+        self.source_ranges = magic == b"DEWDBG02"
+        self.layout_namespace = hashlib.sha256(data).hexdigest()[:16] if self.source_ranges else ""
+        self.layouts = {}
         level = self.byte()
         if level not in (1, 2):
             raise ValueError("unrecognized Dew native debug level")
@@ -551,6 +655,56 @@ class DebugRecords:
             result.append(Source(self.string(), int.from_bytes(self.take(8), "little")))
         return result
 
+    def layout(self):
+        key, kind, size = self.words(3)
+        name = self.string()
+        count, = self.words(1)
+        if key == 0 or kind not in (1, 2, 3) or size > 1024 or size % 4 or count > 256:
+            raise ValueError("invalid Dew aggregate type")
+        if kind == 2 and (not name or not count or size < 4) or kind != 2 and count != 1:
+            raise ValueError("invalid Dew aggregate form count")
+        forms = []
+        for _ in range(count):
+            form = self.string()
+            fields, = self.words(1)
+            if fields > 256 or (bool(form) != (kind == 2)):
+                raise ValueError("invalid Dew aggregate fields")
+            members = []
+            end = 4 if kind == 2 else 0
+            for index in range(fields):
+                field_name = self.string() or str(index)
+                offset, encoding, width, nested, flags = self.words(5)
+                if (offset < end or offset % 4 or width > size - offset or
+                        flags not in (0, 1) or flags and (width != 4 or nested == 0) or
+                        (encoding == 0) != bool(nested) or
+                        encoding not in (0, 2, 4, 5, 7, 128, 257) or (not nested and width not in (1, 2, 4, 8))):
+                    raise ValueError("invalid Dew aggregate field layout")
+                members.append({"name": field_name, "offset": offset, "encoding": encoding,
+                                "size": width, "type": nested, "indirect": bool(flags)})
+                end = offset + width
+            forms.append({"name": form, "fields": members})
+        layout = {"name": name, "kind": kind, "size": size, "forms": forms}
+        if self.layouts.setdefault(key, layout) != layout:
+            raise ValueError("conflicting layouts for one Dew type identity")
+
+    def layout_section(self, functions):
+        for fn in functions:
+            for binding in all_bindings(fn.scope):
+                if binding.layout and binding.layout not in self.layouts:
+                    raise ValueError("Dew local references a missing aggregate type")
+        for layout in self.layouts.values():
+            for form in layout["forms"]:
+                for field in form["fields"]:
+                    if field["type"]:
+                        nested = self.layouts.get(field["type"])
+                        if nested is None or (not field["indirect"] and nested["size"] != field["size"]):
+                            raise ValueError("Dew aggregate references an incompatible member type")
+        if not self.layouts:
+            return None
+        section = Section()
+        section.data.extend(encode_types(self.layout_namespace, self.layouts))
+        return section
+
     def function(self, linkage_names):
         if self.byte() != 2:
             raise ValueError("expected a Dew debug function record")
@@ -558,7 +712,7 @@ class DebugRecords:
         name = self.string()
         if first not in linkage_names:
             raise ValueError(f"missing native function symbol for {name}")
-        lines, bindings, unwind = [], [], []
+        lines, bindings, unwind, anchors, changes = [], [], [], [], {}
         while self.offset < len(self.data) and self.data[self.offset] != 2:
             tag = self.byte()
             if tag == 3:
@@ -568,19 +722,54 @@ class DebugRecords:
                 lines.append(Line(pc, source, row, column, bool(flags & 1), bool(flags & 2), bool(flags & 4)))
             elif tag == 4:
                 binding_name, type_name = self.string(), self.string()
-                width, encoding, source, row, begin, stop, bias, role = self.words(8)
+                width, encoding, source, row, begin = self.words(5)
+                if self.source_ranges:
+                    visible, limit = self.words(2)
+                    stop = end
+                else:
+                    stop, = self.words(1)
+                bias, role = self.words(2)
                 if role not in (0, 1):
                     raise ValueError("unrecognized Dew debug binding role")
                 displacement = bias - (1 << 32) if bias & (1 << 31) else bias
-                bindings.append(Binding(binding_name, type_name, width, encoding, source, row,
-                                        begin, stop, displacement, bool(role)))
+                if self.source_ranges:
+                    key, shape = self.words(2)
+                    if (encoding == 256) != bool(shape):
+                        raise ValueError("invalid Dew aggregate binding reference")
+                    if shape:
+                        type_name = f"DewHandle_{self.layout_namespace}_{shape}"
+                    binding = Binding(binding_name, type_name, width, encoding, source, row,
+                                      begin, stop, displacement, bool(role), layout=shape)
+                    bindings.append((key, binding, visible, limit))
+                else:
+                    bindings.append(Binding(binding_name, type_name, width, encoding, source, row,
+                                            begin, stop, displacement, bool(role)))
             elif tag == 5:
                 rule = CfaRule(*self.words(4))
                 if rule.pc != end or rule.operation != 0x0B:
                     unwind.append(rule)
+            elif tag == 6 and self.source_ranges:
+                pc, position = self.words(2)
+                if not first <= pc <= end or anchors and pc < anchors[-1][0]:
+                    raise ValueError("invalid native source anchor address")
+                if anchors and pc == anchors[-1][0]:
+                    anchors[-1] = pc, position
+                else:
+                    anchors.append((pc, position))
+            elif tag == 7 and self.source_ranges:
+                pc, key = self.words(2)
+                history = changes.setdefault(key, [])
+                if not first <= pc <= end or history and pc <= history[-1]:
+                    raise ValueError("invalid native binding write address")
+                history.append(pc)
+            elif tag == 8 and self.source_ranges:
+                self.layout()
             else:
                 raise ValueError(f"unrecognized Dew debug record {tag}")
-        scope = binding_scopes(first, end, bindings)
+        if self.source_ranges:
+            scope = source_scopes(first, end, bindings, anchors, changes)
+        else:
+            scope = binding_scopes(first, end, bindings)
         return Function(name, linkage_names[first], file, line, first, end, lines, scope, unwind)
 
 
@@ -607,6 +796,68 @@ def binding_scopes(first, end, bindings):
     return root
 
 
+def binding_locations(binding, ranges, changes):
+    locations = []
+    for begin, end in ranges:
+        begin = max(begin, binding.first)
+        if begin >= end:
+            continue
+        writes = changes[bisect_right(changes, begin):bisect_left(changes, end)]
+        locations.extend(zip((begin, *writes), (*writes, end), strict=True))
+    return replace(binding, ranges=tuple(locations))
+
+
+def source_scopes(first, end, declarations, anchors, changes):
+    root = Scope(first, end)
+    locals_ = []
+    keys = set()
+    for key, binding, visible, limit in declarations:
+        if key in keys:
+            raise ValueError("duplicate native binding identity")
+        keys.add(key)
+        if binding.first != 0xFFFFFFFF and not first <= binding.first <= end:
+            raise ValueError(f"invalid initialization address for {binding.name}")
+        if binding.parameter:
+            root.bindings.append(binding_locations(binding, ((first, end),), changes.get(key, ())))
+        elif visible < limit:
+            locals_.append((key, binding, visible, limit))
+    if changes.keys() - keys:
+        raise ValueError("native binding write refers to an unknown declaration")
+    if not locals_ or not anchors:
+        return root
+
+    # A machine interval has one lexical environment. Put declarations into
+    # nested DWARF blocks so the debugger can distinguish shadowed names and
+    # can omit declarations while their initializer is still executing.
+    blocks = {(): (root, [])}
+    stops = anchors[1:] + [(end, 0)]
+    for (pc, position), (stop, _) in zip(anchors, stops, strict=True):
+        if pc == stop:
+            continue
+        environment = ()
+        for index, (_, _, visible, limit) in enumerate(locals_):
+            if not visible <= position < limit:
+                continue
+            inner = environment + (index,)
+            if inner not in blocks:
+                child = Scope(pc, stop)
+                blocks[environment][0].children.append(child)
+                blocks[inner] = child, []
+            child, intervals = blocks[inner]
+            if child.end == pc and intervals:
+                intervals[-1] = intervals[-1][0], stop
+            else:
+                intervals.append((pc, stop))
+            child.end = stop
+            environment = inner
+    for environment, (child, intervals) in blocks.items():
+        if environment:
+            key, binding, _, _ = locals_[environment[-1]]
+            child.ranges = tuple(intervals)
+            child.bindings.append(binding_locations(binding, intervals, changes.get(key, ())))
+    return root
+
+
 def materialize_dwarf(data):
     elf = DebugElf(data)
     index = elf.by_name.get(".dew.debug")
@@ -622,4 +873,7 @@ def materialize_dwarf(data):
     if not functions and not text_size:
         return data
     elf.sections[index][2] |= 0x80000000  # SHF_EXCLUDE, the link uses standard DWARF.
-    return elf.extend(debug_sections(sources, functions, text_size))
+    sections = debug_sections(sources, functions, text_size)
+    if layouts := records.layout_section(functions):
+        sections[".debug_dew_types"] = layouts
+    return elf.extend(sections)
