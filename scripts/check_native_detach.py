@@ -1,4 +1,4 @@
-"""Check stock LLDB detach against a C control with two blocking host calls."""
+"""Check stock LLDB detach with two blocking host calls."""
 
 import argparse
 from pathlib import Path
@@ -10,7 +10,9 @@ from threading import Thread
 
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import wait_marker
-from link_checked_desktop import macos_sdk, sign_macos_debug_target
+from check_macho_debug import SOURCE_SETTINGS
+from link_checked_desktop import link_macos_objects, macos_sdk, sign_macos_debug_target
+from self_host_matrix import native_host_arch
 
 
 SOURCE = """
@@ -40,7 +42,7 @@ def release(target):
     target.stdin.flush()
 
 
-def detach(lldb, program, packets, breakpoint):
+def detach(lldb, program, packets, *, breakpoint=None, settings=()):
     child = (program,)
     if sys.platform == "linux":
         grant = ("import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1),0,0,0); "
@@ -49,9 +51,10 @@ def detach(lldb, program, packets, breakpoint):
     with subprocess.Popen(child, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as target:
         try:
             wait_marker(target)
-            commands = [f'log enable -f "{packets}" gdb-remote packets', f"process attach --pid {target.pid}"]
+            commands = [f'log enable -f "{packets}" gdb-remote packets', *settings,
+                        f"process attach --pid {target.pid}"]
             if breakpoint:
-                commands.extend(("breakpoint set --name source_stop", "continue"))
+                commands.extend((breakpoint, "continue"))
             commands.append("process detach")
             flags = [part for command in commands for part in ("-o", command)]
             with subprocess.Popen((lldb, "--batch", "--no-lldbinit", program, *flags),
@@ -95,14 +98,18 @@ def detach(lldb, program, packets, breakpoint):
         finally:
             if target.poll() is None:
                 target.kill()
-    print(f"Stock LLDB detached at {'the breakpoint' if breakpoint else 'attach entry'} and the target exited with 42")
+    print(f"Stock LLDB detached from {program.name} at {'the breakpoint' if breakpoint else 'attach entry'} "
+          "and the target exited with 42")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lldb", default="lldb")
     parser.add_argument("--clang", default="clang")
+    parser.add_argument("--dew-fixtures", type=Path, help="also replay staged Mach-O fixtures on macOS")
     args = parser.parse_args()
+    if args.dew_fixtures and sys.platform != "darwin":
+        parser.error("--dew-fixtures requires a macOS host")
     with tempfile.TemporaryDirectory(prefix="dew-detach-control-") as temporary:
         work = Path(temporary).resolve()
         source = work / "control.c"
@@ -112,8 +119,18 @@ def main():
         run(args.clang, *sdk, "-g", "-O0", source, "-o", program)
         if sys.platform == "darwin":
             sign_macos_debug_target(program, work)
-        detach(args.lldb, program, work / "entry.log", breakpoint=False)
-        detach(args.lldb, program, work / "breakpoint.log", breakpoint=True)
+        detach(args.lldb, program, work / "entry.log")
+        detach(args.lldb, program, work / "breakpoint.log", breakpoint="breakpoint set --name source_stop")
+        if args.dew_fixtures:
+            arch = native_host_arch()
+            directory = args.dew_fixtures / f"macos-{arch}" / "bootstrap" / "attach-wait.objects"
+            program = work / "attach-wait"
+            link_macos_objects(args, arch, macos_sdk(None), sorted(directory.glob("*.obj")), program)
+            sign_macos_debug_target(program, work)
+            run("xcrun", "dsymutil", program)
+            detach(args.lldb, program, work / "dew-entry.log")
+            detach(args.lldb, program, work / "dew-breakpoint.log",
+                   breakpoint="breakpoint set --file attach_wait.dew --line 5", settings=SOURCE_SETTINGS)
 
 
 if __name__ == "__main__":
