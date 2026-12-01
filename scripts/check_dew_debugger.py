@@ -80,7 +80,7 @@ def breakpoints(client, file, *items):
 
 def start(client):
     client.request("configurationDone")
-    client.event("process")
+    return client.event("process")
 
 
 def stopped(client, reason):
@@ -214,12 +214,17 @@ def source_steps(program, source_map=()):
         finish(client, 75)
 
 
-def statement_steps(program, source_map=()):
+def statement_steps(program, source_map=(), *, execute=True):
     source = "statement_steps.dew"
     with adapter() as (_, client):
         prepare(client, program, sourceMap=list(source_map))
         point, = breakpoints(client, source, {"line": 7, "column": 5})
         expect((point["verified"], point["column"]), (True, 5))
+        locations = client.request("breakpointLocations", source={"path": str(SOURCES / source)}, line=7)
+        expect(locations["breakpoints"], [{"line": 7, "column": column} for column in (5, 23, 45, 65)])
+        if not execute:
+            client.request("disconnect")
+            return
         start(client)
         thread = stopped(client, "breakpoint")["threadId"]
 
@@ -270,12 +275,14 @@ def statement_steps(program, source_map=()):
         finish(client, 42)
 
 
-def generic_breakpoints(program, source_map=()):
+def generic_breakpoints(program, source_map=(), *, execute=True, restart=False):
     source = "generic_breakpoints.dew"
     with adapter() as (_, client):
         prepare(client, program, sourceMap=list(source_map))
-        blank, generic = breakpoints(client, source, 5, 2)
+        blank, generic, missing_column = breakpoints(client, source, 5, {"line": 2, "column": 5},
+                                                      {"line": 2, "column": 100})
         expect((blank["verified"], blank["line"], generic["verified"]), (False, 5, True))
+        expect(missing_column["verified"], False)
         if "no executable Dew location" not in blank.get("message", ""):
             raise AssertionError(blank)
         wrong = client.request("setBreakpoints", source={"path": str(SOURCES / "missing" / source)},
@@ -283,13 +290,25 @@ def generic_breakpoints(program, source_map=()):
         expect(wrong[0]["verified"], False)
         response = client.request("dewdrop/breakpointInstances", breakpointId=generic["id"])
         expect(response["totalInstances"], 2)
-        expect([location["line"] for location in response["instances"]], [2, 2])
+        expect([(location["line"], location["column"]) for location in response["instances"]],
+               [(2, 5), (2, 5)])
         expect(len({location["id"] for location in response["instances"]}), 2)
         expect(len({tuple(location["parameterTypes"]) for location in response["instances"]}), 2)
         page = client.request("dewdrop/breakpointInstances", breakpointId=generic["id"], start=1, count=1)
         expect(page["instances"], response["instances"][1:])
-        start(client)
+        if not execute:
+            client.request("disconnect")
+            return
+        original = start(client)["systemProcessId"]
         first = stopped(client, "breakpoint")
+        if restart:
+            expect(first["hitBreakpointIds"], [generic["id"]])
+            expect(expression(client, "input"), "7")
+            client.request("restart")
+            fresh = client.event("process")["systemProcessId"]
+            if fresh == original:
+                raise AssertionError("restart reused the Dew process")
+            first = stopped(client, "breakpoint")
         thread = first["threadId"]
         expect(first["hitBreakpointIds"], [generic["id"]])
         expect(expression(client, "input"), "7")

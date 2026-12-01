@@ -6,7 +6,7 @@ import struct
 from debug_runtime_layout import SYMBOL
 from dew_debug_runtime import ArrayValue, InspectionError, Runtime
 from dew_debug_types import VECTOR_ELEMENTS, handle_type, read_type_tables, scalar
-from native_image import debug_image
+from native_image import debug_image, pe_columns
 
 from .evaluate import EvaluationError, Value
 
@@ -49,8 +49,10 @@ class Inspector:
         self.lldb = lldb
         self.target = target
         self.program = Path(program)
-        self.host, self.machine, layouts = debug_image(self.program.read_bytes())
+        image = self.program.read_bytes()
+        self.host, self.machine, layouts = debug_image(image)
         self.layouts = read_type_tables(layouts)
+        self.columns = pe_columns(image) if self.host == "windows" else {}
         self.reads = 0
         self.bytes_read = 0
         self.read_limit = 0

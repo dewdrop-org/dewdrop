@@ -11,13 +11,13 @@ import tempfile
 from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, hardware_fault, mismatched_attach,
-                                output_bytes, source_values, task_steps)
+from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, generic_breakpoints, hardware_fault,
+                                mismatched_attach, output_bytes, source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from check_native_values import VALUES, cli_values, dap_values
 from debug_runtime_layout import MAGIC
-from native_image import debug_image
+from native_image import debug_image, pe_columns
 from link_native import FORMATS, ROOT
 from native_link import C_FLAGS
 from self_host_matrix import native_host_arch, native_host_os
@@ -34,6 +34,8 @@ def cases(kind):
     fixtures = {
         "debuggee": (MAIN, BUMP),
         "source-values": (VALUES,),
+        "statement-steps": (SOURCES / "statement_steps.dew",),
+        "generic-breakpoints": (SOURCES / "generic_breakpoints.dew",),
         "checked-values": (SOURCES / "runtime_values.dew",),
         "checked-failure": (SOURCES / "failure.dew",),
     }
@@ -85,8 +87,11 @@ def check(args, kind, artifacts, work, target, execute):
     for name in cases(kind):
         program = unpack_bundle(artifacts / f"{name}.zip", work / name, target)
         verify_desktop(args, program, "windows", FORMATS[target][0])
-        if MAGIC not in program.read_bytes():
+        image = program.read_bytes()
+        if MAGIC not in image:
             raise AssertionError(f"{name} has no linked PE inspection descriptor")
+        if not pe_columns(image):
+            raise AssertionError(f"{name} has no linked Dew statement columns")
         programs[name] = program
     program = programs["debuggee"]
     pdb = run(args.pdbutil, "dump", "-summary", "-symbols", "-types", "-l", program.with_suffix(".pdb"),
@@ -124,7 +129,10 @@ def check(args, kind, artifacts, work, target, execute):
     stops = lldb(args, scalar_program, "breakpoint set -f values.dew -l 23")
     if " at values.dew:23" not in stops:
         raise AssertionError(stops)
+    statement_steps(programs["statement-steps"], SOURCE_MAP, execute=execute)
+    generic_breakpoints(programs["generic-breakpoints"], SOURCE_MAP, execute=execute, restart=True)
     if execute:
+        source_steps(program, SOURCE_MAP)
         cli_values(args.lldb, scalar_program, settings=SOURCE_SETTINGS, windows=True)
         dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS, windows=True)
         source_values(scalar_program, SOURCE_MAP)

@@ -13,8 +13,9 @@ from build_debug import package, verify_desktop
 from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, failure, hardware_fault,
-                                mismatched_attach, output_bytes, source_values, task_steps)
+from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, failure, generic_breakpoints,
+                                hardware_fault, mismatched_attach, output_bytes, source_steps, source_values,
+                                statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from check_native_values import VALUES, cli_values, dap_values
@@ -36,6 +37,8 @@ def cases(kind):
     fixtures = {
         "debuggee": (MAIN, BUMP),
         "source-values": (VALUES,),
+        "statement-steps": (SOURCES / "statement_steps.dew",),
+        "generic-breakpoints": (SOURCES / "generic_breakpoints.dew",),
         "checked-values": (SOURCES / "runtime_values.dew",),
         "checked-failure": (SOURCES / "failure.dew",),
     }
@@ -167,6 +170,8 @@ def check(args, work, artifacts, kind, arch, native):
     stops = static_stops(args, scalar_program, "breakpoint set -f values.dew -l 23")
     if " at values.dew:23" not in stops:
         raise AssertionError(stops)
+    statement_steps(programs["statement-steps"], SOURCE_MAP, execute=native)
+    generic_breakpoints(programs["generic-breakpoints"], SOURCE_MAP, execute=native)
     if kind == "bootstrap":
         callback = programs["bridge-callback"]
         attach = programs["attach-wait"]
@@ -182,6 +187,7 @@ def check(args, work, artifacts, kind, arch, native):
     if native:
         cli_check(args.lldb, program, settings=SOURCE_SETTINGS)
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
+        source_steps(program, SOURCE_MAP)
         cli_values(args.lldb, scalar_program, settings=SOURCE_SETTINGS)
         dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS)
         source_values(scalar_program, SOURCE_MAP)

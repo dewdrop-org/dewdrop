@@ -2,6 +2,7 @@
 
 import struct
 
+from codeview import COLUMN_MAGIC, COLUMN_SECTION
 from link_native import object_sections
 
 
@@ -35,7 +36,7 @@ def mach_layout(data, commands, length):
     return b""
 
 
-def pe_layout(data, header):
+def pe_section(data, header, wanted):
     machine, count, _, _, _, optional, characteristics = struct.unpack_from("<HHIIIHH", data, header + 4)
     if machine not in PE_MACHINES or not characteristics & 2 or optional < 2:
         raise ValueError("unsupported Windows executable")
@@ -45,11 +46,34 @@ def pe_layout(data, header):
     file_bytes(data, sections, count * 40)
     for offset in range(sections, sections + count * 40, 40):
         name, extent, _, raw_size, first = struct.unpack_from("<8sIIII", data, offset)
-        if name.rstrip(b"\0") == b".dewdbg":
+        if name.rstrip(b"\0") == wanted:
             if extent > raw_size:
-                raise ValueError("truncated Dew layout in Windows image")
+                raise ValueError("truncated Dew section in Windows image")
             return PE_MACHINES[machine], file_bytes(data, first, extent)
     return PE_MACHINES[machine], b""
+
+
+def pe_columns(data):
+    header, = struct.unpack_from("<I", data, 60)
+    _, contents = pe_section(data, header, COLUMN_SECTION.encode("ascii"))
+    if len(contents) > 16 * 1024 * 1024:
+        raise ValueError("Dew column table exceeds its size limit")
+    columns = {}
+    offset = 0
+    while offset < len(contents):
+        if len(contents) - offset < 12:
+            raise ValueError("truncated Dew column header")
+        magic, count = struct.unpack_from("<8sI", contents, offset)
+        offset += 12
+        end = offset + count * 8
+        if magic != COLUMN_MAGIC or not count or end > len(contents):
+            raise ValueError("invalid Dew column table extent")
+        for address, column in struct.iter_unpack("<II", memoryview(contents)[offset:end]):
+            if not address or not 0 < column < 65536 or address in columns:
+                raise ValueError("invalid Dew column table entry")
+            columns[address] = column
+        offset = end
+    return columns
 
 
 def debug_image(data):
@@ -68,7 +92,7 @@ def debug_image(data):
         if data.startswith(b"MZ"):
             header, = struct.unpack_from("<I", data, 60)
             if file_bytes(data, header, 4) == b"PE\0\0":
-                machine, layout = pe_layout(data, header)
+                machine, layout = pe_section(data, header, b".dewdbg")
                 return "windows", machine, layout
     except struct.error as error:
         raise ValueError("truncated native image header") from error

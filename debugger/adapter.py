@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from queue import Empty, Queue
+import json
 import os
 import re
 import subprocess
@@ -164,6 +165,8 @@ class Adapter:
         self.target = None
         self.process = None
         self.inspector = None
+        self.column_module = None
+        self.column_resolver_loaded = False
         self.runtime_ready = False
         self.handles = Handles()
         self.source_handles = {}
@@ -251,6 +254,7 @@ class Adapter:
             module = self.target.GetModuleAtIndex(0)
             if module.GetNumCompileUnits() == 0:
                 raise ValueError("no matching source symbols were loaded for this executable")
+            self.column_module = module if self.inspector.columns else None
             if not self.owns_process:
                 self.attach_identity = module.GetUUIDString()
                 if not self.attach_identity:
@@ -449,7 +453,7 @@ class Adapter:
             line = location.GetAddress().GetLineEntry()
             if line.IsValid():
                 result.update(verified=True, line=self.out_line(line.GetLine()),
-                              column=self.out_column(line.GetColumn()), source=self.make_source(line.GetFileSpec()))
+                              column=self.out_column(self.line_column(line)), source=self.make_source(line.GetFileSpec()))
                 break
         if not result["verified"] and requested is None and bp.GetNumLocations():
             result["verified"] = True
@@ -502,16 +506,50 @@ class Adapter:
 
     def source_breakpoints(self, arguments, _):
         path = self.source_path(arguments["source"])
+        statements = None
 
         def make(spec):
+            nonlocal statements
             row = self.in_line(spec)
             column = spec.get("column")
             source = self.lldb.SBFileSpec(path)
             position = 0 if column is None else integer(spec, "column", low=self.column_base) - self.column_base + 1
+            if position and self.column_module is not None:
+                if statements is None:
+                    statements = {}
+                    for line in self.source_lines((self.column_module,), path, 1, (1 << 31) - 1):
+                        statement = (line.GetLine(), self.line_column(line))
+                        address = line.GetStartAddress()
+                        statements.setdefault(statement, {})[address.GetFileAddress()] = address
+                if addresses := statements.get((row, position)):
+                    return self.column_breakpoint(addresses), row
             return self.target.BreakpointCreateByLocation(source, row, position, 0,
                                                           self.lldb.SBFileSpecList(), False), row
 
         return self.replace_breakpoints(path, arguments.get("breakpoints", []), make)
+
+    def column_breakpoint(self, addresses):
+        if len(addresses) == 1:
+            return self.target.BreakpointCreateBySBAddress(next(iter(addresses.values())))
+        if not self.column_resolver_loaded:
+            library = Path(__file__).with_name("windows_breakpoints.py").as_posix()
+            if any(char in library for char in '"`\r\n'):
+                raise RequestError("invalid Dew breakpoint resolver path")
+            result = self.lldb.SBCommandReturnObject()
+            self.debugger.GetCommandInterpreter().HandleCommand(f'command script import "{library}"', result)
+            if not result.Succeeded():
+                raise RequestError(result.GetError() or "LLDB could not load the Dew breakpoint resolver")
+            self.column_resolver_loaded = True
+        data = self.lldb.SBStructuredData()
+        self.require_status(data.SetFromJSON(json.dumps({"module": self.column_module.GetUUIDString(),
+                                                        "addresses": sorted(addresses)})),
+                            "LLDB could not configure the Dew breakpoint resolver")
+        point = self.target.BreakpointCreateFromScript("windows_breakpoints.Resolver", data,
+                                                       self.lldb.SBFileSpecList(), self.lldb.SBFileSpecList())
+        if point.IsValid() and point.GetNumLocations() != len(addresses):
+            self.target.BreakpointDelete(point.GetID())
+            raise RequestError("LLDB could not register all Dew breakpoint locations")
+        return point
 
     def function_breakpoints(self, arguments, _):
         def make(spec):
@@ -544,7 +582,7 @@ class Adapter:
                                           for i in range(min(parameters.GetSize(), 16))]
             line = address.GetLineEntry()
             if line.IsValid():
-                instance.update(line=self.out_line(line.GetLine()), column=self.out_column(line.GetColumn()),
+                instance.update(line=self.out_line(line.GetLine()), column=self.out_column(self.line_column(line)),
                                 source=self.make_source(line.GetFileSpec()))
             instances.append(instance)
         return {"instances": instances, "totalInstances": total}
@@ -579,6 +617,16 @@ class Adapter:
 
     def out_column(self, column):
         return max(0, column - 1 + self.column_base)
+
+    def line_column(self, line):
+        column = line.GetColumn()
+        if column or self.column_module is None or not line.IsValid():
+            return column
+        start = line.GetStartAddress()
+        if start.GetModule().GetUUIDString() != self.column_module.GetUUIDString():
+            return 0
+        base = self.column_module.GetObjectFileHeaderAddress().GetFileAddress()
+        return self.inspector.columns.get(start.GetFileAddress() - base, 0)
 
     def make_source(self, file):
         if not file.IsValid() or not file.fullpath:
@@ -627,6 +675,18 @@ class Adapter:
                            "version": module.GetUUIDString() or ""})
         return {"modules": result, "totalModules": total}
 
+    def source_lines(self, modules, path, first, last):
+        local = Path(path)
+        for module in modules:
+            for unit in module.compile_unit_iter():
+                for index in range(unit.GetNumLineEntries()):
+                    line = unit.GetLineEntryAtIndex(index)
+                    if not first <= line.GetLine() <= last:
+                        continue
+                    source = line.GetFileSpec().fullpath
+                    if source and Path(self.source_map.local(source)) == local:
+                        yield line
+
     def breakpoint_locations(self, arguments, _):
         self.require_target()
         path = self.source_path(arguments["source"])
@@ -634,14 +694,8 @@ class Adapter:
         last = self.in_line(arguments, "endLine") if "endLine" in arguments else first
         if last < first or last - first > 256:
             raise RequestError("breakpoint location range exceeds its limit")
-        locations = set()
-        for module in self.target.module_iter():
-            for unit in module.compile_unit_iter():
-                for index in range(unit.GetNumLineEntries()):
-                    line = unit.GetLineEntryAtIndex(index)
-                    source = line.GetFileSpec().fullpath
-                    if first <= line.GetLine() <= last and source and self.source_map.local(source) == path:
-                        locations.add((self.out_line(line.GetLine()), self.out_column(line.GetColumn())))
+        locations = {(self.out_line(line.GetLine()), self.out_column(self.line_column(line)))
+                     for line in self.source_lines(self.target.module_iter(), path, first, last)}
         return {"breakpoints": [{"line": line, "column": column} for line, column in sorted(locations)]}
 
     def engine_thread(self, arguments):
@@ -675,7 +729,7 @@ class Adapter:
                     name = name.removeprefix("dw_")
             info = {"id": self.handles.put("frame", frame), "name": name,
                     "line": self.out_line(line.GetLine()) if line.IsValid() else 0,
-                    "column": self.out_column(line.GetColumn()) if line.IsValid() else 0}
+                    "column": self.out_column(self.line_column(line)) if line.IsValid() else 0}
             if line.IsValid():
                 info["source"] = self.make_source(line.GetFileSpec())
             if not user_frame:
@@ -873,10 +927,9 @@ class Adapter:
         path = self.source_map.local(line.GetFileSpec().fullpath or "").replace("\\", "/")
         return path.endswith((".dew", ".dw")) and (self.include_runtime or "/runtime/checked/" not in path)
 
-    @staticmethod
-    def position(frame):
+    def position(self, frame):
         line = frame.GetLineEntry()
-        return frame.GetCFA(), line.GetFileSpec().fullpath, line.GetLine(), line.GetColumn()
+        return frame.GetCFA(), line.GetFileSpec().fullpath, line.GetLine(), self.line_column(line)
 
     def watch_statement_locations(self, thread, frame):
         # LLDB's native stepping can traverse all the entries on one source
@@ -956,7 +1009,7 @@ class Adapter:
             return {"targets": []}
         # Debug locations use UTF-16 columns. Start at this statement, even
         # when another action shares the line or the spawn spans several lines.
-        offset = 2 * max(0, line.GetColumn() - 1)
+        offset = 2 * max(0, self.line_column(line) - 1)
         statement = lines[row].encode("utf-16-le")[offset:].decode("utf-16-le", errors="ignore")
         if not statement.strip():
             return {"targets": []}

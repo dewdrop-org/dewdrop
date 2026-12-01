@@ -17,6 +17,8 @@ S_LOCAL = 0x113E
 S_DEFRANGE_REGISTER_REL = 0x1145
 DEBUG_S_SYMBOLS = 0xF1
 DEBUG_S_LINES = 0xF2
+COLUMN_MAGIC = b"DEWCOL01"
+COLUMN_SECTION = ".dewcol"
 LF_ENUMERATE = 0x1502
 LF_ARRAY = 0x1503
 LF_STRUCTURE = 0x1505
@@ -217,3 +219,14 @@ class CodeView:
         yield ".cv_filechecksums"
         yield ".cv_stringtable"
         yield from self.types.assembly(self.assembly_bytes)
+        # LLDB's NativePDB line reader omits CodeView columns.
+        columns = [(line.pc, line.column) for fn in self.functions for line in fn.lines
+                   if line.statement and line.column]
+        if columns:
+            yield f'.section {COLUMN_SECTION},"dr"'
+            yield ".p2align 2"
+            yield from self.assembly_bytes(COLUMN_MAGIC)
+            yield f".long {len(columns)}"
+            for address, column in columns:
+                yield f".rva {self.point(address)}"
+                yield f".long {column}"
