@@ -1,6 +1,7 @@
 """Build and verify the 100% self-hosted Dew debugger core (ll-dew-b) across native, AArch64, and Wasmtime."""
 
 import argparse
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,6 +28,196 @@ def compile_dew(compiler, target, extra_flags, sources, output):
         res = subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=subprocess.PIPE, timeout=60)
     if res.returncode != 0 or res.stderr:
         raise RuntimeError(f"build/dewdrop-dew failed ({res.returncode}): {res.stderr.decode(errors='replace')}")
+
+
+class DapClient:
+    """Minimal DAP stdio test client for driving the self-hosted ll-dew-b binary."""
+
+    def __init__(self, binary):
+        self.proc = subprocess.Popen(
+            [str(binary)], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        self.seq = 0
+        self.events = []
+
+    def send(self, command, arguments=None):
+        self.seq += 1
+        msg = {"seq": self.seq, "type": "request", "command": command}
+        if arguments is not None:
+            msg["arguments"] = arguments
+        body = json.dumps(msg, separators=(",", ":")).encode("utf-8")
+        frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+        self.proc.stdin.write(frame)
+        self.proc.stdin.flush()
+        return self.seq
+
+    def read_msg(self):
+        headers = {}
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                stderr = self.proc.stderr.read().decode(errors="replace")
+                raise AssertionError(f"unexpected EOF from ll-dew-b DAP server (stderr={stderr!r})")
+            if line == b"\r\n":
+                break
+            key, val = line.decode("ascii").split(":", 1)
+            headers[key.strip().lower()] = val.strip()
+        length = int(headers["content-length"])
+        data = self.proc.stdout.read(length)
+        if len(data) != length:
+            raise AssertionError(f"short DAP body: got {len(data)}, expected {length}")
+        return json.loads(data.decode("utf-8"))
+
+    def request(self, command, arguments=None):
+        req_seq = self.send(command, arguments)
+        while True:
+            msg = self.read_msg()
+            if msg.get("type") == "event":
+                self.events.append(msg)
+                continue
+            if msg.get("type") == "response" and msg.get("request_seq") == req_seq:
+                return msg
+            raise AssertionError(f"unexpected DAP message while awaiting seq {req_seq}: {msg!r}")
+
+    def wait_event(self, name):
+        for i, ev in enumerate(self.events):
+            if ev.get("event") == name:
+                return self.events.pop(i)
+        while True:
+            msg = self.read_msg()
+            if msg.get("type") == "event":
+                if msg.get("event") == name:
+                    return msg
+                self.events.append(msg)
+            else:
+                raise AssertionError(f"unexpected non-event while awaiting {name}: {msg!r}")
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        rc = self.proc.wait(timeout=10)
+        stderr = self.proc.stderr.read().decode(errors="replace")
+        return rc, stderr
+
+
+def run_live_dap_checks(dap_bin, probe_dbg, probe_rt):
+    # Session 1: multi-file main.dew + bump.dew (2 BP hits, unwound caller, in_tape_reter, stale handles, setVariable)
+    c1 = DapClient(dap_bin)
+    try:
+        r_init = c1.request("initialize", {"linesStartAt1": True, "columnsStartAt1": True})
+        assert r_init["success"] and r_init["body"]["supportsSetVariable"] is False
+        c1.wait_event("initialized")
+
+        r_launch = c1.request("launch", {"program": str(probe_dbg.relative_to(ROOT))})
+        assert r_launch["success"], r_launch
+
+        r_bp = c1.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/bump.dew"},
+            "breakpoints": [{"line": 2}],
+        })
+        assert r_bp["success"] and len(r_bp["body"]["breakpoints"]) == 1
+        assert r_bp["body"]["breakpoints"][0]["verified"] is True
+        assert r_bp["body"]["breakpoints"][0]["line"] == 2
+
+        assert c1.request("configurationDone")["success"]
+        ev_stop1 = c1.wait_event("stopped")
+        assert ev_stop1["body"]["reason"] == "breakpoint"
+
+        # Non-goal command rejected cleanly (DAP-10)
+        r_setvar = c1.request("setVariable", {"variablesReference": 1, "name": "input", "value": "99"})
+        assert r_setvar["success"] is False
+
+        r_th = c1.request("threads")
+        assert r_th["success"] and r_th["body"]["threads"][0]["id"] == 1
+
+        r_st1 = c1.request("stackTrace", {"threadId": 1})
+        assert r_st1["success"] and len(r_st1["body"]["stackFrames"]) >= 2
+        f0, f1 = r_st1["body"]["stackFrames"][0], r_st1["body"]["stackFrames"][1]
+        assert f0["name"] == "bump" and f0["line"] == 2 and f0["source"]["path"].endswith("bump.dew"), f0
+        assert f1["name"] == "caller" and f1["line"] == 7 and f1["source"]["path"].endswith("main.dew"), f1
+
+        r_sc0 = c1.request("scopes", {"frameId": f0["id"]})
+        scope0 = r_sc0["body"]["scopes"][0]["variablesReference"]
+        v0 = {v["name"]: v for v in c1.request("variables", {"variablesReference": scope0})["body"]["variables"]}
+        assert v0["input"]["value"] == "8" and v0["input"]["type"] == "U32", v0
+
+        r_ev1 = c1.request("evaluate", {"frameId": f0["id"], "expression": "input * 2u32 + 1u32"})
+        assert r_ev1["success"] and r_ev1["body"]["result"] == "17" and r_ev1["body"]["type"] == "U32", r_ev1
+
+        r_sc1 = c1.request("scopes", {"frameId": f1["id"]})
+        scope1 = r_sc1["body"]["scopes"][0]["variablesReference"]
+        v1 = {v["name"]: v for v in c1.request("variables", {"variablesReference": scope1})["body"]["variables"]}
+        assert v1["index"]["value"] == "0", v1
+
+        r_ev_caller = c1.request("evaluate", {"frameId": f1["id"], "expression": "index + 10u32"})
+        assert r_ev_caller["success"] and r_ev_caller["body"]["result"] == "10", r_ev_caller
+
+        # Continue to hit #2
+        assert c1.request("continue", {"threadId": 1})["success"]
+        ev_stop2 = c1.wait_event("stopped")
+        assert ev_stop2["body"]["reason"] == "breakpoint"
+
+        # Stale handle from stop #1 must be rejected (DAP-05 / DAP-11)
+        assert c1.request("variables", {"variablesReference": scope0})["success"] is False
+
+        r_st2 = c1.request("stackTrace", {"threadId": 1})
+        f0_2 = r_st2["body"]["stackFrames"][0]
+        r_ev2 = c1.request("evaluate", {"frameId": f0_2["id"], "expression": "input * 2u32 + 1u32"})
+        assert r_ev2["success"] and r_ev2["body"]["result"] == "51", r_ev2
+
+        # Division by zero traps safely in in_tape_reter without touching target
+        assert c1.request("evaluate", {"frameId": f0_2["id"], "expression": "input / 0u32"})["success"] is False
+
+        # Continue to exit 75
+        assert c1.request("continue", {"threadId": 1})["success"]
+        ev_exit = c1.wait_event("exited")
+        assert ev_exit["body"]["exitCode"] == 75
+        c1.wait_event("terminated")
+        assert c1.request("disconnect")["success"]
+    finally:
+        rc, stderr = c1.close()
+    assert rc == 0, f"DAP session 1 exited {rc}: {stderr!r}"
+
+    # Session 2: checked-runtime inspection (runtime_values.dew: Ref<Array<U64>> paging + Ref<U64>)
+    c2 = DapClient(dap_bin)
+    try:
+        assert c2.request("initialize")["success"]
+        c2.wait_event("initialized")
+        assert c2.request("launch", {"program": str(probe_rt.relative_to(ROOT))})["success"]
+        r_bp = c2.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/runtime_values.dew"},
+            "breakpoints": [{"line": 8}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True
+        assert c2.request("configurationDone")["success"]
+        assert c2.wait_event("stopped")["body"]["reason"] == "breakpoint"
+
+        f0 = c2.request("stackTrace", {"threadId": 1})["body"]["stackFrames"][0]
+        assert f0["name"] == "inspect" and f0["line"] == 8
+        sc = c2.request("scopes", {"frameId": f0["id"]})["body"]["scopes"][0]["variablesReference"]
+        vs = {v["name"]: v for v in c2.request("variables", {"variablesReference": sc})["body"]["variables"]}
+        assert vs["data"]["value"] == "[len=142]" and vs["data"]["indexedVariables"] == 142 and vs["data"]["variablesReference"] > 0, vs
+        assert vs["first"]["value"] == "42", vs
+
+        p0 = c2.request("variables", {"variablesReference": vs["data"]["variablesReference"], "start": 0, "count": 4})["body"]["variables"]
+        assert [x["value"] for x in p0] == ["42", "9223372036854775809", "18446744073709551614", "18446744073709551614"], p0
+        p_tail = c2.request("variables", {"variablesReference": vs["data"]["variablesReference"], "start": 140, "count": 10})["body"]["variables"]
+        assert len(p_tail) == 2 and p_tail[1]["name"] == "[141]" and p_tail[1]["value"] == "18446744073709551614", p_tail
+
+        assert c2.request("continue", {"threadId": 1})["success"]
+        assert c2.wait_event("exited")["body"]["exitCode"] == 42
+        c2.wait_event("terminated")
+        assert c2.request("disconnect")["success"]
+    finally:
+        rc, stderr = c2.close()
+    assert rc == 0, f"DAP session 2 exited {rc}: {stderr!r}"
+
+    # Session 3: oversized Content-Length (1 MiB + 1) rejected immediately on header before any body bytes
+    res = subprocess.run([str(dap_bin)], cwd=ROOT, input=b"Content-Length: 1048577\r\n\r\n",
+                         capture_output=True, timeout=10)
+    assert res.returncode == 2, f"expected framing error exit 2 for >1 MiB header, got {res.returncode}"
 
 
 def main():
@@ -67,10 +258,24 @@ def main():
             raise AssertionError(f"native ll-dew-b CLI exited {res.returncode} (expected 0): {res.stderr!r}")
         print(f"  [ok] Linux x86-64 CLI startup self-check passed (exit=0, {cli_bin.stat().st_size} B)")
 
-        # 3. Linux AArch64 cross-compilation check
+        # 3. Linux AArch64 cross-compile + full zero-libc --debugger-host ELF link & audit
         arm64_o = work / "ll-dew-b-test-arm64.o"
         compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=test"], sources, arm64_o)
-        print(f"  [ok] Linux AArch64 cross-compile passed ({arm64_o.stat().st_size} B ELF64)")
+        arm64_live_o = work / "ll-dew-b-live-arm64.o"
+        arm64_live_bin = work / "ll-dew-b-live-arm64"
+        compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=live_debug", "-Ddebugger_host=true"], sources, arm64_live_o)
+        subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-aarch64",
+                        "--debugger-host", "--runtime-dew", str(args.compiler),
+                        str(arm64_live_o), str(arm64_live_bin)),
+                       cwd=ROOT, check=True, timeout=60)
+        from native_link import check_freestanding
+        readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
+        if readelf:
+            check_freestanding(
+                subprocess.check_output((readelf, "-l", "-d", str(arm64_live_bin))),
+                subprocess.check_output((readelf, "-sW", str(arm64_live_bin))),
+            )
+        print(f"  [ok] Linux AArch64 cross-compile + --debugger-host static ELF link passed ({arm64_live_bin.stat().st_size} B static zero-libc ARM64 ELF)")
 
         # 4. Wasm32-WASI compilation, validation, and Wasmtime execution
         wasm_obj = work / "ll-dew-b-test.wasm"
@@ -146,6 +351,36 @@ def main():
                     f"ll-dew-b live zero-LLDB ptrace debug exited {res.returncode} (expected 42): {res.stderr!r}"
                 )
             print(f"  [ok] ll-dew-b live zero-LLDB ptrace debugging of real Dew binaries passed (exit=42, {live_bin.stat().st_size} B static zero-libc ELF)")
+
+            # Live end-to-end stdio DAP server (-Dmode=dap -Ddebugger_host=true) on x86-64 (+ AArch64 link check!)
+            dap_o = work / "ll-dew-b-dap.o"
+            dap_bin = work / "ll-dew-b-dap"
+            compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=dap", "-Ddebugger_host=true"], sources, dap_o)
+            subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
+                            "--debugger-host", "--runtime-dew", str(args.compiler),
+                            str(dap_o), str(dap_bin)),
+                           cwd=ROOT, check=True, timeout=60)
+            if readelf:
+                check_freestanding(
+                    subprocess.check_output((readelf, "-l", "-d", str(dap_bin))),
+                    subprocess.check_output((readelf, "-sW", str(dap_bin))),
+                )
+            run_live_dap_checks(dap_bin, probe_dbg, probe_rt)
+            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed live multi-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+
+            arm64_dap_o = work / "ll-dew-b-dap-arm64.o"
+            arm64_dap_bin = work / "ll-dew-b-dap-arm64"
+            compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=dap", "-Ddebugger_host=true"], sources, arm64_dap_o)
+            subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-aarch64",
+                            "--debugger-host", "--runtime-dew", str(args.compiler),
+                            str(arm64_dap_o), str(arm64_dap_bin)),
+                           cwd=ROOT, check=True, timeout=60)
+            if readelf:
+                check_freestanding(
+                    subprocess.check_output((readelf, "-l", "-d", str(arm64_dap_bin))),
+                    subprocess.check_output((readelf, "-sW", str(arm64_dap_bin))),
+                )
+            print(f"  [ok] ll-dew-b Linux AArch64 stdio DAP static ELF link & audit passed ({arm64_dap_bin.stat().st_size} B static zero-libc ARM64 ELF)")
         finally:
             probe_dbg.unlink(missing_ok=True)
             probe_opt.unlink(missing_ok=True)
