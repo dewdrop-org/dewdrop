@@ -26,12 +26,12 @@ def main():
     args = parser.parse_args()
     if min(args.timeout, args.event_timeout) < 1:
         parser.error("--timeout and --event-timeout must be positive")
-    if (host, arch) != ("windows", "x86_64") and (host != "linux" or arch not in ("x86_64", "aarch64")):
-        parser.error("the VS Code smoke test requires Linux x86-64, Linux AArch64 or Windows x86-64")
+    if (host, arch) != ("windows", "x86_64") and (host not in ("linux", "macos") or arch not in ("x86_64", "aarch64")):
+        parser.error("the VS Code smoke test requires Linux or macOS x86-64 or AArch64, or Windows x86-64")
     compiler = args.compiler.resolve()
     extension = ROOT / "editors/vscode"
     with tempfile.TemporaryDirectory(prefix="dewdrop-vscode-") as directory:
-        scratch = Path(directory)
+        scratch = Path(directory).resolve()
         workspace = scratch / "workspace"
         workspace.mkdir()
         report = scratch / "result.txt"
@@ -40,12 +40,15 @@ def main():
         attach_source = SOURCES / "attach_wait.dew"
         (source_dir / attach_source.name).write_bytes(attach_source.read_bytes())
         provider = scratch / "attach_wait_host.o"
-        triple = f"{arch}-windows-gnu" if windows else f"{arch}-linux-gnu"
+        triple = f"{arch}-" + {"linux": "linux-gnu", "macos": "apple-macos12", "windows": "windows-gnu"}[host]
         run(os.environ.get("CLANG", "clang"), f"--target={triple}", *C_FLAGS,
             "-c", SOURCES / "attach_wait_host.c", "-o", provider)
         attach_output = workspace / "attach"
-        attach_program = attach_output / "attach.exe" if windows else attach_output
-        delivery = ("--directory",) if windows else ()
+        attach_program = attach_output
+        delivery = ()
+        if host != "linux":
+            attach_program /= "attach.exe" if windows else "attach"
+            delivery = ("--directory",)
         build(compiler, "dew", attach_output, "--debug-runtime", "inspect",
               "--debug-prefix-map", f"{SOURCES}=/dew-build/sources", "--link-object", provider, *delivery,
               sources=(attach_source,), platform=f"{host}-{arch}")
