@@ -75,18 +75,16 @@ def run_tests(args):
     if defines.get("target") == "wasm-wasi":
         defines["target"] = "wasm32-wasi"
     arch = native_host_arch()
-    requested_target = defines.get("target", "").removesuffix("-fp16")
-    default_runtime = "native" if requested_target and requested_target == arch else "wasmtime"
-    runtime = defines.setdefault("runtime", default_runtime)
+    default_target = "wasm32-wasi" if defines.get("runtime") in ("wasmtime", "slipstream") else arch
+    target = defines.setdefault("target", default_target).removesuffix("-fp16")
+    runtime = defines.setdefault("runtime", "wasmtime" if target == "wasm32-wasi" else "native")
     if runtime in ("wasmtime", "slipstream"):
         platform = None
-        target = defines.setdefault("target", "wasm32-wasi")
-        if target.removesuffix("-fp16") != "wasm32-wasi":
+        if target != "wasm32-wasi":
             raise ValueError(f"-Druntime={runtime} requires a wasm32-wasi target")
     elif runtime == "native":
         platform = f"{native_host_os()}-{arch}"
-        target = defines.setdefault("target", arch)
-        if platform not in FORMATS or target.removesuffix("-fp16") != arch:
+        if platform not in FORMATS or target != arch:
             raise ValueError("-Druntime=native requires a supported native target for this host")
     else:
         raise ValueError(f"unknown test runtime {runtime!r}, expected wasmtime, slipstream or native")
@@ -140,7 +138,8 @@ def main(argv=None, *, prog=None):
     parser.add_argument("sources", nargs="*", type=Path,
                         help="source files (default: discover sources in the current project)")
     parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
-                        help="set a feature, target, or test runtime (wasmtime by default, slipstream, or native)")
+                        help="set a feature or target, or choose a runner (native by default, wasmtime for WASI, "
+                             "or slipstream)")
     parser.add_argument("--compiler", type=Path, default=default_compiler())
     parser.add_argument("--lockfile", type=Path)
     args = parser.parse_intermixed_args(argv)

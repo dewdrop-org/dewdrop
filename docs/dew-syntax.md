@@ -388,7 +388,7 @@ case. The runner exits with a nonzero status if any test fails.
 ```sh
 dew test
 dew test math.dew math_tests.dew
-dew test -Druntime=native
+dew test -Dtarget=wasm32-wasi
 dew test -Druntime=slipstream -Dtarget=wasm-wasi
 ```
 
@@ -399,10 +399,11 @@ and falls back to the current directory when there is no manifest. It reads
 It also includes `tests/**/*.dew`. It sorts the paths before compilation.
 Pass source paths explicitly to control which files compile together.
 
-The default runtime is Wasmtime, which targets `wasm32-wasi`.
-`-Druntime=native` targets the host by default. An explicit `-Dtarget`
-selects the matching runtime when `-Druntime` is omitted. When both are
-supplied, the target must be compatible with the runtime.
+Tests default to the host's native target. An explicit `-Dtarget` selects
+the target. Tests run natively for the host target and use Wasmtime by
+default for `wasm32-wasi`. Use `-Druntime` to select a compatible runner.
+Supplying only `-Druntime=wasmtime` or `-Druntime=slipstream` selects
+`wasm32-wasi`.
 `wasm-wasi` is a CLI alias for `wasm32-wasi`. Slipstream uses the `slip`
 executable on PATH. Set `DEW_SLIPSTREAM` to use a specific binary.
 Test sources can check the selected runtime with `#feature(runtime == "wasmtime")`.

@@ -57,7 +57,9 @@ test "inactive" { missing_function() }
         assert result.returncode == 1 and not result.stdout and b"bad.dew" in result.stderr, result
 
     configurations = [
-        ("wasmtime", ()),
+        ("native", ()),
+        ("wasmtime", ("-Dtarget=wasm32-wasi",)),
+        ("wasmtime", ("-Druntime=wasmtime",)),
         ("wasmtime", ("-Druntime=wasmtime", "-Dtarget=wasm-wasi")),
         ("native", ("-Druntime=native",)),
         ("native", ("-Dtarget=x86_64",)),
@@ -104,7 +106,7 @@ test "inactive" { missing_function() }
     (project / "dew.json").write_text('{"name":"@fixture/project","version":"1.0.0"}')
     (source / "math.dew").write_text("fn double(n: U32) -> U32 { n * 2 }")
     (tests / "math_test.dew").write_text(
-        '#feature(runtime == "wasmtime")\ntest "discovered test" { assert(double(21) == 42) }'
+        '#feature(runtime == "native")\ntest "discovered test" { assert(double(21) == 42) }'
     )
     for command in ((COMPILER, "test"), (sys.executable, CLI, "test")):
         result = subprocess.run(command, cwd=tests, capture_output=True)
