@@ -14,7 +14,8 @@ from build_debug import verify_desktop
 from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import adapter, check_attach_wait, failure, mismatched_attach
+from check_dew_debugger import (adapter, check_attach_wait, checked_failure, failure, hardware_fault,
+                                mismatched_attach, output_bytes)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
@@ -40,6 +41,8 @@ def cases(kind):
     if kind == "bootstrap":
         fixtures["bridge-callback"] = (SOURCES / "bridge_callback.dew",)
         fixtures["attach-wait"] = (SOURCES / "attach_wait.dew",)
+        fixtures["output"] = (SOURCES / "output.dew",)
+        fixtures["hardware-fault"] = (SOURCES / "hardware_fault.dew",)
     else:
         fixtures["scoped-tasks"] = (SOURCES / "tasks.dew",)
         fixtures["worker"] = (FIXTURES / "scoped-task-probe.dew",)
@@ -65,9 +68,9 @@ def stage(args, compiler, kind, arch, directory):
             objects = directory / f"{name}.objects"
             run(sys.executable, ROOT / "scripts/link_native.py", target, artifact, objects,
                 f"--runtime-{kind}", compiler, "--emit-macos-objects", "--clang", args.clang)
-            if name == "attach-wait":
+            if name in ("attach-wait", "hardware-fault"):
                 run(args.clang, f"--target={arch}-apple-macos12", *C_FLAGS, "-funwind-tables",
-                    "-c", SOURCES / "attach_wait_host.c", "-o", objects / "provider.obj")
+                    "-c", SOURCES / f'{name.replace("-", "_")}_host.c', "-o", objects / "provider.obj")
             elif name == "bridge-callback":
                 run(args.clang, f"--target={arch}-apple-macos12", *C_FLAGS, "-fomit-frame-pointer",
                     "-fno-optimize-sibling-calls", "-funwind-tables",
@@ -156,8 +159,10 @@ def check(args, work, artifacts, kind, arch, native):
     if kind == "bootstrap":
         callback = programs["bridge-callback"]
         attach = programs["attach-wait"]
+        fault = programs["hardware-fault"]
         static_stops(args, callback, "breakpoint set -n dd_bridge", "breakpoint set -f bridge_callback.dew -l 4")
         static_stops(args, attach, "breakpoint set -n dh_attach_wait", "breakpoint set -f attach_wait.dew -l 5")
+        static_stops(args, fault, "breakpoint set -n dh_user_fault", "breakpoint set -f hardware_fault.dew -l 5")
     else:
         tasks = programs["scoped-tasks"]
         worker = programs["worker"]
@@ -168,10 +173,13 @@ def check(args, work, artifacts, kind, arch, native):
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
         check_arrays(args.lldb, programs["checked-values"], settings=SOURCE_SETTINGS)
         check_failure(args.lldb, programs["checked-failure"])
+        checked_failure(programs["checked-failure"], SOURCE_MAP)
         if kind == "bootstrap":
             check_callback_bridge(args.lldb, callback, settings=SOURCE_SETTINGS, require_eh_frame=False)
             check_attach_wait(attach, SOURCE_MAP)
             mismatched_attach(attach, program, SOURCE_MAP)
+            output_bytes(programs["output"])
+            hardware_fault(fault, SOURCE_MAP, exception_id=None)
         else:
             for workers in (0, 1, 2):
                 env = os.environ | {"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"}

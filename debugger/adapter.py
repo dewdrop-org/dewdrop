@@ -339,6 +339,21 @@ class Adapter:
         for point in enabled:
             point.SetEnabled(True)
 
+    def redirect_launch_streams(self, launch):
+        if not launch.AddOpenFileAction(0, str(self.launch.stdin), True, False):
+            raise RequestError("LLDB could not redirect the Dew debuggee's stdin")
+        try:
+            for fd, category in ((1, "stdout"), (2, "stderr")):
+                path = Path(self.temp.name, f"{self.launch_count}-{category}")
+                path.touch()
+                if not launch.AddOpenFileAction(fd, str(path), False, True):
+                    raise RequestError(f"LLDB could not redirect the Dew debuggee's {category}")
+                decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                self.outputs.append((category, path.open("rb"), decoder))
+        except (ValueError, OSError):
+            self.close_output()
+            raise
+
     def configuration_done(self, _, __):
         if self.state != "configuring":
             raise RequestError("no Dew debug target is being configured")
@@ -363,14 +378,10 @@ class Adapter:
                     environment[name] = value
             launch.SetEnvironmentEntries([f"{name}={value}" for name, value in environment.items()], False)
             launch.SetLaunchFlags(launch.GetLaunchFlags() & ~engine.eLaunchFlagDisableASLR)
-            launch.AddOpenFileAction(0, str(self.launch.stdin), True, False)
-            for fd, category in ((1, "stdout"), (2, "stderr")):
-                path = Path(self.temp.name, f"{self.launch_count}-{category}")
-                path.touch()
-                launch.AddOpenFileAction(fd, str(path), False, True)
-                decoder = codecs.getincrementaldecoder("utf-8")("replace")
-                self.outputs.append((category, path.open("rb"), decoder))
+            self.redirect_launch_streams(launch)
             self.process = self.target.Launch(launch, error)
+            if error.Fail():
+                self.close_output()
         else:
             self.attach_process()
         self.require_status(error, "LLDB could not start the debuggee")
@@ -1217,6 +1228,14 @@ class Adapter:
                 return "entry"
         return None
 
+    def native_exception_id(self, number, message):
+        # Windows generic exceptions carry their code in LLDB's description.
+        if self.inspector.host == "windows":
+            code = re.match(r"Exception (0x[0-9a-fA-F]{8})\b", message)
+            if code:
+                return f"native.{code[1].lower()}"
+        return f"native.{number}"
+
     def report_stop(self):
         engine = self.lldb
         generation = self.process.GetStopID()
@@ -1247,7 +1266,8 @@ class Adapter:
                 if control == "entry" and not self.owns_process and self.stop_on_entry:
                     description = "entry", "attached to Dew process", []
                 elif control is None:
-                    self.exception = {"exceptionId": f"native.{number}", "description": message, "breakMode": "always"}
+                    self.exception = {"exceptionId": self.native_exception_id(number, message),
+                                      "description": message, "breakMode": "always"}
                     description = "exception", message, []
             elif reason in (engine.eStopReasonPlanComplete, engine.eStopReasonTrace):
                 description = "step", "", []

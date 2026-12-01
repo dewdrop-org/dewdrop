@@ -11,7 +11,7 @@ import tempfile
 from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import check_attach_wait, mismatched_attach
+from check_dew_debugger import check_attach_wait, checked_failure, hardware_fault, mismatched_attach, output_bytes
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
@@ -39,28 +39,29 @@ def cases(kind):
         fixtures["worker"] = (FIXTURES / "scoped-task-probe.dew",)
     else:
         fixtures["attach-wait"] = (SOURCES / "attach_wait.dew",)
+        fixtures["output"] = (SOURCES / "output.dew",)
+        fixtures["hardware-fault"] = (SOURCES / "hardware_fault.dew",)
     return fixtures
 
 
 def stage(compiler, kind, target, directory, clang):
     directory.mkdir(parents=True)
     mapping = f"{FIXTURES}={RECORDED_SOURCE}"
+    arch = target.removeprefix("windows-")
     with tempfile.TemporaryDirectory(prefix="dew-windows-build-") as temporary:
         work = Path(temporary)
         for name, sources in cases(kind).items():
             options = ()
             if name == "worker":
                 provider = work / "worker.obj"
-                arch = target.removeprefix("windows-")
                 run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, "-DPROBE_WORKERS=1",
                     "-fno-omit-frame-pointer", "-funwind-tables",
                     "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
                 options = ("--link-object", provider)
-            elif name == "attach-wait":
-                provider = work / "attach-wait.obj"
-                arch = target.removeprefix("windows-")
+            elif name in ("attach-wait", "hardware-fault"):
+                provider = work / f"{name}.obj"
                 run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, "-fno-optimize-sibling-calls",
-                    "-funwind-tables", "-c", SOURCES / "attach_wait_host.c", "-o", provider)
+                    "-funwind-tables", "-c", SOURCES / f'{name.replace("-", "_")}_host.c', "-o", provider)
                 options = ("--link-object", provider)
             build_package(compiler, kind, target, directory / f"{name}.zip", sources, "--bundle",
                           "--debug-prefix-map", mapping, *options)
@@ -136,14 +137,21 @@ def check(args, kind, artifacts, work, target, execute):
         stops = lldb(args, attach, "breakpoint set -n dh_attach_wait", "breakpoint set -f attach_wait.dew -l 5")
         if "no locations" in stops or "attach_wait.dew:5" not in stops:
             raise AssertionError(stops)
+        fault = programs["hardware-fault"]
+        stops = lldb(args, fault, "breakpoint set -n dh_user_fault", "breakpoint set -f hardware_fault.dew -l 5")
+        if "no locations" in stops or "hardware_fault.dew:5" not in stops:
+            raise AssertionError(stops)
         if execute:
             check_attach_wait(attach, SOURCE_MAP)
             mismatched_attach(attach, program, SOURCE_MAP)
+            output_bytes(programs["output"])
+            hardware_fault(fault, SOURCE_MAP, exception_id="native.0xc000001d")
     if execute:
         cli_check(args.lldb, program, columns=False, settings=SOURCE_SETTINGS)
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
         check_arrays(args.lldb, values, settings=SOURCE_SETTINGS)
         check_failure(args.lldb, programs["checked-failure"])
+        checked_failure(programs["checked-failure"], SOURCE_MAP)
     print(f"{target} {kind}: PDB ID, source stops, local scopes, checked descriptor and PE unwind passed"
           + ("; native checked inspection passed" if execute else " (cross-link only)"))
 

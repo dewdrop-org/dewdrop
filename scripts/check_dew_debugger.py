@@ -26,7 +26,7 @@ from link_native import ROOT
 from native_link import C_FLAGS
 
 sys.path.insert(0, str(ROOT))
-from debugger.adapter import Adapter
+from debugger.adapter import Adapter, RequestError
 from debugger.evaluate import EvaluationError, evaluate, text
 from debugger.protocol import Input, ProtocolError, read_message
 
@@ -110,6 +110,21 @@ def expression(client, source, frame_id=None):
 
 def finish(client, exit_status):
     expect(client.event("exited")["exitCode"], exit_status)
+    client.event("terminated")
+    client.request("disconnect")
+
+
+def output_until_exit(client, status, *, stdout=b"", stderr=b""):
+    streams = {"stdout": bytearray(), "stderr": bytearray()}
+    event = client.receive(lambda item: item.get("event") in ("output", "exited"))
+    while event["event"] == "output":
+        body = event["body"]
+        if body["category"] in streams:
+            data = body.get("data", {}).get("bytes", "")
+            streams[body["category"]].extend(base64.b64decode(data, validate=True))
+        event = client.receive(lambda item: item.get("event") in ("output", "exited"))
+    expect(event["body"]["exitCode"], status)
+    expect(streams, {"stdout": stdout, "stderr": stderr})
     client.event("terminated")
     client.request("disconnect")
 
@@ -376,9 +391,9 @@ def compound_values(program):
         finish(client, 42)
 
 
-def checked_failure(program):
+def checked_failure(program, source_map=()):
     with adapter() as (_, client):
-        prepare(client, program)
+        prepare(client, program, sourceMap=list(source_map))
         expect(client.request("setExceptionBreakpoints", filters=["dewChecked"])["breakpoints"], [{"verified": True}])
         start(client)
         result = stopped(client, "exception")
@@ -389,9 +404,7 @@ def checked_failure(program):
         user = next(item for item in stack if item["name"] == "checked_failure")
         expect((user["line"], expression(client, "before", user["id"])), (3, "42"))
         client.request("continue", threadId=thread)
-        output = client.event("output")
-        expect(base64.b64decode(output["data"]["bytes"]), b"trap: assertion failed\n")
-        finish(client, 70)
+        output_until_exit(client, 70, stderr=b"trap: assertion failed\n")
 
 
 def task_steps(program):
@@ -735,20 +748,20 @@ def output_bytes(program):
     with adapter() as (_, client):
         prepare(client, program)
         start(client)
-        message = client.event("output")
-        expect(message["category"], "stdout")
-        expect(base64.b64decode(message["data"]["bytes"]), b"\x00\xffA")
-        finish(client, 42)
+        output_until_exit(client, 42, stdout=b"\x00\xffA")
 
 
-def hardware_fault(program):
+def hardware_fault(program, source_map=(), *, exception_id="native.4"):
     with adapter() as (_, client):
-        prepare(client, program)
+        prepare(client, program, sourceMap=list(source_map))
         start(client)
         event = stopped(client, "exception")
         thread = event["threadId"]
         info = client.request("exceptionInfo", threadId=thread)
-        expect(info["exceptionId"], "native.4")
+        if exception_id is not None:
+            expect(info["exceptionId"], exception_id)
+        elif not info["exceptionId"].startswith("native."):
+            raise AssertionError(info)
         stack = client.request("stackTrace", threadId=thread)["stackFrames"]
         parent = next(item for item in stack if item["name"] == "main")
         expect((parent["line"], expression(client, "before", parent["id"])), (5, "42"))
@@ -779,6 +792,7 @@ def models():
     session.pause_pending = 42
     expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), "pause")
     expect(control(session, thread, engine.eStopReasonException, 0, "Exception 0xc0000005", False), None)
+    expect(Adapter.native_exception_id(session, 0, "Exception 0xC000001D at 0x100000"), "native.0xc000001d")
     file.GetFilename.return_value = "program.exe"
     expect(control(session, thread, engine.eStopReasonException, 0, breakpoint, False), None)
     session.inspector.host = "macos"
@@ -789,6 +803,23 @@ def models():
     session.pause_pending = None
     expect(control(session, thread, engine.eStopReasonSignal, 17, "", True), "entry")
     expect(control(session, thread, engine.eStopReasonSignal, 19, "", True), None)
+    expect(Adapter.native_exception_id(session, 4, "SIGILL"), "native.4")
+
+    with tempfile.TemporaryDirectory(prefix="dew-rejected-stream-") as directory:
+        launcher = Mock()
+        launcher.AddOpenFileAction.side_effect = (True, True, False)
+        redirector = Adapter.__new__(Adapter)
+        redirector.launch = SimpleNamespace(stdin=os.devnull)
+        redirector.temp = SimpleNamespace(name=directory)
+        redirector.launch_count = 1
+        redirector.outputs = []
+        try:
+            redirector.redirect_launch_streams(launcher)
+        except RequestError as error:
+            expect(str(error), "LLDB could not redirect the Dew debuggee's stderr")
+        else:
+            raise AssertionError("the adapter accepted a rejected redirection")
+        expect(redirector.outputs, [])
 
     def missing(name):
         raise EvaluationError(f"unknown {name}")
@@ -873,12 +904,9 @@ def main():
         late_breakpoint(args.compiler.resolve(), work)
         print("Dew DAP pending breakpoint resolved when a native module loaded")
         failed_attach(work / "pause")
-        assembly = work / "hardware_fault.S"
-        assembly.write_text(".text\n.globl dh_user_fault\n.type dh_user_fault,@function\ndh_user_fault:\n"
-                            ".cfi_startproc\nud2\n.cfi_endproc\n.size dh_user_fault,.-dh_user_fault\n"
-                            '.section .note.GNU-stack,"",@progbits\n')
         host = work / "hardware_fault.o"
-        run("clang", "--target=x86_64-linux-gnu", "-c", assembly, "-o", host)
+        run("clang", "--target=x86_64-linux-gnu", *C_FLAGS, "-funwind-tables",
+            "-c", SOURCES / "hardware_fault_host.c", "-o", host)
         program = work / "hardware-fault"
         build(args.compiler.resolve(), "dew", program, "--debug-runtime", "inspect", "--link-object", host,
               sources=(SOURCES / "hardware_fault.dew",))
