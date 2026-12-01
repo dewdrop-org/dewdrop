@@ -13,7 +13,7 @@ from check_debug_bundle import build_package, configure_source_breakpoints, unpa
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import check_attach_wait, checked_failure, hardware_fault, mismatched_attach, output_bytes
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
-from check_native_runtime import check_arrays, check_failure, check_tasks, check_worker_frame
+from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
 from debug_runtime_layout import MAGIC
 from native_image import debug_image
 from link_native import FORMATS, ROOT
@@ -38,6 +38,7 @@ def cases(kind):
         fixtures["scoped-tasks"] = (SOURCES / "tasks.dew",)
         fixtures["worker"] = (FIXTURES / "scoped-task-probe.dew",)
     else:
+        fixtures["bridge-callback"] = (SOURCES / "bridge_callback.dew",)
         fixtures["attach-wait"] = (SOURCES / "attach_wait.dew",)
         fixtures["output"] = (SOURCES / "output.dew",)
         fixtures["hardware-fault"] = (SOURCES / "hardware_fault.dew",)
@@ -58,7 +59,7 @@ def stage(compiler, kind, target, directory, clang):
                     "-fno-omit-frame-pointer", "-funwind-tables",
                     "-c", ROOT / "scripts/native_task_probe.c", "-o", provider)
                 options = ("--link-object", provider)
-            elif name in ("attach-wait", "hardware-fault"):
+            elif name in ("attach-wait", "bridge-callback", "hardware-fault"):
                 provider = work / f"{name}.obj"
                 run(clang, f"--target={arch}-windows-gnu", *C_FLAGS, "-fno-optimize-sibling-calls",
                     "-funwind-tables", "-c", SOURCES / f'{name.replace("-", "_")}_host.c', "-o", provider)
@@ -133,6 +134,16 @@ def check(args, kind, artifacts, work, target, execute):
             check_tasks(args.lldb, tasks, settings=SOURCE_SETTINGS)
             check_worker_frame(args.lldb, worker)
     else:
+        callback = programs["bridge-callback"]
+        stops = lldb(args, callback, "breakpoint set -n dd_bridge --skip-prologue false",
+                     "breakpoint set -f bridge_callback.dew -l 4")
+        bridge = re.search(r"Breakpoint 1: .*address = (0x[0-9a-f]+)", stops)
+        if bridge is None or "bridge_callback.dew:4" not in stops:
+            raise AssertionError(stops)
+        unwind = run(args.readobj, "--unwind", callback, capture_output=True, text=True).stdout
+        starts = re.findall(r"(?:StartAddress|Function):[^\n]*?(0x[0-9a-fA-F]+)", unwind)
+        if int(bridge[1], 16) not in {int(address, 16) for address in starts}:
+            raise AssertionError("the Windows callback bridge has no linked unwind record")
         attach = programs["attach-wait"]
         stops = lldb(args, attach, "breakpoint set -n dh_attach_wait", "breakpoint set -f attach_wait.dew -l 5")
         if "no locations" in stops or "attach_wait.dew:5" not in stops:
@@ -142,6 +153,7 @@ def check(args, kind, artifacts, work, target, execute):
         if "no locations" in stops or "hardware_fault.dew:5" not in stops:
             raise AssertionError(stops)
         if execute:
+            check_callback_bridge(args.lldb, callback, settings=SOURCE_SETTINGS, require_eh_frame=False)
             check_attach_wait(attach, SOURCE_MAP)
             mismatched_attach(attach, program, SOURCE_MAP)
             output_bytes(programs["output"])

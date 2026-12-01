@@ -25,6 +25,10 @@
 
 .macro bridge_start
 #if defined(DEW_DEBUG_UNWIND) && defined(_WIN32)
+    .def SYMBOL(dd_bridge)
+    .scl 2
+    .type 32
+    .endef
     .seh_proc SYMBOL(dd_bridge)
 #endif
 SYMBOL(dd_bridge):
