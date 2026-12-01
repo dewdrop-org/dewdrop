@@ -694,14 +694,30 @@ def wait_marker(target):
 @contextmanager
 def launch_waiter(engine, program):
     command = (program,)
+    owner_thread = None
     if sys.platform == "linux":
         grant = ("import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, int(sys.argv[1]), 0, 0, 0); "
                  "os.execv(sys.argv[2], [sys.argv[2]])")
         command = (sys.executable, "-c", grant, str(engine.pid), program)
-    target = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    if sys.platform == "win32":
+        import _winapi
+
+        create = _winapi.CreateProcess
+
+        def record_owner(*args, **kwargs):
+            nonlocal owner_thread
+            process = create(*args, **kwargs)
+            owner_thread = process[3]
+            return process
+
+        # Popen closes the primary thread handle and discards its ID.
+        with patch.object(_winapi, "CreateProcess", record_owner):
+            target = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    else:
+        target = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         wait_marker(target)
-        yield target
+        yield target, owner_thread
     finally:
         try:
             if target.poll() is None:
@@ -716,18 +732,21 @@ def check_attach_wait(program, source_map=(), *, running=None):
     # Close the controller first if attach or stepping fails. Windows can
     # hold a terminated debuggee until the controller handles its exit event.
     with ExitStack() as waiters, adapter() as (engine, client):
-        target = waiters.enter_context(launch_waiter(engine, running or program))
+        target, thread = waiters.enter_context(launch_waiter(engine, running or program))
         prepare(client, program, command="attach", processId=target.pid, sourceMap=list(source_map))
         point, = breakpoints(client, "attach_wait.dew", 5)
         expect(point["verified"], True)
         start(client)
         stopped(client, "entry")
-        owners = []
-        for candidate in client.request("threads")["threads"]:
-            stack = client.request("stackTrace", threadId=candidate["id"])["stackFrames"]
-            if any(item["name"] == "dh_attach_wait" for item in stack):
-                owners.append(candidate["id"])
-        thread, = owners
+        threads = [candidate["id"] for candidate in client.request("threads")["threads"]]
+        if thread is None:
+            owners = []
+            for candidate in threads:
+                stack = client.request("stackTrace", threadId=candidate)["stackFrames"]
+                if any(item["name"] == "dh_attach_wait" for item in stack):
+                    owners.append(candidate)
+            thread, = owners
+        expect(thread in threads, True)
         client.request("continue", threadId=thread)
         paused = request_and_stop(client, "pause", "pause", threadId=thread)
         expect(paused["threadId"], thread)
@@ -757,7 +776,7 @@ def mismatched_attach(program, unrelated, source_map=()):
             running = program
             if replaced:
                 running = Path(shutil.copy2(program, temporary))
-            target = waiters.enter_context(launch_waiter(engine, running))
+            target, _ = waiters.enter_context(launch_waiter(engine, running))
             if replaced:
                 replacement = Path(shutil.copy2(unrelated, Path(temporary) / "replacement"))
                 if sys.platform == "darwin":
