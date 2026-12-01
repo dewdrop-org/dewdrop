@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from uuid import UUID
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from build_self_host import write_debug_source_package
@@ -61,10 +62,19 @@ def verify_desktop(args, program, platform, machine):
     else:
         output = tool(args.readobj, "--coff-debug-directory", program)
         summary = tool(args.pdbutil, "dump", "-summary", symbols)
-        image_id = (re.search(r"PDBGUID: (\{[^}]+\})", output), re.search(r"PDBAge: (\d+)", output))
-        pdb_id = (re.search(r"\bGUID: (\{[^}]+\})", summary), re.search(r"\bAge: (\d+)", summary))
-        if any(item is None for item in (*image_id, *pdb_id)) or any(
-                image[1].casefold() != pdb[1].casefold() for image, pdb in zip(image_id, pdb_id)):
+        image_guid = re.search(r"PDBGUID: (\{[^}]+\}|\([^)]+\))", output)
+        image_age = re.search(r"PDBAge: (\d+)", output)
+        pdb_guid = re.search(r"\bGUID: (\{[^}]+\})", summary)
+        pdb_age = re.search(r"\bAge: (\d+)", summary)
+        if not all((image_guid, image_age, pdb_guid, pdb_age)):
+            raise ValueError("missing PE or PDB build identity")
+        # Older llvm-readobj versions print the 16 raw CodeView GUID bytes.
+        raw_guid = image_guid[1]
+        if raw_guid.startswith("("):
+            guid = UUID(bytes_le=bytes.fromhex(raw_guid[1:-1]))
+        else:
+            guid = UUID(raw_guid)
+        if guid != UUID(pdb_guid[1]) or int(image_age[1]) != int(pdb_age[1]):
             raise ValueError("PDB GUID and age do not match the linked Dew executable")
     return symbols
 

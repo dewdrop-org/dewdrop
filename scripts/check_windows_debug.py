@@ -207,6 +207,12 @@ def check(args, kind, artifacts, work, target, execute):
     alien_program = mismatched / program.name
     shutil.copyfile(program, alien_program)
     shutil.copyfile(values.with_suffix(".pdb"), alien_program.with_suffix(".pdb"))
+    try:
+        verify_desktop(args, alien_program, "windows", FORMATS[target][0])
+    except ValueError as error:
+        expect(str(error), "PDB GUID and age do not match the linked Dew executable")
+    else:
+        raise AssertionError("bundle verification accepted an unrelated PDB")
     rejected = lldb(args, alien_program, "breakpoint set -f main.dew -l 7")
     if "no locations" not in rejected:
         raise AssertionError(rejected)
