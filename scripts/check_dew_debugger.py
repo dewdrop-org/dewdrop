@@ -2,7 +2,7 @@
 
 import argparse
 import base64
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from io import BytesIO
 import json
 import os
@@ -678,7 +678,13 @@ def pause_and_attach(program):
 
 def wait_marker(target):
     ready = Queue(maxsize=1)
-    Thread(target=lambda: ready.put(target.stdout.read(1)), daemon=True).start()
+    stream = os.fdopen(os.dup(target.stdout.fileno()), "rb", buffering=0)
+
+    def read_marker():
+        with stream:
+            ready.put(stream.read(1))
+
+    Thread(target=read_marker, daemon=True).start()
     try:
         expect(ready.get(timeout=TIMEOUT), b"R")
     except Empty:
@@ -692,17 +698,25 @@ def launch_waiter(engine, program):
         grant = ("import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, int(sys.argv[1]), 0, 0, 0); "
                  "os.execv(sys.argv[2], [sys.argv[2]])")
         command = (sys.executable, "-c", grant, str(engine.pid), program)
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as target:
+    target = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        wait_marker(target)
+        yield target
+    finally:
         try:
-            wait_marker(target)
-            yield target
-        finally:
             if target.poll() is None:
                 target.kill()
+            target.wait(timeout=TIMEOUT)
+        finally:
+            target.stdin.close()
+            target.stdout.close()
 
 
 def check_attach_wait(program, source_map=(), *, running=None):
-    with adapter() as (engine, client), launch_waiter(engine, running or program) as target:
+    # Close the controller first if attach or stepping fails. Windows can
+    # hold a terminated debuggee until the controller handles its exit event.
+    with ExitStack() as waiters, adapter() as (engine, client):
+        target = waiters.enter_context(launch_waiter(engine, running or program))
         prepare(client, program, command="attach", processId=target.pid, sourceMap=list(source_map))
         point, = breakpoints(client, "attach_wait.dew", 5)
         expect(point["verified"], True)
@@ -738,34 +752,35 @@ def check_attach_wait(program, source_map=(), *, running=None):
 def mismatched_attach(program, unrelated, source_map=()):
     cases = (False, True) if sys.platform in ("linux", "darwin") else (False,)
     for replaced in cases:
-        with adapter() as (engine, client), tempfile.TemporaryDirectory(prefix="dew-wrong-attach-") as temporary:
+        with (tempfile.TemporaryDirectory(prefix="dew-wrong-attach-") as temporary,
+              ExitStack() as waiters, adapter() as (engine, client)):
             running = program
             if replaced:
                 running = Path(shutil.copy2(program, temporary))
-            with launch_waiter(engine, running) as target:
-                if replaced:
-                    replacement = Path(shutil.copy2(unrelated, Path(temporary) / "replacement"))
-                    if sys.platform == "darwin":
-                        dwarf = Path("Contents/Resources/DWARF")
-                        symbols = unrelated.with_name(unrelated.name + ".dSYM") / dwarf / unrelated.name
-                        selected = running.with_name(running.name + ".dSYM") / dwarf / running.name
-                        selected.parent.mkdir(parents=True)
-                        shutil.copy2(symbols, selected)
-                    else:
-                        symbols = unrelated.with_name(unrelated.name + ".debug")
-                        if symbols.is_file():
-                            shutil.copy2(symbols, temporary)
-                    replacement.replace(running)
-                prepare(client, running if replaced else unrelated, command="attach",
-                        processId=target.pid, sourceMap=list(source_map))
-                point, = breakpoints(client, "main.dew", 7)
-                expect(point["verified"], True)
-                failure(client, "configurationDone", "running executable does not match the selected Dew build")
-                failure(client, "modules", "no active Dew debug target")
-                client.request("disconnect", terminateDebuggee=False)
-                expect(target.poll(), None)
-                expect(target.communicate(b"xx", timeout=TIMEOUT), (b"R", None))
-                expect(target.returncode, 42)
+            target = waiters.enter_context(launch_waiter(engine, running))
+            if replaced:
+                replacement = Path(shutil.copy2(unrelated, Path(temporary) / "replacement"))
+                if sys.platform == "darwin":
+                    dwarf = Path("Contents/Resources/DWARF")
+                    symbols = unrelated.with_name(unrelated.name + ".dSYM") / dwarf / unrelated.name
+                    selected = running.with_name(running.name + ".dSYM") / dwarf / running.name
+                    selected.parent.mkdir(parents=True)
+                    shutil.copy2(symbols, selected)
+                else:
+                    symbols = unrelated.with_name(unrelated.name + ".debug")
+                    if symbols.is_file():
+                        shutil.copy2(symbols, temporary)
+                replacement.replace(running)
+            prepare(client, running if replaced else unrelated, command="attach",
+                    processId=target.pid, sourceMap=list(source_map))
+            point, = breakpoints(client, "main.dew", 7)
+            expect(point["verified"], True)
+            failure(client, "configurationDone", "running executable does not match the selected Dew build")
+            failure(client, "modules", "no active Dew debug target")
+            client.request("disconnect", terminateDebuggee=False)
+            expect(target.poll(), None)
+            expect(target.communicate(b"xx", timeout=TIMEOUT), (b"R", None))
+            expect(target.returncode, 42)
 
 
 def check_native_thread_stop(client, process_id, expected_threads):
