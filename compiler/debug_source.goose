@@ -33,13 +33,30 @@ fn record_debug_path(path: const u8[:]) -> SourceText {
     return SourceText { first: first, length: path.len };
 }
 
+fn debug_path_separator(byte: u8, windows: bool) -> bool {
+    return byte == '/' || windows && byte == '\\';
+}
+
+fn debug_path_matches(path: const u8[:], prefix: const u8[:], windows: bool) -> bool {
+    if !windows { return path[..prefix.len] == prefix; }
+    for byte, index in prefix {
+        let actual = path[index];
+        if actual != byte && !(debug_path_separator(actual, true) && debug_path_separator(byte, true)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn record_debug_display_path(path: const u8[:], original: SourceText) -> SourceText {
     var best = -1;
     var width = 0;
+    let windows = path.len >= 2 && (path[1] == ':' || path[..2] == "\\\\");
     for mapping, index in debug_path_maps {
         let prefix = debug_path_map_text[mapping.first..mapping.separator];
-        if prefix.len <= width || prefix.len > path.len || path[..prefix.len] != prefix { continue; }
-        if prefix.len < path.len && prefix[prefix.len - 1] != '/' && path[prefix.len] != '/' { continue; }
+        if prefix.len <= width || prefix.len > path.len || !debug_path_matches(path, prefix, windows) { continue; }
+        if prefix.len < path.len && !debug_path_separator(prefix[prefix.len - 1], windows) &&
+            !debug_path_separator(path[prefix.len], windows) { continue; }
         best = index;
         width = prefix.len;
     }
@@ -47,7 +64,9 @@ fn record_debug_display_path(path: const u8[:], original: SourceText) -> SourceT
     let selected = debug_path_maps[best];
     let start = debug_source_paths.len;
     debug_source_paths.append(debug_path_map_text[(selected.separator + 1)..selected.end]);
-    debug_source_paths.append(path[width..]);
+    if windows {
+        for byte in path[width..] { debug_source_paths.push(if byte == '\\' { '/' } else { byte }); }
+    } else { debug_source_paths.append(path[width..]); }
     return SourceText { first: start, length: debug_source_paths.len - start };
 }
 

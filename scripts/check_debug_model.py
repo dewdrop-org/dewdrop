@@ -7,6 +7,7 @@ import sys
 import tempfile
 
 from build_self_host import ROOT, source_files, write_debug_source_package
+from dwarf_elf import DebugElf, DebugRecords
 
 
 TARGETS = ("x86_64", "aarch64", "wasm32-wasi")
@@ -46,8 +47,8 @@ fn add(x: U32) -> U32 { x + 1u32 }
     return (first, second), combined, mapping
 
 
-def invoke(*command):
-    return subprocess.run(command, cwd=ROOT, capture_output=True, timeout=30)
+def invoke(*command, cwd=ROOT):
+    return subprocess.run(command, cwd=cwd, capture_output=True, timeout=30)
 
 
 def success(result):
@@ -55,11 +56,11 @@ def success(result):
         raise AssertionError(f"{result.args} exited {result.returncode}: {result.stderr or result.stdout}")
 
 
-def artifact(compiler, bootstrap, sources, output, flags):
+def artifact(compiler, bootstrap, sources, output, flags, *, cwd=ROOT):
     if bootstrap:
-        success(invoke(compiler, *flags, *sources, output))
+        success(invoke(compiler, *flags, *sources, output, cwd=cwd))
         return output.read_bytes()
-    result = invoke(compiler, *flags, *sources)
+    result = invoke(compiler, *flags, *sources, cwd=cwd)
     success(result)
     return result.stdout
 
@@ -91,6 +92,24 @@ def check_debug_optimization(compiler, bootstrap, sources, work):
         result = invoke(executable)
         if result.returncode != expected or result.stderr or result.stdout:
             raise AssertionError(f"{compiler}: {source} debug optimization had unexpected behavior: {result}")
+
+
+def check_windows_source_prefix(compiler, bootstrap, work):
+    # The POSIX host treats the Windows spelling as a single filename.
+    name = r"C:\dew\src\unit.dew"
+    source = work / name
+    if source.parent != work:
+        raise ValueError("the Windows-spelling source fixture requires a POSIX host")
+    source.write_text("pub fn main() -> U32 { 42 }\n", encoding="ascii")
+    flags = (
+        "-Dtarget=x86_64", "-Dos=windows", "--opt=debug", "-g",
+        "--debug-prefix-map=C:/dew=/project", r"--debug-prefix-map=C:\dew/src=/sources",
+        "--debug-prefix-map=C:/dew/src/uni=/incorrect",
+    )
+    elf = DebugElf(artifact(compiler, bootstrap, (source.name,), work / "windows-source.o", flags, cwd=work))
+    sources = DebugRecords(elf.contents(elf.by_name[".dew.debug"])).sources()
+    if [file.path for file in sources if not file.path.startswith("<prelude")] != ["/sources/unit.dew"]:
+        raise AssertionError(f"{compiler}: incorrect mapped Windows source paths: {sources}")
 
 
 def check_self_sources(bootstrap, dew, work):
@@ -136,6 +155,7 @@ def check(bootstrap, dew, baseline, work):
                 if (result.returncode, result.stdout, result.stderr) != (2, b"", UNAVAILABLE):
                     raise AssertionError(f"debug model verification failed for {sources}: {result}")
         check_options(compiler, is_bootstrap, solo[0][0], work)
+        check_windows_source_prefix(compiler, is_bootstrap, work)
         check_debug_optimization(compiler, is_bootstrap, solo, work)
         print(f"{compiler.name}: 3 Linux x86-64 debug-optimization executions passed")
 
@@ -145,7 +165,7 @@ def check(bootstrap, dew, baseline, work):
     if result.returncode != 2 or result.stdout or b"invalid debug source map" not in result.stderr:
         raise AssertionError(f"truncated debug source map was accepted: {result}")
     check_self_sources(bootstrap, dew, work)
-    print("Source model, retained tape, option diagnostics, and truncated-map checks passed")
+    print("Source model, Windows source-prefix map, retained tape, option diagnostics, and truncated-map checks passed")
 
 
 def main():
