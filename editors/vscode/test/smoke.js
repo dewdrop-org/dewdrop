@@ -3,6 +3,7 @@ const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 const vscode = require('vscode');
 
 const eventTimeout = Number(process.env.DEW_VSCODE_EVENT_TIMEOUT || 20) * 1000;
@@ -23,13 +24,70 @@ function waitFor(label, register, predicate) {
   });
 }
 
-async function smoke() {
+async function checkBuildCancellation(folder, config) {
+  const root = path.join(folder.uri.fsPath, 'cancel build');
+  const scripts = path.join(root, 'scripts');
+  const marker = path.join(root, 'started');
+  await fs.mkdir(scripts, { recursive: true });
+  await fs.writeFile(path.join(scripts, 'build_debug.py'), [
+    'from pathlib import Path', 'import os, time',
+    'Path("started").write_text(str(os.getpid()))', 'time.sleep(12)', '',
+  ].join('\n'));
+  const launched = vscode.debug.startDebugging(folder, {
+    ...config, name: 'Dew cancelled build', dewdropRoot: root,
+    program: path.join(folder.uri.fsPath, 'cancelled'),
+  });
+  const signal = AbortSignal.timeout(eventTimeout);
+  let pid;
+  while (!pid) {
+    await delay(25, undefined, { signal });
+    pid = Number(await fs.readFile(marker, 'utf8').catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+      return '';
+    }));
+  }
+  const task = vscode.tasks.taskExecutions.find(({ task }) =>
+    task.source === 'dewdrop' && task.name === 'Build cancelled');
+  assert.ok(task, 'the running build is a VS Code task');
+  process.kill(pid, 0);
+  task.terminate();
+  assert.equal(await launched, false);
+  const deadline = AbortSignal.timeout(5000);
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      assert.equal(error.code, 'ESRCH');
+      return;
+    }
+    await delay(25, undefined, { signal: deadline });
+  }
+}
+
+async function smoke(record) {
   const root = process.env.DEW_VSCODE_REPO;
   const compiler = process.env.DEW_VSCODE_COMPILER;
   const python = process.env.DEW_VSCODE_PYTHON;
   const folder = vscode.workspace.workspaceFolders[0];
   const extension = vscode.extensions.getExtension('dewdrop.dewdrop-debug');
   await extension.activate();
+  const badSource = path.join(folder.uri.fsPath, 'unresolved.dew');
+  await fs.writeFile(badSource, 'extern fn missing() -> U32;\npub fn main() -> U32 { missing() }\n');
+  const badBuild = waitFor('the unresolved build exit', vscode.tasks.onDidEndTaskProcess,
+    (event) => event.execution.task.name === 'Build unresolved' && event.execution.task.source === 'dewdrop');
+  const unresolved = {
+    name: 'Dew unresolved build', type: 'dewdrop', request: 'launch', dewdropRoot: root,
+    build: true, compiler, python, sources: [badSource], program: path.join(folder.uri.fsPath, 'unresolved'),
+  };
+  assert.equal(await vscode.debug.startDebugging(folder, unresolved), false);
+  const { exitCode } = await badBuild;
+  assert.equal(typeof exitCode, 'number');
+  assert.notEqual(exitCode, 0);
+  await record(`Dew failed link prevented launch (build exit ${exitCode})`);
+  if (process.platform === 'win32') {
+    await checkBuildCancellation(folder, unresolved);
+    await record('Cancelling the Dew build stopped its process and prevented launch');
+  }
   const received = new vscode.EventEmitter();
   const tracker = vscode.debug.registerDebugAdapterTrackerFactory('dewdrop', {
     createDebugAdapterTracker(session) {
@@ -60,6 +118,7 @@ async function smoke() {
       (value) => value.id === session.id);
     await session.customRequest('continue', { threadId: message.body.threadId });
     await ended;
+    await record('Dew build, source breakpoint, exact watch, and launch exit passed');
 
     const tasks = vscode.Uri.file(path.join(root, 'fixtures/debug/native/tasks.dew'));
     const taskBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(tasks, new vscode.Position(16, 0)));
@@ -87,6 +146,7 @@ async function smoke() {
         (value) => value.id === beforeSpawn.session.id);
       await vscode.debug.stopDebugging(beforeSpawn.session);
       await endTask;
+      await record('Dew spawned task step, selection, and owned disconnect passed');
     } finally {
       vscode.debug.removeBreakpoints([taskBreakpoint]);
     }
@@ -98,6 +158,7 @@ async function smoke() {
     const grant = 'import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0); os.execv(sys.argv[1],[sys.argv[1]])';
     const command = process.platform === 'linux' ? [python, '-c', grant, program] : [program];
     const attached = spawn(command[0], command.slice(1), { stdio: ['pipe', 'pipe', 'ignore'] });
+    const exited = once(attached, 'exit');
     try {
       const [ready] = await once(attached.stdout, 'data', { signal: AbortSignal.timeout(eventTimeout) });
       assert.equal(ready.toString(), 'R');
@@ -120,17 +181,23 @@ async function smoke() {
       assert.equal(frame.line, 5);
       const watch = await session.customRequest('evaluate', { frameId: frame.id, expression: 'result', context: 'watch' });
       assert.equal(watch.result, '42');
+      await record('Dew mapped attach breakpoint and exact watch passed');
       const ended = waitFor('attach session termination', vscode.debug.onDidTerminateDebugSession,
         (value) => value.id === session.id);
-      const resumed = once(attached.stdout, 'data', { signal: AbortSignal.timeout(eventTimeout) });
+      const resumed = Promise.race([
+        once(attached.stdout, 'data', { signal: AbortSignal.timeout(eventTimeout) }),
+        exited.then(([code, signal]) => {
+          throw new Error(`Attached Dew process exited before the second host wait (status ${code}, signal ${signal})`);
+        }),
+      ]);
+      const detached = Promise.all([ended, resumed]);
+      detached.catch(() => {});
       await vscode.debug.stopDebugging(session);
-      await ended;
-      const [nextReady] = await resumed;
+      const [, [nextReady]] = await detached;
       assert.equal(nextReady.toString(), 'R');
       assert.equal(attached.exitCode, null);
-      const exit = once(attached, 'exit', { signal: AbortSignal.timeout(eventTimeout) });
       attached.stdin.end('x');
-      assert.deepEqual(await exit, [42, null]);
+      assert.deepEqual(await Promise.race([exited, delay(eventTimeout, 'timed out waiting for attach target exit', { ref: false })]), [42, null]);
     } finally {
       vscode.debug.removeBreakpoints([attachBreakpoint]);
       attached.kill();
@@ -145,11 +212,12 @@ async function smoke() {
 
 exports.run = async function run() {
   const report = process.env.DEW_VSCODE_REPORT;
+  const record = (message) => fs.appendFile(report, `${message}\n`);
   try {
-    await smoke();
-    await fs.writeFile(report, 'DEW VSCODE SMOKE PASSED\n');
+    await smoke(record);
+    await record('DEW VSCODE SMOKE PASSED');
   } catch (error) {
-    await fs.writeFile(report, error.stack);
+    await record(error.stack);
     throw error;
   }
 };

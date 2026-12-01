@@ -69,7 +69,7 @@ def main():
         evidence = report.read_text() if report.is_file() else "VS Code test host produced no report"
         if result.returncode or "DEW VSCODE SMOKE PASSED" not in evidence:
             raise AssertionError(f"VS Code status {result.returncode}\n{evidence}\n{result.stdout}{result.stderr}")
-        print("VS Code launch, pre-launch build, Dew breakpoint, exact watch, task selection, and mapped attach passed")
+        print(evidence, end="")
 
 
 if __name__ == "__main__":

@@ -37,9 +37,9 @@ function nativePlatform() {
   return { host, arch };
 }
 
-function buildTask(extension, folder, configuration, name, stagedDirectory) {
+function buildCommand(extension, folder, configuration, platform, stagedDirectory) {
   const root = checkout(extension, configuration);
-  const { host, arch } = nativePlatform();
+  const { host, arch } = platform;
   const compilerKind = configuration.compilerKind || 'dew';
   const compilerName = (compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew') +
     (host === 'windows' ? '.exe' : '');
@@ -57,9 +57,77 @@ function buildTask(extension, folder, configuration, name, stagedDirectory) {
   for (const source of configuration.sources) {
     args.push('--source', workspacePath(folder, source));
   }
+  return { python: configuration.python || 'python3', args, runtime: options(root) };
+}
+
+function windowsBuildTerminal({ python, args, runtime }) {
+  const output = new vscode.EventEmitter();
+  const exited = new vscode.EventEmitter();
+  let child;
+  let cancelled = false;
+  function write(text) {
+    output.fire(text.replace(/\r?\n/g, '\r\n'));
+  }
+  function finish(code) {
+    exited.fire(cancelled ? 1 : (code ?? 1));
+    output.dispose();
+    exited.dispose();
+  }
+  return {
+    onDidWrite: output.event,
+    onDidClose: exited.event,
+    open() {
+      if (cancelled) {
+        finish(1);
+        return;
+      }
+      try {
+        child = childProcess.spawn(python, args, { ...runtime, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch (error) {
+        write(`Could not start the Dew build: ${error.message}\n`);
+        finish(1);
+        return;
+      }
+      child.stdout.setEncoding('utf8').on('data', write);
+      child.stderr.setEncoding('utf8').on('data', write);
+      child.once('error', (error) => write(`Could not start the Dew build: ${error.message}\n`));
+      child.once('close', finish);
+    },
+    close() {
+      if (cancelled) {
+        return;
+      }
+      cancelled = true;
+      if (!child?.pid || child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
+      const systemRoot = process.env.SystemRoot;
+      if (!systemRoot) {
+        child.kill();
+        return;
+      }
+      const taskkill = path.join(systemRoot, 'System32', 'taskkill.exe');
+      childProcess.execFile(taskkill, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, timeout: 3000 }, (error) => {
+        if (error && child.exitCode === null && child.signalCode === null) {
+          child.kill();
+        }
+      });
+    },
+  };
+}
+
+function buildTask(extension, folder, configuration, name, stagedDirectory) {
+  const platform = nativePlatform();
   const definition = { ...configuration, type: 'dewdrop' };
-  const task = new vscode.Task(definition, folder || vscode.TaskScope.Workspace, name, 'dewdrop',
-    new vscode.ProcessExecution(configuration.python || 'python3', args, options(root)), []);
+  let execution;
+  if (platform.host === 'windows') {
+    execution = new vscode.CustomExecution(async (resolved) =>
+      windowsBuildTerminal(buildCommand(extension, folder, { ...definition, ...resolved }, platform, stagedDirectory)));
+  } else {
+    const { python, args, runtime } = buildCommand(extension, folder, configuration, platform, stagedDirectory);
+    execution = new vscode.ProcessExecution(python, args, runtime);
+  }
+  const task = new vscode.Task(definition, folder || vscode.TaskScope.Workspace, name, 'dewdrop', execution, []);
   task.group = vscode.TaskGroup.Build;
   return task;
 }
@@ -68,7 +136,8 @@ async function executeBuild(task) {
   let subscription;
   const completed = new Promise((resolve) => {
     subscription = vscode.tasks.onDidEndTaskProcess((event) => {
-      if (event.execution.task.name === task.name && event.execution.task.source === task.source) {
+      if (event.execution.task.name === task.name && event.execution.task.source === task.source &&
+          event.execution.task.definition.program === task.definition.program) {
         resolve(event.exitCode);
       }
     });
