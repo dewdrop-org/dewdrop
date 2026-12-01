@@ -82,6 +82,19 @@ braces. A failed condition reports a stop. A failed logpoint interpolation
 prints an error in that placeholder. An independently satisfied breakpoint
 at the same location remains visible.
 
+Source breakpoints bind to executable locations on the requested line.
+Pending breakpoints update when a matching module loads. Run
+`:breakpoints` in the VS Code Debug Console to see the resolved locations
+and parameter types of generic instances. DAP clients can page through a
+single breakpoint's locations with `dewdrop/breakpointInstances`.
+
+Restart launches a new process with the session's breakpoint definitions
+and fresh hit counts, frames and values. An attach session can detach
+while preserving the target. On Linux x86-64, losing the editor connection
+ends a session-owned target through normal cleanup. A forced termination
+of the adapter itself released the trace and resumed the stopped target
+in the Linux test. [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/specification)
+
 The adapter uses separate byte streams for the program and DAP. Output
 events carry display text and preserve each raw chunk in `data.bytes` as
 base64. Frame and value handles expire before execution resumes. Optional

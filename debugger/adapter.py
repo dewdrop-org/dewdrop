@@ -4,6 +4,7 @@ import argparse
 import base64
 import codecs
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from queue import Empty, Queue
 import os
@@ -32,10 +33,36 @@ class RequestError(ValueError):
 @dataclass
 class Breakpoint:
     engine: object
+    requested_line: int | None
     condition: str = ""
     hit_condition: str = ""
     log_message: str = ""
     hits: int = 0
+    reported: dict | None = None
+
+
+@dataclass(frozen=True)
+class Launch:
+    args: list
+    cwd: Path
+    environment: dict
+    stdin: Path | str
+    stop_on_entry: bool
+
+    @classmethod
+    def read(cls, arguments, program):
+        args = strings(arguments.get("args", []), "launch arguments")
+        cwd = Path(arguments.get("cwd", program.parent)).resolve(strict=True)
+        if not cwd.is_dir():
+            raise RequestError("invalid working directory")
+        environment = arguments.get("env", {})
+        if not isinstance(environment, dict) or len(environment) > 1024 or any(
+                not isinstance(key, str) or not key or "=" in key or "\0" in key or
+                value is not None and (not isinstance(value, str) or "\0" in value)
+                for key, value in environment.items()):
+            raise RequestError("invalid environment overrides")
+        stdin = Path(arguments["stdin"]).resolve(strict=True) if "stdin" in arguments else os.devnull
+        return cls(args, cwd, environment, stdin, bool(arguments.get("stopOnEntry", False)))
 
 
 def integer(arguments, key, default=None, low=0, high=1 << 31):
@@ -70,8 +97,10 @@ class Adapter:
     REQUESTS = {
         "initialize": "initialize", "launch": "prepare", "attach": "prepare",
         "configurationDone": "configuration_done", "disconnect": "disconnect", "terminate": "terminate",
+        "restart": "restart",
         "setBreakpoints": "source_breakpoints", "setFunctionBreakpoints": "function_breakpoints",
         "setExceptionBreakpoints": "exception_breakpoints", "breakpointLocations": "breakpoint_locations",
+        "dewdrop/breakpointInstances": "breakpoint_instances",
         "continue": "continue_request", "next": "step", "stepIn": "step", "stepOut": "step", "pause": "pause",
         "stepInTargets": "step_targets", "threads": "threads", "stackTrace": "stack", "scopes": "scopes",
         "variables": "variables", "evaluate": "evaluate_request", "exceptionInfo": "exception_info",
@@ -114,6 +143,7 @@ class Adapter:
         self.stop_epoch = 0
         self.all_threads_stopped = False
         self.outputs = []
+        self.launch_count = 0
         self.temp = tempfile.TemporaryDirectory(prefix="dewdrop-debug-session-")
 
     def dispatch(self, request):
@@ -142,6 +172,7 @@ class Adapter:
             raise RequestError("Dew debugging requires filesystem paths")
         self.state = "initialized"
         return {"supportsConfigurationDoneRequest": True, "supportsTerminateRequest": True,
+                "supportsRestartRequest": True,
                 "supportsFunctionBreakpoints": True, "supportsConditionalBreakpoints": True,
                 "supportsHitConditionalBreakpoints": True, "supportsLogPoints": True,
                 "supportsEvaluateForHovers": True, "supportsStepInTargetsRequest": True,
@@ -157,18 +188,9 @@ class Adapter:
             raise RequestError("Dew debug target must be a linked executable")
         self.owns_process = command == "launch"
         if self.owns_process:
-            self.launch_arguments = strings(arguments.get("args", []), "launch arguments")
-            self.cwd = Path(arguments.get("cwd", program.parent)).resolve(strict=True)
-            if not self.cwd.is_dir():
-                raise RequestError("invalid working directory")
-            self.environ = arguments.get("env", {})
-            if not isinstance(self.environ, dict) or len(self.environ) > 1024 or any(
-                    not isinstance(key, str) or not key or "=" in key or "\0" in key or
-                    value is not None and (not isinstance(value, str) or "\0" in value)
-                    for key, value in self.environ.items()):
-                raise RequestError("invalid environment overrides")
-            self.stdin = Path(arguments["stdin"]).resolve(strict=True) if "stdin" in arguments else os.devnull
-            self.stop_on_entry = bool(arguments.get("stopOnEntry", False))
+            self.launch_options = arguments.copy()
+            self.launch = Launch.read(self.launch_options, program)
+            self.stop_on_entry = self.launch.stop_on_entry
         else:
             self.pid = integer(arguments, "processId", low=1)
             self.stop_on_entry = bool(arguments.get("stopOnEntry", True))
@@ -185,6 +207,8 @@ class Adapter:
             self.debugger.DeleteTarget(self.target)
             self.target = None
             raise RequestError(f"could not read the linked Dew executable: {error}") from error
+        self.listener.StartListeningForEvents(self.target.GetBroadcaster(),
+                                               self.lldb.SBTarget.eBroadcastBitBreakpointChanged)
         self.state = "configuring"
         self.after.append(("initialized", None))
 
@@ -214,20 +238,21 @@ class Adapter:
                 raise RequestError("the Dew user entry could not be resolved")
         error = engine.SBError()
         if self.owns_process:
-            launch = engine.SBLaunchInfo(self.launch_arguments)
+            self.launch_count += 1
+            launch = engine.SBLaunchInfo(self.launch.args)
             launch.SetListener(self.listener)
-            launch.SetWorkingDirectory(str(self.cwd))
+            launch.SetWorkingDirectory(str(self.launch.cwd))
             environment = dict(os.environ)
-            for name, value in self.environ.items():
+            for name, value in self.launch.environment.items():
                 if value is None:
                     environment.pop(name, None)
                 else:
                     environment[name] = value
             launch.SetEnvironmentEntries([f"{name}={value}" for name, value in environment.items()], False)
             launch.SetLaunchFlags(launch.GetLaunchFlags() & ~engine.eLaunchFlagDisableASLR)
-            launch.AddOpenFileAction(0, str(self.stdin), True, False)
+            launch.AddOpenFileAction(0, str(self.launch.stdin), True, False)
             for fd, category in ((1, "stdout"), (2, "stderr")):
-                path = Path(self.temp.name, category)
+                path = Path(self.temp.name, f"{self.launch_count}-{category}")
                 path.touch()
                 launch.AddOpenFileAction(fd, str(path), False, True)
                 decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -242,6 +267,41 @@ class Adapter:
         self.after.append(("process", {"name": self.program.name, "systemProcessId": self.process.GetProcessID(),
                                        "isLocalProcess": True, "startMethod": "launch" if self.owns_process else "attach"}))
         return {}
+
+    def restart(self, request, _):
+        self.require_target()
+        if not self.owns_process:
+            raise RequestError("restart requires a Dew process launched by this session")
+        if self.state not in ("running", "stopped"):
+            raise RequestError("no active Dew process to restart")
+        overrides = request.get("arguments", {})
+        if not isinstance(overrides, dict):
+            raise RequestError("invalid Dew restart configuration")
+        options = self.launch_options | overrides
+        if Path(options["program"]).resolve(strict=True) != self.program:
+            raise RequestError("use a new debug session to change the Dew executable")
+        launch = Launch.read(options, self.program)
+        self.require_status(self.process.Kill(), "LLDB could not retire the previous Dew process")
+        self.output(final=True)
+        self.close_output()
+        self.cancel_plan()
+        self.remove_internal("entry")
+        self.handles.clear()
+        self.threads_seen.clear()
+        self.inspector.runtime = None
+        self.runtime_ready = False
+        self.all_threads_stopped = False
+        self.pause_pending = False
+        self.exception = None
+        self.last_stop = -1
+        for breakpoint in self.breakpoints.values():
+            breakpoint.hits = 0
+        self.launch = launch
+        self.launch_options = options
+        self.stop_on_entry = launch.stop_on_entry
+        self.include_runtime = bool(options.get("debugRuntimeSource", False))
+        self.state = "configuring"
+        return self.configuration_done({}, "restart")
 
     @staticmethod
     def require_status(error, message):
@@ -269,7 +329,7 @@ class Adapter:
         if not result["verified"] and requested is None and bp.GetNumLocations():
             result["verified"] = True
         if not result["verified"]:
-            result["message"] = "no executable Dew location resolved in this loaded image"
+            result["message"] = "no executable Dew location in the loaded images"
             if requested is not None:
                 result["line"] = self.out_line(requested)
         return result
@@ -287,10 +347,14 @@ class Adapter:
         try:
             for spec in specs:
                 bp, row = factory(spec)
+                if not bp.IsValid():
+                    raise RequestError("LLDB could not create the Dew breakpoint")
                 created.append(bp.GetID())
-                self.breakpoints[bp.GetID()] = Breakpoint(bp, spec.get("condition", ""),
-                                                         spec.get("hitCondition", ""), spec.get("logMessage", ""))
-                result.append(self.public_breakpoint(bp, row))
+                public = self.public_breakpoint(bp, row)
+                self.breakpoints[bp.GetID()] = Breakpoint(bp, row, spec.get("condition", ""),
+                                                         spec.get("hitCondition", ""), spec.get("logMessage", ""),
+                                                         reported=public)
+                result.append(public)
         except Exception:
             for key in created:
                 self.target.BreakpointDelete(key)
@@ -309,10 +373,9 @@ class Adapter:
             row = self.in_line(spec)
             column = spec.get("column")
             source = self.lldb.SBFileSpec(path)
-            if column is None:
-                return self.target.BreakpointCreateByLocation(source, row), row
-            position = integer(spec, "column", low=self.column_base) - self.column_base + 1
-            return self.target.BreakpointCreateByLocation(source, row, position, 0, self.lldb.SBFileSpecList()), row
+            position = 0 if column is None else integer(spec, "column", low=self.column_base) - self.column_base + 1
+            return self.target.BreakpointCreateByLocation(source, row, position, 0,
+                                                          self.lldb.SBFileSpecList(), False), row
 
         return self.replace_breakpoints(path, arguments.get("breakpoints", []), make)
 
@@ -324,6 +387,43 @@ class Adapter:
             return self.target.BreakpointCreateByName(name), None
 
         return self.replace_breakpoints(None, arguments.get("breakpoints", []), make)
+
+    def breakpoint_instances(self, arguments, _):
+        self.require_target()
+        key = integer(arguments, "breakpointId", low=1)
+        logical = self.breakpoints.get(key)
+        if logical is None:
+            raise RequestError("unknown Dew breakpoint")
+        start = integer(arguments, "start", 0)
+        count = integer(arguments, "count", 0, high=257) or 128
+        total = logical.engine.GetNumLocations()
+        instances = []
+        for index in range(start, min(total, start + count)):
+            location = logical.engine.GetLocationAtIndex(index)
+            address = location.GetAddress()
+            function, symbol = address.GetFunction(), address.GetSymbol()
+            instance = {"id": location.GetID(), "name": function.GetName() or symbol.GetName() or "<native>",
+                        "linkageName": function.GetMangledName() or symbol.GetMangledName() or symbol.GetName() or "",
+                        "module": address.GetModule().GetFileSpec().GetFilename() or ""}
+            parameters = function.GetType().GetFunctionArgumentTypes()
+            instance["parameterTypes"] = [parameters.GetTypeAtIndex(i).GetName() or "?"
+                                          for i in range(min(parameters.GetSize(), 16))]
+            line = address.GetLineEntry()
+            if line.IsValid():
+                instance.update(line=self.out_line(line.GetLine()), column=self.out_column(line.GetColumn()),
+                                source=self.make_source(line.GetFileSpec()))
+            instances.append(instance)
+        return {"instances": instances, "totalInstances": total}
+
+    def report_breakpoint_change(self, event):
+        engine = self.lldb.SBBreakpoint.GetBreakpointFromEvent(event)
+        logical = self.breakpoints.get(engine.GetID())
+        if logical is None:
+            return
+        public = self.public_breakpoint(engine, logical.requested_line)
+        if public != logical.reported:
+            logical.reported = public
+            self.writer.event("breakpoint", {"reason": "changed", "breakpoint": public})
 
     def exception_breakpoints(self, arguments, _):
         self.require_target()
@@ -507,8 +607,26 @@ class Adapter:
         return evaluate(expression, lambda name: self.inspector.resolve(frame, name))
 
     def evaluate_request(self, arguments, _):
+        context = arguments.get("context", "watch")
+        if context == "repl" and arguments["expression"].strip() == ":breakpoints":
+            self.require_target()
+            rows = []
+            for key in islice(self.breakpoints, 32):
+                result = self.breakpoint_instances({"breakpointId": key, "count": 16}, None)
+                for location in result["instances"]:
+                    source = location.get("source") or {}
+                    position = f"{source.get('name', location['module'])}:{location.get('line', 0)}"
+                    params = ", ".join(location["parameterTypes"])
+                    rows.append(f"{key}.{location['id']} {location['name']}({params}) at {position}")
+                if not result["totalInstances"]:
+                    rows.append(f"{key} pending")
+                elif result["totalInstances"] > 16:
+                    rows.append(f"{key} has {result['totalInstances'] - 16} more locations")
+            if len(self.breakpoints) > 32:
+                rows.append(f"{len(self.breakpoints) - 32} more breakpoints")
+            return {"result": "\n".join(rows) or "No Dew breakpoints", "variablesReference": 0}
         self.require_stopped(inspect=True)
-        if arguments.get("context", "watch") not in ("watch", "hover", "repl", "clipboard", "variables"):
+        if context not in ("watch", "hover", "repl", "clipboard", "variables"):
             raise RequestError("unsupported Dew expression context")
         if "frameId" in arguments:
             frame = self.handles.get(arguments["frameId"], "frame")
@@ -965,7 +1083,12 @@ class Adapter:
         for _ in range(64):
             if not self.listener.GetNextEvent(event):
                 break
+            if self.lldb.SBBreakpoint.EventIsBreakpointEvent(event):
+                self.report_breakpoint_change(event)
+                continue
             if not self.lldb.SBProcess.EventIsProcessEvent(event):
+                continue
+            if self.lldb.SBProcess.GetProcessFromEvent(event).GetUniqueID() != self.process.GetUniqueID():
                 continue
             state = self.lldb.SBProcess.GetStateFromEvent(event)
             if state == self.lldb.eStateStopped and not self.lldb.SBProcess.GetRestartedFromEvent(event):
@@ -983,14 +1106,18 @@ class Adapter:
             if self.state == "running" and self.process.GetState() == self.lldb.eStateStopped:
                 self.report_stop()
 
+    def close_output(self):
+        for _, stream, _ in self.outputs:
+            stream.close()
+        self.outputs.clear()
+
     def close(self):
         if self.process and self.process.IsValid() and self.state not in ("exited", "disconnected"):
             if self.owns_process:
                 self.process.Kill()
             else:
                 self.process.Detach(False)
-        for _, stream, _ in self.outputs:
-            stream.close()
+        self.close_output()
         self.temp.cleanup()
         self.lldb.SBDebugger.Destroy(self.debugger)
 

@@ -5,10 +5,14 @@ import base64
 from contextlib import contextmanager
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from unittest.mock import patch
 
 from check_debug_probe import DapClient, TIMEOUT, expect, run
@@ -22,7 +26,7 @@ from debugger.protocol import Input, ProtocolError, read_message
 
 
 @contextmanager
-def adapter():
+def adapter(expected_exit=0):
     with subprocess.Popen((sys.executable, "-m", "debugger.adapter"), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, cwd=ROOT) as process:
         try:
@@ -34,7 +38,7 @@ def adapter():
             except subprocess.TimeoutExpired:
                 process.kill()
                 raise
-        expect(process.returncode, 0)
+        expect(process.returncode, expected_exit)
 
 
 def failure(client, command, message, **arguments):
@@ -154,6 +158,68 @@ def source_steps(program):
         finish(client, 75)
 
 
+def generic_breakpoints(program):
+    source = "generic_breakpoints.dew"
+    with adapter() as (_, client):
+        prepare(client, program)
+        blank, generic = breakpoints(client, source, 5, 2)
+        expect((blank["verified"], blank["line"], generic["verified"]), (False, 5, True))
+        if "no executable Dew location" not in blank.get("message", ""):
+            raise AssertionError(blank)
+        wrong = client.request("setBreakpoints", source={"path": str(SOURCES / "missing" / source)},
+                               breakpoints=[{"line": 2}])["breakpoints"]
+        expect(wrong[0]["verified"], False)
+        response = client.request("dewdrop/breakpointInstances", breakpointId=generic["id"])
+        expect(response["totalInstances"], 2)
+        expect([location["line"] for location in response["instances"]], [2, 2])
+        expect(len({location["id"] for location in response["instances"]}), 2)
+        expect(len({tuple(location["parameterTypes"]) for location in response["instances"]}), 2)
+        page = client.request("dewdrop/breakpointInstances", breakpointId=generic["id"], start=1, count=1)
+        expect(page["instances"], response["instances"][1:])
+        start(client)
+        first = stopped(client, "breakpoint")
+        thread = first["threadId"]
+        expect(first["hitBreakpointIds"], [generic["id"]])
+        expect(expression(client, "input"), "7")
+        report = client.request("evaluate", context="repl", expression=":breakpoints")["result"]
+        expect(report.count("retain("), 2)
+        second = request_and_stop(client, "continue", "breakpoint", threadId=thread)
+        expect(second["hitBreakpointIds"], [generic["id"]])
+        expect(expression(client, "input"), "18446744073709551614")
+        expect(breakpoints(client, source), [])
+        failure(client, "dewdrop/breakpointInstances", "unknown Dew breakpoint", breakpointId=generic["id"])
+        client.request("continue", threadId=thread)
+        finish(client, 42)
+
+
+def late_breakpoint(compiler, work):
+    from dwarf_elf import materialize_dwarf
+
+    source = SOURCES / "late_module.dew"
+    original = work / "late-original.o"
+    raw = run(compiler, "-Dtarget=x86_64", "-Dos=linux", "--opt=debug", "-g", source,
+              stdout=subprocess.PIPE).stdout
+    original.write_bytes(materialize_dwarf(raw))
+    image = work / "late.so"
+    run("clang", "-shared", "-nostdlib", "-fuse-ld=lld", original, "-o", image)
+    host = work / "module-host"
+    run("clang", "-g", "-no-pie", "-rdynamic", SOURCES / "late_module_host.c", "-ldl", "-o", host)
+    with adapter() as (_, client):
+        prepare(client, host, args=[str(image)])
+        pending, = breakpoints(client, source.name, 2)
+        expect(pending["verified"], False)
+        start(client)
+        changed = client.event("breakpoint")
+        resolved = changed["breakpoint"]
+        expect((changed["reason"], resolved["id"], resolved["verified"], resolved["line"]),
+               ("changed", pending["id"], True, 2))
+        stop = stopped(client, "breakpoint")
+        expect(stop["hitBreakpointIds"], [pending["id"]])
+        expect(expression(client, "input"), "4")
+        client.request("continue", threadId=stop["threadId"])
+        finish(client, 42)
+
+
 def checked_data(program):
     with adapter() as (_, client):
         prepare(client, program)
@@ -258,6 +324,7 @@ def pause_and_attach(program):
                 prepare(client, program, command="attach", processId=target.pid)
                 start(client)
                 stopped(client, "entry")
+                failure(client, "restart", "launched by this session")
                 client.request("disconnect", terminateDebuggee=False)
                 client.event("terminated")
                 expect(target.poll(), None)
@@ -269,6 +336,75 @@ def pause_and_attach(program):
                     except subprocess.TimeoutExpired:
                         target.kill()
                         target.wait(timeout=TIMEOUT)
+
+
+def restart_and_disconnect(program):
+    with adapter() as (_, client):
+        prepare(client, program)
+        point, = breakpoints(client, "main.dew", {"line": 2, "hitCondition": "1"})
+        client.request("configurationDone")
+        first_pid = client.event("process")["systemProcessId"]
+        first = stopped(client, "breakpoint")
+        expect(first["hitBreakpointIds"], [point["id"]])
+        original = frame(client, first["threadId"], "caller", 2)
+        failure(client, "restart", "invalid environment", arguments={"env": {"": "invalid"}})
+        expect(expression(client, "input", original["id"]), "4")
+        client.request("restart")
+        second_pid = client.event("process")["systemProcessId"]
+        if first_pid == second_pid or Path(f"/proc/{first_pid}").exists():
+            raise AssertionError("restart kept the old native process")
+        second = stopped(client, "breakpoint")
+        expect(second["hitBreakpointIds"], [point["id"]])
+        failure(client, "scopes", "stale", frameId=original["id"])
+        current = frame(client, second["threadId"], "caller", 2)
+        expect(expression(client, "input", current["id"]), "4")
+        client.request("disconnect")
+        client.event("terminated")
+        if Path(f"/proc/{second_pid}").exists():
+            raise AssertionError("disconnect kept the session-owned native process")
+
+
+def wait_untraced(process_id):
+    path = Path(f"/proc/{process_id}/status")
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        fields = dict(line.split(":", 1) for line in path.read_text().splitlines())
+        if fields["TracerPid"].strip() == "0" and fields["State"].strip()[0] not in "TtZX":
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"LLDB left test process {process_id} stopped or traced")
+
+
+def controller_loss(program):
+    with adapter() as (engine, client):
+        prepare(client, program, stopOnEntry=True)
+        client.request("configurationDone")
+        pid = client.event("process")["systemProcessId"]
+        stopped(client, "entry")
+        descriptor = os.pidfd_open(pid)
+        try:
+            engine.stdin.close()
+            expect(engine.wait(timeout=TIMEOUT), 0)
+            expect(select.select([descriptor], [], [], TIMEOUT)[0], [descriptor])
+        finally:
+            os.close(descriptor)
+    with adapter(-signal.SIGKILL) as (engine, client):
+        prepare(client, program, stopOnEntry=True)
+        client.request("configurationDone")
+        pid = client.event("process")["systemProcessId"]
+        stopped(client, "entry")
+        descriptor = os.pidfd_open(pid)
+        try:
+            engine.kill()
+            expect(engine.wait(timeout=TIMEOUT), -signal.SIGKILL)
+            wait_untraced(pid)
+        finally:
+            try:
+                signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            select.select([descriptor], [], [], TIMEOUT)
+            os.close(descriptor)
 
 
 def output_bytes(program):
@@ -353,6 +489,17 @@ def main():
             build(compiler.resolve(), kind, binary, "--debug-runtime", "inspect", sources=tuple(SOURCES / file for file in files))
             test(binary)
             print(f"Dew DAP {name} passed")
+        restart_and_disconnect(work / "step")
+        print("Dew DAP restart, fresh process and handles, and owned disconnect passed")
+        controller_loss(work / "pause")
+        print("Dew DAP editor EOF terminated its target; forced Linux controller loss released the trace")
+        for compiler, kind in ((args.bootstrap, "bootstrap"), (args.compiler, "dew")):
+            binary = work / f"{kind}-generic-breakpoints"
+            build(compiler.resolve(), kind, binary, sources=(SOURCES / "generic_breakpoints.dew",))
+            generic_breakpoints(binary)
+            print(f"Dew DAP {kind} exact source and generic instance breakpoints passed")
+        late_breakpoint(args.compiler.resolve(), work)
+        print("Dew DAP pending breakpoint resolved when a native module loaded")
         failed_attach(work / "pause")
         assembly = work / "hardware_fault.S"
         assembly.write_text(".text\n.globl dh_user_fault\n.type dh_user_fault,@function\ndh_user_fault:\n"
