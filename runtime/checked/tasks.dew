@@ -160,8 +160,8 @@ fn task_finish(task: Address, local: Address) -> Unit {
     let result = task_execute(local, raw_load64(task + 8), raw_load32(task + 16),
                               raw_load32(task + 20), raw_load32(task + 24));
     raw_store32(task + 4, result);
-    store_release(task, 3);
-    task_wake(task, false);
+    // Only a joiner that changed the running phase to 4 can be parked.
+    if exchange_release(task, 3) == 4 { task_wake(task, false); }
 }
 
 export fn dd_task_worker_main(worker_index: U64) -> U32 {
@@ -183,6 +183,12 @@ export fn dd_task_worker_main(worker_index: U64) -> U32 {
             let task = task_remove_queued(state, count - 1, count);
             task_unlock(state);
             task_finish(task, local);
+            // The owner often submits another task just after this result.
+            // Use a bounded poll before parking to avoid a wake round trip.
+            var polls = 0u32;
+            while polls < 2048 && load_relaxed(state + 4) == 0 {
+                polls = polls + 1;
+            }
         } else {
             raw_store32(state + 8, raw_load32(state + 8) + 1);
             task_unlock(state);
@@ -216,11 +222,16 @@ export fn dd_task_spawn(argument: U32, entry: Address, arity: U32) -> U64 {
     let active = raw_load64(local);
     let context = if active == 0 { checked_owner_context() } else { active };
     let recursion = raw_load32(context + 8);
-    if local == state + 40 { task_start(state); }
+    if local == state + 40 && raw_load32(state + 20) == 0 { task_start(state); }
+    // Once startup completes, a zero worker count is immutable. The owner
+    // can run inline without contending on the task queue lock.
+    if raw_load32(state + 12) == 0 {
+        return task_completed(task_execute(local, entry, argument, arity, recursion));
+    }
     task_lock(state);
     let count = load_relaxed(state + 4);
     let available = raw_load64(state + 32);
-    if raw_load32(state + 12) == 0 || count >= raw_load32(state + 16) || available == 0 {
+    if count >= raw_load32(state + 16) || available == 0 {
         task_unlock(state);
         return task_completed(task_execute(local, entry, argument, arity, recursion));
     }
@@ -278,8 +289,15 @@ export fn dd_task_join(handle: U64, outstanding: U32) -> U32 {
         return task_collect(state, task, index);
     }
     var phase = load_acquire(task);
-    while phase == 2 {
-        task_wait(task, 2);
+    var polls = 0u32;
+    while phase == 2 && polls < 512 {
+        phase = load_acquire(task);
+        polls = polls + 1;
+    }
+    while phase == 2 || phase == 4 {
+        // Publishing the waiter's state before parking lets the worker
+        // omit its wake call when the joiner observed completion directly.
+        if phase == 4 || compare_exchange(task, 2, 4) == 2 { task_wait(task, 4); }
         phase = load_acquire(task);
     }
     if phase != 3 { checked_trap(67); }

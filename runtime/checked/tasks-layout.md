@@ -26,14 +26,23 @@ Worker locals are accessed by the worker itself, and the owner reclaims
 its own spare list at shutdown.
 
 Each task record holds the atomic phase at 0, result at 4, entry address at
-8, argument at 16, arity at 20 and recursion depth at 24. Under the queue
+8, argument at 16, arity at 20 and recursion depth at 24. The phase encodes
+free (0), queued (1), running (2), complete (3) and wait requested (4). Under the queue
 lock, a free record transitions to queued and a queued record can be
 claimed by either a worker or the joining caller. The executing thread
-publishes the result with a release store of the complete phase. Join
+publishes the result with a release exchange to the complete phase. Join
 acquires that phase before reading the result. It returns the record to
 the free mask under the lock. A saturated queue, empty worker pool or
 exhausted free mask runs the child inline. Completed inline handles
 encode the result in their upper bits and have the low bit set.
+
+A worker polls the pending word up to 2,048 times after completing a job.
+A joiner polls the running phase up to 512 times. These bounded intervals
+use CPU time to avoid entering the kernel when work or completion arrives
+quickly. A longer idle interval enters the platform wait after the polls.
+Before parking, a joiner claims the waiter phase with compare-and-exchange. Completion exchanges
+the phase to complete with release ordering and wakes only a parked or
+about-to-park joiner. The wait still compares the expected phase.
 
 The queue lock guards queue slots, sleepers and the free mask. Shutdown
 sets the pending count to its sentinel before waking workers. This value
