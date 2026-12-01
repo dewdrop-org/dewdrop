@@ -12,9 +12,10 @@ from build_debug import verify_desktop
 from check_debug_bundle import build_package, configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import (check_attach_wait, checked_data, checked_failure, hardware_fault, mismatched_attach,
-                                output_bytes, task_steps)
+                                output_bytes, source_values, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
+from check_native_values import VALUES, cli_values, dap_values
 from debug_runtime_layout import MAGIC
 from native_image import debug_image
 from link_native import FORMATS, ROOT
@@ -32,6 +33,7 @@ ARCHITECTURES = ("x86_64", "aarch64")
 def cases(kind):
     fixtures = {
         "debuggee": (MAIN, BUMP),
+        "source-values": (VALUES,),
         "checked-values": (SOURCES / "runtime_values.dew",),
         "checked-failure": (SOURCES / "failure.dew",),
     }
@@ -113,6 +115,19 @@ def check(args, kind, artifacts, work, target, execute):
     if scopes.count('name = "total"') != 2 or 'name = "input"' not in scopes or "DW_OP_breg" not in scopes:
         raise AssertionError(scopes)
     configure_source_breakpoints(program, SOURCE_MAP, execute=execute)
+    scalar_program = programs["source-values"]
+    records = run(args.pdbutil, "dump", "-types", scalar_program.with_suffix(".pdb"),
+                  capture_output=True, text=True).stdout
+    for kind_name, type_name in (("LF_ENUM", "Unit"), ("LF_STRUCTURE", "V128"), ("LF_STRUCTURE", "F16x8")):
+        if not re.search(rf"{kind_name} .*`{type_name}`", records):
+            raise AssertionError(f"missing {kind_name} for {type_name} in the linked Dew PDB")
+    stops = lldb(args, scalar_program, "breakpoint set -f values.dew -l 23")
+    if " at values.dew:23" not in stops:
+        raise AssertionError(stops)
+    if execute:
+        cli_values(args.lldb, scalar_program, settings=SOURCE_SETTINGS, windows=True)
+        dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS, windows=True)
+        source_values(scalar_program, SOURCE_MAP)
     values = programs["checked-values"]
     if not debug_image(values.read_bytes())[2]:
         raise AssertionError("the checked type table is absent from the linked PE")

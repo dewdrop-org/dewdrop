@@ -21,13 +21,13 @@ from unittest.mock import MagicMock, Mock, patch
 
 from check_debug_probe import DapClient, TIMEOUT, expect, run
 from check_native_debug import SOURCES, build
-from check_native_values import dap_variables
+from check_native_values import EXACT, SCALARS, VALUES, VECTORS, dap_variables
 from link_native import ROOT
 from native_link import C_FLAGS
 
 sys.path.insert(0, str(ROOT))
 from debugger.adapter import Adapter, RequestError
-from debugger.evaluate import EvaluationError, evaluate, text
+from debugger.evaluate import EvaluationError, Value, evaluate, text
 from debugger.protocol import Input, ProtocolError, read_message
 
 
@@ -129,6 +129,39 @@ def output_until_exit(client, status, *, stdout=b"", stderr=b""):
     expect(streams, {"stdout": stdout, "stderr": stderr})
     client.event("terminated")
     client.request("disconnect")
+
+
+def source_values(program, source_map=()):
+    with adapter() as (_, client):
+        prepare(client, program, sourceMap=list(source_map))
+        point, = breakpoints(client, VALUES.name, 22)
+        expect(point["verified"], True)
+        start(client)
+        thread = stopped(client, "breakpoint")["threadId"]
+        first = frame(client, thread, "inspect_values", 22)["id"]
+        expect(expression(client, "wide[1]", first), EXACT)
+
+        def inspect(depth):
+            current = frame(client, thread, "inspect_values", 23, depth)["id"]
+            for name, value in (SCALARS | {"byte_value": "251"}).items():
+                expect(expression(client, name, current), value)
+            for name, lanes in VECTORS.items():
+                for index, value in enumerate(lanes):
+                    expected = str(float(value)) if name in ("halves", "promoted") else value
+                    expect(expression(client, f"{name}[{index}]", current), expected)
+            raw = client.request("evaluate", expression="raw", context="watch", frameId=current)
+            expect(raw["type"], "V128")
+            expect(expression(client, "raw[3]", current), "192")
+            failure(client, "evaluate", "unknown Dew binding 'returned'", expression="returned",
+                    context="watch", frameId=current)
+
+        request_and_stop(client, "next", "step", threadId=thread)
+        inspect(0)
+        request_and_stop(client, "stepIn", "step", threadId=thread)
+        frame(client, thread, "clobber", 2)
+        inspect(1)
+        client.request("continue", threadId=thread)
+        finish(client, 42)
 
 
 def source_steps(program, source_map=()):
@@ -855,6 +888,13 @@ def models():
                              ("-7i64 % 3i64", "-1"), ("2u32 ** 3u32 ** 2u32", "512"),
                              ("true || unknown", "true"), ("1u32 << 33", "2"), ("U32(-1i64)", "4294967295")):
         expect(text(evaluate(sample, missing)), expected)
+    with patch("debugger.evaluate.time.monotonic", side_effect=(0.0, 0.1, 0.501)):
+        try:
+            evaluate("value", lambda _: Value("U32", 42))
+        except EvaluationError as error:
+            expect(str(error), "Dew evaluation limit exceeded")
+        else:
+            raise AssertionError("the evaluator accepted a value read past its deadline")
     request = json.dumps({"seq": 1, "type": "request", "command": "initialize", "arguments": {"label": "Dew λ"}},
                          ensure_ascii=False).encode()
     packet = f"Content-Length: {len(request)}\r\n\r\n".encode() + request
@@ -918,6 +958,10 @@ def main():
         controller_loss(work / "pause")
         print("Dew DAP editor EOF terminated its target; forced Linux controller loss released the trace")
         for compiler, kind in ((args.bootstrap, "bootstrap"), (args.compiler, "dew")):
+            values = work / f"{kind}-source-values"
+            build(compiler.resolve(), kind, values, sources=(VALUES,))
+            source_values(values)
+            print(f"Dew DAP {kind} exact scalar, Unit, SIMD, and caller values passed")
             binary = work / f"{kind}-generic-breakpoints"
             build(compiler.resolve(), kind, binary, sources=(SOURCES / "generic_breakpoints.dew",))
             generic_breakpoints(binary)

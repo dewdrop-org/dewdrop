@@ -3,7 +3,8 @@
 from collections import defaultdict
 import struct
 
-from dwarf_elf import Line, VECTOR_ELEMENTS, scope_ranges
+from dew_debug_types import VECTOR_ELEMENTS
+from dwarf_elf import Line, scope_ranges
 
 
 S_END = 0x0006
@@ -16,8 +17,10 @@ S_LOCAL = 0x113E
 S_DEFRANGE_REGISTER_REL = 0x1145
 DEBUG_S_SYMBOLS = 0xF1
 DEBUG_S_LINES = 0xF2
+LF_ENUMERATE = 0x1502
 LF_ARRAY = 0x1503
 LF_STRUCTURE = 0x1505
+LF_ENUM = 0x1507
 LF_FIELDLIST = 0x1203
 LF_MEMBER = 0x150D
 LF_ARGLIST = 0x1201
@@ -56,16 +59,23 @@ class Types:
         name = binding.type_name.encode("utf-8") + b"\0"
         if binding.encoding == 0:
             _, width, encoding = VECTOR_ELEMENTS[binding.type_name]
-            return self.add(LF_ARRAY, struct.pack("<IIH", SCALARS[(encoding, width)], U32, 16) + name)
+            lanes = self.add(LF_ARRAY, struct.pack("<IIH", SCALARS[encoding, width], U32, 16) + b"\0")
+            # Native PDB readers discard the name on an LF_ARRAY.
+            return self.structure(name, 16, lanes, b"lanes\0")
         if binding.encoding == 128:
-            return self.add(LF_STRUCTURE, struct.pack("<HHIIIH", 0, 0, 0, 0, 0, 1) + name)
+            unit = struct.pack("<HHH", LF_ENUMERATE, 3, 0) + b"()\0"
+            fields = self.add(LF_FIELDLIST, unit + record_padding(len(unit)))
+            return self.add(LF_ENUM, struct.pack("<HHII", 1, 0, SCALARS[7, 1], fields) + name)
         if binding.encoding == 256:
             # A checked value is an opaque handle. Its payload is decoded by
             # Dew's reader against the separate runtime and layout descriptor.
-            field = struct.pack("<HHIH", LF_MEMBER, 3, SCALARS[7, binding.width], 0) + b"handle\0"
-            fields = self.add(LF_FIELDLIST, field + record_padding(len(field)))
-            return self.add(LF_STRUCTURE, struct.pack("<HHIIIH", 1, 0, fields, 0, 0, binding.width) + name)
+            return self.structure(name, binding.width, SCALARS[7, binding.width], b"handle\0")
         raise ValueError("unsupported Dew CodeView binding type")
+
+    def structure(self, name, width, field_type, field_name):
+        field = struct.pack("<HHIH", LF_MEMBER, 3, field_type, 0) + field_name
+        fields = self.add(LF_FIELDLIST, field + record_padding(len(field)))
+        return self.add(LF_STRUCTURE, struct.pack("<HHIIIH", 1, 0, fields, 0, 0, width) + name)
 
     def assembly(self, assembly_bytes):
         if self.records:

@@ -16,7 +16,7 @@ from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import (build_thread_control, check_attach_wait, checked_data, checked_failure,
                                 check_thread_control, compound_values, generic_breakpoints, hardware_fault,
                                 mismatched_attach, output_bytes, restart_and_disconnect, short_task_steps,
-                                source_steps, statement_steps, task_steps)
+                                source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SETTINGS, SOURCES, build, cli_check, dap_check
 from check_native_runtime import (build_callback_bridge, check_arrays, check_callback_bridge,
                                   check_failure, check_tasks, check_worker_frame, lldb_check,
@@ -191,6 +191,7 @@ def check(args, target, kind, work, emulator, cpu):
     if emulator is None:
         configure_source_breakpoints(source, SOURCE_MAP, execute=True)
         for description, test, program in (
+            ("exact scalar, Unit, SIMD and caller values", source_values, values),
             ("conditions, logpoints and source steps", source_steps, source),
             ("same-line statement steps", statement_steps, work / "statement_steps"),
             ("generic and exact source breakpoints", generic_breakpoints, work / "generic_breakpoints"),

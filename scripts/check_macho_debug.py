@@ -14,9 +14,10 @@ from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, failure, hardware_fault,
-                                mismatched_attach, output_bytes, task_steps)
+                                mismatched_attach, output_bytes, source_values, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
 from check_native_runtime import check_arrays, check_callback_bridge, check_failure, check_tasks, check_worker_frame
+from check_native_values import VALUES, cli_values, dap_values
 from debug_runtime_layout import MAGIC
 from link_checked_desktop import link_macos_objects, macos_sdk, sign_macos_debug_target
 from link_native import FORMATS, ROOT
@@ -34,6 +35,7 @@ SOURCE_SETTINGS = (f'settings set target.source-map "{RECORDED_SOURCE}" "{FIXTUR
 def cases(kind):
     fixtures = {
         "debuggee": (MAIN, BUMP),
+        "source-values": (VALUES,),
         "checked-values": (SOURCES / "runtime_values.dew",),
         "checked-failure": (SOURCES / "failure.dew",),
     }
@@ -161,6 +163,10 @@ def check(args, work, artifacts, kind, arch, native):
             raise AssertionError(lines)
     configure_source_breakpoints(program, SOURCE_MAP, execute=native)
     reject_unrelated_symbols(program, programs["checked-values"], work / "wrong symbols")
+    scalar_program = programs["source-values"]
+    stops = static_stops(args, scalar_program, "breakpoint set -f values.dew -l 23")
+    if " at values.dew:23" not in stops:
+        raise AssertionError(stops)
     if kind == "bootstrap":
         callback = programs["bridge-callback"]
         attach = programs["attach-wait"]
@@ -176,6 +182,9 @@ def check(args, work, artifacts, kind, arch, native):
     if native:
         cli_check(args.lldb, program, settings=SOURCE_SETTINGS)
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
+        cli_values(args.lldb, scalar_program, settings=SOURCE_SETTINGS)
+        dap_values(args.adapter, scalar_program, settings=SOURCE_SETTINGS)
+        source_values(scalar_program, SOURCE_MAP)
         check_arrays(args.lldb, programs["checked-values"], settings=SOURCE_SETTINGS)
         checked_data(programs["checked-values"], SOURCE_MAP)
         check_failure(args.lldb, programs["checked-failure"])

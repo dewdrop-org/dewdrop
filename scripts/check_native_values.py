@@ -55,7 +55,7 @@ def range_model():
     expect(child.children[0].bindings[0].ranges, ())
 
 
-def cli_values(lldb, program, connect=None, *, settings=()):
+def cli_values(lldb, program, connect=None, *, settings=(), windows=False):
     actions = (
         *SETTINGS, *settings,
         "breakpoint set --file values.dew --line 22",
@@ -72,9 +72,21 @@ def cli_values(lldb, program, connect=None, *, settings=()):
     output = result.stdout
     if "error:" in output or "exited with status = 42" not in output:
         raise AssertionError(output)
-    records = [dict(re.findall(r"^\(.*?\) (\w+) = (.+)$", command, re.MULTILINE))
+    records = [dict(re.findall(r"^\(.*?\) (\w+) = (\{\n  lanes = [^\n]+\n\}|.+)$", command, re.MULTILINE))
                for command in output.split("(lldb) ") if command.startswith("frame variable")]
     old, before_call, caller, after_return, inner, tail = records
+    if windows:
+        for values in (old, before_call, caller):
+            for name in VECTORS.keys() & values.keys():
+                rendered = values[name]
+                if name == "narrow":
+                    lanes = re.findall(r"\\x([0-9a-fA-F]{2})", rendered)
+                    values[name] = "(" + ", ".join(signed_byte_lane(f"0x{lane}") for lane in lanes) + ")"
+                else:
+                    lanes = re.search(r"lanes = \(([^)]+)\)", rendered)
+                    if not lanes:
+                        raise AssertionError(rendered)
+                    values[name] = "(" + re.sub(r"\[\d+\] = ", "", lanes[1]) + ")"
     expect(old, {"wide": f"({EXACT}, {EXACT})"})
     rendered = {name: f"({', '.join(lanes)})" for name, lanes in VECTORS.items()}
     for values in (before_call, caller):
@@ -99,7 +111,7 @@ def dap_variables(client, frame):
             for item in read_variables(client, scope["variablesReference"])}
 
 
-def dap_values(adapter, program, connect=None, *, settings=()):
+def dap_values(adapter, program, connect=None, *, settings=(), windows=False):
     with subprocess.Popen((adapter,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=ROOT) as process:
         client = DapClient(process)
         try:
@@ -122,12 +134,17 @@ def dap_values(adapter, program, connect=None, *, settings=()):
 
             def variables(function, row, depth=0):
                 frame = client.request("stackTrace", threadId=thread)["stackFrames"][depth]
-                expect(frame["name"].split("(")[0], function)
+                name = frame["name"].split("(")[0]
+                expect(name.removeprefix("dw_") if windows else name, function)
                 expect(frame["line"], row)
                 return dap_variables(client, frame)
 
             def lanes(variable, expected, decode=str):
                 children = read_variables(client, variable["variablesReference"])
+                if windows:
+                    array, = children
+                    expect(array["name"], "lanes")
+                    children = read_variables(client, array["variablesReference"])
                 expect([decode(child["value"]) for child in children], expected)
 
             def reported_values(current):

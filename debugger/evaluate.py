@@ -238,7 +238,7 @@ def binary(symbol, left, right):
 
 def evaluate(source, resolve):
     tree = parse(source)
-    deadline = time.monotonic() + 0.1
+    deadline = time.monotonic() + 0.5
     remaining = 512
 
     def visit(node):
@@ -294,4 +294,7 @@ def evaluate(source, resolve):
             return rhs
         return binary(symbol, lhs, visit(right))
 
-    return visit(tree)
+    result = visit(tree)
+    if time.monotonic() > deadline:
+        raise EvaluationError("Dew evaluation limit exceeded")
+    return result

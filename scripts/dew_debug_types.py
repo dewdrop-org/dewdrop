@@ -8,6 +8,12 @@ import struct
 TYPE_MAGIC = b"DEWTYP01"
 MAX_TYPE_BYTES = 16 * 1024 * 1024
 HANDLE_TYPE = re.compile(r"DewHandle_([0-9a-f]{16})_([1-9][0-9]{0,9})\Z")
+VECTOR_ELEMENTS = {
+    "V128": ("U8", 1, 7), "I8x16": ("I8", 1, 5), "U8x16": ("U8", 1, 7),
+    "I16x8": ("I16", 2, 5), "U16x8": ("U16", 2, 7), "F16x8": ("F16", 2, 4),
+    "I32x4": ("I32", 4, 5), "U32x4": ("U32", 4, 7), "F32x4": ("F32", 4, 4),
+    "I64x2": ("I64", 8, 5), "U64x2": ("U64", 8, 7), "F64x2": ("F64", 8, 4),
+}
 
 
 def encode_types(namespace, layouts):

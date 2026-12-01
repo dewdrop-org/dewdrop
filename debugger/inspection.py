@@ -5,7 +5,7 @@ import struct
 
 from debug_runtime_layout import SYMBOL
 from dew_debug_runtime import ArrayValue, InspectionError, Runtime
-from dew_debug_types import handle_type, read_type_tables
+from dew_debug_types import VECTOR_ELEMENTS, handle_type, read_type_tables, scalar
 from native_image import debug_image
 
 from .evaluate import EvaluationError, Value
@@ -124,6 +124,19 @@ class Inspector:
             if error.Fail():
                 raise InspectionError(error.GetCString() or "Dew float unavailable")
             return Value(FLOAT_NAMES[canonical], value)
+        if width == 16 and (vector := VECTOR_ELEMENTS.get(type_name)):
+            lane_type, lane_width, encoding = vector
+            error = self.lldb.SBError()
+            data = source.GetData().ReadRawData(error, 0, width)
+            if error.Fail() or len(data) != width:
+                raise InspectionError(error.GetCString() or "Dew vector lanes are unavailable")
+
+            def lane(index):
+                start = index * lane_width
+                return Value(lane_type, scalar(encoding, data[start:start + lane_width]))
+
+            elements = width // lane_width
+            return Value(type_name, f"{elements} lanes", index=lane, count=elements)
         if width == 16 and "vector_type(" in canonical:
             elements = source.GetNumChildren()
             if not 0 < elements <= 16:

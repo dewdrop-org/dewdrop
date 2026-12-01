@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 import hashlib
 import struct
 
-from dew_debug_types import encode_types
+from dew_debug_types import VECTOR_ELEMENTS, encode_types
 
 
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
@@ -191,24 +191,16 @@ ABBREVIATIONS = (
     (0x0B, True, ((0x11, 1), (0x12, 6))),
     (0x2E, False, ((3, 8), (0x6E, 8), (0x3A, 0x0F), (0x3B, 0x0F), (0x11, 1), (0x12, 6), (0x40, 0x18))),
     # DW_TAG_array_type / DW_TAG_subrange_type for fixed-width SIMD values.
-    (1, True, ((3, 8), (0x49, 0x13), (0x0B, 0x0B), (0x2107, 0x19))),
+    (1, True, ((0x49, 0x13), (0x0B, 0x0B), (0x2107, 0x19))),
     (0x21, False, ((0x37, 0x0B),)),
     # DW_TAG_lexical_block with DW_AT_ranges for disjoint machine ranges.
     (0x0B, True, ((0x55, 0x17),)),
-    # DW_TAG_typedef for Dew checked handles. The underlying type is U32.
+    # DW_TAG_typedef for named vectors and checked handles.
     (0x16, False, ((3, 8), (0x49, 0x13))),
     # DW_TAG_enumeration_type / DW_TAG_enumerator for the sole Unit value.
     (4, True, ((3, 8), (0x49, 0x13), (0x0B, 0x0B))),
     (0x28, False, ((3, 8), (0x1C, 0x0B))),
 )
-
-VECTOR_ELEMENTS = {
-    "V128": ("U8", 1, 7), "I8x16": ("I8", 1, 5), "U8x16": ("U8", 1, 7),
-    "I16x8": ("I16", 2, 5), "U16x8": ("U16", 2, 7), "F16x8": ("F16", 2, 4),
-    "I32x4": ("I32", 4, 5), "U32x4": ("U32", 4, 7), "F32x4": ("F32", 4, 4),
-    "I64x2": ("I64", 8, 5), "U64x2": ("U64", 8, 7), "F64x2": ("F64", 8, 4),
-}
-
 
 def abbreviations(*, address_base=False):
     out = Section()
@@ -295,11 +287,14 @@ def write_type(info, types, key):
     if encoding == 0:
         element = VECTOR_ELEMENTS[name]
         write_type(info, types, element)
-        types[key] = info.tell()
+        array = info.tell()
         info.put(8)
-        info.string(name)
         info.word(types[element])
         info.put(width, 9, width // element[1], 0)
+        types[key] = info.tell()
+        info.put(11)
+        info.string(name)
+        info.word(array)
     elif encoding == 256:
         underlying = ("U32", 4, 7) if width == 4 else ("U64", 8, 7)
         write_type(info, types, underlying)
