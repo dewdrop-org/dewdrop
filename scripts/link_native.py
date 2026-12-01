@@ -11,7 +11,7 @@ import tempfile
 
 from checked_runtime import add_runtime_selection, runtime_compiler
 from codeview import CodeView
-from dwarf_elf import (DEBUG_INSPECT, DebugElf, DebugRecords, materialize_dwarf, native_debug_flags,
+from dwarf_elf import (DEBUG_INSPECT, DEBUG_OPTIMIZED, DebugElf, DebugRecords, materialize_dwarf, native_debug_flags,
                        object_debug_model, validate_debug_model)
 from dwarf_macho import assembly_sections as macho_debug_sections, debug_model as macho_debug_model, unwind_directives
 from link_checked_desktop import add_desktop_options, desktop_objects, desktop_symbols, link_checked_desktop
@@ -298,7 +298,9 @@ def native_link(args, work):
         # Runtime frames need source lines and unwind rules in the first
         # profile. Full value locations are for the application.
         args.native_debug_info = "line"
-        args.native_debug_inspect = bool(native_debug_flags(parts[".dew.debug"][1]) & DEBUG_INSPECT)
+        debug_flags = native_debug_flags(parts[".dew.debug"][1])
+        args.native_debug_inspect = bool(debug_flags & DEBUG_INSPECT)
+        args.native_debug_optimization = "release" if debug_flags & DEBUG_OPTIMIZED else "debug"
         if host != "linux" and not args.emit_macos_objects:
             protect_output(desktop_symbols(output, host),
                            (output, artifact, args.lockfile, runtime_compiler(args), *args.link_object, *providers))

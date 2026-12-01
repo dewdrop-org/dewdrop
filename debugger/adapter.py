@@ -181,7 +181,13 @@ class Adapter:
         self.runtime_ready = False
         self.handles = Handles()
         self.source_handles = {}
+        self.source_recorded = {}
         self.source_paths = {}
+        self.source_fingerprints = {}
+        self.source_hash_cache = {}
+        self.source_warnings = set()
+        self.allow_modified_sources = False
+        self.symbol_path = None
         self.breakpoints = {}
         self.groups = {}
         self.internal = {}
@@ -250,6 +256,10 @@ class Adapter:
         base = self.launch.cwd if self.owns_process else program.parent
         self.source_map = SourceMap.read(arguments.get("sourceMap", []), base)
         self.include_runtime = bool(arguments.get("debugRuntimeSource", False))
+        self.allow_modified_sources = bool(arguments.get("allowModifiedSources", False))
+        symbol_option = arguments.get("symbols")
+        if symbol_option is not None and not isinstance(symbol_option, str):
+            raise RequestError("symbols must be a string path")
         self.program = program
         executable = program
         if program.suffix == ".wasm" or "wasmtime" in arguments:
@@ -272,10 +282,15 @@ class Adapter:
                 self.wasm.target = self.target
                 self.wasm_tasks = SerialTasks(self.wasm.model.get("tasks", []))
             if self.inspector.host == "macos":
-                self.load_macos_symbols(program)
+                self.load_macos_symbols(program, symbol_option, base)
+            elif self.inspector.host == "linux":
+                self.load_linux_symbols(program, symbol_option, base)
+            elif symbol_option:
+                self.load_explicit_symbols(program, symbol_option, base)
             module = self.target.GetModuleAtIndex(0)
             if not self.wasm and module.GetNumCompileUnits() == 0:
                 raise ValueError("no matching source symbols were loaded for this executable")
+            self.load_source_fingerprints(program, module)
             self.column_module = module if self.inspector.columns else None
             if not self.owns_process:
                 self.attach_identity = module.GetUUIDString()
@@ -312,23 +327,124 @@ class Adapter:
             return set(), None
         return None, None
 
-    def load_macos_symbols(self, program):
-        companion = program.with_name(program.name + ".dSYM") / "Contents" / "Resources" / "DWARF" / program.name
-        if not companion.is_file():
-            return
+    def add_verified_symbols(self, companion, label):
         module = self.target.GetModuleAtIndex(0)
         identity = module.GetUUIDString()
         if not identity or identity not in self.build_identities(companion):
-            raise ValueError("dSYM UUID does not match the linked Dew executable")
+            raise ValueError(f"{label} identity does not match the linked Dew executable")
+        self.symbol_path = companion
         if module.GetSymbolFileSpec().fullpath == str(companion):
             return
         if any(char in str(companion) for char in "\r\n`"):
-            raise ValueError("invalid dSYM companion path")
+            raise ValueError(f"invalid {label} path")
         path = str(companion).replace("\\", "\\\\").replace('"', '\\"')
         result = self.lldb.SBCommandReturnObject()
         self.debugger.GetCommandInterpreter().HandleCommand(f'target symbols add "{path}"', result)
         if not result.Succeeded():
-            raise ValueError(result.GetError() or "LLDB could not load the dSYM companion")
+            raise ValueError(result.GetError() or f"LLDB could not load the {label}")
+
+    def resolve_symbol_path(self, symbol_option, base):
+        path = Path(symbol_option)
+        if not path.is_absolute():
+            path = base / path
+        resolved = path.resolve()
+        if not resolved.exists():
+            raise ValueError(f"debug symbol file was not found: {symbol_option}")
+        return resolved
+
+    def load_macos_symbols(self, program, symbol_option=None, base=None):
+        if symbol_option:
+            companion = self.resolve_symbol_path(symbol_option, base or program.parent)
+            if companion.is_dir():
+                companion = companion / "Contents" / "Resources" / "DWARF" / program.name
+            if not companion.is_file():
+                raise ValueError(f"dSYM companion binary was not found: {symbol_option}")
+        else:
+            companion = program.with_name(program.name + ".dSYM") / "Contents" / "Resources" / "DWARF" / program.name
+            if not companion.is_file():
+                return
+        self.add_verified_symbols(companion, "dSYM UUID")
+
+    def load_linux_symbols(self, program, symbol_option=None, base=None):
+        module = self.target.GetModuleAtIndex(0)
+        if symbol_option:
+            companion = self.resolve_symbol_path(symbol_option, base or program.parent)
+            if not companion.is_file():
+                raise ValueError(f"debug symbol file must be a regular file: {symbol_option}")
+            self.add_verified_symbols(companion, "debug symbol file build")
+            return
+        companion = program.with_name(program.name + ".debug")
+        if module.GetNumCompileUnits() == 0 and companion.is_file():
+            self.add_verified_symbols(companion, "debug symbol file build")
+        elif module.GetSymbolFileSpec().fullpath:
+            loaded = Path(module.GetSymbolFileSpec().fullpath)
+            if loaded.is_file():
+                self.symbol_path = loaded
+
+    def load_explicit_symbols(self, program, symbol_option, base):
+        companion = self.resolve_symbol_path(symbol_option, base or program.parent)
+        if not companion.is_file():
+            raise ValueError(f"debug symbol file must be a regular file: {symbol_option}")
+        self.add_verified_symbols(companion, "debug symbol file")
+
+    def load_source_fingerprints(self, program, module):
+        self.source_fingerprints = {}
+        self.source_hash_cache = {}
+        self.source_warnings = set()
+        if self.wasm or self.inspector.host != "linux":
+            return
+        from native_image import elf_debug_sources
+        candidates = [program]
+        if self.symbol_path and self.symbol_path != program:
+            candidates.append(self.symbol_path)
+        sym_spec = module.GetSymbolFileSpec().fullpath if module and module.IsValid() else ""
+        if sym_spec:
+            sym_file = Path(sym_spec)
+            if sym_file.is_file() and sym_file not in candidates:
+                candidates.append(sym_file)
+        for candidate in candidates:
+            try:
+                sources = elf_debug_sources(candidate.read_bytes())
+            except (OSError, ValueError):
+                continue
+            for recorded, fingerprint in sources.items():
+                self.source_fingerprints[recorded] = fingerprint
+                normalized = os.path.normpath(recorded)
+                self.source_fingerprints[normalized] = fingerprint
+
+    def expected_fingerprint(self, recorded_path, local_path):
+        for candidate in (recorded_path, os.path.normpath(recorded_path), local_path, os.path.normpath(local_path)):
+            if candidate in self.source_fingerprints:
+                return self.source_fingerprints[candidate]
+        stripped = recorded_path.removeprefix("./")
+        return self.source_fingerprints.get(stripped)
+
+    def source_fingerprint_status(self, recorded_path, local_path):
+        expected = self.expected_fingerprint(recorded_path, local_path)
+        if not expected:
+            return "unknown", None, None
+        target = Path(local_path)
+        if not target.is_file():
+            return "missing", expected, None
+        stat = target.stat()
+        cache_key = (local_path, stat.st_mtime_ns, stat.st_size)
+        actual = self.source_hash_cache.get(cache_key)
+        if actual is None:
+            from native_image import fnv1a64
+            actual = fnv1a64(target.read_bytes())
+            self.source_hash_cache[cache_key] = actual
+        if actual == expected:
+            return "match", expected, actual
+        warn_key = (local_path, actual)
+        if warn_key not in self.source_warnings:
+            self.source_warnings.add(warn_key)
+            suffix = "; override enabled via allowModifiedSources" if self.allow_modified_sources else ""
+            self.writer.event("output", {
+                "category": "console",
+                "output": (f"Dew debug warning: source file modified since build: {local_path} "
+                           f"(expected {expected:016x}, found {actual:016x}{suffix})\n"),
+            })
+        return "modified", expected, actual
 
     def internal_breakpoint(self, role, symbol=None, *, address=None, location=None, pending=False):
         if role in self.internal:
@@ -735,13 +851,22 @@ class Adapter:
     def make_source(self, file):
         if not file.IsValid() or not file.fullpath:
             return None
-        path = self.source_map.local(file.fullpath)
+        recorded = file.fullpath
+        path = self.source_map.local(recorded)
         if path not in self.source_paths:
             ref = len(self.source_paths) + 1
             if ref > 4096:
                 raise RequestError("Dew source table exceeds its limit")
             self.source_paths[path] = ref
             self.source_handles[ref] = path
+            self.source_recorded[ref] = recorded
+        status, _, _ = self.source_fingerprint_status(recorded, path)
+        if status == "modified":
+            if self.allow_modified_sources:
+                return {"name": file.GetFilename(), "path": path, "sourceReference": 0,
+                        "origin": "modified since build (override)"}
+            return {"name": file.GetFilename(), "path": path, "sourceReference": self.source_paths[path],
+                    "presentationHint": "deemphasize", "origin": "modified since build"}
         reference = 0 if Path(path).is_absolute() and Path(path).is_file() else self.source_paths[path]
         return {"name": file.GetFilename(), "path": path, "sourceReference": reference}
 
@@ -752,14 +877,29 @@ class Adapter:
                 self.make_source(unit.GetFileSpec())
                 for index in range(unit.GetNumSupportFiles()):
                     self.make_source(unit.GetSupportFileAtIndex(index))
-        return {"sources": [{"name": Path(path).name, "path": path, "sourceReference": ref}
-                            for path, ref in self.source_paths.items()]}
+        entries = []
+        for path, ref in self.source_paths.items():
+            recorded = self.source_recorded.get(ref, path)
+            status, _, _ = self.source_fingerprint_status(recorded, path)
+            item = {"name": Path(path).name, "path": path, "sourceReference": ref}
+            if status == "modified":
+                item["origin"] = "modified since build (override)" if self.allow_modified_sources else "modified since build"
+                if not self.allow_modified_sources:
+                    item["presentationHint"] = "deemphasize"
+            entries.append(item)
+        return {"sources": entries}
 
     def source(self, arguments, _):
         key = integer(arguments, "sourceReference", low=1)
         path = self.source_handles.get(key)
         if path is None or not Path(path).is_file():
             raise RequestError("original Dew source is unavailable")
+        recorded = self.source_recorded.get(key, path)
+        status, expected, actual = self.source_fingerprint_status(recorded, path)
+        if status == "modified" and not self.allow_modified_sources:
+            raise RequestError(
+                f"Dew source file modified since build: {path} "
+                f"(expected {expected:016x}, found {actual:016x}; set allowModifiedSources to override)")
         with Path(path).open("rb") as stream:
             content = stream.read(512 * 1024 + 1)
         if len(content) > 512 * 1024:
@@ -844,13 +984,30 @@ class Adapter:
             frames.append(info)
         return {"stackFrames": frames, "totalFrames": total}
 
+    def active_scope_variables(self, frame, arguments, locals_):
+        values = frame.GetVariables(arguments, locals_, False, True)
+        seen = {item.GetName() for item in values if item.GetName()}
+        block = frame.GetBlock()
+        while block.IsValid():
+            for item in block.GetVariables(frame, arguments, locals_, False, self.lldb.eNoDynamicValues):
+                name = item.GetName()
+                if not name or name in seen:
+                    continue
+                if item.GetError().Fail() or item.GetValue() is None:
+                    values.Append(item)
+                    seen.add(name)
+            if block.IsInlined():
+                break
+            block = block.GetParent()
+        return values
+
     def scopes(self, arguments, _):
         self.require_stopped()
         frame = self.handles.get(arguments["frameId"], "frame")
         groups = (("Arguments", "arguments", True, False), ("Locals", "locals", False, True))
         scopes = []
         for label, hint, arguments, locals_ in groups:
-            values = frame.GetVariables(arguments, locals_, False, True)
+            values = self.active_scope_variables(frame, arguments, locals_)
             if self.wasm:
                 guest = self.lldb.SBValueList()
                 for item in values:

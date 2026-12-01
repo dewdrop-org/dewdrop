@@ -159,8 +159,10 @@ def check(bootstrap, dew, baseline, work):
                 success(invoke(compiler, "--check", "--opt=debug", *flags, *sources))
             else:
                 result = invoke(compiler, *flags, *sources)
-                if (result.returncode, result.stdout, result.stderr) != (2, b"", UNAVAILABLE):
-                    raise AssertionError(f"debug model verification failed for {sources}: {result}")
+                success(result)
+                elf = DebugElf(result.stdout)
+                if ".dew.debug" not in elf.by_name or not DebugRecords(elf.contents(elf.by_name[".dew.debug"])).sources():
+                    raise AssertionError(f"debug model verification failed for {sources}")
         check_options(compiler, is_bootstrap, solo[0][0], work)
         check_windows_source_prefix(compiler, is_bootstrap, work)
         check_debug_optimization(compiler, is_bootstrap, solo, work)

@@ -17,7 +17,7 @@ var total_dependencies: ScratchDependency[>..<] = [];
 var total_leaves_ready = false;
 struct InlineLeaf { op: u8 = 0, left: u8 = 0, right: u8 = 0 }
 var inline_leaves: InlineLeaf[>..<] = [];
-struct InlineStep { node: InstructionNode, ty: i64, left: i64 = -1, right: i64 = -1 }
+struct InlineStep { node: InstructionNode, ty: i64, left: i64 = -1, right: i64 = -1, call_token: i64 = -1 }
 struct InlineBody { first: i64 = 0, count: i64 = 0, result: i64 = -1, cost: i64 = 0 }
 var inline_steps: InlineStep[>..<] = [];
 var inline_bodies: InlineBody[>..<] = [];
@@ -70,7 +70,8 @@ fn collect_inline_body(id: i64) {
         mapped[value] = inline_steps.len - first;
         inline_steps.push(InlineStep { node: node, ty: values[value].ty,
             left: if node.count > 0 { mapped[operand(node, 0)] } else { -1 },
-            right: if node.count > 1 { mapped[operand(node, 1)] } else { -1 }
+            right: if node.count > 1 { mapped[operand(node, 1)] } else { -1 },
+            call_token: instruction_info[index].source
         });
     }
     if cost == 0 || result < 0 { inline_steps.resize(first); return; }
@@ -104,9 +105,13 @@ fn solve_inline_bodies() {
 }
 
 recursive fn emit_inline_body(id: i64, arguments: const i64[6]&, token: i64) -> i64 {
+    let track_inline = debug_recording && !debug_optimization() && token >= 0;
+    if track_inline { debug_inline_event(DebugInlineEnter, token, id); }
     if id < inline_leaves.len && inline_leaves[id].op != 0 {
         let leaf = inline_leaves[id];
-        return append_instruction(leaf.op, functions[id].result, [arguments[leaf.left], arguments[leaf.right]], 0, 0, token);
+        let result = append_instruction(leaf.op, functions[id].result, [arguments[leaf.left], arguments[leaf.right]], 0, 0, token);
+        if track_inline { debug_inline_event(DebugInlineExit, token, id); }
+        return result;
     }
     let body = inline_bodies[id];
     var mapped = [-1; InlineRowBudget];
@@ -119,10 +124,12 @@ recursive fn emit_inline_body(id: i64, arguments: const i64[6]&, token: i64) -> 
             var args = [0; 6];
             if node.count > 0 { args[0] = mapped[step.left]; }
             if node.count > 1 { args[1] = mapped[step.right]; }
-            mapped[offset] = if node.op == Call { emit_inline_body(node.a, args, token) }
+            let nested_token = if step.call_token >= 0 { step.call_token } else { token };
+            mapped[offset] = if node.op == Call { emit_inline_body(node.a, args, nested_token) }
                              else { append_instruction(node.op, step.ty, args[..node.count], node.a, 0, token) };
         }
     }
+    if track_inline { debug_inline_event(DebugInlineExit, token, id); }
     return mapped[body.result];
 }
 

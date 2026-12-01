@@ -13,6 +13,8 @@ SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 SYMBOL = struct.Struct("<IBBHQQ")
 RELA = struct.Struct("<QQq")
 DEBUG_INSPECT = 8
+DEBUG_OPTIMIZED = 16
+SOURCE_MAGIC = b"DEWSRC01"
 
 
 @dataclass(frozen=True)
@@ -37,9 +39,10 @@ def native_debug_flags(data):
         raise ValueError("unrecognized Dew native debug model")
     flags = data[8]
     level = flags & 3
-    if flags & ~(3 | DEBUG_INSPECT) or level == 3 or flags == 0:
+    if flags & ~(3 | DEBUG_INSPECT | DEBUG_OPTIMIZED) or level == 3 or flags == 0 or (
+            flags & DEBUG_OPTIMIZED and not level):
         raise ValueError("unrecognized Dew native debug profile")
-    if data[:8] == b"DEWDBG01" and flags & DEBUG_INSPECT:
+    if data[:8] == b"DEWDBG01" and flags & (DEBUG_INSPECT | DEBUG_OPTIMIZED):
         raise ValueError("Dew native debug model version 1 has no inspection profile")
     return flags
 
@@ -62,6 +65,33 @@ class Line:
 
 
 @dataclass(frozen=True)
+class LocationPiece:
+    kind: int   # 0=empty, 1=constant, 2=register, 3=fbreg, 4=breg
+    size: int
+    value: int = 0
+    offset: int = 0
+
+
+@dataclass(frozen=True)
+class LocationRange:
+    first: int
+    end: int
+    pieces: tuple
+
+
+@dataclass(frozen=True)
+class InlineSite:
+    parent: int
+    first: int
+    end: int
+    call_file: int
+    call_line: int
+    callee_file: int
+    callee_line: int
+    callee_name: str
+
+
+@dataclass(frozen=True)
 class Binding:
     name: str
     type_name: str
@@ -75,6 +105,8 @@ class Binding:
     parameter: bool = False
     ranges: tuple | None = None
     layout: int = 0
+    constant: int | None = None
+    locations: tuple | None = None
 
 
 @dataclass
@@ -105,6 +137,7 @@ class Function:
     lines: list
     scope: Scope
     unwind: list
+    inlines: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -200,6 +233,14 @@ ABBREVIATIONS = (
     # DW_TAG_enumeration_type / DW_TAG_enumerator for the sole Unit value.
     (4, True, ((3, 8), (0x49, 0x13), (0x0B, 0x0B))),
     (0x28, False, ((3, 8), (0x1C, 0x0B))),
+    # Abstract DW_TAG_subprogram for inlined callees (abbrev 14).
+    (0x2E, False, ((3, 8), (0x3A, 0x0F), (0x3B, 0x0F), (0x20, 0x0B))),
+    # DW_TAG_inlined_subroutine without and with nested children (abbrevs 15, 16).
+    (0x1D, False, ((0x31, 0x13), (0x11, 1), (0x12, 6), (0x58, 0x0F), (0x59, 0x0F))),
+    (0x1D, True, ((0x31, 0x13), (0x11, 1), (0x12, 6), (0x58, 0x0F), (0x59, 0x0F))),
+    # Optimized-out DW_TAG_formal_parameter / DW_TAG_variable without DW_AT_location (abbrevs 17, 18).
+    (5, False, ((3, 8), (0x3A, 0x0F), (0x3B, 0x0F), (0x49, 0x13))),
+    (0x34, False, ((3, 8), (0x3A, 0x0F), (0x3B, 0x0F), (0x49, 0x13))),
 )
 
 def abbreviations(*, address_base=False):
@@ -325,15 +366,83 @@ def all_bindings(scope):
         yield from all_bindings(child)
 
 
+def encode_piece(piece, *, composite=False):
+    if piece.kind == 0:
+        return b""
+    if piece.kind == 1:
+        masked = piece.value & ((1 << (piece.size * 8)) - 1)
+        if composite and piece.size <= 8:
+            return b"\x10" + uleb(masked) + b"\x9f"  # DW_OP_constu + DW_OP_stack_value
+        raw = masked.to_bytes(piece.size, "little")
+        return b"\x9e" + uleb(piece.size) + raw  # DW_OP_implicit_value
+    if piece.kind == 2:
+        if piece.value < 32:
+            return bytes((0x50 + piece.value,))  # DW_OP_reg0..31
+        return b"\x90" + uleb(piece.value)  # DW_OP_regx
+    if piece.kind == 3:
+        return b"\x91" + sleb(piece.offset)  # DW_OP_fbreg
+    if piece.kind == 4:
+        op = bytes((0x70 + piece.value,)) if piece.value < 32 else b"\x92" + uleb(piece.value)
+        return op + sleb(piece.offset)  # DW_OP_breg0..31 / DW_OP_bregx
+    raise ValueError(f"unsupported Dew location piece kind {piece.kind}")
+
+
+def encode_pieces(pieces):
+    if len(pieces) == 1:
+        return encode_piece(pieces[0])
+    out = bytearray()
+    for piece in pieces:
+        out.extend(encode_piece(piece, composite=True))
+        out.append(0x93)  # DW_OP_piece
+        out.extend(uleb(piece.size))
+    return bytes(out)
+
+
 def write_binding(info, locations, types, binding):
+    if binding.locations is not None:
+        encoded = [(entry.first, entry.end, encode_pieces(entry.pieces)) for entry in binding.locations]
+        encoded = [(begin, end, expr) for begin, end, expr in encoded if expr]
+        if not encoded:
+            info.put(17 if binding.parameter else 18)
+            info.string(binding.name)
+            info.uleb(binding.file)
+            info.uleb(binding.line)
+            info.word(types[type_key(binding)])
+            return
+        info.put(4 if binding.parameter else 5)
+        info.string(binding.name)
+        info.uleb(binding.file)
+        info.uleb(binding.line)
+        info.word(types[type_key(binding)])
+        info.reference(".debug_loclists", locations.tell())
+        for begin, end, expression in encoded:
+            locations.put(7)  # DW_LLE_start_end
+            locations.address(begin)
+            locations.address(end)
+            locations.uleb(len(expression))
+            locations.data.extend(expression)
+        locations.put(0)
+        return
+    intervals = binding.ranges if binding.ranges is not None else ((binding.first, binding.end),)
+    if not intervals:
+        info.put(17 if binding.parameter else 18)
+        info.string(binding.name)
+        info.uleb(binding.file)
+        info.uleb(binding.line)
+        info.word(types[type_key(binding)])
+        return
     info.put(4 if binding.parameter else 5)
     info.string(binding.name)
     info.uleb(binding.file)
     info.uleb(binding.line)
     info.word(types[type_key(binding)])
     info.reference(".debug_loclists", locations.tell())
-    expression = bytes((0x91,)) + sleb(binding.displacement)  # DW_OP_fbreg
-    intervals = binding.ranges if binding.ranges is not None else ((binding.first, binding.end),)
+    if binding.constant is None:
+        expression = bytes((0x91,)) + sleb(binding.displacement)  # DW_OP_fbreg
+    else:
+        width = binding.width
+        value = (binding.constant & ((1 << (width * 8)) - 1)).to_bytes(width, "little")
+        expression = b"\x9e" + uleb(width) + value  # DW_OP_implicit_value
     for begin, end in intervals:
         locations.put(7)  # DW_LLE_start_end
         locations.address(begin)
@@ -343,7 +452,50 @@ def write_binding(info, locations, types, binding):
     locations.put(0)
 
 
-def write_scope(info, locations, ranges, types, scope, subprogram=False):
+def range_contained(intervals, first, end):
+    return any(begin <= first and end <= stop for begin, stop in intervals)
+
+
+def range_overlaps(intervals, first, end):
+    return any(begin < end and first < stop for begin, stop in intervals)
+
+
+def place_inlines(scope, inlines):
+    by_scope = {}
+
+    def attach(node, site_index):
+        site = inlines[site_index]
+        for child in node.children:
+            if range_contained(scope_ranges(child), site.first, site.end):
+                attach(child, site_index)
+                return
+        # Only emit if this inline does not overlap any sibling lexical block.
+        if any(range_overlaps(scope_ranges(child), site.first, site.end) for child in node.children):
+            return
+        by_scope.setdefault(id(node), []).append(site_index)
+
+    for index, site in enumerate(inlines):
+        if site.parent == -1:
+            attach(scope, index)
+    return by_scope
+
+
+def write_inline_tree(info, inlines, origins, index):
+    site = inlines[index]
+    children = [i for i, child in enumerate(inlines) if child.parent == index]
+    info.put(16 if children else 15)
+    info.word(origins[(site.callee_name, site.callee_file, site.callee_line)])
+    info.address(site.first)
+    info.word(site.end - site.first)
+    info.uleb(site.call_file)
+    info.uleb(site.call_line)
+    if children:
+        for child_index in children:
+            write_inline_tree(info, inlines, origins, child_index)
+        info.put(0)
+
+
+def write_scope(info, locations, ranges, types, scope, subprogram=False, inlines=(), origins=None, inline_map=None):
     if not subprogram:
         if scope.ranges and len(scope.ranges) > 1:
             info.put(10)
@@ -360,7 +512,10 @@ def write_scope(info, locations, ranges, types, scope, subprogram=False):
     for binding in scope.bindings:
         write_binding(info, locations, types, binding)
     for child in scope.children:
-        write_scope(info, locations, ranges, types, child)
+        write_scope(info, locations, ranges, types, child, inlines=inlines, origins=origins, inline_map=inline_map)
+    if inline_map:
+        for site_index in inline_map.get(id(scope), ()):
+            write_inline_tree(info, inlines, origins, site_index)
     info.put(0)
 
 
@@ -393,11 +548,24 @@ def debug_info(sources, functions, architecture, *, address_base=False):
         for binding in all_bindings(fn.scope):
             write_type(info, types, type_key(binding))
 
+    origins = {}
+    for fn in functions:
+        for site in fn.inlines:
+            key = (site.callee_name, site.callee_file, site.callee_line)
+            if key not in origins:
+                origins[key] = info.tell()
+                info.put(14)
+                info.string(site.callee_name)
+                info.uleb(site.callee_file)
+                info.uleb(site.callee_line)
+                info.put(1)  # DW_INL_inlined
+
     locations = dwarf_list()
     ranges = dwarf_list()
     for fn in functions:
-        has_bindings = bool(fn.scope.bindings or fn.scope.children)
-        info.put(3 if has_bindings else 7)
+        inline_map = place_inlines(fn.scope, fn.inlines) if fn.inlines else {}
+        has_children = bool(fn.scope.bindings or fn.scope.children or inline_map)
+        info.put(3 if has_children else 7)
         info.string(fn.name)
         info.string(fn.linkage)
         info.uleb(fn.file)
@@ -405,8 +573,9 @@ def debug_info(sources, functions, architecture, *, address_base=False):
         info.address(fn.first)
         info.word(fn.end - fn.first)
         info.put(1, architecture.frame_base)
-        if has_bindings:
-            write_scope(info, locations, ranges, types, fn.scope, subprogram=True)
+        if has_children:
+            write_scope(info, locations, ranges, types, fn.scope, subprogram=True,
+                        inlines=fn.inlines, origins=origins, inline_map=inline_map)
     info.put(0)
     info.finish_length(0)
     locations.finish_length(0)
@@ -500,10 +669,22 @@ def validate_scope(scope, sources, parent, depth=0):
         is_scalar = binding.encoding in (2, 4, 5, 7) and binding.width in (1, 2, 4, 8)
         is_handle = binding.encoding == 256 and binding.width in (4, 8) and binding.layout != 0
         is_unit = binding.encoding == 128 and binding.width == 1 and binding.type_name == "Unit"
+        locations = (tuple((entry.first, entry.end) for entry in binding.locations)
+                     if binding.locations is not None
+                     else (binding.ranges if binding.ranges is not None else ((binding.first, binding.end),)))
         if (not 0 <= binding.file < len(sources) or binding.line < 1 or
-                not (is_vector or is_scalar or is_handle or is_unit) or binding.displacement >= 0):
+                not (is_vector or is_scalar or is_handle or is_unit) or binding.displacement > 0 or
+                binding.displacement == 0 and binding.constant is None and binding.locations is None and bool(locations)):
             raise ValueError("invalid native debug binding")
-        locations = binding.ranges if binding.ranges is not None else ((binding.first, binding.end),)
+        if binding.locations is not None:
+            for entry in binding.locations:
+                if not entry.pieces or sum(piece.size for piece in entry.pieces) != binding.width:
+                    raise ValueError("invalid Dew optimized location pieces")
+                for piece in entry.pieces:
+                    if piece.kind not in (0, 1, 2, 3, 4) or piece.size <= 0:
+                        raise ValueError("invalid Dew optimized location piece")
+                    if piece.kind == 2 and piece.value < 0 or piece.kind == 4 and piece.value < 0:
+                        raise ValueError("invalid Dew register location")
         check_ranges(locations, intervals)
     children = sorted(interval for child in scope.children for interval in scope_ranges(child))
     check_ranges(children, intervals)
@@ -531,6 +712,30 @@ def validate_debug_model(sources, functions, text_size):
                 raise ValueError("invalid native call frame rule address")
             pc = rule.pc
         validate_scope(fn.scope, sources, ((fn.first, fn.end),))
+        for index, site in enumerate(fn.inlines):
+            if (not fn.first <= site.first < site.end <= fn.end or
+                    not 0 <= site.call_file < len(sources) or site.call_line < 1 or
+                    not 0 <= site.callee_file < len(sources) or site.callee_line < 1 or
+                    not site.callee_name):
+                raise ValueError("invalid native inline site")
+            if site.parent != -1:
+                if not 0 <= site.parent < index:
+                    raise ValueError("invalid native inline parent")
+                parent_site = fn.inlines[site.parent]
+                if not parent_site.first <= site.first < site.end <= parent_site.end:
+                    raise ValueError("inline child range escapes parent inline site")
+
+
+def debug_sources_section(sources):
+    out = Section()
+    out.data.extend(SOURCE_MAGIC)
+    out.word(len(sources), 4)
+    for source in sources:
+        out.word(source.fingerprint & 0xFFFFFFFFFFFFFFFF, 8)
+        raw = source.path.encode("utf-8")
+        out.word(len(raw), 4)
+        out.data.extend(raw)
+    return out
 
 
 def debug_sections(sources, functions, text_size, machine, *, address_base=False):
@@ -543,6 +748,7 @@ def debug_sections(sources, functions, text_size, machine, *, address_base=False
         ".debug_line": line_table(sources, functions),
         ".debug_loclists": locations,
         ".debug_frame": debug_frames(functions, architecture),
+        ".debug_dew_sources": debug_sources_section(sources),
     }
     if ranges.tell() > 12:
         sections[".debug_rnglists"] = ranges
@@ -809,6 +1015,7 @@ class DebugRecords:
         if first not in linkage_names:
             raise ValueError(f"missing native function symbol for {name}")
         lines, bindings, unwind, anchors, changes = [], [], [], [], {}
+        constants, location_lists, inlines = {}, {}, []
         while self.offset < len(self.data) and self.data[self.offset] != 2:
             tag = self.byte()
             if tag == 3:
@@ -860,13 +1067,67 @@ class DebugRecords:
                 history.append(pc)
             elif tag == 8 and self.source_ranges:
                 self.layout()
+            elif tag == 9 and self.flags & DEBUG_OPTIMIZED:
+                key, low, high = self.words(3)
+                if key in constants:
+                    raise ValueError("duplicate Dew optimized constant location")
+                constants[key] = low | (high << 32)
+            elif tag == 10 and self.flags & DEBUG_OPTIMIZED:
+                key, loc_begin, loc_end = self.words(3)
+                piece_count = self.byte()
+                if not 1 <= piece_count <= 4:
+                    raise ValueError("invalid Dew optimized piece count")
+                pieces = []
+                for _ in range(piece_count):
+                    pkind = self.byte()
+                    psize = self.byte()
+                    lo, hi = self.words(2)
+                    if pkind == 1:
+                        pieces.append(LocationPiece(1, psize, value=lo | (hi << 32)))
+                    elif pkind == 2:
+                        pieces.append(LocationPiece(2, psize, value=lo))
+                    elif pkind == 3:
+                        disp = lo - (1 << 32) if lo & (1 << 31) else lo
+                        pieces.append(LocationPiece(3, psize, offset=disp))
+                    elif pkind == 4:
+                        disp = hi - (1 << 32) if hi & (1 << 31) else hi
+                        pieces.append(LocationPiece(4, psize, value=lo, offset=disp))
+                    elif pkind == 0:
+                        pieces.append(LocationPiece(0, psize))
+                    else:
+                        raise ValueError(f"unrecognized Dew location piece kind {pkind}")
+                if first <= loc_begin < loc_end <= end:
+                    location_lists.setdefault(key, []).append(LocationRange(loc_begin, loc_end, tuple(pieces)))
+            elif tag == 11 and self.flags & DEBUG_OPTIMIZED:
+                parent_raw, inl_begin, inl_end, call_file, call_line, callee_file, callee_line = self.words(7)
+                callee_name = self.string()
+                parent = -1 if parent_raw == 0xFFFFFFFF else parent_raw
+                if first <= inl_begin < inl_end <= end:
+                    inlines.append(InlineSite(parent, inl_begin, inl_end, call_file, call_line,
+                                              callee_file, callee_line, callee_name))
             else:
                 raise ValueError(f"unrecognized Dew debug record {tag}")
         if self.source_ranges:
+            known_keys = {key for key, _, _, _ in bindings}
+            if (constants.keys() | location_lists.keys()) - known_keys:
+                raise ValueError("optimized location refers to an unknown Dew binding")
+            bindings = [(key, replace(binding, constant=constants.get(key),
+                                      locations=tuple(location_lists[key]) if key in location_lists else None),
+                         begin, end)
+                        for key, binding, begin, end in bindings]
             scope = source_scopes(first, end, bindings, anchors, changes)
         else:
             scope = binding_scopes(first, end, bindings)
-        return Function(name, linkage_names[first], file, line, first, end, lines, scope, unwind)
+        if self.flags & DEBUG_OPTIMIZED:
+            # Several erased statements may have the same address. Keep the
+            # last statement at that address, with declaration/epilogue rows
+            # supplying a location only when there is no source statement.
+            unique = {}
+            for line_row in lines:
+                if line_row.pc < end and (line_row.statement or line_row.pc not in unique):
+                    unique[line_row.pc] = line_row
+            lines = list(unique.values())
+        return Function(name, linkage_names[first], file, line, first, end, lines, scope, unwind, tuple(inlines))
 
 
 def binding_scopes(first, end, bindings):
@@ -893,7 +1154,22 @@ def binding_scopes(first, end, bindings):
 
 
 def binding_locations(binding, ranges, changes):
+    if binding.locations is not None:
+        clipped = []
+        for entry in sorted(binding.locations, key=lambda item: (item.first, item.end)):
+            for begin, end in ranges:
+                lo = max(begin, entry.first)
+                hi = min(end, entry.end)
+                if lo >= hi:
+                    continue
+                if clipped and lo < clipped[-1].end:
+                    lo = clipped[-1].end
+                if lo < hi:
+                    clipped.append(LocationRange(lo, hi, entry.pieces))
+        return replace(binding, locations=tuple(clipped), ranges=None)
     locations = []
+    if binding.constant is None and binding.displacement == 0:
+        return replace(binding, ranges=())
     for begin, end in ranges:
         begin = max(begin, binding.first)
         if begin >= end:

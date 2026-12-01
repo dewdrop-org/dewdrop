@@ -81,7 +81,8 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_d
         options.append("-Ddebug_inspection=true")
     debug_info = getattr(args, "native_debug_info", "none")
     if debug_info != "none":
-        options.extend(("--opt=debug", f"--debug-info={debug_info}", "--debug-runtime=off"))
+        optimization = getattr(args, "native_debug_optimization", "debug")
+        options.extend((f"--opt={optimization}", f"--debug-info={debug_info}", "--debug-runtime=off"))
         options.extend(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)
         if inspect and tasks:
             options.append(f"--debug-prefix-map={files[-1].parent}=<dew-generated>")

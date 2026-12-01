@@ -892,7 +892,7 @@ fn machine(op: i64, a: i64, b: i64) {
 fn native_function(id: i64) {
     while native_symbols.len < functions.len { native_symbols.push(NativeSymbol {}); }
     let debugging = native_debug_enabled();
-    if debugging { native_debug_layout(); }
+    if debugging && debug_optimization() { native_debug_layout(); }
     let body_frame = plan_frame();
     verify_x64_homes(body_frame);
     let frame_bytes = if debugging { native_debug_begin(body_frame) } else { body_frame };
@@ -924,10 +924,17 @@ fn native_function(id: i64) {
     for block_id, ordinal in lowered_blocks {
         let item = blocks[block_id];
         native_labels[block_id] = native_text.len;
+        if debugging && !debug_optimization() && ordinal > 0 { native_debug_opt_join(); }
         let next_block = if ordinal + 1 < lowered_blocks.len { lowered_blocks[ordinal + 1] } else { -1 };
         for index in item.first..item.end {
             if debugging { native_debug_at(index, block_id); }
+            let inlined_leaf = debugging && !debug_optimization() && tape[index].op == Call &&
+                               emitted_node(index).op != Call && emitted_node(index).op != Removed &&
+                               instruction_info[index].source >= 0;
+            if inlined_leaf { native_debug_inline_enter(instruction_info[index].source, tape[index].a); }
+            if debugging { native_debug_opt_instruction(index); }
             lower_native(index, frame_bytes, routine, next_block);
+            if inlined_leaf { native_debug_inline_exit(); }
         }
         if debugging { native_debug_at(item.end, block_id); }
     }

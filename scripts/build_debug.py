@@ -26,7 +26,7 @@ def tool(tool, *args):
 
 def verify_linux(program, machine):
     linked = object_sections(program.read_bytes(), machine, kind=2)
-    required = (".debug_info", ".debug_line", ".debug_frame", ".note.gnu.build-id")
+    required = (".debug_info", ".debug_line", ".debug_frame", ".debug_dew_sources", ".note.gnu.build-id")
     if any(name not in linked or not linked[name][1] for name in required):
         raise ValueError("linked ELF is missing native debug sections or its build ID")
     note = linked[".note.gnu.build-id"][1]
@@ -43,7 +43,8 @@ def split_elf(program, machine, objcopy, note):
     executable = object_sections(program.read_bytes(), machine, kind=2)
     companion = object_sections(symbols.read_bytes(), machine, kind=2)
     if (executable[".note.gnu.build-id"][1] != note or companion[".note.gnu.build-id"][1] != note or
-            ".debug_info" in executable or not companion.get(".debug_info", (0, b""))[1]):
+            ".debug_info" in executable or not companion.get(".debug_info", (0, b""))[1] or
+            ".debug_dew_sources" in executable or not companion.get(".debug_dew_sources", (0, b""))[1]):
         raise ValueError("failed to publish matching split ELF symbols")
     return symbols
 
@@ -107,7 +108,8 @@ def build_wasm(args):
     from link_wasm import resolve_providers, protect_output as protect_wasm_output
     from wasm_debug import image_model
 
-    if args.bundle or args.directory or args.link_object or args.macos_sdk or args.debug_runtime == "inspect":
+    if (args.bundle or args.directory or args.link_object or args.macos_sdk or args.debug_runtime == "inspect" or
+            args.opt != "debug"):
         raise ValueError("build a single core WASI command with --link-module for Wasm dependencies")
     compiler = args.compiler.resolve(strict=True)
     sources = [source.resolve(strict=True) for source in args.source]
@@ -159,7 +161,7 @@ def build(args):
         raise ValueError("a debug output directory must be new")
     output.parent.mkdir(parents=True, exist_ok=True)
     flags = [
-        f"-Dtarget={arch}", f"-Dos={host}", "--opt=debug",
+        f"-Dtarget={arch}", f"-Dos={host}", f"--opt={args.opt}",
         f"--debug-info={args.debug_info}", f"--debug-runtime={args.debug_runtime}",
         *(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map),
     ]
@@ -218,6 +220,7 @@ def main():
     parser.add_argument("--source", action="append", required=True, type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--debug-info", choices=("line", "full"), default="full")
+    parser.add_argument("--opt", choices=("debug", "release"), default="debug")
     parser.add_argument("--debug-runtime", choices=("off", "inspect"), default="off")
     parser.add_argument("--debug-prefix-map", action="append", default=[], metavar="OLD=NEW")
     parser.add_argument("--link-object", action="append", type=Path, default=[])

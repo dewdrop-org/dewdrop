@@ -1197,7 +1197,7 @@ recursive fn while_statement(token: i64, allow_version: bool = true) {
     loops.resize(loops.len - 1);
     if current >= 0 { connect(head, snapshot(state.count), token); }
     saved_values.resize(saved_end);
-    if allow_version && !debug_recording && !debug_optimization() {
+    if allow_version && !debug_optimization() {
         let bytes, limit = loop_version_inputs(prefix, head, body, done);
         if bytes >= 0 {
             replace_loop(prefix);
@@ -1229,7 +1229,7 @@ recursive fn while_statement(token: i64, allow_version: bool = true) {
         }
     }
     saved_values.resize(state.first);
-    if !debug_recording && !debug_optimization() {
+    if !debug_optimization() {
         if allow_version && optimize_while(prefix, head, body, done, token) { return; }
         hoist_byte_bound(prefix, head);
         hoist_loop_arithmetic(prefix, body);

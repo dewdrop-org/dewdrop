@@ -222,8 +222,53 @@ maps runtime, root, and provider memories by final module index, and the
 reader reacquires the extent at each stop. Browser and component debugging
 require a separately qualified host.
 
+## Optimized builds, symbols, source hashes, and self-debugging
+
+To emit DWARF 5 metadata without changing release machine code (`BUILD-04`), pass `--opt release`
+to `scripts/build_debug.py` (or `--opt=release --debug-info=full` directly to either compiler):
+
+```sh
+python3 scripts/build_debug.py --compiler build/dewdrop-dew --platform linux-x86_64 \
+  --opt release --directory --source fixtures/debug/native/optimized.dew --output build/debug/optimized
+```
+
+Optimized debug output preserves release instructions and emits DWARF 5 location lists
+(`DW_OP_reg*`, `DW_OP_fbreg`), compile-time constants (`DW_OP_implicit_value` /
+`DW_OP_constu` + `DW_OP_stack_value`), split composite values (`DW_OP_piece`), explicit
+unavailable states for removed or clobbered bindings, and nested `DW_TAG_inlined_subroutine`
+call chains.
+
+With `--directory` or `--bundle`, Linux builds publish a stripped executable paired with a
+companion `.debug` file sharing the same `.note.gnu.build-id` and carrying `.debug_dew_sources`
+(64-bit FNV-1a content fingerprints for every compiled source file). Launch and attach
+configurations accept:
+
+- `symbols`: explicit path to a companion `.debug`, `.dSYM`, or `.pdb` symbol file; rejected if
+  missing or if its build identity does not match the executable.
+- `allowModifiedSources` (default `false`): when a local source file's FNV-1a hash differs from
+  its compiled fingerprint, the adapter emits a console warning, marks the source as modified,
+  and declines to serve it as exact compiled text unless `allowModifiedSources` is `true`.
+
+To debug the self-hosted compiler (`dewdrop-dew`) itself at original `self_host/` paths:
+
+```sh
+python3 scripts/build_self_host.py linux-x86_64 build/debug/dewdrop-dew \
+  --dew-compiler build/dewdrop-dew --opt debug --debug-info full --debug-runtime inspect
+```
+
+Launch `build/debug/dewdrop-dew` with normal compiler arguments (for example
+`["-Dtarget=x86_64", "-Dos=linux", "fixtures/debug/p0/scalar.dew"]`) and set breakpoints directly
+in `self_host/module.dew` or other `self_host/` files.
+
+For the planned Dew-native, Python-free debugger core and migration roadmap, see
+[ll-dew-b architecture and migration specification](ll-dew-b.md).
+
 ## Checks
 
+- `python3 scripts/check_optimized_debug.py` verifies release code identity (`BUILD-04`), live
+  optimized values, `DW_OP_piece` splits, unavailable removed locals, nested inline call chains,
+  stripped/missing/mismatched symbol pairing, original source content fingerprints, and live
+  self-host compiler debugging at original `self_host/` paths.
 - `python3 scripts/check_dew_debugger.py` runs the headless DAP sessions and
   the LLDB command-line inspector against linked Dew executables.
 - `python3 scripts/check_vscode_debugger.py` opens an isolated VS Code

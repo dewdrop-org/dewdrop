@@ -4,12 +4,57 @@ import struct
 from uuid import UUID
 
 from codeview import COLUMN_MAGIC, COLUMN_SECTION
+from dwarf_elf import SOURCE_MAGIC
 from link_native import object_sections
 
 
 ELF_MACHINES = {62, 183, 243}
 MACH_CPU_TYPES = {0x01000007: 62, 0x0100000C: 183}
 PE_MACHINES = {0x8664: 62, 0xAA64: 183}
+
+
+def fnv1a64(data):
+    value = 14695981039346656037
+    for byte in data:
+        value = ((value ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def decode_debug_sources(contents):
+    if len(contents) > 16 * 1024 * 1024:
+        raise ValueError("Dew source fingerprint table exceeds its size limit")
+    sources = {}
+    offset = 0
+    while offset < len(contents):
+        if len(contents) - offset < 12:
+            raise ValueError("truncated Dew source fingerprint header")
+        magic, count = struct.unpack_from("<8sI", contents, offset)
+        offset += 12
+        if magic != SOURCE_MAGIC or count > 65536:
+            raise ValueError("invalid Dew source fingerprint table")
+        for _ in range(count):
+            if len(contents) - offset < 12:
+                raise ValueError("truncated Dew source fingerprint entry")
+            fingerprint, length = struct.unpack_from("<QI", contents, offset)
+            offset += 12
+            if length > 65536 or length > len(contents) - offset:
+                raise ValueError("invalid Dew source fingerprint path")
+            path = contents[offset:offset + length].decode("utf-8")
+            offset += length
+            if fingerprint:
+                sources[path] = fingerprint
+    return sources
+
+
+def elf_debug_sources(data):
+    if not data.startswith(b"\x7fELF\x02\x01\x01"):
+        return {}
+    machine, = struct.unpack_from("<H", data, 18)
+    if machine not in ELF_MACHINES:
+        return {}
+    parts = object_sections(data, machine, kind=2)
+    raw = parts.get(".debug_dew_sources", (0, b""))[1]
+    return decode_debug_sources(raw) if raw else {}
 
 
 def file_bytes(data, offset, size):

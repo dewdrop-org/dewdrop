@@ -287,7 +287,7 @@ fn risc_plan_frame() {
     risc_path_summaries.resize(0);
     risc_saved.resize(0);
     risc_saved_fp.resize(0);
-    let debug_values = native_debug_enabled() && native_debug_full();
+    let debug_values = native_debug_enabled() && native_debug_full() && debug_optimization();
     var has_call = false;
     for block_id in lowered_blocks {
         let item = blocks[block_id];
@@ -359,7 +359,7 @@ fn risc_plan_frame() {
         if touched[reg] && risc_callee_saved(reg) { risc_saved.push(reg); }
         if touched_fp[reg] && risc_fp_saved(reg) { risc_saved_fp.push(reg); }
     }
-    if has_call && !(arm_machine() && native_debug_enabled()) { risc_saved.push(risc_link()); }
+    if has_call && risc_debug_frame_header() == 0 { risc_saved.push(risc_link()); }
     let slots = (fixed_slots + peak) * 16;
     let saves = ((risc_saved.len + risc_saved_fp.len) * 8 + 15) & -16;
     // Windows ARM64 unwind codes require the saved registers near final SP.

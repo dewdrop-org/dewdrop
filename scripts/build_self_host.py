@@ -42,23 +42,37 @@ def write_debug_source_package(sources, combined, source_map):
             mapping.write(name)
 
 
-def build(compiler, platform, output, self_hosted=False, *, tools=()):
+def build(compiler, platform, output, self_hosted=False, *, tools=(), opt="release",
+          debug_info="none", debug_runtime="off", debug_prefix_map=()):
     os, arch = platform.split("-", 1)
-    options = (f"-Dtarget={arch}", f"-Dos={os}")
+    options = [f"-Dtarget={arch}", f"-Dos={os}"]
+    if opt != "release" or debug_info != "none" or debug_runtime != "off" or debug_prefix_map:
+        options.extend((f"--opt={opt}", f"--debug-info={debug_info}", f"--debug-runtime={debug_runtime}"))
+        options.extend(f"--debug-prefix-map={mapping}" for mapping in debug_prefix_map)
     with tempfile.TemporaryDirectory(prefix="dewdrop-self-host-") as directory:
         source = Path(directory) / "compiler.dew"
+        source_map = Path(directory) / "compiler.sources"
         obj = Path(directory) / "compiler.o"
         output.parent.mkdir(parents=True, exist_ok=True)
+        sources = tuple(source_files(executable=True))
         if self_hosted:
             with obj.open("wb") as made:
-                subprocess.run((compiler, *options, *source_files(executable=True)),
+                subprocess.run((compiler, *options, *sources),
                                stdout=made, cwd=ROOT, check=True)
         else:
-            source.write_bytes(combined_source(executable=True).encode())
-            subprocess.run((compiler, *options, source, obj), cwd=ROOT, check=True)
+            if debug_info != "none":
+                write_debug_source_package(sources, source, source_map)
+                subprocess.run((compiler, *options, "--debug-source-map", source_map, source, obj),
+                               cwd=ROOT, check=True)
+            else:
+                source.write_bytes(combined_source(executable=True).encode())
+                subprocess.run((compiler, *options, source, obj), cwd=ROOT, check=True)
         runtime = "--runtime-dew" if self_hosted else "--runtime-bootstrap"
+        link_tools = list(tools)
+        for mapping in debug_prefix_map:
+            link_tools.extend(("--debug-prefix-map", mapping))
         subprocess.run((sys.executable, ROOT / "scripts" / "link_native.py", platform, obj,
-                        output, "--compiler-host", runtime, compiler, *tools), cwd=ROOT, check=True)
+                        output, "--compiler-host", runtime, compiler, *link_tools), cwd=ROOT, check=True)
 
 
 def main():
@@ -68,6 +82,10 @@ def main():
     compilers = parser.add_mutually_exclusive_group()
     compilers.add_argument("--compiler", default=ROOT / "build" / "dewdrop", help="Goose bootstrap")
     compilers.add_argument("--dew-compiler", type=Path, help="build with an existing Dew compiler")
+    parser.add_argument("--opt", choices=("debug", "release"), default="release")
+    parser.add_argument("--debug-info", choices=("none", "line", "full"), default="none")
+    parser.add_argument("--debug-runtime", choices=("off", "inspect"), default="off")
+    parser.add_argument("--debug-prefix-map", action="append", default=[], metavar="OLD=NEW")
     parser.add_argument("--macos-sdk", type=Path)
     parser.add_argument("--clang")
     parser.add_argument("--lld")
@@ -82,7 +100,9 @@ def main():
             tools.extend(("--" + option.replace("_", "-"), value))
     if args.emit_macos_objects:
         tools.append("--emit-macos-objects")
-    build(compiler, args.platform, args.output.resolve(), args.dew_compiler is not None, tools=tools)
+    build(compiler, args.platform, args.output.resolve(), args.dew_compiler is not None, tools=tools,
+          opt=args.opt, debug_info=args.debug_info, debug_runtime=args.debug_runtime,
+          debug_prefix_map=args.debug_prefix_map)
 
 
 if __name__ == "__main__":

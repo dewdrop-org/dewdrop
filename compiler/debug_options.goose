@@ -96,7 +96,7 @@ fn require_debug_output_available() {
     let native_desktop = native_target && !native_fp16 && native_arch != NativeRV64 &&
                          (os_name == "macos" || os_name == "windows");
     if (debug_inspection() && !(native_linux || native_desktop)) ||
-       ((debug_profile & 3) != 0 && !(wasm_source_debug() || (debug_optimization() && (native_linux || native_desktop)))) {
+       ((debug_profile & 3) != 0 && !(wasm_source_debug() || native_linux || native_desktop)) {
         debug_option_error("requested debug profile is unavailable", "");
     }
     debug_windows_output = native_desktop && os_name == "windows" && (debug_profile & 3) != 0;

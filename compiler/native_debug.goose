@@ -2,12 +2,44 @@
 // Linux debug link path converts it to standard relocatable DWARF.
 struct NativeDebugBinding {
     first: i64 = -1,
-    displacement: i64 = 0
+    displacement: i64 = 0,
+    constant: bool = false,
+    bits: u64 = 0
+}
+
+struct NativeDebugPiece {
+    kind: i64 = 0,
+    size: i64 = 0,
+    lo: u64 = 0,
+    hi: u64 = 0,
+    watch: i64 = 0,
+    caller_saved: bool = false
+}
+
+struct NativeDebugOptLoc {
+    binding: i64 = -1,
+    begin_pc: i64 = 0,
+    end_pc: i64 = -1,
+    count: i64 = 0,
+    p0: NativeDebugPiece = NativeDebugPiece {},
+    p1: NativeDebugPiece = NativeDebugPiece {}
+}
+
+struct NativeDebugInline {
+    parent: i64 = -1,
+    begin_pc: i64 = 0,
+    end_pc: i64 = -1,
+    call_token: i64 = -1,
+    callee: i64 = -1
 }
 
 var native_debug_payload: u8[>..] = [];
 var native_debug_records: u8[>..<] = [];
 var native_debug_bindings: NativeDebugBinding[>..<] = [];
+var native_debug_opt_locs: NativeDebugOptLoc[>..<] = [];
+var native_debug_inlines: NativeDebugInline[>..<] = [];
+var native_debug_watch_seen = dictionary<i64, bool> {};
+var native_debug_watch_shared = dictionary<i64, bool> {};
 var native_debug_heads: i64[>..<] = [];
 var native_debug_next: i64[>..<] = [];
 var native_debug_layouts = dictionary<i64, bool> {};
@@ -15,7 +47,7 @@ var native_debug_entered_source = false;
 var native_debug_last_position = -1;
 var native_debug_last_pc = -1;
 
-fn native_debug_enabled() -> bool { return (debug_profile & 3) != 0 && debug_optimization(); }
+fn native_debug_enabled() -> bool { return (debug_profile & 3) != 0; }
 fn native_debug_full() -> bool { return (debug_profile & 3) == DebugInfoFull; }
 
 fn native_debug_layout() {
@@ -37,7 +69,8 @@ fn native_debug_string(output: u8[>..]&, value: const u8[:]) {
 
 fn native_debug_header() {
     native_debug_payload.append("DEWDBG02");
-    byte(native_debug_payload, debug_profile & (3 | DebugRuntimeInspect));
+    byte(native_debug_payload, (debug_profile & (3 | DebugRuntimeInspect)) |
+         (if native_debug_enabled() && !debug_optimization() { 16 } else { 0 }));
     for source in debug_sources {
         byte(native_debug_payload, 1);
         let path = debug_source_paths[source.display.first..(source.display.first + source.display.length)];
@@ -187,10 +220,11 @@ fn plan_native_debug_events() {
     while index > function.first_event {
         index--;
         let event = debug_events[index];
+        if event.retired { continue; }
         let local = index - function.first_event;
         native_debug_next[local] = native_debug_heads[event.instruction];
         native_debug_heads[event.instruction] = local;
-        if native_arch != NativeX64 || !native_debug_full() ||
+        if native_arch != NativeX64 || !native_debug_full() || !debug_optimization() ||
            event.value < 0 || event.binding < 0 || event.block_id < 0 ||
            block_numbers[event.block_id] < 0 { continue; }
         let _, width, _ = native_debug_type(values[event.value].ty);
@@ -218,16 +252,203 @@ fn risc_debug_note_uses(instruction: i64, block_id: i64) {
     }
 }
 
+fn native_debug_x64_dwarf_reg(reg: i64) -> i64 {
+    if reg == 0 { return 0; }
+    if reg == 1 { return 2; }
+    if reg == 2 { return 1; }
+    if reg == 3 { return 3; }
+    if reg == 4 { return 7; }
+    if reg == 5 { return 6; }
+    if reg == 6 { return 4; }
+    if reg == 7 { return 5; }
+    return reg;
+}
+
+fn native_debug_x64_caller_saved(reg: i64) -> bool {
+    return reg == 0 || reg == 1 || reg == 2 || reg == 6 || reg == 7 || (reg >= 8 && reg <= 11);
+}
+
+fn native_debug_value_watch(value: i64) -> i64 {
+    let ty = values[value].ty;
+    if native_arch == NativeX64 {
+        let home = machine_location(value);
+        if home < 0 { return 0; }
+        if home < FirstStackSlot {
+            let fp = float_type(ty) || vector_type(ty);
+            return (if fp { 256 } else { 0 }) + home + 1;
+        }
+        return 512 + home;
+    }
+    let home = risc_home(value);
+    if home < 0 { return 0; }
+    if home < RiscSlot {
+        return risc_storage_class(ty) * 256 + home + 1;
+    }
+    return 1024 + home;
+}
+
+fn native_debug_count_opt_writes() {
+    native_debug_watch_seen.clear();
+    native_debug_watch_shared.clear();
+    for id in values.len {
+        let watch = native_debug_value_watch(id);
+        if watch != 0 {
+            if native_debug_watch_seen.contains(watch) { native_debug_watch_shared.insert(watch, true); }
+            else { native_debug_watch_seen.insert(watch, true); }
+        }
+    }
+}
+
+fn native_debug_resolve_piece(raw: i64, size: i64) -> NativeDebugPiece {
+    let value = canonical_value(raw);
+    let ty = values[value].ty;
+    if ty == Unit {
+        return NativeDebugPiece { kind: 1, size: size, lo: 0, hi: 0 };
+    }
+    if size <= 8 && flow_facts[value].kind == FlowConstant {
+        let bits = flow_facts[value].bits;
+        return NativeDebugPiece { kind: 1, size: size, lo: bits & 0xffffffff, hi: bits >> 32 };
+    }
+    let def = values[value].definition;
+    if block_numbers[values[value].block_id] < 0 ||
+       (def >= 0 && emitted_node(def).op == Removed) {
+        return NativeDebugPiece {};
+    }
+    let watch = native_debug_value_watch(value);
+    if watch == 0 { return NativeDebugPiece {}; }
+    if native_arch == NativeX64 {
+        let home = machine_location(value);
+        if home < FirstStackSlot {
+            let fp = float_type(ty) || vector_type(ty);
+            let reg = if fp { 17 + home } else { native_debug_x64_dwarf_reg(home) };
+            return NativeDebugPiece {
+                kind: 2, size: size, lo: reg as u64, watch: watch,
+                caller_saved: fp || native_debug_x64_caller_saved(home)
+            };
+        }
+        let disp = x64_slot_disp(home, size);
+        return NativeDebugPiece { kind: 3, size: size, lo: (disp as! u64) & 0xffffffff, watch: watch };
+    }
+    let home = risc_home(value);
+    if home < RiscSlot {
+        let bank = risc_storage_class(ty);
+        let reg = if bank == 0 { home } else if arm_machine() { 64 + home } else { 32 + home };
+        let saved = bank == 0 && risc_callee_saved(home);
+        return NativeDebugPiece { kind: 2, size: size, lo: reg as u64, watch: watch, caller_saved: !saved };
+    }
+    let disp = risc_slot(home) - risc_frame - risc_debug_frame_header();
+    return NativeDebugPiece { kind: 3, size: size, lo: (disp as! u64) & 0xffffffff, watch: watch };
+}
+
+fn native_debug_opt_close_binding(binding: i64) {
+    for loc, index in native_debug_opt_locs {
+        if loc.binding == binding && loc.end_pc < 0 {
+            native_debug_opt_locs[index].end_pc = native_text.len;
+        }
+    }
+}
+
+fn native_debug_opt_clobber_watch(watch: i64) {
+    if watch == 0 { return; }
+    for loc, index in native_debug_opt_locs {
+        if loc.end_pc < 0 && (loc.p0.watch == watch || loc.p1.watch == watch) {
+            native_debug_opt_locs[index].end_pc = native_text.len;
+        }
+    }
+}
+
+fn native_debug_opt_clobber_call() {
+    for loc, index in native_debug_opt_locs {
+        if loc.end_pc < 0 && (loc.p0.caller_saved || loc.p1.caller_saved) {
+            native_debug_opt_locs[index].end_pc = native_text.len;
+        }
+    }
+}
+
+fn native_debug_opt_join() {
+    for loc, index in native_debug_opt_locs {
+        if loc.end_pc < 0 {
+            let shared0 = loc.p0.watch != 0 && native_debug_watch_shared.contains(loc.p0.watch);
+            let shared1 = loc.p1.watch != 0 && native_debug_watch_shared.contains(loc.p1.watch);
+            if shared0 || shared1 {
+                native_debug_opt_locs[index].end_pc = native_text.len;
+            }
+        }
+    }
+}
+
+fn native_debug_opt_instruction(index: i64) {
+    if debug_optimization() || !native_debug_full() { return; }
+    let node = emitted_node(index);
+    if node.op == Removed { return; }
+    let is_call = if native_arch == NativeX64 { node.op == Call } else { risc_returns_from_call(node) };
+    if is_call { native_debug_opt_clobber_call(); }
+    let result = instruction_info[index].result as i64;
+    if result >= 0 { native_debug_opt_clobber_watch(native_debug_value_watch(result)); }
+}
+
+fn native_debug_inline_enter(token: i64, callee: i64) {
+    var parent = -1;
+    var scan = native_debug_inlines.len;
+    while scan > 0 {
+        scan--;
+        if native_debug_inlines[scan].end_pc < 0 { parent = scan; break; }
+    }
+    native_debug_inlines.push(NativeDebugInline {
+        parent: parent, begin_pc: native_text.len, end_pc: -1, call_token: token, callee: callee
+    });
+}
+
+fn native_debug_inline_exit() {
+    var scan = native_debug_inlines.len;
+    while scan > 0 {
+        scan--;
+        if native_debug_inlines[scan].end_pc < 0 {
+            native_debug_inlines[scan].end_pc = native_text.len;
+            break;
+        }
+    }
+}
+
+fn native_debug_opt_record(id: i64, event: DebugEvent) {
+    native_debug_opt_close_binding(id);
+    if event.kind == DebugLifetimeEnd || event.value < 0 { return; }
+    let source = debug_bindings[event.binding];
+    let _, width, _ = native_debug_type(source.ty);
+    if width == 0 { return; }
+    let value = canonical_value(event.value);
+    let p0 = native_debug_resolve_piece(value, width);
+    if p0.kind != 0 {
+        native_debug_opt_locs.push(NativeDebugOptLoc {
+            binding: id, begin_pc: native_text.len, end_pc: -1, count: 1, p0: p0
+        });
+        return;
+    }
+    let def = values[value].definition;
+    if width == 8 && def >= 0 && tape[def].op == Join64 {
+        let lo_piece = native_debug_resolve_piece(operand(tape[def], 0), 4);
+        let hi_piece = native_debug_resolve_piece(operand(tape[def], 1), 4);
+        if lo_piece.kind != 0 && hi_piece.kind != 0 {
+            native_debug_opt_locs.push(NativeDebugOptLoc {
+                binding: id, begin_pc: native_text.len, end_pc: -1, count: 2, p0: lo_piece, p1: hi_piece
+            });
+        }
+    }
+}
+
 fn native_debug_begin(frame: i64) -> i64 {
     native_debug_records.resize(0);
     native_debug_bindings.resize(0);
+    native_debug_opt_locs.resize(0);
+    native_debug_inlines.resize(0);
     native_debug_entered_source = false;
+    if !debug_optimization() && native_debug_full() { native_debug_count_opt_writes(); }
     if !native_debug_full() { return frame; }
     let function = debug_functions[debug_functions.len - 1];
     var homes = 0;
     for id in function.first_binding..debug_bindings.len {
         let _, width, _ = native_debug_type(debug_bindings[id].ty);
-        if width == 0 {
+        if width == 0 || !debug_optimization() || debug_bindings[id].retired {
             native_debug_bindings.push(NativeDebugBinding {});
         } else {
             homes += if width == 16 { 2 } else { 1 };
@@ -279,6 +500,32 @@ fn native_debug_rule(operation: i64, reg: i64 = 0, value: i64 = 0) {
     little(native_debug_records, value, 4);
 }
 
+fn native_debug_relocate_rv() {
+    var offset = 0;
+    while offset < native_debug_records.len {
+        let kind = native_debug_records[offset];
+        var position = 0;
+        for index in 4 { position |= (native_debug_records[offset + 1 + index] as i64) << (index * 8); }
+        let relocated = rv_compact_position(position);
+        for index in 4 {
+            native_debug_records[offset + 1 + index] = ((relocated >> (index * 8)) & 255) as u8;
+        }
+        invariant(kind == 3 || (kind >= 5 && kind <= 7));
+        offset += if kind == 3 { 21 } else if kind == 5 { 17 } else { 9 };
+    }
+    for binding, index in native_debug_bindings {
+        if binding.first >= 0 { native_debug_bindings[index].first = rv_compact_position(binding.first); }
+    }
+    for loc, index in native_debug_opt_locs {
+        native_debug_opt_locs[index].begin_pc = rv_compact_position(loc.begin_pc);
+        if loc.end_pc >= 0 { native_debug_opt_locs[index].end_pc = rv_compact_position(loc.end_pc); }
+    }
+    for site, index in native_debug_inlines {
+        native_debug_inlines[index].begin_pc = rv_compact_position(site.begin_pc);
+        if site.end_pc >= 0 { native_debug_inlines[index].end_pc = rv_compact_position(site.end_pc); }
+    }
+}
+
 fn risc_debug_home(value: i64, ty: i64, width: i64, displacement: i64) {
     let offset = risc_frame + risc_debug_frame_header() + displacement;
     if width == 16 {
@@ -301,15 +548,30 @@ fn native_debug_at(instruction: i64, block_id: i64) {
             native_debug_line(event.first, if native_debug_entered_source { 1 } else { 3 });
             if native_debug_full() { native_debug_point(event.first); }
             native_debug_entered_source = true;
-            if native_arch == NativeX64 { x86::nop(native_text); }
-            else { risc_word(if arm_machine() { 0xd503201f } else { 0x13 }); }
+            if debug_optimization() {
+                if native_arch == NativeX64 { x86::nop(native_text); }
+                else { risc_word(if arm_machine() { 0xd503201f } else { 0x13 }); }
+            }
+        } else if !debug_optimization() && (event.kind == DebugInlineEnter || event.kind == DebugInlineExit) {
+            if event.kind == DebugInlineEnter { native_debug_inline_enter(event.first, event.callee); }
+            else { native_debug_inline_exit(); }
         } else if native_debug_full() && event.binding >= 0 {
+            let id = event.binding - function.first_binding;
             if event.kind == DebugLifetimeEnd {
+                if !debug_optimization() { native_debug_opt_close_binding(id); }
                 native_debug_point(event.first);
                 continue;
             }
-            let id = event.binding - function.first_binding;
             let binding = native_debug_bindings[id];
+            if !debug_optimization() {
+                if event.kind == DebugInitialize {
+                    let source = debug_bindings[event.binding];
+                    native_debug_bindings[id].first = native_text.len;
+                    if !source.parameter { native_debug_point(event.first); }
+                }
+                native_debug_opt_record(id, event);
+                continue;
+            }
             if binding.displacement == 0 { continue; }
             let ty = debug_bindings[event.binding].ty;
             let value = canonical_value(event.value);
@@ -349,10 +611,12 @@ fn native_debug_finish(start: i64) {
     native_debug_string(native_debug_payload, spelling(function.declaration));
     native_debug_payload.append(native_debug_records[..]);
     for slot, index in native_debug_bindings {
-        if slot.displacement == 0 { continue; }
+        if debug_optimization() && slot.displacement == 0 { continue; }
         let item = debug_bindings[function.first_binding + index];
+        if item.retired { continue; }
         let location = debug_source_location(item.first);
         let type_name, width, encoding = native_debug_type(item.ty);
+        if width == 0 { continue; }
         byte(native_debug_payload, 4);
         native_debug_string(native_debug_payload, spelling(item.first));
         native_debug_string(native_debug_payload, type_name);
@@ -368,5 +632,57 @@ fn native_debug_finish(start: i64) {
         little(native_debug_payload, index, 4);
         little(native_debug_payload, if encoding == 256 { native_debug_layout_id(item.ty) } else { 0 }, 4);
         if encoding == 256 { native_debug_shape(item.ty); }
+        if slot.constant {
+            byte(native_debug_payload, 9);
+            little(native_debug_payload, index, 4);
+            little(native_debug_payload, slot.bits as! i64, 8);
+        }
+    }
+    if !debug_optimization() {
+        for loc in native_debug_opt_locs {
+            let stop_pc = if loc.end_pc < 0 { native_text.len } else { loc.end_pc };
+            if stop_pc <= loc.begin_pc { continue; }
+            byte(native_debug_payload, 10);
+            little(native_debug_payload, loc.binding, 4);
+            little(native_debug_payload, loc.begin_pc, 4);
+            little(native_debug_payload, stop_pc, 4);
+            byte(native_debug_payload, loc.count);
+            byte(native_debug_payload, loc.p0.kind);
+            byte(native_debug_payload, loc.p0.size);
+            little(native_debug_payload, loc.p0.lo as! i64, 4);
+            little(native_debug_payload, loc.p0.hi as! i64, 4);
+            if loc.count > 1 {
+                byte(native_debug_payload, loc.p1.kind);
+                byte(native_debug_payload, loc.p1.size);
+                little(native_debug_payload, loc.p1.lo as! i64, 4);
+                little(native_debug_payload, loc.p1.hi as! i64, 4);
+            }
+        }
+        var remap: i64[>..<] = [];
+        var emitted = 0;
+        for site in native_debug_inlines {
+            let stop_pc = if site.end_pc < 0 { native_text.len } else { site.end_pc };
+            var parent = site.parent;
+            while parent >= 0 && remap[parent] < 0 { parent = native_debug_inlines[parent].parent; }
+            let mapped_parent = if parent < 0 { -1 } else { remap[parent] };
+            if stop_pc > site.begin_pc && site.call_token >= 0 && site.callee >= 0 && site.callee < functions.len {
+                remap.push(emitted);
+                emitted++;
+                let call_loc = debug_source_location(site.call_token);
+                let callee_decl = functions[site.callee].name;
+                let callee_loc = debug_source_location(callee_decl);
+                byte(native_debug_payload, 11);
+                little(native_debug_payload, mapped_parent, 4);
+                little(native_debug_payload, site.begin_pc, 4);
+                little(native_debug_payload, stop_pc, 4);
+                little(native_debug_payload, call_loc.file, 4);
+                little(native_debug_payload, call_loc.line, 4);
+                little(native_debug_payload, callee_loc.file, 4);
+                little(native_debug_payload, callee_loc.line, 4);
+                native_debug_string(native_debug_payload, spelling(callee_decl));
+            } else {
+                remap.push(-1);
+            }
+        }
     }
 }

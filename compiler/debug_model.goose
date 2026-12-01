@@ -5,6 +5,8 @@ let DebugMerge = 3;
 let DebugLifetimeEnd = 4;
 let DebugCall = 5;
 let DebugReturn = 6;
+let DebugInlineEnter = 7;
+let DebugInlineExit = 8;
 
 struct DebugFunction {
     routine: i64,
@@ -18,7 +20,8 @@ struct DebugFunction {
 struct DebugScope {
     parent: i64,
     first: i64,
-    end: i64
+    end: i64,
+    retired: bool = false
 }
 
 struct DebugBinding {
@@ -27,7 +30,9 @@ struct DebugBinding {
     end: i64,
     initialized_at: i64,
     ty: i64,
-    parameter: bool
+    parameter: bool,
+    mutable: bool,
+    retired: bool = false
 }
 
 struct DebugEvent {
@@ -39,7 +44,8 @@ struct DebugEvent {
     instruction: i64,
     binding: i64 = -1,
     value: i64 = -1,
-    callee: i64 = -1
+    callee: i64 = -1,
+    retired: bool = false
 }
 
 var debug_functions: DebugFunction[>..] = [];
@@ -87,7 +93,7 @@ fn debug_bind(item: Binding, parameter: bool) {
         let initialized_at = if parameter { name.end } else { lexer.previous.end };
         debug_bindings.push(DebugBinding {
             scope: debug_scope, first: item.name, end: name.end,
-            initialized_at: initialized_at, ty: values[item.value].ty, parameter: parameter
+            initialized_at: initialized_at, ty: values[item.value].ty, parameter: parameter, mutable: item.mutable
         });
         debug_event(DebugInitialize, initialized_at, id, item.value);
     }
@@ -105,6 +111,11 @@ fn debug_call(token: i64, routine: i64) {
     debug_events[event].callee = routine;
 }
 
+fn debug_inline_event(kind: i64, token: i64, routine: i64) {
+    let event = debug_event(kind, token);
+    debug_events[event].callee = routine;
+}
+
 fn verify_debug_span(first: i64, end: i64) {
     let start = debug_source_location(first);
     invariant(start.file >= 0 && end >= first && debug_source_file(end) == start.file);
@@ -117,6 +128,7 @@ fn verify_debug_function() {
     verify_debug_span(function.declaration, function.end);
     for id in function.first_scope..debug_scopes.len {
         let item = debug_scopes[id];
+        if item.retired { continue; }
         verify_debug_span(item.first, item.end);
         if item.parent >= 0 {
             invariant(item.parent >= function.first_scope && item.parent < id);
@@ -126,11 +138,13 @@ fn verify_debug_function() {
     }
     for id in function.first_binding..debug_bindings.len {
         let binding = debug_bindings[id];
+        if binding.retired { continue; }
         verify_debug_span(binding.first, binding.end);
         invariant(binding.scope >= function.first_scope && binding.scope < debug_scopes.len && binding.ty > 0);
     }
     for id in function.first_event..debug_events.len {
         let event = debug_events[id];
+        if event.retired { continue; }
         verify_debug_span(event.first, event.end);
         invariant(event.scope >= function.first_scope && event.scope < debug_scopes.len);
         invariant(event.instruction <= tape.len && event.block_id < blocks.len);
