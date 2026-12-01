@@ -1,15 +1,18 @@
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 
-function waitFor(register, predicate) {
+const eventTimeout = Number(process.env.DEW_VSCODE_EVENT_TIMEOUT || 20) * 1000;
+
+function waitFor(label, register, predicate) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       subscription.dispose();
-      reject(new Error('Timed out waiting for the Dew debug session'));
-    }, 20000);
+      reject(new Error(`Timed out waiting for ${label}`));
+    }, eventTimeout);
     const subscription = register((value) => {
       if (predicate(value)) {
         clearTimeout(timer);
@@ -39,7 +42,7 @@ async function smoke() {
   const breakpoint = new vscode.SourceBreakpoint(new vscode.Location(file, new vscode.Position(1, 0)));
   vscode.debug.addBreakpoints([breakpoint]);
   try {
-    const arrival = waitFor(received.event, ({ message }) => message.event === 'stopped');
+    const arrival = waitFor('the launch breakpoint', received.event, ({ message }) => message.event === 'stopped');
     assert.equal(await vscode.debug.startDebugging(folder, {
       name: 'Dew launch smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
       build: true, compiler, sources: [file.fsPath], program: path.join(folder.uri.fsPath, 'launch'), runtimeInspection: true,
@@ -51,7 +54,8 @@ async function smoke() {
     assert.equal(frame.line, 2);
     const watch = await session.customRequest('evaluate', { frameId: frame.id, expression: 'data[1] + first', context: 'watch' });
     assert.equal(watch.result, '9223372036854775851');
-    const ended = waitFor(vscode.debug.onDidTerminateDebugSession, (value) => value.id === session.id);
+    const ended = waitFor('launch session termination', vscode.debug.onDidTerminateDebugSession,
+      (value) => value.id === session.id);
     await session.customRequest('continue', { threadId: message.body.threadId });
     await ended;
 
@@ -59,7 +63,7 @@ async function smoke() {
     const taskBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(tasks, new vscode.Position(16, 0)));
     vscode.debug.addBreakpoints([taskBreakpoint]);
     try {
-      let taskStop = waitFor(received.event, ({ message }) => message.event === 'stopped');
+      let taskStop = waitFor('the task spawn breakpoint', received.event, ({ message }) => message.event === 'stopped');
       assert.equal(await vscode.debug.startDebugging(folder, {
         name: 'Dew tasks smoke test', type: 'dewdrop', request: 'launch', dewdropRoot: root,
         build: true, compiler, sources: [tasks.fsPath], program: path.join(folder.uri.fsPath, 'tasks'),
@@ -69,7 +73,7 @@ async function smoke() {
       const threadId = beforeSpawn.message.body.threadId;
       const { stackFrames: [parent] } = await beforeSpawn.session.customRequest('stackTrace', { threadId, levels: 1 });
       const { targets: [child] } = await beforeSpawn.session.customRequest('stepInTargets', { frameId: parent.id });
-      taskStop = waitFor(received.event, ({ message }) => message.event === 'stopped');
+      taskStop = waitFor('the child task stop', received.event, ({ message }) => message.event === 'stopped');
       await beforeSpawn.session.customRequest('stepIn', { threadId, targetId: child.id });
       assert.equal((await taskStop).message.body.description, 'spawned Dew task');
       const { tasks: [running] } = await beforeSpawn.session.customRequest('dewdrop/tasks');
@@ -77,7 +81,8 @@ async function smoke() {
       await vscode.commands.executeCommand('dewdrop.selectTask', running.id);
       assert.ok(vscode.window.visibleTextEditors.some((editor) => editor.document.uri.fsPath === tasks.fsPath &&
         editor.selection.active.line === 6));
-      const endTask = waitFor(vscode.debug.onDidTerminateDebugSession, (value) => value.id === beforeSpawn.session.id);
+      const endTask = waitFor('task session termination', vscode.debug.onDidTerminateDebugSession,
+        (value) => value.id === beforeSpawn.session.id);
       await vscode.debug.stopDebugging(beforeSpawn.session);
       await endTask;
     } finally {
@@ -85,32 +90,44 @@ async function smoke() {
     }
 
     const program = path.join(folder.uri.fsPath, 'attach');
-    const attachFile = vscode.Uri.file(path.join(folder.uri.fsPath, 'moved sources', 'pause.dew'));
-    const attachBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(attachFile, new vscode.Position(3, 0)));
+    const attachFile = vscode.Uri.file(path.join(folder.uri.fsPath, 'moved sources', 'attach_wait.dew'));
+    const attachBreakpoint = new vscode.SourceBreakpoint(new vscode.Location(attachFile, new vscode.Position(4, 0)));
     vscode.debug.addBreakpoints([attachBreakpoint]);
     const grant = 'import ctypes,os,sys; ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0); os.execv(sys.argv[1],[sys.argv[1]])';
-    const attached = spawn('python3', ['-c', grant, program], { stdio: 'ignore' });
+    const attached = spawn('python3', ['-c', grant, program], { stdio: ['pipe', 'pipe', 'ignore'] });
     try {
-      const arrival = waitFor(received.event, ({ message }) => message.event === 'stopped');
+      const [ready] = await once(attached.stdout, 'data', { signal: AbortSignal.timeout(eventTimeout) });
+      assert.equal(ready.toString(), 'R');
+      const arrival = waitFor('the attach entry stop', received.event, ({ message }) => message.event === 'stopped');
       assert.equal(await vscode.debug.startDebugging(folder, {
         name: 'Dew attach smoke test', type: 'dewdrop', request: 'attach', program,
         processId: attached.pid, dewdropRoot: root, sourceMap: [['/dew-build/sources', 'moved sources']],
       }), true);
       const { session, message } = await arrival;
       assert.equal(message.body.reason, 'entry');
-      const sourceStop = waitFor(received.event, ({ session: owner, message: event }) =>
+      const sourceStop = waitFor('the mapped attach breakpoint', received.event, ({ session: owner, message: event }) =>
         owner.id === session.id && event.event === 'stopped' && event.body.reason === 'breakpoint');
       await session.customRequest('continue', { threadId: message.body.threadId });
+      attached.stdin.write('x');
       const stop = await sourceStop;
       const { stackFrames: [frame] } = await session.customRequest('stackTrace', {
         threadId: stop.message.body.threadId, levels: 1,
       });
       assert.equal(frame.source.path, attachFile.fsPath);
-      assert.equal(frame.line, 4);
-      const ended = waitFor(vscode.debug.onDidTerminateDebugSession, (value) => value.id === session.id);
+      assert.equal(frame.line, 5);
+      const watch = await session.customRequest('evaluate', { frameId: frame.id, expression: 'result', context: 'watch' });
+      assert.equal(watch.result, '42');
+      const ended = waitFor('attach session termination', vscode.debug.onDidTerminateDebugSession,
+        (value) => value.id === session.id);
+      const resumed = once(attached.stdout, 'data', { signal: AbortSignal.timeout(eventTimeout) });
       await vscode.debug.stopDebugging(session);
       await ended;
+      const [nextReady] = await resumed;
+      assert.equal(nextReady.toString(), 'R');
       assert.equal(attached.exitCode, null);
+      const exit = once(attached, 'exit', { signal: AbortSignal.timeout(eventTimeout) });
+      attached.stdin.end('x');
+      assert.deepEqual(await exit, [42, null]);
     } finally {
       vscode.debug.removeBreakpoints([attachBreakpoint]);
       attached.kill();
