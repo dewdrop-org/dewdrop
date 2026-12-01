@@ -882,13 +882,17 @@ class Adapter:
         if not function.IsValid() or not unit.IsValid():
             return
         current = frame.GetLineEntry()
-        source, row = current.GetFileSpec(), current.GetLine()
+        source = Path(self.source_map.local(current.GetFileSpec().fullpath))
+        row = current.GetLine()
         first = function.GetStartAddress().GetFileAddress() + function.GetPrologueByteSize()
         end = function.GetEndAddress().GetFileAddress()
         addresses = {}
         for index in range(unit.GetNumLineEntries()):
             line = unit.GetLineEntryAtIndex(index)
-            if line.GetLine() != row or line.GetFileSpec() != source:
+            if line.GetLine() != row:
+                continue
+            recorded = line.GetFileSpec().fullpath
+            if not recorded or Path(self.source_map.local(recorded)) != source:
                 continue
             address = line.GetStartAddress()
             pc = address.GetFileAddress()

@@ -13,8 +13,10 @@ import time
 from build_debug import verify_linux
 from check_debug_bundle import configure_source_breakpoints
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (build_thread_control, check_attach_wait, checked_failure, check_thread_control,
-                                hardware_fault, mismatched_attach, output_bytes)
+from check_dew_debugger import (build_thread_control, check_attach_wait, checked_data, checked_failure,
+                                check_thread_control, compound_values, generic_breakpoints, hardware_fault,
+                                mismatched_attach, output_bytes, restart_and_disconnect, short_task_steps,
+                                source_steps, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SETTINGS, SOURCES, build, cli_check, dap_check
 from check_native_runtime import (build_callback_bridge, check_arrays, check_callback_bridge,
                                   check_failure, check_tasks, check_worker_frame, lldb_check,
@@ -31,6 +33,7 @@ SOURCE_OPTIONS = ("--debug-prefix-map", f"{FIXTURES}={RECORDED_SOURCE}")
 SOURCE_MAP = ((RECORDED_SOURCE, FIXTURES.as_posix()),)
 SOURCE_SETTINGS = (f'settings set target.source-map "{RECORDED_SOURCE}" "{FIXTURES.as_posix()}"',)
 CONTROL_CASES = ("attach_wait", "hardware_fault", "output")
+DAP_FIXTURES = ("statement_steps", "generic_breakpoints", "aggregates")
 
 
 @contextmanager
@@ -134,6 +137,10 @@ def stage(args, target, compiler, kind, work):
     for name in ("failure", "runtime_values"):
         build(compiler, kind, work / name, "--debug-runtime", "inspect", *SOURCE_OPTIONS,
               sources=(SOURCES / f"{name}.dew",), platform=target)
+    for name in DAP_FIXTURES:
+        options = ("--debug-runtime", "inspect") if name == "aggregates" else ()
+        build(compiler, kind, work / name, *options, *SOURCE_OPTIONS,
+              sources=(SOURCES / f"{name}.dew",), platform=target)
     if target == "linux-riscv64":
         build(compiler, kind, work / "root_values", "--debug-runtime", "inspect", *SOURCE_OPTIONS,
               sources=(SOURCES / "root_values.dew",), platform=target)
@@ -164,19 +171,35 @@ def stage(args, target, compiler, kind, work):
                   *SOURCE_OPTIONS, sources=(FIXTURES / "scoped-task-probe.dew",), platform=target)
             control = build_thread_control(compiler, args.clang, scratch, target, *SOURCE_OPTIONS)
             control.rename(work / "thread-control")
+            input_provider = scratch / "task-input.o"
+            run(args.clang, "--target=aarch64-linux-gnu", *C_FLAGS, "-funwind-tables",
+                "-c", SOURCES / "attach_wait_host.c", "-o", input_provider)
+            build(compiler, kind, work / "short_tasks", "--debug-runtime", "inspect", *SOURCE_OPTIONS,
+                  "--link-object", input_provider, sources=(SOURCES / "short_tasks.dew",), platform=target)
 
 
 def check(args, target, kind, work, emulator, cpu):
     source, values = (work / name / name for name in ("source", "values"))
     # Artifact transfer may drop executable permissions. Restore them in the replay copy.
-    cases = ("bridge-callback", *CONTROL_CASES) if kind == "bootstrap" else ("tasks", "worker", "thread-control")
+    cases = (("bridge-callback", *CONTROL_CASES) if kind == "bootstrap"
+             else ("tasks", "worker", "thread-control", "short_tasks"))
     if target == "linux-riscv64":
         cases += ("root_values",)
-    for program in (source, values, *(work / name for name in ("failure", "runtime_values", *cases))):
+    for program in (source, values, *(work / name for name in ("failure", "runtime_values", *DAP_FIXTURES, *cases))):
         program.chmod(0o755)
     check_artifact(args, target, source, emulator, cpu, 75, cli_check, dap_check)
     if emulator is None:
         configure_source_breakpoints(source, SOURCE_MAP, execute=True)
+        for description, test, program in (
+            ("conditions, logpoints and source steps", source_steps, source),
+            ("same-line statement steps", statement_steps, work / "statement_steps"),
+            ("generic and exact source breakpoints", generic_breakpoints, work / "generic_breakpoints"),
+            ("restart and process ownership", restart_and_disconnect, source),
+            ("bounded array inspection and evaluation", checked_data, work / "runtime_values"),
+            ("aggregate and variant inspection", compound_values, work / "aggregates"),
+        ):
+            test(program, SOURCE_MAP)
+            print(f"{target} {kind}: Dew DAP {description} passed")
     with guest(emulator, cpu, source, 75) as connect:
         check_frames(args.lldb, source, connect)
     check_artifact(args, target, values, emulator, cpu, 42, cli_values, dap_values)
@@ -215,6 +238,9 @@ def check(args, target, kind, work, emulator, cpu):
         if emulator is None:
             check_thread_control(work / "thread-control", SOURCE_MAP)
             print(f"{target} {kind}: local DAP worker interruption, stepping and host-call pause passed")
+            task_steps(tasks, SOURCE_MAP)
+            short_task_steps(work / "short_tasks", SOURCE_MAP)
+            print(f"{target} {kind}: Dew DAP task entry, history and short-child stops with zero, one and two workers passed")
     print(f"{target} {kind}: checked failure, array relocation and applicable task checks passed")
 
 

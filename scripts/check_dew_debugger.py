@@ -131,9 +131,9 @@ def output_until_exit(client, status, *, stdout=b"", stderr=b""):
     client.request("disconnect")
 
 
-def source_steps(program):
+def source_steps(program, source_map=()):
     with adapter() as (_, client):
-        prepare(client, program, zero_based=True)
+        prepare(client, program, zero_based=True, sourceMap=list(source_map))
         group = breakpoints(client, "main.dew", {"line": 5, "column": 12, "condition": "false"},
                             {"line": 5, "column": 12, "logMessage": "Dew total {total + 1u32}"},
                             {"line": 5, "column": 12, "condition": "total == 7", "hitCondition": "%1"})
@@ -181,10 +181,10 @@ def source_steps(program):
         finish(client, 75)
 
 
-def statement_steps(program):
+def statement_steps(program, source_map=()):
     source = "statement_steps.dew"
     with adapter() as (_, client):
-        prepare(client, program)
+        prepare(client, program, sourceMap=list(source_map))
         point, = breakpoints(client, source, {"line": 7, "column": 5})
         expect((point["verified"], point["column"]), (True, 5))
         start(client)
@@ -221,7 +221,7 @@ def statement_steps(program):
         finish(client, 42)
 
     with adapter() as (_, client):
-        prepare(client, program)
+        prepare(client, program, sourceMap=list(source_map))
         points = breakpoints(client, source, {"line": 7, "column": 5}, {"line": 17, "column": 38})
         expect([entry["verified"] for entry in points], [True, True])
         start(client)
@@ -237,10 +237,10 @@ def statement_steps(program):
         finish(client, 42)
 
 
-def generic_breakpoints(program):
+def generic_breakpoints(program, source_map=()):
     source = "generic_breakpoints.dew"
     with adapter() as (_, client):
-        prepare(client, program)
+        prepare(client, program, sourceMap=list(source_map))
         blank, generic = breakpoints(client, source, 5, 2)
         expect((blank["verified"], blank["line"], generic["verified"]), (False, 5, True))
         if "no executable Dew location" not in blank.get("message", ""):
@@ -353,9 +353,9 @@ def mapped_sources(compiler, kind, work):
         finish(client, 75)
 
 
-def checked_data(program):
+def checked_data(program, source_map=()):
     with adapter() as (_, client):
-        prepare(client, program)
+        prepare(client, program, sourceMap=list(source_map))
         rows = breakpoints(client, "runtime_values.dew", {"line": 2, "condition": "no_such_value == 1"}, 8)
         expect(len(rows), 2)
         start(client)
@@ -378,9 +378,9 @@ def checked_data(program):
         finish(client, 42)
 
 
-def compound_values(program):
+def compound_values(program, source_map=()):
     with adapter() as (_, client):
-        prepare(client, program)
+        prepare(client, program, sourceMap=list(source_map))
         breakpoints(client, "aggregates.dew", 19)
         start(client)
         thread = stopped(client, "breakpoint")["threadId"]
@@ -409,9 +409,9 @@ def checked_failure(program, source_map=()):
         output_until_exit(client, 70, stderr=b"trap: assertion failed\n")
 
 
-def task_steps(program):
+def task_steps(program, source_map=()):
     with adapter() as (_, client):
-        prepare(client, program, env={"DEW_TASK_WORKERS": "0", "DEW_TASK_QUEUE": "1"})
+        prepare(client, program, sourceMap=list(source_map), env={"DEW_TASK_WORKERS": "0", "DEW_TASK_QUEUE": "1"})
         breakpoints(client, "tasks.dew", 17)
         start(client)
         thread = stopped(client, "breakpoint")["threadId"]
@@ -436,14 +436,14 @@ def task_steps(program):
         finish(client, 42)
 
 
-def short_task_steps(program):
+def short_task_steps(program, source_map=()):
     source = "short_tasks.dew"
     for workers in (0, 1, 2):
         channel = program.parent / f"short-task-input-{workers}"
         os.mkfifo(channel)
         # Holding both ends permits a release byte before the inline case reaches the read.
         with channel.open("r+b", buffering=0) as gate, adapter() as (_, client):
-            prepare(client, program, stdin=str(channel),
+            prepare(client, program, stdin=str(channel), sourceMap=list(source_map),
                     env={"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"})
             breakpoints(client, source, 5)
             start(client)
@@ -686,9 +686,9 @@ def check_thread_control(program, source_map=()):
             channel.unlink()
 
 
-def restart_and_disconnect(program):
+def restart_and_disconnect(program, source_map=()):
     with adapter() as (_, client):
-        prepare(client, program)
+        prepare(client, program, sourceMap=list(source_map))
         point, = breakpoints(client, "main.dew", {"line": 2, "hitCondition": "1"})
         client.request("configurationDone")
         first_pid = client.event("process")["systemProcessId"]
@@ -916,9 +916,10 @@ def main():
             generic_breakpoints(binary)
             print(f"Dew DAP {kind} exact source and generic instance breakpoints passed")
             statements = work / f"{kind}-statement-steps"
-            build(compiler.resolve(), kind, statements, sources=(SOURCES / "statement_steps.dew",))
-            statement_steps(statements)
-            print(f"Dew DAP {kind} same-line statements, loop iterations, and multi-line call stepping passed")
+            build(compiler.resolve(), kind, statements, "--debug-prefix-map", f"{SOURCES}={recorded}",
+                  sources=(SOURCES / "statement_steps.dew",))
+            statement_steps(statements, ((recorded, SOURCES.as_posix()),))
+            print(f"Dew DAP {kind} mapped same-line statements, loop iterations, and multi-line call stepping passed")
             mapped_sources(compiler.resolve(), kind, work)
             print(f"Dew DAP {kind} rebased source paths, missing-source response, and CRLF reads passed")
         late_breakpoint(args.compiler.resolve(), work)
