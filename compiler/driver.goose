@@ -50,13 +50,26 @@ fn command_line() {
     var argument: u8[>..] = [];
     var positionals = 0;
     var checking = false;
+    var pending_debug_option = 0;
     for index in 1..arg_count() {
         argument.resize(0);
         arg(index, argument);
-        if argument.len >= 2 && argument[..2] == "-D" {
+        if pending_debug_option != 0 {
+            set_debug_option(pending_debug_option, argument);
+            pending_debug_option = 0;
+        } else if argument == "-g" {
+            set_debug_option(DebugInfoOption, "full");
+        } else if argument.len > 2 && argument[..2] == "--" {
+            let separator = debug_value_separator(argument);
+            let option = debug_option(argument[..separator]);
+            if option != 0 {
+                if separator < argument.len { set_debug_option(option, argument[(separator + 1)..]); }
+                else { pending_debug_option = option; }
+            } else if argument == "--check" && !checking {
+                checking = true;
+            } else { usage(); }
+        } else if argument.len >= 2 && argument[..2] == "-D" {
             add_feature(argument[2..]);
-        } else if argument == "--check" && !checking {
-            checking = true;
         } else {
             if argument.len == 0 || argument[0] == '-' { usage(); }
             if positionals == 0 { input.append(argument); }
@@ -65,8 +78,13 @@ fn command_line() {
             positionals++;
         }
     }
+    if pending_debug_option != 0 { debug_option_error("missing debug-profile option value", ""); }
+    if debug_source_map.len != 0 && (debug_profile & 3) == 0 {
+        debug_option_error("--debug-source-map requires static debug information", "");
+    }
     let emitting = !checking;
     if positionals != (if emitting { 2 } else { 1 }) { usage(); }
+    if emitting { require_debug_output_available(); }
     let node, slot = find_feature("target");
     let target = if node >= 0 { feature_value(feature_nodes[node].keys[slot]) } else { default_compile_target() };
     if node < 0 && target.len == 0 {
@@ -100,6 +118,7 @@ fn command_line() {
         exit(2);
     }
     let input_size = source_length();
+    if (debug_profile & 3) != 0 { index_debug_sources(input, input_size); }
     start_lexer(0, input_size);
     install_runtime();
     declarations();

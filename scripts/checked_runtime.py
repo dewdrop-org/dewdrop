@@ -14,7 +14,7 @@ FOUNDATION = ROOT / "runtime" / "foundation"
 DRIVER = ROOT / "runtime" / "driver"
 SHARED = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes",
           "codecs", "url", "json", "time", "net", "http")
-DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "artifact", "tape")
+DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "debug_source", "artifact", "tape")
 CONTEXT_BYTES = 339456
 COMMAND_STRINGS = (
     "trap", "callback-trap", "--stats", "root live ", " B, committed ",

@@ -15,6 +15,8 @@ FEATURES = ("--enable-multimemory", "--enable-bulk-memory", "--enable-simd", "--
 HEADER = b"\0asm\x01\0\0\0"
 COMPILER_HOST = {
     "source_length": (), "compiler_target": (), "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
+    "compiler_debug_profile": (), "compiler_debug_unavailable": (),
+    "debug_prepare_sources": (), "debug_valid_span": ("i32", "i32"),
     "source_digit_end": ("i32", "i32"), "source_word_end": ("i32", "i32"), "source_layout_end": ("i32", "i32"),
     "source_name_hash": ("i32", "i32"), "source_name_equal": ("i32", "i32", "i32"),
     "source_brace_special": ("i32", "i32"),

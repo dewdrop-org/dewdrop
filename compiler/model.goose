@@ -404,7 +404,7 @@ fn is_dynamic(ty: i64) -> bool {
 }
 
 fn can_trim_parameters(routine: Signature) -> bool {
-    if routine.kind != Private || routine.receiver || routine.value_variant >= 0 ||
+    if debug_optimization() || routine.kind != Private || routine.receiver || routine.value_variant >= 0 ||
        routine.parameter_count == 0 || is_dynamic(routine.result) {
         return false;
     }

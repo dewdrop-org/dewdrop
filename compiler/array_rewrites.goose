@@ -72,6 +72,7 @@ fn array_source(index: i64, prior: i64, action: i64) -> i64 {
 
 fn plan_array_rewrites() {
     array_rewrites.resize(0);
+    if debug_optimization() { return; }
     for block_id in lowered_blocks {
         let body = blocks[block_id];
         var lengths = [-1; 2];

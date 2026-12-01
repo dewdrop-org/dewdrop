@@ -161,6 +161,7 @@ fn first_parameter_dispatch(routine: Signature) -> bool {
 }
 
 fn specialize_call_value(id: i64, input: i64[6]) -> i64 {
+    if debug_optimization() { return id; }
     let routine = functions[id];
     if routine.kind != Private || routine.specialization >= 0 || routine.owner >= 0 || routine.recursive_entry ||
        routine.parameter_count < 2 || routine.result != Int || routine.parameter_types[0] != Int ||

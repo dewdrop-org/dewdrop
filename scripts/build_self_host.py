@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,23 @@ def source_files(executable=False):
 
 def combined_source(executable=False):
     return "\n".join(path.read_text(encoding="utf-8") for path in source_files(executable))
+
+
+def write_debug_source_package(sources, combined, source_map):
+    """Write the bootstrap input and its byte-for-byte original source map."""
+    sources = tuple(sources)
+    if not sources:
+        raise ValueError("a debug source package needs at least one source file")
+    with combined.open("wb") as body, source_map.open("wb") as mapping:
+        mapping.write(struct.pack("<8sI", b"DEWSRCS1", len(sources)))
+        for index, path in enumerate(sources):
+            contents = path.read_bytes()
+            name = path.as_posix().encode("utf-8")
+            if index:
+                body.write(b"\n")
+            body.write(contents)
+            mapping.write(struct.pack("<II", len(contents), len(name)))
+            mapping.write(name)
 
 
 def build(compiler, platform, output, self_hosted=False, *, tools=()):

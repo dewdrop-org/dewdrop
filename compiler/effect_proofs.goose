@@ -162,6 +162,7 @@ fn canonical_guard(node: InstructionNode) -> Predicate {
 fn plan_guard_proofs() {
     guard_proofs.resize(0);
     guard_proofs.resize(tape.len, NoGuardProof);
+    if debug_optimization() { return; }
     var available = dictionary<Predicate, i64> {};
     for node, index in optimized_tape {
         let key = canonical_guard(node);

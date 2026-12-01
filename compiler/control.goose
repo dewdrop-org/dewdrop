@@ -1,4 +1,5 @@
 recursive fn block_value(hint: i64) -> i64 {
+    if debug_recording { debug_begin_scope(lexer.current.start); }
     expect("{");
     let limit = bindings.len;
     var tail = -1;
@@ -7,6 +8,7 @@ recursive fn block_value(hint: i64) -> i64 {
         tail = statement(hint);
     }
     resize_bindings(limit);
+    if debug_recording { debug_end_scope(lexer.previous.end); }
     tail
 }
 

@@ -194,6 +194,7 @@ fn common_phi_input(value: i64, slot: i64, block_id: i64) -> i64 {
 fn plan_value_rewrites() {
     value_aliases.resize(0);
     value_aliases.resize(values.len, -1);
+    if debug_optimization() { return; }
     plan_dominating_aliases();
     var changed = true;
     while changed {
