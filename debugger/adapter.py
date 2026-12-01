@@ -1163,9 +1163,9 @@ class Adapter:
 
     def output(self, *, final=False):
         for index, (category, stream, decoder) in enumerate(self.outputs):
-            if final and sys.platform == "win32":
+            if sys.platform == "win32":
                 # A reader opened before LLDB launches can still see EOF
-                # after the target writes. Drain a fresh handle at our offset.
+                # after the target writes. Read a fresh handle at our offset.
                 position, path = stream.tell(), stream.name
                 stream.close()
                 stream = open(path, "rb")

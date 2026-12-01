@@ -13,8 +13,9 @@ from build_debug import package, verify_desktop
 from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
-from check_dew_debugger import (adapter, check_attach_wait, checked_data, checked_failure, checked_lldb_commands,
-                                compound_values, editor_loss, failed_attach, failure, generic_breakpoints, hardware_fault,
+from check_dew_debugger import (adapter, check_attach_wait, check_thread_control, checked_data, checked_failure,
+                                checked_lldb_commands, compound_values, editor_loss, failed_attach, failure,
+                                generic_breakpoints, hardware_fault,
                                 mismatched_attach, output_bytes, restart_and_disconnect, run_entry, short_task_steps,
                                 source_steps, source_values, statement_steps, task_steps)
 from check_native_debug import MAIN, BUMP, SOURCES, cli_check, dap_check
@@ -55,6 +56,7 @@ def cases(kind):
     else:
         fixtures["scoped-tasks"] = (SOURCES / "tasks.dew",)
         fixtures["short-tasks"] = (SOURCES / "short_tasks.dew",)
+        fixtures["thread-control"] = (SOURCES / "thread_control.dew",)
         fixtures["worker"] = (FIXTURES / "scoped-task-probe.dew",)
     return fixtures
 
@@ -78,9 +80,10 @@ def stage(args, compiler, kind, arch, directory):
             objects = directory / f"{name}.objects"
             run(sys.executable, ROOT / "scripts/link_native.py", target, artifact, objects,
                 f"--runtime-{kind}", compiler, "--emit-macos-objects", "--clang", args.clang)
-            if name in ("attach-wait", "hardware-fault", "short-tasks"):
+            if name in ("attach-wait", "hardware-fault", "short-tasks", "thread-control"):
                 host = "attach_wait" if name == "short-tasks" else name.replace("-", "_")
-                run(args.clang, f"--target={arch}-apple-macos12", *C_FLAGS, "-funwind-tables",
+                frame_flags = ("-fno-omit-frame-pointer",) if name == "thread-control" else ()
+                run(args.clang, f"--target={arch}-apple-macos12", *C_FLAGS, *frame_flags, "-funwind-tables",
                     "-c", SOURCES / f"{host}_host.c", "-o", objects / "provider.obj")
             elif name == "bridge-callback":
                 run(args.clang, f"--target={arch}-apple-macos12", *C_FLAGS, "-fomit-frame-pointer",
@@ -201,6 +204,8 @@ def check(args, work, artifacts, kind, arch, native):
         static_stops(args, tasks, "breakpoint set -n dd_debug_task_entry", "breakpoint set -f tasks.dew -l 3")
         static_stops(args, worker, "breakpoint set -n dh_task_rendezvous")
         static_stops(args, short, "breakpoint set -f short_tasks.dew -l 7", "breakpoint set -n dd_debug_task_entry")
+        control = programs["thread-control"]
+        static_stops(args, control, "breakpoint set -f thread_control.dew -l 23", "breakpoint set -n dh_wait_for_host_input")
     if native:
         cli_check(args.lldb, program, settings=SOURCE_SETTINGS)
         dap_check(args.adapter, program, settings=SOURCE_SETTINGS)
@@ -236,6 +241,7 @@ def check(args, work, artifacts, kind, arch, native):
             check_worker_frame(args.lldb, worker)
             task_steps(tasks, SOURCE_MAP)
             short_task_steps(short, SOURCE_MAP)
+            check_thread_control(control, SOURCE_MAP)
     print(f"macos-{arch} {kind}: Mach-O DWARF, dSYM UUID, unwind and mapped source stops passed"
           + ("; native signing, LLDB and DAP execution passed" if native else " (cross-link only)"))
 

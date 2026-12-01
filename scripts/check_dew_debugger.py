@@ -509,7 +509,7 @@ def task_steps(program, source_map=()):
 
 
 @contextmanager
-def short_task_gate(channel):
+def debug_input_gate(channel):
     if sys.platform != "win32":
         os.mkfifo(channel)
         # Holding both ends permits a release byte before the inline case reaches the read.
@@ -539,7 +539,7 @@ def short_task_gate(channel):
     close.argtypes = (wintypes.HANDLE,)
     close.restype = wintypes.BOOL
 
-    path = rf"\\.\pipe\dew-short-task-{uuid4().hex}"
+    path = rf"\\.\pipe\dew-debug-input-{uuid4().hex}"
     handle = create(path, 2, 1, 1, 4096, 0, 0, None)  # PIPE_ACCESS_OUTBOUND, PIPE_NOWAIT
     if handle in (None, ctypes.c_void_p(-1).value):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -566,7 +566,7 @@ def short_task_steps(program, source_map=()):
     source = "short_tasks.dew"
     for workers in (0, 1, 2):
         channel = program.parent / f"short-task-input-{workers}"
-        with short_task_gate(channel) as (stdin, release), adapter() as (_, client):
+        with debug_input_gate(channel) as (stdin, release), adapter() as (_, client):
             prepare(client, program, stdin=stdin, sourceMap=list(source_map),
                     env={"DEW_TASK_WORKERS": str(workers), "DEW_TASK_QUEUE": "1"})
             breakpoints(client, source, 5)
@@ -735,10 +735,18 @@ def mismatched_attach(program, unrelated, source_map=()):
 
 
 def check_native_thread_stop(client, process_id, expected_threads):
+    reported = {thread["id"] for thread in client.request("threads")["threads"]}
+    if sys.platform == "win32":
+        # DebugBreakProcess can introduce a temporary system thread.
+        expect(expected_threads <= reported, True)
+    else:
+        expect(reported, expected_threads)
+    if sys.platform != "linux":
+        for thread in expected_threads:
+            expect(bool(client.request("stackTrace", threadId=thread, levels=1)["stackFrames"]), True)
+        return
     native = Path(f"/proc/{process_id}/task")
     expect({int(task.name) for task in native.iterdir()}, expected_threads)
-    reported = client.request("threads")["threads"]
-    expect({thread["id"] for thread in reported}, expected_threads)
     for thread_id in expected_threads:
         fields = dict(line.split(":", 1) for line in (native / str(thread_id) / "status").read_text().splitlines())
         if fields["State"].strip()[0] not in "Tt":
@@ -760,61 +768,57 @@ def check_thread_control(program, source_map=()):
     source = "thread_control.dew"
     for interrupt_step in (True, False):
         channel = program.with_name(f"host-input-{interrupt_step}")
-        os.mkfifo(channel)
-        marker = os.open(channel, os.O_RDWR | os.O_NONBLOCK)
-        try:
-            with adapter() as (_, client):
-                prepare(client, program, stdin=str(channel), sourceMap=list(source_map),
-                        env={"DEW_TASK_WORKERS": "1", "DEW_TASK_QUEUE": "1"})
-                points = breakpoints(client, source, 23, 10) if interrupt_step else breakpoints(client, source, 23)
-                expect(all(point["verified"] for point in points), True)
-                client.request("configurationDone")
-                process_id = client.event("process")["systemProcessId"]
-                current = stopped(client, "breakpoint")
-                owner = current["threadId"]
+        with debug_input_gate(channel) as (stdin, release), adapter() as (_, client):
+            prepare(client, program, stdin=stdin, sourceMap=list(source_map),
+                    env={"DEW_TASK_WORKERS": "1", "DEW_TASK_QUEUE": "1"})
+            points = breakpoints(client, source, 23, 10) if interrupt_step else breakpoints(client, source, 23)
+            expect(all(point["verified"] for point in points), True)
+            client.request("configurationDone")
+            process_id = client.event("process")["systemProcessId"]
+            current = stopped(client, "breakpoint")
+            owner = current["threadId"]
+            if sys.platform == "linux":
                 expect(owner, process_id)
-                expect(current["hitBreakpointIds"], [points[0]["id"]])
-                task, = client.request("dewdrop/tasks")["tasks"]
-                worker = task["threadId"]
-                expect(task["state"], "running")
-                if owner == worker or worker is None:
-                    raise AssertionError(f"worker was not scheduled on a separate native thread: {task}")
-                threads = {owner, worker}
+            expect(current["hitBreakpointIds"], [points[0]["id"]])
+            task, = client.request("dewdrop/tasks")["tasks"]
+            worker = task["threadId"]
+            expect(task["state"], "running")
+            if owner == worker or worker is None:
+                raise AssertionError(f"worker was not scheduled on a separate native thread: {task}")
+            threads = {owner, worker}
+            check_native_thread_stop(client, process_id, threads)
+            failure(client, "next", "other native threads", threadId=owner, singleThread=True)
+            failure(client, "continue", "all native threads", threadId=owner, singleThread=True)
+            if interrupt_step:
+                client.request("next", threadId=owner)
+                resumed = client.event("continued")
+                expect((resumed["threadId"], resumed["allThreadsContinued"]), (owner, True))
+                competing = stopped(client, "breakpoint")
+                expect((competing["threadId"], competing["hitBreakpointIds"]), (worker, [points[1]["id"]]))
                 check_native_thread_stop(client, process_id, threads)
-                failure(client, "next", "other native threads", threadId=owner, singleThread=True)
-                failure(client, "continue", "all native threads", threadId=owner, singleThread=True)
-                if interrupt_step:
-                    client.request("next", threadId=owner)
-                    resumed = client.event("continued")
-                    expect((resumed["threadId"], resumed["allThreadsContinued"]), (owner, True))
-                    competing = stopped(client, "breakpoint")
-                    expect((competing["threadId"], competing["hitBreakpointIds"]), (worker, [points[1]["id"]]))
-                    check_native_thread_stop(client, process_id, threads)
-                    waiting = frame(client, worker, "debug_worker", 10)
-                    expect(expression(client, "received", waiting["id"]), "41")
-                    expect(breakpoints(client, source), [])
-                else:
-                    request_and_stop(client, "stepIn", "step", threadId=owner)
-                    frame(client, owner, "owner_wait", 15)
-                    request_and_stop(client, "stepOut", "step", threadId=owner)
-                    joined = frame(client, owner, "main", 24)
-                    expect(expression(client, "published", joined["id"]), "42")
-                client.request("continue", threadId=owner)
-                expect(base64.b64decode(client.event("output")["data"]["bytes"]), b"W")
-                request_and_stop(client, "pause", "pause", threadId=owner)
-                check_native_thread_stop(client, process_id, threads)
-                frames = client.request("stackTrace", threadId=owner)["stackFrames"]
-                if "dh_wait_for_host_input" not in [item["name"] for item in frames]:
-                    raise AssertionError(f"the native owner was not in its blocking host call: {frames}")
-                client.request("pause", threadId=owner)
-                check_native_thread_stop(client, process_id, threads)
-                expect(os.write(marker, b"x"), 1)
-                client.request("continue", threadId=owner)
-                finish(client, 42)
-                expect([message for message in client.pending if message.get("event") == "stopped"], [])
-        finally:
-            os.close(marker)
-            channel.unlink()
+                waiting = frame(client, worker, "debug_worker", 10)
+                expect(expression(client, "received", waiting["id"]), "41")
+                expect(breakpoints(client, source), [])
+            else:
+                request_and_stop(client, "stepIn", "step", threadId=owner)
+                frame(client, owner, "owner_wait", 15)
+                request_and_stop(client, "stepOut", "step", threadId=owner)
+                joined = frame(client, owner, "main", 24)
+                expect(expression(client, "published", joined["id"]), "42")
+            client.request("continue", threadId=owner)
+            marker = client.event("output")
+            expect((marker["category"], base64.b64decode(marker["data"]["bytes"])), ("stdout", b"W"))
+            request_and_stop(client, "pause", "pause", threadId=owner)
+            check_native_thread_stop(client, process_id, threads)
+            frames = client.request("stackTrace", threadId=owner)["stackFrames"]
+            if "dh_wait_for_host_input" not in [item["name"] for item in frames]:
+                raise AssertionError(f"the native owner was not in its blocking host call: {frames}")
+            client.request("pause", threadId=owner)
+            check_native_thread_stop(client, process_id, threads)
+            expect(release(), 1)
+            client.request("continue", threadId=owner)
+            output_until_exit(client, 42)
+            expect([message for message in client.pending if message.get("event") == "stopped"], [])
 
 
 @contextmanager
