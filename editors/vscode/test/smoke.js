@@ -209,6 +209,10 @@ async function smoke(record) {
             encoding: 'utf8', timeout: 2000,
           });
           await record(`Attached target state ${status.stdout?.trim() || 'unavailable'}`);
+          const snapshot = spawnSync(python, ['-c',
+            'import sys; from debugger.macos_process import process_state; print(process_state(int(sys.argv[1])))',
+            String(attached.pid)], { cwd: root, encoding: 'utf8', timeout: 2000 });
+          await record(`Attached target process record ${snapshot.stdout?.trim() || snapshot.stderr?.trim() || 'unavailable'}`);
         }
         throw error;
       } finally {

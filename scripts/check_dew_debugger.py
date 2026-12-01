@@ -11,6 +11,7 @@ from queue import Empty, Queue
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1113,6 +1114,28 @@ def models():
                     raise AssertionError("an unverified macOS process was accepted for attach")
                 expect(rejected.state, "attach-failed")
                 rejected.lldb.SBAttachInfo.assert_not_called()
+
+    def state(status, stop_signal=0, *, flags=0, unique_id=37):
+        data = bytearray(192)
+        struct.pack_into("<4I", data, 0, flags, status, stop_signal, 1729)
+        struct.pack_into("<16sQQi", data, 136, raw_uuid, unique_id, 1, 4)
+        return bytes(data)
+
+    with (patch.object(macos_process, "process_info", return_value=state(3)) as info,
+          patch.object(macos_process.os, "kill") as signal_process,
+          patch.object(macos_process.signal, "SIGSTOP", 17)):
+        eligible = macos_process.detach_resume_identity(1729, identity)
+        expect(eligible, (identity, 37, 4))
+        info.assert_called_once_with(1729, 18, 192)
+        for snapshot in (state(3), state(4, 17, flags=2), state(4, 17, flags=4),
+                         state(4, 17, unique_id=38), state(4, 18)):
+            info.return_value = snapshot
+            macos_process.resume_detached_process(1729, eligible)
+        signal_process.assert_not_called()
+        info.return_value = state(4, 17)
+        expect(macos_process.detach_resume_identity(1729, identity), None)
+        macos_process.resume_detached_process(1729, eligible)
+        signal_process.assert_called_once_with(1729, signal.SIGCONT)
 
     process = MagicMock()
     process.GetStopID.return_value = 14

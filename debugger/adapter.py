@@ -171,6 +171,7 @@ class Adapter:
         self.state = "new"
         self.target = None
         self.process = None
+        self.macos_resume_identity = None
         self.inspector = None
         self.column_module = None
         self.column_resolver_loaded = False
@@ -336,6 +337,12 @@ class Adapter:
         if live_identities is not None and self.attach_identity not in live_identities:
             self.state = "attach-failed"
             raise RequestError(message if live_identities else "could not verify the running executable's identity")
+        if self.inspector.host == "macos" and sys.platform == "darwin":
+            from .macos_process import detach_resume_identity
+            try:
+                self.macos_resume_identity = detach_resume_identity(self.pid, self.attach_identity)
+            except (OSError, ValueError):
+                self.macos_resume_identity = None
         attach = engine.SBAttachInfo(self.pid)
         attach.SetListener(self.listener)
         breakpoints = [self.target.GetBreakpointAtIndex(index) for index in range(self.target.GetNumBreakpoints())]
@@ -1153,6 +1160,14 @@ class Adapter:
             terminate = arguments.get("terminateDebuggee", self.owns_process)
             error = self.process.Kill() if terminate else self.process.Detach(False)
             self.require_status(error, "LLDB could not release the debuggee")
+            if not terminate and self.state == "stopped" and self.macos_resume_identity is not None:
+                # Xcode debugserver can detach successfully with its own SIGSTOP still pending.
+                from .macos_process import resume_detached_process
+                try:
+                    resume_detached_process(self.pid, self.macos_resume_identity)
+                except (OSError, ValueError) as failure:
+                    self.writer.event("output", {"category": "console",
+                                                 "output": f"Detached from Dew process. Resume check failed: {failure}\n"})
         if self.state != "exited":
             self.after.append(("terminated", {}))
         self.state = "disconnected"
