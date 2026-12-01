@@ -94,8 +94,9 @@ def check(args, kind, artifacts, work, target, execute):
             raise AssertionError(f"missing {symbol} in the linked Dew PDB")
     if "RuntimeFunction" not in unwind or ("PUSH_NONVOL" not in unwind and "Prologue [" not in unwind):
         raise AssertionError("the linked PE has no generated runtime unwind records")
-    lines = lldb(args, program, "breakpoint set -f main.dew -l 7", "breakpoint set -f bump.dew -l 2")
-    for position in ("main.dew:7", "bump.dew:2"):
+    lines = lldb(args, program, "breakpoint set -f main.dew -l 7", "breakpoint set -f bump.dew -l 2",
+                 "breakpoint set -n bump --skip-prologue false")
+    for position in ("main.dew:7", "bump.dew:2", "bump.dew:1"):
         if f" at {position}" not in lines:
             raise AssertionError(lines)
     address = re.search(r"Breakpoint 1: .*address = (0x[0-9a-f]+)", lines)

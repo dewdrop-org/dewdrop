@@ -3,7 +3,7 @@
 from collections import defaultdict
 import struct
 
-from dwarf_elf import VECTOR_ELEMENTS, scope_ranges
+from dwarf_elf import Line, VECTOR_ELEMENTS, scope_ranges
 
 
 S_END = 0x0006
@@ -167,11 +167,12 @@ class CodeView:
         rows = defaultdict(list)
         for row in fn.lines:
             if row.statement:
-                if row.line >= (1 << 24) or row.column >= (1 << 16):
-                    raise ValueError("Dew source position exceeds CodeView limits")
                 rows[row.file + 1].append(row)
         if not rows:
             return
+        if not any(lines[0].pc == fn.first for lines in rows.values()):
+            # LLDB needs a source row at the callee entry to step through its prologue.
+            rows[fn.file + 1].insert(0, Line(fn.first, fn.file, fn.line, 0, statement=False))
         length = 12 + sum(12 + 12 * len(lines) for lines in rows.values())
         yield f".long {DEBUG_S_LINES}, {length}"
         yield from self.address(fn.first)
@@ -181,7 +182,10 @@ class CodeView:
             yield f".cv_filechecksumoffset {file}"
             yield f".long {len(lines)}, {12 + 12 * len(lines)}"
             for line in lines:
-                yield f".long {line.pc - fn.first}, {line.line | (1 << 31)}"
+                if line.line >= (1 << 24) or line.column >= (1 << 16):
+                    raise ValueError("Dew source position exceeds CodeView limits")
+                flags = line.line | (int(line.statement) << 31)
+                yield f".long {line.pc - fn.first}, {flags}"
             for line in lines:
                 yield f".short {line.column}, 0"
 

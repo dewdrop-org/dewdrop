@@ -72,7 +72,7 @@ def cli_check(lldb, program, connect=None, *, columns=True, settings=()):
     remaining = output
     for pattern in expected_frames:
         if not columns:
-            pattern = re.sub(r":([0-9]+)$", r"(?::\1)?(?!\d)", pattern)
+            pattern = re.sub(r":([0-9]+)$", lambda column: rf"(?::{column[1]})?(?!\d)", pattern)
         match = re.search(pattern, remaining)
         if match is None:
             raise AssertionError(f"missing {pattern!r}:\n{output}")
