@@ -18,8 +18,23 @@ extern "dew.platform" {
     fn win_dbg_state() -> Address = "ddf_win_debug_state_ptr";
 }
 
-// ll_win_debug_state (32 bytes):
+// ll_win_debug_state (48 bytes):
 //   +0: active_pid (u32), +4: active_tid (u32), +8: proc_handle (u64), +16: thread_handle (u64)
+//   +24: last_exc_code (u32), +28: last_exc_first_chance (u32), +32: last_exit_code (u32),
+//   +36: last_is_debugger_exc (u32)
+
+fn win_close_handles(st: Address) -> Unit {
+    let hp = raw_load64(st + 8);
+    if hp != 0u64 && hp != 18446744073709551615u64 {
+        win_close(hp);
+    }
+    let ht = raw_load64(st + 16);
+    if ht != 0u64 && ht != 18446744073709551615u64 {
+        win_close(ht);
+    }
+    raw_store64(st + 8, 0u64);
+    raw_store64(st + 16, 0u64);
+}
 
 fn win_copy_utf8(slot: Address, dst: Address, count: U32) -> Bool {
     var input = raw_load64(slot + 16);
@@ -58,7 +73,19 @@ fn win_proc_handle(pid: U32) -> U64 {
         return raw_load64(st + 8);
     }
     // PROCESS_VM_READ(0x10) | PROCESS_VM_WRITE(0x20) | PROCESS_VM_OPERATION(0x08) | PROCESS_TERMINATE(0x01) = 0x39
-    win_open_proc(57u32, 0u32, pid)
+    let hp = win_open_proc(57u32, 0u32, pid);
+    if hp != 0u64 && raw_load32(st) == pid {
+        raw_store64(st + 8, hp);
+    }
+    hp
+}
+
+fn win_release_transient_proc(pid: U32, hp: U64) -> Unit {
+    if hp == 0u64 { return; }
+    let st = win_dbg_state();
+    if raw_load32(st) != pid || raw_load64(st + 8) != hp {
+        win_close(hp);
+    }
 }
 
 export fn ds_ll_read_file(path: U64, output: U64, limit: U32) -> Bool {
@@ -116,10 +143,15 @@ export fn ds_ll_launch(path: U64) -> U64 {
                 let pid = raw_load32(pi + 16);
                 let tid = raw_load32(pi + 20);
                 let st = win_dbg_state();
+                win_close_handles(st);
                 raw_store32(st, pid);
                 raw_store32(st + 4, tid);
                 raw_store64(st + 8, hproc);
                 raw_store64(st + 16, hthr);
+                raw_store32(st + 24, 0u32);
+                raw_store32(st + 28, 0u32);
+                raw_store32(st + 32, 0u32);
+                raw_store32(st + 36, 1u32);
                 pid_res = u32_pair(pid, 0);
             }
         }
@@ -169,38 +201,72 @@ fn win_arm_single_step(tid: U32) -> U32 {
 export fn ds_ll_ptrace(req: U32, pid: U32, addr: U64, data: U64) -> U64 {
     let st = win_dbg_state();
     let tid = raw_load32(st + 4);
-    if req == 7u32 { // CONT -> ContinueDebugEvent(DBG_CONTINUE = 0x00010002 = 65538)
-        return if win_cont_debug(pid, tid, 65538u32) != 0u32 { 0u64 } else { 18446744073709551615u64 };
+    if req == 7u32 { // CONT -> DBG_CONTINUE for debugger traps, DBG_EXCEPTION_NOT_HANDLED for program faults
+        let cont_status = if raw_load32(st + 36) != 0u32 { 65538u32 } else { 2147549185u32 };
+        raw_store32(st + 36, 1u32);
+        return if win_cont_debug(pid, tid, cont_status) != 0u32 { 0u64 } else { 18446744073709551615u64 };
     }
-    if req == 9u32 { // SINGLESTEP -> arm CPU single-step flag before ContinueDebugEvent
-        let _armed = win_arm_single_step(tid);
-        return if win_cont_debug(pid, tid, 65538u32) != 0u32 { 0u64 } else { 18446744073709551615u64 };
+    if req == 9u32 { // SINGLESTEP -> fail closed if arming CPU single-step flag fails
+        if win_arm_single_step(tid) == 0u32 { return 18446744073709551615u64; }
+        let cont_status = if raw_load32(st + 36) != 0u32 { 65538u32 } else { 2147549185u32 };
+        raw_store32(st + 36, 1u32);
+        return if win_cont_debug(pid, tid, cont_status) != 0u32 { 0u64 } else { 18446744073709551615u64 };
     }
     if req == 16u32 { // ATTACH -> DebugActiveProcess
         if win_debug_active(pid) != 0u32 {
+            win_close_handles(st);
             raw_store32(st, pid);
+            raw_store32(st + 4, 0u32);
+            raw_store32(st + 24, 0u32);
+            raw_store32(st + 28, 0u32);
+            raw_store32(st + 32, 0u32);
+            raw_store32(st + 36, 1u32);
             return 0u64;
         }
         return 18446744073709551615u64;
     }
-    if req == 17u32 { // DETACH -> DebugActiveProcessStop
-        return if win_debug_stop(pid) != 0u32 { 0u64 } else { 18446744073709551615u64 };
+    if req == 17u32 { // DETACH -> DebugActiveProcessStop + release cached handles
+        let ok = win_debug_stop(pid) != 0u32;
+        if raw_load32(st) == pid {
+            win_close_handles(st);
+            raw_store32(st, 0u32);
+            raw_store32(st + 4, 0u32);
+        }
+        return if ok { 0u64 } else { 18446744073709551615u64 };
     }
     if req == 8u32 { // KILL
         let hp = win_proc_handle(pid);
-        if hp != 0u64 { win_terminate(hp, 1u32); }
+        if hp != 0u64 {
+            win_terminate(hp, 1u32);
+            win_release_transient_proc(pid, hp);
+        }
+        if raw_load32(st) == pid {
+            win_close_handles(st);
+            raw_store32(st, 0u32);
+            raw_store32(st + 4, 0u32);
+        }
         return 0u64;
     }
-    if req == 5u32 { // POKEDATA -> WriteProcessMemory + FlushInstructionCache
+    if req == 5u32 { // POKEDATA -> exact 8-byte WriteProcessMemory + checked FlushInstructionCache + rollback
         let page = checked_take_scratch(65536);
         if page == 0 { return 18446744073709551615u64; }
         let hp = win_proc_handle(pid);
         raw_store64(page, data);
         raw_store64(page + 8, 0u64);
+        raw_store64(page + 16, 0u64);
+        raw_store64(page + 24, 0u64);
         var rc = 18446744073709551615u64;
-        if hp != 0u64 && win_write_mem(hp, addr, page, 8u64, page + 8) != 0u32 {
-            win_flush(hp, addr, 8u64);
-            rc = 0u64;
+        if hp != 0u64 {
+            let have_orig = win_read_mem(hp, addr, page + 16, 8u64, page + 24) != 0u32 && raw_load64(page + 24) == 8u64;
+            let wrote = win_write_mem(hp, addr, page, 8u64, page + 8) != 0u32 && raw_load64(page + 8) == 8u64;
+            if wrote && win_flush(hp, addr, 8u64) != 0u32 {
+                rc = 0u64;
+            } else if have_orig && raw_load64(page + 8) != 0u64 {
+                raw_store64(page + 24, 0u64);
+                win_write_mem(hp, addr, page + 16, 8u64, page + 24);
+                win_flush(hp, addr, 8u64);
+            }
+            win_release_transient_proc(pid, hp);
         }
         checked_release_scratch(page, 65536, 4096);
         return rc;
@@ -222,14 +288,15 @@ export fn ds_ll_peek_u64(pid: U32, addr: U64, out_word: U64) -> U64 {
         else { push_slot(out_slot, val, true); }
         rc = 0u64;
     }
+    win_release_transient_proc(pid, hp);
     checked_release_scratch(page, 65536, 4096);
     rc
 }
 
 // Wait for next Win32 debug event and translate into POSIX wait status:
-//   EXIT_PROCESS_DEBUG_EVENT(5) -> exit_code << 8
-//   EXCEPTION_DEBUG_EVENT(1)    -> (5 << 8) | 127 (SIGTRAP stop) or (11 << 8) | 127
-//   Other loader events (DLL/thread create) -> auto-continued cleanly.
+//   EXIT_PROCESS_DEBUG_EVENT(5) -> out_status[0] = (exit_code & 255) << 8, out_status[1] = full U32 exit_code
+//   EXCEPTION_DEBUG_EVENT(1)    -> (5 << 8) | 127 (SIGTRAP stop) or (11 << 8) | 127; preserves exception state
+//   CREATE_PROCESS(3) / LOAD_DLL(6) -> closes leaked hFile before continuing.
 export fn ds_ll_wait(pid: U32, options: U32, out_status: U64) -> U64 {
     let status_slot = borrowed_slot(out_status);
     let page = checked_take_scratch(65536);
@@ -237,6 +304,8 @@ export fn ds_ll_wait(pid: U32, options: U32, out_status: U64) -> U64 {
     let st = win_dbg_state();
     var res_pid = 18446744073709551615u64;
     var wstatus = 0u32;
+    var full_exit = 0u32;
+    var exited = false;
     var guard = 0u32;
     while guard < 1024u32 {
         guard = guard + 1u32;
@@ -247,32 +316,59 @@ export fn ds_ll_wait(pid: U32, options: U32, out_status: U64) -> U64 {
         raw_store32(st, ev_pid);
         raw_store32(st + 4, ev_tid);
         if code == 5u32 { // EXIT_PROCESS_DEBUG_EVENT
-            let ec = raw_load32(page + 16) & 255u32;
+            full_exit = raw_load32(page + 16);
+            raw_store32(st + 32, full_exit);
+            raw_store32(st + 36, 1u32);
             win_cont_debug(ev_pid, ev_tid, 65538u32);
-            wstatus = ec << 8u32;
+            win_close_handles(st);
+            wstatus = (full_exit & 255u32) << 8u32;
+            exited = true;
             res_pid = u32_pair(ev_pid, 0);
             break;
         }
         if code == 1u32 { // EXCEPTION_DEBUG_EVENT
             let exc = raw_load32(page + 16);
-            let sig = if exc == 2147483651u32 || exc == 2147483652u32 { 5u32 } else { 11u32 };
+            let first_chance = raw_load32(page + 168);
+            let is_dbg = exc == 2147483651u32 || exc == 2147483652u32;
+            raw_store32(st + 24, exc);
+            raw_store32(st + 28, first_chance);
+            raw_store32(st + 36, if is_dbg { 1u32 } else { 0u32 });
+            let sig = if is_dbg { 5u32 } else { 11u32 };
             wstatus = (sig << 8u32) | 127u32;
             res_pid = u32_pair(ev_pid, 0);
             break;
         }
+        if code == 3u32 || code == 6u32 { // CREATE_PROCESS / LOAD_DLL: close hFile at union offset +16
+            let hfile = raw_load64(page + 16);
+            if hfile != 0u64 && hfile != 18446744073709551615u64 {
+                win_close(hfile);
+            }
+        }
         win_cont_debug(ev_pid, ev_tid, 65538u32);
     }
     if res_pid < 9223372036854775808u64 {
-        if raw_load32(status_slot) >= 1 { raw_store32(raw_load64(status_slot + 16), wstatus); }
-        else { push_slot(status_slot, u32_pair(wstatus, 0), false); }
+        raw_store32(status_slot, 0u32);
+        push_slot(status_slot, u32_pair(wstatus, 0), false);
+        if exited {
+            push_slot(status_slot, u32_pair(full_exit, 0), false);
+        }
     }
     checked_release_scratch(page, 65536, 4096);
     res_pid
 }
 
 export fn ds_ll_kill(pid: U32, sig: U32) -> U64 {
+    let st = win_dbg_state();
     let hp = win_proc_handle(pid);
-    if hp != 0u64 { win_terminate(hp, 1u32); }
+    if hp != 0u64 {
+        win_terminate(hp, 1u32);
+        win_release_transient_proc(pid, hp);
+    }
+    if raw_load32(st) == pid {
+        win_close_handles(st);
+        raw_store32(st, 0u32);
+        raw_store32(st + 4, 0u32);
+    }
     0u64
 }
 
@@ -445,6 +541,7 @@ export fn ds_ll_read_mem(pid: U32, remote_addr: U64, count: U32, out_bytes: U64)
         win_append_bytes(out_slot, buf, chunk);
         done = done + chunk;
     }
+    win_release_transient_proc(pid, hp);
     checked_release_scratch(page, 65536, 4096);
     if ok { u32_pair(done, 0) } else { 18446744073709551615u64 }
 }

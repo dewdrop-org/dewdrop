@@ -98,4 +98,4 @@ ddf_win_debug_state_ptr:
 .bss
 .balign 8
 ll_win_debug_state:
-    .zero 32
+    .zero 48
