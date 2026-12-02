@@ -353,11 +353,21 @@ def executable_function_layout(exe_path: Path, machine: int) -> tuple[dict[str, 
     return by_name, ranges
 
 
+_PERF_EVENT_OPEN_SYSCALL = {
+    "x86_64": 298,
+    "aarch64": 241,
+    "riscv64": 241,
+}
+
+
 def sample_bench_hotspots(executable: Path, cwd: Path, env: dict[str, str],
                           sorted_ranges: list[tuple[int, int, str]],
                           max_sample_sec: float = 0.08) -> tuple[dict[str, int], int]:
     """Run a short, isolated PMU cycle-sampling pass on Linux without perturbing timed samples."""
     if not sys.platform.startswith("linux") or not sorted_ranges:
+        return {}, 0
+    syscall_nr = _PERF_EVENT_OPEN_SYSCALL.get(native_host_arch())
+    if syscall_nr is None:
         return {}, 0
     lib = C.CDLL(None, use_errno=True)
     page_size = os.sysconf("SC_PAGE_SIZE")
@@ -387,7 +397,7 @@ def sample_bench_hotspots(executable: Path, cwd: Path, env: dict[str, str],
         struct.pack_into("Q", attr, 16, 50000)             # sample_period
         struct.pack_into("Q", attr, 24, 1)                 # PERF_SAMPLE_IP
         struct.pack_into("Q", attr, 40, 1 | 32 | 64 | (1 << 12))  # disabled|excl_kernel|excl_hv|enable_on_exec
-        fd = lib.syscall(298, (C.c_char * len(attr)).from_buffer(attr), pid, -1, -1, 0)
+        fd = lib.syscall(syscall_nr, (C.c_char * len(attr)).from_buffer(attr), pid, -1, -1, 0)
         if fd < 0:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
