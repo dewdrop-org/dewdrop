@@ -1,5 +1,6 @@
 """Exercise Dew test declarations and the test runner."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
 import shutil
@@ -66,7 +67,8 @@ test "inactive" { missing_function() }
     ]
     if shutil.which(os.environ.get("DEW_SLIPSTREAM", "slip")):
         configurations.append(("slipstream", ("-Druntime=slipstream", "-Dtarget=wasm-wasi")))
-    for runtime, flags in configurations:
+    def check_configuration(config):
+        runtime, flags = config
         command = (COMPILER, "test", *flags, "-Dextra=yes")
         result = subprocess.run((*command, first, second), capture_output=True)
         assert result.returncode == 1, result
@@ -83,14 +85,24 @@ test "inactive" { missing_function() }
         result = subprocess.run((*command, app, second), capture_output=True)
         assert (result.returncode, result.stdout.decode().splitlines()[-1]) == (0, "2 passed, 0 failed"), result
 
-    for flags, diagnostic in (
+    negative_cases = (
         (("-Druntime=unknown",), b"unknown test runtime"),
         (("-Druntime=wasmtime", "-Druntime=native"), b"duplicate feature: runtime"),
         (("-Druntime=wasmtime", "-Dtarget=x86_64"), b"requires a wasm32-wasi target"),
         (("-Druntime=native", "-Dtarget=wasm32-wasi"), b"requires a supported native target"),
-    ):
+    )
+
+    def check_negative(case):
+        flags, diagnostic = case
         result = subprocess.run((COMPILER, "test", *flags, app), capture_output=True)
         assert result.returncode == 1 and not result.stdout and diagnostic in result.stderr, result
+
+    workers = min(len(configurations), max(1, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(check_configuration, cfg) for cfg in configurations]
+        futures.extend(pool.submit(check_negative, case) for case in negative_cases)
+        for future in futures:
+            future.result()
 
     obj = work / "bootstrap.o"
     subprocess.run((BOOTSTRAP, first, obj), check=True, capture_output=True)

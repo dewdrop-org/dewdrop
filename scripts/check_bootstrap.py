@@ -4,6 +4,8 @@ if not __debug__:
     raise SystemExit("check_bootstrap.py requires assertions; do not run Python with -O")
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -595,19 +597,6 @@ def main():
         output = directory / "stage1.wasm"
         oracle = directory / "lexer"
         source.write_text(combined_source() + PROBES)
-        action(args.goose, "build", "compiler/check_bootstrap_lexer.goose", "-O2", "-o", oracle)
-        action(args.compiler, "-Dtarget=wasm32-unknown", source, output)
-        original = source.read_bytes()
-        same = subprocess.run((args.compiler, source, source), cwd=ROOT, capture_output=True, timeout=90)
-        assert same.returncode == 2 and source.read_bytes() == original
-        alias = directory / "stage1-alias.dew"
-        alias.hardlink_to(source)
-        linked = subprocess.run((args.compiler, source, alias), cwd=ROOT, capture_output=True, timeout=90)
-        assert linked.returncode == 2 and source.read_bytes() == original and alias.read_bytes() == original
-        stage = Stage(output)
-        lexed = check_lexer(stage, oracle, directory)
-        binaries = check_scalar(stage, args.compiler, directory)
-
         def compile_features(source, artifact, flags):
             artifact.unlink(missing_ok=True)
             result = subprocess.run((args.compiler, *flags, source, artifact),
@@ -619,10 +608,41 @@ def main():
         def compile_wasm_features(source, artifact, flags):
             return compile_features(source, artifact, ("-Dtarget=wasm32-unknown", *flags))
 
-        check_feature_flags(directory, compile_wasm_features)
-        check_exact_record_feature_fields(directory, compile_wasm_features)
-        check_target_flags(directory, compile_features, native_host_arch(), native_host_os())
-        check_frontend_regressions(directory, args.compiler)
+        def subdir(name):
+            path = directory / name
+            path.mkdir()
+            return path
+
+        def build_stage_and_check_aliases():
+            action(args.compiler, "-Dtarget=wasm32-unknown", source, output)
+            original = source.read_bytes()
+            same = subprocess.run((args.compiler, source, source), cwd=ROOT, capture_output=True, timeout=90)
+            assert same.returncode == 2 and source.read_bytes() == original
+            alias = directory / "stage1-alias.dew"
+            alias.hardlink_to(source)
+            linked = subprocess.run((args.compiler, source, alias), cwd=ROOT, capture_output=True, timeout=90)
+            assert linked.returncode == 2 and source.read_bytes() == original and alias.read_bytes() == original
+
+        workers = min(6, max(1, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            oracle_future = pool.submit(
+                action, args.goose, "build", "compiler/check_bootstrap_lexer.goose", "-O2", "-o", oracle
+            )
+            stage_future = pool.submit(build_stage_and_check_aliases)
+            side_futures = [
+                pool.submit(check_feature_flags, subdir("features"), compile_wasm_features),
+                pool.submit(check_exact_record_feature_fields, subdir("record-features"), compile_wasm_features),
+                pool.submit(check_target_flags, subdir("target-flags"), compile_features,
+                            native_host_arch(), native_host_os()),
+                pool.submit(check_frontend_regressions, subdir("frontend"), args.compiler),
+            ]
+            stage_future.result()
+            oracle_future.result()
+            stage = Stage(output)
+            lexed = check_lexer(stage, oracle, subdir("lexer"))
+            binaries = check_scalar(stage, args.compiler, subdir("scalar"))
+            for future in side_futures:
+                future.result()
     print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules. "
           "Feature, target, and OS flags passed.")
 

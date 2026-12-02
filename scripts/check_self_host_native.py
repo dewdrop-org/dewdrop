@@ -1,6 +1,7 @@
 """Compare a native Dew compiler's output and record its wall time and peak RSS."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 import os
@@ -661,7 +662,7 @@ def run(command, source, output, monitor):
 
 
 def check(compiler, directory, samples, output_path, launcher=(), rebuild=False, targets=(), probe=None,
-          execution_probes=()):
+          execution_probes=(), parity_samples=1):
     report = {}
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-check-") as tmp:
         actual = Path(tmp) / "output.wasm"
@@ -705,8 +706,10 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
                      for target in targets for name in REBUILD_CASES)
         for key, source, artifact, arguments in cases:
             expected = (directory / artifact).read_bytes()
+            is_benchmark = key == SELF_SOURCE or key.startswith(f"{SELF_SOURCE}-")
+            case_samples = samples if is_benchmark else parity_samples
             measurements = []
-            for _ in range(samples):
+            for _ in range(case_samples):
                 status, elapsed, rss, diagnostic = run((*launcher, compiler, *arguments), source, actual, monitor)
                 if status != 0 or actual.read_bytes() != expected:
                     raise RuntimeError(f"{key}: compiler status {status}, diagnostic {diagnostic!r}, "
@@ -721,13 +724,26 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
                 "max_rss_bytes": max(rss for _, rss in measurements),
                 "samples": len(measurements),
             }
-        for name, (source, marker) in REJECTED.items():
+
+        rejected_jobs = [
+            (index, name, source, marker, arguments)
+            for index, (name, (source, marker)) in enumerate(REJECTED.items())
+            for arguments in ((), *((f"-Dtarget={target}",) for target in ("wasm32-wasi", *targets)))
+        ]
+
+        def check_rejected(job):
+            index, name, source, marker, arguments = job
             rejected = directory / (name + ".dew")
             expected_position = f"byte {source.index(marker)}\n".encode() if marker else rb"byte \d+\n"
-            for arguments in ((), *((f"-Dtarget={target}",) for target in ("wasm32-wasi", *targets))):
-                status, _, _, diagnostic = run((*launcher, compiler, *arguments), rejected, actual, monitor)
-                if status != 1 or actual.stat().st_size or not re.search(expected_position, diagnostic):
-                    raise RuntimeError(f"{name} {arguments}: invalid module produced status {status} and {diagnostic!r}")
+            out_path = Path(tmp) / f"rejected-{index}-{abs(hash(arguments))}.out"
+            status, _, _, diagnostic = run((*launcher, compiler, *arguments), rejected, out_path, monitor)
+            if status != 1 or out_path.stat().st_size or not re.search(expected_position, diagnostic):
+                raise RuntimeError(f"{name} {arguments}: invalid module produced status {status} and {diagnostic!r}")
+
+        workers = min(4, max(1, os.cpu_count() or 2))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for future in [pool.submit(check_rejected, job) for job in rejected_jobs]:
+                future.result()
 
         def compile_files(sources, target):
             status, _, _, diagnostic = run((*launcher, compiler, f"-Dtarget={target}", *sources),
@@ -742,10 +758,16 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
             if (observed.returncode, observed.stdout, observed.stderr) != (status, b"", diagnostic):
                 raise RuntimeError(f"native execution {arguments}: got {observed.returncode}, "
                                    f"{observed.stdout!r}, {observed.stderr!r}")
-    for executable in execution_probes:
-        observed = subprocess.run((*launcher, executable), capture_output=True, timeout=60)
-        if (observed.returncode, observed.stdout, observed.stderr) != (42, b"", b""):
-            raise RuntimeError(f"{executable.name}: got {observed.returncode}, {observed.stdout!r}, {observed.stderr!r}")
+    if execution_probes:
+        def run_probe(executable):
+            observed = subprocess.run((*launcher, executable), capture_output=True, timeout=60)
+            if (observed.returncode, observed.stdout, observed.stderr) != (42, b"", b""):
+                raise RuntimeError(f"{executable.name}: got {observed.returncode}, {observed.stdout!r}, {observed.stderr!r}")
+
+        workers = min(len(execution_probes), max(1, os.cpu_count() or 2))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for future in [pool.submit(run_probe, executable) for executable in execution_probes]:
+                future.result()
     result = json.dumps(report, indent=2)
     print(result)
     if output_path:
@@ -772,9 +794,10 @@ def main():
     parser.add_argument("--execution-probe-suffix", default="",
                         help="suffix on standard linked fixtures, such as .exe")
     parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--parity-samples", type=int, default=1)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    if args.samples < 1 or not (args.oracle or args.compiler):
+    if args.samples < 1 or args.parity_samples < 1 or not (args.oracle or args.compiler):
         parser.error("specify --oracle or --compiler and at least one sample")
     if not args.fixtures and not (args.oracle and args.compiler):
         parser.error("specify --fixtures when preparing and testing separately")
@@ -794,7 +817,8 @@ def main():
         if args.compiler:
             check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher,
                   args.rebuild, rebuild_native, args.probe.resolve() if args.probe else None,
-                  [path.resolve() for path in execution_probes])
+                  [path.resolve() for path in execution_probes],
+                  parity_samples=args.parity_samples)
 
 
 if __name__ == "__main__":

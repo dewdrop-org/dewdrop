@@ -64,11 +64,11 @@ check-foundation *args:
 check-checked-runtime *args: build
     {{ quote(PYTHON) }} scripts/check_checked_runtime.py --bootstrap build/dewdrop {{ args }}
 
-check:
+check *args:
     {{ quote(PYTHON) }} scripts/check.py --goose {{ quote(GOOSE) }} --cc {{ quote(CC) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }} --wasm2wat {{ quote(WASM2WAT) }} \
         --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }} \
-        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }}
+        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }} {{ args }}
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
 
