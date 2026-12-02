@@ -7,12 +7,13 @@ import platform
 HOST_PLATFORMS = (
     "linux-x86_64",
     "linux-aarch64",
+    "linux-riscv64",
     "macos-aarch64",
     "macos-x86_64",
     "windows-x86_64",
 )
-SELF_HOST_NATIVE_TARGETS = ("x86_64", "aarch64")
-BOOTSTRAP_NATIVE_TARGETS = (*SELF_HOST_NATIVE_TARGETS, "riscv64")
+SELF_HOST_NATIVE_TARGETS = ("x86_64", "aarch64", "riscv64")
+BOOTSTRAP_NATIVE_TARGETS = SELF_HOST_NATIVE_TARGETS
 EXECUTION_PROBES = (
     "simd-lanes",
     "simd-loops",

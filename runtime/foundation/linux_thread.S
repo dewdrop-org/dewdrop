@@ -117,6 +117,47 @@ begin_unwind ddf_futex_word
     ret
 end_unwind ddf_futex_word
 
+#elif defined(__riscv) && __riscv_xlen == 64
+begin_unwind ddf_clone
+    addi a0, a0, -16
+    sd a1, 0(a0)
+    sd a2, 8(a0)
+    mv a1, a0
+    li a0, 0x3d0f00
+    mv a2, a3
+    mv a3, a4
+    mv a4, a2
+    li a7, 220
+    ecall
+#ifdef DEW_DEBUG_UNWIND
+    // CFA stays at sp. Until the branch, the return PC is ra * (a0 != 0).
+    .cfi_remember_state
+    .cfi_escape 0x16, 1, 7, 0x71, 0, 0x7a, 0, 0x30, 0x2e, 0x1e
+#endif
+    bnez a0, 1f
+    child_stack sp, ra
+    li s0, 0
+    ld t0, 0(sp)
+    ld a0, 8(sp)
+    jalr t0
+    li a0, 0
+    li a7, 93
+    ecall
+    ebreak
+1:
+    parent_stack
+    ret
+end_unwind ddf_clone
+
+begin_unwind ddf_futex_word
+    li a3, 0
+    li a4, 0
+    li a5, 0
+    li a7, 98
+    ecall
+    ret
+end_unwind ddf_futex_word
+
 #else
 #error No foundation worker adapter for this architecture
 #endif

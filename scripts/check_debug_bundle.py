@@ -98,8 +98,6 @@ def main():
     desktop = (("windows", "x86_64"), ("macos", "x86_64"), ("macos", "aarch64"))
     if (host, arch) not in desktop and (host != "linux" or arch not in BOOTSTRAP_NATIVE_TARGETS):
         parser.error("the bundle check requires a supported Linux or macOS target or Windows x86-64")
-    if arch == "riscv64" and args.compiler_kind != "bootstrap":
-        parser.error("the RV64 bundle check requires --compiler-kind bootstrap and a Bootstrap compiler")
     platform = f"{host}-{arch}"
     options = ("--objcopy", args.objcopy)
     with tempfile.TemporaryDirectory(prefix="dew-debug-bundle-") as directory:

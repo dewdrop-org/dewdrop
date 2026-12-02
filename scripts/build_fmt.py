@@ -20,17 +20,25 @@ def assemble(src: Path, obj: Path, arch: str) -> None:
         raise SystemExit("Need clang or gcc to assemble runtime Linux stubs.")
     target_args = []
     if "clang" in Path(cc).name:
-        triple = {"x86_64": "x86_64-unknown-linux-gnu", "aarch64": "aarch64-unknown-linux-gnu"}[arch]
+        triple = {
+            "x86_64": "x86_64-unknown-linux-gnu",
+            "aarch64": "aarch64-unknown-linux-gnu",
+            "riscv64": "riscv64-unknown-linux-gnu",
+        }[arch]
         target_args = [f"--target={triple}"]
+        if arch == "riscv64":
+            target_args.extend(["-march=rv64imafd", "-mabi=lp64d"])
     subprocess.run([cc, *target_args, "-c", str(src), "-o", str(obj)], check=True)
 
 
 def build_fmt(output: Path, compiler: Path, arch: str) -> None:
     if not compiler.exists():
         raise SystemExit(f"Missing {compiler}; run `just self-host` first.")
-    linker = shutil.which("ld.lld") or shutil.which("ld")
-    if not linker:
-        raise SystemExit("Missing ld.lld / ld to link build/dew-fmt.")
+    lld = shutil.which("lld")
+    ld_lld = shutil.which("ld.lld")
+    ld_cmd = [ld_lld] if ld_lld else ([lld, "-flavor", "gnu"] if lld else ([shutil.which("ld")] if shutil.which("ld") else []))
+    if not ld_cmd:
+        raise SystemExit("Missing lld / ld.lld / ld to link build/dew-fmt.")
 
     sources = [
         ROOT / "runtime" / "foundation" / "unit.dew",
@@ -66,7 +74,7 @@ def build_fmt(output: Path, compiler: Path, arch: str) -> None:
 
         tmp_out = work / "dew-fmt"
         subprocess.run(
-            [linker, "-static", "--gc-sections", "-o", str(tmp_out), *(str(o) for o in objs)],
+            [*ld_cmd, "-static", "--gc-sections", "-o", str(tmp_out), *(str(o) for o in objs)],
             check=True,
         )
 
@@ -79,24 +87,31 @@ def build_fmt(output: Path, compiler: Path, arch: str) -> None:
                 subprocess.check_output((readelf, "-sW", str(tmp_out))),
             )
 
-        strip = shutil.which("strip")
+        strip = shutil.which("llvm-strip") or shutil.which("strip")
         if strip:
-            subprocess.run(
-                [strip, "-s", "--strip-section-headers",
-                 "--remove-section=.eh_frame", "--remove-section=.eh_frame_hdr",
-                 "--remove-section=.comment", str(tmp_out)],
-                check=False,
-            )
+            strip_args = [
+                strip, "-s",
+                "--remove-section=.eh_frame", "--remove-section=.eh_frame_hdr",
+                "--remove-section=.comment",
+            ]
+            if "llvm-strip" not in Path(strip).name:
+                strip_args.append("--strip-section-headers")
+            strip_args.append(str(tmp_out))
+            subprocess.run(strip_args, check=False)
 
         shutil.copy2(tmp_out, output)
         output.chmod(0o755)
 
-    print(f"built zero-libc native formatter {output.relative_to(ROOT)} ({output.stat().st_size} B)")
+    try:
+        label = output.relative_to(ROOT)
+    except ValueError:
+        label = output
+    print(f"built zero-libc native formatter {label} ({output.stat().st_size} B)")
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", default="x86_64", choices=("x86_64", "aarch64"))
+    parser.add_argument("--arch", default="x86_64", choices=("x86_64", "aarch64", "riscv64"))
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--output", type=Path, default=ROOT / "build" / "dew-fmt")
     args = parser.parse_args(argv)

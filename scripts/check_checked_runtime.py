@@ -35,8 +35,6 @@ def compile_application(args, fixture, target, output):
 
 def check_native(args, work, runtime):
     for target in ("x86_64", "aarch64", "riscv64"):
-        if target == "riscv64" and runtime[0] == "--runtime-dew":
-            continue
         emulator = ()
         if target != native_host_arch():
             qemu = shutil.which(f"qemu-{target}") or shutil.which(f"qemu-{target}-static")

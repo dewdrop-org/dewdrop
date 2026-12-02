@@ -106,7 +106,7 @@ def check_relocations(parts, arch):
         raise AssertionError(f"{arch}: unexpected relocation types {actual ^ expected}")
 
 def check_linux(args, compiler, self_hosted, work, arch):
-    has_worker = arch != "riscv64"
+    has_worker = True
     sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", "linux.dew", "linux_services.dew", "native_scratch.dew")]
     if has_worker:
         sources.append(FOUNDATION / "linux_worker.dew")
@@ -126,7 +126,7 @@ def check_linux(args, compiler, self_hosted, work, arch):
     if has_worker:
         adapters.append(FOUNDATION / "linux_thread.S")
     objects = [obj]
-    arch_flags = ("-march=rv64imafd", "-mabi=lp64d") if not has_worker else ()
+    arch_flags = ("-march=rv64imafd", "-mabi=lp64d") if arch == "riscv64" else ()
     for adapter in adapters:
         adapter_obj = work / f"{arch}-{adapter.stem}.o"
         run(args.clang, f"--target={arch}-linux-gnu", *arch_flags, "-c", adapter, "-o", adapter_obj)
@@ -420,8 +420,7 @@ def verify(args, work):
         run(args.goose, "build", ROOT / "compiler" / "dewdrop.goose", "-O2", "-o", compiler)
     check_rejections(compiler, self_hosted, work)
     for arch in MACHINES:
-        if not self_hosted or arch != "riscv64":
-            check_linux(args, compiler, self_hosted, work, arch)
+        check_linux(args, compiler, self_hosted, work, arch)
     check_wasm(args, compiler, self_hosted, work, False)
     check_wasm(args, compiler, self_hosted, work, True)
     if args.wasi_adapter:

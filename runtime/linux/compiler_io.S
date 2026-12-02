@@ -64,6 +64,11 @@ dd_compiler_read_at:
     svc #0
     ret
 #elif defined(__riscv) && __riscv_xlen == 64
+.globl dd_compiler_exec
+dd_compiler_exec:
+    li a7, 221
+    ecall
+    ret
 dd_compiler_stdin:
     li a0, 0
     ret

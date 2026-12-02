@@ -144,8 +144,6 @@ def build(args):
     if args.link_module:
         raise ValueError("--link-module requires --platform wasm32-wasi")
     host, arch = args.platform.split("-", 1)
-    if arch == "riscv64" and args.compiler_kind != "bootstrap":
-        raise ValueError("RV64 source debugging requires the Goose bootstrap compiler")
     if host != "linux" and not (args.bundle or args.directory):
         raise ValueError("use --bundle or --directory to publish the desktop executable and matching symbols together")
     if args.bundle and args.output.suffix != ".zip":

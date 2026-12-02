@@ -17,10 +17,10 @@ from self_host_matrix import native_host_arch, native_host_os
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 30
 NATIVE_TARGETS = (
-    "linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64",
+    "linux-x86_64", "linux-aarch64", "linux-riscv64", "macos-x86_64", "macos-aarch64",
     "windows-x86_64", "windows-aarch64",
 )
-DESKTOP_TARGETS = NATIVE_TARGETS[2:]
+DESKTOP_TARGETS = NATIVE_TARGETS[3:]
 TASK_CASES = (
     ("scoped-tasks", 42, b""),
     ("unused-child-trap", 70, b"trap: division by zero\n"),
@@ -154,7 +154,7 @@ def build_native(args, directory, target, sources, *, stage_mac=False):
     system, arch = target.split("-", 1)
     suffix = ".exe" if system == "windows" else ""
     triple = f"{arch}-apple-macos12" if system == "macos" else f"{arch}-{system}-gnu"
-    cc = (args.clang, f"--target={triple}")
+    cc = (args.clang, f"--target={triple}") + (("-march=rv64imafd", "-mabi=lp64d") if arch == "riscv64" else ())
 
     def link(obj, name, host=None):
         if stage_mac:
@@ -221,6 +221,9 @@ def check(args, directory):
             verify_native(directory / target, target)
         elif target == "linux-aarch64" and native_host_os() == "linux" and args.qemu_aarch64:
             verify_native(directory / target, target, (args.qemu_aarch64,))
+        elif target == "linux-riscv64" and native_host_os() == "linux" and args.qemu_riscv64:
+            verify_native(directory / target, target,
+                          (args.qemu_riscv64, "-cpu", "rv64,v=true,vext_spec=v1.0,vlen=128,elen=64"))
         elif target == "windows-x86_64" and args.wine:
             verify_native(directory / target, target, (args.wine,))
         elif stage_mac:
@@ -276,6 +279,8 @@ def main():
     parser.add_argument("--wine")
     parser.add_argument("--qemu-aarch64", default=shutil.which("qemu-aarch64") or
                         shutil.which("qemu-aarch64-static"))
+    parser.add_argument("--qemu-riscv64", default=shutil.which("qemu-riscv64") or
+                        shutil.which("qemu-riscv64-static"))
     parser.add_argument("--native-target", action="append", choices=NATIVE_TARGETS)
     desktop = parser.add_mutually_exclusive_group()
     desktop.add_argument("--build-desktop", type=Path, metavar="DIRECTORY",

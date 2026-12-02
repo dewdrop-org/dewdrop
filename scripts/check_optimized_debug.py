@@ -53,7 +53,7 @@ def check_code_identity(bootstrap, dew_compiler, dwarfdump):
         work = Path(directory)
         counts = {}
         for kind, compiler, archs in (("bootstrap", bootstrap, ("x86_64", "aarch64", "riscv64")),
-                                      ("dew", dew_compiler, ("x86_64", "aarch64"))):
+                                      ("dew", dew_compiler, ("x86_64", "aarch64", "riscv64"))):
             checked = 0
             for arch in archs:
                 for src in fixtures:

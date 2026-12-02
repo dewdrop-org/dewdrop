@@ -44,9 +44,13 @@ def build_and_run_native(work: Path, name: str, source: str, arch: str = "x86_64
     if arch == "x86_64":
         run = subprocess.run([str(exe)], capture_output=True)
         return 0, stderr, run.returncode
-    qemu = shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")
+    qemu = shutil.which(f"qemu-{arch}") or shutil.which(f"qemu-{arch}-static")
     if qemu:
-        run = subprocess.run([qemu, str(exe)], capture_output=True)
+        cmd = [qemu]
+        if arch == "riscv64":
+            cmd.extend(["-cpu", "rv64,v=true,vext_spec=v1.0,vlen=128,elen=64"])
+        cmd.append(str(exe))
+        run = subprocess.run(cmd, capture_output=True)
         return 0, stderr, run.returncode
     return 0, stderr, None
 
@@ -126,28 +130,29 @@ pub fn main() -> U32 {
         rc33, err33, _ = build_and_run_native(work, "p33", src33, "x86_64")
         assert rc33 != 0, "33 parameters must be rejected"
 
-        # 4. AArch64: 8 params -> NO warning; 9 & 32 params -> warning mentioning 8 (+ QEMU run if available)
-        src8, exp8 = make_n_param_source(8)
-        rc, err, run_rc = build_and_run_native(work, "p8_arm", src8, "aarch64")
-        assert rc == 0 and err == "", f"Expected 0 warnings for 8 params on AArch64, got rc={rc} err={err!r}"
-        if run_rc is not None:
-            assert run_rc == exp8, f"p8 AArch64 returned {run_rc}, expected {exp8}"
-
-        for n in (9, 32):
-            src, exp = make_n_param_source(n)
-            rc, err, run_rc = build_and_run_native(work, f"p{n}_arm", src, "aarch64")
-            assert rc == 0, f"p{n} AArch64 failed: {err}"
-            assert "Please consider using up to 8 parameters for this function" in err, (
-                f"Expected AArch64 spill warning (limit 8) for p{n}, got: {err!r}"
-            )
+        # 4. AArch64 and RISC-V 64: 8 params -> NO warning; 9 & 32 params + mixed -> warning mentioning 8 (+ QEMU run if available)
+        for arch in ("aarch64", "riscv64"):
+            src8, exp8 = make_n_param_source(8)
+            rc, err, run_rc = build_and_run_native(work, f"p8_{arch}", src8, arch)
+            assert rc == 0 and err == "", f"Expected 0 warnings for 8 params on {arch}, got rc={rc} err={err!r}"
             if run_rc is not None:
-                assert run_rc == exp, f"p{n} AArch64 returned {run_rc}, expected {exp}"
+                assert run_rc == exp8, f"p8 {arch} returned {run_rc}, expected {exp8}"
 
-        rc, err, run_rc = build_and_run_native(work, "mixed_arm", mixed_src, "aarch64")
-        assert rc == 0, f"mixed AArch64 failed: {err}"
-        assert "Please consider using up to 8 parameters for this function" in err
-        if run_rc is not None:
-            assert run_rc == 47, f"mixed AArch64 returned {run_rc}, expected 47"
+            for n in (9, 32):
+                src, exp = make_n_param_source(n)
+                rc, err, run_rc = build_and_run_native(work, f"p{n}_{arch}", src, arch)
+                assert rc == 0, f"p{n} {arch} failed: {err}"
+                assert "Please consider using up to 8 parameters for this function" in err, (
+                    f"Expected {arch} spill warning (limit 8) for p{n}, got: {err!r}"
+                )
+                if run_rc is not None:
+                    assert run_rc == exp, f"p{n} {arch} returned {run_rc}, expected {exp}"
+
+            rc, err, run_rc = build_and_run_native(work, f"mixed_{arch}", mixed_src, arch)
+            assert rc == 0, f"mixed {arch} failed: {err}"
+            assert "Please consider using up to 8 parameters for this function" in err
+            if run_rc is not None:
+                assert run_rc == 47, f"mixed {arch} returned {run_rc}, expected 47"
 
         # 5. wasm32-js: 32 params + mixed struct return -> NO spill warning, wasm-validate + Node execution
         wasm_src = (
@@ -200,7 +205,8 @@ pub fn main() -> U32 {
         subprocess.run(["node", "--input-type=module", "-e", lsp_check], cwd=ROOT, check=True)
 
     arm_note = "executed under qemu-aarch64" if (shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static")) else "compiled & linked (no qemu-aarch64 installed)"
-    print(f"DEW WIDE PARAMETERS (6..32) + SPILL WARNING TESTS PASSED (x86-64 executed, AArch64 {arm_note}, wasm-js executed, LSP W001/E015 verified)")
+    rv_note = "executed under qemu-riscv64" if (shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static")) else "compiled & linked (no qemu-riscv64 installed)"
+    print(f"DEW WIDE PARAMETERS (6..32) + SPILL WARNING TESTS PASSED (x86-64 executed, AArch64 {arm_note}, RISC-V 64 {rv_note}, wasm-js executed, LSP W001/E015 verified)")
     return 0
 
 

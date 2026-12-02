@@ -314,7 +314,7 @@ def native_link(args, work):
     required_tasks = undefined_symbols(parts) & task_symbols
     if required_tasks and required_tasks != task_symbols:
         raise ValueError("native object must use task spawn and join together")
-    if args.compiler_host and args.platform in ("linux-riscv64", "windows-aarch64"):
+    if args.compiler_host and args.platform == "windows-aarch64":
         raise ValueError("the compiler driver does not support this platform")
     foreign_objects = [path for path in foreign_objects if path not in providers]
     protect_output(output, (artifact, args.lockfile, runtime_compiler(args), *args.link_object, *providers))

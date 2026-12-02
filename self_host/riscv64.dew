@@ -1,0 +1,320 @@
+// RV64IMAFD instruction encoder for the self-hosted compiler (LP64D ABI).
+// Register conventions:
+//   x1  (ra)      return address          x2  (sp)      stack pointer
+//   x5  (t0)      FP/value scratch        x6  (t1)      stack-spill scratch
+//   x7  (t2)      compare LHS             x8  (s0/fp)   frame pointer
+//   x9,x18..x20   callee-saved homes 0..3 x10..x17      a0..a7 args / a0 return
+//   x28 (t3)      compare RHS             x29 (t4)      address / jump scratch
+//   f10..f17      fa0..fa7 FP args / fa0 return
+
+fn rv_word(code: Words, instruction: U32) -> U32 { code_bytes(code, instruction, 4) }
+
+fn rv_r(code: Words, f7: U32, rs2: U32, rs1: U32, f3: U32, rd_and_op: U32) -> U32 {
+    rv_word(code, (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | rd_and_op)
+}
+
+fn rv_i(code: Words, imm: U32, rs1: U32, f3: U32, rd: U32, op: U32) -> U32 {
+    rv_word(code, ((imm & 4095) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op)
+}
+
+fn rv_s(code: Words, imm: U32, rs2: U32, rs1: U32, f3: U32) -> U32 {
+    let hi = (imm >> 5) & 127;
+    let lo = imm & 31;
+    rv_word(code, (hi << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (lo << 7) | 35u32)
+}
+
+fn rv_u(code: Words, imm20: U32, rd: U32, op: U32) -> U32 {
+    rv_word(code, ((imm20 & 1048575) << 12) | (rd << 7) | op)
+}
+
+fn rv_b_skip12(code: Words, rs2: U32, rs1: U32, f3: U32) -> U32 {
+    // Branch +12 bytes (skipping an 8-byte auipc+jalr sequence)
+    rv_word(code, (rs2 << 20) | (rs1 << 15) | (f3 << 12) | 1536u32 | 99u32)
+}
+
+fn rv_move(code: Words, dest: U32, source: U32, wide: Bool) -> U32 {
+    if wide {
+        if dest == source { return 0; }
+        return rv_i(code, 0, source, 0, dest, 19); // addi dest, source, 0
+    }
+    // Zero-extend 32-bit value into 64-bit register to match x86/ARM invariant
+    rv_i(code, 32, source, 1, dest, 19); // slli dest, source, 32
+    rv_i(code, 32, dest, 5, dest, 19)    // srli dest, dest, 32
+}
+
+fn rv_fits_signed12(value: U64) -> Bool {
+    value < 2048u64 || value >= 18446744073709549568u64
+}
+
+fn rv_fits_signed32(value: U64) -> Bool {
+    value < 2147483648u64 || value >= 18446744071562067968u64
+}
+
+fn rv_immediate(code: Words, reg: U32, value: U64, wide: Bool) -> U32 {
+    if !wide {
+        let low = u32_low(value);
+        let sign_ext = if (low & 2147483648u32) != 0 { u32_pair(low, 4294967295u32) } else { u32_pair(low, 0) };
+        if rv_fits_signed12(sign_ext) {
+            rv_i(code, low, 0, 0, reg, 19); // addi reg, x0, low
+        } else {
+            let hi = (low + 2048u32) >> 12;
+            let lo = low - (hi << 12);
+            rv_u(code, hi, reg, 55); // lui reg, hi
+            if lo != 0 { rv_i(code, lo, reg, 0, reg, 27); } // addiw reg, reg, lo
+        }
+        if (low & 2147483648u32) != 0 {
+            rv_i(code, 32, reg, 1, reg, 19); // slli reg, reg, 32
+            rv_i(code, 32, reg, 5, reg, 19); // srli reg, reg, 32
+        }
+        return 0;
+    }
+    if rv_fits_signed32(value) {
+        let low = u32_low(value);
+        if rv_fits_signed12(value) {
+            return rv_i(code, low, 0, 0, reg, 19);
+        }
+        let hi = (low + 2048u32) >> 12;
+        let lo = low - (hi << 12);
+        rv_u(code, hi, reg, 55);
+        if lo != 0 { rv_i(code, lo, reg, 0, reg, 27); }
+        return 0;
+    }
+    // 64-bit constant: collect low 12-bit signed chunks until remaining fits in signed 32-bit
+    let chunks: Array<U32> = [];
+    var v = value;
+    while !rv_fits_signed32(v) {
+        let bits = u32_low(v) & 4095u32;
+        chunks.push(bits);
+        let carry = if bits >= 2048 { 1u64 } else { 0u64 };
+        // Arithmetic right shift by 12
+        let shifted = if (u32_high(v) & 2147483648u32) != 0 {
+            (v >> 12u64) | 18442240474082181120u64 // 0xFFF0_0000_0000_0000
+        } else { v >> 12u64 };
+        v = shifted + carry;
+    }
+    let low = u32_low(v);
+    if rv_fits_signed12(v) {
+        rv_i(code, low, 0, 0, reg, 19);
+    } else {
+        let hi = (low + 2048u32) >> 12;
+        let lo = low - (hi << 12);
+        rv_u(code, hi, reg, 55);
+        if lo != 0 { rv_i(code, lo, reg, 0, reg, 27); }
+    }
+    var idx = chunks.length;
+    while idx != 0 {
+        idx = idx - 1;
+        rv_i(code, 12, reg, 1, reg, 19); // slli reg, reg, 12
+        let piece = chunks[idx];
+        if piece != 0 { rv_i(code, piece, reg, 0, reg, 19); } // addi reg, reg, piece
+    }
+    0
+}
+
+fn rv_stack_adjust(code: Words, extent: U32, restore: Bool) -> U32 {
+    if extent == 0 { return 0; }
+    if restore {
+        if extent <= 2047 { return rv_i(code, extent, 2, 0, 2, 19); } // addi sp, sp, +extent
+        rv_immediate(code, 29, u32_pair(extent, 0), true);
+        return rv_r(code, 0, 29, 2, 0, (2u32 << 7) | 51u32); // add sp, sp, t4
+    }
+    if extent <= 2048 { return rv_i(code, 0u32 - extent, 2, 0, 2, 19); } // addi sp, sp, -extent
+    rv_immediate(code, 29, 0u64 - u32_pair(extent, 0), true);
+    rv_r(code, 0, 29, 2, 0, (2u32 << 7) | 51u32)
+}
+
+fn rv_slot(code: Words, reg: U32, home: U32, reading: Bool, wide: Bool) -> U32 {
+    let distance = (home + 1) << 3;
+    let disp = 0u32 - distance;
+    let f3 = if wide { 3u32 } else if reading { 6u32 } else { 2u32 }; // ld/lwu or sd/sw
+    if distance <= 2048 {
+        if reading { return rv_i(code, disp, 8, f3, reg, 3); }
+        return rv_s(code, disp, reg, 8, f3);
+    }
+    rv_immediate(code, 29, 0u64 - u32_pair(distance, 0), true);
+    rv_r(code, 0, 29, 8, 0, (29u32 << 7) | 51u32); // add t4, s0, t4
+    if reading { rv_i(code, 0, 29, f3, reg, 3) } else { rv_s(code, 0, reg, 29, f3) }
+}
+
+fn rv_prologue(code: Words, homes: U32) -> U32 {
+    rv_i(code, 4080, 2, 0, 2, 19); // addi sp, sp, -16
+    rv_s(code, 8, 1, 2, 3);        // sd ra, 8(sp)
+    rv_s(code, 0, 8, 2, 3);        // sd s0, 0(sp)
+    rv_i(code, 0, 2, 0, 8, 19);    // addi s0, sp, 0
+    let extent = (homes * 8 + 15) & 4294967280u32;
+    rv_stack_adjust(code, extent, false)
+}
+
+fn rv_restore_frame(code: Words) -> U32 {
+    rv_i(code, 0, 8, 0, 2, 19);    // addi sp, s0, 0
+    rv_i(code, 0, 2, 3, 8, 3);     // ld s0, 0(sp)
+    rv_i(code, 8, 2, 3, 1, 3);     // ld ra, 8(sp)
+    rv_i(code, 16, 2, 0, 2, 19);   // addi sp, sp, 16
+    rv_i(code, 0, 1, 0, 0, 103)    // ret (jalr x0, ra, 0)
+}
+
+fn rv_load_caller_stack(code: Words, reg: U32, slot: U32) -> U32 {
+    let disp = 16u32 + (slot << 3);
+    rv_i(code, disp, 8, 3, reg, 3) // ld reg, (16+slot*8)(s0)
+}
+
+fn rv_store_outgoing_stack(code: Words, reg: U32, slot: U32) -> U32 {
+    let disp = slot << 3;
+    rv_s(code, disp, reg, 2, 3) // sd reg, (slot*8)(sp)
+}
+
+fn rv_test_a(code: Words, wide: Bool) -> U32 {
+    if wide { rv_i(code, 0, 10, 0, 7, 19); } // addi t2, a0, 0
+    else { rv_i(code, 0, 10, 0, 7, 27); }    // addiw t2, a0, 0
+    rv_i(code, 0, 0, 0, 28, 19)              // addi t3, x0, 0
+}
+
+fn rv_compare(code: Words, wide: Bool) -> U32 {
+    if wide {
+        rv_i(code, 0, 10, 0, 7, 19);  // mv t2, a0
+        return rv_i(code, 0, 11, 0, 28, 19); // mv t3, a1
+    }
+    // Sign-extending both 32-bit operands preserves all 10 signed and unsigned comparisons on RV64.
+    rv_i(code, 0, 10, 0, 7, 27);  // addiw t2, a0, 0
+    rv_i(code, 0, 11, 0, 28, 27)  // addiw t3, a1, 0
+}
+
+fn rv_compare_minus_one(code: Words, wide: Bool) -> U32 {
+    if wide { rv_i(code, 0, 10, 0, 7, 19); }
+    else { rv_i(code, 0, 10, 0, 7, 27); }
+    rv_i(code, 4095, 0, 0, 28, 19) // addi t3, x0, -1
+}
+
+fn rv_jump(code: Words, condition: U32) -> U32 {
+    if condition != 0 {
+        // Emit inverted branch over the 8-byte full-range auipc+jalr jump
+        let f3: U32 = match condition {
+            132, 148 => 1; // == -> bne
+            133, 149 => 0; // != -> beq
+            130, 146 => 7; // <u -> bgeu
+            131, 147 => 6; // >=u -> bltu
+            150 => 6;      // <=u -> bltu(t3, t2)
+            151 => 7;      // >u  -> bgeu(t3, t2)
+            156 => 5;      // <s  -> bge
+            157 => 4;      // >=s -> blt
+            158 => 4;      // <=s -> blt(t3, t2)
+            _ => 5;        // >s  -> bge(t3, t2)
+        };
+        let swap = condition == 150 || condition == 151 || condition == 158 || condition == 159;
+        let lhs = if swap { 28u32 } else { 7u32 };
+        let rhs = if swap { 7u32 } else { 28u32 };
+        rv_b_skip12(code, rhs, lhs, f3);
+    }
+    let at = rv_u(code, 0, 29, 23); // auipc t4, 0
+    rv_i(code, 0, 29, 0, 0, 103);   // jalr x0, t4, 0
+    at
+}
+
+fn rv_patch_pair(storage: Words, first: U32, position: U32, delta: U32, rd: U32, tail_op: U32) -> U32 {
+    let upper = (delta + 2048u32) >> 12;
+    let lower = (delta - (upper << 12)) & 4095u32;
+    patch_packed_word(storage, first, position, ((upper & 1048575u32) << 12) | (rd << 7) | 23u32);
+    let tail_rd = if tail_op == 103 { (if rd == 1 { 1u32 } else { 0u32 }) } else { rd };
+    patch_packed_word(storage, first, position + 4, (lower << 20) | (rd << 15) | (tail_rd << 7) | tail_op)
+}
+
+fn rv_patch_jump(code: Words, position: U32, target: U32) -> U32 {
+    rv_patch_pair(code, 2, position, target - position, 29, 103)
+}
+
+fn rv_set_bool(code: Words, condition: U32) -> U32 {
+    if condition == 148 || condition == 149 {
+        rv_r(code, 0, 28, 7, 4, (10u32 << 7) | 51u32); // xor a0, t2, t3
+        if condition == 148 { return rv_i(code, 1, 10, 3, 10, 19); } // sltiu a0, a0, 1
+        return rv_r(code, 0, 10, 0, 3, (10u32 << 7) | 51u32); // sltu a0, x0, a0
+    }
+    let signed = condition >= 156;
+    let swap = condition == 150 || condition == 151 || condition == 158 || condition == 159;
+    let invert = condition == 147 || condition == 150 || condition == 157 || condition == 158;
+    let lhs = if swap { 28u32 } else { 7u32 };
+    let rhs = if swap { 7u32 } else { 28u32 };
+    rv_r(code, 0, rhs, lhs, if signed { 2u32 } else { 3u32 }, (10u32 << 7) | 51u32); // slt/sltu a0, lhs, rhs
+    if invert { rv_i(code, 1, 10, 4, 10, 19); } // xori a0, a0, 1
+    0
+}
+
+fn rv_choose(code: Words, wide: Bool) -> U32 {
+    // if a1 == 0 { a0 = a2 }
+    rv_word(code, (0u32 << 20) | (11u32 << 15) | (1u32 << 12) | 1024u32 | 99u32); // bne a1, x0, +8
+    rv_i(code, 0, 12, 0, 10, 19); // mv a0, a2
+    if !wide {
+        rv_i(code, 32, 10, 1, 10, 19);
+        rv_i(code, 32, 10, 5, 10, 19);
+    }
+    0
+}
+
+fn rv_binary(code: Words, op: U32, wide: Bool, byte_shift: Bool) -> U32 {
+    if op >= 70 && op <= 79 {
+        rv_compare(code, wide);
+        return rv_set_bool(code, native_condition(op));
+    }
+    if byte_shift { rv_i(code, 7, 11, 7, 11, 19); } // andi a1, a1, 7
+    let is_logic = op == 113 || op == 114 || op == 115;
+    let opcode = if wide || is_logic { 51u32 } else { 59u32 };
+    let f7: U32 = match op {
+        107, 117 => 32;
+        108, 109, 110, 111, 112 => 1;
+        _ => 0;
+    };
+    let f3: U32 = match op {
+        106, 107, 108 => 0;
+        109 => 4; 110 => 5; 111 => 6; 112 => 7;
+        113 => 7; 114 => 6; 115 => 4;
+        116 => 1; _ => 5;
+    };
+    rv_r(code, f7, 11, 10, f3, (10u32 << 7) | opcode);
+    if !wide && !is_logic {
+        rv_i(code, 32, 10, 1, 10, 19); // zero-extend 32-bit result
+        rv_i(code, 32, 10, 5, 10, 19);
+    }
+    0
+}
+
+fn rv_fp_move(code: Words, fp: U32, gp: U32, to_fp: Bool, wide: Bool) -> U32 {
+    let base = if to_fp { 4026531923u32 } else { 3758096467u32 }; // fmv.w.x / fmv.x.w
+    let wide_bit = if wide { 33554432u32 } else { 0u32 };         // .d vs .s
+    if to_fp {
+        return rv_word(code, base | wide_bit | (gp << 15) | (fp << 7));
+    }
+    rv_word(code, base | wide_bit | (fp << 15) | (gp << 7));
+    if !wide {
+        rv_i(code, 32, gp, 1, gp, 19); // zero-extend f32 bits in GP register
+        rv_i(code, 32, gp, 5, gp, 19);
+    }
+    0
+}
+
+fn rv_float_compare(code: Words, predicate: U32, wide: Bool) -> U32 {
+    // Operands in fa0 (f10), fa1 (f11); boolean result in a0 (x10).
+    // predicate: 0=eq, 1=ne, 2=lt, 3=gt, 4=le, 5=ge
+    let wide_bit = if wide { 33554432u32 } else { 0u32 };
+    let ordered = predicate >= 2;
+    if ordered {
+        // Quiet-NaN safe precheck using feq (exact match to compiler/risc_machine.goose:388-404)
+        rv_word(code, 2684362835u32 | wide_bit | (10u32 << 20) | (10u32 << 15) | (7u32 << 7));  // feq t2, fa0, fa0
+        rv_word(code, 2684362835u32 | wide_bit | (11u32 << 20) | (11u32 << 15) | (28u32 << 7)); // feq t3, fa1, fa1
+        rv_r(code, 0, 28, 7, 7, (7u32 << 7) | 51u32); // and t2, t2, t3
+        rv_i(code, 0, 0, 0, 10, 19);                  // li a0, 0
+        rv_word(code, (0u32 << 20) | (7u32 << 15) | (0u32 << 12) | 1024u32 | 99u32); // beq t2, x0, +8
+    }
+    let reverse = predicate == 3 || predicate == 5;
+    let lhs = if reverse { 11u32 } else { 10u32 };
+    let rhs = if reverse { 10u32 } else { 11u32 };
+    let f3: U32 = if !ordered { 2 } else if predicate == 2 || predicate == 3 { 1 } else { 0 };
+    rv_word(code, 2684354643u32 | wide_bit | (rhs << 20) | (lhs << 15) | (f3 << 12) | (10u32 << 7));
+    if predicate == 1 { rv_i(code, 1, 10, 4, 10, 19); } // xori a0, a0, 1
+    0
+}
+
+fn rv_float_math(code: Words, operation: U32, wide: Bool) -> U32 {
+    // fa0 (f10) op fa1 (f11) -> fa0 (f10), rm = 7 (dynamic/RNE)
+    let wide_bit = if wide { 33554432u32 } else { 0u32 };
+    let op_bits = operation << 27; // 0=fadd, 1=fsub, 2=fmul, 3=fdiv
+    rv_word(code, op_bits | wide_bit | (11u32 << 20) | (10u32 << 15) | (7u32 << 12) | (10u32 << 7) | 83u32)
+}
