@@ -81,7 +81,10 @@ Most bytes from 4 through 127 encode `(tag ^ 4096) + 4`. Short tags 7,
 11, and 15 encode block rows with zero, one, and two predecessors. Tags
 19, 23, and 27 encode an empty unreachable block, tombstone, and planner
 barrier. Tag 31 retains a tombstone with one predecessor. Tags 35 and 39
-retain only the opcodes of parser range facts. A colliding width pattern
+retain only the opcodes of parser range facts. Tags 43 through 71 in steps
+of four encode argument links. Their value is the preceding row or a
+literal 16-bit word offset. Their next link is absent, one or two rows
+ahead, or a literal 16-bit offset. A colliding width pattern
 uses the long form. Long tags put the low seven
 bits in the first byte with its top bit set and the remaining seven bits in
 the second byte. The two-byte escapes `80 80` and `81 80` introduce a
@@ -103,4 +106,5 @@ in function scratch. After analysis, its replay record refers to matching
 prefix and suffix words in the final packed body and stores the changed
 middle. Replay reconstructs the byte-exact original in scratch before
 running the optimizer. Functions whose callees already have varying results
-can discard the original immediately.
+can discard the original immediately. Once return analysis finishes, the
+native emitter can place machine code in the retired replay storage.

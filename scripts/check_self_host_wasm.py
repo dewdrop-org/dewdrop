@@ -220,7 +220,7 @@ def check_tape_cache(compiler, runner, directory, engine):
                     "--runtime-dew", compiler, artifact, command), check=True)
     module = wasmtime.Module.from_file(engine, command)
     probe = directory / "tape-cache-input"
-    for mode in range(6):
+    for mode in range(9):
         probe.write_bytes(bytes([mode]))
         status, _ = run_wasi(engine, module, probe, artifact, diagnostic)
         if mode == 0:
