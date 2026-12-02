@@ -16,7 +16,7 @@ CHECKED = ROOT / "runtime" / "checked"
 FOUNDATION = ROOT / "runtime" / "foundation"
 DRIVER = ROOT / "runtime" / "driver"
 SHARED = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes",
-          "codecs", "url", "json", "time", "net", "http",
+          "codecs", "url", "json", "time", "net", "http", "streams", "fs", "tls",
           "collections_hash", "collections_ordered", "collections_bits_sort")
 DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "debug_source", "debug_native", "artifact", "tape")
 CONTEXT_BYTES = 339456
@@ -40,7 +40,7 @@ def runtime_compiler(args):
     return (args.runtime_dew or args.runtime_bootstrap or ROOT / "build" / "dewdrop").resolve()
 
 
-def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_debug=False, js_host=False):
+def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, tasks=False, wasm_debug=False, js_host=False):
     if (ROOT / "self_host").is_dir():
         cache = ROOT / "build" / "cache" / "dew-runtime"
     else:
@@ -60,12 +60,18 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_d
             files.extend((FOUNDATION / f"{host}_platform.dew", CHECKED / "desktop_memory.dew"))
         if host == "windows":
             files.append(FOUNDATION / "windows_arguments.dew")
-    io = "linux" if host == "linux" else "wasi" if wasi else "unsupported"
-    files.append(CHECKED / f"stdlib_io_{io}.dew")
-    if io != "unsupported":
-        files.append(CHECKED / "files.dew")
-    network = "linux" if host == "linux" else "wasi" if (host == "wasm" and not js_host) else "unsupported"
-    files.append(CHECKED / f"net_{network}.dew")
+    if host == "wasm" and wasi2:
+        files.extend((CHECKED / "wasi2_cabi.dew", CHECKED / "stdlib_io_wasip2.dew",
+                      CHECKED / "files.dew", CHECKED / "net_wasip2.dew"))
+    else:
+        io = "linux" if host == "linux" else "wasi" if wasi else "unsupported"
+        files.append(CHECKED / f"stdlib_io_{io}.dew")
+        if io != "unsupported":
+            files.append(CHECKED / "files.dew")
+        network = "linux" if host == "linux" else "wasi" if (host == "wasm" and wasi_sockets and not js_host) else "unsupported"
+        files.append(CHECKED / f"net_{network}.dew")
+    tls_backend = "linux" if (host == "linux" and host_tls) else "unsupported"
+    files.append(CHECKED / f"tls_{tls_backend}.dew")
     if getattr(args, "compiler_host", False):
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
         if host in ("linux", "macos"):
@@ -102,13 +108,14 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_d
         options.extend(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)
         if inspect and tasks:
             options.append(f"--debug-prefix-map={files[-1].parent}=<dew-generated>")
-    compiler = runtime_compiler(args)
+    use_dew = bool(args.runtime_dew) or (host == "wasm" and wasi2)
+    compiler = (args.runtime_dew or (ROOT / "build" / "dewdrop-dew" if use_dew else runtime_compiler(args))).resolve()
     source_text = [path.read_bytes() for path in files]
     digest = hashlib.sha256(Path(__file__).read_bytes())
     digest.update(os.fsencode(compiler))
     with compiler.open("rb") as stream:
         digest.update(hashlib.file_digest(stream, "sha256").digest())
-    digest.update(b"dew" if args.runtime_dew else b"bootstrap")
+    digest.update(b"dew" if use_dew else b"bootstrap")
     digest.update("\0".join(options).encode())
     for path, contents in zip(files, source_text, strict=True):
         digest.update(b"\0" + os.fsencode(path.relative_to(ROOT)) + b"\0" + contents)
@@ -121,7 +128,7 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_d
     with tempfile.NamedTemporaryFile(prefix=f"{host}-{target}-", suffix=suffix, dir=cache, delete=False) as pending:
         output = Path(pending.name)
     try:
-        if args.runtime_dew is None:
+        if not use_dew:
             source = work / "checked.dew"
             if debug_info == "none":
                 source.write_bytes(b"\n".join(source_text))
@@ -177,7 +184,9 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
 
     source = work / "checked-storage.S"
     lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + 32),
-             *zero("dd_checked_stats_buffer", 160)]
+             *zero("dd_checked_stats_buffer", 160),
+             *zero("dd_fs_table", 2048),
+             *zero("dd_tls_table", 1024)]
     if compiler_host:
         lines.extend(zero("dh_options", 512))
     if tasks:

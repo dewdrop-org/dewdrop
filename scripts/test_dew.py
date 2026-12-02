@@ -72,8 +72,12 @@ def run_tests(args):
 
     # Accept the short WASI spelling used by the CLI and pass the canonical
     # target to the compiler so target guards see the same value.
+    wasi2 = False
     if defines.get("target") == "wasm-wasi":
         defines["target"] = "wasm32-wasi"
+    elif defines.get("target") in ("wasm32-wasip2", "wasm-wasip2", "wasi2"):
+        defines["target"] = "wasm32-wasi"
+        wasi2 = True
     arch = native_host_arch()
     default_target = "wasm32-wasi" if defines.get("runtime") in ("wasmtime", "slipstream") else arch
     target = defines.setdefault("target", default_target).removesuffix("-fp16")
@@ -103,9 +107,14 @@ def run_tests(args):
         linker = [sys.executable]
         if platform is None:
             linker.append(ROOT / "scripts" / "link_wasm.py")
+            if wasi2:
+                linker.append("--wasi2")
             executable = work / "test.wasm"
             if runtime == "slipstream":
                 command = (env.get("DEW_SLIPSTREAM", "slip"), "run", "--dir=.=.", executable)
+            elif wasi2:
+                command = ("wasmtime", "run", "-W", "multi-memory=y", "--dir=.",
+                           "-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y", executable)
             else:
                 command = ("wasmtime", "run", "-W", "multi-memory=y", "--dir=.", executable)
         else:

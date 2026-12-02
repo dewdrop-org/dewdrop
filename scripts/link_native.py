@@ -313,8 +313,8 @@ def bench_objects(args, work, arch):
     return (harness, *cfg_objs)
 
 
-def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, tasks):
-    objects = linux_objects(args, work, arch, tasks=tasks)
+def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, tasks, host_tls=False):
+    objects = linux_objects(args, work, arch, tasks=tasks, host_tls=host_tls)
     if args.fixture_host:
         objects.extend(assemble_linux(args.clang, arch, work, CALLBACK_HOST))
     if args.bench_entry:
@@ -332,8 +332,16 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
     os.close(fd)
     pending = Path(tmp_name)
     try:
-        subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *entry, *wraps, *objects,
-                        artifact, *providers, *foreign_objects, "-o", pending), cwd=ROOT, check=True)
+        if host_tls:
+            wl_entry = tuple(f"-Wl,{flag}" for flag in entry)
+            wl_wraps = tuple(f"-Wl,{flag}" for flag in wraps)
+            subprocess.run((args.clang, f"--target={arch}-linux-gnu", "-no-pie",
+                            f"-Wl,--build-id={build_id}", *wl_entry, *wl_wraps,
+                            *objects, artifact, *providers, *foreign_objects,
+                            "-lssl", "-lcrypto", "-o", pending), cwd=ROOT, check=True)
+        else:
+            subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *entry, *wraps, *objects,
+                            artifact, *providers, *foreign_objects, "-o", pending), cwd=ROOT, check=True)
         os.replace(pending, output)
     finally:
         pending.unlink(missing_ok=True)
@@ -367,8 +375,10 @@ def native_link(args, work):
         if functions & {"dw_main", "dw_run"}:
             raise ValueError("Dew benchmark entries require an object built with --bench")
     providers = named_providers(parts, args)
+    undef = undefined_symbols(parts)
     task_symbols = {"dd_task_spawn", "dd_task_join"}
-    required_tasks = undefined_symbols(parts) & task_symbols
+    required_tasks = undef & task_symbols
+    uses_tls = getattr(args, "host_tls", False) or any(sym.startswith("ds_tls_") for sym in undef)
     if required_tasks and required_tasks != task_symbols:
         raise ValueError("native object must use task spawn and join together")
     if args.compiler_host and args.platform == "windows-aarch64":
@@ -400,7 +410,8 @@ def native_link(args, work):
             shutil.copy2(obj, output / obj.name)
         return
     if host == "linux":
-        link_dew_linux(args, work, arch, artifact, providers, foreign_objects, tasks=bool(required_tasks))
+        link_dew_linux(args, work, arch, artifact, providers, foreign_objects,
+                       tasks=bool(required_tasks), host_tls=uses_tls)
     else:
         link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
                              translate=translate, verify_providers=verify_providers,
@@ -423,6 +434,7 @@ def main():
     parser.add_argument("--lld", default=os.environ.get("LLD", "lld"), help="link the freestanding Dew runtime")
     add_desktop_options(parser)
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
+    parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
     parser.add_argument("--debugger-host", action="store_true", help="link the ll-dew-b OS debugger host adapter")
     parser.add_argument("--test-entry", help="use the named Dew test symbol as the command entry")
     parser.add_argument("--bench-entry", help="wrap the named Dew benchmark symbol in the freestanding benchmark harness")

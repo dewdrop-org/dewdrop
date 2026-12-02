@@ -37,4 +37,15 @@ linux_call ddf_unlinkat, 263, 35
 linux_call ddf_renameat2, 316, 276
 linux_call ddf_fchmod, 91, 52
 linux_call ddf_statx, 332, 291
+linux_call ddf_lseek, 8, 62
+linux_call ddf_pread64, 17, 67
+linux_call ddf_pwrite64, 18, 68
+linux_call ddf_ftruncate, 77, 46
+linux_call ddf_fsync, 74, 82
+linux_call ddf_fdatasync, 75, 83
+linux_call ddf_mkdirat, 258, 34
+linux_call ddf_getdents64, 217, 61
+linux_call ddf_shutdown, 48, 210
+linux_call ddf_setsockopt, 54, 208
+linux_call ddf_getpeername, 52, 205
 .section .note.GNU-stack,"",%progbits

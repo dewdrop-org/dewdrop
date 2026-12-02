@@ -180,6 +180,9 @@ _check-self-host-fp:
 check-stdlib-modules *modules: self-host
     {{ quote(PYTHON) }} scripts/check_stdlib_modules.py --compiler {{ quote(SELF_HOST_EXE) }} {{ modules }}
 
+check-io-net-tls-wasi2: self-host
+    {{ quote(PYTHON) }} scripts/check_io_net_tls_wasi2.py
+
 check-foreign-imports: self-host
     {{ quote(PYTHON) }} scripts/check_foreign_imports.py --compiler {{ quote(SELF_HOST_EXE) }}
 

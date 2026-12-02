@@ -18,6 +18,10 @@ extern "dew.platform" {
     fn linux_net_openat(directory: U32, path: Address, flags: U32, mode: U32) -> U64 = "ddf_openat";
     fn linux_net_ppoll(fds: Address, count: U64, timeout: Address, sigmask: Address, sigmask_bytes: U64) -> U64 = "dd_net_ppoll";
     fn linux_net_getsockopt(fd: U32, level: U32, option: U32, out: Address, count: Address) -> U64 = "dd_net_getsockopt";
+    fn linux_net_setsockopt(fd: U32, level: U32, option: U32, value: Address, len: U32) -> U64 = "ddf_setsockopt";
+    fn linux_net_shutdown(fd: U32, how: U32) -> U64 = "ddf_shutdown";
+    fn linux_net_peername(fd: U32, address: Address, count: Address) -> U64 = "ddf_getpeername";
+    fn linux_net_recvfrom(fd: U32, out: Address, count: U64, flags: U32, address: Address, addrlen: Address) -> U64 = "ddf_recvfrom";
     fn linux_net_clock(clock: U32, out: Address) -> U64 = "ddf_clock_gettime";
 }
 
@@ -164,6 +168,16 @@ fn tcp_port(socket: Address) -> U32 {
     raw_store32(socket + 24, 16);
     if linux_net_name(raw_load32(socket), socket + 8, socket + 24) != 0 { return 0; }
     linux_net_load_be16(socket + 10)
+}
+
+fn linux_timeout_sec(timeout_ms: U32) -> U64 {
+    if timeout_ms == 0 { 30u64 } else { u32_pair(divide_nonzero(timeout_ms, 1000), 0) }
+}
+
+fn linux_timeout_ns(timeout_ms: U32) -> U64 {
+    if timeout_ms == 0 { return 0u64; }
+    let sec = divide_nonzero(timeout_ms, 1000);
+    u32_pair((timeout_ms - sec * 1000) * 1000000, 0)
 }
 
 fn tcp_read(socket: Address, out: Address, count: U32) -> U32 {
@@ -474,4 +488,224 @@ fn tcp_resolve(name: Address, count: U32) -> U64 {
     }
     checked_release_scratch(storage, 65536, 0);
     ip
+}
+
+// ============================================================================
+// Modern IPv4/IPv6 TCP + UDP platform hooks (net_plat_*)
+// ============================================================================
+
+fn linux_store_be64(out: Address, value: U64) -> Unit {
+    linux_net_store_be32(out, u32_high(value));
+    linux_net_store_be32(out + 4, u32_low(value));
+}
+
+fn linux_load_be64(input: Address) -> U64 {
+    u32_pair(linux_net_load_be32(input + 4), linux_net_load_be32(input))
+}
+
+// Encode normalized SocketAddr (24B at `addr`) into Linux sockaddr_in / sockaddr_in6 at `sa`.
+// Returns sockaddr length (16 or 28).
+fn linux_encode_sockaddr(addr: Address, sa: Address) -> U32 {
+    let family = raw_load32(addr);
+    let port = raw_load32(addr + 4);
+    if family == 6 {
+        memset(sa, 0, 28);
+        raw_store16(sa, 10); // AF_INET6
+        linux_net_store_be16(sa + 2, port);
+        linux_store_be64(sa + 8, raw_load64(addr + 16));  // hi
+        linux_store_be64(sa + 16, raw_load64(addr + 8));  // lo
+        return 28;
+    }
+    linux_net_address(sa, u32_low(raw_load64(addr + 8)), port);
+    16
+}
+
+fn linux_decode_sockaddr(sa: Address, sa_len: U32, out: Address) -> Bool {
+    if sa_len < 16 { return false; }
+    let family = raw_load16(sa);
+    if family == 2 {
+        raw_store32(out, 4);
+        raw_store32(out + 4, linux_net_load_be16(sa + 2));
+        raw_store64(out + 8, u32_pair(linux_net_load_be32(sa + 4), 0));
+        raw_store64(out + 16, 0);
+        return true;
+    }
+    if family == 10 && sa_len >= 28 {
+        raw_store32(out, 6);
+        raw_store32(out + 4, linux_net_load_be16(sa + 2));
+        raw_store64(out + 8, linux_load_be64(sa + 16)); // lo
+        raw_store64(out + 16, linux_load_be64(sa + 8)); // hi
+        return true;
+    }
+    false
+}
+
+fn linux_open_sock_family(family: U32, kind: U32) -> U64 {
+    let domain = if family == 6 { 10u32 } else { 2u32 };
+    linux_net_socket(domain, kind | 524288, 0)
+}
+
+fn net_plat_tcp_connect(row: Address, addr: Address) -> I32 {
+    let family = raw_load32(addr);
+    let res = linux_open_sock_family(family, 1); // SOCK_STREAM
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    let fd = u32_low(res);
+    let sa = row + 8;
+    let sa_len = linux_encode_sockaddr(addr, sa);
+    let conn = linux_net_connect(fd, sa, sa_len);
+    if conn != 0 && (conn != 18446744073709551612u64 || !linux_net_complete_connect(row, fd)) {
+        linux_net_close(fd);
+        return if linux_is_err(conn) { linux_errno_to_io(conn) } else { -9 };
+    }
+    raw_store32(row, fd);
+    raw_store32(row + 4, 1 | (if family == 6 { 4u32 } else { 0u32 }));
+    0
+}
+
+fn net_plat_tcp_listen(row: Address, addr: Address, backlog: U32) -> I32 {
+    let family = raw_load32(addr);
+    let res = linux_open_sock_family(family, 1);
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    let fd = u32_low(res);
+    // Enable SO_REUSEADDR = 1
+    raw_store32(row + 40, 1);
+    let _ = linux_net_setsockopt(fd, 1, 2, row + 40, 4);
+    let sa = row + 8;
+    let sa_len = linux_encode_sockaddr(addr, sa);
+    let bound = linux_net_bind(fd, sa, sa_len);
+    if linux_is_err(bound) {
+        linux_net_close(fd);
+        return linux_errno_to_io(bound);
+    }
+    let listened = linux_net_listen(fd, backlog);
+    if linux_is_err(listened) {
+        linux_net_close(fd);
+        return linux_errno_to_io(listened);
+    }
+    raw_store32(row, fd);
+    raw_store32(row + 4, if family == 6 { 4u32 } else { 0u32 });
+    0
+}
+
+fn net_plat_tcp_accept(listener: Address, peer: Address, peer_out: Address) -> I32 {
+    if (raw_load32(listener + 4) & 3) != 0 { return -6; }
+    let fd = raw_load32(listener);
+    let sa = peer + 8;
+    let len_ptr = peer + 40;
+    raw_store32(len_ptr, 28);
+    var res = linux_net_accept(fd, sa, len_ptr, 524288);
+    while res == 18446744073709551612u64 {
+        raw_store32(len_ptr, 28);
+        res = linux_net_accept(fd, sa, len_ptr, 524288);
+    }
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    let _ = linux_decode_sockaddr(sa, raw_load32(len_ptr), peer_out);
+    raw_store32(peer, u32_low(res));
+    raw_store32(peer + 4, 1 | (raw_load32(listener + 4) & 4));
+    0
+}
+
+fn net_plat_tcp_shutdown(row: Address, how: U32) -> I32 {
+    linux_errno_to_io(linux_net_shutdown(raw_load32(row), how))
+}
+
+fn net_plat_tcp_set_nodelay(row: Address, enabled: Bool) -> I32 {
+    raw_store32(row + 40, if enabled { 1u32 } else { 0u32 });
+    linux_errno_to_io(linux_net_setsockopt(raw_load32(row), 6, 1, row + 40, 4)) // IPPROTO_TCP, TCP_NODELAY
+}
+
+fn net_plat_set_timeout(row: Address, read_ms: U32, write_ms: U32) -> I32 {
+    raw_store32(row + 48, read_ms);
+    raw_store32(row + 52, write_ms);
+    0
+}
+
+fn net_plat_local_addr(row: Address, out: Address) -> I32 {
+    let sa = row + 8;
+    let len_ptr = row + 40;
+    raw_store32(len_ptr, 28);
+    let res = linux_net_name(raw_load32(row), sa, len_ptr);
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    if !linux_decode_sockaddr(sa, raw_load32(len_ptr), out) { return -6; }
+    0
+}
+
+fn net_plat_peer_addr(row: Address, out: Address) -> I32 {
+    let sa = row + 8;
+    let len_ptr = row + 40;
+    raw_store32(len_ptr, 28);
+    let res = linux_net_peername(raw_load32(row), sa, len_ptr);
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    if !linux_decode_sockaddr(sa, raw_load32(len_ptr), out) { return -6; }
+    0
+}
+
+fn net_plat_udp_bind(row: Address, addr: Address) -> I32 {
+    let family = raw_load32(addr);
+    let res = linux_open_sock_family(family, 2); // SOCK_DGRAM
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    let fd = u32_low(res);
+    let sa = row + 8;
+    let sa_len = linux_encode_sockaddr(addr, sa);
+    let bound = linux_net_bind(fd, sa, sa_len);
+    if linux_is_err(bound) {
+        linux_net_close(fd);
+        return linux_errno_to_io(bound);
+    }
+    raw_store32(row, fd);
+    raw_store32(row + 4, 2 | (if family == 6 { 4u32 } else { 0u32 }));
+    0
+}
+
+fn net_plat_udp_connect(row: Address, addr: Address) -> I32 {
+    if (raw_load32(row + 4) & 2) == 0 { return -6; }
+    let fd = raw_load32(row);
+    let sa = row + 8;
+    let sa_len = linux_encode_sockaddr(addr, sa);
+    var res = linux_net_connect(fd, sa, sa_len);
+    while res == 18446744073709551612u64 { res = linux_net_connect(fd, sa, sa_len); }
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    raw_store32(row + 4, raw_load32(row + 4) | 1);
+    0
+}
+
+fn net_plat_udp_send_to(row: Address, data: Address, count: U32, addr: Address) -> I32 {
+    if (raw_load32(row + 4) & 2) == 0 { return -6; }
+    let fd = raw_load32(row);
+    let timeout_ms = raw_load32(row + 52);
+    if !linux_net_wait(row + 8, fd, 4, linux_timeout_sec(timeout_ms), linux_timeout_ns(timeout_ms)) { return -4; }
+    var sa = 0u64;
+    var sa_len = 0u32;
+    if addr != 0 {
+        sa = row + 8;
+        sa_len = linux_encode_sockaddr(addr, sa);
+    }
+    let extent = u32_pair(count, 0);
+    var res = linux_net_send(fd, data, extent, 16384, sa, sa_len);
+    while res == 18446744073709551612u64 {
+        res = linux_net_send(fd, data, extent, 16384, sa, sa_len);
+    }
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    net_i32_from_bits(u32_low(res))
+}
+
+fn net_plat_udp_recv_from(row: Address, out: Address, max_bytes: U32, addr_out: Address) -> I32 {
+    if (raw_load32(row + 4) & 2) == 0 { return -6; }
+    let fd = raw_load32(row);
+    let timeout_ms = raw_load32(row + 48);
+    if !linux_net_wait(row + 8, fd, 1, linux_timeout_sec(timeout_ms), linux_timeout_ns(timeout_ms)) { return -4; }
+    let sa = if addr_out != 0 { row + 8 } else { 0u64 };
+    let len_ptr = if addr_out != 0 { row + 40 } else { 0u64 };
+    if len_ptr != 0 { raw_store32(len_ptr, 28); }
+    let extent = u32_pair(max_bytes, 0);
+    var res = linux_net_recvfrom(fd, out, extent, 0, sa, len_ptr);
+    while res == 18446744073709551612u64 {
+        if len_ptr != 0 { raw_store32(len_ptr, 28); }
+        res = linux_net_recvfrom(fd, out, extent, 0, sa, len_ptr);
+    }
+    if linux_is_err(res) { return linux_errno_to_io(res); }
+    if addr_out != 0 {
+        let _ = linux_decode_sockaddr(sa, raw_load32(len_ptr), addr_out);
+    }
+    net_i32_from_bits(u32_low(res))
 }

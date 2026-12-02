@@ -1,4 +1,5 @@
 .text
+#ifndef DEW_HOST_LIBC
 .globl _start
 .type _start,@function
 _start:
@@ -32,6 +33,7 @@ _start:
     .cfi_endproc
 #endif
 .size _start, .-_start
+#endif
 
 .globl dd_os_thread_key
 dd_os_thread_key:

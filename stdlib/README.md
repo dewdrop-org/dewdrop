@@ -264,3 +264,40 @@ Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time 
 to verify every stdlib module on Linux x86-64 and WASI, `./dew test fixtures/stdlib/tests/collections_test.dew stdlib/*.dew`
 for full unit/stress coverage, and `./dew bench fixtures/stdlib/benches/collections_bench.dew ...`
 to reproduce the benchmark suite.
+
+### Zig-style streams, synchronous FS, IPv4/IPv6 TCP & UDP, WASI 0.2, and host TLS
+
+Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these modules:
+
+- `io.dew`: Concrete Zig-style buffered `Reader` and `Writer` (`Array<U64>` packed
+  1 byte/byte with inline buffer + closed-tag runtime dispatch, zero vtables):
+  `peek_byte`, `take_byte`, `toss`, `discard`, `peek_bytes`, `read_some`,
+  `read_exact`, `read_all`, SWAR-accelerated `take_delimiter_exclusive/inclusive`,
+  fixed-width endian integer reads/writes (`u16`/`u32`/`u64` LE/BE), `splat_byte`,
+  `write_dec_u64/i64`, `write_hex_u64`, `reader_set_limit`, and direct packed-buffer
+  `reader_stream_to` / `reader_stream_all`.
+- `fs.dew`: Capability-oriented synchronous filesystem (`Dir`, `File`, `DirIter`,
+  `FileStat`, `SeekFrom`, `FileKind`) with `fs_cwd`, `fs_preopen`, `dir_open_dir`,
+  `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`,
+  `dir_remove_file`, `dir_rename`, `dir_iter_open`/`next`/`close`, `file_read`,
+  `file_write`, `file_pread`, `file_pwrite`, `file_seek`, `file_tell`,
+  `file_set_len`, `file_sync`, `file_sync_data`, `file_stat`, `file_close`, and
+  first-class stream adapters (`file_reader`, `file_writer`). Backed by zero-libc
+  Linux syscalls, WASI Preview 1, and native WASI 0.2.
+- `sockets.dew`: Typed IPv4/IPv6 sockets (`IpAddr`, `SocketAddr`, `TcpStream`,
+  `TcpListener`, `UdpSocket`, `Shutdown`) with `net_resolve_first`, `tcp_connect_addr`,
+  `tcp_listen_addr` (`SO_REUSEADDR`), `tcp_accept_stream`, `tcp_shutdown`,
+  `tcp_set_nodelay`, `tcp_set_timeout`, `tcp_reader`/`tcp_writer`, and full UDP
+  datagram operations (`udp_bind`, `udp_connect`, `udp_send_to`, `udp_recv_from`,
+  `udp_send`, `udp_recv`, `udp_set_timeout`, `udp_close`) on Linux (zero libc)
+  and pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`).
+- `tls.dew`: Host-supported TLS (`TlsStream`) with strict peer certificate and
+  hostname verification (`tls_connect`, `tls_connect_with_ca`, `tls_alpn`,
+  `tls_reader`, `tls_writer`, `tls_shutdown`, `tls_close`, and streaming `https_get`).
+  On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider
+  only when `ds_tls_*` symbols are referenced; non-TLS binaries remain 100% static
+  and zero-libc.
+
+Run `just check-io-net-tls-wasi2` to verify streams, sync FS, IPv4/IPv6 TCP + UDP,
+pure adapter-free WASI 0.2 (`wasm32-wasip2`), static zero-libc preservation, and
+end-to-end host TLS 1.3 + HTTPS.

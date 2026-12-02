@@ -1,0 +1,461 @@
+// Direct WASI 0.2.0 bindings for clocks, stdio, and synchronous filesystem.
+// Compiled with build/dewdrop-dew (supports >6 ABI params directly, no Preview 1 adapter!).
+
+extern "wasi:clocks/wall-clock@0.2.0" {
+    fn wasi2_wall_now(out: U32) -> Unit = "now";
+}
+
+extern "wasi:clocks/monotonic-clock@0.2.0" {
+    fn wasi2_mono_now() -> U64 = "now";
+}
+
+extern "wasi:cli/stdin@0.2.0" {
+    fn wasi2_get_stdin() -> U32 = "get-stdin";
+}
+
+extern "wasi:cli/stdout@0.2.0" {
+    fn wasi2_get_stdout() -> U32 = "get-stdout";
+}
+
+extern "wasi:cli/stderr@0.2.0" {
+    fn wasi2_get_stderr() -> U32 = "get-stderr";
+}
+
+extern "wasi:filesystem/preopens@0.2.0" {
+    fn wasi2_preopens(out: U32) -> Unit = "get-directories";
+}
+
+extern "wasi:filesystem/types@0.2.0" {
+    fn wasi2_desc_read(fd: U32, len: U64, file_offset: U64, out: U32) -> Unit = "[method]descriptor.read";
+    fn wasi2_desc_write(fd: U32, ptr: U32, len: U32, file_offset: U64, out: U32) -> Unit = "[method]descriptor.write";
+    fn wasi2_desc_sync_data(fd: U32, out: U32) -> Unit = "[method]descriptor.sync-data";
+    fn wasi2_desc_sync(fd: U32, out: U32) -> Unit = "[method]descriptor.sync";
+    fn wasi2_desc_set_size(fd: U32, new_size: U64, out: U32) -> Unit = "[method]descriptor.set-size";
+    fn wasi2_desc_stat(fd: U32, out: U32) -> Unit = "[method]descriptor.stat";
+    fn wasi2_desc_stat_at(fd: U32, pflags: U32, ptr: U32, len: U32, out: U32) -> Unit = "[method]descriptor.stat-at";
+    fn wasi2_desc_mkdir(fd: U32, ptr: U32, len: U32, out: U32) -> Unit = "[method]descriptor.create-directory-at";
+    fn wasi2_desc_open_at(fd: U32, pflags: U32, ptr: U32, len: U32, oflags: U32, dflags: U32, out: U32) -> Unit = "[method]descriptor.open-at";
+    fn wasi2_desc_readdir(fd: U32, out: U32) -> Unit = "[method]descriptor.read-directory";
+    fn wasi2_desc_rmdir(fd: U32, ptr: U32, len: U32, out: U32) -> Unit = "[method]descriptor.remove-directory-at";
+    fn wasi2_desc_rename(fd: U32, old_ptr: U32, old_len: U32, new_fd: U32, new_ptr: U32, new_len: U32, out: U32) -> Unit = "[method]descriptor.rename-at";
+    fn wasi2_desc_unlink(fd: U32, ptr: U32, len: U32, out: U32) -> Unit = "[method]descriptor.unlink-file-at";
+    fn wasi2_desc_drop(fd: U32) -> Unit = "[resource-drop]descriptor";
+    fn wasi2_dirent_next(stream: U32, out: U32) -> Unit = "[method]directory-entry-stream.read-directory-entry";
+    fn wasi2_dirent_drop(stream: U32) -> Unit = "[resource-drop]directory-entry-stream";
+}
+
+// Per-fd current file file_offset & is_append flag cache (64 slots x 16B = 1024B at 38912..39935).
+fn wasi2_fs_meta_base() -> Address { 38912 }
+fn wasi2_preopen_cache() -> Address { 37888 } // [0]=init_flag, [4]=count, [8..]=u32 fds (up to 16)
+fn wasi2_stdio_cache() -> Address { 37984 }   // [0]=stdin_init, [4]=stdin, [8]=stdout_init, [12]=stdout, [16]=stderr_init, [20]=stderr
+
+fn wasi2_fs_err_to_io(code: U32) -> I32 {
+    match code {
+        0 => -2;     // access -> PermissionDenied
+        1 => -3;     // would-block
+        3 => -6;     // bad-descriptor
+        7 => -13;    // exist -> AlreadyExists
+        12 => -6;    // invalid
+        14 => -14;   // is-directory
+        18 => -6;    // name-too-long
+        20 => -1;    // no-entry -> IoNotFound
+        22, 23 => -8; // insufficient-memory/space -> LimitExceeded
+        24 => -15;   // not-directory
+        25 => -16;   // not-empty
+        27 => -18;   // unsupported
+        31 => -2;    // not-permitted -> PermissionDenied
+        32 => -7;    // pipe -> BrokenPipe
+        33 => -2;    // read-only -> PermissionDenied
+        34 => -6;    // invalid-seek
+        _ => 0 - net_i32_from_bits(code + 100);
+    }
+}
+
+fn wasi2_ensure_preopens() -> U32 {
+    let cache = wasi2_preopen_cache();
+    if raw_load32(cache) != 0 { return raw_load32(cache + 4); }
+    let ret = wasi2_big_ret();
+    wasi2_cabi_begin_default();
+    wasi2_preopens(u32_low(ret));
+    wasi2_cabi_end();
+    let ptr = raw_load32(ret);
+    let count = raw_load32(ret + 4);
+    let saved = if count > 16 { 16u32 } else { count };
+    var i = 0u32;
+    while i < saved {
+        // tuple<descriptor, string> is 12 bytes: [0]=fd, [4]=str.ptr, [8]=str.len
+        let fd = raw_load32(u32_pair(ptr + i * 12, 0));
+        raw_store32(cache + 8 + u32_pair(i << 2, 0), fd);
+        i = i + 1;
+    }
+    raw_store32(cache + 4, saved);
+    raw_store32(cache, 1);
+    saved
+}
+
+fn wasi2_meta_find(fd: U32) -> Address {
+    let base = wasi2_fs_meta_base();
+    var i = 0u32;
+    while i < 64 {
+        let entry = base + (u32_pair(i, 0) << 4);
+        if raw_load32(entry + 12) != 0 && raw_load32(entry + 8) == fd { return entry; }
+        i = i + 1;
+    }
+    0
+}
+
+fn wasi2_meta_alloc(fd: U32, is_append: Bool) -> Unit {
+    let base = wasi2_fs_meta_base();
+    var i = 0u32;
+    while i < 64 {
+        let entry = base + (u32_pair(i, 0) << 4);
+        if raw_load32(entry + 12) == 0 {
+            raw_store64(entry, 0); // file_offset = 0
+            raw_store32(entry + 8, fd);
+            raw_store32(entry + 12, if is_append { 3u32 } else { 1u32 });
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+fn wasi2_meta_free(fd: U32) -> Unit {
+    let entry = wasi2_meta_find(fd);
+    if entry != 0 { raw_store32(entry + 12, 0); }
+}
+
+// Clocks
+export fn ds_epoch_seconds() -> I64 {
+    let ret = wasi2_big_ret();
+    wasi2_wall_now(u32_low(ret));
+    stdlib_signed_seconds(raw_load64(ret))
+}
+
+export fn ds_monotonic_nanos() -> U64 { wasi2_mono_now() }
+
+// Legacy whole-file helpers (used by runtime/checked/files.dew)
+fn stdlib_open_file(path: Address, path_bytes: U32, writing: Bool, io_args: Address) -> U32 {
+    let dir = fs_plat_cwd_fd();
+    if dir == 4294967295u32 { return 4294967295u32; }
+    let flags = if writing { 22u32 } else { 1u32 }; // WRITE|CREATE|TRUNCATE or READ
+    if fs_plat_open_file(dir, path, path_bytes, flags, io_args) < 0 { return 4294967295u32; }
+    raw_load32(io_args)
+}
+
+fn stdlib_close_file(fd: U32) -> Bool { fs_plat_close(fd) == 0 }
+
+fn stdlib_read_file_chunk(fd: U32, buffer: Address, count: U32, io_args: Address) -> U32 {
+    let _ = io_args;
+    let got = fs_plat_read(fd, buffer, count);
+    if got < 0 { 4294967295u32 } else { i32_bits(got) }
+}
+
+fn stdlib_write_file_chunk(fd: U32, buffer: Address, count: U32, io_args: Address) -> U32 {
+    let _ = io_args;
+    let wrote = fs_plat_write(fd, buffer, count);
+    if wrote < 0 { 4294967295u32 } else { i32_bits(wrote) }
+}
+
+// ============================================================================
+// Synchronous filesystem platform bindings (fs_plat_*)
+// ============================================================================
+
+fn fs_supported() -> Bool { true }
+fn fs_table() -> Address { 34816 }
+
+fn fs_plat_cwd_fd() -> U32 { fs_plat_preopen(0) }
+
+fn fs_plat_preopen(index: U32) -> U32 {
+    let count = wasi2_ensure_preopens();
+    if index >= count { return 4294967295u32; }
+    raw_load32(wasi2_preopen_cache() + 8 + u32_pair(index << 2, 0))
+}
+
+fn fs_plat_open_file(dir_fd: U32, path: Address, path_len: U32, flags: U32, out_fd: Address) -> I32 {
+    if !utf8_validate_packed(path, path_len) { return -6; }
+    let can_read = (flags & 1) != 0;
+    let can_write = (flags & 2) != 0;
+    if !can_read && !can_write { return -6; }
+    // open-flags: bit0=create, bit1=directory, bit2=exclusive, bit3=truncate
+    var oflags = 0u32;
+    if (flags & 4) != 0 { oflags = oflags | 1u32; }
+    if (flags & 8) != 0 { oflags = oflags | 5u32; } // create | exclusive
+    if (flags & 16) != 0 { oflags = oflags | 8u32; }
+    // descriptor-flags: bit0=read, bit1=write
+    var dflags = 0u32;
+    if can_read { dflags = dflags | 1u32; }
+    if can_write { dflags = dflags | 2u32; }
+    let ret = wasi2_big_ret();
+    wasi2_desc_open_at(dir_fd, 1, u32_low(path), path_len, oflags, dflags, u32_low(ret));
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 4)); }
+    let fd = raw_load32(ret + 4);
+    wasi2_meta_alloc(fd, (flags & 32) != 0);
+    raw_store32(out_fd, fd);
+    0
+}
+
+fn fs_plat_open_dir(dir_fd: U32, path: Address, path_len: U32, out_fd: Address) -> I32 {
+    if !utf8_validate_packed(path, path_len) { return -6; }
+    let ret = wasi2_big_ret();
+    // open-flags = directory(2), descriptor-flags = read(1) | mutate-directory(32)
+    wasi2_desc_open_at(dir_fd, 1, u32_low(path), path_len, 2, 33, u32_low(ret));
+    if raw_load8(ret) != 0 {
+        // Fallback read-only directory if host denies mutate-directory
+        wasi2_desc_open_at(dir_fd, 1, u32_low(path), path_len, 2, 1, u32_low(ret));
+        if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 4)); }
+    }
+    raw_store32(out_fd, raw_load32(ret + 4));
+    0
+}
+
+fn fs_plat_close(fd: U32) -> I32 {
+    wasi2_meta_free(fd);
+    wasi2_desc_drop(fd);
+    0
+}
+
+fn fs_plat_pread(fd: U32, out: Address, count: U32, file_offset: U64) -> I32 {
+    if count == 0 { return 0; }
+    let chunk = if count < 32768 { count } else { 32768u32 };
+    let page = checked_take_scratch(65536);
+    if page == 0 { return -8; }
+    let ret = wasi2_big_ret();
+    wasi2_cabi_begin(u32_low(page), 65536);
+    wasi2_desc_read(fd, u32_pair(chunk, 0), file_offset, u32_low(ret));
+    wasi2_cabi_end();
+    var res = 0i32;
+    if raw_load8(ret) != 0 {
+        res = wasi2_fs_err_to_io(raw_load8(ret + 4));
+    } else {
+        let ptr = raw_load32(ret + 4);
+        let got = raw_load32(ret + 8);
+        let copy = if got < chunk { got } else { chunk };
+        if copy > 0 { memcpy(out, u32_pair(ptr, 0), u32_pair(copy, 0)); }
+        res = net_i32_from_bits(copy);
+    }
+    checked_release_scratch(page, 65536, 0);
+    res
+}
+
+fn fs_plat_pwrite(fd: U32, input: Address, count: U32, file_offset: U64) -> I32 {
+    if count == 0 { return 0; }
+    let ret = wasi2_big_ret();
+    wasi2_desc_write(fd, u32_low(input), count, file_offset, u32_low(ret));
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 8)); }
+    net_i32_from_bits(u32_low(raw_load64(ret + 8)))
+}
+
+fn fs_plat_read(fd: U32, out: Address, count: U32) -> I32 {
+    let meta = wasi2_meta_find(fd);
+    let file_offset = if meta != 0 { raw_load64(meta) } else { 0u64 };
+    let got = fs_plat_pread(fd, out, count, file_offset);
+    if got > 0 && meta != 0 {
+        raw_store64(meta, file_offset + u32_pair(i32_bits(got), 0));
+    }
+    got
+}
+
+fn fs_plat_write(fd: U32, input: Address, count: U32) -> I32 {
+    let meta = wasi2_meta_find(fd);
+    var file_offset = if meta != 0 { raw_load64(meta) } else { 0u64 };
+    if meta != 0 && (raw_load32(meta + 12) & 2) != 0 {
+        // Append mode: query current new_size
+        let ret = wasi2_big_ret();
+        wasi2_desc_stat(fd, u32_low(ret));
+        if raw_load8(ret) == 0 { file_offset = raw_load64(ret + 24); }
+    }
+    let wrote = fs_plat_pwrite(fd, input, count, file_offset);
+    if wrote > 0 && meta != 0 {
+        raw_store64(meta, file_offset + u32_pair(i32_bits(wrote), 0));
+    }
+    wrote
+}
+
+fn fs_plat_seek(fd: U32, file_offset: I64, whence: U32, out_pos: Address) -> I32 {
+    if whence > 2 { return -6; }
+    let meta = wasi2_meta_find(fd);
+    if meta == 0 { return -6; }
+    var base = 0u64;
+    if whence == 1 {
+        base = raw_load64(meta);
+    } else if whence == 2 {
+        let ret = wasi2_big_ret();
+        wasi2_desc_stat(fd, u32_low(ret));
+        if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 8)); }
+        base = raw_load64(ret + 24);
+    }
+    var next = 0u64;
+    if file_offset < 0i64 {
+        let mag = 0u64 - i64_bits(file_offset);
+        if mag > base { return -6; }
+        next = base - mag;
+    } else {
+        next = base + i64_bits(file_offset);
+    }
+    raw_store64(meta, next);
+    raw_store64(out_pos, next);
+    0
+}
+
+fn fs_plat_set_len(fd: U32, new_size: U64) -> I32 {
+    let ret = wasi2_big_ret();
+    wasi2_desc_set_size(fd, new_size, u32_low(ret));
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 1)); }
+    0
+}
+
+fn fs_plat_sync(fd: U32, data_only: Bool) -> I32 {
+    let ret = wasi2_big_ret();
+    if data_only { wasi2_desc_sync_data(fd, u32_low(ret)); }
+    else { wasi2_desc_sync(fd, u32_low(ret)); }
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 1)); }
+    0
+}
+
+fn wasi2_unpack_stat(ret: Address, out_stat: Address) -> Unit {
+    // result<descriptor-stat, error-code> (align 8): stat starts at ret + 8.
+    let dt = raw_load8(ret + 8);
+    let kind = if dt == 6 { 1u32 }      // regular-file
+        else if dt == 3 { 2u32 }        // directory
+        else if dt == 5 { 3u32 }        // symbolic-link
+        else { 4u32 };
+    let new_size = raw_load64(ret + 24);
+    var mtime = 0u64;
+    if raw_load8(ret + 56) != 0 {
+        mtime = raw_load64(ret + 64) * 1000000000u64 + u32_pair(raw_load32(ret + 72), 0);
+    }
+    raw_store32(out_stat, kind);
+    raw_store32(out_stat + 4, 0);
+    raw_store64(out_stat + 8, new_size);
+    raw_store64(out_stat + 16, mtime);
+}
+
+fn fs_plat_stat_fd(fd: U32, out_stat: Address) -> I32 {
+    let ret = wasi2_big_ret();
+    wasi2_desc_stat(fd, u32_low(ret));
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 8)); }
+    wasi2_unpack_stat(ret, out_stat);
+    0
+}
+
+fn fs_plat_stat_path(dir_fd: U32, path: Address, path_len: U32, out_stat: Address) -> I32 {
+    if !utf8_validate_packed(path, path_len) { return -6; }
+    let ret = wasi2_big_ret();
+    wasi2_desc_stat_at(dir_fd, 1, u32_low(path), path_len, u32_low(ret));
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 8)); }
+    wasi2_unpack_stat(ret, out_stat);
+    0
+}
+
+fn fs_plat_mkdir(dir_fd: U32, path: Address, path_len: U32) -> I32 {
+    if !utf8_validate_packed(path, path_len) { return -6; }
+    let ret = wasi2_big_ret();
+    wasi2_desc_mkdir(dir_fd, u32_low(path), path_len, u32_low(ret));
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 1)); }
+    0
+}
+
+fn fs_plat_unlink(dir_fd: U32, path: Address, path_len: U32, is_dir: Bool) -> I32 {
+    if !utf8_validate_packed(path, path_len) { return -6; }
+    let ret = wasi2_big_ret();
+    if is_dir { wasi2_desc_rmdir(dir_fd, u32_low(path), path_len, u32_low(ret)); }
+    else { wasi2_desc_unlink(dir_fd, u32_low(path), path_len, u32_low(ret)); }
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 1)); }
+    0
+}
+
+fn fs_plat_rename(old_dir: U32, old_path: Address, old_len: U32, new_dir: U32, new_path: Address, new_len: U32) -> I32 {
+    if !utf8_validate_packed(old_path, old_len) || !utf8_validate_packed(new_path, new_len) { return -6; }
+    let ret = wasi2_big_ret();
+    wasi2_desc_rename(old_dir, u32_low(old_path), old_len, new_dir, u32_low(new_path), new_len, u32_low(ret));
+    if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 1)); }
+    0
+}
+
+fn wasi2_is_dot_name(name: Address, len: U32) -> Bool {
+    if len == 1 && raw_load8(name) == 46 { return true; }
+    len == 2 && raw_load8(name) == 46 && raw_load8(name + 1) == 46
+}
+
+fn fs_plat_readdir(row: Address, name_out: Address, out_kind: Address) -> I32 {
+    var stream = raw_load32(row + 12);
+    if raw_load32(row + 16) == 0 {
+        let ret = wasi2_big_ret();
+        wasi2_desc_readdir(raw_load32(row), u32_low(ret));
+        if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 4)); }
+        stream = raw_load32(ret + 4);
+        raw_store32(row + 12, stream);
+        raw_store32(row + 16, 1);
+    }
+    let ret = wasi2_big_ret();
+    while true {
+        wasi2_cabi_begin_default();
+        wasi2_dirent_next(stream, u32_low(ret));
+        wasi2_cabi_end();
+        if raw_load8(ret) != 0 { return wasi2_fs_err_to_io(raw_load8(ret + 4)); }
+        if raw_load8(ret + 4) == 0 { return 0; } // None -> end of directory
+        let dt = raw_load8(ret + 8);
+        let ptr = raw_load32(ret + 12);
+        let len = raw_load32(ret + 16);
+        let name = u32_pair(ptr, 0);
+        if len > 0 && !wasi2_is_dot_name(name, len) {
+            let copy = if len > 4095 { 4095u32 } else { len };
+            memcpy(name_out, name, u32_pair(copy, 0));
+            let kind = if dt == 6 { 1u32 }
+                else if dt == 3 { 2u32 }
+                else if dt == 5 { 3u32 }
+                else { 4u32 };
+            raw_store32(out_kind, kind);
+            return net_i32_from_bits(copy);
+        }
+    }
+    0
+}
+
+fn fs_plat_readdir_close(row: Address) -> I32 {
+    if raw_load32(row + 16) != 0 {
+        raw_store32(row + 16, 0);
+        wasi2_dirent_drop(raw_load32(row + 12));
+    }
+    wasi2_desc_drop(raw_load32(row));
+    0
+}
+
+fn fs_plat_stdio_read(fd: U32, out: Address, count: U32) -> I32 {
+    if fd != 0 || count == 0 { return 0; }
+    let cache = wasi2_stdio_cache();
+    if raw_load32(cache) == 0 {
+        raw_store32(cache + 4, wasi2_get_stdin());
+        raw_store32(cache, 1);
+    }
+    let stream = raw_load32(cache + 4);
+    let chunk = if count < 8192 { count } else { 8192u32 };
+    let ret = wasi2_big_ret();
+    wasi2_cabi_begin(u32_low(out), chunk);
+    wasi_stream_read(stream, u32_pair(chunk, 0), u32_low(ret));
+    wasi2_cabi_end();
+    if raw_load8(ret) != 0 {
+        if raw_load8(ret + 4) == 1 { return 0; }
+        wasi_drop_stream_error(raw_load32(ret + 8));
+        return -6;
+    }
+    net_i32_from_bits(raw_load32(ret + 8))
+}
+
+fn fs_plat_stdio_write(fd: U32, input: Address, count: U32) -> I32 {
+    if (fd != 1 && fd != 2) || count == 0 { return 0; }
+    let cache = wasi2_stdio_cache();
+    let slot = if fd == 1 { cache + 8 } else { cache + 16 };
+    if raw_load32(slot) == 0 {
+        let handle = if fd == 1 { wasi2_get_stdout() } else { wasi2_get_stderr() };
+        raw_store32(slot + 4, handle);
+        raw_store32(slot, 1);
+    }
+    let stream = raw_load32(slot + 4);
+    let chunk = if count < 4096 { count } else { 4096u32 };
+    let ret = wasi2_big_ret();
+    wasi_stream_write(stream, u32_low(input), chunk, u32_low(ret));
+    if raw_load8(ret) == 0 { return net_i32_from_bits(chunk); }
+    if raw_load8(ret + 4) == 0 { wasi_drop_stream_error(raw_load32(ret + 8)); }
+    -7
+}

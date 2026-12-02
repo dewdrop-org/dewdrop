@@ -1,0 +1,192 @@
+// Checked generational TLS handle table and host-TLS provider facade.
+// Each row in tls_table() is 32 bytes (32 slots, handles 1..31 + generation):
+//   [0..8)   provider_handle (U64 opaque host TLS handle)
+//   [8..12)  state           (1 = active)
+//   [24..28) generation
+//   [28..32) occupied        (0 = free, 1 = live)
+
+fn tls_row(index: U32) -> Address { tls_table() + (u32_pair(index, 0) << 5) }
+
+fn tls_lookup(handle: U32) -> Address {
+    if handle == 0 { return 0; }
+    let index = handle & 31;
+    let row = tls_row(index);
+    if raw_load32(row + 28) == 0 || raw_load32(row + 24) != (handle >> 5) { return 0; }
+    row
+}
+
+fn tls_alloc_slot() -> U32 {
+    var index = 1u32;
+    while index < 32 {
+        let row = tls_row(index);
+        if raw_load32(row + 28) == 0 && raw_load32(row + 24) < 67108863 { return index; }
+        index = index + 1;
+    }
+    32
+}
+
+fn tls_install(index: U32, prov_handle: U64) -> U32 {
+    let row = tls_row(index);
+    let generation = raw_load32(row + 24) + 1;
+    raw_store64(row, prov_handle);
+    raw_store32(row + 8, 1);
+    raw_store32(row + 24, generation);
+    raw_store32(row + 28, 1);
+    (generation << 5) | index
+}
+
+// Stream bridges for runtime/checked/streams.dew
+fn stream_tls_read(handle: U32, out: Address, count: U32) -> I32 {
+    if !tls_prov_supported() { return -18; }
+    let row = tls_lookup(handle);
+    if row == 0 { return -12; }
+    if count == 0 { return 0; }
+    tls_prov_read(raw_load64(row), out, count)
+}
+
+fn stream_tls_write(handle: U32, input: Address, count: U32) -> I32 {
+    if !tls_prov_supported() { return -18; }
+    let row = tls_lookup(handle);
+    if row == 0 { return -12; }
+    if count == 0 { return 0; }
+    tls_prov_write(raw_load64(row), input, count)
+}
+
+export fn ds_tls_supported() -> Bool { tls_prov_supported() }
+
+// Connect a host-supported TLS stream.
+// flags: bit0=verify (default 1), bit1=insecure_no_verify
+export fn ds_tls_connect(host_ref: U64, port: U32, flags: U32, ca_pem_ref: U64, alpn_ref: U64) -> I64 {
+    if !tls_prov_supported() { return -18i64; }
+    if port == 0 || port > 65535 { return -6i64; }
+    let slot_idx = tls_alloc_slot();
+    if slot_idx == 32 { return -8i64; }
+    let host_slot = borrowed_slot(host_ref);
+    let host_len = raw_load32(host_slot);
+    if host_len == 0 || host_len > 253 { return -6i64; }
+    let ca_slot = borrowed_slot(ca_pem_ref);
+    let ca_len = raw_load32(ca_slot);
+    let alpn_slot = borrowed_slot(alpn_ref);
+    let alpn_len = raw_load32(alpn_slot);
+    if ca_len > 49152 || alpn_len > 255 { return -8i64; }
+
+    let page = checked_take_scratch(65536);
+    if page == 0 { return -8i64; }
+    // Layout inside scratch page:
+    //   [0..64)      request struct (64B)
+    //   [64..72)     out_handle (U64)
+    //   [256..512)   NUL-terminated host
+    //   [512..1024)  ALPN bytes
+    //   [1024..50176) CA PEM bytes
+    let req = page;
+    let out_h = page + 64;
+    let host_buf = page + 256;
+    let alpn_buf = page + 512;
+    let ca_buf = page + 1024;
+    net_pack_bytes(host_slot, 0, host_buf, host_len);
+    raw_store8(host_buf + u32_pair(host_len, 0), 0);
+    if alpn_len > 0 {
+        net_pack_bytes(alpn_slot, 0, alpn_buf, alpn_len);
+        raw_store8(alpn_buf + u32_pair(alpn_len, 0), 0);
+    }
+    if ca_len > 0 {
+        net_pack_bytes(ca_slot, 0, ca_buf, ca_len);
+        raw_store8(ca_buf + u32_pair(ca_len, 0), 0);
+    }
+    raw_store64(req, host_buf);
+    raw_store32(req + 8, host_len);
+    raw_store32(req + 12, port);
+    raw_store32(req + 16, flags);
+    raw_store32(req + 20, ca_len);
+    raw_store64(req + 24, if ca_len > 0 { ca_buf } else { 0u64 });
+    raw_store64(req + 32, if alpn_len > 0 { alpn_buf } else { 0u64 });
+    raw_store32(req + 40, alpn_len);
+    raw_store64(out_h, 0);
+
+    let status = tls_prov_connect(req, out_h);
+    var res = 0i64;
+    if status < 0 {
+        res = i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0));
+    } else {
+        let handle = tls_install(slot_idx, raw_load64(out_h));
+        res = i64_from_bits(u32_pair(handle, 0));
+    }
+    checked_release_scratch(page, 65536, 0);
+    res
+}
+
+export fn ds_tls_read(handle: U32, out_ref: U64, max_bytes: U32) -> I32 {
+    if !tls_prov_supported() { return -18; }
+    let row = tls_lookup(handle);
+    if row == 0 { return -12; }
+    if max_bytes == 0 { return 0; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return -8; }
+    let chunk = if max_bytes < 16384 { max_bytes } else { 16384u32 };
+    let got = tls_prov_read(raw_load64(row), page, chunk);
+    var res = got;
+    if got > 0 {
+        if !net_append_to_slot(borrowed_slot(out_ref), page, i32_bits(got)) { res = -8; }
+    }
+    checked_release_scratch(page, 65536, 0);
+    res
+}
+
+export fn ds_tls_write(handle: U32, data_ref: U64) -> I32 {
+    if !tls_prov_supported() { return -18; }
+    let row = tls_lookup(handle);
+    if row == 0 { return -12; }
+    let slot = borrowed_slot(data_ref);
+    let total = raw_load32(slot);
+    if total == 0 { return 0; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return -8; }
+    let prov = raw_load64(row);
+    var at = 0u32;
+    var status = 0i32;
+    while at < total && status == 0 {
+        let chunk = if total - at < 16384 { total - at } else { 16384u32 };
+        net_pack_bytes(slot, at, page, chunk);
+        var sent = 0u32;
+        while sent < chunk {
+            let wrote = tls_prov_write(prov, page + u32_pair(sent, 0), chunk - sent);
+            if wrote < 0 { status = wrote; break; }
+            if wrote == 0 { status = -7; break; }
+            sent = sent + i32_bits(wrote);
+        }
+        at = at + chunk;
+    }
+    checked_release_scratch(page, 65536, 0);
+    if status < 0 { status } else { net_i32_from_bits(total) }
+}
+
+export fn ds_tls_shutdown(handle: U32) -> I32 {
+    if !tls_prov_supported() { return -18; }
+    let row = tls_lookup(handle);
+    if row == 0 { return -12; }
+    tls_prov_shutdown(raw_load64(row))
+}
+
+export fn ds_tls_alpn(handle: U32, out_ref: U64) -> I32 {
+    if !tls_prov_supported() { return -18; }
+    let row = tls_lookup(handle);
+    if row == 0 { return -12; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return -8; }
+    let got = tls_prov_alpn(raw_load64(row), page, 255);
+    var res = got;
+    if got > 0 {
+        if !net_append_to_slot(borrowed_slot(out_ref), page, i32_bits(got)) { res = -8; }
+    }
+    checked_release_scratch(page, 65536, 0);
+    res
+}
+
+export fn ds_tls_close(handle: U32) -> I32 {
+    if !tls_prov_supported() { return -18; }
+    let row = tls_lookup(handle);
+    if row == 0 { return -6; }
+    let prov = raw_load64(row);
+    raw_store32(row + 28, 0);
+    tls_prov_close(prov)
+}
