@@ -397,9 +397,18 @@ export function createLanguageService(dew, notify = () => {}) {
     return uris;
   }
 
-  // Bounded LRU cache keyed by ordered (URI, version | disk mtime+size) tuples.
+  // Bounded LRU cache keyed by ordered (URI, monotonic open-doc gen | disk mtime+size) tuples.
   const projectCache = new Map();
   const MAX_PROJECT_CACHE = 16;
+  let nextDocGen = 1;
+
+  function invalidateCacheForUri(uri) {
+    for (const [key, entry] of projectCache.entries()) {
+      if (entry.uris.includes(uri)) {
+        projectCache.delete(key);
+      }
+    }
+  }
 
   function cacheGetProject(cacheKey) {
     if (!projectCache.has(cacheKey)) return null;
@@ -431,7 +440,7 @@ export function createLanguageService(dew, notify = () => {}) {
       const u = uris[i];
       if (openDocs.has(u)) {
         const doc = openDocs.get(u);
-        keyParts.push(`${u}#v${doc.version}:${doc.text.length}`);
+        keyParts.push(`${u}#g${doc.gen}:v${doc.version}:${doc.text.length}`);
       } else {
         const p = uriToFsPath(u);
         if (p) {
@@ -825,7 +834,9 @@ export function createLanguageService(dew, notify = () => {}) {
         return undefined;
       case 'textDocument/didOpen': {
         const uri = normalizeUri(params.textDocument.uri);
+        invalidateCacheForUri(uri);
         openDocs.set(uri, {
+          gen: nextDocGen++,
           version: params.textDocument.version ?? 0,
           text: params.textDocument.text ?? '',
         });
@@ -834,20 +845,26 @@ export function createLanguageService(dew, notify = () => {}) {
       }
       case 'textDocument/didChange': {
         const uri = normalizeUri(params.textDocument.uri);
-        const existing = openDocs.get(uri) || { version: 0, text: '' };
+        const existing = openDocs.get(uri) || { gen: 0, version: 0, text: '' };
         const updated = applyContentChanges(existing.text, params.contentChanges || []);
-        openDocs.set(uri, { version: params.textDocument.version ?? existing.version + 1, text: updated });
+        openDocs.set(uri, {
+          gen: nextDocGen++,
+          version: params.textDocument.version ?? existing.version + 1,
+          text: updated,
+        });
         publishDiagnosticsFor(uri);
         return undefined;
       }
       case 'textDocument/didSave': {
         const uri = normalizeUri(params.textDocument.uri);
+        invalidateCacheForUri(uri);
         publishDiagnosticsFor(uri);
         return undefined;
       }
       case 'textDocument/didClose': {
         const uri = normalizeUri(params.textDocument.uri);
         openDocs.delete(uri);
+        invalidateCacheForUri(uri);
         notify('textDocument/publishDiagnostics', { uri, diagnostics: [] });
         return undefined;
       }

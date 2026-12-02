@@ -552,6 +552,21 @@ async function testAuditRegressions() {
       const bigDiag = await client.waitForDiagnostics(bigUri);
       assert.deepEqual(bigDiag, [], `>16 sibling discovery failed: ${JSON.stringify(bigDiag)}`);
 
+      // 3c. Close and reopen same URI at version 1 with same-length changed content must not hit stale cache
+      const reopenPath = path.join(tmpDir, 'reopen.dew');
+      const reopenUri = pathToFileURL(reopenPath).href;
+      const srcOk = 'pub fn foo() -> I32 { 1 }\n';
+      const srcBad = 'pub fn bar() -> I32 { x }\n';
+      assert.equal(srcOk.length, srcBad.length);
+      client.notify('textDocument/didOpen', { textDocument: { uri: reopenUri, languageId: 'dew', version: 1, text: srcOk } });
+      const reopenDiag1 = await client.waitForDiagnostics(reopenUri);
+      assert.deepEqual(reopenDiag1, [], `expected clean initial reopen doc, got ${JSON.stringify(reopenDiag1)}`);
+      client.notify('textDocument/didClose', { textDocument: { uri: reopenUri } });
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', { textDocument: { uri: reopenUri, languageId: 'dew', version: 1, text: srcBad } });
+      const reopenDiag2 = await client.waitForDiagnostics(reopenUri, (d) => d.length > 0);
+      assert.ok(reopenDiag2.some((d) => d.code === 'E011'), `expected E011 after reopen, got ${JSON.stringify(reopenDiag2)}`);
+
       await client.request('shutdown');
       client.notify('exit');
     } finally {
