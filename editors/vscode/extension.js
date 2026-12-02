@@ -320,6 +320,19 @@ function activate(extension) {
     async createDebugAdapterDescriptor(session) {
       const config = session.configuration;
       const root = checkout(extension, config);
+      const backend = config.debuggerBackend || process.env.DEWDROP_DEBUGGER_BACKEND || 'python';
+      const isWasm = typeof config.program === 'string' && config.program.endsWith('.wasm');
+      if (!isWasm && backend === 'll-dew-b') {
+        const defaultBin = path.join(root, 'build', process.platform === 'win32' ? 'll-dew-b.exe' : 'll-dew-b');
+        const llDewB = config.llDewB ? workspacePath(session.workspaceFolder, config.llDewB) : defaultBin;
+        try {
+          await fs.access(llDewB);
+        } catch (error) {
+          await removeStagedProgram(config.program).catch(() => {});
+          throw new Error(`Dew self-hosted debugger (ll-dew-b) is missing: ${llDewB}. Build it with \`just ll-dew-b\`.`);
+        }
+        return new vscode.DebugAdapterExecutable(llDewB, [], { cwd: root });
+      }
       const python = config.python || 'python3';
       const lldb = config.lldb || process.env.LLDB || 'lldb';
       const args = ['-m', 'debugger.adapter', '--lldb', lldb];

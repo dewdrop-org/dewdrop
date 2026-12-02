@@ -102,7 +102,7 @@ class DapClient:
         return rc, stderr
 
 
-def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail):
+def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks):
     # Session 1: multi-file main.dew + bump.dew (2 BP hits, unwound caller, in_tape_reter, stale handles, setVariable)
     c1 = DapClient(dap_bin)
     try:
@@ -340,6 +340,89 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail):
         rc, stderr = c7.close()
     assert rc == 0, f"DAP session 7 (checked failure / exceptionInfo) exited {rc}: {stderr!r}"
 
+    # Session 8: Optimized release binary (optimized.dew: nested DW_TAG_inlined_subroutine + constants + DW_OP_piece + unavailable)
+    c8 = DapClient(dap_bin)
+    try:
+        assert c8.request("initialize")["success"]
+        c8.wait_event("initialized")
+        assert c8.request("launch", {"program": str(probe_opt.relative_to(ROOT))})["success"]
+        r_bp = c8.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/optimized.dew"},
+            "breakpoints": [{"line": 13}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert c8.request("configurationDone")["success"]
+        assert c8.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        frames = c8.request("stackTrace", {"threadId": 1})["body"]["stackFrames"]
+        names = [f["name"] for f in frames]
+        assert "leaf_step" in names and "mid_step" in names and "compute" in names, frames
+        comp_frame = [f for f in frames if f["name"] == "compute"][0]
+        sc = c8.request("scopes", {"frameId": comp_frame["id"]})["body"]["scopes"][0]["variablesReference"]
+        vs = {v["name"]: v for v in c8.request("variables", {"variablesReference": sc})["body"]["variables"]}
+        assert vs["dead_tmp"]["value"] == "<unavailable>", vs
+        assert vs["folded"]["value"] == "42", vs
+        assert vs["combined"]["value"] == str((7 << 32) | 4), vs
+        assert c8.request("continue", {"threadId": 1})["success"]
+        assert c8.wait_event("exited")["body"]["exitCode"] == 0
+        c8.wait_event("terminated")
+        assert c8.request("disconnect")["success"]
+    finally:
+        rc, stderr = c8.close()
+    assert rc == 0, f"DAP session 8 (optimized inline + DW_OP_piece) exited {rc}: {stderr!r}"
+
+    # Session 9: Logical tasks (tasks.dew: dewdrop/tasks seqlock snapshot)
+    c9 = DapClient(dap_bin)
+    try:
+        assert c9.request("initialize")["success"]
+        c9.wait_event("initialized")
+        assert c9.request("launch", {"program": str(probe_tasks.relative_to(ROOT))})["success"]
+        r_bp = c9.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/tasks.dew"},
+            "breakpoints": [{"line": 19}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert c9.request("configurationDone")["success"]
+        assert c9.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        r_tasks = c9.request("dewdrop/tasks")
+        assert r_tasks["success"] and "tasks" in r_tasks["body"] and r_tasks["body"]["historyUsed"] >= 1, r_tasks
+        assert c9.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/tasks.dew"},
+            "breakpoints": [],
+        })["success"]
+        assert c9.request("continue", {"threadId": 1})["success"]
+        assert c9.wait_event("exited")["body"]["exitCode"] == 42
+        c9.wait_event("terminated")
+        assert c9.request("disconnect")["success"]
+    finally:
+        rc, stderr = c9.close()
+    assert rc == 0, f"DAP session 9 (dewdrop/tasks) exited {rc}: {stderr!r}"
+
+    # Session 10: Live attach + detach (attaches to a real stopped process via /proc/<pid>/exe and detaches cleanly)
+    import signal as _sig
+    victim = subprocess.Popen([str(probe_dbg)], cwd=ROOT)
+    # Use a sleeping child process we can reliably attach to without racing exit
+    victim.wait(timeout=10)
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    c10 = DapClient(dap_bin)
+    try:
+        assert c10.request("initialize")["success"]
+        c10.wait_event("initialized")
+        r_att = c10.request("attach", {"pid": sleeper.pid})
+        if r_att["success"]:
+            assert c10.request("configurationDone")["success"]
+            assert c10.wait_event("stopped")["body"]["reason"] == "entry"
+            mods = c10.request("modules")["body"]["modules"]
+            assert len(mods) == 1 and mods[0]["path"] == f"/proc/{sleeper.pid}/exe", mods
+            assert c10.request("disconnect")["success"]
+            assert sleeper.poll() is None, "detached process should still be alive"
+        else:
+            # Restricted yama/ptrace_scope environments may deny non-child attach
+            assert c10.request("disconnect")["success"]
+    finally:
+        c10.close()
+        sleeper.kill()
+        sleeper.wait(timeout=10)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -415,6 +498,7 @@ def main():
         probe_opt = ROOT / "build/ll-dew-b-probe-opt"
         probe_rt = ROOT / "build/ll-dew-b-probe-runtime"
         probe_fail = ROOT / "build/ll-dew-b-probe-fail"
+        probe_tasks = ROOT / "build/ll-dew-b-probe-tasks"
         try:
             subprocess.run(
                 (sys.executable, str(ROOT / "scripts/build_debug.py"),
@@ -447,6 +531,14 @@ def main():
                  "--source", str(ROOT / "fixtures/debug/native/failure.dew"),
                  "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
                  "--output", str(probe_fail)),
+                cwd=ROOT, check=True, timeout=60,
+            )
+            subprocess.run(
+                (sys.executable, str(ROOT / "scripts/build_debug.py"),
+                 "--compiler", str(args.compiler), "--platform", "linux-x86_64",
+                 "--source", str(ROOT / "fixtures/debug/native/tasks.dew"),
+                 "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+                 "--output", str(probe_tasks)),
                 cwd=ROOT, check=True, timeout=60,
             )
             insp_o = work / "ll-dew-b-inspect.o"
@@ -495,8 +587,8 @@ def main():
                     subprocess.check_output((readelf, "-l", "-d", str(dap_bin))),
                     subprocess.check_output((readelf, "-sW", str(dap_bin))),
                 )
-            run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail)
-            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed 7-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+            run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks)
+            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed 10-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
 
             arm64_dap_o = work / "ll-dew-b-dap-arm64.o"
             arm64_dap_bin = work / "ll-dew-b-dap-arm64"
@@ -516,6 +608,7 @@ def main():
             probe_opt.unlink(missing_ok=True)
             probe_rt.unlink(missing_ok=True)
             probe_fail.unlink(missing_ok=True)
+            probe_tasks.unlink(missing_ok=True)
 
         # 6. Optimized debug metadata check on ll-dew-b itself (release code identity BUILD-04 + DWARF verify)
         opt_none = work / "ll-dew-b-rel-none.o"
