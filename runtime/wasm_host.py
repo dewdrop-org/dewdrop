@@ -298,7 +298,10 @@ class Host:
         if dest != src:
             if target.growable:
                 target.invalidate_references()
-            target.words = source.words[:]
+            try:
+                target.words = source.words[:]
+            except (MemoryError, OverflowError):
+                trap("array storage exhausted")
         return dest
 
     def rt_copy(self, caller, src):
@@ -401,9 +404,13 @@ class Host:
         start = len(words)
         if start > U32_MAX - 7:
             trap("invalid compiler word range")
-        for pair in (first, second, third):
-            words.extend((pair & U32_MAX, pair >> 32))
-        words.append(last)
+        try:
+            for pair in (first, second, third):
+                words.extend((pair & U32_MAX, pair >> 32))
+            words.append(last)
+        except (MemoryError, OverflowError):
+            del words[start:]
+            trap("array storage exhausted")
         return start
 
     def rt_ds_compiler_copy_words(self, caller, dest, first, src, start, count):
@@ -411,14 +418,20 @@ class Host:
         incoming = self.slot(self.rt_open_array(caller, src)).words
         if first > len(output) or count > U32_MAX - first or start + count > len(incoming):
             trap("invalid compiler copy range")
-        output[first:first + count] = incoming[start:start + count]
+        try:
+            output[first:first + count] = incoming[start:start + count]
+        except (MemoryError, OverflowError):
+            trap("array storage exhausted")
         return 0
 
     def rt_ds_compiler_append_zeros(self, caller, reference, count):
         words = self.slot(self.rt_open_array(caller, reference)).words
         if count > U32_MAX - len(words):
             trap("invalid compiler word range")
-        words.extend(repeat(0, count))
+        try:
+            words.extend(repeat(0, count))
+        except (MemoryError, OverflowError):
+            trap("array storage exhausted")
         return 0
 
     def rt_view_len64(self, caller, reference):

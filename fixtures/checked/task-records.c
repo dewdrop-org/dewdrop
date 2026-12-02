@@ -26,7 +26,8 @@ DEW_ABI uint32_t dh_task_record_probe(void) {
     for (uint32_t index = 0; index < 64; ++index) {
         const uint32_t argument = index + 1;
         handles[index] = dd_task_spawn(argument, (uintptr_t)record_worker, 1);
-        if (handles[index] != (uint64_t)argument << 1) return 2;
+        if ((handles[index] & UINT32_C(0xffffffff)) != ((uint64_t)argument << 1)) return 2;
+        if ((handles[index] >> 32) == 0) return 2;
         // With one worker, wait for the task to start so the queue stays
         // available. Its record still belongs to us until we join it.
         while (atomic_load_explicit(&completed, memory_order_acquire) != argument) {
@@ -41,7 +42,8 @@ DEW_ABI uint32_t dh_task_record_probe(void) {
     }
 
     const uint64_t reused = dd_task_spawn(0, (uintptr_t)record_worker_without_argument, 0);
-    if (reused != 2 || dd_task_join(reused, 1) != UINT32_C(0xfedcba98)) return 5;
+    if ((reused & UINT32_C(0xffffffff)) != 2 || (reused >> 32) <= (handles[0] >> 32) ||
+        dd_task_join(reused, 1) != UINT32_C(0xfedcba98)) return 5;
     if (dd_task_join(0, 0) != 0) return 6;
     return 42;
 }
