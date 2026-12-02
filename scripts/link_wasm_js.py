@@ -219,14 +219,22 @@ def js_ident(name, fallback="arg", reserved=JS_RESERVED):
     return cleaned or fallback
 
 
-def js_param_names(params):
-    used = set()
+JS_WRAPPER_RESERVED = frozenset({
+    "rt", "bytesTop", "__saved", "__bytesMark", "__failed", "__dest", "__raw", "__out",
+    "__allocBytes", "__utf8Dec", "__utf8Enc", "__hoistString", "__lowerString",
+    "__hoistFixedBytes", "__lowerFixedBytes", "BigInt", "DewTrapError", "TypeError",
+    "Uint8Array", "DataView", "ArrayBuffer", "Object",
+})
+
+
+def js_param_names(params, reserved=JS_WRAPPER_RESERVED):
+    used = set(reserved)
     names = []
     for i, p in enumerate(params):
         base = js_ident(p["name"], f"arg{i}")
         candidate = base
         suffix = 1
-        while candidate in used:
+        while candidate in used or re.fullmatch(r"__(?:lower|hoist)_(?:alloc_|arr_)?t\d+", candidate):
             candidate = f"{base}_{suffix}"
             suffix += 1
         used.add(candidate)
