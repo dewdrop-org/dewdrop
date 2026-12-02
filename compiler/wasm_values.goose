@@ -47,6 +47,9 @@ fn stack_first_operand(node: InstructionNode) -> bool {
 }
 
 fn stackable_integer_binary(node: InstructionNode) -> bool {
+    if node.op == ShiftLeft || node.op == ShiftRight {
+        return values[operand(node, 0)].ty != ByteType;
+    }
     if (node.op < Add || node.op > Multiply) && node.op != BitAnd && node.op != BitOr && node.op != BitXor {
         return false;
     }

@@ -472,6 +472,10 @@ def prepare(oracle, directory):
         "pub fn low(x:U64)->U32 { u32_low(x) }\n"
         "pub fn high(x:U64)->U32 { u32_high(x) }\n"
         "pub fn pack(a:U32,b:U32)->U64 { u32_pair(a,b) }\n"
+        "pub fn widen(a:U32)->U64 { u32_pair(a,0) }\n"
+        "pub fn zero_low(a:U32)->Bool { 0u32 == a }\n"
+        "pub fn zero_wide(a:U64)->Bool { a == 0u64 }\n"
+        "pub fn mix(a:U64)->U64 { (a << 13) ^ (a >> 7) }\n"
         "pub fn fixed()->U64 { u32_pair(4294967295,2147483648) }\n"
         "pub fn raw()->U32 { u32_high(18446744069414584320u64) }\n"
     )
