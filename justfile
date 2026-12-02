@@ -64,11 +64,11 @@ check-foundation *args:
 check-checked-runtime *args: build
     {{ quote(PYTHON) }} scripts/check_checked_runtime.py --bootstrap build/dewdrop {{ args }}
 
-check:
+check *args:
     {{ quote(PYTHON) }} scripts/check.py --goose {{ quote(GOOSE) }} --cc {{ quote(CC) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }} --wasm2wat {{ quote(WASM2WAT) }} \
         --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }} \
-        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }}
+        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }} {{ args }}
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
 
@@ -102,7 +102,33 @@ check-bootstrap: build
     {{ quote(PYTHON) }} scripts/check_bootstrap.py --goose {{ quote(GOOSE) }}
 
 self-host: build
-    {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output={{ quote(SELF_HOST_EXE) }}
+    stamp="$output.self-host-stamp"
+    stamp_tmp="$stamp.tmp"
+    spec="{{ SELF_HOST_PLATFORM }}|$output"
+    if [[ -x "$output" && -f "$stamp" && "$(command cat "$stamp")" == "$spec" ]]; then
+        outdated=false
+        for source in justfile build/dewdrop \
+            scripts/build_self_host.py scripts/link_native.py scripts/native_link.py \
+            scripts/checked_runtime.py scripts/link_checked_desktop.py \
+            scripts/debug_runtime_layout.py scripts/dwarf_elf.py scripts/dwarf_macho.py \
+            scripts/codeview.py scripts/windows_unwind.py scripts/package_link.py \
+            scripts/compiler_test_command.py scripts/self_host_matrix.py; do
+            if [[ -e "$source" && "$source" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]] && [[ -n "$(find self_host runtime -newer "$output" -print -quit)" ]]; then
+            outdated=true
+        fi
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
+    {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} "$output"
+    printf '%s\n' "$spec" > "$stamp_tmp"
+    mv "$stamp_tmp" "$stamp"
 
 # Run top-level Dew tests from the supplied package sources.
 [positional-arguments]

@@ -1,6 +1,7 @@
 """Compile, link and run standard library consumers on Linux and WASI."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import os
 from pathlib import Path
@@ -109,29 +110,32 @@ def main():
         network_fixtures = {"net", "http"}
         if network_fixtures.intersection(names) and args.wasi_sockets_adapter is None:
             parser.error("net and http require --wasi-sockets-adapter with the WASI Preview 1 command adapter")
-        for name in names:
+        def check_module(name):
+            mod_work = work / name
+            mod_work.mkdir()
             networking = name in network_fixtures
             link_flags = ("--wasi-sockets-adapter", args.wasi_sockets_adapter.resolve()) if networking else ()
             wasm_flags = ("-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y") if networking else ()
             status = 0 if networking else 42
+            messages = []
             with http_server() if name == "http" else nullcontext() as port:
                 source = FIXTURES / f"{name}.dew"
                 if port is not None:
-                    path = work / source.name
+                    path = mod_work / source.name
                     path.write_text(source.read_text().replace("HTTP_TEST_PORT", str(port)))
                     source = path
-                native = work / name
+                native = mod_work / name
                 obj = native.with_suffix(".o")
                 wasm_obj = native.with_suffix(".wasm")
-                command = work / f"{name}-wasi.wasm"
+                command = mod_work / f"{name}-wasi.wasm"
                 for target, output in (("x86_64", obj), ("wasm32-wasi", wasm_obj)):
                     with output.open("wb") as artifact:
                         run((compiler, f"-Dtarget={target}", source, *library_sources(name)), stdout=artifact)
                 run((sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, native))
                 run((sys.executable, ROOT / "scripts/link_wasm.py", wasm_obj, command, *link_flags))
-                run((native,), status=status, cwd=work, timeout=15)
-                run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=work, timeout=15)
-                print(f"{name}: passed on Linux x86-64 and WASI", flush=True)
+                run((native,), status=status, cwd=mod_work, timeout=15)
+                run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=mod_work, timeout=15)
+                messages.append(f"{name}: passed on Linux x86-64 and WASI")
                 if name == "collections":
                     trap_sources = (
                         FIXTURES / "deps/collections_traps.dew",
@@ -140,7 +144,8 @@ def main():
                         ROOT / "stdlib/deque.dew",
                         ROOT / "stdlib/heap.dew",
                     )
-                    for target_flags in ((), ("-Dtarget=wasm32-wasi",)):
+
+                    def run_trap_suite(target_flags):
                         res = subprocess.run(
                             (compiler, "test", *target_flags, *trap_sources),
                             cwd=ROOT,
@@ -155,7 +160,20 @@ def main():
                             )
                         if b"trap: array index out of bounds" not in res.stderr:
                             raise RuntimeError(f"collections trap suite did not emit bounds trap: {res.stderr!r}")
-                    print("collections: 14/14 corrupted-header trap tests verified on Linux x86-64 and WASI", flush=True)
+
+                    with ThreadPoolExecutor(max_workers=2) as trap_pool:
+                        trap_futures = [trap_pool.submit(run_trap_suite, tf) for tf in ((), ("-Dtarget=wasm32-wasi",))]
+                        for fut in trap_futures:
+                            fut.result()
+                    messages.append("collections: 14/14 corrupted-header trap tests verified on Linux x86-64 and WASI")
+            return messages
+
+        workers = min(len(names), max(1, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [(name, pool.submit(check_module, name)) for name in names]
+            for _, future in futures:
+                for line in future.result():
+                    print(line, flush=True)
 
         if args.check_wasi_compiler:
             artifact = work / "compiler.wasm"

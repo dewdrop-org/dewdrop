@@ -920,10 +920,14 @@ class Checker:
 
     def suite(self):
         self.run(self.args.goose, "check", "compiler/dewdrop.goose")
-        _, _, compiler_build = self.run(
-            self.args.goose, "build", "compiler/dewdrop.goose", "-O2", "-o", self.compiler,
-            measured=True,
-        )
+        if self.args.reuse_compiler:
+            shutil.copy2(self.args.reuse_compiler, self.compiler)
+            compiler_build = None
+        else:
+            _, _, compiler_build = self.run(
+                self.args.goose, "build", "compiler/dewdrop.goose", "-O2", "-o", self.compiler,
+                measured=True,
+            )
         self.args.runtime_bootstrap = self.compiler
         self.args.runtime_dew = None
         self.args.compiler_host = False
@@ -994,7 +998,12 @@ class Checker:
                 raise AssertionError(f"trap output did not match: {out!r} {err!r}")
 
         rebuilt = self.work / "dewdrop-rebuilt"
-        self.run(self.args.goose, "build", "compiler/dewdrop.goose", "-O2", "-o", rebuilt)
+        _, _, rebuilt_build = self.run(
+            self.args.goose, "build", "compiler/dewdrop.goose", "-O2", "-o", rebuilt,
+            measured=compiler_build is None,
+        )
+        if compiler_build is None:
+            compiler_build = rebuilt_build
         obj_again, _ = self.compile(FIXTURE, "repeat", "x86_64", rebuilt)
         exe_again, _ = self.link(obj_again, "repeat")
         wasm_again, _ = self.compile(FIXTURE, "repeat", "wasm32-unknown", rebuilt)
@@ -1129,6 +1138,8 @@ def main():
     parser.add_argument("--readelf", default="readelf")
     parser.add_argument("--llvm-mc", default="llvm-mc")
     parser.add_argument("--llvm-objcopy", default="llvm-objcopy")
+    parser.add_argument("--reuse-compiler", type=Path,
+                        help="reuse a prebuilt Goose bootstrap compiler for the first pass and still verify a fresh rebuild")
     args = parser.parse_args()
     BUILD.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dewdrop-check-", dir=BUILD) as directory:
