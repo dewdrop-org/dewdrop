@@ -49,7 +49,7 @@ def tls_server(work: Path):
 
         def serve():
             served = 0
-            while not stop.is_set() and served < 4:
+            while not stop.is_set() and served < 6:
                 try:
                     peer, _ = raw_listener.accept()
                 except socket.timeout:
@@ -61,15 +61,36 @@ def tls_server(work: Path):
                     try:
                         with ctx.wrap_socket(peer, server_side=True) as tls_peer:
                             data = tls_peer.recv(4096)
-                            if b"GET /hello" in data:
+                            if b"GET /chunked" in data:
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    b"Transfer-Encoding: chunked\r\n"
+                                    b"Connection: close\r\n\r\n"
+                                    b"6;ext=1\r\nhello-\r\n"
+                                    b"8\r\nchunked!\r\n"
+                                    b"0\r\nX-Trailer: ok\r\n\r\n"
+                                )
+                            elif b"GET /truncated" in data:
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    b"Content-Length: 20\r\n"
+                                    b"Connection: close\r\n\r\n"
+                                    b"short"
+                                )
+                            elif b"GET /hello" in data:
                                 body = b"hello-over-tls"
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                                    + body
+                                )
                             else:
                                 body = b"ok-stream"
-                            resp = (
-                                b"HTTP/1.1 200 OK\r\n"
-                                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
-                                + body
-                            )
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                                    + body
+                                )
                             tls_peer.sendall(resp)
                             served += 1
                     except ssl.SSLError:
