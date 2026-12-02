@@ -71,8 +71,27 @@ fn feature_condition() -> bool {
     return matched;
 }
 
+fn locality_group_byte(ch: u8, first: bool) -> bool {
+    return letter(ch) || digit(ch) || (!first && (ch == '.' || ch == '-'));
+}
+
+fn read_locality_directive() {
+    advance_token();
+    expect("(");
+    if lexer.current.kind != StringLiteral { fail(token_offset(), "expected a quoted locality group"); }
+    var group: u8[>..] = [];
+    let offset = token_offset();
+    decode_quoted_text(lexer.current, group);
+    if group.len == 0 || group.len > 64 { fail(offset, "locality group must be 1 to 64 bytes"); }
+    for ch, i in group {
+        if !locality_group_byte(ch, i == 0) { fail(offset, "invalid character in locality group"); }
+    }
+    advance_token();
+    expect(")");
+}
+
 fn declaration_head() -> bool {
-    return lexer.current.kind == Feature || at("fn") || at("pub") || at("export") ||
+    return lexer.current.kind == Feature || lexer.current.kind == Locality || at("fn") || at("pub") || at("export") ||
         at("recursive") || at("callback") || at("extern") || at("struct") || at("enum") ||
         at("type") || at("impl") || at("record") || at("root") ||
         (at("test") && lexer.next.kind == StringLiteral);
@@ -82,21 +101,33 @@ fn declaration_head() -> bool {
 // its signature and body never reach the parser or the declaration index.
 fn skip_feature_declaration() {
     var braced = true;
+    var had_locality = false;
+    if lexer.current.kind == Locality {
+        read_locality_directive();
+        had_locality = true;
+    }
     accept("pub");
     if accept("extern") {
+        if had_locality { fail(token_offset(), "#locality cannot apply to extern declarations"); }
         braced = lexer.current.kind == StringLiteral;
         if !braced {
             accept("callback");
             expect("fn");
         } else { advance_token(); }
     } else {
-        if at("type") || at("root") { braced = false; }
-        else if at("export") || at("callback") || at("recursive") {
+        if at("type") || at("root") {
+            if had_locality { fail(token_offset(), "#locality requires a function declaration"); }
+            braced = false;
+        } else if at("export") || at("callback") || at("recursive") {
+            let is_export = at("export");
+            if had_locality && at("callback") { fail(token_offset(), "#locality requires a function declaration"); }
             advance_token();
+            if is_export { accept("recursive"); }
             expect("fn");
             skip_feature_extent(true, false);
             return;
-        } else if (!declaration_head() && !at("test")) || lexer.current.kind == Feature {
+        } else if (!declaration_head() && !at("test")) || lexer.current.kind == Feature ||
+                  lexer.current.kind == Locality || (had_locality && !at("fn")) {
             fail(token_offset(), "expected a declaration after #feature");
         }
         advance_token();
@@ -125,10 +156,10 @@ fn skip_feature_extent(braced: bool, field: bool) {
             }
             if !braced && accept(";") { return; }
             if braced {
-                if lexer.current.kind == Feature || (new_line() && declaration_head()) {
+                if lexer.current.kind == Feature || lexer.current.kind == Locality || (new_line() && declaration_head()) {
                     fail(token_offset(), "expected a declaration body after #feature");
                 }
-            } else if lexer.current.kind == Feature ||
+            } else if lexer.current.kind == Feature || lexer.current.kind == Locality ||
                       (new_line() && !continued &&
                        !(at("(") || at("[") || at("<") || at("=") || at("->") || at(":") || at(".") ||
                          (field && at("@")))) {

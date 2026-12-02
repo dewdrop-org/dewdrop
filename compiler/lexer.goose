@@ -6,6 +6,7 @@ let StringLiteral = 5;
 let BytesLiteral = 6;
 let FloatLiteral = 7;
 let Feature = 8;
+let Locality = 9;
 
 struct Token {
     start: i64, end: i64, kind: i64, line_break: bool = false
@@ -67,6 +68,11 @@ fn lexeme(start: i64, limit: i64) -> Token {
        token_matches(Token { start: start + 1, end: start + 8, kind: Identifier }, "feature") &&
        (start + 8 == limit || (!letter(source_byte(start + 8)) && !digit(source_byte(start + 8)))) {
         return Token { start: start, end: start + 8, kind: Feature };
+    }
+    if c == '#' && limit - start >= 9 &&
+       token_matches(Token { start: start + 1, end: start + 9, kind: Identifier }, "locality") &&
+       (start + 9 == limit || (!letter(source_byte(start + 9)) && !digit(source_byte(start + 9)))) {
+        return Token { start: start, end: start + 9, kind: Locality };
     }
     let byte_string = c == 'b' && end < limit && source_byte(end) == '"';
     if c == '"' || byte_string {
