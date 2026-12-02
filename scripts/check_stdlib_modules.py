@@ -54,6 +54,8 @@ def http_server():
         (b"GET", b"", (b"HTTP/1.0 202 Accepted\r\nCONTENT-LENGTH: 02\r\ncontent-length:\t2 \t\r\n\r\nYZ",)),
         (b"GET", b"", (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ChUnKeD\r\n\r\n1\r\nx\r\n0\r\ninvalid trailer\r\n\r\n",)),
         (b"GET", b"", (b"HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n",)),
+        (b"GET", b"", (b"HTTP/1.1 205 Reset Content\r\nContent-Length: 10\r\n\r\n",)),
+        (b"GET", b"", (b"HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n",)),
     )
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
