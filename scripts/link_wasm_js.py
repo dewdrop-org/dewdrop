@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -54,11 +55,21 @@ BRIDGE_HELPERS = (
 )
 
 JS_RESERVED = {
-    "await", "break", "case", "catch", "class", "const", "continue", "debugger",
-    "default", "delete", "do", "else", "enum", "export", "extends", "false",
-    "finally", "for", "function", "if", "import", "in", "instanceof", "let",
-    "new", "null", "return", "super", "switch", "this", "throw", "true", "try",
-    "typeof", "var", "void", "while", "with", "yield",
+    "arguments", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+    "default", "delete", "do", "else", "enum", "eval", "export", "extends", "false",
+    "finally", "for", "function", "if", "implements", "import", "in", "instanceof", "interface",
+    "let", "new", "null", "package", "private", "protected", "public", "return", "static",
+    "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while",
+    "with", "yield",
+}
+
+TS_TYPE_RESERVED = JS_RESERVED | {
+    "any", "bigint", "boolean", "never", "number", "object", "string", "symbol", "undefined", "unknown",
+    "DewTrapError", "WasmSource", "DewImports", "DewExports", "InstantiateOptions",
+}
+
+JS_TOP_LEVEL_RESERVED = JS_RESERVED | {
+    "memory", "instantiate", "DewTrapError", "__defaultInstance",
 }
 
 
@@ -195,32 +206,59 @@ def is_esm_specifier(namespace):
     return namespace.startswith(("./", "../", "/", "node:", "http://", "https://", "@"))
 
 
-def js_ident(name, fallback="arg"):
+def is_plain_js_ident(name):
+    return bool(re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", name)) and name not in JS_RESERVED
+
+
+def js_ident(name, fallback="arg", reserved=JS_RESERVED):
     cleaned = re.sub(r"[^A-Za-z0-9_$]", "_", name)
     if not cleaned or cleaned[0].isdigit():
         cleaned = f"_{cleaned}"
-    if cleaned in JS_RESERVED:
+    if cleaned in reserved:
         return f"_{cleaned}"
     return cleaned or fallback
 
 
 def assign_ts_type_names(types):
-    counts = {}
-    for tid, tdef in types.items():
+    used = set(TS_TYPE_RESERVED)
+    raw_counts = {}
+    for tdef in types.values():
         if tdef["kind"] in ("struct", "enum"):
-            counts[tdef["name"]] = counts.get(tdef["name"], 0) + 1
+            base = js_ident(tdef["name"], "Type", TS_TYPE_RESERVED)
+            raw_counts[base] = raw_counts.get(base, 0) + 1
     seen = {}
     names = {}
     for tid, tdef in types.items():
         if tdef["kind"] in ("struct", "enum"):
-            base = tdef["name"]
-            if counts[base] == 1:
-                names[tid] = base
+            base = js_ident(tdef["name"], "Type", TS_TYPE_RESERVED)
+            if raw_counts[base] == 1 and base not in used:
+                candidate = base
             else:
                 idx = seen.get(base, 0) + 1
+                candidate = f"{base}_{idx}"
+                while candidate in used:
+                    idx += 1
+                    candidate = f"{base}_{idx}"
                 seen[base] = idx
-                names[tid] = f"{base}_{idx}"
+            used.add(candidate)
+            names[tid] = candidate
     return names
+
+
+def assign_top_level_export_names(exports_list):
+    used = set(JS_TOP_LEVEL_RESERVED)
+    mapping = {}
+    for exp in exports_list:
+        raw = exp["name"]
+        base = js_ident(raw, "fn", JS_TOP_LEVEL_RESERVED)
+        candidate = base
+        idx = 2
+        while candidate in used:
+            candidate = f"{base}_{idx}"
+            idx += 1
+        used.add(candidate)
+        mapping[raw] = candidate
+    return mapping
 
 
 def ts_type(tid, types, ts_names, *, input_pos=False):
@@ -740,7 +778,8 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     for exp in abi["exports"]:
         pnames = [js_ident(p["name"], f"arg{i}") for i, p in enumerate(exp["params"])]
         ret_agg = is_aggregate(exp["result"], types)
-        js.append(f"    {exp['name']}({', '.join(pnames)}) {{")
+        prop_name = exp["name"] if is_plain_js_ident(exp["name"]) else json.dumps(exp["name"])
+        js.append(f"    {prop_name}({', '.join(pnames)}) {{")
         js.append("      const __saved = rt.__dew_js_enter();")
         if has_bytes:
             js.append("      const __bytesMark = bytesTop;")
@@ -768,12 +807,18 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     js.append("  };")
     js.append("}")
 
+    top_export_names = assign_top_level_export_names(abi["exports"])
     if emit_top_level:
         js.append("")
         js.append("const __defaultInstance = await instantiate();")
         js.append("export const memory = __defaultInstance.memory;")
         for exp in abi["exports"]:
-            js.append(f"export const {exp['name']} = __defaultInstance.{exp['name']};")
+            raw = exp["name"]
+            binding = top_export_names[raw]
+            if is_plain_js_ident(raw):
+                js.append(f"export const {binding} = __defaultInstance.{raw};")
+            else:
+                js.append(f"export const {binding} = __defaultInstance[{json.dumps(raw)}];")
 
     # --- Build TypeScript .d.ts ---
     dts = []
@@ -839,7 +884,8 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
             for i, p in enumerate(exp["params"])
         )
         rstr = ts_type(exp["result"], types, ts_names)
-        dts.append(f"  {exp['name']}({pstr}): {rstr};")
+        prop_name = exp["name"] if is_plain_js_ident(exp["name"]) else json.dumps(exp["name"])
+        dts.append(f"  {prop_name}({pstr}): {rstr};")
     dts.append("}")
     dts.append("")
 
@@ -859,7 +905,9 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         dts.append("")
         dts.append("export const memory: WebAssembly.Memory;")
         for exp in abi["exports"]:
-            dts.append(f"export const {exp['name']}: DewExports[{json.dumps(exp['name'])}];")
+            raw = exp["name"]
+            binding = top_export_names[raw]
+            dts.append(f"export const {binding}: DewExports[{json.dumps(raw)}];")
 
     return "\n".join(js) + "\n", "\n".join(dts) + "\n"
 
@@ -883,8 +931,15 @@ def link_js(args):
     abi = parse_js_abi(app)
     wasm_out, js_out, dts_out = resolve_output_paths(args.output)
     providers, _ = resolve_providers(app, args)
-    protect_output(wasm_out, (args.module, args.lockfile, runtime_compiler(args),
-                              *(module for _, module in args.link_module), *providers.values()))
+    protected_inputs = (
+        args.module, args.lockfile, runtime_compiler(args),
+        *(module for _, module in args.link_module), *providers.values(),
+    )
+    resolved_outputs = [p.resolve() for p in (wasm_out, js_out, dts_out)]
+    if len(set(resolved_outputs)) != 3:
+        raise ValueError("wasm32-js output paths collide with each other")
+    for out_path in (wasm_out, js_out, dts_out):
+        protect_output(out_path, protected_inputs)
     wasm_out.parent.mkdir(parents=True, exist_ok=True)
 
     user_exports = {e["name"] for e in abi["exports"]}
@@ -948,13 +1003,32 @@ def link_js(args):
             if mod in internal or kind != 0:
                 raise ValueError(f"unresolved internal wasm32-js import {mod}.{name}")
 
-        wasm_out.write_bytes(linked_bytes)
-
     js_text, dts_text = generate_js_and_dts(
         abi, wasm_out.name, esm_map, top_level_await=not args.no_top_level_await,
     )
-    js_out.write_text(js_text, encoding="utf-8")
-    dts_out.write_text(dts_text, encoding="utf-8")
+    # Stage all three outputs in the destination directory before replacing atomically.
+    staged = []
+    try:
+        for target_path, payload in (
+            (wasm_out, linked_bytes),
+            (js_out, js_text.encode("utf-8")),
+            (dts_out, dts_text.encode("utf-8")),
+        ):
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", dir=target_path.parent)
+            tmp_path = Path(tmp_name)
+            staged.append((tmp_path, target_path))
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(payload)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+        for tmp_path, target_path in staged:
+            os.replace(tmp_path, target_path)
+    except BaseException:
+        for tmp_path, _ in staged:
+            tmp_path.unlink(missing_ok=True)
+        raise
     return wasm_out, js_out, dts_out
 
 

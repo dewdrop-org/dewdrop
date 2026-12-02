@@ -442,6 +442,49 @@ def main():
         )
         subprocess.run(["wasm-validate", str(work / "deep.wasm")], check=True)
 
+        # 8. Regression: JS/TS reserved export & struct names must emit valid ESM and .d.ts
+        reserved_src = work / "reserved_names.dew"
+        reserved_src.write_text(
+            "struct interface { value: U32 }\n"
+            "pub fn class(x: interface) -> interface { interface::{ value: x.value + 1u32 } }\n"
+            "pub fn default(x: U32) -> U32 { x + 2u32 }\n"
+            "pub fn delete(x: U32) -> U32 { x + 3u32 }\n"
+            "pub fn yield(x: U32) -> U32 { x + 4u32 }\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+             "--compiler", str(compiler), "-o", str(work / "reserved.mjs"), str(reserved_src)],
+            cwd=ROOT, check=True,
+        )
+        reserved_dts = (work / "reserved.d.ts").read_text(encoding="utf-8")
+        assert "export interface _interface {" in reserved_dts, reserved_dts
+        assert 'export const _class: DewExports["class"];' in reserved_dts, reserved_dts
+        assert 'export const _default: DewExports["default"];' in reserved_dts, reserved_dts
+        reserved_check = work / "check_reserved.mjs"
+        reserved_check.write_text(
+            'import assert from "node:assert/strict";\n'
+            'import { _class, _default, _delete, _yield, instantiate } from "./reserved.mjs";\n'
+            'assert.deepEqual(_class({ value: 41 }), { value: 42 });\n'
+            'assert.equal(_default(10), 12);\n'
+            'assert.equal(_delete(10), 13);\n'
+            'assert.equal(_yield(10), 14);\n'
+            'const inst = await instantiate();\n'
+            'assert.deepEqual(inst["class"]({ value: 1 }), { value: 2 });\n',
+            encoding="utf-8",
+        )
+        subprocess.run(["node", str(reserved_check)], cwd=work, check=True)
+
+        # 9. Regression: link_wasm_js must reject js_out aliasing an input file
+        alias_mod = work / "alias_input.mjs"
+        alias_mod.write_bytes(subprocess.check_output([str(compiler), "-Dtarget=wasm32-js", str(reserved_src)]))
+        alias_res = subprocess.run(
+            [sys.executable, str(ROOT / "scripts/link_wasm_js.py"),
+             "--compiler", str(compiler), str(alias_mod), str(alias_mod)],
+            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        assert alias_res.returncode != 0, "link_wasm_js must reject js_out aliasing input module"
+
 
 if __name__ == "__main__":
     main()
