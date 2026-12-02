@@ -3,6 +3,7 @@
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
+ENV MISE_CONFIG_DIR=/etc/mise
 ENV MISE_DATA_DIR=/opt/mise
 ENV MISE_CACHE_DIR=/tmp/mise-cache
 ENV DEW_WASI_SOCKETS_ADAPTER=/opt/dew-tools/wasi-adapter.wasm
@@ -51,11 +52,12 @@ RUN set -eux; \
       "https://github.com/bytecodealliance/wasmtime/releases/download/v39.0.0/wasi_snapshot_preview1.command.wasm"; \
     printf '%s  %s\n' '739efea30214660695b7a1e97ece162a79dc111ca280366263a985a5483605b4' /opt/dew-tools/wasi-adapter.wasm | sha256sum --check
 
-COPY .mise.toml /opt/dew-tools/.mise.toml
+COPY .mise.toml /etc/mise/config.toml
 RUN --mount=type=secret,id=github_token \
     set -eux; \
     if [ -f /run/secrets/github_token ]; then export GITHUB_TOKEN="$(cat /run/secrets/github_token)"; fi; \
     curl --fail --location --retry 3 https://mise.run | MISE_INSTALL_PATH=/usr/local/bin/mise sh; \
-    mise trust /opt/dew-tools/.mise.toml; \
-    cd /opt/dew-tools && mise install; \
+    mise trust /etc/mise/config.toml; \
+    mise install; \
+    mise reshim; \
     rm -rf /tmp/mise-cache
