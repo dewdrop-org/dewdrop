@@ -192,6 +192,9 @@ check-ll-dew-b: self-host
 check-wasm-js: self-host
     {{ quote(PYTHON) }} scripts/check_wasm_js.py
 
+check-wide-params: self-host language-service
+    {{ quote(PYTHON) }} scripts/check_wide_params.py
+
 language-service: self-host
     {{ quote(PYTHON) }} scripts/build_language_service.py
 

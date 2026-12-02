@@ -47,6 +47,8 @@ const DIAGNOSTIC_MESSAGES = {
   12: ['E012', 'Unknown field or variant on type'],
   13: ['E013', 'Unexpected closing delimiter'],
   14: ['E014', 'Unsupported scalar type (Dew supports U8, I32, U32, I64, U64, F32, F64, Bool, Unit)'],
+  15: ['W001', 'Too many arguments for your chosen target will cause function arguments to spill. Please consider using up to 6 parameters for this function.'],
+  16: ['E015', 'Functions support at most 32 parameters'],
 };
 
 const BUILTIN_COMPLETIONS = {
