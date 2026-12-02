@@ -1,12 +1,28 @@
 # Getting Started with Dewdrop
 
-This guide walks you through building the self-hosted Dew compiler, writing and running your first native and WebAssembly programs, organizing multi-file projects, and running built-in tests.
+> Looking for the ultra-short quickstart? See the top-level **[GETTING_STARTED.md](../../GETTING_STARTED.md)**.
+
+This guide walks you through installing or building the self-hosted Dew compiler, writing and running your first native, WebAssembly, and JavaScript/TypeScript programs, organizing multi-file projects, formatting code, and running built-in tests and benchmarks.
 
 ---
 
-## 1. Prerequisites & Building the Compiler
+## 1. Installing or Building the Compiler
 
-### Using `mise` (recommended)
+### Quick install (macOS, Linux & Windows)
+
+**macOS & Linux:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+```
+
+The installer detects your platform (`linux-x86_64`, `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`), verifies the compiler binary, and adds `dew` to your `PATH`. Pass `--from-source` (macOS/Linux) or `$env:DEW_FROM_SOURCE = "1"` (Windows) to build straight from GitHub source.
+
+### Building from a git checkout (`mise` recommended)
 
 The repository pins its toolchain in [`.mise.toml`](../../.mise.toml). If you have [`mise`](https://mise.jdx.dev/) installed:
 
@@ -15,12 +31,12 @@ mise trust
 mise install
 ```
 
-### Manual setup
+### Manual source prerequisites
 
-To build and link programs from source, you need:
-- **Goose v2026.4**, a C compiler (`gcc` or `clang`), `bash`, and [`just`](https://github.com/casey/just) (to build the bootstrap compiler)
+To build and link programs from a checkout without `mise`, you need:
+- **Goose v2026.4**, a C compiler (`gcc` or `clang`), `bash`, and [`just`](https://github.com/casey/just) (to build the stage-1 bootstrap compiler)
 - **Python 3.11+**, **Clang**, and **LLD** (to link native executables and compile runtime assembly)
-- **WABT** (`wat2wasm`, `wasm-validate`), **Binaryen 133** (`wasm-merge`, `wasm-opt`), and **Wasmtime** (to link and run WebAssembly/WASI commands)
+- **WABT** (`wat2wasm`, `wasm-validate`), **Binaryen 133** (`wasm-merge`, `wasm-opt`), **`wasm-tools`**, and **Wasmtime 39.0.0** (to link and run WebAssembly/WASI/WASI 0.2 commands)
 
 ### Build the self-hosted compiler
 
@@ -31,10 +47,10 @@ just self-host
 ```
 
 This builds two compiler binaries:
-1. `build/dewdrop` — the **Goose bootstrap compiler** (written in `compiler/*.goose`), used to compile the first stage.
-2. `build/dewdrop-dew` — the **self-hosted Dew compiler** (written in `self_host/*.dew`), linked as a standalone native executable.
+1. `build/dewdrop` — the **Goose bootstrap compiler** (written in `compiler/*.goose`), used to compile stage 1.
+2. `build/dewdrop-dew` — the **self-hosted Dew compiler** (40 files in `self_host/*.dew`), linked as a standalone native executable.
 
-> **Tip:** Add the repository root to your `PATH` (or invoke `./dew`) so you can run the `dew` CLI directly. Release archives ship the `dew` wrapper alongside the compiled `dewdrop` binary.
+> **Tip:** Add the repository root to your `PATH` (or invoke `./dew`) so you can run the `dew` CLI directly. Release archives ship the `dew` wrapper (and `dew.cmd` on Windows) alongside `dewdrop`.
 
 ---
 
@@ -71,9 +87,9 @@ echo $?   # prints 42
 
 Notice what `link_native.py` produced on Linux: a **static, libc-free executable** backed by Dew's own checked runtime (which is itself compiled from freestanding Dew).
 
-For other native hosts, replace `linux-x86_64` with `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`, and pass `-Dtarget=aarch64` if cross-compiling from x86-64.
+For other native hosts, replace `linux-x86_64` with `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`, and pass `-Dtarget=aarch64` or `-Dtarget=riscv64` if cross-compiling from x86-64.
 
-### Compile and run as WebAssembly (WASI)
+### Compile and run as WebAssembly (WASI or JavaScript ESM)
 
 Compile the exact same source file to WASI Preview 1 and link it into a runnable command:
 
@@ -82,6 +98,14 @@ Compile the exact same source file to WASI Preview 1 and link it into a runnable
 python3 scripts/link_wasm.py build/hello.wasm build/hello-wasi.wasm
 wasmtime run -W multi-memory=y build/hello-wasi.wasm
 echo $?   # prints 42
+```
+
+*(Pass `--wasi2` to `scripts/link_wasm.py` to emit a pure adapter-free WASI 0.2 component.)*
+
+Or build a ready-to-import **JavaScript / TypeScript ESM bundle** (`.wasm` + `.mjs` + `.d.ts`) in one command:
+
+```sh
+./dew build -Dtarget=wasm-js -o build/hello-js hello.dew
 ```
 
 > **Note:** Dew's WebAssembly output uses the Wasm multi-memory proposal (`-W multi-memory=y` in Wasmtime) to keep application memories, scratch storage, and runtime metadata isolated.
@@ -131,7 +155,7 @@ How multi-file compilation works:
 - All top-level declarations across all supplied files share **one flat package scope**.
 - **Declaration order does not matter**—functions and types in `main.dew` can freely call private or public functions declared in `math.dew`, and vice versa.
 - Top-level names must be unique across the joined files.
-- Calls to external native libraries, Wasm host imports, or locked packages use [`extern` blocks](06-testing-targets-and-ffi.md#4-foreign-functions-extern).
+- Calls to external native libraries, Wasm host imports, or locked packages use [`extern` blocks](06-testing-targets-and-ffi.md#5-foreign-functions-extern).
 
 ---
 
@@ -172,27 +196,46 @@ test 'clamp keeps values in range' ... ok
 
 Key testing workflows:
 - **Zero-config project discovery:** Running `dew test` with no file arguments walks up to the nearest `dew.json` (or uses the current directory) and automatically loads `src/**/*.dew` (or `*.dew` if there is no `src/`) plus `tests/**/*.dew`.
-- **Run tests in WebAssembly:** `./dew test -Dtarget=wasm32-wasi clamp.dew` (uses Wasmtime by default, or pass `-Druntime=slipstream` for Slipstream).
+- **Run tests in WebAssembly:** `./dew test -Dtarget=wasm32-wasi clamp.dew` (WASI Preview 1 via Wasmtime), `./dew test -Dtarget=wasm32-wasip2 clamp.dew` (adapter-free WASI 0.2), or `-Druntime=slipstream` for Slipstream.
 - **Direct compiler invocation:** On Linux and macOS, `build/dewdrop-dew test ...` also invokes the test runner directly.
 - **How failures work:** `assert(false)`—or any runtime trap such as division by zero or out-of-bounds indexing—terminates that test process with exit code `70`. Each test runs in its own fresh process, so one failing test never poisons the rest of the suite.
-- **Zero cost in normal builds:** Regular builds recognize `test "..." { ... }` blocks and skip their bodies completely.
+- **Zero cost in normal builds:** Regular builds recognize `test "..." { ... }` and `bench "..." { ... }` blocks and skip their bodies completely.
 
 ---
 
-## 6. Two Compilers: Self-Hosted vs. Bootstrap
+## 6. Formatting & Benchmarking (`dew fmt` & `dew bench`)
+
+Dewdrop also ships a zero-AST streaming formatter and a statistical benchmark runner:
+
+```sh
+# Format files in place (or verify formatting in CI with --check)
+./dew fmt hello.dew
+./dew fmt --check src/
+
+# Run top-level `bench "name" { ... }` blocks (use `black_box(x)` to prevent constant folding)
+./dew bench hello.dew
+./dew bench --save baseline.json hello.dew
+./dew bench --compare baseline.json hello.dew
+```
+
+*(From a source checkout, build the native formatter binary once with `just fmt-bin`; otherwise `dew fmt` falls back to the Wasm-JS formatter under Node.js.)*
+
+---
+
+## 7. Two Compilers: Self-Hosted vs. Bootstrap
 
 While exploring the repository, you will see two binaries in `build/`:
 
 | Binary | Source | Primary Role | CLI Style |
 | --- | --- | --- | --- |
-| `build/dewdrop-dew` (via `./dew`) | `self_host/*.dew` | **Primary Dew compiler.** Supports multi-file inputs, `spawn`/`join`, `test` / `--test`, stdin, x86-64, AArch64, and Wasm. | `./dew [OPTIONS] [SOURCE ...] > output` |
-| `build/dewdrop` | `compiler/*.goose` | **Goose bootstrap compiler.** Used to bootstrap stage 1, emit `riscv64`, run `--check`, and compile legacy Stage-0 / `impl` fixtures. | `build/dewdrop [OPTIONS] SOURCE OUTPUT` |
+| `build/dewdrop-dew` (via `./dew`) | `self_host/*.dew` (40 files) | **Primary Dew compiler.** Multi-file inputs or stdin, `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (+ `-fp16`), up to 32 parameters, `spawn`/`join`, `--test`, `--bench`, `--debug-info`. | `./dew [OPTIONS] [SOURCE ...] > output` |
+| `build/dewdrop` | `compiler/*.goose` | **Goose bootstrap compiler.** Used to bootstrap stage 1, run `--check`, and compile legacy Stage-0 / `impl` / `for` fixtures. | `build/dewdrop [OPTIONS] SOURCE OUTPUT` |
 
 As a Dew user, **prefer `./dew` (`build/dewdrop-dew`)** for everyday development. See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md#6-bootstrap-vs-self-hosted-compiler) for the exact feature comparison between the two front ends.
 
 ---
 
-## 7. Quick CLI Reference
+## 8. Quick CLI Reference
 
 ```sh
 # Compile one or more files to a native object (defaults to host architecture)
@@ -204,8 +247,12 @@ As a Dew user, **prefer `./dew` (`build/dewdrop-dew`)** for everyday development
 # Select an explicit target
 ./dew -Dtarget=x86_64 main.dew > app.o
 ./dew -Dtarget=aarch64 main.dew > app.o
+./dew -Dtarget=riscv64 main.dew > app.o
 ./dew -Dtarget=wasm32-wasi main.dew > app.wasm
 ./dew -Dtarget=wasm32-unknown main.dew > app.wasm
+
+# Build a JavaScript / TypeScript ESM bundle (.wasm + .mjs + .d.ts)
+./dew build -Dtarget=wasm-js -o dist/app main.dew
 
 # Enable FP16 SIMD profiles (append -fp16)
 ./dew -Dtarget=x86_64-fp16 main.dew > app.o
@@ -213,9 +260,12 @@ As a Dew user, **prefer `./dew` (`build/dewdrop-dew`)** for everyday development
 # Pass custom feature flags or override OS
 ./dew -Dtarget=aarch64 -Dos=macos -Dmode=fast main.dew > app.o
 
-# Run tests natively or under WASI
+# Format, test, and benchmark
+./dew fmt main.dew
 ./dew test
 ./dew test -Dtarget=wasm32-wasi app.dew stdlib/bytes.dew
+./dew test -Dtarget=wasm32-wasip2 app.dew stdlib/io.dew stdlib/fs.dew stdlib/bytes.dew stdlib/types.dew
+./dew bench
 ```
 
 **Next:** [A Tour of Dew →](02-language-tour.md)

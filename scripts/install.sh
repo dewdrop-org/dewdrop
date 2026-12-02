@@ -1,0 +1,420 @@
+#!/usr/bin/env sh
+# Dewdrop cross-platform installer for macOS and Linux.
+#
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
+#
+# Options (pass after `sh -s --` or via environment variables):
+#   -v, --version TAG       Install a specific release tag (default: latest) [DEW_VERSION]
+#   -d, --dir PATH          Install directory (default: ~/.dewdrop)          [DEW_INSTALL_DIR]
+#       --archive PATH      Install from a local dewdrop-*.zip archive       [DEW_ARCHIVE]
+#       --from-source       Clone and build from source with mise + just     [DEW_FROM_SOURCE=1]
+#       --no-modify-path    Do not edit shell profile files                  [DEW_NO_MODIFY_PATH=1]
+#   -h, --help              Show this help text
+
+set -eu
+
+DEW_REPO="${DEW_REPO:-jtenner/dewdrop}"
+DEW_VERSION="${DEW_VERSION:-latest}"
+DEW_INSTALL_DIR="${DEW_INSTALL_DIR:-$HOME/.dewdrop}"
+DEW_ARCHIVE="${DEW_ARCHIVE:-}"
+DEW_FROM_SOURCE="${DEW_FROM_SOURCE:-0}"
+DEW_NO_MODIFY_PATH="${DEW_NO_MODIFY_PATH:-0}"
+
+# --- Styling (auto-disabled when not a TTY or NO_COLOR is set) ---
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RESET="$(printf '\033[0m')"
+    C_BOLD="$(printf '\033[1m')"
+    C_DIM="$(printf '\033[2m')"
+    C_CYAN="$(printf '\033[36m')"
+    C_BLUE="$(printf '\033[34m')"
+    C_GREEN="$(printf '\033[32m')"
+    C_YELLOW="$(printf '\033[33m')"
+    C_RED="$(printf '\033[31m')"
+else
+    C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_BLUE="" C_GREEN="" C_YELLOW="" C_RED=""
+fi
+
+print_banner() {
+    printf '\n'
+    printf '  %s    /\\     %s%sDewdrop%s %s— Self-Hosted AOT Compiler for Dew%s\n' \
+        "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf '  %s   /  \\    %s%sDirect-to-SSA • Zero GC • Native & WebAssembly%s\n' \
+        "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf '  %s  (    )   %s%shttps://github.com/%s%s\n' \
+        "$C_BLUE" "$C_RESET" "$C_DIM" "$DEW_REPO" "$C_RESET"
+    printf '  %s   `--'\''    %s\n\n' "$C_BLUE" "$C_RESET"
+}
+
+step()  { printf '%s==>%s %s%s%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"; }
+info()  { printf '    %s%s%s\n' "$C_DIM" "$1" "$C_RESET"; }
+ok()    { printf '  %s[ok]%s %s\n' "$C_GREEN" "$C_RESET" "$1"; }
+warn()  { printf '  %s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2; }
+fail()  { printf '  %s[error]%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Dewdrop installer for macOS and Linux
+
+Usage:
+  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh -s -- [OPTIONS]
+
+Options:
+  -v, --version TAG       Install a specific release tag (default: latest)
+  -d, --dir PATH          Install directory (default: ~/.dewdrop)
+      --archive PATH      Install from a local dewdrop-*.zip archive
+      --from-source       Clone and build Dewdrop from source (requires git, mise/goose, just)
+      --no-modify-path    Skip updating shell profile PATH configuration
+  -h, --help              Show this help message
+
+Environment variables:
+  DEW_INSTALL_DIR         Override default install directory (~/.dewdrop)
+  DEW_VERSION             Override release tag (default: latest)
+  DEW_ARCHIVE             Path to a local release archive (.zip)
+  DEW_FROM_SOURCE=1       Build from source instead of downloading a release archive
+  DEW_NO_MODIFY_PATH=1    Skip shell PATH modification
+  DEW_REPO                Override GitHub repository (default: jtenner/dewdrop)
+  NO_COLOR=1              Disable ANSI color output
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -v|--version)
+                [ "$#" -ge 2 ] || fail "Missing value for $1"
+                DEW_VERSION="$2"
+                shift 2
+                ;;
+            -d|--dir)
+                [ "$#" -ge 2 ] || fail "Missing value for $1"
+                DEW_INSTALL_DIR="$2"
+                shift 2
+                ;;
+            --archive)
+                [ "$#" -ge 2 ] || fail "Missing value for $1"
+                DEW_ARCHIVE="$2"
+                shift 2
+                ;;
+            --from-source)
+                DEW_FROM_SOURCE=1
+                shift
+                ;;
+            --no-modify-path)
+                DEW_NO_MODIFY_PATH=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                fail "Unknown option: $1 (pass --help for usage)"
+                ;;
+        esac
+    done
+}
+
+detect_platform() {
+    os_raw="$(uname -s 2>/dev/null || printf 'unknown')"
+    arch_raw="$(uname -m 2>/dev/null || printf 'unknown')"
+
+    case "$os_raw" in
+        Linux*)  PLATFORM_OS="linux" ;;
+        Darwin*) PLATFORM_OS="macos" ;;
+        MINGW*|MSYS*|CYGWIN*)
+            fail "Detected Windows shell ($os_raw). Use PowerShell instead:
+    irm https://raw.githubusercontent.com/$DEW_REPO/master/scripts/install.ps1 | iex"
+            ;;
+        *) fail "Unsupported operating system: $os_raw" ;;
+    esac
+
+    # Prefer native arm64 on Apple Silicon even when invoked under Rosetta 2.
+    if [ "$PLATFORM_OS" = "macos" ] && [ "$arch_raw" = "x86_64" ]; then
+        if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || printf '0')" = "1" ]; then
+            arch_raw="arm64"
+        fi
+    fi
+
+    case "$arch_raw" in
+        x86_64|amd64)   PLATFORM_ARCH="x86_64" ;;
+        aarch64|arm64)  PLATFORM_ARCH="aarch64" ;;
+        riscv64)        PLATFORM_ARCH="riscv64" ;;
+        *) fail "Unsupported CPU architecture: $arch_raw" ;;
+    esac
+
+    PLATFORM="${PLATFORM_OS}-${PLATFORM_ARCH}"
+}
+
+download_file() {
+    url="$1"
+    dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 3 --connect-timeout 15 -o "$dest" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$dest" "$url"
+    else
+        fail "Neither curl nor wget is installed. Please install curl and retry."
+    fi
+}
+
+fetch_text() {
+    url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 15 -H "Accept: application/vnd.github+json" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO- "$url"
+    else
+        fail "Neither curl nor wget is installed. Please install curl and retry."
+    fi
+}
+
+extract_zip() {
+    zip_path="$1"
+    dest_dir="$2"
+    mkdir -p "$dest_dir"
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -q -o "$zip_path" -d "$dest_dir"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -m zipfile -e "$zip_path" "$dest_dir"
+    elif command -v bsdtar >/dev/null 2>&1; then
+        bsdtar -xf "$zip_path" -C "$dest_dir"
+    else
+        fail "Could not extract archive: install unzip or python3 and retry."
+    fi
+}
+
+verify_sha256() {
+    file_path="$1"
+    expected="$2"
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$file_path" | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+    else
+        warn "Neither sha256sum nor shasum found; skipping checksum verification."
+        return 0
+    fi
+    if [ "$actual" != "$expected" ]; then
+        fail "Checksum mismatch for $(basename "$file_path"): expected $expected, got $actual"
+    fi
+    ok "SHA-256 checksum verified"
+}
+
+resolve_release_asset() {
+    asset_name="dewdrop-${PLATFORM}.zip"
+    if [ "$DEW_VERSION" = "latest" ]; then
+        api_url="https://api.github.com/repos/${DEW_REPO}/releases/latest"
+    else
+        api_url="https://api.github.com/repos/${DEW_REPO}/releases/tags/${DEW_VERSION}"
+    fi
+
+    release_json="$(fetch_text "$api_url" 2>/dev/null || true)"
+    if [ -z "$release_json" ]; then
+        return 1
+    fi
+
+    # Extract matching browser_download_url without requiring jq.
+    ASSET_URL="$(printf '%s\n' "$release_json" \
+        | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/${asset_name}" \
+        | head -n 1 || true)"
+
+    if [ -z "$ASSET_URL" ] && [ "$PLATFORM" = "linux-x86_64" ]; then
+        ASSET_URL="$(printf '%s\n' "$release_json" \
+            | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/dewdrop-linux-x86_64-stripped\\.zip" \
+            | head -n 1 || true)"
+    fi
+
+    [ -n "$ASSET_URL" ] || return 1
+    CHECKSUM_URL="$(printf '%s\n' "$release_json" \
+        | grep -oE "${ASSET_URL}\\.sha256" \
+        | head -n 1 || true)"
+    return 0
+}
+
+install_from_source() {
+    command -v git >/dev/null 2>&1 || fail "git is required for --from-source."
+    command -v just >/dev/null 2>&1 || fail "just is required for --from-source (https://github.com/casey/just)."
+    command -v python3 >/dev/null 2>&1 || fail "python3 is required for --from-source."
+
+    repo_dir="$TMP_DIR/repo"
+    step "Cloning ${DEW_REPO} from GitHub"
+    git clone --depth 1 "https://github.com/${DEW_REPO}.git" "$repo_dir"
+
+    if command -v mise >/dev/null 2>&1; then
+        step "Installing pinned toolchain via mise"
+        (cd "$repo_dir" && mise trust && mise install)
+    fi
+
+    step "Building self-hosted Dewdrop compiler (${PLATFORM})"
+    (cd "$repo_dir" && SELF_HOST_PLATFORM="$PLATFORM" just self-host)
+
+    step "Packaging clean Dewdrop installation"
+    archive_out="$TMP_DIR/dewdrop-${PLATFORM}.zip"
+    (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out")
+    DEW_ARCHIVE="$archive_out"
+}
+
+install_archive() {
+    archive_path="$1"
+    stage_dir="$TMP_DIR/stage"
+
+    step "Extracting Dewdrop into ${DEW_INSTALL_DIR}"
+    extract_zip "$archive_path" "$stage_dir"
+
+    [ -f "$stage_dir/dewdrop" ] || fail "Archive is missing the 'dewdrop' compiler binary."
+    chmod 755 "$stage_dir/dewdrop"
+    if [ -f "$stage_dir/dew" ]; then
+        chmod 755 "$stage_dir/dew"
+    fi
+
+    mkdir -p "$(dirname "$DEW_INSTALL_DIR")"
+    backup_dir=""
+    if [ -e "$DEW_INSTALL_DIR" ]; then
+        backup_dir="${DEW_INSTALL_DIR}.bak.$$"
+        mv "$DEW_INSTALL_DIR" "$backup_dir"
+    fi
+
+    if mv "$stage_dir" "$DEW_INSTALL_DIR"; then
+        [ -n "$backup_dir" ] && rm -rf "$backup_dir"
+    else
+        [ -n "$backup_dir" ] && mv "$backup_dir" "$DEW_INSTALL_DIR"
+        fail "Failed to move extracted files into ${DEW_INSTALL_DIR}"
+    fi
+    ok "Installed Dewdrop to ${DEW_INSTALL_DIR}"
+}
+
+verify_installation() {
+    step "Verifying compiler installation"
+    smoke_src="$TMP_DIR/smoke.dew"
+    smoke_out="$TMP_DIR/smoke.wasm"
+    printf 'pub fn main() -> U32 { 42 }\n' > "$smoke_src"
+
+    "$DEW_INSTALL_DIR/dewdrop" -Dtarget=wasm32-wasi "$smoke_src" > "$smoke_out" \
+        || fail "Smoke compilation with dewdrop failed."
+    [ -s "$smoke_out" ] || fail "Smoke compilation produced an empty output."
+    ok "dewdrop compiled smoke test cleanly"
+
+    if [ -x "$DEW_INSTALL_DIR/dew" ] && command -v python3 >/dev/null 2>&1; then
+        "$DEW_INSTALL_DIR/dew" --help >/dev/null 2>&1 \
+            || warn "dew CLI wrapper check returned a non-zero exit code."
+        ok "dew CLI is ready"
+    fi
+}
+
+configure_path() {
+    case ":${PATH}:" in
+        *":${DEW_INSTALL_DIR}:"*)
+            ok "${DEW_INSTALL_DIR} is already on PATH"
+            return 0
+            ;;
+    esac
+
+    if [ "$DEW_NO_MODIFY_PATH" = "1" ]; then
+        info "Skipped PATH update (--no-modify-path). Add this to your shell profile:"
+        info "  export PATH=\"${DEW_INSTALL_DIR}:\$PATH\""
+        return 0
+    fi
+
+    shell_name="$(basename "${SHELL:-sh}")"
+    case "$shell_name" in
+        zsh)
+            rc_file="$HOME/.zshrc"
+            path_line="export PATH=\"${DEW_INSTALL_DIR}:\$PATH\""
+            ;;
+        bash)
+            if [ "$PLATFORM_OS" = "macos" ] && [ -f "$HOME/.bash_profile" ]; then
+                rc_file="$HOME/.bash_profile"
+            else
+                rc_file="$HOME/.bashrc"
+            fi
+            path_line="export PATH=\"${DEW_INSTALL_DIR}:\$PATH\""
+            ;;
+        fish)
+            rc_file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+            path_line="fish_add_path \"${DEW_INSTALL_DIR}\""
+            ;;
+        *)
+            rc_file="$HOME/.profile"
+            path_line="export PATH=\"${DEW_INSTALL_DIR}:\$PATH\""
+            ;;
+    esac
+
+    mkdir -p "$(dirname "$rc_file")"
+    if [ -f "$rc_file" ] && grep -F "$DEW_INSTALL_DIR" "$rc_file" >/dev/null 2>&1; then
+        ok "PATH entry already present in ${rc_file}"
+    else
+        {
+            printf '\n# Dewdrop\n'
+            printf '%s\n' "$path_line"
+        } >> "$rc_file"
+        ok "Added ${DEW_INSTALL_DIR} to PATH in ${rc_file}"
+    fi
+    SHELL_RC_HINT="$rc_file"
+}
+
+check_optional_tools() {
+    missing=""
+    command -v python3 >/dev/null 2>&1 || missing="${missing} python3"
+    command -v clang >/dev/null 2>&1 || missing="${missing} clang"
+    command -v wasmtime >/dev/null 2>&1 || missing="${missing} wasmtime"
+    if [ -n "$missing" ]; then
+        info "Optional tools for linking/testing not yet on PATH:${missing}"
+    fi
+}
+
+main() {
+    parse_args "$@"
+    print_banner
+    detect_platform
+
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dewdrop-install.XXXXXX")"
+    trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+
+    step "Detected platform: ${PLATFORM}"
+
+    if [ -n "$DEW_ARCHIVE" ]; then
+        [ -f "$DEW_ARCHIVE" ] || fail "Archive not found: ${DEW_ARCHIVE}"
+        info "Using local archive: ${DEW_ARCHIVE}"
+    elif [ "$DEW_FROM_SOURCE" = "1" ]; then
+        install_from_source
+    else
+        step "Looking up Dewdrop release (${DEW_VERSION}) for ${PLATFORM}"
+        ASSET_URL=""
+        CHECKSUM_URL=""
+        if resolve_release_asset; then
+            archive_file="$TMP_DIR/dewdrop-${PLATFORM}.zip"
+            info "Downloading ${ASSET_URL}"
+            download_file "$ASSET_URL" "$archive_file"
+            if [ -n "$CHECKSUM_URL" ]; then
+                expected_hash="$(fetch_text "$CHECKSUM_URL" 2>/dev/null | awk '{print $1}' || true)"
+                [ -n "$expected_hash" ] && verify_sha256 "$archive_file" "$expected_hash"
+            fi
+            DEW_ARCHIVE="$archive_file"
+        else
+            warn "No prebuilt GitHub release asset found for ${PLATFORM} (${DEW_VERSION})."
+            info "Build and install straight from source with:"
+            info "  curl -fsSL https://raw.githubusercontent.com/${DEW_REPO}/master/scripts/install.sh | sh -s -- --from-source"
+            info "Or install from a local CI package archive:"
+            info "  sh scripts/install.sh --archive path/to/dewdrop-${PLATFORM}.zip"
+            exit 1
+        fi
+    fi
+
+    SHELL_RC_HINT=""
+    install_archive "$DEW_ARCHIVE"
+    verify_installation
+    configure_path
+    check_optional_tools
+
+    printf '\n'
+    printf '  %s%sDewdrop is installed!%s\n' "$C_GREEN" "$C_BOLD" "$C_RESET"
+    if [ -n "$SHELL_RC_HINT" ]; then
+        printf '  %sReload your shell:%s  source %s\n' "$C_DIM" "$C_RESET" "$SHELL_RC_HINT"
+    fi
+    printf '  %sTry it out:%s         dew --help\n' "$C_DIM" "$C_RESET"
+    printf '  %sRun tests:%s          dew test\n\n' "$C_DIM" "$C_RESET"
+}
+
+main "$@"

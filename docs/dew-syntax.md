@@ -5,13 +5,13 @@ the compiler in this repository. Dew resembles Goose, but it is a distinct
 language and this document, not Goose syntax, defines the accepted profile.
 
 The implementation has two front ends: the Goose bootstrap in `compiler/` and
-the self-hosted compiler in `self_host/`. The bootstrap emits WebAssembly and
-little-endian ELF64 objects for x86-64, AArch64, and RV64. The Dew compiler
-emits WebAssembly, x86-64, and AArch64 objects and compiles its own complete
-source. A construct described below is an implemented Dew construct when the
-front end identified for it accepts it; Section 13 records the remaining
-front-end differences and the extensions excluded from the compatibility
-profile.
+the self-hosted compiler in `self_host/`. Both front ends emit WebAssembly and
+little-endian ELF64 objects for x86-64, AArch64, and RV64, and the self-hosted
+compiler additionally emits `wasm32-js` (`wasm-js`) ESM bundles and compiles its
+own complete 40-file source. A construct described below is an implemented Dew
+construct when the front end identified for it accepts it; Section 13 records
+the remaining front-end differences and the extensions excluded from the
+compatibility profile.
 
 Byte identity is an enforced gate, not a claim that the two front ends always
 choose identical code for every accepted program. The checked bootstrap,
@@ -150,6 +150,7 @@ feature-term    = identifier ("==" | "!=") string-literal
                 | "(" feature-or ")"
 declaration     = visibility? function-decl
                 | test-decl
+                | bench-decl
                 | visibility? struct-decl
                 | visibility? enum-decl
                 | visibility? record-decl
@@ -169,6 +170,7 @@ parameters      = parameter ("," parameter)* ","?
 parameter       = identifier ":" type
 type-params     = "<" identifier ("," identifier)* ">"
 test-decl       = "test" string-literal block
+bench-decl      = "bench" string-literal block
 
 struct-decl     = "struct" identifier type-params? named-fields
 enum-decl       = "enum" identifier type-params? "{" variant* "}"
@@ -194,8 +196,12 @@ callback-decl   = "callback" function-head block
 ```
 
 Every function and method declares a result type. Use `Unit` or `()` when no
-value is returned. There are at most six declared ABI parameters. Names in one
-parameter list must be distinct.
+value is returned. The self-hosted compiler supports up to 32 declared
+parameters (at most 31 when returning a dynamic aggregate, since the hidden
+destination uses one ABI slot) and emits a target-aware spill warning when ABI
+parameters exceed the target register count (6 on x86-64, 8 on AArch64 and RV64;
+silent on Wasm). The Goose bootstrap compiler supports at most six declared ABI
+parameters. Names in one parameter list must be distinct.
 `pub fn main` must have no parameters.
 
 `pub fn` exposes a function only when all parameters and its result have a
@@ -324,9 +330,9 @@ build/dewdrop -Dtarget=wasm32-unknown -Dmode=fast app.dew app.wasm
 the next named field inside a struct, enum variant, or exact record.
 The compiler compares the feature value with the decoded string literal.
 `target` is always defined and matches the selected output target, such as
-`"wasm32-unknown"`, `"wasm32-wasi"`, or `"aarch64-fp16"`. A native compiler
-defaults to its own architecture. The WASI-hosted compiler defaults to
-`"wasm32-wasi"`.
+`"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32-unknown"`, `"wasm32-wasi"`,
+`"wasm32-js"`, or their `"-fp16"` variants. A native compiler defaults to its
+own architecture. The WASI-hosted compiler defaults to `"wasm32-wasi"`.
 
 `os` is also always defined. For native output it defaults to the compiler
 host's OS (`"linux"`, `"macos"`, or `"windows"`) or `"unknown"` when the
@@ -334,10 +340,10 @@ host has no supported native OS. Use `-Dos=macos`, for example, to select
 macOS declarations when cross-compiling native code. Native targets also
 accept an explicit `-Dos=unknown`.
 
-`wasm32-wasi` sets `os` to `"wasi"`. `wasm32-unknown` sets it to `"unknown"`
-and accepts `-Dos=facet` for code guarded by `#feature(os == "facet")`. These
-rules also apply to the FP16 profiles. The compiler rejects unsupported
-target and OS combinations.
+`wasm32-wasi` sets `os` to `"wasi"`. `wasm32-js` (`wasm-js`) sets `os` to
+`"js"`. `wasm32-unknown` sets it to `"unknown"` and accepts `-Dos=facet` for
+code guarded by `#feature(os == "facet")`. These rules also apply to the FP16
+profiles. The compiler rejects unsupported target and OS combinations.
 
 For other flags, a missing value makes `==` false and `!=` true. Use `&&` and
 `||` to combine comparisons. `&&` binds more tightly than `||`, and parentheses
@@ -404,13 +410,26 @@ the target. Tests run natively for the host target and use Wasmtime by
 default for `wasm32-wasi`. Use `-Druntime` to select a compatible runner.
 Supplying only `-Druntime=wasmtime` or `-Druntime=slipstream` selects
 `wasm32-wasi`.
-`wasm-wasi` is a CLI alias for `wasm32-wasi`. Slipstream uses the `slip`
-executable on PATH. Set `DEW_SLIPSTREAM` to use a specific binary.
-Test sources can check the selected runtime with `#feature(runtime == "wasmtime")`.
+`wasm-wasi` is a CLI alias for `wasm32-wasi`, and `wasm32-wasip2` (aliases
+`wasm-wasip2`, `wasi2`) compiles for `wasm32-wasi` and links with
+`scripts/link_wasm.py --wasi2` for adapter-free WASI 0.2 execution. Slipstream
+uses the `slip` executable on PATH. Set `DEW_SLIPSTREAM` to use a specific
+binary. Test sources can check the selected runtime with
+`#feature(runtime == "wasmtime")`.
 
 Supply any additional library declarations as source paths. WASI test
 execution needs WABT, Binaryen and the selected runtime. Native test
 execution uses the platform tools for the [native linker](runtime-platform.md).
+
+### 2.4 Benchmark declarations
+
+The self-hosted compiler supports top-level `bench "description" { ... }` blocks
+in checked source units, together with the `black_box(expr)` optimization
+barrier. Normal builds and `--test` builds skip `bench` bodies completely;
+`--bench` emits each active benchmark as an entry executed by `dew bench`
+(supporting `--list`, `-k`, `--samples`, `--save`, `--compare`, `--json`, and
+`-Dtarget=...`). `#feature` guards apply to `bench` declarations just like
+`test` declarations.
 
 ## 3. Types
 
@@ -671,8 +690,8 @@ results. Traps terminate the whole program.
 
 The task may begin before the parent executes its next statement. The runtime
 may also execute the task inline at spawn or join. Programs can rely on
-completion at join or block exit. Linux, macOS, and Windows on x86-64
-and AArch64 can run tasks in parallel. Other self-hosted
+completion at join or block exit. Linux (x86-64, AArch64, and RV64), macOS, and
+Windows on x86-64 and AArch64 can run tasks in parallel. Other self-hosted
 targets execute them serially.
 
 ## 5. Expressions and operators
@@ -870,8 +889,8 @@ The compatibility profile exposes built-ins used by its fixtures and compiler:
   `array_ref`, `ref_get`, and `ref_set`.
 - Exact roots: `append`, `load`, `borrow`, `read`, `length`, and `emit`.
 - Layout constants: `size`, `align`, and `offset`.
-- Checks and word operations: `assert`, `depth`, `signed_less`, `u32_pair`,
-  `u32_low`, `u32_high`, and `u32_from_u8`.
+- Checks, benchmarks, and word operations: `assert`, `black_box`, `depth`,
+  `signed_less`, `u32_pair`, `u32_low`, `u32_high`, and `u32_from_u8`.
 - SIMD: `simd_v128`, `simd_u32x4`, `simd_splat`, `simd_extract`,
   `simd_replace`, `simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_sum`,
   `simd_and`, `simd_or`, `simd_xor`, and `reinterpret`.
@@ -998,10 +1017,11 @@ prefix for the compatibility binding described in [Section 2](#2-module-grammar-
 Public scalar functions use the target's Dew ABI. On Windows x86-64 the Dew
 ABI deliberately remains System V, so a Win32 API call needs an ABI shim.
 
-The compiler supports at most six source parameters. A dynamic result uses a
-hidden caller-owned destination. Native stack alignment is 16 bytes at runtime
-boundaries. The common bridge checks alignment and preserves the required
-callee-saved register bank for x86-64, AArch64, and RV64.
+The self-hosted compiler supports up to 32 source parameters (with target ABI
+stack spillover past register counts; the Goose bootstrap supports at most six).
+A dynamic result uses a hidden caller-owned destination. Native stack alignment
+is 16 bytes at runtime boundaries. The common bridge checks alignment and
+preserves the required callee-saved register bank for x86-64, AArch64, and RV64.
 
 A Wasm object imports checked services from module `rt`. Source-declared
 foreign functions use their explicit module and field or default to module
@@ -1106,7 +1126,7 @@ suggestions:
 
 | Resource | Limit |
 | --- | --- |
-| Function ABI parameters | 6 |
+| Function parameters | 32 in self-host (spill warning >6 x86-64 / >8 AArch64 & RV64); 6 in bootstrap |
 | Type parameters or applied type arguments | 6 |
 | Generic function specializations per source file | 256 |
 | Product fields | 32 |
@@ -1123,8 +1143,10 @@ suggestions:
 | Callback permits | 32 live |
 
 The implementation reads bootstrap sources through a 64-KiB window. The
-self-hosted compiler caches three 32-KiB windows across a joined project. These
-window sizes affect memory use, not token or declaration boundaries.
+self-hosted compiler caches two sliding source windows across a joined project
+(32 KiB for the first file and files larger than 64 KiB; 4 KiB for smaller
+files). These window sizes affect memory use, not token or declaration
+boundaries.
 
 Compilation collects all declarations before checking bodies. The parser emits
 SSA directly, the analyzer validates all source bodies and derives module
@@ -1190,8 +1212,11 @@ The front ends differ in the following constructs and targets.
 | Concrete inherent `impl Type { ... }` | Accepted | No `impl` declaration parser |
 | Exact `record` and `root` declarations | Accepted | Not parsed |
 | `callback fn`, `extern callback fn`, `const if native`, and native code capabilities | Accepted | Not parsed or lowered as source facilities |
-| Scoped tasks | Outside bootstrap grammar | Accepted |
-| RV64 ELF emission | Accepted | No current RV64 self-host target |
+| Scoped tasks (`spawn` / `join`) | Outside bootstrap grammar | Accepted |
+| `bench` declarations & `black_box` | Outside bootstrap grammar | Accepted (`--bench` / `dew bench`) |
+| `wasm32-js` (`wasm-js`) ESM target | Not emitted | Accepted (`dew build -Dtarget=wasm-js`) |
+| Function parameters | Up to 6 | Up to 32 (stack spill + target-aware warnings) |
+| RV64 ELF emission (`riscv64`, `riscv64-fp16`) | Accepted | Accepted (RV64IMAFD + RVV 1.0 + Zvfh) |
 
 Both compilers require positional calls for free functions. Concrete inherent
 methods are implemented in the Goose bootstrap. Array member operations such

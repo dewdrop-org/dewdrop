@@ -2,13 +2,15 @@
 
 Welcome to the documentation for **Dewdrop**, a self-hosted ahead-of-time (AOT) compiler for the **Dew** programming language.
 
+> **Want to try Dew right now?** Follow the 2-minute **[Quick Getting Started](../GETTING_STARTED.md)** guide with one-line `curl` (macOS/Linux) and PowerShell (Windows) installers.
+
 Dew is a statically typed, memory-safe systems language designed for predictability, speed, and tiny resource footprints:
 
-- **Direct-to-SSA compilation (no AST):** Dewdrop parses source directly into a packed, function-local SSA tape. The self-hosted compiler compiles its entire 35-file codebase in ~126 ms using under 2 MiB of peak RAM, reaching a byte-identical fixed point.
+- **Direct-to-SSA compilation (no AST):** Dewdrop parses source directly into a packed, function-local SSA tape. The self-hosted compiler compiles its entire 40-file codebase (~714 KiB) in **~102–107 ms** using **~1.94 MiB** of peak RAM, reaching a byte-identical fixed point.
 - **Checked memory without garbage collection:** Instead of a tracing GC or raw pointers, Dew uses activation-scoped scratch slots, generational checked handles (`Ref<T>`, `Ref<Array<T>>`), and bounded arenas. Stale references and out-of-bounds accesses deterministically trap (exit code `70`) rather than corrupting memory.
-- **Native and WebAssembly targets:** Emit standalone, libc-free Linux executables (`x86_64`, `aarch64`, and `riscv64` via bootstrap), macOS and Windows binaries, or multi-memory WebAssembly modules for WASI Preview 1, WASI 0.2 sockets, and Facet 0.1.
-- **Structured concurrency and SIMD:** Built-in lexically scoped `spawn`/`join` tasks with static once-only join verification, plus 128-bit SIMD vectors and optional FP16 arithmetic.
-- **Self-hosted down to the runtime:** Both the compiler (`self_host/`) and its production runtime (`runtime/checked/` and `runtime/driver/`) are written in Dew itself.
+- **Native and WebAssembly targets:** Emit standalone, libc-free Linux executables (`x86_64`, `aarch64`, and `riscv64`), macOS and Windows binaries, or multi-memory WebAssembly modules for WASI Preview 1, adapter-free WASI 0.2 (`wasm32-wasip2`), Facet 0.1, and JavaScript/TypeScript ESM (`wasm32-js`).
+- **Structured concurrency and SIMD:** Built-in lexically scoped `spawn`/`join` tasks with static once-only join verification, plus 128-bit SIMD vectors and optional FP16 arithmetic across x86-64, AArch64, RV64 (RVV 1.0), and Wasm.
+- **Self-hosted all the way down:** The compiler (`self_host/`), production runtime (`runtime/checked/`, `runtime/driver/`), streaming formatter (`tooling/fmt/`), Wasm-backed LSP core (`tooling/analysis/`), and debugger (`ll-dew-b/`) are all written in Dew itself.
 
 ---
 
@@ -17,21 +19,36 @@ Dew is a statically typed, memory-safe systems language designed for predictabil
 ### New to Dew?
 Start here to install the toolchain, run your first program and tests, and learn the core language:
 
-1. **[Getting Started](guide/01-getting-started.md)** — Build the self-hosted compiler, compile and run your first native and WebAssembly programs, organize multi-file packages, and run tests with `dew test`.
-2. **[A Tour of Dew](guide/02-language-tour.md)** — Syntax, literals, strict typing (no implicit promotions), expressions, loops, opt-in recursion, `#feature` flags, and common pitfalls for newcomers.
+0. **[2-Minute Quickstart](../GETTING_STARTED.md)** — One-line macOS/Linux (`curl`) and Windows (PowerShell) install, first program, `dew test`, `dew fmt`, `dew bench`, and `dew build`.
+1. **[Getting Started](guide/01-getting-started.md)** — Install or build from source, compile and run native, WASI, and `wasm-js` programs, organize multi-file packages, and run tests, benchmarks, and formatting.
+2. **[A Tour of Dew](guide/02-language-tour.md)** — Syntax, literals, strict typing (no implicit promotions), expressions, up to 32 function parameters, loops, opt-in recursion, `#feature` flags, and common pitfalls for newcomers.
 3. **[Data Modeling, Generics & Pattern Matching](guide/03-types-and-patterns.md)** — Products (tuples), structs, algebraic enums, the built-in `Option`/`Result` prelude, recursive types, generics, exhaustive `match`, and `is` pattern tests.
 4. **[Memory, Ownership, Arrays & Checked References](guide/04-memory-arrays-and-references.md)** — How Dew achieves memory safety without a GC: scratch slots, growable arrays, copy-by-value vs. `&` borrowing, generational handles, and strings.
-5. **[Standard Library Handbook](guide/05-stdlib-handbook.md)** — Practical examples and signature reference for all 20 modules: numbers, arrays, sorting, bytes, buffers, hash maps/sets, deques, heaps, JSON, URLs, Base64/hex, files, clocks, TCP networking, HTTP/1.1, PRNG, and WASI/Facet bindings.
+5. **[Standard Library Handbook](guide/05-stdlib-handbook.md)** — Practical examples and signature reference for all 35 modules: core enums, SWAR, high-performance collections, Zig-style buffered streams (`io.dew`), sync filesystem (`fs.dew`), IPv4/IPv6 TCP+UDP (`sockets.dew`), host TLS (`tls.dew`), JSON, URLs, Base64/hex, clocks, HTTP/1.1, PRNG, and WASI/Facet bindings.
 
 ### Building Real Applications & Packages?
-6. **[Testing, Targets, Linking & Foreign Functions](guide/06-testing-targets-and-ffi.md)** — Project test discovery, Wasmtime & Slipstream test runners, cross-compilation (`-Dtarget`, `-Dos`), linking native/WASI/Facet binaries, `extern` FFI blocks, and `dew.lock` package resolution.
+6. **[Testing, Benchmarking, Targets, Linking & FFI](guide/06-testing-targets-and-ffi.md)** — First-class `dew test` and `dew bench` (`black_box`), `dew fmt`, `dew build -Dtarget=wasm-js`, cross-compilation (`-Dtarget`, `-Dos`), linking native/WASI/WASI 0.2/Facet binaries, `extern` FFI blocks, `dew.lock` resolution, and VS Code / LSP / debugging setup.
 
 ### Going Deeper: Performance, Concurrency & Systems
-7. **[Scoped Concurrency & SIMD Programming](guide/07-concurrency-and-simd.md)** — Parallel `spawn`/`join` tasks, static call-graph and join proofs, worker-pool tuning, 128-bit SIMD intrinsics, `-fp16` targets, and automatic compiler loop vectorization.
-8. **[Freestanding Dew & Compiler Internals](guide/08-freestanding-and-internals.md)** — Writing `freestanding;` Dew with raw memory/atomics/platform bindings, how the AST-free retained-tape compiler works across its 35 files, self-hosting fixed points, and bootstrap vs. self-host differences.
+7. **[Scoped Concurrency & SIMD Programming](guide/07-concurrency-and-simd.md)** — Parallel `spawn`/`join` tasks, static call-graph and join proofs, worker-pool tuning, 128-bit SIMD intrinsics, `-fp16` targets (x86-64, AArch64, RV64, Wasm), and automatic compiler loop vectorization.
+8. **[Freestanding Dew & Compiler Internals](guide/08-freestanding-and-internals.md)** — Writing `freestanding;` Dew with raw memory/atomics/platform bindings, how the AST-free retained-tape compiler works across its 40 files, self-hosting fixed points, and bootstrap vs. self-host differences.
 
 ### Need a Quick Lookup?
 9. **[Quick Reference & Cheat Sheet](guide/09-cheat-sheet.md)** — Syntax, types, operator precedence, patterns, built-ins, compiler limits, and CLI flags on one scannable page.
+
+---
+
+## Debugging & Tooling Guides
+
+| Document | Purpose |
+| --- | --- |
+| [Source Debugging Overview](debugging.md) | Building with `--debug-info`, inspecting Dew programs in LLDB and VS Code. |
+| [Debugging Tutorial](debugging-tutorial.md) | Step-by-step walkthrough of breakpoints, watches, compound values, and task debugging. |
+| [Dew DAP Service & VS Code Extension](dew-debugger.md) | Full VS Code extension setup, DAP requests, watches, and task inspection. |
+| [`ll-dew-b` Self-Hosted Debugger](ll-dew-b.md) | Architecture and usage of Dewdrop's 100% self-hosted zero-libc Dew debugger (`just ll-dew-b`). |
+| [Platform Debugging & Symbols](debugging-platforms.md) | Linux x86-64/AArch64/RV64, macOS `.dSYM`, and Windows `.pdb` verification and symbol pairing. |
+| [Wasmtime Core WASI Debugging](debugging-wasmtime.md) | Source debugging core WASI commands under Wasmtime 39.0.0. |
+| [Debugging Runtime & Model](debugging-runtime.md) | Checked-runtime inspection hooks (`DEWRT01`), [debug metadata model](debugging-model.md), and [performance notes](debugging-performance.md). |
 
 ---
 
@@ -48,8 +65,8 @@ Alongside the human-readable guides above, this repository maintains normative t
 | [Production Runtime Migration](runtime-migration.md) | Target support & verification matrix, clean no-Zig build steps, and performance measurements. |
 | [Runtime Dependency Inventory](runtime-inventory.md) | Inventory of checked runtime primitives and platform contracts. |
 | [Binary Encoders](encoders.md) | Machine-code and Wasm encoder APIs, opcode catalogs, and regeneration instructions. |
-| [Retained-Tape Scaling](retained-tape-scaling.md) | Wall-time and peak-RSS scaling benchmarks up to 16,384 routines. |
+| [Retained-Tape Scaling](retained-tape-scaling.md) | Wall-time and peak-RSS scaling benchmarks (up to 16,384 routines) and 40-file self-build timings. |
 | [Stage 0 Contract](stage-0.md) | Historical hard-slice grammar, exact records/roots, and early compiler stage design. |
-| [Checked Storage Layout](../runtime/checked/layout.md) | Byte-level layout of the 339 KiB checked runtime context, scratch slots, and arena. |
+| [Checked Storage Layout](../runtime/checked/layout.md) | Byte-level layout of the checked runtime context, scratch slots, and arena. |
 | [Compiler Host Layout](../runtime/driver/layout.md) | Driver state record, source windows, feature B-tree, and packed retained-tape format. |
-| [Standard Library README](../stdlib/README.md) | Concise shelf overview and self-host parity notes in `stdlib/`. |
+| [Standard Library README](../stdlib/README.md) | Concise shelf overview and module verification commands in `stdlib/`. |

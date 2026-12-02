@@ -2,22 +2,51 @@
 
 # Dewdrop
 
-Dewdrop is an ahead-of-time compiler written in Goose. It compiles a forward-parsed, checked SSA tape to Linux x86-64, AArch64, and RV64 ELF objects or multi-memory WebAssembly modules.
+Dewdrop is a self-hosted ahead-of-time (AOT) compiler for the **Dew** programming language, bootstrapped with Goose v2026.4. It compiles a forward-parsed, AST-free, checked SSA tape to native ELF64 objects (`x86_64`, `aarch64`, and `riscv64`) for static zero-libc Linux, macOS, and Windows executables, as well as multi-memory WebAssembly modules (`wasm32-wasi`, adapter-free WASI 0.2, `wasm32-unknown`, Facet 0.1, and `wasm32-js` ESM + TypeScript bundles).
 
-**New to Dewdrop?** Start with the [Documentation Hub](docs/README.md) — covering [Getting Started](docs/guide/01-getting-started.md), the [Language Tour](docs/guide/02-language-tour.md), [Memory & Checked References](docs/guide/04-memory-arrays-and-references.md), the [Standard Library Handbook](docs/guide/05-stdlib-handbook.md), [Scoped Concurrency & SIMD](docs/guide/07-concurrency-and-simd.md), [Freestanding Dew & Compiler Internals](docs/guide/08-freestanding-and-internals.md), and the [Quick Reference Cheat Sheet](docs/guide/09-cheat-sheet.md).
+## Quick Install
 
-Build the bootstrap with Goose v2026.4, a C compiler, Bash, and `just`. Install Python 3.11 or newer, Clang and LLD to build and link the checked Dew runtime. Install WABT and Binaryen 133 for Wasm linking. If you use mise, run `mise trust && mise install` in this checkout to install the pinned tools. Run `just --list` to see the available recipes. Use `-Dtarget=TARGET` to select an output target explicitly. Use `--check` with the bootstrap compiler to validate a source file without emitting an object.
-
+**macOS & Linux:**
 ```sh
-just
-build/dewdrop -Dtarget=x86_64 fixtures/hard_slice.dw build/hard_slice.o
-build/dewdrop -Dtarget=aarch64 fixtures/hard_slice.dw build/hard_slice-arm.o
-build/dewdrop -Dtarget=riscv64 fixtures/hard_slice.dw build/hard_slice-rv.o
-build/dewdrop -Dtarget=wasm32-unknown fixtures/hard_slice.dw build/hard_slice.wasm
-build/dewdrop -Dtarget=wasm32-wasi fixtures/hard_slice.dw build/hard_slice-wasi.wasm
+curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
 ```
 
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+```
+
+**New to Dewdrop?** Start with the 2-minute [Getting Started](GETTING_STARTED.md) guide, or browse the full [Documentation Hub](docs/README.md) — covering the [Language Tour](docs/guide/02-language-tour.md), [Memory & Checked References](docs/guide/04-memory-arrays-and-references.md), the [Standard Library Handbook](docs/guide/05-stdlib-handbook.md), [Testing, Benchmarking & Targets](docs/guide/06-testing-targets-and-ffi.md), [Scoped Concurrency & SIMD](docs/guide/07-concurrency-and-simd.md), [Freestanding Dew & Compiler Internals](docs/guide/08-freestanding-and-internals.md), [Source Debugging & `ll-dew-b`](docs/ll-dew-b.md), and the [Quick Reference Cheat Sheet](docs/guide/09-cheat-sheet.md).
+
+## Building from Source
+
+Build the bootstrap with Goose v2026.4, a C compiler, Bash, and `just`. Install Python 3.11 or newer, Clang, and LLD to build and link the checked Dew runtime. Install WABT and Binaryen 133 for Wasm linking, and Wasmtime 39.0.0 + `wasm-tools` for WASI execution and WASI 0.2 components. If you use mise, run `mise trust && mise install` in this checkout to install the pinned tools. Run `just --list` to see the available recipes.
+
+```sh
+just self-host
+./dew -Dtarget=x86_64 fixtures/reference.dew > build/reference.o
+./dew -Dtarget=aarch64 fixtures/reference.dew > build/reference-arm.o
+./dew -Dtarget=riscv64 fixtures/reference.dew > build/reference-rv.o
+./dew -Dtarget=wasm32-wasi fixtures/reference.dew > build/reference-wasi.wasm
+./dew build -Dtarget=wasm-js -o build/reference-js fixtures/reference.dew
+```
+
+Use `-Dtarget=TARGET` to select `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, or `wasm32-js` (`wasm-js`). Use `--check` with the Goose bootstrap compiler (`build/dewdrop`) to validate a single source file without emitting an object.
+
 AArch64 uses Advanced SIMD. RV64 uses the LP64D ABI and requires RVV 1.0 with VLEN of at least 128 bits for objects that use SIMD. Add `-fp16` to select packed F16 arithmetic. The x86-64 profile requires AVX-512 FP16 and VL, AArch64 requires the FP16 extension, RV64 requires Zvfh, and Wasm requires the FP16 proposal.
+
+## CLI Workflows
+
+The `dew` CLI wraps the self-hosted compiler and project tooling:
+
+- **Compile:** `dew [OPTIONS] [SOURCE ...] > output`
+- **Test:** Declare `test "description" { ... }` blocks and run `dew test` (natively, `-Dtarget=wasm32-wasi`, `-Dtarget=wasm32-wasip2`, or `-Druntime=slipstream`). See [Test declarations](docs/dew-syntax.md#23-test-declarations).
+- **Benchmark:** Declare `bench "name" { ... }` blocks with `black_box(x)` and run `dew bench` (supports `--save`, `--compare`, `--json`, and `-Dtarget=...`).
+- **Format:** Run `dew fmt [--check] [--stdout] [--indent N] [FILE ...]` (zero-AST streaming formatter; build the native binary with `just fmt-bin`).
+- **JavaScript / TypeScript ESM:** Run `dew build -Dtarget=wasm-js -o dist/app app.dew` to emit `.wasm`, `.mjs`, and `.d.ts`.
+- **Editor & Debugging:** [`editors/vscode/`](editors/vscode/) provides TextMate highlighting, a Wasm-backed LSP (`just language-service`), formatting, and source debugging backed by [`ll-dew-b`](docs/ll-dew-b.md) (`just ll-dew-b`) or LLDB ([Debugging guide](docs/debugging.md)).
+
+## Verification Suites
 
 Run `just check-cross` with Clang, LLD, LLVM objdump, GNU readelf, and QEMU user-mode AArch64 and RV64 emulators. It links the generated objects with the Linux runtime and checks SIMD and SSA behavior, register pressure, the C ABI, and callback and trap paths.
 
@@ -25,7 +54,7 @@ The [Dew source compatibility profile](docs/dew-syntax.md) supports structs, alg
 
 Run `just check-encoders` for the standalone suite covering the broad x86, AArch64, RISC-V, and Wasm encoding APIs. See the [encoder documentation](docs/encoders.md) for dependencies, opcode coverage, and regeneration instructions.
 
-Run the checker with Goose, Clang, LLD, GCC, GNU BFD ld, LLVM objdump, llvm-mc, llvm-objcopy, GNU readelf, WABT, and a Python environment with the pinned Wasmtime binding.
+Run the core checker with Goose, Clang, LLD, GCC, GNU BFD ld, LLVM objdump, llvm-mc, llvm-objcopy, GNU readelf, WABT, and a Python environment with the pinned Wasmtime binding:
 
 ```sh
 python3 -m venv build/check-env
@@ -33,24 +62,14 @@ build/check-env/bin/python -m pip install -r requirements-check.txt
 just PYTHON=build/check-env/bin/python check
 ```
 
-The [runtime platform contract](docs/runtime-platform.md) describes how to link native, WASI, and Facet
-commands. The Linux runtime links with no libc on x86-64, AArch64, and RV64.
-`just check-wasm-runtime` runs the linked WASI and Facet commands. `just check-desktop` checks the macOS
-and Windows adapters. Use `just WINE=/path/to/wine check-desktop` to run the Windows x86-64 command.
+The [runtime platform contract](docs/runtime-platform.md) describes how to link native, WASI, and Facet commands. The Linux runtime links statically with no libc on x86-64, AArch64, and RV64 (opting into host OpenSSL only when `stdlib/tls.dew` is linked).
+`just check-wasm-runtime` runs linked WASI and Facet commands. `just check-desktop` checks macOS and Windows adapters (`just WINE=/path/to/wine check-desktop` on Linux).
 
-`just self-host` builds the current Dew-written compiler as a Linux x86-64 executable.
-`just check-self-host-native` checks its Wasm output against the Goose bootstrap and
-records wall time and peak RSS. See the [self-host build and coverage](docs/self-host.md).
-The [build and verification matrix](docs/runtime-migration.md) records platform and packaging coverage.
-Pass [standard library source files](stdlib/README.md#library-modules) alongside your application.
+`just self-host` builds the 40-file Dew-written compiler as a standalone executable (`build/dewdrop-dew`).
+`just check-self-host-native` and `just check-self-host-native-rebuild` verify parity and the byte-identical self-hosting fixed point natively and under Wasmtime. See [self-host build and coverage](docs/self-host.md) and the [build and verification matrix](docs/runtime-migration.md).
+Pass [standard library source files](stdlib/README.md) (35 modules covering collections, SWAR, Zig-style streams, sync FS, IPv4/IPv6 TCP+UDP, host TLS, JSON, HTTP, and WASI/Facet) alongside your application, and run `just check-stdlib-modules` and `just check-io-net-tls-wasi2`.
 
-Declare package tests with `test "description" { ... }` and run them from your project with
-`dew test`. Native compiler archives include the `dew` command. From a source
-checkout, build with `just self-host` and put the checkout directory on PATH
-or link its `dew` entry into a PATH directory.
-See [Test declarations](docs/dew-syntax.md#23-test-declarations) for test builds and WASI execution.
-
-The checker compares the machine encoders against LLVM's assembler, validates a standalone Wasm module, builds the compiler twice, links and runs the native fixture, runs the Wasm fixture with Wasmtime, compares both with 48 golden bytes, runs the Dew compatibility fixture on both targets, and checks rejection and trap paths. It writes its report and artifacts to `build/`.
+Additional feature gates: `just check-scoped-tasks`, `just check-foreign-imports`, `just check-wasm-js`, `just check-wide-params`, `just check-bench`, `just check-fmt`, `just check-language-service`, and `just check-ll-dew-b`.
 
 See the [Stage 0 contract](docs/stage-0.md) for the original hard-slice grammar, ownership model, host ABI, and Slipstream reuse audit.
 

@@ -30,8 +30,8 @@ maintaining its own thread and reentrancy boundary.
 
 ### Native scoped task executor
 
-On x86-64 and AArch64, the Linux, macOS, and Windows runtimes start workers
-on the first spawn. Up to two background
+On x86-64, AArch64, and RV64 on Linux, and x86-64 and AArch64 on macOS and
+Windows, the runtime starts workers on the first spawn. Up to two background
 workers reuse 1 MiB native stacks and a bounded queue of 16 pending jobs. The
 calling thread may execute a new task inline when the queue or the pool of
 64 task records fills. A join can claim a queued child before waiting.
@@ -61,10 +61,10 @@ direct calls, inline tasks, and the worker pool on a pair of integer kernels.
 The benchmark reports wall time per pair and peak process RSS.
 
 The Goose bootstrap driver keeps argument processing, source I/O, diagnostics,
-and artifact writes in `compiler/driver.goose` and `compiler/host_io.goose`. The
-Dew-written compiler slice accepts source bytes and returns artifact bytes through
-host functions. Its lexer and constant unsigned-integer Wasm compiler have
-differential checks against the Goose bootstrap.
+and artifact writes in `compiler/driver.goose` and `compiler/host_io.goose`.
+The self-hosted Dew compiler (`self_host/`) uses the freestanding Dew driver in
+`runtime/driver/` and reproduces its own Wasm and native artifacts byte for byte
+against the Goose bootstrap and across self-rebuilds.
 
 ## Linking commands
 
@@ -90,9 +90,14 @@ Win32 function with the system ABI.
 
 `link_wasm.py` uses WABT and Binaryen to compose the application with the runtime.
 It uses the Facet 0.1 adapter for programs with Facet host imports alone and
-defaults to WASI Preview 1. Use `--facet` to select the Facet adapter explicitly.
-Both builds expose the same command entry point and use linear memory for
-memory services.
+defaults to WASI Preview 1. Use `--facet` to select the Facet adapter explicitly,
+or `--wasi2` to emit a pure adapter-free WASI 0.2 command component with native
+FS, streams, clocks, and IPv4/IPv6 TCP + UDP support.
+For JavaScript/TypeScript ESM bundles, use `dew build -Dtarget=wasm-js`
+(`scripts/link_wasm_js.py`).
+On Linux, `link_native.py` keeps executables static and libc-free unless
+`stdlib/tls.dew` (`ds_tls_*`) is linked (or `--host-tls` is passed), in which
+case it links the host OpenSSL provider automatically.
 [WASI Preview 1 specification](https://github.com/WebAssembly/WASI/tree/main/legacy/preview1)
 [Facet 0.1 specification](https://github.com/jtenner/facet-spec/blob/becd879ae05c9b44d107ba0fb31c24f43fb521c8/SPEC.md)
 

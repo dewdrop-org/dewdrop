@@ -1,0 +1,151 @@
+# Getting Started with Dewdrop
+
+Get up and running with **Dew** and the self-hosted **Dewdrop** compiler in two minutes.
+
+---
+
+## 1. Install
+
+### macOS & Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+```
+
+The installer detects your OS and CPU architecture (`linux-x86_64`, `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`), verifies the compiler binary, and adds `dew` to your `PATH`.
+
+<details>
+<summary>Installer options & building from source</summary>
+
+- **Install from source (macOS / Linux):**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh -s -- --from-source
+  ```
+- **Pin a version or custom directory (macOS / Linux):**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh -s -- --version v0.1.0 --dir "$HOME/.local/dewdrop"
+  ```
+- **Windows environment overrides:**
+  ```powershell
+  $env:DEW_INSTALL_DIR = "$env:LOCALAPPDATA\Dewdrop"
+  $env:DEW_FROM_SOURCE = "1"   # optional: build from source
+  irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+  ```
+- **From a git checkout:**
+  ```sh
+  git clone https://github.com/jtenner/dewdrop.git
+  cd dewdrop
+  mise trust && mise install
+  just self-host
+  ```
+
+</details>
+
+Check that `dew` is ready:
+
+```sh
+dew --help
+```
+
+---
+
+## 2. Write Your First Dew File
+
+Save this as `hello.dew`:
+
+```dew
+fn answer(left: U32, right: U32) -> U32 {
+    left + right
+}
+
+pub fn main() -> U32 {
+    answer(20, 22)
+}
+
+test "answer adds two numbers" {
+    assert(answer(20, 22) == 42)
+}
+```
+
+---
+
+## 3. Run Your Tests
+
+```sh
+dew test hello.dew
+```
+
+```text
+test 'answer adds two numbers' ... ok
+1 passed, 0 failed
+```
+
+Run the exact same tests in WebAssembly (Wasmtime):
+
+```sh
+dew test -Dtarget=wasm32-wasi hello.dew
+```
+
+---
+
+## 4. Build for Native, WASI, or JavaScript/TypeScript
+
+### Native executable (zero libc on Linux)
+
+```sh
+dew hello.dew > hello.o
+python3 scripts/link_native.py linux-x86_64 hello.o hello
+./hello
+echo $?   # 42
+```
+
+*(Replace `linux-x86_64` with `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`.)*
+
+### WebAssembly (WASI Preview 1 or WASI 0.2)
+
+```sh
+dew -Dtarget=wasm32-wasi hello.dew > hello.wasm
+python3 scripts/link_wasm.py hello.wasm hello-wasi.wasm
+wasmtime run -W multi-memory=y hello-wasi.wasm
+echo $?   # 42
+```
+
+*(Pass `--wasi2` to `link_wasm.py` for an adapter-free WASI 0.2 component with full FS/TCP/UDP support.)*
+
+### JavaScript / TypeScript ESM bundle (`wasm-js`)
+
+```sh
+dew build -Dtarget=wasm-js -o dist/hello hello.dew
+```
+
+This emits `dist/hello.wasm`, `dist/hello.mjs`, and `dist/hello.d.ts` ready to import from Node.js, Deno, Bun, or the browser.
+
+---
+
+## 5. Everyday Tools Built Into `dew`
+
+| Task | Command |
+| --- | --- |
+| **Format code** | `dew fmt hello.dew` *(add `--check` for CI)* |
+| **Run tests** | `dew test` *(auto-discovers `src/**/*.dew` and `tests/**/*.dew`)* |
+| **Run benchmarks** | `dew bench` *(runs `bench "..." { ... }` blocks with `black_box`)* |
+| **Build JS/TS ESM bundle** | `dew build -Dtarget=wasm-js -o dist/app app.dew` |
+| **Compile to stdout** | `dew -Dtarget=x86_64 app.dew stdlib/bytes.dew > app.o` |
+
+Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and integrated debugging via `ll-dew-b`) lives in [`editors/vscode/`](editors/vscode/).
+
+---
+
+## Next Steps
+
+- **[Full Getting Started & Project Workflow](docs/guide/01-getting-started.md)** — multi-file packages, writing files, and compiler options
+- **[A Tour of Dew](docs/guide/02-language-tour.md)** — syntax, strict numeric typing, control flow, and `#feature` flags
+- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 35 stdlib modules (collections, streams, FS, TCP/UDP, TLS, JSON, HTTP)
+- **[Quick Reference & Cheat Sheet](docs/guide/09-cheat-sheet.md)** — everything on one page
+- **[Complete Documentation Hub](docs/README.md)** — guides, debugging, language spec, and internals

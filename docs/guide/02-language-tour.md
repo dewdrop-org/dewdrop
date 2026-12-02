@@ -153,9 +153,9 @@ fn check_positive(n: I32) -> Unit {
 ```
 
 Key rules:
-- **Maximum 6 ABI parameters** per function.
+- **Up to 32 parameters** per function in the self-hosted compiler (31 if returning a dynamic aggregate, since the hidden destination uses one ABI slot). When ABI parameters exceed the target's register argument count (**6** on x86-64, **8** on AArch64 and RV64; silent on Wasm), arguments spill cleanly on the stack and the compiler emits a target-aware spill warning. *(The Goose bootstrap compiler is limited to 6 ABI parameters.)*
 - **Explicit early return:** `return expr` exits early; bare `return` returns `Unit`.
-- **Visibility:** `pub fn` exports a function at the native/Wasm ABI boundary *if* its parameters and return type are host-representable scalars (otherwise it remains callable within the Dew package).
+- **Visibility:** `pub fn` exports a function at the native/Wasm ABI boundary *if* its parameters and return type are host-representable scalars (or JS-hoistable types on `wasm32-js`); otherwise it remains callable within the Dew package.
 - **Evaluation order:** Function arguments, struct initializers, array elements, and binary operands always evaluate strictly **left to right**.
 
 ---
@@ -269,8 +269,8 @@ Pass values on the CLI:
 ```
 
 Built-in features always defined by the compiler:
-- `target` — e.g., `"x86_64"`, `"aarch64"`, `"wasm32-wasi"`, `"wasm32-unknown"`, or their `"-fp16"` variants.
-- `os` — `"linux"`, `"macos"`, `"windows"`, `"wasi"`, `"facet"`, or `"unknown"`.
+- `target` — e.g., `"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32-wasi"`, `"wasm32-unknown"`, `"wasm32-js"`, or their `"-fp16"` variants.
+- `os` — `"linux"`, `"macos"`, `"windows"`, `"wasi"`, `"facet"`, `"js"`, or `"unknown"`.
 - `runtime` — set automatically by `dew test` (`"native"`, `"wasmtime"`, or `"slipstream"`).
 
 Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses. Unset custom flags make `==` false and `!=` true. Excluded declarations are skipped by the lexer, so keep their braces and string literals balanced.
@@ -279,7 +279,7 @@ Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses.
 
 ## 9. Five Things That Surprise Newcomers
 
-1. **Strings don't support `==` on content:** `a == b` on `String` is only valid when comparing against `null` (`s != null`). Use `bytes_equal(a, b)` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings-builders-stdlibbytesdew-stdlibbuffersdew) to compare string contents.
+1. **Strings don't support `==` on content:** `a == b` on `String` is only valid when comparing against `null` (`s != null`). Use `bytes_equal(a, b)` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings--builders-stdlibbytesdew-stdlibbuffersdew) to compare string contents.
 2. **Named fields use newlines or `;`, not commas:** Write `Point::{ x: 1; y: 2 }` (or put each field on its own line), never `Point::{ x: 1, y: 2 }`. The same rule applies to struct definitions, named enum variants, and named patterns.
 3. **Arrays are copied on by-value calls:** Passing `items: Array<U32>` gives the callee an independent copy! To mutate an array—or avoid copying it—pass `&items` to a parameter of type `Ref<Array<U32>>`.
 4. **No implicit integer widening:** `1u8 + 1u32` is a compile error. Write `u32_from_u8(1u8) + 1u32`.

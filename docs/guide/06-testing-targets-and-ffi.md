@@ -1,6 +1,6 @@
-# Testing, Targets, Linking & Foreign Functions
+# Testing, Benchmarking, Targets, Linking & Foreign Functions
 
-This guide covers everything you need to test, cross-compile, link, and integrate Dew programs with C libraries, WebAssembly hosts, and locked packages.
+This guide covers everything you need to test, benchmark, format, cross-compile, link, debug, and integrate Dew programs with C libraries, WebAssembly hosts, JavaScript/TypeScript ESM, and locked packages.
 
 ---
 
@@ -44,8 +44,9 @@ test "only runs under Wasmtime" {
 
 | Command | Target | Runner |
 | --- | --- | --- |
-| `./dew test` | Host native (`x86_64` or `aarch64`) | Native executable |
-| `./dew test -Dtarget=wasm32-wasi` | `wasm32-wasi` (`wasm-wasi` alias accepted) | `wasmtime` |
+| `./dew test` | Host native (`x86_64`, `aarch64`, or `riscv64`) | Native executable |
+| `./dew test -Dtarget=wasm32-wasi` | `wasm32-wasi` (`wasm-wasi` alias accepted) | `wasmtime` (Preview 1) |
+| `./dew test -Dtarget=wasm32-wasip2` | `wasm32-wasi` linked with `--wasi2` (`wasm-wasip2`, `wasi2` aliases accepted) | `wasmtime` (pure adapter-free WASI 0.2) |
 | `./dew test -Druntime=wasmtime` | Automatically selects `wasm32-wasi` | `wasmtime` |
 | `./dew test -Druntime=slipstream` | Automatically selects `wasm32-wasi` | `slip` (or `$DEW_SLIPSTREAM`) |
 | `./dew test --lockfile path/to/dew.lock` | Any | Resolves locked foreign packages |
@@ -54,7 +55,58 @@ Test code can branch on the active runner with `#feature(runtime == "native")`, 
 
 ---
 
-## 2. Targets, OS Profiles & Support Matrix
+## 2. Benchmarking (`dew bench`), Formatting (`dew fmt`) & Editor Tooling
+
+### First-class benchmarks (`bench` & `black_box`)
+
+Declare top-level microbenchmarks with `bench "name" { ... }` and wrap inputs or results in `black_box(expr)` to prevent constant folding and dead-code elimination:
+
+```dew
+fn hash_u32(x: U32) -> U32 {
+    var h = x
+    h = (h ^ (h >> 16)) * 73244475u32
+    h = (h ^ (h >> 16)) * 73244475u32
+    h ^ (h >> 16)
+}
+
+bench "hash u32" {
+    hash_u32(black_box(123456789u32))
+}
+```
+
+Run benchmarks with statistical summaries, Mann-Whitney U significance tests, and JSON baselines:
+
+```sh
+./dew bench                                  # Discover & run benchmarks (src/, benches/, tests/)
+./dew bench -k hash benches/hash.dew         # Filter by substring
+./dew bench --list benches/hash.dew          # List discovered benchmarks without running
+./dew bench --save baseline.json             # Record raw samples as JSON (dew-bench-v1)
+./dew bench --compare baseline.json          # Compare against a saved baseline (95% bootstrap CI)
+./dew bench -Dtarget=wasm32-wasi             # Run benchmarks under Wasmtime
+./dew bench -Dtarget=riscv64                 # Cross-run on RV64 (native or QEMU)
+```
+
+Normal builds and `--test` builds skip `bench` blocks completely.
+
+### Streaming formatter (`dew fmt`)
+
+Format Dew source files with the zero-AST, zero-libc streaming formatter (`tooling/fmt/dew_fmt.dew`):
+
+```sh
+./dew fmt src/main.dew                       # Format in place (lazy copy-on-first-diff)
+./dew fmt --check src/main.dew               # Exit non-zero if formatting differs (CI)
+./dew fmt --stdout --indent 2 src/main.dew   # Write formatted output to stdout
+```
+
+*(Build the native formatter binary in a checkout with `just fmt-bin`; otherwise `dew fmt` falls back to the Wasm-JS formatter under Node.js.)*
+
+### VS Code extension, LSP & Source Debugging
+
+[`editors/vscode/`](../../editors/vscode/) provides Dew TextMate syntax highlighting (including Markdown ` ```dew ` fences), snippets, a Wasm-backed LSP language service (`tooling/analysis/`, built via `just language-service`), formatting, and integrated DAP debugging via either the 100% self-hosted zero-libc debugger **[`ll-dew-b`](../ll-dew-b.md)** (`just ll-dew-b`, `"debuggerBackend": "ll-dew-b"`) or LLDB ([Debugging overview](../debugging.md)).
+
+---
+
+## 3. Targets, OS Profiles & Support Matrix
 
 Select output targets with `-Dtarget=TARGET` and override the OS seen by `#feature(os == ...)` with `-Dos=OS`.
 
@@ -64,34 +116,36 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 | --- | --- | --- | --- |
 | `x86_64`, `x86_64-fp16` | Relocatable ELF64 object | Host OS (`linux`, `macos`, `windows`) | `linux`, `macos`, `windows`, `unknown` |
 | `aarch64`, `aarch64-fp16` | Relocatable ELF64 object | Host OS | `linux`, `macos`, `windows`, `unknown` |
-| `riscv64`, `riscv64-fp16` *(Goose bootstrap only)* | Relocatable ELF64 object | Host OS | `linux`, `unknown` |
+| `riscv64`, `riscv64-fp16` | Relocatable ELF64 object | Host OS | `linux`, `unknown` |
 | `wasm32-wasi`, `wasm32-wasi-fp16` | Multi-memory core Wasm module | `wasi` | *(only `wasi`)* |
 | `wasm32-unknown`, `wasm32-unknown-fp16` | Multi-memory core Wasm module | `unknown` | `facet` |
+| `wasm32-js` (`wasm-js`), `wasm32-js-fp16` *(self-hosted)* | Multi-memory Wasm + `DEWJS01` ESM metadata | `js` | *(only `js`)* |
 
-> **Defaults:** A native self-hosted compiler defaults `-Dtarget` to its own host architecture (`x86_64` or `aarch64`). The WASI-hosted compiler defaults to `wasm32-wasi`.
+> **Defaults:** A native self-hosted compiler defaults `-Dtarget` to its own host architecture (`x86_64`, `aarch64`, or `riscv64`). The WASI-hosted compiler defaults to `wasm32-wasi`.
 
 ### Platform Capabilities Matrix
 
 | Platform | Linking Model | Runtime Characteristics |
 | --- | --- | --- |
-| **Linux x86-64 / AArch64** | Static ELF, **zero libc** (`lld -flavor gnu -static`) | Full checked runtime, parallel scoped tasks, files, clocks, TCP/DNS/HTTP, self-hosted compiler host |
-| **Linux RV64** *(bootstrap)* | Static ELF, **zero libc** | Checked runtime (no self-hosted compiler host or scoped tasks yet) |
+| **Linux x86-64 / AArch64 / RV64** | Static ELF, **zero libc** (`lld -flavor gnu -static`; auto-links OpenSSL only if `stdlib/tls.dew` is used) | Full checked runtime, parallel scoped tasks, streams/sync FS, IPv4/IPv6 TCP+UDP, DNS, HTTP/TLS, RVV 1.0 SIMD on RV64, self-hosted compiler host |
 | **macOS x86-64 / AArch64** | ELF translated to Mach-O, links `libSystem` | Checked runtime, `MAP_JIT` code publication, parallel scoped tasks (pthreads), self-hosted compiler host |
 | **Windows x86-64 / AArch64** | ELF translated to COFF, imports `kernel32` | Checked runtime, parallel scoped tasks (Win32), SysV-to-Win64 thunks; x86-64 supports compiler host |
 | **Wasm WASI Preview 1** | Core Wasm merged with checked runtime + `wasi.wat` | Multi-memory command (`_start` + `memory`), files (preopen), clocks, serial tasks, WASI self-hosted compiler |
-| **Wasm WASI 0.2 Sockets** | Component wrapped via `wasm-tools` + Preview 1 adapter | Adds IPv4 TCP (`net.dew`) and HTTP/1.1 (`http.dew`) |
+| **Wasm WASI 0.2 (pure `--wasi2`)** | Adapter-free WASI 0.2 component (`link_wasm.py --wasi2`) | Native WASI 0.2 FS, streams, clocks, and IPv4/IPv6 TCP + UDP with zero Preview 1 adapter |
+| **Wasm WASI 0.2 Sockets (legacy)** | Component wrapped via `wasm-tools` + `--wasi-sockets-adapter` | Preview 1 command + WASI 0.2 IPv4 TCP (`net.dew`, `http.dew`) |
 | **Wasm Facet 0.1** | Core Wasm merged with checked runtime + `facet.wat` | Exact `std:facet` host imports, multi-result host adapter |
+| **Wasm JS / TypeScript (`wasm-js`)** | `dew build -Dtarget=wasm-js` (`scripts/link_wasm_js.py`) | Reusable `.wasm` + ESM `.mjs` + `.d.ts` with bidirectional JS object/string/array hoisting & static ESM `extern` linking |
 
 ---
 
-## 3. Linking Executables and WebAssembly Commands
+## 4. Linking Executables, WebAssembly Commands & ESM Bundles
 
-The compiler always emits an unlinked object (`.o`) or core module (`.wasm`). Dewdrop includes two linkers in `scripts/` that automatically compile, cache, and link the checked Dew runtime for you:
+The compiler always emits an unlinked object (`.o`) or core module (`.wasm`). Dewdrop includes three linkers in `scripts/` that automatically compile, cache, and link the checked Dew runtime for you:
 
 ### Native linking (`scripts/link_native.py`)
 
 ```sh
-# Linux x86-64 (static, zero libc)
+# Linux x86-64 / AArch64 / RV64 (static, zero libc)
 ./dew -Dtarget=x86_64 app.dew > build/app.o
 python3 scripts/link_native.py linux-x86_64 build/app.o build/app --runtime-dew build/dewdrop-dew
 
@@ -107,7 +161,8 @@ Useful `link_native.py` flags:
 - `--runtime-dew build/dewdrop-dew` — compile the checked runtime with the self-hosted compiler (default uses `build/dewdrop`).
 - `--link-object path/to/extra.o` — link extra C/assembly objects or `.a` archives for unnamespaced foreign symbols.
 - `--lockfile path/to/dew.lock` — supply an explicit package lockfile.
-- `--compiler-host` — link the compiler-driver I/O layer (used when building the compiler itself).
+- `--host-tls` — explicitly link the Linux host OpenSSL provider (auto-enabled when `ds_tls_*` symbols are referenced).
+- `--compiler-host` / `--debugger-host` — link the compiler-driver I/O layer or `ll-dew-b` OS debugger host adapter.
 
 ### WebAssembly linking (`scripts/link_wasm.py`)
 
@@ -117,19 +172,33 @@ Useful `link_native.py` flags:
 python3 scripts/link_wasm.py build/app.wasm build/app-wasi.wasm
 wasmtime run -W multi-memory=y build/app-wasi.wasm
 
+# Pure adapter-free WASI 0.2 component (FS, streams, clocks, IPv4/IPv6 TCP & UDP)
+python3 scripts/link_wasm.py --wasi2 build/app.wasm build/app-wasi2.wasm
+wasmtime run -W multi-memory=y --dir=. -S inherit-network=y -S allow-ip-name-lookup=y build/app-wasi2.wasm
+
 # Facet 0.1 command (auto-detected if importing std:facet, or pass --facet)
 ./dew -Dtarget=wasm32-unknown -Dos=facet app.dew > build/app-facet.wasm
 python3 scripts/link_wasm.py --facet build/app-facet.wasm build/app-facet-cmd.wasm
 
-# WASI 0.2 sockets component (for stdlib/net.dew and stdlib/http.dew)
+# Legacy WASI 0.2 sockets component (for stdlib/net.dew and stdlib/http.dew)
 python3 scripts/link_wasm.py build/app.wasm build/app-net.wasm \
   --wasi-sockets-adapter path/to/wasi_snapshot_preview1.command.wasm
 ```
+
+### JavaScript / TypeScript ESM bundling (`dew build -Dtarget=wasm-js`)
+
+```sh
+./dew build -Dtarget=wasm-js -o dist/app app.dew
+# Emits dist/app.wasm, dist/app.mjs, and dist/app.d.ts
+```
+
+Use `--esm-import NAMESPACE[=SPECIFIER]` to bind `extern "NAMESPACE"` blocks to static JS ESM imports, and `--no-top-level-await` to export an explicit `instantiate()` helper instead of top-level `await`.
 
 Useful `link_wasm.py` flags:
 - `--link-module NAMESPACE path/to/provider.wasm` — link a local Wasm module to satisfy an `extern "NAMESPACE"` block.
 - `--lockfile path/to/dew.lock` — resolve locked Wasm packages.
 - `--allow-import MODULE` — permit an additional unresolved host import in the final command.
+- `--debug-dwarf` — rebuild source DWARF for the linked WASI command.
 
 ### Entry point selection
 
@@ -141,7 +210,7 @@ Before exiting, the runtime verifies that all scratch slots, recursion frames, c
 
 ---
 
-## 4. Foreign Functions (`extern`)
+## 5. Foreign Functions (`extern`)
 
 Use `extern` to call native C/assembly symbols, WebAssembly host functions, or installed foreign packages.
 
@@ -193,14 +262,14 @@ extern fn ping(code: U32) -> U32
 
 ### Foreign ABI rules
 
-- **Maximum 6 scalar parameters** and either a scalar result or `Unit` (void ABI / zero-result Wasm type).
-- **No dynamic aggregates, `String`, SIMD vectors, or `Ref<...>`** at foreign or `export fn` boundaries (only the runtime's internal `extern "rt"` `ds_*` helpers can take checked array references).
+- **Up to 32 scalar parameters** in the self-hosted compiler (standard ABI stack spillover past 6 int / 8 FP on SysV x86-64 or 8 int / 8 FP on AAPCS64 and RV64; Goose bootstrap supports up to 6) and either a scalar result or `Unit` (void ABI / zero-result Wasm type).
+- **No dynamic aggregates, `String`, SIMD vectors, or `Ref<...>`** at native/core-Wasm foreign or `export fn` boundaries (only the runtime's internal `extern "rt"` `ds_*` helpers can take checked array references; `wasm32-js` additionally hoists strings, structs, enums, and arrays across the JS ESM boundary).
 - **Runtime gates:** Every non-freestanding foreign call is automatically bracketed with `dd_enter`/`dd_leave` runtime gates.
 - **Windows x86-64 ABI note:** Dew's internal x86-64 calling convention stays System V even on Windows, so calling Win32 DLL functions directly requires a small ABI shim (as `runtime/foundation/windows_abi.S` provides for the runtime itself).
 
 ---
 
-## 5. Linking External Packages with `dew.lock`
+## 6. Linking External Packages with `dew.lock`
 
 Both `link_native.py` and `link_wasm.py` automatically discover the nearest `dew.lock` (v1 JSON) walking up from the working directory (stopping at `dew.json`), or accept `--lockfile PATH`.
 

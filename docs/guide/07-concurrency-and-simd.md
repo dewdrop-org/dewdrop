@@ -73,7 +73,7 @@ fn sum_squares(limit: U32) -> U32 {
 ### How the runtime executes tasks
 
 - **WebAssembly / WASI:** Tasks lower directly to serial execution (no threads, no task runtime linked). Your code still obeys the exact same completion and trap semantics.
-- **Native (`x86_64` and `aarch64` on Linux, macOS, Windows):** The linker automatically links the task executor *only* if your program uses `spawn`/`join`.
+- **Native (`x86_64`, `aarch64`, and `riscv64` on Linux; `x86_64` and `aarch64` on macOS and Windows):** The linker automatically links the task executor *only* if your program uses `spawn`/`join`.
   - Starts up to **2 background worker threads** lazily on the first `spawn` (Linux: `clone` + 64 KiB guarded 1 MiB stacks + futexes; macOS: `pthread` + mutex/cond; Windows: `CreateThread` + `SRWLOCK`/`CONDITION_VARIABLE`).
   - Uses a bounded **16-entry job queue** and **64 task records**.
   - **Isolated activation contexts:** Each active task gets its own 393 KiB checked scratch/arena context (reused across tasks on the same thread) and inherits the parent's recursion depth. No data is shared; a trap in any child terminates the whole program.
@@ -86,7 +86,7 @@ fn sum_squares(limit: U32) -> U32 {
 
 ## 2. 128-Bit SIMD and FP16
 
-Dew exposes portable 128-bit SIMD vector types that map cleanly to **x86-64 SSE2** (plus AVX-512 FP16/VL), **AArch64 Advanced SIMD / NEON** (plus FP16), **RV64 RVV 1.0** (plus Zvfh via bootstrap), and **WebAssembly SIMD128** (plus the Wasm FP16 proposal).
+Dew exposes portable 128-bit SIMD vector types that map cleanly to **x86-64 SSE2** (plus AVX-512 FP16/VL), **AArch64 Advanced SIMD / NEON** (plus FP16), **RV64 RVV 1.0** (plus Zvfh), and **WebAssembly SIMD128** (plus the Wasm FP16 proposal).
 
 ### Vector types
 
@@ -145,8 +145,8 @@ test "SIMD F32x4 lanes" {
 
 ### Baseline vs. `-fp16` targets
 
-- **Baseline targets** (`x86_64`, `aarch64`, `wasm32-wasi`, `wasm32-unknown`): support `F16x8` storage, `reinterpret`, bitwise ops, and `simd_extract` (widening to `F32`).
-- **FP16 targets** (`x86_64-fp16`, `aarch64-fp16`, `riscv64-fp16`, `wasm32-wasi-fp16`, `wasm32-unknown-fp16`): unlock packed half-precision arithmetic (`simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_splat::<F16x8>`, `simd_replace`). Requires CPU/engine support: AVX-512 FP16 + VL on x86-64, FP16 on AArch64, Zvfh on RV64, or the Wasm FP16 proposal.
+- **Baseline targets** (`x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js`): support `F16x8` storage, `reinterpret`, bitwise ops, and `simd_extract` (widening to `F32`).
+- **FP16 targets** (`x86_64-fp16`, `aarch64-fp16`, `riscv64-fp16`, `wasm32-wasi-fp16`, `wasm32-unknown-fp16`, `wasm32-js-fp16`): unlock packed half-precision arithmetic (`simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_splat::<F16x8>`, `simd_replace`). Requires CPU/engine support: AVX-512 FP16 + VL on x86-64, FP16 on AArch64, Zvfh on RV64, or the Wasm FP16 proposal.
 
 ---
 

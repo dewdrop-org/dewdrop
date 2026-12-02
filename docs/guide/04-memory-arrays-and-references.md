@@ -190,7 +190,7 @@ Key properties:
 - **Zero allocation:** String literals live in read-only data (or a dedicated Wasm data memory) and carry no runtime scratch slot.
 - **Byte-oriented:** `.len` returns byte count (`U32`), and `s[i]` returns `U8`. Dew does not perform Unicode normalization or scalar-value indexing.
 - **Nullable:** `null` represents an absent `String` (or `[U8; N]` when expected). Calling `.len` or indexing `null` traps.
-- **No content `==`:** `s == null` and `s != null` are built in; for content equality or ordering, use `bytes_equal` and `bytes_compare` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings-builders-stdlibbytesdew-stdlibbuffersdew).
+- **No content `==`:** `s == null` and `s != null` are built in; for content equality or ordering, use `bytes_equal` and `bytes_compare` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings--builders-stdlibbytesdew-stdlibbuffersdew).
 - **Building dynamic strings:** Use `Array<U8>`, `ByteBuffer`, or `StringBuilder` from `stdlib/buffers.dew` + `stdlib/bytes.dew`.
 
 ---

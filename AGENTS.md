@@ -52,20 +52,25 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 
 | Path | Role |
 | --- | --- |
-| `self_host/` | The 35-file self-hosted Dew compiler (build order lives in `self_host/sources.txt`). |
+| `self_host/` | The 40-file self-hosted Dew compiler (build order lives in `self_host/sources.txt`). |
 | `compiler/` | The Goose bootstrap compiler (`build/dewdrop`, written in Goose v2026.4). |
-| `runtime/checked/` | Production checked runtime written in `freestanding;` Dew (memory, references, traps, tasks, stdlib `ds_*` intrinsics). |
+| `runtime/checked/` | Production checked runtime written in `freestanding;` Dew (memory, references, traps, tasks, collections, streams/FS/sockets/TLS, stdlib `ds_*` intrinsics). |
 | `runtime/driver/` | Freestanding Dew compiler host (CLI options, feature B-tree, sliding source windows, tape packing, `test` launcher). |
-| `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly and WAT adapters. |
-| `stdlib/` | Standard library `.dew` modules (`README.md` and `docs/guide/05-stdlib-handbook.md`). |
-| `scripts/` | Build, link (`link_native.py`, `link_wasm.py`), test (`test_dew.py`), benchmark, and verification scripts. |
-| `fixtures/` | Language, stdlib, runtime, encoder, and regression test fixtures. |
-| `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`) and normative specs (`docs/dew-syntax.md`, `docs/runtime-foundation.md`, `docs/runtime-platform.md`, `docs/self-host.md`). |
-| `dew` | Top-level CLI wrapper (`./dew` compiles to stdout; `./dew test` runs `test "..." { ... }` blocks). |
+| `runtime/bench/` | Freestanding native benchmark harness for `dew bench`. |
+| `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly, WAT adapters, and WASI 0.2 WIT interfaces. |
+| `stdlib/` | 35 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`). |
+| `tooling/` | Self-hosted Dew developer tooling: zero-AST streaming formatter (`tooling/fmt/`) and Wasm-backed language service core (`tooling/analysis/`). |
+| `ll-dew-b/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). |
+| `debugger/` | Frozen Python DAP debugger reference oracle (LLDB/Wasmtime). |
+| `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, `ll-dew-b`/LLDB debugging). |
+| `scripts/` | Build, link (`link_native.py`, `link_wasm.py`, `link_wasm_js.py`), install (`install.sh`, `install.ps1`), test (`test_dew.py`), bench (`bench_dew.py`), and verification scripts. |
+| `fixtures/` | Language, stdlib, runtime, encoder, debug, tooling, and regression test fixtures. |
+| `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`), debugging docs, and normative specs (`docs/dew-syntax.md`, `docs/runtime-foundation.md`, `docs/runtime-platform.md`, `docs/self-host.md`). |
+| `dew` | Top-level CLI wrapper (`./dew` compiles to stdout; `./dew build`, `./dew fmt`, `./dew test`, `./dew bench`). |
 
 ### Two compilers to keep straight
-- **`build/dewdrop-dew` (via `./dew`):** Primary self-hosted compiler. Multi-file inputs or seekable stdin, writes artifact to stdout. Supports `x86_64`, `aarch64`, `wasm32-wasi`, `wasm32-unknown` (+ `-fp16`), `spawn`/`join`, and `--test`.
-- **`build/dewdrop`:** Goose bootstrap compiler. Single-file `SOURCE OUTPUT` or `--check SOURCE`. Also supports `riscv64`, `impl` blocks, and legacy Stage-0 `record`/`root`/`callback`/`code_*` fixtures.
+- **`build/dewdrop-dew` (via `./dew`):** Primary self-hosted compiler. Multi-file inputs or seekable stdin, writes artifact to stdout. Supports `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), up to 32 parameters, `spawn`/`join`, `--test`, `--bench`, and `--debug-info`.
+- **`build/dewdrop`:** Goose bootstrap compiler. Single-file `SOURCE OUTPUT` or `--check SOURCE`. Also supports inherent `impl` blocks, `for item in array`, and legacy Stage-0 `record`/`root`/`callback`/`code_*` fixtures.
 
 ---
 
@@ -85,15 +90,24 @@ Pinned tools are listed in [`.mise.toml`](.mise.toml) (`mise trust && mise insta
 
 ```sh
 just self-host                       # Rebuild build/dewdrop and build/dewdrop-dew
-./dew test                           # Run first-class Dew tests (add -Dtarget=wasm32-wasi for Wasmtime)
+./dew test                           # Run first-class Dew tests (add -Dtarget=wasm32-wasi or wasm32-wasip2)
+./dew bench                          # Run first-class Dew benchmarks (bench "..." { ... })
+./dew fmt --check                    # Check formatting with zero-AST streaming formatter
 just check                           # Bootstrap + golden native/Wasm checks + first-shelf stdlib
 just check-self-host-native          # Differential checks of self-host vs. Goose oracle
 just check-self-host-native-rebuild  # Full self-rebuild & byte-identical fixed-point gate
 just check-checked-runtime           # Production freestanding Dew checked runtime checks
 just check-stdlib-modules            # Standard library module suite (pass module names to scope)
+just check-io-net-tls-wasi2          # Streams, sync FS, IPv4/IPv6 TCP+UDP, WASI 0.2, and host TLS
 just check-scoped-tasks              # Native worker pool + WASI serial task semantics
 just check-foreign-imports           # extern blocks and dew.lock package resolution
 just check-wasm-runtime              # WASI Preview 1 and Facet 0.1 runtime checks
+just check-wasm-js                   # wasm32-js ESM + TypeScript bundle checks
+just check-wide-params               # Up to 32 function parameters & target spill warnings
+just check-bench                     # First-class bench / black_box / ./dew bench suite
+just check-fmt                       # Streaming Dew formatter suite
+just check-language-service          # TextMate grammar, Wasm-backed LSP, and formatter suite
+just check-ll-dew-b                  # 100% self-hosted ll-dew-b debugger checks
 just check-cross                     # x86-64, AArch64, and RV64 QEMU cross-target checks
 just check-encoders                  # Standalone x86, AArch64, RV64, and Wasm encoder suites
 just release-linux                   # Stripped Linux release + byte-identical output check

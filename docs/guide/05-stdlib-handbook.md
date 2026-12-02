@@ -14,15 +14,17 @@ Pass the `.dew` files you need alongside your application sources:
 
 ### Dependency rule
 
-Only **`stdlib/bytes.dew`** and **`stdlib/types.dew`** are required by other stdlib modules:
+Only **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, and **`stdlib/io.dew`** are required by other stdlib modules (35 modules total):
 
 | If you use... | Also include |
 | --- | --- |
 | `buffers.dew`, `files.dew`, `http.dew`, `net.dew`, `url.dew` | `stdlib/bytes.dew` |
 | `btree.dew`, `fast_sort.dew` | `stdlib/types.dew` |
+| `io.dew` | `stdlib/types.dew`, `stdlib/bytes.dew` |
+| `fs.dew`, `sockets.dew`, `tls.dew` | `stdlib/types.dew`, `stdlib/bytes.dew`, `stdlib/io.dew` |
 | `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `numbers.dew`, `option.dew`, `random.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
 
-*(For `net.dew` and `http.dew` on WebAssembly, also link with `--wasi-sockets-adapter`; see [Networking & HTTP](#9-networking-http-stdlibnetdew-stdlibhttpdew).)*
+*(For `fs.dew` and `sockets.dew` on WASI 0.2, link with `scripts/link_wasm.py --wasi2` or run `dew test -Dtarget=wasm32-wasip2`. For legacy `net.dew`/`http.dew` on Wasm, link with `--wasi-sockets-adapter`; see [Networking, Streams, FS & TLS](#10-zig-style-streams-sync-fs-ipv4ipv6-sockets-and-host-tls).)*
 
 ---
 
@@ -146,16 +148,16 @@ test "building validated UTF-8 text" {
 
 ### Hash Maps & Sets (`stdlib/hash.dew`)
 
-Open-addressed hash tables with backward-shift deletion. String keys must be non-null (`assert(key != null)`) and are copied into the map's backing `Array<U64>` storage.
+Swiss-SWAR 8-way parallel control-byte hash tables (87.5% load factor, in-place rehashing, packed 1B/byte string pool, register fast-path for <=16-byte string keys) backed by freestanding runtime kernels. String keys must be non-null (`assert(key != null)`) and are copied into the map's backing `Array<U64>` storage.
 
 Types: `HashMap`, `HashSet`, `StringMap`, `StringSet` (all aliases for `Array<U64>`; borrow parameter alias `Table = Ref<Array<U64>>`).
 
 | Family | Operations |
 | --- | --- |
-| **`U64` → `U64` Map** | `map_new()`, `map_put(&m, k, v) -> Bool` (`true` if newly inserted), `map_get(&m, k, fallback) -> U64`, `map_contains(&m, k) -> Bool`, `map_remove(&m, k) -> Bool`, `map_len(&m) -> U32` |
+| **`U64` → `U64` Map** | `map_new()`, `map_put(&m, k, v) -> Bool` (`true` if newly inserted), `map_get(&m, k, fallback) -> U64`, `map_get_opt(&m, k) -> Option<U64>`, `map_get_or_insert(&m, k, def)`, `map_contains(&m, k) -> Bool`, `map_remove(&m, k) -> Bool`, `map_len(&m) -> U32`, `map_reserve`, `map_clear`, `map_keys`, `map_values` |
 | **`U64` Set** | `set_new()`, `set_add(&s, k) -> Bool`, `set_contains(&s, k) -> Bool`, `set_remove(&s, k) -> Bool`, `set_len(&s) -> U32` |
-| **`String` → `U64` Map** | `string_map_new()`, `string_map_put(&m, k, v)`, `string_map_get(&m, k, fallback)`, `string_map_contains(&m, k)`, `string_map_remove(&m, k)`, `string_map_len(&m)` |
-| **`String` Set** | `string_set_new()`, `string_set_add(&s, k)`, `string_set_contains(&s, k)`, `string_set_remove(&s, k)`, `string_set_len(&s)` |
+| **`String` → `U64` Map** | `string_map_new()`, `string_map_put(&m, k, v)`, `string_map_get(&m, k, fallback)`, `string_map_contains(&m, k)`, `string_map_remove(&m, k)`, `string_map_len(&m)`, plus zero-copy `*_slice` variants for `Array<U8>` slices |
+| **`String` Set** | `string_set_new()`, `string_set_add(&s, k)`, `string_set_contains(&s, k)`, `string_set_remove(&s, k)`, `string_set_len(&s)`, plus `*_slice` variants |
 
 ```dew
 test "string hash map" {
@@ -171,13 +173,11 @@ test "string hash map" {
 
 ### Circular Deque (`stdlib/deque.dew`)
 
-Growable ring buffer of `U64` values (`type Deque = Array<U64>`, `type Ring = Ref<Array<U64>>`):
+In-place growing circular ring buffer of `U64` values (`type Deque = Array<U64>`, `type Ring = Ref<Array<U64>>`):
 
-- `deque_new() -> Deque`
-- `deque_len(queue: Ring) -> U32`
-- `deque_push_front(queue: Ring, value: U64) -> U32` / `deque_push_back(queue: Ring, value: U64) -> U32`
-- `deque_peek_front(queue: Ring, fallback: U64) -> U64` / `deque_peek_back(queue: Ring, fallback: U64) -> U64`
-- `deque_pop_front(queue: Ring, fallback: U64) -> U64` / `deque_pop_back(queue: Ring, fallback: U64) -> U64`
+- `deque_new() -> Deque`, `deque_len(queue: Ring) -> U32`, `deque_clear(queue: Ring)`
+- `deque_push_front` / `deque_push_back`, `deque_get` / `deque_set`, `deque_rotate_left` / `deque_rotate_right`
+- `deque_peek_front` / `deque_peek_back`, `deque_pop_front` / `deque_pop_back` (plus `Option<U64>` variants)
 
 ### Binary Min-Heap & Max-Heap (`stdlib/heap.dew`)
 
@@ -350,7 +350,56 @@ wasmtime run -S inherit-network=y -S allow-ip-name-lookup=y build/app-sockets.wa
 
 ---
 
-## 10. Randomness & Host Declarations (`random.dew`, `wasi.dew`, `facet.dew`, `option.dew`)
+## 10. Zig-Style Streams, Sync FS, IPv4/IPv6 Sockets, and Host TLS
+
+Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these modules. All four return typed `Result<T, IoError>` values and run on zero-libc Linux syscalls (TLS opts into host OpenSSL automatically) as well as pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`).
+
+### Buffered Streams (`stdlib/io.dew`)
+
+Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Array<U64>` (1 byte/byte with inline buffer + closed-tag runtime dispatch, zero vtables):
+
+- **Constructors:** `reader_from_bytes`, `reader_from_str`, `reader_from_writer`, `reader_empty`, `reader_stdin`, `reader_from_file_handle`, `reader_from_tcp_handle`, `reader_from_tls_handle`; matching `writer_to_bytes`, `writer_stdout`, `writer_stderr`, `writer_discard`, and handle writers.
+- **Reading:** `reader_peek_byte`, `reader_take_byte`, `reader_toss`, `reader_discard`, `reader_peek_bytes`, `reader_read_some`, `reader_read_exact`, `reader_read_all`, SWAR-accelerated `reader_take_delimiter_exclusive` / `reader_take_delimiter_inclusive`, `reader_set_limit`, endian reads (`u16`/`u32`/`u64` LE/BE), and direct packed-buffer `reader_stream_to` / `reader_stream_all`.
+- **Writing:** `writer_write_byte`, `writer_write_all`, `writer_write_str`, `writer_splat_byte`, `writer_write_dec_u64`/`i64`, `writer_write_hex_u64`, endian writes (`u16`/`u32`/`u64` LE/BE), and `writer_flush`.
+
+### Capability-Oriented Synchronous Filesystem (`stdlib/fs.dew`)
+
+Types: `Dir`, `File`, `DirIter`, `FileStat`, `SeekFrom`, `FileKind`. Works on Linux (zero-libc syscalls), WASI Preview 1, and native WASI 0.2:
+
+- **Directories:** `fs_cwd`, `fs_preopen`, `dir_open_dir`, `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`, `dir_remove_file`, `dir_rename`, `dir_iter_open` / `dir_iter_next` / `dir_iter_close`.
+- **Files & Streams:** `file_read`, `file_write`, `file_pread`, `file_pwrite`, `file_seek`, `file_tell`, `file_set_len`, `file_sync`, `file_sync_data`, `file_stat`, `file_close`, plus `file_reader(file)` and `file_writer(file)` stream adapters.
+
+### Typed IPv4/IPv6 TCP & UDP Sockets (`stdlib/sockets.dew`)
+
+Types: `IpAddr`, `SocketAddr`, `TcpStream`, `TcpListener`, `UdpSocket`, `Shutdown`. Runs on zero-libc Linux and pure adapter-free WASI 0.2:
+
+- **Addressing & DNS:** `ipv4(a, b, c, d)`, `ipv4_localhost()`, `ipv6_localhost()`, `socket_addr(ip, port)`, `net_resolve_first(host)`.
+- **TCP:** `tcp_connect_addr`, `tcp_listen_addr` (`SO_REUSEADDR`), `tcp_accept_stream`, `tcp_shutdown`, `tcp_set_nodelay`, `tcp_set_timeout`, `tcp_stream_local_addr`, `tcp_stream_peer_addr`, `tcp_stream_close`, `tcp_listener_close`, plus `tcp_reader(stream)` and `tcp_writer(stream)`.
+- **UDP:** `udp_bind`, `udp_connect`, `udp_send_to`, `udp_recv_from`, `udp_send`, `udp_recv`, `udp_local_addr`, `udp_set_timeout`, `udp_close`.
+
+**Linking for pure adapter-free WASI 0.2:**
+
+```sh
+./dew -Dtarget=wasm32-wasi app.dew stdlib/sockets.dew stdlib/io.dew stdlib/bytes.dew stdlib/types.dew > build/app.wasm
+python3 scripts/link_wasm.py --wasi2 build/app.wasm build/app-wasi2.wasm
+wasmtime run -W multi-memory=y --dir=. -S inherit-network=y -S allow-ip-name-lookup=y build/app-wasi2.wasm
+```
+
+Or run tests directly with `./dew test -Dtarget=wasm32-wasip2 ...`.
+
+### Host TLS 1.3 & Streaming HTTPS (`stdlib/tls.dew`)
+
+Type: `TlsStream`. Provides host-backed TLS with strict peer certificate and hostname verification:
+
+- **Connections:** `tls_supported()`, `tls_connect(host, port)`, `tls_connect_with_ca(host, port, &ca_pem, alpn)`, `tls_connect_custom(...)`, `tls_alpn(stream, &out)`, `tls_read`, `tls_write`, `tls_shutdown`, `tls_close`.
+- **Streams & HTTPS:** `tls_reader(stream)`, `tls_writer(stream)`, and `https_get(host, port, path, &ca_pem, &body_out, max_body) -> Result<U32, IoError>`.
+- **Zero-libc preservation on Linux:** `scripts/link_native.py` automatically links the host OpenSSL provider (`--host-tls`) **only** when `ds_tls_*` symbols are referenced; binaries that do not use TLS stay 100% static and zero-libc.
+
+Run `just check-io-net-tls-wasi2` to exercise the full streams, FS, IPv4/IPv6 TCP+UDP, WASI 0.2, and TLS 1.3 + HTTPS test suite.
+
+---
+
+## 11. Randomness & Host Declarations (`random.dew`, `wasi.dew`, `facet.dew`, `option.dew`)
 
 ### Deterministic PRNG (`stdlib/random.dew`)
 

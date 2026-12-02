@@ -1,5 +1,7 @@
 # Production runtime migration
 
+> **Note (post-migration updates):** The tables and measurements below preserve the original Zig-to-Dew runtime migration checkpoint (`90ead0f9`–`b8fc8235`). Since that milestone, Dewdrop has added first-class self-hosted **Linux RV64** (`riscv64` / `riscv64-fp16` with RVV 1.0 and scoped tasks), **`wasm32-js`** ESM bundles, pure adapter-free **WASI 0.2** (`--wasi2`), **host TLS 1.3** (`stdlib/tls.dew`), up to **32 function parameters**, and **40-file** self-host builds (~102 ms Wasm / ~107 ms x86-64, 1,984 KiB RSS — see [`docs/retained-tape-scaling.md`](retained-tape-scaling.md#full-compiler-self-build-2026-12-02)).
+
 The migration starts from `90ead0f9`, the head of PR #10 with all 16 checks passing. Use the [foundation design](runtime-foundation.md) for machine and platform contracts and the [dependency inventory](runtime-inventory.md) for the inventory of primitives and platform calls. This ledger tracks the normal application and compiler build paths.
 
 | Dependency | Current owner | Dew replacement | Public contract | Build path | Tests | Status |

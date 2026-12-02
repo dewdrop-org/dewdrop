@@ -11,8 +11,9 @@ concatenate the sources into one file with line breaks between them.
   helpers for growable arrays.
 - `bytes.dew`: equality, ordering, prefix/suffix/search, ASCII case conversion,
   and copying immutable strings into growable byte arrays.
-- `sort.dew`: stable ascending insertion sorts for every ordered integer array
-  type currently supported by Dew's growable arrays.
+- `sort.dew`: stable ascending bottom-up merge sorts for every ordered integer
+  array type currently supported by Dew's growable arrays (see also
+  `fast_sort.dew` for linear-time radix and counting sorts).
 
 Parsers return `Option<T>` and reject empty strings, signs without digits,
 non-decimal bytes, and overflow. Formatting, mutation, and append helpers return
@@ -78,9 +79,9 @@ imports.
 
 `wasi.dew` and `facet.dew` contain reusable signatures. WASI pointers are byte
 offsets in memory zero. Facet linear-memory calls take an explicit memory
-index. The files cover up to six scalar parameters and zero or one scalar
-result. Facet operations such as `stdio_stdout` and WASI operations such as
-`path_open` require a wider foreign ABI.
+index. These reusable declaration files currently cover up to six scalar
+parameters and zero or one scalar result (the self-hosted compiler itself
+supports up to 32 scalar parameters).
 
 ## Library modules
 

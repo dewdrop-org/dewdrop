@@ -9,17 +9,24 @@ A concise one-page reference for writing, compiling, and testing Dew.
 ```sh
 ./dew main.dew lib.dew > app.o                     # Compile to native ELF object (host arch)
 ./dew < main.dew > app.o                           # Compile from seekable stdin (native only)
+./dew -Dtarget=riscv64 main.dew > app-rv.o         # Cross-compile to RISC-V 64 (RV64IMAFD + RVV)
 ./dew -Dtarget=wasm32-wasi main.dew > app.wasm     # Compile to WASI core Wasm module
 ./dew -Dtarget=aarch64 -Dos=macos main.dew > a.o   # Cross-compile with explicit OS feature
 ./dew -Dmode=fast main.dew > app.o                 # Pass custom #feature flag
 
+./dew build -Dtarget=wasm-js -o dist/app app.dew   # Emit .wasm + ESM .mjs + .d.ts bundle
+./dew fmt [--check] [--stdout] main.dew            # Format Dew source (zero-AST streaming)
+
 ./dew test                                         # Discover & run project tests natively
 ./dew test file.dew stdlib/bytes.dew               # Run tests in specific files
-./dew test -Dtarget=wasm32-wasi                    # Run tests under Wasmtime
+./dew test -Dtarget=wasm32-wasi                    # Run tests under Wasmtime (Preview 1)
+./dew test -Dtarget=wasm32-wasip2                  # Run tests under Wasmtime (pure WASI 0.2)
 ./dew test -Druntime=slipstream                    # Run tests under Slipstream
 
+./dew bench [--save base.json | --compare base.json]  # Run bench "..." { ... } blocks
+
 python3 scripts/link_native.py linux-x86_64 app.o app
-python3 scripts/link_wasm.py app.wasm app-wasi.wasm
+python3 scripts/link_wasm.py app.wasm app-wasi.wasm         # add --wasi2 for adapter-free WASI 0.2
 wasmtime run -W multi-memory=y app-wasi.wasm
 ```
 
@@ -48,6 +55,7 @@ fn add(a: I32, b: I32) -> I32 { a + b }            // Private function
 pub fn main() -> U32 { 0 }                         // Exported entry (0 params)
 recursive fn fact(n: U32) -> U32 { ... }           // Opt-in recursion (checked depth)
 test "description" { assert(add(1, 2) == 3) }      // First-class test (skipped in normal builds)
+bench "name" { add(black_box(1), black_box(2)) }   // First-class benchmark (`./dew bench`)
 
 #feature(target == "wasm32-wasi" && mode != "off") // Guard next declaration or named field
 extern "std:wasi" { fn exit_app(s: U32) -> Unit = "proc_exit" }
@@ -97,7 +105,7 @@ let n = if value is Some(x) && x > 0 { x } else { 0 }  // Guarded conditional bi
 
 ## Key Built-In Operations
 
-- **Checks & conversions:** `assert(cond)`, `u32_from_u8(b)`, `u32_pair(lo, hi)`, `u32_low(x)`, `u32_high(x)`
+- **Checks, benches & conversions:** `assert(cond)`, `black_box(expr)`, `u32_from_u8(b)`, `u32_pair(lo, hi)`, `u32_low(x)`, `u32_high(x)`
 - **Arrays & refs:** `arr.len` / `arr.length` / `array_length(arr)`, `arr.push(v)` *(returns new len)*, `&arr`, `&arr[i]`, `array_ref(arr, i)`, `ref_get(r)`, `ref_set(r, v)`
 - **SIMD:** `simd_v128`, `simd_u32x4`, `simd_splat`, `simd_extract`, `simd_replace`, `simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_sum`, `simd_and`, `simd_or`, `simd_xor`, `reinterpret::<Vec>(v)`
 
@@ -107,7 +115,7 @@ let n = if value is Some(x) && x > 0 { x } else { 0 }  // Guarded conditional bi
 
 | Resource | Limit |
 | --- | --- |
-| Function ABI parameters | 6 |
+| Function parameters | 32 in self-host (spill warning >6 x86-64 / >8 AArch64 & RV64; 6 in bootstrap) |
 | Type parameters / applied type arguments | 6 |
 | Generic function specializations per module | 256 |
 | Product fields | 32 |

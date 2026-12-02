@@ -1,10 +1,11 @@
-# Dew bootstrap compiler
+# Dew self-hosted compiler
 
-The implementation under `self_host/` compiles Dew to Wasm and to relocatable
-x86-64 and AArch64 objects. The bootstrap compiler, built with unchanged Goose,
-generates the first native executable. Dew then compiles its full source into
-the objects used by the native and WASI rebuild checks. The rebuilt compilers
-reproduce the module and both native objects byte for byte.
+The 40-file implementation under `self_host/` compiles Dew to WebAssembly
+(`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`) and to relocatable x86-64,
+AArch64, and RV64 ELF64 objects. The bootstrap compiler, built with unchanged
+Goose, generates the first native executable. Dew then compiles its full source
+into the objects used by the native and WASI rebuild checks. The rebuilt
+compilers reproduce the module and native objects byte for byte.
 
 ```sh
 mise install
@@ -27,33 +28,38 @@ strip executable. The compact artifact intentionally has no symbols, unwind
 metadata, or ELF section table; retain the unstripped binary for debugging and
 core-dump symbolization.
 
-The native command defaults to the architecture it was built for, either
-x86-64 or AArch64. It accepts one or more source paths and reads a seekable
+The native command defaults to the architecture it was built for: x86-64,
+AArch64, or RV64. It accepts one or more source paths and reads a seekable
 source file on stdin when given no paths. The WASI command defaults to
 `wasm32-wasi` and takes source paths relative to the first preopened directory.
-Use `-Dtarget=TARGET` to select `x86_64`, `aarch64`, `wasm32-unknown`, or
-`wasm32-wasi`. Add `-fp16` to the target value for the FP16 profile.
+Use `-Dtarget=TARGET` to select `x86_64`, `aarch64`, `riscv64`,
+`wasm32-unknown`, `wasm32-wasi`, or `wasm32-js` (`wasm-js`). Add `-fp16` to the
+target value for the FP16 profile.
 Guards such as `#feature(target == "wasm32-wasi")` use the selected target.
 Use `-Dos=OS` to override the [output environment](dew-syntax.md#22-feature-flags)
 seen by feature guards.
-Both Wasm targets emit a core module. Link it with `scripts/link_wasm.py`
-to produce a WASI command.
+Core Wasm targets emit a core module; link it with `scripts/link_wasm.py`
+(or `--wasi2` for an adapter-free WASI 0.2 component) to produce a WASI command,
+or use `dew build -Dtarget=wasm-js -o OUTPUT ...` to emit a `.wasm` + `.mjs` +
+`.d.ts` ESM bundle.
 Both commands write diagnostics to stderr and emit an artifact to stdout after
 accepting the entire package.
 
-Native compiler archives include the `dew` CLI and the files it needs to link
-and run tests. Add the extracted directory to PATH to run `dew test` from a
-project. On Linux and macOS, the compiler binary also accepts `test` directly,
-for example `build/dewdrop-dew test source.dew` in a checkout.
+Native compiler archives include the `dew` CLI (`dew`, `dew.cmd` on Windows)
+and the files needed to link, run `dew test`, run `dew bench`, build `wasm-js`
+bundles, and format code. Add the extracted directory to PATH (or use
+`scripts/install.sh` / `scripts/install.ps1`). On Linux and macOS, the compiler
+binary also accepts `test` directly, for example `build/dewdrop-dew test source.dew`
+in a checkout.
 
 The compiler caches two source windows across all files. The first file and
 files larger than 64 KiB use 32 KiB windows. The other files use 4 KiB windows.
 It stages 3 KiB of output at a time.
 The lexer passes tokens as pairs of source offsets without allocating records.
-Linux x86-64 and AArch64 use the libc-free runtime. Build other host executables
-with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew` and the appropriate platform from
-`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`, and
-`windows-x86_64`.
+Linux x86-64, AArch64, and RV64 use the libc-free runtime. Build other host
+executables with `scripts/build_self_host.py --dew-compiler build/dewdrop-dew`
+and the appropriate platform from `linux-x86_64`, `linux-aarch64`,
+`linux-riscv64`, `macos-aarch64`, `macos-x86_64`, and `windows-x86_64`.
 
 To measure the native Linux self-build with the same Wasm target as the parity
 check, run this after `just check-self-host-native-rebuild` with Goose and the Dew runtime.
@@ -65,7 +71,7 @@ build/measure-process build/self-rebuild/dewdrop-native -Dtarget=wasm32-wasi \
 ```
 
 The monitor reports elapsed nanoseconds and peak RSS in bytes for the compiler
-process. The [migration performance record](runtime-migration.md#performance) describes comparable build and execution measurements. The former Linux x86-64 budgets are recorded in the [optimization history](tape-optimization-todo.md).
+process. The [migration performance record](runtime-migration.md#performance-measurements) describes comparable build and execution measurements. The former Linux x86-64 budgets are recorded in the [optimization history](tape-optimization-todo.md).
 
 The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
 16,384 input-dependent public routines and records raw wall-time and peak-RSS
@@ -99,9 +105,13 @@ keeps packed analyzed tapes for emission. It derives exact result facts from
 reachable returns, including fall-through, and solves recursive return
 equations before materializing facts at call sites. Calls retain their effects.
 The native backend uses callee-saved registers for its first four homes,
-reuses spill slots, and resolves calls within the generated text. The current
-coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, `I64`, `F32`, and `F64`
-parameters and results, public and private calls, and ordinary foreign calls.
+reuses spill slots, and resolves calls within the generated text. The current coverage includes `Bool`, `U8`, `U32`, `I32`, `U64`, `I64`, `F32`,
+and `F64` parameters and results (up to 32 parameters with standard ABI stack
+spillover and target-aware spill warnings past 6 on x86-64 or 8 on AArch64 and
+RV64), public and private calls, ordinary foreign calls, `--test` test entries,
+`--bench` benchmark entries with `black_box`, `--debug-info` source debugging
+metadata (`DEWDBG02`/`DEWTYP01`/`DEWSRC01`), and `wasm32-js` (`DEWJS01`) ESM
+metadata.
 The backends emit scalar comparisons, integer and floating-point arithmetic,
 and integer shifts. The native backends pass mixed integer and floating-point
 arguments in the platform ABI's separate register classes. The compiler rounds
@@ -110,17 +120,18 @@ constant folding follows the same rounding rule. Native folding uses exactness
 proofs that preserve the caller's floating-point environment.
 
 The SIMD intrinsics construct, reinterpret, and operate on `V128` and the
-integer and floating-point lane types. Wasm uses `v128` locals. x86-64 uses
-SSE2 and AArch64 uses Advanced SIMD. Both native targets keep vectors in
-registers when their homes fit and their values do not cross calls, and use
-16-byte stack homes for the rest. Parallel copies preserve vector loop
+integer and floating-point lane types. Wasm uses `v128` locals, x86-64 uses
+SSE2, AArch64 uses Advanced SIMD, and RV64 uses RVV 1.0. Native targets keep
+vectors in registers when their homes fit and their values do not cross calls,
+and use 16-byte stack homes for the rest. Parallel copies preserve vector loop
 variables on backedges. Baseline targets extract `F16x8` lanes as `F32`.
 The compiler fully unrolls eligible unit-step counted loops with up to eight
 iterations. It vectorizes zero-based `U8` sum, AND, OR, and XOR reductions over
 immutable strings, with a scalar remainder over the checked range.
 The `-fp16` target suffix enables packed half-precision arithmetic on Wasm,
-x86-64, and AArch64. Those targets require engine support for the Wasm FP16
-proposal, AVX-512 FP16 with VL, or the AArch64 FP16 extension, respectively.
+x86-64, AArch64, and RV64. Those targets require engine support for the Wasm
+FP16 proposal, AVX-512 FP16 with VL, the AArch64 FP16 extension, or RV64 Zvfh,
+respectively.
 
 The backend brackets foreign calls with the runtime's entry and exit gates.
 It emits checks for integer division by zero, signed integer division overflow,

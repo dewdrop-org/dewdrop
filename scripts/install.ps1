@@ -1,0 +1,279 @@
+# Dewdrop cross-platform installer for Windows (PowerShell 5.1 & PowerShell 7+).
+#
+# Usage:
+#   irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+#
+# Environment variable overrides (for `irm ... | iex`):
+#   $env:DEW_VERSION = "v0.1.0"
+#   $env:DEW_INSTALL_DIR = "$env:LOCALAPPDATA\Dewdrop"
+#   $env:DEW_ARCHIVE = "C:\path\to\dewdrop-windows-x86_64.zip"
+#   $env:DEW_NO_MODIFY_PATH = "1"
+#   $env:NO_COLOR = "1"
+
+[CmdletBinding()]
+param(
+    [string]$Version = $(if ($env:DEW_VERSION) { $env:DEW_VERSION } else { "latest" }),
+    [string]$InstallDir = $(if ($env:DEW_INSTALL_DIR) { $env:DEW_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Dewdrop" }),
+    [string]$Archive = $env:DEW_ARCHIVE,
+    [string]$Repo = $(if ($env:DEW_REPO) { $env:DEW_REPO } else { "jtenner/dewdrop" }),
+    [switch]$FromSource = ($env:DEW_FROM_SOURCE -eq "1"),
+    [switch]$NoModifyPath = ($env:DEW_NO_MODIFY_PATH -eq "1")
+)
+
+$ErrorActionPreference = "Stop"
+
+# Ensure TLS 1.2 on Windows PowerShell 5.1.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+}
+
+$UseColor = -not [bool]$env:NO_COLOR
+
+function Write-Styled {
+    param([string]$Text, [string]$Color = "Gray", [switch]$NoNewline)
+    if ($UseColor) {
+        Write-Host $Text -ForegroundColor $Color -NoNewline:$NoNewline
+    } else {
+        Write-Host $Text -NoNewline:$NoNewline
+    }
+}
+
+function Write-Banner {
+    Write-Host ""
+    Write-Styled "    /\     " -Color Cyan -NoNewline
+    Write-Styled "Dewdrop" -Color White -NoNewline
+    Write-Styled " -- Self-Hosted AOT Compiler for Dew" -Color DarkGray
+    Write-Styled "   /  \    " -Color Cyan -NoNewline
+    Write-Styled "Direct-to-SSA * Zero GC * Native & WebAssembly" -Color DarkGray
+    Write-Styled "  (    )   " -Color Blue -NoNewline
+    Write-Styled "https://github.com/$Repo" -Color DarkGray
+    Write-Styled "   ``--'    " -Color Blue
+    Write-Host ""
+}
+
+function Write-Step([string]$Message) {
+    Write-Styled "==> " -Color Cyan -NoNewline
+    Write-Styled $Message -Color White
+}
+
+function Write-Info([string]$Message) {
+    Write-Styled "    $Message" -Color DarkGray
+}
+
+function Write-Ok([string]$Message) {
+    Write-Styled "  [ok] " -Color Green -NoNewline
+    Write-Host $Message
+}
+
+function Write-Warn([string]$Message) {
+    Write-Styled "  [!] " -Color Yellow -NoNewline
+    Write-Host $Message
+}
+
+function Get-DewPlatform {
+    $rawArch = $env:PROCESSOR_ARCHITEW6432
+    if (-not $rawArch) { $rawArch = $env:PROCESSOR_ARCHITECTURE }
+    switch -Regex ($rawArch) {
+        "^(AMD64|x86_64|X64)$" { return "windows-x86_64" }
+        "^(ARM64|aarch64)$"    { return "windows-aarch64" }
+        default {
+            throw "Unsupported Windows architecture: $rawArch"
+        }
+    }
+}
+
+function Resolve-ReleaseAsset {
+    param([string]$Platform)
+
+    $apiUrl = if ($Version -eq "latest") {
+        "https://api.github.com/repos/$Repo/releases/latest"
+    } else {
+        "https://api.github.com/repos/$Repo/releases/tags/$Version"
+    }
+
+    $headers = @{
+        "Accept"     = "application/vnd.github+json"
+        "User-Agent" = "dewdrop-installer"
+    }
+
+    try {
+        $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -Method Get
+    } catch {
+        return $null
+    }
+
+    $candidates = @("dewdrop-$Platform.zip")
+    if ($Platform -eq "windows-aarch64") {
+        # Windows 11 ARM64 can run the verified x86_64 compiler package transparently.
+        $candidates += "dewdrop-windows-x86_64.zip"
+    }
+
+    foreach ($assetName in $candidates) {
+        $match = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+        if ($match) {
+            $shaAsset = $release.assets | Where-Object { $_.name -eq "$assetName.sha256" } | Select-Object -First 1
+            return [PSCustomObject]@{
+                Name        = $match.name
+                Url         = $match.browser_download_url
+                ChecksumUrl = if ($shaAsset) { $shaAsset.browser_download_url } else { $null }
+            }
+        }
+    }
+    return $null
+}
+
+function Add-UserPathEntry {
+    param([string]$Directory)
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $entries = @()
+    if ($userPath) {
+        $entries = $userPath -split ";" | Where-Object { $_ -and $_.Trim() -ne "" }
+    }
+
+    $normalized = $Directory.TrimEnd("\")
+    $exists = $entries | Where-Object { $_.TrimEnd("\") -ieq $normalized }
+
+    if ($exists) {
+        Write-Ok "$Directory is already in your User PATH"
+    } elseif ($NoModifyPath) {
+        Write-Info "Skipped PATH modification (-NoModifyPath). Add manually: $Directory"
+    } else {
+        $updated = (@($Directory) + $entries) -join ";"
+        [Environment]::SetEnvironmentVariable("Path", $updated, "User")
+        Write-Ok "Added $Directory to your User PATH"
+    }
+
+    # Update current PowerShell session immediately.
+    $sessionEntries = ($env:PATH -split ";") | Where-Object { $_ }
+    if (-not ($sessionEntries | Where-Object { $_.TrimEnd("\") -ieq $normalized })) {
+        $env:PATH = "$Directory;$env:PATH"
+    }
+}
+
+Write-Banner
+
+$platform = Get-DewPlatform
+Write-Step "Detected platform: $platform"
+
+$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("dewdrop-install-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+
+try {
+    $archivePath = $null
+
+    if ($Archive) {
+        if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) {
+            throw "Archive not found: $Archive"
+        }
+        $archivePath = (Resolve-Path -LiteralPath $Archive).Path
+        Write-Info "Using local archive: $archivePath"
+    } elseif ($FromSource) {
+        foreach ($tool in @("git", "just", "python")) {
+            if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+                throw "'$tool' is required for -FromSource."
+            }
+        }
+        $repoDir = Join-Path $tempRoot "repo"
+        Write-Step "Cloning $Repo from GitHub"
+        & git clone --depth 1 "https://github.com/$Repo.git" $repoDir
+        if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+
+        Write-Step "Building self-hosted Dewdrop compiler (windows-x86_64)"
+        Push-Location $repoDir
+        try {
+            $env:SELF_HOST_PLATFORM = "windows-x86_64"
+            & just self-host
+            if ($LASTEXITCODE -ne 0) { throw "just self-host failed" }
+            $archivePath = Join-Path $tempRoot "dewdrop-windows-x86_64.zip"
+            & python scripts/package_release.py build/dewdrop-dew.exe $archivePath --windows
+            if ($LASTEXITCODE -ne 0) { throw "package_release.py failed" }
+        } finally {
+            Pop-Location
+        }
+    } else {
+        Write-Step "Looking up Dewdrop release ($Version) for $platform"
+        $asset = Resolve-ReleaseAsset -Platform $platform
+        if (-not $asset) {
+            Write-Warn "No prebuilt GitHub release asset found for $platform ($Version)."
+            Write-Info "To install from a local CI package archive:"
+            Write-Info "  `$env:DEW_ARCHIVE = 'C:\path\to\dewdrop-windows-x86_64.zip'"
+            Write-Info "  irm https://raw.githubusercontent.com/$Repo/master/scripts/install.ps1 | iex"
+            Write-Info "Or build from source (requires git, goose, just, python, clang/lld):"
+            Write-Info "  `$env:DEW_FROM_SOURCE = '1'; irm https://raw.githubusercontent.com/$Repo/master/scripts/install.ps1 | iex"
+            exit 1
+        }
+
+        $archivePath = Join-Path $tempRoot $asset.Name
+        Write-Info "Downloading $($asset.Url)"
+        Invoke-WebRequest -Uri $asset.Url -OutFile $archivePath -UseBasicParsing
+
+        if ($asset.ChecksumUrl) {
+            $expected = ((Invoke-RestMethod -Uri $asset.ChecksumUrl -UseBasicParsing) -split "\s+")[0].Trim()
+            if ($expected) {
+                $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+                if ($actual -ine $expected) {
+                    throw "Checksum mismatch for $($asset.Name): expected $expected, got $actual"
+                }
+                Write-Ok "SHA-256 checksum verified"
+            }
+        }
+    }
+
+    Write-Step "Extracting Dewdrop into $InstallDir"
+    $stageDir = Join-Path $tempRoot "stage"
+    Expand-Archive -LiteralPath $archivePath -DestinationPath $stageDir -Force
+
+    $compilerExe = Join-Path $stageDir "dewdrop.exe"
+    if (-not (Test-Path -LiteralPath $compilerExe -PathType Leaf)) {
+        throw "Archive is missing dewdrop.exe"
+    }
+
+    if (Test-Path -LiteralPath $InstallDir) {
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force
+    }
+    $parentDir = Split-Path -Parent $InstallDir
+    if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+        New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+    }
+    Move-Item -LiteralPath $stageDir -Destination $InstallDir
+    Write-Ok "Installed Dewdrop to $InstallDir"
+
+    Write-Step "Verifying compiler installation"
+    $smokeSrc = Join-Path $tempRoot "smoke.dew"
+    $smokeOut = Join-Path $tempRoot "smoke.wasm"
+    Set-Content -LiteralPath $smokeSrc -Value "pub fn main() -> U32 { 42 }" -Encoding Ascii
+    $installedExe = Join-Path $InstallDir "dewdrop.exe"
+    $proc = Start-Process -FilePath $installedExe `
+        -ArgumentList @("-Dtarget=wasm32-wasi", $smokeSrc) `
+        -RedirectStandardOutput $smokeOut -NoNewWindow -Wait -PassThru
+    if ($proc.ExitCode -ne 0 -or (Get-Item -LiteralPath $smokeOut).Length -eq 0) {
+        throw "Smoke compilation with dewdrop.exe failed (exit $($proc.ExitCode))"
+    }
+    Write-Ok "dewdrop.exe compiled smoke test cleanly"
+
+    Add-UserPathEntry -Directory $InstallDir
+
+    $missingTools = @()
+    foreach ($t in @("python", "clang", "wasmtime")) {
+        if (-not (Get-Command $t -ErrorAction SilentlyContinue)) {
+            $missingTools += $t
+        }
+    }
+    if ($missingTools.Count -gt 0) {
+        Write-Info ("Optional tools for linking/testing not yet on PATH: " + ($missingTools -join ", "))
+    }
+
+    Write-Host ""
+    Write-Styled "  Dewdrop is installed!" -Color Green
+    Write-Styled "  Try it now:  " -Color DarkGray -NoNewline
+    Write-Host "dew --help"
+    Write-Styled "  Run tests:   " -Color DarkGray -NoNewline
+    Write-Host "dew test"
+    Write-Host ""
+} finally {
+    if (Test-Path -LiteralPath $tempRoot) {
+        Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
