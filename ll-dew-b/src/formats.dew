@@ -432,3 +432,155 @@ pub fn ll_elf64_find_symbol(data: Ref<Array<U8>>, wanted: String) -> ElfSymbol {
     }
     ElfSymbol::{ addr: 0u64; size: 0u64; found: false; err: 0u32 }
 }
+
+// Match a fixed-width NUL-padded ASCII name field (e.g. Mach-O 16-byte segname/sectname).
+fn ll_padded_name_eq(data: Ref<Array<U8>>, off: U32, width: U32, wanted: String) -> Bool {
+    if wanted.len > width || off + width > data.length { return false; }
+    var i = 0u32;
+    while i < wanted.len {
+        if data[off + i] != wanted[i] { return false; }
+        i = i + 1u32;
+    }
+    if wanted.len < width && data[off + wanted.len] != 0u8 { return false; }
+    true
+}
+
+// Bounds-checked Mach-O 64-bit little-endian (MH_MAGIC_64 = 0xFEEDFACF) section finder.
+// Enables direct DWARF 5 decoding of macOS `.dSYM` bundles via `__DWARF` / `__debug_*`.
+pub fn ll_macho64_find_section(
+    data: Ref<Array<U8>>,
+    want_seg: String,
+    want_sec: String,
+) -> ElfSection {
+    if data.length < 32u32 {
+        return ElfSection::{ offset: 0u32; size: 0u32; found: false; err: 1u32 };
+    }
+    if ll_read_u32_le(data, 0u32) != 4277009103u32 { // 0xFEEDFACF
+        return ElfSection::{ offset: 0u32; size: 0u32; found: false; err: 2u32 };
+    }
+    let ncmds = ll_read_u32_le(data, 16u32);
+    let sizeofcmds = ll_read_u32_le(data, 20u32);
+    if ncmds > 4096u32 || sizeofcmds > data.length - 32u32 {
+        return ElfSection::{ offset: 0u32; size: 0u32; found: false; err: 3u32 };
+    }
+    var pos = 32u32;
+    let cmd_end = 32u32 + sizeofcmds;
+    var ci = 0u32;
+    while ci < ncmds && pos + 8u32 <= cmd_end {
+        let cmd = ll_read_u32_le(data, pos);
+        let cmdsize = ll_read_u32_le(data, pos + 4u32);
+        if cmdsize < 8u32 || cmdsize > cmd_end - pos {
+            return ElfSection::{ offset: 0u32; size: 0u32; found: false; err: 4u32 };
+        }
+        if cmd == 25u32 && cmdsize >= 72u32 { // LC_SEGMENT_64
+            let nsects = ll_read_u32_le(data, pos + 64u32);
+            if nsects <= 4096u32 && 72u32 + nsects * 80u32 <= cmdsize {
+                var si = 0u32;
+                while si < nsects {
+                    let sh = pos + 72u32 + si * 80u32;
+                    if ll_padded_name_eq(data, sh, 16u32, want_sec)
+                        && ll_padded_name_eq(data, sh + 16u32, 16u32, want_seg) {
+                        let sz64 = ll_read_u64_le(data, sh + 40u32);
+                        let foff = ll_read_u32_le(data, sh + 48u32);
+                        if u32_high(sz64) != 0u32 {
+                            return ElfSection::{ offset: 0u32; size: 0u32; found: false; err: 5u32 };
+                        }
+                        let fsz = u32_low(sz64);
+                        if foff > data.length || fsz > data.length - foff {
+                            return ElfSection::{ offset: 0u32; size: 0u32; found: false; err: 5u32 };
+                        }
+                        return ElfSection::{ offset: foff; size: fsz; found: true; err: 0u32 };
+                    }
+                    si = si + 1u32;
+                }
+            }
+        }
+        pos = pos + cmdsize;
+        ci = ci + 1u32;
+    }
+    ElfSection::{ offset: 0u32; size: 0u32; found: false; err: 0u32 }
+}
+
+// Extract 16-byte Mach-O LC_UUID (cmd == 0x1B = 27) into `out_uuid`.
+pub fn ll_macho64_uuid(data: Ref<Array<U8>>, out_uuid: Ref<Array<U8>>) -> U32 {
+    if data.length < 32u32 || ll_read_u32_le(data, 0u32) != 4277009103u32 { return 1u32; }
+    let ncmds = ll_read_u32_le(data, 16u32);
+    let sizeofcmds = ll_read_u32_le(data, 20u32);
+    if ncmds > 4096u32 || sizeofcmds > data.length - 32u32 { return 2u32; }
+    var pos = 32u32;
+    let cmd_end = 32u32 + sizeofcmds;
+    var ci = 0u32;
+    while ci < ncmds && pos + 8u32 <= cmd_end {
+        let cmd = ll_read_u32_le(data, pos);
+        let cmdsize = ll_read_u32_le(data, pos + 4u32);
+        if cmdsize < 8u32 || cmdsize > cmd_end - pos { return 3u32; }
+        if cmd == 27u32 && cmdsize >= 24u32 { // LC_UUID
+            var i = 0u32;
+            while i < 16u32 {
+                out_uuid.push(data[pos + 8u32 + i]);
+                i = i + 1u32;
+            }
+            return 0u32;
+        }
+        pos = pos + cmdsize;
+        ci = ci + 1u32;
+    }
+    4u32
+}
+
+// Bounds-checked PE32+ (Windows x86-64/ARM64) CodeView RSDS PDB identity extractor.
+// Writes 20 bytes (16-byte GUID + 4-byte little-endian age) into `out_id`. Returns 0 on success.
+pub fn ll_pe_rsds_identity(data: Ref<Array<U8>>, out_id: Ref<Array<U8>>) -> U32 {
+    if data.length < 64u32 || data[0u32] != 77u8 || data[1u32] != 90u8 { return 1u32; } // "MZ"
+    let pe = ll_read_u32_le(data, 60u32);
+    if pe > data.length || data.length - pe < 24u32 { return 2u32; }
+    if data[pe] != 80u8 || data[pe + 1u32] != 69u8 || data[pe + 2u32] != 0u8 || data[pe + 3u32] != 0u8 { return 2u32; }
+    let num_secs = ll_read_u16_le(data, pe + 6u32);
+    let opt_sz = ll_read_u16_le(data, pe + 20u32);
+    let opt = pe + 24u32;
+    if num_secs == 0u32 || num_secs > 1024u32 || opt_sz < 168u32 || opt > data.length || opt_sz > data.length - opt {
+        return 3u32;
+    }
+    if ll_read_u16_le(data, opt) != 523u32 { return 4u32; } // PE32+ (0x20B)
+    let dbg_rva = ll_read_u32_le(data, opt + 160u32);
+    let dbg_sz = ll_read_u32_le(data, opt + 164u32);
+    if dbg_rva == 0u32 || dbg_sz < 28u32 { return 5u32; }
+    let sec_tbl = opt + opt_sz;
+    if sec_tbl > data.length || num_secs * 40u32 > data.length - sec_tbl { return 6u32; }
+    // Translate dbg_rva to file offset via COFF section table
+    var dbg_off = 4294967295u32;
+    var si = 0u32;
+    while si < num_secs {
+        let sh = sec_tbl + si * 40u32;
+        let vsize = ll_read_u32_le(data, sh + 8u32);
+        let vaddr = ll_read_u32_le(data, sh + 12u32);
+        let rsize = ll_read_u32_le(data, sh + 16u32);
+        let rptr = ll_read_u32_le(data, sh + 20u32);
+        let span = if vsize > rsize { vsize } else { rsize };
+        if dbg_rva >= vaddr && dbg_rva - vaddr < span {
+            dbg_off = rptr + (dbg_rva - vaddr);
+            break;
+        }
+        si = si + 1u32;
+    }
+    if dbg_off == 4294967295u32 || dbg_off > data.length || dbg_sz > data.length - dbg_off { return 7u32; }
+    var pos = dbg_off;
+    let end = dbg_off + dbg_sz;
+    while pos + 28u32 <= end {
+        let dtype = ll_read_u32_le(data, pos + 12u32);
+        let dsize = ll_read_u32_le(data, pos + 16u32);
+        let draw = ll_read_u32_le(data, pos + 24u32);
+        if dtype == 2u32 && dsize >= 24u32 && draw <= data.length && dsize <= data.length - draw {
+            if ll_bytes_match_magic(data, draw, "RSDS") {
+                var i = 0u32;
+                while i < 20u32 {
+                    out_id.push(data[draw + 4u32 + i]);
+                    i = i + 1u32;
+                }
+                return 0u32;
+            }
+        }
+        pos = pos + 28u32;
+    }
+    8u32
+}

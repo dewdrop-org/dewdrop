@@ -102,7 +102,7 @@ class DapClient:
         return rc, stderr
 
 
-def run_live_dap_checks(dap_bin, probe_dbg, probe_rt):
+def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail):
     # Session 1: multi-file main.dew + bump.dew (2 BP hits, unwound caller, in_tape_reter, stale handles, setVariable)
     c1 = DapClient(dap_bin)
     try:
@@ -219,6 +219,127 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt):
                          capture_output=True, timeout=10)
     assert res.returncode == 2, f"expected framing error exit 2 for >1 MiB header, got {res.returncode}"
 
+    # Session 4: Conditional BP (input > 10u32 skips hit #1 and stops only at hit #2 with input==25)
+    c4 = DapClient(dap_bin)
+    try:
+        r_init = c4.request("initialize")
+        assert r_init["body"]["supportsConditionalBreakpoints"] is True
+        assert r_init["body"]["supportsHitConditionalBreakpoints"] is True
+        assert r_init["body"]["supportsLogPoints"] is True
+        assert r_init["body"]["supportsFunctionBreakpoints"] is True
+        assert r_init["body"]["supportsExceptionInfoRequest"] is True
+        c4.wait_event("initialized")
+        assert c4.request("launch", {"program": str(probe_dbg.relative_to(ROOT))})["success"]
+        r_bp = c4.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/bump.dew"},
+            "breakpoints": [{"line": 2, "condition": "input > 10u32"}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True
+        assert c4.request("configurationDone")["success"]
+        ev_s = c4.wait_event("stopped")
+        assert ev_s["body"]["reason"] == "breakpoint"
+        f0 = c4.request("stackTrace", {"threadId": 1, "startFrame": 0, "levels": 1})["body"]["stackFrames"][0]
+        assert f0["name"] == "bump" and f0["line"] == 2
+        assert c4.request("evaluate", {"frameId": f0["id"], "expression": "input"})["body"]["result"] == "25"
+        assert c4.request("continue", {"threadId": 1})["success"]
+        assert c4.wait_event("exited")["body"]["exitCode"] == 75
+        c4.wait_event("terminated")
+        assert c4.request("disconnect")["success"]
+    finally:
+        rc, stderr = c4.close()
+    assert rc == 0, f"DAP session 4 (conditional BP) exited {rc}: {stderr!r}"
+
+    # Session 5: Logpoints (in_tape_reter interpolation -> console output events, zero stops -> exit 75)
+    c5 = DapClient(dap_bin)
+    try:
+        assert c5.request("initialize")["success"]
+        c5.wait_event("initialized")
+        assert c5.request("launch", {"program": str(probe_dbg.relative_to(ROOT))})["success"]
+        r_bp = c5.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/bump.dew"},
+            "breakpoints": [{"line": 2, "logMessage": "bump input={input} doubled={input * 2u32}"}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True
+        assert c5.request("configurationDone")["success"]
+        ev_ex = c5.wait_event("exited")
+        assert ev_ex["body"]["exitCode"] == 75
+        c5.wait_event("terminated")
+        outs = [ev["body"]["output"] for ev in c5.events if ev.get("event") == "output"]
+        assert outs == ["bump input=8 doubled=16\n", "bump input=25 doubled=50\n"], outs
+        assert c5.request("disconnect")["success"]
+    finally:
+        rc, stderr = c5.close()
+    assert rc == 0, f"DAP session 5 (logpoints) exited {rc}: {stderr!r}"
+
+    # Session 6: Function BP + hitCondition("2") + stepOut + next + loadedSources + modules
+    c6 = DapClient(dap_bin)
+    try:
+        assert c6.request("initialize")["success"]
+        c6.wait_event("initialized")
+        assert c6.request("launch", {"program": str(probe_dbg.relative_to(ROOT))})["success"]
+        r_fb = c6.request("setFunctionBreakpoints", {
+            "breakpoints": [{"name": "bump", "hitCondition": "2"}],
+        })
+        assert r_fb["success"] and r_fb["body"]["breakpoints"][0]["verified"] is True
+        assert c6.request("configurationDone")["success"]
+        assert c6.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        f0 = c6.request("stackTrace", {"threadId": 1})["body"]["stackFrames"][0]
+        assert f0["name"] == "bump"
+        assert c6.request("evaluate", {"frameId": f0["id"], "expression": "input"})["body"]["result"] == "25"
+
+        # loadedSources & modules
+        ls = [s["path"] for s in c6.request("loadedSources")["body"]["sources"]]
+        assert any(p.endswith("main.dew") for p in ls) and any(p.endswith("bump.dew") for p in ls), ls
+        mods = c6.request("modules")["body"]["modules"]
+        assert len(mods) == 1 and len(mods[0]["id"]) >= 32, mods
+
+        # stepOut from bump -> lands back in caller (main.dew)
+        assert c6.request("stepOut", {"threadId": 1})["success"]
+        assert c6.wait_event("stopped")["body"]["reason"] == "step"
+        f_out = c6.request("stackTrace", {"threadId": 1})["body"]["stackFrames"][0]
+        assert f_out["name"] == "caller", f_out
+        line_before = f_out["line"]
+
+        # next advances line in caller
+        assert c6.request("next", {"threadId": 1})["success"]
+        assert c6.wait_event("stopped")["body"]["reason"] == "step"
+        f_next = c6.request("stackTrace", {"threadId": 1})["body"]["stackFrames"][0]
+        assert f_next["name"] == "caller" and f_next["line"] != line_before, (line_before, f_next)
+
+        assert c6.request("continue", {"threadId": 1})["success"]
+        assert c6.wait_event("exited")["body"]["exitCode"] == 75
+        c6.wait_event("terminated")
+        assert c6.request("disconnect")["success"]
+    finally:
+        rc, stderr = c6.close()
+    assert rc == 0, f"DAP session 6 (fn BP / stepOut / next / modules) exited {rc}: {stderr!r}"
+
+    # Session 7: Checked runtime failure stop on dd_debug_checked_fault + exceptionInfo (failure.dew)
+    c7 = DapClient(dap_bin)
+    try:
+        assert c7.request("initialize")["success"]
+        c7.wait_event("initialized")
+        assert c7.request("launch", {"program": str(probe_fail.relative_to(ROOT))})["success"]
+        assert c7.request("configurationDone")["success"]
+        ev_exc = c7.wait_event("stopped")
+        assert ev_exc["body"]["reason"] == "exception", ev_exc
+        r_ei = c7.request("exceptionInfo", {"threadId": 1})
+        assert r_ei["success"] and r_ei["body"]["exceptionId"] == "dew.checked_trap.38", r_ei
+        assert "assertion failed" in r_ei["body"]["description"], r_ei
+        frames = c7.request("stackTrace", {"threadId": 1})["body"]["stackFrames"]
+        user_frames = [f for f in frames if f["name"] == "checked_failure"]
+        assert user_frames and user_frames[0]["line"] == 3, frames
+        sc = c7.request("scopes", {"frameId": user_frames[0]["id"]})["body"]["scopes"][0]["variablesReference"]
+        vs = {v["name"]: v for v in c7.request("variables", {"variablesReference": sc})["body"]["variables"]}
+        assert vs["before"]["value"] == "42", vs
+        assert c7.request("continue", {"threadId": 1})["success"]
+        assert c7.wait_event("exited")["body"]["exitCode"] == 70
+        c7.wait_event("terminated")
+        assert c7.request("disconnect")["success"]
+    finally:
+        rc, stderr = c7.close()
+    assert rc == 0, f"DAP session 7 (checked failure / exceptionInfo) exited {rc}: {stderr!r}"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -293,6 +414,7 @@ def main():
         probe_dbg = ROOT / "build/ll-dew-b-probe-debug"
         probe_opt = ROOT / "build/ll-dew-b-probe-opt"
         probe_rt = ROOT / "build/ll-dew-b-probe-runtime"
+        probe_fail = ROOT / "build/ll-dew-b-probe-fail"
         try:
             subprocess.run(
                 (sys.executable, str(ROOT / "scripts/build_debug.py"),
@@ -317,6 +439,14 @@ def main():
                  "--source", str(ROOT / "fixtures/debug/native/runtime_values.dew"),
                  "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
                  "--output", str(probe_rt)),
+                cwd=ROOT, check=True, timeout=60,
+            )
+            subprocess.run(
+                (sys.executable, str(ROOT / "scripts/build_debug.py"),
+                 "--compiler", str(args.compiler), "--platform", "linux-x86_64",
+                 "--source", str(ROOT / "fixtures/debug/native/failure.dew"),
+                 "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+                 "--output", str(probe_fail)),
                 cwd=ROOT, check=True, timeout=60,
             )
             insp_o = work / "ll-dew-b-inspect.o"
@@ -365,8 +495,8 @@ def main():
                     subprocess.check_output((readelf, "-l", "-d", str(dap_bin))),
                     subprocess.check_output((readelf, "-sW", str(dap_bin))),
                 )
-            run_live_dap_checks(dap_bin, probe_dbg, probe_rt)
-            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed live multi-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+            run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail)
+            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed 7-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
 
             arm64_dap_o = work / "ll-dew-b-dap-arm64.o"
             arm64_dap_bin = work / "ll-dew-b-dap-arm64"
@@ -385,6 +515,7 @@ def main():
             probe_dbg.unlink(missing_ok=True)
             probe_opt.unlink(missing_ok=True)
             probe_rt.unlink(missing_ok=True)
+            probe_fail.unlink(missing_ok=True)
 
         # 6. Optimized debug metadata check on ll-dew-b itself (release code identity BUILD-04 + DWARF verify)
         opt_none = work / "ll-dew-b-rel-none.o"
