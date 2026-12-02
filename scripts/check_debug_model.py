@@ -7,7 +7,7 @@ import sys
 import tempfile
 
 from build_self_host import ROOT, source_files, write_debug_source_package
-from dwarf_elf import DebugElf, DebugRecords
+from dwarf_elf import DebugElf, DebugRecords, object_debug_model
 
 
 TARGETS = ("x86_64", "aarch64", "wasm32-wasi")
@@ -174,7 +174,21 @@ def check(bootstrap, dew, baseline, work):
     if result.returncode != 2 or result.stdout or b"invalid debug source map" not in result.stderr:
         raise AssertionError(f"truncated debug source map was accepted: {result}")
     check_self_sources(bootstrap, dew, work)
-    print("Source model, Windows source-prefix map, retained tape, option diagnostics, and truncated-map checks passed")
+    # Regression: RV64 prologue CFI rules must align with the 4-instruction RV64 prologue (PCs 4, 8, 12, 16)
+    rv_src = work / "rv_cfi.dew"
+    rv_src.write_text("pub fn add(a: U32, b: U32) -> U32 { a + b }\n", encoding="utf-8")
+    rv_res = invoke(dew, "-Dtarget=riscv64", "--debug-info=full", rv_src)
+    success(rv_res)
+    rv_elf = DebugElf(rv_res.stdout)
+    _, rv_funcs, _ = object_debug_model(rv_elf, DebugRecords(rv_elf.contents(rv_elf.by_name[".dew.debug"])))
+    rv_rules = [(r.pc, r.operation, r.reg, r.value) for r in rv_funcs[0].unwind[:4]] if rv_funcs else []
+    assert rv_rules == [
+        (4, 12, 2, 16),
+        (8, 128, 1, 8),
+        (12, 128, 8, 16),
+        (16, 12, 8, 16),
+    ], f"unexpected RV64 prologue CFI rules: {rv_rules}"
+    print("Source model, Windows source-prefix map, retained tape, option diagnostics, RV64 CFI, and truncated-map checks passed")
 
 
 def main():

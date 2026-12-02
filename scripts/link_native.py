@@ -327,8 +327,16 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
     elif args.bench_entry:
         entry = (f"--defsym=dw_bench_target={args.bench_entry}",)
     wraps = tuple(f"--wrap={name}" for name in COMPILER_HOT_PATHS) if compiler_hot_paths(args, arch, tasks) else ()
-    subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *entry, *wraps, *objects,
-                    artifact, *providers, *foreign_objects, "-o", args.output.resolve()), cwd=ROOT, check=True)
+    output = args.output.resolve()
+    fd, tmp_name = tempfile.mkstemp(prefix=".dewdrop-native-", dir=output.parent)
+    os.close(fd)
+    pending = Path(tmp_name)
+    try:
+        subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *entry, *wraps, *objects,
+                        artifact, *providers, *foreign_objects, "-o", pending), cwd=ROOT, check=True)
+        os.replace(pending, output)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def native_link(args, work):
@@ -391,7 +399,6 @@ def native_link(args, work):
         for obj in objects:
             shutil.copy2(obj, output / obj.name)
         return
-    args.output.unlink(missing_ok=True)
     if host == "linux":
         link_dew_linux(args, work, arch, artifact, providers, foreign_objects, tasks=bool(required_tasks))
     else:

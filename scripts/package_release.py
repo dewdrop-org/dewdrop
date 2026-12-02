@@ -1,6 +1,7 @@
 """Archive a Dewdrop compiler and smoke-test the unpacked package."""
 
 import argparse
+import ast
 import os
 from pathlib import Path
 import stat
@@ -18,10 +19,34 @@ DEBUG_TOOL_PATHS = (
 )
 WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENSE.txt", "MinGW-w64-runtime-LICENSE.txt")
 CLI_MODULES = (
-    "build_self_host", "checked_runtime", "codeview", "debug_runtime_layout", "dew_debug_types",
-    "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm",
-    "native_link", "package_link", "self_host_matrix", "test_dew", "windows_unwind",
+    "bench_dew", "build_self_host", "checked_runtime", "codeview", "debug_runtime_layout", "dew_debug_types",
+    "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm", "link_wasm_js",
+    "native_link", "package_link", "self_host_matrix", "test_dew", "wasm_debug", "windows_unwind",
 )
+
+
+def cli_module_closure():
+    scripts = {p.stem: p for p in (ROOT / "scripts").glob("*.py")}
+    discovered = set(CLI_MODULES)
+    queue = [ROOT / "dew", *(scripts[m] for m in CLI_MODULES if m in scripts)]
+    visited = set()
+    while queue:
+        path = queue.pop()
+        if path in visited:
+            continue
+        visited.add(path)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module.split(".")[0]]
+            for name in names:
+                if name in scripts and name not in discovered:
+                    discovered.add(name)
+                    queue.append(scripts[name])
+    return sorted(discovered)
 
 
 def add_file(archive, name, data, permissions, seen=None):
@@ -46,7 +71,7 @@ def add_cli(archive, windows, seen):
     add_file(archive, "dew", (ROOT / "dew").read_bytes(), 0o755, seen)
     if windows:
         add_file(archive, "dew.cmd", b'@echo off\r\npython "%~dp0dew" %*\r\n', 0o755, seen)
-    for module in CLI_MODULES:
+    for module in cli_module_closure():
         path = f"scripts/{module}.py"
         add_file(archive, path, (ROOT / path).read_bytes(), 0o644, seen)
     for path in sorted((ROOT / "runtime").rglob("*")):
@@ -102,11 +127,17 @@ def package(args):
         if not args.wasi:
             cli = extracted / "dew"
             cli.chmod(0o755)
-            result = subprocess.run((sys.executable, cli, "test", "--help"), cwd=work,
-                                    capture_output=True, timeout=60)
-            if result.returncode or result.stderr or b"usage: dew test" not in result.stdout:
-                raise RuntimeError(f"packaged test command help failed with status {result.returncode}: "
-                                   f"{result.stderr!r}")
+            for subcmd, expected in (
+                (("--help",), b"usage: dew"),
+                (("test", "--help"), b"usage: dew test"),
+                (("bench", "--help"), b"usage: dew bench"),
+                (("build", "--help"), b"usage: dew build"),
+            ):
+                result = subprocess.run((sys.executable, cli, *subcmd), cwd=work,
+                                        capture_output=True, timeout=60)
+                if result.returncode or result.stderr or expected not in result.stdout:
+                    raise RuntimeError(f"packaged dew {' '.join(subcmd)} failed with status {result.returncode}: "
+                                       f"{result.stderr!r}")
         pending.replace(output)
     print(f"Built and smoke-tested {output}")
 

@@ -3,6 +3,7 @@
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 import hashlib
+import heapq
 import struct
 
 from dew_debug_types import VECTOR_ELEMENTS, encode_types
@@ -1190,16 +1191,23 @@ def binding_scopes(first, end, bindings):
 def binding_locations(binding, ranges, changes):
     if binding.locations is not None:
         clipped = []
+        sorted_ranges = sorted(ranges)
+        n_ranges = len(sorted_ranges)
+        ri = 0
         for entry in sorted(binding.locations, key=lambda item: (item.first, item.end)):
-            for begin, end in ranges:
+            while ri < n_ranges and sorted_ranges[ri][1] <= entry.first:
+                ri += 1
+            j = ri
+            while j < n_ranges and sorted_ranges[j][0] < entry.end:
+                begin, end = sorted_ranges[j]
                 lo = max(begin, entry.first)
                 hi = min(end, entry.end)
-                if lo >= hi:
-                    continue
-                if clipped and lo < clipped[-1].end:
-                    lo = clipped[-1].end
                 if lo < hi:
-                    clipped.append(LocationRange(lo, hi, entry.pieces))
+                    if clipped and lo < clipped[-1].end:
+                        lo = clipped[-1].end
+                    if lo < hi:
+                        clipped.append(LocationRange(lo, hi, entry.pieces))
+                j += 1
         return replace(binding, locations=tuple(clipped), ranges=None)
     locations = []
     if binding.constant is None and binding.displacement == 0:
@@ -1232,18 +1240,41 @@ def source_scopes(first, end, declarations, anchors, changes):
     if not locals_ or not anchors:
         return root
 
+    # Precompute active local indices for each anchor via an O((A + L) log(A + L) + active)
+    # sweep-line over source position while preserving exact declaration order per anchor.
+    stops = anchors[1:] + [(end, 0)]
+    active_by_anchor = [() for _ in range(len(anchors))]
+    local_events = sorted(((visible, limit, idx) for idx, (_, _, visible, limit) in enumerate(locals_)),
+                          key=lambda item: item[0])
+    anchor_order = sorted((i for i, ((pc, _), (stop, _)) in enumerate(zip(anchors, stops, strict=True)) if pc != stop),
+                          key=lambda i: anchors[i][1])
+    active_heap = []  # (limit, local_index)
+    active_set = set()
+    ev_i = 0
+    n_events = len(local_events)
+    for ai in anchor_order:
+        position = anchors[ai][1]
+        while ev_i < n_events and local_events[ev_i][0] <= position:
+            _, lim, idx = local_events[ev_i]
+            if position < lim:
+                heapq.heappush(active_heap, (lim, idx))
+                active_set.add(idx)
+            ev_i += 1
+        while active_heap and active_heap[0][0] <= position:
+            _, expired = heapq.heappop(active_heap)
+            active_set.discard(expired)
+        if active_set:
+            active_by_anchor[ai] = tuple(sorted(active_set))
+
     # A machine interval has one lexical environment. Put declarations into
     # nested DWARF blocks so the debugger can distinguish shadowed names and
     # can omit declarations while their initializer is still executing.
     blocks = {(): (root, [])}
-    stops = anchors[1:] + [(end, 0)]
-    for (pc, position), (stop, _) in zip(anchors, stops, strict=True):
+    for ai, ((pc, _), (stop, _)) in enumerate(zip(anchors, stops, strict=True)):
         if pc == stop:
             continue
         environment = ()
-        for index, (_, _, visible, limit) in enumerate(locals_):
-            if not visible <= position < limit:
-                continue
+        for index in active_by_anchor[ai]:
             inner = environment + (index,)
             if inner not in blocks:
                 child = Scope(pc, stop)

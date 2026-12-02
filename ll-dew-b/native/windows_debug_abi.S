@@ -29,6 +29,8 @@ ddf_win_create_proc_debug:
     sub $88, %rsp
     .seh_stackalloc 88
     .seh_endprologue
+    mov %rsi, 64(%rsp)          /* lpStartupInfo */
+    mov %rdx, 72(%rsp)          /* lpProcessInformation (preserve before clearing %edx) */
     mov %rdi, %rcx              /* lpApplicationName */
     xor %edx, %edx              /* lpCommandLine = NULL */
     xor %r8d, %r8d              /* lpProcessAttributes = NULL */
@@ -37,8 +39,6 @@ ddf_win_create_proc_debug:
     movq $2, 40(%rsp)           /* dwCreationFlags = DEBUG_ONLY_THIS_PROCESS */
     movq $0, 48(%rsp)           /* lpEnvironment = NULL */
     movq $0, 56(%rsp)           /* lpCurrentDirectory = NULL */
-    mov %rsi, 64(%rsp)          /* lpStartupInfo */
-    mov %rdx, 72(%rsp)          /* lpProcessInformation */
     call CreateProcessW
     add $88, %rsp
     ret
@@ -53,9 +53,10 @@ ddf_win_\name:
 
 .globl ddf_win_create_proc_debug
 ddf_win_create_proc_debug:
-    stp x29, x30, [sp, #-32]!
-    mov x29, sp
-    stp x1, x2, [sp, #16]       /* stack args 9 & 10: si, pi */
+    sub sp, sp, #32
+    stp x29, x30, [sp, #16]
+    add x29, sp, #16
+    stp x1, x2, [sp, #0]        /* stack args 9 & 10: si, pi at [sp+0], [sp+8] */
     mov x1, #0
     mov x2, #0
     mov x3, #0
@@ -64,7 +65,8 @@ ddf_win_create_proc_debug:
     mov x6, #0
     mov x7, #0
     bl CreateProcessW
-    ldp x29, x30, [sp], #32
+    ldp x29, x30, [sp, #16]
+    add sp, sp, #32
     ret
 #else
 #error Unsupported Windows architecture for ll-dew-b
@@ -96,4 +98,4 @@ ddf_win_debug_state_ptr:
 .bss
 .balign 8
 ll_win_debug_state:
-    .zero 32
+    .zero 48

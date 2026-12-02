@@ -1853,9 +1853,21 @@ class Adapter:
     def close(self):
         if self.process and self.process.IsValid() and self.state not in ("exited", "disconnected"):
             if self.owns_process:
-                self.process.Kill()
+                error = self.process.Kill()
+                if error and error.Fail():
+                    print(f"dewdrop-debugger: Kill failed during close: {error.GetCString() or 'unknown error'}",
+                          file=sys.stderr)
             else:
-                self.process.Detach(False)
+                error = self.process.Detach(False)
+                if error and error.Fail():
+                    print(f"dewdrop-debugger: Detach failed during close: {error.GetCString() or 'unknown error'}",
+                          file=sys.stderr)
+                    # Best-effort recovery: attempt resume + detach so attached inferior is not left stranded.
+                    self.process.Continue()
+                    retry = self.process.Detach(False)
+                    if retry and retry.Fail():
+                        print(f"dewdrop-debugger: Detach recovery failed: {retry.GetCString() or 'unknown error'}",
+                              file=sys.stderr)
         self.close_output()
         self.temp.cleanup()
         self.lldb.SBDebugger.Destroy(self.debugger)

@@ -44,6 +44,7 @@ int64_t dewdrop_open_source(const uint8_t *path) {
         close(fd);
         return -1;
     }
+    if (source_fd >= 0) close(source_fd);
     source_fd = fd;
     return info.st_size;
 }

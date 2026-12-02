@@ -751,6 +751,40 @@ def main():
             assert win_arm64_exe.read_bytes()[:2] == b"MZ"
             print(f"  [ok] ll-dew-b Windows ARM64 PE32+ DAP executable cross-link passed ({win_arm64_exe.stat().st_size} B zero-CRT PE32+ .exe)")
 
+            # ABI regression check for Windows CreateProcessW debug thunks (x86-64 & ARM64)
+            clang = shutil.which("clang")
+            objdump = shutil.which("llvm-objdump")
+            if clang and objdump:
+                win_abi_s = ROOT / "ll-dew-b/native/windows_debug_abi.S"
+                for triple, fn_name, check_fn in (
+                    (
+                        "x86_64-pc-windows-gnu",
+                        "ddf_win_create_proc_debug",
+                        lambda dis: (
+                            dis.index("movq\t%rdx, 0x48(%rsp)") < dis.index("xorl\t%edx, %edx")
+                            if "movq\t%rdx, 0x48(%rsp)" in dis
+                            else dis.index("movq\t%rdx, 72(%rsp)") < dis.index("xorl\t%edx, %edx")
+                        ),
+                    ),
+                    (
+                        "aarch64-pc-windows-gnu",
+                        "ddf_win_create_proc_debug",
+                        lambda dis: (
+                            ("stp\tx1, x2, [sp]" in dis or "stp\tx1, x2, [sp, #0x0]" in dis)
+                            and dis.index("stp\tx1, x2, [sp") < dis.index("mov\tx1, #0")
+                        ),
+                    ),
+                ):
+                    abi_o = work / f"win-abi-{triple}.o"
+                    subprocess.run((clang, "-target", triple, "-c", str(win_abi_s), "-o", str(abi_o)),
+                                   cwd=ROOT, check=True, capture_output=True, timeout=30)
+                    dis = subprocess.check_output(
+                        (objdump, "-d", f"--disassemble-symbols={fn_name}", str(abi_o)),
+                        text=True, timeout=30,
+                    )
+                    assert check_fn(dis), f"Windows ABI regression for {triple}:\n{dis}"
+                print("  [ok] ll-dew-b Windows x86-64 & ARM64 CreateProcessW ABI thunk checks passed")
+
             mac_arm64_dir = work / "ll-dew-b-macos-arm64"
             subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
                             "--compiler", str(args.compiler), "--platform", "macos-aarch64",

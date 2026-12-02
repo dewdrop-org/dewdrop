@@ -81,23 +81,15 @@ fn collect_return_facts(tape: Words, module: Words, row: U32, tail: U32, control
 // Recursive return equations start at bottom (4). Each unfold adds the
 // constants observed on terminating paths (5) or degrades to varying (3).
 // Provisional constants cannot escape into callers during analysis.
-fn unfold_return_fact(module: Words, row: U32) -> Bool {
+fn merge_return_fact(module: Words, row: U32, incoming: U32, value: U64) -> Bool {
     let before = module[row + 6];
     if before == 3 { return false; }
     var state = before;
     var bits = u32_pair(module[row + 7], module[row + 16]);
-    var item = module[row + 17];
-    while item != 0 {
-        let callee = module[item];
-        let incoming = module[callee + 6];
-        if incoming == 3 { state = 3; break; }
-        if incoming == 2 || incoming == 5 {
-            let value = u32_pair(module[callee + 7], module[callee + 16]);
-            if state == 5 && bits != value { state = 3; break; }
-            state = 5;
-            bits = value;
-        }
-        item = module[item + 1];
+    if incoming == 3 { state = 3; }
+    else if incoming == 2 || incoming == 5 {
+        if state == 5 && bits != value { state = 3; }
+        else { state = 5; bits = value; }
     }
     if state == before { return false; }
     module[row + 6] = state;
@@ -110,43 +102,58 @@ fn solve_return_facts(module: Words) -> U32 {
     let first = module[module_info(module) + 15];
     if first == 0 { return 0; }
 
-    // Index each equation by routine and build reverse call edges once. A
-    // changed callee then revisits only the equations that actually use it.
+    // Index each equation by routine and build reverse call edges once.
+    // Because the lattice has height 2 (4 -> 5 -> 3), incremental propagation
+    // traverses each dependency edge at most twice: O(V + E).
     var count = 0u32;
     var equation = first;
     while equation != 0 { count = count + 1; equation = module[equation + 1]; }
     var capacity = 2u32;
     while capacity < count * 2 { capacity = capacity * 2; }
+    let mask = capacity - 1;
     let keys: Array<U32> = [];
     let heads: Array<U32> = [];
+    let queued: Array<U32> = [];
     let users: Array<U32> = [0];
     let queue: Array<U32> = [];
     append_zero_words(&keys, capacity);
     append_zero_words(&heads, capacity);
+    append_zero_words(&queued, capacity);
 
     equation = first;
     while equation != 0 {
         let row = module[equation];
-        var slot = row & (capacity - 1);
-        while keys[slot] != 0 && keys[slot] != row { slot = (slot + 1) & (capacity - 1); }
+        var slot = row & mask;
+        while keys[slot] != 0 && keys[slot] != row { slot = (slot + 1) & mask; }
         keys[slot] = row;
-        queue.push(row);
         equation = module[equation + 1];
     }
     equation = first;
     while equation != 0 {
         let caller = module[equation];
+        var caller_slot = caller & mask;
+        while keys[caller_slot] != caller { caller_slot = (caller_slot + 1) & mask; }
         var dependency = module[caller + 17];
         while dependency != 0 {
             let callee = module[dependency];
-            var slot = callee & (capacity - 1);
-            while keys[slot] != 0 && keys[slot] != callee { slot = (slot + 1) & (capacity - 1); }
+            var slot = callee & mask;
+            while keys[slot] != 0 && keys[slot] != callee { slot = (slot + 1) & mask; }
             if keys[slot] != 0 {
                 let use = users.length;
                 users.push(caller); users.push(heads[slot]);
                 heads[slot] = use;
             }
+            let incoming = module[callee + 6];
+            if incoming == 2 || incoming == 3 || incoming == 5 {
+                let value = u32_pair(module[callee + 7], module[callee + 16]);
+                let _ = merge_return_fact(module, caller, incoming, value);
+            }
             dependency = module[dependency + 1];
+        }
+        let state = module[caller + 6];
+        if (state == 3 || state == 5) && queued[caller_slot] == 0 {
+            queued[caller_slot] = 1;
+            queue.push(caller);
         }
         equation = module[equation + 1];
     }
@@ -155,14 +162,23 @@ fn solve_return_facts(module: Words) -> U32 {
     while next < queue.length {
         let row = queue[next];
         next = next + 1;
-        if unfold_return_fact(module, row) {
-            var slot = row & (capacity - 1);
-            while keys[slot] != row { slot = (slot + 1) & (capacity - 1); }
-            var use = heads[slot];
-            while use != 0 {
-                queue.push(users[use]);
-                use = users[use + 1];
+        var slot = row & mask;
+        while keys[slot] != row { slot = (slot + 1) & mask; }
+        queued[slot] = 0;
+        let state = module[row + 6];
+        let bits = u32_pair(module[row + 7], module[row + 16]);
+        var use = heads[slot];
+        while use != 0 {
+            let caller = users[use];
+            if merge_return_fact(module, caller, state, bits) {
+                var cslot = caller & mask;
+                while keys[cslot] != caller { cslot = (cslot + 1) & mask; }
+                if queued[cslot] == 0 {
+                    queued[cslot] = 1;
+                    queue.push(caller);
+                }
             }
+            use = users[use + 1];
         }
     }
     equation = first;
@@ -382,26 +398,109 @@ fn record_argument_inputs(tape: Words, module: Words, caller: U32, callee: U32, 
     0
 }
 
+fn arg_fact_slot(keys: Words, mask: U32, key: U32) -> U32 {
+    var slot = ((key * 2654435761u32) ^ (key >> 16)) & mask;
+    while keys[slot] != 0 && keys[slot] != key { slot = (slot + 1) & mask; }
+    slot
+}
+
 fn solve_argument_inputs(module: Words) -> U32 {
     let first = module[module_info(module) + 19];
-    var changed = first != 0;
-    var finalize = false;
-    while changed {
-        changed = false;
-        var edge = first;
-        while edge != 0 {
-            let source = module[edge + 1];
-            let ordinal = module[edge + 2];
+    if first == 0 { return 0; }
+
+    // Index forwarding edges by source (fact_row, ordinal) so each lattice
+    // transition (unseen -> exact -> varying) visits only affected edges: O(E + F).
+    var edge_count = 0u32;
+    var edge = first;
+    while edge != 0 { edge_count = edge_count + 1; edge = module[edge]; }
+    var capacity = 16u32;
+    while capacity < edge_count * 2 { capacity = capacity * 2; }
+    let mask = capacity - 1;
+    let keys: Array<U32> = [];
+    let heads: Array<U32> = [];
+    let queued: Array<U32> = [];
+    let out_edges: Array<U32> = [0]; // pairs [edge_row, next]
+    let queue: Array<U32> = [];
+    append_zero_words(&keys, capacity);
+    append_zero_words(&heads, capacity);
+    append_zero_words(&queued, capacity);
+
+    edge = first;
+    while edge != 0 {
+        let source = module[edge + 1];
+        let ordinal = module[edge + 2];
+        let key = (source << 4) | ordinal;
+        let slot = arg_fact_slot(&keys, mask, key);
+        if keys[slot] == 0 {
+            keys[slot] = key;
+            let bit = 1u32 << ordinal;
+            if (module[source + 2] & bit) != 0 || (module[varying_arguments(module, source)] & bit) != 0 {
+                queued[slot] = 1;
+                queue.push(key);
+            }
+        }
+        let link = out_edges.length;
+        out_edges.push(edge);
+        out_edges.push(heads[slot]);
+        heads[slot] = link;
+        edge = module[edge];
+    }
+
+    var phase = 0u32;
+    while phase < 2 {
+        var cursor = 0u32;
+        while cursor < queue.length {
+            let key = queue[cursor];
+            cursor = cursor + 1;
+            let slot = arg_fact_slot(&keys, mask, key);
+            queued[slot] = 0;
+            let source = key >> 4;
+            let ordinal = key & 15;
             let bit = 1u32 << ordinal;
             let known = (module[source + 2] & bit) != 0;
-            if known || finalize || (module[varying_arguments(module, source)] & bit) != 0 {
-                let slot = source + 3 + 2 * ordinal;
-                let bits = u32_pair(module[slot], module[slot + 1]);
-                if merge_argument_fact(module, module[edge + 3], module[edge + 4], bits, known) { changed = true; }
+            let bits = if known {
+                let s = source + 3 + 2 * ordinal;
+                u32_pair(module[s], module[s + 1])
+            } else { 0u64 };
+            var link = heads[slot];
+            while link != 0 {
+                let e = out_edges[link];
+                let dst = module[e + 3];
+                let dst_ord = module[e + 4];
+                if merge_argument_fact(module, dst, dst_ord, bits, known) {
+                    let dst_key = (dst << 4) | dst_ord;
+                    let dslot = arg_fact_slot(&keys, mask, dst_key);
+                    if keys[dslot] == dst_key && queued[dslot] == 0 {
+                        queued[dslot] = 1;
+                        queue.push(dst_key);
+                    }
+                }
+                link = out_edges[link + 1];
             }
-            edge = module[edge];
         }
-        if !changed && !finalize { finalize = true; changed = true; }
+        if phase == 0 {
+            // Finalize any unseen forwarding edges (cyclic SCCs) as varying once.
+            edge = first;
+            while edge != 0 {
+                let source = module[edge + 1];
+                let ordinal = module[edge + 2];
+                let bit = 1u32 << ordinal;
+                if (module[source + 2] & bit) == 0 && (module[varying_arguments(module, source)] & bit) == 0 {
+                    let dst = module[edge + 3];
+                    let dst_ord = module[edge + 4];
+                    if merge_argument_fact(module, dst, dst_ord, 0u64, false) {
+                        let dst_key = (dst << 4) | dst_ord;
+                        let dslot = arg_fact_slot(&keys, mask, dst_key);
+                        if keys[dslot] == dst_key && queued[dslot] == 0 {
+                            queued[dslot] = 1;
+                            queue.push(dst_key);
+                        }
+                    }
+                }
+                edge = module[edge];
+            }
+        }
+        phase = phase + 1;
     }
     0
 }

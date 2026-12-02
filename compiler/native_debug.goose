@@ -37,6 +37,12 @@ var native_debug_payload: u8[>..] = [];
 var native_debug_records: u8[>..<] = [];
 var native_debug_bindings: NativeDebugBinding[>..<] = [];
 var native_debug_opt_locs: NativeDebugOptLoc[>..<] = [];
+var native_debug_opt_by_binding = dictionary<i64, i64> {};
+var native_debug_opt_by_watch = dictionary<i64, i64> {};
+var native_debug_opt_watch_next0: i64[>..<] = [];
+var native_debug_opt_watch_next1: i64[>..<] = [];
+var native_debug_opt_caller_saved: i64[>..<] = [];
+var native_debug_opt_shared: i64[>..<] = [];
 var native_debug_inlines: NativeDebugInline[>..<] = [];
 var native_debug_watch_seen = dictionary<i64, bool> {};
 var native_debug_watch_shared = dictionary<i64, bool> {};
@@ -340,41 +346,75 @@ fn native_debug_resolve_piece(raw: i64, size: i64) -> NativeDebugPiece {
     return NativeDebugPiece { kind: 3, size: size, lo: (disp as! u64) & 0xffffffff, watch: watch };
 }
 
+fn native_debug_opt_track(idx: i64) {
+    let loc = native_debug_opt_locs[idx];
+    native_debug_opt_by_binding.insert(loc.binding, idx + 1);
+    native_debug_opt_watch_next0.push(-1);
+    native_debug_opt_watch_next1.push(-1);
+    let w0 = loc.p0.watch;
+    let w1 = loc.p1.watch;
+    if w0 != 0 {
+        let prev = native_debug_opt_by_watch.get(w0);
+        native_debug_opt_watch_next0[idx] = if prev { prev - 1 } else { -1 };
+        native_debug_opt_by_watch.insert(w0, idx + 1);
+    }
+    if w1 != 0 && w1 != w0 {
+        let prev = native_debug_opt_by_watch.get(w1);
+        native_debug_opt_watch_next1[idx] = if prev { prev - 1 } else { -1 };
+        native_debug_opt_by_watch.insert(w1, idx + 1);
+    }
+    if loc.p0.caller_saved || loc.p1.caller_saved {
+        native_debug_opt_caller_saved.push(idx);
+    }
+    let shared0 = w0 != 0 && native_debug_watch_shared.contains(w0);
+    let shared1 = w1 != 0 && native_debug_watch_shared.contains(w1);
+    if shared0 || shared1 {
+        native_debug_opt_shared.push(idx);
+    }
+}
+
 fn native_debug_opt_close_binding(binding: i64) {
-    for loc, index in native_debug_opt_locs {
-        if loc.binding == binding && loc.end_pc < 0 {
+    let entry = native_debug_opt_by_binding.get(binding);
+    if entry && entry > 0 {
+        let index = entry - 1;
+        if native_debug_opt_locs[index].end_pc < 0 {
             native_debug_opt_locs[index].end_pc = native_text.len;
         }
+        native_debug_opt_by_binding.insert(binding, 0);
     }
 }
 
 fn native_debug_opt_clobber_watch(watch: i64) {
     if watch == 0 { return; }
-    for loc, index in native_debug_opt_locs {
-        if loc.end_pc < 0 && (loc.p0.watch == watch || loc.p1.watch == watch) {
-            native_debug_opt_locs[index].end_pc = native_text.len;
-        }
+    let head = native_debug_opt_by_watch.get(watch);
+    var cur = if head { head - 1 } else { -1 };
+    if cur < 0 { return; }
+    native_debug_opt_by_watch.insert(watch, 0);
+    while cur >= 0 {
+        let loc = native_debug_opt_locs[cur];
+        let next = if loc.p0.watch == watch { native_debug_opt_watch_next0[cur] }
+                   else { native_debug_opt_watch_next1[cur] };
+        if loc.end_pc < 0 { native_debug_opt_locs[cur].end_pc = native_text.len; }
+        cur = next;
     }
 }
 
 fn native_debug_opt_clobber_call() {
-    for loc, index in native_debug_opt_locs {
-        if loc.end_pc < 0 && (loc.p0.caller_saved || loc.p1.caller_saved) {
+    for index in native_debug_opt_caller_saved {
+        if native_debug_opt_locs[index].end_pc < 0 {
             native_debug_opt_locs[index].end_pc = native_text.len;
         }
     }
+    native_debug_opt_caller_saved.resize(0);
 }
 
 fn native_debug_opt_join() {
-    for loc, index in native_debug_opt_locs {
-        if loc.end_pc < 0 {
-            let shared0 = loc.p0.watch != 0 && native_debug_watch_shared.contains(loc.p0.watch);
-            let shared1 = loc.p1.watch != 0 && native_debug_watch_shared.contains(loc.p1.watch);
-            if shared0 || shared1 {
-                native_debug_opt_locs[index].end_pc = native_text.len;
-            }
+    for index in native_debug_opt_shared {
+        if native_debug_opt_locs[index].end_pc < 0 {
+            native_debug_opt_locs[index].end_pc = native_text.len;
         }
     }
+    native_debug_opt_shared.resize(0);
 }
 
 fn native_debug_opt_instruction(index: i64) {
@@ -422,6 +462,7 @@ fn native_debug_opt_record(id: i64, event: DebugEvent) {
         native_debug_opt_locs.push(NativeDebugOptLoc {
             binding: id, begin_pc: native_text.len, end_pc: -1, count: 1, p0: p0
         });
+        native_debug_opt_track(native_debug_opt_locs.len - 1);
         return;
     }
     let def = values[value].definition;
@@ -432,6 +473,7 @@ fn native_debug_opt_record(id: i64, event: DebugEvent) {
             native_debug_opt_locs.push(NativeDebugOptLoc {
                 binding: id, begin_pc: native_text.len, end_pc: -1, count: 2, p0: lo_piece, p1: hi_piece
             });
+            native_debug_opt_track(native_debug_opt_locs.len - 1);
         }
     }
 }
@@ -440,6 +482,12 @@ fn native_debug_begin(frame: i64) -> i64 {
     native_debug_records.resize(0);
     native_debug_bindings.resize(0);
     native_debug_opt_locs.resize(0);
+    native_debug_opt_by_binding.clear();
+    native_debug_opt_by_watch.clear();
+    native_debug_opt_watch_next0.resize(0);
+    native_debug_opt_watch_next1.resize(0);
+    native_debug_opt_caller_saved.resize(0);
+    native_debug_opt_shared.resize(0);
     native_debug_inlines.resize(0);
     native_debug_entered_source = false;
     if !debug_optimization() && native_debug_full() { native_debug_count_opt_writes(); }
@@ -600,14 +648,19 @@ fn native_debug_at(instruction: i64, block_id: i64) {
     }
 }
 
+fn native_debug_u32(output: u8[>..]&, value: i64, token: i64) {
+    if value < 0 || value > 0xffffffff { fail(token, "debug information exceeds 32-bit format limits"); }
+    little(output, value, 4);
+}
+
 fn native_debug_finish(start: i64) {
     let function = debug_functions[debug_functions.len - 1];
     let source = debug_source_location(function.declaration);
     byte(native_debug_payload, 2);
-    little(native_debug_payload, start, 4);
-    little(native_debug_payload, native_text.len, 4);
-    little(native_debug_payload, source.file, 4);
-    little(native_debug_payload, source.line, 4);
+    native_debug_u32(native_debug_payload, start, function.declaration);
+    native_debug_u32(native_debug_payload, native_text.len, function.declaration);
+    native_debug_u32(native_debug_payload, source.file, function.declaration);
+    native_debug_u32(native_debug_payload, source.line, function.declaration);
     native_debug_string(native_debug_payload, spelling(function.declaration));
     native_debug_payload.append(native_debug_records[..]);
     for slot, index in native_debug_bindings {

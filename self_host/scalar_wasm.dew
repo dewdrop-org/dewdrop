@@ -222,7 +222,7 @@ recursive fn expression(bounds: U64, mode: U32, nesting: U32, module: Words, cal
     let stop = u32_high(range);
     let head = range_tag(first, stop);
     let boolean = boolean_literal(first, stop, head);
-    let binding = if letter(head) { local_binding(tape, first, stop) } else { 0u32 };
+    let binding = if letter(head) { local_binding(tape, module, first, stop) } else { 0u32 };
     let join_name = if feature_word(range, "join") { scan_range(stop, limit) } else { 0u64 };
     var lhs = expression_error(first);
     if join_name != 0 && name_token(join_name) && !line_before(stop, join_name) {
@@ -1017,14 +1017,15 @@ fn debug_wasm_routine(module: Words, row: U32, source_rows: Words, tape: Words) 
         index = debug_wasm_record_end(source_rows, index, full);
     }
     let layouts: Array<U32> = [];
+    let seen_layouts: Array<U32> = [];
     var binding = 0u32;
     while binding < bindings {
-        native_debug_queue_type(&layouts, tape[source_rows[binding + 3] + 5]);
+        native_debug_queue_type(&layouts, &seen_layouts, tape[source_rows[binding + 3] + 5]);
         binding = binding + 1;
     }
     var layout = 0u32;
     while layout < layouts.length {
-        native_debug_layout(module, &layouts, layouts[layout]);
+        native_debug_layout(module, &layouts, &seen_layouts, layouts[layout]);
         layout = layout + 1;
     }
     debug_native_word(0, 1);
@@ -1106,34 +1107,82 @@ fn wide_signatures_equal(module: Words, row_a: U32, row_b: U32) -> Bool {
     true
 }
 
-fn intern_signature(signatures: Words, key: U32) -> U64 {
-    let end = signatures.length;
-    var index = 0u32;
-    while index < end {
-        if signatures[index] == key { return u32_pair(index, 0); }
-        index = index + 1;
+fn sig_key_hash(module: Words, key: U32) -> U32 {
+    if (key & 2147483648u32) == 0 {
+        let h = key * 2654435761u32;
+        return h ^ (h >> 16);
     }
-    signatures.push(key);
-    u32_pair(end, 1)
-}
-
-fn intern_module_signature(module: Words, signatures: Words, key: U32) -> U64 {
-    if (key & 2147483648u32) == 0 { return intern_signature(signatures, key); }
     let row = key & 2147483647u32;
-    let end = signatures.length;
-    var index = 0u32;
-    while index < end {
-        let existing = signatures[index];
-        if (existing & 2147483648u32) != 0 && wide_signatures_equal(module, existing & 2147483647u32, row) {
-            return u32_pair(index, 0);
-        }
-        index = index + 1;
+    let declared = retained_arity(module, row);
+    let result = module[row + 18];
+    let arity = abi_arity(declared, result);
+    var hash = (2166136261u32 ^ arity) * 16777619u32;
+    let res_tag = if foreign_void(module, row) { 0u32 } else { wasm_width(result) };
+    hash = (hash ^ res_tag) * 16777619u32;
+    var p = 0u32;
+    while p < arity {
+        let w = if p < declared { wasm_width(parameter_type(module, row, p)) } else { 127u32 };
+        hash = (hash ^ w) * 16777619u32;
+        p = p + 1;
     }
+    hash ^ (hash >> 16)
+}
+
+fn sig_index_init(sig_index: Words) -> Unit {
+    sig_index.push(63); // mask (capacity 64)
+    append_zero_words(sig_index, 64);
+}
+
+fn sig_index_grow(module: Words, signatures: Words, sig_index: Words) -> Unit {
+    let old_cap = sig_index[0] + 1;
+    let new_cap = old_cap * 2;
+    var i = 0u32;
+    while i < old_cap { sig_index[1 + i] = 0; i = i + 1; }
+    append_zero_words(sig_index, old_cap);
+    let mask = new_cap - 1;
+    sig_index[0] = mask;
+    i = 0;
+    while i < signatures.length {
+        let key = signatures[i];
+        var slot = sig_key_hash(module, key) & mask;
+        while sig_index[1 + slot] != 0 { slot = (slot + 1) & mask; }
+        sig_index[1 + slot] = i + 1;
+        i = i + 1;
+    }
+}
+
+fn intern_signature_indexed(module: Words, signatures: Words, sig_index: Words, key: U32) -> U64 {
+    if sig_index.length == 0 { sig_index_init(sig_index); }
+    let wide = (key & 2147483648u32) != 0;
+    let row = key & 2147483647u32;
+    let hash = sig_key_hash(module, key);
+    var mask = sig_index[0];
+    var slot = hash & mask;
+    while true {
+        let entry = sig_index[1 + slot];
+        if entry == 0 { break; }
+        let idx = entry - 1;
+        let existing = signatures[idx];
+        if !wide {
+            if existing == key { return u32_pair(idx, 0); }
+        } else if (existing & 2147483648u32) != 0 && wide_signatures_equal(module, existing & 2147483647u32, row) {
+            return u32_pair(idx, 0);
+        }
+        slot = (slot + 1) & mask;
+    }
+    if (signatures.length + 1) * 2 > mask + 1 {
+        sig_index_grow(module, signatures, sig_index);
+        mask = sig_index[0];
+        slot = hash & mask;
+        while sig_index[1 + slot] != 0 { slot = (slot + 1) & mask; }
+    }
+    let end = signatures.length;
     signatures.push(key);
+    sig_index[1 + slot] = end + 1;
     u32_pair(end, 1)
 }
 
-fn plan_runtime_imports(flags: U64, signatures: Words, types: Words) -> U64 {
+fn plan_runtime_imports(module: Words, flags: U64, signatures: Words, sig_index: Words, types: Words) -> U64 {
     var type_bytes = 0u32;
     var import_bytes = 0u32;
     var ordinal = 0u32;
@@ -1141,7 +1190,7 @@ fn plan_runtime_imports(flags: U64, signatures: Words, types: Words) -> U64 {
         let service = ordered_service(ordinal);
         if service_present(flags, service) {
             let key = expand_runtime_signature(runtime_signature(service));
-            let sig = intern_signature(signatures, key);
+            let sig = intern_signature_indexed(module, signatures, sig_index, key);
             types.push(u32_low(sig));
             if u32_high(sig) != 0 { type_bytes = type_bytes + 4 + (key & 7); }
             import_bytes = import_bytes + 6 + runtime_name(service).len;
@@ -1178,12 +1227,14 @@ fn emit_runtime_imports(flags: U64, types: Words) -> U32 {
 
 fn emit_module(module: Words, routines: Words) -> U32 {
     let signatures: Array<U32> = [];
+    let sig_index_buf: Array<U32> = [];
+    let sig_index = &sig_index_buf;
     let runtime_types: Array<U32> = [];
     let overflow_words: Array<U32> = [];
     let overflow = &overflow_words;
     let signature_table = &signatures;
     let flags = runtime_flags(module);
-    let runtime_sizes = plan_runtime_imports(flags, signature_table, &runtime_types);
+    let runtime_sizes = plan_runtime_imports(module, flags, signature_table, sig_index, &runtime_types);
     var type_bytes = u32_low(runtime_sizes);
     var definition_bytes = 0u32;
     var count = 0u32;
@@ -1216,7 +1267,7 @@ fn emit_module(module: Words, routines: Words) -> U32 {
         let row = routines[ordinal];
         let index = module[row + 10];
         let key = signature_key(module, row);
-        let sig = intern_module_signature(module, signature_table, key);
+        let sig = intern_signature_indexed(module, signature_table, sig_index, key);
         module[row + 17] = u32_low(sig);
         if u32_high(sig) != 0 {
             let sig_arity = if (key & 2147483648u32) != 0 {

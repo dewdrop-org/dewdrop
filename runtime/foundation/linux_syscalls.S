@@ -33,4 +33,8 @@ linux_call ddf_close, 3, 57
 linux_call ddf_madvise, 28, 233
 linux_call ddf_mmap, 9, 222
 linux_call ddf_mremap, 25, 216
+linux_call ddf_unlinkat, 263, 35
+linux_call ddf_renameat2, 316, 276
+linux_call ddf_fchmod, 91, 52
+linux_call ddf_statx, 332, 291
 .section .note.GNU-stack,"",%progbits

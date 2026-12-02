@@ -15,6 +15,11 @@ extern "dew.platform" {
     fn os_openat(dirfd: U32, path: Address, flags: U32, mode: U32) -> U64 = "ddf_openat";
     fn os_read(fd: U32, base: Address, count: U64) -> U64 = "ddf_read";
     fn os_close(fd: U32) -> U64 = "ddf_close";
+    fn os_getrandom(out: Address, count: U64, flags: U32) -> U64 = "ddf_getrandom";
+    fn os_unlinkat(dirfd: U32, path: Address, flags: U32) -> U64 = "ddf_unlinkat";
+    fn os_renameat2(olddir: U32, oldpath: Address, newdir: U32, newpath: Address, flags: U32) -> U64 = "ddf_renameat2";
+    fn os_fchmod(fd: U32, mode: U32) -> U64 = "ddf_fchmod";
+    fn os_statx(dirfd: U32, path: Address, flags: U32, mask: U32, buf: Address) -> U64 = "ddf_statx";
 }
 
 // --- Low-level byte & syscall helpers ---
@@ -713,17 +718,75 @@ fn nf_read_path_all(path: Address, io_state: Address) -> Bool {
     ok
 }
 
-fn nf_write_path_all(path: Address, base: Address, count: U64) -> Bool {
-    // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC = 1 | 64 | 512 | 524288 = 524865
-    var fd64 = os_openat(4294967196u32, path, 524865, 438);
-    while fd64 == 18446744073709551612u64 {
-        fd64 = os_openat(4294967196u32, path, 524865, 438);
+fn nf_hex_char(nibble: U32) -> U32 {
+    if nibble < 10 { 48 + nibble } else { 87 + nibble }
+}
+
+fn nf_write_path_all(path: Address, base: Address, count: U64, scratch: Address) -> Bool {
+    // Stage to a same-directory temp file (`<path>.dewfmt.<hex8>`), preserve source permissions, and atomically rename.
+    let plen = nf_cstr_len(path);
+    if plen == 0 || plen > 3600 { return false; }
+    let statx_buf = scratch + 3648;
+    let _ = memset(statx_buf, 0, 256);
+    var have_mode = false;
+    var src_mode = 438u32;
+    if os_statx(4294967196u32, path, 0, 2, statx_buf) == 0 {
+        src_mode = raw_load16(statx_buf + 28) & 4095u32;
+        have_mode = true;
+    }
+    let tmp = scratch;
+    var i = 0u64;
+    while i < plen {
+        raw_store8(tmp + i, raw_load8(path + i));
+        i = i + 1;
+    }
+    raw_store8(tmp + plen, 46);      // .
+    raw_store8(tmp + plen + 1, 100); // d
+    raw_store8(tmp + plen + 2, 101); // e
+    raw_store8(tmp + plen + 3, 119); // w
+    raw_store8(tmp + plen + 4, 102); // f
+    raw_store8(tmp + plen + 5, 109); // m
+    raw_store8(tmp + plen + 6, 116); // t
+    raw_store8(tmp + plen + 7, 46);  // .
+
+    let open_mode = if have_mode { 384u32 } else { 438u32 }; // 0600 initially when preserving existing mode
+    var attempt = 0u32;
+    var fd64 = 18446744073709551615u64;
+    while attempt < 8 {
+        raw_store32(scratch + 3984, 0u32);
+        var rnd = os_getrandom(scratch + 3984, 4, 0);
+        while rnd == 18446744073709551612u64 { rnd = os_getrandom(scratch + 3984, 4, 0); }
+        let tag = raw_load32(scratch + 3984) ^ (attempt * 2654435761u32);
+        var h = 0u32;
+        while h < 8 {
+            let nib = (tag >> (h * 4)) & 15u32;
+            raw_store8(tmp + plen + 8 + u32_pair(h, 0), nf_hex_char(nib));
+            h = h + 1;
+        }
+        raw_store8(tmp + plen + 16, 0);
+        // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC = 1 | 64 | 128 | 524288 = 524481
+        fd64 = os_openat(4294967196u32, tmp, 524481, open_mode);
+        while fd64 == 18446744073709551612u64 {
+            fd64 = os_openat(4294967196u32, tmp, 524481, open_mode);
+        }
+        if fd64 <= 2147483647u64 { break; }
+        attempt = attempt + 1;
     }
     if fd64 > 2147483647u64 { return false; }
     let fd = u32_low(fd64);
     let ok = nf_write_all(fd, base, count);
+    let chmod_ok = if have_mode { os_fchmod(fd, src_mode) == 0 } else { true };
     let closed = os_close(fd) == 0;
-    ok && closed
+    if !ok || !chmod_ok || !closed {
+        let _ = os_unlinkat(4294967196u32, tmp, 0);
+        return false;
+    }
+    let renamed = os_renameat2(4294967196u32, tmp, 4294967196u32, path, 0) == 0;
+    if !renamed {
+        let _ = os_unlinkat(4294967196u32, tmp, 0);
+        return false;
+    }
+    true
 }
 
 fn nf_print_help(scratch: Address) -> Unit {
@@ -795,6 +858,8 @@ export fn dd_main(argc: U64, argv: Address) -> U32 {
         // Stdin -> stdout
         if !nf_read_fd_all(0, state) {
             exit_code = 2;
+        } else if raw_load64(state + 48) > 4294967295u64 {
+            exit_code = 2;
         } else {
             let in_buf = raw_load64(state + 32);
             let in_len = u32_low(raw_load64(state + 48));
@@ -823,7 +888,7 @@ export fn dd_main(argc: U64, argv: Address) -> U32 {
             }
             let is_stdin = raw_load8(arg) == 45 && raw_load8(arg + 1) == 0;
             let read_ok = if is_stdin { nf_read_fd_all(0, state) } else { nf_read_path_all(arg, state) };
-            if !read_ok {
+            if !read_ok || raw_load64(state + 48) > 4294967295u64 {
                 exit_code = 2;
                 ai = ai + 1;
                 continue;
@@ -845,7 +910,7 @@ export fn dd_main(argc: U64, argv: Address) -> U32 {
                     if exit_code == 0 { exit_code = 1; }
                 }
             } else if res == 1 {
-                if !nf_write_path_all(arg, raw_load64(state), u32_pair(raw_load32(state + 16), 0)) {
+                if !nf_write_path_all(arg, raw_load64(state), u32_pair(raw_load32(state + 16), 0), state + 64) {
                     exit_code = 2;
                 }
             }

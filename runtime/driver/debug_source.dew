@@ -76,7 +76,112 @@ fn debug_source_prefix(state: Address, source: Address) -> U32 {
     best
 }
 
-fn debug_source_index_file(state: Address, source: Address, id: U32) -> Bool {
+fn debug_source_norm_byte(byte: U32, windows: Bool) -> U32 {
+    if windows && byte == 92 { 47u32 } else { byte }
+}
+
+fn debug_source_prefix_hash(prefix: Address, bytes: U32, windows: Bool) -> U32 {
+    var hash = 2166136261u32;
+    var i = 0u32;
+    while i < bytes {
+        let b = debug_source_norm_byte(raw_load8(prefix + u32_pair(i, 0)), windows);
+        hash = (hash ^ b) * 16777619u32;
+        i = i + 1;
+    }
+    hash
+}
+
+fn debug_source_prefix_probe(state: Address, path: Address, windows: Bool,
+                             table: Address, mask: U32, len_hash: U64) -> U32 {
+    let prefix_len = u32_low(len_hash);
+    var slot = u32_high(len_hash) & mask;
+    while true {
+        let entry = raw_load32(table + (u32_pair(slot, 0) << 2));
+        if entry == 0 { return 0; }
+        let idx = entry - 1;
+        let map = raw_load64(state + 216) + u32_pair(idx, 0) * 24;
+        let plen = raw_load32(map + 16);
+        let old = raw_load64(map);
+        if plen == prefix_len && debug_source_prefix_matches(path, old, plen, windows) {
+            return entry;
+        }
+        slot = (slot + 1) & mask;
+    }
+    0
+}
+
+fn debug_source_prefix_indexed(state: Address, source: Address, table: Address, mask: U32) -> U32 {
+    let count = raw_load32(state + 232);
+    if count == 0 { return 0; }
+    let path = raw_load64(source + 16);
+    let bytes = raw_load32(source + 24);
+    let windows = debug_source_windows_path(path, bytes);
+    if table == 0 {
+        return debug_source_prefix(state, source);
+    }
+    var best = 0u32;
+    var hash = 2166136261u32;
+    var i = 0u32;
+    while i < bytes {
+        let raw = raw_load8(path + u32_pair(i, 0));
+        let sep = debug_source_separator(raw, windows);
+        if sep && i > 0 {
+            let hit = debug_source_prefix_probe(state, path, windows, table, mask, u32_pair(i, hash));
+            if hit != 0 { best = hit; }
+        }
+        hash = (hash ^ debug_source_norm_byte(raw, windows)) * 16777619u32;
+        i = i + 1;
+        if sep || i == bytes {
+            let hit = debug_source_prefix_probe(state, path, windows, table, mask, u32_pair(i, hash));
+            if hit != 0 { best = hit; }
+        }
+    }
+    best
+}
+
+fn debug_source_scratch_extent(cap: U32) -> U64 {
+    // Round up to whole 64 KiB Wasm scratch pages so checked_take_scratch/release match on every target.
+    ((u32_pair(cap, 0) << 2) + 65535u64) & 18446744073709486080u64
+}
+
+fn debug_source_prefix_table_build(state: Address, windows: Bool, cap_out: Address) -> Address {
+    let count = raw_load32(state + 232);
+    if count < 8 { return 0; }
+    var cap = 16u32;
+    while cap < count * 2 { cap = cap * 2; }
+    let bytes = debug_source_scratch_extent(cap);
+    let table = checked_take_scratch(bytes);
+    if table == 0 { return 0; }
+    var z = 0u32;
+    while z < cap { raw_store32(table + (u32_pair(z, 0) << 2), 0); z = z + 1; }
+    let mask = cap - 1;
+    var index = 0u32;
+    while index < count {
+        let map = raw_load64(state + 216) + u32_pair(index, 0) * 24;
+        let old = raw_load64(map);
+        let plen = raw_load32(map + 16);
+        let h = debug_source_prefix_hash(old, plen, windows);
+        var slot = h & mask;
+        while true {
+            let existing = raw_load32(table + (u32_pair(slot, 0) << 2));
+            if existing == 0 {
+                raw_store32(table + (u32_pair(slot, 0) << 2), index + 1);
+                break;
+            }
+            let emap = raw_load64(state + 216) + u32_pair(existing - 1, 0) * 24;
+            if raw_load32(emap + 16) == plen && debug_source_prefix_matches(old, raw_load64(emap), plen, windows) {
+                break; // keep earliest matching mapping, matching linear scan semantics
+            }
+            slot = (slot + 1) & mask;
+        }
+        index = index + 1;
+    }
+    raw_store32(cap_out, cap);
+    table
+}
+
+fn debug_source_index_file(state: Address, source: Address, id: U32,
+                           posix_table: Address, win_table: Address, masks: U64) -> Bool {
     if !driver_grow_table(state + 320, id, 40) { return false; }
     let slot = raw_load64(state + 320) + u32_pair(id, 0) * 40;
     let first = raw_load32(source + 8);
@@ -107,28 +212,44 @@ fn debug_source_index_file(state: Address, source: Address, id: U32) -> Bool {
         }
         position = position + width;
     }
-    let generated = (raw_load64(source) >> 63) != 0;
+    let generated = raw_load32(source + 28) != 0;
+    let windows = !generated && debug_source_windows_path(raw_load64(source + 16), raw_load32(source + 24));
+    let ptable = if windows { win_table } else { posix_table };
+    let pmask = if windows { u32_high(masks) } else { u32_low(masks) };
     raw_store64(slot, source);
     raw_store32(slot + 8, line_base);
     raw_store32(slot + 12, raw_load32(state + 368));
     raw_store32(slot + 16, column_base);
     raw_store32(slot + 20, raw_load32(state + 372));
     raw_store64(slot + 24, fingerprint);
-    raw_store32(slot + 32, if generated { 0u32 } else { debug_source_prefix(state, source) });
+    raw_store32(slot + 32, if generated { 0u32 } else { debug_source_prefix_indexed(state, source, ptable, pmask) });
     raw_store32(slot + 36, if generated { 1u32 } else { 0u32 });
     true
 }
 
 export fn dh_debug_prepare_sources() -> U32 {
     let state = compiler_state();
-    if !debug_source_index_file(state, state + 64, 0) { return 0; }
+    let posix_cap_cell = state + 200;
+    let win_cap_cell = state + 204;
+    raw_store32(posix_cap_cell, 0);
+    raw_store32(win_cap_cell, 0);
+    let posix_table = debug_source_prefix_table_build(state, false, posix_cap_cell);
+    let win_table = debug_source_prefix_table_build(state, true, win_cap_cell);
+    let posix_cap = raw_load32(posix_cap_cell);
+    let win_cap = raw_load32(win_cap_cell);
+    let posix_mask = if posix_cap != 0 { posix_cap - 1 } else { 0u32 };
+    let win_mask = if win_cap != 0 { win_cap - 1 } else { 0u32 };
+    let masks = u32_pair(posix_mask, win_mask);
+    var ok = debug_source_index_file(state, state + 64, 0, posix_table, win_table, masks);
     let count = raw_load32(state + 24);
     var index = 0u32;
-    while index < count {
-        if !debug_source_index_file(state, extra_source(index), index + 1) { return 0; }
+    while ok && index < count {
+        ok = debug_source_index_file(state, extra_source(index), index + 1, posix_table, win_table, masks);
         index = index + 1;
     }
-    1
+    if posix_table != 0 { checked_release_scratch(posix_table, debug_source_scratch_extent(posix_cap), 0); }
+    if win_table != 0 { checked_release_scratch(win_table, debug_source_scratch_extent(win_cap), 0); }
+    if ok { 1u32 } else { 0u32 }
 }
 
 fn debug_source_column_excess(table: Address, base: U32, limit: U32, position: U32) -> U32 {

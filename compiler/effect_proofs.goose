@@ -497,15 +497,35 @@ fn collect_scratch_dependencies(id: i64) {
 }
 
 fn solve_scratch_dependencies() {
-    scratch_neutral.resize(functions.len, false);
-    var changed = true;
-    while changed {
-        changed = false;
-        for edge in scratch_dependencies {
-            if scratch_neutral[edge.caller] && !scratch_neutral[edge.callee] {
-                scratch_neutral[edge.caller] = false;
-                changed = true;
+    let n = functions.len;
+    scratch_neutral.resize(n, false);
+    var rev_heads: i64[>..<] = [];
+    rev_heads.resize(n, -1);
+    var rev_caller: i64[>..<] = [];
+    var rev_next: i64[>..<] = [];
+    for edge in scratch_dependencies {
+        if edge.callee < n {
+            rev_caller.push(edge.caller);
+            rev_next.push(rev_heads[edge.callee]);
+            rev_heads[edge.callee] = rev_caller.len - 1;
+        }
+    }
+    var queue: i64[>..<] = [];
+    for id in n {
+        if !scratch_neutral[id] && rev_heads[id] >= 0 { queue.push(id); }
+    }
+    var cursor = 0;
+    while cursor < queue.len {
+        let callee = queue[cursor];
+        cursor++;
+        var e = rev_heads[callee];
+        while e >= 0 {
+            let caller = rev_caller[e];
+            if scratch_neutral[caller] {
+                scratch_neutral[caller] = false;
+                queue.push(caller);
             }
+            e = rev_next[e];
         }
     }
     scratch_summaries_ready = true;

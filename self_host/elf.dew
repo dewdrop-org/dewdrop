@@ -334,14 +334,24 @@ fn emit_elf(overflow: Words, fixups: Words, module: Words, routines: Words, text
     }
     let debug_name = sections.len + (if import_size != 0 { import_section.len } else { 0u32 });
     let section_names_size = debug_name + (if debug_size != 0 { debug_section.len } else { 0u32 });
-    let rela_at = align_to(64u32 + text_size, 8);
-    let sym_at = rela_at + relocations * 24;
-    let sym_size = total_symbols * 24;
-    let str_at = sym_at + sym_size;
-    let names_at = str_at + names[0];
-    let imports_at = names_at + section_names_size;
-    let debug_at = imports_at + import_size;
-    let table_at = align_to(debug_at + debug_size, 8);
+    let rela_size64 = u32_pair(relocations, 0) * 24u64;
+    let sym_size64 = u32_pair(total_symbols, 0) * 24u64;
+    let rela_at64 = (64u64 + u32_pair(text_size, 0) + 7u64) & 18446744073709551608u64;
+    let sym_at64 = rela_at64 + rela_size64;
+    let str_at64 = sym_at64 + sym_size64;
+    let names_at64 = str_at64 + u32_pair(names[0], 0);
+    let imports_at64 = names_at64 + u32_pair(section_names_size, 0);
+    let debug_at64 = imports_at64 + u32_pair(import_size, 0);
+    let table_at64 = (debug_at64 + u32_pair(debug_size, 0) + 7u64) & 18446744073709551608u64;
+    if table_at64 > 4294967295u64 { return 1; }
+    let rela_at = u32_low(rela_at64);
+    let sym_at = u32_low(sym_at64);
+    let sym_size = u32_low(sym_size64);
+    let str_at = u32_low(str_at64);
+    let names_at = u32_low(names_at64);
+    let imports_at = u32_low(imports_at64);
+    let debug_at = u32_low(debug_at64);
+    let table_at = u32_low(table_at64);
 
     bytes("\x7fELF\x02\x01\x01"); zero_bytes(9);
     let e_machine = if arch == 3 { 243u32 } else if arch == 2 { 183u32 } else { 62u32 };
@@ -463,29 +473,69 @@ fn native_cached_prefix(fixups: Words, extent: U32, arch: U32) -> U32 {
     prefix
 }
 
-// Look for the smallest retired span that can hold this suffix. Keeping
-// larger spans available lets them serve later routines.
-fn reuse_native_span(spans: Ref<Array<U64>>, count: U32) -> U32 {
-    let end = spans.length;
-    var index = 0u32;
-    var best = end;
-    var room = 4294967295u32;
-    while index < end {
-        let available = u32_high(spans[index]);
-        if available >= count && available < room {
-            best = index;
-            room = available;
-            if room == count { break; }
-        }
-        index = index + 1;
-    }
-    if best == end { return 0; }
-    let first = u32_low(spans[best]);
-    spans[best] = u32_pair(first + count, room - count);
-    first
+// Logarithmic size-class free lists for retired packed-tape spans.
+// Indices 0..31 hold bucket heads (0 = empty); nodes at index >= 32 are
+// triples [first, available, next]. Both retire and reuse are O(1).
+fn span_bucket(words: U32) -> U32 {
+    var bucket = 0u32;
+    var value = words;
+    while value > 1 { value = value >> 1; bucket = bucket + 1; }
+    bucket
 }
 
-fn emit_native_body(module: Words, row: U32, overflow: Words, fixups: Words, spans: Ref<Array<U64>>, target: U32) -> U32 {
+fn retire_native_span(spans: Words, first: U32, available: U32) -> Unit {
+    if available == 0 { return; }
+    let bucket = span_bucket(available);
+    let node = spans.length;
+    spans.push(first);
+    spans.push(available);
+    spans.push(spans[bucket]);
+    spans[bucket] = node;
+}
+
+fn link_retired_node(spans: Words, node: U32, first: U32, available: U32) -> Unit {
+    let bucket = span_bucket(available);
+    spans[node] = first;
+    spans[node + 1] = available;
+    spans[node + 2] = spans[bucket];
+    spans[bucket] = node;
+}
+
+fn reuse_native_span(spans: Words, count: U32) -> U32 {
+    if count == 0 { return 0; }
+    let start = span_bucket(count);
+    var prev = 0u32;
+    var cur = spans[start];
+    var probes = 0u32;
+    while cur != 0 && probes < 8 {
+        let available = spans[cur + 1];
+        if available >= count {
+            let next = spans[cur + 2];
+            if prev == 0 { spans[start] = next; } else { spans[prev + 2] = next; }
+            let first = spans[cur];
+            if available > count { link_retired_node(spans, cur, first + count, available - count); }
+            return first;
+        }
+        prev = cur;
+        cur = spans[cur + 2];
+        probes = probes + 1;
+    }
+    var bucket = start + 1;
+    while bucket < 32 {
+        let node = spans[bucket];
+        if node != 0 {
+            spans[bucket] = spans[node + 2];
+            let first = spans[node];
+            let available = spans[node + 1];
+            if available > count { link_retired_node(spans, node, first + count, available - count); }
+            return first;
+        }
+        bucket = bucket + 1;
+    }
+    0
+}
+
+fn emit_native_body(module: Words, row: U32, overflow: Words, fixups: Words, spans: Words, target: U32) -> U32 {
     let buffer: Array<U32> = [0, target];
     let first_fixup = fixups.length;
     let spill_at = overflow.length;
@@ -522,7 +572,7 @@ fn emit_native_body(module: Words, row: U32, overflow: Words, fixups: Words, spa
     if cached_words != 0 { copy_code_words(module, packed, code, 2, cached_words); }
     let spill_words = code.length - 2 - cached_words;
     if cached_words < available {
-        spans.push(u32_pair(packed + cached_words, available - cached_words));
+        retire_native_span(spans, packed + cached_words, available - cached_words);
     }
     let suffix = if spill_words == 0 { 0u32 } else { reuse_native_span(spans, spill_words) };
     if spill_words != 0 {
@@ -544,13 +594,15 @@ fn emit_native_body(module: Words, row: U32, overflow: Words, fixups: Words, spa
 fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
     let overflow: Array<U32> = [];
     let patches: Array<U32> = [];
-    let spans: Array<U64> = [];
+    let spans: Array<U32> = [];
+    var bucket_init = 0u32;
+    while bucket_init < 32 { spans.push(0); bucket_init = bucket_init + 1; }
     // All return-fact replays are complete before emission. Their literal
     // patches now provide storage for machine code that exceeds its tape.
     var pending = module[module_info(module) + 16];
     while pending != 0 {
         let patch = module[pending + 1];
-        if patch != 0 { spans.push(u32_pair(patch, 8 + module[patch + 4])); }
+        if patch != 0 { retire_native_span(&spans, patch, 8 + module[patch + 4]); }
         pending = module[pending + 2];
     }
     let end = routines.length;

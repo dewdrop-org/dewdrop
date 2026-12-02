@@ -198,6 +198,8 @@ fn dap_read_next_frame(out_payload: Ref<Array<U8>>) -> U32 {
 
 #feature(debugger_host == "true")
 fn dap_send_packet(body: Ref<Array<U8>>) -> Bool {
+    // Cap outbound DAP payloads at 4 MiB to match safe framing ceilings.
+    if body.length > 4194304u32 { return false; }
     let hdr: Array<U8> = [];
     bytes_append_string(&hdr, "Content-Length: ");
     dap_push_u64(&hdr, u32_pair(body.length, 0u32));
@@ -957,7 +959,36 @@ fn dap_format_inline_entry(
     bytes_append_string(body, "}");
 }
 
-// Clear all breakpoints owned by `owner_key` (disarming them in the tracee while preserving other owners).
+// Unified inferior cleanup for EOF, framing/JSON errors, disconnect, and terminate.
+// Restores all armed physical breakpoints before detaching attached targets, and
+// only clears ownership when restoration and detach succeed.
+#feature(debugger_host == "true")
+fn dap_cleanup_target(
+    state: Ref<Array<U32>>,
+    bps: Ref<Array<U64>>,
+    terminate_attached: Bool,
+) -> Bool {
+    let pid = state[1u32];
+    if pid == 0u32 { return true; }
+    if state[26u32] != 0u32 && !terminate_attached {
+        let disarmed = ll_bp_force_disarm_all(pid, bps);
+        let detached = ll_proc_detach(pid);
+        if !detached {
+            ll_proc_cont(pid, 0u32);
+        }
+        if disarmed && detached {
+            state[1u32] = 0u32;
+            return true;
+        }
+        return false;
+    }
+    ll_proc_kill(pid);
+    state[1u32] = 0u32;
+    true
+}
+
+// Clear all logical breakpoints owned by `owner_key`, decrementing physical refcounts
+// so shared physical traps remain armed for other owners.
 #feature(debugger_host == "true")
 fn dap_clear_owner_bps(
     pid: U32,
@@ -966,35 +997,44 @@ fn dap_clear_owner_bps(
     bp_strs: Ref<Array<U8>>,
     owner_key: Ref<Array<U8>>,
 ) -> Unit {
-    var slot = 0u32;
-    while slot * 2u32 + 1u32 < bps.length && slot * 10u32 + 9u32 < bp_meta.length {
-        let mb = slot * 10u32;
-        let os = bp_meta[mb + 8u32];
-        let oe = bp_meta[mb + 9u32];
-        if (u32_high(bps[slot * 2u32 + 1u32]) & 3u32) != 0u32
-            && dap_bytes_eq_slice(bp_strs, os, oe, owner_key) {
-            ll_bp_remove(pid, bps, bps[slot * 2u32]);
-            bp_meta[mb] = 0u32;
-            bp_meta[mb + 8u32] = 0u32;
-            bp_meta[mb + 9u32] = 0u32;
+    var mb = 0u32;
+    while mb + 11u32 < bp_meta.length {
+        if bp_meta[mb] != 0u32 {
+            let os = bp_meta[mb + 8u32];
+            let oe = bp_meta[mb + 9u32];
+            if dap_bytes_eq_slice(bp_strs, os, oe, owner_key) {
+                let addr = u32_pair(bp_meta[mb + 10u32], bp_meta[mb + 11u32]);
+                ll_bp_remove(pid, bps, addr);
+                bp_meta[mb] = 0u32;
+                bp_meta[mb + 8u32] = 0u32;
+                bp_meta[mb + 9u32] = 0u32;
+                bp_meta[mb + 10u32] = 0u32;
+                bp_meta[mb + 11u32] = 0u32;
+            }
         }
-        slot = slot + 1u32;
+        mb = mb + 12u32;
     }
 }
 
-// Store 10-word metadata for breakpoint `slot` (growing `bp_meta` if needed).
+// Record one logical breakpoint (12 U32 words: [bp_id, hits, cond_s, cond_e, hit_s, hit_e, log_s, log_e, own_s, own_e, addr_lo, addr_hi]).
 #feature(debugger_host == "true")
-fn dap_store_bp_meta(
+fn dap_add_logical_bp(
     bp_meta: Ref<Array<U32>>,
-    slot: U32,
     bp_id: U32,
+    addr: U64,
     cond_b: U64,
     hit_b: U64,
     log_and_own: Ref<Array<U32>>,
 ) -> Unit {
-    let need = (slot + 1u32) * 10u32;
-    while bp_meta.length < need { bp_meta.push(0u32); }
-    let mb = slot * 10u32;
+    var mb = 0u32;
+    while mb + 11u32 < bp_meta.length {
+        if bp_meta[mb] == 0u32 { break; }
+        mb = mb + 12u32;
+    }
+    if mb + 11u32 >= bp_meta.length {
+        var z = 0u32;
+        while z < 12u32 { bp_meta.push(0u32); z = z + 1u32; }
+    }
     bp_meta[mb] = bp_id;
     bp_meta[mb + 1u32] = 0u32; // hits
     bp_meta[mb + 2u32] = u32_low(cond_b);
@@ -1005,62 +1045,133 @@ fn dap_store_bp_meta(
     bp_meta[mb + 7u32] = log_and_own[1u32];
     bp_meta[mb + 8u32] = log_and_own[2u32];
     bp_meta[mb + 9u32] = log_and_own[3u32];
+    bp_meta[mb + 10u32] = u32_low(addr);
+    bp_meta[mb + 11u32] = u32_high(addr);
 }
 
-// Evaluate hitCondition, condition, and logMessage for a user breakpoint hit.
-// Returns: 0 = continue silently (filtered or logpoint), 1 = stop and notify client!
+// Evaluate all logical breakpoints sharing address `hbp = (state[7], state[6])`.
+// Appends each stopping logical breakpoint ID into `out_hit_ids`.
+// Returns: 0 = continue silently (all matched logical BPs filtered or logpoints), 1 = stop!
 #feature(debugger_host == "true")
-fn dap_filter_bp_hit(
+fn dap_eval_logical_bps(
     state: Ref<Array<U32>>,
-    slot: U32,
     bp_meta: Ref<Array<U32>>,
     bp_strs: Ref<Array<U8>>,
     env_names: Ref<Array<U8>>,
     env_meta: Ref<Array<U32>>,
+    out_hit_ids: Ref<Array<U32>>,
 ) -> U32 {
-    let mb = slot * 10u32;
-    if mb + 9u32 >= bp_meta.length { return 1u32; }
-    let hits = bp_meta[mb + 1u32] + 1u32;
-    bp_meta[mb + 1u32] = hits;
-
-    // 1. hitCondition
-    let hs = bp_meta[mb + 4u32];
-    let he = bp_meta[mb + 5u32];
-    if he > hs {
-        let hrule: Array<U8> = [];
-        var i = hs;
-        while i < he { hrule.push(bp_strs[i]); i = i + 1u32; }
-        if ll_hit_filter(&hrule, hits) == 0u32 { return 0u32; }
+    let hbp = u32_pair(state[7u32], state[6u32]);
+    var matched_any = false;
+    var mb = 0u32;
+    while mb + 11u32 < bp_meta.length {
+        let bpid = bp_meta[mb];
+        if bpid != 0u32 && u32_pair(bp_meta[mb + 10u32], bp_meta[mb + 11u32]) == hbp {
+            matched_any = true;
+            let hits = bp_meta[mb + 1u32] + 1u32;
+            bp_meta[mb + 1u32] = hits;
+            var passes = true;
+            // 1. hitCondition
+            let hs = bp_meta[mb + 4u32];
+            let he = bp_meta[mb + 5u32];
+            if he > hs {
+                let hrule: Array<U8> = [];
+                var i = hs;
+                while i < he { hrule.push(bp_strs[i]); i = i + 1u32; }
+                if ll_hit_filter(&hrule, hits) == 0u32 { passes = false; }
+            }
+            // 2. condition
+            if passes {
+                let cs = bp_meta[mb + 2u32];
+                let ce = bp_meta[mb + 3u32];
+                if ce > cs {
+                    let cond: Array<U8> = [];
+                    var i = cs;
+                    while i < ce { cond.push(bp_strs[i]); i = i + 1u32; }
+                    if !dap_eval_bp_condition(&cond, env_names, env_meta) { passes = false; }
+                }
+            }
+            // 3. logMessage (emits output event, does not stop)
+            if passes {
+                let ls = bp_meta[mb + 6u32];
+                let le = bp_meta[mb + 7u32];
+                if le > ls {
+                    let tmpl: Array<U8> = [];
+                    var i = ls;
+                    while i < le { tmpl.push(bp_strs[i]); i = i + 1u32; }
+                    let msg: Array<U8> = [];
+                    dap_eval_logpoint(&tmpl, env_names, env_meta, &msg);
+                    msg.push(10u8);
+                    let ob: Array<U8> = [];
+                    bytes_append_string(&ob, "{\"category\":\"console\",\"output\":");
+                    json_quote(&msg, &ob);
+                    bytes_append_string(&ob, "}");
+                    dap_send_event(state, "output", &ob);
+                } else {
+                    out_hit_ids.push(bpid);
+                }
+            }
+        }
+        mb = mb + 12u32;
     }
+    if !matched_any { return 1u32; }
+    if out_hit_ids.length > 0u32 { 1u32 } else { 0u32 }
+}
 
-    // 2. condition (evaluated via in_tape_reter)
-    let cs = bp_meta[mb + 2u32];
-    let ce = bp_meta[mb + 3u32];
-    if ce > cs {
-        let cond: Array<U8> = [];
-        var i = cs;
-        while i < ce { cond.push(bp_strs[i]); i = i + 1u32; }
-        if !dap_eval_bp_condition(&cond, env_names, env_meta) { return 0u32; }
+#feature(debugger_host == "true")
+fn dap_emit_bp_stopped(
+    state: Ref<Array<U32>>,
+    hit_ids: Ref<Array<U32>>,
+    body: Ref<Array<U8>>,
+) -> Unit {
+    ll_clear_u8(body);
+    bytes_append_string(body, "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true");
+    if hit_ids.length > 0u32 {
+        bytes_append_string(body, ",\"hitBreakpointIds\":[");
+        var i = 0u32;
+        while i < hit_ids.length {
+            if i > 0u32 { body.push(44u8); }
+            dap_push_u64(body, u32_pair(hit_ids[i], 0u32));
+            i = i + 1u32;
+        }
+        bytes_append_string(body, "]");
     }
+    bytes_append_string(body, "}");
+    dap_send_event(state, "stopped", body);
+}
 
-    // 3. logMessage (interpolated via in_tape_reter, emits DAP output event, does NOT stop!)
-    let ls = bp_meta[mb + 6u32];
-    let le = bp_meta[mb + 7u32];
-    if le > ls {
-        let tmpl: Array<U8> = [];
-        var i = ls;
-        while i < le { tmpl.push(bp_strs[i]); i = i + 1u32; }
-        let msg: Array<U8> = [];
-        dap_eval_logpoint(&tmpl, env_names, env_meta, &msg);
-        msg.push(10u8); // '\n'
-        let ob: Array<U8> = [];
-        bytes_append_string(&ob, "{\"category\":\"console\",\"output\":");
-        json_quote(&msg, &ob);
-        bytes_append_string(&ob, "}");
-        dap_send_event(state, "output", &ob);
-        return 0u32;
+// Step past an armed breakpoint transactionally before continuing.
+// Returns true iff target stepped cleanly and is ready for `ll_proc_cont`.
+// On unexpected signal or termination, updates state and emits the matching DAP event.
+#feature(debugger_host == "true")
+fn dap_step_past_bp(
+    state: Ref<Array<U32>>,
+    bps: Ref<Array<U64>>,
+    hit_bp: U64,
+    body: Ref<Array<U8>>,
+) -> Bool {
+    // If the user already removed/disarmed this breakpoint before continuing,
+    // the original instruction is already restored and no step-over is needed.
+    let slot = ll_bp_find(bps, hit_bp);
+    if slot == 4294967295u32 || (u32_high(bps[slot * 2u32 + 1u32]) & 1u32) == 0u32 {
+        return true;
     }
-    1u32
+    let sig_box: Array<U32> = [0u32];
+    let rc = ll_bp_step_over_checked(state[1u32], bps, hit_bp, &sig_box);
+    if rc == 0u32 { return true; }
+    ll_clear_u8(body);
+    if rc == 2u32 {
+        dap_flush_child_output(state);
+        state[0u32] = 5u32;
+        state[1u32] = 0u32;
+        dap_send_event(state, "terminated", body);
+        return false;
+    }
+    state[0u32] = 4u32;
+    dap_refresh_runtime(state);
+    bytes_append_string(body, "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+    dap_send_event(state, "stopped", body);
+    false
 }
 
 // Wait for tracee stop or exit (raw wait without BP filtering), returning:
@@ -1196,12 +1307,12 @@ pub fn ll_dap_serve_stdio() -> U32 {
         let rstat = dap_read_next_frame(&payload);
         if rstat == 1u32 { break; }
         if rstat != 0u32 {
-            if state[1u32] != 0u32 && state[26u32] == 0u32 { ll_proc_kill(state[1u32]); }
+            dap_cleanup_target(&state, &bps, false);
             return 2u32;
         }
 
         if ll_dap_validate_request(&payload, &rmeta) != 0u32 {
-            if state[1u32] != 0u32 && state[26u32] == 0u32 { ll_proc_kill(state[1u32]); }
+            dap_cleanup_target(&state, &bps, false);
             return 3u32;
         }
         let req_seq = rmeta[0u32];
@@ -1327,7 +1438,13 @@ pub fn ll_dap_serve_stdio() -> U32 {
             var oi = 0u32;
             while oi < tmp_str.length { bp_strs.push(tmp_str[oi]); oi = oi + 1u32; }
             let own_e = bp_strs.length;
-            let nreq = dap_extract_rich_bps(&payload, &tokens, args_ti, &tmp_u32, &tmp_str2);
+            var nreq = dap_extract_rich_bps(&payload, &tokens, args_ti, &tmp_u32, &tmp_str2);
+            if nreq > 256u32 { nreq = 256u32; }
+            let line_heads: Array<U32> = [];
+            let line_nodes: Array<U32> = [];
+            if tmp_str.length > 0u32 && nreq > 0u32 {
+                ll_dwarf_build_file_line_index(&elf, &files, &rows, &tmp_str, &line_heads, &line_nodes);
+            }
             bytes_append_string(&body, "{\"breakpoints\":[");
             var bi = 0u32;
             while bi < nreq {
@@ -1337,31 +1454,28 @@ pub fn ll_dap_serve_stdio() -> U32 {
                 ll_clear_u64(&tmp_fregs);
                 var verified = false;
                 var pc_hit = 0u64;
-                if tmp_str.length > 0u32 && ll_dwarf_line_to_pcs_bytes(&elf, &files, &rows, &tmp_str, u32_pair(req_line, 0u32), &tmp_fregs) >= 1u32 {
+                if line_heads.length == 1024u32 && ll_dwarf_lookup_indexed_line(&rows, &line_heads, &line_nodes, u32_pair(req_line, 0u32), &tmp_fregs) >= 1u32 {
                     pc_hit = tmp_fregs[0u32];
                     verified = ll_bp_insert(state[1u32], &bps, pc_hit);
                 }
                 let bpid = state[20u32];
                 state[20u32] = bpid + 1u32;
                 if verified {
-                    let slot = ll_bp_find(&bps, pc_hit);
-                    if slot != 4294967295u32 {
-                        let cs = bp_strs.length;
-                        var ci = tmp_u32[rb + 1u32];
-                        while ci < tmp_u32[rb + 2u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
-                        let ce = bp_strs.length;
-                        let hs = bp_strs.length;
-                        ci = tmp_u32[rb + 3u32];
-                        while ci < tmp_u32[rb + 4u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
-                        let he = bp_strs.length;
-                        let ls = bp_strs.length;
-                        ci = tmp_u32[rb + 5u32];
-                        while ci < tmp_u32[rb + 6u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
-                        let le = bp_strs.length;
-                        ll_clear_u32(&tmp_u32b);
-                        tmp_u32b.push(ls); tmp_u32b.push(le); tmp_u32b.push(own_s); tmp_u32b.push(own_e);
-                        dap_store_bp_meta(&bp_meta, slot, bpid, u32_pair(cs, ce), u32_pair(hs, he), &tmp_u32b);
-                    }
+                    let cs = bp_strs.length;
+                    var ci = tmp_u32[rb + 1u32];
+                    while ci < tmp_u32[rb + 2u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
+                    let ce = bp_strs.length;
+                    let hs = bp_strs.length;
+                    ci = tmp_u32[rb + 3u32];
+                    while ci < tmp_u32[rb + 4u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
+                    let he = bp_strs.length;
+                    let ls = bp_strs.length;
+                    ci = tmp_u32[rb + 5u32];
+                    while ci < tmp_u32[rb + 6u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
+                    let le = bp_strs.length;
+                    ll_clear_u32(&tmp_u32b);
+                    tmp_u32b.push(ls); tmp_u32b.push(le); tmp_u32b.push(own_s); tmp_u32b.push(own_e);
+                    dap_add_logical_bp(&bp_meta, bpid, pc_hit, u32_pair(cs, ce), u32_pair(hs, he), &tmp_u32b);
                 }
                 bytes_append_string(&body, "{\"id\":");
                 dap_push_u64(&body, u32_pair(bpid, 0u32));
@@ -1380,7 +1494,8 @@ pub fn ll_dap_serve_stdio() -> U32 {
             let own_s = bp_strs.length;
             bytes_append_string(&bp_strs, "<fn>");
             let own_e = bp_strs.length;
-            let nreq = dap_extract_fn_bps(&payload, &tokens, args_ti, &tmp_u32, &tmp_str2);
+            var nreq = dap_extract_fn_bps(&payload, &tokens, args_ti, &tmp_u32, &tmp_str2);
+            if nreq > 256u32 { nreq = 256u32; }
             bytes_append_string(&body, "{\"breakpoints\":[");
             var bi = 0u32;
             while bi < nreq {
@@ -1399,20 +1514,17 @@ pub fn ll_dap_serve_stdio() -> U32 {
                 let bpid = state[20u32];
                 state[20u32] = bpid + 1u32;
                 if verified {
-                    let slot = ll_bp_find(&bps, pc_hit);
-                    if slot != 4294967295u32 {
-                        let cs = bp_strs.length;
-                        var ci = tmp_u32[rb + 2u32];
-                        while ci < tmp_u32[rb + 3u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
-                        let ce = bp_strs.length;
-                        let hs = bp_strs.length;
-                        ci = tmp_u32[rb + 4u32];
-                        while ci < tmp_u32[rb + 5u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
-                        let he = bp_strs.length;
-                        ll_clear_u32(&tmp_u32b);
-                        tmp_u32b.push(0u32); tmp_u32b.push(0u32); tmp_u32b.push(own_s); tmp_u32b.push(own_e);
-                        dap_store_bp_meta(&bp_meta, slot, bpid, u32_pair(cs, ce), u32_pair(hs, he), &tmp_u32b);
-                    }
+                    let cs = bp_strs.length;
+                    var ci = tmp_u32[rb + 2u32];
+                    while ci < tmp_u32[rb + 3u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
+                    let ce = bp_strs.length;
+                    let hs = bp_strs.length;
+                    ci = tmp_u32[rb + 4u32];
+                    while ci < tmp_u32[rb + 5u32] { bp_strs.push(tmp_str2[ci]); ci = ci + 1u32; }
+                    let he = bp_strs.length;
+                    ll_clear_u32(&tmp_u32b);
+                    tmp_u32b.push(0u32); tmp_u32b.push(0u32); tmp_u32b.push(own_s); tmp_u32b.push(own_e);
+                    dap_add_logical_bp(&bp_meta, bpid, pc_hit, u32_pair(cs, ce), u32_pair(hs, he), &tmp_u32b);
                 }
                 bytes_append_string(&body, "{\"id\":");
                 dap_push_u64(&body, u32_pair(bpid, 0u32));
@@ -1463,22 +1575,15 @@ pub fn ll_dap_serve_stdio() -> U32 {
                             vi = vi + 12u32;
                         }
                     }
-                    if slot != 4294967295u32 && dap_filter_bp_hit(&state, slot, &bp_meta, &bp_strs, &env_names, &env_meta) == 0u32 {
+                    ll_clear_u32(&tmp_u32b);
+                    if dap_eval_logical_bps(&state, &bp_meta, &bp_strs, &env_names, &env_meta, &tmp_u32b) == 0u32 {
                         state[6u32] = 0u32; state[7u32] = 0u32;
-                        ll_bp_step_over(state[1u32], &bps, hbp);
+                        if !dap_step_past_bp(&state, &bps, hbp, &body) { break; }
                         state[0u32] = 3u32;
                         ll_proc_cont(state[1u32], 0u32);
                         continue;
                     }
-                    ll_clear_u8(&body);
-                    bytes_append_string(&body, "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true");
-                    if slot != 4294967295u32 && slot * 10u32 < bp_meta.length && bp_meta[slot * 10u32] != 0u32 {
-                        bytes_append_string(&body, ",\"hitBreakpointIds\":[");
-                        dap_push_u64(&body, u32_pair(bp_meta[slot * 10u32], 0u32));
-                        bytes_append_string(&body, "]");
-                    }
-                    bytes_append_string(&body, "}");
-                    dap_send_event(&state, "stopped", &body);
+                    dap_emit_bp_stopped(&state, &tmp_u32b, &body);
                     break;
                 }
             }
@@ -1583,7 +1688,8 @@ pub fn ll_dap_serve_stdio() -> U32 {
         } else if dap_slice_eq(&payload, cmd_s, cmd_e, "source") {
             let src_ti = dap_json_obj_get(&payload, &tokens, args_ti, "source");
             dap_json_get_str(&payload, &tokens, dap_json_obj_get(&payload, &tokens, src_ti, "path"), &tmp_str);
-            if tmp_str.length == 0u32 || !ll_host_read_file(&tmp_str, &tmp_str2, 1048576u32) {
+            // Cap raw source read at 512 KiB so even worst-case 6x JSON escaping fits under the 4 MiB packet ceiling.
+            if tmp_str.length == 0u32 || !ll_host_read_file(&tmp_str, &tmp_str2, 524288u32) {
                 dap_send_response(&state, u32_pair(req_seq, 0u32), &payload, cmd_bounds, "source unavailable", &empty_body);
                 continue;
             }
@@ -1772,7 +1878,7 @@ pub fn ll_dap_serve_stdio() -> U32 {
             state[6u32] = 0u32;
             state[7u32] = 0u32;
             if hit_bp != 0u64 {
-                ll_bp_step_over(state[1u32], &bps, hit_bp);
+                if !dap_step_past_bp(&state, &bps, hit_bp, &body) { continue; }
             }
             state[0u32] = 3u32;
             ll_proc_cont(state[1u32], 0u32);
@@ -1780,7 +1886,6 @@ pub fn ll_dap_serve_stdio() -> U32 {
                 let wkind = dap_wait_raw(&state, &bps, &uregs, &dregs, &hmeta);
                 if wkind != 2u32 { break; }
                 let hbp = u32_pair(state[7u32], state[6u32]);
-                let slot = ll_bp_find(&bps, hbp);
                 ll_clear_u8(&env_names);
                 ll_clear_u32(&env_meta);
                 let fn_i = ll_dwarf_find_fn(&fns, hbp);
@@ -1804,22 +1909,15 @@ pub fn ll_dap_serve_stdio() -> U32 {
                         vi = vi + 12u32;
                     }
                 }
-                if slot != 4294967295u32 && dap_filter_bp_hit(&state, slot, &bp_meta, &bp_strs, &env_names, &env_meta) == 0u32 {
+                ll_clear_u32(&tmp_u32b);
+                if dap_eval_logical_bps(&state, &bp_meta, &bp_strs, &env_names, &env_meta, &tmp_u32b) == 0u32 {
                     state[6u32] = 0u32; state[7u32] = 0u32;
-                    ll_bp_step_over(state[1u32], &bps, hbp);
+                    if !dap_step_past_bp(&state, &bps, hbp, &body) { break; }
                     state[0u32] = 3u32;
                     ll_proc_cont(state[1u32], 0u32);
                     continue;
                 }
-                ll_clear_u8(&body);
-                bytes_append_string(&body, "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true");
-                if slot != 4294967295u32 && slot * 10u32 < bp_meta.length && bp_meta[slot * 10u32] != 0u32 {
-                    bytes_append_string(&body, ",\"hitBreakpointIds\":[");
-                    dap_push_u64(&body, u32_pair(bp_meta[slot * 10u32], 0u32));
-                    bytes_append_string(&body, "]");
-                }
-                bytes_append_string(&body, "}");
-                dap_send_event(&state, "stopped", &body);
+                dap_emit_bp_stopped(&state, &tmp_u32b, &body);
                 break;
             }
         } else if dap_slice_eq(&payload, cmd_s, cmd_e, "stepIn") {
@@ -1869,29 +1967,19 @@ pub fn ll_dap_serve_stdio() -> U32 {
                 dap_send_event(&state, "terminated", &empty_body);
             }
         } else if dap_slice_eq(&payload, cmd_s, cmd_e, "disconnect") || dap_slice_eq(&payload, cmd_s, cmd_e, "terminate") {
-            if state[1u32] != 0u32 {
-                if state[26u32] != 0u32 && dap_slice_eq(&payload, cmd_s, cmd_e, "disconnect") {
-                    // Remove all armed breakpoints before detaching an attached process!
-                    var bi = 0u32;
-                    while bi * 2u32 + 1u32 < bps.length {
-                        if (u32_high(bps[bi * 2u32 + 1u32]) & 1u32) != 0u32 {
-                            ll_bp_remove(state[1u32], &bps, bps[bi * 2u32]);
-                        }
-                        bi = bi + 1u32;
-                    }
-                    ll_proc_detach(state[1u32]);
-                } else {
-                    ll_proc_kill(state[1u32]);
-                }
-                state[1u32] = 0u32;
-            }
+            let is_term = dap_slice_eq(&payload, cmd_s, cmd_e, "terminate");
+            let cleaned = dap_cleanup_target(&state, &bps, is_term);
             ll_handles_invalidate(&hmeta);
-            state[0u32] = 6u32;
-            dap_send_response(&state, u32_pair(req_seq, 1u32), &payload, cmd_bounds, "", &empty_body);
+            if cleaned {
+                state[0u32] = 6u32;
+                dap_send_response(&state, u32_pair(req_seq, 1u32), &payload, cmd_bounds, "", &empty_body);
+            } else {
+                dap_send_response(&state, u32_pair(req_seq, 0u32), &payload, cmd_bounds, "failed to restore breakpoints or detach target", &empty_body);
+            }
         } else {
             dap_send_response(&state, u32_pair(req_seq, 0u32), &payload, cmd_bounds, "command not implemented", &empty_body);
         }
     }
-    if state[1u32] != 0u32 && state[26u32] == 0u32 { ll_proc_kill(state[1u32]); }
+    dap_cleanup_target(&state, &bps, false);
     0u32
 }

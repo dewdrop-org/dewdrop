@@ -1,10 +1,12 @@
 """Translate and link the freestanding Dew checked runtime for desktop hosts."""
 
+import os
 import platform
 from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import tempfile
 
 from checked_runtime import ROOT, CHECKED, FOUNDATION, compile_checked, native_storage
 from debug_runtime_layout import MUTATION_ENTRIES, assembly_constants, write_mutation_wrappers
@@ -103,6 +105,17 @@ def desktop_symbols(output, host):
     return output.with_name(output.name + ".dSYM") if host == "macos" else output.with_suffix(".pdb")
 
 
+def publish_file_atomic(source, target):
+    fd, tmp_name = tempfile.mkstemp(prefix=".dewdrop-desktop-", dir=target.parent)
+    os.close(fd)
+    pending = Path(tmp_name)
+    try:
+        shutil.copy2(source, pending)
+        os.replace(pending, target)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects, *,
                          translate, verify_providers, tasks=False):
     host = args.platform.split("-", 1)[0]
@@ -112,11 +125,19 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
     inputs = (*objects, *providers, *foreign_objects)
     output = args.output.resolve()
     if host == "macos":
-        link_macos_objects(args, arch, sdk, inputs, output)
+        staged = work / "linked" / output.name
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        link_macos_objects(args, arch, sdk, inputs, staged)
         if getattr(args, "native_debug_info", "none") != "none":
             if platform.system() == "Darwin":
-                sign_macos_debug_target(output, work)
-            command(args.dsymutil, output, "-o", desktop_symbols(output, host))
+                sign_macos_debug_target(staged, work)
+            staged_dsym = desktop_symbols(staged, host)
+            command(args.dsymutil, staged, "-o", staged_dsym)
+            final_dsym = desktop_symbols(output, host)
+            if final_dsym.exists():
+                shutil.rmtree(final_dsym)
+            shutil.copytree(staged_dsym, final_dsym)
+        publish_file_atomic(staged, output)
         return
 
     library = work / "kernel32.lib"
@@ -133,8 +154,10 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
         staged_inputs = tuple(path.relative_to(work) if path.is_relative_to(work) else path for path in inputs)
         subprocess.run((args.lld, "-flavor", "link", "/entry:mainCRTStartup", "/subsystem:console",
                         "/nodefaultlib", f"/out:{staged}", *debug, *staged_inputs, library.name), cwd=work, check=True)
-        shutil.move(work / symbols, desktop_symbols(output, host))
-        shutil.move(work / staged, output)
+        publish_file_atomic(work / symbols, desktop_symbols(output, host))
+        publish_file_atomic(work / staged, output)
         return
+    staged = work / output.name
     command(args.lld, "-flavor", "link", "/entry:mainCRTStartup", "/subsystem:console",
-            "/nodefaultlib", f"/out:{output}", *inputs, library)
+            "/nodefaultlib", f"/out:{staged}", *inputs, library)
+    publish_file_atomic(staged, output)

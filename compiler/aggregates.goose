@@ -124,6 +124,7 @@ fn read_aggregate(kind: i64) {
     let token = name();
     check_top_name(token);
     let type_parameters = type_parameter_list();
+    if freestanding && type_parameters.count != 0 { fail(token, "freestanding type aliases cannot be generic"); }
     let first = form_decls.len;
     var target = -1;
     if kind == Alias {

@@ -20,6 +20,7 @@ var risc_predecessor_heads: i64[>..<] = [];
 var risc_predecessors: RiscPredecessor[>..<] = [];
 var risc_first_call: i64[>..<] = [];
 var risc_last_call: i64[>..<] = [];
+var risc_call_prefix: i64[>..<] = [];
 var risc_path_cache = dictionary<RiscPathKey, i64> {};
 var risc_path_summaries: RiscPathSummary[>..<] = [];
 var risc_saved_fp: i64[>..<] = [];
@@ -130,10 +131,9 @@ fn risc_value_range(value: i64) -> RiscRange {
         let item = risc_uses[use];
         if item.block_id == def_block {
             risc_extend_range(range, first, item.index);
-            if !range.across_call && risc_last_call[def_block] > def_index && risc_first_call[def_block] < item.index {
-                for index in (def_index + 1)..item.index {
-                    if risc_returns_from_call(emitted_node(index)) { range.across_call = true; break; }
-                }
+            if !range.across_call && item.index > def_index + 1 &&
+               risc_call_prefix[item.index] > risc_call_prefix[def_index + 1] {
+                range.across_call = true;
             }
         } else {
             risc_extend_range(range, blocks[item.block_id].first, item.index);
@@ -201,6 +201,14 @@ fn risc_assign_fixed(value: i64, ends: i64[32]&, bank: i64) -> bool {
 fn risc_plan_fixed() -> i64 {
     risc_ranges.resize(0);
     risc_ranges.resize(values.len, RiscRange { first: -1, last: -1 });
+    risc_call_prefix.resize(0);
+    risc_call_prefix.resize(tape.len + 1, 0);
+    var running_calls = 0;
+    for index in tape.len {
+        risc_call_prefix[index] = running_calls;
+        if risc_returns_from_call(emitted_node(index)) { running_calls++; }
+    }
+    risc_call_prefix[tape.len] = running_calls;
     risc_range_heads.resize(0);
     risc_range_heads.resize(tape.len, -1);
     risc_block_gpr.resize(0);

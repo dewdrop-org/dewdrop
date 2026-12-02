@@ -193,7 +193,7 @@ def convert(value, kind):
 def binary(symbol, left, right):
     if left.kind == "literal" or right.kind == "literal":
         kind = right.kind if left.kind == "literal" else left.kind
-        kind = kind if kind != "literal" else "U32"
+        kind = kind if kind != "literal" else "I32"
         if left.kind == "literal":
             left = convert(left, kind)
         if right.kind == "literal":

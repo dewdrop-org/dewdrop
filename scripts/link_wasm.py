@@ -514,8 +514,6 @@ def link(args):
     protect_output(args.output, (args.module, args.lockfile, args.wasi_sockets_adapter,
                                  runtime_compiler(args),
                                  *(module for _, module in args.link_module), *providers.values()))
-    if not args.debug_dwarf:
-        args.output.unlink(missing_ok=True)
     wasi_command = args.compiler_host or args.wasi_sockets_adapter
     facet_imports = "facet" in namespaces and "wasi_snapshot_preview1" not in namespaces
     binding = "facet" if args.facet or (facet_imports and not wasi_command) else "wasi"
@@ -585,11 +583,18 @@ def link(args):
             embedded = work / "embedded.wasm"
             subprocess.run((args.wasm_tools, "component", "embed", BINDINGS / "sockets-wit",
                             final, "-o", embedded), check=True)
-            subprocess.run((args.wasm_tools, "component", "new", embedded, "--adapt",
-                            f"wasi_snapshot_preview1={args.wasi_sockets_adapter}", "--realloc-via-memory-grow",
-                            "-o", args.output), check=True)
-        elif debug:
-            with tempfile.NamedTemporaryFile(prefix=".dewdrop-wasm-", dir=args.output.parent, delete=False) as stream:
+            fd, tmp_name = tempfile.mkstemp(prefix=".dewdrop-wasm-", dir=args.output.resolve().parent)
+            os.close(fd)
+            pending = Path(tmp_name)
+            try:
+                subprocess.run((args.wasm_tools, "component", "new", embedded, "--adapt",
+                                f"wasi_snapshot_preview1={args.wasi_sockets_adapter}", "--realloc-via-memory-grow",
+                                "-o", pending), check=True)
+                os.replace(pending, args.output)
+            finally:
+                pending.unlink(missing_ok=True)
+        else:
+            with tempfile.NamedTemporaryFile(prefix=".dewdrop-wasm-", dir=args.output.resolve().parent, delete=False) as stream:
                 pending = Path(stream.name)
                 try:
                     stream.write(command_bytes)
@@ -597,8 +602,6 @@ def link(args):
                     os.replace(pending, args.output)
                 finally:
                     pending.unlink(missing_ok=True)
-        else:
-            args.output.write_bytes(command_bytes)
 
 
 def main():

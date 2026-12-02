@@ -115,7 +115,26 @@ pub fn dap_eval_bp_condition(
     ev.bits != 0u64
 }
 
+fn dap_inline_sift_down(out_indices: Ref<Array<U32>>, spans: Ref<Array<U64>>, start_i: U32, count: U32) -> Unit {
+    var root_i = start_i;
+    while root_i * 2u32 + 1u32 < count {
+        var child = root_i * 2u32 + 1u32;
+        if child + 1u32 < count && spans[child + 1u32] > spans[child] {
+            child = child + 1u32;
+        }
+        if spans[root_i] >= spans[child] { return; }
+        let ti = out_indices[root_i];
+        out_indices[root_i] = out_indices[child];
+        out_indices[child] = ti;
+        let ts = spans[root_i];
+        spans[root_i] = spans[child];
+        spans[child] = ts;
+        root_i = child;
+    }
+}
+
 // Collect all `DW_TAG_inlined_subroutine` entries containing `pc`, sorted innermost (smallest span) first.
+// Bounded at 64 nested inline frames and sorted with O(K log K) heapsort.
 // `inlines` has 8 U32 words per entry: [origin_die_off, low_lo, low_hi, high_lo, high_hi, call_file, call_line, fn_idx].
 pub fn dap_collect_inline_frames(
     inlines: Ref<Array<U32>>,
@@ -124,7 +143,7 @@ pub fn dap_collect_inline_frames(
 ) -> U32 {
     let spans: Array<U64> = [];
     var idx = 0u32;
-    while idx * 8u32 + 7u32 < inlines.length {
+    while idx * 8u32 + 7u32 < inlines.length && out_indices.length < 64u32 {
         let base = idx * 8u32;
         let lo = u32_pair(inlines[base + 1u32], inlines[base + 2u32]);
         let hi = u32_pair(inlines[base + 3u32], inlines[base + 4u32]);
@@ -134,30 +153,38 @@ pub fn dap_collect_inline_frames(
         }
         idx = idx + 1u32;
     }
-    // Simple insertion sort by ascending span (innermost inline first!)
-    var i = 1u32;
-    while i < out_indices.length {
-        let key_idx = out_indices[i];
-        let key_span = spans[i];
-        var j = i;
-        while j > 0u32 && spans[j - 1u32] > key_span {
-            out_indices[j] = out_indices[j - 1u32];
-            spans[j] = spans[j - 1u32];
-            j = j - 1u32;
+    let count = out_indices.length;
+    if count > 1u32 {
+        var start_i = count / 2u32;
+        while start_i > 0u32 {
+            start_i = start_i - 1u32;
+            dap_inline_sift_down(out_indices, &spans, start_i, count);
         }
-        out_indices[j] = key_idx;
-        spans[j] = key_span;
-        i = i + 1u32;
+        var end_i = count;
+        while end_i > 1u32 {
+            end_i = end_i - 1u32;
+            let ti = out_indices[0u32];
+            out_indices[0u32] = out_indices[end_i];
+            out_indices[end_i] = ti;
+            let ts = spans[0u32];
+            spans[0u32] = spans[end_i];
+            spans[end_i] = ts;
+            dap_inline_sift_down(out_indices, &spans, 0u32, end_i);
+        }
     }
     out_indices.length
 }
 
-// Build DAP `loadedSources` response body JSON from decoded `.debug_line` files table.
+// Build DAP `loadedSources` response body JSON from decoded `.debug_line` files table in O(F * L) via hash set.
 pub fn dap_build_loaded_sources(
     elf: Ref<Array<U8>>,
     files: Ref<Array<U32>>,
     out_body: Ref<Array<U8>>,
 ) -> Unit {
+    let heads: Array<U32> = [];
+    var b = 0u32;
+    while b < 1024u32 { heads.push(4294967295u32); b = b + 1u32; }
+    let nodes: Array<U32> = []; // [file_i, next_node]
     bytes_append_string(out_body, "{\"sources\":[");
     var emitted = 0u32;
     var i = 0u32;
@@ -165,24 +192,35 @@ pub fn dap_build_loaded_sources(
         let fs = files[i];
         let fe = files[i + 1u32];
         if fe > fs {
-            // Skip duplicate paths
+            var h = 2166136261u32;
+            var k = fs;
+            while k < fe {
+                h = (h ^ u32_from_u8(elf[k])) * 16777619u32;
+                k = k + 1u32;
+            }
+            let bucket = h & 1023u32;
             var dup = false;
-            var j = 0u32;
-            while j < i {
+            var cur = heads[bucket];
+            while cur != 4294967295u32 {
+                let j = nodes[cur];
                 let ps = files[j];
                 let pe = files[j + 1u32];
                 if pe - ps == fe - fs {
                     var same = true;
-                    var k = 0u32;
-                    while k < fe - fs {
-                        if elf[ps + k] != elf[fs + k] { same = false; break; }
-                        k = k + 1u32;
+                    var m = 0u32;
+                    while m < fe - fs {
+                        if elf[ps + m] != elf[fs + m] { same = false; break; }
+                        m = m + 1u32;
                     }
                     if same { dup = true; break; }
                 }
-                j = j + 2u32;
+                cur = nodes[cur + 1u32];
             }
             if !dup {
+                let node_idx = nodes.length;
+                nodes.push(i);
+                nodes.push(heads[bucket]);
+                heads[bucket] = node_idx;
                 if emitted > 0u32 { out_body.push(44u8); }
                 bytes_append_string(out_body, "{\"path\":");
                 dap_push_json_slice(out_body, elf, fs, fe);
@@ -262,11 +300,18 @@ pub fn dap_build_tasks_json(state: Ref<Array<U32>>, out_body: Ref<Array<U8>>) ->
     let hist_used = ll_read_u32_le(&hdr, 36u32);
     let hist_drop = ll_read_u32_le(&hdr, 40u32);
     var wm = ll_read_u32_le(&hdr, 52u32);
-    if wm > 128u32 { wm = 128u32; }
+    if wm > 896u32 { wm = 896u32; }
     let slots: Array<U8> = [];
     var ok_slots = true;
-    if wm > 0u32 {
-        ok_slots = ll_proc_read_mem(pid, state_addr + 64u64, wm * 88u32, &slots);
+    var total_bytes = wm * 88u32;
+    var read_off = 0u32;
+    while ok_slots && read_off < total_bytes {
+        let rem = total_bytes - read_off;
+        let chunk = if rem < 32768u32 { rem } else { 32768u32 };
+        if !ll_proc_read_mem(pid, state_addr + 64u64 + u32_pair(read_off, 0u32), chunk, &slots) {
+            ok_slots = false;
+        }
+        read_off = read_off + chunk;
     }
     let seq_buf: Array<U8> = [];
     let ok_seq = ll_proc_read_mem(pid, state_addr, 4u32, &seq_buf);
