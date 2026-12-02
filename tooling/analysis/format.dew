@@ -1,0 +1,516 @@
+// Single-pass, zero-AST, zero-token-table streaming Dew formatter.
+// Scans tokens on the fly using O(1) scalar state (2-token window + packed U64 nesting stack)
+// and emits a coalesced stream of verbatim source copy spans and minimal whitespace ops.
+//
+// Op encoding (2 words per op in `ops: Array<U32>`):
+//   - If word0 < 0x80000000: verbatim copy `source[word0 .. word1]`
+//   - If word0 >= 0x80000000:
+//       count = word0 & 0x7FFFFFFF
+//       word1 == 32 (' '): emit `count` ASCII spaces
+//       word1 == 10 ('\n'): emit '\n' followed by `count` ASCII spaces
+//       word1 == 20 ('\n\n'): emit '\n\n' followed by `count` ASCII spaces
+//
+// When a file is already canonically formatted, `format_plan` returns `[0, source.len]`
+// (8 bytes total) with zero edits and zero byte copies.
+
+// Packed token kind tags (compact, matching single-pass lexing without allocations):
+// 0=eof, 1=word(ident/type/builtin), 2=number, 3=string/bstr, 4=comment, 5=feature,
+// 6=punct/op, 7=kw_value(true/false/null), 8=kw_ctrl(if/while/match/for/return/in/is/else/let/var/mut/pub/export/recursive/extern/native/fn/struct/enum/type/break/continue/const/ref/impl/record/root/callback/import)
+
+// Returns u32_pair(end_offset, kind).
+fn fmt_scan_token(src: String, start: U32, limit: U32) -> U64 {
+    if start >= limit { return u32_pair(limit, 0); }
+    let ch = ls_byte(src, start);
+    // Line comment //
+    if ch == 47 && start + 1 < limit && ls_byte(src, start + 1) == 47 {
+        var pos = start + 2;
+        while pos < limit && !ls_is_newline(ls_byte(src, pos)) { pos = pos + 1; }
+        // Trim trailing horizontal whitespace from comment
+        while pos > start + 2 && (ls_byte(src, pos - 1) == 32 || ls_byte(src, pos - 1) == 9) {
+            pos = pos - 1;
+        }
+        return u32_pair(pos, 4);
+    }
+    // Block comment /* ... */ (preserve verbatim if present in malformed code)
+    if ch == 47 && start + 1 < limit && ls_byte(src, start + 1) == 42 {
+        var pos = start + 2;
+        while pos + 1 < limit && !(ls_byte(src, pos) == 42 && ls_byte(src, pos + 1) == 47) {
+            pos = pos + 1;
+        }
+        if pos + 1 < limit { pos = pos + 2; } else { pos = limit; }
+        return u32_pair(pos, 4);
+    }
+    // String or byte string literal
+    let is_bstr = ch == 98 && start + 1 < limit && ls_byte(src, start + 1) == 34;
+    if ch == 34 || is_bstr {
+        var pos = if is_bstr { start + 2 } else { start + 1 };
+        while pos < limit {
+            let c = ls_byte(src, pos);
+            if c == 34 { pos = pos + 1; break; }
+            if ls_is_newline(c) { break; }
+            if c == 92 {
+                pos = pos + 1;
+                if pos < limit && !ls_is_newline(ls_byte(src, pos)) { pos = pos + 1; }
+            } else {
+                pos = pos + 1;
+            }
+        }
+        return u32_pair(pos, 3);
+    }
+    // Numeric literal (including decimals, floats, exponents, suffixes)
+    if ls_is_digit(ch) {
+        var pos = start + 1;
+        while pos < limit && (ls_is_digit(ls_byte(src, pos)) || ls_byte(src, pos) == 95) { pos = pos + 1; }
+        if pos + 1 < limit && ls_byte(src, pos) == 46 && ls_is_digit(ls_byte(src, pos + 1)) {
+            pos = pos + 1;
+            while pos < limit && (ls_is_digit(ls_byte(src, pos)) || ls_byte(src, pos) == 95) { pos = pos + 1; }
+        }
+        if pos < limit && (ls_byte(src, pos) == 101 || ls_byte(src, pos) == 69) {
+            pos = pos + 1;
+            if pos < limit && (ls_byte(src, pos) == 43 || ls_byte(src, pos) == 45) { pos = pos + 1; }
+        }
+        while pos < limit && ls_is_word(ls_byte(src, pos)) { pos = pos + 1; }
+        return u32_pair(pos, 2);
+    }
+    // #feature directive
+    if ch == 35 {
+        var pos = start + 1;
+        while pos < limit && ls_is_word(ls_byte(src, pos)) { pos = pos + 1; }
+        return u32_pair(pos, 5);
+    }
+    // Identifier / keyword
+    if ls_is_letter(ch) {
+        var pos = start + 1;
+        while pos < limit && ls_is_word(ls_byte(src, pos)) { pos = pos + 1; }
+        if ls_span_is(src, start, pos, "true") || ls_span_is(src, start, pos, "false") ||
+            ls_span_is(src, start, pos, "null") {
+            return u32_pair(pos, 7);
+        }
+        if ls_is_keyword(src, start, pos) || ls_span_is(src, start, pos, "import") {
+            return u32_pair(pos, 8);
+        }
+        return u32_pair(pos, 1);
+    }
+    // Operators and punctuation
+    if ch == 46 && start + 2 < limit && ls_byte(src, start + 1) == 46 && ls_byte(src, start + 2) == 46 {
+        return u32_pair(start + 3, 6);
+    }
+    if start + 1 < limit && ls_pair_op(ch, ls_byte(src, start + 1)) {
+        return u32_pair(start + 2, 6);
+    }
+    u32_pair(start + 1, 6)
+}
+
+fn fmt_tok_is_char(src: String, s: U32, e: U32, ch: U32) -> Bool {
+    e - s == 1 && ls_byte(src, s) == ch
+}
+
+fn fmt_is_binary_op(src: String, s: U32, e: U32, kind: U32) -> Bool {
+    if kind != 6 { return false; }
+    let n = e - s;
+    let c0 = ls_byte(src, s);
+    if n == 1 {
+        return c0 == 61 || c0 == 43 || c0 == 45 || c0 == 42 || c0 == 47 || c0 == 37 ||
+            c0 == 60 || c0 == 62 || c0 == 38 || c0 == 124 || c0 == 94 || c0 == 64;
+    }
+    if n == 2 {
+        let c1 = ls_byte(src, s + 1);
+        if c0 == 58 && c1 == 58 { return false; } // ::
+        return true; // == != <= >= << >> && || ** -> =>
+    }
+    false
+}
+
+// Whether a previous token means a following `-` or `&` is unary rather than binary.
+fn fmt_prev_allows_unary(src: String, ps: U32, pe: U32, pk: U32) -> Bool {
+    if pk == 0 { return true; }
+    if pk == 8 { return true; } // keyword (return, let, if, while, in, is, else, mut, ...)
+    if pk == 4 { return true; } // comment
+    if pk == 6 {
+        if pe - ps == 1 {
+            let c = ls_byte(src, ps);
+            // After ) or ], `-`/`&` is binary!
+            if c == 41 || c == 93 { return false; }
+            // After }, usually statement boundary -> unary
+            return true;
+        }
+        return true; // after ->, =>, ==, &&, etc.
+    }
+    false
+}
+
+fn fmt_is_type_like_word(src: String, s: U32, e: U32) -> Bool {
+    if e <= s { return false; }
+    let c0 = ls_byte(src, s);
+    (c0 >= 65 && c0 <= 90) || ls_span_is(src, s, e, "Array") || ls_span_is(src, s, e, "Ref") ||
+        ls_span_is(src, s, e, "Option") || ls_span_is(src, s, e, "Result")
+}
+
+fn fmt_is_decl_kw(src: String, s: U32, e: U32) -> Bool {
+    ls_span_is(src, s, e, "fn") || ls_span_is(src, s, e, "struct") ||
+        ls_span_is(src, s, e, "enum") || ls_span_is(src, s, e, "type") ||
+        ls_span_is(src, s, e, "impl") || ls_span_is(src, s, e, "record")
+}
+
+fn fmt_is_space_before_paren_kw(src: String, s: U32, e: U32) -> Bool {
+    ls_span_is(src, s, e, "if") || ls_span_is(src, s, e, "while") || ls_span_is(src, s, e, "match") ||
+        ls_span_is(src, s, e, "return") || ls_span_is(src, s, e, "let") || ls_span_is(src, s, e, "var") ||
+        ls_span_is(src, s, e, "for") || ls_span_is(src, s, e, "in") || ls_span_is(src, s, e, "is") ||
+        ls_span_is(src, s, e, "else") || ls_span_is(src, s, e, "break") || ls_span_is(src, s, e, "mut") ||
+        ls_span_is(src, s, e, "ref")
+}
+
+fn fmt_is_cont_op(src: String, s: U32, e: U32, kind: U32) -> Bool {
+    if kind != 6 { return false; }
+    let n = e - s;
+    let c0 = ls_byte(src, s);
+    if n == 1 {
+        return c0 == 61 || c0 == 43 || c0 == 45 || c0 == 42 || c0 == 47 || c0 == 37 ||
+            c0 == 38 || c0 == 124 || c0 == 94 || c0 == 60 || c0 == 62;
+    }
+    if n == 2 {
+        return !(c0 == 58 && ls_byte(src, s + 1) == 58); // everything except ::
+    }
+    false
+}
+
+// Check if source[a..b] is already exactly `newlines` (0, 1, or 2) '\n' followed by `spaces` ASCII ' '.
+fn fmt_gap_matches(src: String, a: U32, b: U32, newlines: U32, spaces: U32) -> Bool {
+    if b - a != newlines + spaces { return false; }
+    var i = 0u32;
+    while i < newlines {
+        if ls_byte(src, a + i) != 10 { return false; }
+        i = i + 1;
+    }
+    var j = 0u32;
+    while j < spaces {
+        if ls_byte(src, a + newlines + j) != 32 { return false; }
+        j = j + 1;
+    }
+    true
+}
+
+// Coalesce a verbatim slice [s..e] into `ops` (merging with prior copy op if contiguous).
+fn fmt_emit_copy(ops: Words, s: U32, e: U32) -> Unit {
+    if e <= s { return; }
+    let n = ops.len;
+    if n >= 2 && ops[n - 2] < 2147483648u32 && ops[n - 1] == s {
+        ops[n - 1] = e;
+        return;
+    }
+    ops.push(s);
+    ops.push(e);
+}
+
+// Emit whitespace op: newlines = 0 (' '), 1 ('\n' + spaces), 2 ('\n\n' + spaces).
+fn fmt_emit_ws(ops: Words, newlines: U32, spaces: U32) -> Unit {
+    if newlines == 0 && spaces == 0 { return; }
+    let tag = 2147483648u32 | spaces;
+    let kind = if newlines == 0 { 32u32 } else if newlines == 1 { 10u32 } else { 20u32 };
+    ops.push(tag);
+    ops.push(kind);
+}
+
+// Decide single-line spacing (0 or 1 space) between (prev_s..prev_e, prev_k) and (cur_s..cur_e, cur_k).
+fn fmt_same_line_space(
+    src: String,
+    prev_span: U64,
+    cur_span: U64,
+    kinds_and_flags: U64
+) -> U32 {
+    let ps = u32_low(prev_span);
+    let pe = u32_high(prev_span);
+    let cs = u32_low(cur_span);
+    let ce = u32_high(cur_span);
+    let pk = u32_low(kinds_and_flags) & 255;
+    let ck = (u32_low(kinds_and_flags) >> 8) & 255;
+    let prev_unary = ((u32_low(kinds_and_flags) >> 16) & 1) != 0;
+    let angle_depth = u32_high(kinds_and_flags) & 65535;
+    let cur_is_generic_open = ((u32_high(kinds_and_flags) >> 16) & 1) != 0;
+    let prev_was_generic_close = ((u32_high(kinds_and_flags) >> 17) & 1) != 0;
+
+    if pk == 0 { return 0; }
+    // Inline comment always gets 1 space before it
+    if ck == 4 { return 1; }
+    // Never space after unary !, -, &, ~
+    if prev_unary { return 0; }
+    // Never space after (, [, ., ::, #feature (before `(`)
+    if pk == 6 {
+        if fmt_tok_is_char(src, ps, pe, 40) || fmt_tok_is_char(src, ps, pe, 91) ||
+            fmt_tok_is_char(src, ps, pe, 46) || ls_span_is(src, ps, pe, "::") {
+            return 0;
+        }
+        // Inside generics: no space after `<`
+        if angle_depth > 0 && fmt_tok_is_char(src, ps, pe, 60) { return 0; }
+    }
+    if pk == 5 && fmt_tok_is_char(src, cs, ce, 40) { return 0; } // #feature(
+
+    // Never space before ,, ;, :, ., ), ], ::
+    if ck == 6 {
+        if fmt_tok_is_char(src, cs, ce, 44) || fmt_tok_is_char(src, cs, ce, 59) ||
+            fmt_tok_is_char(src, cs, ce, 58) || fmt_tok_is_char(src, cs, ce, 46) ||
+            fmt_tok_is_char(src, cs, ce, 41) || fmt_tok_is_char(src, cs, ce, 93) ||
+            ls_span_is(src, cs, ce, "::") {
+            return 0;
+        }
+        // Generic `<` attaches tightly to preceding name/::
+        if cur_is_generic_open { return 0; }
+        // Generic closing `>` or `>>` attaches tightly
+        if angle_depth > 0 && (fmt_tok_is_char(src, cs, ce, 62) || ls_span_is(src, cs, ce, ">>")) {
+            return 0;
+        }
+        // `(` attaches tightly to callee/type/generic/index unless preceded by control keyword or operator
+        if fmt_tok_is_char(src, cs, ce, 40) {
+            if pk == 1 || pk == 5 || prev_was_generic_close { return 0; }
+            if pk == 6 && (fmt_tok_is_char(src, ps, pe, 41) || fmt_tok_is_char(src, ps, pe, 93)) { return 0; }
+            if pk == 8 && !fmt_is_space_before_paren_kw(src, ps, pe) { return 0; }
+            return 1;
+        }
+        // `[` attaches tightly when indexing (after ident, ), ]), else spaced
+        if fmt_tok_is_char(src, cs, ce, 91) {
+            if pk == 1 || (pk == 6 && (fmt_tok_is_char(src, ps, pe, 41) || fmt_tok_is_char(src, ps, pe, 93))) {
+                return 0;
+            }
+            return 1;
+        }
+        // Empty `{}` has no inner space; otherwise single-line `{ ... }` has space inside
+        if fmt_tok_is_char(src, cs, ce, 125) {
+            if pk == 6 && fmt_tok_is_char(src, ps, pe, 123) { return 0; }
+            return 1;
+        }
+        // `{` after `::` has no space (`Point::{`)
+        if fmt_tok_is_char(src, cs, ce, 123) {
+            if pk == 6 && ls_span_is(src, ps, pe, "::") { return 0; }
+            return 1;
+        }
+        // Unary `!` after operator/kw/punct already handled; otherwise 1 space
+        return 1;
+    }
+
+    // After generic closing `>` before non-punct (e.g. `Array<U32> x` or `Ref<T>`) -> 1 space
+    if prev_was_generic_close { return 1; }
+    // Default between tokens on the same line: 1 space
+    1
+}
+
+fn fmt_bit64(n: U32) -> U64 { 1u64 << u32_pair(n, 0) }
+fn fmt_test64(mask: U64, n: U32) -> Bool { ((mask >> u32_pair(n, 0)) & 1u64) != 0 }
+
+// Stream `source` through the zero-AST formatter and return the coalesced op plan.
+pub fn format_plan(source: String, indent_width: U32) -> Array<U32> {
+    let ops: Array<U32> = [];
+    let limit = source.len;
+    if limit == 0 { return ops; }
+    let iw = if indent_width == 0 { 4u32 } else if indent_width > 8 { 8u32 } else { indent_width };
+
+    // O(1) nesting stack using two U64 bitmasks (up to 64 nesting levels):
+    // bit = 1 means that open delimiter ({, (, [) spanned onto a new line and contributed +1 indent.
+    var ml_lo = 0u64;
+    var ml_hi = 0u64;
+    var nest_depth = 0u32;
+    var indent_level = 0u32;
+    var cont_indent = 0u32;
+    var angle_depth = 0u32;
+
+    var pos = 0u32;
+    var prev_s = 0u32;
+    var prev_e = 0u32;
+    var prev_k = 0u32;
+    var prev_unary = false;
+    var prev_was_generic_close = false;
+    var after_decl_kw = false;
+    var line_cont_op = false;
+    var pending_open_idx = 4294967295u32; // outermost unclosed open delim on current line
+
+    while pos < limit {
+        let gap_start = pos;
+        var nl_count = 0u32;
+        while pos < limit {
+            let c = ls_byte(source, pos);
+            if c == 32 || c == 9 { pos = pos + 1; }
+            else if c == 13 {
+                pos = pos + 1;
+                if pos < limit && ls_byte(source, pos) == 10 { pos = pos + 1; }
+                nl_count = nl_count + 1;
+            } else if c == 10 {
+                pos = pos + 1;
+                nl_count = nl_count + 1;
+            } else { break; }
+        }
+        if pos >= limit { break; }
+
+        let cur_s = pos;
+        let scanned = fmt_scan_token(source, cur_s, limit);
+        let cur_e = u32_low(scanned);
+        let cur_k = u32_high(scanned);
+        pos = cur_e;
+
+        let cur_is_close_brace = cur_k == 6 && fmt_tok_is_char(source, cur_s, cur_e, 125);
+        let cur_is_close_paren = cur_k == 6 && fmt_tok_is_char(source, cur_s, cur_e, 41);
+        let cur_is_close_brack = cur_k == 6 && fmt_tok_is_char(source, cur_s, cur_e, 93);
+        let cur_is_close = cur_is_close_brace || cur_is_close_paren || cur_is_close_brack;
+        let cur_is_open = cur_k == 6 && (
+            fmt_tok_is_char(source, cur_s, cur_e, 123) ||
+            fmt_tok_is_char(source, cur_s, cur_e, 40) ||
+            fmt_tok_is_char(source, cur_s, cur_e, 91)
+        );
+
+        // Detect generic `<` opener
+        var cur_is_generic_open = false;
+        if cur_k == 6 && fmt_tok_is_char(source, cur_s, cur_e, 60) {
+            if (prev_k == 6 && ls_span_is(source, prev_s, prev_e, "::")) ||
+                (prev_k == 1 && (after_decl_kw || fmt_is_type_like_word(source, prev_s, prev_e))) {
+                cur_is_generic_open = true;
+            }
+        }
+
+        // Handle newline transition from previous token
+        if prev_k == 0 {
+            // Very first token in file: emit no leading whitespace
+            fmt_emit_copy(&ops, cur_s, cur_e);
+        } else if nl_count > 0 {
+            // Previous line ended; if an open delimiter was waiting to become multiline, mark it now!
+            if pending_open_idx != 4294967295u32 {
+                if pending_open_idx < 64 {
+                    ml_lo = ml_lo | fmt_bit64(pending_open_idx);
+                } else if pending_open_idx < 128 {
+                    ml_hi = ml_hi | fmt_bit64(pending_open_idx - 64);
+                }
+                indent_level = indent_level + 1;
+                pending_open_idx = 4294967295u32;
+                cont_indent = 0;
+            } else if line_cont_op {
+                if cont_indent == 0 { cont_indent = 1; }
+            } else if prev_k != 4 {
+                cont_indent = 0;
+            }
+            line_cont_op = false;
+
+            // If this line starts with one or more closing delimiters, count how many multiline scopes they close.
+            var pop_level = 0u32;
+            if cur_is_close && nest_depth > 0 {
+                var peek_pos = cur_s;
+                var d_off = 0u32;
+                while peek_pos < limit && d_off < nest_depth {
+                    let pc = ls_byte(source, peek_pos);
+                    if pc == 32 || pc == 9 { peek_pos = peek_pos + 1; continue; }
+                    if pc == 125 || pc == 41 || pc == 93 {
+                        let idx = nest_depth - 1 - d_off;
+                        let was_ml = if idx < 64 { fmt_test64(ml_lo, idx) }
+                            else if idx < 128 { fmt_test64(ml_hi, idx - 64) }
+                            else { false };
+                        if was_ml { pop_level = pop_level + 1; }
+                        d_off = d_off + 1;
+                        peek_pos = peek_pos + 1;
+                    } else { break; }
+                }
+                if pop_level > 0 { cont_indent = 0; }
+            }
+            let effective_indent = if indent_level >= pop_level { indent_level - pop_level + cont_indent } else { 0u32 };
+            let want_nl = if nl_count >= 2 { 2u32 } else { 1u32 };
+            let want_sp = effective_indent * iw;
+            if fmt_gap_matches(source, prev_e, cur_s, want_nl, want_sp) {
+                fmt_emit_copy(&ops, prev_e, cur_e);
+            } else {
+                fmt_emit_ws(&ops, want_nl, want_sp);
+                fmt_emit_copy(&ops, cur_s, cur_e);
+            }
+        } else {
+            // Same line as previous token
+            let lo_flags = prev_k | (cur_k << 8) | (if prev_unary { 65536u32 } else { 0u32 });
+            let hi_flags = angle_depth |
+                (if cur_is_generic_open { 65536u32 } else { 0u32 }) |
+                (if prev_was_generic_close { 131072u32 } else { 0u32 });
+            let want_sp = fmt_same_line_space(
+                source,
+                u32_pair(prev_s, prev_e),
+                u32_pair(cur_s, cur_e),
+                u32_pair(lo_flags, hi_flags)
+            );
+            if fmt_gap_matches(source, prev_e, cur_s, 0, want_sp) {
+                fmt_emit_copy(&ops, prev_e, cur_e);
+            } else {
+                fmt_emit_ws(&ops, 0, want_sp);
+                fmt_emit_copy(&ops, cur_s, cur_e);
+            }
+        }
+
+        // Update nesting & delimiter state AFTER emitting cur
+        if cur_is_open {
+            if nest_depth < 64 {
+                ml_lo = ml_lo & (18446744073709551615u64 ^ fmt_bit64(nest_depth));
+            } else if nest_depth < 128 {
+                ml_hi = ml_hi & (18446744073709551615u64 ^ fmt_bit64(nest_depth - 64));
+            }
+            if pending_open_idx == 4294967295u32 { pending_open_idx = nest_depth; }
+            nest_depth = nest_depth + 1;
+            if fmt_tok_is_char(source, cur_s, cur_e, 123) { cont_indent = 0; }
+        } else if cur_is_close {
+            if nest_depth > 0 {
+                nest_depth = nest_depth - 1;
+                if pending_open_idx == nest_depth {
+                    pending_open_idx = 4294967295u32;
+                } else {
+                    let was_ml = if nest_depth < 64 { fmt_test64(ml_lo, nest_depth) }
+                        else if nest_depth < 128 { fmt_test64(ml_hi, nest_depth - 64) }
+                        else { false };
+                    if was_ml && indent_level > 0 { indent_level = indent_level - 1; }
+                }
+            }
+            if cur_is_close_brace { cont_indent = 0; }
+        } else if cur_k == 6 && (fmt_tok_is_char(source, cur_s, cur_e, 59) || fmt_tok_is_char(source, cur_s, cur_e, 44)) {
+            cont_indent = 0;
+        }
+
+        // Update generic angle depth
+        prev_was_generic_close = false;
+        if cur_is_generic_open {
+            angle_depth = angle_depth + 1;
+        } else if angle_depth > 0 && cur_k == 6 {
+            if fmt_tok_is_char(source, cur_s, cur_e, 62) {
+                angle_depth = angle_depth - 1;
+                prev_was_generic_close = true;
+            } else if ls_span_is(source, cur_s, cur_e, ">>") {
+                angle_depth = if angle_depth >= 2 { angle_depth - 2 } else { 0u32 };
+                prev_was_generic_close = true;
+            } else if fmt_tok_is_char(source, cur_s, cur_e, 59) || fmt_tok_is_char(source, cur_s, cur_e, 123) {
+                angle_depth = 0;
+            }
+        }
+
+        // Update unary flag for next token
+        prev_unary = false;
+        if cur_k == 6 && cur_e - cur_s == 1 {
+            let c = ls_byte(source, cur_s);
+            if c == 33 || c == 126 {
+                prev_unary = true;
+            } else if (c == 45 || c == 38) && (nl_count > 0 || fmt_prev_allows_unary(source, prev_s, prev_e, prev_k)) {
+                prev_unary = true;
+            }
+        }
+
+        // Track `fn`/`struct`/`enum`/`type` keyword for generic detection on following `<`
+        if cur_k == 8 && fmt_is_decl_kw(source, cur_s, cur_e) {
+            after_decl_kw = true;
+        } else if cur_k != 1 {
+            after_decl_kw = false;
+        }
+
+        if cur_k != 4 {
+            line_cont_op = fmt_is_cont_op(source, cur_s, cur_e, cur_k);
+        }
+        prev_s = cur_s;
+        prev_e = cur_e;
+        prev_k = cur_k;
+    }
+
+    // Ensure single trailing '\n' on non-empty formatted output
+    if prev_k != 0 {
+        if fmt_gap_matches(source, prev_e, limit, 1, 0) {
+            fmt_emit_copy(&ops, prev_e, limit);
+        } else {
+            fmt_emit_ws(&ops, 1, 0);
+        }
+    }
+    ops
+}

@@ -195,6 +195,13 @@ check-wasm-js: self-host
 language-service: self-host
     {{ quote(PYTHON) }} scripts/build_language_service.py
 
-check-language-service: language-service
+fmt-bin: self-host
+    {{ quote(PYTHON) }} scripts/build_fmt.py
+
+check-fmt: fmt-bin language-service
+    node editors/vscode/test/fmt.test.mjs
+
+check-language-service: language-service fmt-bin
     node editors/vscode/test/grammar.test.js --all
     node editors/vscode/test/lsp.test.mjs
+    node editors/vscode/test/fmt.test.mjs

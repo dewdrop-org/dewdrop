@@ -331,6 +331,19 @@ function activateLanguageClient(extension) {
         return help;
       },
     }, '(', ','),
+    vscode.languages.registerDocumentFormattingEditProvider(selector, {
+      async provideDocumentFormattingEdits(doc, options) {
+        const res = await client.ensureRequest('textDocument/formatting', {
+          textDocument: { uri: doc.uri.toString() },
+          options: {
+            tabSize: options.tabSize || 4,
+            insertSpaces: options.insertSpaces !== false,
+          },
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((edit) => vscode.TextEdit.replace(toVscodeRange(edit.range), edit.newText));
+      },
+    }),
     vscode.languages.registerDocumentSemanticTokensProvider(selector, {
       async provideDocumentSemanticTokens(doc) {
         const res = await client.ensureRequest('textDocument/semanticTokens/full', {

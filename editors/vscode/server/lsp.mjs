@@ -150,6 +150,70 @@ function utf16PositionToOffset(text, pos) {
   return Math.min(n, i + pos.character);
 }
 
+export function applyFormatPlan(sourceText, ops) {
+  const sourceBytes = Buffer.from(sourceText, 'utf8');
+  if (ops.length === 0) {
+    return { changed: sourceBytes.length > 0, bytes: Buffer.alloc(0), text: '' };
+  }
+  if (ops.length === 2 && ops[0] === 0 && ops[1] === sourceBytes.length) {
+    return { changed: false, bytes: sourceBytes, text: sourceText };
+  }
+  let total = 0;
+  for (let i = 0; i + 1 < ops.length; i += 2) {
+    const a = ops[i] >>> 0;
+    const b = ops[i + 1] >>> 0;
+    if (a < 0x80000000) {
+      total += b - a;
+    } else {
+      const spaces = a & 0x7fffffff;
+      total += (b === 10 ? 1 : b === 20 ? 2 : 0) + spaces;
+    }
+  }
+  const out = Buffer.allocUnsafe(total);
+  let dst = 0;
+  for (let i = 0; i + 1 < ops.length; i += 2) {
+    const a = ops[i] >>> 0;
+    const b = ops[i + 1] >>> 0;
+    if (a < 0x80000000) {
+      if (b > a) {
+        sourceBytes.copy(out, dst, a, b);
+        dst += b - a;
+      }
+    } else {
+      const spaces = a & 0x7fffffff;
+      if (b === 10) {
+        out[dst++] = 10;
+      } else if (b === 20) {
+        out[dst++] = 10;
+        out[dst++] = 10;
+      }
+      if (spaces > 0) {
+        out.fill(32, dst, dst + spaces);
+        dst += spaces;
+      }
+    }
+  }
+  const text = out.toString('utf8');
+  return { changed: text !== sourceText, bytes: out, text };
+}
+
+function endPositionOfText(text) {
+  let line = 0;
+  let lastLineStart = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) i += 1;
+      line += 1;
+      lastLineStart = i + 1;
+    } else if (ch === 10) {
+      line += 1;
+      lastLineStart = i + 1;
+    }
+  }
+  return { line, character: text.length - lastLineStart };
+}
+
 export function applyContentChanges(text, changes) {
   let current = text;
   for (const change of changes) {
@@ -601,6 +665,27 @@ export function createLanguageService(dew, notify = () => {}) {
     return { changes };
   }
 
+  function handleFormatting(params) {
+    const uri = normalizeUri(params.textDocument.uri);
+    let text = '';
+    if (openDocs.has(uri)) {
+      text = openDocs.get(uri).text;
+    } else {
+      const p = uriToFsPath(uri);
+      if (p && fs.existsSync(p)) text = fs.readFileSync(p, 'utf8');
+    }
+    const tabSize = Number.isInteger(params.options?.tabSize) ? params.options.tabSize : 4;
+    const ops = dew.format_plan(text, tabSize);
+    const formatted = applyFormatPlan(text, ops);
+    if (!formatted.changed) return [];
+    return [
+      {
+        range: { start: { line: 0, character: 0 }, end: endPositionOfText(text) },
+        newText: formatted.text,
+      },
+    ];
+  }
+
   let shutdownRequested = false;
 
   function handleMessage(msg) {
@@ -621,6 +706,7 @@ export function createLanguageService(dew, notify = () => {}) {
             completionProvider: { triggerCharacters: ['.', ':'] },
             documentSymbolProvider: true,
             signatureHelpProvider: { triggerCharacters: ['(', ','] },
+            documentFormattingProvider: true,
             semanticTokensProvider: {
               legend: {
                 tokenTypes: SEMANTIC_TOKEN_TYPES,
@@ -686,6 +772,8 @@ export function createLanguageService(dew, notify = () => {}) {
         return handlePrepareRename(params);
       case 'textDocument/rename':
         return handleRename(params);
+      case 'textDocument/formatting':
+        return handleFormatting(params);
       default:
         if (msg.id !== undefined) {
           const err = new Error(`Method not found: ${method}`);

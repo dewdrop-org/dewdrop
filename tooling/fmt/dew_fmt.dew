@@ -1,0 +1,863 @@
+// Zero-libc, zero-AST, zero-token-array streaming Dew formatter (native CLI).
+// Compiled with: runtime/foundation/unit.dew runtime/foundation/native_memory.dew tooling/fmt/dew_fmt.dew
+// Linked against: runtime/linux/{arch}.S runtime/foundation/linux_syscalls.S
+//                 runtime/checked/stdlib_io_linux.S runtime/linux/compiler_io.S
+//
+// Streams tokens directly from a raw input buffer into a writable output buffer using
+// O(1) register state (packed U64 nesting bitmasks) and lazy copy-on-first-diff so
+// already-formatted files fault zero output pages and perform zero write syscalls.
+
+extern "dew.platform" {
+    fn os_reserve(bytes: U64) -> Address = "dd_os_reserve";
+    fn os_commit(base: Address, bytes: U64) -> Bool = "dd_os_commit";
+    fn os_release(base: Address, bytes: U64) -> Bool = "dd_os_release";
+    fn os_write(fd: U32, base: Address, count: U64) -> U64 = "dd_os_write";
+    fn os_openat(dirfd: U32, path: Address, flags: U32, mode: U32) -> U64 = "ddf_openat";
+    fn os_read(fd: U32, base: Address, count: U64) -> U64 = "ddf_read";
+    fn os_close(fd: U32) -> U64 = "ddf_close";
+}
+
+// --- Low-level byte & syscall helpers ---
+
+fn nf_byte(buf: Address, at: U32) -> U32 { raw_load8(buf + u32_pair(at, 0)) }
+fn nf_is_digit(ch: U32) -> Bool { ch >= 48 && ch <= 57 }
+fn nf_is_letter(ch: U32) -> Bool { let l = ch | 32u32; (l >= 97 && l <= 122) || ch == 95 }
+fn nf_is_word(ch: U32) -> Bool { nf_is_letter(ch) || nf_is_digit(ch) }
+fn nf_is_newline(ch: U32) -> Bool { ch == 10 || ch == 13 }
+
+fn nf_pair_op(a: U32, b: U32) -> Bool {
+    if a == 45 { return b == 62; }
+    if a == 61 { return b == 62 || b == 61; }
+    if a == 33 { return b == 61; }
+    if a == 60 || a == 62 { return b == a || b == 61; }
+    (a == 58 || a == 38 || a == 124 || a == 42) && b == a
+}
+
+fn nf_eq2(buf: Address, s: U32, e: U32, a: U32, b: U32) -> Bool {
+    e - s == 2 && nf_byte(buf, s) == a && nf_byte(buf, s + 1) == b
+}
+
+fn nf_eq3(buf: Address, s: U32, e: U32, a: U32, b: U32, c: U32) -> Bool {
+    e - s == 3 && nf_byte(buf, s) == a && nf_byte(buf, s + 1) == b && nf_byte(buf, s + 2) == c
+}
+
+fn nf_eq4(buf: Address, s: U32, e: U32, w0: U32) -> Bool {
+    e - s == 4 &&
+        nf_byte(buf, s) == (w0 & 255) &&
+        nf_byte(buf, s + 1) == ((w0 >> 8) & 255) &&
+        nf_byte(buf, s + 2) == ((w0 >> 16) & 255) &&
+        nf_byte(buf, s + 3) == ((w0 >> 24) & 255)
+}
+
+fn nf_eq5(buf: Address, s: U32, e: U32, w0: U32, w1: U32) -> Bool {
+    e - s == 5 &&
+        nf_byte(buf, s) == (w0 & 255) &&
+        nf_byte(buf, s + 1) == ((w0 >> 8) & 255) &&
+        nf_byte(buf, s + 2) == ((w0 >> 16) & 255) &&
+        nf_byte(buf, s + 3) == ((w0 >> 24) & 255) &&
+        nf_byte(buf, s + 4) == w1
+}
+
+fn nf_eq6(buf: Address, s: U32, e: U32, w0: U32, w1: U32) -> Bool {
+    e - s == 6 &&
+        nf_byte(buf, s) == (w0 & 255) &&
+        nf_byte(buf, s + 1) == ((w0 >> 8) & 255) &&
+        nf_byte(buf, s + 2) == ((w0 >> 16) & 255) &&
+        nf_byte(buf, s + 3) == ((w0 >> 24) & 255) &&
+        nf_byte(buf, s + 4) == (w1 & 255) &&
+        nf_byte(buf, s + 5) == ((w1 >> 8) & 255)
+}
+
+fn nf_pack4(a: U32, b: U32, c: U32, d: U32) -> U32 {
+    a | (b << 8) | (c << 16) | (d << 24)
+}
+
+fn nf_is_value_kw(buf: Address, s: U32, e: U32) -> Bool {
+    nf_eq4(buf, s, e, nf_pack4(116, 114, 117, 101)) || // true
+        nf_eq4(buf, s, e, nf_pack4(110, 117, 108, 108)) || // null
+        nf_eq5(buf, s, e, nf_pack4(102, 97, 108, 115), 101) // false
+}
+
+fn nf_is_keyword(buf: Address, s: U32, e: U32) -> Bool {
+    let n = e - s;
+    if n < 2 || n > 9 { return false; }
+    if n == 2 {
+        return nf_eq2(buf, s, e, 102, 110) || // fn
+            nf_eq2(buf, s, e, 105, 102) || // if
+            nf_eq2(buf, s, e, 105, 110) || // in
+            nf_eq2(buf, s, e, 105, 115); // is
+    }
+    if n == 3 {
+        return nf_eq3(buf, s, e, 112, 117, 98) || // pub
+            nf_eq3(buf, s, e, 109, 117, 116) || // mut
+            nf_eq3(buf, s, e, 108, 101, 116) || // let
+            nf_eq3(buf, s, e, 118, 97, 114) || // var
+            nf_eq3(buf, s, e, 102, 111, 114) || // for
+            nf_eq3(buf, s, e, 114, 101, 102); // ref
+    }
+    if n == 4 {
+        return nf_eq4(buf, s, e, nf_pack4(101, 108, 115, 101)) || // else
+            nf_eq4(buf, s, e, nf_pack4(101, 110, 117, 109)) || // enum
+            nf_eq4(buf, s, e, nf_pack4(116, 121, 112, 101)) || // type
+            nf_eq4(buf, s, e, nf_pack4(105, 109, 112, 108)) || // impl
+            nf_eq4(buf, s, e, nf_pack4(114, 111, 111, 116)); // root
+    }
+    if n == 5 {
+        return nf_eq5(buf, s, e, nf_pack4(109, 97, 116, 99), 104) || // match
+            nf_eq5(buf, s, e, nf_pack4(119, 104, 105, 108), 101) || // while
+            nf_eq5(buf, s, e, nf_pack4(98, 114, 101, 97), 107) || // break
+            nf_eq5(buf, s, e, nf_pack4(99, 111, 110, 115), 116); // const
+    }
+    if n == 6 {
+        return nf_eq6(buf, s, e, nf_pack4(114, 101, 116, 117), 114u32 | (110u32 << 8)) || // return
+            nf_eq6(buf, s, e, nf_pack4(115, 116, 114, 117), 99u32 | (116u32 << 8)) || // struct
+            nf_eq6(buf, s, e, nf_pack4(101, 120, 116, 101), 114u32 | (110u32 << 8)) || // extern
+            nf_eq6(buf, s, e, nf_pack4(101, 120, 112, 111), 114u32 | (116u32 << 8)) || // export
+            nf_eq6(buf, s, e, nf_pack4(110, 97, 116, 105), 118u32 | (101u32 << 8)) || // native
+            nf_eq6(buf, s, e, nf_pack4(114, 101, 99, 111), 114u32 | (100u32 << 8)) || // record
+            nf_eq6(buf, s, e, nf_pack4(105, 109, 112, 111), 114u32 | (116u32 << 8)); // import
+    }
+    if n == 8 {
+        let c0 = nf_byte(buf, s);
+        if c0 == 99 && nf_byte(buf, s + 1) == 111 && nf_byte(buf, s + 2) == 110 &&
+            nf_byte(buf, s + 3) == 116 && nf_byte(buf, s + 4) == 105 && nf_byte(buf, s + 5) == 110 &&
+            nf_byte(buf, s + 6) == 117 && nf_byte(buf, s + 7) == 101 { return true; }
+        if c0 == 99 && nf_byte(buf, s + 1) == 97 && nf_byte(buf, s + 2) == 108 &&
+            nf_byte(buf, s + 3) == 108 && nf_byte(buf, s + 4) == 98 && nf_byte(buf, s + 5) == 97 &&
+            nf_byte(buf, s + 6) == 99 && nf_byte(buf, s + 7) == 107 { return true; }
+        return false;
+    }
+    if n == 9 {
+        return nf_byte(buf, s) == 114 && nf_byte(buf, s + 1) == 101 && nf_byte(buf, s + 2) == 99 &&
+            nf_byte(buf, s + 3) == 117 && nf_byte(buf, s + 4) == 114 && nf_byte(buf, s + 5) == 115 &&
+            nf_byte(buf, s + 6) == 105 && nf_byte(buf, s + 7) == 118 && nf_byte(buf, s + 8) == 101;
+    }
+    false
+}
+
+fn nf_is_decl_kw(buf: Address, s: U32, e: U32) -> Bool {
+    nf_eq2(buf, s, e, 102, 110) || // fn
+        nf_eq4(buf, s, e, nf_pack4(101, 110, 117, 109)) || // enum
+        nf_eq4(buf, s, e, nf_pack4(116, 121, 112, 101)) || // type
+        nf_eq4(buf, s, e, nf_pack4(105, 109, 112, 108)) || // impl
+        nf_eq6(buf, s, e, nf_pack4(115, 116, 114, 117), 99u32 | (116u32 << 8)) || // struct
+        nf_eq6(buf, s, e, nf_pack4(114, 101, 99, 111), 114u32 | (100u32 << 8)) // record
+}
+
+fn nf_is_space_before_paren_kw(buf: Address, s: U32, e: U32) -> Bool {
+    nf_eq2(buf, s, e, 105, 102) || // if
+        nf_eq2(buf, s, e, 105, 110) || // in
+        nf_eq2(buf, s, e, 105, 115) || // is
+        nf_eq3(buf, s, e, 108, 101, 116) || // let
+        nf_eq3(buf, s, e, 118, 97, 114) || // var
+        nf_eq3(buf, s, e, 102, 111, 114) || // for
+        nf_eq3(buf, s, e, 109, 117, 116) || // mut
+        nf_eq3(buf, s, e, 114, 101, 102) || // ref
+        nf_eq4(buf, s, e, nf_pack4(101, 108, 115, 101)) || // else
+        nf_eq5(buf, s, e, nf_pack4(119, 104, 105, 108), 101) || // while
+        nf_eq5(buf, s, e, nf_pack4(109, 97, 116, 99), 104) || // match
+        nf_eq5(buf, s, e, nf_pack4(98, 114, 101, 97), 107) || // break
+        nf_eq6(buf, s, e, nf_pack4(114, 101, 116, 117), 114u32 | (110u32 << 8)) // return
+}
+
+fn nf_is_type_like_word(buf: Address, s: U32, e: U32) -> Bool {
+    if e <= s { return false; }
+    let c0 = nf_byte(buf, s);
+    c0 >= 65 && c0 <= 90
+}
+
+fn nf_tok_is_char(buf: Address, s: U32, e: U32, ch: U32) -> Bool {
+    e - s == 1 && nf_byte(buf, s) == ch
+}
+
+fn nf_is_cont_op(buf: Address, s: U32, e: U32, kind: U32) -> Bool {
+    if kind != 6 { return false; }
+    let n = e - s;
+    let c0 = nf_byte(buf, s);
+    if n == 1 {
+        return c0 == 61 || c0 == 43 || c0 == 45 || c0 == 42 || c0 == 47 || c0 == 37 ||
+            c0 == 38 || c0 == 124 || c0 == 94 || c0 == 60 || c0 == 62;
+    }
+    if n == 2 { return !(c0 == 58 && nf_byte(buf, s + 1) == 58); }
+    false
+}
+
+fn nf_prev_allows_unary(buf: Address, ps: U32, pe: U32, pk: U32) -> Bool {
+    if pk == 0 || pk == 8 || pk == 4 { return true; }
+    if pk == 6 {
+        if pe - ps == 1 {
+            let c = nf_byte(buf, ps);
+            if c == 41 || c == 93 { return false; }
+            return true;
+        }
+        return true;
+    }
+    false
+}
+
+fn nf_scan_token(buf: Address, start: U32, limit: U32) -> U64 {
+    if start >= limit { return u32_pair(limit, 0); }
+    let ch = nf_byte(buf, start);
+    if ch == 47 && start + 1 < limit && nf_byte(buf, start + 1) == 47 {
+        var pos = start + 2;
+        while pos < limit && !nf_is_newline(nf_byte(buf, pos)) { pos = pos + 1; }
+        while pos > start + 2 && (nf_byte(buf, pos - 1) == 32 || nf_byte(buf, pos - 1) == 9) {
+            pos = pos - 1;
+        }
+        return u32_pair(pos, 4);
+    }
+    if ch == 47 && start + 1 < limit && nf_byte(buf, start + 1) == 42 {
+        var pos = start + 2;
+        while pos + 1 < limit && !(nf_byte(buf, pos) == 42 && nf_byte(buf, pos + 1) == 47) {
+            pos = pos + 1;
+        }
+        if pos + 1 < limit { pos = pos + 2; } else { pos = limit; }
+        return u32_pair(pos, 4);
+    }
+    let is_bstr = ch == 98 && start + 1 < limit && nf_byte(buf, start + 1) == 34;
+    if ch == 34 || is_bstr {
+        var pos = if is_bstr { start + 2 } else { start + 1 };
+        while pos < limit {
+            let c = nf_byte(buf, pos);
+            if c == 34 { pos = pos + 1; break; }
+            if nf_is_newline(c) { break; }
+            if c == 92 {
+                pos = pos + 1;
+                if pos < limit && !nf_is_newline(nf_byte(buf, pos)) { pos = pos + 1; }
+            } else {
+                pos = pos + 1;
+            }
+        }
+        return u32_pair(pos, 3);
+    }
+    if nf_is_digit(ch) {
+        var pos = start + 1;
+        while pos < limit && (nf_is_digit(nf_byte(buf, pos)) || nf_byte(buf, pos) == 95) { pos = pos + 1; }
+        if pos + 1 < limit && nf_byte(buf, pos) == 46 && nf_is_digit(nf_byte(buf, pos + 1)) {
+            pos = pos + 1;
+            while pos < limit && (nf_is_digit(nf_byte(buf, pos)) || nf_byte(buf, pos) == 95) { pos = pos + 1; }
+        }
+        if pos < limit && (nf_byte(buf, pos) == 101 || nf_byte(buf, pos) == 69) {
+            pos = pos + 1;
+            if pos < limit && (nf_byte(buf, pos) == 43 || nf_byte(buf, pos) == 45) { pos = pos + 1; }
+        }
+        while pos < limit && nf_is_word(nf_byte(buf, pos)) { pos = pos + 1; }
+        return u32_pair(pos, 2);
+    }
+    if ch == 35 {
+        var pos = start + 1;
+        while pos < limit && nf_is_word(nf_byte(buf, pos)) { pos = pos + 1; }
+        return u32_pair(pos, 5);
+    }
+    if nf_is_letter(ch) {
+        var pos = start + 1;
+        while pos < limit && nf_is_word(nf_byte(buf, pos)) { pos = pos + 1; }
+        if nf_is_value_kw(buf, start, pos) { return u32_pair(pos, 7); }
+        if nf_is_keyword(buf, start, pos) { return u32_pair(pos, 8); }
+        return u32_pair(pos, 1);
+    }
+    if ch == 46 && start + 2 < limit && nf_byte(buf, start + 1) == 46 && nf_byte(buf, start + 2) == 46 {
+        return u32_pair(start + 3, 6);
+    }
+    if start + 1 < limit && nf_pair_op(ch, nf_byte(buf, start + 1)) {
+        return u32_pair(start + 2, 6);
+    }
+    u32_pair(start + 1, 6)
+}
+
+fn nf_gap_matches(buf: Address, a: U32, b: U32, newlines: U32, spaces: U32) -> Bool {
+    if b - a != newlines + spaces { return false; }
+    var i = 0u32;
+    while i < newlines {
+        if nf_byte(buf, a + i) != 10 { return false; }
+        i = i + 1;
+    }
+    var j = 0u32;
+    while j < spaces {
+        if nf_byte(buf, a + newlines + j) != 32 { return false; }
+        j = j + 1;
+    }
+    true
+}
+
+fn nf_same_line_space(buf: Address, prev_span: U64, cur_span: U64, kinds_and_flags: U64) -> U32 {
+    let ps = u32_low(prev_span);
+    let pe = u32_high(prev_span);
+    let cs = u32_low(cur_span);
+    let ce = u32_high(cur_span);
+    let pk = u32_low(kinds_and_flags) & 255;
+    let ck = (u32_low(kinds_and_flags) >> 8) & 255;
+    let prev_unary = ((u32_low(kinds_and_flags) >> 16) & 1) != 0;
+    let angle_depth = u32_high(kinds_and_flags) & 65535;
+    let cur_is_generic_open = ((u32_high(kinds_and_flags) >> 16) & 1) != 0;
+    let prev_was_generic_close = ((u32_high(kinds_and_flags) >> 17) & 1) != 0;
+
+    if pk == 0 { return 0; }
+    if ck == 4 { return 1; }
+    if prev_unary { return 0; }
+    if pk == 6 {
+        if nf_tok_is_char(buf, ps, pe, 40) || nf_tok_is_char(buf, ps, pe, 91) ||
+            nf_tok_is_char(buf, ps, pe, 46) || nf_eq2(buf, ps, pe, 58, 58) {
+            return 0;
+        }
+        if angle_depth > 0 && nf_tok_is_char(buf, ps, pe, 60) { return 0; }
+    }
+    if pk == 5 && nf_tok_is_char(buf, cs, ce, 40) { return 0; }
+
+    if ck == 6 {
+        if nf_tok_is_char(buf, cs, ce, 44) || nf_tok_is_char(buf, cs, ce, 59) ||
+            nf_tok_is_char(buf, cs, ce, 58) || nf_tok_is_char(buf, cs, ce, 46) ||
+            nf_tok_is_char(buf, cs, ce, 41) || nf_tok_is_char(buf, cs, ce, 93) ||
+            nf_eq2(buf, cs, ce, 58, 58) {
+            return 0;
+        }
+        if cur_is_generic_open { return 0; }
+        if angle_depth > 0 && (nf_tok_is_char(buf, cs, ce, 62) || nf_eq2(buf, cs, ce, 62, 62)) {
+            return 0;
+        }
+        if nf_tok_is_char(buf, cs, ce, 40) {
+            if pk == 1 || pk == 5 || prev_was_generic_close { return 0; }
+            if pk == 6 && (nf_tok_is_char(buf, ps, pe, 41) || nf_tok_is_char(buf, ps, pe, 93)) { return 0; }
+            if pk == 8 && !nf_is_space_before_paren_kw(buf, ps, pe) { return 0; }
+            return 1;
+        }
+        if nf_tok_is_char(buf, cs, ce, 91) {
+            if pk == 1 || (pk == 6 && (nf_tok_is_char(buf, ps, pe, 41) || nf_tok_is_char(buf, ps, pe, 93))) {
+                return 0;
+            }
+            return 1;
+        }
+        if nf_tok_is_char(buf, cs, ce, 125) {
+            if pk == 6 && nf_tok_is_char(buf, ps, pe, 123) { return 0; }
+            return 1;
+        }
+        if nf_tok_is_char(buf, cs, ce, 123) {
+            if pk == 6 && nf_eq2(buf, ps, pe, 58, 58) { return 0; }
+            return 1;
+        }
+        return 1;
+    }
+    if prev_was_generic_close { return 1; }
+    1
+}
+
+fn nf_bit64(n: U32) -> U64 { 1u64 << u32_pair(n, 0) }
+fn nf_test64(mask: U64, n: U32) -> Bool { ((mask >> u32_pair(n, 0)) & 1u64) != 0 }
+
+// Writable streaming buffer descriptor (stored in a tiny 32-byte stack/mmap state block):
+// [0] out_base (Address, 8B)
+// [8] out_cap  (U64, 8B)
+// [16] out_len (U32, 4B)
+// [20] changed (U32, 4B: 0=identical so far, 1=diverged into out_buf)
+fn nf_out_ensure(state: Address, needed: U32) -> Bool {
+    let cap = raw_load64(state + 8);
+    let need64 = u32_pair(needed, 0);
+    if need64 <= cap { return true; }
+    var new_cap = if cap == 0 { 262144u64 } else { cap };
+    while new_cap < need64 { new_cap = new_cap << 1; }
+    let fresh = os_reserve(new_cap);
+    if fresh == 0 || !os_commit(fresh, new_cap) { return false; }
+    let old_base = raw_load64(state);
+    let old_len = raw_load32(state + 16);
+    if old_base != 0 {
+        if old_len > 0 { let _ = memcpy(fresh, old_base, u32_pair(old_len, 0)); }
+        let _ = os_release(old_base, cap);
+    }
+    raw_store64(state, fresh);
+    raw_store64(state + 8, new_cap);
+    true
+}
+
+fn nf_diverge(state: Address, in_buf: Address, prefix_end: U32) -> Bool {
+    if raw_load32(state + 20) != 0 { return true; }
+    if !nf_out_ensure(state, prefix_end + 64) { return false; }
+    let out_base = raw_load64(state);
+    if prefix_end > 0 {
+        let _ = memcpy(out_base, in_buf, u32_pair(prefix_end, 0));
+    }
+    raw_store32(state + 16, prefix_end);
+    raw_store32(state + 20, 1);
+    true
+}
+
+fn nf_emit_ws_bytes(state: Address, newlines: U32, spaces: U32) -> Bool {
+    let cur_len = raw_load32(state + 16);
+    let add = newlines + spaces;
+    if add == 0 { return true; }
+    if !nf_out_ensure(state, cur_len + add) { return false; }
+    let dst = raw_load64(state) + u32_pair(cur_len, 0);
+    var i = 0u32;
+    while i < newlines {
+        raw_store8(dst + u32_pair(i, 0), 10);
+        i = i + 1;
+    }
+    if spaces > 0 {
+        let _ = memset(dst + u32_pair(newlines, 0), 32, u32_pair(spaces, 0));
+    }
+    raw_store32(state + 16, cur_len + add);
+    true
+}
+
+fn nf_emit_slice(state: Address, in_buf: Address, s: U32, e: U32) -> Bool {
+    let n = e - s;
+    if n == 0 { return true; }
+    let cur_len = raw_load32(state + 16);
+    if !nf_out_ensure(state, cur_len + n) { return false; }
+    let dst = raw_load64(state) + u32_pair(cur_len, 0);
+    let _ = memcpy(dst, in_buf + u32_pair(s, 0), u32_pair(n, 0));
+    raw_store32(state + 16, cur_len + n);
+    true
+}
+
+// Stream `in_buf[0..limit]` directly into `out_buf` (with lazy copy-on-first-diff).
+// Returns 0=unchanged, 1=changed (result in state out_buf[0..out_len]), 2=OOM.
+fn nf_format_buffer(in_buf: Address, limit: U32, iw: U32, state: Address) -> U32 {
+    raw_store32(state + 16, 0);
+    raw_store32(state + 20, 0);
+    if limit == 0 { return 0; }
+
+    var ml_lo = 0u64;
+    var ml_hi = 0u64;
+    var nest_depth = 0u32;
+    var indent_level = 0u32;
+    var cont_indent = 0u32;
+    var angle_depth = 0u32;
+
+    var pos = 0u32;
+    var prev_s = 0u32;
+    var prev_e = 0u32;
+    var prev_k = 0u32;
+    var prev_unary = false;
+    var prev_was_generic_close = false;
+    var after_decl_kw = false;
+    var line_cont_op = false;
+    var pending_open_idx = 4294967295u32;
+
+    while pos < limit {
+        var nl_count = 0u32;
+        while pos < limit {
+            let c = nf_byte(in_buf, pos);
+            if c == 32 || c == 9 { pos = pos + 1; }
+            else if c == 13 {
+                pos = pos + 1;
+                if pos < limit && nf_byte(in_buf, pos) == 10 { pos = pos + 1; }
+                nl_count = nl_count + 1;
+            } else if c == 10 {
+                pos = pos + 1;
+                nl_count = nl_count + 1;
+            } else { break; }
+        }
+        if pos >= limit { break; }
+
+        let cur_s = pos;
+        let scanned = nf_scan_token(in_buf, cur_s, limit);
+        let cur_e = u32_low(scanned);
+        let cur_k = u32_high(scanned);
+        pos = cur_e;
+
+        let cur_is_close_brace = cur_k == 6 && nf_tok_is_char(in_buf, cur_s, cur_e, 125);
+        let cur_is_close_paren = cur_k == 6 && nf_tok_is_char(in_buf, cur_s, cur_e, 41);
+        let cur_is_close_brack = cur_k == 6 && nf_tok_is_char(in_buf, cur_s, cur_e, 93);
+        let cur_is_close = cur_is_close_brace || cur_is_close_paren || cur_is_close_brack;
+        let cur_is_open = cur_k == 6 && (
+            nf_tok_is_char(in_buf, cur_s, cur_e, 123) ||
+            nf_tok_is_char(in_buf, cur_s, cur_e, 40) ||
+            nf_tok_is_char(in_buf, cur_s, cur_e, 91)
+        );
+
+        var cur_is_generic_open = false;
+        if cur_k == 6 && nf_tok_is_char(in_buf, cur_s, cur_e, 60) {
+            if (prev_k == 6 && nf_eq2(in_buf, prev_s, prev_e, 58, 58)) ||
+                (prev_k == 1 && (after_decl_kw || nf_is_type_like_word(in_buf, prev_s, prev_e))) {
+                cur_is_generic_open = true;
+            }
+        }
+
+        if prev_k == 0 {
+            if cur_s != 0 {
+                if !nf_diverge(state, in_buf, 0) { return 2; }
+                if !nf_emit_slice(state, in_buf, cur_s, cur_e) { return 2; }
+            }
+        } else if nl_count > 0 {
+            if pending_open_idx != 4294967295u32 {
+                if pending_open_idx < 64 { ml_lo = ml_lo | nf_bit64(pending_open_idx); }
+                else if pending_open_idx < 128 { ml_hi = ml_hi | nf_bit64(pending_open_idx - 64); }
+                indent_level = indent_level + 1;
+                pending_open_idx = 4294967295u32;
+                cont_indent = 0;
+            } else if line_cont_op {
+                if cont_indent == 0 { cont_indent = 1; }
+            } else if prev_k != 4 {
+                cont_indent = 0;
+            }
+            line_cont_op = false;
+
+            var pop_level = 0u32;
+            if cur_is_close && nest_depth > 0 {
+                var peek_pos = cur_s;
+                var d_off = 0u32;
+                while peek_pos < limit && d_off < nest_depth {
+                    let pc = nf_byte(in_buf, peek_pos);
+                    if pc == 32 || pc == 9 { peek_pos = peek_pos + 1; continue; }
+                    if pc == 125 || pc == 41 || pc == 93 {
+                        let idx = nest_depth - 1 - d_off;
+                        let was_ml = if idx < 64 { nf_test64(ml_lo, idx) }
+                            else if idx < 128 { nf_test64(ml_hi, idx - 64) }
+                            else { false };
+                        if was_ml { pop_level = pop_level + 1; }
+                        d_off = d_off + 1;
+                        peek_pos = peek_pos + 1;
+                    } else { break; }
+                }
+                if pop_level > 0 { cont_indent = 0; }
+            }
+            let eff = if indent_level >= pop_level { indent_level - pop_level + cont_indent } else { 0u32 };
+            let want_nl = if nl_count >= 2 { 2u32 } else { 1u32 };
+            let want_sp = eff * iw;
+            if raw_load32(state + 20) == 0 && nf_gap_matches(in_buf, prev_e, cur_s, want_nl, want_sp) {
+                // Still byte-identical with input; do not touch out_buf!
+            } else {
+                if !nf_diverge(state, in_buf, prev_e) { return 2; }
+                if !nf_emit_ws_bytes(state, want_nl, want_sp) { return 2; }
+                if !nf_emit_slice(state, in_buf, cur_s, cur_e) { return 2; }
+            }
+        } else {
+            let lo_flags = prev_k | (cur_k << 8) | (if prev_unary { 65536u32 } else { 0u32 });
+            let hi_flags = angle_depth |
+                (if cur_is_generic_open { 65536u32 } else { 0u32 }) |
+                (if prev_was_generic_close { 131072u32 } else { 0u32 });
+            let want_sp = nf_same_line_space(in_buf, u32_pair(prev_s, prev_e), u32_pair(cur_s, cur_e), u32_pair(lo_flags, hi_flags));
+            if raw_load32(state + 20) == 0 && nf_gap_matches(in_buf, prev_e, cur_s, 0, want_sp) {
+                // Still identical
+            } else {
+                if !nf_diverge(state, in_buf, prev_e) { return 2; }
+                if !nf_emit_ws_bytes(state, 0, want_sp) { return 2; }
+                if !nf_emit_slice(state, in_buf, cur_s, cur_e) { return 2; }
+            }
+        }
+
+        if cur_is_open {
+            if nest_depth < 64 { ml_lo = ml_lo & (18446744073709551615u64 ^ nf_bit64(nest_depth)); }
+            else if nest_depth < 128 { ml_hi = ml_hi & (18446744073709551615u64 ^ nf_bit64(nest_depth - 64)); }
+            if pending_open_idx == 4294967295u32 { pending_open_idx = nest_depth; }
+            nest_depth = nest_depth + 1;
+            if nf_tok_is_char(in_buf, cur_s, cur_e, 123) { cont_indent = 0; }
+        } else if cur_is_close {
+            if nest_depth > 0 {
+                nest_depth = nest_depth - 1;
+                if pending_open_idx == nest_depth {
+                    pending_open_idx = 4294967295u32;
+                } else {
+                    let was_ml = if nest_depth < 64 { nf_test64(ml_lo, nest_depth) }
+                        else if nest_depth < 128 { nf_test64(ml_hi, nest_depth - 64) }
+                        else { false };
+                    if was_ml && indent_level > 0 { indent_level = indent_level - 1; }
+                }
+            }
+            if cur_is_close_brace { cont_indent = 0; }
+        } else if cur_k == 6 && (nf_tok_is_char(in_buf, cur_s, cur_e, 59) || nf_tok_is_char(in_buf, cur_s, cur_e, 44)) {
+            cont_indent = 0;
+        }
+
+        prev_was_generic_close = false;
+        if cur_is_generic_open {
+            angle_depth = angle_depth + 1;
+        } else if angle_depth > 0 && cur_k == 6 {
+            if nf_tok_is_char(in_buf, cur_s, cur_e, 62) {
+                angle_depth = angle_depth - 1;
+                prev_was_generic_close = true;
+            } else if nf_eq2(in_buf, cur_s, cur_e, 62, 62) {
+                angle_depth = if angle_depth >= 2 { angle_depth - 2 } else { 0u32 };
+                prev_was_generic_close = true;
+            } else if nf_tok_is_char(in_buf, cur_s, cur_e, 59) || nf_tok_is_char(in_buf, cur_s, cur_e, 123) {
+                angle_depth = 0;
+            }
+        }
+
+        prev_unary = false;
+        if cur_k == 6 && cur_e - cur_s == 1 {
+            let c = nf_byte(in_buf, cur_s);
+            if c == 33 || c == 126 { prev_unary = true; }
+            else if (c == 45 || c == 38) && (nl_count > 0 || nf_prev_allows_unary(in_buf, prev_s, prev_e, prev_k)) {
+                prev_unary = true;
+            }
+        }
+
+        if cur_k == 8 && nf_is_decl_kw(in_buf, cur_s, cur_e) { after_decl_kw = true; }
+        else if cur_k != 1 { after_decl_kw = false; }
+
+        if cur_k != 4 { line_cont_op = nf_is_cont_op(in_buf, cur_s, cur_e, cur_k); }
+        prev_s = cur_s;
+        prev_e = cur_e;
+        prev_k = cur_k;
+    }
+
+    if prev_k != 0 {
+        if raw_load32(state + 20) == 0 && nf_gap_matches(in_buf, prev_e, limit, 1, 0) {
+            return 0;
+        }
+        if !nf_diverge(state, in_buf, prev_e) { return 2; }
+        if !nf_emit_ws_bytes(state, 1, 0) { return 2; }
+        return 1;
+    }
+    // File was whitespace-only: changed if limit > 0
+    if limit > 0 {
+        raw_store32(state + 16, 0);
+        raw_store32(state + 20, 1);
+        return 1;
+    }
+    0
+}
+
+// --- Native Linux CLI I/O ---
+
+fn nf_write_all(fd: U32, base: Address, count: U64) -> Bool {
+    var sent = 0u64;
+    while sent < count {
+        let w = os_write(fd, base + sent, count - sent);
+        if w == 18446744073709551612u64 { continue; } // EINTR
+        if w == 0 || w > count - sent { return false; }
+        sent = sent + w;
+    }
+    true
+}
+
+fn nf_cstr_len(s: Address) -> U64 {
+    var n = 0u64;
+    while raw_load8(s + n) != 0 { n = n + 1; }
+    n
+}
+
+fn nf_cstr_eq(a: Address, b0: U32, b1: U32, b2: U32, b3: U32) -> Bool {
+    // Compare short 2-char flag like "-h" (b2==0) or "-w"
+    raw_load8(a) == b0 && raw_load8(a + 1) == b1 &&
+        (b2 == 0 && raw_load8(a + 2) == 0 ||
+            (raw_load8(a + 2) == b2 && (b3 == 0 && raw_load8(a + 3) == 0)))
+}
+
+fn nf_is_flag_check(a: Address) -> Bool {
+    // "--check"
+    raw_load8(a) == 45 && raw_load8(a + 1) == 45 && raw_load8(a + 2) == 99 &&
+        raw_load8(a + 3) == 104 && raw_load8(a + 4) == 101 && raw_load8(a + 5) == 99 &&
+        raw_load8(a + 6) == 107 && raw_load8(a + 7) == 0
+}
+
+fn nf_is_flag_stdout(a: Address) -> Bool {
+    // "--stdout"
+    raw_load8(a) == 45 && raw_load8(a + 1) == 45 && raw_load8(a + 2) == 115 &&
+        raw_load8(a + 3) == 116 && raw_load8(a + 4) == 100 && raw_load8(a + 5) == 111 &&
+        raw_load8(a + 6) == 117 && raw_load8(a + 7) == 116 && raw_load8(a + 8) == 0
+}
+
+fn nf_is_flag_indent(a: Address) -> Bool {
+    // "--indent"
+    raw_load8(a) == 45 && raw_load8(a + 1) == 45 && raw_load8(a + 2) == 105 &&
+        raw_load8(a + 3) == 110 && raw_load8(a + 4) == 100 && raw_load8(a + 5) == 101 &&
+        raw_load8(a + 6) == 110 && raw_load8(a + 7) == 116 && raw_load8(a + 8) == 0
+}
+
+fn nf_is_flag_help(a: Address) -> Bool {
+    if nf_cstr_eq(a, 45, 104, 0, 0) { return true; } // -h
+    // "--help"
+    raw_load8(a) == 45 && raw_load8(a + 1) == 45 && raw_load8(a + 2) == 104 &&
+        raw_load8(a + 3) == 101 && raw_load8(a + 4) == 108 && raw_load8(a + 5) == 112 &&
+        raw_load8(a + 6) == 0
+}
+
+fn nf_ensure_in(io_state: Address, needed: U64) -> Bool {
+    let cap = raw_load64(io_state + 40);
+    if needed <= cap { return true; }
+    var new_cap = if cap == 0 { 262144u64 } else { cap };
+    while new_cap < needed { new_cap = new_cap << 1; }
+    let fresh = os_reserve(new_cap);
+    if fresh == 0 || !os_commit(fresh, new_cap) { return false; }
+    let old_base = raw_load64(io_state + 32);
+    let old_len = raw_load64(io_state + 48);
+    if old_base != 0 {
+        if old_len > 0 { let _ = memcpy(fresh, old_base, old_len); }
+        let _ = os_release(old_base, cap);
+    }
+    raw_store64(io_state + 32, fresh);
+    raw_store64(io_state + 40, new_cap);
+    true
+}
+
+fn nf_read_fd_all(fd: U32, io_state: Address) -> Bool {
+    raw_store64(io_state + 48, 0);
+    if !nf_ensure_in(io_state, 65536) { return false; }
+    while true {
+        let cur_len = raw_load64(io_state + 48);
+        if !nf_ensure_in(io_state, cur_len + 65536) { return false; }
+        let cap = raw_load64(io_state + 40);
+        let base = raw_load64(io_state + 32);
+        let avail = cap - cur_len;
+        let got = os_read(fd, base + cur_len, avail);
+        if got == 18446744073709551612u64 { continue; } // EINTR
+        if got == 0 { return true; }
+        if got > avail { return false; }
+        raw_store64(io_state + 48, cur_len + got);
+    }
+    false
+}
+
+fn nf_read_path_all(path: Address, io_state: Address) -> Bool {
+    // AT_FDCWD (-100 = 0xFFFFFF9C), O_RDONLY | O_CLOEXEC (524288)
+    var fd64 = os_openat(4294967196u32, path, 524288, 0);
+    while fd64 == 18446744073709551612u64 {
+        fd64 = os_openat(4294967196u32, path, 524288, 0);
+    }
+    if fd64 > 2147483647u64 { return false; }
+    let fd = u32_low(fd64);
+    let ok = nf_read_fd_all(fd, io_state);
+    let _ = os_close(fd);
+    ok
+}
+
+fn nf_write_path_all(path: Address, base: Address, count: U64) -> Bool {
+    // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC = 1 | 64 | 512 | 524288 = 524865
+    var fd64 = os_openat(4294967196u32, path, 524865, 438);
+    while fd64 == 18446744073709551612u64 {
+        fd64 = os_openat(4294967196u32, path, 524865, 438);
+    }
+    if fd64 > 2147483647u64 { return false; }
+    let fd = u32_low(fd64);
+    let ok = nf_write_all(fd, base, count);
+    let closed = os_close(fd) == 0;
+    ok && closed
+}
+
+fn nf_print_help(scratch: Address) -> Unit {
+    // "usage: dew fmt [--check] [--stdout] [--indent N] [FILE ...]\n" (60 bytes)
+    raw_store32(scratch, nf_pack4(117, 115, 97, 103)); // usag
+    raw_store32(scratch + 4, nf_pack4(101, 58, 32, 100)); // e: d
+    raw_store32(scratch + 8, nf_pack4(101, 119, 32, 102)); // ew f
+    raw_store32(scratch + 12, nf_pack4(109, 116, 32, 91)); // mt [
+    raw_store32(scratch + 16, nf_pack4(45, 45, 99, 104)); // --ch
+    raw_store32(scratch + 20, nf_pack4(101, 99, 107, 93)); // eck]
+    raw_store32(scratch + 24, nf_pack4(32, 91, 45, 45)); //  [--
+    raw_store32(scratch + 28, nf_pack4(115, 116, 100, 111)); // stdo
+    raw_store32(scratch + 32, nf_pack4(117, 116, 93, 32)); // ut] 
+    raw_store32(scratch + 36, nf_pack4(91, 45, 45, 105)); // [--i
+    raw_store32(scratch + 40, nf_pack4(110, 100, 101, 110)); // nden
+    raw_store32(scratch + 44, nf_pack4(116, 32, 78, 93)); // t N]
+    raw_store32(scratch + 48, nf_pack4(32, 91, 70, 73)); //  [FI
+    raw_store32(scratch + 52, nf_pack4(76, 69, 32, 46)); // LE .
+    raw_store32(scratch + 56, nf_pack4(46, 46, 93, 10)); // ..]\n
+    let _ = nf_write_all(1, scratch, 60);
+}
+
+// Entry point called from runtime/linux/{arch}.S `_start` with (argc, argv).
+// State page layout (64 bytes):
+//   [0]  out_base (U64)   [8]  out_cap (U64)   [16] out_len (U32)  [20] changed (U32)
+//   [32] in_base  (U64)   [40] in_cap  (U64)   [48] in_len  (U64)
+export fn dd_main(argc: U64, argv: Address) -> U32 {
+    let state = os_reserve(4096);
+    if state == 0 || !os_commit(state, 4096) { return 2; }
+    let _ = memset(state, 0, 64);
+
+    var check_only = false;
+    var to_stdout = false;
+    var indent_width = 4u32;
+    var file_count = 0u64;
+
+    // Pass 1 over argv: parse flags
+    var ai = 1u64;
+    while ai < argc {
+        let arg = raw_load64(argv + (ai << 3));
+        if nf_is_flag_help(arg) {
+            nf_print_help(state + 64);
+            let _ = os_release(state, 4096);
+            return 0;
+        } else if nf_is_flag_check(arg) {
+            check_only = true;
+        } else if nf_is_flag_stdout(arg) {
+            to_stdout = true;
+        } else if nf_cstr_eq(arg, 45, 119, 0, 0) {
+            // -w (in-place write, default)
+            to_stdout = false;
+        } else if nf_is_flag_indent(arg) {
+            ai = ai + 1;
+            if ai < argc {
+                let v = raw_load64(argv + (ai << 3));
+                let ch = raw_load8(v);
+                if ch >= 49 && ch <= 56 && raw_load8(v + 1) == 0 {
+                    indent_width = ch - 48;
+                }
+            }
+        } else {
+            file_count = file_count + 1;
+        }
+        ai = ai + 1;
+    }
+
+    var exit_code = 0u32;
+    if file_count == 0 {
+        // Stdin -> stdout
+        if !nf_read_fd_all(0, state) {
+            exit_code = 2;
+        } else {
+            let in_buf = raw_load64(state + 32);
+            let in_len = u32_low(raw_load64(state + 48));
+            let res = nf_format_buffer(in_buf, in_len, indent_width, state);
+            if res == 2 {
+                exit_code = 2;
+            } else if res == 0 {
+                if !nf_write_all(1, in_buf, u32_pair(in_len, 0)) { exit_code = 2; }
+            } else if check_only {
+                exit_code = 1;
+            } else {
+                if !nf_write_all(1, raw_load64(state), u32_pair(raw_load32(state + 16), 0)) { exit_code = 2; }
+            }
+        }
+    } else {
+        ai = 1;
+        while ai < argc {
+            let arg = raw_load64(argv + (ai << 3));
+            if nf_is_flag_check(arg) || nf_is_flag_stdout(arg) || nf_cstr_eq(arg, 45, 119, 0, 0) {
+                ai = ai + 1;
+                continue;
+            }
+            if nf_is_flag_indent(arg) {
+                ai = ai + 2;
+                continue;
+            }
+            let is_stdin = raw_load8(arg) == 45 && raw_load8(arg + 1) == 0;
+            let read_ok = if is_stdin { nf_read_fd_all(0, state) } else { nf_read_path_all(arg, state) };
+            if !read_ok {
+                exit_code = 2;
+                ai = ai + 1;
+                continue;
+            }
+            let in_buf = raw_load64(state + 32);
+            let in_len = u32_low(raw_load64(state + 48));
+            let res = nf_format_buffer(in_buf, in_len, indent_width, state);
+            if res == 2 {
+                exit_code = 2;
+            } else if is_stdin || to_stdout {
+                let out_ptr = if res == 0 { in_buf } else { raw_load64(state) };
+                let out_len = if res == 0 { u32_pair(in_len, 0) } else { u32_pair(raw_load32(state + 16), 0) };
+                if !nf_write_all(1, out_ptr, out_len) { exit_code = 2; }
+            } else if check_only {
+                if res == 1 {
+                    let _ = nf_write_all(1, arg, nf_cstr_len(arg));
+                    raw_store8(state + 64, 10);
+                    let _ = nf_write_all(1, state + 64, 1);
+                    if exit_code == 0 { exit_code = 1; }
+                }
+            } else if res == 1 {
+                if !nf_write_path_all(arg, raw_load64(state), u32_pair(raw_load32(state + 16), 0)) {
+                    exit_code = 2;
+                }
+            }
+            ai = ai + 1;
+        }
+    }
+
+    // Release reusable buffers cleanly
+    let ob = raw_load64(state);
+    if ob != 0 { let _ = os_release(ob, raw_load64(state + 8)); }
+    let ib = raw_load64(state + 32);
+    if ib != 0 { let _ = os_release(ib, raw_load64(state + 40)); }
+    let _ = os_release(state, 4096);
+    exit_code
+}
