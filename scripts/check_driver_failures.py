@@ -59,6 +59,13 @@ def verify_wasi(engine, module, mode):
         caller["memory"].write(caller, process_args, text)
         return 0
 
+    def prestat(caller, fd, result):
+        if fd == 3:
+            number(caller, result, 0, 1)
+            number(caller, result + 4, 1, 4)
+            return 0
+        return 8
+
     def path_open(caller, directory, lookup, path, count, flags, rights, inherit, fd_flags, result):
         assert (directory, lookup, flags, rights, inherit, fd_flags) == (3, 1, 0, 2097158, 0, 0)
         assert caller["memory"].read(caller, path, path + count) == b"probe.dew"
@@ -100,8 +107,8 @@ def verify_wasi(engine, module, mode):
     def finish(_caller, status):
         raise CommandExit(status)
 
-    handlers = {"args_sizes_get": args_sizes, "args_get": args_get, "path_open": path_open,
-                "fd_filestat_get": stat, "fd_pread": pread, "fd_close": close,
+    handlers = {"args_sizes_get": args_sizes, "args_get": args_get, "fd_prestat_get": prestat,
+                "path_open": path_open, "fd_filestat_get": stat, "fd_pread": pread, "fd_close": close,
                 "fd_write": write, "proc_exit": finish}
     for binding in module.imports:
         if binding.module != "wasi_snapshot_preview1" or binding.name not in handlers:
