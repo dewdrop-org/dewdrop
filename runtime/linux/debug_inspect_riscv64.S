@@ -22,9 +22,38 @@ inspection_function dd_debug_root_enter
     ret
 inspection_end dd_debug_root_enter
 
-inspection_function dd_debug_checked_fault
+inspection_function dd_debug_thread_id
+    li a7, 178                    // gettid
+    ecall
     ret
-inspection_end dd_debug_checked_fault
+inspection_end dd_debug_thread_id
+
+inspection_function dd_debug_caller_pc
+    beqz s0, 1f
+    ld a0, 8(s0)                  // return address saved by the calling Dew routine
+    ret
+1:  li a0, 0
+    ret
+inspection_end dd_debug_caller_pc
+
+inspection_function dd_debug_frame_boundary
+    beqz s0, 1f
+    addi a0, s0, 16               // CFA of the calling Dew routine
+    ret
+1:  mv a0, sp
+    ret
+inspection_end dd_debug_frame_boundary
+
+.macro inspection_boundary name
+    inspection_function \name
+    ret
+    inspection_end \name
+.endm
+
+inspection_boundary dd_debug_checked_fault
+inspection_boundary dd_debug_task_announced
+inspection_boundary dd_debug_task_entry
+inspection_boundary dd_debug_task_completion
 
 inspection_function dd_debug_update_begin
     addi a0, a0, DEW_DEBUG_CONTEXT_PROGRESS

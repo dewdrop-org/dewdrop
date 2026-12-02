@@ -88,8 +88,9 @@ fn scan_range_proof(test: RangeTest, block_id: i64, index: i64) -> bool {
     let maximum = integer_mask(values[test.value].ty);
     if range_implies(test, 0, maximum) { return true; }
     if block_assertions[block_id] < 0 && (block_id == 0 || values[test.value].block_id == block_id) { return false; }
-    var seen = [false; MaxFunctionBlocks];
-    var pending: i64[..MaxFunctionBlocks] = [block_id];
+    var seen: bool[>..<] = [];
+    seen.resize(blocks.len, false);
+    var pending: i64[>..<] = [block_id];
     seen[block_id] = true;
     var cursor = 0;
     while cursor < pending.len {

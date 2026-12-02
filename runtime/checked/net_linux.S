@@ -37,6 +37,6 @@ dd_net_config_paths:
 .balign 8
 .globl dd_net_table
 dd_net_table:
-    .zero 4160
+    .zero 65600
 
 .section .note.GNU-stack,"",%progbits

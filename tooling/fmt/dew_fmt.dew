@@ -349,6 +349,39 @@ fn nf_same_line_space(buf: Address, prev_span: U64, cur_span: U64, kinds_and_fla
 fn nf_bit64(n: U32) -> U64 { 1u64 << u32_pair(n, 0) }
 fn nf_test64(mask: U64, n: U32) -> Bool { ((mask >> u32_pair(n, 0)) & 1u64) != 0 }
 
+// Spill stack for multiline delimiter state at nesting depths >= 128.
+// Stored at state + 56 (ml_base: Address) and state + 64 (ml_cap: U64).
+fn nf_ml_ensure(state: Address, needed: U64) -> Bool {
+    let cap = raw_load64(state + 64);
+    if needed <= cap { return true; }
+    var new_cap = if cap == 0 { 4096u64 } else { cap };
+    while new_cap < needed { new_cap = new_cap << 1; }
+    let fresh = os_reserve(new_cap);
+    if fresh == 0 || !os_commit(fresh, new_cap) { return false; }
+    let old_base = raw_load64(state + 56);
+    if old_base != 0 {
+        let _ = memcpy(fresh, old_base, cap);
+        let _ = os_release(old_base, cap);
+    }
+    raw_store64(state + 56, fresh);
+    raw_store64(state + 64, new_cap);
+    true
+}
+
+fn nf_ml_set(state: Address, idx: U32, val: U32) -> Bool {
+    if idx == 4294967295u32 { return false; }
+    let extra = u32_pair(idx - 128, 0);
+    if !nf_ml_ensure(state, extra + 1) { return false; }
+    raw_store8(raw_load64(state + 56) + extra, val);
+    true
+}
+
+fn nf_ml_get(state: Address, idx: U32) -> Bool {
+    let extra = u32_pair(idx - 128, 0);
+    if extra >= raw_load64(state + 64) { return false; }
+    raw_load8(raw_load64(state + 56) + extra) != 0
+}
+
 // Writable streaming buffer descriptor (stored in a tiny 32-byte stack/mmap state block):
 // [0] out_base (Address, 8B)
 // [8] out_cap  (U64, 8B)
@@ -487,6 +520,7 @@ fn nf_format_buffer(in_buf: Address, limit: U32, iw: U32, state: Address) -> U32
             if pending_open_idx != 4294967295u32 {
                 if pending_open_idx < 64 { ml_lo = ml_lo | nf_bit64(pending_open_idx); }
                 else if pending_open_idx < 128 { ml_hi = ml_hi | nf_bit64(pending_open_idx - 64); }
+                else if !nf_ml_set(state, pending_open_idx, 1) { return 2; }
                 indent_level = indent_level + 1;
                 pending_open_idx = 4294967295u32;
                 cont_indent = 0;
@@ -508,7 +542,7 @@ fn nf_format_buffer(in_buf: Address, limit: U32, iw: U32, state: Address) -> U32
                         let idx = nest_depth - 1 - d_off;
                         let was_ml = if idx < 64 { nf_test64(ml_lo, idx) }
                             else if idx < 128 { nf_test64(ml_hi, idx - 64) }
-                            else { false };
+                            else { nf_ml_get(state, idx) };
                         if was_ml { pop_level = pop_level + 1; }
                         d_off = d_off + 1;
                         peek_pos = peek_pos + 1;
@@ -544,6 +578,7 @@ fn nf_format_buffer(in_buf: Address, limit: U32, iw: U32, state: Address) -> U32
         if cur_is_open {
             if nest_depth < 64 { ml_lo = ml_lo & (18446744073709551615u64 ^ nf_bit64(nest_depth)); }
             else if nest_depth < 128 { ml_hi = ml_hi & (18446744073709551615u64 ^ nf_bit64(nest_depth - 64)); }
+            else if !nf_ml_set(state, nest_depth, 0) { return 2; }
             if pending_open_idx == 4294967295u32 { pending_open_idx = nest_depth; }
             nest_depth = nest_depth + 1;
             if nf_tok_is_char(in_buf, cur_s, cur_e, 123) { cont_indent = 0; }
@@ -555,7 +590,7 @@ fn nf_format_buffer(in_buf: Address, limit: U32, iw: U32, state: Address) -> U32
                 } else {
                     let was_ml = if nest_depth < 64 { nf_test64(ml_lo, nest_depth) }
                         else if nest_depth < 128 { nf_test64(ml_hi, nest_depth - 64) }
-                        else { false };
+                        else { nf_ml_get(state, nest_depth) };
                     if was_ml && indent_level > 0 { indent_level = indent_level - 1; }
                 }
             }
@@ -810,13 +845,14 @@ fn nf_print_help(scratch: Address) -> Unit {
 }
 
 // Entry point called from runtime/linux/{arch}.S `_start` with (argc, argv).
-// State page layout (64 bytes):
+// State page layout (128-byte header, followed by scratch space at +128):
 //   [0]  out_base (U64)   [8]  out_cap (U64)   [16] out_len (U32)  [20] changed (U32)
 //   [32] in_base  (U64)   [40] in_cap  (U64)   [48] in_len  (U64)
+//   [56] ml_base  (U64)   [64] ml_cap  (U64)
 export fn dd_main(argc: U64, argv: Address) -> U32 {
-    let state = os_reserve(4096);
-    if state == 0 || !os_commit(state, 4096) { return 2; }
-    let _ = memset(state, 0, 64);
+    let state = os_reserve(8192);
+    if state == 0 || !os_commit(state, 8192) { return 2; }
+    let _ = memset(state, 0, 128);
 
     var check_only = false;
     var to_stdout = false;
@@ -828,8 +864,8 @@ export fn dd_main(argc: U64, argv: Address) -> U32 {
     while ai < argc {
         let arg = raw_load64(argv + (ai << 3));
         if nf_is_flag_help(arg) {
-            nf_print_help(state + 64);
-            let _ = os_release(state, 4096);
+            nf_print_help(state + 128);
+            let _ = os_release(state, 8192);
             return 0;
         } else if nf_is_flag_check(arg) {
             check_only = true;
@@ -905,12 +941,12 @@ export fn dd_main(argc: U64, argv: Address) -> U32 {
             } else if check_only {
                 if res == 1 {
                     let _ = nf_write_all(1, arg, nf_cstr_len(arg));
-                    raw_store8(state + 64, 10);
-                    let _ = nf_write_all(1, state + 64, 1);
+                    raw_store8(state + 128, 10);
+                    let _ = nf_write_all(1, state + 128, 1);
                     if exit_code == 0 { exit_code = 1; }
                 }
             } else if res == 1 {
-                if !nf_write_path_all(arg, raw_load64(state), u32_pair(raw_load32(state + 16), 0), state + 64) {
+                if !nf_write_path_all(arg, raw_load64(state), u32_pair(raw_load32(state + 16), 0), state + 128) {
                     exit_code = 2;
                 }
             }
@@ -923,6 +959,8 @@ export fn dd_main(argc: U64, argv: Address) -> U32 {
     if ob != 0 { let _ = os_release(ob, raw_load64(state + 8)); }
     let ib = raw_load64(state + 32);
     if ib != 0 { let _ = os_release(ib, raw_load64(state + 40)); }
-    let _ = os_release(state, 4096);
+    let mb = raw_load64(state + 56);
+    if mb != 0 { let _ = os_release(mb, raw_load64(state + 64)); }
+    let _ = os_release(state, 8192);
     exit_code
 }

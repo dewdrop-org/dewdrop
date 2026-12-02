@@ -414,13 +414,16 @@ fn verified_forwarding_edge(original: InstructionNode, node: InstructionNode, in
 fn thread_empty_blocks() -> bool {
     jump_targets.resize(blocks.len, 0);
     for block_id in blocks.len { jump_targets[block_id] = block_id; }
-    var direct = [0; MaxFunctionBlocks];
+    var direct: i64[>..<] = [];
+    direct.resize(blocks.len, 0);
     for block_id in lowered_blocks {
         direct[block_id] = if block_id != 0 { forwarded_block(block_id) } else { 0 };
         if direct[block_id] != block_id { jump_targets[block_id] = -1; }
     }
-    var visited = [-1; MaxFunctionBlocks];
-    var path = [0; MaxFunctionBlocks];
+    var visited: i64[>..<] = [];
+    visited.resize(blocks.len, -1);
+    var path: i64[>..<] = [];
+    path.resize(blocks.len, 0);
     for block_id in lowered_blocks {
         var length = 0;
         var target = block_id;

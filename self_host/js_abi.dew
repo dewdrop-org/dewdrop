@@ -15,64 +15,148 @@ fn js_scalar_status(ty: U32) -> U32 {
     0
 }
 
-fn js_seen_push(seen: Words, ty: U32) -> Unit {
-    var index = 0u32;
-    while index < seen.length {
-        if seen[index] == ty { return; }
-        index = index + 1;
-    }
-    seen.push(ty);
+fn js_combine_status(a: U32, b: U32) -> U32 {
+    if (a & 1) == 0 || (b & 1) == 0 { 0u32 } else { 1u32 | ((a | b) & 2u32) }
 }
 
-// Walks the full reachable type graph (including boxed recursive back-edges)
-// iteratively without an arbitrary nesting cutoff.
-// Returns a bitmask: bit 0 = valid for wasm32-js, bit 1 = requires byte memory.
-fn js_inspect_fields(seen: Words, module: Words, fields: U32, count: U32) -> U32 {
+fn js_collect_field_edges(module: Words, fields: U32, count: U32, edges: Words, status: U32) -> U32 {
     var field = fields;
     let end = fields + count * 4;
-    var uses_bytes = 0u32;
+    var acc = status;
     while field < end {
         let ty = module[field + 2];
         if nominal_type(ty) {
-            js_seen_push(seen, ty);
+            let child = ty - 16384;
+            let cached = module[child + 17];
+            if cached != 0 {
+                acc = js_combine_status(acc, cached & 3);
+            } else {
+                edges.push(child);
+            }
         } else {
-            let status = js_scalar_status(ty);
-            if status == 0 { return 0; }
-            uses_bytes = uses_bytes | (status & 2);
+            acc = js_combine_status(acc, js_scalar_status(ty));
         }
         field = field + 4;
     }
-    1 | uses_bytes
+    acc
 }
 
+fn js_discover_shape(module: Words, shape: U32, nodes: Words, edges: Words, next_index: U32) -> U32 {
+    let id = nodes.length / 7;
+    module[shape + 18] = id;
+    let edge_start = edges.length;
+    var status = 1u32;
+    if module[shape + 3] == 3 {
+        status = js_collect_field_edges(module, module[shape + 8], module[shape + 2], edges, status);
+    } else {
+        var variant = module[shape + 8];
+        var remaining = module[shape + 2];
+        while remaining != 0 {
+            status = js_collect_field_edges(module, variant + 6, module[variant + 3], edges, status);
+            variant = module[variant + 4];
+            remaining = remaining - 1;
+        }
+    }
+    let edge_end = edges.length;
+    // 7 words per node: shape, index, low, on_stack, status, edge_cur, edge_end
+    nodes.push(shape);
+    nodes.push(next_index);
+    nodes.push(next_index);
+    nodes.push(1);
+    nodes.push(status);
+    nodes.push(edge_start);
+    nodes.push(edge_end);
+    id
+}
+
+// Walks the full reachable type graph (including boxed recursive back-edges)
+// iteratively using Tarjan's SCC algorithm and caches finalized status per
+// nominal shape in module[shape + 17] (4 | status), achieving O(V + E) total work.
+// Returns a bitmask: bit 0 = valid for wasm32-js, bit 1 = requires byte memory.
 fn js_inspect_type(module: Words, start_ty: U32) -> U32 {
     if !nominal_type(start_ty) { return js_scalar_status(start_ty); }
-    let seen_store: Array<U32> = [];
-    let seen = &seen_store;
-    seen.push(start_ty);
-    var cursor = 0u32;
-    var uses_bytes = 0u32;
-    while cursor < seen.length {
-        let ty = seen[cursor];
-        cursor = cursor + 1;
-        let shape = ty - 16384;
-        if module[shape + 3] == 3 {
-            let status = js_inspect_fields(seen, module, module[shape + 8], module[shape + 2]);
-            if status == 0 { return 0; }
-            uses_bytes = uses_bytes | (status & 2);
+    let start_shape = start_ty - 16384;
+    let initial = module[start_shape + 17];
+    if initial != 0 { return initial & 3; }
+
+    let node_buf: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let nodes = &node_buf;
+    let edge_buf: Array<U32> = [];
+    let edges = &edge_buf;
+    let dfs_buf: Array<U32> = [];
+    let dfs = &dfs_buf;
+    let tarjan_buf: Array<U32> = [];
+    let tarjan = &tarjan_buf;
+
+    var next_index = 1u32;
+    let root_id = js_discover_shape(module, start_shape, nodes, edges, next_index);
+    next_index = next_index + 1;
+    dfs.push(root_id);
+    var dfs_top = 1u32;
+    tarjan.push(root_id);
+    var tarjan_top = 1u32;
+
+    while dfs_top != 0 {
+        let u_id = dfs[dfs_top - 1];
+        let u_off = u_id * 7;
+        let cur = nodes[u_off + 5];
+        if cur < nodes[u_off + 6] {
+            nodes[u_off + 5] = cur + 1;
+            let child = edges[cur];
+            let cached = module[child + 17];
+            if cached != 0 {
+                nodes[u_off + 4] = js_combine_status(nodes[u_off + 4], cached & 3);
+            } else {
+                let v_id = module[child + 18];
+                if v_id == 0 {
+                    let new_id = js_discover_shape(module, child, nodes, edges, next_index);
+                    next_index = next_index + 1;
+                    if dfs_top == dfs.length { dfs.push(new_id); } else { dfs[dfs_top] = new_id; }
+                    dfs_top = dfs_top + 1;
+                    if tarjan_top == tarjan.length { tarjan.push(new_id); } else { tarjan[tarjan_top] = new_id; }
+                    tarjan_top = tarjan_top + 1;
+                } else if nodes[v_id * 7 + 3] != 0 {
+                    let v_idx = nodes[v_id * 7 + 1];
+                    if v_idx < nodes[u_off + 2] { nodes[u_off + 2] = v_idx; }
+                }
+            }
         } else {
-            var variant = module[shape + 8];
-            var remaining = module[shape + 2];
-            while remaining != 0 {
-                let status = js_inspect_fields(seen, module, variant + 6, module[variant + 3]);
-                if status == 0 { return 0; }
-                uses_bytes = uses_bytes | (status & 2);
-                variant = module[variant + 4];
-                remaining = remaining - 1;
+            dfs_top = dfs_top - 1;
+            if nodes[u_off + 2] == nodes[u_off + 1] {
+                var scc_status = 1u32;
+                var scan = tarjan_top;
+                while true {
+                    scan = scan - 1;
+                    let w_id = tarjan[scan];
+                    scc_status = js_combine_status(scc_status, nodes[w_id * 7 + 4]);
+                    if w_id == u_id { break; }
+                }
+                var finalize = scan;
+                while finalize < tarjan_top {
+                    let w_id = tarjan[finalize];
+                    let w_off = w_id * 7;
+                    nodes[w_off + 3] = 0;
+                    nodes[w_off + 4] = scc_status;
+                    module[nodes[w_off] + 17] = 4u32 | scc_status;
+                    finalize = finalize + 1;
+                }
+                tarjan_top = scan;
+            }
+            if dfs_top != 0 {
+                let p_id = dfs[dfs_top - 1];
+                let p_off = p_id * 7;
+                if nodes[u_off + 2] < nodes[p_off + 2] { nodes[p_off + 2] = nodes[u_off + 2]; }
+                nodes[p_off + 4] = js_combine_status(nodes[p_off + 4], nodes[u_off + 4]);
             }
         }
     }
-    1 | uses_bytes
+
+    var clear = 7u32;
+    while clear < nodes.length {
+        module[nodes[clear] + 18] = 0;
+        clear = clear + 7;
+    }
+    module[start_shape + 17] & 3
 }
 
 fn js_type_valid(module: Words, ty: U32, _nesting: U32) -> Bool {
@@ -161,17 +245,62 @@ fn js_abi_host_name(out: Words, first: U32, stop: U32) -> Unit {
     }
 }
 
-fn js_queue_type(types: Words, ty: U32) -> Unit {
-    if !owned_array(ty) && !fixed_bytes(ty) && !tuple_type(ty) && !nominal_type(ty) { return; }
-    var index = 0u32;
-    while index < types.length {
-        if types[index] == ty { return; }
-        index = index + 1;
+fn js_seen_init(seen: Words) -> Unit {
+    seen.push(0);  // count
+    seen.push(63); // mask (capacity - 1)
+    append_zero_words(seen, 64);
+}
+
+fn js_seen_grow(seen: Words) -> Unit {
+    let old_cap = seen[1] + 1;
+    let new_cap = old_cap * 2;
+    let saved_buf: Array<U32> = [];
+    let saved = &saved_buf;
+    var i = 0u32;
+    while i < old_cap {
+        let entry = seen[2 + i];
+        if entry != 0 { saved.push(entry); }
+        seen[2 + i] = 0;
+        i = i + 1;
     }
+    append_zero_words(seen, new_cap - old_cap);
+    let mask = new_cap - 1;
+    seen[1] = mask;
+    i = 0;
+    while i < saved.length {
+        let ty = saved[i];
+        let h = ty * 2654435761u32;
+        var slot = (h ^ (h >> 16)) & mask;
+        while seen[2 + slot] != 0 { slot = (slot + 1) & mask; }
+        seen[2 + slot] = ty;
+        i = i + 1;
+    }
+}
+
+fn js_queue_type(types: Words, seen: Words, ty: U32) -> Unit {
+    if !owned_array(ty) && !fixed_bytes(ty) && !tuple_type(ty) && !nominal_type(ty) { return; }
+    if seen.length == 0 { js_seen_init(seen); }
+    let mask = seen[1];
+    let h = ty * 2654435761u32;
+    var slot = (h ^ (h >> 16)) & mask;
+    while true {
+        let existing = seen[2 + slot];
+        if existing == ty { return; }
+        if existing == 0 { break; }
+        slot = (slot + 1) & mask;
+    }
+    if (seen[0] + 1) * 2 > mask + 1 {
+        js_seen_grow(seen);
+        let new_mask = seen[1];
+        slot = (h ^ (h >> 16)) & new_mask;
+        while seen[2 + slot] != 0 { slot = (slot + 1) & new_mask; }
+    }
+    seen[2 + slot] = ty;
+    seen[0] = seen[0] + 1;
     types.push(ty);
 }
 
-fn js_abi_parameters(out: Words, types: Words, module: Words, row: U32) -> Unit {
+fn js_abi_parameters(out: Words, types: Words, seen: Words, module: Words, row: U32) -> Unit {
     let arity = module[row + 2];
     js_abi_uleb(out, arity);
     var cursor = module[row + 12];
@@ -182,7 +311,7 @@ fn js_abi_parameters(out: Words, types: Words, module: Words, row: U32) -> Unit 
         js_abi_source_name(out, u32_low(name), u32_high(name));
         let ty = parameter_type(module, row, index);
         js_abi_uleb(out, ty);
-        js_queue_type(types, ty);
+        js_queue_type(types, seen, ty);
         let colon = scan_range(u32_high(name), limit);
         let skipped = type_range(u32_high(colon), limit, module, false, 0);
         cursor = u32_high(scan_range(u32_high(skipped), limit));
@@ -190,10 +319,10 @@ fn js_abi_parameters(out: Words, types: Words, module: Words, row: U32) -> Unit 
     }
     let result = module[row + 18];
     js_abi_uleb(out, result);
-    js_queue_type(types, result);
+    js_queue_type(types, seen, result);
 }
 
-fn js_abi_fields(out: Words, types: Words, module: Words, fields: U32, count: U32) -> Unit {
+fn js_abi_fields(out: Words, types: Words, seen: Words, module: Words, fields: U32, count: U32) -> Unit {
     js_abi_uleb(out, count);
     var field = fields;
     let end = fields + count * 4;
@@ -206,18 +335,18 @@ fn js_abi_fields(out: Words, types: Words, module: Words, fields: U32, count: U3
         js_abi_uleb(out, ty);
         js_abi_uleb(out, slot & 511);
         out.push(if (slot & 512) != 0 { 1u32 } else { 0u32 });
-        js_queue_type(types, ty);
+        js_queue_type(types, seen, ty);
         field = field + 4;
     }
 }
 
-fn js_abi_encode_type(out: Words, types: Words, module: Words, ty: U32) -> Unit {
+fn js_abi_encode_type(out: Words, types: Words, seen: Words, module: Words, ty: U32) -> Unit {
     js_abi_uleb(out, ty);
     if owned_array(ty) {
         out.push(1);
         let elem = array_element(ty);
         js_abi_uleb(out, elem);
-        js_queue_type(types, elem);
+        js_queue_type(types, seen, elem);
         return;
     }
     if fixed_bytes(ty) {
@@ -227,16 +356,16 @@ fn js_abi_encode_type(out: Words, types: Words, module: Words, ty: U32) -> Unit 
     }
     if tuple_type(ty) {
         out.push(3);
-        js_abi_uleb(out, tuple_words(ty));
-        let count = if ty < 8256 { 2u32 } else if ty < 8768 { 3u32 } else { 4u32 };
+        js_abi_uleb(out, tuple_words(module, ty));
+        let count = tuple_count(module, ty);
         js_abi_uleb(out, count);
         var index = 0u32;
         var slot = 0u32;
         while index < count {
-            let elem = tuple_element(ty, index);
+            let elem = tuple_element(module, ty, index);
             js_abi_uleb(out, elem);
             js_abi_uleb(out, slot);
-            js_queue_type(types, elem);
+            js_queue_type(types, seen, elem);
             slot = slot + (if is_wide(elem) { 2u32 } else { 1u32 });
             index = index + 1;
         }
@@ -247,7 +376,7 @@ fn js_abi_encode_type(out: Words, types: Words, module: Words, ty: U32) -> Unit 
         out.push(4);
         js_abi_source_name(out, module[shape], module[shape + 1]);
         js_abi_uleb(out, module[shape + 9]);
-        js_abi_fields(out, types, module, module[shape + 8], module[shape + 2]);
+        js_abi_fields(out, types, seen, module, module[shape + 8], module[shape + 2]);
         return;
     }
     out.push(5);
@@ -260,7 +389,7 @@ fn js_abi_encode_type(out: Words, types: Words, module: Words, ty: U32) -> Unit 
     while remaining != 0 {
         js_abi_source_name(out, module[variant], module[variant + 1]);
         out.push(module[variant + 2]);
-        js_abi_fields(out, types, module, variant + 6, module[variant + 3]);
+        js_abi_fields(out, types, seen, module, variant + 6, module[variant + 3]);
         variant = module[variant + 4];
         remaining = remaining - 1;
     }
@@ -276,6 +405,8 @@ fn build_js_abi_section(out: Words, module: Words, routines: Words, byte_memory:
 
     let type_list: Array<U32> = [];
     let types = &type_list;
+    let seen_buf: Array<U32> = [];
+    let seen = &seen_buf;
 
     var export_count = 0u32;
     var import_count = 0u32;
@@ -296,7 +427,7 @@ fn build_js_abi_section(out: Words, module: Words, routines: Words, byte_memory:
         let row = routines[index];
         if module[row + 3] != 2 && exposed_function(module, row) {
             js_abi_source_name(out, module[row], module[row + 1]);
-            js_abi_parameters(out, types, module, row);
+            js_abi_parameters(out, types, seen, module, row);
         }
         index = index + 1;
     }
@@ -319,7 +450,7 @@ fn build_js_abi_section(out: Words, module: Words, routines: Words, byte_memory:
                 js_abi_source_name(out, module[row], module[row + 1]);
             }
             js_abi_source_name(out, module[row], module[row + 1]);
-            js_abi_parameters(out, types, module, row);
+            js_abi_parameters(out, types, seen, module, row);
         }
         index = index + 1;
     }
@@ -329,7 +460,7 @@ fn build_js_abi_section(out: Words, module: Words, routines: Words, byte_memory:
     let tb = &type_bytes;
     var t = 0u32;
     while t < types.length {
-        js_abi_encode_type(tb, types, module, types[t]);
+        js_abi_encode_type(tb, types, seen, module, types[t]);
         t = t + 1;
     }
     js_abi_uleb(out, types.length);

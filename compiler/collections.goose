@@ -213,8 +213,15 @@ fn array_index() -> i64 {
     index
 }
 
-recursive fn read_let_tuple() -> i64 {
+let MaxLetTupleDepth = 128;
+
+fn read_let_tuple() -> i64 {
+    return read_let_tuple_depth(0);
+}
+
+recursive fn read_let_tuple_depth(depth: i64) -> i64 {
     let token = token_offset();
+    if depth >= MaxLetTupleDepth { fail(token, "product binding is nested too deeply"); }
     let id = let_patterns.len;
     let_patterns.push(LetPattern { name: token, end: id + 1, arity: 0 });
     if !accept("(") {
@@ -223,7 +230,7 @@ recursive fn read_let_tuple() -> i64 {
     }
     var count = 0;
     while !accept(")") {
-        read_let_tuple();
+        read_let_tuple_depth(depth + 1);
         count++;
         if !accept(",") { expect(")"); break; }
     }
@@ -233,8 +240,13 @@ recursive fn read_let_tuple() -> i64 {
     id
 }
 
-recursive fn bind_let_tuple(id: i64, value: i64, scope: i64) {
+fn bind_let_tuple(id: i64, value: i64, scope: i64) {
+    bind_let_tuple_depth(id, value, scope, 0);
+}
+
+recursive fn bind_let_tuple_depth(id: i64, value: i64, scope: i64, depth: i64) {
     let item = let_patterns[id];
+    if depth >= MaxLetTupleDepth { fail(item.name, "product binding is nested too deeply"); }
     if item.arity == 0 { bind_pattern(item.name, value, scope); return; }
     let ty = values[value].ty;
     if !product_type(ty) { fail(item.name, "product binding requires a product value"); }
@@ -243,7 +255,7 @@ recursive fn bind_let_tuple(id: i64, value: i64, scope: i64) {
     var child = id + 1;
     for index in form.count {
         let field = shape_fields[form.first + index];
-        bind_let_tuple(child, load_member(value, field, item.name), scope);
+        bind_let_tuple_depth(child, load_member(value, field, item.name), scope, depth + 1);
         child = let_patterns[child].end;
     }
 }

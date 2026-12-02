@@ -10,6 +10,8 @@ from itertools import repeat
 import wasmtime
 
 PAGE = 65_536
+MAX_ROOT_BYTES = 16_384 * PAGE
+MAX_OUTPUT_BYTES = 16_384 * PAGE
 ARRAYS = 80
 SCRATCH_BITS = 7
 SCRATCH_MASK = (1 << SCRATCH_BITS) - 1
@@ -161,7 +163,7 @@ class Host:
 
     def rt_reserve(self, caller, root, stride, capacity):
         tape = self.root(root)
-        if not stride or not capacity or stride * capacity > 32 * PAGE:
+        if not stride or not capacity or stride * capacity > MAX_ROOT_BYTES:
             trap("root extent overflow")
         if tape.stride and (tape.stride != stride or tape.capacity != capacity):
             trap("root layout changed")
@@ -195,7 +197,7 @@ class Host:
 
     def rt_emit(self, caller, root, index, stride):
         memory, offset = self.record(caller, root, index, stride)
-        if len(self.output) + stride > PAGE:
+        if len(self.output) + stride > MAX_OUTPUT_BYTES:
             trap("output capacity exhausted")
         self.output.extend(memory.read(caller, offset, offset + stride))
         return 0

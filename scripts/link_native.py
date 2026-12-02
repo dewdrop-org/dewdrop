@@ -332,15 +332,21 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
     os.close(fd)
     pending = Path(tmp_name)
     try:
+        # Freestanding -nostdlib Linux binaries link static ET_EXEC because
+        # runtime/linux/entries.S (.rodata .quad slots) and runtime/linux/x86_64.S
+        # (.Lmain_tls .quad) emit absolute R_*_64 relocations without a runtime
+        # self-relocator, and check_freestanding forbids PT_INTERP/PT_DYNAMIC.
+        # Explicitly pass -z noexecstack so foreign objects cannot enable an executable stack.
         if host_tls:
             wl_entry = tuple(f"-Wl,{flag}" for flag in entry)
             wl_wraps = tuple(f"-Wl,{flag}" for flag in wraps)
-            subprocess.run((args.clang, f"--target={arch}-linux-gnu", "-no-pie",
+            subprocess.run((args.clang, f"--target={arch}-linux-gnu", "-no-pie", "-Wl,-z,noexecstack",
                             f"-Wl,--build-id={build_id}", *wl_entry, *wl_wraps,
                             *objects, artifact, *providers, *foreign_objects,
                             "-lssl", "-lcrypto", "-o", pending), cwd=ROOT, check=True)
         else:
-            subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *entry, *wraps, *objects,
+            subprocess.run((args.lld, "-flavor", "gnu", "-static", "-z", "noexecstack",
+                            f"--build-id={build_id}", *entry, *wraps, *objects,
                             artifact, *providers, *foreign_objects, "-o", pending), cwd=ROOT, check=True)
         os.replace(pending, output)
     finally:
