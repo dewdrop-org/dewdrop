@@ -16,7 +16,8 @@ CHECKED = ROOT / "runtime" / "checked"
 FOUNDATION = ROOT / "runtime" / "foundation"
 DRIVER = ROOT / "runtime" / "driver"
 SHARED = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes",
-          "codecs", "url", "json", "time", "net", "http")
+          "codecs", "url", "json", "time", "net", "http",
+          "collections_hash", "collections_ordered", "collections_bits_sort")
 DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "debug_source", "debug_native", "artifact", "tape")
 CONTEXT_BYTES = 339456
 COMMAND_STRINGS = (

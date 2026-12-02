@@ -21,6 +21,7 @@ FIXTURES = ROOT / "fixtures" / "stdlib"
 LIBRARY_FILES = {
     "bytes": ("bytes", "buffers"),
     "codecs": ("url", "base64", "hex", "bytes"),
+    "collections": ("types", "swar", "btree", "bitset", "arena", "lru", "disjoint_set", "fenwick", "trie", "fast_sort", "bloom"),
     "fs": ("files", "bytes"),
     "http": ("http", "bytes"),
     "net": ("net", "bytes"),
