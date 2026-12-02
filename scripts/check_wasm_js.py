@@ -399,6 +399,49 @@ def main():
         verify_mjs.write_text(NODE_VERIFY_MJS, encoding="utf-8")
         subprocess.run(["node", str(verify_mjs)], cwd=work, check=True)
 
+        # 6. Regression: mutually recursive enum with unsupported Ref<Array<U32>> behind back-edge
+        #    must be rejected on `export fn` and omitted cleanly (no dangling type ID) on `pub fn`
+        bad_rec = work / "bad_recursive_abi.dew"
+        bad_rec.write_text(
+            "enum A { Bad(Ref<Array<U32>>); Next(B) }\n"
+            "enum B { End; Next(A) }\n"
+            "export fn echo(value: B) -> B { value }\n",
+            encoding="utf-8",
+        )
+        bad_rec_res = subprocess.run(
+            [str(compiler), "-Dtarget=wasm32-js", str(bad_rec)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        assert bad_rec_res.returncode != 0, "wasm32-js must reject unsupported Ref<Array<...>> behind recursive back-edge"
+        pub_rec = work / "pub_recursive_abi.dew"
+        pub_rec.write_text(
+            "enum A { Bad(Ref<Array<U32>>); Next(B) }\n"
+            "enum B { End; Next(A) }\n"
+            "pub fn echo(value: B) -> B { value }\n"
+            "pub fn ok() -> U32 { 7 }\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+             "--compiler", str(compiler), "-o", str(work / "pub_rec.mjs"), str(pub_rec)],
+            cwd=ROOT, check=True,
+        )
+        subprocess.run(["wasm-validate", str(work / "pub_rec.wasm")], check=True)
+
+        # 7. Regression: deeply nested structs (35 levels ending in U32) must succeed for wasm32-js
+        deep_lines = ["struct L0 { value: U32 }"]
+        for depth in range(1, 35):
+            deep_lines.append(f"struct L{depth} {{ inner: L{depth - 1} }}")
+        deep_lines.append("pub fn echo_deep(x: L34) -> L34 { x }")
+        deep_src = work / "deep_struct.dew"
+        deep_src.write_text("\n".join(deep_lines) + "\n", encoding="utf-8")
+        subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+             "--compiler", str(compiler), "-o", str(work / "deep.mjs"), str(deep_src)],
+            cwd=ROOT, check=True,
+        )
+        subprocess.run(["wasm-validate", str(work / "deep.wasm")], check=True)
+
 
 if __name__ == "__main__":
     main()
