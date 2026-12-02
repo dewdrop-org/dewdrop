@@ -290,7 +290,7 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
         raise ValueError("the callback fixture must export on_event")
 
 
-def named_providers(parts, args):
+def resolve_named_providers(parts, args):
     explicit = {}
     for namespace, file_path in getattr(args, "link_provider", ()):
         if namespace in explicit:
@@ -341,15 +341,27 @@ def named_providers(parts, args):
     return resolved, needs_libc, tuple(package_libs)
 
 
+def named_providers(parts, args):
+    return resolve_named_providers(parts, args)[0]
+
+
+def _normalize_dynamic_symbol(name):
+    base, separator, _ = name.partition("@@")
+    return base if separator else name
+
+
 def defined_symbols(path, nm):
-    def query(*extra):
+    def query(*extra, dynamic=False):
         command = (nm, *extra, "--defined-only", "--extern-only", "--just-symbol-name", path)
         result = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8")
-        return {line for line in result.stdout.splitlines() if line and not line.endswith(":")}
+        raw = (line for line in result.stdout.splitlines() if line and not line.endswith(":"))
+        return {_normalize_dynamic_symbol(line) for line in raw} if dynamic else set(raw)
 
+    if path.suffix == ".so" or ".so." in path.name:
+        return query("--dynamic", dynamic=True)
     symbols = query()
-    if not symbols and (path.suffix in (".so", ".dylib") or ".so." in path.name):
-        symbols = query("--dynamic")
+    if not symbols and path.suffix == ".dylib":
+        symbols = query("--dynamic", dynamic=True)
     return symbols
 
 
@@ -492,7 +504,7 @@ def native_link(args, work):
             raise ValueError(f"unknown Dew benchmark entry {args.bench_entry!r}")
         if functions & {"dw_main", "dw_run"}:
             raise ValueError("Dew benchmark entries require an object built with --bench")
-    providers, package_libc, package_libs = named_providers(parts, args)
+    providers, package_libc, package_libs = resolve_named_providers(parts, args)
     undef = undefined_symbols(parts)
     task_symbols = {"dd_task_spawn", "dd_task_join"}
     required_tasks = undef & task_symbols

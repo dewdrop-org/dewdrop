@@ -195,14 +195,28 @@ pub fn main() -> U32 {
         "--link-provider", "chelper", libc_a, "--allow-extern", "sysm", "--libc", "-lm", libc_dew)
     run(libc_bin, status=42)
 
-    # 4. Shared library (.so, stripped) auto-enables libc and uses llvm-nm --dynamic
+    # 4. Shared library (.so, stripped, with ELF symbol versioning @@V1 and non-default @V0)
     so_c = c_dir / "shared_c.c"
     so_c.write_text("""#include <stdint.h>
 uint32_t shared_mul(uint32_t a, uint32_t b) { return a * b; }
+uint32_t legacy_only_impl(uint32_t a) { return a + 1; }
+__asm__(".symver legacy_only_impl, legacy_only@V0");
+""", encoding="utf-8")
+    so_ver = c_dir / "shared_c.map"
+    so_ver.write_text("""V0 {
+    global:
+        legacy_only;
+};
+V1 {
+    global:
+        shared_mul;
+    local:
+        *;
+};
 """, encoding="utf-8")
     so_path = c_dir / "libshared_c.so"
     run(args.clang, f"--target={arch}-linux-gnu", "-std=c11", "-O2", "-shared", "-fPIC",
-        "-Wl,-s", so_c, "-o", so_path)
+        f"-Wl,--version-script={so_ver}", "-Wl,-s", so_c, "-o", so_path)
     so_dew = c_dir / "so_app.dew"
     so_dew.write_text("""
 extern "cshared" { fn shared_mul(a: U32, b: U32) -> U32 = "shared_mul" }
@@ -213,6 +227,19 @@ pub fn main() -> U32 { shared_mul(6, 7) }
         "--link-provider", "cshared", so_path,
         f"--link-arg=-Wl,-rpath,{c_dir}", so_dew)
     run(so_bin, status=42)
+
+    # Non-default version (@V0) must NOT match an unversioned extern symbol
+    legacy_dew = c_dir / "legacy_so.dew"
+    legacy_dew.write_text("""
+extern "cshared" { fn legacy_only(a: U32) -> U32 = "legacy_only" }
+pub fn main() -> U32 { legacy_only(41) }
+""", encoding="utf-8")
+    legacy_o = c_dir / "legacy_so.o"
+    with legacy_o.open("wb") as out:
+        run(args.compiler, f"-Dtarget={arch}", legacy_dew, stdout=out)
+    legacy_res = run(*link_native, legacy_o, c_dir / "legacy_out", "--runtime-dew", args.compiler,
+                     "--link-provider", "cshared", so_path, status=1, capture_output=True)
+    assert b"does not define required symbols: legacy_only" in legacy_res.stderr, legacy_res.stderr
 
     # 5. Locked package with dew.json "native": { "libc": true, "libs": ["m"] } (zero extra CLI flags!)
     pkg_dir = c_dir / "pkg_proj"
