@@ -438,6 +438,11 @@ def main():
         except OutputAliasesInput as error:
             parser.exit(1, f"{error}\n")
         except (OSError, ValueError, KeyError, struct.error, subprocess.CalledProcessError) as error:
+            try:
+                if not args.emit_macos_objects:
+                    args.output.unlink(missing_ok=True)
+            except OSError:
+                pass
             parser.exit(1, f"{error}\n")
 
 

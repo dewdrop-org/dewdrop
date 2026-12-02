@@ -636,6 +636,10 @@ def main():
     except OutputAliasesInput as error:
         parser.exit(1, f"{error}\n")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        try:
+            args.output.unlink(missing_ok=True)
+        except OSError:
+            pass
         parser.exit(1, f"{error}\n")
 
 
