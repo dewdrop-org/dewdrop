@@ -4,6 +4,7 @@ let ReturnLocation = 6;
 let MaxSummaryValues = 1024;
 let InlineBudget = 4;
 let InlineRowBudget = 16;
+let InlineDepthLimit = 16;
 struct ModuleCell { fact: FlowFact = FlowFact {}, first_user: i32 = -1, expression: i32 = -1 }
 struct ModuleExpression { op: u8, signed: bool, ty: i64, left: i32, right: i32 }
 var module_cells: ModuleCell[>..] = [];
@@ -18,7 +19,7 @@ var total_leaves_ready = false;
 struct InlineLeaf { op: u8 = 0, left: u8 = 0, right: u8 = 0 }
 var inline_leaves: InlineLeaf[>..<] = [];
 struct InlineStep { node: InstructionNode, ty: i64, left: i64 = -1, right: i64 = -1, call_token: i64 = -1 }
-struct InlineBody { first: i64 = 0, count: i64 = 0, result: i64 = -1, cost: i64 = 0 }
+struct InlineBody { first: i64 = 0, count: i64 = 0, result: i64 = -1, cost: i64 = 0, depth: i64 = 0 }
 var inline_steps: InlineStep[>..<] = [];
 var inline_bodies: InlineBody[>..<] = [];
 
@@ -85,21 +86,81 @@ fn inline_body_cost(id: i64) -> i64 {
     return if id < inline_bodies.len { inline_bodies[id].cost } else { 0 };
 }
 
+fn inline_body_depth(id: i64) -> i64 {
+    if !total_leaf(id) { return InlineDepthLimit + 1; }
+    if id < inline_leaves.len && inline_leaves[id].op != 0 { return 1; }
+    return if id < inline_bodies.len && inline_bodies[id].cost != 0 { inline_bodies[id].depth } else { InlineDepthLimit + 1 };
+}
+
 fn solve_inline_bodies() {
-    var changed = true;
-    while changed {
-        changed = false;
-        for body, id in inline_bodies {
-            if body.count == 0 || body.cost != 0 || !total_leaf(id) { continue; }
-            var cost = 0;
-            for row in body.first..(body.first + body.count) {
-                let node = inline_steps[row].node;
-                if node.op == Parameter || node.op == Constant { continue; }
-                let extra = if node.op == Call { inline_body_cost(node.a) } else { 1 };
-                if extra == 0 { cost = InlineBudget + 1; break; }
-                cost += extra;
+    let n = functions.len;
+    var rev_heads: i64[>..<] = [];
+    rev_heads.resize(n, -1);
+    var rev_caller: i64[>..<] = [];
+    var rev_next: i64[>..<] = [];
+    var queued: bool[>..<] = [];
+    queued.resize(inline_bodies.len, false);
+    var queue: i64[>..<] = [];
+
+    for body, id in inline_bodies {
+        if body.count == 0 || body.cost != 0 || !total_leaf(id) { continue; }
+        var needs_unresolved = false;
+        for row in body.first..(body.first + body.count) {
+            let node = inline_steps[row].node;
+            if node.op == Call {
+                let callee = node.a as i64;
+                if callee < n {
+                    rev_caller.push(id);
+                    rev_next.push(rev_heads[callee]);
+                    rev_heads[callee] = rev_caller.len - 1;
+                }
+                if inline_body_cost(callee) == 0 { needs_unresolved = true; }
             }
-            if cost <= InlineBudget { inline_bodies[id].cost = cost; changed = true; }
+        }
+        if !needs_unresolved {
+            queued[id] = true;
+            queue.push(id);
+        }
+    }
+
+    var cursor = 0;
+    while cursor < queue.len {
+        let id = queue[cursor];
+        cursor++;
+        queued[id] = false;
+        let body = inline_bodies[id];
+        if body.count == 0 || body.cost != 0 || !total_leaf(id) { continue; }
+        var cost = 0;
+        var depth = 1;
+        for row in body.first..(body.first + body.count) {
+            let node = inline_steps[row].node;
+            if node.op == Parameter || node.op == Constant { continue; }
+            if node.op == Call {
+                let callee = node.a as i64;
+                let extra = inline_body_cost(callee);
+                let callee_depth = inline_body_depth(callee);
+                if extra == 0 || callee_depth + 1 > InlineDepthLimit {
+                    cost = InlineBudget + 1;
+                    break;
+                }
+                cost += extra;
+                depth = max(depth, callee_depth + 1);
+            } else {
+                cost += 1;
+            }
+        }
+        if cost <= InlineBudget && depth <= InlineDepthLimit {
+            inline_bodies[id].cost = cost;
+            inline_bodies[id].depth = depth;
+            var edge = rev_heads[id];
+            while edge >= 0 {
+                let caller = rev_caller[edge];
+                if inline_bodies[caller].cost == 0 && !queued[caller] {
+                    queued[caller] = true;
+                    queue.push(caller);
+                }
+                edge = rev_next[edge];
+            }
         }
     }
 }

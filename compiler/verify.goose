@@ -41,26 +41,62 @@ fn verify_edge(source_block: i64, target: i64, arity: i64) {
 }
 
 fn close_dominators(sets: BlockDominance[>..<]&, links: const Predecessor[:]) {
-    let words = (sets.len + 63) >> 6;
-    var changing = true;
-    while changing {
-        changing = false;
-        for row in 1..sets.len {
-            var edge = sets[row].first_predecessor;
-            if edge < 0 { continue; }
-            var intersection = sets[links[edge].block_id].words;
+    let n = sets.len;
+    let words = (n + 63) >> 6;
+    var succ_heads: i64[>..<] = [];
+    succ_heads.resize(n, -1);
+    var succ_target: i64[>..<] = [];
+    var succ_next: i64[>..<] = [];
+    for row in 1..n {
+        var edge = sets[row].first_predecessor;
+        while edge >= 0 {
+            let pred = links[edge].block_id;
+            succ_target.push(row);
+            succ_next.push(succ_heads[pred]);
+            succ_heads[pred] = succ_target.len - 1;
             edge = links[edge].next;
-            while edge >= 0 {
-                let predecessor = links[edge];
-                for word in words { intersection[word] &= sets[predecessor.block_id].words[word]; }
-                edge = predecessor.next;
+        }
+    }
+    var queued: bool[>..<] = [];
+    queued.resize(n, false);
+    var queue: i64[>..<] = [];
+    for row in 1..n {
+        if sets[row].first_predecessor >= 0 {
+            queued[row] = true;
+            queue.push(row);
+        }
+    }
+    var cursor = 0;
+    while cursor < queue.len {
+        let row = queue[cursor];
+        cursor++;
+        queued[row] = false;
+        var edge = sets[row].first_predecessor;
+        if edge < 0 { continue; }
+        var intersection = sets[links[edge].block_id].words;
+        edge = links[edge].next;
+        while edge >= 0 {
+            let predecessor = links[edge];
+            for word in words { intersection[word] &= sets[predecessor.block_id].words[word]; }
+            edge = predecessor.next;
+        }
+        intersection[row >> 6] |= (1 as u64) << (row & 63);
+        var changed = false;
+        for word in words {
+            if sets[row].words[word] != intersection[word] {
+                sets[row].words[word] = intersection[word];
+                changed = true;
             }
-            intersection[row >> 6] |= (1 as u64) << (row & 63);
-            for word in words {
-                if sets[row].words[word] != intersection[word] {
-                    sets[row].words[word] = intersection[word];
-                    changing = true;
+        }
+        if changed {
+            var se = succ_heads[row];
+            while se >= 0 {
+                let target = succ_target[se];
+                if !queued[target] {
+                    queued[target] = true;
+                    queue.push(target);
                 }
+                se = succ_next[se];
             }
         }
     }

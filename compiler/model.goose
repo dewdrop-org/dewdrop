@@ -431,6 +431,7 @@ fn abi_signature(routine: Signature) -> Signature {
 
 fn add_value(ty: i64, block_id: i64, definition: i64) -> i64 {
     let id = values.len;
+    invariant(id < 0x7fffffff);
     values.push(Value { ty: ty, block_id: block_id, definition: definition });
     id
 }
@@ -459,11 +460,19 @@ fn append_instruction(op: i64, ty: i64, args: i64[:], a: i64, b: i64, token: i64
     var second = b;
     var third = edge_count;
     if pooled_operands(op) {
+        if inputs.len + args.len > 0xffffffff { fail(token, "function exceeds packed IR operand limit"); }
         third = inputs.len;
-        for arg in args { inputs.push(arg as u32); }
+        for arg in args {
+            if arg < 0 || arg > 0xffffffff { fail(token, "function exceeds packed IR operand limit"); }
+            inputs.push(arg as u32);
+        }
     } else if args.len != 0 {
         third = args[0];
         if args.len == 2 { second = args[1]; }
+    }
+    if a < 0 || a > 0xffffffff || second < 0 || second > 0xffffffff || third < 0 || third > 0xffffffff ||
+       out >= 0x7fffffff {
+        fail(token, "function exceeds packed IR limits");
     }
     tape.push(InstructionNode {
         op: op as u8, count: args.len as u8, a: a as u32, b: second as u32, c: third as u32
