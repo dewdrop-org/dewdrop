@@ -45,7 +45,7 @@ fn reuse_expression(expressions: dictionary<ExpressionKey, i64>&, added: Express
 }
 
 fn dominates(origin: i64, target: i64) -> bool {
-    return dominators[target].words[origin >> 6] & (1 as u64) << (origin & 63) != 0;
+    return dom_bit(dominator_words[..], dominator_stride, target, origin);
 }
 
 fn immutable_byte_read(node: InstructionNode) -> bool {
@@ -89,13 +89,17 @@ fn word_alias(node: InstructionNode) -> i64 {
 }
 
 fn plan_dominating_aliases() {
-    var first_child = [-1; MaxFunctionBlocks];
-    var next_sibling = [-1; MaxFunctionBlocks];
+    let n = blocks.len;
+    var first_child: i64[>..<] = [];
+    first_child.resize(n, -1);
+    var next_sibling: i64[>..<] = [];
+    next_sibling.resize(n, -1);
     for block_id in lowered_blocks {
         if block_id == 0 { continue; }
         var parent = 0;
-        for word in (blocks.len + 63) >> 6 {
-            var ancestors = dominators[block_id].words[word];
+        let row_base = block_id * dominator_stride;
+        for word in dominator_stride {
+            var ancestors = dominator_words[row_base + word];
             while ancestors != 0 {
                 let candidate = word * 64 + ctz(ancestors);
                 ancestors &= ancestors - 1;
@@ -109,8 +113,9 @@ fn plan_dominating_aliases() {
     }
     var expressions = dictionary<ExpressionKey, i64> {};
     var added: ExpressionKey[>..<] = [];
-    var starts = [0; MaxFunctionBlocks];
-    var pending: i64[..MaxFunctionBlocks * 2] = [0];
+    var starts: i64[>..<] = [];
+    starts.resize(n, 0);
+    var pending: i64[>..<] = [0];
     while pending.len > 0 {
         let event = pending[pending.len - 1];
         pending.pop();

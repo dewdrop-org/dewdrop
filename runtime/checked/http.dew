@@ -1,10 +1,74 @@
-// One releasable scratch page per request. The reader's first 32 bytes
-// contain the platform socket, followed by start/end at 32/36 and response
-// framing at 40/48. Address parsing uses 52 bytes at 64. The method, request
-// fields and formatting buffer start at 128, 160 and 256 respectively.
-// A decimal formatting cell at 768 follows the 512-byte header buffer.
-// The URI, transfer buffer and line buffer each occupy 8192 bytes starting
-// at 1024, 9216 and 17408.
+// One releasable 256 KiB scratch buffer per request. The reader's first 32
+// bytes contain the platform socket, followed by start/end at 32/36, response
+// framing at 40/48, and a decimal scratch cell at 56. Address parsing uses 52
+// bytes at 64, and the monotonic request deadline sits at 120. The 128-byte
+// method buffer starts at 128, request fields at 256, separator/CRLF at 280,
+// and the 2048-byte request header buffer at 512 (with decimal cell at 2560).
+// The 8192-byte transfer buffer sits at 4096, the 65536-byte URI buffer at
+// 16384, and the 65536-byte line buffer at 81920.
+fn http_deadline_init() -> U64 {
+    let now = ds_monotonic_nanos();
+    if now == 18446744073709551615u64 || now >= 18446744073709551615u64 - 30000000000u64 {
+        return 18446744073709551615u64;
+    }
+    now + 30000000000u64
+}
+
+fn http_deadline_expired(reader: Address) -> Bool {
+    let deadline = raw_load64(reader + 120);
+    if deadline == 18446744073709551615u64 { return false; }
+    let now = ds_monotonic_nanos();
+    now == 18446744073709551615u64 || now >= deadline
+}
+
+#feature(os == "linux")
+fn http_tcp_connect(reader: Address, ip: U32, port: U32) -> Bool {
+    linux_tcp_connect_deadline(reader, ip, port, raw_load64(reader + 120))
+}
+
+#feature(os != "linux")
+fn http_tcp_connect(reader: Address, ip: U32, port: U32) -> Bool {
+    if http_deadline_expired(reader) { return false; }
+    tcp_connect(reader, ip, port) && !http_deadline_expired(reader)
+}
+
+#feature(os == "linux")
+fn http_tcp_read(reader: Address, out: Address, count: U32) -> U32 {
+    linux_tcp_read_deadline(reader, out, count, raw_load64(reader + 120))
+}
+
+#feature(os != "linux")
+fn http_tcp_read(reader: Address, out: Address, count: U32) -> U32 {
+    if http_deadline_expired(reader) { return 4294967295u32; }
+    let n = tcp_read(reader, out, count);
+    if http_deadline_expired(reader) { return 4294967295u32; }
+    n
+}
+
+#feature(os == "linux")
+fn http_tcp_write(reader: Address, input: Address, count: U32) -> U32 {
+    linux_tcp_write_deadline(reader, input, count, raw_load64(reader + 120))
+}
+
+#feature(os != "linux")
+fn http_tcp_write(reader: Address, input: Address, count: U32) -> U32 {
+    if http_deadline_expired(reader) { return 4294967295u32; }
+    let n = tcp_write(reader, input, count);
+    if http_deadline_expired(reader) { return 4294967295u32; }
+    n
+}
+
+fn http_write_all(reader: Address, input: Address, count: U32) -> Bool {
+    var sent = 0u32;
+    while sent < count {
+        if http_deadline_expired(reader) { return false; }
+        let written = http_tcp_write(reader, input + u32_pair(sent, 0), count - sent);
+        if written == 0 || written > count - sent { return false; }
+        sent = sent + written;
+    }
+    true
+}
+
 fn http_token(byte: U32) -> Bool {
     if byte - 48 < 10 || (byte | 32) - 97 < 26 { return true; }
     match byte {
@@ -40,10 +104,11 @@ fn http_find_byte(base: Address, count: U32, byte: U32) -> U32 {
 }
 
 fn http_available(reader: Address) -> U32 {
+    if http_deadline_expired(reader) { return 4294967295u32; }
     let first = raw_load32(reader + 32);
     let end = raw_load32(reader + 36);
     if first != end { return end - first; }
-    let count = tcp_read(reader, reader + 9216, 8192);
+    let count = http_tcp_read(reader, reader + 4096, 8192);
     if count > 8192 { return 4294967295u32; }
     raw_store32(reader + 32, 0);
     raw_store32(reader + 36, count);
@@ -51,14 +116,14 @@ fn http_available(reader: Address) -> U32 {
 }
 
 fn http_read_line(reader: Address) -> U32 {
-    let line = reader + 17408;
+    let line = reader + 81920;
     var used = 0u32;
-    while used < 8192 {
+    while used < 65536 {
         let count = http_available(reader);
         if count == 0 || count == 4294967295u32 { return 4294967295u32; }
         let first = raw_load32(reader + 32);
-        let input = reader + 9216 + u32_pair(first, 0);
-        let scan = if count < 8192 - used { count } else { 8192 - used };
+        let input = reader + 4096 + u32_pair(first, 0);
+        let scan = if count < 65536 - used { count } else { 65536 - used };
         let newline = http_find_byte(input, scan, 10);
         let found = newline != scan;
         let copied = if found { newline + 1 } else { scan };
@@ -78,13 +143,14 @@ fn http_read_line(reader: Address) -> U32 {
 fn http_read_body(reader: Address, out: Address, count: U32, exact: Bool) -> Bool {
     var remaining = count;
     while remaining != 0 || !exact {
+        if http_deadline_expired(reader) { return false; }
         let available = http_available(reader);
         if available == 4294967295u32 { return false; }
         if available == 0 { return !exact; }
         if !exact && available > remaining { return false; }
         let consumed = if available < remaining { available } else { remaining };
         let first = raw_load32(reader + 32);
-        if !net_append_to_slot(out, reader + 9216 + u32_pair(first, 0), consumed) { return false; }
+        if !net_append_to_slot(out, reader + 4096 + u32_pair(first, 0), consumed) { return false; }
         raw_store32(reader + 32, first + consumed);
         remaining = remaining - consumed;
     }
@@ -143,7 +209,7 @@ fn http_header_name(line: Address, count: U32) -> U32 {
 fn http_header_space(byte: U32) -> Bool { byte == 32 || byte == 9 }
 
 fn http_read_headers(reader: Address, out: Address) -> U32 {
-    let line = reader + 17408;
+    let line = reader + 81920;
     let count = http_read_line(reader);
     if count == 4294967295u32 || count < 13 { return 0; }
     let prefix = raw_load64(line);
@@ -155,14 +221,15 @@ fn http_read_headers(reader: Address, out: Address) -> U32 {
     if hundreds == 0 || hundreds > 5 || tens > 9 || units > 9 { return 0; }
     if raw_load8(line + 12) != 32 || !http_value_bytes(line + 13, count - 13) { return 0; }
     let status = hundreds * 100 + tens * 10 + units;
-    let crlf = reader + 184;
+    let crlf = reader + 280;
     raw_store8(crlf, 13);
     raw_store8(crlf + 1, 10);
 
     var flags = 0u32;
-    var budget = 65536u32;
+    var budget = 262144u32;
     var done = false;
     while !done {
+        if http_deadline_expired(reader) { return 0; }
         let bytes = http_read_line(reader);
         if bytes == 4294967295u32 || bytes + 2 > budget { return 0; }
         budget = budget - bytes - 2;
@@ -220,9 +287,10 @@ fn http_chunk_count(line: Address, count: U32) -> U64 {
 }
 
 fn http_read_trailers(reader: Address) -> Bool {
-    let line = reader + 17408;
-    var budget = 65536u32;
+    let line = reader + 81920;
+    var budget = 262144u32;
     while true {
+        if http_deadline_expired(reader) { return false; }
         let bytes = http_read_line(reader);
         if bytes == 4294967295u32 || bytes + 2 > budget || !http_value_bytes(line, bytes) { return false; }
         if bytes == 0 { return true; }
@@ -233,9 +301,10 @@ fn http_read_trailers(reader: Address) -> Bool {
 }
 
 fn http_read_chunked(reader: Address, out: Address, limit: U32) -> Bool {
-    let line = reader + 17408;
+    let line = reader + 81920;
     var remaining = limit;
     while true {
+        if http_deadline_expired(reader) { return false; }
         let bytes = http_read_line(reader);
         if bytes == 4294967295u32 || !http_value_bytes(line, bytes) { return false; }
         let chunk = http_chunk_count(line, bytes);
@@ -257,7 +326,7 @@ fn http_response(reader: Address, headers: Address, out: Address, skip_body: Boo
     }
     if status == 0 || skip_body || status == 204 || status == 205 || status == 304 { return status; }
     let flags = raw_load32(reader + 40);
-    let limit = raw_load32(reader + 176);
+    let limit = raw_load32(reader + 272);
     var complete = false;
     if flags == 2 {
         complete = http_read_chunked(reader, out, limit);
@@ -288,11 +357,10 @@ fn http_write_decimal(out: Address, value: U32) -> U32 {
 }
 
 fn http_request_header(out: Address, authority: Address, authority_bytes: U32, body_bytes: U32) -> U32 {
-    // The reference limits this request suffix to a 512-byte buffer.
-    let decimal = out + 512;
+    let decimal = out + 2048;
     let digits = http_write_decimal(decimal, body_bytes);
+    if authority_bytes > 2048u32 - 58u32 - digits { return 0; }
     let count = 58u32 + authority_bytes + digits;
-    if count > 512 { return 0; }
     raw_store64(out, 3328493621662205984u64); // " HTTP/1."
     raw_store64(out + 8, 4212118473285438769u64); // "1\r\nHost:"
     raw_store8(out + 16, 32);
@@ -310,22 +378,22 @@ fn http_request_header(out: Address, authority: Address, authority_bytes: U32, b
 }
 
 fn http_send_body(socket: Address, slot: Address, count: U32) -> Bool {
-    let buffer = socket + 9216;
+    let buffer = socket + 4096;
     var at = 0u32;
     while at < count {
         let remaining = count - at;
         let chunk = if remaining < 8192 { remaining } else { 8192u32 };
         net_pack_bytes(slot, at, buffer, chunk);
-        if !net_write_all(socket, buffer, chunk) { return false; }
+        if !http_write_all(socket, buffer, chunk) { return false; }
         at = at + chunk;
     }
     true
 }
 
 fn http_send(socket: Address, method_bytes: U32, input: Address, input_bytes: U32) -> Bool {
-    let uri = socket + 1024;
+    let uri = socket + 16384;
     let ranges = socket + 64;
-    let header = socket + 256;
+    let header = socket + 512;
     let authority_first = raw_load32(ranges + 8);
     let authority_last = raw_load32(ranges + 12);
     let header_bytes = http_request_header(header, uri + u32_pair(authority_first, 0),
@@ -335,19 +403,19 @@ fn http_send(socket: Address, method_bytes: U32, input: Address, input_bytes: U3
     let path_last = raw_load32(ranges + 28);
     let query_last = raw_load32(ranges + 36);
     let end = if query_last == 4294967295u32 { path_last } else { query_last };
-    let separator = socket + 184;
+    let separator = socket + 280;
     raw_store8(separator, 32);
     raw_store8(separator + 1, 47);
-    net_write_all(socket, socket + 128, method_bytes) && net_write_all(socket, separator, 1) &&
-        (path_first != path_last || net_write_all(socket, separator + 1, 1)) &&
-        net_write_all(socket, uri + u32_pair(path_first, 0), end - path_first) &&
-        net_write_all(socket, header, header_bytes) && http_send_body(socket, input, input_bytes)
+    http_write_all(socket, socket + 128, method_bytes) && http_write_all(socket, separator, 1) &&
+        (path_first != path_last || http_write_all(socket, separator + 1, 1)) &&
+        http_write_all(socket, uri + u32_pair(path_first, 0), end - path_first) &&
+        http_write_all(socket, header, header_bytes) && http_send_body(socket, input, input_bytes)
 }
 
 fn http_exchange(socket: Address, method_bytes: U32, input: Address, input_bytes: U32) -> U32 {
     if !http_send(socket, method_bytes, input, input_bytes) { return 0; }
-    let headers = borrowed_slot(raw_load64(socket + 160));
-    let out = borrowed_slot(raw_load64(socket + 168));
+    let headers = borrowed_slot(raw_load64(socket + 256));
+    let out = borrowed_slot(raw_load64(socket + 264));
     let header_start = raw_load32(headers);
     let body_start = raw_load32(out);
     let head = method_bytes == 4 && raw_load32(socket + 128) == 1145128264u32; // HEAD
@@ -395,7 +463,8 @@ fn http_decode_host(src: Address, count: U32, out: Address) -> U32 {
 }
 
 fn http_request_page(page: Address, uri_slot: Address, verb_slot: Address, input: U64) -> U32 {
-    let uri = page + 1024;
+    raw_store64(page + 120, http_deadline_init());
+    let uri = page + 16384;
     let uri_bytes = raw_load32(uri_slot);
     let ranges = page + 64;
     net_pack_bytes(uri_slot, 0, uri, uri_bytes);
@@ -414,10 +483,10 @@ fn http_request_page(page: Address, uri_slot: Address, verb_slot: Address, input
         raw_load16(method + 4) == 17221u32 && raw_load8(method + 6) == 84 { return 0; }
     let body = borrowed_slot(input);
     let body_bytes = raw_load32(body);
-    if body_bytes > 67108864 { return 0; }
+    if body_bytes > 1073741824 { return 0; }
     let host_first = raw_load32(ranges + 16);
     let host_last = raw_load32(ranges + 20);
-    let decoded_host = page + 9216;
+    let decoded_host = page + 4096;
     let decoded_len = http_decode_host(uri + u32_pair(host_first, 0), host_last - host_first, decoded_host);
     if decoded_len == 4294967295u32 { return 0; }
     let ip = net_resolve_host(decoded_host, decoded_len);
@@ -426,7 +495,7 @@ fn http_request_page(page: Address, uri_slot: Address, verb_slot: Address, input
     let port = if selected_port == 4294967295u32 { 80u32 } else { selected_port };
     if port == 0 { return 0; }
     memset(page, 0, 48);
-    if !tcp_connect(page, u32_low(ip), port) { return 0; }
+    if !http_tcp_connect(page, u32_low(ip), port) { return 0; }
     let status = http_exchange(page, method_bytes, body, body_bytes);
     tcp_close(page);
     status
@@ -435,16 +504,16 @@ fn http_request_page(page: Address, uri_slot: Address, verb_slot: Address, input
 export fn ds_http_request(address: U64, method: U64, input: U64, headers: U64, output: U64, limit: U32) -> U32 {
     if !tcp_supported() || headers == output { return 0; }
     let uri = borrowed_slot(address);
-    if raw_load32(uri) > 8192 { return 0; }
+    if raw_load32(uri) > 65536 { return 0; }
     let verb = borrowed_slot(method);
     let verb_bytes = raw_load32(verb);
-    if verb_bytes == 0 || verb_bytes > 32 { return 0; }
-    let page = checked_take_scratch(65536);
+    if verb_bytes == 0 || verb_bytes > 128 { return 0; }
+    let page = checked_take_scratch(262144);
     if page == 0 { return 0; }
-    raw_store64(page + 160, headers);
-    raw_store64(page + 168, output);
-    raw_store32(page + 176, limit);
+    raw_store64(page + 256, headers);
+    raw_store64(page + 264, output);
+    raw_store32(page + 272, limit);
     let status = http_request_page(page, uri, verb, input);
-    checked_release_scratch(page, 65536, 0);
+    checked_release_scratch(page, 262144, 0);
     status
 }

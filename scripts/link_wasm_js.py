@@ -219,6 +219,21 @@ def js_ident(name, fallback="arg", reserved=JS_RESERVED):
     return cleaned or fallback
 
 
+def js_param_names(params):
+    used = set()
+    names = []
+    for i, p in enumerate(params):
+        base = js_ident(p["name"], f"arg{i}")
+        candidate = base
+        suffix = 1
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        used.add(candidate)
+        names.append(candidate)
+    return names
+
+
 def assign_ts_type_names(types):
     used = set(TS_TYPE_RESERVED)
     raw_counts = {}
@@ -533,8 +548,8 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     else:
         js.append("export async function instantiate(options = {}) {")
         js.append("  const isOpt = options && typeof options === 'object' && !(options instanceof URL) && !(options instanceof ArrayBuffer) && !ArrayBuffer.isView(options) && !(options instanceof WebAssembly.Module) && (typeof Response === 'undefined' || !(options instanceof Response));")
-        js.append("  const source = isOpt ? options.source : options;")
-        js.append("  const imports = (isOpt ? options.imports : undefined) ?? {};")
+        js.append("  const source = isOpt ? (Object.hasOwn(options, 'source') ? options.source : undefined) : options;")
+        js.append("  const imports = (isOpt && Object.hasOwn(options, 'imports') ? options.imports : undefined) ?? {};")
 
     js.append("  let rt = null;")
     js.append("  let trapBuffer = '';")
@@ -738,17 +753,22 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     js.append("    },")
 
     for ns, members in import_groups.items():
-        source_expr = f"(imports[{json.dumps(ns)}] ?? {ext_var[ns]})" if ns in ext_var else f"imports[{json.dumps(ns)}]"
-        js.append(f"    {json.dumps(ns)}: {{")
+        ns_lit = json.dumps(ns)
+        own_ns = f"(imports != null && typeof imports === 'object' && Object.hasOwn(imports, {ns_lit}) ? imports[{ns_lit}] : undefined)"
+        source_expr = f"({own_ns} ?? {ext_var[ns]})" if ns in ext_var else own_ns
+        ns_key = f"[{ns_lit}]" if ns == "__proto__" else ns_lit
+        js.append(f"    {ns_key}: {{")
         for imp in members:
+            field_lit = json.dumps(imp["field"])
             ret_agg = is_aggregate(imp["result"], types)
             raw_params = [f"__p{i}" for i in range(len(imp["params"]))]
             if ret_agg:
                 raw_params.append("__retDest")
-            js.append(f"      {json.dumps(imp['field'])}({', '.join(raw_params)}) {{")
+            js.append(f"      {field_lit}({', '.join(raw_params)}) {{")
             js.append(f"        const __ns = {source_expr};")
-            js.append(f"        const __fn = __ns?.[{json.dumps(imp['field'])}];")
-            js.append(f"        if (typeof __fn !== 'function') throw new TypeError(`Missing Dew extern {ns}.{imp['field']}`);")
+            js.append(f"        const __fn = __ns != null && (typeof __ns === 'object' || typeof __ns === 'function') && Object.hasOwn(__ns, {field_lit}) ? __ns[{field_lit}] : undefined;")
+            missing_msg = json.dumps(f"Missing Dew extern {ns}.{imp['field']}")
+            js.append(f"        if (typeof __fn !== 'function') throw new TypeError({missing_msg});")
             hoisted_args = [hoist_value_expr(p["type"], f"__p{i}") for i, p in enumerate(imp["params"])]
             if SCALAR_TYPES.get(imp["result"]) == "Unit":
                 js.append(f"        __fn({', '.join(hoisted_args)});")
@@ -776,13 +796,14 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     js.append("  return {")
     js.append("    memory: rt.memory,")
     for exp in abi["exports"]:
-        pnames = [js_ident(p["name"], f"arg{i}") for i, p in enumerate(exp["params"])]
+        pnames = js_param_names(exp["params"])
         ret_agg = is_aggregate(exp["result"], types)
         prop_name = exp["name"] if is_plain_js_ident(exp["name"]) else json.dumps(exp["name"])
         js.append(f"    {prop_name}({', '.join(pnames)}) {{")
         js.append("      const __saved = rt.__dew_js_enter();")
         if has_bytes:
             js.append("      const __bytesMark = bytesTop;")
+        js.append("      let __failed = true;")
         js.append("      try {")
         lowered_args = [lower_value_expr(p["type"], pname) for p, pname in zip(exp["params"], pnames)]
         if ret_agg:
@@ -795,13 +816,17 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         call_expr = f"rt[{json.dumps(exp['name'])}]({', '.join(lowered_args)})"
         if SCALAR_TYPES.get(exp["result"]) == "Unit":
             js.append(f"        {call_expr};")
+            js.append("        __failed = false;")
         else:
             js.append(f"        const __raw = {call_expr};")
-            js.append(f"        return {hoist_value_expr(exp['result'], '__raw')};")
+            js.append(f"        const __out = {hoist_value_expr(exp['result'], '__raw')};")
+            js.append("        __failed = false;")
+            js.append("        return __out;")
         js.append("      } finally {")
         if has_bytes:
             js.append("        bytesTop = __bytesMark;")
-        js.append("        rt.__dew_js_leave(__saved);")
+        js.append("        if (__failed) { try { rt.__dew_js_leave(__saved); } catch {} }")
+        js.append("        else { rt.__dew_js_leave(__saved); }")
         js.append("      }")
         js.append("    },")
     js.append("  };")
@@ -866,9 +891,10 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
             opt = "?" if ns in static_imports else ""
             dts.append(f"  {json.dumps(ns)}{opt}: {{")
             for imp in members:
+                pnames = js_param_names(imp["params"])
                 pstr = ", ".join(
-                    f"{js_ident(p['name'], f'arg{i}')}: {ts_type(p['type'], types, ts_names)}"
-                    for i, p in enumerate(imp["params"])
+                    f"{pname}: {ts_type(p['type'], types, ts_names)}"
+                    for pname, p in zip(pnames, imp["params"])
                 )
                 rstr = ts_type(imp["result"], types, ts_names, input_pos=True)
                 dts.append(f"    {json.dumps(imp['field'])}({pstr}): {rstr};")
@@ -879,9 +905,10 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
     dts.append("export interface DewExports {")
     dts.append("  readonly memory: WebAssembly.Memory;")
     for exp in abi["exports"]:
+        pnames = js_param_names(exp["params"])
         pstr = ", ".join(
-            f"{js_ident(p['name'], f'arg{i}')}: {ts_type(p['type'], types, ts_names, input_pos=True)}"
-            for i, p in enumerate(exp["params"])
+            f"{pname}: {ts_type(p['type'], types, ts_names, input_pos=True)}"
+            for pname, p in zip(pnames, exp["params"])
         )
         rstr = ts_type(exp["result"], types, ts_names)
         prop_name = exp["name"] if is_plain_js_ident(exp["name"]) else json.dumps(exp["name"])

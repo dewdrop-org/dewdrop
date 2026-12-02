@@ -10,7 +10,10 @@ from dwarf_elf import materialize_dwarf
 
 
 C_FLAGS = ("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-fno-stack-protector")
-LINK_FLAGS = ("-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none")
+# Static ET_EXEC is required while runtime/linux/entries.S and x86_64.S emit
+# absolute .quad relocations without a -nostdlib self-relocator (and
+# check_freestanding forbids PT_INTERP/PT_DYNAMIC); enforce NX stack explicitly.
+LINK_FLAGS = ("-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none", "-Wl,-z,noexecstack")
 CALLBACK_HOST = ("scripts/native_callback_host.c", "scripts/native_probe.S")
 REGISTER_HOST = "scripts/native_register_host.c"
 COMPILER_HOT_PATHS = (

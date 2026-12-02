@@ -192,5 +192,5 @@ win_unframe
 .p2align 3
 .globl dh_wide_path
 dh_wide_path:
-    .zero 8192
+    .zero 65536
 #endif

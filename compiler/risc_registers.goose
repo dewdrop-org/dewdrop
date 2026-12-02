@@ -23,6 +23,12 @@ var risc_last_call: i64[>..<] = [];
 var risc_call_prefix: i64[>..<] = [];
 var risc_path_cache = dictionary<RiscPathKey, i64> {};
 var risc_path_summaries: RiscPathSummary[>..<] = [];
+var risc_idom: i64[>..<] = [];
+var risc_dom_depth: i64[>..<] = [];
+var risc_step_summary: RiscPathSummary[>..<] = [];
+var risc_lift_up: i64[>..<] = [];
+var risc_lift_agg: RiscPathSummary[>..<] = [];
+var risc_lift_levels = 0;
 var risc_saved_fp: i64[>..<] = [];
 var risc_saved: i64[>..<] = [];
 var risc_frame = 0;
@@ -74,13 +80,208 @@ fn risc_add_predecessor(block_id: i64, target: i64) {
     risc_predecessors.push(RiscPredecessor { block_id: block_id, next: head });
 }
 
+fn risc_prepare_path_index() {
+    let n = blocks.len;
+    risc_idom.resize(0);
+    risc_idom.resize(n, -1);
+    risc_dom_depth.resize(0);
+    risc_dom_depth.resize(n, 0);
+    risc_step_summary.resize(0);
+    risc_step_summary.resize(n, RiscPathSummary {});
+    risc_lift_up.resize(0);
+    risc_lift_agg.resize(0);
+    risc_lift_levels = 0;
+    if n == 0 { return; }
+
+    var rpo_num: i64[>..<] = [];
+    rpo_num.resize(n, -1);
+    var rpo_order: i64[>..<] = [];
+    var visit: i64[>..<] = [];
+    visit.resize(n, 0);
+    var stack: i64[>..<] = [0];
+    var postorder: i64[>..<] = [];
+    while stack.len > 0 {
+        let u = stack[stack.len - 1];
+        if visit[u] == 0 {
+            visit[u] = 1;
+            let item = blocks[u];
+            if item.first >= 0 && item.end > item.first {
+                let tail = emitted_node(item.end - 1);
+                if tail.op == Jump {
+                    if visit[tail.a] == 0 { stack.push(tail.a); }
+                } else if tail.op == Branch {
+                    if visit[tail.b] == 0 { stack.push(tail.b); }
+                    if visit[tail.a] == 0 { stack.push(tail.a); }
+                }
+            }
+        } else {
+            stack.pop();
+            if visit[u] == 1 {
+                visit[u] = 2;
+                postorder.push(u);
+            }
+        }
+    }
+    for idx in postorder.len {
+        let b = postorder[postorder.len - 1 - idx];
+        rpo_num[b] = idx;
+        rpo_order.push(b);
+    }
+    if rpo_order.len == 0 { return; }
+
+    risc_idom[0] = 0;
+    var changed = true;
+    while changed {
+        changed = false;
+        for pos in 1..rpo_order.len {
+            let b = rpo_order[pos];
+            var new_idom = -1;
+            var edge = risc_predecessor_heads[b];
+            while edge >= 0 {
+                let p = risc_predecessors[edge].block_id;
+                edge = risc_predecessors[edge].next;
+                if risc_idom[p] < 0 { continue; }
+                if new_idom < 0 { new_idom = p; }
+                else {
+                    var f1 = p;
+                    var f2 = new_idom;
+                    while f1 != f2 {
+                        while rpo_num[f1] > rpo_num[f2] { f1 = risc_idom[f1]; }
+                        while rpo_num[f2] > rpo_num[f1] { f2 = risc_idom[f2]; }
+                    }
+                    new_idom = f1;
+                }
+            }
+            if new_idom >= 0 && risc_idom[b] != new_idom {
+                risc_idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    for pos in 1..rpo_order.len {
+        let b = rpo_order[pos];
+        if risc_idom[b] >= 0 { risc_dom_depth[b] = risc_dom_depth[risc_idom[b]] + 1; }
+    }
+
+    var seen_stamp: i64[>..<] = [];
+    seen_stamp.resize(n, 0);
+    var stamp = 0;
+    var pending: i64[>..<] = [];
+    var step_ready: bool[>..<] = [];
+    step_ready.resize(n, false);
+    let inner_count = if rpo_order.len > 1 { rpo_order.len - 1 } else { 0 };
+    for rev in inner_count {
+        let u = rpo_order[rpo_order.len - 1 - rev];
+        let idom_u = risc_idom[u];
+        if idom_u < 0 { continue; }
+        var result = RiscPathSummary {};
+        stamp++;
+        pending.resize(0);
+        var edge = risc_predecessor_heads[u];
+        while edge >= 0 {
+            let source = risc_predecessors[edge].block_id;
+            if seen_stamp[source] != stamp {
+                seen_stamp[source] = stamp;
+                pending.push(source);
+            }
+            edge = risc_predecessors[edge].next;
+        }
+        var cursor = 0;
+        while cursor < pending.len {
+            let w = pending[cursor];
+            cursor++;
+            if w == idom_u { result.reaches_definition = true; continue; }
+            result.last = max(result.last, blocks[w].end - 1);
+            if risc_first_call[w] >= 0 { result.across_call = true; }
+            if w == u { continue; }
+            let idom_w = risc_idom[w];
+            if idom_w >= 0 && idom_w != idom_u && step_ready[w] {
+                let sub = risc_step_summary[w];
+                result.last = max(result.last, sub.last);
+                if sub.across_call { result.across_call = true; }
+                if seen_stamp[idom_w] != stamp {
+                    seen_stamp[idom_w] = stamp;
+                    pending.push(idom_w);
+                }
+            } else {
+                edge = risc_predecessor_heads[w];
+                while edge >= 0 {
+                    let source = risc_predecessors[edge].block_id;
+                    if seen_stamp[source] != stamp {
+                        seen_stamp[source] = stamp;
+                        pending.push(source);
+                    }
+                    edge = risc_predecessors[edge].next;
+                }
+            }
+        }
+        risc_step_summary[u] = result;
+        step_ready[u] = true;
+    }
+
+    var levels = 1;
+    while (1 << levels) <= n { levels++; }
+    risc_lift_levels = levels;
+    risc_lift_up.resize(levels * n, 0);
+    risc_lift_agg.resize(levels * n, RiscPathSummary {});
+    for b in rpo_order {
+        risc_lift_up[b] = if risc_idom[b] >= 0 { risc_idom[b] } else { 0 };
+        risc_lift_agg[b] = risc_step_summary[b];
+    }
+    for k in 1..levels {
+        let prev_row = (k - 1) * n;
+        let cur_row = k * n;
+        for b in rpo_order {
+            let mid = risc_lift_up[prev_row + b];
+            let top = risc_lift_up[prev_row + mid];
+            risc_lift_up[cur_row + b] = top;
+            if b == 0 || mid == 0 {
+                risc_lift_agg[cur_row + b] = risc_lift_agg[prev_row + b];
+            } else {
+                let a = risc_lift_agg[prev_row + b];
+                let c = risc_lift_agg[prev_row + mid];
+                risc_lift_agg[cur_row + b] = RiscPathSummary {
+                    last: max(max(a.last, c.last), blocks[mid].end - 1),
+                    across_call: a.across_call || c.across_call || risc_first_call[mid] >= 0,
+                    reaches_definition: a.reaches_definition && c.reaches_definition
+                };
+            }
+        }
+    }
+}
+
 fn risc_path_summary(definition: i64, use: i64) -> RiscPathSummary {
+    let n = blocks.len;
+    if risc_lift_levels > 0 && risc_idom[use] >= 0 && risc_idom[definition] >= 0 &&
+       risc_dom_depth[use] > risc_dom_depth[definition] {
+        var cur = use;
+        let diff = risc_dom_depth[use] - risc_dom_depth[definition];
+        var merged = RiscPathSummary {};
+        var first_jump = true;
+        for k in risc_lift_levels {
+            if (diff & (1 << k)) != 0 {
+                let seg = risc_lift_agg[k * n + cur];
+                if !first_jump {
+                    merged.last = max(merged.last, blocks[cur].end - 1);
+                    if risc_first_call[cur] >= 0 { merged.across_call = true; }
+                }
+                merged.last = max(merged.last, seg.last);
+                if seg.across_call { merged.across_call = true; }
+                merged.reaches_definition = if first_jump { seg.reaches_definition } else { merged.reaches_definition && seg.reaches_definition };
+                first_jump = false;
+                cur = risc_lift_up[k * n + cur];
+            }
+        }
+        if cur == definition { return merged; }
+    }
     let key = RiscPathKey { definition: definition, use: use };
     let known = risc_path_cache.get(key);
     if known { return risc_path_summaries[known - 1]; }
     var result = RiscPathSummary {};
-    var seen = [false; MaxFunctionBlocks];
-    var pending: i64[..MaxFunctionBlocks] = [];
+    var seen: bool[>..<] = [];
+    seen.resize(n, false);
+    var pending: i64[>..<] = [];
     var edge = risc_predecessor_heads[use];
     while edge >= 0 {
         let source = risc_predecessors[edge].block_id;
@@ -217,6 +418,7 @@ fn risc_plan_fixed() -> i64 {
     risc_block_fp.resize(blocks.len, 0);
     risc_block_vector.resize(0);
     risc_block_vector.resize(blocks.len, 0);
+    risc_prepare_path_index();
     for id in values.len {
         if !live_values[id] || risc_rematerialize(id) { continue; }
         if values[id].definition >= 0 && !risc_values[id].crosses_edge { continue; }

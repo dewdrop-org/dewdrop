@@ -29,6 +29,7 @@ fn deque_validate_slot(slot: Address) -> Address {
 }
 
 export fn ds_deque_init(q_ref: U64, min_cap: U32) -> U32 {
+    if min_cap > 268435456u32 { checked_trap(3); }
     let slot = borrowed_slot(q_ref);
     let cap = col_pow2_min8(min_cap);
     let words = 4u32 + (cap << 1);
@@ -327,6 +328,7 @@ fn heap_validate_slot(slot: Address) -> Address {
 }
 
 export fn ds_heap_init(h_ref: U64, min_cap: U32, is_max: U32) -> U32 {
+    if min_cap > 268435454u32 { checked_trap(3); }
     let slot = borrowed_slot(h_ref);
     let words = 2u32 + (min_cap << 1);
     grow_slot(slot, words);
@@ -1458,7 +1460,7 @@ export fn ds_dsu_reset(d_ref: U64) -> U32 {
 // ============================================================================
 // 5. FENWICK TREE / BINARY INDEXED TREE (ds_fenwick_*)
 // Layout inside single Array<I64>:
-//   slot[0]      : n (U64 length)
+//   slot[0]      : u32_pair(n, neg_count) (neg_count = count of elements < 0)
 //   slot[1..=n]  : 1-indexed BIT tree sums (I64 bit patterns)
 // ============================================================================
 
@@ -1466,9 +1468,23 @@ fn fenwick_validate_slot(slot: Address) -> Address {
     let qwords = raw_load32(slot) >> 1;
     if qwords < 1 { checked_trap(11); }
     let base = raw_load64(slot + 16);
-    let n = raw_load32(base);
-    if n > 268435454u32 || n > qwords - 1 { checked_trap(11); }
+    let hdr = raw_load64(base);
+    let n = u32_low(hdr);
+    let neg = u32_high(hdr);
+    if n > 268435454u32 || n > qwords - 1 || neg > n { checked_trap(11); }
     base
+}
+
+fn fenwick_get_raw(base: Address, index: U32) -> I64 {
+    var idx = index + 1;
+    var sum = raw_load64(base + (u32_pair(idx, 0) << 3));
+    let stop = idx & (idx - 1);
+    var p = idx - 1;
+    while p != stop {
+        sum = sum - raw_load64(base + (u32_pair(p, 0) << 3));
+        p = p & (p - 1);
+    }
+    i64_from_bits(sum)
 }
 
 export fn ds_fenwick_init(f_ref: U64, n: U32) -> U32 {
@@ -1491,8 +1507,16 @@ export fn ds_fenwick_from_array(f_ref: U64, src_ref: U64) -> U32 {
     let words = 2u32 + (n << 1);
     grow_slot(slot, words);
     let base = raw_load64(slot + 16);
+    var neg = 0u32;
     if n > 0 {
         memmove(base + 8u64, raw_load64(src + 16), u32_pair(n, 0) << 3);
+        var j = 1u32;
+        while j <= n {
+            if i64_from_bits(raw_load64(base + (u32_pair(j, 0) << 3))) < 0i64 {
+                neg = neg + 1;
+            }
+            j = j + 1;
+        }
         var i = 1u32;
         while i <= n {
             let parent = i + (i & (0u32 - i));
@@ -1504,7 +1528,7 @@ export fn ds_fenwick_from_array(f_ref: U64, src_ref: U64) -> U32 {
             i = i + 1;
         }
     }
-    raw_store64(base, u32_pair(n, 0));
+    raw_store64(base, u32_pair(n, neg));
     raw_store32(slot, words);
     n
 }
@@ -1518,9 +1542,21 @@ export fn ds_fenwick_len(f_ref: U64) -> U32 {
 export fn ds_fenwick_add(f_ref: U64, index: U32, delta: I64) -> U32 {
     let slot = borrowed_slot(f_ref);
     let base = fenwick_validate_slot(slot);
-    let n = raw_load32(base);
+    let hdr = raw_load64(base);
+    let n = u32_low(hdr);
+    var neg = u32_high(hdr);
     if index >= n { checked_trap(11); }
     let d = i64_bits(delta);
+    if neg > 0 || delta < 0i64 {
+        let old_val = fenwick_get_raw(base, index);
+        let new_val = i64_from_bits(i64_bits(old_val) + d);
+        if old_val >= 0i64 && new_val < 0i64 {
+            neg = neg + 1;
+        } else if old_val < 0i64 && new_val >= 0i64 && neg > 0 {
+            neg = neg - 1;
+        }
+        raw_store32(base + 4, neg);
+    }
     var i = index + 1;
     while i <= n {
         let addr = base + (u32_pair(i, 0) << 3);
@@ -1577,16 +1613,7 @@ export fn ds_fenwick_get(f_ref: U64, index: U32) -> I64 {
     let base = fenwick_validate_slot(slot);
     let n = raw_load32(base);
     if index >= n { checked_trap(11); }
-    // Fast O(log N) point read via shared-ancestor subtraction.
-    var idx = index + 1;
-    var sum = raw_load64(base + (u32_pair(idx, 0) << 3));
-    let stop = idx & (idx - 1);
-    var p = idx - 1;
-    while p != stop {
-        sum = sum - raw_load64(base + (u32_pair(p, 0) << 3));
-        p = p & (p - 1);
-    }
-    i64_from_bits(sum)
+    fenwick_get_raw(base, index)
 }
 
 export fn ds_fenwick_set(f_ref: U64, index: U32, value: I64) -> U32 {
@@ -1594,13 +1621,33 @@ export fn ds_fenwick_set(f_ref: U64, index: U32, value: I64) -> U32 {
     ds_fenwick_add(f_ref, index, value - cur)
 }
 
-// Binary lifting O(log N): returns smallest count in [0..n] such that prefix_sum(count) >= target
-// (for trees with non-negative elements; returns n + 1 if total sum < target).
+// Returns smallest count in [0..=n] such that prefix_sum(count) >= target, or n + 1 if none.
+// Uses O(log N) binary lifting when all elements are non-negative, and an exact O(N)
+// prefix scan when negative elements are present.
 export fn ds_fenwick_lower_bound(f_ref: U64, target: I64) -> U32 {
     let slot = borrowed_slot(f_ref);
     let base = fenwick_validate_slot(slot);
-    let n = raw_load32(base);
+    let hdr = raw_load64(base);
+    let n = u32_low(hdr);
     if target <= 0 { return 0; }
+    if u32_high(hdr) != 0 {
+        // Reconstruct each element in amortized O(1) (<= n total inner steps) and scan prefixes.
+        var sum_bits = 0u64;
+        var k = 1u32;
+        while k <= n {
+            var elem = raw_load64(base + (u32_pair(k, 0) << 3));
+            let stop = k & (k - 1);
+            var p = k - 1;
+            while p != stop {
+                elem = elem - raw_load64(base + (u32_pair(p, 0) << 3));
+                p = p & (p - 1);
+            }
+            sum_bits = sum_bits + elem;
+            if i64_from_bits(sum_bits) >= target { return k; }
+            k = k + 1;
+        }
+        return n + 1;
+    }
     var bit = 1u32;
     while bit <= (n >> 1) { bit = bit << 1; }
     var idx = 0u32;
@@ -1624,10 +1671,10 @@ export fn ds_fenwick_lower_bound(f_ref: U64, target: I64) -> U32 {
 // Layout inside single Array<U64>:
 //   [0..16) : Header (2 U64)
 //     +0 : u32_pair(node_count, node_cap)
-//     +8 : u32_pair(live_keys, 0)
+//     +8 : u32_pair(live_keys, free_head)           (col_nil32() = no free nodes)
 //   [16..end) : Flat node pool (each node = 24 bytes = 3 U64):
-//     +0  : u32_pair(first_child, next_sibling)   (col_nil32() = none)
-//     +8  : u32_pair(byte_and_flags, subtree_keys) (low 8 bits=byte, bit 8=has_val)
+//     +0  : u32_pair(first_child, next_sibling)     (col_nil32() = none; freed: +0 = next_free)
+//     +8  : u32_pair(byte_and_flags, subtree_keys)  (low 8 bits=byte, bit 8=has_val)
 //     +16 : value (U64)
 // Node 0 is always the root.
 // ============================================================================
@@ -1642,7 +1689,9 @@ fn trie_validate_slot(slot: Address) -> Address {
     let base = raw_load64(slot + 16);
     let node_count = raw_load32(base);
     let node_cap = raw_load32(base + 4);
+    let free_head = raw_load32(base + 12);
     if node_count == 0 || node_cap > 33554432u32 || node_count > node_cap { checked_trap(11); }
+    if free_head != col_nil32() && (free_head == 0 || free_head >= node_count) { checked_trap(11); }
     if 16u64 + u32_pair(node_cap, 0) * 24u64 > avail { checked_trap(11); }
     base
 }
@@ -1654,7 +1703,7 @@ export fn ds_trie_init(t_ref: U64) -> U32 {
     grow_slot(slot, words);
     let base = raw_load64(slot + 16);
     raw_store64(base, u32_pair(1, cap));
-    raw_store64(base + 8, 0);
+    raw_store64(base + 8, u32_pair(0, col_nil32()));
     let root_addr = trie_node(base, 0);
     raw_store64(root_addr, u32_pair(col_nil32(), col_nil32()));
     raw_store64(root_addr + 8, 0);
@@ -1665,7 +1714,19 @@ export fn ds_trie_init(t_ref: U64) -> U32 {
 
 fn trie_alloc(slot: Address, ch: U32) -> U32 {
     var base = raw_load64(slot + 16);
+    let free_head = raw_load32(base + 12);
     let count = raw_load32(base);
+    if free_head != col_nil32() {
+        if free_head == 0 || free_head >= count { checked_trap(11); }
+        let na = trie_node(base, free_head);
+        let next_free = raw_load32(na);
+        if next_free != col_nil32() && (next_free == 0 || next_free >= count) { checked_trap(11); }
+        raw_store32(base + 12, next_free);
+        raw_store64(na, u32_pair(col_nil32(), col_nil32()));
+        raw_store64(na + 8, u32_pair(ch, 0));
+        raw_store64(na + 16, 0);
+        return free_head;
+    }
     var cap = raw_load32(base + 4);
     if count >= cap {
         if cap >= 33554432u32 { checked_trap(3); }
@@ -1682,6 +1743,41 @@ fn trie_alloc(slot: Address, ch: U32) -> U32 {
     raw_store64(na + 16, 0);
     raw_store32(base, count + 1);
     count
+}
+
+fn trie_unlink_child(base: Address, parent: U32, target: U32) -> Unit {
+    let node_count = raw_load32(base);
+    let paddr = trie_node(base, parent);
+    var cur = raw_load32(paddr);
+    var prev = col_nil32();
+    var steps = 0u32;
+    while cur != col_nil32() {
+        if cur >= node_count || steps >= node_count { checked_trap(11); }
+        let na = trie_node(base, cur);
+        let next = raw_load32(na + 4);
+        if cur == target {
+            if prev == col_nil32() {
+                raw_store32(paddr, next);
+            } else {
+                raw_store32(trie_node(base, prev) + 4, next);
+            }
+            return;
+        }
+        prev = cur;
+        cur = next;
+        steps = steps + 1;
+    }
+    checked_trap(11);
+}
+
+fn trie_free_node(base: Address, id: U32) -> Unit {
+    if id == 0 { return; }
+    let free_head = raw_load32(base + 12);
+    let na = trie_node(base, id);
+    raw_store64(na, u32_pair(free_head, col_nil32()));
+    raw_store64(na + 8, 0);
+    raw_store64(na + 16, 0);
+    raw_store32(base + 12, id);
 }
 
 fn trie_find_child(base: Address, parent: U32, ch: U32) -> U32 {
@@ -1855,10 +1951,27 @@ export fn ds_trie_remove_bytes(t_ref: U64, bytes_ref: U64, start: U32, len: U32)
     var p = 0u32;
     var k = 0u32;
     while k < len {
-        p = trie_find_child(base, p, raw_load8(wbase + word_bytes(start + k)));
-        if p == col_nil32() { checked_trap(11); }
-        let sub = raw_load32(trie_node(base, p) + 12);
-        if sub > 0 { raw_store32(trie_node(base, p) + 12, sub - 1); }
+        let child = trie_find_child(base, p, raw_load8(wbase + word_bytes(start + k)));
+        if child == col_nil32() { checked_trap(11); }
+        let sub = raw_load32(trie_node(base, child) + 12);
+        let next_sub = if sub > 0 { sub - 1 } else { 0u32 };
+        raw_store32(trie_node(base, child) + 12, next_sub);
+        if next_sub == 0 {
+            // Unlink the entire dead suffix chain from p and recycle its nodes onto the free list.
+            trie_unlink_child(base, p, child);
+            var dead = child;
+            var j = k + 1;
+            while j < len {
+                let next_dead = trie_find_child(base, dead, raw_load8(wbase + word_bytes(start + j)));
+                if next_dead == col_nil32() { checked_trap(11); }
+                trie_free_node(base, dead);
+                dead = next_dead;
+                j = j + 1;
+            }
+            trie_free_node(base, dead);
+            break;
+        }
+        p = child;
         k = k + 1;
     }
     true

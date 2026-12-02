@@ -28,8 +28,8 @@ extern "dew.platform" {
 fn tcp_supported() -> Bool { true }
 
 fn linux_net_open(kind: U32) -> U64 {
-    // AF_INET, SOCK_CLOEXEC
-    linux_net_socket(2, kind | 524288, 0)
+    // AF_INET, SOCK_NONBLOCK | SOCK_CLOEXEC
+    linux_net_socket(2, kind | 526336, 0)
 }
 
 fn linux_net_store_be16(out: Address, value: U32) -> Unit {
@@ -112,10 +112,22 @@ fn linux_net_wait(scratch: Address, fd: U32, events: U32, seconds: U64, nanos: U
     false
 }
 
+fn linux_net_wait_deadline(scratch: Address, fd: U32, events: U32, deadline_ns: U64) -> Bool {
+    if deadline_ns == 18446744073709551615u64 {
+        return linux_net_wait(scratch, fd, events, 30, 0);
+    }
+    let now = ds_monotonic_nanos();
+    if now == 18446744073709551615u64 || now >= deadline_ns { return false; }
+    let rem = deadline_ns - now;
+    let sec = stdlib_seconds_from_ns(rem);
+    let nsec = rem - sec * 1000000000u64;
+    linux_net_wait(scratch, fd, events, sec, nsec)
+}
+
 // Linux socket record: u32 descriptor, u32 connected flag, then 24
 // bytes of caller-owned temporary syscall storage.
-fn linux_net_complete_connect(socket: Address, fd: U32) -> Bool {
-    if !linux_net_wait(socket + 8, fd, 4, 30, 0) { return false; }
+fn linux_net_complete_connect(socket: Address, fd: U32, deadline_ns: U64) -> Bool {
+    if !linux_net_wait_deadline(socket + 8, fd, 4, deadline_ns) { return false; }
     raw_store32(socket + 16, 0);
     raw_store32(socket + 20, 4);
     // SOL_SOCKET, SO_ERROR. The poll wake itself does not prove success.
@@ -123,20 +135,32 @@ fn linux_net_complete_connect(socket: Address, fd: U32) -> Bool {
         raw_load32(socket + 20) == 4 && raw_load32(socket + 16) == 0
 }
 
-fn tcp_connect(socket: Address, ip: U32, port: U32) -> Bool {
-    let result = linux_net_open(1); // SOCK_STREAM
+fn linux_tcp_connect_deadline(socket: Address, ip: U32, port: U32, deadline_ns: U64) -> Bool {
+    if deadline_ns != 18446744073709551615u64 {
+        let now = ds_monotonic_nanos();
+        if now == 18446744073709551615u64 || now >= deadline_ns { return false; }
+    }
+    let result = linux_net_open(1); // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
     if result > 2147483647 { return false; }
     let fd = u32_low(result);
     linux_net_address(socket + 8, ip, port);
     let connected = linux_net_connect(fd, socket + 8, 16);
-    if connected != 0 &&
-        (connected != 18446744073709551612u64 || !linux_net_complete_connect(socket, fd)) {
-        linux_net_close(fd);
-        return false;
+    if connected != 0 {
+        // Non-blocking connect returns -EINPROGRESS (-115); interrupted returns -EINTR (-4).
+        let pending = connected == 18446744073709551501u64 ||
+            connected == 18446744073709551612u64;
+        if !pending || !linux_net_complete_connect(socket, fd, deadline_ns) {
+            linux_net_close(fd);
+            return false;
+        }
     }
     raw_store32(socket, fd);
     raw_store32(socket + 4, 1);
     true
+}
+
+fn tcp_connect(socket: Address, ip: U32, port: U32) -> Bool {
+    linux_tcp_connect_deadline(socket, ip, port, 18446744073709551615u64)
 }
 
 fn tcp_listen(socket: Address, ip: U32, port: U32, backlog: U32) -> Bool {
@@ -156,12 +180,26 @@ fn tcp_listen(socket: Address, ip: U32, port: U32, backlog: U32) -> Bool {
 fn tcp_accept(listener: Address, peer: Address) -> Bool {
     if raw_load32(listener + 4) != 0 { return false; }
     let fd = raw_load32(listener);
-    var result = linux_net_accept(fd, 0, 0, 524288);
-    while result == 18446744073709551612u64 { result = linux_net_accept(fd, 0, 0, 524288); }
-    if result > 2147483647 { return false; }
-    raw_store32(peer, u32_low(result));
-    raw_store32(peer + 4, 1);
-    true
+    while true {
+        // SOCK_CLOEXEC | SOCK_NONBLOCK
+        let result = linux_net_accept(fd, 0, 0, 526336);
+        if result == 18446744073709551612u64 { continue; } // -EINTR
+        if result == 18446744073709551605u64 {
+            // -EAGAIN / -EWOULDBLOCK: wait until a pending connection is ready.
+            linux_net_pollfd(listener + 8, fd, 1);
+            var ready = linux_net_ppoll(listener + 8, 1, 0, 0, 0);
+            while ready == 18446744073709551612u64 {
+                ready = linux_net_ppoll(listener + 8, 1, 0, 0, 0);
+            }
+            if ready != 1 { return false; }
+            continue;
+        }
+        if result > 2147483647 { return false; }
+        raw_store32(peer, u32_low(result));
+        raw_store32(peer + 4, 1);
+        return true;
+    }
+    false
 }
 
 fn tcp_port(socket: Address) -> U32 {
@@ -180,28 +218,68 @@ fn linux_timeout_ns(timeout_ms: U32) -> U64 {
     u32_pair((timeout_ms - sec * 1000) * 1000000, 0)
 }
 
-fn tcp_read(socket: Address, out: Address, count: U32) -> U32 {
+fn linux_tcp_read_deadline(socket: Address, out: Address, count: U32, deadline_ns: U64) -> U32 {
     if raw_load32(socket + 4) == 0 { return 4294967295u32; }
     let fd = raw_load32(socket);
-    if !linux_net_wait(socket + 8, fd, 1, 30, 0) { return 4294967295u32; }
     let extent = u32_pair(count, 0);
-    var result = linux_net_read(fd, out, extent);
-    while result == 18446744073709551612u64 { result = linux_net_read(fd, out, extent); }
-    if result > extent { return 4294967295u32; }
-    u32_low(result)
+    var limit_ns = deadline_ns;
+    if limit_ns == 18446744073709551615u64 {
+        let now = ds_monotonic_nanos();
+        if now != 18446744073709551615u64 && now < 18446744073709551615u64 - 30000000000u64 {
+            limit_ns = now + 30000000000u64;
+        }
+    }
+    var spins = 0u32;
+    while true {
+        if !linux_net_wait_deadline(socket + 8, fd, 1, limit_ns) { return 4294967295u32; }
+        var result = linux_net_read(fd, out, extent);
+        while result == 18446744073709551612u64 { result = linux_net_read(fd, out, extent); }
+        if result == 18446744073709551605u64 {
+            spins = spins + 1;
+            if limit_ns == 18446744073709551615u64 && spins >= 16 { return 4294967295u32; }
+            continue;
+        }
+        if result > extent { return 4294967295u32; }
+        return u32_low(result);
+    }
+    4294967295u32
+}
+
+fn tcp_read(socket: Address, out: Address, count: U32) -> U32 {
+    linux_tcp_read_deadline(socket, out, count, 18446744073709551615u64)
+}
+
+fn linux_tcp_write_deadline(socket: Address, input: Address, count: U32, deadline_ns: U64) -> U32 {
+    if raw_load32(socket + 4) == 0 { return 4294967295u32; }
+    let fd = raw_load32(socket);
+    let extent = u32_pair(count, 0);
+    var limit_ns = deadline_ns;
+    if limit_ns == 18446744073709551615u64 {
+        let now = ds_monotonic_nanos();
+        if now != 18446744073709551615u64 && now < 18446744073709551615u64 - 30000000000u64 {
+            limit_ns = now + 30000000000u64;
+        }
+    }
+    var spins = 0u32;
+    while true {
+        if !linux_net_wait_deadline(socket + 8, fd, 4, limit_ns) { return 4294967295u32; }
+        var result = linux_net_send(fd, input, extent, 16384, 0, 0); // MSG_NOSIGNAL
+        while result == 18446744073709551612u64 {
+            result = linux_net_send(fd, input, extent, 16384, 0, 0);
+        }
+        if result == 18446744073709551605u64 {
+            spins = spins + 1;
+            if limit_ns == 18446744073709551615u64 && spins >= 16 { return 4294967295u32; }
+            continue;
+        }
+        if result > extent { return 4294967295u32; }
+        return u32_low(result);
+    }
+    4294967295u32
 }
 
 fn tcp_write(socket: Address, input: Address, count: U32) -> U32 {
-    if raw_load32(socket + 4) == 0 { return 4294967295u32; }
-    let fd = raw_load32(socket);
-    if !linux_net_wait(socket + 8, fd, 4, 30, 0) { return 4294967295u32; }
-    let extent = u32_pair(count, 0);
-    var result = linux_net_send(fd, input, extent, 16384, 0, 0); // MSG_NOSIGNAL
-    while result == 18446744073709551612u64 {
-        result = linux_net_send(fd, input, extent, 16384, 0, 0);
-    }
-    if result > extent { return 4294967295u32; }
-    u32_low(result)
+    linux_tcp_write_deadline(socket, input, count, 18446744073709551615u64)
 }
 
 fn tcp_close(socket: Address) -> Bool { linux_net_close(raw_load32(socket)) == 0 }
@@ -222,30 +300,22 @@ fn linux_net_equal(left: Address, right: Address, count: U32, ignore_case: Bool)
     true
 }
 
-fn linux_net_read_config(fd: U32, storage: Address) -> U32 {
-    var at = 0u32;
-    while at < 8192 {
-        let result = linux_net_read(fd, storage + u32_pair(at, 0), u32_pair(8192 - at, 0));
-        if result == 0 { return at; }
-        if result != 18446744073709551612u64 {
-            if result > u32_pair(8192 - at, 0) { return 0; }
-            at = at + u32_low(result);
-        }
-    }
-    at
-}
-
-fn linux_net_config(path: Address, storage: Address) -> U32 {
+fn linux_net_open_config(path: Address) -> U32 {
     // AT_FDCWD and O_RDONLY | O_CLOEXEC. Ownership begins on success.
     var result = linux_net_openat(4294967196u32, path, 524288, 0);
     while result == 18446744073709551612u64 {
         result = linux_net_openat(4294967196u32, path, 524288, 0);
     }
-    if result > 2147483647 { return 0; }
-    let fd = u32_low(result);
-    let count = linux_net_read_config(fd, storage);
-    linux_net_close(fd);
-    count
+    if result > 2147483647 { 4294967295u32 } else { u32_low(result) }
+}
+
+fn linux_net_read_chunk(fd: U32, out: Address, cap: U32) -> U32 {
+    let limit = u32_pair(cap, 0);
+    var result = linux_net_read(fd, out, limit);
+    while result == 18446744073709551612u64 {
+        result = linux_net_read(fd, out, limit);
+    }
+    if result > limit { 4294967295u32 } else { u32_low(result) }
 }
 
 fn linux_net_find_byte(storage: Address, first: U32, end: U32, byte: U32) -> U32 {
@@ -267,28 +337,71 @@ fn linux_net_field(storage: Address, first: U32, end: U32) -> U64 {
     u32_pair(start, at)
 }
 
-fn linux_net_hosts(name: Address, count: U32, storage: Address, extent: U32) -> U64 {
-    var line = 0u32;
-    while line < extent {
-        let next = linux_net_find_byte(storage, line, extent, 10);
-        let end = linux_net_find_byte(storage, line, next, 35);
-        let field = linux_net_field(storage, line, end);
-        var at = u32_high(field);
-        let first = u32_low(field);
-        let ip = net_ipv4(storage + u32_pair(first, 0), at - first);
-        if ip != 0 {
-            while at < end {
-                let alias = linux_net_field(storage, at, end);
-                at = u32_high(alias);
-                let start = u32_low(alias);
-                if at - start == count && linux_net_equal(name, storage + u32_pair(start, 0), count, true) {
-                    return ip;
-                }
+fn linux_net_hosts_line(name: Address, count: U32, storage: Address, line: U32, next: U32) -> U64 {
+    let end = linux_net_find_byte(storage, line, next, 35);
+    let field = linux_net_field(storage, line, end);
+    var at = u32_high(field);
+    let first = u32_low(field);
+    let ip = net_ipv4(storage + u32_pair(first, 0), at - first);
+    if ip != 0 {
+        while at < end {
+            let alias = linux_net_field(storage, at, end);
+            at = u32_high(alias);
+            let start = u32_low(alias);
+            if at - start == count && linux_net_equal(name, storage + u32_pair(start, 0), count, true) {
+                return ip;
             }
         }
-        line = next + 1;
     }
     0
+}
+
+fn linux_net_hosts_file(path: Address, name: Address, count: U32, storage: Address) -> U64 {
+    let fd = linux_net_open_config(path);
+    if fd == 4294967295u32 { return 0; }
+    var carry = 0u32;
+    var skip_to_nl = false;
+    var found = 0u64;
+    while found == 0 {
+        let got = linux_net_read_chunk(fd, storage + u32_pair(carry, 0), 8192 - carry);
+        if got == 4294967295u32 { break; }
+        let extent = carry + got;
+        let eof = got == 0;
+        if extent == 0 { break; }
+        var line = 0u32;
+        if skip_to_nl {
+            let nl = linux_net_find_byte(storage, 0, extent, 10);
+            if nl == extent {
+                carry = 0;
+                if eof { break; }
+                continue;
+            }
+            skip_to_nl = false;
+            line = nl + 1;
+        }
+        carry = 0;
+        while line < extent {
+            let nl = linux_net_find_byte(storage, line, extent, 10);
+            if nl == extent && !eof {
+                if line > 0 {
+                    carry = extent - line;
+                    memmove(storage, storage + u32_pair(line, 0), u32_pair(carry, 0));
+                } else if extent < 8192 {
+                    carry = extent;
+                } else {
+                    found = linux_net_hosts_line(name, count, storage, 0, extent);
+                    skip_to_nl = true;
+                }
+                break;
+            }
+            found = linux_net_hosts_line(name, count, storage, line, nl);
+            if found != 0 || nl == extent { break; }
+            line = nl + 1;
+        }
+        if eof { break; }
+    }
+    linux_net_close(fd);
+    found
 }
 
 // Answers use compressed labels. Skip an inline name or a two-byte pointer
@@ -447,29 +560,76 @@ fn linux_net_dns(name: Address, count: U32, server: U32, query: Address) -> U64 
     linux_net_dns_answer(query, query_bytes, reply, received)
 }
 
-fn linux_net_resolvers(name: Address, count: U32, storage: Address, extent: U32) -> U64 {
+fn linux_net_resolver_server(storage: Address, line: U32, end: U32, nameserver: Address) -> U64 {
+    let keyword = linux_net_field(storage, line, end);
+    let start = u32_low(keyword);
+    let stop = u32_high(keyword);
+    if stop - start == 10 && linux_net_equal(storage + u32_pair(start, 0), nameserver, 10, false) {
+        let field = linux_net_field(storage, stop, end);
+        let first = u32_low(field);
+        return net_ipv4(storage + u32_pair(first, 0), u32_high(field) - first);
+    }
+    0
+}
+
+fn linux_net_resolvers_file(path: Address, name: Address, count: U32, storage: Address) -> U64 {
+    let fd = linux_net_open_config(path);
+    if fd == 4294967295u32 { return 0; }
     let nameserver = linux_net_config_paths() + 96;
     let name_bytes = if raw_load8(name + u32_pair(count - 1, 0)) == 46 { count - 1 } else { count };
     var attempts = 0u32;
-    var line = 0u32;
-    while line < extent && attempts < 3 {
-        let end = linux_net_find_byte(storage, line, extent, 10);
-        let keyword = linux_net_field(storage, line, end);
-        let start = u32_low(keyword);
-        let stop = u32_high(keyword);
-        if stop - start == 10 && linux_net_equal(storage + u32_pair(start, 0), nameserver, 10, false) {
-            let field = linux_net_field(storage, stop, end);
-            let first = u32_low(field);
-            let server = net_ipv4(storage + u32_pair(first, 0), u32_high(field) - first);
+    var carry = 0u32;
+    var skip_to_nl = false;
+    var found = 0u64;
+    while found == 0 && attempts < 3 {
+        let got = linux_net_read_chunk(fd, storage + u32_pair(carry, 0), 8192 - carry);
+        if got == 4294967295u32 { break; }
+        let extent = carry + got;
+        let eof = got == 0;
+        if extent == 0 { break; }
+        var line = 0u32;
+        if skip_to_nl {
+            let nl = linux_net_find_byte(storage, 0, extent, 10);
+            if nl == extent {
+                carry = 0;
+                if eof { break; }
+                continue;
+            }
+            skip_to_nl = false;
+            line = nl + 1;
+        }
+        carry = 0;
+        while line < extent && attempts < 3 {
+            let nl = linux_net_find_byte(storage, line, extent, 10);
+            if nl == extent && !eof {
+                if line > 0 {
+                    carry = extent - line;
+                    memmove(storage, storage + u32_pair(line, 0), u32_pair(carry, 0));
+                } else if extent < 8192 {
+                    carry = extent;
+                } else {
+                    let server = linux_net_resolver_server(storage, 0, extent, nameserver);
+                    if server != 0 {
+                        attempts = attempts + 1;
+                        found = linux_net_dns(name, name_bytes, u32_low(server), storage + 8192);
+                    }
+                    skip_to_nl = true;
+                }
+                break;
+            }
+            let server = linux_net_resolver_server(storage, line, nl, nameserver);
             if server != 0 {
                 attempts = attempts + 1;
-                let ip = linux_net_dns(name, name_bytes, u32_low(server), storage + 8192);
-                if ip != 0 { return ip; }
+                found = linux_net_dns(name, name_bytes, u32_low(server), storage + 8192);
+                if found != 0 { break; }
             }
+            if nl == extent { break; }
+            line = nl + 1;
         }
-        line = end + 1;
+        if eof { break; }
     }
-    0
+    linux_net_close(fd);
+    found
 }
 
 fn tcp_resolve(name: Address, count: U32) -> U64 {
@@ -477,13 +637,12 @@ fn tcp_resolve(name: Address, count: U32) -> U64 {
     let storage = checked_take_scratch(65536);
     if storage == 0 { return 0; }
     let paths = linux_net_config_paths();
-    var ip = linux_net_hosts(name, count, storage, linux_net_config(paths, storage));
+    var ip = linux_net_hosts_file(paths, name, count, storage);
     if ip == 0 {
         if count == 9 && linux_net_equal(name, paths + 64, 9, true) {
             ip = u32_pair(2130706433u32, 1);
         } else {
-            let extent = linux_net_config(paths + 32, storage);
-            ip = linux_net_resolvers(name, count, storage, extent);
+            ip = linux_net_resolvers_file(paths + 32, name, count, storage);
         }
     }
     checked_release_scratch(storage, 65536, 0);
@@ -553,7 +712,7 @@ fn net_plat_tcp_connect(row: Address, addr: Address) -> I32 {
     let sa = row + 8;
     let sa_len = linux_encode_sockaddr(addr, sa);
     let conn = linux_net_connect(fd, sa, sa_len);
-    if conn != 0 && (conn != 18446744073709551612u64 || !linux_net_complete_connect(row, fd)) {
+    if conn != 0 && (conn != 18446744073709551612u64 || !linux_net_complete_connect(row, fd, 18446744073709551615u64)) {
         linux_net_close(fd);
         return if linux_is_err(conn) { linux_errno_to_io(conn) } else { -9 };
     }

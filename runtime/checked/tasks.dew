@@ -6,15 +6,18 @@ extern "dew.address" {
 }
 
 fn task_worker_record(state: Address, index: U32) -> Address {
-    state + 104 + u32_pair(index * 24, 0)
+    if index < 2 { state + 104 + u32_pair(index * 24, 0) }
+    else { load_owner(state + 216) + 384 + u32_pair((index - 2) * 24, 0) }
 }
 
 fn task_worker_local(state: Address, index: U32) -> Address {
-    state + 56 + u32_pair(index * 16, 0)
+    if index < 2 { state + 56 + u32_pair(index * 16, 0) }
+    else { load_owner(state + 216) + u32_pair((index - 2) * 16, 0) }
 }
 
 fn task_worker_key(state: Address, index: U32) -> Address {
-    state + 88 + u32_pair(index * 8, 0)
+    if index < 2 { state + 88 + u32_pair(index * 8, 0) }
+    else { load_owner(state + 216) + 256 + u32_pair((index - 2) * 8, 0) }
 }
 
 fn task_record(state: Address, index: U32) -> Address {
@@ -29,8 +32,14 @@ fn task_current_local(state: Address) -> Address {
     let key = checked_thread_key();
     if key == 0 { return 0; }
     if key == load_owner(checked_owner_context() + 48) { return state + 40; }
-    if key == load_owner(task_worker_key(state, 0)) { return task_worker_local(state, 0); }
-    if key == load_owner(task_worker_key(state, 1)) { return task_worker_local(state, 1); }
+    let count = load_acquire(state + 12);
+    var index = 0u32;
+    while index < count {
+        if key == load_owner(task_worker_key(state, index)) {
+            return task_worker_local(state, index);
+        }
+        index = index + 1;
+    }
     0
 }
 
@@ -79,19 +88,44 @@ fn task_configure(argc: U64, argv: Address) -> Unit {
     task_worker_configure(argc, argv);
 }
 
+fn task_alloc_aux() -> Address {
+    let page = reserve_pages(65536, false);
+    if page == 0 { return 0; }
+    if !commit_pages(page, 65536, false) {
+        release_pages(page, 65536);
+        return 0;
+    }
+    page
+}
+
+#feature(debug_inspection == "true")
+fn task_needs_aux(worker_limit: U32) -> Bool { worker_limit != 0 }
+
+#feature(debug_inspection != "true")
+fn task_needs_aux(worker_limit: U32) -> Bool { worker_limit > 2 }
+
 fn task_start(state: Address) -> Unit {
     if raw_load32(state + 20) != 0 { return; }
     raw_store32(state + 20, 1);
     raw_store64(state + 32, 18446744073709551615u64);
+    raw_store64(state + 2272, 0);
     let queue_option = task_option(1, 16);
     raw_store32(state + 16, if queue_option == 0 || queue_option > 16 { 16u32 } else { queue_option });
-    let worker_option = task_option(0, 2);
-    let worker_limit = if worker_option > 2 { 2u32 } else { worker_option };
+    let worker_option = task_option(0, 16);
+    var worker_limit = if worker_option > 16 { 2u32 } else { worker_option };
+    if task_needs_aux(worker_limit) {
+        let aux = task_alloc_aux();
+        if aux == 0 {
+            worker_limit = if task_needs_aux(2) { 0u32 } else { 2u32 };
+        } else {
+            store_owner(state + 216, aux);
+        }
+    }
     var count = 0u32;
     while count < worker_limit {
         if !task_worker_start(count) { break; }
         count = count + 1;
-        raw_store32(state + 12, count);
+        store_release(state + 12, count);
     }
 }
 
@@ -228,7 +262,7 @@ export fn dd_task_spawn(argument: U32, entry: Address, arity: U32) -> U64 {
     if local == state + 40 && raw_load32(state + 20) == 0 { task_start(state); }
     // Once startup completes, a zero worker count is immutable. The owner
     // can run inline without contending on the task queue lock.
-    if raw_load32(state + 12) == 0 {
+    if load_acquire(state + 12) == 0 {
         return task_completed(task_execute(local, entry, argument, arity, recursion));
     }
     task_lock(state);
@@ -276,10 +310,17 @@ fn task_claim(state: Address, index: U32) -> Bool {
 fn task_collect(state: Address, task: Address, index: U32) -> U32 {
     let result = raw_load32(task + 4);
     task_lock(state);
-    raw_store32(task + 28, raw_load32(task + 28) + 1);
-    store_release(task, 0);
+    let current_gen = raw_load32(task + 28);
     let bit = 1u64 << u32_pair(index, 0);
-    raw_store64(state + 32, raw_load64(state + 32) | bit);
+    store_release(task, 0);
+    if current_gen >= 4294967293u32 {
+        // Retire this slot permanently so its 32-bit generation can never wrap and repeat.
+        raw_store32(task + 28, 4294967294u32);
+        raw_store64(state + 2272, raw_load64(state + 2272) | bit);
+    } else {
+        raw_store32(task + 28, current_gen + 1);
+        raw_store64(state + 32, raw_load64(state + 32) | bit);
+    }
     task_unlock(state);
     result
 }
@@ -290,7 +331,7 @@ export fn dd_task_join(handle: U64, outstanding: U32) -> U32 {
     if (handle & 1) != 0 { return u32_low(handle >> 1); }
     let slot_word = u32_low(handle);
     let expected_gen = u32_high(handle);
-    if slot_word == 0 || slot_word > 128 { checked_trap(66); }
+    if slot_word == 0 || slot_word > 128 || expected_gen == 0 { checked_trap(66); }
     let state = task_state();
     let index = (slot_word >> 1) - 1;
     let task = task_record(state, index);
@@ -317,10 +358,12 @@ export fn dd_task_join(handle: U64, outstanding: U32) -> U32 {
 
 fn task_shutdown() -> Unit {
     let state = task_state();
-    let count = raw_load32(state + 12);
+    let count = load_acquire(state + 12);
     if count != 0 {
         task_lock(state);
-        if raw_load64(state + 32) != 18446744073709551615u64 { checked_trap(68); }
+        if (raw_load64(state + 32) | raw_load64(state + 2272)) != 18446744073709551615u64 {
+            checked_trap(68);
+        }
         // Set the sentinel before waking to close the race between unlock
         // and wait. Workers cannot wait on the former pending value.
         store_relaxed(state + 4, 4294967295u32);
@@ -333,5 +376,10 @@ fn task_shutdown() -> Unit {
         }
     }
     task_release_local(state + 40);
+    let aux = load_owner(state + 216);
+    if aux != 0 {
+        store_owner(state + 216, 0);
+        if !release_pages(aux, 65536) { checked_trap(65); }
+    }
     task_worker_cleanup();
 }

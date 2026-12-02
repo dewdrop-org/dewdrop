@@ -299,6 +299,8 @@ export async function loadDewEngine(explicitPath) {
 
 export function createLanguageService(dew, notify = () => {}) {
   const openDocs = new Map(); // uri -> { version, text }
+  const warnedDirs = new Set();
+  const MAX_DISCOVERED_FILES = 4096;
 
   function uriToFsPath(uri) {
     if (!uri || !uri.startsWith('file://')) return null;
@@ -368,7 +370,7 @@ export function createLanguageService(dew, notify = () => {}) {
       curDir = parent;
     }
 
-    // Sibling discovery for package directories (generous cap of 512 files instead of silent 16-file cutoff)
+    // Sibling discovery for package directories (cap at MAX_DISCOVERED_FILES, preserving the first sorted siblings + warning)
     const scanDir = (d) => {
       try {
         const diskFiles = fs
@@ -376,8 +378,16 @@ export function createLanguageService(dew, notify = () => {}) {
           .filter((name) => name.endsWith('.dew') || name.endsWith('.dw'))
           .sort()
           .map((name) => path.join(d, name));
-        if (diskFiles.length <= 512) {
-          for (const p of diskFiles) addPath(p);
+        const limit = Math.min(diskFiles.length, MAX_DISCOVERED_FILES);
+        for (let i = 0; i < limit; i += 1) {
+          addPath(diskFiles[i]);
+        }
+        if (diskFiles.length > MAX_DISCOVERED_FILES && !warnedDirs.has(d)) {
+          warnedDirs.add(d);
+          notify('window/logMessage', {
+            type: 2,
+            message: `Dew LSP: directory ${d} contains ${diskFiles.length} Dew files; truncated sibling discovery to the first ${MAX_DISCOVERED_FILES} files. Add a sources.txt manifest to control package membership.`,
+          });
         }
       } catch {
         // Directory may not exist on disk yet

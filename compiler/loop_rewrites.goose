@@ -91,8 +91,7 @@ fn loop_version_inputs(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i64
     let head = blocks[head_id];
     let body = blocks[body_id];
     if head.inbound != 2 || blocks[done].inbound != 1 || head.end - head.first < 2 ||
-       tape.len - prefix.instructions > 96 ||
-       2 * blocks.len - prefix.blocks_count + 4 > MaxFunctionBlocks { return -1, -1; }
+       tape.len - prefix.instructions > 96 { return -1, -1; }
     let branch = tape[head.end - 1];
     if branch.op != Branch || branch.a != body_id || operand(branch, 0) != instruction_info[head.end - 2].result {
         return -1, -1;
@@ -523,7 +522,7 @@ fn vectorize_byte_loop(shape: CountedLoop, token: i64) -> bool {
     let head = shape.head;
     let body = shape.body;
     let start, known = known_bits(edge_values[shape.entry_jump.b + shape.index_slot]);
-    if !known || (start != 0 && blocks.len + 3 > MaxFunctionBlocks) { return false; }
+    if !known { return false; }
     let memory = roots.len + 1;
     let bytes = byte_loop_length(shape.limit, memory);
     if bytes < 0 || bytes >= prefix.values_count { return false; }
@@ -634,7 +633,7 @@ fn vectorize_byte_count(prefix: LoopPrefix, head_id: i64, body_id: i64, done: i6
     if values[sum].ty != Int { return false; }
     let entry = tape[prefix.instructions];
     let start, starts_at_constant = known_bits(edge_values[entry.b + index_slot]);
-    if !starts_at_constant || (start != 0 && blocks.len + 3 > MaxFunctionBlocks) { return false; }
+    if !starts_at_constant { return false; }
     let limit = operand(test, 1);
     let memory = roots.len + 1;
     let bytes = byte_loop_length(limit, memory);

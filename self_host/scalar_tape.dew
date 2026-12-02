@@ -304,14 +304,55 @@ fn lower_float(tape: Words, op: U32, left: U32, right: U32, machine_target: Bool
     value_node(tape, narrow + adjustment, left, right, result)
 }
 
-fn binding_name_hash(first: U32, stop: U32) -> U32 {
-    var hash = 2166136261u32;
-    var cursor = first;
-    while cursor < stop {
-        hash = (hash ^ source_byte(cursor)) * 16777619u32;
-        cursor = cursor + 1;
+fn binding_name_hash(first: U32, stop: U32, salt: U32, mask: U32) -> U32 {
+    var h = source_name_hash(first, stop) ^ salt;
+    h = (h ^ (h >> 16)) * 2246822519u32;
+    (h ^ (h >> 13)) & mask
+}
+
+fn grow_binding_buckets(tape: Words, module: Words) -> Unit {
+    let info = module_info(module);
+    restore_binding_buckets(tape, module);
+    module[info + 32] = 0;
+    let new_cap = module[info + 34] * 2;
+    let new_heads = module.length;
+    append_zero_words(module, new_cap);
+    let new_gens = module.length;
+    append_zero_words(module, new_cap);
+    module[info + 29] = new_heads;
+    module[info + 30] = new_gens;
+    module[info + 34] = new_cap;
+    let cur_gen = module[info + 31];
+    let salt = cur_gen * 2654435761u32;
+    let mask = new_cap - 1;
+    let live_buf: Array<U32> = [];
+    var cur = tape[1];
+    while cur != 0 {
+        if tape[cur] == 2 && tape[cur + 1] < tape[cur + 2] {
+            live_buf.push(cur);
+        }
+        cur = tape[cur + 4];
     }
-    (hash ^ (hash >> 16)) & 1023u32
+    var idx = live_buf.length;
+    while idx != 0 {
+        idx = idx - 1;
+        let row = live_buf[idx];
+        let h = binding_name_hash(tape[row + 1], tape[row + 2], salt, mask);
+        let head_slot = new_heads + h;
+        let gen_slot = new_gens + h;
+        var old_head = 0u32;
+        if module[gen_slot] != cur_gen {
+            module[gen_slot] = cur_gen;
+        } else {
+            old_head = module[head_slot];
+        }
+        if old_head == 0 {
+            module[head_slot] = row;
+        } else {
+            let link = value_node(tape, 27, row, old_head, 0);
+            module[head_slot] = link | 2147483648u32;
+        }
+    }
 }
 
 fn bind_scalar(tape: Words, module: Words, first: U32, stop: U32, value: U32) -> U32 {
@@ -322,13 +363,20 @@ fn bind_scalar(tape: Words, module: Words, first: U32, stop: U32, value: U32) ->
     tape[1] = row; // the parameter row owns the scope's binding chain
     if first < stop {
         let info = module_info(module);
-        let h = binding_name_hash(first, stop);
+        let live = module[info + 35] + 1;
+        module[info + 35] = live;
+        let cap = module[info + 34];
+        if live * 2 > cap {
+            grow_binding_buckets(tape, module);
+            return row;
+        }
+        let cur_gen = module[info + 31];
+        let h = binding_name_hash(first, stop, cur_gen * 2654435761u32, cap - 1);
         let head_slot = module[info + 29] + h;
         let gen_slot = module[info + 30] + h;
-        let cur_gen = module[info + 31];
         var old_head = 0u32;
         if module[gen_slot] != cur_gen {
-            if module[info + 6] > 1 {
+            if module[info + 6] > 1 && module[gen_slot] != 0 {
                 let saved = value_node(tape, 27, h, module[head_slot], module[gen_slot]);
                 tape[saved + 3] = module[info + 32];
                 module[info + 32] = saved;
@@ -350,8 +398,9 @@ fn bind_scalar(tape: Words, module: Words, first: U32, stop: U32, value: U32) ->
 fn local_binding(tape: Words, module: Words, first: U32, stop: U32) -> U32 {
     if first >= stop { return 0; }
     let info = module_info(module);
-    let h = binding_name_hash(first, stop);
-    if module[module[info + 30] + h] != module[info + 31] { return 0; }
+    let cur_gen = module[info + 31];
+    let h = binding_name_hash(first, stop, cur_gen * 2654435761u32, module[info + 34] - 1);
+    if module[module[info + 30] + h] != cur_gen { return 0; }
     var cur = module[module[info + 29] + h];
     while cur != 0 {
         if (cur & 2147483648u32) == 0 {
@@ -368,13 +417,16 @@ fn local_binding(tape: Words, module: Words, first: U32, stop: U32) -> U32 {
 fn restore_scope(tape: Words, module: Words, scope: U32) -> Unit {
     let info = module_info(module);
     let head_base = module[info + 29];
+    let salt = module[info + 31] * 2654435761u32;
+    let mask = module[info + 34] - 1;
     var cur = tape[1];
     while cur != scope && cur != 0 {
         if tape[cur] == 2 && tape[cur + 1] < tape[cur + 2] {
-            let h = binding_name_hash(tape[cur + 1], tape[cur + 2]);
+            let h = binding_name_hash(tape[cur + 1], tape[cur + 2], salt, mask);
             let head = module[head_base + h];
             if (head & 2147483648u32) == 0 { module[head_base + h] = 0; }
             else { module[head_base + h] = tape[(head & 2147483647u32) + 2]; }
+            module[info + 35] = module[info + 35] - 1;
         }
         cur = tape[cur + 4];
     }
@@ -1514,7 +1566,9 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
         index + 1
     } else { 0u32 };
     let full = native_debug_full(module);
-    if full { debug_wasm_homes(tape, local_layout, arity, source_rows); }
+    let debug_state_buf: Array<U32> = [];
+    let debug_state = &debug_state_buf;
+    if full { debug_wasm_homes(tape, local_layout, arity, source_rows, debug_state); }
     local_declarations(encoding, local_layout);
     var levels = if labels == 0 { 0u32 } else { open_forward_labels(encoding, tape, tape[4], 0) };
     var loop_top = 0u32;
@@ -1543,7 +1597,7 @@ fn encode_scalar(tape: Words, result_node: U32, encoding: Words, row_id: U32, mo
         let op = tape[row];
         let used = tape[row + 3];
         if op == 16 {
-            debug_wasm_at(encoding, tape, row, source_rows, full);
+            debug_wasm_at(encoding, tape, row, source_rows, full, debug_state);
             if tape[row + 1] == 12 { debug_wasm_task(encoding, tape, row, source_rows, u32_pair(3, 0)); }
         } else if op == 21 {
             if tape[row + 1] != 0 { wasm_byte(encoding, 11); levels = levels - 1; }

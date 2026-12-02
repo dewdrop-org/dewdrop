@@ -37,13 +37,26 @@ int64_t dewdrop_host_os(void) {
 
 int64_t dewdrop_open_source(const uint8_t *path) {
     struct stat info;
-    if (stat((const char *)path, &info) != 0 || !S_ISREG(info.st_mode)) return -1;
-    int fd = open((const char *)path, O_RDONLY | O_CLOEXEC);
+    int open_flags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NONBLOCK
+    open_flags |= O_NONBLOCK;
+#endif
+    int fd;
+    do {
+        fd = open((const char *)path, open_flags);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) return -1;
     if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0) {
         close(fd);
         return -1;
     }
+#ifdef O_NONBLOCK
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
+    }
+#endif
     if (source_fd >= 0) close(source_fd);
     source_fd = fd;
     return info.st_size;

@@ -29,8 +29,9 @@ fn guard_covered_on_entry(index: i64, key: Predicate) -> bool {
         values[key.right].block_id
     } else { -1 };
     if target == 0 || target == left_origin || target == right_origin { return false; }
-    var seen = [false; MaxFunctionBlocks];
-    var pending: i64[..MaxFunctionBlocks] = [target];
+    var seen: bool[>..<] = [];
+    seen.resize(blocks.len, false);
+    var pending: i64[>..<] = [target];
     seen[target] = true;
     var cursor = 0;
     while cursor < pending.len {
@@ -372,43 +373,63 @@ recursive fn paths_checked(block_id: i64, index: i64, key: Predicate, substitute
     result
 }
 
+var phi_check_queue: i64[>..<] = [];
+
 fn paths_checked_uncached(block_id: i64, index: i64, key: Predicate, substitute_phi: bool) -> bool {
     if !executable_blocks[block_id] { return false; }
-    var covered: bool[MaxFunctionBlocks] = [false; MaxFunctionBlocks];
     let head = first_check.get(key);
     var site = -1;
     if head { site = head; }
     while site >= 0 {
         let occurrence = check_sites[site];
-        let origin = occurrence.block_id;
-        if origin == block_id {
-            if occurrence.index < index { return true; }
-        } else { covered[origin] = true; }
+        if occurrence.block_id == block_id && occurrence.index < index { return true; }
         site = occurrence.next;
     }
     if block_id == 0 { return false; }
     if starts_value_instance(key, block_id) { return substitute_phi && phi_edges_checked(block_id, key); }
-    // Walk backward looking for an unchecked entry path. A backedge alone
-    // cannot establish a fact for the loop's first visit.
-    var seen: bool[MaxFunctionBlocks] = [false; MaxFunctionBlocks];
-    var pending: i64[..MaxFunctionBlocks] = [block_id];
-    seen[block_id] = true;
-    var cursor = 0;
-    while cursor < pending.len {
-        let target = pending[cursor];
-        cursor++;
-        var edge = dominators[target].first_predecessor;
-        while edge >= 0 {
-            let predecessor = predecessors[edge];
-            let source = predecessor.block_id;
-            if executable_edge(source, target) && !covered[source] && !seen[source] && !branch_proves(source, target, key) {
-                if source == 0 { return false; }
-                seen[source] = true;
-                if starts_value_instance(key, source) {
-                    if !substitute_phi || !phi_edges_checked(source, key) { return false; }
-                } else { pending.push(source); }
+    let phi_start = phi_check_queue.len;
+    {
+        var covered: bool[>..<] = [];
+        covered.resize(blocks.len, false);
+        site = if head { head } else { -1 };
+        while site >= 0 {
+            let occurrence = check_sites[site];
+            let origin = occurrence.block_id;
+            if origin != block_id { covered[origin] = true; }
+            site = occurrence.next;
+        }
+        // Walk backward looking for an unchecked entry path. A backedge alone
+        // cannot establish a fact for the loop's first visit.
+        var seen: bool[>..<] = [];
+        seen.resize(blocks.len, false);
+        var pending: i64[>..<] = [block_id];
+        seen[block_id] = true;
+        var cursor = 0;
+        while cursor < pending.len {
+            let target = pending[cursor];
+            cursor++;
+            var edge = dominators[target].first_predecessor;
+            while edge >= 0 {
+                let predecessor = predecessors[edge];
+                let source = predecessor.block_id;
+                if executable_edge(source, target) && !covered[source] && !seen[source] && !branch_proves(source, target, key) {
+                    if source == 0 { phi_check_queue.resize(phi_start); return false; }
+                    seen[source] = true;
+                    if starts_value_instance(key, source) {
+                        if !substitute_phi { phi_check_queue.resize(phi_start); return false; }
+                        phi_check_queue.push(source);
+                    } else { pending.push(source); }
+                }
+                edge = predecessor.next;
             }
-            edge = predecessor.next;
+        }
+    }
+    while phi_check_queue.len > phi_start {
+        let source = phi_check_queue[phi_check_queue.len - 1];
+        phi_check_queue.pop();
+        if !phi_edges_checked(source, key) {
+            phi_check_queue.resize(phi_start);
+            return false;
         }
     }
     return true;

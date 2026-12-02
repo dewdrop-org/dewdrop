@@ -896,21 +896,24 @@ fn verify_call_arguments(original: InstructionNode, node: InstructionNode) {
 }
 
 var lowered_dominators: BlockDominance[>..<] = [];
+var lowered_dominator_words: u64[>..<] = [];
+var lowered_dominator_stride = 0;
 
 fn verify_lowered_dominance(threaded: bool) {
     lowered_dominators.resize(0);
+    lowered_dominator_words.resize(0);
+    lowered_dominator_stride = 0;
     // Taking an original edge out of the graph cannot weaken dominance.
     // Threading adds edges, so verify with the final predecessor lists.
     if !threaded { return; }
-    lowered_dominators.resize(blocks.len, BlockDominance { words: [0xffffffffffffffff; DominanceWords] });
-    lowered_dominators[0].words = [1, 0, 0, 0, 0, 0, 0, 0];
+    lowered_dominator_stride = init_dominators(lowered_dominators, lowered_dominator_words, blocks.len);
     for id in lowered_blocks { lowered_dominators[id].first_predecessor = lowered_incoming[id]; }
-    close_dominators(lowered_dominators, lowered_predecessors[..]);
+    close_dominators(lowered_dominators, lowered_dominator_words, lowered_dominator_stride, lowered_predecessors[..]);
 }
 
 fn lowered_dominates(origin: i64, target: i64) -> bool {
     if lowered_dominators.len == 0 { return dominates(origin, target); }
-    return lowered_dominators[target].words[origin >> 6] & (1 as u64) << (origin & 63) != 0;
+    return dom_bit(lowered_dominator_words[..], lowered_dominator_stride, target, origin);
 }
 
 fn verify_rewrites(id: i64, trim: bool, threaded: bool) {
