@@ -4,6 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { promisify } = require('node:util');
 const vscode = require('vscode');
+const { activateLanguageClient } = require('./language-client');
 
 const execFile = promisify(childProcess.execFile);
 
@@ -230,6 +231,7 @@ class TasksView {
 }
 
 function activate(extension) {
+  activateLanguageClient(extension);
   const taskView = new TasksView();
   const stagedPrograms = new Map();
   async function removeStagedProgram(program) {

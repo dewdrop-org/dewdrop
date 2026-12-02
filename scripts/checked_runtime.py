@@ -39,7 +39,7 @@ def runtime_compiler(args):
     return (args.runtime_dew or args.runtime_bootstrap or ROOT / "build" / "dewdrop").resolve()
 
 
-def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_debug=False):
+def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_debug=False, js_host=False):
     if (ROOT / "self_host").is_dir():
         cache = ROOT / "build" / "cache" / "dew-runtime"
     else:
@@ -52,7 +52,7 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_d
         files.append(FOUNDATION / "native_memory.dew")
     files.extend(CHECKED / f"{name}.dew" for name in SHARED)
     if host == "wasm":
-        files.append(CHECKED / "wasm.dew")
+        files.append(CHECKED / ("wasm_js.dew" if js_host else "wasm.dew"))
     else:
         files.extend((CHECKED / "native.dew", CHECKED / f"{host}.dew"))
         if host != "linux":
@@ -63,9 +63,9 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_d
     files.append(CHECKED / f"stdlib_io_{io}.dew")
     if io != "unsupported":
         files.append(CHECKED / "files.dew")
-    network = "linux" if host == "linux" else "wasi" if host == "wasm" else "unsupported"
+    network = "linux" if host == "linux" else "wasi" if (host == "wasm" and not js_host) else "unsupported"
     files.append(CHECKED / f"net_{network}.dew")
-    if args.compiler_host:
+    if getattr(args, "compiler_host", False):
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
         if host in ("linux", "macos"):
             files.append(DRIVER / "test_command.dew")
@@ -200,9 +200,9 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
     return source
 
 
-def wasm_storage(work, compiler_host=False, debug_fault=None):
+def wasm_storage(work, compiler_host=False, debug_fault=None, *, js_host=False):
     source = work / "checked-host.wat"
-    entries = (
+    entries = () if js_host else (
         ("root_commit", 2, True), ("root_clear", 3, False), ("root_copy", 4, False),
         ("entry_is_run", 0, True), ("entry_invoke", 1, True), ("entry_event", 1, True),
     )
@@ -224,7 +224,7 @@ def wasm_storage(work, compiler_host=False, debug_fault=None):
     data = [init(1024, messages)]
     if compiler_host:
         records = compiler_records()
-        if len(records) > 8192:
+        if len(records) > 16384:
             raise ValueError("compiler diagnostics do not fit in the runtime static page")
         data.append(init(16384, records))
     if debug_fault:

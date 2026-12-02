@@ -1,0 +1,1653 @@
+// Recoverable multi-file Dew declaration scanner, scope/binding analyzer,
+// reference resolver, and diagnostic pass (flat Array<U32> tables, zero AST).
+
+fn ls_tok_count(tokens: Words) -> U32 { tokens.len / 3 }
+fn ls_tok_start(tokens: Words, i: U32) -> U32 { tokens[i * 3] }
+fn ls_tok_end(tokens: Words, i: U32) -> U32 { tokens[i * 3 + 1] }
+fn ls_tok_kind(tokens: Words, i: U32) -> U32 { tokens[i * 3 + 2] }
+
+fn ls_tok_is(src: String, tokens: Words, i: U32, lit: String) -> Bool {
+    if i >= ls_tok_count(tokens) { return false; }
+    ls_span_is(src, ls_tok_start(tokens, i), ls_tok_end(tokens, i), lit)
+}
+
+fn ls_next_code_tok(tokens: Words, i: U32, limit: U32) -> U32 {
+    var k = i;
+    while k < limit {
+        let tk = ls_tok_kind(tokens, k);
+        if tk != 7 && tk != 13 { return k; }
+        k = k + 1;
+    }
+    limit
+}
+
+fn ls_find_tok_ge(tokens: Words, offset: U32) -> U32 {
+    var lo = 0u32;
+    var hi = ls_tok_count(tokens);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ls_tok_start(tokens, mid) < offset { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+fn ls_decl_count(decls: Words) -> U32 { decls.len / 10 }
+fn ls_binding_count(bindings: Words) -> U32 { bindings.len / 10 }
+fn ls_ref_count(refs: Words) -> U32 { refs.len / 7 }
+
+fn ls_push_decl(
+    decls: Words,
+    file_and_kind: U64,
+    name_span: U64,
+    sig_span: U64,
+    body_span: U64,
+    flags_and_parent: U64
+) -> U32 {
+    let idx = ls_decl_count(decls);
+    decls.push(u32_low(file_and_kind));
+    decls.push(u32_high(file_and_kind));
+    decls.push(u32_low(name_span));
+    decls.push(u32_high(name_span));
+    decls.push(u32_low(sig_span));
+    decls.push(u32_high(sig_span));
+    decls.push(u32_low(body_span));
+    decls.push(u32_high(body_span));
+    decls.push(u32_low(flags_and_parent));
+    decls.push(u32_high(flags_and_parent));
+    idx
+}
+
+fn ls_push_binding(
+    bindings: Words,
+    decl_and_kind: U64,
+    scope_and_parent: U64,
+    scope_span: U64,
+    name_span: U64,
+    type_span: U64
+) -> U32 {
+    let idx = ls_binding_count(bindings);
+    bindings.push(u32_low(decl_and_kind));
+    bindings.push(u32_low(scope_and_parent));
+    bindings.push(u32_high(scope_and_parent));
+    bindings.push(u32_low(scope_span));
+    bindings.push(u32_high(scope_span));
+    bindings.push(u32_low(name_span));
+    bindings.push(u32_high(name_span));
+    bindings.push(u32_high(decl_and_kind));
+    bindings.push(u32_low(type_span));
+    bindings.push(u32_high(type_span));
+    idx
+}
+
+fn ls_push_ref(
+    refs: Words,
+    file_and_role: U64,
+    span: U64,
+    target_decl: U32,
+    target_binding: U32,
+    parent_decl: U32
+) -> Unit {
+    refs.push(u32_low(file_and_role));
+    refs.push(u32_low(span));
+    refs.push(u32_high(span));
+    refs.push(u32_high(file_and_role));
+    refs.push(target_decl);
+    refs.push(target_binding);
+    refs.push(parent_decl);
+}
+
+fn ls_is_top_level_head(src: String, tokens: Words, ti: U32, limit: U32) -> Bool {
+    if ti >= limit { return false; }
+    let s = ls_tok_start(tokens, ti);
+    let e = ls_tok_end(tokens, ti);
+    if ls_span_is(src, s, e, "fn") || ls_span_is(src, s, e, "struct") ||
+        ls_span_is(src, s, e, "enum") || ls_span_is(src, s, e, "type") ||
+        ls_span_is(src, s, e, "extern") || ls_span_is(src, s, e, "pub") ||
+        ls_span_is(src, s, e, "export") || ls_span_is(src, s, e, "recursive") ||
+        ls_span_is(src, s, e, "#feature") {
+        return true;
+    }
+    if ls_span_is(src, s, e, "test") {
+        let nx = ls_next_code_tok(tokens, ti + 1, limit);
+        if nx < limit && ls_tok_kind(tokens, nx) == 5 { return true; }
+    }
+    false
+}
+
+fn ls_is_at_line_start(src: String, file_start: U32, offset: U32) -> Bool {
+    var p = offset;
+    while p > file_start {
+        let c = ls_byte(src, p - 1);
+        if c == 10 || c == 13 { return true; }
+        if c != 32 && c != 9 { return false; }
+        p = p - 1;
+    }
+    true
+}
+
+// Find matching closing brace starting AT an opening '{' token, with top-level sync recovery.
+// Returns u32_pair(close_tok_index_or_stop, closed_flag 1|0).
+fn ls_match_brace_recoverable(
+    src: String,
+    tokens: Words,
+    diags: Words,
+    file_idx: U32,
+    file_start: U32,
+    open_and_limit: U64
+) -> U64 {
+    let open_ti = u32_low(open_and_limit);
+    let limit = u32_high(open_and_limit);
+    var i = open_ti + 1;
+    var depth_b = 1u32;
+    while i < limit {
+        let tk = ls_tok_kind(tokens, i);
+        if tk != 7 && tk != 13 {
+            let s = ls_tok_start(tokens, i);
+            let e = ls_tok_end(tokens, i);
+            if e - s == 1 {
+                let c = ls_byte(src, s);
+                if c == 123 { depth_b = depth_b + 1; }
+                else if c == 125 {
+                    depth_b = depth_b - 1;
+                    if depth_b == 0 { return u32_pair(i, 1); }
+                }
+            } else if depth_b > 0 && ls_is_at_line_start(src, file_start, s) && ls_is_top_level_head(src, tokens, i, limit) {
+                // Recover from missing '}' before the next top-level declaration
+                ls_add_diag(diags, file_idx, ls_tok_start(tokens, open_ti), ls_tok_end(tokens, open_ti), 1, 6);
+                return u32_pair(i, 0);
+            }
+        }
+        i = i + 1;
+    }
+    ls_add_diag(diags, file_idx, ls_tok_start(tokens, open_ti), ls_tok_end(tokens, open_ti), 1, 6);
+    u32_pair(limit, 0)
+}
+
+fn ls_skip_balanced(src: String, tokens: Words, open_ti: U32, limit: U32, open_ch: U32, close_ch: U32) -> U32 {
+    var i = open_ti + 1;
+    var lvl = 1u32;
+    while i < limit {
+        let tk = ls_tok_kind(tokens, i);
+        if tk != 7 && tk != 13 {
+            let s = ls_tok_start(tokens, i);
+            let e = ls_tok_end(tokens, i);
+            if e - s == 1 {
+                let c = ls_byte(src, s);
+                if c == open_ch { lvl = lvl + 1; }
+                else if c == close_ch {
+                    lvl = lvl - 1;
+                    if lvl == 0 { return i; }
+                } else if open_ch == 40 && (c == 123 || c == 125) {
+                    return i;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    limit
+}
+
+fn ls_check_type_span_scalars(src: String, tokens: Words, diags: Words, file_idx: U32, ti_start: U32, ti_end: U32) -> Unit {
+    var i = ti_start;
+    while i < ti_end {
+        if ls_tok_kind(tokens, i) == 1 {
+            let s = ls_tok_start(tokens, i);
+            let e = ls_tok_end(tokens, i);
+            if ls_is_unsupported_scalar(src, s, e) {
+                ls_add_diag(diags, file_idx, s, e, 1, 14);
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn ls_scan_struct_fields(
+    src: String,
+    tokens: Words,
+    decls: Words,
+    diags: Words,
+    file_and_parent: U64,
+    tok_range: U64
+) -> Unit {
+    let file_idx = u32_low(file_and_parent);
+    let parent_one = u32_high(file_and_parent);
+    var i = ls_next_code_tok(tokens, u32_low(tok_range), u32_high(tok_range));
+    let limit = u32_high(tok_range);
+    while i < limit {
+        if ls_tok_is(src, tokens, i, ";") {
+            i = ls_next_code_tok(tokens, i + 1, limit);
+            continue;
+        }
+        if ls_tok_is(src, tokens, i, ",") {
+            ls_add_diag(diags, file_idx, ls_tok_start(tokens, i), ls_tok_end(tokens, i), 1, 9);
+            i = ls_next_code_tok(tokens, i + 1, limit);
+            continue;
+        }
+        var flags = 0u32;
+        let field_sig_start = ls_tok_start(tokens, i);
+        if ls_tok_is(src, tokens, i, "pub") {
+            flags = flags | 1u32;
+            i = ls_next_code_tok(tokens, i + 1, limit);
+        }
+        if i < limit && ls_tok_is(src, tokens, i, "mut") {
+            flags = flags | 2u32;
+            i = ls_next_code_tok(tokens, i + 1, limit);
+        }
+        if i >= limit { break; }
+        let tk = ls_tok_kind(tokens, i);
+        if tk != 1 && tk != 3 && tk != 15 {
+            i = ls_next_code_tok(tokens, i + 1, limit);
+            continue;
+        }
+        let name_s = ls_tok_start(tokens, i);
+        let name_e = ls_tok_end(tokens, i);
+        let colon_i = ls_next_code_tok(tokens, i + 1, limit);
+        if colon_i < limit && ls_tok_is(src, tokens, colon_i, ":") {
+            var ti = ls_next_code_tok(tokens, colon_i + 1, limit);
+            let type_ti = ti;
+            var type_end = name_e;
+            var angle = 0u32;
+            var paren = 0u32;
+            var brack = 0u32;
+            while ti < limit {
+                if ls_tok_kind(tokens, ti) == 7 || ls_tok_kind(tokens, ti) == 13 {
+                    ti = ti + 1;
+                    continue;
+                }
+                let ts = ls_tok_start(tokens, ti);
+                let te = ls_tok_end(tokens, ti);
+                if angle == 0 && paren == 0 && brack == 0 {
+                    if ls_span_is(src, ts, te, ";") { break; }
+                    if ls_span_is(src, ts, te, ",") {
+                        ls_add_diag(diags, file_idx, ts, te, 1, 9);
+                        break;
+                    }
+                    // Newline separates fields when next token starts a new field `ident:` or `mut`/`pub`
+                    if ti > type_ti {
+                        var has_nl = false;
+                        var p = type_end;
+                        while p < ts {
+                            if ls_is_newline(ls_byte(src, p)) { has_nl = true; break; }
+                            p = p + 1;
+                        }
+                        if has_nl { break; }
+                    }
+                }
+                if te - ts == 1 {
+                    let ch = ls_byte(src, ts);
+                    if ch == 60 { angle = angle + 1; }
+                    else if ch == 62 && angle > 0 { angle = angle - 1; }
+                    else if ch == 40 { paren = paren + 1; }
+                    else if ch == 41 && paren > 0 { paren = paren - 1; }
+                    else if ch == 91 { brack = brack + 1; }
+                    else if ch == 93 && brack > 0 { brack = brack - 1; }
+                }
+                type_end = te;
+                ti = ti + 1;
+            }
+            ls_check_type_span_scalars(src, tokens, diags, file_idx, type_ti, ti);
+            let _ = ls_push_decl(
+                decls,
+                u32_pair(file_idx, 7),
+                u32_pair(name_s, name_e),
+                u32_pair(field_sig_start, type_end),
+                u32_pair(field_sig_start, type_end),
+                u32_pair(flags, parent_one)
+            );
+            i = ti;
+            if i < limit && (ls_tok_is(src, tokens, i, ";") || ls_tok_is(src, tokens, i, ",")) {
+                i = ls_next_code_tok(tokens, i + 1, limit);
+            }
+        } else {
+            i = ls_next_code_tok(tokens, i + 1, limit);
+        }
+    }
+}
+
+fn ls_scan_enum_variants(
+    src: String,
+    tokens: Words,
+    decls: Words,
+    diags: Words,
+    file_and_parent: U64,
+    tok_range: U64
+) -> Unit {
+    let file_idx = u32_low(file_and_parent);
+    let parent_one = u32_high(file_and_parent);
+    var i = ls_next_code_tok(tokens, u32_low(tok_range), u32_high(tok_range));
+    let limit = u32_high(tok_range);
+    while i < limit {
+        if ls_tok_is(src, tokens, i, ";") {
+            i = ls_next_code_tok(tokens, i + 1, limit);
+            continue;
+        }
+        if ls_tok_is(src, tokens, i, ",") {
+            ls_add_diag(diags, file_idx, ls_tok_start(tokens, i), ls_tok_end(tokens, i), 1, 9);
+            i = ls_next_code_tok(tokens, i + 1, limit);
+            continue;
+        }
+        if ls_tok_kind(tokens, i) != 1 {
+            i = ls_next_code_tok(tokens, i + 1, limit);
+            continue;
+        }
+        let name_s = ls_tok_start(tokens, i);
+        let name_e = ls_tok_end(tokens, i);
+        var sig_end = name_e;
+        var nx = ls_next_code_tok(tokens, i + 1, limit);
+        if nx < limit && ls_tok_is(src, tokens, nx, "(") {
+            let cl = ls_skip_balanced(src, tokens, nx, limit, 40, 41);
+            ls_check_type_span_scalars(src, tokens, diags, file_idx, nx + 1, cl);
+            sig_end = if cl < limit { ls_tok_end(tokens, cl) } else { ls_tok_end(tokens, limit - 1) };
+            let _ = ls_push_decl(
+                decls,
+                u32_pair(file_idx, 8),
+                u32_pair(name_s, name_e),
+                u32_pair(name_s, sig_end),
+                u32_pair(name_s, sig_end),
+                u32_pair(0, parent_one)
+            );
+            i = if cl < limit { ls_next_code_tok(tokens, cl + 1, limit) } else { limit };
+        } else if nx < limit && ls_tok_is(src, tokens, nx, "{") {
+            let cl = ls_skip_balanced(src, tokens, nx, limit, 123, 125);
+            sig_end = if cl < limit { ls_tok_end(tokens, cl) } else { ls_tok_end(tokens, limit - 1) };
+            let v_idx = ls_push_decl(
+                decls,
+                u32_pair(file_idx, 8),
+                u32_pair(name_s, name_e),
+                u32_pair(name_s, sig_end),
+                u32_pair(ls_tok_start(tokens, nx), sig_end),
+                u32_pair(0, parent_one)
+            );
+            ls_scan_struct_fields(src, tokens, decls, diags, u32_pair(file_idx, v_idx + 1), u32_pair(nx + 1, cl));
+            i = if cl < limit { ls_next_code_tok(tokens, cl + 1, limit) } else { limit };
+        } else {
+            let _ = ls_push_decl(
+                decls,
+                u32_pair(file_idx, 8),
+                u32_pair(name_s, name_e),
+                u32_pair(name_s, sig_end),
+                u32_pair(name_s, sig_end),
+                u32_pair(0, parent_one)
+            );
+            i = nx;
+        }
+    }
+}
+
+fn ls_scan_extern_block(
+    src: String,
+    tokens: Words,
+    decls: Words,
+    diags: Words,
+    file_and_parent: U64,
+    tok_range: U64
+) -> Unit {
+    let file_idx = u32_low(file_and_parent);
+    let parent_one = u32_high(file_and_parent);
+    var i = ls_next_code_tok(tokens, u32_low(tok_range), u32_high(tok_range));
+    let limit = u32_high(tok_range);
+    while i < limit {
+        if ls_tok_is(src, tokens, i, ";") {
+            i = ls_next_code_tok(tokens, i + 1, limit);
+            continue;
+        }
+        let sig_start = ls_tok_start(tokens, i);
+        var flags = 0u32;
+        if ls_tok_is(src, tokens, i, "pub") {
+            flags = flags | 1u32;
+            i = ls_next_code_tok(tokens, i + 1, limit);
+        }
+        if i < limit && ls_tok_kind(tokens, i) == 5 {
+            i = ls_next_code_tok(tokens, i + 1, limit);
+        }
+        if i < limit && ls_tok_is(src, tokens, i, "fn") {
+            let name_i = ls_next_code_tok(tokens, i + 1, limit);
+            if name_i >= limit { break; }
+            let name_s = ls_tok_start(tokens, name_i);
+            let name_e = ls_tok_end(tokens, name_i);
+            var ti = ls_next_code_tok(tokens, name_i + 1, limit);
+            if ti < limit && ls_tok_is(src, tokens, ti, "<") {
+                ti = ls_skip_balanced(src, tokens, ti, limit, 60, 62);
+                if ti < limit { ti = ls_next_code_tok(tokens, ti + 1, limit); }
+            }
+            if ti < limit && ls_tok_is(src, tokens, ti, "(") {
+                let close_p = ls_skip_balanced(src, tokens, ti, limit, 40, 41);
+                ls_check_type_span_scalars(src, tokens, diags, file_idx, ti + 1, close_p);
+                ti = if close_p < limit { ls_next_code_tok(tokens, close_p + 1, limit) } else { limit };
+            }
+            var sig_end = name_e;
+            var has_arrow = false;
+            if ti < limit && ls_tok_is(src, tokens, ti, "->") {
+                has_arrow = true;
+                ti = ls_next_code_tok(tokens, ti + 1, limit);
+                let ret_start = ti;
+                while ti < limit && !ls_tok_is(src, tokens, ti, ";") && !ls_tok_is(src, tokens, ti, "fn") && !ls_tok_is(src, tokens, ti, "pub") {
+                    sig_end = ls_tok_end(tokens, ti);
+                    ti = ls_next_code_tok(tokens, ti + 1, limit);
+                }
+                ls_check_type_span_scalars(src, tokens, diags, file_idx, ret_start, ti);
+            } else {
+                sig_end = if ti > 0 && ti <= limit { ls_tok_end(tokens, ti - 1) } else { name_e };
+            }
+            if !has_arrow {
+                ls_add_diag(diags, file_idx, name_s, name_e, 1, 7);
+            }
+            let _ = ls_push_decl(
+                decls,
+                u32_pair(file_idx, 5),
+                u32_pair(name_s, name_e),
+                u32_pair(sig_start, sig_end),
+                u32_pair(sig_start, sig_end),
+                u32_pair(flags, parent_one)
+            );
+            i = if ti < limit && ls_tok_is(src, tokens, ti, ";") { ls_next_code_tok(tokens, ti + 1, limit) } else { ti };
+        } else {
+            i = ls_next_code_tok(tokens, i + 1, limit);
+        }
+    }
+}
+
+// Pass 2: Scan top-level declarations for one file.
+fn ls_scan_file_decls(
+    src: String,
+    tokens: Words,
+    decls: Words,
+    diags: Words,
+    file_and_fstart: U64,
+    tok_range: U64
+) -> Unit {
+    let file_idx = u32_low(file_and_fstart);
+    let file_start = u32_high(file_and_fstart);
+    var i = ls_next_code_tok(tokens, u32_low(tok_range), u32_high(tok_range));
+    let limit = u32_high(tok_range);
+    while i < limit {
+        // Skip #feature(...) directive
+        if ls_tok_kind(tokens, i) == 8 {
+            let nx = ls_next_code_tok(tokens, i + 1, limit);
+            if nx < limit && ls_tok_is(src, tokens, nx, "(") {
+                let cl = ls_skip_balanced(src, tokens, nx, limit, 40, 41);
+                i = if cl < limit { ls_next_code_tok(tokens, cl + 1, limit) } else { limit };
+            } else {
+                i = nx;
+            }
+            continue;
+        }
+        // Skip freestanding;
+        if ls_tok_is(src, tokens, i, "freestanding") {
+            let nx = ls_next_code_tok(tokens, i + 1, limit);
+            i = if nx < limit && ls_tok_is(src, tokens, nx, ";") { ls_next_code_tok(tokens, nx + 1, limit) } else { nx };
+            continue;
+        }
+        // Stray closing brace at top level
+        if ls_tok_is(src, tokens, i, "}") || ls_tok_is(src, tokens, i, ")") || ls_tok_is(src, tokens, i, "]") {
+            ls_add_diag(diags, file_idx, ls_tok_start(tokens, i), ls_tok_end(tokens, i), 1, 13);
+            i = ls_next_code_tok(tokens, i + 1, limit);
+            continue;
+        }
+        let decl_start = ls_tok_start(tokens, i);
+        var flags = 0u32;
+        var is_extern = false;
+        while i < limit {
+            if ls_tok_is(src, tokens, i, "pub") { flags = flags | 1u32; i = ls_next_code_tok(tokens, i + 1, limit); }
+            else if ls_tok_is(src, tokens, i, "export") { flags = flags | 8u32; i = ls_next_code_tok(tokens, i + 1, limit); }
+            else if ls_tok_is(src, tokens, i, "recursive") { flags = flags | 4u32; i = ls_next_code_tok(tokens, i + 1, limit); }
+            else if ls_tok_is(src, tokens, i, "extern") { is_extern = true; i = ls_next_code_tok(tokens, i + 1, limit); }
+            else if ls_tok_is(src, tokens, i, "native") { i = ls_next_code_tok(tokens, i + 1, limit); }
+            else { break; }
+        }
+        if i >= limit { break; }
+
+        // extern "mod" { ... } or extern "mod" ["sym"] fn ...
+        if is_extern {
+            var ext_mod_s = decl_start;
+            var ext_mod_e = ls_tok_end(tokens, i);
+            while i < limit && ls_tok_kind(tokens, i) == 5 {
+                ext_mod_s = ls_tok_start(tokens, i);
+                ext_mod_e = ls_tok_end(tokens, i);
+                i = ls_next_code_tok(tokens, i + 1, limit);
+            }
+            if i < limit && ls_tok_is(src, tokens, i, "{") {
+                let open_b = i;
+                let res = ls_match_brace_recoverable(src, tokens, diags, file_idx, file_start, u32_pair(open_b, limit));
+                let close_b = u32_low(res);
+                let closed = u32_high(res);
+                let end_byte = if closed == 1 { ls_tok_end(tokens, close_b) } else if close_b > open_b { ls_tok_end(tokens, close_b - 1) } else { ls_tok_end(tokens, open_b) };
+                let blk_idx = ls_push_decl(
+                    decls,
+                    u32_pair(file_idx, 9),
+                    u32_pair(ext_mod_s, ext_mod_e),
+                    u32_pair(decl_start, ls_tok_start(tokens, open_b)),
+                    u32_pair(ls_tok_start(tokens, open_b), end_byte),
+                    u32_pair(flags, 0)
+                );
+                ls_scan_extern_block(src, tokens, decls, diags, u32_pair(file_idx, blk_idx + 1), u32_pair(open_b + 1, close_b));
+                i = if closed == 1 { ls_next_code_tok(tokens, close_b + 1, limit) } else { close_b };
+                continue;
+            }
+            if i < limit && ls_tok_is(src, tokens, i, "fn") {
+                let name_i = ls_next_code_tok(tokens, i + 1, limit);
+                if name_i >= limit { break; }
+                let name_s = ls_tok_start(tokens, name_i);
+                let name_e = ls_tok_end(tokens, name_i);
+                var ti = ls_next_code_tok(tokens, name_i + 1, limit);
+                if ti < limit && ls_tok_is(src, tokens, ti, "(") {
+                    let cl = ls_skip_balanced(src, tokens, ti, limit, 40, 41);
+                    ls_check_type_span_scalars(src, tokens, diags, file_idx, ti + 1, cl);
+                    ti = if cl < limit { ls_next_code_tok(tokens, cl + 1, limit) } else { limit };
+                }
+                var sig_end = name_e;
+                var has_arrow = false;
+                if ti < limit && ls_tok_is(src, tokens, ti, "->") {
+                    has_arrow = true;
+                    ti = ls_next_code_tok(tokens, ti + 1, limit);
+                    let ret_s = ti;
+                    while ti < limit && !ls_tok_is(src, tokens, ti, ";") && !ls_tok_is(src, tokens, ti, "{") {
+                        sig_end = ls_tok_end(tokens, ti);
+                        ti = ls_next_code_tok(tokens, ti + 1, limit);
+                    }
+                    ls_check_type_span_scalars(src, tokens, diags, file_idx, ret_s, ti);
+                } else {
+                    ls_add_diag(diags, file_idx, name_s, name_e, 1, 7);
+                }
+                let _ = ls_push_decl(
+                    decls,
+                    u32_pair(file_idx, 5),
+                    u32_pair(name_s, name_e),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(flags, 0)
+                );
+                i = if ti < limit && ls_tok_is(src, tokens, ti, ";") { ls_next_code_tok(tokens, ti + 1, limit) } else { ti };
+                continue;
+            }
+        }
+
+        // fn name[<T>](params) -> Ret { body }
+        if ls_tok_is(src, tokens, i, "fn") {
+            let name_i = ls_next_code_tok(tokens, i + 1, limit);
+            if name_i >= limit { break; }
+            let name_s = ls_tok_start(tokens, name_i);
+            let name_e = ls_tok_end(tokens, name_i);
+            var ti = ls_next_code_tok(tokens, name_i + 1, limit);
+            if ti < limit && ls_tok_is(src, tokens, ti, "<") {
+                flags = flags | 16u32;
+                let cl_g = ls_skip_balanced(src, tokens, ti, limit, 60, 62);
+                ti = if cl_g < limit { ls_next_code_tok(tokens, cl_g + 1, limit) } else { limit };
+            }
+            var sig_end = name_e;
+            if ti < limit && ls_tok_is(src, tokens, ti, "(") {
+                let cl_p = ls_skip_balanced(src, tokens, ti, limit, 40, 41);
+                ls_check_type_span_scalars(src, tokens, diags, file_idx, ti + 1, cl_p);
+                if cl_p < limit {
+                    sig_end = ls_tok_end(tokens, cl_p);
+                    ti = ls_next_code_tok(tokens, cl_p + 1, limit);
+                } else {
+                    ls_add_diag(diags, file_idx, ls_tok_start(tokens, ti), ls_tok_end(tokens, ti), 1, 6);
+                    ti = limit;
+                }
+            }
+            var has_arrow = false;
+            if ti < limit && ls_tok_is(src, tokens, ti, "->") {
+                has_arrow = true;
+                ti = ls_next_code_tok(tokens, ti + 1, limit);
+                let ret_s = ti;
+                while ti < limit && !ls_tok_is(src, tokens, ti, "{") && !ls_tok_is(src, tokens, ti, ";") {
+                    if ls_is_at_line_start(src, file_start, ls_tok_start(tokens, ti)) && ls_is_top_level_head(src, tokens, ti, limit) {
+                        break;
+                    }
+                    sig_end = ls_tok_end(tokens, ti);
+                    ti = ls_next_code_tok(tokens, ti + 1, limit);
+                }
+                ls_check_type_span_scalars(src, tokens, diags, file_idx, ret_s, ti);
+            }
+            if !has_arrow {
+                ls_add_diag(diags, file_idx, name_s, name_e, 1, 7);
+            }
+            if ti < limit && ls_tok_is(src, tokens, ti, "{") {
+                let open_b = ti;
+                let res = ls_match_brace_recoverable(src, tokens, diags, file_idx, file_start, u32_pair(open_b, limit));
+                let close_b = u32_low(res);
+                let closed = u32_high(res);
+                let end_byte = if closed == 1 { ls_tok_end(tokens, close_b) } else if close_b > open_b { ls_tok_end(tokens, close_b - 1) } else { ls_tok_end(tokens, open_b) };
+                let _ = ls_push_decl(
+                    decls,
+                    u32_pair(file_idx, 1),
+                    u32_pair(name_s, name_e),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(ls_tok_start(tokens, open_b), end_byte),
+                    u32_pair(flags, 0)
+                );
+                i = if closed == 1 { ls_next_code_tok(tokens, close_b + 1, limit) } else { close_b };
+            } else {
+                let _ = ls_push_decl(
+                    decls,
+                    u32_pair(file_idx, 1),
+                    u32_pair(name_s, name_e),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(flags, 0)
+                );
+                i = if ti < limit && ls_tok_is(src, tokens, ti, ";") { ls_next_code_tok(tokens, ti + 1, limit) } else { ti };
+            }
+            continue;
+        }
+
+        // struct Name[<T>] { fields }
+        if ls_tok_is(src, tokens, i, "struct") {
+            let name_i = ls_next_code_tok(tokens, i + 1, limit);
+            if name_i >= limit { break; }
+            let name_s = ls_tok_start(tokens, name_i);
+            let name_e = ls_tok_end(tokens, name_i);
+            var sig_end = name_e;
+            var ti = ls_next_code_tok(tokens, name_i + 1, limit);
+            if ti < limit && ls_tok_is(src, tokens, ti, "<") {
+                flags = flags | 16u32;
+                let cl_g = ls_skip_balanced(src, tokens, ti, limit, 60, 62);
+                if cl_g < limit {
+                    sig_end = ls_tok_end(tokens, cl_g);
+                    ti = ls_next_code_tok(tokens, cl_g + 1, limit);
+                } else { ti = limit; }
+            }
+            if ti < limit && ls_tok_is(src, tokens, ti, "{") {
+                let open_b = ti;
+                let res = ls_match_brace_recoverable(src, tokens, diags, file_idx, file_start, u32_pair(open_b, limit));
+                let close_b = u32_low(res);
+                let closed = u32_high(res);
+                let end_byte = if closed == 1 { ls_tok_end(tokens, close_b) } else if close_b > open_b { ls_tok_end(tokens, close_b - 1) } else { ls_tok_end(tokens, open_b) };
+                let st_idx = ls_push_decl(
+                    decls,
+                    u32_pair(file_idx, 2),
+                    u32_pair(name_s, name_e),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(ls_tok_start(tokens, open_b), end_byte),
+                    u32_pair(flags, 0)
+                );
+                ls_scan_struct_fields(src, tokens, decls, diags, u32_pair(file_idx, st_idx + 1), u32_pair(open_b + 1, close_b));
+                i = if closed == 1 { ls_next_code_tok(tokens, close_b + 1, limit) } else { close_b };
+            } else {
+                let _ = ls_push_decl(
+                    decls,
+                    u32_pair(file_idx, 2),
+                    u32_pair(name_s, name_e),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(flags, 0)
+                );
+                i = ti;
+            }
+            continue;
+        }
+
+        // enum Name[<T>] { variants }
+        if ls_tok_is(src, tokens, i, "enum") {
+            let name_i = ls_next_code_tok(tokens, i + 1, limit);
+            if name_i >= limit { break; }
+            let name_s = ls_tok_start(tokens, name_i);
+            let name_e = ls_tok_end(tokens, name_i);
+            var sig_end = name_e;
+            var ti = ls_next_code_tok(tokens, name_i + 1, limit);
+            if ti < limit && ls_tok_is(src, tokens, ti, "<") {
+                flags = flags | 16u32;
+                let cl_g = ls_skip_balanced(src, tokens, ti, limit, 60, 62);
+                if cl_g < limit {
+                    sig_end = ls_tok_end(tokens, cl_g);
+                    ti = ls_next_code_tok(tokens, cl_g + 1, limit);
+                } else { ti = limit; }
+            }
+            if ti < limit && ls_tok_is(src, tokens, ti, "{") {
+                let open_b = ti;
+                let res = ls_match_brace_recoverable(src, tokens, diags, file_idx, file_start, u32_pair(open_b, limit));
+                let close_b = u32_low(res);
+                let closed = u32_high(res);
+                let end_byte = if closed == 1 { ls_tok_end(tokens, close_b) } else if close_b > open_b { ls_tok_end(tokens, close_b - 1) } else { ls_tok_end(tokens, open_b) };
+                let en_idx = ls_push_decl(
+                    decls,
+                    u32_pair(file_idx, 3),
+                    u32_pair(name_s, name_e),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(ls_tok_start(tokens, open_b), end_byte),
+                    u32_pair(flags, 0)
+                );
+                ls_scan_enum_variants(src, tokens, decls, diags, u32_pair(file_idx, en_idx + 1), u32_pair(open_b + 1, close_b));
+                i = if closed == 1 { ls_next_code_tok(tokens, close_b + 1, limit) } else { close_b };
+            } else {
+                let _ = ls_push_decl(
+                    decls,
+                    u32_pair(file_idx, 3),
+                    u32_pair(name_s, name_e),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(decl_start, sig_end),
+                    u32_pair(flags, 0)
+                );
+                i = ti;
+            }
+            continue;
+        }
+
+        // type Alias = Target;
+        if ls_tok_is(src, tokens, i, "type") {
+            let name_i = ls_next_code_tok(tokens, i + 1, limit);
+            if name_i >= limit { break; }
+            let name_s = ls_tok_start(tokens, name_i);
+            let name_e = ls_tok_end(tokens, name_i);
+            var ti = ls_next_code_tok(tokens, name_i + 1, limit);
+            var sig_end = name_e;
+            let rhs_start = ti;
+            while ti < limit && !ls_tok_is(src, tokens, ti, ";") {
+                if ls_is_at_line_start(src, file_start, ls_tok_start(tokens, ti)) && ls_is_top_level_head(src, tokens, ti, limit) {
+                    break;
+                }
+                sig_end = ls_tok_end(tokens, ti);
+                ti = ls_next_code_tok(tokens, ti + 1, limit);
+            }
+            ls_check_type_span_scalars(src, tokens, diags, file_idx, rhs_start, ti);
+            let _ = ls_push_decl(
+                decls,
+                u32_pair(file_idx, 4),
+                u32_pair(name_s, name_e),
+                u32_pair(decl_start, sig_end),
+                u32_pair(decl_start, sig_end),
+                u32_pair(flags, 0)
+            );
+            i = if ti < limit && ls_tok_is(src, tokens, ti, ";") { ls_next_code_tok(tokens, ti + 1, limit) } else { ti };
+            continue;
+        }
+
+        // test "name" { body }
+        if ls_tok_is(src, tokens, i, "test") {
+            let name_i = ls_next_code_tok(tokens, i + 1, limit);
+            if name_i < limit && ls_tok_kind(tokens, name_i) == 5 {
+                let name_s = ls_tok_start(tokens, name_i);
+                let name_e = ls_tok_end(tokens, name_i);
+                let open_b = ls_next_code_tok(tokens, name_i + 1, limit);
+                if open_b < limit && ls_tok_is(src, tokens, open_b, "{") {
+                    let res = ls_match_brace_recoverable(src, tokens, diags, file_idx, file_start, u32_pair(open_b, limit));
+                    let close_b = u32_low(res);
+                    let closed = u32_high(res);
+                    let end_byte = if closed == 1 { ls_tok_end(tokens, close_b) } else if close_b > open_b { ls_tok_end(tokens, close_b - 1) } else { ls_tok_end(tokens, open_b) };
+                    let _ = ls_push_decl(
+                        decls,
+                        u32_pair(file_idx, 6),
+                        u32_pair(name_s, name_e),
+                        u32_pair(decl_start, name_e),
+                        u32_pair(ls_tok_start(tokens, open_b), end_byte),
+                        u32_pair(flags, 0)
+                    );
+                    i = if closed == 1 { ls_next_code_tok(tokens, close_b + 1, limit) } else { close_b };
+                    continue;
+                }
+            }
+        }
+
+        i = ls_next_code_tok(tokens, i + 1, limit);
+    }
+}
+
+// Pass 2b: Check duplicate top-level declaration names across the entire package.
+fn ls_check_dup_decls(src: String, decls: Words, diags: Words) -> Unit {
+    let n = ls_decl_count(decls);
+    var i = 0u32;
+    while i < n {
+        let base_i = i * 10;
+        let kind_i = decls[base_i + 1];
+        if kind_i >= 1 && kind_i <= 5 {
+            let s_i = decls[base_i + 2];
+            let e_i = decls[base_i + 3];
+            var j = 0u32;
+            while j < i {
+                let base_j = j * 10;
+                let kind_j = decls[base_j + 1];
+                if kind_j >= 1 && kind_j <= 5 {
+                    if ls_span_eq(src, s_i, e_i, decls[base_j + 2], decls[base_j + 3]) {
+                        ls_add_diag(diags, decls[base_i], s_i, e_i, 1, 10);
+                        break;
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+// --- Lookup helpers across decls and bindings ---
+
+fn ls_find_top_decl(src: String, decls: Words, name_s: U32, name_e: U32) -> U32 {
+    let n = ls_decl_count(decls);
+    var i = 0u32;
+    while i < n {
+        let b = i * 10;
+        let k = decls[b + 1];
+        if k >= 1 && k <= 5 {
+            if ls_span_eq(src, decls[b + 2], decls[b + 3], name_s, name_e) {
+                return i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn ls_find_child_decl(src: String, decls: Words, parent_one: U32, name_s: U32, name_e: U32) -> U32 {
+    if parent_one == 0 { return 0; }
+    let n = ls_decl_count(decls);
+    var i = 0u32;
+    while i < n {
+        let b = i * 10;
+        if decls[b + 9] == parent_one && (decls[b + 1] == 7 || decls[b + 1] == 8) {
+            if ls_span_eq(src, decls[b + 2], decls[b + 3], name_s, name_e) {
+                return i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+// Resolve a type alias `type A = Target;` or `Ref<Target>` to its underlying nominal type decl (1-based).
+fn ls_resolve_type_decl(src: String, tokens: Words, decls: Words, type_s: U32, type_e: U32) -> U32 {
+    if type_e <= type_s { return 0; }
+    var ti = ls_find_tok_ge(tokens, type_s);
+    let total = ls_tok_count(tokens);
+    // Unwrap Ref<T> or mut
+    if ti < total && ls_tok_is(src, tokens, ti, "Ref") {
+        let nx = ls_next_code_tok(tokens, ti + 1, total);
+        if nx < total && ls_tok_is(src, tokens, nx, "<") {
+            ti = ls_next_code_tok(tokens, nx + 1, total);
+        }
+    }
+    if ti >= total || ls_tok_start(tokens, ti) >= type_e { return 0; }
+    let d1 = ls_find_top_decl(src, decls, ls_tok_start(tokens, ti), ls_tok_end(tokens, ti));
+    if d1 == 0 { return 0; }
+    let b = (d1 - 1) * 10;
+    if decls[b + 1] == 4 {
+        // Follow one level of type alias `type Name = Target`
+        var ati = ls_find_tok_ge(tokens, decls[b + 4]);
+        let sig_end = decls[b + 5];
+        while ati < total && ls_tok_start(tokens, ati) < sig_end {
+            if ls_tok_is(src, tokens, ati, "=") {
+                let rhs = ls_next_code_tok(tokens, ati + 1, total);
+                if rhs < total && ls_tok_start(tokens, rhs) < sig_end {
+                    let s2 = ls_tok_start(tokens, rhs);
+                    if ls_tok_is(src, tokens, rhs, "Ref") {
+                        let nx = ls_next_code_tok(tokens, rhs + 1, total);
+                        if nx < total && ls_tok_is(src, tokens, nx, "<") {
+                            let inner = ls_next_code_tok(tokens, nx + 1, total);
+                            if inner < total {
+                                return ls_find_top_decl(src, decls, ls_tok_start(tokens, inner), ls_tok_end(tokens, inner));
+                            }
+                        }
+                    }
+                    return ls_find_top_decl(src, decls, s2, ls_tok_end(tokens, rhs));
+                }
+                break;
+            }
+            ati = ati + 1;
+        }
+    }
+    d1
+}
+
+// Find a binding visible inside (decl_idx, pos) walking lexical scope parent links.
+// Returns 1-based binding index or 0.
+fn ls_find_binding(src: String, bindings: Words, decl_idx: U32, pos: U32, name_span: U64) -> U32 {
+    let ns = u32_low(name_span);
+    let ne = u32_high(name_span);
+    let n = ls_binding_count(bindings);
+    var best = 0u32;
+    var best_scope_start = 0u32;
+    var i = 0u32;
+    while i < n {
+        let b = i * 10;
+        if bindings[b] == decl_idx {
+            let sc_s = bindings[b + 3];
+            let sc_e = bindings[b + 4];
+            if pos >= sc_s && pos <= sc_e {
+                if ls_span_eq(src, bindings[b + 5], bindings[b + 6], ns, ne) {
+                    if best == 0 || sc_s >= best_scope_start {
+                        best = i + 1;
+                        best_scope_start = sc_s;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    best
+}
+
+fn ls_extract_fn_return_span(src: String, tokens: Words, sig_start: U32, sig_end: U32) -> U64 {
+    var ti = ls_find_tok_ge(tokens, sig_start);
+    let total = ls_tok_count(tokens);
+    while ti < total && ls_tok_start(tokens, ti) < sig_end {
+        if ls_tok_is(src, tokens, ti, "->") {
+            let nx = ls_next_code_tok(tokens, ti + 1, total);
+            if nx < total && ls_tok_start(tokens, nx) < sig_end {
+                return u32_pair(ls_tok_start(tokens, nx), sig_end);
+            }
+            break;
+        }
+        ti = ti + 1;
+    }
+    u32_pair(0, 0)
+}
+
+fn ls_extract_field_type_span(src: String, tokens: Words, field_sig_start: U32, field_sig_end: U32) -> U64 {
+    var ti = ls_find_tok_ge(tokens, field_sig_start);
+    let total = ls_tok_count(tokens);
+    while ti < total && ls_tok_start(tokens, ti) < field_sig_end {
+        if ls_tok_is(src, tokens, ti, ":") {
+            let nx = ls_next_code_tok(tokens, ti + 1, total);
+            if nx < total && ls_tok_start(tokens, nx) < field_sig_end {
+                return u32_pair(ls_tok_start(tokens, nx), field_sig_end);
+            }
+            break;
+        }
+        ti = ti + 1;
+    }
+    u32_pair(0, 0)
+}
+
+fn ls_is_prelude_or_contextual(src: String, s: U32, e: U32) -> Bool {
+    if ls_byte(src, s) == 95 { return true; } // wildcard _ or _unused
+    ls_span_is(src, s, e, "Option") || ls_span_is(src, s, e, "Result") ||
+        ls_span_is(src, s, e, "Some") || ls_span_is(src, s, e, "None") ||
+        ls_span_is(src, s, e, "Ok") || ls_span_is(src, s, e, "Err") ||
+        ls_span_is(src, s, e, "spawn") || ls_span_is(src, s, e, "join") ||
+        ls_span_is(src, s, e, "self") || ls_span_is(src, s, e, "Self") ||
+        ls_span_is(src, s, e, "freestanding") || ls_span_is(src, s, e, "test") ||
+        ls_span_is(src, s, e, "len") || ls_span_is(src, s, e, "push") ||
+        ls_span_is(src, s, e, "u8_from_u32") || ls_span_is(src, s, e, "i32_from_u32") ||
+        ls_span_is(src, s, e, "u32_from_i32") || ls_span_is(src, s, e, "u64_from_u32") ||
+        ls_span_is(src, s, e, "u32_from_u64") || ls_span_is(src, s, e, "i64_from_i32") ||
+        ls_span_is(src, s, e, "i32_from_i64") || ls_span_is(src, s, e, "i64_from_u64") ||
+        ls_span_is(src, s, e, "u64_from_i64") || ls_span_is(src, s, e, "f32_from_i32") ||
+        ls_span_is(src, s, e, "f64_from_i32") || ls_span_is(src, s, e, "f64_from_f32") ||
+        ls_span_is(src, s, e, "f32_from_f64") || ls_span_is(src, s, e, "i32_from_f32") ||
+        ls_span_is(src, s, e, "i32_from_f64") || ls_span_is(src, s, e, "u32_from_f32") ||
+        ls_span_is(src, s, e, "u32_from_f64") || ls_span_is(src, s, e, "f32_from_u32") ||
+        ls_span_is(src, s, e, "f64_from_u32") || ls_span_is(src, s, e, "u8_from_i32") ||
+        ls_span_is(src, s, e, "i32_from_u8") || ls_span_is(src, s, e, "u64_from_u8") ||
+        ls_span_is(src, s, e, "u8_from_u64") || ls_span_is(src, s, e, "load") ||
+        ls_span_is(src, s, e, "borrow") || ls_span_is(src, s, e, "read") ||
+        ls_span_is(src, s, e, "append") || ls_span_is(src, s, e, "length") ||
+        ls_span_is(src, s, e, "emit") || ls_span_is(src, s, e, "size") ||
+        ls_span_is(src, s, e, "align") || ls_span_is(src, s, e, "offset")
+}
+
+// Parse a type span starting at ti and return u32_pair(next_ti_after_type, end_byte).
+fn ls_parse_type_end(src: String, tokens: Words, ti_start: U32, limit: U32) -> U64 {
+    var ti = ls_next_code_tok(tokens, ti_start, limit);
+    if ti >= limit { return u32_pair(limit, 0); }
+    var end_b = ls_tok_end(tokens, ti);
+    if ls_tok_is(src, tokens, ti, "[") {
+        let cl = ls_skip_balanced(src, tokens, ti, limit, 91, 93);
+        if cl < limit { return u32_pair(cl + 1, ls_tok_end(tokens, cl)); }
+        return u32_pair(limit, end_b);
+    }
+    if ls_tok_is(src, tokens, ti, "(") {
+        let cl = ls_skip_balanced(src, tokens, ti, limit, 40, 41);
+        if cl < limit { return u32_pair(cl + 1, ls_tok_end(tokens, cl)); }
+        return u32_pair(limit, end_b);
+    }
+    ti = ti + 1;
+    let nx = ls_next_code_tok(tokens, ti, limit);
+    if nx < limit && ls_tok_is(src, tokens, nx, "<") {
+        let cl = ls_skip_balanced(src, tokens, nx, limit, 60, 62);
+        if cl < limit { return u32_pair(cl + 1, ls_tok_end(tokens, cl)); }
+    }
+    u32_pair(ti, end_b)
+}
+
+// Infer a simple expression's type span starting at rhs_ti (for let/var inference).
+fn ls_infer_expr_type(
+    src: String,
+    tokens: Words,
+    decls: Words,
+    bindings: Words,
+    decl_idx: U32,
+    rhs_ti: U32
+) -> U64 {
+    let total = ls_tok_count(tokens);
+    var ti = ls_next_code_tok(tokens, rhs_ti, total);
+    if ti >= total { return u32_pair(0, 0); }
+    if ls_tok_is(src, tokens, ti, "spawn") || ls_tok_is(src, tokens, ti, "join") || ls_tok_is(src, tokens, ti, "ref") {
+        ti = ls_next_code_tok(tokens, ti + 1, total);
+        if ti >= total { return u32_pair(0, 0); }
+        if ls_tok_is(src, tokens, ti, "mut") {
+            ti = ls_next_code_tok(tokens, ti + 1, total);
+            if ti >= total { return u32_pair(0, 0); }
+        }
+    }
+    let tk = ls_tok_kind(tokens, ti);
+    let s = ls_tok_start(tokens, ti);
+    let e = ls_tok_end(tokens, ti);
+    if tk == 1 {
+        let nx = ls_next_code_tok(tokens, ti + 1, total);
+        // Struct literal Name::{ ... } or Enum::Variant
+        if nx < total && ls_tok_is(src, tokens, nx, "::") {
+            let d1 = ls_find_top_decl(src, decls, s, e);
+            if d1 > 0 { return u32_pair(s, e); }
+        }
+        // Function call foo(...)
+        if nx < total && (ls_tok_is(src, tokens, nx, "(") || ls_tok_is(src, tokens, nx, "<")) {
+            let d1 = ls_find_top_decl(src, decls, s, e);
+            if d1 > 0 {
+                let db = (d1 - 1) * 10;
+                if decls[db + 1] == 1 || decls[db + 1] == 5 {
+                    return ls_extract_fn_return_span(src, tokens, decls[db + 4], decls[db + 5]);
+                }
+            }
+        }
+        // Variable or var.field
+        let b1 = ls_find_binding(src, bindings, decl_idx, s, u32_pair(s, e));
+        if b1 > 0 {
+            let bb = (b1 - 1) * 10;
+            let ts = bindings[bb + 8];
+            let te = bindings[bb + 9];
+            if nx < total && ls_tok_is(src, tokens, nx, ".") {
+                let fld = ls_next_code_tok(tokens, nx + 1, total);
+                if fld < total && ls_tok_kind(tokens, fld) == 1 {
+                    let td = ls_resolve_type_decl(src, tokens, decls, ts, te);
+                    if td > 0 {
+                        let fd = ls_find_child_decl(src, decls, td, ls_tok_start(tokens, fld), ls_tok_end(tokens, fld));
+                        if fd > 0 {
+                            let fb = (fd - 1) * 10;
+                            return ls_extract_field_type_span(src, tokens, decls[fb + 4], decls[fb + 5]);
+                        }
+                    }
+                }
+            }
+            return u32_pair(ts, te);
+        }
+    }
+    u32_pair(0, 0)
+}
+
+// Register generic type params and function parameters for a fn/extern_fn declaration.
+fn ls_register_fn_header(
+    src: String,
+    tokens: Words,
+    decls: Words,
+    bindings: Words,
+    refs: Words,
+    decl_idx: U32
+) -> Unit {
+    let db = decl_idx * 10;
+    let file_idx = decls[db];
+    let sig_start = decls[db + 4];
+    let sig_end = decls[db + 5];
+    let body_end = decls[db + 7];
+    let total = ls_tok_count(tokens);
+    var ti = ls_find_tok_ge(tokens, decls[db + 3]);
+    ti = ls_next_code_tok(tokens, ti, total);
+    // Generic type parameters <T, U>
+    if ti < total && ls_tok_start(tokens, ti) < sig_end && ls_tok_is(src, tokens, ti, "<") {
+        let cl_g = ls_skip_balanced(src, tokens, ti, total, 60, 62);
+        var gi = ls_next_code_tok(tokens, ti + 1, cl_g);
+        while gi < cl_g {
+            if ls_tok_kind(tokens, gi) == 1 {
+                let gs = ls_tok_start(tokens, gi);
+                let ge = ls_tok_end(tokens, gi);
+                let b_idx = ls_push_binding(
+                    bindings,
+                    u32_pair(decl_idx, 6),
+                    u32_pair(0, 0),
+                    u32_pair(sig_start, body_end),
+                    u32_pair(gs, ge),
+                    u32_pair(gs, ge)
+                );
+                ls_push_ref(refs, u32_pair(file_idx, 8), u32_pair(gs, ge), 0, b_idx + 1, 0);
+            }
+            gi = ls_next_code_tok(tokens, gi + 1, cl_g);
+        }
+        ti = if cl_g < total { ls_next_code_tok(tokens, cl_g + 1, total) } else { total };
+    }
+    // Parameter list (a: Type, b: Type)
+    if ti < total && ls_tok_start(tokens, ti) < sig_end && ls_tok_is(src, tokens, ti, "(") {
+        let cl_p = ls_skip_balanced(src, tokens, ti, total, 40, 41);
+        var pi = ls_next_code_tok(tokens, ti + 1, cl_p);
+        while pi < cl_p {
+            if ls_tok_is(src, tokens, pi, "mut") { pi = ls_next_code_tok(tokens, pi + 1, cl_p); }
+            if pi >= cl_p { break; }
+            let tk = ls_tok_kind(tokens, pi);
+            if tk == 1 || tk == 3 || tk == 15 {
+                let ns = ls_tok_start(tokens, pi);
+                let ne = ls_tok_end(tokens, pi);
+                let col = ls_next_code_tok(tokens, pi + 1, cl_p);
+                if col < cl_p && ls_tok_is(src, tokens, col, ":") {
+                    let t_start_i = ls_next_code_tok(tokens, col + 1, cl_p);
+                    let parsed = ls_parse_type_end(src, tokens, t_start_i, cl_p);
+                    let next_i = u32_low(parsed);
+                    let type_s = if t_start_i < cl_p { ls_tok_start(tokens, t_start_i) } else { 0u32 };
+                    let type_e = u32_high(parsed);
+                    let b_idx = ls_push_binding(
+                        bindings,
+                        u32_pair(decl_idx, 1),
+                        u32_pair(1, 0),
+                        u32_pair(sig_start, body_end),
+                        u32_pair(ns, ne),
+                        u32_pair(type_s, type_e)
+                    );
+                    ls_push_ref(refs, u32_pair(file_idx, 8), u32_pair(ns, ne), 0, b_idx + 1, 0);
+                    // Record type references inside param type
+                    var ri = t_start_i;
+                    while ri < next_i && ri < cl_p {
+                        if ls_tok_kind(tokens, ri) == 1 {
+                            let rs = ls_tok_start(tokens, ri);
+                            let re = ls_tok_end(tokens, ri);
+                            let td = ls_find_top_decl(src, decls, rs, re);
+                            let tb = if td == 0 { ls_find_binding(src, bindings, decl_idx, rs, u32_pair(rs, re)) } else { 0u32 };
+                            if td > 0 || tb > 0 {
+                                ls_push_ref(refs, u32_pair(file_idx, 3), u32_pair(rs, re), td, tb, 0);
+                            }
+                        }
+                        ri = ri + 1;
+                    }
+                    pi = next_i;
+                } else {
+                    pi = pi + 1;
+                }
+            } else {
+                pi = pi + 1;
+            }
+            pi = ls_next_code_tok(tokens, pi, cl_p);
+            if pi < cl_p && ls_tok_is(src, tokens, pi, ",") {
+                pi = ls_next_code_tok(tokens, pi + 1, cl_p);
+            }
+        }
+        // Record type refs in return type
+        var ri = if cl_p < total { ls_next_code_tok(tokens, cl_p + 1, total) } else { total };
+        while ri < total && ls_tok_start(tokens, ri) < sig_end {
+            if ls_tok_kind(tokens, ri) == 1 {
+                let rs = ls_tok_start(tokens, ri);
+                let re = ls_tok_end(tokens, ri);
+                let td = ls_find_top_decl(src, decls, rs, re);
+                let tb = if td == 0 { ls_find_binding(src, bindings, decl_idx, rs, u32_pair(rs, re)) } else { 0u32 };
+                if td > 0 || tb > 0 {
+                    ls_push_ref(refs, u32_pair(file_idx, 3), u32_pair(rs, re), td, tb, 0);
+                }
+            }
+            ri = ri + 1;
+        }
+    }
+}
+
+// Record type refs inside struct fields, enum variants, and type aliases.
+fn ls_register_type_decl_refs(
+    src: String,
+    tokens: Words,
+    decls: Words,
+    refs: Words,
+    decl_idx: U32
+) -> Unit {
+    let db = decl_idx * 10;
+    let file_idx = decls[db];
+    let kind = decls[db + 1];
+    let sig_start = decls[db + 4];
+    let sig_end = decls[db + 5];
+    let total = ls_tok_count(tokens);
+    var ti = ls_find_tok_ge(tokens, sig_start);
+    var in_type = false;
+    while ti < total && ls_tok_start(tokens, ti) < sig_end {
+        if kind == 7 && ls_tok_is(src, tokens, ti, ":") { in_type = true; ti = ti + 1; continue; }
+        if kind == 4 && ls_tok_is(src, tokens, ti, "=") { in_type = true; ti = ti + 1; continue; }
+        if kind == 8 && ls_tok_is(src, tokens, ti, "(") { in_type = true; ti = ti + 1; continue; }
+        if in_type && ls_tok_kind(tokens, ti) == 1 {
+            let rs = ls_tok_start(tokens, ti);
+            let re = ls_tok_end(tokens, ti);
+            let td = ls_find_top_decl(src, decls, rs, re);
+            if td > 0 {
+                ls_push_ref(refs, u32_pair(file_idx, 3), u32_pair(rs, re), td, 0, 0);
+            }
+        }
+        ti = ti + 1;
+    }
+}
+
+// Scan one function/test body: track lexical scopes, local bindings, member accesses,
+// calls, struct literals, pattern bindings, and emit E011 / E012 / E014 diagnostics.
+fn ls_analyze_bodies(
+    src: String,
+    tokens: Words,
+    decls: Words,
+    bindings: Words,
+    refs: Words,
+    diags: Words
+) -> Unit {
+    let n_decls = ls_decl_count(decls);
+    let total = ls_tok_count(tokens);
+    // Record declaration name spans & header bindings first so forward references resolve.
+    var d = 0u32;
+    while d < n_decls {
+        let db = d * 10;
+        let file_idx = decls[db];
+        let kind = decls[db + 1];
+        if kind >= 1 && kind <= 5 || kind == 7 || kind == 8 {
+            ls_push_ref(
+                refs,
+                u32_pair(file_idx, 7),
+                u32_pair(decls[db + 2], decls[db + 3]),
+                d + 1,
+                0,
+                decls[db + 9]
+            );
+        }
+        if kind == 1 || kind == 5 {
+            ls_register_fn_header(src, tokens, decls, bindings, refs, d);
+        } else if kind == 4 || kind == 7 || kind == 8 {
+            ls_register_type_decl_refs(src, tokens, decls, refs, d);
+        }
+        d = d + 1;
+    }
+
+    // Reusable small stacks for lexical block scopes and struct-literal brace contexts
+    let scope_id_stk: Array<U32> = [];
+    let scope_end_stk: Array<U32> = [];
+    let lit_type_stk: Array<U32> = []; // 1-based struct/variant decl when inside `Type::{ ... }`, else 0
+
+    d = 0;
+    while d < n_decls {
+        let db = d * 10;
+        let file_idx = decls[db];
+        let kind = decls[db + 1];
+        if kind != 1 && kind != 6 {
+            d = d + 1;
+            continue;
+        }
+        let body_start = decls[db + 6];
+        let body_end = decls[db + 7];
+        if body_end <= body_start {
+            d = d + 1;
+            continue;
+        }
+        // Reset stacks via manual length tracking (no pop built-in needed)
+        var sp = 0u32;
+        var next_scope = 2u32;
+        var cur_scope = 1u32;
+        var cur_scope_end = body_end;
+        var cur_lit_decl = 0u32;
+        var expect_struct_lit_decl = 0u32;
+        var ti = ls_find_tok_ge(tokens, body_start);
+        var limit = ls_find_tok_ge(tokens, body_end);
+        if limit < total && ls_tok_start(tokens, limit) < body_end { limit = limit + 1; }
+
+        while ti < limit {
+            let tk = ls_tok_kind(tokens, ti);
+            if tk == 7 || tk == 13 { ti = ti + 1; continue; }
+            let ts = ls_tok_start(tokens, ti);
+            let te = ls_tok_end(tokens, ti);
+
+            // Track `{` and `}` lexical scopes + struct literal contexts
+            if te - ts == 1 && ls_byte(src, ts) == 123 {
+                if sp < scope_id_stk.len {
+                    scope_id_stk[sp] = cur_scope;
+                    scope_end_stk[sp] = cur_scope_end;
+                    lit_type_stk[sp] = cur_lit_decl;
+                } else {
+                    scope_id_stk.push(cur_scope);
+                    scope_end_stk.push(cur_scope_end);
+                    lit_type_stk.push(cur_lit_decl);
+                }
+                sp = sp + 1;
+                cur_scope = next_scope;
+                next_scope = next_scope + 1;
+                let close_i = ls_skip_balanced(src, tokens, ti, limit, 123, 125);
+                cur_scope_end = if close_i < limit { ls_tok_end(tokens, close_i) } else { body_end };
+                cur_lit_decl = expect_struct_lit_decl;
+                expect_struct_lit_decl = 0;
+                ti = ti + 1;
+                continue;
+            }
+            if te - ts == 1 && ls_byte(src, ts) == 125 {
+                if sp > 0 {
+                    sp = sp - 1;
+                    cur_scope = scope_id_stk[sp];
+                    cur_scope_end = scope_end_stk[sp];
+                    cur_lit_decl = lit_type_stk[sp];
+                }
+                expect_struct_lit_decl = 0;
+                ti = ti + 1;
+                continue;
+            }
+
+            // `let [mut]` or `var` binding declaration
+            if tk == 2 && (ls_span_is(src, ts, te, "let") || ls_span_is(src, ts, te, "var")) {
+                var bkind = if ls_span_is(src, ts, te, "var") { 3u32 } else { 2u32 };
+                var ni = ls_next_code_tok(tokens, ti + 1, limit);
+                if ni < limit && ls_tok_is(src, tokens, ni, "mut") {
+                    bkind = 3;
+                    ni = ls_next_code_tok(tokens, ni + 1, limit);
+                }
+                // Tuple destructuring `let (a, b) = ...`
+                if ni < limit && ls_tok_is(src, tokens, ni, "(") {
+                    let cl_t = ls_skip_balanced(src, tokens, ni, limit, 40, 41);
+                    var bi = ls_next_code_tok(tokens, ni + 1, cl_t);
+                    while bi < cl_t {
+                        if ls_tok_kind(tokens, bi) == 1 {
+                            let bs = ls_tok_start(tokens, bi);
+                            let be = ls_tok_end(tokens, bi);
+                            let b_idx = ls_push_binding(
+                                bindings,
+                                u32_pair(d, bkind),
+                                u32_pair(cur_scope, if sp > 0 { scope_id_stk[sp - 1] } else { 0u32 }),
+                                u32_pair(bs, cur_scope_end),
+                                u32_pair(bs, be),
+                                u32_pair(0, 0)
+                            );
+                            ls_push_ref(refs, u32_pair(file_idx, 8), u32_pair(bs, be), 0, b_idx + 1, 0);
+                        }
+                        bi = ls_next_code_tok(tokens, bi + 1, cl_t);
+                    }
+                    ti = if cl_t < limit { cl_t + 1 } else { limit };
+                    continue;
+                }
+                if ni < limit && ls_tok_kind(tokens, ni) == 1 {
+                    let bs = ls_tok_start(tokens, ni);
+                    let be = ls_tok_end(tokens, ni);
+                    var after_name = ls_next_code_tok(tokens, ni + 1, limit);
+                    var type_s = 0u32;
+                    var type_e = 0u32;
+                    if after_name < limit && ls_tok_is(src, tokens, after_name, ":") {
+                        let t_ti = ls_next_code_tok(tokens, after_name + 1, limit);
+                        let parsed = ls_parse_type_end(src, tokens, t_ti, limit);
+                        let t_next = u32_low(parsed);
+                        ls_check_type_span_scalars(src, tokens, diags, file_idx, t_ti, t_next);
+                        type_s = if t_ti < limit { ls_tok_start(tokens, t_ti) } else { 0u32 };
+                        type_e = u32_high(parsed);
+                        var ri = t_ti;
+                        while ri < t_next && ri < limit {
+                            if ls_tok_kind(tokens, ri) == 1 {
+                                let rs = ls_tok_start(tokens, ri);
+                                let re = ls_tok_end(tokens, ri);
+                                let td = ls_find_top_decl(src, decls, rs, re);
+                                let tb = if td == 0 { ls_find_binding(src, bindings, d, rs, u32_pair(rs, re)) } else { 0u32 };
+                                if td > 0 || tb > 0 {
+                                    ls_push_ref(refs, u32_pair(file_idx, 3), u32_pair(rs, re), td, tb, 0);
+                                }
+                            }
+                            ri = ri + 1;
+                        }
+                        after_name = ls_next_code_tok(tokens, t_next, limit);
+                    }
+                    if after_name < limit && ls_tok_is(src, tokens, after_name, "=") {
+                        let rhs_ti = ls_next_code_tok(tokens, after_name + 1, limit);
+                        if rhs_ti < limit && ls_tok_is(src, tokens, rhs_ti, "spawn") {
+                            bkind = 4;
+                        }
+                        if type_e == 0 {
+                            let inf = ls_infer_expr_type(src, tokens, decls, bindings, d, rhs_ti);
+                            type_s = u32_low(inf);
+                            type_e = u32_high(inf);
+                        }
+                    }
+                    let b_idx = ls_push_binding(
+                        bindings,
+                        u32_pair(d, bkind),
+                        u32_pair(cur_scope, if sp > 0 { scope_id_stk[sp - 1] } else { 0u32 }),
+                        u32_pair(bs, cur_scope_end),
+                        u32_pair(bs, be),
+                        u32_pair(type_s, type_e)
+                    );
+                    ls_push_ref(refs, u32_pair(file_idx, 8), u32_pair(bs, be), 0, b_idx + 1, 0);
+                    ti = after_name;
+                    continue;
+                }
+                ti = ti + 1;
+                continue;
+            }
+
+            // `for item in expr { ... }`
+            if tk == 2 && ls_span_is(src, ts, te, "for") {
+                let ni = ls_next_code_tok(tokens, ti + 1, limit);
+                if ni < limit && ls_tok_kind(tokens, ni) == 1 {
+                    let bs = ls_tok_start(tokens, ni);
+                    let be = ls_tok_end(tokens, ni);
+                    let b_idx = ls_push_binding(
+                        bindings,
+                        u32_pair(d, 2),
+                        u32_pair(cur_scope, if sp > 0 { scope_id_stk[sp - 1] } else { 0u32 }),
+                        u32_pair(bs, cur_scope_end),
+                        u32_pair(bs, be),
+                        u32_pair(0, 0)
+                    );
+                    ls_push_ref(refs, u32_pair(file_idx, 8), u32_pair(bs, be), 0, b_idx + 1, 0);
+                    ti = ni + 1;
+                    continue;
+                }
+            }
+
+            // `is Variant(x)` pattern binding
+            if tk == 2 && ls_span_is(src, ts, te, "is") {
+                var pi = ls_next_code_tok(tokens, ti + 1, limit);
+                // Optional Enum::Variant
+                if pi < limit && ls_tok_kind(tokens, pi) == 1 {
+                    let nx = ls_next_code_tok(tokens, pi + 1, limit);
+                    if nx < limit && ls_tok_is(src, tokens, nx, "::") {
+                        let d1 = ls_find_top_decl(src, decls, ls_tok_start(tokens, pi), ls_tok_end(tokens, pi));
+                        if d1 > 0 {
+                            ls_push_ref(refs, u32_pair(file_idx, 3), u32_pair(ls_tok_start(tokens, pi), ls_tok_end(tokens, pi)), d1, 0, 0);
+                        }
+                        pi = ls_next_code_tok(tokens, nx + 1, limit);
+                        if pi < limit && ls_tok_kind(tokens, pi) == 1 && d1 > 0 {
+                            let vd = ls_find_child_decl(src, decls, d1, ls_tok_start(tokens, pi), ls_tok_end(tokens, pi));
+                            if vd > 0 {
+                                ls_push_ref(refs, u32_pair(file_idx, 5), u32_pair(ls_tok_start(tokens, pi), ls_tok_end(tokens, pi)), vd, 0, d1);
+                            }
+                        }
+                    }
+                    let op = ls_next_code_tok(tokens, pi + 1, limit);
+                    if op < limit && ls_tok_is(src, tokens, op, "(") {
+                        let cl = ls_skip_balanced(src, tokens, op, limit, 40, 41);
+                        var bi = ls_next_code_tok(tokens, op + 1, cl);
+                        while bi < cl {
+                            if ls_tok_kind(tokens, bi) == 1 {
+                                let bs = ls_tok_start(tokens, bi);
+                                let be = ls_tok_end(tokens, bi);
+                                let b_idx = ls_push_binding(
+                                    bindings,
+                                    u32_pair(d, 5),
+                                    u32_pair(cur_scope, if sp > 0 { scope_id_stk[sp - 1] } else { 0u32 }),
+                                    u32_pair(bs, cur_scope_end),
+                                    u32_pair(bs, be),
+                                    u32_pair(0, 0)
+                                );
+                                ls_push_ref(refs, u32_pair(file_idx, 8), u32_pair(bs, be), 0, b_idx + 1, 0);
+                            }
+                            bi = ls_next_code_tok(tokens, bi + 1, cl);
+                        }
+                        ti = if cl < limit { cl + 1 } else { limit };
+                        continue;
+                    }
+                }
+            }
+
+            // Identifier reference / member access / qualified access / struct field init / match arm pattern
+            if tk == 1 {
+                // Inside `Struct::{ field: val }` — check if this ident is followed by `:`
+                let nx = ls_next_code_tok(tokens, ti + 1, limit);
+                if cur_lit_decl > 0 && nx < limit && ls_tok_is(src, tokens, nx, ":") {
+                    let fd = ls_find_child_decl(src, decls, cur_lit_decl, ts, te);
+                    if fd > 0 {
+                        ls_push_ref(refs, u32_pair(file_idx, 4), u32_pair(ts, te), fd, 0, cur_lit_decl);
+                    } else {
+                        ls_add_diag(diags, file_idx, ts, te, 1, 12);
+                    }
+                    ti = ti + 1;
+                    continue;
+                }
+
+                // Check if preceded by `.` (member access)
+                var prev_i = ti;
+                while prev_i > 0 {
+                    prev_i = prev_i - 1;
+                    let ptk = ls_tok_kind(tokens, prev_i);
+                    if ptk != 7 && ptk != 13 { break; }
+                }
+                if prev_i < ti && ls_tok_is(src, tokens, prev_i, ".") {
+                    // Find receiver ident immediately before `.`
+                    var recv_i = prev_i;
+                    while recv_i > 0 {
+                        recv_i = recv_i - 1;
+                        let rtk = ls_tok_kind(tokens, recv_i);
+                        if rtk != 7 && rtk != 13 { break; }
+                    }
+                    var resolved_field = 0u32;
+                    var owner_decl = 0u32;
+                    if recv_i < prev_i && ls_tok_kind(tokens, recv_i) == 1 {
+                        let rs = ls_tok_start(tokens, recv_i);
+                        let re = ls_tok_end(tokens, recv_i);
+                        let b1 = ls_find_binding(src, bindings, d, rs, u32_pair(rs, re));
+                        if b1 > 0 {
+                            let bb = (b1 - 1) * 10;
+                            owner_decl = ls_resolve_type_decl(src, tokens, decls, bindings[bb + 8], bindings[bb + 9]);
+                            if owner_decl > 0 && decls[(owner_decl - 1) * 10 + 1] == 2 {
+                                resolved_field = ls_find_child_decl(src, decls, owner_decl, ts, te);
+                                if resolved_field == 0 && !ls_span_is(src, ts, te, "len") && !ls_span_is(src, ts, te, "push") {
+                                    ls_add_diag(diags, file_idx, ts, te, 1, 12);
+                                }
+                            }
+                        }
+                    }
+                    ls_push_ref(refs, u32_pair(file_idx, 4), u32_pair(ts, te), resolved_field, 0, owner_decl);
+                    ti = ti + 1;
+                    continue;
+                }
+
+                // Check if preceded by `::` (Enum::Variant or generic turbofish)
+                if prev_i < ti && ls_tok_is(src, tokens, prev_i, "::") {
+                    var qual_i = prev_i;
+                    while qual_i > 0 {
+                        qual_i = qual_i - 1;
+                        let qtk = ls_tok_kind(tokens, qual_i);
+                        if qtk != 7 && qtk != 13 { break; }
+                    }
+                    var owner_decl = 0u32;
+                    var child_decl = 0u32;
+                    if qual_i < prev_i && ls_tok_kind(tokens, qual_i) == 1 {
+                        owner_decl = ls_find_top_decl(src, decls, ls_tok_start(tokens, qual_i), ls_tok_end(tokens, qual_i));
+                        if owner_decl > 0 {
+                            child_decl = ls_find_child_decl(src, decls, owner_decl, ts, te);
+                            if child_decl == 0 {
+                                ls_add_diag(diags, file_idx, ts, te, 1, 12);
+                            }
+                        }
+                    }
+                    ls_push_ref(refs, u32_pair(file_idx, 5), u32_pair(ts, te), child_decl, 0, owner_decl);
+                    // Handle match arm pattern `Enum::Variant(x) =>`
+                    if nx < limit && ls_tok_is(src, tokens, nx, "(") {
+                        let cl = ls_skip_balanced(src, tokens, nx, limit, 40, 41);
+                        let after_cl = ls_next_code_tok(tokens, cl + 1, limit);
+                        if after_cl < limit && ls_tok_is(src, tokens, after_cl, "=>") {
+                            var bi = ls_next_code_tok(tokens, nx + 1, cl);
+                            while bi < cl {
+                                if ls_tok_kind(tokens, bi) == 1 {
+                                    let bs = ls_tok_start(tokens, bi);
+                                    let be = ls_tok_end(tokens, bi);
+                                    let b_idx = ls_push_binding(
+                                        bindings,
+                                        u32_pair(d, 5),
+                                        u32_pair(cur_scope, if sp > 0 { scope_id_stk[sp - 1] } else { 0u32 }),
+                                        u32_pair(bs, cur_scope_end),
+                                        u32_pair(bs, be),
+                                        u32_pair(0, 0)
+                                    );
+                                    ls_push_ref(refs, u32_pair(file_idx, 8), u32_pair(bs, be), 0, b_idx + 1, 0);
+                                }
+                                bi = ls_next_code_tok(tokens, bi + 1, cl);
+                            }
+                            ti = after_cl + 1;
+                            continue;
+                        }
+                    }
+                    // Handle struct variant literal `Enum::Variant::{ ... }`
+                    if nx < limit && ls_tok_is(src, tokens, nx, "::") {
+                        let after_cc = ls_next_code_tok(tokens, nx + 1, limit);
+                        if after_cc < limit && ls_tok_is(src, tokens, after_cc, "{") && child_decl > 0 {
+                            expect_struct_lit_decl = child_decl;
+                        }
+                    }
+                    ti = ti + 1;
+                    continue;
+                }
+
+                // Handle unqualified match arm pattern `Some(x) =>` or `Ok(x) =>`
+                if nx < limit && ls_tok_is(src, tokens, nx, "(") {
+                    let cl = ls_skip_balanced(src, tokens, nx, limit, 40, 41);
+                    let after_cl = ls_next_code_tok(tokens, cl + 1, limit);
+                    if after_cl < limit && ls_tok_is(src, tokens, after_cl, "=>") {
+                        var bi = ls_next_code_tok(tokens, nx + 1, cl);
+                        while bi < cl {
+                            if ls_tok_kind(tokens, bi) == 1 {
+                                let bs = ls_tok_start(tokens, bi);
+                                let be = ls_tok_end(tokens, bi);
+                                let b_idx = ls_push_binding(
+                                    bindings,
+                                    u32_pair(d, 5),
+                                    u32_pair(cur_scope, if sp > 0 { scope_id_stk[sp - 1] } else { 0u32 }),
+                                    u32_pair(bs, cur_scope_end),
+                                    u32_pair(bs, be),
+                                    u32_pair(0, 0)
+                                );
+                                ls_push_ref(refs, u32_pair(file_idx, 8), u32_pair(bs, be), 0, b_idx + 1, 0);
+                            }
+                            bi = ls_next_code_tok(tokens, bi + 1, cl);
+                        }
+                        ti = after_cl + 1;
+                        continue;
+                    }
+                }
+
+                // Normal identifier: resolve local binding first, then top-level decl
+                let b1 = ls_find_binding(src, bindings, d, ts, u32_pair(ts, te));
+                let d1 = if b1 == 0 { ls_find_top_decl(src, decls, ts, te) } else { 0u32 };
+
+                // Check for `StructName::{ ... }`
+                if d1 > 0 && nx < limit && ls_tok_is(src, tokens, nx, "::") {
+                    let after_cc = ls_next_code_tok(tokens, nx + 1, limit);
+                    if after_cc < limit && ls_tok_is(src, tokens, after_cc, "{") {
+                        expect_struct_lit_decl = d1;
+                    }
+                }
+
+                if b1 > 0 {
+                    let role = if nx < limit && ls_tok_is(src, tokens, nx, "=") { 6u32 } else { 1u32 };
+                    ls_push_ref(refs, u32_pair(file_idx, role), u32_pair(ts, te), 0, b1, 0);
+                } else if d1 > 0 {
+                    let dk = decls[(d1 - 1) * 10 + 1];
+                    let role = if dk == 1 || dk == 5 { 2u32 } else { 3u32 };
+                    ls_push_ref(refs, u32_pair(file_idx, role), u32_pair(ts, te), d1, 0, 0);
+                } else if ls_is_unsupported_scalar(src, ts, te) {
+                    ls_add_diag(diags, file_idx, ts, te, 1, 14);
+                } else if !ls_is_prelude_or_contextual(src, ts, te) {
+                    // Unresolved identifier
+                    ls_add_diag(diags, file_idx, ts, te, 1, 11);
+                }
+            }
+            ti = ti + 1;
+        }
+        d = d + 1;
+    }
+}
+
+// Run full multi-file lex + decl scan into the provided flat tables.
+fn ls_lex_and_scan_all(
+    src: String,
+    file_starts: Words,
+    file_ends: Words,
+    tokens: Words,
+    decls: Words,
+    diags: Words
+) -> Unit {
+    var f = 0u32;
+    while f < file_starts.len && f < file_ends.len {
+        let fs = file_starts[f];
+        let fe = file_ends[f];
+        let tok_start = ls_tok_count(tokens);
+        ls_lex_file(src, f, fs, fe, tokens, diags);
+        let tok_end = ls_tok_count(tokens);
+        ls_scan_file_decls(src, tokens, decls, diags, u32_pair(f, fs), u32_pair(tok_start, tok_end));
+        f = f + 1;
+    }
+    ls_check_dup_decls(src, decls, diags);
+}

@@ -1,0 +1,404 @@
+"""End-to-end verification of the wasm32-js (wasm-js) target, ESM linking, and JS object marshaling."""
+
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+STATIC_ESM_SOURCE = r'''
+#feature(target == "wasm32-js" && os == "js")
+pub fn platform_id() -> U32 { 2026 }
+
+#feature(target != "wasm32-js")
+pub fn platform_id() -> U32 { 0 }
+
+struct Point {
+    mut x: I32
+    y: I32
+    weight: F64
+    tag_id: U64
+    active: Bool
+}
+
+enum Status {
+    Idle
+    Running(U32)
+    Pair(I32, I32)
+    Detailed {
+        code: U32
+        ratio: F32
+    }
+}
+
+enum Chain {
+    End
+    Link(I32, Chain)
+}
+
+extern "./ext_math.mjs" {
+    fn transform_point(label: String, p: Point) -> Status = "transformPoint"
+    fn echo_bytes(data: [U8; 4]) -> [U8; 4] = "echoBytes"
+    fn scale_array(values: Array<I32>, factor: I32) -> Array<I32> = "scaleArray"
+    fn note_done(code: U32) -> Unit = "noteDone"
+}
+
+pub fn scalars(a: U8, b: I32, c: U32, d: I64, e: U64, f: F32) -> U64 {
+    let sum = u32_from_u8(a) + c;
+    let signed = if b < 0 { 1u64 } else { 0u64 };
+    let float_bonus = if f > 1.0f32 { 10u64 } else { 0u64 };
+    u32_pair(sum, 0) + e + signed + float_bonus + (if d < 0i64 { 100u64 } else { 0u64 })
+}
+
+pub fn max_u32() -> U32 { 4294967295u32 }
+pub fn min_i64() -> I64 { -9007199254740993i64 }
+pub fn max_u64() -> U64 { 18446744073709551615u64 }
+pub fn return_unit(x: U32) -> Unit { note_done(x); }
+
+pub fn string_len_or_zero(text: String) -> U32 {
+    if text == null { 0 } else { text.len }
+}
+
+pub fn greeting(say_hi: Bool) -> String {
+    if say_hi { "hello from dew" } else { null }
+}
+
+pub fn echo_string(text: String) -> String { text }
+
+pub fn fixed_bytes_roundtrip(data: [U8; 4]) -> [U8; 4] {
+    if data == null { return null; }
+    echo_bytes(data)
+}
+
+pub fn shift_point(p: Point, dx: I32) -> Point {
+    Point::{
+        x: p.x + dx
+        y: p.y * 2
+        weight: p.weight + 0.5
+        tag_id: p.tag_id + 1u64
+        active: !p.active
+    }
+}
+
+pub fn call_external(label: String, p: Point) -> Status {
+    let moved = shift_point(p, 5);
+    transform_point(label, moved)
+}
+
+pub fn inspect_status(s: Status) -> I32 {
+    match s {
+        Idle => 0
+        Running(n) => if n > 10 { 1 } else { -1 }
+        Pair(a, b) => a + b
+        Detailed { code; ratio } => if ratio > 1.0f32 { 100 } else { 50 } + (if code == 200 { 7 } else { 0 })
+    }
+}
+
+pub fn make_tuple(a: I32, b: Bool, c: U64) -> (I32, Bool, U64) {
+    (a + 1, !b, c + 2u64)
+}
+
+pub fn sum_tuple(pair: (I32, U32)) -> U32 {
+    let (a, b) = pair;
+    b + (if a > 0 { 1u32 } else { 0u32 })
+}
+
+recursive fn chain_sum(items: Chain) -> I32 {
+    match items {
+        Link(value, rest) => value + chain_sum(rest)
+        End => 0
+    }
+}
+
+pub fn sum_and_prepend(items: Chain, head: I32) -> (I32, Bool) {
+    let total = chain_sum(items) + head;
+    (total, total > 0)
+}
+
+pub fn build_chain(n: I32) -> Chain {
+    Chain::Link(n, Chain::Link(n + 1, Chain::End))
+}
+
+pub fn byte_array_xor(data: Array<U8>, mask: U8) -> Array<U8> {
+    let out: Array<U8> = [];
+    var i = 0u32;
+    while i < data.len {
+        out.push(data[i] ^ mask);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn i32_array_via_js(values: Array<I32>, factor: I32) -> Array<I32> {
+    scale_array(values, factor)
+}
+
+pub fn u64_array_bump(values: Array<U64>) -> Array<U64> {
+    let out: Array<U64> = [];
+    var i = 0u32;
+    while i < values.len {
+        out.push(values[i] + 10u64);
+        i = i + 1;
+    }
+    out
+}
+
+pub fn option_inc(opt: Option<I32>) -> Option<I32> {
+    match opt {
+        Some(v) => Option::Some(v + 1)
+        None => Option::None
+    }
+}
+
+pub fn will_trap(fail: Bool) -> U32 {
+    assert(!fail);
+    7
+}
+'''
+
+DYNAMIC_HOST_SOURCE = r'''
+extern "env" {
+    fn invoke_reentrant(x: I32) -> I32 = "invokeReentrant"
+}
+
+pub fn inner_add(x: I32) -> I32 { x + 10 }
+
+pub fn outer_call(x: I32) -> I32 {
+    invoke_reentrant(x) * 2
+}
+'''
+
+EXT_MATH_MJS = r'''
+export const notes = [];
+
+export function transformPoint(label, p) {
+  if (label === "detail") {
+    return { tag: "Detailed", code: 200, ratio: 2.5 };
+  }
+  if (label === "pair") {
+    return { tag: "Pair", values: [p.x, p.y] };
+  }
+  if (label === "idle") {
+    return { tag: "Idle" };
+  }
+  return { tag: "Running", value: (p.x + p.y) >>> 0 };
+}
+
+export function echoBytes(data) {
+  return new Uint8Array([data[3], data[2], data[1], data[0]]);
+}
+
+export function scaleArray(values, factor) {
+  return values.map((v) => v * factor);
+}
+
+export function noteDone(code) {
+  notes.push(code);
+}
+'''
+
+NODE_VERIFY_MJS = r'''
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { notes } from "./ext_math.mjs";
+import * as app from "./app.mjs";
+import { instantiate as instantiateDyn } from "./dyn.mjs";
+
+// 1. Feature guard & scalar boundary normalization
+assert.equal(app.platform_id(), 2026);
+assert.equal(app.max_u32(), 4294967295);
+assert.equal(app.min_i64(), -9007199254740993n);
+assert.equal(app.max_u64(), 18446744073709551615n);
+assert.equal(app.scalars(255, -3, 10, -5n, 1000n, 2.5), 1376n);
+assert.equal(app.return_unit(99), undefined);
+assert.deepEqual(notes, [99]);
+
+// 2. Strings (UTF-8, literals, round-trip, null)
+assert.equal(app.string_len_or_zero("café 🚀"), 10);
+assert.equal(app.string_len_or_zero(null), 0);
+assert.equal(app.greeting(true), "hello from dew");
+assert.equal(app.greeting(false), null);
+assert.equal(app.echo_string("héllo world 🌍"), "héllo world 🌍");
+assert.equal(app.echo_string(null), null);
+
+// 3. Fixed byte arrays [U8; 4]
+const reversed = app.fixed_bytes_roundtrip(new Uint8Array([1, 2, 3, 4]));
+assert.ok(reversed instanceof Uint8Array);
+assert.deepEqual([...reversed], [4, 3, 2, 1]);
+assert.equal(app.fixed_bytes_roundtrip(null), null);
+assert.throws(() => app.fixed_bytes_roundtrip(new Uint8Array([1, 2])), RangeError);
+
+// 4. Structs (with I32, F64, U64, Bool)
+const p0 = { x: 10, y: -4, weight: 1.25, tag_id: 9007199254740993n, active: true };
+const p1 = app.shift_point(p0, 3);
+assert.deepEqual(p1, {
+  x: 13,
+  y: -8,
+  weight: 1.75,
+  tag_id: 9007199254740994n,
+  active: false,
+});
+
+// 5. Enums + Static ESM external module bidirectional hoisting/lowering
+assert.deepEqual(app.call_external("run", p0), { tag: "Running", value: 7 });
+assert.deepEqual(app.call_external("pair", p0), { tag: "Pair", values: [15, -8] });
+assert.deepEqual(app.call_external("detail", p0), { tag: "Detailed", code: 200, ratio: 2.5 });
+assert.deepEqual(app.call_external("idle", p0), { tag: "Idle" });
+assert.equal(app.inspect_status({ tag: "Idle" }), 0);
+assert.equal(app.inspect_status({ tag: "Running", value: 20 }), 1);
+assert.equal(app.inspect_status({ tag: "Pair", values: [12, 30] }), 42);
+assert.equal(app.inspect_status({ tag: "Detailed", code: 200, ratio: 1.5 }), 107);
+assert.throws(() => app.inspect_status({ tag: "Bogus" }), TypeError);
+
+// 6. Overriding a static ESM import via instantiate({ imports })
+const mocked = await app.instantiate({
+  imports: {
+    "./ext_math.mjs": {
+      transformPoint: () => ({ tag: "Running", value: 777 }),
+      echoBytes: (b) => b,
+      scaleArray: (a) => a,
+      noteDone: () => {},
+    },
+  },
+});
+assert.deepEqual(mocked.call_external("run", p0), { tag: "Running", value: 777 });
+
+// 7. Tuples
+assert.deepEqual(app.make_tuple(41, false, 100n), [42, true, 102n]);
+assert.equal(app.sum_tuple([5, 10]), 11);
+
+// 8. Recursive enums (arena lowering & hoisting)
+const chain = {
+  tag: "Link",
+  values: [10, { tag: "Link", values: [20, { tag: "Link", values: [12, { tag: "End" }] }] }],
+};
+assert.deepEqual(app.sum_and_prepend(chain, 1), [43, true]);
+assert.deepEqual(app.build_chain(5), {
+  tag: "Link",
+  values: [5, { tag: "Link", values: [6, { tag: "End" }] }],
+});
+
+// 9. Growable Arrays (Array<U8>, Array<I32> via JS extern, Array<U64>)
+const xored = app.byte_array_xor(new Uint8Array([0x0f, 0xf0, 0xaa]), 0xff);
+assert.ok(xored instanceof Uint8Array);
+assert.deepEqual([...xored], [0xf0, 0x0f, 0x55]);
+assert.deepEqual(app.i32_array_via_js([1, -2, 3], 4), [4, -8, 12]);
+assert.deepEqual(app.u64_array_bump([1n, 9007199254740995n]), [11n, 9007199254741005n]);
+
+// 10. Prelude generic Option<I32>
+assert.deepEqual(app.option_inc({ tag: "Some", value: 41 }), { tag: "Some", value: 42 });
+assert.deepEqual(app.option_inc({ tag: "None" }), { tag: "None" });
+
+// 11. 1,000-call soak test (scratch, arena, and $bytes reclamation — zero leaks!)
+const memBefore = app.memory.buffer.byteLength;
+for (let i = 0; i < 1000; i++) {
+  assert.equal(app.echo_string("iteration-" + i), "iteration-" + i);
+  const built = app.build_chain(i);
+  assert.deepEqual(app.sum_and_prepend(built, 0), [i * 2 + 1, i * 2 + 1 > 0]);
+  assert.deepEqual(app.i32_array_via_js([i, i + 1], 2), [i * 2, (i + 1) * 2]);
+}
+assert.equal(app.memory.buffer.byteLength, memBefore, "Runtime memory must not grow across 1,000 reusable calls");
+
+// 12. Checked trap -> DewTrapError (on a fresh isolated instance)
+const trapInst = await app.instantiate();
+assert.equal(trapInst.will_trap(false), 7);
+assert.throws(
+  () => trapInst.will_trap(true),
+  (err) => err instanceof app.DewTrapError && err.status === 70 && err.message.includes("trap:"),
+);
+// Poisoned instance rejects subsequent calls cleanly
+assert.throws(
+  () => trapInst.will_trap(false),
+  (err) => err instanceof app.DewTrapError,
+);
+
+// 13. Dynamic host imports + re-entrant JS -> Dew -> JS -> Dew calls
+let dynMod;
+dynMod = await instantiateDyn({
+  env: {
+    invokeReentrant(x) {
+      return dynMod.inner_add(x);
+    },
+  },
+});
+assert.equal(dynMod.outer_call(11), 42);
+
+// 14. Verify generated .d.ts declarations
+const dts = fs.readFileSync(new URL("./app.d.ts", import.meta.url), "utf8");
+assert.ok(dts.includes("export interface Point {"));
+assert.ok(dts.includes("export type Status ="));
+assert.ok(dts.includes("export type Chain ="));
+assert.ok(dts.includes("export interface DewImports {"));
+assert.ok(dts.includes("export interface DewExports {"));
+assert.ok(dts.includes("shift_point(p: Point, dx: number): Point;"));
+assert.ok(dts.includes("export const shift_point: DewExports[\"shift_point\"];"));
+
+const dynDts = fs.readFileSync(new URL("./dyn.d.ts", import.meta.url), "utf8");
+assert.ok(dynDts.includes("export function instantiate(imports: DewImports, source?: WasmSource): Promise<DewExports>;"));
+assert.ok(!dynDts.includes("export const outer_call"), "Dynamic-import modules must not emit top-level auto-instantiated exports");
+
+console.log("DEW WASM-JS END-TO-END TESTS PASSED");
+'''
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
+    args = parser.parse_args()
+    compiler = args.compiler.resolve()
+
+    with tempfile.TemporaryDirectory(prefix="dew-wasm-js-test-") as directory:
+        work = Path(directory)
+        (work / "ext_math.mjs").write_text(EXT_MATH_MJS, encoding="utf-8")
+        app_src = work / "app.dew"
+        app_src.write_text(STATIC_ESM_SOURCE, encoding="utf-8")
+        dyn_src = work / "dyn.dew"
+        dyn_src.write_text(DYNAMIC_HOST_SOURCE, encoding="utf-8")
+
+        # 1. Build static-ESM wasm-js bundle via `./dew build -Dtarget=wasm-js`
+        subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm-js",
+             "--compiler", str(compiler), "-o", str(work / "app.mjs"), str(app_src)],
+            cwd=ROOT, check=True,
+        )
+        assert (work / "app.wasm").is_file()
+        assert (work / "app.mjs").is_file()
+        assert (work / "app.d.ts").is_file()
+
+        # 2. Build dynamic-import wasm-js bundle via `./dew build -Dtarget=wasm32-js`
+        subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+             "--compiler", str(compiler), "-o", str(work / "dyn.mjs"), str(dyn_src)],
+            cwd=ROOT, check=True,
+        )
+        assert (work / "dyn.wasm").is_file()
+        assert (work / "dyn.mjs").is_file()
+        assert (work / "dyn.d.ts").is_file()
+
+        # 3. Validate both linked Wasm modules with wasm-validate
+        for wasm_file in (work / "app.wasm", work / "dyn.wasm"):
+            subprocess.run(["wasm-validate", str(wasm_file)], check=True)
+
+        # 4. Verify wasm32-unknown remains raw (no dew.js.abi section, rejects non-scalar extern/export)
+        raw_src = work / "raw.dew"
+        raw_src.write_text('pub fn add(a: U32, b: U32) -> U32 { a + b }\n', encoding="utf-8")
+        raw_out = subprocess.check_output([str(compiler), "-Dtarget=wasm32-unknown", str(raw_src)])
+        assert b"dew.js.abi" not in raw_out, "wasm32-unknown must remain raw with no dew.js.abi section"
+        bad_raw = subprocess.run(
+            [str(compiler), "-Dtarget=wasm32-unknown", str(app_src)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        assert bad_raw.returncode != 0, "wasm32-unknown must still reject non-scalar extern/export ABI"
+
+        # 5. Run full Node.js ESM verification
+        verify_mjs = work / "verify.mjs"
+        verify_mjs.write_text(NODE_VERIFY_MJS, encoding="utf-8")
+        subprocess.run(["node", str(verify_mjs)], cwd=work, check=True)
+
+
+if __name__ == "__main__":
+    main()

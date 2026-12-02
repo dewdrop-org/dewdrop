@@ -1,0 +1,743 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const Module = require('node:module');
+const path = require('node:path');
+const { performance } = require('node:perf_hooks');
+
+const EXTENSION_DIR = path.resolve(__dirname, '..');
+const REPO_ROOT = path.resolve(EXTENSION_DIR, '../..');
+const GRAMMAR_PATH = path.join(EXTENSION_DIR, 'syntaxes', 'dew.tmLanguage.json');
+const MD_INJECTION_PATH = path.join(EXTENSION_DIR, 'syntaxes', 'dew-markdown-injection.json');
+const LANG_CONFIG_PATH = path.join(EXTENSION_DIR, 'language-configuration.json');
+const SNIPPETS_PATH = path.join(EXTENSION_DIR, 'snippets', 'dew.json');
+const PACKAGE_PATH = path.join(EXTENSION_DIR, 'package.json');
+const EXPANDED_SNIPPETS_PATH = path.join(REPO_ROOT, 'fixtures', 'tooling', 'snippets_expanded.dew');
+
+function readAsarFile(asarPath, internalPath) {
+  const fd = fs.openSync(asarPath, 'r');
+  try {
+    const headerSizeBuf = Buffer.alloc(16);
+    fs.readSync(fd, headerSizeBuf, 0, 16, 0);
+    const headerPayloadSize = headerSizeBuf.readUInt32LE(4);
+    const jsonSize = headerSizeBuf.readUInt32LE(12);
+    const jsonBuf = Buffer.alloc(jsonSize);
+    fs.readSync(fd, jsonBuf, 0, jsonSize, 16);
+    const tree = JSON.parse(jsonBuf.toString('utf8'));
+    let node = tree;
+    for (const segment of internalPath.split('/')) {
+      assert.ok(node.files && node.files[segment], `Missing ${internalPath} in ${asarPath}`);
+      node = node.files[segment];
+    }
+    if (node.unpacked) {
+      return fs.readFileSync(path.join(`${asarPath}.unpacked`, internalPath));
+    }
+    const baseOffset = 8 + headerPayloadSize;
+    const data = Buffer.alloc(node.size);
+    fs.readSync(fd, data, 0, node.size, baseOffset + Number(node.offset));
+    return data;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function loadJsFromBuffer(sourceBuffer, virtualFilename) {
+  const mod = new Module(virtualFilename);
+  mod.filename = virtualFilename;
+  mod.paths = Module._nodeModulePaths(path.dirname(virtualFilename));
+  mod._compile(sourceBuffer.toString('utf8'), virtualFilename);
+  return mod.exports;
+}
+
+function findVSCodeAppDir() {
+  const candidates = [
+    process.env.VSCODE_APP_DIR,
+    '/usr/share/code/resources/app',
+    '/usr/share/code-insiders/resources/app',
+    '/Applications/Visual Studio Code.app/Contents/Resources/app',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Microsoft VS Code', 'resources', 'app'),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'node_modules.asar')) ||
+        fs.existsSync(path.join(dir, 'node_modules', 'vscode-textmate'))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+async function loadTextMateEngine() {
+  try {
+    const vsctm = require('vscode-textmate');
+    const oniguruma = require('vscode-oniguruma');
+    const wasmPath = require.resolve('vscode-oniguruma/release/onig.wasm');
+    await oniguruma.loadWASM(fs.readFileSync(wasmPath).buffer);
+    return { vsctm, oniguruma };
+  } catch {
+    const appDir = findVSCodeAppDir();
+    assert.ok(appDir, 'Could not find vscode-textmate/vscode-oniguruma (install npm packages or VS Code)');
+    const asarPath = path.join(appDir, 'node_modules.asar');
+    if (fs.existsSync(asarPath)) {
+      const vsctm = loadJsFromBuffer(
+        readAsarFile(asarPath, 'vscode-textmate/release/main.js'),
+        path.join(asarPath, 'vscode-textmate/release/main.js'),
+      );
+      const oniguruma = loadJsFromBuffer(
+        readAsarFile(asarPath, 'vscode-oniguruma/release/main.js'),
+        path.join(asarPath, 'vscode-oniguruma/release/main.js'),
+      );
+      const wasmBytes = readAsarFile(asarPath, 'vscode-oniguruma/release/onig.wasm');
+      await oniguruma.loadWASM(wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength));
+      return { vsctm, oniguruma };
+    }
+    const vsctm = require(path.join(appDir, 'node_modules', 'vscode-textmate'));
+    const oniguruma = require(path.join(appDir, 'node_modules', 'vscode-oniguruma'));
+    const wasmBytes = fs.readFileSync(path.join(appDir, 'node_modules', 'vscode-oniguruma', 'release', 'onig.wasm'));
+    await oniguruma.loadWASM(wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength));
+    return { vsctm, oniguruma };
+  }
+}
+
+async function createRegistry(vsctm, oniguruma) {
+  const dewRaw = fs.readFileSync(GRAMMAR_PATH, 'utf8');
+  const mdInjectionRaw = fs.readFileSync(MD_INJECTION_PATH, 'utf8');
+  const minimalMarkdown = JSON.stringify({
+    scopeName: 'text.html.markdown',
+    patterns: [],
+  });
+  const registry = new vsctm.Registry({
+    onigLib: Promise.resolve({
+      createOnigScanner: (patterns) => new oniguruma.OnigScanner(patterns),
+      createOnigString: (text) => new oniguruma.OnigString(text),
+    }),
+    loadGrammar: async (scopeName) => {
+      if (scopeName === 'source.dew') {
+        return vsctm.parseRawGrammar(dewRaw, GRAMMAR_PATH);
+      }
+      if (scopeName === 'markdown.dew.codeblock') {
+        return vsctm.parseRawGrammar(mdInjectionRaw, MD_INJECTION_PATH);
+      }
+      if (scopeName === 'text.html.markdown') {
+        return vsctm.parseRawGrammar(minimalMarkdown, 'markdown.tmLanguage.json');
+      }
+      return null;
+    },
+    getInjections: (scopeName) => (scopeName === 'text.html.markdown' ? ['markdown.dew.codeblock'] : undefined),
+  });
+  return registry;
+}
+
+function tokenizeLines(grammar, lines, vsctm, timeLimitMs = 50) {
+  let state = vsctm.INITIAL;
+  const results = [];
+  for (const line of lines) {
+    const result = grammar.tokenizeLine(line, state, timeLimitMs);
+    assert.equal(result.stoppedEarly, false, `Tokenizer hit ${timeLimitMs}ms time limit on line: ${line.slice(0, 80)}`);
+    results.push({
+      line,
+      tokens: result.tokens.map((tok) => ({
+        text: line.slice(tok.startIndex, tok.endIndex),
+        start: tok.startIndex,
+        end: tok.endIndex,
+        scopes: tok.scopes,
+      })),
+      ruleStack: result.ruleStack,
+    });
+    state = result.ruleStack;
+  }
+  return results;
+}
+
+function findToken(lineResult, needle, occurrence = 0) {
+  let seen = 0;
+  for (const tok of lineResult.tokens) {
+    if (tok.text === needle) {
+      if (seen === occurrence) return tok;
+      seen += 1;
+    }
+  }
+  throw new Error(
+    `Token ${JSON.stringify(needle)} (occurrence ${occurrence}) not found in ${JSON.stringify(lineResult.line)}; ` +
+    `tokens=${JSON.stringify(lineResult.tokens.map((t) => [t.text, t.scopes]))}`,
+  );
+}
+
+function assertHasScope(lineResult, needle, scopePrefix, occurrence = 0) {
+  const tok = findToken(lineResult, needle, occurrence);
+  assert.ok(
+    tok.scopes.some((s) => s === scopePrefix || s.startsWith(`${scopePrefix}.`)),
+    `Expected token ${JSON.stringify(needle)} to have scope ${scopePrefix}, got ${JSON.stringify(tok.scopes)} on line ${JSON.stringify(lineResult.line)}`,
+  );
+}
+
+function assertLacksScope(lineResult, needle, scopePrefix, occurrence = 0) {
+  const tok = findToken(lineResult, needle, occurrence);
+  assert.ok(
+    !tok.scopes.some((s) => s === scopePrefix || s.startsWith(`${scopePrefix}.`)),
+    `Expected token ${JSON.stringify(needle)} NOT to have scope ${scopePrefix}, got ${JSON.stringify(tok.scopes)} on line ${JSON.stringify(lineResult.line)}`,
+  );
+}
+
+function scopesAtOffset(lineResult, offset) {
+  for (const tok of lineResult.tokens) {
+    if (offset >= tok.start && offset < tok.end) {
+      return tok.scopes;
+    }
+  }
+  return [];
+}
+
+// Reference lexer faithfully mirroring self_host/lexer.dew + runtime/driver/scanner.dew
+function isDigit(ch) { return ch >= 48 && ch <= 57; }
+function isLetter(ch) {
+  const lower = ch | 32;
+  return (lower >= 97 && lower <= 122) || ch === 95;
+}
+function isPairPunctuation(first, second) {
+  if (first === 45) return second === 62; // ->
+  if (first === 61) return second === 62 || second === 61; // => ==
+  if (first === 33) return second === 61; // !=
+  if (first === 60 || first === 62) return second === first || second === 61; // << <= >> >=
+  return (first === 58 || first === 38 || first === 124 || first === 42) && second === first; // :: && || **
+}
+function scanLineWithDewLexer(line) {
+  const bytes = Buffer.from(line, 'utf8');
+  const limit = bytes.length;
+  const tokens = [];
+  let pos = 0;
+
+  function digitEnd(i) {
+    while (i < limit && (isDigit(bytes[i]) || bytes[i] === 95)) i += 1;
+    return i;
+  }
+  function wordEnd(i) {
+    while (i < limit && (isDigit(bytes[i]) || isLetter(bytes[i]))) i += 1;
+    return i;
+  }
+  function quoteEnd(opening) {
+    let p = opening + 1;
+    while (p < limit) {
+      const ch = bytes[p];
+      if (ch === 34) return p + 1;
+      if (ch === 10 || ch === 13) break;
+      if (ch === 92) {
+        p += 1;
+        if (p < limit && bytes[p] !== 10 && bytes[p] !== 13) p += 1;
+        continue;
+      }
+      p += 1;
+    }
+    return p;
+  }
+
+  while (pos < limit) {
+    while (pos < limit && (bytes[pos] === 32 || bytes[pos] === 9 || bytes[pos] === 13 || bytes[pos] === 10)) {
+      pos += 1;
+    }
+    if (pos >= limit) break;
+    if (bytes[pos] === 47 && pos + 1 < limit && bytes[pos + 1] === 47) {
+      tokens.push({ kind: 'comment', byteStart: pos, byteEnd: limit, text: bytes.subarray(pos, limit).toString('utf8') });
+      break;
+    }
+    const start = pos;
+    const ch = bytes[start];
+    let end = start + 1;
+    let kind = 'punct';
+    const isByteString = ch === 98 && end < limit && bytes[end] === 34;
+    if (ch === 34 || isByteString) {
+      kind = 'string';
+      end = quoteEnd(isByteString ? end : start);
+    } else if (isDigit(ch)) {
+      kind = 'number';
+      end = digitEnd(start + 1);
+      if (limit - end > 1 && bytes[end] === 46 && isDigit(bytes[end + 1])) {
+        end = digitEnd(end + 1);
+      }
+      if (end < limit && (bytes[end] === 101 || bytes[end] === 69)) {
+        end += 1;
+        if (end < limit && (bytes[end] === 43 || bytes[end] === 45)) end += 1;
+      }
+      end = wordEnd(end);
+    } else if (isLetter(ch)) {
+      kind = 'word';
+      end = wordEnd(end);
+    } else if (ch === 35 && limit - start >= 8) {
+      const stop = wordEnd(end);
+      if (stop - start === 8 && bytes.subarray(end, stop).toString('ascii') === 'feature') {
+        kind = 'feature';
+        end = stop;
+      }
+    } else if (end < limit) {
+      const next = bytes[end];
+      if (isPairPunctuation(ch, next)) {
+        end += 1;
+      } else if (ch === 46 && next === 46 && end + 1 < limit && bytes[end + 1] === 46) {
+        end += 2;
+      }
+    }
+    tokens.push({ kind, byteStart: start, byteEnd: end, text: bytes.subarray(start, end).toString('utf8') });
+    pos = end;
+  }
+  return tokens;
+}
+
+function byteOffsetToUtf16(str, targetByte) {
+  let bytes = 0;
+  for (let i = 0; i < str.length; ) {
+    if (bytes === targetByte) return i;
+    const cp = str.codePointAt(i);
+    const charLen = cp > 0xffff ? 2 : 1;
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    i += charLen;
+  }
+  return str.length;
+}
+
+async function runTests() {
+  const { vsctm, oniguruma } = await loadTextMateEngine();
+  const registry = await createRegistry(vsctm, oniguruma);
+  const dewGrammar = await registry.loadGrammar('source.dew');
+  const mdGrammar = await registry.loadGrammar('text.html.markdown');
+  assert.ok(dewGrammar, 'Failed to load source.dew grammar');
+  assert.ok(mdGrammar, 'Failed to load markdown grammar with Dew injection');
+
+  // 1. Manifest & JSON structure checks
+  const pkg = JSON.parse(fs.readFileSync(PACKAGE_PATH, 'utf8'));
+  const grammarContribs = pkg.contributes.grammars || [];
+  assert.ok(grammarContribs.some((g) => g.language === 'dew' && g.scopeName === 'source.dew'));
+  assert.ok(grammarContribs.some((g) => g.scopeName === 'markdown.dew.codeblock' && g.injectTo.includes('text.html.markdown')));
+  assert.ok((pkg.contributes.snippets || []).some((s) => s.language === 'dew'));
+  assert.ok((pkg.activationEvents || []).includes('onLanguage:dew'),
+    'Opening a Dew file should activate the zero-Python Wasm/ESM language service');
+  const langClientSrc = fs.readFileSync(path.join(path.dirname(PACKAGE_PATH), 'language-client.js'), 'utf8');
+  assert.ok(!/\bpython3?\b/.test(langClientSrc),
+    'Language client must not invoke Python when opening a Dew file');
+
+  // 2. Comments (// only, no /* */, Unicode in comments stays comment)
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      '// café résumé { } "unclosed',
+      'let x = 1 // trailing { comment',
+      '/* not a block comment */',
+      'let url = "http://example.com"',
+    ], vsctm);
+    assert.ok(lines[0].tokens.every((t) => t.scopes.includes('comment.line.double-slash.dew')));
+    assert.ok(!lines[0].tokens.some((t) => t.scopes.some((s) => s.startsWith('variable.'))));
+    assertHasScope(lines[1], '//', 'comment.line.double-slash.dew');
+    assertHasScope(lines[1], 'let', 'storage.type.binding.dew');
+    assert.ok(!lines[2].tokens.some((t) => t.scopes.some((s) => s.startsWith('comment.block'))),
+      'Dew does not support /* ... */ block comments');
+    assertHasScope(lines[3], 'http://example.com', 'string.quoted.double.dew');
+    assertLacksScope(lines[3], 'http://example.com', 'comment.line.double-slash.dew');
+  }
+
+  // 3. Strings, byte strings, escapes, malformed escapes, unclosed strings
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'let a = "hello\\n\\r\\t\\0\\\\\\"\\x2e\\xFF"',
+      'let b = b"bytes\\x00"',
+      'let bad = "bad\\z\\x1\\xGG"',
+      'let unclosed = "missing end',
+      'pub fn still_readable() -> U32 { 42 }',
+      'let unclosed_esc = "trailing\\"',
+      'let after_esc = 7',
+      'let empty = ""',
+    ], vsctm);
+    for (const esc of ['\\n', '\\r', '\\t', '\\0', '\\\\', '\\"', '\\x2e', '\\xFF']) {
+      assertHasScope(lines[0], esc, 'constant.character.escape.dew');
+    }
+    assertHasScope(lines[1], 'b', 'variable.other.dew', 0);
+    assertHasScope(lines[1], 'b', 'storage.type.string.dew', 1);
+    assertHasScope(lines[1], '\\x00', 'constant.character.escape.dew');
+    assertHasScope(lines[1], 'bytes', 'string.quoted.double.bytes.dew');
+    assertHasScope(lines[2], '\\z', 'invalid.illegal.escape.dew');
+    assertHasScope(lines[2], '\\x1', 'invalid.illegal.escape.dew');
+    assertHasScope(lines[2], '\\x', 'invalid.illegal.escape.dew');
+    assertHasScope(lines[3], 'missing end', 'string.quoted.double.dew');
+    // Line after unclosed string MUST NOT be colored as a string!
+    assertHasScope(lines[4], 'pub', 'storage.modifier.dew');
+    assertHasScope(lines[4], 'fn', 'keyword.declaration.function.dew');
+    assertHasScope(lines[4], 'still_readable', 'entity.name.function.dew');
+    assertLacksScope(lines[4], 'pub', 'string.quoted.double.dew');
+    assertHasScope(lines[6], 'let', 'storage.type.binding.dew');
+    assertLacksScope(lines[6], 'let', 'string.quoted.double.dew');
+    assertHasScope(lines[7], '"', 'punctuation.definition.string.begin.dew', 0);
+    assertHasScope(lines[7], '"', 'punctuation.definition.string.end.dew', 1);
+  }
+
+  // 4. Numbers (decimal integers, floats, valid suffixes, underscore rules, reject hex/bin/oct/u16)
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'let ints = (0, 42, 1_000u32, 10U, 255u8, -2i64, 9i32, 100u64)',
+      'let floats = (1.25, 6.02e23f64, 1.0e-5f32, 1e+10, 0f64, 1_000.25_5e+1_0f32)',
+      'let bad_hex = 0x10 + 0b101 + 0o77',
+      'let bad_sep = 1__0 + 1_ + 1u16 + 1_u32',
+    ], vsctm);
+    for (const n of ['0', '42', '255', '2', '9', '100']) {
+      assertHasScope(lines[0], n, 'constant.numeric.integer.decimal.dew');
+    }
+    assertHasScope(lines[0], 'u32', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'U', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'u8', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'i64', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'i32', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'u64', 'storage.type.numeric.dew');
+    for (const f of ['1.25', '6.02e23', '1.0e-5', '1e+10', '0', '1_000.25_5e+1_0']) {
+      assertHasScope(lines[1], f, 'constant.numeric.float.dew');
+    }
+    assertHasScope(lines[1], 'f64', 'storage.type.numeric.dew', 0);
+    assertHasScope(lines[1], 'f32', 'storage.type.numeric.dew', 0);
+    for (const bad of ['0x10', '0b101', '0o77']) {
+      assertHasScope(lines[2], bad, 'invalid.illegal.numeric.dew');
+      assertLacksScope(lines[2], bad, 'constant.numeric');
+    }
+    // Malformed underscore or unsupported suffix numbers must NOT receive constant.numeric
+    for (const bad of ['1__0', '1_', '1u16', '1_u32']) {
+      const idx = lines[3].line.indexOf(bad);
+      const scopes = scopesAtOffset(lines[3], idx);
+      assert.ok(!scopes.some((s) => s.startsWith('constant.numeric')),
+        `Invalid numeric ${bad} should not get constant.numeric, got ${JSON.stringify(scopes)}`);
+    }
+  }
+
+  // 5. Declarations, contextual keywords (test, join, spawn, freestanding), and reserved import
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'freestanding;',
+      'test "double handles nonzero" {',
+      'fn branches(test: Bool) -> U32 {',
+      'fn join(value: U32) -> U32 { value + 1 }',
+      'let child = spawn square(3)',
+      'let total = join child + join(4)',
+      'pub recursive fn walk<t>(x: t) -> t { x }',
+      'pub struct Point<t> { mut x: t; y: t }',
+      'enum Answer<t> { Missing; Found(t) }',
+      'type Words = Ref<Array<U32>>',
+      'extern "std:wasi" { fn proc_exit(code: U32) -> Unit = "proc_exit" }',
+      'record Node(16, 4) { tag: u16 @ 4; }',
+      'root nodes: Node[8200];',
+      'import something',
+    ], vsctm);
+    assertHasScope(lines[0], 'freestanding', 'keyword.other.directive.freestanding.dew');
+    assertHasScope(lines[1], 'test', 'keyword.declaration.test.dew');
+    assertHasScope(lines[1], 'double handles nonzero', 'string.quoted.double.dew');
+    assertHasScope(lines[2], 'test', 'variable.other.dew');
+    assertLacksScope(lines[2], 'test', 'keyword.declaration.test.dew');
+    assertHasScope(lines[3], 'join', 'entity.name.function.dew');
+    assertLacksScope(lines[3], 'join', 'keyword.control.task.dew');
+    assertHasScope(lines[4], 'spawn', 'keyword.control.task.dew');
+    assertHasScope(lines[5], 'join', 'keyword.control.task.dew', 0);
+    assertHasScope(lines[5], 'join', 'entity.name.function.call.dew', 1);
+    assertHasScope(lines[6], 'pub', 'storage.modifier.dew');
+    assertHasScope(lines[6], 'recursive', 'storage.modifier.dew');
+    assertHasScope(lines[6], 'walk', 'entity.name.function.dew');
+    assertHasScope(lines[6], 't', 'entity.name.type.parameter.dew', 0);
+    assertHasScope(lines[7], 'Point', 'entity.name.type.struct.dew');
+    assertHasScope(lines[8], 'Answer', 'entity.name.type.enum.dew');
+    assertHasScope(lines[9], 'Words', 'entity.name.type.alias.dew');
+    assertHasScope(lines[10], 'extern', 'storage.modifier.dew');
+    assertHasScope(lines[10], 'proc_exit', 'entity.name.function.dew');
+    assertHasScope(lines[11], 'Node', 'entity.name.type.record.dew');
+    assertHasScope(lines[11], 'u16', 'support.type.primitive.record-field.dew');
+    assertHasScope(lines[11], '@', 'keyword.operator.offset.dew');
+    assertHasScope(lines[12], 'nodes', 'entity.name.variable.root.dew');
+    assertHasScope(lines[13], 'import', 'keyword.other.reserved.dew');
+  }
+
+  // 6. Generics, nested >> closing, explicit :: forms, AND shifts/comparisons
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'let nested: Array<Ref<U32>> = []',
+      'let wrapped: Choice<Pair<I32>> = Choice::Value(p)',
+      'let id = identity::<Pair<I32>>(named)',
+      'let v = reinterpret::<F64x2>(simd_splat<F64x2>(0.5f64))',
+      'let shifted = (x >> 1) + (y << 2)',
+      'let cmp = a < b && c > d && MAX < value && value > MIN && a<=b && c>=d',
+      'let pt = Point::{ x: 1; y: 2 }',
+    ], vsctm);
+    // Nested >> in Array<Ref<U32>> are TWO closing angle brackets, NOT shift!
+    assertHasScope(lines[0], '<', 'punctuation.brackets.angle.dew', 0);
+    assertHasScope(lines[0], '<', 'punctuation.brackets.angle.dew', 1);
+    assertHasScope(lines[0], '>', 'punctuation.brackets.angle.dew', 0);
+    assertHasScope(lines[0], '>', 'punctuation.brackets.angle.dew', 1);
+    assertHasScope(lines[1], 'Choice', 'entity.name.type.dew', 0);
+    assertHasScope(lines[1], 'Pair', 'entity.name.type.dew', 0);
+    assertHasScope(lines[1], '>', 'punctuation.brackets.angle.dew', 0);
+    assertHasScope(lines[1], '>', 'punctuation.brackets.angle.dew', 1);
+    assertHasScope(lines[2], '::', 'punctuation.accessor.double-colon.dew');
+    assertHasScope(lines[2], '<', 'punctuation.brackets.angle.dew', 0);
+    assertHasScope(lines[2], '>', 'punctuation.brackets.angle.dew', 0);
+    assertHasScope(lines[2], '>', 'punctuation.brackets.angle.dew', 1);
+    assertHasScope(lines[3], 'reinterpret', 'support.function.builtin.dew');
+    assertHasScope(lines[3], 'simd_splat', 'support.function.builtin.dew');
+    assertHasScope(lines[3], 'F64x2', 'support.type.vector.dew', 0);
+    assertHasScope(lines[3], 'F64x2', 'support.type.vector.dew', 1);
+    // Shifts and comparisons MUST still get operator scopes!
+    assertHasScope(lines[4], '>>', 'keyword.operator.bitwise.shift.dew');
+    assertHasScope(lines[4], '<<', 'keyword.operator.bitwise.shift.dew');
+    assertHasScope(lines[5], '<', 'keyword.operator.comparison.dew', 0);
+    assertHasScope(lines[5], '>', 'keyword.operator.comparison.dew', 0);
+    assertHasScope(lines[5], '<', 'keyword.operator.comparison.dew', 1);
+    assertHasScope(lines[5], '>', 'keyword.operator.comparison.dew', 1);
+    assertHasScope(lines[5], '<=', 'keyword.operator.comparison.dew');
+    assertHasScope(lines[5], '>=', 'keyword.operator.comparison.dew');
+    assertHasScope(lines[6], 'Point', 'entity.name.type.dew');
+    assertHasScope(lines[6], '::', 'punctuation.accessor.double-colon.dew');
+  }
+
+  // 7. #feature directives and incomplete feature string recovery
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      '#feature(target == "x86_64" && (os == "linux" || os != "windows"))',
+      'pub fn native_only() -> U32 { 1 }',
+      '#feature(mode == "unclosed',
+      'pub fn recovers() -> U32 { 2 }',
+    ], vsctm);
+    assertHasScope(lines[0], '#feature', 'keyword.control.directive.feature.dew');
+    assertHasScope(lines[0], 'target', 'variable.other.constant.feature.dew');
+    assertHasScope(lines[0], '==', 'keyword.operator.comparison.dew', 0);
+    assertHasScope(lines[0], 'x86_64', 'string.quoted.double.dew');
+    assertHasScope(lines[0], '&&', 'keyword.operator.logical.dew');
+    assertHasScope(lines[0], '||', 'keyword.operator.logical.dew');
+    assertHasScope(lines[0], '!=', 'keyword.operator.comparison.dew');
+    assertHasScope(lines[1], 'native_only', 'entity.name.function.dew');
+    assertLacksScope(lines[1], 'native_only', 'meta.preprocessor.feature.dew');
+    assertHasScope(lines[2], 'unclosed', 'string.quoted.double.dew');
+    // Next line after incomplete feature string must recover cleanly!
+    assertHasScope(lines[3], 'pub', 'storage.modifier.dew');
+    assertHasScope(lines[3], 'recovers', 'entity.name.function.dew');
+    assertLacksScope(lines[3], 'recovers', 'string.quoted.double.dew');
+    assertLacksScope(lines[3], 'recovers', 'meta.preprocessor.feature.dew');
+  }
+
+  // 8. Types: valid scalars/vectors vs non-existent scalar types (I16, U16, I8, F16)
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'fn types(a: U8, b: I32, c: U32, d: I64, e: U64, f: F32, g: F64, h: Bool, s: String) -> Unit {}',
+      'fn lower(a: u8, b: i32, c: u32, d: i64, e: u64, f: f32, g: f64, h: bool, s: string) -> Unit {}',
+      'fn simd(a: V128, b: I8x16, c: U8x16, d: I16x8, e: U16x8, f: F16x8, g: F32x4, h: F64x2) -> i32x4 {}',
+      'fn non_scalars(a: I16, b: U16, c: i16, d: u16, e: I8, f: F16) -> U32 { 0 }',
+    ], vsctm);
+    for (const t of ['U8', 'I32', 'U32', 'I64', 'U64', 'F32', 'F64', 'Bool', 'String', 'Unit']) {
+      assertHasScope(lines[0], t, 'support.type.primitive.dew');
+    }
+    for (const t of ['u8', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'bool', 'string']) {
+      assertHasScope(lines[1], t, 'support.type.primitive.dew');
+    }
+    for (const t of ['V128', 'I8x16', 'U8x16', 'I16x8', 'U16x8', 'F16x8', 'F32x4', 'F64x2', 'i32x4']) {
+      assertHasScope(lines[2], t, 'support.type.vector.dew');
+    }
+    for (const fake of ['I16', 'U16', 'i16', 'u16', 'I8', 'F16']) {
+      assertLacksScope(lines[3], fake, 'support.type');
+    }
+  }
+
+  // 9. Built-ins vs member properties
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'let x = u32_pair(u32_low(v), u32_from_u8(b))',
+      'let n = values.length + values.len + values.push(1)',
+      'let r = ref_get(array_ref(values, 0))',
+    ], vsctm);
+    assertHasScope(lines[0], 'u32_pair', 'support.function.builtin.dew');
+    assertHasScope(lines[0], 'u32_low', 'support.function.builtin.dew');
+    assertHasScope(lines[0], 'u32_from_u8', 'support.function.builtin.dew');
+    assertHasScope(lines[1], 'length', 'variable.other.member.dew');
+    assertLacksScope(lines[1], 'length', 'support.function.builtin.dew');
+    assertHasScope(lines[1], 'push', 'entity.name.function.method.dew');
+    assertHasScope(lines[2], 'ref_get', 'support.function.builtin.dew');
+    assertHasScope(lines[2], 'array_ref', 'support.function.builtin.dew');
+  }
+
+  // 10. Markdown fenced-code block injection
+  {
+    const lines = tokenizeLines(mdGrammar, [
+      '```dew',
+      'pub fn main() -> U32 { 42 }',
+      '```',
+      'plain markdown after fence',
+    ], vsctm);
+    assertHasScope(lines[1], 'pub', 'storage.modifier.dew');
+    assertHasScope(lines[1], 'main', 'entity.name.function.dew');
+    assertHasScope(lines[1], 'U32', 'support.type.primitive.dew');
+    assertHasScope(lines[1], '42', 'constant.numeric.integer.decimal.dew');
+    assert.ok(!lines[3].tokens.some((t) => t.scopes.includes('source.dew')));
+  }
+
+  // 11. Lexer span parity across real Dew source files in the repository
+  const sweepAll = process.argv.includes('--all');
+  const parityFiles = sweepAll
+    ? require('node:child_process')
+      .execFileSync('git', ['ls-files', '*.dew', '*.dw'], { cwd: REPO_ROOT, encoding: 'utf8' })
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+    : [
+      'self_host/lexer.dew',
+      'self_host/features.dew',
+      'self_host/simd.dew',
+      'self_host/module.dew',
+      'fixtures/reference.dew',
+      'fixtures/scoped-tasks.dew',
+      'fixtures/simd-lanes.dew',
+      'fixtures/foreign-block.dew',
+      'fixtures/hard_slice.dw',
+      'fixtures/tooling/snippets_expanded.dew',
+      'runtime/foundation/unit.dew',
+      'stdlib/json.dew',
+    ];
+  const multiOps = new Set(['->', '=>', '::', '==', '!=', '<=', '>=', '<<', '&&', '||', '**', '...']);
+  let totalCheckedTokens = 0;
+  for (const relPath of parityFiles) {
+    const fullPath = path.join(REPO_ROOT, relPath);
+    const source = fs.readFileSync(fullPath, 'utf8');
+    const sourceLines = source.split(/\r?\n/);
+    const tmLines = tokenizeLines(dewGrammar, sourceLines, vsctm, 50);
+    assert.equal(tmLines[tmLines.length - 1].ruleStack.depth, 1,
+      `Grammar rule stack leaked at EOF for ${relPath}`);
+    for (let i = 0; i < sourceLines.length; i += 1) {
+      const lexTokens = scanLineWithDewLexer(sourceLines[i]);
+      const tmLine = tmLines[i];
+      for (const lexTok of lexTokens) {
+        totalCheckedTokens += 1;
+        const start16 = byteOffsetToUtf16(sourceLines[i], lexTok.byteStart);
+        const end16 = byteOffsetToUtf16(sourceLines[i], lexTok.byteEnd);
+        const startScopes = scopesAtOffset(tmLine, start16);
+        if (lexTok.kind === 'comment') {
+          assert.ok(startScopes.includes('comment.line.double-slash.dew'),
+            `${relPath}:${i + 1} comment not scoped: ${lexTok.text}`);
+        } else if (lexTok.kind === 'string') {
+          assert.ok(startScopes.some((s) => s.startsWith('string.quoted.double')),
+            `${relPath}:${i + 1} string not scoped: ${lexTok.text}`);
+        } else if (lexTok.kind === 'feature') {
+          assert.ok(startScopes.includes('keyword.control.directive.feature.dew'),
+            `${relPath}:${i + 1} #feature not scoped`);
+        } else if (lexTok.kind === 'number') {
+          assert.ok(startScopes.some((s) => s.startsWith('constant.numeric')),
+            `${relPath}:${i + 1} number not scoped: ${lexTok.text} -> ${JSON.stringify(startScopes)}`);
+          // Verify no part of a valid number token falls outside constant.numeric
+          for (let col = start16; col < end16; col += 1) {
+            const colScopes = scopesAtOffset(tmLine, col);
+            assert.ok(colScopes.some((s) => s.startsWith('constant.numeric')),
+              `${relPath}:${i + 1} number ${lexTok.text} split at col ${col}: ${JSON.stringify(colScopes)}`);
+          }
+        } else if (lexTok.kind === 'word') {
+          // A lexer identifier/keyword must be covered by a single TM token (never split mid-word!)
+          const covering = tmLine.tokens.find((t) => t.start === start16 && t.end === end16);
+          assert.ok(covering,
+            `${relPath}:${i + 1} word ${JSON.stringify(lexTok.text)} [${start16},${end16}] split across TM tokens: ` +
+            `${JSON.stringify(tmLine.tokens.filter((t) => t.end > start16 && t.start < end16).map((t) => [t.text, t.start, t.end, t.scopes]))}`);
+        } else if (multiOps.has(lexTok.text)) {
+          const covering = tmLine.tokens.find((t) => t.start === start16 && t.end === end16);
+          assert.ok(covering,
+            `${relPath}:${i + 1} multi-char operator ${JSON.stringify(lexTok.text)} split across TM tokens`);
+        } else if (lexTok.text === '>>') {
+          // >> is either a shift operator token OR two closing generic angle tokens
+          const covering = tmLine.tokens.find((t) => t.start === start16 && t.end === end16);
+          if (covering) {
+            assert.ok(covering.scopes.includes('keyword.operator.bitwise.shift.dew'),
+              `${relPath}:${i + 1} unexpected scope for >>: ${JSON.stringify(covering.scopes)}`);
+          } else {
+            assert.ok(scopesAtOffset(tmLine, start16).includes('punctuation.brackets.angle.dew'),
+              `${relPath}:${i + 1} split >> first char must be angle bracket`);
+            assert.ok(scopesAtOffset(tmLine, start16 + 1).includes('punctuation.brackets.angle.dew'),
+              `${relPath}:${i + 1} split >> second char must be angle bracket`);
+          }
+        }
+      }
+    }
+  }
+
+  // 12. Stress / backtracking / edit-undo tests (Section 7.4)
+  {
+    const stressLines = [
+      'let long_ident = ' + 'a'.repeat(4000) + ' + ' + '1'.repeat(4000),
+      'let bad_digits = ' + '1_'.repeat(1500) + 'x',
+      'let many_quotes = ' + '"a"'.repeat(1000),
+      'let bad_escapes = "' + '\\x\\z\\q\\x1'.repeat(500) + '"',
+      'let nested_parens = ' + '('.repeat(300) + '1' + ')'.repeat(300),
+      'let nested_generics: ' + 'Array<'.repeat(80) + 'U32' + '>'.repeat(80) + ' = []',
+      '#feature(' + '(a == "1") && '.repeat(200) + 'b == "2")',
+    ];
+    const startMs = performance.now();
+    tokenizeLines(dewGrammar, stressLines, vsctm, 50);
+    // Repeated edit/undo cycles (opening/closing quotes and braces)
+    const editCycles = [
+      ['fn demo() -> U32 {', '    let s = "hello"', '    42', '}'],
+      ['fn demo() -> U32 {', '    let s = "hello', '    42', '}'],
+      ['fn demo() -> U32 {', '    let s = "hello"', '    42', '}'],
+      ['#feature(mode == "fast', 'fn demo() -> U32 { 42 }'],
+      ['#feature(mode == "fast")', 'fn demo() -> U32 { 42 }'],
+    ];
+    for (let i = 0; i < 200; i += 1) {
+      const sample = editCycles[i % editCycles.length];
+      const tokenized = tokenizeLines(dewGrammar, sample, vsctm, 50);
+      assertHasScope(tokenized[tokenized.length - 1], sample[sample.length - 1].includes('42') ? '42' : '}',
+        sample[sample.length - 1].includes('42') ? 'constant.numeric.integer.decimal.dew' : 'punctuation.brackets.curly.dew');
+    }
+    const elapsedMs = performance.now() - startMs;
+    assert.ok(elapsedMs < 3000, `Stress + edit/undo suite took too long: ${elapsedMs.toFixed(1)}ms`);
+  }
+
+  // 13. Language configuration validation (Section 7.2)
+  {
+    const langCfg = JSON.parse(fs.readFileSync(LANG_CONFIG_PATH, 'utf8'));
+    assert.equal(langCfg.comments.lineComment, '//');
+    assert.equal(langCfg.comments.blockComment, undefined, 'Dew must not configure /* ... */ block comments');
+    assert.ok(!langCfg.autoClosingPairs.some((p) => p.open === '<' || p.close === '>'),
+      'Angle brackets must not be unconditional autoClosingPairs');
+    const quotePair = langCfg.autoClosingPairs.find((p) => p.open === '"');
+    assert.ok(quotePair && quotePair.notIn.includes('string') && quotePair.notIn.includes('comment'));
+
+    const wordRe = new RegExp(`^${langCfg.wordPattern}$`);
+    assert.equal(wordRe.test('alpha_123'), true);
+    assert.equal(wordRe.test('_wild'), true);
+    assert.equal(wordRe.test('café'), false, 'Dew identifiers are ASCII-only');
+
+    const incRe = new RegExp(langCfg.indentationRules.increaseIndentPattern);
+    const decRe = new RegExp(langCfg.indentationRules.decreaseIndentPattern);
+    assert.equal(incRe.test('pub fn main() -> U32 {'), true);
+    assert.equal(incRe.test('pub fn main() -> U32 { // open'), true);
+    assert.equal(incRe.test('if a / b == 1 {'), true);
+    assert.equal(incRe.test('// pub fn main() -> U32 {'), false, 'Comment braces must not increase indentation');
+    assert.equal(incRe.test('let x = 1 // open {'), false, 'Trailing comment brace must not increase indentation');
+    assert.equal(incRe.test('let s = "{"'), false, 'String brace must not increase indentation');
+    assert.equal(incRe.test('fn one() -> U32 { 1 }'), false, 'Closed single-line block must not increase indentation');
+    assert.equal(decRe.test('    }'), true);
+    assert.equal(decRe.test('    // }'), false, 'Comment closing brace must not decrease indentation');
+  }
+
+  // 14. Snippets validation (Section 7.3)
+  {
+    const snippets = JSON.parse(fs.readFileSync(SNIPPETS_PATH, 'utf8'));
+    const expandedSource = fs.readFileSync(EXPANDED_SNIPPETS_PATH, 'utf8');
+    const prefixes = new Set();
+    for (const [name, entry] of Object.entries(snippets)) {
+      assert.ok(entry.prefix && Array.isArray(entry.body), `Invalid snippet entry: ${name}`);
+      assert.notEqual(entry.prefix, 'import', 'Must not provide an import snippet');
+      prefixes.add(entry.prefix);
+      const joined = entry.body.join('\n');
+      assert.ok(!/\b(?:I16|U16)\b/.test(joined), `Snippet ${name} must not use I16/U16`);
+      assert.ok(!/\bimport\b/.test(joined), `Snippet ${name} must not use import`);
+      assert.ok(expandedSource.includes(`// Snippet: ${entry.prefix}`),
+        `Snippet "${entry.prefix}" must be covered by fixtures/tooling/snippets_expanded.dew`);
+    }
+    // Struct and constructor snippets must NEVER use comma-separated fields
+    assert.ok(!snippets.Struct.body.join('\n').includes(','), 'Struct snippet must not use comma-separated fields');
+    assert.ok(!snippets['Named Constructor'].body.join('\n').includes(','),
+      'Named Constructor snippet must not use comma-separated fields');
+    assert.ok(prefixes.has('fn') && prefixes.has('rfn') && prefixes.has('struct') &&
+      prefixes.has('enum') && prefixes.has('match') && prefixes.has('while') &&
+      prefixes.has('extern') && prefixes.has('test') && prefixes.has('spawn'));
+  }
+
+  console.log(
+    `DEW GRAMMAR TESTS PASSED (${parityFiles.length} real files, ${totalCheckedTokens} lexer tokens verified against TextMate/Oniguruma)`,
+  );
+}
+
+runTests().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

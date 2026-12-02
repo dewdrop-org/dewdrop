@@ -1,0 +1,972 @@
+// Exported Dew language service query entry points (compiled via -Dtarget=wasm32-js).
+// Returns natural JS structs and flat packed Array<U32> tables for the thin ESM LSP layer.
+
+fn ls_find_doc_comment(src: String, file_start: U32, decl_start: U32) -> U64 {
+    if decl_start <= file_start { return u32_pair(0, 0); }
+    // Move to beginning of decl_start's line
+    var line_start = decl_start;
+    while line_start > file_start && !ls_is_newline(ls_byte(src, line_start - 1)) {
+        line_start = line_start - 1;
+    }
+    var doc_start = 0u32;
+    var doc_end = 0u32;
+    var cur = line_start;
+    while cur > file_start {
+        var prev_end = cur;
+        if prev_end > file_start && ls_byte(src, prev_end - 1) == 10 { prev_end = prev_end - 1; }
+        if prev_end > file_start && ls_byte(src, prev_end - 1) == 13 { prev_end = prev_end - 1; }
+        var prev_start = prev_end;
+        while prev_start > file_start && !ls_is_newline(ls_byte(src, prev_start - 1)) {
+            prev_start = prev_start - 1;
+        }
+        var p = prev_start;
+        while p < prev_end && (ls_byte(src, p) == 32 || ls_byte(src, p) == 9) { p = p + 1; }
+        if p + 1 < prev_end && ls_byte(src, p) == 47 && ls_byte(src, p + 1) == 47 {
+            if doc_end == 0 { doc_end = prev_end; }
+            doc_start = prev_start;
+            cur = prev_start;
+        } else {
+            break;
+        }
+    }
+    u32_pair(doc_start, doc_end)
+}
+
+// Find ref row index (1-based) containing byte offset in file_idx.
+fn ls_find_ref_at(refs: Words, file_idx: U32, offset: U32) -> U32 {
+    let n = ls_ref_count(refs);
+    var i = 0u32;
+    while i < n {
+        let b = i * 7;
+        if refs[b] == file_idx {
+            let s = refs[b + 1];
+            let e = refs[b + 2];
+            if offset >= s && offset <= e {
+                return i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+// Find token index (1-based) containing byte offset.
+fn ls_find_tok_at(tokens: Words, offset: U32) -> U32 {
+    let n = ls_tok_count(tokens);
+    var ti = ls_find_tok_ge(tokens, offset);
+    if ti < n && offset >= ls_tok_start(tokens, ti) && offset <= ls_tok_end(tokens, ti) {
+        return ti + 1;
+    }
+    if ti > 0 {
+        let prev = ti - 1;
+        if offset >= ls_tok_start(tokens, prev) && offset <= ls_tok_end(tokens, prev) {
+            return prev + 1;
+        }
+    }
+    0
+}
+
+fn ls_enclosing_fn_decl(decls: Words, file_idx: U32, offset: U32) -> U32 {
+    let n = ls_decl_count(decls);
+    var i = 0u32;
+    while i < n {
+        let b = i * 10;
+        let k = decls[b + 1];
+        if decls[b] == file_idx && (k == 1 || k == 6) {
+            if offset >= decls[b + 4] && offset <= decls[b + 7] {
+                return i + 1;
+            }
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn ls_valid_ident_name(name: String) -> U32 {
+    if name.len == 0 { return 2; }
+    let c0 = u32_from_u8(name[0]);
+    if !ls_is_letter(c0) { return 2; }
+    var i = 1u32;
+    while i < name.len {
+        if !ls_is_word(u32_from_u8(name[i])) { return 2; }
+        i = i + 1;
+    }
+    if ls_span_is(name, 0, name.len, "import") || ls_is_keyword(name, 0, name.len) ||
+        ls_is_scalar_or_builtin_type(name, 0, name.len) {
+        return 3;
+    }
+    0
+}
+
+fn ls_span_eq_str(src: String, s: U32, e: U32, other: String) -> Bool {
+    ls_span_is(src, s, e, other)
+}
+
+// --- Direct UTF-8 <-> UTF-16 position helpers ---
+
+pub fn offset_to_position(source: String, file_start: U32, file_end: U32, offset: U32) -> Cursor {
+    let pos = ls_offset_to_pos(source, file_start, file_end, offset);
+    Cursor::{
+        file_idx: 0
+        line: u32_low(pos)
+        col: u32_high(pos)
+    }
+}
+
+pub fn position_to_offset(source: String, file_start: U32, file_end: U32, line: U32, col: U32) -> U32 {
+    ls_pos_to_offset(source, file_start, file_end, line, col)
+}
+
+// --- Diagnostics ---
+// Packed 7-word rows: [file_idx, start_line, start_col, end_line, end_col, severity, code]
+pub fn analyze_diagnostics(source: String, file_starts: Array<U32>, file_ends: Array<U32>) -> Array<U32> {
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let bindings: Array<U32> = [];
+    let refs: Array<U32> = [];
+    let diags: Array<U32> = [];
+    let out: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+    ls_analyze_bodies(source, &tokens, &decls, &bindings, &refs, &diags);
+
+    let count = diags.len / 6;
+    var i = 0u32;
+    while i < count {
+        let b = i * 6;
+        let fidx = diags[b];
+        if fidx < file_starts.len && fidx < file_ends.len {
+            let fs = file_starts[fidx];
+            let fe = file_ends[fidx];
+            let p0 = ls_offset_to_pos(source, fs, fe, diags[b + 1]);
+            let p1 = ls_offset_to_pos(source, fs, fe, diags[b + 2]);
+            out.push(fidx);
+            out.push(u32_low(p0));
+            out.push(u32_high(p0));
+            out.push(u32_low(p1));
+            out.push(u32_high(p1));
+            out.push(diags[b + 3]);
+            out.push(diags[b + 4]);
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// --- Hover ---
+pub fn query_hover(source: String, file_starts: Array<U32>, file_ends: Array<U32>, cursor: Cursor) -> HoverResult {
+    let empty = HoverResult::{
+        found: false
+        kind: 0
+        file_idx: 0
+        name_start: 0
+        name_end: 0
+        sig_start: 0
+        sig_end: 0
+        doc_start: 0
+        doc_end: 0
+        range_start_line: 0
+        range_start_col: 0
+        range_end_line: 0
+        range_end_col: 0
+    };
+    if cursor.file_idx >= file_starts.len || cursor.file_idx >= file_ends.len { return empty; }
+    let fs = file_starts[cursor.file_idx];
+    let fe = file_ends[cursor.file_idx];
+    let offset = ls_pos_to_offset(source, fs, fe, cursor.line, cursor.col);
+
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let bindings: Array<U32> = [];
+    let refs: Array<U32> = [];
+    let diags: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+    ls_analyze_bodies(source, &tokens, &decls, &bindings, &refs, &diags);
+
+    let r1 = ls_find_ref_at(&refs, cursor.file_idx, offset);
+    if r1 > 0 {
+        let rb = (r1 - 1) * 7;
+        let rs = refs[rb + 1];
+        let re = refs[rb + 2];
+        let p0 = ls_offset_to_pos(source, fs, fe, rs);
+        let p1 = ls_offset_to_pos(source, fs, fe, re);
+        let td = refs[rb + 4];
+        let tb = refs[rb + 5];
+        if tb > 0 {
+            let bb = (tb - 1) * 10;
+            let enc = bindings[bb];
+            let dfile = decls[enc * 10];
+            return HoverResult::{
+                found: true
+                kind: 20 + bindings[bb + 7]
+                file_idx: dfile
+                name_start: bindings[bb + 5]
+                name_end: bindings[bb + 6]
+                sig_start: bindings[bb + 8]
+                sig_end: bindings[bb + 9]
+                doc_start: 0
+                doc_end: 0
+                range_start_line: u32_low(p0)
+                range_start_col: u32_high(p0)
+                range_end_line: u32_low(p1)
+                range_end_col: u32_high(p1)
+            };
+        }
+        if td > 0 {
+            let db = (td - 1) * 10;
+            let dfile = decls[db];
+            let dfs = if dfile < file_starts.len { file_starts[dfile] } else { 0u32 };
+            let doc = ls_find_doc_comment(source, dfs, decls[db + 4]);
+            return HoverResult::{
+                found: true
+                kind: decls[db + 1]
+                file_idx: dfile
+                name_start: decls[db + 2]
+                name_end: decls[db + 3]
+                sig_start: decls[db + 4]
+                sig_end: decls[db + 5]
+                doc_start: u32_low(doc)
+                doc_end: u32_high(doc)
+                range_start_line: u32_low(p0)
+                range_start_col: u32_high(p0)
+                range_end_line: u32_low(p1)
+                range_end_col: u32_high(p1)
+            };
+        }
+    }
+
+    // Fallback: hover on built-in type or built-in function token
+    let t1 = ls_find_tok_at(&tokens, offset);
+    if t1 > 0 {
+        let ti = t1 - 1;
+        let tk = ls_tok_kind(&tokens, ti);
+        let ts = ls_tok_start(&tokens, ti);
+        let te = ls_tok_end(&tokens, ti);
+        if tk == 3 || tk == 15 {
+            let p0 = ls_offset_to_pos(source, fs, fe, ts);
+            let p1 = ls_offset_to_pos(source, fs, fe, te);
+            return HoverResult::{
+                found: true
+                kind: if tk == 3 { 10u32 } else { 11u32 }
+                file_idx: cursor.file_idx
+                name_start: ts
+                name_end: te
+                sig_start: ts
+                sig_end: te
+                doc_start: 0
+                doc_end: 0
+                range_start_line: u32_low(p0)
+                range_start_col: u32_high(p0)
+                range_end_line: u32_low(p1)
+                range_end_col: u32_high(p1)
+            };
+        }
+    }
+    empty
+}
+
+// --- Go-to-Definition ---
+pub fn query_definition(source: String, file_starts: Array<U32>, file_ends: Array<U32>, cursor: Cursor) -> LocationResult {
+    let empty = LocationResult::{
+        found: false
+        file_idx: 0
+        start_line: 0
+        start_col: 0
+        end_line: 0
+        end_col: 0
+    };
+    if cursor.file_idx >= file_starts.len || cursor.file_idx >= file_ends.len { return empty; }
+    let fs = file_starts[cursor.file_idx];
+    let fe = file_ends[cursor.file_idx];
+    let offset = ls_pos_to_offset(source, fs, fe, cursor.line, cursor.col);
+
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let bindings: Array<U32> = [];
+    let refs: Array<U32> = [];
+    let diags: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+    ls_analyze_bodies(source, &tokens, &decls, &bindings, &refs, &diags);
+
+    let r1 = ls_find_ref_at(&refs, cursor.file_idx, offset);
+    if r1 == 0 { return empty; }
+    let rb = (r1 - 1) * 7;
+    let td = refs[rb + 4];
+    let tb = refs[rb + 5];
+    if tb > 0 {
+        let bb = (tb - 1) * 10;
+        let dfile = decls[bindings[bb] * 10];
+        let dfs = file_starts[dfile];
+        let dfe = file_ends[dfile];
+        let p0 = ls_offset_to_pos(source, dfs, dfe, bindings[bb + 5]);
+        let p1 = ls_offset_to_pos(source, dfs, dfe, bindings[bb + 6]);
+        return LocationResult::{
+            found: true
+            file_idx: dfile
+            start_line: u32_low(p0)
+            start_col: u32_high(p0)
+            end_line: u32_low(p1)
+            end_col: u32_high(p1)
+        };
+    }
+    if td > 0 {
+        let db = (td - 1) * 10;
+        let dfile = decls[db];
+        let dfs = file_starts[dfile];
+        let dfe = file_ends[dfile];
+        let p0 = ls_offset_to_pos(source, dfs, dfe, decls[db + 2]);
+        let p1 = ls_offset_to_pos(source, dfs, dfe, decls[db + 3]);
+        return LocationResult::{
+            found: true
+            file_idx: dfile
+            start_line: u32_low(p0)
+            start_col: u32_high(p0)
+            end_line: u32_low(p1)
+            end_col: u32_high(p1)
+        };
+    }
+    empty
+}
+
+// --- Find References ---
+// Packed 5-word rows: [file_idx, start_line, start_col, end_line, end_col]
+pub fn query_references(
+    source: String,
+    file_starts: Array<U32>,
+    file_ends: Array<U32>,
+    cursor: Cursor,
+    include_decl: Bool
+) -> Array<U32> {
+    let out: Array<U32> = [];
+    if cursor.file_idx >= file_starts.len || cursor.file_idx >= file_ends.len { return out; }
+    let fs = file_starts[cursor.file_idx];
+    let fe = file_ends[cursor.file_idx];
+    let offset = ls_pos_to_offset(source, fs, fe, cursor.line, cursor.col);
+
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let bindings: Array<U32> = [];
+    let refs: Array<U32> = [];
+    let diags: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+    ls_analyze_bodies(source, &tokens, &decls, &bindings, &refs, &diags);
+
+    let r1 = ls_find_ref_at(&refs, cursor.file_idx, offset);
+    if r1 == 0 { return out; }
+    let rb = (r1 - 1) * 7;
+    let td = refs[rb + 4];
+    let tb = refs[rb + 5];
+    if td == 0 && tb == 0 { return out; }
+
+    let n = ls_ref_count(&refs);
+    var i = 0u32;
+    while i < n {
+        let b = i * 7;
+        let role = refs[b + 3];
+        let matched = (td > 0 && refs[b + 4] == td) || (tb > 0 && refs[b + 5] == tb);
+        if matched && (include_decl || (role != 7 && role != 8)) {
+            let rf = refs[b];
+            if rf < file_starts.len && rf < file_ends.len {
+                let p0 = ls_offset_to_pos(source, file_starts[rf], file_ends[rf], refs[b + 1]);
+                let p1 = ls_offset_to_pos(source, file_starts[rf], file_ends[rf], refs[b + 2]);
+                out.push(rf);
+                out.push(u32_low(p0));
+                out.push(u32_high(p0));
+                out.push(u32_low(p1));
+                out.push(u32_high(p1));
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// --- Completions ---
+// Packed 6-word rows: [kind, name_start, name_end, detail_start, detail_end, builtin_id]
+// Builtin IDs:
+//   1..14 = valid Dew types (U8,I32,U32,I64,U64,F32,F64,Bool,Unit,String,Array,Ref,Option,Result)
+//   20..28 = Dew builtins/keywords (assert,u32_pair,u32_low,u32_high,u32_from_u8,array,spawn,join,match)
+//   101 = .len, 102 = .push
+fn ls_push_comp(out: Words, kind: U32, ns: U32, ne: U32, ds: U32, de: U32) -> Unit {
+    out.push(kind);
+    out.push(ns);
+    out.push(ne);
+    out.push(ds);
+    out.push(de);
+    out.push(0);
+}
+
+fn ls_push_builtin_comp(out: Words, kind: U32, bid: U32) -> Unit {
+    out.push(kind);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(bid);
+}
+
+pub fn query_completions(source: String, file_starts: Array<U32>, file_ends: Array<U32>, cursor: Cursor) -> Array<U32> {
+    let out: Array<U32> = [];
+    if cursor.file_idx >= file_starts.len || cursor.file_idx >= file_ends.len { return out; }
+    let fs = file_starts[cursor.file_idx];
+    let fe = file_ends[cursor.file_idx];
+    let offset = ls_pos_to_offset(source, fs, fe, cursor.line, cursor.col);
+
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let bindings: Array<U32> = [];
+    let refs: Array<U32> = [];
+    let diags: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+    ls_analyze_bodies(source, &tokens, &decls, &bindings, &refs, &diags);
+
+    // Find prefix identifier ending at or containing cursor offset
+    var pref_s = offset;
+    var pref_e = offset;
+    var p = offset;
+    while p > fs && ls_is_word(ls_byte(source, p - 1)) { p = p - 1; }
+    pref_s = p;
+
+    // Find code token immediately before pref_s
+    var prev_ti = ls_find_tok_ge(&tokens, pref_s);
+    while prev_ti > 0 {
+        prev_ti = prev_ti - 1;
+        if ls_tok_end(&tokens, prev_ti) <= pref_s {
+            let ptk = ls_tok_kind(&tokens, prev_ti);
+            if ptk != 7 && ptk != 13 { break; }
+        }
+    }
+    let has_prev = prev_ti < ls_tok_count(&tokens) && ls_tok_end(&tokens, prev_ti) <= pref_s &&
+        ls_tok_start(&tokens, prev_ti) >= fs;
+
+    let enc_d1 = ls_enclosing_fn_decl(&decls, cursor.file_idx, offset);
+
+    // Context 1: Dot-member completion `recv.` or `recv.pref`
+    if has_prev && ls_tok_is(source, &tokens, prev_ti, ".") {
+        var recv_ti = prev_ti;
+        while recv_ti > 0 {
+            recv_ti = recv_ti - 1;
+            let rtk = ls_tok_kind(&tokens, recv_ti);
+            if rtk != 7 && rtk != 13 { break; }
+        }
+        if recv_ti < prev_ti && ls_tok_kind(&tokens, recv_ti) == 1 && enc_d1 > 0 {
+            let rs = ls_tok_start(&tokens, recv_ti);
+            let re = ls_tok_end(&tokens, recv_ti);
+            let b1 = ls_find_binding(source, &bindings, enc_d1 - 1, rs, u32_pair(rs, re));
+            if b1 > 0 {
+                let bb = (b1 - 1) * 10;
+                let ts = bindings[bb + 8];
+                let te = bindings[bb + 9];
+                let td = ls_resolve_type_decl(source, &tokens, &decls, ts, te);
+                if td > 0 && decls[(td - 1) * 10 + 1] == 2 {
+                    let nd = ls_decl_count(&decls);
+                    var di = 0u32;
+                    while di < nd {
+                        let db = di * 10;
+                        if decls[db + 9] == td && decls[db + 1] == 7 {
+                            if ls_span_prefix(source, decls[db + 2], decls[db + 3], pref_s, pref_e) {
+                                ls_push_comp(&out, 7, decls[db + 2], decls[db + 3], decls[db + 4], decls[db + 5]);
+                            }
+                        }
+                        di = di + 1;
+                    }
+                    return out;
+                }
+                // Array / String / [U8; N] built-in members
+                if te > ts {
+                    let t0 = ls_find_tok_ge(&tokens, ts);
+                    if t0 < ls_tok_count(&tokens) {
+                        if ls_tok_is(source, &tokens, t0, "Array") || ls_tok_is(source, &tokens, t0, "Ref") {
+                            ls_push_builtin_comp(&out, 7, 101);
+                            ls_push_builtin_comp(&out, 1, 102);
+                            return out;
+                        }
+                        if ls_tok_is(source, &tokens, t0, "String") || ls_tok_is(source, &tokens, t0, "[") {
+                            ls_push_builtin_comp(&out, 7, 101);
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    // Context 2: Qualified completion `Enum::` or `Enum::pref`
+    if has_prev && ls_tok_is(source, &tokens, prev_ti, "::") {
+        var qual_ti = prev_ti;
+        while qual_ti > 0 {
+            qual_ti = qual_ti - 1;
+            let qtk = ls_tok_kind(&tokens, qual_ti);
+            if qtk != 7 && qtk != 13 { break; }
+        }
+        if qual_ti < prev_ti && ls_tok_kind(&tokens, qual_ti) == 1 {
+            let qd = ls_find_top_decl(source, &decls, ls_tok_start(&tokens, qual_ti), ls_tok_end(&tokens, qual_ti));
+            if qd > 0 {
+                let nd = ls_decl_count(&decls);
+                var di = 0u32;
+                while di < nd {
+                    let db = di * 10;
+                    if decls[db + 9] == qd && (decls[db + 1] == 8 || decls[db + 1] == 7) {
+                        if ls_span_prefix(source, decls[db + 2], decls[db + 3], pref_s, pref_e) {
+                            ls_push_comp(&out, decls[db + 1], decls[db + 2], decls[db + 3], decls[db + 4], decls[db + 5]);
+                        }
+                    }
+                    di = di + 1;
+                }
+            }
+        }
+        return out;
+    }
+
+    // Context 3: Type position (after `:`, `->`, `<` after Array/Ref)
+    let is_type_pos = has_prev && (
+        ls_tok_is(source, &tokens, prev_ti, ":") ||
+        ls_tok_is(source, &tokens, prev_ti, "->") ||
+        ls_tok_is(source, &tokens, prev_ti, "<")
+    );
+    if is_type_pos {
+        let nd = ls_decl_count(&decls);
+        var di = 0u32;
+        while di < nd {
+            let db = di * 10;
+            let k = decls[db + 1];
+            if k == 2 || k == 3 || k == 4 {
+                if ls_span_prefix(source, decls[db + 2], decls[db + 3], pref_s, pref_e) {
+                    ls_push_comp(&out, k, decls[db + 2], decls[db + 3], decls[db + 4], decls[db + 5]);
+                }
+            }
+            di = di + 1;
+        }
+        var bid = 1u32;
+        while bid <= 14 {
+            ls_push_builtin_comp(&out, 10, bid);
+            bid = bid + 1;
+        }
+        return out;
+    }
+
+    // Context 4: General scope (visible bindings + top-level decls + valid builtins)
+    if enc_d1 > 0 {
+        let nb = ls_binding_count(&bindings);
+        var bi = 0u32;
+        while bi < nb {
+            let bb = bi * 10;
+            if bindings[bb] == enc_d1 - 1 && offset >= bindings[bb + 3] && offset <= bindings[bb + 4] {
+                if ls_span_prefix(source, bindings[bb + 5], bindings[bb + 6], pref_s, pref_e) {
+                    ls_push_comp(&out, 20 + bindings[bb + 7], bindings[bb + 5], bindings[bb + 6], bindings[bb + 8], bindings[bb + 9]);
+                }
+            }
+            bi = bi + 1;
+        }
+    }
+    let nd = ls_decl_count(&decls);
+    var di = 0u32;
+    while di < nd {
+        let db = di * 10;
+        let k = decls[db + 1];
+        if k >= 1 && k <= 5 {
+            if ls_span_prefix(source, decls[db + 2], decls[db + 3], pref_s, pref_e) {
+                ls_push_comp(&out, k, decls[db + 2], decls[db + 3], decls[db + 4], decls[db + 5]);
+            }
+        }
+        di = di + 1;
+    }
+    var bid = 20u32;
+    while bid <= 28 {
+        ls_push_builtin_comp(&out, 11, bid);
+        bid = bid + 1;
+    }
+    out
+}
+
+// --- Document Symbols ---
+// Packed 12-word rows:
+// [kind, parent_decl_1based, name_start, name_end, full_sl, full_sc, full_el, full_ec, sel_sl, sel_sc, sel_el, sel_ec]
+pub fn query_document_symbols(source: String, file_starts: Array<U32>, file_ends: Array<U32>, file_idx: U32) -> Array<U32> {
+    let out: Array<U32> = [];
+    if file_idx >= file_starts.len || file_idx >= file_ends.len { return out; }
+    let fs = file_starts[file_idx];
+    let fe = file_ends[file_idx];
+
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let diags: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+
+    let nd = ls_decl_count(&decls);
+    var i = 0u32;
+    while i < nd {
+        let db = i * 10;
+        if decls[db] == file_idx {
+            let full_s = decls[db + 4];
+            let full_e = if decls[db + 7] > decls[db + 5] { decls[db + 7] } else { decls[db + 5] };
+            let f0 = ls_offset_to_pos(source, fs, fe, full_s);
+            let f1 = ls_offset_to_pos(source, fs, fe, full_e);
+            let s0 = ls_offset_to_pos(source, fs, fe, decls[db + 2]);
+            let s1 = ls_offset_to_pos(source, fs, fe, decls[db + 3]);
+            out.push(decls[db + 1]);
+            out.push(decls[db + 9]);
+            out.push(decls[db + 2]);
+            out.push(decls[db + 3]);
+            out.push(u32_low(f0));
+            out.push(u32_high(f0));
+            out.push(u32_low(f1));
+            out.push(u32_high(f1));
+            out.push(u32_low(s0));
+            out.push(u32_high(s0));
+            out.push(u32_low(s1));
+            out.push(u32_high(s1));
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// --- Signature Help ---
+pub fn query_signature_help(source: String, file_starts: Array<U32>, file_ends: Array<U32>, cursor: Cursor) -> SignatureResult {
+    let empty = SignatureResult::{
+        found: false
+        decl_file: 0
+        name_start: 0
+        name_end: 0
+        sig_start: 0
+        sig_end: 0
+        active_param: 0
+        param_count: 0
+    };
+    if cursor.file_idx >= file_starts.len || cursor.file_idx >= file_ends.len { return empty; }
+    let fs = file_starts[cursor.file_idx];
+    let fe = file_ends[cursor.file_idx];
+    let offset = ls_pos_to_offset(source, fs, fe, cursor.line, cursor.col);
+
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let diags: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+
+    // Walk backwards from cursor token to find enclosing unmatched '('
+    var ti = ls_find_tok_ge(&tokens, offset);
+    var paren_depth = 0u32;
+    var commas = 0u32;
+    var open_ti = 4294967295u32;
+    while ti > 0 {
+        ti = ti - 1;
+        if ls_tok_start(&tokens, ti) < fs { break; }
+        let tk = ls_tok_kind(&tokens, ti);
+        if tk == 7 || tk == 13 { continue; }
+        if ls_tok_start(&tokens, ti) >= offset { continue; }
+        if ls_tok_is(source, &tokens, ti, ")") {
+            paren_depth = paren_depth + 1;
+        } else if ls_tok_is(source, &tokens, ti, "(") {
+            if paren_depth == 0 {
+                open_ti = ti;
+                break;
+            }
+            paren_depth = paren_depth - 1;
+        } else if paren_depth == 0 && ls_tok_is(source, &tokens, ti, ",") {
+            commas = commas + 1;
+        } else if paren_depth == 0 && (ls_tok_is(source, &tokens, ti, ";") || ls_tok_is(source, &tokens, ti, "{") || ls_tok_is(source, &tokens, ti, "}")) {
+            break;
+        }
+    }
+    if open_ti == 4294967295u32 || open_ti == 0 { return empty; }
+
+    // Callee identifier immediately before '(' (or before generic `<...>`)
+    var ci = open_ti;
+    while ci > 0 {
+        ci = ci - 1;
+        let ctk = ls_tok_kind(&tokens, ci);
+        if ctk != 7 && ctk != 13 { break; }
+    }
+    if ls_tok_is(source, &tokens, ci, ">") {
+        var g = 1u32;
+        while ci > 0 && g > 0 {
+            ci = ci - 1;
+            if ls_tok_is(source, &tokens, ci, ">") { g = g + 1; }
+            else if ls_tok_is(source, &tokens, ci, "<") { g = g - 1; }
+        }
+        while ci > 0 {
+            ci = ci - 1;
+            let ctk = ls_tok_kind(&tokens, ci);
+            if ctk != 7 && ctk != 13 { break; }
+        }
+    }
+    if ls_tok_kind(&tokens, ci) != 1 { return empty; }
+
+    let d1 = ls_find_top_decl(source, &decls, ls_tok_start(&tokens, ci), ls_tok_end(&tokens, ci));
+    if d1 == 0 { return empty; }
+    let db = (d1 - 1) * 10;
+    let dk = decls[db + 1];
+    if dk != 1 && dk != 5 { return empty; }
+
+    // Count parameters in decl signature
+    var pcount = 0u32;
+    let total = ls_tok_count(&tokens);
+    var si = ls_find_tok_ge(&tokens, decls[db + 3]);
+    while si < total && ls_tok_start(&tokens, si) < decls[db + 5] && !ls_tok_is(source, &tokens, si, "(") {
+        si = si + 1;
+    }
+    if si < total && ls_tok_is(source, &tokens, si, "(") {
+        let cl = ls_skip_balanced(source, &tokens, si, total, 40, 41);
+        var pi = ls_next_code_tok(&tokens, si + 1, cl);
+        if pi < cl {
+            pcount = 1;
+            var nest = 0u32;
+            while pi < cl {
+                if ls_tok_is(source, &tokens, pi, "(") || ls_tok_is(source, &tokens, pi, "<") || ls_tok_is(source, &tokens, pi, "[") {
+                    nest = nest + 1;
+                } else if (ls_tok_is(source, &tokens, pi, ")") || ls_tok_is(source, &tokens, pi, ">") || ls_tok_is(source, &tokens, pi, "]")) && nest > 0 {
+                    nest = nest - 1;
+                } else if nest == 0 && ls_tok_is(source, &tokens, pi, ",") {
+                    pcount = pcount + 1;
+                }
+                pi = ls_next_code_tok(&tokens, pi + 1, cl);
+            }
+        }
+    }
+
+    SignatureResult::{
+        found: true
+        decl_file: decls[db]
+        name_start: decls[db + 2]
+        name_end: decls[db + 3]
+        sig_start: decls[db + 4]
+        sig_end: decls[db + 5]
+        active_param: commas
+        param_count: pcount
+    }
+}
+
+// --- Semantic Tokens (delta-encoded 5-word LSP format) ---
+// Token types legend:
+// 0=comment, 1=keyword, 2=type, 3=struct, 4=enum, 5=enumMember, 6=function,
+// 7=parameter, 8=variable, 9=property, 10=number, 11=string, 12=operator, 13=macro, 14=typeParameter
+// Modifiers: bit0=declaration, bit1=readonly, bit2=defaultLibrary, bit3=modification
+pub fn query_semantic_tokens(source: String, file_starts: Array<U32>, file_ends: Array<U32>, file_idx: U32) -> Array<U32> {
+    let out: Array<U32> = [];
+    if file_idx >= file_starts.len || file_idx >= file_ends.len { return out; }
+    let fs = file_starts[file_idx];
+    let fe = file_ends[file_idx];
+
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let bindings: Array<U32> = [];
+    let refs: Array<U32> = [];
+    let diags: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+    ls_analyze_bodies(source, &tokens, &decls, &bindings, &refs, &diags);
+
+    var prev_line = 0u32;
+    var prev_col = 0u32;
+    let n = ls_tok_count(&tokens);
+    var i = ls_find_tok_ge(&tokens, fs);
+    while i < n && ls_tok_start(&tokens, i) < fe {
+        let ts = ls_tok_start(&tokens, i);
+        let te = ls_tok_end(&tokens, i);
+        let tk = ls_tok_kind(&tokens, i);
+
+        var stype = 99u32;
+        var smod = 0u32;
+        if tk == 7 || tk == 13 { stype = 0; }
+        else if tk == 2 || tk == 14 { stype = 1; }
+        else if tk == 3 { stype = 2; smod = 4; }
+        else if tk == 4 || tk == 11 { stype = 10; }
+        else if tk == 5 || tk == 6 || tk == 12 { stype = 11; }
+        else if tk == 8 { stype = 13; }
+        else if tk == 9 { stype = 12; }
+        else if tk == 15 { stype = 6; smod = 4; }
+        else if tk == 1 {
+            // Refine identifier using resolved refs
+            let r1 = ls_find_ref_at(&refs, file_idx, ts);
+            if r1 > 0 {
+                let rb = (r1 - 1) * 7;
+                let role = refs[rb + 3];
+                let td = refs[rb + 4];
+                let tb = refs[rb + 5];
+                if role == 7 || role == 8 { smod = smod | 1u32; }
+                if role == 6 { smod = smod | 8u32; }
+                if tb > 0 {
+                    let bk = bindings[(tb - 1) * 10 + 7];
+                    if bk == 1 { stype = 7; }
+                    else if bk == 6 { stype = 14; }
+                    else {
+                        stype = 8;
+                        if bk == 2 { smod = smod | 2u32; }
+                    }
+                } else if td > 0 {
+                    let dk = decls[(td - 1) * 10 + 1];
+                    if dk == 1 || dk == 5 { stype = 6; }
+                    else if dk == 2 { stype = 3; }
+                    else if dk == 3 { stype = 4; }
+                    else if dk == 4 { stype = 2; }
+                    else if dk == 7 { stype = 9; }
+                    else if dk == 8 { stype = 5; }
+                } else if role == 4 { stype = 9; }
+                else if role == 5 { stype = 5; }
+            } else if ls_span_is(source, ts, te, "spawn") || ls_span_is(source, ts, te, "join") ||
+                ls_span_is(source, ts, te, "test") || ls_span_is(source, ts, te, "freestanding") {
+                stype = 1;
+            } else if ls_span_is(source, ts, te, "Option") || ls_span_is(source, ts, te, "Result") {
+                stype = 4; smod = 4;
+            } else if ls_span_is(source, ts, te, "Some") || ls_span_is(source, ts, te, "None") ||
+                ls_span_is(source, ts, te, "Ok") || ls_span_is(source, ts, te, "Err") {
+                stype = 5; smod = 4;
+            }
+        }
+
+        if stype != 99 {
+            let p0 = ls_offset_to_pos(source, fs, fe, ts);
+            let p1 = ls_offset_to_pos(source, fs, fe, te);
+            let sl = u32_low(p0);
+            let sc = u32_high(p0);
+            let el = u32_low(p1);
+            let ec = u32_high(p1);
+            if sl == el && ec > sc {
+                let dline = sl - prev_line;
+                let dcol = if dline == 0 { sc - prev_col } else { sc };
+                out.push(dline);
+                out.push(dcol);
+                out.push(ec - sc);
+                out.push(stype);
+                out.push(smod);
+                prev_line = sl;
+                prev_col = sc;
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+// --- Rename & PrepareRename ---
+// If new_name.len == 0 -> prepareRename: returns [10, file_idx, sl, sc, el, ec] or [1].
+// Otherwise -> rename: returns [0, (file_idx, sl, sc, el, ec)...] or error status [1|2|3|4].
+pub fn query_rename(
+    source: String,
+    file_starts: Array<U32>,
+    file_ends: Array<U32>,
+    cursor: Cursor,
+    new_name: String
+) -> Array<U32> {
+    let out: Array<U32> = [];
+    if cursor.file_idx >= file_starts.len || cursor.file_idx >= file_ends.len {
+        out.push(1);
+        return out;
+    }
+    let fs = file_starts[cursor.file_idx];
+    let fe = file_ends[cursor.file_idx];
+    let offset = ls_pos_to_offset(source, fs, fe, cursor.line, cursor.col);
+
+    let tokens: Array<U32> = [];
+    let decls: Array<U32> = [];
+    let bindings: Array<U32> = [];
+    let refs: Array<U32> = [];
+    let diags: Array<U32> = [];
+
+    ls_lex_and_scan_all(source, &file_starts, &file_ends, &tokens, &decls, &diags);
+    ls_analyze_bodies(source, &tokens, &decls, &bindings, &refs, &diags);
+
+    let r1 = ls_find_ref_at(&refs, cursor.file_idx, offset);
+    if r1 == 0 {
+        out.push(1);
+        return out;
+    }
+    let rb = (r1 - 1) * 7;
+    let td = refs[rb + 4];
+    let tb = refs[rb + 5];
+    if td == 0 && tb == 0 {
+        out.push(1);
+        return out;
+    }
+
+    // prepareRename mode when new_name is empty
+    if new_name.len == 0 {
+        let p0 = ls_offset_to_pos(source, fs, fe, refs[rb + 1]);
+        let p1 = ls_offset_to_pos(source, fs, fe, refs[rb + 2]);
+        out.push(10);
+        out.push(cursor.file_idx);
+        out.push(u32_low(p0));
+        out.push(u32_high(p0));
+        out.push(u32_low(p1));
+        out.push(u32_high(p1));
+        return out;
+    }
+
+    // Validate new_name identifier & non-keyword
+    let valid_err = ls_valid_ident_name(new_name);
+    if valid_err != 0 {
+        out.push(valid_err);
+        return out;
+    }
+
+    // Collision check
+    if td > 0 {
+        let db = (td - 1) * 10;
+        let dk = decls[db + 1];
+        let parent = decls[db + 9];
+        let nd = ls_decl_count(&decls);
+        var di = 0u32;
+        while di < nd {
+            if di + 1 != td {
+                let ob = di * 10;
+                let ok = decls[ob + 1];
+                if (dk >= 1 && dk <= 5 && ok >= 1 && ok <= 5) ||
+                    ((dk == 7 || dk == 8) && ok == dk && decls[ob + 9] == parent) {
+                    if ls_span_eq_str(source, decls[ob + 2], decls[ob + 3], new_name) {
+                        out.push(4);
+                        return out;
+                    }
+                }
+            }
+            di = di + 1;
+        }
+    } else if tb > 0 {
+        let bb = (tb - 1) * 10;
+        let enc = bindings[bb];
+        let scope = bindings[bb + 1];
+        let nb = ls_binding_count(&bindings);
+        var bi = 0u32;
+        while bi < nb {
+            if bi + 1 != tb {
+                let ob = bi * 10;
+                if bindings[ob] == enc && bindings[ob + 1] == scope {
+                    if ls_span_eq_str(source, bindings[ob + 5], bindings[ob + 6], new_name) {
+                        out.push(4);
+                        return out;
+                    }
+                }
+            }
+            bi = bi + 1;
+        }
+    }
+
+    // Collect all cross-file edits (only identifier refs, never string literals)
+    out.push(0);
+    let n = ls_ref_count(&refs);
+    var i = 0u32;
+    while i < n {
+        let b = i * 7;
+        if (td > 0 && refs[b + 4] == td) || (tb > 0 && refs[b + 5] == tb) {
+            let rf = refs[b];
+            if rf < file_starts.len && rf < file_ends.len {
+                let p0 = ls_offset_to_pos(source, file_starts[rf], file_ends[rf], refs[b + 1]);
+                let p1 = ls_offset_to_pos(source, file_starts[rf], file_ends[rf], refs[b + 2]);
+                out.push(rf);
+                out.push(u32_low(p0));
+                out.push(u32_high(p0));
+                out.push(u32_low(p1));
+                out.push(u32_high(p1));
+            }
+        }
+        i = i + 1;
+    }
+    out
+}

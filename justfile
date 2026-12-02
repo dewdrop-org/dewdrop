@@ -188,3 +188,13 @@ ll-dew-b: self-host
 
 check-ll-dew-b: self-host
     {{ quote(PYTHON) }} scripts/check_ll_dew_b.py --compiler {{ quote(SELF_HOST_EXE) }}
+
+check-wasm-js: self-host
+    {{ quote(PYTHON) }} scripts/check_wasm_js.py
+
+language-service: self-host
+    {{ quote(PYTHON) }} scripts/build_language_service.py
+
+check-language-service: language-service
+    node editors/vscode/test/grammar.test.js --all
+    node editors/vscode/test/lsp.test.mjs
