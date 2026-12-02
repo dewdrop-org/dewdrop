@@ -26,6 +26,7 @@ PRELUDE = (
 
 
 PROBES = """
+extern fn compile_warning(position: U32, limit: U32) -> U32;
 extern fn token_seen(first: U32, stop: U32, kind: U32, line_break: Bool) -> U32;
 fn observed_kind(token: Token) -> U32 {
     let first = u32_low(token);
@@ -108,6 +109,10 @@ class Stage(Host):
             trap("invalid compiler copy range")
         output.extend(source[start + 2:end])
         return (end << 32) | result
+
+    def host_compile_warning(self, _caller, position, limit):
+        print(f"argument register limit {limit} exceeded at byte {position}", file=sys.stderr)
+        return 0
 
     def host_source_byte(self, _caller, offset):
         return self.source[offset]
