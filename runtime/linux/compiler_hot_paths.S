@@ -55,6 +55,19 @@ fast_entry dd_view_get
 slow_tail dd_view_get
 
 .p2align 4
+fast_entry ds_compiler_word_pair
+    slot .Lslow_ds_compiler_word_pair
+    mov %esi, %esi
+    lea 1(%rsi), %rax
+    mov (%r10), %ecx
+    cmp %rcx, %rax
+    jae .Lslow_ds_compiler_word_pair
+    mov 16(%r10), %rax
+    mov (%rax,%rsi,4), %rax
+    ret
+slow_tail ds_compiler_word_pair
+
+.p2align 4
 fast_entry dd_view_set
     slot .Lslow_dd_view_set
     mov %esi, %esi

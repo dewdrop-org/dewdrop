@@ -754,31 +754,47 @@ fn record_body_effects(tape: Words, module: Words, caller: U32, target: U32, res
     var early_return = false;
     var has_return = result != 0;
     let end = tape.length;
-    var row = 7u32;
-    while row < end {
-        let op = tape[row];
-        if op == 4 { record_invoke(module, caller, tape[row + 1]); }
-        if op == 28 {
-            let service = tape[row + 1] & 63;
-            if service == task_spawn_service() { record_invoke(module, caller, tape[row + 1] >> 6); }
-            else if service < 32 { flags = flags | (1u32 << service); }
+    let low_ops = (1u64 << 4) | (1u64 << 6) | (1u64 << 8) | (7u64 << 12) |
+        (3u64 << 19) | (1u64 << 23) | (1u64 << 25) | (1u64 << 28) | (7u64 << 30) |
+        (1u64 << 34) | (15u64 << 40) | (1u64 << 47) | (1u64 << 56);
+    let native_target = (target & 3) != 0;
+    let comparisons = if native_target { 4095u64 << 27 } else { 0u64 }; // opcodes 91..102
+    let above = if native_target { 146u32 } else { 4294967295u32 };
+    var batch = 7u32;
+    while batch < end {
+        var mask = tape_row_mask(tape, batch, low_ops, comparisons, above);
+        var row = batch;
+        while mask != 0 {
+            if (mask & 1) == 0 { mask = mask >> 1; row = row + 7; continue; }
+            let fields = tape_word_pair(tape, row);
+            let op = u32_low(fields);
+            let first = u32_high(fields);
+            if op == 4 { record_invoke(module, caller, first); }
+            if op == 28 {
+                let service = first & 63;
+                if service == task_spawn_service() { record_invoke(module, caller, first >> 6); }
+                else if service < 32 { flags = flags | (1u32 << service); }
+            }
+            if op == 30 || op == 32 || (op >= 40 && op <= 42) || op == 56 { byte_flags = byte_flags | 1u32; }
+            if op == 31 || op == 34 { byte_flags = byte_flags | 2u32; }
+            if op == 47 && region_live(tape, row) { byte_flags = byte_flags | 4u32; }
+            if op == 8 && (first & 512) != 0 { byte_flags = byte_flags | 8u32; }
+            if op == 43 || (op >= 91 && native_fp_effect(tape, row, op, target)) { byte_flags = byte_flags | 16u32; }
+            if op == 25 { has_return = true; }
+            if op == 20 { byte_flags = byte_flags | 64u32; }
+            if op == 25 || (op == 23 && tape[row + 2] < row) { early_return = true; }
+            if control {
+                if op == 6 || op == 8 { flags = flags | 64u32; }
+                if op == 19 { flags = flags | 128u32; }
+                if op == 14 { flags = flags | 256u32; }
+                if op == 13 { flags = flags | 512u32; }
+                if op == 12 && tape[first] == 8 { flags = flags | 1024u32; }
+            }
+            mask = mask >> 1;
+            row = row + 7;
         }
-        if op == 30 || op == 32 || (op >= 40 && op <= 42) || op == 56 { byte_flags = byte_flags | 1u32; }
-        if op == 31 || op == 34 { byte_flags = byte_flags | 2u32; }
-        if op == 47 && region_live(tape, row) { byte_flags = byte_flags | 4u32; }
-        if op == 8 && (tape[row + 1] & 512) != 0 { byte_flags = byte_flags | 8u32; }
-        if native_fp_effect(tape, row, op, target) || op == 43 { byte_flags = byte_flags | 16u32; }
-        if op == 25 { has_return = true; }
-        if op == 20 { byte_flags = byte_flags | 64u32; }
-        if op == 25 || (op == 23 && tape[row + 2] < row) { early_return = true; }
-        if control {
-            if op == 6 || op == 8 { flags = flags | 64u32; }
-            if op == 19 { flags = flags | 128u32; }
-            if op == 14 { flags = flags | 256u32; }
-            if op == 13 { flags = flags | 512u32; }
-            if op == 12 && tape[tape[row + 1]] == 8 { flags = flags | 1024u32; }
-        }
-        row = row + 7;
+        if end - batch <= 224 { break; }
+        batch = batch + 224;
     }
     module[caller + 14] = flags;
     if !has_return && (tape[6] & 32768) != 0 { byte_flags = byte_flags | 32u32; }
@@ -972,20 +988,30 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
         hoist_partially_redundant_products(tape);
         promote_scratch_joins(tape, u32_low(result));
     }
-    let total = body_is_total(tape, module, row);
+    let tail = u32_low(result);
     if (tape[6] & 2048) != 0 {
-        // Control simplification consumes edges and their phi inputs.
-        // Keep the pre-control view for callers waiting on return equations.
-        let original = save_body(module, tape, u32_low(result));
-        queue_pending_body(module, row, original, tape);
+        let original: Array<U32> = [];
+        save_body(&original, tape, tail);
+        let pending = queue_pending_body(module, row, tape);
+        finish_function(row, module, tape, tail, facts);
+        retain_replay(module, row, pending, &original);
+        return 0;
     }
-    let tail_live = (tape[6] & 32769) == 0 || simplify_control(tape, u32_low(result)) != 0;
-    let initial = if tail_live { u32_low(result) } else { 0u32 };
+    finish_function(row, module, tape, tail, facts)
+}
+
+fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32) -> U32 {
+    let debugging = debug_tape_enabled(tape);
+    let preserve = debug_tape_preserved(tape);
+    let total = body_is_total(tape, module, row);
+    let tail_live = (tape[6] & 32769) == 0 || simplify_control(tape, tail) != 0;
+    var initial = if tail_live { tail } else { 0u32 };
     let target = module[module_info(module) + 7];
     let trim = can_trim_scalar_parameters(module, row);
     let rooted_liveness = trim || (tape[6] & 65802) != 0 || (debugging && preserve);
-    let early_canonicalization = rooted_liveness || (tape[6] & 16384) != 0;
-    if early_canonicalization { canonicalize_nodes(tape, module, target); }
+    let early_canonicalization = rooted_liveness || (tape[6] & 16385) != 0;
+    if early_canonicalization && canonicalize_nodes(tape, module, target) != 0 &&
+        !prune_folded_branches(tape) { initial = 0; }
     let demanded = if rooted_liveness { prune_dead_values(tape, initial, target, module) } else { 0u32 };
     let early_return = record_body_effects(tape, module, row, target, initial);
     let effects = module[row + 8] != 0 || module[row + 14] != 0 || (module[row + 22] & 127) != 0;
