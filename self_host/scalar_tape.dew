@@ -304,22 +304,107 @@ fn lower_float(tape: Words, op: U32, left: U32, right: U32, machine_target: Bool
     value_node(tape, narrow + adjustment, left, right, result)
 }
 
-fn bind_scalar(tape: Words, first: U32, stop: U32, value: U32) -> U32 {
+fn binding_name_hash(first: U32, stop: U32) -> U32 {
+    var hash = 2166136261u32;
+    var cursor = first;
+    while cursor < stop {
+        hash = (hash ^ source_byte(cursor)) * 16777619u32;
+        cursor = cursor + 1;
+    }
+    (hash ^ (hash >> 16)) & 1023u32
+}
+
+fn bind_scalar(tape: Words, module: Words, first: U32, stop: U32, value: U32) -> U32 {
     let row = value_node(tape, 2, first, stop, 0);
     tape[row + 3] = value;
     tape[row + 4] = tape[1];
     if (tape[6] & 8192) != 0 { tape[row + 5] = range_scope(tape, tape[1]); }
     tape[1] = row; // the parameter row owns the scope's binding chain
+    if first < stop {
+        let info = module_info(module);
+        let h = binding_name_hash(first, stop);
+        let head_slot = module[info + 29] + h;
+        let gen_slot = module[info + 30] + h;
+        let cur_gen = module[info + 31];
+        var old_head = 0u32;
+        if module[gen_slot] != cur_gen {
+            if module[info + 6] > 1 {
+                let saved = value_node(tape, 27, h, module[head_slot], module[gen_slot]);
+                tape[saved + 3] = module[info + 32];
+                module[info + 32] = saved;
+            }
+            module[gen_slot] = cur_gen;
+        } else {
+            old_head = module[head_slot];
+        }
+        if old_head == 0 {
+            module[head_slot] = row;
+        } else {
+            let link = value_node(tape, 27, row, old_head, 0);
+            module[head_slot] = link | 2147483648u32;
+        }
+    }
     row
 }
 
-fn local_binding(tape: Words, first: U32, stop: U32) -> U32 {
-    var binding = tape[1];
-    while binding != 0 {
+fn local_binding(tape: Words, module: Words, first: U32, stop: U32) -> U32 {
+    if first >= stop { return 0; }
+    let info = module_info(module);
+    let h = binding_name_hash(first, stop);
+    if module[module[info + 30] + h] != module[info + 31] { return 0; }
+    var cur = module[module[info + 29] + h];
+    while cur != 0 {
+        if (cur & 2147483648u32) == 0 {
+            return if same_name(first, stop, tape[cur + 1], tape[cur + 2]) { cur } else { 0u32 };
+        }
+        let link = cur & 2147483647u32;
+        let binding = tape[link + 1];
         if same_name(first, stop, tape[binding + 1], tape[binding + 2]) { return binding; }
-        binding = tape[binding + 4];
+        cur = tape[link + 2];
     }
     0
+}
+
+fn restore_scope(tape: Words, module: Words, scope: U32) -> Unit {
+    let info = module_info(module);
+    let head_base = module[info + 29];
+    var cur = tape[1];
+    while cur != scope && cur != 0 {
+        if tape[cur] == 2 && tape[cur + 1] < tape[cur + 2] {
+            let h = binding_name_hash(tape[cur + 1], tape[cur + 2]);
+            let head = module[head_base + h];
+            if (head & 2147483648u32) == 0 { module[head_base + h] = 0; }
+            else { module[head_base + h] = tape[(head & 2147483647u32) + 2]; }
+        }
+        cur = tape[cur + 4];
+    }
+    tape[1] = scope;
+}
+
+fn restore_binding_buckets(tape: Words, module: Words) -> Unit {
+    let info = module_info(module);
+    let head_base = module[info + 29];
+    let gen_base = module[info + 30];
+    var saved = module[info + 32];
+    while saved != 0 {
+        let h = tape[saved + 1];
+        module[head_base + h] = tape[saved + 2];
+        module[gen_base + h] = tape[saved + 6];
+        saved = tape[saved + 3];
+    }
+}
+
+fn check_block_limit(tape: Words) -> Bool {
+    var blocks = 1u32;
+    var row = 7u32;
+    while row < tape.length {
+        if tape[row] == 21 {
+            blocks = blocks + 1;
+            if blocks > 512 { return false; }
+        }
+        row = row + 7;
+    }
+    true
 }
 
 fn unalias(tape: Words, row: U32) -> U32 {
@@ -463,13 +548,69 @@ fn index_guard_predecessors(tape: Words, heads: Words, incoming: Words) -> U32 {
     0
 }
 
-fn guard_entry_covered(tape: Words, regions: Words, heads: Words, incoming: Words, guard: U32) -> Bool {
+fn index_guard_present(tape: Words, regions: Words, table: Words) -> Unit {
+    var count = 0u32;
+    var row = 7u32;
+    while row < tape.length {
+        let op = tape[row];
+        if op == 30 || op == 40 { count = count + 1; }
+        row = row + 7;
+    }
+    var cap = 16u32;
+    while cap / 2 <= count { cap = cap * 2; }
+    table.push(cap - 1);
+    append_zero_words(table, cap * 3);
+    let mask = cap - 1;
+    row = 7;
+    while row < tape.length {
+        let op = tape[row];
+        if op == 30 || op == 40 {
+            let region = regions[row / 7];
+            let value = tape[row + 1];
+            let h = ((region * 2246822519u32) ^ (value * 3266489917u32) ^ (op * 2654435761u32)) & mask;
+            var slot = h;
+            while true {
+                let at = 1u32 + slot * 3;
+                if table[at] == 0 {
+                    table[at] = row;
+                    table[at + 1] = region;
+                    table[at + 2] = (value << 1) | (if op == 40 { 1u32 } else { 0u32 });
+                    break;
+                }
+                if table[at + 1] == region && table[at + 2] == ((value << 1) | (if op == 40 { 1u32 } else { 0u32 })) {
+                    break; // earliest guard row in this region is already recorded
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        row = row + 7;
+    }
+}
+
+fn region_has_guard_before(table: Words, source: U32, op: U32, value: U32, limit_row: U32) -> Bool {
+    let mask = table[0];
+    let key = (value << 1) | (if op == 40 { 1u32 } else { 0u32 });
+    var slot = ((source * 2246822519u32) ^ (value * 3266489917u32) ^ (op * 2654435761u32)) & mask;
+    while true {
+        let at = 1u32 + slot * 3;
+        let first_row = table[at];
+        if first_row == 0 { return false; }
+        if table[at + 1] == source && table[at + 2] == key {
+            return first_row <= limit_row;
+        }
+        slot = (slot + 1) & mask;
+    }
+    false
+}
+
+fn guard_entry_covered(tape: Words, regions: Words, heads: Words, incoming: Words, guard_index: Words, guard: U32) -> Bool {
     let op = tape[guard];
     let value = tape[guard + 1];
     let origin = regions[value / 7];
     let target = regions[guard / 7];
     if target == origin || target == 0 { return false; }
     if incoming.length == 0 { index_guard_predecessors(tape, heads, incoming); }
+    if guard_index.length == 0 { index_guard_present(tape, regions, guard_index); }
     let seen: Array<U32> = [];
     let visited = &seen;
     append_zero_words(visited, heads.length);
@@ -486,9 +627,8 @@ fn guard_entry_covered(tape: Words, regions: Words, heads: Words, incoming: Word
             let source = regions[tail / 7];
             if visited[source / 7] == 0 {
                 visited[source / 7] = 1;
-                var row = if tail < guard { tail } else { guard - 7 };
-                while row > source && (tape[row] != op || tape[row + 1] != value) { row = row - 7; }
-                if row <= source {
+                let limit_row = if tail < guard { tail } else { guard - 7 };
+                if !region_has_guard_before(guard_index, source, op, value, limit_row) {
                     if source == 0 || source == origin { return false; }
                     pending.push(source);
                 }
@@ -547,6 +687,7 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
     let parents: Array<U32> = [];
     let guard_heads: Array<U32> = [];
     let guard_edges: Array<U32> = [];
+    let guard_index: Array<U32> = [];
     let control = (tape[6] & 1) != 0;
     if control { value_regions(tape, &regions, &parents); }
     var row = 7u32; // skip the scope anchor
@@ -603,7 +744,8 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
             let owner = tape[row + 1];
             let checked = tape[owner + 5];
             if checked == region + 1 || (checked != 0 && control &&
-                guard_entry_covered(tape, &regions, &guard_heads, &guard_edges, row)) { tape[row] = 27; }
+                (region_dominates(&parents, checked - 1, region) ||
+                 guard_entry_covered(tape, &regions, &guard_heads, &guard_edges, &guard_index, row))) { tape[row] = 27; }
             else { tape[owner + 5] = region + 1; }
         }
         if op >= 65 {
