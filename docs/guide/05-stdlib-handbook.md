@@ -12,14 +12,15 @@ Pass the `.dew` files you need alongside your application sources:
 ./dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
 ```
 
-### Dependency rule (only one!)
+### Dependency rule
 
-Only **`stdlib/bytes.dew`** is required by other stdlib modules:
+Only **`stdlib/bytes.dew`** and **`stdlib/types.dew`** are required by other stdlib modules:
 
 | If you use... | Also include |
 | --- | --- |
 | `buffers.dew`, `files.dew`, `http.dew`, `net.dew`, `url.dew` | `stdlib/bytes.dew` |
-| `arrays.dew`, `base64.dew`, `deque.dew`, `facet.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `numbers.dew`, `option.dew`, `random.dew`, `sort.dew`, `time.dew`, `wasi.dew` | *(standalone — `Option` is built into the compiler prelude)* |
+| `btree.dew`, `fast_sort.dew` | `stdlib/types.dew` |
+| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `numbers.dew`, `option.dew`, `random.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
 
 *(For `net.dew` and `http.dew` on WebAssembly, also link with `--wasi-sockets-adapter`; see [Networking & HTTP](#9-networking-http-stdlibnetdew-stdlibhttpdew).)*
 
@@ -178,16 +179,37 @@ Growable ring buffer of `U64` values (`type Deque = Array<U64>`, `type Ring = Re
 - `deque_peek_front(queue: Ring, fallback: U64) -> U64` / `deque_peek_back(queue: Ring, fallback: U64) -> U64`
 - `deque_pop_front(queue: Ring, fallback: U64) -> U64` / `deque_pop_back(queue: Ring, fallback: U64) -> U64`
 
-### Binary Min-Heap (`stdlib/heap.dew`)
+### Binary Min-Heap & Max-Heap (`stdlib/heap.dew`)
 
-1-indexed binary min-heap ordered by `U64` (`type BinaryHeap = Array<U64>`, `type Heap = Ref<Array<U64>>`):
+Cache-friendly **4-ary** heap ordered by `U64` (`type BinaryHeap = Array<U64>`, `type MaxHeap = Array<U64>`, `type Heap = Ref<Array<U64>>`):
 
-- `heap_new() -> BinaryHeap`, `heap_len(heap: Heap) -> U32`
-- `heap_push(heap: Heap, value: U64) -> U32`
-- `heap_peek(heap: Heap, fallback: U64) -> U64`
-- `heap_pop(heap: Heap, fallback: U64) -> U64`
+- Min-heap: `heap_new()`, `heap_with_capacity(cap)`, `heap_from_array(&vals)` ($O(N)$ Floyd heapify), `heap_len`, `heap_is_empty`, `heap_clear`, `heap_push`, `heap_peek`, `heap_pop`, `heap_push_pop`, `heap_replace`, `heap_peek_opt`, `heap_pop_opt`
+- Max-heap: `max_heap_new()`, `max_heap_with_capacity(cap)`, `max_heap_from_array(&vals)`, `max_heap_len`, `max_heap_is_empty`, `max_heap_clear`, `max_heap_push`, `max_heap_peek`, `max_heap_pop`, `max_heap_push_pop`, `max_heap_replace`, `max_heap_peek_opt`, `max_heap_pop_opt`
 
 > **Priority queue tip:** Pack `(payload, priority)` with `u32_pair(payload, priority)` so priority occupies the high 32 bits! Smaller priorities pop first, and `u32_low(item)` recovers your payload.
+
+### Core Algebraic Types & SWAR (`stdlib/types.dew`, `stdlib/swar.dew`)
+
+- **`stdlib/types.dew`**: `Ordering` (`Less`, `Equal`, `Greater`), `Either<l, r>`, `ControlFlow<b, c>`, `Bound<t>` (`Unbounded`, `Included`, `Excluded`), `EntryState<v>`, `SearchResult` (`Found`, `Missing`), `CollectionError`, `IoError`, `Poll<t>`, `Range<t>`, numeric `cmp_*`/`min_*`/`max_*`/`clamp_*`, and generic `option_*`/`result_*`/`either_*`/`control_*` combinators.
+- **`stdlib/swar.dew`**: Pure register-parallel `Swar32` (4×`U8` / 2×`U16`) and `Swar64` (8×`U8` / 4×`U16` / 2×`U32`) operations (`splat`, `extract`, `replace`, `add`, `sub`, `eq`, `bitmask`, `find_zero`, `find_byte`, `popcnt`, `ctz`).
+
+### Extended High-Performance Collections
+
+All extended collections occupy a **single** checked `Array<U64>` (or `Array<I64>`) scratch slot and delegate hot loops to freestanding Dew runtime kernels (`runtime/checked/collections_*.dew`):
+
+| Module | Types | Highlights |
+| --- | --- | --- |
+| `stdlib/btree.dew` *(needs `types.dew`)* | `BTreeMap`, `BTreeSet` | Order-16 flat-pool B-Tree (15 keys/node), `put`/`get`/`remove`, `min`/`max`/`pop_min`/`pop_max`, `lower_bound`/`upper_bound`, `Bound<U64>` range scans |
+| `stdlib/bitset.dew` | `BitSet` | 64 bits/word, 128-bit SIMD `bitset_and`/`or`/`xor`/`and_not`, SWAR `bitset_count`, $O(\text{popcount})$ `bitset_next_set` / `bitset_next_set_or` |
+| `stdlib/arena.dew` | `SlotMap`, `SlotKey` | Generational sparse-to-dense arena with ABA protection, $O(1)$ insert/get/delete, contiguous dense iteration |
+| `stdlib/lru.dew` | `LruCache` | Fixed-capacity $O(1)$ LRU cache (SWAR hash index + intrusive doubly-linked list), zero post-init allocations, `lru_peek`, hit/miss stats |
+| `stdlib/disjoint_set.dew` | `DisjointSet` | Union-Find with iterative path-halving + union-by-size, `dsu_connected`, `dsu_component_size`, `dsu_components`, `dsu_add`, `dsu_reset` |
+| `stdlib/fenwick.dew` | `FenwickTree` | Binary Indexed Tree (`I64`), $O(N)$ `fenwick_from_array`, $O(\log N)$ `fenwick_add`, `fenwick_prefix_sum`, `fenwick_range_sum`, binary-lifted `fenwick_lower_bound` |
+| `stdlib/trie.dew` | `Interner`, `ByteTrie` | $O(1)$ packed UTF-8 string interner (`U32` symbol IDs) + compact 24B/node prefix trie with `trie_prefix_count` and `trie_longest_prefix` |
+| `stdlib/fast_sort.dew` *(needs `types.dew`)* | uses `SearchResult` | Linear-time 8-bit LSD Radix Sort (`fast_sort_u32/i32/u64/i64`), $O(N)$ `fast_sort_u8` counting sort, branchless `binary_search_*`, $O(N)$ `nth_element_*`, `is_sorted_*`, `dedup_*` |
+| `stdlib/bloom.dew` | `BloomFilter`, `MiniBloom` | 512-bit cache-line blocked Bloom filter (1 cache line/query + SIMD `bloom_union`) and 64-bit register `MiniBloom` |
+
+> **Tight-loop tip:** In Dew, aggregate returns such as `Option<T>` allocate a caller-scoped scratch slot (80 slots per activation). Inside long loops within one function, prefer the zero-scratch scalar helpers (`map_get`, `btree_pop_min_key`, `bitset_next_set_or`, `slotmap_get_or`, `slotmap_delete`, `lru_get`, `binary_search_u64_pos`, `fenwick_lower_bound_raw`).
 
 ---
 

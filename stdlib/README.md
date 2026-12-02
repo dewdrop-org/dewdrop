@@ -193,9 +193,12 @@ arrays. Base64 uses the standard padded alphabet. Hex emits lowercase and
 accepts either case. Decoders return false for malformed input and leave the
 output unchanged.
 
-`heap.dew` supplies a binary min-heap ordered by `U64`. For paired
-priority and payload values, pack the priority into the high word and the
-payload into the low word. Peek and pop take a fallback for an empty heap.
+`heap.dew` supplies a cache-friendly 4-ary min-heap (`BinaryHeap`) and max-heap
+(`MaxHeap`) ordered by `U64`, backed by freestanding runtime kernels with `O(N)`
+Floyd bottom-up construction (`heap_from_array`, `max_heap_from_array`),
+`heap_push_pop`, `heap_replace`, and `Option<U64>` variants. For paired priority
+and payload values, pack the priority into the high word and the payload into
+the low word.
 
 `time.dew` exposes signed Unix seconds and monotonic nanoseconds on Linux
 and WASI. Clock failure yields the minimum `I64` for `epoch_seconds` or the
@@ -203,3 +206,61 @@ maximum `U64` for `monotonic_nanos`. Durations use unsigned nanoseconds.
 Overflow or reversed instants yield the maximum `U64`. `time_iso_utc` appends
 a UTC timestamp for years 0000 through 9999, with nine fractional digits when
 the nanosecond argument is nonzero.
+
+### Core algebraic types, SWAR & high-performance collections
+
+Pass `stdlib/types.dew` alongside `stdlib/btree.dew` or `stdlib/fast_sort.dew`.
+All other modules are standalone (only relying on the compiler prelude's
+`Option<T>` and `Result<T, E>`). Every collection stores its entire state in a
+single checked `Array<U64>` or `Array<I64>` scratch slot and delegates hot loops
+to freestanding Dew runtime kernels (`runtime/checked/collections_*.dew`):
+
+- `types.dew`: Core algebraic enums (`Ordering`, `Either<l, r>`,
+  `ControlFlow<b, c>`, `Bound<t>`, `EntryState<v>`, `SearchResult`,
+  `CollectionError`, `IoError`, `Poll<t>`, `Range<t>`), numeric comparisons and
+  clamps, and zero-overhead generic combinators for `Option`, `Result`,
+  `Either`, and `ControlFlow`.
+- `swar.dew`: Pure register-parallel `Swar32` (4xU8 / 2xU16) and `Swar64`
+  (8xU8 / 4xU16 / 2xU32) lane operations (`splat`, `extract`, `replace`, `add`,
+  `sub`, `eq`, `bitmask`, `find_zero`, `find_byte`, `popcnt`, `ctz`) portable
+  across all native and Wasm targets.
+- `hash.dew`: Swiss-SWAR 8-way parallel control-byte `HashMap`, `HashSet`,
+  `StringMap`, and `StringSet` (87.5% load factor, in-place rehashing, packed
+  1B/byte string pool, register fast-path for <=16-byte string keys, plus
+  zero-copy `*_slice` APIs and `map_get_opt`, `map_get_or_insert`, `map_keys`,
+  `map_values`, `map_reserve`, `map_clear`).
+- `deque.dew`: In-place growing circular ring buffer with `deque_get`,
+  `deque_set`, `deque_rotate_left`, `deque_rotate_right`, `deque_clear`, and
+  `Option`-returning pop/peek helpers.
+- `btree.dew` *(requires `types.dew`)*: Flat-pool order-16 `BTreeMap` and
+  `BTreeSet` (15 keys/node, iterative top-down splits and borrows/merges with
+  node recycling) supporting `min`/`max`, `pop_min`/`pop_max`, `lower_bound`,
+  `upper_bound`, and `Bound<U64>` range scans.
+- `bitset.dew`: 64-bit word-packed `BitSet` with 128-bit SIMD bulk
+  `and`/`or`/`xor`/`and_not`, SWAR popcount, and `O(popcount)` sparse iteration
+  (`bitset_next_set`, `bitset_next_set_or`, `bitset_first_set`, `bitset_last_set`).
+- `arena.dew`: Generational dense `SlotMap` returning ABA-safe `SlotKey` (`U64`)
+  handles with `O(1)` insert, checked lookup, swap-remove, and dense iteration.
+- `lru.dew`: Fixed-capacity `O(1)` `LruCache` (SWAR hash index + intrusive
+  doubly-linked list) with zero post-init allocations, `lru_peek`, and hit/miss
+  counters.
+- `disjoint_set.dew`: `DisjointSet` (Union-Find) with iterative path-halving,
+  union-by-size, live component count, `dsu_add`, and `dsu_reset`.
+- `fenwick.dew`: `FenwickTree` (Binary Indexed Tree) for `I64` with `O(N)`
+  construction, `O(log N)` add/prefix/range queries, and binary-lifted
+  `fenwick_lower_bound`.
+- `trie.dew`: `O(1)` `Interner` (packed UTF-8 pool + dense `U32` symbol IDs)
+  and compact 24B/node `ByteTrie` supporting exact lookup, prefix counting, and
+  longest-prefix matching (`trie_longest_prefix`).
+- `fast_sort.dew` *(requires `types.dew`)*: Linear-time 8-bit LSD Radix Sort
+  with skip-pass and small-N insertion fast-paths (`fast_sort_u32/i32/u64/i64`),
+  `O(N)` counting sort (`fast_sort_u8`), branchless binary search returning
+  `SearchResult`, `O(N)` Quickselect `nth_element_u64`/`i64`, `is_sorted`, and
+  in-place `dedup`.
+- `bloom.dew`: 512-bit cache-line blocked `BloomFilter` (1 cache line per query
+  + SIMD `bloom_union`) and zero-allocation 64-bit register `MiniBloom`.
+
+Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time collections`
+to verify every stdlib module on Linux x86-64 and WASI, `./dew test fixtures/stdlib/tests/collections_test.dew stdlib/*.dew`
+for full unit/stress coverage, and `./dew bench fixtures/stdlib/benches/collections_bench.dew ...`
+to reproduce the benchmark suite.

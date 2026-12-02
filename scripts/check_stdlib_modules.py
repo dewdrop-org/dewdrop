@@ -21,6 +21,7 @@ FIXTURES = ROOT / "fixtures" / "stdlib"
 LIBRARY_FILES = {
     "bytes": ("bytes", "buffers"),
     "codecs": ("url", "base64", "hex", "bytes"),
+    "collections": ("types", "swar", "btree", "bitset", "arena", "lru", "disjoint_set", "fenwick", "trie", "fast_sort", "bloom"),
     "fs": ("files", "bytes"),
     "http": ("http", "bytes"),
     "net": ("net", "bytes"),
@@ -131,6 +132,30 @@ def main():
                 run((native,), status=status, cwd=work, timeout=15)
                 run((args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", *wasm_flags, command), status=status, cwd=work, timeout=15)
                 print(f"{name}: passed on Linux x86-64 and WASI", flush=True)
+                if name == "collections":
+                    trap_sources = (
+                        FIXTURES / "deps/collections_traps.dew",
+                        *library_sources("collections"),
+                        ROOT / "stdlib/hash.dew",
+                        ROOT / "stdlib/deque.dew",
+                        ROOT / "stdlib/heap.dew",
+                    )
+                    for target_flags in ((), ("-Dtarget=wasm32-wasi",)):
+                        res = subprocess.run(
+                            (compiler, "test", *target_flags, *trap_sources),
+                            cwd=ROOT,
+                            capture_output=True,
+                            timeout=30,
+                        )
+                        lines = res.stdout.decode("utf-8", errors="replace").splitlines()
+                        if res.returncode != 1 or not lines or lines[-1] != "0 passed, 14 failed":
+                            raise RuntimeError(
+                                f"collections trap suite failed for {target_flags or ('native',)}: "
+                                f"rc={res.returncode} stdout={lines!r} stderr={res.stderr!r}"
+                            )
+                        if b"trap: array index out of bounds" not in res.stderr:
+                            raise RuntimeError(f"collections trap suite did not emit bounds trap: {res.stderr!r}")
+                    print("collections: 14/14 corrupted-header trap tests verified on Linux x86-64 and WASI", flush=True)
 
         if args.check_wasi_compiler:
             artifact = work / "compiler.wasm"

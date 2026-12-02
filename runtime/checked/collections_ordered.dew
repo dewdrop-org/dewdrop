@@ -1,0 +1,1871 @@
+// Freestanding runtime kernels for ordered, queue, tree, and graph collections:
+//   1. Ring-buffer Deque (in-place growth, zero leaks, indexed access, rotate)
+//   2. 4-ary Cache-Friendly Min-Heap & Max-Heap (O(N) Floyd heapify, push_pop, replace)
+//   3. Flat-Pool B-Tree (minimum degree t=8, 15 keys/node, iterative split & delete, range scan)
+//   4. Disjoint Set Union / Union-Find (iterative path-halving + union-by-size)
+//   5. Fenwick Tree / Binary Indexed Tree (O(N) build, O(log N) prefix/range/lower_bound)
+//   6. Compact Flat Prefix Trie / Router (24B/node, exact, longest-prefix, prefix count)
+
+// ============================================================================
+// 1. RING BUFFER DEQUE (ds_deque_*)
+// Layout inside single Array<U64>:
+//   [0..8)  : u32_pair(cap, head)   (cap is power of 2 >= 8)
+//   [8..16) : u32_pair(len, 0)
+//   [16 .. 16 + 8*cap) : U64 ring slots
+// ============================================================================
+
+fn deque_validate_slot(slot: Address) -> Address {
+    let qwords = raw_load32(slot) >> 1;
+    if qwords < 2 { checked_trap(11); }
+    let base = raw_load64(slot + 16);
+    let hdr0 = raw_load64(base);
+    let cap = u32_low(hdr0);
+    let head = u32_high(hdr0);
+    let len = raw_load32(base + 8);
+    if cap < 8 || cap > 268435456u32 || (cap & (cap - 1)) != 0 || head >= cap || len > cap || cap > qwords - 2 {
+        checked_trap(11);
+    }
+    base
+}
+
+export fn ds_deque_init(q_ref: U64, min_cap: U32) -> U32 {
+    let slot = borrowed_slot(q_ref);
+    let cap = col_pow2_min8(min_cap);
+    let words = 4u32 + (cap << 1);
+    grow_slot(slot, words);
+    let base = raw_load64(slot + 16);
+    raw_store64(base, u32_pair(cap, 0));
+    raw_store64(base + 8, 0);
+    raw_store32(slot, words);
+    cap
+}
+
+fn deque_grow(slot: Address) -> Unit {
+    var base = raw_load64(slot + 16);
+    let hdr0 = raw_load64(base);
+    let old_cap = u32_low(hdr0);
+    let head = u32_high(hdr0);
+    if old_cap >= 134217728u32 { checked_trap(3); }
+    let new_cap = old_cap << 1;
+    let words = 4u32 + (new_cap << 1);
+    grow_slot(slot, words);
+    base = raw_load64(slot + 16);
+    let data = base + 16u64;
+    if head != 0 {
+        let tail_len = old_cap - head;
+        if head <= tail_len {
+            // Copy wrapped prefix [0..head) directly after [head..old_cap).
+            memcpy(data + (u32_pair(old_cap, 0) << 3), data, u32_pair(head, 0) << 3);
+            raw_store64(base, u32_pair(new_cap, head));
+        } else {
+            // Shift suffix [head..old_cap) to end of new buffer so [new_head..new_cap, 0..head) is contiguous.
+            let new_head = head + old_cap;
+            memcpy(data + (u32_pair(new_head, 0) << 3), data + (u32_pair(head, 0) << 3), u32_pair(tail_len, 0) << 3);
+            raw_store64(base, u32_pair(new_cap, new_head));
+        }
+    } else {
+        raw_store64(base, u32_pair(new_cap, 0));
+    }
+    raw_store32(slot, words);
+}
+
+export fn ds_deque_len(q_ref: U64) -> U32 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    raw_load32(base + 8)
+}
+
+export fn ds_deque_clear(q_ref: U64) -> U32 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    raw_store32(base + 4, 0);
+    raw_store32(base + 8, 0);
+    0
+}
+
+export fn ds_deque_push_back(q_ref: U64, value: U64) -> U32 {
+    let slot = borrowed_slot(q_ref);
+    var base = deque_validate_slot(slot);
+    var cap = raw_load32(base);
+    let len = raw_load32(base + 8);
+    if len == cap {
+        deque_grow(slot);
+        base = raw_load64(slot + 16);
+        cap = raw_load32(base);
+    }
+    let head = raw_load32(base + 4);
+    let idx = (head + len) & (cap - 1);
+    raw_store64(base + 16u64 + (u32_pair(idx, 0) << 3), value);
+    let next_len = len + 1;
+    raw_store32(base + 8, next_len);
+    next_len
+}
+
+export fn ds_deque_push_front(q_ref: U64, value: U64) -> U32 {
+    let slot = borrowed_slot(q_ref);
+    var base = deque_validate_slot(slot);
+    var cap = raw_load32(base);
+    let len = raw_load32(base + 8);
+    if len == cap {
+        deque_grow(slot);
+        base = raw_load64(slot + 16);
+        cap = raw_load32(base);
+    }
+    let head = (raw_load32(base + 4) - 1) & (cap - 1);
+    raw_store32(base + 4, head);
+    raw_store64(base + 16u64 + (u32_pair(head, 0) << 3), value);
+    let next_len = len + 1;
+    raw_store32(base + 8, next_len);
+    next_len
+}
+
+export fn ds_deque_peek_front(q_ref: U64, fallback: U64) -> U64 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    if raw_load32(base + 8) == 0 { return fallback; }
+    let head = raw_load32(base + 4);
+    raw_load64(base + 16u64 + (u32_pair(head, 0) << 3))
+}
+
+export fn ds_deque_peek_back(q_ref: U64, fallback: U64) -> U64 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    let len = raw_load32(base + 8);
+    if len == 0 { return fallback; }
+    let hdr0 = raw_load64(base);
+    let idx = (u32_high(hdr0) + len - 1) & (u32_low(hdr0) - 1);
+    raw_load64(base + 16u64 + (u32_pair(idx, 0) << 3))
+}
+
+export fn ds_deque_pop_front(q_ref: U64, fallback: U64) -> U64 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    let len = raw_load32(base + 8);
+    if len == 0 { return fallback; }
+    let hdr0 = raw_load64(base);
+    let cap = u32_low(hdr0);
+    let head = u32_high(hdr0);
+    let value = raw_load64(base + 16u64 + (u32_pair(head, 0) << 3));
+    raw_store32(base + 4, (head + 1) & (cap - 1));
+    raw_store32(base + 8, len - 1);
+    value
+}
+
+export fn ds_deque_pop_back(q_ref: U64, fallback: U64) -> U64 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    let len = raw_load32(base + 8);
+    if len == 0 { return fallback; }
+    let hdr0 = raw_load64(base);
+    let idx = (u32_high(hdr0) + len - 1) & (u32_low(hdr0) - 1);
+    let value = raw_load64(base + 16u64 + (u32_pair(idx, 0) << 3));
+    raw_store32(base + 8, len - 1);
+    value
+}
+
+export fn ds_deque_get(q_ref: U64, index: U32) -> U64 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    let len = raw_load32(base + 8);
+    if index >= len { checked_trap(11); }
+    let hdr0 = raw_load64(base);
+    let idx = (u32_high(hdr0) + index) & (u32_low(hdr0) - 1);
+    raw_load64(base + 16u64 + (u32_pair(idx, 0) << 3))
+}
+
+export fn ds_deque_set(q_ref: U64, index: U32, value: U64) -> U64 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    let len = raw_load32(base + 8);
+    if index >= len { checked_trap(11); }
+    let hdr0 = raw_load64(base);
+    let idx = (u32_high(hdr0) + index) & (u32_low(hdr0) - 1);
+    raw_store64(base + 16u64 + (u32_pair(idx, 0) << 3), value);
+    value
+}
+
+export fn ds_deque_rotate_left(q_ref: U64, steps: U32) -> U32 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    let len = raw_load32(base + 8);
+    if len <= 1 { return len; }
+    let k = remainder_nonzero(steps, len);
+    if k == 0 { return len; }
+    let cap = raw_load32(base);
+    let mask = cap - 1;
+    var head = raw_load32(base + 4);
+    let data = base + 16u64;
+    if len == cap {
+        raw_store32(base + 4, (head + k) & mask);
+        return len;
+    }
+    var i = 0u32;
+    while i < k {
+        let v = raw_load64(data + (u32_pair(head, 0) << 3));
+        let dst = (head + len) & mask;
+        raw_store64(data + (u32_pair(dst, 0) << 3), v);
+        head = (head + 1) & mask;
+        i = i + 1;
+    }
+    raw_store32(base + 4, head);
+    len
+}
+
+export fn ds_deque_rotate_right(q_ref: U64, steps: U32) -> U32 {
+    let slot = borrowed_slot(q_ref);
+    let base = deque_validate_slot(slot);
+    let len = raw_load32(base + 8);
+    if len <= 1 { return len; }
+    let k = remainder_nonzero(steps, len);
+    if k == 0 { return len; }
+    let cap = raw_load32(base);
+    let mask = cap - 1;
+    var head = raw_load32(base + 4);
+    let data = base + 16u64;
+    if len == cap {
+        raw_store32(base + 4, (head - k) & mask);
+        return len;
+    }
+    var i = 0u32;
+    while i < k {
+        let src = (head + len - 1) & mask;
+        let v = raw_load64(data + (u32_pair(src, 0) << 3));
+        head = (head - 1) & mask;
+        raw_store64(data + (u32_pair(head, 0) << 3), v);
+        i = i + 1;
+    }
+    raw_store32(base + 4, head);
+    len
+}
+
+// ============================================================================
+// 2. 4-ARY CACHE-FRIENDLY MIN-HEAP & MAX-HEAP (ds_heap_*)
+// Layout inside single Array<U64>:
+//   [0..8)             : u32_pair(len, is_max)   (is_max: 0=min-heap, 1=max-heap)
+//   [8 .. 8 + 8*len)   : 0-indexed 4-ary heap (children of i: 4*i+1..4*i+4)
+// ============================================================================
+
+fn heap_sift_up_min(data: Address, start: U32, value: U64) -> Unit {
+    var hole = start;
+    while hole > 0 {
+        let parent = (hole - 1) >> 2;
+        let pv = raw_load64(data + (u32_pair(parent, 0) << 3));
+        if pv <= value { break; }
+        raw_store64(data + (u32_pair(hole, 0) << 3), pv);
+        hole = parent;
+    }
+    raw_store64(data + (u32_pair(hole, 0) << 3), value);
+}
+
+fn heap_sift_up_max(data: Address, start: U32, value: U64) -> Unit {
+    var hole = start;
+    while hole > 0 {
+        let parent = (hole - 1) >> 2;
+        let pv = raw_load64(data + (u32_pair(parent, 0) << 3));
+        if pv >= value { break; }
+        raw_store64(data + (u32_pair(hole, 0) << 3), pv);
+        hole = parent;
+    }
+    raw_store64(data + (u32_pair(hole, 0) << 3), value);
+}
+
+fn heap_sift_down_min(data: Address, len: U32, start: U32, value: U64) -> Unit {
+    var hole = start;
+    while true {
+        let first = (hole << 2) + 1;
+        if first >= len { break; }
+        var best = first;
+        var best_val = raw_load64(data + (u32_pair(first, 0) << 3));
+        let end = if first + 4 <= len { first + 4 } else { len };
+        var c = first + 1;
+        while c < end {
+            let cv = raw_load64(data + (u32_pair(c, 0) << 3));
+            if cv < best_val {
+                best = c;
+                best_val = cv;
+            }
+            c = c + 1;
+        }
+        if value <= best_val { break; }
+        raw_store64(data + (u32_pair(hole, 0) << 3), best_val);
+        hole = best;
+    }
+    raw_store64(data + (u32_pair(hole, 0) << 3), value);
+}
+
+fn heap_sift_down_max(data: Address, len: U32, start: U32, value: U64) -> Unit {
+    var hole = start;
+    while true {
+        let first = (hole << 2) + 1;
+        if first >= len { break; }
+        var best = first;
+        var best_val = raw_load64(data + (u32_pair(first, 0) << 3));
+        let end = if first + 4 <= len { first + 4 } else { len };
+        var c = first + 1;
+        while c < end {
+            let cv = raw_load64(data + (u32_pair(c, 0) << 3));
+            if cv > best_val {
+                best = c;
+                best_val = cv;
+            }
+            c = c + 1;
+        }
+        if value >= best_val { break; }
+        raw_store64(data + (u32_pair(hole, 0) << 3), best_val);
+        hole = best;
+    }
+    raw_store64(data + (u32_pair(hole, 0) << 3), value);
+}
+
+fn heap_validate_slot(slot: Address) -> Address {
+    let qwords = raw_load32(slot) >> 1;
+    if qwords < 1 { checked_trap(11); }
+    let base = raw_load64(slot + 16);
+    let len = raw_load32(base);
+    if len > qwords - 1 { checked_trap(11); }
+    base
+}
+
+export fn ds_heap_init(h_ref: U64, min_cap: U32, is_max: U32) -> U32 {
+    let slot = borrowed_slot(h_ref);
+    let words = 2u32 + (min_cap << 1);
+    grow_slot(slot, words);
+    raw_store64(raw_load64(slot + 16), u32_pair(0, is_max));
+    raw_store32(slot, 2);
+    0
+}
+
+export fn ds_heap_len(h_ref: U64) -> U32 {
+    let slot = borrowed_slot(h_ref);
+    let base = heap_validate_slot(slot);
+    raw_load32(base)
+}
+
+export fn ds_heap_clear(h_ref: U64) -> U32 {
+    let slot = borrowed_slot(h_ref);
+    let base = heap_validate_slot(slot);
+    raw_store32(base, 0);
+    0
+}
+
+export fn ds_heap_push(h_ref: U64, value: U64) -> U32 {
+    let slot = borrowed_slot(h_ref);
+    var base = heap_validate_slot(slot);
+    let hdr = raw_load64(base);
+    let len = u32_low(hdr);
+    let is_max = u32_high(hdr);
+    if len >= 268435454u32 { checked_trap(3); }
+    let need_words = 2u32 + ((len + 1) << 1);
+    if need_words > raw_load32(slot + 12) {
+        grow_slot(slot, need_words);
+        base = raw_load64(slot + 16);
+    }
+    if need_words > raw_load32(slot) { raw_store32(slot, need_words); }
+    let data = base + 8u64;
+    var hole = len;
+    if is_max == 0 {
+        while hole > 0 {
+            let parent = (hole - 1) >> 2;
+            let pv = raw_load64(data + (u32_pair(parent, 0) << 3));
+            if pv <= value { break; }
+            raw_store64(data + (u32_pair(hole, 0) << 3), pv);
+            hole = parent;
+        }
+    } else {
+        while hole > 0 {
+            let parent = (hole - 1) >> 2;
+            let pv = raw_load64(data + (u32_pair(parent, 0) << 3));
+            if pv >= value { break; }
+            raw_store64(data + (u32_pair(hole, 0) << 3), pv);
+            hole = parent;
+        }
+    }
+    raw_store64(data + (u32_pair(hole, 0) << 3), value);
+    let next_len = len + 1;
+    raw_store32(base, next_len);
+    next_len
+}
+
+export fn ds_heap_peek(h_ref: U64, fallback: U64) -> U64 {
+    let slot = borrowed_slot(h_ref);
+    let base = heap_validate_slot(slot);
+    if raw_load32(base) == 0 { return fallback; }
+    raw_load64(base + 8u64)
+}
+
+export fn ds_heap_pop(h_ref: U64, fallback: U64) -> U64 {
+    let slot = borrowed_slot(h_ref);
+    let base = heap_validate_slot(slot);
+    let hdr = raw_load64(base);
+    let len = u32_low(hdr);
+    if len == 0 { return fallback; }
+    let is_max = u32_high(hdr);
+    let data = base + 8u64;
+    let top = raw_load64(data);
+    let rem = len - 1;
+    raw_store32(base, rem);
+    if rem > 0 {
+        let last = raw_load64(data + (u32_pair(rem, 0) << 3));
+        var hole = 0u32;
+        if is_max == 0 {
+            while true {
+                let first = (hole << 2) + 1;
+                if first >= rem { break; }
+                let c0 = data + (u32_pair(first, 0) << 3);
+                var best = first;
+                var best_val = raw_load64(c0);
+                if first + 4 <= rem {
+                    let v1 = raw_load64(c0 + 8);
+                    if v1 < best_val { best = first + 1; best_val = v1; }
+                    let v2 = raw_load64(c0 + 16);
+                    if v2 < best_val { best = first + 2; best_val = v2; }
+                    let v3 = raw_load64(c0 + 24);
+                    if v3 < best_val { best = first + 3; best_val = v3; }
+                } else {
+                    var c = first + 1;
+                    while c < rem {
+                        let cv = raw_load64(data + (u32_pair(c, 0) << 3));
+                        if cv < best_val { best = c; best_val = cv; }
+                        c = c + 1;
+                    }
+                }
+                if last <= best_val { break; }
+                raw_store64(data + (u32_pair(hole, 0) << 3), best_val);
+                hole = best;
+            }
+        } else {
+            while true {
+                let first = (hole << 2) + 1;
+                if first >= rem { break; }
+                let c0 = data + (u32_pair(first, 0) << 3);
+                var best = first;
+                var best_val = raw_load64(c0);
+                if first + 4 <= rem {
+                    let v1 = raw_load64(c0 + 8);
+                    if v1 > best_val { best = first + 1; best_val = v1; }
+                    let v2 = raw_load64(c0 + 16);
+                    if v2 > best_val { best = first + 2; best_val = v2; }
+                    let v3 = raw_load64(c0 + 24);
+                    if v3 > best_val { best = first + 3; best_val = v3; }
+                } else {
+                    var c = first + 1;
+                    while c < rem {
+                        let cv = raw_load64(data + (u32_pair(c, 0) << 3));
+                        if cv > best_val { best = c; best_val = cv; }
+                        c = c + 1;
+                    }
+                }
+                if last >= best_val { break; }
+                raw_store64(data + (u32_pair(hole, 0) << 3), best_val);
+                hole = best;
+            }
+        }
+        raw_store64(data + (u32_pair(hole, 0) << 3), last);
+    }
+    top
+}
+
+export fn ds_heap_push_pop(h_ref: U64, value: U64) -> U64 {
+    let slot = borrowed_slot(h_ref);
+    let base = heap_validate_slot(slot);
+    let hdr = raw_load64(base);
+    let len = u32_low(hdr);
+    if len == 0 { return value; }
+    let is_max = u32_high(hdr);
+    let data = base + 8u64;
+    let top = raw_load64(data);
+    if is_max == 0 {
+        if value <= top { return value; }
+        heap_sift_down_min(data, len, 0, value);
+    } else {
+        if value >= top { return value; }
+        heap_sift_down_max(data, len, 0, value);
+    }
+    top
+}
+
+export fn ds_heap_replace(h_ref: U64, value: U64, fallback: U64) -> U64 {
+    let slot = borrowed_slot(h_ref);
+    let base = heap_validate_slot(slot);
+    let hdr = raw_load64(base);
+    let len = u32_low(hdr);
+    if len == 0 {
+        ds_heap_push(h_ref, value);
+        return fallback;
+    }
+    let is_max = u32_high(hdr);
+    let data = base + 8u64;
+    let top = raw_load64(data);
+    if is_max == 0 { heap_sift_down_min(data, len, 0, value); }
+    else { heap_sift_down_max(data, len, 0, value); }
+    top
+}
+
+export fn ds_heap_from_array(h_ref: U64, src_ref: U64, is_max: U32) -> U32 {
+    let slot = borrowed_slot(h_ref);
+    let src = borrowed_slot(src_ref);
+    let len = raw_load32(src) >> 1;
+    if len > 268435454u32 { checked_trap(3); }
+    let words = 2u32 + (len << 1);
+    grow_slot(slot, words);
+    let base = raw_load64(slot + 16);
+    let data = base + 8u64;
+    if len > 0 {
+        memmove(data, raw_load64(src + 16), u32_pair(len, 0) << 3);
+        // Floyd bottom-up O(N) 4-ary heapify: last internal node is (len - 2) / 4.
+        if len > 1 {
+            var i = ((len - 2) >> 2) + 1;
+            while i > 0 {
+                i = i - 1;
+                let v = raw_load64(data + (u32_pair(i, 0) << 3));
+                if is_max == 0 { heap_sift_down_min(data, len, i, v); }
+                else { heap_sift_down_max(data, len, i, v); }
+            }
+        }
+    }
+    raw_store64(base, u32_pair(len, is_max));
+    raw_store32(slot, words);
+    len
+}
+
+// ============================================================================
+// 3. FLAT-POOL ORDER-16 B-TREE (ds_btree_*)
+// Minimum degree T = 8 -> MIN_KEYS = 7, MAX_KEYS = 15, MAX_CHILDREN = 16.
+// Layout inside single Array<U64>:
+//   [0..32)    : Header (4 U64)
+//     +0  : u32_pair(root, len)       (root = col_nil32() if empty)
+//     +8  : u32_pair(node_count, node_cap)
+//     +16 : u32_pair(free_head, height)
+//     +24 : reserved
+//   [32..128)  : Inline 12-level range traversal stack (12 * U64 = u32_pair(node, idx))
+//   [128..end) : Flat node pool (each node = 312 bytes = 39 U64):
+//     +0   : u32_pair(n_keys, is_leaf)
+//     +8   : keys[15]     (120 bytes)
+//     +128 : vals[15]     (120 bytes)
+//     +248 : children[16] (64 bytes, U32 node indices)
+// ============================================================================
+
+fn bt_node_addr(base: Address, node: U32) -> Address {
+    base + 128u64 + u32_pair(node, 0) * 312u64
+}
+
+fn btree_validate_slot(slot: Address) -> Address {
+    let avail = u32_pair(raw_load32(slot), 0) << 2;
+    if avail < 128u64 { checked_trap(11); }
+    let base = raw_load64(slot + 16);
+    let root_id = raw_load32(base);
+    let node_count = raw_load32(base + 8);
+    let node_cap = raw_load32(base + 12);
+    let free_head = raw_load32(base + 16);
+    if node_cap > 4194304u32 || node_count > node_cap { checked_trap(11); }
+    if 128u64 + u32_pair(node_cap, 0) * 312u64 > avail { checked_trap(11); }
+    if root_id != 4294967295u32 && root_id >= node_count { checked_trap(11); }
+    if free_head != 4294967295u32 && free_head >= node_count { checked_trap(11); }
+    base
+}
+
+fn bt_key(naddr: Address, i: U32) -> U64 { raw_load64(naddr + 8u64 + (u32_pair(i, 0) << 3)) }
+fn bt_set_key(naddr: Address, i: U32, v: U64) -> Unit { raw_store64(naddr + 8u64 + (u32_pair(i, 0) << 3), v); }
+fn bt_val(naddr: Address, i: U32) -> U64 { raw_load64(naddr + 128u64 + (u32_pair(i, 0) << 3)) }
+fn bt_set_val(naddr: Address, i: U32, v: U64) -> Unit { raw_store64(naddr + 128u64 + (u32_pair(i, 0) << 3), v); }
+fn bt_child(naddr: Address, i: U32) -> U32 { raw_load32(naddr + 248u64 + (u32_pair(i, 0) << 2)) }
+fn bt_set_child(naddr: Address, i: U32, c: U32) -> Unit { raw_store32(naddr + 248u64 + (u32_pair(i, 0) << 2), c); }
+
+// Binary search within 0..n keys of a node (n <= 15). Returns first index with key[i] >= target.
+fn bt_search_node(naddr: Address, n: U32, target: U64) -> U32 {
+    var lo = 0u32;
+    var hi = n;
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        if bt_key(naddr, mid) < target { lo = mid + 1; } else { hi = mid; }
+    }
+    lo
+}
+
+fn bt_ensure_node_cap(slot: Address, needed_nodes: U32) -> Unit {
+    let base = raw_load64(slot + 16);
+    var cap = raw_load32(base + 12);
+    if needed_nodes <= cap { return; }
+    if cap < 8 { cap = 8; }
+    while cap < needed_nodes {
+        if cap >= 4194304u32 { checked_trap(3); }
+        cap = cap << 1;
+    }
+    let total_bytes = 128u64 + u32_pair(cap, 0) * 312u64;
+    let words = col_bytes_to_u32_words_even(total_bytes);
+    grow_slot(slot, words);
+    let nbase = raw_load64(slot + 16);
+    raw_store32(nbase + 12, cap);
+    raw_store32(slot, words);
+}
+
+fn bt_alloc_node(slot: Address, is_leaf: U32) -> U32 {
+    var base = raw_load64(slot + 16);
+    let count = raw_load32(base + 8);
+    let free_head = raw_load32(base + 16);
+    var node = 0u32;
+    if free_head != col_nil32() {
+        if free_head >= count { checked_trap(11); }
+        node = free_head;
+        let next_free = raw_load32(bt_node_addr(base, node));
+        if next_free != col_nil32() && next_free >= count { checked_trap(11); }
+        raw_store32(base + 16, next_free);
+    } else {
+        bt_ensure_node_cap(slot, count + 1);
+        base = raw_load64(slot + 16);
+        node = count;
+        raw_store32(base + 8, count + 1);
+    }
+    raw_store64(bt_node_addr(base, node), u32_pair(0, is_leaf));
+    node
+}
+
+fn bt_free_node(base: Address, node: U32) -> Unit {
+    let old_free = raw_load32(base + 16);
+    raw_store32(bt_node_addr(base, node), old_free);
+    raw_store32(base + 16, node);
+}
+
+// Split full child (15 keys) at parent.children[ci].
+fn bt_split_child(slot: Address, parent: U32, ci: U32) -> Unit {
+    var base = raw_load64(slot + 16);
+    let node_count = raw_load32(base + 8);
+    if parent >= node_count { checked_trap(11); }
+    let pa0 = bt_node_addr(base, parent);
+    let pn0 = raw_load32(pa0);
+    if pn0 >= 15 || ci > pn0 { checked_trap(11); }
+    let child = bt_child(pa0, ci);
+    if child >= node_count { checked_trap(11); }
+    let child_leaf = raw_load32(bt_node_addr(base, child) + 4);
+    let right = bt_alloc_node(slot, child_leaf);
+    base = raw_load64(slot + 16);
+    let pa = bt_node_addr(base, parent);
+    let la = bt_node_addr(base, child);
+    let ra = bt_node_addr(base, right);
+
+    // Move upper 7 keys/vals [8..15) to right[0..7).
+    memcpy(ra + 8u64, la + 8u64 + 64u64, 56u64);
+    memcpy(ra + 128u64, la + 128u64 + 64u64, 56u64);
+    if child_leaf == 0 {
+        // Move upper 8 children [8..16) to right[0..8).
+        memcpy(ra + 248u64, la + 248u64 + 32u64, 32u64);
+    }
+    raw_store32(ra, 7);
+    raw_store32(la, 7);
+
+    let med_k = bt_key(la, 7);
+    let med_v = bt_val(la, 7);
+
+    let pn = raw_load32(pa);
+    let shift_k = pn - ci;
+    if shift_k > 0 {
+        memmove(pa + 8u64 + (u32_pair(ci + 1, 0) << 3), pa + 8u64 + (u32_pair(ci, 0) << 3), u32_pair(shift_k, 0) << 3);
+        memmove(pa + 128u64 + (u32_pair(ci + 1, 0) << 3), pa + 128u64 + (u32_pair(ci, 0) << 3), u32_pair(shift_k, 0) << 3);
+        memmove(pa + 248u64 + (u32_pair(ci + 2, 0) << 2), pa + 248u64 + (u32_pair(ci + 1, 0) << 2), u32_pair(shift_k, 0) << 2);
+    }
+    bt_set_key(pa, ci, med_k);
+    bt_set_val(pa, ci, med_v);
+    bt_set_child(pa, ci + 1, right);
+    raw_store32(pa, pn + 1);
+}
+
+export fn ds_btree_init(t_ref: U64) -> U32 {
+    let slot = borrowed_slot(t_ref);
+    let cap = 8u32;
+    let words = col_bytes_to_u32_words_even(128u64 + u32_pair(cap, 0) * 312u64);
+    grow_slot(slot, words);
+    let base = raw_load64(slot + 16);
+    raw_store64(base, u32_pair(col_nil32(), 0));
+    raw_store64(base + 8, u32_pair(0, cap));
+    raw_store64(base + 16, u32_pair(col_nil32(), 0));
+    raw_store64(base + 24, 0);
+    raw_store32(slot, words);
+    0
+}
+
+export fn ds_btree_len(t_ref: U64) -> U32 {
+    let slot = borrowed_slot(t_ref);
+    let base = btree_validate_slot(slot);
+    raw_load32(base + 4)
+}
+
+export fn ds_btree_clear(t_ref: U64) -> U32 {
+    let slot = borrowed_slot(t_ref);
+    let base = btree_validate_slot(slot);
+    let cap = raw_load32(base + 12);
+    raw_store64(base, u32_pair(col_nil32(), 0));
+    raw_store64(base + 8, u32_pair(0, cap));
+    raw_store64(base + 16, u32_pair(col_nil32(), 0));
+    0
+}
+
+export fn ds_btree_get(t_ref: U64, key: U64, fallback: U64) -> U64 {
+    let slot = borrowed_slot(t_ref);
+    let base = btree_validate_slot(slot);
+    let node_count = raw_load32(base + 8);
+    let pool = base + 128u64;
+    var cur = raw_load32(base);
+    var steps = 0u32;
+    while cur != 4294967295u32 {
+        if cur >= node_count || steps >= 12 { checked_trap(11); }
+        let na = pool + u32_pair(cur, 0) * 312u64;
+        let hdr = raw_load64(na);
+        let n = u32_low(hdr);
+        let is_leaf = u32_high(hdr);
+        if n > 15 { checked_trap(11); }
+        let kbase = na + 8u64;
+        var lo = 0u32;
+        var hi = n;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            if raw_load64(kbase + (u32_pair(mid, 0) << 3)) < key { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < n && raw_load64(kbase + (u32_pair(lo, 0) << 3)) == key {
+            return raw_load64(na + 128u64 + (u32_pair(lo, 0) << 3));
+        }
+        if is_leaf != 0 { return fallback; }
+        cur = raw_load32(na + 248u64 + (u32_pair(lo, 0) << 2));
+        steps = steps + 1;
+    }
+    fallback
+}
+
+export fn ds_btree_contains(t_ref: U64, key: U64) -> Bool {
+    let slot = borrowed_slot(t_ref);
+    let base = btree_validate_slot(slot);
+    let node_count = raw_load32(base + 8);
+    let pool = base + 128u64;
+    var cur = raw_load32(base);
+    var steps = 0u32;
+    while cur != 4294967295u32 {
+        if cur >= node_count || steps >= 12 { checked_trap(11); }
+        let na = pool + u32_pair(cur, 0) * 312u64;
+        let hdr = raw_load64(na);
+        let n = u32_low(hdr);
+        let is_leaf = u32_high(hdr);
+        if n > 15 { checked_trap(11); }
+        let kbase = na + 8u64;
+        var lo = 0u32;
+        var hi = n;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            if raw_load64(kbase + (u32_pair(mid, 0) << 3)) < key { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo < n && raw_load64(kbase + (u32_pair(lo, 0) << 3)) == key { return true; }
+        if is_leaf != 0 { return false; }
+        cur = raw_load32(na + 248u64 + (u32_pair(lo, 0) << 2));
+        steps = steps + 1;
+    }
+    false
+}
+
+export fn ds_btree_put(t_ref: U64, key: U64, value: U64) -> Bool {
+    let slot = borrowed_slot(t_ref);
+    var base = btree_validate_slot(slot);
+    var root_id = raw_load32(base);
+    if root_id == 4294967295u32 {
+        root_id = bt_alloc_node(slot, 1);
+        base = raw_load64(slot + 16);
+        let ra = base + 128u64 + u32_pair(root_id, 0) * 312u64;
+        raw_store32(ra, 1);
+        raw_store64(ra + 8u64, key);
+        raw_store64(ra + 128u64, value);
+        raw_store64(base, u32_pair(root_id, 1));
+        raw_store32(base + 20, 1);
+        return true;
+    }
+
+    let root_n = raw_load32(base + 128u64 + u32_pair(root_id, 0) * 312u64);
+    if root_n > 15 { checked_trap(11); }
+    if root_n == 15 {
+        let new_root = bt_alloc_node(slot, 0);
+        base = raw_load64(slot + 16);
+        raw_store32(base + 128u64 + u32_pair(new_root, 0) * 312u64 + 248u64, root_id);
+        raw_store32(base, new_root);
+        raw_store32(base + 20, raw_load32(base + 20) + 1);
+        bt_split_child(slot, new_root, 0);
+        base = raw_load64(slot + 16);
+        root_id = new_root;
+    }
+
+    var cur = root_id;
+    var steps = 0u32;
+    while true {
+        let node_count = raw_load32(base + 8);
+        if cur >= node_count || steps >= 12 { checked_trap(11); }
+        let na = base + 128u64 + u32_pair(cur, 0) * 312u64;
+        let hdr = raw_load64(na);
+        let n = u32_low(hdr);
+        let is_leaf = u32_high(hdr);
+        if n > 15 { checked_trap(11); }
+        let kbase = na + 8u64;
+        var pos = 0u32;
+        var hi = n;
+        while pos < hi {
+            let mid = (pos + hi) >> 1;
+            if raw_load64(kbase + (u32_pair(mid, 0) << 3)) < key { pos = mid + 1; } else { hi = mid; }
+        }
+        if pos < n && raw_load64(kbase + (u32_pair(pos, 0) << 3)) == key {
+            raw_store64(na + 128u64 + (u32_pair(pos, 0) << 3), value);
+            return false;
+        }
+        if is_leaf != 0 {
+            if n >= 15 { checked_trap(11); }
+            let shift = n - pos;
+            if shift > 0 {
+                memmove(kbase + (u32_pair(pos + 1, 0) << 3), kbase + (u32_pair(pos, 0) << 3), u32_pair(shift, 0) << 3);
+                memmove(na + 128u64 + (u32_pair(pos + 1, 0) << 3), na + 128u64 + (u32_pair(pos, 0) << 3), u32_pair(shift, 0) << 3);
+            }
+            raw_store64(kbase + (u32_pair(pos, 0) << 3), key);
+            raw_store64(na + 128u64 + (u32_pair(pos, 0) << 3), value);
+            raw_store32(na, n + 1);
+            raw_store32(base + 4, raw_load32(base + 4) + 1);
+            return true;
+        }
+        var child = raw_load32(na + 248u64 + (u32_pair(pos, 0) << 2));
+        if child >= node_count { checked_trap(11); }
+        let child_n = raw_load32(base + 128u64 + u32_pair(child, 0) * 312u64);
+        if child_n > 15 { checked_trap(11); }
+        if child_n == 15 {
+            bt_split_child(slot, cur, pos);
+            base = raw_load64(slot + 16);
+            let pa = base + 128u64 + u32_pair(cur, 0) * 312u64;
+            let med = raw_load64(pa + 8u64 + (u32_pair(pos, 0) << 3));
+            if key == med {
+                raw_store64(pa + 128u64 + (u32_pair(pos, 0) << 3), value);
+                return false;
+            }
+            if key > med { pos = pos + 1; }
+            child = raw_load32(pa + 248u64 + (u32_pair(pos, 0) << 2));
+        }
+        cur = child;
+        steps = steps + 1;
+    }
+    false
+}
+
+// Merge parent.children[ci], parent.key[ci], and parent.children[ci + 1] into left child (7 + 1 + 7 = 15).
+fn bt_merge_children(base: Address, parent: U32, ci: U32, node_count: U32) -> U32 {
+    if parent >= node_count { checked_trap(11); }
+    let pa = bt_node_addr(base, parent);
+    let pn = raw_load32(pa);
+    if pn == 0 || pn > 15 || ci >= pn { checked_trap(11); }
+    let left = bt_child(pa, ci);
+    let right = bt_child(pa, ci + 1);
+    if left >= node_count || right >= node_count { checked_trap(11); }
+    let la = bt_node_addr(base, left);
+    let ra = bt_node_addr(base, right);
+    let ln = raw_load32(la);
+    let rn = raw_load32(ra);
+    if ln > 14 || rn > 14 || ln + 1 + rn > 15 { checked_trap(11); }
+    let is_leaf = raw_load32(la + 4);
+
+    bt_set_key(la, ln, bt_key(pa, ci));
+    bt_set_val(la, ln, bt_val(pa, ci));
+    memcpy(la + 8u64 + (u32_pair(ln + 1, 0) << 3), ra + 8u64, u32_pair(rn, 0) << 3);
+    memcpy(la + 128u64 + (u32_pair(ln + 1, 0) << 3), ra + 128u64, u32_pair(rn, 0) << 3);
+    if is_leaf == 0 {
+        memcpy(la + 248u64 + (u32_pair(ln + 1, 0) << 2), ra + 248u64, u32_pair(rn + 1, 0) << 2);
+    }
+    raw_store32(la, ln + 1 + rn);
+
+    let tail = pn - 1 - ci;
+    if tail > 0 {
+        memmove(pa + 8u64 + (u32_pair(ci, 0) << 3), pa + 8u64 + (u32_pair(ci + 1, 0) << 3), u32_pair(tail, 0) << 3);
+        memmove(pa + 128u64 + (u32_pair(ci, 0) << 3), pa + 128u64 + (u32_pair(ci + 1, 0) << 3), u32_pair(tail, 0) << 3);
+        memmove(pa + 248u64 + (u32_pair(ci + 1, 0) << 2), pa + 248u64 + (u32_pair(ci + 2, 0) << 2), u32_pair(tail, 0) << 2);
+    }
+    raw_store32(pa, pn - 1);
+    bt_free_node(base, right);
+    left
+}
+
+// Ensure child at parent.children[ci] has >= 8 keys by borrowing or merging. Returns chosen child node.
+fn bt_ensure_child_rich(base: Address, parent: U32, ci: U32, node_count: U32) -> U32 {
+    if parent >= node_count { checked_trap(11); }
+    let pa = bt_node_addr(base, parent);
+    let pn = raw_load32(pa);
+    if pn == 0 || pn > 15 || ci > pn { checked_trap(11); }
+    let child = bt_child(pa, ci);
+    if child >= node_count { checked_trap(11); }
+    let ca = bt_node_addr(base, child);
+    let cn = raw_load32(ca);
+    if cn > 15 { checked_trap(11); }
+    if cn >= 8 { return child; }
+
+    // Borrow from left sibling if available and >= 8 keys.
+    if ci > 0 {
+        let left = bt_child(pa, ci - 1);
+        if left >= node_count { checked_trap(11); }
+        let la = bt_node_addr(base, left);
+        let ln = raw_load32(la);
+        if ln > 15 { checked_trap(11); }
+        if ln >= 8 {
+            let is_leaf = raw_load32(ca + 4);
+            memmove(ca + 8u64 + 8u64, ca + 8u64, u32_pair(cn, 0) << 3);
+            memmove(ca + 128u64 + 8u64, ca + 128u64, u32_pair(cn, 0) << 3);
+            if is_leaf == 0 {
+                memmove(ca + 248u64 + 4u64, ca + 248u64, u32_pair(cn + 1, 0) << 2);
+                bt_set_child(ca, 0, bt_child(la, ln));
+            }
+            bt_set_key(ca, 0, bt_key(pa, ci - 1));
+            bt_set_val(ca, 0, bt_val(pa, ci - 1));
+            bt_set_key(pa, ci - 1, bt_key(la, ln - 1));
+            bt_set_val(pa, ci - 1, bt_val(la, ln - 1));
+            raw_store32(ca, cn + 1);
+            raw_store32(la, ln - 1);
+            return child;
+        }
+    }
+
+    // Borrow from right sibling if available and >= 8 keys.
+    if ci < pn {
+        let right = bt_child(pa, ci + 1);
+        if right >= node_count { checked_trap(11); }
+        let ra = bt_node_addr(base, right);
+        let rn = raw_load32(ra);
+        if rn > 15 { checked_trap(11); }
+        if rn >= 8 {
+            let is_leaf = raw_load32(ca + 4);
+            bt_set_key(ca, cn, bt_key(pa, ci));
+            bt_set_val(ca, cn, bt_val(pa, ci));
+            if is_leaf == 0 { bt_set_child(ca, cn + 1, bt_child(ra, 0)); }
+            bt_set_key(pa, ci, bt_key(ra, 0));
+            bt_set_val(pa, ci, bt_val(ra, 0));
+            memmove(ra + 8u64, ra + 8u64 + 8u64, u32_pair(rn - 1, 0) << 3);
+            memmove(ra + 128u64, ra + 128u64 + 8u64, u32_pair(rn - 1, 0) << 3);
+            if is_leaf == 0 {
+                memmove(ra + 248u64, ra + 248u64 + 4u64, u32_pair(rn, 0) << 2);
+            }
+            raw_store32(ca, cn + 1);
+            raw_store32(ra, rn - 1);
+            return child;
+        }
+    }
+
+    // Merge with a sibling.
+    if ci < pn { bt_merge_children(base, parent, ci, node_count) }
+    else { bt_merge_children(base, parent, ci - 1, node_count) }
+}
+
+fn bt_shrink_root_if_empty(base: Address, node_count: U32) -> Unit {
+    let root_id = raw_load32(base);
+    if root_id == col_nil32() { return; }
+    if root_id >= node_count { checked_trap(11); }
+    let ra = bt_node_addr(base, root_id);
+    if raw_load32(ra) == 0 {
+        let is_leaf = raw_load32(ra + 4);
+        if is_leaf != 0 {
+            bt_free_node(base, root_id);
+            raw_store32(base, col_nil32());
+            raw_store32(base + 20, 0);
+        } else {
+            let next_root = bt_child(ra, 0);
+            if next_root >= node_count { checked_trap(11); }
+            bt_free_node(base, root_id);
+            raw_store32(base, next_root);
+            let h = raw_load32(base + 20);
+            if h > 0 { raw_store32(base + 20, h - 1); }
+        }
+    }
+}
+
+export fn ds_btree_remove(t_ref: U64, key: U64) -> Bool {
+    let slot = borrowed_slot(t_ref);
+    let base = btree_validate_slot(slot);
+    let node_count = raw_load32(base + 8);
+    var cur = raw_load32(base);
+    if cur == col_nil32() { return false; }
+
+    var target = key;
+    var removed = false;
+    var steps = 0u32;
+    while true {
+        if cur >= node_count || steps >= 12 { checked_trap(11); }
+        let na = bt_node_addr(base, cur);
+        let hdr = raw_load64(na);
+        let n = u32_low(hdr);
+        let is_leaf = u32_high(hdr);
+        if n > 15 { checked_trap(11); }
+        let pos = bt_search_node(na, n, target);
+
+        if pos < n && bt_key(na, pos) == target {
+            if is_leaf != 0 {
+                let tail = n - 1 - pos;
+                if tail > 0 {
+                    memmove(na + 8u64 + (u32_pair(pos, 0) << 3), na + 8u64 + (u32_pair(pos + 1, 0) << 3), u32_pair(tail, 0) << 3);
+                    memmove(na + 128u64 + (u32_pair(pos, 0) << 3), na + 128u64 + (u32_pair(pos + 1, 0) << 3), u32_pair(tail, 0) << 3);
+                }
+                raw_store32(na, n - 1);
+                removed = true;
+                break;
+            }
+            // Internal node match.
+            let left = bt_child(na, pos);
+            let right = bt_child(na, pos + 1);
+            if left >= node_count || right >= node_count { checked_trap(11); }
+            let ln = raw_load32(bt_node_addr(base, left));
+            let rn = raw_load32(bt_node_addr(base, right));
+            if ln > 15 || rn > 15 { checked_trap(11); }
+            if ln >= 8 {
+                // Find predecessor (rightmost key in left subtree).
+                var p = left;
+                var d = 0u32;
+                while true {
+                    if p >= node_count || d >= 12 { checked_trap(11); }
+                    let pa = bt_node_addr(base, p);
+                    let pn = raw_load32(pa);
+                    if pn == 0 || pn > 15 { checked_trap(11); }
+                    if raw_load32(pa + 4) != 0 {
+                        let pk = bt_key(pa, pn - 1);
+                        let pv = bt_val(pa, pn - 1);
+                        bt_set_key(na, pos, pk);
+                        bt_set_val(na, pos, pv);
+                        target = pk;
+                        break;
+                    }
+                    p = bt_child(pa, pn);
+                    d = d + 1;
+                }
+                cur = left;
+            } else if rn >= 8 {
+                // Find successor (leftmost key in right subtree).
+                var s = right;
+                var d = 0u32;
+                while true {
+                    if s >= node_count || d >= 12 { checked_trap(11); }
+                    let sa = bt_node_addr(base, s);
+                    let sn = raw_load32(sa);
+                    if sn == 0 || sn > 15 { checked_trap(11); }
+                    if raw_load32(sa + 4) != 0 {
+                        let sk = bt_key(sa, 0);
+                        let sv = bt_val(sa, 0);
+                        bt_set_key(na, pos, sk);
+                        bt_set_val(na, pos, sv);
+                        target = sk;
+                        break;
+                    }
+                    s = bt_child(sa, 0);
+                    d = d + 1;
+                }
+                cur = right;
+            } else {
+                // Both children have 7 keys: merge left + key + right and descend.
+                cur = bt_merge_children(base, cur, pos, node_count);
+            }
+        } else {
+            if is_leaf != 0 { break; }
+            cur = bt_ensure_child_rich(base, cur, pos, node_count);
+        }
+        steps = steps + 1;
+    }
+
+    if removed {
+        let old_len = raw_load32(base + 4);
+        if old_len > 0 { raw_store32(base + 4, old_len - 1); }
+        bt_shrink_root_if_empty(base, node_count);
+    } else {
+        bt_shrink_root_if_empty(base, node_count);
+    }
+    removed
+}
+
+// Mode: 0 = min, 1 = max, 2 = lower_bound (>= key), 3 = upper_bound (> key).
+// Returns u32_pair(node, idx) or col_all_ones64() if none.
+export fn ds_btree_seek(t_ref: U64, key: U64, mode: U32) -> U64 {
+    let slot = borrowed_slot(t_ref);
+    let base = btree_validate_slot(slot);
+    let node_count = raw_load32(base + 8);
+    var cur = raw_load32(base);
+    if cur == col_nil32() { return col_all_ones64(); }
+
+    if mode == 0 {
+        var steps = 0u32;
+        while true {
+            if cur >= node_count || steps >= 12 { checked_trap(11); }
+            let na = bt_node_addr(base, cur);
+            let n = raw_load32(na);
+            if n == 0 || n > 15 { checked_trap(11); }
+            if raw_load32(na + 4) != 0 { return u32_pair(cur, 0); }
+            cur = bt_child(na, 0);
+            steps = steps + 1;
+        }
+    }
+    if mode == 1 {
+        var steps = 0u32;
+        while true {
+            if cur >= node_count || steps >= 12 { checked_trap(11); }
+            let na = bt_node_addr(base, cur);
+            let n = raw_load32(na);
+            if n == 0 || n > 15 { checked_trap(11); }
+            if raw_load32(na + 4) != 0 { return u32_pair(cur, n - 1); }
+            cur = bt_child(na, n);
+            steps = steps + 1;
+        }
+    }
+
+    var best = col_all_ones64();
+    var steps = 0u32;
+    while cur != col_nil32() {
+        if cur >= node_count || steps >= 12 { checked_trap(11); }
+        let na = bt_node_addr(base, cur);
+        let hdr = raw_load64(na);
+        let n = u32_low(hdr);
+        let is_leaf = u32_high(hdr);
+        if n > 15 { checked_trap(11); }
+        var pos = bt_search_node(na, n, key);
+        if mode == 3 && pos < n && bt_key(na, pos) == key { pos = pos + 1; }
+        if pos < n {
+            best = u32_pair(cur, pos);
+            if mode == 2 && bt_key(na, pos) == key { return best; }
+        }
+        if is_leaf != 0 { break; }
+        cur = bt_child(na, pos);
+        steps = steps + 1;
+    }
+    best
+}
+
+export fn ds_btree_handle_key(t_ref: U64, handle: U64) -> U64 {
+    let slot = borrowed_slot(t_ref);
+    let base = btree_validate_slot(slot);
+    let node = u32_low(handle);
+    let idx = u32_high(handle);
+    if node >= raw_load32(base + 8) { checked_trap(11); }
+    let na = bt_node_addr(base, node);
+    let n = raw_load32(na);
+    if n > 15 || idx >= n { checked_trap(11); }
+    bt_key(na, idx)
+}
+
+export fn ds_btree_handle_val(t_ref: U64, handle: U64) -> U64 {
+    let slot = borrowed_slot(t_ref);
+    let base = btree_validate_slot(slot);
+    let node = u32_low(handle);
+    let idx = u32_high(handle);
+    if node >= raw_load32(base + 8) { checked_trap(11); }
+    let na = bt_node_addr(base, node);
+    let n = raw_load32(na);
+    if n > 15 || idx >= n { checked_trap(11); }
+    bt_val(na, idx)
+}
+
+// Bounds mask: low 4 bits = lo_kind (0=unbounded, 1=included, 2=excluded),
+//              high 4 bits = hi_kind (0=unbounded, 1=included, 2=excluded).
+// Appends matching keys to out_keys (and vals to out_vals when out_vals != 0).
+fn bt_range_impl(t_ref: U64, bounds: U32, lo_key: U64, hi_key: U64, out_k_ref: U64, out_v_ref: U64) -> U32 {
+    let slot = borrowed_slot(t_ref);
+    var base = btree_validate_slot(slot);
+    let kslot = borrowed_slot(out_k_ref);
+    if kslot == slot { checked_trap(11); }
+    let has_vals = out_v_ref != 0;
+    let vslot = if has_vals { borrowed_slot(out_v_ref) } else { 0u64 };
+    if has_vals && vslot == slot { checked_trap(11); }
+    let lo_kind = bounds & 15;
+    let hi_kind = (bounds >> 4) & 15;
+    if lo_kind != 0 && hi_kind != 0 {
+        if lo_key > hi_key { return 0; }
+        if lo_key == hi_key && (lo_kind == 2 || hi_kind == 2) { return 0; }
+    }
+
+    let node_count = raw_load32(base + 8);
+    let root_id = raw_load32(base);
+    if root_id == col_nil32() { return 0; }
+
+    // Descend to lower bound using inline 12-level stack at base + 32.
+    var sp = 0u32;
+    var cur = root_id;
+    while true {
+        if cur >= node_count || sp >= 12 { checked_trap(11); }
+        let na = bt_node_addr(base, cur);
+        let hdr = raw_load64(na);
+        let n = u32_low(hdr);
+        let is_leaf = u32_high(hdr);
+        if n > 15 { checked_trap(11); }
+        var pos = 0u32;
+        if lo_kind != 0 {
+            pos = bt_search_node(na, n, lo_key);
+            if lo_kind == 2 && pos < n && bt_key(na, pos) == lo_key { pos = pos + 1; }
+        }
+        raw_store64(base + 32u64 + (u32_pair(sp, 0) << 3), u32_pair(cur, pos));
+        sp = sp + 1;
+        if is_leaf != 0 { break; }
+        if lo_kind == 1 && pos < n && bt_key(na, pos) == lo_key { break; }
+        cur = bt_child(na, pos);
+    }
+
+    let max_emit = node_count * 15u32;
+    var emitted = 0u32;
+    while sp > 0 {
+        let top = raw_load64(base + 32u64 + (u32_pair(sp - 1, 0) << 3));
+        let node = u32_low(top);
+        let idx = u32_high(top);
+        if node >= node_count { checked_trap(11); }
+        let na = bt_node_addr(base, node);
+        let hdr = raw_load64(na);
+        let n = u32_low(hdr);
+        let is_leaf = u32_high(hdr);
+        if n > 15 { checked_trap(11); }
+        if idx >= n {
+            sp = sp - 1;
+            continue;
+        }
+        if emitted >= max_emit { checked_trap(11); }
+        let k = bt_key(na, idx);
+        if hi_kind == 1 && k > hi_key { break; }
+        if hi_kind == 2 && k >= hi_key { break; }
+        let v = bt_val(na, idx);
+
+        // Append key (and value if requested).
+        let kw = raw_load32(kslot);
+        if kw + 2 > raw_load32(kslot + 12) { grow_slot(kslot, kw + 2); }
+        raw_store64(raw_load64(kslot + 16) + word_bytes(kw), k);
+        raw_store32(kslot, kw + 2);
+        if has_vals {
+            let vw = raw_load32(vslot);
+            if vw + 2 > raw_load32(vslot + 12) { grow_slot(vslot, vw + 2); }
+            raw_store64(raw_load64(vslot + 16) + word_bytes(vw), v);
+            raw_store32(vslot, vw + 2);
+        }
+        emitted = emitted + 1;
+
+        // Advance cursor: next key in this node, and if internal, descend left edge of right child.
+        base = raw_load64(slot + 16);
+        raw_store64(base + 32u64 + (u32_pair(sp - 1, 0) << 3), u32_pair(node, idx + 1));
+        if is_leaf == 0 {
+            var child = bt_child(bt_node_addr(base, node), idx + 1);
+            while true {
+                if child >= node_count || sp >= 12 { checked_trap(11); }
+                raw_store64(base + 32u64 + (u32_pair(sp, 0) << 3), u32_pair(child, 0));
+                sp = sp + 1;
+                let ca = bt_node_addr(base, child);
+                if raw_load32(ca + 4) != 0 { break; }
+                child = bt_child(ca, 0);
+            }
+        }
+    }
+    emitted
+}
+
+export fn ds_btree_range_keys(t_ref: U64, bounds: U32, lo_key: U64, hi_key: U64, out_k_ref: U64) -> U32 {
+    bt_range_impl(t_ref, bounds, lo_key, hi_key, out_k_ref, 0)
+}
+
+export fn ds_btree_range_entries(t_ref: U64, bounds: U32, lo_key: U64, hi_key: U64, out_k_ref: U64, out_v_ref: U64) -> U32 {
+    bt_range_impl(t_ref, bounds, lo_key, hi_key, out_k_ref, out_v_ref)
+}
+
+// ============================================================================
+// 4. DISJOINT SET UNION / UNION-FIND (ds_dsu_*)
+// Layout inside single Array<U64>:
+//   [0..8)          : u32_pair(count, components)
+//   [8 .. 8 + 8*n)  : entry[i] = u32_pair(parent_i, size_i)
+// ============================================================================
+
+fn dsu_validate_slot(slot: Address) -> Address {
+    let qwords = raw_load32(slot) >> 1;
+    if qwords < 1 { checked_trap(11); }
+    let base = raw_load64(slot + 16);
+    let count = raw_load32(base);
+    if count > qwords - 1 { checked_trap(11); }
+    base
+}
+
+export fn ds_dsu_init(d_ref: U64, count: U32) -> U32 {
+    let slot = borrowed_slot(d_ref);
+    if count > 268435454u32 { checked_trap(3); }
+    let words = 2u32 + (count << 1);
+    grow_slot(slot, words);
+    let base = raw_load64(slot + 16);
+    raw_store64(base, u32_pair(count, count));
+    var i = 0u32;
+    var at = base + 8u64;
+    while i < count {
+        raw_store64(at, u32_pair(i, 1));
+        at = at + 8;
+        i = i + 1;
+    }
+    raw_store32(slot, words);
+    count
+}
+
+fn dsu_find_root(data: Address, start: U32, count: U32) -> U32 {
+    var x = start;
+    var steps = 0u32;
+    while true {
+        if steps >= count { checked_trap(11); }
+        let p = raw_load32(data + (u32_pair(x, 0) << 3));
+        if p == x { return x; }
+        if p >= count { checked_trap(11); }
+        let gp = raw_load32(data + (u32_pair(p, 0) << 3));
+        if gp >= count { checked_trap(11); }
+        if gp != p { raw_store32(data + (u32_pair(x, 0) << 3), gp); }
+        x = gp;
+        steps = steps + 1;
+    }
+    x
+}
+
+export fn ds_dsu_find(d_ref: U64, x: U32) -> U32 {
+    let slot = borrowed_slot(d_ref);
+    let base = dsu_validate_slot(slot);
+    let count = raw_load32(base);
+    if x >= count { checked_trap(11); }
+    let data = base + 8u64;
+    var cur = x;
+    var steps = 0u32;
+    while true {
+        if steps >= count { checked_trap(11); }
+        let p = raw_load32(data + (u32_pair(cur, 0) << 3));
+        if p == cur { return cur; }
+        if p >= count { checked_trap(11); }
+        let gp = raw_load32(data + (u32_pair(p, 0) << 3));
+        if gp >= count { checked_trap(11); }
+        if gp != p { raw_store32(data + (u32_pair(cur, 0) << 3), gp); }
+        cur = gp;
+        steps = steps + 1;
+    }
+    cur
+}
+
+export fn ds_dsu_union(d_ref: U64, a: U32, b: U32) -> Bool {
+    let slot = borrowed_slot(d_ref);
+    let base = dsu_validate_slot(slot);
+    let count = raw_load32(base);
+    if a >= count || b >= count { checked_trap(11); }
+    let data = base + 8u64;
+    var ra = a;
+    var steps_a = 0u32;
+    while true {
+        if steps_a >= count { checked_trap(11); }
+        let p = raw_load32(data + (u32_pair(ra, 0) << 3));
+        if p == ra { break; }
+        if p >= count { checked_trap(11); }
+        let gp = raw_load32(data + (u32_pair(p, 0) << 3));
+        if gp >= count { checked_trap(11); }
+        if gp != p { raw_store32(data + (u32_pair(ra, 0) << 3), gp); }
+        ra = gp;
+        steps_a = steps_a + 1;
+    }
+    var rb = b;
+    var steps_b = 0u32;
+    while true {
+        if steps_b >= count { checked_trap(11); }
+        let p = raw_load32(data + (u32_pair(rb, 0) << 3));
+        if p == rb { break; }
+        if p >= count { checked_trap(11); }
+        let gp = raw_load32(data + (u32_pair(p, 0) << 3));
+        if gp >= count { checked_trap(11); }
+        if gp != p { raw_store32(data + (u32_pair(rb, 0) << 3), gp); }
+        rb = gp;
+        steps_b = steps_b + 1;
+    }
+    if ra == rb { return false; }
+    let sa = raw_load32(data + (u32_pair(ra, 0) << 3) + 4);
+    let sb = raw_load32(data + (u32_pair(rb, 0) << 3) + 4);
+    if sa < sb {
+        let tmp = ra;
+        ra = rb;
+        rb = tmp;
+    }
+    raw_store32(data + (u32_pair(rb, 0) << 3), ra);
+    raw_store32(data + (u32_pair(ra, 0) << 3) + 4, sa + sb);
+    let comps = raw_load32(base + 4);
+    if comps > 0 { raw_store32(base + 4, comps - 1); }
+    true
+}
+
+export fn ds_dsu_connected(d_ref: U64, a: U32, b: U32) -> Bool {
+    let slot = borrowed_slot(d_ref);
+    let base = dsu_validate_slot(slot);
+    let count = raw_load32(base);
+    if a >= count || b >= count { checked_trap(11); }
+    let data = base + 8u64;
+    var ra = a;
+    var steps_a = 0u32;
+    while true {
+        if steps_a >= count { checked_trap(11); }
+        let p = raw_load32(data + (u32_pair(ra, 0) << 3));
+        if p == ra { break; }
+        if p >= count { checked_trap(11); }
+        let gp = raw_load32(data + (u32_pair(p, 0) << 3));
+        if gp >= count { checked_trap(11); }
+        if gp != p { raw_store32(data + (u32_pair(ra, 0) << 3), gp); }
+        ra = gp;
+        steps_a = steps_a + 1;
+    }
+    var rb = b;
+    var steps_b = 0u32;
+    while true {
+        if steps_b >= count { checked_trap(11); }
+        let p = raw_load32(data + (u32_pair(rb, 0) << 3));
+        if p == rb { break; }
+        if p >= count { checked_trap(11); }
+        let gp = raw_load32(data + (u32_pair(p, 0) << 3));
+        if gp >= count { checked_trap(11); }
+        if gp != p { raw_store32(data + (u32_pair(rb, 0) << 3), gp); }
+        rb = gp;
+        steps_b = steps_b + 1;
+    }
+    ra == rb
+}
+
+export fn ds_dsu_comp_size(d_ref: U64, x: U32) -> U32 {
+    let slot = borrowed_slot(d_ref);
+    let base = dsu_validate_slot(slot);
+    let count = raw_load32(base);
+    if x >= count { checked_trap(11); }
+    let data = base + 8u64;
+    let r = dsu_find_root(data, x, count);
+    raw_load32(data + (u32_pair(r, 0) << 3) + 4)
+}
+
+export fn ds_dsu_components(d_ref: U64) -> U32 {
+    let slot = borrowed_slot(d_ref);
+    let base = dsu_validate_slot(slot);
+    raw_load32(base + 4)
+}
+
+export fn ds_dsu_len(d_ref: U64) -> U32 {
+    let slot = borrowed_slot(d_ref);
+    let base = dsu_validate_slot(slot);
+    raw_load32(base)
+}
+
+export fn ds_dsu_add(d_ref: U64) -> U32 {
+    let slot = borrowed_slot(d_ref);
+    var base = dsu_validate_slot(slot);
+    let hdr = raw_load64(base);
+    let count = u32_low(hdr);
+    let comps = u32_high(hdr);
+    if count >= 268435454u32 { checked_trap(3); }
+    let need_words = 2u32 + ((count + 1) << 1);
+    grow_slot(slot, need_words);
+    base = raw_load64(slot + 16);
+    raw_store64(base + 8u64 + (u32_pair(count, 0) << 3), u32_pair(count, 1));
+    raw_store64(base, u32_pair(count + 1, comps + 1));
+    raw_store32(slot, need_words);
+    count
+}
+
+export fn ds_dsu_reset(d_ref: U64) -> U32 {
+    let slot = borrowed_slot(d_ref);
+    let base = dsu_validate_slot(slot);
+    let count = raw_load32(base);
+    ds_dsu_init(d_ref, count)
+}
+
+// ============================================================================
+// 5. FENWICK TREE / BINARY INDEXED TREE (ds_fenwick_*)
+// Layout inside single Array<I64>:
+//   slot[0]      : n (U64 length)
+//   slot[1..=n]  : 1-indexed BIT tree sums (I64 bit patterns)
+// ============================================================================
+
+fn fenwick_validate_slot(slot: Address) -> Address {
+    let qwords = raw_load32(slot) >> 1;
+    if qwords < 1 { checked_trap(11); }
+    let base = raw_load64(slot + 16);
+    let n = raw_load32(base);
+    if n > 268435454u32 || n > qwords - 1 { checked_trap(11); }
+    base
+}
+
+export fn ds_fenwick_init(f_ref: U64, n: U32) -> U32 {
+    let slot = borrowed_slot(f_ref);
+    if n > 268435454u32 { checked_trap(3); }
+    let words = 2u32 + (n << 1);
+    grow_slot(slot, words);
+    let base = raw_load64(slot + 16);
+    raw_store64(base, u32_pair(n, 0));
+    if n > 0 { memset(base + 8u64, 0, u32_pair(n, 0) << 3); }
+    raw_store32(slot, words);
+    n
+}
+
+export fn ds_fenwick_from_array(f_ref: U64, src_ref: U64) -> U32 {
+    let slot = borrowed_slot(f_ref);
+    let src = borrowed_slot(src_ref);
+    let n = raw_load32(src) >> 1;
+    if n > 268435454u32 { checked_trap(3); }
+    let words = 2u32 + (n << 1);
+    grow_slot(slot, words);
+    let base = raw_load64(slot + 16);
+    if n > 0 {
+        memmove(base + 8u64, raw_load64(src + 16), u32_pair(n, 0) << 3);
+        var i = 1u32;
+        while i <= n {
+            let parent = i + (i & (0u32 - i));
+            if parent <= n {
+                let cur = raw_load64(base + (u32_pair(i, 0) << 3));
+                let pv = raw_load64(base + (u32_pair(parent, 0) << 3));
+                raw_store64(base + (u32_pair(parent, 0) << 3), pv + cur);
+            }
+            i = i + 1;
+        }
+    }
+    raw_store64(base, u32_pair(n, 0));
+    raw_store32(slot, words);
+    n
+}
+
+export fn ds_fenwick_len(f_ref: U64) -> U32 {
+    let slot = borrowed_slot(f_ref);
+    let base = fenwick_validate_slot(slot);
+    raw_load32(base)
+}
+
+export fn ds_fenwick_add(f_ref: U64, index: U32, delta: I64) -> U32 {
+    let slot = borrowed_slot(f_ref);
+    let base = fenwick_validate_slot(slot);
+    let n = raw_load32(base);
+    if index >= n { checked_trap(11); }
+    let d = i64_bits(delta);
+    var i = index + 1;
+    while i <= n {
+        let addr = base + (u32_pair(i, 0) << 3);
+        raw_store64(addr, raw_load64(addr) + d);
+        i = i + (i & (0u32 - i));
+    }
+    n
+}
+
+fn fenwick_prefix_raw(base: Address, count: U32) -> U64 {
+    var i = count;
+    var sum = 0u64;
+    while i > 0 {
+        sum = sum + raw_load64(base + (u32_pair(i, 0) << 3));
+        i = i & (i - 1);
+    }
+    sum
+}
+
+export fn ds_fenwick_prefix(f_ref: U64, count: U32) -> I64 {
+    let slot = borrowed_slot(f_ref);
+    let base = fenwick_validate_slot(slot);
+    if count > raw_load32(base) { checked_trap(11); }
+    var i = count;
+    var sum = 0u64;
+    while i > 0 {
+        sum = sum + raw_load64(base + (u32_pair(i, 0) << 3));
+        i = i & (i - 1);
+    }
+    i64_from_bits(sum)
+}
+
+export fn ds_fenwick_range(f_ref: U64, start: U32, end: U32) -> I64 {
+    let slot = borrowed_slot(f_ref);
+    let base = fenwick_validate_slot(slot);
+    let n = raw_load32(base);
+    if start > end || end > n { checked_trap(11); }
+    var a = end;
+    var b = start;
+    var sum = 0u64;
+    while a > b {
+        sum = sum + raw_load64(base + (u32_pair(a, 0) << 3));
+        a = a & (a - 1);
+    }
+    while b > a {
+        sum = sum - raw_load64(base + (u32_pair(b, 0) << 3));
+        b = b & (b - 1);
+    }
+    i64_from_bits(sum)
+}
+
+export fn ds_fenwick_get(f_ref: U64, index: U32) -> I64 {
+    let slot = borrowed_slot(f_ref);
+    let base = fenwick_validate_slot(slot);
+    let n = raw_load32(base);
+    if index >= n { checked_trap(11); }
+    // Fast O(log N) point read via shared-ancestor subtraction.
+    var idx = index + 1;
+    var sum = raw_load64(base + (u32_pair(idx, 0) << 3));
+    let stop = idx & (idx - 1);
+    var p = idx - 1;
+    while p != stop {
+        sum = sum - raw_load64(base + (u32_pair(p, 0) << 3));
+        p = p & (p - 1);
+    }
+    i64_from_bits(sum)
+}
+
+export fn ds_fenwick_set(f_ref: U64, index: U32, value: I64) -> U32 {
+    let cur = ds_fenwick_get(f_ref, index);
+    ds_fenwick_add(f_ref, index, value - cur)
+}
+
+// Binary lifting O(log N): returns smallest count in [0..n] such that prefix_sum(count) >= target
+// (for trees with non-negative elements; returns n + 1 if total sum < target).
+export fn ds_fenwick_lower_bound(f_ref: U64, target: I64) -> U32 {
+    let slot = borrowed_slot(f_ref);
+    let base = fenwick_validate_slot(slot);
+    let n = raw_load32(base);
+    if target <= 0 { return 0; }
+    var bit = 1u32;
+    while bit <= (n >> 1) { bit = bit << 1; }
+    var idx = 0u32;
+    var acc = 0i64;
+    while bit > 0 {
+        let next = idx + bit;
+        if next <= n {
+            let cand = acc + i64_from_bits(raw_load64(base + (u32_pair(next, 0) << 3)));
+            if cand < target {
+                acc = cand;
+                idx = next;
+            }
+        }
+        bit = bit >> 1;
+    }
+    idx + 1
+}
+
+// ============================================================================
+// 6. COMPACT FLAT PREFIX TRIE / ROUTER (ds_trie_*)
+// Layout inside single Array<U64>:
+//   [0..16) : Header (2 U64)
+//     +0 : u32_pair(node_count, node_cap)
+//     +8 : u32_pair(live_keys, 0)
+//   [16..end) : Flat node pool (each node = 24 bytes = 3 U64):
+//     +0  : u32_pair(first_child, next_sibling)   (col_nil32() = none)
+//     +8  : u32_pair(byte_and_flags, subtree_keys) (low 8 bits=byte, bit 8=has_val)
+//     +16 : value (U64)
+// Node 0 is always the root.
+// ============================================================================
+
+fn trie_node(base: Address, id: U32) -> Address {
+    base + 16u64 + u32_pair(id, 0) * 24u64
+}
+
+fn trie_validate_slot(slot: Address) -> Address {
+    let avail = u32_pair(raw_load32(slot), 0) << 2;
+    if avail < 40u64 { checked_trap(11); }
+    let base = raw_load64(slot + 16);
+    let node_count = raw_load32(base);
+    let node_cap = raw_load32(base + 4);
+    if node_count == 0 || node_cap > 33554432u32 || node_count > node_cap { checked_trap(11); }
+    if 16u64 + u32_pair(node_cap, 0) * 24u64 > avail { checked_trap(11); }
+    base
+}
+
+export fn ds_trie_init(t_ref: U64) -> U32 {
+    let slot = borrowed_slot(t_ref);
+    let cap = 16u32;
+    let words = col_bytes_to_u32_words_even(16u64 + u32_pair(cap, 0) * 24u64);
+    grow_slot(slot, words);
+    let base = raw_load64(slot + 16);
+    raw_store64(base, u32_pair(1, cap));
+    raw_store64(base + 8, 0);
+    let root_addr = trie_node(base, 0);
+    raw_store64(root_addr, u32_pair(col_nil32(), col_nil32()));
+    raw_store64(root_addr + 8, 0);
+    raw_store64(root_addr + 16, 0);
+    raw_store32(slot, words);
+    0
+}
+
+fn trie_alloc(slot: Address, ch: U32) -> U32 {
+    var base = raw_load64(slot + 16);
+    let count = raw_load32(base);
+    var cap = raw_load32(base + 4);
+    if count >= cap {
+        if cap >= 33554432u32 { checked_trap(3); }
+        cap = cap << 1;
+        let words = col_bytes_to_u32_words_even(16u64 + u32_pair(cap, 0) * 24u64);
+        grow_slot(slot, words);
+        base = raw_load64(slot + 16);
+        raw_store32(base + 4, cap);
+        raw_store32(slot, words);
+    }
+    let na = trie_node(base, count);
+    raw_store64(na, u32_pair(col_nil32(), col_nil32()));
+    raw_store64(na + 8, u32_pair(ch, 0));
+    raw_store64(na + 16, 0);
+    raw_store32(base, count + 1);
+    count
+}
+
+fn trie_find_child(base: Address, parent: U32, ch: U32) -> U32 {
+    let node_count = raw_load32(base);
+    if parent >= node_count { checked_trap(11); }
+    var cur = raw_load32(trie_node(base, parent));
+    var steps = 0u32;
+    while cur != col_nil32() {
+        if cur >= node_count || steps >= node_count { checked_trap(11); }
+        let na = trie_node(base, cur);
+        if (raw_load32(na + 8) & 255) == ch { return cur; }
+        cur = raw_load32(na + 4);
+        steps = steps + 1;
+    }
+    col_nil32()
+}
+
+export fn ds_trie_put_bytes(t_ref: U64, bytes_ref: U64, start: U32, len: U32, value: U64) -> Bool {
+    let slot = borrowed_slot(t_ref);
+    let _ = trie_validate_slot(slot);
+    let bslot = borrowed_slot(bytes_ref);
+    if slot == bslot { checked_trap(11); }
+    let blen = raw_load32(bslot);
+    if start > blen || len > blen - start { checked_trap(11); }
+
+    var cur = 0u32;
+    var i = 0u32;
+    while i < len {
+        let ch = raw_load8(raw_load64(bslot + 16) + word_bytes(start + i));
+        let base = raw_load64(slot + 16);
+        var child = trie_find_child(base, cur, ch);
+        if child == col_nil32() {
+            child = trie_alloc(slot, ch);
+            let nb = raw_load64(slot + 16);
+            let old_first = raw_load32(trie_node(nb, cur));
+            raw_store32(trie_node(nb, child) + 4, old_first);
+            raw_store32(trie_node(nb, cur), child);
+        }
+        cur = child;
+        i = i + 1;
+    }
+
+    let base = raw_load64(slot + 16);
+    let na = trie_node(base, cur);
+    let flags = raw_load32(na + 8);
+    let existed = (flags & 256) != 0;
+    raw_store32(na + 8, flags | 256);
+    raw_store64(na + 16, value);
+    if !existed {
+        raw_store32(base + 8, raw_load32(base + 8) + 1);
+        // Bump subtree_keys along path from root to cur.
+        var p = 0u32;
+        raw_store32(trie_node(base, 0) + 12, raw_load32(trie_node(base, 0) + 12) + 1);
+        var k = 0u32;
+        let wbase = raw_load64(bslot + 16);
+        while k < len {
+            let ch = raw_load8(wbase + word_bytes(start + k));
+            p = trie_find_child(base, p, ch);
+            if p == col_nil32() { checked_trap(11); }
+            raw_store32(trie_node(base, p) + 12, raw_load32(trie_node(base, p) + 12) + 1);
+            k = k + 1;
+        }
+    }
+    !existed
+}
+
+export fn ds_trie_get_bytes(t_ref: U64, bytes_ref: U64, start: U32, len: U32, fallback: U64) -> U64 {
+    let slot = borrowed_slot(t_ref);
+    let base = trie_validate_slot(slot);
+    let bslot = borrowed_slot(bytes_ref);
+    let blen = raw_load32(bslot);
+    if start > blen || len > blen - start { checked_trap(11); }
+    let wbase = raw_load64(bslot + 16);
+    var cur = 0u32;
+    var i = 0u32;
+    while i < len {
+        cur = trie_find_child(base, cur, raw_load8(wbase + word_bytes(start + i)));
+        if cur == col_nil32() { return fallback; }
+        i = i + 1;
+    }
+    let na = trie_node(base, cur);
+    if (raw_load32(na + 8) & 256) == 0 { return fallback; }
+    raw_load64(na + 16)
+}
+
+export fn ds_trie_contains_bytes(t_ref: U64, bytes_ref: U64, start: U32, len: U32) -> Bool {
+    let slot = borrowed_slot(t_ref);
+    let base = trie_validate_slot(slot);
+    let bslot = borrowed_slot(bytes_ref);
+    let blen = raw_load32(bslot);
+    if start > blen || len > blen - start { checked_trap(11); }
+    let wbase = raw_load64(bslot + 16);
+    var cur = 0u32;
+    var i = 0u32;
+    while i < len {
+        cur = trie_find_child(base, cur, raw_load8(wbase + word_bytes(start + i)));
+        if cur == col_nil32() { return false; }
+        i = i + 1;
+    }
+    (raw_load32(trie_node(base, cur) + 8) & 256) != 0
+}
+
+export fn ds_trie_prefix_count_bytes(t_ref: U64, bytes_ref: U64, start: U32, len: U32) -> U32 {
+    let slot = borrowed_slot(t_ref);
+    let base = trie_validate_slot(slot);
+    let bslot = borrowed_slot(bytes_ref);
+    let blen = raw_load32(bslot);
+    if start > blen || len > blen - start { checked_trap(11); }
+    let wbase = raw_load64(bslot + 16);
+    var cur = 0u32;
+    var i = 0u32;
+    while i < len {
+        cur = trie_find_child(base, cur, raw_load8(wbase + word_bytes(start + i)));
+        if cur == col_nil32() { return 0; }
+        i = i + 1;
+    }
+    raw_load32(trie_node(base, cur) + 12)
+}
+
+// Returns u32_pair(matched_len, node_id) or col_all_ones64() if no prefix matched.
+export fn ds_trie_longest_prefix_bytes(t_ref: U64, bytes_ref: U64, start: U32, len: U32) -> U64 {
+    let slot = borrowed_slot(t_ref);
+    let base = trie_validate_slot(slot);
+    let bslot = borrowed_slot(bytes_ref);
+    let blen = raw_load32(bslot);
+    if start > blen || len > blen - start { checked_trap(11); }
+    let wbase = raw_load64(bslot + 16);
+    var cur = 0u32;
+    var best = if (raw_load32(trie_node(base, 0) + 8) & 256) != 0 { u32_pair(0, 0) } else { col_all_ones64() };
+    var i = 0u32;
+    while i < len {
+        cur = trie_find_child(base, cur, raw_load8(wbase + word_bytes(start + i)));
+        if cur == col_nil32() { break; }
+        i = i + 1;
+        if (raw_load32(trie_node(base, cur) + 8) & 256) != 0 {
+            best = u32_pair(i, cur);
+        }
+    }
+    best
+}
+
+export fn ds_trie_node_val(t_ref: U64, node: U32) -> U64 {
+    let slot = borrowed_slot(t_ref);
+    let base = trie_validate_slot(slot);
+    if node >= raw_load32(base) { checked_trap(11); }
+    raw_load64(trie_node(base, node) + 16)
+}
+
+export fn ds_trie_remove_bytes(t_ref: U64, bytes_ref: U64, start: U32, len: U32) -> Bool {
+    let slot = borrowed_slot(t_ref);
+    let base = trie_validate_slot(slot);
+    let bslot = borrowed_slot(bytes_ref);
+    let blen = raw_load32(bslot);
+    if start > blen || len > blen - start { checked_trap(11); }
+    let wbase = raw_load64(bslot + 16);
+    var cur = 0u32;
+    var i = 0u32;
+    while i < len {
+        cur = trie_find_child(base, cur, raw_load8(wbase + word_bytes(start + i)));
+        if cur == col_nil32() { return false; }
+        i = i + 1;
+    }
+    let na = trie_node(base, cur);
+    let flags = raw_load32(na + 8);
+    if (flags & 256) == 0 { return false; }
+    raw_store32(na + 8, flags & 255);
+    let old_live = raw_load32(base + 8);
+    if old_live > 0 { raw_store32(base + 8, old_live - 1); }
+    let root_sub = raw_load32(trie_node(base, 0) + 12);
+    if root_sub > 0 { raw_store32(trie_node(base, 0) + 12, root_sub - 1); }
+    var p = 0u32;
+    var k = 0u32;
+    while k < len {
+        p = trie_find_child(base, p, raw_load8(wbase + word_bytes(start + k)));
+        if p == col_nil32() { checked_trap(11); }
+        let sub = raw_load32(trie_node(base, p) + 12);
+        if sub > 0 { raw_store32(trie_node(base, p) + 12, sub - 1); }
+        k = k + 1;
+    }
+    true
+}
+
+export fn ds_trie_len(t_ref: U64) -> U32 {
+    let slot = borrowed_slot(t_ref);
+    let base = trie_validate_slot(slot);
+    raw_load32(base + 8)
+}
