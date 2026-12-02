@@ -2,6 +2,11 @@
 .globl _start
 .type _start,@function
 _start:
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_startproc
+    .cfi_def_cfa %rsp, 0
+    .cfi_undefined %rip
+#endif
     xor %ebp, %ebp
     mov %rsp, %r12
     and $-16, %rsp
@@ -11,6 +16,10 @@ _start:
     syscall
     test %rax, %rax
     jne .Lstartup_failed
+#if defined(DEW_DEBUG_INSPECT)
+    mov %rsp, %rdi
+    call dd_debug_root_enter
+#endif
     mov (%r12), %rdi
     lea 8(%r12), %rsi
     call dd_main
@@ -19,6 +28,9 @@ _start:
 .Lstartup_failed:
     mov $70, %edi
     jmp dd_os_exit
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_endproc
+#endif
 .size _start, .-_start
 
 .globl dd_os_thread_key

@@ -1,0 +1,330 @@
+// Freestanding Dew Linux ptrace host adapter for ll-dew-b.
+// Compiled into the checked runtime ONLY when --debugger-host is passed.
+// Zero libc, zero external libraries.
+
+extern "dew.platform" {
+    fn ll_host_fork_exec(path: Address, argv: Address, envp: Address, fds: Address) -> U64 = "ll_sys_fork_exec_traceme";
+    fn ll_host_ptrace(req: U64, pid: U64, addr: U64, data: U64) -> U64 = "ll_sys_ptrace";
+    fn ll_host_wait4(pid: U64, status: Address, options: U64, rusage: Address) -> U64 = "ll_sys_wait4";
+    fn ll_host_kill(pid: U64, sig: U64) -> U64 = "ll_sys_kill";
+    fn ll_host_vm_readv(pid: U64, liov: Address, lcnt: U64, riov: Address, rcnt: U64, flags: U64) -> U64 = "ll_sys_process_vm_readv";
+    fn ll_host_pipe2(fds: Address, flags: U64) -> U64 = "ll_sys_pipe2";
+    fn ll_host_child_fds() -> Address = "ll_child_fds_ptr";
+}
+
+fn ll_close_saved_pipes() -> Unit {
+    let cf = ll_host_child_fds();
+    let r1 = raw_load32(cf);
+    let r2 = raw_load32(cf + 4);
+    if r1 != 0u32 { stdlib_linux_close(r1); raw_store32(cf, 0u32); }
+    if r2 != 0u32 { stdlib_linux_close(r2); raw_store32(cf + 4, 0u32); }
+}
+
+// Launch executable at `path` (Ref<Array<U8>>) under PTRACE_TRACEME with isolated stdout/stderr pipes.
+// Returns child PID (> 0) or negative Linux errno as U64 (high bit set) / 0 on bad path.
+export fn ds_ll_launch(path: U64) -> U64 {
+    let path_slot = borrowed_slot(path);
+    let path_bytes = raw_load32(path_slot);
+    if path_bytes == 0 || path_bytes >= 4096 { return 0u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 0u64; }
+    var result = 0u64;
+    if stdlib_copy_path(path_slot, page, path_bytes) {
+        ll_close_saved_pipes();
+        let argv = page + 4096;
+        let envp = page + 4112;
+        let fds = page + 4128; // [out_r, out_w, err_r, err_w]
+        raw_store64(argv, page);
+        raw_store64(argv + 8, 0u64);
+        raw_store64(envp, 0u64);
+        // O_CLOEXEC (0x80000 = 524288) | O_NONBLOCK (0x800 = 2048) = 526336
+        let p1 = ll_host_pipe2(fds, 526336u64);
+        let p2 = ll_host_pipe2(fds + 8, 526336u64);
+        let use_pipes = p1 == 0u64 && p2 == 0u64;
+        result = ll_host_fork_exec(page, argv, envp, if use_pipes { fds } else { 0 });
+        if use_pipes {
+            stdlib_linux_close(raw_load32(fds + 4));  // close out_w in parent
+            stdlib_linux_close(raw_load32(fds + 12)); // close err_w in parent
+            if result > 0u64 && result < 9223372036854775808u64 {
+                let cf = ll_host_child_fds();
+                raw_store32(cf, raw_load32(fds));
+                raw_store32(cf + 4, raw_load32(fds + 8));
+            } else {
+                stdlib_linux_close(raw_load32(fds));
+                stdlib_linux_close(raw_load32(fds + 8));
+            }
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    result
+}
+
+// Direct scalar ptrace (CONT=7, KILL=8, SINGLESTEP=9, POKEDATA=5, ATTACH=16, DETACH=17).
+export fn ds_ll_ptrace(req: U32, pid: U32, addr: U64, data: U64) -> U64 {
+    ll_host_ptrace(u32_pair(req, 0), u32_pair(pid, 0), addr, data)
+}
+
+// Read one 8-byte word via PTRACE_PEEKDATA (req=2). Stores result in out_word[0].
+export fn ds_ll_peek_u64(pid: U32, addr: U64, out_word: U64) -> U64 {
+    let out_slot = borrowed_slot(out_word);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    raw_store64(page, 0u64);
+    let rc = ll_host_ptrace(2u64, u32_pair(pid, 0), addr, page);
+    if rc == 0u64 {
+        let val = raw_load64(page);
+        if raw_load32(out_slot) >= 2 {
+            raw_store64(raw_load64(out_slot + 16), val);
+        } else {
+            push_slot(out_slot, val, true);
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+// Wait for tracee state change via wait4 (retrying on EINTR=-4).
+// Stores 32-bit wstatus in out_status[0]. Returns waited PID or negative errno as U64.
+export fn ds_ll_wait(pid: U32, options: U32, out_status: U64) -> U64 {
+    let status_slot = borrowed_slot(out_status);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    raw_store32(page, 0u32);
+    var res = ll_host_wait4(u32_pair(pid, 0), page, u32_pair(options, 0), 0);
+    while res == 18446744073709551612u64 {
+        res = ll_host_wait4(u32_pair(pid, 0), page, u32_pair(options, 0), 0);
+    }
+    if res < 9223372036854775808u64 {
+        let st = raw_load32(page);
+        if raw_load32(status_slot) >= 1 {
+            raw_store32(raw_load64(status_slot + 16), st);
+        } else {
+            push_slot(status_slot, u32_pair(st, 0), false);
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    res
+}
+
+export fn ds_ll_kill(pid: U32, sig: U32) -> U64 {
+    ll_host_kill(u32_pair(pid, 0), u32_pair(sig, 0))
+}
+
+// Read general-purpose registers from stopped tracee into out_regs (Ref<Array<U64>>).
+// x86-64: PTRACE_GETREGS (req=12) -> 27 x U64 (216 B user_regs_struct).
+// AArch64: PTRACE_GETREGSET (req=16900, NT_PRSTATUS=1) -> 34 x U64 (272 B user_pt_regs).
+#feature(target == "x86_64" || target == "x86_64-fp16")
+export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
+    let out_slot = borrowed_slot(out_regs);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let rc = ll_host_ptrace(12u64, u32_pair(pid, 0), 0u64, page);
+    if rc == 0u64 {
+        raw_store32(out_slot, 0u32);
+        grow_slot(out_slot, 54u32);
+        let dst = raw_load64(out_slot + 16);
+        var i = 0u32;
+        while i < 27u32 {
+            let off = u32_pair(i, 0) << 3;
+            raw_store64(dst + off, raw_load64(page + off));
+            i = i + 1u32;
+        }
+        raw_store32(out_slot, 54u32);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+#feature(target == "aarch64" || target == "aarch64-fp16")
+export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
+    let out_slot = borrowed_slot(out_regs);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let iov = page;
+    let buf = page + 32;
+    raw_store64(iov, buf);
+    raw_store64(iov + 8, 272u64);
+    let rc = ll_host_ptrace(16900u64, u32_pair(pid, 0), 1u64, iov);
+    if rc == 0u64 {
+        raw_store32(out_slot, 0u32);
+        grow_slot(out_slot, 68u32);
+        let dst = raw_load64(out_slot + 16);
+        var i = 0u32;
+        while i < 34u32 {
+            let off = u32_pair(i, 0) << 3;
+            raw_store64(dst + off, raw_load64(buf + off));
+            i = i + 1u32;
+        }
+        raw_store32(out_slot, 68u32);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+// Write general-purpose registers to stopped tracee from regs (Ref<Array<U64>>).
+#feature(target == "x86_64" || target == "x86_64-fp16")
+export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
+    let regs_slot = borrowed_slot(regs);
+    if raw_load32(regs_slot) < 54u32 { return 18446744073709551615u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let src = raw_load64(regs_slot + 16);
+    var i = 0u32;
+    while i < 27u32 {
+        let off = u32_pair(i, 0) << 3;
+        raw_store64(page + off, raw_load64(src + off));
+        i = i + 1u32;
+    }
+    let rc = ll_host_ptrace(13u64, u32_pair(pid, 0), 0u64, page);
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+#feature(target == "aarch64" || target == "aarch64-fp16")
+export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
+    let regs_slot = borrowed_slot(regs);
+    if raw_load32(regs_slot) < 68u32 { return 18446744073709551615u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let iov = page;
+    let buf = page + 32;
+    let src = raw_load64(regs_slot + 16);
+    var i = 0u32;
+    while i < 34u32 {
+        let off = u32_pair(i, 0) << 3;
+        raw_store64(buf + off, raw_load64(src + off));
+        i = i + 1u32;
+    }
+    raw_store64(iov, buf);
+    raw_store64(iov + 8, 272u64);
+    let rc = ll_host_ptrace(16901u64, u32_pair(pid, 0), 1u64, iov);
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+// Read up to 8192 bytes from stdin (fd 0) into out_bytes (Ref<Array<U8>>).
+// Returns bytes appended (0 on EOF, 4294967295 on error).
+export fn ds_ll_stdin_read(out_bytes: U64, max_count: U32) -> U32 {
+    if max_count == 0u32 { return 0u32; }
+    let out_slot = borrowed_slot(out_bytes);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 4294967295u32; }
+    let chunk = if max_count < 8192u32 { max_count } else { 8192u32 };
+    let got = stdlib_read_file_chunk(0u32, page, chunk, page + 12288);
+    if got > 0u32 && got <= chunk {
+        stdlib_append_chunk(out_slot, page, got);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    got
+}
+
+// Write all bytes of input (Ref<Array<U8>>) to stdout (fd 1).
+export fn ds_ll_stdout_write(input: U64) -> Bool {
+    let in_slot = borrowed_slot(input);
+    let count = raw_load32(in_slot);
+    if count == 0u32 { return true; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    let ok = stdlib_write_file(1u32, page, in_slot, count);
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+// Reset a checked growable array's logical length to 0 while retaining its slot & capacity.
+export fn ds_ll_clear_arr(arr: U64) -> Unit {
+    raw_store32(borrowed_slot(arr), 0u32);
+}
+
+export fn ds_ll_read_file(path: U64, output: U64, limit: U32) -> Bool {
+    ds_file_read(path, output, limit)
+}
+
+// Non-blocking drain of captured child stdout (stream=1) or stderr (stream=2) into out_bytes.
+// Returns total bytes appended (0 if nothing currently available or EOF).
+export fn ds_ll_drain_child_output(stream: U32, out_bytes: U64) -> U32 {
+    let cf = ll_host_child_fds();
+    let off = if stream == 1u32 { 0u64 } else if stream == 2u32 { 4u64 } else { return 0u32; };
+    let fd = raw_load32(cf + off);
+    if fd == 0u32 { return 0u32; }
+    let out_slot = borrowed_slot(out_bytes);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 0u32; }
+    var total = 0u32;
+    while total < 32768u32 {
+        let got = stdlib_linux_read(fd, page, 8192u64);
+        if got == 0u64 {
+            // EOF: close pipe read end
+            stdlib_linux_close(fd);
+            raw_store32(cf + off, 0u32);
+            break;
+        }
+        if got > 8192u64 {
+            // EAGAIN (-11) or error: stop draining for now
+            break;
+        }
+        let n = u32_low(got);
+        stdlib_append_chunk(out_slot, page, n);
+        total = total + n;
+    }
+    checked_release_scratch(page, 65536, 4096);
+    total
+}
+
+// Read up to 65536 bytes from stopped tracee memory into out_bytes (Ref<Array<U8>>).
+// Uses fast process_vm_readv first, falling back to PTRACE_PEEKDATA if denied.
+// Returns total bytes appended (== count on success) or 0xFFFFFFFFFFFFFFFF on error.
+export fn ds_ll_read_mem(pid: U32, remote_addr: U64, count: U32, out_bytes: U64) -> U64 {
+    if count > 65536u32 { return 18446744073709551615u64; }
+    let out_slot = borrowed_slot(out_bytes);
+    if count == 0u32 { return 0u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let first = raw_load32(out_slot);
+    let liov = page;
+    let riov = page + 16;
+    let buf = page + 64;
+    let peek_tmp = page + 48;
+    var done = 0u32;
+    var ok = true;
+    while done < count {
+        let rem = count - done;
+        let chunk = if rem < 32768u32 { rem } else { 32768u32 };
+        let chunk64 = u32_pair(chunk, 0);
+        raw_store64(liov, buf);
+        raw_store64(liov + 8, chunk64);
+        raw_store64(riov, remote_addr + u32_pair(done, 0));
+        raw_store64(riov + 8, chunk64);
+        let got = ll_host_vm_readv(u32_pair(pid, 0), liov, 1u64, riov, 1u64, 0u64);
+        if got == chunk64 {
+            stdlib_append_chunk(out_slot, buf, chunk);
+            done = done + chunk;
+        } else {
+            // Fallback: PTRACE_PEEKDATA word-by-word (aligned to 8 bytes).
+            var off = 0u32;
+            while off < chunk {
+                let cur = remote_addr + u32_pair(done + off, 0);
+                let aligned = cur & 18446744073709551608u64;
+                let shift = u32_low(cur - aligned);
+                let rc = ll_host_ptrace(2u64, u32_pair(pid, 0), aligned, peek_tmp);
+                if rc != 0u64 {
+                    ok = false;
+                    break;
+                }
+                var bi = shift;
+                while bi < 8u32 && off < chunk {
+                    raw_store8(buf + u32_pair(off, 0), raw_load8(peek_tmp + u32_pair(bi, 0)));
+                    bi = bi + 1u32;
+                    off = off + 1u32;
+                }
+            }
+            if !ok { break; }
+            stdlib_append_chunk(out_slot, buf, chunk);
+            done = done + chunk;
+        }
+    }
+    if !ok {
+        raw_store32(out_slot, first);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    if ok { u32_pair(done, 0) } else { 18446744073709551615u64 }
+}

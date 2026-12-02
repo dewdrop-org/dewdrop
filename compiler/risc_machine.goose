@@ -246,7 +246,9 @@ fn rv_relax_branches(start: i64, relocations: i64, literals: i64) {
         invariant(branch.target >= start);
         let original = rv_branch_extent(branch);
         let jump = branch.start + (if branch.conditional { 4 } else { 0 });
-        let size = if branch.conditional && fits_signed(branch.target - branch.start, 13) { 4 }
+        // Debug frames and source events already refer to emitted positions.
+        let size = if native_debug_enabled() && debug_optimization() { original }
+                   else if branch.conditional && fits_signed(branch.target - branch.start, 13) { 4 }
                    else if fits_signed(branch.target - jump, 21) { original - 4 }
                    else { original };
         removed += original - size;

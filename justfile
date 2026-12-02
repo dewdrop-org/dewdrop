@@ -182,3 +182,9 @@ check-stdlib-modules *modules: self-host
 
 check-foreign-imports: self-host
     {{ quote(PYTHON) }} scripts/check_foreign_imports.py --compiler {{ quote(SELF_HOST_EXE) }}
+
+ll-dew-b: self-host
+    {{ quote(PYTHON) }} scripts/build_ll_dew_b.py --compiler {{ quote(SELF_HOST_EXE) }} --output build/ll-dew-b
+
+check-ll-dew-b: self-host
+    {{ quote(PYTHON) }} scripts/check_ll_dew_b.py --compiler {{ quote(SELF_HOST_EXE) }}

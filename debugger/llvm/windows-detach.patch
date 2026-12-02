@@ -1,0 +1,197 @@
+--- a/lldb/source/Plugins/Process/Windows/Common/NativeProcessWindows.cpp
++++ b/lldb/source/Plugins/Process/Windows/Common/NativeProcessWindows.cpp
+@@ -194,6 +194,13 @@
+   Log *log = GetLog(WindowsLog::Process);
+   StateType state = GetState();
+   if (state != eStateExited && state != eStateDetached) {
++    // Release LLDB's thread suspensions before detaching. The debugger's
++    // wake-up breakpoint also needs its new thread to run.
++    if (state == eStateStopped || state == eStateCrashed) {
++      error = Resume(ResumeActionList(eStateRunning, LLDB_INVALID_SIGNAL_NUMBER));
++      if (error.Fail())
++        return error;
++    }
+     error = DetachProcess();
+     if (error.Success())
+       SetState(eStateDetached);
+@@ -459,9 +466,6 @@
+   // No signal involved.  It is just an exit event.
+   WaitStatus wait_status(WaitStatus::Exit, exit_code);
+   SetExitStatus(wait_status, true);
+-
+-  // Notify the native delegate.
+-  SetState(eStateExited, true);
+ }
+
+ void NativeProcessWindows::OnDebuggerConnected(lldb::addr_t image_base) {
+@@ -588,7 +592,8 @@
+     // We are required to report the reason for the first stop after
+     // launching or being attached.
+     if (NativeThreadWindows *thread = GetThreadByID(thread_id))
+-      SetStopReasonForThread(*thread, StopReason::eStopReasonBreakpoint);
++      SetStopReasonForThread(*thread, StopReason::eStopReasonBreakpoint,
++                             "Windows loader breakpoint");
+
+     // Do not notify the native delegate (e.g. llgs) since at this moment
+     // the program hasn't returned from Manager::Launch() and the delegate
+@@ -877,7 +882,17 @@
+   return std::move(process_up);
+ }
+
+-NativeProcessWindows::~NativeProcessWindows() { StopStdioForwarding(); }
++NativeProcessWindows::~NativeProcessWindows() {
++  // The server can erase the process as soon as it receives the exit
++  // notification. Keep the delegate alive until the debug loop has returned.
++  if (m_session_data && GetState() == eStateExited) {
++    Status error = m_session_data->m_debugger->Join();
++    if (error.Fail())
++      LLDB_LOG(GetLog(WindowsLog::Process), "Failed to join debug loop: {0}",
++               error);
++  }
++  StopStdioForwarding();
++}
+
+ void NativeProcessWindows::StartStdioForwarding() {
+   if (!m_pty || !m_pty->IsConnected())
+--- a/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.h
++++ b/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.h
+@@ -11,6 +11,7 @@
+
+ #include <atomic>
+ #include <memory>
++#include <mutex>
+
+ #include "ForwardDecl.h"
+ #include "lldb/Host/HostProcess.h"
+@@ -35,10 +36,12 @@
+   HostProcess GetProcess() const { return m_process; }
+   HostThread GetMainThread() const { return m_main_thread; }
+   std::weak_ptr<ExceptionRecord> GetActiveException() {
++    std::lock_guard<std::mutex> lock(m_exception_mutex);
+     return m_active_exception;
+   }
+
+   Status StopDebugging(bool terminate);
++  Status Join();
+
+   void ContinueAsyncException(ExceptionResult result);
+
+@@ -67,6 +70,7 @@
+   DWORD HandleRipEvent(const RIP_INFO &info, DWORD thread_id);
+
+   DebugDelegateSP m_debug_delegate;
++  HostThread m_debug_loop;
+
+   HostProcess m_process;    // The process being debugged.
+   HostThread m_main_thread; // The main thread of the inferior.
+@@ -74,7 +78,8 @@
+   // The image file of the process being debugged.
+   HANDLE m_image_file = nullptr;
+
+-  // The current exception waiting to be handled
++  // Protect exception publication and the decision to resume it.
++  std::mutex m_exception_mutex;
+   ExceptionRecordSP m_active_exception;
+
+   // A predicate which gets signalled when an exception is finished processing
+--- a/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp
++++ b/lldb/source/Plugins/Process/Windows/Common/DebuggerThread.cpp
+@@ -88,6 +88,8 @@
+   if (!secondary_thread) {
+     result = Status::FromError(secondary_thread.takeError());
+     LLDB_LOG(log, "couldn't launch debugger thread. {0}", result);
++  } else {
++    m_debug_loop = std::move(*secondary_thread);
+   }
+
+   return result;
+@@ -106,6 +108,8 @@
+   if (!secondary_thread) {
+     result = Status::FromError(secondary_thread.takeError());
+     LLDB_LOG(log, "couldn't attach to process '{0}'. {1}", pid, result);
++  } else {
++    m_debug_loop = std::move(*secondary_thread);
+   }
+
+   return result;
+@@ -160,6 +164,10 @@
+   DebugLoop();
+
+   return {};
++}
++
++Status DebuggerThread::Join() {
++  return m_debug_loop.IsJoinable() ? m_debug_loop.Join(nullptr) : Status();
+ }
+
+ Status DebuggerThread::StopDebugging(bool terminate) {
+@@ -203,10 +211,7 @@
+   // breakpoint messing around in the debugger), continue it now.  But only
+   // AFTER calling TerminateProcess to make sure that the very next call to
+   // WaitForDebugEventEx is an exit process event.
+-  if (m_active_exception.get()) {
+-    LLDB_LOG(log, "masking active exception");
+-    ContinueAsyncException(ExceptionResult::MaskException);
+-  }
++  ContinueAsyncException(ExceptionResult::MaskException);
+
+   ContinueAsyncDllEvent();
+
+@@ -240,7 +245,8 @@
+ }
+
+ void DebuggerThread::ContinueAsyncException(ExceptionResult result) {
+-  if (!m_active_exception.get())
++  std::lock_guard<std::mutex> lock(m_exception_mutex);
++  if (!m_active_exception)
+     return;
+
+   Log *log = GetLog(WindowsLog::Process | WindowsLog::Exception);
+@@ -387,29 +393,32 @@
+ DebuggerThread::HandleExceptionEvent(const EXCEPTION_DEBUG_INFO &info,
+                                      DWORD thread_id, bool shutting_down) {
+   Log *log = GetLog(WindowsLog::Event | WindowsLog::Exception);
+-  if (shutting_down) {
+-    bool is_breakpoint =
+-        (info.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT ||
+-         info.ExceptionRecord.ExceptionCode == STATUS_WX86_BREAKPOINT);
+-
+-    // Don't perform any blocking operations while we're shutting down.  That
+-    // will cause TerminateProcess -> WaitForSingleObject to time out.
+-    // We should not send breakpoint exceptions to the application.
+-    return is_breakpoint ? ExceptionResult::MaskException
+-                         : ExceptionResult::SendToApplication;
++  auto exception = std::make_shared<ExceptionRecord>(info.ExceptionRecord,
++                                                     thread_id);
++  {
++    std::lock_guard<std::mutex> lock(m_exception_mutex);
++    // Shutdown may have started after the debug loop received this event.
++    if (shutting_down || m_is_shutting_down.load()) {
++      bool is_breakpoint =
++          (info.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT ||
++           info.ExceptionRecord.ExceptionCode == STATUS_WX86_BREAKPOINT);
++      return is_breakpoint ? ExceptionResult::MaskException
++                           : ExceptionResult::SendToApplication;
++    }
++    // The delegate can publish a stop before returning to this thread.
++    m_exception_pred.SetValue(ExceptionResult::BreakInDebugger, eBroadcastNever);
++    m_active_exception = exception;
+   }
+
+   bool first_chance = (info.dwFirstChance != 0);
+-
+-  m_active_exception.reset(
+-      new ExceptionRecord(info.ExceptionRecord, thread_id));
+   LLDB_LOG(log, "encountered {0} chance exception {1:x} on thread {2:x}",
+            first_chance ? "first" : "second",
+            info.ExceptionRecord.ExceptionCode, thread_id);
+
+   ExceptionResult result =
+-      m_debug_delegate->OnDebugException(first_chance, *m_active_exception);
+-  m_exception_pred.SetValue(result, eBroadcastNever);
++      m_debug_delegate->OnDebugException(first_chance, *exception);
++  if (result != ExceptionResult::BreakInDebugger)
++    ContinueAsyncException(result);
+
+   LLDB_LOG(log, "waiting for ExceptionPred != BreakInDebugger");
+   result = *m_exception_pred.WaitForValueNotEqualTo(

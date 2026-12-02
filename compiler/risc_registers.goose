@@ -26,9 +26,10 @@ var risc_saved_fp: i64[>..<] = [];
 var risc_saved: i64[>..<] = [];
 var risc_frame = 0;
 var risc_save_base = 0;
+var risc_save_prefix = 0;
 
 fn risc_home(value: i64) -> i64 { return risc_values[value].location; }
-fn risc_slot(home: i64) -> i64 { return (home - RiscSlot) * 16; }
+fn risc_slot(home: i64) -> i64 { return risc_save_prefix + (home - RiscSlot) * 16; }
 fn risc_callee_saved(reg: i64) -> bool {
     return if arm_machine() { reg >= 19 && reg <= 28 } else { reg == 9 || (reg >= 18 && reg <= 27) };
 }
@@ -286,10 +287,12 @@ fn risc_plan_frame() {
     risc_path_summaries.resize(0);
     risc_saved.resize(0);
     risc_saved_fp.resize(0);
+    let debug_values = native_debug_enabled() && native_debug_full() && debug_optimization();
     var has_call = false;
     for block_id in lowered_blocks {
         let item = blocks[block_id];
         for index in item.first..item.end {
+            if debug_values { risc_debug_note_uses(index, block_id); }
             let node = emitted_node(index);
             if risc_returns_from_call(node) {
                 if risc_first_call[block_id] < 0 { risc_first_call[block_id] = index; }
@@ -307,6 +310,7 @@ fn risc_plan_frame() {
                 risc_add_predecessor(block_id, node.b);
             }
         }
+        if debug_values { risc_debug_note_uses(item.end, block_id); }
     }
     plan_machine_branches(risc_values);
     let fixed_slots = risc_plan_fixed();
@@ -355,9 +359,14 @@ fn risc_plan_frame() {
         if touched[reg] && risc_callee_saved(reg) { risc_saved.push(reg); }
         if touched_fp[reg] && risc_fp_saved(reg) { risc_saved_fp.push(reg); }
     }
-    if has_call { risc_saved.push(risc_link()); }
-    risc_save_base = (fixed_slots + peak) * 16;
-    risc_frame = (risc_save_base + (risc_saved.len + risc_saved_fp.len) * 8 + 15) & -16;
+    if has_call && risc_debug_frame_header() == 0 { risc_saved.push(risc_link()); }
+    let slots = (fixed_slots + peak) * 16;
+    let saves = ((risc_saved.len + risc_saved_fp.len) * 8 + 15) & -16;
+    // Windows ARM64 unwind codes require the saved registers near final SP.
+    let windows_arm = arm_machine() && debug_windows_output;
+    risc_save_prefix = if windows_arm { saves } else { 0 };
+    risc_save_base = if windows_arm { 0 } else { slots };
+    risc_frame = slots + saves;
 }
 
 fn verify_risc_homes() {
@@ -367,7 +376,8 @@ fn verify_risc_homes() {
         let home = risc_home(id);
         invariant(home >= 0);
         if home >= RiscSlot {
-            invariant(risc_slot(home) + machine_storage_width(value.ty) <= risc_save_base);
+            let locals_end = if arm_machine() && debug_windows_output { risc_frame } else { risc_save_base };
+            invariant(risc_slot(home) + machine_storage_width(value.ty) <= locals_end);
         } else {
             let bank = risc_storage_class(value.ty);
             let across = risc_values[id].across_call;

@@ -1,0 +1,225 @@
+/* Linux ptrace/process-control raw syscall wrappers for ll-dew-b.
+ * Zero libc, zero external libraries. Uses the Dew integer ABI.
+ * Supports x86-64, AArch64, and RISC-V 64. */
+.text
+
+.macro ll_syscall symbol, x64, generic
+.globl \symbol
+\symbol:
+#if defined(__x86_64__)
+    mov %rcx, %r10
+    mov $\x64, %eax
+    syscall
+#elif defined(__aarch64__)
+    mov x8, #\generic
+    svc #0
+#elif defined(__riscv) && __riscv_xlen == 64
+    li a7, \generic
+    ecall
+#else
+#error Unsupported ll-dew-b Linux architecture
+#endif
+    ret
+.endm
+
+ll_syscall ll_sys_ptrace, 101, 117
+ll_syscall ll_sys_wait4, 61, 260
+ll_syscall ll_sys_kill, 62, 129
+ll_syscall ll_sys_process_vm_readv, 310, 270
+ll_syscall ll_sys_pipe2, 293, 59
+
+/* ll_sys_fork_exec_traceme(path, argv, envp, fds_ptr) -> child_pid or -errno.
+ * fds_ptr (optional, 0 to inherit): 4 x u32 = [out_rfd, out_wfd, err_rfd, err_wfd].
+ * Forks a child, redirects stdout/stderr to the pipe write ends (if provided),
+ * executes PTRACE_TRACEME + execve atomically, and returns child PID to parent. */
+.globl ll_sys_fork_exec_traceme
+ll_sys_fork_exec_traceme:
+#if defined(__x86_64__)
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    mov %rdi, %rbx
+    mov %rsi, %r12
+    mov %rdx, %r13
+    mov %rcx, %r14
+    mov $57, %eax          /* SYS_fork */
+    syscall
+    test %rax, %rax
+    jnz .Lll_fork_parent
+    /* Child: redirect stdout/stderr if fds_ptr != 0 */
+    test %r14, %r14
+    jz .Lll_skip_redir
+    mov 4(%r14), %edi      /* out_wfd */
+    mov $1, %esi           /* stdout */
+    xor %edx, %edx         /* flags = 0 (clear O_CLOEXEC on fd 1) */
+    mov $292, %eax         /* SYS_dup3 */
+    syscall
+    mov 12(%r14), %edi     /* err_wfd */
+    mov $2, %esi           /* stderr */
+    xor %edx, %edx
+    mov $292, %eax         /* SYS_dup3 */
+    syscall
+.Lll_skip_redir:
+    /* Child: ptrace(PTRACE_TRACEME=0, 0, 0, 0) */
+    xor %edi, %edi
+    xor %esi, %esi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    mov $101, %eax         /* SYS_ptrace */
+    syscall
+    test %rax, %rax
+    js .Lll_child_ptrace_fail
+    /* Child: execve(path, argv, envp) */
+    mov %rbx, %rdi
+    mov %r12, %rsi
+    mov %r13, %rdx
+    mov $59, %eax          /* SYS_execve */
+    syscall
+    mov $127, %edi
+    mov $60, %eax          /* SYS_exit */
+    syscall
+.Lll_child_ptrace_fail:
+    mov $126, %edi
+    mov $60, %eax          /* SYS_exit */
+    syscall
+.Lll_fork_parent:
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
+    ret
+#elif defined(__aarch64__)
+    stp x19, x20, [sp, #-48]!
+    stp x21, x22, [sp, #16]
+    str x30, [sp, #32]
+    mov x19, x0
+    mov x20, x1
+    mov x21, x2
+    mov x22, x3
+    mov x0, #17            /* SIGCHLD */
+    mov x1, #0
+    mov x2, #0
+    mov x3, #0
+    mov x4, #0
+    mov x8, #220           /* SYS_clone */
+    svc #0
+    cbnz x0, .Lll_fork_parent
+    cbz x22, .Lll_skip_redir
+    ldr w0, [x22, #4]      /* out_wfd */
+    mov x1, #1
+    mov x2, #0
+    mov x8, #24            /* SYS_dup3 */
+    svc #0
+    ldr w0, [x22, #12]     /* err_wfd */
+    mov x1, #2
+    mov x2, #0
+    mov x8, #24            /* SYS_dup3 */
+    svc #0
+.Lll_skip_redir:
+    mov x0, #0             /* PTRACE_TRACEME */
+    mov x1, #0
+    mov x2, #0
+    mov x3, #0
+    mov x8, #117           /* SYS_ptrace */
+    svc #0
+    tbnz x0, #63, .Lll_child_ptrace_fail
+    mov x0, x19
+    mov x1, x20
+    mov x2, x21
+    mov x8, #221           /* SYS_execve */
+    svc #0
+    mov x0, #127
+    mov x8, #93            /* SYS_exit */
+    svc #0
+.Lll_child_ptrace_fail:
+    mov x0, #126
+    mov x8, #93            /* SYS_exit */
+    svc #0
+.Lll_fork_parent:
+    ldr x30, [sp, #32]
+    ldp x21, x22, [sp, #16]
+    ldp x19, x20, [sp], #48
+    ret
+#elif defined(__riscv) && __riscv_xlen == 64
+    addi sp, sp, -48
+    sd s0, 0(sp)
+    sd s1, 8(sp)
+    sd s2, 16(sp)
+    sd s3, 24(sp)
+    sd ra, 32(sp)
+    mv s0, a0
+    mv s1, a1
+    mv s2, a2
+    mv s3, a3
+    li a0, 17              /* SIGCHLD */
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a4, 0
+    li a7, 220             /* SYS_clone */
+    ecall
+    bnez a0, .Lll_fork_parent
+    beqz s3, .Lll_skip_redir
+    lwu a0, 4(s3)
+    li a1, 1
+    li a2, 0
+    li a7, 24              /* SYS_dup3 */
+    ecall
+    lwu a0, 12(s3)
+    li a1, 2
+    li a2, 0
+    li a7, 24              /* SYS_dup3 */
+    ecall
+.Lll_skip_redir:
+    li a0, 0               /* PTRACE_TRACEME */
+    li a1, 0
+    li a2, 0
+    li a3, 0
+    li a7, 117             /* SYS_ptrace */
+    ecall
+    bltz a0, .Lll_child_ptrace_fail
+    mv a0, s0
+    mv a1, s1
+    mv a2, s2
+    li a7, 221             /* SYS_execve */
+    ecall
+    li a0, 127
+    li a7, 93              /* SYS_exit */
+    ecall
+.Lll_child_ptrace_fail:
+    li a0, 126
+    li a7, 93              /* SYS_exit */
+    ecall
+.Lll_fork_parent:
+    ld ra, 32(sp)
+    ld s3, 24(sp)
+    ld s2, 16(sp)
+    ld s1, 8(sp)
+    ld s0, 0(sp)
+    addi sp, sp, 48
+    ret
+#else
+#error Unsupported ll-dew-b Linux architecture
+#endif
+
+.globl ll_child_fds_ptr
+ll_child_fds_ptr:
+#if defined(__x86_64__)
+    lea ll_child_fds(%rip), %rax
+    ret
+#elif defined(__aarch64__)
+    adrp x0, ll_child_fds
+    add x0, x0, :lo12:ll_child_fds
+    ret
+#elif defined(__riscv) && __riscv_xlen == 64
+    la a0, ll_child_fds
+    ret
+#endif
+
+.bss
+.balign 8
+ll_child_fds:
+    .zero 16
+
+.section .note.GNU-stack,"",%progbits

@@ -1,0 +1,1671 @@
+// ll-dew-b: 100% pure-Dew DWARF 5 decoder and evaluator.
+// Zero external libraries, zero outside compilers.
+// Decodes:
+//   - ULEB128 / SLEB128 with strict 10-byte and section-extent bounds
+//   - .debug_line (DWARF 5) -> (file, line, col) <-> PC lookup
+//   - .debug_abbrev + .debug_info -> functions, variables, inlined subroutines, types
+//   - .debug_rnglists -> disjoint DW_AT_ranges lexical block containment
+//   - .debug_loclists + DWARF location expressions (reg, breg, fbreg, constu+stack_value,
+//     implicit_value, composite DW_OP_piece)
+//   - .debug_frame -> CIE/FDE CFA and saved-register unwind rules (x86-64, AArch64, RV64)
+
+// LEB128 decoders returning scalar U64 directly (zero scratch allocations per operand).
+// cursor[0] = byte position (updated on success), cursor[1] = error flag (0 = ok, 1 = error).
+pub fn ll_read_uleb128(data: Ref<Array<U8>>, cursor: Ref<Array<U32>>, limit: U32) -> U64 {
+    var pos = cursor[0u32];
+    var result = 0u64;
+    var shift = 0u64;
+    var count = 0u32;
+    while pos < limit && count < 10u32 {
+        let b = u32_from_u8(data[pos]);
+        pos = pos + 1u32;
+        count = count + 1u32;
+        let low7 = u32_pair(b & 127u32, 0u32);
+        if shift < 64u64 {
+            result = result | (low7 << shift);
+        }
+        if (b & 128u32) == 0u32 {
+            cursor[0u32] = pos;
+            cursor[1u32] = 0u32;
+            return result;
+        }
+        shift = shift + 7u64;
+    }
+    cursor[1u32] = 1u32;
+    0u64
+}
+
+pub fn ll_read_sleb128(data: Ref<Array<U8>>, cursor: Ref<Array<U32>>, limit: U32) -> U64 {
+    var pos = cursor[0u32];
+    var result = 0u64;
+    var shift = 0u64;
+    var count = 0u32;
+    while pos < limit && count < 10u32 {
+        let b = u32_from_u8(data[pos]);
+        pos = pos + 1u32;
+        count = count + 1u32;
+        let low7 = u32_pair(b & 127u32, 0u32);
+        if shift < 64u64 {
+            result = result | (low7 << shift);
+        }
+        shift = shift + 7u64;
+        if (b & 128u32) == 0u32 {
+            if shift < 64u64 && (b & 64u32) != 0u32 {
+                result = result | (18446744073709551615u64 << shift);
+            }
+            cursor[0u32] = pos;
+            cursor[1u32] = 0u32;
+            return result;
+        }
+    }
+    cursor[1u32] = 1u32;
+    0u64
+}
+
+fn dwarf_read_cstr_end(data: Ref<Array<U8>>, cursor: Ref<Array<U32>>, limit: U32) -> U32 {
+    var p = cursor[0u32];
+    while p < limit && data[p] != 0u8 {
+        p = p + 1u32;
+    }
+    if p >= limit { return 4294967295u32; }
+    cursor[0u32] = p + 1u32;
+    p
+}
+
+// =============================================================================
+// 1. DWARF 5 .debug_line decoder
+// =============================================================================
+// Decoded tables:
+//   files: 2 U32 words per file: [path_start, path_end] (byte offsets inside `elf`)
+//   rows:  8 U32 words per row:  [pc_lo, pc_hi, file_idx, line, col, flags, end_lo, end_hi]
+//          flags bit0=is_stmt, bit1=prologue_end, bit2=epilogue_begin
+// Returns 0 on success, non-zero on malformed DWARF 5 line table.
+
+fn dwarf_skip_lnct_form(data: Ref<Array<U8>>, cursor: Ref<Array<U32>>, limit: U32, form: U32) -> U32 {
+    if form == 8u32 {
+        let end = dwarf_read_cstr_end(data, cursor, limit);
+        return if end == 4294967295u32 { 1u32 } else { 0u32 };
+    }
+    if form == 11u32 || form == 12u32 {
+        if cursor[0u32] + 1u32 > limit { return 1u32; }
+        cursor[0u32] = cursor[0u32] + 1u32;
+        return 0u32;
+    }
+    if form == 5u32 {
+        if cursor[0u32] + 2u32 > limit { return 1u32; }
+        cursor[0u32] = cursor[0u32] + 2u32;
+        return 0u32;
+    }
+    if form == 6u32 || form == 14u32 || form == 31u32 {
+        if cursor[0u32] + 4u32 > limit { return 1u32; }
+        cursor[0u32] = cursor[0u32] + 4u32;
+        return 0u32;
+    }
+    if form == 7u32 {
+        if cursor[0u32] + 8u32 > limit { return 1u32; }
+        cursor[0u32] = cursor[0u32] + 8u32;
+        return 0u32;
+    }
+    if form == 15u32 {
+        let _ = ll_read_uleb128(data, cursor, limit);
+        return cursor[1u32];
+    }
+    if form == 13u32 {
+        let _ = ll_read_sleb128(data, cursor, limit);
+        return cursor[1u32];
+    }
+    if form == 30u32 { // DW_FORM_data16 (MD5)
+        if cursor[0u32] + 16u32 > limit { return 1u32; }
+        cursor[0u32] = cursor[0u32] + 16u32;
+        return 0u32;
+    }
+    2u32
+}
+
+fn dwarf_decode_line_unit(
+    elf: Ref<Array<U8>>,
+    unit_pos: U32,
+    unit_end: U32,
+    files: Ref<Array<U32>>,
+    rows: Ref<Array<U32>>,
+) -> U32 {
+    let cur: Array<U32> = [0u32, 0u32];
+    let ver = ll_read_u16_le(elf, unit_pos + 4u32);
+    if ver != 5u32 { return 0u32; }
+    let addr_size = u32_from_u8(elf[unit_pos + 6u32]);
+    let seg_size = u32_from_u8(elf[unit_pos + 7u32]);
+    if addr_size != 8u32 || seg_size != 0u32 { return 3u32; }
+    let hdr_len = ll_read_u32_le(elf, unit_pos + 8u32);
+    let prog_start = unit_pos + 12u32 + hdr_len;
+    if prog_start > unit_end || hdr_len < 6u32 { return 3u32; }
+
+    let min_insn = u32_from_u8(elf[unit_pos + 12u32]);
+    let max_ops = u32_from_u8(elf[unit_pos + 13u32]);
+    let def_stmt = u32_from_u8(elf[unit_pos + 14u32]);
+    let line_base_u8 = u32_from_u8(elf[unit_pos + 15u32]);
+    let line_range = u32_from_u8(elf[unit_pos + 16u32]);
+    let opcode_base = u32_from_u8(elf[unit_pos + 17u32]);
+    if min_insn == 0u32 || max_ops == 0u32 || line_range == 0u32 || opcode_base == 0u32 { return 3u32; }
+    let line_base_s64 = if line_base_u8 >= 128u32 {
+        u32_pair(line_base_u8 | 4294967040u32, 4294967295u32)
+    } else {
+        u32_pair(line_base_u8, 0u32)
+    };
+
+    let std_len_off = unit_pos + 18u32;
+    if std_len_off + (opcode_base - 1u32) > prog_start { return 3u32; }
+    cur[0u32] = std_len_off + (opcode_base - 1u32);
+
+    // Directory entry format + directories (skip)
+    if cur[0u32] >= prog_start { return 4u32; }
+    let dir_fmt_cnt = u32_from_u8(elf[cur[0u32]]);
+    cur[0u32] = cur[0u32] + 1u32;
+    let dir_forms: Array<U32> = [];
+    var fi = 0u32;
+    while fi < dir_fmt_cnt {
+        let _ = ll_read_uleb128(elf, &cur, prog_start);
+        if cur[1u32] != 0u32 { return 4u32; }
+        let fm = ll_read_uleb128(elf, &cur, prog_start);
+        if cur[1u32] != 0u32 { return 4u32; }
+        dir_forms.push(u32_low(fm));
+        fi = fi + 1u32;
+    }
+    let dir_cnt = ll_read_uleb128(elf, &cur, prog_start);
+    if cur[1u32] != 0u32 || dir_cnt > 4096u64 { return 4u32; }
+    var di = 0u32;
+    while di < u32_low(dir_cnt) {
+        var k = 0u32;
+        while k < dir_forms.length {
+            if dwarf_skip_lnct_form(elf, &cur, prog_start, dir_forms[k]) != 0u32 { return 4u32; }
+            k = k + 1u32;
+        }
+        di = di + 1u32;
+    }
+
+    // File name entry format + file table
+    if cur[0u32] >= prog_start { return 5u32; }
+    let file_fmt_cnt = u32_from_u8(elf[cur[0u32]]);
+    cur[0u32] = cur[0u32] + 1u32;
+    let file_cts: Array<U32> = [];
+    let file_forms: Array<U32> = [];
+    fi = 0u32;
+    while fi < file_fmt_cnt {
+        let ct = ll_read_uleb128(elf, &cur, prog_start);
+        if cur[1u32] != 0u32 { return 5u32; }
+        let fm = ll_read_uleb128(elf, &cur, prog_start);
+        if cur[1u32] != 0u32 { return 5u32; }
+        file_cts.push(u32_low(ct));
+        file_forms.push(u32_low(fm));
+        fi = fi + 1u32;
+    }
+    let file_cnt_val = ll_read_uleb128(elf, &cur, prog_start);
+    if cur[1u32] != 0u32 || file_cnt_val > 65536u64 { return 5u32; }
+    let file_base = files.length / 2u32;
+    let file_cnt = u32_low(file_cnt_val);
+    di = 0u32;
+    while di < file_cnt {
+        var p_start = 0u32;
+        var p_end = 0u32;
+        var k = 0u32;
+        while k < file_forms.length {
+            let ct = file_cts[k];
+            let fm = file_forms[k];
+            if ct == 1u32 && fm == 8u32 {
+                p_start = cur[0u32];
+                p_end = dwarf_read_cstr_end(elf, &cur, prog_start);
+                if p_end == 4294967295u32 { return 5u32; }
+            } else {
+                if dwarf_skip_lnct_form(elf, &cur, prog_start, fm) != 0u32 { return 5u32; }
+            }
+            k = k + 1u32;
+        }
+        files.push(p_start);
+        files.push(p_end);
+        di = di + 1u32;
+    }
+
+    // Execute DWARF 5 line-number program
+    cur[0u32] = prog_start;
+    var addr = 0u64;
+    var reg_file = 1u32;
+    var reg_line = 1u32;
+    var reg_col = 0u32;
+    var is_stmt = def_stmt != 0u32;
+    var prol_end = false;
+    var epil_beg = false;
+    var seq_first_row = rows.length;
+
+    while cur[0u32] < unit_end {
+        let op = u32_from_u8(elf[cur[0u32]]);
+        cur[0u32] = cur[0u32] + 1u32;
+        if op == 0u32 {
+            let ext_len_v = ll_read_uleb128(elf, &cur, unit_end);
+            if cur[1u32] != 0u32 || ext_len_v == 0u64 { return 6u32; }
+            let ext_len = u32_low(ext_len_v);
+            if ext_len > unit_end - cur[0u32] { return 6u32; }
+            let ext_end = cur[0u32] + ext_len;
+            let sub = u32_from_u8(elf[cur[0u32]]);
+            cur[0u32] = cur[0u32] + 1u32;
+            if sub == 1u32 {
+                if rows.length > seq_first_row {
+                    let prev = rows.length - 8u32;
+                    rows[prev + 6u32] = u32_low(addr);
+                    rows[prev + 7u32] = u32_high(addr);
+                }
+                addr = 0u64;
+                reg_file = 1u32;
+                reg_line = 1u32;
+                reg_col = 0u32;
+                is_stmt = def_stmt != 0u32;
+                prol_end = false;
+                epil_beg = false;
+                seq_first_row = rows.length;
+            } else if sub == 2u32 {
+                if ext_end - cur[0u32] != 8u32 { return 6u32; }
+                addr = ll_read_u64_le(elf, cur[0u32]);
+                cur[0u32] = ext_end;
+            } else {
+                cur[0u32] = ext_end;
+            }
+        } else if op < opcode_base {
+            if op == 1u32 {
+                if rows.length > seq_first_row {
+                    let prev = rows.length - 8u32;
+                    rows[prev + 6u32] = u32_low(addr);
+                    rows[prev + 7u32] = u32_high(addr);
+                }
+                let fidx = if reg_file < file_cnt { file_base + reg_file } else { file_base };
+                let fl = (if is_stmt { 1u32 } else { 0u32 })
+                    | (if prol_end { 2u32 } else { 0u32 })
+                    | (if epil_beg { 4u32 } else { 0u32 });
+                rows.push(u32_low(addr));
+                rows.push(u32_high(addr));
+                rows.push(fidx);
+                rows.push(reg_line);
+                rows.push(reg_col);
+                rows.push(fl);
+                rows.push(u32_low(addr));
+                rows.push(u32_high(addr));
+                prol_end = false;
+                epil_beg = false;
+            } else if op == 2u32 {
+                let adv = ll_read_uleb128(elf, &cur, unit_end);
+                if cur[1u32] != 0u32 { return 6u32; }
+                addr = addr + adv * u32_pair(min_insn, 0u32);
+            } else if op == 3u32 {
+                let dl = ll_read_sleb128(elf, &cur, unit_end);
+                if cur[1u32] != 0u32 { return 6u32; }
+                reg_line = u32_low(u32_pair(reg_line, 0u32) + dl);
+            } else if op == 4u32 {
+                let f = ll_read_uleb128(elf, &cur, unit_end);
+                if cur[1u32] != 0u32 { return 6u32; }
+                reg_file = u32_low(f);
+            } else if op == 5u32 {
+                let c = ll_read_uleb128(elf, &cur, unit_end);
+                if cur[1u32] != 0u32 { return 6u32; }
+                reg_col = u32_low(c);
+            } else if op == 6u32 {
+                is_stmt = !is_stmt;
+            } else if op == 8u32 {
+                let adj = 255u32 - opcode_base;
+                addr = addr + u32_pair((adj / line_range) * min_insn, 0u32);
+            } else if op == 9u32 {
+                if cur[0u32] + 2u32 > unit_end { return 6u32; }
+                addr = addr + u32_pair(ll_read_u16_le(elf, cur[0u32]), 0u32);
+                cur[0u32] = cur[0u32] + 2u32;
+            } else if op == 10u32 {
+                prol_end = true;
+            } else if op == 11u32 {
+                epil_beg = true;
+            } else if op == 12u32 {
+                let _ = ll_read_uleb128(elf, &cur, unit_end);
+            } else {
+                let nargs = u32_from_u8(elf[std_len_off + (op - 1u32)]);
+                var a = 0u32;
+                while a < nargs {
+                    let _ = ll_read_uleb128(elf, &cur, unit_end);
+                    if cur[1u32] != 0u32 { return 6u32; }
+                    a = a + 1u32;
+                }
+            }
+        } else {
+            let adj = op - opcode_base;
+            let addr_adv = (adj / line_range) * min_insn;
+            let line_inc = u32_pair(adj % line_range, 0u32) + line_base_s64;
+            addr = addr + u32_pair(addr_adv, 0u32);
+            reg_line = u32_low(u32_pair(reg_line, 0u32) + line_inc);
+            if rows.length > seq_first_row {
+                let prev = rows.length - 8u32;
+                rows[prev + 6u32] = u32_low(addr);
+                rows[prev + 7u32] = u32_high(addr);
+            }
+            let fidx = if reg_file < file_cnt { file_base + reg_file } else { file_base };
+            let fl = (if is_stmt { 1u32 } else { 0u32 })
+                | (if prol_end { 2u32 } else { 0u32 })
+                | (if epil_beg { 4u32 } else { 0u32 });
+            rows.push(u32_low(addr));
+            rows.push(u32_high(addr));
+            rows.push(fidx);
+            rows.push(reg_line);
+            rows.push(reg_col);
+            rows.push(fl);
+            rows.push(u32_low(addr));
+            rows.push(u32_high(addr));
+            prol_end = false;
+            epil_beg = false;
+        }
+    }
+    0u32
+}
+
+pub fn ll_dwarf_decode_lines(
+    elf: Ref<Array<U8>>,
+    sec_off: U32,
+    sec_size: U32,
+    files: Ref<Array<U32>>,
+    rows: Ref<Array<U32>>,
+) -> U32 {
+    if sec_off > elf.length || sec_size > elf.length - sec_off { return 1u32; }
+    let sec_end = sec_off + sec_size;
+    var unit_pos = sec_off;
+    while unit_pos < sec_end {
+        if sec_end - unit_pos < 12u32 { return 2u32; }
+        let unit_len = ll_read_u32_le(elf, unit_pos);
+        if unit_len == 4294967295u32 || unit_len > sec_end - (unit_pos + 4u32) { return 2u32; }
+        let unit_end = unit_pos + 4u32 + unit_len;
+        let err = dwarf_decode_line_unit(elf, unit_pos, unit_end, files, rows);
+        if err != 0u32 { return err; }
+        unit_pos = unit_end;
+    }
+    0u32
+}
+
+pub struct LineHit {
+    found: Bool
+    file_idx: U32
+    line: U32
+    column: U32
+    flags: U32
+}
+
+// Resolve PC -> source (file_idx, line, column).
+pub fn ll_dwarf_pc_to_line(rows: Ref<Array<U32>>, pc: U64) -> LineHit {
+    var i = 0u32;
+    while i < rows.length {
+        let start = u32_pair(rows[i], rows[i + 1u32]);
+        let end = u32_pair(rows[i + 6u32], rows[i + 7u32]);
+        if pc >= start && pc < end {
+            return LineHit::{
+                found: true
+                file_idx: rows[i + 2u32]
+                line: rows[i + 3u32]
+                column: rows[i + 4u32]
+                flags: rows[i + 5u32]
+            };
+        }
+        i = i + 8u32;
+    }
+    LineHit::{ found: false; file_idx: 0u32; line: 0u32; column: 0u32; flags: 0u32 }
+}
+
+fn dwarf_path_matches_suffix(elf: Ref<Array<U8>>, start: U32, end: U32, suffix: String) -> Bool {
+    let n = end - start;
+    if suffix.len > n { return false; }
+    let off = end - suffix.len;
+    if off > start && elf[off - 1u32] != 47u8 && elf[off - 1u32] != 92u8 { return false; }
+    ll_bytes_match_magic(elf, off, suffix)
+}
+
+// Resolve source breakpoint (path suffix, 1-based line, optional column 0=any) -> legal PCs.
+pub fn ll_dwarf_line_to_pcs(
+    elf: Ref<Array<U8>>,
+    files: Ref<Array<U32>>,
+    rows: Ref<Array<U32>>,
+    path_suffix: String,
+    line_and_col: U64,
+    out_pcs: Ref<Array<U64>>,
+) -> U32 {
+    let want_line = u32_low(line_and_col);
+    let want_col = u32_high(line_and_col);
+    var i = 0u32;
+    while i < rows.length {
+        let r_line = rows[i + 3u32];
+        let r_col = rows[i + 4u32];
+        let r_flags = rows[i + 5u32];
+        if r_line == want_line && (r_flags & 1u32) != 0u32 && (want_col == 0u32 || r_col == want_col) {
+            let fidx = rows[i + 2u32];
+            let fs = files[fidx * 2u32];
+            let fe = files[fidx * 2u32 + 1u32];
+            if dwarf_path_matches_suffix(elf, fs, fe, path_suffix) {
+                let pc = u32_pair(rows[i], rows[i + 1u32]);
+                let end = u32_pair(rows[i + 6u32], rows[i + 7u32]);
+                if end > pc {
+                    out_pcs.push(pc);
+                }
+            }
+        }
+        i = i + 8u32;
+    }
+    out_pcs.length
+}
+
+fn dwarf_path_matches_bytes(
+    elf: Ref<Array<U8>>,
+    fs: U32,
+    fe: U32,
+    wanted: Ref<Array<U8>>,
+) -> Bool {
+    if wanted.length == 0u32 { return false; }
+    // Compare by basename if full path doesn't match directly.
+    var ws = 0u32;
+    var wi = 0u32;
+    while wi < wanted.length {
+        if wanted[wi] == 47u8 || wanted[wi] == 92u8 { ws = wi + 1u32; }
+        wi = wi + 1u32;
+    }
+    let wlen = wanted.length - ws;
+    if wlen == 0u32 || fe < fs || fe - fs < wlen { return false; }
+    let start = fe - wlen;
+    if start > fs && elf[start - 1u32] != 47u8 && elf[start - 1u32] != 92u8 { return false; }
+    var i = 0u32;
+    while i < wlen {
+        if elf[start + i] != wanted[ws + i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+pub fn ll_dwarf_line_to_pcs_bytes(
+    elf: Ref<Array<U8>>,
+    files: Ref<Array<U32>>,
+    rows: Ref<Array<U32>>,
+    path_bytes: Ref<Array<U8>>,
+    line_and_col: U64,
+    out_pcs: Ref<Array<U64>>,
+) -> U32 {
+    let want_line = u32_low(line_and_col);
+    let want_col = u32_high(line_and_col);
+    var i = 0u32;
+    while i < rows.length {
+        let r_line = rows[i + 3u32];
+        let r_col = rows[i + 4u32];
+        let r_flags = rows[i + 5u32];
+        if r_line == want_line && (r_flags & 1u32) != 0u32 && (want_col == 0u32 || r_col == want_col) {
+            let fidx = rows[i + 2u32];
+            let fs = files[fidx * 2u32];
+            let fe = files[fidx * 2u32 + 1u32];
+            if dwarf_path_matches_bytes(elf, fs, fe, path_bytes) {
+                let pc = u32_pair(rows[i], rows[i + 1u32]);
+                let end = u32_pair(rows[i + 6u32], rows[i + 7u32]);
+                if end > pc {
+                    out_pcs.push(pc);
+                }
+            }
+        }
+        i = i + 8u32;
+    }
+    out_pcs.length
+}
+
+// =============================================================================
+// 2. DWARF 5 .debug_rnglists & .debug_loclists + Location Expression Evaluator
+// =============================================================================
+
+// Check if `pc` lies inside the range list at `list_off` within `.debug_rnglists`.
+pub fn ll_dwarf_rnglist_contains(
+    elf: Ref<Array<U8>>,
+    sec_off: U32,
+    sec_size: U32,
+    list_off: U32,
+    pc: U64,
+) -> Bool {
+    if sec_off > elf.length || sec_size > elf.length - sec_off || list_off >= sec_size { return false; }
+    let limit = sec_off + sec_size;
+    let cur: Array<U32> = [sec_off + list_off, 0u32];
+    var base_addr = 0u64;
+    var guard = 0u32;
+    while cur[0u32] < limit && guard < 4096u32 {
+        guard = guard + 1u32;
+        let kind = u32_from_u8(elf[cur[0u32]]);
+        cur[0u32] = cur[0u32] + 1u32;
+        if kind == 0u32 { return false; } // DW_RLE_end_of_list
+        if kind == 5u32 { // DW_RLE_base_address
+            if cur[0u32] + 8u32 > limit { return false; }
+            base_addr = ll_read_u64_le(elf, cur[0u32]);
+            cur[0u32] = cur[0u32] + 8u32;
+        } else if kind == 4u32 { // DW_RLE_offset_pair
+            let a = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 { return false; }
+            let b = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 { return false; }
+            if pc >= base_addr + a && pc < base_addr + b { return true; }
+        } else if kind == 6u32 { // DW_RLE_start_end
+            if cur[0u32] + 16u32 > limit { return false; }
+            let a = ll_read_u64_le(elf, cur[0u32]);
+            let b = ll_read_u64_le(elf, cur[0u32] + 8u32);
+            cur[0u32] = cur[0u32] + 16u32;
+            if pc >= a && pc < b { return true; }
+        } else if kind == 7u32 { // DW_RLE_start_length
+            if cur[0u32] + 8u32 > limit { return false; }
+            let a = ll_read_u64_le(elf, cur[0u32]);
+            cur[0u32] = cur[0u32] + 8u32;
+            let n = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 { return false; }
+            if pc >= a && pc < a + n { return true; }
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+pub struct LocExprSpan {
+    found: Bool
+    start: U32
+    end: U32
+}
+
+// Find the DWARF location expression covering `pc` in `.debug_loclists` at `list_off`.
+pub fn ll_dwarf_find_loc_expr(
+    elf: Ref<Array<U8>>,
+    sec_off: U32,
+    sec_size: U32,
+    list_off: U32,
+    pc: U64,
+) -> LocExprSpan {
+    if sec_off > elf.length || sec_size > elf.length - sec_off || list_off >= sec_size {
+        return LocExprSpan::{ found: false; start: 0u32; end: 0u32 };
+    }
+    let limit = sec_off + sec_size;
+    let cur: Array<U32> = [sec_off + list_off, 0u32];
+    var base_addr = 0u64;
+    var guard = 0u32;
+    while cur[0u32] < limit && guard < 4096u32 {
+        guard = guard + 1u32;
+        let kind = u32_from_u8(elf[cur[0u32]]);
+        cur[0u32] = cur[0u32] + 1u32;
+        if kind == 0u32 { break; } // DW_LLE_end_of_list
+        if kind == 6u32 { // DW_LLE_base_address
+            if cur[0u32] + 8u32 > limit { break; }
+            base_addr = ll_read_u64_le(elf, cur[0u32]);
+            cur[0u32] = cur[0u32] + 8u32;
+        } else if kind == 4u32 || kind == 7u32 || kind == 8u32 {
+            var lo = 0u64;
+            var hi = 0u64;
+            if kind == 4u32 {
+                let a = ll_read_uleb128(elf, &cur, limit);
+                if cur[1u32] != 0u32 { break; }
+                let b = ll_read_uleb128(elf, &cur, limit);
+                if cur[1u32] != 0u32 { break; }
+                lo = base_addr + a;
+                hi = base_addr + b;
+            } else if kind == 7u32 { // DW_LLE_start_end
+                if cur[0u32] + 16u32 > limit { break; }
+                lo = ll_read_u64_le(elf, cur[0u32]);
+                hi = ll_read_u64_le(elf, cur[0u32] + 8u32);
+                cur[0u32] = cur[0u32] + 16u32;
+            } else { // DW_LLE_start_length
+                if cur[0u32] + 8u32 > limit { break; }
+                lo = ll_read_u64_le(elf, cur[0u32]);
+                cur[0u32] = cur[0u32] + 8u32;
+                let n = ll_read_uleb128(elf, &cur, limit);
+                if cur[1u32] != 0u32 { break; }
+                hi = lo + n;
+            }
+            let elen_v = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 || elen_v > 1024u64 { break; }
+            let elen = u32_low(elen_v);
+            if elen > limit - cur[0u32] { break; }
+            let es = cur[0u32];
+            let ee = es + elen;
+            cur[0u32] = ee;
+            if pc >= lo && pc < hi {
+                return LocExprSpan::{ found: true; start: es; end: ee };
+            }
+        } else if kind == 5u32 { // DW_LLE_default_location
+            let elen_v = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 || elen_v > 1024u64 { break; }
+            let elen = u32_low(elen_v);
+            if elen > limit - cur[0u32] { break; }
+            return LocExprSpan::{ found: true; start: cur[0u32]; end: cur[0u32] + elen };
+        } else {
+            break;
+        }
+    }
+    LocExprSpan::{ found: false; start: 0u32; end: 0u32 }
+}
+
+pub struct LocValue {
+    available: Bool
+    bits: U64
+    byte_width: U32
+    err: U32
+}
+
+pub struct LocEvalCtx {
+    expr_start: U32
+    expr_end: U32
+    val_width: U32
+    frame_base: U64
+    mem_base: U64
+}
+
+fn dwarf_read_mem_n(
+    mem: Ref<Array<U8>>,
+    mem_base: U64,
+    addr: U64,
+    width: U32,
+    err_out: Ref<Array<U32>>,
+) -> U64 {
+    if width == 0u32 || width > 8u32 || addr < mem_base {
+        err_out[0u32] = 1u32;
+        return 0u64;
+    }
+    let rel64 = addr - mem_base;
+    if u32_high(rel64) != 0u32 {
+        err_out[0u32] = 1u32;
+        return 0u64;
+    }
+    let off = u32_low(rel64);
+    if off > mem.length || width > mem.length - off {
+        err_out[0u32] = 1u32;
+        return 0u64;
+    }
+    var acc = 0u64;
+    var i = 0u32;
+    while i < width {
+        let shift = u32_pair(i * 8u32, 0u32);
+        acc = acc | (u32_pair(u32_from_u8(mem[off + i]), 0u32) << shift);
+        i = i + 1u32;
+    }
+    acc
+}
+
+// Evaluate a DWARF 5 location expression (including DW_OP_reg*, DW_OP_breg*, DW_OP_fbreg,
+// DW_OP_implicit_value, DW_OP_constu + DW_OP_stack_value, and composite DW_OP_piece).
+pub fn ll_dwarf_eval_loc(
+    elf: Ref<Array<U8>>,
+    ctx: LocEvalCtx,
+    regs: Ref<Array<U64>>,
+    mem: Ref<Array<U8>>,
+) -> LocValue {
+    if ctx.expr_start >= ctx.expr_end || ctx.expr_end > elf.length || ctx.val_width == 0u32 || ctx.val_width > 8u32 {
+        return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 1u32 };
+    }
+    let cur: Array<U32> = [ctx.expr_start, 0u32];
+    let limit = ctx.expr_end;
+    var piece_acc = 0u64;
+    var piece_bit_pos = 0u32;
+    var saw_piece = false;
+
+    // Piece state: kind 0=empty, 1=value(val_bits), 2=addr(addr_val)
+    var cur_kind = 0u32;
+    var cur_val = 0u64;
+    let mem_err: Array<U32> = [0u32];
+
+    while cur[0u32] < limit {
+        let op = u32_from_u8(elf[cur[0u32]]);
+        cur[0u32] = cur[0u32] + 1u32;
+        if op >= 80u32 && op <= 111u32 { // DW_OP_reg0..31
+            let r = op - 80u32;
+            if r >= regs.length { return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 2u32 }; }
+            cur_kind = 1u32;
+            cur_val = regs[r];
+        } else if op == 144u32 { // DW_OP_regx
+            let rr = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 || u32_low(rr) >= regs.length {
+                return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 2u32 };
+            }
+            cur_kind = 1u32;
+            cur_val = regs[u32_low(rr)];
+        } else if op >= 112u32 && op <= 143u32 { // DW_OP_breg0..31
+            let r = op - 112u32;
+            let disp = ll_read_sleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 || r >= regs.length {
+                return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 2u32 };
+            }
+            cur_kind = 2u32;
+            cur_val = regs[r] + disp;
+        } else if op == 146u32 { // DW_OP_bregx
+            let rr = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 { return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 2u32 }; }
+            let disp = ll_read_sleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 || u32_low(rr) >= regs.length {
+                return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 2u32 };
+            }
+            cur_kind = 2u32;
+            cur_val = regs[u32_low(rr)] + disp;
+        } else if op == 145u32 { // DW_OP_fbreg
+            let disp = ll_read_sleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 { return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 2u32 }; }
+            cur_kind = 2u32;
+            cur_val = ctx.frame_base + disp;
+        } else if op == 16u32 { // DW_OP_constu
+            let cv = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 { return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 2u32 }; }
+            cur_kind = 2u32;
+            cur_val = cv;
+        } else if op == 159u32 { // DW_OP_stack_value
+            cur_kind = 1u32;
+        } else if op == 158u32 { // DW_OP_implicit_value
+            let sz_v = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 || sz_v == 0u64 || sz_v > 8u64 {
+                return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 3u32 };
+            }
+            let sz = u32_low(sz_v);
+            if sz > limit - cur[0u32] {
+                return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 3u32 };
+            }
+            var acc = 0u64;
+            var bi = 0u32;
+            while bi < sz {
+                acc = acc | (u32_pair(u32_from_u8(elf[cur[0u32] + bi]), 0u32) << u32_pair(bi * 8u32, 0u32));
+                bi = bi + 1u32;
+            }
+            cur[0u32] = cur[0u32] + sz;
+            cur_kind = 1u32;
+            cur_val = acc;
+        } else if op == 147u32 { // DW_OP_piece
+            let psz_v = ll_read_uleb128(elf, &cur, limit);
+            if cur[1u32] != 0u32 || psz_v == 0u64 || psz_v > 8u64 {
+                return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 4u32 };
+            }
+            let psz = u32_low(psz_v);
+            if piece_bit_pos + psz * 8u32 > 64u32 {
+                return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 4u32 };
+            }
+            saw_piece = true;
+            if cur_kind == 0u32 {
+                // Empty piece means part of the composite value is unavailable!
+                return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 0u32 };
+            }
+            var pbits = cur_val;
+            if cur_kind == 2u32 {
+                mem_err[0u32] = 0u32;
+                pbits = dwarf_read_mem_n(mem, ctx.mem_base, cur_val, psz, &mem_err);
+                if mem_err[0u32] != 0u32 {
+                    return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 5u32 };
+                }
+            }
+            let mask = if psz == 8u32 { 18446744073709551615u64 } else { (1u64 << u32_pair(psz * 8u32, 0u32)) - 1u64 };
+            piece_acc = piece_acc | ((pbits & mask) << u32_pair(piece_bit_pos, 0u32));
+            piece_bit_pos = piece_bit_pos + psz * 8u32;
+            cur_kind = 0u32;
+            cur_val = 0u64;
+        } else {
+            return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 6u32 };
+        }
+    }
+
+    if saw_piece {
+        return LocValue::{ available: true; bits: piece_acc; byte_width: piece_bit_pos / 8u32; err: 0u32 };
+    }
+    if cur_kind == 0u32 {
+        return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 0u32 };
+    }
+    var out_bits = cur_val;
+    if cur_kind == 2u32 {
+        mem_err[0u32] = 0u32;
+        out_bits = dwarf_read_mem_n(mem, ctx.mem_base, cur_val, ctx.val_width, &mem_err);
+        if mem_err[0u32] != 0u32 {
+            return LocValue::{ available: false; bits: 0u64; byte_width: 0u32; err: 5u32 };
+        }
+    }
+    let mask = if ctx.val_width == 8u32 { 18446744073709551615u64 } else { (1u64 << u32_pair(ctx.val_width * 8u32, 0u32)) - 1u64 };
+    LocValue::{ available: true; bits: out_bits & mask; byte_width: ctx.val_width; err: 0u32 }
+}
+
+// =============================================================================
+// 3. DWARF 5 .debug_abbrev + .debug_info DIE decoder
+// =============================================================================
+// Extracted flat tables:
+//   fns:   12 U32 words per subprogram:
+//          [name_s, name_e, link_s, link_e, low_lo, low_hi, high_lo, high_hi, fb_op, cu_off, die_off, file_idx]
+//   vars:  12 U32 words per formal_parameter/variable:
+//          [name_s, name_e, is_param, fn_idx, slo_lo, slo_hi, shi_lo, shi_hi, loc_off, has_loc, type_ref, rng_off]
+//          (rng_off == 4294967295 means use [slo, shi]; otherwise check .debug_rnglists at rng_off)
+//   types: 6 U32 words per type DIE:
+//          [die_off, tag, name_s, name_e, encoding, byte_size] (byte_size holds ref_off for DW_TAG_typedef)
+//   inlines: 8 U32 words per inlined_subroutine:
+//          [origin_die_off, low_lo, low_hi, high_lo, high_hi, call_file, call_line, fn_idx]
+
+fn dwarf_load_abbrevs(
+    elf: Ref<Array<U8>>,
+    ab_off: U32,
+    ab_limit: U32,
+    ab_meta: Ref<Array<U32>>,
+    ab_attrs: Ref<Array<U32>>,
+) -> U32 {
+    let cur: Array<U32> = [ab_off, 0u32];
+    var guard = 0u32;
+    while cur[0u32] < ab_limit && guard < 4096u32 {
+        guard = guard + 1u32;
+        let code_v = ll_read_uleb128(elf, &cur, ab_limit);
+        if cur[1u32] != 0u32 { return 1u32; }
+        let code = u32_low(code_v);
+        if code == 0u32 { return 0u32; }
+        let tag_v = ll_read_uleb128(elf, &cur, ab_limit);
+        if cur[1u32] != 0u32 || cur[0u32] >= ab_limit { return 1u32; }
+        let has_children = u32_from_u8(elf[cur[0u32]]);
+        cur[0u32] = cur[0u32] + 1u32;
+        let attr_start = ab_attrs.length;
+        var acount = 0u32;
+        while cur[0u32] < ab_limit && acount < 128u32 {
+            let at_v = ll_read_uleb128(elf, &cur, ab_limit);
+            if cur[1u32] != 0u32 { return 1u32; }
+            let fm_v = ll_read_uleb128(elf, &cur, ab_limit);
+            if cur[1u32] != 0u32 { return 1u32; }
+            let at = u32_low(at_v);
+            let fm = u32_low(fm_v);
+            if at == 0u32 && fm == 0u32 { break; }
+            var iconst = 0u32;
+            if fm == 33u32 { // DW_FORM_implicit_const
+                let ic = ll_read_sleb128(elf, &cur, ab_limit);
+                if cur[1u32] != 0u32 { return 1u32; }
+                iconst = u32_low(ic);
+            }
+            ab_attrs.push(at);
+            ab_attrs.push(fm);
+            ab_attrs.push(iconst);
+            acount = acount + 1u32;
+        }
+        ab_meta.push(code);
+        ab_meta.push(u32_low(tag_v));
+        ab_meta.push(has_children);
+        ab_meta.push(attr_start);
+        ab_meta.push(acount);
+    }
+    0u32
+}
+
+fn dwarf_find_abbrev(ab_meta: Ref<Array<U32>>, code: U32) -> U32 {
+    var i = 0u32;
+    while i < ab_meta.length {
+        if ab_meta[i] == code { return i; }
+        i = i + 5u32;
+    }
+    4294967295u32
+}
+
+// Read one DWARF attribute value; returns 0 on success, writing (val_u64, extra_u32) to out_val (3 U32 words: [lo, hi, extra]).
+fn dwarf_read_form(
+    elf: Ref<Array<U8>>,
+    cur: Ref<Array<U32>>,
+    limit: U32,
+    form: U32,
+    iconst: U32,
+    out_val: Ref<Array<U32>>,
+) -> U32 {
+    out_val[0u32] = 0u32;
+    out_val[1u32] = 0u32;
+    out_val[2u32] = 0u32;
+    if form == 1u32 || form == 7u32 { // addr (8B) / data8
+        if cur[0u32] + 8u32 > limit { return 1u32; }
+        out_val[0u32] = ll_read_u32_le(elf, cur[0u32]);
+        out_val[1u32] = ll_read_u32_le(elf, cur[0u32] + 4u32);
+        cur[0u32] = cur[0u32] + 8u32;
+        return 0u32;
+    }
+    if form == 6u32 || form == 19u32 || form == 23u32 || form == 14u32 || form == 31u32 { // data4 / ref4 / sec_offset / strp / line_strp
+        if cur[0u32] + 4u32 > limit { return 1u32; }
+        out_val[0u32] = ll_read_u32_le(elf, cur[0u32]);
+        cur[0u32] = cur[0u32] + 4u32;
+        return 0u32;
+    }
+    if form == 5u32 { // data2
+        if cur[0u32] + 2u32 > limit { return 1u32; }
+        out_val[0u32] = ll_read_u16_le(elf, cur[0u32]);
+        cur[0u32] = cur[0u32] + 2u32;
+        return 0u32;
+    }
+    if form == 11u32 || form == 12u32 { // data1 / flag
+        if cur[0u32] + 1u32 > limit { return 1u32; }
+        out_val[0u32] = u32_from_u8(elf[cur[0u32]]);
+        cur[0u32] = cur[0u32] + 1u32;
+        return 0u32;
+    }
+    if form == 8u32 { // string (inline NUL-terminated)
+        let start = cur[0u32];
+        let end = dwarf_read_cstr_end(elf, cur, limit);
+        if end == 4294967295u32 { return 1u32; }
+        out_val[0u32] = start;
+        out_val[1u32] = end;
+        return 0u32;
+    }
+    if form == 15u32 || form == 21u32 { // udata / ref_udata
+        let r = ll_read_uleb128(elf, cur, limit);
+        if cur[1u32] != 0u32 { return 1u32; }
+        out_val[0u32] = u32_low(r);
+        out_val[1u32] = u32_high(r);
+        return 0u32;
+    }
+    if form == 13u32 { // sdata
+        let r = ll_read_sleb128(elf, cur, limit);
+        if cur[1u32] != 0u32 { return 1u32; }
+        out_val[0u32] = u32_low(r);
+        out_val[1u32] = u32_high(r);
+        return 0u32;
+    }
+    if form == 24u32 { // exprloc
+        let r = ll_read_uleb128(elf, cur, limit);
+        if cur[1u32] != 0u32 || r > 1024u64 { return 1u32; }
+        let n = u32_low(r);
+        if n > limit - cur[0u32] { return 1u32; }
+        out_val[0u32] = cur[0u32];
+        out_val[1u32] = cur[0u32] + n;
+        if n > 0u32 { out_val[2u32] = u32_from_u8(elf[cur[0u32]]); }
+        cur[0u32] = cur[0u32] + n;
+        return 0u32;
+    }
+    if form == 10u32 { // block1
+        if cur[0u32] >= limit { return 1u32; }
+        let n = u32_from_u8(elf[cur[0u32]]);
+        cur[0u32] = cur[0u32] + 1u32;
+        if n > limit - cur[0u32] { return 1u32; }
+        out_val[0u32] = cur[0u32];
+        out_val[1u32] = cur[0u32] + n;
+        cur[0u32] = cur[0u32] + n;
+        return 0u32;
+    }
+    if form == 25u32 { // flag_present
+        out_val[0u32] = 1u32;
+        return 0u32;
+    }
+    if form == 33u32 { // implicit_const
+        out_val[0u32] = iconst;
+        return 0u32;
+    }
+    2u32
+}
+
+pub struct DwarfInfoSections {
+    info_off: U32
+    info_size: U32
+    abbrev_off: U32
+    abbrev_size: U32
+}
+
+pub struct DwarfUnitRange {
+    unit_pos: U32
+    unit_end: U32
+    info_off: U32
+    abbrev_off: U32
+    abbrev_size: U32
+}
+
+fn dwarf_decode_info_unit(
+    elf: Ref<Array<U8>>,
+    u: DwarfUnitRange,
+    fns: Ref<Array<U32>>,
+    vars: Ref<Array<U32>>,
+    types: Ref<Array<U32>>,
+    inlines: Ref<Array<U32>>,
+) -> U32 {
+    let ver = ll_read_u16_le(elf, u.unit_pos + 4u32);
+    if ver != 5u32 { return 0u32; }
+    let utype = u32_from_u8(elf[u.unit_pos + 6u32]);
+    let addr_sz = u32_from_u8(elf[u.unit_pos + 7u32]);
+    let ab_rel = ll_read_u32_le(elf, u.unit_pos + 8u32);
+    if utype != 1u32 || addr_sz != 8u32 || ab_rel >= u.abbrev_size { return 0u32; }
+
+    let ab_meta: Array<U32> = [];
+    let ab_attrs: Array<U32> = [];
+    if dwarf_load_abbrevs(elf, u.abbrev_off + ab_rel, u.abbrev_off + u.abbrev_size, &ab_meta, &ab_attrs) != 0u32 {
+        return 3u32;
+    }
+
+    let cur: Array<U32> = [u.unit_pos + 12u32, 0u32];
+    let fval: Array<U32> = [0u32, 0u32, 0u32];
+    let s_stack: Array<U32> = [];
+    var depth = 0u32;
+    var cur_fn_idx = 4294967295u32;
+
+    while cur[0u32] < u.unit_end {
+        let die_abs = cur[0u32];
+        let die_rel = die_abs - u.unit_pos;
+        let code_v = ll_read_uleb128(elf, &cur, u.unit_end);
+        if cur[1u32] != 0u32 { return 4u32; }
+        let code = u32_low(code_v);
+        if code == 0u32 {
+            if depth > 0u32 {
+                depth = depth - 1u32;
+                let popped_tag = s_stack[depth * 6u32];
+                if popped_tag == 46u32 { cur_fn_idx = 4294967295u32; }
+            }
+            continue;
+        }
+        let am = dwarf_find_abbrev(&ab_meta, code);
+        if am == 4294967295u32 { return 4u32; }
+        let tag = ab_meta[am + 1u32];
+        let has_children = ab_meta[am + 2u32] != 0u32;
+        let a_start = ab_meta[am + 3u32];
+        let a_cnt = ab_meta[am + 4u32];
+
+        var name_s = 0u32;
+        var name_e = 0u32;
+        var link_s = 0u32;
+        var link_e = 0u32;
+        var low_pc = 0u64;
+        var high_pc_raw = 0u64;
+        var high_is_len = false;
+        var has_low = false;
+        var loc_off = 0u32;
+        var has_loc = false;
+        var rng_off = 4294967295u32;
+        var type_ref = 0u32;
+        var enc = 0u32;
+        var bsize = 0u32;
+        var fb_op = 0u32;
+        var f_idx = 0u32;
+        var origin_ref = 0u32;
+        var call_file = 0u32;
+        var call_line = 0u32;
+
+        var ai = 0u32;
+        while ai < a_cnt {
+            let ab = a_start + ai * 3u32;
+            let attr = ab_attrs[ab];
+            let form = ab_attrs[ab + 1u32];
+            let iconst = ab_attrs[ab + 2u32];
+            if dwarf_read_form(elf, &cur, u.unit_end, form, iconst, &fval) != 0u32 { return 5u32; }
+            if attr == 3u32 && form == 8u32 { name_s = fval[0u32]; name_e = fval[1u32]; }
+            else if attr == 110u32 && form == 8u32 { link_s = fval[0u32]; link_e = fval[1u32]; }
+            else if attr == 17u32 { low_pc = u32_pair(fval[0u32], fval[1u32]); has_low = true; }
+            else if attr == 18u32 { high_pc_raw = u32_pair(fval[0u32], fval[1u32]); high_is_len = form != 1u32; }
+            else if attr == 2u32 && form == 23u32 { loc_off = fval[0u32]; has_loc = true; }
+            else if attr == 85u32 && form == 23u32 { rng_off = fval[0u32]; }
+            else if attr == 73u32 && form == 19u32 { type_ref = fval[0u32]; }
+            else if attr == 62u32 { enc = fval[0u32]; }
+            else if attr == 11u32 { bsize = fval[0u32]; }
+            else if attr == 64u32 { fb_op = fval[2u32]; }
+            else if attr == 58u32 { f_idx = fval[0u32]; }
+            else if attr == 49u32 && form == 19u32 { origin_ref = fval[0u32]; }
+            else if attr == 88u32 { call_file = fval[0u32]; }
+            else if attr == 89u32 { call_line = fval[0u32]; }
+            ai = ai + 1u32;
+        }
+        let high_pc = if has_low { if high_is_len { low_pc + high_pc_raw } else { high_pc_raw } } else { 0u64 };
+
+        if tag == 46u32 && has_low && high_pc > low_pc {
+            let fn_index = fns.length / 12u32;
+            fns.push(name_s);
+            fns.push(name_e);
+            fns.push(link_s);
+            fns.push(link_e);
+            fns.push(u32_low(low_pc));
+            fns.push(u32_high(low_pc));
+            fns.push(u32_low(high_pc));
+            fns.push(u32_high(high_pc));
+            fns.push(fb_op);
+            fns.push(u.unit_pos - u.info_off);
+            fns.push(die_rel);
+            fns.push(f_idx);
+            if has_children { cur_fn_idx = fn_index; }
+        } else if tag == 46u32 && !has_low {
+            types.push(die_rel);
+            types.push(46u32);
+            types.push(name_s);
+            types.push(name_e);
+            types.push(f_idx);
+            types.push(0u32);
+        } else if tag == 36u32 || tag == 22u32 || tag == 4u32 {
+            types.push(die_rel);
+            types.push(tag);
+            types.push(name_s);
+            types.push(name_e);
+            types.push(enc);
+            types.push(if tag == 22u32 { type_ref } else { bsize });
+        } else if (tag == 5u32 || tag == 52u32) && cur_fn_idx != 4294967295u32 {
+            var slo_lo = 0u32;
+            var slo_hi = 0u32;
+            var shi_lo = 0u32;
+            var shi_hi = 0u32;
+            var s_rng = 4294967295u32;
+            if depth > 0u32 {
+                let sb = (depth - 1u32) * 6u32;
+                slo_lo = s_stack[sb + 1u32];
+                slo_hi = s_stack[sb + 2u32];
+                shi_lo = s_stack[sb + 3u32];
+                shi_hi = s_stack[sb + 4u32];
+                s_rng = s_stack[sb + 5u32];
+            }
+            vars.push(name_s);
+            vars.push(name_e);
+            vars.push(if tag == 5u32 { 1u32 } else { 0u32 });
+            vars.push(cur_fn_idx);
+            vars.push(slo_lo);
+            vars.push(slo_hi);
+            vars.push(shi_lo);
+            vars.push(shi_hi);
+            vars.push(loc_off);
+            vars.push(if has_loc { 1u32 } else { 0u32 });
+            vars.push(type_ref);
+            vars.push(s_rng);
+        } else if tag == 29u32 && cur_fn_idx != 4294967295u32 && has_low {
+            inlines.push(origin_ref);
+            inlines.push(u32_low(low_pc));
+            inlines.push(u32_high(low_pc));
+            inlines.push(u32_low(high_pc));
+            inlines.push(u32_high(high_pc));
+            inlines.push(call_file);
+            inlines.push(call_line);
+            inlines.push(cur_fn_idx);
+        }
+
+        if has_children {
+            if depth >= 64u32 { return 6u32; }
+            let sb = depth * 6u32;
+            var push_lo_lo = u32_low(low_pc);
+            var push_lo_hi = u32_high(low_pc);
+            var push_hi_lo = u32_low(high_pc);
+            var push_hi_hi = u32_high(high_pc);
+            var push_rng = rng_off;
+            if !has_low && rng_off == 4294967295u32 && depth > 0u32 {
+                let pb = (depth - 1u32) * 6u32;
+                push_lo_lo = s_stack[pb + 1u32];
+                push_lo_hi = s_stack[pb + 2u32];
+                push_hi_lo = s_stack[pb + 3u32];
+                push_hi_hi = s_stack[pb + 4u32];
+                push_rng = s_stack[pb + 5u32];
+            }
+            if sb < s_stack.length {
+                s_stack[sb] = tag;
+                s_stack[sb + 1u32] = push_lo_lo;
+                s_stack[sb + 2u32] = push_lo_hi;
+                s_stack[sb + 3u32] = push_hi_lo;
+                s_stack[sb + 4u32] = push_hi_hi;
+                s_stack[sb + 5u32] = push_rng;
+            } else {
+                s_stack.push(tag);
+                s_stack.push(push_lo_lo);
+                s_stack.push(push_lo_hi);
+                s_stack.push(push_hi_lo);
+                s_stack.push(push_hi_hi);
+                s_stack.push(push_rng);
+            }
+            depth = depth + 1u32;
+        }
+    }
+    0u32
+}
+
+pub fn ll_dwarf_decode_info(
+    elf: Ref<Array<U8>>,
+    secs: DwarfInfoSections,
+    fns: Ref<Array<U32>>,
+    vars: Ref<Array<U32>>,
+    types: Ref<Array<U32>>,
+    inlines: Ref<Array<U32>>,
+) -> U32 {
+    if secs.info_off > elf.length || secs.info_size > elf.length - secs.info_off { return 1u32; }
+    if secs.abbrev_off > elf.length || secs.abbrev_size > elf.length - secs.abbrev_off { return 1u32; }
+    let info_end = secs.info_off + secs.info_size;
+    var unit_pos = secs.info_off;
+    while unit_pos < info_end {
+        if info_end - unit_pos < 12u32 { return 2u32; }
+        let ulen = ll_read_u32_le(elf, unit_pos);
+        if ulen == 4294967295u32 || ulen > info_end - (unit_pos + 4u32) { return 2u32; }
+        let unit_end = unit_pos + 4u32 + ulen;
+        let ur = DwarfUnitRange::{
+            unit_pos: unit_pos
+            unit_end: unit_end
+            info_off: secs.info_off
+            abbrev_off: secs.abbrev_off
+            abbrev_size: secs.abbrev_size
+        };
+        let err = dwarf_decode_info_unit(elf, ur, fns, vars, types, inlines);
+        if err != 0u32 { return err; }
+        unit_pos = unit_end;
+    }
+    0u32
+}
+
+// Find concrete subprogram index containing `pc`, or 4294967295 if none.
+pub fn ll_dwarf_find_fn(fns: Ref<Array<U32>>, pc: U64) -> U32 {
+    var i = 0u32;
+    while i < fns.length {
+        let lo = u32_pair(fns[i + 4u32], fns[i + 5u32]);
+        let hi = u32_pair(fns[i + 6u32], fns[i + 7u32]);
+        if pc >= lo && pc < hi { return i / 12u32; }
+        i = i + 12u32;
+    }
+    4294967295u32
+}
+
+// Find subprogram index by DIE offset (used for resolving DW_TAG_inlined_subroutine abstract_origin).
+pub fn ll_dwarf_find_fn_by_die(fns: Ref<Array<U32>>, die_off: U32) -> U32 {
+    var i = 0u32;
+    while i < fns.length {
+        if fns[i + 10u32] == die_off { return i / 12u32; }
+        i = i + 12u32;
+    }
+    4294967295u32
+}
+
+// Find concrete subprogram index matching `wanted` name (or linkage name).
+pub fn ll_dwarf_find_fn_by_name(
+    elf: Ref<Array<U8>>,
+    fns: Ref<Array<U32>>,
+    wanted: Ref<Array<U8>>,
+) -> U32 {
+    if wanted.length == 0u32 { return 4294967295u32; }
+    var i = 0u32;
+    while i < fns.length {
+        let lo = u32_pair(fns[i + 4u32], fns[i + 5u32]);
+        let hi = u32_pair(fns[i + 6u32], fns[i + 7u32]);
+        if hi > lo {
+            let ns = fns[i];
+            let ne = fns[i + 1u32];
+            if ne >= ns && ne - ns == wanted.length {
+                var same = true;
+                var k = 0u32;
+                while k < wanted.length {
+                    if elf[ns + k] != wanted[k] { same = false; break; }
+                    k = k + 1u32;
+                }
+                if same { return i / 12u32; }
+            }
+            let ls = fns[i + 2u32];
+            let le = fns[i + 3u32];
+            if le >= ls && le - ls == wanted.length {
+                var same2 = true;
+                var k2 = 0u32;
+                while k2 < wanted.length {
+                    if elf[ls + k2] != wanted[k2] { same2 = false; break; }
+                    k2 = k2 + 1u32;
+                }
+                if same2 { return i / 12u32; }
+            }
+        }
+        i = i + 12u32;
+    }
+    4294967295u32
+}
+
+// Resolve first post-prologue statement PC inside concrete subprogram `fn_idx` (for function breakpoints).
+pub fn ll_dwarf_fn_first_pc(
+    fns: Ref<Array<U32>>,
+    rows: Ref<Array<U32>>,
+    fn_idx: U32,
+) -> U64 {
+    let fb = fn_idx * 12u32;
+    if fb + 7u32 >= fns.length { return 0u64; }
+    let lo = u32_pair(fns[fb + 4u32], fns[fb + 5u32]);
+    let hi = u32_pair(fns[fb + 6u32], fns[fb + 7u32]);
+    if hi <= lo { return 0u64; }
+    var best_pro = 0u64;
+    var best_stmt = 0u64;
+    var i = 0u32;
+    while i < rows.length {
+        let pc = u32_pair(rows[i], rows[i + 1u32]);
+        let end = u32_pair(rows[i + 6u32], rows[i + 7u32]);
+        let flags = rows[i + 5u32];
+        if pc >= lo && pc < hi && end > pc {
+            if (flags & 2u32) != 0u32 && (best_pro == 0u64 || pc < best_pro) {
+                best_pro = pc;
+            }
+            if (flags & 1u32) != 0u32 && pc > lo && (best_stmt == 0u64 || pc < best_stmt) {
+                best_stmt = pc;
+            }
+        }
+        i = i + 8u32;
+    }
+    if best_pro != 0u64 { return best_pro; }
+    if best_stmt != 0u64 { return best_stmt; }
+    lo
+}
+
+// Resolve a type DIE offset (following typedefs) to its underlying byte_size (1..16) or 0 if unknown.
+pub fn ll_dwarf_type_size(types: Ref<Array<U32>>, type_ref: U32) -> U32 {
+    var cur_ref = type_ref;
+    var hops = 0u32;
+    while hops < 16u32 {
+        hops = hops + 1u32;
+        var found = false;
+        var i = 0u32;
+        while i < types.length {
+            if types[i] == cur_ref {
+                let tag = types[i + 1u32];
+                if tag == 22u32 {
+                    cur_ref = types[i + 5u32];
+                    found = true;
+                    break;
+                }
+                return types[i + 5u32];
+            }
+            i = i + 6u32;
+        }
+        if !found { return 0u32; }
+    }
+    0u32
+}
+
+// Return original DIE type name slice [name_s, name_e] (preserving typedef names like Ref<Array<U64>>).
+pub fn ll_dwarf_type_name(types: Ref<Array<U32>>, type_ref: U32) -> U64 {
+    var i = 0u32;
+    while i < types.length {
+        if types[i] == type_ref {
+            return u32_pair(types[i + 2u32], types[i + 3u32]);
+        }
+        i = i + 6u32;
+    }
+    0u64
+}
+
+// Map a DWARF base/typedef type to in_tape_reter scalar kind:
+//   1=Bool, 2=U8, 3=I32, 4=U32, 5=I64, 6=U64, 0=non-scalar/unknown.
+pub fn ll_dwarf_type_kind(types: Ref<Array<U32>>, type_ref: U32) -> U32 {
+    var cur_ref = type_ref;
+    var hops = 0u32;
+    while hops < 16u32 {
+        hops = hops + 1u32;
+        var found = false;
+        var i = 0u32;
+        while i < types.length {
+            if types[i] == cur_ref {
+                let tag = types[i + 1u32];
+                if tag == 22u32 {
+                    cur_ref = types[i + 5u32];
+                    found = true;
+                    break;
+                }
+                let enc = types[i + 4u32];
+                let sz = types[i + 5u32];
+                if enc == 2u32 { return 1u32; } // DW_ATE_boolean -> Bool
+                if enc == 7u32 || enc == 8u32 {
+                    if sz == 1u32 { return 2u32; } // U8
+                    if sz == 4u32 { return 4u32; } // U32
+                    if sz == 8u32 { return 6u32; } // U64
+                }
+                if enc == 5u32 || enc == 6u32 {
+                    if sz == 4u32 { return 3u32; } // I32
+                    if sz == 8u32 { return 5u32; } // I64
+                }
+                return 0u32;
+            }
+            i = i + 6u32;
+        }
+        if !found { return 0u32; }
+    }
+    0u32
+}
+
+// =============================================================================
+// 4. DWARF .debug_frame CFA & saved-register unwind evaluator
+// =============================================================================
+
+pub struct UnwindRule {
+    found: Bool
+    cfa_reg: U32
+    cfa_offset: U32
+    ra_reg: U32
+    ra_rule: U32      // 0 = same_value, 1 = offset(cfa + ra_offset), 2 = undefined
+    ra_offset: U64    // signed byte offset from CFA when ra_rule == 1
+    err: U32
+}
+
+fn dwarf_exec_cfa(
+    elf: Ref<Array<U8>>,
+    prog_bounds: U64,
+    code_and_data: U64,
+    pc_and_target: U64,
+    state: Ref<Array<U32>>,
+    reg_rules: Ref<Array<U32>>,
+) -> U32 {
+    // state: [cfa_reg, cfa_off, ra_reg, ra_rule, ra_off_lo, ra_off_hi, pc_lo, pc_hi, saved_depth]
+    // reg_rules: 3 U32 words per register slot (max 32 regs): [rule_kind, off_lo, off_hi]
+    //   rule_kind: 0=same_value, 1=offset, 2=undefined
+    let start = u32_low(prog_bounds);
+    let end = u32_high(prog_bounds);
+    let code_align = u32_pair(u32_low(code_and_data), 0u32);
+    let data_align_s64 = u32_pair(u32_high(code_and_data), if (u32_high(code_and_data) & 2147483648u32) != 0u32 { 4294967295u32 } else { 0u32 });
+    let cur: Array<U32> = [start, 0u32];
+    let stop_at_target = pc_and_target != 0u64;
+    let target_pc = pc_and_target;
+
+    // Remember/restore state stack (up to 4 saved snapshots of cfa_reg, cfa_off, ra_rule, ra_off_lo, ra_off_hi)
+    let snap: Array<U32> = [];
+    var snap_depth = 0u32;
+
+    while cur[0u32] < end {
+        let cur_pc = u32_pair(state[6u32], state[7u32]);
+        if stop_at_target && cur_pc > target_pc { return 0u32; }
+        let b = u32_from_u8(elf[cur[0u32]]);
+        cur[0u32] = cur[0u32] + 1u32;
+        let hi2 = b & 192u32;
+        let lo6 = b & 63u32;
+
+        if hi2 == 64u32 { // DW_CFA_advance_loc
+            let next_pc = cur_pc + u32_pair(lo6, 0u32) * code_align;
+            if stop_at_target && next_pc > target_pc { return 0u32; }
+            state[6u32] = u32_low(next_pc);
+            state[7u32] = u32_high(next_pc);
+        } else if hi2 == 128u32 { // DW_CFA_offset
+            let fact = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            let off64 = fact * data_align_s64;
+            if lo6 < 32u32 {
+                reg_rules[lo6 * 3u32] = 1u32;
+                reg_rules[lo6 * 3u32 + 1u32] = u32_low(off64);
+                reg_rules[lo6 * 3u32 + 2u32] = u32_high(off64);
+            }
+            if lo6 == state[2u32] {
+                state[3u32] = 1u32;
+                state[4u32] = u32_low(off64);
+                state[5u32] = u32_high(off64);
+            }
+        } else if hi2 == 192u32 { // DW_CFA_restore
+            if lo6 < 32u32 {
+                reg_rules[lo6 * 3u32] = 0u32;
+                reg_rules[lo6 * 3u32 + 1u32] = 0u32;
+                reg_rules[lo6 * 3u32 + 2u32] = 0u32;
+            }
+            if lo6 == state[2u32] {
+                state[3u32] = 0u32;
+                state[4u32] = 0u32;
+                state[5u32] = 0u32;
+            }
+        } else if b == 0u32 {
+            // DW_CFA_nop
+        } else if b == 2u32 || b == 3u32 || b == 4u32 {
+            var delta = 0u64;
+            if b == 2u32 {
+                if cur[0u32] + 1u32 > end { return 1u32; }
+                delta = u32_pair(u32_from_u8(elf[cur[0u32]]), 0u32);
+                cur[0u32] = cur[0u32] + 1u32;
+            } else if b == 3u32 {
+                if cur[0u32] + 2u32 > end { return 1u32; }
+                delta = u32_pair(ll_read_u16_le(elf, cur[0u32]), 0u32);
+                cur[0u32] = cur[0u32] + 2u32;
+            } else {
+                if cur[0u32] + 4u32 > end { return 1u32; }
+                delta = u32_pair(ll_read_u32_le(elf, cur[0u32]), 0u32);
+                cur[0u32] = cur[0u32] + 4u32;
+            }
+            let next_pc = cur_pc + delta * code_align;
+            if stop_at_target && next_pc > target_pc { return 0u32; }
+            state[6u32] = u32_low(next_pc);
+            state[7u32] = u32_high(next_pc);
+        } else if b == 5u32 { // DW_CFA_offset_extended
+            let reg_v = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            let fact = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            let r = u32_low(reg_v);
+            let off64 = fact * data_align_s64;
+            if r < 32u32 {
+                reg_rules[r * 3u32] = 1u32;
+                reg_rules[r * 3u32 + 1u32] = u32_low(off64);
+                reg_rules[r * 3u32 + 2u32] = u32_high(off64);
+            }
+            if r == state[2u32] {
+                state[3u32] = 1u32;
+                state[4u32] = u32_low(off64);
+                state[5u32] = u32_high(off64);
+            }
+        } else if b == 6u32 { // DW_CFA_restore_extended
+            let reg_v = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            let r = u32_low(reg_v);
+            if r < 32u32 {
+                reg_rules[r * 3u32] = 0u32;
+                reg_rules[r * 3u32 + 1u32] = 0u32;
+                reg_rules[r * 3u32 + 2u32] = 0u32;
+            }
+            if r == state[2u32] { state[3u32] = 0u32; state[4u32] = 0u32; state[5u32] = 0u32; }
+        } else if b == 7u32 || b == 8u32 { // DW_CFA_undefined / DW_CFA_same_value
+            let reg_v = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            let r = u32_low(reg_v);
+            let rk = if b == 7u32 { 2u32 } else { 0u32 };
+            if r < 32u32 { reg_rules[r * 3u32] = rk; }
+            if r == state[2u32] { state[3u32] = rk; }
+        } else if b == 10u32 { // DW_CFA_remember_state
+            if snap_depth >= 4u32 { return 2u32; }
+            let sb = snap_depth * 5u32;
+            if sb < snap.length {
+                snap[sb] = state[0u32];
+                snap[sb + 1u32] = state[1u32];
+                snap[sb + 2u32] = state[3u32];
+                snap[sb + 3u32] = state[4u32];
+                snap[sb + 4u32] = state[5u32];
+            } else {
+                snap.push(state[0u32]);
+                snap.push(state[1u32]);
+                snap.push(state[3u32]);
+                snap.push(state[4u32]);
+                snap.push(state[5u32]);
+            }
+            snap_depth = snap_depth + 1u32;
+        } else if b == 11u32 { // DW_CFA_restore_state
+            if snap_depth == 0u32 { return 2u32; }
+            snap_depth = snap_depth - 1u32;
+            let sb = snap_depth * 5u32;
+            state[0u32] = snap[sb];
+            state[1u32] = snap[sb + 1u32];
+            state[3u32] = snap[sb + 2u32];
+            state[4u32] = snap[sb + 3u32];
+            state[5u32] = snap[sb + 4u32];
+        } else if b == 12u32 { // DW_CFA_def_cfa
+            let r = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            let o = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            state[0u32] = u32_low(r);
+            state[1u32] = u32_low(o);
+        } else if b == 13u32 { // DW_CFA_def_cfa_register
+            let r = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            state[0u32] = u32_low(r);
+        } else if b == 14u32 { // DW_CFA_def_cfa_offset
+            let o = ll_read_uleb128(elf, &cur, end);
+            if cur[1u32] != 0u32 { return 1u32; }
+            state[1u32] = u32_low(o);
+        } else {
+            return 3u32;
+        }
+    }
+    0u32
+}
+
+// Compute CFA and return-address unwind rule at `pc` from `.debug_frame`.
+// Also writes saved register rules into `reg_rules` (96 U32 words = 32 regs x [kind, off_lo, off_hi]).
+pub fn ll_dwarf_unwind_at(
+    elf: Ref<Array<U8>>,
+    sec_off: U32,
+    sec_size: U32,
+    pc: U64,
+    reg_rules: Ref<Array<U32>>,
+) -> UnwindRule {
+    if sec_off > elf.length || sec_size > elf.length - sec_off {
+        return UnwindRule::{ found: false; cfa_reg: 0u32; cfa_offset: 0u32; ra_reg: 0u32; ra_rule: 0u32; ra_offset: 0u64; err: 1u32 };
+    }
+    let sec_end = sec_off + sec_size;
+    // Scan CIEs & FDEs; store CIE info in flat table: [cie_rel_off, code_align, data_align_u32, ra_reg, init_start, init_end]
+    let cies: Array<U32> = [];
+    var pos = sec_off;
+    let cur: Array<U32> = [0u32, 0u32];
+
+    while pos + 8u32 <= sec_end {
+        let len = ll_read_u32_le(elf, pos);
+        if len == 0u32 { pos = pos + 4u32; continue; }
+        if len == 4294967295u32 || len > sec_end - (pos + 4u32) { break; }
+        let rec_end = pos + 4u32 + len;
+        let cie_id = ll_read_u32_le(elf, pos + 4u32);
+        if cie_id == 4294967295u32 {
+            // CIE
+            let ver = u32_from_u8(elf[pos + 8u32]);
+            cur[0u32] = pos + 9u32;
+            let aug_end = dwarf_read_cstr_end(elf, &cur, rec_end);
+            if aug_end == 4294967295u32 { pos = rec_end; continue; }
+            if ver >= 4u32 {
+                if cur[0u32] + 2u32 > rec_end { pos = rec_end; continue; }
+                cur[0u32] = cur[0u32] + 2u32; // address_size, segment_size
+            }
+            let ca = ll_read_uleb128(elf, &cur, rec_end);
+            let ca_err = cur[1u32];
+            let da = ll_read_sleb128(elf, &cur, rec_end);
+            let da_err = cur[1u32];
+            var ra = 0u64;
+            var ra_err = 0u32;
+            if ver >= 3u32 {
+                ra = ll_read_uleb128(elf, &cur, rec_end);
+                ra_err = cur[1u32];
+            } else {
+                let b = if cur[0u32] < rec_end { u32_from_u8(elf[cur[0u32]]) } else { 0u32 };
+                cur[0u32] = cur[0u32] + 1u32;
+                ra = u32_pair(b, 0u32);
+            }
+            if ca_err == 0u32 && da_err == 0u32 && ra_err == 0u32 {
+                cies.push(pos - sec_off);
+                cies.push(u32_low(ca));
+                cies.push(u32_low(da));
+                cies.push(u32_low(ra));
+                cies.push(cur[0u32]);
+                cies.push(rec_end);
+            }
+        } else {
+            // FDE: initial_location (8B) + address_range (8B)
+            if pos + 24u32 <= rec_end {
+                let init_pc = ll_read_u64_le(elf, pos + 8u32);
+                let addr_range = ll_read_u64_le(elf, pos + 16u32);
+                if pc >= init_pc && pc < init_pc + addr_range {
+                    // Find matching CIE
+                    var ci = 0u32;
+                    while ci < cies.length {
+                        if cies[ci] == cie_id {
+                            // Reset reg_rules (32 x 3 = 96 words)
+                            var r = 0u32;
+                            while r < 96u32 {
+                                if r < reg_rules.length { reg_rules[r] = 0u32; } else { reg_rules.push(0u32); }
+                                r = r + 1u32;
+                            }
+                            let st: Array<U32> = [0u32, 0u32, cies[ci + 3u32], 0u32, 0u32, 0u32, u32_low(init_pc), u32_high(init_pc), 0u32];
+                            let cd = u32_pair(cies[ci + 1u32], cies[ci + 2u32]);
+                            let e1 = dwarf_exec_cfa(elf, u32_pair(cies[ci + 4u32], cies[ci + 5u32]), cd, 0u64, &st, reg_rules);
+                            if e1 != 0u32 {
+                                return UnwindRule::{ found: false; cfa_reg: 0u32; cfa_offset: 0u32; ra_reg: 0u32; ra_rule: 0u32; ra_offset: 0u64; err: e1 };
+                            }
+                            let e2 = dwarf_exec_cfa(elf, u32_pair(pos + 24u32, rec_end), cd, pc, &st, reg_rules);
+                            if e2 != 0u32 {
+                                return UnwindRule::{ found: false; cfa_reg: 0u32; cfa_offset: 0u32; ra_reg: 0u32; ra_rule: 0u32; ra_offset: 0u64; err: e2 };
+                            }
+                            return UnwindRule::{
+                                found: true
+                                cfa_reg: st[0u32]
+                                cfa_offset: st[1u32]
+                                ra_reg: st[2u32]
+                                ra_rule: st[3u32]
+                                ra_offset: u32_pair(st[4u32], st[5u32])
+                                err: 0u32
+                            };
+                        }
+                        ci = ci + 6u32;
+                    }
+                }
+            }
+        }
+        pos = rec_end;
+    }
+    UnwindRule::{ found: false; cfa_reg: 0u32; cfa_offset: 0u32; ra_reg: 0u32; ra_rule: 0u32; ra_offset: 0u64; err: 0u32 }
+}

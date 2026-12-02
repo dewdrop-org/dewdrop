@@ -19,6 +19,16 @@ and mutation of this record belong to the compiler host.
 | 168, 176 | U64 address and extent of the WASI-owned argument allocation |
 | 184 | U32 WASI directory preopen |
 | 192 | U32 test-build flag |
+| 216, 224 | U64 debug source-prefix map address and extent |
+| 232 | U32 number of debug source-prefix maps |
+| 236 | U32 debug profile and option-presence bits |
+| 320, 328 | U64 debug source index address and extent |
+| 336, 344 | U64 debug line-start index address and extent |
+| 352, 360 | U64 debug UTF-16 adjustments address and extent |
+| 368, 372 | U32 debug line and adjustment counts |
+| 376 | U32 number of native debug bytes used |
+| 384, 392 | U64 native debug buffer address and extent |
+| 400, 404 | U32 current machine function start and end-address patch position |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16 and U32 path size at 24. On a
@@ -41,6 +51,24 @@ Native storage uses loader zero-fill. On WASI, this record begins in the
 reserved static part of the runtime memory. The compiler's text constants
 are initialized by the linker with matching addresses. The lifetime of all
 borrowed argument spans includes source opening, parsing, and final output.
+
+A debug source-prefix map is two U64 addresses (old and new) followed by two
+U32 byte lengths. The strings borrow the command arguments. Profile bits 0
+and 1 encode none, line, or full. Bit 2 selects debug optimization and bit 3
+requests runtime inspection. Bits 4 through 6 mark the three singleton
+options as present so duplicate defaults are diagnosed.
+
+Each debug source index record holds the original source record address, the
+start and end indices for its line-start and UTF-16 adjustment tables, an
+FNV-1a 64-bit content fingerprint, the selected prefix map index plus one,
+and a generated-source flag. Line starts are U32 positions in the compiler's
+virtual source space. UTF-16 adjustments store the end of a UTF-8 scalar
+and its cumulative byte excess within the file.
+
+The native debug buffer holds the compiler's private `.dew.debug` section.
+Every machine function patches its end address after emission. The driver
+releases the buffer with the source package. Release profiles do not allocate
+the buffer.
 
 ## Retained compiler tapes
 

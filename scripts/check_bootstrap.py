@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 from wasm_host import Host, U32_MAX, trap
 from build_self_host import combined_source
+from link_wasm import COMPILER_HOST
 from self_host_matrix import native_host_arch, native_host_os
 
 
@@ -71,6 +72,15 @@ class Stage(Host):
         self.output_bytes = bytearray()
         self.token = None
         super().__init__(path)
+
+    def __getattr__(self, name):
+        if name.startswith("host_debug_") and name.removeprefix("host_") in COMPILER_HOST:
+            return self.debug_disabled
+        raise AttributeError(name)
+
+    @staticmethod
+    def debug_disabled(_caller, *_arguments):
+        trap("release bootstrap unexpectedly called a debug host function")
 
     def rt_ds_compiler_save_tape(self, caller, cache, tape, result, count):
         output = self.slot(self.rt_open_array(caller, cache)).words

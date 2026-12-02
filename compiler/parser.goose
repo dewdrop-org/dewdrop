@@ -502,6 +502,10 @@ fn install_enum(name: const u8[:], declaration: const u8[:]) {
     source_suffix.push(0x0a);
     let start = source_length();
     source_suffix.append(declaration);
+    if (debug_profile & 3) != 0 {
+        add_debug_source(if name == "Option" { "<prelude:Option>" } else { "<prelude:Result>" },
+                         start, source_length(), true);
+    }
     start_lexer(start, source_length());
     expect("enum");
     read_aggregate(Enumeration);
@@ -512,7 +516,7 @@ fn bound_name(token: i64) -> i64 {
     return if binding { binding } else { -1 };
 }
 
-fn push_binding(item: Binding) {
+fn push_binding(item: Binding, parameter: bool = false) {
     var binding = item;
     let index = bindings.len;
     if binding.name >= 0 {
@@ -521,6 +525,7 @@ fn push_binding(item: Binding) {
         binding.previous = if previous { previous } else { -1 };
         bound_names.insert(word, index);
     }
+    if debug_recording { debug_bind(binding, parameter); }
     bindings.push(binding);
 }
 
@@ -531,6 +536,10 @@ fn resize_bindings(limit: i64) {
             let word = spelling(binding.name);
             if binding.previous >= 0 { bound_names.insert(word, binding.previous); }
             else { bound_names.remove(word); }
+        }
+        if debug_recording {
+            debug_binding_event(DebugLifetimeEnd, bindings.len - 1, lexer.previous.end);
+            debug_active_bindings.pop();
         }
         bindings.pop();
     }
@@ -926,10 +935,10 @@ fn resolved_call(id: i64, token: i64, receiver: i64 = -1) -> i64 {
 
 fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
     let id = specialize_call_value(source_id, input);
-    if freestanding && emit_argument_regions && raw_inline_candidate(id) {
+    if !debug_optimization() && freestanding && emit_argument_regions && raw_inline_candidate(id) {
         return emit_raw_inline_body(id, input, token, 2 * RawInlineRows);
     }
-    if emit_argument_regions && id < inline_bodies.len && inline_bodies[id].cost > 0 {
+    if !debug_optimization() && emit_argument_regions && id < inline_bodies.len && inline_bodies[id].cost > 0 {
         return emit_inline_body(id, input, token);
     }
     let signature = functions[id];
@@ -956,6 +965,7 @@ fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
         call(rt_enter, 0, [permitted], token);
     }
     let void_foreign = foreign_void(signature);
+    if debug_recording { debug_call(token, id); }
     let returned = call(id, if void_foreign { 0 } else { signature.result }, args[0..count], token);
     if foreign { call(rt_leave, 0, [], token); }
     if mark >= 0 { call(rt_restore, 0, [mark], token); }
@@ -1103,7 +1113,10 @@ fn use_phis(id: i64) {
     let offset = blocks[id].phi_first;
     for index in offset..(offset + blocks[id].phi_count) {
         let binding = phi_bindings[index];
-        if binding >= 0 { bindings[binding].value = phi_values[index]; }
+        if binding >= 0 {
+            bindings[binding].value = phi_values[index];
+            if debug_recording { debug_binding_event(DebugMerge, binding, lexer.previous.end, phi_values[index]); }
+        }
     }
 }
 
@@ -1159,6 +1172,7 @@ fn finish_return(value: i64, token: i64) {
         if !forward_result_destination(value) { call(rt_replace, 0, [result_destination, value], token); }
         out = result_destination;
     }
+    if debug_recording { debug_event(DebugReturn, token, -1, out); }
     if !freestanding { call(rt_restore, 0, [scratch_mark], token); }
     if functions[function_id].recursive_entry { call(rt_recur_leave, 0, [], token); }
     append_instruction(Return, 0, [out], 0, 0, token);
@@ -1190,7 +1204,7 @@ recursive fn while_statement(token: i64, allow_version: bool = true) {
     loops.resize(loops.len - 1);
     if current >= 0 { connect(head, snapshot(state.count), token); }
     saved_values.resize(saved_end);
-    if allow_version {
+    if allow_version && !debug_optimization() {
         let bytes, limit = loop_version_inputs(prefix, head, body, done);
         if bytes >= 0 {
             replace_loop(prefix);
@@ -1222,15 +1236,19 @@ recursive fn while_statement(token: i64, allow_version: bool = true) {
         }
     }
     saved_values.resize(state.first);
-    if allow_version && optimize_while(prefix, head, body, done, token) { return; }
-    hoist_byte_bound(prefix, head);
-    hoist_loop_arithmetic(prefix, body);
+    if !debug_optimization() {
+        if allow_version && optimize_while(prefix, head, body, done, token) { return; }
+        hoist_byte_bound(prefix, head);
+        hoist_loop_arithmetic(prefix, body);
+    }
     begin_block(done);
     use_phis(done);
 }
 
 recursive fn statement(hint: i64) -> i64 {
     let token = token_offset();
+    let event = if debug_recording && !at("const") { debug_event(DebugStatement, token) } else { -1 };
+    defer if event >= 0 { debug_events[event].end = lexer.previous.end; }
     if accept("while") { while_statement(token); return -1; }
     if accept("for") { for_statement(token); return -1; }
     if accept("const") {
@@ -1297,6 +1315,7 @@ recursive fn statement(hint: i64) -> i64 {
         require_type(value, ty, token);
         item_end();
         bindings[id].value = value;
+        if debug_recording { debug_binding_event(DebugAssign, id, lexer.previous.end, value); }
         return -1;
     }
     let value = typed_expression(1, hint, false, true);
@@ -1313,6 +1332,7 @@ var emit_argument_regions = false;
 
 fn bodies(mode: i64) {
     emit_argument_regions = mode == PlanBodies;
+    debug_recording = (debug_profile & 3) != 0 && mode != AnalyzeBodies;
     let declaration_types = type_spellings.len;
     let known_signatures = functions.len;
     var next = 0;
@@ -1328,12 +1348,13 @@ fn bodies(mode: i64) {
         start_lexer(signature.body, signature.body_end);
         function_id = id;
         begin_block(new_block());
+        if debug_recording { debug_begin_function(id, signature); }
         for index in signature.parameter_count {
             let ty = signature.parameter_types[index];
             let value = if index == 0 && signature.value_variant >= 0 {
                 scalar_constant(ty, value_variants[signature.value_variant].bits, signature.name)
             } else { append_instruction(Parameter, ty, [], index, 0, signature.name) };
-            push_binding(Binding { name: signature.parameter_names[index], value: value, mutable: false });
+            push_binding(Binding { name: signature.parameter_names[index], value: value, mutable: false }, true);
         }
         if is_dynamic(signature.result) {
             result_destination = append_instruction(Parameter, signature.result, [],
@@ -1360,6 +1381,10 @@ fn bodies(mode: i64) {
         }
         invariant(lexer.current.kind == End && lexer.previous.end == signature.body_end);
         resize_bindings(0);
+        if debug_recording {
+            debug_end_scope(signature.body_end);
+            verify_debug_function();
+        }
         invariant(mode < PlanBodies || functions.len == known_signatures);
         if freestanding { verify_freestanding(); }
         verify_function(id, mode <= AnalyzeBodies);
@@ -1389,4 +1414,5 @@ fn bodies(mode: i64) {
         release_function_ir(mode <= AnalyzeBodies);
         invariant(type_spellings.len == declaration_types);
     }
+    debug_recording = false;
 }

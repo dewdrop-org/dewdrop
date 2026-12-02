@@ -40,6 +40,7 @@ fn plan_wasm_cfg() {
         wasm_block_numbers[block_id] = 0;
     }
     for block_id in lowered_blocks {
+        if wasm_source_debug() { continue; }
         let branch = emitted_node(blocks[block_id].end - 1);
         if branch.op != Branch || branch.a == branch.b { continue; }
         let yes_cost = diamond_arm(branch.a, block_id);

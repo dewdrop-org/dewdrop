@@ -1,6 +1,7 @@
 """Archive a Dewdrop compiler and smoke-test the unpacked package."""
 
 import argparse
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -10,13 +11,24 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEBUG_TOOL_PATHS = (
+    "debugger", "editors/vscode", "fixtures/debug", "fixtures/scoped-task-probe.dew", "fixtures/checked/task-records.c",
+    "fixtures/checked/task-records.dew", "runtime", "scripts", "docs/dew-debugger.md", "docs/debugging*.md",
+    "docs/ll-dew-b.md",
+)
+WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENSE.txt", "MinGW-w64-runtime-LICENSE.txt")
 CLI_MODULES = (
-    "checked_runtime", "link_checked_desktop", "link_native", "link_wasm",
-    "native_link", "package_link", "self_host_matrix", "test_dew",
+    "build_self_host", "checked_runtime", "codeview", "debug_runtime_layout", "dew_debug_types",
+    "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm",
+    "native_link", "package_link", "self_host_matrix", "test_dew", "windows_unwind",
 )
 
 
-def add_file(archive, name, data, permissions):
+def add_file(archive, name, data, permissions, seen=None):
+    if seen is not None:
+        if name in seen:
+            return
+        seen.add(name)
     info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
     info.create_system = 3
     info.external_attr = (stat.S_IFREG | permissions) << 16
@@ -24,19 +36,25 @@ def add_file(archive, name, data, permissions):
     archive.writestr(info, data)
 
 
-def add_cli(archive, windows):
-    add_file(archive, "dew", (ROOT / "dew").read_bytes(), 0o755)
+def add_debug_tools(archive, seen):
+    names = subprocess.check_output(("git", "ls-files", "-z", "--", *DEBUG_TOOL_PATHS), cwd=ROOT)
+    for name in sorted(os.fsdecode(item) for item in names.split(b"\0") if item):
+        add_file(archive, name, (ROOT / name).read_bytes(), 0o644, seen)
+
+
+def add_cli(archive, windows, seen):
+    add_file(archive, "dew", (ROOT / "dew").read_bytes(), 0o755, seen)
     if windows:
-        add_file(archive, "dew.cmd", b'@echo off\r\npython "%~dp0dew" %*\r\n', 0o755)
+        add_file(archive, "dew.cmd", b'@echo off\r\npython "%~dp0dew" %*\r\n', 0o755, seen)
     for module in CLI_MODULES:
         path = f"scripts/{module}.py"
-        add_file(archive, path, (ROOT / path).read_bytes(), 0o644)
+        add_file(archive, path, (ROOT / path).read_bytes(), 0o644, seen)
     for path in sorted((ROOT / "runtime").rglob("*")):
         if path.is_file() and (path.name == "NOTICE.md" or
                                path.suffix in (".dew", ".S", ".inc", ".def", ".wat", ".txt", ".wit", ".json")):
-            add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
+            add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644, seen)
     for path in sorted((ROOT / "stdlib").glob("*.dew")):
-        add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
+        add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644, seen)
 
 
 def package(args):
@@ -49,11 +67,18 @@ def package(args):
     with tempfile.TemporaryDirectory(prefix="dewdrop-package-", dir=output.parent) as directory:
         work = Path(directory)
         pending = work / "package.zip"
+        seen = set()
         with zipfile.ZipFile(pending, "w") as archive:
-            add_file(archive, name, compiler.read_bytes(), 0o755)
-            add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644)
+            add_file(archive, name, compiler.read_bytes(), 0o755, seen)
+            add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644, seen)
             if not args.wasi:
-                add_cli(archive, args.windows)
+                add_cli(archive, args.windows, seen)
+            if args.with_debug_tools:
+                add_debug_tools(archive, seen)
+            if args.windows_debug_server:
+                for filename in WINDOWS_SERVER_FILES:
+                    path = args.windows_debug_server / filename
+                    add_file(archive, f"debugger/llvm/{filename}", path.read_bytes(), 0o644, seen)
         extracted = work / "extracted"
         with zipfile.ZipFile(pending) as archive:
             archive.extractall(extracted)
@@ -61,13 +86,19 @@ def package(args):
         binary.chmod(0o755)
         source = extracted / "smoke.dew"
         source.write_text("pub fn main() -> U32 { 42 }\n", encoding="ascii")
+        artifact = extracted / "smoke.wasm"
         if args.wasi:
             command = (args.wasmtime, "run", "-W", "multi-memory=y", "--dir=.", binary, source.name)
         else:
             command = (*args.launcher, binary, "-Dtarget=wasm32-wasi", source)
+        if args.compiler_kind == "bootstrap":
+            command = (*command, artifact.name)
         result = subprocess.run(command, cwd=extracted, capture_output=True, timeout=60)
-        if result.returncode or result.stderr or not result.stdout.startswith(b"\0asm\x01\0\0\0"):
+        if result.returncode or result.stderr:
             raise RuntimeError(f"packaged compiler smoke failed with status {result.returncode}: {result.stderr!r}")
+        wasm = artifact.read_bytes() if args.compiler_kind == "bootstrap" else result.stdout
+        if not wasm.startswith(b"\0asm\x01\0\0\0"):
+            raise RuntimeError("packaged compiler smoke did not emit WebAssembly")
         if not args.wasi:
             cli = extracted / "dew"
             cli.chmod(0o755)
@@ -84,12 +115,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--compiler-kind", choices=("dew", "bootstrap"), default="dew",
+                        help="compiler driver to invoke for the package smoke test (default: dew)")
     format_ = parser.add_mutually_exclusive_group()
     format_.add_argument("--wasi", action="store_true")
     format_.add_argument("--windows", action="store_true")
+    parser.add_argument("--with-debug-tools", action="store_true",
+                        help="include the native debugger, editor extension, runtime sources and debug fixtures")
+    parser.add_argument("--windows-debug-server", type=Path,
+                        help="include a Windows LLDB server built by scripts/build_windows_debug_server.sh")
     parser.add_argument("--wasmtime", default="wasmtime")
     parser.add_argument("--launcher", action="append", default=[], help="native emulator command prefix")
     args = parser.parse_args()
+    if args.wasi and args.with_debug_tools:
+        parser.error("--with-debug-tools requires a native compiler package")
+    if args.windows_debug_server and not (args.windows and args.with_debug_tools):
+        parser.error("--windows-debug-server requires --windows and --with-debug-tools")
     package(args)
 
 

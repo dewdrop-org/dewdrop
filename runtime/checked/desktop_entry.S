@@ -44,22 +44,41 @@ ddc_probe_start:
 .seh_endproc
 #elif defined(__x86_64__)
 SYMBOL(ddc_probe_start):
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_startproc
+#endif
     sub $8, %rsp
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_adjust_cfa_offset 8
+#endif
     mov (%rdi), %rax
     mov 8(%rdi), %rdi
     call *%rax
     xor %eax, %eax
     add $8, %rsp
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_adjust_cfa_offset -8
+#endif
     ret
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_endproc
+#endif
 #elif defined(__aarch64__)
 #ifdef _WIN32
 .seh_proc ddc_probe_start
 #endif
 SYMBOL(ddc_probe_start):
+#if defined(DEW_DEBUG_UNWIND) && !defined(_WIN32)
+    .cfi_startproc
+#endif
     stp x29, x30, [sp, #-16]!
 #ifdef _WIN32
     .seh_save_fplr_x 16
     .seh_endprologue
+#elif defined(DEW_DEBUG_UNWIND)
+    .cfi_def_cfa_offset 16
+    .cfi_offset x29, -16
+    .cfi_offset x30, -8
 #endif
     ldp x9, x0, [x0]
     blr x9
@@ -71,10 +90,16 @@ SYMBOL(ddc_probe_start):
 #ifdef _WIN32
     .seh_save_fplr_x 16
     .seh_endepilogue
+#elif defined(DEW_DEBUG_UNWIND)
+    .cfi_def_cfa_offset 0
+    .cfi_restore x29
+    .cfi_restore x30
 #endif
     ret
 #ifdef _WIN32
 .seh_endproc
+#elif defined(DEW_DEBUG_UNWIND)
+    .cfi_endproc
 #endif
 #endif
 

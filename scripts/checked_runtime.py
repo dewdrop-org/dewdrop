@@ -7,6 +7,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from build_self_host import write_debug_source_package
+from debug_runtime_layout import dew_layout, storage_sections
+
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKED = ROOT / "runtime" / "checked"
@@ -14,7 +17,7 @@ FOUNDATION = ROOT / "runtime" / "foundation"
 DRIVER = ROOT / "runtime" / "driver"
 SHARED = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes",
           "codecs", "url", "json", "time", "net", "http")
-DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "artifact", "tape")
+DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "debug_source", "debug_native", "artifact", "tape")
 CONTEXT_BYTES = 339456
 COMMAND_STRINGS = (
     "trap", "callback-trap", "--stats", "root live ", " B, committed ",
@@ -36,7 +39,14 @@ def runtime_compiler(args):
     return (args.runtime_dew or args.runtime_bootstrap or ROOT / "build" / "dewdrop").resolve()
 
 
-def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
+def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_debug=False):
+    if (ROOT / "self_host").is_dir():
+        cache = ROOT / "build" / "cache" / "dew-runtime"
+    else:
+        cache_env = "LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME"
+        cache_home = Path(os.environ.get(cache_env) or Path.home() / ".cache")
+        cache = cache_home / "dewdrop" / "dew-runtime"
+    cache.mkdir(parents=True, exist_ok=True)
     files = [FOUNDATION / "unit.dew"]
     if host != "wasm":
         files.append(FOUNDATION / "native_memory.dew")
@@ -59,14 +69,38 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
         if host in ("linux", "macos"):
             files.append(DRIVER / "test_command.dew")
+    if getattr(args, "debugger_host", False):
+        host_adapters = {
+            "linux": "ptrace_host.dew",
+            "macos": "macos_mach_host.dew",
+            "windows": "windows_debug_host.dew",
+        }
+        if adapter := host_adapters.get(host):
+            files.append(ROOT / "ll-dew-b" / "native" / adapter)
     if tasks:
         files.extend((CHECKED / "tasks.dew", CHECKED / f"tasks_{host}.dew"))
+    inspect = getattr(args, "native_debug_inspect", False)
+    if inspect:
+        files.append(CHECKED / "debug_inspect.dew")
+        if tasks:
+            files.extend((CHECKED / "debug_tasks.dew", CHECKED / "tasks_inspect.dew", dew_layout(cache)))
+    if wasm_debug:
+        files.append(CHECKED / "debug_wasm.dew")
     suffix = ".wasm" if host == "wasm" else ".o"
     options = [f"-Dtarget={target}", f"-Dvectors_enabled={args.vectors_enabled}"]
     if host != "wasm":
         options.append(f"-Dos={host}")
     if tasks:
         options.append("-Dtasks_enabled=true")
+    if inspect or wasm_debug:
+        options.append("-Ddebug_inspection=true")
+    debug_info = getattr(args, "native_debug_info", "none")
+    if debug_info != "none":
+        optimization = getattr(args, "native_debug_optimization", "debug")
+        options.extend((f"--opt={optimization}", f"--debug-info={debug_info}", "--debug-runtime=off"))
+        options.extend(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)
+        if inspect and tasks:
+            options.append(f"--debug-prefix-map={files[-1].parent}=<dew-generated>")
     compiler = runtime_compiler(args)
     source_text = [path.read_bytes() for path in files]
     digest = hashlib.sha256(Path(__file__).read_bytes())
@@ -77,13 +111,6 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
     digest.update("\0".join(options).encode())
     for path, contents in zip(files, source_text, strict=True):
         digest.update(b"\0" + os.fsencode(path.relative_to(ROOT)) + b"\0" + contents)
-    if (ROOT / "self_host").is_dir():
-        cache = ROOT / "build" / "cache" / "dew-runtime"
-    else:
-        cache_env = "LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME"
-        cache_home = Path(os.environ.get(cache_env) or Path.home() / ".cache")
-        cache = cache_home / "dewdrop" / "dew-runtime"
-    cache.mkdir(parents=True, exist_ok=True)
     artifact = cache / f"{host}-{target}-{digest.hexdigest()}{suffix}"
     magic = b"\0asm" if host == "wasm" else b"\x7fELF"
     if artifact.is_file():
@@ -95,7 +122,12 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False):
     try:
         if args.runtime_dew is None:
             source = work / "checked.dew"
-            source.write_bytes(b"\n".join(source_text))
+            if debug_info == "none":
+                source.write_bytes(b"\n".join(source_text))
+            else:
+                mapping = work / "checked.sources"
+                write_debug_source_package(files, source, mapping)
+                options.extend(("--debug-source-map", mapping))
             subprocess.run((compiler, *options, source, output), cwd=ROOT, check=True)
         else:
             with output.open("wb") as stream:
@@ -128,7 +160,7 @@ def compiler_records():
     return strings(json.loads((DRIVER / "text.json").read_text(encoding="ascii")), 128)
 
 
-def native_storage(work, host, *, compiler_host=False, tasks=False):
+def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=False):
     prefix = "_" if host == "macos" else ""
 
     def data(symbol, contents):
@@ -149,10 +181,15 @@ def native_storage(work, host, *, compiler_host=False, tasks=False):
         lines.extend(zero("dh_options", 512))
     if tasks:
         lines.extend(zero("dd_task_state", 2304))
+    if inspect:
+        debug_state, debug_descriptor = storage_sections(tasks, host)
+        lines.extend(debug_state)
     sections = {"macos": ".section __TEXT,__const", "windows": '.section .rdata,"dr"',
                 "linux": ".section .rodata"}
     lines.extend((sections[host], ".balign 8", *data("dd_checked_messages", diagnostic_records()),
                   *data("dd_checked_command_data", strings(COMMAND_STRINGS, 32))))
+    if inspect:
+        lines.extend(debug_descriptor)
     if compiler_host:
         lines.extend(data("dh_text", compiler_records()))
         if host in ("linux", "macos"):
@@ -163,7 +200,7 @@ def native_storage(work, host, *, compiler_host=False, tasks=False):
     return source
 
 
-def wasm_storage(work, compiler_host=False):
+def wasm_storage(work, compiler_host=False, debug_fault=None):
     source = work / "checked-host.wat"
     entries = (
         ("root_commit", 2, True), ("root_clear", 3, False), ("root_copy", 4, False),
@@ -190,5 +227,12 @@ def wasm_storage(work, compiler_host=False):
         if len(records) > 8192:
             raise ValueError("compiler diagnostics do not fit in the runtime static page")
         data.append(init(16384, records))
+    if debug_fault:
+        data.extend(('  (memory $debug_state (export "debug-state") 1 1)',
+                     '  (global $fault_marker (mut i32) (i32.const 0))',
+                     '  (func $debug_checked_fault (export "debug_checked_fault") '
+                     f'(export "{debug_fault}") (param i32) '
+                     'i32.const 0 local.get 0 i32.store $debug_state '
+                     'i32.const 1 global.set $fault_marker)'))
     source.write_text("\n".join(["(module", *imports, *exports, *data, ")"]), encoding="ascii")
     return source

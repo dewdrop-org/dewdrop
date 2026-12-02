@@ -732,6 +732,7 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
         let condition, known = known_folded_bits(operand(node, 0));
         if known { return jump_to(if condition != 0 { node.a } else { node.b }); }
     }
+    if debug_optimization() { return node; }
     if node.op == ObjectAlloc || node.op == SlotLoad || node.op == SlotStore {
         if overwritten_stores.len != 0 && overwritten_stores[index] { return removed_node(); }
         let stored = slot_definition(index);
@@ -765,7 +766,7 @@ fn candidate_rewrite(index: i64, block_id: i64, erase_frame: bool) -> Instructio
 
 fn can_discard(node: InstructionNode) -> bool {
     let op = node.op;
-    if op == Call && total_leaf(node.a) { return true; }
+    if op == Call && !debug_optimization() && total_leaf(node.a) { return true; }
     // Immutable reads have explicit, separately observable null and bounds checks.
     if immutable_byte_read(node) { return true; }
     if native_target && (op == VectorAdd || op == VectorSub || op == VectorMul || op == VectorDivide) &&
@@ -815,6 +816,15 @@ fn remove_unused_values(collect_arguments: bool = false) {
         if can_discard(node) || rewritten_array_read(index) { continue; }
         if collect_arguments && node.op == Call && can_trim_parameters(functions[node.a]) { continue; }
         for input in node.count { demand_value(operand(node, input)); }
+    }
+    if debug_recording && debug_optimization() && !collect_arguments {
+        let function = debug_functions[debug_functions.len - 1];
+        for index in function.first_event..debug_events.len {
+            let value = debug_events[index].value;
+            if value < 0 || block_numbers[values[value].block_id] < 0 { continue; }
+            let definition = values[value].definition;
+            if definition < 0 || optimized_tape[definition].op != Removed { demand_value(value); }
+        }
     }
     // Seed from effects and terminators. This also drops cycles of block
     // arguments and pure producers that have no path to an observable use.
@@ -916,7 +926,8 @@ fn verify_rewrites(id: i64, trim: bool, threaded: bool) {
             if proof != NoGuardProof { verify_guard_proof(index, block_id, proof); }
             else if node != original {
                 let expected = candidate_rewrite(index, block_id, erase_frame);
-                if trim && expected.op == Call { verify_call_arguments(expected, node); }
+                if debug_optimization() { invariant(node == expected); }
+                else if trim && expected.op == Call { verify_call_arguments(expected, node); }
                 else if trim && expected.op == Parameter {
                     invariant(node == rewrite_parameter(expected, functions[id].parameter_mask));
                 } else if node != threaded_node(expected) && node != threaded_node(incoming_branch_node(expected, index)) &&
@@ -992,11 +1003,15 @@ fn fold_function(id: i64, trim: bool, collect_arguments: bool = false) {
     plan_value_rewrites();
     plan_array_rewrites();
     if !collect_arguments {
-        plan_alias_user_folds();
+        if !debug_optimization() { plan_alias_user_folds(); }
         plan_guard_proofs();
     }
     remove_unused_values(collect_arguments);
     if collect_arguments { return; }
+    if debug_optimization() {
+        verify_rewrites(id, trim, false);
+        return;
+    }
     let incoming_threaded = thread_incoming_branches();
     let forwarding_threaded = thread_forwarding_edges();
     let threaded = thread_empty_blocks() || incoming_threaded || forwarding_threaded;

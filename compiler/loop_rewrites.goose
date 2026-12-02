@@ -8,13 +8,15 @@ let LoopHoistSlots = 5;
 
 struct LoopPrefix {
     entry: i64, instructions: i64, values_count: i64, blocks_count: i64,
-    operands: i64, edges: i64, phis: i64
+    operands: i64, edges: i64, phis: i64,
+    debug_event_count: i64, debug_binding_count: i64, debug_scope_count: i64
 }
 
 fn loop_prefix() -> LoopPrefix {
     return LoopPrefix {
         entry: current, instructions: tape.len, values_count: values.len,
-        blocks_count: blocks.len, operands: inputs.len, edges: edge_values.len, phis: phi_values.len
+        blocks_count: blocks.len, operands: inputs.len, edges: edge_values.len, phis: phi_values.len,
+        debug_event_count: debug_events.len, debug_binding_count: debug_bindings.len, debug_scope_count: debug_scopes.len
     };
 }
 
@@ -27,6 +29,11 @@ fn replace_loop(prefix: LoopPrefix) {
     edge_values.resize(prefix.edges);
     phi_values.resize(prefix.phis);
     phi_bindings.resize(prefix.phis);
+    if debug_recording {
+        for index in prefix.debug_event_count..debug_events.len { debug_events[index].retired = true; }
+        for index in prefix.debug_binding_count..debug_bindings.len { debug_bindings[index].retired = true; }
+        for index in prefix.debug_scope_count..debug_scopes.len { debug_scopes[index].retired = true; }
+    }
     current = prefix.entry;
     blocks[current].end = -1;
 }

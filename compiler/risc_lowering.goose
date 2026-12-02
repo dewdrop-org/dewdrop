@@ -68,26 +68,45 @@ fn risc_guard(node: InstructionNode) {
     }
 }
 
+fn risc_debug_frame_header() -> i64 {
+    return if arm_machine() && native_debug_enabled() && debug_optimization() { 16 } else { 0 };
+}
+
+fn risc_debug_saved_register(load: bool, reg: i64, offset: i64) {
+    if load { native_debug_rule(0xc0, reg); }
+    else { native_debug_rule(0x80, reg, risc_debug_frame_header() + risc_frame - offset); }
+}
+
 fn risc_save_registers(load: bool) {
+    let debugging = native_debug_enabled();
     var index = 0;
     while index < risc_saved.len {
         let offset = risc_save_base + index * 8;
         let reg = risc_saved[index];
-        if arm_machine() && index + 1 < risc_saved.len && offset <= 504 {
+        if arm_machine() && index + 1 < risc_saved.len && offset <= 504 &&
+           (!debug_windows_output || risc_saved[index + 1] == reg + 1) {
             invariant(aarch64::pair(native_text, reg, risc_saved[index + 1], risc_sp(), offset,
                                     true, load, aarch64::PairMode.Offset));
+            if debugging { risc_debug_saved_register(load, risc_saved[index + 1], offset + 8); }
             index += 2;
         } else {
             risc_mem(reg, risc_sp(), offset, 8, load);
             index++;
         }
+        if debugging { risc_debug_saved_register(load, reg, offset); }
     }
     for reg, ordinal in risc_saved_fp {
         let offset = risc_save_base + (risc_saved.len + ordinal) * 8;
-        let bits = risc_work(0);
-        if !load { risc_fp_move(bits, reg, true, false); }
-        risc_mem(bits, risc_sp(), offset, 8, load);
-        if load { risc_fp_move(reg, bits, true, true); }
+        if debug_windows_output && arm_machine() && offset < 32768 {
+            let instruction = if load { 0xfd400000 } else { 0xfd000000 };
+            risc_word(instruction | ((offset / 8) << 10) | (31 << 5) | reg);
+        } else {
+            let bits = risc_work(0);
+            if !load { risc_fp_move(bits, reg, true, false); }
+            risc_mem(bits, risc_sp(), offset, 8, load);
+            if load { risc_fp_move(reg, bits, true, true); }
+        }
+        if debugging { risc_debug_saved_register(load, reg + (if arm_machine() { 64 } else { 32 }), offset); }
     }
 }
 
@@ -97,10 +116,19 @@ fn risc_return(input: i64) {
               else if float_type(ty) { risc_fp_arg(0) }
               else { risc_arg(0) };
     risc_to_abi(reg, input);
+    let debugging = native_debug_enabled();
+    if debugging { native_debug_epilogue(); native_debug_rule(0x0a); }
     risc_save_registers(true);
     risc_adjust_stack(risc_frame);
+    if risc_debug_frame_header() != 0 {
+        invariant(aarch64::pair(native_text, 29, 30, 31, 16, true, true, aarch64::PairMode.PostIndex));
+        native_debug_rule(0xc0, 29);
+        native_debug_rule(0xc0, 30);
+    }
+    if debugging { native_debug_rule(0x0c, risc_sp(), 0); }
     if arm_machine() { invariant(aarch64::branch_reg(native_text, aarch64::Indirect.Return, 30)); }
     else { invariant(riscv::jalr(native_text, 0, 1, 0)); }
+    if debugging { native_debug_rule(0x0b); }
 }
 
 fn risc_call_node(node: InstructionNode, result: i64) {
@@ -322,8 +350,14 @@ fn lower_risc(index: i64, routine: Signature, next_block: i64) {
 
 fn risc_function(id: i64) {
     while native_symbols.len < functions.len { native_symbols.push(NativeSymbol {}); }
+    let debugging = native_debug_enabled();
+    if debugging {
+        if debug_optimization() { native_debug_layout(); }
+        plan_native_debug_events();
+    }
     risc_plan_frame();
     verify_risc_homes();
+    if debugging { risc_frame = native_debug_begin(risc_frame); }
     let routine = abi_signature(functions[id]);
     while native_text.len % 16 != 0 { risc_word(if arm_machine() { 0xd503201f } else { 0x13 }); }
     let start = native_text.len;
@@ -334,21 +368,46 @@ fn risc_function(id: i64) {
     native_fixups.resize(0);
     native_labels.resize(0);
     native_labels.resize(blocks.len, -1);
+    if debugging && (arm_machine() || risc_frame != 0) { native_debug_line(functions[id].name, 0); }
+    if risc_debug_frame_header() != 0 {
+        invariant(aarch64::pair(native_text, 29, 30, 31, -16, true, false, aarch64::PairMode.PreIndex));
+        native_debug_rule(0x0c, 31, 16);
+        native_debug_rule(0x80, 29, 16);
+        native_debug_rule(0x80, 30, 8);
+        risc_word(0x910003fd); // mov x29, sp
+        native_debug_rule(0x0c, 29, 16);
+    }
     risc_adjust_stack(-risc_frame);
+    if debugging && risc_debug_frame_header() == 0 { native_debug_rule(0x0c, risc_sp(), risc_frame); }
     risc_save_registers(false);
     for block_id, ordinal in lowered_blocks {
         let item = blocks[block_id];
         native_labels[block_id] = native_text.len;
+        if debugging && !debug_optimization() && ordinal > 0 { native_debug_opt_join(); }
         let next = if ordinal + 1 < lowered_blocks.len { lowered_blocks[ordinal + 1] } else { -1 };
         rv_vector_width = 0;
-        for index in item.first..item.end { lower_risc(index, routine, next); }
+        for index in item.first..item.end {
+            if debugging { native_debug_at(index, block_id); }
+            let inlined_leaf = debugging && !debug_optimization() && tape[index].op == Call &&
+                               emitted_node(index).op != Call && emitted_node(index).op != Removed &&
+                               instruction_info[index].source >= 0;
+            if inlined_leaf { native_debug_inline_enter(instruction_info[index].source, tape[index].a); }
+            if debugging { native_debug_opt_instruction(index); }
+            lower_risc(index, routine, next);
+            if inlined_leaf { native_debug_inline_exit(); }
+        }
+        if debugging { native_debug_at(item.end, block_id); }
     }
     for fixup in native_fixups {
         let target = native_labels[fixup.target];
         invariant(target >= 0);
         risc_patch_jump(fixup.displacement, target);
     }
-    if !arm_machine() { rv_relax_branches(start, relocations, literals); }
+    if !arm_machine() {
+        rv_relax_branches(start, relocations, literals);
+        if debugging && !debug_optimization() { native_debug_relocate_rv(); }
+    }
+    if debugging { native_debug_finish(start); }
     native_symbols[id].start = start;
     native_symbols[id].size = native_text.len - start;
 }

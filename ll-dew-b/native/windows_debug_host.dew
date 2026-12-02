@@ -1,0 +1,512 @@
+// Freestanding Dew Windows Win32 debugger host adapter for ll-dew-b.
+// Compiled into the checked runtime ONLY when --debugger-host is passed for Windows.
+// Calls KERNEL32.dll directly (zero CRT, zero external libraries, zero C compiler).
+
+extern "dew.platform" {
+    fn win_create_proc_debug(wide_path: Address, si: Address, pi: Address) -> U32 = "ddf_win_create_proc_debug";
+    fn win_debug_active(pid: U32) -> U32 = "ddf_win_debug_active";
+    fn win_debug_stop(pid: U32) -> U32 = "ddf_win_debug_stop";
+    fn win_wait_debug(ev: Address, timeout_ms: U32) -> U32 = "ddf_win_wait_debug";
+    fn win_cont_debug(pid: U32, tid: U32, status: U32) -> U32 = "ddf_win_cont_debug";
+    fn win_open_proc(access: U32, inherit: U32, pid: U32) -> U64 = "ddf_win_open_proc";
+    fn win_open_thread(access: U32, inherit: U32, tid: U32) -> U64 = "ddf_win_open_thread";
+    fn win_read_mem(proc: U64, addr: U64, buf: Address, size: U64, read_out: Address) -> U32 = "ddf_win_read_mem";
+    fn win_write_mem(proc: U64, addr: U64, buf: Address, size: U64, written_out: Address) -> U32 = "ddf_win_write_mem";
+    fn win_get_ctx(thread: U64, ctx: Address) -> U32 = "ddf_win_get_ctx";
+    fn win_set_ctx(thread: U64, ctx: Address) -> U32 = "ddf_win_set_ctx";
+    fn win_terminate(proc: U64, code: U32) -> U32 = "ddf_win_terminate";
+    fn win_dbg_state() -> Address = "ddf_win_debug_state_ptr";
+}
+
+// ll_win_debug_state (32 bytes):
+//   +0: active_pid (u32), +4: active_tid (u32), +8: proc_handle (u64), +16: thread_handle (u64)
+
+fn win_copy_utf8(slot: Address, dst: Address, count: U32) -> Bool {
+    var input = raw_load64(slot + 16);
+    var at = dst;
+    let end = dst + u32_pair(count, 0);
+    while at < end {
+        let b = raw_load8(input);
+        if b == 0 { return false; }
+        raw_store8(at, b);
+        input = input + 4;
+        at = at + 1;
+    }
+    raw_store8(at, 0);
+    true
+}
+
+fn win_append_bytes(slot: Address, buffer: Address, count: U32) -> Unit {
+    let first = raw_load32(slot);
+    if count > 4294967295u32 - first { checked_trap(3); }
+    let end = first + count;
+    grow_slot(slot, end);
+    var dst = slot_word(slot, first);
+    var src = buffer;
+    let stop = buffer + u32_pair(count, 0);
+    while src < stop {
+        raw_store32(dst, raw_load8(src));
+        dst = dst + 4;
+        src = src + 1;
+    }
+    raw_store32(slot, end);
+}
+
+fn win_proc_handle(pid: U32) -> U64 {
+    let st = win_dbg_state();
+    if raw_load32(st) == pid && raw_load64(st + 8) != 0u64 {
+        return raw_load64(st + 8);
+    }
+    // PROCESS_VM_READ(0x10) | PROCESS_VM_WRITE(0x20) | PROCESS_VM_OPERATION(0x08) | PROCESS_TERMINATE(0x01) = 0x39
+    win_open_proc(57u32, 0u32, pid)
+}
+
+export fn ds_ll_read_file(path: U64, output: U64, limit: U32) -> Bool {
+    let path_slot = borrowed_slot(path);
+    let path_bytes = raw_load32(path_slot);
+    if path_bytes == 0 || path_bytes >= 4096 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var ok = false;
+    if win_copy_utf8(path_slot, page, path_bytes) {
+        let wide = page + 4096;
+        if ddf_wide_path(page, path_bytes, wide, 2048u32) != 0u32 {
+            let handle = win_open(wide);
+            if handle != 18446744073709551615u64 && handle != 0u64 {
+                let out_slot = borrowed_slot(output);
+                let buf = page + 12288;
+                let got_box = page + 8192;
+                var rem = limit;
+                ok = true;
+                while rem > 0u32 {
+                    let req = if rem < 8192u32 { rem } else { 8192u32 };
+                    raw_store32(got_box, 0u32);
+                    if win_read(handle, buf, req, got_box, 0) == 0u32 { ok = false; break; }
+                    let n = raw_load32(got_box);
+                    if n == 0u32 { break; }
+                    win_append_bytes(out_slot, buf, n);
+                    rem = rem - n;
+                }
+                win_close(handle);
+            }
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+export fn ds_ll_launch(path: U64) -> U64 {
+    let path_slot = borrowed_slot(path);
+    let path_bytes = raw_load32(path_slot);
+    if path_bytes == 0 || path_bytes >= 4096 { return 0u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 0u64; }
+    var pid_res = 0u64;
+    if win_copy_utf8(path_slot, page, path_bytes) {
+        let wide = page + 4096;
+        if ddf_wide_path(page, path_bytes, wide, 2048u32) != 0u32 {
+            let si = page + 12288; // STARTUPINFOW (104 bytes)
+            let pi = page + 12416; // PROCESS_INFORMATION (24 bytes)
+            var zi = 0u32;
+            while zi < 160u32 { raw_store64(si + u32_pair(zi, 0), 0u64); zi = zi + 8u32; }
+            raw_store32(si, 104u32);
+            if win_create_proc_debug(wide, si, pi) != 0u32 {
+                let hproc = raw_load64(pi);
+                let hthr = raw_load64(pi + 8);
+                let pid = raw_load32(pi + 16);
+                let tid = raw_load32(pi + 20);
+                let st = win_dbg_state();
+                raw_store32(st, pid);
+                raw_store32(st + 4, tid);
+                raw_store64(st + 8, hproc);
+                raw_store64(st + 16, hthr);
+                pid_res = u32_pair(pid, 0);
+            }
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    pid_res
+}
+
+#feature(target == "x86_64" || target == "x86_64-fp16")
+fn win_arm_single_step(tid: U32) -> U32 {
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 0u32; }
+    let ht = win_open_thread(24u32, 0u32, tid);
+    var ok = 0u32;
+    if ht != 0u64 {
+        let ctx = page + 64;
+        raw_store32(ctx + 48, 1048579u32); // CONTEXT_AMD64 | CONTROL | INTEGER
+        if win_get_ctx(ht, ctx) != 0u32 {
+            raw_store32(ctx + 68, raw_load32(ctx + 68) | 256u32); // EFlags |= TF (0x100)
+            ok = win_set_ctx(ht, ctx);
+        }
+        win_close(ht);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+#feature(target == "aarch64" || target == "aarch64-fp16")
+fn win_arm_single_step(tid: U32) -> U32 {
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 0u32; }
+    let ht = win_open_thread(24u32, 0u32, tid);
+    var ok = 0u32;
+    if ht != 0u64 {
+        let ctx = page + 64;
+        raw_store32(ctx, 4194307u32); // CONTEXT_ARM64 | CONTROL | INTEGER
+        if win_get_ctx(ht, ctx) != 0u32 {
+            raw_store32(ctx + 4, raw_load32(ctx + 4) | 2097152u32); // Cpsr |= SS (0x200000)
+            ok = win_set_ctx(ht, ctx);
+        }
+        win_close(ht);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+export fn ds_ll_ptrace(req: U32, pid: U32, addr: U64, data: U64) -> U64 {
+    let st = win_dbg_state();
+    let tid = raw_load32(st + 4);
+    if req == 7u32 { // CONT -> ContinueDebugEvent(DBG_CONTINUE = 0x00010002 = 65538)
+        return if win_cont_debug(pid, tid, 65538u32) != 0u32 { 0u64 } else { 18446744073709551615u64 };
+    }
+    if req == 9u32 { // SINGLESTEP -> arm CPU single-step flag before ContinueDebugEvent
+        let _armed = win_arm_single_step(tid);
+        return if win_cont_debug(pid, tid, 65538u32) != 0u32 { 0u64 } else { 18446744073709551615u64 };
+    }
+    if req == 16u32 { // ATTACH -> DebugActiveProcess
+        if win_debug_active(pid) != 0u32 {
+            raw_store32(st, pid);
+            return 0u64;
+        }
+        return 18446744073709551615u64;
+    }
+    if req == 17u32 { // DETACH -> DebugActiveProcessStop
+        return if win_debug_stop(pid) != 0u32 { 0u64 } else { 18446744073709551615u64 };
+    }
+    if req == 8u32 { // KILL
+        let hp = win_proc_handle(pid);
+        if hp != 0u64 { win_terminate(hp, 1u32); }
+        return 0u64;
+    }
+    if req == 5u32 { // POKEDATA -> WriteProcessMemory + FlushInstructionCache
+        let page = checked_take_scratch(65536);
+        if page == 0 { return 18446744073709551615u64; }
+        let hp = win_proc_handle(pid);
+        raw_store64(page, data);
+        raw_store64(page + 8, 0u64);
+        var rc = 18446744073709551615u64;
+        if hp != 0u64 && win_write_mem(hp, addr, page, 8u64, page + 8) != 0u32 {
+            win_flush(hp, addr, 8u64);
+            rc = 0u64;
+        }
+        checked_release_scratch(page, 65536, 4096);
+        return rc;
+    }
+    18446744073709551615u64
+}
+
+export fn ds_ll_peek_u64(pid: U32, addr: U64, out_word: U64) -> U64 {
+    let out_slot = borrowed_slot(out_word);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let hp = win_proc_handle(pid);
+    raw_store64(page, 0u64);
+    raw_store64(page + 8, 0u64);
+    var rc = 18446744073709551615u64;
+    if hp != 0u64 && win_read_mem(hp, addr, page, 8u64, page + 8) != 0u32 && raw_load64(page + 8) == 8u64 {
+        let val = raw_load64(page);
+        if raw_load32(out_slot) >= 2 { raw_store64(raw_load64(out_slot + 16), val); }
+        else { push_slot(out_slot, val, true); }
+        rc = 0u64;
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+// Wait for next Win32 debug event and translate into POSIX wait status:
+//   EXIT_PROCESS_DEBUG_EVENT(5) -> exit_code << 8
+//   EXCEPTION_DEBUG_EVENT(1)    -> (5 << 8) | 127 (SIGTRAP stop) or (11 << 8) | 127
+//   Other loader events (DLL/thread create) -> auto-continued cleanly.
+export fn ds_ll_wait(pid: U32, options: U32, out_status: U64) -> U64 {
+    let status_slot = borrowed_slot(out_status);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let st = win_dbg_state();
+    var res_pid = 18446744073709551615u64;
+    var wstatus = 0u32;
+    var guard = 0u32;
+    while guard < 1024u32 {
+        guard = guard + 1u32;
+        if win_wait_debug(page, 4294967295u32) == 0u32 { break; }
+        let code = raw_load32(page);
+        let ev_pid = raw_load32(page + 4);
+        let ev_tid = raw_load32(page + 8);
+        raw_store32(st, ev_pid);
+        raw_store32(st + 4, ev_tid);
+        if code == 5u32 { // EXIT_PROCESS_DEBUG_EVENT
+            let ec = raw_load32(page + 16) & 255u32;
+            win_cont_debug(ev_pid, ev_tid, 65538u32);
+            wstatus = ec << 8u32;
+            res_pid = u32_pair(ev_pid, 0);
+            break;
+        }
+        if code == 1u32 { // EXCEPTION_DEBUG_EVENT
+            let exc = raw_load32(page + 16);
+            let sig = if exc == 2147483651u32 || exc == 2147483652u32 { 5u32 } else { 11u32 };
+            wstatus = (sig << 8u32) | 127u32;
+            res_pid = u32_pair(ev_pid, 0);
+            break;
+        }
+        win_cont_debug(ev_pid, ev_tid, 65538u32);
+    }
+    if res_pid < 9223372036854775808u64 {
+        if raw_load32(status_slot) >= 1 { raw_store32(raw_load64(status_slot + 16), wstatus); }
+        else { push_slot(status_slot, u32_pair(wstatus, 0), false); }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    res_pid
+}
+
+export fn ds_ll_kill(pid: U32, sig: U32) -> U64 {
+    let hp = win_proc_handle(pid);
+    if hp != 0u64 { win_terminate(hp, 1u32); }
+    0u64
+}
+
+#feature(target == "x86_64" || target == "x86_64-fp16")
+export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
+    let out_slot = borrowed_slot(out_regs);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let st = win_dbg_state();
+    let tid = raw_load32(st + 4);
+    let ht = win_open_thread(24u32, 0u32, tid); // THREAD_GET_CONTEXT(0x8) | THREAD_SET_CONTEXT(0x10)
+    var rc = 18446744073709551615u64;
+    if ht != 0u64 {
+        let ctx = page + 64; // 16-byte aligned CONTEXT (1232 bytes)
+        raw_store32(ctx + 48, 1048579u32); // CONTEXT_AMD64 | CONTEXT_CONTROL | CONTEXT_INTEGER
+        if win_get_ctx(ht, ctx) != 0u32 {
+            raw_store32(out_slot, 0u32);
+            grow_slot(out_slot, 54u32);
+            let dst = raw_load64(out_slot + 16);
+            raw_store64(dst + 0, raw_load64(ctx + 240));   // r15
+            raw_store64(dst + 8, raw_load64(ctx + 232));   // r14
+            raw_store64(dst + 16, raw_load64(ctx + 224));  // r13
+            raw_store64(dst + 24, raw_load64(ctx + 216));  // r12
+            raw_store64(dst + 32, raw_load64(ctx + 160));  // rbp
+            raw_store64(dst + 40, raw_load64(ctx + 144));  // rbx
+            raw_store64(dst + 48, raw_load64(ctx + 208));  // r11
+            raw_store64(dst + 56, raw_load64(ctx + 200));  // r10
+            raw_store64(dst + 64, raw_load64(ctx + 192));  // r9
+            raw_store64(dst + 72, raw_load64(ctx + 184));  // r8
+            raw_store64(dst + 80, raw_load64(ctx + 120));  // rax
+            raw_store64(dst + 88, raw_load64(ctx + 128));  // rcx
+            raw_store64(dst + 96, raw_load64(ctx + 136));  // rdx
+            raw_store64(dst + 104, raw_load64(ctx + 168)); // rsi
+            raw_store64(dst + 112, raw_load64(ctx + 176)); // rdi
+            raw_store64(dst + 120, 0u64);                  // orig_rax
+            raw_store64(dst + 128, raw_load64(ctx + 248)); // rip
+            raw_store64(dst + 136, 0u64);                  // cs
+            raw_store64(dst + 144, u32_pair(raw_load32(ctx + 68), 0)); // eflags
+            raw_store64(dst + 152, raw_load64(ctx + 152)); // rsp
+            raw_store32(out_slot, 54u32);
+            rc = 0u64;
+        }
+        win_close(ht);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+#feature(target == "x86_64" || target == "x86_64-fp16")
+export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
+    let regs_slot = borrowed_slot(regs);
+    if raw_load32(regs_slot) < 54u32 { return 18446744073709551615u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let st = win_dbg_state();
+    let tid = raw_load32(st + 4);
+    let ht = win_open_thread(24u32, 0u32, tid);
+    var rc = 18446744073709551615u64;
+    if ht != 0u64 {
+        let ctx = page + 64;
+        raw_store32(ctx + 48, 1048579u32);
+        if win_get_ctx(ht, ctx) != 0u32 {
+            let src = raw_load64(regs_slot + 16);
+            raw_store64(ctx + 240, raw_load64(src + 0));
+            raw_store64(ctx + 232, raw_load64(src + 8));
+            raw_store64(ctx + 224, raw_load64(src + 16));
+            raw_store64(ctx + 216, raw_load64(src + 24));
+            raw_store64(ctx + 160, raw_load64(src + 32));
+            raw_store64(ctx + 144, raw_load64(src + 40));
+            raw_store64(ctx + 208, raw_load64(src + 48));
+            raw_store64(ctx + 200, raw_load64(src + 56));
+            raw_store64(ctx + 192, raw_load64(src + 64));
+            raw_store64(ctx + 184, raw_load64(src + 72));
+            raw_store64(ctx + 120, raw_load64(src + 80));
+            raw_store64(ctx + 128, raw_load64(src + 88));
+            raw_store64(ctx + 136, raw_load64(src + 96));
+            raw_store64(ctx + 168, raw_load64(src + 104));
+            raw_store64(ctx + 176, raw_load64(src + 112));
+            raw_store64(ctx + 248, raw_load64(src + 128));
+            raw_store32(ctx + 68, u32_low(raw_load64(src + 144)));
+            raw_store64(ctx + 152, raw_load64(src + 152));
+            if win_set_ctx(ht, ctx) != 0u32 { rc = 0u64; }
+        }
+        win_close(ht);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+#feature(target == "aarch64" || target == "aarch64-fp16")
+export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
+    let out_slot = borrowed_slot(out_regs);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let st = win_dbg_state();
+    let ht = win_open_thread(24u32, 0u32, raw_load32(st + 4));
+    var rc = 18446744073709551615u64;
+    if ht != 0u64 {
+        let ctx = page + 64;
+        raw_store32(ctx, 4194307u32); // CONTEXT_ARM64 | CONTROL | INTEGER
+        if win_get_ctx(ht, ctx) != 0u32 {
+            raw_store32(out_slot, 0u32);
+            grow_slot(out_slot, 68u32);
+            let dst = raw_load64(out_slot + 16);
+            var i = 0u32;
+            while i < 33u32 {
+                let off = u32_pair(i, 0) << 3;
+                raw_store64(dst + off, raw_load64(ctx + 8 + off));
+                i = i + 1u32;
+            }
+            raw_store64(dst + 264, u32_pair(raw_load32(ctx + 4), 0));
+            raw_store32(out_slot, 68u32);
+            rc = 0u64;
+        }
+        win_close(ht);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+#feature(target == "aarch64" || target == "aarch64-fp16")
+export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
+    let regs_slot = borrowed_slot(regs);
+    if raw_load32(regs_slot) < 68u32 { return 18446744073709551615u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let st = win_dbg_state();
+    let ht = win_open_thread(24u32, 0u32, raw_load32(st + 4));
+    var rc = 18446744073709551615u64;
+    if ht != 0u64 {
+        let ctx = page + 64;
+        raw_store32(ctx, 4194307u32);
+        if win_get_ctx(ht, ctx) != 0u32 {
+            let src = raw_load64(regs_slot + 16);
+            var i = 0u32;
+            while i < 33u32 {
+                let off = u32_pair(i, 0) << 3;
+                raw_store64(ctx + 8 + off, raw_load64(src + off));
+                i = i + 1u32;
+            }
+            raw_store32(ctx + 4, u32_low(raw_load64(src + 264)));
+            if win_set_ctx(ht, ctx) != 0u32 { rc = 0u64; }
+        }
+        win_close(ht);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+export fn ds_ll_read_mem(pid: U32, remote_addr: U64, count: U32, out_bytes: U64) -> U64 {
+    if count > 65536u32 { return 18446744073709551615u64; }
+    if count == 0u32 { return 0u64; }
+    let out_slot = borrowed_slot(out_bytes);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let hp = win_proc_handle(pid);
+    var done = 0u32;
+    var ok = hp != 0u64;
+    let buf = page + 64;
+    let outsz = page + 16;
+    while ok && done < count {
+        let rem = count - done;
+        let chunk = if rem < 32768u32 { rem } else { 32768u32 };
+        raw_store64(outsz, 0u64);
+        if win_read_mem(hp, remote_addr + u32_pair(done, 0), buf, u32_pair(chunk, 0), outsz) == 0u32
+            || raw_load64(outsz) != u32_pair(chunk, 0) {
+            ok = false;
+            break;
+        }
+        win_append_bytes(out_slot, buf, chunk);
+        done = done + chunk;
+    }
+    checked_release_scratch(page, 65536, 4096);
+    if ok { u32_pair(done, 0) } else { 18446744073709551615u64 }
+}
+
+export fn ds_ll_stdin_read(out_bytes: U64, max_count: U32) -> U32 {
+    if max_count == 0u32 { return 0u32; }
+    let out_slot = borrowed_slot(out_bytes);
+    let h_in = win_standard_handle(4294967286u32); // STD_INPUT_HANDLE = -10
+    if h_in == 0u64 || h_in == 18446744073709551615u64 { return 4294967295u32; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 4294967295u32; }
+    let chunk = if max_count < 8192u32 { max_count } else { 8192u32 };
+    let got_box = page + 16384;
+    raw_store32(got_box, 0u32);
+    var n = 4294967295u32;
+    if win_read(h_in, page, chunk, got_box, 0) != 0u32 {
+        n = raw_load32(got_box);
+        if n > 0u32 { win_append_bytes(out_slot, page, n); }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    n
+}
+
+export fn ds_ll_stdout_write(input: U64) -> Bool {
+    let in_slot = borrowed_slot(input);
+    let count = raw_load32(in_slot);
+    if count == 0u32 { return true; }
+    let h_out = win_standard_handle(4294967285u32); // STD_OUTPUT_HANDLE = -11
+    if h_out == 0u64 || h_out == 18446744073709551615u64 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var src = raw_load64(in_slot + 16);
+    let wr_box = page + 16384;
+    var off = 0u32;
+    var ok = true;
+    while off < count {
+        let rem = count - off;
+        let chunk = if rem < 8192u32 { rem } else { 8192u32 };
+        var dst = page;
+        let stop = page + u32_pair(chunk, 0);
+        while dst < stop {
+            raw_store8(dst, raw_load8(src));
+            dst = dst + 1;
+            src = src + 4;
+        }
+        var sent = 0u32;
+        while sent < chunk {
+            raw_store32(wr_box, 0u32);
+            if win_write(h_out, page + u32_pair(sent, 0), chunk - sent, wr_box, 0) == 0u32 { ok = false; break; }
+            let w = raw_load32(wr_box);
+            if w == 0u32 { ok = false; break; }
+            sent = sent + w;
+        }
+        if !ok { break; }
+        off = off + chunk;
+    }
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+export fn ds_ll_clear_arr(arr: U64) -> Unit {
+    raw_store32(borrowed_slot(arr), 0u32);
+}
+
+export fn ds_ll_drain_child_output(stream: U32, out_bytes: U64) -> U32 { 0u32 }

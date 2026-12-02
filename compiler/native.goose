@@ -296,6 +296,7 @@ fn plan_frame() -> i64 {
             }
         }
     }
+    if native_debug_enabled() { plan_native_debug_events(); }
     plan_machine_branches(machine_values);
     plan_x64_raw_addresses();
     let saved_count = if freestanding { 4 } else { 2 };
@@ -862,42 +863,80 @@ fn machine(op: i64, a: i64, b: i64) {
     else if op == InvalidInstruction {
         x86::ud2(native_text);
     } else if op == Ret {
+        let debugging = native_debug_enabled();
+        if debugging {
+            native_debug_epilogue();
+            native_debug_rule(0x0a);
+        }
         if a != 0 { invariant(x86::adjust_rsp(native_text, a, false)); }
         if freestanding {
             invariant(x86::stack_register(native_text, 14, true));
+            if debugging { native_debug_rule(0xc0, 14); }
             invariant(x86::stack_register(native_text, 13, true));
+            if debugging { native_debug_rule(0xc0, 13); }
         }
         invariant(x86::stack_register(native_text, 12, true));
+        if debugging { native_debug_rule(0xc0, 12); }
         invariant(x86::stack_register(native_text, 3, true));
+        if debugging { native_debug_rule(0xc0, 3); }
         invariant(x86::stack_register(native_text, 5, true));
+        if debugging {
+            native_debug_rule(0xc0, 6);
+            native_debug_rule(0x0c, 7, 8);
+        }
         x86::ret(native_text);
+        if debugging { native_debug_rule(0x0b); }
     } else { invariant(false); }
 }
 
 fn native_function(id: i64) {
     while native_symbols.len < functions.len { native_symbols.push(NativeSymbol {}); }
-    let frame_bytes = plan_frame();
-    verify_x64_homes(frame_bytes);
+    let debugging = native_debug_enabled();
+    if debugging && debug_optimization() { native_debug_layout(); }
+    let body_frame = plan_frame();
+    verify_x64_homes(body_frame);
+    let frame_bytes = if debugging { native_debug_begin(body_frame) } else { body_frame };
     let routine = abi_signature(functions[id]);
     while native_text.len % 16 != 0 { x86::nop(native_text); }
     let start = native_text.len;
     native_fixups.resize(0);
     native_labels.resize(0);
+    if debugging { native_debug_line(functions[id].name, 0); }
     invariant(x86::stack_register(native_text, 5, false));
+    if debugging {
+        native_debug_rule(0x0c, 7, 16);
+        native_debug_rule(0x80, 6, 16);
+    }
     invariant(x86::mov_register(native_text, 5, 4, true));
+    if debugging { native_debug_rule(0x0c, 6, 16); }
     invariant(x86::stack_register(native_text, 3, false));
+    if debugging { native_debug_rule(0x80, 3, 24); }
     invariant(x86::stack_register(native_text, 12, false));
+    if debugging { native_debug_rule(0x80, 12, 32); }
     if freestanding {
         invariant(x86::stack_register(native_text, 13, false));
+        if debugging { native_debug_rule(0x80, 13, 40); }
         invariant(x86::stack_register(native_text, 14, false));
+        if debugging { native_debug_rule(0x80, 14, 48); }
     }
     if frame_bytes != 0 { invariant(x86::adjust_rsp(native_text, frame_bytes, true)); }
     native_labels.resize(blocks.len, -1);
     for block_id, ordinal in lowered_blocks {
         let item = blocks[block_id];
         native_labels[block_id] = native_text.len;
+        if debugging && !debug_optimization() && ordinal > 0 { native_debug_opt_join(); }
         let next_block = if ordinal + 1 < lowered_blocks.len { lowered_blocks[ordinal + 1] } else { -1 };
-        for index in item.first..item.end { lower_native(index, frame_bytes, routine, next_block); }
+        for index in item.first..item.end {
+            if debugging { native_debug_at(index, block_id); }
+            let inlined_leaf = debugging && !debug_optimization() && tape[index].op == Call &&
+                               emitted_node(index).op != Call && emitted_node(index).op != Removed &&
+                               instruction_info[index].source >= 0;
+            if inlined_leaf { native_debug_inline_enter(instruction_info[index].source, tape[index].a); }
+            if debugging { native_debug_opt_instruction(index); }
+            lower_native(index, frame_bytes, routine, next_block);
+            if inlined_leaf { native_debug_inline_exit(); }
+        }
+        if debugging { native_debug_at(item.end, block_id); }
     }
     for fixup in native_fixups {
         let target = native_labels[fixup.target];
@@ -906,6 +945,7 @@ fn native_function(id: i64) {
     }
     native_symbols[id].start = start;
     native_symbols[id].size = native_text.len - start;
+    if debugging { native_debug_finish(start); }
 }
 
 fn string_entry(out: u8[>..]&, name: const u8[:]) -> i64 {
@@ -1075,6 +1115,7 @@ fn native_object() {
         }
     }
     let imports_name = if imports.len != 0 { string_entry(native_sections, ".dew.extern") } else { 0 };
+    let debug_name = if native_debug_payload.len != 0 { string_entry(native_sections, ".dew.debug") } else { 0 };
 
     // ELF64 little-endian relocatable object.
     artifact.append([127, 69, 76, 70, 2, 1, 1]);
@@ -1092,7 +1133,7 @@ fn native_object() {
     little(artifact, 0, 2);
     little(artifact, 64, 2);
     let base_sections = if native_arch == NativeRV64 { 8 } else { 7 };
-    little(artifact, base_sections + (if imports.len != 0 { 1 } else { 0 }), 2);
+    little(artifact, base_sections + (if imports.len != 0 { 1 } else { 0 }) + (if debug_name != 0 { 1 } else { 0 }), 2);
     little(artifact, 5, 2);
 
     let text_at = artifact.len;
@@ -1111,6 +1152,8 @@ fn native_object() {
     let attributes_size = artifact.len - attributes_at;
     let imports_at = artifact.len;
     artifact.append(imports);
+    let debug_at = artifact.len;
+    if debug_name != 0 { artifact.append(native_debug_payload); }
     zero_align(artifact, 8);
     patch32(artifact, shoff, artifact.len);
 
@@ -1125,4 +1168,5 @@ fn native_object() {
         elf_section(attributes_name, 0x70000003, 0, attributes_at, attributes_size, 0, 0, 1, 0);
     }
     if imports.len != 0 { elf_section(imports_name, 1, 0, imports_at, imports.len, 0, 0, 1, 0); }
+    if debug_name != 0 { elf_section(debug_name, 1, 0, debug_at, native_debug_payload.len, 0, 0, 1, 0); }
 }
