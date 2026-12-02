@@ -18,6 +18,7 @@ and mutation of this record belong to the compiler host.
 | 160 | U64 workspace address |
 | 168, 176 | U64 address and extent of the WASI-owned argument allocation |
 | 184 | U32 WASI directory preopen |
+| 192 | U32 test-build flag |
 | 216, 224 | U64 debug source-prefix map address and extent |
 | 232 | U32 number of debug source-prefix maps |
 | 236 | U32 debug profile and option-presence bits |

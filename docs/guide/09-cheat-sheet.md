@@ -1,0 +1,129 @@
+# Dew Quick Reference & Cheat Sheet
+
+A concise one-page reference for writing, compiling, and testing Dew.
+
+---
+
+## CLI Commands
+
+```sh
+./dew main.dew lib.dew > app.o                     # Compile to native ELF object (host arch)
+./dew < main.dew > app.o                           # Compile from seekable stdin (native only)
+./dew -Dtarget=wasm32-wasi main.dew > app.wasm     # Compile to WASI core Wasm module
+./dew -Dtarget=aarch64 -Dos=macos main.dew > a.o   # Cross-compile with explicit OS feature
+./dew -Dmode=fast main.dew > app.o                 # Pass custom #feature flag
+
+./dew test                                         # Discover & run project tests natively
+./dew test file.dew stdlib/bytes.dew               # Run tests in specific files
+./dew test -Dtarget=wasm32-wasi                    # Run tests under Wasmtime
+./dew test -Druntime=slipstream                    # Run tests under Slipstream
+
+python3 scripts/link_native.py linux-x86_64 app.o app
+python3 scripts/link_wasm.py app.wasm app-wasi.wasm
+wasmtime run -W multi-memory=y app-wasi.wasm
+```
+
+---
+
+## Types & Literals
+
+| Category | Syntax | Notes |
+| --- | --- | --- |
+| **Integers** | `U8`, `I32`, `U32`, `I64`, `U64` (or lowercase) | Suffixes: `u8`, `i32`, `u32`/`U`, `i64`, `u64`. Unsuffixed defaults to `I32`. No implicit promotions. |
+| **Floats** | `F32`, `F64` (or lowercase) | Suffixes: `f32`, `f64`. Unsuffixed defaults to `F64`. |
+| **Bool / Unit** | `Bool` (`true`, `false`), `Unit` / `()` | `if` and `while` require `Bool`. |
+| **Byte sequences** | `String` (`"hi\n"`), `[U8; N]` (`b"hi"`) | Immutable, byte-indexed (`s.len`, `s[i]`), nullable (`null`). Use `bytes_equal` for content equality. |
+| **Arrays & Refs** | `Array<T>`, `Ref<Array<T>>`, `Ref<T>` | `T` in `{Bool, U8, I32, U32, I64, U64, Ref<...>}`. Arrays copy on call; pass `&arr` to borrow. |
+| **Products** | `(T, U, ...)` | 2–4 scalar fields in self-host (up to 32 in bootstrap); destructure with `let (a, b) = pair`. |
+| **Structs / Enums** | `struct S<t> { mut a: t; b: U32 }` / `enum E<t> { A; B(t); C { x: t } }` | Separate named fields with newlines or `;` (never commas). Construct with `S::{ a: 1; b: 2 }` or `{ a: 1; b: 2 }` (contextual). `Option<T>` & `Result<T, E>` are in the prelude. |
+| **SIMD** | `V128`, `I8x16`..`U64x2`, `F16x8`, `F32x4`, `F64x2` | Append `-fp16` to `-Dtarget` for packed FP16 arithmetic. |
+
+---
+
+## Declarations & Control Flow
+
+```dew
+type Pair<t> = (t, t)                              // Transparent alias
+fn add(a: I32, b: I32) -> I32 { a + b }            // Private function
+pub fn main() -> U32 { 0 }                         // Exported entry (0 params)
+recursive fn fact(n: U32) -> U32 { ... }           // Opt-in recursion (checked depth)
+test "description" { assert(add(1, 2) == 3) }      // First-class test (skipped in normal builds)
+
+#feature(target == "wasm32-wasi" && mode != "off") // Guard next declaration or named field
+extern "std:wasi" { fn exit_app(s: U32) -> Unit = "proc_exit" }
+
+let x = 10                                         // Immutable binding
+let mut y = 20                                     // Mutable binding (`var y = 20` is identical)
+let v = if cond { 1 } else { 2 }                   // Expression `if`
+while cond { ... }                                 // Loop (`break`, `continue`)
+// Use `while i < items.len` in self-host (`for item in items` is bootstrap-only)
+let h = spawn worker(arg); let r = join h          // Scoped concurrency (`(U32) -> U32`, no externs)
+```
+
+---
+
+## Pattern Matching (`match` & `is`)
+
+```dew
+match value {
+    Some(0) => 100
+    Some(n) if n > 0 => n
+    A(x), B { item: x; ... } => x                  // OR-pattern (identical bindings) + rest `...`
+    _ => 0                                         // Wildcard (`_` or `_name`)
+}
+
+let ok = value is Some(_)                          // Standalone boolean test
+let n = if value is Some(x) && x > 0 { x } else { 0 }  // Guarded conditional binding
+```
+
+---
+
+## Operator Precedence (Lowest → Highest)
+
+1. `||` (short-circuit)
+2. `&&` (short-circuit)
+3. `|`
+4. `^`
+5. `&`
+6. `==`, `!=` *(non-chaining)*
+7. `<`, `<=`, `>`, `>=`, `is` *(non-chaining)*
+8. `<<`, `>>` *(shift count masked; arithmetic right shift for signed)*
+9. `+`, `-` *(wrapping)*
+10. `*` *(wrapping)*, `/`, `%` *(div/rem by 0 and `MIN / -1` trap)*
+11. `**` *(right-associative; negative signed exponent traps)*
+12. Unary `+`, `-`, `!`, `&`, `join`
+
+---
+
+## Key Built-In Operations
+
+- **Checks & conversions:** `assert(cond)`, `u32_from_u8(b)`, `u32_pair(lo, hi)`, `u32_low(x)`, `u32_high(x)`
+- **Arrays & refs:** `arr.len` / `arr.length` / `array_length(arr)`, `arr.push(v)` *(returns new len)*, `&arr`, `&arr[i]`, `array_ref(arr, i)`, `ref_get(r)`, `ref_set(r, v)`
+- **SIMD:** `simd_v128`, `simd_u32x4`, `simd_splat`, `simd_extract`, `simd_replace`, `simd_add`, `simd_sub`, `simd_mul`, `simd_div`, `simd_sum`, `simd_and`, `simd_or`, `simd_xor`, `reinterpret::<Vec>(v)`
+
+---
+
+## Compiler & Runtime Limits
+
+| Resource | Limit |
+| --- | --- |
+| Function ABI parameters | 6 |
+| Type parameters / applied type arguments | 6 |
+| Generic function specializations per module | 256 |
+| Product fields | 32 |
+| Struct fields / enum variants / inline aggregate words | 256 / 256 / 256 words |
+| Scratch slots per context | 80 (64 × 256-word + 16 × 8-word inline; arrays overflow dynamically) |
+| Recursive arena nodes | 256 (max 256 words each) |
+| Live `recursive fn` depth / callback permits | 256 (self-host) / 32 |
+| Scoped task pool (native) | 2 workers, 16-job queue, 64 task records (`DEW_TASK_WORKERS`, `DEW_TASK_QUEUE`) |
+| Trap exit code (native) | `70` (stderr prints `trap: ...`) |
+
+---
+
+## Reserved Keywords
+
+```text
+pub mut impl recursive enum match type is true false let var return
+if else while break continue for in const native record struct root fn
+extern export import callback ref null
+```

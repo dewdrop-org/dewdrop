@@ -40,7 +40,12 @@ def runtime_compiler(args):
 
 
 def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_debug=False):
-    cache = ROOT / "build" / "cache" / "dew-runtime"
+    if (ROOT / "self_host").is_dir():
+        cache = ROOT / "build" / "cache" / "dew-runtime"
+    else:
+        cache_env = "LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME"
+        cache_home = Path(os.environ.get(cache_env) or Path.home() / ".cache")
+        cache = cache_home / "dewdrop" / "dew-runtime"
     cache.mkdir(parents=True, exist_ok=True)
     files = [FOUNDATION / "unit.dew"]
     if host != "wasm":
@@ -62,6 +67,8 @@ def compile_checked(args, work, target, host, *, wasi=False, tasks=False, wasm_d
     files.append(CHECKED / f"net_{network}.dew")
     if args.compiler_host:
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
+        if host in ("linux", "macos"):
+            files.append(DRIVER / "test_command.dew")
     if getattr(args, "debugger_host", False):
         host_adapters = {
             "linux": "ptrace_host.dew",
@@ -185,6 +192,8 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
         lines.extend(debug_descriptor)
     if compiler_host:
         lines.extend(data("dh_text", compiler_records()))
+        if host in ("linux", "macos"):
+            lines.extend(data("dh_test_launcher", (ROOT / "scripts" / "compiler_test_command.py").read_bytes() + b"\0"))
     if host == "linux":
         lines.append('.section .note.GNU-stack,"",%progbits')
     source.write_text("\n".join(lines) + "\n", encoding="ascii")

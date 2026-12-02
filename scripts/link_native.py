@@ -1,6 +1,7 @@
 """Link a Dew ELF object against the matching native platform runtime."""
 
 import argparse
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ from dwarf_elf import (DEBUG_INSPECT, DEBUG_OPTIMIZED, DebugElf, DebugRecords, m
                        object_debug_model, validate_debug_model)
 from dwarf_macho import assembly_sections as macho_debug_sections, debug_model as macho_debug_model, unwind_directives
 from link_checked_desktop import add_desktop_options, desktop_objects, desktop_symbols, link_checked_desktop
-from native_link import CALLBACK_HOST, assemble_linux, linux_objects
+from native_link import CALLBACK_HOST, COMPILER_HOT_PATHS, assemble_linux, compiler_hot_paths, linux_objects
 from package_link import package_artifact, package_lock
 from windows_unwind import unwind_directives as windows_unwind_directives
 
@@ -88,6 +89,17 @@ def undefined_symbols(parts):
     }
 
 
+def global_functions(parts):
+    text_index, _ = parts[".text"]
+    _, names = parts[".strtab"]
+    _, raw_symbols = parts[".symtab"]
+    return {
+        read_string(names, name_offset)
+        for name_offset, info, _, section, _, _ in struct.iter_unpack("<IBBHQQ", raw_symbols)
+        if info == 18 and section == text_index
+    }
+
+
 def assembly_symbol(name):
     """Quote an exact ELF symbol without permitting assembler injection."""
     if any(ord(character) < 32 or ord(character) == 127 for character in name):
@@ -102,7 +114,8 @@ def assembly_bytes(data):
         yield ".byte " + ",".join(map(str, data[offset:offset + 32]))
 
 
-def translated_assembly(data, machine, platform, fixture=False, compiler_host=False, *, runtime_unit=False):
+def translated_assembly(data, machine, platform, fixture=False, compiler_host=False, *,
+                        runtime_unit=False, test_entry=None):
     parts = object_sections(data, machine)
     text_index, text = parts[".text"]
     _, names = parts[".strtab"]
@@ -208,11 +221,13 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
     yield ".p2align 3"
     for slot, entry in ENTRIES.items():
         yield f".globl {prefix}{slot}"
-        value = prefix + entry if entry in globals_ else "0"
+        if test_entry and slot == "dd_main_entry":
+            entry = test_entry
+        value = assembly_symbol(prefix + entry) if entry in globals_ else "0"
         yield f"{prefix}{slot}: .quad {value}"
     yield f".globl {prefix}dd_compiler_options"
     yield f"{prefix}dd_compiler_options: .quad {prefix + 'dh_options' if compiler_host else '0'}"
-    if "dw_run" not in globals_ and "dw_main" not in globals_:
+    if test_entry is None and "dw_run" not in globals_ and "dw_main" not in globals_:
         raise ValueError("the object must export run(u32) or main()")
     if fixture and "dw_on_event" not in globals_:
         raise ValueError("the callback fixture must export on_event")
@@ -272,7 +287,9 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
         objects.extend(assemble_linux(args.clang, arch, work, CALLBACK_HOST))
     verify_providers(providers, (*objects, artifact, *foreign_objects), args)
     build_id = "sha1" if getattr(args, "native_debug_info", "none") != "none" else "none"
-    subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *objects,
+    entry = (f"--defsym=dw_main={args.test_entry}",) if args.test_entry else ()
+    wraps = tuple(f"--wrap={name}" for name in COMPILER_HOT_PATHS) if compiler_hot_paths(args, arch, tasks) else ()
+    subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *entry, *wraps, *objects,
                     artifact, *providers, *foreign_objects, "-o", args.output.resolve()), cwd=ROOT, check=True)
 
 
@@ -283,6 +300,15 @@ def native_link(args, work):
     output = args.output.resolve()
     foreign_objects = [path.resolve() for path in args.link_object]
     parts = object_sections(artifact.read_bytes(), machine)
+    translate = translated_assembly
+    if args.test_entry:
+        functions = global_functions(parts)
+        if (not re.fullmatch(r"dw_\.test\.[0-9a-f]{8}\.(?:[0-9a-f]{2})*", args.test_entry)
+                or args.test_entry not in functions):
+            raise ValueError(f"unknown Dew test entry {args.test_entry!r}")
+        if functions & {"dw_main", "dw_run"}:
+            raise ValueError("Dew test entries require an object built with --test")
+        translate = partial(translated_assembly, test_entry=args.test_entry)
     providers = named_providers(parts, args)
     task_symbols = {"dd_task_spawn", "dd_task_join"}
     required_tasks = undefined_symbols(parts) & task_symbols
@@ -311,7 +337,7 @@ def native_link(args, work):
     if args.emit_macos_objects:
         if host != "macos" or providers or foreign_objects:
             raise ValueError("macOS object bundles require a macOS input without separate foreign objects")
-        objects = desktop_objects(args, work, arch, artifact, translated_assembly, tasks=bool(required_tasks))
+        objects = desktop_objects(args, work, arch, artifact, translate, tasks=bool(required_tasks))
         output.mkdir(parents=True, exist_ok=False)
         for obj in objects:
             shutil.copy2(obj, output / obj.name)
@@ -321,7 +347,7 @@ def native_link(args, work):
         link_dew_linux(args, work, arch, artifact, providers, foreign_objects, tasks=bool(required_tasks))
     else:
         link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
-                             translate=translated_assembly, verify_providers=verify_providers,
+                             translate=translate, verify_providers=verify_providers,
                              tasks=bool(required_tasks))
 
 
@@ -341,7 +367,8 @@ def main():
     parser.add_argument("--lld", default=os.environ.get("LLD", "lld"), help="link the freestanding Dew runtime")
     add_desktop_options(parser)
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
-    parser.add_argument("--debugger-host", action="store_true", help="link the ll-dew-b Linux ptrace host adapter")
+    parser.add_argument("--debugger-host", action="store_true", help="link the ll-dew-b OS debugger host adapter")
+    parser.add_argument("--test-entry", help="use the named Dew test symbol as the command entry")
     parser.add_argument("--emit-macos-objects", action="store_true",
                         help="stage Mach-O objects in the output directory for linking with a macOS SDK")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)

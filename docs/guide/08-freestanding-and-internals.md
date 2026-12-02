@@ -1,0 +1,165 @@
+# Freestanding Dew & Compiler Internals
+
+This guide is for systems programmers, runtime authors, and compiler contributors who want to understand how Dewdrop compiles itself with **no AST**, runs **libc-free**, and implements its own runtime in **freestanding Dew**.
+
+---
+
+## 1. Freestanding Dew (`freestanding;`)
+
+Dewdrop's entire production checked runtime (`runtime/checked/`) and compiler driver (`runtime/driver/`) are written in **freestanding Dew**—a restricted, trusted subset of Dew with zero hidden runtime calls.
+
+Place `freestanding;` as the very first tokens of the first source file in a compilation unit:
+
+```dew
+freestanding;
+
+extern "dew.raw" {
+    fn raw_load8(address: U64) -> U32 = "load8"
+    fn raw_store8(address: U64, value: U32) -> Unit = "store8"
+}
+
+export fn copy_one_byte(src: U64, dst: U64) -> U32 {
+    let byte = raw_load8(src)
+    raw_store8(dst, byte)
+    byte
+}
+```
+
+### What `freestanding;` disables
+- Suppresses the `Option`/`Result` prelude.
+- Omits all implicit scratch marks, restores, foreign `dd_enter`/`dd_leave` gates, and recursion guards.
+- Rejects structs, enums, arrays, strings, generics, `spawn`/`join`, `test` declarations, and *any* operation that would require calling a managed trap helper (such as checked division by zero unless proven nonzero, or `assert`).
+- Exposes native `export fn` symbols under their **exact** names (no `dw_` prefix).
+
+### What `freestanding;` unlocks
+
+Three trusted `extern` namespaces become available (and are rejected in ordinary checked Dew):
+
+| Namespace | Availability | Capabilities |
+| --- | --- | --- |
+| **`extern "dew.raw"`** | Native & Wasm | Compiler-lowered machine intrinsics (never emitted as imports):<br>• Little-endian memory: `load8/16/32/64`, `store8/16/32/64`<br>• Bitcasts: `i32_from_bits`, `i64_from_bits`, `f32_from_bits`, `f64_from_bits`, and `*_bits`<br>• Unchecked math: `u32_div_nonzero`, `u32_rem_nonzero`<br>• Bulk memory: `memcpy`, `memmove`, `memset` (native); `move`, `fill`, `copy_from_application`, `copy_to_application`, `application_load8/store8`, `memory_size/grow`, `application_size/grow` (Wasm)<br>• Native atomics: `atomic_load_{relaxed,acquire}_{u32,u64}`, `atomic_store_{relaxed,release}_{u32,u64}`, `atomic_exchange_acqrel_u32`, `atomic_compare_exchange_acqrel_u32`<br>• Indirect call & traps: `call_u32(fn_addr, arg)` (native), `linux_thread_key()` (Linux: `fs:0`/`tpidr_el0`/`tp`), `hardware_trap()` |
+| **`extern "dew.platform"`** | Native only | Direct, unguarded calls to OS or fixed-assembly platform leaf symbols (`dd_os_reserve`, syscall wrappers, etc.). Cannot call back into symbols exported by the same freestanding unit. |
+| **`extern "dew.address"`** | Native only | Zero-argument `() -> U64` bindings returning the PC-relative address (`lea sym(%rip)` / `adrp+add`) of a data or function symbol in the linked image. |
+
+On Wasm, freestanding units emit two memories (`memory` = memory 0 for runtime state, `$application` = memory 1) with zero `rt.*` imports.
+
+> For the complete freestanding ABI, syscall tables, and memory ordering rules, see the [Freestanding Runtime Foundation](../runtime-foundation.md) and [Checked Storage Layout](../../runtime/checked/layout.md).
+
+---
+
+## 2. Architecture of the Self-Hosted Compiler (`self_host/`)
+
+Dewdrop is intentionally built **without an Abstract Syntax Tree (AST)**. Every design choice optimizes for predictable linear-time compilation and minimal resident memory.
+
+### High-level pipeline
+
+```mermaid
+flowchart LR
+    src["Source Files<br/>(2 sliding windows: 32 KiB / 4 KiB)"]
+    lex["Lexer + #feature<br/>(zero-alloc offset pairs)"]
+    decl["Pass 1: Declaration Index<br/>(module.dew, symbol hash table)"]
+    types["Type & Layout Resolution<br/>(structs, enums, generics, aliases)"]
+    tape["Pass 2: Direct-to-SSA Tape<br/>(7-word rows, no AST)"]
+    opt["Analysis & Rewrites<br/>(range/variant proofs, DCE,<br/>loop unroll & SIMD reduce,<br/>return/arg fact fixed-point)"]
+    pack["Packed Retained Tapes<br/>(width-tag compressed bytes)"]
+    reach["Task Validation &<br/>Reachability Pruning"]
+    emit["Backend Emission<br/>(Wasm / x86-64 / AArch64 ELF)"]
+
+    src --> lex --> decl --> types --> tape --> opt --> pack --> reach --> emit
+```
+
+### Four key engineering ideas
+
+1. **Zero-allocation lexing over sliding source windows:**
+   The driver (`runtime/driver/scanner.dew`) stitches all input files into one virtual 32-bit offset space separated by virtual `\n` bytes and caches just **two source windows** (32 KiB for the first file or files > 64 KiB; 4 KiB for smaller files). Tokens in `self_host/lexer.dew` are packed `(start, end)` `U64` byte-offset pairs—lexing allocates nothing.
+2. **Direct-to-SSA 7-word tape:**
+   Parsing emits SSA instructions directly into a flat 7-word-per-row working tape (`self_host/scalar_tape.dew`). There is never a tree of heap-allocated AST nodes.
+3. **Compressed retained tapes (`ds_compiler_save_tape` / `ds_compiler_load_tape`):**
+   After analyzing each function (and specializing generics on demand), the compiler packs its 7-word rows using a 2-bit-per-field width tag (dropping zero fields and parser-only metadata) into a compact byte buffer. Once reachability and interprocedural return/argument facts (`return_facts.dew`) converge, each reachable function is decoded on the fly into the target backend—and the native backend even **reuses the packed tape memory** for emitted machine code (`reuse_native_span` in `elf.dew`)!
+4. **Linear scaling & tiny footprint:**
+   On a Ryzen 7 8845HS (Linux x86-64 release build):
+   - Compiling the entire 35-file self-hosted compiler to Wasm takes **~126 ms median** with **1.90 MiB peak RSS**.
+   - On the synthetic retained-tape scaling benchmark (`docs/retained-tape-scaling.md`), compiling **16,384** distinct public routines takes **196 ms** (5.96 MiB RSS) for Wasm and **223 ms** (8.05 MiB RSS) for x86-64—linear at ~12–14 µs and ~336–450 bytes of RSS per routine.
+
+---
+
+## 3. Codebase Map: Navigating `self_host/`
+
+All 35 source files in `self_host/sources.txt`, grouped by subsystem:
+
+| Subsystem | Files | What to Look Here For |
+| --- | --- | --- |
+| **Lexing & Guards** | `lexer.dew`, `features.dew`, `freestanding.dew` | Token scanning, `#feature` skipping, freestanding validation & raw intrinsics |
+| **Types & Generics** | `scalar_types.dew`, `float_bits.dew`, `simd.dew`, `type_syntax.dew`, `generic_types.dew`, `generic_routines.dew` | Exact base-$2^{32}$ decimal-to-IEEE-754 float parsing, type interning, generic inference & monomorphization |
+| **Aggregates & Data** | `records.dew`, `tuples.dew`, `enums.dew`, `arrays.dew`, `byte_sequences.dew` | Struct/enum word layouts, recursive arena boxing, array/ref lowering, 256-byte string literal checkpoints |
+| **SSA Tape & Control** | `scalar_tape.dew`, `control.dew`, `variables.dew`, `loops.dew`, `match.dew`, `tasks.dew` | Core SSA tape, `var` phis & parallel edge copies, exhaustive `match` + variant facts, `spawn`/`join` affine verification |
+| **Optimizations** | `range_proofs.dew`, `loop_rewrites.dew`, `byte_reduction.dew`, `return_facts.dew` | Path-sensitive bounds/null proofs, loop unrolling, SIMD byte reduction, recursive return-fact fixed-point & constant arg propagation |
+| **Wasm Backend** | `wasm_runtime.dew`, `scalar_wasm.dew` | Runtime service import planning, multi-memory core Wasm binary writer |
+| **Native Backend** | `native_bytes.dew`, `x86.dew`, `aarch64.dew`, `native_machine.dew`, `native_simd.dew`, `native_tape.dew`, `elf.dew` | Machine-code encoders, 4 callee-saved register homes + spill reuse, SSE2/NEON/FP16 codegen, relocatable ELF64 writer |
+| **Orchestration** | `module.dew`, `main.dew` | Top-level compilation pipeline, prelude installation, entry point & diagnostics |
+
+---
+
+## 4. Runtime & Driver Architecture
+
+- **`runtime/checked/`:** The freestanding Dew implementation of memory regions (`aggregates.dew`, `references.dew`, `roots.dew`), numeric traps (`numeric.dew`), lifecycle & callbacks (`lifecycle.dew`), task pool & OS thread backends (`tasks.dew`, `tasks_{linux,macos,windows}.dew`), and stdlib native services (`bytes.dew`, `codecs.dew`, `url.dew`, `json.dew`, `files.dew`, `time.dew`, `net*.dew`, `http.dew`).
+- **`runtime/driver/`:** The freestanding Dew compiler host—CLI parsing (`options.dew`), 2-3-4 B-tree feature flag table (`features.dew`), source window cache (`scanner.dew`, `sources.dew`), 3 KiB artifact stager (`artifact.dew`), retained-tape packer (`tape.dew`), and Linux/macOS `dew test` dispatcher (`test_command.dew`).
+- **`runtime/linux/` & `runtime/foundation/`:** Minimal assembly adapters for libc-free Linux startup/syscalls/TLS, macOS/Windows entry & Win64 ABI thunks, plus `runtime/linux/compiler_hot_paths.S` (14 `--wrap` x86-64 hot-path fast routines for compiler builds).
+- **`runtime/wasm/`:** WAT host glue for WASI Preview 1 (`wasi.wat`), Facet 0.1 (`facet.wat`), command entry (`command.wat`), WASI file I/O (`stdlib_io_wasi.wat`), and WASI 0.2 socket WIT (`sockets-wit/`).
+
+---
+
+## 5. Self-Hosting, Fixed-Point & Stripped Releases
+
+Dewdrop verifies a **true byte-identical self-hosting fixed point**:
+
+```sh
+# 1. Build the self-hosted compiler via the Goose bootstrap
+just self-host
+
+# 2. Rebuild the compiler with ITSELF (both native and WASI) and assert byte identity!
+just check-self-host-native-rebuild
+
+# 3. Produce a compact stripped Linux x86-64 release and verify identical Wasm output
+just release-linux
+```
+
+`just release-linux` keeps the debuggable binary at `build/dewdrop-dew` and writes a stripped executable at `build/dewdrop-dew-stripped`, then compiles the entire `self_host/` source with both and checks with `cmp` that their outputs match byte for byte.
+
+---
+
+## 6. Bootstrap vs. Self-Hosted Compiler
+
+| Feature / Target | Goose Bootstrap (`build/dewdrop`) | Self-Hosted (`build/dewdrop-dew`) |
+| --- | --- | --- |
+| **CLI style** | `build/dewdrop [OPTS] SRC OUT` or `--check SRC` | `./dew [OPTS] [SRC ...] > OUT` (multi-file or seekable stdin) |
+| **Targets** | `x86_64`, `aarch64` (`arm64`), `riscv64` (`rv64`), `wasm32-*` (+ `-fp16`) | `x86_64`, `aarch64`, `wasm32-*` (+ `-fp16`) — no `riscv64` yet |
+| **Scoped tasks (`spawn`/`join`)** | Not implemented | Supported (parallel native, serial Wasm) |
+| **First-class `test` & `--test`** | Skips `test` blocks; no `--test` mode | Full `--test` emission + Linux/macOS `test` subcommand |
+| **Inherent `impl Type { ... }`** | Supported | Not implemented (use free functions) |
+| **`for item in array` & `array_push`** | Supported | Not implemented (use indexed `while` and `.push(...)`) |
+| **Products (tuples)** | Up to 32 fields, nested tuples | 2–4 scalar fields (use `struct` for larger/nested aggregates) |
+| **Stage-0 `record`, `root`, `callback`, `code_*`, `const if native`** | Supported | Not implemented (only skipped inside inactive `#feature`) |
+| **Diagnostics** | Per-error descriptive messages | Generic `"unsupported or invalid source at byte N"` (+ detailed freestanding dependency errors) |
+| **Self-hosting fixed point** | Stage-1 bootstrapper | Compiles itself byte-for-byte identically natively and under Wasmtime |
+
+---
+
+## 7. Contributor Verification Recipes
+
+Run `just --list` for all recipes. Key verification gates:
+
+```sh
+just check                         # Bootstrap + golden native/Wasm checks + first-shelf stdlib
+just check-cross                   # Cross-target x86-64, AArch64, and RV64 QEMU execution checks
+just check-encoders                # Standalone x86/AArch64/RV64/Wasm encoder & LLVM MC corpus checks
+just check-wasm-runtime            # Linked WASI Preview 1 and Facet 0.1 checks under Wasmtime
+just check-desktop                 # macOS and Windows runtime checks (pass WINE=... on Linux)
+just check-scoped-tasks            # Parallel task executor + WASI serial semantics
+just check-stdlib-modules          # All stdlib modules (hash, json, bytes, fs, deque, net, http, ...)
+just check-foreign-imports         # extern blocks and dew.lock package resolution
+just check-checked-runtime         # Production Dew checked runtime verification
+just check-self-host-native-rebuild # Full self-rebuild & byte-identical fixed-point gate
+```
+
+**Next:** [Quick Reference & Cheat Sheet →](09-cheat-sheet.md)

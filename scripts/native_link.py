@@ -13,6 +13,17 @@ C_FLAGS = ("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "
 LINK_FLAGS = ("-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none")
 CALLBACK_HOST = ("scripts/native_callback_host.c", "scripts/native_probe.S")
 REGISTER_HOST = "scripts/native_register_host.c"
+COMPILER_HOT_PATHS = (
+    "dd_view_get", "dd_view_set", "dd_view_len", "dd_view_push",
+    "dd_mark_impl", "dd_restore", "dd_enter", "dd_leave",
+    "ds_compiler_append_tape_row", "ds_compiler_append_code",
+    "dh_source_byte", "dh_source_digit_end", "dh_source_word_end", "dh_source_layout_end",
+)
+
+
+def compiler_hot_paths(args, target, tasks):
+    return (args.compiler_host and target == "x86_64" and not tasks
+            and not getattr(args, "native_debug_inspect", False))
 
 
 def assemble_linux(clang, target, work, sources, *, flags=()):
@@ -42,6 +53,8 @@ def linux_objects(args, work, target, *, tasks=False):
         sources.append("runtime/linux/compiler_io.S")
     if getattr(args, "debugger_host", False):
         sources.append("ll-dew-b/native/linux_ptrace.S")
+    if compiler_hot_paths(args, target, tasks):
+        sources.append("runtime/linux/compiler_hot_paths.S")
     if tasks:
         sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
     flags = ("-DDEW_DEBUG_UNWIND",) if getattr(args, "native_debug_info", "none") != "none" else ()

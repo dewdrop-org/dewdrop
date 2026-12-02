@@ -74,7 +74,8 @@ fn feature_condition() -> bool {
 fn declaration_head() -> bool {
     return lexer.current.kind == Feature || at("fn") || at("pub") || at("export") ||
         at("recursive") || at("callback") || at("extern") || at("struct") || at("enum") ||
-        at("type") || at("impl") || at("record") || at("root");
+        at("type") || at("impl") || at("record") || at("root") ||
+        (at("test") && lexer.next.kind == StringLiteral);
 }
 
 // Only the outer extent matters for an inactive declaration. In particular,
@@ -95,7 +96,9 @@ fn skip_feature_declaration() {
             expect("fn");
             skip_feature_extent(true, false);
             return;
-        } else if !declaration_head() || lexer.current.kind == Feature { fail(token_offset(), "expected a declaration after #feature"); }
+        } else if (!declaration_head() && !at("test")) || lexer.current.kind == Feature {
+            fail(token_offset(), "expected a declaration after #feature");
+        }
         advance_token();
     }
     skip_feature_extent(braced, false);

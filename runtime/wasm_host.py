@@ -5,6 +5,7 @@ import sys
 import threading
 from array import array
 from dataclasses import dataclass, field
+from itertools import repeat
 
 import wasmtime
 
@@ -411,6 +412,13 @@ class Host:
         if first > len(output) or count > U32_MAX - first or start + count > len(incoming):
             trap("invalid compiler copy range")
         output[first:first + count] = incoming[start:start + count]
+        return 0
+
+    def rt_ds_compiler_append_zeros(self, caller, reference, count):
+        words = self.slot(self.rt_open_array(caller, reference)).words
+        if count > U32_MAX - len(words):
+            trap("invalid compiler word range")
+        words.extend(repeat(0, count))
         return 0
 
     def rt_view_len64(self, caller, reference):

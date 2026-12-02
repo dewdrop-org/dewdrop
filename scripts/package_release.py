@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -16,9 +17,18 @@ DEBUG_TOOL_PATHS = (
     "docs/ll-dew-b.md",
 )
 WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENSE.txt", "MinGW-w64-runtime-LICENSE.txt")
+CLI_MODULES = (
+    "build_self_host", "checked_runtime", "codeview", "debug_runtime_layout", "dew_debug_types",
+    "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm",
+    "native_link", "package_link", "self_host_matrix", "test_dew", "windows_unwind",
+)
 
 
-def add_file(archive, name, data, permissions):
+def add_file(archive, name, data, permissions, seen=None):
+    if seen is not None:
+        if name in seen:
+            return
+        seen.add(name)
     info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
     info.create_system = 3
     info.external_attr = (stat.S_IFREG | permissions) << 16
@@ -26,10 +36,25 @@ def add_file(archive, name, data, permissions):
     archive.writestr(info, data)
 
 
-def add_debug_tools(archive):
+def add_debug_tools(archive, seen):
     names = subprocess.check_output(("git", "ls-files", "-z", "--", *DEBUG_TOOL_PATHS), cwd=ROOT)
     for name in sorted(os.fsdecode(item) for item in names.split(b"\0") if item):
-        add_file(archive, name, (ROOT / name).read_bytes(), 0o644)
+        add_file(archive, name, (ROOT / name).read_bytes(), 0o644, seen)
+
+
+def add_cli(archive, windows, seen):
+    add_file(archive, "dew", (ROOT / "dew").read_bytes(), 0o755, seen)
+    if windows:
+        add_file(archive, "dew.cmd", b'@echo off\r\npython "%~dp0dew" %*\r\n', 0o755, seen)
+    for module in CLI_MODULES:
+        path = f"scripts/{module}.py"
+        add_file(archive, path, (ROOT / path).read_bytes(), 0o644, seen)
+    for path in sorted((ROOT / "runtime").rglob("*")):
+        if path.is_file() and (path.name == "NOTICE.md" or
+                               path.suffix in (".dew", ".S", ".inc", ".def", ".wat", ".txt", ".wit", ".json")):
+            add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644, seen)
+    for path in sorted((ROOT / "stdlib").glob("*.dew")):
+        add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644, seen)
 
 
 def package(args):
@@ -42,15 +67,18 @@ def package(args):
     with tempfile.TemporaryDirectory(prefix="dewdrop-package-", dir=output.parent) as directory:
         work = Path(directory)
         pending = work / "package.zip"
+        seen = set()
         with zipfile.ZipFile(pending, "w") as archive:
-            add_file(archive, name, compiler.read_bytes(), 0o755)
-            add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644)
+            add_file(archive, name, compiler.read_bytes(), 0o755, seen)
+            add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644, seen)
+            if not args.wasi:
+                add_cli(archive, args.windows, seen)
             if args.with_debug_tools:
-                add_debug_tools(archive)
+                add_debug_tools(archive, seen)
             if args.windows_debug_server:
                 for filename in WINDOWS_SERVER_FILES:
                     path = args.windows_debug_server / filename
-                    add_file(archive, f"debugger/llvm/{filename}", path.read_bytes(), 0o644)
+                    add_file(archive, f"debugger/llvm/{filename}", path.read_bytes(), 0o644, seen)
         extracted = work / "extracted"
         with zipfile.ZipFile(pending) as archive:
             archive.extractall(extracted)
@@ -71,6 +99,14 @@ def package(args):
         wasm = artifact.read_bytes() if args.compiler_kind == "bootstrap" else result.stdout
         if not wasm.startswith(b"\0asm\x01\0\0\0"):
             raise RuntimeError("packaged compiler smoke did not emit WebAssembly")
+        if not args.wasi:
+            cli = extracted / "dew"
+            cli.chmod(0o755)
+            result = subprocess.run((sys.executable, cli, "test", "--help"), cwd=work,
+                                    capture_output=True, timeout=60)
+            if result.returncode or result.stderr or b"usage: dew test" not in result.stdout:
+                raise RuntimeError(f"packaged test command help failed with status {result.returncode}: "
+                                   f"{result.stderr!r}")
         pending.replace(output)
     print(f"Built and smoke-tested {output}")
 

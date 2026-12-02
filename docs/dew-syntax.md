@@ -149,6 +149,7 @@ feature-and     = feature-term ("&&" feature-term)*
 feature-term    = identifier ("==" | "!=") string-literal
                 | "(" feature-or ")"
 declaration     = visibility? function-decl
+                | test-decl
                 | visibility? struct-decl
                 | visibility? enum-decl
                 | visibility? record-decl
@@ -167,6 +168,7 @@ function-head   = "fn" identifier type-params?
 parameters      = parameter ("," parameter)* ","?
 parameter       = identifier ":" type
 type-params     = "<" identifier ("," identifier)* ">"
+test-decl       = "test" string-literal block
 
 struct-decl     = "struct" identifier type-params? named-fields
 enum-decl       = "enum" identifier type-params? "{" variant* "}"
@@ -359,6 +361,56 @@ struct Entry<t> {
     mut cache: U64
 }
 ```
+
+### 2.3 Test declarations
+
+A test is a top-level block in a checked source unit. It has the body semantics
+of a function with no parameters and a `Unit` result. It can call private and
+public functions in any source file in the package. The quoted description
+uses the usual string escapes. Descriptions may repeat.
+
+```dew
+fn double(value: U32) -> U32 { value * 2 }
+
+test "double handles a nonzero input" {
+    assert(double(21) == 42)
+}
+```
+
+Normal builds, including builds by the Goose bootstrap, recognize the
+declaration and skip its body. The self-hosted compiler's `--test` option
+checks and emits each active test as a separate entry. `#feature` controls
+whether a test participates. The runner compiles the suite once, then links
+and runs each entry in a fresh process in source order. A normal return
+passes the test. A trap fails the test, and the runner continues to the next
+case. The runner exits with a nonzero status if any test fails.
+
+```sh
+dew test
+dew test math.dew math_tests.dew
+dew test -Dtarget=wasm32-wasi
+dew test -Druntime=slipstream -Dtarget=wasm-wasi
+```
+
+With no source arguments, `dew test` looks for the nearest `dew.json` in the
+current directory or its parents. It uses that directory as the project root
+and falls back to the current directory when there is no manifest. It reads
+`src/**/*.dew` or, when there is no `src` directory, `*.dew` at the root.
+It also includes `tests/**/*.dew`. It sorts the paths before compilation.
+Pass source paths explicitly to control which files compile together.
+
+Tests default to the host's native target. An explicit `-Dtarget` selects
+the target. Tests run natively for the host target and use Wasmtime by
+default for `wasm32-wasi`. Use `-Druntime` to select a compatible runner.
+Supplying only `-Druntime=wasmtime` or `-Druntime=slipstream` selects
+`wasm32-wasi`.
+`wasm-wasi` is a CLI alias for `wasm32-wasi`. Slipstream uses the `slip`
+executable on PATH. Set `DEW_SLIPSTREAM` to use a specific binary.
+Test sources can check the selected runtime with `#feature(runtime == "wasmtime")`.
+
+Supply any additional library declarations as source paths. WASI test
+execution needs WABT, Binaryen and the selected runtime. Native test
+execution uses the platform tools for the [native linker](runtime-platform.md).
 
 ## 3. Types
 

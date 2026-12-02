@@ -1,0 +1,214 @@
+# Memory, Ownership, Arrays & Checked References
+
+Dew takes an unusual and refreshing approach to memory safety: **there is no garbage collector, no general-purpose heap allocator, no destructors, and no raw pointers in checked Dew.**
+
+Instead, every execution runs inside an isolated, bounded runtime context divided into separate regions accessed through **checked generational handles**. Violations—like out-of-bounds indexing, dangling references, or exhausting a bounded region—deterministically **trap** (exit code `70` natively; context poison on embedded Wasm).
+
+Understanding this model takes five minutes and unlocks idiomatic, high-performance Dew.
+
+---
+
+## 1. The Memory Architecture at a Glance
+
+```mermaid
+flowchart TD
+    ctx["Execution Context (339 KiB per command / task)"]
+    ctx --> stack["Machine Call Stack<br/>(scalars, SIMD, local frames)"]
+    ctx --> scratch["Activation Scratch (80 slots)<br/>LIFO frame reclaim on function return"]
+    ctx --> arena["Recursive Arena (256 nodes)<br/>Immutable boxed recursive enum snapshots"]
+    ctx --> literals["Immutable Literal Data<br/>Strings and fixed byte arrays"]
+    ctx --> roots["Exact Roots (up to 8 tapes)<br/>Stage-0 append-only records"]
+    ctx --> guards["Depth Guards<br/>Recursion limit + 32 callback permits"]
+
+    scratch --> inline["Inline buffer (256 or 8 words)"]
+    scratch --> overflow["Overflow OS mapping / Wasm pages<br/>(64 KiB doubling for large arrays)"]
+```
+
+Why separate regions?
+- **No silent cross-contamination:** Exhausting one resource (say, recursion depth) never corrupts another (like scratch memory or the machine stack).
+- **Bulk O(1) reclamation:** When any function returns normally, the runtime resets the scratch top to the mark saved at function entry, reclaiming *all* temporary structs and arrays created inside that function in one step—no per-object `free()` calls and no GC pauses.
+- **Deterministic multi-memory Wasm:** On WebAssembly, the compiler maps these regions to distinct Wasm linear memories (`$scratch`, optional `$arena`, literal data, and runtime memory 0).
+
+---
+
+## 2. Growable Arrays (`Array<T>`)
+
+`Array<T>` is a dynamically sized, checked sequence backed by one scratch slot.
+
+### Supported element types
+
+Growable arrays support:
+- Scalar integers and booleans: `Bool`, `U8`, `I32`, `U32`, `I64`, `U64`
+- Checked references: `Ref<T>` and `Ref<Array<T>>`
+
+*(Floats, SIMD vectors, `String`, and general structs/enums are not directly supported as `Array<T>` elements—for structured tables, pack fields into parallel arrays or `U64` words using `u32_pair`, as `stdlib/hash.dew` and `stdlib/heap.dew` do.)*
+
+### Creating and mutating arrays
+
+```dew
+fn array_basics() -> U32 {
+    // Type inferred from first element
+    let nums = [10u32, 20, 30]
+
+    // Empty array requires an explicit type annotation
+    let empty: Array<U32> = []
+
+    // Mutate existing elements (bounds-checked)
+    nums[0] = 15
+
+    // Append with .push() — returns the NEW length
+    let new_len = nums.push(40)       // 4
+
+    // Append by writing at index == length
+    nums[nums.length] = 50            // length is now 5
+
+    // `.length`, `.len`, and `array_length(...)` are equivalent
+    assert(empty.len == 0)
+    assert(nums.length == 5 && nums.len == 5 && array_length(nums) == 5 && new_len == 4)
+    nums[4]
+}
+```
+
+### How array growth works
+
+Each scratch slot begins with an inline buffer (256 words for slots 0–63; 8 words for slots 64–79). When an array grows past its inline buffer, the runtime transparently promotes it to an overflow extent that doubles in 64 KiB steps (OS mappings on native, power-of-two free-list pages on Wasm). There is no individual `free` or `shrink` operation; the backing mapping is released or cached when the owning function returns.
+
+---
+
+## 3. Copy-by-Value vs. Borrowing (`Ref<Array<T>>`)
+
+This is the single most important rule for working with arrays and structs in Dew:
+
+> **Passing an `Array<T>` by value copies it.**  
+> **Passing `&array` to a `Ref<Array<T>>` borrows the caller's storage with zero copy.**
+
+Watch the difference in action:
+
+```dew
+fn append_to_copy(items: Array<U32>, value: U32) -> U32 {
+    items.push(value)     // mutates the callee's private copy only
+}
+
+fn append_in_place(items: Ref<Array<U32>>, value: U32) -> U32 {
+    items.push(value)     // mutates the caller's array directly
+}
+
+test "by-value copies while Ref borrows" {
+    let data: Array<U32> = [1, 2]
+
+    // Caller's `data` is untouched by a by-value call
+    let copy_len = append_to_copy(data, 99)
+    assert(copy_len == 3 && data.len == 2)
+
+    // Caller's `data` IS updated through a borrow
+    let shared_len = append_in_place(&data, 3)
+    assert(shared_len == 3 && data.len == 3 && data[2] == 3)
+}
+```
+
+Notice how convenient borrowed array views are:
+- Indexing (`view[i]`, `view[i] = v`), `.len`/`.length`, `.push(v)`, and taking an element reference (`&view[i]`) all work identically on `Ref<Array<T>>` and `Array<T>`.
+- Returning a newly created `Array<T>` from a function is completely safe: the caller pre-allocates a destination slot *below* the callee's scratch mark so the returned array survives the callee's frame cleanup!
+- Even for read-only helpers, prefer `Ref<Array<T>>` when the array might be large so you avoid unnecessary copying.
+
+---
+
+## 4. Element References (`Ref<T>`) & Generational Safety
+
+You can also borrow a single scalar element inside an array using `&array[index]` (or `array_ref(array, index)`), then read or update it with `ref_get` and `ref_set`:
+
+```dew
+fn bump(counter: Ref<U32>, delta: U32) -> U32 {
+    let next = ref_get(counter) + delta
+    ref_set(counter, next)
+    next
+}
+
+test "element references survive array growth" {
+    let items: Array<U32> = [10]
+    let first: Ref<U32> = &items[0]
+
+    // Grow the array far past its inline buffer, forcing backing reallocation!
+    var i = 0u32
+    while i < 1000 {
+        items.push(i)
+        i = i + 1
+    }
+
+    // `first` is STILL valid and points to items[0]!
+    assert(bump(first, 32) == 42)
+    assert(items[0] == 42)
+}
+```
+
+### How can `&items[0]` survive reallocation without dangling?
+
+A `Ref<T>` is **not a raw memory address**. Internally, it is a 64-bit checked handle encoding:
+- **High 32 bits:** a 25-bit **generation serial** + 7-bit **scratch slot index**.
+- **Low 32 bits:** the logical element index (or `0xFFFFFFFF` for a whole-array `Ref<Array<T>>`).
+
+Because the handle refers to the *slot and logical index* rather than a raw pointer:
+1. **Growth preserves validity:** Reallocating the backing buffer updates the slot's internal storage pointer while keeping its generation and slot index unchanged.
+2. **Identity equality:** Two references of the same type compare by identity with `==` and `!=` (`&a[0] == &a[0]` is `true`; `&a[0] == &a[1]` is `false`).
+3. **Stale references always trap:** When the owning function returns, the runtime clears the slot's live identity and advances its generation counter before reusing the slot. If a function mistakenly returns a reference to its own local array, using that reference immediately traps (exit `70`) rather than silently reading freed memory.
+4. **Rebinding keeps old storage alive until return:**
+   ```dew
+   var items: Array<U32> = [7]
+   let old_first = &items[0]
+   items = [9]                     // rebinds variable to a new array slot
+   assert(items[0] == 9)
+   assert(ref_get(old_first) == 7) // old slot stays alive until this function returns!
+   ```
+5. **Storable in Dew, blocked at FFI:** You can store `Ref<T>` inside structs, enums, and `Array<Ref<T>>`, and return references into *caller-owned* storage. Foreign (`extern`) and exported ABI signatures reject references so handles never leak outside the checked runtime.
+
+### Idiom: Mutable Scalar State Across Calls
+
+Dew does not let you take `&local_scalar` of a stack variable—references always point into an array slot. When an API needs mutable scalar state (such as `stdlib/random.dew`), store it in a 1-element array and borrow element `0`:
+
+```dew
+let rng: Array<U64> = [random_seed(12345u64)]
+let first = random_next_u32(&rng[0])
+let second = random_next_u32(&rng[0])
+```
+
+---
+
+## 5. Immutable Byte Sequences: `String` and `[U8; N]`
+
+Unlike `Array<U8>`, `String` and fixed byte arrays `[U8; N]` live in **immutable target data**:
+
+```dew
+let greeting: String = "hello"
+let magic: [U8; 4] = b"DEW\x01"
+let pair: [U8; 2] = [0, 255]     // contextual fixed byte array
+
+assert(greeting.len == 5 && greeting[0] == 104u8)
+assert(magic.len == 4 && magic[3] == 1u8)
+```
+
+Key properties:
+- **Zero allocation:** String literals live in read-only data (or a dedicated Wasm data memory) and carry no runtime scratch slot.
+- **Byte-oriented:** `.len` returns byte count (`U32`), and `s[i]` returns `U8`. Dew does not perform Unicode normalization or scalar-value indexing.
+- **Nullable:** `null` represents an absent `String` (or `[U8; N]` when expected). Calling `.len` or indexing `null` traps.
+- **No content `==`:** `s == null` and `s != null` are built in; for content equality or ordering, use `bytes_equal` and `bytes_compare` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings-builders-stdlibbytesdew-stdlibbuffersdew).
+- **Building dynamic strings:** Use `Array<U8>`, `ByteBuffer`, or `StringBuilder` from `stdlib/buffers.dew` + `stdlib/bytes.dew`.
+
+---
+
+## 6. Staying Well Within Bounds: Practical Memory Tips
+
+Because scratch slots (80 per context) and recursive arena nodes (256 per context) are deliberately bounded:
+
+1. **Reuse buffers in loops:** Allocate `let buf: Array<U8> = []` *outside* a loop or inside a helper function that returns cleanly, rather than allocating a brand-new `Array<T>` on every iteration of a loop inside the same function (each new array in the same frame consumes another scratch slot until the function returns!).
+   ```dew
+   // Prefer putting per-iteration temporaries in a helper function:
+   // returning from `process_one` immediately reclaims its scratch slots!
+   fn process_one(x: U32) -> U32 {
+       let temp: Array<U32> = [x, x + 1]
+       temp[0] + temp[1]
+   }
+   ```
+2. **Pass `&arr` to avoid copies:** Passing an `Array<T>` by value allocates a temporary copy slot for the duration of the call; passing `Ref<Array<T>>` uses zero extra slots.
+3. **Prefer flat arrays for large graphs/trees:** The 256-node recursive arena is ideal for small ASTs, config trees, and recursive enums. For thousands of nodes, store nodes as integer indices in `Array<U32>` or `Array<U64>` (which grow into OS-backed extents).
+
+**Next:** [Standard Library Handbook →](05-stdlib-handbook.md)
