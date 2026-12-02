@@ -133,6 +133,11 @@ fn wasm_value(input: i64) {
     local_get(wasm_value_locals[value]);
 }
 
+fn wasm_literal_zero(input: i64) -> bool {
+    let index = values[canonical_value(input)].definition;
+    return index >= 0 && optimized_tape[index].op == Constant && constant_bits(optimized_tape[index]) == 0;
+}
+
 fn wasm_store_edge(jump: InstructionNode) {
     let target = blocks[jump.a];
     var remaining = jump.c;
@@ -215,10 +220,13 @@ recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block
         wasm_value(operand(node, 0));
         if !byte_sequence(ty) {
             w(0xad);
-            wasm_value(operand(node, 1));
-            w(0xad);
-            wasm_encode::i64_const(wasm_body, 32);
-            w(0x86); w(0x84);
+            let high = operand(node, 1);
+            if !wasm_literal_zero(high) {
+                wasm_value(high);
+                w(0xad);
+                wasm_encode::i64_const(wasm_body, 32);
+                w(0x86); w(0x84);
+            }
             if ty == Float64 { w(0xbf); }
         }
     } else if node.op == Float32FromBits {
@@ -300,6 +308,11 @@ recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block
             w(0x0c);
             w_index(branch_depth);
         }
+    } else if node.op == Equal && !float_type(values[operand(node, 0)].ty) &&
+              (wasm_literal_zero(operand(node, 0)) || wasm_literal_zero(operand(node, 1))) {
+        let left = operand(node, 0);
+        wasm_value(if wasm_literal_zero(left) { operand(node, 1) } else { left });
+        w(if wide_scalar(values[left].ty) { 0x50 } else { 0x45 });
     } else {
         for index in node.count { wasm_value(operand(node, index)); }
         if node.op == Call {

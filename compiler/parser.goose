@@ -416,9 +416,17 @@ fn declarations() {
     if freestanding { expect(";"); }
     while lexer.current.kind != End {
         if lexer.current.kind == Feature && !select_feature_declaration() { continue; }
+        var has_locality = false;
+        if lexer.current.kind == Locality {
+            read_locality_directive();
+            has_locality = true;
+        }
         let public = accept("pub");
         if freestanding && (at("record") || at("root") || at("struct") || at("enum") || at("impl")) {
             fail(token_offset(), "freestanding declarations must use scalar storage");
+        }
+        if has_locality && !at("fn") && !at("recursive") && !at("export") {
+            fail(token_offset(), "#locality requires a function declaration");
         }
         if accept("test") {
             if public || freestanding { fail(lexer.previous.start, "test declarations require checked code and no visibility"); }

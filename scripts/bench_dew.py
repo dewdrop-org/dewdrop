@@ -3,23 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import bisect
+from collections import Counter
+import ctypes as C
 from datetime import datetime, timezone
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import platform as py_platform
 import random
 import re
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
-from link_native import FORMATS, global_functions, object_sections
+from link_native import FORMATS, global_functions, object_sections, read_string, text_section_names
 from link_wasm import exports, sections
+from package_link import package_artifact, package_lock
 from self_host_matrix import native_host_arch, native_host_os
 from test_dew import default_compiler, tool_environment
 
@@ -181,6 +188,378 @@ def format_bytes(count: int) -> str:
     return f"{count / (1024.0 * 1024.0):.2f} MiB"
 
 
+def _dew_display_name(symbol: str) -> str:
+    return symbol[3:] if symbol.startswith("dw_") else symbol
+
+
+def _is_special_entry(symbol: str) -> bool:
+    return bool(re.fullmatch(r"(?:dw_)?\.(?:bench|test)\.[0-9a-f]{8}\.(?:[0-9a-f]{2})*", symbol))
+
+
+def package_function_metadata(data: bytes, machine: int) -> dict[str, dict]:
+    parts = object_sections(data, machine)
+    code_secs = {}
+    for sec_name in text_section_names(parts):
+        idx = parts[sec_name][0]
+        group = sec_name.removeprefix(".text.locality.") if sec_name.startswith(".text.locality.") else None
+        code_secs[idx] = (sec_name, group)
+    _, strtab = parts[".strtab"]
+    _, symtab = parts[".symtab"]
+    funcs: dict[str, dict] = {}
+    for name_off, info, _, shndx, value, size in struct.iter_unpack("<IBBHQQ", symtab):
+        if shndx not in code_secs or (info & 15) != 2 or name_off == 0:
+            continue
+        name = read_string(strtab, name_off)
+        if _is_special_entry(name):
+            continue
+        sec_name, group = code_secs[shndx]
+        funcs[name] = {"group": group, "size": size, "section": sec_name, "offset": value}
+    return funcs
+
+
+def package_call_edges(artifact_path: Path, data: bytes, machine: int, env: dict[str, str]) -> dict[str, set[str]]:
+    parts = object_sections(data, machine)
+    _, strtab = parts[".strtab"]
+    _, symtab = parts[".symtab"]
+    symbols = list(struct.iter_unpack("<IBBHQQ", symtab))
+    sym_names = [read_string(strtab, s[0]) if s[0] != 0 else "" for s in symbols]
+    sec_funcs: dict[int, list[tuple[int, int, str]]] = {}
+    for name_off, info, _, shndx, value, size in symbols:
+        if (info & 15) == 2 and name_off != 0 and shndx != 0:
+            sec_funcs.setdefault(shndx, []).append((value, value + max(size, 1), read_string(strtab, name_off)))
+    for entries in sec_funcs.values():
+        entries.sort()
+
+    edges: dict[str, set[str]] = {}
+    call_reloc_kinds = {62: {4}, 183: {283}, 243: {19}}.get(machine, set())
+    for sec_name in text_section_names(parts):
+        sec_idx = parts[sec_name][0]
+        rela = parts.get(".rela" + sec_name)
+        fn_list = sec_funcs.get(sec_idx)
+        if not rela or not fn_list:
+            continue
+        starts = [f[0] for f in fn_list]
+        for r_off, r_info, _ in struct.iter_unpack("<QQq", rela[1]):
+            if (r_info & 0xFFFFFFFF) not in call_reloc_kinds:
+                continue
+            target_idx = r_info >> 32
+            if target_idx >= len(sym_names) or not sym_names[target_idx]:
+                continue
+            pos = bisect.bisect_right(starts, r_off) - 1
+            if pos >= 0 and fn_list[pos][0] <= r_off < fn_list[pos][1]:
+                edges.setdefault(fn_list[pos][2], set()).add(sym_names[target_idx])
+
+    objdump = shutil.which("llvm-objdump", path=env.get("PATH")) or shutil.which("objdump", path=env.get("PATH"))
+    if objdump:
+        res = subprocess.run((objdump, "-d", "--no-show-raw-insn", str(artifact_path)),
+                             capture_output=True, text=True, env=env)
+        if res.returncode == 0:
+            current = None
+            fn_re = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:$")
+            call_re = re.compile(r"\b(?:callq?|bl|jal)\b.*<([^+>]+)>")
+            for line in res.stdout.splitlines():
+                m = fn_re.match(line)
+                if m:
+                    current = m.group(1)
+                    continue
+                if current:
+                    cm = call_re.search(line)
+                    if cm:
+                        target = cm.group(1)
+                        if target != current:
+                            edges.setdefault(current, set()).add(target)
+    return edges
+
+
+def _elf_locality_globals(blob: bytes, machine: int) -> dict[str, str]:
+    if b".text.locality." not in blob:
+        return {}
+    out: dict[str, str] = {}
+    if blob.startswith(b"\x7fELF\x02\x01\x01"):
+        blobs = (blob,)
+    elif blob.startswith(b"!<arch>\n"):
+        blobs = []
+        pos = 8
+        while pos + 60 <= len(blob):
+            size_field = blob[pos + 48:pos + 58].decode("ascii", errors="ignore").strip()
+            if not size_field.isdigit():
+                break
+            msize = int(size_field)
+            member = blob[pos + 60:pos + 60 + msize]
+            if member.startswith(b"\x7fELF\x02\x01\x01"):
+                blobs.append(member)
+            pos += 60 + msize + (msize & 1)
+    else:
+        return {}
+    for member in blobs:
+        try:
+            parts = object_sections(member, machine)
+        except ValueError:
+            continue
+        loc_secs = {
+            parts[name][0]: name.removeprefix(".text.locality.")
+            for name in parts if name.startswith(".text.locality.")
+        }
+        if not loc_secs:
+            continue
+        _, strtab = parts[".strtab"]
+        _, symtab = parts[".symtab"]
+        for name_off, info, _, shndx, _, _ in struct.iter_unpack("<IBBHQQ", symtab):
+            if shndx in loc_secs and info == 18 and name_off != 0:
+                out[read_string(strtab, name_off)] = loc_secs[shndx]
+    return out
+
+
+def external_locality_groups(artifact_bytes: bytes, machine: int, lockfile: Path | None, target_platform: str) -> dict[str, str]:
+    parts = object_sections(artifact_bytes, machine)
+    if ".dew.extern" not in parts:
+        return {}
+    fields = parts[".dew.extern"][1].decode("utf-8", errors="ignore").split("\0")
+    namespaces = {ns for ns in fields[0:-1:2] if ns and ns != "rt"}
+    if not namespaces:
+        return {}
+    try:
+        packages = package_lock(lockfile)
+    except ValueError:
+        return {}
+    result: dict[str, str] = {}
+    for ns in namespaces:
+        if ns not in packages:
+            continue
+        try:
+            art = package_artifact(packages, ns, target_platform)
+            result.update(_elf_locality_globals(art.read_bytes(), machine))
+        except (OSError, ValueError):
+            continue
+    return result
+
+
+def executable_function_layout(exe_path: Path, machine: int) -> tuple[dict[str, tuple[int, int]], list[tuple[int, int, str]]]:
+    data = exe_path.read_bytes()
+    parts = object_sections(data, machine, kind=2)
+    if ".symtab" not in parts or ".strtab" not in parts:
+        return {}, []
+    _, strtab = parts[".strtab"]
+    _, symtab = parts[".symtab"]
+    by_name: dict[str, tuple[int, int]] = {}
+    ranges: list[tuple[int, int, str]] = []
+    for name_off, info, _, shndx, value, size in struct.iter_unpack("<IBBHQQ", symtab):
+        if shndx == 0 or (info & 15) != 2 or name_off == 0 or value == 0:
+            continue
+        name = read_string(strtab, name_off)
+        by_name[name] = (value, size)
+        ranges.append((value, value + max(size, 1), name))
+    ranges.sort()
+    return by_name, ranges
+
+
+_PERF_EVENT_OPEN_SYSCALL = {
+    "x86_64": 298,
+    "aarch64": 241,
+    "riscv64": 241,
+}
+
+
+def sample_bench_hotspots(executable: Path, cwd: Path, env: dict[str, str],
+                          sorted_ranges: list[tuple[int, int, str]],
+                          max_sample_sec: float = 0.08) -> tuple[dict[str, int], int]:
+    """Run a short, isolated PMU cycle-sampling pass on Linux without perturbing timed samples."""
+    if not sys.platform.startswith("linux") or not sorted_ranges:
+        return {}, 0
+    syscall_nr = _PERF_EVENT_OPEN_SYSCALL.get(native_host_arch())
+    if syscall_nr is None:
+        return {}, 0
+    lib = C.CDLL(None, use_errno=True)
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    ring_pages = 64
+    mmap_size = (1 + ring_pages) * page_size
+    rd, wr = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(wr)
+            os.chdir(cwd)
+            devnull = os.open("/dev/null", os.O_WRONLY)
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            os.close(devnull)
+            os.read(rd, 1)
+            os.close(rd)
+            os.execve(str(executable), [str(executable)], env)
+        except OSError:
+            os._exit(127)
+    os.close(rd)
+    fd = -1
+    mm = None
+    try:
+        attr = bytearray(128)
+        struct.pack_into("IIQ", attr, 0, 0, len(attr), 0)  # PERF_TYPE_HARDWARE, CPU_CYCLES
+        struct.pack_into("Q", attr, 16, 50000)             # sample_period
+        struct.pack_into("Q", attr, 24, 1)                 # PERF_SAMPLE_IP
+        struct.pack_into("Q", attr, 40, 1 | 32 | 64 | (1 << 12))  # disabled|excl_kernel|excl_hv|enable_on_exec
+        fd = lib.syscall(syscall_nr, (C.c_char * len(attr)).from_buffer(attr), pid, -1, -1, 0)
+        if fd < 0:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            return {}, 0
+        mm = mmap.mmap(fd, mmap_size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED)
+        os.write(wr, b"x")
+        os.close(wr)
+        wr = -1
+        deadline = time.monotonic() + max_sample_sec
+        exited = False
+        while time.monotonic() < deadline:
+            wpid, _ = os.waitpid(pid, os.WNOHANG)
+            if wpid == pid:
+                exited = True
+                break
+            time.sleep(0.005)
+        if not exited:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            os.waitpid(pid, 0)
+        data_head = struct.unpack_from("Q", mm, 1024)[0]
+        ring_size = ring_pages * page_size
+        starts = [r[0] for r in sorted_ranges]
+        counts: Counter[str] = Counter()
+        pos = 0
+        while pos < data_head:
+            off = page_size + (pos % ring_size)
+            rtype, _, rsize = struct.unpack_from("IHH", mm, off)
+            if rsize == 0:
+                break
+            if rtype == 9:  # PERF_RECORD_SAMPLE
+                ip_off = page_size + ((pos + 8) % ring_size)
+                ip = struct.unpack_from("Q", mm, ip_off)[0]
+                idx = bisect.bisect_right(starts, ip) - 1
+                if idx >= 0:
+                    lo, hi, name = sorted_ranges[idx]
+                    if lo <= ip < hi:
+                        counts[name] += 1
+            pos += rsize
+        total = sum(counts.values())
+        return dict(counts), total
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+        return {}, 0
+    finally:
+        if wr >= 0:
+            try:
+                os.close(wr)
+            except OSError:
+                pass
+        if mm is not None:
+            mm.close()
+        if fd >= 0:
+            os.close(fd)
+
+
+def detect_locality_warnings(bench_sym: str, pkg_funcs: dict[str, dict], call_edges: dict[str, set[str]],
+                             ext_groups: dict[str, str], exe_by_name: dict[str, tuple[int, int]],
+                             samples: dict[str, int], total_samples: int) -> list[dict]:
+    if total_samples < 20:
+        return []
+    min_share = 0.02
+    max_cluster_bytes = 24576
+    hot = {sym for sym, cnt in samples.items() if cnt / total_samples >= min_share}
+    warnings: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    def consider_pkg_pair(a: str, b: str, relation: str):
+        if a == b or a not in pkg_funcs or b not in pkg_funcs:
+            return
+        if a not in hot or b not in hot:
+            return
+        if a not in exe_by_name or b not in exe_by_name:
+            return
+        key = (a, b) if a < b else (b, a)
+        if key in seen_pairs:
+            return
+        ga, gb = pkg_funcs[a]["group"], pkg_funcs[b]["group"]
+        if ga is not None and ga == gb:
+            return
+        addr_a, size_a = exe_by_name[a]
+        addr_b, size_b = exe_by_name[b]
+        page_dist = abs((addr_a >> 12) - (addr_b >> 12))
+        if page_dist == 0:
+            return
+        combined = size_a + size_b
+        if combined > max_cluster_bytes:
+            return
+        seen_pairs.add(key)
+        da, db = _dew_display_name(a), _dew_display_name(b)
+        if ga and not gb:
+            hint = f'add `#locality("{ga}")` to `{db}`'
+            suggested = ga
+        elif gb and not ga:
+            hint = f'add `#locality("{gb}")` to `{da}`'
+            suggested = gb
+        else:
+            hint = f'add `#locality("<group>")` to both `{da}` and `{db}`'
+            suggested = None
+        warnings.append({
+            "caller": da,
+            "callee": db,
+            "relation": relation,
+            "page_distance": page_dist,
+            "byte_distance": abs(addr_a - addr_b),
+            "combined_bytes": combined,
+            "hot_share": (samples[a] + samples[b]) / total_samples,
+            "suggested_group": suggested,
+            "hint": hint,
+        })
+
+    # 1. Direct hot call edges between current-package functions
+    for caller in sorted(hot):
+        if caller not in pkg_funcs:
+            continue
+        for callee in sorted(call_edges.get(caller, ())):
+            if callee in pkg_funcs:
+                consider_pkg_pair(caller, callee, "call")
+            elif callee in ext_groups and callee in hot and caller in exe_by_name and callee in exe_by_name:
+                # Cross-package opportunity: only suggest annotating the current-package caller
+                ext_group = ext_groups[callee]
+                if pkg_funcs[caller]["group"] == ext_group:
+                    continue
+                addr_a, size_a = exe_by_name[caller]
+                addr_b, size_b = exe_by_name[callee]
+                page_dist = abs((addr_a >> 12) - (addr_b >> 12))
+                if page_dist == 0 or size_a + size_b > max_cluster_bytes:
+                    continue
+                key = (caller, callee)
+                if key in seen_pairs:
+                    continue
+                seen_pairs.add(key)
+                da = _dew_display_name(caller)
+                warnings.append({
+                    "caller": da,
+                    "callee": callee,
+                    "relation": "external_call",
+                    "page_distance": page_dist,
+                    "byte_distance": abs(addr_a - addr_b),
+                    "combined_bytes": size_a + size_b,
+                    "hot_share": (samples[caller] + samples[callee]) / total_samples,
+                    "suggested_group": ext_group,
+                    "hint": f'add `#locality("{ext_group}")` to `{da}` to co-locate with external `{callee}`',
+                })
+
+    # 2. Co-hot current-package callees invoked from the same hot caller (including bench entry)
+    for caller in sorted(hot | {bench_sym}):
+        callees = sorted(c for c in call_edges.get(caller, ()) if c in pkg_funcs and c in hot)
+        for i in range(len(callees)):
+            for j in range(i + 1, len(callees)):
+                consider_pkg_pair(callees[i], callees[j], "co_hot")
+
+    warnings.sort(key=lambda w: (-w["hot_share"], -w["page_distance"], w["caller"], w["callee"]))
+    return warnings[:5]
+
+
 def build_measure_helper(work: Path, env: dict[str, str]) -> Path | None:
     src = ROOT / "scripts" / "measure_process.c"
     cc = shutil.which("clang", path=env.get("PATH")) or shutil.which("cc", path=env.get("PATH")) or shutil.which("gcc", path=env.get("PATH"))
@@ -322,6 +701,22 @@ def run_benchmarks(args) -> int:
 
         measure_helper = build_measure_helper(work, env)
         results = []
+        all_warnings: list[tuple[str, list[dict]]] = []
+        check_locality = (
+            not getattr(args, "no_locality_hints", False)
+            and target_platform is not None
+            and target_platform.startswith("linux-")
+            and runner_label == "native"
+        )
+        pkg_funcs: dict[str, dict] = {}
+        call_edges: dict[str, set[str]] = {}
+        ext_groups: dict[str, str] = {}
+        if check_locality:
+            machine = FORMATS[target_platform][0]
+            art_bytes = artifact.read_bytes()
+            pkg_funcs = package_function_metadata(art_bytes, machine)
+            call_edges = package_call_edges(artifact, art_bytes, machine, env)
+            ext_groups = external_locality_groups(art_bytes, machine, lockfile, target_platform)
         target_desc = target_platform or "wasm32-wasi"
         if not args.json:
             print(
@@ -383,6 +778,17 @@ def run_benchmarks(args) -> int:
             elif args.compare:
                 cmp_text = "  (new)"
 
+            if check_locality and pkg_funcs:
+                machine = FORMATS[target_platform][0]
+                exe_by_name, exe_ranges = executable_function_layout(executable, machine)
+                samples, total_samples = sample_bench_hotspots(executable, project, env, exe_ranges)
+                loc_warnings = detect_locality_warnings(
+                    symbol, pkg_funcs, call_edges, ext_groups, exe_by_name, samples, total_samples
+                )
+                if loc_warnings:
+                    record["locality_warnings"] = loc_warnings
+                    all_warnings.append((description, loc_warnings))
+
             results.append(record)
             if not args.json:
                 label = description if len(description) <= name_width - 1 else description[: name_width - 2] + "…"
@@ -394,6 +800,19 @@ def run_benchmarks(args) -> int:
                     f"{format_bytes(root_bytes):>8} {format_bytes(rss_bytes):>9}{cmp_text}",
                     flush=True,
                 )
+
+        if not args.json and all_warnings:
+            print()
+            for bench_name, warns in all_warnings:
+                print(f'warning: locality opportunity in benchmark "{bench_name}"')
+                for w in warns:
+                    pages = "1 page" if w["page_distance"] == 1 else f'{w["page_distance"]} pages'
+                    rel = f'`{w["caller"]}` -> `{w["callee"]}`' if w["relation"] != "co_hot" else f'`{w["caller"]}` and `{w["callee"]}`'
+                    print(
+                        f'  hot {rel} cross {pages} ({format_bytes(w["byte_distance"])} apart; '
+                        f'combined {format_bytes(w["combined_bytes"])})'
+                    )
+                    print(f'  hint: {w["hint"]}')
 
     payload = {
         "schema": "dew-bench-v1",
@@ -426,6 +845,8 @@ def main(argv=None, *, prog=None):
     parser.add_argument("--compare", type=Path, metavar="FILE", help="compare against a saved JSON baseline")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
     parser.add_argument("--list", action="store_true", help="list discovered benchmarks without running them")
+    parser.add_argument("--no-locality-hints", action="store_true",
+                        help="disable post-run current-package #locality suggestion warnings")
     parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
                         help="set a feature or target (e.g. -Dtarget=riscv64, -Dtarget=wasm32-wasi)")
     parser.add_argument("--compiler", type=Path, default=default_compiler())

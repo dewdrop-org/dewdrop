@@ -511,6 +511,23 @@ async function runTests() {
     assertLacksScope(lines[3], 'recovers', 'meta.preprocessor.feature.dew');
   }
 
+  // 7b. #locality directives and incomplete locality string recovery
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      '#locality("hot_parse")',
+      'pub fn fast_scan() -> U32 { 1 }',
+      '#locality("unclosed',
+      'pub fn recovers_loc() -> U32 { 2 }',
+    ], vsctm);
+    assertHasScope(lines[0], '#locality', 'keyword.control.directive.locality.dew');
+    assertHasScope(lines[0], 'hot_parse', 'string.quoted.double.dew');
+    assertHasScope(lines[1], 'fast_scan', 'entity.name.function.dew');
+    assertLacksScope(lines[1], 'fast_scan', 'meta.preprocessor.locality.dew');
+    assertHasScope(lines[2], 'unclosed', 'string.quoted.double.dew');
+    assertHasScope(lines[3], 'recovers_loc', 'entity.name.function.dew');
+    assertLacksScope(lines[3], 'recovers_loc', 'meta.preprocessor.locality.dew');
+  }
+
   // 8. Types: valid scalars/vectors vs non-existent scalar types (I16, U16, I8, F16)
   {
     const lines = tokenizeLines(dewGrammar, [

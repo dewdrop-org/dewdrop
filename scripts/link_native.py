@@ -89,15 +89,35 @@ def undefined_symbols(parts):
     }
 
 
+def text_section_names(parts):
+    names = []
+    if ".text" in parts:
+        names.append(".text")
+    names.extend(sorted(name for name in parts if name.startswith(".text.locality.")))
+    return names
+
+
 def global_functions(parts):
-    text_index, _ = parts[".text"]
+    text_indices = {parts[name][0] for name in text_section_names(parts)}
     _, names = parts[".strtab"]
     _, raw_symbols = parts[".symtab"]
     return {
         read_string(names, name_offset)
         for name_offset, info, _, section, _, _ in struct.iter_unpack("<IBBHQQ", raw_symbols)
-        if info == 18 and section == text_index
+        if info == 18 and section in text_indices
     }
+
+
+def has_locality_sections(paths):
+    marker = b".text.locality."
+    for path in paths:
+        try:
+            data = Path(path).read_bytes()
+        except OSError:
+            continue
+        if marker in data:
+            return True
+    return False
 
 
 def assembly_symbol(name):
@@ -117,62 +137,110 @@ def assembly_bytes(data):
 def translated_assembly(data, machine, platform, fixture=False, compiler_host=False, *,
                         runtime_unit=False, test_entry=None):
     parts = object_sections(data, machine)
+    code_sections = text_section_names(parts)
     text_index, text = parts[".text"]
     _, names = parts[".strtab"]
-    _, relocations = parts[".rela.text"]
     _, raw_symbols = parts[".symtab"]
     symbols = list(struct.iter_unpack("<IBBHQQ", raw_symbols))
     prefix = "_" if platform == "macos" else ""
     static_debug = ".dew.debug" in parts and (native_debug_flags(parts[".dew.debug"][1]) & 3) != 0
     macho_debug = platform == "macos" and static_debug
     windows_debug = platform == "windows" and static_debug
-    labels = {}
+    sec_labels = {sec_name: {} for sec_name in code_sections}
+    sec_by_index = {parts[sec_name][0]: sec_name for sec_name in code_sections}
     function_labels = {}
     defined_names = {}
+    section_labels = {}
     globals_ = set()
     for symbol_index, (name_offset, info, _, section, value, _) in enumerate(symbols):
-        if section != text_index or info & 15 != 2:
+        if section not in sec_by_index:
+            continue
+        sym_type = info & 15
+        sec_name = sec_by_index[section]
+        if sym_type == 3:  # STT_SECTION
+            label = f".Ldew_sec_{section}"
+            section_labels[sec_name] = label
+            defined_names[symbol_index] = label
+            continue
+        if sym_type != 2:
             continue
         if info >> 4 == 1:
             name = read_string(names, name_offset)
             label = assembly_symbol(prefix + name)
             globals_.add(name)
-            labels.setdefault(value, []).append(".globl " + label)
+            sec_labels[sec_name].setdefault(value, []).append(".globl " + label)
         else:
             label = f"dew_debug_local_{symbol_index}" if macho_debug else f".Ldew_{symbol_index}"
         defined_names[symbol_index] = label
-        labels.setdefault(value, []).append(label + ":")
-        if macho_debug:
+        sec_labels[sec_name].setdefault(value, []).append(label + ":")
+        if macho_debug and sec_name == ".text":
             function_labels[value] = label
 
-    patches = {}
-    for offset, info, addend in struct.iter_unpack("<QQq", relocations):
-        symbol_index = info >> 32
-        name = defined_names.get(symbol_index)
-        if name is None:
-            record = symbols[symbol_index]
-            name = assembly_symbol(prefix + read_string(names, record[0]))
-        kind = info & 0xffffffff
-        if machine == 62:
-            if kind == 4 and addend == -4 and offset and text[offset - 1:offset + 4] == b"\xe8\0\0\0\0":
-                patches[offset - 1] = (f"callq {name}", 5)
-            elif (kind == 2 and addend == -4 and offset >= 3 and
-                  text[offset - 3:offset + 4] == b"\x48\x8d\x05\0\0\0\0"):
-                patches[offset - 3] = (f"leaq {name}(%rip), %rax", 7)
+    for sec_name, label in section_labels.items():
+        sec_labels[sec_name].setdefault(0, []).insert(0, label + ":")
+
+    def emit_relocated_section(sec_name, sec_bytes, rela_bytes, labels, directives):
+        patches = {}
+        for offset, info, addend in struct.iter_unpack("<QQq", rela_bytes):
+            symbol_index = info >> 32
+            name = defined_names.get(symbol_index)
+            if name is None:
+                record = symbols[symbol_index]
+                name = assembly_symbol(prefix + read_string(names, record[0]))
+            kind = info & 0xffffffff
+            if machine == 62:
+                if kind == 4 and addend == -4 and offset and sec_bytes[offset - 1:offset + 4] == b"\xe8\0\0\0\0":
+                    patches[offset - 1] = (f"callq {name}", 5)
+                elif kind == 2 and offset >= 3 and sec_bytes[offset - 3:offset + 4] in (
+                        b"\x48\x8d\x05\0\0\0\0", b"\x48\x8d\x35\0\0\0\0"):
+                    reg = "%rax" if sec_bytes[offset - 1] == 0x05 else "%rsi"
+                    disp = addend + 4
+                    expr = f"{name}+{disp}" if disp > 0 else (f"{name}{disp}" if disp < 0 else name)
+                    patches[offset - 3] = (f"leaq {expr}(%rip), {reg}", 7)
+                else:
+                    raise ValueError("unsupported x86-64 relocation")
             else:
-                raise ValueError("unsupported x86-64 relocation")
+                instruction = sec_bytes[offset:offset + 4]
+                expr_sym = f"{name}+{addend}" if addend > 0 else (f"{name}{addend}" if addend < 0 else name)
+                if addend == 0 and kind == 283 and instruction == b"\0\0\0\x94":
+                    patches[offset] = (f"bl {name}", 4)
+                elif kind == 275 and instruction in (b"\0\0\0\x90", b"\x01\0\0\x90"):
+                    reg = "x0" if instruction[0] == 0 else "x1"
+                    expression = f"{expr_sym}@PAGE" if platform == "macos" else expr_sym
+                    patches[offset] = (f"adrp {reg}, {expression}", 4)
+                elif kind == 277 and instruction in (b"\0\0\0\x91", b"\x21\0\0\x91"):
+                    reg = "x0" if instruction[0] == 0 else "x1"
+                    expression = f"{expr_sym}@PAGEOFF" if platform == "macos" else f":lo12:{expr_sym}"
+                    patches[offset] = (f"add {reg}, {reg}, {expression}", 4)
+                else:
+                    raise ValueError("unsupported AArch64 relocation")
+
+        if sec_name == ".text":
+            yield ".text"
+        elif platform == "windows":
+            group = sec_name.removeprefix(".text.locality.")
+            yield f'.section .text$locality.{group},"xr"'
         else:
-            instruction = text[offset:offset + 4]
-            if addend == 0 and kind == 283 and instruction == b"\0\0\0\x94":
-                patches[offset] = (f"bl {name}", 4)
-            elif addend == 0 and kind == 275 and instruction == b"\0\0\0\x90":
-                expression = f"{name}@PAGE" if platform == "macos" else name
-                patches[offset] = (f"adrp x0, {expression}", 4)
-            elif addend == 0 and kind == 277 and instruction == b"\0\0\0\x91":
-                expression = f"{name}@PAGEOFF" if platform == "macos" else f":lo12:{name}"
-                patches[offset] = (f"add x0, x0, {expression}", 4)
+            yield ".text"
+        yield ".p2align 4"
+        pos = 0
+        for point in sorted(labels.keys() | patches.keys() | directives.keys()):
+            if not pos <= point <= len(sec_bytes):
+                raise ValueError("overlapping native labels or relocations")
+            yield from assembly_bytes(sec_bytes[pos:point])
+            unwind = directives.get(point, ())
+            if unwind and unwind[0] in (".cfi_endproc", ".seh_endproc"):
+                yield unwind[0]
+                unwind = unwind[1:]
+            yield from labels.get(point, ())
+            yield from unwind
+            if point in patches:
+                instruction, width = patches[point]
+                yield instruction
+                pos = point + width
             else:
-                raise ValueError("unsupported AArch64 relocation")
+                pos = point
+        yield from assembly_bytes(sec_bytes[pos:])
 
     directives = {}
     sections = {}
@@ -192,27 +260,16 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
                 codeview.extend(('.section .dewdbg,"dr"', *assembly_bytes(layout.data)))
             directives = windows_unwind_directives(functions, text, machine, writer.point)
             for point, entries in writer.points.items():
-                labels.setdefault(point, []).extend(entries)
-    yield ".text"
-    yield ".p2align 4"
-    pos = 0
-    for point in sorted(labels.keys() | patches.keys() | directives.keys()):
-        if not pos <= point <= len(text):
-            raise ValueError("overlapping native labels or relocations")
-        yield from assembly_bytes(text[pos:point])
-        unwind = directives.get(point, ())
-        if unwind and unwind[0] in (".cfi_endproc", ".seh_endproc"):
-            yield unwind[0]
-            unwind = unwind[1:]
-        yield from labels.get(point, ())
-        yield from unwind
-        if point in patches:
-            instruction, width = patches[point]
-            yield instruction
-            pos = point + width
-        else:
-            pos = point
-    yield from assembly_bytes(text[pos:])
+                sec_labels[".text"].setdefault(point, []).extend(entries)
+
+    for sec_name in code_sections:
+        _, sec_bytes = parts[sec_name]
+        rela_name = ".rela" + sec_name
+        _, rela_bytes = parts.get(rela_name, (0, b""))
+        yield from emit_relocated_section(
+            sec_name, sec_bytes, rela_bytes, sec_labels[sec_name],
+            directives if sec_name == ".text" else {},
+        )
     yield from macho_debug_sections(sections, function_labels, assembly_bytes)
     yield from codeview
     if runtime_unit:
@@ -327,6 +384,13 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
     elif args.bench_entry:
         entry = (f"--defsym=dw_bench_target={args.bench_entry}",)
     wraps = tuple(f"--wrap={name}" for name in COMPILER_HOT_PATHS) if compiler_hot_paths(args, arch, tasks) else ()
+    locality_script = None
+    if has_locality_sections((*objects, artifact, *providers, *foreign_objects)):
+        locality_script = work / "locality.lds"
+        locality_script.write_text(
+            "SECTIONS { .text.locality : { *(SORT_BY_NAME(.text.locality.*)) } } INSERT BEFORE .text;\n",
+            encoding="utf-8",
+        )
     output = args.output.resolve()
     fd, tmp_name = tempfile.mkstemp(prefix=".dewdrop-native-", dir=output.parent)
     os.close(fd)
@@ -340,13 +404,15 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
         if host_tls:
             wl_entry = tuple(f"-Wl,{flag}" for flag in entry)
             wl_wraps = tuple(f"-Wl,{flag}" for flag in wraps)
+            wl_loc = (f"-Wl,-T,{locality_script}",) if locality_script else ()
             subprocess.run((args.clang, f"--target={arch}-linux-gnu", "-no-pie", "-Wl,-z,noexecstack",
-                            f"-Wl,--build-id={build_id}", *wl_entry, *wl_wraps,
+                            f"-Wl,--build-id={build_id}", *wl_entry, *wl_wraps, *wl_loc,
                             *objects, artifact, *providers, *foreign_objects,
                             "-lssl", "-lcrypto", "-o", pending), cwd=ROOT, check=True)
         else:
+            loc_flags = ("-T", locality_script) if locality_script else ()
             subprocess.run((args.lld, "-flavor", "gnu", "-static", "-z", "noexecstack",
-                            f"--build-id={build_id}", *entry, *wraps, *objects,
+                            f"--build-id={build_id}", *entry, *wraps, *loc_flags, *objects,
                             artifact, *providers, *foreign_objects, "-o", pending), cwd=ROOT, check=True)
         os.replace(pending, output)
     finally:

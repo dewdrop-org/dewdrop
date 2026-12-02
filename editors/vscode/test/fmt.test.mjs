@@ -123,12 +123,14 @@ async function testRulesAndParity(dew) {
         '}\n',
     ],
     [
-      'single-line fn, empty braces, turbofish, #feature, byte strings',
+      'single-line fn, empty braces, turbofish, #feature, #locality, byte strings',
       '#feature ( mode == "fast" )\n' +
+        '#locality ( "hot_parse" )\n' +
         'fn  one ( ) -> U32 {  1 }\n' +
         'fn empty()->Unit{}\n' +
         'fn cast(v:V128)->U32{let w=reinterpret::<U32x4>(v);let s=b"hi\\x00";w[0]}\n',
       '#feature(mode == "fast")\n' +
+        '#locality("hot_parse")\n' +
         'fn one() -> U32 { 1 }\n' +
         'fn empty() -> Unit {}\n' +
         'fn cast(v: V128) -> U32 { let w = reinterpret::<U32x4>(v); let s = b"hi\\x00"; w[0] }\n',

@@ -84,14 +84,46 @@ def macos_sdk(path):
     return Path(result.stdout.strip())
 
 
-def link_macos_objects(args, arch, sdk, inputs, output):
+def macos_locality_order_file(work, machine, elf_blobs):
+    import struct
+    from link_native import object_sections, read_string
+    grouped = {}
+    for blob in elf_blobs:
+        if b".text.locality." not in blob:
+            continue
+        parts = object_sections(blob, machine)
+        loc_indices = {
+            parts[name][0]: name.removeprefix(".text.locality.")
+            for name in parts if name.startswith(".text.locality.")
+        }
+        if not loc_indices:
+            continue
+        _, names = parts[".strtab"]
+        _, raw_symbols = parts[".symtab"]
+        for name_offset, info, _, section, _, _ in struct.iter_unpack("<IBBHQQ", raw_symbols):
+            if section in loc_indices and (info & 15) == 2 and (info >> 4) == 1:
+                grouped.setdefault(loc_indices[section], []).append("_" + read_string(names, name_offset))
+    if not grouped:
+        return None
+    order_path = work / "locality.order"
+    lines = []
+    for group in sorted(grouped):
+        lines.extend(grouped[group])
+    order_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return order_path
+
+
+def link_macos_objects(args, arch, sdk, inputs, output, *, order_file=None):
+    order_flags = ("-Wl,-order_file", f"-Wl,{order_file}") if (order_file and platform.system() == "Darwin") else (
+        ("-order_file", order_file) if order_file else ()
+    )
     if platform.system() == "Darwin":
         command(args.clang, f"--target={arch}-apple-macos12", "-isysroot", sdk, "-nostdlib",
-                *inputs, "-lSystem", "-o", output)
+                *order_flags, *inputs, "-lSystem", "-o", output)
     else:
         command(args.lld, "-flavor", "darwin", "-arch", "arm64" if arch == "aarch64" else arch,
                 "-platform_version", "macos", "12.0", "12.0", "-syslibroot", sdk,
-                *inputs, "-lSystem", "-o", output)
+                *order_flags, *inputs, "-lSystem", "-o", output)
 
 
 def sign_macos_debug_target(program, work, codesign="codesign"):
@@ -127,7 +159,9 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
     if host == "macos":
         staged = work / "linked" / output.name
         staged.parent.mkdir(parents=True, exist_ok=True)
-        link_macos_objects(args, arch, sdk, inputs, staged)
+        machine = 62 if arch == "x86_64" else 183
+        order_file = macos_locality_order_file(work, machine, (artifact.read_bytes(),))
+        link_macos_objects(args, arch, sdk, inputs, staged, order_file=order_file)
         if getattr(args, "native_debug_info", "none") != "none":
             if platform.system() == "Darwin":
                 sign_macos_debug_target(staged, work)

@@ -142,8 +142,9 @@ break, semicolon, closing brace, or end of input where the parser accepts an
 item boundary.
 
 ```text
-module          = (feature-test* declaration)*
+module          = (feature-test* locality-hint? declaration)*
 feature-test    = "#feature" "(" feature-or ")"
+locality-hint   = "#locality" "(" string-literal ")"
 feature-or      = feature-and ("||" feature-and)*
 feature-and     = feature-term ("&&" feature-term)*
 feature-term    = identifier ("==" | "!=") string-literal
@@ -430,6 +431,31 @@ barrier. Normal builds and `--test` builds skip `bench` bodies completely;
 (supporting `--list`, `-k`, `--samples`, `--save`, `--compare`, `--json`, and
 `-Dtarget=...`). `#feature` guards apply to `bench` declarations just like
 `test` declarations.
+
+### 2.5 Locality hints
+
+`#locality("group_id")` attaches a native code-placement hint to the next
+non-`extern` function declaration (`fn`, `pub fn`, `export fn`, `recursive fn`,
+or generic `fn`). It may follow `#feature(...)` guards and is valid in
+`freestanding;` units.
+
+```dew
+#locality("hot_parse")
+fn scan_token(pos: U32) -> U64 { ... }
+```
+
+The decoded `group_id` must be 1 to 64 ASCII bytes starting with `[A-Za-z0-9_]`
+and containing only `[A-Za-z0-9._-]`. Repeating `#locality` on the same
+declaration or applying it to `extern`, `struct`, `enum`, `type`, `test`, or
+`bench` declarations is a compile error. Generic instantiations inherit their
+template's group.
+
+`#locality` has no observable semantic or runtime effect. On native targets
+(`x86_64`, `aarch64`, `riscv64`), the compiler emits grouped functions into
+`.text.locality.<group_id>` sections so the linker places functions sharing a
+`group_id` contiguously across files and packages. Keep hot groups compact
+(typically under L1 instruction cache capacity) so unrelated cold code does not
+dilute the cluster. On Wasm targets, `#locality` is validated and ignored.
 
 ## 3. Types
 

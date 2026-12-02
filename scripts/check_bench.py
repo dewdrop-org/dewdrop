@@ -194,7 +194,7 @@ def main() -> int:
             "const dew = await loadDewEngine();\n"
             "let latest = [];\n"
             "const svc = createLanguageService(dew, (m, p) => { if (m === 'textDocument/publishDiagnostics') latest = p.diagnostics; });\n"
-            "const text = 'fn sq(x: U32) -> U32 { x * x }\\nbench \"square\" { sq(black_box(9u32)) }\\n';\n"
+            "const text = '#locality(\"hot\")\\nfn sq(x: U32) -> U32 { x * x }\\nbench \"square\" { sq(black_box(9u32)) }\\n';\n"
             "svc.handleMessage({ method: 'textDocument/didOpen', params: { textDocument: { uri: 'untitled:bench.dew', version: 1, text } } });\n"
             "assert.equal(latest.length, 0, JSON.stringify(latest));\n"
             "const syms = await svc.handleMessage({ id: 1, method: 'textDocument/documentSymbol', params: { textDocument: { uri: 'untitled:bench.dew' } } });\n"
@@ -202,8 +202,162 @@ def main() -> int:
         )
         subprocess.run(["node", "--input-type=module", "-e", lsp_script], cwd=ROOT, check=True)
 
-    print("DEW BENCHMARKING SUITE PASSED (x86-64, AArch64 QEMU, RISC-V 64 QEMU, WASI linked, stats/baseline diffs, fmt, LSP)")
+        # 9. #locality("group_id") cross-package grouping, validation errors, debug-info, and bench warnings
+        _check_locality_end_to_end(work)
+
+    print("DEW BENCHMARKING SUITE PASSED (x86-64, AArch64 QEMU, RISC-V 64 QEMU, WASI linked, stats/baseline diffs, locality hints, fmt, LSP)")
     return 0
+
+
+def _check_locality_end_to_end(work: Path) -> None:
+    loc_dir = work / "locality"
+    loc_dir.mkdir()
+
+    # 9a. Negative diagnostics (rejected by self-host compiler)
+    bad_cases = [
+        ('#locality("")\npub fn main() -> U32 { 0 }\n', "empty group"),
+        ('#locality("bad space")\npub fn main() -> U32 { 0 }\n', "space in group"),
+        ('#locality("-lead")\npub fn main() -> U32 { 0 }\n', "leading hyphen"),
+        ('#locality("a")\n#locality("b")\npub fn main() -> U32 { 0 }\n', "duplicate locality"),
+        ('#locality("s")\nstruct S { x: U32 }\npub fn main() -> U32 { 0 }\n', "on struct"),
+        ('#locality("e")\nextern fn foo() -> U32;\npub fn main() -> U32 { 0 }\n', "on extern"),
+        ('#locality("b")\nbench "nope" { 1u32 }\n', "on bench"),
+    ]
+    for idx, (code, label) in enumerate(bad_cases):
+        p = loc_dir / f"bad_{idx}.dew"
+        p.write_text(code, encoding="utf-8")
+        res = subprocess.run([str(COMPILER), "--bench" if label == "on bench" else "-Dtarget=x86_64", str(p)],
+                             capture_output=True)
+        assert res.returncode != 0, f"Expected #locality rejection for {label}"
+
+    # 9b. Cross-package grouping across a dew.lock .a provider + app on x86_64, aarch64, riscv64
+    pkg_src = loc_dir / "pkg.dew"
+    pkg_src.write_text(
+        'freestanding;\n'
+        '#locality("hot_pair")\n'
+        'export fn pkg_hot_add(x: U32) -> U32 { x + 7 }\n'
+        'export fn pkg_cold_a(x: U32) -> U32 { x * 3 + 1 }\n',
+        encoding="utf-8",
+    )
+    app_template = (
+        'extern "@test/locpkg" {\n'
+        '    fn pkg_hot_add(x: U32) -> U32 = "pkg_hot_add";\n'
+        '    fn pkg_cold_a(x: U32) -> U32 = "pkg_cold_a";\n'
+        '}\n'
+        '#feature(target == "never")\n'
+        '#locality("skipped_group")\n'
+        'fn skipped_fn() -> U32 { missing() }\n'
+        'fn cold_filler(x: U32) -> U32 { pkg_cold_a(x) + 1 }\n'
+        '#locality("hot_pair")\n'
+        'fn generic_id<t>(x: t) -> t { x }\n'
+        '#locality("hot_pair")\n'
+        'fn local_hot(x: U32) -> U32 {\n'
+        '    let s = "hello locality";\n'
+        '    pkg_hot_add(generic_id(x)) + s.len\n'
+        '}\n'
+        '#locality("z_second")\n'
+        'pub fn main() -> U32 {\n'
+        '    let a = local_hot(21);\n'
+        '    let b = cold_filler(1);\n'
+        '    if a == 42 && b == 5 { 0u32 } else { 1u32 }\n'
+        '}\n'
+    )
+    for arch in ("x86_64", "aarch64", "riscv64"):
+        pkg_o = loc_dir / f"pkg_{arch}.o"
+        with pkg_o.open("wb") as fp:
+            subprocess.run([str(COMPILER), f"-Dtarget={arch}", "-Dos=linux", str(pkg_src)], stdout=fp, check=True)
+        pdir = loc_dir / f"pkg_{arch}"
+        (pdir / "lib").mkdir(parents=True)
+        (pdir / "dew.json").write_text('{"name": "@test/locpkg", "version": "1.0.0"}', encoding="utf-8")
+        subprocess.run(["llvm-ar", "rcs", str(pdir / "lib" / f"linux-{arch}.a"), str(pkg_o)], check=True)
+        lock = loc_dir / f"dew_{arch}.lock"
+        lock.write_text(
+            json.dumps({"lockfileVersion": 1, "packages": [{"name": "@test/locpkg", "version": "1.0.0", "path": pdir.name}]}),
+            encoding="utf-8",
+        )
+        app_src = loc_dir / f"app_{arch}.dew"
+        app_src.write_text(app_template, encoding="utf-8")
+        app_o = loc_dir / f"app_{arch}.o"
+        with app_o.open("wb") as fp:
+            subprocess.run([str(COMPILER), f"-Dtarget={arch}", "-Dos=linux", str(app_src)], stdout=fp, check=True)
+        exe = loc_dir / f"exe_{arch}"
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "link_native.py"), f"linux-{arch}", str(app_o), str(exe),
+             "--lockfile", str(lock), "--runtime-dew", str(COMPILER)],
+            cwd=ROOT,
+            check=True,
+        )
+        nm_out = subprocess.check_output(["llvm-nm", "--numeric-sort", str(exe)], text=True)
+        addrs = {line.split()[2]: int(line.split()[0], 16) for line in nm_out.splitlines() if len(line.split()) == 3}
+        assert abs(addrs["pkg_hot_add"] - addrs["dw_local_hot"]) < 4096, (arch, addrs)
+        assert addrs["dw_local_hot"] < addrs["dw_main"] < addrs["dw_cold_filler"], (arch, addrs)
+        if arch == "x86_64":
+            subprocess.run([str(exe)], check=True)
+        else:
+            qemu = shutil.which(f"qemu-{arch}") or shutil.which(f"qemu-{arch}-static")
+            if qemu:
+                cmd = [qemu, "-cpu", "rv64,v=true,vext_spec=v1.0,vlen=128,elen=64", str(exe)] if arch == "riscv64" else [qemu, str(exe)]
+                subprocess.run(cmd, check=True)
+
+    # 9c. --debug-info=full compatibility with #locality
+    dbg_o = loc_dir / "app_dbg.o"
+    with dbg_o.open("wb") as fp:
+        subprocess.run([str(COMPILER), "-Dtarget=x86_64", "-Dos=linux", "--debug-info=full", str(loc_dir / "app_x86_64.dew")],
+                       stdout=fp, check=True)
+    dbg_exe = loc_dir / "exe_dbg"
+    subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "link_native.py"), "linux-x86_64", str(dbg_o), str(dbg_exe),
+         "--lockfile", str(loc_dir / "dew_x86_64.lock"), "--runtime-dew", str(COMPILER)],
+        cwd=ROOT,
+        check=True,
+    )
+    subprocess.run([str(dbg_exe)], check=True)
+
+    # 9d. ./dew bench current-package locality warning & suppression
+    spacer = "fn cold_spacer(x: U32) -> U32 {\n    var v = x;\n" + "".join(
+        f"    v = (v ^ {i * 17 + 3}u32) + {i * 31 + 7}u32;\n" for i in range(420)
+    ) + "    v\n}\n"
+
+    def bench_src(annotated: bool) -> str:
+        tag = '#locality("hot_pair")\n' if annotated else ""
+        return (
+            f"{tag}fn hot_a(n: U32) -> U32 {{\n"
+            "    var acc = 1u32;\n    var i = 0u32;\n"
+            "    while i < n { acc = (acc * 33u32) ^ (i + 7u32); acc = acc + hot_b(acc & 63u32); i = i + 1; }\n"
+            "    acc\n}\n"
+            f"{spacer}"
+            f"{tag}fn hot_b(x: U32) -> U32 {{\n"
+            "    var v = x + 1u32;\n    var i = 0u32;\n"
+            "    while i < 12u32 { v = (v ^ (v >> 3)) * 16777619u32; i = i + 1; }\n"
+            "    v\n}\n"
+            'bench "cross-page hot" {\n'
+            "    let k = black_box(30u32);\n    let r = hot_a(k);\n"
+            "    if k == 999999u32 { cold_spacer(r) } else { r }\n}\n"
+        )
+
+    unann = loc_dir / "bench_unann.dew"
+    unann.write_text(bench_src(False), encoding="utf-8")
+    ann = loc_dir / "bench_ann.dew"
+    ann.write_text(bench_src(True), encoding="utf-8")
+    j_unann = json.loads(subprocess.check_output(
+        [str(DEW), "bench", "--samples", "6", "--sample-ms", "10", "--warmup-ms", "10", "--json", str(unann)],
+        cwd=ROOT, text=True,
+    ))
+    j_suppressed = json.loads(subprocess.check_output(
+        [str(DEW), "bench", "--no-locality-hints", "--samples", "6", "--sample-ms", "10", "--warmup-ms", "10", "--json", str(unann)],
+        cwd=ROOT, text=True,
+    ))
+    assert "locality_warnings" not in j_suppressed["benchmarks"][0]
+    j_ann = json.loads(subprocess.check_output(
+        [str(DEW), "bench", "--samples", "6", "--sample-ms", "10", "--warmup-ms", "10", "--json", str(ann)],
+        cwd=ROOT, text=True,
+    ))
+    assert "locality_warnings" not in j_ann["benchmarks"][0]
+    # On Linux hosts where perf_event_open is allowed, verify the current-package pair was flagged
+    warns = j_unann["benchmarks"][0].get("locality_warnings", [])
+    if warns:
+        assert any(w["caller"] == "hot_a" and w["callee"] == "hot_b" for w in warns), warns
+        assert all(not w["caller"].startswith("dd_") and not w["callee"].startswith("dd_") for w in warns), warns
 
 
 if __name__ == "__main__":

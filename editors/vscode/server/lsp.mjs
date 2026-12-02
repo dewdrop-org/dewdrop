@@ -40,7 +40,7 @@ const DIAGNOSTIC_MESSAGES = {
   5: ['E005', '`import` is not part of Dew; package files share a flat scope and external symbols use `extern`'],
   6: ['E006', 'Unclosed delimiter'],
   7: ['E007', 'Function declaration requires an explicit `-> ReturnType`'],
-  8: ['E008', 'Unknown directive; only `#feature(...)` is supported'],
+  8: ['E008', 'Unknown directive; only `#feature(...)` and `#locality(...)` are supported'],
   9: ['E009', 'Named fields and variants are separated by newlines or `;`, not `,`'],
   10: ['E010', 'Duplicate top-level declaration name in package'],
   11: ['E011', 'Unresolved identifier'],
