@@ -320,7 +320,8 @@ export function createLanguageService(dew, notify = () => {}) {
     if (!fsPath) {
       return [normTarget];
     }
-    const dir = path.dirname(fsPath);
+    const resolvedTarget = path.resolve(fsPath);
+    const dir = path.dirname(resolvedTarget);
     const uris = [];
     const seen = new Set();
     const addPath = (p) => {
@@ -331,46 +332,90 @@ export function createLanguageService(dew, notify = () => {}) {
       }
     };
 
-    const sourcesTxt = path.join(dir, 'sources.txt');
-    if (fs.existsSync(sourcesTxt)) {
-      try {
-        const lines = fs.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/);
-        for (const line of lines) {
-          const entry = line.trim();
-          if (!entry || entry.startsWith('#')) continue;
-          const full = path.join(dir, entry);
-          if (openDocs.has(pathToFileURL(full).href) || fs.existsSync(full)) {
-            addPath(full);
+    // Walk ancestor directories for `sources.txt` (if target is in its manifest or dir) or `dew.json`.
+    let curDir = dir;
+    let packageRoot = null;
+    while (true) {
+      const sourcesTxt = path.join(curDir, 'sources.txt');
+      if (fs.existsSync(sourcesTxt)) {
+        try {
+          const lines = fs.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/);
+          const listed = [];
+          let includesTarget = curDir === dir;
+          for (const line of lines) {
+            const entry = line.trim();
+            if (!entry || entry.startsWith('#')) continue;
+            const full = path.resolve(curDir, entry);
+            if (full === resolvedTarget) includesTarget = true;
+            if (openDocs.has(pathToFileURL(full).href) || fs.existsSync(full)) {
+              listed.push(full);
+            }
           }
+          if (includesTarget && listed.length > 0) {
+            for (const p of listed) addPath(p);
+            addPath(resolvedTarget);
+            return uris;
+          }
+        } catch {
+          // Ignore unreadable sources.txt and continue searching
         }
-      } catch {
-        // Ignore unreadable sources.txt and fall through
       }
-      addPath(fsPath);
-      return uris;
+      if (!packageRoot && fs.existsSync(path.join(curDir, 'dew.json'))) {
+        packageRoot = curDir;
+      }
+      const parent = path.dirname(curDir);
+      if (parent === curDir) break;
+      curDir = parent;
     }
 
-    // Sibling discovery for small/medium package directories (up to 16 files on disk + all open docs in dir)
-    try {
-      const diskFiles = fs
-        .readdirSync(dir)
-        .filter((name) => name.endsWith('.dew') || name.endsWith('.dw'))
-        .sort()
-        .map((name) => path.join(dir, name));
-      if (diskFiles.length <= 16) {
-        for (const p of diskFiles) addPath(p);
+    // Sibling discovery for package directories (generous cap of 512 files instead of silent 16-file cutoff)
+    const scanDir = (d) => {
+      try {
+        const diskFiles = fs
+          .readdirSync(d)
+          .filter((name) => name.endsWith('.dew') || name.endsWith('.dw'))
+          .sort()
+          .map((name) => path.join(d, name));
+        if (diskFiles.length <= 512) {
+          for (const p of diskFiles) addPath(p);
+        }
+      } catch {
+        // Directory may not exist on disk yet
       }
-    } catch {
-      // Directory may not exist on disk yet
+    };
+    scanDir(dir);
+    if (packageRoot && packageRoot !== dir) {
+      scanDir(packageRoot);
     }
     for (const openUri of openDocs.keys()) {
       const op = uriToFsPath(openUri);
-      if (op && path.dirname(op) === dir) {
+      if (op && path.dirname(path.resolve(op)) === dir) {
         addPath(op);
       }
     }
-    addPath(fsPath);
+    addPath(resolvedTarget);
     return uris;
+  }
+
+  // Bounded LRU cache keyed by ordered (URI, version | disk mtime+size) tuples.
+  const projectCache = new Map();
+  const MAX_PROJECT_CACHE = 16;
+
+  function cacheGetProject(cacheKey) {
+    if (!projectCache.has(cacheKey)) return null;
+    const entry = projectCache.get(cacheKey);
+    projectCache.delete(cacheKey);
+    projectCache.set(cacheKey, entry);
+    return entry;
+  }
+
+  function cacheSetProject(cacheKey, entry) {
+    if (projectCache.has(cacheKey)) projectCache.delete(cacheKey);
+    projectCache.set(cacheKey, entry);
+    if (projectCache.size > MAX_PROJECT_CACHE) {
+      const oldest = projectCache.keys().next().value;
+      projectCache.delete(oldest);
+    }
   }
 
   function assembleProject(targetUri) {
@@ -381,6 +426,32 @@ export function createLanguageService(dew, notify = () => {}) {
       uris.push(normTarget);
       targetIndex = uris.length - 1;
     }
+    const keyParts = [];
+    for (let i = 0; i < uris.length; i += 1) {
+      const u = uris[i];
+      if (openDocs.has(u)) {
+        const doc = openDocs.get(u);
+        keyParts.push(`${u}#v${doc.version}:${doc.text.length}`);
+      } else {
+        const p = uriToFsPath(u);
+        if (p) {
+          try {
+            const st = fs.statSync(p);
+            keyParts.push(`${u}#d${st.mtimeMs}:${st.size}`);
+          } catch {
+            keyParts.push(`${u}#missing`);
+          }
+        } else {
+          keyParts.push(`${u}#none`);
+        }
+      }
+    }
+    const cacheKey = keyParts.join('|');
+    const cached = cacheGetProject(cacheKey);
+    if (cached) {
+      return { ...cached, targetIndex };
+    }
+
     const parts = [];
     const fileStarts = [];
     const fileEnds = [];
@@ -408,7 +479,20 @@ export function createLanguageService(dew, notify = () => {}) {
     }
     const source = parts.join('\n');
     const sourceBytes = Buffer.from(source, 'utf8');
-    return { uris, targetIndex, source, sourceBytes, fileStarts, fileEnds };
+    const entry = {
+      uris,
+      source,
+      sourceBytes,
+      fileStarts,
+      fileEnds,
+      cache: {
+        diagnosticsRaw: null,
+        semanticTokensByFile: new Map(),
+        docSymbolsByFile: new Map(),
+      },
+    };
+    cacheSetProject(cacheKey, entry);
+    return { ...entry, targetIndex };
   }
 
   function sliceBytes(sourceBytes, start, end) {
@@ -418,7 +502,10 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function publishDiagnosticsFor(uri) {
     const proj = assembleProject(uri);
-    const raw = dew.analyze_diagnostics(proj.source, proj.fileStarts, proj.fileEnds);
+    if (proj.cache.diagnosticsRaw === null) {
+      proj.cache.diagnosticsRaw = dew.analyze_diagnostics(proj.source, proj.fileStarts, proj.fileEnds);
+    }
+    const raw = proj.cache.diagnosticsRaw;
     const byFile = new Map();
     for (const u of proj.uris) {
       if (openDocs.has(u)) byFile.set(u, []);
@@ -553,7 +640,11 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleDocumentSymbol(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const raw = dew.query_document_symbols(proj.source, proj.fileStarts, proj.fileEnds, proj.targetIndex);
+    let raw = proj.cache.docSymbolsByFile.get(proj.targetIndex);
+    if (!raw) {
+      raw = dew.query_document_symbols(proj.source, proj.fileStarts, proj.fileEnds, proj.targetIndex);
+      proj.cache.docSymbolsByFile.set(proj.targetIndex, raw);
+    }
     // Note: parent_decl_1based references global decl indices; match child to most recent container whose range encloses it.
     const roots = [];
     const containers = [];
@@ -607,7 +698,11 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleSemanticTokens(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const data = dew.query_semantic_tokens(proj.source, proj.fileStarts, proj.fileEnds, proj.targetIndex);
+    let data = proj.cache.semanticTokensByFile.get(proj.targetIndex);
+    if (!data) {
+      data = dew.query_semantic_tokens(proj.source, proj.fileStarts, proj.fileEnds, proj.targetIndex);
+      proj.cache.semanticTokensByFile.set(proj.targetIndex, data);
+    }
     return { data };
   }
 

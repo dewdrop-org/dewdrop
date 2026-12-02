@@ -473,10 +473,100 @@ async function testLspStdioServer() {
   }
 }
 
+async function testAuditRegressions() {
+  const mod = await import(pathToFileURL(MODULE_PATH).href);
+  const dew = await mod.instantiate();
+
+  // 1. Named-field patterns must bind fields/aliases without false E011.
+  const namedPatSrc = [
+    'struct Point {',
+    '    x: I32',
+    '    y: I32',
+    '}',
+    'pub fn test_named(p: Point) -> I32 {',
+    '    let a = match p {',
+    '        Point { x; y: py } => x + py;',
+    '    };',
+    '    if p is Point { x; y } { return a + x + y; }',
+    '    a',
+    '}',
+  ].join('\n');
+  const namedDiags = dew.analyze_diagnostics(namedPatSrc, [0], [Buffer.byteLength(namedPatSrc, 'utf8')]);
+  const namedCodes = [];
+  for (let i = 0; i + 6 < namedDiags.length; i += 7) namedCodes.push(namedDiags[i + 6]);
+  assert.deepEqual(namedCodes, [], `unexpected diagnostics on named-field patterns: ${namedCodes}`);
+
+  // 2. Pattern bindings must not leak outside then-block or match arm.
+  const leakSrc = [
+    'pub fn test_leak(o: Option<I32>) -> I32 {',
+    '    if o is Some(v) { return v; } else { return v; }',
+    '}',
+    'pub fn test_arm_leak(o: Option<I32>) -> I32 {',
+    '    match o {',
+    '        Some(w) => w;',
+    '        None => w;',
+    '    }',
+    '}',
+  ].join('\n');
+  const leakDiags = dew.analyze_diagnostics(leakSrc, [0], [Buffer.byteLength(leakSrc, 'utf8')]);
+  const leakCodes = [];
+  for (let i = 0; i + 6 < leakDiags.length; i += 7) leakCodes.push(leakDiags[i + 6]);
+  assert.equal(leakCodes.filter((c) => c === 11).length, 2, `expected 2 E011 scope-leak diagnostics, got ${leakCodes}`);
+
+  // 3. LSP ancestor sources.txt discovery and >16 sibling file discovery.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-audit-'));
+  try {
+    // 3a. Ancestor sources.txt
+    const ancDir = path.join(tmpDir, 'ancestor_pkg');
+    const subDir = path.join(ancDir, 'sub');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(ancDir, 'sources.txt'), 'sub/lib.dew\nsub/app.dew\n', 'utf8');
+    fs.writeFileSync(path.join(subDir, 'lib.dew'), 'pub fn anc_helper() -> I32 { 42 }\n', 'utf8');
+    const appPath = path.join(subDir, 'app.dew');
+    const appSrc = 'pub fn main() -> I32 { anc_helper() }\n';
+    fs.writeFileSync(appPath, appSrc, 'utf8');
+
+    // 3b. >16 sibling files (20 files)
+    const bigDir = path.join(tmpDir, 'twenty_files');
+    fs.mkdirSync(bigDir, { recursive: true });
+    for (let k = 0; k < 19; k += 1) {
+      fs.writeFileSync(path.join(bigDir, `f${String(k).padStart(2, '0')}.dew`), `pub fn fn_${k}() -> I32 { ${k} }\n`, 'utf8');
+    }
+    const bigMainPath = path.join(bigDir, 'z_main.dew');
+    const bigMainSrc = 'pub fn main() -> I32 { fn_0() + fn_18() }\n';
+    fs.writeFileSync(bigMainPath, bigMainSrc, 'utf8');
+
+    const child = spawn(process.execPath, [SERVER_PATH], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', { processId: process.pid, rootUri: pathToFileURL(tmpDir).href, capabilities: {} });
+      client.notify('initialized', {});
+
+      const appUri = pathToFileURL(appPath).href;
+      client.notify('textDocument/didOpen', { textDocument: { uri: appUri, languageId: 'dew', version: 1, text: appSrc } });
+      const appDiag = await client.waitForDiagnostics(appUri);
+      assert.deepEqual(appDiag, [], `ancestor sources.txt failed: ${JSON.stringify(appDiag)}`);
+
+      const bigUri = pathToFileURL(bigMainPath).href;
+      client.notify('textDocument/didOpen', { textDocument: { uri: bigUri, languageId: 'dew', version: 1, text: bigMainSrc } });
+      const bigDiag = await client.waitForDiagnostics(bigUri);
+      assert.deepEqual(bigDiag, [], `>16 sibling discovery failed: ${JSON.stringify(bigDiag)}`);
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
   await testLspStdioServer();
+  await testAuditRegressions();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 
