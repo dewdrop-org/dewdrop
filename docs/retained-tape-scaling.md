@@ -94,3 +94,35 @@ multiplier than Wasm at the endpoint.
 
 This is a clean bill for the existing pair-mask/halfword retained-tape packing.
 No packing or emitted-byte change is warranted by these measurements.
+
+## Full compiler self-build, 2026-12-02
+
+Local master `5f95c2be` had 703,466 bytes of self-host source across 40
+files. The tape and dead-code changes through `e920e4f` brought that to
+714,070 bytes. The first two rows below measure each compiler building its
+own revision. The other rows hold the input fixed to isolate changes in the
+compiler. Both compilers emitted byte-identical artifacts for each fixed
+source and target.
+
+| Source | Output target | Previous compiler, ms | Updated compiler, ms | Previous peak RSS, KiB | Updated peak RSS, KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Each revision's own | x86-64 | 109.31 | 107.48 | 2,096 | 1,984 |
+| Each revision's own | wasm32-wasi | 103.43 | 102.13 | 2,096 | 1,984 |
+| Previous revision | x86-64 | 109.31 | 106.10 | 2,096 | 1,984 |
+| Previous revision | wasm32-wasi | 103.43 | 101.02 | 2,096 | 1,984 |
+| Updated revision | x86-64 | 110.35 | 107.48 | 2,224 | 1,984 |
+| Updated revision | wasm32-wasi | 105.75 | 102.13 | 2,224 | 1,984 |
+
+The native Linux x86-64 host compiled each manifest to stdout, with stdout
+redirected to a file. Each target had one warm-up and 17 measured runs per
+compiler/source pair on CPU 12 of an AMD Ryzen 7 8845HS. Run order rotated
+and reversed across rounds. Times are medians, and RSS is the largest direct
+compiler-child peak reported by `wait4`. Linking and executing the emitted
+program were outside the timing. The [raw samples and SHA-256 hashes](benchmarks/self-host-tape-2026-12-02.json)
+cover every compiler/source pair.
+
+On the previous revision's source, an independent check recorded all 53
+candidate replay bodies. They occupied 74,304 bytes before prefix/suffix
+sharing and 56,636 bytes after it, including replay records. Nine needed no
+saved copy. All eight replays that ran reconstructed the original packed
+bytes exactly.
