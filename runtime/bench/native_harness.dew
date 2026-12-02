@@ -1,0 +1,179 @@
+freestanding;
+
+type Address = U64;
+
+extern "dew.raw" {
+    fn raw_load8(address: Address) -> U32 = "load8";
+    fn raw_load32(address: Address) -> U32 = "load32";
+    fn raw_load64(address: Address) -> U64 = "load64";
+    fn raw_store8(address: Address, value: U32) -> Unit = "store8";
+    fn raw_store64(address: Address, value: U64) -> Unit = "store64";
+}
+
+extern "dew.address" {
+    fn bench_state() -> Address = "dd_checked_state";
+    fn bench_config() -> Address = "dw_bench_config";
+    fn bench_buffer() -> Address = "dw_bench_buffer";
+}
+
+extern "dew.platform" {
+    fn bench_monotonic_ns() -> U64 = "ds_monotonic_nanos";
+    fn bench_write(fd: U32, base: Address, count: U64) -> U64 = "dd_os_write";
+    fn bench_target() -> U32 = "dw_bench_target";
+}
+
+// Freestanding trap-free 64-bit unsigned division (d must be non-zero).
+fn bench_div_u64(numerator: U64, denominator: U64) -> U64 {
+    if denominator == 0 || numerator < denominator { return 0; }
+    var quotient = 0u64;
+    var remainder = 0u64;
+    var bit = 64u32;
+    while bit != 0 {
+        bit = bit - 1;
+        remainder = (remainder << 1) | ((numerator >> u32_pair(bit, 0)) & 1u64);
+        if remainder >= denominator {
+            remainder = remainder - denominator;
+            quotient = quotient | (1u64 << u32_pair(bit, 0));
+        }
+    }
+    quotient
+}
+
+fn bench_write_all(base: Address, count: U64) -> Unit {
+    var at = 0u64;
+    while at < count {
+        let written = bench_write(1, base + at, count - at);
+        if written == 18446744073709551612u64 { continue; } // EINTR
+        if written == 0 || written > count - at { return; }
+        at = at + written;
+    }
+}
+
+fn bench_append_u64(output: Address, value: U64) -> Address {
+    let first = output;
+    var end = first;
+    var remaining = value;
+    var more = true;
+    while more {
+        let next = bench_div_u64(remaining, 10u64);
+        let digit = u32_low(remaining - next * 10u64);
+        raw_store8(end, 48 + digit);
+        end = end + 1;
+        remaining = next;
+        more = remaining != 0;
+    }
+    var low = first;
+    var high = end - 1;
+    while low < high {
+        let b = raw_load8(low);
+        raw_store8(low, raw_load8(high));
+        raw_store8(high, b);
+        low = low + 1;
+        high = high - 1;
+    }
+    end
+}
+
+fn bench_root_live(context: Address) -> U64 {
+    var live = 0u64;
+    var tape = context + 128;
+    while tape < context + 384 {
+        let count = u32_pair(raw_load32(tape + 8), 0);
+        let stride = u32_pair(raw_load32(tape + 12), 0);
+        live = live + count * stride;
+        tape = tape + 32;
+    }
+    live
+}
+
+fn bench_run_iters(count: U64) -> U64 {
+    let start = bench_monotonic_ns();
+    var i = 0u64;
+    while i < count {
+        bench_target();
+        i = i + 1;
+    }
+    let finish = bench_monotonic_ns();
+    if finish > start { finish - start } else { 0u64 }
+}
+
+fn bench_calibrate(warmup_ns: U64, sample_ns: U64) -> U64 {
+    var batch = 1u64;
+    var elapsed_warmup = 0u64;
+    var last_batch = 1u64;
+    var last_ns = 1u64;
+    while true {
+        let dt = bench_run_iters(batch);
+        elapsed_warmup = elapsed_warmup + dt;
+        last_batch = batch;
+        last_ns = if dt != 0 { dt } else { 1u64 };
+        if elapsed_warmup >= warmup_ns || dt >= sample_ns || batch >= 67108864u64 { break; }
+        batch = batch << 1;
+    }
+    if sample_ns == 0 { return 1; }
+    // Compute iters ~= last_batch * sample_ns / last_ns without 64-bit overflow.
+    let target = if last_batch <= 10000000u64 && sample_ns <= 100000000000u64 {
+        bench_div_u64(last_batch * sample_ns, last_ns)
+    } else {
+        bench_div_u64(sample_ns, last_ns) * last_batch
+    };
+    if target < 1u64 { 1u64 } else if target > 100000000u64 { 100000000u64 } else { target }
+}
+
+export fn dw_main() -> U32 {
+    let cfg = bench_config();
+    var samples = raw_load32(cfg);
+    var sample_ms = raw_load32(cfg + 4);
+    var warmup_ms = raw_load32(cfg + 8);
+    if samples == 0 { samples = 25; }
+    if samples > 256 { samples = 256; }
+    if sample_ms == 0 { sample_ms = 15; }
+    if warmup_ms == 0 { warmup_ms = 20; }
+
+    let sample_ns = u32_pair(sample_ms, 0) * 1000000u64;
+    let warmup_ns = u32_pair(warmup_ms, 0) * 1000000u64;
+
+    // 1. Isolated single-call probe for deterministic Dew root-region delta.
+    let state = bench_state();
+    let root_before = bench_root_live(state);
+    bench_target();
+    let root_after = bench_root_live(state);
+    let root_delta = if root_after >= root_before { root_after - root_before } else { 0u64 };
+
+    // 2. Warmup + auto-calibration of iterations per sample.
+    let iters = bench_calibrate(warmup_ns, sample_ns);
+
+    // 3. Collect independent timed samples into dw_bench_buffer[0..2048].
+    let buf = bench_buffer();
+    var s = 0u32;
+    while s < samples {
+        let dt = bench_run_iters(iters);
+        raw_store64(buf + u32_pair(s, 0) * 8u64, dt);
+        s = s + 1;
+    }
+
+    // 4. Format "DEW_BENCH <iters> <root_delta> <s0> <s1> ...\n" into buf + 2048.
+    let text = buf + 2048u64;
+    raw_store8(text, 68);      // D
+    raw_store8(text + 1, 69);  // E
+    raw_store8(text + 2, 87);  // W
+    raw_store8(text + 3, 95);  // _
+    raw_store8(text + 4, 66);  // B
+    raw_store8(text + 5, 69);  // E
+    raw_store8(text + 6, 78);  // N
+    raw_store8(text + 7, 67);  // C
+    raw_store8(text + 8, 72);  // H
+    raw_store8(text + 9, 32);  // ' '
+    var cursor = bench_append_u64(text + 10, iters);
+    raw_store8(cursor, 32);
+    cursor = bench_append_u64(cursor + 1, root_delta);
+    s = 0;
+    while s < samples {
+        raw_store8(cursor, 32);
+        cursor = bench_append_u64(cursor + 1, raw_load64(buf + u32_pair(s, 0) * 8u64));
+        s = s + 1;
+    }
+    raw_store8(cursor, 10); // '\n'
+    bench_write_all(text, cursor + 1 - text);
+    0
+}

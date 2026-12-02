@@ -319,7 +319,112 @@ def dispatch(roots, body, fallback):
     yield f'    {fallback})'
 
 
-def host_module(app, fixture, compiler_host=False, *, test_entry=None):
+def wasm_bench_wat(samples, sample_ms, warmup_ms):
+    sample_ns = sample_ms * 1_000_000
+    warmup_ns = warmup_ms * 1_000_000
+    return f'''
+  (func $bench_run (param $n i64) (result i64)
+    (local $t0 i64) (local $t1 i64) (local $i i64)
+    (local.set $t0 (call $bench_clock))
+    (block $done (loop $again
+      (br_if $done (i64.ge_u (local.get $i) (local.get $n)))
+      (drop (call $main))
+      (local.set $i (i64.add (local.get $i) (i64.const 1)))
+      (br $again)))
+    (local.set $t1 (call $bench_clock))
+    (if (result i64) (i64.gt_u (local.get $t1) (local.get $t0))
+      (then (i64.sub (local.get $t1) (local.get $t0)))
+      (else (i64.const 0))))
+  (func $bench_append_u64 (param $out i32) (param $val i64) (result i32)
+    (local $end i32) (local $low i32) (local $high i32) (local $tmp i32)
+    (local.set $end (local.get $out))
+    (loop $digits
+      (i32.store8 $runtime (local.get $end)
+        (i32.add (i32.const 48) (i32.wrap_i64 (i64.rem_u (local.get $val) (i64.const 10)))))
+      (local.set $end (i32.add (local.get $end) (i32.const 1)))
+      (local.set $val (i64.div_u (local.get $val) (i64.const 10)))
+      (br_if $digits (i64.ne (local.get $val) (i64.const 0))))
+    (local.set $low (local.get $out))
+    (local.set $high (i32.sub (local.get $end) (i32.const 1)))
+    (block $rev_done (loop $rev
+      (br_if $rev_done (i32.ge_u (local.get $low) (local.get $high)))
+      (local.set $tmp (i32.load8_u $runtime (local.get $low)))
+      (i32.store8 $runtime (local.get $low) (i32.load8_u $runtime (local.get $high)))
+      (i32.store8 $runtime (local.get $high) (local.get $tmp))
+      (local.set $low (i32.add (local.get $low) (i32.const 1)))
+      (local.set $high (i32.sub (local.get $high) (i32.const 1)))
+      (br $rev)))
+    (local.get $end))
+  (func (export "entry_invoke") (param $mode i32) (result i32)
+    (local $page i32) (local $base i32) (local $batch i64) (local $warmup i64)
+    (local $last_batch i64) (local $last_ns i64) (local $dt i64) (local $iters i64)
+    (local $s i32) (local $text i32) (local $cursor i32) (local $iov i32) (local $written i32)
+    (local $total i32) (local $sent i32) (local $rc i32)
+    (local.set $page (memory.grow $runtime (i32.const 1)))
+    (if (i32.eq (local.get $page) (i32.const -1)) (then (return (i32.const 1))))
+    (local.set $base (i32.shl (local.get $page) (i32.const 16)))
+    (drop (call $main))
+    (local.set $batch (i64.const 1))
+    (local.set $last_batch (i64.const 1))
+    (local.set $last_ns (i64.const 1))
+    (block $cal_done (loop $cal
+      (local.set $dt (call $bench_run (local.get $batch)))
+      (local.set $warmup (i64.add (local.get $warmup) (local.get $dt)))
+      (local.set $last_batch (local.get $batch))
+      (local.set $last_ns (if (result i64) (i64.ne (local.get $dt) (i64.const 0)) (then (local.get $dt)) (else (i64.const 1))))
+      (br_if $cal_done (i64.ge_u (local.get $warmup) (i64.const {warmup_ns})))
+      (br_if $cal_done (i64.ge_u (local.get $dt) (i64.const {sample_ns})))
+      (br_if $cal_done (i64.ge_u (local.get $batch) (i64.const 67108864)))
+      (local.set $batch (i64.shl (local.get $batch) (i64.const 1)))
+      (br $cal)))
+    (local.set $iters (i64.div_u (i64.mul (local.get $last_batch) (i64.const {sample_ns})) (local.get $last_ns)))
+    (if (i64.lt_u (local.get $iters) (i64.const 1)) (then (local.set $iters (i64.const 1))))
+    (if (i64.gt_u (local.get $iters) (i64.const 100000000)) (then (local.set $iters (i64.const 100000000))))
+    (block $meas_done (loop $meas
+      (br_if $meas_done (i32.ge_u (local.get $s) (i32.const {samples})))
+      (i64.store $runtime (i32.add (local.get $base) (i32.shl (local.get $s) (i32.const 3)))
+        (call $bench_run (local.get $iters)))
+      (local.set $s (i32.add (local.get $s) (i32.const 1)))
+      (br $meas)))
+    (local.set $text (i32.add (local.get $base) (i32.const 4096)))
+    (i32.store8 $runtime (local.get $text) (i32.const 68))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 1)) (i32.const 69))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 2)) (i32.const 87))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 3)) (i32.const 95))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 4)) (i32.const 66))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 5)) (i32.const 69))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 6)) (i32.const 78))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 7)) (i32.const 67))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 8)) (i32.const 72))
+    (i32.store8 $runtime (i32.add (local.get $text) (i32.const 9)) (i32.const 32))
+    (local.set $cursor (call $bench_append_u64 (i32.add (local.get $text) (i32.const 10)) (local.get $iters)))
+    (i32.store8 $runtime (local.get $cursor) (i32.const 32))
+    (local.set $cursor (call $bench_append_u64 (i32.add (local.get $cursor) (i32.const 1)) (i64.const 0)))
+    (local.set $s (i32.const 0))
+    (block $fmt_done (loop $fmt
+      (br_if $fmt_done (i32.ge_u (local.get $s) (i32.const {samples})))
+      (i32.store8 $runtime (local.get $cursor) (i32.const 32))
+      (local.set $cursor (call $bench_append_u64 (i32.add (local.get $cursor) (i32.const 1))
+        (i64.load $runtime (i32.add (local.get $base) (i32.shl (local.get $s) (i32.const 3))))))
+      (local.set $s (i32.add (local.get $s) (i32.const 1)))
+      (br $fmt)))
+    (i32.store8 $runtime (local.get $cursor) (i32.const 10))
+    (local.set $total (i32.sub (i32.add (local.get $cursor) (i32.const 1)) (local.get $text)))
+    (local.set $iov (i32.add (local.get $base) (i32.const 3968)))
+    (local.set $written (i32.add (local.get $base) (i32.const 4000)))
+    (block $wr_done (loop $wr
+      (br_if $wr_done (i32.ge_u (local.get $sent) (local.get $total)))
+      (i32.store $runtime (local.get $iov) (i32.add (local.get $text) (local.get $sent)))
+      (i32.store $runtime (i32.add (local.get $iov) (i32.const 4)) (i32.sub (local.get $total) (local.get $sent)))
+      (local.set $rc (call $bench_write_chunk (i32.const 1) (local.get $iov) (local.get $written)))
+      (br_if $wr (i32.eq (local.get $rc) (i32.const 1)))
+      (br_if $wr_done (i32.ne (local.get $rc) (i32.const 0)))
+      (local.set $sent (i32.add (local.get $sent) (i32.load $runtime (local.get $written))))
+      (br $wr)))
+    (i32.const 0))'''
+
+
+def host_module(app, fixture, compiler_host=False, *, test_entry=None, bench_entry=None, bench_config=None):
     entries = next((list(exports(payload)) for section, payload in sections(app) if section == 7), [])
     if any(name == "_start" for name, _, _ in entries):
         raise ValueError("application export name '_start' is reserved by the command adapter")
@@ -328,14 +433,21 @@ def host_module(app, fixture, compiler_host=False, *, test_entry=None):
     signatures = function_signatures(app)
     i32 = b"\x7f"
     run = "run" in functions
+    if test_entry is not None and bench_entry is not None:
+        raise ValueError("cannot combine --test-entry and --bench-entry")
     if test_entry is not None:
         if not test_entry.startswith(".test.") or test_entry not in functions:
             raise ValueError(f"unknown Dew test entry {test_entry!r}")
         if functions & {"run", "main"}:
             raise ValueError("Dew test entries require a module built with --test")
+    elif bench_entry is not None:
+        if not bench_entry.startswith(".bench.") or bench_entry not in functions:
+            raise ValueError(f"unknown Dew benchmark entry {bench_entry!r}")
+        if functions & {"run", "main"}:
+            raise ValueError("Dew benchmark entries require a module built with --bench")
     elif not run and "main" not in functions:
         raise ValueError("the module must export run(u32) or main()")
-    entry = test_entry or ("run" if run else "main")
+    entry = test_entry or bench_entry or ("run" if run else "main")
     expected = ((i32,), (i32,)) if run else ((), (i32,))
     if signatures[entry] != expected:
         raise ValueError(f"{entry} has an incompatible command entry signature")
@@ -347,6 +459,9 @@ def host_module(app, fixture, compiler_host=False, *, test_entry=None):
         yield f'  (import "app" {wat_name(name)} (memory $root{index} 0))'
     signature = "(param i32) " if run else ""
     yield f'  (import "app" {wat_name(entry)} (func $main {signature}(result i32)))'
+    if bench_entry is not None:
+        yield '  (import "rt" "ds_monotonic_nanos" (func $bench_clock (result i64)))'
+        yield '  (import "os" "write_chunk" (func $bench_write_chunk (param i32 i32 i32) (result i32)))'
     if compiler_host:
         for name, types in COMPILER_HOST.items():
             params = f"(param {' '.join(types)}) " if types else ""
@@ -362,8 +477,15 @@ def host_module(app, fixture, compiler_host=False, *, test_entry=None):
         yield (BINDINGS / "fixture_host.wat").read_text()
 
     yield f'  (func (export "entry_is_run") (result i32) (i32.const {int(run)}))'
-    argument = " (local.get $mode)" if run else ""
-    yield f'  (func (export "entry_invoke") (param $mode i32) (result i32) (call $main{argument}))'
+    if bench_entry is not None:
+        parts = (bench_config or "25,15,20").split(",")
+        if len(parts) != 3:
+            raise ValueError("--bench-config expects SAMPLES,SAMPLE_MS,WARMUP_MS")
+        samples, sample_ms, warmup_ms = (max(1, min(256, int(p))) for p in parts)
+        yield wasm_bench_wat(samples, sample_ms, warmup_ms)
+    else:
+        argument = " (local.get $mode)" if run else ""
+        yield f'  (func (export "entry_invoke") (param $mode i32) (result i32) (call $main{argument}))'
     call = "(call $callback (local.get $value))" if event else "(i32.const -1)"
     yield f'  (func $event (export "entry_event") (param $value i32) (result i32) {call})'
     yield '  (func (export "root_commit") (param $root i32) (param $pages i32) (result i32)'
@@ -410,7 +532,12 @@ def link(args):
         runtime_data = replace_exports(runtime.read_bytes(), runtime_names)
         raw_runtime.write_bytes(debug.track_memories(runtime_data, "rt") if debug else runtime_data)
         host = work / "host.wat"
-        host.write_text("\n".join(host_module(app, args.fixture_host, args.compiler_host, test_entry=args.test_entry)))
+        host.write_text("\n".join(host_module(
+            app, args.fixture_host, args.compiler_host,
+            test_entry=args.test_entry,
+            bench_entry=getattr(args, "bench_entry", None),
+            bench_config=getattr(args, "bench_config", None),
+        )))
         sources = ((host, "host"), (BINDINGS / f"{binding}.wat", "os"), (BINDINGS / "command.wat", "command"))
         foundation = ROOT / "runtime" / "foundation"
         sources += ((wasm_storage(work, args.compiler_host, FAULT_EXPORT if debug else None), "checked.host"),
@@ -481,6 +608,8 @@ def main():
     parser.add_argument("--facet", action="store_true", help="select the Facet command adapter explicitly")
     parser.add_argument("--compiler-host", action="store_true", help="link seekable WASI source input and artifact output")
     parser.add_argument("--test-entry", help="use the named Dew test export as the command entry")
+    parser.add_argument("--bench-entry", help="wrap the named Dew benchmark export in the in-process WASI benchmark harness")
+    parser.add_argument("--bench-config", help="benchmark harness config SAMPLES,SAMPLE_MS,WARMUP_MS (default: 25,15,20)")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
     add_runtime_selection(parser)
     parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),

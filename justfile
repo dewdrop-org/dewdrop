@@ -195,6 +195,9 @@ check-wasm-js: self-host
 check-wide-params: self-host language-service
     {{ quote(PYTHON) }} scripts/check_wide_params.py
 
+check-bench: self-host language-service fmt-bin
+    {{ quote(PYTHON) }} scripts/check_bench.py
+
 language-service: self-host
     {{ quote(PYTHON) }} scripts/build_language_service.py
 

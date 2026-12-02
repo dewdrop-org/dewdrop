@@ -281,13 +281,51 @@ def verify_providers(providers, others, args):
             raise ValueError(f"{path} also defines locked package symbols: {', '.join(sorted(ambiguous))}")
 
 
+def bench_objects(args, work, arch):
+    compiler = runtime_compiler(args)
+    harness = work / f"bench-harness-{arch}.o"
+    source = ROOT / "runtime" / "bench" / "native_harness.dew"
+    if args.runtime_dew:
+        with harness.open("wb") as out:
+            subprocess.run((compiler, f"-Dtarget={arch}", "-Dos=linux", source), cwd=ROOT, stdout=out, check=True)
+    else:
+        subprocess.run((compiler, f"-Dtarget={arch}", "-Dos=linux", source, harness), cwd=ROOT, check=True)
+    parts = (args.bench_config or "25,15,20").split(",")
+    if len(parts) != 3:
+        raise ValueError("--bench-config expects SAMPLES,SAMPLE_MS,WARMUP_MS")
+    samples, sample_ms, warmup_ms = (int(p) for p in parts)
+    cfg_src = work / "bench_config.S"
+    cfg_src.write_text(
+        ".section .rodata\n"
+        ".balign 4\n"
+        ".globl dw_bench_config\n"
+        "dw_bench_config:\n"
+        f"    .long {samples}, {sample_ms}, {warmup_ms}\n"
+        ".bss\n"
+        ".balign 8\n"
+        ".globl dw_bench_buffer\n"
+        "dw_bench_buffer:\n"
+        "    .zero 10240\n"
+        ".section .note.GNU-stack,\"\",%progbits\n",
+        encoding="utf-8",
+    )
+    cfg_objs = assemble_linux(args.clang, arch, work, (cfg_src,))
+    return (harness, *cfg_objs)
+
+
 def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, tasks):
     objects = linux_objects(args, work, arch, tasks=tasks)
     if args.fixture_host:
         objects.extend(assemble_linux(args.clang, arch, work, CALLBACK_HOST))
+    if args.bench_entry:
+        objects.extend(bench_objects(args, work, arch))
     verify_providers(providers, (*objects, artifact, *foreign_objects), args)
     build_id = "sha1" if getattr(args, "native_debug_info", "none") != "none" else "none"
-    entry = (f"--defsym=dw_main={args.test_entry}",) if args.test_entry else ()
+    entry = ()
+    if args.test_entry:
+        entry = (f"--defsym=dw_main={args.test_entry}",)
+    elif args.bench_entry:
+        entry = (f"--defsym=dw_bench_target={args.bench_entry}",)
     wraps = tuple(f"--wrap={name}" for name in COMPILER_HOT_PATHS) if compiler_hot_paths(args, arch, tasks) else ()
     subprocess.run((args.lld, "-flavor", "gnu", "-static", f"--build-id={build_id}", *entry, *wraps, *objects,
                     artifact, *providers, *foreign_objects, "-o", args.output.resolve()), cwd=ROOT, check=True)
@@ -301,6 +339,8 @@ def native_link(args, work):
     foreign_objects = [path.resolve() for path in args.link_object]
     parts = object_sections(artifact.read_bytes(), machine)
     translate = translated_assembly
+    if args.test_entry and args.bench_entry:
+        raise ValueError("cannot combine --test-entry and --bench-entry")
     if args.test_entry:
         functions = global_functions(parts)
         if (not re.fullmatch(r"dw_\.test\.[0-9a-f]{8}\.(?:[0-9a-f]{2})*", args.test_entry)
@@ -309,6 +349,15 @@ def native_link(args, work):
         if functions & {"dw_main", "dw_run"}:
             raise ValueError("Dew test entries require an object built with --test")
         translate = partial(translated_assembly, test_entry=args.test_entry)
+    if args.bench_entry:
+        if host != "linux":
+            raise ValueError("native --bench-entry currently requires a Linux target")
+        functions = global_functions(parts)
+        if (not re.fullmatch(r"dw_\.bench\.[0-9a-f]{8}\.(?:[0-9a-f]{2})*", args.bench_entry)
+                or args.bench_entry not in functions):
+            raise ValueError(f"unknown Dew benchmark entry {args.bench_entry!r}")
+        if functions & {"dw_main", "dw_run"}:
+            raise ValueError("Dew benchmark entries require an object built with --bench")
     providers = named_providers(parts, args)
     task_symbols = {"dd_task_spawn", "dd_task_join"}
     required_tasks = undefined_symbols(parts) & task_symbols
@@ -369,6 +418,8 @@ def main():
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
     parser.add_argument("--debugger-host", action="store_true", help="link the ll-dew-b OS debugger host adapter")
     parser.add_argument("--test-entry", help="use the named Dew test symbol as the command entry")
+    parser.add_argument("--bench-entry", help="wrap the named Dew benchmark symbol in the freestanding benchmark harness")
+    parser.add_argument("--bench-config", help="benchmark harness config SAMPLES,SAMPLE_MS,WARMUP_MS (default: 25,15,20)")
     parser.add_argument("--emit-macos-objects", action="store_true",
                         help="stage Mach-O objects in the output directory for linking with a macOS SDK")
     parser.add_argument("--fixture-host", action="store_true", help=argparse.SUPPRESS)
