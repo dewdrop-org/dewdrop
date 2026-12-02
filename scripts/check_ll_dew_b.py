@@ -603,6 +603,41 @@ def main():
                     subprocess.check_output((readelf, "-sW", str(arm64_dap_bin))),
                 )
             print(f"  [ok] ll-dew-b Linux AArch64 stdio DAP static ELF link & audit passed ({arm64_dap_bin.stat().st_size} B static zero-libc ARM64 ELF)")
+
+            # Cross-platform desktop builds: Windows x86-64/ARM64 PE32+ .exe + macOS ARM64/x86-64 Mach-O bundles!
+            win_x64_exe = work / "ll-dew-b-x64.exe"
+            subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
+                            "--compiler", str(args.compiler), "--platform", "windows-x86_64",
+                            "--mode", "dap", "--output", str(win_x64_exe)),
+                           cwd=ROOT, check=True, timeout=60, capture_output=True)
+            assert win_x64_exe.read_bytes()[:2] == b"MZ"
+            print(f"  [ok] ll-dew-b Windows x86-64 PE32+ DAP executable cross-link passed ({win_x64_exe.stat().st_size} B zero-CRT PE32+ .exe)")
+
+            win_arm64_exe = work / "ll-dew-b-arm64.exe"
+            subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
+                            "--compiler", str(args.compiler), "--platform", "windows-aarch64",
+                            "--mode", "dap", "--output", str(win_arm64_exe)),
+                           cwd=ROOT, check=True, timeout=60, capture_output=True)
+            assert win_arm64_exe.read_bytes()[:2] == b"MZ"
+            print(f"  [ok] ll-dew-b Windows ARM64 PE32+ DAP executable cross-link passed ({win_arm64_exe.stat().st_size} B zero-CRT PE32+ .exe)")
+
+            mac_arm64_dir = work / "ll-dew-b-macos-arm64"
+            subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
+                            "--compiler", str(args.compiler), "--platform", "macos-aarch64",
+                            "--mode", "dap", "--emit-macos-objects", "--output", str(mac_arm64_dir)),
+                           cwd=ROOT, check=True, timeout=60, capture_output=True)
+            mac_arm64_objs = list(mac_arm64_dir.glob("*.obj"))
+            assert len(mac_arm64_objs) >= 4
+            print(f"  [ok] ll-dew-b macOS ARM64 Mach-O DAP object bundle passed ({len(mac_arm64_objs)} Mach-O objects, {sum(p.stat().st_size for p in mac_arm64_objs)} B)")
+
+            mac_x64_dir = work / "ll-dew-b-macos-x64"
+            subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
+                            "--compiler", str(args.compiler), "--platform", "macos-x86_64",
+                            "--mode", "dap", "--emit-macos-objects", "--output", str(mac_x64_dir)),
+                           cwd=ROOT, check=True, timeout=60, capture_output=True)
+            mac_x64_objs = list(mac_x64_dir.glob("*.obj"))
+            assert len(mac_x64_objs) >= 4
+            print(f"  [ok] ll-dew-b macOS x86-64 Mach-O DAP object bundle passed ({len(mac_x64_objs)} Mach-O objects, {sum(p.stat().st_size for p in mac_x64_objs)} B)")
         finally:
             probe_dbg.unlink(missing_ok=True)
             probe_opt.unlink(missing_ok=True)

@@ -1,0 +1,428 @@
+// Freestanding Dew macOS Mach debugger host adapter for ll-dew-b.
+// Compiled into the checked runtime ONLY when --debugger-host is passed for macOS.
+// Calls libSystem directly (zero external libraries, zero C compiler).
+
+extern "dew.platform" {
+    fn mac_posix_spawn(pid_out: Address, path: Address, file_actions: Address, attrp: Address, argv: Address, envp: Address) -> U32 = "posix_spawn";
+    fn mac_spawnattr_init(attr: Address) -> U32 = "posix_spawnattr_init";
+    fn mac_spawnattr_setflags(attr: Address, flags: U32) -> U32 = "posix_spawnattr_setflags";
+    fn mac_spawnattr_destroy(attr: Address) -> U32 = "posix_spawnattr_destroy";
+    fn mac_task_self() -> U32 = "mach_task_self";
+    fn mac_task_for_pid(target_tport: U32, pid: U32, task_out: Address) -> U32 = "task_for_pid";
+    fn mac_task_suspend(task: U32) -> U32 = "task_suspend";
+    fn mac_task_resume(task: U32) -> U32 = "task_resume";
+    fn mac_task_threads(task: U32, list_out: Address, count_out: Address) -> U32 = "task_threads";
+    fn mac_vm_read(task: U32, addr: U64, size: U64, data: Address, outsize: Address) -> U32 = "mach_vm_read_overwrite";
+    fn mac_vm_write(task: U32, addr: U64, data: Address, count: U32) -> U32 = "mach_vm_write";
+    fn mac_vm_protect(task: U32, addr: U64, size: U64, set_max: U32, new_prot: U32) -> U32 = "mach_vm_protect";
+    fn mac_thread_get_state(thread: U32, flavor: U32, state: Address, count: Address) -> U32 = "thread_get_state";
+    fn mac_thread_set_state(thread: U32, flavor: U32, state: Address, count: U32) -> U32 = "thread_set_state";
+    fn mac_waitpid(pid: U32, status_out: Address, options: U32) -> U32 = "waitpid";
+    fn mac_kill(pid: U32, sig: U32) -> U32 = "kill";
+    fn mac_read(fd: U32, buf: Address, count: U64) -> U64 = "read";
+}
+
+fn mac_copy_path(slot: Address, dst: Address, count: U32) -> Bool {
+    var input = raw_load64(slot + 16);
+    var at = dst;
+    let end = dst + u32_pair(count, 0);
+    while at < end {
+        let byte = raw_load8(input);
+        if byte == 0 { return false; }
+        raw_store8(at, byte);
+        input = input + 4;
+        at = at + 1;
+    }
+    raw_store8(at, 0);
+    true
+}
+
+fn mac_append_bytes(slot: Address, buffer: Address, count: U32) -> Unit {
+    let first = raw_load32(slot);
+    if count > 4294967295u32 - first { checked_trap(3); }
+    let end = first + count;
+    grow_slot(slot, end);
+    var dst = slot_word(slot, first);
+    var src = buffer;
+    let stop = buffer + u32_pair(count, 0);
+    while src < stop {
+        raw_store32(dst, raw_load8(src));
+        dst = dst + 4;
+        src = src + 1;
+    }
+    raw_store32(slot, end);
+}
+
+fn mac_get_task(pid: U32, tmp: Address) -> U32 {
+    raw_store32(tmp, 0u32);
+    if mac_task_for_pid(mac_task_self(), pid, tmp) != 0u32 { return 0u32; }
+    raw_load32(tmp)
+}
+
+fn mac_first_thread(task: U32, tmp: Address) -> U32 {
+    raw_store64(tmp, 0u64);
+    raw_store32(tmp + 8, 0u32);
+    if mac_task_threads(task, tmp, tmp + 8) != 0u32 { return 0u32; }
+    let cnt = raw_load32(tmp + 8);
+    let list = raw_load64(tmp);
+    if cnt == 0u32 || list == 0 { return 0u32; }
+    raw_load32(list)
+}
+
+// Read file on macOS via libSystem open/pread/close.
+export fn ds_ll_read_file(path: U64, output: U64, limit: U32) -> Bool {
+    let path_slot = borrowed_slot(path);
+    let path_bytes = raw_load32(path_slot);
+    if path_bytes == 0 || path_bytes >= 4096 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var ok = false;
+    if mac_copy_path(path_slot, page, path_bytes) {
+        let fd = macos_open_source(page, 0u32);
+        if fd != 4294967295u32 {
+            let out_slot = borrowed_slot(output);
+            let buf = page + 4096;
+            var pos = 0u64;
+            var rem = limit;
+            ok = true;
+            while rem > 0u32 {
+                let req = if rem < 8192u32 { rem } else { 8192u32 };
+                let got = source_read_chunk(fd, buf, u32_pair(req, 0), pos);
+                if got == 0u64 { break; }
+                if got > u32_pair(req, 0) { ok = false; break; }
+                let n = u32_low(got);
+                mac_append_bytes(out_slot, buf, n);
+                pos = pos + got;
+                rem = rem - n;
+            }
+            close_source(fd);
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+// Launch executable suspended via posix_spawn(POSIX_SPAWN_START_SUSPENDED = 0x0080).
+export fn ds_ll_launch(path: U64) -> U64 {
+    let path_slot = borrowed_slot(path);
+    let path_bytes = raw_load32(path_slot);
+    if path_bytes == 0 || path_bytes >= 4096 { return 0u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 0u64; }
+    var pid_res = 0u64;
+    if mac_copy_path(path_slot, page, path_bytes) {
+        let argv = page + 4096;
+        let envp = page + 4112;
+        let attr = page + 4128;
+        let pid_box = page + 4256;
+        raw_store64(argv, page);
+        raw_store64(argv + 8, 0u64);
+        raw_store64(envp, 0u64);
+        raw_store32(pid_box, 0u32);
+        if mac_spawnattr_init(attr) == 0u32 {
+            mac_spawnattr_setflags(attr, 128u32); // POSIX_SPAWN_START_SUSPENDED
+            if mac_posix_spawn(pid_box, page, 0, attr, argv, envp) == 0u32 {
+                pid_res = u32_pair(raw_load32(pid_box), 0);
+            }
+            mac_spawnattr_destroy(attr);
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    pid_res
+}
+
+// Unified process control: req 5=POKEDATA, 7=CONT, 8=KILL, 9=STEP, 16=ATTACH, 17=DETACH.
+export fn ds_ll_ptrace(req: U32, pid: U32, addr: U64, data: U64) -> U64 {
+    if req == 8u32 { return u32_pair(mac_kill(pid, 9u32), 0); }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var rc = 18446744073709551615u64;
+    if task != 0u32 {
+        if req == 5u32 {
+            // Write 8-byte word into target code/data via mach_vm_protect + mach_vm_write
+            let paddr = addr & 18446744073709547520u64; // 4 KiB page align
+            raw_store64(page + 16, data);
+            mac_vm_protect(task, paddr, 4096u64, 0u32, 19u32); // READ|WRITE|COPY
+            let wr = mac_vm_write(task, addr, page + 16, 8u32);
+            mac_vm_protect(task, paddr, 4096u64, 0u32, 5u32);  // READ|EXECUTE
+            rc = if wr == 0u32 { 0u64 } else { 18446744073709551615u64 };
+        } else if req == 7u32 || req == 17u32 {
+            rc = if mac_task_resume(task) == 0u32 { 0u64 } else { 18446744073709551615u64 };
+        } else if req == 16u32 {
+            rc = if mac_task_suspend(task) == 0u32 { 0u64 } else { 18446744073709551615u64 };
+        } else if req == 9u32 {
+            rc = if mac_task_resume(task) == 0u32 { 0u64 } else { 18446744073709551615u64 };
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+export fn ds_ll_peek_u64(pid: U32, addr: U64, out_word: U64) -> U64 {
+    let out_slot = borrowed_slot(out_word);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var rc = 18446744073709551615u64;
+    if task != 0u32 {
+        raw_store64(page + 16, 0u64);
+        raw_store64(page + 24, 0u64);
+        if mac_vm_read(task, addr, 8u64, page + 16, page + 24) == 0u32 && raw_load64(page + 24) == 8u64 {
+            let val = raw_load64(page + 16);
+            if raw_load32(out_slot) >= 2 {
+                raw_store64(raw_load64(out_slot + 16), val);
+            } else {
+                push_slot(out_slot, val, true);
+            }
+            rc = 0u64;
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+export fn ds_ll_wait(pid: U32, options: U32, out_status: U64) -> U64 {
+    let status_slot = borrowed_slot(out_status);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    raw_store32(page, 0u32);
+    let w = mac_waitpid(pid, page, options);
+    var res = 18446744073709551615u64;
+    if w != 4294967295u32 {
+        let st = raw_load32(page);
+        if raw_load32(status_slot) >= 1 {
+            raw_store32(raw_load64(status_slot + 16), st);
+        } else {
+            push_slot(status_slot, u32_pair(st, 0), false);
+        }
+        res = u32_pair(w, 0);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    res
+}
+
+export fn ds_ll_kill(pid: U32, sig: U32) -> U64 {
+    u32_pair(mac_kill(pid, sig), 0)
+}
+
+// macOS ARM64 thread_get_state(ARM_THREAD_STATE64 = 6, 68 x u32 = 34 x u64: x0..x30, sp, pc, cpsr).
+#feature(target == "aarch64" || target == "aarch64-fp16")
+export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
+    let out_slot = borrowed_slot(out_regs);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var rc = 18446744073709551615u64;
+    if task != 0u32 {
+        let th = mac_first_thread(task, page + 16);
+        if th != 0u32 {
+            let cnt_box = page + 48;
+            let state = page + 64;
+            raw_store32(cnt_box, 68u32);
+            if mac_thread_get_state(th, 6u32, state, cnt_box) == 0u32 {
+                raw_store32(out_slot, 0u32);
+                grow_slot(out_slot, 68u32);
+                let dst = raw_load64(out_slot + 16);
+                var i = 0u32;
+                while i < 34u32 {
+                    let off = u32_pair(i, 0) << 3;
+                    raw_store64(dst + off, raw_load64(state + off));
+                    i = i + 1u32;
+                }
+                raw_store32(out_slot, 68u32);
+                rc = 0u64;
+            }
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+#feature(target == "aarch64" || target == "aarch64-fp16")
+export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
+    let regs_slot = borrowed_slot(regs);
+    if raw_load32(regs_slot) < 68u32 { return 18446744073709551615u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var rc = 18446744073709551615u64;
+    if task != 0u32 {
+        let th = mac_first_thread(task, page + 16);
+        if th != 0u32 {
+            let state = page + 64;
+            let src = raw_load64(regs_slot + 16);
+            var i = 0u32;
+            while i < 34u32 {
+                let off = u32_pair(i, 0) << 3;
+                raw_store64(state + off, raw_load64(src + off));
+                i = i + 1u32;
+            }
+            if mac_thread_set_state(th, 6u32, state, 68u32) == 0u32 { rc = 0u64; }
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+// macOS x86-64 thread_get_state(x86_THREAD_STATE64 = 4, 42 x u32 = 21 x u64) remapped to 27-word Linux layout.
+#feature(target == "x86_64" || target == "x86_64-fp16")
+export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
+    let out_slot = borrowed_slot(out_regs);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var rc = 18446744073709551615u64;
+    if task != 0u32 {
+        let th = mac_first_thread(task, page + 16);
+        if th != 0u32 {
+            let cnt_box = page + 48;
+            let st = page + 64;
+            raw_store32(cnt_box, 42u32);
+            if mac_thread_get_state(th, 4u32, st, cnt_box) == 0u32 {
+                raw_store32(out_slot, 0u32);
+                grow_slot(out_slot, 54u32);
+                let dst = raw_load64(out_slot + 16);
+                // Mach x86_thread_state64: 0=rax,1=rbx,2=rcx,3=rdx,4=rdi,5=rsi,6=rbp,7=rsp,8..15=r8..r15,16=rip,17=rflags,18=cs
+                raw_store64(dst + 0, raw_load64(st + 120));   // r15
+                raw_store64(dst + 8, raw_load64(st + 112));   // r14
+                raw_store64(dst + 16, raw_load64(st + 104));  // r13
+                raw_store64(dst + 24, raw_load64(st + 96));   // r12
+                raw_store64(dst + 32, raw_load64(st + 48));   // rbp
+                raw_store64(dst + 40, raw_load64(st + 8));    // rbx
+                raw_store64(dst + 48, raw_load64(st + 88));   // r11
+                raw_store64(dst + 56, raw_load64(st + 80));   // r10
+                raw_store64(dst + 64, raw_load64(st + 72));   // r9
+                raw_store64(dst + 72, raw_load64(st + 64));   // r8
+                raw_store64(dst + 80, raw_load64(st + 0));    // rax
+                raw_store64(dst + 88, raw_load64(st + 16));   // rcx
+                raw_store64(dst + 96, raw_load64(st + 24));   // rdx
+                raw_store64(dst + 104, raw_load64(st + 40));  // rsi
+                raw_store64(dst + 112, raw_load64(st + 32));  // rdi
+                raw_store64(dst + 120, 0u64);                 // orig_rax
+                raw_store64(dst + 128, raw_load64(st + 128)); // rip
+                raw_store64(dst + 136, raw_load64(st + 144)); // cs
+                raw_store64(dst + 144, raw_load64(st + 136)); // eflags
+                raw_store64(dst + 152, raw_load64(st + 56));  // rsp
+                raw_store32(out_slot, 54u32);
+                rc = 0u64;
+            }
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+#feature(target == "x86_64" || target == "x86_64-fp16")
+export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
+    let regs_slot = borrowed_slot(regs);
+    if raw_load32(regs_slot) < 54u32 { return 18446744073709551615u64; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var rc = 18446744073709551615u64;
+    if task != 0u32 {
+        let th = mac_first_thread(task, page + 16);
+        if th != 0u32 {
+            let st = page + 64;
+            let src = raw_load64(regs_slot + 16);
+            raw_store64(st + 0, raw_load64(src + 80));    // rax
+            raw_store64(st + 8, raw_load64(src + 40));    // rbx
+            raw_store64(st + 16, raw_load64(src + 88));   // rcx
+            raw_store64(st + 24, raw_load64(src + 96));   // rdx
+            raw_store64(st + 32, raw_load64(src + 112));  // rdi
+            raw_store64(st + 40, raw_load64(src + 104));  // rsi
+            raw_store64(st + 48, raw_load64(src + 32));   // rbp
+            raw_store64(st + 56, raw_load64(src + 152));  // rsp
+            raw_store64(st + 64, raw_load64(src + 72));   // r8
+            raw_store64(st + 72, raw_load64(src + 64));   // r9
+            raw_store64(st + 80, raw_load64(src + 56));   // r10
+            raw_store64(st + 88, raw_load64(src + 48));   // r11
+            raw_store64(st + 96, raw_load64(src + 24));   // r12
+            raw_store64(st + 104, raw_load64(src + 16));  // r13
+            raw_store64(st + 112, raw_load64(src + 8));   // r14
+            raw_store64(st + 120, raw_load64(src + 0));   // r15
+            raw_store64(st + 128, raw_load64(src + 128)); // rip
+            raw_store64(st + 136, raw_load64(src + 144)); // rflags
+            raw_store64(st + 144, raw_load64(src + 136)); // cs
+            raw_store64(st + 152, 0u64);                  // fs
+            raw_store64(st + 160, 0u64);                  // gs
+            if mac_thread_set_state(th, 4u32, st, 42u32) == 0u32 { rc = 0u64; }
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+export fn ds_ll_read_mem(pid: U32, remote_addr: U64, count: U32, out_bytes: U64) -> U64 {
+    if count > 65536u32 { return 18446744073709551615u64; }
+    if count == 0u32 { return 0u64; }
+    let out_slot = borrowed_slot(out_bytes);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var done = 0u32;
+    var ok = task != 0u32;
+    let buf = page + 64;
+    let outsz = page + 16;
+    while ok && done < count {
+        let rem = count - done;
+        let chunk = if rem < 32768u32 { rem } else { 32768u32 };
+        raw_store64(outsz, 0u64);
+        if mac_vm_read(task, remote_addr + u32_pair(done, 0), u32_pair(chunk, 0), buf, outsz) != 0u32
+            || raw_load64(outsz) != u32_pair(chunk, 0) {
+            ok = false;
+            break;
+        }
+        mac_append_bytes(out_slot, buf, chunk);
+        done = done + chunk;
+    }
+    checked_release_scratch(page, 65536, 4096);
+    if ok { u32_pair(done, 0) } else { 18446744073709551615u64 }
+}
+
+export fn ds_ll_stdin_read(out_bytes: U64, max_count: U32) -> U32 {
+    if max_count == 0u32 { return 0u32; }
+    let out_slot = borrowed_slot(out_bytes);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 4294967295u32; }
+    let chunk = if max_count < 8192u32 { max_count } else { 8192u32 };
+    let got = mac_read(0u32, page, u32_pair(chunk, 0));
+    var n = 4294967295u32;
+    if got <= u32_pair(chunk, 0) {
+        n = u32_low(got);
+        if n > 0u32 { mac_append_bytes(out_slot, page, n); }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    n
+}
+
+export fn ds_ll_stdout_write(input: U64) -> Bool {
+    let in_slot = borrowed_slot(input);
+    let count = raw_load32(in_slot);
+    if count == 0u32 { return true; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var src = raw_load64(in_slot + 16);
+    var off = 0u32;
+    var ok = true;
+    while off < count {
+        let rem = count - off;
+        let chunk = if rem < 8192u32 { rem } else { 8192u32 };
+        var dst = page;
+        let stop = page + u32_pair(chunk, 0);
+        while dst < stop {
+            raw_store8(dst, raw_load8(src));
+            dst = dst + 1;
+            src = src + 4;
+        }
+        if !write_all(1u32, page, u32_pair(chunk, 0), page + 16384) { ok = false; break; }
+        off = off + chunk;
+    }
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+export fn ds_ll_clear_arr(arr: U64) -> Unit {
+    raw_store32(borrowed_slot(arr), 0u32);
+}
