@@ -20,6 +20,7 @@ from build_self_host import combined_source, source_files
 from check_self_host_native import (
     CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_source_files, fixture_profile,
 )
+from link_native import object_sections
 from package_source_fixture import prepare_package
 from self_host_matrix import native_host_arch, native_host_os
 
@@ -230,6 +231,20 @@ def check_tape_cache(compiler, runner, directory, engine):
             assert status == 70 and reason in diagnostic.read_bytes(), (mode, status, diagnostic.read_bytes())
 
 
+def check_native_branch_fusion(compiler, directory):
+    source = directory / "branch.dew"
+    artifact = directory / "branch.o"
+    for ty, condition in (("I64", 0x8D), ("U64", 0x83)):  # jge, jae
+        source.write_text(
+            'freestanding;\nextern "dew.platform" { fn edge(x:U64)->U64 = "edge"; }\n'
+            f'export fn guard(a:{ty}, b:{ty})->U64 {{ if a < b {{ return edge(7); }}; 9 }}\n'
+        )
+        native_output(compiler, source, artifact, ("-Dtarget=x86_64", "-Dos=linux"))
+        _, text = object_sections(artifact.read_bytes(), 62)[".text"]
+        # cmp rax,rcx immediately followed by the branch that skips the call.
+        assert bytes((0x48, 0x39, 0xC8, 0x0F, condition)) in text, f"unfused {ty} guard"
+
+
 def check_tape_dce(compiler, runner, directory):
     source = directory / "tape-dce.dew"
     source.write_bytes((ROOT / "fixtures" / source.name).read_bytes())
@@ -388,6 +403,7 @@ def check(compiler, fixtures, output):
             raise RuntimeError(f"WASI preopen escape produced status {status} and {message!r}")
         check_package(compiler, fixtures, run, directory)
         check_projection_dce(compiler, run, directory)
+        check_native_branch_fusion(compiler, directory)
         check_tape_dce(compiler, run, directory)
         check_tape_cache(compiler, run, directory, engine)
 
