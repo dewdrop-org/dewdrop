@@ -102,7 +102,33 @@ check-bootstrap: build
     {{ quote(PYTHON) }} scripts/check_bootstrap.py --goose {{ quote(GOOSE) }}
 
 self-host: build
-    {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output={{ quote(SELF_HOST_EXE) }}
+    stamp="$output.self-host-stamp"
+    stamp_tmp="$stamp.tmp"
+    spec="{{ SELF_HOST_PLATFORM }}|$output"
+    if [[ -x "$output" && -f "$stamp" && "$(command cat "$stamp")" == "$spec" ]]; then
+        outdated=false
+        for source in justfile build/dewdrop \
+            scripts/build_self_host.py scripts/link_native.py scripts/native_link.py \
+            scripts/checked_runtime.py scripts/link_checked_desktop.py \
+            scripts/debug_runtime_layout.py scripts/dwarf_elf.py scripts/dwarf_macho.py \
+            scripts/codeview.py scripts/windows_unwind.py scripts/package_link.py \
+            scripts/compiler_test_command.py scripts/self_host_matrix.py; do
+            if [[ -e "$source" && "$source" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]] && [[ -n "$(find self_host runtime -newer "$output" -print -quit)" ]]; then
+            outdated=true
+        fi
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
+    {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} "$output"
+    printf '%s\n' "$spec" > "$stamp_tmp"
+    mv "$stamp_tmp" "$stamp"
 
 # Run top-level Dew tests from the supplied package sources.
 [positional-arguments]

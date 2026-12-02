@@ -1,6 +1,7 @@
 """Check scoped tasks on native hosts and the serial WASI backend."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
@@ -214,38 +215,60 @@ def check(args, directory):
 
     sources = task_sources(directory)
     host = f"{native_host_os()}-{native_host_arch()}"
-    for target in args.native_target or NATIVE_TARGETS:
-        stage_mac = target.startswith("macos-") and native_host_os() != "macos" and args.macos_sdk is None
-        build_native(args, directory / target, target, sources, stage_mac=stage_mac)
-        if target == host:
-            verify_native(directory / target, target)
-        elif target == "linux-aarch64" and native_host_os() == "linux" and args.qemu_aarch64:
-            verify_native(directory / target, target, (args.qemu_aarch64,))
-        elif target == "linux-riscv64" and native_host_os() == "linux" and args.qemu_riscv64:
-            verify_native(directory / target, target,
-                          (args.qemu_riscv64, "-cpu", "rv64,v=true,vext_spec=v1.0,vlen=128,elen=64"))
-        elif target == "windows-x86_64" and args.wine:
-            verify_native(directory / target, target, (args.wine,))
-        elif stage_mac:
-            print(f"{target}: compiled Mach-O task objects. Linking requires --macos-sdk or macOS.")
-        else:
-            print(f"{target}: linked task fixtures, overlap probes and 64-record probe")
-    check_wasi(args, directory, ((source, expected) for source, (_, expected, _) in zip(sources, TASK_CASES, strict=True)))
+    targets = tuple(args.native_target or NATIVE_TARGETS)
+    stage_flags = {
+        target: target.startswith("macos-") and native_host_os() != "macos" and args.macos_sdk is None
+        for target in targets
+    }
+    workers = min(len(targets) + 1, max(1, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        build_futures = {
+            target: pool.submit(build_native, args, directory / target, target, sources,
+                                stage_mac=stage_flags[target])
+            for target in targets
+        }
+        wasi_future = pool.submit(
+            check_wasi, args, directory,
+            tuple((source, expected) for source, (_, expected, _) in zip(sources, TASK_CASES, strict=True))
+        )
+        for target in targets:
+            build_futures[target].result()
+            if target == host:
+                verify_native(directory / target, target)
+            elif target == "linux-aarch64" and native_host_os() == "linux" and args.qemu_aarch64:
+                verify_native(directory / target, target, (args.qemu_aarch64,))
+            elif target == "linux-riscv64" and native_host_os() == "linux" and args.qemu_riscv64:
+                verify_native(directory / target, target,
+                              (args.qemu_riscv64, "-cpu", "rv64,v=true,vext_spec=v1.0,vlen=128,elen=64"))
+            elif target == "windows-x86_64" and args.wine:
+                verify_native(directory / target, target, (args.wine,))
+            elif stage_flags[target]:
+                print(f"{target}: compiled Mach-O task objects. Linking requires --macos-sdk or macOS.")
+            else:
+                print(f"{target}: linked task fixtures, overlap probes and 64-record probe")
+        wasi_future.result()
     print("WASI serial task fixtures and task diagnostics passed")
 
 
 def build_desktop(args):
-    targets = args.native_target or DESKTOP_TARGETS
+    targets = tuple(args.native_target or DESKTOP_TARGETS)
     if any(target not in DESKTOP_TARGETS for target in targets):
         raise ValueError("--build-desktop requires macOS or Windows targets")
     output = args.build_desktop.resolve()
     output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="dewdrop-task-sources-") as scratch:
         sources = task_sources(Path(scratch))
-        for target in targets:
-            stage_mac = target.startswith("macos-")
-            build_native(args, output / target, target, sources, stage_mac=stage_mac)
-            print(f"{target}: {'compiled Mach-O objects' if stage_mac else 'linked PE executables'}")
+        workers = min(len(targets), max(1, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (target, target.startswith("macos-"),
+                 pool.submit(build_native, args, output / target, target, sources,
+                             stage_mac=target.startswith("macos-")))
+                for target in targets
+            ]
+            for target, stage_mac, future in futures:
+                future.result()
+                print(f"{target}: {'compiled Mach-O objects' if stage_mac else 'linked PE executables'}")
 
 
 def verify_desktop(args):

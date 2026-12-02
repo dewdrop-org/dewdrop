@@ -1,5 +1,6 @@
 """Translate and link the freestanding Dew checked runtime for desktop hosts."""
 
+import hashlib
 import os
 import platform
 from pathlib import Path
@@ -13,6 +14,16 @@ from debug_runtime_layout import MUTATION_ENTRIES, assembly_constants, write_mut
 from dwarf_elf import DebugElf
 from native_link import CALLBACK_HOST, C_FLAGS
 
+_DESKTOP_TRANSLATOR_FILES = (
+    Path(__file__),
+    ROOT / "scripts" / "link_native.py",
+    ROOT / "scripts" / "debug_runtime_layout.py",
+    ROOT / "scripts" / "dwarf_elf.py",
+    ROOT / "scripts" / "dwarf_macho.py",
+    ROOT / "scripts" / "codeview.py",
+    ROOT / "scripts" / "windows_unwind.py",
+)
+
 
 def add_desktop_options(parser):
     parser.add_argument("--macos-sdk", type=Path, help="use this macOS SDK for a Dew desktop link")
@@ -24,6 +35,45 @@ def command(*args, **kwargs):
     return subprocess.run(args, cwd=ROOT, check=True, **kwargs)
 
 
+def _desktop_runtime_object(args, work, runtime, arch, host, triple, defines, translate, *, inspect):
+    machine = 62 if arch == "x86_64" else 183
+    digest = hashlib.sha256()
+    digest.update(runtime.name.encode("utf-8"))
+    digest.update(b"\0" + triple.encode("utf-8"))
+    stable_defines = [flag for flag in defines if not flag.startswith("-I")]
+    digest.update(b"\0" + "\0".join(stable_defines).encode("utf-8"))
+    digest.update(b"\0" + (b"inspect" if inspect else b"plain"))
+    clang_bin = shutil.which(args.clang) or str(args.clang)
+    digest.update(b"\0" + os.fsencode(clang_bin))
+    clang_path = Path(clang_bin)
+    if clang_path.is_file():
+        stat = clang_path.stat()
+        digest.update(f"\0{stat.st_size}:{stat.st_mtime_ns}".encode("ascii"))
+    for path in _DESKTOP_TRANSLATOR_FILES:
+        digest.update(b"\0" + path.read_bytes())
+    cached = runtime.parent / f"desktop-rt-{host}-{arch}-{digest.hexdigest()}.obj"
+    if not cached.is_file():
+        runtime_data = runtime.read_bytes()
+        if inspect:
+            elf = DebugElf(runtime_data)
+            elf.wrap_functions((*MUTATION_ENTRIES, "dd_main"))
+            runtime_data = elf.extend({})
+        runtime_source = work / "runtime.S"
+        runtime_source.write_text("\n".join(translate(
+            runtime_data, machine, host, runtime_unit=True)) + "\n", encoding="utf-8")
+        with tempfile.NamedTemporaryFile(prefix=f"desktop-rt-{host}-{arch}-", suffix=".obj",
+                                         dir=runtime.parent, delete=False) as pending:
+            tmp_obj = Path(pending.name)
+        try:
+            command(args.clang, f"--target={triple}", *defines, "-c", runtime_source, "-o", tmp_obj)
+            os.replace(tmp_obj, cached)
+        finally:
+            tmp_obj.unlink(missing_ok=True)
+    runtime_obj = work / "runtime.obj"
+    shutil.copy2(cached, runtime_obj)
+    return runtime_obj
+
+
 def desktop_objects(args, work, arch, artifact, translate, *, tasks=False):
     host = args.platform.split("-", 1)[0]
     macho = host == "macos"
@@ -31,20 +81,12 @@ def desktop_objects(args, work, arch, artifact, translate, *, tasks=False):
     triple = f"{arch}-apple-macos12" if macho else f"{arch}-windows-gnu"
     runtime = compile_checked(args, work, arch, host, tasks=tasks)
     inspect = getattr(args, "native_debug_inspect", False)
-    runtime_data = runtime.read_bytes()
-    if inspect:
-        elf = DebugElf(runtime_data)
-        elf.wrap_functions((*MUTATION_ENTRIES, "dd_main"))
-        runtime_data = elf.extend({})
     program_source = work / "program.S"
     program_source.write_text("\n".join(translate(
         artifact.read_bytes(), machine, host, args.fixture_host, args.compiler_host)) + "\n",
         encoding="utf-8")
-    runtime_source = work / "runtime.S"
-    runtime_source.write_text("\n".join(translate(
-        runtime_data, machine, host, runtime_unit=True)) + "\n", encoding="utf-8")
     storage = native_storage(work, host, compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)
-    sources = [program_source, runtime_source, storage,
+    sources = [program_source, storage,
                CHECKED / "desktop_entry.S", ROOT / "runtime" / "bridge.S"]
     if not macho:
         sources.append(FOUNDATION / "windows_abi.S")
@@ -65,13 +107,18 @@ def desktop_objects(args, work, arch, artifact, translate, *, tasks=False):
         write_mutation_wrappers(work, desktop=host)
         defines.extend((f"-I{work}", *assembly_constants()))
         sources.append(CHECKED / "desktop_debug.S")
+    runtime_obj = _desktop_runtime_object(
+        args, work, runtime, arch, host, triple, defines, translate, inspect=inspect
+    )
     objects = []
-    for source in sources:
+    for index, source in enumerate(sources):
         obj = work / f"{source.stem}.obj"
         flags = C_FLAGS if source.suffix == ".c" else ()
         command(args.clang, f"--target={triple}", *defines, *flags,
                 "-c", source, "-o", obj)
         objects.append(obj)
+        if index == 0:
+            objects.append(runtime_obj)
     return objects
 
 
