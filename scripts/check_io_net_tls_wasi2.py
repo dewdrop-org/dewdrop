@@ -1,0 +1,177 @@
+"""End-to-end verification for Zig-style streams, sync FS, TCP/UDP sockets, WASI 0.2, and host TLS."""
+
+from contextlib import contextmanager
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+
+from native_link import check_freestanding
+
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPILER = ROOT / "build" / "dewdrop-dew"
+
+
+def run(argv, status=0, **kwargs):
+    result = subprocess.run(argv, **kwargs)
+    if result.returncode != status:
+        raise RuntimeError(f"{argv} returned {result.returncode}, expected {status}")
+    return result
+
+
+@contextmanager
+def tls_server(work: Path):
+    cert = work / "test_ca.pem"
+    key = work / "test_key.pem"
+    run((
+        "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-keyout", key, "-out", cert, "-days", "1", "-nodes",
+        "-subj", "/CN=127.0.0.1",
+        "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+    ), capture_output=True)
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+    ctx.set_alpn_protocols(["http/1.1"])
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw_listener:
+        raw_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        raw_listener.bind(("127.0.0.1", 0))
+        raw_listener.listen(8)
+        raw_listener.settimeout(15)
+        port = raw_listener.getsockname()[1]
+        errors = []
+        stop = threading.Event()
+
+        def serve():
+            served = 0
+            while not stop.is_set() and served < 6:
+                try:
+                    peer, _ = raw_listener.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with peer:
+                    peer.settimeout(5)
+                    try:
+                        with ctx.wrap_socket(peer, server_side=True) as tls_peer:
+                            data = tls_peer.recv(4096)
+                            if b"GET /chunked" in data:
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    b"Transfer-Encoding: chunked\r\n"
+                                    b"Connection: close\r\n\r\n"
+                                    b"6;ext=1\r\nhello-\r\n"
+                                    b"8\r\nchunked!\r\n"
+                                    b"0\r\nX-Trailer: ok\r\n\r\n"
+                                )
+                            elif b"GET /truncated" in data:
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    b"Content-Length: 20\r\n"
+                                    b"Connection: close\r\n\r\n"
+                                    b"short"
+                                )
+                            elif b"GET /hello" in data:
+                                body = b"hello-over-tls"
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                                    + body
+                                )
+                            else:
+                                body = b"ok-stream"
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                                    + body
+                                )
+                            tls_peer.sendall(resp)
+                            served += 1
+                    except ssl.SSLError:
+                        # Expected when the client rejects the untrusted self-signed cert.
+                        served += 1
+                    except OSError as exc:
+                        errors.append(exc)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            yield port
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+            if errors:
+                raise RuntimeError(f"TLS server errors: {errors}")
+
+
+def main():
+    # 1. Zig-style streams + sync FS on Linux x86-64, WASI Preview 1, and pure WASI 0.2
+    io_fs = (
+        str(ROOT / "fixtures/stdlib/tests/io_fs_test.dew"),
+        str(ROOT / "stdlib/types.dew"),
+        str(ROOT / "stdlib/bytes.dew"),
+        str(ROOT / "stdlib/io.dew"),
+        str(ROOT / "stdlib/fs.dew"),
+    )
+    for flags in ((), ("-Dtarget=wasm32-wasi",), ("-Dtarget=wasm32-wasip2",)):
+        run((sys.executable, str(ROOT / "dew"), "test", *flags, *io_fs), cwd=ROOT)
+    print("io + fs tests passed on Linux x86-64, WASI Preview 1, and WASI 0.2", flush=True)
+
+    # 2. IPv4/IPv6 TCP + UDP sockets on Linux x86-64 and pure WASI 0.2
+    sockets_suite = (
+        str(ROOT / "fixtures/stdlib/tests/sockets_test.dew"),
+        str(ROOT / "stdlib/types.dew"),
+        str(ROOT / "stdlib/bytes.dew"),
+        str(ROOT / "stdlib/io.dew"),
+        str(ROOT / "stdlib/sockets.dew"),
+    )
+    for flags in ((), ("-Dtarget=wasm32-wasip2",)):
+        run((sys.executable, str(ROOT / "dew"), "test", *flags, *sockets_suite), cwd=ROOT)
+    print("IPv4/IPv6 TCP + UDP socket tests passed on Linux x86-64 and WASI 0.2", flush=True)
+
+    # 3. Verify non-TLS Linux binary stays 100% static and zero-libc
+    with tempfile.TemporaryDirectory(prefix="dewdrop-tls-") as directory:
+        work = Path(directory)
+        probe_src = work / "static_probe.dew"
+        probe_src.write_text("pub fn main() -> I32 { 42 }\n")
+        probe_obj = work / "static_probe.o"
+        probe_bin = work / "static_probe"
+        with probe_obj.open("wb") as out:
+            run((str(COMPILER), "-Dtarget=x86_64", str(probe_src)), stdout=out)
+        run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(probe_obj), str(probe_bin)))
+        elf_headers = run(("readelf", "-lW", str(probe_bin)), capture_output=True).stdout
+        symbols = run(("readelf", "-sW", str(probe_bin)), capture_output=True).stdout
+        check_freestanding(elf_headers, symbols)
+        run((str(probe_bin),), status=42)
+        print("non-TLS Linux binary verified 100% static and zero-libc", flush=True)
+
+        # 4. Real end-to-end host TLS 1.3 + X.509 CA verification + ALPN + streaming HTTPS
+        with tls_server(work) as port:
+            tls_src = work / "tls_https.dew"
+            tls_src.write_text(
+                (ROOT / "fixtures/stdlib/tests/tls_https.dew").read_text().replace("TLS_TEST_PORT", str(port))
+            )
+            tls_obj = work / "tls_https.o"
+            tls_bin = work / "tls_https"
+            with tls_obj.open("wb") as out:
+                run((
+                    str(COMPILER), "-Dtarget=x86_64", str(tls_src),
+                    str(ROOT / "stdlib/types.dew"),
+                    str(ROOT / "stdlib/bytes.dew"),
+                    str(ROOT / "stdlib/io.dew"),
+                    str(ROOT / "stdlib/fs.dew"),
+                    str(ROOT / "stdlib/tls.dew"),
+                ), stdout=out)
+            run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(tls_obj), str(tls_bin)))
+            run((str(tls_bin),), status=42, cwd=work, timeout=15)
+            print("Linux host OpenSSL TLS 1.3 (cert verify reject + custom CA + ALPN + streaming HTTPS) passed!", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -38,8 +38,8 @@ def assemble_linux(clang, target, work, sources, *, flags=()):
     return objects
 
 
-def linux_objects(args, work, target, *, tasks=False):
-    runtime = compile_checked(args, work, target, "linux", tasks=tasks)
+def linux_objects(args, work, target, *, tasks=False, host_tls=False):
+    runtime = compile_checked(args, work, target, "linux", host_tls=host_tls, tasks=tasks)
     inspect = getattr(args, "native_debug_inspect", False)
     if getattr(args, "native_debug_info", "none") != "none":
         output = work / "runtime-debug.o"
@@ -58,12 +58,21 @@ def linux_objects(args, work, target, *, tasks=False):
     if tasks:
         sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
     flags = ("-DDEW_DEBUG_UNWIND",) if getattr(args, "native_debug_info", "none") != "none" else ()
+    if host_tls:
+        flags += ("-DDEW_HOST_LIBC",)
     if inspect:
         write_mutation_wrappers(work)
         flags += ("-DDEW_DEBUG_INSPECT", f"-I{work}", *assembly_constants())
         inspection = "debug_inspect" if target == "x86_64" else f"debug_inspect_{target}"
         sources.append(f"runtime/linux/{inspection}.S")
-    return [runtime, *assemble_linux(args.clang, target, work, sources, flags=flags)]
+    objs = [runtime, *assemble_linux(args.clang, target, work, sources, flags=flags)]
+    if host_tls:
+        tls_obj = work / f"{target}-tls_linux_openssl.o"
+        subprocess.run((args.clang, f"--target={target}-linux-gnu", "-std=c11", "-O2",
+                        "-Wall", "-Wextra", "-Werror", "-c",
+                        "runtime/checked/tls_linux_openssl.c", "-o", tls_obj), cwd=ROOT, check=True)
+        objs.append(tls_obj)
+    return objs
 
 
 def check_freestanding(elf_headers, symbols):

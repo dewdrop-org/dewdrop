@@ -1,0 +1,336 @@
+// Host-supported TLS streams and streaming HTTPS helper.
+// Requires stdlib/types.dew, stdlib/bytes.dew, and stdlib/io.dew.
+//
+// On Linux, linking a program that uses stdlib/tls.dew automatically selects
+// the host OpenSSL provider (system libssl/libcrypto + CA trust store).
+// Programs that do not import stdlib/tls.dew remain 100% static and zero-libc.
+
+pub struct TlsStream {
+    handle: U32
+}
+
+extern "rt" {
+    fn rt_tls_supported() -> Bool = "ds_tls_supported"
+    fn rt_tls_connect(host: Ref<Array<U8>>, port: U32, flags: U32, ca_pem: Ref<Array<U8>>, alpn: Ref<Array<U8>>) -> I64 = "ds_tls_connect"
+    fn rt_tls_read(handle: U32, out: Ref<Array<U8>>, max_bytes: U32) -> I32 = "ds_tls_read"
+    fn rt_tls_write(handle: U32, data: Ref<Array<U8>>) -> I32 = "ds_tls_write"
+    fn rt_tls_shutdown(handle: U32) -> I32 = "ds_tls_shutdown"
+    fn rt_tls_alpn(handle: U32, out: Ref<Array<U8>>) -> I32 = "ds_tls_alpn"
+    fn rt_tls_close(handle: U32) -> I32 = "ds_tls_close"
+}
+
+pub fn tls_supported() -> Bool { rt_tls_supported() }
+
+pub fn tls_connect_custom(host: String, port: U32, flags: U32, ca_pem: Ref<Array<U8>>, alpn: String) -> Result<TlsStream, IoError> {
+    if host == null || host.len == 0 || host.len > 253 { return Result::Err(IoError::InvalidData); }
+    let host_bytes: Array<U8> = [];
+    bytes_append_string(&host_bytes, host);
+    let alpn_bytes: Array<U8> = [];
+    if alpn != null && alpn.len > 0 { bytes_append_string(&alpn_bytes, alpn); }
+    let res = rt_tls_connect(&host_bytes, port, flags, ca_pem, &alpn_bytes);
+    if res < 0i64 { return Result::Err(io_error_from_code(io_neg_i64_to_i32(res))); }
+    Result::Ok(TlsStream::{ handle: u32_low(io_nonneg_to_u64(res)) })
+}
+
+// Connect with strict peer certificate & hostname verification against the host CA store.
+pub fn tls_connect(host: String, port: U32) -> Result<TlsStream, IoError> {
+    let empty_ca: Array<U8> = [];
+    tls_connect_custom(host, port, 1u32, &empty_ca, null)
+}
+
+// Connect with strict peer certificate & hostname verification against custom PEM CA certificates and optional ALPN.
+pub fn tls_connect_with_ca(host: String, port: U32, ca_pem: Ref<Array<U8>>, alpn: String) -> Result<TlsStream, IoError> {
+    tls_connect_custom(host, port, 1u32, ca_pem, alpn)
+}
+
+// Connect without certificate verification (explicit opt-in for local testing only).
+pub fn tls_connect_insecure(host: String, port: U32) -> Result<TlsStream, IoError> {
+    let empty_ca: Array<U8> = [];
+    tls_connect_custom(host, port, 2u32, &empty_ca, null)
+}
+
+pub fn tls_read(stream: TlsStream, out: Ref<Array<U8>>, max_bytes: U32) -> Result<U32, IoError> {
+    io_count_result(rt_tls_read(stream.handle, out, max_bytes))
+}
+
+pub fn tls_write(stream: TlsStream, data: Ref<Array<U8>>) -> Result<U32, IoError> {
+    io_count_result(rt_tls_write(stream.handle, data))
+}
+
+pub fn tls_shutdown(stream: TlsStream) -> Result<Bool, IoError> {
+    io_unit_result(rt_tls_shutdown(stream.handle))
+}
+
+pub fn tls_alpn(stream: TlsStream, out: Ref<Array<U8>>) -> Result<U32, IoError> {
+    io_count_result(rt_tls_alpn(stream.handle, out))
+}
+
+pub fn tls_close(stream: TlsStream) -> Result<Bool, IoError> {
+    io_unit_result(rt_tls_close(stream.handle))
+}
+
+// First-class Zig-style stream adapters for TlsStream
+pub fn tls_reader_with_cap(stream: TlsStream, buf_cap: U32) -> Reader {
+    reader_from_tls_handle(stream.handle, buf_cap)
+}
+pub fn tls_reader(stream: TlsStream) -> Reader { tls_reader_with_cap(stream, 4096) }
+
+pub fn tls_writer_with_cap(stream: TlsStream, buf_cap: U32) -> Writer {
+    writer_to_tls_handle(stream.handle, buf_cap)
+}
+pub fn tls_writer(stream: TlsStream) -> Writer { tls_writer_with_cap(stream, 4096) }
+
+// ============================================================================
+// Pure-Dew streaming HTTPS/1.1 GET built on TlsStream + Reader/Writer
+// Handles Content-Length (rejecting truncated bodies), Transfer-Encoding: chunked,
+// bodyless 204/304 responses, and Connection: close framing.
+// ============================================================================
+
+fn tls_ascii_lower(b: U8) -> U8 {
+    let v = u32_from_u8(b);
+    if v >= 65u32 && v <= 90u32 { io_u8_from_u32(v + 32u32) } else { b }
+}
+
+fn tls_trim_cr_len(line: Ref<Array<U8>>) -> U32 {
+    if line.length > 0u32 && line[line.length - 1u32] == 13u8 { line.length - 1u32 } else { line.length }
+}
+
+fn tls_header_name_eq(line: Ref<Array<U8>>, colon: U32, expected: String) -> Bool {
+    if colon != expected.len { return false; }
+    var i = 0u32;
+    while i < colon {
+        if tls_ascii_lower(line[i]) != expected[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn tls_parse_dec_u64(line: Ref<Array<U8>>, first: U32, stop: U32) -> Option<U64> {
+    var start = first;
+    var end = stop;
+    while start < end && (line[start] == 32u8 || line[start] == 9u8) { start = start + 1; }
+    while end > start && (line[end - 1u32] == 32u8 || line[end - 1u32] == 9u8) { end = end - 1; }
+    if start == end { return Option::None; }
+    var val = 0u64;
+    var i = start;
+    while i < end {
+        let b = u32_from_u8(line[i]);
+        if b < 48u32 || b > 57u32 { return Option::None; }
+        let d = u32_pair(b - 48u32, 0u32);
+        if val > 1844674407370955161u64 || (val == 1844674407370955161u64 && d > 5u64) {
+            return Option::None;
+        }
+        val = val * 10u64 + d;
+        i = i + 1;
+    }
+    Option::Some(val)
+}
+
+fn tls_value_has_chunked(line: Ref<Array<U8>>, first: U32, stop: U32) -> Bool {
+    // Case-insensitive search for "chunked" token inside Transfer-Encoding header value.
+    let needle = "chunked";
+    if stop < first || stop - first < needle.len { return false; }
+    var i = first;
+    while i + needle.len <= stop {
+        var matched = true;
+        var j = 0u32;
+        while j < needle.len {
+            if tls_ascii_lower(line[i + j]) != needle[j] { matched = false; break; }
+            j = j + 1;
+        }
+        if matched { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+fn tls_parse_http_status(line: Ref<Array<U8>>) -> U32 {
+    if line.length < 12u32 { return 0u32; }
+    if line[0] != 72u8 || line[1] != 84u8 || line[2] != 84u8 || line[3] != 80u8 || line[4] != 47u8 { return 0u32; }
+    let d0 = u32_from_u8(line[9]);
+    let d1 = u32_from_u8(line[10]);
+    let d2 = u32_from_u8(line[11]);
+    if d0 < 48u32 || d0 > 57u32 || d1 < 48u32 || d1 > 57u32 || d2 < 48u32 || d2 > 57u32 { return 0u32; }
+    (d0 - 48u32) * 100u32 + (d1 - 48u32) * 10u32 + (d2 - 48u32)
+}
+
+// Framing state stored in caller's Array<U64>[2]:
+//   [0] = flags (bit0 = has_content_length, bit1 = is_chunked)
+//   [1] = content_length
+// Returns: 0 = end of headers, 1 = parsed header, 2 = invalid/EOF
+fn tls_parse_one_header_line(r: Ref<Array<U64>>, framing: Ref<Array<U64>>) -> U32 {
+    let line: Array<U8> = [];
+    match reader_take_delimiter_exclusive(r, 10u8, &line, 8192u32) {
+        Ok(opt) => match opt {
+            Some(_) => {
+                let len = tls_trim_cr_len(&line);
+                if len == 0u32 { return 0u32; }
+                var colon = 0u32;
+                while colon < len && line[colon] != 58u8 { colon = colon + 1; }
+                if colon == 0u32 || colon == len { return 2u32; }
+                if tls_header_name_eq(&line, colon, "content-length") {
+                    match tls_parse_dec_u64(&line, colon + 1u32, len) {
+                        Some(cl) => {
+                            let flags = framing[0];
+                            if (flags & 1u64) != 0u64 && framing[1] != cl { return 2u32; }
+                            framing[0] = flags | 1u64;
+                            framing[1] = cl;
+                        }
+                        None => { return 2u32; }
+                    }
+                } else if tls_header_name_eq(&line, colon, "transfer-encoding") {
+                    if tls_value_has_chunked(&line, colon + 1u32, len) {
+                        framing[0] = framing[0] | 2u64;
+                    }
+                }
+                1u32
+            }
+            None => 2u32
+        }
+        Err(_) => 2u32
+    }
+}
+
+fn tls_parse_http_headers(r: Ref<Array<U64>>, framing: Ref<Array<U64>>) -> Bool {
+    var count = 0u32;
+    while count < 128u32 {
+        let step = tls_parse_one_header_line(r, framing);
+        if step == 0u32 { return true; }
+        if step == 2u32 { return false; }
+        count = count + 1;
+    }
+    false
+}
+
+fn tls_parse_chunk_size(line: Ref<Array<U8>>) -> Option<U32> {
+    let len = tls_trim_cr_len(line);
+    var end = 0u32;
+    while end < len && line[end] != 59u8 && line[end] != 32u8 && line[end] != 9u8 { end = end + 1; }
+    if end == 0u32 { return Option::None; }
+    var val = 0u64;
+    var i = 0u32;
+    while i < end {
+        let b = u32_from_u8(line[i]);
+        let digit = if b >= 48u32 && b <= 57u32 { b - 48u32 }
+            else if b >= 97u32 && b <= 102u32 { b - 87u32 }
+            else if b >= 65u32 && b <= 70u32 { b - 55u32 }
+            else { return Option::None; };
+        if val > 268435455u64 { return Option::None; }
+        val = (val << 4) | u32_pair(digit, 0u32);
+        i = i + 1;
+    }
+    Option::Some(u32_low(val))
+}
+
+fn tls_read_chunk_size_line(r: Ref<Array<U64>>) -> Result<U32, IoError> {
+    let line: Array<U8> = [];
+    match reader_take_delimiter_exclusive(r, 10u8, &line, 1024u32) {
+        Ok(opt) => match opt {
+            Some(_) => match tls_parse_chunk_size(&line) {
+                Some(sz) => Result::Ok(sz)
+                None => Result::Err(IoError::InvalidData)
+            }
+            None => Result::Err(IoError::UnexpectedEof)
+        }
+        Err(e) => Result::Err(e)
+    }
+}
+
+fn tls_expect_crlf(r: Ref<Array<U64>>) -> Result<Bool, IoError> {
+    let crlf: Array<U8> = [];
+    match reader_read_exact(r, &crlf, 2u32) {
+        Ok(_) => if crlf[0] == 13u8 && crlf[1] == 10u8 { Result::Ok(true) } else { Result::Err(IoError::InvalidData) }
+        Err(e) => Result::Err(e)
+    }
+}
+
+fn tls_skip_chunk_trailers(r: Ref<Array<U64>>) -> Result<Bool, IoError> {
+    let dummy: Array<U64> = [0u64, 0u64];
+    if tls_parse_http_headers(r, &dummy) { Result::Ok(true) } else { Result::Err(IoError::InvalidData) }
+}
+
+fn tls_read_chunked_body(r: Ref<Array<U64>>, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
+    var total = 0u32;
+    while true {
+        let chunk_len = match tls_read_chunk_size_line(r) {
+            Ok(n) => n
+            Err(e) => { return Result::Err(e); }
+        };
+        if chunk_len == 0u32 {
+            match tls_skip_chunk_trailers(r) {
+                Ok(_) => { return Result::Ok(total); }
+                Err(e) => { return Result::Err(e); }
+            }
+        }
+        if chunk_len > max_body - total { return Result::Err(IoError::LimitExceeded); }
+        match reader_read_exact(r, body_out, chunk_len) {
+            Ok(_) => {}
+            Err(e) => { return Result::Err(e); }
+        }
+        match tls_expect_crlf(r) {
+            Ok(_) => {}
+            Err(e) => { return Result::Err(e); }
+        }
+        total = total + chunk_len;
+    }
+    Result::Ok(total)
+}
+
+fn tls_read_http_body(r: Ref<Array<U64>>, status: U32, framing: Ref<Array<U64>>, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
+    if status == 204u32 || status == 304u32 { return Result::Ok(status); }
+    let flags = framing[0];
+    if (flags & 2u64) != 0u64 {
+        return match tls_read_chunked_body(r, body_out, max_body) {
+            Ok(_) => Result::Ok(status)
+            Err(e) => Result::Err(e)
+        };
+    }
+    if (flags & 1u64) != 0u64 {
+        let cl = framing[1];
+        if cl > u32_pair(max_body, 0u32) { return Result::Err(IoError::LimitExceeded); }
+        return match reader_read_exact(r, body_out, u32_low(cl)) {
+            Ok(_) => Result::Ok(status)
+            Err(e) => Result::Err(e)
+        };
+    }
+    match reader_read_all(r, body_out, max_body) {
+        Ok(_) => Result::Ok(status)
+        Err(e) => Result::Err(e)
+    }
+}
+
+pub fn https_get(host: String, port: U32, path: String, ca_pem: Ref<Array<U8>>, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
+    let conn = match tls_connect_with_ca(host, port, ca_pem, "http/1.1") {
+        Ok(s) => s
+        Err(e) => { return Result::Err(e); }
+    };
+    let w = tls_writer(conn);
+    let _ = writer_write_str(&w, "GET ");
+    let _ = writer_write_str(&w, path);
+    let _ = writer_write_str(&w, " HTTP/1.1\r\nHost: ");
+    let _ = writer_write_str(&w, host);
+    let _ = writer_write_str(&w, "\r\nConnection: close\r\n\r\n");
+    match writer_flush(&w) {
+        Err(e) => { let _ = tls_close(conn); return Result::Err(e); }
+        Ok(_) => {}
+    }
+
+    let r = tls_reader(conn);
+    let status_line: Array<U8> = [];
+    match reader_take_delimiter_exclusive(&r, 10u8, &status_line, 4096u32) {
+        Ok(opt) => match opt {
+            Some(_) => {}
+            None => { let _ = tls_close(conn); return Result::Err(IoError::UnexpectedEof); }
+        }
+        Err(e) => { let _ = tls_close(conn); return Result::Err(e); }
+    }
+    let status = tls_parse_http_status(&status_line);
+    let framing: Array<U64> = [0u64, 0u64];
+    if status == 0u32 || !tls_parse_http_headers(&r, &framing) {
+        let _ = tls_close(conn);
+        return Result::Err(IoError::InvalidData);
+    }
+    let res = tls_read_http_body(&r, status, &framing, body_out, max_body);
+    let _ = tls_close(conn);
+    res
+}
