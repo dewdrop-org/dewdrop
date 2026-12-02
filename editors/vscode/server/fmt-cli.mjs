@@ -1,7 +1,28 @@
 #!/usr/bin/env node
 // Cross-platform ESM fallback CLI for `dew fmt` using the shared Dew Wasm formatter.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { applyFormatPlan, loadDewEngine } from './lsp.mjs';
+
+function writeFileAtomic(target, bytes) {
+  let mode;
+  try {
+    mode = fs.statSync(target).mode;
+  } catch {
+    mode = undefined;
+  }
+  const dir = path.dirname(path.resolve(target));
+  const base = path.basename(target);
+  const tmp = path.join(dir, `.${base}.dewfmt.${process.pid}.${crypto.randomBytes(4).toString('hex')}`);
+  try {
+    fs.writeFileSync(tmp, bytes, mode !== undefined ? { mode } : undefined);
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
 
 async function main() {
   const args = process.argv.slice(2);
@@ -49,7 +70,7 @@ async function main() {
         if (exitCode === 0) exitCode = 1;
       }
     } else if (res.changed) {
-      fs.writeFileSync(target, res.bytes);
+      writeFileAtomic(target, res.bytes);
     }
   }
   return exitCode;
