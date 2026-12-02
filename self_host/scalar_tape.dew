@@ -551,6 +551,7 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
     if control { value_regions(tape, &regions, &parents); }
     var row = 7u32; // skip the scope anchor
     var region = 0u32;
+    var constant_branch = 0u32;
     var cached_length = 0u64;
     var cached_store = 0u64;
     while row < end {
@@ -586,12 +587,16 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
                 if value != 0 { tape[row] = 3; tape[row + 1] = value; }
                 else if action == 1 { cached_length = record_array_fact(cached_length, row); }
             } else {
+                if action == 3 && cached_store != 0 {
+                    drop_checked_overwrite(tape, row, u32_low(cached_store), region);
+                }
                 cached_length = keep_array_facts(tape, row, action, cached_length, true);
                 cached_store = keep_array_facts(tape, row, action, cached_store, false);
                 if action == 3 { cached_store = record_array_fact(cached_store, row); }
             }
         }
         canonicalize_operand_aliases(tape, row, op);
+        if op == 22 && tape[tape[row + 1]] == 0 { constant_branch = 1; }
         if op >= 9 && op <= 11 {
             let alias = word_alias(tape, row, op);
             if alias != 0 && tape[alias + 6] == tape[row + 6] {
@@ -613,8 +618,9 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
         }
         let immutable_access = op >= 31 && op <= 34;
         if immutable_access || (op == 0 && tape[row + 4] != 1) || (op >= 65 && !native_fp_effect(tape, row, op, target)) {
-            let left = tape[row + 1];
-            let right = tape[row + 2];
+            let inputs = tape_word_pair(tape, row + 1);
+            let left = u32_low(inputs);
+            let right = u32_high(inputs);
             var low = left;
             var high = right;
             if commutative(op) && left > right { low = right; high = left; }
@@ -651,14 +657,15 @@ fn canonicalize_nodes(tape: Words, module: Words, target: U32) -> U32 {
             row = row + 7;
         }
     }
-    0
+    constant_branch
 }
 
-fn demand(tape: Words, row: U32, consumer: U32, regions: Words, control: Bool) -> U32 {
-    let used = tape[row + 3] + 1;
-    let crosses_region = control && regions[row / 7] != regions[consumer / 7];
+fn demand(tape: Words, row: U32, consumer: U32, block: U64) -> U32 {
+    let uses = tape_word_pair(tape, row + 3);
+    let used = u32_low(uses) + 1;
+    let crosses_region = row < u32_low(block) || row >= u32_high(block);
     tape[row + 3] = if crosses_region { used | 2147483648u32 } else { used };
-    if tape[row + 4] == 0 { tape[row + 4] = consumer; }
+    if u32_high(uses) == 0 { tape[row + 4] = consumer; }
     0
 }
 
@@ -760,6 +767,7 @@ fn prune_dead_values(tape: Words, result: U32, target: U32, module: Words) -> U3
         } else if op == 4 || op == 28 {
             var argument = tape[row + 2];
             while argument != 0 {
+                marks[argument / 7] = 1;
                 mark_live_value(tape, marks, pending, tape[argument + 1]);
                 argument = tape[argument + 2];
             }
@@ -795,6 +803,13 @@ fn prune_dead_values(tape: Words, result: U32, target: U32, module: Words) -> U3
         if op == 24 || op == 38 { tape[row + 5] = 0; }
         if op == 4 && total_leaf(module, tape[row + 1]) && marks[row / 7] == 0 { tape[row] = 27; }
         if op == 38 && marks[row / 7] == 0 { tape[row] = 27; }
+        // A dead arithmetic instruction was a stackification barrier. Keep
+        // that virtual position, but omit its operands from the final cache.
+        if (op == 5 || (op >= 65 && op <= 136)) && marks[row / 7] == 0 && !debug_tape_preserved(tape) {
+            if op == 5 || (integer_tape_operator(op) != 0 && integer_type(tape[tape[row + 1] + 6])) {
+                tape[row] = 59;
+            }
+        }
         if (op == 31 || op == 34) && marks[row / 7] == 0 { tape[row] = 27; }
         if op == 53 || op == 54 {
             if marks[row / 7] == 0 { tape[row] = 27; }
@@ -951,19 +966,11 @@ fn plan_scalar(tape: Words, result_node: U32, arity: U32, frame: Bool, locals: W
     let wasm = (target & 3) == 0;
     let stackify = wasm && !debug_tape_enabled(tape);
     let end = tape.length;
-    let region_rows: Array<U32> = [];
-    let regions = &region_rows;
     let control = (tape[6] & 1) != 0;
-    if control {
-        var block = 0u32;
-        var at = 0u32;
-        while at < end {
-            if tape[at] == 21 { block = at; }
-            regions.push(block);
-            at = at + 7;
-        }
-        regions.push(block);
-    }
+    // The reverse walk visits each block once. A definition may be forward
+    // (a phi or a rematerialized constant), so test both interval bounds.
+    var block = u32_pair(0, 4294967295u32);
+    if control { block = u32_pair(tape[3], 4294967295u32); }
     if (tape[6] & 8) != 0 {
         var phi = 7u32;
         while phi < end {
@@ -974,7 +981,7 @@ fn plan_scalar(tape: Words, result_node: U32, arity: U32, frame: Bool, locals: W
             phi = phi + 7;
         }
     }
-    if result_node != 0 { demand(tape, result_node, end, regions, control); }
+    if result_node != 0 { demand(tape, result_node, end, block); }
     var row = end;
     while row != 0 {
         row = row - 7;
@@ -983,34 +990,37 @@ fn plan_scalar(tape: Words, result_node: U32, arity: U32, frame: Bool, locals: W
             let kind = tape[row + 1];
             if kind >= 3 && kind <= 6 {
                 let value = unalias(tape, tape[row + 5]);
-                if tape[value] != 27 { demand(tape, value, row, regions, control); }
+                if tape[value] != 27 { demand(tape, value, row, block); }
             }
         } else if op == 4 || op == 28 {
             var item = tape[row + 2];
             while item != 0 {
-                demand(tape, tape[item + 1], row, regions, control);
+                demand(tape, tape[item + 1], row, block);
                 item = tape[item + 2];
             }
         } else if op == 26 {
             if tape[tape[row + 3] + 3] != 0 {
-                demand(tape, tape[row + 1], row, regions, control);
-                demand(tape, tape[row + 2], row, regions, control);
-                demand(tape, tape[row + 6], row, regions, control);
+                demand(tape, tape[row + 1], row, block);
+                demand(tape, tape[row + 2], row, block);
+                demand(tape, tape[row + 6], row, block);
             }
         } else if op == 23 {
             var move = tape[row + 3];
             while move != 0 {
-                if live_move(tape, move) { demand(tape, tape[move + 1], row, regions, control); }
+                if live_move(tape, move) { demand(tape, tape[move + 1], row, block); }
                 move = tape[move + 2];
             }
             let phi = tape[row + 6];
             if phi != 0 && tape[phi] == 24 && tape[phi + 3] != 0 {
-                demand(tape, tape[row + 1], row, regions, control);
+                demand(tape, tape[row + 1], row, block);
             }
         } else if active_memory_op(tape, row, op) || op == 22 || op == 25 || op == 43 || native_fp_effect(tape, row, op, target) ||
             (op != 15 && op != 29 && pure_instruction(op) && tape[row + 3] != 0) {
-            demand(tape, tape[row + 1], row, regions, control);
-            if binary_instruction(op) { demand(tape, tape[row + 2], row, regions, control); }
+            demand(tape, tape[row + 1], row, block);
+            if binary_instruction(op) { demand(tape, tape[row + 2], row, block); }
+        }
+        if row != 0 && row == u32_low(block) {
+            block = u32_pair(tape[row + 3], row);
         }
     }
 

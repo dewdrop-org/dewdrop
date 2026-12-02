@@ -406,6 +406,29 @@ class Host:
         words.append(last)
         return start
 
+    def rt_ds_compiler_row_mask(self, caller, reference, first, low, high, above):
+        words = self.slot(self.rt_open_array(caller, reference)).words
+        if first > len(words):
+            trap("array index out of bounds")
+        mask = 0
+        for bit, op in enumerate(words[first:first + 32 * 7:7]):
+            if op < 64:
+                selected = (low >> op) & 1
+            elif op < 128:
+                selected = (high >> (op - 64)) & 1
+            else:
+                selected = op >= above
+            if selected:
+                mask |= 1 << bit
+        return mask
+
+    def rt_ds_compiler_word_pair(self, caller, reference, index):
+        words = self.slot(self.rt_open_array(caller, reference)).words
+        index &= U32_MAX
+        if index + 1 >= len(words):
+            trap("array index out of bounds")
+        return words[index] | (words[index + 1] << 32)
+
     def rt_ds_compiler_copy_words(self, caller, dest, first, src, start, count):
         output = self.slot(self.rt_open_array(caller, dest)).words
         incoming = self.slot(self.rt_open_array(caller, src)).words

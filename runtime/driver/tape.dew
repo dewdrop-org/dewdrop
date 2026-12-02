@@ -3,6 +3,14 @@
 // followed by packed 0-, 1-, 2-, or 4-byte little-endian values.
 fn tape_cache_words(bytes: U64) -> U64 { 3 + ((bytes + 3) >> 2) }
 
+fn tape_field_kind(value: U32) -> U32 {
+    if value == 0 { 0u32 } else if value <= 255 { 1u32 } else if value <= 65535 { 2u32 } else { 3u32 }
+}
+
+fn empty_tape_payload(row: Address) -> Bool {
+    (raw_load64(row + 4) | raw_load64(row + 12) | raw_load64(row + 20)) == 0
+}
+
 export fn ds_compiler_save_tape(cache: U64, tape: U64, result: U32, count: U32) -> U32 {
     let output = borrowed_slot(cache);
     let input = borrowed_slot(tape);
@@ -28,20 +36,81 @@ export fn ds_compiler_save_tape(cache: U64, tape: U64, result: U32, count: U32) 
             source = source + 28;
             continue;
         }
+        if source != first_row && (op == 57 || op == 58) {
+            raw_store8(data, if op == 57 { 35u32 } else { 39u32 });
+            data = data + 1; source = source + 28;
+            continue;
+        }
+        // Reserve short tags with a four-byte opcode width for frequent
+        // complete rows. Real opcodes fit in two bytes; the generic encoder
+        // can always escape a colliding width pattern through a long tag.
+        if (op == 21 || op == 27) && raw_load64(source + 4) == 0 &&
+            raw_load64(source + 16) == 0 && raw_load32(source + 24) == 0 {
+            let incoming = raw_load32(source + 12);
+            if (op == 21 && incoming <= 2) || (op == 27 && incoming == 1) {
+                raw_store8(data, if op == 21 { 7u32 + (incoming << 2) } else { 31u32 });
+                data = data + 1; source = source + 28;
+                continue;
+            }
+        }
+        if op == 46 && empty_tape_payload(source) {
+            raw_store8(data, 19);
+            data = data + 1; source = source + 28;
+            continue;
+        }
+        if (op == 59 && source != first_row) || (op == 27 && empty_tape_payload(source)) {
+            var run = 1u32;
+            source = source + 28;
+            while source < stop && run < 255 && raw_load32(source) == op &&
+                (op == 59 || empty_tape_payload(source)) {
+                run = run + 1; source = source + 28;
+            }
+            if run == 1 {
+                raw_store8(data, if op == 27 { 23u32 } else { 27u32 });
+                data = data + 1;
+                continue;
+            }
+            raw_store16(data, if op == 27 { 32896u32 } else { 32897u32 });
+            raw_store8(data + 2, run);
+            data = data + 3;
+            continue;
+        }
+        // Common rows have only an opcode, two operands and a scalar type.
+        // Speculative four-byte stores stay within the 30-byte reservation
+        // for this row. The next field overwrites any unused high bytes.
+        if op != 0 && op <= 255 && raw_load32(source + 12) == 0 && raw_load64(source + 16) == 0 {
+            let ty = raw_load32(source + 24);
+            if ty <= 255 {
+                let left = raw_load32(source + 4);
+                let right = raw_load32(source + 8);
+                let a = tape_field_kind(left);
+                let b = tape_field_kind(right);
+                let fields = 1u32 | (a << 2) | (b << 4);
+                if ty == 0 { raw_store16(data, fields | 128); data = data + 2; }
+                else { raw_store8(data, fields + 4); data = data + 1; }
+                raw_store8(data, op);
+                raw_store32(data + 1, left);
+                data = data + 1 + u32_pair(if a == 3 { 4u32 } else { a }, 0);
+                raw_store32(data, right);
+                data = data + u32_pair(if b == 3 { 4u32 } else { b }, 0);
+                if ty != 0 { raw_store8(data, ty); data = data + 1; }
+                source = source + 28;
+                continue;
+            }
+        }
         var tag = 0u32;
         var field = source;
         var shift = 0u32;
         while shift < 14 {
             let value = raw_load32(field);
-            let kind = if value == 0 { 0u32 } else if value <= 255 { 1u32 }
-                else if value <= 65535 { 2u32 } else { 3u32 };
+            let kind = tape_field_kind(value);
             tag = tag | (kind << shift);
             field = field + 4;
             shift = shift + 2;
         }
         // Most rows have a one-byte type and zero in fields 4 and 5.
         let compact = (tag ^ 4096) + 4;
-        if compact < 128 {
+        if compact < 128 && ((compact & 3) != 3 || compact > 39 || compact < 7) {
             raw_store8(data, compact);
             data = data + 1;
         } else {
@@ -85,7 +154,7 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
     let words = u32_low(tape_cache_words(u32_pair(bytes, 0)));
     let position = raw_load32(output);
     if words > length_words - start || count > 4294967295u32 - position ||
-        count == 0 || remainder_nonzero(count, 7) != 0 || divide_nonzero(count, 7) > bytes {
+        count == 0 || remainder_nonzero(count, 7) != 0 || u32_pair(divide_nonzero(count, 7), 0) > u32_pair(bytes, 0) * 85 {
         checked_trap(17);
     }
     grow_slot(output, position + count);
@@ -97,6 +166,17 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
         if data == end { checked_trap(17); }
         let low = raw_load8(data);
         data = data + 1;
+        if low >= 7 && low <= 39 && (low & 3) == 3 {
+            let op = if low <= 15 { 21u32 } else if low == 19 { 46u32 }
+                else if low == 27 { 59u32 } else if low == 35 { 57u32 }
+                else if low == 39 { 58u32 } else { 27u32 };
+            let incoming = if low <= 15 { (low - 7) >> 2 } else if low == 31 { 1u32 } else { 0u32 };
+            raw_store32(dest, op);
+            raw_store64(dest + 4, 0); raw_store32(dest + 12, incoming);
+            raw_store64(dest + 16, 0); raw_store32(dest + 24, 0);
+            dest = dest + 28;
+            continue;
+        }
         if low < 4 {
             let op = match low { 0 => 2u32; 1 => 37u32; 2 => 39u32; _ => 45u32; };
             raw_store32(dest, op);
@@ -135,7 +215,22 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
         var tag = 0u32;
         if low >= 128 {
             if data == end { checked_trap(17); }
-            tag = (low & 127) | (raw_load8(data) << 7);
+            let high = raw_load8(data);
+            if high >= 128 {
+                if low > 129 || high != 128 || end - data < 2 { checked_trap(17); }
+                let run = raw_load8(data + 1);
+                let extent = u32_pair(run, 0) * 28;
+                if run == 0 || extent > stop - dest { checked_trap(17); }
+                let limit = dest + extent;
+                while dest < limit {
+                    raw_store32(dest, if low == 128 { 27u32 } else { 59u32 });
+                    raw_store64(dest + 4, 0); raw_store64(dest + 12, 0); raw_store64(dest + 20, 0);
+                    dest = dest + 28;
+                }
+                data = data + 2;
+                continue;
+            }
+            tag = (low & 127) | (high << 7);
             data = data + 1;
         } else { tag = (low - 4) ^ 4096; }
         var cell = 0u32;

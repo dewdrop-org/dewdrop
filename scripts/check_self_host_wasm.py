@@ -207,6 +207,72 @@ def check_package(compiler, fixtures, runner, directory):
         raise RuntimeError("package sources produced an incorrect program or ABI exports")
 
 
+def check_tape_cache(compiler, runner, directory, engine):
+    source = directory / "tape-cache.dew"
+    source.write_bytes((ROOT / "fixtures" / source.name).read_bytes())
+    reference = directory / "tape-cache-reference.wasm"
+    artifact = directory / "tape-cache.wasm"
+    command = directory / "tape-cache-command.wasm"
+    diagnostic = directory / "tape-cache.stderr"
+    native_output(compiler, source, reference)
+    expect_output(runner(source, artifact, diagnostic), artifact, diagnostic, reference)
+    subprocess.run((sys.executable, ROOT / "scripts/link_wasm.py", "--compiler-host",
+                    "--runtime-dew", compiler, artifact, command), check=True)
+    module = wasmtime.Module.from_file(engine, command)
+    probe = directory / "tape-cache-input"
+    for mode in range(6):
+        probe.write_bytes(bytes([mode]))
+        status, _ = run_wasi(engine, module, probe, artifact, diagnostic)
+        if mode == 0:
+            assert status == 42 and not diagnostic.read_bytes()
+        else:
+            reason = b"array index out of bounds" if mode == 5 else b"invalid compiler copy range"
+            assert status == 70 and reason in diagnostic.read_bytes(), (mode, status, diagnostic.read_bytes())
+
+
+def check_tape_dce(compiler, runner, directory):
+    source = directory / "tape-dce.dew"
+    source.write_bytes((ROOT / "fixtures" / source.name).read_bytes())
+    reference = directory / "tape-dce-reference.wasm"
+    artifact = directory / "tape-dce.wasm"
+    diagnostic = directory / "tape-dce.stderr"
+    native_output(compiler, source, reference)
+    expect_output(runner(source, artifact, diagnostic), artifact, diagnostic, reference)
+
+    class Probe(Host):
+        # Instantiation also fails if the unreachable host import survives.
+        def __init__(self):
+            self.events = []
+            self.writes = 0
+            super().__init__(artifact)
+
+        def host_trace_value(self, caller, value):
+            self.events.append(value)
+            return value
+
+        def rt_view_set(self, *args):
+            self.writes += 1
+            return super().rt_view_set(*args)
+
+    def invoke(host, name, arg):
+        return host.instance.exports(host.store)[name](host.store, arg)
+
+    host = Probe()
+    assert invoke(host, "folded", 42) == 31 and host.events == [42, 11, 31]
+    assert invoke(host, "bounded", 0) == 17 and host.writes == 1
+    assert invoke(host, "bounded", 1) == 3 and host.writes == 1
+    for index, expected in ((0, 25), (1, 26)):
+        host = Probe()
+        assert invoke(host, "observable", index) == expected and host.events == [7, 7, 17]
+    host = Probe()
+    try:
+        invoke(host, "observable", 2)
+    except wasmtime.Trap as error:
+        assert "bounds" in str(error) and host.events == [7], (error, host.events)
+    else:
+        raise AssertionError("expected the first array write to trap")
+
+
 def check_projection_dce(compiler, runner, directory):
     baseline = """struct Page { number: U32 }
 enum Item { Pair(Page, U64); Single(Bool, Page, U64); Empty; }
@@ -322,6 +388,8 @@ def check(compiler, fixtures, output):
             raise RuntimeError(f"WASI preopen escape produced status {status} and {message!r}")
         check_package(compiler, fixtures, run, directory)
         check_projection_dce(compiler, run, directory)
+        check_tape_dce(compiler, run, directory)
+        check_tape_cache(compiler, run, directory, engine)
 
         def compile_native_features(source, artifact, flags):
             with artifact.open("wb") as output:

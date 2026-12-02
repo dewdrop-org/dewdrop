@@ -77,9 +77,16 @@ The first three words hold the result, uncompressed word count, and packed
 byte count. Each seven-word row starts with a width tag. Two bits per field
 select zero or a one-, two-, or four-byte little-endian value. Tag bytes
 zero through three encode metadata opcodes 2, 37, 39, and 45 directly.
-Bytes 4 through 127 encode `(tag ^ 4096) + 4`. Other tags put the low seven
+Most bytes from 4 through 127 encode `(tag ^ 4096) + 4`. Short tags 7,
+11, and 15 encode block rows with zero, one, and two predecessors. Tags
+19, 23, and 27 encode an empty unreachable block, tombstone, and planner
+barrier. Tag 31 retains a tombstone with one predecessor. Tags 35 and 39
+retain only the opcodes of parser range facts. A colliding width pattern
+uses the long form. Long tags put the low seven
 bits in the first byte with its top bit set and the remaining seven bits in
-the second byte.
+the second byte. The two-byte escapes `80 80` and `81 80` introduce a
+one-byte count of 1–255 empty tombstones or planner barriers, respectively.
+The decoder expands them at their original row addresses.
 The body is padded to a word boundary. Parser metadata rows after the
 first row retain the opcode alone because their fields have no readers
 after parsing.
@@ -90,3 +97,10 @@ checks each read against the cached byte count and commits the output
 length after the entire body is decoded. Both functions keep raw storage
 addresses inside the call. The compiler can reuse the packed space for
 emitted code after the last reader finishes.
+
+A function awaiting return facts temporarily keeps its original packed body
+in function scratch. After analysis, its replay record refers to matching
+prefix and suffix words in the final packed body and stores the changed
+middle. Replay reconstructs the byte-exact original in scratch before
+running the optimizer. Functions whose callees already have varying results
+can discard the original immediately.

@@ -92,7 +92,7 @@ class Stage(Host):
         output.extend((result, count))
         output.extend(source[:count])
         for row in range(start + 9, len(output), 7):
-            if output[row] in (2, 37, 39, 45):
+            if output[row] in (2, 37, 39, 45, 57, 58, 59):
                 for field in range(1, 7):
                     output[row + field] = 0
         return start

@@ -16,7 +16,7 @@ REGISTER_HOST = "scripts/native_register_host.c"
 COMPILER_HOT_PATHS = (
     "dd_view_get", "dd_view_set", "dd_view_len", "dd_view_push",
     "dd_mark_impl", "dd_restore", "dd_enter", "dd_leave",
-    "ds_compiler_append_tape_row", "ds_compiler_append_code",
+    "ds_compiler_append_tape_row", "ds_compiler_append_code", "ds_compiler_word_pair",
     "dh_source_byte", "dh_source_digit_end", "dh_source_word_end", "dh_source_layout_end",
 )
 

@@ -46,6 +46,7 @@ def check_code_identity(bootstrap, dew_compiler, dwarfdump):
     fixtures = sorted({
         ROOT / "fixtures" / "simd-loops.dew",
         OPTIMIZED,
+        ROOT / "fixtures" / "tape-dce.dew",
         *SOURCES.glob("*.dew"),
         *(ROOT / "fixtures" / "debug" / "p0").glob("*.dew"),
     })
@@ -289,6 +290,10 @@ def check_self_host_debugging(bootstrap, dew_compiler, dwarfdump):
             ("bootstrap-debug", ("--compiler", str(bootstrap), "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect"), True),
             ("dew-opt", ("--dew-compiler", str(dew_compiler), "--opt", "release", "--debug-info", "full"), False),
         )
+        lines = SELF_MODULE.read_text(encoding="utf-8").splitlines()
+        entry_line = lines.index("    let cells: Array<U32> = [0, 0];", next(
+            i for i, line in enumerate(lines) if line.startswith("fn compile_module("))) + 1
+        index_line = lines.index("    let indexed = index_symbols(module);", entry_line) + 1
         expected_root_end = SCALAR.stat().st_size
         for label, flags, inspect_arrays in configs:
             binary = work / f"dewdrop-{label}"
@@ -310,7 +315,7 @@ def check_self_host_debugging(bootstrap, dew_compiler, dwarfdump):
                         raise AssertionError(f"{label}: missing original self_host/module.dew in loadedSources")
                     if any(Path(path).name == "compiler.dew" for path in loaded_paths):
                         raise AssertionError(f"{label}: temporary compiler.dew leaked into debug sources")
-                    bp_lines = [{"line": 1064}] if inspect_arrays else [{"line": 1040}, {"line": 1064}]
+                    bp_lines = [{"line": index_line}] if inspect_arrays else [{"line": entry_line}, {"line": index_line}]
                     bp = client.request("setBreakpoints", source={"path": str(SELF_MODULE)},
                                         breakpoints=bp_lines)
                     expect([item["verified"] for item in bp["breakpoints"]], [True] * len(bp_lines))
@@ -320,7 +325,7 @@ def check_self_host_debugging(bootstrap, dew_compiler, dwarfdump):
                         early = client.event("stopped")
                         early_frames = client.request("stackTrace", threadId=early["threadId"], levels=4)["stackFrames"]
                         expect(early_frames[0]["name"], "compile_module")
-                        expect(early_frames[0]["line"], 1040)
+                        expect(early_frames[0]["line"], entry_line)
                         early_vals = {}
                         for scope in client.request("scopes", frameId=early_frames[0]["id"])["scopes"]:
                             for var in client.request("variables", variablesReference=scope["variablesReference"])["variables"]:
@@ -334,7 +339,7 @@ def check_self_host_debugging(bootstrap, dew_compiler, dwarfdump):
                     frames = client.request("stackTrace", threadId=thread, levels=8)["stackFrames"]
                     expect(frames[0]["name"], "compile_module")
                     expect(Path(frames[0]["source"]["path"]).resolve(), SELF_MODULE)
-                    expect(frames[0]["line"], 1064)
+                    expect(frames[0]["line"], index_line)
                     frame_names = [frame["name"] for frame in frames]
                     if "main" not in frame_names or "dd_main" not in frame_names:
                         raise AssertionError(f"{label}: expected main and dd_main in stack {frame_names}")
