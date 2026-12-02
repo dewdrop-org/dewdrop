@@ -160,17 +160,20 @@ def macos_locality_order_file(work, machine, elf_blobs):
     return order_path
 
 
-def link_macos_objects(args, arch, sdk, inputs, output, *, order_file=None):
+def link_macos_objects(args, arch, sdk, inputs, output, *, order_file=None,
+                       link_dirs=(), link_libs=(), link_args=()):
     order_flags = ("-Wl,-order_file", f"-Wl,{order_file}") if (order_file and platform.system() == "Darwin") else (
         ("-order_file", order_file) if order_file else ()
     )
+    dir_flags = tuple(f"-L{path}" for path in link_dirs)
+    lib_flags = tuple(f"-l{lib}" for lib in link_libs)
     if platform.system() == "Darwin":
         command(args.clang, f"--target={arch}-apple-macos12", "-isysroot", sdk, "-nostdlib",
-                *order_flags, *inputs, "-lSystem", "-o", output)
+                *order_flags, *inputs, *dir_flags, *lib_flags, *link_args, "-lSystem", "-o", output)
     else:
         command(args.lld, "-flavor", "darwin", "-arch", "arm64" if arch == "aarch64" else arch,
                 "-platform_version", "macos", "12.0", "12.0", "-syslibroot", sdk,
-                *order_flags, *inputs, "-lSystem", "-o", output)
+                *order_flags, *inputs, *dir_flags, *lib_flags, *link_args, "-lSystem", "-o", output)
 
 
 def sign_macos_debug_target(program, work, codesign="codesign"):
@@ -196,7 +199,8 @@ def publish_file_atomic(source, target):
 
 
 def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects, *,
-                         translate, verify_providers, tasks=False):
+                         translate, verify_providers, tasks=False,
+                         link_dirs=(), link_libs=(), link_args=()):
     host = args.platform.split("-", 1)[0]
     sdk = macos_sdk(args.macos_sdk) if host == "macos" else None
     objects = desktop_objects(args, work, arch, artifact, translate, tasks=tasks)
@@ -208,7 +212,8 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
         staged.parent.mkdir(parents=True, exist_ok=True)
         machine = 62 if arch == "x86_64" else 183
         order_file = macos_locality_order_file(work, machine, (artifact.read_bytes(),))
-        link_macos_objects(args, arch, sdk, inputs, staged, order_file=order_file)
+        link_macos_objects(args, arch, sdk, inputs, staged, order_file=order_file,
+                           link_dirs=link_dirs, link_libs=link_libs, link_args=link_args)
         if getattr(args, "native_debug_info", "none") != "none":
             if platform.system() == "Darwin":
                 sign_macos_debug_target(staged, work)
@@ -226,6 +231,8 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
                 if getattr(args, "debugger_host", False) else FOUNDATION / "kernel32.def")
     command(args.llvm_dlltool, "-m", "arm64" if arch == "aarch64" else "i386:x86-64",
             "-d", def_file, "-l", library)
+    win_dirs = tuple(f"/LIBPATH:{path}" for path in link_dirs)
+    win_libs = tuple(lib if lib.lower().endswith(".lib") else f"{lib}.lib" for lib in link_libs)
     if getattr(args, "native_debug_info", "none") != "none":
         staged = Path("linked") / output.name
         symbols = desktop_symbols(staged, host)
@@ -234,11 +241,12 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
                  "/pdbsourcepath:/dew-build")
         staged_inputs = tuple(path.relative_to(work) if path.is_relative_to(work) else path for path in inputs)
         subprocess.run((args.lld, "-flavor", "link", "/entry:mainCRTStartup", "/subsystem:console",
-                        "/nodefaultlib", f"/out:{staged}", *debug, *staged_inputs, library.name), cwd=work, check=True)
+                        "/nodefaultlib", f"/out:{staged}", *debug, *win_dirs, *staged_inputs,
+                        *win_libs, library.name, *link_args), cwd=work, check=True)
         publish_file_atomic(work / symbols, desktop_symbols(output, host))
         publish_file_atomic(work / staged, output)
         return
     staged = work / output.name
     command(args.lld, "-flavor", "link", "/entry:mainCRTStartup", "/subsystem:console",
-            "/nodefaultlib", f"/out:{staged}", *inputs, library)
+            "/nodefaultlib", f"/out:{staged}", *win_dirs, *inputs, *win_libs, library, *link_args)
     publish_file_atomic(staged, output)

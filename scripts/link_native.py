@@ -17,7 +17,7 @@ from dwarf_elf import (DEBUG_INSPECT, DEBUG_OPTIMIZED, DebugElf, DebugRecords, m
 from dwarf_macho import assembly_sections as macho_debug_sections, debug_model as macho_debug_model, unwind_directives
 from link_checked_desktop import add_desktop_options, desktop_objects, desktop_symbols, link_checked_desktop
 from native_link import CALLBACK_HOST, COMPILER_HOT_PATHS, assemble_linux, compiler_hot_paths, linux_objects
-from package_link import package_artifact, package_lock
+from package_link import package_artifact, package_lock, package_native_metadata
 from windows_unwind import unwind_directives as windows_unwind_directives
 
 
@@ -291,8 +291,17 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
 
 
 def named_providers(parts, args):
+    explicit = {}
+    for namespace, file_path in getattr(args, "link_provider", ()):
+        if namespace in explicit:
+            raise ValueError(f"duplicate --link-provider for namespace {namespace!r}")
+        explicit[namespace] = Path(file_path).resolve(strict=True)
+    allowed = set(getattr(args, "allow_extern", ()))
+    if overlap := explicit.keys() & allowed:
+        name = sorted(overlap)[0]
+        raise ValueError(f"namespace {name!r} cannot be given to both --link-provider and --allow-extern")
     if ".dew.extern" not in parts:
-        return {}
+        return {}, False, ()
     _, data = parts[".dew.extern"]
     fields = data.decode().split("\0")
     if len(fields) % 2 != 1 or fields[-1] != "" or any(not field for field in fields[:-1]):
@@ -307,18 +316,41 @@ def named_providers(parts, args):
         owners[symbol] = namespace
         providers.setdefault(namespace, set()).add(symbol)
     if not providers:
-        return {}
-    packages = package_lock(args.lockfile)
-    for namespace in providers:
+        return {}, False, ()
+    unresolved = [ns for ns in providers if ns not in explicit and ns not in allowed]
+    packages = package_lock(args.lockfile) if unresolved else {}
+    for namespace in unresolved:
         if namespace not in packages:
             raise ValueError(f"unresolved native extern namespace {namespace!r}: no matching package in dew.lock")
-    return {package_artifact(packages, name, args.platform): symbols for name, symbols in providers.items()}
+    resolved = {}
+    needs_libc = False
+    package_libs = []
+    for namespace, symbols in providers.items():
+        if namespace in allowed:
+            continue
+        if namespace in explicit:
+            artifact_path = explicit[namespace]
+        else:
+            artifact_path = package_artifact(packages, namespace, args.platform)
+            pkg_libc, pkg_libs = package_native_metadata(packages, namespace, args.platform)
+            needs_libc = needs_libc or pkg_libc
+            for lib in pkg_libs:
+                if lib not in package_libs:
+                    package_libs.append(lib)
+        resolved.setdefault(artifact_path, set()).update(symbols)
+    return resolved, needs_libc, tuple(package_libs)
 
 
 def defined_symbols(path, nm):
-    command = (nm, "--defined-only", "--extern-only", "--just-symbol-name", path)
-    result = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8")
-    return set(result.stdout.splitlines())
+    def query(*extra):
+        command = (nm, *extra, "--defined-only", "--extern-only", "--just-symbol-name", path)
+        result = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8")
+        return {line for line in result.stdout.splitlines() if line and not line.endswith(":")}
+
+    symbols = query()
+    if not symbols and (path.suffix in (".so", ".dylib") or ".so." in path.name):
+        symbols = query("--dynamic")
+    return symbols
 
 
 def verify_providers(providers, others, args):
@@ -370,8 +402,10 @@ def bench_objects(args, work, arch):
     return (harness, *cfg_objs)
 
 
-def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, tasks, host_tls=False):
-    objects = linux_objects(args, work, arch, tasks=tasks, host_tls=host_tls)
+def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *,
+                   tasks, host_tls=False, host_libc=False, link_dirs=(), link_libs=(), link_args=()):
+    uses_libc = host_libc or host_tls
+    objects = linux_objects(args, work, arch, tasks=tasks, host_tls=host_tls, host_libc=uses_libc)
     if args.fixture_host:
         objects.extend(assemble_linux(args.clang, arch, work, CALLBACK_HOST))
     if args.bench_entry:
@@ -391,6 +425,9 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
             "SECTIONS { .text.locality : { *(SORT_BY_NAME(.text.locality.*)) } } INSERT BEFORE .text;\n",
             encoding="utf-8",
         )
+    dir_flags = tuple(f"-L{path}" for path in link_dirs)
+    lib_flags = tuple(f"-l{lib}" for lib in link_libs)
+    foreign_inputs = (*providers, *foreign_objects)
     output = args.output.resolve()
     fd, tmp_name = tempfile.mkstemp(prefix=".dewdrop-native-", dir=output.parent)
     os.close(fd)
@@ -401,22 +438,31 @@ def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *, ta
         # (.Lmain_tls .quad) emit absolute R_*_64 relocations without a runtime
         # self-relocator, and check_freestanding forbids PT_INTERP/PT_DYNAMIC.
         # Explicitly pass -z noexecstack so foreign objects cannot enable an executable stack.
-        if host_tls:
+        if uses_libc:
             wl_entry = tuple(f"-Wl,{flag}" for flag in entry)
             wl_wraps = tuple(f"-Wl,{flag}" for flag in wraps)
             wl_loc = (f"-Wl,-T,{locality_script}",) if locality_script else ()
-            subprocess.run((args.clang, f"--target={arch}-linux-gnu", "-no-pie", "-Wl,-z,noexecstack",
-                            f"-Wl,--build-id={build_id}", *wl_entry, *wl_wraps, *wl_loc,
-                            *objects, artifact, *providers, *foreign_objects,
-                            "-lssl", "-lcrypto", "-o", pending), cwd=ROOT, check=True)
+            arch_flags = ("-march=rv64imafd", "-mabi=lp64d") if arch == "riscv64" else ()
+            grouped_foreign = ("-Wl,--start-group", *foreign_inputs, "-Wl,--end-group") if foreign_inputs else ()
+            tls_libs = ("-lssl", "-lcrypto") if host_tls else ()
+            subprocess.run((args.clang, f"--target={arch}-linux-gnu", *arch_flags, "-no-pie",
+                            "-Wl,-z,noexecstack", f"-Wl,--build-id={build_id}", *wl_entry, *wl_wraps, *wl_loc,
+                            *objects, artifact, *grouped_foreign, *dir_flags, *lib_flags, *tls_libs,
+                            *link_args, "-o", pending), cwd=ROOT, check=True)
         else:
             loc_flags = ("-T", locality_script) if locality_script else ()
+            grouped_foreign = ("--start-group", *foreign_inputs, "--end-group") if foreign_inputs else ()
             subprocess.run((args.lld, "-flavor", "gnu", "-static", "-z", "noexecstack",
                             f"--build-id={build_id}", *entry, *wraps, *loc_flags, *objects,
-                            artifact, *providers, *foreign_objects, "-o", pending), cwd=ROOT, check=True)
+                            artifact, *grouped_foreign, *dir_flags, *lib_flags, *link_args,
+                            "-o", pending), cwd=ROOT, check=True)
         os.replace(pending, output)
     finally:
         pending.unlink(missing_ok=True)
+
+
+def _is_shared_object(path):
+    return path.suffix == ".so" or ".so." in path.name
 
 
 def native_link(args, work):
@@ -446,17 +492,29 @@ def native_link(args, work):
             raise ValueError(f"unknown Dew benchmark entry {args.bench_entry!r}")
         if functions & {"dw_main", "dw_run"}:
             raise ValueError("Dew benchmark entries require an object built with --bench")
-    providers = named_providers(parts, args)
+    providers, package_libc, package_libs = named_providers(parts, args)
     undef = undefined_symbols(parts)
     task_symbols = {"dd_task_spawn", "dd_task_join"}
     required_tasks = undef & task_symbols
     uses_tls = getattr(args, "host_tls", False) or any(sym.startswith("ds_tls_") for sym in undef)
+    has_shared = host == "linux" and any(_is_shared_object(path) for path in (*providers, *foreign_objects))
+    uses_libc = getattr(args, "host_libc", False) or package_libc or uses_tls or has_shared
+    if host == "windows" and (getattr(args, "host_libc", False) or package_libc):
+        raise ValueError("--libc is not supported on Windows /nodefaultlib builds; link CRT libraries explicitly with --link-lib or --link-object")
+    link_dirs = tuple(Path(path).resolve() for path in getattr(args, "link_dir", ()))
+    link_libs = list(package_libs)
+    for lib in getattr(args, "link_lib", ()):
+        if lib not in link_libs:
+            link_libs.append(lib)
+    link_args = tuple(getattr(args, "link_arg", ()))
     if required_tasks and required_tasks != task_symbols:
         raise ValueError("native object must use task spawn and join together")
     if args.compiler_host and args.platform == "windows-aarch64":
         raise ValueError("the compiler driver does not support this platform")
     foreign_objects = [path for path in foreign_objects if path not in providers]
-    protect_output(output, (artifact, args.lockfile, runtime_compiler(args), *args.link_object, *providers))
+    explicit_provider_paths = tuple(Path(path) for _, path in getattr(args, "link_provider", ()))
+    protect_output(output, (artifact, args.lockfile, runtime_compiler(args), *args.link_object,
+                            *explicit_provider_paths, *providers))
     args.native_debug_info = "none"
     args.native_debug_inspect = False
     if ".dew.debug" in parts:
@@ -468,7 +526,8 @@ def native_link(args, work):
         args.native_debug_optimization = "release" if debug_flags & DEBUG_OPTIMIZED else "debug"
         if host != "linux" and not args.emit_macos_objects:
             protect_output(desktop_symbols(output, host),
-                           (output, artifact, args.lockfile, runtime_compiler(args), *args.link_object, *providers))
+                           (output, artifact, args.lockfile, runtime_compiler(args), *args.link_object,
+                            *explicit_provider_paths, *providers))
         if host == "linux":
             enriched = work / "application-debug.o"
             enriched.write_bytes(materialize_dwarf(artifact.read_bytes()))
@@ -483,11 +542,13 @@ def native_link(args, work):
         return
     if host == "linux":
         link_dew_linux(args, work, arch, artifact, providers, foreign_objects,
-                       tasks=bool(required_tasks), host_tls=uses_tls)
+                       tasks=bool(required_tasks), host_tls=uses_tls, host_libc=uses_libc,
+                       link_dirs=link_dirs, link_libs=tuple(link_libs), link_args=link_args)
     else:
         link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
                              translate=translate, verify_providers=verify_providers,
-                             tasks=bool(required_tasks))
+                             tasks=bool(required_tasks), link_dirs=link_dirs,
+                             link_libs=tuple(link_libs), link_args=link_args)
 
 
 def main():
@@ -497,6 +558,18 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--link-object", type=Path, action="append", default=[], metavar="FILE",
                         help="link a target-native object or static archive")
+    parser.add_argument("--link-provider", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
+                        help="bind a named extern block directly to a native object, archive, or shared library")
+    parser.add_argument("--allow-extern", action="append", default=[], metavar="NAMESPACE",
+                        help="allow a named extern namespace to resolve from system or linked libraries")
+    parser.add_argument("--libc", "--host-libc", dest="host_libc", action="store_true",
+                        help="link with the host C runtime/libc (for C, Zig, or Rust std libraries)")
+    parser.add_argument("-L", "--link-dir", dest="link_dir", type=Path, action="append", default=[], metavar="DIR",
+                        help="add a native library search directory")
+    parser.add_argument("-l", "--link-lib", dest="link_lib", action="append", default=[], metavar="LIB",
+                        help="link an external or system library (e.g. -lm, -lpthread)")
+    parser.add_argument("--link-arg", dest="link_arg", action="append", default=[], metavar="ARG",
+                        help="pass an extra raw argument to the native linker")
     parser.add_argument("--lockfile", type=Path, help="resolve named externs from this dew.lock")
     parser.add_argument("--nm", default="llvm-nm", help="inspect native package provider symbols")
     add_runtime_selection(parser)
@@ -517,7 +590,8 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dewdrop-native-") as temporary:
         try:
-            protect_output(args.output, (args.object, args.lockfile, runtime_compiler(args), *args.link_object))
+            protect_output(args.output, (args.object, args.lockfile, runtime_compiler(args), *args.link_object,
+                                         *(Path(path) for _, path in args.link_provider)))
             native_link(args, Path(temporary))
         except OutputAliasesInput as error:
             parser.exit(1, f"{error}\n")

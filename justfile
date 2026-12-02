@@ -229,6 +229,9 @@ check-io-net-tls-wasi2: self-host
 check-foreign-imports: self-host
     {{ quote(PYTHON) }} scripts/check_foreign_imports.py --compiler {{ quote(SELF_HOST_EXE) }}
 
+check-native-ffi *args: self-host
+    {{ quote(PYTHON) }} scripts/check_native_ffi.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
+
 ll-dew-b: self-host
     {{ quote(PYTHON) }} scripts/build_ll_dew_b.py --compiler {{ quote(SELF_HOST_EXE) }} --output build/ll-dew-b
 

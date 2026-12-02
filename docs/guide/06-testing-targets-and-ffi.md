@@ -142,10 +142,13 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 
 The compiler always emits an unlinked object (`.o`) or core module (`.wasm`). Dewdrop includes three linkers in `scripts/` that automatically compile, cache, and link the checked Dew runtime for you:
 
-### Native linking (`scripts/link_native.py`)
+### Native linking (`dew build` and `scripts/link_native.py`)
 
 ```sh
-# Linux x86-64 / AArch64 / RV64 (static, zero libc)
+# Single-command native build (defaults to the host architecture; static zero-libc on Linux)
+./dew build -o build/app app.dew
+
+# Or compile and link in two explicit steps
 ./dew -Dtarget=x86_64 app.dew > build/app.o
 python3 scripts/link_native.py linux-x86_64 build/app.o build/app --runtime-dew build/dewdrop-dew
 
@@ -157,12 +160,17 @@ python3 scripts/link_native.py macos-aarch64 build/app-arm.o build/app-mac --mac
 python3 scripts/link_native.py windows-x86_64 build/app-win.o build/app.exe
 ```
 
-Useful `link_native.py` flags:
-- `--runtime-dew build/dewdrop-dew` — compile the checked runtime with the self-hosted compiler (default uses `build/dewdrop`).
-- `--link-object path/to/extra.o` — link extra C/assembly objects or `.a` archives for unnamespaced foreign symbols.
+Useful native linking flags (accepted by `link_native.py`, `dew build`, and `dew test` on native targets):
+- `--link-provider NAMESPACE FILE` — bind an `extern "NAMESPACE"` block directly to a local `.o`, `.a`, or shared library (`.so`/`.dylib`) without creating a `dew.lock` entry (verifies symbol ownership via `llvm-nm`).
+- `--allow-extern NAMESPACE` — allow symbols in an `extern "NAMESPACE"` block to resolve from system or `-l` libraries.
+- `--link-object path/to/extra.o` — link extra C/Zig/Rust/assembly objects or `.a` archives for unnamespaced (`dh_*`) or transitive foreign symbols.
+- `--libc` / `--host-libc` — on Linux, link against the host C runtime (`libc` + CRT startup + TLS + static constructors) so C, Zig (`-lc`), and Rust `std` libraries work cleanly without pulling in OpenSSL. (Automatically enabled when linking a Linux `.so` shared library, `--host-tls`, or a locked package declaring `"native": { "libc": true }`.)
+- `-L DIR` / `--link-dir DIR` and `-l LIB` / `--link-lib LIB` — add library search directories and link system/external libraries (e.g., `-lm`, `-lpthread`, `-lgcc_s`, `-ldl`).
+- `--link-arg ARG` — pass an extra raw flag to the native linker (e.g., `--link-arg=-Wl,--gc-sections` or `--link-arg=-Wl,-rpath,$ORIGIN`).
 - `--lockfile path/to/dew.lock` — supply an explicit package lockfile.
 - `--host-tls` — explicitly link the Linux host OpenSSL provider (auto-enabled when `ds_tls_*` symbols are referenced).
-- `--compiler-host` / `--debugger-host` — link the compiler-driver I/O layer or `ll-dew-b` OS debugger host adapter.
+- `--runtime-dew build/dewdrop-dew` *(for `link_native.py`)* — compile the checked runtime with the self-hosted compiler (default uses `build/dewdrop`).
+- `--compiler-host` / `--debugger-host` *(for `link_native.py`)* — link the compiler-driver I/O layer or `ll-dew-b` OS debugger host adapter.
 
 ### WebAssembly linking (`scripts/link_wasm.py`)
 
@@ -263,9 +271,44 @@ extern fn ping(code: U32) -> U32
 ### Foreign ABI rules
 
 - **Up to 32 scalar parameters** in the self-hosted compiler (standard ABI stack spillover past 6 int / 8 FP on SysV x86-64 or 8 int / 8 FP on AAPCS64 and RV64; Goose bootstrap supports up to 6) and either a scalar result or `Unit` (void ABI / zero-result Wasm type).
-- **No dynamic aggregates, `String`, SIMD vectors, or `Ref<...>`** at native/core-Wasm foreign or `export fn` boundaries (only the runtime's internal `extern "rt"` `ds_*` helpers can take checked array references; `wasm32-js` additionally hoists strings, structs, enums, and arrays across the JS ESM boundary).
+- **No dynamic aggregates, `String`, SIMD vectors, or `Ref<...>`** at native/core-Wasm foreign or `export fn` boundaries (only the runtime's internal `extern "rt"` `ds_*` helpers can take checked array references; `wasm32-js` additionally hoists strings, structs, enums, and arrays across the JS ESM boundary). Keep foreign objects on the foreign side behind opaque `U64`/`U32` handles.
 - **Runtime gates:** Every non-freestanding foreign call is automatically bracketed with `dd_enter`/`dd_leave` runtime gates.
-- **Windows x86-64 ABI note:** Dew's internal x86-64 calling convention stays System V even on Windows, so calling Win32 DLL functions directly requires a small ABI shim (as `runtime/foundation/windows_abi.S` provides for the runtime itself).
+- **No unwinding through Dew frames:** Dew's normal return path reclaims scratch slots and updates recursion/foreign-call depth. Never let a Rust panic or C++ exception unwind across a Dew boundary—catch it inside the foreign `extern "C"` wrapper (e.g., `std::panic::catch_unwind`) and return a scalar status/sentinel value.
+- **Windows x86-64 ABI note:** Dew's internal x86-64 calling convention stays System V even on Windows. Annotate Windows x86-64 foreign entry points with `__attribute__((sysv_abi))` in C/Clang, `callconv(.sysv)` in Zig, or `extern "sysv64"` in Rust (or use a small ABI shim as `runtime/foundation/windows_abi.S` does for Win32 APIs).
+
+### Linking C, Zig, and Rust libraries
+
+Dew's freestanding runtime (`runtime/foundation/native_memory.dew`) exports `memcpy`, `memmove`, `memset`, `memcmp`, and `bcmp`, so freestanding C, Zig (without `-lc`), and Rust `#![no_std]` (`-C panic=abort`) libraries link into 100% static, zero-libc Linux executables by default. When a library needs `libc`, heap allocation, thread-local storage, `libm`, or Rust `std` (`std::panic::catch_unwind`), pass `--libc` and the required `-l` libraries:
+
+```sh
+# 1. Freestanding C / Zig / Rust no_std (stays 100% static, zero-libc on Linux)
+clang -std=c11 -O2 -ffreestanding -fno-stack-protector -c mylib.c -o mylib.o
+./dew build -o build/app --link-provider mylib mylib.o app.dew
+
+zig build-lib -static -OReleaseSmall -femit-bin=libzig.a mylib.zig
+./dew build -o build/app --link-provider ziglib libzig.a app.dew
+
+rustc --crate-type=staticlib -O -C panic=abort -o librust_nostd.a mylib.rs
+./dew build -o build/app --link-provider rustlib librust_nostd.a app.dew
+
+# 2. C with libc + libm (or direct system externs with --allow-extern)
+clang -std=c11 -O2 -c helper.c -o helper.o && llvm-ar rcs libhelper.a helper.o
+./dew build -o build/app --link-provider helper libhelper.a --allow-extern sysm --libc -lm app.dew
+
+# 3. Zig with libc (std.heap.c_allocator)
+zig build-lib -static -lc -OReleaseSmall -femit-bin=libzigc.a mylib.zig
+./dew build -o build/app --link-provider zigc libzigc.a --libc app.dew
+
+# 4. Rust std staticlib (Vec, thread_local!, std::panic::catch_unwind)
+rustc --crate-type=staticlib -O -o librust.a mylib.rs
+./dew build -o build/app --link-provider rustlib librust.a \
+  --libc -lgcc_s -lpthread -lm -ldl --link-arg=-Wl,--gc-sections app.dew
+
+# 5. Run first-class `dew test` against a native library
+./dew test --link-provider rustlib librust.a --libc -lgcc_s -lpthread -lm -ldl tests/ffi.dew
+```
+
+Run `just check-native-ffi` to execute the repository's end-to-end C, Zig, and Rust native linking test suite.
 
 ---
 
@@ -284,6 +327,22 @@ extern "@example/math" {
 1. The linker finds `"@example/math"` in `dew.lock`, reads its local `path` and `dew.json` (checking name & version), and selects the target artifact inside that package:
    - **Native:** `lib/<platform>.a` (or `lib/<platform>.o`) — verified with `llvm-nm` to ensure the package defines every requested symbol uniquely with no shadowing.
    - **Wasm:** `lib/wasm32.wasm` — merged into the final command (resolving transitive locked dependencies too).
-2. Unmatched namespaces become host imports on Wasm, or an unresolved-namespace error on native.
+2. A native package's `dew.json` may optionally declare `"native"` link requirements so consumers do not have to pass `--libc` or `-l` flags manually:
+   ```json
+   {
+     "name": "@example/rustmath",
+     "version": "1.0.0",
+     "native": {
+       "platforms": {
+         "linux-x86_64": {
+           "libc": true,
+           "libs": ["gcc_s", "pthread", "m", "dl"]
+         }
+       }
+     }
+   }
+   ```
+   Top-level `"libc"` and `"libs"` fields inside `"native"` apply to all native platforms and can be extended or overridden per platform under `"platforms"`.
+3. Unmatched namespaces become host imports on Wasm, or an unresolved-namespace error on native (unless bound via `--link-provider` or permitted via `--allow-extern`).
 
 **Next:** [Scoped Concurrency & SIMD Programming →](07-concurrency-and-simd.md)

@@ -41,9 +41,10 @@ def assemble_linux(clang, target, work, sources, *, flags=()):
     return objects
 
 
-def linux_objects(args, work, target, *, tasks=False, host_tls=False):
+def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=False):
     runtime = compile_checked(args, work, target, "linux", host_tls=host_tls, tasks=tasks)
     inspect = getattr(args, "native_debug_inspect", False)
+    uses_libc = host_libc or host_tls
     if getattr(args, "native_debug_info", "none") != "none":
         output = work / "runtime-debug.o"
         output.write_bytes(materialize_dwarf(runtime.read_bytes(), wrap=MUTATION_ENTRIES if inspect else ()))
@@ -52,6 +53,8 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False):
                "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
                "runtime/checked/stdlib_io_linux.S", "runtime/checked/net_linux.S",
                native_storage(work, "linux", compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)]
+    if uses_libc:
+        sources.append("runtime/linux/host_libc_main.c")
     if args.compiler_host:
         sources.append("runtime/linux/compiler_io.S")
     if getattr(args, "debugger_host", False):
@@ -61,7 +64,7 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False):
     if tasks:
         sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
     flags = ("-DDEW_DEBUG_UNWIND",) if getattr(args, "native_debug_info", "none") != "none" else ()
-    if host_tls:
+    if uses_libc:
         flags += ("-DDEW_HOST_LIBC",)
     if inspect:
         write_mutation_wrappers(work)
@@ -71,9 +74,12 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False):
     objs = [runtime, *assemble_linux(args.clang, target, work, sources, flags=flags)]
     if host_tls:
         tls_obj = work / f"{target}-tls_linux_openssl.o"
-        subprocess.run((args.clang, f"--target={target}-linux-gnu", "-std=c11", "-O2",
-                        "-Wall", "-Wextra", "-Werror", "-c",
-                        "runtime/checked/tls_linux_openssl.c", "-o", tls_obj), cwd=ROOT, check=True)
+        tls_cmd = [args.clang, f"--target={target}-linux-gnu"]
+        if target == "riscv64":
+            tls_cmd.extend(("-march=rv64imafd", "-mabi=lp64d"))
+        tls_cmd.extend(("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-c",
+                        "runtime/checked/tls_linux_openssl.c", "-o", tls_obj))
+        subprocess.run(tls_cmd, cwd=ROOT, check=True)
         objs.append(tls_obj)
     return objs
 

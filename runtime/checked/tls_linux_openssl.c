@@ -23,11 +23,8 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-extern uint32_t dd_main(uint64_t argc, char **argv);
-
-int main(int argc, char **argv) {
+static __attribute__((constructor)) void dew_tls_ignore_sigpipe(void) {
     signal(SIGPIPE, SIG_IGN);
-    return (int)dd_main((uint64_t)argc, argv);
 }
 
 typedef struct {
