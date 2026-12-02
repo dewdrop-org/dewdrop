@@ -639,8 +639,8 @@ def main():
             stage_future.result()
             oracle_future.result()
             stage = Stage(output)
-            lexed = check_lexer(stage, oracle, subdir("lexer"))
-            binaries = check_scalar(stage, args.compiler, subdir("scalar"))
+            lexed = check_lexer(stage, oracle, subdir("lexer-cases"))
+            binaries = check_scalar(stage, args.compiler, subdir("scalar-cases"))
             for future in side_futures:
                 future.result()
     print(f"Dew bootstrap parity passed for {lexed} lexer inputs and {binaries} scalar Wasm modules. "
