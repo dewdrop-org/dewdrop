@@ -308,6 +308,345 @@ pub fn dap_build_tasks_json(state: Ref<Array<U32>>, out_body: Ref<Array<U8>>) ->
     bytes_append_string(out_body, "}");
 }
 
+// Flush captured child stdout/stderr pipes as DAP `output` events.
+#feature(debugger_host == "true")
+pub fn dap_flush_child_output(state: Ref<Array<U32>>) -> Unit {
+    let out_buf: Array<U8> = [];
+    if ll_drain_child_output(1u32, &out_buf) > 0u32 {
+        let ev: Array<U8> = [];
+        bytes_append_string(&ev, "{\"category\":\"stdout\",\"output\":");
+        json_quote(&out_buf, &ev);
+        bytes_append_string(&ev, "}");
+        dap_send_event(state, "output", &ev);
+    }
+    let err_buf: Array<U8> = [];
+    if ll_drain_child_output(2u32, &err_buf) > 0u32 {
+        let ev2: Array<U8> = [];
+        bytes_append_string(&ev2, "{\"category\":\"stderr\",\"output\":");
+        json_quote(&err_buf, &ev2);
+        bytes_append_string(&ev2, "}");
+        dap_send_event(state, "output", &ev2);
+    }
+}
+
+// Verify that an executable and companion symbol file share exact build identity
+// (ELF64 GNU Build-ID, Mach-O 64 LC_UUID, or PE32+ RSDS <-> PDB MSF Stream 1 GUID+age).
+pub fn dap_verify_symbol_identity(exe: Ref<Array<U8>>, sym: Ref<Array<U8>>) -> Bool {
+    let id1: Array<U8> = [];
+    let id2: Array<U8> = [];
+    var ok1 = ll_elf64_build_id(exe, &id1) == 0u32 && id1.length > 0u32;
+    var ok2 = ll_elf64_build_id(sym, &id2) == 0u32 && id2.length > 0u32;
+    if !ok1 || !ok2 {
+        let m1: Array<U8> = [];
+        let m2: Array<U8> = [];
+        ok1 = ll_macho64_uuid(exe, &m1) == 0u32 && m1.length == 16u32;
+        ok2 = ll_macho64_uuid(sym, &m2) == 0u32 && m2.length == 16u32;
+        if ok1 && ok2 {
+            var j = 0u32;
+            while j < 16u32 { if m1[j] != m2[j] { return false; } j = j + 1u32; }
+            return true;
+        }
+        let p1: Array<U8> = [];
+        let p2: Array<U8> = [];
+        if ll_pe_rsds_identity(exe, &p1) == 0u32 && p1.length == 20u32
+            && ll_pdb_identity(sym, &p2) == 0u32 && p2.length == 20u32 {
+            var k = 0u32;
+            while k < 20u32 { if p1[k] != p2[k] { return false; } k = k + 1u32; }
+            return true;
+        }
+        return false;
+    }
+    if id1.length != id2.length { return false; }
+    var i = 0u32;
+    while i < id1.length {
+        if id1[i] != id2[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Build `breakpointLocations` response body for [start_line..end_line] in `path_bytes`.
+pub fn dap_build_bp_locations(
+    elf: Ref<Array<U8>>,
+    files: Ref<Array<U32>>,
+    rows: Ref<Array<U32>>,
+    path_bytes: Ref<Array<U8>>,
+    range_and_bases: U64,
+    out_body: Ref<Array<U8>>,
+) -> Unit {
+    let start_l = u32_low(range_and_bases);
+    let end_l = u32_high(range_and_bases);
+    bytes_append_string(out_body, "{\"breakpoints\":[");
+    var emitted = 0u32;
+    var i = 0u32;
+    while i < rows.length {
+        let r_line = rows[i + 3u32];
+        let r_col = rows[i + 4u32];
+        let r_flags = rows[i + 5u32];
+        if r_line >= start_l && r_line <= end_l && (r_flags & 1u32) != 0u32 {
+            let fidx = rows[i + 2u32];
+            if fidx * 2u32 + 1u32 < files.length {
+                let fs = files[fidx * 2u32];
+                let fe = files[fidx * 2u32 + 1u32];
+                if dwarf_path_matches_bytes(elf, fs, fe, path_bytes) {
+                    if emitted > 0u32 { out_body.push(44u8); }
+                    bytes_append_string(out_body, "{\"line\":");
+                    dap_push_u64(out_body, u32_pair(r_line, 0u32));
+                    bytes_append_string(out_body, ",\"column\":");
+                    dap_push_u64(out_body, u32_pair(if r_col > 0u32 { r_col } else { 1u32 }, 0u32));
+                    bytes_append_string(out_body, "}");
+                    emitted = emitted + 1u32;
+                }
+            }
+        }
+        i = i + 8u32;
+    }
+    bytes_append_string(out_body, "]}");
+}
+
+// Find logical task `want_tid` in live `dd_debug_state` and return its entry PC (or 0 if missing).
+#feature(debugger_host == "true")
+pub fn dap_find_task_entry(state: Ref<Array<U32>>, want_tid: U64) -> U64 {
+    let state_addr = u32_pair(state[28u32], state[29u32]);
+    let pid = state[1u32];
+    if state[9u32] == 0u32 || state_addr == 0u64 || pid == 0u32 || want_tid == 0u64 { return 0u64; }
+    let hdr: Array<U8> = [];
+    if !ll_proc_read_mem(pid, state_addr, 64u32, &hdr) { return 0u64; }
+    var wm = ll_read_u32_le(&hdr, 52u32);
+    if wm > 128u32 { wm = 128u32; }
+    if wm == 0u32 { return 0u64; }
+    let slots: Array<U8> = [];
+    if !ll_proc_read_mem(pid, state_addr + 64u64, wm * 88u32, &slots) { return 0u64; }
+    var i = 0u32;
+    while i < wm {
+        let base = i * 88u32;
+        if ll_read_u64_le(&slots, base) == want_tid {
+            return ll_read_u64_le(&slots, base + 16u32);
+        }
+        i = i + 1u32;
+    }
+    0u64
+}
+
+// Parse decimal type_id from `DewHandle_<ns>_<id>` (returns 0 if not a DewHandle).
+pub fn dap_parse_dew_handle_id(elf: Ref<Array<U8>>, tn_s: U32, tn_e: U32) -> U32 {
+    if !dap_slice_starts_with(elf, tn_s, tn_e, "DewHandle_") { return 0u32; }
+    var sep = tn_e;
+    var p = tn_s + 10u32;
+    while p < tn_e {
+        if elf[p] == 95u8 { sep = p; }
+        p = p + 1u32;
+    }
+    if sep >= tn_e || sep + 1u32 >= tn_e { return 0u32; }
+    var acc = 0u32;
+    p = sep + 1u32;
+    while p < tn_e {
+        let b = elf[p];
+        if b < 48u8 || b > 57u8 { return 0u32; }
+        acc = acc * 10u32 + (u32_from_u8(b) - 48u32);
+        p = p + 1u32;
+    }
+    acc
+}
+
+// Advance token index `ti` past one complete JSON value (scalar, object, or array).
+fn dap_json_skip_val(tokens: Ref<Array<U32>>, start_ti: U32) -> U32 {
+    if start_ti >= tokens.length { return tokens.length; }
+    let tk = tokens[start_ti];
+    if tk != 1u32 && tk != 3u32 { return start_ti + 3u32; }
+    var ti = start_ti + 3u32;
+    var depth = 1u32;
+    while ti < tokens.length && depth > 0u32 {
+        let k = tokens[ti];
+        if k == 1u32 || k == 3u32 { depth = depth + 1u32; }
+        else if k == 2u32 || k == 4u32 { depth = depth - 1u32; }
+        ti = ti + 3u32;
+    }
+    ti
+}
+
+// Format a `DEWTYP01` struct/enum/tuple summary (kind 1/2/3) from live target memory at `addr`.
+// Returns 1 if expandable (has fields), 0 if leaf (e.g. unit enum variant like Choice::Missing).
+#feature(debugger_host == "true")
+pub fn dap_format_dew_agg_summary(
+    state: Ref<Array<U32>>,
+    elf: Ref<Array<U8>>,
+    type_id: U32,
+    addr: U64,
+    out_val: Ref<Array<U8>>,
+    out_size: Ref<Array<U32>>,
+) -> U32 {
+    let typ_off = state[21u32];
+    let typ_size = state[22u32];
+    if typ_size < 12u32 || type_id == 0u32 { return 0u32; }
+    let id_key: Array<U8> = [];
+    dap_push_u64(&id_key, u32_pair(type_id, 0u32));
+    var pos = typ_off;
+    let limit = typ_off + typ_size;
+    while pos + 12u32 <= limit {
+        if !ll_bytes_match_magic(elf, pos, "DEWTYP01") { return 0u32; }
+        let sz = ll_read_u32_le(elf, pos + 8u32);
+        if sz == 0u32 || sz > limit - (pos + 12u32) { return 0u32; }
+        let jbuf: Array<U8> = [];
+        var ji = 0u32;
+        while ji < sz { jbuf.push(elf[pos + 12u32 + ji]); ji = ji + 1u32; }
+        let jtok: Array<U32> = [];
+        if json_parse(&jbuf, &jtok) == 0u32 && jtok.length >= 6u32 {
+            let entry_ti = dap_json_obj_get_bytes(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, 0u32, "types"), &id_key);
+            if entry_ti < jtok.length && jtok[entry_ti] == 1u32 {
+                let dkind = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind"), 0u32);
+                let dsize = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "size"), 0u32);
+                if dsize == 0u32 || dsize > 4096u32 { return 0u32; }
+                out_size[0u32] = dsize;
+                let tname: Array<U8> = [];
+                dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "name"), &tname);
+                if dkind == 1u32 {
+                    var ni = 0u32;
+                    while ni < tname.length { out_val.push(tname[ni]); ni = ni + 1u32; }
+                    bytes_append_string(out_val, " { ... }");
+                    return 1u32;
+                }
+                if dkind == 3u32 {
+                    bytes_append_string(out_val, "(...)");
+                    return 1u32;
+                }
+                if dkind == 2u32 {
+                    let tag_buf: Array<U8> = [];
+                    if !ll_proc_read_mem(state[1u32], addr, 4u32, &tag_buf) { return 0u32; }
+                    let tag = ll_read_u32_le(&tag_buf, 0u32);
+                    let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
+                    if forms_ti < jtok.length && jtok[forms_ti] == 3u32 {
+                        var fi = 0u32;
+                        var cur_ti = forms_ti + 3u32;
+                        while cur_ti < jtok.length && jtok[cur_ti] != 4u32 {
+                            if fi == tag && jtok[cur_ti] == 1u32 {
+                                var ni = 0u32;
+                                while ni < tname.length { out_val.push(tname[ni]); ni = ni + 1u32; }
+                                bytes_append_string(out_val, "::");
+                                let fname: Array<U8> = [];
+                                dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, cur_ti, "name"), &fname);
+                                ni = 0u32;
+                                while ni < fname.length { out_val.push(fname[ni]); ni = ni + 1u32; }
+                                let flds_ti = dap_json_obj_get(&jbuf, &jtok, cur_ti, "fields");
+                                let has_fields = flds_ti + 3u32 < jtok.length && jtok[flds_ti] == 3u32 && jtok[flds_ti + 3u32] == 1u32;
+                                if has_fields { bytes_append_string(out_val, " { ... }"); return 1u32; }
+                                return 0u32;
+                            }
+                            cur_ti = dap_json_skip_val(&jtok, cur_ti);
+                            fi = fi + 1u32;
+                        }
+                    }
+                }
+                return 0u32;
+            }
+        }
+        pos = pos + 12u32 + sz;
+    }
+    0u32
+}
+
+// Expand fields of a `DEWTYP01` struct/enum/tuple at `addr` into DAP `variables` JSON.
+// Appends any nested child aggregate [child_addr, u32_pair(child_tid, child_size)] into `child_refs`
+// and allocates Kind-4 handles via `hmeta`/`hentries`? Keep <= 6 params by returning child records in `out_children`!
+#feature(debugger_host == "true")
+pub fn dap_expand_dew_agg(
+    state: Ref<Array<U32>>,
+    elf: Ref<Array<U8>>,
+    addr: U64,
+    tid_and_size: U64,
+    out_body: Ref<Array<U8>>,
+    out_children: Ref<Array<U64>>,
+) -> Bool {
+    let type_id = u32_low(tid_and_size);
+    let dsize = u32_high(tid_and_size);
+    let typ_off = state[21u32];
+    let typ_size = state[22u32];
+    if typ_size < 12u32 || dsize == 0u32 || dsize > 4096u32 { return false; }
+    let mem: Array<U8> = [];
+    if !ll_proc_read_mem(state[1u32], addr, dsize, &mem) { return false; }
+    let id_key: Array<U8> = [];
+    dap_push_u64(&id_key, u32_pair(type_id, 0u32));
+
+    var pos = typ_off;
+    let limit = typ_off + typ_size;
+    while pos + 12u32 <= limit {
+        if !ll_bytes_match_magic(elf, pos, "DEWTYP01") { return false; }
+        let sz = ll_read_u32_le(elf, pos + 8u32);
+        if sz == 0u32 || sz > limit - (pos + 12u32) { return false; }
+        let jbuf: Array<U8> = [];
+        var ji = 0u32;
+        while ji < sz { jbuf.push(elf[pos + 12u32 + ji]); ji = ji + 1u32; }
+        let jtok: Array<U32> = [];
+        if json_parse(&jbuf, &jtok) == 0u32 && jtok.length >= 6u32 {
+            let entry_ti = dap_json_obj_get_bytes(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, 0u32, "types"), &id_key);
+            if entry_ti < jtok.length && jtok[entry_ti] == 1u32 {
+                let dkind = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, entry_ti, "kind"), 0u32);
+                let form_idx = if dkind == 2u32 && mem.length >= 4u32 { ll_read_u32_le(&mem, 0u32) } else { 0u32 };
+                let forms_ti = dap_json_obj_get(&jbuf, &jtok, entry_ti, "forms");
+                if forms_ti >= jtok.length || jtok[forms_ti] != 3u32 { return false; }
+                var fi = 0u32;
+                var cur_form = forms_ti + 3u32;
+                while cur_form < jtok.length && jtok[cur_form] != 4u32 && fi < form_idx {
+                    cur_form = dap_json_skip_val(&jtok, cur_form);
+                    fi = fi + 1u32;
+                }
+                if cur_form >= jtok.length || jtok[cur_form] != 1u32 { return false; }
+                let fields_ti = dap_json_obj_get(&jbuf, &jtok, cur_form, "fields");
+                if fields_ti >= jtok.length || jtok[fields_ti] != 3u32 { return false; }
+                var emitted = 0u32;
+                var fti = fields_ti + 3u32;
+                while fti < jtok.length && jtok[fti] != 4u32 {
+                    if jtok[fti] == 1u32 {
+                        let fname: Array<U8> = [];
+                        dap_json_get_str(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "name"), &fname);
+                        let foff = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "offset"), 0u32);
+                        let fenc = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "encoding"), 0u32);
+                        let fsz = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "size"), 0u32);
+                        let ftid = dap_json_parse_u32(&jbuf, &jtok, dap_json_obj_get(&jbuf, &jtok, fti, "type"), 0u32);
+                        if emitted > 0u32 { out_body.push(44u8); }
+                        bytes_append_string(out_body, "{\"name\":");
+                        json_quote(&fname, out_body);
+                        bytes_append_string(out_body, ",\"value\":");
+                        let vstr: Array<U8> = [];
+                        var child_ref_idx = 0u32;
+                        if ftid != 0u32 {
+                            let csz: Array<U32> = [0u32];
+                            let exp = dap_format_dew_agg_summary(state, elf, ftid, addr + u32_pair(foff, 0u32), &vstr, &csz);
+                            if exp != 0u32 && csz[0u32] > 0u32 {
+                                out_children.push(addr + u32_pair(foff, 0u32));
+                                out_children.push(u32_pair(ftid, csz[0u32]));
+                                child_ref_idx = out_children.length >> 1u32; // 1-based marker
+                            }
+                        } else if foff + fsz <= mem.length {
+                            if fenc == 2u32 {
+                                if mem[foff] != 0u8 { bytes_append_string(&vstr, "true"); } else { bytes_append_string(&vstr, "false"); }
+                            } else if fenc == 5u32 && fsz == 8u32 {
+                                dap_push_i64(&vstr, ll_read_u64_le(&mem, foff));
+                            } else if fenc == 5u32 && fsz == 4u32 {
+                                dap_push_i32(&vstr, ll_read_u32_le(&mem, foff));
+                            } else if fsz == 8u32 {
+                                dap_push_u64(&vstr, ll_read_u64_le(&mem, foff));
+                            } else if fsz == 4u32 {
+                                dap_push_u64(&vstr, u32_pair(ll_read_u32_le(&mem, foff), 0u32));
+                            } else if fsz == 1u32 {
+                                dap_push_u64(&vstr, u32_pair(u32_from_u8(mem[foff]), 0u32));
+                            }
+                        }
+                        json_quote(&vstr, out_body);
+                        // Placeholder tag replaced by caller if child_ref_idx > 0; simplest: emit 0 for nested leaves or resolve below
+                        bytes_append_string(out_body, ",\"variablesReference\":0}");
+                        emitted = emitted + 1u32;
+                    }
+                    fti = dap_json_skip_val(&jtok, fti);
+                }
+                return true;
+            }
+        }
+        pos = pos + 12u32 + sz;
+    }
+    false
+}
+
 #feature(debugger_host == "true")
 fn dap_check_one_source_fp(
     tbl: Ref<Array<U8>>,

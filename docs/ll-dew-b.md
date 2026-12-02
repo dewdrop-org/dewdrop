@@ -53,11 +53,12 @@ layer written in Dew and compiled by Dewdrop:
 | --- | --- | --- |
 | **`in_tape_reter` (expression tape engine)** | `ll-dew-b/src/in_tape_reter.dew` | Direct-to-tape Pratt parser and stack interpreter (`in_tape_reter`); exact `U8`/`I32`/`U32`/`I64`/`U64`/`Bool`/`Unit` Dew arithmetic, explicit casts, field/index lookup, short-circuit jumps, strict P9 caps (4,096 chars, 256 tokens, depth 32, 512 ops), zero target calls. |
 | **Binary & metadata decoders** | `ll-dew-b/src/formats.dew` | 64-bit FNV-1a hashing; `DEWSRC01`, `DEWCOL01`, `DEWTYP01`, `DEWDBG02`, bounds-checked ELF64 section / `.note.gnu.build-id` / `.symtab` decoders, Mach-O 64-bit `LC_SEGMENT_64` + `LC_UUID` decoders (for macOS `.dSYM`), PE32+ COFF section & CodeView `RSDS` PDB GUID+age extractors, and unified multi-format `ll_bin_find_debug_section`. |
+| **Windows PDB & CodeView C13 decoder** | `ll-dew-b/src/pdb.dew` | Pure-Dew Microsoft MSF 7.00 SuperBlock & Stream Directory reader, Stream 1 PDB Info GUID+age extractor (verified byte-for-byte against PE32+ `RSDS`), DBI Stream 3 module stream scanner, and CodeView `S_GPROC32`/`S_LPROC32` + `DEBUG_S_LINES` C13 decoder. |
 | **DWARF 5 decoder & unwinder** | `ll-dew-b/src/dwarf.dew` | Zero-scratch LEB128 decoders; DWARF 5 `.debug_line` (`pc <-> file:line:col`), `.debug_abbrev` + `.debug_info` (subprograms, variables, lexical scopes, `DW_TAG_inlined_subroutine`, types), `.debug_rnglists`, `.debug_loclists` + location evaluator (`DW_OP_reg*`, `DW_OP_breg*`, `DW_OP_fbreg`, `DW_OP_implicit_value`, `DW_OP_constu`/`DW_OP_stack_value`, composite `DW_OP_piece`), and `.debug_frame` CIE/FDE CFA/saved-register unwinding. |
 | **Checked-runtime inspector** | `ll-dew-b/src/runtime.dew` | `dd_debug_runtime_descriptor` (`DEWRT01\0` v1 ABI 2) validation, activation context resolution (`context(tid, cfa)`), generational scratch/arena slot & handle validation, batched checked-array page reads (`MAX_PAGE = 256`), seqlock-protected logical task snapshots, cycle depth limits (`MAX_DEPTH = 32`), and per-request read budgets. |
 | **DAP framing & session core** | `ll-dew-b/src/protocol.dew` | Bounded ASCII/UTF-8 `Content-Length` framing (`MAX_PACKET = 1 MiB` rejected before reading payload, `MAX_HEADER = 8 KiB`, `MAX_FIELDS = 32`), `stdlib/json.dew` envelope validation, monotonic stop-epoch opaque handles (`MAX_HANDLES = 8,192`), `hit_filter` (`N`, `>=N`, `%N`), 0/1-based coordinate conversion, and DAP session state machine enforcing Section 18.3 non-goals. |
-| **Native OS host adapters (`--debugger-host`)** | `ll-dew-b/src/ptrace.dew`, `ll-dew-b/native/{ptrace_host.dew,linux_ptrace.S,macos_mach_host.dew,windows_debug_host.dew,windows_debug_abi.S,kernel32_debug.def}` | Opt-in freestanding Dew process-control adapters with zero byte impact on default builds: **Linux** (`fork`/`PTRACE_TRACEME`/`execve`/`wait4`/`ptrace`/`process_vm_readv` across x86-64, AArch64, RISC-V 64), **macOS** (`libSystem` `posix_spawn` + Mach `task_for_pid`/`mach_vm_*`/`thread_get_state` for ARM64 & x86-64), and **Windows** (`KERNEL32.dll` `CreateProcessW`/`WaitForDebugEvent`/`ReadProcessMemory`/`GetThreadContext` for x86-64 & ARM64). |
-| **Stdio DAP server & VS Code integration** | `ll-dew-b/src/dap_server.dew`, `ll-dew-b/src/dap_features.dew`, `scripts/build_ll_dew_b.py`, `editors/vscode/` | 100% self-hosted stdio DAP server (`just ll-dew-b` -> `build/ll-dew-b`, zero libc/CRT) with conditional/hit-count/logpoint/function breakpoints, real `next`/`stepOut`/`stepIn`, nested `DW_TAG_inlined_subroutine` stack frames, checked-fault `dd_debug_checked_fault` + `exceptionInfo`, `.debug_dew_sources` FNV-1a verification, `.debug_dew_types` checked-array paging, `dewdrop/tasks`, `loadedSources`, `modules`, `attach`/`detach`, `in_tape_reter` live evaluation, and `"debuggerBackend": "ll-dew-b"` support in VS Code. |
+| **Native OS host adapters (`--debugger-host`)** | `ll-dew-b/src/ptrace.dew`, `ll-dew-b/native/{ptrace_host.dew,linux_ptrace.S,macos_mach_host.dew,windows_debug_host.dew,windows_debug_abi.S,kernel32_debug.def}` | Opt-in freestanding Dew process-control adapters with zero byte impact on default builds: **Linux** (`fork`/`PTRACE_TRACEME`/`pipe2`/`dup3`/`execve`/`wait4`/`ptrace`/`process_vm_readv` across x86-64, AArch64, RISC-V 64), **macOS** (`libSystem` `posix_spawn` + Mach `task_for_pid`/`mach_vm_*`/`thread_get_state` for ARM64 & x86-64), and **Windows** (`KERNEL32.dll` `CreateProcessW`/`WaitForDebugEvent`/`ReadProcessMemory`/`GetThreadContext` + arch-specific single-step for x86-64 & ARM64). |
+| **Stdio DAP server & VS Code integration** | `ll-dew-b/src/dap_server.dew`, `ll-dew-b/src/dap_features.dew`, `scripts/build_ll_dew_b.py`, `editors/vscode/` | 100% self-hosted stdio DAP server (`just ll-dew-b` -> `build/ll-dew-b`, zero libc/CRT) with conditional/hit-count/logpoint/function breakpoints, `breakpointLocations`, `source`, real `next`/`stepOut`/`stepIn`, nested `DW_TAG_inlined_subroutine` stack frames, checked-fault `dd_debug_checked_fault` + frameless leaf unwind + `exceptionInfo`, captured child stdout/stderr DAP `output` events, `.debug_dew_sources` FNV-1a verification, split companion symbol verification (`arguments.symbols`), `.debug_dew_types` (`DEWTYP01`) struct/enum/array/ref inspection & expansion, `dewdrop/tasks` + `dewdrop/selectTask`, `loadedSources`, `modules`, `attach`/`detach`, `in_tape_reter` live evaluation, and `"debuggerBackend": "ll-dew-b"` support in VS Code. |
 | **Frozen reference oracle** | `debugger/` | Existing Python adapter kept frozen for differential parity verification until `ll-dew-b` passes all P0–P9 gates. |
 
 ---
@@ -130,10 +131,31 @@ specified and qualified:
 
 ---
 
-## 6. Verification contract
+## 6. Verification contract and platform status
 
-Every `ll-dew-b` milestone must pass parity against the existing suites before advertising
-support:
+`scripts/check_ll_dew_b.py` (wired into `.github/workflows/self-host.yml` and `just check-ll-dew-b`)
+verifies the self-hosted `ll-dew-b` build end to end:
+
+- **Live execution verified on Linux x86-64 & Wasmtime:**
+  - Native self-test (`exit=42`, static zero-libc ELF) and CLI startup check (`exit=0`)
+  - Wasm32-WASI self-test under Wasmtime (`exit=42`)
+  - Live DWARF 5 inspection of real debug + release-optimized Dew ELFs AND live Windows
+    PE32+/PDB (MSF 7.00 / Stream 1 GUID+age / `.dewdbg` / CodeView C13) inspection (`exit=42`)
+  - Live zero-LLDB `ptrace` debugging of real Dew binaries (`exit=42`)
+  - 12-session live stdio DAP suite covering multi-file breakpoints, checked runtime values,
+    disassembly/memory, conditional/hit-count/logpoint/function BPs, `next`/`stepOut`/`stepIn`,
+    checked-fault `exceptionInfo` + captured child stderr, nested release inlines + `DW_OP_piece`,
+    `dewdrop/tasks` + `dewdrop/selectTask`, live `attach`/`detach`, `DEWTYP01` struct/enum
+    expansion + `breakpointLocations` + `source`, and split companion `.debug` symbols + Build-ID
+    mismatch rejection
+  - Release `BUILD-04` code identity + `llvm-dwarfdump --verify` on `ll-dew-b` itself
+- **Cross-compilation, linking, and freestanding audit verified (live host execution undecided until
+  tested on target hardware/runners):**
+  - `linux-aarch64` static zero-libc ELF (`--debugger-host` audited with `check_freestanding`)
+  - `windows-x86_64` and `windows-aarch64` zero-CRT PE32+ `.exe` (linked via `lld-link` + `kernel32_debug.def`)
+  - `macos-aarch64` and `macos-x86_64` Mach-O `.obj` bundles (for `clang -nostdlib -lSystem`)
+
+Additional parity and fixed-point gates:
 
 - `scripts/check_optimized_debug.py` (release code identity, optimized values/splits/inlines,
   symbol pairing, source fingerprints, self-host compiler debugging)

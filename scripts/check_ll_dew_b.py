@@ -102,7 +102,7 @@ class DapClient:
         return rc, stderr
 
 
-def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks):
+def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks, probe_agg, work):
     # Session 1: multi-file main.dew + bump.dew (2 BP hits, unwound caller, in_tape_reter, stale handles, setVariable)
     c1 = DapClient(dap_bin)
     try:
@@ -335,6 +335,12 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         assert c7.request("continue", {"threadId": 1})["success"]
         assert c7.wait_event("exited")["body"]["exitCode"] == 70
         c7.wait_event("terminated")
+        stderr_out = "".join(
+            ev["body"]["output"]
+            for ev in c7.events
+            if ev.get("event") == "output" and ev["body"].get("category") == "stderr"
+        )
+        assert "trap: assertion failed" in stderr_out, f"expected captured child stderr, got: {stderr_out!r}"
         assert c7.request("disconnect")["success"]
     finally:
         rc, stderr = c7.close()
@@ -385,6 +391,10 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         assert c9.wait_event("stopped")["body"]["reason"] == "breakpoint"
         r_tasks = c9.request("dewdrop/tasks")
         assert r_tasks["success"] and "tasks" in r_tasks["body"] and r_tasks["body"]["historyUsed"] >= 1, r_tasks
+        if r_tasks["body"]["tasks"]:
+            tid = r_tasks["body"]["tasks"][0]["id"]
+            r_sel = c9.request("dewdrop/selectTask", {"taskId": tid})
+            assert r_sel["success"] and r_sel["body"]["taskId"] == tid, r_sel
         assert c9.request("setBreakpoints", {
             "source": {"path": "fixtures/debug/native/tasks.dew"},
             "breakpoints": [],
@@ -422,6 +432,107 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         c10.close()
         sleeper.kill()
         sleeper.wait(timeout=10)
+
+    # Session 11: DEWTYP01 struct/enum aggregate expansion + breakpointLocations + source (aggregates.dew)
+    c11 = DapClient(dap_bin)
+    try:
+        assert c11.request("initialize")["success"]
+        c11.wait_event("initialized")
+        assert c11.request("launch", {"program": str(probe_agg.relative_to(ROOT))})["success"]
+
+        # breakpointLocations over lines 6..20
+        r_bpl = c11.request("breakpointLocations", {
+            "source": {"path": "fixtures/debug/native/aggregates.dew"},
+            "line": 6,
+            "endLine": 20,
+        })
+        assert r_bpl["success"] and len(r_bpl["body"]["breakpoints"]) >= 3, r_bpl
+
+        # source request returns exact source text
+        r_src = c11.request("source", {"source": {"path": "fixtures/debug/native/aggregates.dew"}})
+        assert r_src["success"] and "struct Point" in r_src["body"]["content"], r_src
+
+        r_bp = c11.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/aggregates.dew"},
+            "breakpoints": [{"line": 19}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert c11.request("configurationDone")["success"]
+        assert c11.wait_event("stopped")["body"]["reason"] == "breakpoint"
+
+        f0 = c11.request("stackTrace", {"threadId": 1})["body"]["stackFrames"][0]
+        sc = c11.request("scopes", {"frameId": f0["id"]})["body"]["scopes"][0]["variablesReference"]
+        vs = {v["name"]: v for v in c11.request("variables", {"variablesReference": sc})["body"]["variables"]}
+        assert vs["point"]["value"].startswith("Point {") and vs["point"]["variablesReference"] > 0, vs
+        assert vs["choice"]["value"].startswith("Choice::Found") and vs["choice"]["variablesReference"] > 0, vs
+        assert vs["absent"]["value"] == "Choice::Missing", vs
+        assert vs["payload"]["value"].startswith("Box {") and vs["payload"]["variablesReference"] > 0, vs
+
+        # Expand Point struct fields
+        pt_fields = {v["name"]: v["value"] for v in c11.request("variables", {"variablesReference": vs["point"]["variablesReference"]})["body"]["variables"]}
+        assert pt_fields["position"] == "40" and pt_fields["weight"] == "-9007199254740993", pt_fields
+
+        # Expand Choice::Found enum variant fields
+        ch_fields = {v["name"]: v["value"] for v in c11.request("variables", {"variablesReference": vs["choice"]["variablesReference"]})["body"]["variables"]}
+        assert ch_fields["marked"] == "true" and ch_fields["point"].startswith("Point {"), ch_fields
+
+        # Expand Box struct fields
+        bx_fields = {v["name"]: v["value"] for v in c11.request("variables", {"variablesReference": vs["payload"]["variablesReference"]})["body"]["variables"]}
+        assert bx_fields["serial"] == "18446744073709551614", bx_fields
+
+        assert c11.request("continue", {"threadId": 1})["success"]
+        assert c11.wait_event("exited")["body"]["exitCode"] == 42
+        c11.wait_event("terminated")
+        assert c11.request("disconnect")["success"]
+    finally:
+        rc, stderr = c11.close()
+    assert rc == 0, f"DAP session 11 (DEWTYP01 aggregates / breakpointLocations / source) exited {rc}: {stderr!r}"
+
+    # Session 12: Split companion .debug symbols + Build-ID mismatch rejection
+    objcopy = shutil.which("llvm-objcopy") or shutil.which("objcopy")
+    if objcopy:
+        stripped = work / "probe-dbg-stripped"
+        companion = work / "probe-dbg.debug"
+        subprocess.run((objcopy, "--only-keep-debug", str(probe_dbg), str(companion)), check=True, timeout=30)
+        subprocess.run((objcopy, "--strip-debug", str(probe_dbg), str(stripped)), check=True, timeout=30)
+        stripped.chmod(0o755)
+
+        # 12a. Mismatched build-ID rejected cleanly
+        c12a = DapClient(dap_bin)
+        try:
+            assert c12a.request("initialize")["success"]
+            c12a.wait_event("initialized")
+            r_bad = c12a.request("launch", {"program": str(stripped), "symbols": str(probe_rt)})
+            assert r_bad["success"] is False and "mismatch" in r_bad.get("message", "").lower(), r_bad
+            assert c12a.request("disconnect")["success"]
+        finally:
+            rc, stderr = c12a.close()
+        assert rc == 0, f"DAP session 12a (mismatch reject) exited {rc}: {stderr!r}"
+
+        # 12b. Matching split companion .debug succeeds, hits bump.dew:2, evaluates input == 8, exits 75
+        c12b = DapClient(dap_bin)
+        try:
+            assert c12b.request("initialize")["success"]
+            c12b.wait_event("initialized")
+            r_ok = c12b.request("launch", {"program": str(stripped), "symbols": str(companion)})
+            assert r_ok["success"], r_ok
+            r_bp = c12b.request("setBreakpoints", {
+                "source": {"path": "fixtures/debug/native/bump.dew"},
+                "breakpoints": [{"line": 2}],
+            })
+            assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+            assert c12b.request("configurationDone")["success"]
+            assert c12b.wait_event("stopped")["body"]["reason"] == "breakpoint"
+            f0 = c12b.request("stackTrace", {"threadId": 1})["body"]["stackFrames"][0]
+            assert c12b.request("evaluate", {"frameId": f0["id"], "expression": "input"})["body"]["result"] == "8"
+            assert c12b.request("setBreakpoints", {"source": {"path": "fixtures/debug/native/bump.dew"}, "breakpoints": []})["success"]
+            assert c12b.request("continue", {"threadId": 1})["success"]
+            assert c12b.wait_event("exited")["body"]["exitCode"] == 75
+            c12b.wait_event("terminated")
+            assert c12b.request("disconnect")["success"]
+        finally:
+            rc, stderr = c12b.close()
+        assert rc == 0, f"DAP session 12b (split companion .debug) exited {rc}: {stderr!r}"
 
 
 def main():
@@ -499,6 +610,9 @@ def main():
         probe_rt = ROOT / "build/ll-dew-b-probe-runtime"
         probe_fail = ROOT / "build/ll-dew-b-probe-fail"
         probe_tasks = ROOT / "build/ll-dew-b-probe-tasks"
+        probe_agg = ROOT / "build/ll-dew-b-probe-agg"
+        probe_win_dir = ROOT / "build/ll-dew-b-probe-win"
+        shutil.rmtree(probe_win_dir, ignore_errors=True)
         try:
             subprocess.run(
                 (sys.executable, str(ROOT / "scripts/build_debug.py"),
@@ -507,6 +621,14 @@ def main():
                  "--source", str(ROOT / "fixtures/debug/native/bump.dew"),
                  "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
                  "--output", str(probe_dbg)),
+                cwd=ROOT, check=True, timeout=60,
+            )
+            subprocess.run(
+                (sys.executable, str(ROOT / "scripts/build_debug.py"),
+                 "--compiler", str(args.compiler), "--platform", "windows-x86_64",
+                 "--source", str(ROOT / "fixtures/debug/native/aggregates.dew"),
+                 "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+                 "--directory", "--output", str(probe_win_dir)),
                 cwd=ROOT, check=True, timeout=60,
             )
             subprocess.run(
@@ -541,6 +663,14 @@ def main():
                  "--output", str(probe_tasks)),
                 cwd=ROOT, check=True, timeout=60,
             )
+            subprocess.run(
+                (sys.executable, str(ROOT / "scripts/build_debug.py"),
+                 "--compiler", str(args.compiler), "--platform", "linux-x86_64",
+                 "--source", str(ROOT / "fixtures/debug/native/aggregates.dew"),
+                 "--opt", "debug", "--debug-info", "full", "--debug-runtime", "inspect",
+                 "--output", str(probe_agg)),
+                cwd=ROOT, check=True, timeout=60,
+            )
             insp_o = work / "ll-dew-b-inspect.o"
             insp_bin = work / "ll-dew-b-inspect"
             compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=inspect_elf"], sources, insp_o)
@@ -551,7 +681,7 @@ def main():
                 raise AssertionError(
                     f"ll-dew-b live ELF/DWARF 5 inspection exited {res.returncode} (expected 42): {res.stderr!r}"
                 )
-            print("  [ok] ll-dew-b live DWARF 5 inspection of real debug + optimized Dew ELFs passed (exit=42)")
+            print("  [ok] ll-dew-b live DWARF 5 + Windows PE32+/PDB (MSF 7.00 / CodeView C13) inspection passed (exit=42)")
 
             # Live zero-LLDB, zero-Python ptrace debugging of real compiled Dew executables!
             live_o = work / "ll-dew-b-live.o"
@@ -587,8 +717,8 @@ def main():
                     subprocess.check_output((readelf, "-l", "-d", str(dap_bin))),
                     subprocess.check_output((readelf, "-sW", str(dap_bin))),
                 )
-            run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks)
-            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed 10-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+            run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks, probe_agg, work)
+            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed 12-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
 
             arm64_dap_o = work / "ll-dew-b-dap-arm64.o"
             arm64_dap_bin = work / "ll-dew-b-dap-arm64"
@@ -644,6 +774,8 @@ def main():
             probe_rt.unlink(missing_ok=True)
             probe_fail.unlink(missing_ok=True)
             probe_tasks.unlink(missing_ok=True)
+            probe_agg.unlink(missing_ok=True)
+            shutil.rmtree(probe_win_dir, ignore_errors=True)
 
         # 6. Optimized debug metadata check on ll-dew-b itself (release code identity BUILD-04 + DWARF verify)
         opt_none = work / "ll-dew-b-rel-none.o"

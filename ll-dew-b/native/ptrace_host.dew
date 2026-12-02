@@ -3,14 +3,24 @@
 // Zero libc, zero external libraries.
 
 extern "dew.platform" {
-    fn ll_host_fork_exec(path: Address, argv: Address, envp: Address) -> U64 = "ll_sys_fork_exec_traceme";
+    fn ll_host_fork_exec(path: Address, argv: Address, envp: Address, fds: Address) -> U64 = "ll_sys_fork_exec_traceme";
     fn ll_host_ptrace(req: U64, pid: U64, addr: U64, data: U64) -> U64 = "ll_sys_ptrace";
     fn ll_host_wait4(pid: U64, status: Address, options: U64, rusage: Address) -> U64 = "ll_sys_wait4";
     fn ll_host_kill(pid: U64, sig: U64) -> U64 = "ll_sys_kill";
     fn ll_host_vm_readv(pid: U64, liov: Address, lcnt: U64, riov: Address, rcnt: U64, flags: U64) -> U64 = "ll_sys_process_vm_readv";
+    fn ll_host_pipe2(fds: Address, flags: U64) -> U64 = "ll_sys_pipe2";
+    fn ll_host_child_fds() -> Address = "ll_child_fds_ptr";
 }
 
-// Launch executable at `path` (Ref<Array<U8>>) under PTRACE_TRACEME.
+fn ll_close_saved_pipes() -> Unit {
+    let cf = ll_host_child_fds();
+    let r1 = raw_load32(cf);
+    let r2 = raw_load32(cf + 4);
+    if r1 != 0u32 { stdlib_linux_close(r1); raw_store32(cf, 0u32); }
+    if r2 != 0u32 { stdlib_linux_close(r2); raw_store32(cf + 4, 0u32); }
+}
+
+// Launch executable at `path` (Ref<Array<U8>>) under PTRACE_TRACEME with isolated stdout/stderr pipes.
 // Returns child PID (> 0) or negative Linux errno as U64 (high bit set) / 0 on bad path.
 export fn ds_ll_launch(path: U64) -> U64 {
     let path_slot = borrowed_slot(path);
@@ -20,12 +30,30 @@ export fn ds_ll_launch(path: U64) -> U64 {
     if page == 0 { return 0u64; }
     var result = 0u64;
     if stdlib_copy_path(path_slot, page, path_bytes) {
+        ll_close_saved_pipes();
         let argv = page + 4096;
         let envp = page + 4112;
+        let fds = page + 4128; // [out_r, out_w, err_r, err_w]
         raw_store64(argv, page);
         raw_store64(argv + 8, 0u64);
         raw_store64(envp, 0u64);
-        result = ll_host_fork_exec(page, argv, envp);
+        // O_CLOEXEC (0x80000 = 524288) | O_NONBLOCK (0x800 = 2048) = 526336
+        let p1 = ll_host_pipe2(fds, 526336u64);
+        let p2 = ll_host_pipe2(fds + 8, 526336u64);
+        let use_pipes = p1 == 0u64 && p2 == 0u64;
+        result = ll_host_fork_exec(page, argv, envp, if use_pipes { fds } else { 0 });
+        if use_pipes {
+            stdlib_linux_close(raw_load32(fds + 4));  // close out_w in parent
+            stdlib_linux_close(raw_load32(fds + 12)); // close err_w in parent
+            if result > 0u64 && result < 9223372036854775808u64 {
+                let cf = ll_host_child_fds();
+                raw_store32(cf, raw_load32(fds));
+                raw_store32(cf + 4, raw_load32(fds + 8));
+            } else {
+                stdlib_linux_close(raw_load32(fds));
+                stdlib_linux_close(raw_load32(fds + 8));
+            }
+        }
     }
     checked_release_scratch(page, 65536, 4096);
     result
@@ -209,6 +237,37 @@ export fn ds_ll_clear_arr(arr: U64) -> Unit {
 
 export fn ds_ll_read_file(path: U64, output: U64, limit: U32) -> Bool {
     ds_file_read(path, output, limit)
+}
+
+// Non-blocking drain of captured child stdout (stream=1) or stderr (stream=2) into out_bytes.
+// Returns total bytes appended (0 if nothing currently available or EOF).
+export fn ds_ll_drain_child_output(stream: U32, out_bytes: U64) -> U32 {
+    let cf = ll_host_child_fds();
+    let off = if stream == 1u32 { 0u64 } else if stream == 2u32 { 4u64 } else { return 0u32; };
+    let fd = raw_load32(cf + off);
+    if fd == 0u32 { return 0u32; }
+    let out_slot = borrowed_slot(out_bytes);
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 0u32; }
+    var total = 0u32;
+    while total < 32768u32 {
+        let got = stdlib_linux_read(fd, page, 8192u64);
+        if got == 0u64 {
+            // EOF: close pipe read end
+            stdlib_linux_close(fd);
+            raw_store32(cf + off, 0u32);
+            break;
+        }
+        if got > 8192u64 {
+            // EAGAIN (-11) or error: stop draining for now
+            break;
+        }
+        let n = u32_low(got);
+        stdlib_append_chunk(out_slot, page, n);
+        total = total + n;
+    }
+    checked_release_scratch(page, 65536, 4096);
+    total
 }
 
 // Read up to 65536 bytes from stopped tracee memory into out_bytes (Ref<Array<U8>>).
