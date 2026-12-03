@@ -1528,6 +1528,253 @@ fn incoming_phi_home(tape: Words, value: U32, edge: U32, end: U32) -> U32 {
     0
 }
 
+fn x86_widen_interval(items: Words, map: Words, row: U32, at: U32) -> Unit {
+    if row == 0 || row / 7 >= map.length { return; }
+    let idx = map[row / 7];
+    if idx == 4294967295u32 { return; }
+    if at < items[idx + 1] { items[idx + 1] = at; }
+    if at > items[idx + 2] { items[idx + 2] = at; }
+}
+
+fn x86_assign_fixed_homes(tape: Words, result_arity: U64, locals: Words, free_next: Words) -> Unit {
+    let result_node = u32_low(result_arity);
+    let arity = u32_high(result_arity);
+    let end = tape.length;
+    let n_rows = end / 7;
+    let map_buf: Array<U32> = [];
+    let map = &map_buf;
+    var r = 0u32;
+    while r < n_rows { map.push(4294967295u32); r = r + 1; }
+    let loop_buf: Array<U32> = [];
+    let loops = &loop_buf;
+    let item_buf: Array<U32> = [];
+    let items = &item_buf; // [row, start, stop, kind]
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == 21 && tape[row + 2] != 0 {
+            loops.push(row);
+            loops.push(tape[row + 2]);
+        } else if op == 23 && tape[row + 2] < row && tape[tape[row + 2]] == 21 {
+            loops.push(tape[row + 2]);
+            loops.push(row);
+        }
+        let need = if op == 24 || op == 38 {
+            tape[row + 3] != 0 && tape[row + 5] == 0
+        } else {
+            is_instruction(op) && (tape[row + 3] & 2147483648u32) != 0 &&
+                !(op == 4 && tape[row + 5] >= 2147483648u32)
+        };
+        if need {
+            let idx = items.length;
+            map[row / 7] = idx;
+            let ty = tape[row + 6];
+            let kind = if vector_type(ty) { 2u32 } else if float_type(ty) { 1u32 } else { 0u32 };
+            let last = if tape[row + 4] > row { tape[row + 4] } else { row };
+            items.push(row);
+            items.push(row);
+            items.push(last);
+            items.push(kind);
+        }
+        row = row + 7;
+    }
+    if items.length == 0 { return; }
+    // Widen intervals for all phi edges, select writes, returns, and incoming_phi_home producers.
+    if result_node != 0 { x86_widen_interval(items, map, unalias(tape, result_node), end); }
+    row = 7;
+    while row < end {
+        let op = tape[row];
+        if op == 23 {
+            var mv = tape[row + 3];
+            while mv != 0 {
+                if live_move(tape, mv) {
+                    let dst = tape[mv + 6];
+                    let src = unalias(tape, tape[mv + 1]);
+                    x86_widen_interval(items, map, dst, row);
+                    x86_widen_interval(items, map, src, row);
+                    if src < end && (tape[src + 3] & 2147483647u32) == 1 && tape[src] >= 4 && tape[src] != 24 && tape[src] != 38 {
+                        x86_widen_interval(items, map, dst, src);
+                    }
+                }
+                mv = tape[mv + 2];
+            }
+            let phi = tape[row + 6];
+            if phi != 0 && tape[phi] == 24 && tape[phi + 3] != 0 {
+                let src = unalias(tape, tape[row + 1]);
+                x86_widen_interval(items, map, phi, row);
+                x86_widen_interval(items, map, src, row);
+                if src < end && (tape[src + 3] & 2147483647u32) == 1 && tape[src] >= 4 && tape[src] != 24 && tape[src] != 38 {
+                    x86_widen_interval(items, map, phi, src);
+                }
+            }
+        } else if op == 26 {
+            let phi = tape[row + 3];
+            if phi != 0 && tape[phi + 3] != 0 {
+                x86_widen_interval(items, map, phi, row);
+                x86_widen_interval(items, map, unalias(tape, tape[row + 1]), row);
+                x86_widen_interval(items, map, unalias(tape, tape[row + 2]), row);
+                x86_widen_interval(items, map, unalias(tape, tape[row + 6]), row);
+            }
+        } else if op == 25 {
+            x86_widen_interval(items, map, unalias(tape, tape[row + 1]), row);
+        }
+        row = row + 7;
+    }
+    // Extend any value live across a loop header through the loop back-edge.
+    if loops.length != 0 {
+        var idx = 0u32;
+        while idx < items.length {
+            let irow = items[idx];
+            if tape[irow] == 38 && tape[tape[irow + 2] + 2] != 0 {
+                let lh = tape[irow + 2];
+                let lb = tape[lh + 2];
+                if lh < items[idx + 1] { items[idx + 1] = lh; }
+                if lb > items[idx + 2] { items[idx + 2] = lb; }
+            }
+            var changed = true;
+            while changed {
+                changed = false;
+                var li = 0u32;
+                while li < loops.length {
+                    let lh = loops[li];
+                    let lb = loops[li + 1];
+                    if items[idx + 1] < lh && items[idx + 2] >= lh && items[idx + 2] < lb {
+                        items[idx + 2] = lb;
+                        changed = true;
+                    }
+                    li = li + 2;
+                }
+            }
+            idx = idx + 4;
+        }
+    }
+    // Coalesce single-use `else if` phi chains (op 24 -> edge -> op 24) when outer phi is untouched in [start, e).
+    let n_items = items.length / 4;
+    let alias_buf: Array<U32> = [];
+    let aliases = &alias_buf;
+    var ai = 0u32;
+    while ai < n_items { aliases.push(4294967295u32); ai = ai + 1; }
+    ai = 0;
+    while ai < n_items {
+        let idx = ai * 4;
+        let p_in = items[idx];
+        if tape[p_in] == 24 && (tape[p_in + 3] & 2147483647u32) == 1 {
+            let e = tape[p_in + 4];
+            if e > p_in && e < end && tape[e] == 23 && tape[e + 3] == 0 && unalias(tape, tape[e + 1]) == p_in {
+                let p_out = tape[e + 6];
+                if p_out != 0 && p_out != p_in && tape[p_out] == 24 && p_out / 7 < map.length {
+                    let out_idx = map[p_out / 7];
+                    if out_idx != 4294967295u32 && items[idx + 3] == items[out_idx + 3] {
+                        var safe = true;
+                        var scan = items[idx + 1];
+                        while scan < e {
+                            let sop = tape[scan];
+                            if sop == 23 {
+                                if tape[scan + 6] == p_out { safe = false; break; }
+                                var mv = tape[scan + 3];
+                                while mv != 0 {
+                                    if tape[mv + 6] == p_out { safe = false; break; }
+                                    mv = tape[mv + 2];
+                                }
+                                if !safe { break; }
+                            } else if sop == 26 && tape[scan + 3] == p_out {
+                                safe = false; break;
+                            }
+                            scan = scan + 7;
+                        }
+                        if safe { aliases[ai] = out_idx / 4; }
+                    }
+                }
+            }
+        }
+        ai = ai + 1;
+    }
+    // Resolve alias chains to roots and merge intervals into each root.
+    ai = 0;
+    while ai < n_items {
+        if aliases[ai] != 4294967295u32 {
+            var target_root = aliases[ai];
+            var hops = 0u32;
+            while aliases[target_root] != 4294967295u32 && hops < 64 {
+                target_root = aliases[target_root];
+                hops = hops + 1;
+            }
+            if target_root == ai || aliases[target_root] != 4294967295u32 {
+                aliases[ai] = 4294967295u32;
+            } else {
+                aliases[ai] = target_root;
+                let cidx = ai * 4;
+                let ridx = target_root * 4;
+                if items[cidx + 1] < items[ridx + 1] { items[ridx + 1] = items[cidx + 1]; }
+                if items[cidx + 2] > items[ridx + 2] { items[ridx + 2] = items[cidx + 2]; }
+            }
+        }
+        ai = ai + 1;
+    }
+    // Greedy interval coloring in ascending start order (strictly disjoint: home_end < start).
+    let order_buf: Array<U32> = [];
+    let order = &order_buf;
+    var oi = 0u32;
+    while oi < items.length {
+        if aliases[oi / 4] == 4294967295u32 { order.push(oi); }
+        oi = oi + 4;
+    }
+    // Insertion sort by start (mostly already sorted by tape row).
+    var si = 1u32;
+    while si < order.length {
+        let key = order[si];
+        let ks = items[key + 1];
+        var sj = si;
+        while sj > 0 && items[order[sj - 1] + 1] > ks {
+            order[sj] = order[sj - 1];
+            sj = sj - 1;
+        }
+        order[sj] = key;
+        si = si + 1;
+    }
+    let hend_buf: Array<U32> = [];
+    let hkind_buf: Array<U32> = [];
+    let hend = &hend_buf;
+    let hkind = &hkind_buf;
+    var k = 0u32;
+    while k < order.length {
+        let idx = order[k];
+        let irow = items[idx];
+        let istart = items[idx + 1];
+        let istop = items[idx + 2];
+        let ikind = items[idx + 3];
+        var chosen = 4294967295u32;
+        var hi = 0u32;
+        while hi < hend.length {
+            if hkind[hi] == ikind && hend[hi] < istart {
+                chosen = hi;
+                break;
+            }
+            hi = hi + 1;
+        }
+        if chosen != 4294967295u32 {
+            tape[irow + 5] = arity + chosen;
+            hend[chosen] = istop;
+        } else {
+            let slot = locals.length;
+            tape[irow + 5] = arity + slot;
+            locals.push(wasm_width(tape[irow + 6]));
+            free_next.push(0);
+            hend.push(istop);
+            hkind.push(ikind);
+        }
+        k = k + 1;
+    }
+    ai = 0;
+    while ai < n_items {
+        let target_root = aliases[ai];
+        if target_root != 4294967295u32 {
+            tape[items[ai * 4] + 5] = tape[items[target_root * 4] + 5];
+        }
+        ai = ai + 1;
+    }
+}
+
 fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, target: U32, module: Words) -> U32 {
     let result_node = u32_low(result_arity);
     let arity = u32_high(result_arity);
@@ -1629,60 +1876,64 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
     let mark_at = tape[5];
     var mark_home = 0u32;
     if control {
-        if !wasm {
-            // Prioritize innermost loop-header phis so inner loop variables land in registers.
-            let loop_buf: Array<U32> = [];
-            let loops = &loop_buf;
-            row = 0;
-            while row < end {
-                if tape[row] == 21 && tape[row + 2] != 0 {
-                    loops.push(row);
-                    loops.push(tape[row + 2]);
-                }
-                row = row + 7;
-            }
-            var max_depth = 0u32;
-            row = 0;
-            while row < end {
-                if tape[row] == 38 && tape[row + 3] != 0 && tape[tape[row + 2] + 2] != 0 {
-                    let d = loop_phi_depth(loops, tape[row + 2]);
-                    if d > max_depth { max_depth = d; }
-                }
-                row = row + 7;
-            }
-            var level = max_depth;
-            while level != 0 {
+        if (target & 3) == 1 && !debug_tape_preserved(tape) {
+            x86_assign_fixed_homes(tape, result_arity, locals, next);
+        } else {
+            if !wasm {
+                // Prioritize innermost loop-header phis so inner loop variables land in registers.
+                let loop_buf: Array<U32> = [];
+                let loops = &loop_buf;
                 row = 0;
                 while row < end {
-                    if tape[row] == 38 && tape[row + 3] != 0 && tape[row + 5] == 0 &&
-                        tape[tape[row + 2] + 2] != 0 && loop_phi_depth(loops, tape[row + 2]) == level {
-                        tape[row + 5] = arity + locals.length;
-                        locals.push(wasm_width(tape[row + 6])); free_next.push(0);
+                    if tape[row] == 21 && tape[row + 2] != 0 {
+                        loops.push(row);
+                        loops.push(tape[row + 2]);
                     }
                     row = row + 7;
                 }
-                level = level - 1;
+                var max_depth = 0u32;
+                row = 0;
+                while row < end {
+                    if tape[row] == 38 && tape[row + 3] != 0 && tape[tape[row + 2] + 2] != 0 {
+                        let d = loop_phi_depth(loops, tape[row + 2]);
+                        if d > max_depth { max_depth = d; }
+                    }
+                    row = row + 7;
+                }
+                var level = max_depth;
+                while level != 0 {
+                    row = 0;
+                    while row < end {
+                        if tape[row] == 38 && tape[row + 3] != 0 && tape[row + 5] == 0 &&
+                            tape[tape[row + 2] + 2] != 0 && loop_phi_depth(loops, tape[row + 2]) == level {
+                            tape[row + 5] = arity + locals.length;
+                            locals.push(wasm_width(tape[row + 6])); free_next.push(0);
+                        }
+                        row = row + 7;
+                    }
+                    level = level - 1;
+                }
             }
-        }
-        row = 0;
-        while true {
-            if wasm && frame && row == mark_at {
-                mark_home = arity + locals.length;
-                locals.push(127); free_next.push(0);
+            row = 0;
+            while true {
+                if wasm && frame && row == mark_at {
+                    mark_home = arity + locals.length;
+                    locals.push(127); free_next.push(0);
+                }
+                if row == end { break; }
+                let op = tape[row];
+                let fixed_home = if op == 24 || op == 38 {
+                    tape[row + 3] != 0 && (wasm || tape[row + 5] == 0)
+                } else {
+                    is_instruction(op) && (tape[row + 3] & 2147483648u32) != 0 &&
+                        !(op == 4 && tape[row + 5] >= 2147483648u32)
+                };
+                if fixed_home {
+                    tape[row + 5] = arity + locals.length;
+                    locals.push(wasm_width(tape[row + 6])); free_next.push(0);
+                }
+                row = row + 7;
             }
-            if row == end { break; }
-            let op = tape[row];
-            let fixed_home = if op == 24 || op == 38 {
-                tape[row + 3] != 0 && (wasm || tape[row + 5] == 0)
-            } else {
-                is_instruction(op) && (tape[row + 3] & 2147483648u32) != 0 &&
-                    !(op == 4 && tape[row + 5] >= 2147483648u32)
-            };
-            if fixed_home {
-                tape[row + 5] = arity + locals.length;
-                locals.push(wasm_width(tape[row + 6])); free_next.push(0);
-            }
-            row = row + 7;
         }
     }
     var pending = end;
