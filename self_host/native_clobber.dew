@@ -1,0 +1,158 @@
+// Registers 0..15 are GP homes. Registers 16..31 are XMM homes.
+fn x86_clobber_gp_home(code: Words, home: U32) -> U32 {
+    let reg = x86_home_reg(code, home);
+    if reg == 16 { 32u32 } else { reg }
+}
+
+fn x86_clobber_home(code: Words, tape: Words, row: U32) -> U32 {
+    let op = tape[row];
+    if tape[row + 3] == 0 { return 32; }
+    let vector = vector_type(tape[row + 6]);
+    if op == 1 && !vector { return x86_clobber_gp_home(code, tape[row + 1]); }
+    if !is_instruction(op) && op != 1 && op != 24 && op != 38 { return 32; }
+    let home = tape[row + 5];
+    if home == 0 { return 32; }
+    if home >= 2147483648u32 {
+        // A folded scalar call uses this bit to tag a constant.
+        return if op == 4 && !vector { 32u32 } else { 16u32 + (home & 15) };
+    }
+    if vector { return 32; }
+    x86_clobber_gp_home(code, home)
+}
+
+fn x86_clobber_phi_input(tape: Words, value: U32, phi: U32) -> Bool {
+    if tape[phi] != 24 && tape[phi] != 38 { return false; }
+    let edge = tape[value + 4];
+    if edge >= tape.length || tape[edge] != 23 { return false; }
+    if tape[edge + 6] == phi && unalias(tape, tape[edge + 1]) == value { return true; }
+    var move = tape[edge + 3];
+    while move != 0 {
+        if live_move(tape, move) && tape[move + 6] == phi && unalias(tape, tape[move + 1]) == value {
+            return true;
+        }
+        move = tape[move + 2];
+    }
+    false
+}
+
+// Calls that run before a row reads its operands use row - 1 as their position.
+// Other calls occur after those reads and before the row acquires its result.
+fn x86_clobber_record_calls(calls: Words, fixups: Words, first: U32, site: U64, foreign_enter: U32) -> Unit {
+    let row = u32_low(site);
+    let mode = u32_high(site);
+    var early = false;
+    var late = false;
+    var at = first;
+    while at < fixups.length {
+        if fixups[at] == 0 {
+            if mode == 1 || fixups[at + 2] == foreign_enter { early = true; }
+            else if mode == 0 { late = true; }
+        }
+        at = at + 3;
+    }
+    if early { calls.push(row - 1); }
+    if late { calls.push(row); }
+}
+
+fn x86_clobber_call_conflict(tape: Words, owners: Words, loops: Words, call: U32) -> U32 {
+    // The Dew x86-64 calling convention preserves RBX and R12..R15.
+    let volatile = (65535u32 << 16) | 4039u32;
+    var reg = 0u32;
+    while reg < 32 {
+        let owner = owners[reg];
+        if owner != 0 && ((volatile >> reg) & 1) != 0 {
+            var last = if tape[owner] == 0 { tape.length } else { tape[owner + 4] };
+            var at = 0u32;
+            while at < loops.length {
+                // A value defined outside the loop is needed on each iteration.
+                if owner < loops[at] && last >= loops[at] && last < loops[at + 1] {
+                    last = loops[at + 1];
+                }
+                at = at + 2;
+            }
+            if last > call { return 160 + reg; }
+        }
+        reg = reg + 1;
+    }
+    0
+}
+
+fn x86_clobber_claim(code: Words, tape: Words, owners: Words, value: U32, at: U32) -> U32 {
+    let reg = x86_clobber_home(code, tape, value);
+    if reg >= 32 { return 0; }
+    let owner = owners[reg];
+    if owner != 0 {
+        if tape[owner] == 0 { return 128 + reg; }
+        if tape[owner + 4] > at {
+            // A backedge may compute a phi input directly in the phi home.
+            return if x86_clobber_phi_input(tape, value, owner) { 0u32 } else { 128 + reg };
+        }
+    }
+    owners[reg] = value;
+    0
+}
+
+// Diagnostic IDs 128..159 identify overlapping owners and 160..191
+// identify caller-saved registers whose values must survive the call.
+fn x86_check_register_clobbers(code: Words, tape: Words, constants: Words, calls: Words) -> U32 {
+    let owner_buf: Array<U32> = [];
+    let loop_buf: Array<U32> = [];
+    let phi_head_buf: Array<U32> = [];
+    let phi_next_buf: Array<U32> = [];
+    let owners = &owner_buf;
+    let loops = &loop_buf;
+    let phi_heads = &phi_head_buf;
+    let phi_next = &phi_next_buf;
+    append_zero_words(owners, 32);
+    var at = 0u32;
+    while at < constants.length {
+        let value = constants[at];
+        let reg = 16u32 + (tape[value + 5] & 15);
+        if owners[reg] != 0 { return 128 + reg; }
+        owners[reg] = value;
+        at = at + 1;
+    }
+    let end = tape.length;
+    let control = (tape[6] & 1) != 0;
+    var row = 7u32;
+    if control {
+        append_zero_words(phi_heads, end / 7);
+        append_zero_words(phi_next, end / 7);
+        while row < end {
+            let op = tape[row];
+            let block = tape[row + 2];
+            if op == 38 && block != 0 && tape[block] == 21 {
+                phi_next[row / 7] = phi_heads[block / 7];
+                phi_heads[block / 7] = row;
+            } else if calls.length != 0 && op == 23 && block < row {
+                loops.push(block);
+                loops.push(row);
+            }
+            row = row + 7;
+        }
+    }
+    row = 7;
+    var next_call = 0u32;
+    while row <= end {
+        while next_call < calls.length && calls[next_call] <= row {
+            let conflict = x86_clobber_call_conflict(tape, owners, loops, calls[next_call]);
+            if conflict != 0 { return conflict; }
+            next_call = next_call + 1;
+        }
+        if row == end { break; }
+        let op = tape[row];
+        if control && op == 21 {
+            var phi = phi_heads[row / 7];
+            while phi != 0 {
+                let conflict = x86_clobber_claim(code, tape, owners, phi, row);
+                if conflict != 0 { return conflict; }
+                phi = phi_next[phi / 7];
+            }
+        } else if !control || op != 38 || tape[row + 2] == 0 || tape[tape[row + 2]] != 21 {
+            let conflict = x86_clobber_claim(code, tape, owners, row, row);
+            if conflict != 0 { return conflict; }
+        }
+        row = row + 7;
+    }
+    0
+}

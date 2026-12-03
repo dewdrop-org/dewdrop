@@ -181,6 +181,12 @@ check-self-host-native: self-host
     {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --compiler {{ quote(SELF_HOST_EXE) }} \
         --report build/self-host-measurements.json
 
+check-clobber: self-host
+    {{ quote(PYTHON) }} scripts/check_register_clobbers.py {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }}
+
+check-spills: self-host
+    {{ quote(PYTHON) }} scripts/check_register_spills.py {{ quote(SELF_HOST_EXE) }}
+
 check-scoped-tasks: self-host
     {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} {{ wine_arg }}
 
