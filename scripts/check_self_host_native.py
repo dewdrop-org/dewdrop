@@ -33,7 +33,7 @@ CASES = ("large-source", "large-module", "forward-calls", "long-expression", "pa
          "conditional-flow", "short-circuit", "pruned-host-call", "recursive-flow", "deep-control", "array-views", "array-growth",
          "word-intrinsics", "string-calls", "byte-guards", "large-literals", "indexed-quoted", "indexed-listed",
          "mutable-loops", "numeric-checks", "private-argument-facts", "float-literals", "float-folding", "float-scalars",
-         "unit-results")
+         "unit-results", "self-host-recursive-arena")
 REJECTED = {
     "source-import": ('import "file.dew";\npub fn main()->U32 { 42 }', "import"),
     "selective-import": ('import { helper } from "file.dew";\npub fn main()->U32 { 42 }', "import"),
@@ -600,6 +600,9 @@ fn named() -> Unit { }
 fn empty() -> () { return (); }
 pub fn main() -> U32 { named(); empty(); 42 }
 """)
+    (directory / "self-host-recursive-arena.dew").write_bytes(
+        (ROOT / "fixtures" / "self-host-recursive-arena.dew").read_bytes()
+    )
     for name in REBUILD_CASES:
         path = f"{name}.dew"
         (directory / path).write_bytes((ROOT / "fixtures" / path).read_bytes())
