@@ -534,6 +534,48 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
             rc, stderr = c12b.close()
         assert rc == 0, f"DAP session 12b (split companion .debug) exited {rc}: {stderr!r}"
 
+    # Session 13: a failed launch must not contaminate a successful retry in the same session.
+    noexec = work / "probe-runtime-noexec"
+    shutil.copy2(probe_rt, noexec)
+    noexec.chmod(0o644)
+    c13 = DapClient(dap_bin)
+    try:
+        assert c13.request("initialize")["success"]
+        c13.wait_event("initialized")
+        r_bad = c13.request("launch", {"program": str(noexec)})
+        assert r_bad["success"] is False and "failed to launch" in r_bad.get("message", ""), r_bad
+        good_path = str(probe_dbg.relative_to(ROOT))
+        r_ok = c13.request("launch", {"program": good_path, "stopOnEntry": True})
+        assert r_ok["success"], r_ok
+        modules = c13.request("modules")["body"]["modules"]
+        assert len(modules) == 1 and modules[0]["name"] == good_path and modules[0]["path"] == good_path, modules
+        r_bp = c13.request("setBreakpoints", {
+            "source": {"path": "fixtures/debug/native/bump.dew"},
+            "breakpoints": [{"line": 2}],
+        })
+        assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+        assert c13.request("disconnect")["success"]
+    finally:
+        rc, stderr = c13.close()
+    assert rc == 0, f"DAP session 13 (failed-launch retry isolation) exited {rc}: {stderr!r}"
+
+    # Session 14: breakpointLocations honors 0-based coordinates and an omitted endLine.
+    c14 = DapClient(dap_bin)
+    try:
+        assert c14.request("initialize", {"linesStartAt1": False, "columnsStartAt1": False})["success"]
+        c14.wait_event("initialized")
+        assert c14.request("launch", {"program": str(probe_dbg.relative_to(ROOT)), "stopOnEntry": True})["success"]
+        locations = c14.request("breakpointLocations", {
+            "source": {"path": "fixtures/debug/native/bump.dew"},
+            "line": 1,
+        })["body"]["breakpoints"]
+        assert locations and {location["line"] for location in locations} == {1}, locations
+        assert locations[0]["column"] == 4, locations
+        assert c14.request("disconnect")["success"]
+    finally:
+        rc, stderr = c14.close()
+    assert rc == 0, f"DAP session 14 (0-based breakpointLocations) exited {rc}: {stderr!r}"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -718,7 +760,7 @@ def main():
                     subprocess.check_output((readelf, "-sW", str(dap_bin))),
                 )
             run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks, probe_agg, work)
-            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed 12-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed 14-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
 
             arm64_dap_o = work / "ll-dew-b-dap-arm64.o"
             arm64_dap_bin = work / "ll-dew-b-dap-arm64"
