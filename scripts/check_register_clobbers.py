@@ -10,6 +10,35 @@ from build_self_host import ROOT, source_files
 
 
 PROLOGUE = "    native_prologue(code, arity, homes, function, module,"
+LOOP_FAULT = """fn inject_loop_clobber(code: Words, tape: Words) -> Unit {
+    var parameter = 7u32;
+    while parameter < tape.length {
+        if tape[parameter] == 1 && tape[parameter + 1] != 0 {
+            let home = tape[parameter + 1];
+            let reg = x86_home_reg(code, home);
+            let last = tape[parameter + 4];
+            var edge = last + 7;
+            while reg < 16 && edge < tape.length {
+                let header = tape[edge + 2];
+                if tape[edge] == 23 && parameter < header && header <= last {
+                    var value = last + 7;
+                    while value < edge {
+                        let target = x86_clobber_home(code, tape, value);
+                        if is_instruction(tape[value]) && target < 16 && target != reg {
+                            // Reassign the register after its textual use, before the backedge.
+                            tape[value + 5] = home;
+                            return;
+                        }
+                        value = value + 7;
+                    }
+                }
+                edge = edge + 7;
+            }
+        }
+        parameter = parameter + 7;
+    }
+}
+"""
 FAULT = """    var first_parameter = 0u32;
     var parameter = 7u32;
     while parameter < tape.length {
@@ -68,7 +97,13 @@ def build_fault_compiler(compiler, platform, sources, work):
     if implementation.count(PROLOGUE) != 1:
         raise AssertionError("expected one point to inject a bad register plan")
     mutated = work / emitter.name
-    mutated.write_text(implementation.replace(PROLOGUE, FAULT + PROLOGUE), encoding="utf-8")
+    loop_guard = (
+        '    if feature_word(u32_pair(module[function], module[function + 1]), "loop_overlap") {\n'
+        '        inject_loop_clobber(code, tape);\n'
+        '    } else {\n'
+    )
+    injection = loop_guard + "".join("    " + line for line in FAULT.splitlines(keepends=True)) + "    }\n"
+    mutated.write_text(implementation.replace(PROLOGUE, injection + PROLOGUE) + LOOP_FAULT, encoding="utf-8")
     inputs = tuple(mutated if path == emitter else path for path in sources)
     os, arch = platform.split("-", 1)
     obj = work / "injected.o"
@@ -91,12 +126,26 @@ def check_injected_faults(compiler, platform, sources):
             ("call", "extern fn touch() -> Unit;\n"
              "export fn keep(v: U32x4) -> U32 { touch(); simd_extract(v, 0) }\n",
              b"xmm4 is live across a call"),
+            ("backedge", """export fn loop_overlap(v: U32, n: U32) -> U32 {
+    let mut i = 0u32
+    let mut s = 0u32
+    while i < n {
+        s = s + v
+        let t = i * 3u32 + 1u32
+        s = s + t
+        i = i + 1u32
+    }
+    s
+}
+""", b"has overlapping live values"),
         )
         for name, text, diagnostic in cases:
             fixture = work / f"{name}.dew"
             fixture.write_text(text, encoding="utf-8")
-            require_object(compile_object(compiler, (fixture,), "true"), name)
+            original = require_object(compile_object(compiler, (fixture,), "true"), name)
             expected = require_object(compile_object(faulty, (fixture,)), name)
+            if expected == original:
+                raise AssertionError(f"{name}: the injected register fault did not change the object")
             actual = require_object(compile_object(faulty, (fixture,), "false"), name)
             if actual != expected:
                 raise AssertionError(f"{name}: disabling verification changed the object")
@@ -115,7 +164,7 @@ def main():
     sources = tuple(source_files(executable=True))
     check_parity(compiler, sources)
     check_injected_faults(compiler, args.platform, sources)
-    print("Clobber flag output parity and both injected register faults passed")
+    print("Clobber flag output parity and injected register faults passed")
 
 
 if __name__ == "__main__":
