@@ -333,7 +333,7 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1, for
     expect("fn");
     let token = name();
     if owner < 0 { check_top_name(token); }
-    else if reserved(token) && !builtin(spelling(token)) { fail(token, "reserved method name"); }
+    else if reserved(token) { fail(token, "reserved method name"); }
     let type_parameters = type_parameter_list();
     if freestanding && type_parameters.count != 0 { fail(token, "freestanding routines cannot be generic"); }
     if owner >= 0 && type_parameters.count != 0 { fail(token, "method-local generics are outside this profile"); }
@@ -422,6 +422,10 @@ fn declarations() {
             has_locality = true;
         }
         let public = accept("pub");
+        if public && !at("record") && !at("root") && !at("struct") && !at("enum") &&
+           !at("fn") && !at("recursive") {
+            fail(token_offset(), "visibility is not allowed on this declaration");
+        }
         if freestanding && (at("record") || at("root") || at("struct") || at("enum") || at("impl")) {
             fail(token_offset(), "freestanding declarations must use scalar storage");
         }

@@ -37,6 +37,22 @@ WASM_HOST = ROOT / "runtime/wasm_host.py"
 BUILD = ROOT / "build"
 
 COMPILE_FAILURES = {
+    "builtin_method_name": (
+        "struct S {} impl S { fn assert(self) -> U32 { 0 } }",
+        "reserved method name",
+    ),
+    "public_type_alias": (
+        "pub type Word = U32;", "visibility is not allowed on this declaration",
+    ),
+    "public_extern": (
+        "pub extern fn host() -> U32;", "visibility is not allowed on this declaration",
+    ),
+    "public_export": (
+        "pub export fn run() -> U32 { 0 }", "visibility is not allowed on this declaration",
+    ),
+    "public_callback": (
+        "pub callback fn run() -> U32 { 0 }", "visibility is not allowed on this declaration",
+    ),
     "simd_reinterpret_value": (
         "fn bad()->F64x2 { return reinterpret::<F64x2>(1u32); }",
         "reinterpret requires a 128-bit SIMD value",
