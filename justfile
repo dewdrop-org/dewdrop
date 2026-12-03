@@ -105,9 +105,14 @@ self-host: build
     #!/usr/bin/env bash
     set -euo pipefail
     output={{ quote(SELF_HOST_EXE) }}
+    platform={{ quote(SELF_HOST_PLATFORM) }}
+    mode=bootstrap
+    if [[ "$platform" == linux-x86_64 && "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]; then
+        mode=fixed-point
+    fi
     stamp="$output.self-host-stamp"
     stamp_tmp="$stamp.tmp"
-    spec="{{ SELF_HOST_PLATFORM }}|$output"
+    spec="$platform|$output|$mode"
     if [[ -x "$output" && -f "$stamp" && "$(command cat "$stamp")" == "$spec" ]]; then
         outdated=false
         for source in justfile build/dewdrop \
@@ -126,7 +131,19 @@ self-host: build
         fi
         if [[ "$outdated" == false ]]; then exit 0; fi
     fi
-    {{ quote(PYTHON) }} scripts/build_self_host.py {{ quote(SELF_HOST_PLATFORM) }} "$output"
+    if [[ "$mode" == fixed-point ]]; then
+        directory=$(dirname -- "$output")
+        mkdir -p -- "$directory"
+        stages=$(mktemp -d "$directory/.self-host.XXXXXX")
+        trap 'rm -rf -- "$stages"' EXIT
+        {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/bootstrap"
+        {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage2" --dew-compiler "$stages/bootstrap"
+        {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage3" --dew-compiler "$stages/stage2"
+        cmp -- "$stages/stage2" "$stages/stage3"
+        mv -- "$stages/stage3" "$output"
+    else
+        {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$output"
+    fi
     printf '%s\n' "$spec" > "$stamp_tmp"
     mv "$stamp_tmp" "$stamp"
 

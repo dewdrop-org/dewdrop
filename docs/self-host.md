@@ -5,7 +5,9 @@ The 40-file implementation under `self_host/` compiles Dew to WebAssembly
 AArch64, and RV64 ELF64 objects. The bootstrap compiler, built with unchanged
 Goose, generates the first native executable. Dew then compiles its full source
 into the objects used by the native and WASI rebuild checks. The rebuilt
-compilers reproduce the module and native objects byte for byte.
+compilers reproduce the module and native objects byte for byte. On native
+Linux x86-64, `just self-host` installs the Dew-built executable after comparing
+two consecutive Dew-built stages byte for byte.
 
 ```sh
 mise install
