@@ -1,6 +1,7 @@
 """End-to-end verification for Zig-style streams, sync FS, TCP/UDP sockets, WASI 0.2, and host TLS."""
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -169,7 +170,36 @@ def main():
         run((str(probe_bin),), status=42)
         print("non-TLS Linux binary verified 100% static and zero-libc", flush=True)
 
-        # 4. Real end-to-end host TLS 1.3 + X.509 CA verification + ALPN + streaming HTTPS
+        # 4. Linux statx must expose data modification time, not attribute change time.
+        mtime_input = work / "mtime-input"
+        mtime_input.touch()
+        os.utime(mtime_input, ns=(946684800123456789, 946684800123456789))
+        expected_mtime = mtime_input.stat().st_mtime_ns
+        mtime_src = work / "mtime_probe.dew"
+        mtime_src.write_text(
+            "pub fn main() -> U32 {\n"
+            "    match fs_stat(\"mtime-input\") {\n"
+            f"        Ok(st) => if st.mtime_ns == {expected_mtime}u64 {{ 42u32 }} else {{ 1u32 }}\n"
+            "        Err(_) => 2u32\n"
+            "    }\n"
+            "}\n"
+        )
+        mtime_obj = work / "mtime-probe.o"
+        mtime_bin = work / "mtime-probe"
+        with mtime_obj.open("wb") as out:
+            run((
+                str(COMPILER), "-Dtarget=x86_64", str(mtime_src),
+                str(ROOT / "stdlib/types.dew"),
+                str(ROOT / "stdlib/bytes.dew"),
+                str(ROOT / "stdlib/io.dew"),
+                str(ROOT / "stdlib/fs.dew"),
+            ), stdout=out)
+        run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
+             str(mtime_obj), str(mtime_bin)), cwd=ROOT)
+        run((str(mtime_bin),), status=42, cwd=work)
+        print("Linux statx modification-time mapping passed", flush=True)
+
+        # 5. Real end-to-end host TLS 1.3 + X.509 CA verification + ALPN + streaming HTTPS
         with tls_server(work) as port:
             tls_src = work / "tls_https.dew"
             tls_src.write_text(
