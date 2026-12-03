@@ -1,0 +1,122 @@
+# Dewdrop IR SSA Tape Opcodes
+
+Dewdrop lowers Dew source directly into a flat, function-local 7-word SSA tape (`self_host/scalar_tape.dew`). Every row occupies 7 `U32` words `[op, a, b, c, d, e, ty]`, and its SSA value ID in disassembled IR is `$id` where `id = row / 7`.
+
+Row `0` is the tape header / scope anchor. Live instructions start at row `7` (`$1`).
+
+All numeric opcode constants are defined centrally in [`self_host/ir_opcodes.dew`](../self_host/ir_opcodes.dew), and the human-readable tape disassembler lives in [`self_host/ir_dump.dew`](../self_host/ir_dump.dew).
+
+## Disassembling IR
+
+```sh
+./dew dump ir path/to/file.dew
+./dew dump ir --no-optimize path/to/file.dew
+./dew dump ir --guards path/to/file.dew
+./dew dump ir --file out.ir path/to/file.dew
+./dew --dump-ir --guards path/to/file.dew
+```
+
+Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit implicit checked-runtime/prologue guards (`guard.recursion`, `guard.frame`, `guard.scratch`, `guard.handle`, `guard.bounds`, `guard.capacity`, `guard.ref`, `guard.task_limit`, `guard.task_join`), and append a per-function `;; guards:` count summary.
+
+## Core, Aggregate, Control, Guard & Metadata Opcodes (`0..63`)
+
+| ID | Constant | Row Layout (`a, b, c, d, e, ty`) | Disassembly |
+| --- | --- | --- | --- |
+| `0` | `OP_CONST` | `a`=lo32, `b`=hi32, `ty`=type | `$id = <ty>.const <val>` |
+| `1` | `OP_PARAM` | `a`=ordinal, `ty`=type | `$id = param <ord>` |
+| `2` | `OP_BINDING` | scope/binding metadata | *(metadata)* |
+| `3` | `OP_ALIAS` | `a`=target row, `ty`=type | *(unaliased to target)* |
+| `4` | `OP_CALL` | `a`=callee decl row, `b`=arg list, `e`=opt folded const `\| 2^31`, `ty`=result type or `0` | `$id = call.direct <name>, ...` or `raw.<op> ...` |
+| `5` | `OP_ARG_LINK` | `a`=arg value, `b`=next link | *(consumed by `OP_CALL`/`OP_RUNTIME_CALL`)* |
+| `6` | `OP_OBJECT_ELIDED` | `a`=0, `ty`=type | `object.alloc.elided` |
+| `8` | `OP_OBJECT_ALLOC` | `a`=words `\|` (`recursive << 9`), `ty`=type | `$id = object.alloc <ty> words <w> [recursive]` |
+| `9` | `OP_U32_LOW` | `a`=u64, `ty`=u32 | `$id = u32.wrap_u64 $a` |
+| `10` | `OP_U32_HIGH` | `a`=u64, `ty`=u32 | `$id = u32.high_u64 $a` |
+| `11` | `OP_U32_PAIR` | `a`=lo, `b`=hi, `ty`=u64 | `$id = u64.pair $a, $b` |
+| `12` | `OP_OBJECT_STORE` | `a`=owner, `b`=value, `ty`=word offset | `object.store $a, $b, offset <off>` |
+| `13` | `OP_OBJECT_LOAD` | `a`=owner, `b`=word offset, `ty`=type | `$id = <ty>.object.load $a, offset <off>` |
+| `14` | `OP_OBJECT_REPLACE` | `a`=dest, `b`=src, `ty`=0 | `object.replace $a, $b` |
+| `15` | `OP_PARAM_U8` | `a`=ordinal, `ty`=u8 | `$id = param <ord>` |
+| `16` | `OP_DEBUG` | debug metadata record | *(metadata)* |
+| `17` | `OP_U8_SHR_IMM` | `a`=val, `b`=shift const, `ty`=u8 | `$id = u8.shr_u $a, $b` |
+| `18` | `OP_SCRATCH_MARK` | `ty`=u32 | `$id = scratch.mark` |
+| `19` | `OP_OBJECT_COPY` | `a`=owner, `ty`=type | `$id = object.copy $a` |
+| `20` | `OP_SCRATCH_RESTORE` | `a`=mark, `ty`=0 | `scratch.restore $a` |
+| `21` | `OP_BLOCK` | basic block header | `block-<N>: [($p0, ...)]` |
+| `22` | `OP_BRANCH` | `a`=cond, `b`=yes_block, `ty`=no_block | `branch $a, block-<Y>, block-<N> ;; $id` |
+| `23` | `OP_EDGE` | `a`=phi24 val, `b`=target block, `c`=move list, `ty`=phi24 | `jump block-<T>[, $v0, ...] ;; $id` |
+| `24` | `OP_PHI` | `a`=yes_edge, `b`=no_edge, `ty`=type | block parameter `($id)` (or target of `OP_SELECT`) |
+| `25` | `OP_RETURN` | `a`=value, `ty`=0 | `return $a ;; $id` |
+| `26` | `OP_SELECT` | `a`=yes, `b`=no, `c`=phi24, `ty`=cond | `$phi = select $cond, $yes, $no` |
+| `27` | `OP_TOMBSTONE` | retired row | *(metadata)* |
+| `28` | `OP_RUNTIME_CALL` | `a`=service ID, `b`=arg list, `ty`=type | `$id = runtime.<name> ...` |
+| `29` | `OP_BYTES_LITERAL` | `a`=literal entry, `ty`=type | `$id = bytes.const "<escaped>"` |
+| `30` | `OP_GUARD_NULL` | `a`=val, `ty`=0 | `guard.null $a` |
+| `31` | `OP_BYTES_LEN` | `a`=val, `ty`=u32 | `$id = bytes.len $a` |
+| `32` | `OP_GUARD_BOUNDS` | `a`=index, `b`=len, `ty`=0 | `guard.bounds $a, $b` |
+| `33` | `OP_BYTES_ADDR` | `a`=base, `b`=index, `ty`=u32 | `$id = bytes.addr $a, $b` |
+| `34` | `OP_BYTES_LOAD8` | `a`=addr, `ty`=u8 | `$id = bytes.load8_u $a` |
+| `35` | `OP_BYTES_IS_NULL` | `a`=val, `ty`=bool | `$id = bytes.is_null $a` |
+| `36` | `OP_EDGE_MOVE` | `a`=val, `b`=next move, `ty`=phi38 | *(consumed by `OP_EDGE`)* |
+| `37` | `OP_MUTABLE_SNAPSHOT` | parser mutable snapshot | *(metadata)* |
+| `38` | `OP_MUTABLE_PHI` | `b`=owner block, `ty`=type | block parameter `($id)` |
+| `39` | `OP_LOOP_CONTEXT` | parser loop context | *(metadata)* |
+| `40` | `OP_GUARD_ZERO` | `a`=divisor, `ty`=0 | `guard.zero $a` |
+| `41` | `OP_GUARD_DIV_OVERFLOW` | `a`=lhs, `b`=rhs, `ty`=0 | `guard.div $a, $b` |
+| `42` | `OP_GUARD_TRUE` | `a`=cond, `ty`=0 | `guard.true $a` |
+| `43` | `OP_BLACK_BOX` | `a`=val, `ty`=type | `$id = black_box $a` |
+| `44` | `OP_PATTERN_STATE` | parser pattern state | *(metadata)* |
+| `45` | `OP_PATTERN_BINDING` | parser pattern binding | *(metadata)* |
+| `46` | `OP_UNREACHABLE` | dead/pruned unreachable block marker | *(metadata)* |
+| `47` | `OP_OBJECT_REGION` | `a`=dest, `b`=src, `ty`=packed `(dst \| src<<9 \| words<<18)` | `object.region $a, $b, dst <d> src <s> words <n>` |
+| `48` | `OP_OBJECT_SLICE` | `a`=owner, `b`=offset, `ty`=type | `$id = object.slice $a, offset <off>` |
+| `49..52` | `OP_GENERIC_BINDINGS`, `OP_GENERIC_ALIAS`, `OP_BOOL_PROOF`, `OP_TAG_FACT` | parser metadata | *(metadata)* |
+| `53` | `OP_DEFERRED_LOAD` | `a`=owner, `b`=slot, `ty`=type | `$id = <ty>.object.load $a, offset <off>` |
+| `54` | `OP_DEFERRED_SLICE` | `a`=owner, `b`=packed, `ty`=type | `$id = object.slice $a, offset <off> words <w>` |
+| `55` | `OP_PATTERN_SLOT` | parser pattern slot | *(metadata)* |
+| `56` | `OP_TRAP` | `a`=reason (`0..4`), `ty`=0 | `trap <reason> ;; $id` |
+| `57..59` | `OP_RANGE_FACT`, `OP_RANGE_SCOPE`, `OP_PLANNER_BARRIER` | parser/planner metadata | *(metadata)* |
+| `60` | `OP_MATCH_TABLE` | `a`=index, `b`=table row (`OP_MATCH_ENTRY`), `ty`=u32 | `$id = match.table $a, [v0, ...], default <d>` |
+| `61` | `OP_MATCH_ENTRY` | dense match table header/entry | *(consumed by `OP_MATCH_TABLE`)* |
+| `62` | `OP_REDUCE_START` | `a`=start offset | *(consumed by byte reduction)* |
+| `63` | `OP_U32_FROM_U8` | `a`=val, `ty`=u32 | `$id = u32.extend_u8 $a` |
+
+## Numeric & Comparison Opcodes (`69..191`)
+
+| Range | Constants | Disassembly |
+| --- | --- | --- |
+| `69` | `OP_I32_EQZ` | `$id = <ty>.cmp.eqz $a` |
+| `70..79` | `OP_I32_EQ` .. `OP_I32_GE_U` | `$id = <ty>.cmp.<eq\|ne\|lt_s\|lt_u\|gt_s\|gt_u\|le_s\|le_u\|ge_s\|ge_u> $a, $b` |
+| `80` | `OP_I64_EQZ` | `$id = <ty>.cmp.eqz $a` |
+| `81..90` | `OP_I64_EQ` .. `OP_I64_GE_U` | `$id = <ty>.cmp.<eq\|ne\|lt_s\|lt_u\|gt_s\|gt_u\|le_s\|le_u\|ge_s\|ge_u> $a, $b` |
+| `91..96` | `OP_F32_EQ` .. `OP_F32_GE` | `$id = f32.cmp.<eq\|ne\|lt\|gt\|le\|ge> $a, $b` |
+| `97..102` | `OP_F64_EQ` .. `OP_F64_GE` | `$id = f64.cmp.<eq\|ne\|lt\|gt\|le\|ge> $a, $b` |
+| `106..120` | `OP_I32_ADD` .. `OP_I32_ROTR` | `$id = <ty>.<add\|sub\|mul\|div_s\|div_u\|rem_s\|rem_u\|and\|or\|xor\|shl\|shr_s\|shr_u\|rotl\|rotr> $a, $b` |
+| `124..138` | `OP_I64_ADD` .. `OP_I64_ROTR` | `$id = <ty>.<add\|sub\|mul\|div_s\|div_u\|rem_s\|rem_u\|and\|or\|xor\|shl\|shr_s\|shr_u\|rotl\|rotr> $a, $b` |
+| `140`, `154` | `OP_F32_NEG`, `OP_F64_NEG` | `$id = <f32\|f64>.neg $a` |
+| `146..149` | `OP_F32_ADD` .. `OP_F32_DIV` | `$id = f32.<add\|sub\|mul\|div> $a, $b` |
+| `160..163` | `OP_F64_ADD` .. `OP_F64_DIV` | `$id = f64.<add\|sub\|mul\|div> $a, $b` |
+| `188..191` | `OP_I32_REINTERPRET_F32` .. `OP_F64_REINTERPRET_I64` | `$id = <dst_ty>.reinterpret_<src_ty> $a` |
+
+## Byte Reduction Opcodes (`192..196`, `256..511`)
+
+| ID / Range | Constant | Disassembly |
+| --- | --- | --- |
+| `192` | `OP_BYTES_REDUCE_SUM` | `$id = bytes.reduce.sum $a, $b[, start <s>]` |
+| `193` | `OP_BYTES_REDUCE_AND` | `$id = bytes.reduce.and $a, $b[, start <s>]` |
+| `194` | `OP_BYTES_REDUCE_OR` | `$id = bytes.reduce.or $a, $b[, start <s>]` |
+| `195` | `OP_BYTES_REDUCE_XOR` | `$id = bytes.reduce.xor $a, $b[, start <s>]` |
+| `196` | `OP_BYTES_REDUCE_SUM_U64` | `$id = bytes.reduce.sum_u64 $a, $b[, start <s>]` |
+| `256..511` | `OP_BYTES_COUNT_BASE + needle` | `$id = bytes.count $a, $b, needle <n>[, start <s>]` |
+
+## SIMD Vector Opcodes (`512..575`)
+
+| ID / Range | Constant | Disassembly |
+| --- | --- | --- |
+| `512` | `OP_VEC_SPLAT` | `$id = <vec>.splat $a` |
+| `513` | `OP_VEC_REINTERPRET` | `$id = <vec>.reinterpret_<src_vec> $a` |
+| `514` | `OP_VEC_SUM` | `$id = <src_vec>.sum $a` |
+| `515..521` | `OP_VEC_ADD` .. `OP_VEC_XOR` | `$id = <vec>.<add\|sub\|mul\|div\|and\|or\|xor> $a, $b` |
+| `528..543` | `OP_VEC_EXTRACT_BASE + lane` | `$id = <src_vec>.extract_lane $a, <lane>` |
+| `544..559` | `OP_VEC_REPLACE_BASE + lane` | `$id = <vec>.replace_lane $a, $b, <lane>` |
+| `560..575` | `OP_VEC_F16_EXTRACT_BASE + lane` | `$id = f16x8.extract_lane $a, <lane>` |

@@ -1,0 +1,1483 @@
+// Human-readable SSA tape disassembler modeled after Slipstream's NIR tape disassembler.
+// Streams formatted IR directly to the compiler artifact sink without building an AST.
+//
+// Packed `meta: Words` layout per function:
+//   meta[0..6]            = guard counts (0=zero, 1=div, 2=null, 3=bounds, 4=true, 5=trap, 6=implicit)
+//   meta[7]               = show_guards flag (0 or 1)
+//   meta[8 + id*4 + 0]    = incoming count (pass 1) -> sequential block ID 1..N (pass 2+)
+//   meta[8 + id*4 + 1]    = phi owner block row
+//   meta[8 + id*4 + 2]    = flags (bit 0 = live, bit 1 = const_used, bit 2 = select_phi)
+//   meta[8 + id*4 + 3]    = enclosing block row
+
+fn ir_text(text: String) -> Unit {
+    bytes(text);
+}
+
+fn ir_byte(ch: U32) -> Unit {
+    artifact_word(ch);
+}
+
+fn ir_hex_digit(nibble: U32) -> U32 {
+    if nibble < 10 { 48 + nibble } else { 87 + nibble }
+}
+
+fn ir_hex_raw(value: U64, digits: U32) -> Unit {
+    var shift = digits * 4;
+    while shift != 0 {
+        shift = shift - 4;
+        ir_byte(ir_hex_digit(u32_low(value >> u32_pair(shift, 0)) & 15));
+    }
+}
+
+fn ir_hex(value: U64, digits: U32) -> Unit {
+    ir_text("0x");
+    ir_hex_raw(value, digits);
+}
+
+fn ir_u32(value: U32) -> Unit {
+    if value == 0 {
+        ir_byte(48);
+        return;
+    }
+    let digits: Array<U32> = [];
+    var rest = value;
+    while rest != 0 {
+        digits.push(48 + (rest % 10));
+        rest = rest / 10;
+    }
+    var i = digits.length;
+    while i != 0 {
+        i = i - 1;
+        ir_byte(digits[i]);
+    }
+}
+
+fn ir_u64(value: U64) -> Unit {
+    if value == 0 {
+        ir_byte(48);
+        return;
+    }
+    let digits: Array<U32> = [];
+    var rest = value;
+    while rest != 0 {
+        digits.push(48 + u32_low(rest % 10u64));
+        rest = rest / 10u64;
+    }
+    var i = digits.length;
+    while i != 0 {
+        i = i - 1;
+        ir_byte(digits[i]);
+    }
+}
+
+fn ir_i32(bits: U32) -> Unit {
+    if (bits & 2147483648u32) != 0 {
+        ir_byte(45);
+        ir_u32(0u32 - bits);
+    } else {
+        ir_u32(bits);
+    }
+}
+
+fn ir_i64(bits: U64) -> Unit {
+    if (bits & 9223372036854775808u64) != 0 {
+        ir_byte(45);
+        ir_u64(0u64 - bits);
+    } else {
+        ir_u64(bits);
+    }
+}
+
+fn ir_name_byte(ch: U32) -> Unit {
+    if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+        ch == 45 || ch == 46 || ch == 95 {
+        ir_byte(ch);
+    } else if ch == 92 || ch == 39 {
+        ir_byte(92);
+        ir_byte(ch);
+    } else {
+        ir_byte(92);
+        ir_byte(120);
+        ir_byte(ir_hex_digit((ch >> 4) & 15));
+        ir_byte(ir_hex_digit(ch & 15));
+    }
+}
+
+fn ir_source_name(first: U32, stop: U32) -> Unit {
+    var cursor = first;
+    while cursor < stop {
+        ir_name_byte(source_byte(cursor));
+        cursor = cursor + 1;
+    }
+}
+
+fn ir_host_name(first: U32, stop: U32) -> Unit {
+    if first == stop { return; }
+    let quoted = source_byte(first) == 34;
+    let margin = if quoted { 1u32 } else { 0u32 };
+    var cursor = first + margin;
+    let limit = stop - margin;
+    while cursor < limit {
+        let decoded = if quoted { quoted_byte(cursor, limit) } else { u32_pair(source_byte(cursor), cursor + 1) };
+        ir_name_byte(u32_low(decoded));
+        cursor = u32_high(decoded);
+    }
+}
+
+fn ir_quote_host(first: U32, stop: U32) -> Unit {
+    ir_byte(34);
+    ir_host_name(first, stop);
+    ir_byte(34);
+}
+
+fn ir_function_name(module: Words, row: U32) -> Unit {
+    if special_entry_function(module, row) {
+        ir_text(if bench_function(module, row) { "bench." } else { "test." });
+        ir_host_name(module[row], module[row + 1]);
+        return;
+    }
+    ir_source_name(module[row], module[row + 1]);
+    if row >= module[0] {
+        ir_text("__");
+        ir_u32(module[row + 10]);
+    }
+}
+
+fn ir_vector_type_name(ty: U32) -> String {
+    match ty {
+        32 => "v128"
+        33 => "i8x16"
+        34 => "u8x16"
+        35 => "i16x8"
+        36 => "u16x8"
+        37 => "i32x4"
+        38 => "u32x4"
+        39 => "i64x2"
+        40 => "u64x2"
+        41 => "f16x8"
+        42 => "f32x4"
+        _ => "f64x2"
+    }
+}
+
+recursive fn ir_type(module: Words, ty: U32) -> Unit {
+    if ty == 0 { ir_text("void"); return; }
+    if ty == 1 { ir_text("u32"); return; }
+    if ty == 2 { ir_text("i32"); return; }
+    if ty == 3 { ir_text("u64"); return; }
+    if ty == 4 { ir_text("i64"); return; }
+    if ty == 5 { ir_text("bool"); return; }
+    if ty == 6 { ir_text("u8"); return; }
+    if ty == 8 { ir_text("f32"); return; }
+    if ty == 9 { ir_text("f64"); return; }
+    if ty == 10 { ir_text("unit"); return; }
+    if ty == 16 { ir_text("string"); return; }
+    if vector_type(ty) {
+        ir_text(ir_vector_type_name(ty));
+        return;
+    }
+    if owned_array(ty) {
+        ir_text("array<");
+        ir_type(module, array_element(ty));
+        ir_byte(62);
+        return;
+    }
+    if array_view(ty) {
+        ir_text("ref<array<");
+        ir_type(module, array_element(ty));
+        ir_text(">>");
+        return;
+    }
+    if element_reference(ty) {
+        ir_text("ref<");
+        ir_type(module, ty - 128);
+        ir_byte(62);
+        return;
+    }
+    if fixed_bytes(ty) {
+        ir_text("[u8; ");
+        ir_u32(ty - 33554432u32);
+        ir_byte(93);
+        return;
+    }
+    if tuple_type(ty) {
+        ir_byte(40);
+        let count = tuple_count(module, ty);
+        var i = 0u32;
+        while i < count {
+            if i != 0 { ir_text(", "); }
+            ir_type(module, tuple_element(module, ty, i));
+            i = i + 1;
+        }
+        ir_byte(41);
+        return;
+    }
+    if nominal_type(ty) {
+        let shape = ty - 16384;
+        ir_source_name(module[shape], module[shape + 1]);
+        return;
+    }
+    ir_text("type[");
+    ir_u32(ty);
+    ir_byte(93);
+}
+
+fn ir_signature(module: Words, row: U32) -> Unit {
+    ir_byte(40);
+    let arity = module[row + 2];
+    var i = 0u32;
+    while i < arity {
+        if i != 0 { ir_text(", "); }
+        ir_type(module, parameter_type(module, row, i));
+        i = i + 1;
+    }
+    ir_text(") -> (");
+    if !foreign_void(module, row) {
+        ir_type(module, module[row + 18]);
+    }
+    ir_byte(41);
+}
+
+fn ir_module_hash(root_end: U32, user_source_end: U32) -> U64 {
+    var hash = 14695981039346656037u64;
+    var first = 0u32;
+    var limit = root_end;
+    while true {
+        var pos = first;
+        while pos < limit {
+            hash = (hash ^ u32_pair(source_byte(pos), 0)) * 1099511628211u64;
+            pos = pos + 1;
+        }
+        if limit >= user_source_end { break; }
+        first = limit + 1;
+        let next = source_file_end(first);
+        if next == 4294967295u32 || next > user_source_end { break; }
+        limit = next;
+    }
+    hash
+}
+
+fn ir_resolve(tape: Words, input: U32) -> U32 {
+    if input < 7 || input >= tape.length { return 0; }
+    var row = unalias(tape, input);
+    if row >= 7 && row < tape.length && tape[row] == OP_CALL() && tape[row + 5] >= 2147483648u32 {
+        let folded = tape[row + 5] & 2147483647u32;
+        if folded >= 7 && folded < tape.length { row = unalias(tape, folded); }
+    }
+    row
+}
+
+fn ir_value(tape: Words, input: U32) -> Unit {
+    let row = ir_resolve(tape, input);
+    if row < 7 {
+        ir_text("undef");
+    } else {
+        ir_byte(36);
+        ir_u32(row / 7);
+    }
+}
+
+fn ir_const_value(ty: U32, bits: U64) -> Unit {
+    if ty == 1 || ty == 6 || ty == 10 {
+        ir_u32(u32_low(bits));
+    } else if ty == 2 {
+        ir_i32(u32_low(bits));
+    } else if ty == 3 {
+        ir_u64(bits);
+    } else if ty == 4 {
+        ir_i64(bits);
+    } else if ty == 5 {
+        ir_text(if u32_low(bits) != 0 { "true" } else { "false" });
+    } else if ty == 8 {
+        ir_hex(bits & 4294967295u64, 8);
+    } else if ty == 9 {
+        ir_hex(bits, 16);
+    } else if byte_sequence(ty) && bits == 0 {
+        ir_text("null");
+    } else {
+        ir_hex(bits, 16);
+    }
+}
+
+fn ir_dump_const(module: Words, tape: Words, row: U32) -> Unit {
+    let ty = tape[row + 6];
+    ir_text("  $");
+    ir_u32(row / 7);
+    ir_text(" = ");
+    ir_type(module, ty);
+    ir_text(".const ");
+    ir_const_value(ty, constant_bits_at(tape, row));
+    ir_byte(10);
+}
+
+fn ir_dump_bytes_literal(module: Words, entry: U32) -> Unit {
+    let begin = module[entry];
+    let closing = module[entry + 1];
+    let count = module[entry + 2];
+    let mode = module[entry + 6];
+    let preview = if count > 64 { 64u32 } else { count };
+    ir_byte(34);
+    var cursor = begin;
+    var emitted = 0u32;
+    while emitted < preview && cursor < closing {
+        if mode == 2 {
+            ir_name_byte(source_byte(cursor));
+            cursor = cursor + 1;
+        } else if mode == 1 {
+            let at = skip_layout(cursor, closing);
+            let decoded = listed_byte(at, closing);
+            ir_name_byte(u32_low(decoded));
+            cursor = u32_high(decoded);
+        } else {
+            let decoded = quoted_byte(cursor, closing);
+            ir_name_byte(u32_low(decoded));
+            cursor = u32_high(decoded);
+        }
+        emitted = emitted + 1;
+    }
+    ir_byte(34);
+    if count > preview {
+        ir_text("... (");
+        ir_u32(count);
+        ir_text(" bytes)");
+    }
+}
+
+fn ir_meta_slot(id: U32) -> U32 { 8 + id * 4 }
+fn ir_row_live(meta: Words, id: U32) -> Bool { (meta[ir_meta_slot(id) + 2] & 1) != 0 }
+fn ir_row_const_used(meta: Words, id: U32) -> Bool { (meta[ir_meta_slot(id) + 2] & 2) != 0 }
+fn ir_row_select_phi(meta: Words, id: U32) -> Bool { (meta[ir_meta_slot(id) + 2] & 4) != 0 }
+
+fn ir_mark_value(tape: Words, meta: Words, work: Words, input: U32) -> Unit {
+    let row = ir_resolve(tape, input);
+    if row < 7 { return; }
+    let slot = ir_meta_slot(row / 7) + 2;
+    if tape[row] == OP_CONST() {
+        meta[slot] = meta[slot] | 2u32;
+        return;
+    }
+    if (meta[slot] & 1) == 0 {
+        meta[slot] = meta[slot] | 1u32;
+        work.push(row);
+    }
+}
+
+fn ir_mark_row_operands(tape: Words, row: U32, meta: Words, work: Words) -> Unit {
+    let op = tape[row];
+    if op == OP_CALL() || op == OP_RUNTIME_CALL() {
+        var item = tape[row + 2];
+        while item != 0 && item < tape.length {
+            ir_mark_value(tape, meta, work, tape[item + 1]);
+            item = tape[item + 2];
+        }
+        return;
+    }
+    if op == OP_SELECT() {
+        ir_mark_value(tape, meta, work, tape[row + 1]);
+        ir_mark_value(tape, meta, work, tape[row + 2]);
+        ir_mark_value(tape, meta, work, tape[row + 6]);
+        return;
+    }
+    if op == OP_PHI() {
+        if ir_row_select_phi(meta, row / 7) {
+            var scan = 7u32;
+            while scan < tape.length {
+                if tape[scan] == OP_SELECT() && tape[scan + 3] == row {
+                    let sslot = ir_meta_slot(scan / 7) + 2;
+                    if (meta[sslot] & 1) == 0 {
+                        meta[sslot] = meta[sslot] | 1u32;
+                        work.push(scan);
+                    }
+                }
+                scan = scan + 7;
+            }
+            return;
+        }
+        let yes_edge = tape[row + 1];
+        let no_edge = tape[row + 2];
+        if yes_edge >= 7 && yes_edge < tape.length && tape[yes_edge] == OP_EDGE() {
+            ir_mark_value(tape, meta, work, tape[yes_edge + 1]);
+        }
+        if no_edge >= 7 && no_edge < tape.length && tape[no_edge] == OP_EDGE() {
+            ir_mark_value(tape, meta, work, tape[no_edge + 1]);
+        }
+        return;
+    }
+    if op == OP_MUTABLE_PHI() {
+        var scan = 7u32;
+        while scan < tape.length {
+            if tape[scan] == OP_EDGE() && tape[scan + 2] == tape[row + 2] {
+                var mv = tape[scan + 3];
+                while mv != 0 && mv < tape.length {
+                    if tape[mv + 6] == row {
+                        ir_mark_value(tape, meta, work, tape[mv + 1]);
+                    }
+                    mv = tape[mv + 2];
+                }
+            }
+            scan = scan + 7;
+        }
+        return;
+    }
+    if op == OP_BRANCH() || op == OP_RETURN() || op == OP_GUARD_NULL() || op == OP_GUARD_ZERO() ||
+        op == OP_GUARD_TRUE() || op == OP_OBJECT_COPY() || op == OP_SCRATCH_RESTORE() ||
+        op == OP_OBJECT_LOAD() || op == OP_OBJECT_SLICE() || op == OP_DEFERRED_LOAD() ||
+        op == OP_DEFERRED_SLICE() || op == OP_BYTES_LEN() || op == OP_BYTES_LOAD8() ||
+        op == OP_BYTES_IS_NULL() || op == OP_BLACK_BOX() || op == OP_U32_LOW() ||
+        op == OP_U32_HIGH() || op == OP_U32_FROM_U8() || op == OP_MATCH_TABLE() ||
+        op == OP_I32_EQZ() || op == OP_I64_EQZ() {
+        ir_mark_value(tape, meta, work, tape[row + 1]);
+        return;
+    }
+    if op == OP_EDGE() || op == OP_BLOCK() || op == OP_CONST() || op == OP_PARAM() ||
+        op == OP_PARAM_U8() || op == OP_OBJECT_ELIDED() || op == OP_OBJECT_ALLOC() ||
+        op == OP_SCRATCH_MARK() || op == OP_BYTES_LITERAL() || op == OP_UNREACHABLE() ||
+        op == OP_TRAP() {
+        return;
+    }
+    if op == OP_U32_PAIR() || op == OP_OBJECT_STORE() || op == OP_OBJECT_REPLACE() ||
+        op == OP_U8_SHR_IMM() || op == OP_GUARD_BOUNDS() || op == OP_BYTES_ADDR() ||
+        op == OP_GUARD_DIV_OVERFLOW() || op == OP_OBJECT_REGION() || op >= 65 {
+        ir_mark_value(tape, meta, work, tape[row + 1]);
+        if binary_instruction(op) || op == OP_OBJECT_STORE() || op == OP_OBJECT_REPLACE() ||
+            op == OP_GUARD_BOUNDS() || op == OP_GUARD_DIV_OVERFLOW() || op == OP_OBJECT_REGION() ||
+            byte_reduce_opcode(op) {
+            ir_mark_value(tape, meta, work, tape[row + 2]);
+        }
+    }
+}
+
+fn ir_edge_arg_for_phi(tape: Words, edge: U32, phi: U32) -> U32 {
+    if tape[phi] == OP_PHI() {
+        if tape[edge + 6] == phi { return tape[edge + 1]; }
+        return 0;
+    }
+    var mv = tape[edge + 3];
+    while mv != 0 && mv < tape.length {
+        if tape[mv + 6] == phi { return tape[mv + 1]; }
+        mv = tape[mv + 2];
+    }
+    0
+}
+
+fn ir_dump_block_params(tape: Words, block_row: U32, meta: Words) -> Unit {
+    var comma = false;
+    var row = 7u32;
+    while row < tape.length {
+        let id = row / 7;
+        let op = tape[row];
+        if ir_row_live(meta, id) && ((op == OP_PHI() && !ir_row_select_phi(meta, id)) || op == OP_MUTABLE_PHI()) &&
+            meta[ir_meta_slot(id) + 1] == block_row {
+            ir_text(if comma { ", $" } else { " ($" });
+            ir_u32(id);
+            comma = true;
+        }
+        row = row + 7;
+    }
+    if comma { ir_byte(41); }
+}
+
+fn ir_dump_edge_args(tape: Words, edge: U32, target_block: U32, meta: Words) -> Unit {
+    var row = 7u32;
+    while row < tape.length {
+        let id = row / 7;
+        let op = tape[row];
+        if ir_row_live(meta, id) && ((op == OP_PHI() && !ir_row_select_phi(meta, id)) || op == OP_MUTABLE_PHI()) &&
+            meta[ir_meta_slot(id) + 1] == target_block {
+            ir_text(", ");
+            ir_value(tape, ir_edge_arg_for_phi(tape, edge, row));
+        }
+        row = row + 7;
+    }
+}
+
+fn ir_dump_call_args(tape: Words, first_item: U32, had_operand: Bool) -> Unit {
+    var first = !had_operand;
+    var item = first_item;
+    while item != 0 && item < tape.length {
+        ir_text(if first { " " } else { ", " });
+        first = false;
+        ir_value(tape, tape[item + 1]);
+        item = tape[item + 2];
+    }
+}
+
+fn ir_call_arg_at(tape: Words, first_item: U32, ordinal: U32) -> U32 {
+    var item = first_item;
+    var i = 0u32;
+    while item != 0 && item < tape.length {
+        if i == ordinal { return tape[item + 1]; }
+        item = tape[item + 2];
+        i = i + 1;
+    }
+    0
+}
+
+fn ir_dump_implicit_guards(tape: Words, row: U32, meta: Words) -> Unit {
+    let op = tape[row];
+    let left = tape[row + 1];
+    let right = tape[row + 2];
+    if op == OP_OBJECT_ELIDED() || op == OP_OBJECT_ALLOC() {
+        ir_text("  guard.scratch ;; implicit\n");
+        meta[6] = meta[6] + 1;
+        return;
+    }
+    if op == OP_OBJECT_LOAD() || op == OP_DEFERRED_LOAD() || op == OP_OBJECT_STORE() ||
+        op == OP_OBJECT_COPY() {
+        ir_text("  guard.handle ");
+        ir_value(tape, left);
+        ir_text(" ;; implicit\n");
+        meta[6] = meta[6] + 1;
+        if op == OP_OBJECT_COPY() {
+            ir_text("  guard.scratch ;; implicit\n");
+            meta[6] = meta[6] + 1;
+        }
+        return;
+    }
+    if op == OP_OBJECT_REPLACE() || op == OP_OBJECT_REGION() {
+        ir_text("  guard.handle ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_text(" ;; implicit\n");
+        meta[6] = meta[6] + 1;
+        return;
+    }
+    if op == OP_RUNTIME_CALL() {
+        let arg0 = ir_call_arg_at(tape, right, 0);
+        let arg1 = ir_call_arg_at(tape, right, 1);
+        if left == 4 || left == 6 {
+            ir_text("  guard.scratch ;; implicit\n");
+            meta[6] = meta[6] + 1;
+        } else if left == 7 {
+            ir_text("  guard.handle ");
+            ir_value(tape, arg0);
+            ir_text(" ;; implicit\n  guard.scratch ;; implicit\n");
+            meta[6] = meta[6] + 2;
+        } else if left == 8 || left == 34 {
+            ir_text("  guard.handle ");
+            ir_value(tape, arg0);
+            ir_text(", ");
+            ir_value(tape, arg1);
+            ir_text(" ;; implicit\n");
+            meta[6] = meta[6] + 1;
+        } else if left == 5 || left == 12 || left == 17 || left == 18 || left == 19 || left == 20 {
+            ir_text("  guard.handle ");
+            ir_value(tape, arg0);
+            ir_text(" ;; implicit\n");
+            meta[6] = meta[6] + 1;
+        } else if left == 9 || left == 10 || left == 13 || left == 14 || left == 16 ||
+            left == 21 || left == 22 || left == 23 || left == 24 {
+            ir_text("  guard.handle ");
+            ir_value(tape, arg0);
+            ir_text(" ;; implicit\n  guard.bounds ");
+            ir_value(tape, arg0);
+            ir_text(", ");
+            ir_value(tape, arg1);
+            ir_text(" ;; implicit\n");
+            meta[6] = meta[6] + 2;
+        } else if left == 11 || left == 15 || left == 25 || left == 26 {
+            ir_text("  guard.handle ");
+            ir_value(tape, arg0);
+            ir_text(" ;; implicit\n  guard.capacity ");
+            ir_value(tape, arg0);
+            ir_text(" ;; implicit\n");
+            meta[6] = meta[6] + 2;
+        } else if left >= 27 && left <= 30 {
+            ir_text("  guard.ref ");
+            ir_value(tape, arg0);
+            ir_text(" ;; implicit\n");
+            meta[6] = meta[6] + 1;
+        } else if left == 35 {
+            ir_text("  guard.task_limit ;; implicit\n");
+            meta[6] = meta[6] + 1;
+        } else if left == 36 {
+            ir_text("  guard.task_join ");
+            ir_value(tape, arg0);
+            ir_text(" ;; implicit\n");
+            meta[6] = meta[6] + 1;
+        }
+    }
+}
+
+fn ir_dump_guard_summary(meta: Words) -> Unit {
+    let explicit = meta[0] + meta[1] + meta[2] + meta[3] + meta[4];
+    ir_text(";; guards: explicit=");
+    ir_u32(explicit);
+    ir_text(" (zero=");
+    ir_u32(meta[0]);
+    ir_text(" div=");
+    ir_u32(meta[1]);
+    ir_text(" null=");
+    ir_u32(meta[2]);
+    ir_text(" bounds=");
+    ir_u32(meta[3]);
+    ir_text(" true=");
+    ir_u32(meta[4]);
+    ir_text(") implicit=");
+    ir_u32(meta[6]);
+    ir_text(" trap=");
+    ir_u32(meta[5]);
+    ir_byte(10);
+}
+
+fn ir_dump_instruction(module: Words, tape: Words, row: U32, meta: Words) -> Unit {
+    let op = tape[row];
+    let id = row / 7;
+    let ty = tape[row + 6];
+    let left = tape[row + 1];
+    let right = tape[row + 2];
+    let show_guards = meta[7] != 0;
+
+    if show_guards {
+        ir_dump_implicit_guards(tape, row, meta);
+    }
+
+    if op == OP_SELECT() {
+        let phi = tape[row + 3];
+        ir_text("  $");
+        ir_u32(phi / 7);
+        ir_text(" = select ");
+        ir_value(tape, tape[row + 6]);
+        ir_text(", ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_BRANCH() {
+        ir_text("  branch ");
+        ir_value(tape, left);
+        ir_text(", block-");
+        ir_u32(meta[ir_meta_slot(right / 7)]);
+        ir_text(", block-");
+        ir_u32(meta[ir_meta_slot(ty / 7)]);
+        ir_text(" ;; $");
+        ir_u32(id);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_EDGE() {
+        ir_text("  jump block-");
+        ir_u32(meta[ir_meta_slot(right / 7)]);
+        ir_dump_edge_args(tape, row, right, meta);
+        ir_text(" ;; $");
+        ir_u32(id);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_RETURN() {
+        ir_text("  return ");
+        ir_value(tape, left);
+        ir_text(" ;; $");
+        ir_u32(id);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_UNREACHABLE() {
+        ir_text("  trap ;; $");
+        ir_u32(id);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_TRAP() {
+        meta[5] = meta[5] + 1;
+        ir_text("  trap ");
+        ir_text(ir_trap_reason_name(left));
+        ir_text(" ;; $");
+        ir_u32(id);
+        ir_byte(10);
+        return;
+    }
+
+    let folded_call = op == OP_CALL() && tape[row + 5] >= 2147483648u32;
+    let is_void = ir_is_void_op(op) || ty == 0 || folded_call;
+    ir_text("  ");
+    if !is_void {
+        ir_byte(36);
+        ir_u32(id);
+        ir_text(" = ");
+    }
+
+    if op == OP_CALL() {
+        let callee = left;
+        let is_extern = module[callee + 3] == 2;
+        let raw_op = if is_extern { module[callee + 11] } else { 0u32 };
+        if raw_op != 0 {
+            if raw_op == raw_symbol_opcode() {
+                ir_text("raw.address ");
+                ir_quote_host(module[callee + 7], module[callee + 16]);
+            } else {
+                ir_text("raw.");
+                ir_host_name(module[callee + 7], module[callee + 16]);
+                ir_dump_call_args(tape, right, false);
+            }
+        } else {
+            ir_text("call.direct ");
+            if is_extern {
+                let explicit = module[callee + 4] != 0;
+                if explicit {
+                    ir_quote_host(module[callee + 4], module[callee + 5]);
+                    ir_byte(46);
+                    ir_quote_host(module[callee + 7], module[callee + 16]);
+                } else {
+                    ir_text("\"host\".");
+                    ir_quote_host(module[callee], module[callee + 1]);
+                }
+            } else {
+                ir_function_name(module, callee);
+            }
+            ir_dump_call_args(tape, right, true);
+        }
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_RUNTIME_CALL() {
+        ir_text("runtime.");
+        ir_text(runtime_name(left));
+        ir_dump_call_args(tape, right, false);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_OBJECT_ELIDED() {
+        ir_text("object.alloc.elided\n");
+        return;
+    }
+
+    if op == OP_OBJECT_ALLOC() {
+        ir_text("object.alloc ");
+        ir_type(module, ty);
+        ir_text(" words ");
+        ir_u32(left & 511);
+        if (left >> 9) != 0 { ir_text(" recursive"); }
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_OBJECT_STORE() {
+        ir_text("object.store ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_text(", offset ");
+        ir_u32(ty);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_OBJECT_LOAD() || op == OP_DEFERRED_LOAD() {
+        ir_type(module, ty);
+        ir_text(".object.load ");
+        ir_value(tape, left);
+        ir_text(", offset ");
+        ir_u32(right);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_OBJECT_REPLACE() {
+        ir_text("object.replace ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_OBJECT_COPY() {
+        ir_text("object.copy ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_SCRATCH_MARK() {
+        ir_text("scratch.mark\n");
+        return;
+    }
+
+    if op == OP_SCRATCH_RESTORE() {
+        ir_text("scratch.restore ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_OBJECT_REGION() {
+        ir_text("object.region ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_text(", dst ");
+        ir_u32(ty & 511);
+        ir_text(" src ");
+        ir_u32((ty >> 9) & 511);
+        ir_text(" words ");
+        ir_u32(ty >> 18);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_OBJECT_SLICE() {
+        ir_text("object.slice ");
+        ir_value(tape, left);
+        ir_text(", offset ");
+        ir_u32(right);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_DEFERRED_SLICE() {
+        ir_text("object.slice ");
+        ir_value(tape, left);
+        ir_text(", offset ");
+        ir_u32(right & 511);
+        ir_text(" words ");
+        ir_u32(right >> 9);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_U32_LOW() {
+        ir_text("u32.wrap_u64 ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_U32_HIGH() {
+        ir_text("u32.high_u64 ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_U32_PAIR() {
+        ir_text("u64.pair ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_U8_SHR_IMM() {
+        ir_text("u8.shr_u ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_U32_FROM_U8() {
+        ir_text("u32.extend_u8 ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_BYTES_LITERAL() {
+        ir_text("bytes.const ");
+        ir_dump_bytes_literal(module, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_GUARD_NULL() {
+        meta[2] = meta[2] + 1;
+        ir_text("guard.null ");
+        ir_value(tape, left);
+        if show_guards { ir_text(" ;; trap null_dereference"); }
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_BYTES_LEN() {
+        ir_text("bytes.len ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_GUARD_BOUNDS() {
+        meta[3] = meta[3] + 1;
+        ir_text("guard.bounds ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        if show_guards { ir_text(" ;; trap index_out_of_bounds"); }
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_BYTES_ADDR() {
+        ir_text("bytes.addr ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_BYTES_LOAD8() {
+        ir_text("bytes.load8_u ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_BYTES_IS_NULL() {
+        ir_text("bytes.is_null ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_GUARD_ZERO() {
+        meta[0] = meta[0] + 1;
+        ir_text("guard.zero ");
+        ir_value(tape, left);
+        if show_guards { ir_text(" ;; trap division_by_zero"); }
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_GUARD_DIV_OVERFLOW() {
+        meta[1] = meta[1] + 1;
+        ir_text("guard.div ");
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        if show_guards { ir_text(" ;; trap division_overflow"); }
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_GUARD_TRUE() {
+        meta[4] = meta[4] + 1;
+        ir_text("guard.true ");
+        ir_value(tape, left);
+        if show_guards { ir_text(" ;; trap assertion_failed"); }
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_BLACK_BOX() {
+        ir_text("black_box ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_MATCH_TABLE() {
+        ir_text("match.table ");
+        ir_value(tape, left);
+        ir_text(", [");
+        let count = tape[right + 1];
+        let fallback = tape[right + 2];
+        var i = 0u32;
+        while i < count {
+            if i != 0 { ir_text(", "); }
+            ir_u32(tape[right + (i + 1) * 7 + 1]);
+            i = i + 1;
+        }
+        ir_text("], default ");
+        ir_u32(fallback);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_I32_EQZ() || op == OP_I64_EQZ() {
+        let src = ir_resolve(tape, left);
+        ir_type(module, if src >= 7 { tape[src + 6] } else { if op == OP_I64_EQZ() { 3u32 } else { 1u32 } });
+        ir_text(".cmp.eqz ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if (op >= OP_I32_EQ() && op <= OP_I32_GE_U()) ||
+        (op >= OP_I64_EQ() && op <= OP_I64_GE_U()) ||
+        (op >= OP_F32_EQ() && op <= OP_F64_GE()) {
+        let src = ir_resolve(tape, left);
+        let op_ty = if src >= 7 { tape[src + 6] }
+            else if op >= OP_F64_EQ() { 9u32 }
+            else if op >= OP_F32_EQ() { 8u32 }
+            else if op >= OP_I64_EQ() { 3u32 }
+            else { 1u32 };
+        ir_type(module, op_ty);
+        ir_text(".cmp.");
+        ir_text(ir_compare_suffix(op));
+        ir_byte(32);
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_byte(10);
+        return;
+    }
+
+    if (op >= OP_I32_ADD() && op <= OP_I32_ROTR()) ||
+        (op >= OP_I64_ADD() && op <= OP_I64_ROTR()) {
+        ir_type(module, ty);
+        ir_byte(46);
+        ir_text(ir_integer_op_suffix(op));
+        ir_byte(32);
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_byte(10);
+        return;
+    }
+
+    if op == OP_F32_NEG() || op == OP_F64_NEG() {
+        ir_type(module, ty);
+        ir_text(".neg ");
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if (op >= OP_F32_ADD() && op <= OP_F32_DIV()) ||
+        (op >= OP_F64_ADD() && op <= OP_F64_DIV()) {
+        ir_type(module, ty);
+        ir_byte(46);
+        ir_text(ir_float_arith_suffix(op));
+        ir_byte(32);
+        ir_value(tape, left);
+        ir_text(", ");
+        ir_value(tape, right);
+        ir_byte(10);
+        return;
+    }
+
+    if op >= OP_I32_REINTERPRET_F32() && op <= OP_F64_REINTERPRET_I64() {
+        let src = ir_resolve(tape, left);
+        ir_type(module, ty);
+        ir_text(".reinterpret_");
+        ir_type(module, if src >= 7 { tape[src + 6] } else { 1u32 });
+        ir_byte(32);
+        ir_value(tape, left);
+        ir_byte(10);
+        return;
+    }
+
+    if byte_reduce_opcode(op) {
+        if byte_count_opcode(op) {
+            ir_text("bytes.count ");
+            ir_value(tape, left);
+            ir_text(", ");
+            ir_value(tape, right);
+            ir_text(", needle ");
+            ir_u32(op - OP_BYTES_COUNT_BASE());
+        } else {
+            let kind = match op {
+                192 => "sum"
+                193 => "and"
+                194 => "or"
+                195 => "xor"
+                _ => "sum_u64"
+            };
+            ir_text("bytes.reduce.");
+            ir_text(kind);
+            ir_byte(32);
+            ir_value(tape, left);
+            ir_text(", ");
+            ir_value(tape, right);
+        }
+        let start = reduction_start(tape, row);
+        if start != 0 {
+            ir_text(", start ");
+            ir_u32(start);
+        }
+        ir_byte(10);
+        return;
+    }
+
+    if vector_opcode(op) {
+        if op == OP_VEC_SPLAT() {
+            ir_type(module, ty);
+            ir_text(".splat ");
+            ir_value(tape, left);
+            ir_byte(10);
+            return;
+        }
+        if op == OP_VEC_REINTERPRET() {
+            let src = ir_resolve(tape, left);
+            ir_type(module, ty);
+            ir_text(".reinterpret_");
+            ir_type(module, if src >= 7 { tape[src + 6] } else { 32u32 });
+            ir_byte(32);
+            ir_value(tape, left);
+            ir_byte(10);
+            return;
+        }
+        if op == OP_VEC_SUM() {
+            let src = ir_resolve(tape, left);
+            ir_type(module, if src >= 7 { tape[src + 6] } else { 32u32 });
+            ir_text(".sum ");
+            ir_value(tape, left);
+            ir_byte(10);
+            return;
+        }
+        if op >= OP_VEC_ADD() && op <= OP_VEC_XOR() {
+            ir_type(module, ty);
+            ir_byte(46);
+            ir_text(ir_vector_binary_suffix(op));
+            ir_byte(32);
+            ir_value(tape, left);
+            ir_text(", ");
+            ir_value(tape, right);
+            ir_byte(10);
+            return;
+        }
+        if op >= OP_VEC_EXTRACT_BASE() && op < OP_VEC_REPLACE_BASE() {
+            let src = ir_resolve(tape, left);
+            ir_type(module, if src >= 7 { tape[src + 6] } else { 32u32 });
+            ir_text(".extract_lane ");
+            ir_value(tape, left);
+            ir_text(", ");
+            ir_u32(op - OP_VEC_EXTRACT_BASE());
+            ir_byte(10);
+            return;
+        }
+        if op >= OP_VEC_REPLACE_BASE() && op < OP_VEC_F16_EXTRACT_BASE() {
+            ir_type(module, ty);
+            ir_text(".replace_lane ");
+            ir_value(tape, left);
+            ir_text(", ");
+            ir_value(tape, right);
+            ir_text(", ");
+            ir_u32(op - OP_VEC_REPLACE_BASE());
+            ir_byte(10);
+            return;
+        }
+        if op >= OP_VEC_F16_EXTRACT_BASE() {
+            ir_text("f16x8.extract_lane ");
+            ir_value(tape, left);
+            ir_text(", ");
+            ir_u32(op - OP_VEC_F16_EXTRACT_BASE());
+            ir_byte(10);
+            return;
+        }
+    }
+
+    ir_text("op.");
+    ir_u32(op);
+    ir_byte(32);
+    ir_u32(left);
+    ir_text(", ");
+    ir_u32(right);
+    ir_byte(10);
+}
+
+fn ir_dump_folded_function(module: Words, fn_row: U32, show_guards: Bool) -> Unit {
+    ir_text("\nfunc ");
+    ir_function_name(module, fn_row);
+    ir_text(":\n\nblock-0:\n");
+    let arity = module[fn_row + 2];
+    var i = 0u32;
+    while i < arity {
+        ir_text("  $");
+        ir_u32(i + 1);
+        ir_text(" = param ");
+        ir_u32(i);
+        ir_byte(10);
+        i = i + 1;
+    }
+    let ty = module[fn_row + 18];
+    let cid = arity + 1;
+    ir_text("  $");
+    ir_u32(cid);
+    ir_text(" = ");
+    ir_type(module, ty);
+    ir_text(".const ");
+    ir_const_value(ty, u32_pair(module[fn_row + 7], module[fn_row + 16]));
+    ir_text("\n  return $");
+    ir_u32(cid);
+    ir_text(" ;; $");
+    ir_u32(cid + 1);
+    ir_byte(10);
+    if show_guards {
+        let zero_meta: Array<U32> = [0, 0, 0, 0, 0, 0, 0, 1];
+        ir_dump_guard_summary(&zero_meta);
+    }
+}
+
+fn ir_dump_function(module: Words, fn_row: U32, preserve: Bool, show_guards: Bool) -> Unit {
+    if (module[fn_row + 14] & 1) == 0 {
+        ir_dump_folded_function(module, fn_row, show_guards);
+        return;
+    }
+    let nodes: Array<U32> = [];
+    let tape = &nodes;
+    let loaded = load_body_extent(module, module[fn_row + 11], tape);
+    let result = u32_low(loaded);
+    let row_count = tape.length / 7;
+
+    let meta_buf: Array<U32> = [];
+    let work_buf: Array<U32> = [];
+    let meta = &meta_buf;
+    let work = &work_buf;
+    append_zero_words(meta, 8 + row_count * 4);
+    if show_guards { meta[7] = 1; }
+
+    // Pass 1: discover block ownership, incoming block edges, and select-backed phis.
+    var cur_block = 0u32;
+    var row = 7u32;
+    while row < tape.length {
+        let id = row / 7;
+        let slot = ir_meta_slot(id);
+        let op = tape[row];
+        if op == OP_BLOCK() {
+            cur_block = row;
+            meta[slot + 3] = row;
+        } else {
+            meta[slot + 3] = cur_block;
+            if op == OP_BRANCH() {
+                let yes_b = tape[row + 2];
+                let no_b = tape[row + 6];
+                if yes_b >= 7 && yes_b < tape.length {
+                    let s = ir_meta_slot(yes_b / 7);
+                    meta[s] = meta[s] + 1;
+                }
+                if no_b >= 7 && no_b < tape.length {
+                    let s = ir_meta_slot(no_b / 7);
+                    meta[s] = meta[s] + 1;
+                }
+            } else if op == OP_EDGE() {
+                let target_b = tape[row + 2];
+                if target_b >= 7 && target_b < tape.length {
+                    let s = ir_meta_slot(target_b / 7);
+                    meta[s] = meta[s] + 1;
+                }
+            } else if op == OP_SELECT() {
+                let phi = tape[row + 3];
+                if phi >= 7 && phi < tape.length {
+                    let s = ir_meta_slot(phi / 7) + 2;
+                    meta[s] = meta[s] | 4u32;
+                }
+            }
+        }
+        row = row + 7;
+    }
+
+    // Pass 2: assign sequential block IDs (1..N) to targeted blocks,
+    // and associate each non-select phi with its owning block row.
+    var next_block_id = 1u32;
+    row = 7;
+    while row < tape.length {
+        let id = row / 7;
+        let slot = ir_meta_slot(id);
+        let op = tape[row];
+        if op == OP_BLOCK() && meta[slot] != 0 {
+            meta[slot] = next_block_id;
+            next_block_id = next_block_id + 1;
+        } else if op == OP_PHI() && !ir_row_select_phi(meta, id) {
+            var owner = meta[slot + 3];
+            let yes_e = tape[row + 1];
+            let no_e = tape[row + 2];
+            if yes_e >= 7 && yes_e < tape.length && tape[yes_e] == OP_EDGE() { owner = tape[yes_e + 2]; }
+            else if no_e >= 7 && no_e < tape.length && tape[no_e] == OP_EDGE() { owner = tape[no_e + 2]; }
+            meta[slot + 1] = owner;
+        } else if op == OP_MUTABLE_PHI() {
+            meta[slot + 1] = tape[row + 2];
+        }
+        row = row + 7;
+    }
+
+    // Pass 3: compute live instructions and referenced constants.
+    if result != 0 {
+        ir_mark_value(tape, meta, work, result);
+    }
+    row = 7;
+    while row < tape.length {
+        let id = row / 7;
+        let op = tape[row];
+        let props = ir_opcode_props(op);
+        let is_root = if preserve {
+            !ir_is_metadata(op) && op != OP_CONST() && op != OP_SELECT()
+        } else {
+            op == OP_PARAM() || op == OP_PARAM_U8() ||
+                (props & (IR_PROP_TERM() | IR_PROP_GUARD() | IR_PROP_EFFECT())) != 0
+        };
+        if is_root {
+            let fslot = ir_meta_slot(id) + 2;
+            if (meta[fslot] & 1) == 0 {
+                meta[fslot] = meta[fslot] | 1u32;
+                work.push(row);
+            }
+        }
+        row = row + 7;
+    }
+    var head = 0u32;
+    while head < work.length {
+        let item = work[head];
+        head = head + 1;
+        ir_mark_row_operands(tape, item, meta, work);
+    }
+
+    // Pass 4: emit function header, entry block (params + constants), blocks, and instructions.
+    ir_text("\nfunc ");
+    ir_function_name(module, fn_row);
+    ir_text(":\n\nblock-0:\n");
+
+    row = 7;
+    while row < tape.length {
+        let op = tape[row];
+        if op == OP_PARAM() || op == OP_PARAM_U8() {
+            ir_text("  $");
+            ir_u32(row / 7);
+            ir_text(" = param ");
+            ir_u32(tape[row + 1]);
+            ir_byte(10);
+        }
+        row = row + 7;
+    }
+
+    row = 7;
+    while row < tape.length {
+        if tape[row] == OP_CONST() && ir_row_const_used(meta, row / 7) {
+            ir_dump_const(module, tape, row);
+        }
+        row = row + 7;
+    }
+
+    if show_guards {
+        if recursive_function(module, fn_row) {
+            ir_text("  guard.recursion ;; prologue\n");
+            meta[6] = meta[6] + 1;
+        }
+        let native_target = (module[module_info(module) + 7] & 3) != 0;
+        let exposed_call = module[fn_row + 3] != 0 && module[fn_row + 8] != 0;
+        let has_frame = !freestanding_module(module) &&
+            ((if native_target { exposed_call } else { module[fn_row + 3] != 0 }) ||
+                call_requires_frame(module, fn_row) ||
+                runtime_uses_frame(module[fn_row + 14] & 4294967294u32));
+        if has_frame {
+            ir_text("  guard.frame ;; prologue\n");
+            meta[6] = meta[6] + 1;
+        }
+    }
+
+    var block_terminated = false;
+    row = 7;
+    while row < tape.length {
+        let id = row / 7;
+        let op = tape[row];
+        if op == OP_BLOCK() {
+            let bid = meta[ir_meta_slot(id)];
+            if bid != 0 {
+                if !block_terminated {
+                    ir_text("  jump block-");
+                    ir_u32(bid);
+                    ir_byte(10);
+                }
+                ir_text("\nblock-");
+                ir_u32(bid);
+                ir_byte(58);
+                ir_dump_block_params(tape, row, meta);
+                ir_byte(10);
+                block_terminated = false;
+            }
+        } else if op == OP_CONST() || op == OP_PARAM() || op == OP_PARAM_U8() ||
+            op == OP_PHI() || op == OP_MUTABLE_PHI() || ir_is_metadata(op) {
+            // Declared in block-0, block header, or non-emitting metadata.
+        } else if op == OP_SELECT() {
+            let phi = tape[row + 3];
+            if phi >= 7 && phi < tape.length && ir_row_live(meta, phi / 7) {
+                ir_dump_instruction(module, tape, row, meta);
+            }
+        } else if ir_row_live(meta, id) {
+            ir_dump_instruction(module, tape, row, meta);
+            if ir_is_terminator(op) { block_terminated = true; }
+        }
+        row = row + 7;
+    }
+
+    if result != 0 && !block_terminated {
+        ir_text("  return ");
+        ir_value(tape, result);
+        ir_text(" ;; $");
+        ir_u32(row_count);
+        ir_byte(10);
+    }
+
+    if show_guards {
+        ir_dump_guard_summary(meta);
+    }
+}
+
+fn emit_ir(module: Words, routines: Words, root_end: U32, user_source_end: U32, show_guards: Bool) -> U32 {
+    let preserve = (module[module_info(module) + 25] & 4) != 0;
+    let hash = ir_module_hash(root_end, user_source_end);
+    ir_text(";; Dewdrop IR v1 module-fnv1a64 ");
+    ir_hex_raw(hash, 16);
+    ir_text(if preserve { " stage as-lifted optimizer passes disabled" } else { " stage pre-lowering" });
+    if show_guards { ir_text(" guards"); }
+    ir_byte(10);
+
+    var imported = 0u32;
+    var defined = 0u32;
+    ir_text("imports\n");
+    var i = 0u32;
+    while i < routines.length {
+        let row = routines[i];
+        if module[row + 3] == 2 {
+            imported = imported + 1;
+            ir_text("  import func ");
+            if module[row + 4] != 0 {
+                ir_quote_host(module[row + 4], module[row + 5]);
+                ir_byte(46);
+                ir_quote_host(module[row + 7], module[row + 16]);
+            } else {
+                ir_text("\"host\".");
+                ir_quote_host(module[row], module[row + 1]);
+            }
+            ir_byte(32);
+            ir_signature(module, row);
+            ir_byte(10);
+        } else {
+            defined = defined + 1;
+        }
+        i = i + 1;
+    }
+
+    ir_text("\nexports\n");
+    i = 0;
+    while i < routines.length {
+        let row = routines[i];
+        if module[row + 3] != 2 && exposed_function(module, row) {
+            ir_text("  export \"");
+            ir_function_name(module, row);
+            ir_text("\" func ");
+            ir_u32(module[row + 10]);
+            ir_byte(10);
+        }
+        i = i + 1;
+    }
+
+    ir_text("\n;; Functions: ");
+    ir_u32(imported);
+    ir_text(" imported, ");
+    ir_u32(defined);
+    ir_text(" defined\n");
+
+    i = 0;
+    while i < routines.length {
+        let row = routines[i];
+        if module[row + 3] != 2 {
+            ir_dump_function(module, row, preserve, show_guards);
+        }
+        i = i + 1;
+    }
+    0
+}

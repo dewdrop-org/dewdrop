@@ -260,3 +260,7 @@ check-language-service: language-service fmt-bin
     node editors/vscode/test/grammar.test.js --all
     node editors/vscode/test/lsp.test.mjs
     node editors/vscode/test/fmt.test.mjs
+
+# Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
+check-ir-dump *args: self-host
+    {{ quote(PYTHON) }} scripts/check_ir_dump.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
