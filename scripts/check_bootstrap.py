@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 from wasm_host import Host, U32_MAX, trap
 from build_self_host import combined_source
+from check_self_host_native import fold_oracle_local_pairs
 from link_wasm import COMPILER_HOST
 from self_host_matrix import native_host_arch, native_host_os
 
@@ -284,6 +285,7 @@ def check_scalar(stage, compiler, directory):
     for case in cases:
         source.write_bytes(case)
         action(compiler, "-Dtarget=wasm32-unknown", source, object_path)
+        fold_oracle_local_pairs(object_path)
         assert stage.compile(case) == (0, object_path.read_bytes()), case
     for expression in ("1__2", "12_u32", "4294967296", "1i32", "1.5", "(1", ""):
         status, output = stage.compile((header + expression + ";\n}\n").encode())

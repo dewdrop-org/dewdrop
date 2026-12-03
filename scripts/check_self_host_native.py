@@ -203,6 +203,18 @@ pub fn arithmetic(a:F64,b:F64)->F64 { ((a+2.5)*b) / (a-b) }
 ''')
 
 
+def fold_oracle_local_pairs(path):
+    # The Goose oracle emits separate local.set and local.get instructions.
+    # Round-trip the original first so the reference changes only by the fold.
+    text = subprocess.check_output(("wasm-tools", "print", path))
+    folded = re.sub(rb"(?m)^([ \t]*)local\.set (\d+)\n\1local\.get \2\b", rb"\1local.tee \2", text)
+    if folded == text:
+        return
+    if subprocess.check_output(("wasm-tools", "parse", "-"), input=text) != path.read_bytes():
+        raise RuntimeError(f"{path.name}: Wasm tools did not preserve the Goose oracle artifact")
+    path.write_bytes(subprocess.check_output(("wasm-tools", "parse", "-"), input=folded))
+
+
 def prepare(oracle, directory):
     directory.mkdir(parents=True, exist_ok=True)
     prepare_floats(directory)
@@ -609,10 +621,12 @@ pub fn main() -> U32 { named(); empty(); 42 }
     subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / "prelude.dew", directory / "prelude.bootstrap.wasm"),
                    cwd=ROOT, check=True)
     for name in CASES:
-        result = subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / (name + ".dew"), directory / (name + ".wasm")),
+        artifact = directory / f"{name}.wasm"
+        result = subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / f"{name}.dew", artifact),
                                 cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if result.returncode:
             raise RuntimeError(f"{name}: Goose compiler status {result.returncode}\n{result.stdout}")
+        fold_oracle_local_pairs(artifact)
 
 
 def windows_peak_rss(process):
