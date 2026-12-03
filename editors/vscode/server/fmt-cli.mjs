@@ -40,8 +40,11 @@ async function main() {
     if (a === '--check') checkOnly = true;
     else if (a === '--stdout') toStdout = true;
     else if (a === '-w') toStdout = false;
-    else if (a === '--indent' && i + 1 < args.length) {
-      indentWidth = Math.max(1, Math.min(8, Number(args[++i]) || 4));
+    else if (a === '--indent') {
+      if (i + 1 >= args.length) return 2;
+      const value = Number(args[++i]);
+      if (!Number.isInteger(value) || value < 1 || value > 8) return 2;
+      indentWidth = value;
     } else {
       files.push(a);
     }

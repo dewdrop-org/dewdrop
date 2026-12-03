@@ -12,6 +12,7 @@ const REPO_ROOT = path.resolve(__dirname, '../../..');
 const NATIVE_FMT = path.resolve(REPO_ROOT, 'build/dew-fmt');
 const DEW_CLI = path.resolve(REPO_ROOT, 'dew');
 const SERVER_PATH = path.resolve(__dirname, '../server/lsp.mjs');
+const WASM_FMT_CLI = path.resolve(__dirname, '../server/fmt-cli.mjs');
 const MODULE_PATH = path.resolve(REPO_ROOT, 'build/language-service/dew-language.mjs');
 
 function nonWsTokens(src) {
@@ -242,6 +243,14 @@ function testCli() {
     const piped = spawnSync(DEW_CLI, ['fmt'], { input: messy, encoding: 'utf8' });
     assert.equal(piped.status, 0);
     assert.equal(piped.stdout, clean);
+
+    // Invalid or missing indentation values are usage errors in both CLI implementations.
+    for (const cli of [[NATIVE_FMT], [process.execPath, WASM_FMT_CLI]]) {
+      for (const args of [['--indent'], ['--indent', '0'], ['--indent', '9'], ['--indent', '2.5'], ['--indent', 'nope']]) {
+        const invalid = spawnSync(cli[0], [...cli.slice(1), ...args], { input: messy, encoding: 'utf8' });
+        assert.equal(invalid.status, 2, `${cli.join(' ')} ${args.join(' ')} must reject invalid indent`);
+      }
+    }
 
     console.log('  ./dew fmt CLI (--check, --stdout, in-place, stdin) passed');
   } finally {

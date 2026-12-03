@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -102,6 +103,18 @@ def main() -> int:
             [str(DEW), "bench", "-Dtarget=riscv64", "--list", str(src)], cwd=ROOT, text=True
         ).splitlines()
         assert "rv64 only" in listed_rv, f"Expected #feature(target == \"riscv64\") bench in list: {listed_rv}"
+
+        # Listing only compiles and inspects the artifact; it must not require a cross-target runner.
+        no_tools = work / "no-tools"
+        no_tools.mkdir()
+        listed_without_qemu = subprocess.check_output(
+            [sys.executable, str(DEW), "bench", "--compiler", str(COMPILER),
+             "-Dtarget=riscv64", "--list", str(src)],
+            cwd=ROOT,
+            env={**os.environ, "PATH": str(no_tools)},
+            text=True,
+        ).splitlines()
+        assert "rv64 only" in listed_without_qemu
 
         # 3. x86-64 native execution + --json + --save + true sub-MiB RSS + black_box non-folding check
         baseline_path = work / "baseline.json"

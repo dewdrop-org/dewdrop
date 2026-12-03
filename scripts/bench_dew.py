@@ -611,7 +611,7 @@ def parse_bench_line(stdout: bytes) -> tuple[int, int, list[int]]:
     raise ValueError(f"benchmark process did not emit a DEW_BENCH measurement line (stdout={stdout!r})")
 
 
-def resolve_runner(defines: dict[str, str]):
+def resolve_runner(defines: dict[str, str], *, require_execution: bool = True):
     if defines.get("target") == "wasm-wasi":
         defines["target"] = "wasm32-wasi"
     host_arch = native_host_arch()
@@ -628,6 +628,8 @@ def resolve_runner(defines: dict[str, str]):
         target_platform = f"{host_os}-{target}"
         if target_platform not in FORMATS:
             raise ValueError(f"unsupported benchmark platform {target_platform!r}")
+        if not require_execution:
+            return target_platform, "list-only", target, ()
         if target == host_arch and runtime == "native":
             return target_platform, "native", target, ()
         if host_os == "linux" and target in ("aarch64", "riscv64"):
@@ -650,7 +652,9 @@ def run_benchmarks(args) -> int:
             raise ValueError(f"duplicate feature: {name}")
         defines[name] = value
 
-    target_platform, runner_label, target, launcher = resolve_runner(defines)
+    target_platform, runner_label, target, launcher = resolve_runner(
+        defines, require_execution=not args.list
+    )
     compiler = args.compiler.resolve(strict=True)
     lockfile = args.lockfile.resolve() if args.lockfile else None
     project, sources = (Path.cwd(), args.sources) if args.sources else bench_project_sources(Path.cwd())

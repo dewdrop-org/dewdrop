@@ -477,6 +477,26 @@ async function testAuditRegressions() {
   const mod = await import(pathToFileURL(MODULE_PATH).href);
   const dew = await mod.instantiate();
 
+  // 0. A bare unit variant in a later match arm must not produce a false E011.
+  const bareVariantSrc = [
+    'enum Slot {',
+    '    Empty',
+    '    Direct(U32)',
+    '}',
+    'fn inspect(slot: Slot) -> U32 {',
+    '    match slot {',
+    '        Direct(_) => 1',
+    '        Empty => 0',
+    '    }',
+    '}',
+  ].join('\n');
+  const bareVariantDiags = dew.analyze_diagnostics(
+    bareVariantSrc,
+    [0],
+    [Buffer.byteLength(bareVariantSrc, 'utf8')],
+  );
+  assert.deepEqual(bareVariantDiags, [], `unexpected diagnostics on bare unit variant: ${bareVariantDiags}`);
+
   // 1. Named-field patterns must bind fields/aliases without false E011.
   const namedPatSrc = [
     'struct Point {',
