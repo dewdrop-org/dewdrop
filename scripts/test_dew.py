@@ -95,6 +95,17 @@ def run_tests(args):
 
     compiler = args.compiler.resolve(strict=True)
     lockfile = args.lockfile.resolve() if args.lockfile else None
+    link_objects = [path.resolve() for path in getattr(args, "link_object", ())]
+    link_providers = [(ns, str(Path(path).resolve())) for ns, path in getattr(args, "link_provider", ())]
+    allow_externs = list(getattr(args, "allow_extern", ()))
+    host_libc = bool(getattr(args, "host_libc", False))
+    link_dirs = [path.resolve() for path in getattr(args, "link_dir", ())]
+    link_libs = list(getattr(args, "link_lib", ()))
+    link_args = list(getattr(args, "link_arg", ()))
+    host_tls = bool(getattr(args, "host_tls", False))
+    if platform is None and (link_objects or link_providers or allow_externs or host_libc
+                             or link_dirs or link_libs or link_args or host_tls):
+        raise ValueError("native linking flags require -Druntime=native")
     project, sources = (Path.cwd(), args.sources) if args.sources else project_sources(Path.cwd())
     env = tool_environment()
     options = [f"-D{name}={value}" for name, value in defines.items()]
@@ -124,6 +135,23 @@ def run_tests(args):
         linker.extend((artifact, executable, "--runtime-dew", compiler))
         if lockfile:
             linker.extend(("--lockfile", lockfile))
+        if platform is not None:
+            for path in link_objects:
+                linker.extend(("--link-object", path))
+            for namespace, path in link_providers:
+                linker.extend(("--link-provider", namespace, path))
+            for namespace in allow_externs:
+                linker.extend(("--allow-extern", namespace))
+            if host_libc:
+                linker.append("--libc")
+            for path in link_dirs:
+                linker.extend(("-L", path))
+            for lib in link_libs:
+                linker.extend(("-l", lib))
+            for flag in link_args:
+                linker.append(f"--link-arg={flag}")
+            if host_tls:
+                linker.append("--host-tls")
 
         failed = 0
         for _, symbol, description in cases:
@@ -151,6 +179,21 @@ def main(argv=None, *, prog=None):
                              "or slipstream)")
     parser.add_argument("--compiler", type=Path, default=default_compiler())
     parser.add_argument("--lockfile", type=Path)
+    parser.add_argument("--link-object", type=Path, action="append", default=[], metavar="FILE",
+                        help="link a target-native object or static archive (native runtime only)")
+    parser.add_argument("--link-provider", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
+                        help="bind a named extern block directly to a native object, archive, or shared library")
+    parser.add_argument("--allow-extern", action="append", default=[], metavar="NAMESPACE",
+                        help="allow a named extern namespace to resolve from system or linked libraries")
+    parser.add_argument("--libc", "--host-libc", dest="host_libc", action="store_true",
+                        help="link with the host C runtime/libc (for C, Zig, or Rust std libraries)")
+    parser.add_argument("-L", "--link-dir", dest="link_dir", type=Path, action="append", default=[], metavar="DIR",
+                        help="add a native library search directory")
+    parser.add_argument("-l", "--link-lib", dest="link_lib", action="append", default=[], metavar="LIB",
+                        help="link an external or system library (e.g. -lm, -lpthread)")
+    parser.add_argument("--link-arg", dest="link_arg", action="append", default=[], metavar="ARG",
+                        help="pass an extra raw argument to the native linker")
+    parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
     args = parser.parse_intermixed_args(argv)
     try:
         return run_tests(args)

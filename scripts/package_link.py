@@ -62,7 +62,7 @@ def package_lock(explicit):
     return packages
 
 
-def package_artifact(packages, name, target):
+def _package_manifest(packages, name):
     version, directory = packages[name]
     manifest = directory / "dew.json"
     if not manifest.resolve().is_relative_to(directory):
@@ -70,6 +70,50 @@ def package_artifact(packages, name, target):
     identity = read_json(manifest)
     if not isinstance(identity, dict) or identity.get("name") != name or identity.get("version") != version:
         raise ValueError(f"{manifest}: expected locked package {name} at version {version}")
+    return directory, manifest, identity
+
+
+def _parse_native_section(manifest, section, context):
+    if not isinstance(section, dict):
+        raise ValueError(f"{manifest}: {context} must be a JSON object")
+    libc = section.get("libc")
+    if libc is not None and type(libc) is not bool:
+        raise ValueError(f"{manifest}: {context}.libc must be a boolean")
+    raw_libs = section.get("libs")
+    libs = []
+    if raw_libs is not None:
+        if not isinstance(raw_libs, list) or any(not isinstance(item, str) or not item or "\x00" in item for item in raw_libs):
+            raise ValueError(f"{manifest}: {context}.libs must be a list of non-empty strings")
+        libs = list(raw_libs)
+    return libc, libs
+
+
+def package_native_metadata(packages, name, target):
+    _, manifest, identity = _package_manifest(packages, name)
+    native = identity.get("native")
+    if native is None:
+        return False, ()
+    base_libc, base_libs = _parse_native_section(manifest, native, "native")
+    libc = bool(base_libc)
+    libs = list(base_libs)
+    platforms = native.get("platforms")
+    if platforms is not None:
+        if not isinstance(platforms, dict):
+            raise ValueError(f"{manifest}: native.platforms must be a JSON object")
+        if target in platforms:
+            plat_libc, plat_libs = _parse_native_section(manifest, platforms[target], f"native.platforms[{target!r}]")
+            if plat_libc is not None:
+                libc = plat_libc
+            libs.extend(plat_libs)
+    deduped = []
+    for lib in libs:
+        if lib not in deduped:
+            deduped.append(lib)
+    return libc, tuple(deduped)
+
+
+def package_artifact(packages, name, target):
+    directory, _, _ = _package_manifest(packages, name)
     suffixes = ("wasm",) if target == "wasm32" else ("a", "o")
     candidates = [directory / "lib" / f"{target}.{suffix}" for suffix in suffixes]
     for candidate in candidates:

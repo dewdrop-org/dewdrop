@@ -11,67 +11,159 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
 
 from bench_dew import main as bench_main
+from link_native import FORMATS as NATIVE_FORMATS
 from link_wasm_js import link_js
-from test_dew import default_compiler, main as test_main
+from self_host_matrix import native_host_arch, native_host_os
+from test_dew import default_compiler, main as test_main, tool_environment
 
 
 def build_command(arguments):
     parser = argparse.ArgumentParser(
         prog="dew build",
-        description="Compile and link a Dew module (supports -Dtarget=wasm-js / wasm32-js).",
+        description="Compile and link a Dew executable (native host/cross targets) or a wasm-js ESM bundle.",
     )
     parser.add_argument("-o", "--output", required=True, type=Path, help="output path or stem")
     parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
-                        help="compiler feature flag (e.g. -Dtarget=wasm-js)")
+                        help="compiler feature flag (e.g. -Dtarget=x86_64, -Dtarget=wasm-js, -Dos=linux)")
     parser.add_argument("--compiler", type=Path, help="Dew compiler binary")
+    parser.add_argument("--opt", help="optimization mode forwarded to the compiler (e.g. debug, release)")
+    parser.add_argument("--debug-info", help="debug info mode forwarded to the compiler (e.g. line, full)")
+    parser.add_argument("--debug-prefix-map", action="append", default=[], metavar="OLD=NEW",
+                        help="remap source paths recorded in debug info")
     parser.add_argument("--esm-import", action="append", default=[], metavar="NAMESPACE[=SPECIFIER]")
     parser.add_argument("--no-top-level-await", action="store_true")
     parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"))
+    parser.add_argument("--link-object", type=Path, action="append", default=[], metavar="FILE",
+                        help="link a target-native object or static archive")
+    parser.add_argument("--link-provider", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
+                        help="bind a named extern block directly to a native object, archive, or shared library")
+    parser.add_argument("--allow-extern", action="append", default=[], metavar="NAMESPACE",
+                        help="allow a named extern namespace to resolve from system or linked libraries")
+    parser.add_argument("--libc", "--host-libc", dest="host_libc", action="store_true",
+                        help="link with the host C runtime/libc (for C, Zig, or Rust std libraries)")
+    parser.add_argument("-L", "--link-dir", dest="link_dir", type=Path, action="append", default=[], metavar="DIR",
+                        help="add a native library search directory")
+    parser.add_argument("-l", "--link-lib", dest="link_lib", action="append", default=[], metavar="LIB",
+                        help="link an external or system library (e.g. -lm, -lpthread)")
+    parser.add_argument("--link-arg", dest="link_arg", action="append", default=[], metavar="ARG",
+                        help="pass an extra raw argument to the native linker")
+    parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
+    parser.add_argument("--macos-sdk", type=Path, help="use this macOS SDK for a macOS native link")
     parser.add_argument("--lockfile", type=Path)
     parser.add_argument("sources", nargs="+", type=Path)
     args = parser.parse_args(arguments)
 
     target = None
+    os_name = None
     compiler_defines = []
     for item in args.defines:
         if item.startswith("target="):
             raw = item.split("=", 1)[1]
             target = "wasm32-js" if raw == "wasm-js" else raw
             compiler_defines.append(f"-Dtarget={target}")
+        elif item.startswith("os="):
+            os_name = item.split("=", 1)[1]
+            compiler_defines.append(f"-D{item}")
         else:
             compiler_defines.append(f"-D{item}")
 
-    if target not in ("wasm32-js", "wasm32-js-fp16"):
-        parser.error("dew build currently supports -Dtarget=wasm-js, wasm32-js, or wasm32-js-fp16")
+    if target is None:
+        target = native_host_arch()
+        compiler_defines.append(f"-Dtarget={target}")
 
     compiler = (args.compiler or default_compiler()).resolve()
+    compiler_flags = list(compiler_defines)
+    if args.opt:
+        compiler_flags.append(f"--opt={args.opt}")
+    if args.debug_info:
+        compiler_flags.append(f"--debug-info={args.debug_info}")
+    for mapping in args.debug_prefix_map:
+        compiler_flags.append(f"--debug-prefix-map={mapping}")
+
+    if target in ("wasm32-js", "wasm32-js-fp16"):
+        if (args.link_object or args.link_provider or args.allow_extern or args.host_libc
+                or args.link_dir or args.link_lib or args.link_arg or args.host_tls or args.macos_sdk):
+            parser.error("native linking flags cannot be used with -Dtarget=wasm-js")
+        with tempfile.TemporaryDirectory(prefix="dew-build-") as work:
+            raw_wasm = Path(work) / "module.wasm"
+            with raw_wasm.open("wb") as stream:
+                result = subprocess.run(
+                    [str(compiler), *compiler_flags, *(str(s) for s in args.sources)],
+                    stdout=stream,
+                )
+            if result.returncode != 0:
+                return result.returncode
+
+            link_args = argparse.Namespace(
+                module=raw_wasm,
+                output=args.output,
+                esm_import=args.esm_import,
+                no_top_level_await=args.no_top_level_await,
+                runtime_dew=compiler,
+                runtime_bootstrap=None,
+                vectors_enabled="true",
+                link_module=args.link_module,
+                lockfile=args.lockfile,
+                wat2wasm=os.environ.get("WAT2WASM", "wat2wasm"),
+                wasm_merge=os.environ.get("WASM_MERGE", "wasm-merge"),
+                wasm_opt=os.environ.get("WASM_OPT", "wasm-opt"),
+                compiler_host=False,
+            )
+            link_js(link_args)
+        return 0
+
+    arch = target.removesuffix("-fp16")
+    if arch not in ("x86_64", "aarch64", "riscv64"):
+        parser.error("dew build supports native targets (x86_64, aarch64, riscv64) and wasm-js / wasm32-js")
+    if args.esm_import or args.no_top_level_await or args.link_module:
+        parser.error("wasm-js flags (--esm-import, --no-top-level-await, --link-module) require -Dtarget=wasm-js")
+    host_os = os_name or native_host_os()
+    platform_name = f"{host_os}-{arch}"
+    if platform_name not in NATIVE_FORMATS:
+        parser.error(f"unsupported native platform {platform_name!r}")
+
+    root = Path(__file__).resolve().parent
+    env = tool_environment()
     with tempfile.TemporaryDirectory(prefix="dew-build-") as work:
-        raw_wasm = Path(work) / "module.wasm"
-        with raw_wasm.open("wb") as stream:
+        raw_obj = Path(work) / "module.o"
+        with raw_obj.open("wb") as stream:
             result = subprocess.run(
-                [str(compiler), *compiler_defines, *(str(s) for s in args.sources)],
+                [str(compiler), *compiler_flags, *(str(s) for s in args.sources)],
                 stdout=stream,
+                env=env,
             )
         if result.returncode != 0:
             return result.returncode
 
-        link_args = argparse.Namespace(
-            module=raw_wasm,
-            output=args.output,
-            esm_import=args.esm_import,
-            no_top_level_await=args.no_top_level_await,
-            runtime_dew=compiler,
-            runtime_bootstrap=None,
-            vectors_enabled="true",
-            link_module=args.link_module,
-            lockfile=args.lockfile,
-            wat2wasm=os.environ.get("WAT2WASM", "wat2wasm"),
-            wasm_merge=os.environ.get("WASM_MERGE", "wasm-merge"),
-            wasm_opt=os.environ.get("WASM_OPT", "wasm-opt"),
-            compiler_host=False,
-        )
-        link_js(link_args)
-    return 0
+        link_cmd = [
+            sys.executable, str(root / "scripts" / "link_native.py"),
+            platform_name, str(raw_obj), str(args.output),
+            "--runtime-dew", str(compiler),
+        ]
+        if args.lockfile:
+            link_cmd.extend(("--lockfile", str(args.lockfile)))
+        for path in args.link_object:
+            link_cmd.extend(("--link-object", str(path)))
+        for namespace, path in args.link_provider:
+            link_cmd.extend(("--link-provider", namespace, path))
+        for namespace in args.allow_extern:
+            link_cmd.extend(("--allow-extern", namespace))
+        if args.host_libc:
+            link_cmd.append("--libc")
+        for path in args.link_dir:
+            link_cmd.extend(("-L", str(path)))
+        for lib in args.link_lib:
+            link_cmd.extend(("-l", lib))
+        for flag in args.link_arg:
+            link_cmd.append(f"--link-arg={flag}")
+        if args.host_tls:
+            link_cmd.append("--host-tls")
+        if args.macos_sdk:
+            link_cmd.extend(("--macos-sdk", str(args.macos_sdk)))
+        for mapping in args.debug_prefix_map:
+            link_cmd.extend(("--debug-prefix-map", mapping))
+        result = subprocess.run(link_cmd, env=env)
+        return result.returncode
 
 
 def fmt_command(arguments):
@@ -104,11 +196,11 @@ def main():
         return fmt_command(arguments[1:])
     if arguments[:1] in (["-h"], ["--help"]):
         parser = argparse.ArgumentParser(prog="dew", usage="dew [COMPILER OPTIONS] [SOURCE ...]\n"
-                                         "       dew build -Dtarget=wasm-js -o OUTPUT [OPTIONS] SOURCE ...\n"
+                                         "       dew build -o OUTPUT [OPTIONS] SOURCE ...\n"
                                          "       dew fmt [--check] [--stdout] [--indent N] [FILE ...]\n"
                                          "       dew test [OPTIONS] [SOURCE ...]\n"
                                          "       dew bench [OPTIONS] [SOURCE ...]",
-                                         description="Compile Dew to stdout, build a wasm-js ESM bundle, format Dew source, run tests, or run benchmarks.")
+                                         description="Compile Dew to stdout, build a native binary or wasm-js ESM bundle, format Dew source, run tests, or run benchmarks.")
         parser.print_help()
         return 0
     compiler = default_compiler()

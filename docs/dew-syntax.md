@@ -264,11 +264,14 @@ symbol must have a single provider. The `rt` namespace supplies the built-in
 
 An unmatched namespace becomes a host import on Wasm and gives an unresolved
 namespace error on native. On Wasm, `--link-module NAMESPACE FILE` can supply
-a module for an unmatched namespace explicitly. On native, `--link-object
-FILE` supplies extra objects or archives for unqualified symbols. A locked
-provider must contain the required artifact and symbols. The lockfile
-describes local checkouts and the linker reads the name, version, and path
-fields.
+a module for an unmatched namespace explicitly. On native, `--link-provider
+NAMESPACE FILE` binds a namespace directly to an object, static archive, or
+shared library, `--allow-extern NAMESPACE` permits resolution from system or
+`-l` libraries, and `--link-object FILE` supplies extra objects or archives for
+unqualified or transitive symbols. A locked provider must contain the required
+artifact and symbols. The lockfile describes local checkouts and the linker
+reads the name, version, and path fields (plus optional `"native"` `libc`/`libs`
+metadata in the package's `dew.json`).
 
 Supply reusable declaration files alongside the other source files in the same
 build. Every file in the joined module can call their declared names directly.
