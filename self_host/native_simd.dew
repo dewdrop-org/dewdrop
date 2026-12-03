@@ -88,7 +88,7 @@ fn native_vector_stack(code: Words, reading: Bool) -> U32 {
         if !reading { rv_i(code, 4080, 2, 0, 2, 19); } // addi sp, sp, -16
         rv_vshape(code, 0);
         rv_word(code, (if reading { 33554439u32 } else { 33554471u32 }) | (2u32 << 15) | (1u32 << 7));
-        if reading { rv_i(code, 16, 2, 0, 2, 19); }     // addi sp, sp, 16
+        if reading { rv_i(code, 16, 2, 0, 2, 19); } // addi sp, sp, 16
         return 0;
     }
     if arm_target(code) { return arm_word(code, if reading { 1019283424u32 } else { 1017057248u32 }); }
@@ -148,42 +148,159 @@ fn native_vector_horizon(tape: Words, spills: Words, module: Words, rv: Bool) ->
     next_call
 }
 
+fn x86_span_crosses_call(calls: Words, start: U32, stop: U32) -> Bool {
+    if start >= stop { return false; }
+    var ci = 0u32;
+    while ci < calls.length {
+        let c = calls[ci];
+        if c > start && c < stop { return true; }
+        ci = ci + 1;
+    }
+    false
+}
+
+fn x86_mark_vector_spills(tape: Words, spills: Words, homes: U32, frame_guarded: Bool, module: Words) -> U32 {
+    let end = tape.length;
+    let calls_buf: Array<U32> = [];
+    let loops_buf: Array<U32> = [];
+    let calls = &calls_buf;
+    let loops = &loops_buf;
+    if frame_guarded {
+        calls.push(tape[5]);
+        calls.push(end - 1);
+    }
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == 4 {
+            if tape[row + 5] < 2147483648u32 {
+                let callee = tape[row + 1];
+                if (module[callee + 22] & 536870912u32) == 0 {
+                    if module[callee + 3] == 2 && !trusted_stdlib_extern(module, callee) { calls.push(row - 1); }
+                    calls.push(row);
+                }
+            }
+        } else if op == 28 {
+            if (tape[row + 1] & 64) == 0 { calls.push(row); }
+        } else if op == 6 || op == 8 || op == 18 || active_memory_op(tape, row, op) {
+            calls.push(row);
+        } else if op == 25 && frame_guarded {
+            calls.push(row - 1);
+        }
+        if op == 23 {
+            if tape[row + 5] >= 2147483648u32 { calls.push(row - 1); }
+            let target = tape[row + 2];
+            if target < row && tape[target] == 21 {
+                loops.push(target);
+                loops.push(row);
+            }
+        }
+        row = row + 7;
+    }
+    if calls.length == 0 { return 0; }
+    // Check each individual SSA value's live interval (not merged across disjoint reuses of a home).
+    row = 7;
+    while row < end {
+        let op = tape[row];
+        if vector_type(tape[row + 6]) && tape[row + 3] != 0 {
+            if op == 1 {
+                let ph = tape[row + 1];
+                var stop = tape[row + 4];
+                var li = 0u32;
+                while li < loops.length {
+                    if stop > loops[li] && stop < loops[li + 1] { stop = loops[li + 1]; }
+                    li = li + 2;
+                }
+                if ph < homes && x86_span_crosses_call(calls, 0, stop) { spills[ph] = 1; }
+            } else if is_instruction(op) || op == 24 || op == 38 {
+                let vh = tape[row + 5];
+                if vh < homes && spills[vh] == 0 {
+                    let start = row;
+                    var stop = tape[row + 4];
+                    var li = 0u32;
+                    while li < loops.length {
+                        if start <= loops[li] && stop > loops[li] && stop < loops[li + 1] {
+                            stop = loops[li + 1];
+                        }
+                        li = li + 2;
+                    }
+                    if x86_span_crosses_call(calls, start, stop) { spills[vh] = 1; }
+                }
+            }
+        } else if op == 23 {
+            let target = tape[row + 2];
+            var mv = tape[row + 3];
+            while mv != 0 {
+                if live_move(tape, mv) {
+                    let dst = tape[mv + 6];
+                    if vector_type(tape[dst + 6]) {
+                        let dh = tape[dst + 5];
+                        let s0 = if row < target { row } else { target };
+                        let s1 = if row < target { target } else { row };
+                        if dh < homes && x86_span_crosses_call(calls, s0, s1) { spills[dh] = 1; }
+                    }
+                }
+                mv = tape[mv + 2];
+            }
+            let pphi = tape[row + 6];
+            if pphi != 0 && tape[pphi] == 24 && tape[pphi + 3] != 0 && vector_type(tape[pphi + 6]) {
+                let dh = tape[pphi + 5];
+                let s0 = if row < target { row } else { target };
+                let s1 = if row < target { target } else { row };
+                if dh < homes && x86_span_crosses_call(calls, s0, s1) { spills[dh] = 1; }
+            }
+        }
+        row = row + 7;
+    }
+    0
+}
+
 fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, context: U64, module: Words) -> U32 {
     let homes = arity + slots.length;
     let function = u32_low(context);
     let options = u32_high(context);
-    let base = if (options & 1) != 0 { 16u32 } else { 8u32 };
+    let x86 = (options & 1) == 0;
+    let base = if !x86 { 16u32 } else { 4u32 };
+    let reg_limit = if x86 { 12u32 } else { 8u32 };
     let rv = (options & 4) != 0;
     let given = module[function + 2];
     let omitted = omitted_parameters(module, function);
     var home = 0u32;
     while home < homes { assigned.push(0); home = home + 1; }
-    let first_call = native_vector_horizon(tape, assigned, module, rv);
-    var rv_vec_params = 0u32;
-    if rv && module[function + 19] != 0 && given > 8 {
-        var check = 0u32;
-        while check < given {
-            if !(omitted != 0 && check < 6 && (omitted & (1u32 << check)) != 0) &&
-                vector_type(parameter_type(module, function, check)) {
-                rv_vec_params = rv_vec_params + 1;
-            }
-            check = check + 1;
-        }
-    }
-    let frame = (options & 2) != 0 || rv_vec_params > 8;
-    // Parameters and pinned control-flow values may be live on a backedge.
-    // Keep their homes across calls even when the last textual use precedes one.
-    var row = 7u32;
-    while !frame && first_call != tape.length && row < tape.length {
-        let op = tape[row];
-        if vector_type(tape[row + 6]) && tape[row + 3] != 0 {
-            if op == 1 && ((tape[row + 3] & 2147483648u32) != 0 || tape[row + 4] > first_call) {
-                assigned[tape[row + 1]] = 1;
-            } else if op == 24 || op == 38 || (is_instruction(op) && (tape[row + 3] & 2147483648u32) != 0) {
-                assigned[tape[row + 5]] = 1;
+    let frame = (options & 2) != 0;
+    if x86 && !debug_tape_preserved(tape) {
+        x86_mark_vector_spills(tape, assigned, homes, frame, module);
+    } else {
+        let first_call = native_vector_horizon(tape, assigned, module, rv);
+        var rv_vec_params = 0u32;
+        if rv && module[function + 19] != 0 && given > 8 {
+            var check = 0u32;
+            while check < given {
+                if !(omitted != 0 && check < 6 && (omitted & (1u32 << check)) != 0) &&
+                    vector_type(parameter_type(module, function, check)) {
+                    rv_vec_params = rv_vec_params + 1;
+                }
+                check = check + 1;
             }
         }
-        row = row + 7;
+        let no_regs = frame || rv_vec_params > 8;
+        if no_regs {
+            home = 0;
+            while home < homes { assigned[home] = 1; home = home + 1; }
+        } else if first_call != tape.length {
+            var row = 7u32;
+            while row < tape.length {
+                let op = tape[row];
+                if vector_type(tape[row + 6]) && tape[row + 3] != 0 {
+                    if op == 1 && ((tape[row + 3] & 2147483648u32) != 0 || tape[row + 4] > first_call) {
+                        assigned[tape[row + 1]] = 1;
+                    } else if op == 24 || op == 38 || (is_instruction(op) && (tape[row + 3] & 2147483648u32) != 0) {
+                        assigned[tape[row + 5]] = 1;
+                    }
+                }
+                row = row + 7;
+            }
+        }
     }
     var vector_regs = 0u32;
     var extent = homes;
@@ -196,11 +313,11 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
             }
         }
         let vector = if home < arity { ordinal < given && vector_type(parameter_type(module, function, ordinal)) }
-                     else { slots[home - arity] == 123 };
+        else { slots[home - arity] == 123 };
         if home < arity && ordinal < given { ordinal = ordinal + 1; }
         var place = 0u32;
         if vector {
-            if !frame && assigned[home] == 0 && vector_regs < 8 {
+            if assigned[home] == 0 && vector_regs < reg_limit {
                 place = 2147483648u32 | (base + vector_regs);
                 vector_regs = vector_regs + 1;
             } else {
@@ -211,7 +328,7 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
         assigned[home] = place;
         home = home + 1;
     }
-    row = 7u32;
+    var row = 7u32;
     while row < tape.length {
         let op = tape[row];
         if vector_type(tape[row + 6]) {
@@ -243,13 +360,13 @@ fn x86_vector_half(code: Words, narrowing: Bool) -> U32 {
 fn native_half_lane(code: Words, narrowing: Bool) -> U32 {
     if rv_target(code) {
         if narrowing {
-            rv_fp_move(code, 0, 10, true, false);               // fmv.w.x ft0, a0
-            rv_word(code, 1140879443u32);                       // fcvt.h.s ft0, ft0, dyn
+            rv_fp_move(code, 0, 10, true, false); // fmv.w.x ft0, a0
+            rv_word(code, 1140879443u32); // fcvt.h.s ft0, ft0, dyn
             return rv_word(code, 3825205331u32 | (10u32 << 7)); // fmv.x.h a0, ft0
         }
-        rv_word(code, 4093640787u32 | (10u32 << 15));           // fmv.h.x ft0, a0
-        rv_word(code, 1075839059u32);                           // fcvt.s.h ft0, ft0
-        return rv_fp_move(code, 0, 10, false, false);           // fmv.x.w a0, ft0
+        rv_word(code, 4093640787u32 | (10u32 << 15)); // fmv.h.x ft0, a0
+        rv_word(code, 1075839059u32); // fcvt.s.h ft0, ft0
+        return rv_fp_move(code, 0, 10, false, false); // fmv.x.w a0, ft0
     }
     if arm_target(code) {
         if narrowing {
@@ -318,8 +435,8 @@ fn native_vector_extract(code: Words, lane_log: U32, lane: U32, signed: Bool) ->
 fn native_vector_insert(code: Words, lane_log: U32, lane: U32) -> U32 {
     if rv_target(code) {
         rv_vshape(code, lane_log);
-        rv_vop(code, 20, 2, 3, 0, 17);          // vid.v v3
-        rv_vop(code, 24, 3, 0, 3, lane);        // vmseq.vi v0, v3, lane
+        rv_vop(code, 20, 2, 3, 0, 17); // vid.v v3
+        rv_vop(code, 24, 3, 0, 3, lane); // vmseq.vi v0, v3, lane
         return rv_vop_masked(code, 23, 4, 1, 1, 10); // vmerge.vxm v1, v1, a0, v0
     }
     if arm_target(code) { return arm_word(code, 1308630016u32 | (((2u32 * lane + 1) << lane_log) << 16)); }
@@ -353,8 +470,8 @@ fn native_vector_insert(code: Words, lane_log: U32, lane: U32) -> U32 {
 fn native_vector_sum(code: Words) -> U32 {
     if rv_target(code) {
         rv_vshape(code, 2);
-        rv_vop(code, 23, 4, 3, 0, 0);  // vmv.v.x v3, x0
-        rv_vop(code, 0, 2, 3, 1, 3);   // vredsum.vs v3, v1, v3
+        rv_vop(code, 23, 4, 3, 0, 0); // vmv.v.x v3, x0
+        rv_vop(code, 0, 2, 3, 1, 3); // vredsum.vs v3, v1, v3
         rv_vop(code, 16, 2, 10, 3, 0); // vmv.x.s a0, v3
         rv_i(code, 32, 10, 1, 10, 19);
         return rv_i(code, 32, 10, 5, 10, 19);
@@ -482,9 +599,9 @@ fn native_widen_half(code: Words) -> U32 {
     native_patch_jump(code, normal_done, code[0]);
     native_patch_jump(code, subnormal_done, code[0]);
     if rv_target(code) {
-        rv_i(code, 16, 12, 1, 12, 19);                   // slli a2, a2, 16
-        rv_immediate(code, 11, 2147483648u64, false);    // li a1, 0x80000000
-        rv_r(code, 0, 11, 12, 7, (12u32 << 7) | 51u32);  // and a2, a2, a1
+        rv_i(code, 16, 12, 1, 12, 19); // slli a2, a2, 16
+        rv_immediate(code, 11, 2147483648u64, false); // li a1, 0x80000000
+        rv_r(code, 0, 11, 12, 7, (12u32 << 7) | 51u32); // and a2, a2, a1
         return rv_r(code, 0, 12, 10, 6, (10u32 << 7) | 51u32); // or a0, a0, a2
     }
     if arm_target(code) {
@@ -496,33 +613,117 @@ fn native_widen_half(code: Words) -> U32 {
     code_bytes(code, 53257u32, 2) // or eax,edx
 }
 
+fn x86_vector_binary_op(code: Words, op: U32, shape: U32, dst: U32, src: U32) -> U32 {
+    if op >= 519 {
+        return x86_vector_reg(code, 102, match op { 519 => 219; 520 => 235; _ => 239 }, dst, src);
+    }
+    if shape >= 41 {
+        let opcode: U32 = match op { 515 => 88; 516 => 92; 517 => 89; _ => 94 };
+        return x86_vector_reg(code, if shape == 43 { 102u32 } else { 0u32 }, opcode, dst, src);
+    }
+    let lane_log = lane_size(shape);
+    let opcode = if op == 516 { 248u32 + lane_log } else if lane_log == 3 { 212u32 } else { 252u32 + lane_log };
+    x86_vector_reg(code, 102, opcode, dst, src)
+}
+
 fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32) -> U32 {
     let source = tape[row + 1];
     let shape = if op == 512 { tape[row + 6] } else { tape[source + 6] };
     let lane_log = lane_size(shape);
     if op == 512 {
+        if !arm_target(code) && !rv_target(code) && shape == 43 && float_type(tape[source + 6]) {
+            let dhome = tape[row + 5];
+            let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+            x86_fp_read(code, tape, source, dreg);
+            x86_vector_reg(code, 102, 112, dreg, dreg); // pshufd dreg, dreg, 0x44
+            code_bytes(code, 68, 1);
+            return if dreg != 0 { 1u32 } else { 0u32 };
+        }
         native_read(code, tape, source, native_ret(code));
-        return native_vector_splat(code, lane_log, shape == 41);
+        native_vector_splat(code, lane_log, shape == 41);
+        return 0;
     }
-    if op >= 544 && op < 560 && shape == 41 {
-        // The conversion uses vector register zero.
+    if op >= 544 && op < 560 {
+        if !arm_target(code) && !rv_target(code) && shape == 43 && float_type(tape[tape[row + 2] + 6]) {
+            let dhome = tape[row + 5];
+            let lhome = tape[source + 5];
+            if (op & 15) == 1 && dhome >= 2147483648u32 && dhome == lhome && tape[row + 3] != 0 {
+                x86_fp_read(code, tape, tape[row + 2], 0);
+                x86_vector_reg(code, 102, 108, dhome & 31, 0); // punpcklqdq dreg, xmm0
+                return 1;
+            }
+            x86_fp_read(code, tape, tape[row + 2], 1);
+            native_vector_read(code, tape, source, 0);
+            if (op & 15) == 0 {
+                code_bytes(code, 3239055346u32, 4); // f2 0f 10 c1: movsd xmm0, xmm1
+            } else {
+                x86_vector_reg(code, 102, 108, 0, 1); // punpcklqdq xmm0, xmm1
+            }
+            return 0;
+        }
         native_read(code, tape, tape[row + 2], native_ret(code));
-        native_half_lane(code, true);
+        if shape == 41 { native_half_lane(code, true); }
         native_vector_read(code, tape, source, 0);
-        return native_vector_insert(code, lane_log, op & 15);
+        native_vector_insert(code, lane_log, op & 15);
+        return 0;
+    }
+    if !arm_target(code) && !rv_target(code) && op >= 515 && op <= 521 &&
+        shape != 41 && !(op == 517 && shape < 41) {
+        let right = tape[row + 2];
+        let dhome = tape[row + 5];
+        let lhome = tape[source + 5];
+        let rhome = tape[right + 5];
+        if dhome >= 2147483648u32 && tape[row + 3] != 0 {
+            let dreg = dhome & 31;
+            let comm = op == 515 || (op == 517 && shape >= 41) || op >= 519;
+            if lhome == dhome {
+                let sreg = if rhome >= 2147483648u32 { rhome & 31 } else {
+                    native_vector_read(code, tape, right, 1);
+                    1u32
+                };
+                x86_vector_binary_op(code, op, shape, dreg, sreg);
+                return 1;
+            }
+            if comm && rhome == dhome {
+                let sreg = if lhome >= 2147483648u32 { lhome & 31 } else {
+                    native_vector_read(code, tape, source, 1);
+                    1u32
+                };
+                x86_vector_binary_op(code, op, shape, dreg, sreg);
+                return 1;
+            }
+            if rhome != dhome {
+                native_vector_read(code, tape, source, dreg);
+                let sreg = if rhome >= 2147483648u32 { rhome & 31 } else {
+                    native_vector_read(code, tape, right, 1);
+                    1u32
+                };
+                x86_vector_binary_op(code, op, shape, dreg, sreg);
+                return 1;
+            }
+        }
+        native_vector_read(code, tape, source, 0);
+        let sreg = if rhome >= 2147483648u32 { rhome & 31 } else {
+            native_vector_read(code, tape, right, 1);
+            1u32
+        };
+        x86_vector_binary_op(code, op, shape, 0, sreg);
+        return 0;
     }
     native_vector_read(code, tape, source, 0);
-    if op == 514 { return native_vector_sum(code); }
+    if op == 514 { native_vector_sum(code); return 0; }
     if op >= 560 || (op >= 528 && op < 544) {
         native_vector_extract(code, lane_log, op & 15, shape == 33 || shape == 35);
-        if op >= 560 { return native_widen_half(code); }
-        if shape == 41 { return native_half_lane(code, false); }
+        if op >= 560 { native_widen_half(code); return 0; }
+        if shape == 41 { native_half_lane(code, false); return 0; }
         return 0;
     }
     if op >= 544 {
         native_read(code, tape, tape[row + 2], native_ret(code));
-        return native_vector_insert(code, lane_log, op & 15);
+        native_vector_insert(code, lane_log, op & 15);
+        return 0;
     }
     native_vector_read(code, tape, tape[row + 2], 1);
-    native_vector_binary(code, op, shape)
+    native_vector_binary(code, op, shape);
+    0
 }
