@@ -1063,6 +1063,77 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
     finish_function(row, module, tape, tail, facts)
 }
 
+fn is_ro_agg_param(tape: Words, row: U32, arity: U32) -> Bool {
+    if row == 0 || row >= tape.length { return false; }
+    let r = unalias(tape, row);
+    tape[r] == 1 && tape[r + 1] < arity && aggregate_type(tape[r + 6])
+}
+
+fn record_readonly_agg_params(tape: Words, module: Words, fn_row: U32) -> U32 {
+    if module[fn_row + 3] == 2 || (module[fn_row + 15] & 268435456u32) != 0 || recursive_function(module, fn_row) {
+        return 0;
+    }
+    let arity = module[fn_row + 2];
+    var has_agg = false;
+    var ord = 0u32;
+    while ord < arity {
+        if aggregate_type(parameter_type(module, fn_row, ord)) { has_agg = true; break; }
+        ord = ord + 1;
+    }
+    if !has_agg { return 0; }
+    let end = tape.length;
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == 13 {
+            // dd_get(handle, word_idx): read-only access to handle.
+        } else if op == 28 {
+            let svc = tape[row + 1] & 63;
+            let ro_svc = svc == 5 || svc == 9 || svc == 12 || svc == 13;
+            var item = tape[row + 2];
+            while item != 0 {
+                if !ro_svc && is_ro_agg_param(tape, tape[item + 1], arity) { return 0; }
+                item = tape[item + 2];
+            }
+        } else if op == 4 {
+            if tape[row + 5] < 2147483648u32 {
+                let callee = tape[row + 1];
+                let callee_ro = (module[callee + 22] & 1073741824u32) != 0;
+                let callee_arity = module[callee + 2];
+                var item = tape[row + 2];
+                var ci = 0u32;
+                while item != 0 {
+                    if is_ro_agg_param(tape, tape[item + 1], arity) {
+                        if !callee_ro || ci >= callee_arity { return 0; }
+                    }
+                    item = tape[item + 2];
+                    ci = ci + 1;
+                }
+            }
+        } else if op == 23 {
+            if is_ro_agg_param(tape, tape[row + 1], arity) { return 0; }
+            var mv = tape[row + 3];
+            while mv != 0 {
+                if is_ro_agg_param(tape, tape[mv + 1], arity) { return 0; }
+                mv = tape[mv + 2];
+            }
+        } else if op == 26 {
+            if is_ro_agg_param(tape, tape[row + 1], arity) ||
+                is_ro_agg_param(tape, tape[row + 2], arity) ||
+                is_ro_agg_param(tape, tape[row + 6], arity) { return 0; }
+        } else if op != 0 && op != 1 && op != 2 && op != 3 && op != 5 && op != 6 && op != 8 &&
+            op != 15 && op != 16 && op != 18 && op != 21 && op != 24 && op != 27 && op != 29 &&
+            op != 56 && op != 57 && op != 58 && op != 59 {
+            if is_ro_agg_param(tape, tape[row + 1], arity) { return 0; }
+            if (op == 12 || op == 14 || op == 47 || binary_instruction(op)) &&
+                is_ro_agg_param(tape, tape[row + 2], arity) { return 0; }
+        }
+        row = row + 7;
+    }
+    module[fn_row + 22] = module[fn_row + 22] | 1073741824u32;
+    0
+}
+
 fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32) -> U32 {
     let debugging = debug_tape_enabled(tape);
     let preserve = debug_tape_preserved(tape);
@@ -1094,6 +1165,7 @@ fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32) 
         }
     }
     if total && !preserve { record_total_leaf(tape, module, row, result_node); }
+    if (target & 3) != 0 && !preserve { record_readonly_agg_params(tape, module, row); }
     if (target & 3) != 0 && !preserve && module[row + 3] != 2 &&
         (module[row + 15] & 268435456u32) == 0 &&
         !recursive_function(module, row) && (tape[6] & 1) == 0 && result_node != 0 &&
@@ -1239,6 +1311,69 @@ fn index_symbols(module: Words) -> U32 {
     0
 }
 
+fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
+    if freestanding_module(module) || (module[module_info(module) + 7] & 3) == 0 { return; }
+    let n = routines.length;
+    if n == 0 { return; }
+    let need_buf: Array<U32> = [];
+    let needs = &need_buf;
+    var i = 0u32;
+    while i < n {
+        let r = routines[i];
+        let is_ext = module[r + 3] == 2;
+        let base_need = if is_ext {
+            !trusted_stdlib_extern(module, r)
+        } else {
+            (module[r + 15] & 268435456u32) != 0 ||
+                (module[r + 3] != 0 && exposed_needs_frame(module, r)) ||
+                runtime_uses_frame(module[r + 14] & 4294967294u32)
+        };
+        needs.push(if base_need { 1u32 } else { 0u32 });
+        i = i + 1;
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        i = 0;
+        while i < n {
+            if needs[i] == 0 {
+                let r = routines[i];
+                var edge = module[r + 8];
+                while edge != 0 {
+                    let callee = module[edge];
+                    if !total_leaf(module, callee) && !trusted_stdlib_extern(module, callee) &&
+                        (module[callee + 22] & 33554432) == 0 {
+                        var j = 0u32;
+                        var callee_need = true;
+                        while j < n {
+                            if routines[j] == callee {
+                                callee_need = needs[j] != 0;
+                                break;
+                            }
+                            j = j + 1;
+                        }
+                        if callee_need {
+                            needs[i] = 1;
+                            changed = true;
+                            break;
+                        }
+                    }
+                    edge = module[edge + 1];
+                }
+            }
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while i < n {
+        let r = routines[i];
+        if needs[i] == 0 && module[r + 3] != 2 && (module[r + 15] & 268435456u32) == 0 {
+            module[r + 22] = module[r + 22] | 33554432u32;
+        }
+        i = i + 1;
+    }
+}
+
 fn plan_reachability(module: Words, routines: Words) -> U32 {
     let queue: Array<U32> = [];
     let end = module[0];
@@ -1282,6 +1417,7 @@ fn plan_reachability(module: Words, routines: Words) -> U32 {
         row = module[row + 26];
     }
     if routines.length == 0 { flags = flags | 8u32; }
+    propagate_frame_summaries(module, routines);
     var ordinal = 0u32;
     while ordinal < routines.length {
         row = routines[ordinal];
