@@ -714,7 +714,7 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
             }
         } else {
             var done_raw = false;
-            if native_forwarded(tape, arg0) {
+            if native_forwarded(tape, arg0) || (prior != 0 && arg0 == prior) {
                 if raw == 40 { code_bytes(code, 139u32, 2); } // mov (%rax), %eax
                 else if raw == 41 { code_bytes(code, 35656u32, 3); } // mov (%rax), %rax
                 else { code_bytes(code, 46607u32, 3); } // movzbl (%rax), %eax
@@ -881,7 +881,8 @@ fn native_call_node(code: Words, tape: Words, row: U32, fixups: Words, module: W
         }
     }
     if foreign_call { native_service(code, fixups, flags, 32); }
-    retained && !foreign_call && !vector_type(tape[row + 6])
+    retained && !foreign_call && !vector_type(tape[row + 6]) &&
+        !(explicit_call && float_type(tape[row + 6]) && !arm_target(code) && !rv)
 }
 
 fn native_memory(code: Words, tape: Words, row: U32, fixups: Words, flags: U64) -> U32 {
@@ -1040,8 +1041,8 @@ fn native_primitive(code: Words, tape: Words, row: U32, fixups: Words, module: W
         let bits = constant_bits_at(tape, right);
         let ty = tape[left + 6];
         let immediate = if arm { arm_binary_immediate(code, scalar, bits, ty) }
-            else if rv { rv_binary_immediate(code, scalar, bits, ty) }
-            else { x86_binary_immediate(code, scalar, bits, ty) };
+        else if rv { rv_binary_immediate(code, scalar, bits, ty) }
+        else { x86_binary_immediate(code, scalar, bits, ty) };
         if immediate { return 0; }
     }
     if x86 {
@@ -1086,8 +1087,10 @@ fn native_leaf_tape(tape: Words) -> Bool {
 }
 
 fn x86_slot_service_kind(service: U32) -> U32 {
-    if service == 5 || service == 12 || service == 9 || service == 10 || service == 13 || service == 14 { return 1; }
-    if service == 19 || service == 20 || service == 21 || service == 22 || service == 23 || service == 24 { return 2; }
+    if service == 5 || service == 12 || service == 9 || service == 10 || service == 11 ||
+        service == 13 || service == 14 || service == 15 { return 1; }
+    if service == 19 || service == 20 || service == 21 || service == 22 ||
+        service == 23 || service == 24 || service == 25 || service == 26 { return 2; }
     0
 }
 
@@ -1115,7 +1118,7 @@ fn x86_pure_callee(module: Words, callee: U32) -> Bool {
 
 fn x86_loop_slot_safe_op(tape: Words, row: U32, module: Words) -> Bool {
     let op = tape[row];
-    if op == 6 || op == 8 || op == 14 || op == 18 || op == 19 || op == 20 || op == 47 { return false; }
+    if op == 14 || op == 18 || op == 19 || op == 20 || op == 47 { return false; }
     if op == 4 {
         if tape[row + 5] >= 2147483648u32 { return true; }
         let callee = tape[row + 1];
@@ -1131,7 +1134,7 @@ fn x86_loop_slot_safe_op(tape: Words, row: U32, module: Words) -> Bool {
 
 fn x86_loop_ro_op(tape: Words, row: U32, module: Words) -> Bool {
     let op = tape[row];
-    if op == 6 || op == 8 || op == 12 || op == 14 || op == 18 || op == 19 || op == 20 || op == 47 { return false; }
+    if op == 14 || op == 18 || op == 19 || op == 20 || op == 47 { return false; }
     if op == 4 {
         if tape[row + 5] >= 2147483648u32 { return true; }
         let callee = tape[row + 1];
@@ -1184,33 +1187,69 @@ fn x86_plan_slot_hoists(tape: Words, module: Words, probes: Words, actions: Word
         row = row + 7;
     }
     if loops.length == 0 {
-        // Straight-line slot-safe functions (e.g. chacha_qr): hoist parameters accessed >= 3 times.
+        // Straight-line slot-safe functions (e.g. chacha_qr, v3_dot, v3_sub): hoist handles accessed >= 3 times.
         let entry = tape[5];
         if entry == 0 || entry >= end { return homes; }
+        var last_op = 0u32;
         var scan = entry;
         while scan < end {
-            if !x86_loop_slot_safe_op(tape, scan, module) { return homes; }
+            let sop = tape[scan];
+            if sop == 12 || (sop == 13 && tape[scan + 3] != 0) ||
+                (sop == 28 && x86_slot_service_kind(tape[scan + 1] & 63) != 0) {
+                last_op = scan;
+            }
             scan = scan + 7;
         }
+        if last_op == 0 { return homes; }
+        var all_ro = true;
+        scan = entry;
+        while scan <= last_op {
+            if !x86_loop_slot_safe_op(tape, scan, module) { return homes; }
+            if all_ro && !x86_loop_ro_op(tape, scan, module) { all_ro = false; }
+            scan = scan + 7;
+        }
+        let no_branches = (tape[6] & 1) == 0;
         let cand_buf: Array<U32> = [];
-        let cands = &cand_buf; // [handle, is_view, count]
+        let cands = &cand_buf; // [handle, is_view, count, mask]
         row = entry;
         while row < end {
-            if tape[row] == 28 {
-                let kind = x86_slot_service_kind(tape[row + 1] & 63);
+            let rop = tape[row];
+            var handle = 0u32;
+            var view_flag = 0u32;
+            var probe_ok = false;
+            var mbit = 0u32;
+            if rop == 28 {
+                let svc = tape[row + 1] & 63;
+                let kind = x86_slot_service_kind(svc);
                 if kind != 0 {
-                    let handle = unalias(tape, tape[tape[row + 2] + 1]);
-                    let view_flag = if kind == 2 { 1u32 } else { 0u32 };
-                    let probe_ok = if kind == 2 { can_view } else { can_slot };
-                    if probe_ok && handle < entry && x86_has_home(tape, handle) {
-                        var ci = 0u32;
-                        while ci < cands.length {
-                            if cands[ci] == handle && cands[ci + 1] == view_flag { break; }
-                            ci = ci + 3;
-                        }
-                        if ci < cands.length { cands[ci + 2] = cands[ci + 2] + 1; }
-                        else { cands.push(handle); cands.push(view_flag); cands.push(1); }
-                    }
+                    handle = unalias(tape, tape[tape[row + 2] + 1]);
+                    view_flag = if kind == 2 { 1u32 } else { 0u32 };
+                    probe_ok = if kind == 2 { can_view } else { can_slot };
+                    mbit = if svc == 9 || svc == 10 || svc == 21 || svc == 23 { 1u32 }
+                    else if svc == 13 || svc == 14 || svc == 22 || svc == 24 { 2u32 }
+                    else { 4u32 };
+                }
+            } else if (rop == 12 || (rop == 13 && tape[row + 3] != 0)) && can_slot {
+                handle = unalias(tape, tape[row + 1]);
+                view_flag = 0;
+                probe_ok = true;
+                mbit = 1;
+            }
+            if probe_ok && x86_has_home(tape, handle) &&
+                (handle < entry || (no_branches && view_flag == 0 && tape[handle] == 8 && handle < row)) {
+                var ci = 0u32;
+                while ci < cands.length {
+                    if cands[ci] == handle && cands[ci + 1] == view_flag { break; }
+                    ci = ci + 4;
+                }
+                if ci < cands.length {
+                    cands[ci + 2] = cands[ci + 2] + 1;
+                    cands[ci + 3] = cands[ci + 3] | mbit;
+                } else {
+                    cands.push(handle);
+                    cands.push(view_flag);
+                    cands.push(1);
+                    cands.push(mbit);
                 }
             }
             row = row + 7;
@@ -1219,34 +1258,57 @@ fn x86_plan_slot_hoists(tape: Words, module: Words, probes: Words, actions: Word
         var ci = 0u32;
         while ci < cands.length {
             if cands[ci + 2] >= 3 && probes.length < 96 {
-                probes.push(entry);
-                probes.push(cands[ci]);
-                probes.push(cands[ci + 1]);
+                let cmask = cands[ci + 3];
+                let ro_bits = if all_ro && (cmask == 1 || cmask == 2) {
+                    if cmask == 2 { 4u32 } else { 2u32 }
+                } else { 0u32 };
+                let ch = cands[ci];
+                let probe_at = if ch < entry { entry } else { ch };
+                probes.push(probe_at);
+                probes.push(ch);
+                probes.push(cands[ci + 1] | ro_bits);
                 probes.push(next_h);
-                probes.push(0);
-                probes.push(0);
                 next_h = next_h + 1;
+                if ro_bits != 0 {
+                    probes.push(next_h);
+                    next_h = next_h + 1;
+                } else {
+                    probes.push(0);
+                }
+                probes.push(end);
             }
-            ci = ci + 3;
+            ci = ci + 4;
         }
         if probes.length == 0 { return homes; }
         row = entry;
         while row < end {
-            if tape[row] == 28 {
+            let rop = tape[row];
+            var handle = 0u32;
+            var view_flag = 0u32;
+            var matched = false;
+            if rop == 28 {
                 let kind = x86_slot_service_kind(tape[row + 1] & 63);
                 if kind != 0 {
-                    let handle = unalias(tape, tape[tape[row + 2] + 1]);
-                    let view_flag = if kind == 2 { 1u32 } else { 0u32 };
-                    var pi = 0u32;
-                    while pi < probes.length {
-                        if probes[pi] == entry && probes[pi + 1] == handle && probes[pi + 2] == view_flag { break; }
-                        pi = pi + 6;
-                    }
-                    if pi < probes.length {
-                        actions.push(row);
-                        actions.push(pi);
-                        actions.push(0);
-                    }
+                    handle = unalias(tape, tape[tape[row + 2] + 1]);
+                    view_flag = if kind == 2 { 1u32 } else { 0u32 };
+                    matched = true;
+                }
+            } else if (rop == 12 || (rop == 13 && tape[row + 3] != 0)) && can_slot {
+                handle = unalias(tape, tape[row + 1]);
+                view_flag = 0;
+                matched = true;
+            }
+            if matched {
+                var pi = 0u32;
+                while pi < probes.length {
+                    if probes[pi + 1] == handle && (probes[pi + 2] & 1) == view_flag &&
+                        (probes[pi] == entry || probes[pi] < row) { break; }
+                    pi = pi + 6;
+                }
+                if pi < probes.length {
+                    actions.push(row);
+                    actions.push(pi);
+                    actions.push(0);
                 }
             }
             row = row + 7;
@@ -1379,7 +1441,7 @@ fn x86_plan_slot_hoists(tape: Words, module: Words, probes: Words, actions: Word
                     var is_view = kind == 2;
                     var borrow_row = 0u32;
                     if is_view && can_slot && tape[handle] == 28 && (tape[handle + 1] & 63) == 17 &&
-                        tape[handle + 3] == 1 && handle > inner_l {
+                        handle > inner_l {
                         let bh = unalias(tape, tape[tape[handle + 2] + 1]);
                         if x86_has_home(tape, bh) {
                             borrow_row = handle;
@@ -1473,9 +1535,104 @@ fn x86_plan_slot_hoists(tape: Words, module: Words, probes: Words, actions: Word
                                 actions.push(row);
                                 actions.push(use_pi);
                                 actions.push(borrow_row);
-                                if borrow_row != 0 { skipped.push(borrow_row); }
+                                if borrow_row != 0 && tape[borrow_row + 3] == 1 { skipped.push(borrow_row); }
                             }
                         }
+                    }
+                }
+            }
+        } else if (tape[row] == 12 || (tape[row] == 13 && tape[row + 3] != 0)) && can_slot {
+            var inner_l = 0u32;
+            var inner_ro = 0u32;
+            var inner_found = false;
+            li = 0;
+            while li < loops.length {
+                if loops[li + 3] != 0 && row > loops[li] && row < loops[li + 1] {
+                    if !inner_found || loops[li] > inner_l {
+                        inner_l = loops[li];
+                        inner_ro = loops[li + 4];
+                        inner_found = true;
+                    }
+                }
+                li = li + 5;
+            }
+            let handle = unalias(tape, tape[row + 1]);
+            if inner_found && x86_has_home(tape, handle) {
+                var best_pre = 0u32;
+                var best_h = 4294967295u32;
+                var best_ro = 0u32;
+                var best_e = 0u32;
+                li = 0;
+                while li < loops.length {
+                    if loops[li + 3] != 0 && row > loops[li] && row < loops[li + 1] &&
+                        handle < loops[li + 2] && loops[li] < best_h {
+                        best_h = loops[li];
+                        best_pre = loops[li + 2];
+                        best_ro = loops[li + 4];
+                        best_e = loops[li + 1];
+                    }
+                    li = li + 5;
+                }
+                if best_pre != 0 {
+                    let ro_bits = if best_ro != 0 { 2u32 } else { 0u32 };
+                    var pi = 0u32;
+                    while pi < probes.length {
+                        if probes[pi] == best_pre && probes[pi + 1] == handle && probes[pi + 2] == ro_bits { break; }
+                        pi = pi + 6;
+                    }
+                    if pi == probes.length && probes.length < 96 {
+                        probes.push(best_pre);
+                        probes.push(handle);
+                        probes.push(ro_bits);
+                        probes.push(next_home);
+                        next_home = next_home + 1;
+                        if ro_bits != 0 {
+                            probes.push(next_home);
+                            next_home = next_home + 1;
+                        } else {
+                            probes.push(0);
+                        }
+                        probes.push(best_e);
+                    }
+                    var use_pi = pi;
+                    if pi < probes.length && best_ro == 0 && inner_ro != 0 {
+                        var ro_pre = 0u32;
+                        var ro_h = 4294967295u32;
+                        var ro_e = 0u32;
+                        li = 0;
+                        while li < loops.length {
+                            if loops[li + 3] != 0 && loops[li + 4] != 0 &&
+                                row > loops[li] && row < loops[li + 1] && loops[li] < ro_h {
+                                ro_h = loops[li];
+                                ro_pre = loops[li + 2];
+                                ro_e = loops[li + 1];
+                            }
+                            li = li + 5;
+                        }
+                        if ro_pre != 0 && ro_pre != best_pre {
+                            let parent_slot = probes[pi + 3];
+                            let sub_flags = 10u32 | (parent_slot << 8);
+                            var spi = 0u32;
+                            while spi < probes.length {
+                                if probes[spi] == ro_pre && probes[spi + 1] == handle && probes[spi + 2] == sub_flags { break; }
+                                spi = spi + 6;
+                            }
+                            if spi == probes.length && probes.length < 96 {
+                                probes.push(ro_pre);
+                                probes.push(handle);
+                                probes.push(sub_flags);
+                                probes.push(next_home);
+                                probes.push(next_home + 1);
+                                probes.push(ro_e);
+                                next_home = next_home + 2;
+                            }
+                            if spi < probes.length { use_pi = spi; }
+                        }
+                    }
+                    if use_pi < probes.length {
+                        actions.push(row);
+                        actions.push(use_pi);
+                        actions.push(0);
                     }
                 }
             }
@@ -1483,6 +1640,24 @@ fn x86_plan_slot_hoists(tape: Words, module: Words, probes: Words, actions: Word
         row = row + 7;
     }
     next_home
+}
+
+fn x86_has_probe_at(probes: Words, target: U32) -> Bool {
+    var pi = 0u32;
+    while pi < probes.length {
+        if probes[pi] == target { return true; }
+        pi = pi + 6;
+    }
+    false
+}
+
+fn x86_is_action_row(actions: Words, target: U32) -> Bool {
+    var ai = 0u32;
+    while ai < actions.length {
+        if actions[ai] == target { return true; }
+        ai = ai + 3;
+    }
+    false
 }
 
 fn x86_contains_row(rows: Words, target: U32) -> Bool {
@@ -1531,7 +1706,9 @@ fn x86_emit_slot_probes(code: Words, tape: Words, row: U32, probes: Words, fixup
     0
 }
 
-fn x86_emit_slot_fast(code: Words, tape: Words, row: U32, probes: Words, action_info: U64, stubs: Words) -> U32 {
+fn x86_emit_slot_fast(code: Words, tape: Words, row_prior: U64, probes: Words, action_info: U64, stubs: Words) -> Bool {
+    let row = u32_low(row_prior);
+    let prior = u32_high(row_prior);
     let pi = u32_low(action_info);
     let borrow_elided = u32_high(action_info);
     let handle_row = probes[pi + 1];
@@ -1543,29 +1720,72 @@ fn x86_emit_slot_fast(code: Words, tape: Words, row: U32, probes: Words, action_
             native_slot(code, 0, slot_home, true, true);
             if tape[row + 5] != 0 { native_slot(code, 0, tape[row + 5], false, true); }
         }
-        return 0;
+        return false;
     }
-    let svc = tape[row + 1] & 63;
-    let is_len = svc == 5 || svc == 12 || svc == 19 || svc == 20;
-    let is_write = svc == 10 || svc == 14 || svc == 23 || svc == 24;
-    let wide = svc == 12 || svc == 13 || svc == 14 || svc == 20 || svc == 22 || svc == 24;
-    if (pflags & 6) != 0 {
-        let a1_node = tape[tape[row + 2] + 2];
-        let arg1 = tape[a1_node + 1];
-        if is_write {
-            let arg2 = tape[tape[a1_node + 2] + 1];
-            if native_forwarded(tape, arg2) {
-                native_read(code, tape, arg2, 2);
-                native_read(code, tape, arg1, 0);
-            } else {
-                native_read(code, tape, arg1, 0);
-                native_read(code, tape, arg2, 2);
-            }
-        } else {
-            native_read(code, tape, arg1, 0);
+    let is_mem = tape[row] == 12 || tape[row] == 13;
+    let svc = if tape[row] == 12 { 10u32 } else if tape[row] == 13 { 9u32 } else { tape[row + 1] & 63 };
+    let is_len = !is_mem && (svc == 5 || svc == 12 || svc == 19 || svc == 20);
+    let is_push = !is_mem && (svc == 11 || svc == 15 || svc == 25 || svc == 26);
+    let is_write = if is_mem { tape[row] == 12 } else { svc == 10 || svc == 14 || svc == 23 || svc == 24 };
+    let wide = !is_mem && (svc == 12 || svc == 13 || svc == 14 || svc == 15 || svc == 20 || svc == 22 || svc == 24 || svc == 26);
+    if is_push {
+        let arg1 = tape[tape[tape[row + 2] + 2] + 1];
+        native_read_forwarded(code, tape, arg1, 2, prior);
+        var base = x86_home_reg(code, slot_home);
+        if base >= 16 {
+            native_slot(code, 7, slot_home, true, true);
+            base = 7;
         }
-        if native_forwarded(tape, arg1) && tape[arg1] == 4 {
-            code_bytes(code, 49289u32, 2); // mov %eax, %eax
+        x86_mem_base(code, 139, 0, base, 0, false); // mov (%base), %eax (zero-extended count)
+        var jae_pos = 0u32;
+        if !wide {
+            x86_mem_base(code, 59, 0, base, 12, false); // cmp 12(%base), %eax
+            jae_pos = native_jump(code, 131); // jae .slow
+            x86_mem_base(code, 139, 1, base, 16, true); // mov 16(%base), %rcx (data_ptr)
+            x86_slot_fast_access(code, false, true); // mov %edx, (%rcx,%rax,4)
+            code_bytes(code, 84109u32, 3); // 8d 48 01: lea 1(%rax), %ecx
+            x86_mem_base(code, 137, 1, base, 0, false); // mov %ecx, (%base)
+        } else {
+            x86_mem_base(code, 139, 1, base, 12, false); // mov 12(%base), %ecx (zero-extended cap)
+            code_bytes(code, 37784904u32, 4); // 48 8d 40 02: lea 2(%rax), %rax
+            code_bytes(code, 13121864u32, 3); // 48 39 c8: cmp %rcx, %rax
+            jae_pos = native_jump(code, 135); // ja .slow
+            x86_mem_base(code, 137, 0, base, 0, false); // mov %eax, (%base)
+            code_bytes(code, 190595u32, 3); // 83 e8 02: sub $2, %eax
+            x86_mem_base(code, 139, 1, base, 16, true); // mov 16(%base), %rcx (data_ptr)
+            x86_indexed_mem(code, 1, 2, true, true); // mov %rdx, (%rcx,%rax,4)
+            if tape[row + 3] != 0 { x86_shr1_reg(code, 0); }
+        }
+        let done_pos = code[0];
+        if tape[row + 3] != 0 && tape[row + 5] != 0 {
+            native_slot(code, 0, tape[row + 5], false, true);
+        }
+        stubs.push(jae_pos); stubs.push(done_pos); stubs.push(row); stubs.push(handle_row); stubs.push(borrow_elided); stubs.push(pi);
+        return tape[row + 3] != 0 && tape[row + 5] != 0 && tape[row + 5] < 2147483648u32;
+    }
+    if (pflags & 6) != 0 {
+        if is_mem {
+            let word_idx = if is_write { tape[row + 6] } else { tape[row + 2] };
+            if is_write { native_read_forwarded(code, tape, tape[row + 2], 2, prior); }
+            x86_immediate(code, 0, u32_pair(word_idx, 0), false);
+        } else {
+            let a1_node = tape[tape[row + 2] + 2];
+            let arg1 = tape[a1_node + 1];
+            if is_write {
+                let arg2 = tape[tape[a1_node + 2] + 1];
+                if native_forwarded(tape, arg2) || (prior != 0 && unalias(tape, arg2) == prior) {
+                    native_read_forwarded(code, tape, arg2, 2, prior);
+                    native_read(code, tape, arg1, 0);
+                } else {
+                    native_read_forwarded(code, tape, arg1, 0, prior);
+                    native_read(code, tape, arg2, 2);
+                }
+            } else {
+                native_read_forwarded(code, tape, arg1, 0, prior);
+            }
+            if native_forwarded(tape, arg1) && tape[arg1] == 4 {
+                code_bytes(code, 49289u32, 2); // mov %eax, %eax
+            }
         }
         x86_alu_home(code, 70, false, aux_home); // cmp count, %eax
         let jae_pos = native_jump(code, 131); // jae .slow
@@ -1585,7 +1805,7 @@ fn x86_emit_slot_fast(code: Words, tape: Words, row: U32, probes: Words, action_
             if tape[row + 5] != 0 { native_slot(code, 0, tape[row + 5], false, true); }
         }
         stubs.push(jae_pos); stubs.push(done_pos); stubs.push(row); stubs.push(handle_row); stubs.push(borrow_elided); stubs.push(pi);
-        return 0;
+        return (!is_mem || !is_write) && tape[row + 3] != 0 && tape[row + 5] != 0 && !float_type(tape[row + 6]) && tape[row + 5] < 2147483648u32;
     }
     var base = x86_home_reg(code, slot_home);
     if is_len {
@@ -1602,24 +1822,30 @@ fn x86_emit_slot_fast(code: Words, tape: Words, row: U32, probes: Words, action_
             native_slot(code, 0, tape[row + 5], false, true);
         }
         stubs.push(jae_pos); stubs.push(done_pos); stubs.push(row); stubs.push(handle_row); stubs.push(borrow_elided); stubs.push(pi);
-        return 0;
+        return tape[row + 3] != 0 && tape[row + 5] != 0 && tape[row + 5] < 2147483648u32;
     }
-    let a1_node = tape[tape[row + 2] + 2];
-    let arg1 = tape[a1_node + 1];
-    if is_write {
-        let arg2 = tape[tape[a1_node + 2] + 1];
-        if native_forwarded(tape, arg2) {
-            native_read(code, tape, arg2, 2);
-            native_read(code, tape, arg1, 0);
-        } else {
-            native_read(code, tape, arg1, 0);
-            native_read(code, tape, arg2, 2);
-        }
+    if is_mem {
+        let word_idx = if is_write { tape[row + 6] } else { tape[row + 2] };
+        if is_write { native_read_forwarded(code, tape, tape[row + 2], 2, prior); }
+        x86_immediate(code, 0, u32_pair(word_idx, 0), false);
     } else {
-        native_read(code, tape, arg1, 0);
-    }
-    if native_forwarded(tape, arg1) && tape[arg1] == 4 {
-        code_bytes(code, 49289u32, 2); // mov %eax, %eax
+        let a1_node = tape[tape[row + 2] + 2];
+        let arg1 = tape[a1_node + 1];
+        if is_write {
+            let arg2 = tape[tape[a1_node + 2] + 1];
+            if native_forwarded(tape, arg2) || (prior != 0 && unalias(tape, arg2) == prior) {
+                native_read_forwarded(code, tape, arg2, 2, prior);
+                native_read(code, tape, arg1, 0);
+            } else {
+                native_read_forwarded(code, tape, arg1, 0, prior);
+                native_read(code, tape, arg2, 2);
+            }
+        } else {
+            native_read_forwarded(code, tape, arg1, 0, prior);
+        }
+        if native_forwarded(tape, arg1) && tape[arg1] == 4 {
+            code_bytes(code, 49289u32, 2); // mov %eax, %eax
+        }
     }
     if base >= 16 {
         native_slot(code, 7, slot_home, true, true);
@@ -1644,7 +1870,7 @@ fn x86_emit_slot_fast(code: Words, tape: Words, row: U32, probes: Words, action_
         if tape[row + 5] != 0 { native_slot(code, 0, tape[row + 5], false, true); }
     }
     stubs.push(jae_pos); stubs.push(done_pos); stubs.push(row); stubs.push(handle_row); stubs.push(borrow_elided); stubs.push(pi);
-    0
+    (!is_mem || !is_write) && tape[row + 3] != 0 && tape[row + 5] != 0 && !float_type(tape[row + 6]) && tape[row + 5] < 2147483648u32
 }
 
 fn x86_emit_slot_stubs(code: Words, tape: Words, stubs: Words, probes: Words, fixups: Words, flags_save: U64) -> U32 {
@@ -1659,10 +1885,29 @@ fn x86_emit_slot_stubs(code: Words, tape: Words, stubs: Words, probes: Words, fi
         let borrow_elided = stubs[si + 4];
         let pi = stubs[si + 5];
         native_patch_jump(code, jae_pos, code[0]);
-        let svc = tape[srow + 1] & 63;
+        let svc = if tape[srow] == 12 { 10u32 } else if tape[srow] == 13 { 9u32 } else { tape[srow + 1] & 63 };
         let is_len = svc == 5 || svc == 12 || svc == 19 || svc == 20;
+        let is_push = svc == 11 || svc == 15 || svc == 25 || svc == 26;
         let is_write = svc == 10 || svc == 14 || svc == 23 || svc == 24;
-        if is_write && save_xmm { x86_xmm_save_restore(code, false); }
+        if (is_write || is_push) && save_xmm { x86_xmm_save_restore(code, false); }
+        if is_push {
+            if borrow_elided != 0 {
+                code_bytes(code, 21074u32, 2); // push %rdx; push %rdx
+                native_read(code, tape, handle_row, 7);
+                native_service(code, fixups, flags, 17);
+                x86_move(code, 7, 0, true);
+                code_bytes(code, 23134u32, 2); // pop %rsi; pop %rdx
+                native_service(code, fixups, flags, svc);
+            } else {
+                x86_move(code, 6, 2, true);
+                native_read(code, tape, handle_row, 7);
+                native_service(code, fixups, flags, svc);
+            }
+            if save_xmm { x86_xmm_save_restore(code, true); }
+            x86_jmp_rel32(code, done_pos);
+            si = si + 6;
+            continue;
+        }
         if borrow_elided != 0 {
             if !is_len { x86_save_rsp_pair(code, false); }
             native_read(code, tape, handle_row, 7);
@@ -1854,7 +2099,7 @@ fn x86_assign_leaf_homes(tape: Words, first_home: U32, homes: U32, fp_consts: Wo
     next_int
 }
 
-fn x86_assign_float_xmm_homes(tape: Words, module: Words, bounds: U64, entry_call: Bool) -> Bool {
+fn x86_assign_float_xmm_homes(tape: Words, module: Words, bounds: U64, entry_call: Bool, actions: Words) -> Bool {
     let first_home = u32_low(bounds);
     let homes = u32_high(bounds);
     if homes <= first_home { return false; }
@@ -1873,7 +2118,9 @@ fn x86_assign_float_xmm_homes(tape: Words, module: Words, bounds: U64, entry_cal
             if !raw_ok { calls.push(row); }
         } else if op == 28 && (tape[row + 1] & 64) == 0 {
             calls.push(row);
-        } else if op == 6 || op == 8 || (op >= 12 && op <= 14) || (op >= 18 && op <= 20) ||
+        } else if op == 12 || op == 13 {
+            if !x86_is_action_row(actions, row) { calls.push(row); }
+        } else if op == 6 || op == 8 || op == 14 || (op >= 18 && op <= 20) ||
             op == 47 || op == 30 || op == 32 || (op >= 40 && op <= 42) || op == 56 ||
             byte_reduce_opcode(op) {
             calls.push(row);
@@ -2032,7 +2279,7 @@ fn x86_prioritize_gp_homes(tape: Words, probes: Words, actions: Words, arity_hom
         }
         row = row + 7;
     }
-    if loops.length == 0 { return frame_home; }
+    if loops.length == 0 && probes.length == 0 { return frame_home; }
     let w_buf: Array<U32> = [];
     let cz_buf: Array<U32> = [];
     let pin_buf: Array<U32> = [];
@@ -2281,6 +2528,105 @@ fn x86_prioritize_gp_homes(tape: Words, probes: Words, actions: Words, arity_hom
     if frame_home < homes { remap[frame_home] } else { frame_home }
 }
 
+fn x86_try_direct_op(code: Words, tape: Words, row: U32, prior: U32) -> Bool {
+    let op = tape[row];
+    let dhome = tape[row + 5];
+    let ty = tape[row + 6];
+    if dhome == 0 || ty == 6 { return false; }
+    // 1. Direct SSE2 scalar FP into XMM register home (xmm4..xmm15).
+    if dhome >= 2147483648u32 {
+        if !float_arithmetic(op) { return false; }
+        let dxmm = dhome & 15;
+        let wide = is_wide(ty);
+        let operation = op - (if wide { 160u32 } else { 146u32 });
+        var left = tape[row + 1];
+        var right = tape[row + 2];
+        var lxmm = x86_xmm_home(tape, left);
+        var rxmm = x86_xmm_home(tape, right);
+        if native_commutative(op) && rxmm == dxmm + 1 {
+            let sw = left; left = right; right = sw;
+            let sx = lxmm; lxmm = rxmm; rxmm = sx;
+        }
+        if lxmm == dxmm + 1 {
+            if rxmm != 0 { x86_fp_math_dst_reg(code, operation, wide, dxmm, rxmm - 1); return true; }
+            let rhome = x86_home_of(tape, right);
+            if rhome != 0 && x86_home_reg(code, rhome - 1) == 16 {
+                x86_fp_math_dst_mem(code, operation, wide, dxmm, rhome - 1);
+                return true;
+            }
+            x86_fp_read(code, tape, right, 1);
+            x86_fp_math_dst_reg(code, operation, wide, dxmm, 1);
+            return true;
+        }
+        if rxmm != dxmm + 1 && !native_forwarded(tape, left) && !native_forwarded(tape, right) {
+            x86_fp_read(code, tape, left, dxmm);
+            if rxmm != 0 { x86_fp_math_dst_reg(code, operation, wide, dxmm, rxmm - 1); return true; }
+            let rhome = x86_home_of(tape, right);
+            if rhome != 0 && x86_home_reg(code, rhome - 1) == 16 {
+                x86_fp_math_dst_mem(code, operation, wide, dxmm, rhome - 1);
+                return true;
+            }
+            x86_fp_read(code, tape, right, 1);
+            x86_fp_math_dst_reg(code, operation, wide, dxmm, 1);
+            return true;
+        }
+        return false;
+    }
+    let dreg = x86_home_reg(code, dhome);
+    // 2. Direct in-place rotate on GP register home.
+    if dreg < 16 && !debug_tape_preserved(tape) {
+        let rot = x86_rotate_info(tape, row);
+        if rot != 0 {
+            let rsrc = u32_low(rot);
+            let rcnt = u32_high(rot) & 255;
+            if x86_home_of(tape, rsrc) == dhome + 1 {
+                x86_shift_reg_imm(code, 0, rcnt, op >= 132, dreg);
+                return true;
+            }
+        }
+    }
+    // 3. In-place shift by immediate on GP register home.
+    let is_shift = op == 17 || op == 116 || op == 117 || op == 118 || op == 134 || op == 135 || op == 136;
+    if dreg < 16 && is_shift {
+        let left = tape[row + 1];
+        let right = tape[row + 2];
+        if tape[right] == 0 {
+            let wide = op >= 134;
+            let scalar = if op == 17 { 118u32 } else if op >= 124 { op - 18 } else { op };
+            let group = if scalar == 116 { 4u32 } else if scalar == 117 { 7u32 } else { 5u32 };
+            let cnt = u32_low(constant_bits_at(tape, right)) & (if wide { 63u32 } else { 31u32 });
+            if cnt != 0 && x86_home_of(tape, left) == dhome + 1 {
+                x86_shift_reg_imm(code, group, cnt, wide, dreg);
+                return true;
+            }
+        }
+        return false;
+    }
+    // 4. Direct in-place integer ALU (+, -, *, &, |, ^) on home.
+    let alu = (op >= 106 && op <= 108) || (op >= 113 && op <= 115) ||
+        (op >= 124 && op <= 126) || (op >= 131 && op <= 133);
+    if !alu { return false; }
+    let scalar = if op >= 124 { op - 18 } else { op };
+    let wide = is_wide(ty);
+    var left = tape[row + 1];
+    var right = tape[row + 2];
+    if native_commutative(op) {
+        let rhome_c = x86_home_of(tape, right);
+        if (tape[left] == 0 && tape[right] != 0) || rhome_c == dhome + 1 {
+            let sw = left; left = right; right = sw;
+        }
+    }
+    let lhome = x86_home_of(tape, left);
+    if lhome != dhome + 1 { return false; }
+    if tape[right] == 0 && scalar != 108 {
+        return x86_inplace_imm(code, scalar, constant_bits_at(tape, right), wide, dhome);
+    }
+    if dreg >= 16 { return false; }
+    let rhome = x86_home_of(tape, right);
+    if rhome == 0 || rhome - 1 >= 2147483648u32 { return false; }
+    x86_alu_reg_home(code, scalar, wide, dreg, rhome - 1)
+}
+
 fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, function: U32, module: Words) -> U32 {
     let local_fixups: Array<U32> = [];
     let fixups = &local_fixups;
@@ -2289,7 +2635,7 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
     let flags = runtime_flags(module);
     let debugging = debug_tape_enabled(tape);
     let full_debug = debugging && native_debug_full(module);
-    let forward_results = !freestanding_module(module) && !debug_tape_preserved(tape);
+    let forward_results = (!freestanding_module(module) || (!arm_target(code) && !rv_target(code))) && !debug_tape_preserved(tape);
     let exposed_call = module[function + 3] != 0 && exposed_needs_frame(module, function);
     let frame = !freestanding_module(module) && (exposed_call || call_requires_frame(module, function) ||
         runtime_uses_frame(module[function + 14] & 4294967294u32));
@@ -2316,9 +2662,14 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
         code[1] = code[1] | 8u32;
     } else if leaf_mode == 2 {
         homes = x86_assign_leaf_homes(tape, first_home, homes, fp_consts);
-        if arity <= 4 { code[1] = code[1] | 32u32; }
-        else { code[1] = code[1] | 64u32; }
-        if arity <= 1 { code[1] = code[1] | 16u32; }
+        if homes <= 4 && arity <= 4 && !debug_tape_preserved(tape) &&
+            (module[module_info(module) + 25] & 16) == 0 {
+            code[1] = code[1] | 8u32;
+        } else {
+            if arity <= 4 { code[1] = code[1] | 32u32; }
+            else { code[1] = code[1] | 64u32; }
+            if arity <= 1 { code[1] = code[1] | 16u32; }
+        }
     } else if leaf_mode == 1 {
         if arity <= 4 { code[1] = code[1] | 32u32; }
         else { code[1] = code[1] | 64u32; }
@@ -2339,7 +2690,7 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
         var ai = 0u32;
         while ai < actions.length {
             let arow = actions[ai];
-            tape[arow + 1] = tape[arow + 1] | 64u32;
+            if tape[arow] == 28 { tape[arow + 1] = tape[arow + 1] | 64u32; }
             ai = ai + 3;
         }
         var ski = 0u32;
@@ -2359,7 +2710,7 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
     let has_vectors = tape_has_live_vectors(tape);
     var has_vec_regs = false;
     var has_fp_xmm_regs = false;
-    let entry_probe = probes.length != 0 && probes[0] == tape[5];
+    let entry_probe = x86_has_probe_at(probes, tape[5]);
     let gp_homes_end = homes;
     if has_vectors {
         let options = (if arm_target(code) || rv_target(code) { 1u32 } else { 0u32 }) |
@@ -2372,7 +2723,7 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
             vi = vi + 1;
         }
     } else if !arm_target(code) && !rv_target(code) && !debug_tape_preserved(tape) && leaf_mode != 2 {
-        has_fp_xmm_regs = x86_assign_float_xmm_homes(tape, module, u32_pair(first_home, homes), frame || guarded || entry_probe);
+        has_fp_xmm_regs = x86_assign_float_xmm_homes(tape, module, u32_pair(first_home, homes), frame || guarded || entry_probe, actions);
     }
     var pti2 = 0u32;
     while pti2 < probes.length {
@@ -2521,12 +2872,24 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
                 } else if action_cursor < actions.length && actions[action_cursor] == row {
                     let action_info = u32_pair(actions[action_cursor + 1], actions[action_cursor + 2]);
                     action_cursor = action_cursor + 3;
-                    x86_emit_slot_fast(code, tape, row, probes, action_info, stubs);
+                    if x86_emit_slot_fast(code, tape, u32_pair(row, prior), probes, action_info, stubs) && forward_results {
+                        forwarded = row;
+                    }
                     hoist_handled = true;
                 }
             }
             if !hoist_handled {
                 if native_call_node(code, tape, row, fixups, module, prior) && forward_results { forwarded = row; }
+            }
+        }
+        else if (op == 12 || op == 13) && action_cursor < actions.length && actions[action_cursor] == row {
+            if opt_debug && full_debug && used != 0 && tape[row + 5] != 0 {
+                native_debug_opt_clobber(opt_locs, opt_watch_heads, tape[row + 5] + 1, code[0]);
+            }
+            let action_info = u32_pair(actions[action_cursor + 1], actions[action_cursor + 2]);
+            action_cursor = action_cursor + 3;
+            if x86_emit_slot_fast(code, tape, u32_pair(row, prior), probes, action_info, stubs) && forward_results {
+                forwarded = row;
             }
         }
         else if op == 56 { native_guard_failure(code, fixups, flags, tape[row + 1]); }
@@ -2564,16 +2927,14 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
             (pure_instruction(op) && (used != 0 || native_fp_effect(tape, row, op, target)) &&
             !fused_branch_compare(tape, row) && !fused_float_branch(tape, row, target)) {
             var inplace_done = false;
-            if !arm_target(code) && !rv_target(code) && used != 0 &&
-                (op == 106 || op == 107 || op == 124 || op == 125) &&
-                tape[row + 6] != 6 && tape[row + 5] != 0 {
-                let left = tape[row + 1];
-                let right = tape[row + 2];
-                let lhome = x86_home_of(tape, left);
-                if tape[right] == 0 && lhome != 0 && lhome - 1 == tape[row + 5] {
-                    let scalar = if op >= 124 { op - 18 } else { op };
-                    if opt_debug && full_debug { native_debug_opt_clobber(opt_locs, opt_watch_heads, tape[row + 5] + 1, code[0]); }
-                    inplace_done = x86_inplace_imm(code, scalar, constant_bits_at(tape, right), is_wide(tape[row + 6]), tape[row + 5]);
+            if !arm_target(code) && !rv_target(code) && used != 0 && tape[row + 5] != 0 {
+                if opt_debug && full_debug {
+                    // Only record debug clobber if direct op actually emits.
+                    let before_pc = code[0];
+                    inplace_done = x86_try_direct_op(code, tape, row, prior);
+                    if inplace_done { native_debug_opt_clobber(opt_locs, opt_watch_heads, tape[row + 5] + 1, before_pc); }
+                } else {
+                    inplace_done = x86_try_direct_op(code, tape, row, prior);
                 }
             }
             if !inplace_done {
@@ -2600,6 +2961,10 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
                         }
                     }
                 }
+            }
+            if probes.length != 0 && op == 8 && x86_has_probe_at(probes, row) {
+                x86_emit_slot_probes(code, tape, row, probes, fixups, flags);
+                forwarded = 0;
             }
         }
         else if prior != 0 && (op <= 3 || op == 5 || op == 27 || fused_branch_compare(tape, row) || fused_float_branch(tape, row, target)) { forwarded = prior; }
