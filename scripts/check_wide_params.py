@@ -8,11 +8,52 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
+
+from native_link import C_FLAGS, LINK_FLAGS, linux_objects
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "build" / "dewdrop-dew"
 DEW_CLI = ROOT / "dew"
 LINK_NATIVE = ROOT / "scripts" / "link_native.py"
+
+
+def check_x86_bool_abi(work: Path):
+    source = ROOT / "fixtures" / "x86-bool-abi.dew"
+    host = ROOT / "fixtures" / "x86-bool-abi.S"
+    obj = work / "x86-bool-abi.o"
+    executable = work / "x86-bool-abi"
+    with obj.open("wb") as output:
+        subprocess.run((COMPILER, "-Dtarget=x86_64", source), cwd=ROOT, stdout=output, check=True)
+
+    clang = shutil.which("clang")
+    cc = shutil.which("cc")
+    if not clang or not cc:
+        raise AssertionError("x86 Bool ABI check requires clang and cc")
+    args = SimpleNamespace(
+        runtime_dew=COMPILER,
+        runtime_bootstrap=None,
+        vectors_enabled="true",
+        compiler_host=False,
+        clang=clang,
+        native_debug_info="none",
+        debugger_host=False,
+        native_debug_inspect=False,
+    )
+    runtime_work = work / "bool-runtime"
+    runtime_work.mkdir()
+    runtime = linux_objects(args, runtime_work, "x86_64")
+    subprocess.run(
+        (cc, *C_FLAGS, "-march=x86-64", "-fuse-ld=bfd", *LINK_FLAGS,
+         *runtime, host, obj, "-o", executable),
+        cwd=ROOT,
+        check=True,
+    )
+    result = subprocess.run((executable,), capture_output=True)
+    assert result.returncode == 42, (
+        f"x86 Bool ABI normalization returned {result.returncode}, "
+        f"stdout={result.stdout!r}, stderr={result.stderr!r}"
+    )
 
 
 def build_and_run_native(work: Path, name: str, source: str, arch: str = "x86_64"):
@@ -92,6 +133,8 @@ def main() -> int:
                 f"Expected x86-64 spill warning (limit 6) for p{n}, got: {err!r}"
             )
             assert run_rc == exp, f"p{n} x86-64 returned {run_rc}, expected {exp}"
+
+        check_x86_bool_abi(work)
 
         # 2. Mixed types (I32, U64, F64, Bool, U8) + 9 floats (spilling FP too!) + struct return with 8 params
         mixed_src = """
