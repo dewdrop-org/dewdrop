@@ -95,6 +95,8 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
         files.append(CHECKED / "debug_wasm.dew")
     suffix = ".wasm" if host == "wasm" else ".o"
     options = [f"-Dtarget={target}", f"-Dvectors_enabled={args.vectors_enabled}"]
+    if host == "linux" and getattr(args, "compiler_host", False):
+        options.append("-Dcompiler_host=true")
     if host != "wasm":
         options.append(f"-Dos={host}")
     if tasks:
@@ -183,7 +185,8 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
         return [".balign 64", f".globl {symbol}", f"{symbol}:", f".zero {bytes}"]
 
     source = work / "checked-storage.S"
-    lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + 32),
+    scratch_spares = 40 if compiler_host and host == "linux" else 32
+    lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + scratch_spares),
              *zero("dd_checked_stats_buffer", 160),
              *zero("dd_fs_table", 2048),
              *zero("dd_tls_table", 1024)]

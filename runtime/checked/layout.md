@@ -32,8 +32,9 @@ in words, saturated at the largest U32 length.
 A root stores its U64 address at offset 0 and U32 count, stride, capacity,
 committed bytes, and reserved bytes at offsets 8, 12, 16, 20, and 24.
 
-The owner context ends at byte 339456. Linux places its two reusable scratch
-addresses and a count directly after that context. Wasm addresses stored in
+The owner context ends at byte 339456. Linux places two reusable scratch
+addresses and a count directly after that context. Linux compiler hosts place
+four addresses there and store the count at byte 339488. Wasm addresses stored in
 this layout refer to the runtime memory. Application roots use the linked
 root dispatch.
 
