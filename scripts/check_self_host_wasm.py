@@ -241,8 +241,10 @@ def check_native_branch_fusion(compiler, directory):
         )
         native_output(compiler, source, artifact, ("-Dtarget=x86_64", "-Dos=linux"))
         _, text = object_sections(artifact.read_bytes(), 62)[".text"]
-        # cmp rax,rcx immediately followed by the branch that skips the call.
-        assert bytes((0x48, 0x39, 0xC8, 0x0F, condition)) in text, f"unfused {ty} guard"
+        # A 64-bit register compare must feed the branch that skips the call.
+        # The allocator may keep the right operand in an extended register.
+        fused = rb"[\x48-\x4f][\x39\x3b][\xc0-\xff]\x0f" + bytes((condition,))
+        assert re.search(fused, text), f"unfused {ty} guard"
 
 
 def check_tape_dce(compiler, runner, directory):
