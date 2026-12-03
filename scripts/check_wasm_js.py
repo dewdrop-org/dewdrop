@@ -39,6 +39,16 @@ enum Chain {
     Link(I32, Chain)
 }
 
+struct ProtoField {
+    __proto__: U32
+}
+
+enum ProtoStatus {
+    Marked {
+        __proto__: U32
+    }
+}
+
 extern "./ext_math.mjs" {
     fn transform_point(label: String, p: Point) -> Status = "transformPoint"
     fn echo_bytes(data: [U8; 4]) -> [U8; 4] = "echoBytes"
@@ -157,6 +167,16 @@ pub fn will_trap(fail: Bool) -> U32 {
     assert(!fail);
     7
 }
+
+pub fn wrapper_name_collisions(Math: F32, Number: F64) -> F64 {
+    Number
+}
+
+pub fn bump_proto(value: ProtoField) -> ProtoField {
+    ProtoField::{ __proto__: value.__proto__ + 1u32 }
+}
+
+pub fn echo_proto_status(value: ProtoStatus) -> ProtoStatus { value }
 '''
 
 DYNAMIC_HOST_SOURCE = r'''
@@ -316,6 +336,17 @@ assert.throws(
   (err) => err instanceof app.DewTrapError,
 );
 
+// Wrapper parameters must not shadow globals used by generated conversions.
+assert.equal(app.wrapper_name_collisions(1.5, 2.5), 2.5);
+
+// User field names must remain ordinary own properties in hoisted objects.
+const proto = app.bump_proto({ ["__proto__"]: 41 });
+assert.equal(Object.hasOwn(proto, "__proto__"), true);
+assert.equal(proto["__proto__"], 42);
+const protoStatus = app.echo_proto_status({ tag: "Marked", ["__proto__"]: 42 });
+assert.equal(Object.hasOwn(protoStatus, "__proto__"), true);
+assert.equal(protoStatus["__proto__"], 42);
+
 // 13. Dynamic host imports + re-entrant JS -> Dew -> JS -> Dew calls
 let dynMod;
 dynMod = await instantiateDyn({
@@ -413,6 +444,17 @@ def main():
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         assert bad_rec_res.returncode != 0, "wasm32-js must reject unsupported Ref<Array<...>> behind recursive back-edge"
+        bad_tag = work / "bad_enum_tag.dew"
+        bad_tag.write_text(
+            "enum Tagged { Item { tag: U32 } }\n"
+            "export fn echo_tagged(value: Tagged) -> Tagged { value }\n",
+            encoding="utf-8",
+        )
+        bad_tag_res = subprocess.run(
+            [str(compiler), "-Dtarget=wasm32-js", str(bad_tag)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        assert bad_tag_res.returncode != 0, "wasm32-js must reject named enum fields that collide with its tag discriminator"
         pub_rec = work / "pub_recursive_abi.dew"
         pub_rec.write_text(
             "enum A { Bad(Ref<Array<U32>>); Next(B) }\n"
@@ -484,6 +526,33 @@ def main():
             cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         assert alias_res.returncode != 0, "link_wasm_js must reject js_out aliasing input module"
+
+        # 10. An export named `then` would make instantiate()'s result a thenable
+        # and prevent its Promise from ever resolving.
+        then_src = work / "then_export.dew"
+        then_src.write_text("pub fn then(value: U32) -> U32 { value + 1u32 }\n", encoding="utf-8")
+        then_res = subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+             "--compiler", str(compiler), "-o", str(work / "then.mjs"), str(then_src)],
+            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        assert then_res.returncode != 0, "wasm32-js must reject exports that make instantiate() return a thenable"
+        assert b"export name 'then' is reserved" in then_res.stderr, then_res.stderr
+
+        # 11. User externs must not overwrite the runtime's trap import namespace.
+        namespace_src = work / "reserved_namespace.dew"
+        namespace_src.write_text(
+            'extern "__dew_js" { fn user(value: U32) -> U32 = "user" }\n'
+            "pub fn call_user(value: U32) -> U32 { user(value) }\n",
+            encoding="utf-8",
+        )
+        namespace_res = subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+             "--compiler", str(compiler), "-o", str(work / "namespace.mjs"), str(namespace_src)],
+            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        assert namespace_res.returncode != 0, "wasm32-js must reject its internal extern namespace"
+        assert b"extern namespace '__dew_js' is reserved" in namespace_res.stderr, namespace_res.stderr
 
 
 if __name__ == "__main__":

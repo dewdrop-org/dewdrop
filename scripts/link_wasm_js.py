@@ -219,11 +219,16 @@ def js_ident(name, fallback="arg", reserved=JS_RESERVED):
     return cleaned or fallback
 
 
+def js_object_key(name):
+    # Computed keys keep "__proto__" as an ordinary own data property.
+    return f"[{json.dumps(name)}]"
+
+
 JS_WRAPPER_RESERVED = frozenset({
     "rt", "bytesTop", "__saved", "__bytesMark", "__failed", "__dest", "__raw", "__out",
     "__allocBytes", "__utf8Dec", "__utf8Enc", "__hoistString", "__lowerString",
     "__hoistFixedBytes", "__lowerFixedBytes", "BigInt", "DewTrapError", "TypeError",
-    "Uint8Array", "DataView", "ArrayBuffer", "Object",
+    "Uint8Array", "DataView", "ArrayBuffer", "Object", "Math", "Number",
 })
 
 
@@ -685,7 +690,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
             js.append("  }")
             js.append(f"  function __hoist_t{tid}(handle, base) {{")
             props = ", ".join(
-                f"{json.dumps(f['name'])}: {emit_hoist_word(f['type'], 'handle', 'base + ' + str(f['slot']), indirect=f['indirect'])}"
+                f"{js_object_key(f['name'])}: {emit_hoist_word(f['type'], 'handle', 'base + ' + str(f['slot']), indirect=f['indirect'])}"
                 for f in tdef["fields"]
             )
             js.append(f"    return {{ {props} }};")
@@ -739,7 +744,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
                         js.append(f"      case {v['tag']}: return {{ tag: {json.dumps(v['name'])}, values: [{vals}] }};")
                 else:
                     props = ", ".join(
-                        f"{json.dumps(f['name'])}: {emit_hoist_word(f['type'], 'handle', 'base + ' + str(f['slot']), indirect=f['indirect'])}"
+                        f"{js_object_key(f['name'])}: {emit_hoist_word(f['type'], 'handle', 'base + ' + str(f['slot']), indirect=f['indirect'])}"
                         for f in v["fields"]
                     )
                     js.append(f"      case {v['tag']}: return {{ tag: {json.dumps(v['name'])}, {props} }};")
@@ -964,6 +969,8 @@ def resolve_output_paths(output_arg):
 def link_js(args):
     app = args.module.read_bytes()
     abi = parse_js_abi(app)
+    if any(imp["module"] == "__dew_js" for imp in abi["imports"]):
+        raise ValueError("extern namespace '__dew_js' is reserved by the wasm32-js runtime")
     wasm_out, js_out, dts_out = resolve_output_paths(args.output)
     providers, _ = resolve_providers(app, args)
     protected_inputs = (
@@ -979,6 +986,8 @@ def link_js(args):
 
     user_exports = {e["name"] for e in abi["exports"]}
     for name in user_exports:
+        if name == "then":
+            raise ValueError("export name 'then' is reserved because instantiate() returns a Promise")
         if name.startswith("__dew_js_") or name in ("memory", "$bytes", "$scratch", "$arena"):
             raise ValueError(f"export name {name!r} is reserved by the wasm32-js runtime")
 
