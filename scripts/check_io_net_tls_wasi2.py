@@ -49,7 +49,7 @@ def tls_server(work: Path):
 
         def serve():
             served = 0
-            while not stop.is_set() and served < 6:
+            while not stop.is_set() and served < 9:
                 try:
                     peer, _ = raw_listener.accept()
                 except socket.timeout:
@@ -76,6 +76,24 @@ def tls_server(work: Path):
                                     b"Content-Length: 20\r\n"
                                     b"Connection: close\r\n\r\n"
                                     b"short"
+                                )
+                            elif b"GET /bad-status" in data:
+                                resp = b"HTTP/xxx 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            elif b"GET /conflicting-framing" in data:
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n"
+                                    b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                                    b"1\r\nx\r\n0\r\n\r\n"
+                                )
+                            elif b"GET /invalid-transfer-coding" in data:
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n"
+                                    b"Connection: close\r\n\r\n1\r\nx\r\n0\r\n\r\n"
+                                )
+                            elif b"GET /interim" in data:
+                                resp = (
+                                    b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal"
                                 )
                             elif b"GET /hello" in data:
                                 body = b"hello-over-tls"
