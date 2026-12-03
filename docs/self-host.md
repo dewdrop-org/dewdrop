@@ -1,6 +1,6 @@
 # Dew self-hosted compiler
 
-The 40-file implementation under `self_host/` compiles Dew to WebAssembly
+The implementation under `self_host/` compiles Dew to WebAssembly
 (`wasm32-wasi`, `wasm32-unknown`, `wasm32-js`) and to relocatable x86-64,
 AArch64, and RV64 ELF64 objects. The bootstrap compiler, built with unchanged
 Goose, generates the first native executable. Dew then compiles its full source
@@ -78,6 +78,35 @@ process. The [migration performance record](runtime-migration.md#performance-mea
 The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
 16,384 input-dependent public routines and records raw wall-time and peak-RSS
 samples for both Wasm and x86-64 emission.
+
+## Native register diagnostics
+
+Both options are off by default. They run while the self-hosted compiler emits
+native code and send diagnostics to stderr. Successful compilations emit the
+same object bytes with either option enabled.
+
+- `-Dclobber=true` checks x86-64 register assignments for overlapping live
+  values in general-purpose and XMM registers and for values left in
+  caller-saved registers across calls. A violation names the register and
+  gives the function location. The compiler exits with status `1` before
+  writing the object.
+- `-Dspills=true` warns on x86-64, AArch64, and RV64 when a function emits at
+  least 16 stack-home loads and stores combined. The warning gives both
+  static access counts. An x86 read-modify-write counts as one load and
+  one store. The counts exclude the prologue, register saves and restores,
+  and temporary stack traffic for passing arguments or shuffling values.
+  A count of `4095+` is a lower bound. The compiler still writes the object.
+
+After `just self-host`, run both checks from the repository root.
+
+```sh
+./dew -Dtarget=x86_64 -Dclobber=true -Dspills=true \
+  fixtures/simd-loops.dew > build/simd-loops.o
+```
+
+The spill warning for `main` appears on stderr, and the object goes to
+`build/simd-loops.o`. Run `just check-clobber` and `just check-spills` to
+verify the diagnostics and compare object bytes.
 
 ## Package sources
 
