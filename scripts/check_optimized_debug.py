@@ -42,6 +42,52 @@ def compile_release_object(compiler, kind, arch, mode, sources, tmp):
     return res.stdout
 
 
+def check_view_loop_identity(compiler, work):
+    source = work / "checked-view-loop.dew"
+    # At this body size, adding debug rows crosses the hoist's raw tape limit.
+    extra_reads = 170
+    length, rounds = 4096, 512
+    checksum = ((extra_reads + 1) * length * (length + 1) // 2
+                + length * extra_reads * (extra_reads + 1) // 2) * rounds
+    checksum &= 0xffffffff
+    reads = "".join(f"        sum = sum + {index + 1}u32 + view[i];\n" for index in range(extra_reads))
+    source.write_text(f"""fn scan(view: Ref<Array<U32>>) -> U32 {{
+    var i = 0u32;
+    var sum = 0u32;
+    while i < view.length {{
+        sum = sum + view[i];
+{reads}        i = i + 1;
+    }}
+    sum
+}}
+
+fn repeat_scans(length: U32, rounds: U32) -> U32 {{
+    let data: Array<U32> = [];
+    var i = 0u32;
+    while i < length {{
+        data.push(i + 1);
+        i = i + 1;
+    }}
+    let view = &data;
+    var pass = 0u32;
+    var checksum = 0u32;
+    while pass < rounds {{
+        checksum = checksum + scan(view);
+        pass = pass + 1;
+    }}
+    checksum
+}}
+
+pub fn main() -> U32 {{ assert(repeat_scans({length}, {rounds}) == {checksum}); 0 }}
+""", encoding="utf-8")
+    for arch in ("x86_64", "aarch64", "riscv64"):
+        base = section_map(compile_release_object(compiler, "dew", arch, "none", (source,), work))
+        for mode in ("line", "full"):
+            debug = section_map(compile_release_object(compiler, "dew", arch, mode, (source,), work))
+            if debug != base:
+                raise AssertionError(f"checked-view loop {arch} --debug-info={mode} changed release code")
+
+
 def check_code_identity(bootstrap, dew_compiler, dwarfdump):
     fixtures = sorted({
         ROOT / "fixtures" / "simd-loops.dew",
@@ -52,6 +98,7 @@ def check_code_identity(bootstrap, dew_compiler, dwarfdump):
     })
     with tempfile.TemporaryDirectory(prefix="dew-p8-identity-") as directory:
         work = Path(directory)
+        check_view_loop_identity(dew_compiler, work)
         counts = {}
         for kind, compiler, archs in (("bootstrap", bootstrap, ("x86_64", "aarch64", "riscv64")),
                                       ("dew", dew_compiler, ("x86_64", "aarch64", "riscv64"))):
