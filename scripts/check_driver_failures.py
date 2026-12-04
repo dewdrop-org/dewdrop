@@ -16,6 +16,7 @@ class CommandExit(Exception):
 
 
 SOURCE = b"pub fn main() -> U32 { 42 }\n"
+BAD_SOURCE = b"pub fn main() -> U32 {\n    let x = nope\n    x\n}\n"
 
 
 def verify_native(compiler):
@@ -39,8 +40,10 @@ def verify_wasi(engine, module, mode):
     linker = wasmtime.Linker(engine)
     output = {1: bytearray(), 2: bytearray()}
     reads = []
+    opened = []
     closed = []
     process_args = b"dewdrop\0probe.dew\0"
+    contents = BAD_SOURCE if mode == "compile-error" else SOURCE
 
     def number(caller, position, value, width=4):
         caller["memory"].write(caller, value.to_bytes(width, "little"), position)
@@ -69,23 +72,25 @@ def verify_wasi(engine, module, mode):
     def path_open(caller, directory, lookup, path, count, flags, rights, inherit, fd_flags, result):
         assert (directory, lookup, flags, rights, inherit, fd_flags) == (3, 1, 0, 2097158, 0, 0)
         assert caller["memory"].read(caller, path, path + count) == b"probe.dew"
-        number(caller, result, 4)
+        fd = 4 + len(opened)
+        opened.append(fd)
+        number(caller, result, fd)
         return 0
 
     def stat(caller, fd, result):
         assert fd == 4
         caller["memory"].write(caller, b"\0" * 64, result)
         number(caller, result + 16, 4, 1)
-        number(caller, result + 32, len(SOURCE), 8)
+        number(caller, result + 32, len(contents), 8)
         return 0
 
     def pread(caller, fd, vector, count, offset, received):
-        assert fd == 4 and count == 1
-        reads.append(offset)
+        assert fd in opened and count == 1
+        reads.append((fd, offset))
         if len(reads) == 1:
             return 27
         size = read_number(caller, vector + 4)
-        part = b"" if mode == "short-read" else SOURCE[offset:offset + min(size, 3)]
+        part = b"" if mode == "short-read" else contents[offset:offset + min(size, 3)]
         caller["memory"].write(caller, part, read_number(caller, vector))
         number(caller, received, len(part))
         return 0
@@ -121,7 +126,7 @@ def verify_wasi(engine, module, mode):
         status = stop.status
     else:
         raise AssertionError("WASI compiler did not exit")
-    assert reads[:2] == [0, 0]
+    assert [offset for _, offset in reads[:2]] == [0, 0]
     if mode == "short-read":
         assert (status, output[1], output[2], closed) == (
             2, b"", b"dewdrop: could not read the input window\n", [],
@@ -130,6 +135,18 @@ def verify_wasi(engine, module, mode):
         assert (status, output[1], output[2], closed) == (
             2, b"", b"dewdrop: could not write the artifact\n", [4],
         )
+    elif mode == "compile-error":
+        expected = (
+            b"dewdrop: unsupported or invalid source\n"
+            b" --> probe.dew:2:13\n"
+            b"  |\n"
+            b"2 |     let x = nope\n"
+            b"  |             ^\n"
+        )
+        assert (status, output[1], output[2], opened, closed) == (
+            1, b"", expected, [4, 5], [5, 4],
+        ), (status, output[1], output[2], opened, closed)
+        assert any(fd == 5 for fd, _ in reads)
     else:
         assert status == 0 and output[1].startswith(b"\0asm") and not output[2] and closed == [4]
 
@@ -147,9 +164,9 @@ def main():
     config.wasm_multi_memory = True
     engine = wasmtime.Engine(config)
     module = wasmtime.Module.from_file(engine, args.wasi)
-    for mode in ("success", "output-failure", "short-read"):
+    for mode in ("success", "output-failure", "short-read", "compile-error"):
         verify_wasi(engine, module, mode)
-    print("Compiler host verified for interrupted reads, partial transfers, short reads and output failure")
+    print("Compiler host verified for interrupted reads, partial transfers, short reads, diagnostics and output failure")
 
 
 if __name__ == "__main__":

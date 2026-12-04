@@ -162,7 +162,13 @@ def check_source_files(directory, compile_files, targets):
     )
     for sources, expected_status, message, location in failures:
         status, artifact, diagnostic = compile_files(sources, "wasm32-wasi")
-        if status != expected_status or artifact or message not in diagnostic or not diagnostic.endswith(location + b"\n"):
+        location_ok = (
+            diagnostic.endswith(location + b"\n")
+            if expected_status == 2
+            else bool(re.search(rb"--> [^\n]*" + re.escape(location) + rb":\d+:\d+\n", diagnostic))
+            and b"^\n" in diagnostic
+        )
+        if status != expected_status or artifact or message not in diagnostic or not location_ok:
             raise RuntimeError(f"{location!r}: expected source diagnostic, status {status}, {diagnostic!r}")
 
 
@@ -751,10 +757,17 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
         def check_rejected(job):
             index, name, source, marker, arguments = job
             rejected = directory / (name + ".dew")
-            expected_position = f"byte {source.index(marker)}\n".encode() if marker else rb"byte \d+\n"
+            if marker:
+                prefix = source[:source.index(marker)]
+                line = prefix.count("\n") + 1
+                col = len(prefix.rsplit("\n", 1)[-1]) + 1
+                expected_position = re.escape(f"--> <stdin>:{line}:{col}\n").encode()
+            else:
+                expected_position = rb"--> <stdin>:\d+:\d+\n"
             out_path = Path(tmp) / f"rejected-{index}-{abs(hash(arguments))}.out"
             status, _, _, diagnostic = run((*launcher, compiler, *arguments), rejected, out_path, monitor)
-            if status != 1 or out_path.stat().st_size or not re.search(expected_position, diagnostic):
+            if (status != 1 or out_path.stat().st_size or not re.search(expected_position, diagnostic)
+                    or b"^\n" not in diagnostic):
                 raise RuntimeError(f"{name} {arguments}: invalid module produced status {status} and {diagnostic!r}")
 
         workers = min(4, max(1, os.cpu_count() or 2))

@@ -187,6 +187,9 @@ check-clobber: self-host
 check-spills: self-host
     {{ quote(PYTHON) }} scripts/check_register_spills.py {{ quote(SELF_HOST_EXE) }}
 
+check-diagnostics: self-host
+    {{ quote(PYTHON) }} scripts/check_diagnostics.py --compiler {{ quote(SELF_HOST_EXE) }}
+
 check-scoped-tasks: self-host
     {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} {{ wine_arg }}
 

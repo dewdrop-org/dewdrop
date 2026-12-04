@@ -107,10 +107,16 @@ def check_fixtures(compiler, fixtures, runner, directory):
                 raise RuntimeError(f"{name}: {compiler_name} compiler produced main() == {actual}, expected {expected}")
     for name, (text, marker) in REJECTED.items():
         status, _ = runner(fixtures / f"{name}.dew", artifact, diagnostic)
-        position = str(text.index(marker)) if marker else r"\d+"
-        expected = f"byte {position}" + re.escape(f" in {name}.dew\n")
-        if status != 1 or artifact.stat().st_size or not re.search(expected, diagnostic.read_text()):
-            raise RuntimeError(f"{name}: expected a source diagnostic, status {status}, {diagnostic.read_text()}")
+        if marker:
+            prefix = text[:text.index(marker)]
+            line = prefix.count("\n") + 1
+            col = len(prefix.rsplit("\n", 1)[-1]) + 1
+            expected = r"--> [^\n]*" + re.escape(f"{name}.dew:{line}:{col}\n")
+        else:
+            expected = r"--> [^\n]*" + re.escape(f"{name}.dew:") + r"\d+:\d+\n"
+        output_text = diagnostic.read_text()
+        if status != 1 or artifact.stat().st_size or not re.search(expected, output_text) or "^\n" not in output_text:
+            raise RuntimeError(f"{name}: expected a source diagnostic, status {status}, {output_text}")
 
     match_source = directory / "match.dew"
     match_reference = directory / "match-reference.wasm"
