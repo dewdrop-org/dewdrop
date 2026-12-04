@@ -84,6 +84,7 @@ SUITES = [
             "stdlib/sort.dew",
             "stdlib/fast_sort.dew",
             "stdlib/swar.dew",
+            "stdlib/buffers.dew",
         ],
     },
     {
