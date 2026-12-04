@@ -126,6 +126,7 @@ Types: `type ByteBuffer = Array<U8>`, `type StringBuilder = Array<U8>`.
 | `buffer_len` | `(buffer: Ref<Array<U8>>) -> U32` | Current byte length |
 | `buffer_reserve` | `(buffer: Ref<Array<U8>>, capacity: U32) -> Bool` | Pre-reserves capacity in runtime storage |
 | `buffer_push` | `(buffer: Ref<Array<U8>>, byte: U8) -> U32` | Appends one byte |
+| `buffer_append_zeros` | `(buffer: Ref<Array<U8>>, count: U32) -> U32` | Appends `count` zero-filled bytes and returns the new length |
 | `buffer_append` | `(buffer: Ref<Array<U8>>, input: Ref<Array<U8>>) -> U32` | Safe even for self-append (`buffer_append(&b, &b)`) |
 | `builder_new` | `() -> StringBuilder` | Empty UTF-8 string builder |
 | `builder_append` | `(builder: Ref<Array<U8>>, text: String) -> U32` | Appends a `String` |

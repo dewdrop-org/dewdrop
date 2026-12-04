@@ -48,7 +48,7 @@ SUITES = [
         "id": "02_int_crypto",
         "paired": ["sieve", "sha256", "chacha20", "fft"],
         "title": "Integer, Cryptography, Bitwise & DSP",
-        "dew_stdlib": ["stdlib/swar.dew"],
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
     },
     {
         "id": "03_parsing_codecs",

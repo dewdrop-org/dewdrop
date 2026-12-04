@@ -84,7 +84,7 @@ MUTATION_ENTRIES = (
     "dd_set64", "dd_push64", "dd_borrow_array", "dd_array_ref", "dd_view_set", "dd_view_set64",
     "dd_view_push", "dd_view_push64", "dd_ref_set", "dd_ref_set64", "dd_reserve", "dd_emit",
     "dd_code_alloc", "dd_code_write_stub", "dd_code_publish", "dd_code_unlease", "dd_code_release",
-    "ds_bytes_reserve", "ds_base64_encode", "ds_base64_decode", "ds_hex_encode", "ds_hex_decode",
+    "ds_bytes_reserve", "ds_bytes_append_zeros", "ds_base64_encode", "ds_base64_decode", "ds_hex_encode", "ds_hex_decode",
     "ds_file_read", "ds_json_scan", "ds_json_compact", "ds_json_string", "ds_json_quote",
     "ds_url_parse", "ds_time_iso", "ds_tcp_read", "ds_http_request",
     "ds_compiler_append_code", "ds_compiler_copy_words", "ds_compiler_append_tape_row",
