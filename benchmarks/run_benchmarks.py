@@ -116,7 +116,7 @@ SUITES = [
         "id": "09_dp_search",
         "paired": ["knapsack_dp", "edit_distance", "nqueens_bt", "astar_grid"],
         "title": "Dynamic Programming, Bit-Parallel Strings, Backtracking & Pathfinding",
-        "dew_stdlib": ["stdlib/swar.dew"],
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/heap.dew"],
     },
 ]
 
