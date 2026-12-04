@@ -111,7 +111,7 @@ SUITES = [
         "id": "08_codecs_hashing",
         "paired": ["crc32", "xxhash64", "varint_codec", "utf8_count"],
         "title": "Checksums, Streaming Hashing, Varints & UTF-8",
-        "dew_stdlib": ["stdlib/swar.dew"],
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
     },
     {
         "id": "09_dp_search",

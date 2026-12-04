@@ -134,7 +134,7 @@ UTF-8. Use `json_quote` to append a JSON string literal from UTF-8 bytes.
 reserve capacity, append, or push bytes. `builder_append` adds a `String`.
 `builder_finish` validates UTF-8 and appends a copy to the destination
 `Array<U8>`. The resulting bytes have the destination's lifetime. Dew's
-immutable `String` remains the type of string literals.
+immutable `String` remains the type of string literals. `buffer_ascii_prefix` counts consecutive ASCII bytes from a given byte index.
 
 `files.dew` supports Linux paths and paths relative to WASI Preview 1's first
 preopened directory. `read_file(path, &output, limit)` appends up to the
