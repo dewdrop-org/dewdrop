@@ -298,8 +298,10 @@ recursive fn read_pattern(value: i64, reject: i64, scope: i64, shared_tag: i64 =
     }
     let identifier = name();
     if wildcard_token(identifier) { return -2; }
-    let cid = const_named(identifier);
-    if cid >= 0 && (integer_type(ty) || ty == Bool) {
+    let first_byte = source_byte(identifier);
+    if (integer_type(ty) || ty == Bool) && first_byte >= 'A' && first_byte <= 'Z' {
+        let cid = const_named(identifier);
+        if cid < 0 { fail(identifier, "unknown constant in match pattern"); }
         let cdecl = const_decls[cid];
         if cdecl.ty != ty { fail(identifier, "constant pattern type mismatch"); }
         let literal = scalar_constant(cdecl.ty, cdecl.bits, identifier);

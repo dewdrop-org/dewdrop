@@ -438,9 +438,35 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1, for
     }
 }
 
+fn valid_const_name(word: const u8[:]) -> bool {
+    if word.len == 0 || word[0] < 'A' || word[0] > 'Z' { return false; }
+    var has_lower = false;
+    var has_underscore = false;
+    var prev_underscore = false;
+    for i in 1..word.len {
+        let c = word[i];
+        if c >= 'a' && c <= 'z' {
+            has_lower = true;
+            prev_underscore = false;
+        } else if c == '_' {
+            if prev_underscore { return false; }
+            has_underscore = true;
+            prev_underscore = true;
+        } else if (c >= 'A' && c <= 'Z') || digit(c) {
+            prev_underscore = false;
+        } else {
+            return false;
+        }
+    }
+    return !prev_underscore && !(has_lower && has_underscore);
+}
+
 fn read_const_declaration() {
     let token = name();
     check_top_name(token);
+    if !valid_const_name(spelling(token)) {
+        fail(token, "constant names must use SCREAMING_CASE or PascalCase");
+    }
     var type_syntax = -1;
     if accept(":") { type_syntax = read_type(); }
     expect("=");

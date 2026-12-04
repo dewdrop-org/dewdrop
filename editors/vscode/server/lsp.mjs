@@ -49,6 +49,7 @@ const DIAGNOSTIC_MESSAGES = {
   14: ['E014', 'Unsupported scalar type (Dew supports U8, I32, U32, I64, U64, F32, F64, Bool, Unit)'],
   15: ['W001', 'Too many arguments for your chosen target will cause function arguments to spill. Please consider using up to 6 parameters for this function.'],
   16: ['E015', 'Functions support at most 32 parameters'],
+  17: ['E016', 'Constant names must use SCREAMING_CASE or PascalCase (starting with A-Z)'],
 };
 
 const BUILTIN_COMPLETIONS = {
