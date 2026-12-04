@@ -115,6 +115,7 @@ fn pack_bytes_s3(src: Ref<Array<U8>>, dst: Ref<Array<U64>>) -> Unit {
         let _ = dst.push(u32_pair(lo, hi));
         i = i + 8u32;
     }
+    // Four extra words make a final unaligned 32-byte vector load readable.
     let _ = dst.push(0u64);
     let _ = dst.push(0u64);
     let _ = dst.push(0u64);
@@ -148,17 +149,15 @@ fn fnv_packed_len(b: Ref<Array<U64>>, n: U32) -> U64 {
     h
 }
 
-// Optimized JSON in Dewdrop: single-pass LUT-classified streaming scanner with zero-bounds-check AVX2 string scan.
+// Classify tokens with a byte table and scan strings 32 bytes at a time.
 fn bench_json_optimized(buf: Ref<Array<U64>>, n: U32, jcls: Ref<Array<U32>>) -> U64 {
     if jcls.length < 256u32 { return 0u64; }
-    if buf.length < 32776u32 { return 0u64; }
-    if n > 262144u32 { return 0u64; }
     let vq: U8x32 = simd_splat(34u8);
     let vb: U8x32 = simd_splat(92u8);
     var chk = 0u64;
     var i = 0u32;
     while i < n {
-        let cls = jcls[u32_from_u8(packed_get_u8(buf, i & 262143u32))];
+        let cls = jcls[u32_from_u8(packed_get_u8(buf, i))];
         if cls == 0u32 {
             i = i + 1u32;
             continue;
@@ -170,14 +169,14 @@ fn bench_json_optimized(buf: Ref<Array<U64>>, n: U32, jcls: Ref<Array<U32>>) -> 
         } else if cls == 5u32 {
             i = i + 1u32;
             while i < n {
-                let chunk: U8x32 = simd_load_u8x32(buf, i & 262143u32);
+                let chunk: U8x32 = simd_load_u8x32(buf, i);
                 let mask = simd_movemask(simd_or(simd_cmpeq(chunk, vq), simd_cmpeq(chunk, vb)));
                 if mask == 0u32 {
                     i = i + 32u32;
                 } else {
                     i = i + swar64_ctz(u32_pair(mask, 0));
                     if i >= n { i = n; break; }
-                    let sc = packed_get_u8(buf, i & 262143u32);
+                    let sc = packed_get_u8(buf, i);
                     if sc == 34u8 { i = i + 1u32; break; }
                     i = i + 2u32;
                 }
@@ -186,7 +185,7 @@ fn bench_json_optimized(buf: Ref<Array<U64>>, n: U32, jcls: Ref<Array<U32>>) -> 
         } else if cls == 6u32 {
             i = i + 1u32;
             while i < n {
-                let nc = jcls[u32_from_u8(packed_get_u8(buf, i & 262143u32))];
+                let nc = jcls[u32_from_u8(packed_get_u8(buf, i))];
                 if nc == 6u32 || nc == 7u32 { i = i + 1u32; } else { break; }
             }
             chk = chk * 1315423911u64 + 6000018u64 + u32_pair(start, 0) * 31u64 + u32_pair(i, 0);
@@ -255,89 +254,54 @@ fn bench_csv_idiomatic(buf: Ref<Array<U8>>) -> U64 {
     sum
 }
 
-// Optimized CSV in Dewdrop: zero-bounds-check packed U64 register-word digit parser + AVX2 quote scan.
+// Reduce eight little-endian decimal digits to pairs, then groups of four.
+fn csv_eight_digits(word: U64) -> U64 {
+    let digits = word & 0x0f0f0f0f0f0f0f0fu64;
+    let pairs = ((digits * 2561u64) >> 8u64) & 0x00ff00ff00ff00ffu64;
+    let quads = ((pairs * 6553601u64) >> 16u64) & 0x0000ffff0000ffffu64;
+    (quads * 42949672960001u64) >> 32u64
+}
+
 fn bench_csv_optimized(buf: Ref<Array<U64>>, n: U32) -> U64 {
-    if buf.length < 131080u32 { return 0u64; }
-    if n > 1048576u32 { return 0u64; }
-    let vq: U8x32 = simd_splat(34u8);
+    let quote: U8x32 = simd_splat(34u8);
     var sum = 0u64;
     var i = 0u32;
     while i < n {
-        // Col 0: int before ',' (loaded in 1 U64)
-        var w = packed_get_u64(buf, i & 1048575u32);
-        var v0 = (u32_low(w) & 255u32) - 48u32;
-        w = w >> 8u64;
-        i = i + 1u32;
-        while true {
-            let c = u32_low(w) & 255u32;
+        let word = packed_get_u64(buf, i);
+        if (word & 255u64) == 34u64 {
             i = i + 1u32;
-            if c == 44u32 { break; }
-            v0 = v0 * 10u32 + (c - 48u32);
-            w = w >> 8u64;
-        }
-        // Col 1: int before ',' (always 4 digits in 1000..1899, general loop on 1 U64)
-        w = packed_get_u64(buf, i & 1048575u32);
-        var v1 = (u32_low(w) & 255u32) - 48u32;
-        w = w >> 8u64;
-        i = i + 1u32;
-        while true {
-            let c = u32_low(w) & 255u32;
-            i = i + 1u32;
-            if c == 44u32 { break; }
-            v1 = v1 * 10u32 + (c - 48u32);
-            w = w >> 8u64;
-        }
-        // Col 2: quoted string — AVX2 scan for closing '"'
-        i = i + 1u32; // skip '"'
-        let s0 = i;
-        while true {
-            let chunk: U8x32 = simd_load_u8x32(buf, i & 1048575u32);
-            let mask = simd_movemask(simd_cmpeq(chunk, vq));
-            if mask != 0u32 {
-                i = i + swar64_ctz(u32_pair(mask, 0));
-                break;
+            let start = i;
+            while n - i >= 32u32 {
+                let mask = simd_movemask(simd_cmpeq(simd_load_u8x32(buf, i), quote));
+                if mask != 0u32 { i = i + swar64_ctz(u32_pair(mask, 0)); break; }
+                i = i + 32u32;
             }
-            i = i + 32u32;
+            while i < n && packed_get_u8(buf, i) != 34u8 { i = i + 1u32; }
+            sum = sum + u32_pair(i - start, 0);
+            if i < n { i = i + 1u32; }
+        } else {
+            // Comma, newline and zero padding are all below ASCII '0'.
+            let stops = (word - 0x3030303030303030u64) & 0x8080808080808080u64;
+            if stops != 0u64 {
+                let digits = swar64_ctz(stops) >> 3u32;
+                if digits != 0u32 {
+                    let shift = u32_pair((8u32 - digits) << 3u32, 0);
+                    sum = sum + csv_eight_digits(word << shift);
+                    i = i + digits;
+                }
+            } else {
+                var value = csv_eight_digits(word);
+                i = i + 8u32;
+                while i < n {
+                    let digit = u32_from_u8(packed_get_u8(buf, i)) - 48u32;
+                    if digit > 9u32 { break; }
+                    value = value * 10u64 + u32_pair(digit, 0);
+                    i = i + 1u32;
+                }
+                sum = sum + value;
+            }
         }
-        let slen = i - s0;
-        i = i + 2u32; // skip '",'
-        // Col 3: int before ','
-        w = packed_get_u64(buf, i & 1048575u32);
-        var v3 = (u32_low(w) & 255u32) - 48u32;
-        w = w >> 8u64;
-        i = i + 1u32;
-        while true {
-            let c = u32_low(w) & 255u32;
-            i = i + 1u32;
-            if c == 44u32 { break; }
-            v3 = v3 * 10u32 + (c - 48u32);
-            w = w >> 8u64;
-        }
-        // Col 4: int before ','
-        w = packed_get_u64(buf, i & 1048575u32);
-        var v4 = (u32_low(w) & 255u32) - 48u32;
-        w = w >> 8u64;
-        i = i + 1u32;
-        while true {
-            let c = u32_low(w) & 255u32;
-            i = i + 1u32;
-            if c == 44u32 { break; }
-            v4 = v4 * 10u32 + (c - 48u32);
-            w = w >> 8u64;
-        }
-        // Col 5: int before '\n'
-        w = packed_get_u64(buf, i & 1048575u32);
-        var v5 = (u32_low(w) & 255u32) - 48u32;
-        w = w >> 8u64;
-        i = i + 1u32;
-        while true {
-            let c = u32_low(w) & 255u32;
-            i = i + 1u32;
-            if c == 10u32 { break; }
-            v5 = v5 * 10u32 + (c - 48u32);
-            w = w >> 8u64;
-        }
-        sum = sum + u32_pair(v0 + v1 + slen + v3 + v4 + v5, 0);
+        if i < n { i = i + 1u32; }
     }
     sum
 }
@@ -832,82 +796,60 @@ fn bench_expr_idiomatic(s: Ref<Array<U8>>) -> U64 {
     io_nonneg_to_u64(sum)
 }
 
-fn apply_op_dew(vals: Ref<Array<I64>>, vp: U32, op: U32) -> U32 {
-    let r = vals[vp - 1u32];
-    let l = vals[vp - 2u32];
-    let res = if op == 43u32 { l + r } else if op == 45u32 { l - r } else if op == 42u32 { l * r } else { l / r };
-    vals[vp - 2u32] = res;
-    vp - 1u32
+fn expr_binary(left: I64, right: I64, op: U32) -> I64 {
+    if op == 43u32 { left + right } else if op == 45u32 { left - right }
+    else if op == 42u32 { left * right } else { left / right }
 }
 
-// Optimized Expression Evaluator: zero-bounds-check packed U64 input + register-packed U64 operator stack + inline precedence.
+// Iterative shunting-yard evaluation. The checked stacks grow with expression depth.
 fn bench_expr_optimized(buf: Ref<Array<U64>>, n: U32, vals: Ref<Array<I64>>) -> U64 {
-    if buf.length < 32776u32 { return 0u64; }
-    if vals.length < 32u32 { return 0u64; }
-    if n > 262144u32 { return 0u64; }
+    let operators: Array<U32> = [];
     var sum = 0i64;
     var i = 0u32;
     while i < n {
         var vp = 0u32;
-        var op_stk = 0u64; // 8-bit opcodes packed in a single GP register (0 = empty)
+        var depth = 0u32;
+        var top = 0u32;
         while i < n {
-            let c = u32_from_u8(packed_get_u8(buf, i & 262143u32));
+            let c = u32_from_u8(packed_get_u8(buf, i));
             if c == 10u32 { break; }
-            if c >= 48u32 {
-                var v = c - 48u32;
-                i = i + 1u32;
-                let c2 = u32_from_u8(packed_get_u8(buf, i & 262143u32));
-                if c2 >= 48u32 {
-                    v = v * 10u32 + (c2 - 48u32);
+            i = i + 1u32;
+            if c - 48u32 <= 9u32 {
+                var value = reinterpret::<I64>(u32_pair(c - 48u32, 0));
+                while i < n {
+                    let digit = packed_get_u8(buf, i);
+                    if digit < 48u8 || digit > 57u8 { break; }
+                    value = value * 10i64 + digit_i64(digit);
                     i = i + 1u32;
-                    while i < n {
-                        let c3 = u32_from_u8(packed_get_u8(buf, i & 262143u32));
-                        if c3 < 48u32 { break; }
-                        v = v * 10u32 + (c3 - 48u32);
-                        i = i + 1u32;
+                }
+                vals[vp] = value;
+                vp = vp + 1u32;
+            } else {
+                if c != 40u32 {
+                    let high = c == 42u32 || c == 47u32;
+                    while top != 0u32 && top != 40u32 {
+                        if high && top != 42u32 && top != 47u32 { break; }
+                        vp = vp - 1u32;
+                        vals[vp - 1u32] = expr_binary(vals[vp - 1u32], vals[vp], top);
+                        depth = depth - 1u32;
+                        top = operators[depth];
                     }
                 }
-                vals[vp & 31u32] = reinterpret::<I64>(u32_pair(v, 0));
-                vp = vp + 1u32;
-            } else if c == 40u32 {
-                op_stk = (op_stk << 8u64) | 40u64;
-                i = i + 1u32;
-            } else if c == 41u32 {
-                var top = u32_low(op_stk) & 255u32;
-                while top != 0u32 && top != 40u32 {
-                    op_stk = op_stk >> 8u64;
-                    let r = vals[(vp - 1u32) & 31u32];
-                    let l = vals[(vp - 2u32) & 31u32];
-                    vals[(vp - 2u32) & 31u32] = if top == 43u32 { l + r } else if top == 45u32 { l - r } else if top == 42u32 { l * r } else { l / r };
-                    vp = vp - 1u32;
-                    top = u32_low(op_stk) & 255u32;
+                if c == 41u32 {
+                    depth = depth - 1u32;
+                    top = operators[depth];
+                } else {
+                    operators[depth] = top;
+                    depth = depth + 1u32;
+                    top = c;
                 }
-                op_stk = op_stk >> 8u64;
-                i = i + 1u32;
-            } else {
-                let is_muldiv = c == 42u32 || c == 47u32;
-                var top = u32_low(op_stk) & 255u32;
-                while top != 0u32 && top != 40u32 {
-                    if !is_muldiv || top == 42u32 || top == 47u32 {
-                        op_stk = op_stk >> 8u64;
-                        let r = vals[(vp - 1u32) & 31u32];
-                        let l = vals[(vp - 2u32) & 31u32];
-                        vals[(vp - 2u32) & 31u32] = if top == 43u32 { l + r } else if top == 45u32 { l - r } else if top == 42u32 { l * r } else { l / r };
-                        vp = vp - 1u32;
-                        top = u32_low(op_stk) & 255u32;
-                    } else { break; }
-                }
-                op_stk = (op_stk << 8u64) | u32_pair(c, 0);
-                i = i + 1u32;
             }
         }
-        while op_stk != 0u64 {
-            let top = u32_low(op_stk) & 255u32;
-            op_stk = op_stk >> 8u64;
-            let r = vals[(vp - 1u32) & 31u32];
-            let l = vals[(vp - 2u32) & 31u32];
-            vals[(vp - 2u32) & 31u32] = if top == 43u32 { l + r } else if top == 45u32 { l - r } else if top == 42u32 { l * r } else { l / r };
+        while top != 0u32 {
             vp = vp - 1u32;
+            vals[vp - 1u32] = expr_binary(vals[vp - 1u32], vals[vp], top);
+            depth = depth - 1u32;
+            top = operators[depth];
         }
         sum = sum + vals[0u32] + 100000i64;
         if i < n { i = i + 1u32; }
@@ -977,7 +919,6 @@ pub fn main() -> I32 {
     let w = writer_stdout();
     let json_buf: Array<U8> = []; build_json_dataset(&json_buf);
     let json_p: Array<U64> = []; pack_bytes_s3(&json_buf, &json_p);
-    while json_p.length < 32776u32 { let _ = json_p.push(0u64); }
     let jcls: Array<U32> = [];
     var ji = 0u32;
     while ji < 256u32 { let _ = jcls.push(0u32); ji = ji + 1u32; }
@@ -990,7 +931,6 @@ pub fn main() -> I32 {
 
     let csv_buf: Array<U8> = []; build_csv_dataset(&csv_buf);
     let csv_p: Array<U64> = []; pack_bytes_s3(&csv_buf, &csv_p);
-    while csv_p.length < 131080u32 { let _ = csv_p.push(0u64); }
 
     let b64_src: Array<U8> = [];
     let b64_dec: Array<U8> = [];
@@ -1074,7 +1014,6 @@ pub fn main() -> I32 {
 
     let expr_buf: Array<U8> = []; build_expr_dataset(&expr_buf);
     let expr_p: Array<U64> = []; pack_bytes_s3(&expr_buf, &expr_p);
-    while expr_p.length < 32776u32 { let _ = expr_p.push(0u64); }
     let expr_vals: Array<I64> = [];
     bi = 0u32;
     while bi < 32u32 { let _ = expr_vals.push(0i64); bi = bi + 1u32; }
