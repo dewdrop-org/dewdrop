@@ -201,11 +201,26 @@ function isPairPunctuation(first, second) {
   if (first === 60 || first === 62) return second === first || second === 61; // << <= >> >=
   return (first === 58 || first === 38 || first === 124 || first === 42) && second === first; // :: && || **
 }
-function scanLineWithDewLexer(line) {
+function scanLineWithDewLexer(line, state = { inBlockComment: false }) {
   const bytes = Buffer.from(line, 'utf8');
   const limit = bytes.length;
   const tokens = [];
   let pos = 0;
+
+  if (state.inBlockComment) {
+    let end = 0;
+    while (end + 1 < limit && !(bytes[end] === 42 && bytes[end + 1] === 47)) end += 1;
+    if (end + 1 < limit) {
+      end += 2;
+      state.inBlockComment = false;
+    } else {
+      end = limit;
+    }
+    if (end > 0) {
+      tokens.push({ kind: 'block_comment', byteStart: 0, byteEnd: end, text: bytes.subarray(0, end).toString('utf8') });
+    }
+    pos = end;
+  }
 
   function digitEnd(i) {
     while (i < limit && (isDigit(bytes[i]) || bytes[i] === 95)) i += 1;
@@ -255,6 +270,19 @@ function scanLineWithDewLexer(line) {
     if (bytes[pos] === 47 && pos + 1 < limit && bytes[pos + 1] === 47) {
       tokens.push({ kind: 'comment', byteStart: pos, byteEnd: limit, text: bytes.subarray(pos, limit).toString('utf8') });
       break;
+    }
+    if (bytes[pos] === 47 && pos + 1 < limit && bytes[pos + 1] === 42) {
+      let end = pos + 2;
+      while (end + 1 < limit && !(bytes[end] === 42 && bytes[end + 1] === 47)) end += 1;
+      if (end + 1 < limit) {
+        end += 2;
+      } else {
+        end = limit;
+        state.inBlockComment = true;
+      }
+      tokens.push({ kind: 'block_comment', byteStart: pos, byteEnd: end, text: bytes.subarray(pos, end).toString('utf8') });
+      pos = end;
+      continue;
     }
     const start = pos;
     const ch = bytes[start];
@@ -337,20 +365,20 @@ async function runTests() {
   assert.ok(!/\bpython3?\b/.test(langClientSrc),
     'Language client must not invoke Python when opening a Dew file');
 
-  // 2. Comments (// only, no /* */, Unicode in comments stays comment)
+  // 2. Comments (// line comments and /* ... */ block comments, Unicode stays comment)
   {
     const lines = tokenizeLines(dewGrammar, [
       '// café résumé { } "unclosed',
       'let x = 1 // trailing { comment',
-      '/* not a block comment */',
+      '/* a block comment { } "unclosed */ let y = 2',
       'let url = "http://example.com"',
     ], vsctm);
     assert.ok(lines[0].tokens.every((t) => t.scopes.includes('comment.line.double-slash.dew')));
     assert.ok(!lines[0].tokens.some((t) => t.scopes.some((s) => s.startsWith('variable.'))));
     assertHasScope(lines[1], '//', 'comment.line.double-slash.dew');
     assertHasScope(lines[1], 'let', 'storage.type.binding.dew');
-    assert.ok(!lines[2].tokens.some((t) => t.scopes.some((s) => s.startsWith('comment.block'))),
-      'Dew does not support /* ... */ block comments');
+    assertHasScope(lines[2], '/*', 'comment.block.dew');
+    assertHasScope(lines[2], 'let', 'storage.type.binding.dew');
     assertHasScope(lines[3], 'http://example.com', 'string.quoted.double.dew');
     assertLacksScope(lines[3], 'http://example.com', 'comment.line.double-slash.dew');
   }
@@ -636,8 +664,9 @@ async function runTests() {
     const tmLines = tokenizeLines(dewGrammar, sourceLines, vsctm, 50);
     assert.equal(tmLines[tmLines.length - 1].ruleStack.depth, 1,
       `Grammar rule stack leaked at EOF for ${relPath}`);
+    const lexState = { inBlockComment: false };
     for (let i = 0; i < sourceLines.length; i += 1) {
-      const lexTokens = scanLineWithDewLexer(sourceLines[i]);
+      const lexTokens = scanLineWithDewLexer(sourceLines[i], lexState);
       const tmLine = tmLines[i];
       for (const lexTok of lexTokens) {
         totalCheckedTokens += 1;
@@ -647,6 +676,9 @@ async function runTests() {
         if (lexTok.kind === 'comment') {
           assert.ok(startScopes.includes('comment.line.double-slash.dew'),
             `${relPath}:${i + 1} comment not scoped: ${lexTok.text}`);
+        } else if (lexTok.kind === 'block_comment') {
+          assert.ok(startScopes.includes('comment.block.dew'),
+            `${relPath}:${i + 1} block comment not scoped: ${lexTok.text}`);
         } else if (lexTok.kind === 'string') {
           assert.ok(startScopes.some((s) => s.startsWith('string.quoted.double')),
             `${relPath}:${i + 1} string not scoped: ${lexTok.text}`);
@@ -727,7 +759,7 @@ async function runTests() {
   {
     const langCfg = JSON.parse(fs.readFileSync(LANG_CONFIG_PATH, 'utf8'));
     assert.equal(langCfg.comments.lineComment, '//');
-    assert.equal(langCfg.comments.blockComment, undefined, 'Dew must not configure /* ... */ block comments');
+    assert.deepEqual(langCfg.comments.blockComment, ['/*', '*/']);
     assert.ok(!langCfg.autoClosingPairs.some((p) => p.open === '<' || p.close === '>'),
       'Angle brackets must not be unconditional autoClosingPairs');
     const quotePair = langCfg.autoClosingPairs.find((p) => p.open === '"');

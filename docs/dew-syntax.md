@@ -60,8 +60,9 @@ An expression continues across a line break when its preceding syntax is
 incomplete, for example after a binary operator, comma, or opening delimiter.
 A line break before a new operator ends a complete outer expression.
 
-`//` starts a comment that continues to the next CR or LF or to end of file.
-Block comments are not supported.
+`//` starts a line comment that continues to the next CR or LF or to end of
+file. `/* ... */` delimits a block comment (non-nesting; may span multiple
+lines; an unterminated `/*` is a syntax error).
 
 ### 1.3 Identifiers and reserved words
 

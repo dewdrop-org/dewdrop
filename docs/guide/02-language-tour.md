@@ -6,7 +6,7 @@ This tour introduces Dew's syntax, expression model, strict numeric rules, contr
 
 ## 1. Syntax Style: Clean, Line-Oriented, Case-Sensitive
 
-- **Comments:** Line comments start with `//` and run to the end of the line. Block comments (`/* ... */`) do not exist.
+- **Comments:** Line comments start with `//` and run to the end of the line. Block comments use `/* ... */` and may span multiple lines.
 - **Semicolons are optional:** A physical line break ends a statement, declaration, struct field, enum variant, or match arm. You can still use `;` to put multiple items on one line (for example, `enum Flag { Off; On }`).
 - **Line continuations:** An expression automatically continues onto the next line after a binary operator, comma, or opening delimiter (`(`, `[`, `{`). A line break *before* an operator ends the expression.
 - **Identifiers:** Start with an ASCII letter or `_`, followed by ASCII letters, digits, or `_`. Names and keywords are case-sensitive. Identifiers starting with `_` act as wildcards in patterns.

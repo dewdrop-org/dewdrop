@@ -412,7 +412,7 @@ async function testLspStdioServer() {
       const brokenUri = pathToFileURL(brokenPath).href;
       const brokenSrc = [
         'import something;',
-        '/* unsupported block comment */',
+        '/* valid block comment */',
         'struct CommaBad { a: I32, b: I32 }',
         'fn unclosed(p: Point) -> I32 {',
         '    let bad: I16 = 0o77;',
@@ -421,6 +421,7 @@ async function testLspStdioServer() {
         'fn healthy(p: Point) -> I32 {',
         '    p.x + p.y',
         '}',
+        '/* unterminated block comment',
         '',
       ].join('\n');
       client.clearNotifications();

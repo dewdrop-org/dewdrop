@@ -152,6 +152,20 @@ fn lexeme(start: i64, limit: i64) -> Token {
     return Token { start: start, end: end, kind: Punctuation };
 }
 
+fn block_comment_end(after_open: i64, limit: i64) -> i64, bool, bool {
+    var position = after_open;
+    var saw_newline = false;
+    while position + 1 < limit {
+        let ch = source_byte(position);
+        if ch == '\r' || ch == '\n' { saw_newline = true; }
+        if ch == '*' && source_byte(position + 1) == '/' {
+            return position + 2, true, saw_newline;
+        }
+        position++;
+    }
+    return limit, false, saw_newline;
+}
+
 fn next_token() -> Token {
     var position = lexer.position;
     let limit = lexer.limit;
@@ -165,6 +179,11 @@ fn next_token() -> Token {
             position++;
         } else if c == '/' && position + 1 < limit && source_byte(position + 1) == '/' {
             position = line_comment_end(position + 2, limit);
+        } else if c == '/' && position + 1 < limit && source_byte(position + 1) == '*' {
+            let stop, closed, saw_newline = block_comment_end(position + 2, limit);
+            if !closed { fail(position, "unterminated block comment"); }
+            if saw_newline { line_break = true; }
+            position = stop;
         } else { break; }
     }
     var token = lexeme(position, limit);
@@ -202,6 +221,10 @@ fn skip_braced() -> bool {
             position = stop;
         } else if c == '/' && position < limit && source_byte(position) == '/' {
             position = line_comment_end(position + 1, limit);
+        } else if c == '/' && position < limit && source_byte(position) == '*' {
+            let stop, closed, _ = block_comment_end(position + 1, limit);
+            if !closed { fail(position - 1, "unterminated block comment"); }
+            position = stop;
         }
     }
     lexer.current = Token { start: position, end: position, kind: End };
