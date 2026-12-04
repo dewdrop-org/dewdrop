@@ -556,7 +556,8 @@ static uint64_t bench_lru_stdlib(void) {
     const uint32_t HCAP = 4096, HMASK = HCAP - 1;
     uint64_t hkey[4096];
     int32_t hnode[4096];
-    memset(hkey, 0, sizeof(hkey));
+    // Bucket occupancy lives in the node index so every uint64_t key is usable.
+    for (uint32_t i = 0; i < HCAP; ++i) hnode[i] = -1;
     uint64_t nkey[LRU_CAP], nval[LRU_CAP];
     int32_t prev[LRU_CAP], next[LRU_CAP];
     int32_t head = -1, tail = -1, used = 0;
@@ -565,8 +566,8 @@ static uint64_t bench_lru_stdlib(void) {
     for (int i = 0; i < ops; i++) {
         uint64_t k = g_lru_ops[i];
         uint32_t b = (uint32_t)((k * 11400714819323198485ULL) >> 52);
-        while (hkey[b] != 0 && hkey[b] != k) b = (b + 1) & HMASK;
-        if (hkey[b] == k) {
+        while (hnode[b] >= 0 && hkey[b] != k) b = (b + 1) & HMASK;
+        if (hnode[b] >= 0) {
             int32_t idx = hnode[b];
             hits++;
             hit_sum += nval[idx];
@@ -587,11 +588,11 @@ static uint64_t bench_lru_stdlib(void) {
                 slot = tail;
                 uint64_t ek = nkey[slot];
                 uint32_t eb = (uint32_t)((ek * 11400714819323198485ULL) >> 52);
-                while (hkey[eb] != 0 && hkey[eb] != ek) eb = (eb + 1) & HMASK;
-                if (hkey[eb] == ek) {
+                while (hnode[eb] >= 0 && hkey[eb] != ek) eb = (eb + 1) & HMASK;
+                if (hnode[eb] >= 0) {
                     uint32_t hole = eb;
                     uint32_t cur = (hole + 1) & HMASK;
-                    while (hkey[cur] != 0) {
+                    while (hnode[cur] >= 0) {
                         uint32_t home = (uint32_t)((hkey[cur] * 11400714819323198485ULL) >> 52);
                         if (((cur - home) & HMASK) >= ((cur - hole) & HMASK)) {
                             hkey[hole] = hkey[cur];
@@ -600,13 +601,13 @@ static uint64_t bench_lru_stdlib(void) {
                         }
                         cur = (cur + 1) & HMASK;
                     }
-                    hkey[hole] = 0;
+                    hnode[hole] = -1;
                 }
                 tail = prev[slot];
                 if (tail >= 0) next[tail] = -1;
                 // Re-probe insertion bucket since backward-shift may have moved buckets
                 b = (uint32_t)((k * 11400714819323198485ULL) >> 52);
-                while (hkey[b] != 0) b = (b + 1) & HMASK;
+                while (hnode[b] >= 0) b = (b + 1) & HMASK;
             }
             nkey[slot] = k;
             nval[slot] = k * 13ULL + 7ULL;
