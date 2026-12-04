@@ -92,7 +92,7 @@ fn read_locality_directive() {
 
 fn declaration_head() -> bool {
     return lexer.current.kind == Feature || lexer.current.kind == Locality || at("fn") || at("pub") || at("export") ||
-        at("recursive") || at("callback") || at("extern") || at("struct") || at("enum") ||
+        at("recursive") || at("callback") || at("extern") || at("opaque") || at("struct") || at("enum") ||
         at("type") || at("const") || at("impl") || at("record") || at("root") ||
         (at("test") && lexer.next.kind == StringLiteral);
 }
@@ -118,6 +118,12 @@ fn skip_feature_declaration() {
         if at("type") || at("root") || at("const") {
             if had_locality { fail(token_offset(), "#locality requires a function declaration"); }
             braced = false;
+        } else if at("opaque") {
+            if had_locality { fail(token_offset(), "#locality requires a function declaration"); }
+            advance_token();
+            if !at("struct") && !at("enum") {
+                fail(token_offset(), "opaque modifier applies only to struct and enum declarations");
+            }
         } else if at("export") || at("callback") || at("recursive") {
             let is_export = at("export");
             if had_locality && at("callback") { fail(token_offset(), "#locality requires a function declaration"); }

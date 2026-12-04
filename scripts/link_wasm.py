@@ -31,7 +31,7 @@ COMPILER_HOST = {
     "artifact_source": ("i32", "i32"), "artifact_chunk": ("i64", "i32"), "artifact_finish": (),
     "compile_error": ("i32", "i32", "i32"), "compile_dependency_error": ("i32", "i32"), "compile_warning": ("i32", "i32", "i32"),
     "compile_spill_warning": ("i32", "i32", "i32", "i32"),
-    "source_file_end": ("i32",), "source_prelude": ("i32",),
+    "source_file_end": ("i32",), "source_module_id": ("i32",), "source_prelude": ("i32",),
     "feature_lookup": ("i32", "i32"), "feature_byte": ("i32", "i32"),
 }
 
