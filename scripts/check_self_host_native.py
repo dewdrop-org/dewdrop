@@ -415,7 +415,7 @@ def prepare(oracle, directory):
         "extern fn load_byte(x:U32)->U32;\n"
         "pub fn choose(p:Bool,a:U32,b:U32)->U32 { if p { a+1 } else { b+2 } }\n"
         "pub fn wide(p:Bool,a:U64,b:U64)->U64 { let d = if p { a+1 } else { b*2 }; d+5 }\n"
-        "pub fn guard(p:Bool,a:U32)->U32 { if p { return a*2; } a+6 }\n"
+        "pub fn early_check(p:Bool,a:U32)->U32 { if p { return a*2; } a+6 }\n"
         "pub fn guard_constant(a:U32,b:U32,c:U32)->U32 { if a != b { return a ^ c; } 22 }\n"
         "pub fn chained(p:Bool,q:Bool,x:U32)->U32 { if p { return x+1; } else if q { return x+2; } x+3 }\n"
         "pub fn fixed(a:U32)->U32 { if true { a } else { a+2 } }\n"

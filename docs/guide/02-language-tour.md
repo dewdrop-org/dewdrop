@@ -158,6 +158,24 @@ Key rules:
 - **Visibility:** `pub fn` exports a function at the native/Wasm ABI boundary *if* its parameters and return type are host-representable scalars (or JS-hoistable types on `wasm32-js`); otherwise it remains callable within the Dew package.
 - **Evaluation order:** Function arguments, struct initializers, array elements, and binary operands always evaluate strictly **left to right**.
 
+### Function guards (`guard`)
+
+You can place pure precondition guards at the very top of a function body using `guard <expr> panic` or `guard <expr> return [expr]`. When `<expr>` (`Bool`) is `true`, the guard triggers immediately; otherwise the negated fact is proven for the rest of the function—and at direct call sites, the compiler inlines the guard and skips straight to the unchecked body (eliminating guards that the caller already proved):
+
+```dew
+fn divide_or_zero(a: U32, b: U32) -> U32 {
+    guard b == 0 return 0
+    a / b
+}
+
+fn require_nonzero(b: U32) -> U32 {
+    guard b == 0 panic
+    100 / b
+}
+```
+
+Guard conditions must be pure (no mutations, allocations, loops, `assert`, or impure calls). `guard ... panic` is disallowed in `freestanding;` modules, while `guard ... return` is allowed.
+
 ---
 
 ## 6. Control Flow

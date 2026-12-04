@@ -124,6 +124,11 @@ async function testRulesAndParity(dew) {
         '}\n',
     ],
     [
+      'guard header formatting with parens, panic, and return',
+      'fn safe_div(a:U32,b:U32)->U32{\nguard(b==0)panic\nguard a==0 return 0\na/b\n}\n',
+      'fn safe_div(a: U32, b: U32) -> U32 {\n    guard (b == 0) panic\n    guard a == 0 return 0\n    a / b\n}\n',
+    ],
+    [
       'single-line fn, empty braces, turbofish, #feature, #locality, byte strings',
       '#feature ( mode == "fast" )\n' +
         '#locality ( "hot_parse" )\n' +

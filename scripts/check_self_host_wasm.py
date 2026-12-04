@@ -237,7 +237,7 @@ def check_native_branch_fusion(compiler, directory):
     for ty, condition in (("I64", 0x8D), ("U64", 0x83)):  # jge, jae
         source.write_text(
             'freestanding;\nextern "dew.platform" { fn edge(x:U64)->U64 = "edge"; }\n'
-            f'export fn guard(a:{ty}, b:{ty})->U64 {{ if a < b {{ return edge(7); }}; 9 }}\n'
+            f'export fn early_check(a:{ty}, b:{ty})->U64 {{ if a < b {{ return edge(7); }}; 9 }}\n'
         )
         native_output(compiler, source, artifact, ("-Dtarget=x86_64", "-Dos=linux"))
         _, text = object_sections(artifact.read_bytes(), 62)[".text"]

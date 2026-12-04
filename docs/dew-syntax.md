@@ -81,7 +81,7 @@ is expected. The language keywords are:
 ```text
 pub mut impl recursive enum match type is true false let var return
 if else while break continue for in const native record struct root fn
-extern export import callback ref null
+extern export import callback ref null guard
 ```
 
 `import` is reserved for future use and has no grammar production.
@@ -838,6 +838,59 @@ Recursion is opt-in. Every call-graph cycle must cross at least one function
 declared `recursive fn`. Entering a marked recursive function increments a
 checked runtime depth, and at most 64 marked entries may be live. Direct and
 mutual cycles that do not cross a marked entry are compile errors.
+
+### 6.1 Function guards (`guard`)
+
+A function body may begin with a contiguous block of `guard` statements before
+any other statement or expression:
+
+```text
+guard-stmt      = "guard" expr "panic" line-end
+                | "guard" expr "return" expr? line-end
+```
+
+```dew
+fn divide_or_zero(a: U32, b: U32) -> U32 {
+    guard b == 0 return 0
+    a / b
+}
+
+fn require_nonzero(b: U32) -> U32 {
+    guard b == 0 panic
+    100 / b
+}
+```
+
+Normative rules:
+
+- **`guard` is a reserved keyword.** It cannot be used as a declaration,
+  parameter, local, field, variant, or pattern binding name.
+- **Top-of-function placement only:** `guard` statements are valid only as a
+  contiguous prefix at the very start of a function body. Placing `guard` after
+  any non-guard statement or inside a nested block (`if`, `while`, `match`) is
+  a compile error.
+- **Trigger-on-true semantics:** When the `Bool` condition evaluates to `true`,
+  `panic` traps deterministically (native exit code `70`, identical to a failed
+  `assert`), and `return [expr]` returns early with the given value (bare
+  `return` is valid only when the function returns `Unit`). When the condition
+  evaluates to `false`, execution falls through and the compiler assumes the
+  negated fact (`!cond`) for all subsequent guards and body statements.
+- **Pure conditions:** The `<expr : Bool>` condition in a `guard` must be pure
+  (no mutations, allocations, loops, `assert`, `spawn`/`join`, `black_box`, or
+  calls to `extern`, `recursive`, or impure functions). Only function parameters
+  and `const` bindings are in scope.
+- **`freestanding;` units:** `guard <expr> panic` is disallowed in
+  `freestanding;` compilation units (consistent with `assert` and implicit
+  runtime trap checks). `guard <expr> return [expr]` is allowed in
+  `freestanding;` units.
+- **Direct-call inlining and checked/unchecked entry split:** In the
+  self-hosted compiler, every guarded function splits into a checked entry
+  (used by exports, `spawn`, callbacks, debug stepping, and indirect calls) and
+  an unchecked body (which assumes the negated guard facts). Direct call sites
+  inline the callee's guard header with the caller's active proofs and call the
+  unchecked body directly; guards proven `false` vanish into `OP_TOMBSTONE`,
+  and inlined `guard ... panic` checks propagate their negated facts into the
+  caller.
 
 ## 7. Control flow
 

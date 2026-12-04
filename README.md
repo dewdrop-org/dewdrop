@@ -50,7 +50,7 @@ The `dew` CLI wraps the self-hosted compiler and project tooling:
 
 Run `just check-cross` with Clang, LLD, LLVM objdump, GNU readelf, and QEMU user-mode AArch64 and RV64 emulators. It links the generated objects with the Linux runtime and checks SIMD and SSA behavior, register pressure, the C ABI, and callback and trap paths.
 
-The [Dew source compatibility profile](docs/dew-syntax.md) supports structs, algebraic enums, pattern matching, and generics using the reference Dew syntax. See the [executable example](fixtures/reference.dew).
+The [Dew source compatibility profile](docs/dew-syntax.md) supports structs, algebraic enums, pattern matching, generics, and top-of-function `guard` preconditions (`guard <pure Bool> panic` / `guard <pure Bool> return [expr]`, inlined and statically eliminated at direct call sites) using the reference Dew syntax. See the [executable example](fixtures/reference.dew).
 
 Run `just check-encoders` for the standalone suite covering the broad x86, AArch64, RISC-V, and Wasm encoding APIs. See the [encoder documentation](docs/encoders.md) for dependencies, opcode coverage, and regeneration instructions.
 
