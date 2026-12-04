@@ -1511,6 +1511,10 @@ recursive fn while_statement(token: i64, allow_version: bool = true) {
     use_phis(done);
 }
 
+struct GuardCallCheck { token: i64, callee: i64 }
+struct GuardFnEdge { caller: i64, callee: i64 }
+var guard_call_checks: GuardCallCheck[>..<] = [];
+
 fn guard_runtime_pure(callee: i64) -> bool {
     return callee == rt_array_length || callee == rt_array_length64 ||
            callee == rt_get || callee == rt_get64 ||
@@ -1527,6 +1531,14 @@ fn verify_guard_condition_purity(start_len: i64, token: i64) {
            node.op == CheckTrue || node.op == Return {
             fail(token, "guard condition must be pure");
         }
+        if (node.op == Jump || node.op == Branch) &&
+           blocks[node.a as i64].first >= 0 && blocks[node.a as i64].first <= index {
+            fail(token, "guard condition must be pure");
+        }
+        if node.op == Branch &&
+           blocks[node.b as i64].first >= 0 && blocks[node.b as i64].first <= index {
+            fail(token, "guard condition must be pure");
+        }
         if node.op == Call {
             let callee = node.a as i64;
             if callee < functions.len {
@@ -1539,6 +1551,9 @@ fn verify_guard_condition_purity(start_len: i64, token: i64) {
                 }
                 if functions[callee].recursive_entry {
                     fail(token, "guard condition must be pure");
+                }
+                if fn_kind >= Private {
+                    guard_call_checks.push(GuardCallCheck { token: token, callee: callee });
                 }
             }
         }
@@ -1669,6 +1684,9 @@ var emit_argument_regions = false;
 fn bodies(mode: i64) {
     emit_argument_regions = mode == PlanBodies;
     debug_recording = (debug_profile & 3) != 0 && mode != AnalyzeBodies;
+    guard_call_checks.resize(0);
+    var fn_impure: bool[>..<] = [];
+    var fn_edges: GuardFnEdge[>..<] = [];
     let declaration_types = type_spellings.len;
     let known_signatures = functions.len;
     var next = 0;
@@ -1747,8 +1765,57 @@ fn bodies(mode: i64) {
             }
             else { wasm_function(id); }
         }
+        if mode <= AnalyzeBodies {
+            while fn_impure.len <= id { fn_impure.push(false); }
+            if functions[id].recursive_entry { fn_impure[id] = true; }
+            for node, idx in tape {
+                if node.op == ObjectAlloc || node.op == SlotStore || memory_store(node.op) ||
+                   node.op == CheckTrue {
+                    fn_impure[id] = true;
+                } else if (node.op == Jump || node.op == Branch) &&
+                          blocks[node.a as i64].first >= 0 && blocks[node.a as i64].first <= idx {
+                    fn_impure[id] = true;
+                } else if node.op == Branch &&
+                          blocks[node.b as i64].first >= 0 && blocks[node.b as i64].first <= idx {
+                    fn_impure[id] = true;
+                } else if node.op == Call {
+                    let callee = node.a as i64;
+                    if callee < functions.len {
+                        let ck = functions[callee].kind;
+                        if ck == Host || ck == HostCallback || functions[callee].recursive_entry ||
+                           (ck == Runtime && callee != rt_mark && callee != rt_restore && !guard_runtime_pure(callee)) {
+                            fn_impure[id] = true;
+                        } else if ck >= Private {
+                            fn_edges.push(GuardFnEdge { caller: id, callee: callee });
+                        }
+                    }
+                }
+            }
+        }
         release_function_ir(mode <= AnalyzeBodies);
         invariant(type_spellings.len == declaration_types);
+    }
+    if mode <= AnalyzeBodies && guard_call_checks.len > 0 {
+        while fn_impure.len < functions.len { fn_impure.push(false); }
+        for f, fid in functions {
+            if f.kind == Host || f.kind == HostCallback || f.recursive_entry { fn_impure[fid] = true; }
+        }
+        var changed = true;
+        while changed {
+            changed = false;
+            for edge in fn_edges {
+                if edge.callee < fn_impure.len && edge.caller < fn_impure.len &&
+                   fn_impure[edge.callee] && !fn_impure[edge.caller] {
+                    fn_impure[edge.caller] = true;
+                    changed = true;
+                }
+            }
+        }
+        for chk in guard_call_checks {
+            if chk.callee < fn_impure.len && fn_impure[chk.callee] {
+                fail(chk.token, "guard condition must be pure");
+            }
+        }
     }
     debug_recording = false;
 }
