@@ -549,8 +549,11 @@ fn x86_cold_call(tape: Words, row: U32, module: Words, probes: Words, incoming: 
         args = tape[args + 2];
     }
     let edge = x86_next_real(tape, call);
-    if edge == 0 || tape[edge] != 23 || tape[edge + 3] != 0 || tape[edge + 6] != 0 ||
-        x86_next_real(tape, edge) != no || !x86_branch_region_closed(tape, row, no, probes, incoming) { return 0; }
+    if edge == 0 || tape[edge] != 23 || tape[edge + 3] != 0 || tape[edge + 6] != 0 { return 0; }
+    // Pruning can leave unreachable block markers after the terminating edge.
+    var next = x86_next_real(tape, edge);
+    while next != 0 && tape[next] == 46 { next = x86_next_real(tape, next); }
+    if next != no || !x86_branch_region_closed(tape, row, no, probes, incoming) { return 0; }
     call
 }
 
@@ -1233,7 +1236,7 @@ fn native_memory(code: Words, tape: Words, row: U32, fixups: Words, flags: U64) 
     native_service(code, fixups, flags, if op == 14 { 8u32 } else if op == 13 { 9u32 } else { 10u32 })
 }
 
-fn native_guard(code: Words, tape: Words, row: U32, fixups: Words, flags: U64) -> U32 {
+fn native_guard(code: Words, tape: Words, row: U32, fixups: Words, flags: U64, defer_trap: Bool) -> U64 {
     let op = tape[row];
     let left = tape[row + 1];
     let wide = native_wide(tape, left);
@@ -1252,8 +1255,14 @@ fn native_guard(code: Words, tape: Words, row: U32, fixups: Words, flags: U64) -
         native_read(code, tape, tape[row + 2], ret);
         native_compare_minus_one(code, wide);
     } else { native_test_a(code, wide); }
-    let done = native_jump(code, condition);
     let reason: U32 = match op { 30 => 2; 32 => 3; 41 => 1; 42 => 4; _ => 0 };
+    // The valid path falls through. Keep the signed-overflow bypass on that path.
+    if defer_trap {
+        let failed = native_jump(code, condition ^ 1u32);
+        if other != 0 { native_patch_jump(code, other, code[0]); }
+        return u32_pair(failed, reason);
+    }
+    let done = native_jump(code, condition);
     native_guard_failure(code, fixups, flags, reason);
     native_patch_jump(code, done, code[0]);
     if other != 0 { native_patch_jump(code, other, code[0]); }
@@ -6936,6 +6945,8 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
     } else { U32_MAX };
     var forwarded = 0u32;
     let cold_calls: Array<U32> = [];
+    let guard_exits: Array<U32> = []; // Pairs of branch displacement and trap reason.
+    let defer_traps = !arm_target(code) && !rv_target(code) && x86_v3(code) && !debugging && !check_clobbers;
     let branch_incoming: Array<U32> = [];
     var action_cursor = 0u32;
     while row <= end {
@@ -6972,8 +6983,17 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
             x86_emit_slot_probes(code, tape, row, probes, fixups, flags);
             prior = 0;
         }
-        if op >= 70 && op <= 90 && op != 80 && x86_v3(code) && !arm_target(code) && !rv_target(code) &&
-            !debugging && !check_clobbers {
+        if op >= 70 && op <= 90 && op != 80 && defer_traps {
+            // Only fuse an adjacent, single-use check with no intervening entry hook.
+            let check_at = row + 7;
+            if check_at < end && check_at != tape[5] && tape[check_at] == 42 &&
+                tape[check_at + 1] == row && tape[row + 3] == 1 && tape[row + 4] == check_at {
+                let cc = native_integer_compare_flags(code, tape, row, prior) - 16u32;
+                guard_exits.push(native_jump(code, cc ^ 1u32));
+                guard_exits.push(4u32);
+                row = check_at + 7;
+                continue;
+            }
             let choice = x86_compare_select(code, tape, row, prior);
             if choice != 0 {
                 if forward_results { forwarded = tape[choice + 3]; }
@@ -7121,7 +7141,10 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
             }
         }
         else if op == 56 { native_guard_failure(code, fixups, flags, tape[row + 1]); }
-        else if op == 30 || op == 32 || (op >= 40 && op <= 42) { native_guard(code, tape, row, fixups, flags); }
+        else if op == 30 || op == 32 || (op >= 40 && op <= 42) {
+            let exit = native_guard(code, tape, row, fixups, flags, defer_traps);
+            if exit != 0u64 { guard_exits.push(u32_low(exit)); guard_exits.push(u32_high(exit)); }
+        }
         else if op == 513 {
             let source = tape[row + 1];
             if used != 0 && tape[source + 5] != tape[row + 5] {
@@ -7268,6 +7291,19 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
     if stubs.length != 0 {
         let flags_save = u32_pair(u32_low(flags), u32_high(flags) | (if has_vec_regs || has_fp_xmm_regs { U32_SIGN_BIT } else { 0u32 }) | (if has_vgp_regs { U32_BIT30 } else { 0u32 }));
         x86_emit_slot_stubs(code, tape, stubs, probes, fixups, flags_save);
+    }
+    if guard_exits.length != 0 {
+        let handlers: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32];
+        var i = 0u32;
+        while i < guard_exits.length {
+            let reason = guard_exits[i + 1];
+            if handlers[reason] == 0 {
+                handlers[reason] = code[0];
+                native_guard_failure(code, fixups, flags, reason);
+            }
+            native_patch_jump(code, guard_exits[i], handlers[reason]);
+            i = i + 2;
+        }
     }
     var ci = 0u32;
     while ci < cold_calls.length {
