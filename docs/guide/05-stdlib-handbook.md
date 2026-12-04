@@ -181,6 +181,8 @@ In-place growing circular ring buffer of `U64` values (`type Deque = Array<U64>`
 - `deque_push_front` / `deque_push_back`, `deque_get` / `deque_set`, `deque_rotate_left` / `deque_rotate_right`
 - `deque_peek_front` / `deque_peek_back`, `deque_pop_front` / `deque_pop_back` (plus `Option<U64>` variants)
 
+`deque_drain_front(queue, output, limit)` appends up to `limit` front entries to a caller-owned `Array<U64>` in FIFO order. It returns the number transferred. Passing the queue itself as the output transfers zero entries.
+
 ### Binary Min-Heap & Max-Heap (`stdlib/heap.dew`)
 
 Cache-friendly **4-ary** heap ordered by `U64` (`type BinaryHeap = Array<U64>`, `type MaxHeap = Array<U64>`, `type Heap = Ref<Array<U64>>`):

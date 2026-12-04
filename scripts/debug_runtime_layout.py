@@ -94,7 +94,7 @@ MUTATION_ENTRIES = (
     "ds_lru_init", "ds_lru_probe", "ds_lru_get", "ds_lru_get_or_put", "ds_lru_put", "ds_lru_remove", "ds_lru_clear",
     "ds_intern_init", "ds_intern_small", "ds_intern_bytes", "ds_intern_resolve",
     "ds_deque_init", "ds_deque_clear", "ds_deque_push_back", "ds_deque_push_front",
-    "ds_deque_pop_front", "ds_deque_pop_back", "ds_deque_set", "ds_deque_rotate_left", "ds_deque_rotate_right",
+    "ds_deque_pop_front", "ds_deque_pop_back", "ds_deque_drain_front", "ds_deque_set", "ds_deque_rotate_left", "ds_deque_rotate_right",
     "ds_heap_init", "ds_heap_clear", "ds_heap_push", "ds_heap_pop", "ds_heap_push_pop",
     "ds_heap_replace", "ds_heap_from_array",
     "ds_btree_init", "ds_btree_clear", "ds_btree_put", "ds_btree_remove",
