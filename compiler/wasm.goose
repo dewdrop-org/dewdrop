@@ -47,14 +47,16 @@ fn local_get(index: i64) { w(0x20); w_index(index); }
 fn local_set(index: i64) { w(0x21); w_index(index); }
 
 fn wasm_type(ty: i64) -> u8 {
-    return if ty == Float32 { 0x7d } else if ty == Float64 { 0x7c } else if vector_type(ty) { 0x7b }
-           else if wide_scalar(ty) { 0x7e } else { 0x7f };
+    let eff = repr_type(ty);
+    return if eff == Float32 { 0x7d } else if eff == Float64 { 0x7c } else if vector_type(eff) { 0x7b }
+           else if wide_scalar(eff) { 0x7e } else { 0x7f };
 }
 
 fn w_scalar_constant(ty: i64, bits: u64) {
-    if ty == Float32 { wasm_encode::f32_const_bits(wasm_body, bits as! u32); }
-    else if ty == Float64 { wasm_encode::f64_const_bits(wasm_body, bits); }
-    else if wide_scalar(ty) { wasm_encode::i64_const(wasm_body, bits as! i64); }
+    let eff = repr_type(ty);
+    if eff == Float32 { wasm_encode::f32_const_bits(wasm_body, bits as! u32); }
+    else if eff == Float64 { wasm_encode::f64_const_bits(wasm_body, bits); }
+    else if wide_scalar(eff) { wasm_encode::i64_const(wasm_body, bits as! i64); }
     else { w_const((bits & 0xffffffff) as i64); }
 }
 

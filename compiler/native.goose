@@ -473,7 +473,10 @@ fn x64_write_fp(result: i64, reg: i64) {
     } else if reg != home { x86::packed(native_text, 0x6f, home, reg); }
 }
 
-fn xmm_abi(ty: i64) -> bool { return float_type(ty) || vector_type(ty); }
+fn xmm_abi(ty: i64) -> bool {
+    let eff = repr_type(ty);
+    return float_type(eff) || vector_type(eff);
+}
 
 fn abi_register(routine: Signature, ordinal: i64) -> i64, bool {
     let floating = ordinal < routine.parameter_count && xmm_abi(routine.parameter_types[ordinal]);
@@ -668,6 +671,9 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
         if vector_type(values[result].ty) {
             read_vector(0, operand(node, 0)); write_vector(result, 0); return;
         }
+        if float_type(values[result].ty) {
+            x64_fp_argument(0, operand(node, 0)); x64_write_fp(result, 0); return;
+        }
         read_native(0, operand(node, 0));
     } else if node.op == ShiftRightImmediate || node.op == KeepLowBits {
         let value = operand(node, 0);
@@ -716,11 +722,12 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
             little(native_text, 0, 4);
         } else if callee.raw_op != 0 { emit_x64_raw(callee.raw_op); }
         else { machine(Invoke, node.a, 0); }
-        if vector_type(callee.result) {
+        let callee_result = repr_type(callee.result);
+        if vector_type(callee_result) {
             if result >= 0 && live_values[result] { write_vector(result, 0); }
             return;
         }
-        if float_type(callee.result) { x64_write_fp(result, 0); return; }
+        if float_type(callee_result) { x64_write_fp(result, 0); return; }
     } else if node.op == ObjectAlloc {
         invariant(x86::mov_imm(native_text, abi_arguments[0], node.a));
         invariant(x86::mov_imm(native_text, abi_arguments[1], node.b));
@@ -961,8 +968,8 @@ fn elf_symbol(id: i64, global_symbol: bool) {
     var variant = false;
     if native_arch == NativeRV64 && routine.kind == Private {
         let abi = abi_signature(routine);
-        variant = vector_type(abi.result);
-        for index in abi.parameter_count { variant = variant || vector_type(abi.parameter_types[index]); }
+        variant = vector_type(repr_type(abi.result));
+        for index in abi.parameter_count { variant = variant || vector_type(repr_type(abi.parameter_types[index])); }
     }
     native_symbols[id].index = native_symtab.len / 24;
     little(native_symtab, symbol.name, 4);

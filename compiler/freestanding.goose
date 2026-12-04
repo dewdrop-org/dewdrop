@@ -61,7 +61,8 @@ fn raw_memory_width(op: i64) -> i64 {
 }
 
 fn raw_scalar(ty: i64) -> bool {
-    return integer_type(ty) || float_type(ty) || ty == Bool || ty == Unit;
+    let eff = repr_type(ty);
+    return integer_type(eff) || float_type(eff) || eff == Bool || eff == Unit;
 }
 
 fn check_raw_signature(id: i64) {
@@ -77,7 +78,7 @@ fn check_raw_signature(id: i64) {
     }
     if !raw_scalar(signature.result) { fail(token, "freestanding results must be scalar"); }
     for index in signature.parameter_count {
-        if !raw_scalar(signature.parameter_types[index]) || signature.parameter_types[index] == Unit {
+        if !raw_scalar(signature.parameter_types[index]) || repr_type(signature.parameter_types[index]) == Unit {
             fail(signature.parameter_names[index], "freestanding parameters must be machine scalars");
         }
     }

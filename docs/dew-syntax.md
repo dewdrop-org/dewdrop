@@ -79,7 +79,7 @@ new declaration, parameter, local, type parameter, method, or pattern binding
 is expected. The language keywords are:
 
 ```text
-pub mut impl recursive enum match type is true false let var return
+pub opaque mut impl recursive enum match type is true false let var return
 if else while break continue for in const native record struct root fn
 extern export import callback ref null guard
 ```
@@ -176,8 +176,8 @@ feature-term    = identifier ("==" | "!=") string-literal
 declaration     = visibility? function-decl
                 | test-decl
                 | bench-decl
-                | visibility? struct-decl
-                | visibility? enum-decl
+                | visibility? "opaque"? struct-decl
+                | visibility? "opaque"? enum-decl
                 | visibility? record-decl
                 | visibility? root-decl
                 | visibility? const-decl
@@ -237,6 +237,15 @@ parameters exceed the target register count (6 on x86-64, 8 on AArch64 and RV64;
 silent on Wasm). The Goose bootstrap compiler supports at most six declared ABI
 parameters. Names in one parameter list must be distinct.
 `pub fn main` must have no parameters.
+
+`opaque` is permitted only on `struct` and `enum` declarations (optionally
+preceded by `pub`). An `opaque` type may be constructed—via `Type::{ ... }`,
+contextual `{ ... }`, `Enum::Variant`, or contextual unqualified variants—only
+from source files belonging to the same module that declared it. All files in
+the current project share one module; external modules supplied via
+`--module <name>` or distinct `dew.json` packages receive separate module
+identities. Pattern matching, field reads, and calling factory functions
+defined in the declaring module remain permitted from other modules.
 
 `pub fn` exposes a function only when all parameters and its result have a
 host-representable scalar ABI. A public function with an aggregate signature
@@ -611,6 +620,17 @@ generic parameters cannot be inferred requires a concrete expected type.
 The tag occupies one scalar word. The payload layout is the maximum of the
 variant layouts. An enum or struct may have at most 256 fields in a single
 form, and its complete inline representation may not exceed 256 scalar words.
+
+**Thin single-value newtype enums.** When an enum has exactly one tuple variant
+carrying a single payload field (`enum Ptr<T> { Ptr(T) }`, with or without
+`opaque`), it carries no discriminant tag word and no extra allocation. At
+compile time it remains a distinct nominal type (`Ptr<U64>` is neither `U64` nor
+`Ptr<I64>`), and recursive cycles through thin newtypes are rejected. After type
+checking, the compiler erases the wrapper to its underlying representation `T`,
+so wrapping and `match`-unwrapping compile to zero runtime overhead. A thin
+newtype whose underlying representation is a scalar is eligible for `pub fn`,
+`export fn`, `extern fn`, and `freestanding;` units. Named-field single-variant
+enums retain their tagged representation.
 
 ### 3.5 Aliases, generics, and `Self`
 
