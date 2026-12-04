@@ -267,6 +267,10 @@ check-language-service: language-service fmt-bin
     node editors/vscode/test/lsp.test.mjs
     node editors/vscode/test/fmt.test.mjs
 
+# Verify opaque ADT enforcement and thin single-value newtype enums.
+check-opaque-newtypes: self-host
+    {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }} --bootstrap build/dewdrop
+
 # Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
 check-ir-dump *args: self-host
     {{ quote(PYTHON) }} scripts/check_ir_dump.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}

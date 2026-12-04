@@ -29,11 +29,13 @@ and mutation of this record belong to the compiler host.
 | 376 | U32 number of native debug bytes used |
 | 384, 392 | U64 native debug buffer address and extent |
 | 400, 404 | U32 current machine function start and end-address patch position |
+| 408, 416, 424 | Temporary module-name table address, extent, and count (released after option parsing) |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
-and end at 8 and 12, U64 path address at 16 and U32 path size at 24. On a
-native stdin source, the path size is zero. For embedded preludes, descriptors
--1 and -2 identify their static byte records.
+and end at 8 and 12, U64 path address at 16, U32 path size at 24, and a U32
+flags word at 28 (lower 16 bits: prelude kind; upper 16 bits: module ID for
+`dh_source_module_id`). On a native stdin source, the path size is zero. For
+embedded preludes, descriptors -1 and -2 identify their static byte records.
 
 Each window descriptor stores its start and byte count as U32 at offsets 0
 and 4, and the U64 backing address at offset 8. The workspace begins with

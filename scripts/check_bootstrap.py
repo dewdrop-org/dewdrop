@@ -40,7 +40,7 @@ fn observed_kind(token: Token) -> U32 {
     if locality_token(token) { return 9; }
     if head == 34 { return 5; }
     if head == 39 { return 10; }
-    if name_token(token) || import_spelling(token) || guard_spelling(first, stop) { return 1; }
+    if name_token(token) || import_spelling(token) || guard_spelling(first, stop) || opaque_spelling(first, stop) { return 1; }
     if head == 98 { return 6; }
     if head == 119 { return 11; }
     if digit(head) {
@@ -165,6 +165,9 @@ class Stage(Host):
 
     def host_source_file_end(self, _caller, first):
         return self.prelude_ends.get(first, -1)
+
+    def host_source_module_id(self, _caller, _first):
+        return 0
 
     def host_source_prelude(self, _caller, index):
         if index >= len(PRELUDE):

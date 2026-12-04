@@ -401,14 +401,14 @@ fn verify_block_instructions(fn_id: i64, routine: Signature, check_calls: bool, 
             invariant(node.count == callee.parameter_count + hidden);
             if callee.kind != Runtime {
                 for arg in callee.parameter_count {
-                    invariant(values[operand(node, arg)].ty == callee.parameter_types[arg]);
+                    invariant(repr_type(values[operand(node, arg)].ty) == repr_type(callee.parameter_types[arg]));
                 }
                 if hidden == 1 {
-                    invariant(values[operand(node, callee.parameter_count)].ty == callee.result);
+                    invariant(repr_type(values[operand(node, callee.parameter_count)].ty) == repr_type(callee.result));
                 }
                 invariant(callee.kind != Callback);
                 if foreign_void(callee) { invariant(result < 0); }
-                else { invariant(result >= 0 && values[result].ty == callee.result); }
+                else { invariant(result >= 0 && repr_type(values[result].ty) == repr_type(callee.result)); }
             } else {
                 for arg in node.count {
                     let actual = values[operand(node, arg)].ty;
@@ -475,8 +475,8 @@ fn verify_block_instructions(fn_id: i64, routine: Signature, check_calls: bool, 
         } else if node.op == Parameter {
             invariant(block_id == 0 && node.count == 0 && result >= 0);
             if a == routine.parameter_count {
-                invariant(is_dynamic(routine.result) && values[result].ty == routine.result);
-            } else { invariant(a < routine.parameter_count && values[result].ty == routine.parameter_types[a]); }
+                invariant(is_dynamic(routine.result) && repr_type(values[result].ty) == repr_type(routine.result));
+            } else { invariant(a < routine.parameter_count && repr_type(values[result].ty) == repr_type(routine.parameter_types[a])); }
         } else if node.op == ObjectAlloc {
             invariant(node.count == 0 && result >= 0);
             let ty = values[result].ty;
@@ -537,7 +537,7 @@ fn verify_block_instructions(fn_id: i64, routine: Signature, check_calls: bool, 
         } else if node.op == Return {
             invariant(node.count == 1);
             let value = values[operand(node, 0)];
-            invariant(value.ty == routine.result || (routine.kind == Callback && value.ty == Int));
+            invariant(repr_type(value.ty) == repr_type(routine.result) || (routine.kind == Callback && value.ty == Int));
         }
         if track_dom {
             let ckey = instruction_check_key(node);

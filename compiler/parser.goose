@@ -48,7 +48,7 @@ fn item_end() {
 fn name() -> i64 {
     if lexer.current.kind != Identifier { fail(token_offset(), "expected a name"); }
     let token = token_offset();
-    if at("import") || at("guard") { fail(token, "reserved keyword"); }
+    if at("import") || at("guard") || at("opaque") { fail(token, "reserved keyword"); }
     advance_token();
     token
 }
@@ -629,11 +629,15 @@ fn declarations() {
             has_locality = true;
         }
         let public = accept("pub");
-        if public && !at("record") && !at("root") && !at("struct") && !at("enum") &&
+        let is_opaque = accept("opaque");
+        if is_opaque && !at("struct") && !at("enum") {
+            fail(token_offset(), "opaque modifier applies only to struct and enum declarations");
+        }
+        if public && !is_opaque && !at("record") && !at("root") && !at("struct") && !at("enum") &&
            !at("fn") && !at("recursive") && !at("const") {
             fail(token_offset(), "visibility is not allowed on this declaration");
         }
-        if freestanding && (at("record") || at("root") || at("struct") || at("enum") || at("impl")) {
+        if freestanding && (at("record") || at("root") || at("struct") || at("impl")) {
             fail(token_offset(), "freestanding declarations must use scalar storage");
         }
         if has_locality && !at("fn") && !at("recursive") && !at("export") {
@@ -699,7 +703,8 @@ fn declarations() {
             let ty = resolve_type(item.parameter_types[parameter], context);
             let checked_array = array_reference(ty) && item.kind == Host && item.import_module == "rt" &&
                 item.import_field.len >= 3 && item.import_field[0..3] == "ds_";
-            if !local && !checked_array && (is_dynamic(ty) || rodata_sequence(ty) || vector_type(ty) || array_reference(ty)) {
+            let eff = repr_type(ty);
+            if !local && !checked_array && (is_dynamic(eff) || rodata_sequence(eff) || vector_type(eff) || array_reference(eff)) {
                 fail(item.parameter_names[parameter], "foreign and exported parameters must be scalar");
             }
             if item.receiver && parameter == 0 && ty != context.owner {
@@ -714,7 +719,9 @@ fn declarations() {
             fail(item.name, "dynamic result requires a local signature and a destination parameter");
         }
         functions[index].result = result;
-        check_raw_signature(index);
+    }
+    for index in functions.len {
+        if functions[index].kind != Runtime { check_raw_signature(index); }
     }
 }
 
@@ -1232,8 +1239,8 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
             value = parse_generic_call(generic, hint, qualified, id);
         } else if qualified { value = qualified_value(id, hint); }
         else if shape_type(hint) && bound_name(id) < 0 && function_named(id) < 0 &&
-                aggregate_named(id) < 0 && !builtin(spelling(id)) &&
-                enum_type(hint) {
+                (aggregate_named(id) < 0 || aggregate_decls[aggregate_named(id)].kind == Enumeration) &&
+                !builtin(spelling(id)) && enum_type(hint) {
             value = construct(hint, shape_named_form(hint, id), id);
         } else if invocation {
             advance_token();
@@ -1741,6 +1748,9 @@ fn bodies(mode: i64) {
         }
         invariant(mode < PlanBodies || functions.len == known_signatures);
         if freestanding { verify_freestanding(); }
+        for index in values.len {
+            if is_newtype(values[index].ty) { values[index].ty = repr_type(values[index].ty); }
+        }
         verify_function(id, mode <= AnalyzeBodies);
         let promoted = promote_scratch_joins();
         let trimmed = trim_region_copies();

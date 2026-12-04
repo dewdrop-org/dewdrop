@@ -13,6 +13,7 @@ import tempfile
 
 from link_native import FORMATS, global_functions, object_sections
 from link_wasm import exports, sections
+from package_link import compiler_source_args
 from self_host_matrix import native_host_arch, native_host_os
 
 
@@ -112,8 +113,9 @@ def run_tests(args):
     with tempfile.TemporaryDirectory(prefix="dewdrop-tests-") as directory:
         work = Path(directory)
         artifact = work / "tests"
+        source_args = compiler_source_args(project, sources, getattr(args, "module_sources", ()))
         with artifact.open("wb") as output:
-            subprocess.run((compiler, "--test", *options, *sources), cwd=project, stdout=output, check=True)
+            subprocess.run((compiler, "--test", *options, *source_args), cwd=project, stdout=output, check=True)
         cases = test_cases(artifact.read_bytes(), platform)
         linker = [sys.executable]
         if platform is None:
@@ -194,6 +196,9 @@ def main(argv=None, *, prog=None):
     parser.add_argument("--link-arg", dest="link_arg", action="append", default=[], metavar="ARG",
                         help="pass an extra raw argument to the native linker")
     parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
+    parser.add_argument("--module", dest="module_sources", nargs=2, action="append", default=[],
+                        metavar=("NAME", "FILE"),
+                        help="add a source file belonging to an external module namespace")
     args = parser.parse_intermixed_args(argv)
     try:
         return run_tests(args)

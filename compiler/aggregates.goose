@@ -14,7 +14,8 @@ struct FormDecl { name: i64, kind: i64, first: i64, count: i64 }
 struct MemberDecl { name: i64, syntax: i64, writable: bool }
 struct Shape {
     declaration: i64, arguments: i64[6], first: i64, count: i64,
-    words: i64, array_wrapper: bool, complete: bool, arena: bool = false
+    words: i64, array_wrapper: bool, complete: bool, arena: bool = false,
+    newtype_repr: i64 = 0
 }
 struct ShapeForm { name: i64, kind: i64, first: i64, count: i64 }
 struct ShapeField { name: i64, ty: i64, offset: i64, writable: bool, indirect: bool = false }
@@ -125,7 +126,7 @@ fn read_aggregate(kind: i64) {
     let token = name();
     check_top_name(token);
     let type_parameters = type_parameter_list();
-    if freestanding && type_parameters.count != 0 { fail(token, "freestanding type aliases cannot be generic"); }
+    if freestanding && kind == Alias && type_parameters.count != 0 { fail(token, "freestanding type aliases cannot be generic"); }
     let first = form_decls.len;
     var target = -1;
     if kind == Alias {
@@ -165,18 +166,38 @@ fn read_aggregate(kind: i64) {
             item_end();
         }
     }
+    if freestanding && kind != Alias && !(kind == Enumeration && form_decls.len - first == 1 &&
+       form_decls[first].kind != UnitVariant && form_decls[first].count == 1) {
+        fail(token, "freestanding declarations must use scalar storage");
+    }
     declare_name(token, AggregateDeclaration, aggregate_decls.len);
     aggregate_decls.push(AggregateDecl { name: token, kind: kind, parameters: type_parameters.names,
                                         parameter_count: type_parameters.count, first: first,
                                         count: form_decls.len - first, target: target });
 }
 
+fn is_single_value_enum_decl(decl: AggregateDecl) -> bool {
+    return decl.kind == Enumeration && decl.count == 1 &&
+           form_decls[decl.first].kind == TupleVariant && form_decls[decl.first].count == 1;
+}
+
 fn shape_type(ty: i64) -> bool {
     return ty >= CompositeBase && ty < ReferenceBase;
 }
 
+fn is_newtype(ty: i64) -> bool {
+    return shape_type(ty) && (ty - CompositeBase) < shapes.len && shapes[ty - CompositeBase].newtype_repr != 0;
+}
+
+fn repr_type(ty: i64) -> i64 {
+    return if shape_type(ty) && (ty - CompositeBase) < shapes.len && shapes[ty - CompositeBase].newtype_repr != 0 {
+        shapes[ty - CompositeBase].newtype_repr
+    } else { ty };
+}
+
 fn shape_words(ty: i64) -> i64 {
-    return if shape_type(ty) { shapes[ty - CompositeBase].words } else if two_word(ty) { 2 } else { 1 };
+    let eff = repr_type(ty);
+    return if shape_type(eff) { shapes[eff - CompositeBase].words } else if two_word(eff) { 2 } else { 1 };
 }
 
 fn no_type_bindings() -> ResolveContext {
@@ -272,6 +293,27 @@ recursive fn resolve_aggregate(id: i64, args: i64[6], token: i64) -> i64 {
             shape_fields.push(ShapeField { name: member.name, ty: 0, offset: 0, writable: member.writable });
         }
     }
+    if is_single_value_enum_decl(declaration) {
+        let form = form_decls[declaration.first];
+        let concrete = shape_forms[first];
+        let member = member_decls[form.first];
+        let inner = resolve_type(member.syntax, environment);
+        if incomplete_shape(inner) { fail(token, "recursive single-value enum has infinite size"); }
+        let eff = repr_type(inner);
+        if freestanding && !raw_scalar(eff) { fail(token, "freestanding declarations must use scalar storage"); }
+        shape_fields[concrete.first].ty = inner;
+        shape_fields[concrete.first].offset = 0;
+        shape_fields[concrete.first].indirect = false;
+        shapes[slot].newtype_repr = eff;
+        shapes[slot].words = if is_dynamic(eff) && shape_type(eff) { shapes[eff - CompositeBase].words }
+                             else if two_word(eff) { 2 } else { 1 };
+        shapes[slot].array_wrapper = eff == Array || (shape_type(eff) && shapes[eff - CompositeBase].array_wrapper);
+        shapes[slot].arena = shape_type(eff) && shapes[eff - CompositeBase].arena;
+        shapes[slot].complete = true;
+        invariant(active_aggregate_shapes[active_aggregate_shapes.len - 1] == slot);
+        active_aggregate_shapes.pop();
+        return slot + CompositeBase;
+    }
     let tag_words = if declaration.kind == Enumeration { 1 } else { 0 };
     var size = tag_words;
     for index in declaration.count {
@@ -281,10 +323,11 @@ recursive fn resolve_aggregate(id: i64, args: i64[6], token: i64) -> i64 {
         for field in form.count {
             let member = member_decls[form.first + field];
             let ty = resolve_type(member.syntax, environment);
-            if vector_type(ty) { fail(member.name, "aggregate fields cannot store SIMD vectors"); }
-            if array_element(ty) > 0 && declaration.kind == Structure && form.count == 1 && !member.writable {
+            let eff = repr_type(ty);
+            if vector_type(eff) { fail(member.name, "aggregate fields cannot store SIMD vectors"); }
+            if array_element(eff) > 0 && declaration.kind == Structure && form.count == 1 && !member.writable {
                 shapes[slot].array_wrapper = true;
-            } else if ty == Array || (shape_type(ty) && shapes[ty - CompositeBase].array_wrapper) {
+            } else if eff == Array || (shape_type(eff) && shapes[eff - CompositeBase].array_wrapper) {
                 fail(token, "growable array must be the only member of its struct");
             }
             let indirect = incomplete_shape(ty);
@@ -336,11 +379,12 @@ fn shape_named_field(form: ShapeForm, token: i64) -> i64 {
 }
 
 fn alloc_value(ty: i64, token: i64) -> i64 {
-    if !shape_type(ty) || shapes[ty - CompositeBase].array_wrapper {
+    let eff = repr_type(ty);
+    if !shape_type(eff) || shapes[eff - CompositeBase].array_wrapper {
         return call(rt_array, ty, [], token);
     }
-    let arena = if shapes[ty - CompositeBase].arena { 1 } else { 0 };
-    return append_instruction(ObjectAlloc, ty, [], shape_words(ty), arena, token);
+    let arena = if shapes[eff - CompositeBase].arena { 1 } else { 0 };
+    return append_instruction(ObjectAlloc, ty, [], shape_words(eff), arena, token);
 }
 
 fn load_slot(owner: i64, offset: i64, ty: i64, token: i64) -> i64 {
@@ -360,44 +404,48 @@ fn snapshot_member(owner: i64, offset: i64, ty: i64, arena: bool, token: i64) ->
 
 fn store_member(owner: i64, field: ShapeField, value: i64, token: i64) {
     require_type(value, field.ty, token);
+    let eff = repr_type(field.ty);
+    let stored = if eff != field.ty { append_instruction(Rebrand, eff, [value], 0, 0, token) } else { value };
     if field.indirect {
         // A published box is a snapshot. Copies of its enclosing aggregate
         // may share the handle until a chained write replaces that box.
-        let box = snapshot_member(value, 0, field.ty, true, token);
+        let box = snapshot_member(stored, 0, eff, true, token);
         store_slot(owner, field.offset, box, token);
-    } else if shape_type(field.ty) {
+    } else if shape_type(eff) {
         let offset = constant(field.offset, token);
         let zero = constant(0, token);
-        let width = constant(shape_words(field.ty), token);
-        call(rt_region, 0, [owner, offset, value, zero, width], token);
-    } else if two_word(field.ty) || field.ty == Float32 {
-        let low = append_instruction(ExtractLow32, Int, [value], 0, 0, token);
+        let width = constant(shape_words(eff), token);
+        call(rt_region, 0, [owner, offset, stored, zero, width], token);
+    } else if two_word(eff) || eff == Float32 {
+        let low = append_instruction(ExtractLow32, Int, [stored], 0, 0, token);
         store_slot(owner, field.offset, low, token);
-        if two_word(field.ty) {
-            let high = append_instruction(ExtractHigh32, Int, [value], 0, 0, token);
+        if two_word(eff) {
+            let high = append_instruction(ExtractHigh32, Int, [stored], 0, 0, token);
             store_slot(owner, field.offset + 1, high, token);
         }
-    } else { store_slot(owner, field.offset, value, token); }
+    } else { store_slot(owner, field.offset, stored, token); }
 }
 
 fn load_member(owner: i64, field: ShapeField, token: i64) -> i64 {
-    if two_word(field.ty) {
+    let eff = repr_type(field.ty);
+    var loaded = -1;
+    if two_word(eff) {
         let low = load_slot(owner, field.offset, Int, token);
         let high = load_slot(owner, field.offset + 1, Int, token);
-        return append_instruction(Join64, field.ty, [low, high], 0, 0, token);
-    }
-    if field.ty == Float32 {
+        loaded = append_instruction(Join64, eff, [low, high], 0, 0, token);
+    } else if eff == Float32 {
         let bits = load_slot(owner, field.offset, Int, token);
-        return append_instruction(Float32FromBits, Float32, [bits], 0, 0, token);
+        loaded = append_instruction(Float32FromBits, Float32, [bits], 0, 0, token);
+    } else if !shape_type(eff) {
+        loaded = load_slot(owner, field.offset, eff, token);
+    } else if field.indirect {
+        let box = load_slot(owner, field.offset, eff, token);
+        loaded = snapshot_member(box, 0, eff, false, token);
+    } else {
+        loaded = snapshot_member(owner, field.offset, eff, false, token);
     }
-    if !shape_type(field.ty) {
-        return load_slot(owner, field.offset, field.ty, token);
-    }
-    if field.indirect {
-        let box = load_slot(owner, field.offset, field.ty, token);
-        return snapshot_member(box, 0, field.ty, false, token);
-    }
-    return snapshot_member(owner, field.offset, field.ty, false, token);
+    if eff != field.ty { return append_instruction(Rebrand, field.ty, [loaded], 0, 0, token); }
+    return loaded;
 }
 
 fn follow_boxed_members(owner: i64, path: const ShapeField[:], write: bool, token: i64) -> i64 {
@@ -494,6 +542,28 @@ fn named_constructor(owner: i64, form: ShapeForm, token: i64) {
 fn construct(ty: i64, tag: i64, token: i64) -> i64 {
     let shape = shapes[ty - CompositeBase];
     let form = shape_forms[shape.first + tag];
+    if shape.newtype_repr != 0 {
+        let field = shape_fields[form.first];
+        var input = -1;
+        if form.kind == NamedVariant {
+            expect("::");
+            expect("{");
+            let member = name();
+            if spelling(member) != spelling(field.name) { fail(member, "unknown struct field"); }
+            expect(":");
+            input = typed_expression(1, field.ty, false);
+            require_type(input, field.ty, token);
+            item_end();
+            expect("}");
+        } else {
+            expect("(");
+            input = typed_expression(1, field.ty, true);
+            require_type(input, field.ty, token);
+            accept(",");
+            expect(")");
+        }
+        return append_instruction(Rebrand, ty, [input], 0, 0, token);
+    }
     let owner = alloc_value(ty, token);
     if aggregate_decls[shape.declaration].kind == Enumeration {
         let tag_value = constant(tag, token);
@@ -592,6 +662,9 @@ fn inferred_constructor(declaration: i64, variant: i64, token: i64) -> i64 {
         if context.types[index] == 0 { fail(token, "generic constructor requires a concrete expected type"); }
     }
     let ty = resolve_aggregate(declaration, context.types, token);
+    if shapes[ty - CompositeBase].newtype_repr != 0 {
+        return append_instruction(Rebrand, ty, [inputs[0]], 0, 0, token);
+    }
     let owner = alloc_value(ty, token);
     if item.kind == Enumeration {
         let tag = constant(variant, token);

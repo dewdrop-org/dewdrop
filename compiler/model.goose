@@ -425,7 +425,8 @@ fn invariant(ok: bool) {
 }
 
 fn is_dynamic(ty: i64) -> bool {
-    return ty == Array || (ty >= CompositeBase && ty < ReferenceBase);
+    let eff = repr_type(ty);
+    return eff == Array || (eff >= CompositeBase && eff < ReferenceBase);
 }
 
 fn can_trim_parameters(routine: Signature) -> bool {
@@ -533,14 +534,15 @@ fn branch(condition: i64, yes: i64, no: i64, token: i64) {
 }
 
 fn foreign_void(routine: Signature) -> bool {
-    return (routine.kind == Host || routine.kind == HostCallback) && routine.result == Unit;
+    return (routine.kind == Host || routine.kind == HostCallback) && repr_type(routine.result) == Unit;
 }
 
 fn exposed(routine: Signature) -> bool {
     if routine.kind == Export || routine.kind == Callback { return true; }
-    if routine.kind != Public || is_dynamic(routine.result) || rodata_sequence(routine.result) || vector_type(routine.result) || array_reference(routine.result) { return false; }
+    let result = repr_type(routine.result);
+    if routine.kind != Public || is_dynamic(result) || rodata_sequence(result) || vector_type(result) || array_reference(result) { return false; }
     for index in routine.parameter_count {
-        let ty = routine.parameter_types[index];
+        let ty = repr_type(routine.parameter_types[index]);
         if is_dynamic(ty) || rodata_sequence(ty) || vector_type(ty) || array_reference(ty) { return false; }
     }
     true

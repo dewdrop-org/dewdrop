@@ -1,10 +1,11 @@
 fn risc_bank(ty: i64) -> i64 {
-    if float_type(ty) || (arm_machine() && vector_type(ty)) { return 1; }
-    return if vector_type(ty) { 2 } else { 0 };
+    let eff = repr_type(ty);
+    if float_type(eff) || (arm_machine() && vector_type(eff)) { return 1; }
+    return if vector_type(eff) { 2 } else { 0 };
 }
 
 fn risc_abi_register(routine: Signature, ordinal: i64) -> i64 {
-    let ty = routine.parameter_types[ordinal];
+    let ty = repr_type(routine.parameter_types[ordinal]);
     let bank = risc_bank(ty);
     var offset = 0;
     for index in ordinal {
@@ -138,12 +139,13 @@ fn risc_call_node(node: InstructionNode, result: i64) {
     else if callee.raw_op != 0 { emit_risc_raw(callee.raw_op); }
     else { risc_call(node.a); }
     if result < 0 || !live_values[result] || risc_rematerialize(result) { return; }
-    if vector_type(callee.result) { risc_write_vector(result, risc_vec_arg(0)); }
-    else if float_type(callee.result) { risc_write_fp(result, risc_fp_arg(0)); }
+    let cres = repr_type(callee.result);
+    if vector_type(cres) { risc_write_vector(result, risc_vec_arg(0)); }
+    else if float_type(cres) { risc_write_fp(result, risc_fp_arg(0)); }
     else {
         let foreign = callee.kind == Host || callee.kind == HostCallback;
         let ret = risc_arg(0);
-        if foreign && callee.result == Bool { risc_keep_bits(ret, ret, 8); }
+        if foreign && cres == Bool { risc_keep_bits(ret, ret, 8); }
         risc_write(result, ret);
     }
 }

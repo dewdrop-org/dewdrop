@@ -349,6 +349,41 @@ recursive fn read_pattern(value: i64, reject: i64, scope: i64, shared_tag: i64 =
         bind_pattern(identifier, value, scope);
         return -2;
     }
+    if shape.newtype_repr != 0 {
+        let form = shape_forms[shape.first + tag];
+        let field = shape_fields[form.first];
+        let inner = append_instruction(Rebrand, field.ty, [value], 0, 0, token);
+        var complete = true;
+        if form.kind == TupleVariant {
+            expect("(");
+            if !accept("...") {
+                if read_pattern(inner, reject, scope) != -2 { complete = false; }
+            }
+            accept(",");
+            expect(")");
+        } else {
+            expect("{");
+            var matched_field = false;
+            var rest = false;
+            while !accept("}") {
+                if accept("...") {
+                    if rest { fail(lexer.previous.start, "duplicate rest pattern"); }
+                    rest = true;
+                } else {
+                    let field_token = name();
+                    if spelling(field_token) != spelling(field.name) { fail(field_token, "unknown struct field"); }
+                    if matched_field { fail(field_token, "duplicate pattern field"); }
+                    matched_field = true;
+                    if accept(":") {
+                        if read_pattern(inner, reject, scope) != -2 { complete = false; }
+                    } else { bind_pattern(field_token, inner, scope); }
+                }
+                item_end();
+            }
+            if !rest && !matched_field { fail(token, "struct pattern is missing a field"); }
+        }
+        return if complete { -2 } else { -1 };
+    }
     let actual = if shared_tag >= 0 { shared_tag } else { load_slot(value, 0, Int, token) };
     let expected = constant(tag, token);
     let test = append_instruction(Equal, Bool, [actual, expected], 0, 0, token);

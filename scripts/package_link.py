@@ -123,3 +123,35 @@ def package_artifact(packages, name, target):
                 raise ValueError(f"provider artifact for {name} escapes {directory}")
             return resolved
     raise ValueError(f"package {name} has no provider for {target}; expected {' or '.join(map(str, candidates))}")
+
+
+def _nearest_manifest_root(directory):
+    directory = directory.resolve()
+    for candidate in (directory, *directory.parents):
+        if (candidate / "dew.json").is_file():
+            return candidate
+    return None
+
+
+def compiler_source_args(project_dir, sources, module_sources=()):
+    """Build compiler source arguments, isolating files from other dew.json packages with --module."""
+    project_dir = Path(project_dir).resolve()
+    project_root = _nearest_manifest_root(project_dir) or project_dir
+    local_files = []
+    external_groups = {}
+    for source in sources:
+        source_path = Path(source)
+        resolved = (project_dir / source_path).resolve() if not source_path.is_absolute() else source_path.resolve()
+        owner_root = _nearest_manifest_root(resolved.parent)
+        if owner_root is not None and owner_root != project_root:
+            external_groups.setdefault(owner_root.as_posix(), []).append(str(source))
+        else:
+            local_files.append(str(source))
+    for module_name, path in module_sources:
+        if not module_name:
+            raise ValueError("--module name must be non-empty")
+        external_groups.setdefault(module_name, []).append(str(path))
+    result = list(local_files)
+    for module_name, paths in external_groups.items():
+        result.extend(("--module", module_name, *paths))
+    return result
