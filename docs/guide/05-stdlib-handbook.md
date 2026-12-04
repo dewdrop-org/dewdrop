@@ -80,7 +80,7 @@ test "parse and format integers" {
 
 ### `stdlib/sort.dew`
 
-Stable ascending **bottom-up merge sort** for every ordered integer array type:
+These functions sort integer arrays in ascending order using in-place introsort.
 
 - `sort_u8(items: Ref<Array<U8>>) -> U32`
 - `sort_u32(items: Ref<Array<U32>>) -> U32`

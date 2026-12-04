@@ -11,7 +11,7 @@ concatenate the sources into one file with line breaks between them.
   helpers for growable arrays.
 - `bytes.dew`: equality, ordering, prefix/suffix/search, ASCII case conversion,
   and copying immutable strings into growable byte arrays.
-- `sort.dew`: stable ascending bottom-up merge sorts for every ordered integer
+- `sort.dew`: ascending in-place introsort for every ordered integer
   array type currently supported by Dew's growable arrays (see also
   `fast_sort.dew` for linear-time radix and counting sorts).
 
