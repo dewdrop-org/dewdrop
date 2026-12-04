@@ -499,7 +499,7 @@ fn x86_lookup_value(tape: Words, edge: U32) -> U64 {
 
 // Count incoming transfers once per function. Every internal label in this
 // straight-line chain has exactly one predecessor, already checked locally.
-fn x86_lookup_closed(tape: Words, first: U32, merge: U32, probes: Words, incoming: Words) -> Bool {
+fn x86_branch_region_closed(tape: Words, first: U32, merge: U32, probes: Words, incoming: Words) -> Bool {
     if first < tape[5] && tape[5] < merge { return false; }
     if incoming.length == 0 {
         let count = tape.length / 7;
@@ -530,6 +530,28 @@ fn x86_lookup_closed(tape: Words, first: U32, merge: U32, probes: Words, incomin
         pos = pos + 7;
     }
     true
+}
+
+// Recognize a closed true arm whose only instruction is an unconditional
+// nonreturning routine call. The arguments are rematerialized literals.
+fn x86_cold_call(tape: Words, row: U32, module: Words, probes: Words, incoming: Words) -> U32 {
+    let yes = tape[row + 2];
+    let no = tape[row + 6];
+    if yes != row + 7 || tape[row + 4] != yes || no <= yes || tape[yes] != 21 || tape[no] != 21 { return 0; }
+    let call = x86_next_real(tape, yes);
+    if call == 0 || tape[call] != 4 || tape[call + 3] != 0 { return 0; }
+    let callee = tape[call + 1];
+    if module[callee + 3] == 2 || (module[callee + 22] & U32_BIT29) == 0 { return 0; }
+    var args = tape[call + 2];
+    while args != 0 {
+        let val = unalias(tape, tape[args + 1]);
+        if tape[val] != 0 || !integer_type(tape[val + 6]) { return 0; }
+        args = tape[args + 2];
+    }
+    let edge = x86_next_real(tape, call);
+    if edge == 0 || tape[edge] != 23 || tape[edge + 3] != 0 || tape[edge + 6] != 0 ||
+        x86_next_real(tape, edge) != no || !x86_branch_region_closed(tape, row, no, probes, incoming) { return 0; }
+    call
 }
 
 fn x86_try_lookup(code: Words, tape: Words, row_prior: U64, probes: Words, incoming: Words) -> U32 {
@@ -579,7 +601,7 @@ fn x86_try_lookup(code: Words, tape: Words, row_prior: U64, probes: Words, incom
     }
     let span = high - low + 1;
     // Byte table plus dispatch should be smaller than the displaced arms.
-    if keyval.length < 10 || span > keyval.length * 7 || !x86_lookup_closed(tape, row, merge, probes, incoming) { return 0; }
+    if keyval.length < 10 || span > keyval.length * 7 || !x86_branch_region_closed(tape, row, merge, probes, incoming) { return 0; }
     let bytes: Array<U32> = [];
     while bytes.length < span { bytes.push(fallback); }
     var i = keyval.length;
@@ -3499,6 +3521,19 @@ fn x86_slot_update(code: Words, tape: Words, row_prior: U64, probes: Words, acti
     write
 }
 
+// Read the low byte of a word-backed U8 slot. Indexed accesses retain the
+// four-byte element stride and use the already-checked index in RAX.
+fn x86_load_slot_byte(code: Words, base: U32, dest: U32, indexed: Bool, disp: U32) -> Unit {
+    let rex = 64u32 | ((dest >> 3) << 2) | (base >> 3);
+    if rex != 64 { code_bytes(code, rex, 1); }
+    let mode = if disp != 0 || (base & 7) == 5 { 64u32 } else { 0u32 };
+    let sib = indexed || (base & 7) == 4;
+    let modrm = mode | ((dest & 7) << 3) | (if sib { 4u32 } else { base & 7 });
+    code_bytes(code, 46607u32 | (modrm << 16), 3);
+    if sib { code_bytes(code, if indexed { 128u32 | (base & 7) } else { 36u32 }, 1); }
+    if mode != 0 { code_bytes(code, disp, 1); }
+}
+
 fn x86_emit_slot_fast(code: Words, tape: Words, row_prior: U64, probes: Words, action_info: U64, stubs: Words) -> Bool {
     let row = u32_low(row_prior);
     let prior = u32_high(row_prior);
@@ -3695,6 +3730,21 @@ fn x86_emit_slot_fast(code: Words, tape: Words, row_prior: U64, probes: Words, a
             jae_pos = native_jump(code, 131); // jae .slow
         }
         let dreg = x86_home_reg(code, slot_home);
+        // The failed read path traps. A successful load normalizes U8 in its
+        // destination register, including when the storage word has high bits.
+        if x86_v3(code) && !is_write && tape[row + 6] == 6 && tape[row + 3] != 0 {
+            let mbase = if dreg < 16 { dreg } else { native_slot(code, 1, slot_home, true, true); 1u32 };
+            let home = tape[row + 5];
+            let dst = if home != 0 && home < U32_SIGN_BIT { x86_home_reg(code, home) } else { 16u32 };
+            x86_load_slot_byte(code, mbase, if dst < 16 { dst } else { 0u32 }, !direct_mem,
+                if direct_mem { direct_disp } else { idx_disp });
+            let done = code[0];
+            if dst == 16 && home != 0 { native_slot(code, 0, home, false, true); }
+            if !bounds_elided {
+                stubs.push(jae_pos); stubs.push(done); stubs.push(row); stubs.push(handle_row); stubs.push(borrow_elided); stubs.push(pi);
+            }
+            return dst == 16 && home != 0 && home < U32_SIGN_BIT;
+        }
         if direct_mem {
             let mbase = if dreg < 16 { dreg } else { native_slot(code, 1, slot_home, true, true); 1u32 };
             if is_write { x86_mem_base(code, 137, 2, mbase, direct_disp, wide); }
@@ -6079,6 +6129,59 @@ fn x86_emit_fma(code: Words, tape: Words, row: U32, dst: U32) -> U32 {
     else { x86_vex_fp_math_reg(code, 1, wide, 0, 0, 1) } // x*y - acc
 }
 
+fn x86_operand_gpr(code: Words, tape: Words, value: U32, prior: U32) -> U32 {
+    if (prior != 0 && unalias(tape, value) == prior) || native_forwarded(tape, value) { return 0; }
+    let home = x86_home_of(tape, value);
+    if home == 0 { 16u32 } else { x86_home_reg(code, home - 1) }
+}
+
+fn x86_direct_integer(code: Words, tape: Words, row: U32, prior: U32, dst: U32) -> Bool {
+    let op = tape[row];
+    let scalar = if op >= 124 { op - 18 } else { op };
+    var left = tape[row + 1];
+    var right = tape[row + 2];
+    if tape[left] == 0 && scalar != 107 { let swap = left; left = right; right = swap; }
+    let src = x86_operand_gpr(code, tape, left, prior);
+    if src >= 16 { return false; }
+    let wide = is_wide(tape[row + 6]);
+    if tape[right] != 0 {
+        if scalar != 106 { return false; }
+        let idx = x86_operand_gpr(code, tape, right, prior);
+        if idx >= 16 || idx == 4 || dst == src || dst == idx { return false; }
+        x86_indexed_operand(code, src, 0, 0, wide, 141u32 | (dst << 8) | (idx << 16));
+        return true;
+    }
+    let literal = constant_bits_at(tape, right);
+    let bits = u32_low(literal);
+    if scalar == 113 && (literal == 255u64 || literal == 65535u64) {
+        let rex = 64u32 | ((dst >> 3) << 2) | (src >> 3);
+        if rex != 64 || (literal == 255u64 && (src & 7) >= 4) { code_bytes(code, rex, 1); }
+        let opcode = if literal == 255u64 { 182u32 } else { 183u32 };
+        code_bytes(code, 15u32 | (opcode << 8) | ((192u32 | ((dst & 7) << 3) | (src & 7)) << 16), 3);
+        return true;
+    }
+    if wide && literal + 2147483648u64 > 4294967295u64 { return false; }
+    if scalar == 106 || scalar == 107 {
+        let disp = if scalar == 106 { bits } else { 0u32 - bits };
+        if dst == src || disp + 128u32 > 255u32 { return false; }
+        x86_mem_base(code, 141, dst, src, disp, wide);
+        return true;
+    }
+    if scalar != 108 { return false; }
+    if (bits == 3 || bits == 5 || bits == 9) && src != 4 {
+        let shift = if bits == 3 { 1u32 } else if bits == 5 { 2u32 } else { 3u32 };
+        x86_indexed_operand(code, src, shift, 0, wide, 141u32 | (dst << 8) | (src << 16));
+        return true;
+    }
+    let rex = (if wide { 72u32 } else { 64u32 }) | ((dst >> 3) << 2) | (src >> 3);
+    if rex != 64 { code_bytes(code, rex, 1); }
+    let narrow = bits + 128u32 <= 255u32;
+    let modrm = 192u32 | ((dst & 7) << 3) | (src & 7);
+    code_bytes(code, (if narrow { 107u32 } else { 105u32 }) | (modrm << 8), 2);
+    code_bytes(code, bits, if narrow { 1u32 } else { 4u32 });
+    true
+}
+
 fn x86_try_direct_op(code: Words, tape: Words, row: U32, prior: U32) -> Bool {
     let op = tape[row];
     let dhome = tape[row + 5];
@@ -6218,6 +6321,8 @@ fn x86_try_direct_op(code: Words, tape: Words, row: U32, prior: U32) -> Bool {
     }
     // 4. Direct in-place integer ALU (+, -, *, &, |, ^) on home.
     if !x86_scalar_alu(op) { return false; }
+    if dreg < 16 && x86_v3(code) && !debug_tape_preserved(tape) &&
+        x86_direct_integer(code, tape, row, prior, dreg) { return true; }
     let scalar = if op >= 124 { op - 18 } else { op };
     let wide = is_wide(ty);
     var left = tape[row + 1];
@@ -6727,7 +6832,8 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
         0u32
     } else { U32_MAX };
     var forwarded = 0u32;
-    let lookup_incoming: Array<U32> = [];
+    let cold_calls: Array<U32> = [];
+    let branch_incoming: Array<U32> = [];
     var action_cursor = 0u32;
     while row <= end {
         if row == tape[5] {
@@ -6802,7 +6908,19 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
         }
         else if op == 22 {
             if x86_v3(code) && !arm_target(code) && !rv_target(code) && !debugging && !check_clobbers {
-                let join = x86_try_lookup(code, tape, u32_pair(row, prior), probes, &lookup_incoming);
+                let call = x86_cold_call(tape, row, module, probes, &branch_incoming);
+                if call != 0 {
+                    let yes = tape[row + 2];
+                    let no = tape[row + 6];
+                    let edge = x86_next_real(tape, call);
+                    cold_calls.push(yes); cold_calls.push(call); cold_calls.push(tape[edge + 2]);
+                    tape[row + 4] = no;
+                    native_branch(code, tape, row, fixups, prior);
+                    tape[row + 4] = yes;
+                    row = no;
+                    continue;
+                }
+                let join = x86_try_lookup(code, tape, u32_pair(row, prior), probes, &branch_incoming);
                 if join != 0 { row = join; continue; }
             }
             var next_merge = 0u32;
@@ -7038,6 +7156,13 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
     if stubs.length != 0 {
         let flags_save = u32_pair(u32_low(flags), u32_high(flags) | (if has_vec_regs || has_fp_xmm_regs { U32_SIGN_BIT } else { 0u32 }) | (if has_vgp_regs { U32_BIT30 } else { 0u32 }));
         x86_emit_slot_stubs(code, tape, stubs, probes, fixups, flags_save);
+    }
+    var ci = 0u32;
+    while ci < cold_calls.length {
+        tape[cold_calls[ci] + 1] = code[0];
+        native_call_node(code, tape, cold_calls[ci + 1], fixups, module, 0);
+        code_fixup(fixups, 2, native_jump(code, 0), cold_calls[ci + 2]);
+        ci = ci + 3;
     }
     if (native_checks & 2) != 0 && (code[1] & 4) == 0 {
         let loads = (code[1] >> 8) & 4095;
