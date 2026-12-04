@@ -59,7 +59,7 @@ Tool versions are explicitly qualified and enforced at runtime:
 Run all relevant gates before merging debugging changes:
 
 ```sh
-goose++ check compiler/dewdrop.goose
+goose check compiler/dewdrop.goose
 just self-host
 python3 -u scripts/check_debug_model.py --baseline-build build/debug-p0/release-baseline/build
 python3 -u scripts/check_native_debug.py

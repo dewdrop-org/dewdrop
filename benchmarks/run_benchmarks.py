@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = ROOT / "benchmarks"
@@ -25,7 +26,7 @@ RUSTC = os.environ.get("RUSTC") or (
     else shutil.which("rustc") or "rustc"
 )
 CLANG = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "gcc"
-GOOSE = os.environ.get("GOOSE") or shutil.which("goose++") or "goose++"
+GOOSE = os.environ.get("GOOSE") or shutil.which("goose") or "goose"
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 LINK_NATIVE = ROOT / "scripts" / "link_native.py"
 
@@ -282,7 +283,7 @@ def generate_markdown(data: dict) -> str:
         f"- **CPU**: `{data['meta']['cpu']}`",
         f"- **C**: `{data['meta']['c_version']}` (`-O3 -march=native -lm`)",
         f"- **Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=native -C lto=fat -C codegen-units=1`)",
-        f"- **Goose**: `{data['meta']['goose_version']}` (`goose++ build -O2`, GCC backend + multi-version `simd fn`)",
+        f"- **Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
         f"- **Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64-v3` (direct-to-SSA ELF64, static zero-libc Linux binary)",
         "",
     ]
@@ -303,6 +304,21 @@ def generate_markdown(data: dict) -> str:
                     seen.append(key)
                 table[key][lang] = row
         order.extend(seen)
+
+    if "dew" in langs and len(langs) > 1 and not data["checksum_warnings"]:
+        lines.extend(["## Dew runtime against each competitor", "",
+                      "Ratios use per-call medians. A ratio below 1 means Dew was faster. "
+                      "Each case has equal weight in the geometric mean.", "",
+                      "| Competitor | Cases | Dew / competitor | Dew wins |",
+                      "| --- | ---: | ---: | ---: |"])
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("goose", "Upstream Goose")):
+            if lang in langs and order:
+                if any(table[key][l]["median_ns"] <= 0 for key in order for l in ("dew", lang)):
+                    lines.append(f"| {name} | {len(order)} | unavailable | — |")
+                    continue
+                ratios = [table[key]["dew"]["median_ns"] / table[key][lang]["median_ns"] for key in order]
+                lines.append(f"| {name} | {len(ratios)} | {geomean(ratios):.4f}× | {sum(r < 1 for r in ratios)} |")
+        lines.append("")
 
     # Summary geomeans relative to C
     lines.append("## Executive Summary (Geometric Mean Relative to C = 1.00x, lower is faster)")
@@ -356,8 +372,8 @@ def generate_markdown(data: dict) -> str:
             "",
             f"## {suite['title']} (`{sid}`)",
             "",
-            "| Benchmark | Variant | C | Rust | Goose | Dewdrop | Dew / C | Dew / Goose |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Benchmark | Variant | C | Rust | Goose | Dewdrop | Dew / C | Dew / Rust | Dew / Goose |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for _, name, variant in suite_keys:
             row = table[(sid, name, variant)]
@@ -366,13 +382,14 @@ def generate_markdown(data: dict) -> str:
             g_ns = row.get("goose", {}).get("median_ns", 0)
             d_ns = row.get("dew", {}).get("median_ns", 0)
             dc = f"{d_ns / c_ns:.2f}x" if c_ns and d_ns else "—"
+            dr = f"{d_ns / r_ns:.2f}x" if r_ns and d_ns else "—"
             dg = f"{d_ns / g_ns:.2f}x" if g_ns and d_ns else "—"
             lines.append(
                 f"| `{name}` | `{variant}` | "
                 f"{fmt_time(c_ns) if c_ns else '—'} | "
                 f"{fmt_time(r_ns) if r_ns else '—'} | "
                 f"{fmt_time(g_ns) if g_ns else '—'} | "
-                f"{fmt_time(d_ns) if d_ns else '—'} | {dc} | {dg} |"
+                f"{fmt_time(d_ns) if d_ns else '—'} | {dc} | {dr} | {dg} |"
             )
 
     # Checksum status
@@ -616,6 +633,13 @@ def main():
     selected_suites = [s for s in SUITES if not args.suite or s["id"] in args.suite]
     selected_langs = args.lang or ["c", "rust", "goose", "dew"]
 
+    goose_version = get_tool_version([GOOSE, "--version"])
+    if "goose" in selected_langs:
+        with (ROOT / ".mise.toml").open("rb") as config:
+            release = tomllib.load(config)["tools"]["github:aardappel/goose"]
+        if not goose_version.startswith(f"goose v{release} (runtime "):
+            parser.error(f"expected upstream Goose v{release} from .mise.toml, got {goose_version!r} from {GOOSE}")
+
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
 
     results = {
@@ -623,7 +647,7 @@ def main():
             "cpu": get_cpu_model(),
             "c_version": get_tool_version([CLANG, "--version"]),
             "rust_version": get_tool_version([RUSTC, "--version"]),
-            "goose_version": get_tool_version([GOOSE, "--version"]),
+            "goose_version": goose_version,
             "languages": selected_langs,
             "suites": selected_suites,
         },

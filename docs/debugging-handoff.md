@@ -43,7 +43,7 @@ P8 completed the following deliverables across both Bootstrap (`compiler/`) and 
 
 Verified commands run on Linux x86-64 (pinned LLDB 23.1.3 and Wasmtime 39.0.0):
 
-- `goose++ check compiler/dewdrop.goose` and `just self-host` — passed.
+- The bootstrap type check and `just self-host` — passed.
 - `python3 -u scripts/check_optimized_debug.py` — passed (60 Bootstrap + 40 Dew + 2 `self_host` code-identity pairs, live optimized values/splits/inlines on both compilers, symbol pairing & source hashes, 3 self-host compiler debug builds).
 - `python3 -u scripts/check_debug_model.py --baseline-build build/debug-p0/release-baseline/build` — passed (24 baseline byte comparisons + 6 debug-optimization executions + retained tape/prefix/map checks).
 - `python3 -u scripts/check_native_debug.py` — passed (both compilers, stock LLDB + lldb-dap + DWARF verify).

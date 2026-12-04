@@ -1,6 +1,6 @@
 # Dewdrop vs C vs Rust vs Goose — Algorithmic Benchmark Suite
 
-A comprehensive, checksum-verified 4-language benchmark suite comparing **Dewdrop** (self-hosted `build/dewdrop-dew`, direct-to-SSA ELF64, static zero-libc Linux binaries) against **C** (`clang -O3 -march=native`), **Rust** (`rustc -C opt-level=3 -C target-cpu=native -C lto=fat`), and **Goose** (`goose++ build -O2` with automatic multi-version `simd fn` and `checkfree fn` bounds-check elimination).
+A comprehensive, checksum-verified 4-language benchmark suite comparing **Dewdrop** (self-hosted `build/dewdrop-dew`, direct-to-SSA ELF64, static zero-libc Linux binaries) against **C** (`clang -O3 -march=native`), **Rust** (`rustc -C opt-level=3 -C target-cpu=native -C lto=fat`), and **upstream Goose** (the release pinned in `.mise.toml`, built with `goose build -O2` with automatic multi-version `simd fn` and `checkfree fn` bounds-check elimination).
 
 Across **9 suites**, the benchmark covers **39 algorithms** and **75 distinct cases** (both **idiomatic** and **best-case optimized** implementations) × 4 languages = **300 native benchmark results per full run**.
 

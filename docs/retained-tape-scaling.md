@@ -22,7 +22,7 @@ per routine. Every measured artifact was stable across samples by SHA-256.
 
 ## Method
 
-The compiler was built with `make self-host GOOSE=goose++`. Runs used an AMD
+Runs used the self-hosted compiler identified by SHA-256 above on an AMD
 Ryzen 7 8845HS under Linux 7.2.15, pinned with `taskset` to CPU 12 (physical
 core 6); CPU 13, its SMT sibling, was not used by the benchmark. Each point
 had three warmups followed by nine samples. The table reports median wall time
