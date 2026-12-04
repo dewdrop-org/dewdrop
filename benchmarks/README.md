@@ -30,6 +30,9 @@ Across **9 suites**, the benchmark covers **39 algorithms** and **75 distinct ca
 # Run all 9 suites across all 4 languages and regenerate benchmarks/RESULTS.md + build/benchmarks/report.html
 python3 benchmarks/run_benchmarks.py
 
+# Pin timed processes to logical CPU 4 and rotate language order between suites.
+python3 benchmarks/run_benchmarks.py --cpu 4
+
 # Filter by suite or language
 python3 benchmarks/run_benchmarks.py --suite 01_float_sci --suite 06_stdlib_collections
 python3 benchmarks/run_benchmarks.py --suite 04_sorting_search --lang c --lang dew

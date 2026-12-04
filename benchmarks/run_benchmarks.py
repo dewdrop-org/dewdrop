@@ -288,6 +288,11 @@ def generate_markdown(data: dict) -> str:
         "",
     ]
 
+    if data["meta"].get("timing_cpu") is not None:
+        lines.append(f"All benchmark processes ran on logical CPU {data['meta']['timing_cpu']}. "
+                     "The starting language rotated by one position per suite.")
+        lines.append("")
+
     # Collect per-case lookup
     table: dict[tuple[str, str, str], dict[str, dict]] = {}
     order: list[tuple[str, str, str]] = []
@@ -628,7 +633,16 @@ def main():
     parser.add_argument("--lang", action="append", choices=["c", "rust", "goose", "dew"], help="Filter languages")
     parser.add_argument("--build-only", action="store_true", help="Only compile suites without running")
     parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS.md and report.html")
+    parser.add_argument("--cpu", type=int, help="Pin timed runs to this Linux logical CPU and rotate language order per suite")
     args = parser.parse_args()
+    run_prefix = []
+    if args.cpu is not None:
+        if not hasattr(os, "sched_getaffinity") or args.cpu not in os.sched_getaffinity(0):
+            parser.error(f"CPU {args.cpu} is unavailable in the current process affinity")
+        taskset = shutil.which("taskset")
+        if taskset is None:
+            parser.error("--cpu requires taskset")
+        run_prefix = [taskset, "--cpu-list", str(args.cpu)]
 
     selected_suites = [s for s in SUITES if not args.suite or s["id"] in args.suite]
     selected_langs = args.lang or ["c", "rust", "goose", "dew"]
@@ -645,6 +659,7 @@ def main():
     results = {
         "meta": {
             "cpu": get_cpu_model(),
+            "timing_cpu": args.cpu,
             "c_version": get_tool_version([CLANG, "--version"]),
             "rust_version": get_tool_version([RUSTC, "--version"]),
             "goose_version": goose_version,
@@ -682,12 +697,13 @@ def main():
         print("\nBuild-only succeeded.")
         return
 
-    for suite in selected_suites:
+    for index, suite in enumerate(selected_suites):
         sid = suite["id"]
         print(f"\n=== Running suite: {sid} ===", flush=True)
-        for lang in selected_langs:
+        offset = index % len(selected_langs) if args.cpu is not None else 0
+        for lang in selected_langs[offset:] + selected_langs[:offset]:
             exe = binaries[(lang, sid)]
-            rc, out, err, wall_ms = run_cmd([str(exe)])
+            rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)])
             if rc != 0:
                 print(f"  [RUN FAIL] {lang} {sid} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
                 sys.exit(1)
