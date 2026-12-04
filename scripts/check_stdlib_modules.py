@@ -153,7 +153,7 @@ def main():
                             timeout=30,
                         )
                         lines = res.stdout.decode("utf-8", errors="replace").splitlines()
-                        if res.returncode != 1 or not lines or lines[-1] != "0 passed, 15 failed":
+                        if res.returncode != 1 or not lines or lines[-1] != "0 passed, 16 failed":
                             raise RuntimeError(
                                 f"collections trap suite failed for {target_flags or ('native',)}: "
                                 f"rc={res.returncode} stdout={lines!r} stderr={res.stderr!r}"
@@ -165,7 +165,7 @@ def main():
                         trap_futures = [trap_pool.submit(run_trap_suite, tf) for tf in ((), ("-Dtarget=wasm32-wasi",))]
                         for fut in trap_futures:
                             fut.result()
-                    messages.append("collections: 15/15 corrupted-header trap tests verified on Linux x86-64 and WASI")
+                    messages.append("collections: 16/16 collection bounds trap tests verified on Linux x86-64 and WASI")
             return messages
 
         workers = min(len(names), max(1, os.cpu_count() or 4))
