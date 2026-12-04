@@ -15,7 +15,7 @@ WARNING = re.compile(
     rb" --> [^\n]+:3:11\n"
     rb"  \|\n"
     rb"3 \| export fn pressure\(x: U32\) -> U32 \{\n"
-    rb"  \|           \^\n"
+    rb"  \|           \^\^\^\^\^\^\^\^\n"
 )
 
 

@@ -157,8 +157,8 @@ def check_source_files(directory, compile_files, targets):
     duplicate.write_text(base, encoding="utf-8")
     failures = (
         ((entry, directory / "absent.dew"), 2, b"could not open seekable source", b"absent.dew"),
-        ((incomplete, tail), 1, b"invalid source", b"incomplete.dew"),
-        ((entry, part, data, duplicate), 1, b"invalid source", b"duplicate.dew"),
+        ((incomplete, tail), 1, b"unclosed '{'", b"incomplete.dew"),
+        ((entry, part, data, duplicate), 1, b"duplicate declaration `base`", b"duplicate.dew"),
     )
     for sources, expected_status, message, location in failures:
         status, artifact, diagnostic = compile_files(sources, "wasm32-wasi")

@@ -137,11 +137,11 @@ def verify_wasi(engine, module, mode):
         )
     elif mode == "compile-error":
         expected = (
-            b"dewdrop: unsupported or invalid source\n"
+            b"dewdrop: `nope` is not defined\n"
             b" --> probe.dew:2:13\n"
             b"  |\n"
             b"2 |     let x = nope\n"
-            b"  |             ^\n"
+            b"  |             ^^^^\n"
         )
         assert (status, output[1], output[2], opened, closed) == (
             1, b"", expected, [4, 5], [5, 4],

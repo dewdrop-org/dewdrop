@@ -1,4 +1,4 @@
-"""Verify self-hosted compiler diagnostics: line:col, single source line, ASCII arrows, and bounded RSS."""
+"""Verify self-hosted compiler diagnostics: clear messages, line:col, single source line, ASCII arrows, and bounded RSS."""
 
 import argparse
 from pathlib import Path
@@ -18,19 +18,19 @@ def run_compiler(compiler, *args, stdin_path=None):
     return subprocess.run((compiler, *args), capture_output=True, cwd=ROOT, timeout=30)
 
 
-def expected_snippet(header, location, line_no, source_line, pointer_prefix):
+def expected_snippet(header, location, line_no, source_line, pointer_prefix, carets="^"):
     gutter = " " * len(str(line_no))
     return (
         f"{header}\n"
         f"{gutter}--> {location}\n"
         f"{gutter} |\n"
         f"{line_no} | {source_line}\n"
-        f"{gutter} | {pointer_prefix}^\n"
+        f"{gutter} | {pointer_prefix}{carets}\n"
     ).encode("utf-8")
 
 
 def check_cases(compiler, work):
-    # 1. Single-file error displays only the single offending line and ASCII arrow.
+    # 1. Single-file undefined variable displays symbol name, single offending line, and full token carets.
     single = work / "single.dew"
     single.write_text(
         "fn helper(a: U32) -> U32 { a + 1 }\n"
@@ -42,29 +42,31 @@ def check_cases(compiler, work):
     )
     res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", single)
     want = expected_snippet(
-        "dewdrop: unsupported or invalid source",
+        "dewdrop: `missing_ident` is not defined",
         f"{single}:3:13",
         3,
         "    let x = missing_ident",
         "            ",
+        "^" * len("missing_ident"),
     )
     if res.returncode != 1 or res.stdout or res.stderr != want:
         raise AssertionError(f"single-file mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
     if b"fn helper" in res.stderr or b"helper(x)" in res.stderr:
         raise AssertionError("diagnostic displayed more than one source line")
 
-    # 2. Multi-file error resolves to the exact file, line, and column.
+    # 2. Multi-file error resolves to the exact file, line, column, and symbol.
     file_a = work / "part_a.dew"
     file_b = work / "part_b.dew"
     file_a.write_text("fn ok() -> U32 { 7 }\n", encoding="utf-8")
     file_b.write_text("pub fn main() -> U32 {\n    ok() + nope\n}\n", encoding="utf-8")
     res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", file_a, file_b)
     want = expected_snippet(
-        "dewdrop: unsupported or invalid source",
+        "dewdrop: `nope` is not defined",
         f"{file_b}:2:12",
         2,
         "    ok() + nope",
         "           ",
+        "^^^^",
     )
     if res.returncode != 1 or res.stdout or res.stderr != want:
         raise AssertionError(f"multi-file mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
@@ -72,11 +74,12 @@ def check_cases(compiler, work):
     # 3. Seekable stdin uses <stdin> as the location path.
     res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", stdin_path=single)
     want = expected_snippet(
-        "dewdrop: unsupported or invalid source",
+        "dewdrop: `missing_ident` is not defined",
         "<stdin>:3:13",
         3,
         "    let x = missing_ident",
         "            ",
+        "^" * len("missing_ident"),
     )
     if res.returncode != 1 or res.stdout or res.stderr != want:
         raise AssertionError(f"stdin mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
@@ -86,11 +89,12 @@ def check_cases(compiler, work):
     tricky.write_bytes(b"pub fn main() -> U32 {\r\n\tlet s = \"h\xc3\xa9llo\"; bad_name\r\n}\r\n")
     res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", tricky)
     want = expected_snippet(
-        "dewdrop: unsupported or invalid source",
+        "dewdrop: `bad_name` is not defined",
         f"{tricky}:2:19",
         2,
         '\tlet s = "héllo"; bad_name',
         "\t                 ",
+        "^" * len("bad_name"),
     )
     if res.returncode != 1 or res.stdout or res.stderr != want:
         raise AssertionError(f"CRLF/tab/UTF-8 mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
@@ -102,21 +106,22 @@ def check_cases(compiler, work):
     bare_cr.write_bytes(b"fn a() -> U32 { 1 }\rpub fn main() -> U32 { nope }\r")
     res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", bare_cr)
     want = expected_snippet(
-        "dewdrop: unsupported or invalid source",
+        "dewdrop: `nope` is not defined",
         f"{bare_cr}:2:24",
         2,
         "pub fn main() -> U32 { nope }",
         "                       ",
+        "^^^^",
     )
     if res.returncode != 1 or res.stdout or res.stderr != want:
         raise AssertionError(f"bare-CR mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
 
-    # 6. EOF without trailing newline and empty file.
+    # 6. EOF without trailing newline (unclosed '{').
     eof_file = work / "eof.dew"
     eof_file.write_text("pub fn main() -> U32 {", encoding="utf-8")
     res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", eof_file)
     want = expected_snippet(
-        "dewdrop: unsupported or invalid source",
+        "dewdrop: unclosed '{'",
         f"{eof_file}:1:23",
         1,
         "pub fn main() -> U32 {",
@@ -137,11 +142,12 @@ def check_cases(compiler, work):
     )
     res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", large)
     want = expected_snippet(
-        "dewdrop: unsupported or invalid source",
+        "dewdrop: `unknown_large` is not defined",
         f"{large}:3202:17",
         3202,
         "    let value = unknown_large",
         "                ",
+        "^" * len("unknown_large"),
     )
     if res.returncode != 1 or res.stdout or res.stderr != want:
         raise AssertionError(f"large-file mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
@@ -153,11 +159,12 @@ def check_cases(compiler, work):
     long_line_file.write_text(long_line + "\n", encoding="utf-8")
     res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", long_line_file)
     want = expected_snippet(
-        "dewdrop: unsupported or invalid source",
+        "dewdrop: `bad_long` is not defined",
         f"{long_line_file}:1:{len(prefix) + 1}",
         1,
         long_line,
         " " * len(prefix),
+        "^" * len("bad_long"),
     )
     if res.returncode != 1 or res.stdout or res.stderr != want:
         raise AssertionError(f"long-line mismatch (len got={len(res.stderr)}, want={len(want)})")
@@ -180,11 +187,11 @@ def check_cases(compiler, work):
     if res.returncode != 1 or res.stdout or res.stderr != want:
         raise AssertionError(f"freestanding mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
 
-    # 10. Non-fatal warning still compiles cleanly after reopening and invalidating window.
+    # 10. Non-fatal wide-parameter warning points at the excess parameter(s) and still compiles cleanly.
     warn_file = work / "warn.dew"
     warn_file.write_text(
-        "export fn many(a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32) -> U32 {\n"
-        "    a + b + c + d + e + f + g\n"
+        "export fn many(a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32) -> U32 {\n"
+        "    a + b + c + d + e + f + g + h\n"
         "}\n",
         encoding="utf-8",
     )
@@ -192,16 +199,77 @@ def check_cases(compiler, work):
     want = expected_snippet(
         "dewdrop: warning: Too many arguments for your chosen target will cause function arguments to spill. "
         "Please consider using up to 6 parameters for this function",
-        f"{warn_file}:1:11",
+        f"{warn_file}:1:64",
         1,
-        "export fn many(a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32) -> U32 {",
-        "          ",
+        "export fn many(a: U32, b: U32, c: U32, d: U32, e: U32, f: U32, g: U32, h: U32) -> U32 {",
+        "                                                               ",
+        "^" * len("g: U32, h: U32"),
     )
     if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF") or res.stderr != want:
         raise AssertionError(
             f"warning mismatch (rc={res.returncode}, elf={res.stdout.startswith(b'\\x7fELF')}):\n"
             f"got:  {res.stderr!r}\nwant: {want!r}"
         )
+
+    # 11. Additional descriptive error messages: immutable variable, unknown type, duplicate decl,
+    #     unknown field, binary type mismatch, unannotated recursion, import, break outside loop.
+    extra_cases = (
+        (
+            "immut.dew",
+            "pub fn main() -> U32 {\n    let count = 1u32\n    count = 2u32\n    count\n}\n",
+            "dewdrop: cannot assign to immutable variable `count`",
+            3, 5, "    count = 2u32", "    ", "^^^^^",
+        ),
+        (
+            "unknown_type.dew",
+            "export fn f(x: MissingType) -> U32 { 0 }\n",
+            "dewdrop: unknown type `MissingType`",
+            1, 16, "export fn f(x: MissingType) -> U32 { 0 }", "               ", "^" * 11,
+        ),
+        (
+            "dup_decl.dew",
+            "fn foo() -> U32 { 1 }\nfn foo() -> U32 { 2 }\npub fn main() -> U32 { foo() }\n",
+            "dewdrop: duplicate declaration `foo`",
+            2, 4, "fn foo() -> U32 { 2 }", "   ", "^^^",
+        ),
+        (
+            "unknown_field.dew",
+            "struct Point { x: U32; y: U32 }\npub fn main() -> U32 {\n    let p = Point::{ x: 1u32; y: 2u32 }\n    p.z\n}\n",
+            "dewdrop: unknown field `z`",
+            4, 7, "    p.z", "      ", "^",
+        ),
+        (
+            "binop_mismatch.dew",
+            "export fn add(a: U32, b: U64) -> U32 {\n    a + b\n}\n",
+            "dewdrop: type mismatch in binary expression",
+            2, 7, "    a + b", "      ", "^",
+        ),
+        (
+            "recursion.dew",
+            "fn fact(n: U32) -> U32 { if n == 0u32 { 1u32 } else { n * fact(n - 1u32) } }\npub fn main() -> U32 { fact(5u32) }\n",
+            "dewdrop: recursive function `fact` must be declared with `recursive fn`",
+            1, 4, "fn fact(n: U32) -> U32 { if n == 0u32 { 1u32 } else { n * fact(n - 1u32) } }", "   ", "^^^^",
+        ),
+        (
+            "import_stmt.dew",
+            'import "other.dew"\npub fn main() -> U32 { 0 }\n',
+            "dewdrop: import statements are not supported in Dew",
+            1, 1, 'import "other.dew"', "", "^^^^^^",
+        ),
+        (
+            "break_outside.dew",
+            "pub fn main() -> U32 {\n    break\n    0\n}\n",
+            "dewdrop: break or continue outside of loop",
+            2, 5, "    break", "    ", "^^^^^",
+        ),
+    )
+    for name, src, header, line_no, col_no, line_text, pad, carets in extra_cases:
+        p = work / name
+        p.write_text(src, encoding="utf-8")
+        res = run_compiler(compiler, "-Dtarget=x86_64", "-Dos=linux", p)
+        want = expected_snippet(header, f"{p}:{line_no}:{col_no}", line_no, line_text, pad, carets)
+        if res.returncode != 1 or res.stdout or res.stderr != want:
+            raise AssertionError(f"{name} mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
 
 
 def check_rss(compiler, work):
@@ -241,7 +309,7 @@ def main():
         work = Path(directory)
         check_cases(compiler, work)
         check_rss(compiler, work)
-    print("Diagnostic line:col, single-line snippet, ASCII arrow, and RSS checks passed")
+    print("Diagnostic message, line:col, single-line snippet, ASCII arrow, and RSS checks passed")
 
 
 if __name__ == "__main__":

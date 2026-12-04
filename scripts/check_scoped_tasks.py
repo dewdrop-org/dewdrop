@@ -210,7 +210,7 @@ def check(args, directory):
         source.write_text(DECLARATIONS + f"pub fn invalid(seed: U32) -> U32 {{\n{body}\n}}\n")
         for target in ("x86_64", "wasm32-wasi"):
             result = run((args.compiler, f"-Dtarget={target}", source), 1)
-            if (result.stdout or b"unsupported or invalid source\n" not in result.stderr
+            if (result.stdout or b"dewdrop: " not in result.stderr
                     or b"--> " not in result.stderr or b"^\n" not in result.stderr):
                 raise AssertionError(f"missing source diagnostic for {name} on {target}")
 
