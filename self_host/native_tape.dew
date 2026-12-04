@@ -476,6 +476,136 @@ fn x86_emit_pre_imm_rdx(code: Words, tape: Words, op_row: U32) -> U32 {
     0
 }
 
+// A match with constant results can use a compact byte table. Keep the
+// ordinary branches when an arm has effects, multiple live outputs, or an
+// external edge can enter the middle of the match.
+fn x86_lookup_next(tape: Words, row: U32) -> U32 {
+    var next = x86_next_real(tape, row);
+    while next != 0 && tape[next] == 44 { next = x86_next_real(tape, next); }
+    next
+}
+
+fn x86_lookup_value(tape: Words, edge: U32) -> U64 {
+    if tape[edge] != 23 || tape[edge + 6] != 0 { return U64_MAX; }
+    let move = tape[edge + 3];
+    if move == 0 || tape[move + 2] != 0 || !live_move(tape, move) { return U64_MAX; }
+    let val = unalias(tape, tape[move + 1]);
+    let phi = tape[move + 6];
+    if tape[val] != 0 || constant_bits_at(tape, val) > 255u64 || tape[phi] != 38 ||
+        tape[phi + 2] != tape[edge + 2] || tape[phi + 5] == 0 ||
+        tape[phi + 5] >= U32_SIGN_BIT || (tape[phi + 6] != 1 && tape[phi + 6] != 6) { return U64_MAX; }
+    u32_pair(tape[val + 1], phi)
+}
+
+// Count incoming transfers once per function. Every internal label in this
+// straight-line chain has exactly one predecessor, already checked locally.
+fn x86_lookup_closed(tape: Words, first: U32, merge: U32, probes: Words, incoming: Words) -> Bool {
+    if first < tape[5] && tape[5] < merge { return false; }
+    if incoming.length == 0 {
+        let count = tape.length / 7;
+        while incoming.length <= count { incoming.push(0); }
+        var pos = 7u32;
+        while pos < tape.length {
+            let op = tape[pos];
+            if op == 22 || op == 23 {
+                let dest = tape[pos + 2] / 7;
+                incoming[dest] = incoming[dest] + 1;
+                if op == 22 {
+                    let other = tape[pos + 6] / 7;
+                    incoming[other] = incoming[other] + 1;
+                }
+            }
+            pos = pos + 7;
+        }
+        var p = 0u32;
+        while p < probes.length {
+            let at = probes[p] / 7;
+            if at < count { incoming[at] = incoming[at] | U32_SIGN_BIT; }
+            p = p + 6;
+        }
+    }
+    var pos = first + 7;
+    while pos < merge {
+        if incoming[pos / 7] != (if tape[pos] == 21 { 1u32 } else { 0u32 }) { return false; }
+        pos = pos + 7;
+    }
+    true
+}
+
+fn x86_try_lookup(code: Words, tape: Words, row_prior: U64, probes: Words, incoming: Words) -> U32 {
+    let row = u32_low(row_prior);
+    let prior = u32_high(row_prior);
+    let first = tape[row + 1];
+    if tape[first] != 70 || !fused_branch_compare(tape, first) || tape[first + 7] != 44 { return 0; }
+    let subject = tape[first + 1];
+    if tape[subject + 6] != 1 && tape[subject + 6] != 6 { return 0; }
+    let keyval: Array<U32> = [];
+    var low = U32_MAX;
+    var high = 0u32;
+    var merge = 0u32;
+    var phi = 0u32;
+    var fallback = 0u32;
+    var branch = row;
+    while true {
+        let test = tape[branch + 1];
+        if tape[test] != 70 || tape[test + 1] != subject || !fused_branch_compare(tape, test) { return 0; }
+        let lit = tape[test + 2];
+        if tape[lit] != 0 { return 0; }
+        let key = tape[lit + 1];
+        let yes = tape[branch + 2];
+        let no = tape[branch + 6];
+        if yes <= branch || no <= yes || x86_lookup_next(tape, branch) != yes || tape[yes] != 21 || tape[no] != 21 { return 0; }
+        let edge = x86_lookup_next(tape, yes);
+        if edge == 0 || x86_lookup_next(tape, edge) != no { return 0; }
+        let value = x86_lookup_value(tape, edge);
+        if value == U64_MAX { return 0; }
+        if phi == 0 { phi = u32_high(value); merge = tape[edge + 2]; }
+        if phi != u32_high(value) || merge != tape[edge + 2] || merge <= no { return 0; }
+        if key < low { low = key; }
+        if key > high { high = key; }
+        if high - low > 255u32 || keyval.length >= 128u32 { return 0; }
+        keyval.push(key); keyval.push(u32_low(value));
+        let next = x86_lookup_next(tape, no);
+        if next == 0 { return 0; }
+        if tape[next] == 23 {
+            let def = x86_lookup_value(tape, next);
+            if def == U64_MAX || u32_high(def) != phi || tape[next + 2] != merge ||
+                x86_lookup_next(tape, next) != merge { return 0; }
+            fallback = u32_low(def);
+            break;
+        }
+        branch = x86_lookup_next(tape, next);
+        if branch == 0 || tape[branch] != 22 || tape[branch + 1] != next { return 0; }
+    }
+    let span = high - low + 1;
+    // Byte table plus dispatch should be smaller than the displaced arms.
+    if keyval.length < 10 || span > keyval.length * 7 || !x86_lookup_closed(tape, row, merge, probes, incoming) { return 0; }
+    let bytes: Array<U32> = [];
+    while bytes.length < span { bytes.push(fallback); }
+    var i = keyval.length;
+    while i != 0 {
+        i = i - 2;
+        bytes[keyval[i] - low] = keyval[i + 1];
+    }
+    native_read_forwarded(code, tape, subject, 0, prior);
+    if low != 0 { x86_group_immediate(code, 5, u32_pair(low, 0), false); }
+    else { code_bytes(code, 49289u32, 2); } // zero-extend a U32 argument before addressing
+    x86_group_immediate(code, 7, u32_pair(span - 1, 0), false);
+    let outside = native_jump(code, 135);
+    code_bytes(code, 888136u32, 3); // lea rcx,[rip+disp32]
+    let displacement = code_bytes(code, 0, 4);
+    code_bytes(code, 17085967u32, 4); // movzx eax,byte ptr [rcx+rax]
+    let done = native_jump(code, 0);
+    x86_patch_jump(code, displacement, code[0]);
+    i = 0;
+    while i < span { code_bytes(code, bytes[i], 1); i = i + 1; }
+    native_patch_jump(code, outside, code[0]);
+    x86_immediate(code, 0, u32_pair(fallback, 0), false);
+    native_patch_jump(code, done, code[0]);
+    native_slot(code, 0, tape[phi + 5], false, true);
+    merge
+}
+
 fn x86_try_cmov_diamond(code: Words, tape: Words, row: U32, prior: U32) -> U32 {
     let yes = tape[row + 2];
     let no = tape[row + 6];
@@ -6597,6 +6727,7 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
         0u32
     } else { U32_MAX };
     var forwarded = 0u32;
+    let lookup_incoming: Array<U32> = [];
     var action_cursor = 0u32;
     while row <= end {
         if row == tape[5] {
@@ -6670,6 +6801,10 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
             }
         }
         else if op == 22 {
+            if x86_v3(code) && !arm_target(code) && !rv_target(code) && !debugging && !check_clobbers {
+                let join = x86_try_lookup(code, tape, u32_pair(row, prior), probes, &lookup_incoming);
+                if join != 0 { row = join; continue; }
+            }
             var next_merge = 0u32;
             if !arm_target(code) && !rv_target(code) && !debug_tape_preserved(tape) {
                 next_merge = x86_try_cmov_diamond(code, tape, row, prior);
