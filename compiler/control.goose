@@ -278,7 +278,7 @@ fn bind_pattern(token: i64, value: i64, scope: i64) {
 recursive fn read_pattern(value: i64, reject: i64, scope: i64, shared_tag: i64 = -1) -> i64 {
     let token = token_offset();
     let ty = values[value].ty;
-    if at_number() || at("-") || at("true") || at("false") {
+    if at_number() || at("-") || at("true") || at("false") || lexer.current.kind == CharLiteral {
         let literal = unary(ty, false);
         require_type(literal, ty, token);
         let test = append_instruction(Equal, Bool, [value, literal], 0, 0, token);
@@ -298,6 +298,16 @@ recursive fn read_pattern(value: i64, reject: i64, scope: i64, shared_tag: i64 =
     }
     let identifier = name();
     if wildcard_token(identifier) { return -2; }
+    let cid = const_named(identifier);
+    if cid >= 0 && (integer_type(ty) || ty == Bool) {
+        let cdecl = const_decls[cid];
+        if cdecl.ty != ty { fail(identifier, "constant pattern type mismatch"); }
+        let literal = scalar_constant(cdecl.ty, cdecl.bits, identifier);
+        let test = append_instruction(Equal, Bool, [value, literal], 0, 0, identifier);
+        accept_pattern_test(test, reject, identifier);
+        if ty == Bool { return if cdecl.bits != 0 { 1 } else { 0 }; }
+        return -1;
+    }
     if !shape_type(ty) || shapes[ty - CompositeBase].declaration < 0 {
         bind_pattern(identifier, value, scope);
         return -2;

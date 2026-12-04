@@ -415,7 +415,7 @@ async function testLspStdioServer() {
         '/* unsupported block comment */',
         'struct CommaBad { a: I32, b: I32 }',
         'fn unclosed(p: Point) -> I32 {',
-        '    let bad: I16 = 0x10;',
+        '    let bad: I16 = 0o77;',
         '    let s = "unterminated',
         '    let next = p.',
         'fn healthy(p: Point) -> I32 {',
@@ -434,7 +434,7 @@ async function testLspStdioServer() {
       assert.ok(codes.has('E009'), `Expected E009 (comma in struct), got ${[...codes]}`);
       assert.ok(codes.has('E006'), `Expected E006 (unclosed brace), got ${[...codes]}`);
       assert.ok(codes.has('E014'), `Expected E014 (I16), got ${[...codes]}`);
-      assert.ok(codes.has('E003'), `Expected E003 (0x10), got ${[...codes]}`);
+      assert.ok(codes.has('E003'), `Expected E003 (0o77), got ${[...codes]}`);
       assert.ok(codes.has('E001'), `Expected E001 (unterminated string), got ${[...codes]}`);
 
       // Completion right after `p.` inside the broken unclosed function STILL works!

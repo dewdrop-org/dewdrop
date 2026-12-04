@@ -53,9 +53,10 @@ recursive fn type_spelling() -> i64 {
     var args = [0; 32];
     var count = 0;
     if accept("[") {
-        if !accept("U8") { expect("u8"); }
+        args[0] = type_spelling();
         expect(";");
-        args[0] = number();
+        args[1] = number();
+        count = 1;
         expect("]");
     } else if accept("(") {
         if !accept(")") {
@@ -186,7 +187,16 @@ recursive fn resolve_type(type_index: i64, environment: ResolveContext) -> i64 {
     let syntax = type_spellings[type_index];
     let token = syntax.token;
     let word = spelling(token);
-    if word == "[" { return ByteArrayBase + syntax.arguments[0]; }
+    if word == "[" {
+        let elem = resolve_type(syntax.arguments[0], environment);
+        let len = syntax.arguments[1];
+        if elem == ByteType { return ByteArrayBase + len; }
+        if !(integer_type(elem) || float_type(elem) || elem == Bool || elem == StringType) {
+            fail(token, "fixed array element must be a scalar or String");
+        }
+        if len > 16777215 { fail(token, "fixed array length exceeds limit"); }
+        return fixed_array_type(elem, len);
+    }
     if word == "(" {
         if syntax.count == 0 { return Unit; }
         var members = [0; 32];

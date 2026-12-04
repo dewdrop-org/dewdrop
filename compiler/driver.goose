@@ -131,6 +131,7 @@ fn command_line() {
         solve_module_flow();
         solve_argument_flow();
         literal_data.resize(0);
+        for index in const_decls.len { const_decls[index].data_offset = -1; }
         start_reachability();
         bodies(PlanBodies);
     } else {

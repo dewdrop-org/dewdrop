@@ -55,7 +55,16 @@ let ArrayRefBase = 50;
 let CompositeBase = 100;
 let ReferenceBase = 10000;
 let ByteArrayBase = 20000;
+let FixedArrayBase = 1 << 32;
 let ArrayBorrowBase = 1 << 40;
+
+struct ConstDecl {
+    name: i64, type_syntax: i64, rhs_start: i64, rhs_end: i64,
+    ty: i64 = 0, bits: u64 = 0, blob_start: i64 = -1, blob_len: i64 = 0,
+    align8: bool = false, data_offset: i64 = -1
+}
+var const_decls: ConstDecl[>..] = [];
+var const_blobs: u8[>..] = [];
 
 let Runtime = 0;
 let Host = 1;
@@ -163,9 +172,25 @@ fn array_reference(ty: i64) -> bool { return element_reference(ty) || borrowed_a
 fn wide_scalar(ty: i64) -> bool { return ty == UInt64 || ty == Int64 || ty == Float64 || array_reference(ty); }
 fn signed_type(ty: i64) -> bool { return ty == Signed || ty == Int64; }
 fn integer_type(ty: i64) -> bool { return ty == Int || ty == Signed || ty == UInt64 || ty == Int64 || ty == ByteType; }
-fn byte_array(ty: i64) -> bool { return ty >= ByteArrayBase && ty < ArrayBorrowBase; }
+fn byte_array(ty: i64) -> bool { return ty >= ByteArrayBase && ty < FixedArrayBase; }
+fn fixed_array(ty: i64) -> bool { return ty >= FixedArrayBase && ty < ArrayBorrowBase; }
+fn fixed_array_type(elem: i64, count: i64) -> i64 {
+    if elem == ByteType { return ByteArrayBase + count; }
+    return FixedArrayBase + (elem << 24) + count;
+}
+fn fixed_array_element(ty: i64) -> i64 {
+    if byte_array(ty) { return ByteType; }
+    if fixed_array(ty) { return (ty - FixedArrayBase) >> 24; }
+    return 0;
+}
+fn fixed_array_length(ty: i64) -> i64 {
+    if byte_array(ty) { return ty - ByteArrayBase; }
+    if fixed_array(ty) { return (ty - FixedArrayBase) & 0xffffff; }
+    return -1;
+}
 fn byte_sequence(ty: i64) -> bool { return ty == StringType || byte_array(ty); }
-fn two_word(ty: i64) -> bool { return wide_scalar(ty) || byte_sequence(ty); }
+fn rodata_sequence(ty: i64) -> bool { return byte_sequence(ty) || fixed_array(ty); }
+fn two_word(ty: i64) -> bool { return wide_scalar(ty) || rodata_sequence(ty); }
 fn owner_reference(ty: i64) -> bool { return ty >= ReferenceBase && ty < ByteArrayBase; }
 
 fn scalar_type(word: const u8[:]) -> i64 {
@@ -513,10 +538,10 @@ fn foreign_void(routine: Signature) -> bool {
 
 fn exposed(routine: Signature) -> bool {
     if routine.kind == Export || routine.kind == Callback { return true; }
-    if routine.kind != Public || is_dynamic(routine.result) || byte_sequence(routine.result) || vector_type(routine.result) || array_reference(routine.result) { return false; }
+    if routine.kind != Public || is_dynamic(routine.result) || rodata_sequence(routine.result) || vector_type(routine.result) || array_reference(routine.result) { return false; }
     for index in routine.parameter_count {
         let ty = routine.parameter_types[index];
-        if is_dynamic(ty) || byte_sequence(ty) || vector_type(ty) || array_reference(ty) { return false; }
+        if is_dynamic(ty) || rodata_sequence(ty) || vector_type(ty) || array_reference(ty) { return false; }
     }
     true
 }

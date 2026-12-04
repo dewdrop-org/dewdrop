@@ -385,7 +385,7 @@ fn move_location(dst: i64, src: i64, wide: bool = false) {
     } else { invariant(x86::mov_register(native_text, dst, src, wide)); }
 }
 
-fn native_wide(ty: i64) -> bool { return wide_scalar(ty) || byte_sequence(ty) || ty == ByteAddressType || ty == RecordAddressType; }
+fn native_wide(ty: i64) -> bool { return wide_scalar(ty) || rodata_sequence(ty) || ty == ByteAddressType || ty == RecordAddressType; }
 
 fn machine_storage_width(ty: i64) -> i64 {
     return if vector_type(ty) { 16 } else if native_wide(ty) { 8 } else { 4 };

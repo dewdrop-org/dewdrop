@@ -336,8 +336,12 @@ fn verify_memory(node: InstructionNode, index: i64, block_id: i64, result: i64) 
     } else {
         invariant(node.count == 1 && node.b == roots.len + 1);
         if base.ty == ByteAddressType {
-            invariant(node.op == Load8 && node.a == 4 && base.definition >= 0 &&
-                      tape[base.definition].op == ByteAddress && values[result].ty == ByteType);
+            invariant(base.definition >= 0 && tape[base.definition].op == ByteAddress);
+            let rty = values[result].ty;
+            let ok_load = (node.op == Load8 && node.a == 4 && (rty == ByteType || rty == Bool)) ||
+                          (node.op == Load32 && node.a == 4 && (rty == Int || rty == Signed || rty == Float32)) ||
+                          (node.op == Load64 && node.a == 8 && (rty == UInt64 || rty == Int64 || rty == Float64));
+            invariant(ok_load);
         } else {
             invariant(byte_sequence(base.ty) && node.op == Load32 && node.a == 0 && values[result].ty == Int);
             invariant(has_dominating_check(CheckNull, address, -1, block_id, index));
@@ -348,8 +352,10 @@ fn verify_memory(node: InstructionNode, index: i64, block_id: i64, result: i64) 
 fn verify_byte_address(node: InstructionNode, index: i64, block_id: i64) {
     invariant(node.count == 2);
     let bytes = operand(node, 0);
-    invariant(byte_sequence(values[bytes].ty));
-    invariant(has_dominating_check(CheckBounds, operand(node, 1), bytes, block_id, index));
+    invariant(rodata_sequence(values[bytes].ty));
+    if byte_sequence(values[bytes].ty) {
+        invariant(has_dominating_check(CheckBounds, operand(node, 1), bytes, block_id, index));
+    }
 }
 
 fn verify_division(node: InstructionNode, index: i64, block_id: i64) {
@@ -498,10 +504,12 @@ fn verify_block_instructions(fn_id: i64, routine: Signature, check_calls: bool, 
         } else if memory_load(node.op) || memory_store(node.op) {
             verify_memory(node, index, block_id, result);
         } else if node.op == DataAddress {
-            invariant(a % 4 == 0 && a + 4 <= literal_data.len && byte_sequence(values[result].ty));
-            let length, ok = binary::read_u32le(literal_data, a);
-            invariant(ok && a + 4 + length <= literal_data.len);
-            if byte_array(values[result].ty) { invariant(length == values[result].ty - ByteArrayBase); }
+            invariant(a % 4 == 0 && a + 4 <= literal_data.len && rodata_sequence(values[result].ty));
+            if byte_sequence(values[result].ty) {
+                let length, ok = binary::read_u32le(literal_data, a);
+                invariant(ok && a + 4 + length <= literal_data.len);
+                if byte_array(values[result].ty) { invariant(length == values[result].ty - ByteArrayBase); }
+            }
         } else if node.op == CheckNull || node.op == IsNull {
             invariant(node.count == 1 && byte_sequence(values[operand(node, 0)].ty));
             invariant(if node.op == CheckNull { result < 0 } else { result >= 0 && values[result].ty == Bool });
