@@ -87,12 +87,11 @@ extern export import callback ref null
 
 `self` and `Self` have special meanings inside an `impl`. An identifier whose
 first byte is `_` is a wildcard in a pattern and does not create a binding.
-`const` names must start with an ASCII uppercase letter and use either
-`SCREAMING_CASE` (uppercase letters, digits, and single internal `_` separators)
-or `PascalCase` (letters and digits, no `_`). In `match` patterns on scalar
-values, uppercase identifiers always match a `const` (unknown uppercase names
-are rejected), lowercase identifiers bind a pattern variable, and `_`-prefixed
-identifiers are wildcards.
+`const` names must start with an ASCII uppercase letter (`A..Z`), followed by
+ASCII letters, digits, or `_`. In `match` patterns on scalar values, uppercase
+identifiers always match a `const` (unknown uppercase names are rejected),
+lowercase identifiers bind a pattern variable, and `_`-prefixed identifiers are
+wildcards.
 
 ### 1.4 Tokens and punctuation
 
@@ -208,9 +207,7 @@ named-fields    = "{" named-field* "}"
 named-field     = feature-test* "mut"? identifier ":" type line-end
 type-decl       = "type" identifier type-params? "=" type line-end
 const-decl      = "const" const-identifier (":" type)? "=" const-literal line-end
-const-identifier = screaming-case | pascal-case
-screaming-case  = "A".."Z" (("A".."Z" | "0".."9") | "_" ("A".."Z" | "0".."9"))*
-pascal-case     = "A".."Z" ("A".."Z" | "a".."z" | "0".."9")*
+const-identifier = "A".."Z" ("A".."Z" | "a".."z" | "0".."9" | "_")*
 const-literal   = "-"? numeric-literal
                 | char-literal
                 | "true" | "false"
