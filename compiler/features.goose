@@ -93,7 +93,7 @@ fn read_locality_directive() {
 fn declaration_head() -> bool {
     return lexer.current.kind == Feature || lexer.current.kind == Locality || at("fn") || at("pub") || at("export") ||
         at("recursive") || at("callback") || at("extern") || at("struct") || at("enum") ||
-        at("type") || at("impl") || at("record") || at("root") ||
+        at("type") || at("const") || at("impl") || at("record") || at("root") ||
         (at("test") && lexer.next.kind == StringLiteral);
 }
 
@@ -115,7 +115,7 @@ fn skip_feature_declaration() {
             expect("fn");
         } else { advance_token(); }
     } else {
-        if at("type") || at("root") {
+        if at("type") || at("root") || at("const") {
             if had_locality { fail(token_offset(), "#locality requires a function declaration"); }
             braced = false;
         } else if at("export") || at("callback") || at("recursive") {
@@ -170,8 +170,8 @@ fn skip_feature_extent(braced: bool, field: bool) {
                 fail(token_offset(), "expected a field type or separator");
             }
         }
-        if field && (lexer.current.kind == StringLiteral || lexer.current.kind == BytesLiteral) {
-            let opening = token_offset() + (if lexer.current.kind == BytesLiteral { 1 } else { 0 });
+        if field && (lexer.current.kind == StringLiteral || lexer.current.kind == BytesLiteral || lexer.current.kind == WideStringLiteral) {
+            let opening = token_offset() + (if lexer.current.kind == BytesLiteral || lexer.current.kind == WideStringLiteral { 1 } else { 0 });
             let _, closed = source_quote_end(opening, lexer.current.end);
             if !closed { fail(opening, "unterminated string literal"); }
         }

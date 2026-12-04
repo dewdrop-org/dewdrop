@@ -7,6 +7,7 @@ let RootDeclaration = 2;
 let FunctionDeclaration = 3;
 let GenericDeclaration = 4;
 let AggregateDeclaration = 5;
+let ConstDeclaration = 6;
 
 struct NamedDeclaration { kind: i64, index: i64 }
 
@@ -125,24 +126,39 @@ struct IntegerLiteral { magnitude: u64, ty: i64 }
 
 fn integer_literal() -> IntegerLiteral {
     let token = token_offset();
-    if lexer.current.kind != Number { fail(token, "expected decimal u32"); }
+    if lexer.current.kind != Number { fail(token, "expected integer literal"); }
     let word = spelling(token);
+    var base: u64 = 10;
+    var end = 0;
+    if word.len >= 2 && word[0] == '0' {
+        let p = word[1] | 32;
+        if p == 'x' { base = 16; end = 2; }
+        else if p == 'b' { base = 2; end = 2; }
+    }
     var magnitude: u64 = 0;
     var last_separator = false;
-    var end = 0;
+    var digits = 0;
     while end < word.len {
         let c = word[end];
         if c == '_' {
-            if last_separator { fail(token, "consecutive numeric separators"); }
+            if digits == 0 || last_separator { fail(token, "invalid numeric separator"); }
             last_separator = true;
-        } else if digit(c) {
-            let digit_value = c as u64 - 48;
-            if magnitude > (18446744073709551615 - digit_value) / 10 { fail(token, "integer exceeds u64"); }
-            magnitude = magnitude * 10 + digit_value;
+        } else {
+            var digit_value: u64 = 255;
+            if digit(c) { digit_value = c as u64 - 48; }
+            else if base == 16 {
+                let low = c | 32;
+                if low >= 'a' && low <= 'f' { digit_value = (low as u64) - 87; }
+            }
+            if digit_value >= base { break; }
+            if magnitude > (18446744073709551615 - digit_value) / base { fail(token, "integer exceeds u64"); }
+            magnitude = magnitude * base + digit_value;
+            digits++;
             last_separator = false;
-        } else { break; }
+        }
         end++;
     }
+    if digits == 0 { fail(token, "expected digits in integer literal"); }
     if last_separator { fail(token, "numeric separator must precede a digit"); }
     let suffix = word[end..];
     let ty = if suffix == "i32" { Signed }
@@ -163,14 +179,15 @@ fn number() -> i64 {
     return literal.magnitude as i64;
 }
 
-fn number_value(hint: i64, negative: bool) -> i64 {
+fn parse_number_bits(hint: i64, negative: bool) -> i64, u64 {
     let token = token_offset();
     let word = spelling(token);
+    let prefixed = word.len >= 2 && word[0] == '0' && ((word[1] | 32) == 'x' || (word[1] | 32) == 'b');
     let suffix = if word.len >= 3 { word[(word.len - 3)..] } else { word[0..0] };
-    let explicit_float = suffix == "f32" || suffix == "f64";
+    let explicit_float = !prefixed && (suffix == "f32" || suffix == "f64");
     let explicit_integer = suffix == "i32" || suffix == "u32" || suffix == "i64" || suffix == "u64" ||
                            word[word.len - 1] == 'U' || (word.len >= 2 && word[(word.len - 2)..] == "u8");
-    if explicit_float || lexer.current.kind == FloatLiteral || (float_type(hint) && !explicit_integer) {
+    if explicit_float || (!prefixed && (lexer.current.kind == FloatLiteral || (float_type(hint) && !explicit_integer))) {
         let ty = if suffix == "f32" { Float32 } else if suffix == "f64" { Float64 }
                  else if float_type(hint) { hint } else { Float64 };
         let end = word.len - (if explicit_float { 3 } else { 0 });
@@ -192,7 +209,7 @@ fn number_value(hint: i64, negative: bool) -> i64 {
         if !ok { fail(token, "invalid float literal"); }
         advance_token();
         let bits = if ty == Float32 { round_f32_literal(decimal, value) as u64 } else { binary::bits_of_f64(value) };
-        return scalar_constant(ty, bits, token);
+        return ty, bits;
     }
     let literal = integer_literal();
     let ty = if literal.ty != 0 { literal.ty } else if integer_type(hint) { hint }
@@ -210,7 +227,17 @@ fn number_value(hint: i64, negative: bool) -> i64 {
     let bits = if negative && literal.magnitude != 0 { ~literal.magnitude + 1 } else { literal.magnitude };
     let mask: u64 = if wide_scalar(ty) { 18446744073709551615 } else if ty == ByteType { 255 } else { 4294967295 };
     advance_token();
-    return scalar_constant(ty, bits & mask, token);
+    return ty, bits & mask;
+}
+
+fn number_value(hint: i64, negative: bool) -> i64 {
+    let token = token_offset();
+    let ty, bits = parse_number_bits(hint, negative);
+    return scalar_constant(ty, bits, token);
+}
+
+fn const_named(token: i64) -> i64 {
+    return declaration_index(token, ConstDeclaration);
 }
 
 fn layout_named(token: i64) -> i64 {
@@ -411,6 +438,185 @@ fn read_signature(kind: i64, recursive_entry: bool = false, owner: i64 = -1, for
     }
 }
 
+fn valid_const_name(word: const u8[:]) -> bool {
+    return word.len > 0 && word[0] >= 'A' && word[0] <= 'Z';
+}
+
+fn read_const_declaration() {
+    let token = name();
+    check_top_name(token);
+    if !valid_const_name(spelling(token)) {
+        fail(token, "constant names must start with an uppercase letter (A-Z)");
+    }
+    var type_syntax = -1;
+    if accept(":") { type_syntax = read_type(); }
+    expect("=");
+    let rhs_start = token_offset();
+    if at("[") {
+        var depth = 0;
+        while lexer.current.kind != End {
+            if at("[") { depth++; }
+            else if at("]") {
+                depth--;
+                advance_token();
+                if depth == 0 { break; }
+                continue;
+            }
+            advance_token();
+        }
+        if depth != 0 { fail(rhs_start, "unterminated constant array literal"); }
+    } else {
+        if accept("-") {
+            if !at_number() { fail(token_offset(), "expected numeric literal after '-'"); }
+        }
+        if lexer.current.kind == End { fail(rhs_start, "expected constant literal"); }
+        advance_token();
+    }
+    let rhs_end = lexer.previous.end;
+    item_end();
+    declare_name(token, ConstDeclaration, const_decls.len);
+    const_decls.push(ConstDecl {
+        name: token, type_syntax: type_syntax, rhs_start: rhs_start, rhs_end: rhs_end
+    });
+}
+
+fn parse_const_scalar(hint: i64) -> i64, u64 {
+    let token = token_offset();
+    if accept("-") {
+        if !at_number() { fail(token_offset(), "expected numeric literal after '-'"); }
+        return parse_number_bits(hint, true);
+    }
+    if at_number() { return parse_number_bits(hint, false); }
+    if lexer.current.kind == CharLiteral {
+        let cp = decode_char_literal(spelling(token), token);
+        advance_token();
+        return Int, cp;
+    }
+    if accept("true") { return Bool, 1; }
+    if accept("false") { return Bool, 0; }
+    fail(token, "expected constant literal");
+    return 0, 0;
+}
+
+fn resolve_const_declarations() {
+    let context = no_type_bindings();
+    for index in const_decls.len {
+        let decl = const_decls[index];
+        var expected = 0;
+        if decl.type_syntax >= 0 {
+            expected = resolve_type(decl.type_syntax, context);
+            if !(integer_type(expected) || float_type(expected) || expected == Bool || rodata_sequence(expected)) {
+                fail(decl.name, "unsupported const type");
+            }
+        }
+        start_lexer(decl.rhs_start, decl.rhs_end);
+        let token = token_offset();
+        if lexer.current.kind == StringLiteral || lexer.current.kind == BytesLiteral || lexer.current.kind == WideStringLiteral {
+            let kind = lexer.current.kind;
+            let fixed = kind == BytesLiteral || kind == WideStringLiteral;
+            var decoded: u8[>..] = [];
+            decode_quoted_literal(spelling(token), kind, token, decoded);
+            advance_token();
+            if lexer.current.kind != End { fail(token_offset(), "unexpected tokens in const initializer"); }
+            let ty = if !fixed { StringType } else { ByteArrayBase + decoded.len };
+            if expected != 0 && ty != expected { fail(decl.name, "const type mismatch"); }
+            let start = const_blobs.len;
+            little(const_blobs, decoded.len, 4);
+            const_blobs.append(decoded);
+            const_decls[index].ty = ty;
+            const_decls[index].blob_start = start;
+            const_decls[index].blob_len = const_blobs.len - start;
+            const_decls[index].align8 = false;
+        } else if accept("[") {
+            var elem_hint = if byte_array(expected) || fixed_array(expected) { fixed_array_element(expected) } else { 0 };
+            var elem_ty = elem_hint;
+            var scalar_vals: u64[>..] = [];
+            var string_blobs: u8[>..] = [];
+            var string_starts: i64[>..] = [];
+            var string_lens: i64[>..] = [];
+            while !at("]") {
+                let item_tok = token_offset();
+                if lexer.current.kind == StringLiteral {
+                    if elem_ty == 0 { elem_ty = StringType; }
+                    if elem_ty != StringType { fail(item_tok, "mismatched element type in const array"); }
+                    var decoded: u8[>..] = [];
+                    decode_quoted_literal(spelling(item_tok), StringLiteral, item_tok, decoded);
+                    advance_token();
+                    string_starts.push(string_blobs.len);
+                    string_lens.push(decoded.len);
+                    string_blobs.append(decoded);
+                } else {
+                    let actual_ty, bits = parse_const_scalar(elem_ty);
+                    if elem_ty == 0 { elem_ty = actual_ty; }
+                    if actual_ty != elem_ty { fail(item_tok, "mismatched element type in const array"); }
+                    scalar_vals.push(bits);
+                }
+                if !accept(",") { break; }
+            }
+            expect("]");
+            if lexer.current.kind != End { fail(token_offset(), "unexpected tokens in const initializer"); }
+            let count = if elem_ty == StringType { string_lens.len } else { scalar_vals.len };
+            if elem_ty == 0 { fail(token, "empty const array requires an explicit type annotation"); }
+            if count > 16777215 { fail(token, "const array exceeds length limit"); }
+            let ty = fixed_array_type(elem_ty, count);
+            if expected != 0 && ty != expected { fail(decl.name, "const type mismatch"); }
+            let start = const_blobs.len;
+            little(const_blobs, count, 4);
+            var align8 = false;
+            if elem_ty == ByteType || elem_ty == Bool {
+                for v in scalar_vals { const_blobs.push((v & 0xff) as u8); }
+            } else if elem_ty == Int || elem_ty == Signed || elem_ty == Float32 {
+                for v in scalar_vals { little(const_blobs, v as i64, 4); }
+            } else if elem_ty == UInt64 || elem_ty == Int64 || elem_ty == Float64 {
+                align8 = true;
+                little(const_blobs, 0, 4);
+                for v in scalar_vals {
+                    little(const_blobs, (v & 0xffffffff) as i64, 4);
+                    little(const_blobs, ((v >> 32) & 0xffffffff) as i64, 4);
+                }
+            } else if elem_ty == StringType {
+                var offset = 4 + count * 4;
+                for k in count {
+                    little(const_blobs, offset, 4);
+                    offset += ((4 + string_lens[k]) + 3) & ~3;
+                }
+                for k in count {
+                    let s_start = string_starts[k];
+                    let s_len = string_lens[k];
+                    little(const_blobs, s_len, 4);
+                    const_blobs.append(string_blobs[s_start..(s_start + s_len)]);
+                    let padding = (4 - ((4 + s_len) & 3)) & 3;
+                    for _ in padding { const_blobs.push(0); }
+                }
+            }
+            const_decls[index].ty = ty;
+            const_decls[index].blob_start = start;
+            const_decls[index].blob_len = const_blobs.len - start;
+            const_decls[index].align8 = align8;
+        } else {
+            let ty, bits = parse_const_scalar(expected);
+            if lexer.current.kind != End { fail(token_offset(), "unexpected tokens in const initializer"); }
+            if expected != 0 && ty != expected { fail(decl.name, "const type mismatch"); }
+            const_decls[index].ty = ty;
+            const_decls[index].bits = bits;
+        }
+    }
+}
+
+fn emit_const_value(id: i64, token: i64) -> i64 {
+    let decl = const_decls[id];
+    if decl.blob_start < 0 { return scalar_constant(decl.ty, decl.bits, token); }
+    var offset = decl.data_offset;
+    if offset < 0 {
+        zero_align(literal_data, if decl.align8 { 8 } else { 4 });
+        offset = literal_data.len;
+        if !fits_unsigned(offset + decl.blob_len + 8, 32) { fail(token, "static data exceeds memory32"); }
+        literal_data.append(const_blobs[decl.blob_start..(decl.blob_start + decl.blob_len)]);
+        const_decls[id].data_offset = offset;
+    }
+    return append_instruction(DataAddress, decl.ty, [], offset, 0, token);
+}
+
 fn declarations() {
     freestanding = accept("freestanding");
     if freestanding { expect(";"); }
@@ -423,7 +629,7 @@ fn declarations() {
         }
         let public = accept("pub");
         if public && !at("record") && !at("root") && !at("struct") && !at("enum") &&
-           !at("fn") && !at("recursive") {
+           !at("fn") && !at("recursive") && !at("const") {
             fail(token_offset(), "visibility is not allowed on this declaration");
         }
         if freestanding && (at("record") || at("root") || at("struct") || at("enum") || at("impl")) {
@@ -443,6 +649,7 @@ fn declarations() {
         else if accept("struct") { read_aggregate(Structure); }
         else if accept("enum") { read_aggregate(Enumeration); }
         else if accept("type") { read_aggregate(Alias); }
+        else if accept("const") { read_const_declaration(); }
         else if accept("impl") {
             if public { fail(lexer.previous.start, "implementations cannot be public"); }
             read_implementation();
@@ -472,6 +679,7 @@ fn declarations() {
             resolve_aggregate(index, [0, 0, 0, 0, 0, 0], declaration.name);
         }
     }
+    resolve_const_declarations();
     for index in functions.len {
         let item = functions[index];
         if item.kind == Runtime { continue; }
@@ -490,7 +698,7 @@ fn declarations() {
             let ty = resolve_type(item.parameter_types[parameter], context);
             let checked_array = array_reference(ty) && item.kind == Host && item.import_module == "rt" &&
                 item.import_field.len >= 3 && item.import_field[0..3] == "ds_";
-            if !local && !checked_array && (is_dynamic(ty) || byte_sequence(ty) || vector_type(ty) || array_reference(ty)) {
+            if !local && !checked_array && (is_dynamic(ty) || rodata_sequence(ty) || vector_type(ty) || array_reference(ty)) {
                 fail(item.parameter_names[parameter], "foreign and exported parameters must be scalar");
             }
             if item.receiver && parameter == 0 && ty != context.owner {
@@ -499,7 +707,7 @@ fn declarations() {
             functions[index].parameter_types[parameter] = ty;
         }
         let result = resolve_type(item.result, context);
-        if !local && (byte_sequence(result) || vector_type(result) || array_reference(result)) { fail(item.name, "foreign and exported results must be scalar"); }
+        if !local && (rodata_sequence(result) || vector_type(result) || array_reference(result)) { fail(item.name, "foreign and exported results must be scalar"); }
         if item.kind == Callback && result != Int { fail(item.name, "callback result must be u32"); }
         if is_dynamic(result) && (!local || item.parameter_count == 6) {
             fail(item.name, "dynamic result requires a local signature and a destination parameter");
@@ -988,8 +1196,10 @@ fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
 fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
     let token = token_offset();
     var value = -1;
-    if lexer.current.kind == StringLiteral || lexer.current.kind == BytesLiteral {
+    if lexer.current.kind == StringLiteral || lexer.current.kind == BytesLiteral || lexer.current.kind == WideStringLiteral {
         value = quoted_value(hint);
+    } else if lexer.current.kind == CharLiteral {
+        value = char_value();
     } else if at_number() {
         value = number_value(hint, false);
     } else if accept("null") {
@@ -1028,7 +1238,15 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
             advance_token();
             value = source_call(id, hint);
             expect(")");
-        } else { value = bindings[lookup(id)].value; }
+        } else {
+            let local_id = bound_name(id);
+            if local_id >= 0 { value = bindings[local_id].value; }
+            else {
+                let cid = const_named(id);
+                if cid >= 0 { value = emit_const_value(cid, id); }
+                else { value = bindings[lookup(id)].value; }
+            }
+        }
     }
     while value >= 0 && (soft || !new_line()) {
         if at(".") {
@@ -1054,11 +1272,17 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
             } else if byte_sequence(values[value].ty) {
                 expect(".");
                 let member = name();
-                if spelling(member) == "len" {
+                if spelling(member) == "len" || (byte_array(values[value].ty) && spelling(member) == "length") {
                     value = byte_length(value, token);
                 } else if at("(") {
                     value = receiver_call(value, member);
                 } else { fail(member, "unknown byte-sequence member"); }
+            } else if fixed_array(values[value].ty) {
+                expect(".");
+                let member = name();
+                if spelling(member) == "len" || spelling(member) == "length" {
+                    value = constant(fixed_array_length(values[value].ty), member);
+                } else { fail(member, "unknown fixed-array member"); }
             } else { value = field_access(value, soft, write_field); }
         }
         else if accept("[") {
@@ -1071,6 +1295,35 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
                 append_instruction(CheckBounds, 0, [index, length], 0, 0, token);
                 let address = append_instruction(ByteAddress, ByteAddressType, [value, index], 0, 0, token);
                 value = append_instruction(Load8, ByteType, [address], 4, roots.len + 1, token);
+                continue;
+            }
+            if fixed_array(values[value].ty) {
+                if borrow >= 0 { fail(borrow, "cannot borrow an immutable fixed array"); }
+                let arr_ty = values[value].ty;
+                let elem = fixed_array_element(arr_ty);
+                let count = fixed_array_length(arr_ty);
+                let index = array_index();
+                expect("]");
+                if !new_line() && at("=") { fail(token_offset(), "fixed arrays are immutable"); }
+                append_instruction(CheckBounds, 0, [index, constant(count, token)], 0, 0, token);
+                let idx_ty = values[index].ty;
+                if elem == Bool {
+                    let address = append_instruction(ByteAddress, ByteAddressType, [value, index], 0, 0, token);
+                    value = append_instruction(Load8, Bool, [address], 4, roots.len + 1, token);
+                } else if elem == Int || elem == Signed || elem == Float32 {
+                    let off = append_instruction(ShiftLeft, idx_ty, [index, scalar_constant(idx_ty, 2, token)], 0, 0, token);
+                    let address = append_instruction(ByteAddress, ByteAddressType, [value, off], 0, 0, token);
+                    value = append_instruction(Load32, elem, [address], 4, roots.len + 1, token);
+                } else if elem == UInt64 || elem == Int64 || elem == Float64 {
+                    let off = append_instruction(ShiftLeft, idx_ty, [index, scalar_constant(idx_ty, 3, token)], 0, 0, token);
+                    let address = append_instruction(ByteAddress, ByteAddressType, [value, off], 0, 0, token);
+                    value = append_instruction(Load64, elem, [address], 8, roots.len + 1, token);
+                } else {
+                    let off = append_instruction(ShiftLeft, idx_ty, [index, scalar_constant(idx_ty, 2, token)], 0, 0, token);
+                    let slot = append_instruction(ByteAddress, ByteAddressType, [value, off], 0, 0, token);
+                    let delta = append_instruction(Load32, Int, [slot], 4, roots.len + 1, token);
+                    value = append_instruction(ByteAddress, StringType, [value, delta], 0, 0, token);
+                }
                 continue;
             }
             let receiver = values[value].ty;

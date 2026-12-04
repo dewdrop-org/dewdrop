@@ -7,6 +7,8 @@ let BytesLiteral = 6;
 let FloatLiteral = 7;
 let Feature = 8;
 let Locality = 9;
+let CharLiteral = 10;
+let WideStringLiteral = 11;
 
 struct Token {
     start: i64, end: i64, kind: i64, line_break: bool = false
@@ -59,6 +61,21 @@ fn source_quote_end(opening: i64, limit: i64) -> i64, bool {
     return position, false;
 }
 
+fn source_char_end(opening: i64, limit: i64) -> i64, bool {
+    var position = opening + 1;
+    while position < limit {
+        let ch = source_byte(position);
+        if ch == '\'' { return position + 1, true; }
+        if ch == '\r' || ch == '\n' { break; }
+        if ch == '\\' && position + 1 < limit {
+            let next = source_byte(position + 1);
+            if next != '\r' && next != '\n' { position++; }
+        }
+        position++;
+    }
+    return position, false;
+}
+
 // A source offset identifies a token even after the parser advances or replays a body.
 fn lexeme(start: i64, limit: i64) -> Token {
     if start == limit { return Token { start: start, end: start, kind: End }; }
@@ -74,12 +91,26 @@ fn lexeme(start: i64, limit: i64) -> Token {
        (start + 9 == limit || (!letter(source_byte(start + 9)) && !digit(source_byte(start + 9)))) {
         return Token { start: start, end: start + 9, kind: Locality };
     }
+    if c == '\'' {
+        let stop, _ = source_char_end(start, limit);
+        return Token { start: start, end: stop, kind: CharLiteral };
+    }
     let byte_string = c == 'b' && end < limit && source_byte(end) == '"';
-    if c == '"' || byte_string {
-        let stop, _ = source_quote_end(if byte_string { end } else { start }, limit);
-        return Token { start: start, end: stop, kind: if byte_string { BytesLiteral } else { StringLiteral } };
+    let wide_string = c == 'w' && end < limit && source_byte(end) == '"';
+    if c == '"' || byte_string || wide_string {
+        let stop, _ = source_quote_end(if byte_string || wide_string { end } else { start }, limit);
+        let kind = if byte_string { BytesLiteral } else if wide_string { WideStringLiteral } else { StringLiteral };
+        return Token { start: start, end: stop, kind: kind };
     }
     if digit(c) {
+        if c == '0' && end < limit {
+            let prefix = source_byte(end) | 32;
+            if prefix == 'x' || prefix == 'b' {
+                end++;
+                while end < limit && (letter(source_byte(end)) || digit(source_byte(end))) { end++; }
+                return Token { start: start, end: end, kind: Number };
+            }
+        }
         var floating = false;
         while end < limit && (digit(source_byte(end)) || source_byte(end) == '_') { end++; }
         if end + 1 < limit && source_byte(end) == '.' && digit(source_byte(end + 1)) {
@@ -121,6 +152,20 @@ fn lexeme(start: i64, limit: i64) -> Token {
     return Token { start: start, end: end, kind: Punctuation };
 }
 
+fn block_comment_end(after_open: i64, limit: i64) -> i64, bool, bool {
+    var position = after_open;
+    var saw_newline = false;
+    while position + 1 < limit {
+        let ch = source_byte(position);
+        if ch == '\r' || ch == '\n' { saw_newline = true; }
+        if ch == '*' && source_byte(position + 1) == '/' {
+            return position + 2, true, saw_newline;
+        }
+        position++;
+    }
+    return limit, false, saw_newline;
+}
+
 fn next_token() -> Token {
     var position = lexer.position;
     let limit = lexer.limit;
@@ -134,6 +179,11 @@ fn next_token() -> Token {
             position++;
         } else if c == '/' && position + 1 < limit && source_byte(position + 1) == '/' {
             position = line_comment_end(position + 2, limit);
+        } else if c == '/' && position + 1 < limit && source_byte(position + 1) == '*' {
+            let stop, closed, saw_newline = block_comment_end(position + 2, limit);
+            if !closed { fail(position, "unterminated block comment"); }
+            if saw_newline { line_break = true; }
+            position = stop;
         } else { break; }
     }
     var token = lexeme(position, limit);
@@ -165,8 +215,16 @@ fn skip_braced() -> bool {
             let stop, closed = source_quote_end(position - 1, limit);
             if !closed { fail(position - 1, "unterminated string literal"); }
             position = stop;
+        } else if c == '\'' {
+            let stop, closed = source_char_end(position - 1, limit);
+            if !closed { fail(position - 1, "unterminated character literal"); }
+            position = stop;
         } else if c == '/' && position < limit && source_byte(position) == '/' {
             position = line_comment_end(position + 1, limit);
+        } else if c == '/' && position < limit && source_byte(position) == '*' {
+            let stop, closed, _ = block_comment_end(position + 1, limit);
+            if !closed { fail(position - 1, "unterminated block comment"); }
+            position = stop;
         }
     }
     lexer.current = Token { start: position, end: position, kind: End };

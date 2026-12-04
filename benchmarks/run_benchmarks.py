@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""Build, checksum-verify, run, and analyze the 4-language Dewdrop benchmark suite."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BENCH_DIR = ROOT / "benchmarks"
+BUILD_DIR = ROOT / "build" / "benchmarks"
+
+RUSTC = os.environ.get("RUSTC") or (
+    "/home/jtenner/.cargo/bin/rustc"
+    if Path("/home/jtenner/.cargo/bin/rustc").exists()
+    else shutil.which("rustc") or "rustc"
+)
+CLANG = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "gcc"
+GOOSE = os.environ.get("GOOSE") or shutil.which("goose") or "goose"
+DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
+LINK_NATIVE = ROOT / "scripts" / "link_native.py"
+
+BASE_DEW_STDLIB = [
+    "stdlib/time.dew",
+    "stdlib/types.dew",
+    "stdlib/bytes.dew",
+    "stdlib/io.dew",
+    "benchmarks/dew/bench_common.dew",
+]
+
+SUITES = [
+    {
+        "id": "01_float_sci",
+        "title": "Floating-Point & Scientific Computing",
+        "dew_stdlib": [],
+    },
+    {
+        "id": "02_int_crypto",
+        "title": "Integer, Cryptography, Bitwise & DSP",
+        "dew_stdlib": ["stdlib/swar.dew"],
+    },
+    {
+        "id": "03_parsing_codecs",
+        "title": "Parsing, SIMD JSON, Text & Codecs",
+        "dew_stdlib": [
+            "stdlib/swar.dew",
+            "stdlib/json.dew",
+            "stdlib/base64.dew",
+            "stdlib/numbers.dew",
+        ],
+    },
+    {
+        "id": "04_sorting_search",
+        "title": "Sorting & Substring Search",
+        "dew_stdlib": [
+            "stdlib/sort.dew",
+            "stdlib/fast_sort.dew",
+            "stdlib/swar.dew",
+        ],
+    },
+    {
+        "id": "05_graphs",
+        "title": "Graph Algorithms",
+        "dew_stdlib": [
+            "stdlib/heap.dew",
+            "stdlib/disjoint_set.dew",
+            "stdlib/deque.dew",
+            "stdlib/bitset.dew",
+            "stdlib/sort.dew",
+            "stdlib/fast_sort.dew",
+        ],
+    },
+    {
+        "id": "06_stdlib_collections",
+        "title": "Standard Library & Data Structures",
+        "dew_stdlib": [
+            "stdlib/hash.dew",
+            "stdlib/btree.dew",
+            "stdlib/bitset.dew",
+            "stdlib/lru.dew",
+            "stdlib/fenwick.dew",
+            "stdlib/swar.dew",
+        ],
+    },
+]
+
+# Float benchmarks whose quantized checksums may differ by <= tolerance due to FMA/sqrt rounding
+FLOAT_TOLERANCE = {
+    "nbody": 5,
+    "spectral_norm": 5,
+    "raytrace_spheres": 100,
+    "fft": 100,
+    "matmul": 50,
+}
+
+
+def run_cmd(cmd: list[str], cwd: Path = ROOT, stdout_path: Path | None = None) -> tuple[int, str, str, float]:
+    t0 = time.perf_counter()
+    if stdout_path is not None:
+        with stdout_path.open("wb") as out_f:
+            proc = subprocess.run(cmd, cwd=cwd, stdout=out_f, stderr=subprocess.PIPE)
+        dt = (time.perf_counter() - t0) * 1000.0
+        return proc.returncode, "", proc.stderr.decode("utf-8", errors="replace"), dt
+    proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    dt = (time.perf_counter() - t0) * 1000.0
+    return (
+        proc.returncode,
+        proc.stdout.decode("utf-8", errors="replace"),
+        proc.stderr.decode("utf-8", errors="replace"),
+        dt,
+    )
+
+
+def build_c(suite_id: str) -> tuple[Path, float, int]:
+    src = BENCH_DIR / "c" / f"{suite_id}.c"
+    out = BUILD_DIR / "c" / suite_id
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [CLANG, "-O3", "-march=native", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
+    rc, _, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"C build failed for {suite_id}:\n{err}")
+    return out, ms, out.stat().st_size
+
+
+def build_rust(suite_id: str) -> tuple[Path, float, int]:
+    src = BENCH_DIR / "rust" / f"{suite_id}.rs"
+    out = BUILD_DIR / "rust" / suite_id
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        RUSTC,
+        "--edition=2021",
+        "-C", "opt-level=3",
+        "-C", "target-cpu=native",
+        "-C", "lto=fat",
+        "-C", "codegen-units=1",
+        str(src),
+        "-o", str(out),
+    ]
+    rc, _, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"Rust build failed for {suite_id}:\n{err}")
+    return out, ms, out.stat().st_size
+
+
+def build_goose(suite_id: str) -> tuple[Path, float, int]:
+    src = BENCH_DIR / "goose" / f"{suite_id}.goose"
+    out = BUILD_DIR / "goose" / suite_id
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [GOOSE, "build", str(src), "-O2", "-o", str(out)]
+    rc, out_txt, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"Goose build failed for {suite_id}:\n{out_txt}\n{err}")
+    return out, ms, out.stat().st_size
+
+
+def build_dew(suite_id: str, extra_stdlib: list[str]) -> tuple[Path, float, int]:
+    src = BENCH_DIR / "dew" / f"{suite_id}.dew"
+    obj = BUILD_DIR / "dew" / f"{suite_id}.o"
+    out = BUILD_DIR / "dew" / suite_id
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sources = [str(ROOT / s) for s in BASE_DEW_STDLIB] + [str(ROOT / s) for s in extra_stdlib] + [str(src)]
+    cmd_compile = [str(DEW_COMPILER), "-Dtarget=x86_64", *sources]
+    rc, _, err, ms_compile = run_cmd(cmd_compile, stdout_path=obj)
+    if rc != 0:
+        raise RuntimeError(f"Dew compile failed for {suite_id}:\n{err}")
+    cmd_link = [
+        sys.executable,
+        str(LINK_NATIVE),
+        "--runtime-dew",
+        str(DEW_COMPILER),
+        "linux-x86_64",
+        str(obj),
+        str(out),
+    ]
+    rc, _, err, ms_link = run_cmd(cmd_link)
+    if rc != 0:
+        raise RuntimeError(f"Dew link failed for {suite_id}:\n{err}")
+    return out, ms_compile + ms_link, out.stat().st_size
+
+
+def parse_results(stdout: str) -> list[dict]:
+    rows = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("RESULT "):
+            continue
+        parts = line.split()
+        if len(parts) != 8:
+            raise ValueError(f"Malformed RESULT line: {line}")
+        _, name, variant, chk, batch, med_ns, min_ns, p95_ns = parts
+        rows.append(
+            {
+                "name": name,
+                "variant": variant,
+                "checksum": int(chk),
+                "batch": int(batch),
+                "median_ns": int(med_ns),
+                "min_ns": int(min_ns),
+                "p95_ns": int(p95_ns),
+            }
+        )
+    return rows
+
+
+def fmt_time(ns: float) -> str:
+    if ns >= 1_000_000_000:
+        return f"{ns / 1e9:.3f} s"
+    if ns >= 1_000_000:
+        return f"{ns / 1e6:.3f} ms"
+    if ns >= 1_000:
+        return f"{ns / 1e3:.2f} us"
+    return f"{ns:.1f} ns"
+
+
+def geomean(vals: list[float]) -> float:
+    pos = [v for v in vals if v > 0]
+    if not pos:
+        return 0.0
+    return math.exp(sum(math.log(v) for v in pos) / len(pos))
+
+
+def verify_checksums(all_results: dict) -> list[str]:
+    warnings = []
+    by_case: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
+    by_algo: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
+    for lang, suites in all_results["runs"].items():
+        for suite_id, cases in suites.items():
+            for row in cases:
+                by_case[(row["name"], row["variant"])][lang] = row["checksum"]
+                by_algo[row["name"]].append((lang, row["variant"], row["checksum"]))
+
+    # Verify across languages for each (name, variant)
+    for (name, variant), lang_map in sorted(by_case.items()):
+        vals = list(lang_map.values())
+        tol = FLOAT_TOLERANCE.get(name, 0)
+        if max(vals) - min(vals) > tol:
+            warnings.append(f"MISMATCH {name} [{variant}]: {lang_map} (tol={tol})")
+
+    # Also verify idiomatic vs optimized within same algorithm
+    for name, entries in sorted(by_algo.items()):
+        vals = [c for _, _, c in entries]
+        tol = FLOAT_TOLERANCE.get(name, 0)
+        if max(vals) - min(vals) > tol:
+            summary = {f"{l}:{v}": c for l, v, c in entries}
+            warnings.append(f"VARIANT MISMATCH {name}: {summary} (tol={tol})")
+
+    return warnings
+
+
+def generate_markdown(data: dict) -> str:
+    lines = [
+        "# Dewdrop vs C vs Rust vs Goose — Comprehensive Benchmark Results",
+        "",
+        "## Environment & Compiler Configuration",
+        "",
+        f"- **CPU**: `{data['meta']['cpu']}`",
+        f"- **C**: `{data['meta']['c_version']}` (`-O3 -march=native -lm`)",
+        f"- **Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=native -C lto=fat -C codegen-units=1`)",
+        f"- **Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, GCC backend + multi-version `simd fn`)",
+        f"- **Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64` (direct-to-SSA ELF64, static zero-libc Linux binary)",
+        "",
+    ]
+
+    # Collect per-case lookup
+    table: dict[tuple[str, str, str], dict[str, dict]] = {}
+    order: list[tuple[str, str, str]] = []
+    langs = data["meta"]["languages"]
+
+    for suite in SUITES:
+        sid = suite["id"]
+        seen = []
+        for lang in langs:
+            for row in data["runs"].get(lang, {}).get(sid, []):
+                key = (sid, row["name"], row["variant"])
+                if key not in table:
+                    table[key] = {}
+                    seen.append(key)
+                table[key][lang] = row
+        order.extend(seen)
+
+    # Summary geomeans relative to C
+    lines.append("## Executive Summary (Geometric Mean Relative to C = 1.00x, lower is faster)")
+    lines.append("")
+    lines.append("| Scope | Cases | C | Rust | Goose | Dewdrop |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+
+    def add_geomean_row(label: str, keys: list[tuple[str, str, str]]):
+        ratios = {l: [] for l in langs}
+        valid = 0
+        for k in keys:
+            row = table[k]
+            if "c" not in row or row["c"]["median_ns"] <= 0:
+                continue
+            c_ns = row["c"]["median_ns"]
+            if all(l in row and row[l]["median_ns"] > 0 for l in langs):
+                valid += 1
+                for l in langs:
+                    ratios[l].append(row[l]["median_ns"] / c_ns)
+        if valid == 0:
+            return
+        cols = [f"{geomean(ratios[l]):.2f}x" if l in ratios and ratios[l] else "—" for l in ["c", "rust", "goose", "dew"]]
+        lines.append(f"| {label} | {valid} | {cols[0]} | {cols[1]} | {cols[2]} | {cols[3]} |")
+
+    add_geomean_row("**All benchmarks**", order)
+    add_geomean_row("Idiomatic / Stdlib", [k for k in order if k[2] in ("idiomatic", "stdlib")])
+    add_geomean_row("Best-Case Optimized", [k for k in order if k[2] == "optimized"])
+    for suite in SUITES:
+        add_geomean_row(suite["title"], [k for k in order if k[0] == suite["id"]])
+
+    # Compile time & binary size summary
+    lines.extend(["", "## Build Speed & Static Binary Size", "", "| Suite | C Build / Size | Rust Build / Size | Goose Build / Size | Dewdrop Build / Size |", "| --- | --- | --- | --- | --- |"])
+    for suite in SUITES:
+        sid = suite["id"]
+        cells = []
+        for l in ["c", "rust", "goose", "dew"]:
+            b = data["builds"].get(l, {}).get(sid)
+            if b:
+                cells.append(f"{b['compile_ms']:.0f} ms / {b['binary_bytes'] / 1024:.1f} KiB")
+            else:
+                cells.append("—")
+        lines.append(f"| `{sid}` | {' | '.join(cells)} |")
+
+    # Detailed tables per suite
+    for suite in SUITES:
+        sid = suite["id"]
+        suite_keys = [k for k in order if k[0] == sid]
+        if not suite_keys:
+            continue
+        lines.extend([
+            "",
+            f"## {suite['title']} (`{sid}`)",
+            "",
+            "| Benchmark | Variant | C | Rust | Goose | Dewdrop | Dew / C | Dew / Goose |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for _, name, variant in suite_keys:
+            row = table[(sid, name, variant)]
+            c_ns = row.get("c", {}).get("median_ns", 0)
+            r_ns = row.get("rust", {}).get("median_ns", 0)
+            g_ns = row.get("goose", {}).get("median_ns", 0)
+            d_ns = row.get("dew", {}).get("median_ns", 0)
+            dc = f"{d_ns / c_ns:.2f}x" if c_ns and d_ns else "—"
+            dg = f"{d_ns / g_ns:.2f}x" if g_ns and d_ns else "—"
+            lines.append(
+                f"| `{name}` | `{variant}` | "
+                f"{fmt_time(c_ns) if c_ns else '—'} | "
+                f"{fmt_time(r_ns) if r_ns else '—'} | "
+                f"{fmt_time(g_ns) if g_ns else '—'} | "
+                f"{fmt_time(d_ns) if d_ns else '—'} | {dc} | {dg} |"
+            )
+
+    # Checksum status
+    lines.extend(["", "## Checksum Verification", ""])
+    if not data["checksum_warnings"]:
+        lines.append("All benchmark checksums matched across all languages and variants.")
+    else:
+        for w in data["checksum_warnings"]:
+            lines.append(f"- **WARNING**: {w}")
+
+    return "\n".join(lines) + "\n"
+
+
+def generate_html_report(data: dict) -> str:
+    """Theme-adaptive inline HTML dashboard for T3 Code html_render (no external CDN)."""
+    payload = json.dumps(data)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif); color: var(--foreground); }}
+  .wrap {{ display: flex; flex-direction: column; gap: 14px; }}
+  .meta-line {{ font-size: 12px; color: var(--muted-foreground); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }}
+  .legend {{ display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; align-items: center; }}
+  .dot {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 5px; vertical-align: middle; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }}
+  .kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: var(--radius, 8px); padding: 12px 14px; }}
+  .kpi .lbl {{ font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }}
+  .kpi .val {{ font-size: 22px; font-weight: 700; margin-top: 2px; font-family: var(--font-mono, ui-monospace, monospace); }}
+  .kpi .sub {{ font-size: 11px; color: var(--muted-foreground); margin-top: 2px; line-height: 1.35; }}
+  .panel {{ background: var(--card); border: 1px solid var(--border); border-radius: var(--radius, 8px); padding: 16px; }}
+  .panel h3 {{ margin: 0 0 12px; font-size: 13px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }}
+  .panel h3 span.hint {{ font-size: 11px; font-weight: 400; color: var(--muted-foreground); }}
+  .bar-row {{ display: grid; grid-template-columns: 165px 1fr; gap: 10px; align-items: center; margin-bottom: 9px; }}
+  .bar-row:last-child {{ margin-bottom: 0; }}
+  .bar-label {{ font-size: 12px; font-weight: 500; line-height: 1.25; }}
+  .bar-label .sub {{ font-size: 10px; color: var(--muted-foreground); font-family: var(--font-mono, monospace); }}
+  .bars {{ display: flex; flex-direction: column; gap: 3px; }}
+  .bar-line {{ display: flex; align-items: center; gap: 6px; height: 12px; }}
+  .bar-track {{ flex: 1; height: 9px; background: var(--secondary); border-radius: 3px; overflow: hidden; }}
+  .bar-fill {{ height: 100%; border-radius: 3px; min-width: 3px; }}
+  .bar-val {{ font-size: 10.5px; color: var(--muted-foreground); font-family: var(--font-mono, monospace); min-width: 78px; text-align: right; }}
+  .two-col {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
+  .sp-row {{ display: grid; grid-template-columns: 122px 1fr 56px; gap: 8px; align-items: center; margin-bottom: 7px; font-size: 11.5px; }}
+  .sp-row:last-child {{ margin-bottom: 0; }}
+  .sp-name {{ font-family: var(--font-mono, monospace); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .sp-val {{ font-family: var(--font-mono, monospace); font-weight: 600; text-align: right; color: var(--chart-2, #3fb950); }}
+  @media (max-width: 600px) {{ .kpis {{ grid-template-columns: repeat(2, 1fr); }} .two-col {{ grid-template-columns: 1fr; }} .bar-row {{ grid-template-columns: 120px 1fr; }} }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="meta-line">
+    <div class="legend">
+      <span><span class="dot" style="background:var(--chart-1)"></span>C (clang -O3 native)</span>
+      <span><span class="dot" style="background:var(--chart-3)"></span>Rust (-O3 native LTO)</span>
+      <span><span class="dot" style="background:var(--chart-4)"></span>Goose (-O2 + simd fn)</span>
+      <span><span class="dot" style="background:var(--chart-2)"></span>Dewdrop (self-hosted, zero-libc)</span>
+    </div>
+    <span id="metaText"></span>
+  </div>
+  <div class="kpis" id="kpis"></div>
+  <div class="panel">
+    <h3>Category Geometric Mean vs C (1.00x) <span class="hint">Log scale · lower is faster · 51 cases</span></h3>
+    <div id="catChart"></div>
+  </div>
+  <div class="two-col">
+    <div class="panel">
+      <h3>Dewdrop: Idiomatic → Optimized <span class="hint">Top speedups</span></h3>
+      <div id="dewSpeedups"></div>
+    </div>
+    <div class="panel">
+      <h3>Dewdrop: Closest Ratios to C <span class="hint">Best cases vs clang -O3</span></h3>
+      <div id="dewClosest"></div>
+    </div>
+  </div>
+</div>
+<script>
+const DATA = {payload};
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', goose: 'var(--chart-4)', dew: 'var(--chart-2)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', goose: 'Goose', dew: 'Dew' }};
+const LANGS = ['c', 'rust', 'goose', 'dew'];
+
+function geomean(arr) {{
+  const p = arr.filter(x => x > 0);
+  if (!p.length) return 0;
+  return Math.exp(p.reduce((a,b) => a + Math.log(b), 0) / p.length);
+}}
+function fmtTime(ns) {{
+  if (ns >= 1e9) return (ns/1e9).toFixed(2) + 's';
+  if (ns >= 1e6) return (ns/1e6).toFixed(1) + 'ms';
+  if (ns >= 1e3) return (ns/1e3).toFixed(0) + 'us';
+  return ns.toFixed(0) + 'ns';
+}}
+
+const suites = DATA.meta.suites;
+const table = {{}};
+const order = [];
+for (const s of suites) {{
+  for (const l of LANGS) {{
+    for (const r of ((DATA.runs[l] || {{}})[s.id] || [])) {{
+      const k = s.id + '|' + r.name + '|' + r.variant;
+      if (!table[k]) {{ table[k] = {{ suite: s.id, name: r.name, variant: r.variant, langs: {{}} }}; order.push(k); }}
+      table[k].langs[l] = r;
+    }}
+  }}
+}}
+
+document.getElementById('metaText').textContent =
+  `${{DATA.meta.total_cases}} cases · ${{DATA.checksum_warnings.length === 0 ? '51/51 checksums verified' : DATA.checksum_warnings.length + ' warnings'}}`;
+
+function ratiosFor(keys) {{
+  const out = {{ c: [], rust: [], goose: [], dew: [] }};
+  for (const k of keys) {{
+    const row = table[k].langs;
+    if (!row.c || !row.c.median_ns) continue;
+    if (!LANGS.every(l => row[l] && row[l].median_ns > 0)) continue;
+    for (const l of LANGS) out[l].push(row[l].median_ns / row.c.median_ns);
+  }}
+  return Object.fromEntries(LANGS.map(l => [l, geomean(out[l])]));
+}}
+
+const overall = ratiosFor(order);
+const idio = ratiosFor(order.filter(k => table[k].variant !== 'optimized'));
+const opt = ratiosFor(order.filter(k => table[k].variant === 'optimized'));
+
+const totalBuild = {{}}, avgSize = {{}};
+for (const l of LANGS) {{
+  let ms = 0, sz = 0;
+  for (const s of suites) {{
+    const b = (DATA.builds[l] || {{}})[s.id];
+    if (b) {{ ms += b.compile_ms; sz += b.binary_bytes; }}
+  }}
+  totalBuild[l] = ms; avgSize[l] = sz / suites.length / 1024;
+}}
+
+const kpis = document.getElementById('kpis');
+for (const l of LANGS) {{
+  const d = document.createElement('div');
+  d.className = 'kpi';
+  d.innerHTML = `<div class="lbl" style="color:${{COLORS[l]}}">${{LABELS[l]}} Geomean</div>
+    <div class="val">${{overall[l].toFixed(2)}}x</div>
+    <div class="sub">Idio ${{idio[l].toFixed(2)}}x · Opt ${{opt[l].toFixed(2)}}x<br>Build ${{(totalBuild[l]/1000).toFixed(2)}}s · ${{avgSize[l].toFixed(0)}} KiB</div>`;
+  kpis.appendChild(d);
+}}
+
+const catChart = document.getElementById('catChart');
+const catRows = [
+  {{ title: 'All 51 Cases', sub: 'Overall geomean', keys: order }},
+  {{ title: 'Float & Scientific', sub: 'nbody, mandel, matmul, ray', keys: order.filter(k => table[k].suite === '01_float_sci') }},
+  {{ title: 'Int, Crypto & FFT', sub: 'sieve, sha256, chacha, fft', keys: order.filter(k => table[k].suite === '02_int_crypto') }},
+  {{ title: 'Parsing & Codecs', sub: 'json, csv, b64, lz, expr', keys: order.filter(k => table[k].suite === '03_parsing_codecs') }},
+  {{ title: 'Sorting & Search', sub: 'radix/merge, bsearch, str', keys: order.filter(k => table[k].suite === '04_sorting_search') }},
+  {{ title: 'Graph Algorithms', sub: 'dijkstra, kruskal, scc+bfs', keys: order.filter(k => table[k].suite === '05_graphs') }},
+  {{ title: 'Stdlib Collections', sub: 'hash, btree, bitset, lru, bit', keys: order.filter(k => table[k].suite === '06_stdlib_collections') }},
+];
+const minL = Math.log10(0.45), maxL = Math.log10(95);
+for (const cr of catRows) {{
+  const g = ratiosFor(cr.keys);
+  const row = document.createElement('div');
+  row.className = 'bar-row';
+  const bars = LANGS.map(l => {{
+    const v = g[l];
+    const pct = Math.max(2, Math.min(100, ((Math.log10(Math.max(v, 0.45)) - minL) / (maxL - minL)) * 100));
+    return `<div class="bar-line"><div class="bar-track"><div class="bar-fill" style="width:${{pct.toFixed(1)}}%;background:${{COLORS[l]}}"></div></div><span class="bar-val">${{LABELS[l]}} ${{v.toFixed(2)}}x</span></div>`;
+  }}).join('');
+  row.innerHTML = `<div class="bar-label">${{cr.title}}<div class="sub">${{cr.sub}}</div></div><div class="bars">${{bars}}</div>`;
+  catChart.appendChild(row);
+}}
+
+// Dewdrop idiomatic -> optimized speedups
+const byName = {{}};
+for (const k of order) {{
+  const it = table[k];
+  if (!byName[it.name]) byName[it.name] = {{}};
+  byName[it.name][it.variant] = it.langs.dew ? it.langs.dew.median_ns : 0;
+}}
+const speedups = Object.entries(byName)
+  .filter(([,v]) => v.idiomatic && v.optimized && v.idiomatic > v.optimized)
+  .map(([name, v]) => ({{ name, ratio: v.idiomatic / v.optimized, from: v.idiomatic, to: v.optimized }}))
+  .sort((a,b) => b.ratio - a.ratio)
+  .slice(0, 10);
+const maxSp = Math.log10(Math.max(...speedups.map(x => x.ratio), 2));
+const spEl = document.getElementById('dewSpeedups');
+for (const sp of speedups) {{
+  const pct = Math.max(8, (Math.log10(sp.ratio) / maxSp) * 100);
+  const row = document.createElement('div');
+  row.className = 'sp-row';
+  row.innerHTML = `<div class="sp-name" title="${{fmtTime(sp.from)}} → ${{fmtTime(sp.to)}}">${{sp.name}}</div>
+    <div class="bar-track"><div class="bar-fill" style="width:${{pct.toFixed(1)}}%;background:var(--chart-2)"></div></div>
+    <div class="sp-val">${{sp.ratio.toFixed(1)}}x</div>`;
+  spEl.appendChild(row);
+}}
+
+// Dewdrop closest ratios to C
+const closest = order
+  .filter(k => table[k].langs.c && table[k].langs.dew)
+  .map(k => ({{ label: table[k].name + (table[k].variant === 'optimized' ? ' (opt)' : table[k].variant === 'stdlib' ? ' (std)' : ' (id)'), ratio: table[k].langs.dew.median_ns / table[k].langs.c.median_ns }}))
+  .sort((a,b) => a.ratio - b.ratio)
+  .slice(0, 10);
+const maxCl = Math.max(...closest.map(x => x.ratio), 15);
+const clEl = document.getElementById('dewClosest');
+for (const cl of closest) {{
+  const pct = Math.max(6, (cl.ratio / maxCl) * 100);
+  const row = document.createElement('div');
+  row.className = 'sp-row';
+  row.innerHTML = `<div class="sp-name">${{cl.label}}</div>
+    <div class="bar-track"><div class="bar-fill" style="width:${{pct.toFixed(1)}}%;background:var(--chart-1)"></div></div>
+    <div class="sp-val" style="color:var(--chart-1)">${{cl.ratio.toFixed(2)}}x</div>`;
+  clEl.appendChild(row);
+}}
+</script>
+</body>
+</html>
+"""
+
+
+def get_tool_version(cmd: list[str]) -> str:
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=5)
+        return proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def get_cpu_model() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build, verify, and run Dewdrop vs C vs Rust vs Goose benchmarks.")
+    parser.add_argument("--suite", action="append", help="Filter suite IDs (e.g. 01_float_sci)")
+    parser.add_argument("--lang", action="append", choices=["c", "rust", "goose", "dew"], help="Filter languages")
+    parser.add_argument("--build-only", action="store_true", help="Only compile suites without running")
+    parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS.md and report.html")
+    args = parser.parse_args()
+
+    selected_suites = [s for s in SUITES if not args.suite or s["id"] in args.suite]
+    selected_langs = args.lang or ["c", "rust", "goose", "dew"]
+
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+
+    results = {
+        "meta": {
+            "cpu": get_cpu_model(),
+            "c_version": get_tool_version([CLANG, "--version"]),
+            "rust_version": get_tool_version([RUSTC, "--version"]),
+            "goose_version": get_tool_version([GOOSE, "--version"]),
+            "languages": selected_langs,
+            "suites": selected_suites,
+        },
+        "builds": {l: {} for l in selected_langs},
+        "runs": {l: {} for l in selected_langs},
+        "checksum_warnings": [],
+    }
+
+    binaries: dict[tuple[str, str], Path] = {}
+
+    for suite in selected_suites:
+        sid = suite["id"]
+        print(f"\n=== Building suite: {sid} ({suite['title']}) ===", flush=True)
+        for lang in selected_langs:
+            try:
+                if lang == "c":
+                    exe, ms, sz = build_c(sid)
+                elif lang == "rust":
+                    exe, ms, sz = build_rust(sid)
+                elif lang == "goose":
+                    exe, ms, sz = build_goose(sid)
+                else:
+                    exe, ms, sz = build_dew(sid, suite["dew_stdlib"])
+                binaries[(lang, sid)] = exe
+                results["builds"][lang][sid] = {"compile_ms": round(ms, 2), "binary_bytes": sz}
+                print(f"  [OK] {lang:5s}: {ms:7.1f} ms | {sz / 1024:7.1f} KiB -> {exe.relative_to(ROOT)}", flush=True)
+            except Exception as exc:
+                print(f"  [FAIL] {lang:5s}: {exc}", file=sys.stderr, flush=True)
+                sys.exit(1)
+
+    if args.build_only:
+        print("\nBuild-only succeeded.")
+        return
+
+    for suite in selected_suites:
+        sid = suite["id"]
+        print(f"\n=== Running suite: {sid} ===", flush=True)
+        for lang in selected_langs:
+            exe = binaries[(lang, sid)]
+            rc, out, err, wall_ms = run_cmd([str(exe)])
+            if rc != 0:
+                print(f"  [RUN FAIL] {lang} {sid} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
+                sys.exit(1)
+            rows = parse_results(out)
+            results["runs"][lang][sid] = rows
+            print(f"  {lang:5s} ({wall_ms/1000:.2f}s wall): {len(rows)} cases", flush=True)
+            for r in rows:
+                print(
+                    f"    {r['name']:20s} [{r['variant']:9s}] chk={r['checksum']:<20d} "
+                    f"med={fmt_time(r['median_ns']):>10s} (min={fmt_time(r['min_ns']):>10s}, batch={r['batch']})",
+                    flush=True,
+                )
+
+    warnings = verify_checksums(results)
+    results["checksum_warnings"] = warnings
+    total_cases = sum(len(v) for v in results["runs"].get(selected_langs[0], {}).values())
+    results["meta"]["total_cases"] = total_cases
+
+    print("\n=== Checksum Verification ===", flush=True)
+    if not warnings:
+        print(f"  [PASS] All {total_cases} benchmark cases match across {selected_langs}!", flush=True)
+    else:
+        for w in warnings:
+            print(f"  [WARN] {w}", file=sys.stderr, flush=True)
+
+    json_path = BUILD_DIR / "results.json"
+    json_path.write_text(json.dumps(results, indent=2))
+    print(f"\nSaved JSON results to {json_path.relative_to(ROOT)}", flush=True)
+
+    if not args.no_report:
+        md_path = BENCH_DIR / "RESULTS.md"
+        md_path.write_text(generate_markdown(results))
+        html_path = BUILD_DIR / "report.html"
+        html_path.write_text(generate_html_report(results))
+        print(f"Saved Markdown report to {md_path.relative_to(ROOT)}", flush=True)
+        print(f"Saved HTML report to {html_path.relative_to(ROOT)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

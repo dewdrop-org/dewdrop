@@ -37,9 +37,12 @@ fn observed_kind(token: Token) -> U32 {
     if first == stop { return 4; }
     let head = source_byte(first);
     if feature_token(token) { return 8; }
+    if locality_token(token) { return 9; }
     if head == 34 { return 5; }
+    if head == 39 { return 10; }
     if name_token(token) { return 1; }
     if head == 98 { return 6; }
+    if head == 119 { return 11; }
     if digit(head) {
         let tail = source_digit_end(first + 1, stop);
         if tail < stop {
@@ -142,6 +145,11 @@ class Stage(Host):
                 start += 1
             elif start + 1 < limit and self.source[start:start + 2] == b"//":
                 start = self.host_source_line_end(_caller, start + 2, limit)
+            elif start + 1 < limit and self.source[start:start + 2] == b"/*":
+                close = self.source.find(b"*/", start + 2, limit)
+                if close < 0:
+                    break
+                start = close + 2
             else:
                 break
         return start
@@ -177,7 +185,7 @@ class Stage(Host):
 
     def host_source_brace_special(self, _caller, start, limit):
         return min((i if i >= 0 else limit) for i in
-                   (self.source.find(byte, start, limit) for byte in (b"{", b"}", b'"', b"/")))
+                   (self.source.find(byte, start, limit) for byte in (b"{", b"}", b'"', b"/", b"'")))
 
     def host_artifact_word(self, _caller, byte):
         self.output_bytes.append(byte)

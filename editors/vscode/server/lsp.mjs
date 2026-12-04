@@ -35,8 +35,8 @@ export const SEMANTIC_TOKEN_MODIFIERS = [
 const DIAGNOSTIC_MESSAGES = {
   1: ['E001', 'Unterminated string literal'],
   2: ['E002', 'Invalid escape sequence in string literal (valid: \\n, \\r, \\t, \\0, \\\\, \\", \\xHH)'],
-  3: ['E003', 'Invalid numeric literal or suffix (Dew supports decimal integers/floats and u8/i32/u32/i64/u64/f32/f64)'],
-  4: ['E004', 'Block comments /* ... */ are not supported in Dew; use // line comments'],
+  3: ['E003', 'Invalid numeric literal or suffix (Dew supports decimal/0x/0b integers, decimal floats, and u8/i32/u32/i64/u64/f32/f64)'],
+  4: ['E004', 'Unterminated block comment /* ... */'],
   5: ['E005', '`import` is not part of Dew; package files share a flat scope and external symbols use `extern`'],
   6: ['E006', 'Unclosed delimiter'],
   7: ['E007', 'Function declaration requires an explicit `-> ReturnType`'],
@@ -49,6 +49,7 @@ const DIAGNOSTIC_MESSAGES = {
   14: ['E014', 'Unsupported scalar type (Dew supports U8, I32, U32, I64, U64, F32, F64, Bool, Unit)'],
   15: ['W001', 'Too many arguments for your chosen target will cause function arguments to spill. Please consider using up to 6 parameters for this function.'],
   16: ['E015', 'Functions support at most 32 parameters'],
+  17: ['E016', 'Constant names must start with an uppercase letter (A-Z)'],
 };
 
 const BUILTIN_COMPLETIONS = {

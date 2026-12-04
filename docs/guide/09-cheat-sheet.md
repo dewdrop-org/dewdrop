@@ -13,6 +13,8 @@ A concise one-page reference for writing, compiling, and testing Dew.
 ./dew -Dtarget=wasm32-wasi main.dew > app.wasm     # Compile to WASI core Wasm module
 ./dew -Dtarget=aarch64 -Dos=macos main.dew > a.o   # Cross-compile with explicit OS feature
 ./dew -Dmode=fast main.dew > app.o                 # Pass custom #feature flag
+./dew -Dtarget=x86_64 -Dclobber=true main.dew > app.o # Check x86-64 register assignments
+./dew -Dspills=true main.dew > app.o                # Warn about excessive native register spills
 
 ./dew build -Dtarget=wasm-js -o dist/app app.dew   # Emit .wasm + ESM .mjs + .d.ts bundle
 ./dew fmt [--check] [--stdout] main.dew            # Format Dew source (zero-AST streaming)
@@ -29,6 +31,9 @@ python3 scripts/link_native.py linux-x86_64 app.o app
 python3 scripts/link_wasm.py app.wasm app-wasi.wasm         # add --wasi2 for adapter-free WASI 0.2
 wasmtime run -W multi-memory=y app-wasi.wasm
 ```
+
+See [Native register diagnostics](../self-host.md#native-register-diagnostics)
+for supported targets, warning counts, and a combined example.
 
 ---
 

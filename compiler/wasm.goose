@@ -245,8 +245,11 @@ recursive fn wasm_instruction(index: i64, branch_depth: i64, pc: i64, next_block
         if node.b == roots.len + 1 { wasm_byte_memory = true; }
         wasm_value(operand(node, 0));
         if memory_store(node.op) { wasm_value(operand(node, 1)); }
+        let load_ty = if result >= 0 { values[result].ty } else { 0 };
         w(match node.op {
-            Load8 => 0x2d, Load16 => 0x2f, Load32 => 0x28, Load64 => 0x29,
+            Load8 => 0x2d, Load16 => 0x2f,
+            Load32 => if load_ty == Float32 { 0x2a } else { 0x28 },
+            Load64 => if load_ty == Float64 { 0x2b } else { 0x29 },
             Store8 => 0x3a, Store16 => 0x3b, Store32 => 0x36, _ => 0x37
         });
         invariant(wasm_encode::memarg32(wasm_body, node.b, node.a, 0));

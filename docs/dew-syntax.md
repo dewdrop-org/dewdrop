@@ -60,8 +60,9 @@ An expression continues across a line break when its preceding syntax is
 incomplete, for example after a binary operator, comma, or opening delimiter.
 A line break before a new operator ends a complete outer expression.
 
-`//` starts a comment that continues to the next CR or LF or to end of file.
-Block comments are not supported.
+`//` starts a line comment that continues to the next CR or LF or to end of
+file. `/* ... */` delimits a block comment (non-nesting; may span multiple
+lines; an unterminated `/*` is a syntax error).
 
 ### 1.3 Identifiers and reserved words
 
@@ -87,6 +88,11 @@ extern export import callback ref null
 
 `self` and `Self` have special meanings inside an `impl`. An identifier whose
 first byte is `_` is a wildcard in a pattern and does not create a binding.
+`const` names must start with an ASCII uppercase letter (`A..Z`), followed by
+ASCII letters, digits, or `_`. In `match` patterns on scalar values, uppercase
+identifiers always match a `const` (unknown uppercase names are rejected),
+lowercase identifiers bind a pattern variable, and `_`-prefixed identifiers are
+wildcards.
 
 ### 1.4 Tokens and punctuation
 
@@ -100,18 +106,21 @@ without interpreting braces inside a quoted literal or line comment.
 
 ### 1.5 Numeric literals
 
-Integer literals are decimal. `_` may separate digits but may not be leading,
-trailing, or consecutive. Supported suffixes are `u8`, `i32`, `u32`, `U`,
-`i64`, and `u64`. `U` is an alias for `u32`. A leading `-` is a unary operator,
-but the compiler accepts the minimum signed value as one literal expression.
+Integer literals may be decimal, hexadecimal (`0x` / `0X`), or binary
+(`0b` / `0B`). `_` may separate digits but may not be leading, trailing, or
+consecutive, and at least one digit is required after `0x`/`0b`. Supported
+suffixes are `u8`, `i32`, `u32`, `U`, `i64`, and `u64`. `U` is an alias for
+`u32`. A leading `-` is a unary operator, but the compiler accepts the minimum
+signed value as one literal expression.
 
 An unsuffixed integer takes an expected integer type when context supplies one.
 Otherwise, a `.dew` source defaults it to `I32`; the historical `.dw` profile
 defaults it to `U32`. The literal must fit its selected type.
 
 Floating literals use decimal fraction or exponent syntax and accept `f32` or
-`f64`. `_` separators must occur between digits. Context selects `F32` or
-`F64`; without a floating expected type, a floating literal is `F64`.
+`f64` (hexadecimal and binary floats are not supported). `_` separators must
+occur between digits. Context selects `F32` or `F64`; without a floating
+expected type, a floating literal is `F64`.
 
 Examples:
 
@@ -120,18 +129,33 @@ let a: U32 = 1_000u32
 let b = -2i64
 let c: F32 = 1.25
 let d = 6.02e23f64
+let mask = 0b0111_1111u32
+let high = 0xFFFFu32
 ```
 
-### 1.6 String and byte literals
+### 1.6 String, UTF-16, byte, and character literals
 
-A regular quoted literal has type `String`. A `b"..."` literal has fixed byte
-array type `[U8; N]`, unless a compatible fixed byte array expected type is
-already present. Quoted literals may not cross a physical line break.
+A regular quoted literal `"..."` has type `String` (UTF-8 bytes). A `b"..."`
+literal has fixed byte array type `[U8; N]`, unless a compatible fixed byte
+array expected type is already present. A `w"..."` literal encodes its decoded
+Unicode scalar values as immutable little-endian UTF-16 bytes in read-only data
+with fixed byte array type `[U8; N]` (2 bytes per BMP code point, 4 bytes as a
+UTF-16 surrogate pair for code points above `U+FFFF`). Quoted literals may not
+cross a physical line break.
 
-Supported escapes are `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, and `\xHH`, where
-`H` is a hexadecimal digit. Unescaped source bytes are copied verbatim. This
-profile does not perform Unicode normalization or treat a `String` as Unicode
-scalar values; length and indexing are byte operations.
+Supported escapes are `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\xHH` (two
+hexadecimal digits), and `\u{H...}` (1 to 6 hexadecimal digits naming a Unicode
+scalar value in `0x0000..=0x10FFFF` excluding UTF-16 surrogates
+`0xD800..=0xDFFF`). In `b"..."`, unescaped source bytes and `\xHH` are stored
+as raw bytes. In `w"..."`, unescaped source bytes must be valid UTF-8 and are
+encoded into UTF-16LE code units.
+
+A character literal `'<char>'` has type `U32` and evaluates to the single
+Unicode scalar value (`0x0000..=0xD7FF` or `0xE000..=0x10FFFF`) of its sole
+character or escape sequence (`\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `\"`, `\xHH`,
+`\u{H...}`). Empty (`''`), multi-codepoint (`'ab'`), surrogate, and multiline
+character literals are rejected. Character literals may also appear as constant
+patterns in `match` arms.
 
 ## 2. Module grammar and declarations
 
@@ -156,6 +180,7 @@ declaration     = visibility? function-decl
                 | visibility? enum-decl
                 | visibility? record-decl
                 | visibility? root-decl
+                | visibility? const-decl
                 | type-decl
                 | impl-decl
                 | extern-decl
@@ -182,6 +207,14 @@ types           = type ("," type)* ","?
 named-fields    = "{" named-field* "}"
 named-field     = feature-test* "mut"? identifier ":" type line-end
 type-decl       = "type" identifier type-params? "=" type line-end
+const-decl      = "const" const-identifier (":" type)? "=" const-literal line-end
+const-identifier = "A".."Z" ("A".."Z" | "a".."z" | "0".."9" | "_")*
+const-literal   = "-"? numeric-literal
+                | char-literal
+                | "true" | "false"
+                | string-literal | byte-string-literal | wide-string-literal
+                | "[" (const-elem ("," const-elem)* ","?)? "]"
+const-elem      = "-"? numeric-literal | char-literal | "true" | "false" | string-literal
 
 impl-decl       = "impl" type "{" method* "}"
 method          = "pub"? "recursive"? "fn" identifier
