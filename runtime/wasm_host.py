@@ -391,6 +391,7 @@ class Host:
         extent = data[0]
         if extent > U32_MAX - count or len(data) != 2 + (extent + 3) // 4:
             trap("invalid packed code buffer")
+        bits &= (1 << (8 * count)) - 1
         word, lane = divmod(extent, 4)
         if lane == 0:
             data.append(bits)
