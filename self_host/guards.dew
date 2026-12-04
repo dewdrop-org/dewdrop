@@ -1,0 +1,738 @@
+// First-class top-of-function `guard` declarations:
+//   guard <pure Bool expr> panic
+//   guard <pure Bool expr> return [<expr : ReturnType>]
+//
+// Each guarded routine splits into:
+//   - checked_row (original symbol): runs the guard header then calls unchecked_row.
+//   - unchecked_row (synthetic private routine): assumes !cond facts and runs body.
+// Direct callers inline the guard header with caller proofs active and jump straight
+// to unchecked_row (or eliminate proven-false guards into Nop-dom / OP_TOMBSTONE).
+
+fn guard_table_put_raw(module: Words, base: U32, cap: U32, key: U32, entry: U32) -> Unit {
+    let mask = cap - 1;
+    var slot = ((key * 2654435761u32) ^ (key >> 16)) & mask;
+    while true {
+        let at = base + slot * 2;
+        if module[at] == 0 || module[at] == key {
+            module[at] = key;
+            module[at + 1] = entry;
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn guard_table_grow(module: Words) -> Unit {
+    let info = module_info(module);
+    let old_cap = module[info + 47];
+    let new_cap = if old_cap == 0 { 16u32 } else { old_cap * 2 };
+    let new_base = module.length;
+    append_zero_words(module, new_cap * 2);
+    var entry = module[info + 44];
+    while entry != 0 {
+        guard_table_put_raw(module, new_base, new_cap, module[entry], entry);
+        guard_table_put_raw(module, new_base, new_cap, module[entry + 1], entry);
+        entry = module[entry + 3];
+    }
+    module[info + 46] = new_base;
+    module[info + 47] = new_cap;
+}
+
+fn guard_table_insert_entry(module: Words, entry: U32) -> Unit {
+    let info = module_info(module);
+    let next_count = module[info + 48] + 2;
+    module[info + 48] = next_count;
+    let cap = module[info + 47];
+    if cap == 0 || next_count * 2 >= cap {
+        guard_table_grow(module);
+        return;
+    }
+    let base = module[info + 46];
+    guard_table_put_raw(module, base, cap, module[entry], entry);
+    guard_table_put_raw(module, base, cap, module[entry + 1], entry);
+}
+
+fn guard_table_lookup(module: Words, row: U32) -> U32 {
+    let info = module_info(module);
+    let base = module[info + 46];
+    if base == 0 { return 0; }
+    let mask = module[info + 47] - 1;
+    var slot = ((row * 2654435761u32) ^ (row >> 16)) & mask;
+    while true {
+        let at = base + slot * 2;
+        let key = module[at];
+        if key == 0 { return 0; }
+        if key == row { return module[at + 1]; }
+        slot = (slot + 1) & mask;
+    }
+    0
+}
+
+fn guard_entry_for_checked(module: Words, row: U32) -> U32 {
+    let entry = guard_table_lookup(module, row);
+    if entry != 0 && module[entry] == row { entry } else { 0u32 }
+}
+
+fn guard_entry_for_unchecked(module: Words, row: U32) -> U32 {
+    let entry = guard_table_lookup(module, row);
+    if entry != 0 && module[entry + 1] == row { entry } else { 0u32 }
+}
+
+fn guard_else_spelling(first: U32, stop: U32) -> Bool {
+    stop - first == 4 && source_byte(first) == 101 && source_byte(first + 1) == 108 &&
+        source_byte(first + 2) == 115 && source_byte(first + 3) == 101
+}
+
+fn skip_guard_return_expr(after_return: U32, limit: U32) -> U32 {
+    let nxt = scan_range(after_return, limit);
+    let nf = u32_low(nxt);
+    let ns = u32_high(nxt);
+    if nf == ns { return after_return; }
+    if range_tag(nf, ns) == 59 { return ns; }
+    if line_before(after_return, nxt) { return after_return; }
+    var q = after_return;
+    var rdepth = 0u32;
+    while true {
+        let rt = scan_range(q, limit);
+        let rf = u32_low(rt);
+        let rs = u32_high(rt);
+        if rf == rs { return q; }
+        if rdepth == 0 && q != after_return && line_before(q, rt) && !guard_else_spelling(rf, rs) {
+            return q;
+        }
+        let rtag = range_tag(rf, rs);
+        if rdepth == 0 && rtag == 59 { return rs; }
+        if rtag == 40 || rtag == 91 || rtag == 123 { rdepth = rdepth + 1; }
+        else if rtag == 41 || rtag == 93 || rtag == 125 {
+            if rdepth == 0 { return q; }
+            rdepth = rdepth - 1;
+        }
+        q = rs;
+    }
+    q
+}
+
+// Scan contiguous leading `guard` statements and return the byte offset where
+// the post-guard body starts. Returns `start` when there are no guards, or
+// `limit` when a leading guard is syntactically malformed (so body parsing
+// reports the exact diagnostic position).
+fn scan_guard_header_end(start: U32, limit: U32) -> U32 {
+    var cursor = start;
+    while true {
+        let tok = scan_range(cursor, limit);
+        let first = u32_low(tok);
+        let stop = u32_high(tok);
+        if first == stop || !guard_spelling(first, stop) { return cursor; }
+        var p = stop;
+        var paren_depth = 0u32;
+        var matched = false;
+        while p < limit {
+            let t = scan_range(p, limit);
+            let tf = u32_low(t);
+            let ts = u32_high(t);
+            if tf == ts { return limit; }
+            let tag = range_tag(tf, ts);
+            if tag == 40 || tag == 91 || tag == 123 {
+                paren_depth = paren_depth + 1;
+                p = ts;
+                continue;
+            }
+            if tag == 41 || tag == 93 || tag == 125 {
+                if paren_depth == 0 { return limit; }
+                paren_depth = paren_depth - 1;
+                p = ts;
+                continue;
+            }
+            if paren_depth == 0 && panic_spelling(tf, ts) {
+                let after = scan_range(ts, limit);
+                cursor = if range_tag(u32_low(after), u32_high(after)) == 59 { u32_high(after) } else { ts };
+                matched = true;
+                break;
+            }
+            if paren_depth == 0 && return_spelling(tf, ts) {
+                cursor = skip_guard_return_expr(ts, limit);
+                matched = true;
+                break;
+            }
+            p = ts;
+        }
+        if !matched { return limit; }
+    }
+    cursor
+}
+
+fn register_guard_header(module: Words, row: U32) -> U32 {
+    if module[row + 3] >= 2 { return 0; }
+    let start = module[row + 4];
+    let limit = module[row + 5];
+    let guard_end = scan_guard_header_end(start, limit);
+    if guard_end <= start { return 0; }
+    let info = module_info(module);
+    let unchecked = module.length;
+    let name = u32_pair(module[row], module[row + 1]);
+    let arity = module[row + 2];
+    let params = u32_pair(module[row + 12], module[row + 13]);
+    let body_range = u32_pair(guard_end, limit);
+    // Clear export (28), bench (25), test (24), and omitted-param bits (18..23)
+    // on the private unchecked body; keep recursive_function (29) on the body.
+    let clear_mask = 268435456u32 | 33554432u32 | 16777216u32 | 16515072u32;
+    let unchecked_sig = module[row + 15] & (4294967295u32 ^ clear_mask);
+    let result_ty = module[row + 18];
+    store_declaration(module, name, u32_pair(arity, 0), u32_pair(unchecked_sig, result_ty), params, body_range);
+    module[unchecked + 19] = module[row + 19];
+    let spec_args = if specialized_routine(module, row) { module[row + 23] } else { 0u32 };
+    let spec_tmpl = if specialized_routine(module, row) { module[row + 24] } else { 0u32 };
+    module.push(spec_args);
+    module.push(spec_tmpl);
+    module.push(0);
+    module.push(0); // concrete routine list link at +26
+    let tail = module[info + 12];
+    if tail == 0 { module[info + 11] = unchecked; }
+    else { module[tail + 26] = unchecked; }
+    module[info + 12] = unchecked;
+    copy_locality(module, row, unchecked);
+    // Recursion depth is accounted for once on entry to the unchecked body.
+    module[row + 15] = module[row + 15] & (4294967295u32 ^ 536870912u32);
+    let entry = module.length;
+    module.push(row);
+    module.push(unchecked);
+    module.push(guard_end);
+    module.push(module[info + 44]);
+    module.push(0);
+    module[info + 44] = entry;
+    guard_table_insert_entry(module, entry);
+    entry
+}
+
+fn guard_service_is_pure(service: U32) -> Bool {
+    service == 5 || service == 9 || service == 12 || service == 13 ||
+        service == 19 || service == 20 || service == 21 || service == 22 ||
+        service == 27 || service == 29
+}
+
+recursive fn guard_callee_is_pure(module: Words, callee: U32, budget: U32) -> Bool {
+    if budget == 0 { return false; }
+    if module[callee + 3] == 2 {
+        let raw = module[callee + 11];
+        return raw >= 275 && raw <= 282;
+    }
+    if recursive_function(module, callee) { return false; }
+    if total_leaf(module, callee) { return true; }
+    if module[callee + 6] < 2 { return false; }
+    let readonly_rt = 1u32 | (1u32 << 5) | (1u32 << 9) | (1u32 << 12) | (1u32 << 13) |
+        (1u32 << 19) | (1u32 << 20) | (1u32 << 21) | (1u32 << 22) | (1u32 << 27) | (1u32 << 29);
+    if (module[callee + 14] & (4294967295u32 ^ readonly_rt)) != 0 { return false; }
+    if (module[callee + 22] & (4u32 | 8u32 | 16u32 | 64u32)) != 0 { return false; }
+    var edge = module[callee + 8];
+    while edge != 0 {
+        if !guard_callee_is_pure(module, module[edge], budget - 1) { return false; }
+        edge = module[edge + 1];
+    }
+    true
+}
+
+fn guard_expr_is_pure(tape: Words, start_row: U32, module: Words) -> Bool {
+    var row = start_row;
+    let end = tape.length;
+    while row < end {
+        let op = tape[row];
+        if op == 8 || op == 12 || op == 14 || op == 18 || op == 19 || op == 20 ||
+            op == 25 || op == 42 || op == 43 || op == 47 {
+            return false;
+        }
+        if op == 22 || op == 23 {
+            let tgt = tape[row + 2];
+            if tgt != 0 && tgt <= row { return false; }
+            if op == 22 {
+                let no_tgt = tape[row + 6];
+                if no_tgt != 0 && no_tgt <= row { return false; }
+            }
+        } else if op == 28 {
+            if !guard_service_is_pure(tape[row + 1] & 63) { return false; }
+        } else if op == 4 {
+            if !guard_callee_is_pure(module, tape[row + 1], 16) { return false; }
+        }
+        row = row + 7;
+    }
+    true
+}
+
+fn invert_guard_compare(op: U32) -> U32 {
+    if op >= 70 && op <= 79 {
+        return match op {
+            70 => 71; 71 => 70;
+            72 => 78; 73 => 79; 74 => 76; 75 => 77;
+            76 => 74; 77 => 75; 78 => 72; _ => 73;
+        };
+    }
+    if op >= 81 && op <= 90 {
+        return match op {
+            81 => 82; 82 => 81;
+            83 => 89; 84 => 90; 85 => 87; 86 => 88;
+            87 => 85; 88 => 86; 89 => 83; _ => 84;
+        };
+    }
+    0
+}
+
+// Emit a trigger-on-true panic guard: traps with reason 4 when `cond` is true.
+// Returns 1 when provably trapping (control unreachable), 0 otherwise.
+fn emit_guard_panic(tape: Words, cond: U32) -> U32 {
+    let c = unalias(tape, cond);
+    if tape[c] == 0 {
+        if tape[c + 1] == 0 { return 0; }
+        tape[6] = tape[6] | 16u32;
+        guard_node(tape, 42, constant_node(tape, 5, 0u64), 0);
+        return 1;
+    }
+    let inv = invert_guard_compare(tape[c]);
+    let ok = if inv != 0 {
+        value_node(tape, inv, tape[c + 1], tape[c + 2], 5)
+    } else if tape[c] == 69 && tape[tape[c + 1] + 6] == 5 {
+        tape[c + 1]
+    } else {
+        value_node(tape, 69, c, 0, 5)
+    };
+    tape[6] = tape[6] | 16u32;
+    guard_node(tape, 42, ok, 0);
+    0
+}
+
+fn prepare_guard_value_to_dest(tape: Words, module: Words, caller: U32, value: U32, expected_and_dest: U64, at: U32) -> U64 {
+    let expected = u32_low(expected_and_dest);
+    let dest = u32_high(expected_and_dest);
+    if expected == 10 && value == 1 { return u32_pair(constant_node(tape, 10, 0u64), at); }
+    if value <= 1 || tape[value + 6] != expected { return expression_error(at); }
+    if !aggregate_type(expected) { return u32_pair(value, at); }
+    if !materialize_local(tape, value, module, caller) { return expression_error(at); }
+    if forward_result_destination(tape, value, module, dest) { return u32_pair(dest, at); }
+    if forward_record_destination(tape, value, module, dest) { return u32_pair(dest, at); }
+    if tape[value] == 48 {
+        append_region(tape, u32_pair(dest, 0), aggregate_storage(tape, value), aggregate_words(module, expected));
+    } else {
+        value_node(tape, 14, dest, value, 0);
+        use_runtime(module, caller, 256);
+    }
+    u32_pair(dest, at)
+}
+
+fn parse_guard_condition(start: U32, limit: U32, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let expr_start = tape.length;
+    let parsed = expression(u32_pair(start, limit), pack_expression_mode(module, 1, 5), nesting, module, caller, tape);
+    if u32_high(parsed) == 4294967295u32 { return parsed; }
+    let cond = u32_low(parsed);
+    if cond <= 1 || tape[cond + 6] != 5 { return expression_error(start); }
+    if !guard_expr_is_pure(tape, expr_start, module) { return expression_error(start); }
+    parsed
+}
+
+// Parse and lower the guard header inside the checked entry function `row`.
+// Returns u32_pair(live, cursor) where live == 1 if execution can reach the body.
+fn parse_guard_header_checked(tape: Words, module: Words, row: U32, entry: U32, nesting: U32) -> U64 {
+    let limit = module[row + 5];
+    let guard_end = module[entry + 2];
+    let expected = module[row + 18];
+    let hint = if expected == 10 { 0u32 } else { expected };
+    var cursor = module[row + 4];
+    let debugging = debug_tape_enabled(tape);
+    while cursor < guard_end {
+        let item = scan_range(cursor, limit);
+        let first = u32_low(item);
+        let stop = u32_high(item);
+        if first == stop || !guard_spelling(first, stop) { break; }
+        let debug_stmt = if debugging { debug_tape_statement(tape, item) } else { 0u32 };
+        let parsed = parse_guard_condition(stop, limit, nesting, module, row, tape);
+        if u32_high(parsed) == 4294967295u32 { return parsed; }
+        let cond = u32_low(parsed);
+        let action = scan_range(u32_high(parsed), limit);
+        let af = u32_low(action);
+        let as_stop = u32_high(action);
+        if panic_spelling(af, as_stop) {
+            let after = statement_boundary(as_stop, limit, true);
+            if u32_high(after) == 0 { return expression_error(u32_low(after)); }
+            cursor = u32_low(after);
+            if debugging { tape[debug_stmt + 3] = as_stop; }
+            if emit_guard_panic(tape, cond) != 0 { return u32_pair(0, cursor); }
+            assume_pattern(tape, cond, false);
+            continue;
+        }
+        if !return_spelling(af, as_stop) { return expression_error(af); }
+        let after_ret = statement_boundary(as_stop, limit, true);
+        let bare = u32_high(after_ret) != 0;
+        let ret_start = as_stop;
+        let c = unalias(tape, cond);
+        let const_true = tape[c] == 0 && tape[c + 1] != 0;
+        let const_false = tape[c] == 0 && tape[c + 1] == 0;
+        if const_true {
+            let ret_val = if bare { u32_pair(1, u32_low(after_ret)) }
+            else { expression(u32_pair(ret_start, limit), pack_expression_mode(module, 1, hint), nesting, module, row, tape) };
+            if u32_high(ret_val) == 4294967295u32 { return ret_val; }
+            let boundary = if bare { after_ret } else { statement_boundary(u32_high(ret_val), limit, true) };
+            if u32_high(boundary) == 0 { return expression_error(u32_low(boundary)); }
+            if debugging { tape[debug_stmt + 3] = u32_high(ret_val); }
+            let prepared = prepare_return(tape, u32_low(ret_val), module, row, af);
+            if u32_high(prepared) == 4294967295u32 { return prepared; }
+            value_node(tape, 25, u32_low(prepared), 0, 0);
+            return u32_pair(0, u32_low(boundary));
+        }
+        tape[6] = tape[6] | 1u32;
+        let branch = value_node(tape, 22, cond, 0, 0);
+        let yes_blk = begin_region(tape);
+        tape[branch + 2] = yes_blk;
+        let yes_scope = tape[1];
+        assume_pattern(tape, cond, true);
+        let ret_val = if bare { u32_pair(1, u32_low(after_ret)) }
+        else { expression(u32_pair(ret_start, limit), pack_expression_mode(module, 1, hint), nesting, module, row, tape) };
+        if u32_high(ret_val) == 4294967295u32 { return ret_val; }
+        let boundary = if bare { after_ret } else { statement_boundary(u32_high(ret_val), limit, true) };
+        if u32_high(boundary) == 0 { return expression_error(u32_low(boundary)); }
+        cursor = u32_low(boundary);
+        if debugging { tape[debug_stmt + 3] = u32_high(ret_val); }
+        let prepared = prepare_return(tape, u32_low(ret_val), module, row, af);
+        if u32_high(prepared) == 4294967295u32 { return prepared; }
+        value_node(tape, 25, u32_low(prepared), 0, 0);
+        restore_scope(tape, module, yes_scope);
+        let no_blk = begin_region(tape);
+        tape[branch + 6] = no_blk;
+        if !const_false { assume_pattern(tape, cond, false); }
+    }
+    u32_pair(1, cursor)
+}
+
+// Build the direct delegation call from checked_row to unchecked_row after
+// checked_row's guards have succeeded.
+fn emit_checked_delegation(tape: Words, module: Words, checked_row: U32, unchecked_row: U32, param_nodes: Words) -> U32 {
+    let ty = module[checked_row + 18];
+    let aggregate = aggregate_type(ty);
+    var first = 0u32;
+    var last = 0u32;
+    var i = 0u32;
+    while i < param_nodes.length {
+        let link = value_node(tape, 5, param_nodes[i], 0, 0);
+        if first == 0 { first = link; } else { tape[last + 2] = link; }
+        last = link;
+        i = i + 1;
+    }
+    if aggregate {
+        let dest_link = value_node(tape, 5, tape[4], 0, 0);
+        if first == 0 { first = dest_link; } else { tape[last + 2] = dest_link; }
+    }
+    let call = value_node(tape, 4, unchecked_row, first, ty);
+    if vector_type(ty) { tape[6] = tape[6] | 64u32; }
+    tape[2] = call;
+    if aggregate { return tape[4]; }
+    if ty == 10 { return constant_node(tape, 10, 0u64); }
+    call
+}
+
+// Inject negated guard facts into the unchecked body routine without emitting
+// any runtime guard instructions. Temporary pure condition rows are reclaimed
+// by prune_dead_values (rooted liveness).
+fn inject_guard_facts(tape: Words, module: Words, unchecked_row: U32, entry: U32, nesting: U32) -> U32 {
+    let checked_row = module[entry];
+    let limit = module[checked_row + 5];
+    let guard_end = module[entry + 2];
+    var cursor = module[checked_row + 4];
+    while cursor < guard_end {
+        let item = scan_range(cursor, limit);
+        let first = u32_low(item);
+        let stop = u32_high(item);
+        if first == stop || !guard_spelling(first, stop) { break; }
+        let fact_start = tape.length;
+        let parsed = parse_guard_condition(stop, limit, nesting, module, unchecked_row, tape);
+        if u32_high(parsed) == 4294967295u32 { return u32_low(parsed) + 1; }
+        let cond = u32_low(parsed);
+        let action = scan_range(u32_high(parsed), limit);
+        let af = u32_low(action);
+        let as_stop = u32_high(action);
+        if panic_spelling(af, as_stop) {
+            let after = statement_boundary(as_stop, limit, true);
+            if u32_high(after) == 0 { return u32_low(after) + 1; }
+            cursor = u32_low(after);
+        } else if return_spelling(af, as_stop) {
+            cursor = skip_guard_return_expr(as_stop, limit);
+        } else {
+            return af + 1;
+        }
+        // Check if parsing the condition emitted any effectful/guard/call rows.
+        // If so, tombstone them instead of retaining a live effect in the unchecked body.
+        var has_effect = false;
+        var r = fact_start;
+        while r < tape.length {
+            let op = tape[r];
+            if op == 4 || op == 28 || op == 30 || op == 32 || (op >= 40 && op <= 42) || op == 56 {
+                has_effect = true;
+                break;
+            }
+            r = r + 7;
+        }
+        if has_effect {
+            r = fact_start;
+            while r < tape.length {
+                tape[r] = 27;
+                r = r + 7;
+            }
+        } else {
+            assume_pattern(tape, cond, false);
+            tape[6] = tape[6] | 65536u32;
+        }
+    }
+    0
+}
+
+fn emit_direct_unchecked_call(tape: Words, module: Words, routines: U64, arg_and_dest: U64, close: Token) -> U64 {
+    let caller = u32_low(routines);
+    let unchecked = u32_high(routines);
+    let first_arg = u32_low(arg_and_dest);
+    let agg_dest = u32_high(arg_and_dest);
+    let ty = module[unchecked + 18];
+    let aggregate = aggregate_type(ty);
+    let copy_args = module[unchecked + 19] != 0;
+    let guarded = recursive_function(module, unchecked);
+    if module[unchecked + 3] != 2 && !guarded && module[unchecked + 6] < 2 &&
+        module[module_info(module) + 6] < 32 {
+        let failure = evaluate_function(unchecked, module);
+        if failure != 0 { return expression_error(failure - 1); }
+    }
+    // Clone argument links fresh for this call path so multiple branches never share links.
+    var arg_head = 0u32;
+    var arg_tail = 0u32;
+    var scan = first_arg;
+    while scan != 0 {
+        let link = value_node(tape, 5, tape[scan + 1], 0, 0);
+        if arg_head == 0 { arg_head = link; } else { tape[arg_tail + 2] = link; }
+        arg_tail = link;
+        scan = tape[scan + 2];
+    }
+    // If unchecked body is itself a small inline candidate, inline it directly!
+    if (total_leaf(module, unchecked) ||
+        ((module[module_info(module) + 7] & 3) != 0 && (module[unchecked + 22] & 67108864u32) != 0)) &&
+        !debug_tape_preserved(tape) {
+        let summary = module[unchecked + 22];
+        let op = if total_leaf(module, unchecked) { (summary >> 8) & 255u32 } else { 0u32 };
+        if op != 0 {
+            let left = call_argument(tape, arg_head, (summary >> 16) & 7u32);
+            let right = call_argument(tape, arg_head, (summary >> 19) & 7u32);
+            return u32_pair(lower_operation(tape, op, left, right), u32_high(close));
+        }
+        if (summary & 67108864u32) != 0 && module[unchecked + 11] != 0 && inline_can_accept_args(tape, arg_head) {
+            if aggregate {
+                let dest_link = value_node(tape, 5, agg_dest, 0, 0);
+                if arg_head == 0 { arg_head = dest_link; } else { tape[arg_tail + 2] = dest_link; }
+            }
+            let inlined = inline_saved_body(tape, module, caller, unchecked, arg_head);
+            if inlined != 0 { return u32_pair(if aggregate { agg_dest } else { inlined }, u32_high(close)); }
+        }
+    }
+    if aggregate {
+        let dest_link = value_node(tape, 5, agg_dest, 0, 0);
+        if arg_head == 0 { arg_head = dest_link; } else { tape[arg_tail + 2] = dest_link; }
+        arg_tail = dest_link;
+    }
+    let mark = if copy_args { copy_arguments(tape, module, caller, unchecked, arg_head) } else { 0u32 };
+    if mark == 4294967295u32 { return expression_error(u32_low(close)); }
+    if debug_tape_enabled(tape) { debug_row(tape, 9, u32_low(close), u32_high(close), unchecked, 0); }
+    let call = value_node(tape, 4, unchecked, arg_head, ty);
+    if total_leaf(module, unchecked) { tape[6] = tape[6] | 65536u32; }
+    if vector_type(ty) { tape[6] = tape[6] | 64u32; }
+    if mark != 0 { value_node(tape, 20, mark, 0, 0); }
+    tape[2] = call;
+    if aggregate { return u32_pair(agg_dest, u32_high(close)); }
+    if ty == 10 { return u32_pair(constant_node(tape, 10, 0u64), u32_high(close)); }
+    let state = module[unchecked + 6];
+    if state != 2 && state != 3 { tape[6] = tape[6] | 2048u32; }
+    let value = if state == 2 {
+        constant_node(tape, ty, u32_pair(module[unchecked + 7], module[unchecked + 16]))
+    } else { call };
+    u32_pair(value, u32_high(close))
+}
+
+// ctx layout: [guard_end, caller, callee, unchecked, first_arg, agg_dest, close_lo, close_hi]
+recursive fn inline_guard_step(
+    cursor: U32,
+    branch_depth: U32,
+    tape: Words,
+    module: Words,
+    ctx: Words,
+    proven_panics: Words,
+) -> U64 {
+    let guard_end = ctx[0];
+    let caller = ctx[1];
+    let callee = ctx[2];
+    let unchecked = ctx[3];
+    let first_arg = ctx[4];
+    let agg_dest = ctx[5];
+    let close = u32_pair(ctx[6], ctx[7]);
+    let limit = module[callee + 5];
+    let ty = module[callee + 18];
+    let aggregate = aggregate_type(ty);
+    let hint = if ty == 10 { 0u32 } else { ty };
+    if cursor >= guard_end {
+        return emit_direct_unchecked_call(tape, module, u32_pair(caller, unchecked), u32_pair(first_arg, agg_dest), close);
+    }
+    let item = scan_range(cursor, limit);
+    let first = u32_low(item);
+    let stop = u32_high(item);
+    if first == stop || !guard_spelling(first, stop) {
+        return emit_direct_unchecked_call(tape, module, u32_pair(caller, unchecked), u32_pair(first_arg, agg_dest), close);
+    }
+    let parsed = parse_guard_condition(stop, limit, 0, module, caller, tape);
+    if u32_high(parsed) == 4294967295u32 { return parsed; }
+    let cond = u32_low(parsed);
+    let action = scan_range(u32_high(parsed), limit);
+    let af = u32_low(action);
+    let as_stop = u32_high(action);
+    let c = unalias(tape, cond);
+    let const_true = tape[c] == 0 && tape[c + 1] != 0;
+    let const_false = tape[c] == 0 && tape[c + 1] == 0;
+    if panic_spelling(af, as_stop) {
+        let after = statement_boundary(as_stop, limit, true);
+        if u32_high(after) == 0 { return expression_error(u32_low(after)); }
+        let next_cursor = u32_low(after);
+        if const_false {
+            return inline_guard_step(next_cursor, branch_depth, tape, module, ctx, proven_panics);
+        }
+        if emit_guard_panic(tape, cond) != 0 {
+            let dead = if aggregate { agg_dest } else { constant_node(tape, ty, 0u64) };
+            return u32_pair(dead, u32_high(close));
+        }
+        assume_pattern(tape, cond, false);
+        if branch_depth == 0 { proven_panics.push(cond); }
+        return inline_guard_step(next_cursor, branch_depth, tape, module, ctx, proven_panics);
+    }
+    if !return_spelling(af, as_stop) { return expression_error(af); }
+    let after_ret = statement_boundary(as_stop, limit, true);
+    let bare = u32_high(after_ret) != 0;
+    if const_false {
+        let next_cursor = if bare { u32_low(after_ret) } else { skip_guard_return_expr(as_stop, limit) };
+        return inline_guard_step(next_cursor, branch_depth, tape, module, ctx, proven_panics);
+    }
+    if const_true {
+        let ret_val = if bare { u32_pair(1, u32_low(after_ret)) }
+        else { expression(u32_pair(as_stop, limit), pack_expression_mode(module, 1, hint), 0, module, caller, tape) };
+        if u32_high(ret_val) == 4294967295u32 { return ret_val; }
+        let prepared = prepare_guard_value_to_dest(tape, module, caller, u32_low(ret_val), u32_pair(ty, agg_dest), af);
+        if u32_high(prepared) == 4294967295u32 { return prepared; }
+        return u32_pair(u32_low(prepared), u32_high(close));
+    }
+    // Dynamic `guard cond return fallback`: right-nested 2-way branch/phi.
+    tape[6] = tape[6] | 1u32;
+    let state = if (tape[6] & 4) != 0 { begin_branch_mutables(tape, module) } else { 0u32 };
+    let branch = value_node(tape, 22, cond, 0, 0);
+    let yes_blk = begin_region(tape);
+    tape[branch + 2] = yes_blk;
+    let yes_scope = tape[1];
+    assume_pattern(tape, cond, true);
+    let ret_val = if bare { u32_pair(1, u32_low(after_ret)) }
+    else { expression(u32_pair(as_stop, limit), pack_expression_mode(module, 1, hint), 0, module, caller, tape) };
+    if u32_high(ret_val) == 4294967295u32 { return ret_val; }
+    let boundary = if bare { after_ret } else { statement_boundary(u32_high(ret_val), limit, true) };
+    if u32_high(boundary) == 0 { return expression_error(u32_low(boundary)); }
+    let next_cursor = u32_low(boundary);
+    let prepared = prepare_guard_value_to_dest(tape, module, caller, u32_low(ret_val), u32_pair(ty, agg_dest), af);
+    if u32_high(prepared) == 4294967295u32 { return prepared; }
+    restore_scope(tape, module, yes_scope);
+    let no_value_phi = ty == 10 || aggregate;
+    let yes_edge = value_node(tape, 23, if no_value_phi { 0u32 } else { u32_low(prepared) }, 0, 0);
+    switch_branch_arm(tape, state);
+    let no_blk = begin_region(tape);
+    tape[branch + 6] = no_blk;
+    let no_scope = tape[1];
+    assume_pattern(tape, cond, false);
+    let rest = inline_guard_step(next_cursor, branch_depth + 1, tape, module, ctx, proven_panics);
+    if u32_high(rest) == 4294967295u32 { return rest; }
+    restore_scope(tape, module, no_scope);
+    let no_edge = value_node(tape, 23, if no_value_phi { 0u32 } else { u32_low(rest) }, 0, 0);
+    let joined = join_branch_edges(tape, module, yes_edge, no_edge, if no_value_phi { 0u32 } else { ty }, state);
+    if aggregate { return u32_pair(agg_dest, u32_high(close)); }
+    if ty == 10 { return u32_pair(constant_node(tape, 10, 0u64), u32_high(close)); }
+    u32_pair(joined, u32_high(close))
+}
+
+fn inline_callee_guards(tape: Words, module: Words, routines: U64, entry_and_arg: U64, close: Token) -> U64 {
+    let caller = u32_low(routines);
+    let callee = u32_high(routines);
+    let entry = u32_low(entry_and_arg);
+    let first_arg = u32_high(entry_and_arg);
+    let unchecked = module[entry + 1];
+    let guard_end = module[entry + 2];
+    let ty = module[callee + 18];
+    let agg_dest = if aggregate_type(ty) { allocate_aggregate(tape, module, caller, ty) } else { 0u32 };
+    let info = module_info(module);
+    let active = module[info + 6];
+    let saved_branch = module[info + 28];
+    let saved_heads = module[info + 29];
+    let saved_gens = module[info + 30];
+    let saved_gen = module[info + 31];
+    let saved_buckets = module[info + 32];
+    let saved_cap = module[info + 34];
+    let saved_live = module[info + 35];
+    let saved_type_ctx = module[info + 45];
+    let saved_scope = tape[1];
+    let next_gen = module[info + 33] + 1;
+    module[info + 33] = next_gen;
+    module[info + 6] = active + 1;
+    module[info + 28] = 0;
+    module[info + 31] = next_gen;
+    module[info + 32] = 0;
+    module[info + 35] = 0;
+    module[info + 45] = if specialized_routine(module, callee) { callee } else { 0u32 };
+    module[entry + 4] = module[entry + 4] | 1u32;
+
+    // Bind callee's parameters to the caller's already-evaluated argument SSA values
+    // while keeping tape[1] chained onto saved_scope so caller range_proofs stay visible.
+    let arity = module[callee + 2];
+    let param_limit = module[callee + 13];
+    var pcursor = module[callee + 12];
+    var pi = 0u32;
+    var bind_err = 0u32;
+    while pi < arity {
+        let arg_val = call_argument(tape, first_arg, pi);
+        let sym = scan_range(pcursor, param_limit);
+        let pinfo = read_parameter(sym, param_limit, tape);
+        if pinfo == 0 { bind_err = u32_low(sym) + 1; break; }
+        bind_scalar(tape, module, u32_low(sym), u32_high(sym), arg_val);
+        pcursor = u32_high(scan_range(u32_low(pinfo), param_limit));
+        pi = pi + 1;
+    }
+
+    let panics: Array<U32> = [];
+    let ctx_buf: Array<U32> = [guard_end, caller, callee, unchecked, first_arg, agg_dest, u32_low(close), u32_high(close)];
+    let result = if bind_err != 0 {
+        expression_error(bind_err - 1)
+    } else {
+        let track_inline = debug_tape_enabled(tape) && !debug_tape_preserved(tape);
+        if track_inline { debug_row(tape, 13, u32_low(close), u32_high(close), callee, 0); }
+        let out = inline_guard_step(module[callee + 4], 0, tape, module, &ctx_buf, &panics);
+        if track_inline && u32_high(out) != 4294967295u32 {
+            debug_row(tape, 14, u32_low(close), u32_high(close), callee, 0);
+        }
+        out
+    };
+
+    module[entry + 4] = module[entry + 4] & (4294967295u32 ^ 1u32);
+    if module[info + 29] == saved_heads {
+        restore_binding_buckets(tape, module);
+    } else {
+        module[info + 29] = saved_heads;
+        module[info + 30] = saved_gens;
+        module[info + 34] = saved_cap;
+    }
+    module[info + 28] = saved_branch;
+    module[info + 31] = saved_gen;
+    module[info + 32] = saved_buckets;
+    module[info + 35] = saved_live;
+    module[info + 45] = saved_type_ctx;
+    module[info + 6] = active;
+    tape[1] = saved_scope;
+
+    // Propagate top-level inlined `guard ... panic` facts into the caller's scope!
+    if u32_high(result) != 4294967295u32 {
+        var idx = 0u32;
+        while idx < panics.length {
+            assume_pattern(tape, panics[idx], false);
+            idx = idx + 1;
+        }
+    }
+    result
+}

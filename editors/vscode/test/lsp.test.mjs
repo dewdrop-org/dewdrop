@@ -588,6 +588,63 @@ async function testAuditRegressions() {
       const reopenDiag2 = await client.waitForDiagnostics(reopenUri, (d) => d.length > 0);
       assert.ok(reopenDiag2.some((d) => d.code === 'E011'), `expected E011 after reopen, got ${JSON.stringify(reopenDiag2)}`);
 
+      // 3d. Guard diagnostics: valid pure guard (0 diags), placement (E017), missing action (E018),
+      // direct & transitive purity violations (E019), and freestanding panic (E020).
+      const guardPath = path.join(tmpDir, 'guards_diag.dew');
+      const guardUri = pathToFileURL(guardPath).href;
+      const guardOkSrc = [
+        'fn pure_zero(v: U32) -> Bool { v == 0 }',
+        'fn ok_guards(a: U32, b: U32) -> U32 {',
+        '    guard pure_zero(b) panic',
+        '    guard a == 0 return 0',
+        '    a / b',
+        '}',
+        '',
+      ].join('\n');
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', { textDocument: { uri: guardUri, languageId: 'dew', version: 1, text: guardOkSrc } });
+      const guardOkDiags = await client.waitForDiagnostics(guardUri);
+      assert.deepEqual(guardOkDiags, [], `expected 0 diags for pure guards, got ${JSON.stringify(guardOkDiags)}`);
+
+      const guardBadSrc = [
+        'fn mutate(arr: Ref<Array<U32>>) -> Bool {',
+        '    arr.push(1u32);',
+        '    true',
+        '}',
+        'fn bad_guards(arr: Ref<Array<U32>>, x: U32) -> U32 {',
+        '    guard mutate(arr) panic',
+        '    guard arr.push(2u32) return 0',
+        '    let y = x + 1;',
+        '    guard y == 0 panic',
+        '    y',
+        '}',
+        '',
+      ].join('\n');
+      client.clearNotifications();
+      client.notify('textDocument/didChange', {
+        textDocument: { uri: guardUri, version: 2 },
+        contentChanges: [{ text: guardBadSrc }],
+      });
+      const guardBadDiags = await client.waitForDiagnostics(guardUri, (d) => d.length > 0);
+      assert.ok(guardBadDiags.some((d) => d.code === 'E017'), `expected E017 placement diag, got ${JSON.stringify(guardBadDiags)}`);
+      assert.ok(guardBadDiags.filter((d) => d.code === 'E019').length >= 2, `expected >=2 E019 purity diags, got ${JSON.stringify(guardBadDiags)}`);
+
+      const guardFsPath = path.join(tmpDir, 'guards_fs.dew');
+      const guardFsUri = pathToFileURL(guardFsPath).href;
+      const guardFsSrc = [
+        'freestanding;',
+        'export fn fs_bad(x: U32) -> U32 {',
+        '    guard x == 0 panic',
+        '    guard x == 1 return 2',
+        '    x',
+        '}',
+        '',
+      ].join('\n');
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', { textDocument: { uri: guardFsUri, languageId: 'dew', version: 1, text: guardFsSrc } });
+      const guardFsDiags = await client.waitForDiagnostics(guardFsUri, (d) => d.length > 0);
+      assert.ok(guardFsDiags.some((d) => d.code === 'E020'), `expected E020 freestanding panic diag, got ${JSON.stringify(guardFsDiags)}`);
+
       await client.request('shutdown');
       client.notify('exit');
     } finally {

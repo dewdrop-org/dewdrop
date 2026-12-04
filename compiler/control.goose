@@ -1,7 +1,13 @@
-recursive fn block_value(hint: i64) -> i64 {
+recursive fn block_value(hint: i64, allow_guards: bool = false) -> i64 {
     if debug_recording { debug_begin_scope(lexer.current.start); }
     expect("{");
     let limit = bindings.len;
+    if allow_guards {
+        while at("guard") {
+            if current < 0 { fail(token_offset(), "unreachable statement"); }
+            guard_statement();
+        }
+    }
     var tail = -1;
     while !accept("}") {
         if current < 0 { fail(token_offset(), "unreachable statement"); }

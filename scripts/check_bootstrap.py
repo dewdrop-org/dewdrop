@@ -40,7 +40,7 @@ fn observed_kind(token: Token) -> U32 {
     if locality_token(token) { return 9; }
     if head == 34 { return 5; }
     if head == 39 { return 10; }
-    if name_token(token) { return 1; }
+    if name_token(token) || import_spelling(token) || guard_spelling(first, stop) { return 1; }
     if head == 98 { return 6; }
     if head == 119 { return 11; }
     if digit(head) {

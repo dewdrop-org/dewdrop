@@ -50,6 +50,10 @@ const DIAGNOSTIC_MESSAGES = {
   15: ['W001', 'Too many arguments for your chosen target will cause function arguments to spill. Please consider using up to 6 parameters for this function.'],
   16: ['E015', 'Functions support at most 32 parameters'],
   17: ['E016', 'Constant names must start with an uppercase letter (A-Z)'],
+  18: ['E017', '`guard` statements must appear at the top of a function body'],
+  19: ['E018', '`guard` statement requires `panic` or `return` after its condition'],
+  20: ['E019', '`guard` condition must be pure (no mutations, allocations, loops, `assert`, `spawn`, or impure calls)'],
+  21: ['E020', '`guard ... panic` is not allowed in `freestanding;` modules'],
 };
 
 const BUILTIN_COMPLETIONS = {

@@ -579,6 +579,21 @@ async function runTests() {
     assertLacksScope(lines[3], 'recovers_loc', 'meta.preprocessor.locality.dew');
   }
 
+  // 7c. Top-of-function `guard` and `panic` control keywords
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'fn div_safe(a: U32, b: U32) -> U32 {',
+      '    guard b == 0 panic',
+      '    guard a == 0 return 0',
+      '    a / b',
+      '}',
+    ], vsctm);
+    assertHasScope(lines[1], 'guard', 'keyword.control.dew');
+    assertHasScope(lines[1], 'panic', 'keyword.control.dew');
+    assertHasScope(lines[2], 'guard', 'keyword.control.dew');
+    assertHasScope(lines[2], 'return', 'keyword.control.dew');
+  }
+
   // 8. Types: valid scalars/vectors vs non-existent scalar types (I16, U16, I8, F16)
   {
     const lines = tokenizeLines(dewGrammar, [
