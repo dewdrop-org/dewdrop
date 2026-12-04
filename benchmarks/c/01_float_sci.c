@@ -74,7 +74,7 @@ static double nbody_energy(const Body b[5]) {
 static uint64_t bench_nbody_idiomatic(void) {
     Body b[5];
     nbody_init(b);
-    const double dt = 0.01;
+    const double dt = bench_black_box_f64(0.01);
     for (int step = 0; step < NBODY_STEPS; step++) {
         for (int i = 0; i < 5; i++) {
             for (int j = i + 1; j < 5; j++) {

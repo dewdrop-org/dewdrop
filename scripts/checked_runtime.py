@@ -34,6 +34,8 @@ def add_runtime_selection(parser):
                          help="use the Dew serial runtime compiled by the self-hosted compiler")
     parser.add_argument("-Dvectors_enabled", dest="vectors_enabled", default="true",
                         choices=("true", "false"), help="select SIMD in the Dew runtime byte scanner (default: true)")
+    parser.add_argument("--runtime-target", default=None,
+                        help="override target passed when compiling the Dew checked runtime (e.g. x86_64-v3)")
 
 
 def runtime_compiler(args):
@@ -185,7 +187,7 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
         return [".balign 64", f".globl {symbol}", f"{symbol}:", f".zero {bytes}"]
 
     source = work / "checked-storage.S"
-    scratch_spares = 40 if compiler_host and host == "linux" else 32
+    scratch_spares = 40 if compiler_host and host == "linux" else (320 if host == "linux" else 32)
     lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + scratch_spares),
              *zero("dd_checked_stats_buffer", 160),
              *zero("dd_fs_table", 2048),

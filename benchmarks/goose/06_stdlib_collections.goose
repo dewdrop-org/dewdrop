@@ -411,7 +411,7 @@ fn bench_bitset_optimized(a: const u64[4096]&, b: const u64[4096]&) -> u64 {
 // 5. LRU Cache (Capacity 2,048, 100k ops)
 // ============================================================================
 fn bench_lru_stdlib(ops: const u64[:]) -> u64 {
-    var key2node: i32[8193] = [-1; 8193];
+    var d: dictionary<u64, i32> = dictionary<u64, i32> {};
     var nkey: u64[2048] = [0; 2048];
     var nval: u64[2048] = [0; 2048];
     var prev: i32[2048] = [-1; 2048];
@@ -420,9 +420,9 @@ fn bench_lru_stdlib(ops: const u64[:]) -> u64 {
     var hit_sum: u64 = 0; var hits: u64 = 0; var misses: u64 = 0;
 
     for k in ops {
-        let ki = k as i64;
-        let idx = key2node[ki] as i64;
-        if idx >= 0 {
+        let got = get(d, k);
+        if got != null {
+            let idx = got as i64;
             hits += 1;
             hit_sum += nval[idx];
             if idx != head {
@@ -441,13 +441,13 @@ fn bench_lru_stdlib(ops: const u64[:]) -> u64 {
                 slot = used; used += 1;
             } else {
                 slot = tail;
-                key2node[nkey[slot] as i64] = -1;
+                let _ = remove(d, nkey[slot]);
                 tail = prev[slot] as i64;
                 if tail >= 0 { next[tail] = -1; }
             }
             nkey[slot] = k;
             nval[slot] = k * 13 + 7;
-            key2node[ki] = slot as! i32;
+            let _ = insert(d, k, slot as! i32);
             prev[slot] = -1; next[slot] = head as! i32;
             if head >= 0 { prev[head] = slot as! i32; } else { tail = slot; }
             head = slot;

@@ -159,15 +159,17 @@ static uint64_t bench_bsearch_optimized(void) {
     uint64_t acc = 0;
     for (int q = 0; q < n; q++) {
         uint64_t target = g_queries_u64[q];
-        const uint64_t *base = g_sorted_u64;
+        size_t base = 0;
         size_t len = (size_t)n;
         while (len > 1) {
             size_t half = len >> 1;
-            const uint64_t *mid = base + half;
-            base = (*mid <= target) ? mid : base;
+            size_t mid = base + half;
+            uint64_t v = g_sorted_u64[mid];
+            __asm__("" : "+r"(base));
+            base = (v <= target) ? mid : base;
             len -= half;
         }
-        if (*base == target) acc += (uint64_t)(base - g_sorted_u64) + 1ULL;
+        if (g_sorted_u64[base] == target) acc += (uint64_t)base + 1ULL;
     }
     return acc;
 }

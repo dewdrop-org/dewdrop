@@ -77,6 +77,7 @@ SUITES = [
             "stdlib/bitset.dew",
             "stdlib/sort.dew",
             "stdlib/fast_sort.dew",
+            "stdlib/swar.dew",
         ],
     },
     {
@@ -91,6 +92,21 @@ SUITES = [
             "stdlib/swar.dew",
         ],
     },
+    {
+        "id": "07_numerical_linalg",
+        "title": "Linear Algebra, Image Filtering & Numerical Simulation",
+        "dew_stdlib": ["stdlib/swar.dew"],
+    },
+    {
+        "id": "08_codecs_hashing",
+        "title": "Checksums, Streaming Hashing, Varints & UTF-8",
+        "dew_stdlib": ["stdlib/swar.dew"],
+    },
+    {
+        "id": "09_dp_search",
+        "title": "Dynamic Programming, Bit-Parallel Strings, Backtracking & Pathfinding",
+        "dew_stdlib": ["stdlib/swar.dew"],
+    },
 ]
 
 # Float benchmarks whose quantized checksums may differ by <= tolerance due to FMA/sqrt rounding
@@ -100,6 +116,7 @@ FLOAT_TOLERANCE = {
     "raytrace_spheres": 100,
     "fft": 100,
     "matmul": 50,
+    "lu_solve": 100,
 }
 
 
@@ -168,7 +185,7 @@ def build_dew(suite_id: str, extra_stdlib: list[str]) -> tuple[Path, float, int]
     out = BUILD_DIR / "dew" / suite_id
     out.parent.mkdir(parents=True, exist_ok=True)
     sources = [str(ROOT / s) for s in BASE_DEW_STDLIB] + [str(ROOT / s) for s in extra_stdlib] + [str(src)]
-    cmd_compile = [str(DEW_COMPILER), "-Dtarget=x86_64", *sources]
+    cmd_compile = [str(DEW_COMPILER), "-Dtarget=x86_64-v3", *sources]
     rc, _, err, ms_compile = run_cmd(cmd_compile, stdout_path=obj)
     if rc != 0:
         raise RuntimeError(f"Dew compile failed for {suite_id}:\n{err}")
@@ -177,6 +194,8 @@ def build_dew(suite_id: str, extra_stdlib: list[str]) -> tuple[Path, float, int]
         str(LINK_NATIVE),
         "--runtime-dew",
         str(DEW_COMPILER),
+        "--runtime-target",
+        "x86_64-v3",
         "linux-x86_64",
         str(obj),
         str(out),
