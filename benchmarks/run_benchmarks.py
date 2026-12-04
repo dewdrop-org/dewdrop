@@ -25,7 +25,7 @@ RUSTC = os.environ.get("RUSTC") or (
     else shutil.which("rustc") or "rustc"
 )
 CLANG = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "gcc"
-GOOSE = os.environ.get("GOOSE") or shutil.which("goose") or "goose"
+GOOSE = os.environ.get("GOOSE") or shutil.which("goose++") or "goose++"
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 LINK_NATIVE = ROOT / "scripts" / "link_native.py"
 
@@ -40,16 +40,19 @@ BASE_DEW_STDLIB = [
 SUITES = [
     {
         "id": "01_float_sci",
+        "paired": ["nbody", "mandelbrot", "matmul", "spectral_norm", "raytrace_spheres"],
         "title": "Floating-Point & Scientific Computing",
         "dew_stdlib": [],
     },
     {
         "id": "02_int_crypto",
+        "paired": ["sieve", "sha256", "chacha20", "fft"],
         "title": "Integer, Cryptography, Bitwise & DSP",
         "dew_stdlib": ["stdlib/swar.dew"],
     },
     {
         "id": "03_parsing_codecs",
+        "paired": ["json_parse", "csv_parse", "base64", "lz_compress", "expr_eval"],
         "title": "Parsing, SIMD JSON, Text & Codecs",
         "dew_stdlib": [
             "stdlib/swar.dew",
@@ -60,6 +63,7 @@ SUITES = [
     },
     {
         "id": "04_sorting_search",
+        "paired": ["sort_u64", "sort_u32", "binary_search", "string_search"],
         "title": "Sorting & Substring Search",
         "dew_stdlib": [
             "stdlib/sort.dew",
@@ -69,6 +73,7 @@ SUITES = [
     },
     {
         "id": "05_graphs",
+        "paired": ["dijkstra", "kruskal_mst", "graph_scc_bfs"],
         "title": "Graph Algorithms",
         "dew_stdlib": [
             "stdlib/heap.dew",
@@ -82,6 +87,8 @@ SUITES = [
     },
     {
         "id": "06_stdlib_collections",
+        "standalone": ["btree_ordered", "lru_cache", "fenwick_tree"],
+        "paired": ["hashmap_u64", "hashmap_str", "bitset_ops"],
         "title": "Standard Library & Data Structures",
         "dew_stdlib": [
             "stdlib/hash.dew",
@@ -94,31 +101,23 @@ SUITES = [
     },
     {
         "id": "07_numerical_linalg",
+        "paired": ["lu_solve", "conv2d_blur", "prefix_hist", "monte_carlo_pi"],
         "title": "Linear Algebra, Image Filtering & Numerical Simulation",
         "dew_stdlib": ["stdlib/swar.dew"],
     },
     {
         "id": "08_codecs_hashing",
+        "paired": ["crc32", "xxhash64", "varint_codec", "utf8_count"],
         "title": "Checksums, Streaming Hashing, Varints & UTF-8",
         "dew_stdlib": ["stdlib/swar.dew"],
     },
     {
         "id": "09_dp_search",
+        "paired": ["knapsack_dp", "edit_distance", "nqueens_bt", "astar_grid"],
         "title": "Dynamic Programming, Bit-Parallel Strings, Backtracking & Pathfinding",
         "dew_stdlib": ["stdlib/swar.dew"],
     },
 ]
-
-# Float benchmarks whose quantized checksums may differ by <= tolerance due to FMA/sqrt rounding
-FLOAT_TOLERANCE = {
-    "nbody": 5,
-    "spectral_norm": 5,
-    "raytrace_spheres": 100,
-    "fft": 100,
-    "matmul": 50,
-    "lu_solve": 100,
-}
-
 
 def run_cmd(cmd: list[str], cwd: Path = ROOT, stdout_path: Path | None = None) -> tuple[int, str, str, float]:
     t0 = time.perf_counter()
@@ -249,28 +248,27 @@ def geomean(vals: list[float]) -> float:
 
 def verify_checksums(all_results: dict) -> list[str]:
     warnings = []
-    by_case: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
-    by_algo: dict[str, list[tuple[str, str, int]]] = defaultdict(list)
-    for lang, suites in all_results["runs"].items():
-        for suite_id, cases in suites.items():
-            for row in cases:
-                by_case[(row["name"], row["variant"])][lang] = row["checksum"]
-                by_algo[row["name"]].append((lang, row["variant"], row["checksum"]))
-
-    # Verify across languages for each (name, variant)
-    for (name, variant), lang_map in sorted(by_case.items()):
-        vals = list(lang_map.values())
-        tol = FLOAT_TOLERANCE.get(name, 0)
-        if max(vals) - min(vals) > tol:
-            warnings.append(f"MISMATCH {name} [{variant}]: {lang_map} (tol={tol})")
-
-    # Also verify idiomatic vs optimized within same algorithm
-    for name, entries in sorted(by_algo.items()):
-        vals = [c for _, _, c in entries]
-        tol = FLOAT_TOLERANCE.get(name, 0)
-        if max(vals) - min(vals) > tol:
-            summary = {f"{l}:{v}": c for l, v, c in entries}
-            warnings.append(f"VARIANT MISMATCH {name}: {summary} (tol={tol})")
+    for suite in all_results["meta"]["suites"]:
+        sid = suite["id"]
+        expected = {(name, variant) for name in suite["paired"]
+                    for variant in ("idiomatic", "optimized")}
+        expected.update((name, "stdlib") for name in suite.get("standalone", []))
+        by_algo = defaultdict(dict)
+        for lang in all_results["meta"]["languages"]:
+            seen = set()
+            for row in all_results["runs"][lang].get(sid, []):
+                name, variant = row["name"], row["variant"]
+                key = (name, variant)
+                if key in seen:
+                    warnings.append(f"{sid}/{lang}: duplicate {key}")
+                seen.add(key)
+                by_algo[name][(lang, variant)] = row["checksum"]
+            if seen != expected:
+                warnings.append(f"{sid}/{lang}: missing {sorted(expected - seen)}, "
+                                f"unexpected {sorted(seen - expected)}")
+        for name, checksums in by_algo.items():
+            if len(set(checksums.values())) > 1:
+                warnings.append(f"{sid}/{name}: checksum mismatch {checksums}")
 
     return warnings
 
@@ -284,8 +282,8 @@ def generate_markdown(data: dict) -> str:
         f"- **CPU**: `{data['meta']['cpu']}`",
         f"- **C**: `{data['meta']['c_version']}` (`-O3 -march=native -lm`)",
         f"- **Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=native -C lto=fat -C codegen-units=1`)",
-        f"- **Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, GCC backend + multi-version `simd fn`)",
-        f"- **Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64` (direct-to-SSA ELF64, static zero-libc Linux binary)",
+        f"- **Goose**: `{data['meta']['goose_version']}` (`goose++ build -O2`, GCC backend + multi-version `simd fn`)",
+        f"- **Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64-v3` (direct-to-SSA ELF64, static zero-libc Linux binary)",
         "",
     ]
 
@@ -440,7 +438,7 @@ def generate_html_report(data: dict) -> str:
   </div>
   <div class="kpis" id="kpis"></div>
   <div class="panel">
-    <h3>Category Geometric Mean vs C (1.00x) <span class="hint">Log scale · lower is faster · 51 cases</span></h3>
+    <h3>Category Geometric Mean vs C (1.00x) <span class="hint">Log scale · lower is faster · {data["meta"]["total_cases"]} cases</span></h3>
     <div id="catChart"></div>
   </div>
   <div class="two-col">
@@ -486,7 +484,7 @@ for (const s of suites) {{
 }}
 
 document.getElementById('metaText').textContent =
-  `${{DATA.meta.total_cases}} cases · ${{DATA.checksum_warnings.length === 0 ? '51/51 checksums verified' : DATA.checksum_warnings.length + ' warnings'}}`;
+  `${{DATA.meta.total_cases}} cases · ${{DATA.checksum_warnings.length === 0 ? 'checksums verified' : DATA.checksum_warnings.length + ' warnings'}}`;
 
 function ratiosFor(keys) {{
   const out = {{ c: [], rust: [], goose: [], dew: [] }};
@@ -525,13 +523,8 @@ for (const l of LANGS) {{
 
 const catChart = document.getElementById('catChart');
 const catRows = [
-  {{ title: 'All 51 Cases', sub: 'Overall geomean', keys: order }},
-  {{ title: 'Float & Scientific', sub: 'nbody, mandel, matmul, ray', keys: order.filter(k => table[k].suite === '01_float_sci') }},
-  {{ title: 'Int, Crypto & FFT', sub: 'sieve, sha256, chacha, fft', keys: order.filter(k => table[k].suite === '02_int_crypto') }},
-  {{ title: 'Parsing & Codecs', sub: 'json, csv, b64, lz, expr', keys: order.filter(k => table[k].suite === '03_parsing_codecs') }},
-  {{ title: 'Sorting & Search', sub: 'radix/merge, bsearch, str', keys: order.filter(k => table[k].suite === '04_sorting_search') }},
-  {{ title: 'Graph Algorithms', sub: 'dijkstra, kruskal, scc+bfs', keys: order.filter(k => table[k].suite === '05_graphs') }},
-  {{ title: 'Stdlib Collections', sub: 'hash, btree, bitset, lru, bit', keys: order.filter(k => table[k].suite === '06_stdlib_collections') }},
+  {{ title: 'All {data["meta"]["total_cases"]} Cases', sub: 'Overall geomean', keys: order }},
+  ...DATA.meta.suites.map(s => ({{ title: s.title, sub: s.id, keys: order.filter(k => table[k].suite === s.id) }})),
 ];
 const minL = Math.log10(0.45), maxL = Math.log10(95);
 for (const cr of catRows) {{
@@ -614,7 +607,7 @@ def get_cpu_model() -> str:
 
 def main():
     parser = argparse.ArgumentParser(description="Build, verify, and run Dewdrop vs C vs Rust vs Goose benchmarks.")
-    parser.add_argument("--suite", action="append", help="Filter suite IDs (e.g. 01_float_sci)")
+    parser.add_argument("--suite", action="append", choices=[s["id"] for s in SUITES], help="Filter suite IDs (e.g. 01_float_sci)")
     parser.add_argument("--lang", action="append", choices=["c", "rust", "goose", "dew"], help="Filter languages")
     parser.add_argument("--build-only", action="store_true", help="Only compile suites without running")
     parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS.md and report.html")
@@ -699,6 +692,9 @@ def main():
     json_path = BUILD_DIR / "results.json"
     json_path.write_text(json.dumps(results, indent=2))
     print(f"\nSaved JSON results to {json_path.relative_to(ROOT)}", flush=True)
+
+    if warnings:
+        sys.exit(1)
 
     if not args.no_report:
         md_path = BENCH_DIR / "RESULTS.md"
