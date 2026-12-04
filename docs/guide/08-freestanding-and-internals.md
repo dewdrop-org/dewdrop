@@ -145,7 +145,7 @@ just release-linux
 | **`for item in array` & `array_push`** | Supported | Not implemented (use indexed `while` and `.push(...)`) |
 | **Products (tuples)** | Up to 32 fields, nested tuples | 2–4 scalar fields (use `struct` for larger/nested aggregates) |
 | **Stage-0 `record`, `root`, `callback`, `code_*`, `const if native`** | Supported | Not implemented (only skipped inside inactive `#feature`) |
-| **Diagnostics** | Per-error descriptive messages | Generic `"unsupported or invalid source at byte N"` (+ detailed freestanding dependency & spill warnings) |
+| **Diagnostics** | Per-error descriptive messages | Line/column locations (`--> file:line:col`) with single-line source snippet & ASCII arrow (`^`) (+ freestanding dependency & spill warnings) |
 | **Self-hosting fixed point** | Stage-1 bootstrapper | Compiles itself byte-for-byte identically natively and under Wasmtime |
 
 ---

@@ -14,7 +14,7 @@ and mutation of this record belong to the compiler host.
 | 64 | Inline source record for the first input |
 | 96, 112 | Two 16-byte source window descriptors |
 | 128, 132, 136 | U32 most recent window index, artifact position and write-failure bit |
-| 144 | Ten bytes for formatting a diagnostic offset |
+| 144 | Ten bytes for formatting diagnostic numbers (line, column, or byte offset) |
 | 160 | U64 workspace address |
 | 168, 176 | U64 address and extent of the WASI-owned argument allocation |
 | 184 | U32 WASI directory preopen |

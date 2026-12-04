@@ -11,7 +11,11 @@ ROOT = Path(__file__).resolve().parents[1]
 NATIVE_TARGETS = ("x86_64", "aarch64", "riscv64")
 WARNING = re.compile(
     rb"dewdrop: warning: excessive register spilling in pressure "
-    rb"\((\d+) stack-home loads, (\d+) stack-home stores\) at byte \d+ in [^\n]+\n"
+    rb"\((\d+) stack-home loads, (\d+) stack-home stores\)\n"
+    rb" --> [^\n]+:3:11\n"
+    rb"  \|\n"
+    rb"3 \| export fn pressure\(x: U32\) -> U32 \{\n"
+    rb"  \|           \^\^\^\^\^\^\^\^\n"
 )
 
 

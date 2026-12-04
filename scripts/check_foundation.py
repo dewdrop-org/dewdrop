@@ -91,7 +91,10 @@ def check_rejections(compiler, self_hosted, work):
         diagnostic = (result.stdout or b"") + result.stderr
         if result.returncode == 0 or output.exists() and output.stat().st_size != 0:
             raise AssertionError(f"{source}: invalid unit was accepted")
-        if (b"byte" if self_hosted else b"line") not in diagnostic:
+        if self_hosted:
+            if b"--> " not in diagnostic or b"^\n" not in diagnostic:
+                raise AssertionError(f"{source}: no source location in {diagnostic!r}")
+        elif b"line" not in diagnostic:
             raise AssertionError(f"{source}: no source location in {diagnostic!r}")
         if (not self_hosted or reason not in (b"cycle", b"address")) and reason not in diagnostic:
             raise AssertionError(f"{source}: missing dependency in {diagnostic!r}")
