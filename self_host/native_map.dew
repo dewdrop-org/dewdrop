@@ -1,0 +1,201 @@
+// Widen straight-line U32 maps on AVX2. The scalar header remains the target
+// of every backedge. Only the initial fallthrough can execute the vector prefix.
+fn x86_map_address(tape: Words, input: U32, idx: U32, hdr: U32) -> U64 {
+    var row = unalias(tape, input);
+    var element_disp = 0u32;
+    if tape[row] == 106 {
+        let left = unalias(tape, tape[row + 1]);
+        let right = unalias(tape, tape[row + 2]);
+        let literal = if tape[left] == 0 { left } else { right };
+        if tape[literal] == 0 {
+            let n = constant_bits_at(tape, literal);
+            if n > 65535u64 { return U64_MAX; }
+            element_disp = u32_low(n);
+            row = if literal == left { right } else { left };
+        }
+    }
+    if row == idx { return u32_pair(0, element_disp); }
+    if tape[row] != 106 { return U64_MAX; }
+    let left = unalias(tape, tape[row + 1]);
+    let right = unalias(tape, tape[row + 2]);
+    let base = if left == idx { right } else if right == idx { left } else { return U64_MAX; };
+    if base >= hdr || tape[base + 6] != 1 || (tape[base] != 1 && tape[base + 5] == 0) { return U64_MAX; }
+    u32_pair(base, element_disp)
+}
+
+fn x86_map_reg(regs: Words, value: U32) -> U32 {
+    var i = 0u32;
+    while i < regs.length {
+        if regs[i] == value { return i; }
+        i = i + 1;
+    }
+    U32_MAX
+}
+
+fn x86_map_mem(code: Words, reg: U32, base: U32, element_disp: U32, write: Bool) -> Unit {
+    // vmovdqu [base + rax*4 + element_disp*4], with RCX/RDX as base.
+    let disp = element_disp << 2;
+    let mode = if disp == 0 { 0u32 } else if disp <= 127 { 64u32 } else { 128u32 };
+    x86_vex3(code, 0, 1, 0, 0, 6);
+    code_bytes(code, (if write { 127u32 } else { 111u32 }) |
+        ((mode | (reg << 3) | 4u32) << 8) | ((128u32 | base) << 16), 3);
+    if mode == 64 { code_bytes(code, disp, 1); }
+    if mode == 128 { code_bytes(code, disp, 4); }
+}
+
+fn x86_emit_map_plan(code: Words, plan: Words) -> Unit {
+    var i = 0u32;
+    while i < plan.length {
+        let op = plan[i];
+        let dst = plan[i + 1];
+        let left = plan[i + 2];
+        let right = plan[i + 3];
+        if op == 21 || op == 23 {
+            x86_map_mem(code, dst, if op == 21 { 1u32 } else { 2u32 }, right, op == 23);
+        } else if op == 116 || op == 118 {
+            x86_vex_vec_shift_imm(code, if op == 116 { 10u32 } else { 14u32 }, dst, left, right);
+        } else {
+            let vop = match op { 106 => 515u32; 107 => 516u32; 108 => 517u32;
+                113 => 519u32; 114 => 520u32; _ => 521u32 };
+            x86_vex_vector_binary_op(code, vop, 46, dst, left, right);
+        }
+        i = i + 4;
+    }
+}
+
+fn x86_map_prefix(code: Words, tape: Words, hdr: U32, probes: Words, actions: Words, cursor: U32) -> Unit {
+    let lb = tape[hdr + 2];
+    if lb <= hdr || lb - hdr > 7u32 * 256u32 || tape[lb] != 23 || tape[lb + 2] != hdr ||
+        hdr < 14 || tape[hdr - 7] != 23 || tape[hdr - 7 + 4] != hdr ||
+        cursor >= actions.length || actions[cursor] >= lb { return; }
+    var br = hdr + 7;
+    while br < lb && tape[br] != 22 {
+        let op = tape[br];
+        if op != 0 && op != 2 && op != 3 && op != 16 && op != 27 && op != 36 && op != 38 && op != 39 && op != 73 { return; }
+        br = br + 7;
+    }
+    if br >= lb || tape[br + 2] <= br || tape[br + 2] >= lb || tape[br + 6] <= lb { return; }
+    let cond = unalias(tape, tape[br + 1]);
+    if tape[cond] != 73 { return; }
+    let idx = unalias(tape, tape[cond + 1]);
+    let bnd = unalias(tape, tape[cond + 2]);
+    if tape[idx + 6] != 1 || tape[idx + 5] == 0 || tape[bnd] != 0 { return; }
+    // The last scalar iteration produces all live-out temporaries. The index
+    // must be the only value carried from one iteration into the next.
+    if tape[lb + 6] != 0 || x86_has_probe_at(probes, lb) { return; }
+    var move = tape[lb + 3];
+    while move != 0 {
+        if live_move(tape, move) && tape[move + 6] != idx { return; }
+        move = tape[move + 2];
+    }
+    let body = tape[br + 2];
+    let count = x86_counted_edges(tape, hdr, lb, idx, bnd);
+    if count < 9 { return; }
+    let regs: Array<U32> = [0, 0, 0, 0, 0, 0];
+    let plan: Array<U32> = [];
+    var base = U32_MAX;
+    var max_off = 0u32;
+    var src = U32_MAX;
+    var dst = U32_MAX;
+    var ai = cursor;
+    var row = body + 7;
+    while row < lb {
+        var op = tape[row];
+        var left = 0u32;
+        var right = 0u32;
+        var result = U32_MAX;
+        if op == 28 {
+            op = tape[row + 1] & 63;
+            if (op != 21 && op != 23) || ai >= actions.length || actions[ai] != row ||
+                actions[ai + 2] != U32_SIGN_BIT || dst != U32_MAX { return; }
+            let pi = actions[ai + 1];
+            let args = tape[row + 2];
+            let index_arg = tape[args + 2];
+            if probes[pi] >= hdr || (probes[pi + 2] & 6) != 2 ||
+                tape[unalias(tape, tape[args + 1]) + 6] != 97 { return; }
+            let addr = x86_map_address(tape, tape[index_arg + 1], idx, hdr);
+            if addr == U64_MAX { return; }
+            if base == U32_MAX { base = u32_low(addr); }
+            if base != u32_low(addr) { return; }
+            right = u32_high(addr);
+            if right > max_off { max_off = right; }
+            if op == 21 {
+                if src != U32_MAX && src != pi { return; }
+                src = pi;
+            } else {
+                if tape[row + 3] != 0 { return; }
+                dst = pi;
+                result = x86_map_reg(&regs, unalias(tape, tape[tape[index_arg + 2] + 1]));
+                if result == U32_MAX { return; }
+            }
+            ai = ai + 3;
+        } else if (op >= 106 && op <= 108) || (op >= 113 && op <= 116) || op == 118 {
+            if tape[row + 6] != 1 { return; }
+            left = x86_map_reg(&regs, unalias(tape, tape[row + 1]));
+            if left == U32_MAX { row = row + 7; continue; }
+            let rhs = unalias(tape, tape[row + 2]);
+            if op == 116 || op == 118 {
+                if tape[rhs] != 0 { return; }
+                right = u32_low(constant_bits_at(tape, rhs)) & 31;
+            } else {
+                right = x86_map_reg(&regs, rhs);
+                if right == U32_MAX { row = row + 7; continue; }
+            }
+        } else {
+            if op != 0 && op != 2 && op != 3 && op != 5 && op != 16 && op != 27 && op != 57 { return; }
+            row = row + 7;
+            continue;
+        }
+        if op != 23 {
+            var r = 0u32;
+            while r < regs.length {
+                if regs[r] == 0 || tape[regs[r] + 4] <= row { result = r; break; }
+                r = r + 1;
+            }
+            if result == U32_MAX { return; }
+            regs[result] = row;
+        }
+        plan.push(op); plan.push(result); plan.push(left); plan.push(right);
+        row = row + 7;
+    }
+    if src == U32_MAX || dst == U32_MAX || src == dst { return; }
+    let limit = (count - 1) & (U32_MAX - 7);
+    // RCX, RDX and RAX are the native emitter's integer scratch registers.
+    // Compare both modular differences to cover either ordering of the views.
+    native_slot(code, 1, probes[src + 3], true, true);
+    native_slot(code, 2, probes[dst + 3], true, true);
+    let span = u32_pair((count + max_off) << 2, 0);
+    x86_move(code, 0, 1, true);
+    x86_alu_rr(code, 107, true, 0, 2);
+    x86_cmp_reg_imm(code, 0, span, true);
+    let overlap1 = native_jump(code, 130);
+    x86_move(code, 0, 2, true);
+    x86_alu_rr(code, 107, true, 0, 1);
+    x86_cmp_reg_imm(code, 0, span, true);
+    let overlap2 = native_jump(code, 130);
+    if base == 0 { x86_immediate(code, 0, 0, false); } else { native_read(code, tape, base, 0); }
+    x86_cmp_reg_imm(code, 0, u32_pair(U32_MAX - count - max_off, 0), false);
+    let wrap = native_jump(code, 135);
+    code_bytes(code, 2165083464u32, 4); // lea rcx, [rcx + rax*4]
+    code_bytes(code, 2182384968u32, 4); // lea rdx, [rdx + rax*4]
+    x86_group_immediate(code, 0, u32_pair(count + max_off, 0), false);
+    x86_alu_home(code, 70, false, probes[src + 4]);
+    let short_src = native_jump(code, 135);
+    x86_alu_home(code, 70, false, probes[dst + 4]);
+    let short_dst = native_jump(code, 135);
+    x86_immediate(code, 0, 0, false);
+    let top = code[0];
+    x86_emit_map_plan(code, &plan);
+    x86_group_immediate(code, 0, 8, false);
+    x86_cmp_reg_imm(code, 0, u32_pair(limit, 0), false);
+    native_patch_jump(code, native_jump(code, 130), top);
+    code_bytes(code, 7862469u32, 3); // vzeroupper
+    x86_immediate(code, 0, u32_pair(limit, 0), false);
+    native_slot(code, 0, tape[idx + 5], false, true);
+    let scalar = code[0];
+    native_patch_jump(code, overlap1, scalar);
+    native_patch_jump(code, overlap2, scalar);
+    native_patch_jump(code, wrap, scalar);
+    native_patch_jump(code, short_src, scalar);
+    native_patch_jump(code, short_dst, scalar);
+}
