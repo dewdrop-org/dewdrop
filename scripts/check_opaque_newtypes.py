@@ -403,10 +403,38 @@ export fn bump(p: Ptr<U64>) -> Ptr<U64> {
     fs_wat = run(["wasm2wat", str(fs_wasm)]).stdout.decode("utf-8", "replace")
     assert "(param i64) (result i64)" in fs_wat
 
-    # 7. Goose bootstrap compiler parity on opaque + thin newtypes + freestanding.
+    # 7. Foreign void calls returning a thin Unit wrapper preserve nominal type.
+    done_src = tmp / "done_extern.dew"
+    done_src.write_text(
+        """
+pub opaque enum Done {
+    Done(Unit)
+}
+
+extern fn finish() -> Done;
+
+pub fn complete() -> Done {
+    finish()
+}
+""",
+        encoding="utf-8",
+    )
+    compile_self_host(compiler, ["-Dtarget=x86_64", str(done_src)])
+    done_wasm = tmp / "done_self_host.wasm"
+    done_wasm.write_bytes(compile_self_host(compiler, ["-Dtarget=wasm32-unknown", str(done_src)]).stdout)
+    run(["wasm-validate", "--enable-all", str(done_wasm)])
+    done_wat = run(["wasm2wat", str(done_wasm)]).stdout.decode("utf-8", "replace")
+    assert '(import "host" "finish"' in done_wat
+
+    # 8. Goose bootstrap compiler parity on opaque + thin newtypes + freestanding + native + extern Unit wrapper.
     boot_wasm = tmp / "boot_checked.wasm"
     run([str(bootstrap), "-Dtarget=wasm32-unknown", str(fixture), str(boot_wasm)])
     run(["wasm-validate", "--enable-all", str(boot_wasm)])
+    for target in ("x86_64", "aarch64", "riscv64"):
+        run([str(bootstrap), f"-Dtarget={target}", str(fixture), str(tmp / f"boot_{target}.o")])
+    boot_done_wasm = tmp / "boot_done.wasm"
+    run([str(bootstrap), "-Dtarget=wasm32-unknown", str(done_src), str(boot_done_wasm)])
+    run(["wasm-validate", "--enable-all", str(boot_done_wasm)])
     boot_fs_wasm = tmp / "boot_fs.wasm"
     run([str(bootstrap), "-Dtarget=wasm32-unknown", str(fs_src), str(boot_fs_wasm)])
     run(["wasm-validate", "--enable-all", str(boot_fs_wasm)])

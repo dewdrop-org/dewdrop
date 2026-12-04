@@ -301,6 +301,10 @@ fn lower_risc(index: i64, routine: Signature, next_block: i64) {
     } else if op == Rebrand && vector_type(values[result].ty) {
         risc_write_vector(result, risc_read_vector(operand(node, 0), risc_vector_work(0)));
         return;
+    } else if op == Rebrand && float_type(values[result].ty) {
+        let fp = if arm_machine() { 0 } else { 30 };
+        risc_write_fp(result, risc_read_fp(operand(node, 0), fp, work));
+        return;
     } else {
         let left = operand(node, 0);
         let a = risc_read(left, work);

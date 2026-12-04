@@ -1197,7 +1197,11 @@ fn emit_source_call(source_id: i64, input: i64[6], token: i64) -> i64 {
     let returned = call(id, if void_foreign { 0 } else { signature.result }, args[0..count], token);
     if foreign { call(rt_leave, 0, [], token); }
     if mark >= 0 { call(rt_restore, 0, [mark], token); }
-    if void_foreign { return unit_value(token); }
+    if void_foreign {
+        let unit = unit_value(token);
+        return if signature.result != Unit { append_instruction(Rebrand, signature.result, [unit], 0, 0, token) }
+               else { unit };
+    }
     return if result >= 0 { result } else { returned };
 }
 

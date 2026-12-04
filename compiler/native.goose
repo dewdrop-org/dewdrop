@@ -671,6 +671,9 @@ fn lower_native(index: i64, frame_bytes: i64, routine: Signature, next_block: i6
         if vector_type(values[result].ty) {
             read_vector(0, operand(node, 0)); write_vector(result, 0); return;
         }
+        if float_type(values[result].ty) {
+            x64_fp_argument(0, operand(node, 0)); x64_write_fp(result, 0); return;
+        }
         read_native(0, operand(node, 0));
     } else if node.op == ShiftRightImmediate || node.op == KeepLowBits {
         let value = operand(node, 0);
