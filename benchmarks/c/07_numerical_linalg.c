@@ -27,59 +27,61 @@ static void lu_init(void) {
 }
 
 static uint64_t bench_lu_solve_idiomatic(void) {
-    double *a = (double *)malloc((size_t)LU_N2 * sizeof(double));
-    double *rhs = (double *)malloc((size_t)LU_N * sizeof(double));
-    double *x = (double *)malloc((size_t)LU_N * sizeof(double));
-    for (int i = 0; i < LU_N; i++) {
-        for (int j = 0; j < LU_N; j++) {
+    int n = (int)bench_black_box_u64(LU_N);
+    if (n > LU_N) return 0;
+    double *a = (double *)malloc((size_t)(n * n) * sizeof(double));
+    double *rhs = (double *)malloc((size_t)n * sizeof(double));
+    double *x = (double *)malloc((size_t)n * sizeof(double));
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
             if (i == j) {
-                a[i * LU_N + j] = 20.0 + (double)((i * 17 + 3) & 31) * 0.1;
+                a[i * n + j] = 20.0 + (double)((i * 17 + 3) & 31) * 0.1;
             } else {
-                a[i * LU_N + j] = ((double)((i * 31 + j * 13) & 63) - 32.0) * 0.01;
+                a[i * n + j] = ((double)((i * 31 + j * 13) & 63) - 32.0) * 0.01;
             }
         }
         rhs[i] = (double)((i * 23 + 7) & 63) * 0.1 + 1.0;
     }
 
-    for (int k = 0; k < LU_N; k++) {
+    for (int k = 0; k < n; k++) {
         int piv = k;
-        double max_val = fabs(a[k * LU_N + k]);
-        for (int i = k + 1; i < LU_N; i++) {
-            double v = fabs(a[i * LU_N + k]);
+        double max_val = fabs(a[k * n + k]);
+        for (int i = k + 1; i < n; i++) {
+            double v = fabs(a[i * n + k]);
             if (v > max_val) {
                 max_val = v;
                 piv = i;
             }
         }
         if (piv != k) {
-            for (int j = k; j < LU_N; j++) {
-                double tmp = a[k * LU_N + j];
-                a[k * LU_N + j] = a[piv * LU_N + j];
-                a[piv * LU_N + j] = tmp;
+            for (int j = k; j < n; j++) {
+                double tmp = a[k * n + j];
+                a[k * n + j] = a[piv * n + j];
+                a[piv * n + j] = tmp;
             }
             double tb = rhs[k];
             rhs[k] = rhs[piv];
             rhs[piv] = tb;
         }
-        for (int i = k + 1; i < LU_N; i++) {
-            double factor = a[i * LU_N + k] / a[k * LU_N + k];
-            for (int j = k + 1; j < LU_N; j++) {
-                a[i * LU_N + j] -= factor * a[k * LU_N + j];
+        for (int i = k + 1; i < n; i++) {
+            double factor = a[i * n + k] / a[k * n + k];
+            for (int j = k + 1; j < n; j++) {
+                a[i * n + j] -= factor * a[k * n + j];
             }
             rhs[i] -= factor * rhs[k];
         }
     }
 
-    for (int i = LU_N - 1; i >= 0; i--) {
+    for (int i = n - 1; i >= 0; i--) {
         double sum = rhs[i];
-        for (int j = i + 1; j < LU_N; j++) {
-            sum -= a[i * LU_N + j] * x[j];
+        for (int j = i + 1; j < n; j++) {
+            sum -= a[i * n + j] * x[j];
         }
-        x[i] = sum / a[i * LU_N + i];
+        x[i] = sum / a[i * n + i];
     }
 
     double acc = 0.0;
-    for (int i = 0; i < LU_N; i++) acc += fabs(x[i]);
+    for (int i = 0; i < n; i++) acc += fabs(x[i]);
     free(x);
     free(rhs);
     free(a);
@@ -87,17 +89,19 @@ static uint64_t bench_lu_solve_idiomatic(void) {
 }
 
 static uint64_t bench_lu_solve_optimized(void) {
+    int n = (int)bench_black_box_u64(LU_N);
+    if (n > LU_N) return 0;
     memcpy(g_lu_work_a, g_lu_orig_a, sizeof(g_lu_work_a));
     memcpy(g_lu_work_b, g_lu_orig_b, sizeof(g_lu_work_b));
     double *restrict a = g_lu_work_a;
     double *restrict rhs = g_lu_work_b;
     double *restrict x = g_lu_work_x;
 
-    for (int k = 0; k < LU_N; k++) {
+    for (int k = 0; k < n; k++) {
         double *ak = &a[k * LU_N];
         int piv = k;
         double max_val = fabs(ak[k]);
-        for (int i = k + 1; i < LU_N; i++) {
+        for (int i = k + 1; i < n; i++) {
             double v = fabs(a[i * LU_N + k]);
             if (v > max_val) {
                 max_val = v;
@@ -106,7 +110,7 @@ static uint64_t bench_lu_solve_optimized(void) {
         }
         if (piv != k) {
             double *ap = &a[piv * LU_N];
-            for (int j = k; j < LU_N; j++) {
+            for (int j = k; j < n; j++) {
                 double tmp = ak[j];
                 ak[j] = ap[j];
                 ap[j] = tmp;
@@ -119,82 +123,64 @@ static uint64_t bench_lu_solve_optimized(void) {
         double rk = rhs[k];
 
         int i = k + 1;
-        for (; i + 1 < LU_N; i += 2) {
+        for (; i + 1 < n; i += 2) {
             double *ai0 = &a[i * LU_N];
             double *ai1 = &a[(i + 1) * LU_N];
             double f0 = ai0[k] * inv_piv;
             double f1 = ai1[k] * inv_piv;
-            int skip0 = fabs(f0) < 1e-15;
-            int skip1 = fabs(f1) < 1e-15;
-            if (skip0 && skip1) continue;
-            if (!skip0 && !skip1) {
-                rhs[i] -= f0 * rk;
-                rhs[i + 1] -= f1 * rk;
-                __m256d vf0 = _mm256_set1_pd(f0);
-                __m256d vf1 = _mm256_set1_pd(f1);
-                int j = k + 1;
-                for (; j + 7 < LU_N; j += 8) {
-                    __m256d ak0 = _mm256_loadu_pd(&ak[j]);
-                    __m256d ak1 = _mm256_loadu_pd(&ak[j + 4]);
-                    _mm256_storeu_pd(&ai0[j],     _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(&ai0[j])));
-                    _mm256_storeu_pd(&ai0[j + 4], _mm256_fnmadd_pd(vf0, ak1, _mm256_loadu_pd(&ai0[j + 4])));
-                    _mm256_storeu_pd(&ai1[j],     _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(&ai1[j])));
-                    _mm256_storeu_pd(&ai1[j + 4], _mm256_fnmadd_pd(vf1, ak1, _mm256_loadu_pd(&ai1[j + 4])));
-                }
-                for (; j + 3 < LU_N; j += 4) {
-                    __m256d ak0 = _mm256_loadu_pd(&ak[j]);
-                    _mm256_storeu_pd(&ai0[j], _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(&ai0[j])));
-                    _mm256_storeu_pd(&ai1[j], _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(&ai1[j])));
-                }
-                for (; j < LU_N; j++) {
-                    double akj = ak[j];
-                    ai0[j] -= f0 * akj;
-                    ai1[j] -= f1 * akj;
-                }
-            } else {
-                double *ai = skip0 ? ai1 : ai0;
-                double f = skip0 ? f1 : f0;
-                int row = skip0 ? (i + 1) : i;
-                rhs[row] -= f * rk;
-                __m256d vf = _mm256_set1_pd(f);
-                int j = k + 1;
-                for (; j + 3 < LU_N; j += 4) {
-                    _mm256_storeu_pd(&ai[j], _mm256_fnmadd_pd(vf, _mm256_loadu_pd(&ak[j]), _mm256_loadu_pd(&ai[j])));
-                }
-                for (; j < LU_N; j++) ai[j] -= f * ak[j];
+            rhs[i] -= f0 * rk;
+            rhs[i + 1] -= f1 * rk;
+            __m256d vf0 = _mm256_set1_pd(f0);
+            __m256d vf1 = _mm256_set1_pd(f1);
+            int j = k + 1;
+            for (; j + 7 < n; j += 8) {
+                __m256d ak0 = _mm256_loadu_pd(&ak[j]);
+                __m256d ak1 = _mm256_loadu_pd(&ak[j + 4]);
+                _mm256_storeu_pd(&ai0[j],     _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(&ai0[j])));
+                _mm256_storeu_pd(&ai0[j + 4], _mm256_fnmadd_pd(vf0, ak1, _mm256_loadu_pd(&ai0[j + 4])));
+                _mm256_storeu_pd(&ai1[j],     _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(&ai1[j])));
+                _mm256_storeu_pd(&ai1[j + 4], _mm256_fnmadd_pd(vf1, ak1, _mm256_loadu_pd(&ai1[j + 4])));
+            }
+            for (; j + 3 < n; j += 4) {
+                __m256d ak0 = _mm256_loadu_pd(&ak[j]);
+                _mm256_storeu_pd(&ai0[j], _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(&ai0[j])));
+                _mm256_storeu_pd(&ai1[j], _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(&ai1[j])));
+            }
+            for (; j < n; j++) {
+                double akj = ak[j];
+                ai0[j] -= f0 * akj;
+                ai1[j] -= f1 * akj;
             }
         }
-        if (i < LU_N) {
+        if (i < n) {
             double *ai = &a[i * LU_N];
             double f = ai[k] * inv_piv;
-            if (fabs(f) >= 1e-15) {
-                rhs[i] -= f * rk;
-                __m256d vf = _mm256_set1_pd(f);
-                int j = k + 1;
-                for (; j + 3 < LU_N; j += 4) {
-                    _mm256_storeu_pd(&ai[j], _mm256_fnmadd_pd(vf, _mm256_loadu_pd(&ak[j]), _mm256_loadu_pd(&ai[j])));
-                }
-                for (; j < LU_N; j++) ai[j] -= f * ak[j];
+            rhs[i] -= f * rk;
+            __m256d vf = _mm256_set1_pd(f);
+            int j = k + 1;
+            for (; j + 3 < n; j += 4) {
+                _mm256_storeu_pd(&ai[j], _mm256_fnmadd_pd(vf, _mm256_loadu_pd(&ak[j]), _mm256_loadu_pd(&ai[j])));
             }
+            for (; j < n; j++) ai[j] -= f * ak[j];
         }
     }
 
-    for (int i = LU_N - 1; i >= 0; i--) {
+    for (int i = n - 1; i >= 0; i--) {
         const double *ai = &a[i * LU_N];
         __m256d vacc = _mm256_setzero_pd();
         int j = i + 1;
-        for (; j + 3 < LU_N; j += 4) {
+        for (; j + 3 < n; j += 4) {
             vacc = _mm256_fmadd_pd(_mm256_loadu_pd(&ai[j]), _mm256_loadu_pd(&x[j]), vacc);
         }
         double lanes[4];
         _mm256_storeu_pd(lanes, vacc);
         double dot = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
-        for (; j < LU_N; j++) dot += ai[j] * x[j];
+        for (; j < n; j++) dot += ai[j] * x[j];
         x[i] = (rhs[i] - dot) / ai[i];
     }
 
     double acc = 0.0;
-    for (int i = 0; i < LU_N; i++) acc += fabs(x[i]);
+    for (int i = 0; i < n; i++) acc += fabs(x[i]);
     return (uint64_t)llround(acc * 1000000.0);
 }
 
@@ -222,6 +208,7 @@ static void blur_init(void) {
 }
 
 static uint64_t bench_conv2d_blur_idiomatic(void) {
+    int rounds = (int)bench_black_box_u64(BLUR_ROUNDS);
     uint32_t *src = (uint32_t *)malloc((size_t)IMG_N * sizeof(uint32_t));
     uint32_t *dst = (uint32_t *)malloc((size_t)IMG_N * sizeof(uint32_t));
     for (uint32_t y = 0; y < IMG_H; y++) {
@@ -231,7 +218,7 @@ static uint64_t bench_conv2d_blur_idiomatic(void) {
             dst[y * IMG_W + x] = v;
         }
     }
-    for (int r = 0; r < BLUR_ROUNDS; r++) {
+    for (int r = 0; r < rounds; r++) {
         for (int y = 1; y < IMG_H - 1; y++) {
             for (int x = 1; x < IMG_W - 1; x++) {
                 uint32_t s =
@@ -269,12 +256,18 @@ static inline void blur_horiz_row_avx2(const uint32_t *restrict row, uint32_t *r
 }
 
 static uint64_t bench_conv2d_blur_optimized(void) {
+    int rounds = (int)bench_black_box_u64(BLUR_ROUNDS);
     memcpy(g_img_a, g_img_orig, sizeof(g_img_a));
-    memcpy(g_img_b, g_img_orig, sizeof(g_img_b));
+    memcpy(g_img_b, g_img_orig, (size_t)IMG_W * sizeof(uint32_t));
+    memcpy(&g_img_b[(IMG_H - 1) * IMG_W], &g_img_orig[(IMG_H - 1) * IMG_W], (size_t)IMG_W * sizeof(uint32_t));
+    for (int y = 1; y < IMG_H - 1; y++) {
+        g_img_b[y * IMG_W] = g_img_orig[y * IMG_W];
+        g_img_b[y * IMG_W + (IMG_W - 1)] = g_img_orig[y * IMG_W + (IMG_W - 1)];
+    }
     uint32_t *src = g_img_a;
     uint32_t *dst = g_img_b;
 
-    for (int round = 0; round < BLUR_ROUNDS; round++) {
+    for (int round = 0; round < rounds; round++) {
         uint32_t *r0 = g_blur_row0;
         uint32_t *r1 = g_blur_row1;
         uint32_t *r2 = g_blur_row2;
@@ -327,11 +320,13 @@ static void prefix_hist_init(void) {
 }
 
 static uint64_t bench_prefix_hist_idiomatic(void) {
+    uint32_t n = (uint32_t)bench_black_box_u64(PH_N);
+    if (n > PH_N) return 0;
     uint32_t hist[256];
     memset(hist, 0, sizeof(hist));
-    uint64_t *out = (uint64_t *)malloc((size_t)PH_N * sizeof(uint64_t));
+    uint64_t *out = (uint64_t *)calloc((size_t)n, sizeof(uint64_t));
     uint64_t acc = 0;
-    for (uint32_t i = 0; i < PH_N; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         uint32_t v = g_ph_in[i];
         hist[v & 255u]++;
         acc += (uint64_t)v;
@@ -341,12 +336,14 @@ static uint64_t bench_prefix_hist_idiomatic(void) {
     for (uint32_t b = 0; b < 256u; b++) {
         hist_hash += (uint64_t)hist[b] * (uint64_t)(b * 17u + 1u);
     }
-    uint64_t res = hist_hash ^ out[PH_N - 1] ^ (out[PH_N / 2] * 31ULL);
+    uint64_t res = hist_hash ^ out[n - 1] ^ (out[n / 2] * 31ULL);
     free(out);
     return res;
 }
 
 static uint64_t bench_prefix_hist_optimized(void) {
+    uint32_t n = (uint32_t)bench_black_box_u64(PH_N);
+    if (n > PH_N) return 0;
     uint32_t h0[256], h1[256], h2[256], h3[256];
     memset(h0, 0, sizeof(h0));
     memset(h1, 0, sizeof(h1));
@@ -357,7 +354,7 @@ static uint64_t bench_prefix_hist_optimized(void) {
     uint64_t *restrict out = g_ph_out;
     __m256i vacc = _mm256_setzero_si256();
     const __m256i vzero = _mm256_setzero_si256();
-    for (uint32_t i = 0; i < PH_N; i += 4) {
+    for (uint32_t i = 0; i < n; i += 4) {
         __m128i raw = _mm_loadu_si128((const __m128i *)&inp[i]);
         uint32_t v0 = inp[i];
         uint32_t v1 = inp[i + 1];
@@ -382,7 +379,7 @@ static uint64_t bench_prefix_hist_optimized(void) {
         uint32_t c = h0[b] + h1[b] + h2[b] + h3[b];
         hist_hash += (uint64_t)c * (uint64_t)(b * 17u + 1u);
     }
-    return hist_hash ^ out[PH_N - 1] ^ (out[PH_N / 2] * 31ULL);
+    return hist_hash ^ out[n - 1] ^ (out[n / 2] * 31ULL);
 }
 
 // ============================================================================

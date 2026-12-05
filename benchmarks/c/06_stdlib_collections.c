@@ -18,68 +18,77 @@ static void hm_init(void) {
     }
 }
 
-// Idiomatic C: dynamic chaining hash table (starts small, grows)
-typedef struct HmNode { uint64_t k, v; struct HmNode *next; } HmNode;
-
+// Idiomatic C: dynamically growing open-addressed hash table (starts at cap 64, doubles on rehash)
 static uint64_t bench_hashmap_u64_idiomatic(void) {
     int n = (int)bench_black_box_u64(HM_N);
-    size_t cap = 64, len = 0;
-    HmNode **buckets = (HmNode **)calloc(cap, sizeof(HmNode *));
-    HmNode *pool = (HmNode *)malloc((size_t)n * sizeof(HmNode));
-    size_t pool_i = 0;
+    size_t cap = 64, mask = cap - 1, len = 0;
+    uint32_t shift = 58; // 64 - 6
+    uint64_t *keys = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    uint64_t *vals = (uint64_t *)malloc(cap * sizeof(uint64_t));
 
     for (int i = 0; i < n; i++) {
         if (len * 4 >= cap * 3) {
-            size_t ncap = cap * 2;
-            HmNode **nb = (HmNode **)calloc(ncap, sizeof(HmNode *));
-            for (size_t b = 0; b < cap; b++) {
-                HmNode *cur = buckets[b];
-                while (cur) {
-                    HmNode *nxt = cur->next;
-                    size_t idx = (size_t)((cur->k * 11400714819323198485ULL) >> 40) & (ncap - 1);
-                    cur->next = nb[idx];
-                    nb[idx] = cur;
-                    cur = nxt;
+            size_t ncap = cap * 2, nmask = ncap - 1;
+            uint32_t nshift = shift - 1;
+            uint64_t *nk = (uint64_t *)calloc(ncap, sizeof(uint64_t));
+            uint64_t *nv = (uint64_t *)malloc(ncap * sizeof(uint64_t));
+            for (size_t s = 0; s < cap; s++) {
+                uint64_t ck = keys[s];
+                if (ck != 0) {
+                    size_t ns = (size_t)((ck * 11400714819323198485ULL) >> nshift);
+                    while (nk[ns] != 0) ns = (ns + 1) & nmask;
+                    nk[ns] = ck;
+                    nv[ns] = vals[s];
                 }
             }
-            free(buckets); buckets = nb; cap = ncap;
+            free(keys); free(vals);
+            keys = nk; vals = nv; cap = ncap; mask = nmask; shift = nshift;
         }
         uint64_t k = g_hm_keys[i];
         uint64_t v = (uint64_t)i * 7ULL + 1ULL;
-        size_t idx = (size_t)((k * 11400714819323198485ULL) >> 40) & (cap - 1);
-        HmNode *cur = buckets[idx];
-        while (cur && cur->k != k) cur = cur->next;
-        if (cur) cur->v = v;
-        else {
-            HmNode *nd = &pool[pool_i++];
-            nd->k = k; nd->v = v; nd->next = buckets[idx];
-            buckets[idx] = nd;
-            len++;
-        }
+        size_t slot = (size_t)((k * 11400714819323198485ULL) >> shift);
+        while (keys[slot] != 0 && keys[slot] != k) slot = (slot + 1) & mask;
+        if (keys[slot] == 0) len++;
+        keys[slot] = k;
+        vals[slot] = v;
     }
     uint64_t sum = 0;
     for (int i = 0; i < n * 2; i++) {
         uint64_t k = g_hm_q1[i];
-        size_t idx = (size_t)((k * 11400714819323198485ULL) >> 40) & (cap - 1);
-        HmNode *cur = buckets[idx];
-        while (cur && cur->k != k) cur = cur->next;
-        if (cur) sum += cur->v;
+        size_t slot = (size_t)((k * 11400714819323198485ULL) >> shift);
+        while (keys[slot] != 0) {
+            if (keys[slot] == k) { sum += vals[slot]; break; }
+            slot = (slot + 1) & mask;
+        }
     }
     for (int i = 0; i < n / 2; i++) {
         uint64_t k = g_hm_keys[i * 2];
-        size_t idx = (size_t)((k * 11400714819323198485ULL) >> 40) & (cap - 1);
-        HmNode **pp = &buckets[idx];
-        while (*pp && (*pp)->k != k) pp = &(*pp)->next;
-        if (*pp) { *pp = (*pp)->next; len--; }
+        size_t slot = (size_t)((k * 11400714819323198485ULL) >> shift);
+        while (keys[slot] != 0 && keys[slot] != k) slot = (slot + 1) & mask;
+        if (keys[slot] == k) {
+            len--;
+            size_t hole = slot;
+            size_t cur = (hole + 1) & mask;
+            while (keys[cur] != 0) {
+                size_t home = (size_t)((keys[cur] * 11400714819323198485ULL) >> shift);
+                if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                    keys[hole] = keys[cur]; vals[hole] = vals[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            keys[hole] = 0;
+        }
     }
     for (int i = 0; i < n; i++) {
         uint64_t k = g_hm_keys[i];
-        size_t idx = (size_t)((k * 11400714819323198485ULL) >> 40) & (cap - 1);
-        HmNode *cur = buckets[idx];
-        while (cur && cur->k != k) cur = cur->next;
-        if (cur) sum += cur->v;
+        size_t slot = (size_t)((k * 11400714819323198485ULL) >> shift);
+        while (keys[slot] != 0) {
+            if (keys[slot] == k) { sum += vals[slot]; break; }
+            slot = (slot + 1) & mask;
+        }
     }
-    free(buckets); free(pool);
+    free(keys); free(vals);
     return sum + (uint64_t)len * 1000003ULL;
 }
 
@@ -161,76 +170,91 @@ static void str_init(void) {
     }
 }
 
-static inline uint64_t fnv8(const uint8_t *p) {
+static inline uint64_t fnv_slice(const uint8_t *p, size_t len) {
     uint64_t h = 14695981039346656037ULL;
-    for (int i = 0; i < 8; i++) h = (h ^ p[i]) * 1099511628211ULL;
+    for (size_t i = 0; i < len; i++) h = (h ^ p[i]) * 1099511628211ULL;
     return h;
 }
+
+typedef struct {
+    const uint8_t *ptr;
+    size_t len;
+    uint64_t val;
+} StrSliceSlot;
 
 static uint64_t bench_hashmap_str_idiomatic(void) {
     int n = (int)bench_black_box_u64(STR_TOKS);
     size_t cap = 16, mask = cap - 1, len = 0;
-    uint8_t *used = (uint8_t *)calloc(cap, 1);
-    uint8_t (*kbuf)[8] = (uint8_t (*)[8])malloc(cap * 8);
-    uint64_t *vals = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    StrSliceSlot *slots = (StrSliceSlot *)calloc(cap, sizeof(StrSliceSlot));
 
     for (int i = 0; i < n; i++) {
         if (len * 10 >= cap * 7) {
             size_t ncap = cap * 2, nmask = ncap - 1;
-            uint8_t *nused = (uint8_t *)calloc(ncap, 1);
-            uint8_t (*nkbuf)[8] = (uint8_t (*)[8])malloc(ncap * 8);
-            uint64_t *nvals = (uint64_t *)calloc(ncap, sizeof(uint64_t));
+            StrSliceSlot *nslots = (StrSliceSlot *)calloc(ncap, sizeof(StrSliceSlot));
             for (size_t s = 0; s < cap; s++) {
-                if (used[s]) {
-                    size_t ns = (size_t)fnv8(kbuf[s]) & nmask;
-                    while (nused[ns]) ns = (ns + 1) & nmask;
-                    nused[ns] = 1;
-                    memcpy(nkbuf[ns], kbuf[s], 8);
-                    nvals[ns] = vals[s];
+                if (slots[s].ptr != NULL) {
+                    size_t ns = (size_t)fnv_slice(slots[s].ptr, slots[s].len) & nmask;
+                    while (nslots[ns].ptr != NULL) ns = (ns + 1) & nmask;
+                    nslots[ns] = slots[s];
                 }
             }
-            free(used); free(kbuf); free(vals);
-            used = nused; kbuf = nkbuf; vals = nvals; cap = ncap; mask = nmask;
+            free(slots);
+            slots = nslots; cap = ncap; mask = nmask;
         }
         const uint8_t *k = g_str_pool + g_str_seq[i] * 8;
-        size_t slot = (size_t)fnv8(k) & mask;
-        while (used[slot] && memcmp(kbuf[slot], k, 8) != 0) slot = (slot + 1) & mask;
-        if (!used[slot]) { used[slot] = 1; memcpy(kbuf[slot], k, 8); vals[slot] = 1; len++; }
-        else vals[slot]++;
+        size_t klen = 8;
+        size_t slot = (size_t)fnv_slice(k, klen) & mask;
+        while (slots[slot].ptr != NULL &&
+               (slots[slot].len != klen || memcmp(slots[slot].ptr, k, klen) != 0)) {
+            slot = (slot + 1) & mask;
+        }
+        if (slots[slot].ptr == NULL) {
+            slots[slot].ptr = k;
+            slots[slot].len = klen;
+            slots[slot].val = 1;
+            len++;
+        } else {
+            slots[slot].val++;
+        }
     }
     uint64_t chk = 0;
     for (int i = 0; i < STR_KEYS; i++) {
         const uint8_t *k = g_str_pool + i * 8;
-        size_t slot = (size_t)fnv8(k) & mask;
-        while (used[slot] && memcmp(kbuf[slot], k, 8) != 0) slot = (slot + 1) & mask;
-        if (used[slot]) chk += vals[slot] * (uint64_t)(i + 1);
+        size_t klen = 8;
+        size_t slot = (size_t)fnv_slice(k, klen) & mask;
+        while (slots[slot].ptr != NULL &&
+               (slots[slot].len != klen || memcmp(slots[slot].ptr, k, klen) != 0)) {
+            slot = (slot + 1) & mask;
+        }
+        if (slots[slot].ptr != NULL) chk += slots[slot].val * (uint64_t)(i + 1);
     }
-    free(used); free(kbuf); free(vals);
+    free(slots);
     return chk;
 }
+
+typedef struct { uint64_t key, val; } StrPair;
 
 static uint64_t bench_hashmap_str_optimized(void) {
     int n = (int)bench_black_box_u64(STR_TOKS);
     const size_t CAP = 2048, MASK = CAP - 1;
-    uint64_t keys[2048];
-    uint64_t vals[2048];
-    memset(keys, 0, sizeof(keys));
+    StrPair tab[2048];
+    memset(tab, 0, sizeof(tab));
 
     for (int i = 0; i < n; i++) {
         uint64_t kw;
         memcpy(&kw, g_str_pool + g_str_seq[i] * 8, 8);
         size_t slot = (size_t)((kw * 11400714819323198485ULL) >> 53);
-        while (keys[slot] != 0 && keys[slot] != kw) slot = (slot + 1) & MASK;
-        if (keys[slot] == 0) { keys[slot] = kw; vals[slot] = 1; }
-        else vals[slot]++;
+        while (tab[slot].key != 0 && tab[slot].key != kw) slot = (slot + 1) & MASK;
+        if (tab[slot].key == 0) { tab[slot].key = kw; tab[slot].val = 1; }
+        else tab[slot].val++;
     }
     uint64_t chk = 0;
     for (int i = 0; i < STR_KEYS; i++) {
         uint64_t kw;
         memcpy(&kw, g_str_pool + i * 8, 8);
         size_t slot = (size_t)((kw * 11400714819323198485ULL) >> 53);
-        while (keys[slot] != 0 && keys[slot] != kw) slot = (slot + 1) & MASK;
-        if (keys[slot] == kw) chk += vals[slot] * (uint64_t)(i + 1);
+        while (tab[slot].key != 0 && tab[slot].key != kw) slot = (slot + 1) & MASK;
+        if (tab[slot].key == kw) chk += tab[slot].val * (uint64_t)(i + 1);
     }
     return chk;
 }
@@ -251,43 +275,51 @@ typedef struct {
     uint8_t leaf;
 } BtNode;
 
-static BtNode g_bt_pool[8192];
-static int32_t g_bt_alloc = 0;
-static int32_t g_bt_root = -1;
+typedef struct {
+    BtNode *pool;
+    int32_t alloc;
+    int32_t cap;
+    int32_t root;
+} BTree;
 
-static int32_t bt_new_node(uint8_t leaf) {
-    int32_t id = g_bt_alloc++;
-    g_bt_pool[id].n = 0;
-    g_bt_pool[id].leaf = leaf;
+static int32_t bt_new_node(BTree *t, uint8_t leaf) {
+    if (t->alloc == t->cap) {
+        t->cap *= 2;
+        t->pool = (BtNode *)realloc(t->pool, (size_t)t->cap * sizeof(BtNode));
+    }
+    int32_t id = t->alloc++;
+    t->pool[id].n = 0;
+    t->pool[id].leaf = leaf;
     return id;
 }
 
-static void bt_split_child(int32_t x, int i) {
-    int32_t y = g_bt_pool[x].child[i];
-    int32_t z = bt_new_node(g_bt_pool[y].leaf);
-    g_bt_pool[z].n = BT_T - 1;
+static void bt_split_child(BTree *t, int32_t x, int i) {
+    int32_t y = t->pool[x].child[i];
+    uint8_t y_leaf = t->pool[y].leaf;
+    int32_t z = bt_new_node(t, y_leaf);
+    t->pool[z].n = BT_T - 1;
     for (int j = 0; j < BT_T - 1; j++) {
-        g_bt_pool[z].keys[j] = g_bt_pool[y].keys[j + BT_T];
-        g_bt_pool[z].vals[j] = g_bt_pool[y].vals[j + BT_T];
+        t->pool[z].keys[j] = t->pool[y].keys[j + BT_T];
+        t->pool[z].vals[j] = t->pool[y].vals[j + BT_T];
     }
-    if (!g_bt_pool[y].leaf) {
-        for (int j = 0; j < BT_T; j++) g_bt_pool[z].child[j] = g_bt_pool[y].child[j + BT_T];
+    if (!y_leaf) {
+        for (int j = 0; j < BT_T; j++) t->pool[z].child[j] = t->pool[y].child[j + BT_T];
     }
-    g_bt_pool[y].n = BT_T - 1;
-    for (int j = g_bt_pool[x].n; j >= i + 1; j--) g_bt_pool[x].child[j + 1] = g_bt_pool[x].child[j];
-    g_bt_pool[x].child[i + 1] = z;
-    for (int j = g_bt_pool[x].n - 1; j >= i; j--) {
-        g_bt_pool[x].keys[j + 1] = g_bt_pool[x].keys[j];
-        g_bt_pool[x].vals[j + 1] = g_bt_pool[x].vals[j];
+    t->pool[y].n = BT_T - 1;
+    for (int j = t->pool[x].n; j >= i + 1; j--) t->pool[x].child[j + 1] = t->pool[x].child[j];
+    t->pool[x].child[i + 1] = z;
+    for (int j = t->pool[x].n - 1; j >= i; j--) {
+        t->pool[x].keys[j + 1] = t->pool[x].keys[j];
+        t->pool[x].vals[j + 1] = t->pool[x].vals[j];
     }
-    g_bt_pool[x].keys[i] = g_bt_pool[y].keys[BT_T - 1];
-    g_bt_pool[x].vals[i] = g_bt_pool[y].vals[BT_T - 1];
-    g_bt_pool[x].n++;
+    t->pool[x].keys[i] = t->pool[y].keys[BT_T - 1];
+    t->pool[x].vals[i] = t->pool[y].vals[BT_T - 1];
+    t->pool[x].n++;
 }
 
-static void bt_insert_nonfull(int32_t x, uint64_t k, uint64_t v) {
+static void bt_insert_nonfull(BTree *t, int32_t x, uint64_t k, uint64_t v) {
     while (1) {
-        BtNode *nx = &g_bt_pool[x];
+        BtNode *nx = &t->pool[x];
         int i = nx->n - 1;
         if (nx->leaf) {
             while (i >= 0 && k < nx->keys[i]) i--;
@@ -303,9 +335,9 @@ static void bt_insert_nonfull(int32_t x, uint64_t k, uint64_t v) {
             while (i >= 0 && k < nx->keys[i]) i--;
             if (i >= 0 && nx->keys[i] == k) { nx->vals[i] = v; return; }
             int cidx = i + 1;
-            if (g_bt_pool[nx->child[cidx]].n == BT_MAX_K) {
-                bt_split_child(x, cidx);
-                nx = &g_bt_pool[x];
+            if (t->pool[nx->child[cidx]].n == BT_MAX_K) {
+                bt_split_child(t, x, cidx);
+                nx = &t->pool[x];
                 if (k == nx->keys[cidx]) { nx->vals[cidx] = v; return; }
                 if (k > nx->keys[cidx]) cidx++;
             }
@@ -314,20 +346,20 @@ static void bt_insert_nonfull(int32_t x, uint64_t k, uint64_t v) {
     }
 }
 
-static void bt_insert(uint64_t k, uint64_t v) {
-    if (g_bt_pool[g_bt_root].n == BT_MAX_K) {
-        int32_t s = bt_new_node(0);
-        g_bt_pool[s].child[0] = g_bt_root;
-        g_bt_root = s;
-        bt_split_child(s, 0);
+static void bt_insert(BTree *t, uint64_t k, uint64_t v) {
+    if (t->pool[t->root].n == BT_MAX_K) {
+        int32_t s = bt_new_node(t, 0);
+        t->pool[s].child[0] = t->root;
+        t->root = s;
+        bt_split_child(t, s, 0);
     }
-    bt_insert_nonfull(g_bt_root, k, v);
+    bt_insert_nonfull(t, t->root, k, v);
 }
 
-static uint64_t bt_get(uint64_t k) {
-    int32_t x = g_bt_root;
+static uint64_t bt_get(const BTree *t, uint64_t k) {
+    int32_t x = t->root;
     while (1) {
-        const BtNode *nx = &g_bt_pool[x];
+        const BtNode *nx = &t->pool[x];
         int lo = 0, hi = nx->n;
         while (lo < hi) {
             int m = (lo + hi) >> 1;
@@ -339,115 +371,115 @@ static uint64_t bt_get(uint64_t k) {
     }
 }
 
-static void bt_delete(int32_t x, uint64_t k);
-static void bt_merge(int32_t x, int idx) {
-    int32_t c = g_bt_pool[x].child[idx];
-    int32_t s = g_bt_pool[x].child[idx + 1];
-    g_bt_pool[c].keys[BT_T - 1] = g_bt_pool[x].keys[idx];
-    g_bt_pool[c].vals[BT_T - 1] = g_bt_pool[x].vals[idx];
-    for (int i = 0; i < g_bt_pool[s].n; i++) {
-        g_bt_pool[c].keys[i + BT_T] = g_bt_pool[s].keys[i];
-        g_bt_pool[c].vals[i + BT_T] = g_bt_pool[s].vals[i];
+static void bt_delete(BTree *t, int32_t x, uint64_t k);
+static void bt_merge(BTree *t, int32_t x, int idx) {
+    int32_t c = t->pool[x].child[idx];
+    int32_t s = t->pool[x].child[idx + 1];
+    t->pool[c].keys[BT_T - 1] = t->pool[x].keys[idx];
+    t->pool[c].vals[BT_T - 1] = t->pool[x].vals[idx];
+    for (int i = 0; i < t->pool[s].n; i++) {
+        t->pool[c].keys[i + BT_T] = t->pool[s].keys[i];
+        t->pool[c].vals[i + BT_T] = t->pool[s].vals[i];
     }
-    if (!g_bt_pool[c].leaf) {
-        for (int i = 0; i <= g_bt_pool[s].n; i++) g_bt_pool[c].child[i + BT_T] = g_bt_pool[s].child[i];
+    if (!t->pool[c].leaf) {
+        for (int i = 0; i <= t->pool[s].n; i++) t->pool[c].child[i + BT_T] = t->pool[s].child[i];
     }
-    for (int i = idx + 1; i < g_bt_pool[x].n; i++) {
-        g_bt_pool[x].keys[i - 1] = g_bt_pool[x].keys[i];
-        g_bt_pool[x].vals[i - 1] = g_bt_pool[x].vals[i];
+    for (int i = idx + 1; i < t->pool[x].n; i++) {
+        t->pool[x].keys[i - 1] = t->pool[x].keys[i];
+        t->pool[x].vals[i - 1] = t->pool[x].vals[i];
     }
-    for (int i = idx + 2; i <= g_bt_pool[x].n; i++) g_bt_pool[x].child[i - 1] = g_bt_pool[x].child[i];
-    g_bt_pool[c].n += g_bt_pool[s].n + 1;
-    g_bt_pool[x].n--;
+    for (int i = idx + 2; i <= t->pool[x].n; i++) t->pool[x].child[i - 1] = t->pool[x].child[i];
+    t->pool[c].n += t->pool[s].n + 1;
+    t->pool[x].n--;
 }
 
-static void bt_fill(int32_t x, int idx) {
-    if (idx != 0 && g_bt_pool[g_bt_pool[x].child[idx - 1]].n >= BT_T) {
-        int32_t c = g_bt_pool[x].child[idx], s = g_bt_pool[x].child[idx - 1];
-        for (int i = g_bt_pool[c].n - 1; i >= 0; i--) {
-            g_bt_pool[c].keys[i + 1] = g_bt_pool[c].keys[i]; g_bt_pool[c].vals[i + 1] = g_bt_pool[c].vals[i];
+static void bt_fill(BTree *t, int32_t x, int idx) {
+    if (idx != 0 && t->pool[t->pool[x].child[idx - 1]].n >= BT_T) {
+        int32_t c = t->pool[x].child[idx], s = t->pool[x].child[idx - 1];
+        for (int i = t->pool[c].n - 1; i >= 0; i--) {
+            t->pool[c].keys[i + 1] = t->pool[c].keys[i]; t->pool[c].vals[i + 1] = t->pool[c].vals[i];
         }
-        if (!g_bt_pool[c].leaf) {
-            for (int i = g_bt_pool[c].n; i >= 0; i--) g_bt_pool[c].child[i + 1] = g_bt_pool[c].child[i];
-            g_bt_pool[c].child[0] = g_bt_pool[s].child[g_bt_pool[s].n];
+        if (!t->pool[c].leaf) {
+            for (int i = t->pool[c].n; i >= 0; i--) t->pool[c].child[i + 1] = t->pool[c].child[i];
+            t->pool[c].child[0] = t->pool[s].child[t->pool[s].n];
         }
-        g_bt_pool[c].keys[0] = g_bt_pool[x].keys[idx - 1]; g_bt_pool[c].vals[0] = g_bt_pool[x].vals[idx - 1];
-        g_bt_pool[x].keys[idx - 1] = g_bt_pool[s].keys[g_bt_pool[s].n - 1];
-        g_bt_pool[x].vals[idx - 1] = g_bt_pool[s].vals[g_bt_pool[s].n - 1];
-        g_bt_pool[c].n++; g_bt_pool[s].n--;
-    } else if (idx != g_bt_pool[x].n && g_bt_pool[g_bt_pool[x].child[idx + 1]].n >= BT_T) {
-        int32_t c = g_bt_pool[x].child[idx], s = g_bt_pool[x].child[idx + 1];
-        g_bt_pool[c].keys[g_bt_pool[c].n] = g_bt_pool[x].keys[idx];
-        g_bt_pool[c].vals[g_bt_pool[c].n] = g_bt_pool[x].vals[idx];
-        if (!g_bt_pool[c].leaf) g_bt_pool[c].child[g_bt_pool[c].n + 1] = g_bt_pool[s].child[0];
-        g_bt_pool[x].keys[idx] = g_bt_pool[s].keys[0]; g_bt_pool[x].vals[idx] = g_bt_pool[s].vals[0];
-        for (int i = 1; i < g_bt_pool[s].n; i++) {
-            g_bt_pool[s].keys[i - 1] = g_bt_pool[s].keys[i]; g_bt_pool[s].vals[i - 1] = g_bt_pool[s].vals[i];
+        t->pool[c].keys[0] = t->pool[x].keys[idx - 1]; t->pool[c].vals[0] = t->pool[x].vals[idx - 1];
+        t->pool[x].keys[idx - 1] = t->pool[s].keys[t->pool[s].n - 1];
+        t->pool[x].vals[idx - 1] = t->pool[s].vals[t->pool[s].n - 1];
+        t->pool[c].n++; t->pool[s].n--;
+    } else if (idx != t->pool[x].n && t->pool[t->pool[x].child[idx + 1]].n >= BT_T) {
+        int32_t c = t->pool[x].child[idx], s = t->pool[x].child[idx + 1];
+        t->pool[c].keys[t->pool[c].n] = t->pool[x].keys[idx];
+        t->pool[c].vals[t->pool[c].n] = t->pool[x].vals[idx];
+        if (!t->pool[c].leaf) t->pool[c].child[t->pool[c].n + 1] = t->pool[s].child[0];
+        t->pool[x].keys[idx] = t->pool[s].keys[0]; t->pool[x].vals[idx] = t->pool[s].vals[0];
+        for (int i = 1; i < t->pool[s].n; i++) {
+            t->pool[s].keys[i - 1] = t->pool[s].keys[i]; t->pool[s].vals[i - 1] = t->pool[s].vals[i];
         }
-        if (!g_bt_pool[s].leaf) {
-            for (int i = 1; i <= g_bt_pool[s].n; i++) g_bt_pool[s].child[i - 1] = g_bt_pool[s].child[i];
+        if (!t->pool[s].leaf) {
+            for (int i = 1; i <= t->pool[s].n; i++) t->pool[s].child[i - 1] = t->pool[s].child[i];
         }
-        g_bt_pool[c].n++; g_bt_pool[s].n--;
+        t->pool[c].n++; t->pool[s].n--;
     } else {
-        if (idx != g_bt_pool[x].n) bt_merge(x, idx);
-        else bt_merge(x, idx - 1);
+        if (idx != t->pool[x].n) bt_merge(t, x, idx);
+        else bt_merge(t, x, idx - 1);
     }
 }
 
-static void bt_delete(int32_t x, uint64_t k) {
+static void bt_delete(BTree *t, int32_t x, uint64_t k) {
     int idx = 0;
-    while (idx < g_bt_pool[x].n && g_bt_pool[x].keys[idx] < k) idx++;
-    if (idx < g_bt_pool[x].n && g_bt_pool[x].keys[idx] == k) {
-        if (g_bt_pool[x].leaf) {
-            for (int i = idx + 1; i < g_bt_pool[x].n; i++) {
-                g_bt_pool[x].keys[i - 1] = g_bt_pool[x].keys[i];
-                g_bt_pool[x].vals[i - 1] = g_bt_pool[x].vals[i];
+    while (idx < t->pool[x].n && t->pool[x].keys[idx] < k) idx++;
+    if (idx < t->pool[x].n && t->pool[x].keys[idx] == k) {
+        if (t->pool[x].leaf) {
+            for (int i = idx + 1; i < t->pool[x].n; i++) {
+                t->pool[x].keys[i - 1] = t->pool[x].keys[i];
+                t->pool[x].vals[i - 1] = t->pool[x].vals[i];
             }
-            g_bt_pool[x].n--;
+            t->pool[x].n--;
         } else {
-            int32_t lc = g_bt_pool[x].child[idx], rc = g_bt_pool[x].child[idx + 1];
-            if (g_bt_pool[lc].n >= BT_T) {
+            int32_t lc = t->pool[x].child[idx], rc = t->pool[x].child[idx + 1];
+            if (t->pool[lc].n >= BT_T) {
                 int32_t cur = lc;
-                while (!g_bt_pool[cur].leaf) cur = g_bt_pool[cur].child[g_bt_pool[cur].n];
-                uint64_t pk = g_bt_pool[cur].keys[g_bt_pool[cur].n - 1];
-                uint64_t pv = g_bt_pool[cur].vals[g_bt_pool[cur].n - 1];
-                g_bt_pool[x].keys[idx] = pk; g_bt_pool[x].vals[idx] = pv;
-                bt_delete(lc, pk);
-            } else if (g_bt_pool[rc].n >= BT_T) {
+                while (!t->pool[cur].leaf) cur = t->pool[cur].child[t->pool[cur].n];
+                uint64_t pk = t->pool[cur].keys[t->pool[cur].n - 1];
+                uint64_t pv = t->pool[cur].vals[t->pool[cur].n - 1];
+                t->pool[x].keys[idx] = pk; t->pool[x].vals[idx] = pv;
+                bt_delete(t, lc, pk);
+            } else if (t->pool[rc].n >= BT_T) {
                 int32_t cur = rc;
-                while (!g_bt_pool[cur].leaf) cur = g_bt_pool[cur].child[0];
-                uint64_t sk = g_bt_pool[cur].keys[0], sv = g_bt_pool[cur].vals[0];
-                g_bt_pool[x].keys[idx] = sk; g_bt_pool[x].vals[idx] = sv;
-                bt_delete(rc, sk);
+                while (!t->pool[cur].leaf) cur = t->pool[cur].child[0];
+                uint64_t sk = t->pool[cur].keys[0], sv = t->pool[cur].vals[0];
+                t->pool[x].keys[idx] = sk; t->pool[x].vals[idx] = sv;
+                bt_delete(t, rc, sk);
             } else {
-                bt_merge(x, idx);
-                bt_delete(lc, k);
+                bt_merge(t, x, idx);
+                bt_delete(t, lc, k);
             }
         }
     } else {
-        if (g_bt_pool[x].leaf) return;
-        int flag = (idx == g_bt_pool[x].n);
-        if (g_bt_pool[g_bt_pool[x].child[idx]].n < BT_T) bt_fill(x, idx);
-        if (flag && idx > g_bt_pool[x].n) bt_delete(g_bt_pool[x].child[idx - 1], k);
-        else bt_delete(g_bt_pool[x].child[idx], k);
+        if (t->pool[x].leaf) return;
+        int flag = (idx == t->pool[x].n);
+        if (t->pool[t->pool[x].child[idx]].n < BT_T) bt_fill(t, x, idx);
+        if (flag && idx > t->pool[x].n) bt_delete(t, t->pool[x].child[idx - 1], k);
+        else bt_delete(t, t->pool[x].child[idx], k);
     }
 }
 
-static uint64_t bt_pop_min(void) {
-    int32_t cur = g_bt_root;
-    while (!g_bt_pool[cur].leaf) cur = g_bt_pool[cur].child[0];
-    uint64_t k = g_bt_pool[cur].keys[0];
-    bt_delete(g_bt_root, k);
-    if (g_bt_pool[g_bt_root].n == 0 && !g_bt_pool[g_bt_root].leaf) g_bt_root = g_bt_pool[g_bt_root].child[0];
+static uint64_t bt_pop_min(BTree *t) {
+    int32_t cur = t->root;
+    while (!t->pool[cur].leaf) cur = t->pool[cur].child[0];
+    uint64_t k = t->pool[cur].keys[0];
+    bt_delete(t, t->root, k);
+    if (t->pool[t->root].n == 0 && !t->pool[t->root].leaf) t->root = t->pool[t->root].child[0];
     return k;
 }
 
-static uint64_t bt_pop_max(void) {
-    int32_t cur = g_bt_root;
-    while (!g_bt_pool[cur].leaf) cur = g_bt_pool[cur].child[g_bt_pool[cur].n];
-    uint64_t k = g_bt_pool[cur].keys[g_bt_pool[cur].n - 1];
-    bt_delete(g_bt_root, k);
-    if (g_bt_pool[g_bt_root].n == 0 && !g_bt_pool[g_bt_root].leaf) g_bt_root = g_bt_pool[g_bt_root].child[0];
+static uint64_t bt_pop_max(BTree *t) {
+    int32_t cur = t->root;
+    while (!t->pool[cur].leaf) cur = t->pool[cur].child[t->pool[cur].n];
+    uint64_t k = t->pool[cur].keys[t->pool[cur].n - 1];
+    bt_delete(t, t->root, k);
+    if (t->pool[t->root].n == 0 && !t->pool[t->root].leaf) t->root = t->pool[t->root].child[0];
     return k;
 }
 
@@ -458,16 +490,20 @@ static void bt_init_keys(void) {
 
 static uint64_t bench_btree_stdlib(void) {
     int n = (int)bench_black_box_u64(BT_N);
-    g_bt_alloc = 0;
-    g_bt_root = bt_new_node(1);
-    for (int i = 0; i < n; i++) bt_insert(g_bt_keys[i], (uint64_t)i * 3ULL + 1ULL);
+    BTree t;
+    t.cap = 64;
+    t.alloc = 0;
+    t.pool = (BtNode *)malloc((size_t)t.cap * sizeof(BtNode));
+    t.root = bt_new_node(&t, 1);
+    for (int i = 0; i < n; i++) bt_insert(&t, g_bt_keys[i], (uint64_t)i * 3ULL + 1ULL);
     uint64_t lsum = 0;
-    for (int i = 0; i < n; i++) lsum += bt_get(g_bt_keys[(i * 17) % n]);
+    for (int i = 0; i < n; i++) lsum += bt_get(&t, g_bt_keys[(i * 17) % n]);
     uint64_t pmin = 0, pmax = 0;
     for (int i = 0; i < 2000; i++) {
-        pmin ^= bt_pop_min();
-        pmax ^= bt_pop_max();
+        pmin ^= bt_pop_min(&t);
+        pmax ^= bt_pop_max(&t);
     }
+    free(t.pool);
     return lsum ^ (pmin * 31ULL) ^ (pmax * 131ULL);
 }
 
@@ -495,9 +531,10 @@ static uint64_t bench_bitset_idiomatic(void) {
     uint64_t c[BS_WORDS];
     uint64_t pop_sum = 0, idx_sum = 0;
     for (int r = 0; r < rounds; r++) {
+        uint64_t rmask = (uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL;
         for (int w = 0; w < BS_WORDS; w++) c[w] = g_bs_a[w] | g_bs_b[w];
         for (int w = 0; w < BS_WORDS; w++) c[w] ^= g_bs_a[w];
-        for (int w = 0; w < BS_WORDS; w++) c[w] &= g_bs_b[w];
+        for (int w = 0; w < BS_WORDS; w++) c[w] &= (g_bs_b[w] & rmask);
         for (int w = 0; w < BS_WORDS; w++) {
             uint64_t x = c[w];
             if (x) {
@@ -513,25 +550,26 @@ static uint64_t bench_bitset_idiomatic(void) {
 static uint64_t bench_bitset_optimized(void) {
     int rounds = (int)bench_black_box_u64(40);
     __attribute__((aligned(32))) uint64_t c[BS_WORDS];
-    uint64_t pop_sum = 0, idx_sum = 0;
+    uint64_t acc = 0;
     for (int r = 0; r < rounds; r++) {
+        uint64_t rmask = (uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL;
+        __m256i vrmask = _mm256_set1_epi64x((long long)rmask);
         for (int w = 0; w < BS_WORDS; w += 4) {
             __m256i va = _mm256_loadu_si256((const __m256i *)(g_bs_a + w));
             __m256i vb = _mm256_loadu_si256((const __m256i *)(g_bs_b + w));
-            __m256i vc = _mm256_and_si256(_mm256_xor_si256(_mm256_or_si256(va, vb), va), vb);
+            __m256i vc = _mm256_andnot_si256(va, _mm256_and_si256(vb, vrmask));
             _mm256_store_si256((__m256i *)(c + w), vc);
-        }
-        for (int w = 0; w < BS_WORDS; w++) {
-            uint64_t x = c[w];
-            pop_sum += (uint64_t)__builtin_popcountll(x);
-            uint64_t base = (uint64_t)w * 64ULL;
-            while (x) {
-                idx_sum += base + (uint64_t)__builtin_ctzll(x);
-                x &= x - 1;
+            uint64_t x0 = c[w], x1 = c[w + 1], x2 = c[w + 2], x3 = c[w + 3];
+            if ((x0 | x1 | x2 | x3) != 0) {
+                uint64_t base0 = 1000003ULL + (uint64_t)w * 64ULL;
+                while (x0) { acc += base0 + (uint64_t)__builtin_ctzll(x0); x0 &= x0 - 1; }
+                while (x1) { acc += base0 + 64ULL + (uint64_t)__builtin_ctzll(x1); x1 &= x1 - 1; }
+                while (x2) { acc += base0 + 128ULL + (uint64_t)__builtin_ctzll(x2); x2 &= x2 - 1; }
+                while (x3) { acc += base0 + 192ULL + (uint64_t)__builtin_ctzll(x3); x3 &= x3 - 1; }
             }
         }
     }
-    return pop_sum * 1000003ULL + idx_sum;
+    return acc;
 }
 
 // ============================================================================
@@ -552,14 +590,14 @@ static void lru_init_ops(void) {
 
 static uint64_t bench_lru_stdlib(void) {
     int ops = (int)bench_black_box_u64(LRU_OPS);
-    // General arbitrary-U64 hash-indexed LRU cache (4096 buckets, backward-shift delete) + intrusive DLL
     const uint32_t HCAP = 4096, HMASK = HCAP - 1;
-    uint64_t hkey[4096];
-    int32_t hnode[4096];
-    // Bucket occupancy lives in the node index so every uint64_t key is usable.
+    uint64_t *hkey = (uint64_t *)malloc(HCAP * sizeof(uint64_t));
+    int32_t *hnode = (int32_t *)malloc(HCAP * sizeof(int32_t));
     for (uint32_t i = 0; i < HCAP; ++i) hnode[i] = -1;
-    uint64_t nkey[LRU_CAP], nval[LRU_CAP];
-    int32_t prev[LRU_CAP], next[LRU_CAP];
+    uint64_t *nkey = (uint64_t *)malloc(LRU_CAP * sizeof(uint64_t));
+    uint64_t *nval = (uint64_t *)malloc(LRU_CAP * sizeof(uint64_t));
+    int32_t *prev = (int32_t *)malloc(LRU_CAP * sizeof(int32_t));
+    int32_t *next = (int32_t *)malloc(LRU_CAP * sizeof(int32_t));
     int32_t head = -1, tail = -1, used = 0;
     uint64_t hit_sum = 0, hits = 0, misses = 0;
 
@@ -605,7 +643,6 @@ static uint64_t bench_lru_stdlib(void) {
                 }
                 tail = prev[slot];
                 if (tail >= 0) next[tail] = -1;
-                // Re-probe insertion bucket since backward-shift may have moved buckets
                 b = (uint32_t)((k * 11400714819323198485ULL) >> 52);
                 while (hnode[b] >= 0) b = (b + 1) & HMASK;
             }
@@ -618,6 +655,7 @@ static uint64_t bench_lru_stdlib(void) {
             head = slot;
         }
     }
+    free(hkey); free(hnode); free(nkey); free(nval); free(prev); free(next);
     return hit_sum ^ (hits * 1000003ULL) ^ (misses * 131ULL);
 }
 
@@ -642,7 +680,7 @@ static void fw_init_ops(void) {
 
 static uint64_t bench_fenwick_stdlib(void) {
     int ops = (int)bench_black_box_u64(FW_OPS);
-    static int64_t bit[FW_N + 1];
+    int64_t bit[FW_N + 1];
     memset(bit, 0, sizeof(bit));
     int64_t total = 0;
     for (int i = 0; i < ops; i++) {

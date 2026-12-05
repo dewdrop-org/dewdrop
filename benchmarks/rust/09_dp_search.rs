@@ -54,50 +54,51 @@ fn bench_knapsack_idiomatic(wt: &[u32], val: &[u32]) -> u64 {
 }
 
 fn bench_knapsack_optimized(wt: &[u32], val: &[u32], dp: &mut [u32]) -> u64 {
+    use std::arch::x86_64::*;
+
     let w_cap = black_box(KS_W);
     let wt = black_box(wt);
     let val = black_box(val);
     dp[0] = 0;
     let mut cur_max = 0usize;
+    let dp_ptr = dp.as_mut_ptr();
     unsafe {
         for i in 0..KS_N {
             let wi = *wt.get_unchecked(i) as usize;
             let vi = *val.get_unchecked(i);
             if cur_max < w_cap {
                 let next_max = (cur_max + wi).min(w_cap);
-                let fill_v = *dp.get_unchecked(cur_max);
+                let fill_v = *dp_ptr.add(cur_max);
                 for u in (cur_max + 1)..=next_max {
-                    *dp.get_unchecked_mut(u) = fill_v;
+                    *dp_ptr.add(u) = fill_v;
                 }
                 cur_max = next_max;
             }
             let mut w = cur_max;
-            if wi >= 4 {
-                let stop = wi + 3;
+            if wi >= 8 {
+                let vval = _mm256_set1_epi32(vi as i32);
+                let stop = wi + 7;
                 while w >= stop {
-                    let c0 = *dp.get_unchecked(w - wi) + vi;
-                    if c0 > *dp.get_unchecked(w) { *dp.get_unchecked_mut(w) = c0; }
-                    let c1 = *dp.get_unchecked(w - 1 - wi) + vi;
-                    if c1 > *dp.get_unchecked(w - 1) { *dp.get_unchecked_mut(w - 1) = c1; }
-                    let c2 = *dp.get_unchecked(w - 2 - wi) + vi;
-                    if c2 > *dp.get_unchecked(w - 2) { *dp.get_unchecked_mut(w - 2) = c2; }
-                    let c3 = *dp.get_unchecked(w - 3 - wi) + vi;
-                    if c3 > *dp.get_unchecked(w - 3) { *dp.get_unchecked_mut(w - 3) = c3; }
-                    w -= 4;
+                    let base = w - 7;
+                    let prev = _mm256_loadu_si256(dp_ptr.add(base - wi) as *const __m256i);
+                    let cur = _mm256_loadu_si256(dp_ptr.add(base) as *const __m256i);
+                    let cand = _mm256_add_epi32(prev, vval);
+                    _mm256_storeu_si256(dp_ptr.add(base) as *mut __m256i, _mm256_max_epu32(cur, cand));
+                    w -= 8;
                 }
             }
             while w >= wi {
-                let cand = *dp.get_unchecked(w - wi) + vi;
-                if cand > *dp.get_unchecked(w) {
-                    *dp.get_unchecked_mut(w) = cand;
+                let cand = *dp_ptr.add(w - wi) + vi;
+                if cand > *dp_ptr.add(w) {
+                    *dp_ptr.add(w) = cand;
                 }
                 w -= 1;
             }
         }
         if cur_max < w_cap {
-            let fill_v = *dp.get_unchecked(cur_max);
+            let fill_v = *dp_ptr.add(cur_max);
             for u in (cur_max + 1)..=w_cap {
-                *dp.get_unchecked_mut(u) = fill_v;
+                *dp_ptr.add(u) = fill_v;
             }
         }
     }
@@ -227,29 +228,61 @@ fn bench_nqueens_idiomatic() -> u64 {
     nq_idiom_rec(0, n, &mut col, &mut d1, &mut d2)
 }
 
-fn nq_opt_rec(all: u32, cols: u32, d1: u32, d2: u32) -> u64 {
+#[inline(always)]
+fn nq_leaf3(all: u32, cols: u32, d1: u32, d2: u32, mut avail: u32) -> u64 {
+    let mut count = 0u64;
+    while avail != 0 {
+        let b0 = avail & avail.wrapping_neg();
+        avail ^= b0;
+        let c1 = cols | b0;
+        let d11 = (d1 | b0) << 1;
+        let d21 = (d2 | b0) >> 1;
+        let mut a1 = all & !(c1 | d11 | d21);
+        while a1 != 0 {
+            let b1 = a1 & a1.wrapping_neg();
+            a1 ^= b1;
+            let last_avail = all & !((c1 | b1) | ((d11 | b1) << 1) | ((d21 | b1) >> 1));
+            count += (last_avail.wrapping_neg() >> 31) as u64;
+        }
+    }
+    count
+}
+
+fn nq_opt_rec(all: u32, cols: u32, d1: u32, d2: u32, rem: u32) -> u64 {
     let mut avail = all & !(cols | d1 | d2);
+    if rem == 3 {
+        return nq_leaf3(all, cols, d1, d2, avail);
+    }
     let mut count = 0u64;
     while avail != 0 {
         let bit = avail & avail.wrapping_neg();
         avail ^= bit;
-        let nc = cols | bit;
-        if nc == all {
-            count += 1;
-        } else {
-            count += nq_opt_rec(all, nc, (d1 | bit) << 1, (d2 | bit) >> 1);
-        }
+        count += nq_opt_rec(all, cols | bit, (d1 | bit) << 1, (d2 | bit) >> 1, rem - 1);
     }
     count
 }
 
 fn bench_nqueens_optimized() -> u64 {
     let n = black_box(NQ_N as u32);
-    let all = (1u32 << n) - 1;
-    if all == 0 {
+    if n <= 1 {
         return 1;
     }
-    nq_opt_rec(all, 0, 0, 0)
+    if n <= 3 {
+        return 0;
+    }
+    let all = (1u32 << n) - 1;
+    let half = n >> 1;
+    let mut total = 0u64;
+    for c in 0..half {
+        let bit = 1u32 << c;
+        total += nq_opt_rec(all, bit, bit << 1, bit >> 1, n - 1);
+    }
+    total <<= 1;
+    if (n & 1) != 0 {
+        let bit = 1u32 << half;
+        total += nq_opt_rec(all, bit, bit << 1, bit >> 1, n - 1);
+    }
+    total
 }
 
 // ============================================================================

@@ -14,59 +14,72 @@ fn make_data_buf(out: u8[>..]&) {
     }
 }
 
-fn init_crc_tables(t0: u32[256]&, t1: u32[256]&, t2: u32[256]&, t3: u32[256]&) {
+fn init_crc_tables(tbl: u32[4096]&) {
     for b in 256 {
         var c = b as! u32;
         for k in 8 {
             if (c & 1) != 0 { c = (c >> 1) ^ 0xEDB88320; }
             else { c = c >> 1; }
         }
-        t0[b] = c;
+        tbl[b] = c;
     }
-    for b in 256 {
-        let c0 = t0[b];
-        let c1 = (c0 >> 8) ^ t0[(c0 & 255) as! i64];
-        let c2 = (c1 >> 8) ^ t0[(c1 & 255) as! i64];
-        let c3 = (c2 >> 8) ^ t0[(c2 & 255) as! i64];
-        t1[b] = c1;
-        t2[b] = c2;
-        t3[b] = c3;
+    for s in 1..16 {
+        let prev_off = (s - 1) * 256;
+        let cur_off = s * 256;
+        for b in 256 {
+            let c = tbl[prev_off + b];
+            tbl[cur_off + b] = (c >> 8) ^ tbl[(c & 255) as! i64];
+        }
     }
 }
 
 // ============================================================================
-// 1. IEEE CRC-32 (1 MiB buffer: 1-byte LUT vs Slicing-by-4)
+// 1. IEEE CRC-32 (1 MiB buffer: 1-byte LUT vs Slicing-by-16)
 // ============================================================================
-fn bench_crc32_idiomatic(buf: const u8[:], t0: const u32[256]&) -> u64 {
+fn bench_crc32_idiomatic(buf: const u8[:], tbl: const u32[4096]&) -> u64 {
     let n = buf.len;
     var crc: u32 = 0xFFFFFFFF;
     for i in n {
         let idx = ((crc ^ buf[i]) & 255) as! i64;
-        crc = (crc >> 8) ^ t0[idx];
+        crc = (crc >> 8) ^ tbl[idx];
     }
     return crc ^ 0xFFFFFFFF;
 }
 
-checkfree fn bench_crc32_optimized(
-    buf: const u8[:], t0: const u32[256]&, t1: const u32[256]&,
-    t2: const u32[256]&, t3: const u32[256]&
-) -> u64 {
+checkfree fn bench_crc32_optimized(buf: const u8[:], tbl: const u32[4096]&) -> u64 {
     let n = buf.len;
     var crc: u32 = 0xFFFFFFFF;
     var i = 0;
-    while i + 4 <= n {
-        let w: u32 = buf[i] | ((buf[i + 1] as u32) << 8) |
-                     ((buf[i + 2] as u32) << 16) | ((buf[i + 3] as u32) << 24);
-        crc ^= w;
-        crc = t3[(crc & 255) as! i64] ^
-              t2[((crc >> 8) & 255) as! i64] ^
-              t1[((crc >> 16) & 255) as! i64] ^
-              t0[(crc >> 24) as! i64];
-        i += 4;
+    while i + 16 <= n {
+        let w0: u32 = (buf[i] | ((buf[i + 1] as u32) << 8) |
+                       ((buf[i + 2] as u32) << 16) | ((buf[i + 3] as u32) << 24)) ^ crc;
+        let w1: u32 = buf[i + 4] | ((buf[i + 5] as u32) << 8) |
+                      ((buf[i + 6] as u32) << 16) | ((buf[i + 7] as u32) << 24);
+        let w2: u32 = buf[i + 8] | ((buf[i + 9] as u32) << 8) |
+                      ((buf[i + 10] as u32) << 16) | ((buf[i + 11] as u32) << 24);
+        let w3: u32 = buf[i + 12] | ((buf[i + 13] as u32) << 8) |
+                      ((buf[i + 14] as u32) << 16) | ((buf[i + 15] as u32) << 24);
+        crc = tbl[3840 + ((w0 & 255) as! i64)] ^
+              tbl[3584 + (((w0 >> 8) & 255) as! i64)] ^
+              tbl[3328 + (((w0 >> 16) & 255) as! i64)] ^
+              tbl[3072 + ((w0 >> 24) as! i64)] ^
+              tbl[2816 + ((w1 & 255) as! i64)] ^
+              tbl[2560 + (((w1 >> 8) & 255) as! i64)] ^
+              tbl[2304 + (((w1 >> 16) & 255) as! i64)] ^
+              tbl[2048 + ((w1 >> 24) as! i64)] ^
+              tbl[1792 + ((w2 & 255) as! i64)] ^
+              tbl[1536 + (((w2 >> 8) & 255) as! i64)] ^
+              tbl[1280 + (((w2 >> 16) & 255) as! i64)] ^
+              tbl[1024 + ((w2 >> 24) as! i64)] ^
+              tbl[768 + ((w3 & 255) as! i64)] ^
+              tbl[512 + (((w3 >> 8) & 255) as! i64)] ^
+              tbl[256 + (((w3 >> 16) & 255) as! i64)] ^
+              tbl[(w3 >> 24) as! i64];
+        i += 16;
     }
     while i < n {
         let idx = ((crc ^ buf[i]) & 255) as! i64;
-        crc = (crc >> 8) ^ t0[idx];
+        crc = (crc >> 8) ^ tbl[idx];
         i += 1;
     }
     return crc ^ 0xFFFFFFFF;
@@ -92,12 +105,11 @@ checkfree inline fn xxh_merge_round(acc: u64, val: u64) -> u64 {
     return (acc ^ v) * XXH_P1 + XXH_P4;
 }
 
-fn load_le64_bytes(buf: const u8[:], off: i64) -> u64 {
-    var v: u64 = 0;
-    for k in 8 {
-        v |= (buf[off + k] as u64) << ((k * 8) as! u64);
-    }
-    return v;
+inline fn load_le64_bytes(buf: const u8[:], off: i64) -> u64 {
+    return (buf[off] as u64) | ((buf[off + 1] as u64) << 8) |
+           ((buf[off + 2] as u64) << 16) | ((buf[off + 3] as u64) << 24) |
+           ((buf[off + 4] as u64) << 32) | ((buf[off + 5] as u64) << 40) |
+           ((buf[off + 6] as u64) << 48) | ((buf[off + 7] as u64) << 56);
 }
 
 checkfree inline fn load_le64_fast(buf: const u8[:], off: i64) -> u64 {
@@ -294,6 +306,12 @@ fn bench_varint_optimized(vals: const u64[:], enc: u8[:]) -> u64 {
             enc[pos] = (((val as! u32) & 127) | (cont << 7)) as! u8;
             enc[pos + 1] = hi as! u8;
             pos += 1 + (cont as! i64);
+        } else if val < 2097152 {
+            let v32 = val as! u32;
+            enc[pos] = ((v32 & 127) | 128) as! u8;
+            enc[pos + 1] = (((v32 >> 7) & 127) | 128) as! u8;
+            enc[pos + 2] = (v32 >> 14) as! u8;
+            pos += 3;
         } else {
             var v = val;
             while v >= 128 {
@@ -317,17 +335,23 @@ fn bench_varint_optimized(vals: const u64[:], enc: u8[:]) -> u64 {
             decoded_sum += ((b0 & 127) | ((b1 & mask) << 7));
             p += 1 + (two as! i64);
         } else {
-            var v: u64 = ((b0 & 127) as u64) | (((b1 & 127) as u64) << 7);
-            p += 2;
-            var shift: u64 = 14;
-            while true {
-                let b = enc[p];
-                p += 1;
-                v |= ((b & 127) as u64) << shift;
-                if b < 128 { break; }
-                shift += 7;
+            let b2: u32 = enc[p + 2];
+            if b2 < 128 {
+                decoded_sum += ((b0 & 127) | ((b1 & 127) << 7) | (b2 << 14));
+                p += 3;
+            } else {
+                var v: u64 = ((b0 & 127) as u64) | (((b1 & 127) as u64) << 7) | (((b2 & 127) as u64) << 14);
+                p += 3;
+                var shift: u64 = 21;
+                while true {
+                    let b = enc[p];
+                    p += 1;
+                    v |= ((b & 127) as u64) << shift;
+                    if b < 128 { break; }
+                    shift += 7;
+                }
+                decoded_sum += v;
             }
-            decoded_sum += v;
         }
     }
     return (encoded_len * 1000003) ^ decoded_sum;
@@ -410,26 +434,32 @@ fn bench_utf8_idiomatic(buf: const u8[:]) -> u64 {
     return codepoints * 1000003 + multibyte * 131 + valid;
 }
 
-checkfree fn bench_utf8_optimized(buf: const u8[:]) -> u64 {
+checkfree simd fn bench_utf8_optimized(buf: const u8[:]) -> u64 {
     let n = buf.len;
     var codepoints: u64 = 0;
     var multibyte: u64 = 0;
     var valid: u64 = 1;
     var i = 0;
-    while i < n {
+    while i >= 0 && i < n {
         let b0 = buf[i];
         if b0 < 0x80 {
-            while i + 8 <= n {
-                let m = buf[i] | buf[i + 1] | buf[i + 2] | buf[i + 3] |
-                        buf[i + 4] | buf[i + 5] | buf[i + 6] | buf[i + 7];
-                if m < 0x80 {
-                    codepoints += 8;
-                    i += 8;
+            while i >= 0 && i + 32 <= n {
+                let m0 = buf[i] | buf[i + 1] | buf[i + 2] | buf[i + 3] |
+                         buf[i + 4] | buf[i + 5] | buf[i + 6] | buf[i + 7];
+                let m1 = buf[i + 8] | buf[i + 9] | buf[i + 10] | buf[i + 11] |
+                         buf[i + 12] | buf[i + 13] | buf[i + 14] | buf[i + 15];
+                let m2 = buf[i + 16] | buf[i + 17] | buf[i + 18] | buf[i + 19] |
+                         buf[i + 20] | buf[i + 21] | buf[i + 22] | buf[i + 23];
+                let m3 = buf[i + 24] | buf[i + 25] | buf[i + 26] | buf[i + 27] |
+                         buf[i + 28] | buf[i + 29] | buf[i + 30] | buf[i + 31];
+                if (m0 | m1 | m2 | m3) < 0x80 {
+                    codepoints += 32;
+                    i += 32;
                 } else {
                     break;
                 }
             }
-            while i < n && buf[i] < 0x80 {
+            while i >= 0 && i < n && buf[i] < 0x80 {
                 codepoints += 1;
                 i += 1;
             }
@@ -467,16 +497,15 @@ checkfree fn bench_utf8_optimized(buf: const u8[:]) -> u64 {
 
 fn run_case(
     name: const u8[:], variant: const u8[:], id: i64,
-    data_buf: const u8[:], t0: const u32[256]&, t1: const u32[256]&,
-    t2: const u32[256]&, t3: const u32[256]&,
+    data_buf: const u8[:], crc_tbl: const u32[4096]&,
     varint_vals: const u64[:], varint_enc: u8[:], utf8_buf: const u8[:]
 ) {
     let min_ns: i64 = 15000000;
     let num_samples = 15;
     let start0 = clock_ns();
     var chk: u64 = 0;
-    if id == 0 { chk = bench_crc32_idiomatic(data_buf, t0); }
-    else if id == 1 { chk = bench_crc32_optimized(data_buf, t0, t1, t2, t3); }
+    if id == 0 { chk = bench_crc32_idiomatic(data_buf, crc_tbl); }
+    else if id == 1 { chk = bench_crc32_optimized(data_buf, crc_tbl); }
     else if id == 2 { chk = bench_xxhash64_idiomatic(data_buf); }
     else if id == 3 { chk = bench_xxhash64_optimized(data_buf); }
     else if id == 4 { chk = bench_varint_idiomatic(varint_vals, varint_enc); }
@@ -490,13 +519,25 @@ fn run_case(
     if batch < 1 { batch = 1; }
     if batch > 1000000 { batch = 1000000; }
 
+    for w in 2 {
+        if id == 0 { chk = bench_crc32_idiomatic(data_buf, crc_tbl); }
+        else if id == 1 { chk = bench_crc32_optimized(data_buf, crc_tbl); }
+        else if id == 2 { chk = bench_xxhash64_idiomatic(data_buf); }
+        else if id == 3 { chk = bench_xxhash64_optimized(data_buf); }
+        else if id == 4 { chk = bench_varint_idiomatic(varint_vals, varint_enc); }
+        else if id == 5 { chk = bench_varint_optimized(varint_vals, varint_enc); }
+        else if id == 6 { chk = bench_utf8_idiomatic(utf8_buf); }
+        else { chk = bench_utf8_optimized(utf8_buf); }
+        chk = bench_black_box(chk);
+    }
+
     var samples: u64[>..] = [];
     for s in num_samples {
         let start = clock_ns();
         var acc: u64 = 0;
         for i in batch {
-            if id == 0 { acc = bench_crc32_idiomatic(data_buf, t0); }
-            else if id == 1 { acc = bench_crc32_optimized(data_buf, t0, t1, t2, t3); }
+            if id == 0 { acc = bench_crc32_idiomatic(data_buf, crc_tbl); }
+            else if id == 1 { acc = bench_crc32_optimized(data_buf, crc_tbl); }
             else if id == 2 { acc = bench_xxhash64_idiomatic(data_buf); }
             else if id == 3 { acc = bench_xxhash64_optimized(data_buf); }
             else if id == 4 { acc = bench_varint_idiomatic(varint_vals, varint_enc); }
@@ -515,11 +556,8 @@ fn run_case(
 fn main() {
     var data_buf: u8[>..] = [];
     make_data_buf(data_buf);
-    var t0: u32[256] = [0; 256];
-    var t1: u32[256] = [0; 256];
-    var t2: u32[256] = [0; 256];
-    var t3: u32[256] = [0; 256];
-    init_crc_tables(t0, t1, t2, t3);
+    var crc_tbl: u32[4096] = [0; 4096];
+    init_crc_tables(crc_tbl);
 
     var varint_vals: u64[>..] = [];
     make_varint_vals(varint_vals);
@@ -529,12 +567,12 @@ fn main() {
     var utf8_buf: u8[>..] = [];
     make_utf8_buf(utf8_buf);
 
-    run_case("crc32", "idiomatic", 0, data_buf, t0, t1, t2, t3, varint_vals, varint_enc, utf8_buf);
-    run_case("crc32", "optimized", 1, data_buf, t0, t1, t2, t3, varint_vals, varint_enc, utf8_buf);
-    run_case("xxhash64", "idiomatic", 2, data_buf, t0, t1, t2, t3, varint_vals, varint_enc, utf8_buf);
-    run_case("xxhash64", "optimized", 3, data_buf, t0, t1, t2, t3, varint_vals, varint_enc, utf8_buf);
-    run_case("varint_codec", "idiomatic", 4, data_buf, t0, t1, t2, t3, varint_vals, varint_enc, utf8_buf);
-    run_case("varint_codec", "optimized", 5, data_buf, t0, t1, t2, t3, varint_vals, varint_enc, utf8_buf);
-    run_case("utf8_count", "idiomatic", 6, data_buf, t0, t1, t2, t3, varint_vals, varint_enc, utf8_buf);
-    run_case("utf8_count", "optimized", 7, data_buf, t0, t1, t2, t3, varint_vals, varint_enc, utf8_buf);
+    run_case("crc32", "idiomatic", 0, data_buf, crc_tbl, varint_vals, varint_enc, utf8_buf);
+    run_case("crc32", "optimized", 1, data_buf, crc_tbl, varint_vals, varint_enc, utf8_buf);
+    run_case("xxhash64", "idiomatic", 2, data_buf, crc_tbl, varint_vals, varint_enc, utf8_buf);
+    run_case("xxhash64", "optimized", 3, data_buf, crc_tbl, varint_vals, varint_enc, utf8_buf);
+    run_case("varint_codec", "idiomatic", 4, data_buf, crc_tbl, varint_vals, varint_enc, utf8_buf);
+    run_case("varint_codec", "optimized", 5, data_buf, crc_tbl, varint_vals, varint_enc, utf8_buf);
+    run_case("utf8_count", "idiomatic", 6, data_buf, crc_tbl, varint_vals, varint_enc, utf8_buf);
+    run_case("utf8_count", "optimized", 7, data_buf, crc_tbl, varint_vals, varint_enc, utf8_buf);
 }

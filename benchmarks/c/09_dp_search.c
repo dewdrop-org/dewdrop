@@ -1,4 +1,5 @@
 #include "bench_common.h"
+#include <immintrin.h>
 
 // ============================================================================
 // 1. 0/1 Knapsack DP (N = 160 items, capacity W = 4096)
@@ -50,18 +51,16 @@ static uint64_t bench_knapsack_optimized(void) {
             cur_max = next_max;
         }
         uint32_t w = cur_max;
-        if (wi >= 4) {
-            uint32_t stop = wi + 3;
+        if (wi >= 8U) {
+            __m256i vval = _mm256_set1_epi32((int)vi);
+            uint32_t stop = wi + 7U;
             while (w >= stop) {
-                uint32_t c0 = dp[w - wi] + vi;
-                if (c0 > dp[w]) dp[w] = c0;
-                uint32_t c1 = dp[w - 1 - wi] + vi;
-                if (c1 > dp[w - 1]) dp[w - 1] = c1;
-                uint32_t c2 = dp[w - 2 - wi] + vi;
-                if (c2 > dp[w - 2]) dp[w - 2] = c2;
-                uint32_t c3 = dp[w - 3 - wi] + vi;
-                if (c3 > dp[w - 3]) dp[w - 3] = c3;
-                w -= 4;
+                uint32_t base = w - 7U;
+                __m256i prev = _mm256_loadu_si256((const __m256i *)&dp[base - wi]);
+                __m256i cur = _mm256_loadu_si256((const __m256i *)&dp[base]);
+                __m256i cand = _mm256_add_epi32(prev, vval);
+                _mm256_storeu_si256((__m256i *)&dp[base], _mm256_max_epu32(cur, cand));
+                w -= 8U;
             }
         }
         while (w >= wi) {
@@ -189,27 +188,54 @@ static uint64_t bench_nqueens_idiomatic(void) {
     return nq_idiom_rec(0, n, col, d1, d2);
 }
 
-static uint64_t nq_opt_rec(uint32_t all, uint32_t cols, uint32_t d1, uint32_t d2) {
+static inline uint64_t nq_leaf3(uint32_t all, uint32_t cols, uint32_t d1, uint32_t d2, uint32_t avail) {
+    uint64_t count = 0ULL;
+    while (avail != 0U) {
+        uint32_t b0 = avail & (0U - avail);
+        avail ^= b0;
+        uint32_t c1 = cols | b0;
+        uint32_t d11 = (d1 | b0) << 1;
+        uint32_t d21 = (d2 | b0) >> 1;
+        uint32_t a1 = all & ~(c1 | d11 | d21);
+        while (a1 != 0U) {
+            uint32_t b1 = a1 & (0U - a1);
+            a1 ^= b1;
+            uint32_t last_avail = all & ~((c1 | b1) | ((d11 | b1) << 1) | ((d21 | b1) >> 1));
+            count += (uint64_t)((0U - last_avail) >> 31);
+        }
+    }
+    return count;
+}
+
+static uint64_t nq_opt_rec(uint32_t all, uint32_t cols, uint32_t d1, uint32_t d2, uint32_t rem) {
     uint32_t avail = all & ~(cols | d1 | d2);
+    if (rem == 3U) return nq_leaf3(all, cols, d1, d2, avail);
     uint64_t count = 0ULL;
     while (avail != 0U) {
         uint32_t bit = avail & (0U - avail);
         avail ^= bit;
-        uint32_t nc = cols | bit;
-        if (nc == all) {
-            count++;
-        } else {
-            count += nq_opt_rec(all, nc, (d1 | bit) << 1, (d2 | bit) >> 1);
-        }
+        count += nq_opt_rec(all, cols | bit, (d1 | bit) << 1, (d2 | bit) >> 1, rem - 1U);
     }
     return count;
 }
 
 static uint64_t bench_nqueens_optimized(void) {
     uint32_t n = (uint32_t)bench_black_box_u64(NQ_N);
+    if (n <= 1U) return 1ULL;
+    if (n <= 3U) return 0ULL;
     uint32_t all = (1U << n) - 1U;
-    if (all == 0U) return 1ULL;
-    return nq_opt_rec(all, 0U, 0U, 0U);
+    uint32_t half = n >> 1;
+    uint64_t total = 0ULL;
+    for (uint32_t c = 0; c < half; c++) {
+        uint32_t bit = 1U << c;
+        total += nq_opt_rec(all, bit, bit << 1, bit >> 1, n - 1U);
+    }
+    total <<= 1;
+    if ((n & 1U) != 0U) {
+        uint32_t bit = 1U << half;
+        total += nq_opt_rec(all, bit, bit << 1, bit >> 1, n - 1U);
+    }
+    return total;
 }
 
 // ============================================================================
@@ -242,7 +268,8 @@ static inline uint32_t manhattan(uint32_t x, uint32_t y, uint32_t gx, uint32_t g
 
 static uint64_t astar_query_idiomatic(uint32_t sx, uint32_t sy, uint32_t gx, uint32_t gy) {
     uint32_t *g_score = (uint32_t *)malloc(GRID_N * sizeof(uint32_t));
-    uint64_t *heap = (uint64_t *)malloc(65536 * sizeof(uint64_t));
+    size_t hcap = GRID_N;
+    uint64_t *heap = (uint64_t *)malloc(hcap * sizeof(uint64_t));
     for (uint32_t i = 0; i < GRID_N; i++) g_score[i] = ASTAR_INF;
     uint32_t start = (sy << 7) | sx;
     uint32_t goal = (gy << 7) | gx;
@@ -285,6 +312,10 @@ static uint64_t astar_query_idiomatic(uint32_t sx, uint32_t sy, uint32_t gx, uin
                 g_score[v] = ng;
                 uint64_t nf = (uint64_t)(ng + manhattan((uint32_t)nx, (uint32_t)ny, gx, gy));
                 uint64_t key = (nf << 16) | (uint64_t)v;
+                if (hlen == hcap) {
+                    hcap *= 2;
+                    heap = (uint64_t *)realloc(heap, hcap * sizeof(uint64_t));
+                }
                 size_t p = hlen++;
                 heap[p] = key;
                 while (p > 0) {

@@ -1,4 +1,5 @@
 #include "bench_common.h"
+#include <immintrin.h>
 
 // ============================================================================
 // Shared 1 MiB deterministic data buffer for CRC-32 and xxHash64
@@ -6,10 +7,7 @@
 #define DATA_LEN 1048576
 
 static uint8_t g_data_buf[DATA_LEN];
-static uint32_t g_crc_t0[256];
-static uint32_t g_crc_t1[256];
-static uint32_t g_crc_t2[256];
-static uint32_t g_crc_t3[256];
+static uint32_t g_crc_tbl[16][256];
 
 static void init_data_and_crc_tables(void) {
     for (uint32_t i = 0; i < DATA_LEN; i++) {
@@ -20,27 +18,25 @@ static void init_data_and_crc_tables(void) {
         for (int k = 0; k < 8; k++) {
             c = (c & 1u) ? ((c >> 1) ^ 0xEDB88320u) : (c >> 1);
         }
-        g_crc_t0[b] = c;
+        g_crc_tbl[0][b] = c;
     }
-    for (uint32_t b = 0; b < 256; b++) {
-        uint32_t c1 = (g_crc_t0[b] >> 8) ^ g_crc_t0[g_crc_t0[b] & 0xFFu];
-        uint32_t c2 = (c1 >> 8) ^ g_crc_t0[c1 & 0xFFu];
-        uint32_t c3 = (c2 >> 8) ^ g_crc_t0[c2 & 0xFFu];
-        g_crc_t1[b] = c1;
-        g_crc_t2[b] = c2;
-        g_crc_t3[b] = c3;
+    for (int s = 1; s < 16; s++) {
+        for (uint32_t b = 0; b < 256; b++) {
+            uint32_t prev = g_crc_tbl[s - 1][b];
+            g_crc_tbl[s][b] = (prev >> 8) ^ g_crc_tbl[0][prev & 0xFFu];
+        }
     }
 }
 
 // ============================================================================
-// 1. IEEE CRC-32 (1 MiB buffer: 1-byte LUT vs Slicing-by-4)
+// 1. IEEE CRC-32 (1 MiB buffer: 1-byte LUT vs Slicing-by-16)
 // ============================================================================
 static uint64_t bench_crc32_idiomatic(void) {
     size_t len = (size_t)bench_black_box_u64(DATA_LEN);
     const uint8_t *buf = g_data_buf;
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; i++) {
-        crc = (crc >> 8) ^ g_crc_t0[(crc ^ buf[i]) & 0xFFu];
+        crc = (crc >> 8) ^ g_crc_tbl[0][(crc ^ buf[i]) & 0xFFu];
     }
     return (uint64_t)(crc ^ 0xFFFFFFFFu);
 }
@@ -50,18 +46,33 @@ static uint64_t bench_crc32_optimized(void) {
     const uint8_t *buf = g_data_buf;
     uint32_t crc = 0xFFFFFFFFu;
     size_t i = 0;
-    while (i + 4 <= len) {
-        uint32_t w;
-        memcpy(&w, buf + i, 4);
-        crc ^= w;
-        crc = g_crc_t3[crc & 0xFFu] ^
-              g_crc_t2[(crc >> 8) & 0xFFu] ^
-              g_crc_t1[(crc >> 16) & 0xFFu] ^
-              g_crc_t0[crc >> 24];
-        i += 4;
+    while (i + 16 <= len) {
+        uint32_t w0, w1, w2, w3;
+        memcpy(&w0, buf + i, 4);
+        memcpy(&w1, buf + i + 4, 4);
+        memcpy(&w2, buf + i + 8, 4);
+        memcpy(&w3, buf + i + 12, 4);
+        w0 ^= crc;
+        crc = g_crc_tbl[15][w0 & 0xFFu] ^
+              g_crc_tbl[14][(w0 >> 8) & 0xFFu] ^
+              g_crc_tbl[13][(w0 >> 16) & 0xFFu] ^
+              g_crc_tbl[12][w0 >> 24] ^
+              g_crc_tbl[11][w1 & 0xFFu] ^
+              g_crc_tbl[10][(w1 >> 8) & 0xFFu] ^
+              g_crc_tbl[9][(w1 >> 16) & 0xFFu] ^
+              g_crc_tbl[8][w1 >> 24] ^
+              g_crc_tbl[7][w2 & 0xFFu] ^
+              g_crc_tbl[6][(w2 >> 8) & 0xFFu] ^
+              g_crc_tbl[5][(w2 >> 16) & 0xFFu] ^
+              g_crc_tbl[4][w2 >> 24] ^
+              g_crc_tbl[3][w3 & 0xFFu] ^
+              g_crc_tbl[2][(w3 >> 8) & 0xFFu] ^
+              g_crc_tbl[1][(w3 >> 16) & 0xFFu] ^
+              g_crc_tbl[0][w3 >> 24];
+        i += 16;
     }
     while (i < len) {
-        crc = (crc >> 8) ^ g_crc_t0[(crc ^ buf[i]) & 0xFFu];
+        crc = (crc >> 8) ^ g_crc_tbl[0][(crc ^ buf[i]) & 0xFFu];
         i++;
     }
     return (uint64_t)(crc ^ 0xFFFFFFFFu);
@@ -94,7 +105,7 @@ static inline uint64_t xxh_merge_round(uint64_t acc, uint64_t val) {
     return acc;
 }
 
-static __attribute__((noinline)) uint64_t load_le64_bytes(const uint8_t *p) {
+static inline uint64_t load_le64_bytes(const uint8_t *p) {
     return ((uint64_t)p[0]) |
            ((uint64_t)p[1] << 8) |
            ((uint64_t)p[2] << 16) |
@@ -297,11 +308,17 @@ static uint64_t bench_varint_optimized(void) {
     for (size_t i = 0; i < n; i++) {
         uint64_t v = vals[i];
         if (__builtin_expect(v < 16384ULL, 1)) {
-            uint32_t hi = (uint32_t)(v >> 7);
+            uint32_t v32 = (uint32_t)v;
+            uint32_t hi = v32 >> 7;
             uint32_t cont = (hi != 0u) ? 1u : 0u;
-            enc[pos] = (uint8_t)((v & 127u) | (cont << 7));
-            enc[pos + 1] = (uint8_t)hi;
+            uint32_t w = (v32 & 127u) | (cont << 7) | (hi << 8);
+            memcpy(enc + pos, &w, 4);
             pos += 1u + cont;
+        } else if (__builtin_expect(v < 2097152ULL, 1)) {
+            uint32_t v32 = (uint32_t)v;
+            uint32_t w = (v32 & 127u) | 128u | (((v32 >> 7) & 127u) << 8) | 32768u | ((v32 >> 14) << 16);
+            memcpy(enc + pos, &w, 4);
+            pos += 3u;
         } else {
             while (v >= 128ULL) {
                 enc[pos++] = (uint8_t)((v & 127ULL) | 128ULL);
@@ -314,24 +331,32 @@ static uint64_t bench_varint_optimized(void) {
     uint64_t decoded_sum = 0;
     size_t p = 0;
     for (size_t i = 0; i < n; i++) {
-        uint32_t b0 = enc[p];
-        uint32_t b1 = enc[p + 1];
+        uint32_t w;
+        memcpy(&w, enc + p, 4);
+        uint32_t b0 = w & 255u;
+        uint32_t b1 = (w >> 8) & 255u;
         if (__builtin_expect((b0 & b1) < 128u, 1)) {
             uint32_t two = b0 >> 7;
             uint32_t mask = 0u - two;
             decoded_sum += (uint64_t)((b0 & 127u) | ((b1 & mask) << 7));
             p += 1u + two;
         } else {
-            uint64_t v = (uint64_t)(b0 & 127u) | ((uint64_t)(b1 & 127u) << 7);
-            p += 2;
-            unsigned shift = 14;
-            while (1) {
-                uint8_t b = enc[p++];
-                v |= (uint64_t)(b & 127u) << shift;
-                if (b < 128u) break;
-                shift += 7;
+            uint32_t b2 = (w >> 16) & 255u;
+            if (__builtin_expect(b2 < 128u, 1)) {
+                decoded_sum += (uint64_t)((b0 & 127u) | ((b1 & 127u) << 7) | (b2 << 14));
+                p += 3u;
+            } else {
+                uint64_t v = (uint64_t)(b0 & 127u) | ((uint64_t)(b1 & 127u) << 7) | ((uint64_t)(b2 & 127u) << 14);
+                p += 3;
+                unsigned shift = 21;
+                while (1) {
+                    uint8_t b = enc[p++];
+                    v |= (uint64_t)(b & 127u) << shift;
+                    if (b < 128u) break;
+                    shift += 7;
+                }
+                decoded_sum += v;
             }
-            decoded_sum += v;
         }
     }
     return (encoded_len * 1000003ULL) ^ decoded_sum;
@@ -424,25 +449,64 @@ static uint64_t bench_utf8_optimized(void) {
     const uint8_t *buf = g_utf8_buf;
     uint64_t codepoints = 0;
     uint64_t multibyte = 0;
-    uint64_t valid = 1;
     size_t i = 0;
+
+    const __m256i fe = _mm256_set1_epi8((char)0xFE);
+    const __m256i c0 = _mm256_set1_epi8((char)0xC0);
+    const __m256i e0 = _mm256_set1_epi8((char)0xE0);
+    const __m256i ed = _mm256_set1_epi8((char)0xED);
+    const __m256i f0 = _mm256_set1_epi8((char)0xF0);
+    const __m256i f4 = _mm256_set1_epi8((char)0xF4);
+    const __m256i sign80 = _mm256_set1_epi8((char)0x80);
+    const __m256i f4_bias = _mm256_set1_epi8((char)(0xF4 ^ 0x80));
+
+    while (i + 32 <= n) {
+        __m256i bytes = _mm256_loadu_si256((const __m256i *)(buf + i));
+        uint32_t high = (uint32_t)_mm256_movemask_epi8(bytes);
+        if (high == 0u) {
+            i += 32;
+            codepoints += 32;
+            continue;
+        }
+        __m256i twice = _mm256_add_epi8(bytes, bytes);
+        __m256i four_times = _mm256_add_epi8(twice, twice);
+        uint32_t bit5 = (uint32_t)_mm256_movemask_epi8(four_times);
+        uint32_t bit4 = (uint32_t)_mm256_movemask_epi8(_mm256_add_epi8(four_times, four_times));
+        uint32_t lead = high & (uint32_t)_mm256_movemask_epi8(twice);
+        uint32_t three_or_more = lead & bit5;
+        uint32_t four = three_or_more & bit4;
+        uint32_t cont = high ^ lead;
+        uint32_t expected = (lead << 1) | (three_or_more << 2) | (four << 3);
+        if (expected != cont) break;
+        __m256i illegal = _mm256_or_si256(
+            _mm256_cmpeq_epi8(_mm256_and_si256(bytes, fe), c0),
+            _mm256_cmpgt_epi8(_mm256_xor_si256(bytes, sign80), f4_bias)
+        );
+        if (_mm256_movemask_epi8(illegal) != 0) break;
+        uint32_t e0_next = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, e0)) << 1;
+        uint32_t ed_next = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, ed)) << 1;
+        uint32_t f0_next = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, f0)) << 1;
+        uint32_t f4_next = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, f4)) << 1;
+        uint32_t top = bit5 | bit4;
+        if ((e0_next & bit5) != e0_next || (ed_next & bit5) != 0u ||
+            (f0_next & top) != f0_next || (f4_next & top) != 0u) break;
+
+        uint32_t tail = (lead & 0x80000000u) ? 1u
+                      : (three_or_more & 0x40000000u) ? 2u
+                      : (four & 0x20000000u) ? 3u : 0u;
+        uint32_t used = 0xFFFFFFFFu >> tail;
+        uint32_t count = 32u - tail;
+        codepoints += (uint64_t)(count - (uint32_t)__builtin_popcount(cont & used));
+        multibyte += (uint64_t)__builtin_popcount(lead & used);
+        i += count;
+    }
+
+    uint64_t valid = 1;
     while (i < n) {
         uint8_t b0 = buf[i];
         if (b0 < 0x80u) {
-            while (i + 8 <= n) {
-                uint64_t w;
-                memcpy(&w, buf + i, 8);
-                if ((w & 0x8080808080808080ULL) == 0) {
-                    codepoints += 8;
-                    i += 8;
-                } else {
-                    break;
-                }
-            }
-            while (i < n && buf[i] < 0x80u) {
-                codepoints++;
-                i++;
-            }
+            codepoints++;
+            i++;
         } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
             if (i + 1 >= n || (buf[i + 1] & 0xC0u) != 0x80u) { valid = 0; break; }
             codepoints++;

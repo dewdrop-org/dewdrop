@@ -31,28 +31,43 @@ static uint64_t bench_sieve_optimized(void) {
     uint32_t nprimes = 0;
     for (uint32_t p = 3; p <= limit; p += 2) {
         if (!small[p]) {
-            primes[nprimes++] = p;
+            if (p > 7) primes[nprimes++] = p;
             for (uint32_t m = p * p; m <= limit; m += 2 * p) small[m] = 1;
         }
     }
-    // Odd-only bit-packed segmented sieve: 262,144 odd numbers per segment = 32 KiB
-    const uint32_t SEG_BITS = 262144;
-    const uint32_t SEG_WORDS = SEG_BITS / 64;
-    uint64_t seg[SEG_WORDS];
-    uint64_t sum = 2;
-    uint32_t max_odd_idx = (n - 1) / 2; // odd number = 2*idx + 1
+    // {3, 5, 7} wheel pre-sieve: period = 105 bytes, padded by 32 bytes for AVX2 copies
+    uint8_t wheel[105 + 32];
+    memset(wheel, 0, 105);
+    for (uint32_t i = 0; i < 105; i += 3) wheel[i] = 1;
+    for (uint32_t i = 1; i < 105; i += 5) wheel[i] = 1;
+    for (uint32_t i = 2; i < 105; i += 7) wheel[i] = 1;
+    memcpy(wheel + 105, wheel, 32);
 
-    for (uint32_t low = 1; low <= max_odd_idx; low += SEG_BITS) {
-        uint32_t high = low + SEG_BITS - 1;
+    // 32 KiB L1-segmented odd-byte sieve
+    const uint32_t SEG_BYTES = 32736;
+    uint8_t seg[32768];
+    const __m256i vzero = _mm256_setzero_si256();
+    uint64_t sum = 17; // 2 + 3 + 5 + 7
+    uint32_t max_odd_idx = (n - 1) >> 1; // odd number = 2*idx + 1
+    uint32_t wpos = 0;
+
+    for (uint32_t low = 1; low <= max_odd_idx; low += SEG_BYTES) {
+        uint32_t high = low + SEG_BYTES - 1;
         if (high > max_odd_idx) high = max_odd_idx;
         uint32_t seg_len = high - low + 1;
-        uint32_t words = (seg_len + 63) / 64;
-        memset(seg, 0, words * sizeof(uint64_t));
+        uint32_t fill_len = (seg_len + 31u) & ~31u;
+        uint32_t wp = wpos;
+        for (uint32_t i = 0; i < fill_len; i += 32) {
+            _mm256_storeu_si256((__m256i *)(seg + i), _mm256_loadu_si256((const __m256i *)(wheel + wp)));
+            wp += 32;
+            if (wp >= 105) wp -= 105;
+        }
+        wpos = (wpos + seg_len) % 105;
 
-        uint32_t seg_val_lo = 2 * low + 1;
-        uint32_t seg_val_hi = 2 * high + 1;
-        for (uint32_t i = 0; i < nprimes; i++) {
-            uint32_t p = primes[i];
+        uint32_t seg_val_lo = (low << 1) + 1;
+        uint32_t seg_val_hi = (high << 1) + 1;
+        for (uint32_t pi = 0; pi < nprimes; pi++) {
+            uint32_t p = primes[pi];
             uint32_t start = p * p;
             if (start > seg_val_hi) break;
             if (start < seg_val_lo) {
@@ -61,21 +76,34 @@ static uint64_t bench_sieve_optimized(void) {
                 if ((start & 1u) == 0) start += p;
             }
             uint32_t idx = (start - seg_val_lo) >> 1;
-            for (; idx < seg_len; idx += p) {
-                seg[idx >> 6] |= 1ULL << (idx & 63u);
+            uint32_t p2 = p << 1, p3 = p2 + p, p4 = p << 2;
+            while (idx + p3 < seg_len) {
+                seg[idx] = 1;
+                seg[idx + p] = 1;
+                seg[idx + p2] = 1;
+                seg[idx + p3] = 1;
+                idx += p4;
+            }
+            while (idx < seg_len) {
+                seg[idx] = 1;
+                idx += p;
             }
         }
-        // Mask trailing bits in last word
-        uint32_t tail = seg_len & 63u;
-        if (tail != 0) seg[words - 1] |= ~((1ULL << tail) - 1ULL);
-        for (uint32_t w = 0; w < words; w++) {
-            uint64_t inv = ~seg[w];
-            uint64_t base_val = (uint64_t)(seg_val_lo + w * 128);
-            while (inv) {
-                unsigned tz = (unsigned)__builtin_ctzll(inv);
-                sum += base_val + (uint64_t)(tz * 2);
-                inv &= inv - 1;
+        uint32_t full = seg_len & ~31u;
+        uint32_t i = 0;
+        for (; i < full; i += 32) {
+            uint32_t m = (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(seg + i)), vzero));
+            if (m) {
+                uint64_t base_val = (uint64_t)(seg_val_lo + (i << 1));
+                while (m) {
+                    sum += base_val + ((uint64_t)__builtin_ctz(m) << 1);
+                    m &= m - 1;
+                }
             }
+        }
+        for (; i < seg_len; i++) {
+            if (seg[i] == 0) sum += (uint64_t)(seg_val_lo + (i << 1));
         }
     }
     return sum;
@@ -163,8 +191,11 @@ static uint64_t bench_sha256_optimized(void) {
     uint32_t w[16];
 
     for (uint32_t off = 0; off < len; off += 64) {
-        const uint32_t *pw = (const uint32_t *)&g_sha_buf[off];
-        for (int i = 0; i < 16; i++) w[i] = __builtin_bswap32(pw[i]);
+        for (int i = 0; i < 16; i++) {
+            uint32_t tmp;
+            memcpy(&tmp, &g_sha_buf[off + (uint32_t)(i * 4)], sizeof(tmp));
+            w[i] = __builtin_bswap32(tmp);
+        }
         uint32_t a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
         for (int i = 0; i < 16; i += 8) {
             SHA_RND(a,b,c,d,e,f,g,h, SHA256_K[i+0], w[i+0]);
@@ -258,21 +289,21 @@ static uint64_t bench_chacha20_optimized(void) {
         0u, 0x09000000u, 0x4a000000u, 0x00000000u
     };
     const __m256i voff = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    const __m256i s0 = _mm256_set1_epi32((int)base[0]), s1 = _mm256_set1_epi32((int)base[1]);
+    const __m256i s2 = _mm256_set1_epi32((int)base[2]), s3 = _mm256_set1_epi32((int)base[3]);
+    const __m256i s4 = _mm256_set1_epi32((int)base[4]), s5 = _mm256_set1_epi32((int)base[5]);
+    const __m256i s6 = _mm256_set1_epi32((int)base[6]), s7 = _mm256_set1_epi32((int)base[7]);
+    const __m256i s8 = _mm256_set1_epi32((int)base[8]), s9 = _mm256_set1_epi32((int)base[9]);
+    const __m256i s10 = _mm256_set1_epi32((int)base[10]), s11 = _mm256_set1_epi32((int)base[11]);
+    const __m256i s13 = _mm256_set1_epi32((int)base[13]), s14 = _mm256_set1_epi32((int)base[14]);
+    const __m256i s15 = _mm256_set1_epi32((int)base[15]);
     __m256i acc_lo = _mm256_setzero_si256();
     __m256i acc_hi = _mm256_setzero_si256();
 
     // 8 blocks in parallel across AVX2 8x32-bit lanes!
     for (uint32_t blk = 0; blk < blocks; blk += 8) {
-        __m256i s0 = _mm256_set1_epi32((int)base[0]), s1 = _mm256_set1_epi32((int)base[1]);
-        __m256i s2 = _mm256_set1_epi32((int)base[2]), s3 = _mm256_set1_epi32((int)base[3]);
-        __m256i s4 = _mm256_set1_epi32((int)base[4]), s5 = _mm256_set1_epi32((int)base[5]);
-        __m256i s6 = _mm256_set1_epi32((int)base[6]), s7 = _mm256_set1_epi32((int)base[7]);
-        __m256i s8 = _mm256_set1_epi32((int)base[8]), s9 = _mm256_set1_epi32((int)base[9]);
-        __m256i s10 = _mm256_set1_epi32((int)base[10]), s11 = _mm256_set1_epi32((int)base[11]);
         __m256i s12_init = _mm256_add_epi32(_mm256_set1_epi32((int)blk), voff);
         __m256i s12 = s12_init;
-        __m256i s13 = _mm256_set1_epi32((int)base[13]), s14 = _mm256_set1_epi32((int)base[14]);
-        __m256i s15 = _mm256_set1_epi32((int)base[15]);
 
         __m256i x0=s0,x1=s1,x2=s2,x3=s3,x4=s4,x5=s5,x6=s6,x7=s7;
         __m256i x8=s8,x9=s9,x10=s10,x11=s11,x12=s12,x13=s13,x14=s14,x15=s15;
@@ -315,7 +346,7 @@ static uint64_t bench_chacha20_optimized(void) {
 #define FFT_PI 3.14159265358979323846
 
 static double g_fft_re[FFT_N], g_fft_im[FFT_N];
-static double g_tw_re[FFT_N / 2], g_tw_im[FFT_N / 2];
+static double g_tw_re[FFT_N], g_tw_im[FFT_N];
 
 // Deterministic polynomial cos/sin on [0, pi] matching Dewdrop exactly
 static inline double poly_cos(double x) {
@@ -391,9 +422,13 @@ static uint64_t bench_fft_idiomatic(void) {
 }
 
 static void fft_init_twiddles(void) {
-    for (int k = 0; k < FFT_N / 2; k++) {
-        double ang = -2.0 * FFT_PI * (double)k / (double)FFT_N;
-        trig_angle(ang, &g_tw_re[k], &g_tw_im[k]);
+    // Stage-packed contiguous twiddles: stage with half=H lives at [H .. 2*H)
+    for (int half = 4; half <= FFT_N / 2; half <<= 1) {
+        double len_f = (double)(half << 1);
+        for (int k = 0; k < half; k++) {
+            double ang = -2.0 * FFT_PI * (double)k / len_f;
+            trig_angle(ang, &g_tw_re[half + k], &g_tw_im[half + k]);
+        }
     }
 }
 
@@ -427,14 +462,15 @@ static uint64_t bench_fft_optimized(void) {
         g_fft_re[i + 1] = a1r + a3i; g_fft_im[i + 1] = a1i - a3r;
         g_fft_re[i + 3] = a1r - a3i; g_fft_im[i + 3] = a1i + a3r;
     }
-    // Remaining stages with precomputed twiddles and AVX2 4-wide butterflies!
+    // Remaining stages with stage-packed contiguous twiddles and AVX2 4-wide butterflies!
     for (int len = 8; len <= n; len <<= 1) {
         int half = len >> 1;
-        int step = n / len;
+        const double *twr = &g_tw_re[half];
+        const double *twi = &g_tw_im[half];
         for (int i = 0; i < n; i += len) {
             for (int k = 0; k < half; k += 4) {
-                __m256d wr = _mm256_set_pd(g_tw_re[(k+3)*step], g_tw_re[(k+2)*step], g_tw_re[(k+1)*step], g_tw_re[k*step]);
-                __m256d wi = _mm256_set_pd(g_tw_im[(k+3)*step], g_tw_im[(k+2)*step], g_tw_im[(k+1)*step], g_tw_im[k*step]);
+                __m256d wr = _mm256_loadu_pd(&twr[k]);
+                __m256d wi = _mm256_loadu_pd(&twi[k]);
                 __m256d ur = _mm256_loadu_pd(&g_fft_re[i + k]);
                 __m256d ui = _mm256_loadu_pd(&g_fft_im[i + k]);
                 __m256d vr = _mm256_loadu_pd(&g_fft_re[i + k + half]);

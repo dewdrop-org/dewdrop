@@ -2,7 +2,7 @@
 #include <immintrin.h>
 
 // ============================================================================
-// 1. Sort 100,000 U64 keys (idiomatic comparison sort vs 8-pass LSD Radix Sort)
+// 1. Sort 100,000 U64 keys (idiomatic introsort vs 2-level L1-blocked 8-bit MSD radix sort)
 // ============================================================================
 #define SORT_N 100000
 
@@ -24,9 +24,7 @@ static void sort_init(void) {
         g_src_u64[i] = v;
         g_src_u32[i] = (uint32_t)v;
     }
-    // Prepare sorted array + 50% hit / 50% miss queries for binary_search
     memcpy(g_sorted_u64, g_src_u64, sizeof(g_sorted_u64));
-    // Sort using radix
     uint64_t *src = g_sorted_u64, *dst = g_tmp_u64;
     for (int shift = 0; shift < 64; shift += 8) {
         uint32_t cnt[256] = {0};
@@ -44,14 +42,150 @@ static void sort_init(void) {
     }
 }
 
-static int cmp_u64(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
+static inline void insertion_sort_u64(uint64_t *a, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        uint64_t key = a[i];
+        size_t j = i;
+        while (j > 0 && a[j - 1] > key) {
+            a[j] = a[j - 1];
+            j--;
+        }
+        a[j] = key;
+    }
 }
 
-static int cmp_u32(const void *a, const void *b) {
-    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
-    return (x > y) - (x < y);
+static void sift_down_u64(uint64_t *a, size_t start, size_t end) {
+    size_t root = start;
+    uint64_t val = a[root];
+    while (2 * root + 1 < end) {
+        size_t child = 2 * root + 1;
+        if (child + 1 < end && a[child] < a[child + 1]) child++;
+        if (val >= a[child]) break;
+        a[root] = a[child];
+        root = child;
+    }
+    a[root] = val;
+}
+
+static void heapsort_u64(uint64_t *a, size_t n) {
+    for (size_t i = n / 2; i > 0; i--) sift_down_u64(a, i - 1, n);
+    for (size_t end = n; end > 1; end--) {
+        uint64_t t = a[0]; a[0] = a[end - 1]; a[end - 1] = t;
+        sift_down_u64(a, 0, end - 1);
+    }
+}
+
+static void introsort_u64_rec(uint64_t *a, size_t n, int depth) {
+    while (n > 24) {
+        if (depth == 0) {
+            heapsort_u64(a, n);
+            return;
+        }
+        depth--;
+        size_t mid = n >> 1;
+        if (a[mid] < a[0]) { uint64_t t = a[0]; a[0] = a[mid]; a[mid] = t; }
+        if (a[n - 1] < a[0]) { uint64_t t = a[0]; a[0] = a[n - 1]; a[n - 1] = t; }
+        if (a[n - 1] < a[mid]) { uint64_t t = a[mid]; a[mid] = a[n - 1]; a[n - 1] = t; }
+        uint64_t pivot = a[mid];
+        size_t i = 0, j = n - 1;
+        for (;;) {
+            while (a[i] < pivot) i++;
+            while (a[j] > pivot) j--;
+            if (i >= j) break;
+            uint64_t t = a[i]; a[i] = a[j]; a[j] = t;
+            i++; j--;
+        }
+        size_t left = j + 1;
+        size_t right = n - left;
+        if (left < right) {
+            introsort_u64_rec(a, left, depth);
+            a += left;
+            n = right;
+        } else {
+            introsort_u64_rec(a + left, right, depth);
+            n = left;
+        }
+    }
+    insertion_sort_u64(a, n);
+}
+
+static void sort_u64_idiomatic(uint64_t *a, size_t n) {
+    if (n < 2) return;
+    int depth = 2 * (63 - __builtin_clzll((unsigned long long)n));
+    introsort_u64_rec(a, n, depth);
+}
+
+static inline void insertion_sort_u32(uint32_t *a, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        uint32_t key = a[i];
+        size_t j = i;
+        while (j > 0 && a[j - 1] > key) {
+            a[j] = a[j - 1];
+            j--;
+        }
+        a[j] = key;
+    }
+}
+
+static void sift_down_u32(uint32_t *a, size_t start, size_t end) {
+    size_t root = start;
+    uint32_t val = a[root];
+    while (2 * root + 1 < end) {
+        size_t child = 2 * root + 1;
+        if (child + 1 < end && a[child] < a[child + 1]) child++;
+        if (val >= a[child]) break;
+        a[root] = a[child];
+        root = child;
+    }
+    a[root] = val;
+}
+
+static void heapsort_u32(uint32_t *a, size_t n) {
+    for (size_t i = n / 2; i > 0; i--) sift_down_u32(a, i - 1, n);
+    for (size_t end = n; end > 1; end--) {
+        uint32_t t = a[0]; a[0] = a[end - 1]; a[end - 1] = t;
+        sift_down_u32(a, 0, end - 1);
+    }
+}
+
+static void introsort_u32_rec(uint32_t *a, size_t n, int depth) {
+    while (n > 24) {
+        if (depth == 0) {
+            heapsort_u32(a, n);
+            return;
+        }
+        depth--;
+        size_t mid = n >> 1;
+        if (a[mid] < a[0]) { uint32_t t = a[0]; a[0] = a[mid]; a[mid] = t; }
+        if (a[n - 1] < a[0]) { uint32_t t = a[0]; a[0] = a[n - 1]; a[n - 1] = t; }
+        if (a[n - 1] < a[mid]) { uint32_t t = a[mid]; a[mid] = a[n - 1]; a[n - 1] = t; }
+        uint32_t pivot = a[mid];
+        size_t i = 0, j = n - 1;
+        for (;;) {
+            while (a[i] < pivot) i++;
+            while (a[j] > pivot) j--;
+            if (i >= j) break;
+            uint32_t t = a[i]; a[i] = a[j]; a[j] = t;
+            i++; j--;
+        }
+        size_t left = j + 1;
+        size_t right = n - left;
+        if (left < right) {
+            introsort_u32_rec(a, left, depth);
+            a += left;
+            n = right;
+        } else {
+            introsort_u32_rec(a + left, right, depth);
+            n = left;
+        }
+    }
+    insertion_sort_u32(a, n);
+}
+
+static void sort_u32_idiomatic(uint32_t *a, size_t n) {
+    if (n < 2) return;
+    int depth = 2 * (63 - __builtin_clzll((unsigned long long)n));
+    introsort_u32_rec(a, n, depth);
 }
 
 static uint64_t hash_u64_arr(const uint64_t *a, int n) {
@@ -66,35 +200,70 @@ static uint64_t hash_u32_arr(const uint32_t *a, int n) {
 static uint64_t bench_sort_u64_idiomatic(void) {
     int n = (int)bench_black_box_u64(SORT_N);
     memcpy(g_work_u64, g_src_u64, (size_t)n * sizeof(uint64_t));
-    qsort(g_work_u64, (size_t)n, sizeof(uint64_t), cmp_u64);
+    sort_u64_idiomatic(g_work_u64, (size_t)n);
     return hash_u64_arr(g_work_u64, n);
 }
 
 static uint64_t bench_sort_u64_optimized(void) {
     int n = (int)bench_black_box_u64(SORT_N);
     memcpy(g_work_u64, g_src_u64, (size_t)n * sizeof(uint64_t));
-    uint32_t hist[8][256];
-    memset(hist, 0, sizeof(hist));
+    // 2-level L1-blocked 8-bit MSD radix sort (bytes 7 and 6) + L1 insertion sort.
+    uint32_t starts0[256];
+    uint32_t cursors0[256];
+    memset(cursors0, 0, sizeof(cursors0));
+    for (int i = 0; i < n; i++) {
+        cursors0[g_work_u64[i] >> 56]++;
+    }
+    if (cursors0[g_work_u64[0] >> 56] == (uint32_t)n) {
+        sort_u64_idiomatic(g_work_u64, (size_t)n);
+        return hash_u64_arr(g_work_u64, n);
+    }
+    uint32_t sum = 0;
+    for (int b = 0; b < 256; b++) {
+        uint32_t c = cursors0[b];
+        starts0[b] = sum;
+        cursors0[b] = sum;
+        sum += c;
+    }
     for (int i = 0; i < n; i++) {
         uint64_t v = g_work_u64[i];
-        hist[0][v & 255]++; hist[1][(v >> 8) & 255]++;
-        hist[2][(v >> 16) & 255]++; hist[3][(v >> 24) & 255]++;
-        hist[4][(v >> 32) & 255]++; hist[5][(v >> 40) & 255]++;
-        hist[6][(v >> 48) & 255]++; hist[7][(v >> 56) & 255]++;
+        g_tmp_u64[cursors0[v >> 56]++] = v;
     }
-    uint64_t *src = g_work_u64, *dst = g_tmp_u64;
-    for (int p = 0; p < 8; p++) {
-        uint32_t *cnt = hist[p];
-        uint32_t sum = 0;
-        for (int b = 0; b < 256; b++) { uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
-        int shift = p * 8;
-        for (int i = 0; i < n; i++) {
-            uint64_t v = src[i];
-            dst[cnt[(v >> shift) & 255]++] = v;
+    uint32_t hist1[256];
+    for (int b = 0; b < 256; b++) {
+        uint32_t start = starts0[b];
+        uint32_t cnt = cursors0[b] - start;
+        if (cnt == 0) continue;
+        const uint64_t *aux_b = g_tmp_u64 + start;
+        uint64_t *dst_b = g_work_u64 + start;
+        if (cnt <= 32) {
+            memcpy(dst_b, aux_b, (size_t)cnt * sizeof(uint64_t));
+            if (cnt > 1) insertion_sort_u64(dst_b, cnt);
+        } else {
+            memset(hist1, 0, sizeof(hist1));
+            for (uint32_t i = 0; i < cnt; i++) {
+                hist1[(aux_b[i] >> 48) & 255]++;
+            }
+            uint32_t s1 = 0, max_c = 0;
+            for (int k = 0; k < 256; k++) {
+                uint32_t c = hist1[k];
+                if (c > max_c) max_c = c;
+                hist1[k] = s1;
+                s1 += c;
+            }
+            if (max_c <= 32) {
+                for (uint32_t i = 0; i < cnt; i++) {
+                    uint64_t v = aux_b[i];
+                    dst_b[hist1[(v >> 48) & 255]++] = v;
+                }
+                insertion_sort_u64(dst_b, cnt);
+            } else {
+                memcpy(dst_b, aux_b, (size_t)cnt * sizeof(uint64_t));
+                sort_u64_idiomatic(dst_b, cnt);
+            }
         }
-        uint64_t *t = src; src = dst; dst = t;
     }
-    return hash_u64_arr(src, n);
+    return hash_u64_arr(g_work_u64, n);
 }
 
 // ============================================================================
@@ -103,7 +272,7 @@ static uint64_t bench_sort_u64_optimized(void) {
 static uint64_t bench_sort_u32_idiomatic(void) {
     int n = (int)bench_black_box_u64(SORT_N);
     memcpy(g_work_u32, g_src_u32, (size_t)n * sizeof(uint32_t));
-    qsort(g_work_u32, (size_t)n, sizeof(uint32_t), cmp_u32);
+    sort_u32_idiomatic(g_work_u32, (size_t)n);
     return hash_u32_arr(g_work_u32, n);
 }
 
@@ -165,8 +334,10 @@ static uint64_t bench_bsearch_optimized(void) {
             size_t half = len >> 1;
             size_t mid = base + half;
             uint64_t v = g_sorted_u64[mid];
-            __asm__("" : "+r"(base));
-            base = (v <= target) ? mid : base;
+            __asm__("cmp %2, %1\n\tcmovbe %3, %0"
+                    : "+r"(base)
+                    : "r"(v), "r"(target), "r"(mid)
+                    : "cc");
             len -= half;
         }
         if (g_sorted_u64[base] == target) acc += (uint64_t)base + 1ULL;
@@ -179,7 +350,7 @@ static uint64_t bench_bsearch_optimized(void) {
 // ============================================================================
 #define TEXT_LEN 524288
 
-static uint8_t g_text[TEXT_LEN + 64];
+static uint8_t g_text[TEXT_LEN + 128];
 
 static const char *PATTERNS[16] = {
     "status=timeout",
@@ -222,7 +393,7 @@ static void text_init(void) {
         for (int k = 0; k < len && pos < TEXT_LEN; k++) g_text[pos++] = (uint8_t)line[k];
         id++;
     }
-    memset(g_text + TEXT_LEN, 0, 64);
+    memset(g_text + TEXT_LEN, 0, 128);
 }
 
 static uint64_t bench_strsearch_idiomatic(void) {
@@ -249,14 +420,51 @@ static uint64_t bench_strsearch_optimized(void) {
     for (int p = 0; p < 16; p++) {
         const uint8_t *pat = (const uint8_t *)PATTERNS[p];
         size_t m = strlen(PATTERNS[p]);
+        size_t last_off = m - 1;
         __m256i vfirst = _mm256_set1_epi8((char)pat[0]);
-        __m256i vlast  = _mm256_set1_epi8((char)pat[m - 1]);
+        __m256i vlast  = _mm256_set1_epi8((char)pat[last_off]);
         uint64_t count = 0;
         size_t limit = n - m + 1;
         size_t i = 0;
+        for (; i + 128 <= limit; i += 128) {
+            __m256i e0 = _mm256_and_si256(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(g_text + i)), vfirst),
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(g_text + i + last_off)), vlast));
+            __m256i e1 = _mm256_and_si256(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(g_text + i + 32)), vfirst),
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(g_text + i + 32 + last_off)), vlast));
+            __m256i e2 = _mm256_and_si256(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(g_text + i + 64)), vfirst),
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(g_text + i + 64 + last_off)), vlast));
+            __m256i e3 = _mm256_and_si256(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(g_text + i + 96)), vfirst),
+                _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(g_text + i + 96 + last_off)), vlast));
+            __m256i any = _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3));
+            if (__builtin_expect(_mm256_movemask_epi8(any) != 0, 0)) {
+                uint32_t masks[4] = {
+                    (uint32_t)_mm256_movemask_epi8(e0),
+                    (uint32_t)_mm256_movemask_epi8(e1),
+                    (uint32_t)_mm256_movemask_epi8(e2),
+                    (uint32_t)_mm256_movemask_epi8(e3),
+                };
+                for (int k = 0; k < 4; k++) {
+                    uint32_t mask = masks[k];
+                    size_t base_pos = i + (size_t)k * 32;
+                    while (mask) {
+                        unsigned bit = (unsigned)__builtin_ctz(mask);
+                        mask &= mask - 1u;
+                        size_t pos = base_pos + bit;
+                        if (memcmp(g_text + pos + 1, pat + 1, m - 2) == 0) {
+                            count++;
+                            total += (uint64_t)pos + 1ULL;
+                        }
+                    }
+                }
+            }
+        }
         for (; i + 32 <= limit; i += 32) {
             __m256i c0 = _mm256_loadu_si256((const __m256i *)(g_text + i));
-            __m256i c1 = _mm256_loadu_si256((const __m256i *)(g_text + i + m - 1));
+            __m256i c1 = _mm256_loadu_si256((const __m256i *)(g_text + i + last_off));
             uint32_t mask = (uint32_t)_mm256_movemask_epi8(
                 _mm256_and_si256(_mm256_cmpeq_epi8(c0, vfirst), _mm256_cmpeq_epi8(c1, vlast)));
             while (mask) {

@@ -25,83 +25,85 @@ fn lu_init(orig_a: f64[>..]&, orig_b: f64[>..]&) {
 }
 
 fn bench_lu_solve_idiomatic() -> u64 {
+    let n = bench_black_box(LU_N as! u64) as! i64;
+    if n > LU_N { return 0; }
     var a: f64[>..] = [];
     var rhs: f64[>..] = [];
     var x: f64[>..] = [];
-    a.resize(LU_N2, 0.0);
-    rhs.resize(LU_N, 0.0);
-    x.resize(LU_N, 0.0);
+    a.resize(n * n, 0.0);
+    rhs.resize(n, 0.0);
+    x.resize(n, 0.0);
 
-    for i in LU_N {
-        for j in LU_N {
+    for i in n {
+        for j in n {
             if i == j {
-                a[i * LU_N + j] = 20.0 + ((i * 17 + 3) & 31) * 0.1;
+                a[i * n + j] = 20.0 + ((i * 17 + 3) & 31) * 0.1;
             } else {
-                a[i * LU_N + j] = (((i * 31 + j * 13) & 63) - 32.0) * 0.01;
+                a[i * n + j] = (((i * 31 + j * 13) & 63) - 32.0) * 0.01;
             }
         }
         rhs[i] = ((i * 23 + 7) & 63) * 0.1 + 1.0;
     }
 
-    for k in LU_N {
+    for k in n {
         var piv = k;
-        var max_val = abs(a[k * LU_N + k]);
-        for i in (k + 1)..LU_N {
-            let v = abs(a[i * LU_N + k]);
+        var max_val = abs(a[k * n + k]);
+        for i in (k + 1)..n {
+            let v = abs(a[i * n + k]);
             if v > max_val {
                 max_val = v;
                 piv = i;
             }
         }
         if piv != k {
-            for j in k..LU_N {
-                let tmp = a[k * LU_N + j];
-                a[k * LU_N + j] = a[piv * LU_N + j];
-                a[piv * LU_N + j] = tmp;
+            for j in k..n {
+                let tmp = a[k * n + j];
+                a[k * n + j] = a[piv * n + j];
+                a[piv * n + j] = tmp;
             }
             let tb = rhs[k];
             rhs[k] = rhs[piv];
             rhs[piv] = tb;
         }
-        for i in (k + 1)..LU_N {
-            let factor = a[i * LU_N + k] / a[k * LU_N + k];
-            for j in (k + 1)..LU_N {
-                a[i * LU_N + j] -= factor * a[k * LU_N + j];
+        for i in (k + 1)..n {
+            let factor = a[i * n + k] / a[k * n + k];
+            for j in (k + 1)..n {
+                a[i * n + j] -= factor * a[k * n + j];
             }
             rhs[i] -= factor * rhs[k];
         }
     }
 
-    var i = LU_N - 1;
+    var i = n - 1;
     while i >= 0 {
         var sum = rhs[i];
-        for j in (i + 1)..LU_N {
-            sum -= a[i * LU_N + j] * x[j];
+        for j in (i + 1)..n {
+            sum -= a[i * n + j] * x[j];
         }
-        x[i] = sum / a[i * LU_N + i];
+        x[i] = sum / a[i * n + i];
         i -= 1;
     }
 
     var acc = 0.0;
-    for idx in LU_N { acc += abs(x[idx]); }
+    for idx in n { acc += abs(x[idx]); }
     return round(acc * 1000000.0) as! u64;
 }
 
 simd fn lu_solve_kernel_opt(
     orig_a: const f64[:], orig_b: const f64[:],
-    a: f64[:], rhs: f64[:], x: f64[:]
+    a: f64[:], rhs: f64[:], x: f64[:], n: i64
 ) -> f64 {
-    if orig_a.len < 16384 || a.len < 16384 || orig_b.len < 128 || rhs.len < 128 || x.len < 128 {
+    if n > 128 || orig_a.len < 16384 || a.len < 16384 || orig_b.len < 128 || rhs.len < 128 || x.len < 128 {
         return 0.0;
     }
     for idx in 16384 { a[idx] = orig_a[idx]; }
     for idx in 128 { rhs[idx] = orig_b[idx]; }
 
-    for k in 128 {
+    for k in n {
         let krow = k * 128;
         var piv = k;
         var max_val = abs(a[krow + k]);
-        for i in (k + 1)..128 {
+        for i in (k + 1)..n {
             let v = abs(a[i * 128 + k]);
             if v > max_val {
                 max_val = v;
@@ -110,7 +112,7 @@ simd fn lu_solve_kernel_opt(
         }
         if piv != k {
             let prow = piv * 128;
-            for j in k..128 {
+            for j in k..n {
                 let tmp = a[krow + j];
                 a[krow + j] = a[prow + j];
                 a[prow + j] = tmp;
@@ -123,51 +125,35 @@ simd fn lu_solve_kernel_opt(
         let rk = rhs[k];
 
         var i = k + 1;
-        while i + 1 < 128 {
+        while i + 1 < n {
             let r0 = i * 128;
             let r1 = (i + 1) * 128;
             let f0 = a[r0 + k] * inv_piv;
             let f1 = a[r1 + k] * inv_piv;
-            let skip0 = abs(f0) < 1e-15;
-            let skip1 = abs(f1) < 1e-15;
-            if !skip0 && !skip1 {
-                rhs[i] -= f0 * rk;
-                rhs[i + 1] -= f1 * rk;
-                for j in (k + 1)..128 {
-                    let akj = a[krow + j];
-                    a[r0 + j] -= f0 * akj;
-                    a[r1 + j] -= f1 * akj;
-                }
-            } else if !skip0 {
-                rhs[i] -= f0 * rk;
-                for j in (k + 1)..128 {
-                    a[r0 + j] -= f0 * a[krow + j];
-                }
-            } else if !skip1 {
-                rhs[i + 1] -= f1 * rk;
-                for j in (k + 1)..128 {
-                    a[r1 + j] -= f1 * a[krow + j];
-                }
+            rhs[i] -= f0 * rk;
+            rhs[i + 1] -= f1 * rk;
+            for j in (k + 1)..n {
+                let akj = a[krow + j];
+                a[r0 + j] -= f0 * akj;
+                a[r1 + j] -= f1 * akj;
             }
             i += 2;
         }
-        if i < 128 {
+        if i < n {
             let r0 = i * 128;
             let f0 = a[r0 + k] * inv_piv;
-            if abs(f0) >= 1e-15 {
-                rhs[i] -= f0 * rk;
-                for j in (k + 1)..128 {
-                    a[r0 + j] -= f0 * a[krow + j];
-                }
+            rhs[i] -= f0 * rk;
+            for j in (k + 1)..n {
+                a[r0 + j] -= f0 * a[krow + j];
             }
         }
     }
 
-    var i = 127;
+    var i = n - 1;
     while i >= 0 {
         let irow = i * 128;
         var sum = rhs[i];
-        for j in (i + 1)..128 {
+        for j in (i + 1)..n {
             sum -= a[irow + j] * x[j];
         }
         x[i] = sum / a[irow + i];
@@ -175,7 +161,7 @@ simd fn lu_solve_kernel_opt(
     }
 
     var acc = 0.0;
-    for idx in 128 { acc += abs(x[idx]); }
+    for idx in n { acc += abs(x[idx]); }
     return acc;
 }
 
@@ -183,7 +169,8 @@ fn bench_lu_solve_optimized(
     orig_a: const f64[:], orig_b: const f64[:],
     work_a: f64[:], work_b: f64[:], work_x: f64[:]
 ) -> u64 {
-    let acc = lu_solve_kernel_opt(orig_a, orig_b, work_a, work_b, work_x);
+    let n = bench_black_box(LU_N as! u64) as! i64;
+    let acc = lu_solve_kernel_opt(orig_a, orig_b, work_a, work_b, work_x, n);
     return round(acc * 1000000.0) as! u64;
 }
 
@@ -205,6 +192,7 @@ fn blur_init(orig: u32[>..]&) {
 }
 
 fn bench_conv2d_blur_idiomatic() -> u64 {
+    let pairs = bench_black_box((BLUR_ROUNDS / 2) as! u64) as! i64;
     var src: u32[>..] = [];
     var dst: u32[>..] = [];
     src.resize(IMG_N, 0);
@@ -216,7 +204,7 @@ fn bench_conv2d_blur_idiomatic() -> u64 {
             dst[y * IMG_W + x] = v;
         }
     }
-    for r in 5 {
+    for r in pairs {
         for y in 1..(IMG_H - 1) {
             for x in 1..(IMG_W - 1) {
                 let s =
@@ -286,14 +274,19 @@ checkfree simd fn blur_round_opt(src: const u32[:], dst: u32[:]) {
     }
 }
 
-checkfree simd fn bench_conv2d_blur_optimized(orig: const u32[:], buf_a: u32[:], buf_b: u32[:]) -> u64 {
+checkfree simd fn blur_kernel_opt(orig: const u32[:], buf_a: u32[:], buf_b: u32[:], pairs: i64) -> u64 {
     if orig.len < 65536 || buf_a.len < 65536 || buf_b.len < 65536 { return 0; }
     for i in 65536 {
-        let v = orig[i];
-        buf_a[i] = v;
-        buf_b[i] = v;
+        buf_a[i] = orig[i];
     }
-    for r in 5 {
+    for i in 256 {
+        buf_b[i] = orig[i];
+        buf_b[65280 + i] = orig[65280 + i];
+        let row = i * 256;
+        buf_b[row] = orig[row];
+        buf_b[row + 255] = orig[row + 255];
+    }
+    for r in pairs {
         blur_round_opt(buf_a, buf_b);
         blur_round_opt(buf_b, buf_a);
     }
@@ -302,6 +295,11 @@ checkfree simd fn bench_conv2d_blur_optimized(orig: const u32[:], buf_a: u32[:],
         sum += buf_a[i] * ((i + 1) as! u64);
     }
     return sum;
+}
+
+fn bench_conv2d_blur_optimized(orig: const u32[:], buf_a: u32[:], buf_b: u32[:]) -> u64 {
+    let pairs = bench_black_box((BLUR_ROUNDS / 2) as! u64) as! i64;
+    return blur_kernel_opt(orig, buf_a, buf_b, pairs);
 }
 
 // ============================================================================
@@ -318,11 +316,13 @@ fn prefix_hist_init(inp: u32[>..]&) {
 }
 
 fn bench_prefix_hist_idiomatic(inp: const u32[:]) -> u64 {
+    let n = bench_black_box(PH_N as! u64) as! i64;
+    if n > inp.len { return 0; }
     var hist: u32[256] = [0; 256];
     var out: u64[>..] = [];
-    out.resize(PH_N, 0);
+    out.resize(n, 0);
     var acc: u64 = 0;
-    for i in PH_N {
+    for i in n {
         let v = inp[i];
         hist[(v & 255) as! i64] += 1;
         acc += v;
@@ -332,18 +332,18 @@ fn bench_prefix_hist_idiomatic(inp: const u32[:]) -> u64 {
     for b in 256 {
         hist_hash += hist[b] * ((b * 17 + 1) as! u64);
     }
-    return hist_hash ^ out[PH_N - 1] ^ (out[PH_N / 2] * 31);
+    return hist_hash ^ out[n - 1] ^ (out[n / 2] * 31);
 }
 
-checkfree fn bench_prefix_hist_optimized(inp: const u32[:], out: u64[:]) -> u64 {
-    if inp.len < 262144 || out.len < 262144 { return 0; }
+checkfree fn prefix_hist_kernel_opt(inp: const u32[:], out: u64[:], n: i64) -> u64 {
+    if n > inp.len || n > out.len || n < 4 { return 0; }
     var h0: u32[256] = [0; 256];
     var h1: u32[256] = [0; 256];
     var h2: u32[256] = [0; 256];
     var h3: u32[256] = [0; 256];
     var acc: u64 = 0;
     var i = 0;
-    while i + 3 < 262144 {
+    while i + 3 < n {
         let v0 = inp[i];
         let v1 = inp[i + 1];
         let v2 = inp[i + 2];
@@ -366,7 +366,12 @@ checkfree fn bench_prefix_hist_optimized(inp: const u32[:], out: u64[:]) -> u64 
         let c = h0[b] + h1[b] + h2[b] + h3[b];
         hist_hash += c * ((b * 17 + 1) as! u64);
     }
-    return hist_hash ^ out[262143] ^ (out[131072] * 31);
+    return hist_hash ^ out[n - 1] ^ (out[n / 2] * 31);
+}
+
+fn bench_prefix_hist_optimized(inp: const u32[:], out: u64[:]) -> u64 {
+    let n = bench_black_box(PH_N as! u64) as! i64;
+    return prefix_hist_kernel_opt(inp, out, n);
 }
 
 // ============================================================================
@@ -466,6 +471,18 @@ fn run_case(
     var batch = min_ns / dt;
     if batch < 1 { batch = 1; }
     if batch > 1000000 { batch = 1000000; }
+
+    for w in 2 {
+        if id == 0 { chk = bench_lu_solve_idiomatic(); }
+        else if id == 1 { chk = bench_lu_solve_optimized(orig_a, orig_b, work_a, work_b, work_x); }
+        else if id == 2 { chk = bench_conv2d_blur_idiomatic(); }
+        else if id == 3 { chk = bench_conv2d_blur_optimized(orig_img, img_a, img_b); }
+        else if id == 4 { chk = bench_prefix_hist_idiomatic(ph_in); }
+        else if id == 5 { chk = bench_prefix_hist_optimized(ph_in, ph_out); }
+        else if id == 6 { chk = bench_monte_carlo_pi_idiomatic(); }
+        else { chk = bench_monte_carlo_pi_optimized(); }
+        chk = bench_black_box(chk);
+    }
 
     var samples: u64[>..] = [];
     for s in num_samples {

@@ -30,14 +30,19 @@ fn bench_sieve_idiomatic() -> u64 {
 }
 
 fn bench_sieve_optimized() -> u64 {
+    use std::arch::x86_64::*;
     let n = black_box(SIEVE_N);
     let limit = (n as f64).sqrt() as usize + 1;
     let mut small = [false; 1024];
-    let mut primes = Vec::with_capacity(256);
+    let mut primes = [0usize; 256];
+    let mut nprimes = 0usize;
     let mut p = 3;
     while p <= limit {
         if !small[p] {
-            primes.push(p);
+            if p > 7 {
+                primes[nprimes] = p;
+                nprimes += 1;
+            }
             let mut m = p * p;
             while m <= limit {
                 small[m] = true;
@@ -46,49 +51,91 @@ fn bench_sieve_optimized() -> u64 {
         }
         p += 2;
     }
-    const SEG_BITS: usize = 262_144;
-    const SEG_WORDS: usize = SEG_BITS / 64;
-    let mut seg = [0u64; SEG_WORDS];
-    let mut sum = 2u64;
-    let max_odd_idx = (n - 1) / 2;
+    let mut wheel = [0u8; 105 + 32];
+    let mut i = 0usize;
+    while i < 105 { wheel[i] = 1; i += 3; }
+    i = 1;
+    while i < 105 { wheel[i] = 1; i += 5; }
+    i = 2;
+    while i < 105 { wheel[i] = 1; i += 7; }
+    wheel.copy_within(0..32, 105);
 
-    let mut low = 1usize;
-    while low <= max_odd_idx {
-        let high = (low + SEG_BITS - 1).min(max_odd_idx);
-        let seg_len = high - low + 1;
-        let words = (seg_len + 63) / 64;
-        seg[..words].fill(0);
+    const SEG_BYTES: usize = 32_736;
+    let mut seg = [0u8; 32_768];
+    let mut sum = 17u64; // 2 + 3 + 5 + 7
+    let max_odd_idx = (n - 1) >> 1;
+    let mut wpos = 0usize;
 
-        let seg_val_lo = 2 * low + 1;
-        let seg_val_hi = 2 * high + 1;
-        for &p in &primes {
-            let mut start = p * p;
-            if start > seg_val_hi { break; }
-            if start < seg_val_lo {
-                let rem = seg_val_lo % p;
-                start = if rem == 0 { seg_val_lo } else { seg_val_lo + (p - rem) };
-                if (start & 1) == 0 { start += p; }
+    unsafe {
+        let vzero = _mm256_setzero_si256();
+        let mut low = 1usize;
+        while low <= max_odd_idx {
+            let high = (low + SEG_BYTES - 1).min(max_odd_idx);
+            let seg_len = high - low + 1;
+            let fill_len = (seg_len + 31) & !31;
+            let mut wp = wpos;
+            let mut off = 0usize;
+            while off < fill_len {
+                let v = _mm256_loadu_si256(wheel.as_ptr().add(wp) as *const __m256i);
+                _mm256_storeu_si256(seg.as_mut_ptr().add(off) as *mut __m256i, v);
+                wp += 32;
+                if wp >= 105 { wp -= 105; }
+                off += 32;
             }
-            let mut idx = (start - seg_val_lo) >> 1;
-            while idx < seg_len {
-                seg[idx >> 6] |= 1u64 << (idx & 63);
-                idx += p;
+            wpos = (wpos + seg_len) % 105;
+
+            let seg_val_lo = (low << 1) + 1;
+            let seg_val_hi = (high << 1) + 1;
+            let seg_ptr = seg.as_mut_ptr();
+            for pi in 0..nprimes {
+                let pr = *primes.get_unchecked(pi);
+                let mut start = pr * pr;
+                if start > seg_val_hi { break; }
+                if start < seg_val_lo {
+                    let rem = seg_val_lo % pr;
+                    start = if rem == 0 { seg_val_lo } else { seg_val_lo + (pr - rem) };
+                    if (start & 1) == 0 { start += pr; }
+                }
+                let mut idx = (start - seg_val_lo) >> 1;
+                let pr2 = pr << 1;
+                let pr3 = pr2 + pr;
+                let pr4 = pr << 2;
+                while idx + pr3 < seg_len {
+                    *seg_ptr.add(idx) = 1;
+                    *seg_ptr.add(idx + pr) = 1;
+                    *seg_ptr.add(idx + pr2) = 1;
+                    *seg_ptr.add(idx + pr3) = 1;
+                    idx += pr4;
+                }
+                while idx < seg_len {
+                    *seg_ptr.add(idx) = 1;
+                    idx += pr;
+                }
             }
-        }
-        let tail = seg_len & 63;
-        if tail != 0 {
-            seg[words - 1] |= !((1u64 << tail) - 1);
-        }
-        for w in 0..words {
-            let mut inv = !seg[w];
-            let base_val = (seg_val_lo + w * 128) as u64;
-            while inv != 0 {
-                let tz = inv.trailing_zeros() as u64;
-                sum += base_val + tz * 2;
-                inv &= inv - 1;
+
+            let full = seg_len & !31;
+            let mut si = 0usize;
+            while si < full {
+                let mut m = _mm256_movemask_epi8(
+                    _mm256_cmpeq_epi8(_mm256_loadu_si256(seg_ptr.add(si) as *const __m256i), vzero),
+                ) as u32;
+                if m != 0 {
+                    let base_val = (seg_val_lo + (si << 1)) as u64;
+                    while m != 0 {
+                        sum += base_val + ((m.trailing_zeros() as u64) << 1);
+                        m &= m - 1;
+                    }
+                }
+                si += 32;
             }
+            while si < seg_len {
+                if *seg_ptr.add(si) == 0 {
+                    sum += (seg_val_lo + (si << 1)) as u64;
+                }
+                si += 1;
+            }
+            low += SEG_BYTES;
         }
-        low += SEG_BITS;
     }
     sum
 }
@@ -440,21 +487,12 @@ fn bench_fft_optimized(re: &mut [f64], im: &mut [f64], tw_r: &[f64], tw_i: &[f64
         let mut len = 8;
         while len <= n {
             let half = len >> 1;
-            let step = n / len;
+            let twr = tw_r.as_ptr().add(half);
+            let twi = tw_i.as_ptr().add(half);
             for i in (0..n).step_by(len) {
                 for k in (0..half).step_by(4) {
-                    let wr = _mm256_set_pd(
-                        *tw_r.get_unchecked((k + 3) * step),
-                        *tw_r.get_unchecked((k + 2) * step),
-                        *tw_r.get_unchecked((k + 1) * step),
-                        *tw_r.get_unchecked(k * step),
-                    );
-                    let wi = _mm256_set_pd(
-                        *tw_i.get_unchecked((k + 3) * step),
-                        *tw_i.get_unchecked((k + 2) * step),
-                        *tw_i.get_unchecked((k + 1) * step),
-                        *tw_i.get_unchecked(k * step),
-                    );
+                    let wr = _mm256_loadu_pd(twr.add(k));
+                    let wi = _mm256_loadu_pd(twi.add(k));
                     let ur = _mm256_loadu_pd(re.as_ptr().add(i + k));
                     let ui = _mm256_loadu_pd(im.as_ptr().add(i + k));
                     let vr = _mm256_loadu_pd(re.as_ptr().add(i + k + half));
@@ -478,11 +516,17 @@ fn main() {
     let sha_buf = make_sha_buf();
     let mut re = vec![0.0; FFT_N];
     let mut im = vec![0.0; FFT_N];
-    let mut tw_r = vec![0.0; FFT_N / 2];
-    let mut tw_i = vec![0.0; FFT_N / 2];
-    for k in 0..(FFT_N / 2) {
-        let (c, s) = trig_angle(-2.0 * FFT_PI * k as f64 / FFT_N as f64);
-        tw_r[k] = c; tw_i[k] = s;
+    let mut tw_r = vec![0.0; FFT_N];
+    let mut tw_i = vec![0.0; FFT_N];
+    let mut half = 4usize;
+    while half <= FFT_N / 2 {
+        let len_f = (half << 1) as f64;
+        for k in 0..half {
+            let (c, s) = trig_angle(-2.0 * FFT_PI * k as f64 / len_f);
+            tw_r[half + k] = c;
+            tw_i[half + k] = s;
+        }
+        half <<= 1;
     }
 
     bench_run("sieve", "idiomatic", bench_sieve_idiomatic, 15_000_000, 15);

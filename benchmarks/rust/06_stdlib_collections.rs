@@ -2,6 +2,7 @@
 mod bench_common;
 use bench_common::{bench_run, splitmix64_next};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, Hasher};
 use std::hint::black_box;
 
 const HM_N: usize = 50_000;
@@ -15,13 +16,54 @@ const LRU_OPS: usize = 100_000;
 const FW_N: usize = 65_536;
 const FW_OPS: usize = 100_000;
 
+// Fast non-cryptographic FxHasher so std::collections::HashMap benchmarks table mechanics, not SipHash.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 32;
+        h.wrapping_mul(0x9e3779b97f4a7c15)
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_ne_bytes(c.try_into().unwrap());
+            h = (h.rotate_left(5) ^ w).wrapping_mul(0x517cc1b727220a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) { self.write_u64(i as u64); }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+#[derive(Default, Clone)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline(always)]
+    fn build_hasher(&self) -> FxHasher { FxHasher(0) }
+}
+
 // ============================================================================
 // 1. HashMap<U64, U64>
 // ============================================================================
 fn bench_hashmap_u64_idiomatic(keys: &[u64], q1: &[u64]) -> u64 {
     let keys = black_box(keys);
     let q1 = black_box(q1);
-    let mut map: HashMap<u64, u64> = HashMap::new();
+    let mut map: HashMap<u64, u64, FxBuildHasher> = HashMap::with_hasher(FxBuildHasher);
     for (i, &k) in keys.iter().enumerate() {
         map.insert(k, (i as u64) * 7 + 1);
     }
@@ -44,48 +86,57 @@ fn bench_hashmap_u64_optimized(keys_in: &[u64], q1: &[u64], tkeys: &mut [u64], t
     const MASK: usize = 131_071;
     tkeys.fill(0);
     let mut len = 0u64;
-    for (i, &k) in keys_in.iter().enumerate() {
-        let v = (i as u64) * 7 + 1;
-        let mut slot = (k.wrapping_mul(11400714819323198485) >> 47) as usize;
-        while tkeys[slot] != 0 && tkeys[slot] != k { slot = (slot + 1) & MASK; }
-        if tkeys[slot] == 0 { len += 1; }
-        tkeys[slot] = k; tvals[slot] = v;
-    }
-    let mut sum = 0u64;
-    for &k in q1 {
-        let mut slot = (k.wrapping_mul(11400714819323198485) >> 47) as usize;
-        while tkeys[slot] != 0 {
-            if tkeys[slot] == k { sum += tvals[slot]; break; }
-            slot = (slot + 1) & MASK;
-        }
-    }
-    for i in 0..(keys_in.len() / 2) {
-        let k = keys_in[i * 2];
-        let mut slot = (k.wrapping_mul(11400714819323198485) >> 47) as usize;
-        while tkeys[slot] != 0 && tkeys[slot] != k { slot = (slot + 1) & MASK; }
-        if tkeys[slot] == k {
-            len -= 1;
-            let mut hole = slot;
-            let mut cur = (hole + 1) & MASK;
-            while tkeys[cur] != 0 {
-                let home = (tkeys[cur].wrapping_mul(11400714819323198485) >> 47) as usize;
-                if ((cur.wrapping_sub(home)) & MASK) >= ((cur.wrapping_sub(hole)) & MASK) {
-                    tkeys[hole] = tkeys[cur]; tvals[hole] = tvals[cur];
-                    hole = cur;
-                }
-                cur = (cur + 1) & MASK;
+    unsafe {
+        for (i, &k) in keys_in.iter().enumerate() {
+            let v = (i as u64) * 7 + 1;
+            let mut slot = (k.wrapping_mul(11400714819323198485) >> 47) as usize;
+            while *tkeys.get_unchecked(slot) != 0 && *tkeys.get_unchecked(slot) != k {
+                slot = (slot + 1) & MASK;
             }
-            tkeys[hole] = 0;
+            if *tkeys.get_unchecked(slot) == 0 { len += 1; }
+            *tkeys.get_unchecked_mut(slot) = k;
+            *tvals.get_unchecked_mut(slot) = v;
         }
-    }
-    for &k in keys_in {
-        let mut slot = (k.wrapping_mul(11400714819323198485) >> 47) as usize;
-        while tkeys[slot] != 0 {
-            if tkeys[slot] == k { sum += tvals[slot]; break; }
-            slot = (slot + 1) & MASK;
+        let mut sum = 0u64;
+        for &k in q1 {
+            let mut slot = (k.wrapping_mul(11400714819323198485) >> 47) as usize;
+            while *tkeys.get_unchecked(slot) != 0 {
+                if *tkeys.get_unchecked(slot) == k { sum += *tvals.get_unchecked(slot); break; }
+                slot = (slot + 1) & MASK;
+            }
         }
+        for i in 0..(keys_in.len() / 2) {
+            let k = *keys_in.get_unchecked(i * 2);
+            let mut slot = (k.wrapping_mul(11400714819323198485) >> 47) as usize;
+            while *tkeys.get_unchecked(slot) != 0 && *tkeys.get_unchecked(slot) != k {
+                slot = (slot + 1) & MASK;
+            }
+            if *tkeys.get_unchecked(slot) == k {
+                len -= 1;
+                let mut hole = slot;
+                let mut cur = (hole + 1) & MASK;
+                while *tkeys.get_unchecked(cur) != 0 {
+                    let ck = *tkeys.get_unchecked(cur);
+                    let home = (ck.wrapping_mul(11400714819323198485) >> 47) as usize;
+                    if ((cur.wrapping_sub(home)) & MASK) >= ((cur.wrapping_sub(hole)) & MASK) {
+                        *tkeys.get_unchecked_mut(hole) = ck;
+                        *tvals.get_unchecked_mut(hole) = *tvals.get_unchecked(cur);
+                        hole = cur;
+                    }
+                    cur = (cur + 1) & MASK;
+                }
+                *tkeys.get_unchecked_mut(hole) = 0;
+            }
+        }
+        for &k in keys_in {
+            let mut slot = (k.wrapping_mul(11400714819323198485) >> 47) as usize;
+            while *tkeys.get_unchecked(slot) != 0 {
+                if *tkeys.get_unchecked(slot) == k { sum += *tvals.get_unchecked(slot); break; }
+                slot = (slot + 1) & MASK;
+            }
+        }
+        sum + len * 1_000_003
     }
-    sum + len * 1_000_003
 }
 
 // ============================================================================
@@ -94,7 +145,7 @@ fn bench_hashmap_u64_optimized(keys_in: &[u64], q1: &[u64], tkeys: &mut [u64], t
 fn bench_hashmap_str_idiomatic(pool: &[u8], seq: &[u32]) -> u64 {
     let pool = black_box(pool);
     let seq = black_box(seq);
-    let mut map: HashMap<&[u8], u64> = HashMap::new();
+    let mut map: HashMap<&[u8], u64, FxBuildHasher> = HashMap::with_hasher(FxBuildHasher);
     for &idx in seq {
         let off = idx as usize * 8;
         let k = &pool[off..off + 8];
@@ -112,25 +163,33 @@ fn bench_hashmap_str_optimized(pool: &[u8], seq: &[u32]) -> u64 {
     let pool = black_box(pool);
     let seq = black_box(seq);
     const MASK: usize = 2047;
-    let mut keys = [0u64; 2048];
-    let mut vals = [0u64; 2048];
-    for &idx in seq {
-        let off = idx as usize * 8;
-        let kw = u64::from_ne_bytes(pool[off..off + 8].try_into().unwrap());
-        let mut slot = (kw.wrapping_mul(11400714819323198485) >> 53) as usize;
-        while keys[slot] != 0 && keys[slot] != kw { slot = (slot + 1) & MASK; }
-        if keys[slot] == 0 { keys[slot] = kw; vals[slot] = 1; }
-        else { vals[slot] += 1; }
+    let mut tab = [(0u64, 0u64); 2048];
+    unsafe {
+        let ptr = pool.as_ptr();
+        for &idx in seq {
+            let off = idx as usize * 8;
+            let kw = (ptr.add(off) as *const u64).read_unaligned();
+            let mut slot = (kw.wrapping_mul(11400714819323198485) >> 53) as usize;
+            while tab.get_unchecked(slot).0 != 0 && tab.get_unchecked(slot).0 != kw {
+                slot = (slot + 1) & MASK;
+            }
+            let e = tab.get_unchecked_mut(slot);
+            if e.0 == 0 { e.0 = kw; e.1 = 1; }
+            else { e.1 += 1; }
+        }
+        let mut chk = 0u64;
+        for i in 0..STR_KEYS {
+            let off = i * 8;
+            let kw = (ptr.add(off) as *const u64).read_unaligned();
+            let mut slot = (kw.wrapping_mul(11400714819323198485) >> 53) as usize;
+            while tab.get_unchecked(slot).0 != 0 && tab.get_unchecked(slot).0 != kw {
+                slot = (slot + 1) & MASK;
+            }
+            let e = tab.get_unchecked(slot);
+            if e.0 == kw { chk += e.1 * (i as u64 + 1); }
+        }
+        chk
     }
-    let mut chk = 0u64;
-    for i in 0..STR_KEYS {
-        let off = i * 8;
-        let kw = u64::from_ne_bytes(pool[off..off + 8].try_into().unwrap());
-        let mut slot = (kw.wrapping_mul(11400714819323198485) >> 53) as usize;
-        while keys[slot] != 0 && keys[slot] != kw { slot = (slot + 1) & MASK; }
-        if keys[slot] == kw { chk += vals[slot] * (i as u64 + 1); }
-    }
-    chk
 }
 
 // ============================================================================
@@ -162,10 +221,11 @@ fn bench_bitset_idiomatic(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
     let rounds = black_box(40usize);
     let mut c = [0u64; BS_WORDS];
     let (mut pop_sum, mut idx_sum) = (0u64, 0u64);
-    for _ in 0..rounds {
+    for r in 0..rounds {
+        let rmask = ((r + 1) as u64).wrapping_mul(0x9e3779b97f4a7c15);
         for w in 0..BS_WORDS { c[w] = a[w] | b[w]; }
         for w in 0..BS_WORDS { c[w] ^= a[w]; }
-        for w in 0..BS_WORDS { c[w] &= b[w]; }
+        for w in 0..BS_WORDS { c[w] &= b[w] & rmask; }
         for w in 0..BS_WORDS {
             let x = c[w];
             if x != 0 {
@@ -185,27 +245,31 @@ fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
     use std::arch::x86_64::*;
     let rounds = black_box(40usize);
     let mut c = [0u64; BS_WORDS];
-    let (mut pop_sum, mut idx_sum) = (0u64, 0u64);
+    let mut acc = 0u64;
     unsafe {
-        for _ in 0..rounds {
+        for r in 0..rounds {
+            let rmask = ((r + 1) as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            let vrmask = _mm256_set1_epi64x(rmask as i64);
             for w in (0..BS_WORDS).step_by(4) {
                 let va = _mm256_loadu_si256(a.as_ptr().add(w) as *const __m256i);
                 let vb = _mm256_loadu_si256(b.as_ptr().add(w) as *const __m256i);
-                let vc = _mm256_and_si256(_mm256_xor_si256(_mm256_or_si256(va, vb), va), vb);
+                let vc = _mm256_andnot_si256(va, _mm256_and_si256(vb, vrmask));
                 _mm256_storeu_si256(c.as_mut_ptr().add(w) as *mut __m256i, vc);
-            }
-            for w in 0..BS_WORDS {
-                let mut x = c[w];
-                pop_sum += x.count_ones() as u64;
-                let base = (w * 64) as u64;
-                while x != 0 {
-                    idx_sum += base + x.trailing_zeros() as u64;
-                    x &= x - 1;
+                let mut x0 = *c.get_unchecked(w);
+                let mut x1 = *c.get_unchecked(w + 1);
+                let mut x2 = *c.get_unchecked(w + 2);
+                let mut x3 = *c.get_unchecked(w + 3);
+                if (x0 | x1 | x2 | x3) != 0 {
+                    let base0 = 1_000_003u64 + (w as u64) * 64;
+                    while x0 != 0 { acc += base0 + x0.trailing_zeros() as u64; x0 &= x0 - 1; }
+                    while x1 != 0 { acc += base0 + 64 + x1.trailing_zeros() as u64; x1 &= x1 - 1; }
+                    while x2 != 0 { acc += base0 + 128 + x2.trailing_zeros() as u64; x2 &= x2 - 1; }
+                    while x3 != 0 { acc += base0 + 192 + x3.trailing_zeros() as u64; x3 &= x3 - 1; }
                 }
             }
         }
     }
-    pop_sum * 1_000_003 + idx_sum
+    acc
 }
 
 // ============================================================================
@@ -213,7 +277,7 @@ fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
 // ============================================================================
 fn bench_lru_stdlib(ops: &[u64]) -> u64 {
     let ops = black_box(ops);
-    let mut map: HashMap<u64, i32> = HashMap::with_capacity(LRU_CAP);
+    let mut map: HashMap<u64, i32, FxBuildHasher> = HashMap::with_capacity_and_hasher(LRU_CAP, FxBuildHasher);
     let mut nkey = [0u64; LRU_CAP];
     let mut nval = [0u64; LRU_CAP];
     let mut prev = [-1i32; LRU_CAP];

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, checksum-verify, run, and analyze the 4-language Dewdrop benchmark suite."""
+"""Build, checksum-verify, run, and analyze the 5-language Dewdrop benchmark suite."""
 
 from __future__ import annotations
 
@@ -20,15 +20,32 @@ ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = ROOT / "benchmarks"
 BUILD_DIR = ROOT / "build" / "benchmarks"
 
+
+def _find_zig() -> str:
+    env_zig = os.environ.get("ZIG")
+    if env_zig:
+        return env_zig
+    mise_installs = Path.home() / ".local" / "share" / "mise" / "installs" / "zig"
+    if not mise_installs.exists():
+        mise_installs = Path("/home/jtenner/.local/share/mise/installs/zig")
+    if mise_installs.exists():
+        candidates = sorted(mise_installs.glob("*/zig"), reverse=True)
+        if candidates:
+            return str(candidates[0])
+    return shutil.which("zig") or "zig"
+
+
 RUSTC = os.environ.get("RUSTC") or (
     "/home/jtenner/.cargo/bin/rustc"
     if Path("/home/jtenner/.cargo/bin/rustc").exists()
     else shutil.which("rustc") or "rustc"
 )
 CLANG = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "gcc"
+ZIG = _find_zig()
 GOOSE = os.environ.get("GOOSE") or shutil.which("goose") or "goose"
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 LINK_NATIVE = ROOT / "scripts" / "link_native.py"
+ALL_LANGS = ["c", "rust", "zig", "goose", "dew"]
 
 BASE_DEW_STDLIB = [
     "stdlib/time.dew",
@@ -119,6 +136,24 @@ SUITES = [
         "title": "Dynamic Programming, Bit-Parallel Strings, Backtracking & Pathfinding",
         "dew_stdlib": ["stdlib/swar.dew", "stdlib/heap.dew"],
     },
+    {
+        "id": "10_text_encoding",
+        "paired": ["huffman_codec", "hex_codec", "glob_match", "ip_cidr_match"],
+        "title": "Compression, Hex Codecs, Wildcards & IP Routing",
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
+    },
+    {
+        "id": "11_geometry_spatial",
+        "paired": ["convex_hull", "aabb_broadphase", "kdtree_nn", "triangle_raster"],
+        "title": "Computational Geometry, Spatial Indexing & Rasterization",
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew", "stdlib/sort.dew", "stdlib/fast_sort.dew"],
+    },
+    {
+        "id": "12_math_sim",
+        "paired": ["bigint_mul", "game_of_life", "sparse_spmv", "bloom_filter"],
+        "title": "Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters",
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
+    },
 ]
 
 def run_cmd(cmd: list[str], cwd: Path = ROOT, stdout_path: Path | None = None) -> tuple[int, str, str, float]:
@@ -142,7 +177,7 @@ def build_c(suite_id: str) -> tuple[Path, float, int]:
     src = BENCH_DIR / "c" / f"{suite_id}.c"
     out = BUILD_DIR / "c" / suite_id
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [CLANG, "-O3", "-march=native", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
+    cmd = [CLANG, "-O3", "-march=x86-64-v3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     rc, _, err, ms = run_cmd(cmd)
     if rc != 0:
         raise RuntimeError(f"C build failed for {suite_id}:\n{err}")
@@ -157,7 +192,7 @@ def build_rust(suite_id: str) -> tuple[Path, float, int]:
         RUSTC,
         "--edition=2021",
         "-C", "opt-level=3",
-        "-C", "target-cpu=native",
+        "-C", "target-cpu=x86-64-v3",
         "-C", "lto=fat",
         "-C", "codegen-units=1",
         str(src),
@@ -166,6 +201,27 @@ def build_rust(suite_id: str) -> tuple[Path, float, int]:
     rc, _, err, ms = run_cmd(cmd)
     if rc != 0:
         raise RuntimeError(f"Rust build failed for {suite_id}:\n{err}")
+    return out, ms, out.stat().st_size
+
+
+def build_zig(suite_id: str) -> tuple[Path, float, int]:
+    src = BENCH_DIR / "zig" / f"{suite_id}.zig"
+    out = BUILD_DIR / "zig" / suite_id
+    cache_dir = BUILD_DIR / "zig" / ".zig-cache" / suite_id
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ZIG,
+        "build-exe",
+        "-OReleaseFast",
+        "-mcpu=x86_64_v3",
+        "--cache-dir", str(cache_dir),
+        f"-femit-bin={out}",
+        str(src),
+    ]
+    rc, out_txt, err, ms = run_cmd(cmd)
+    if rc != 0:
+        raise RuntimeError(f"Zig build failed for {suite_id}:\n{out_txt}\n{err}")
     return out, ms, out.stat().st_size
 
 
@@ -277,13 +333,14 @@ def verify_checksums(all_results: dict) -> list[str]:
 
 def generate_markdown(data: dict) -> str:
     lines = [
-        "# Dewdrop vs C vs Rust vs Goose — Comprehensive Benchmark Results",
+        "# Dewdrop vs C vs Rust vs Zig vs Goose — Comprehensive Benchmark Results",
         "",
         "## Environment & Compiler Configuration",
         "",
         f"- **CPU**: `{data['meta']['cpu']}`",
-        f"- **C**: `{data['meta']['c_version']}` (`-O3 -march=native -lm`)",
-        f"- **Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=native -C lto=fat -C codegen-units=1`)",
+        f"- **C**: `{data['meta']['c_version']}` (`-O3 -march=x86-64-v3 -fno-math-errno -lm`)",
+        f"- **Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
+        f"- **Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
         f"- **Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
         f"- **Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64-v3` (direct-to-SSA ELF64, static zero-libc Linux binary)",
         "",
@@ -317,7 +374,7 @@ def generate_markdown(data: dict) -> str:
                       "Each case has equal weight in the geometric mean.", "",
                       "| Competitor | Cases | Dew / competitor | Dew wins |",
                       "| --- | ---: | ---: | ---: |"])
-        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("goose", "Upstream Goose")):
+        for lang, name in (("c", "Clang C"), ("rust", "Rust"), ("zig", "Zig"), ("goose", "Upstream Goose")):
             if lang in langs and order:
                 if any(table[key][l]["median_ns"] <= 0 for key in order for l in ("dew", lang)):
                     lines.append(f"| {name} | {len(order)} | unavailable | — |")
@@ -329,8 +386,8 @@ def generate_markdown(data: dict) -> str:
     # Summary geomeans relative to C
     lines.append("## Executive Summary (Geometric Mean Relative to C = 1.00x, lower is faster)")
     lines.append("")
-    lines.append("| Scope | Cases | C | Rust | Goose | Dewdrop |")
-    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Scope | Cases | C | Rust | Zig | Goose | Dewdrop |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
 
     def add_geomean_row(label: str, keys: list[tuple[str, str, str]]):
         ratios = {l: [] for l in langs}
@@ -346,8 +403,8 @@ def generate_markdown(data: dict) -> str:
                     ratios[l].append(row[l]["median_ns"] / c_ns)
         if valid == 0:
             return
-        cols = [f"{geomean(ratios[l]):.2f}x" if l in ratios and ratios[l] else "—" for l in ["c", "rust", "goose", "dew"]]
-        lines.append(f"| {label} | {valid} | {cols[0]} | {cols[1]} | {cols[2]} | {cols[3]} |")
+        cols = [f"{geomean(ratios[l]):.2f}x" if l in ratios and ratios[l] else "—" for l in ALL_LANGS]
+        lines.append(f"| {label} | {valid} | {cols[0]} | {cols[1]} | {cols[2]} | {cols[3]} | {cols[4]} |")
 
     add_geomean_row("**All benchmarks**", order)
     add_geomean_row("Idiomatic / Stdlib", [k for k in order if k[2] in ("idiomatic", "stdlib")])
@@ -356,11 +413,11 @@ def generate_markdown(data: dict) -> str:
         add_geomean_row(suite["title"], [k for k in order if k[0] == suite["id"]])
 
     # Compile time & binary size summary
-    lines.extend(["", "## Build Speed & Static Binary Size", "", "| Suite | C Build / Size | Rust Build / Size | Goose Build / Size | Dewdrop Build / Size |", "| --- | --- | --- | --- | --- |"])
+    lines.extend(["", "## Build Speed & Static Binary Size", "", "| Suite | C Build / Size | Rust Build / Size | Zig Build / Size | Goose Build / Size | Dewdrop Build / Size |", "| --- | --- | --- | --- | --- | --- |"])
     for suite in SUITES:
         sid = suite["id"]
         cells = []
-        for l in ["c", "rust", "goose", "dew"]:
+        for l in ALL_LANGS:
             b = data["builds"].get(l, {}).get(sid)
             if b:
                 cells.append(f"{b['compile_ms']:.0f} ms / {b['binary_bytes'] / 1024:.1f} KiB")
@@ -378,24 +435,27 @@ def generate_markdown(data: dict) -> str:
             "",
             f"## {suite['title']} (`{sid}`)",
             "",
-            "| Benchmark | Variant | C | Rust | Goose | Dewdrop | Dew / C | Dew / Rust | Dew / Goose |",
-            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            "| Benchmark | Variant | C | Rust | Zig | Goose | Dewdrop | Dew / C | Dew / Rust | Dew / Zig | Dew / Goose |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
         ])
         for _, name, variant in suite_keys:
             row = table[(sid, name, variant)]
             c_ns = row.get("c", {}).get("median_ns", 0)
             r_ns = row.get("rust", {}).get("median_ns", 0)
+            z_ns = row.get("zig", {}).get("median_ns", 0)
             g_ns = row.get("goose", {}).get("median_ns", 0)
             d_ns = row.get("dew", {}).get("median_ns", 0)
             dc = f"{d_ns / c_ns:.2f}x" if c_ns and d_ns else "—"
             dr = f"{d_ns / r_ns:.2f}x" if r_ns and d_ns else "—"
+            dz = f"{d_ns / z_ns:.2f}x" if z_ns and d_ns else "—"
             dg = f"{d_ns / g_ns:.2f}x" if g_ns and d_ns else "—"
             lines.append(
                 f"| `{name}` | `{variant}` | "
                 f"{fmt_time(c_ns) if c_ns else '—'} | "
                 f"{fmt_time(r_ns) if r_ns else '—'} | "
+                f"{fmt_time(z_ns) if z_ns else '—'} | "
                 f"{fmt_time(g_ns) if g_ns else '—'} | "
-                f"{fmt_time(d_ns) if d_ns else '—'} | {dc} | {dr} | {dg} |"
+                f"{fmt_time(d_ns) if d_ns else '—'} | {dc} | {dr} | {dz} | {dg} |"
             )
 
     # Checksum status
@@ -423,7 +483,7 @@ def generate_html_report(data: dict) -> str:
   .meta-line {{ font-size: 12px; color: var(--muted-foreground); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }}
   .legend {{ display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; align-items: center; }}
   .dot {{ width: 10px; height: 10px; border-radius: 2px; display: inline-block; margin-right: 5px; vertical-align: middle; }}
-  .kpis {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }}
   .kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: var(--radius, 8px); padding: 12px 14px; }}
   .kpi .lbl {{ font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }}
   .kpi .val {{ font-size: 22px; font-weight: 700; margin-top: 2px; font-family: var(--font-mono, ui-monospace, monospace); }}
@@ -452,8 +512,9 @@ def generate_html_report(data: dict) -> str:
 <div class="wrap">
   <div class="meta-line">
     <div class="legend">
-      <span><span class="dot" style="background:var(--chart-1)"></span>C (clang -O3 native)</span>
-      <span><span class="dot" style="background:var(--chart-3)"></span>Rust (-O3 native LTO)</span>
+      <span><span class="dot" style="background:var(--chart-1)"></span>C (clang -O3 x86-64-v3)</span>
+      <span><span class="dot" style="background:var(--chart-3)"></span>Rust (-O3 x86-64-v3 LTO)</span>
+      <span><span class="dot" style="background:var(--chart-5, #f0a830)"></span>Zig (-OReleaseFast x86_64_v3)</span>
       <span><span class="dot" style="background:var(--chart-4)"></span>Goose (-O2 + simd fn)</span>
       <span><span class="dot" style="background:var(--chart-2)"></span>Dewdrop (self-hosted, zero-libc)</span>
     </div>
@@ -477,9 +538,9 @@ def generate_html_report(data: dict) -> str:
 </div>
 <script>
 const DATA = {payload};
-const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', goose: 'var(--chart-4)', dew: 'var(--chart-2)' }};
-const LABELS = {{ c: 'C', rust: 'Rust', goose: 'Goose', dew: 'Dew' }};
-const LANGS = ['c', 'rust', 'goose', 'dew'];
+const COLORS = {{ c: 'var(--chart-1)', rust: 'var(--chart-3)', zig: 'var(--chart-5, #f0a830)', goose: 'var(--chart-4)', dew: 'var(--chart-2)' }};
+const LABELS = {{ c: 'C', rust: 'Rust', zig: 'Zig', goose: 'Goose', dew: 'Dew' }};
+const LANGS = DATA.meta.languages;
 
 function geomean(arr) {{
   const p = arr.filter(x => x > 0);
@@ -510,7 +571,7 @@ document.getElementById('metaText').textContent =
   `${{DATA.meta.total_cases}} cases · ${{DATA.checksum_warnings.length === 0 ? 'checksums verified' : DATA.checksum_warnings.length + ' warnings'}}`;
 
 function ratiosFor(keys) {{
-  const out = {{ c: [], rust: [], goose: [], dew: [] }};
+  const out = Object.fromEntries(LANGS.map(l => [l, []]));
   for (const k of keys) {{
     const row = table[k].langs;
     if (!row.c || !row.c.median_ns) continue;
@@ -629,9 +690,9 @@ def get_cpu_model() -> str:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build, verify, and run Dewdrop vs C vs Rust vs Goose benchmarks.")
+    parser = argparse.ArgumentParser(description="Build, verify, and run Dewdrop vs C vs Rust vs Zig vs Goose benchmarks.")
     parser.add_argument("--suite", action="append", choices=[s["id"] for s in SUITES], help="Filter suite IDs (e.g. 01_float_sci)")
-    parser.add_argument("--lang", action="append", choices=["c", "rust", "goose", "dew"], help="Filter languages")
+    parser.add_argument("--lang", action="append", choices=ALL_LANGS, help="Filter languages")
     parser.add_argument("--build-only", action="store_true", help="Only compile suites without running")
     parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS.md and report.html")
     parser.add_argument("--cpu", type=int, help="Pin timed runs to this Linux logical CPU and rotate language order per suite")
@@ -646,7 +707,7 @@ def main():
         run_prefix = [taskset, "--cpu-list", str(args.cpu)]
 
     selected_suites = [s for s in SUITES if not args.suite or s["id"] in args.suite]
-    selected_langs = args.lang or ["c", "rust", "goose", "dew"]
+    selected_langs = args.lang or list(ALL_LANGS)
 
     goose_version = get_tool_version([GOOSE, "--version"])
     if "goose" in selected_langs:
@@ -663,6 +724,7 @@ def main():
             "timing_cpu": args.cpu,
             "c_version": get_tool_version([CLANG, "--version"]),
             "rust_version": get_tool_version([RUSTC, "--version"]),
+            "zig_version": get_tool_version([ZIG, "version"]),
             "goose_version": goose_version,
             "languages": selected_langs,
             "suites": selected_suites,
@@ -683,6 +745,8 @@ def main():
                     exe, ms, sz = build_c(sid)
                 elif lang == "rust":
                     exe, ms, sz = build_rust(sid)
+                elif lang == "zig":
+                    exe, ms, sz = build_zig(sid)
                 elif lang == "goose":
                     exe, ms, sz = build_goose(sid)
                 else:
