@@ -63,6 +63,422 @@ fn x86_emit_map_plan(code: Words, plan: Words) -> Unit {
     }
 }
 
+fn x86_imap_inv_reg(tape: Words, hdr: U32, val: U32, is_u64: Bool, inv_vals: Words) -> U32 {
+    if val >= hdr && tape[val] != OP_CONST() { return U32_MAX; }
+    let ty = tape[val + 6];
+    if is_u64 { if ty != 3 && ty != 4 { return U32_MAX; } }
+    else { if ty != 1 && ty != 2 { return U32_MAX; } }
+    if tape[val] != OP_CONST() && tape[val] != OP_PARAM() &&
+        (tape[val + 5] == 0 || tape[val + 5] >= HOME_XMM_TAG) { return U32_MAX; }
+    var i = 0u32;
+    while i < inv_vals.length {
+        if inv_vals[i] == val { return 6u32 + i; }
+        i = i + 1;
+    }
+    if inv_vals.length >= 2 { return U32_MAX; }
+    let slot = inv_vals.length;
+    inv_vals.push(val);
+    6u32 + slot
+}
+
+fn x86_imap_lea_idx(code: Words, reg: U32, idx_reg: U32, scale: U32) -> Unit {
+    let rex = 0x48u32 | ((reg >> 3) << 2) | ((idx_reg >> 3) << 1) | (reg >> 3);
+    let mod_bits = if (reg & 7) == X86_REG_RBP { 0x40u32 } else { 0u32 };
+    let modrm = mod_bits | ((reg & 7) << 3) | 4u32;
+    let sib = (scale << 6) | ((idx_reg & 7) << 3) | (reg & 7);
+    code_bytes(code, rex | (0x8Du32 << 8) | (modrm << 16) | (sib << 24), 4);
+    if mod_bits != 0 { code_bytes(code, 0, 1); }
+}
+
+// General runtime-bounded AVX2 elementwise map/fill for U64 (4-wide) and U32 (8-wide).
+// Handles constant/runtime bounds, arbitrary start index, VIEW & ARRAY services,
+// up to 2 source arrays + dst (including in-place same-index dst reads), up to 2
+// loop-invariant scalar broadcasts, and constant fills.
+fn x86_int_map_prefix(code: Words, tape: Words, hdr: U32, probes: Words, actions: Words, cursor: U32) -> Bool {
+    if !x86_f64_vec_loop_entry_ok(tape, hdr, probes, 128) { return false; }
+    let lb = tape[hdr + 2];
+    if cursor >= actions.length || actions[cursor] >= lb { return false; }
+    if x86_f64_vec_xmm_live_at_hdr(tape, hdr, lb) { return false; }
+
+    var br = hdr + 7;
+    while br < lb && tape[br] != OP_BRANCH() {
+        let op = tape[br];
+        if op != OP_MUTABLE_PHI() && op != OP_LOOP_CONTEXT() && op != OP_I32_LT_U() && !x86_find_elem_meta(op) {
+            return false;
+        }
+        br = br + 7;
+    }
+    if br >= lb { return false; }
+    let body = tape[br + 2];
+    let exit_blk = tape[br + 6];
+    if body <= br || body >= lb || tape[body] != OP_BLOCK() || exit_blk <= lb { return false; }
+    let cond = unalias(tape, tape[br + 1]);
+    if tape[cond] != OP_I32_LT_U() || tape[cond + 4] > lb { return false; }
+    let idx = unalias(tape, tape[cond + 1]);
+    let bnd = unalias(tape, tape[cond + 2]);
+    if tape[idx] != OP_MUTABLE_PHI() || tape[idx + 2] != hdr || tape[idx + 6] != TY_U32 ||
+        tape[idx + 5] == 0 || tape[idx + 5] >= HOME_XMM_TAG { return false; }
+    if !x86_f64_div_red_valid_u32_inv(tape, bnd, hdr) { return false; }
+
+    var idx_inc = 0u32;
+    var mv = tape[lb + 3];
+    while mv != 0 {
+        if live_move(tape, mv) {
+            let d = tape[mv + 6];
+            if d != idx || idx_inc != 0 { return false; }
+            let s = unalias(tape, tape[mv + 1]);
+            if x86_f64_div_red_add_const(tape, s, idx, 1) != 1 { return false; }
+            idx_inc = s;
+        }
+        mv = tape[mv + 2];
+    }
+    if idx_inc == 0 || idx_inc <= body || idx_inc >= lb || tape[idx_inc + 4] > lb { return false; }
+
+    var ai = cursor;
+    while ai < actions.length && actions[ai] < body { ai = ai + 3; }
+    if ai >= actions.length || actions[ai] >= lb { return false; }
+    let first_pi = actions[ai + 1];
+    let first_kind = probes[first_pi + 2] & PROBE_RO_MASK;
+    if first_kind != PROBE_RO_U64 && first_kind != PROBE_RO_U32 { return false; }
+    let is_u64 = first_kind == PROBE_RO_U64;
+    let width = if is_u64 { 4u32 } else { 8u32 };
+    let scale = if is_u64 { 3u32 } else { 2u32 };
+    let vshape = if is_u64 { 47u32 } else { 46u32 };
+
+    let regs: Array<U32> = [0, 0, 0, 0, 0, 0];
+    let inv_vals: Array<U32> = [];
+    let plan: Array<U32> = []; // [kind, dst_ymm, arg1, arg2]
+    // kind: 1=load(arg1=pi, arg2=disp), 2=store(arg1=pi, arg2=disp), 3=shift(arg1=op, arg2=imm), 4=bin(arg1=vop, arg2=src1|(src2<<8))
+    var base = U32_MAX;
+    var max_off = 0u32;
+    var dst = U32_MAX;
+    var dst_off = 0u32;
+    var src1 = U32_MAX;
+    var src2 = U32_MAX;
+    var reads_dst = false;
+    var row = body + 7;
+    while row < lb {
+        let op = tape[row];
+        if op == OP_RUNTIME_CALL() {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let is_get = if is_u64 { svc == SVC_VIEW_GET64 || svc == SVC_ARRAY_GET64 }
+                else { svc == SVC_VIEW_GET32 || svc == SVC_ARRAY_GET32 };
+            let is_set = if is_u64 { svc == SVC_VIEW_SET64 || svc == SVC_ARRAY_SET64 }
+                else { svc == SVC_VIEW_SET32 || svc == SVC_ARRAY_SET32 };
+            if (!is_get && !is_set) || ai >= actions.length || actions[ai] != row ||
+                (actions[ai + 2] & U32_LOW31_MASK) != 0 || dst != U32_MAX { return false; }
+            let pi = actions[ai + 1];
+            if probes[pi] >= hdr || (probes[pi + 2] & PROBE_RO_MASK) != first_kind ||
+                probes[pi + 3] >= HOME_XMM_TAG || probes[pi + 4] >= HOME_XMM_TAG { return false; }
+            let args = tape[row + 2];
+            let index_arg = tape[args + 2];
+            if index_arg == 0 { return false; }
+            let addr = x86_map_address(tape, tape[index_arg + 1], idx, hdr);
+            if addr == U64_MAX { return false; }
+            if base == U32_MAX { base = u32_low(addr); }
+            if base != u32_low(addr) { return false; }
+            let elem_off = u32_high(addr);
+            if elem_off > max_off { max_off = elem_off; }
+            if is_get {
+                let ty = tape[row + 6];
+                if is_u64 { if ty != 3 && ty != 4 { return false; } }
+                else { if ty != 1 && ty != 2 { return false; } }
+                if tape[row + 4] > lb { return false; }
+                var res = U32_MAX;
+                var r = 0u32;
+                while r < regs.length {
+                    if regs[r] == 0 || tape[regs[r] + 4] <= row { res = r; break; }
+                    r = r + 1;
+                }
+                if res == U32_MAX { return false; }
+                regs[res] = row;
+                plan.push(1); plan.push(res); plan.push(pi); plan.push(elem_off);
+            } else {
+                if tape[row + 3] != 0 { return false; }
+                let val_arg = tape[index_arg + 2];
+                if val_arg == 0 { return false; }
+                let sval = unalias(tape, tape[val_arg + 1]);
+                let sty = tape[sval + 6];
+                if is_u64 { if sty != 3 && sty != 4 { return false; } }
+                else { if sty != 1 && sty != 2 { return false; } }
+                var sreg = x86_map_reg(&regs, sval);
+                if sreg == U32_MAX { sreg = x86_imap_inv_reg(tape, hdr, sval, is_u64, &inv_vals); }
+                if sreg == U32_MAX { return false; }
+                dst = pi;
+                dst_off = elem_off;
+                plan.push(2); plan.push(sreg); plan.push(pi); plan.push(elem_off);
+            }
+            ai = ai + 3;
+        } else if row == idx_inc {
+            // already validated
+        } else if (is_u64 && (op == 124 || op == 125 || (op >= 131 && op <= 134) || op == 136)) ||
+            (!is_u64 && ((op >= 106 && op <= 108) || (op >= 113 && op <= 116) || op == 118)) {
+            if tape[row + 4] > lb { return false; }
+            let lhs = unalias(tape, tape[row + 1]);
+            let rhs = unalias(tape, tape[row + 2]);
+            let lr = x86_map_reg(&regs, lhs);
+            let is_shift = if is_u64 { op == 134 || op == 136 } else { op == 116 || op == 118 };
+            if is_shift {
+                if lr == U32_MAX {
+                    if !is_u64 && op == 106 { row = row + 7; continue; }
+                    return false;
+                }
+                if tape[rhs] != OP_CONST() { return false; }
+                let sh = u32_low(constant_bits_at(tape, rhs)) & (if is_u64 { 63u32 } else { 31u32 });
+                var res = U32_MAX;
+                var r = 0u32;
+                while r < regs.length {
+                    if regs[r] == 0 || tape[regs[r] + 4] <= row { res = r; break; }
+                    r = r + 1;
+                }
+                if res == U32_MAX { return false; }
+                regs[res] = row;
+                let sflags = if is_u64 { if op == 134 { 11u32 } else { 15u32 } }
+                    else { if op == 116 { 10u32 } else { 14u32 } };
+                plan.push(3); plan.push(res); plan.push(lr | (sflags << 8)); plan.push(sh);
+            } else {
+                let rr = x86_map_reg(&regs, rhs);
+                if lr == U32_MAX && rr == U32_MAX {
+                    // Allow pure index-address OP_I32_ADD when not feeding vector regs.
+                    if op == OP_I32_ADD() { row = row + 7; continue; }
+                    return false;
+                }
+                let ty = tape[row + 6];
+                if is_u64 { if ty != 3 && ty != 4 { return false; } }
+                else { if ty != 1 && ty != 2 { return false; } }
+                var s1 = lr;
+                var s2 = rr;
+                if s1 == U32_MAX { s1 = x86_imap_inv_reg(tape, hdr, lhs, is_u64, &inv_vals); }
+                if s2 == U32_MAX { s2 = x86_imap_inv_reg(tape, hdr, rhs, is_u64, &inv_vals); }
+                if s1 == U32_MAX || s2 == U32_MAX { return false; }
+                var res = U32_MAX;
+                var r = 0u32;
+                while r < regs.length {
+                    if regs[r] == 0 || tape[regs[r] + 4] <= row { res = r; break; }
+                    r = r + 1;
+                }
+                if res == U32_MAX { return false; }
+                regs[res] = row;
+                let vop = if is_u64 {
+                    match op { 124 => 515u32; 125 => 516u32; 131 => 519u32; 132 => 520u32; _ => 521u32 }
+                } else {
+                    match op { 106 => 515u32; 107 => 516u32; 108 => 517u32; 113 => 519u32; 114 => 520u32; _ => 521u32 }
+                };
+                plan.push(4); plan.push(res); plan.push(vop); plan.push(s1 | (s2 << 8));
+            }
+        } else if op == OP_I32_ADD() {
+            // Pure U32 address calculation in a U64 loop (e.g. base + idx + off).
+            if tape[row + 4] > lb { return false; }
+        } else if !x86_find_elem_meta(op) {
+            return false;
+        }
+        row = row + 7;
+    }
+    if dst == U32_MAX || (ai < actions.length && actions[ai] < lb) { return false; }
+    if base != 0 && base != U32_MAX && !x86_f64_div_red_valid_u32_inv(tape, base, hdr) { return false; }
+
+    // Map probe indices in plan to working base GP regs: dst=R8, src1=R9, src2=R10.
+    var pi_i = 0u32;
+    while pi_i < plan.length {
+        let kind = plan[pi_i];
+        if kind == 1 || kind == 2 {
+            let pi = plan[pi_i + 2];
+            if pi == dst {
+                if kind == 1 {
+                    if plan[pi_i + 3] != dst_off { return false; }
+                    reads_dst = true;
+                }
+                plan[pi_i + 2] = X86_REG_R8;
+            } else if src1 == U32_MAX || src1 == pi {
+                src1 = pi;
+                plan[pi_i + 2] = X86_REG_R9;
+            } else if src2 == U32_MAX || src2 == pi {
+                src2 = pi;
+                plan[pi_i + 2] = X86_REG_R10;
+            } else {
+                return false;
+            }
+        }
+        pi_i = pi_i + 4;
+    }
+    let _ = reads_dst;
+
+    // Emit preheader fast guard using only rax, rcx, rdx:
+    //   ecx = idx_0, edx = bnd; if idx_0 >= bnd || bnd - idx_0 < width goto scalar
+    let idx_home = tape[idx + 5];
+    native_slot(code, X86_REG_RCX, idx_home, true, false);
+    native_read(code, tape, bnd, X86_REG_RDX);
+    x86_alu_rr(code, OP_I32_EQ(), false, X86_REG_RCX, X86_REG_RDX);
+    let fast_ge = native_jump(code, X86_JCC_JAE);
+    x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
+    x86_alu_rr(code, OP_I32_SUB(), false, X86_REG_RAX, X86_REG_RCX);
+    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(width, 0), false);
+    let fast_short = native_jump(code, X86_JCC_JB);
+
+    // Frame (80 bytes): [0..24] saved r8..r11, [32] n, [40] idx_0, [48] start_idx,
+    //                   [56] dst_ptr, [64] src1_ptr, [72] src2_ptr.
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 80, true);
+    x86_gp_rsp_slot(code, X86_REG_R8, 0, false);
+    x86_gp_rsp_slot(code, X86_REG_R9, 8, false);
+    x86_gp_rsp_slot(code, X86_REG_R10, 16, false);
+    x86_gp_rsp_slot(code, X86_REG_R11, 24, false);
+
+    // eax = n = (bnd - idx_0) & ~(width - 1), zero-extended to rax.
+    x86_group_immediate(code, X86_GRP_AND, u32_pair(0u32 - width, 0), false);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 32, false);
+    x86_gp_rsp_slot(code, X86_REG_RCX, 40, false); // idx_0 (zero-extended)
+    if base != 0 && base != U32_MAX {
+        native_read(code, tape, base, X86_REG_RDX); // zero-extended 32-bit base
+        x86_alu_rr(code, OP_I32_ADD(), true, X86_REG_RCX, X86_REG_RDX);
+    }
+    x86_gp_rsp_slot(code, X86_REG_RCX, 48, false); // start_idx = idx_0 + base (exact 64-bit)
+
+    // Exact 64-bit bounds + U32 non-wrap check: end_elem = start_idx + n + max_off <= arr.length
+    x86_alu_rr(code, OP_I32_ADD(), true, X86_REG_RAX, X86_REG_RCX);
+    if max_off != 0 {
+        x86_group_immediate(code, X86_GRP_ADD, u32_pair(max_off, 0), true);
+    }
+    let fails: Array<U32> = [];
+    native_slot(code, X86_REG_RDX, probes[dst + 4], true, false);
+    x86_alu_rr(code, OP_I32_EQ(), true, X86_REG_RAX, X86_REG_RDX);
+    fails.push(native_jump(code, X86_JCC_JA));
+    if src1 != U32_MAX {
+        native_slot(code, X86_REG_RDX, probes[src1 + 4], true, false);
+        x86_alu_rr(code, OP_I32_EQ(), true, X86_REG_RAX, X86_REG_RDX);
+        fails.push(native_jump(code, X86_JCC_JA));
+    }
+    if src2 != U32_MAX {
+        native_slot(code, X86_REG_RDX, probes[src2 + 4], true, false);
+        x86_alu_rr(code, OP_I32_EQ(), true, X86_REG_RAX, X86_REG_RDX);
+        fails.push(native_jump(code, X86_JCC_JA));
+    }
+
+    // Read all probe pointers and invariant scalar values BEFORE clobbering r8..r11!
+    native_slot(code, X86_REG_RAX, probes[dst + 3], true, true);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 56, false);
+    if src1 != U32_MAX {
+        native_slot(code, X86_REG_RAX, probes[src1 + 3], true, true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 64, false);
+    }
+    if src2 != U32_MAX {
+        native_slot(code, X86_REG_RAX, probes[src2 + 3], true, true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 72, false);
+    }
+    var ii = 0u32;
+    while ii < inv_vals.length {
+        let iv = inv_vals[ii];
+        let yr = 6u32 + ii;
+        if tape[iv] == OP_CONST() && constant_bits_at(tape, iv) == 0u64 {
+            x86_vex_vector_binary_op(code, 521, vshape, yr, yr, yr);
+        } else {
+            native_read(code, tape, iv, X86_REG_RAX);
+            x86_fp_move(code, yr, X86_REG_RAX, true, is_u64);
+            x86_vex_vec_broadcast(code, yr, yr, scale, false);
+        }
+        ii = ii + 1;
+    }
+
+    // Load working base pointers into r8/r9/r10 and offset by start_idx << scale.
+    x86_gp_rsp_slot(code, X86_REG_RCX, 48, true);
+    x86_gp_rsp_slot(code, X86_REG_R8, 56, true);
+    x86_imap_lea_idx(code, X86_REG_R8, X86_REG_RCX, scale);
+    if src1 != U32_MAX {
+        x86_gp_rsp_slot(code, X86_REG_R9, 64, true);
+        x86_imap_lea_idx(code, X86_REG_R9, X86_REG_RCX, scale);
+    }
+    if src2 != U32_MAX {
+        x86_gp_rsp_slot(code, X86_REG_R10, 72, true);
+        x86_imap_lea_idx(code, X86_REG_R10, X86_REG_RCX, scale);
+    }
+
+    // Runtime aliasing checks against dst (r8).
+    if src1 != U32_MAX || src2 != U32_MAX {
+        x86_gp_rsp_slot(code, X86_REG_RDX, 32, true); // n
+        if max_off != 0 {
+            x86_gp_add_sub_imm(code, X86_REG_RDX, X86_GRP_ADD, max_off, true);
+        }
+        x86_shift_reg_imm(code, X86_SHIFT_SHL, scale, true, X86_REG_RDX); // span_bytes
+        if src1 != U32_MAX {
+            x86_move(code, X86_REG_RAX, X86_REG_R9, true);
+            x86_alu_rr(code, OP_I32_SUB(), true, X86_REG_RAX, X86_REG_R8);
+            x86_alu_rr(code, OP_I32_EQ(), true, X86_REG_RAX, X86_REG_RDX);
+            fails.push(native_jump(code, X86_JCC_JB));
+            x86_move(code, X86_REG_RAX, X86_REG_R8, true);
+            x86_alu_rr(code, OP_I32_SUB(), true, X86_REG_RAX, X86_REG_R9);
+            x86_alu_rr(code, OP_I32_EQ(), true, X86_REG_RAX, X86_REG_RDX);
+            fails.push(native_jump(code, X86_JCC_JB));
+        }
+        if src2 != U32_MAX {
+            x86_move(code, X86_REG_RAX, X86_REG_R10, true);
+            x86_alu_rr(code, OP_I32_SUB(), true, X86_REG_RAX, X86_REG_R8);
+            x86_alu_rr(code, OP_I32_EQ(), true, X86_REG_RAX, X86_REG_RDX);
+            fails.push(native_jump(code, X86_JCC_JB));
+            x86_move(code, X86_REG_RAX, X86_REG_R8, true);
+            x86_alu_rr(code, OP_I32_SUB(), true, X86_REG_RAX, X86_REG_R10);
+            x86_alu_rr(code, OP_I32_EQ(), true, X86_REG_RAX, X86_REG_RDX);
+            fails.push(native_jump(code, X86_JCC_JB));
+        }
+    }
+
+    // Main AVX2 vector loop: rax = 0..n step width.
+    x86_gp_rsp_slot(code, X86_REG_RDX, 32, true);
+    x86_immediate(code, X86_REG_RAX, 0u64, false);
+    x86_align_nops(code, X86_ALIGN_VLOOP);
+    let top = code[0];
+    var pe = 0u32;
+    while pe < plan.length {
+        let kind = plan[pe];
+        let dst_r = plan[pe + 1];
+        let a1 = plan[pe + 2];
+        let a2 = plan[pe + 3];
+        if kind == 1 || kind == 2 {
+            x86_vex_vec_mem_sib(code, dst_r, a1 | (X86_REG_RAX << 8) | (scale << 16), a2 << scale, kind == 2);
+        } else if kind == 3 {
+            x86_vex_vec_shift_imm(code, a1 >> 8, dst_r, a1 & 15, a2);
+        } else {
+            x86_vex_vector_binary_op(code, a1, vshape, dst_r, a2 & 15, (a2 >> 8) & 15);
+        }
+        pe = pe + 4;
+    }
+    x86_group_immediate(code, X86_GRP_ADD, u32_pair(width, 0), false);
+    x86_alu_rr(code, OP_I32_EQ(), false, X86_REG_RAX, X86_REG_RDX);
+    if !x86_short_backedge(code, top, X86_JCC_JB) {
+        native_patch_jump(code, native_jump(code, X86_JCC_JB), top);
+    }
+
+    // Epilogue: vzeroupper, compute new idx = idx_0 + n in rax, restore r8..r11, free frame, store idx.
+    code_bytes(code, X86_INSN_VZEROUPPER, 3);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 40, true);
+    x86_alu_rr(code, OP_I32_ADD(), false, X86_REG_RAX, X86_REG_RDX);
+    x86_gp_rsp_slot(code, X86_REG_R8, 0, true);
+    x86_gp_rsp_slot(code, X86_REG_R9, 8, true);
+    x86_gp_rsp_slot(code, X86_REG_R10, 16, true);
+    x86_gp_rsp_slot(code, X86_REG_R11, 24, true);
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, 80, true);
+    native_slot(code, X86_REG_RAX, idx_home, false, true);
+    let done = native_jump(code, 0);
+
+    // Guard-failure restore path (no state mutated).
+    let fail_lbl = code[0];
+    if inv_vals.length != 0 { code_bytes(code, X86_INSN_VZEROUPPER, 3); }
+    x86_gp_rsp_slot(code, X86_REG_R8, 0, true);
+    x86_gp_rsp_slot(code, X86_REG_R9, 8, true);
+    x86_gp_rsp_slot(code, X86_REG_R10, 16, true);
+    x86_gp_rsp_slot(code, X86_REG_R11, 24, true);
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, 80, true);
+    var fi = 0u32;
+    while fi < fails.length {
+        native_patch_jump(code, fails[fi], fail_lbl);
+        fi = fi + 1;
+    }
+
+    let scalar = code[0];
+    native_patch_jump(code, fast_ge, scalar);
+    native_patch_jump(code, fast_short, scalar);
+    native_patch_jump(code, done, scalar);
+    true
+}
+
 fn x86_map_prefix(code: Words, tape: Words, hdr: U32, probes: Words, actions: Words, mode: U64) -> Unit {
     let cursor = u32_low(mode);
     let floating = u32_high(mode) != 0;
@@ -73,7 +489,10 @@ fn x86_map_prefix(code: Words, tape: Words, hdr: U32, probes: Words, actions: Wo
     var br = hdr + 7;
     while br < lb && tape[br] != 22 {
         let op = tape[br];
-        if op != 0 && op != 2 && op != 3 && op != 16 && op != 27 && op != 36 && op != 38 && op != 39 && op != 73 { return; }
+        if op != 0 && op != 2 && op != 3 && op != 16 && op != 27 && op != 36 && op != 38 && op != 39 && op != 73 {
+            if !floating { let _ = x86_int_map_prefix(code, tape, hdr, probes, actions, cursor); }
+            return;
+        }
         br = br + 7;
     }
     if br >= lb || tape[br + 2] <= br || tape[br + 2] >= lb || tape[br + 6] <= lb { return; }
@@ -81,7 +500,11 @@ fn x86_map_prefix(code: Words, tape: Words, hdr: U32, probes: Words, actions: Wo
     if tape[cond] != 73 { return; }
     let idx = unalias(tape, tape[cond + 1]);
     let bnd = unalias(tape, tape[cond + 2]);
-    if tape[idx + 6] != 1 || tape[idx + 5] == 0 || tape[bnd] != 0 { return; }
+    if tape[idx + 6] != 1 || tape[idx + 5] == 0 { return; }
+    if tape[bnd] != 0 {
+        let _ = x86_int_map_prefix(code, tape, hdr, probes, actions, cursor);
+        return;
+    }
     // The last scalar iteration produces all live-out temporaries. The index
     // must be the only value carried from one iteration into the next.
     if tape[lb + 6] != 0 || x86_has_probe_at(probes, lb) { return; }
@@ -94,16 +517,21 @@ fn x86_map_prefix(code: Words, tape: Words, hdr: U32, probes: Words, actions: Wo
     let count = x86_counted_edges(tape, hdr, lb, idx, bnd, !floating);
     if floating {
         if count >= 5 {
+            let before = code[0];
             let loop_info: Array<U32> = [hdr, body, idx, count, cursor];
             x86_f64_map_prefix(code, tape, &loop_info, probes, actions);
+            if code[0] != before { return; }
         }
+        let _ = x86_int_map_prefix(code, tape, hdr, probes, actions, cursor);
         return;
     }
     if count >= 5 && (probes[actions[cursor + 1] + 2] & 6) == 4 {
+        let before = code[0];
         let loop_info: Array<U32> = [hdr, body, idx, count, cursor];
         x86_u64_map_prefix(code, tape, &loop_info, probes, actions);
-        return;
+        if code[0] != before { return; }
     }
+    if x86_int_map_prefix(code, tape, hdr, probes, actions, cursor) { return; }
     if count < 9 { return; }
     let regs: Array<U32> = [0, 0, 0, 0, 0, 0];
     let plan: Array<U32> = [];
