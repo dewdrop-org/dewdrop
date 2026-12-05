@@ -2359,9 +2359,10 @@ fn x86_emit_slot_stubs(code: Words, tape: Words, stubs: Words, probes: Words, fi
             if (probes[pi + 2] & 6) != 0 {
                 let keep_ret = tape[srow + 3] != 0;
                 if keep_ret { code_bytes(code, 20560u32, 2); } // push rax; push rax
+                // An entry probe is already active during the first instruction.
                 var pj = 0u32;
                 while pj < probes.length {
-                    if (probes[pj + 2] & 6) != 0 && probes[pj] < srow && srow < probes[pj + 5] {
+                    if (probes[pj + 2] & 6) != 0 && probes[pj] <= srow && srow < probes[pj + 5] {
                         x86_emit_one_probe(code, tape, probes, pj, fixups, flags);
                     }
                     pj = pj + 6;
@@ -2557,7 +2558,8 @@ fn x86_assign_float_xmm_homes(tape: Words, module: Words, bounds: U64, entry_cal
     let loop_buf: Array<U32> = [];
     let calls = &call_buf;
     let loops = &loop_buf;
-    if entry_call { calls.push(tape[5]); }
+    // Entry services run before the first row produces its result.
+    if entry_call && tape[5] != 0 { calls.push(tape[5] - 1); }
     var row = 7u32;
     while row < end {
         let op = tape[row];
@@ -2917,7 +2919,8 @@ fn x86_assign_volatile_gp_homes(tape: Words, module: Words, probes: Words, actio
     let loop_buf: Array<U32> = [];
     let calls = &call_buf;
     let loops = &loop_buf;
-    if entry_call { calls.push(tape[5]); }
+    // Entry services run before the first row produces its result.
+    if entry_call && tape[5] != 0 { calls.push(tape[5] - 1); }
     var row = 7u32;
     while row < end {
         let op = tape[row];
@@ -4235,6 +4238,37 @@ fn x86_prioritize_gp_homes(tape: Words, probes: Words, actions: Words, arity_hom
     if frame_home < homes { remap[frame_home] } else { frame_home }
 }
 
+// These scalar ALU forms use RAX/RCX for scratch and can read a tagged GP home.
+fn x86_scalar_alu(op: U32) -> Bool {
+    (op >= 106 && op <= 108) || (op >= 113 && op <= 115) ||
+        (op >= 124 && op <= 126) || (op >= 131 && op <= 133)
+}
+
+fn x86_window_home(code: Words, tape: Words, row: U32, rdx_until: U32) -> U32 {
+    let home = tape[row + 5];
+    if home < 5 || home >= U32_BIT30 || x86_home_reg(code, home) != 16 { return 0; }
+    // release_local tags the demand count when it recycles the stack home.
+    if (tape[row + 3] & (U32_MAX ^ U32_BIT29)) != 1 || !x86_scalar_alu(tape[row]) { return 0; }
+    let last = tape[row + 4];
+    if last <= row || last >= tape.length || x86_schedule_span(tape, row, last) > 16 * 7 { return 0; }
+    // Entry probes and runtime setup may call out before this row.
+    if row < tape[5] && tape[5] <= last { return 0; }
+    if !x86_scalar_alu(tape[last]) || (tape[last + 1] != row && tape[last + 2] != row) { return 0; }
+    // RCX is available up to the next ALU instruction. Across arithmetic only
+    // RDX is available, and another pending value may already own it.
+    var home_reg = 1u32;
+    var at = row + 7;
+    while at < last {
+        let op = tape[at];
+        if op > 3 && op != 5 && op != 16 {
+            if row < rdx_until || !x86_scalar_alu(op) { return 0; }
+            home_reg = 2;
+        }
+        at = at + 7;
+    }
+    U32_BIT30 | home_reg
+}
+
 fn x86_try_direct_op(code: Words, tape: Words, row: U32, prior: U32) -> Bool {
     let op = tape[row];
     let dhome = tape[row + 5];
@@ -4310,9 +4344,7 @@ fn x86_try_direct_op(code: Words, tape: Words, row: U32, prior: U32) -> Bool {
         return false;
     }
     // 4. Direct in-place integer ALU (+, -, *, &, |, ^) on home.
-    let alu = (op >= 106 && op <= 108) || (op >= 113 && op <= 115) ||
-        (op >= 124 && op <= 126) || (op >= 131 && op <= 133);
-    if !alu { return false; }
+    if !x86_scalar_alu(op) { return false; }
     let scalar = if op >= 124 { op - 18 } else { op };
     let wide = is_wide(ty);
     var left = tape[row + 1];
@@ -4549,6 +4581,14 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
     // One reserved home keeps zero available as the missing-home sentinel.
     let first_home = if arity == 0 { 1u32 } else { arity };
     let target = module[module_info(module) + 7];
+    let schedule = x86_schedule_enabled(tape, target, module);
+    // Optimized bindings use lexical rows as writable debugger storage.
+    // Keep their source layout while the scheduler reuses those rows.
+    let source_rows: Array<U32> = [];
+    let binding_tape = if schedule && full_debug {
+        copy_code_words(&source_rows, 0, tape, 0, tape.length);
+        &source_rows
+    } else { tape };
     let plan_target = target | (if frame || guarded { 16u32 } else { 0u32 });
     var save_mark = frame && (module[function + 22] & 32) == 0;
     var frame_home = plan_scalar(tape, u32_pair(result, first_home), save_mark, &slots, plan_target, module);
@@ -4604,6 +4644,9 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
     if !arm_target(code) && !rv_target(code) && !debug_tape_preserved(tape) && !freestanding_module(module) {
         let prev_homes = homes;
         homes = x86_plan_slot_hoists(tape, module, probes, actions, skipped, homes);
+        if schedule {
+            x86_schedule_field_checks(tape, probes, actions);
+        }
         var added = prev_homes;
         while added < homes { slots.push(0); added = added + 1; }
         var ai = 0u32;
@@ -4754,8 +4797,10 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
         if tape[pr] == 23 { tape[pr + 5] = tape[pr + 5] & U32_LOW31_MASK; }
         pti2 = pti2 + 6;
     }
-    if full_debug { homes = native_debug_homes(tape, homes, full_debug); }
+    if full_debug { homes = native_debug_homes(binding_tape, homes, full_debug); }
     let native_checks = module[module_info(module) + 43];
+    let align_loops = (native_checks & 8) != 0 && (target & 3) == 1 && !debug_tape_preserved(tape);
+    let text_at = module[module_info(module) + 26];
     let check_clobbers = (native_checks & 1) != 0 && !arm_target(code) && !rv_target(code);
     let clobber_calls: Array<U32> = [];
     let foreign_enter = if check_clobbers && service_present(flags, 31) { runtime_index(flags, 31) } else { U32_MAX };
@@ -4788,6 +4833,10 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
     var debug_flags = 3u32;
     var debug_position = if debugging { module[function] } else { 0u32 };
     var debug_pc = 0u32;
+    // U32_MAX disables the window for the entire function.
+    var rdx_live_until = if schedule && homes != 0 && x86_home_reg(code, homes - 1) == 16 {
+        0u32
+    } else { U32_MAX };
     var forwarded = 0u32;
     var action_cursor = 0u32;
     while row <= end {
@@ -4825,6 +4874,10 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
             prior = 0;
         }
         if op == 21 {
+            if align_loops && tape[row + 2] > row {
+                let pad = (0u32 - text_at - code[0]) & 15;
+                if pad != 0 && pad <= 7 && x86_align_counted_loop(tape, row, actions) { x86_loop_nop(code, pad); }
+            }
             let joined = tape[row + 1] != 0 || tape[row + 2] != 0;
             tape[row + 1] = code[0];
             if opt_debug && full_debug && joined {
@@ -4840,7 +4893,7 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
             } else if opt_debug && (kind == 13 || kind == 14) {
                 opt_inline_active = native_debug_inline_at(opt_inlines, opt_inline_active, kind, tape[row + 2], tape[row + 4], code[0]);
             }
-            debug_flags = native_debug_at(code, tape, row, debug_flags, full_debug);
+            debug_flags = native_debug_at(code, binding_tape, row, debug_flags, full_debug);
             if opt_debug && full_debug && kind >= 3 && kind <= 7 {
                 let pushed = native_debug_opt_record(code, tape, row, opt_locs, opt_by_binding);
                 if pushed != 0 {
@@ -4979,6 +5032,13 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
                 }
             }
             if !inplace_done && !arm_target(code) && !rv_target(code) && used != 0 && tape[row + 5] != 0 {
+                if rdx_live_until != U32_MAX && tape[row + 5] >= 5 {
+                    let scratch = x86_window_home(code, tape, row, rdx_live_until);
+                    if scratch != 0 {
+                        tape[row + 5] = scratch;
+                        if scratch == (U32_BIT30 | 2u32) { rdx_live_until = tape[row + 4]; }
+                    }
+                }
                 if opt_debug && full_debug {
                     // Only record debug clobber if direct op actually emits.
                     let before_pc = code[0];
@@ -5061,7 +5121,7 @@ fn encode_native(code: Words, tape: Words, result: U32, remaining: Words, functi
         }
     }
     code[1] = (code[1] & 4u32) | (saved_code_flags & 7u32);
-    if full_debug { native_debug_bindings(tape, module, arm_target(code) || rv_target(code), false); }
+    if full_debug { native_debug_bindings(binding_tape, module, arm_target(code) || rv_target(code), false); }
     if opt_debug { native_debug_emit_optimized(opt_locs, opt_inlines, module, code[0]); }
     let capacity = module[function + 16];
     let prefix = if code[0] <= capacity { code[0] }

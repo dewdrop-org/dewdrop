@@ -1,0 +1,404 @@
+// Schedule before demand analysis, while every operand still names an SSA row.
+// Windows contain at most fourteen actual instructions; lexical rows use no
+// search bits. A subset of issued instructions uniquely determines liveness.
+fn x86_schedule_enabled(tape: Words, target: U32, module: Words) -> Bool {
+    (target & 3) == 1 && !debug_tape_preserved(tape) && (module[module_info(module) + 43] & 4) == 0
+}
+
+// Distance for the 16-row forwarding budget. Stop once a span exceeds it.
+fn x86_schedule_span(tape: Words, first: U32, last: U32) -> U32 {
+    if !debug_tape_enabled(tape) { return last - first; }
+    var at = first;
+    var span = 0u32;
+    while at < last && span <= 16 * 7 {
+        if tape[at] != 16 { span = span + 7; }
+        at = at + 7;
+    }
+    span
+}
+
+fn x86_schedule_op(op: U32) -> Bool {
+    x86_scalar_alu(op) || (op >= 70 && op <= 79) || (op >= 81 && op <= 90) ||
+        (op >= 116 && op <= 118) || (op >= 134 && op <= 136) || op == 12 || op == 13
+}
+
+fn x86_schedule_entry(tape: Words) -> U32 {
+    var entry = tape[5];
+    while entry != 0 && entry < tape.length && tape[entry] == 16 { entry = entry + 7; }
+    entry
+}
+
+fn x86_schedule_gap(op: U32) -> Bool { op == 0 || op == 2 || op == 16 || op == 27 || op == 59 }
+
+fn x86_schedule_links(tape: Words, row: U32) -> U32 {
+    let op = tape[row];
+    if op == 51 { return 2; }
+    if op == 16 { return debug_tape_link_mask(tape[row + 1]); }
+    cached_link_mask(op)
+}
+
+// Read and relocate references using the same layout as the retained-tape
+// cache. Argument links are barriers during scheduling. Their referenced
+// values count as live through the call for pressure estimates.
+fn x86_schedule_references(tape: Words, index: Words, relocate: Bool) -> Unit {
+    let end = tape.length;
+    var row = 7u32;
+    while row < end {
+        let mask = if !relocate && tape[row] == 16 { 0u32 } else { x86_schedule_links(tape, row) };
+        var field = 1u32;
+        while (mask >> field) != 0 {
+            if (mask & (1u32 << field)) != 0 {
+                let address = tape[row + field];
+                if address >= 7 && address < end && address % 7 == 0 {
+                    if relocate {
+                        let dest = index[address / 7];
+                        // A moved temporary can be born later or die earlier than its
+                        // lexical binding. Suppress the old location at that event.
+                        if dest != address && tape[row] == 16 && field == 5 && tape[row + 1] >= 3 && tape[row + 1] <= 6 {
+                            tape[row + field] = 0;
+                        } else { tape[row + field] = dest; }
+                    }
+                    else { index[address / 7] = row; }
+                }
+            }
+            field = field + 1;
+        }
+        if tape[row] == 4 && tape[row + 5] >= U32_SIGN_BIT {
+            let address = tape[row + 5] & U32_LOW31_MASK;
+            if address >= 7 && address < end && address % 7 == 0 {
+                if relocate { tape[row + 5] = U32_SIGN_BIT | index[address / 7]; }
+                else { index[address / 7] = row; }
+            }
+        }
+        if !relocate && (tape[row] == 4 || tape[row] == 28) {
+            var arg = tape[row + 2];
+            while arg != 0 {
+                let address = tape[arg + 1];
+                if address != 0 { index[address / 7] = row; }
+                arg = tape[arg + 2];
+            }
+        }
+        row = row + 7;
+    }
+}
+
+// A successful word write to this handle establishes the extent through that
+// offset. Inside a window no operation can shrink, free, or rebind its slot.
+fn x86_field_witness(tape: Words, rows: Words, at: U32) -> U32 {
+    let row = rows[at];
+    if tape[row] != 13 { return 0; }
+    var j = at;
+    while j != 0 {
+        j = j - 1;
+        let prior = rows[j];
+        if tape[prior] == 12 && tape[row + 1] == tape[prior + 1] &&
+            tape[row + 2] <= tape[prior + 6] { return 1u32 << j; }
+    }
+    // The entry instruction stays pinned because the frame mark is positional.
+    // Its successful store also dominates a window starting immediately after it.
+    var before = rows[0];
+    let entry = x86_schedule_entry(tape);
+    while before > entry && before >= 14 {
+        before = before - 7;
+        if before == entry && tape[before] == 12 && active_memory_op(tape, before, 12) &&
+            tape[row + 1] == tape[before + 1] && tape[row + 2] <= tape[before + 6] { return U32_SIGN_BIT; }
+        let op = tape[before];
+        if !x86_schedule_gap(op) { break; }
+    }
+    0
+}
+
+fn x86_field_order(tape: Words, a: U32, b: U32, checked_a: Bool, checked_b: Bool) -> Bool {
+    let read_a = tape[a] == 13;
+    let read_b = tape[b] == 13;
+    if read_a && read_b { return !checked_a && !checked_b; }
+    if !read_a && !read_b { return true; }
+    if (read_a && !checked_a) || (read_b && !checked_b) { return true; }
+    if tape[a + 1] != tape[b + 1] { return true; }
+    if read_a { tape[a + 2] == tape[b + 6] } else { tape[a + 6] == tape[b + 2] }
+}
+
+// Record one value's definition bit (zero for a live-in) and all of its
+// consumers. Bit 31 denotes a use beyond the window.
+fn x86_schedule_value(values: Words, row: U32, def: U32, use_bit: U32) -> Unit {
+    var i = 0u32;
+    while i < values.length {
+        if values[i] == row {
+            values[i + 2] = values[i + 2] | use_bit;
+            return;
+        }
+        i = i + 3;
+    }
+    values.push(row);
+    values.push(def);
+    values.push(use_bit);
+}
+
+fn x86_schedule_pressure(values: Words, issued: U32) -> U32 {
+    var live = 0u32;
+    var i = 0u32;
+    while i < values.length {
+        let def = values[i + 1];
+        if (issued & def) == def && (values[i + 2] & (U32_MAX ^ issued)) != 0 { live = live + 1; }
+        i = i + 3;
+    }
+    live
+}
+
+fn x86_schedule_cost(cost: U32, live: U32) -> U32 {
+    let peak = cost >> 16;
+    ((if peak > live { peak } else { live }) << 16) | ((cost & 65535) + live)
+}
+
+fn x86_schedule_region(tape: Words, rows: Words, n: U32, last: Words, positions: Words) -> Unit {
+    let end = rows[n - 1];
+    let deps: Array<U32> = [];
+    let values: Array<U32> = [];
+    let witnesses: Array<U32> = [];
+    var i = 0u32;
+    while i < n {
+        let row = rows[i];
+        let op = tape[row];
+        let bit = 1u32 << i;
+        let witness = x86_field_witness(tape, rows, i);
+        witnesses.push(witness);
+        var pred = witness & U32_LOW31_MASK;
+        var j = 0u32;
+        while j < i {
+            let earlier = rows[j];
+            if earlier == tape[row + 1] || (op != 13 && earlier == tape[row + 2]) ||
+                ((op == 12 || op == 13) && (tape[earlier] == 12 || tape[earlier] == 13) &&
+                    x86_field_order(tape, earlier, row, witnesses[j] != 0, witness != 0)) {
+                pred = pred | (1u32 << j);
+            }
+            j = j + 1;
+        }
+        deps.push(pred);
+        if op != 12 {
+            x86_schedule_value(&values, row, bit, if last[row / 7] > end { U32_SIGN_BIT } else { 0u32 });
+        }
+        var arg = 1u32;
+        while arg <= (if op == 13 { 1u32 } else { 2u32 }) {
+            let input = tape[row + arg];
+            if tape[input] != 0 {
+                let outside = if last[input / 7] > end { U32_SIGN_BIT } else { 0u32 };
+                x86_schedule_value(&values, input, 0, bit | outside);
+            }
+            arg = arg + 1;
+        }
+        i = i + 1;
+    }
+    let full = (1u32 << n) - 1;
+    var original = 0u32;
+    i = 0;
+    while i < n {
+        original = x86_schedule_cost(original, x86_schedule_pressure(&values, (2u32 << i) - 1));
+        i = i + 1;
+    }
+    if original >> 16 < 6 { return; }
+
+    // Optimize area at the smallest feasible peak. A single lexicographic
+    // best prefix per subset would be unsound: a later peak can hide an
+    // earlier peak difference while its accumulated area still matters.
+    let sizes: Array<U32> = [];
+    let best: Array<U32> = [];
+    let choice: Array<U32> = [];
+    append_zero_words(&sizes, full + 1);
+    append_zero_words(&best, full + 1);
+    append_zero_words(&choice, full + 1);
+    var mask = 1u32;
+    while mask <= full {
+        best[mask] = U32_MAX;
+        mask = mask + 1;
+    }
+    mask = 0;
+    while mask < full {
+        if best[mask] != U32_MAX {
+            i = 0;
+            while i < n {
+                let bit = 1u32 << i;
+                if (mask & bit) == 0 && (mask & deps[i]) == deps[i] {
+                    let to = mask | bit;
+                    if sizes[to] == 0 { sizes[to] = 1 + x86_schedule_pressure(&values, to); }
+                    let live = sizes[to] - 1;
+                    let peak = if best[mask] > live { best[mask] } else { live };
+                    if peak < best[to] { best[to] = peak; }
+                }
+                i = i + 1;
+            }
+        }
+        mask = mask + 1;
+    }
+    let peak = best[full];
+    mask = 1;
+    while mask <= full { best[mask] = U32_MAX; mask = mask + 1; }
+    mask = 0;
+    while mask < full {
+        if best[mask] != U32_MAX {
+            i = 0;
+            while i < n {
+                let bit = 1u32 << i;
+                let to = mask | bit;
+                if (mask & bit) == 0 && (mask & deps[i]) == deps[i] && sizes[to] - 1 <= peak {
+                    let area = best[mask] + sizes[to] - 1;
+                    if area < best[to] { best[to] = area; choice[to] = i; }
+                }
+                i = i + 1;
+            }
+        }
+        mask = mask + 1;
+    }
+    if ((peak << 16) | best[full]) >= original { return; }
+    if positions.length == 0 {
+        var row = 0u32;
+        while row < tape.length { positions.push(row); row = row + 7; }
+    }
+    let saved: Array<U32> = [];
+    append_zero_words(&saved, n * 7);
+    i = 0;
+    while i < n { copy_code_words(&saved, i * 7, tape, rows[i], 7); i = i + 1; }
+    mask = full;
+    while mask != 0 {
+        i = i - 1;
+        let src = choice[mask];
+        positions[rows[src] / 7] = rows[i];
+        copy_code_words(tape, rows[i], &saved, src * 7, 7);
+        mask = mask ^ (1u32 << src);
+    }
+}
+
+fn x86_schedule_blocks(tape: Words, result: U32) -> Unit {
+    let end = tape.length;
+    let last: Array<U32> = [];
+    let positions: Array<U32> = [];
+    let rows: Array<U32> = [];
+    append_zero_words(&rows, 14);
+    var count = 0u32;
+    var span = 0u32;
+    let entry = x86_schedule_entry(tape);
+    var row = 7u32;
+    while row <= end {
+        let op = if row == end { U32_MAX } else { tape[row] };
+        let anchored = row == result || row == entry || (op == 12 && !active_memory_op(tape, row, op));
+        let issue = !anchored && x86_schedule_op(op);
+        let gap = x86_schedule_gap(op);
+        if count == 14 || (count != 0 && span >= 96) || (!issue && (!gap || anchored)) {
+            if count >= 4 {
+                if last.length == 0 {
+                    append_zero_words(&last, end / 7);
+                    x86_schedule_references(tape, &last, false);
+                    if result != 0 { last[result / 7] = end; }
+                }
+                x86_schedule_region(tape, &rows, count, &last, &positions);
+            }
+            count = 0;
+            span = 0;
+        }
+        if issue { rows[count] = row; count = count + 1; }
+        if count != 0 && op != 16 { span = span + 1; }
+        row = row + 7;
+    }
+    if positions.length != 0 { x86_schedule_references(tape, &positions, true); }
+}
+
+// Reuse the established extent when lowering an ordinary cached word slot.
+// A failing load traps; a growing store returns with its probe refreshed.
+fn x86_schedule_field_checks(tape: Words, probes: Words, actions: Words) -> Unit {
+    if actions.length == 0 { return; }
+    var previous = U32_MAX;
+    var highest = 0u32;
+    var ai = 0u32;
+    var row = actions[0];
+    while ai < actions.length {
+        let op = tape[row];
+        if row == tape[5] { previous = U32_MAX; }
+        if row == actions[ai] {
+            let pi = actions[ai + 1];
+            if (op == 12 || op == 13) && probes[pi + 2] == 2 && (actions[ai + 2] & U32_LOW31_MASK) == 0 {
+                let field = if op == 12 { tape[row + 6] } else { tape[row + 2] };
+                if previous == pi && field <= highest { actions[ai + 2] = U32_SIGN_BIT; }
+                else { previous = pi; highest = field; }
+            } else { previous = U32_MAX; }
+            ai = ai + 3;
+        } else if !x86_schedule_gap(op) && (!x86_schedule_op(op) || op == 12 || op == 13) {
+            previous = U32_MAX;
+        }
+        row = row + 7;
+    }
+}
+
+// A compact two-block loop with an unsigned counter. Inspect the final SSA
+// so unrolling counts as a larger stride. Nesting admits an invariant step.
+fn x86_align_counted_loop(tape: Words, head: U32, actions: Words) -> Bool {
+    let edge = tape[head + 2];
+    if tape[edge] != 23 || tape[edge + 2] != head { return false; }
+    var row = head + 7;
+    var branch = 0u32;
+    var body = 0u32;
+    var work = 0u32;
+    while row < edge {
+        let op = tape[row];
+        if op == 22 && branch == 0 {
+            if tape[row + 2] <= row || tape[row + 2] >= edge || tape[row + 6] <= edge { return false; }
+            branch = row;
+        } else if op == 21 {
+            if branch == 0 || row != tape[branch + 2] { return false; }
+            body = row;
+        } else if (x86_schedule_op(op) && op != 12 && op != 13) ||
+            ((op == 13 || op == 28) && x86_is_action_row(actions, row)) {
+            work = work + 1;
+            if work > 24 { return false; }
+        } else if !(loop_metadata(op) || op == 5 || (op >= 36 && op <= 39) || op == 46 || op == 59) { return false; }
+        row = row + 7;
+    }
+    if body == 0 || work < 3 { return false; }
+    let test = unalias(tape, tape[branch + 1]);
+    let inclusive = tape[test] == 77; // U32 less-than-or-equal.
+    if tape[test] != 73 && !inclusive { return false; }
+    let phi = unalias(tape, tape[test + 1]);
+    let limit = unalias(tape, tape[test + 2]);
+    if tape[phi] != 38 || tape[phi + 2] != head { return false; }
+    var initial = 0u32;
+    var update = 0u32;
+    var move = tape[phi + 1];
+    while move != 0 {
+        if tape[move + 4] == edge && update == 0 { update = unalias(tape, tape[move + 1]); }
+        else if tape[move + 4] < head && initial == 0 { initial = unalias(tape, tape[move + 1]); }
+        else { return false; }
+        move = tape[move + 5];
+    }
+    if initial == 0 || update == 0 { return false; }
+    let nested = tape[head + 5] != 0;
+    if tape[initial] != 0 && !nested { return false; }
+    var stride = 0u32;
+    while update != phi {
+        if update <= body || update >= edge || tape[update] != 106 { return false; }
+        let a = unalias(tape, tape[update + 1]);
+        let b = unalias(tape, tape[update + 2]);
+        if nested && ((a == phi && b < head && tape[b] != 0) ||
+            (b == phi && a < head && tape[a] != 0)) { return true; }
+        let step = if tape[a] == 0 { a } else { b };
+        if tape[step] != 0 || tape[step + 1] == 0 || tape[step + 1] > 1024 { return false; }
+        stride = stride + tape[step + 1];
+        update = if step == a { b } else { a };
+    }
+    if stride == 0 { return false; }
+    // An input-dependent limit is a candidate for representative workload timing.
+    if tape[limit] != 0 || tape[initial] != 0 { return true; }
+    let start = tape[initial + 1];
+    let stop = tape[limit + 1];
+    stop >= start && stop - start >= stride * 63 + (if inclusive { 0u32 } else { 1u32 })
+}
+
+// Emit one x86 NOP of the requested length on the fall-through entry path.
+fn x86_loop_nop(code: Words, pad: U32) -> Unit {
+    if pad == 1 { code_bytes(code, 144, 1); }
+    else if pad == 2 { code_bytes(code, 36966, 2); }
+    else if pad == 3 { code_bytes(code, 7951, 3); }
+    else if pad == 4 { code_bytes(code, 4202255, 4); }
+    else {
+        if pad == 6 { code_bytes(code, 102, 1); }
+        if pad == 7 { code_bytes(code, 8396559, 4); code_bytes(code, 0, 3); }
+        else { code_bytes(code, 4464399, 4); code_bytes(code, 0, 1); }
+    }
+}

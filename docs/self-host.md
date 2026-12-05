@@ -108,6 +108,56 @@ The spill warning for `main` appears on stderr, and the object goes to
 `build/simd-loops.o`. Run `just check-clobber` and `just check-spills` to
 verify the diagnostics and compare object bytes.
 
+Optimized x86-64 builds schedule instructions before assigning register and
+stack homes. This includes release builds with line or full debug information.
+Use `-Dlifetime_window=false` to disable scheduling for a comparison.
+Debug optimization mode preserves source order.
+
+The scheduler groups up to 14 integer operations and checked record-field
+accesses across at most 96 non-debug tape rows. It records SSA dependencies and the
+order required by memory effects and traps. A successful write establishes
+that the same handle contains every word through the written offset. Reads
+within that extent may cross writes to other words of the same handle.
+Unknown handles can alias. Calls, branches, guards, floating-point operations,
+and unmodeled instructions end the search window.
+
+For windows with at least four operations and modeled peak pressure of at
+least six scalar values, two subset searches minimize the peak live count
+and then the sum of live counts after each operation. Constants can be
+rematerialized. Live inputs and values consumed outside the window contribute
+to the score. Equal scores preserve the original order. The score models
+register pressure. Execution time also depends on load latency, dependencies,
+and the instructions selected by the emitter.
+
+The subsequent four-entry pass can delay single-use integer arithmetic across
+an ordinary call when its inputs already survive to the use. The checked field
+emitter also reuses proven word bounds on an active slot probe. Run
+`just check-spills` and
+`./dew test fixtures/x86-effect-scheduling.dew`
+to exercise the scheduling and probe-refresh paths.
+
+### Workload-guided loop alignment
+
+On Linux x86-64, `./dew build --tune-loop-alignment -o build/app app.dew`
+builds the ordinary executable and an alignment candidate. Supply representative
+program arguments with repeated `--training-arg=ARG`. Use a repeatable workload
+that can safely run multiple times in the build's working directory, reads from
+an empty stdin, exits successfully, and produces deterministic stdout.
+
+If both objects are identical, the build links once and skips training.
+Otherwise, when the executables differ, it warms each once, runs ten alternating
+pairs, checks stdout, and compares elapsed wall time. It selects the aligned
+executable for a median paired saving of at least 2% with at least eight wins.
+The decision applies to the whole executable on the training machine and input.
+
+Use `-Dalign_loops=auto` to generate the candidate directly. The x86 emitter
+considers compact innermost unsigned counted loops, including eligible checked
+accesses. It skips known counts below 64 emitted iterations. Input-dependent
+bounds and nested loop-invariant steps are estimates. It adds a single NOP
+only when at most seven bytes will align the backedge target to 16 bytes.
+Ordinary builds keep their current layout. Run `just check-loop-alignment` to
+verify the selection rule.
+
 ## Package sources
 
 Pass the package's source paths together. Top-level declarations in any of
