@@ -80,7 +80,7 @@ DESCRIPTOR_BYTES = HEADER.size + TABLE.size
 ABI = zlib.crc32(TABLE.pack(*LAYOUT.values()))
 
 MUTATION_ENTRIES = (
-    "dd_restore", "dd_array", "dd_object", "dd_replace", "dd_copy", "dd_region", "dd_set", "dd_push",
+    "dd_restore", "dd_array", "dd_array_u8", "dd_object", "dd_replace", "dd_copy", "dd_region", "dd_set", "dd_push",
     "dd_set64", "dd_push64", "dd_borrow_array", "dd_array_ref", "dd_view_set", "dd_view_set64",
     "dd_view_push", "dd_view_push64", "dd_ref_set", "dd_ref_set64", "dd_reserve", "dd_emit",
     "dd_code_alloc", "dd_code_write_stub", "dd_code_publish", "dd_code_unlease", "dd_code_release",
