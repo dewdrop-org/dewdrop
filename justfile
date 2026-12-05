@@ -184,6 +184,9 @@ check-self-host-native: self-host
 check-clobber: self-host
     {{ quote(PYTHON) }} scripts/check_register_clobbers.py {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }}
 
+check-loop-alignment: self-host
+    {{ quote(PYTHON) }} scripts/check_loop_alignment.py {{ quote(SELF_HOST_EXE) }}
+
 check-spills: self-host
     {{ quote(PYTHON) }} scripts/check_register_spills.py {{ quote(SELF_HOST_EXE) }}
 

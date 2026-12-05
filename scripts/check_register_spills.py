@@ -1,10 +1,13 @@
 """Check opt-in spill diagnostics and object parity across native targets."""
 
 import argparse
+import platform
 from pathlib import Path
 import re
 import subprocess
 import tempfile
+
+from dwarf_elf import DebugElf
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,12 +61,80 @@ def check_spills(compiler, source):
         print(f"{target}: spill diagnostics and output parity passed")
 
 
+def window_accesses(stderr):
+    # The driver omits the warning below its reporting threshold.
+    for line in stderr.splitlines():
+        if b"excessive register spilling in window " in line:
+            counts = re.search(rb"\((\d+) stack-home loads, (\d+) stack-home stores\)", line)
+            if counts is None:
+                raise AssertionError(f"x86_64: malformed spill diagnostic: {line!r}")
+            return sum(map(int, counts.groups()))
+    return 0
+
+
+def check_x86_window(compiler, work):
+    flags = ("-Dspills=true", "-Dclobber=true")
+    source = ROOT / "fixtures" / "x86-spill-window.dew"
+    _, stderr = compile_object(compiler, source, "x86_64", *flags)
+    if window_accesses(stderr) > 16:
+        raise AssertionError(f"x86_64: spill window regression: {stderr!r}")
+
+    # Each sum can move past a foreign call because its input parameters
+    # are already needed after that call. The callee may clobber scratch registers.
+    source = work / "late.dew"
+    params = ", ".join(f"a{i}: U32" for i in range(12))
+    body = ["extern fn touch(a: U32, b: U32) -> U32;", f"export fn window({params}) -> U32 {{"]
+    for i in range(4):
+        body.extend((f"let p{i} = a{i} + a{i+4}", f"let q{i} = touch(a{i+4}, a{i+8})",
+                     f"let t{i} = p{i} - q{i}"))
+    body.extend((" + ".join([f"t{i}" for i in range(4)] + [f"a{i}" for i in range(12)]), "}"))
+    source.write_text("\n".join(body) + "\n", encoding="utf-8")
+    default = compile_object(compiler, source, "x86_64", *flags)
+    if compile_object(compiler, source, "x86_64", *flags, "-Dlifetime_window=true") != default:
+        raise AssertionError("default x86 scheduling differed from explicitly enabled scheduling")
+    disabled = compile_object(compiler, source, "x86_64", *flags, "-Dlifetime_window=false")
+    if window_accesses(default[1]) > 35 or window_accesses(disabled[1]) <= window_accesses(default[1]):
+        raise AssertionError(f"x86_64: expected fewer accesses across calls: {default[1]!r}, {disabled[1]!r}")
+
+
+def check_field_schedule(compiler, work):
+    source = ROOT / "fixtures" / "x86-effect-scheduling.dew"
+    for target, flags in (("x86_64", ("--opt=debug", "--debug-info=full")), ("aarch64", ()),
+                          ("riscv64", ()), ("wasm32-wasi", ())):
+        if compile_object(compiler, source, target, *flags) != compile_object(
+                compiler, source, target, *flags, "-Dlifetime_window=false"):
+            raise AssertionError(f"{target} {flags}: unexpected scheduling drift")
+    sections = []
+    for level in ("none", "line", "full"):
+        artifact, _ = compile_object(compiler, source, "x86_64", "--opt=release", f"--debug-info={level}")
+        elf = DebugElf(artifact)
+        sections.append({name: bytes(elf.contents(index)) for name, index in elf.by_name.items()
+                         if name not in ("", ".dew.debug", ".shstrtab")})
+    if not sections[0] == sections[1] == sections[2]:
+        raise AssertionError("optimized field scheduling depends on debug information")
+    if platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64"):
+        obj = work / "fields.o"
+        exported = work / "fields-callable.o"
+        exe = work / "field-growth"
+        harness = ROOT / "fixtures" / "checked" / "x86_field_growth.c"
+        for mode in ("false", "true"):
+            artifact, _ = compile_object(compiler, source, "x86_64", "-Dclobber=true",
+                                         f"-Dlifetime_window={mode}")
+            obj.write_bytes(artifact)
+            subprocess.run(("objcopy", "--globalize-symbol=dw_disjoint_fields", obj, exported), check=True)
+            subprocess.run(("cc", "-O2", "-no-pie", harness, exported, "-o", exe), check=True)
+            subprocess.run((exe,), check=True)
+    print("Field scheduling target parity and applicable growth checks passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="spill-check-", dir=ROOT / "build") as directory:
         check_spills(args.compiler.resolve(), Path(directory) / "pressure.dew")
+        check_x86_window(args.compiler.resolve(), Path(directory))
+        check_field_schedule(args.compiler.resolve(), Path(directory))
 
 
 if __name__ == "__main__":
