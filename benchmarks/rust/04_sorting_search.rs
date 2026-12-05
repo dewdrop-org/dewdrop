@@ -120,9 +120,8 @@ fn bench_bsearch_optimized(sorted: &[u64], queries: &[u64]) -> u64 {
         while len > 1 {
             let half = len >> 1;
             let mid = base + half;
-            unsafe {
-                if *sorted.get_unchecked(mid) <= target { base = mid; }
-            }
+            let v = unsafe { *sorted.get_unchecked(mid) };
+            base = std::hint::select_unpredictable(v <= target, mid, base);
             len -= half;
         }
         unsafe {

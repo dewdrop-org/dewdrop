@@ -51,6 +51,7 @@ fn native_vector_move(code: Words, dest: U32, source: U32) -> U32 {
         return rv_vop(code, 23, 0, rv_vreg(dest), 0, rv_vreg(source)); // vmv.v.v
     }
     if arm_target(code) { return arm_word(code, 1319115776u32 | (source << 16) | (source << 5) | dest); }
+    if x86_v3(code) { return x86_vex_vec_move(code, dest, source, true); }
     x86_vector_reg(code, 102, 111, dest, source) // movdqa
 }
 
@@ -75,6 +76,7 @@ fn native_vector_slot(code: Words, reg: U32, home: U32, reading: Bool) -> U32 {
         arm_word(code, 3406496683u32); // sub x11,x29,x11
         return arm_word(code, 1031799136u32 | access | reg);
     }
+    if x86_v3(code) { return x86_vex_vec_slot(code, reg, home, reading, true); }
     code_bytes(code, 243, 1); // movdqu
     if reg >= 8 { code_bytes(code, 68, 1); }
     let op = if reading { 111u32 } else { 127u32 };
@@ -93,6 +95,12 @@ fn native_vector_stack(code: Words, reading: Bool) -> U32 {
         return 0;
     }
     if arm_target(code) { return arm_word(code, if reading { 1019283424u32 } else { 1017057248u32 }); }
+    if x86_v3(code) {
+        if !reading { code_bytes(code, 552371016u32, 4); } // sub rsp,32
+        x86_vex_vec_rsp(code, 0, 0, reading, true);
+        if reading { code_bytes(code, 549749576u32, 4); } // add rsp,32
+        return 0;
+    }
     if !reading { code_bytes(code, 283935560u32, 4); } // sub rsp,16
     code_bytes(code, if reading { 74387443u32 } else { 75436019u32 }, 4);
     code_bytes(code, 36, 1);
@@ -160,12 +168,10 @@ fn x86_span_crosses_call(calls: Words, start: U32, stop: U32) -> Bool {
     false
 }
 
-fn x86_mark_vector_spills(tape: Words, spills: Words, homes: U32, frame_guarded: Bool, module: Words) -> U32 {
+fn x86_mark_vector_spills(tape: Words, spills: Words, calls: Words, loops: Words, fg_homes: U64, module: Words) -> U32 {
+    let homes = u32_low(fg_homes);
+    let frame_guarded = u32_high(fg_homes) != 0;
     let end = tape.length;
-    let calls_buf: Array<U32> = [];
-    let loops_buf: Array<U32> = [];
-    let calls = &calls_buf;
-    let loops = &loops_buf;
     if frame_guarded {
         calls.push(tape[5]);
         calls.push(end - 1);
@@ -176,14 +182,15 @@ fn x86_mark_vector_spills(tape: Words, spills: Words, homes: U32, frame_guarded:
         if op == 4 {
             if tape[row + 5] < 2147483648u32 {
                 let callee = tape[row + 1];
-                if (module[callee + 22] & 536870912u32) == 0 {
+                if (module[callee + 22] & 536870912u32) == 0 && (module[callee + 15] & 67108864u32) == 0 {
                     if module[callee + 3] == 2 && !trusted_stdlib_extern(module, callee) { calls.push(row - 1); }
                     calls.push(row);
                 }
             }
-        } else if op == 28 {
+        } else if op == 28 || packed_mem_op(op) {
             if (tape[row + 1] & 64) == 0 { calls.push(row); }
-        } else if op == 6 || op == 8 || op == 18 || active_memory_op(tape, row, op) {
+        } else if op == 6 || op == 8 || op == 18 ||
+            (active_memory_op(tape, row, op) && op != 30 && op != 32 && (op < 40 || op > 42)) {
             calls.push(row);
         } else if op == 25 && frame_guarded {
             calls.push(row - 1);
@@ -261,16 +268,41 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
     let function = u32_low(context);
     let options = u32_high(context);
     let x86 = (options & 1) == 0;
-    let base = if !x86 { 16u32 } else { 4u32 };
-    let reg_limit = if x86 { 12u32 } else { 8u32 };
+    let v3_opts = (options & 8) != 0;
+    var base = if !x86 { 16u32 } else { 4u32 };
+    var reg_limit = if x86 { 12u32 } else { 8u32 };
+    if x86 && v3_opts && !debug_tape_preserved(tape) {
+        // Reserve only the YMM scratch regs actually needed by vector ops in this function.
+        var min_base = 2u32;
+        var srow = 7u32;
+        while srow < tape.length {
+            let sop = tape[srow];
+            let sty = tape[srow + 6];
+            if (sop == 517 && (sty == 39 || sty == 40 || sty == 47)) ||
+                ((sop == 524 || sop == 525) && (sty == 32 || sty == 40 || sty == 47)) {
+                min_base = 4u32; break;
+            }
+            if ((sop == 524 || sop == 525) && sty != 42 && sty != 43 && sty != 48) || sop == 579 || sop == 580 || (sop == 517 && (sty == 42 || sty == 43 || sty == 48)) ||
+                (sop >= 544 && sop < 560 && wide_vector_type(sty)) {
+                if min_base < 3u32 { min_base = 3u32; }
+            }
+            srow = srow + 7;
+        }
+        base = min_base;
+        reg_limit = 16u32 - min_base;
+    }
     let rv = (options & 4) != 0;
     let given = module[function + 2];
     let omitted = omitted_parameters(module, function);
     var home = 0u32;
     while home < homes { assigned.push(0); home = home + 1; }
     let frame = (options & 2) != 0;
+    let calls_buf: Array<U32> = [];
+    let loops_buf: Array<U32> = [];
+    let calls = &calls_buf;
+    let loops = &loops_buf;
     if x86 && !debug_tape_preserved(tape) {
-        x86_mark_vector_spills(tape, assigned, homes, frame, module);
+        x86_mark_vector_spills(tape, assigned, calls, loops, u32_pair(homes, if frame { 1u32 } else { 0u32 }), module);
     } else {
         let first_call = native_vector_horizon(tape, assigned, module, rv);
         var rv_vec_params = 0u32;
@@ -306,28 +338,184 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
     var vector_regs = 0u32;
     var extent = homes;
     var ordinal = 0u32;
-    home = 0;
-    while home < homes {
-        if home < arity {
-            while omitted != 0 && ordinal < given && ordinal < 6 && (omitted & (1u32 << ordinal)) != 0 {
-                ordinal = ordinal + 1;
+    if x86 && v3_opts && !debug_tape_preserved(tape) {
+        // Loop-weighted disjoint-interval YMM allocator across ymm4..ymm15.
+        let v_lo_buf: Array<U32> = [];
+        let v_hi_buf: Array<U32> = [];
+        let v_w_buf: Array<U32> = [];
+        let v_is_buf: Array<U32> = [];
+        let v_lo = &v_lo_buf;
+        let v_hi = &v_hi_buf;
+        let v_w = &v_w_buf;
+        let v_is = &v_is_buf;
+        let end_t = tape.length;
+        home = 0;
+        while home < homes {
+            if home < arity {
+                while omitted != 0 && ordinal < given && ordinal < 6 && (omitted & (1u32 << ordinal)) != 0 {
+                    ordinal = ordinal + 1;
+                }
+            }
+            let is_v = if home < arity { ordinal < given && vector_type(repr_type(module, parameter_type(module, function, ordinal))) }
+            else { slots[home - arity] == 123 };
+            if home < arity && ordinal < given { ordinal = ordinal + 1; }
+            v_is.push(if is_v { 1u32 } else { 0u32 });
+            v_lo.push(if is_v && home < arity { 0u32 } else { end_t });
+            v_hi.push(0);
+            v_w.push(0);
+            home = home + 1;
+        }
+        var srow = 7u32;
+        while srow < end_t {
+            let sop = tape[srow];
+            if vector_type(tape[srow + 6]) && tape[srow + 3] != 0 {
+                let sh = if sop == 1 { tape[srow + 1] } else if is_instruction(sop) || sop == 24 || sop == 38 { tape[srow + 5] } else { homes };
+                if sh < homes && v_is[sh] != 0 {
+                    var last = tape[srow + 4];
+                    if last < srow { last = srow; }
+                    if sop == 38 {
+                        let hdr = tape[srow + 2];
+                        if hdr != 0 && hdr < end_t && tape[hdr] == 21 {
+                            if hdr < v_lo[sh] { v_lo[sh] = hdr; }
+                            if tape[hdr + 2] > last { last = tape[hdr + 2]; }
+                        }
+                    }
+                    var nest = 0u32;
+                    var li = 0u32;
+                    while li < loops.length {
+                        let ls = loops[li];
+                        let le = loops[li + 1];
+                        if srow >= ls && srow <= le { nest = nest + 1; }
+                        if (srow <= ls && last >= ls && last <= le) || (sop == 24 && srow > ls && srow < le) {
+                            if le > last { last = le; }
+                        }
+                        li = li + 2;
+                    }
+                    if srow < v_lo[sh] { v_lo[sh] = srow; }
+                    if last > v_hi[sh] { v_hi[sh] = last; }
+                    if nest > 3 { nest = 3; }
+                    v_w[sh] = v_w[sh] + (1u32 << (nest * 3)) * (1u32 + (tape[srow + 3] & 63));
+                }
+            } else if sop == 23 {
+                var mv = tape[srow + 3];
+                while mv != 0 {
+                    if live_move(tape, mv) {
+                        let dst = tape[mv + 6];
+                        if dst != 0 && vector_type(tape[dst + 6]) {
+                            let dh = tape[dst + 5];
+                            if dh < homes && v_is[dh] != 0 {
+                                if srow < v_lo[dh] { v_lo[dh] = srow; }
+                                if srow > v_hi[dh] { v_hi[dh] = srow; }
+                            }
+                        }
+                    }
+                    mv = tape[mv + 2];
+                }
+            }
+            srow = srow + 7;
+        }
+        var widened = true;
+        while widened {
+            widened = false;
+            var li = 0u32;
+            while li < loops.length {
+                let ls = loops[li];
+                let le = loops[li + 1];
+                home = 0;
+                while home < homes {
+                    if v_is[home] != 0 && v_lo[home] < ls && v_hi[home] >= ls && v_hi[home] < le {
+                        v_hi[home] = le;
+                        widened = true;
+                    }
+                    home = home + 1;
+                }
+                li = li + 2;
             }
         }
-        let vector = if home < arity { ordinal < given && vector_type(repr_type(module, parameter_type(module, function, ordinal))) }
-        else { slots[home - arity] == 123 };
-        if home < arity && ordinal < given { ordinal = ordinal + 1; }
-        var place = 0u32;
-        if vector {
-            if assigned[home] == 0 && vector_regs < reg_limit {
-                place = 2147483648u32 | (base + vector_regs);
-                vector_regs = vector_regs + 1;
+        let placed_buf: Array<U32> = [];
+        let placed = &placed_buf;
+        home = 0;
+        while home < homes { placed.push(0); home = home + 1; }
+        let yint_buf: Array<U32> = [];
+        let yints = &yint_buf; // [reg_offset, lo, hi]
+        while true {
+            var best = homes;
+            var best_w = 0u32;
+            home = 0;
+            while home < homes {
+                if v_is[home] != 0 && assigned[home] == 0 && placed[home] == 0 && v_lo[home] <= v_hi[home] {
+                    if best == homes || v_w[home] > best_w {
+                        best = home;
+                        best_w = v_w[home];
+                    }
+                }
+                home = home + 1;
+            }
+            if best == homes { break; }
+            var chosen = reg_limit;
+            var yr = 0u32;
+            while yr < reg_limit {
+                var conflict = false;
+                var yi = 0u32;
+                while yi < yints.length {
+                    if yints[yi] == yr && !(yints[yi + 2] < v_lo[best] || v_hi[best] < yints[yi + 1]) {
+                        conflict = true;
+                        break;
+                    }
+                    yi = yi + 3;
+                }
+                if !conflict { chosen = yr; break; }
+                yr = yr + 1;
+            }
+            if chosen < reg_limit {
+                placed[best] = 2147483648u32 | (base + chosen);
+                yints.push(chosen);
+                yints.push(v_lo[best]);
+                yints.push(v_hi[best]);
+                if chosen + 1 > vector_regs { vector_regs = chosen + 1; }
             } else {
-                extent = ((extent + 1) & 4294967294u32) + 2;
-                place = extent - 1;
+                placed[best] = 1; // mark stack-spilled
             }
         }
-        assigned[home] = place;
-        home = home + 1;
+        home = 0;
+        while home < homes {
+            var place = 0u32;
+            if v_is[home] != 0 {
+                if placed[home] >= 2147483648u32 {
+                    place = placed[home];
+                } else {
+                    extent = ((extent + 3) & 4294967292u32) + 4;
+                    place = extent - 1;
+                }
+            }
+            assigned[home] = place;
+            home = home + 1;
+        }
+    } else {
+        home = 0;
+        while home < homes {
+            if home < arity {
+                while omitted != 0 && ordinal < given && ordinal < 6 && (omitted & (1u32 << ordinal)) != 0 {
+                    ordinal = ordinal + 1;
+                }
+            }
+            let vector = if home < arity { ordinal < given && vector_type(repr_type(module, parameter_type(module, function, ordinal))) }
+            else { slots[home - arity] == 123 };
+            if home < arity && ordinal < given { ordinal = ordinal + 1; }
+            var place = 0u32;
+            if vector {
+                if assigned[home] == 0 && vector_regs < reg_limit {
+                    place = 2147483648u32 | (base + vector_regs);
+                    vector_regs = vector_regs + 1;
+                } else {
+                    let stride = if (options & 8) != 0 { 4u32 } else { 2u32 };
+                    extent = ((extent + stride - 1) & (0u32 - stride)) + stride;
+                    place = extent - 1;
+                }
+            }
+            assigned[home] = place;
+            home = home + 1;
+        }
     }
     var row = 7u32;
     while row < tape.length {
@@ -340,15 +528,59 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
         }
         row = row + 7;
     }
+    if x86 && v3_opts && !debug_tape_preserved(tape) && vector_regs < reg_limit {
+        let free_n = reg_limit - vector_regs;
+        let fend_buf: Array<U32> = [];
+        let fend = &fend_buf;
+        var fi = 0u32;
+        while fi < free_n { fend.push(0); fi = fi + 1; }
+        var promoted = false;
+        row = 7;
+        while row < tape.length {
+            let op = tape[row];
+            if is_instruction(op) && vector_type(tape[row + 6]) && tape[row + 3] != 0 &&
+                tape[row + 5] != 0 && tape[row + 5] < 2147483648u32 {
+                var stop = tape[row + 4];
+                if stop >= row {
+                    var li = 0u32;
+                    while li < loops.length {
+                        if row <= loops[li] && stop > loops[li] && stop < loops[li + 1] {
+                            stop = loops[li + 1];
+                        }
+                        li = li + 2;
+                    }
+                    if !x86_span_crosses_call(calls, row, stop) {
+                        var k = 0u32;
+                        while k < free_n && fend[k] > row { k = k + 1; }
+                        if k < free_n {
+                            tape[row + 5] = 2147483648u32 | (base + vector_regs + k);
+                            fend[k] = stop;
+                            promoted = true;
+                        }
+                    }
+                }
+            }
+            row = row + 7;
+        }
+        if promoted { assigned.push(2147483648u32 | base); }
+    }
     extent
 }
 
 fn x86_vector_shuffle(code: Words, dest: U32, source: U32, lanes: U32) -> U32 {
+    if x86_v3(code) {
+        x86_vex_vec_bin(code, 1u32 | (1u32 << 8) | (112u32 << 16), dest, 0, source);
+        return code_bytes(code, lanes, 1);
+    }
     x86_vector_reg(code, 102, 112, dest, source);
     code_bytes(code, lanes, 1)
 }
 
 fn x86_vector_shift(code: Words, shift: U32) -> U32 {
+    if x86_v3(code) {
+        x86_vex3(code, 0, 1, 0, 0, 1);
+        return code_bytes(code, 115u32 | (216u32 << 8) | ((shift & 255) << 16), 3); // vpsrldq xmm0, xmm0, shift
+    }
     code_bytes(code, 3631419238u32, 4); // psrldq xmm0
     code_bytes(code, shift, 1)
 }
@@ -443,6 +675,11 @@ fn native_vector_insert(code: Words, lane_log: U32, lane: U32) -> U32 {
     if arm_target(code) { return arm_word(code, 1308630016u32 | (((2u32 * lane + 1) << lane_log) << 16)); }
     if lane_log == 3 {
         x86_fp_move(code, 1, 0, true, true);
+        if x86_v3(code) {
+            if lane == 1 { return x86_vex_vec_bin(code, 1u32 | (1u32 << 8) | (108u32 << 16), 0, 0, 1); } // vpunpcklqdq
+            x86_vector_shift(code, 8);
+            return x86_vex_vec_bin(code, 1u32 | (1u32 << 8) | (108u32 << 16), 0, 1, 0); // vpunpcklqdq xmm0, xmm1, xmm0
+        }
         if lane == 1 { return x86_vector_reg(code, 102, 108, 0, 1); } // punpcklqdq
         x86_vector_shift(code, 8);
         x86_vector_reg(code, 102, 108, 1, 0);
@@ -614,6 +851,148 @@ fn native_widen_half(code: Words) -> U32 {
     code_bytes(code, 53257u32, 2) // or eax,edx
 }
 
+fn x86_vex_spec(map: U32, lpp: U32, opcode: U32) -> U32 {
+    map | (lpp << 8) | (opcode << 16)
+}
+
+fn x86_vex_vector_sum(code: Words, shape: U32) -> U32 {
+    if shape == 48 {
+        x86_vex_extract128(code, 1, 0, 1, true);
+        x86_vex_vec_bin(code, x86_vex_spec(1, 1, 88), 0, 0, 1); // vaddpd xmm0, xmm0, xmm1
+        x86_vex_vec_bin(code, x86_vex_spec(1, 1, 21), 1, 0, 0); // vunpckhpd xmm1, xmm0, xmm0
+        x86_vex_fp_math_reg(code, 0, true, 0, 0, 1); // vaddsd xmm0, xmm0, xmm1
+        return x86_fp_move(code, 0, 0, false, true);
+    }
+    if shape == 47 {
+        x86_vex_extract128(code, 1, 0, 1, false);
+        x86_vex_vec_bin(code, x86_vex_spec(1, 1, 212), 0, 0, 1); // vpaddq xmm0, xmm0, xmm1
+        x86_vex_vec_bin(code, x86_vex_spec(1, 1, 109), 1, 0, 0); // vunpckhqdq xmm1, xmm0, xmm0
+        x86_vex_vec_bin(code, x86_vex_spec(1, 1, 212), 0, 0, 1); // vpaddq xmm0, xmm0, xmm1
+        return x86_fp_move(code, 0, 0, false, true);
+    }
+    // I32x8 / U32x8 (45 / 46)
+    x86_vex_extract128(code, 1, 0, 1, false);
+    x86_vex_vec_bin(code, x86_vex_spec(1, 1, 254), 0, 0, 1); // vpaddd xmm0, xmm0, xmm1
+    x86_vex_vec_bin(code, x86_vex_spec(1, 1, 112), 1, 0, 0); code_bytes(code, 78, 1); // vpshufd xmm1, xmm0, 78
+    x86_vex_vec_bin(code, x86_vex_spec(1, 1, 254), 0, 0, 1);
+    x86_vex_vec_bin(code, x86_vex_spec(1, 1, 112), 1, 0, 0); code_bytes(code, 177, 1); // vpshufd xmm1, xmm0, 177
+    x86_vex_vec_bin(code, x86_vex_spec(1, 1, 254), 0, 0, 1);
+    x86_fp_move(code, 0, 0, false, false)
+}
+
+// A U64 lane selected by such a mask has a zero high dword. Its full
+// product with another zero-extended lane fits the widening dword multiply.
+fn x86_dword_splat(tape: Words, value: U32) -> Bool {
+    let row = unalias(tape, value);
+    if tape[row] != 512 || lane_size(tape[row + 6]) != 3 { return false; }
+    let scalar = unalias(tape, tape[row + 1]);
+    tape[scalar] == 0 && tape[scalar + 2] == 0
+}
+
+fn x86_dword_lanes(tape: Words, value: U32) -> Bool {
+    let row = unalias(tape, value);
+    if tape[row] == 519 {
+        return x86_dword_splat(tape, tape[row + 1]) || x86_dword_splat(tape, tape[row + 2]);
+    }
+    if tape[row] == 577 && tape[row + 2] >= 32 && (tape[row + 6] == 40 || tape[row + 6] == 47) { return true; }
+    x86_dword_splat(tape, row)
+}
+
+fn x86_vex_vector_binary_op(code: Words, op: U32, shape: U32, dst: U32, src1: U32, src2: U32) -> U32 {
+    let ymm = wide_vector_type(shape);
+    let lbit = if ymm { 4u32 } else { 0u32 };
+    let is_f64 = shape == 43 || shape == 48;
+    let is_f32 = shape == 42;
+    let is_fp = is_f64 || is_f32;
+    let lane_log = lane_size(shape);
+    if op >= 519 && op <= 522 {
+        let code_op: U32 = match op { 519 => 219; 520 => 235; 521 => 239; _ => 223 };
+        return x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, code_op), dst, src1, src2);
+    }
+    if op >= 523 && op <= 525 {
+        if is_fp {
+            let imm: U32 = match op { 523 => 0; 524 => 1; _ => 2 };
+            x86_vex_vec_bin(code, x86_vex_spec(1, lbit | (if is_f64 { 1u32 } else { 0u32 }), 194), dst, src1, src2);
+            return code_bytes(code, imm, 1);
+        }
+        if op == 523 {
+            if lane_log == 3 { return x86_vex_vec_bin(code, x86_vex_spec(2, lbit | 1u32, 41), dst, src1, src2); } // vpcmpeqq
+            return x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, 116u32 + lane_log), dst, src1, src2); // vpcmpeqb/w/d
+        }
+        let pp = lbit | 1u32;
+        let signed_lanes = shape == 33 || shape == 35 || shape == 37 || shape == 39 || shape == 45;
+        var left = src1;
+        var right = src2;
+        // Unsigned byte, word and dword minimum directly supports both predicates.
+        if !signed_lanes && lane_log < 3 {
+            let minop = if lane_log == 0 { x86_vex_spec(1, pp, 218) }
+                else { x86_vex_spec(2, pp, 57u32 + lane_log) };
+            x86_vex_vec_bin(code, minop, 2, left, right);
+            x86_vex_vec_bin(code, x86_vex_spec(1, pp, 116u32 + lane_log), dst, 2,
+                if op == 525 { left } else { right });
+            if op == 525 { return 0; }
+        } else {
+            if !signed_lanes {
+                // Flipping the sign bit maps unsigned qword order to signed order.
+                x86_vex_vec_bin(code, x86_vex_spec(1, pp, 118), 2, 2, 2);
+                x86_vex_vec_shift_imm(code, if ymm { 11u32 } else { 3u32 }, 2, 2, 63);
+                x86_vex_vec_bin(code, x86_vex_spec(1, pp, 239), 3, left, 2);
+                x86_vex_vec_bin(code, x86_vex_spec(1, pp, 239), 2, right, 2);
+                left = 3; right = 2;
+            }
+            let gt = if lane_log == 3 { x86_vex_spec(2, pp, 55) } else { x86_vex_spec(1, pp, 100u32 + lane_log) };
+            if op == 524 { return x86_vex_vec_bin(code, gt, dst, right, left); }
+            x86_vex_vec_bin(code, gt, dst, left, right);
+        }
+        x86_vex_vec_bin(code, x86_vex_spec(1, pp, 118), 2, 2, 2);
+        return x86_vex_vec_bin(code, x86_vex_spec(1, pp, 239), dst, dst, 2);
+    }
+    if is_fp {
+        let opcode: U32 = match op { 515 => 88; 516 => 92; 517 => 89; _ => 94 };
+        return x86_vex_vec_bin(code, x86_vex_spec(1, lbit | (if is_f64 { 1u32 } else { 0u32 }), opcode), dst, src1, src2);
+    }
+    if op == 517 {
+        if lane_log == 1 { return x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, 213), dst, src1, src2); } // vpmullw
+        if lane_log == 2 { return x86_vex_vec_bin(code, x86_vex_spec(2, lbit | 1u32, 64), dst, src1, src2); } // vpmulld
+        // 64-bit lane multiply via vpmuludq + cross terms (scratch ymm2, ymm3)
+        let sflag = 3u32 | (if ymm { 8u32 } else { 0u32 });
+        x86_vex_vec_shift_imm(code, sflag | 4u32, 2, src1, 32);
+        x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, 244), 2, 2, src2);
+        x86_vex_vec_shift_imm(code, sflag | 4u32, 3, src2, 32);
+        x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, 244), 3, 3, src1);
+        x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, 212), 2, 2, 3);
+        x86_vex_vec_shift_imm(code, sflag, 2, 2, 32);
+        x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, 244), dst, src1, src2);
+        return x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, 212), dst, dst, 2);
+    }
+    let opcode = if op == 516 { 248u32 + lane_log } else if lane_log == 3 { 212u32 } else { 252u32 + lane_log };
+    x86_vex_vec_bin(code, x86_vex_spec(1, lbit | 1u32, opcode), dst, src1, src2)
+}
+
+fn x86_vex_vec_bin_spec(op: U32, shape: U32) -> U32 {
+    if op < 515 || op > 521 || shape == 41 { return 0; }
+    let ymm = wide_vector_type(shape);
+    let lbit = if ymm { 4u32 } else { 0u32 };
+    if op >= 519 {
+        let code_op: U32 = match op { 519 => 219; 520 => 235; _ => 239 };
+        return x86_vex_spec(1, lbit | 1u32, code_op);
+    }
+    let is_f64 = shape == 43 || shape == 48;
+    let is_f32 = shape == 42;
+    if is_f64 || is_f32 {
+        let opcode: U32 = match op { 515 => 88; 516 => 92; 517 => 89; _ => 94 };
+        return x86_vex_spec(1, lbit | (if is_f64 { 1u32 } else { 0u32 }), opcode);
+    }
+    let lane_log = lane_size(shape);
+    if op == 517 {
+        if lane_log == 1 { return x86_vex_spec(1, lbit | 1u32, 213); }
+        if lane_log == 2 { return x86_vex_spec(2, lbit | 1u32, 64); }
+        return 0;
+    }
+    let opcode = if op == 516 { 248u32 + lane_log } else if lane_log == 3 { 212u32 } else { 252u32 + lane_log };
+    x86_vex_spec(1, lbit | 1u32, opcode)
+}
+
 fn x86_vector_binary_op(code: Words, op: U32, shape: U32, dst: U32, src: U32) -> U32 {
     if op >= 519 {
         return x86_vector_reg(code, 102, match op { 519 => 219; 520 => 235; _ => 239 }, dst, src);
@@ -631,7 +1010,29 @@ fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32) -> U32
     let source = tape[row + 1];
     let shape = if op == 512 { tape[row + 6] } else { tape[source + 6] };
     let lane_log = lane_size(shape);
+    let v3 = x86_v3(code);
     if op == 512 {
+        if v3 && wide_vector_type(shape) {
+            let dhome = tape[row + 5];
+            let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+            if shape == 48 {
+                let sxmm = x86_xmm_home(tape, source);
+                if sxmm != 0 {
+                    x86_vex_vec_broadcast(code, dreg, sxmm - 1, 3, true);
+                } else if tape[source] != 0 && tape[source] != 1 && tape[source + 5] == 0 && x86_float_in_xmm0(tape, source) {
+                    x86_vex_vec_broadcast(code, dreg, 0, 3, true);
+                } else {
+                    x86_fp_read(code, tape, source, dreg);
+                    x86_vex_vec_broadcast(code, dreg, dreg, 3, true);
+                }
+                return if dreg != 0 { 1u32 } else { 0u32 };
+            }
+            native_read(code, tape, source, 0);
+            x86_vex3(code, (dreg >> 3) << 2, 1, if lane_log == 3 { 1u32 } else { 0u32 }, 0, 1);
+            code_bytes(code, 110u32 | ((192u32 | ((dreg & 7) << 3)) << 8), 2); // vmovd/vmovq xmm_dreg, eax/rax
+            x86_vex_vec_broadcast(code, dreg, dreg, lane_log, false);
+            return if dreg != 0 { 1u32 } else { 0u32 };
+        }
         if !arm_target(code) && !rv_target(code) && shape == 43 && float_type(tape[source + 6]) {
             let dhome = tape[row + 5];
             let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
@@ -644,7 +1045,101 @@ fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32) -> U32
         native_vector_splat(code, lane_log, shape == 41);
         return 0;
     }
+    if v3 && op == 526 {
+        let shome = tape[source + 5];
+        let sreg = if shome >= 2147483648u32 { shome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+        let kind = if lane_log == 0 { 0u32 } else if lane_log == 2 { 1u32 } else { 2u32 };
+        x86_vex_vec_movemask(code, kind, wide_vector_type(shape), sreg);
+        return 0;
+    }
+    if v3 && op == 527 {
+        let shome = tape[source + 5];
+        let sreg = if shome >= 2147483648u32 { shome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+        let dhome = tape[row + 5];
+        let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+        x86_vex_vec_sqrt_pd(code, wide_vector_type(shape), dreg, sreg);
+        return if dreg != 0 { 1u32 } else { 0u32 };
+    }
+    if v3 && op >= 576 && op <= 578 {
+        let imm = tape[row + 2];
+        let ymm = wide_vector_type(shape);
+        let shome = tape[source + 5];
+        let sreg = if shome >= 2147483648u32 { shome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+        let dhome = tape[row + 5];
+        let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+        let sflag = lane_log | (if ymm { 8u32 } else { 0u32 });
+        if op == 576 || op == 577 {
+            x86_vex_vec_shift_imm(code, sflag | (if op == 577 { 4u32 } else { 0u32 }), dreg, sreg, imm);
+        } else if lane_log == 3 && imm == 32 {
+            // Swap the two dwords of each qword.
+            x86_vex_vec_bin(code, x86_vex_spec(1, if ymm { 5u32 } else { 1u32 }, 112), dreg, 0, sreg);
+            code_bytes(code, 177, 1);
+        } else if lane_log == 2 && imm == 16 {
+            // Shuffle adjacent word pairs in each half of each 128-bit lane.
+            let vec_len = if ymm { 4u32 } else { 0u32 };
+            x86_vex_vec_bin(code, x86_vex_spec(1, vec_len | 3, 112), dreg, 0, sreg);
+            code_bytes(code, 177, 1);
+            x86_vex_vec_bin(code, x86_vex_spec(1, vec_len | 2, 112), dreg, 0, dreg);
+            code_bytes(code, 177, 1);
+        } else {
+            let width = 8u32 << lane_log;
+            x86_vex_vec_shift_imm(code, sflag, 1, sreg, imm);
+            x86_vex_vec_shift_imm(code, sflag | 4u32, 0, sreg, width - imm);
+            x86_vex_vec_bin(code, x86_vex_spec(1, if ymm { 5u32 } else { 1u32 }, 235), dreg, 1, 0);
+        }
+        return if dreg != 0 { 1u32 } else { 0u32 };
+    }
+    if v3 && (op == 579 || op == 580) {
+        let acc = tape[row + 1];
+        let mul = tape[row + 2];
+        let x = tape[mul + 1];
+        let y = tape[mul + 2];
+        let ymm = wide_vector_type(shape);
+        let dhome = tape[row + 5];
+        let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+        let xhome = tape[x + 5];
+        let yhome = tape[y + 5];
+        let ahome = tape[acc + 5];
+        let xreg = if xhome >= 2147483648u32 { xhome & 31 } else { native_vector_read(code, tape, x, 1); 1u32 };
+        let yreg = if yhome >= 2147483648u32 { yhome & 31 } else { native_vector_read(code, tape, y, 2); 2u32 };
+        let areg = if ahome >= 2147483648u32 { ahome & 31 } else { 16u32 };
+        let work = if dreg != 0 && (areg == dreg || (dreg != xreg && dreg != yreg)) { dreg } else { 0u32 };
+        if areg != work { native_vector_read(code, tape, acc, work); }
+        x86_vex_vec_fma_pd(code, op == 580, ymm, work, xreg, yreg);
+        return if work != 0 { 1u32 } else { 0u32 };
+    }
     if op >= 544 && op < 560 {
+        if v3 && shape == 48 {
+            let lane = op & 3;
+            let val = tape[row + 2];
+            let vxmm = x86_xmm_home(tape, val);
+            let vreg = if vxmm != 0 { vxmm - 1 } else { x86_fp_read(code, tape, val, 1); 1u32 };
+            let shome = tape[source + 5];
+            let sreg = if shome >= 2147483648u32 { shome & 31 } else { native_vector_read(code, tape, source, 2); 2u32 };
+            let hi = if lane >= 2 { 1u32 } else { 0u32 };
+            if hi != 0 { x86_vex_extract128(code, 0, sreg, 1, false); }
+            else if sreg != 0 { x86_vex_vec_bin(code, x86_vex_spec(1, 1, 40), 0, 0, sreg); }
+            if (lane & 1) == 0 {
+                x86_vex_vec_bin(code, x86_vex_spec(1, 3, 16), 0, 0, vreg); // vmovsd xmm0, xmm0, vreg
+            } else {
+                x86_vex_vec_bin(code, x86_vex_spec(1, 1, 20), 0, 0, vreg); // vunpcklpd xmm0, xmm0, vreg
+            }
+            let dhome = tape[row + 5];
+            let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+            x86_vex_insert128(code, dreg, sreg, 0, hi);
+            return if dreg != 0 { 1u32 } else { 0u32 };
+        }
+        if v3 && wide_vector_type(shape) {
+            let half = 16u32 >> lane_log;
+            let lane = op & 15;
+            native_read(code, tape, tape[row + 2], 0);
+            native_vector_read(code, tape, source, 2);
+            let hi = if lane >= half { 1u32 } else { 0u32 };
+            x86_vex_extract128(code, 0, 2, hi, false);
+            native_vector_insert(code, lane_log, if hi != 0 { lane - half } else { lane });
+            x86_vex_insert128(code, 0, 2, 0, hi);
+            return 0;
+        }
         if !arm_target(code) && !rv_target(code) && shape == 43 && float_type(tape[tape[row + 2] + 6]) {
             let dhome = tape[row + 5];
             let lhome = tape[source + 5];
@@ -667,6 +1162,37 @@ fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32) -> U32
         native_vector_read(code, tape, source, 0);
         native_vector_insert(code, lane_log, op & 15);
         return 0;
+    }
+    if v3 && op >= 515 && op <= 525 && shape != 41 {
+        let right = tape[row + 2];
+        let dhome = tape[row + 5];
+        let lhome = tape[source + 5];
+        let rhome = tape[right + 5];
+        let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+        let spec = x86_vex_vec_bin_spec(op, shape);
+        if spec != 0 && !(op == 517 && (shape == 39 || shape == 40 || shape == 47) &&
+            x86_dword_lanes(tape, source) && x86_dword_lanes(tape, right)) {
+            if lhome >= 2147483648u32 && rhome < 2147483648u32 {
+                native_count_stack_access(code, true);
+                x86_vex_vec_bin_rbp(code, spec, dreg, lhome & 31, rhome);
+                return if dreg != 0 { 1u32 } else { 0u32 };
+            }
+            if rhome >= 2147483648u32 && lhome < 2147483648u32 && (op == 515 || op == 517 || op >= 519) {
+                native_count_stack_access(code, true);
+                x86_vex_vec_bin_rbp(code, spec, dreg, rhome & 31, lhome);
+                return if dreg != 0 { 1u32 } else { 0u32 };
+            }
+        }
+        let lreg = if lhome >= 2147483648u32 { lhome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+        let rreg = if rhome >= 2147483648u32 { rhome & 31 } else { native_vector_read(code, tape, right, 1); 1u32 };
+        if op == 517 && (shape == 39 || shape == 40 || shape == 47) &&
+            x86_dword_lanes(tape, source) && x86_dword_lanes(tape, right) {
+            let pp = if wide_vector_type(shape) { 5u32 } else { 1u32 };
+            x86_vex_vec_bin(code, x86_vex_spec(1, pp, 244), dreg, lreg, rreg);
+        } else {
+            x86_vex_vector_binary_op(code, op, shape, dreg, lreg, rreg);
+        }
+        return if dreg != 0 { 1u32 } else { 0u32 };
     }
     if !arm_target(code) && !rv_target(code) && op >= 515 && op <= 521 &&
         shape != 41 && !(op == 517 && shape < 41) {
@@ -711,10 +1237,47 @@ fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32) -> U32
         x86_vector_binary_op(code, op, shape, 0, sreg);
         return 0;
     }
+    if v3 && shape == 48 && op >= 528 && op < 544 {
+        let lane = op & 3;
+        let shome = tape[source + 5];
+        let sreg = if shome >= 2147483648u32 { shome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+        let dhome = tape[row + 5];
+        let dxmm = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 15 } else { 0u32 };
+        if lane == 0 {
+            if dxmm != sreg { x86_vex_vec_bin(code, x86_vex_spec(1, 1, 40), dxmm, 0, sreg); }
+        } else if lane == 1 {
+            x86_vex_vec_bin(code, x86_vex_spec(1, 1, 21), dxmm, sreg, sreg);
+        } else if lane == 2 {
+            x86_vex_extract128(code, dxmm, sreg, 1, false);
+        } else {
+            x86_vex_extract128(code, dxmm, sreg, 1, false);
+            x86_vex_vec_bin(code, x86_vex_spec(1, 1, 21), dxmm, dxmm, dxmm);
+        }
+        if tape[row + 3] != 0 {
+            if dhome == 0 {
+                x86_fp_move(code, 0, 0, false, true);
+            } else if dhome < 2147483648u32 {
+                x86_fp_slot(code, 0, dhome, false, true);
+            }
+        }
+        return 1;
+    }
     native_vector_read(code, tape, source, 0);
-    if op == 514 { native_vector_sum(code); return 0; }
+    if op == 514 {
+        if v3 && wide_vector_type(shape) { x86_vex_vector_sum(code, shape); return 0; }
+        native_vector_sum(code);
+        return 0;
+    }
     if op >= 560 || (op >= 528 && op < 544) {
-        native_vector_extract(code, lane_log, op & 15, shape == 33 || shape == 35);
+        var lane = op & 15;
+        if v3 && wide_vector_type(shape) {
+            let half = 16u32 >> lane_log;
+            if lane >= half {
+                x86_vex_extract128(code, 0, 0, 1, false);
+                lane = lane - half;
+            }
+        }
+        native_vector_extract(code, lane_log, lane, shape == 33 || shape == 35);
         if op >= 560 { native_widen_half(code); return 0; }
         if shape == 41 { native_half_lane(code, false); return 0; }
         return 0;

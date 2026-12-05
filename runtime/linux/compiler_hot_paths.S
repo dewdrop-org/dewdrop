@@ -205,6 +205,13 @@ fast_entry ds_compiler_append_code
     add $2, %r11d
     cmp 12(%r10), %r11d
     ja .Lslow_ds_compiler_append_code
+    /* Keep only count bytes. x86 masks the shift to five bits, so a
+       four-byte append shifts by zero and keeps the entire payload. */
+    lea (,%rdx,8), %ecx
+    neg %ecx
+    mov $-1, %edi
+    shr %cl, %edi
+    and %edi, %esi
     mov %eax, %ecx
     shr $2, %ecx
     lea 8(%r8,%rcx,4), %rcx

@@ -108,7 +108,7 @@ The first slice uses Linux x86-64 and `--opt=debug`. Optimized static informatio
 
 | Command | Coverage |
 | --- | --- |
-| `goose++ check compiler/dewdrop.goose` | Bootstrap type check |
+| `goose check compiler/dewdrop.goose` | Bootstrap type check |
 | `just self-host` | Builds both qualifying compilers |
 | `python3 scripts/check_native_debug.py` | Independent DWARF verification, stock LLDB and lldb-dap, and atomic publication for both compilers |
 | `python3 scripts/check_debug_model.py --baseline-build build/debug-p0/release-baseline/build` | 24 byte comparisons against the baseline, six debug-optimization executions, and source and tape checks |

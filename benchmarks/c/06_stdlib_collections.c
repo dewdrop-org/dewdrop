@@ -169,25 +169,43 @@ static inline uint64_t fnv8(const uint8_t *p) {
 
 static uint64_t bench_hashmap_str_idiomatic(void) {
     int n = (int)bench_black_box_u64(STR_TOKS);
-    const size_t CAP = 2048, MASK = CAP - 1;
-    uint8_t used[2048] = {0};
-    uint8_t kbuf[2048][8];
-    uint64_t vals[2048] = {0};
+    size_t cap = 16, mask = cap - 1, len = 0;
+    uint8_t *used = (uint8_t *)calloc(cap, 1);
+    uint8_t (*kbuf)[8] = (uint8_t (*)[8])malloc(cap * 8);
+    uint64_t *vals = (uint64_t *)calloc(cap, sizeof(uint64_t));
 
     for (int i = 0; i < n; i++) {
+        if (len * 10 >= cap * 7) {
+            size_t ncap = cap * 2, nmask = ncap - 1;
+            uint8_t *nused = (uint8_t *)calloc(ncap, 1);
+            uint8_t (*nkbuf)[8] = (uint8_t (*)[8])malloc(ncap * 8);
+            uint64_t *nvals = (uint64_t *)calloc(ncap, sizeof(uint64_t));
+            for (size_t s = 0; s < cap; s++) {
+                if (used[s]) {
+                    size_t ns = (size_t)fnv8(kbuf[s]) & nmask;
+                    while (nused[ns]) ns = (ns + 1) & nmask;
+                    nused[ns] = 1;
+                    memcpy(nkbuf[ns], kbuf[s], 8);
+                    nvals[ns] = vals[s];
+                }
+            }
+            free(used); free(kbuf); free(vals);
+            used = nused; kbuf = nkbuf; vals = nvals; cap = ncap; mask = nmask;
+        }
         const uint8_t *k = g_str_pool + g_str_seq[i] * 8;
-        size_t slot = (size_t)fnv8(k) & MASK;
-        while (used[slot] && memcmp(kbuf[slot], k, 8) != 0) slot = (slot + 1) & MASK;
-        if (!used[slot]) { used[slot] = 1; memcpy(kbuf[slot], k, 8); vals[slot] = 1; }
+        size_t slot = (size_t)fnv8(k) & mask;
+        while (used[slot] && memcmp(kbuf[slot], k, 8) != 0) slot = (slot + 1) & mask;
+        if (!used[slot]) { used[slot] = 1; memcpy(kbuf[slot], k, 8); vals[slot] = 1; len++; }
         else vals[slot]++;
     }
     uint64_t chk = 0;
     for (int i = 0; i < STR_KEYS; i++) {
         const uint8_t *k = g_str_pool + i * 8;
-        size_t slot = (size_t)fnv8(k) & MASK;
-        while (used[slot] && memcmp(kbuf[slot], k, 8) != 0) slot = (slot + 1) & MASK;
+        size_t slot = (size_t)fnv8(k) & mask;
+        while (used[slot] && memcmp(kbuf[slot], k, 8) != 0) slot = (slot + 1) & mask;
         if (used[slot]) chk += vals[slot] * (uint64_t)(i + 1);
     }
+    free(used); free(kbuf); free(vals);
     return chk;
 }
 
@@ -534,9 +552,12 @@ static void lru_init_ops(void) {
 
 static uint64_t bench_lru_stdlib(void) {
     int ops = (int)bench_black_box_u64(LRU_OPS);
-    // Direct-mapped key->node table (key in 1..8192) + intrusive DLL
-    int32_t key2node[8193];
-    for (int i = 0; i <= 8192; i++) key2node[i] = -1;
+    // General arbitrary-U64 hash-indexed LRU cache (4096 buckets, backward-shift delete) + intrusive DLL
+    const uint32_t HCAP = 4096, HMASK = HCAP - 1;
+    uint64_t hkey[4096];
+    int32_t hnode[4096];
+    // Bucket occupancy lives in the node index so every uint64_t key is usable.
+    for (uint32_t i = 0; i < HCAP; ++i) hnode[i] = -1;
     uint64_t nkey[LRU_CAP], nval[LRU_CAP];
     int32_t prev[LRU_CAP], next[LRU_CAP];
     int32_t head = -1, tail = -1, used = 0;
@@ -544,8 +565,10 @@ static uint64_t bench_lru_stdlib(void) {
 
     for (int i = 0; i < ops; i++) {
         uint64_t k = g_lru_ops[i];
-        int32_t idx = key2node[k];
-        if (idx >= 0) {
+        uint32_t b = (uint32_t)((k * 11400714819323198485ULL) >> 52);
+        while (hnode[b] >= 0 && hkey[b] != k) b = (b + 1) & HMASK;
+        if (hnode[b] >= 0) {
+            int32_t idx = hnode[b];
             hits++;
             hit_sum += nval[idx];
             if (idx != head) {
@@ -563,13 +586,33 @@ static uint64_t bench_lru_stdlib(void) {
                 slot = used++;
             } else {
                 slot = tail;
-                key2node[nkey[slot]] = -1;
+                uint64_t ek = nkey[slot];
+                uint32_t eb = (uint32_t)((ek * 11400714819323198485ULL) >> 52);
+                while (hnode[eb] >= 0 && hkey[eb] != ek) eb = (eb + 1) & HMASK;
+                if (hnode[eb] >= 0) {
+                    uint32_t hole = eb;
+                    uint32_t cur = (hole + 1) & HMASK;
+                    while (hnode[cur] >= 0) {
+                        uint32_t home = (uint32_t)((hkey[cur] * 11400714819323198485ULL) >> 52);
+                        if (((cur - home) & HMASK) >= ((cur - hole) & HMASK)) {
+                            hkey[hole] = hkey[cur];
+                            hnode[hole] = hnode[cur];
+                            hole = cur;
+                        }
+                        cur = (cur + 1) & HMASK;
+                    }
+                    hnode[hole] = -1;
+                }
                 tail = prev[slot];
                 if (tail >= 0) next[tail] = -1;
+                // Re-probe insertion bucket since backward-shift may have moved buckets
+                b = (uint32_t)((k * 11400714819323198485ULL) >> 52);
+                while (hnode[b] >= 0) b = (b + 1) & HMASK;
             }
             nkey[slot] = k;
             nval[slot] = k * 13ULL + 7ULL;
-            key2node[k] = slot;
+            hkey[b] = k;
+            hnode[b] = slot;
             prev[slot] = -1; next[slot] = head;
             if (head >= 0) prev[head] = slot; else tail = slot;
             head = slot;

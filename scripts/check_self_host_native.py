@@ -26,7 +26,7 @@ PACKAGE_CASE = "package-sources"
 REBUILD_CASES = ("simd-lanes", "simd-loops", "simd-fp16", "nested-aggregates", "generic-types",
                  "generic-functions", "growable-arrays", "dot-calls", "guarded-patterns",
                  "recursive-aggregates", "return-facts", "generic-matrix", "pattern-edges",
-                 "recursion-limits", "loop-carried-branches", "prelude")
+                 "recursion-limits", "loop-carried-branches", "guard-call-arguments", "prelude")
 CASES = ("large-source", "large-module", "forward-calls", "long-expression", "parameters", "foreign-calls",
          "typed-scalars", "typed-signatures", "local-records", "tuple-results", "aggregate-results",
          "unreachable-aggregate", "enum-constructors", "byte-abi", "compacted-byte-shift", "aggregate-parameters",

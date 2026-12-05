@@ -4,7 +4,7 @@ This record covers the P0 experiments for [the debugging plan](../dewdrop-debugg
 
 ## Starting point and dependencies
 
-The inspected worktree matched the pinned commit and the implementation facts checked from plan §2. The separate project checkout containing the PDF was at `da9f70c73971318208f3d2791491ef904a23bf27`. Its newer driver options and Wasm linker were excluded from this baseline. Both baseline drivers lack the proposed debug controls. `just build` pins upstream Goose v2026.4 through mise. The development fork on this machine is Goose++ v2026.4-398-gc891acf1c. Both built the bootstrap and emitted identical fixture ELF bytes.
+The inspected worktree matched the pinned commit and the implementation facts checked from plan §2. The separate project checkout containing the PDF was at `da9f70c73971318208f3d2791491ef904a23bf27`. Its newer driver options and Wasm linker were excluded from this baseline. Both baseline drivers lack the proposed debug controls. `just build` pins upstream Goose v2026.4 through mise.
 
 The qualification host was Linux x86-64, kernel 7.2.15-4-omarchy, on an AMD Ryzen 7 8845HS. LLVM, Clang, LLD, LLDB, and lldb-dap were 23.1.3, with Python 3.14.8 and its matching public LLDB bindings. The LLDB and LLD packages were extracted locally from signature-verified Arch packages, version `23.1.3-4`. Install the matching packages or put their extracted `usr/bin` on `PATH` and `usr/lib` on `LD_LIBRARY_PATH` to reproduce the probes. Linux parent/child launch worked at `ptrace_scope=1` with the test leaving ASLR enabled. Attach and clean desktop installations are undecided.
 
@@ -17,11 +17,7 @@ Run from the worktree root with the tools above:
 ```sh
 just self-host
 python3 scripts/check_debug_probe.py
-goose++ check compiler/dewdrop.goose
-goose++ build compiler/dewdrop.goose -O2 -o build/debug-p0/dewdrop-goose-plus
-build/debug-p0/dewdrop-goose-plus -Dtarget=x86_64 -Dos=linux \
-  fixtures/debug/p0/scalar.dew build/debug-p0/scalar-plus.o
-cmp build/debug-p0/scalar-check/scalar.o build/debug-p0/scalar-plus.o
+goose check compiler/dewdrop.goose
 ```
 
 The probe linked the companion through `scripts/link_native.py`. `llvm-dwarfdump --verify` passed. Both stock debuggers resolved the source breakpoint, stepped over initialization, entered `bump`, recovered `caller` below it, showed `original = 7` in that suspended frame, stepped out, and saw `result = 15` before exit 22. `input = 4`, `input = 7`, `doubled = 14`, and unavailable pre-initialization locations matched the expected stops. The caller input was unavailable once its register was reused. The script used `frame variable` and the DAP `scopes` and `variables` requests for inspection. The matching Python bindings also resolved `SBDebugger.Create().CreateTarget(program).BreakpointCreateByLocation("scalar.dew", 7)` to one location.

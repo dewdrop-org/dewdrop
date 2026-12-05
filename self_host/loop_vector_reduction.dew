@@ -1,0 +1,397 @@
+// Four independent subsequences of a fixed unsigned loop. Each symbol stores
+// its original row, role, initial scalar, carried update, and vector SSA row.
+fn reduction_find(symbols: Words, row: U32) -> U32 {
+    var i = 0u32;
+    while i < symbols.length {
+        if symbols[i] == row { return i; }
+        i = i + 5;
+    }
+    U32_MAX
+}
+
+fn reduction_symbol(symbols: Words, row: U32, role: U32, initial: U32, update: U32) -> U32 {
+    let at = symbols.length;
+    symbols.push(row); symbols.push(role); symbols.push(initial); symbols.push(update); symbols.push(0);
+    at
+}
+
+fn reduction_input(tape: Words, symbols: Words, row: U32, first: U32) -> U32 {
+    let value = unalias(tape, row);
+    let found = reduction_find(symbols, value);
+    if found != U32_MAX { return found; }
+    if (value < first || tape[value] == 0) && tape[value + 6] == 3 {
+        return reduction_symbol(symbols, value, 0, value, 0);
+    }
+    U32_MAX
+}
+
+fn reduction_one_bit(tape: Words, row: U32) -> Bool {
+    if tape[row] != 131 { return false; }
+    let l = unalias(tape, tape[row + 1]);
+    let r = unalias(tape, tape[row + 2]);
+    (tape[l] == 0 && constant_bits_at(tape, l) == 1u64) || (tape[r] == 0 && constant_bits_at(tape, r) == 1u64)
+}
+
+fn reduction_shift(tape: Words, seed: U32, op: U32, shift: U32) -> U32 {
+    if shift >= 64 { return constant_node(tape, 3, 0u64); }
+    if shift == 0 { return seed; }
+    value_node(tape, op, seed, constant_node(tape, 3, u32_pair(shift, 0)), 3)
+}
+
+fn collect_reduction_inputs(tape: Words, shape: CountedLoop, symbols: Words) -> Bool {
+    var reductions = 0u32;
+    var item = shape.snapshot;
+    while item != 0 {
+        let phi = tape[item + 5];
+        let update = loop_update(tape, item);
+        let seed = unalias(tape, tape[item + 3]);
+        var role = 0u32; // 0 invariant, 1 index, 2 additive reduction, 3 shift recurrence
+        if phi == shape.index { role = 1; }
+        else if update != phi {
+            if tape[phi + 6] != 3 || update < shape.body || update >= shape.end { return false; }
+            if tape[update] != 124 && tape[update] != 134 && tape[update] != 136 { return false; }
+            let left = unalias(tape, tape[update + 1]);
+            let right = unalias(tape, tape[update + 2]);
+            if tape[update] == 124 && (left == phi || right == phi) && left != right {
+                role = 2; reductions = reductions + 1;
+            } else if (tape[update] == 134 || tape[update] == 136) && left == phi && tape[right] == 0 { role = 3; }
+            else { return false; }
+        }
+        reduction_symbol(symbols, phi, role, seed, update);
+        item = tape[item + 2];
+    }
+    reductions != 0 && symbols.length <= 120
+}
+
+// Reject effects and cross-lane dependencies before appending any SSA rows.
+fn plan_integer_reduction(tape: Words, shape: CountedLoop, symbols: Words, plan: Words) -> Bool {
+    var row = shape.body;
+    while row < shape.end {
+        let op = tape[row];
+        if !loop_metadata(op) && row != shape.increment {
+            if op != 11 && !(op >= 124 && op <= 126) && !(op >= 131 && op <= 134) && op != 136 { return false; }
+            let l = reduction_input(tape, symbols, tape[row + 1], shape.first);
+            if l == U32_MAX { return false; }
+            var r = 0u32;
+            var simd = 0u32;
+            if op == 11 && tape[row + 6] == 3 && symbols[l + 1] == 1 &&
+                tape[tape[row + 2]] == 0 && constant_bits_at(tape, tape[row + 2]) == 0 { simd = 11; }
+            else {
+                if tape[row + 6] != 3 { return false; }
+                simd = match op { 124 => 515; 125 => 516; 126 => 517; 131 => 519; 132 => 520; 133 => 521; 134 => 576; 136 => 577; _ => 0 };
+                if simd == 0 { return false; }
+                if simd == 576 || simd == 577 {
+                    let amount = unalias(tape, tape[row + 2]);
+                    if tape[amount] != 0 { return false; }
+                    r = tape[amount + 1] & 63;
+                } else {
+                    r = reduction_input(tape, symbols, tape[row + 2], shape.first);
+                    if r == U32_MAX || (symbols[r + 1] == 2 && symbols[r + 3] != row) || symbols[r + 1] == 5 { return false; }
+                }
+            }
+            if (symbols[l + 1] == 2 && symbols[l + 3] != row) || symbols[l + 1] == 5 { return false; }
+            let accum = symbols[l + 1] == 2 || (simd >= 515 && simd <= 521 && symbols[r + 1] == 2);
+            let dst = reduction_symbol(symbols, row, if accum { 5u32 } else { 4u32 }, 0, 0);
+            plan.push(simd); plan.push(dst); plan.push(l); plan.push(r);
+        }
+        row = row + 7;
+    }
+    true
+}
+
+// Lane k begins at start + k * stride. Repeated logical shifts saturate at
+// the word width, even though one scalar instruction masks its shift count.
+fn initialize_reduction_lanes(tape: Words, symbols: Words, start: U32, stride: U32, zero: U32) -> Unit {
+    var i = 0u32;
+    while i < symbols.length {
+        let role = symbols[i + 1];
+        let seed = symbols[i + 2];
+        if role == 0 && tape[seed + 6] == 3 { symbols[i + 4] = value_node(tape, 512, seed, 0, 47); }
+        else if role == 1 || role == 3 {
+            let update = symbols[i + 3];
+            let initial = if role == 1 { constant_node(tape, 3, u32_pair(start, 0)) } else { seed };
+            var vec = value_node(tape, 512, initial, 0, 47);
+            var lane = 1u32;
+            while lane < 4 {
+                let v = if role == 1 { constant_node(tape, 3, u32_pair(start + lane * stride, 0)) }
+                    else { reduction_shift(tape, seed, tape[update], (tape[unalias(tape, tape[update + 2]) + 1] & 63) * stride * lane) };
+                vec = value_node(tape, 544 + lane, vec, v, 47);
+                lane = lane + 1;
+            }
+            symbols[i + 4] = vec;
+        } else if role == 2 { symbols[i + 4] = value_node(tape, 512, zero, 0, 47); }
+        i = i + 5;
+    }
+}
+
+// Split fixed, unit-step U32 induction ranges into four contiguous U64 lanes.
+// Only independent wrapping sums and logical shift recurrences are eligible.
+fn vectorize_integer_reduction(tape: Words, shape: CountedLoop) -> Bool {
+    if tape[shape.initial] != 0 || tape[shape.limit] != 0 || tape[shape.index + 6] != 1 ||
+        shape.end - shape.body > 7 * 48 { return false; }
+    let start = tape[shape.initial + 1];
+    let limit = tape[shape.limit + 1];
+    if limit <= start || limit - start < 16 || limit - start > 256 || ((limit - start) & 3) != 0 { return false; }
+    var row = shape.head;
+    while row < shape.test { if !loop_metadata(tape[row]) { return false; } row = row + 7; }
+    let stride = (limit - start) / 4;
+    let symbols: Array<U32> = [];
+    let plan: Array<U32> = [];
+    if !collect_reduction_inputs(tape, shape, &symbols) { return false; }
+    let carried = symbols.length;
+    if !plan_integer_reduction(tape, shape, &symbols, &plan) { return false; }
+    // The normal SIMD lowering uses this flag for vector register and stack homes.
+    tape[6] = tape[6] | 64u32;
+    let zero = constant_node(tape, 3, 0u64);
+    let one = constant_node(tape, 1, 1u64);
+    let v_zero = value_node(tape, 512, zero, 0, 47);
+    let v_one = value_node(tape, 512, constant_node(tape, 3, 1u64), 0, 47);
+    initialize_reduction_lanes(tape, &symbols, start, stride, zero);
+    var i = 0u32;
+    // Emit an ordinary counted vector loop with an explicit entry and backedge.
+    let enter = value_node(tape, 23, 0, 0, 0);
+    let header = begin_region(tape);
+    tape[enter + 2] = header;
+    let iter = value_node(tape, 38, 0, header, 1);
+    edge_move(tape, enter, iter, constant_node(tape, 1, 0u64));
+    i = 0;
+    while i < carried {
+        if symbols[i + 1] != 0 {
+            let phi = value_node(tape, 38, 0, header, 47);
+            edge_move(tape, enter, phi, symbols[i + 4]);
+            symbols[i + 4] = phi;
+        }
+        i = i + 5;
+    }
+    let br = value_node(tape, 22, value_node(tape, 73, iter, constant_node(tape, 1, u32_pair(stride, 0)), 5), 0, 0);
+    tape[br + 6] = begin_region(tape);
+    let leave = value_node(tape, 23, 0, 0, 0);
+    tape[br + 2] = begin_region(tape);
+    i = 0;
+    while i < plan.length {
+        let op = plan[i];
+        let l = symbols[plan[i + 2] + 4];
+        let r = plan[i + 3];
+        symbols[plan[i + 1] + 4] = if op == 11 { l }
+        else if op == 517 && (reduction_one_bit(tape, symbols[plan[i + 2]]) || reduction_one_bit(tape, symbols[r])) {
+            let left_mask = reduction_one_bit(tape, symbols[plan[i + 2]]);
+            let mask = if left_mask { l } else { symbols[r + 4] };
+            let other = if left_mask { symbols[r + 4] } else { l };
+            value_node(tape, 519, value_node(tape, 516, v_zero, mask, 47), other, 47)
+        } else {
+            value_node(tape, op, l, if op >= 576 { r } else { symbols[r + 4] }, 47)
+        };
+        i = i + 4;
+    }
+    let next = value_node(tape, 106, iter, one, 1);
+    let idx = reduction_find(&symbols, shape.index);
+    let next_idx = value_node(tape, 515, symbols[idx + 4], v_one, 47);
+    let back = value_node(tape, 23, 0, header, 0);
+    edge_move(tape, back, iter, next);
+    i = 0;
+    while i < carried {
+        let role = symbols[i + 1];
+        if role != 0 {
+            let val = if role == 1 { next_idx } else { symbols[reduction_find(&symbols, symbols[i + 3]) + 4] };
+            edge_move(tape, back, symbols[i + 4], val);
+        }
+        i = i + 5;
+    }
+    tape[leave + 2] = begin_region(tape);
+    var item = shape.snapshot;
+    i = 0;
+    while item != 0 {
+        let role = symbols[i + 1];
+        let update = symbols[i + 3];
+        let seed = symbols[i + 2];
+        tape[tape[item + 1] + 3] = if role == 0 { seed } else if role == 1 { shape.limit }
+            else if role == 2 { lower_operation(tape, 43, seed, value_node(tape, 514, symbols[i + 4], 0, 3)) }
+            else { reduction_shift(tape, seed, tape[update], (tape[unalias(tape, tape[update + 2]) + 1] & 63) * (limit - start)) };
+        item = tape[item + 2];
+        i = i + 5;
+    }
+    erase_counted_loop(tape, shape.first, shape.end);
+    true
+}
+
+fn reduction_choose_u32(tape: Words, test: U32, yes: U32, no: U32) -> U32 {
+    let br = value_node(tape, 22, test, 0, 0);
+    tape[br + 2] = begin_region(tape);
+    let y = value_node(tape, 23, yes, 0, 0);
+    tape[br + 6] = begin_region(tape);
+    let n = value_node(tape, 23, no, 0, 0);
+    join_edges(tape, y, n, 1, 0)
+}
+
+// Vectorize complete groups inside both the original bound and the current extent.
+fn index_sum_vector_end(tape: Words, shape: CountedLoop, owner: U32) -> U32 {
+    // Looking up the current length is observable on a stale borrowed view.
+    // Keep the zero-trip path free of any additional array access.
+    let active = value_node(tape, 22, value_node(tape, 73, shape.initial, shape.limit, 5), 0, 0);
+    tape[active + 2] = begin_region(tape);
+    let args = value_node(tape, 5, owner, 0, 0);
+    let actual = value_node(tape, 28, tape[shape.limit + 1], args, 1);
+    tape[2] = actual;
+    let stop = reduction_choose_u32(tape, value_node(tape, 73, actual, shape.limit, 5), actual, shape.limit);
+    let zero = constant_node(tape, 1, 0u64);
+    let n = reduction_choose_u32(tape, value_node(tape, 73, shape.initial, stop, 5),
+                        value_node(tape, 107, stop, shape.initial, 1), zero);
+    let whole = value_node(tape, 113, n, constant_node(tape, 1, 4294967288u64), 1);
+    let yes = value_node(tape, 23, value_node(tape, 106, shape.initial, whole, 1), 0, 0);
+    tape[active + 6] = begin_region(tape);
+    let no = value_node(tape, 23, shape.initial, 0, 0);
+    join_edges(tape, yes, no, 1, 0)
+}
+
+fn reduction_loop_phi(tape: Words, entry: U32, header: U32, seed: U32) -> U32 {
+    let phi = value_node(tape, 38, 0, header, tape[seed + 6]);
+    edge_move(tape, entry, phi, seed);
+    phi
+}
+
+fn reduction_loop_body(tape: Words, index: U32, limit: U32) -> U32 {
+    let br = value_node(tape, 22, value_node(tape, 73, index, limit, 5), 0, 0);
+    tape[br + 6] = begin_region(tape);
+    let exit = value_node(tape, 23, 0, 0, 0);
+    tape[br + 2] = begin_region(tape);
+    exit
+}
+
+// Accumulate matching U32 indices in U64 lanes. The final scalar loop retains
+// the original checked access, including when a captured length has gone stale.
+fn emit_matching_index_sum(tape: Words, shape: CountedLoop, owner: U32, load_row: U32, needle: U32, sum_item: U32) -> Bool {
+    tape[6] = tape[6] | 80u32;
+    let stop = index_sum_vector_end(tape, shape, owner);
+    let zero = constant_node(tape, 1, 0u64);
+    let eight = constant_node(tape, 1, 8u64);
+    let step = value_node(tape, 512, eight, 0, 46);
+    let pick = value_node(tape, 512, constant_node(tape, 1, constant_bits_at(tape, needle)), 0, 46);
+    let low = value_node(tape, 512, constant_node(tape, 3, 4294967295u64), 0, 47);
+    let init_sum = value_node(tape, 512, constant_node(tape, 3, 0u64), 0, 47);
+    var offsets = value_node(tape, 512, zero, 0, 46);
+    var lane = 1u32;
+    while lane < 8 {
+        offsets = value_node(tape, 544 + lane, offsets, constant_node(tape, 1, u32_pair(lane, 0)), 46);
+        lane = lane + 1;
+    }
+    let indices = value_node(tape, 515, offsets, value_node(tape, 512, shape.initial, 0, 46), 46);
+    let enter = value_node(tape, 23, 0, 0, 0);
+    let head = begin_region(tape);
+    tape[enter + 2] = head;
+    let i = reduction_loop_phi(tape, enter, head, shape.initial);
+    let vsum = reduction_loop_phi(tape, enter, head, init_sum);
+    let vidx = reduction_loop_phi(tape, enter, head, indices);
+    let done = reduction_loop_body(tape, i, stop);
+    let args = value_node(tape, 5, owner, value_node(tape, 5, i, 0, 0), 0);
+    let words = value_node(tape, 583, 0, args, 46);
+    tape[2] = words;
+    let vals = if tape[load_row + 6] == 6 {
+        value_node(tape, 519, words, value_node(tape, 512, constant_node(tape, 1, 255u64), 0, 46), 46)
+    } else { words };
+    let yes = value_node(tape, 523, vals, pick, 46);
+    // Widen the even and odd dwords separately before adding to avoid overflow.
+    let packed = value_node(tape, 513, value_node(tape, 519, yes, vidx, 46), 0, 47);
+    let both = value_node(tape, 515, value_node(tape, 519, packed, low, 47), value_node(tape, 577, packed, 32, 47), 47);
+    let acc = value_node(tape, 515, vsum, both, 47);
+    let next = value_node(tape, 106, i, eight, 1);
+    let lanes = value_node(tape, 515, vidx, step, 46);
+    let back = value_node(tape, 23, 0, head, 0);
+    edge_move(tape, back, i, next);
+    edge_move(tape, back, vsum, acc);
+    edge_move(tape, back, vidx, lanes);
+    tape[done + 2] = begin_region(tape);
+    let subtotal = value_node(tape, 124, tape[sum_item + 3], value_node(tape, 514, vsum, 0, 3), 3);
+    let tail = value_node(tape, 23, 0, 0, 0);
+    let tail_header = begin_region(tape);
+    tape[tail + 2] = tail_header;
+    let j = reduction_loop_phi(tape, tail, tail_header, stop);
+    let sum = reduction_loop_phi(tape, tail, tail_header, subtotal);
+    let finished = reduction_loop_body(tape, j, shape.limit);
+    let tail_args = value_node(tape, 5, owner, value_node(tape, 5, j, 0, 0), 0);
+    let val = value_node(tape, 28, tape[load_row + 1], tail_args, tape[load_row + 6]);
+    tape[2] = val;
+    let at = reduction_choose_u32(tape, value_node(tape, 70, val, needle, 5), j, zero);
+    let total = value_node(tape, 124, sum, value_node(tape, 11, at, zero, 3), 3);
+    let inc = value_node(tape, 106, j, constant_node(tape, 1, 1u64), 1);
+    let again = value_node(tape, 23, 0, tail_header, 0);
+    edge_move(tape, again, j, inc);
+    edge_move(tape, again, sum, total);
+    tape[finished + 2] = begin_region(tape);
+    var item = shape.snapshot;
+    while item != 0 {
+        tape[tape[item + 1] + 3] = if item == sum_item { sum } else if tape[item + 5] == shape.index { j } else { tape[item + 3] };
+        item = tape[item + 2];
+    }
+    erase_counted_loop(tape, shape.first, shape.end);
+    true
+}
+
+// Match sum += u32_pair(if array[i] == constant { i } else { 0 }, 0).
+// Walk the value dependencies and reject every other effect in the loop body.
+fn vectorize_matching_index_sum(tape: Words, shape: CountedLoop) -> Bool {
+    if tape[shape.index + 6] != 1 || shape.limit >= shape.first || tape[shape.limit] != 28 ||
+        (tape[shape.limit + 1] != 5 && tape[shape.limit + 1] != 19) || shape.end - shape.body > 7 * 48 { return false; }
+    var r = shape.head;
+    while r < shape.test {
+        if !loop_metadata(tape[r]) { return false; }
+        r = r + 7;
+    }
+    var item = shape.snapshot;
+    var sum_item = 0u32;
+    while item != 0 {
+        let phi = tape[item + 5];
+        let up = loop_update(tape, item);
+        if phi != shape.index && phi != up {
+            if sum_item != 0 || tape[phi + 6] != 3 || up < shape.body || up >= shape.end || tape[up] != 124 { return false; }
+            sum_item = item;
+        }
+        item = tape[item + 2];
+    }
+    if sum_item == 0 { return false; }
+    let phi = tape[sum_item + 5];
+    let add = loop_update(tape, sum_item);
+    let l = unalias(tape, tape[add + 1]);
+    let rr = unalias(tape, tape[add + 2]);
+    if l != phi && rr != phi { return false; }
+    let widen = if l == phi { rr } else { l };
+    if widen < shape.body || widen >= add || tape[widen] != 11 { return false; }
+    let high = unalias(tape, tape[widen + 2]);
+    if tape[high] != 0 || constant_bits_at(tape, high) != 0 { return false; }
+    let choice = unalias(tape, tape[widen + 1]);
+    if choice < shape.body || choice >= widen || tape[choice] != 24 { return false; }
+    let hit = tape[choice + 1];
+    let miss = tape[choice + 2];
+    if hit <= shape.body || miss <= hit || miss >= choice || tape[hit] != 23 || tape[miss] != 23 ||
+        tape[hit + 2] != tape[miss + 2] || tape[hit + 3] != 0 || tape[miss + 3] != 0 ||
+        unalias(tape, tape[hit + 1]) != shape.index { return false; }
+    let nil = unalias(tape, tape[miss + 1]);
+    if tape[nil] != 0 || constant_bits_at(tape, nil) != 0 { return false; }
+    var branch = shape.body;
+    while branch < hit && tape[branch] != 22 { branch = branch + 7; }
+    if branch >= hit { return false; }
+    let y = tape[branch + 2];
+    let n = tape[branch + 6];
+    let join = tape[hit + 2];
+    if y <= branch || y >= hit || n <= hit || n >= miss || join <= miss || join >= choice ||
+        tape[hit + 6] != choice || tape[miss + 6] != choice { return false; }
+    let cmp = unalias(tape, tape[branch + 1]);
+    if cmp < shape.body || cmp >= branch || tape[cmp] != 70 { return false; }
+    let cl = unalias(tape, tape[cmp + 1]);
+    let cr = unalias(tape, tape[cmp + 2]);
+    let load_row = if tape[cl] == 0 { cr } else { cl };
+    let needle = if cl == load_row { cr } else { cl };
+    if tape[needle] != 0 || load_row < shape.body || load_row >= cmp || tape[load_row] != 28 ||
+        (tape[load_row + 1] != 9 && tape[load_row + 1] != 21) || (tape[load_row + 6] != 6 && tape[load_row + 6] != 1) { return false; }
+    let args = tape[load_row + 2];
+    let sub = tape[args + 2];
+    let owner = unalias(tape, tape[args + 1]);
+    if owner >= shape.first || owner != unalias(tape, tape[tape[shape.limit + 2] + 1]) ||
+        sub == 0 || tape[sub + 2] != 0 || unalias(tape, tape[sub + 1]) != shape.index { return false; }
+    let allowed: Array<U32> = [args, sub, load_row, cmp, branch, y, hit, n, miss, join, choice, widen, add, shape.increment];
+    r = shape.body;
+    while r < shape.end {
+        if !loop_metadata(tape[r]) && !count_loop_row(&allowed, r) { return false; }
+        r = r + 7;
+    }
+    emit_matching_index_sum(tape, shape, owner, load_row, needle, sum_item)
+}

@@ -26,6 +26,8 @@ struct Point {
     y: U32
 }
 
+struct Coordinates { x: F64; y: F64; z: F64 }
+
 fn fib(n: U32) -> U32 {
     var a = 0u32;
     var b = 1u32;
@@ -44,6 +46,11 @@ fn hash_u32(x: U32) -> U32 {
     h = (h ^ (h >> 16)) * 73244475u32;
     h = (h ^ (h >> 16)) * 73244475u32;
     h ^ (h >> 16)
+}
+
+test "black_box reads each aliased input" {
+    let p = Coordinates::{ x: black_box(0.0); y: black_box(0.35); z: black_box(0.0) };
+    assert(p.x == 0.0 && p.y == 0.35 && p.z == 0.0);
 }
 
 test "fib sanity" {
@@ -93,7 +100,7 @@ def main() -> int:
         assert b".bench." not in normal.stdout and b".test." not in normal.stdout
 
         test_run = subprocess.run([str(DEW), "test", str(src)], cwd=ROOT, capture_output=True, text=True, check=True)
-        assert "1 passed, 0 failed" in test_run.stdout
+        assert "2 passed, 0 failed" in test_run.stdout
 
         # 2. --list & #feature guard filtering
         listed = subprocess.check_output([str(DEW), "bench", "--list", str(src)], cwd=ROOT, text=True).splitlines()

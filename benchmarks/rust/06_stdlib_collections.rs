@@ -213,7 +213,7 @@ fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
 // ============================================================================
 fn bench_lru_stdlib(ops: &[u64]) -> u64 {
     let ops = black_box(ops);
-    let mut key2node = [-1i32; 8193];
+    let mut map: HashMap<u64, i32> = HashMap::with_capacity(LRU_CAP);
     let mut nkey = [0u64; LRU_CAP];
     let mut nval = [0u64; LRU_CAP];
     let mut prev = [-1i32; LRU_CAP];
@@ -222,8 +222,7 @@ fn bench_lru_stdlib(ops: &[u64]) -> u64 {
     let (mut hit_sum, mut hits, mut misses) = (0u64, 0u64, 0u64);
 
     for &k in ops {
-        let idx = key2node[k as usize];
-        if idx >= 0 {
+        if let Some(&idx) = map.get(&k) {
             hits += 1;
             hit_sum += nval[idx as usize];
             if idx != head {
@@ -242,7 +241,7 @@ fn bench_lru_stdlib(ops: &[u64]) -> u64 {
                 let s = used; used += 1; s
             } else {
                 let s = tail;
-                key2node[nkey[s as usize] as usize] = -1;
+                map.remove(&nkey[s as usize]);
                 tail = prev[s as usize];
                 if tail >= 0 { next[tail as usize] = -1; }
                 s
@@ -250,7 +249,7 @@ fn bench_lru_stdlib(ops: &[u64]) -> u64 {
             let su = slot as usize;
             nkey[su] = k;
             nval[su] = k * 13 + 7;
-            key2node[k as usize] = slot;
+            map.insert(k, slot);
             prev[su] = -1;
             next[su] = head;
             if head >= 0 { prev[head as usize] = slot; } else { tail = slot; }

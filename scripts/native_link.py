@@ -42,7 +42,8 @@ def assemble_linux(clang, target, work, sources, *, flags=()):
 
 
 def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=False):
-    runtime = compile_checked(args, work, target, "linux", host_tls=host_tls, tasks=tasks)
+    rt_target = getattr(args, "runtime_target", None) or target
+    runtime = compile_checked(args, work, rt_target, "linux", host_tls=host_tls, tasks=tasks)
     inspect = getattr(args, "native_debug_inspect", False)
     uses_libc = host_libc or host_tls
     if getattr(args, "native_debug_info", "none") != "none":

@@ -80,7 +80,7 @@ test "parse and format integers" {
 
 ### `stdlib/sort.dew`
 
-Stable ascending **bottom-up merge sort** for every ordered integer array type:
+These functions sort integer arrays in ascending order using in-place introsort.
 
 - `sort_u8(items: Ref<Array<U8>>) -> U32`
 - `sort_u32(items: Ref<Array<U32>>) -> U32`
@@ -126,6 +126,8 @@ Types: `type ByteBuffer = Array<U8>`, `type StringBuilder = Array<U8>`.
 | `buffer_len` | `(buffer: Ref<Array<U8>>) -> U32` | Current byte length |
 | `buffer_reserve` | `(buffer: Ref<Array<U8>>, capacity: U32) -> Bool` | Pre-reserves capacity in runtime storage |
 | `buffer_push` | `(buffer: Ref<Array<U8>>, byte: U8) -> U32` | Appends one byte |
+| `buffer_append_zeros` | `(buffer: Ref<Array<U8>>, count: U32) -> U32` | Appends `count` zero-filled bytes and returns the new length |
+| `buffer_append_zero_words` | `(output: Ref<Array<U32>>, count: U32) -> U32` | Appends `count` zero-valued U32 elements and returns the new length |
 | `buffer_append` | `(buffer: Ref<Array<U8>>, input: Ref<Array<U8>>) -> U32` | Safe even for self-append (`buffer_append(&b, &b)`) |
 | `builder_new` | `() -> StringBuilder` | Empty UTF-8 string builder |
 | `builder_append` | `(builder: Ref<Array<U8>>, text: String) -> U32` | Appends a `String` |
@@ -178,6 +180,8 @@ In-place growing circular ring buffer of `U64` values (`type Deque = Array<U64>`
 - `deque_new() -> Deque`, `deque_len(queue: Ring) -> U32`, `deque_clear(queue: Ring)`
 - `deque_push_front` / `deque_push_back`, `deque_get` / `deque_set`, `deque_rotate_left` / `deque_rotate_right`
 - `deque_peek_front` / `deque_peek_back`, `deque_pop_front` / `deque_pop_back` (plus `Option<U64>` variants)
+
+`deque_drain_front(queue, output, limit)` appends up to `limit` front entries to a caller-owned `Array<U64>` in FIFO order. It returns the number transferred. Passing the queue itself as the output transfers zero entries.
 
 ### Binary Min-Heap & Max-Heap (`stdlib/heap.dew`)
 

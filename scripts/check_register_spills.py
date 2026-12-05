@@ -72,12 +72,17 @@ def window_accesses(stderr):
     return 0
 
 
-def check_x86_window(compiler, work):
-    flags = ("-Dspills=true", "-Dclobber=true")
+def check_native_windows(compiler, work):
     source = ROOT / "fixtures" / "x86-spill-window.dew"
-    _, stderr = compile_object(compiler, source, "x86_64", *flags)
-    if window_accesses(stderr) > 16:
-        raise AssertionError(f"x86_64: spill window regression: {stderr!r}")
+    for target, limit in (("x86_64", 16), ("aarch64", 24), ("riscv64", 24)):
+        flags = ("-Dspills=true", "-Dclobber=true") if target == "x86_64" else ("-Dspills=true",)
+        default = compile_object(compiler, source, target, *flags)
+        disabled = compile_object(compiler, source, target, *flags, "-Dlifetime_window=false")
+        if window_accesses(default[1]) > limit or window_accesses(disabled[1]) <= window_accesses(default[1]):
+            raise AssertionError(f"{target}: spill window regression: {default[1]!r}, {disabled[1]!r}")
+    if compile_object(compiler, source, "wasm32-wasi") != compile_object(
+            compiler, source, "wasm32-wasi", "-Dlifetime_window=false"):
+        raise AssertionError("wasm32-wasi: unexpected scheduling drift")
 
     # Each sum can move past a foreign call because its input parameters
     # are already needed after that call. The callee may clobber scratch registers.
@@ -89,29 +94,37 @@ def check_x86_window(compiler, work):
                      f"let t{i} = p{i} - q{i}"))
     body.extend((" + ".join([f"t{i}" for i in range(4)] + [f"a{i}" for i in range(12)]), "}"))
     source.write_text("\n".join(body) + "\n", encoding="utf-8")
-    default = compile_object(compiler, source, "x86_64", *flags)
-    if compile_object(compiler, source, "x86_64", *flags, "-Dlifetime_window=true") != default:
-        raise AssertionError("default x86 scheduling differed from explicitly enabled scheduling")
-    disabled = compile_object(compiler, source, "x86_64", *flags, "-Dlifetime_window=false")
-    if window_accesses(default[1]) > 35 or window_accesses(disabled[1]) <= window_accesses(default[1]):
-        raise AssertionError(f"x86_64: expected fewer accesses across calls: {default[1]!r}, {disabled[1]!r}")
+    for target in NATIVE_TARGETS:
+        flags = ("-Dspills=true", "-Dclobber=true") if target == "x86_64" else ("-Dspills=true",)
+        default = compile_object(compiler, source, target, *flags)
+        if compile_object(compiler, source, target, *flags, "-Dlifetime_window=true") != default:
+            raise AssertionError(f"{target}: default scheduling differed from explicitly enabled scheduling")
+        disabled = compile_object(compiler, source, target, *flags, "-Dlifetime_window=false")
+        if window_accesses(default[1]) > 35 or window_accesses(disabled[1]) <= window_accesses(default[1]):
+            raise AssertionError(f"{target}: expected fewer accesses across calls: {default[1]!r}, {disabled[1]!r}")
+    if compile_object(compiler, source, "wasm32-wasi") != compile_object(
+            compiler, source, "wasm32-wasi", "-Dlifetime_window=false"):
+        raise AssertionError("wasm32-wasi: unexpected late-scheduling drift")
 
 
 def check_field_schedule(compiler, work):
     source = ROOT / "fixtures" / "x86-effect-scheduling.dew"
-    for target, flags in (("x86_64", ("--opt=debug", "--debug-info=full")), ("aarch64", ()),
-                          ("riscv64", ()), ("wasm32-wasi", ())):
+    for target, flags in (("x86_64", ("--opt=debug", "--debug-info=full")),
+                          ("aarch64", ("--opt=debug", "--debug-info=full")),
+                          ("riscv64", ("--opt=debug", "--debug-info=full")),
+                          ("wasm32-wasi", ())):
         if compile_object(compiler, source, target, *flags) != compile_object(
                 compiler, source, target, *flags, "-Dlifetime_window=false"):
             raise AssertionError(f"{target} {flags}: unexpected scheduling drift")
-    sections = []
-    for level in ("none", "line", "full"):
-        artifact, _ = compile_object(compiler, source, "x86_64", "--opt=release", f"--debug-info={level}")
-        elf = DebugElf(artifact)
-        sections.append({name: bytes(elf.contents(index)) for name, index in elf.by_name.items()
-                         if name not in ("", ".dew.debug", ".shstrtab")})
-    if not sections[0] == sections[1] == sections[2]:
-        raise AssertionError("optimized field scheduling depends on debug information")
+    for target in NATIVE_TARGETS:
+        sections = []
+        for level in ("none", "line", "full"):
+            artifact, _ = compile_object(compiler, source, target, "--opt=release", f"--debug-info={level}")
+            elf = DebugElf(artifact)
+            sections.append({name: bytes(elf.contents(index)) for name, index in elf.by_name.items()
+                             if name not in ("", ".dew.debug", ".shstrtab")})
+        if not sections[0] == sections[1] == sections[2]:
+            raise AssertionError(f"{target}: optimized field scheduling depends on debug information")
     if platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64"):
         obj = work / "fields.o"
         exported = work / "fields-callable.o"
@@ -133,7 +146,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="spill-check-", dir=ROOT / "build") as directory:
         check_spills(args.compiler.resolve(), Path(directory) / "pressure.dew")
-        check_x86_window(args.compiler.resolve(), Path(directory))
+        check_native_windows(args.compiler.resolve(), Path(directory))
         check_field_schedule(args.compiler.resolve(), Path(directory))
 
 

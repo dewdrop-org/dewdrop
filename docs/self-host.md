@@ -108,8 +108,9 @@ The spill warning for `main` appears on stderr, and the object goes to
 `build/simd-loops.o`. Run `just check-clobber` and `just check-spills` to
 verify the diagnostics and compare object bytes.
 
-Optimized x86-64 builds schedule instructions before assigning register and
-stack homes. This includes release builds with line or full debug information.
+Optimized native builds (`x86-64`, `aarch64`, and `riscv64`, excluding
+WebAssembly) schedule instructions before assigning register and stack homes.
+This includes release builds with line or full debug information.
 Use `-Dlifetime_window=false` to disable scheduling for a comparison.
 Debug optimization mode preserves source order.
 
@@ -129,9 +130,11 @@ to the score. Equal scores preserve the original order. The score models
 register pressure. Execution time also depends on load latency, dependencies,
 and the instructions selected by the emitter.
 
-The subsequent four-entry pass can delay single-use integer arithmetic across
-an ordinary call when its inputs already survive to the use. The checked field
-emitter also reuses proven word bounds on an active slot probe. Run
+The subsequent four-entry ring-buffer pass can delay single-use integer
+arithmetic across an ordinary call when its inputs already survive to the use,
+and short-lived single-use integer temporaries can use scratch registers instead
+of stack homes on all three native targets. On x86-64, the checked field emitter
+also reuses proven word bounds on an active slot probe. Run
 `just check-spills` and
 `./dew test fixtures/x86-effect-scheduling.dew`
 to exercise the scheduling and probe-refresh paths.
