@@ -539,3 +539,543 @@ fn x86_u64_map_prefix(code: Words, tape: Words, loop_info: Words, probes: Words,
     }
     if src2 != U32_MAX { code_bytes(code, 95, 1); } // pop rdi
 }
+
+const X86_INSN_CMP_EDX_ECX: U32 = 0xD139
+const X86_INSN_SUB_ECX_EAX: U32 = 0xC829
+const X86_INSN_SUB8_EDX: U32 = 0x08EA83
+const X86_INSN_VMOVD_XMM0_EAX: U32 = 0xC06EF9C5
+const X86_INSN_VMOVD_XMM2_EAX: U32 = 0xD06EF9C5
+const X86_INSN_LEA_RCX_IDX4: U32 = 0x880C8D48
+const X86_INSN_LEA_RDX_IDX4: U32 = 0x90148D48
+const X86_INSN_VPCMPEQD_YMM1_YMM0_RCX: U32 = 0x0976FDC5
+const X86_INSN_VMOVDQU_YMM1_RCX: U32 = 0x096FFEC5
+const X86_INSN_VPCMPEQD_YMM3_YMM0_YMM1: U32 = 0xD976FDC5
+const X86_INSN_VPCMPEQD_YMM1_YMM2_YMM1: U32 = 0xC976EDC5
+const X86_INSN_VPOR_YMM1_YMM1_YMM3: U32 = 0xCBEBF5C5
+const X86_INSN_TEST_EAX_EAX: U32 = 0xC085
+const X86_INSN_ADD32_RCX: U32 = 0x20C18348
+const X86_INSN_CMP_RDX_RCX: U32 = 0xD13948
+const X86_INSN_SUB_RAX_RCX: U32 = 0xC12948
+const X86_INSN_SHR2_RCX: U32 = 0x02E9C148
+const X86_INSN_VZEROUPPER: U32 = 0x77F8C5
+const X86_INSN_TZCNT_EAX_EAX: U32 = 0xC0BC0FF3
+const X86_INSN_MOV_EAX_EDX: U32 = 0xC289
+const X86_INSN_ADD_EDX_ECX: U32 = 0xD101
+
+fn x86_ymm_scratch23_free(tape: Words) -> Bool {
+    var r = 7u32;
+    let tend = tape.length;
+    while r < tend {
+        let op = tape[r];
+        if op == OP_PARAM() && vector_type(tape[r + 6]) { return false; }
+        if op == OP_CONST() || op == OP_MUTABLE_PHI() || op == OP_PHI() || (is_instruction(op) && op != OP_CALL()) {
+            let xh = x86_xmm_home(tape, r);
+            if xh == 3 || xh == 4 { return false; }
+        }
+        r = r + 7;
+    }
+    true
+}
+
+fn x86_find_elem_meta(op: U32) -> Bool {
+    op == OP_CONST() || op == OP_BINDING() || op == OP_ALIAS() || op == OP_ARG_LINK() ||
+        op == OP_DEBUG() || op == OP_TOMBSTONE() || op == OP_EDGE_MOVE() || op == OP_MUTABLE_SNAPSHOT() ||
+        op == OP_BOOL_PROOF() || op == OP_TAG_FACT() ||
+        op == OP_RANGE_FACT() || op == OP_RANGE_SCOPE() || op == OP_PLANNER_BARRIER()
+}
+
+fn x86_find_elem_is_inc(tape: Words, row: U32, idx: U32, lb: U32) -> Bool {
+    if tape[row] != OP_I32_ADD() || tape[row + 4] > lb { return false; }
+    let il = unalias(tape, tape[row + 1]);
+    let ir = unalias(tape, tape[row + 2]);
+    (il == idx && tape[ir] == OP_CONST() && constant_bits_at(tape, ir) == 1u64) ||
+        (ir == idx && tape[il] == OP_CONST() && constant_bits_at(tape, il) == 1u64)
+}
+
+fn x86_find_elem_needle(tape: Words, row: U32, load_row: U32, hdr: U32, lb: U32) -> U32 {
+    if tape[row] != OP_I32_EQ() || tape[row + 4] > lb { return 0; }
+    let cl = unalias(tape, tape[row + 1]);
+    let cr = unalias(tape, tape[row + 2]);
+    let needle = if cl == load_row { cr } else if cr == load_row { cl } else { return 0; };
+    if needle >= hdr && tape[needle] != OP_CONST() { return 0; }
+    if tape[needle] != OP_CONST() && tape[needle] != OP_PARAM() && tape[needle + 5] == 0 { return 0; }
+    if tape[needle + 6] != tape[load_row + 6] { return 0; }
+    needle
+}
+
+fn x86_find_elem_exit_tramp(tape: Words, tramp: U32, body: U32, lb: U32, probes: Words) -> Bool {
+    if tape[tramp] != OP_BLOCK() || x86_has_probe_at(probes, tramp) { return false; }
+    var row = tramp + 7;
+    var found_edge = false;
+    while row < body {
+        if x86_has_probe_at(probes, row) { return false; }
+        let op = tape[row];
+        if op == OP_EDGE() {
+            if found_edge || tape[row + 2] <= lb { return false; }
+            found_edge = true;
+        } else if !x86_find_elem_meta(op) {
+            return false;
+        }
+        row = row + 7;
+    }
+    found_edge
+}
+
+// Existing 1-needle linear search matcher + AVX2 emitter (kept byte-identical):
+//   while i < limit { if arr[i] == needle { break; } i = i + 1u32; }
+fn x86_find_elem1_prefix(code: Words, tape: Words, info: Words, probes: Words, actions: Words) -> Bool {
+    let hdr = info[0];
+    let lb = info[1];
+    let body = info[2];
+    let idx = info[3];
+    let lim = info[4];
+    let inc = info[5];
+    let exit_blk = info[6];
+    let cursor = info[7];
+    if inc <= body || inc >= lb || !x86_find_elem_is_inc(tape, inc, idx, lb) { return false; }
+
+    var load_row = 0u32;
+    var pi = U32_MAX;
+    var elided = false;
+    var cmp_row = 0u32;
+    var needle = 0u32;
+    var br2 = 0u32;
+    var has_break = false;
+    var ai = cursor;
+    var row = body + 7;
+    while row < lb {
+        let op = tape[row];
+        if op == OP_RUNTIME_CALL() {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            if svc != SVC_VIEW_GET32 || load_row != 0 || ai >= actions.length || actions[ai] != row { return false; }
+            let api = actions[ai + 1];
+            if probes[api] >= hdr || (probes[api + 2] & PROBE_RO_MASK) != PROBE_RO_U32 { return false; }
+            if tape[row + 6] != TY_U8 && tape[row + 6] != TY_U32 { return false; }
+            if tape[row + 4] > lb { return false; }
+            let index_arg = tape[tape[row + 2] + 2];
+            if index_arg == 0 || unalias(tape, tape[index_arg + 1]) != idx { return false; }
+            load_row = row;
+            pi = api;
+            elided = (actions[ai + 2] & U32_SIGN_BIT) != 0;
+            ai = ai + 3;
+        } else if op == OP_I32_EQ() {
+            if cmp_row != 0 || load_row == 0 || tape[row + 4] > lb { return false; }
+            let cl = unalias(tape, tape[row + 1]);
+            let cr = unalias(tape, tape[row + 2]);
+            if cl == load_row { needle = cr; }
+            else if cr == load_row { needle = cl; }
+            else { return false; }
+            if needle >= hdr && tape[needle] != OP_CONST() { return false; }
+            if tape[needle] != OP_CONST() && tape[needle] != OP_PARAM() && tape[needle + 5] == 0 { return false; }
+            cmp_row = row;
+        } else if op == OP_BRANCH() {
+            if br2 != 0 || cmp_row == 0 || unalias(tape, tape[row + 1]) != cmp_row { return false; }
+            let yblk = tape[row + 2];
+            let nblk = tape[row + 6];
+            if yblk >= exit_blk && nblk > row && nblk < lb {
+                has_break = true;
+                br2 = row;
+                row = nblk;
+                continue;
+            } else if !(yblk > row && yblk < lb && nblk > yblk && nblk < lb) {
+                return false;
+            }
+            br2 = row;
+        } else if op == OP_EDGE() {
+            if br2 == 0 { return false; }
+            let tgt = tape[row + 2];
+            if row < tape[br2 + 6] {
+                if tgt < exit_blk { return false; }
+                has_break = true;
+            } else {
+                if tgt <= row || tgt >= lb || tape[row + 3] != 0 || tape[row + 6] != 0 { return false; }
+            }
+        } else if op == OP_BLOCK() {
+            if br2 == 0 { return false; }
+        } else if row == inc {
+            if br2 == 0 || row < tape[br2 + 6] { return false; }
+        } else if !x86_find_elem_meta(op) {
+            return false;
+        }
+        row = row + 7;
+    }
+    if load_row == 0 || cmp_row == 0 || br2 == 0 || !has_break { return false; }
+
+    // Emit AVX2 8-element/iter fast-skip preamble:
+    //   ecx = i, edx = lim
+    native_slot(code, X86_REG_RCX, tape[idx + 5], true, false);
+    native_read(code, tape, lim, X86_REG_RDX);
+    // if i >= lim goto scalar
+    code_bytes(code, X86_INSN_CMP_EDX_ECX, 2);
+    let skip_ge = native_jump(code, X86_JCC_JAE);
+    // eax = lim - i; if eax < 8 goto scalar
+    x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
+    code_bytes(code, X86_INSN_SUB_ECX_EAX, 2);
+    x86_cmp_reg_imm(code, X86_REG_RAX, 8u64, false);
+    let skip_short = native_jump(code, X86_JCC_JB);
+    var skip_oob = 0u32;
+    if !elided {
+        x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
+        x86_alu_home(code, OP_I32_EQ(), false, probes[pi + 4]);
+        skip_oob = native_jump(code, X86_JCC_JA);
+    }
+    // edx = lim - 8 (safe: lim >= i + 8 >= 8; also zero-extends %rdx)
+    code_bytes(code, X86_INSN_SUB8_EDX, 3);
+    // Broadcast needle -> ymm0
+    native_read(code, tape, needle, X86_REG_RAX);
+    code_bytes(code, X86_INSN_VMOVD_XMM0_EAX, 4);
+    x86_vex_vec_broadcast(code, 0, 0, 2, false);
+    // rcx = data_ptr + i*4, rdx = data_ptr + (lim - 8)*4
+    native_slot(code, X86_REG_RAX, probes[pi + 3], true, true);
+    code_bytes(code, X86_INSN_LEA_RCX_IDX4, 4);
+    code_bytes(code, X86_INSN_LEA_RDX_IDX4, 4);
+    let top = code[0];
+    code_bytes(code, X86_INSN_VPCMPEQD_YMM1_YMM0_RCX, 4);
+    x86_vex_vec_movemask(code, 1, true, 1);
+    code_bytes(code, X86_INSN_TEST_EAX_EAX, 2);
+    let hit = native_jump(code, X86_JCC_JNZ);
+    code_bytes(code, X86_INSN_ADD32_RCX, 4);
+    code_bytes(code, X86_INSN_CMP_RDX_RCX, 3);
+    native_patch_jump(code, native_jump(code, X86_JCC_JBE), top);
+    // Not found in full 8-element chunks: i = (rcx - data_ptr) >> 2
+    native_slot(code, X86_REG_RAX, probes[pi + 3], true, true);
+    code_bytes(code, X86_INSN_SUB_RAX_RCX, 3);
+    code_bytes(code, X86_INSN_SHR2_RCX, 4);
+    native_slot(code, X86_REG_RCX, tape[idx + 5], false, true);
+    code_bytes(code, X86_INSN_VZEROUPPER, 3);
+    let done = native_jump(code, 0);
+    // Found match in chunk: i = ((rcx - data_ptr) >> 2) + tzcnt(mask)
+    native_patch_jump(code, hit, code[0]);
+    code_bytes(code, X86_INSN_TZCNT_EAX_EAX, 4);
+    code_bytes(code, X86_INSN_MOV_EAX_EDX, 2);
+    native_slot(code, X86_REG_RAX, probes[pi + 3], true, true);
+    code_bytes(code, X86_INSN_SUB_RAX_RCX, 3);
+    code_bytes(code, X86_INSN_SHR2_RCX, 4);
+    code_bytes(code, X86_INSN_ADD_EDX_ECX, 2);
+    native_slot(code, X86_REG_RCX, tape[idx + 5], false, true);
+    code_bytes(code, X86_INSN_VZEROUPPER, 3);
+    let scalar = code[0];
+    native_patch_jump(code, skip_ge, scalar);
+    native_patch_jump(code, skip_short, scalar);
+    if skip_oob != 0 { native_patch_jump(code, skip_oob, scalar); }
+    native_patch_jump(code, done, scalar);
+    true
+}
+
+// Match a 2-needle scan loop whose default path (`c != needle1 && c != needle2`)
+// has zero side effects, modifies no other loop-carried mutable variable, and
+// advances `idx` by +1 back to `hdr` (pre- or post-increment, sequential `if`s or
+// folded `c == needle1 || c == needle2`). The AVX2 prefix stops before any
+// `needle1` or `needle2` element and hands off to the unchanged scalar header.
+fn x86_find_elem2_match(tape: Words, info: Words, probes: Words, actions: Words, out: Words) -> Bool {
+    if !x86_ymm_scratch23_free(tape) { return false; }
+    let hdr = info[0];
+    let lb = info[1];
+    let body = info[2];
+    let idx = info[3];
+    let back_val = info[4];
+    let cursor = info[5];
+    if x86_has_probe_at(probes, body) { return false; }
+    var ai = cursor;
+    while ai < actions.length && actions[ai] < body { ai = ai + 3; }
+
+    var load_row = 0u32;
+    var pi = U32_MAX;
+    var elided = false;
+    var inc = 0u32;
+    var cmp1 = 0u32;
+    var needle1 = 0u32;
+    var cmp2 = 0u32;
+    var needle2 = 0u32;
+    var or_row = 0u32;
+    var br1 = 0u32;
+    var br2 = 0u32;
+
+    var row = body + 7;
+    while row < lb {
+        if x86_has_probe_at(probes, row) { return false; }
+        let op = tape[row];
+        if op == OP_RUNTIME_CALL() {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            if svc != SVC_VIEW_GET32 || load_row != 0 || ai >= actions.length || actions[ai] != row { return false; }
+            let api = actions[ai + 1];
+            if probes[api] >= hdr || (probes[api + 2] & PROBE_RO_MASK) != PROBE_RO_U32 { return false; }
+            if tape[row + 6] != TY_U8 && tape[row + 6] != TY_U32 { return false; }
+            if tape[row + 4] > lb { return false; }
+            let index_arg = tape[tape[row + 2] + 2];
+            if index_arg == 0 || unalias(tape, tape[index_arg + 1]) != idx { return false; }
+            load_row = row;
+            pi = api;
+            elided = (actions[ai + 2] & U32_SIGN_BIT) != 0;
+            ai = ai + 3;
+        } else if op == OP_I32_ADD() {
+            if inc != 0 || !x86_find_elem_is_inc(tape, row, idx, lb) { return false; }
+            inc = row;
+        } else if op == OP_I32_EQ() {
+            if load_row == 0 { return false; }
+            let nd = x86_find_elem_needle(tape, row, load_row, hdr, lb);
+            if nd == 0 { return false; }
+            if cmp1 == 0 { cmp1 = row; needle1 = nd; }
+            else if cmp2 == 0 { cmp2 = row; needle2 = nd; }
+            else { return false; }
+        } else if op == OP_I32_OR() {
+            if cmp1 == 0 || cmp2 == 0 || or_row != 0 || tape[row + 4] > lb { return false; }
+            let ol = unalias(tape, tape[row + 1]);
+            let or_r = unalias(tape, tape[row + 2]);
+            if !((ol == cmp1 && or_r == cmp2) || (ol == cmp2 && or_r == cmp1)) { return false; }
+            or_row = row;
+        } else if op == OP_BRANCH() {
+            let bcond = unalias(tape, tape[row + 1]);
+            if cmp1 != 0 && cmp2 == 0 && or_row == 0 && bcond == cmp1 {
+                br1 = row;
+                break;
+            } else if or_row != 0 && bcond == or_row {
+                br2 = row;
+                break;
+            } else {
+                return false;
+            }
+        } else if !x86_find_elem_meta(op) {
+            return false;
+        }
+        row = row + 7;
+    }
+    if load_row == 0 || (br1 == 0 && br2 == 0) { return false; }
+
+    // For sequential `if c == needle1 { ... } if c == needle2 { ... }`, walk the
+    // `c != needle1` path forward to the `c == needle2` branch.
+    if br2 == 0 {
+        let n1 = tape[br1 + 6];
+        if n1 <= br1 || n1 >= lb || tape[n1] != OP_BLOCK() || x86_has_probe_at(probes, n1) { return false; }
+        var hops1 = 0u32;
+        var r1 = n1 + 7;
+        while r1 < lb {
+            if x86_has_probe_at(probes, r1) { return false; }
+            let op = tape[r1];
+            if op == OP_I32_EQ() {
+                if cmp2 != 0 { return false; }
+                let nd = x86_find_elem_needle(tape, r1, load_row, hdr, lb);
+                if nd == 0 { return false; }
+                cmp2 = r1;
+                needle2 = nd;
+            } else if op == OP_I32_ADD() {
+                if inc != 0 || !x86_find_elem_is_inc(tape, r1, idx, lb) { return false; }
+                inc = r1;
+            } else if op == OP_BRANCH() {
+                if cmp2 == 0 || unalias(tape, tape[r1 + 1]) != cmp2 { return false; }
+                br2 = r1;
+                break;
+            } else if op == OP_EDGE() {
+                if cmp2 != 0 || tape[r1 + 6] != 0 { return false; }
+                var mv = tape[r1 + 3];
+                while mv != 0 {
+                    if live_move(tape, mv) { return false; }
+                    mv = tape[mv + 2];
+                }
+                let tgt = tape[r1 + 2];
+                if tgt <= r1 || tgt >= lb || tape[tgt] != OP_BLOCK() || x86_has_probe_at(probes, tgt) { return false; }
+                hops1 = hops1 + 1;
+                if hops1 > 4 { return false; }
+                r1 = tgt + 7;
+                continue;
+            } else if !x86_find_elem_meta(op) {
+                return false;
+            }
+            r1 = r1 + 7;
+        }
+    }
+    if br2 == 0 || needle2 == 0 { return false; }
+
+    // Walk the default (`c != needle1 && c != needle2`) path straight to `lb`,
+    // proving zero side effects and that `idx` receives `idx + 1` via `back_val`.
+    let n2 = tape[br2 + 6];
+    if n2 <= br2 || n2 >= lb || tape[n2] != OP_BLOCK() || x86_has_probe_at(probes, n2) { return false; }
+    var carried = inc;
+    var hops2 = 0u32;
+    var r2 = n2 + 7;
+    while r2 <= lb {
+        if r2 == lb {
+            if carried == 0 || carried != back_val { return false; }
+            out.push(pi);
+            out.push(if elided { 1u32 } else { 0u32 });
+            out.push(needle1);
+            out.push(needle2);
+            return true;
+        }
+        if x86_has_probe_at(probes, r2) { return false; }
+        let op = tape[r2];
+        if op == OP_I32_ADD() {
+            if inc != 0 || !x86_find_elem_is_inc(tape, r2, idx, lb) { return false; }
+            inc = r2;
+            carried = r2;
+        } else if op == OP_MUTABLE_PHI() {
+            if r2 != carried { return false; }
+        } else if op == OP_EDGE() {
+            if tape[r2 + 6] != 0 { return false; }
+            let tgt = tape[r2 + 2];
+            if tgt <= r2 || tgt >= lb || tape[tgt] != OP_BLOCK() || x86_has_probe_at(probes, tgt) { return false; }
+            var mv_cnt = 0u32;
+            var mv_dst = 0u32;
+            var mv = tape[r2 + 3];
+            while mv != 0 {
+                if live_move(tape, mv) {
+                    if mv_cnt != 0 || carried == 0 || unalias(tape, tape[mv + 1]) != carried { return false; }
+                    mv_dst = tape[mv + 6];
+                    if tape[mv_dst] != OP_MUTABLE_PHI() || tape[mv_dst + 2] != tgt { return false; }
+                    mv_cnt = 1;
+                }
+                mv = tape[mv + 2];
+            }
+            if mv_cnt == 1 { carried = mv_dst; }
+            hops2 = hops2 + 1;
+            if hops2 > 4 { return false; }
+            r2 = tgt + 7;
+            continue;
+        } else if !x86_find_elem_meta(op) {
+            return false;
+        }
+        r2 = r2 + 7;
+    }
+    false
+}
+
+fn x86_emit_find_elem2_prefix(code: Words, tape: Words, probes: Words, idx_lim: U64, match_info: Words) -> Unit {
+    let idx = u32_low(idx_lim);
+    let lim = u32_high(idx_lim);
+    let pi = match_info[0];
+    let elided = match_info[1] != 0;
+    let needle1 = match_info[2];
+    let needle2 = match_info[3];
+    // Emit AVX2 8-element/iter 2-needle fast-skip preamble using only scratch
+    // GP regs (rax, rcx, rdx) and verified-free YMM regs (ymm0..ymm3).
+    //   ecx = i, edx = lim
+    native_slot(code, X86_REG_RCX, tape[idx + 5], true, false);
+    native_read(code, tape, lim, X86_REG_RDX);
+    // if i >= lim goto scalar
+    code_bytes(code, X86_INSN_CMP_EDX_ECX, 2);
+    let skip_ge = native_jump(code, X86_JCC_JAE);
+    // eax = lim - i; if eax < 8 goto scalar
+    x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
+    code_bytes(code, X86_INSN_SUB_ECX_EAX, 2);
+    x86_cmp_reg_imm(code, X86_REG_RAX, 8u64, false);
+    let skip_short = native_jump(code, X86_JCC_JB);
+    var skip_oob = 0u32;
+    if !elided {
+        x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
+        x86_alu_home(code, OP_I32_EQ(), false, probes[pi + 4]);
+        skip_oob = native_jump(code, X86_JCC_JA);
+    }
+    // edx = lim - 8 (safe: lim >= i + 8 >= 8; also zero-extends %rdx)
+    code_bytes(code, X86_INSN_SUB8_EDX, 3);
+    // Broadcast needle1 -> ymm0, needle2 -> ymm2
+    native_read(code, tape, needle1, X86_REG_RAX);
+    code_bytes(code, X86_INSN_VMOVD_XMM0_EAX, 4);
+    x86_vex_vec_broadcast(code, 0, 0, 2, false);
+    native_read(code, tape, needle2, X86_REG_RAX);
+    code_bytes(code, X86_INSN_VMOVD_XMM2_EAX, 4);
+    x86_vex_vec_broadcast(code, 2, 2, 2, false);
+    // rcx = data_ptr + i*4, rdx = data_ptr + (lim - 8)*4
+    native_slot(code, X86_REG_RAX, probes[pi + 3], true, true);
+    code_bytes(code, X86_INSN_LEA_RCX_IDX4, 4);
+    code_bytes(code, X86_INSN_LEA_RDX_IDX4, 4);
+    let top = code[0];
+    code_bytes(code, X86_INSN_VMOVDQU_YMM1_RCX, 4);
+    code_bytes(code, X86_INSN_VPCMPEQD_YMM3_YMM0_YMM1, 4);
+    code_bytes(code, X86_INSN_VPCMPEQD_YMM1_YMM2_YMM1, 4);
+    code_bytes(code, X86_INSN_VPOR_YMM1_YMM1_YMM3, 4);
+    x86_vex_vec_movemask(code, 1, true, 1);
+    code_bytes(code, X86_INSN_TEST_EAX_EAX, 2);
+    let hit = native_jump(code, X86_JCC_JNZ);
+    code_bytes(code, X86_INSN_ADD32_RCX, 4);
+    code_bytes(code, X86_INSN_CMP_RDX_RCX, 3);
+    native_patch_jump(code, native_jump(code, X86_JCC_JBE), top);
+    // Not found in full 8-element chunks: i = (rcx - data_ptr) >> 2
+    native_slot(code, X86_REG_RAX, probes[pi + 3], true, true);
+    code_bytes(code, X86_INSN_SUB_RAX_RCX, 3);
+    code_bytes(code, X86_INSN_SHR2_RCX, 4);
+    native_slot(code, X86_REG_RCX, tape[idx + 5], false, true);
+    code_bytes(code, X86_INSN_VZEROUPPER, 3);
+    let done = native_jump(code, 0);
+    // Found match in chunk: i = ((rcx - data_ptr) >> 2) + tzcnt(mask)
+    native_patch_jump(code, hit, code[0]);
+    code_bytes(code, X86_INSN_TZCNT_EAX_EAX, 4);
+    code_bytes(code, X86_INSN_MOV_EAX_EDX, 2);
+    native_slot(code, X86_REG_RAX, probes[pi + 3], true, true);
+    code_bytes(code, X86_INSN_SUB_RAX_RCX, 3);
+    code_bytes(code, X86_INSN_SHR2_RCX, 4);
+    code_bytes(code, X86_INSN_ADD_EDX_ECX, 2);
+    native_slot(code, X86_REG_RCX, tape[idx + 5], false, true);
+    code_bytes(code, X86_INSN_VZEROUPPER, 3);
+    let scalar = code[0];
+    native_patch_jump(code, skip_ge, scalar);
+    native_patch_jump(code, skip_short, scalar);
+    if skip_oob != 0 { native_patch_jump(code, skip_oob, scalar); }
+    native_patch_jump(code, done, scalar);
+}
+
+// Fast AVX2 skip-ahead prefix for 1-needle and 2-needle linear search loops on
+// 4-byte-slot arrays (Array<U8> and Array<U32>). Advances `i` in 8-element
+// (32-byte) chunks via `vpcmpeqd` (+ `vpor`) + `vmovmskps` + `tzcnt` up to the
+// first matching element (or the <8-element scalar tail) and falls through to
+// the unchanged scalar header.
+fn x86_find_elem_prefix(code: Words, tape: Words, hdr: U32, probes: Words, actions: Words, cursor: U32) -> Unit {
+    let lb = tape[hdr + 2];
+    if lb <= hdr || lb - hdr > 7u32 * 64u32 || tape[lb] != OP_EDGE() || tape[lb + 2] != hdr ||
+        hdr < 14 || tape[hdr - 7] != OP_EDGE() || tape[hdr - 7 + 4] != hdr ||
+        cursor >= actions.length || actions[cursor] >= lb { return; }
+    // Ensure only the preheader fallthrough and the single backedge enter `hdr`.
+    var scan = 7u32;
+    let tend = tape.length;
+    while scan < tend {
+        if scan != lb && scan != hdr - 7 {
+            let sop = tape[scan];
+            if sop == OP_EDGE() && tape[scan + 2] == hdr { return; }
+            if sop == OP_BRANCH() && (tape[scan + 2] == hdr || tape[scan + 6] == hdr) { return; }
+        }
+        scan = scan + 7;
+    }
+    var br = hdr + 7;
+    while br < lb && tape[br] != OP_BRANCH() {
+        let op = tape[br];
+        if op != OP_CONST() && op != OP_BINDING() && op != OP_ALIAS() && op != OP_DEBUG() &&
+            op != OP_TOMBSTONE() && op != OP_EDGE_MOVE() && op != OP_MUTABLE_SNAPSHOT() &&
+            op != OP_MUTABLE_PHI() && op != OP_LOOP_CONTEXT() && op != OP_I32_LT_U() &&
+            op != OP_BOOL_PROOF() && op != OP_TAG_FACT() &&
+            op != OP_RANGE_FACT() && op != OP_RANGE_SCOPE() && op != OP_PLANNER_BARRIER() { return; }
+        br = br + 7;
+    }
+    if br >= lb || tape[br + 2] <= br || tape[br + 2] >= lb { return; }
+    let body = tape[br + 2];
+    let false_blk = tape[br + 6];
+    let cond = unalias(tape, tape[br + 1]);
+    if tape[cond] != OP_I32_LT_U() { return; }
+    let idx = unalias(tape, tape[cond + 1]);
+    let lim = unalias(tape, tape[cond + 2]);
+    if tape[idx] != OP_MUTABLE_PHI() || tape[idx + 2] != hdr || tape[idx + 6] != TY_U32 || tape[idx + 5] == 0 { return; }
+    if (lim >= hdr && tape[lim] != OP_CONST()) || tape[lim + 6] != TY_U32 { return; }
+    if tape[lim] != OP_CONST() && tape[lim] != OP_PARAM() && tape[lim + 5] == 0 { return; }
+    if tape[lb + 6] != 0 || x86_has_probe_at(probes, lb) { return; }
+    var back_val = 0u32;
+    var move = tape[lb + 3];
+    while move != 0 {
+        if live_move(tape, move) {
+            if tape[move + 6] != idx || back_val != 0 { return; }
+            back_val = unalias(tape, tape[move + 1]);
+        }
+        move = tape[move + 2];
+    }
+    if back_val == 0 { return; }
+
+    if false_blk > lb {
+        let info1: Array<U32> = [hdr, lb, body, idx, lim, back_val, false_blk, cursor];
+        if x86_find_elem1_prefix(code, tape, &info1, probes, actions) { return; }
+    } else if !(false_blk > br && false_blk < body && x86_find_elem_exit_tramp(tape, false_blk, body, lb, probes)) {
+        return;
+    }
+
+    let info2: Array<U32> = [hdr, lb, body, idx, back_val, cursor];
+    let match2: Array<U32> = [];
+    if x86_find_elem2_match(tape, &info2, probes, actions, &match2) {
+        x86_emit_find_elem2_prefix(code, tape, probes, u32_pair(idx, lim), &match2);
+    }
+}
