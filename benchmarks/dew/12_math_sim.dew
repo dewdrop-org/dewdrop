@@ -1,0 +1,982 @@
+// Suite 12: Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters in Dewdrop
+// 1. bigint_mul   (256x256-limb u32 -> 512-limb product x 32 pairs: schoolbook vs 2-level Karatsuba + 4x delayed-carry 64x64)
+// 2. game_of_life (256x256 toroidal grid x 100 gens: byte-per-cell vs 64-bit SWAR full-adder)
+// 3. sparse_spmv  (16384x16384 CSR, 16 nnz/row, 20 iters, exact dyadic f64: scalar vs 4-pass F64x4 blocked CSR)
+// 4. bloom_filter (131072 bits, K=4 double-hash, 16384 inserts + 200000 queries: scalar early-exit vs 4-wide batched branchless)
+
+// ============================================================================
+// 1. BigInt Multiplication (256-limb x 256-limb u32 -> 512-limb, 32 pairs)
+// ============================================================================
+fn bigint_init(bi_a: Ref<Array<U32>>, bi_b: Ref<Array<U32>>) -> Unit {
+    let _ = buffer_append_zero_words(bi_a, 8192u32);
+    let _ = buffer_append_zero_words(bi_b, 8192u32);
+    var seed = 1311768467463790320u64;
+    var p = 0u32;
+    while p < 32u32 {
+        let base = p << 8u32;
+        var i = 0u32;
+        while i < 256u32 {
+            seed = splitmix64_step(seed);
+            let r = splitmix64_mix(seed);
+            bi_a[base + i] = u32_low(r);
+            bi_b[base + i] = u32_high(r);
+            i = i + 1u32;
+        }
+        p = p + 1u32;
+    }
+}
+
+fn bench_bigint_mul_idiomatic(bi_a: Ref<Array<U32>>, bi_b: Ref<Array<U32>>) -> U64 {
+    guard bi_a.length < 8192u32 panic;
+    guard bi_b.length < 8192u32 panic;
+    let out: Array<U32> = [];
+    let _ = buffer_append_zero_words(&out, 512u32);
+    var chk = 0u64;
+    var p = 0u32;
+    while p < 32u32 {
+        let base = p << 8u32;
+        var k = 0u32;
+        while k < 512u32 {
+            out[k] = 0u32;
+            k = k + 1u32;
+        }
+        var i = 0u32;
+        while i < 256u32 {
+            let ai = u32_pair(bi_a[base + i], 0u32);
+            var carry = 0u64;
+            var j = 0u32;
+            while j < 256u32 {
+                let prod = ai * u32_pair(bi_b[base + j], 0u32) + u32_pair(out[i + j], 0u32) + carry;
+                out[i + j] = u32_low(prod);
+                carry = prod >> 32u64;
+                j = j + 1u32;
+            }
+            out[i + 256u32] = u32_low(carry);
+            i = i + 1u32;
+        }
+        var h = 0u64;
+        k = 0u32;
+        while k < 512u32 {
+            h = h * 6364136223846793005u64 + u32_pair(out[k], 0u32) + 1u64;
+            k = k + 1u32;
+        }
+        chk = chk ^ (h + u32_pair(p, 0u32) * 11400714819323198485u64);
+        p = p + 1u32;
+    }
+    chk
+}
+
+// scratch layout (768 U32s):
+//   [0..128)   sa256
+//   [128..256) sb256
+//   [256..512) p256
+//   [512..576) sa128
+//   [576..640) sb128
+//   [640..768) p128
+fn bigint_mul64_opt(
+    a: Ref<Array<U32>>, a_off: U32,
+    b: Ref<Array<U32>>, b_off: U32,
+    out: Ref<Array<U32>>, out_off: U32,
+    acc: Ref<Array<U64>>
+) -> Unit {
+    guard a.length < a_off + 64u32 panic;
+    guard b.length < b_off + 64u32 panic;
+    guard out.length < out_off + 128u32 panic;
+    guard acc.length < 128u32 panic;
+    var k = 0u32;
+    while k < 128u32 {
+        acc[k] = 0u64;
+        k = k + 1u32;
+    }
+    var i = 0u32;
+    while i < 64u32 {
+        let ai = u32_pair(a[a_off + i], 0u32);
+        var hi_prev = 0u64;
+        var j = 0u32;
+        while j < 64u32 {
+            let p0 = ai * u32_pair(b[b_off + j], 0u32);
+            let p1 = ai * u32_pair(b[b_off + j + 1u32], 0u32);
+            let p2 = ai * u32_pair(b[b_off + j + 2u32], 0u32);
+            let p3 = ai * u32_pair(b[b_off + j + 3u32], 0u32);
+            acc[i + j] = acc[i + j] + hi_prev + (p0 & 4294967295u64);
+            acc[i + j + 1u32] = acc[i + j + 1u32] + (p0 >> 32u64) + (p1 & 4294967295u64);
+            acc[i + j + 2u32] = acc[i + j + 2u32] + (p1 >> 32u64) + (p2 & 4294967295u64);
+            acc[i + j + 3u32] = acc[i + j + 3u32] + (p2 >> 32u64) + (p3 & 4294967295u64);
+            hi_prev = p3 >> 32u64;
+            j = j + 4u32;
+        }
+        acc[i + 64u32] = acc[i + 64u32] + hi_prev;
+        i = i + 1u32;
+    }
+    var carry = 0u64;
+    k = 0u32;
+    while k < 128u32 {
+        let s = acc[k] + carry;
+        out[out_off + k] = u32_low(s);
+        carry = s >> 32u64;
+        k = k + 1u32;
+    }
+}
+
+fn bigint_karatsuba128_opt(
+    a: Ref<Array<U32>>, a_off: U32,
+    b: Ref<Array<U32>>, b_off: U32,
+    out: Ref<Array<U32>>, out_off: U32,
+    scr: Ref<Array<U32>>, acc: Ref<Array<U64>>
+) -> Unit {
+    guard a.length < a_off + 128u32 panic;
+    guard b.length < b_off + 128u32 panic;
+    guard out.length < out_off + 256u32 panic;
+    guard scr.length < 768u32 panic;
+    guard acc.length < 128u32 panic;
+
+    bigint_mul64_opt(a, a_off, b, b_off, out, out_off, acc);
+    bigint_mul64_opt(a, a_off + 64u32, b, b_off + 64u32, out, out_off + 128u32, acc);
+
+    var ca = 0u64;
+    var cb = 0u64;
+    var k = 0u32;
+    while k < 64u32 {
+        let sa_s = u32_pair(a[a_off + k], 0u32) + u32_pair(a[a_off + 64u32 + k], 0u32) + ca;
+        scr[512u32 + k] = u32_low(sa_s);
+        ca = sa_s >> 32u64;
+        let sb_s = u32_pair(b[b_off + k], 0u32) + u32_pair(b[b_off + 64u32 + k], 0u32) + cb;
+        scr[576u32 + k] = u32_low(sb_s);
+        cb = sb_s >> 32u64;
+        k = k + 1u32;
+    }
+
+    bigint_mul64_opt(scr, 512u32, scr, 576u32, scr, 640u32, acc);
+
+    var p_hi = ca & cb;
+    if ca != 0u64 {
+        var c = 0u64;
+        k = 0u32;
+        while k < 64u32 {
+            let s = u32_pair(scr[704u32 + k], 0u32) + u32_pair(scr[576u32 + k], 0u32) + c;
+            scr[704u32 + k] = u32_low(s);
+            c = s >> 32u64;
+            k = k + 1u32;
+        }
+        p_hi = p_hi + c;
+    }
+    if cb != 0u64 {
+        var c = 0u64;
+        k = 0u32;
+        while k < 64u32 {
+            let s = u32_pair(scr[704u32 + k], 0u32) + u32_pair(scr[512u32 + k], 0u32) + c;
+            scr[704u32 + k] = u32_low(s);
+            c = s >> 32u64;
+            k = k + 1u32;
+        }
+        p_hi = p_hi + c;
+    }
+
+    var borrow = 0u64;
+    k = 0u32;
+    while k < 128u32 {
+        let s = 8589934592u64 + u32_pair(scr[640u32 + k], 0u32) - u32_pair(out[out_off + k], 0u32) - u32_pair(out[out_off + 128u32 + k], 0u32) - borrow;
+        scr[640u32 + k] = u32_low(s);
+        borrow = 2u64 - (s >> 32u64);
+        k = k + 1u32;
+    }
+    let z1_hi = p_hi - borrow;
+
+    var carry = 0u64;
+    k = 0u32;
+    while k < 128u32 {
+        let s = u32_pair(out[out_off + 64u32 + k], 0u32) + u32_pair(scr[640u32 + k], 0u32) + carry;
+        out[out_off + 64u32 + k] = u32_low(s);
+        carry = s >> 32u64;
+        k = k + 1u32;
+    }
+    carry = carry + z1_hi;
+    var idx = 192u32;
+    while carry != 0u64 && idx < 256u32 {
+        let s = u32_pair(out[out_off + idx], 0u32) + carry;
+        out[out_off + idx] = u32_low(s);
+        carry = s >> 32u64;
+        idx = idx + 1u32;
+    }
+}
+
+fn bench_bigint_mul_optimized(
+    bi_a: Ref<Array<U32>>, bi_b: Ref<Array<U32>>,
+    out: Ref<Array<U32>>, scr: Ref<Array<U32>>, acc: Ref<Array<U64>>
+) -> U64 {
+    guard bi_a.length < 8192u32 panic;
+    guard bi_b.length < 8192u32 panic;
+    guard out.length < 512u32 panic;
+    guard scr.length < 768u32 panic;
+    guard acc.length < 128u32 panic;
+
+    var chk = 0u64;
+    var pair = 0u32;
+    while pair < 32u32 {
+        let base = pair << 8u32;
+        bigint_karatsuba128_opt(bi_a, base, bi_b, base, out, 0u32, scr, acc);
+        bigint_karatsuba128_opt(bi_a, base + 128u32, bi_b, base + 128u32, out, 256u32, scr, acc);
+
+        var ca = 0u64;
+        var cb = 0u64;
+        var k = 0u32;
+        while k < 128u32 {
+            let sa_s = u32_pair(bi_a[base + k], 0u32) + u32_pair(bi_a[base + 128u32 + k], 0u32) + ca;
+            scr[k] = u32_low(sa_s);
+            ca = sa_s >> 32u64;
+            let sb_s = u32_pair(bi_b[base + k], 0u32) + u32_pair(bi_b[base + 128u32 + k], 0u32) + cb;
+            scr[128u32 + k] = u32_low(sb_s);
+            cb = sb_s >> 32u64;
+            k = k + 1u32;
+        }
+
+        bigint_karatsuba128_opt(scr, 0u32, scr, 128u32, scr, 256u32, scr, acc);
+
+        var p_hi = ca & cb;
+        if ca != 0u64 {
+            var c = 0u64;
+            k = 0u32;
+            while k < 128u32 {
+                let s = u32_pair(scr[384u32 + k], 0u32) + u32_pair(scr[128u32 + k], 0u32) + c;
+                scr[384u32 + k] = u32_low(s);
+                c = s >> 32u64;
+                k = k + 1u32;
+            }
+            p_hi = p_hi + c;
+        }
+        if cb != 0u64 {
+            var c = 0u64;
+            k = 0u32;
+            while k < 128u32 {
+                let s = u32_pair(scr[384u32 + k], 0u32) + u32_pair(scr[k], 0u32) + c;
+                scr[384u32 + k] = u32_low(s);
+                c = s >> 32u64;
+                k = k + 1u32;
+            }
+            p_hi = p_hi + c;
+        }
+
+        var borrow = 0u64;
+        k = 0u32;
+        while k < 256u32 {
+            let s = 8589934592u64 + u32_pair(scr[256u32 + k], 0u32) - u32_pair(out[k], 0u32) - u32_pair(out[256u32 + k], 0u32) - borrow;
+            scr[256u32 + k] = u32_low(s);
+            borrow = 2u64 - (s >> 32u64);
+            k = k + 1u32;
+        }
+        let z1_hi = p_hi - borrow;
+
+        var carry = 0u64;
+        k = 0u32;
+        while k < 256u32 {
+            let s = u32_pair(out[128u32 + k], 0u32) + u32_pair(scr[256u32 + k], 0u32) + carry;
+            out[128u32 + k] = u32_low(s);
+            carry = s >> 32u64;
+            k = k + 1u32;
+        }
+        carry = carry + z1_hi;
+        var idx = 384u32;
+        while carry != 0u64 && idx < 512u32 {
+            let s = u32_pair(out[idx], 0u32) + carry;
+            out[idx] = u32_low(s);
+            carry = s >> 32u64;
+            idx = idx + 1u32;
+        }
+
+        var h = 0u64;
+        k = 0u32;
+        while k < 512u32 {
+            h = h * 6364136223846793005u64 + u32_pair(out[k], 0u32) + 1u64;
+            k = k + 1u32;
+        }
+        chk = chk ^ (h + u32_pair(pair, 0u32) * 11400714819323198485u64);
+        pair = pair + 1u32;
+    }
+    chk
+}
+
+// ============================================================================
+// 2. Conway's Game of Life (256x256 toroidal grid x 100 generations)
+// ============================================================================
+fn gol_init(init_bytes: Ref<Array<U8>>, init_bits: Ref<Array<U64>>) -> Unit {
+    let _ = buffer_append_zeros(init_bytes, 65536u32);
+    let _ = buffer_append_zero_u64s(init_bits, 1024u32);
+    var seed = 16045690984503098046u64;
+    var y = 0u32;
+    while y < 256u32 {
+        var w = 0u32;
+        while w < 4u32 {
+            seed = splitmix64_step(seed);
+            let r0 = splitmix64_mix(seed);
+            seed = splitmix64_step(seed);
+            let r1 = splitmix64_mix(seed);
+            let word = r0 & r1;
+            init_bits[(y << 2u32) + w] = word;
+            let base = (y << 8u32) + (w << 6u32);
+            var b = 0u32;
+            while b < 64u32 {
+                let bit = u32_low((word >> u32_pair(b, 0u32)) & 1u64);
+                init_bytes[base + b] = io_u8_from_u32(bit);
+                b = b + 1u32;
+            }
+            w = w + 1u32;
+        }
+        y = y + 1u32;
+    }
+}
+
+fn gol_idi_step(cur: Ref<Array<U8>>, nxt: Ref<Array<U8>>) -> Unit {
+    guard cur.length < 65536u32 panic;
+    guard nxt.length < 65536u32 panic;
+    var y = 0u32;
+    while y < 256u32 {
+        let ym = ((y + 255u32) & 255u32) << 8u32;
+        let yc = y << 8u32;
+        let yp = ((y + 1u32) & 255u32) << 8u32;
+        var x = 0u32;
+        while x < 256u32 {
+            let xm = (x + 255u32) & 255u32;
+            let xp = (x + 1u32) & 255u32;
+            let n = u32_from_u8(cur[ym + xm]) + u32_from_u8(cur[ym + x]) + u32_from_u8(cur[ym + xp])
+                  + u32_from_u8(cur[yc + xm])                            + u32_from_u8(cur[yc + xp])
+                  + u32_from_u8(cur[yp + xm]) + u32_from_u8(cur[yp + x]) + u32_from_u8(cur[yp + xp]);
+            let alive = u32_from_u8(cur[yc + x]);
+            let next_alive = if n == 3u32 || (n == 2u32 && alive != 0u32) { 1u32 } else { 0u32 };
+            nxt[yc + x] = io_u8_from_u32(next_alive);
+            x = x + 1u32;
+        }
+        y = y + 1u32;
+    }
+}
+
+fn bench_game_of_life_idiomatic(init_bytes: Ref<Array<U8>>) -> U64 {
+    guard init_bytes.length < 65536u32 panic;
+    let cur: Array<U8> = [];
+    let nxt: Array<U8> = [];
+    let _ = buffer_append_zeros(&cur, 65536u32);
+    let _ = buffer_append_zeros(&nxt, 65536u32);
+    var i = 0u32;
+    while i < 65536u32 {
+        cur[i] = init_bytes[i];
+        i = i + 1u32;
+    }
+
+    var half = 0u32;
+    while half < 50u32 {
+        gol_idi_step(&cur, &nxt);
+        gol_idi_step(&nxt, &cur);
+        half = half + 1u32;
+    }
+
+    var live = 0u64;
+    var pos_hash = 0u64;
+    var idx = 0u32;
+    while idx < 65536u32 {
+        if u32_from_u8(cur[idx]) != 0u32 {
+            live = live + 1u64;
+            pos_hash = pos_hash + u32_pair(idx, 0u32) * 2654435761u64 + 1u64;
+        }
+        idx = idx + 1u32;
+    }
+    (live << 32u64) ^ pos_hash
+}
+
+fn gol_swar_step(cur: Ref<Array<U64>>, nxt: Ref<Array<U64>>) -> Unit {
+    guard cur.length < 1024u32 panic;
+    guard nxt.length < 1024u32 panic;
+    let ones = 18446744073709551615u64;
+    var y = 0u32;
+    while y < 256u32 {
+        let yt = ((y + 255u32) & 255u32) << 2u32;
+        let yc = y << 2u32;
+        let yb = ((y + 1u32) & 255u32) << 2u32;
+        var w = 0u32;
+        while w < 4u32 {
+            let wp = (w + 3u32) & 3u32;
+            let wn = (w + 1u32) & 3u32;
+
+            let tc = cur[yt + w];
+            let tl = (tc << 1u64) | (cur[yt + wp] >> 63u64);
+            let tr = (tc >> 1u64) | (cur[yt + wn] << 63u64);
+
+            let mc = cur[yc + w];
+            let ml = (mc << 1u64) | (cur[yc + wp] >> 63u64);
+            let mr = (mc >> 1u64) | (cur[yc + wn] << 63u64);
+
+            let bc = cur[yb + w];
+            let bl = (bc << 1u64) | (cur[yb + wp] >> 63u64);
+            let br = (bc >> 1u64) | (cur[yb + wn] << 63u64);
+
+            let u0 = tl ^ tc; let a0 = u0 ^ tr; let a1 = (tl & tc) | (u0 & tr);
+            let u1 = bl ^ bc; let p0 = u1 ^ br; let p1 = (bl & bc) | (u1 & br);
+            let q0 = ml ^ mr; let q1 = ml & mr;
+            let u2 = a0 ^ p0; let s0 = u2 ^ q0; let c1 = (a0 & p0) | (u2 & q0);
+            let u3 = a1 ^ p1; let d1 = u3 ^ q1; let d2 = (a1 & p1) | (u3 & q1);
+            let s1 = d1 ^ c1; let e2 = d1 & c1;
+            nxt[yc + w] = ((d2 | e2) ^ ones) & s1 & (s0 | mc);
+
+            w = w + 1u32;
+        }
+        y = y + 1u32;
+    }
+}
+
+fn bench_game_of_life_optimized(
+    init_bits: Ref<Array<U64>>, cur: Ref<Array<U64>>, nxt: Ref<Array<U64>>
+) -> U64 {
+    guard init_bits.length < 1024u32 panic;
+    guard cur.length < 1024u32 panic;
+    guard nxt.length < 1024u32 panic;
+    var i = 0u32;
+    while i < 1024u32 {
+        cur[i] = init_bits[i];
+        i = i + 1u32;
+    }
+
+    var half = 0u32;
+    while half < 50u32 {
+        gol_swar_step(cur, nxt);
+        gol_swar_step(nxt, cur);
+        half = half + 1u32;
+    }
+
+    var live = 0u64;
+    var pos_hash = 0u64;
+    var wi = 0u32;
+    while wi < 1024u32 {
+        var w = cur[wi];
+        var idx = u32_pair(wi << 6u32, 0u32);
+        while w != 0u64 {
+            if (w & 1u64) != 0u64 {
+                live = live + 1u64;
+                pos_hash = pos_hash + idx * 2654435761u64 + 1u64;
+            }
+            w = w >> 1u64;
+            idx = idx + 1u64;
+        }
+        wi = wi + 1u32;
+    }
+    (live << 32u64) ^ pos_hash
+}
+
+// ============================================================================
+// 3. CSR Sparse Matrix-Vector Multiplication (16384x16384, 16 nnz/row, 20 iters)
+// ============================================================================
+fn spmv_init(
+    rp: Ref<Array<U32>>, cols: Ref<Array<U32>>, vals: Ref<Array<U64>>, x: Ref<Array<U64>>
+) -> Unit {
+    let _ = buffer_append_zero_words(rp, 16385u32);
+    let _ = buffer_append_zero_words(cols, 262144u32);
+    let _ = buffer_append_zero_u64s(vals, 262144u32);
+    let _ = buffer_append_zero_u64s(x, 16404u32);
+
+    var seed = 6149008513670862456u64;
+    var r = 0u32;
+    while r <= 16384u32 {
+        rp[r] = r << 4u32;
+        r = r + 1u32;
+    }
+    r = 0u32;
+    while r < 16384u32 {
+        let base = r << 4u32;
+        var s = 0u32;
+        while s < 16u32 {
+            seed = splitmix64_step(seed);
+            let h = splitmix64_mix(seed);
+            let hlo = u32_low(h);
+            let col = if s < 8u32 {
+                (r + (hlo & 255u32) + 16256u32) & 16383u32
+            } else {
+                hlo & 16383u32
+            };
+            cols[base + s] = col;
+            vals[base + s] = f64_to_bits(u32_to_f64((hlo >> 16u32) & 31u32) - 15.5);
+            s = s + 1u32;
+        }
+        r = r + 1u32;
+    }
+    var i = 0u32;
+    while i < 16404u32 {
+        x[i] = f64_to_bits(u32_to_f64((i & 15u32) + 1u32) * 0.0625);
+        i = i + 1u32;
+    }
+}
+
+fn bench_sparse_spmv_idiomatic(
+    rp: Ref<Array<U32>>, cols: Ref<Array<U32>>, vals: Ref<Array<U64>>, x: Ref<Array<U64>>
+) -> U64 {
+    guard rp.length < 16385u32 panic;
+    guard cols.length < 262144u32 panic;
+    guard vals.length < 262144u32 panic;
+    guard x.length < 16404u32 panic;
+    let y: Array<U64> = [];
+    let _ = buffer_append_zero_u64s(&y, 16384u32);
+    let zero_bits = f64_to_bits(0.0);
+    var r = 0u32;
+    while r < 16384u32 {
+        y[r] = zero_bits;
+        r = r + 1u32;
+    }
+
+    var iter = 0u32;
+    while iter < 20u32 {
+        r = 0u32;
+        while r < 16384u32 {
+            let start = rp[r];
+            let end = rp[r + 1u32];
+            var sum = 0.0;
+            var k = start;
+            while k < end {
+                let c = cols[k] + iter;
+                sum = sum + bits_to_f64(vals[k]) * bits_to_f64(x[c]);
+                k = k + 1u32;
+            }
+            y[r] = f64_to_bits(bits_to_f64(y[r]) + sum);
+            r = r + 1u32;
+        }
+        iter = iter + 1u32;
+    }
+
+    var chk = 0u64;
+    r = 0u32;
+    while r < 16384u32 {
+        let iv = f64_round_to_u64(bits_to_f64(y[r]) * 32.0 + 1048576.0);
+        chk = (chk ^ iv) * 11400714819323198485u64 + u32_pair(r, 0u32);
+        r = r + 1u32;
+    }
+    chk
+}
+
+fn bench_sparse_spmv_optimized(
+    rp: Ref<Array<U32>>, cols: Ref<Array<U32>>, vals: Ref<Array<U64>>, x: Ref<Array<U64>>, y: Ref<Array<U64>>
+) -> U64 {
+    guard rp.length < 16385u32 panic;
+    guard cols.length < 262144u32 panic;
+    guard vals.length < 262144u32 panic;
+    guard x.length < 16404u32 panic;
+    guard y.length < 16384u32 panic;
+
+    let zero_bits = f64_to_bits(0.0);
+    var r = 0u32;
+    while r < 16384u32 {
+        y[r] = zero_bits;
+        r = r + 1u32;
+    }
+
+    var iter = 0u32;
+    while iter < 20u32 {
+        r = 0u32;
+        while r < 16384u32 {
+            var k = rp[r];
+            let end = rp[r + 1u32];
+            var acc0: F64x4 = simd_splat(0.0);
+            var acc1: F64x4 = simd_splat(0.0);
+            while k + 1u32 < end {
+                let v0: F64x4 = simd_splat(bits_to_f64(vals[k]));
+                let x0: F64x4 = simd_load_f64x4(x, (cols[k] & 16383u32) + iter);
+                acc0 = simd_add(acc0, simd_mul(v0, x0));
+                let v1: F64x4 = simd_splat(bits_to_f64(vals[k + 1u32]));
+                let x1: F64x4 = simd_load_f64x4(x, (cols[k + 1u32] & 16383u32) + iter);
+                acc1 = simd_add(acc1, simd_mul(v1, x1));
+                k = k + 2u32;
+            }
+            while k < end {
+                let v0: F64x4 = simd_splat(bits_to_f64(vals[k]));
+                let x0: F64x4 = simd_load_f64x4(x, (cols[k] & 16383u32) + iter);
+                acc0 = simd_add(acc0, simd_mul(v0, x0));
+                k = k + 1u32;
+            }
+            let sum = simd_sum(simd_add(acc0, acc1));
+            y[r] = f64_to_bits(bits_to_f64(y[r]) + sum);
+            r = r + 1u32;
+        }
+        iter = iter + 4u32;
+    }
+
+    var chk = 0u64;
+    r = 0u32;
+    while r < 16384u32 {
+        let iv = f64_round_to_u64(bits_to_f64(y[r]) * 32.0 + 1048576.0);
+        chk = (chk ^ iv) * 11400714819323198485u64 + u32_pair(r, 0u32);
+        r = r + 1u32;
+    }
+    chk
+}
+
+// ============================================================================
+// 4. Bloom Filter (131072 bits = 2048 u64, K=4, 16384 inserts, 200000 queries)
+// ============================================================================
+fn bloom_mix(x: U64) -> U64 {
+    let z1 = (x ^ (x >> 30u64)) * 13787848793156543929u64;
+    let z2 = (z1 ^ (z1 >> 27u64)) * 10723151780598845931u64;
+    z2 ^ (z2 >> 31u64)
+}
+
+fn bloom_init(ins: Ref<Array<U64>>, qry: Ref<Array<U64>>) -> Unit {
+    let _ = buffer_append_zero_u64s(ins, 16384u32);
+    let _ = buffer_append_zero_u64s(qry, 200000u32);
+    var seed = 8608499333015906986u64;
+    var i = 0u32;
+    while i < 16384u32 {
+        seed = splitmix64_step(seed);
+        ins[i] = splitmix64_mix(seed);
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < 200000u32 {
+        seed = splitmix64_step(seed);
+        let r = splitmix64_mix(seed);
+        if (i & 3u32) == 0u32 {
+            qry[i] = ins[u32_low(r) & 16383u32];
+        } else {
+            qry[i] = r;
+        }
+        i = i + 1u32;
+    }
+}
+
+fn bench_bloom_filter_idiomatic(ins: Ref<Array<U64>>, qry: Ref<Array<U64>>) -> U64 {
+    guard ins.length < 16384u32 panic;
+    guard qry.length < 200000u32 panic;
+    let bits: Array<U64> = [];
+    let _ = buffer_append_zero_u64s(&bits, 2048u32);
+
+    var i = 0u32;
+    while i < 16384u32 {
+        let key = ins[i];
+        let h1 = bloom_mix(key);
+        let h2 = bloom_mix(key ^ 11400714819323198485u64) | 1u64;
+        var j = 0u64;
+        while j < 4u64 {
+            let pos = u32_low((h1 + j * h2) & 131071u64);
+            let wi = pos >> 6u32;
+            bits[wi] = bits[wi] | (1u64 << u32_pair(pos & 63u32, 0u32));
+            j = j + 1u64;
+        }
+        i = i + 1u32;
+    }
+
+    var hits = 0u64;
+    var hit_hash = 0u64;
+    var q = 0u32;
+    while q < 200000u32 {
+        let key = qry[q];
+        let h1 = bloom_mix(key);
+        let h2 = bloom_mix(key ^ 11400714819323198485u64) | 1u64;
+        var found = true;
+        var j = 0u64;
+        while j < 4u64 {
+            let pos = u32_low((h1 + j * h2) & 131071u64);
+            if ((bits[pos >> 6u32] >> u32_pair(pos & 63u32, 0u32)) & 1u64) == 0u64 {
+                found = false;
+                j = 4u64;
+            } else {
+                j = j + 1u64;
+            }
+        }
+        if found {
+            hits = hits + 1u64;
+            hit_hash = hit_hash + u32_pair(q, 0u32) * 2654435761u64 + 1u64;
+        }
+        q = q + 1u32;
+    }
+    (hits << 32u64) ^ hit_hash
+}
+
+fn bench_bloom_filter_optimized(
+    ins: Ref<Array<U64>>, qry: Ref<Array<U64>>, bits: Ref<Array<U64>>
+) -> U64 {
+    guard ins.length < 16384u32 panic;
+    guard qry.length < 200000u32 panic;
+    guard bits.length < 2048u32 panic;
+
+    var i = 0u32;
+    while i < 2048u32 {
+        bits[i] = 0u64;
+        i = i + 1u32;
+    }
+
+    i = 0u32;
+    while i < 16384u32 {
+        let key = ins[i];
+        let a = u32_low(bloom_mix(key)) & 131071u32;
+        let b = (u32_low(bloom_mix(key ^ 11400714819323198485u64)) | 1u32) & 131071u32;
+        let p0 = a;
+        let p1 = (p0 + b) & 131071u32;
+        let p2 = (p1 + b) & 131071u32;
+        let p3 = (p2 + b) & 131071u32;
+        let w0 = p0 >> 6u32; bits[w0] = bits[w0] | (1u64 << u32_pair(p0 & 63u32, 0u32));
+        let w1 = p1 >> 6u32; bits[w1] = bits[w1] | (1u64 << u32_pair(p1 & 63u32, 0u32));
+        let w2 = p2 >> 6u32; bits[w2] = bits[w2] | (1u64 << u32_pair(p2 & 63u32, 0u32));
+        let w3 = p3 >> 6u32; bits[w3] = bits[w3] | (1u64 << u32_pair(p3 & 63u32, 0u32));
+        i = i + 1u32;
+    }
+
+    var hits = 0u64;
+    var hit_hash = 0u64;
+    var q = 0u32;
+    while q < 200000u32 {
+        let k0 = qry[q];
+        let k1 = qry[q + 1u32];
+        let k2 = qry[q + 2u32];
+        let k3 = qry[q + 3u32];
+
+        let a0 = u32_low(bloom_mix(k0)) & 131071u32;
+        let b0 = (u32_low(bloom_mix(k0 ^ 11400714819323198485u64)) | 1u32) & 131071u32;
+        let a1 = u32_low(bloom_mix(k1)) & 131071u32;
+        let b1 = (u32_low(bloom_mix(k1 ^ 11400714819323198485u64)) | 1u32) & 131071u32;
+        let a2 = u32_low(bloom_mix(k2)) & 131071u32;
+        let b2 = (u32_low(bloom_mix(k2 ^ 11400714819323198485u64)) | 1u32) & 131071u32;
+        let a3 = u32_low(bloom_mix(k3)) & 131071u32;
+        let b3 = (u32_low(bloom_mix(k3 ^ 11400714819323198485u64)) | 1u32) & 131071u32;
+
+        let p00 = a0; let p01 = (a0 + b0) & 131071u32; let p02 = (p01 + b0) & 131071u32; let p03 = (p02 + b0) & 131071u32;
+        let p10 = a1; let p11 = (a1 + b1) & 131071u32; let p12 = (p11 + b1) & 131071u32; let p13 = (p12 + b1) & 131071u32;
+        let p20 = a2; let p21 = (a2 + b2) & 131071u32; let p22 = (p21 + b2) & 131071u32; let p23 = (p22 + b2) & 131071u32;
+        let p30 = a3; let p31 = (a3 + b3) & 131071u32; let p32 = (p31 + b3) & 131071u32; let p33 = (p32 + b3) & 131071u32;
+
+        let ok0 = ((bits[p00 >> 6u32] >> u32_pair(p00 & 63u32, 0u32))
+                 & (bits[p01 >> 6u32] >> u32_pair(p01 & 63u32, 0u32))
+                 & (bits[p02 >> 6u32] >> u32_pair(p02 & 63u32, 0u32))
+                 & (bits[p03 >> 6u32] >> u32_pair(p03 & 63u32, 0u32))) & 1u64;
+        let ok1 = ((bits[p10 >> 6u32] >> u32_pair(p10 & 63u32, 0u32))
+                 & (bits[p11 >> 6u32] >> u32_pair(p11 & 63u32, 0u32))
+                 & (bits[p12 >> 6u32] >> u32_pair(p12 & 63u32, 0u32))
+                 & (bits[p13 >> 6u32] >> u32_pair(p13 & 63u32, 0u32))) & 1u64;
+        let ok2 = ((bits[p20 >> 6u32] >> u32_pair(p20 & 63u32, 0u32))
+                 & (bits[p21 >> 6u32] >> u32_pair(p21 & 63u32, 0u32))
+                 & (bits[p22 >> 6u32] >> u32_pair(p22 & 63u32, 0u32))
+                 & (bits[p23 >> 6u32] >> u32_pair(p23 & 63u32, 0u32))) & 1u64;
+        let ok3 = ((bits[p30 >> 6u32] >> u32_pair(p30 & 63u32, 0u32))
+                 & (bits[p31 >> 6u32] >> u32_pair(p31 & 63u32, 0u32))
+                 & (bits[p32 >> 6u32] >> u32_pair(p32 & 63u32, 0u32))
+                 & (bits[p33 >> 6u32] >> u32_pair(p33 & 63u32, 0u32))) & 1u64;
+
+        hits = hits + ok0 + ok1 + ok2 + ok3;
+        let q64 = u32_pair(q, 0u32);
+        hit_hash = hit_hash
+            + ok0 * (q64 * 2654435761u64 + 1u64)
+            + ok1 * ((q64 + 1u64) * 2654435761u64 + 1u64)
+            + ok2 * ((q64 + 2u64) * 2654435761u64 + 1u64)
+            + ok3 * ((q64 + 3u64) * 2654435761u64 + 1u64);
+        q = q + 4u32;
+    }
+    (hits << 32u64) ^ hit_hash
+}
+
+// ============================================================================
+// Runners (1 calibration + 2 extra warmups, 15 samples, 15_000_000 ns target)
+// ============================================================================
+fn run_bigint(
+    w: Ref<Array<U64>>, variant: String, opt: Bool,
+    bi_a: Ref<Array<U32>>, bi_b: Ref<Array<U32>>, bi_out: Ref<Array<U32>>,
+    bi_scr: Ref<Array<U32>>, bi_acc: Ref<Array<U64>>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_bigint_mul_optimized(bi_a, bi_b, bi_out, bi_scr, bi_acc)
+    } else {
+        bench_bigint_mul_idiomatic(bi_a, bi_b)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_bigint_mul_optimized(bi_a, bi_b, bi_out, bi_scr, bi_acc)
+        } else {
+            bench_bigint_mul_idiomatic(bi_a, bi_b)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_bigint_mul_optimized(bi_a, bi_b, bi_out, bi_scr, bi_acc)
+            } else {
+                bench_bigint_mul_idiomatic(bi_a, bi_b)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "bigint_mul", variant, chk, batch, &samples);
+}
+
+fn run_gol(
+    w: Ref<Array<U64>>, variant: String, opt: Bool,
+    gol_bytes: Ref<Array<U8>>, gol_bits: Ref<Array<U64>>,
+    gol_a: Ref<Array<U64>>, gol_b: Ref<Array<U64>>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_game_of_life_optimized(gol_bits, gol_a, gol_b)
+    } else {
+        bench_game_of_life_idiomatic(gol_bytes)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_game_of_life_optimized(gol_bits, gol_a, gol_b)
+        } else {
+            bench_game_of_life_idiomatic(gol_bytes)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_game_of_life_optimized(gol_bits, gol_a, gol_b)
+            } else {
+                bench_game_of_life_idiomatic(gol_bytes)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "game_of_life", variant, chk, batch, &samples);
+}
+
+fn run_spmv(
+    w: Ref<Array<U64>>, variant: String, opt: Bool,
+    spmv_rp: Ref<Array<U32>>, spmv_cols: Ref<Array<U32>>,
+    spmv_vals: Ref<Array<U64>>, spmv_x: Ref<Array<U64>>, spmv_y: Ref<Array<U64>>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_sparse_spmv_optimized(spmv_rp, spmv_cols, spmv_vals, spmv_x, spmv_y)
+    } else {
+        bench_sparse_spmv_idiomatic(spmv_rp, spmv_cols, spmv_vals, spmv_x)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_sparse_spmv_optimized(spmv_rp, spmv_cols, spmv_vals, spmv_x, spmv_y)
+        } else {
+            bench_sparse_spmv_idiomatic(spmv_rp, spmv_cols, spmv_vals, spmv_x)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_sparse_spmv_optimized(spmv_rp, spmv_cols, spmv_vals, spmv_x, spmv_y)
+            } else {
+                bench_sparse_spmv_idiomatic(spmv_rp, spmv_cols, spmv_vals, spmv_x)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "sparse_spmv", variant, chk, batch, &samples);
+}
+
+fn run_bloom(
+    w: Ref<Array<U64>>, variant: String, opt: Bool,
+    bf_ins: Ref<Array<U64>>, bf_qry: Ref<Array<U64>>, bf_bits: Ref<Array<U64>>
+) -> Unit {
+    let t0 = monotonic_nanos();
+    var chk = black_box(if opt {
+        bench_bloom_filter_optimized(bf_ins, bf_qry, bf_bits)
+    } else {
+        bench_bloom_filter_idiomatic(bf_ins, bf_qry)
+    });
+    let dt = monotonic_nanos() - t0;
+    let batch = bench_calibrate(dt, 15000000u64);
+    var wm = 0u32;
+    while wm < 2u32 {
+        chk = black_box(if opt {
+            bench_bloom_filter_optimized(bf_ins, bf_qry, bf_bits)
+        } else {
+            bench_bloom_filter_idiomatic(bf_ins, bf_qry)
+        });
+        wm = wm + 1u32;
+    }
+    let samples: Array<U64> = [];
+    var s = 0u32;
+    while s < 15u32 {
+        let start = monotonic_nanos();
+        var acc = 0u64;
+        var i = 0u64;
+        while i < batch {
+            acc = black_box(if opt {
+                bench_bloom_filter_optimized(bf_ins, bf_qry, bf_bits)
+            } else {
+                bench_bloom_filter_idiomatic(bf_ins, bf_qry)
+            });
+            i = i + 1u64;
+        }
+        let elapsed = monotonic_nanos() - start;
+        chk = acc;
+        let _ = samples.push(elapsed / batch);
+        s = s + 1u32;
+    }
+    bench_print_result(w, "bloom_filter", variant, chk, batch, &samples);
+}
+
+pub fn main() -> I32 {
+    let w = writer_stdout();
+
+    let bi_a: Array<U32> = [];
+    let bi_b: Array<U32> = [];
+    bigint_init(&bi_a, &bi_b);
+    let bi_out: Array<U32> = []; let _ = buffer_append_zero_words(&bi_out, 512u32);
+    let bi_scr: Array<U32> = []; let _ = buffer_append_zero_words(&bi_scr, 768u32);
+    let bi_acc: Array<U64> = []; let _ = buffer_append_zero_u64s(&bi_acc, 128u32);
+
+    let gol_bytes: Array<U8> = [];
+    let gol_bits: Array<U64> = [];
+    gol_init(&gol_bytes, &gol_bits);
+    let gol_a: Array<U64> = []; let _ = buffer_append_zero_u64s(&gol_a, 1024u32);
+    let gol_b: Array<U64> = []; let _ = buffer_append_zero_u64s(&gol_b, 1024u32);
+
+    let spmv_rp: Array<U32> = [];
+    let spmv_cols: Array<U32> = [];
+    let spmv_vals: Array<U64> = [];
+    let spmv_x: Array<U64> = [];
+    spmv_init(&spmv_rp, &spmv_cols, &spmv_vals, &spmv_x);
+    let spmv_y: Array<U64> = []; let _ = buffer_append_zero_u64s(&spmv_y, 16384u32);
+
+    let bf_ins: Array<U64> = [];
+    let bf_qry: Array<U64> = [];
+    bloom_init(&bf_ins, &bf_qry);
+    let bf_bits: Array<U64> = []; let _ = buffer_append_zero_u64s(&bf_bits, 2048u32);
+
+    run_bigint(&w, "idiomatic", false, &bi_a, &bi_b, &bi_out, &bi_scr, &bi_acc);
+    run_bigint(&w, "optimized", true, &bi_a, &bi_b, &bi_out, &bi_scr, &bi_acc);
+    run_gol(&w, "idiomatic", false, &gol_bytes, &gol_bits, &gol_a, &gol_b);
+    run_gol(&w, "optimized", true, &gol_bytes, &gol_bits, &gol_a, &gol_b);
+    run_spmv(&w, "idiomatic", false, &spmv_rp, &spmv_cols, &spmv_vals, &spmv_x, &spmv_y);
+    run_spmv(&w, "optimized", true, &spmv_rp, &spmv_cols, &spmv_vals, &spmv_x, &spmv_y);
+    run_bloom(&w, "idiomatic", false, &bf_ins, &bf_qry, &bf_bits);
+    run_bloom(&w, "optimized", true, &bf_ins, &bf_qry, &bf_bits);
+    0
+}

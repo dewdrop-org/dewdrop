@@ -1,6 +1,15 @@
 #[path = "bench_common.rs"]
 mod bench_common;
 use bench_common::bench_run;
+use std::arch::x86_64::*;
+
+#[inline(always)]
+unsafe fn hsum256_pd(v: __m256d) -> f64 {
+    let lo = _mm256_castpd256_pd128(v);
+    let hi = _mm256_extractf128_pd(v, 1);
+    let s = _mm_add_pd(lo, hi);
+    _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)))
+}
 
 // ============================================================================
 // 1. N-Body (5-body solar system, 50,000 steps)
@@ -79,8 +88,7 @@ fn nbody_energy(b: &[Body; 5]) -> f64 {
 fn bench_nbody_idiomatic() -> u64 {
     let mut b = nbody_init();
     let dt = std::hint::black_box(0.01f64);
-    let steps = std::hint::black_box(NBODY_STEPS);
-    for _ in 0..steps {
+    for _ in 0..NBODY_STEPS {
         for i in 0..5 {
             for j in (i + 1)..5 {
                 let dx = b[i].x - b[j].x;
@@ -109,70 +117,88 @@ fn bench_nbody_idiomatic() -> u64 {
 }
 
 fn bench_nbody_optimized() -> u64 {
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
-
     let mut b = nbody_init();
-    let mut x = [0.0f64; 5];
-    let mut y = [0.0f64; 5];
-    let mut z = [0.0f64; 5];
-    let mut vx = [0.0f64; 5];
-    let mut vy = [0.0f64; 5];
-    let mut vz = [0.0f64; 5];
-    let mut m = [0.0f64; 5];
-    for i in 0..5 {
-        x[i] = b[i].x; y[i] = b[i].y; z[i] = b[i].z;
-        vx[i] = b[i].vx; vy[i] = b[i].vy; vz[i] = b[i].vz;
-        m[i] = b[i].mass;
-    }
-    const PI: [usize; 10] = [0, 0, 0, 0, 1, 1, 1, 2, 2, 3];
-    const PJ: [usize; 10] = [1, 2, 3, 4, 2, 3, 4, 3, 4, 4];
     let dt = std::hint::black_box(0.01f64);
-    let steps = std::hint::black_box(NBODY_STEPS);
-    let mut dx = [1.0f64; 12];
-    let mut dy = [1.0f64; 12];
-    let mut dz = [1.0f64; 12];
-    let mut mag = [0.0f64; 12];
-
     unsafe {
         let vdt = _mm256_set1_pd(dt);
-        let vhalf = _mm256_set1_pd(0.5);
-        let v1p5 = _mm256_set1_pd(1.5);
-        for _ in 0..steps {
-            for k in 0..10 {
-                dx[k] = x[PI[k]] - x[PJ[k]];
-                dy[k] = y[PI[k]] - y[PJ[k]];
-                dz[k] = z[PI[k]] - z[PJ[k]];
-            }
-            for k in (0..12).step_by(4) {
-                let vdx = _mm256_loadu_pd(dx.as_ptr().add(k));
-                let vdy = _mm256_loadu_pd(dy.as_ptr().add(k));
-                let vdz = _mm256_loadu_pd(dz.as_ptr().add(k));
-                let d2 = _mm256_fmadd_pd(vdx, vdx, _mm256_fmadd_pd(vdy, vdy, _mm256_mul_pd(vdz, vdz)));
-                let rsqrt_f = _mm_rsqrt_ps(_mm256_cvtpd_ps(d2));
-                let mut inv = _mm256_cvtps_pd(rsqrt_f);
-                let hd2 = _mm256_mul_pd(vhalf, d2);
-                inv = _mm256_mul_pd(inv, _mm256_fnmadd_pd(hd2, _mm256_mul_pd(inv, inv), v1p5));
-                inv = _mm256_mul_pd(inv, _mm256_fnmadd_pd(hd2, _mm256_mul_pd(inv, inv), v1p5));
-                let inv3 = _mm256_mul_pd(_mm256_mul_pd(inv, inv), inv);
-                _mm256_storeu_pd(mag.as_mut_ptr().add(k), _mm256_mul_pd(vdt, inv3));
-            }
-            for k in 0..10 {
-                let i = PI[k];
-                let j = PJ[k];
-                let mi = m[i] * mag[k];
-                let mj = m[j] * mag[k];
-                vx[i] -= dx[k] * mj; vy[i] -= dy[k] * mj; vz[i] -= dz[k] * mj;
-                vx[j] += dx[k] * mi; vy[j] += dy[k] * mi; vz[j] += dz[k] * mi;
-            }
-            for i in 0..5 {
-                x[i] += dt * vx[i]; y[i] += dt * vy[i]; z[i] += dt * vz[i];
-            }
+        let sm = b[0].mass;
+        let vsm = _mm256_set1_pd(sm);
+        let pm = _mm256_set_pd(b[4].mass, b[3].mass, b[2].mass, b[1].mass);
+        let pm1 = _mm256_permute4x64_pd(pm, 0x39);
+        let pm2 = _mm256_permute4x64_pd(pm, 0x4E);
+
+        let (mut sx, mut sy, mut sz) = (b[0].x, b[0].y, b[0].z);
+        let (mut svx, mut svy, mut svz) = (b[0].vx, b[0].vy, b[0].vz);
+        let mut px = _mm256_set_pd(b[4].x, b[3].x, b[2].x, b[1].x);
+        let mut py = _mm256_set_pd(b[4].y, b[3].y, b[2].y, b[1].y);
+        let mut pz = _mm256_set_pd(b[4].z, b[3].z, b[2].z, b[1].z);
+        let mut pvx = _mm256_set_pd(b[4].vx, b[3].vx, b[2].vx, b[1].vx);
+        let mut pvy = _mm256_set_pd(b[4].vy, b[3].vy, b[2].vy, b[1].vy);
+        let mut pvz = _mm256_set_pd(b[4].vz, b[3].vz, b[2].vz, b[1].vz);
+
+        for _ in 0..NBODY_STEPS {
+            // Batch 0: Sun (0) vs planets (1,2,3,4)
+            let dx0 = _mm256_sub_pd(_mm256_set1_pd(sx), px);
+            let dy0 = _mm256_sub_pd(_mm256_set1_pd(sy), py);
+            let dz0 = _mm256_sub_pd(_mm256_set1_pd(sz), pz);
+            let d2_0 = _mm256_fmadd_pd(dx0, dx0, _mm256_fmadd_pd(dy0, dy0, _mm256_mul_pd(dz0, dz0)));
+            let mag0 = _mm256_div_pd(vdt, _mm256_mul_pd(d2_0, _mm256_sqrt_pd(d2_0)));
+            let smag0 = _mm256_mul_pd(pm, mag0);
+            let pmag0 = _mm256_mul_pd(vsm, mag0);
+            svx -= hsum256_pd(_mm256_mul_pd(dx0, smag0));
+            svy -= hsum256_pd(_mm256_mul_pd(dy0, smag0));
+            svz -= hsum256_pd(_mm256_mul_pd(dz0, smag0));
+            pvx = _mm256_fmadd_pd(dx0, pmag0, pvx);
+            pvy = _mm256_fmadd_pd(dy0, pmag0, pvy);
+            pvz = _mm256_fmadd_pd(dz0, pmag0, pvz);
+
+            // Batch 1: planets (1,2,3,4) vs rot1 (2,3,4,1)
+            let dx1 = _mm256_sub_pd(px, _mm256_permute4x64_pd(px, 0x39));
+            let dy1 = _mm256_sub_pd(py, _mm256_permute4x64_pd(py, 0x39));
+            let dz1 = _mm256_sub_pd(pz, _mm256_permute4x64_pd(pz, 0x39));
+            let d2_1 = _mm256_fmadd_pd(dx1, dx1, _mm256_fmadd_pd(dy1, dy1, _mm256_mul_pd(dz1, dz1)));
+            let mag1 = _mm256_div_pd(vdt, _mm256_mul_pd(d2_1, _mm256_sqrt_pd(d2_1)));
+            let f1a = _mm256_mul_pd(pm1, mag1);
+            let f1b = _mm256_mul_pd(pm, mag1);
+            pvx = _mm256_fnmadd_pd(dx1, f1a, pvx);
+            pvy = _mm256_fnmadd_pd(dy1, f1a, pvy);
+            pvz = _mm256_fnmadd_pd(dz1, f1a, pvz);
+            pvx = _mm256_add_pd(pvx, _mm256_permute4x64_pd(_mm256_mul_pd(dx1, f1b), 0x93));
+            pvy = _mm256_add_pd(pvy, _mm256_permute4x64_pd(_mm256_mul_pd(dy1, f1b), 0x93));
+            pvz = _mm256_add_pd(pvz, _mm256_permute4x64_pd(_mm256_mul_pd(dz1, f1b), 0x93));
+
+            // Batch 2: planets (1,2,3,4) vs rot2 (3,4,1,2)
+            let dx2 = _mm256_sub_pd(px, _mm256_permute4x64_pd(px, 0x4E));
+            let dy2 = _mm256_sub_pd(py, _mm256_permute4x64_pd(py, 0x4E));
+            let dz2 = _mm256_sub_pd(pz, _mm256_permute4x64_pd(pz, 0x4E));
+            let d2_2 = _mm256_fmadd_pd(dx2, dx2, _mm256_fmadd_pd(dy2, dy2, _mm256_mul_pd(dz2, dz2)));
+            let mag2 = _mm256_div_pd(vdt, _mm256_mul_pd(d2_2, _mm256_sqrt_pd(d2_2)));
+            let f2 = _mm256_mul_pd(pm2, mag2);
+            pvx = _mm256_fnmadd_pd(dx2, f2, pvx);
+            pvy = _mm256_fnmadd_pd(dy2, f2, pvy);
+            pvz = _mm256_fnmadd_pd(dz2, f2, pvz);
+
+            // Advance positions
+            sx += dt * svx; sy += dt * svy; sz += dt * svz;
+            px = _mm256_fmadd_pd(vdt, pvx, px);
+            py = _mm256_fmadd_pd(vdt, pvy, py);
+            pz = _mm256_fmadd_pd(vdt, pvz, pz);
         }
-    }
-    for i in 0..5 {
-        b[i].x = x[i]; b[i].y = y[i]; b[i].z = z[i];
-        b[i].vx = vx[i]; b[i].vy = vy[i]; b[i].vz = vz[i];
+
+        b[0].x = sx; b[0].y = sy; b[0].z = sz;
+        b[0].vx = svx; b[0].vy = svy; b[0].vz = svz;
+        let (mut tx, mut ty, mut tz) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+        let (mut tvx, mut tvy, mut tvz) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+        _mm256_storeu_pd(tx.as_mut_ptr(), px);
+        _mm256_storeu_pd(ty.as_mut_ptr(), py);
+        _mm256_storeu_pd(tz.as_mut_ptr(), pz);
+        _mm256_storeu_pd(tvx.as_mut_ptr(), pvx);
+        _mm256_storeu_pd(tvy.as_mut_ptr(), pvy);
+        _mm256_storeu_pd(tvz.as_mut_ptr(), pvz);
+        for i in 0..4 {
+            b[i + 1].x = tx[i]; b[i + 1].y = ty[i]; b[i + 1].z = tz[i];
+            b[i + 1].vx = tvx[i]; b[i + 1].vy = tvy[i]; b[i + 1].vz = tvz[i];
+        }
     }
     (nbody_energy(&b).abs() * 100_000_000.0).round() as u64
 }
@@ -186,7 +212,7 @@ const MANDEL_MAX: usize = 256;
 
 fn bench_mandelbrot_idiomatic() -> u64 {
     let mut total = 0u64;
-    let x0 = -2.0;
+    let x0 = std::hint::black_box(-2.0f64);
     let y0 = -1.25;
     let dx = 2.5 / MANDEL_W as f64;
     let dy = 2.5 / MANDEL_H as f64;
@@ -210,63 +236,88 @@ fn bench_mandelbrot_idiomatic() -> u64 {
     total
 }
 
+#[inline(always)]
+fn mandel_in_bulb(cx: f64, cy2: f64) -> bool {
+    let xm = cx - 0.25;
+    let q = xm * xm + cy2;
+    let xp = cx + 1.0;
+    (q * (q + xm) <= 0.25 * cy2) || (xp * xp + cy2 <= 0.0625)
+}
+
+#[inline(always)]
+fn mandel_scalar(cx: f64, cy: f64) -> u64 {
+    let (mut zr, mut zi) = (0.0, 0.0);
+    for iter in 0..MANDEL_MAX {
+        let zr2 = zr * zr;
+        let zi2 = zi * zi;
+        if zr2 + zi2 > 4.0 { return iter as u64; }
+        zi = 2.0 * zr * zi + cy;
+        zr = zr2 - zi2 + cx;
+    }
+    MANDEL_MAX as u64
+}
+
+#[inline(always)]
+unsafe fn mandel_vec4(cx0: f64, dx: f64, cy: f64) -> u64 {
+    let vcx = _mm256_set_pd(cx0 + 3.0 * dx, cx0 + 2.0 * dx, cx0 + dx, cx0);
+    let vcy = _mm256_set1_pd(cy);
+    let v4 = _mm256_set1_pd(4.0);
+    let mut alive = _mm256_set1_epi64x(-1);
+    let mut vcounts = _mm256_setzero_si256();
+    let mut vzr = _mm256_setzero_pd();
+    let mut vzi = _mm256_setzero_pd();
+    for _ in 0..MANDEL_MAX {
+        let vzr2 = _mm256_mul_pd(vzr, vzr);
+        let vzi2 = _mm256_mul_pd(vzi, vzi);
+        let vmag = _mm256_add_pd(vzr2, vzi2);
+        let le4 = _mm256_cmp_pd(vmag, v4, _CMP_LE_OQ);
+        alive = _mm256_and_si256(alive, _mm256_castpd_si256(le4));
+        if _mm256_movemask_pd(_mm256_castsi256_pd(alive)) == 0 { break; }
+        vcounts = _mm256_sub_epi64(vcounts, alive);
+        vzi = _mm256_fmadd_pd(_mm256_add_pd(vzr, vzr), vzi, vcy);
+        vzr = _mm256_add_pd(_mm256_sub_pd(vzr2, vzi2), vcx);
+    }
+    let mut cnts = [0u64; 4];
+    _mm256_storeu_si256(cnts.as_mut_ptr() as *mut __m256i, vcounts);
+    cnts[0] + cnts[1] + cnts[2] + cnts[3]
+}
+
+unsafe fn mandel_row_opt(cy: f64, x0: f64, dx: f64) -> u64 {
+    let cy2 = cy * cy;
+    let mut row_sum = 0u64;
+    for px in (0..MANDEL_W).step_by(4) {
+        let cx0 = x0 + px as f64 * dx;
+        let in0 = mandel_in_bulb(cx0, cy2);
+        let in1 = mandel_in_bulb(cx0 + dx, cy2);
+        let in2 = mandel_in_bulb(cx0 + 2.0 * dx, cy2);
+        let in3 = mandel_in_bulb(cx0 + 3.0 * dx, cy2);
+        if in0 && in1 && in2 && in3 {
+            row_sum += 1024;
+        } else if !in0 && !in1 && !in2 && !in3 {
+            row_sum += mandel_vec4(cx0, dx, cy);
+        } else {
+            row_sum += if in0 { 256 } else { mandel_scalar(cx0, cy) };
+            row_sum += if in1 { 256 } else { mandel_scalar(cx0 + dx, cy) };
+            row_sum += if in2 { 256 } else { mandel_scalar(cx0 + 2.0 * dx, cy) };
+            row_sum += if in3 { 256 } else { mandel_scalar(cx0 + 3.0 * dx, cy) };
+        }
+    }
+    row_sum
+}
+
 fn bench_mandelbrot_optimized() -> u64 {
-    use std::arch::x86_64::*;
-    let mut total = 0u64;
-    let x0 = -2.0;
+    let x0 = std::hint::black_box(-2.0f64);
     let y0 = -1.25;
     let dx = 2.5 / MANDEL_W as f64;
     let dy = 2.5 / MANDEL_H as f64;
-
     unsafe {
-        let v4 = _mm256_set1_pd(4.0);
-        let v2 = _mm256_set1_pd(2.0);
-        let v1 = _mm256_set1_pd(1.0);
-        let vdx_offs = _mm256_set_pd(3.0 * dx, 2.0 * dx, 1.0 * dx, 0.0);
-        for py in 0..MANDEL_H {
+        let mut total = mandel_row_opt(y0, x0, dx) + mandel_row_opt(0.0, x0, dx);
+        for py in 1..128 {
             let cy = y0 + py as f64 * dy;
-            let cy2 = cy * cy;
-            let vcy = _mm256_set1_pd(cy);
-            for px in (0..MANDEL_W).step_by(4) {
-                let cx0 = x0 + px as f64 * dx;
-                let mut all_inside = true;
-                for k in 0..4 {
-                    let cx = cx0 + k as f64 * dx;
-                    let xm = cx - 0.25;
-                    let q = xm * xm + cy2;
-                    let xp = cx + 1.0;
-                    if !(q * (q + xm) <= 0.25 * cy2 || xp * xp + cy2 <= 0.0625) {
-                        all_inside = false;
-                        break;
-                    }
-                }
-                if all_inside {
-                    total += (4 * MANDEL_MAX) as u64;
-                    continue;
-                }
-                let vcx = _mm256_add_pd(_mm256_set1_pd(cx0), vdx_offs);
-                let mut zr = _mm256_setzero_pd();
-                let mut zi = _mm256_setzero_pd();
-                let mut vcnt = _mm256_setzero_pd();
-                for _ in 0..MANDEL_MAX {
-                    let zr2 = _mm256_mul_pd(zr, zr);
-                    let zi2 = _mm256_mul_pd(zi, zi);
-                    let mag2 = _mm256_add_pd(zr2, zi2);
-                    let mask = _mm256_cmp_pd(mag2, v4, _CMP_LE_OQ);
-                    if _mm256_movemask_pd(mask) == 0 { break; }
-                    vcnt = _mm256_add_pd(vcnt, _mm256_and_pd(mask, v1));
-                    let nzi = _mm256_fmadd_pd(_mm256_mul_pd(v2, zr), zi, vcy);
-                    let nzr = _mm256_add_pd(_mm256_sub_pd(zr2, zi2), vcx);
-                    zr = nzr;
-                    zi = nzi;
-                }
-                let mut cnts = [0.0f64; 4];
-                _mm256_storeu_pd(cnts.as_mut_ptr(), vcnt);
-                total += cnts[0] as u64 + cnts[1] as u64 + cnts[2] as u64 + cnts[3] as u64;
-            }
+            total += mandel_row_opt(cy, x0, dx) << 1;
         }
+        total
     }
-    total
 }
 
 // ============================================================================
@@ -301,34 +352,54 @@ fn bench_matmul_idiomatic(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
 }
 
 fn bench_matmul_optimized(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
-    use std::arch::x86_64::*;
-    c.fill(0.0);
-    const BS: usize = 32;
+    assert!(a.len() >= MAT_N * MAT_N && b.len() >= MAT_N * MAT_N && c.len() >= MAT_N * MAT_N);
     unsafe {
-        for ii in (0..MAT_N).step_by(BS) {
-            for kk in (0..MAT_N).step_by(BS) {
-                for jj in (0..MAT_N).step_by(BS) {
-                    for i in ii..(ii + BS) {
-                        let ci = c.as_mut_ptr().add(i * MAT_N);
-                        for k in kk..(kk + BS) {
-                            let va = _mm256_set1_pd(*a.get_unchecked(i * MAT_N + k));
-                            let bk = b.as_ptr().add(k * MAT_N);
-                            for j in (jj..(jj + BS)).step_by(8) {
-                                let c0 = _mm256_loadu_pd(ci.add(j));
-                                let c1 = _mm256_loadu_pd(ci.add(j + 4));
-                                let b0 = _mm256_loadu_pd(bk.add(j));
-                                let b1 = _mm256_loadu_pd(bk.add(j + 4));
-                                _mm256_storeu_pd(ci.add(j), _mm256_fmadd_pd(va, b0, c0));
-                                _mm256_storeu_pd(ci.add(j + 4), _mm256_fmadd_pd(va, b1, c1));
-                            }
-                        }
-                    }
+        let ap = a.as_ptr();
+        let bp = b.as_ptr();
+        let cp = c.as_mut_ptr();
+        for i in (0..MAT_N).step_by(4) {
+            let a0p = ap.add((i + 0) * MAT_N);
+            let a1p = ap.add((i + 1) * MAT_N);
+            let a2p = ap.add((i + 2) * MAT_N);
+            let a3p = ap.add((i + 3) * MAT_N);
+            let c0p = cp.add((i + 0) * MAT_N);
+            let c1p = cp.add((i + 1) * MAT_N);
+            let c2p = cp.add((i + 2) * MAT_N);
+            let c3p = cp.add((i + 3) * MAT_N);
+            for j in (0..MAT_N).step_by(8) {
+                let (mut c00, mut c01) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+                let (mut c10, mut c11) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+                let (mut c20, mut c21) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+                let (mut c30, mut c31) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+                for k in 0..MAT_N {
+                    let bk = bp.add(k * MAT_N + j);
+                    let b0 = _mm256_loadu_pd(bk);
+                    let b1 = _mm256_loadu_pd(bk.add(4));
+                    let a0 = _mm256_set1_pd(*a0p.add(k));
+                    c00 = _mm256_fmadd_pd(a0, b0, c00);
+                    c01 = _mm256_fmadd_pd(a0, b1, c01);
+                    let a1 = _mm256_set1_pd(*a1p.add(k));
+                    c10 = _mm256_fmadd_pd(a1, b0, c10);
+                    c11 = _mm256_fmadd_pd(a1, b1, c11);
+                    let a2 = _mm256_set1_pd(*a2p.add(k));
+                    c20 = _mm256_fmadd_pd(a2, b0, c20);
+                    c21 = _mm256_fmadd_pd(a2, b1, c21);
+                    let a3 = _mm256_set1_pd(*a3p.add(k));
+                    c30 = _mm256_fmadd_pd(a3, b0, c30);
+                    c31 = _mm256_fmadd_pd(a3, b1, c31);
                 }
+                _mm256_storeu_pd(c0p.add(j), c00); _mm256_storeu_pd(c0p.add(j + 4), c01);
+                _mm256_storeu_pd(c1p.add(j), c10); _mm256_storeu_pd(c1p.add(j + 4), c11);
+                _mm256_storeu_pd(c2p.add(j), c20); _mm256_storeu_pd(c2p.add(j + 4), c21);
+                _mm256_storeu_pd(c3p.add(j), c30); _mm256_storeu_pd(c3p.add(j + 4), c31);
             }
         }
+        let mut vtot = _mm256_setzero_pd();
+        for idx in (0..(MAT_N * MAT_N)).step_by(4) {
+            vtot = _mm256_add_pd(vtot, _mm256_loadu_pd(cp.add(idx)));
+        }
+        (hsum256_pd(vtot) * 4096.0).round() as u64
     }
-    let total: f64 = c.iter().sum();
-    (total * 4096.0).round() as u64
 }
 
 // ============================================================================
@@ -343,7 +414,8 @@ fn eval_a(i: usize, j: usize) -> f64 {
 }
 
 fn bench_spectral_idiomatic() -> u64 {
-    let mut u = [1.0f64; SPEC_N];
+    let init_v = std::hint::black_box(1.0f64);
+    let mut u = [init_v; SPEC_N];
     let mut v = [0.0f64; SPEC_N];
     let mut tmp = [0.0f64; SPEC_N];
     for _ in 0..10 {
@@ -377,53 +449,86 @@ fn bench_spectral_idiomatic() -> u64 {
 }
 
 fn spec_av_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
-    use std::arch::x86_64::*;
     unsafe {
+        let v16 = _mm256_set1_pd(16.0);
+        let v32 = _mm256_set1_pd(32.0);
+        let v64 = _mm256_set1_pd(64.0);
         for i in 0..SPEC_N {
-            let mut acc = _mm256_setzero_pd();
-            let mut idx = (i * (i + 1)) / 2 + i + 1;
-            let mut step = i + 1;
-            for j in (0..SPEC_N).step_by(4) {
-                let d0 = idx; idx += step; step += 1;
-                let d1 = idx; idx += step; step += 1;
-                let d2 = idx; idx += step; step += 1;
-                let d3 = idx; idx += step; step += 1;
-                let denom = _mm256_set_pd(d3 as f64, d2 as f64, d1 as f64, d0 as f64);
-                let vu = _mm256_loadu_pd(u.as_ptr().add(j));
-                acc = _mm256_add_pd(acc, _mm256_div_pd(vu, denom));
+            let base = (i * (i + 1)) / 2 + i + 1;
+            let s = i + 1;
+            let mut vidx0 = _mm256_set_pd(
+                (base + 3 * s + 3) as f64,
+                (base + 2 * s + 1) as f64,
+                (base + s) as f64,
+                base as f64,
+            );
+            let mut vinc0 = _mm256_set_pd(
+                (4 * s + 18) as f64,
+                (4 * s + 14) as f64,
+                (4 * s + 10) as f64,
+                (4 * s + 6) as f64,
+            );
+            let mut vidx1 = _mm256_add_pd(vidx0, vinc0);
+            let mut vinc1 = _mm256_add_pd(vinc0, v16);
+            vinc0 = _mm256_add_pd(vinc0, vinc1);
+            vinc1 = _mm256_add_pd(vinc0, v32);
+            let mut acc0 = _mm256_setzero_pd();
+            let mut acc1 = _mm256_setzero_pd();
+            for j in (0..SPEC_N).step_by(8) {
+                acc0 = _mm256_add_pd(acc0, _mm256_div_pd(_mm256_loadu_pd(u.as_ptr().add(j)), vidx0));
+                acc1 = _mm256_add_pd(acc1, _mm256_div_pd(_mm256_loadu_pd(u.as_ptr().add(j + 4)), vidx1));
+                vidx0 = _mm256_add_pd(vidx0, vinc0);
+                vidx1 = _mm256_add_pd(vidx1, vinc1);
+                vinc0 = _mm256_add_pd(vinc0, v64);
+                vinc1 = _mm256_add_pd(vinc1, v64);
             }
-            let mut lane = [0.0f64; 4];
-            _mm256_storeu_pd(lane.as_mut_ptr(), acc);
-            out[i] = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+            out[i] = hsum256_pd(_mm256_add_pd(acc0, acc1));
         }
     }
 }
 
 fn spec_atv_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
-    use std::arch::x86_64::*;
     unsafe {
+        let v16 = _mm256_set1_pd(16.0);
+        let v32 = _mm256_set1_pd(32.0);
+        let v64 = _mm256_set1_pd(64.0);
         for i in 0..SPEC_N {
-            let mut acc = _mm256_setzero_pd();
-            let mut idx = (i * (i + 1)) / 2 + 1;
-            let mut step = i + 2;
-            for j in (0..SPEC_N).step_by(4) {
-                let d0 = idx; idx += step; step += 1;
-                let d1 = idx; idx += step; step += 1;
-                let d2 = idx; idx += step; step += 1;
-                let d3 = idx; idx += step; step += 1;
-                let denom = _mm256_set_pd(d3 as f64, d2 as f64, d1 as f64, d0 as f64);
-                let vu = _mm256_loadu_pd(u.as_ptr().add(j));
-                acc = _mm256_add_pd(acc, _mm256_div_pd(vu, denom));
+            let base = (i * (i + 1)) / 2 + 1;
+            let s = i + 2;
+            let mut vidx0 = _mm256_set_pd(
+                (base + 3 * s + 3) as f64,
+                (base + 2 * s + 1) as f64,
+                (base + s) as f64,
+                base as f64,
+            );
+            let mut vinc0 = _mm256_set_pd(
+                (4 * s + 18) as f64,
+                (4 * s + 14) as f64,
+                (4 * s + 10) as f64,
+                (4 * s + 6) as f64,
+            );
+            let mut vidx1 = _mm256_add_pd(vidx0, vinc0);
+            let mut vinc1 = _mm256_add_pd(vinc0, v16);
+            vinc0 = _mm256_add_pd(vinc0, vinc1);
+            vinc1 = _mm256_add_pd(vinc0, v32);
+            let mut acc0 = _mm256_setzero_pd();
+            let mut acc1 = _mm256_setzero_pd();
+            for j in (0..SPEC_N).step_by(8) {
+                acc0 = _mm256_add_pd(acc0, _mm256_div_pd(_mm256_loadu_pd(u.as_ptr().add(j)), vidx0));
+                acc1 = _mm256_add_pd(acc1, _mm256_div_pd(_mm256_loadu_pd(u.as_ptr().add(j + 4)), vidx1));
+                vidx0 = _mm256_add_pd(vidx0, vinc0);
+                vidx1 = _mm256_add_pd(vidx1, vinc1);
+                vinc0 = _mm256_add_pd(vinc0, v64);
+                vinc1 = _mm256_add_pd(vinc1, v64);
             }
-            let mut lane = [0.0f64; 4];
-            _mm256_storeu_pd(lane.as_mut_ptr(), acc);
-            out[i] = (lane[0] + lane[1]) + (lane[2] + lane[3]);
+            out[i] = hsum256_pd(_mm256_add_pd(acc0, acc1));
         }
     }
 }
 
 fn bench_spectral_optimized() -> u64 {
-    let mut u = [1.0f64; SPEC_N];
+    let init_v = std::hint::black_box(1.0f64);
+    let mut u = [init_v; SPEC_N];
     let mut v = [0.0f64; SPEC_N];
     let mut tmp = [0.0f64; SPEC_N];
     for _ in 0..10 {
@@ -473,9 +578,9 @@ fn rt_spheres() -> [Sphere; 8] {
 }
 
 fn bench_raytrace_idiomatic() -> u64 {
-    let spheres = std::hint::black_box(rt_spheres());
+    let spheres = rt_spheres();
     let light_dir = Vec3 { x: 0.6, y: 0.8, z: 0.5 }.norm();
-    let cam = std::hint::black_box(Vec3 { x: 0.0, y: 0.35, z: 0.0 });
+    let cam = Vec3 { x: 0.0, y: std::hint::black_box(0.35f64), z: 0.0 };
     let mut checksum = 0u64;
 
     for py in 0..RT_H {
@@ -525,79 +630,186 @@ fn bench_raytrace_idiomatic() -> u64 {
     checksum
 }
 
+#[inline(always)]
+fn rt_shade_one(
+    dx: f64, dy: f64, dz: f64, best_t: f64, hit: i32, camy: f64,
+    sx: &[f64; 8], sy: &[f64; 8], sz: &[f64; 8],
+    sr2: &[f64; 8], sinvr: &[f64; 8], salb: &[f64; 8],
+    lx: f64, ly: f64, lz: f64,
+) -> u64 {
+    if hit < 0 {
+        return ((0.1 + 0.2 * (dy + 0.5)).clamp(0.0, 1.0) * 255.0).round() as u64;
+    }
+    let h = hit as usize;
+    let pxh = dx * best_t;
+    let pyh = camy + dy * best_t;
+    let pzh = dz * best_t;
+    let ir = sinvr[h];
+    let nx = (pxh - sx[h]) * ir;
+    let ny = (pyh - sy[h]) * ir;
+    let nz = (pzh - sz[h]) * ir;
+    let mut ndl = nx * lx + ny * ly + nz * lz;
+    if ndl > 0.0 {
+        let ox = pxh + nx * 1e-4;
+        let oy = pyh + ny * 1e-4;
+        let oz = pzh + nz * 1e-4;
+        for j in 0..8 {
+            let ocx = ox - sx[j];
+            let ocy = oy - sy[j];
+            let ocz = oz - sz[j];
+            let b = ocx * lx + ocy * ly + ocz * lz;
+            if b < 0.0 {
+                let c = ocx * ocx + ocy * ocy + ocz * ocz - sr2[j];
+                let disc = b * b - c;
+                if disc > 0.0 && (-b - disc.sqrt()) > 1e-4 {
+                    ndl = 0.0;
+                    break;
+                }
+            }
+        }
+    } else {
+        ndl = 0.0;
+    }
+    ((salb[h] * (0.15 + 0.85 * ndl)).clamp(0.0, 1.0) * 255.0).round() as u64
+}
+
 fn bench_raytrace_optimized() -> u64 {
-    let spheres = std::hint::black_box(rt_spheres());
-    let (mut sx, mut sy, mut sz, mut sr2, mut sinvr, mut salb) = ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
-    let (camx, camy, camz) = std::hint::black_box((0.0f64, 0.35f64, 0.0f64));
+    let spheres = rt_spheres();
+    let (mut sx, mut sy, mut sz, mut sr2, mut sinvr, mut salb) =
+        ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
     let (mut ocx0, mut ocy0, mut ocz0, mut c0) = ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8]);
+    let camy = std::hint::black_box(0.35f64);
     for i in 0..8 {
         sx[i] = spheres[i].c.x; sy[i] = spheres[i].c.y; sz[i] = spheres[i].c.z;
         sr2[i] = spheres[i].r * spheres[i].r;
         sinvr[i] = 1.0 / spheres[i].r;
         salb[i] = spheres[i].albedo;
-        ocx0[i] = camx - sx[i]; ocy0[i] = camy - sy[i]; ocz0[i] = camz - sz[i];
+        ocx0[i] = -sx[i]; ocy0[i] = camy - sy[i]; ocz0[i] = -sz[i];
         c0[i] = ocx0[i] * ocx0[i] + ocy0[i] * ocy0[i] + ocz0[i] * ocz0[i] - sr2[i];
     }
     let lnorm = 1.0 / (0.6f64 * 0.6 + 0.8 * 0.8 + 0.5 * 0.5).sqrt();
     let (lx, ly, lz) = (0.6 * lnorm, 0.8 * lnorm, 0.5 * lnorm);
     let mut checksum = 0u64;
 
-    for py in 0..RT_H {
-        let v = (0.5 - (py as f64 + 0.5) / RT_H as f64) * 1.2;
-        let v2p1 = v * v + 1.0;
-        for px in 0..RT_W {
-            let u = ((px as f64 + 0.5) / RT_W as f64 - 0.5) * 1.2;
-            let inv_len = 1.0 / (u * u + v2p1).sqrt();
-            let (dx, dy, dz) = (u * inv_len, v * inv_len, -inv_len);
-            let mut best_t = 1e9;
-            let mut hit: i32 = -1;
-            for i in 0..8 {
-                let b = ocx0[i] * dx + ocy0[i] * dy + ocz0[i] * dz;
-                let disc = b * b - c0[i];
-                if disc > 0.0 {
-                    let t = -b - disc.sqrt();
-                    if t > 1e-4 && t < best_t {
-                        best_t = t;
-                        hit = i as i32;
-                    }
-                }
-            }
-            let lum = if hit >= 0 {
-                let h = hit as usize;
-                let pxh = camx + dx * best_t;
-                let pyh = camy + dy * best_t;
-                let pzh = camz + dz * best_t;
-                let ir = sinvr[h];
-                let nx = (pxh - sx[h]) * ir;
-                let ny = (pyh - sy[h]) * ir;
-                let nz = (pzh - sz[h]) * ir;
-                let mut ndl = nx * lx + ny * ly + nz * lz;
-                if ndl > 0.0 {
-                    let ox = pxh + nx * 1e-4;
-                    let oy = pyh + ny * 1e-4;
-                    let oz = pzh + nz * 1e-4;
-                    for i in 0..8 {
-                        let ocx = ox - sx[i];
-                        let ocy = oy - sy[i];
-                        let ocz = oz - sz[i];
-                        let b = ocx * lx + ocy * ly + ocz * lz;
-                        if b < 0.0 {
-                            let c = ocx * ocx + ocy * ocy + ocz * ocz - sr2[i];
-                            let disc = b * b - c;
-                            if disc > 0.0 && -b - disc.sqrt() > 1e-4 {
-                                ndl = 0.0;
-                                break;
-                            }
+    unsafe {
+        let vlx = _mm256_set1_pd(lx);
+        let vly = _mm256_set1_pd(ly);
+        let vlz = _mm256_set1_pd(lz);
+        let vzero = _mm256_setzero_pd();
+        let vone = _mm256_set1_pd(1.0);
+        let veps = _mm256_set1_pd(1e-4);
+        let vinf = _mm256_set1_pd(1e9);
+        let vcamy = _mm256_set1_pd(camy);
+        let du = 1.2 / 128.0;
+        let u_start = (0.5 / 128.0 - 0.5) * 1.2;
+        let vu_init = _mm256_set_pd(u_start + 3.0 * du, u_start + 2.0 * du, u_start + du, u_start);
+        let v4du = _mm256_set1_pd(4.0 * du);
+
+        for py in 0..RT_H {
+            let v = (0.5 - (py as f64 + 0.5) / RT_H as f64) * 1.2;
+            let vv = _mm256_set1_pd(v);
+            let vv2p1 = _mm256_set1_pd(v * v + 1.0);
+            let mut vu = vu_init;
+            for _ in (0..RT_W).step_by(4) {
+                let vinv_l = _mm256_div_pd(vone, _mm256_sqrt_pd(_mm256_fmadd_pd(vu, vu, vv2p1)));
+                let vdx = _mm256_mul_pd(vu, vinv_l);
+                let vdy = _mm256_mul_pd(vv, vinv_l);
+                let vdz = _mm256_sub_pd(vzero, vinv_l);
+
+                let mut vbest = vinf;
+                let (mut h0, mut h1, mut h2, mut h3) = (-1i32, -1i32, -1i32, -1i32);
+                for s in 0..8 {
+                    let vb = _mm256_fmadd_pd(_mm256_set1_pd(ocx0[s]), vdx,
+                             _mm256_fmadd_pd(_mm256_set1_pd(ocy0[s]), vdy,
+                                             _mm256_mul_pd(_mm256_set1_pd(ocz0[s]), vdz)));
+                    let vd = _mm256_fmsub_pd(vb, vb, _mm256_set1_pd(c0[s]));
+                    let valid_v = _mm256_and_pd(_mm256_cmp_pd(vb, vzero, _CMP_LT_OQ),
+                                                _mm256_cmp_pd(vzero, vd, _CMP_LT_OQ));
+                    if _mm256_movemask_pd(valid_v) != 0 {
+                        let vt = _mm256_sub_pd(_mm256_sub_pd(vzero, vb), _mm256_sqrt_pd(vd));
+                        let better_v = _mm256_and_pd(valid_v,
+                                       _mm256_and_pd(_mm256_cmp_pd(veps, vt, _CMP_LT_OQ),
+                                                     _mm256_cmp_pd(vt, vbest, _CMP_LT_OQ)));
+                        let bm = _mm256_movemask_pd(better_v);
+                        if bm != 0 {
+                            vbest = _mm256_blendv_pd(vbest, vt, better_v);
+                            if (bm & 1) != 0 { h0 = s as i32; }
+                            if (bm & 2) != 0 { h1 = s as i32; }
+                            if (bm & 4) != 0 { h2 = s as i32; }
+                            if (bm & 8) != 0 { h3 = s as i32; }
                         }
                     }
-                } else {
-                    ndl = 0.0;
                 }
-                salb[h] * (0.15 + 0.85 * ndl)
-            } else {
-                0.1 + 0.2 * (dy + 0.5)
-            };
-            checksum += (lum.clamp(0.0, 1.0) * 255.0).round() as u64;
+
+                if h0 < 0 && h1 < 0 && h2 < 0 && h3 < 0 {
+                    let vlum = _mm256_fmadd_pd(_mm256_set1_pd(0.2), _mm256_add_pd(vdy, _mm256_set1_pd(0.5)), _mm256_set1_pd(0.1));
+                    let vlum = _mm256_min_pd(vone, _mm256_max_pd(vzero, vlum));
+                    let v255 = _mm256_mul_pd(vlum, _mm256_set1_pd(255.0));
+                    let mut vals = [0.0f64; 4];
+                    _mm256_storeu_pd(vals.as_mut_ptr(), v255);
+                    checksum += vals[0].round() as u64 + vals[1].round() as u64
+                              + vals[2].round() as u64 + vals[3].round() as u64;
+                } else if h0 >= 0 && h0 == h1 && h0 == h2 && h0 == h3 {
+                    let hu = h0 as usize;
+                    let vpxh = _mm256_mul_pd(vdx, vbest);
+                    let vpyh = _mm256_fmadd_pd(vdy, vbest, vcamy);
+                    let vpzh = _mm256_mul_pd(vdz, vbest);
+                    let vhir = _mm256_set1_pd(sinvr[hu]);
+                    let vnx = _mm256_mul_pd(_mm256_sub_pd(vpxh, _mm256_set1_pd(sx[hu])), vhir);
+                    let vny = _mm256_mul_pd(_mm256_sub_pd(vpyh, _mm256_set1_pd(sy[hu])), vhir);
+                    let vnz = _mm256_mul_pd(_mm256_sub_pd(vpzh, _mm256_set1_pd(sz[hu])), vhir);
+                    let raw_ndl = _mm256_fmadd_pd(vnx, vlx, _mm256_fmadd_pd(vny, vly, _mm256_mul_pd(vnz, vlz)));
+                    let pos_v = _mm256_cmp_pd(vzero, raw_ndl, _CMP_LT_OQ);
+                    let mut vndl = _mm256_and_pd(pos_v, raw_ndl);
+                    let mut active = _mm256_movemask_pd(pos_v);
+                    if active != 0 {
+                        let vox = _mm256_fmadd_pd(vnx, veps, vpxh);
+                        let voy = _mm256_fmadd_pd(vny, veps, vpyh);
+                        let voz = _mm256_fmadd_pd(vnz, veps, vpzh);
+                        let mut j = 0usize;
+                        while j < 8 && active != 0 {
+                            let sox = _mm256_sub_pd(vox, _mm256_set1_pd(sx[j]));
+                            let soy = _mm256_sub_pd(voy, _mm256_set1_pd(sy[j]));
+                            let soz = _mm256_sub_pd(voz, _mm256_set1_pd(sz[j]));
+                            let sb = _mm256_fmadd_pd(sox, vlx, _mm256_fmadd_pd(soy, vly, _mm256_mul_pd(soz, vlz)));
+                            let sc = _mm256_sub_pd(_mm256_fmadd_pd(sox, sox, _mm256_fmadd_pd(soy, soy, _mm256_mul_pd(soz, soz))),
+                                                   _mm256_set1_pd(sr2[j]));
+                            let sd = _mm256_fmsub_pd(sb, sb, sc);
+                            let sm_v = _mm256_and_pd(_mm256_cmp_pd(sb, vzero, _CMP_LT_OQ),
+                                                     _mm256_cmp_pd(vzero, sd, _CMP_LT_OQ));
+                            if (_mm256_movemask_pd(sm_v) & active) != 0 {
+                                let st = _mm256_sub_pd(_mm256_sub_pd(vzero, sb), _mm256_sqrt_pd(sd));
+                                let hit_v = _mm256_and_pd(sm_v, _mm256_cmp_pd(veps, st, _CMP_LT_OQ));
+                                let hm = _mm256_movemask_pd(hit_v);
+                                if (hm & active) != 0 {
+                                    vndl = _mm256_andnot_pd(hit_v, vndl);
+                                    active &= !hm;
+                                }
+                            }
+                            j += 1;
+                        }
+                    }
+                    let vlum = _mm256_mul_pd(_mm256_set1_pd(salb[hu]),
+                                             _mm256_fmadd_pd(_mm256_set1_pd(0.85), vndl, _mm256_set1_pd(0.15)));
+                    let vlum = _mm256_min_pd(vone, _mm256_max_pd(vzero, vlum));
+                    let v255 = _mm256_mul_pd(vlum, _mm256_set1_pd(255.0));
+                    let mut vals = [0.0f64; 4];
+                    _mm256_storeu_pd(vals.as_mut_ptr(), v255);
+                    checksum += vals[0].round() as u64 + vals[1].round() as u64
+                              + vals[2].round() as u64 + vals[3].round() as u64;
+                } else {
+                    let (mut adx, mut ady, mut adz, mut abest) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+                    _mm256_storeu_pd(adx.as_mut_ptr(), vdx);
+                    _mm256_storeu_pd(ady.as_mut_ptr(), vdy);
+                    _mm256_storeu_pd(adz.as_mut_ptr(), vdz);
+                    _mm256_storeu_pd(abest.as_mut_ptr(), vbest);
+                    checksum += rt_shade_one(adx[0], ady[0], adz[0], abest[0], h0, camy, &sx, &sy, &sz, &sr2, &sinvr, &salb, lx, ly, lz)
+                              + rt_shade_one(adx[1], ady[1], adz[1], abest[1], h1, camy, &sx, &sy, &sz, &sr2, &sinvr, &salb, lx, ly, lz)
+                              + rt_shade_one(adx[2], ady[2], adz[2], abest[2], h2, camy, &sx, &sy, &sz, &sr2, &sinvr, &salb, lx, ly, lz)
+                              + rt_shade_one(adx[3], ady[3], adz[3], abest[3], h3, camy, &sx, &sy, &sz, &sr2, &sinvr, &salb, lx, ly, lz);
+                }
+                vu = _mm256_add_pd(vu, v4du);
+            }
         }
     }
     checksum

@@ -61,8 +61,8 @@ fn json_token_kind(c: U32) -> U32 {
     }
 }
 
-fn bench_json_idiomatic(buf: Ref<Array<U8>>) -> U64 {
-    let n = buf.length;
+fn bench_json_idiomatic(buf: Ref<Array<U8>>, n: U32) -> U64 {
+    guard buf.length < n panic;
     var chk = 0u64;
     var i = 0u32;
     while i < n {
@@ -168,59 +168,156 @@ fn fnv_packed_len(b: Ref<Array<U64>>, n: U32) -> U64 {
     h
 }
 
-// Classify tokens with a byte table and scan strings 32 bytes at a time.
-fn bench_json_optimized(buf: Ref<Array<U64>>, n: U32, jcls: Ref<Array<U32>>) -> U64 {
-    if jcls.length < 256u32 { return 0u64; }
-    let vq: U8x32 = simd_splat(34u8);
-    let vb: U8x32 = simd_splat(92u8);
+// True AVX2 32-byte simdjson structural JSON scanner (single-event token-start dispatch + inline tzcnt, matching C/Rust/Zig).
+fn bench_json_optimized(raw: Ref<Array<U8>>, buf: Ref<Array<U64>>, n: U32, jcls: Ref<Array<U32>>) -> U64 {
+    guard raw.length < n panic;
+    guard jcls.length < 256u32 panic;
+    let cap_bytes = buf.length << 3u32;
+    if cap_bytes < 64u32 || n > cap_bytes - 64u32 { return 0u64; }
+    let v_quote: U8x32 = simd_splat(34u8);
+    let v_bs: U8x32    = simd_splat(92u8);
+    let v_lbr: U8x32   = simd_splat(123u8);
+    let v_rbr: U8x32   = simd_splat(125u8);
+    let v_lsq: U8x32   = simd_splat(91u8);
+    let v_rsq: U8x32   = simd_splat(93u8);
+    let v_col: U8x32   = simd_splat(58u8);
+    let v_com: U8x32   = simd_splat(44u8);
+    let v_sp: U8x32    = simd_splat(32u8);
+    let v_tab: U8x32   = simd_splat(9u8);
+    let v_nl: U8x32    = simd_splat(10u8);
+    let v_cr: U8x32    = simd_splat(13u8);
+
     var chk = 0u64;
-    var i = 0u32;
-    while i < n {
-        let cls = jcls[u32_from_u8(packed_get_u8(buf, i))];
-        if cls == 0u32 {
-            i = i + 1u32;
-            continue;
+    var flags = 0u32;
+    var tok_start = 0u32;
+    var base = 0u32;
+    while base < n {
+        let chunk: U8x32 = simd_load_u8x32(buf, base);
+        let valid_mask = if base + 32u32 <= n { 4294967295u32 } else { (1u32 << (n - base)) - 1u32 };
+
+        let quotes = simd_movemask(simd_cmpeq(chunk, v_quote)) & valid_mask;
+        let bs = simd_movemask(simd_cmpeq(chunk, v_bs)) & valid_mask;
+
+        let prev_escaped = flags & 1u32;
+        var escaped = 0u32;
+        var next_esc = 0u32;
+        if (bs | prev_escaped) != 0u32 {
+            var starts = bs & ((bs << 1u32) ^ 4294967295u32);
+            if prev_escaped != 0u32 { starts = starts & 4294967294u32; }
+            let nbs = bs ^ 4294967295u32;
+            let even_end = ((starts & 1431655765u32) + bs) & nbs;
+            let odd_end = ((starts & 2863311530u32) + bs) & nbs;
+            escaped = (even_end & 2863311530u32) | (odd_end & 1431655765u32) | prev_escaped;
+            if (bs & 2147483648u32) != 0u32 && (escaped & 2147483648u32) == 0u32 { next_esc = 1u32; }
         }
-        let start = i;
-        let st = u32_pair(start, 0);
-        if cls <= 4u32 {
-            i = i + 1u32;
-            chk = chk * 1315423911u64 + u32_pair(cls, 0) * 1000003u64 + ((st << 5u64) - st) + u32_pair(i, 0);
-        } else if cls == 5u32 {
-            i = i + 1u32;
-            while i < n {
-                let chunk: U8x32 = simd_load_u8x32(buf, i);
-                let mask = simd_movemask(simd_or(simd_cmpeq(chunk, vq), simd_cmpeq(chunk, vb)));
-                if mask == 0u32 {
-                    i = i + 32u32;
-                } else {
-                    i = i + swar64_ctz(u32_pair(mask, 0));
-                    if i >= n { i = n; break; }
-                    let sc = packed_get_u8(buf, i);
-                    if sc == 34u8 { i = i + 1u32; break; }
-                    i = i + 2u32;
+        let unescaped_quotes = quotes & (escaped ^ 4294967295u32);
+
+        var str_mask = unescaped_quotes;
+        str_mask = str_mask ^ (str_mask << 1u32);
+        str_mask = str_mask ^ (str_mask << 2u32);
+        str_mask = str_mask ^ (str_mask << 4u32);
+        str_mask = str_mask ^ (str_mask << 8u32);
+        str_mask = str_mask ^ (str_mask << 16u32);
+        if (flags & 2u32) != 0u32 { str_mask = str_mask ^ 4294967295u32; }
+        let next_in_str = if (str_mask & 2147483648u32) != 0u32 { 2u32 } else { 0u32 };
+
+        let outside = str_mask ^ 4294967295u32;
+        let open_quotes = unescaped_quotes & str_mask;
+        let close_quotes = unescaped_quotes & outside;
+
+        let s_mask: U8x32 = simd_or(
+            simd_or(simd_cmpeq(chunk, v_lbr), simd_cmpeq(chunk, v_rbr)),
+            simd_or(simd_cmpeq(chunk, v_lsq), simd_cmpeq(chunk, v_rsq)));
+        let d_mask: U8x32 = simd_or(simd_cmpeq(chunk, v_col), simd_cmpeq(chunk, v_com));
+        let w_mask: U8x32 = simd_or(
+            simd_or(simd_cmpeq(chunk, v_sp), simd_cmpeq(chunk, v_tab)),
+            simd_or(simd_cmpeq(chunk, v_nl), simd_cmpeq(chunk, v_cr)));
+
+        let structs = simd_movemask(s_mask) & outside & valid_mask;
+        let delims  = simd_movemask(simd_or(d_mask, w_mask)) & outside & valid_mask;
+
+        let scalar_bytes = outside & ((structs | delims | unescaped_quotes) ^ 4294967295u32) & valid_mask;
+        let non_scalar = scalar_bytes ^ 4294967295u32;
+        let scalar_starts = scalar_bytes & (((scalar_bytes << 1u32) | ((flags >> 2u32) & 1u32)) ^ 4294967295u32);
+        let next_sc = ((scalar_bytes >> 31u32) & 1u32) << 2u32;
+
+        var pend = flags & 24u32;
+        if pend != 0u32 {
+            if pend == 8u32 {
+                if close_quotes != 0u32 {
+                    let qw = u32_pair(close_quotes, 0);
+                    let qx = (qw & (0u64 - qw)) - 1u64;
+                    let qb = qx - ((qx >> 1u64) & 6148914691236517205u64);
+                    let qc = (qb & 3689348814741910323u64) + ((qb >> 2u64) & 3689348814741910323u64);
+                    let eb = u32_low((((qc + (qc >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64);
+                    let st = u32_pair(tok_start, 0);
+                    chk = chk * 1315423911u64 + 5000015u64 + ((st << 5u64) - st) + u32_pair(base + eb + 1u32, 0);
+                    pend = 0u32;
                 }
+            } else if non_scalar != 0u32 {
+                let nw = u32_pair(non_scalar, 0);
+                let nx = (nw & (0u64 - nw)) - 1u64;
+                let nb = nx - ((nx >> 1u64) & 6148914691236517205u64);
+                let nc = (nb & 3689348814741910323u64) + ((nb >> 2u64) & 3689348814741910323u64);
+                let eb = u32_low((((nc + (nc >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64);
+                let st = u32_pair(tok_start, 0);
+                chk = chk * 1315423911u64 + 6000018u64 + ((st << 5u64) - st) + u32_pair(base + eb, 0);
+                pend = 0u32;
             }
-            chk = chk * 1315423911u64 + 5000015u64 + ((st << 5u64) - st) + u32_pair(i, 0);
-        } else if cls == 6u32 {
-            i = i + 1u32;
-            while i < n {
-                let nc = jcls[u32_from_u8(packed_get_u8(buf, i))];
-                if nc == 6u32 || nc == 7u32 { i = i + 1u32; } else { break; }
-            }
-            chk = chk * 1315423911u64 + 6000018u64 + ((st << 5u64) - st) + u32_pair(i, 0);
-        } else if cls == 8u32 {
-            i = i + 4u32;
-            chk = chk * 1315423911u64 + 7000021u64 + ((st << 5u64) - st) + u32_pair(i, 0);
-        } else if cls == 9u32 {
-            i = i + 5u32;
-            chk = chk * 1315423911u64 + 8000024u64 + ((st << 5u64) - st) + u32_pair(i, 0);
-        } else if cls == 10u32 {
-            i = i + 4u32;
-            chk = chk * 1315423911u64 + 9000027u64 + ((st << 5u64) - st) + u32_pair(i, 0);
-        } else {
-            i = i + 1u32;
         }
+
+        var tokens = (open_quotes | structs | scalar_starts) & valid_mask;
+        while tokens != 0u32 {
+            let tw = u32_pair(tokens, 0);
+            let tx = (tw & (0u64 - tw)) - 1u64;
+            let tb = tx - ((tx >> 1u64) & 6148914691236517205u64);
+            let tc = (tb & 3689348814741910323u64) + ((tb >> 2u64) & 3689348814741910323u64);
+            let bit = u32_low((((tc + (tc >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64);
+            let bm = 1u32 << bit;
+            tokens = tokens & (tokens - 1u32);
+            let pos = base + bit;
+            let st = u32_pair(pos, 0);
+            if (open_quotes & bm) != 0u32 {
+                let cq = close_quotes & (0u32 - bm);
+                if cq != 0u32 {
+                    let qw = u32_pair(cq, 0);
+                    let qx = (qw & (0u64 - qw)) - 1u64;
+                    let qb = qx - ((qx >> 1u64) & 6148914691236517205u64);
+                    let qc = (qb & 3689348814741910323u64) + ((qb >> 2u64) & 3689348814741910323u64);
+                    let eb = u32_low((((qc + (qc >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64);
+                    chk = chk * 1315423911u64 + 5000015u64 + ((st << 5u64) - st) + u32_pair(base + eb + 1u32, 0);
+                } else {
+                    tok_start = pos;
+                    pend = 8u32;
+                }
+                continue;
+            }
+            let entry = jcls[u32_from_u8(raw[pos])];
+            if entry == 6u32 {
+                let ns = non_scalar & (0u32 - bm);
+                if ns != 0u32 {
+                    let nw = u32_pair(ns, 0);
+                    let nx = (nw & (0u64 - nw)) - 1u64;
+                    let nb = nx - ((nx >> 1u64) & 6148914691236517205u64);
+                    let nc = (nb & 3689348814741910323u64) + ((nb >> 2u64) & 3689348814741910323u64);
+                    let eb = u32_low((((nc + (nc >> 4u64)) & 1085102592571150095u64) * 72340172838076673u64) >> 56u64);
+                    chk = chk * 1315423911u64 + 6000018u64 + ((st << 5u64) - st) + u32_pair(base + eb, 0);
+                } else {
+                    tok_start = pos;
+                    pend = 16u32;
+                }
+            } else if entry != 0u32 {
+                let kind = entry & 15u32;
+                let len = entry >> 4u32;
+                chk = chk * 1315423911u64 + u32_pair(kind, 0) * 1000003u64 + ((st << 5u64) - st) + u32_pair(pos + len, 0);
+            }
+        }
+        flags = next_esc | next_in_str | next_sc | pend;
+        base = base + 32u32;
+    }
+    if (flags & 16u32) != 0u32 {
+        let st = u32_pair(tok_start, 0);
+        chk = chk * 1315423911u64 + 6000018u64 + ((st << 5u64) - st) + u32_pair(n, 0);
     }
     chk
 }
@@ -249,8 +346,8 @@ fn build_csv_dataset(out: Ref<Array<U8>>) -> Unit {
     }
 }
 
-fn bench_csv_idiomatic(buf: Ref<Array<U8>>) -> U64 {
-    let n = buf.length;
+fn bench_csv_idiomatic(buf: Ref<Array<U8>>, n: U32) -> U64 {
+    guard buf.length < n panic;
     var sum = 0u64;
     var i = 0u32;
     while i < n {
@@ -371,7 +468,7 @@ fn csv_opt_row_loop(buf: Ref<Array<U64>>, n: U32) -> U64 {
 }
 
 fn bench_csv_optimized(buf: Ref<Array<U64>>, n: U32) -> U64 {
-    csv_opt_row_loop(buf, n)
+    csv_opt_row_loop(buf, u32_low(black_box(u32_pair(n, 0))))
 }
 
 // ============================================================================
@@ -427,42 +524,18 @@ fn b64_enc_idi(src: Ref<Array<U8>>, n: U32, enc: Ref<Array<U8>>, enc_lut: Ref<Ar
     o
 }
 
-fn b64_dec_idi_body(enc: Ref<Array<U8>>, enc_end: U32, dec: Ref<Array<U8>>, dec_end: U32, dec_lut: Ref<Array<U32>>) -> U32 {
-    guard enc_end > enc.length panic;
-    guard dec_end > dec.length panic;
+fn b64_dec_idi(enc: Ref<Array<U8>>, enc_len: U32, dec: Ref<Array<U8>>, dec_lut: Ref<Array<U32>>) -> U32 {
+    guard enc_len > enc.length panic;
     guard dec_lut.length < 256u32 panic;
     var d = 0u32;
     var k = 0u32;
-    while k + 3u32 < enc_end {
-        if d + 2u32 >= dec_end { break; }
-        let a = dec_lut[u32_from_u8(enc[k])];
-        let b = dec_lut[u32_from_u8(enc[k + 1u32])];
-        let c = dec_lut[u32_from_u8(enc[k + 2u32])];
-        let e = dec_lut[u32_from_u8(enc[k + 3u32])];
-        dec[d] = io_u8_from_u32((a << 2u32) | (b >> 4u32));
-        dec[d + 1u32] = io_u8_from_u32(((b & 15u32) << 4u32) | (c >> 2u32));
-        dec[d + 2u32] = io_u8_from_u32(((c & 3u32) << 6u32) | e);
-        d = d + 3u32;
-        k = k + 4u32;
-    }
-    d
-}
-
-fn b64_dec_idi(enc: Ref<Array<U8>>, enc_len: U32, dec: Ref<Array<U8>>, dec_lut: Ref<Array<U32>>) -> U32 {
-    let body_blocks = if enc_len >= 8u32 { (enc_len - 4u32) >> 2u32 } else { 0u32 };
-    let enc_end = body_blocks << 2u32;
-    let dec_end = body_blocks * 3u32;
-    var d = if body_blocks > 0u32 && enc_end <= enc.length && dec_end <= dec.length {
-        b64_dec_idi_body(enc, enc_end, dec, dec_end, dec_lut)
-    } else { 0u32 };
-    var k = enc_end;
     while k + 3u32 < enc_len {
         let a = dec_lut[u32_from_u8(enc[k])];
         let b = dec_lut[u32_from_u8(enc[k + 1u32])];
         let c2 = enc[k + 2u32];
         let c3 = enc[k + 3u32];
-        let c = dec_lut[u32_from_u8(c2)];
-        let e = dec_lut[u32_from_u8(c3)];
+        let c = if c2 == 61u8 { 0u32 } else { dec_lut[u32_from_u8(c2)] };
+        let e = if c3 == 61u8 { 0u32 } else { dec_lut[u32_from_u8(c3)] };
         dec[d] = io_u8_from_u32((a << 2u32) | (b >> 4u32)); d = d + 1u32;
         if c2 != 61u8 { dec[d] = io_u8_from_u32(((b & 15u32) << 4u32) | (c >> 2u32)); d = d + 1u32; }
         if c3 != 61u8 { dec[d] = io_u8_from_u32(((c & 3u32) << 6u32) | e); d = d + 1u32; }
@@ -475,7 +548,8 @@ fn bench_base64_idiomatic(
     src: Ref<Array<U8>>, enc: Ref<Array<U8>>, dec: Ref<Array<U8>>,
     enc_lut: Ref<Array<U8>>, dec_lut: Ref<Array<U32>>
 ) -> U64 {
-    let enc_len = b64_enc_idi(src, src.length, enc, enc_lut);
+    let n = u32_low(black_box(u32_pair(src.length, 0)));
+    let enc_len = b64_enc_idi(src, n, enc, enc_lut);
     let d = b64_dec_idi(enc, enc_len, dec, dec_lut);
     fnv_bytes_len(dec, d) ^ u32_pair(enc_len, 0)
 }
@@ -639,9 +713,10 @@ fn b64_dec_opt(enc: Ref<Array<U64>>, enc_len: U32, dec: Ref<Array<U64>>, dec4_lu
 
 // Optimized Base64: 12-bit pair-encode LUT (2 lookups/3B) + pre-permuted decode LUT + direct Array<U64> I/O.
 fn bench_base64_optimized(
-    src: Ref<Array<U64>>, n: U32, enc: Ref<Array<U64>>, dec: Ref<Array<U64>>,
+    src: Ref<Array<U64>>, n_in: U32, enc: Ref<Array<U64>>, dec: Ref<Array<U64>>,
     enc12_lut: Ref<Array<U32>>, dec4_lut: Ref<Array<U32>>
 ) -> U64 {
+    let n = u32_low(black_box(u32_pair(n_in, 0)));
     let enc_len = b64_enc_opt(src, n, enc, enc12_lut);
     let d = b64_dec_opt(enc, enc_len, dec, dec4_lut);
     fnv_packed_len(dec, d) ^ u32_pair(enc_len, 0)
@@ -767,7 +842,8 @@ fn lz_dec_idi(cmp: Ref<Array<U8>>, out: U32, dec: Ref<Array<U8>>) -> U32 {
 }
 
 fn bench_lz_idiomatic(src: Ref<Array<U8>>, cmp: Ref<Array<U8>>, dec: Ref<Array<U8>>, htab: Ref<Array<U32>>) -> U64 {
-    let out = lz_enc_idi(src, src.length, cmp, htab);
+    let n = u32_low(black_box(u32_pair(src.length, 0)));
+    let out = lz_enc_idi(src, n, cmp, htab);
     let dlen = lz_dec_idi(cmp, out, dec);
     (u32_pair(out, 0) * 1000003u64) ^ fnv_bytes_len(dec, dlen)
 }
@@ -898,7 +974,8 @@ fn lz_dec_opt(cmp: Ref<Array<U64>>, out: U32, dec: Ref<Array<U64>>) -> U32 {
 }
 
 // Optimized LZ77: packed U32/U64 match hash, XOR+tzcnt 8-byte match extension & 8-byte copies.
-fn bench_lz_optimized(src: Ref<Array<U64>>, n: U32, cmp: Ref<Array<U64>>, dec: Ref<Array<U64>>, htab: Ref<Array<U32>>) -> U64 {
+fn bench_lz_optimized(src: Ref<Array<U64>>, n_in: U32, cmp: Ref<Array<U64>>, dec: Ref<Array<U64>>, htab: Ref<Array<U32>>) -> U64 {
+    let n = u32_low(black_box(u32_pair(n_in, 0)));
     let out = lz_enc_opt(src, n, cmp, htab);
     let dlen = lz_dec_opt(cmp, out, dec);
     (u32_pair(out, 0) * 1000003u64) ^ fnv_packed_len(dec, dlen)
@@ -1009,8 +1086,8 @@ recursive fn parse_expr(s: Ref<Array<U8>>, start: U32, n: U32, cur: Ref<Array<U3
     if subtract { sum - term } else { sum + term }
 }
 
-fn bench_expr_idiomatic(s: Ref<Array<U8>>) -> U64 {
-    let n = s.length;
+fn bench_expr_idiomatic(s: Ref<Array<U8>>, n: U32) -> U64 {
+    guard s.length < n panic;
     let cursor: Array<U32> = [0u32];
     var pos = 0u32;
     var sum = 0i64;
@@ -1103,16 +1180,16 @@ fn dispatch_case(
     lz_src_p: Ref<Array<U64>>, lz_cmp_p: Ref<Array<U64>>, lz_dec_p: Ref<Array<U64>>, lz_htab: Ref<Array<U32>>,
     expr_buf: Ref<Array<U8>>, expr_p: Ref<Array<U64>>, expr_vals: Ref<Array<I64>>, expr_ops: Ref<Array<U32>>
 ) -> U64 {
-    if id == 0u32 { bench_json_idiomatic(json_buf) }
-    else if id == 1u32 { bench_json_optimized(json_p, json_buf.length, jcls) }
-    else if id == 2u32 { bench_csv_idiomatic(csv_buf) }
+    if id == 0u32 { bench_json_idiomatic(json_buf, u32_low(black_box(u32_pair(json_buf.length, 0)))) }
+    else if id == 1u32 { bench_json_optimized(json_buf, json_p, u32_low(black_box(u32_pair(json_buf.length, 0))), jcls) }
+    else if id == 2u32 { bench_csv_idiomatic(csv_buf, u32_low(black_box(u32_pair(csv_buf.length, 0)))) }
     else if id == 3u32 { bench_csv_optimized(csv_p, csv_buf.length) }
     else if id == 4u32 { bench_base64_idiomatic(b64_src, b64_enc, b64_dec, enc_lut, dec_lut) }
     else if id == 5u32 { bench_base64_optimized(b64_src_p, b64_src.length, b64_enc_p, b64_dec_p, enc12_lut, dec4_lut) }
     else if id == 6u32 { bench_lz_idiomatic(lz_src, lz_cmp, lz_dec, lz_htab) }
     else if id == 7u32 { bench_lz_optimized(lz_src_p, lz_src.length, lz_cmp_p, lz_dec_p, lz_htab) }
-    else if id == 8u32 { bench_expr_idiomatic(expr_buf) }
-    else { bench_expr_optimized(expr_buf, expr_buf.length, expr_vals, expr_ops) }
+    else if id == 8u32 { bench_expr_idiomatic(expr_buf, u32_low(black_box(u32_pair(expr_buf.length, 0)))) }
+    else { bench_expr_optimized(expr_buf, u32_low(black_box(u32_pair(expr_buf.length, 0))), expr_vals, expr_ops) }
 }
 
 fn run_case(
@@ -1130,6 +1207,7 @@ fn run_case(
     var chk = black_box(dispatch_case(id, json_buf, json_p, jcls, csv_buf, csv_p, b64_src, b64_enc, b64_dec, b64_src_p, b64_enc_p, b64_dec_p, enc_lut, dec_lut, enc12_lut, dec4_lut, lz_src, lz_cmp, lz_dec, lz_src_p, lz_cmp_p, lz_dec_p, lz_htab, expr_buf, expr_p, expr_vals, expr_ops));
     let dt = monotonic_nanos() - t0;
     let batch = bench_calibrate(dt, 15000000u64);
+    chk = black_box(dispatch_case(id, json_buf, json_p, jcls, csv_buf, csv_p, b64_src, b64_enc, b64_dec, b64_src_p, b64_enc_p, b64_dec_p, enc_lut, dec_lut, enc12_lut, dec4_lut, lz_src, lz_cmp, lz_dec, lz_src_p, lz_cmp_p, lz_dec_p, lz_htab, expr_buf, expr_p, expr_vals, expr_ops));
     chk = black_box(dispatch_case(id, json_buf, json_p, jcls, csv_buf, csv_p, b64_src, b64_enc, b64_dec, b64_src_p, b64_enc_p, b64_dec_p, enc_lut, dec_lut, enc12_lut, dec4_lut, lz_src, lz_cmp, lz_dec, lz_src_p, lz_cmp_p, lz_dec_p, lz_htab, expr_buf, expr_p, expr_vals, expr_ops));
 
     let samples: Array<U64> = [];
@@ -1157,12 +1235,11 @@ pub fn main() -> I32 {
     let jcls: Array<U32> = [];
     var ji = 0u32;
     while ji < 256u32 { let _ = jcls.push(0u32); ji = ji + 1u32; }
-    jcls[123u32] = 1u32; jcls[125u32] = 2u32; jcls[91u32] = 3u32; jcls[93u32] = 4u32;
-    jcls[34u32] = 5u32; jcls[45u32] = 6u32;
+    jcls[123u32] = 17u32; jcls[125u32] = 18u32; jcls[91u32] = 19u32; jcls[93u32] = 20u32;
+    jcls[45u32] = 6u32;
     ji = 48u32;
     while ji <= 57u32 { jcls[ji] = 6u32; ji = ji + 1u32; }
-    jcls[46u32] = 7u32; jcls[101u32] = 7u32; jcls[69u32] = 7u32; jcls[43u32] = 7u32;
-    jcls[116u32] = 8u32; jcls[102u32] = 9u32; jcls[110u32] = 10u32;
+    jcls[116u32] = 71u32; jcls[102u32] = 88u32; jcls[110u32] = 73u32;
 
     let csv_buf: Array<U8> = []; build_csv_dataset(&csv_buf);
     let csv_p: Array<U64> = []; pack_bytes_s3(&csv_buf, &csv_p);

@@ -20,13 +20,14 @@ fn dijk_init(to: u32[>..]&, wt: u32[>..]&) {
     to.resize(DIJK_E, 0);
     wt.resize(DIJK_E, 0);
     var st: u64 = 1311768467463790320;
+    let dijk_v_u64: u64 = 8000;
     for u in DIJK_V {
         let base = u * DIJK_DEG;
         to[base] = ((u + 1) % DIJK_V) as! u32;
         wt[base] = ((splitmix64_next(st) % 500) + 1) as! u32;
         for k in 1..DIJK_DEG {
             let r = splitmix64_next(st);
-            to[base + k] = (r % (DIJK_V as! u64)) as! u32;
+            to[base + k] = (r % dijk_v_u64) as! u32;
             wt[base + k] = (((r >> 20) % 1000) + 1) as! u32;
         }
     }
@@ -38,25 +39,25 @@ fn bench_dijkstra_idiomatic(to: const u32[:], wt: const u32[:]) -> u64 {
     var heap: HeapNode[>..] = [];
     dist[0] = 0;
     heap.push(HeapNode { 0, 0 });
+    var hlen = 1;
 
-    while heap.len > 0 {
+    while hlen > 0 {
         let top = heap[0];
-        let last = heap[heap.len - 1];
-        heap.resize(heap.len - 1, HeapNode { 0, 0 });
-        if heap.len > 0 {
-            heap[0] = last;
+        hlen -= 1;
+        if hlen > 0 {
+            let last = heap[hlen];
             var pos = 0;
-            let hlen = heap.len;
             loop {
-                let l = pos * 2 + 1;
+                let l = (pos << 1) + 1;
+                if l >= hlen { break; }
                 let r = l + 1;
-                var sm = pos;
-                if l < hlen && heap[l].dist < heap[sm].dist { sm = l; }
-                if r < hlen && heap[r].dist < heap[sm].dist { sm = r; }
-                if sm == pos { break; }
-                let tmp = heap[pos]; heap[pos] = heap[sm]; heap[sm] = tmp;
+                var sm = l;
+                if r < hlen && heap[r].dist < heap[l].dist { sm = r; }
+                if last.dist <= heap[sm].dist { break; }
+                heap[pos] = heap[sm];
                 pos = sm;
             }
+            heap[pos] = last;
         }
         let u = top.node as i64;
         if top.dist > dist[u] { continue; }
@@ -66,14 +67,17 @@ fn bench_dijkstra_idiomatic(to: const u32[:], wt: const u32[:]) -> u64 {
             let nd = top.dist + (wt[base + k] as u64);
             if nd < dist[v] {
                 dist[v] = nd;
-                var p = heap.len;
-                heap.push(HeapNode { nd, v as! u32 });
+                var p = hlen;
+                if hlen < heap.len { heap[hlen] = HeapNode { nd, v as! u32 }; }
+                else { heap.push(HeapNode { nd, v as! u32 }); }
+                hlen += 1;
                 while p > 0 {
                     let par = (p - 1) >> 1;
-                    if heap[par].dist <= heap[p].dist { break; }
-                    let tmp = heap[par]; heap[par] = heap[p]; heap[p] = tmp;
+                    if heap[par].dist <= nd { break; }
+                    heap[p] = heap[par];
                     p = par;
                 }
+                heap[p] = HeapNode { nd, v as! u32 };
             }
         }
     }
@@ -82,8 +86,21 @@ fn bench_dijkstra_idiomatic(to: const u32[:], wt: const u32[:]) -> u64 {
     return sum + reach * 1000000007;
 }
 
+checkfree fn dijk_init_dist_opt(dist: u64[:]) {
+    for i in dist.len { dist[i] = DIJK_INF; }
+}
+
+checkfree fn dijk_sum_opt(dist: const u64[:]) -> u64 {
+    var sum: u64 = 0; var reach: u64 = 0;
+    for i in dist.len {
+        let d = dist[i];
+        if d < DIJK_INF { sum += d; reach += 1; }
+    }
+    return sum + reach * 1000000007;
+}
+
 fn bench_dijkstra_optimized(to: const u32[:], wt: const u32[:], dist: u64[:], heap: u64[:]) -> u64 {
-    for i in DIJK_V { dist[i] = DIJK_INF; }
+    dijk_init_dist_opt(dist);
     dist[0] = 0;
     var hlen = 1;
     heap[0] = 0;
@@ -110,7 +127,7 @@ fn bench_dijkstra_optimized(to: const u32[:], wt: const u32[:], dist: u64[:], he
             }
             heap[pos] = last;
         }
-        let u = (top & 65535) as i64;
+        let u = (top & 65535) as! i64;
         let d = top >> 16;
         if d > dist[u] { continue; }
         let base = u * DIJK_DEG;
@@ -133,21 +150,17 @@ fn bench_dijkstra_optimized(to: const u32[:], wt: const u32[:], dist: u64[:], he
             }
         }
     }
-    var sum: u64 = 0; var reach: u64 = 0;
-    for i in DIJK_V {
-        let d = dist[i];
-        if d < DIJK_INF { sum += d; reach += 1; }
-    }
-    return sum + reach * 1000000007;
+    return dijk_sum_opt(dist);
 }
 
 fn mst_init(edges: u64[>..]&) {
     edges.resize(MST_E, 0);
     var st: u64 = 9876543210987654321;
+    let mst_v_u64: u64 = 10000;
     for i in MST_E {
         let r = splitmix64_next(st);
-        let u: u64 = if i < MST_V - 1 { i as! u64 } else { r % (MST_V as! u64) };
-        let v: u64 = if i < MST_V - 1 { (i + 1) as! u64 } else { (r >> 16) % (MST_V as! u64) };
+        let u: u64 = if i < MST_V - 1 { i as! u64 } else { r % mst_v_u64 };
+        let v: u64 = if i < MST_V - 1 { (i + 1) as! u64 } else { (r >> 16) % mst_v_u64 };
         let w = ((r >> 32) % 65535) + 1;
         edges[i] = (w << 32) | (u << 16) | v;
     }
@@ -171,8 +184,8 @@ fn bench_kruskal_idiomatic(edges: const u64[:], work: u64[:]) -> u64 {
     for i in MST_V { par[i] = i as! u32; }
     var total_w: u64 = 0; var added: u64 = 0;
     for e in work {
-        let u = ((e >> 16) & 65535) as i64;
-        let v = (e & 65535) as i64;
+        let u = ((e >> 16) & 65535) as! i64;
+        let v = (e & 65535) as! i64;
         var ru = dsu_find(par, u);
         var rv = dsu_find(par, v);
         if ru != rv {
@@ -187,33 +200,46 @@ fn bench_kruskal_idiomatic(edges: const u64[:], work: u64[:]) -> u64 {
     return total_w * 1000003 + added;
 }
 
-fn bench_kruskal_optimized(edges: const u64[:], work: u64[:], tmp: u64[:]) -> u64 {
-    var c0: i64[256] = [0; 256];
-    var c1: i64[256] = [0; 256];
-    for e in edges {
-        c0[((e >> 32) & 255) as i64] += 1;
-        c1[((e >> 40) & 255) as i64] += 1;
+checkfree fn kruskal_hist_opt(edges: const u64[:], c0: u32[256]&, c1: u32[256]&) {
+    for i in edges.len {
+        let e = edges[i];
+        c0[((e >> 32) & 255) as! i64] += 1;
+        c1[((e >> 40) & 255) as! i64] += 1;
     }
-    var s0 = 0; var s1 = 0;
+    var s0: u32 = 0; var s1: u32 = 0;
     for b in 256 {
         let t0 = c0[b]; c0[b] = s0; s0 += t0;
         let t1 = c1[b]; c1[b] = s1; s1 += t1;
     }
+}
+
+checkfree fn kruskal_init_dsu(par: u32[10000]&) {
+    for i in 10000 { par[i] = i as! u32; }
+}
+
+fn bench_kruskal_optimized(edges: const u64[:], work: u64[:], tmp: u64[:]) -> u64 {
+    var c0: u32[256] = [0; 256];
+    var c1: u32[256] = [0; 256];
+    kruskal_hist_opt(edges, c0, c1);
     for e in edges {
-        let b = ((e >> 32) & 255) as i64;
-        tmp[c0[b]] = e; c0[b] += 1;
+        let b = ((e >> 32) & 255) as! i64;
+        let pos = c0[b] as i64;
+        c0[b] = (pos + 1) as! u32;
+        tmp[pos] = e;
     }
     for e in tmp {
-        let b = ((e >> 40) & 255) as i64;
-        work[c1[b]] = e; c1[b] += 1;
+        let b = ((e >> 40) & 255) as! i64;
+        let pos = c1[b] as i64;
+        c1[b] = (pos + 1) as! u32;
+        work[pos] = e;
     }
     var par: u32[10000] = [0; 10000];
     var sz: u32[10000] = [1; 10000];
-    for i in MST_V { par[i] = i as! u32; }
+    kruskal_init_dsu(par);
     var total_w: u64 = 0; var added: u64 = 0;
     for e in work {
-        var u = ((e >> 16) & 65535) as i64;
-        var v = (e & 65535) as i64;
+        var u = ((e >> 16) & 65535) as! i64;
+        var v = (e & 65535) as! i64;
         while (par[u] as i64) != u { par[u] = par[par[u] as i64]; u = par[u] as i64; }
         while (par[v] as i64) != v { par[v] = par[par[v] as i64]; v = par[v] as i64; }
         if u != v {
@@ -231,15 +257,16 @@ fn bench_kruskal_optimized(edges: const u64[:], work: u64[:], tmp: u64[:]) -> u6
 fn scc_init(to: u32[>..]&) {
     to.resize(SCC_E, 0);
     var st: u64 = 246813579246813579;
+    let scc_v_u64: u64 = 16000;
     for u in SCC_V {
         let base = u * SCC_DEG;
         for k in SCC_DEG {
             let r = splitmix64_next(st);
             if (r & 3) == 0 {
-                to[base + k] = (r % (SCC_V as! u64)) as! u32;
+                to[base + k] = (r % scc_v_u64) as! u32;
             } else {
                 let cluster = (u >> 4) << 4;
-                to[base + k] = ((cluster + ((r & 15) as i64)) % SCC_V) as! u32;
+                to[base + k] = ((cluster + ((r & 15) as! i64)) % SCC_V) as! u32;
             }
         }
     }
@@ -249,19 +276,20 @@ fn bench_scc_bfs_idiomatic(to: const u32[:]) -> u64 {
     var disc: u32[>..] = []; disc.resize(SCC_V, 0);
     var low: u32[>..] = []; low.resize(SCC_V, 0);
     var onst: u8[>..] = []; onst.resize(SCC_V, 0);
-    var st: u32[>..] = [];
-    var dfs_u: u32[>..] = [];
-    var dfs_k: u8[>..] = [];
-    var timer: u32 = 0; var num_scc: u64 = 0; var max_scc: u64 = 0;
+    var st: u32[>..] = []; st.resize(SCC_V, 0);
+    var dfs_u: u32[>..] = []; dfs_u.resize(SCC_V, 0);
+    var dfs_k: u8[>..] = []; dfs_k.resize(SCC_V, 0);
+    var timer: u32 = 0; var st_top = 0; var num_scc: u64 = 0; var max_scc: u64 = 0;
 
     for start in SCC_V {
         if disc[start] != 0 { continue; }
         timer += 1; disc[start] = timer; low[start] = timer;
-        st.push(start as! u32); onst[start] = 1;
-        dfs_u.push(start as! u32); dfs_k.push(0);
+        st[st_top] = start as! u32; st_top += 1; onst[start] = 1;
+        dfs_u[0] = start as! u32; dfs_k[0] = 0;
+        var sp = 1;
 
-        while dfs_u.len > 0 {
-            let top = dfs_u.len - 1;
+        while sp > 0 {
+            let top = sp - 1;
             let u = dfs_u[top] as i64;
             let k = dfs_k[top] as i64;
             if k < SCC_DEG {
@@ -269,22 +297,22 @@ fn bench_scc_bfs_idiomatic(to: const u32[:]) -> u64 {
                 let v = to[u * SCC_DEG + k] as i64;
                 if disc[v] == 0 {
                     timer += 1; disc[v] = timer; low[v] = timer;
-                    st.push(v as! u32); onst[v] = 1;
-                    dfs_u.push(v as! u32); dfs_k.push(0);
+                    st[st_top] = v as! u32; st_top += 1; onst[v] = 1;
+                    dfs_u[sp] = v as! u32; dfs_k[sp] = 0; sp += 1;
                 } else if onst[v] != 0 && disc[v] < low[u] {
                     low[u] = disc[v];
                 }
             } else {
-                dfs_u.resize(top, 0); dfs_k.resize(top, 0);
-                if top > 0 {
-                    let p = dfs_u[top - 1] as i64;
+                sp -= 1;
+                if sp > 0 {
+                    let p = dfs_u[sp - 1] as i64;
                     if low[u] < low[p] { low[p] = low[u]; }
                 }
                 if low[u] == disc[u] {
                     var sz: u64 = 0;
                     loop {
-                        let w = st[st.len - 1] as i64;
-                        st.resize(st.len - 1, 0);
+                        st_top -= 1;
+                        let w = st[st_top] as i64;
                         onst[w] = 0;
                         sz += 1;
                         if w == u { break; }
@@ -316,76 +344,82 @@ fn bench_scc_bfs_idiomatic(to: const u32[:]) -> u64 {
     return num_scc * 1000003 + max_scc * 1009 + bfs_sum;
 }
 
+// Optimized sentinel-Tarjan (disc[w] = 65535 eliminating onst[] completely) + level-synchronous BFS.
 fn bench_scc_bfs_optimized(to: const u32[:]) -> u64 {
     var disc: u32[16000] = [0; 16000];
-    var low: u32[16000] = [0; 16000];
     var st: u32[16000] = [0; 16000];
-    var dfs_u: u32[16000] = [0; 16000];
-    var dfs_k: u8[16000] = [0; 16000];
-    var onst_bits: u64[251] = [0; 251];
-    var timer: u32 = 0; var st_top = 0; var num_scc: u64 = 0; var max_scc: u64 = 0;
+    var dfs: u32[16000] = [0; 16000];
+    var timer: u32 = 0; var num_scc: u64 = 0; var max_scc: u64 = 0;
 
     for start in SCC_V {
         if disc[start] != 0 { continue; }
-        var sp = 1;
-        dfs_u[0] = start as! u32; dfs_k[0] = 0;
-        timer += 1; disc[start] = timer; low[start] = timer;
-        st[st_top] = start as! u32; st_top += 1;
-        onst_bits[start >> 6] |= (1 as u64) << ((start & 63) as! u64);
+        timer += 1;
+        disc[start] = timer;
+        st[0] = start as! u32;
+        var st_top = 1;
+        var depth = 0;
+        var u = start;
+        var k = 0;
+        var low = timer;
 
-        while sp > 0 {
-            let u = dfs_u[sp - 1] as i64;
-            let k = dfs_k[sp - 1] as i64;
+        loop {
             if k < SCC_DEG {
-                dfs_k[sp - 1] = (k + 1) as! u8;
                 let v = to[u * SCC_DEG + k] as i64;
+                k += 1;
                 let dv = disc[v];
                 if dv == 0 {
-                    timer += 1; disc[v] = timer; low[v] = timer;
-                    st[st_top] = v as! u32; st_top += 1;
-                    onst_bits[v >> 6] |= (1 as u64) << ((v & 63) as! u64);
-                    dfs_u[sp] = v as! u32; dfs_k[sp] = 0; sp += 1;
-                } else if (onst_bits[v >> 6] & ((1 as u64) << ((v & 63) as! u64))) != 0 && dv < low[u] {
-                    low[u] = dv;
+                    dfs[depth] = (u as! u32) | ((k as! u32) << 14) | (low << 16);
+                    depth += 1;
+                    u = v;
+                    k = 0;
+                    timer += 1;
+                    low = timer;
+                    disc[v] = timer;
+                    st[st_top] = v as! u32;
+                    st_top += 1;
+                    continue;
                 }
-            } else {
-                sp -= 1;
-                if sp > 0 {
-                    let p = dfs_u[sp - 1] as i64;
-                    if low[u] < low[p] { low[p] = low[u]; }
-                }
-                if low[u] == disc[u] {
-                    var sz: u64 = 0;
-                    loop {
-                        st_top -= 1;
-                        let w = st[st_top] as i64;
-                        onst_bits[w >> 6] &= ~((1 as u64) << ((w & 63) as! u64));
-                        sz += 1;
-                        if w == u { break; }
-                    }
-                    num_scc += 1;
-                    if sz > max_scc { max_scc = sz; }
-                }
+                if dv < low { low = dv; }
+                continue;
             }
+            if low == disc[u] {
+                var sz: u64 = 0;
+                loop {
+                    st_top -= 1;
+                    let w = st[st_top] as i64;
+                    disc[w] = 65535;
+                    sz += 1;
+                    if w == u { break; }
+                }
+                num_scc += 1;
+                if sz > max_scc { max_scc = sz; }
+            }
+            if depth == 0 { break; }
+            depth -= 1;
+            let frame = dfs[depth];
+            u = (frame & 16383) as i64;
+            k = ((frame >> 14) & 3) as i64;
+            let parent_low = frame >> 16;
+            if parent_low < low { low = parent_low; }
         }
     }
 
     var vis_bits: u64[251] = [0; 251];
-    var q: u32[16000] = [0; 16000];
     vis_bits[0] = 1;
+    st[0] = 0;
     var qh = 0; var qt = 1;
     var bfs_sum: u64 = 0; var depth: u64 = 0;
     while qh < qt {
         let level_end = qt;
         bfs_sum += depth * ((level_end - qh) as! u64);
         while qh < level_end {
-            let base = (q[qh] as i64) * SCC_DEG; qh += 1;
+            let base = (st[qh] as i64) * SCC_DEG; qh += 1;
             for k in SCC_DEG {
                 let v = to[base + k] as i64;
                 let mask = (1 as u64) << ((v & 63) as! u64);
                 if (vis_bits[v >> 6] & mask) == 0 {
                     vis_bits[v >> 6] |= mask;
-                    q[qt] = v as! u32; qt += 1;
+                    st[qt] = v as! u32; qt += 1;
                 }
             }
         }
@@ -394,38 +428,39 @@ fn bench_scc_bfs_optimized(to: const u32[:]) -> u64 {
     return num_scc * 1000003 + max_scc * 1009 + bfs_sum;
 }
 
+fn dispatch_case(id: i64,
+                 dijk_to: const u32[:], dijk_wt: const u32[:], dijk_dist: u64[:], dijk_heap: u64[:],
+                 mst_edges: const u64[:], mst_work: u64[:], mst_tmp: u64[:], scc_to: const u32[:]) -> u64 {
+    if id == 0 { return bench_dijkstra_idiomatic(dijk_to, dijk_wt); }
+    else if id == 1 { return bench_dijkstra_optimized(dijk_to, dijk_wt, dijk_dist, dijk_heap); }
+    else if id == 2 { return bench_kruskal_idiomatic(mst_edges, mst_work); }
+    else if id == 3 { return bench_kruskal_optimized(mst_edges, mst_work, mst_tmp); }
+    else if id == 4 { return bench_scc_bfs_idiomatic(scc_to); }
+    else { return bench_scc_bfs_optimized(scc_to); }
+}
+
 fn run_case(name: const u8[:], variant: const u8[:], id: i64,
             dijk_to: const u32[:], dijk_wt: const u32[:], dijk_dist: u64[:], dijk_heap: u64[:],
             mst_edges: const u64[:], mst_work: u64[:], mst_tmp: u64[:], scc_to: const u32[:]) {
     let min_ns: i64 = 15000000;
     let num_samples = 15;
     let t0 = clock_ns();
-    var chk: u64 = 0;
-    if id == 0 { chk = bench_dijkstra_idiomatic(dijk_to, dijk_wt); }
-    else if id == 1 { chk = bench_dijkstra_optimized(dijk_to, dijk_wt, dijk_dist, dijk_heap); }
-    else if id == 2 { chk = bench_kruskal_idiomatic(mst_edges, mst_work); }
-    else if id == 3 { chk = bench_kruskal_optimized(mst_edges, mst_work, mst_tmp); }
-    else if id == 4 { chk = bench_scc_bfs_idiomatic(scc_to); }
-    else { chk = bench_scc_bfs_optimized(scc_to); }
-    chk = bench_black_box(chk);
+    var chk = bench_black_box(dispatch_case(id, dijk_to, dijk_wt, dijk_dist, dijk_heap, mst_edges, mst_work, mst_tmp, scc_to));
     var dt = clock_ns() - t0;
     if dt <= 0 { dt = 1; }
     var batch = min_ns / dt;
     if batch < 1 { batch = 1; }
     if batch > 1000000 { batch = 1000000; }
+    for w in 2 {
+        chk = bench_black_box(dispatch_case(id, dijk_to, dijk_wt, dijk_dist, dijk_heap, mst_edges, mst_work, mst_tmp, scc_to));
+    }
 
     var samples: u64[>..] = [];
     for s in num_samples {
         let start = clock_ns();
         var acc: u64 = 0;
         for i in batch {
-            if id == 0 { acc = bench_dijkstra_idiomatic(dijk_to, dijk_wt); }
-            else if id == 1 { acc = bench_dijkstra_optimized(dijk_to, dijk_wt, dijk_dist, dijk_heap); }
-            else if id == 2 { acc = bench_kruskal_idiomatic(mst_edges, mst_work); }
-            else if id == 3 { acc = bench_kruskal_optimized(mst_edges, mst_work, mst_tmp); }
-            else if id == 4 { acc = bench_scc_bfs_idiomatic(scc_to); }
-            else { acc = bench_scc_bfs_optimized(scc_to); }
-            acc = bench_black_box(acc);
+            acc = bench_black_box(dispatch_case(id, dijk_to, dijk_wt, dijk_dist, dijk_heap, mst_edges, mst_work, mst_tmp, scc_to));
         }
         let elapsed = clock_ns() - start;
         chk = acc;

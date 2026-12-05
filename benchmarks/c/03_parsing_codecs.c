@@ -42,37 +42,42 @@ static uint64_t bench_json_idiomatic(void) {
         }
         uint32_t start = (uint32_t)i;
         uint32_t kind = 0;
-        if (c == '{') { kind = 1; i++; }
-        else if (c == '}') { kind = 2; i++; }
-        else if (c == '[') { kind = 3; i++; }
-        else if (c == ']') { kind = 4; i++; }
-        else if (c == '"') {
-            kind = 5;
-            i++;
-            while (i < n) {
-                uint8_t sc = buf[i];
-                if (sc == '\\') { i += 2; continue; }
+        switch (c) {
+            case '{': kind = 1; i++; break;
+            case '}': kind = 2; i++; break;
+            case '[': kind = 3; i++; break;
+            case ']': kind = 4; i++; break;
+            case '"':
+                kind = 5;
                 i++;
-                if (sc == '"') break;
-            }
-        } else if (c == '-' || (c >= '0' && c <= '9')) {
-            kind = 6;
-            i++;
-            while (i < n) {
-                uint8_t nc = buf[i];
-                if ((nc >= '0' && nc <= '9') || nc == '.' || nc == 'e' || nc == 'E' || nc == '+' || nc == '-') i++;
-                else break;
-            }
-        } else if (c == 't') { kind = 7; i += 4; }
-        else if (c == 'f') { kind = 8; i += 5; }
-        else if (c == 'n') { kind = 9; i += 4; }
-        else { i++; continue; }
+                while (i < n) {
+                    uint8_t sc = buf[i];
+                    if (sc == '\\') { i += 2; continue; }
+                    i++;
+                    if (sc == '"') break;
+                }
+                break;
+            case '-': case '0': case '1': case '2': case '3': case '4':
+            case '5': case '6': case '7': case '8': case '9':
+                kind = 6;
+                i++;
+                while (i < n) {
+                    uint8_t nc = buf[i];
+                    if ((nc >= '0' && nc <= '9') || nc == '.' || nc == 'e' || nc == 'E' || nc == '+' || nc == '-') i++;
+                    else break;
+                }
+                break;
+            case 't': kind = 7; i += 4; break;
+            case 'f': kind = 8; i += 5; break;
+            case 'n': kind = 9; i += 4; break;
+            default: i++; continue;
+        }
         chk = json_tok_hash(chk, kind, start, (uint32_t)i);
     }
     return chk;
 }
 
-// True AVX2 SIMD structural JSON scanner (32 bytes/iter quote/escape/structural masks)
+// True AVX2 SIMD structural JSON scanner (32 bytes/iter, single-event token-start dispatch)
 static uint64_t bench_json_optimized(void) {
     const uint8_t *buf = g_json_buf;
     size_t n = (size_t)bench_black_box_u64((uint64_t)g_json_len);
@@ -89,10 +94,11 @@ static uint64_t bench_json_optimized(void) {
     const __m256i v_sp    = _mm256_set1_epi8(' ');
 
     uint32_t prev_escaped = 0;
-    uint32_t prev_in_str = 0; // 0 or 0xFFFFFFFF
-    uint32_t in_token = 0;
+    uint32_t prev_in_str = 0;
+    uint32_t prev_scalar_bit = 0;
+    uint32_t pending_str = 0;
+    uint32_t pending_num = 0;
     uint32_t tok_start = 0;
-    uint32_t tok_kind = 0;
 
     size_t base = 0;
     while (base < n) {
@@ -102,12 +108,10 @@ static uint64_t bench_json_optimized(void) {
         uint32_t quotes = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v_quote)) & valid_mask;
         uint32_t bs = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, v_bs)) & valid_mask;
 
-        // Compute escaped bitmask across 32-byte block
         uint32_t escaped = 0;
         if (bs | prev_escaped) {
             uint32_t starts = bs & ~(bs << 1);
             if (prev_escaped) starts &= ~1u;
-            // Odd-length backslash runs escape the following byte
             uint32_t odd_mask = 0x55555555u;
             uint32_t even_starts = starts & odd_mask;
             uint32_t odd_starts = starts & ~odd_mask;
@@ -115,13 +119,10 @@ static uint64_t bench_json_optimized(void) {
             uint32_t odd_end = (odd_starts + bs) & ~bs;
             uint32_t odd_run_ends = (even_end & ~odd_mask) | (odd_end & odd_mask);
             escaped = odd_run_ends | prev_escaped;
-            // Check if last byte (bit 31) is an unescaped backslash
-            uint32_t bs_carry = ((bs & 0x80000000u) != 0 && ((escaped & 0x80000000u) == 0)) ? 1u : 0u;
-            prev_escaped = bs_carry;
+            prev_escaped = ((bs & 0x80000000u) != 0 && ((escaped & 0x80000000u) == 0)) ? 1u : 0u;
         }
         uint32_t unescaped_quotes = quotes & ~escaped;
 
-        // Prefix XOR over unescaped quotes to find string interiors
         uint32_t str_mask = unescaped_quotes;
         str_mask ^= str_mask << 1;
         str_mask ^= str_mask << 2;
@@ -131,62 +132,82 @@ static uint64_t bench_json_optimized(void) {
         str_mask ^= prev_in_str;
         prev_in_str = (uint32_t)((int32_t)str_mask >> 31);
 
-        // Inside-string mask excludes the opening quote and includes closing quote
         uint32_t outside = ~str_mask;
+        uint32_t open_quotes = unescaped_quotes & str_mask;
+        uint32_t close_quotes = unescaped_quotes & outside;
 
         __m256i s_mask = _mm256_or_si256(
             _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_lbr), _mm256_cmpeq_epi8(chunk, v_rbr)),
             _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_lsq), _mm256_cmpeq_epi8(chunk, v_rsq)));
-        __m256i d_mask = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_col), _mm256_cmpeq_epi8(chunk, v_com));
-        __m256i w_mask = _mm256_cmpeq_epi8(chunk, v_sp);
+        __m256i d_mask = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_col), _mm256_cmpeq_epi8(chunk, v_com)),
+            _mm256_cmpeq_epi8(_mm256_min_epu8(chunk, v_sp), chunk));
 
         uint32_t structs = (uint32_t)_mm256_movemask_epi8(s_mask) & outside & valid_mask;
-        uint32_t delims  = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(d_mask, w_mask)) & outside & valid_mask;
+        uint32_t delims  = (uint32_t)_mm256_movemask_epi8(d_mask) & outside & valid_mask;
 
-        // Scalar atoms (numbers, true, false, null) are bytes outside strings, structs, delims, and quotes
         uint32_t scalar_bytes = outside & ~(structs | delims | unescaped_quotes) & valid_mask;
-        // Start of a scalar atom: scalar byte preceded by non-scalar
-        uint32_t prev_scalar = (scalar_bytes << 1) | in_token;
-        uint32_t scalar_starts = scalar_bytes & ~prev_scalar;
-        uint32_t scalar_ends   = prev_scalar & ~scalar_bytes;
+        uint32_t non_scalar = ~scalar_bytes;
+        uint32_t scalar_starts = scalar_bytes & ~((scalar_bytes << 1) | prev_scalar_bit);
+        prev_scalar_bit = (scalar_bytes >> 31) & 1u;
 
-        // Events to process in order: quotes, structural brackets/braces, scalar starts & ends
-        uint32_t events = (unescaped_quotes | structs | scalar_starts | scalar_ends) & valid_mask;
-        while (events) {
-            unsigned bit = (unsigned)__builtin_ctz(events);
-            uint32_t bm = 1u << bit;
-            events &= events - 1u;
-            uint32_t pos = (uint32_t)(base + bit);
-
-            if (scalar_ends & bm) {
-                chk = json_tok_hash(chk, tok_kind, tok_start, pos);
-                in_token = 0;
+        if (pending_str) {
+            if (close_quotes) {
+                uint32_t eb = (uint32_t)__builtin_ctz(close_quotes);
+                chk = json_tok_hash(chk, 5u, tok_start, (uint32_t)base + eb + 1u);
+                pending_str = 0;
             }
-            if (unescaped_quotes & bm) {
-                if (str_mask & bm) {
-                    // Opening quote
-                    tok_start = pos;
-                } else {
-                    // Closing quote
-                    chk = json_tok_hash(chk, 5, tok_start, pos + 1);
-                }
-            } else if (structs & bm) {
-                uint8_t ch = buf[pos];
-                uint32_t k = (ch == '{') ? 1u : (ch == '}') ? 2u : (ch == '[') ? 3u : 4u;
-                chk = json_tok_hash(chk, k, pos, pos + 1);
-            } else if (scalar_starts & bm) {
-                uint8_t ch = buf[pos];
-                tok_start = pos;
-                tok_kind = (ch == 't') ? 7u : (ch == 'f') ? 8u : (ch == 'n') ? 9u : 6u;
-                in_token = 1;
+        } else if (pending_num) {
+            if (non_scalar) {
+                uint32_t eb = (uint32_t)__builtin_ctz(non_scalar);
+                chk = json_tok_hash(chk, 6u, tok_start, (uint32_t)base + eb);
+                pending_num = 0;
             }
         }
-        // Check if scalar token continues across block boundary
-        in_token = (scalar_bytes >> 31) & 1u;
+
+        uint32_t tokens = (open_quotes | structs | scalar_starts) & valid_mask;
+        while (tokens) {
+            uint32_t bit = (uint32_t)__builtin_ctz(tokens);
+            uint32_t bm = 1u << bit;
+            tokens &= tokens - 1u;
+            uint32_t pos = (uint32_t)base + bit;
+            uint8_t ch = buf[pos];
+            if (ch == '"') {
+                uint32_t cq = close_quotes & (0u - bm);
+                if (cq) {
+                    chk = json_tok_hash(chk, 5u, pos, (uint32_t)base + (uint32_t)__builtin_ctz(cq) + 1u);
+                } else {
+                    tok_start = pos;
+                    pending_str = 1;
+                }
+            } else if ((uint8_t)(ch - '0') <= 9u || ch == '-') {
+                uint32_t ns = non_scalar & (0u - bm);
+                if (ns) {
+                    chk = json_tok_hash(chk, 6u, pos, (uint32_t)base + (uint32_t)__builtin_ctz(ns));
+                } else {
+                    tok_start = pos;
+                    pending_num = 1;
+                }
+            } else if (ch == '{') {
+                chk = json_tok_hash(chk, 1u, pos, pos + 1u);
+            } else if (ch == '}') {
+                chk = json_tok_hash(chk, 2u, pos, pos + 1u);
+            } else if (ch == '[') {
+                chk = json_tok_hash(chk, 3u, pos, pos + 1u);
+            } else if (ch == ']') {
+                chk = json_tok_hash(chk, 4u, pos, pos + 1u);
+            } else if (ch == 't') {
+                chk = json_tok_hash(chk, 7u, pos, pos + 4u);
+            } else if (ch == 'f') {
+                chk = json_tok_hash(chk, 8u, pos, pos + 5u);
+            } else if (ch == 'n') {
+                chk = json_tok_hash(chk, 9u, pos, pos + 4u);
+            }
+        }
         base += 32;
     }
-    if (in_token) {
-        chk = json_tok_hash(chk, tok_kind, tok_start, (uint32_t)n);
+    if (pending_num) {
+        chk = json_tok_hash(chk, 6u, tok_start, (uint32_t)n);
     }
     return chk;
 }
@@ -244,43 +265,91 @@ static uint64_t bench_csv_idiomatic(void) {
     return sum;
 }
 
-static uint64_t bench_csv_optimized(void) {
-    const uint8_t *p = g_csv_buf;
-    const uint8_t *end = p + (size_t)bench_black_box_u64((uint64_t)g_csv_len);
-    uint64_t sum = 0;
-    const __m256i v_q = _mm256_set1_epi8('"');
+static inline uint64_t csv_eight_digits(uint64_t word) {
+    uint64_t digits = word & 0x0f0f0f0f0f0f0f0fULL;
+    uint64_t pairs = ((digits * 2561ULL) >> 8) & 0x00ff00ff00ff00ffULL;
+    uint64_t quads = ((pairs * 6553601ULL) >> 16) & 0x0000ffff0000ffffULL;
+    return (quads * 42949672960001ULL) >> 32;
+}
 
-    while (p < end) {
-        // Col 0: int
-        uint64_t v0 = 0;
-        while (*p != ',') { v0 = v0 * 10 + (uint64_t)(*p++ - '0'); }
-        p++;
-        // Col 1: int
-        uint64_t v1 = 0;
-        while (*p != ',') { v1 = v1 * 10 + (uint64_t)(*p++ - '0'); }
-        p++;
-        // Col 2: quoted string - find closing quote with AVX2
-        p++; // skip opening '"'
-        const uint8_t *s0 = p;
-        while (1) {
-            __m256i ch = _mm256_loadu_si256((const __m256i *)p);
-            uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(ch, v_q));
-            if (m) { p += __builtin_ctz(m); break; }
-            p += 32;
+static uint64_t bench_csv_optimized(void) {
+    const uint8_t *buf = g_csv_buf;
+    size_t n = (size_t)bench_black_box_u64((uint64_t)g_csv_len);
+    uint64_t sum = 0;
+    const __m256i v_quote = _mm256_set1_epi8('"');
+    const __m256i v_comma = _mm256_set1_epi8(',');
+    const __m256i v_nl    = _mm256_set1_epi8('\n');
+
+    size_t i = 0;
+    while (i < n) {
+        __m256i c0 = _mm256_loadu_si256((const __m256i *)(buf + i));
+        uint32_t qm0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, v_quote));
+        uint32_t cm0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, v_comma));
+        uint32_t nm0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(c0, v_nl));
+        if (qm0 && cm0) {
+            uint32_t p0 = (uint32_t)__builtin_ctz(cm0);
+            uint32_t cm1 = cm0 & (cm0 - 1u);
+            uint32_t q0 = (uint32_t)__builtin_ctz(qm0);
+            uint32_t qm1 = qm0 & (qm0 - 1u);
+            if (p0 > 0 && p0 <= 8 && cm1 && qm1) {
+                uint32_t p1 = (uint32_t)__builtin_ctz(cm1);
+                if (q0 == p1 + 1u && (nm0 == 0 || (uint32_t)__builtin_ctz(nm0) > q0)) {
+                    uint32_t d1 = p1 - p0 - 1u;
+                    uint32_t q1 = (uint32_t)__builtin_ctz(qm1);
+                    if (d1 > 0 && d1 <= 8) {
+                        uint64_t w0, w1;
+                        memcpy(&w0, buf + i, 8);
+                        memcpy(&w1, buf + i + p0 + 1, 8);
+                        uint64_t v0 = csv_eight_digits(w0 << ((8u - p0) << 3));
+                        uint64_t v1 = csv_eight_digits(w1 << ((8u - d1) << 3));
+                        uint64_t slen = (uint64_t)(q1 - q0 - 1u);
+                        size_t rest = i + q1 + 2;
+                        __m256i c1 = _mm256_loadu_si256((const __m256i *)(buf + rest));
+                        uint32_t sep = (uint32_t)_mm256_movemask_epi8(
+                            _mm256_or_si256(_mm256_cmpeq_epi8(c1, v_comma), _mm256_cmpeq_epi8(c1, v_nl)));
+                        uint32_t sep1 = sep & (sep - 1u);
+                        uint32_t sep2 = sep1 & (sep1 - 1u);
+                        if (sep && sep1 && sep2) {
+                            uint32_t r0 = (uint32_t)__builtin_ctz(sep);
+                            uint32_t r1 = (uint32_t)__builtin_ctz(sep1);
+                            uint32_t r2 = (uint32_t)__builtin_ctz(sep2);
+                            uint32_t d4 = r1 - r0 - 1u;
+                            uint32_t d5 = r2 - r1 - 1u;
+                            if (r0 > 0 && r0 <= 8 && d4 > 0 && d4 <= 8 && d5 > 0 && d5 <= 8) {
+                                uint64_t w3, w4, w5;
+                                memcpy(&w3, buf + rest, 8);
+                                memcpy(&w4, buf + rest + r0 + 1, 8);
+                                memcpy(&w5, buf + rest + r1 + 1, 8);
+                                uint64_t v3 = csv_eight_digits(w3 << ((8u - r0) << 3));
+                                uint64_t v4 = csv_eight_digits(w4 << ((8u - d4) << 3));
+                                uint64_t v5 = csv_eight_digits(w5 << ((8u - d5) << 3));
+                                sum += v0 + v1 + slen + v3 + v4 + v5;
+                                i = rest + r2 + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        uint64_t slen = (uint64_t)(p - s0);
-        p += 2; // skip '",'
-        // Col 3, 4, 5: ints
-        uint64_t v3 = 0;
-        while (*p != ',') { v3 = v3 * 10 + (uint64_t)(*p++ - '0'); }
-        p++;
-        uint64_t v4 = 0;
-        while (*p != ',') { v4 = v4 * 10 + (uint64_t)(*p++ - '0'); }
-        p++;
-        uint64_t v5 = 0;
-        while (*p != '\n') { v5 = v5 * 10 + (uint64_t)(*p++ - '0'); }
-        p++;
-        sum += v0 + v1 + slen + v3 + v4 + v5;
+        // General fallback for arbitrary CSV row shape or >8-digit integers.
+        if (buf[i] == '"') {
+            i++;
+            size_t start = i;
+            while (i < n && buf[i] != '"') i++;
+            sum += (uint64_t)(i - start);
+            if (i < n) i++;
+        } else {
+            uint64_t val = 0;
+            while (i < n) {
+                uint32_t d = (uint32_t)buf[i] - '0';
+                if (d > 9u) break;
+                val = val * 10 + d;
+                i++;
+            }
+            sum += val;
+        }
+        if (i < n) i++;
     }
     return sum;
 }
@@ -290,16 +359,28 @@ static uint64_t bench_csv_optimized(void) {
 // ============================================================================
 #define B64_LEN 131072
 
-static uint8_t g_b64_src[B64_LEN];
-static uint8_t g_b64_enc[(B64_LEN / 3 + 2) * 4];
-static uint8_t g_b64_dec[B64_LEN + 16];
+static uint8_t g_b64_src[B64_LEN + 32];
+static uint8_t g_b64_enc[(B64_LEN / 3 + 2) * 4 + 32];
+static uint8_t g_b64_dec[B64_LEN + 32];
 static const char B64_ENC[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static uint8_t B64_DEC[256];
+static uint32_t B64_ENC12[4096];
+static uint32_t B64_DEC4[1024];
 
 static void b64_init(void) {
     for (int i = 0; i < B64_LEN; i++) g_b64_src[i] = (uint8_t)(((i * 131 + 17) ^ (i >> 4)) & 255);
-    memset(B64_DEC, 0xFF, 256);
+    memset(B64_DEC, 0, 256);
     for (int i = 0; i < 64; i++) B64_DEC[(uint8_t)B64_ENC[i]] = (uint8_t)i;
+    for (int i = 0; i < 4096; i++) {
+        B64_ENC12[i] = (uint32_t)(uint8_t)B64_ENC[i >> 6] | ((uint32_t)(uint8_t)B64_ENC[i & 63] << 8);
+    }
+    for (int i = 0; i < 256; i++) {
+        uint32_t v = B64_DEC[i];
+        B64_DEC4[i]       = v << 2;
+        B64_DEC4[256 + i] = (v >> 4) | ((v & 15u) << 12);
+        B64_DEC4[512 + i] = ((v >> 2) << 8) | ((v & 3u) << 22);
+        B64_DEC4[768 + i] = v << 16;
+    }
 }
 
 static uint64_t fnv_bytes(const uint8_t *b, size_t n) {
@@ -347,56 +428,106 @@ static uint64_t bench_base64_optimized(void) {
     size_t n = (size_t)bench_black_box_u64(B64_LEN);
     const uint8_t *s = g_b64_src;
     uint8_t *o = g_b64_enc;
+    size_t full_blocks = n / 24;
     size_t i = 0, j = 0;
-    // Unrolled 12-byte -> 16-byte chunks
-    for (; i + 12 <= n; i += 12, j += 16) {
-        uint32_t v0 = ((uint32_t)s[i] << 16) | ((uint32_t)s[i+1] << 8) | s[i+2];
-        uint32_t v1 = ((uint32_t)s[i+3] << 16) | ((uint32_t)s[i+4] << 8) | s[i+5];
-        uint32_t v2 = ((uint32_t)s[i+6] << 16) | ((uint32_t)s[i+7] << 8) | s[i+8];
-        uint32_t v3 = ((uint32_t)s[i+9] << 16) | ((uint32_t)s[i+10] << 8) | s[i+11];
-        o[j+0]  = B64_ENC[(v0 >> 18) & 63]; o[j+1]  = B64_ENC[(v0 >> 12) & 63];
-        o[j+2]  = B64_ENC[(v0 >> 6) & 63];  o[j+3]  = B64_ENC[v0 & 63];
-        o[j+4]  = B64_ENC[(v1 >> 18) & 63]; o[j+5]  = B64_ENC[(v1 >> 12) & 63];
-        o[j+6]  = B64_ENC[(v1 >> 6) & 63];  o[j+7]  = B64_ENC[v1 & 63];
-        o[j+8]  = B64_ENC[(v2 >> 18) & 63]; o[j+9]  = B64_ENC[(v2 >> 12) & 63];
-        o[j+10] = B64_ENC[(v2 >> 6) & 63];  o[j+11] = B64_ENC[v2 & 63];
-        o[j+12] = B64_ENC[(v3 >> 18) & 63]; o[j+13] = B64_ENC[(v3 >> 12) & 63];
-        o[j+14] = B64_ENC[(v3 >> 6) & 63];  o[j+15] = B64_ENC[v3 & 63];
+    for (size_t b = 0; b < full_blocks; b++, i += 24, j += 32) {
+        uint64_t w0, w1, w2;
+        memcpy(&w0, s + i, 8);
+        memcpy(&w1, s + i + 8, 8);
+        memcpy(&w2, s + i + 16, 8);
+
+        uint32_t a0 = (uint32_t)w0;
+        uint32_t t0 = ((a0 & 255u) << 16) | (a0 & 65280u) | ((a0 >> 16) & 255u);
+        uint32_t e0 = B64_ENC12[(t0 >> 12) & 4095u] | (B64_ENC12[t0 & 4095u] << 16);
+        uint32_t a1 = (uint32_t)(w0 >> 24);
+        uint32_t t1 = ((a1 & 255u) << 16) | (a1 & 65280u) | ((a1 >> 16) & 255u);
+        uint32_t e1 = B64_ENC12[(t1 >> 12) & 4095u] | (B64_ENC12[t1 & 4095u] << 16);
+        uint64_t o0 = (uint64_t)e0 | ((uint64_t)e1 << 32);
+        memcpy(o + j, &o0, 8);
+
+        uint32_t a2 = (uint32_t)((w0 >> 48) | (w1 << 16));
+        uint32_t t2 = ((a2 & 255u) << 16) | (a2 & 65280u) | ((a2 >> 16) & 255u);
+        uint32_t e2 = B64_ENC12[(t2 >> 12) & 4095u] | (B64_ENC12[t2 & 4095u] << 16);
+        uint32_t a3 = (uint32_t)(w1 >> 8);
+        uint32_t t3 = ((a3 & 255u) << 16) | (a3 & 65280u) | ((a3 >> 16) & 255u);
+        uint32_t e3 = B64_ENC12[(t3 >> 12) & 4095u] | (B64_ENC12[t3 & 4095u] << 16);
+        uint64_t o1 = (uint64_t)e2 | ((uint64_t)e3 << 32);
+        memcpy(o + j + 8, &o1, 8);
+
+        uint32_t a4 = (uint32_t)(w1 >> 32);
+        uint32_t t4 = ((a4 & 255u) << 16) | (a4 & 65280u) | ((a4 >> 16) & 255u);
+        uint32_t e4 = B64_ENC12[(t4 >> 12) & 4095u] | (B64_ENC12[t4 & 4095u] << 16);
+        uint32_t a5 = (uint32_t)((w1 >> 56) | (w2 << 8));
+        uint32_t t5 = ((a5 & 255u) << 16) | (a5 & 65280u) | ((a5 >> 16) & 255u);
+        uint32_t e5 = B64_ENC12[(t5 >> 12) & 4095u] | (B64_ENC12[t5 & 4095u] << 16);
+        uint64_t o2 = (uint64_t)e4 | ((uint64_t)e5 << 32);
+        memcpy(o + j + 16, &o2, 8);
+
+        uint32_t a6 = (uint32_t)(w2 >> 16);
+        uint32_t t6 = ((a6 & 255u) << 16) | (a6 & 65280u) | ((a6 >> 16) & 255u);
+        uint32_t e6 = B64_ENC12[(t6 >> 12) & 4095u] | (B64_ENC12[t6 & 4095u] << 16);
+        uint32_t a7 = (uint32_t)(w2 >> 40);
+        uint32_t t7 = ((a7 & 255u) << 16) | (a7 & 65280u) | ((a7 >> 16) & 255u);
+        uint32_t e7 = B64_ENC12[(t7 >> 12) & 4095u] | (B64_ENC12[t7 & 4095u] << 16);
+        uint64_t o3 = (uint64_t)e6 | ((uint64_t)e7 << 32);
+        memcpy(o + j + 24, &o3, 8);
     }
     while (i + 3 <= n) {
-        uint32_t v = ((uint32_t)s[i] << 16) | ((uint32_t)s[i+1] << 8) | s[i+2];
-        o[j++] = B64_ENC[(v >> 18) & 63]; o[j++] = B64_ENC[(v >> 12) & 63];
-        o[j++] = B64_ENC[(v >> 6) & 63];  o[j++] = B64_ENC[v & 63];
-        i += 3;
+        uint32_t r;
+        memcpy(&r, s + i, 4);
+        uint32_t v = ((r & 255u) << 16) | (r & 65280u) | ((r >> 16) & 255u);
+        uint32_t e = B64_ENC12[(v >> 12) & 4095u] | (B64_ENC12[v & 4095u] << 16);
+        memcpy(o + j, &e, 4);
+        i += 3; j += 4;
     }
     if (i < n) {
         uint32_t b0 = s[i], b1 = (i + 1 < n) ? s[i+1] : 0;
-        o[j++] = B64_ENC[b0 >> 2];
-        o[j++] = B64_ENC[((b0 & 3) << 4) | (b1 >> 4)];
-        o[j++] = (i + 1 < n) ? B64_ENC[(b1 & 15) << 2] : '=';
-        o[j++] = '=';
+        uint32_t lo0 = B64_ENC12[((b0 << 4) | (b1 >> 4)) & 4095u];
+        uint32_t c2 = (i + 1 < n) ? (B64_ENC12[(b1 & 15u) << 2] >> 8) : (uint32_t)'=';
+        uint32_t e = lo0 | (c2 << 16) | ((uint32_t)'=' << 24);
+        memcpy(o + j, &e, 4);
+        j += 4;
     }
     size_t enc_len = j;
-    size_t body = (enc_len >= 4 && o[enc_len - 1] == '=') ? enc_len - 4 : enc_len;
+    size_t body = (enc_len >= 4) ? (enc_len - 4) : 0;
+    size_t dec_blocks = body >> 5;
     uint8_t *dst = g_b64_dec;
     size_t d = 0, k = 0;
-    for (; k + 16 <= body; k += 16, d += 12) {
-        uint32_t t0 = ((uint32_t)B64_DEC[o[k]]<<18)|((uint32_t)B64_DEC[o[k+1]]<<12)|((uint32_t)B64_DEC[o[k+2]]<<6)|B64_DEC[o[k+3]];
-        uint32_t t1 = ((uint32_t)B64_DEC[o[k+4]]<<18)|((uint32_t)B64_DEC[o[k+5]]<<12)|((uint32_t)B64_DEC[o[k+6]]<<6)|B64_DEC[o[k+7]];
-        uint32_t t2 = ((uint32_t)B64_DEC[o[k+8]]<<18)|((uint32_t)B64_DEC[o[k+9]]<<12)|((uint32_t)B64_DEC[o[k+10]]<<6)|B64_DEC[o[k+11]];
-        uint32_t t3 = ((uint32_t)B64_DEC[o[k+12]]<<18)|((uint32_t)B64_DEC[o[k+13]]<<12)|((uint32_t)B64_DEC[o[k+14]]<<6)|B64_DEC[o[k+15]];
-        dst[d+0]=t0>>16; dst[d+1]=(t0>>8)&255; dst[d+2]=t0&255;
-        dst[d+3]=t1>>16; dst[d+4]=(t1>>8)&255; dst[d+5]=t1&255;
-        dst[d+6]=t2>>16; dst[d+7]=(t2>>8)&255; dst[d+8]=t2&255;
-        dst[d+9]=t3>>16; dst[d+10]=(t3>>8)&255; dst[d+11]=t3&255;
+    for (size_t b = 0; b < dec_blocks; b++, k += 32, d += 24) {
+        uint64_t ew0, ew1, ew2, ew3;
+        memcpy(&ew0, o + k, 8);
+        memcpy(&ew1, o + k + 8, 8);
+        memcpy(&ew2, o + k + 16, 8);
+        memcpy(&ew3, o + k + 24, 8);
+        uint32_t q0 = (uint32_t)ew0, q1 = (uint32_t)(ew0 >> 32);
+        uint32_t q2 = (uint32_t)ew1, q3 = (uint32_t)(ew1 >> 32);
+        uint32_t q4 = (uint32_t)ew2, q5 = (uint32_t)(ew2 >> 32);
+        uint32_t q6 = (uint32_t)ew3, q7 = (uint32_t)(ew3 >> 32);
+        uint32_t d0 = B64_DEC4[q0 & 255u] | B64_DEC4[256u + ((q0 >> 8) & 255u)] | B64_DEC4[512u + ((q0 >> 16) & 255u)] | B64_DEC4[768u + (q0 >> 24)];
+        uint32_t d1 = B64_DEC4[q1 & 255u] | B64_DEC4[256u + ((q1 >> 8) & 255u)] | B64_DEC4[512u + ((q1 >> 16) & 255u)] | B64_DEC4[768u + (q1 >> 24)];
+        uint32_t d2 = B64_DEC4[q2 & 255u] | B64_DEC4[256u + ((q2 >> 8) & 255u)] | B64_DEC4[512u + ((q2 >> 16) & 255u)] | B64_DEC4[768u + (q2 >> 24)];
+        uint64_t dw0 = (uint64_t)(d0 | (d1 << 24)) | ((uint64_t)((d1 >> 8) | (d2 << 16)) << 32);
+        memcpy(dst + d, &dw0, 8);
+        uint32_t d3 = B64_DEC4[q3 & 255u] | B64_DEC4[256u + ((q3 >> 8) & 255u)] | B64_DEC4[512u + ((q3 >> 16) & 255u)] | B64_DEC4[768u + (q3 >> 24)];
+        uint32_t d4 = B64_DEC4[q4 & 255u] | B64_DEC4[256u + ((q4 >> 8) & 255u)] | B64_DEC4[512u + ((q4 >> 16) & 255u)] | B64_DEC4[768u + (q4 >> 24)];
+        uint32_t d5 = B64_DEC4[q5 & 255u] | B64_DEC4[256u + ((q5 >> 8) & 255u)] | B64_DEC4[512u + ((q5 >> 16) & 255u)] | B64_DEC4[768u + (q5 >> 24)];
+        uint64_t dw1 = (uint64_t)((d2 >> 16) | (d3 << 8)) | ((uint64_t)(d4 | (d5 << 24)) << 32);
+        memcpy(dst + d + 8, &dw1, 8);
+        uint32_t d6 = B64_DEC4[q6 & 255u] | B64_DEC4[256u + ((q6 >> 8) & 255u)] | B64_DEC4[512u + ((q6 >> 16) & 255u)] | B64_DEC4[768u + (q6 >> 24)];
+        uint32_t d7 = B64_DEC4[q7 & 255u] | B64_DEC4[256u + ((q7 >> 8) & 255u)] | B64_DEC4[512u + ((q7 >> 16) & 255u)] | B64_DEC4[768u + (q7 >> 24)];
+        uint64_t dw2 = (uint64_t)((d5 >> 8) | (d6 << 16)) | ((uint64_t)((d6 >> 16) | (d7 << 8)) << 32);
+        memcpy(dst + d + 16, &dw2, 8);
     }
     for (; k < enc_len; k += 4) {
-        uint32_t a = B64_DEC[o[k]], b = B64_DEC[o[k+1]];
-        uint32_t c = o[k+2] == '=' ? 0 : B64_DEC[o[k+2]];
-        uint32_t e = o[k+3] == '=' ? 0 : B64_DEC[o[k+3]];
-        dst[d++] = (uint8_t)((a << 2) | (b >> 4));
-        if (o[k+2] != '=') dst[d++] = (uint8_t)(((b & 15) << 4) | (c >> 2));
-        if (o[k+3] != '=') dst[d++] = (uint8_t)(((c & 3) << 6) | e);
+        uint32_t q;
+        memcpy(&q, o + k, 4);
+        uint32_t c2 = (q >> 16) & 255u;
+        uint32_t c3 = q >> 24;
+        uint32_t out3 = B64_DEC4[q & 255u] | B64_DEC4[256u + ((q >> 8) & 255u)] | B64_DEC4[512u + c2] | B64_DEC4[768u + c3];
+        memcpy(dst + d, &out3, 4);
+        d += 1;
+        if (c2 != '=') d += 1;
+        if (c3 != '=') d += 1;
     }
     return fnv_bytes(dst, d) ^ (uint64_t)enc_len;
 }
@@ -406,9 +537,9 @@ static uint64_t bench_base64_optimized(void) {
 // ============================================================================
 #define LZ_LEN 131072
 
-static uint8_t g_lz_src[LZ_LEN + 16];
-static uint8_t g_lz_cmp[LZ_LEN * 2];
-static uint8_t g_lz_dec[LZ_LEN + 16];
+static uint8_t g_lz_src[LZ_LEN + 32];
+static uint8_t g_lz_cmp[LZ_LEN * 2 + 32];
+static uint8_t g_lz_dec[LZ_LEN + 32];
 
 static void lz_init(void) {
     size_t pos = 0;
@@ -500,7 +631,9 @@ static uint64_t bench_lz_optimized(void) {
         int32_t prev = htab[h];
         htab[h] = (int32_t)i;
         uint32_t pv = 0;
-        if (prev >= 0) memcpy(&pv, g_lz_src + prev, 4);
+        if (prev >= 0 && (i - (size_t)prev) <= 65535) {
+            memcpy(&pv, g_lz_src + prev, 4);
+        }
         if (prev >= 0 && (i - (size_t)prev) <= 65535 && pv == v) {
             while (lit_start < i) {
                 size_t run = i - lit_start;
@@ -548,15 +681,29 @@ done_match:
         uint8_t tag = g_lz_cmp[p++];
         if (tag < 128) {
             size_t run = (size_t)tag + 1;
-            memcpy(g_lz_dec + d, g_lz_cmp + p, run);
+            size_t k = 0;
+            while (k < run) {
+                uint64_t w;
+                memcpy(&w, g_lz_cmp + p + k, 8);
+                memcpy(g_lz_dec + d + k, &w, 8);
+                k += 8;
+            }
             d += run; p += run;
         } else {
             size_t mlen = (size_t)(tag - 128) + 4;
-            size_t dist = (size_t)g_lz_cmp[p] | ((size_t)g_lz_cmp[p + 1] << 8);
+            uint16_t dist16;
+            memcpy(&dist16, g_lz_cmp + p, 2);
+            size_t dist = (size_t)dist16;
             p += 2;
             size_t src = d - dist;
-            if (dist >= mlen) {
-                memcpy(g_lz_dec + d, g_lz_dec + src, mlen);
+            if (dist >= 8) {
+                size_t k = 0;
+                while (k < mlen) {
+                    uint64_t w;
+                    memcpy(&w, g_lz_dec + src + k, 8);
+                    memcpy(g_lz_dec + d + k, &w, 8);
+                    k += 8;
+                }
                 d += mlen;
             } else {
                 for (size_t k = 0; k < mlen; k++) g_lz_dec[d++] = g_lz_dec[src + k];
@@ -639,51 +786,69 @@ static uint64_t bench_expr_idiomatic(void) {
     return (uint64_t)sum;
 }
 
-// Optimized iterative shunting-yard evaluator (zero recursion, flat stacks)
-static inline void apply_op(int64_t *vals, int *vp, uint8_t op) {
-    int64_t r = vals[--(*vp)];
-    int64_t l = vals[--(*vp)];
-    int64_t res = (op == '+') ? (l + r) : (op == '-') ? (l - r) : (op == '*') ? (l * r) : (l / r);
-    vals[(*vp)++] = res;
-}
-
+// Optimized iterative shunting-yard evaluator (register-cached TOS + masked stack index)
 static uint64_t bench_expr_optimized(void) {
-    const uint8_t *s = g_expr_buf;
+    const uint8_t *buf = g_expr_buf;
     size_t n = (size_t)bench_black_box_u64((uint64_t)g_expr_len);
     int64_t vals[32];
-    uint8_t ops[32];
-    int64_t sum = 0;
+    uint32_t ops[32];
     size_t i = 0;
+    int64_t sum = 0;
+    int64_t value = 0;
+    uint32_t depth = 0;
+    uint32_t top = 0;
     while (i < n) {
-        int vp = 0, op = 0;
-        while (i < n && s[i] != '\n') {
-            uint8_t c = s[i];
-            if (c >= '0' && c <= '9') {
-                int64_t v = c - '0';
-                i++;
-                while (i < n && s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i++] - '0'); }
-                vals[vp++] = v;
-            } else if (c == '(') {
-                ops[op++] = '(';
-                i++;
-            } else if (c == ')') {
-                while (op > 0 && ops[op - 1] != '(') apply_op(vals, &vp, ops[--op]);
-                if (op > 0) op--;
-                i++;
-            } else {
-                int prec = (c == '*' || c == '/') ? 2 : 1;
-                while (op > 0 && ops[op - 1] != '(') {
-                    int p2 = (ops[op - 1] == '*' || ops[op - 1] == '/') ? 2 : 1;
-                    if (p2 >= prec) apply_op(vals, &vp, ops[--op]);
-                    else break;
-                }
-                ops[op++] = c;
-                i++;
+        uint32_t c = (uint32_t)buf[i++];
+        uint32_t d0 = c - '0';
+        if (d0 <= 9u) {
+            value = (int64_t)d0;
+            while (i < n) {
+                c = (uint32_t)buf[i++];
+                uint32_t digit = c - '0';
+                if (digit > 9u) break;
+                value = value * 10 + (int64_t)digit;
             }
+            if (c - '0' <= 9u) c = '\n';
         }
-        while (op > 0) apply_op(vals, &vp, ops[--op]);
-        sum += vals[0] + 100000;
-        if (i < n) i++;
+        if (c == '(') {
+            uint32_t slot = depth & 31u;
+            vals[slot] = value;
+            ops[slot] = top;
+            depth++;
+            top = '(';
+            value = 0;
+            continue;
+        }
+        int high = (c == '*' || c == '/');
+        while (top != 0 && top != '(') {
+            if (high && top != '*' && top != '/') break;
+            depth--;
+            uint32_t slot = depth & 31u;
+            int64_t lhs = vals[slot];
+            value = (top == '+') ? (lhs + value)
+                  : (top == '-') ? (lhs - value)
+                  : (top == '*') ? (lhs * value)
+                  : (lhs / value);
+            top = ops[slot];
+        }
+        if (c == ')') {
+            depth--;
+            top = ops[depth & 31u];
+            continue;
+        }
+        if (c == '\n') {
+            sum += value + 100000;
+            value = 0;
+            depth = 0;
+            top = 0;
+            continue;
+        }
+        uint32_t slot = depth & 31u;
+        vals[slot] = value;
+        ops[slot] = top;
+        depth++;
+        top = c;
+        value = 0;
     }
     return (uint64_t)sum;
 }

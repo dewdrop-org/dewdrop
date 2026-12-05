@@ -15,43 +15,35 @@ fn make_data_buf() -> Vec<u8> {
 }
 
 struct CrcTables {
-    t0: [u32; 256],
-    t1: [u32; 256],
-    t2: [u32; 256],
-    t3: [u32; 256],
+    t: [[u32; 256]; 16],
 }
 
 fn make_crc_tables() -> CrcTables {
-    let mut t0 = [0u32; 256];
-    let mut t1 = [0u32; 256];
-    let mut t2 = [0u32; 256];
-    let mut t3 = [0u32; 256];
+    let mut t = [[0u32; 256]; 16];
     for b in 0..256 {
         let mut c = b as u32;
         for _ in 0..8 {
             c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB88320 } else { c >> 1 };
         }
-        t0[b] = c;
+        t[0][b] = c;
     }
-    for b in 0..256 {
-        let c1 = (t0[b] >> 8) ^ t0[(t0[b] & 0xFF) as usize];
-        let c2 = (c1 >> 8) ^ t0[(c1 & 0xFF) as usize];
-        let c3 = (c2 >> 8) ^ t0[(c2 & 0xFF) as usize];
-        t1[b] = c1;
-        t2[b] = c2;
-        t3[b] = c3;
+    for s in 1..16 {
+        for b in 0..256 {
+            let prev = t[s - 1][b];
+            t[s][b] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+        }
     }
-    CrcTables { t0, t1, t2, t3 }
+    CrcTables { t }
 }
 
 // ============================================================================
-// 1. IEEE CRC-32 (1 MiB buffer: 1-byte LUT vs Slicing-by-4)
+// 1. IEEE CRC-32 (1 MiB buffer: 1-byte LUT vs Slicing-by-16)
 // ============================================================================
 fn bench_crc32_idiomatic(buf: &[u8], tbl: &CrcTables) -> u64 {
     let buf = black_box(buf);
     let mut crc = 0xFFFF_FFFFu32;
     for &b in buf {
-        crc = (crc >> 8) ^ tbl.t0[((crc ^ b as u32) & 0xFF) as usize];
+        crc = (crc >> 8) ^ tbl.t[0][((crc ^ b as u32) & 0xFF) as usize];
     }
     (crc ^ 0xFFFF_FFFFu32) as u64
 }
@@ -59,17 +51,32 @@ fn bench_crc32_idiomatic(buf: &[u8], tbl: &CrcTables) -> u64 {
 fn bench_crc32_optimized(buf: &[u8], tbl: &CrcTables) -> u64 {
     let buf = black_box(buf);
     let mut crc = 0xFFFF_FFFFu32;
-    let mut chunks = buf.chunks_exact(4);
+    let mut chunks = buf.chunks_exact(16);
+    let t = &tbl.t;
     for c in &mut chunks {
-        let w = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        crc ^= w;
-        crc = tbl.t3[(crc & 0xFF) as usize]
-            ^ tbl.t2[((crc >> 8) & 0xFF) as usize]
-            ^ tbl.t1[((crc >> 16) & 0xFF) as usize]
-            ^ tbl.t0[(crc >> 24) as usize];
+        let w0 = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let w1 = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        let w2 = u32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+        let w3 = u32::from_le_bytes([c[12], c[13], c[14], c[15]]);
+        crc = t[15][(w0 & 0xFF) as usize]
+            ^ t[14][((w0 >> 8) & 0xFF) as usize]
+            ^ t[13][((w0 >> 16) & 0xFF) as usize]
+            ^ t[12][(w0 >> 24) as usize]
+            ^ t[11][(w1 & 0xFF) as usize]
+            ^ t[10][((w1 >> 8) & 0xFF) as usize]
+            ^ t[9][((w1 >> 16) & 0xFF) as usize]
+            ^ t[8][(w1 >> 24) as usize]
+            ^ t[7][(w2 & 0xFF) as usize]
+            ^ t[6][((w2 >> 8) & 0xFF) as usize]
+            ^ t[5][((w2 >> 16) & 0xFF) as usize]
+            ^ t[4][(w2 >> 24) as usize]
+            ^ t[3][(w3 & 0xFF) as usize]
+            ^ t[2][((w3 >> 8) & 0xFF) as usize]
+            ^ t[1][((w3 >> 16) & 0xFF) as usize]
+            ^ t[0][(w3 >> 24) as usize];
     }
     for &b in chunks.remainder() {
-        crc = (crc >> 8) ^ tbl.t0[((crc ^ b as u32) & 0xFF) as usize];
+        crc = (crc >> 8) ^ t[0][((crc ^ b as u32) & 0xFF) as usize];
     }
     (crc ^ 0xFFFF_FFFFu32) as u64
 }
@@ -96,7 +103,7 @@ fn xxh_merge_round(acc: u64, val: u64) -> u64 {
     (acc ^ v).wrapping_mul(XXH_P1).wrapping_add(XXH_P4)
 }
 
-#[inline(never)]
+#[inline]
 fn load_le64_bytes(buf: &[u8], off: usize) -> u64 {
     (buf[off] as u64)
         | ((buf[off + 1] as u64) << 8)
@@ -309,50 +316,69 @@ fn bench_varint_idiomatic(vals: &[u64], enc: &mut [u8]) -> u64 {
 fn bench_varint_optimized(vals: &[u64], enc: &mut [u8]) -> u64 {
     let vals = black_box(vals);
     let mut pos = 0usize;
-    for &val in vals {
-        if val < 16384 {
-            let hi = (val >> 7) as u32;
-            let cont = (hi != 0) as u32;
-            enc[pos] = ((val as u32 & 127) | (cont << 7)) as u8;
-            enc[pos + 1] = hi as u8;
-            pos += 1 + cont as usize;
-        } else {
-            let mut v = val;
-            while v >= 128 {
-                enc[pos] = ((v & 127) | 128) as u8;
+    let ep = enc.as_mut_ptr();
+    unsafe {
+        for &val in vals {
+            if val < 16384 {
+                let v32 = val as u32;
+                let hi = v32 >> 7;
+                let cont = (hi != 0) as u32;
+                let w = (v32 & 127) | (cont << 7) | (hi << 8);
+                std::ptr::write_unaligned(ep.add(pos) as *mut u32, w);
+                pos += 1 + cont as usize;
+            } else if val < 2_097_152 {
+                let v32 = val as u32;
+                let w = (v32 & 127) | 128 | (((v32 >> 7) & 127) << 8) | 32768 | ((v32 >> 14) << 16);
+                std::ptr::write_unaligned(ep.add(pos) as *mut u32, w);
+                pos += 3;
+            } else {
+                let mut v = val;
+                while v >= 128 {
+                    *ep.add(pos) = ((v & 127) | 128) as u8;
+                    pos += 1;
+                    v >>= 7;
+                }
+                *ep.add(pos) = v as u8;
                 pos += 1;
-                v >>= 7;
             }
-            enc[pos] = v as u8;
-            pos += 1;
         }
     }
     let encoded_len = pos as u64;
     let mut decoded_sum = 0u64;
     let mut p = 0usize;
     let n = vals.len();
-    for _ in 0..n {
-        let b0 = enc[p] as u32;
-        let b1 = enc[p + 1] as u32;
-        if (b0 & b1) < 128 {
-            let two = b0 >> 7;
-            let mask = 0u32.wrapping_sub(two);
-            decoded_sum = decoded_sum.wrapping_add(((b0 & 127) | ((b1 & mask) << 7)) as u64);
-            p += 1 + two as usize;
-        } else {
-            let mut v = ((b0 & 127) as u64) | (((b1 & 127) as u64) << 7);
-            p += 2;
-            let mut shift = 14u32;
-            loop {
-                let b = enc[p];
-                p += 1;
-                v |= ((b & 127) as u64) << shift;
-                if b < 128 {
-                    break;
+    let rp = enc.as_ptr();
+    unsafe {
+        for _ in 0..n {
+            let w = std::ptr::read_unaligned(rp.add(p) as *const u32);
+            let b0 = w & 255;
+            let b1 = (w >> 8) & 255;
+            if (b0 & b1) < 128 {
+                let two = b0 >> 7;
+                let mask = 0u32.wrapping_sub(two);
+                decoded_sum = decoded_sum.wrapping_add(((b0 & 127) | ((b1 & mask) << 7)) as u64);
+                p += 1 + two as usize;
+            } else {
+                let b2 = (w >> 16) & 255;
+                if b2 < 128 {
+                    decoded_sum = decoded_sum.wrapping_add(((b0 & 127) | ((b1 & 127) << 7) | (b2 << 14)) as u64);
+                    p += 3;
+                } else {
+                    let mut v = ((b0 & 127) as u64) | (((b1 & 127) as u64) << 7) | (((b2 & 127) as u64) << 14);
+                    p += 3;
+                    let mut shift = 21u32;
+                    loop {
+                        let b = *rp.add(p);
+                        p += 1;
+                        v |= ((b & 127) as u64) << shift;
+                        if b < 128 {
+                            break;
+                        }
+                        shift += 7;
+                    }
+                    decoded_sum = decoded_sum.wrapping_add(v);
                 }
-                shift += 7;
             }
-            decoded_sum = decoded_sum.wrapping_add(v);
         }
     }
     encoded_len.wrapping_mul(1_000_003) ^ decoded_sum
@@ -457,28 +483,88 @@ fn bench_utf8_idiomatic(buf: &[u8]) -> u64 {
 }
 
 fn bench_utf8_optimized(buf: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+
     let buf = black_box(buf);
     let n = buf.len();
     let mut codepoints = 0u64;
     let mut multibyte = 0u64;
-    let mut valid = 1u64;
     let mut i = 0usize;
+    let bp = buf.as_ptr();
+
+    unsafe {
+        let fe = _mm256_set1_epi8(0xFEu8 as i8);
+        let c0 = _mm256_set1_epi8(0xC0u8 as i8);
+        let e0 = _mm256_set1_epi8(0xE0u8 as i8);
+        let ed = _mm256_set1_epi8(0xEDu8 as i8);
+        let f0 = _mm256_set1_epi8(0xF0u8 as i8);
+        let f4 = _mm256_set1_epi8(0xF4u8 as i8);
+        let sign80 = _mm256_set1_epi8(0x80u8 as i8);
+        let f4_bias = _mm256_set1_epi8((0xF4u8 ^ 0x80u8) as i8);
+
+        while i + 32 <= n {
+            let bytes = _mm256_loadu_si256(bp.add(i) as *const __m256i);
+            let high = _mm256_movemask_epi8(bytes) as u32;
+            if high == 0 {
+                i += 32;
+                codepoints += 32;
+                continue;
+            }
+            let twice = _mm256_add_epi8(bytes, bytes);
+            let four_times = _mm256_add_epi8(twice, twice);
+            let bit5 = _mm256_movemask_epi8(four_times) as u32;
+            let bit4 = _mm256_movemask_epi8(_mm256_add_epi8(four_times, four_times)) as u32;
+            let lead = high & (_mm256_movemask_epi8(twice) as u32);
+            let three_or_more = lead & bit5;
+            let four = three_or_more & bit4;
+            let cont = high ^ lead;
+            let expected = (lead << 1) | (three_or_more << 2) | (four << 3);
+            if expected != cont {
+                break;
+            }
+            let illegal = _mm256_or_si256(
+                _mm256_cmpeq_epi8(_mm256_and_si256(bytes, fe), c0),
+                _mm256_cmpgt_epi8(_mm256_xor_si256(bytes, sign80), f4_bias),
+            );
+            if _mm256_movemask_epi8(illegal) != 0 {
+                break;
+            }
+            let e0_next = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, e0)) as u32) << 1;
+            let ed_next = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, ed)) as u32) << 1;
+            let f0_next = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, f0)) as u32) << 1;
+            let f4_next = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, f4)) as u32) << 1;
+            let top = bit5 | bit4;
+            if (e0_next & bit5) != e0_next
+                || (ed_next & bit5) != 0
+                || (f0_next & top) != f0_next
+                || (f4_next & top) != 0
+            {
+                break;
+            }
+
+            let tail = if (lead & 0x8000_0000) != 0 {
+                1u32
+            } else if (three_or_more & 0x4000_0000) != 0 {
+                2u32
+            } else if (four & 0x2000_0000) != 0 {
+                3u32
+            } else {
+                0u32
+            };
+            let used = 0xFFFF_FFFFu32 >> tail;
+            let count = 32 - tail;
+            codepoints += (count - (cont & used).count_ones()) as u64;
+            multibyte += (lead & used).count_ones() as u64;
+            i += count as usize;
+        }
+    }
+
+    let mut valid = 1u64;
     while i < n {
         let b0 = buf[i];
         if b0 < 0x80 {
-            while i + 8 <= n {
-                let w = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                if (w & 0x8080_8080_8080_8080) == 0 {
-                    codepoints += 8;
-                    i += 8;
-                } else {
-                    break;
-                }
-            }
-            while i < n && buf[i] < 0x80 {
-                codepoints += 1;
-                i += 1;
-            }
+            codepoints += 1;
+            i += 1;
         } else if (0xC2..=0xDF).contains(&b0) {
             if i + 1 >= n || (buf[i + 1] & 0xC0) != 0x80 {
                 valid = 0;

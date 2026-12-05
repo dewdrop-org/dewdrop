@@ -12,8 +12,12 @@ fn hash_u64_arr(a: const u64[:]) -> u64 {
 
 fn hash_u32_arr(a: const u32[:]) -> u64 {
     let n = a.len;
-    return (a[0] as u64) ^ ((a[n / 4] as u64) * 31) ^ ((a[n / 2] as u64) * 131)
-         ^ ((a[3 * n / 4] as u64) * 1009) ^ ((a[n - 1] as u64) * 65537);
+    let a0: u64 = a[0];
+    let a1: u64 = a[n / 4];
+    let a2: u64 = a[n / 2];
+    let a3: u64 = a[3 * n / 4];
+    let a4: u64 = a[n - 1];
+    return a0 ^ (a1 * 31) ^ (a2 * 131) ^ (a3 * 1009) ^ (a4 * 65537);
 }
 
 fn bench_sort_u64_idiomatic(src: const u64[:], work: u64[:]) -> u64 {
@@ -22,33 +26,95 @@ fn bench_sort_u64_idiomatic(src: const u64[:], work: u64[:]) -> u64 {
     return hash_u64_arr(work);
 }
 
-fn radix_pass_u64(src: const u64[:], dst: u64[:], cnt: i64[256]&, shift: u64) {
-    var sum = 0;
-    for b in 256 { let c = cnt[b]; cnt[b] = sum; sum += c; }
-    for v in src {
-        let bucket = ((v >> shift) & 255) as i64;
-        let pos = cnt[bucket];
-        cnt[bucket] = pos + 1;
-        dst[pos] = v;
+fn insertion_sort_u64(a: u64[:]) {
+    let cnt = a.len;
+    for idx in 1..cnt {
+        let key = a[idx];
+        var j = idx;
+        while j > 0 && a[j - 1] > key {
+            a[j] = a[j - 1];
+            j -= 1;
+        }
+        a[j] = key;
     }
 }
 
-fn bench_sort_u64_optimized(src_in: const u64[:], work: u64[:], tmp: u64[:]) -> u64 {
-    for i in src_in.len { work[i] = src_in[i]; }
-    var h0: i64[256] = [0; 256]; var h1: i64[256] = [0; 256];
-    var h2: i64[256] = [0; 256]; var h3: i64[256] = [0; 256];
-    var h4: i64[256] = [0; 256]; var h5: i64[256] = [0; 256];
-    var h6: i64[256] = [0; 256]; var h7: i64[256] = [0; 256];
-    for v in work {
-        h0[(v & 255) as i64] += 1; h1[((v >> 8) & 255) as i64] += 1;
-        h2[((v >> 16) & 255) as i64] += 1; h3[((v >> 24) & 255) as i64] += 1;
-        h4[((v >> 32) & 255) as i64] += 1; h5[((v >> 40) & 255) as i64] += 1;
-        h6[((v >> 48) & 255) as i64] += 1; h7[((v >> 56) & 255) as i64] += 1;
+checkfree fn hist_u64_s56(a: const u64[:], hist: u32[256]&) {
+    for i in a.len {
+        hist[((a[i] >> 56) & 255) as! i64] += 1;
     }
-    radix_pass_u64(work, tmp, h0, 0);  radix_pass_u64(tmp, work, h1, 8);
-    radix_pass_u64(work, tmp, h2, 16); radix_pass_u64(tmp, work, h3, 24);
-    radix_pass_u64(work, tmp, h4, 32); radix_pass_u64(tmp, work, h5, 40);
-    radix_pass_u64(work, tmp, h6, 48); radix_pass_u64(tmp, work, h7, 56);
+}
+
+checkfree fn hist_u64_s48(a: const u64[:], hist: u32[256]&) {
+    for k in 256 { hist[k] = 0; }
+    for i in a.len {
+        hist[((a[i] >> 48) & 255) as! i64] += 1;
+    }
+}
+
+checkfree fn prefix_sum_256(hist: u32[256]&) -> u32 {
+    var sum: u32 = 0;
+    var max_c: u32 = 0;
+    for k in 256 {
+        let c = hist[k];
+        if c > max_c { max_c = c; }
+        hist[k] = sum;
+        sum += c;
+    }
+    return max_c;
+}
+
+fn bench_sort_u64_optimized(src_in: const u64[:], work: u64[:], tmp: u64[:]) -> u64 {
+    let n = src_in.len;
+    for i in n { work[i] = src_in[i]; }
+    var starts0: u32[256] = [0; 256];
+    var cursors0: u32[256] = [0; 256];
+    hist_u64_s56(work, cursors0);
+    if cursors0[((work[0] >> 56) & 255) as! i64] == n {
+        sort(work);
+        return hash_u64_arr(work);
+    }
+    var sum: u32 = 0;
+    for b in 256 {
+        let c = cursors0[b];
+        starts0[b] = sum;
+        cursors0[b] = sum;
+        sum += c;
+    }
+    for i in n {
+        let v = work[i];
+        let b = ((v >> 56) & 255) as! i64;
+        let pos = cursors0[b] as i64;
+        cursors0[b] = (pos + 1) as! u32;
+        tmp[pos] = v;
+    }
+    var hist1: u32[256] = [0; 256];
+    for b in 256 {
+        let start = starts0[b] as i64;
+        let end = cursors0[b] as i64;
+        let cnt = end - start;
+        if cnt == 0 { continue; }
+        if cnt <= 32 {
+            for i in cnt { work[start + i] = tmp[start + i]; }
+            if cnt > 1 { insertion_sort_u64(work[start..end]); }
+        } else {
+            hist_u64_s48(tmp[start..end], hist1);
+            let max_c = prefix_sum_256(hist1);
+            if max_c <= 32 {
+                for i in start..end {
+                    let v = tmp[i];
+                    let sb = ((v >> 48) & 255) as! i64;
+                    let pos = hist1[sb] as i64;
+                    hist1[sb] = (pos + 1) as! u32;
+                    work[start + pos] = v;
+                }
+                insertion_sort_u64(work[start..end]);
+            } else {
+                for i in cnt { work[start + i] = tmp[start + i]; }
+                sort(work[start..end]);
+            }
+        }
+    }
     return hash_u64_arr(work);
 }
 
@@ -58,25 +124,31 @@ fn bench_sort_u32_idiomatic(src: const u32[:], work: u32[:]) -> u64 {
     return hash_u32_arr(work);
 }
 
-fn radix_pass_u32(src: const u32[:], dst: u32[:], cnt: i64[256]&, shift: u32) {
-    var sum = 0;
-    for b in 256 { let c = cnt[b]; cnt[b] = sum; sum += c; }
+checkfree fn hist_u32_4pass(a: const u32[:], h0: u32[256]&, h1: u32[256]&, h2: u32[256]&, h3: u32[256]&) {
+    for i in a.len {
+        let v = a[i];
+        h0[(v & 255) as! i64] += 1;
+        h1[((v >> 8) & 255) as! i64] += 1;
+        h2[((v >> 16) & 255) as! i64] += 1;
+        h3[((v >> 24) & 255) as! i64] += 1;
+    }
+}
+
+fn radix_pass_u32(src: const u32[:], dst: u32[:], cnt: u32[256]&, shift: u32) {
+    let _ = prefix_sum_256(cnt);
     for v in src {
-        let bucket = ((v >> shift) & 255) as i64;
-        let pos = cnt[bucket];
-        cnt[bucket] = pos + 1;
+        let bucket = ((v >> shift) & 255) as! i64;
+        let pos = cnt[bucket] as i64;
+        cnt[bucket] = (pos + 1) as! u32;
         dst[pos] = v;
     }
 }
 
 fn bench_sort_u32_optimized(src_in: const u32[:], work: u32[:], tmp: u32[:]) -> u64 {
     for i in src_in.len { work[i] = src_in[i]; }
-    var h0: i64[256] = [0; 256]; var h1: i64[256] = [0; 256];
-    var h2: i64[256] = [0; 256]; var h3: i64[256] = [0; 256];
-    for v in work {
-        h0[(v & 255) as i64] += 1; h1[((v >> 8) & 255) as i64] += 1;
-        h2[((v >> 16) & 255) as i64] += 1; h3[((v >> 24) & 255) as i64] += 1;
-    }
+    var h0: u32[256] = [0; 256]; var h1: u32[256] = [0; 256];
+    var h2: u32[256] = [0; 256]; var h3: u32[256] = [0; 256];
+    hist_u32_4pass(work, h0, h1, h2, h3);
     radix_pass_u32(work, tmp, h0, 0);  radix_pass_u32(tmp, work, h1, 8);
     radix_pass_u32(work, tmp, h2, 16); radix_pass_u32(tmp, work, h3, 24);
     return hash_u32_arr(work);
@@ -109,7 +181,7 @@ fn bench_bsearch_optimized(sorted: const u64[:], queries: const u64[:]) -> u64 {
         while len > 1 {
             let half = len >> 1;
             let mid = base + half;
-            if sorted[mid] <= target { base = mid; }
+            base = if sorted[mid] <= target { mid } else { base };
             len -= half;
         }
         if sorted[base] == target { acc += (base as! u64) + 1; }
@@ -169,26 +241,44 @@ fn search_one_idiomatic(text: const u8[:], pat: const u8[:]) -> u64 {
     return sum + count * 1000003;
 }
 
-simd fn search_one_bmh(text: const u8[:], pat: const u8[:]) -> u64 {
+checkfree simd fn chunk_has_hit128(a: const u8[:], b: const u8[:], first: u8, last: u8) -> u8 {
+    if a.len < 128 || b.len < 128 { return 0; }
+    var hit: u8 = 0;
+    for k in 128 {
+        let d = (a[k] ^ first) | (b[k] ^ last);
+        if d == 0 { hit = 1; }
+    }
+    return hit;
+}
+
+fn search_one_opt(text: const u8[:], pat: const u8[:]) -> u64 {
     let n = text.len;
     let m = pat.len;
-    var shift: i64[256] = [m; 256];
-    for k in (m - 1) { shift[pat[k]] = m - 1 - k; }
-    let last = pat[m - 1];
+    let last_off = m - 1;
     let first = pat[0];
+    let last = pat[last_off];
+    let limit = n - m + 1;
     var count: u64 = 0;
     var sum: u64 = 0;
     var i = 0;
-    let limit = n - m;
-    while i <= limit {
-        let c = text[i + m - 1];
-        if c == last && text[i] == first {
-            if text[i..i + m] == pat {
-                count += 1;
-                sum += (i as! u64) + 1;
+    while i + 128 <= limit {
+        if chunk_has_hit128(text[i..i + 128], text[i + last_off..i + last_off + 128], first, last) != 0 {
+            for k in 128 {
+                let pos = i + k;
+                if text[pos] == first && text[pos + last_off] == last && text[pos..pos + m] == pat {
+                    count += 1;
+                    sum += (pos as! u64) + 1;
+                }
             }
         }
-        i += shift[c];
+        i += 128;
+    }
+    while i < limit {
+        if text[i] == first && text[i..i + m] == pat {
+            count += 1;
+            sum += (i as! u64) + 1;
+        }
+        i += 1;
     }
     return sum + count * 1000003;
 }
@@ -216,23 +306,37 @@ fn bench_strsearch_idiomatic(text: const u8[:]) -> u64 {
 
 fn bench_strsearch_optimized(text: const u8[:]) -> u64 {
     var total: u64 = 0;
-    total += search_one_bmh(text, "status=timeout");
-    total += search_one_bmh(text, "worker=13 status");
-    total += search_one_bmh(text, "latency=247ms");
-    total += search_one_bmh(text, "req=0999");
-    total += search_one_bmh(text, "2026-12-03 WARN");
-    total += search_one_bmh(text, "retry=3 code=503");
-    total += search_one_bmh(text, "cache=miss shard");
-    total += search_one_bmh(text, "worker=07 status=ok");
-    total += search_one_bmh(text, "nonexistent_needle");
-    total += search_one_bmh(text, "latency=000ms");
-    total += search_one_bmh(text, "INFO worker=15");
-    total += search_one_bmh(text, "shard=04 ok");
-    total += search_one_bmh(text, "ERR disk_full");
-    total += search_one_bmh(text, "req=0420\n");
-    total += search_one_bmh(text, "status=ok latency=111");
-    total += search_one_bmh(text, "worker=00 status=ok");
+    total += search_one_opt(text, "status=timeout");
+    total += search_one_opt(text, "worker=13 status");
+    total += search_one_opt(text, "latency=247ms");
+    total += search_one_opt(text, "req=0999");
+    total += search_one_opt(text, "2026-12-03 WARN");
+    total += search_one_opt(text, "retry=3 code=503");
+    total += search_one_opt(text, "cache=miss shard");
+    total += search_one_opt(text, "worker=07 status=ok");
+    total += search_one_opt(text, "nonexistent_needle");
+    total += search_one_opt(text, "latency=000ms");
+    total += search_one_opt(text, "INFO worker=15");
+    total += search_one_opt(text, "shard=04 ok");
+    total += search_one_opt(text, "ERR disk_full");
+    total += search_one_opt(text, "req=0420\n");
+    total += search_one_opt(text, "status=ok latency=111");
+    total += search_one_opt(text, "worker=00 status=ok");
     return total;
+}
+
+fn dispatch_case(id: i64,
+                 src64: const u64[:], work64: u64[:], tmp64: u64[:],
+                 src32: const u32[:], work32: u32[:], tmp32: u32[:],
+                 sorted64: const u64[:], queries64: const u64[:], text: const u8[:]) -> u64 {
+    if id == 0 { return bench_sort_u64_idiomatic(src64, work64); }
+    else if id == 1 { return bench_sort_u64_optimized(src64, work64, tmp64); }
+    else if id == 2 { return bench_sort_u32_idiomatic(src32, work32); }
+    else if id == 3 { return bench_sort_u32_optimized(src32, work32, tmp32); }
+    else if id == 4 { return bench_bsearch_idiomatic(sorted64, queries64); }
+    else if id == 5 { return bench_bsearch_optimized(sorted64, queries64); }
+    else if id == 6 { return bench_strsearch_idiomatic(text); }
+    else { return bench_strsearch_optimized(text); }
 }
 
 fn run_case(name: const u8[:], variant: const u8[:], id: i64,
@@ -242,36 +346,22 @@ fn run_case(name: const u8[:], variant: const u8[:], id: i64,
     let min_ns: i64 = 15000000;
     let num_samples = 15;
     let t0 = clock_ns();
-    var chk: u64 = 0;
-    if id == 0 { chk = bench_sort_u64_idiomatic(src64, work64); }
-    else if id == 1 { chk = bench_sort_u64_optimized(src64, work64, tmp64); }
-    else if id == 2 { chk = bench_sort_u32_idiomatic(src32, work32); }
-    else if id == 3 { chk = bench_sort_u32_optimized(src32, work32, tmp32); }
-    else if id == 4 { chk = bench_bsearch_idiomatic(sorted64, queries64); }
-    else if id == 5 { chk = bench_bsearch_optimized(sorted64, queries64); }
-    else if id == 6 { chk = bench_strsearch_idiomatic(text); }
-    else { chk = bench_strsearch_optimized(text); }
-    chk = bench_black_box(chk);
+    var chk = bench_black_box(dispatch_case(id, src64, work64, tmp64, src32, work32, tmp32, sorted64, queries64, text));
     var dt = clock_ns() - t0;
     if dt <= 0 { dt = 1; }
     var batch = min_ns / dt;
     if batch < 1 { batch = 1; }
     if batch > 1000000 { batch = 1000000; }
+    for w in 2 {
+        chk = bench_black_box(dispatch_case(id, src64, work64, tmp64, src32, work32, tmp32, sorted64, queries64, text));
+    }
 
     var samples: u64[>..] = [];
     for s in num_samples {
         let start = clock_ns();
         var acc: u64 = 0;
         for i in batch {
-            if id == 0 { acc = bench_sort_u64_idiomatic(src64, work64); }
-            else if id == 1 { acc = bench_sort_u64_optimized(src64, work64, tmp64); }
-            else if id == 2 { acc = bench_sort_u32_idiomatic(src32, work32); }
-            else if id == 3 { acc = bench_sort_u32_optimized(src32, work32, tmp32); }
-            else if id == 4 { acc = bench_bsearch_idiomatic(sorted64, queries64); }
-            else if id == 5 { acc = bench_bsearch_optimized(sorted64, queries64); }
-            else if id == 6 { acc = bench_strsearch_idiomatic(text); }
-            else { acc = bench_strsearch_optimized(text); }
-            acc = bench_black_box(acc);
+            acc = bench_black_box(dispatch_case(id, src64, work64, tmp64, src32, work32, tmp32, sorted64, queries64, text));
         }
         let elapsed = clock_ns() - start;
         chk = acc;
@@ -298,9 +388,10 @@ fn main() {
     sort(sorted64);
     var qst: u64 = 0xCAFEBABE12345678;
     var queries64: u64[>..] = []; queries64.resize(SORT_N, 0);
+    let sort_n_u64: u64 = 100000;
     for i in SORT_N {
         let r = splitmix64_next(qst);
-        if (i & 1) == 0 { queries64[i] = sorted64[(r % (SORT_N as! u64)) as! i64]; }
+        if (i & 1) == 0 { queries64[i] = sorted64[(r % sort_n_u64) as! i64]; }
         else { queries64[i] = r; }
     }
     var text: u8[>..] = []; build_text(text);

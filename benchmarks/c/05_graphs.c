@@ -15,7 +15,6 @@ static void dijk_init(void) {
     uint64_t st = 1311768467463790320ULL; // 0x123456789ABCDEF0
     for (uint32_t u = 0; u < DIJK_V; u++) {
         uint32_t base = u * DIJK_DEG;
-        // Guarantee strong connectivity ring + 5 random edges
         g_dijk_to[base] = (u + 1) % DIJK_V;
         g_dijk_wt[base] = (uint32_t)((splitmix64_next(&st) % 500ULL) + 1ULL);
         for (uint32_t k = 1; k < DIJK_DEG; k++) {
@@ -39,15 +38,19 @@ static uint64_t bench_dijkstra_idiomatic(void) {
 
     while (hlen > 0) {
         HeapNode top = heap[0];
-        heap[0] = heap[--hlen];
-        size_t pos = 0;
-        while (1) {
-            size_t l = pos * 2 + 1, r = l + 1, sm = pos;
-            if (l < hlen && heap[l].dist < heap[sm].dist) sm = l;
-            if (r < hlen && heap[r].dist < heap[sm].dist) sm = r;
-            if (sm == pos) break;
-            HeapNode t = heap[pos]; heap[pos] = heap[sm]; heap[sm] = t;
-            pos = sm;
+        HeapNode last = heap[--hlen];
+        if (hlen > 0) {
+            size_t pos = 0;
+            while (1) {
+                size_t l = (pos << 1) + 1;
+                if (l >= hlen) break;
+                size_t r = l + 1;
+                size_t sm = (r < hlen && heap[r].dist < heap[l].dist) ? r : l;
+                if (last.dist <= heap[sm].dist) break;
+                heap[pos] = heap[sm];
+                pos = sm;
+            }
+            heap[pos] = last;
         }
         if (top.dist > dist[top.node]) continue;
         uint32_t base = top.node * DIJK_DEG;
@@ -57,13 +60,13 @@ static uint64_t bench_dijkstra_idiomatic(void) {
             if (nd < dist[v]) {
                 dist[v] = nd;
                 size_t p = hlen++;
-                heap[p] = (HeapNode){nd, v};
                 while (p > 0) {
                     size_t par = (p - 1) >> 1;
-                    if (heap[par].dist <= heap[p].dist) break;
-                    HeapNode t = heap[par]; heap[par] = heap[p]; heap[p] = t;
+                    if (heap[par].dist <= nd) break;
+                    heap[p] = heap[par];
                     p = par;
                 }
+                heap[p] = (HeapNode){nd, v};
             }
         }
     }
@@ -77,10 +80,13 @@ static uint64_t bench_dijkstra_idiomatic(void) {
 }
 
 // Optimized Dijkstra: 4-ary d-heap with packed 64-bit (dist << 16 | node) keys
+static uint64_t g_dijk_dist[DIJK_V];
+static uint64_t g_dijk_heap[DIJK_E + 64];
+
 static uint64_t bench_dijkstra_optimized(void) {
     uint32_t V = (uint32_t)bench_black_box_u64(DIJK_V);
-    static uint64_t dist[DIJK_V];
-    static uint64_t heap[DIJK_E + 64];
+    uint64_t *dist = g_dijk_dist;
+    uint64_t *heap = g_dijk_heap;
     for (uint32_t i = 0; i < V; i++) dist[i] = DIJK_INF;
     dist[0] = 0;
     size_t hlen = 1;
@@ -156,9 +162,77 @@ static void mst_init(void) {
     }
 }
 
-static int cmp_u64_edge(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-    return (x > y) - (x < y);
+static inline void insertion_sort_u64(uint64_t *a, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        uint64_t key = a[i];
+        size_t j = i;
+        while (j > 0 && a[j - 1] > key) {
+            a[j] = a[j - 1];
+            j--;
+        }
+        a[j] = key;
+    }
+}
+
+static void sift_down_u64(uint64_t *a, size_t start, size_t end) {
+    size_t root = start;
+    uint64_t val = a[root];
+    while (2 * root + 1 < end) {
+        size_t child = 2 * root + 1;
+        if (child + 1 < end && a[child] < a[child + 1]) child++;
+        if (val >= a[child]) break;
+        a[root] = a[child];
+        root = child;
+    }
+    a[root] = val;
+}
+
+static void heapsort_u64(uint64_t *a, size_t n) {
+    for (size_t i = n / 2; i > 0; i--) sift_down_u64(a, i - 1, n);
+    for (size_t end = n; end > 1; end--) {
+        uint64_t t = a[0]; a[0] = a[end - 1]; a[end - 1] = t;
+        sift_down_u64(a, 0, end - 1);
+    }
+}
+
+static void introsort_u64_rec(uint64_t *a, size_t n, int depth) {
+    while (n > 24) {
+        if (depth == 0) {
+            heapsort_u64(a, n);
+            return;
+        }
+        depth--;
+        size_t mid = n >> 1;
+        if (a[mid] < a[0]) { uint64_t t = a[0]; a[0] = a[mid]; a[mid] = t; }
+        if (a[n - 1] < a[0]) { uint64_t t = a[0]; a[0] = a[n - 1]; a[n - 1] = t; }
+        if (a[n - 1] < a[mid]) { uint64_t t = a[mid]; a[mid] = a[n - 1]; a[n - 1] = t; }
+        uint64_t pivot = a[mid];
+        size_t i = 0, j = n - 1;
+        for (;;) {
+            while (a[i] < pivot) i++;
+            while (a[j] > pivot) j--;
+            if (i >= j) break;
+            uint64_t t = a[i]; a[i] = a[j]; a[j] = t;
+            i++; j--;
+        }
+        size_t left = j + 1;
+        size_t right = n - left;
+        if (left < right) {
+            introsort_u64_rec(a, left, depth);
+            a += left;
+            n = right;
+        } else {
+            introsort_u64_rec(a + left, right, depth);
+            n = left;
+        }
+    }
+    insertion_sort_u64(a, n);
+}
+
+static void sort_u64_idiomatic(uint64_t *a, size_t n) {
+    if (n < 2) return;
+    int depth = 2 * (63 - __builtin_clzll((unsigned long long)n));
+    introsort_u64_rec(a, n, depth);
 }
 
 static uint32_t dsu_find_rec(uint32_t *par, uint32_t x) {
@@ -172,7 +246,7 @@ static uint32_t dsu_find_rec(uint32_t *par, uint32_t x) {
 static uint64_t bench_kruskal_idiomatic(void) {
     uint32_t E = (uint32_t)bench_black_box_u64(MST_E);
     memcpy(g_mst_work, g_mst_edges, (size_t)E * sizeof(uint64_t));
-    qsort(g_mst_work, E, sizeof(uint64_t), cmp_u64_edge);
+    sort_u64_idiomatic(g_mst_work, E);
     uint32_t par[MST_V], sz[MST_V];
     for (uint32_t i = 0; i < MST_V; i++) { par[i] = i; sz[i] = 1; }
     uint64_t total_w = 0, added = 0;
@@ -194,7 +268,7 @@ static uint64_t bench_kruskal_idiomatic(void) {
 
 static uint64_t bench_kruskal_optimized(void) {
     uint32_t E = (uint32_t)bench_black_box_u64(MST_E);
-    // 2-pass radix sort on the 16-bit weight in bits 32..47!
+    // 2-pass 8-bit LSD radix sort on the 16-bit weight in bits 32..47 + path-halving DSU.
     uint32_t c0[256] = {0}, c1[256] = {0};
     for (uint32_t i = 0; i < E; i++) {
         uint64_t e = g_mst_edges[i];
@@ -247,7 +321,6 @@ static void scc_init(void) {
     uint64_t st = 246813579246813579ULL;
     for (uint32_t u = 0; u < SCC_V; u++) {
         uint32_t base = u * SCC_DEG;
-        // Mix local clusters (creating non-trivial SCCs) + global jumps
         for (uint32_t k = 0; k < SCC_DEG; k++) {
             uint64_t r = splitmix64_next(&st);
             if ((r & 3ULL) == 0) {
@@ -311,7 +384,6 @@ static uint64_t bench_scc_bfs_idiomatic(void) {
         }
     }
 
-    // BFS from vertex 0
     uint32_t *q = (uint32_t *)malloc(V * sizeof(uint32_t));
     int32_t *bdist = (int32_t *)malloc(V * sizeof(int32_t));
     for (uint32_t i = 0; i < V; i++) bdist[i] = -1;
@@ -335,80 +407,84 @@ static uint64_t bench_scc_bfs_idiomatic(void) {
     return (uint64_t)num_scc * 1000003ULL + (uint64_t)max_scc * 1009ULL + bfs_sum;
 }
 
-// Optimized Tarjan SCC + level-synchronous bitset BFS with zero mallocs
+// Optimized Tarjan SCC (sentinel disc[w]=65535, eliminating onst[] completely) + level-synchronous BFS
 static uint64_t bench_scc_bfs_optimized(void) {
     uint32_t V = (uint32_t)bench_black_box_u64(SCC_V);
-    static uint32_t disc[SCC_V], low[SCC_V], st[SCC_V], dfs_u[SCC_V];
-    static uint8_t dfs_k[SCC_V];
-    static uint64_t onst_bits[SCC_V / 64 + 1];
-    static uint64_t vis_bits[SCC_V / 64 + 1];
-    static uint32_t q[SCC_V];
+    uint32_t disc[SCC_V];
+    uint32_t st[SCC_V];
+    uint32_t dfs[SCC_V];
+    uint64_t vis_bits[SCC_V / 64 + 1];
 
     memset(disc, 0, V * sizeof(uint32_t));
-    memset(onst_bits, 0, sizeof(onst_bits));
-    uint32_t timer = 0, st_top = 0, num_scc = 0, max_scc = 0;
+    uint32_t timer = 0, num_scc = 0, max_scc = 0;
+    const uint32_t *to = g_scc_to;
 
     for (uint32_t start = 0; start < V; start++) {
         if (disc[start] != 0) continue;
-        uint32_t sp = 1;
-        dfs_u[0] = start; dfs_k[0] = 0;
-        disc[start] = low[start] = ++timer;
-        st[st_top++] = start;
-        onst_bits[start >> 6] |= 1ULL << (start & 63);
+        timer++;
+        disc[start] = timer;
+        st[0] = start;
+        uint32_t st_top = 1;
+        uint32_t depth = 0;
+        uint32_t u = start;
+        uint32_t k = 0;
+        uint32_t low = timer;
 
-        while (sp > 0) {
-            uint32_t u = dfs_u[sp - 1];
-            uint32_t k = dfs_k[sp - 1];
+        for (;;) {
             if (k < SCC_DEG) {
-                dfs_k[sp - 1] = (uint8_t)(k + 1);
-                uint32_t v = g_scc_to[u * SCC_DEG + k];
+                uint32_t v = to[u * SCC_DEG + k];
+                k++;
                 uint32_t dv = disc[v];
                 if (dv == 0) {
-                    disc[v] = low[v] = ++timer;
+                    dfs[depth++] = u | (k << 14) | (low << 16);
+                    u = v;
+                    k = 0;
+                    timer++;
+                    low = timer;
+                    disc[v] = timer;
                     st[st_top++] = v;
-                    onst_bits[v >> 6] |= 1ULL << (v & 63);
-                    dfs_u[sp] = v; dfs_k[sp] = 0; sp++;
-                } else if ((onst_bits[v >> 6] & (1ULL << (v & 63))) != 0 && dv < low[u]) {
-                    low[u] = dv;
+                    continue;
                 }
-            } else {
-                sp--;
-                if (sp > 0) {
-                    uint32_t p = dfs_u[sp - 1];
-                    if (low[u] < low[p]) low[p] = low[u];
-                }
-                if (low[u] == disc[u]) {
-                    uint32_t sz = 0;
-                    while (1) {
-                        uint32_t w = st[--st_top];
-                        onst_bits[w >> 6] &= ~(1ULL << (w & 63));
-                        sz++;
-                        if (w == u) break;
-                    }
-                    num_scc++;
-                    if (sz > max_scc) max_scc = sz;
-                }
+                if (dv < low) low = dv;
+                continue;
             }
+            if (low == disc[u]) {
+                uint32_t sz = 0;
+                for (;;) {
+                    uint32_t w = st[--st_top];
+                    disc[w] = 65535u;
+                    sz++;
+                    if (w == u) break;
+                }
+                num_scc++;
+                if (sz > max_scc) max_scc = sz;
+            }
+            if (depth == 0) break;
+            uint32_t frame = dfs[--depth];
+            u = frame & 16383u;
+            k = (frame >> 14) & 3u;
+            uint32_t parent_low = frame >> 16;
+            if (parent_low < low) low = parent_low;
         }
     }
 
-    // Level-synchronous BFS with bitset visited array (fits in 2 KiB L1!)
+    // Level-synchronous BFS reusing stack buffer `st` as queue and 2 KiB L1 `vis_bits`.
     memset(vis_bits, 0, sizeof(vis_bits));
     vis_bits[0] = 1ULL;
     uint32_t qh = 0, qt = 1;
-    q[0] = 0;
+    st[0] = 0;
     uint64_t bfs_sum = 0, depth = 0;
     while (qh < qt) {
         uint32_t level_end = qt;
         bfs_sum += depth * (uint64_t)(level_end - qh);
         while (qh < level_end) {
-            uint32_t base = q[qh++] * SCC_DEG;
+            uint32_t base = st[qh++] * SCC_DEG;
             for (uint32_t k = 0; k < SCC_DEG; k++) {
-                uint32_t v = g_scc_to[base + k];
+                uint32_t v = to[base + k];
                 uint64_t mask = 1ULL << (v & 63);
                 if ((vis_bits[v >> 6] & mask) == 0) {
                     vis_bits[v >> 6] |= mask;
-                    q[qt++] = v;
+                    st[qt++] = v;
                 }
             }
         }

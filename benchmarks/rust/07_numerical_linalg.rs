@@ -26,51 +26,53 @@ fn lu_make() -> (Vec<f64>, Vec<f64>) {
 }
 
 fn bench_lu_solve_idiomatic() -> u64 {
-    let mut a = vec![0.0f64; LU_N2];
-    let mut rhs = vec![0.0f64; LU_N];
-    let mut x = vec![0.0f64; LU_N];
-    for i in 0..LU_N {
-        for j in 0..LU_N {
+    let n = black_box(LU_N);
+    if n > LU_N { return 0; }
+    let mut a = vec![0.0f64; n * n];
+    let mut rhs = vec![0.0f64; n];
+    let mut x = vec![0.0f64; n];
+    for i in 0..n {
+        for j in 0..n {
             if i == j {
-                a[i * LU_N + j] = 20.0 + ((i * 17 + 3) & 31) as f64 * 0.1;
+                a[i * n + j] = 20.0 + ((i * 17 + 3) & 31) as f64 * 0.1;
             } else {
-                a[i * LU_N + j] = (((i * 31 + j * 13) & 63) as f64 - 32.0) * 0.01;
+                a[i * n + j] = (((i * 31 + j * 13) & 63) as f64 - 32.0) * 0.01;
             }
         }
         rhs[i] = ((i * 23 + 7) & 63) as f64 * 0.1 + 1.0;
     }
 
-    for k in 0..LU_N {
+    for k in 0..n {
         let mut piv = k;
-        let mut max_val = a[k * LU_N + k].abs();
-        for i in (k + 1)..LU_N {
-            let v = a[i * LU_N + k].abs();
+        let mut max_val = a[k * n + k].abs();
+        for i in (k + 1)..n {
+            let v = a[i * n + k].abs();
             if v > max_val {
                 max_val = v;
                 piv = i;
             }
         }
         if piv != k {
-            for j in k..LU_N {
-                a.swap(k * LU_N + j, piv * LU_N + j);
+            for j in k..n {
+                a.swap(k * n + j, piv * n + j);
             }
             rhs.swap(k, piv);
         }
-        for i in (k + 1)..LU_N {
-            let factor = a[i * LU_N + k] / a[k * LU_N + k];
-            for j in (k + 1)..LU_N {
-                a[i * LU_N + j] -= factor * a[k * LU_N + j];
+        for i in (k + 1)..n {
+            let factor = a[i * n + k] / a[k * n + k];
+            for j in (k + 1)..n {
+                a[i * n + j] -= factor * a[k * n + j];
             }
             rhs[i] -= factor * rhs[k];
         }
     }
 
-    for i in (0..LU_N).rev() {
+    for i in (0..n).rev() {
         let mut sum = rhs[i];
-        for j in (i + 1)..LU_N {
-            sum -= a[i * LU_N + j] * x[j];
+        for j in (i + 1)..n {
+            sum -= a[i * n + j] * x[j];
         }
-        x[i] = sum / a[i * LU_N + i];
+        x[i] = sum / a[i * n + i];
     }
 
     let acc: f64 = x.iter().map(|v| v.abs()).sum();
@@ -86,6 +88,8 @@ fn bench_lu_solve_optimized(
 ) -> u64 {
     use std::arch::x86_64::*;
 
+    let n = black_box(LU_N);
+    if n > LU_N { return 0; }
     work_a.copy_from_slice(orig_a);
     work_b.copy_from_slice(orig_b);
     let a = work_a.as_mut_ptr();
@@ -93,11 +97,11 @@ fn bench_lu_solve_optimized(
     let x = work_x.as_mut_ptr();
 
     unsafe {
-        for k in 0..LU_N {
+        for k in 0..n {
             let ak = a.add(k * LU_N);
             let mut piv = k;
             let mut max_val = (*ak.add(k)).abs();
-            for i in (k + 1)..LU_N {
+            for i in (k + 1)..n {
                 let v = (*a.add(i * LU_N + k)).abs();
                 if v > max_val {
                     max_val = v;
@@ -106,7 +110,7 @@ fn bench_lu_solve_optimized(
             }
             if piv != k {
                 let ap = a.add(piv * LU_N);
-                for j in k..LU_N {
+                for j in k..n {
                     std::ptr::swap(ak.add(j), ap.add(j));
                 }
                 std::ptr::swap(rhs.add(k), rhs.add(piv));
@@ -115,87 +119,68 @@ fn bench_lu_solve_optimized(
             let rk = *rhs.add(k);
 
             let mut i = k + 1;
-            while i + 1 < LU_N {
+            while i + 1 < n {
                 let ai0 = a.add(i * LU_N);
                 let ai1 = a.add((i + 1) * LU_N);
                 let f0 = *ai0.add(k) * inv_piv;
                 let f1 = *ai1.add(k) * inv_piv;
-                let skip0 = f0.abs() < 1e-15;
-                let skip1 = f1.abs() < 1e-15;
-                if !skip0 && !skip1 {
-                    *rhs.add(i) -= f0 * rk;
-                    *rhs.add(i + 1) -= f1 * rk;
-                    let vf0 = _mm256_set1_pd(f0);
-                    let vf1 = _mm256_set1_pd(f1);
-                    let mut j = k + 1;
-                    while j + 7 < LU_N {
-                        let ak0 = _mm256_loadu_pd(ak.add(j));
-                        let ak1 = _mm256_loadu_pd(ak.add(j + 4));
-                        _mm256_storeu_pd(ai0.add(j),     _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(ai0.add(j))));
-                        _mm256_storeu_pd(ai0.add(j + 4), _mm256_fnmadd_pd(vf0, ak1, _mm256_loadu_pd(ai0.add(j + 4))));
-                        _mm256_storeu_pd(ai1.add(j),     _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(ai1.add(j))));
-                        _mm256_storeu_pd(ai1.add(j + 4), _mm256_fnmadd_pd(vf1, ak1, _mm256_loadu_pd(ai1.add(j + 4))));
-                        j += 8;
-                    }
-                    while j + 3 < LU_N {
-                        let ak0 = _mm256_loadu_pd(ak.add(j));
-                        _mm256_storeu_pd(ai0.add(j), _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(ai0.add(j))));
-                        _mm256_storeu_pd(ai1.add(j), _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(ai1.add(j))));
-                        j += 4;
-                    }
-                    while j < LU_N {
-                        let akj = *ak.add(j);
-                        *ai0.add(j) -= f0 * akj;
-                        *ai1.add(j) -= f1 * akj;
-                        j += 1;
-                    }
-                } else if !skip0 || !skip1 {
-                    let (ai, f, row) = if skip0 { (ai1, f1, i + 1) } else { (ai0, f0, i) };
-                    *rhs.add(row) -= f * rk;
-                    let vf = _mm256_set1_pd(f);
-                    let mut j = k + 1;
-                    while j + 3 < LU_N {
-                        _mm256_storeu_pd(ai.add(j), _mm256_fnmadd_pd(vf, _mm256_loadu_pd(ak.add(j)), _mm256_loadu_pd(ai.add(j))));
-                        j += 4;
-                    }
-                    while j < LU_N {
-                        *ai.add(j) -= f * *ak.add(j);
-                        j += 1;
-                    }
+                *rhs.add(i) -= f0 * rk;
+                *rhs.add(i + 1) -= f1 * rk;
+                let vf0 = _mm256_set1_pd(f0);
+                let vf1 = _mm256_set1_pd(f1);
+                let mut j = k + 1;
+                while j + 7 < n {
+                    let ak0 = _mm256_loadu_pd(ak.add(j));
+                    let ak1 = _mm256_loadu_pd(ak.add(j + 4));
+                    _mm256_storeu_pd(ai0.add(j),     _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(ai0.add(j))));
+                    _mm256_storeu_pd(ai0.add(j + 4), _mm256_fnmadd_pd(vf0, ak1, _mm256_loadu_pd(ai0.add(j + 4))));
+                    _mm256_storeu_pd(ai1.add(j),     _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(ai1.add(j))));
+                    _mm256_storeu_pd(ai1.add(j + 4), _mm256_fnmadd_pd(vf1, ak1, _mm256_loadu_pd(ai1.add(j + 4))));
+                    j += 8;
+                }
+                while j + 3 < n {
+                    let ak0 = _mm256_loadu_pd(ak.add(j));
+                    _mm256_storeu_pd(ai0.add(j), _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(ai0.add(j))));
+                    _mm256_storeu_pd(ai1.add(j), _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(ai1.add(j))));
+                    j += 4;
+                }
+                while j < n {
+                    let akj = *ak.add(j);
+                    *ai0.add(j) -= f0 * akj;
+                    *ai1.add(j) -= f1 * akj;
+                    j += 1;
                 }
                 i += 2;
             }
-            if i < LU_N {
+            if i < n {
                 let ai = a.add(i * LU_N);
                 let f = *ai.add(k) * inv_piv;
-                if f.abs() >= 1e-15 {
-                    *rhs.add(i) -= f * rk;
-                    let vf = _mm256_set1_pd(f);
-                    let mut j = k + 1;
-                    while j + 3 < LU_N {
-                        _mm256_storeu_pd(ai.add(j), _mm256_fnmadd_pd(vf, _mm256_loadu_pd(ak.add(j)), _mm256_loadu_pd(ai.add(j))));
-                        j += 4;
-                    }
-                    while j < LU_N {
-                        *ai.add(j) -= f * *ak.add(j);
-                        j += 1;
-                    }
+                *rhs.add(i) -= f * rk;
+                let vf = _mm256_set1_pd(f);
+                let mut j = k + 1;
+                while j + 3 < n {
+                    _mm256_storeu_pd(ai.add(j), _mm256_fnmadd_pd(vf, _mm256_loadu_pd(ak.add(j)), _mm256_loadu_pd(ai.add(j))));
+                    j += 4;
+                }
+                while j < n {
+                    *ai.add(j) -= f * *ak.add(j);
+                    j += 1;
                 }
             }
         }
 
-        for i in (0..LU_N).rev() {
+        for i in (0..n).rev() {
             let ai = a.add(i * LU_N);
             let mut vacc = _mm256_setzero_pd();
             let mut j = i + 1;
-            while j + 3 < LU_N {
+            while j + 3 < n {
                 vacc = _mm256_fmadd_pd(_mm256_loadu_pd(ai.add(j)), _mm256_loadu_pd(x.add(j)), vacc);
                 j += 4;
             }
             let mut lanes = [0.0f64; 4];
             _mm256_storeu_pd(lanes.as_mut_ptr(), vacc);
             let mut dot = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
-            while j < LU_N {
+            while j < n {
                 dot += *ai.add(j) * *x.add(j);
                 j += 1;
             }
@@ -203,7 +188,7 @@ fn bench_lu_solve_optimized(
         }
     }
 
-    let acc: f64 = work_x.iter().map(|v| v.abs()).sum();
+    let acc: f64 = work_x[..n].iter().map(|v| v.abs()).sum();
     (acc * 1_000_000.0).round() as u64
 }
 
@@ -226,6 +211,7 @@ fn blur_make() -> Vec<u32> {
 }
 
 fn bench_conv2d_blur_idiomatic() -> u64 {
+    let rounds = black_box(BLUR_ROUNDS);
     let mut src = vec![0u32; IMG_N];
     let mut dst = vec![0u32; IMG_N];
     for y in 0..IMG_H {
@@ -235,7 +221,7 @@ fn bench_conv2d_blur_idiomatic() -> u64 {
             dst[y * IMG_W + x] = v;
         }
     }
-    for _ in 0..BLUR_ROUNDS {
+    for _ in 0..rounds {
         for y in 1..(IMG_H - 1) {
             for x in 1..(IMG_W - 1) {
                 let s =
@@ -275,8 +261,14 @@ unsafe fn blur_horiz_row_avx2(row: *const u32, out: *mut u32) {
 fn bench_conv2d_blur_optimized(orig: &[u32], buf_a: &mut [u32], buf_b: &mut [u32]) -> u64 {
     use std::arch::x86_64::*;
 
+    let rounds = black_box(BLUR_ROUNDS);
     buf_a.copy_from_slice(orig);
-    buf_b.copy_from_slice(orig);
+    buf_b[..IMG_W].copy_from_slice(&orig[..IMG_W]);
+    buf_b[(IMG_H - 1) * IMG_W..IMG_N].copy_from_slice(&orig[(IMG_H - 1) * IMG_W..IMG_N]);
+    for y in 1..(IMG_H - 1) {
+        buf_b[y * IMG_W] = orig[y * IMG_W];
+        buf_b[y * IMG_W + (IMG_W - 1)] = orig[y * IMG_W + (IMG_W - 1)];
+    }
     let mut src = buf_a.as_mut_ptr();
     let mut dst = buf_b.as_mut_ptr();
     let mut row0 = [0u32; IMG_W];
@@ -284,7 +276,7 @@ fn bench_conv2d_blur_optimized(orig: &[u32], buf_a: &mut [u32], buf_b: &mut [u32
     let mut row2 = [0u32; IMG_W];
 
     unsafe {
-        for _ in 0..BLUR_ROUNDS {
+        for _ in 0..rounds {
             let mut r0 = row0.as_mut_ptr();
             let mut r1 = row1.as_mut_ptr();
             let mut r2 = row2.as_mut_ptr();
@@ -339,24 +331,29 @@ fn prefix_hist_make() -> Vec<u32> {
 }
 
 fn bench_prefix_hist_idiomatic(inp: &[u32]) -> u64 {
+    let n = black_box(inp.len());
+    if n > inp.len() { return 0; }
     let mut hist = [0u32; 256];
-    let mut out = Vec::with_capacity(PH_N);
+    let mut out = vec![0u64; n];
     let mut acc = 0u64;
-    for &v in inp {
+    for i in 0..n {
+        let v = inp[i];
         hist[(v & 255) as usize] += 1;
         acc += v as u64;
-        out.push(acc);
+        out[i] = acc;
     }
     let mut hist_hash = 0u64;
     for b in 0..256 {
         hist_hash += hist[b] as u64 * (b as u64 * 17 + 1);
     }
-    hist_hash ^ out[PH_N - 1] ^ (out[PH_N / 2] * 31)
+    hist_hash ^ out[n - 1] ^ (out[n / 2] * 31)
 }
 
 fn bench_prefix_hist_optimized(inp: &[u32], out: &mut [u64]) -> u64 {
     use std::arch::x86_64::*;
 
+    let n = black_box(PH_N);
+    if n > inp.len() || n > out.len() { return 0; }
     let mut h0 = [0u32; 256];
     let mut h1 = [0u32; 256];
     let mut h2 = [0u32; 256];
@@ -367,7 +364,7 @@ fn bench_prefix_hist_optimized(inp: &[u32], out: &mut [u64]) -> u64 {
         let mut vacc = _mm256_setzero_si256();
         let vzero = _mm256_setzero_si256();
         let mut i = 0usize;
-        while i < PH_N {
+        while i < n {
             let raw = _mm_loadu_si128(ip.add(i) as *const __m128i);
             let v0 = *ip.add(i);
             let v1 = *ip.add(i + 1);
@@ -393,7 +390,7 @@ fn bench_prefix_hist_optimized(inp: &[u32], out: &mut [u64]) -> u64 {
         let c = h0[b] + h1[b] + h2[b] + h3[b];
         hist_hash += c as u64 * (b as u64 * 17 + 1);
     }
-    hist_hash ^ out[PH_N - 1] ^ (out[PH_N / 2] * 31)
+    hist_hash ^ out[n - 1] ^ (out[n / 2] * 31)
 }
 
 // ============================================================================

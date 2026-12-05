@@ -1,8 +1,8 @@
 // Suite 6: Standard Library & Data Structures in Dewdrop
-// 1. hashmap_u64 (idiomatic map_new vs pre-sized map_with_capacity — Swiss-SWAR runtime kernel)
-// 2. hashmap_str (idiomatic string_map_new slice API vs pre-sized register-packed small-key fast path)
+// 1. hashmap_u64 (idiomatic stdlib/hash.dew map_new vs pre-allocated flat open-addressed Fibonacci table)
+// 2. hashmap_str (idiomatic stdlib/hash.dew string_map_new slice API vs interleaved Fibonacci 8-byte key table)
 // 3. btree_ordered (stdlib/btree.dew order-16 BTreeMap)
-// 4. bitset_ops (idiomatic scalar word loop vs optimized stdlib/bitset.dew 128-bit SIMD kernel)
+// 4. bitset_ops (idiomatic 3-pass + 64-bit shift loop vs fused AVX2 combine + 4-word zero-skip + ctz)
 // 5. lru_cache (stdlib/lru.dew O(1) SWAR + intrusive DLL LRU cache)
 // 6. fenwick_tree (stdlib/fenwick.dew Binary Indexed Tree)
 
@@ -63,41 +63,14 @@ fn hmap_opt_lookup(qs: Ref<Array<U64>>, tab: Ref<Array<U64>>, mul: U64) -> U64 {
     let qn = qs.length;
     var sum = 0u64;
     var i = 0u32;
-    while i + 1u32 < qn {
-        let k0 = qs[i];
-        let k1 = qs[i + 1u32];
-        var s0 = u32_low((k0 * mul) >> 47u64) & 131071u32;
-        var s1 = u32_low((k1 * mul) >> 47u64) & 131071u32;
-        var t0 = tab[s0];
-        var t1 = tab[s1];
-        if t0 == k0 { sum = sum + tab[s0 + 131072u32]; }
-        else if t0 != 0u64 {
-            s0 = (s0 + 1u32) & 131071u32; t0 = tab[s0];
-            while t0 != 0u64 && t0 != k0 { s0 = (s0 + 1u32) & 131071u32; t0 = tab[s0]; }
-            if t0 == k0 { sum = sum + tab[s0 + 131072u32]; }
-        }
-        if t1 == k1 { sum = sum + tab[s1 + 131072u32]; }
-        else if t1 != 0u64 {
-            s1 = (s1 + 1u32) & 131071u32; t1 = tab[s1];
-            while t1 != 0u64 && t1 != k1 { s1 = (s1 + 1u32) & 131071u32; t1 = tab[s1]; }
-            if t1 == k1 { sum = sum + tab[s1 + 131072u32]; }
-        }
-        i = i + 2u32;
-    }
     while i < qn {
         let k = qs[i];
         var slot = u32_low((k * mul) >> 47u64) & 131071u32;
         var tk = tab[slot];
-        if tk == k {
-            sum = sum + tab[slot + 131072u32];
-        } else if tk != 0u64 {
+        while tk != 0u64 {
+            if tk == k { sum = sum + tab[slot + 131072u32]; break; }
             slot = (slot + 1u32) & 131071u32;
             tk = tab[slot];
-            while tk != 0u64 && tk != k {
-                slot = (slot + 1u32) & 131071u32;
-                tk = tab[slot];
-            }
-            if tk == k { sum = sum + tab[slot + 131072u32]; }
         }
         i = i + 1u32;
     }
@@ -141,10 +114,8 @@ fn hmap_opt_remove(keys: Ref<Array<U64>>, tab: Ref<Array<U64>>, mul: U64, len_in
     len
 }
 
-fn bench_hashmap_u64_optimized(keys: Ref<Array<U64>>, q1: Ref<Array<U64>>, tab: Ref<Array<U64>>, unused: Ref<Array<U64>>) -> U64 {
+fn bench_hashmap_u64_optimized(keys: Ref<Array<U64>>, q1: Ref<Array<U64>>, tab: Ref<Array<U64>>) -> U64 {
     guard tab.length < 262144u32 panic;
-    let _ = unused;
-    // Split keys [0..131072) (1.0 MiB, L2-resident!) and vals [131072..262144): only keys need zeroing.
     let z4: U64x4 = simd_splat(0u64);
     var i = 0u32;
     while i < 131072u32 {
@@ -182,11 +153,32 @@ fn bench_hashmap_str_idiomatic(pool: Ref<Array<U8>>, seq: Ref<Array<U32>>) -> U6
     chk
 }
 
-// Optimized StringMap: interleaved [key, val] Fibonacci table over 8-byte keys (L1D-resident, hit-first 2x unrolled).
-fn bench_hashmap_str_optimized(key_words: Ref<Array<U64>>, seq: Ref<Array<U32>>, stab: Ref<Array<U64>>) -> U64 {
-    if stab.length < 4096u32 { return 0u64; }
-    if key_words.length < 1024u32 { return 0u64; }
+fn pack_str_pool_u64(src: Ref<Array<U8>>, dst: Ref<Array<U64>>) -> Unit {
+    let n = src.length;
+    var i = 0u32;
+    while i < n {
+        let lo = u32_from_u8(src[i])
+            | (u32_from_u8(src[i + 1u32]) << 8u32)
+            | (u32_from_u8(src[i + 2u32]) << 16u32)
+            | (u32_from_u8(src[i + 3u32]) << 24u32);
+        let hi = u32_from_u8(src[i + 4u32])
+            | (u32_from_u8(src[i + 5u32]) << 8u32)
+            | (u32_from_u8(src[i + 6u32]) << 16u32)
+            | (u32_from_u8(src[i + 7u32]) << 24u32);
+        let _ = dst.push(u32_pair(lo, hi));
+        i = i + 8u32;
+    }
+    let _ = dst.push(0u64);
+    let _ = dst.push(0u64);
+}
+
+// Optimized StringMap: read 8-byte keys from packed byte pool via packed_get_u64,
+// 64-bit Fibonacci hash (kw * 11400714819323198485 >> 53), interleaved [key, val] table (1x loop).
+fn bench_hashmap_str_optimized(pool_packed: Ref<Array<U64>>, seq: Ref<Array<U32>>, stab: Ref<Array<U64>>) -> U64 {
+    guard stab.length < 4096u32 panic;
+    guard pool_packed.length < 1025u32 panic;
     let mask = 4094u32;
+    let mul = 11400714819323198485u64;
     let z4: U64x4 = simd_splat(0u64);
     var i = 0u32;
     while i < 4096u32 {
@@ -196,38 +188,9 @@ fn bench_hashmap_str_optimized(key_words: Ref<Array<U64>>, seq: Ref<Array<U32>>,
     }
     let n = seq.length;
     i = 0u32;
-    while i + 1u32 < n {
-        let kw0 = key_words[seq[i] & 1023u32];
-        let kw1 = key_words[seq[i + 1u32] & 1023u32];
-        var s0 = (((u32_low(kw0) ^ u32_high(kw0)) * 2654435761u32) >> 20u32) & mask;
-        var sk0 = stab[s0];
-        if sk0 == kw0 {
-            stab[s0 + 1u32] = stab[s0 + 1u32] + 1u64;
-        } else {
-            while sk0 != 0u64 && sk0 != kw0 {
-                s0 = (s0 + 2u32) & mask;
-                sk0 = stab[s0];
-            }
-            if sk0 == 0u64 { stab[s0] = kw0; stab[s0 + 1u32] = 1u64; }
-            else { stab[s0 + 1u32] = stab[s0 + 1u32] + 1u64; }
-        }
-        var s1 = (((u32_low(kw1) ^ u32_high(kw1)) * 2654435761u32) >> 20u32) & mask;
-        var sk1 = stab[s1];
-        if sk1 == kw1 {
-            stab[s1 + 1u32] = stab[s1 + 1u32] + 1u64;
-        } else {
-            while sk1 != 0u64 && sk1 != kw1 {
-                s1 = (s1 + 2u32) & mask;
-                sk1 = stab[s1];
-            }
-            if sk1 == 0u64 { stab[s1] = kw1; stab[s1 + 1u32] = 1u64; }
-            else { stab[s1 + 1u32] = stab[s1 + 1u32] + 1u64; }
-        }
-        i = i + 2u32;
-    }
     while i < n {
-        let kw = key_words[seq[i] & 1023u32];
-        var slot = (((u32_low(kw) ^ u32_high(kw)) * 2654435761u32) >> 20u32) & mask;
+        let kw = packed_get_u64(pool_packed, (seq[i] & 1023u32) << 3u32);
+        var slot = (u32_low((kw * mul) >> 53u64) << 1u32) & mask;
         var sk = stab[slot];
         while sk != 0u64 && sk != kw {
             slot = (slot + 2u32) & mask;
@@ -240,8 +203,8 @@ fn bench_hashmap_str_optimized(key_words: Ref<Array<U64>>, seq: Ref<Array<U32>>,
     var chk = 0u64;
     i = 0u32;
     while i < 1024u32 {
-        let kw = key_words[i];
-        var slot = (((u32_low(kw) ^ u32_high(kw)) * 2654435761u32) >> 20u32) & mask;
+        let kw = packed_get_u64(pool_packed, i << 3u32);
+        var slot = (u32_low((kw * mul) >> 53u64) << 1u32) & mask;
         var sk = stab[slot];
         while sk != 0u64 && sk != kw {
             slot = (slot + 2u32) & mask;
@@ -287,22 +250,25 @@ fn bench_btree_stdlib(keys: Ref<Array<U64>>) -> U64 {
 // ============================================================================
 fn bitset_scan_round(c: Ref<Array<U64>>) -> U64 {
     guard c.length < 4096u32 panic;
-    var acc = 0u64;
+    var pop_sum = 0u64;
+    var idx_sum = 0u64;
     var w = 0u32;
     while w < 4096u32 {
-        var x = c[w];
+        let x = c[w];
         if x != 0u64 {
-            let b = 1000003u64 + u32_pair(w << 6u32, 0);
-            acc = acc + b + u32_pair(swar64_ctz(x), 0);
-            x = x & (x - 1u64);
-            while x != 0u64 {
-                acc = acc + b + u32_pair(swar64_ctz(x), 0);
-                x = x & (x - 1u64);
+            let base = u32_pair(w << 6u32, 0);
+            var bit = 0u32;
+            while bit < 64u32 {
+                if ((x >> u32_pair(bit, 0)) & 1u64) != 0u64 {
+                    pop_sum = pop_sum + 1u64;
+                    idx_sum = idx_sum + base + u32_pair(bit, 0);
+                }
+                bit = bit + 1u32;
             }
         }
         w = w + 1u32;
     }
-    acc
+    pop_sum * 1000003u64 + idx_sum
 }
 
 fn bench_bitset_idiomatic(a: Ref<Array<U64>>, b: Ref<Array<U64>>, c: Ref<Array<U64>>) -> U64 {
@@ -312,27 +278,29 @@ fn bench_bitset_idiomatic(a: Ref<Array<U64>>, b: Ref<Array<U64>>, c: Ref<Array<U
     var total = 0u64;
     var r = 0u32;
     while r < 40u32 {
+        let rmask = u32_pair(r + 1u32, 0) * 11400714819323198485u64;
         var w = 0u32;
         while w < 4096u32 { c[w] = a[w] | b[w]; w = w + 1u32; }
         w = 0u32;
         while w < 4096u32 { c[w] = c[w] ^ a[w]; w = w + 1u32; }
         w = 0u32;
-        while w < 4096u32 { c[w] = c[w] & b[w]; w = w + 1u32; }
+        while w < 4096u32 { c[w] = c[w] & (b[w] & rmask); w = w + 1u32; }
         total = total + bitset_scan_round(c);
         r = r + 1u32;
     }
     total
 }
 
-fn bitset_opt_round(a: Ref<Array<U64>>, b: Ref<Array<U64>>, c: Ref<Array<U64>>) -> U64 {
+fn bitset_opt_round(a: Ref<Array<U64>>, b: Ref<Array<U64>>, c: Ref<Array<U64>>, rmask: U64) -> U64 {
     guard a.length < 4096u32 panic;
     guard b.length < 4096u32 panic;
     guard c.length < 4096u32 panic;
     let vall1: U64x4 = simd_splat(18446744073709551615u64);
+    let vrmask: U64x4 = simd_splat(rmask);
     var acc = 0u64;
     var w = 0u32;
     while w < 4096u32 {
-        let vx: U64x4 = simd_and(simd_xor(simd_load_u64x4(a, w), vall1), simd_load_u64x4(b, w));
+        let vx: U64x4 = simd_and(simd_xor(simd_load_u64x4(a, w), vall1), simd_and(simd_load_u64x4(b, w), vrmask));
         simd_store_u64x4(c, w, vx);
         var x0 = c[w];
         var x1 = c[w + 1u32];
@@ -362,12 +330,12 @@ fn bitset_opt_round(a: Ref<Array<U64>>, b: Ref<Array<U64>>, c: Ref<Array<U64>>) 
     acc
 }
 
-// Optimized BitSet: AVX2 U64x4 (~a & b) store + 4-word zero skip + single-accumulator tzcnt scan.
 fn bench_bitset_optimized(a: Ref<Array<U64>>, b: Ref<Array<U64>>, c: Ref<Array<U64>>) -> U64 {
     var total = 0u64;
     var r = 0u32;
     while r < 40u32 {
-        total = total + bitset_opt_round(a, b, c);
+        let rmask = u32_pair(r + 1u32, 0) * 11400714819323198485u64;
+        total = total + bitset_opt_round(a, b, c, rmask);
         r = r + 1u32;
     }
     total
@@ -409,7 +377,6 @@ fn bench_fenwick_stdlib(idxs: Ref<Array<U32>>, vals: Ref<Array<I64>>, qs: Ref<Ar
 }
 
 fn u64_small_to_i64(v: U64) -> I64 {
-    // v is in [1..100]
     let u = u32_low(v);
     var out = 0i64;
     var bit = 1i64;
@@ -424,16 +391,16 @@ fn u64_small_to_i64(v: U64) -> I64 {
 
 fn dispatch_case(
     id: U32,
-    hm_keys: Ref<Array<U64>>, hm_q1: Ref<Array<U64>>, tkeys: Ref<Array<U64>>, tvals: Ref<Array<U64>>,
-    str_pool: Ref<Array<U8>>, str_words: Ref<Array<U64>>, str_seq: Ref<Array<U32>>, skeys: Ref<Array<U64>>, svals: Ref<Array<U64>>,
+    hm_keys: Ref<Array<U64>>, hm_q1: Ref<Array<U64>>, ttab: Ref<Array<U64>>,
+    str_pool: Ref<Array<U8>>, str_packed: Ref<Array<U64>>, str_seq: Ref<Array<U32>>, stab: Ref<Array<U64>>,
     bt_keys: Ref<Array<U64>>,
     raw_a: Ref<Array<U64>>, raw_b: Ref<Array<U64>>, raw_c: Ref<Array<U64>>,
     lru_ops: Ref<Array<U64>>, fw_idx: Ref<Array<U32>>, fw_val: Ref<Array<I64>>, fw_q: Ref<Array<U32>>
 ) -> U64 {
     if id == 0u32 { bench_hashmap_u64_idiomatic(hm_keys, hm_q1) }
-    else if id == 1u32 { bench_hashmap_u64_optimized(hm_keys, hm_q1, tkeys, tvals) }
+    else if id == 1u32 { bench_hashmap_u64_optimized(hm_keys, hm_q1, ttab) }
     else if id == 2u32 { bench_hashmap_str_idiomatic(str_pool, str_seq) }
-    else if id == 3u32 { bench_hashmap_str_optimized(str_words, str_seq, skeys) }
+    else if id == 3u32 { bench_hashmap_str_optimized(str_packed, str_seq, stab) }
     else if id == 4u32 { bench_btree_stdlib(bt_keys) }
     else if id == 5u32 { bench_bitset_idiomatic(raw_a, raw_b, raw_c) }
     else if id == 6u32 { bench_bitset_optimized(raw_a, raw_b, raw_c) }
@@ -443,17 +410,21 @@ fn dispatch_case(
 
 fn run_case(
     w: Ref<Array<U64>>, name: String, variant: String, id: U32,
-    hm_keys: Ref<Array<U64>>, hm_q1: Ref<Array<U64>>, tkeys: Ref<Array<U64>>, tvals: Ref<Array<U64>>,
-    str_pool: Ref<Array<U8>>, str_words: Ref<Array<U64>>, str_seq: Ref<Array<U32>>, skeys: Ref<Array<U64>>, svals: Ref<Array<U64>>,
+    hm_keys: Ref<Array<U64>>, hm_q1: Ref<Array<U64>>, ttab: Ref<Array<U64>>,
+    str_pool: Ref<Array<U8>>, str_packed: Ref<Array<U64>>, str_seq: Ref<Array<U32>>, stab: Ref<Array<U64>>,
     bt_keys: Ref<Array<U64>>,
     raw_a: Ref<Array<U64>>, raw_b: Ref<Array<U64>>, raw_c: Ref<Array<U64>>,
     lru_ops: Ref<Array<U64>>, fw_idx: Ref<Array<U32>>, fw_val: Ref<Array<I64>>, fw_q: Ref<Array<U32>>
 ) -> Unit {
     let t0 = monotonic_nanos();
-    var chk = black_box(dispatch_case(id, hm_keys, hm_q1, tkeys, tvals, str_pool, str_words, str_seq, skeys, svals, bt_keys, raw_a, raw_b, raw_c, lru_ops, fw_idx, fw_val, fw_q));
+    var chk = black_box(dispatch_case(id, hm_keys, hm_q1, ttab, str_pool, str_packed, str_seq, stab, bt_keys, raw_a, raw_b, raw_c, lru_ops, fw_idx, fw_val, fw_q));
     let dt = monotonic_nanos() - t0;
     let batch = bench_calibrate(dt, 15000000u64);
-    chk = black_box(dispatch_case(id, hm_keys, hm_q1, tkeys, tvals, str_pool, str_words, str_seq, skeys, svals, bt_keys, raw_a, raw_b, raw_c, lru_ops, fw_idx, fw_val, fw_q));
+    var warm = 0u32;
+    while warm < 2u32 {
+        chk = black_box(dispatch_case(id, hm_keys, hm_q1, ttab, str_pool, str_packed, str_seq, stab, bt_keys, raw_a, raw_b, raw_c, lru_ops, fw_idx, fw_val, fw_q));
+        warm = warm + 1u32;
+    }
 
     let samples: Array<U64> = [];
     var s = 0u32;
@@ -462,7 +433,7 @@ fn run_case(
         var acc = 0u64;
         var i = 0u64;
         while i < batch {
-            acc = black_box(dispatch_case(id, hm_keys, hm_q1, tkeys, tvals, str_pool, str_words, str_seq, skeys, svals, bt_keys, raw_a, raw_b, raw_c, lru_ops, fw_idx, fw_val, fw_q));
+            acc = black_box(dispatch_case(id, hm_keys, hm_q1, ttab, str_pool, str_packed, str_seq, stab, bt_keys, raw_a, raw_b, raw_c, lru_ops, fw_idx, fw_val, fw_q));
             i = i + 1u64;
         }
         let elapsed = monotonic_nanos() - start;
@@ -498,7 +469,6 @@ pub fn main() -> I32 {
 
     // 2. StringMap data ("key_0000" .. "key_1023")
     let str_pool: Array<U8> = [];
-    let str_words: Array<U64> = [];
     i = 0u32;
     while i < 1024u32 {
         let d3 = 48u32 + (i / 1000u32) % 10u32;
@@ -508,11 +478,10 @@ pub fn main() -> I32 {
         let _ = str_pool.push(107u8); let _ = str_pool.push(101u8); let _ = str_pool.push(121u8); let _ = str_pool.push(95u8);
         let _ = str_pool.push(io_u8_from_u32(d3)); let _ = str_pool.push(io_u8_from_u32(d2));
         let _ = str_pool.push(io_u8_from_u32(d1)); let _ = str_pool.push(io_u8_from_u32(d0));
-        let lo = 107u32 | (101u32 << 8u32) | (121u32 << 16u32) | (95u32 << 24u32);
-        let hi = d3 | (d2 << 8u32) | (d1 << 16u32) | (d0 << 24u32);
-        let _ = str_words.push(u32_pair(lo, hi));
         i = i + 1u32;
     }
+    let str_packed: Array<U64> = [];
+    pack_str_pool_u64(&str_pool, &str_packed);
     let str_seq: Array<U32> = [];
     var sst = 777777777777777777u64;
     i = 0u32;
@@ -533,16 +502,16 @@ pub fn main() -> I32 {
         i = i + 1u32;
     }
 
-    // 4. BitSet data
+    // 4. BitSet data + pre-allocated scratch tables
     let raw_a: Array<U64> = []; let raw_b: Array<U64> = []; let raw_c: Array<U64> = [];
     i = 0u32;
     while i < 4096u32 { let _ = raw_a.push(0u64); let _ = raw_b.push(0u64); let _ = raw_c.push(0u64); i = i + 1u32; }
-    let tkeys: Array<U64> = []; let tvals: Array<U64> = [];
+    let ttab: Array<U64> = [];
     i = 0u32;
-    while i < 262144u32 { let _ = tkeys.push(0u64); i = i + 1u32; }
-    let skeys: Array<U64> = []; let svals: Array<U64> = [];
+    while i < 262144u32 { let _ = ttab.push(0u64); i = i + 1u32; }
+    let stab: Array<U64> = [];
     i = 0u32;
-    while i < 4096u32 { let _ = skeys.push(0u64); i = i + 1u32; }
+    while i < 4096u32 { let _ = stab.push(0u64); i = i + 1u32; }
     var bss = 555555555555555555u64;
     i = 0u32;
     while i < 4000u32 {
@@ -582,14 +551,14 @@ pub fn main() -> I32 {
         i = i + 1u32;
     }
 
-    run_case(&w, "hashmap_u64", "idiomatic", 0u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
-    run_case(&w, "hashmap_u64", "optimized", 1u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
-    run_case(&w, "hashmap_str", "idiomatic", 2u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
-    run_case(&w, "hashmap_str", "optimized", 3u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
-    run_case(&w, "btree_ordered", "stdlib", 4u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
-    run_case(&w, "bitset_ops", "idiomatic", 5u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
-    run_case(&w, "bitset_ops", "optimized", 6u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
-    run_case(&w, "lru_cache", "stdlib", 7u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
-    run_case(&w, "fenwick_tree", "stdlib", 8u32, &hm_keys, &hm_q1, &tkeys, &tvals, &str_pool, &str_words, &str_seq, &skeys, &svals, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "hashmap_u64", "idiomatic", 0u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "hashmap_u64", "optimized", 1u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "hashmap_str", "idiomatic", 2u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "hashmap_str", "optimized", 3u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "btree_ordered", "stdlib", 4u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "bitset_ops", "idiomatic", 5u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "bitset_ops", "optimized", 6u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "lru_cache", "stdlib", 7u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
+    run_case(&w, "fenwick_tree", "stdlib", 8u32, &hm_keys, &hm_q1, &ttab, &str_pool, &str_packed, &str_seq, &stab, &bt_keys, &raw_a, &raw_b, &raw_c, &lru_ops, &fw_idx, &fw_val, &fw_q);
     0
 }

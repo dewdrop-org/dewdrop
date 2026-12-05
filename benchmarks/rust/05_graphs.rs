@@ -173,46 +173,65 @@ fn bench_kruskal_idiomatic(edges: &[u64], work: &mut [u64]) -> u64 {
 
 fn bench_kruskal_optimized(edges: &[u64], work: &mut [u64], tmp: &mut [u64]) -> u64 {
     let edges = black_box(edges);
+    let n = edges.len();
     let mut c0 = [0u32; 256];
     let mut c1 = [0u32; 256];
-    for &e in edges {
-        c0[((e >> 32) & 255) as usize] += 1;
-        c1[((e >> 40) & 255) as usize] += 1;
-    }
-    let (mut s0, mut s1) = (0u32, 0u32);
-    for b in 0..256 {
-        let t0 = c0[b]; c0[b] = s0; s0 += t0;
-        let t1 = c1[b]; c1[b] = s1; s1 += t1;
-    }
-    for &e in edges {
-        let b = ((e >> 32) & 255) as usize;
-        tmp[c0[b] as usize] = e;
-        c0[b] += 1;
-    }
-    for &e in tmp.iter() {
-        let b = ((e >> 40) & 255) as usize;
-        work[c1[b] as usize] = e;
-        c1[b] += 1;
-    }
-    let mut par = [0u32; MST_V];
-    let mut sz = [1u32; MST_V];
-    for i in 0..MST_V { par[i] = i as u32; }
-    let (mut total_w, mut added) = (0u64, 0u64);
-    for &e in work.iter() {
-        let mut u = ((e >> 16) & 65535) as usize;
-        let mut v = (e & 65535) as usize;
-        while par[u] as usize != u { par[u] = par[par[u] as usize]; u = par[u] as usize; }
-        while par[v] as usize != v { par[v] = par[par[v] as usize]; v = par[v] as usize; }
-        if u != v {
-            if sz[u] < sz[v] { std::mem::swap(&mut u, &mut v); }
-            par[v] = u as u32;
-            sz[u] += sz[v];
-            total_w += e >> 32;
-            added += 1;
-            if added == (MST_V - 1) as u64 { break; }
+    unsafe {
+        for i in 0..n {
+            let e = *edges.get_unchecked(i);
+            *c0.get_unchecked_mut(((e >> 32) & 255) as usize) += 1;
+            *c1.get_unchecked_mut(((e >> 40) & 255) as usize) += 1;
         }
+        let (mut s0, mut s1) = (0u32, 0u32);
+        for b in 0..256 {
+            let t0 = *c0.get_unchecked(b); *c0.get_unchecked_mut(b) = s0; s0 += t0;
+            let t1 = *c1.get_unchecked(b); *c1.get_unchecked_mut(b) = s1; s1 += t1;
+        }
+        for i in 0..n {
+            let e = *edges.get_unchecked(i);
+            let b = ((e >> 32) & 255) as usize;
+            let pos = *c0.get_unchecked(b) as usize;
+            *c0.get_unchecked_mut(b) = (pos + 1) as u32;
+            *tmp.get_unchecked_mut(pos) = e;
+        }
+        for i in 0..n {
+            let e = *tmp.get_unchecked(i);
+            let b = ((e >> 40) & 255) as usize;
+            let pos = *c1.get_unchecked(b) as usize;
+            *c1.get_unchecked_mut(b) = (pos + 1) as u32;
+            *work.get_unchecked_mut(pos) = e;
+        }
+        let mut par = [0u32; MST_V];
+        let mut sz = [1u32; MST_V];
+        for i in 0..MST_V { *par.get_unchecked_mut(i) = i as u32; }
+        let (mut total_w, mut added) = (0u64, 0u64);
+        for i in 0..n {
+            let e = *work.get_unchecked(i);
+            let mut u = ((e >> 16) & 65535) as usize;
+            let mut v = (e & 65535) as usize;
+            while *par.get_unchecked(u) as usize != u {
+                let p = *par.get_unchecked(u) as usize;
+                let gp = *par.get_unchecked(p);
+                *par.get_unchecked_mut(u) = gp;
+                u = gp as usize;
+            }
+            while *par.get_unchecked(v) as usize != v {
+                let p = *par.get_unchecked(v) as usize;
+                let gp = *par.get_unchecked(p);
+                *par.get_unchecked_mut(v) = gp;
+                v = gp as usize;
+            }
+            if u != v {
+                if *sz.get_unchecked(u) < *sz.get_unchecked(v) { std::mem::swap(&mut u, &mut v); }
+                *par.get_unchecked_mut(v) = u as u32;
+                *sz.get_unchecked_mut(u) += *sz.get_unchecked(v);
+                total_w += e >> 32;
+                added += 1;
+                if added == (MST_V - 1) as u64 { break; }
+            }
+        }
+        total_w * 1_000_003 + added
     }
-    total_w * 1_000_003 + added
 }
 
 fn scc_init() -> Vec<u32> {
@@ -299,85 +318,94 @@ fn bench_scc_bfs_idiomatic(to: &[u32]) -> u64 {
     num_scc * 1_000_003 + max_scc * 1009 + bfs_sum
 }
 
+// Optimized sentinel-Tarjan (disc[w] = 65535 eliminating onst[] completely) + level-synchronous BFS.
 fn bench_scc_bfs_optimized(to: &[u32]) -> u64 {
     let to = black_box(to);
     let mut disc = [0u32; SCC_V];
-    let mut low = [0u32; SCC_V];
     let mut st = [0u32; SCC_V];
-    let mut dfs_u = [0u32; SCC_V];
-    let mut dfs_k = [0u8; SCC_V];
-    let mut onst_bits = [0u64; SCC_V / 64 + 1];
-    let (mut timer, mut st_top, mut num_scc, mut max_scc) = (0u32, 0usize, 0u64, 0u64);
+    let mut dfs = [0u32; SCC_V];
+    let (mut timer, mut num_scc, mut max_scc) = (0u32, 0u64, 0u64);
 
-    for start in 0..SCC_V {
-        if disc[start] != 0 { continue; }
-        let mut sp = 1usize;
-        dfs_u[0] = start as u32; dfs_k[0] = 0;
-        timer += 1; disc[start] = timer; low[start] = timer;
-        st[st_top] = start as u32; st_top += 1;
-        onst_bits[start >> 6] |= 1u64 << (start & 63);
+    unsafe {
+        for start in 0..SCC_V {
+            if *disc.get_unchecked(start) != 0 { continue; }
+            timer += 1;
+            *disc.get_unchecked_mut(start) = timer;
+            *st.get_unchecked_mut(0) = start as u32;
+            let mut st_top = 1usize;
+            let mut depth = 0usize;
+            let mut u = start;
+            let mut k = 0usize;
+            let mut low = timer;
 
-        while sp > 0 {
-            let u = dfs_u[sp - 1] as usize;
-            let k = dfs_k[sp - 1] as usize;
-            if k < SCC_DEG {
-                dfs_k[sp - 1] = (k + 1) as u8;
-                let v = to[u * SCC_DEG + k] as usize;
-                let dv = disc[v];
-                if dv == 0 {
-                    timer += 1; disc[v] = timer; low[v] = timer;
-                    st[st_top] = v as u32; st_top += 1;
-                    onst_bits[v >> 6] |= 1u64 << (v & 63);
-                    dfs_u[sp] = v as u32; dfs_k[sp] = 0; sp += 1;
-                } else if (onst_bits[v >> 6] & (1u64 << (v & 63))) != 0 && dv < low[u] {
-                    low[u] = dv;
+            loop {
+                if k < SCC_DEG {
+                    let v = *to.get_unchecked(u * SCC_DEG + k) as usize;
+                    k += 1;
+                    let dv = *disc.get_unchecked(v);
+                    if dv == 0 {
+                        *dfs.get_unchecked_mut(depth) = (u as u32) | ((k as u32) << 14) | (low << 16);
+                        depth += 1;
+                        u = v;
+                        k = 0;
+                        timer += 1;
+                        low = timer;
+                        *disc.get_unchecked_mut(v) = timer;
+                        *st.get_unchecked_mut(st_top) = v as u32;
+                        st_top += 1;
+                        continue;
+                    }
+                    if dv < low { low = dv; }
+                    continue;
                 }
-            } else {
-                sp -= 1;
-                if sp > 0 {
-                    let p = dfs_u[sp - 1] as usize;
-                    if low[u] < low[p] { low[p] = low[u]; }
-                }
-                if low[u] == disc[u] {
+                if low == *disc.get_unchecked(u) {
                     let mut sz = 0u64;
                     loop {
                         st_top -= 1;
-                        let w = st[st_top] as usize;
-                        onst_bits[w >> 6] &= !(1u64 << (w & 63));
+                        let w = *st.get_unchecked(st_top) as usize;
+                        *disc.get_unchecked_mut(w) = 65535;
                         sz += 1;
                         if w == u { break; }
                     }
                     num_scc += 1;
                     if sz > max_scc { max_scc = sz; }
                 }
+                if depth == 0 { break; }
+                depth -= 1;
+                let frame = *dfs.get_unchecked(depth);
+                u = (frame & 16383) as usize;
+                k = ((frame >> 14) & 3) as usize;
+                let parent_low = frame >> 16;
+                if parent_low < low { low = parent_low; }
             }
         }
-    }
 
-    let mut vis_bits = [0u64; SCC_V / 64 + 1];
-    let mut q = [0u32; SCC_V];
-    vis_bits[0] = 1;
-    let (mut qh, mut qt) = (0usize, 1usize);
-    let (mut bfs_sum, mut depth) = (0u64, 0u64);
-    while qh < qt {
-        let level_end = qt;
-        bfs_sum += depth * (level_end - qh) as u64;
-        while qh < level_end {
-            let base = q[qh] as usize * SCC_DEG;
-            qh += 1;
-            for k in 0..SCC_DEG {
-                let v = to[base + k] as usize;
-                let mask = 1u64 << (v & 63);
-                if (vis_bits[v >> 6] & mask) == 0 {
-                    vis_bits[v >> 6] |= mask;
-                    q[qt] = v as u32;
-                    qt += 1;
+        let mut vis_bits = [0u64; SCC_V / 64 + 1];
+        vis_bits[0] = 1;
+        *st.get_unchecked_mut(0) = 0;
+        let (mut qh, mut qt) = (0usize, 1usize);
+        let (mut bfs_sum, mut depth) = (0u64, 0u64);
+        while qh < qt {
+            let level_end = qt;
+            bfs_sum += depth * (level_end - qh) as u64;
+            while qh < level_end {
+                let base = *st.get_unchecked(qh) as usize * SCC_DEG;
+                qh += 1;
+                for k in 0..SCC_DEG {
+                    let v = *to.get_unchecked(base + k) as usize;
+                    let mask = 1u64 << (v & 63);
+                    let w = vis_bits.get_unchecked_mut(v >> 6);
+                    if (*w & mask) == 0 {
+                        *w |= mask;
+                        *st.get_unchecked_mut(qt) = v as u32;
+                        qt += 1;
+                    }
                 }
             }
+            depth += 1;
         }
-        depth += 1;
+        num_scc * 1_000_003 + max_scc * 1009 + bfs_sum
     }
-    num_scc * 1_000_003 + max_scc * 1009 + bfs_sum
 }
 
 fn main() {
