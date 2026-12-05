@@ -25,6 +25,7 @@ class Slot:
     generation: int
     identity: int
     growable: bool
+    is_bytes: bool = False
 
 
 @dataclass(frozen=True)
@@ -186,13 +187,15 @@ class Runtime:
         words, capacity, storage, extent = field("length"), field("capacity"), field("address", 8), field("extent", 8)
         generation, live = field("generation"), field("identity")
         serial = generation & 0x01FFFFFF
+        is_bytes = bool(generation & (1 << 29))
         if identity is not None and (live != (identity ^ 0xFFFFFFFF) or serial != identity >> 7 or serial == 0):
             raise InspectionError("stale Dew checked reference")
-        if words > capacity or (extent and capacity > extent // 4) or storage % 4:
+        max_cap = extent if is_bytes else extent // 4
+        if words > capacity or (extent and capacity > max_cap) or storage % 4:
             raise InspectionError("corrupt Dew slot length or storage address")
-        self.bound(storage, words * 4)
+        self.bound(storage, words if is_bytes else words * 4)
         self.stable(context)
-        return Slot(words, capacity, storage, serial, live, bool(generation & (1 << 31)))
+        return Slot(words, capacity, storage, serial, live, bool(generation & (1 << 31)), is_bytes)
 
     def aggregate(self, context, layouts, key, handle, *, depth=0):
         if depth > MAX_DEPTH:
@@ -216,8 +219,8 @@ class Runtime:
     def elements(self, context, slot, encoding, width, start, count, decode=None):
         if width not in (1, 4, 8) or not 0 <= count <= MAX_PAGE:
             raise InspectionError("Dew array page exceeds its limit")
-        step = max(4, width)
-        size = slot.words * 4
+        step = 1 if slot.is_bytes else max(4, width)
+        size = slot.words if slot.is_bytes else slot.words * 4
         if not slot.growable or size % step:
             raise InspectionError("Dew slot has an invalid array layout")
         length = size // step

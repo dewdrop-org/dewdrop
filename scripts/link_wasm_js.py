@@ -44,6 +44,7 @@ SCALAR_TYPES = {
 BRIDGE_HELPERS = (
     ("object", "__dew_js_object", "(param i32 i32) (result i32)"),
     ("array", "__dew_js_array", "(result i32)"),
+    ("array_u8", "__dew_js_array_u8", "(result i32)"),
     ("get", "__dew_js_get", "(param i32 i32) (result i32)"),
     ("set", "__dew_js_set", "(param i32 i32 i32) (result i32)"),
     ("push", "__dew_js_push", "(param i32 i32) (result i32)"),
@@ -345,8 +346,8 @@ def needed_helpers(abi):
     for tdef in types.values():
         kind = tdef["kind"]
         if kind == "array":
-            helpers.add("__dew_js_array")
             elem = SCALAR_TYPES[tdef["element"]]
+            helpers.add("__dew_js_array_u8" if elem == "U8" else "__dew_js_array")
             if elem in ("I64", "U64"):
                 helpers.update(("__dew_js_len64", "__dew_js_get64", "__dew_js_push64"))
             else:
@@ -634,7 +635,8 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
             js.append("    return dest;")
             js.append("  }")
             js.append(f"  function __lower_arr_t{tid}(value) {{")
-            js.append(f"    return __lower_arr_into_t{tid}(rt.__dew_js_array(), value);")
+            alloc = "rt.__dew_js_array_u8()" if elem == "U8" else "rt.__dew_js_array()"
+            js.append(f"    return __lower_arr_into_t{tid}({alloc}, value);")
             js.append("  }")
             js.append(f"  function __hoist_arr_t{tid}(handle) {{")
             if elem in ("I64", "U64"):
@@ -822,7 +824,8 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         if ret_agg:
             rtdef = types[exp["result"]]
             if rtdef["kind"] == "array":
-                js.append("        const __dest = rt.__dew_js_array();")
+                alloc = "rt.__dew_js_array_u8()" if SCALAR_TYPES[rtdef["element"]] == "U8" else "rt.__dew_js_array()"
+                js.append(f"        const __dest = {alloc};")
             else:
                 js.append(f"        const __dest = rt.__dew_js_object({rtdef['words']}, 0);")
             lowered_args.append("__dest")

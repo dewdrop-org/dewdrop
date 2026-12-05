@@ -75,7 +75,7 @@ const COL_BYTE1_MASK64: U64 = 65280
 const COL_NIL32: U32 = 4294967295
 const COL_MAX_HASH_CAP: U32 = 134217728
 const COL_MAX_HASH_CAP_OFF8: U32 = 134217720
-const LRU_HEADER_BYTES: U64 = 48
+const LRU_HEADER_BYTES: U64 = 64
 const LRU_NODE_BYTES: U64 = 32
 const LRU_NODE_SHIFT: U64 = 5
 const LRU_NODE_VAL_OFF: U64 = 8
@@ -133,16 +133,17 @@ const COL_U8_WORD3_OFF: U64 = 24
 const COL_U8_WORD_PACK_SHIFT: U64 = 24
 const COL_U8_PAIR_PACK_SHIFT: U64 = 16
 const LRU_MIN_BUCKETS: U32 = 8
-const LRU_LEN_OFF: U64 = 4
-const LRU_BUCKETS_OFF: U64 = 8
-const LRU_FREE_HEAD_OFF: U64 = 12
-const LRU_HEAD_TAIL_OFF: U64 = 16
-const LRU_TAIL_OFF: U64 = 20
-const LRU_NEXT_FRESH_OFF: U64 = 24
-const LRU_TOMBS_OFF: U64 = 28
-const LRU_SEED_OFF: U64 = 32
-const LRU_HITS_OFF: U64 = 40
-const LRU_MISSES_OFF: U64 = 44
+const LRU_NODES_OFF_OFF: U64 = 4
+const LRU_HEAD_TAIL_OFF: U64 = 8
+const LRU_TAIL_OFF: U64 = 12
+const LRU_SEED_OFF: U64 = 16
+const LRU_HITS_OFF: U64 = 24
+const LRU_MISSES_OFF: U64 = 28
+const LRU_SEAL_OFF: U64 = 32
+const LRU_LEN_OFF: U64 = 40
+const LRU_FREE_HEAD_OFF: U64 = 44
+const LRU_NEXT_FRESH_OFF: U64 = 48
+const LRU_SHIFT_OFF: U64 = 52
 const LRU_LINK_NEXT_OFF: U64 = 4
 const LRU_TOMB_REBUILD_SHIFT: U32 = 2
 const LRU_MIN_FAST_CAP: U32 = 1
@@ -160,6 +161,21 @@ fn col_mask_small_lo(lo: U64, len: U32) -> U64 {
     if len >= 8 { return lo; }
     if len == 0 { return 0u64; }
     lo & ((1u64 << u32_pair(len << 3, 0)) - 1u64)
+}
+
+fn col_pack_packed_bytes_le8(pbase: Address, start: U32, len: U32) -> U64 {
+    var at = pbase + u32_pair(start, 0);
+    if len == 8 { return raw_load64(at); }
+    var out = 0u64;
+    var sh = 0u64;
+    var rem = len;
+    while rem > 0 {
+        out = out | (u32_pair(raw_load8(at), 0) << sh);
+        at = at + 1;
+        sh = sh + 8;
+        rem = rem - 1;
+    }
+    out
 }
 
 fn col_pack_word_bytes_le8(wbase: Address, start: U32, len: U32) -> U64 {
@@ -433,33 +449,38 @@ export fn ds_hash_init(table_ref: U64, min_cap: U32, kind: U32, seed: U64) -> U3
 //   flags bit 0 = 1 if found, 0 if not found
 //   flags >> 1  = probe group steps taken
 fn hash_find_u64(base: Address, cap: U32, key: U64, hash: U64) -> U64 {
+    let ones = 72340172838076673u64;
+    let highs = 9259542123273814144u64;
     let groups = cap >> 3;
     let group_mask = groups - 1;
-    let h2 = col_h2(hash);
+    let tag_rep = u32_pair(128u32 | u32_low(hash >> 57), 0) * ones;
+    let ctrl_base = base + 32u64;
+    let entries = ctrl_base + u32_pair(cap, 0);
     var group = u32_high(hash) & group_mask;
     var step = 0u32;
-    var first_tomb = col_nil32();
-    let entries = base + 32u64 + u32_pair(cap, 0);
+    var first_tomb = COL_NIL32;
     while step < groups {
-        let ctrl = raw_load64(base + 32u64 + (u32_pair(group, 0) << 3));
-        var matches = col_swar_match(ctrl, h2);
+        let ctrl = raw_load64(ctrl_base + (u32_pair(group, 0) << 3));
+        let diff = ctrl ^ tag_rep;
+        var matches = (diff - ones) & (diff ^ COL_ALL_ONES64) & highs;
         while matches != 0 {
-            let lane = col_swar_lane(matches);
+            let lane = col_hash_ctz64(matches) >> 3;
             let idx = (group << 3) | lane;
             if raw_load64(entries + (u32_pair(idx, 0) << 4)) == key {
                 return u32_pair(idx, (step << 1) | 1u32);
             }
             matches = matches & (matches - 1);
         }
-        if first_tomb == col_nil32() {
-            let deleted = col_swar_match(ctrl, 1);
+        if first_tomb == COL_NIL32 {
+            let ddiff = ctrl ^ ones;
+            let deleted = (ddiff - ones) & (ddiff ^ COL_ALL_ONES64) & highs;
             if deleted != 0 {
-                first_tomb = (group << 3) | col_swar_lane(deleted);
+                first_tomb = (group << 3) | (col_hash_ctz64(deleted) >> 3);
             }
         }
-        let empty = col_swar_empty(ctrl);
+        let empty = (ctrl - ones) & (ctrl ^ COL_ALL_ONES64) & highs;
         if empty != 0 {
-            let target = if first_tomb != col_nil32() { first_tomb } else { (group << 3) | col_swar_lane(empty) };
+            let target = if first_tomb != COL_NIL32 { first_tomb } else { (group << 3) | (col_hash_ctz64(empty) >> 3) };
             return u32_pair(target, step << 1);
         }
         step = step + 1;
@@ -520,27 +541,39 @@ fn hash_rehash_slot(slot: Address, new_cap: U32, new_seed: U64) -> Unit {
                 let h = (s ^ (s >> 32)) * COL_STR_MIX_MUL;
                 let h2 = 128u32 | u32_low(h >> 57);
                 var group = u32_high(h) & group_mask;
-                var step = 0u32;
-                var placed = false;
-                while step <= group_mask {
-                    let ctrl = raw_load64(new_ctrl + (u32_pair(group, 0) << 3));
-                    let empty = (ctrl - ones) & (ctrl ^ all1) & highs;
-                    if empty != 0 {
-                        let dst = (group << 3) | (col_hash_ctz64(empty) >> 3);
-                        raw_store8(new_ctrl + u32_pair(dst, 0), h2);
-                        let dst_addr = new_entries + (u32_pair(dst, 0) << 4);
-                        raw_store64(dst_addr, k);
-                        raw_store64(dst_addr + 8, v);
-                        live = live + 1;
-                        placed = true;
-                        break;
+                let ctrl0 = raw_load64(new_ctrl + (u32_pair(group, 0) << 3));
+                let empty0 = (ctrl0 ^ all1) & highs;
+                if empty0 != 0 {
+                    let dst = (group << 3) | (col_hash_ctz64(empty0) >> 3);
+                    raw_store8(new_ctrl + u32_pair(dst, 0), h2);
+                    let dst_addr = new_entries + (u32_pair(dst, 0) << 4);
+                    raw_store64(dst_addr, k);
+                    raw_store64(dst_addr + 8, v);
+                    live = live + 1;
+                } else {
+                    var step = 1u32;
+                    group = (group + 1u32) & group_mask;
+                    var placed = false;
+                    while step <= group_mask {
+                        let ctrl = raw_load64(new_ctrl + (u32_pair(group, 0) << 3));
+                        let empty = (ctrl ^ all1) & highs;
+                        if empty != 0 {
+                            let dst = (group << 3) | (col_hash_ctz64(empty) >> 3);
+                            raw_store8(new_ctrl + u32_pair(dst, 0), h2);
+                            let dst_addr = new_entries + (u32_pair(dst, 0) << 4);
+                            raw_store64(dst_addr, k);
+                            raw_store64(dst_addr + 8, v);
+                            live = live + 1;
+                            placed = true;
+                            break;
+                        }
+                        step = step + 1;
+                        group = (group + step) & group_mask;
                     }
-                    step = step + 1;
-                    group = (group + step) & group_mask;
-                }
-                if !placed {
-                    let _ = checked_release_scratch(new_base, new_extent, 0);
-                    checked_trap(11);
+                    if !placed {
+                        let _ = checked_release_scratch(new_base, new_extent, 0);
+                        checked_trap(11);
+                    }
                 }
                 occ = occ & (occ - 1);
             }
@@ -615,7 +648,9 @@ fn hash_rehash_slot(slot: Address, new_cap: U32, new_seed: U64) -> Unit {
 
 fn hash_maybe_grow(slot: Address) -> Unit {
     let base = raw_load64(slot + 16);
-    let cap = u32_low(raw_load64(base));
+    let hdr0 = raw_load64(base);
+    let cap = u32_low(hdr0);
+    let kind = u32_high(hdr0);
     let counts = raw_load64(base + 8);
     let len = u32_low(counts);
     let tombs = u32_high(counts);
@@ -627,7 +662,8 @@ fn hash_maybe_grow(slot: Address) -> Unit {
             hash_rehash_slot(slot, cap, seed);
         } else {
             if cap >= COL_MAX_HASH_CAP { checked_trap(3); }
-            hash_rehash_slot(slot, cap << 1, seed);
+            let next_cap = if kind == 0 && cap <= 16384u32 { cap << 2 } else { cap << 1 };
+            hash_rehash_slot(slot, next_cap, seed);
         }
     }
 }
@@ -670,77 +706,136 @@ fn hash_put_u64_slow(slot: Address, key: U64, value: U64) -> Bool {
 }
 
 #feature(tasks_enabled != "true" && os == "linux")
+fn hash_put_u64_probe(slot: Address, key: U64, value: U64, h: U64, start_step: U32) -> Bool {
+    let base = raw_load64(slot + COL_SLOT_PTR_OFF);
+    let cap = raw_load32(base);
+    let c0 = raw_load64(base + COL_HASH_COUNTS_OFF);
+    let group_mask = (cap >> 3) - 1u32;
+    let h2 = 128u32 | u32_low(h >> 57u64);
+    let tag_rep = u32_pair(h2, 0) * 72340172838076673u64;
+    let ctrl_base = base + 32u64;
+    let entries = ctrl_base + u32_pair(cap, 0);
+    var group = (u32_high(h) + start_step) & group_mask;
+    var step = start_step;
+    var first_tomb = COL_NIL32;
+    while step <= group_mask {
+        let ctrl = raw_load64(ctrl_base + (u32_pair(group, 0) << 3));
+        let diff = ctrl ^ tag_rep;
+        var matches = (diff - 72340172838076673u64) & (diff ^ COL_ALL_ONES64) & 9259542123273814144u64;
+        while matches != 0 {
+            let idx = (group << 3) | (col_hash_ctz64(matches) >> 3);
+            let eaddr = entries + (u32_pair(idx, 0) << 4);
+            if raw_load64(eaddr) == key {
+                raw_store64(eaddr + 8u64, value);
+                return false;
+            }
+            matches = matches & (matches - 1u64);
+        }
+        if c0 >= 4294967296u64 && first_tomb == COL_NIL32 {
+            let ddiff = ctrl ^ 72340172838076673u64;
+            let del = (ddiff - 72340172838076673u64) & (ddiff ^ COL_ALL_ONES64) & 9259542123273814144u64;
+            if del != 0 {
+                first_tomb = (group << 3) | (col_hash_ctz64(del) >> 3);
+            }
+        }
+        let empty = (ctrl - 72340172838076673u64) & (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64;
+        if empty != 0 {
+            if step > COL_HASH_MAX_PROBE_STEPS { return hash_put_u64_slow(slot, key, value); }
+            var idx = 0u32;
+            var new_counts = c0 + 1u64;
+            if first_tomb != COL_NIL32 {
+                idx = first_tomb;
+                new_counts = c0 - 4294967295u64;
+            } else {
+                idx = (group << 3) | (col_hash_ctz64(empty) >> 3);
+            }
+            raw_store8(ctrl_base + u32_pair(idx, 0), h2);
+            let addr = entries + (u32_pair(idx, 0) << 4);
+            raw_store64(addr, key);
+            raw_store64(addr + 8u64, value);
+            raw_store64(base + COL_HASH_COUNTS_OFF, new_counts);
+            return true;
+        }
+        step = step + 1u32;
+        group = (group + step) & group_mask;
+    }
+    checked_trap(COL_TRAP_BOUNDS);
+    false
+}
+
+#feature(tasks_enabled != "true" && os == "linux")
 export fn ds_hash_put_u64(table_ref: U64, key: U64, value: U64) -> Bool {
-    if u32_low(table_ref) != COL_NIL32 { checked_trap(COL_TRAP_REF_TAG); }
-    let identity = u32_high(table_ref);
-    let handle = identity & COL_HANDLE_MASK;
+    let handle = u32_high(table_ref) & COL_HANDLE_MASK;
+    if handle >= COL_MAX_SLOTS { checked_trap(COL_TRAP_REF_GEN); }
     let context = checked_owner_context();
     if load_owner(context + COL_OWNER_THREAD_OFF) != checked_thread_key() { checked_trap(COL_TRAP_THREAD); }
-    if handle >= COL_MAX_SLOTS { checked_trap(COL_TRAP_REF_GEN); }
     let slot = context + COL_SLOTS_OFF + (u32_pair(handle, 0) << COL_SLOT_SHIFT);
-    if raw_load32(slot + COL_SLOT_GEN_OFF) != (identity ^ COL_NIL32) { checked_trap(COL_TRAP_REF_GEN); }
-    let avail = u32_pair(raw_load32(slot), 0) << COL_WORD_BYTES_SHIFT;
-    if avail < COL_HASH_HDR_BYTES { checked_trap(COL_TRAP_BOUNDS); }
+    if (u32_pair(raw_load32(slot + COL_SLOT_GEN_OFF), 0) << 32u64) != (table_ref ^ COL_ALL_ONES64) { checked_trap(COL_TRAP_REF_GEN); }
+    let words = raw_load32(slot);
+    if words < 8u32 { checked_trap(COL_TRAP_BOUNDS); }
     let base = raw_load64(slot + COL_SLOT_PTR_OFF);
     let hdr0 = raw_load64(base);
     let cap = u32_low(hdr0);
     if cap - COL_MIN_HASH_CAP > COL_MAX_HASH_CAP_OFF8 { checked_trap(COL_TRAP_BOUNDS); }
-    if ((cap & (cap - 1)) | u32_high(hdr0)) != 0 { checked_trap(COL_TRAP_BOUNDS); }
+    if ((cap & (cap - 1u32)) | u32_high(hdr0)) != 0 { checked_trap(COL_TRAP_BOUNDS); }
     let c64 = u32_pair(cap, 0);
-    if COL_HASH_HDR_BYTES + c64 + (c64 << 4) > avail { checked_trap(COL_TRAP_BOUNDS); }
+    if 8u64 + (c64 << 2u64) + (c64 >> 2u64) > u32_pair(words, 0) { checked_trap(COL_TRAP_BOUNDS); }
     let c0 = raw_load64(base + COL_HASH_COUNTS_OFF);
-    let hlen0 = u32_low(c0);
-    let tombs0 = u32_high(c0);
-    let used0 = u32_pair(hlen0, 0) + u32_pair(tombs0, 0);
+    let used0 = u32_pair(u32_low(c0), 0) + (c0 >> 32u64);
     if used0 > c64 { checked_trap(COL_TRAP_BOUNDS); }
-    if u32_low(used0) + 1 > cap - (cap >> COL_GROUP_LANES_SHIFT) { return hash_put_u64_slow(slot, key, value); }
+    if u32_low(used0) + 1u32 > cap - (cap >> COL_GROUP_LANES_SHIFT) { return hash_put_u64_slow(slot, key, value); }
 
     let s0 = key ^ raw_load64(base + COL_HASH_SEED_OFF);
-    let h = (s0 ^ (s0 >> 32)) * COL_STR_MIX_MUL;
-
-    let ones = u32_pair(COL_SWAR_ONES_LO, COL_SWAR_ONES_LO);
-    let highs = u32_pair(COL_SWAR_HIGHS_LO, COL_SWAR_HIGHS_LO);
-    let group = u32_high(h) & ((cap >> COL_GROUP_LANES_SHIFT) - 1);
+    let h = (s0 ^ (s0 >> 32u64)) * COL_STR_MIX_MUL;
+    let group = u32_high(h) & ((cap >> COL_GROUP_LANES_SHIFT) - 1u32);
     let h2 = COL_HASH_H2_BASE | u32_low(h >> COL_HASH_H2_SHIFT);
     let ctrl_base = base + COL_HASH_HDR_BYTES;
     let ctrl = raw_load64(ctrl_base + (u32_pair(group, 0) << COL_GROUP_CTRL_SHIFT));
-    let diff = ctrl ^ (u32_pair(h2, 0) * ones);
-    var matches = (diff - ones) & (diff ^ COL_ALL_ONES64) & highs;
-    let entries_group = ctrl_base + c64 + (u32_pair(group, 0) << COL_GROUP_ENTRY_SHIFT);
-    while matches != 0 {
-        let lane = col_hash_ctz64(matches) >> COL_SWAR_LANE_SHIFT;
-        let eaddr = entries_group + (u32_pair(lane, 0) << COL_ENTRY_BYTES_SHIFT);
-        if raw_load64(eaddr) == key {
-            raw_store64(eaddr + COL_HASH_ENTRY_VAL_OFF, value);
+    let diff = ctrl ^ (u32_pair(h2, 0) * 72340172838076673u64);
+    let matches = (diff - 72340172838076673u64) & (diff ^ COL_ALL_ONES64) & 9259542123273814144u64;
+    if matches != 0 {
+        let idx0 = (group << COL_GROUP_LANES_SHIFT) | (col_hash_ctz64(matches) >> COL_SWAR_LANE_SHIFT);
+        let eaddr0 = ctrl_base + c64 + (u32_pair(idx0, 0) << COL_ENTRY_BYTES_SHIFT);
+        if raw_load64(eaddr0) == key {
+            raw_store64(eaddr0 + COL_HASH_ENTRY_VAL_OFF, value);
             return false;
         }
-        matches = matches & (matches - 1);
+        return hash_put_u64_probe(slot, key, value, h, 0u32);
     }
-    let empty = (ctrl - ones) & (ctrl ^ COL_ALL_ONES64) & highs;
-    if empty == 0 {
-        return hash_put_u64_slow(slot, key, value);
+    if c0 < 4294967296u64 {
+        let empty = (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64;
+        if empty != 0 {
+            let idx = (group << COL_GROUP_LANES_SHIFT) | (col_hash_ctz64(empty) >> COL_SWAR_LANE_SHIFT);
+            raw_store8(ctrl_base + u32_pair(idx, 0), h2);
+            let addr = ctrl_base + c64 + (u32_pair(idx, 0) << COL_ENTRY_BYTES_SHIFT);
+            raw_store64(addr, key);
+            raw_store64(addr + COL_HASH_ENTRY_VAL_OFF, value);
+            raw_store64(ctrl_base - 24u64, c0 + 1u64);
+            return true;
+        }
+        return hash_put_u64_probe(slot, key, value, h, 1u32);
     }
-    var lane = 0u32;
-    var tombs = tombs0;
-    if tombs0 != 0 {
-        let ddiff = ctrl ^ ones;
-        let del = (ddiff - ones) & (ddiff ^ COL_ALL_ONES64) & highs;
+    let empty = (ctrl - 72340172838076673u64) & (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64;
+    if empty != 0 {
+        let ddiff = ctrl ^ 72340172838076673u64;
+        let del = (ddiff - 72340172838076673u64) & (ddiff ^ COL_ALL_ONES64) & 9259542123273814144u64;
+        var lane = 0u32;
+        var new_counts = c0 + 1u64;
         if del != 0 {
             lane = col_hash_ctz64(del) >> COL_SWAR_LANE_SHIFT;
-            tombs = tombs0 - 1;
+            new_counts = c0 - 4294967295u64;
         } else {
             lane = col_hash_ctz64(empty) >> COL_SWAR_LANE_SHIFT;
         }
-    } else {
-        lane = col_hash_ctz64(empty) >> COL_SWAR_LANE_SHIFT;
+        let idx = (group << COL_GROUP_LANES_SHIFT) | lane;
+        raw_store8(ctrl_base + u32_pair(idx, 0), h2);
+        let addr = ctrl_base + c64 + (u32_pair(idx, 0) << COL_ENTRY_BYTES_SHIFT);
+        raw_store64(addr, key);
+        raw_store64(addr + COL_HASH_ENTRY_VAL_OFF, value);
+        raw_store64(ctrl_base - 24u64, new_counts);
+        return true;
     }
-    let idx = (group << COL_GROUP_LANES_SHIFT) | lane;
-    raw_store8(ctrl_base + u32_pair(idx, 0), h2);
-    let addr = entries_group + (u32_pair(lane, 0) << COL_ENTRY_BYTES_SHIFT);
-    raw_store64(addr, key);
-    raw_store64(addr + COL_HASH_ENTRY_VAL_OFF, value);
-    raw_store64(base + COL_HASH_COUNTS_OFF, u32_pair(hlen0 + 1, tombs));
-    true
+    hash_put_u64_probe(slot, key, value, h, 0u32)
 }
 
 #feature(tasks_enabled == "true" || os != "linux")
@@ -830,78 +925,65 @@ export fn ds_hash_put_u64(table_ref: U64, key: U64, value: U64) -> Bool {
 }
 
 #feature(tasks_enabled != "true" && os == "linux")
-fn hash_get_u64_slow(base: Address, cap: U32, key: U64, fallback: U64, h: U64) -> U64 {
-    let ones = u32_pair(COL_SWAR_ONES_LO, COL_SWAR_ONES_LO);
-    let highs = u32_pair(COL_SWAR_HIGHS_LO, COL_SWAR_HIGHS_LO);
-    let group_mask = (cap >> 3) - 1;
-    let tag_rep = u32_pair(128u32 | u32_low(h >> 57), 0) * ones;
+fn hash_get_u64_slow(base: Address, key: U64, fallback: U64, h: U64, start_step: U32) -> U64 {
+    let cap = raw_load32(base);
+    let group_mask = (cap >> 3) - 1u32;
+    let tag_rep = u32_pair(128u32 | u32_low(h >> 57u64), 0) * 72340172838076673u64;
     let ctrl_base = base + 32u64;
     let entries = ctrl_base + u32_pair(cap, 0);
-    var group = (u32_high(h) + 1) & group_mask;
-    var step = 1u32;
+    var group = (u32_high(h) + start_step) & group_mask;
+    var step = start_step;
     while step <= group_mask {
         let ctrl = raw_load64(ctrl_base + (u32_pair(group, 0) << 3));
         let diff = ctrl ^ tag_rep;
-        var matches = (diff - ones) & (diff ^ COL_ALL_ONES64) & highs;
+        var matches = (diff - 72340172838076673u64) & (diff ^ COL_ALL_ONES64) & 9259542123273814144u64;
         while matches != 0 {
-            let lane = col_hash_ctz64(matches) >> 3;
-            let idx = (group << 3) | lane;
+            let idx = (group << 3) | (col_hash_ctz64(matches) >> 3);
             let eaddr = entries + (u32_pair(idx, 0) << 4);
-            if raw_load64(eaddr) == key {
-                return raw_load64(eaddr + 8);
-            }
-            matches = matches & (matches - 1);
+            if raw_load64(eaddr) == key { return raw_load64(eaddr + 8u64); }
+            matches = matches & (matches - 1u64);
         }
-        if ((ctrl - ones) & (ctrl ^ COL_ALL_ONES64) & highs) != 0 { return fallback; }
-        step = step + 1;
+        if ((ctrl - 72340172838076673u64) & (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64) != 0 { return fallback; }
+        step = step + 1u32;
         group = (group + step) & group_mask;
     }
-    checked_trap(11);
+    checked_trap(COL_TRAP_BOUNDS);
     fallback
 }
 
 #feature(tasks_enabled != "true" && os == "linux")
 export fn ds_hash_get_u64(table_ref: U64, key: U64, fallback: U64) -> U64 {
-    if u32_low(table_ref) != COL_NIL32 { checked_trap(13); }
-    let identity = u32_high(table_ref);
-    let handle = identity & 127;
+    let handle = u32_high(table_ref) & COL_HANDLE_MASK;
+    if handle >= COL_MAX_SLOTS { checked_trap(COL_TRAP_REF_GEN); }
     let context = checked_owner_context();
-    if load_owner(context + 48) != checked_thread_key() { checked_trap(19); }
-    if handle >= 80 { checked_trap(14); }
-    let slot = context + 512 + (u32_pair(handle, 0) << 5);
-    if raw_load32(slot + 8) != (identity ^ COL_NIL32) { checked_trap(14); }
-    let avail = u32_pair(raw_load32(slot), 0) << 2;
-    if avail < 32u64 { checked_trap(11); }
-    let base = raw_load64(slot + 16);
+    if load_owner(context + COL_OWNER_THREAD_OFF) != checked_thread_key() { checked_trap(COL_TRAP_THREAD); }
+    let slot = context + COL_SLOTS_OFF + (u32_pair(handle, 0) << COL_SLOT_SHIFT);
+    if (u32_pair(raw_load32(slot + COL_SLOT_GEN_OFF), 0) << 32u64) != (table_ref ^ COL_ALL_ONES64) { checked_trap(COL_TRAP_REF_GEN); }
+    let words = raw_load32(slot);
+    if words < 8u32 { checked_trap(COL_TRAP_BOUNDS); }
+    let base = raw_load64(slot + COL_SLOT_PTR_OFF);
     let hdr0 = raw_load64(base);
     let cap = u32_low(hdr0);
     if cap - COL_MIN_HASH_CAP > COL_MAX_HASH_CAP_OFF8 { checked_trap(COL_TRAP_BOUNDS); }
-    if ((cap & (cap - 1)) | u32_high(hdr0)) != 0 { checked_trap(COL_TRAP_BOUNDS); }
+    if ((cap & (cap - 1u32)) | u32_high(hdr0)) != 0 { checked_trap(COL_TRAP_BOUNDS); }
     let c64 = u32_pair(cap, 0);
-    if 32u64 + c64 + (c64 << 4) > avail { checked_trap(11); }
+    if 8u64 + (c64 << 2u64) + (c64 >> 2u64) > u32_pair(words, 0) { checked_trap(COL_TRAP_BOUNDS); }
 
-    let s = key ^ raw_load64(base + 16);
-    let h = (s ^ (s >> 32)) * COL_STR_MIX_MUL;
-    let ones = u32_pair(16843009, 16843009);
-    let highs = u32_pair(2155905152, 2155905152);
-    let group = u32_high(h) & ((cap >> 3) - 1);
+    let s = key ^ raw_load64(base + COL_HASH_SEED_OFF);
+    let h = (s ^ (s >> 32u64)) * COL_STR_MIX_MUL;
+    let group = u32_high(h) & ((cap >> 3) - 1u32);
     let ctrl_base = base + 32u64;
     let ctrl = raw_load64(ctrl_base + (u32_pair(group, 0) << 3));
-    let diff = ctrl ^ (u32_pair(128u32 | u32_low(h >> 57), 0) * ones);
-    var matches = (diff - ones) & (diff ^ COL_ALL_ONES64) & highs;
+    let diff = ctrl ^ (u32_pair(128u32 | u32_low(h >> 57u64), 0) * 72340172838076673u64);
+    let matches = (diff - 72340172838076673u64) & (diff ^ COL_ALL_ONES64) & 9259542123273814144u64;
     if matches != 0 {
-        let entries_group = ctrl_base + c64 + (u32_pair(group, 0) << 7);
-        while matches != 0 {
-            let lane = col_hash_ctz64(matches) >> 3;
-            let eaddr = entries_group + (u32_pair(lane, 0) << 4);
-            if raw_load64(eaddr) == key {
-                return raw_load64(eaddr + 8);
-            }
-            matches = matches & (matches - 1);
-        }
+        let idx = (group << 3) | (col_hash_ctz64(matches) >> 3);
+        let eaddr = ctrl_base + c64 + (u32_pair(idx, 0) << 4);
+        if raw_load64(eaddr) == key { return raw_load64(eaddr + 8u64); }
+        if (matches & (matches - 1u64)) != 0 { return hash_get_u64_slow(base, key, fallback, h, 0u32); }
     }
-    if ((ctrl - ones) & (ctrl ^ COL_ALL_ONES64) & highs) != 0 { return fallback; }
-    hash_get_u64_slow(base, cap, key, fallback, h)
+    if ((ctrl - 72340172838076673u64) & (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64) != 0 { return fallback; }
+    hash_get_u64_slow(base, key, fallback, h, 1u32)
 }
 
 #feature(tasks_enabled == "true" || os != "linux")
@@ -996,37 +1078,34 @@ export fn ds_hash_slot_val(table_ref: U64, idx: U32) -> U64 {
 }
 
 #feature(tasks_enabled != "true" && os == "linux")
-fn hash_remove_u64_slow(base: Address, cap: U32, key: U64, h: U64, counts: U64) -> Bool {
-    let ones = u32_pair(16843009, 16843009);
-    let highs = u32_pair(2155905152, 2155905152);
-    let len = u32_low(counts);
-    let group_mask = (cap >> 3) - 1;
-    let tag_rep = u32_pair(128u32 | u32_low(h >> 57), 0) * ones;
+fn hash_remove_u64_slow(base: Address, key: U64, h: U64, counts: U64, start_step: U32) -> Bool {
+    let cap = raw_load32(base);
+    let group_mask = (cap >> 3) - 1u32;
+    let tag_rep = u32_pair(128u32 | u32_low(h >> 57u64), 0) * 72340172838076673u64;
     let ctrl_base = base + 32u64;
     let entries = ctrl_base + u32_pair(cap, 0);
-    var group = (u32_high(h) + 1) & group_mask;
-    var step = 1u32;
+    var group = (u32_high(h) + start_step) & group_mask;
+    var step = start_step;
     while step <= group_mask {
         let ctrl = raw_load64(ctrl_base + (u32_pair(group, 0) << 3));
         let diff = ctrl ^ tag_rep;
-        var matches = (diff - ones) & (diff ^ COL_ALL_ONES64) & highs;
+        var matches = (diff - 72340172838076673u64) & (diff ^ COL_ALL_ONES64) & 9259542123273814144u64;
         while matches != 0 {
-            let lane = col_hash_ctz64(matches) >> 3;
-            let idx = (group << 3) | lane;
+            let idx = (group << 3) | (col_hash_ctz64(matches) >> 3);
             if raw_load64(entries + (u32_pair(idx, 0) << 4)) == key {
-                if ((ctrl - ones) & (ctrl ^ COL_ALL_ONES64) & highs) != 0 {
+                if ((ctrl - 72340172838076673u64) & (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64) != 0 {
                     raw_store8(ctrl_base + u32_pair(idx, 0), 0);
-                    raw_store64(base + 8, u32_pair(len - 1, u32_high(counts)));
+                    raw_store64(base + COL_HASH_COUNTS_OFF, counts - 1u64);
                 } else {
                     raw_store8(ctrl_base + u32_pair(idx, 0), 1);
-                    raw_store64(base + 8, u32_pair(len - 1, u32_high(counts) + 1));
+                    raw_store64(base + COL_HASH_COUNTS_OFF, counts + 4294967295u64);
                 }
                 return true;
             }
-            matches = matches & (matches - 1);
+            matches = matches & (matches - 1u64);
         }
-        if ((ctrl - ones) & (ctrl ^ COL_ALL_ONES64) & highs) != 0 { return false; }
-        step = step + 1;
+        if ((ctrl - 72340172838076673u64) & (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64) != 0 { return false; }
+        step = step + 1u32;
         group = (group + step) & group_mask;
     }
     false
@@ -1034,57 +1113,49 @@ fn hash_remove_u64_slow(base: Address, cap: U32, key: U64, h: U64, counts: U64) 
 
 #feature(tasks_enabled != "true" && os == "linux")
 export fn ds_hash_remove_u64(table_ref: U64, key: U64) -> Bool {
-    if u32_low(table_ref) != COL_NIL32 { checked_trap(13); }
-    let identity = u32_high(table_ref);
-    let handle = identity & 127;
+    let handle = u32_high(table_ref) & COL_HANDLE_MASK;
+    if handle >= COL_MAX_SLOTS { checked_trap(COL_TRAP_REF_GEN); }
     let context = checked_owner_context();
-    if load_owner(context + 48) != checked_thread_key() { checked_trap(19); }
-    if handle >= 80 { checked_trap(14); }
-    let slot = context + 512 + (u32_pair(handle, 0) << 5);
-    if raw_load32(slot + 8) != (identity ^ COL_NIL32) { checked_trap(14); }
-    let avail = u32_pair(raw_load32(slot), 0) << 2;
-    if avail < 32u64 { checked_trap(11); }
-    let base = raw_load64(slot + 16);
+    if load_owner(context + COL_OWNER_THREAD_OFF) != checked_thread_key() { checked_trap(COL_TRAP_THREAD); }
+    let slot = context + COL_SLOTS_OFF + (u32_pair(handle, 0) << COL_SLOT_SHIFT);
+    if (u32_pair(raw_load32(slot + COL_SLOT_GEN_OFF), 0) << 32u64) != (table_ref ^ COL_ALL_ONES64) { checked_trap(COL_TRAP_REF_GEN); }
+    let words = raw_load32(slot);
+    if words < 8u32 { checked_trap(COL_TRAP_BOUNDS); }
+    let base = raw_load64(slot + COL_SLOT_PTR_OFF);
     let hdr0 = raw_load64(base);
     let cap = u32_low(hdr0);
-    if cap - 8u32 > COL_MAX_HASH_CAP_OFF8 { checked_trap(11); }
-    if ((cap & (cap - 1)) | u32_high(hdr0)) != 0 { checked_trap(11); }
+    if cap - COL_MIN_HASH_CAP > COL_MAX_HASH_CAP_OFF8 { checked_trap(COL_TRAP_BOUNDS); }
+    if ((cap & (cap - 1u32)) | u32_high(hdr0)) != 0 { checked_trap(COL_TRAP_BOUNDS); }
     let c64 = u32_pair(cap, 0);
-    if 32u64 + c64 + (c64 << 4) > avail { checked_trap(11); }
-    let counts = raw_load64(base + 8);
+    if 8u64 + (c64 << 2u64) + (c64 >> 2u64) > u32_pair(words, 0) { checked_trap(COL_TRAP_BOUNDS); }
+    let counts = raw_load64(base + COL_HASH_COUNTS_OFF);
     let len = u32_low(counts);
-    if u32_pair(len, 0) + u32_pair(u32_high(counts), 0) > c64 { checked_trap(11); }
+    if u32_pair(len, 0) + (counts >> 32u64) > c64 { checked_trap(COL_TRAP_BOUNDS); }
     if len == 0 { return false; }
 
-    let s = key ^ raw_load64(base + 16);
-    let h = (s ^ (s >> 32)) * COL_STR_MIX_MUL;
-    let ones = u32_pair(16843009, 16843009);
-    let highs = u32_pair(2155905152, 2155905152);
-    let group = u32_high(h) & ((cap >> 3) - 1);
+    let s = key ^ raw_load64(base + COL_HASH_SEED_OFF);
+    let h = (s ^ (s >> 32u64)) * COL_STR_MIX_MUL;
+    let group = u32_high(h) & ((cap >> 3) - 1u32);
     let ctrl_base = base + 32u64;
     let ctrl = raw_load64(ctrl_base + (u32_pair(group, 0) << 3));
-    let diff = ctrl ^ (u32_pair(128u32 | u32_low(h >> 57), 0) * ones);
-    var matches = (diff - ones) & (diff ^ COL_ALL_ONES64) & highs;
+    let diff = ctrl ^ (u32_pair(128u32 | u32_low(h >> 57u64), 0) * 72340172838076673u64);
+    let matches = (diff - 72340172838076673u64) & (diff ^ COL_ALL_ONES64) & 9259542123273814144u64;
     if matches != 0 {
-        let entries_group = ctrl_base + c64 + (u32_pair(group, 0) << 7);
-        while matches != 0 {
-            let lane = col_hash_ctz64(matches) >> 3;
-            if raw_load64(entries_group + (u32_pair(lane, 0) << 4)) == key {
-                let idx = (group << 3) | lane;
-                if ((ctrl - ones) & (ctrl ^ COL_ALL_ONES64) & highs) != 0 {
-                    raw_store8(ctrl_base + u32_pair(idx, 0), 0);
-                    raw_store64(base + 8, u32_pair(len - 1, u32_high(counts)));
-                } else {
-                    raw_store8(ctrl_base + u32_pair(idx, 0), 1);
-                    raw_store64(base + 8, u32_pair(len - 1, u32_high(counts) + 1));
-                }
-                return true;
+        let idx = (group << 3) | (col_hash_ctz64(matches) >> 3);
+        if raw_load64(ctrl_base + c64 + (u32_pair(idx, 0) << 4)) == key {
+            if ((ctrl - 72340172838076673u64) & (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64) != 0 {
+                raw_store8(ctrl_base + u32_pair(idx, 0), 0);
+                raw_store64(ctrl_base - 24u64, counts - 1u64);
+            } else {
+                raw_store8(ctrl_base + u32_pair(idx, 0), 1);
+                raw_store64(ctrl_base - 24u64, counts + 4294967295u64);
             }
-            matches = matches & (matches - 1);
+            return true;
         }
+        if (matches & (matches - 1u64)) != 0 { return hash_remove_u64_slow(base, key, h, counts, 0u32); }
     }
-    if ((ctrl - ones) & (ctrl ^ COL_ALL_ONES64) & highs) != 0 { return false; }
-    hash_remove_u64_slow(base, cap, key, h, counts)
+    if ((ctrl - 72340172838076673u64) & (ctrl ^ COL_ALL_ONES64) & 9259542123273814144u64) != 0 { return false; }
+    hash_remove_u64_slow(base, key, h, counts, 1u32)
 }
 
 #feature(tasks_enabled == "true" || os != "linux")
@@ -1248,7 +1319,9 @@ fn hash_find_str_small(base: Address, cap: U32, lo: U64, hi: U64, len: U32, hash
     0
 }
 
-fn hash_find_str_words(base: Address, cap: U32, wbase: Address, wstart: U32, len: U32, hash: U64) -> U64 {
+fn hash_find_str_words(base: Address, cap: U32, wbase: Address, span_in: U64, hash: U64, is_bytes: Bool) -> U64 {
+    let wstart = u32_low(span_in);
+    let len = u32_high(span_in);
     let groups = cap >> 3;
     let group_mask = groups - 1;
     let h2 = col_str_h2(hash, len);
@@ -1258,7 +1331,9 @@ fn hash_find_str_words(base: Address, cap: U32, wbase: Address, wstart: U32, len
     let entries = base + 32u64 + u32_pair(cap, 0);
     let pool = base + hash_table_bytes(cap);
     let str_bytes = u32_low(raw_load64(base + 24));
-    let mlo = if len <= 8 { col_pack_word_bytes_le8(wbase, wstart, len) } else { 0u64 };
+    let mlo = if len <= 8 {
+        if is_bytes { col_pack_packed_bytes_le8(wbase, wstart, len) } else { col_pack_word_bytes_le8(wbase, wstart, len) }
+    } else { 0u64 };
     while step < groups {
         let ctrl = raw_load64(base + 32u64 + (u32_pair(group, 0) << 3));
         var matches = col_swar_match(ctrl, h2);
@@ -1275,7 +1350,12 @@ fn hash_find_str_words(base: Address, cap: U32, wbase: Address, wstart: U32, len
                 let slen = u32_high(span);
                 if slen == len {
                     if soff > str_bytes || slen > str_bytes - soff { checked_trap(11); }
-                    if col_packed_eq_words(pool + u32_pair(soff, 0), wbase, wstart, len) {
+                    let eq = if is_bytes {
+                        col_packed_eq_packed(pool + u32_pair(soff, 0), wbase + u32_pair(wstart, 0), len)
+                    } else {
+                        col_packed_eq_words(pool + u32_pair(soff, 0), wbase, wstart, len)
+                    };
+                    if eq {
                         return u32_pair(idx, (step << 1) | 1u32);
                     }
                 }
@@ -1554,11 +1634,14 @@ export fn ds_hash_str_inc_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     }
     let blen = raw_load32(bslot);
     if u32_pair(start, 0) + 8u64 > u32_pair(blen, 0) { checked_trap(COL_TRAP_BOUNDS); }
-    let at = raw_load64(bslot + COL_SLOT_PTR_OFF) + (u32_pair(start, 0) << COL_WORD_BYTES_SHIFT);
-    // Array<U8> elements are zero-extended U32 words (0x000000bb): pack 8 bytes into 1 U64.
-    let p0 = raw_load64(at) | (raw_load64(at + 8) << 16);
-    let p1 = raw_load64(at + 16) | (raw_load64(at + 24) << 16);
-    let lo = u32_pair(u32_low(p0 | (p0 >> 24)), u32_low(p1 | (p1 >> 24)));
+    let lo = if slot_is_bytes(bslot) {
+        raw_load64(raw_load64(bslot + COL_SLOT_PTR_OFF) + u32_pair(start, 0))
+    } else {
+        let at = raw_load64(bslot + COL_SLOT_PTR_OFF) + (u32_pair(start, 0) << COL_WORD_BYTES_SHIFT);
+        let p0 = raw_load64(at) | (raw_load64(at + 8) << 16);
+        let p1 = raw_load64(at + 16) | (raw_load64(at + 24) << 16);
+        u32_pair(u32_low(p0 | (p0 >> 24)), u32_low(p1 | (p1 >> 24)))
+    };
     let avail = u32_pair(raw_load32(slot), 0) << COL_WORD_BYTES_SHIFT;
     if avail >= COL_HASH_HDR_BYTES {
         let base = raw_load64(slot + COL_SLOT_PTR_OFF);
@@ -2220,17 +2303,22 @@ export fn ds_hash_str_put_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     if ((raw_load32(slot + 8) ^ identity) & (raw_load32(bslot + 8) ^ bidentity)) != COL_NIL32 { checked_trap(14); }
     let blen = raw_load32(bslot);
     if start > blen || len > blen - start { checked_trap(11); }
+    let b_packed = slot_is_bytes(bslot);
     if len == 8 {
-        let at = raw_load64(bslot + 16) + (u32_pair(start, 0) << 2);
-        let w0 = raw_load64(at);
-        let w1 = raw_load64(at + 8);
-        let w2 = raw_load64(at + 16);
-        let w3 = raw_load64(at + 24);
-        let p0 = (w0 & COL_BYTE0_MASK64) | ((w0 >> 24) & COL_BYTE1_MASK64) |
-            (((w1 & COL_BYTE0_MASK64) | ((w1 >> 24) & COL_BYTE1_MASK64)) << 16);
-        let p1 = (w2 & COL_BYTE0_MASK64) | ((w2 >> 24) & COL_BYTE1_MASK64) |
-            (((w3 & COL_BYTE0_MASK64) | ((w3 >> 24) & COL_BYTE1_MASK64)) << 16);
-        let lo = p0 | (p1 << 32);
+        let lo = if b_packed {
+            raw_load64(raw_load64(bslot + 16) + u32_pair(start, 0))
+        } else {
+            let at = raw_load64(bslot + 16) + (u32_pair(start, 0) << 2);
+            let w0 = raw_load64(at);
+            let w1 = raw_load64(at + 8);
+            let w2 = raw_load64(at + 16);
+            let w3 = raw_load64(at + 24);
+            let p0 = (w0 & COL_BYTE0_MASK64) | ((w0 >> 24) & COL_BYTE1_MASK64) |
+                (((w1 & COL_BYTE0_MASK64) | ((w1 >> 24) & COL_BYTE1_MASK64)) << 16);
+            let p1 = (w2 & COL_BYTE0_MASK64) | ((w2 >> 24) & COL_BYTE1_MASK64) |
+                (((w3 & COL_BYTE0_MASK64) | ((w3 >> 24) & COL_BYTE1_MASK64)) << 16);
+            p0 | (p1 << 32)
+        };
         let fast = hash_str_put_8_fast(slot, lo, value);
         if fast != 2 { return fast != 0; }
         return hash_str_put_small_slow(slot, lo, 0u64, 8u32, value);
@@ -2238,46 +2326,75 @@ export fn ds_hash_str_put_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     if len <= 16 {
         var lo = 0u64;
         var hi = 0u64;
-        var at = raw_load64(bslot + 16) + (u32_pair(start, 0) << 2);
-        var rem = len;
-        if rem >= 8 {
-            let w0 = raw_load64(at);
-            let w1 = raw_load64(at + 8);
-            let w2 = raw_load64(at + 16);
-            let w3 = raw_load64(at + 24);
-            let p0 = (w0 & 255u64) | ((w0 >> 24) & 65280u64) |
-                ((w1 & 255u64) << 16) | (((w1 >> 32) & 255u64) << 24);
-            let p1 = (w2 & 255u64) | ((w2 >> 24) & 65280u64) |
-                ((w3 & 255u64) << 16) | (((w3 >> 32) & 255u64) << 24);
-            lo = p0 | (p1 << 32);
-            at = at + 32;
-            rem = rem - 8;
-            if rem == 8 {
-                let u0 = raw_load64(at);
-                let u1 = raw_load64(at + 8);
-                let u2 = raw_load64(at + 16);
-                let u3 = raw_load64(at + 24);
-                let q0 = (u0 & 255u64) | ((u0 >> 24) & 65280u64) |
-                    ((u1 & 255u64) << 16) | (((u1 >> 32) & 255u64) << 24);
-                let q1 = (u2 & 255u64) | ((u2 >> 24) & 65280u64) |
-                    ((u3 & 255u64) << 16) | (((u3 >> 32) & 255u64) << 24);
-                hi = q0 | (q1 << 32);
+        if b_packed {
+            var at = raw_load64(bslot + 16) + u32_pair(start, 0);
+            var rem = len;
+            if rem >= 8 {
+                lo = raw_load64(at);
+                at = at + 8;
+                rem = rem - 8;
+                if rem == 8 {
+                    hi = raw_load64(at);
+                } else {
+                    var sh = 0u64;
+                    while rem > 0 {
+                        hi = hi | (u32_pair(raw_load8(at), 0) << sh);
+                        at = at + 1;
+                        sh = sh + 8;
+                        rem = rem - 1;
+                    }
+                }
             } else {
                 var sh = 0u64;
                 while rem > 0 {
-                    hi = hi | (u32_pair(raw_load8(at), 0) << sh);
-                    at = at + 4;
+                    lo = lo | (u32_pair(raw_load8(at), 0) << sh);
+                    at = at + 1;
                     sh = sh + 8;
                     rem = rem - 1;
                 }
             }
         } else {
-            var sh = 0u64;
-            while rem > 0 {
-                lo = lo | (u32_pair(raw_load8(at), 0) << sh);
-                at = at + 4;
-                sh = sh + 8;
-                rem = rem - 1;
+            var at = raw_load64(bslot + 16) + (u32_pair(start, 0) << 2);
+            var rem = len;
+            if rem >= 8 {
+                let w0 = raw_load64(at);
+                let w1 = raw_load64(at + 8);
+                let w2 = raw_load64(at + 16);
+                let w3 = raw_load64(at + 24);
+                let p0 = (w0 & 255u64) | ((w0 >> 24) & 65280u64) |
+                    ((w1 & 255u64) << 16) | (((w1 >> 32) & 255u64) << 24);
+                let p1 = (w2 & 255u64) | ((w2 >> 24) & 65280u64) |
+                    ((w3 & 255u64) << 16) | (((w3 >> 32) & 255u64) << 24);
+                lo = p0 | (p1 << 32);
+                at = at + 32;
+                rem = rem - 8;
+                if rem == 8 {
+                    let u0 = raw_load64(at);
+                    let u1 = raw_load64(at + 8);
+                    let u2 = raw_load64(at + 16);
+                    let u3 = raw_load64(at + 24);
+                    let q0 = (u0 & 255u64) | ((u0 >> 24) & 65280u64) |
+                        ((u1 & 255u64) << 16) | (((u1 >> 32) & 255u64) << 24);
+                    let q1 = (u2 & 255u64) | ((u2 >> 24) & 65280u64) |
+                        ((u3 & 255u64) << 16) | (((u3 >> 32) & 255u64) << 24);
+                    hi = q0 | (q1 << 32);
+                } else {
+                    var sh = 0u64;
+                    while rem > 0 {
+                        hi = hi | (u32_pair(raw_load8(at), 0) << sh);
+                        at = at + 4;
+                        sh = sh + 8;
+                        rem = rem - 1;
+                    }
+                }
+            } else {
+                var sh = 0u64;
+                while rem > 0 {
+                    lo = lo | (u32_pair(raw_load8(at), 0) << sh);
+                    at = at + 4;
+                    sh = sh + 8;
+                    rem = rem - 1;
+                }
             }
         }
         let fast = hash_str_put_small_fast(slot, lo, hi, len, value);
@@ -2290,8 +2407,8 @@ export fn ds_hash_str_put_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     var cap = u32_low(raw_load64(base));
     var seed = raw_load64(base + 16);
     var wbase = raw_load64(bslot + 16);
-    var h = col_hash_word_bytes(wbase, start, len, seed);
-    var res = hash_find_str_words(base, cap, wbase, start, len, h);
+    var h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+    var res = hash_find_str_words(base, cap, wbase, u32_pair(start, len), h, b_packed);
     var idx = u32_low(res);
     let flags = u32_high(res);
     if (flags & 1) != 0 {
@@ -2306,21 +2423,25 @@ export fn ds_hash_str_put_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
         cap = u32_low(raw_load64(base));
         seed = new_seed;
         wbase = raw_load64(bslot + 16);
-        h = col_hash_word_bytes(wbase, start, len, seed);
-        res = hash_find_str_words(base, cap, wbase, start, len, h);
+        h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+        res = hash_find_str_words(base, cap, wbase, u32_pair(start, len), h, b_packed);
         idx = u32_low(res);
     }
     let pool_off = hash_reserve_pool(slot, len);
     base = raw_load64(slot + 16);
     wbase = raw_load64(bslot + 16);
     var dst = base + hash_table_bytes(cap) + u32_pair(pool_off, 0);
-    var src = wbase + word_bytes(start);
-    var i = 0u32;
-    while i < len {
-        raw_store8(dst, raw_load8(src));
-        dst = dst + 1;
-        src = src + 4;
-        i = i + 1;
+    if b_packed {
+        if len != 0 { memcpy(dst, wbase + u32_pair(start, 0), u32_pair(len, 0)); }
+    } else {
+        var src = wbase + word_bytes(start);
+        var i = 0u32;
+        while i < len {
+            raw_store8(dst, raw_load8(src));
+            dst = dst + 1;
+            src = src + 4;
+            i = i + 1;
+        }
     }
     let hdr3 = raw_load64(base + 24);
     raw_store64(base + 24, u32_pair(pool_off + len, u32_high(hdr3)));
@@ -2343,14 +2464,15 @@ export fn ds_hash_str_put_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     let blen = raw_load32(bslot);
     if start > blen { checked_trap(11); }
     if len > blen - start { checked_trap(11); }
+    let b_packed = slot_is_bytes(bslot);
     hash_validate_slot(slot, 1);
     hash_maybe_grow(slot);
     var base = raw_load64(slot + 16);
     var cap = u32_low(raw_load64(base));
     var seed = raw_load64(base + 16);
     var wbase = raw_load64(bslot + 16);
-    var h = col_hash_word_bytes(wbase, start, len, seed);
-    var res = hash_find_str_words(base, cap, wbase, start, len, h);
+    var h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+    var res = hash_find_str_words(base, cap, wbase, u32_pair(start, len), h, b_packed);
     var idx = u32_low(res);
     let flags = u32_high(res);
     if (flags & 1) != 0 {
@@ -2365,13 +2487,13 @@ export fn ds_hash_str_put_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
         cap = u32_low(raw_load64(base));
         seed = new_seed;
         wbase = raw_load64(bslot + 16);
-        h = col_hash_word_bytes(wbase, start, len, seed);
-        res = hash_find_str_words(base, cap, wbase, start, len, h);
+        h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+        res = hash_find_str_words(base, cap, wbase, u32_pair(start, len), h, b_packed);
         idx = u32_low(res);
     }
     let was_tomb = raw_load8(base + 32u64 + u32_pair(idx, 0)) == 1;
     if len <= 8 {
-        let mlo = col_pack_word_bytes_le8(wbase, start, len);
+        let mlo = if b_packed { col_pack_packed_bytes_le8(wbase, start, len) } else { col_pack_word_bytes_le8(wbase, start, len) };
         hash_set_ctrl(base, idx, col_str_h2(h, len));
         let addr = hash_entry_addr(base, cap, idx);
         raw_store64(addr, mlo);
@@ -2381,13 +2503,17 @@ export fn ds_hash_str_put_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
         base = raw_load64(slot + 16);
         wbase = raw_load64(bslot + 16);
         var dst = base + hash_table_bytes(cap) + u32_pair(pool_off, 0);
-        var src = wbase + word_bytes(start);
-        var i = 0u32;
-        while i < len {
-            raw_store8(dst, raw_load8(src));
-            dst = dst + 1;
-            src = src + 4;
-            i = i + 1;
+        if b_packed {
+            memcpy(dst, wbase + u32_pair(start, 0), u32_pair(len, 0));
+        } else {
+            var src = wbase + word_bytes(start);
+            var i = 0u32;
+            while i < len {
+                raw_store8(dst, raw_load8(src));
+                dst = dst + 1;
+                src = src + 4;
+                i = i + 1;
+            }
         }
         let hdr3 = raw_load64(base + 24);
         raw_store64(base + 24, u32_pair(pool_off + len, u32_high(hdr3)));
@@ -2418,7 +2544,11 @@ export fn ds_hash_str_get_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     if ((raw_load32(slot + 8) ^ identity) & (raw_load32(bslot + 8) ^ bidentity)) != COL_NIL32 { checked_trap(14); }
     let blen = raw_load32(bslot);
     if start > blen || len > blen - start { checked_trap(11); }
+    let b_packed = slot_is_bytes(bslot);
     if len == 8 {
+        if b_packed {
+            return hash_str_get_8_slot(slot, raw_load64(raw_load64(bslot + 16) + u32_pair(start, 0)), fallback);
+        }
         let at = raw_load64(bslot + 16) + (u32_pair(start, 0) << 2);
         let w0 = raw_load64(at);
         let w1 = raw_load64(at + 8);
@@ -2433,46 +2563,75 @@ export fn ds_hash_str_get_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     if len <= 16 {
         var lo = 0u64;
         var hi = 0u64;
-        var at = raw_load64(bslot + 16) + (u32_pair(start, 0) << 2);
-        var rem = len;
-        if rem >= 8 {
-            let w0 = raw_load64(at);
-            let w1 = raw_load64(at + 8);
-            let w2 = raw_load64(at + 16);
-            let w3 = raw_load64(at + 24);
-            let p0 = (w0 & 255u64) | ((w0 >> 24) & 65280u64) |
-                ((w1 & 255u64) << 16) | (((w1 >> 32) & 255u64) << 24);
-            let p1 = (w2 & 255u64) | ((w2 >> 24) & 65280u64) |
-                ((w3 & 255u64) << 16) | (((w3 >> 32) & 255u64) << 24);
-            lo = p0 | (p1 << 32);
-            at = at + 32;
-            rem = rem - 8;
-            if rem == 8 {
-                let u0 = raw_load64(at);
-                let u1 = raw_load64(at + 8);
-                let u2 = raw_load64(at + 16);
-                let u3 = raw_load64(at + 24);
-                let q0 = (u0 & 255u64) | ((u0 >> 24) & 65280u64) |
-                    ((u1 & 255u64) << 16) | (((u1 >> 32) & 255u64) << 24);
-                let q1 = (u2 & 255u64) | ((u2 >> 24) & 65280u64) |
-                    ((u3 & 255u64) << 16) | (((u3 >> 32) & 255u64) << 24);
-                hi = q0 | (q1 << 32);
+        if b_packed {
+            var at = raw_load64(bslot + 16) + u32_pair(start, 0);
+            var rem = len;
+            if rem >= 8 {
+                lo = raw_load64(at);
+                at = at + 8;
+                rem = rem - 8;
+                if rem == 8 {
+                    hi = raw_load64(at);
+                } else {
+                    var sh = 0u64;
+                    while rem > 0 {
+                        hi = hi | (u32_pair(raw_load8(at), 0) << sh);
+                        at = at + 1;
+                        sh = sh + 8;
+                        rem = rem - 1;
+                    }
+                }
             } else {
                 var sh = 0u64;
                 while rem > 0 {
-                    hi = hi | (u32_pair(raw_load8(at), 0) << sh);
-                    at = at + 4;
+                    lo = lo | (u32_pair(raw_load8(at), 0) << sh);
+                    at = at + 1;
                     sh = sh + 8;
                     rem = rem - 1;
                 }
             }
         } else {
-            var sh = 0u64;
-            while rem > 0 {
-                lo = lo | (u32_pair(raw_load8(at), 0) << sh);
-                at = at + 4;
-                sh = sh + 8;
-                rem = rem - 1;
+            var at = raw_load64(bslot + 16) + (u32_pair(start, 0) << 2);
+            var rem = len;
+            if rem >= 8 {
+                let w0 = raw_load64(at);
+                let w1 = raw_load64(at + 8);
+                let w2 = raw_load64(at + 16);
+                let w3 = raw_load64(at + 24);
+                let p0 = (w0 & 255u64) | ((w0 >> 24) & 65280u64) |
+                    ((w1 & 255u64) << 16) | (((w1 >> 32) & 255u64) << 24);
+                let p1 = (w2 & 255u64) | ((w2 >> 24) & 65280u64) |
+                    ((w3 & 255u64) << 16) | (((w3 >> 32) & 255u64) << 24);
+                lo = p0 | (p1 << 32);
+                at = at + 32;
+                rem = rem - 8;
+                if rem == 8 {
+                    let u0 = raw_load64(at);
+                    let u1 = raw_load64(at + 8);
+                    let u2 = raw_load64(at + 16);
+                    let u3 = raw_load64(at + 24);
+                    let q0 = (u0 & 255u64) | ((u0 >> 24) & 65280u64) |
+                        ((u1 & 255u64) << 16) | (((u1 >> 32) & 255u64) << 24);
+                    let q1 = (u2 & 255u64) | ((u2 >> 24) & 65280u64) |
+                        ((u3 & 255u64) << 16) | (((u3 >> 32) & 255u64) << 24);
+                    hi = q0 | (q1 << 32);
+                } else {
+                    var sh = 0u64;
+                    while rem > 0 {
+                        hi = hi | (u32_pair(raw_load8(at), 0) << sh);
+                        at = at + 4;
+                        sh = sh + 8;
+                        rem = rem - 1;
+                    }
+                }
+            } else {
+                var sh = 0u64;
+                while rem > 0 {
+                    lo = lo | (u32_pair(raw_load8(at), 0) << sh);
+                    at = at + 4;
+                    sh = sh + 8;
+                    rem = rem - 1;
+                }
             }
         }
         return hash_str_get_small_slot(slot, lo, hi, len, fallback);
@@ -2481,8 +2640,8 @@ export fn ds_hash_str_get_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     let cap = u32_low(raw_load64(base));
     let seed = raw_load64(base + 16);
     let wbase = raw_load64(bslot + 16);
-    let h = col_hash_word_bytes(wbase, start, len, seed);
-    let res = hash_find_str_words(base, cap, wbase, start, len, h);
+    let h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+    let res = hash_find_str_words(base, cap, wbase, u32_pair(start, len), h, b_packed);
     if (u32_high(res) & 1) == 0 { return fallback; }
     raw_load64(hash_entry_addr(base, cap, u32_low(res)) + 8)
 }
@@ -2494,12 +2653,13 @@ export fn ds_hash_str_get_bytes(table_ref: U64, bytes_ref: U64, start: U32, len:
     let blen = raw_load32(bslot);
     if start > blen { checked_trap(11); }
     if len > blen - start { checked_trap(11); }
+    let b_packed = slot_is_bytes(bslot);
     let base = hash_validate_slot(slot, 1);
     let cap = u32_low(raw_load64(base));
     let seed = raw_load64(base + 16);
     let wbase = raw_load64(bslot + 16);
-    let h = col_hash_word_bytes(wbase, start, len, seed);
-    let res = hash_find_str_words(base, cap, wbase, start, len, h);
+    let h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+    let res = hash_find_str_words(base, cap, wbase, u32_pair(start, len), h, b_packed);
     if (u32_high(res) & 1) == 0 { return fallback; }
     raw_load64(hash_entry_addr(base, cap, u32_low(res)) + 8)
 }
@@ -2510,12 +2670,13 @@ export fn ds_hash_str_contains_bytes(table_ref: U64, bytes_ref: U64, start: U32,
     let blen = raw_load32(bslot);
     if start > blen { checked_trap(11); }
     if len > blen - start { checked_trap(11); }
+    let b_packed = slot_is_bytes(bslot);
     let base = hash_validate_slot(slot, 1);
     let cap = u32_low(raw_load64(base));
     let seed = raw_load64(base + 16);
     let wbase = raw_load64(bslot + 16);
-    let h = col_hash_word_bytes(wbase, start, len, seed);
-    (u32_high(hash_find_str_words(base, cap, wbase, start, len, h)) & 1) != 0
+    let h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+    (u32_high(hash_find_str_words(base, cap, wbase, u32_pair(start, len), h, b_packed)) & 1) != 0
 }
 
 export fn ds_hash_str_remove_bytes(table_ref: U64, bytes_ref: U64, start: U32, len: U32) -> Bool {
@@ -2524,12 +2685,13 @@ export fn ds_hash_str_remove_bytes(table_ref: U64, bytes_ref: U64, start: U32, l
     let blen = raw_load32(bslot);
     if start > blen { checked_trap(11); }
     if len > blen - start { checked_trap(11); }
+    let b_packed = slot_is_bytes(bslot);
     let base = hash_validate_slot(slot, 1);
     let cap = u32_low(raw_load64(base));
     let seed = raw_load64(base + 16);
     let wbase = raw_load64(bslot + 16);
-    let h = col_hash_word_bytes(wbase, start, len, seed);
-    let res = hash_find_str_words(base, cap, wbase, start, len, h);
+    let h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+    let res = hash_find_str_words(base, cap, wbase, u32_pair(start, len), h, b_packed);
     if (u32_high(res) & 1) == 0 { return false; }
     let idx = u32_low(res);
     let group = idx >> 3;
@@ -2645,85 +2807,104 @@ export fn ds_hash_str_compact(src_ref: U64, dst_ref: U64) -> U32 {
 // ============================================================================
 // 2. FIXED-CAPACITY O(1) LRU CACHE (ds_lru_*)
 // Layout inside single Array<U64>:
-//   [0..48)                                 : Header (6 U64)
-//     +0  : u32_pair(cap, len)
-//     +8  : u32_pair(buckets, free_head)
-//     +16 : u32_pair(mru_head, lru_tail)
-//     +24 : u32_pair(next_fresh, unused)
-//     +32 : seed (U64)
-//     +40 : u32_pair(hits, misses)
-//   [48 .. 48 + 16*buckets)                 : Direct 16-byte buckets (load <= 50%):
-//     +0  : key  (U64)
-//     +8  : node (U32, COL_NIL32 = empty)
-//     +12 : home (U32, initial bucket index for O(1) backward-shift delete)
-//   [48 + 16*buckets .. +32*cap)            : 32-byte AoS nodes:
-//     +0  : key (U64)
-//     +8  : val (U64)
+//   [0..64)                                 : Header (8 U64 = 1 cache line)
+//     +0  : u32_pair(cap, nodes_off)        // nodes_off = 64 + 4*buckets (32B aligned)
+//     +8  : u32_pair(mru_head, lru_tail)
+//     +16 : seed (U64)
+//     +24 : u32_pair(hits, misses)
+//     +32 : seal (U64)                      // authenticates (cap, nodes_off, words, hash_shift)
+//     +40 : u32_pair(len, free_head)
+//     +48 : u32_pair(next_fresh, hash_shift)
+//     +56 : reserved (0)
+//   [64 .. nodes_off)                       : 4-byte bucket heads (U32, COL_NIL32 = empty)
+//   [nodes_off .. nodes_off + 32*cap)       : 32-byte cache-line-aligned nodes:
+//     +0  : key   (U64)
+//     +8  : val   (U64)
 //     +16 : links u32_pair(prev, next) (free next at +20)
-//     +24 : bidx (U32, +28 pad U32)
+//     +24 : hmeta u32_pair(hnext, home)
 // ============================================================================
 
-fn lru_hash_u64(key: U64, seed: U64) -> U64 {
-    let s = key ^ seed;
-    (s ^ (s >> 32)) * COL_STR_MIX_MUL
+#feature(tasks_enabled != "true" && os == "linux")
+fn lru_seal_key() -> U64 { checked_owner_context() }
+
+#feature(tasks_enabled == "true" || os != "linux")
+fn lru_seal_key() -> U64 { checked_context() }
+
+fn lru_hash_shift(buckets: U32) -> U32 {
+    var shift = 64u32;
+    var b = buckets;
+    while b > 1u32 {
+        b = b >> 1u32;
+        shift = shift - 1u32;
+    }
+    shift
 }
 
-fn lru_nodes_offset(buckets: U32) -> U64 {
-    LRU_HEADER_BYTES + (u32_pair(buckets, 0) << 4)
+fn lru_buckets_from_shift(shift: U32) -> U32 {
+    u32_low(1u64 << u32_pair(64u32 - shift, 0))
+}
+
+fn lru_nodes_off_from_shift(shift: U32) -> U64 {
+    LRU_HEADER_BYTES + (1u64 << u32_pair(66u32 - shift, 0))
+}
+
+fn lru_cap_from_hdr0(hdr0: U64) -> U32 { u32_low(hdr0) >> 6u32 }
+fn lru_shift_from_hdr0(hdr0: U64) -> U32 { u32_low(hdr0) & 63u32 }
+fn lru_nodes_off_from_hdr0(hdr0: U64) -> U32 { u32_high(hdr0) }
+
+fn lru_home(base: Address, key: U64, seed: U64) -> U32 {
+    let shift = u32_pair(raw_load32(base) & 63u32, 0);
+    u32_low(((key + seed) * COL_STR_MIX_MUL) >> shift)
 }
 
 fn lru_validate_slot(slot: Address) -> Address {
-    let avail = u32_pair(raw_load32(slot), 0) << 2;
-    if avail < LRU_HEADER_BYTES { checked_trap(11); }
+    let words = raw_load32(slot);
+    if words < 16u32 { checked_trap(11); }
     let base = raw_load64(slot + 16);
     let hdr0 = raw_load64(base);
-    let cap = u32_low(hdr0);
-    let len = u32_high(hdr0);
-    let hdr1 = raw_load64(base + 8);
-    let buckets = u32_low(hdr1);
-    let free_head = u32_high(hdr1);
-    let hdr2 = raw_load64(base + 16);
-    let head = u32_low(hdr2);
-    let tail = u32_high(hdr2);
-    let next_fresh = raw_load32(base + 24);
+    let cap = lru_cap_from_hdr0(hdr0);
+    let shift = lru_shift_from_hdr0(hdr0);
+    let nodes_off = lru_nodes_off_from_hdr0(hdr0);
+    let expected = ((hdr0 ^ u32_pair(words, 0)) + lru_seal_key()) * COL_STR_MIX_MUL;
+    if raw_load64(base + LRU_SEAL_OFF) != expected { checked_trap(11); }
+    let hdr_lf = raw_load64(base + LRU_LEN_OFF);
+    let len = u32_low(hdr_lf);
+    let free_head = u32_high(hdr_lf);
+    let hdr_ht = raw_load64(base + LRU_HEAD_TAIL_OFF);
+    let head = u32_low(hdr_ht);
+    let tail = u32_high(hdr_ht);
+    let next_fresh = raw_load32(base + LRU_NEXT_FRESH_OFF);
     if cap > LRU_MAX_CAP || len > cap || next_fresh > cap { checked_trap(11); }
-    if buckets < 8 || buckets > LRU_MAX_BUCKETS || (buckets & (buckets - 1)) != 0 { checked_trap(11); }
+    if shift < 38u32 || shift > 61u32 { checked_trap(11); }
+    if u32_pair(nodes_off, 0) != lru_nodes_off_from_shift(shift) { checked_trap(11); }
     if free_head != COL_NIL32 && free_head >= cap { checked_trap(11); }
     if head != COL_NIL32 && head >= cap { checked_trap(11); }
     if tail != COL_NIL32 && tail >= cap { checked_trap(11); }
-    let need = lru_nodes_offset(buckets) + (u32_pair(cap, 0) << LRU_NODE_SHIFT);
-    if need > avail { checked_trap(11); }
+    let need = u32_pair(nodes_off, 0) + (u32_pair(cap, 0) << LRU_NODE_SHIFT);
+    if need > (u32_pair(words, 0) << 2) { checked_trap(11); }
     base
 }
 
-fn lru_node_addr(base: Address, buckets: U32, node: U32) -> Address {
-    base + lru_nodes_offset(buckets) + (u32_pair(node, 0) << LRU_NODE_SHIFT)
+fn lru_node_addr(base: Address, nodes_off: U32, node: U32) -> Address {
+    base + u32_pair(nodes_off, 0) + (u32_pair(node, 0) << LRU_NODE_SHIFT)
 }
 
-fn lru_links_addr(base: Address, buckets: U32, node: U32) -> Address {
-    lru_node_addr(base, buckets, node) + LRU_NODE_LINKS_OFF
+fn lru_links_addr(base: Address, nodes_off: U32, node: U32) -> Address {
+    lru_node_addr(base, nodes_off, node) + LRU_NODE_LINKS_OFF
 }
 
-fn lru_key_addr(base: Address, buckets: U32, cap: U32, node: U32) -> Address {
-    lru_node_addr(base, buckets, node)
+fn lru_val_addr(base: Address, nodes_off: U32, node: U32) -> Address {
+    lru_node_addr(base, nodes_off, node) + LRU_NODE_VAL_OFF
 }
 
-fn lru_val_addr(base: Address, buckets: U32, cap: U32, node: U32) -> Address {
-    lru_node_addr(base, buckets, node) + LRU_NODE_VAL_OFF
-}
-
-fn lru_bidx_addr(base: Address, buckets: U32, cap: U32, node: U32) -> Address {
-    lru_node_addr(base, buckets, node) + LRU_NODE_BIDX_OFF
-}
-
-fn lru_unlink(base: Address, buckets: U32, node: U32) -> Unit {
-    let cap = raw_load32(base);
+fn lru_unlink(base: Address, nodes_off: U32, node: U32) -> Unit {
+    let cap = raw_load32(base) >> 6u32;
     if node >= cap { checked_trap(11); }
-    let nodes_base = base + lru_nodes_offset(buckets);
+    let nodes_base = base + u32_pair(nodes_off, 0);
     let links = raw_load64(nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF);
     let prev = u32_low(links);
     let next = u32_high(links);
-    let ht = raw_load64(base + 16);
+    let ht = raw_load64(base + LRU_HEAD_TAIL_OFF);
     var head = u32_low(ht);
     var tail = u32_high(ht);
     if prev != COL_NIL32 {
@@ -2738,130 +2919,85 @@ fn lru_unlink(base: Address, buckets: U32, node: U32) -> Unit {
     } else {
         tail = prev;
     }
-    raw_store64(base + 16, u32_pair(head, tail));
+    raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(head, tail));
 }
 
-fn lru_push_front(base: Address, buckets: U32, node: U32) -> Unit {
-    let cap = raw_load32(base);
+fn lru_push_front(base: Address, nodes_off: U32, node: U32) -> Unit {
+    let cap = raw_load32(base) >> 6u32;
     if node >= cap { checked_trap(11); }
-    let ht = raw_load64(base + 16);
+    let ht = raw_load64(base + LRU_HEAD_TAIL_OFF);
     let old_head = u32_low(ht);
     let old_tail = u32_high(ht);
-    let nodes_base = base + lru_nodes_offset(buckets);
+    let nodes_base = base + u32_pair(nodes_off, 0);
     raw_store64(nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, u32_pair(COL_NIL32, old_head));
     if old_head != COL_NIL32 {
         if old_head >= cap { checked_trap(11); }
         raw_store32(nodes_base + (u32_pair(old_head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
-        raw_store64(base + 16, u32_pair(node, old_tail));
+        raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, old_tail));
     } else {
-        raw_store64(base + 16, u32_pair(node, node));
+        raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, node));
     }
 }
 
-fn lru_erase_bucket(base: Address, buckets: U32, cap: U32, start_hole: U32) -> Unit {
-    let mask = buckets - 1;
-    let bbase = base + LRU_HEADER_BYTES;
-    let nodes_base = base + LRU_HEADER_BYTES + (u32_pair(buckets, 0) << 4);
-    var hole = start_hole & mask;
-    var cur = (hole + 1) & mask;
+fn lru_find_node(base: Address, nodes_off: U32, cap: U32, key: U64, home: U32) -> U32 {
+    let nodes_base = base + u32_pair(nodes_off, 0);
+    var cur = raw_load32(base + (u32_pair(home, 0) << 2) + LRU_HEADER_BYTES);
     var steps = 0u32;
-    while steps < buckets {
-        let caddr = bbase + (u32_pair(cur, 0) << 4);
-        let cmeta = raw_load64(caddr + 8);
-        let cnode = u32_low(cmeta);
-        if cnode == COL_NIL32 { break; }
-        if cnode >= cap { checked_trap(11); }
-        let home = u32_high(cmeta) & mask;
-        if ((cur - home) & mask) >= ((cur - hole) & mask) {
-            let haddr = bbase + (u32_pair(hole, 0) << 4);
-            raw_store64(haddr, raw_load64(caddr));
-            raw_store64(haddr + 8, cmeta);
-            raw_store32(nodes_base + (u32_pair(cnode, 0) << LRU_NODE_SHIFT) + LRU_NODE_BIDX_OFF, hole);
-            hole = cur;
-        }
-        cur = (cur + 1) & mask;
-        steps = steps + 1;
-    }
-    raw_store32(bbase + (u32_pair(hole, 0) << 4) + 8, COL_NIL32);
-}
-
-fn lru_find_bucket(base: Address, buckets: U32, key: U64, hash: U64) -> U64 {
-    let cap = raw_load32(base);
-    let mask = buckets - 1;
-    let bbase = base + LRU_HEADER_BYTES;
-    var b = u32_high(hash) & mask;
-    var step = 0u32;
-    while step < buckets {
-        let baddr = bbase + (u32_pair(b, 0) << 4);
-        let bnode = raw_load32(baddr + 8);
-        if bnode == COL_NIL32 {
-            return u32_pair(b, step << 1);
-        }
-        if bnode >= cap { checked_trap(11); }
-        if raw_load64(baddr) == key {
-            return u32_pair(b, (bnode << 1) | 1u32);
-        }
-        b = (b + 1) & mask;
-        step = step + 1;
-    }
-    checked_trap(11);
-    0
-}
-
-fn lru_rebuild_index(base: Address, buckets: U32) -> Unit {
-    let cap = raw_load32(base);
-    let mask = buckets - 1;
-    let bbase = base + LRU_HEADER_BYTES;
-    memset(bbase, 255, u32_pair(buckets, 0) << 4);
-    let seed = raw_load64(base + 32);
-    let nodes_base = bbase + (u32_pair(buckets, 0) << 4);
-    var cur = u32_low(raw_load64(base + 16));
-    var visited = 0u32;
     while cur != COL_NIL32 {
-        if cur >= cap || visited >= cap { checked_trap(11); }
+        if cur >= cap || steps >= cap { checked_trap(11); }
         let naddr = nodes_base + (u32_pair(cur, 0) << LRU_NODE_SHIFT);
-        let key = raw_load64(naddr);
-        let home = u32_high(lru_hash_u64(key, seed)) & mask;
-        var b = home;
-        var step = 0u32;
-        var placed = false;
-        while step < buckets {
-            let baddr = bbase + (u32_pair(b, 0) << 4);
-            if raw_load32(baddr + 8) == COL_NIL32 {
-                raw_store64(baddr, key);
-                raw_store64(baddr + 8, u32_pair(cur, home));
-                raw_store32(naddr + LRU_NODE_BIDX_OFF, b);
-                placed = true;
-                break;
-            }
-            b = (b + 1) & mask;
-            step = step + 1;
-        }
-        if !placed { checked_trap(11); }
-        cur = raw_load32(naddr + LRU_NODE_NEXT_OFF);
-        visited = visited + 1;
+        if raw_load64(naddr) == key { return cur; }
+        cur = raw_load32(naddr + 24u64);
+        steps = steps + 1u32;
     }
-    raw_store32(base + 28, 0);
+    COL_NIL32
+}
+
+fn lru_unlink_hash(base: Address, nodes_off: U32, cap: U32, node: U32) -> Unit {
+    let buckets = (nodes_off - 64u32) >> 2u32;
+    let nodes_base = base + u32_pair(nodes_off, 0);
+    let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
+    let hmeta = raw_load64(naddr + 24u64);
+    let nxt = u32_low(hmeta);
+    let prv = u32_high(hmeta);
+    if prv >= 2147483648u32 {
+        let b = prv & 2147483647u32;
+        if b >= buckets { checked_trap(11); }
+        raw_store32(base + (u32_pair(b, 0) << 2) + LRU_HEADER_BYTES, nxt);
+    } else {
+        if prv >= cap { checked_trap(11); }
+        raw_store32(nodes_base + (u32_pair(prv, 0) << LRU_NODE_SHIFT) + 24u64, nxt);
+    }
+    if nxt != COL_NIL32 {
+        if nxt >= cap { checked_trap(11); }
+        raw_store32(nodes_base + (u32_pair(nxt, 0) << LRU_NODE_SHIFT) + 28u64, prv);
+    }
 }
 
 export fn ds_lru_init(cache_ref: U64, capacity: U32, seed: U64) -> U32 {
     if capacity > LRU_MAX_CAP { checked_trap(3); }
     let slot = borrowed_slot(cache_ref);
-    let buckets = if capacity <= (LRU_MAX_BUCKETS >> 2) { col_pow2_min8(capacity << 2) } else { col_pow2_min8(capacity << 1) };
+    let buckets = if capacity <= (LRU_MAX_BUCKETS >> 3) { col_pow2_min8(capacity << 3) } else if capacity <= (LRU_MAX_BUCKETS >> 2) { col_pow2_min8(capacity << 2) } else { col_pow2_min8(capacity << 1) };
     let actual_seed = if seed == 0u64 {
         col_hash_u64(11400714819323198485u64 ^ ds_monotonic_nanos(), slot ^ u32_pair(capacity, buckets))
     } else { seed };
-    let total = lru_nodes_offset(buckets) + (u32_pair(capacity, 0) << LRU_NODE_SHIFT);
+    let shift = lru_hash_shift(buckets);
+    let nodes_off = u32_low(LRU_HEADER_BYTES + (u32_pair(buckets, 0) << 2));
+    let total = u32_pair(nodes_off, 0) + (u32_pair(capacity, 0) << LRU_NODE_SHIFT);
     let words = col_bytes_to_u32_words_even(total);
     grow_slot(slot, words);
     let base = raw_load64(slot + 16);
-    raw_store64(base, u32_pair(capacity, 0));
-    raw_store64(base + 8, u32_pair(buckets, COL_NIL32));
-    raw_store64(base + 16, u32_pair(COL_NIL32, COL_NIL32));
-    raw_store64(base + 24, 0);
-    raw_store64(base + 32, actual_seed);
-    raw_store64(base + 40, 0);
-    memset(base + LRU_HEADER_BYTES, 255, u32_pair(buckets, 0) << 4);
+    let hdr0 = u32_pair((capacity << 6u32) | shift, nodes_off);
+    let seal = ((hdr0 ^ u32_pair(words, 0)) + lru_seal_key()) * COL_STR_MIX_MUL;
+    raw_store64(base, hdr0);
+    raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(COL_NIL32, COL_NIL32));
+    raw_store64(base + LRU_SEED_OFF, actual_seed);
+    raw_store64(base + LRU_HITS_OFF, 0);
+    raw_store64(base + LRU_SEAL_OFF, seal);
+    raw_store64(base + LRU_LEN_OFF, u32_pair(0, COL_NIL32));
+    raw_store64(base + LRU_NEXT_FRESH_OFF, u32_pair(0, buckets));
+    raw_store64(base + 56u64, 0);
+    memset(base + LRU_HEADER_BYTES, 255, u32_pair(buckets, 0) << 2);
     raw_store32(slot, words);
     capacity
 }
@@ -2869,25 +3005,25 @@ export fn ds_lru_init(cache_ref: U64, capacity: U32, seed: U64) -> U32 {
 export fn ds_lru_probe(cache_ref: U64, key: U64, promote: U32) -> U32 {
     let slot = borrowed_slot(cache_ref);
     let base = lru_validate_slot(slot);
-    if raw_load32(base) == 0 {
-        if promote != 0 { raw_store32(base + 44, raw_load32(base + 44) + 1); }
+    let hdr0 = raw_load64(base);
+    let cap = lru_cap_from_hdr0(hdr0);
+    if cap == 0 {
+        if promote != 0 { raw_store32(base + LRU_MISSES_OFF, raw_load32(base + LRU_MISSES_OFF) + 1); }
         return COL_NIL32;
     }
-    let buckets = u32_low(raw_load64(base + 8));
-    let seed = raw_load64(base + 32);
-    let h = lru_hash_u64(key, seed);
-    let res = lru_find_bucket(base, buckets, key, h);
-    let info = u32_high(res);
-    if (info & 1) == 0 {
-        if promote != 0 { raw_store32(base + 44, raw_load32(base + 44) + 1); }
+    let nodes_off = lru_nodes_off_from_hdr0(hdr0);
+    let seed = raw_load64(base + LRU_SEED_OFF);
+    let home = lru_home(base, key, seed);
+    let node = lru_find_node(base, nodes_off, cap, key, home);
+    if node == COL_NIL32 {
+        if promote != 0 { raw_store32(base + LRU_MISSES_OFF, raw_load32(base + LRU_MISSES_OFF) + 1); }
         return COL_NIL32;
     }
-    let node = info >> 1;
     if promote != 0 {
-        raw_store32(base + 40, raw_load32(base + 40) + 1);
-        if node != raw_load32(base + 16) {
-            lru_unlink(base, buckets, node);
-            lru_push_front(base, buckets, node);
+        raw_store32(base + LRU_HITS_OFF, raw_load32(base + LRU_HITS_OFF) + 1);
+        if node != raw_load32(base + LRU_HEAD_TAIL_OFF) {
+            lru_unlink(base, nodes_off, node);
+            lru_push_front(base, nodes_off, node);
         }
     }
     node
@@ -2896,89 +3032,68 @@ export fn ds_lru_probe(cache_ref: U64, key: U64, promote: U32) -> U32 {
 export fn ds_lru_node_val(cache_ref: U64, node: U32) -> U64 {
     let slot = borrowed_slot(cache_ref);
     let base = lru_validate_slot(slot);
-    let cap = raw_load32(base);
+    let hdr0 = raw_load64(base);
+    let cap = lru_cap_from_hdr0(hdr0);
     if node >= cap { checked_trap(11); }
-    let buckets = raw_load32(base + 8);
-    raw_load64(lru_val_addr(base, buckets, cap, node))
+    raw_load64(lru_val_addr(base, lru_nodes_off_from_hdr0(hdr0), node))
 }
 
 #feature(tasks_enabled != "true" && os == "linux")
 export fn ds_lru_get(cache_ref: U64, key: U64, fallback: U64) -> U64 {
-    if u32_low(cache_ref) != COL_NIL32 { checked_trap(13); }
-    let identity = u32_high(cache_ref);
-    let handle = identity & 127;
+    let handle = u32_high(cache_ref) & COL_HANDLE_MASK;
+    if handle >= COL_MAX_SLOTS { checked_trap(COL_TRAP_REF_GEN); }
     let context = checked_owner_context();
-    if load_owner(context + 48) != checked_thread_key() { checked_trap(19); }
-    if handle >= 80 { checked_trap(14); }
-    let slot = context + 512 + (u32_pair(handle, 0) << 5);
-    if raw_load32(slot + 8) != (identity ^ COL_NIL32) { checked_trap(14); }
-    let avail = u32_pair(raw_load32(slot), 0) << 2;
-    if avail < LRU_HEADER_BYTES { checked_trap(11); }
-    let base = raw_load64(slot + 16);
-    let hdr0 = raw_load64(base);
-    let cap = u32_low(hdr0);
-    if u32_high(hdr0) > cap { checked_trap(11); }
-    let buckets = raw_load32(base + 8);
-    if buckets < 8 { checked_trap(11); }
-    if (buckets & (buckets - 1)) != 0 { checked_trap(11); }
-    let nodes_off = LRU_HEADER_BYTES + (u32_pair(buckets, 0) << 4);
-    if nodes_off + (u32_pair(cap, 0) << LRU_NODE_SHIFT) > avail { checked_trap(11); }
+    if load_owner(context + COL_OWNER_THREAD_OFF) != checked_thread_key() { checked_trap(COL_TRAP_THREAD); }
+    let slot = context + COL_SLOTS_OFF + (u32_pair(handle, 0) << COL_SLOT_SHIFT);
+    if (u32_pair(raw_load32(slot + COL_SLOT_GEN_OFF), 0) << 32u64) != (cache_ref ^ COL_ALL_ONES64) { checked_trap(COL_TRAP_REF_GEN); }
+    let words = raw_load32(slot);
+    if words < 16u32 { checked_trap(COL_TRAP_BOUNDS); }
+    let base = raw_load64(slot + COL_SLOT_PTR_OFF);
+    let h0 = raw_load64(base);
+    if raw_load64(base + LRU_SEAL_OFF) != (((h0 ^ u32_pair(words, 0)) + context) * COL_STR_MIX_MUL) { checked_trap(COL_TRAP_BOUNDS); }
+    let cap = u32_low(h0) >> 6u32;
     if cap == 0 {
-        raw_store32(base + 44, raw_load32(base + 44) + 1);
+        raw_store32(base + LRU_MISSES_OFF, raw_load32(base + LRU_MISSES_OFF) + 1);
         return fallback;
     }
-    let mask = buckets - 1;
-    let bbase = base + LRU_HEADER_BYTES;
-    let nodes_base = base + nodes_off;
-    var b = u32_high(lru_hash_u64(key, raw_load64(base + 32))) & mask;
-    var step = 0u32;
-    while step < buckets {
-        let baddr = bbase + (u32_pair(b, 0) << 4);
-        let node = raw_load32(baddr + 8);
-        if node == COL_NIL32 {
-            raw_store32(base + 44, raw_load32(base + 44) + 1);
-            return fallback;
-        }
-        if node >= cap { checked_trap(11); }
-        if raw_load64(baddr) == key {
-            let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
-            let val = raw_load64(naddr + LRU_NODE_VAL_OFF);
-            raw_store32(base + 40, raw_load32(base + 40) + 1);
-            let ht = raw_load64(base + 16);
-            let head = u32_low(ht);
-            if node != head {
-                let links = raw_load64(naddr + LRU_NODE_LINKS_OFF);
-                let prev = u32_low(links);
-                let next = u32_high(links);
-                var nhead = head;
-                var ntail = u32_high(ht);
-                if prev != COL_NIL32 {
-                    if prev >= cap { checked_trap(11); }
-                    raw_store32(nodes_base + (u32_pair(prev, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF, next);
-                } else {
-                    nhead = next;
-                }
-                if next != COL_NIL32 {
-                    if next >= cap { checked_trap(11); }
-                    raw_store32(nodes_base + (u32_pair(next, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, prev);
-                } else {
-                    ntail = prev;
-                }
-                raw_store64(naddr + LRU_NODE_LINKS_OFF, u32_pair(COL_NIL32, nhead));
-                if nhead != COL_NIL32 {
-                    if nhead >= cap { checked_trap(11); }
-                    raw_store32(nodes_base + (u32_pair(nhead, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
-                    raw_store64(base + 16, u32_pair(node, ntail));
-                } else {
-                    raw_store64(base + 16, u32_pair(node, node));
-                }
-            }
-            return val;
-        }
-        b = (b + 1) & mask;
-        step = step + 1;
+    let nodes_base = base + (h0 >> 32u64);
+    let home = u32_low(((key + raw_load64(base + LRU_SEED_OFF)) * COL_STR_MIX_MUL) >> (h0 & 63u64));
+    var node = raw_load32(base + (u32_pair(home, 0) << 2) + LRU_HEADER_BYTES);
+    var steps = 0u32;
+    while node != COL_NIL32 {
+        if node >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
+        if raw_load64(naddr) == key { break; }
+        steps = steps + 1u32;
+        if steps >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        node = raw_load32(naddr + 24u64);
     }
-    checked_trap(11);
+    if node < cap {
+        let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
+        raw_store32(base + LRU_HITS_OFF, raw_load32(base + LRU_HITS_OFF) + 1);
+        let head = raw_load32(base + LRU_HEAD_TAIL_OFF);
+        if node != head {
+            let links = raw_load64(naddr + LRU_NODE_LINKS_OFF);
+            let prev = u32_low(links);
+            let next = u32_high(links);
+            if prev >= cap { checked_trap(COL_TRAP_BOUNDS); }
+            if head >= cap { checked_trap(COL_TRAP_BOUNDS); }
+            raw_store32(base + LRU_HEAD_TAIL_OFF, node);
+            if next < cap {
+                raw_store32(nodes_base + (u32_pair(next, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, prev);
+            } else if next == COL_NIL32 {
+                raw_store32(base + LRU_TAIL_OFF, prev);
+            } else {
+                checked_trap(COL_TRAP_BOUNDS);
+            }
+            raw_store32(nodes_base + (u32_pair(prev, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF, next);
+            raw_store32(naddr + LRU_NODE_LINKS_OFF, COL_NIL32);
+            raw_store32(naddr + LRU_NODE_NEXT_OFF, head);
+            raw_store32(nodes_base + (u32_pair(head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
+        }
+        return raw_load64(naddr + LRU_NODE_VAL_OFF);
+    }
+    raw_store32(base + LRU_MISSES_OFF, raw_load32(base + LRU_MISSES_OFF) + 1);
     fallback
 }
 
@@ -2991,355 +3106,210 @@ export fn ds_lru_get(cache_ref: U64, key: U64, fallback: U64) -> U64 {
 
 fn lru_put_base(base: Address, key: U64, value: U64) -> U32 {
     let hdr0 = raw_load64(base);
-    let cap = u32_low(hdr0);
+    let cap = lru_cap_from_hdr0(hdr0);
     if cap == 0 { return 2; }
-    let len = u32_high(hdr0);
+    let nodes_off = lru_nodes_off_from_hdr0(hdr0);
+    let len = raw_load32(base + LRU_LEN_OFF);
     if len > cap { checked_trap(11); }
-    let buckets = raw_load32(base + 8);
-    let mask = buckets - 1;
-    var seed = raw_load64(base + 32);
-    var h = lru_hash_u64(key, seed);
-    var res = lru_find_bucket(base, buckets, key, h);
-    let info = u32_high(res);
-    if (info & 1) != 0 {
-        let node = info >> 1;
-        raw_store64(lru_val_addr(base, buckets, cap, node), value);
-        if node != raw_load32(base + 16) {
-            lru_unlink(base, buckets, node);
-            lru_push_front(base, buckets, node);
+    let seed = raw_load64(base + LRU_SEED_OFF);
+    let home = lru_home(base, key, seed);
+    let existing = lru_find_node(base, nodes_off, cap, key, home);
+    if existing != COL_NIL32 {
+        raw_store64(lru_val_addr(base, nodes_off, existing), value);
+        if existing != raw_load32(base + LRU_HEAD_TAIL_OFF) {
+            lru_unlink(base, nodes_off, existing);
+            lru_push_front(base, nodes_off, existing);
         }
         return 0;
     }
 
-    var step = info >> 1;
     var node = 0u32;
     var status = 1u32;
-    let bbase = base + LRU_HEADER_BYTES;
-    let nodes_base = bbase + (u32_pair(buckets, 0) << 4);
+    let nodes_base = base + u32_pair(nodes_off, 0);
     if len < cap {
-        let free_head = raw_load32(base + 12);
+        let free_head = raw_load32(base + LRU_FREE_HEAD_OFF);
         if free_head != COL_NIL32 {
             if free_head >= cap { checked_trap(11); }
             node = free_head;
             let next_free = raw_load32(nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF);
             if next_free != COL_NIL32 && next_free >= cap { checked_trap(11); }
-            raw_store32(base + 12, next_free);
+            raw_store32(base + LRU_FREE_HEAD_OFF, next_free);
         } else {
-            node = raw_load32(base + 24);
+            node = raw_load32(base + LRU_NEXT_FRESH_OFF);
             if node >= cap { checked_trap(11); }
-            raw_store32(base + 24, node + 1);
+            raw_store32(base + LRU_NEXT_FRESH_OFF, node + 1);
         }
-        raw_store32(base + 4, len + 1);
+        raw_store32(base + LRU_LEN_OFF, len + 1);
     } else {
-        node = raw_load32(base + 20);
+        node = raw_load32(base + LRU_TAIL_OFF);
         if node >= cap { checked_trap(11); }
-        let enaddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
-        let ebidx = raw_load32(enaddr + LRU_NODE_BIDX_OFF);
-        if ebidx < buckets && raw_load32(bbase + (u32_pair(ebidx, 0) << 4) + 8) == node {
-            lru_erase_bucket(base, buckets, cap, ebidx);
-        } else {
-            let evict_key = raw_load64(enaddr);
-            let eres = lru_find_bucket(base, buckets, evict_key, lru_hash_u64(evict_key, seed));
-            if (u32_high(eres) & 1) != 0 {
-                lru_erase_bucket(base, buckets, cap, u32_low(eres));
-            }
-        }
-        lru_unlink(base, buckets, node);
+        lru_unlink_hash(base, nodes_off, cap, node);
+        lru_unlink(base, nodes_off, node);
         status = 2;
-        res = lru_find_bucket(base, buckets, key, h);
-        step = u32_high(res) >> 1;
     }
 
-    if step > 64 {
-        let new_seed = col_hash_u64(
-            seed + COL_STR_MIX_MUL,
-            ds_monotonic_nanos() ^ u32_pair(buckets, step) ^ raw_load64(base + 40)
-        );
-        raw_store64(base + 32, new_seed);
-        lru_rebuild_index(base, buckets);
-        seed = new_seed;
-        h = lru_hash_u64(key, seed);
-        res = lru_find_bucket(base, buckets, key, h);
-    }
-
-    let bidx = u32_low(res);
-    let home = u32_high(h) & mask;
-    let baddr = bbase + (u32_pair(bidx, 0) << 4);
-    raw_store64(baddr, key);
-    raw_store64(baddr + 8, u32_pair(node, home));
+    let haddr = base + (u32_pair(home, 0) << 2) + LRU_HEADER_BYTES;
+    let old_bhead = raw_load32(haddr);
     let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
     raw_store64(naddr, key);
     raw_store64(naddr + LRU_NODE_VAL_OFF, value);
-    raw_store32(naddr + LRU_NODE_BIDX_OFF, bidx);
-    lru_push_front(base, buckets, node);
+    raw_store64(naddr + 24u64, u32_pair(old_bhead, 2147483648u32 | home));
+    if old_bhead != COL_NIL32 {
+        if old_bhead >= cap { checked_trap(11); }
+        raw_store32(nodes_base + (u32_pair(old_bhead, 0) << LRU_NODE_SHIFT) + 28u64, node);
+    }
+    raw_store32(haddr, node);
+    lru_push_front(base, nodes_off, node);
     status
 }
 
 #feature(tasks_enabled != "true" && os == "linux")
-fn lru_hit_slow(base: Address, nodes_base: Address, cap: U32, node: U32, naddr: Address) -> U64 {
-    raw_store32(base + LRU_HITS_OFF, raw_load32(base + LRU_HITS_OFF) + 1);
-    let out = raw_load64(naddr + LRU_NODE_VAL_OFF);
-    let ht = raw_load64(base + LRU_HEAD_TAIL_OFF);
-    let cur_head = u32_low(ht);
-    if node != cur_head {
-        let laddr = naddr + LRU_NODE_LINKS_OFF;
-        let links = raw_load64(laddr);
-        let prev = u32_low(links);
-        let next = u32_high(links);
-        var nhead = cur_head;
-        var ntail = u32_high(ht);
-        if prev != COL_NIL32 {
-            if prev >= cap { checked_trap(COL_TRAP_BOUNDS); }
-            raw_store32(nodes_base + (u32_pair(prev, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF, next);
-        } else { nhead = next; }
-        if next != COL_NIL32 {
-            if next >= cap { checked_trap(COL_TRAP_BOUNDS); }
-            raw_store32(nodes_base + (u32_pair(next, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, prev);
-        } else { ntail = prev; }
-        raw_store64(laddr, u32_pair(COL_NIL32, nhead));
-        if nhead != COL_NIL32 {
-            if nhead >= cap { checked_trap(COL_TRAP_BOUNDS); }
-            raw_store32(nodes_base + (u32_pair(nhead, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
-            raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, ntail));
-        } else {
-            raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, node));
-        }
-    }
-    out
-}
+export fn ds_lru_get_or_put(cache_ref: U64, key: U64, value: U64, fallback: U64) -> U64 {
+    let handle = u32_high(cache_ref) & COL_HANDLE_MASK;
+    if handle >= COL_MAX_SLOTS { checked_trap(COL_TRAP_REF_GEN); }
+    let context = checked_owner_context();
+    if load_owner(context + COL_OWNER_THREAD_OFF) != checked_thread_key() { checked_trap(COL_TRAP_THREAD); }
+    let slot = context + COL_SLOTS_OFF + (u32_pair(handle, 0) << COL_SLOT_SHIFT);
+    if (u32_pair(raw_load32(slot + COL_SLOT_GEN_OFF), 0) << 32u64) != (cache_ref ^ COL_ALL_ONES64) { checked_trap(COL_TRAP_REF_GEN); }
+    let words = raw_load32(slot);
+    if words < 16u32 { checked_trap(COL_TRAP_BOUNDS); }
+    let base = raw_load64(slot + COL_SLOT_PTR_OFF);
+    let h0 = raw_load64(base);
+    if raw_load64(base + LRU_SEAL_OFF) != (((h0 ^ u32_pair(words, 0)) + context) * COL_STR_MIX_MUL) { checked_trap(COL_TRAP_BOUNDS); }
 
-#feature(tasks_enabled != "true" && os == "linux")
-fn lru_get_or_put_miss_fast(base: Address, key: U64, value: U64, fallback: U64, home: U32, ins_bidx: U32) -> U64 {
-    let hdr0 = raw_load64(base);
-    let cap = u32_low(hdr0);
-    let len = u32_high(hdr0);
-    if len > cap { checked_trap(COL_TRAP_BOUNDS); }
-    raw_store32(base + LRU_MISSES_OFF, raw_load32(base + LRU_MISSES_OFF) + 1);
-    if cap <= LRU_MIN_FAST_CAP {
-        if cap != 0 { let _ = lru_put_base(base, key, value); }
-        return fallback;
-    }
-    let buckets = raw_load32(base + LRU_BUCKETS_OFF);
-    let bbase = base + LRU_HEADER_BYTES;
-    let nodes_base = bbase + (u32_pair(buckets, 0) << 4);
-    if len < cap {
-        let free_head = raw_load32(base + LRU_FREE_HEAD_OFF);
-        var node = 0u32;
-        if free_head != COL_NIL32 {
-            if free_head >= cap { checked_trap(COL_TRAP_BOUNDS); }
-            node = free_head;
-            let next_free = raw_load32(nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF);
-            if next_free != COL_NIL32 && next_free >= cap { checked_trap(COL_TRAP_BOUNDS); }
-            raw_store32(base + LRU_FREE_HEAD_OFF, next_free);
-        } else {
-            node = raw_load32(base + LRU_NEXT_FRESH_OFF);
-            if node >= cap { checked_trap(COL_TRAP_BOUNDS); }
-            raw_store32(base + LRU_NEXT_FRESH_OFF, node + 1);
-        }
-        raw_store32(base + LRU_LEN_OFF, len + 1);
-        let baddr = bbase + (u32_pair(ins_bidx, 0) << 4);
-        raw_store64(baddr, key);
-        raw_store64(baddr + 8, u32_pair(node, home));
-        let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
-        raw_store64(naddr, key);
-        raw_store64(naddr + LRU_NODE_VAL_OFF, value);
-        raw_store32(naddr + LRU_NODE_BIDX_OFF, ins_bidx);
-        let ht0 = raw_load64(base + LRU_HEAD_TAIL_OFF);
-        let head = u32_low(ht0);
-        let tail = u32_high(ht0);
-        raw_store64(naddr + LRU_NODE_LINKS_OFF, u32_pair(COL_NIL32, head));
-        if head != COL_NIL32 {
-            if head >= cap { checked_trap(COL_TRAP_BOUNDS); }
-            raw_store32(nodes_base + (u32_pair(head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
-            raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, tail));
-        } else {
-            raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, node));
-        }
-        return fallback;
-    }
-
-    // Full cache eviction: remove tail bucket via backward-shift, reuse tail node directly.
-    let ht0 = raw_load64(base + LRU_HEAD_TAIL_OFF);
-    let head = u32_low(ht0);
-    let node = u32_high(ht0);
-    if node >= cap { checked_trap(COL_TRAP_BOUNDS); }
-    let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
-    let ebidx = raw_load32(naddr + LRU_NODE_BIDX_OFF);
-    if ebidx >= buckets || raw_load32(bbase + (u32_pair(ebidx, 0) << 4) + 8) != node {
-        let _ = lru_put_base(base, key, value);
-        return fallback;
-    }
-    // Check if evicting ebidx can shift entries around ins_bidx (rare): only re-probe if needed.
-    let mask = buckets - 1;
-    var hole = ebidx;
-    var cur = (hole + 1) & mask;
+    let cap = u32_low(h0) >> 6u32;
+    let nodes_base = base + (h0 >> 32u64);
+    let home = u32_low(((key + raw_load64(base + LRU_SEED_OFF)) * COL_STR_MIX_MUL) >> (h0 & 63u64));
+    var node = raw_load32(base + (u32_pair(home, 0) << 2) + LRU_HEADER_BYTES);
     var steps = 0u32;
-    var shifted = false;
-    while steps < buckets {
-        let caddr = bbase + (u32_pair(cur, 0) << 4);
-        let cmeta = raw_load64(caddr + 8);
-        let cnode = u32_low(cmeta);
-        if cnode == COL_NIL32 { break; }
-        if cnode >= cap { checked_trap(COL_TRAP_BOUNDS); }
-        let chome = u32_high(cmeta) & mask;
-        if ((cur - chome) & mask) >= ((cur - hole) & mask) {
-            let haddr = bbase + (u32_pair(hole, 0) << 4);
-            raw_store64(haddr, raw_load64(caddr));
-            raw_store64(haddr + 8, cmeta);
-            raw_store32(nodes_base + (u32_pair(cnode, 0) << LRU_NODE_SHIFT) + LRU_NODE_BIDX_OFF, hole);
-            hole = cur;
-            shifted = true;
-        }
-        cur = (cur + 1) & mask;
-        steps = steps + 1;
-    }
-    raw_store32(bbase + (u32_pair(hole, 0) << 4) + 8, COL_NIL32);
-
-    var target_b = ins_bidx;
-    if raw_load32(bbase + (u32_pair(target_b, 0) << 4) + 8) != COL_NIL32 || (shifted && target_b != home) {
-        target_b = home;
-        var pstep = 0u32;
-        while pstep < buckets {
-            if raw_load32(bbase + (u32_pair(target_b, 0) << 4) + 8) == COL_NIL32 { break; }
-            target_b = (target_b + 1) & mask;
-            pstep = pstep + 1;
-        }
-        if pstep >= buckets { checked_trap(COL_TRAP_BOUNDS); }
-    }
-    let baddr = bbase + (u32_pair(target_b, 0) << 4);
-    raw_store64(baddr, key);
-    raw_store64(baddr + 8, u32_pair(node, home));
-    raw_store32(naddr + LRU_NODE_BIDX_OFF, target_b);
-    let prev = raw_load32(naddr + LRU_NODE_LINKS_OFF);
-    if prev >= cap { checked_trap(COL_TRAP_BOUNDS); }
-    raw_store32(nodes_base + (u32_pair(prev, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF, COL_NIL32);
-    raw_store64(naddr, key);
-    raw_store64(naddr + LRU_NODE_VAL_OFF, value);
-    raw_store64(naddr + LRU_NODE_LINKS_OFF, u32_pair(COL_NIL32, head));
-    if head != COL_NIL32 {
-        if head >= cap { checked_trap(COL_TRAP_BOUNDS); }
-        raw_store32(nodes_base + (u32_pair(head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
-        raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, prev));
-    } else {
-        raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, node));
-    }
-    fallback
-}
-
-#feature(tasks_enabled != "true" && os == "linux")
-fn lru_get_or_put_probe(base: Address, key: U64, value: U64, fallback: U64, home: U32) -> U64 {
-    let cap = raw_load32(base);
-    let buckets = raw_load32(base + LRU_BUCKETS_OFF);
-    let mask = buckets - 1;
-    let bbase = base + LRU_HEADER_BYTES;
-    let nodes_base = bbase + (u32_pair(buckets, 0) << 4);
-    var b = (home + 1) & mask;
-    var step = 1u32;
-    while step < buckets {
-        let baddr = bbase + (u32_pair(b, 0) << 4);
-        let node = raw_load32(baddr + 8);
-        if node == COL_NIL32 {
-            if step > 64 {
-                raw_store32(base + LRU_MISSES_OFF, raw_load32(base + LRU_MISSES_OFF) + 1);
-                let _ = lru_put_base(base, key, value);
-                return fallback;
-            }
-            return lru_get_or_put_miss_fast(base, key, value, fallback, home, b);
-        }
+    while node != COL_NIL32 {
         if node >= cap { checked_trap(COL_TRAP_BOUNDS); }
-        if raw_load64(baddr) == key {
-            let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
-            let out_val = raw_load64(naddr + LRU_NODE_VAL_OFF);
-            let cur_head = raw_load32(base + LRU_HEAD_TAIL_OFF);
-            if node == cur_head {
-                raw_store32(base + LRU_HITS_OFF, raw_load32(base + LRU_HITS_OFF) + 1);
-                return out_val;
-            }
+        let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
+        if raw_load64(naddr) == key { break; }
+        steps = steps + 1u32;
+        if steps >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        node = raw_load32(naddr + 24u64);
+    }
+    if node < cap {
+        let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
+        raw_store32(base + LRU_HITS_OFF, raw_load32(base + LRU_HITS_OFF) + 1);
+        let cur_head = raw_load32(base + LRU_HEAD_TAIL_OFF);
+        if node != cur_head {
             let links = raw_load64(naddr + LRU_NODE_LINKS_OFF);
             let prev = u32_low(links);
             let next = u32_high(links);
-            if prev < cap && cur_head < cap {
-                if next < cap {
-                    raw_store32(nodes_base + (u32_pair(next, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, prev);
-                    raw_store32(base + LRU_HEAD_TAIL_OFF, node);
-                } else if next == COL_NIL32 {
-                    raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, prev));
-                } else {
-                    return lru_hit_slow(base, nodes_base, cap, node, naddr);
-                }
-                raw_store32(nodes_base + (u32_pair(prev, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF, next);
-                raw_store64(naddr + LRU_NODE_LINKS_OFF, u32_pair(COL_NIL32, cur_head));
-                raw_store32(nodes_base + (u32_pair(cur_head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
-                raw_store32(base + LRU_HITS_OFF, raw_load32(base + LRU_HITS_OFF) + 1);
-                return out_val;
-            }
-            return lru_hit_slow(base, nodes_base, cap, node, naddr);
-        }
-        b = (b + 1) & mask;
-        step = step + 1;
-    }
-    checked_trap(COL_TRAP_BOUNDS);
-    fallback
-}
-
-#feature(tasks_enabled != "true" && os == "linux")
-export fn ds_lru_get_or_put(cache_ref: U64, key: U64, value: U64, fallback: U64) -> U64 {
-    if u32_low(cache_ref) != COL_NIL32 { checked_trap(COL_TRAP_REF_TAG); }
-    let identity = u32_high(cache_ref);
-    let handle = identity & COL_HANDLE_MASK;
-    let context = checked_owner_context();
-    if load_owner(context + COL_OWNER_THREAD_OFF) != checked_thread_key() { checked_trap(COL_TRAP_THREAD); }
-    if handle >= COL_MAX_SLOTS { checked_trap(COL_TRAP_REF_GEN); }
-    let slot = context + COL_SLOTS_OFF + (u32_pair(handle, 0) << COL_SLOT_SHIFT);
-    if raw_load32(slot + COL_SLOT_GEN_OFF) != (identity ^ COL_NIL32) { checked_trap(COL_TRAP_REF_GEN); }
-    let avail = u32_pair(raw_load32(slot), 0) << COL_WORD_BYTES_SHIFT;
-    if avail < LRU_HEADER_BYTES { checked_trap(COL_TRAP_BOUNDS); }
-    let base = raw_load64(slot + COL_SLOT_PTR_OFF);
-    let cap = raw_load32(base);
-    let buckets = raw_load32(base + LRU_BUCKETS_OFF);
-    if buckets < LRU_MIN_BUCKETS { checked_trap(COL_TRAP_BOUNDS); }
-    if (buckets & (buckets - 1)) != 0 { checked_trap(COL_TRAP_BOUNDS); }
-    let nodes_off = LRU_HEADER_BYTES + (u32_pair(buckets, 0) << 4);
-    if nodes_off + (u32_pair(cap, 0) << LRU_NODE_SHIFT) > avail { checked_trap(COL_TRAP_BOUNDS); }
-
-    let s = key ^ raw_load64(base + LRU_SEED_OFF);
-    let home = u32_high((s ^ (s >> 32)) * COL_STR_MIX_MUL) & (buckets - 1);
-    let baddr = base + LRU_HEADER_BYTES + (u32_pair(home, 0) << 4);
-    let node = raw_load32(baddr + 8);
-    if node == COL_NIL32 {
-        return lru_get_or_put_miss_fast(base, key, value, fallback, home, home);
-    }
-    if node >= cap { checked_trap(COL_TRAP_BOUNDS); }
-    if raw_load64(baddr) != key {
-        return lru_get_or_put_probe(base, key, value, fallback, home);
-    }
-    let nodes_base = base + nodes_off;
-    let naddr = nodes_base + (u32_pair(node, 0) << LRU_NODE_SHIFT);
-    let out_val = raw_load64(naddr + LRU_NODE_VAL_OFF);
-    let cur_head = raw_load32(base + LRU_HEAD_TAIL_OFF);
-    if node == cur_head {
-        raw_store32(base + LRU_HITS_OFF, raw_load32(base + LRU_HITS_OFF) + 1);
-        return out_val;
-    }
-    let links = raw_load64(naddr + LRU_NODE_LINKS_OFF);
-    let prev = u32_low(links);
-    let next = u32_high(links);
-    if prev < cap && cur_head < cap {
-        if next < cap {
-            raw_store32(nodes_base + (u32_pair(next, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, prev);
+            if prev >= cap { checked_trap(COL_TRAP_BOUNDS); }
+            if cur_head >= cap { checked_trap(COL_TRAP_BOUNDS); }
             raw_store32(base + LRU_HEAD_TAIL_OFF, node);
-        } else if next == COL_NIL32 {
-            raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(node, prev));
-        } else {
-            return lru_hit_slow(base, nodes_base, cap, node, naddr);
+            if next < cap {
+                raw_store32(nodes_base + (u32_pair(next, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, prev);
+            } else if next == COL_NIL32 {
+                raw_store32(base + LRU_TAIL_OFF, prev);
+            } else {
+                checked_trap(COL_TRAP_BOUNDS);
+            }
+            raw_store32(nodes_base + (u32_pair(prev, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF, next);
+            raw_store32(naddr + LRU_NODE_LINKS_OFF, COL_NIL32);
+            raw_store32(naddr + LRU_NODE_NEXT_OFF, cur_head);
+            raw_store32(nodes_base + (u32_pair(cur_head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
         }
-        raw_store32(nodes_base + (u32_pair(prev, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF, next);
-        raw_store64(naddr + LRU_NODE_LINKS_OFF, u32_pair(COL_NIL32, cur_head));
-        raw_store32(nodes_base + (u32_pair(cur_head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, node);
-        raw_store32(base + LRU_HITS_OFF, raw_load32(base + LRU_HITS_OFF) + 1);
-        return out_val;
+        return raw_load64(naddr + LRU_NODE_VAL_OFF);
     }
-    lru_hit_slow(base, nodes_base, cap, node, naddr)
+
+    raw_store32(base + LRU_MISSES_OFF, raw_load32(base + LRU_MISSES_OFF) + 1);
+    if cap == 0 { return fallback; }
+    let len = raw_load32(base + LRU_LEN_OFF);
+    let haddr = base + (u32_pair(home, 0) << 2) + LRU_HEADER_BYTES;
+    if len == cap {
+        let ht0 = raw_load64(base + LRU_HEAD_TAIL_OFF);
+        let head = u32_low(ht0);
+        let ev = u32_high(ht0);
+        if ev >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        if head >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        let naddr = nodes_base + (u32_pair(ev, 0) << LRU_NODE_SHIFT);
+        let hmeta = raw_load64(naddr + 24u64);
+        let ev_nxt = u32_low(hmeta);
+        let ev_prv = u32_high(hmeta);
+        if ev_prv >= 2147483648u32 {
+            let eb = ev_prv & 2147483647u32;
+            if eb >= ((raw_load32(base + 4u64) - 64u32) >> 2u32) { checked_trap(COL_TRAP_BOUNDS); }
+            raw_store32(base + (u32_pair(eb, 0) << 2) + LRU_HEADER_BYTES, ev_nxt);
+        } else {
+            if ev_prv >= cap { checked_trap(COL_TRAP_BOUNDS); }
+            raw_store32(nodes_base + (u32_pair(ev_prv, 0) << LRU_NODE_SHIFT) + 24u64, ev_nxt);
+        }
+        if ev_nxt != COL_NIL32 {
+            if ev_nxt >= cap { checked_trap(COL_TRAP_BOUNDS); }
+            raw_store32(nodes_base + (u32_pair(ev_nxt, 0) << LRU_NODE_SHIFT) + 28u64, ev_prv);
+        }
+        let old_bhead = raw_load32(haddr);
+        raw_store64(naddr, key);
+        raw_store64(naddr + LRU_NODE_VAL_OFF, value);
+        raw_store32(naddr + 24u64, old_bhead);
+        raw_store32(naddr + 28u64, 2147483648u32 | home);
+        if old_bhead != COL_NIL32 {
+            if old_bhead >= cap { checked_trap(COL_TRAP_BOUNDS); }
+            raw_store32(nodes_base + (u32_pair(old_bhead, 0) << LRU_NODE_SHIFT) + 28u64, ev);
+        }
+        raw_store32(haddr, ev);
+        if ev == head {
+            raw_store32(naddr + LRU_NODE_LINKS_OFF, COL_NIL32);
+            raw_store32(naddr + LRU_NODE_NEXT_OFF, COL_NIL32);
+            raw_store32(base + LRU_HEAD_TAIL_OFF, ev);
+            raw_store32(base + LRU_TAIL_OFF, ev);
+        } else {
+            let prev = raw_load32(naddr + LRU_NODE_LINKS_OFF);
+            if prev >= cap { checked_trap(COL_TRAP_BOUNDS); }
+            raw_store32(nodes_base + (u32_pair(prev, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF, COL_NIL32);
+            raw_store32(naddr + LRU_NODE_LINKS_OFF, COL_NIL32);
+            raw_store32(naddr + LRU_NODE_NEXT_OFF, head);
+            raw_store32(nodes_base + (u32_pair(head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, ev);
+            raw_store32(base + LRU_HEAD_TAIL_OFF, ev);
+            raw_store32(base + LRU_TAIL_OFF, prev);
+        }
+        return fallback;
+    }
+    if len > cap { checked_trap(COL_TRAP_BOUNDS); }
+    let free_head = raw_load32(base + LRU_FREE_HEAD_OFF);
+    var ins = 0u32;
+    if free_head != COL_NIL32 {
+        if free_head >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        ins = free_head;
+        let next_free = raw_load32(nodes_base + (u32_pair(ins, 0) << LRU_NODE_SHIFT) + LRU_NODE_NEXT_OFF);
+        if next_free != COL_NIL32 && next_free >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        raw_store32(base + LRU_FREE_HEAD_OFF, next_free);
+    } else {
+        ins = raw_load32(base + LRU_NEXT_FRESH_OFF);
+        if ins >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        raw_store32(base + LRU_NEXT_FRESH_OFF, ins + 1);
+    }
+    raw_store32(base + LRU_LEN_OFF, len + 1);
+    let old_bhead = raw_load32(haddr);
+    let naddr = nodes_base + (u32_pair(ins, 0) << LRU_NODE_SHIFT);
+    raw_store64(naddr, key);
+    raw_store64(naddr + LRU_NODE_VAL_OFF, value);
+    raw_store32(naddr + 24u64, old_bhead);
+    raw_store32(naddr + 28u64, 2147483648u32 | home);
+    if old_bhead != COL_NIL32 {
+        if old_bhead >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        raw_store32(nodes_base + (u32_pair(old_bhead, 0) << LRU_NODE_SHIFT) + 28u64, ins);
+    }
+    raw_store32(haddr, ins);
+    let ht0 = raw_load64(base + LRU_HEAD_TAIL_OFF);
+    let head = u32_low(ht0);
+    let tail = u32_high(ht0);
+    raw_store32(naddr + LRU_NODE_LINKS_OFF, COL_NIL32);
+    raw_store32(naddr + LRU_NODE_NEXT_OFF, head);
+    if head != COL_NIL32 {
+        if head >= cap { checked_trap(COL_TRAP_BOUNDS); }
+        raw_store32(nodes_base + (u32_pair(head, 0) << LRU_NODE_SHIFT) + LRU_NODE_LINKS_OFF, ins);
+        raw_store32(base + LRU_HEAD_TAIL_OFF, ins);
+        raw_store32(base + LRU_TAIL_OFF, tail);
+    } else {
+        raw_store32(base + LRU_HEAD_TAIL_OFF, ins);
+        raw_store32(base + LRU_TAIL_OFF, ins);
+    }
+    fallback
 }
 
 #feature(tasks_enabled == "true" || os != "linux")
@@ -3359,56 +3329,53 @@ export fn ds_lru_put(cache_ref: U64, key: U64, value: U64) -> U32 {
 export fn ds_lru_remove(cache_ref: U64, key: U64) -> Bool {
     let slot = borrowed_slot(cache_ref);
     let base = lru_validate_slot(slot);
-    let cap = raw_load32(base);
+    let hdr0 = raw_load64(base);
+    let cap = lru_cap_from_hdr0(hdr0);
     if cap == 0 { return false; }
-    let buckets = raw_load32(base + 8);
-    let seed = raw_load64(base + 32);
-    let h = lru_hash_u64(key, seed);
-    let res = lru_find_bucket(base, buckets, key, h);
-    let info = u32_high(res);
-    if (info & 1) == 0 { return false; }
-    let bidx = u32_low(res);
-    let node = info >> 1;
-    lru_erase_bucket(base, buckets, cap, bidx);
-    lru_unlink(base, buckets, node);
-    let free_head = raw_load32(base + 12);
-    raw_store32(lru_links_addr(base, buckets, node) + 4, free_head);
-    raw_store32(base + 12, node);
-    let len = raw_load32(base + 4);
+    let nodes_off = lru_nodes_off_from_hdr0(hdr0);
+    let seed = raw_load64(base + LRU_SEED_OFF);
+    let home = lru_home(base, key, seed);
+    let node = lru_find_node(base, nodes_off, cap, key, home);
+    if node == COL_NIL32 { return false; }
+    lru_unlink_hash(base, nodes_off, cap, node);
+    lru_unlink(base, nodes_off, node);
+    let free_head = raw_load32(base + LRU_FREE_HEAD_OFF);
+    raw_store32(lru_links_addr(base, nodes_off, node) + 4, free_head);
+    raw_store32(base + LRU_FREE_HEAD_OFF, node);
+    let len = raw_load32(base + LRU_LEN_OFF);
     if len == 0 { checked_trap(11); }
-    raw_store32(base + 4, len - 1);
+    raw_store32(base + LRU_LEN_OFF, len - 1);
     true
 }
 
 export fn ds_lru_clear(cache_ref: U64) -> U32 {
     let slot = borrowed_slot(cache_ref);
     let base = lru_validate_slot(slot);
-    let buckets = raw_load32(base + 8);
-    raw_store32(base + 4, 0);
-    raw_store32(base + 12, COL_NIL32);
-    raw_store64(base + 16, u32_pair(COL_NIL32, COL_NIL32));
-    raw_store64(base + 24, 0);
-    raw_store64(base + 40, 0);
-    memset(base + LRU_HEADER_BYTES, 255, u32_pair(buckets, 0) << 4);
+    let buckets = (raw_load32(base + 4u64) - 64u32) >> 2u32;
+    raw_store64(base + LRU_HEAD_TAIL_OFF, u32_pair(COL_NIL32, COL_NIL32));
+    raw_store64(base + LRU_HITS_OFF, 0);
+    raw_store64(base + LRU_LEN_OFF, u32_pair(0, COL_NIL32));
+    raw_store32(base + LRU_NEXT_FRESH_OFF, 0);
+    memset(base + LRU_HEADER_BYTES, 255, u32_pair(buckets, 0) << 2);
     0
 }
 
 export fn ds_lru_len(cache_ref: U64) -> U32 {
     let slot = borrowed_slot(cache_ref);
     let base = lru_validate_slot(slot);
-    raw_load32(base + 4)
+    raw_load32(base + LRU_LEN_OFF)
 }
 
 export fn ds_lru_cap(cache_ref: U64) -> U32 {
     let slot = borrowed_slot(cache_ref);
     let base = lru_validate_slot(slot);
-    raw_load32(base)
+    raw_load32(base) >> 6u32
 }
 
 export fn ds_lru_stats(cache_ref: U64) -> U64 {
     let slot = borrowed_slot(cache_ref);
     let base = lru_validate_slot(slot);
-    raw_load64(base + 40)
+    raw_load64(base + LRU_HITS_OFF)
 }
 
 // ============================================================================
@@ -3583,7 +3550,9 @@ fn intern_find_small(base: Address, cap: U32, lo: U64, hi: U64, len: U32, hash: 
     0
 }
 
-fn intern_find_words(base: Address, cap: U32, wbase: Address, start: U32, len: U32, hash: U64) -> U64 {
+fn intern_find_words(base: Address, cap: U32, wbase: Address, span_in: U64, hash: U64, is_bytes: Bool) -> U64 {
+    let start = u32_low(span_in);
+    let len = u32_high(span_in);
     let groups = cap >> 3;
     let group_mask = groups - 1;
     let count = raw_load32(base + 4);
@@ -3607,7 +3576,12 @@ fn intern_find_words(base: Address, cap: U32, wbase: Address, start: U32, len: U
             let slen = u32_high(span);
             if slen == len {
                 if soff > used || slen > used - soff { checked_trap(11); }
-                if col_packed_eq_words(pool + u32_pair(soff, 0), wbase, start, len) {
+                let eq = if is_bytes {
+                    col_packed_eq_packed(pool + u32_pair(soff, 0), wbase + u32_pair(start, 0), len)
+                } else {
+                    col_packed_eq_words(pool + u32_pair(soff, 0), wbase, start, len)
+                };
+                if eq {
                     return u32_pair(bidx, (id << 1) | 1u32);
                 }
             }
@@ -3675,14 +3649,15 @@ export fn ds_intern_bytes(ref_in: U64, bytes_ref: U64, start: U32, len: U32) -> 
     let blen = raw_load32(bslot);
     if start > blen { checked_trap(11); }
     if len > blen - start { checked_trap(11); }
+    let b_packed = slot_is_bytes(bslot);
     intern_validate_slot(slot);
     intern_grow_table(slot);
     var base = raw_load64(slot + 16);
     let cap = raw_load32(base);
     let seed = raw_load64(base + 16);
     var wbase = raw_load64(bslot + 16);
-    let h = col_hash_word_bytes(wbase, start, len, seed);
-    let res = intern_find_words(base, cap, wbase, start, len, h);
+    let h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+    let res = intern_find_words(base, cap, wbase, u32_pair(start, len), h, b_packed);
     let info = u32_high(res);
     if (info & 1) != 0 { return info >> 1; }
     let bidx = u32_low(res);
@@ -3691,13 +3666,17 @@ export fn ds_intern_bytes(ref_in: U64, bytes_ref: U64, start: U32, len: U32) -> 
     wbase = raw_load64(bslot + 16);
     let count = raw_load32(base + 4);
     var dst = base + intern_pool_off(cap) + u32_pair(off, 0);
-    var src = wbase + word_bytes(start);
-    var i = 0u32;
-    while i < len {
-        raw_store8(dst, raw_load8(src));
-        dst = dst + 1;
-        src = src + 4;
-        i = i + 1;
+    if b_packed {
+        if len != 0 { memcpy(dst, wbase + u32_pair(start, 0), u32_pair(len, 0)); }
+    } else {
+        var src = wbase + word_bytes(start);
+        var i = 0u32;
+        while i < len {
+            raw_store8(dst, raw_load8(src));
+            dst = dst + 1;
+            src = src + 4;
+            i = i + 1;
+        }
     }
     raw_store32(base + 8, off + len);
     raw_store64(base + intern_spans_off(cap) + (u32_pair(count, 0) << 3), u32_pair(off, len));
@@ -3713,12 +3692,13 @@ export fn ds_intern_lookup_bytes(ref_in: U64, bytes_ref: U64, start: U32, len: U
     let blen = raw_load32(bslot);
     if start > blen { checked_trap(11); }
     if len > blen - start { checked_trap(11); }
+    let b_packed = slot_is_bytes(bslot);
     let base = intern_validate_slot(slot);
     let cap = raw_load32(base);
     let seed = raw_load64(base + 16);
     let wbase = raw_load64(bslot + 16);
-    let h = col_hash_word_bytes(wbase, start, len, seed);
-    let info = u32_high(intern_find_words(base, cap, wbase, start, len, h));
+    let h = if b_packed { col_hash_packed_bytes(wbase + u32_pair(start, 0), len, seed) } else { col_hash_word_bytes(wbase, start, len, seed) };
+    let info = u32_high(intern_find_words(base, cap, wbase, u32_pair(start, len), h, b_packed));
     if (info & 1) != 0 { info >> 1 } else { col_nil32() }
 }
 
@@ -3739,13 +3719,17 @@ export fn ds_intern_resolve(ref_in: U64, id: U32, out_ref: U64) -> Bool {
     grow_slot(out, start_words + len);
     let sbase = raw_load64(slot + 16);
     var src = sbase + intern_pool_off(cap) + u32_pair(off, 0);
-    var dst = raw_load64(out + 16) + word_bytes(start_words);
-    var i = 0u32;
-    while i < len {
-        raw_store32(dst, raw_load8(src));
-        src = src + 1;
-        dst = dst + 4;
-        i = i + 1;
+    if slot_is_bytes(out) {
+        if len != 0 { memcpy(slot_byte(out, start_words), src, u32_pair(len, 0)); }
+    } else {
+        var dst = raw_load64(out + 16) + word_bytes(start_words);
+        var i = 0u32;
+        while i < len {
+            raw_store32(dst, raw_load8(src));
+            src = src + 1;
+            dst = dst + 4;
+            i = i + 1;
+        }
     }
     raw_store32(out, start_words + len);
     true

@@ -711,6 +711,18 @@ fn native_inline_op(code: U32) -> Bool {
         code == 512 || code == 513 || (code >= 528 && code <= 543)
 }
 
+fn native_inline_vec_v3_op(code: U32) -> Bool {
+    (code >= 514 && code <= 527) || (code >= 544 && code <= 559) || (code >= 576 && code <= 578)
+}
+
+fn inline_vec_binary_op(code: U32) -> Bool {
+    (code >= 515 && code <= 525) || (code >= 544 && code <= 559)
+}
+
+fn inline_vec_imm_shift_op(code: U32) -> Bool {
+    code >= 576 && code <= 578
+}
+
 const INLINE_TAPE_STRIDE: U32 = 7
 const INLINE_TAPE_FIRST_ROW: U32 = 7
 const INLINE_OP_BRANCH_FRAME: U32 = 7
@@ -737,11 +749,11 @@ const INLINE_LOOP_CALLER_MAX_WORDS: U32 = 14000
 const INLINE_LOOP_TOPLEVEL_MAX_WORDS: U32 = 2800
 const INLINE_LOOP_TOPLEVEL_MAX_BODY_WORDS: U32 = 350
 
-fn inline_valid_edge_moves(tape: Words, edge: U32, tgt: U32) -> Bool {
+fn inline_valid_edge_moves(tape: Words, edge: U32, tgt: U32, max_moves: U32) -> Bool {
     var mv = tape[edge + 3];
     var count = 0u32;
     while mv != 0 {
-        if count >= INLINE_LOOP_MAX_EDGE_MOVES || mv < INLINE_TAPE_FIRST_ROW || mv >= tape.length ||
+        if count >= max_moves || mv < INLINE_TAPE_FIRST_ROW || mv >= tape.length ||
             tape[mv] != OP_EDGE_MOVE() { return false; }
         if tape[mv + 4] == edge {
             let dst = tape[mv + 6];
@@ -762,6 +774,24 @@ fn inline_valid_edge_moves(tape: Words, edge: U32, tgt: U32) -> Bool {
     true
 }
 
+fn inline_valid_packed_mem_args(tape: Words, row: U32) -> Bool {
+    let op = tape[row];
+    let is_store = (op >= 586 && op <= 588) || (op >= 592 && op <= 594);
+    let expected = if is_store { 3u32 } else { 2u32 };
+    var item = tape[row + 2];
+    var count = 0u32;
+    while item != 0 {
+        if count >= expected || item < INLINE_TAPE_FIRST_ROW || item >= row || tape[item] != OP_ARG_LINK() {
+            return false;
+        }
+        let arg = unalias(tape, tape[item + 1]);
+        if arg < INLINE_TAPE_FIRST_ROW || arg >= row { return false; }
+        count = count + 1;
+        item = tape[item + 2];
+    }
+    count == expected
+}
+
 fn inline_body_has_loop(body: Words) -> Bool {
     var r = INLINE_TAPE_FIRST_ROW;
     while r < body.length {
@@ -771,6 +801,59 @@ fn inline_body_has_loop(body: Words) -> Bool {
         r = r + INLINE_TAPE_STRIDE;
     }
     false
+}
+
+fn inline_body_has_nested_loops(body: Words) -> Bool {
+    let hdr_buf: Array<U32> = [];
+    let hdrs = &hdr_buf;
+    var r = INLINE_TAPE_FIRST_ROW;
+    while r < body.length {
+        if body[r] == OP_EDGE() && body[r + 2] >= INLINE_TAPE_FIRST_ROW && body[r + 2] < r {
+            let tgt = body[r + 2];
+            var seen = false;
+            var i = 0u32;
+            while i < hdrs.length {
+                if hdrs[i] == tgt { seen = true; break; }
+                if tgt < hdrs[i] { return true; }
+                i = i + 1;
+            }
+            if !seen { hdrs.push(tgt); }
+        }
+        r = r + INLINE_TAPE_STRIDE;
+    }
+    false
+}
+
+fn inline_has_const_int_arg(tape: Words, first: U32) -> Bool {
+    var cur = first;
+    while cur != 0 {
+        let arg = unalias(tape, tape[cur + 1]);
+        if arg >= INLINE_TAPE_FIRST_ROW && tape[arg] == OP_CONST() && integer_type(tape[arg + 6]) {
+            return true;
+        }
+        cur = tape[cur + 2];
+    }
+    false
+}
+
+fn inline_tape_caller_effects(tape: Words) -> U32 {
+    var flags = 0u32;
+    var r = INLINE_TAPE_FIRST_ROW;
+    while r < tape.length {
+        let op = tape[r];
+        if op == OP_CALL() && tape[r + 5] < U32_SIGN_BIT {
+            flags = flags | 1u32;
+        } else if op == OP_RUNTIME_CALL() {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64 {
+                flags = flags | 2u32;
+            }
+        }
+        if flags == 3u32 { return flags; }
+        r = r + INLINE_TAPE_STRIDE;
+    }
+    flags
 }
 
 fn inline_mapped(body: Words, mapped: Words, node: U32) -> U32 {
@@ -905,21 +988,30 @@ fn native_inline_candidate(tape: Words, module: Words, fn_row: U32) -> Bool {
         if is_aggregate_repr(module, parameter_type(module, fn_row, ordinal)) && !ro_agg { return false; }
         ordinal = ordinal + 1;
     }
-    let allow_cfg = !agg_ret && !freestanding_module(module) && ret_ty != INLINE_TY_UNIT;
+    let v3_inline = (module[module_info(module) + 7] & 16) != 0;
+    let is_unit_ret = repr_type(module, ret_ty) == INLINE_TY_UNIT;
+    let allow_cfg = !agg_ret && !freestanding_module(module) && (!is_unit_ret || v3_inline);
+    let max_edge_moves = if v3_inline { 24u32 } else { INLINE_LOOP_MAX_EDGE_MOVES };
+    let hdr_buf: Array<U32> = [];
+    let loop_hdrs = &hdr_buf;
     var row = INLINE_TAPE_FIRST_ROW;
     var rows = 0u32;
     var values = 0u32;
     var operations = 0u32;
     var service_calls = 0u32;
+    var packed_mems = 0u32;
     var ext_calls = 0u32;
     var fp_ops = 0u32;
     var guard_br = 0u32;
     var guard_ret = 0u32;
+    var ret_count = 0u32;
     var branches = 0u32;
     var jumps = 0u32;
     var blocks = 0u32;
     var loop_hdr = 0u32;
+    var nested_loops = false;
     var mphis = 0u32;
+    var last_exec_op = 0u32;
     var has_sel = false;
     var has_edge_moves = false;
     var has_non_elem_svc = false;
@@ -929,10 +1021,13 @@ fn native_inline_candidate(tape: Words, module: Words, fn_row: U32) -> Bool {
         if code != OP_BINDING() && code != OP_ARG_LINK() && code != INLINE_OP_BRANCH_FRAME &&
             code != OP_DEBUG() && code != OP_TOMBSTONE() && code != OP_EDGE_MOVE() &&
             code != OP_MUTABLE_SNAPSHOT() && code != OP_UNREACHABLE() && code != OP_RANGE_FACT() &&
+            !(code == OP_RANGE_SCOPE() && v3_inline) &&
             code != OP_PLANNER_BARRIER() && !(code == OP_LOOP_CONTEXT() && allow_cfg) &&
             !(code == OP_BLOCK() && tape[row + 2] == 0 && !agg_ret && !freestanding_module(module)) {
             values = values + 1;
-            if code != OP_CONST() && code != OP_PARAM() && code != OP_ALIAS() && code != OP_PARAM_U8() {
+            last_exec_op = code;
+            if code != OP_CONST() && code != OP_PARAM() && code != OP_ALIAS() && code != OP_PARAM_U8() &&
+                !(code == OP_BOOL_PROOF() && v3_inline) {
                 if code == OP_CALL() && tape[row + 5] >= U32_SIGN_BIT {
                     // Constant-folded zero/pure call; rematerializes as a constant.
                 } else if code == OP_CALL() && !freestanding_module(module) && !agg_ret &&
@@ -970,22 +1065,44 @@ fn native_inline_candidate(tape: Words, module: Words, fn_row: U32) -> Bool {
                     if tgt < INLINE_TAPE_FIRST_ROW || tgt >= tape.length ||
                         tape[tgt] != OP_BLOCK() || tape[tgt + 2] != 0 { return false; }
                     if next_exit != 0 && (next_exit < INLINE_TAPE_FIRST_ROW || next_exit >= row ||
-                        tape[next_exit] != OP_EDGE()) { return false; }
+                        (tape[next_exit] != OP_EDGE() && !(v3_inline && tape[next_exit] == OP_TOMBSTONE()))) {
+                        return false;
+                    }
                     if tape[row + 3] != 0 || next_exit != 0 {
                         has_edge_moves = true;
-                        if !inline_valid_edge_moves(tape, row, tgt) { return false; }
+                        if !inline_valid_edge_moves(tape, row, tgt, max_edge_moves) { return false; }
                     }
                     if tgt < row {
                         if phi != 0 || tape[row + 1] > 1 { return false; }
-                        if loop_hdr == 0 { loop_hdr = tgt; }
-                        else if loop_hdr != tgt { return false; }
+                        if loop_hdr == 0 {
+                            loop_hdr = tgt;
+                            loop_hdrs.push(tgt);
+                        } else if loop_hdr != tgt {
+                            if !v3_inline { return false; }
+                            var seen = false;
+                            var hi = 0u32;
+                            while hi < loop_hdrs.length {
+                                if loop_hdrs[hi] == tgt { seen = true; break; }
+                                if tgt < loop_hdrs[hi] { nested_loops = true; }
+                                hi = hi + 1;
+                            }
+                            if !seen {
+                                if loop_hdrs.length >= 3 { return false; }
+                                loop_hdrs.push(tgt);
+                            }
+                        }
                     } else {
                         if phi != 0 && (phi <= row || phi >= tape.length || tape[phi] != OP_PHI()) { return false; }
                         if tape[row + 1] > 1 && (phi == 0 || unalias(tape, tape[row + 1]) >= row) { return false; }
                     }
                     jumps = jumps + 1;
-                } else if code == OP_RETURN() && guard_ret == 0 && branches == 1 && !agg_ret && !freestanding_module(module) {
-                    guard_ret = row;
+                } else if code == OP_RETURN() && allow_cfg && branches != 0 &&
+                    (v3_inline || (guard_ret == 0 && branches == 1)) {
+                    if !is_unit_ret && (tape[row + 1] < INLINE_TAPE_FIRST_ROW || tape[row + 1] >= row) {
+                        return false;
+                    }
+                    if guard_ret == 0 { guard_ret = row; }
+                    ret_count = ret_count + 1;
                 } else if code == OP_OBJECT_LOAD() && ro_agg && !freestanding_module(module) {
                     if service_calls < 24 {
                         service_calls = service_calls + 1;
@@ -1002,47 +1119,75 @@ fn native_inline_candidate(tape: Words, module: Words, fn_row: U32) -> Bool {
                     let safe_elem = svc == INLINE_SVC_ARRAY_LEN32 || svc == SVC_ARRAY_GET32 ||
                         svc == SVC_ARRAY_SET32 || svc == INLINE_SVC_ARRAY_LEN64 ||
                         svc == SVC_ARRAY_GET64 || svc == SVC_ARRAY_SET64 ||
-                        (svc >= INLINE_SVC_VIEW_LEN32 && svc <= SVC_VIEW_SET64);
+                        (svc >= INLINE_SVC_VIEW_LEN32 && svc <= SVC_VIEW_SET64) ||
+                        (v3_inline && (svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                            svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64));
                     if !safe_elem { has_non_elem_svc = true; }
                     if (service_calls == 0 && svc != task_spawn_service()) || (safe_elem && service_calls < 26) {
+                        service_calls = service_calls + 1;
+                        operations = operations + 1;
+                    } else { return false; }
+                } else if packed_mem_op(code) && v3_inline && !agg_ret && !freestanding_module(module) {
+                    if service_calls < 26 && inline_valid_packed_mem_args(tape, row) {
+                        packed_mems = packed_mems + 1;
                         service_calls = service_calls + 1;
                         operations = operations + 1;
                     } else { return false; }
                 } else if (code == OP_GUARD_ZERO() || code == OP_GUARD_DIV_OVERFLOW() || code == OP_GUARD_TRUE()) &&
                     !agg_ret && !freestanding_module(module) {
                     operations = operations + 1;
-                } else if native_inline_op(code) {
+                } else if native_inline_op(code) || (v3_inline && !agg_ret && !freestanding_module(module) && native_inline_vec_v3_op(code)) {
                     if float_arithmetic(code) || code == OP_F32_SQRT() || code == OP_F64_SQRT() { fp_ops = fp_ops + 1; }
                     operations = operations + 1;
                 } else { return false; }
             }
         } else if code == OP_BLOCK() {
             blocks = blocks + 1;
+            last_exec_op = code;
+        } else if code == OP_UNREACHABLE() {
+            last_exec_op = code;
         }
         row = row + INLINE_TAPE_STRIDE;
     }
-    if loop_hdr != 0 {
-        if ext_calls != 0 || guard_ret != 0 || has_non_elem_svc || arity > INLINE_LOOP_MAX_ARITY { return false; }
-        if branches == 0 || branches > INLINE_LOOP_MAX_BRANCHES || blocks < 3 || blocks > INLINE_LOOP_MAX_BLOCKS {
-            return false;
-        }
-        if service_calls > INLINE_LOOP_MAX_SVCS || mphis > INLINE_LOOP_MAX_MPHIS { return false; }
-        return rows <= INLINE_LOOP_MAX_ROWS && values <= INLINE_LOOP_MAX_VALUES &&
-            operations != 0 && operations <= INLINE_LOOP_MAX_OPS;
+    if ret_count != 0 && (last_exec_op == OP_RETURN() || last_exec_op == OP_EDGE() ||
+        last_exec_op == OP_BRANCH() || last_exec_op == OP_TRAP() || last_exec_op == OP_UNREACHABLE()) {
+        return false;
     }
-    if mphis != 0 || has_edge_moves { return false; }
+    if loop_hdr != 0 {
+        if !v3_inline {
+            if ext_calls != 0 || guard_ret != 0 || has_non_elem_svc || arity > INLINE_LOOP_MAX_ARITY { return false; }
+            if branches == 0 || branches > INLINE_LOOP_MAX_BRANCHES || blocks < 3 || blocks > INLINE_LOOP_MAX_BLOCKS {
+                return false;
+            }
+            if service_calls > INLINE_LOOP_MAX_SVCS || mphis > INLINE_LOOP_MAX_MPHIS { return false; }
+            return rows <= INLINE_LOOP_MAX_ROWS && values <= INLINE_LOOP_MAX_VALUES &&
+                operations != 0 && operations <= INLINE_LOOP_MAX_OPS;
+        }
+        if ext_calls != 0 || has_non_elem_svc || arity > 8 { return false; }
+        if is_unit_ret && nested_loops { return false; }
+        if packed_mems != 0 && nested_loops { return false; }
+        if nested_loops && service_calls == 0 { return false; }
+        if branches == 0 || branches > 28 || blocks < 3 || blocks > 52 { return false; }
+        if service_calls > 24 || mphis > 24 { return false; }
+        return rows <= 520 && values <= 260 && operations != 0 && operations <= 160;
+    }
+    if !v3_inline && (mphis != 0 || has_edge_moves) { return false; }
+    if v3_inline && mphis > 16 { return false; }
     if branches != 0 || jumps != 0 {
         if ext_calls != 0 { return false; }
         if guard_ret != 0 {
-            if service_calls != 0 || has_sel || branches != 1 || jumps != 0 || blocks != 2 { return false; }
-            let byes = tape[guard_br + 2];
-            let bno = tape[guard_br + 6];
-            if bno <= byes || guard_ret <= byes || guard_ret >= bno { return false; }
+            if !v3_inline {
+                if service_calls != 0 || has_sel || branches != 1 || jumps != 0 || blocks != 2 { return false; }
+                let byes = tape[guard_br + 2];
+                let bno = tape[guard_br + 6];
+                if bno <= byes || guard_ret <= byes || guard_ret >= bno { return false; }
+            } else {
+                if service_calls > 12 || blocks == 0 || blocks > 32 { return false; }
+            }
         } else {
-            if service_calls > 6 || branches == 0 || blocks == 0 || blocks > 32 { return false; }
+            if service_calls > (if v3_inline { 12u32 } else { 6u32 }) || branches == 0 || blocks == 0 || blocks > 32 { return false; }
         }
     }
-    let v3_inline = (module[module_info(module) + 7] & 16) != 0;
     let small_ro_agg = ro_agg && agg_ret && arity <= 2 && ext_calls == 0 && blocks == 0;
     let pure_scalar_fp = service_calls == 0 && ext_calls == 0 && !agg_ret && arity <= 4;
     let max_fp = if pure_scalar_fp { 32u32 }
@@ -1098,6 +1243,9 @@ fn inline_block_targeted(body: Words, blk: U32) -> Bool {
 fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first: U32) -> U32 {
     let packed = module[callee + 11];
     if caller == callee || packed == 0 || !inline_can_accept_args(tape, first) { return 0; }
+    let v3_inline = (module[module_info(module) + 7] & 16) != 0;
+    let ret_ty = module[callee + 18];
+    let is_unit_ret = repr_type(module, ret_ty) == INLINE_TY_UNIT;
     let nodes: Array<U32> = [];
     let map: Array<U32> = [0];
     let sel_buf: Array<U32> = [];
@@ -1108,28 +1256,44 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
     let pjmp_buf: Array<U32> = [];
     let pmphi_buf: Array<U32> = [];
     let borrow_buf: Array<U32> = [];
+    let redge_buf: Array<U32> = [];
+    let rval_buf: Array<U32> = [];
     let patch_br = &pbr_buf; // [new_br, body_yes, body_no]
     let patch_jmp = &pjmp_buf; // [new_jmp, body_target, body_phi, body_edge]
     let patch_mphi = &pmphi_buf; // [new_mphi, body_block]
     let rewritten_borrows = &borrow_buf;
+    let ret_edges = &redge_buf;
+    let ret_vals = &rval_buf;
     let result = load_body(module, packed, body);
     if inline_body_has_loop(body) {
         let caller_words = non_debug_tape_length(tape);
-        if tape[0] > INLINE_LOOP_MIN_CTX {
-            if caller_words >= INLINE_LOOP_CALLER_MAX_WORDS { return 0; }
-        } else if caller_words >= INLINE_LOOP_TOPLEVEL_MAX_WORDS ||
-            non_debug_tape_length(body) > INLINE_LOOP_TOPLEVEL_MAX_BODY_WORDS {
+        let caller_effects = if v3_inline { inline_tape_caller_effects(tape) } else { 0u32 };
+        let has_nested = if v3_inline { inline_body_has_nested_loops(body) } else { false };
+        if v3_inline && caller_effects != 0 && has_nested {
             return 0;
+        }
+        if tape[0] > INLINE_LOOP_MIN_CTX {
+            if (v3_inline && (caller_effects & 1) != 0) || caller_words >= INLINE_LOOP_CALLER_MAX_WORDS {
+                return 0;
+            }
+        } else {
+            if v3_inline && ((caller_effects & 2) != 0 || has_nested) { return 0; }
+            let expand_top = v3_inline && (module[callee + 2] > 6 || inline_has_const_int_arg(tape, first));
+            let max_caller = if expand_top { 7000u32 } else { INLINE_LOOP_TOPLEVEL_MAX_WORDS };
+            let max_body = if expand_top { 2450u32 } else { INLINE_LOOP_TOPLEVEL_MAX_BODY_WORDS };
+            if caller_words >= max_caller || non_debug_tape_length(body) > max_body {
+                return 0;
+            }
         }
     }
     let body_start = tape.length;
-    var yes_edge = 0u32;
     var row = INLINE_TAPE_FIRST_ROW;
     while row < body.length {
         let code = body[row];
         var value = 0u32;
         if code == OP_CONST() {
             value = constant_node(tape, body[row + 6], constant_bits_at(body, row));
+            if patch_br.length != 0 || body[row + 4] == 1 { tape[value + 4] = 1; }
         } else if code == OP_BRANCH() {
             tape[6] = tape[6] | INLINE_FLAG_CONTROL;
             value = value_node(tape, OP_BRANCH(), inline_mapped(body, mapped, body[row + 1]), 0, 0);
@@ -1157,8 +1321,17 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
             patch_mphi.push(value);
             patch_mphi.push(body[row + 2]);
         } else if code == OP_RETURN() && patch_br.length != 0 {
-            yes_edge = value_node(tape, OP_EDGE(), inline_mapped(body, mapped, body[row + 1]), 0, 0);
-            value = yes_edge;
+            tape[6] = tape[6] | INLINE_FLAG_CONTROL;
+            if is_unit_ret {
+                value = value_node(tape, OP_EDGE(), 0, 0, 0);
+                ret_edges.push(value);
+                ret_vals.push(0);
+            } else {
+                let rval = rebrand_value(tape, inline_mapped(body, mapped, body[row + 1]), ret_ty);
+                value = value_node(tape, OP_EDGE(), rval, 0, 0);
+                ret_edges.push(value);
+                ret_vals.push(rval);
+            }
         } else if code == OP_CALL() && body[row + 5] >= U32_SIGN_BIT {
             let folded = body[row + 5] & U32_LOW31_MASK;
             value = constant_node(tape, body[row + 6], constant_bits_at(body, folded));
@@ -1293,6 +1466,39 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
             if array_action(final_svc) != 0 { tape[6] = tape[6] | 16384u32; }
             value = value_node(tape, OP_RUNTIME_CALL(), svc_word, arg_head, body[row + 6]);
             tape[2] = value;
+        } else if packed_mem_op(code) {
+            var arg_head = 0u32;
+            var arg_tail = 0u32;
+            var item = body[row + 2];
+            var arg_index = 0u32;
+            var arr_ty = 0u32;
+            while item != 0 {
+                var arg_val = inline_mapped(body, mapped, body[item + 1]);
+                if arg_index == 0 {
+                    let a0 = unalias(tape, arg_val);
+                    if a0 >= INLINE_TAPE_FIRST_ROW && tape[a0] == OP_RUNTIME_CALL() &&
+                        (tape[a0 + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW && tape[a0 + 2] != 0 {
+                        let owned = unalias(tape, tape[tape[a0 + 2] + 1]);
+                        if owned >= INLINE_TAPE_FIRST_ROW && owned_array(tape[owned + 6]) {
+                            arg_val = owned;
+                            inline_record_unique(rewritten_borrows, a0);
+                        }
+                    }
+                    arr_ty = tape[arg_val + 6];
+                }
+                let link = value_node(tape, OP_ARG_LINK(), arg_val, 0, 0);
+                if arg_head == 0 { arg_head = link; } else { tape[arg_tail + 2] = link; }
+                arg_tail = link;
+                item = body[item + 2];
+                arg_index = arg_index + 1;
+            }
+            if code <= 588 { tape[6] = tape[6] | 64u32; }
+            tape[6] = tape[6] | 16u32;
+            let probe_flag = if array_view(arr_ty) { 2097152u32 } else { 512u32 };
+            module[caller + 14] = module[caller + 14] | (module[callee + 14] & 4294967294u32) | probe_flag;
+            module[caller + 22] = module[caller + 22] | (module[callee + 22] & 127u32);
+            value = value_node(tape, code, 0, arg_head, body[row + 6]);
+            tape[2] = value;
         } else if code == OP_GUARD_ZERO() || code == OP_GUARD_DIV_OVERFLOW() || code == OP_GUARD_TRUE() {
             module[caller + 14] = module[caller + 14] | (module[callee + 14] & 4294967294u32);
             let gl = inline_mapped(body, mapped, body[row + 1]);
@@ -1305,7 +1511,7 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
             if is_newtype(module, tape[value + 6]) {
                 value = rebrand_value(tape, value, repr_type(module, tape[value + 6]));
             }
-        } else if code == OP_ALIAS() {
+        } else if code == OP_ALIAS() || code == OP_BOOL_PROOF() {
             let target = unalias(body, row);
             if target < row { value = mapped[target / INLINE_TAPE_STRIDE]; }
         } else if code == OP_DEBUG() {
@@ -1316,7 +1522,7 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
         } else if code != OP_BINDING() && code != OP_ARG_LINK() && code != INLINE_OP_BRANCH_FRAME &&
             code != OP_BLOCK() && code != OP_TOMBSTONE() && code != OP_EDGE_MOVE() &&
             code != OP_MUTABLE_SNAPSHOT() && code != OP_LOOP_CONTEXT() && code != OP_UNREACHABLE() &&
-            code != OP_RANGE_FACT() && code != OP_PLANNER_BARRIER() {
+            code != OP_RANGE_FACT() && code != OP_RANGE_SCOPE() && code != OP_PLANNER_BARRIER() {
             let int_op = inline_tape_operator(code);
             if int_op != 0 {
                 let lhs = inline_mapped(body, mapped, body[row + 1]);
@@ -1382,8 +1588,17 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
                     tape[6] = tape[6] | 64u32;
                     value = value_node(tape, code, src, 0, res_ty);
                 }
+            } else if inline_vec_binary_op(code) {
+                tape[6] = tape[6] | 64u32;
+                value = value_node(tape, code, inline_mapped(body, mapped, body[row + 1]),
+                    inline_mapped(body, mapped, body[row + 2]), body[row + 6]);
+            } else if inline_vec_imm_shift_op(code) {
+                tape[6] = tape[6] | 64u32;
+                value = value_node(tape, code, inline_mapped(body, mapped, body[row + 1]),
+                    body[row + 2], body[row + 6]);
             } else {
                 tape[6] = tape[6] | 64u32;
+                if code >= 560 && code <= 575 { tape[6] = tape[6] | 32u32; }
                 value = value_node(tape, code, inline_mapped(body, mapped, body[row + 1]), 0, body[row + 6]);
             }
         }
@@ -1421,20 +1636,51 @@ fn inline_saved_body(tape: Words, module: Words, caller: U32, callee: U32, first
         pji = pji + 4;
     }
     var ret_val = 0u32;
-    if patch_br.length != 0 && yes_edge != 0 {
-        let tail_val = inline_mapped(body, mapped, result);
-        let no_edge = value_node(tape, OP_EDGE(), tail_val, 0, 0);
-        let join_blk = value_node(tape, OP_BLOCK(), 0, 0, 0);
-        tape[3] = join_blk;
-        tape[yes_edge + 2] = join_blk;
-        tape[no_edge + 2] = join_blk;
-        let phi = value_node(tape, OP_PHI(), yes_edge, no_edge, module[callee + 18]);
-        tape[yes_edge + 6] = phi;
-        tape[no_edge + 6] = phi;
-        ret_val = phi;
+    if patch_br.length != 0 && ret_edges.length != 0 {
+        if is_unit_ret {
+            let tail_edge = value_node(tape, OP_EDGE(), 0, 0, 0);
+            let join_blk = value_node(tape, OP_BLOCK(), 0, 0, 0);
+            tape[3] = join_blk;
+            var ri = 0u32;
+            while ri < ret_edges.length {
+                tape[ret_edges[ri] + 2] = join_blk;
+                ri = ri + 1;
+            }
+            tape[tail_edge + 2] = join_blk;
+            ret_val = rebrand_value(tape, constant_node(tape, INLINE_TY_UNIT, 0u64), ret_ty);
+        } else if ret_edges.length == 1 {
+            let yes_edge = ret_edges[0];
+            let tail_val = rebrand_value(tape, inline_mapped(body, mapped, result), ret_ty);
+            let no_edge = value_node(tape, OP_EDGE(), tail_val, 0, 0);
+            let join_blk = value_node(tape, OP_BLOCK(), 0, 0, 0);
+            tape[3] = join_blk;
+            tape[yes_edge + 2] = join_blk;
+            tape[no_edge + 2] = join_blk;
+            let phi = value_node(tape, OP_PHI(), yes_edge, no_edge, ret_ty);
+            tape[yes_edge + 6] = phi;
+            tape[no_edge + 6] = phi;
+            ret_val = phi;
+        } else {
+            tape[6] = tape[6] | INLINE_FLAG_CONTROL_MUTABLE;
+            let tail_val = rebrand_value(tape, inline_mapped(body, mapped, result), ret_ty);
+            let tail_edge = value_node(tape, OP_EDGE(), 0, 0, 0);
+            let join_blk = value_node(tape, OP_BLOCK(), 0, 0, 0);
+            tape[3] = join_blk;
+            let phi = value_node(tape, OP_MUTABLE_PHI(), 0, join_blk, ret_ty);
+            var ri = 0u32;
+            while ri < ret_edges.length {
+                let re = ret_edges[ri];
+                tape[re + 1] = 0;
+                tape[re + 2] = join_blk;
+                edge_move(tape, re, phi, ret_vals[ri]);
+                ri = ri + 1;
+            }
+            tape[tail_edge + 2] = join_blk;
+            edge_move(tape, tail_edge, phi, tail_val);
+            ret_val = phi;
+        }
     } else {
-        let ret_ty = module[callee + 18];
-        if result == 0 || repr_type(module, ret_ty) == INLINE_TY_UNIT {
+        if result == 0 || is_unit_ret {
             ret_val = rebrand_value(tape, constant_node(tape, INLINE_TY_UNIT, 0u64), ret_ty);
         } else {
             ret_val = rebrand_value(tape, inline_mapped(body, mapped, result), ret_ty);
@@ -2158,7 +2404,7 @@ fn plan_runtime_imports(module: Words, flags: U64, signatures: Words, sig_index:
     var type_bytes = 0u32;
     var import_bytes = 0u32;
     var ordinal = 0u32;
-    while ordinal <= 34 {
+    while ordinal <= 35 {
         let service = ordered_service(ordinal);
         if service_present(flags, service) {
             let key = expand_runtime_signature(runtime_signature(service));
@@ -2186,7 +2432,7 @@ fn expand_runtime_signature(compact: U32) -> U32 {
 fn emit_runtime_imports(flags: U64, types: Words) -> U32 {
     var index = 0u32;
     var ordinal = 0u32;
-    while ordinal <= 34 {
+    while ordinal <= 35 {
         let service = ordered_service(ordinal);
         if service_present(flags, service) {
             runtime_import(runtime_name(service), types[index]);

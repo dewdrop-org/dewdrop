@@ -19,15 +19,17 @@ independent of the checked Dew aggregate layout.
 | 76800 | 16 scratch buffers of eight U32 words each |
 | 77312 | 256 arena buffers of 256 U32 words each |
 
-A slot stores its U32 word length at offset 0, generation and flags at 4,
-live identity at 8, word capacity at 12, zero-extended storage address at
+A slot stores its U32 element/word length at offset 0, generation and flags at 4,
+live identity at 8, element/word capacity at 12, zero-extended storage address at
 16, and allocated extent in bytes at 24. The low 25 bits of the generation
-word hold the generation. Bit 30 records that it has been observed and bit
-31 allows growth. The live identity is the complement of the high word of
-the public reference, or zero when the slot has no live reference. Scratch
-restoration clears the live identity before releasing memory. Reuse advances
-the generation before issuing a new reference. Mapped capacity is the extent
-in words, saturated at the largest U32 length.
+word hold the generation. Bit 29 (`SLOT_BYTES`, `0x2000_0000`) marks compact
+1-byte `Array<U8>` storage (inline capacity 1024 for scratch handles 0..63 and
+32 for 64..79; mapped capacity is the extent in bytes). Bit 30 records that it
+has been observed and bit 31 allows growth. The live identity is the complement
+of the high word of the public reference, or zero when the slot has no live
+reference. Scratch restoration clears the live identity before releasing memory.
+Reuse advances the generation before issuing a new reference. Mapped word-slot
+capacity is the extent in words, saturated at the largest U32 length.
 
 A root stores its U64 address at offset 0 and U32 count, stride, capacity,
 committed bytes, and reserved bytes at offsets 8, 12, 16, 20, and 24.

@@ -235,6 +235,9 @@ class Host:
         self.top += 1
         return handle
 
+    def rt_array_u8(self, caller):
+        return self.rt_array(caller)
+
     def slot(self, handle):
         arena = bool(handle & ARENA_HANDLE)
         index = handle & (ARENA_HANDLE - 1)
