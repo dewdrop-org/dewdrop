@@ -105,7 +105,7 @@ SUITES = [
         "id": "07_numerical_linalg",
         "paired": ["lu_solve", "conv2d_blur", "prefix_hist", "monte_carlo_pi"],
         "title": "Linear Algebra, Image Filtering & Numerical Simulation",
-        "dew_stdlib": ["stdlib/swar.dew"],
+        "dew_stdlib": ["stdlib/swar.dew", "stdlib/buffers.dew"],
     },
     {
         "id": "08_codecs_hashing",
