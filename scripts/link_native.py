@@ -191,9 +191,14 @@ def translated_assembly(data, machine, platform, fixture=False, compiler_host=Fa
             if machine == 62:
                 if kind == 4 and addend == -4 and offset and sec_bytes[offset - 1:offset + 4] == b"\xe8\0\0\0\0":
                     patches[offset - 1] = (f"callq {name}", 5)
-                elif kind == 2 and offset >= 3 and sec_bytes[offset - 3:offset + 4] in (
-                        b"\x48\x8d\x05\0\0\0\0", b"\x48\x8d\x35\0\0\0\0"):
-                    reg = "%rax" if sec_bytes[offset - 1] == 0x05 else "%rsi"
+                elif (kind == 2 and offset >= 3
+                        and sec_bytes[offset - 3] in (0x48, 0x4c)
+                        and sec_bytes[offset - 2] == 0x8d
+                        and (sec_bytes[offset - 1] & 0xc7) == 0x05
+                        and sec_bytes[offset:offset + 4] == b"\0\0\0\0"):
+                    reg_idx = ((sec_bytes[offset - 3] & 4) << 1) | ((sec_bytes[offset - 1] >> 3) & 7)
+                    reg = ("%rax", "%rcx", "%rdx", "%rbx", "%rsp", "%rbp", "%rsi", "%rdi",
+                           "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15")[reg_idx]
                     disp = addend + 4
                     expr = f"{name}+{disp}" if disp > 0 else (f"{name}{disp}" if disp < 0 else name)
                     patches[offset - 3] = (f"leaq {expr}(%rip), {reg}", 7)

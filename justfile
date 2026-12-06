@@ -254,6 +254,9 @@ _link-self-host-rebuild:
     arch={{ quote(SELF_HOST_ARCH) }}
     suffix={{ quote(SELF_HOST_SUFFIX) }}
     rebuild={{ quote(SELF_REBUILD) }}
+    if [[ "$(uname -s)" == Linux && ! -x build/dew-cli ]]; then
+        {{ quote(just_executable()) }} dew-cli
+    fi
     if [[ "$platform" == linux-* && -x build/dew-cli ]]; then
         build/dew-cli link --compiler-host --target "$arch" --os linux --compiler {{ quote(SELF_HOST_EXE) }} \
             "$rebuild/fixtures/complete-compiler.$arch.o" -o "$rebuild/dewdrop-native$suffix"
@@ -263,7 +266,11 @@ _link-self-host-rebuild:
     fi
     {{ quote(SELF_HOST_EXE) }} -Dtarget="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
     {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/probe.o" "$rebuild/probe$suffix"
-    probes=$(build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/self_host_matrix.dew -- execution-probes)
+    if [[ -x build/dew-cli ]]; then
+        probes=$(build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/self_host_matrix.dew -- execution-probes)
+    else
+        probes=$({{ quote(PYTHON) }} scripts/self_host_matrix.py execution-probes)
+    fi
     for fixture in $probes; do
         {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/$fixture.$arch.o" \
             "$rebuild/$fixture$suffix"
