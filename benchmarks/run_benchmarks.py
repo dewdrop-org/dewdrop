@@ -21,28 +21,43 @@ BENCH_DIR = ROOT / "benchmarks"
 BUILD_DIR = ROOT / "build" / "benchmarks"
 
 
-def _find_zig() -> str:
-    env_zig = os.environ.get("ZIG")
-    if env_zig:
-        return env_zig
-    mise_installs = Path.home() / ".local" / "share" / "mise" / "installs" / "zig"
-    if not mise_installs.exists():
-        mise_installs = Path("/home/jtenner/.local/share/mise/installs/zig")
-    if mise_installs.exists():
-        candidates = sorted(mise_installs.glob("*/zig"), reverse=True)
-        if candidates:
-            return str(candidates[0])
-    return shutil.which("zig") or "zig"
+def _mise_which(tool: str) -> str | None:
+    mise = shutil.which("mise")
+    if not mise:
+        return None
+    try:
+        if tool == "rustc":
+            out = subprocess.check_output(
+                [mise, "-C", str(BENCH_DIR), "exec", "--", "rustup", "which", "rustc"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if out:
+                return out
+        out = subprocess.check_output(
+            [mise, "-C", str(BENCH_DIR), "which", tool],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or None
+    except (subprocess.SubprocessError, OSError):
+        return None
 
 
-RUSTC = os.environ.get("RUSTC") or (
-    "/home/jtenner/.cargo/bin/rustc"
-    if Path("/home/jtenner/.cargo/bin/rustc").exists()
-    else shutil.which("rustc") or "rustc"
-)
-CLANG = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "gcc"
-ZIG = _find_zig()
-GOOSE = os.environ.get("GOOSE") or shutil.which("goose") or "goose"
+def _find_tool(env_var: str, tool: str, fallback: str | None = None) -> str:
+    override = os.environ.get(env_var)
+    if override:
+        return override
+    pinned = _mise_which(tool)
+    if pinned:
+        return pinned
+    return shutil.which(tool) or (shutil.which(fallback) if fallback else None) or tool
+
+
+RUSTC = _find_tool("RUSTC", "rustc")
+CLANG = _find_tool("CC", "clang", fallback="gcc")
+ZIG = _find_tool("ZIG", "zig")
+GOOSE = _find_tool("GOOSE", "goose")
 DEW_COMPILER = ROOT / "build" / "dewdrop-dew"
 LINK_NATIVE = ROOT / "scripts" / "link_native.py"
 ALL_LANGS = ["c", "rust", "zig", "goose", "dew"]

@@ -31,7 +31,12 @@ Across **12 suites**, the benchmark covers **51 algorithms** and **99 distinct c
 
 ## Running the Benchmarks
 
+Benchmark-only compilers (`zig`, `clang`, `rust`) are pinned in [`benchmarks/.mise.toml`](.mise.toml) (inheriting `goose` from the root [`.mise.toml`](../.mise.toml)) so the core Dewdrop compiler toolchain stays Zig-free:
+
 ```sh
+# Install pinned benchmark compilers (zig, clang, rust)
+mise trust benchmarks/.mise.toml && mise -C benchmarks install
+
 # Run all 12 suites across all 5 languages and regenerate benchmarks/RESULTS.md + build/benchmarks/report.html
 python3 benchmarks/run_benchmarks.py
 
