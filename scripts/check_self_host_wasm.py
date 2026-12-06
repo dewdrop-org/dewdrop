@@ -386,6 +386,7 @@ def check(compiler, fixtures, output):
         compiler_sources = tuple(source_files(executable=True))
         preopen = ROOT / "self_host"
         expect_output(run(compiler_sources, rebuilt, diagnostic, preopen=preopen), rebuilt, diagnostic, raw)
+        (fixtures / "host-os.txt").write_text(native_host_os() + "\n", encoding="utf-8")
         for target in NATIVE_TARGETS:
             arguments = (f"-Dtarget={target}", f"-Dos={native_host_os()}")
             native = fixtures / f"{SELF_SOURCE}.{target}.o"

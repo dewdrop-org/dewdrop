@@ -7,7 +7,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from self_host_matrix import EXECUTION_PROBES, HOST_PLATFORMS, SELF_HOST_NATIVE_TARGETS
+from check_self_host_native import PACKAGE_CASE, fixture_profile, package_sources
+from self_host_matrix import EXECUTION_PROBES, HOST_PLATFORMS, SELF_HOST_NATIVE_TARGETS, native_host_os
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +19,7 @@ def run(command, **kwargs):
 
 
 def stage_platform(compiler, platform, probe_dir, fixtures_dir, artifacts_dir):
-    arch = platform.split("-", 1)[1]
+    os_name, arch = platform.split("-", 1)
     suffix = ".exe" if platform.startswith("windows-") else ".objects" if platform.startswith("macos-") else ""
     link_options = ("--emit-macos-objects",) if platform.startswith("macos-") else ()
     platform_dir = artifacts_dir / platform
@@ -28,15 +29,30 @@ def stage_platform(compiler, platform, probe_dir, fixtures_dir, artifacts_dir):
         platform, platform_dir / f"dewdrop{suffix}",
         "--dew-compiler", compiler, *link_options,
     ))
+    probe_obj = probe_dir / f"probe.{arch}.o"
+    if os_name != native_host_os():
+        probe_obj = probe_dir / f"probe.{platform}.o"
+        with (ROOT / "fixtures" / "self-host-native.dew").open("rb") as source_file, probe_obj.open("wb") as stream:
+            run((compiler, f"-Dtarget={arch}", f"-Dos={os_name}"), stdin=source_file, stdout=stream)
     run((
         sys.executable, ROOT / "scripts" / "link_native.py",
-        platform, probe_dir / f"probe.{arch}.o", platform_dir / f"probe{suffix}",
+        platform, probe_obj, platform_dir / f"probe{suffix}",
         *link_options,
     ))
     for name in EXECUTION_PROBES:
+        obj = fixtures_dir / f"{name}.{arch}.o"
+        if os_name != native_host_os():
+            obj = probe_dir / f"{name}.{platform}.o"
+            if name == PACKAGE_CASE:
+                package = package_sources(fixtures_dir / PACKAGE_CASE)
+                with obj.open("wb") as stream:
+                    run((compiler, f"-Dtarget={arch}", f"-Dos={os_name}", *package), stdout=stream)
+            else:
+                with (fixtures_dir / f"{name}.dew").open("rb") as source_file, obj.open("wb") as stream:
+                    run((compiler, fixture_profile(name, arch), f"-Dos={os_name}"), stdin=source_file, stdout=stream)
         run((
             sys.executable, ROOT / "scripts" / "link_native.py",
-            platform, fixtures_dir / f"{name}.{arch}.o", platform_dir / f"{name}{suffix}",
+            platform, obj, platform_dir / f"{name}{suffix}",
             *link_options,
         ))
 

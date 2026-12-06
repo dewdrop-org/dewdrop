@@ -694,19 +694,34 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
             monitor = Path(tmp) / "measure-process"
             subprocess.run((os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror",
                             ROOT / "scripts" / "measure_process.c", "-o", monitor), check=True)
+        fixture_os_file = directory / "host-os.txt"
+        fixture_os = fixture_os_file.read_text(encoding="utf-8").strip() if fixture_os_file.exists() else native_host_os()
         names = (*CASES, SELF_SOURCE) if rebuild else CASES
         cases = [(name, directory / f"{name}.dew", name + ".wasm", ("-Dtarget=wasm32-wasi",)) for name in names]
         combined = directory / f"{SELF_SOURCE}.dew"
         compiler_sources = tuple(source_files(executable=True))
         package = package_sources(directory / PACKAGE_CASE)
-        cases.extend((f"{SELF_SOURCE}-{target}", combined, f"{SELF_SOURCE}.{target}.o", (f"-Dtarget={target}",))
+        cases.extend((f"{SELF_SOURCE}-{target}", combined, f"{SELF_SOURCE}.{target}.o",
+                      (f"-Dtarget={target}", f"-Dos={fixture_os}"))
                      for target in targets)
         if rebuild:
             if not launcher:
                 host_arch = native_host_arch()
                 if host_arch in targets:
-                    cases.append((f"{SELF_SOURCE}-default", combined, f"{SELF_SOURCE}.{host_arch}.o",
-                                  compiler_sources))
+                    if native_host_os() == fixture_os:
+                        cases.append((f"{SELF_SOURCE}-default", combined, f"{SELF_SOURCE}.{host_arch}.o",
+                                      compiler_sources))
+                    else:
+                        explicit = Path(tmp) / f"{SELF_SOURCE}.host-default.o"
+                        status, _, _, diagnostic = run((compiler, f"-Dtarget={host_arch}",
+                                                        f"-Dos={native_host_os()}", *compiler_sources),
+                                                       combined, explicit, monitor)
+                        if status != 0 or diagnostic:
+                            raise RuntimeError(f"{SELF_SOURCE}-default reference: status {status}, {diagnostic!r}")
+                        status, _, _, diagnostic = run((compiler, *compiler_sources), combined, actual, monitor)
+                        if status != 0 or actual.read_bytes() != explicit.read_bytes():
+                            raise RuntimeError(f"{SELF_SOURCE}-default: compiler status {status}, "
+                                               f"diagnostic {diagnostic!r}, diverged from host target/OS defaults")
                     host_source = Path(tmp) / "host-os.dew"
                     host_source.write_text(
                         f'#feature(os != "{native_host_os()}")\npub fn invalid() -> U32 {{ unknown() }}\n'
@@ -720,12 +735,13 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
                          for name in REBUILD_CASES)
             for target in ("wasm32-wasi", *targets):
                 suffix = "wasm" if target == "wasm32-wasi" else f"{target}.o"
+                os_flags = () if target == "wasm32-wasi" else (f"-Dos={fixture_os}",)
                 cases.append((f"{SELF_SOURCE}-sources-{target}", combined, f"{SELF_SOURCE}.{suffix}",
-                              (f"-Dtarget={target}", *compiler_sources)))
+                              (f"-Dtarget={target}", *os_flags, *compiler_sources)))
                 cases.append((f"{PACKAGE_CASE}-{target}", package[0], f"{PACKAGE_CASE}.{suffix}",
-                              (f"-Dtarget={target}", *package)))
+                              (f"-Dtarget={target}", *os_flags, *package)))
         cases.extend((f"{name}-{target}", directory / f"{name}.dew", f"{name}.{target}.o",
-                      (fixture_profile(name, target),))
+                      (fixture_profile(name, target), f"-Dos={fixture_os}"))
                      for target in targets for name in REBUILD_CASES)
         for key, source, artifact, arguments in cases:
             expected = (directory / artifact).read_bytes()
