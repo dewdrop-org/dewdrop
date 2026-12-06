@@ -76,6 +76,8 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
             files.append(CHECKED / f"net_{network}.dew")
         tls_backend = "linux" if (host == "linux" and host_tls) else "unsupported"
         files.append(CHECKED / f"tls_{tls_backend}.dew")
+        proc_backend = "linux" if host == "linux" else "unsupported"
+        files.append(CHECKED / f"stdlib_proc_{proc_backend}.dew")
     if getattr(args, "compiler_host", False):
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
         if host in ("linux", "macos"):
@@ -191,7 +193,8 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
     source = work / "checked-storage.S"
     scratch_spares = 384 if compiler_host and host == "linux" else (320 if host == "linux" else 32)
     lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + scratch_spares),
-             *zero("dd_checked_stats_buffer", 160)]
+             *zero("dd_checked_stats_buffer", 160),
+             *zero("dd_proc_args", 32)]
     if not compiler_host:
         lines.extend((*zero("dd_fs_table", 2048), *zero("dd_tls_table", 1024)))
     if compiler_host:

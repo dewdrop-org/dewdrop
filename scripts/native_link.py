@@ -57,7 +57,8 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=
                "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
                native_storage(work, "linux", compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)]
     if not args.compiler_host:
-        sources.extend(("runtime/checked/stdlib_io_linux.S", "runtime/checked/net_linux.S"))
+        sources.extend(("runtime/checked/stdlib_io_linux.S", "runtime/checked/stdlib_proc_linux.S",
+                        "runtime/checked/net_linux.S"))
     if uses_libc:
         sources.append("runtime/linux/host_libc_main.c")
     if args.compiler_host:

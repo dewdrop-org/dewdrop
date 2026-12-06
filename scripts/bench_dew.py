@@ -24,9 +24,21 @@ import sys
 import tempfile
 import time
 
+from cli_common import (
+    add_compiler_options,
+    add_native_link_options,
+    add_target_options,
+    build_compiler_flags,
+    discover_project_sources,
+    expand_sources,
+    has_native_link_flags,
+    native_link_cli_args,
+    parse_defines,
+    parse_module_specs,
+)
 from link_native import FORMATS, global_functions, object_sections, read_string, text_section_names
 from link_wasm import exports, sections
-from package_link import package_artifact, package_lock
+from package_link import compiler_source_args, package_artifact, package_lock
 from self_host_matrix import native_host_arch, native_host_os
 from test_dew import default_compiler, tool_environment
 
@@ -643,23 +655,25 @@ def resolve_runner(defines: dict[str, str], *, require_execution: bool = True):
 
 
 def run_benchmarks(args) -> int:
-    defines: dict[str, str] = {}
-    for define in args.defines:
-        name, sep, value = define.partition("=")
-        if not sep:
-            raise ValueError(f"expected -Dname=value, got -D{define}")
-        if name in defines:
-            raise ValueError(f"duplicate feature: {name}")
-        defines[name] = value
+    defines, wasi2 = parse_defines(
+        args.defines,
+        target=getattr(args, "target", None),
+        os_name=getattr(args, "os_name", None),
+        runner=getattr(args, "runner", None),
+    )
 
     target_platform, runner_label, target, launcher = resolve_runner(
         defines, require_execution=not args.list
     )
-    compiler = args.compiler.resolve(strict=True)
+    compiler = (args.compiler or default_compiler()).resolve(strict=True)
     lockfile = args.lockfile.resolve() if args.lockfile else None
-    project, sources = (Path.cwd(), args.sources) if args.sources else bench_project_sources(Path.cwd())
+    if target_platform is None and has_native_link_flags(args):
+        raise ValueError("native linking flags require a native benchmark target")
+    raw_sources = expand_sources(args.sources) if args.sources else []
+    project, sources = (Path.cwd(), raw_sources) if raw_sources else bench_project_sources(Path.cwd())
     env = tool_environment()
-    options = [f"-D{name}={value}" for name, value in defines.items()]
+    options = build_compiler_flags(args, defines)
+    module_sources = parse_module_specs(getattr(args, "module_sources", ()))
     bench_config = f"{args.samples},{args.sample_ms},{args.warmup_ms}"
 
     baseline_map: dict[str, dict] = {}
@@ -671,8 +685,9 @@ def run_benchmarks(args) -> int:
     with tempfile.TemporaryDirectory(prefix="dewdrop-bench-") as directory:
         work = Path(directory)
         artifact = work / "benches"
+        source_args = compiler_source_args(project, sources, module_sources)
         with artifact.open("wb") as output:
-            subprocess.run((compiler, "--bench", *options, *sources), cwd=project, stdout=output, check=True)
+            subprocess.run((compiler, "--bench", *options, *source_args), cwd=project, stdout=output, check=True)
         cases = bench_cases(artifact.read_bytes(), target_platform)
         if args.filter:
             needle = args.filter.lower()
@@ -690,9 +705,14 @@ def run_benchmarks(args) -> int:
         linker = [sys.executable]
         if target_platform is None:
             linker.append(str(ROOT / "scripts" / "link_wasm.py"))
+            if wasi2:
+                linker.append("--wasi2")
             executable = work / "bench.wasm"
             if runner_label == "slipstream":
                 command = (env.get("DEW_SLIPSTREAM", "slip"), "run", "--dir=.=.", str(executable))
+            elif wasi2:
+                command = ("wasmtime", "run", "-W", "multi-memory=y", "--dir=.",
+                           "-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y", str(executable))
             else:
                 command = ("wasmtime", "run", "-W", "multi-memory=y", "--dir=.", str(executable))
         else:
@@ -700,8 +720,11 @@ def run_benchmarks(args) -> int:
             executable = work / ("bench.exe" if target_platform.startswith("windows-") else "bench")
             command = (*launcher, str(executable))
         linker.extend((str(artifact), str(executable), "--runtime-dew", str(compiler), "--bench-config", bench_config))
-        if lockfile:
-            linker.extend(("--lockfile", str(lockfile)))
+        if target_platform is None:
+            if lockfile:
+                linker.extend(("--lockfile", str(lockfile)))
+        else:
+            linker.extend(native_link_cli_args(args, resolve_paths=True))
 
         measure_helper = build_measure_helper(work, env)
         results = []
@@ -840,21 +863,21 @@ def run_benchmarks(args) -> int:
 def main(argv=None, *, prog=None):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("sources", nargs="*", type=Path,
-                        help="source files (default: discover sources in the current project)")
+                        help="source files or @response-files (default: discover project sources)")
     parser.add_argument("-k", "--filter", help="only run benchmarks matching this substring")
     parser.add_argument("--samples", type=int, default=25, help="timed samples per benchmark (default: 25, max: 256)")
     parser.add_argument("--sample-ms", type=int, default=15, help="target duration per sample in ms (default: 15)")
     parser.add_argument("--warmup-ms", type=int, default=20, help="warmup & calibration duration in ms (default: 20)")
-    parser.add_argument("--save", type=Path, metavar="FILE", help="save benchmark results and samples as a JSON baseline")
+    parser.add_argument("-o", "--output", "--save", dest="save", type=Path, metavar="FILE",
+                        help="save benchmark results and samples as a JSON baseline")
     parser.add_argument("--compare", type=Path, metavar="FILE", help="compare against a saved JSON baseline")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
     parser.add_argument("--list", action="store_true", help="list discovered benchmarks without running them")
     parser.add_argument("--no-locality-hints", action="store_true",
                         help="disable post-run current-package #locality suggestion warnings")
-    parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
-                        help="set a feature or target (e.g. -Dtarget=riscv64, -Dtarget=wasm32-wasi)")
-    parser.add_argument("--compiler", type=Path, default=default_compiler())
-    parser.add_argument("--lockfile", type=Path)
+    add_target_options(parser, with_runner=True)
+    add_compiler_options(parser, default_compiler=default_compiler())
+    add_native_link_options(parser, include_macos_sdk=False)
     args = parser.parse_intermixed_args(argv)
     if args.samples < 1 or args.samples > 256:
         parser.error("--samples must be between 1 and 256")

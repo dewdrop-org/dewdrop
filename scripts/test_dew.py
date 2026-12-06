@@ -11,6 +11,18 @@ import subprocess
 import sys
 import tempfile
 
+from cli_common import (
+    add_compiler_options,
+    add_native_link_options,
+    add_target_options,
+    build_compiler_flags,
+    discover_project_sources,
+    expand_sources,
+    has_native_link_flags,
+    native_link_cli_args,
+    parse_defines,
+    parse_module_specs,
+)
 from link_native import FORMATS, global_functions, object_sections
 from link_wasm import exports, sections
 from package_link import compiler_source_args
@@ -27,13 +39,7 @@ def default_compiler():
 
 
 def project_sources(directory):
-    root = next((path for path in (directory, *directory.parents) if (path / "dew.json").is_file()), directory)
-    source = root / "src"
-    paths = source.rglob("*.dew") if source.is_dir() else root.glob("*.dew")
-    files = sorted(path.relative_to(root) for path in (*paths, *(root / "tests").rglob("*.dew")) if path.is_file())
-    if not files:
-        raise ValueError(f"no Dew sources found in {root}, or supply source paths explicitly")
-    return root, files
+    return discover_project_sources(directory, include_tests=True)
 
 
 def tool_environment():
@@ -62,23 +68,13 @@ def test_cases(data, platform):
 
 
 def run_tests(args):
-    defines = {}
-    for define in args.defines:
-        name, separator, value = define.partition("=")
-        if not separator:
-            raise ValueError(f"expected -Dname=value, got -D{define}")
-        if name in defines:
-            raise ValueError(f"duplicate feature: {name}")
-        defines[name] = value
+    defines, wasi2 = parse_defines(
+        args.defines,
+        target=getattr(args, "target", None),
+        os_name=getattr(args, "os_name", None),
+        runner=getattr(args, "runner", None),
+    )
 
-    # Accept the short WASI spelling used by the CLI and pass the canonical
-    # target to the compiler so target guards see the same value.
-    wasi2 = False
-    if defines.get("target") == "wasm-wasi":
-        defines["target"] = "wasm32-wasi"
-    elif defines.get("target") in ("wasm32-wasip2", "wasm-wasip2", "wasi2"):
-        defines["target"] = "wasm32-wasi"
-        wasi2 = True
     arch = native_host_arch()
     default_target = "wasm32-wasi" if defines.get("runtime") in ("wasmtime", "slipstream") else arch
     target = defines.setdefault("target", default_target).removesuffix("-fp16")
@@ -94,29 +90,32 @@ def run_tests(args):
     else:
         raise ValueError(f"unknown test runtime {runtime!r}, expected wasmtime, slipstream or native")
 
-    compiler = args.compiler.resolve(strict=True)
-    lockfile = args.lockfile.resolve() if args.lockfile else None
-    link_objects = [path.resolve() for path in getattr(args, "link_object", ())]
-    link_providers = [(ns, str(Path(path).resolve())) for ns, path in getattr(args, "link_provider", ())]
-    allow_externs = list(getattr(args, "allow_extern", ()))
-    host_libc = bool(getattr(args, "host_libc", False))
-    link_dirs = [path.resolve() for path in getattr(args, "link_dir", ())]
-    link_libs = list(getattr(args, "link_lib", ()))
-    link_args = list(getattr(args, "link_arg", ()))
-    host_tls = bool(getattr(args, "host_tls", False))
-    if platform is None and (link_objects or link_providers or allow_externs or host_libc
-                             or link_dirs or link_libs or link_args or host_tls):
+    compiler = (args.compiler or default_compiler()).resolve(strict=True)
+    if platform is None and has_native_link_flags(args):
         raise ValueError("native linking flags require -Druntime=native")
-    project, sources = (Path.cwd(), args.sources) if args.sources else project_sources(Path.cwd())
+    raw_sources = expand_sources(args.sources) if args.sources else []
+    project, sources = (Path.cwd(), raw_sources) if raw_sources else project_sources(Path.cwd())
     env = tool_environment()
-    options = [f"-D{name}={value}" for name, value in defines.items()]
+    options = build_compiler_flags(args, defines)
+    module_sources = parse_module_specs(getattr(args, "module_sources", ()))
     with tempfile.TemporaryDirectory(prefix="dewdrop-tests-") as directory:
         work = Path(directory)
         artifact = work / "tests"
-        source_args = compiler_source_args(project, sources, getattr(args, "module_sources", ()))
+        source_args = compiler_source_args(project, sources, module_sources)
         with artifact.open("wb") as output:
             subprocess.run((compiler, "--test", *options, *source_args), cwd=project, stdout=output, check=True)
         cases = test_cases(artifact.read_bytes(), platform)
+        if getattr(args, "filter", None):
+            needle = args.filter.lower()
+            cases = [c for c in cases if needle in c[2].lower()]
+        if getattr(args, "list", False):
+            if getattr(args, "json", False):
+                print(json.dumps({"tests": [c[2] for c in cases]}, indent=2))
+            else:
+                for _, _, description in cases:
+                    print(description)
+            return 0
+
         linker = [sys.executable]
         if platform is None:
             linker.append(ROOT / "scripts" / "link_wasm.py")
@@ -135,70 +134,62 @@ def run_tests(args):
             executable = work / ("test.exe" if platform.startswith("windows-") else "test")
             command = (executable,)
         linker.extend((artifact, executable, "--runtime-dew", compiler))
-        if lockfile:
-            linker.extend(("--lockfile", lockfile))
-        if platform is not None:
-            for path in link_objects:
-                linker.extend(("--link-object", path))
-            for namespace, path in link_providers:
-                linker.extend(("--link-provider", namespace, path))
-            for namespace in allow_externs:
-                linker.extend(("--allow-extern", namespace))
-            if host_libc:
-                linker.append("--libc")
-            for path in link_dirs:
-                linker.extend(("-L", path))
-            for lib in link_libs:
-                linker.extend(("-l", lib))
-            for flag in link_args:
-                linker.append(f"--link-arg={flag}")
-            if host_tls:
-                linker.append("--host-tls")
+        if platform is None:
+            if getattr(args, "lockfile", None):
+                linker.extend(("--lockfile", str(args.lockfile.resolve())))
+        else:
+            linker.extend(native_link_cli_args(args, resolve_paths=True))
 
         failed = 0
+        json_results = []
+        emit_json = getattr(args, "json", False)
         for _, symbol, description in cases:
             subprocess.run((*linker, "--test-entry", symbol), cwd=project, env=env, check=True)
             result = subprocess.run(command, cwd=project, env=env, capture_output=True)
-            print(f"test {description!r} ... {'FAILED' if result.returncode else 'ok'}", flush=True)
-            if result.returncode:
+            passed = result.returncode == 0
+            if not passed:
                 failed += 1
-                sys.stdout.buffer.write(result.stdout)
-                sys.stdout.buffer.flush()
-                sys.stderr.buffer.write(result.stderr)
-                sys.stderr.buffer.flush()
-                if not result.stderr:
-                    print(f"  test process exited with status {result.returncode}", flush=True)
-        print(f"{len(cases) - failed} passed, {failed} failed")
+            if emit_json:
+                json_results.append({
+                    "name": description,
+                    "passed": passed,
+                    "exit_code": result.returncode,
+                    "stdout": result.stdout.decode("utf-8", errors="replace"),
+                    "stderr": result.stderr.decode("utf-8", errors="replace"),
+                })
+            else:
+                print(f"test {description!r} ... {'ok' if passed else 'FAILED'}", flush=True)
+                if not passed:
+                    sys.stdout.buffer.write(result.stdout)
+                    sys.stdout.buffer.flush()
+                    sys.stderr.buffer.write(result.stderr)
+                    sys.stderr.buffer.flush()
+                    if not result.stderr:
+                        print(f"  test process exited with status {result.returncode}", flush=True)
+        if emit_json:
+            print(json.dumps({
+                "schema": "dew-test-v1",
+                "target": platform or ("wasm32-wasip2" if wasi2 else "wasm32-wasi"),
+                "runner": runtime,
+                "passed": len(cases) - failed,
+                "failed": failed,
+                "tests": json_results,
+            }, indent=2))
+        else:
+            print(f"{len(cases) - failed} passed, {failed} failed")
         return int(failed != 0)
 
 
 def main(argv=None, *, prog=None):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("sources", nargs="*", type=Path,
-                        help="source files (default: discover sources in the current project)")
-    parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
-                        help="set a feature or target, or choose a runner (native by default, wasmtime for WASI, "
-                             "or slipstream)")
-    parser.add_argument("--compiler", type=Path, default=default_compiler())
-    parser.add_argument("--lockfile", type=Path)
-    parser.add_argument("--link-object", type=Path, action="append", default=[], metavar="FILE",
-                        help="link a target-native object or static archive (native runtime only)")
-    parser.add_argument("--link-provider", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
-                        help="bind a named extern block directly to a native object, archive, or shared library")
-    parser.add_argument("--allow-extern", action="append", default=[], metavar="NAMESPACE",
-                        help="allow a named extern namespace to resolve from system or linked libraries")
-    parser.add_argument("--libc", "--host-libc", dest="host_libc", action="store_true",
-                        help="link with the host C runtime/libc (for C, Zig, or Rust std libraries)")
-    parser.add_argument("-L", "--link-dir", dest="link_dir", type=Path, action="append", default=[], metavar="DIR",
-                        help="add a native library search directory")
-    parser.add_argument("-l", "--link-lib", dest="link_lib", action="append", default=[], metavar="LIB",
-                        help="link an external or system library (e.g. -lm, -lpthread)")
-    parser.add_argument("--link-arg", dest="link_arg", action="append", default=[], metavar="ARG",
-                        help="pass an extra raw argument to the native linker")
-    parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
-    parser.add_argument("--module", dest="module_sources", nargs=2, action="append", default=[],
-                        metavar=("NAME", "FILE"),
-                        help="add a source file belonging to an external module namespace")
+                        help="source files or @response-files (default: discover project sources)")
+    parser.add_argument("-k", "--filter", help="only run tests matching this substring")
+    parser.add_argument("--list", action="store_true", help="list discovered tests without running them")
+    parser.add_argument("--json", action="store_true", help="emit machine-readable JSON results")
+    add_target_options(parser, with_runner=True)
+    add_compiler_options(parser, default_compiler=default_compiler())
+    add_native_link_options(parser, include_macos_sdk=False)
     args = parser.parse_intermixed_args(argv)
     try:
         return run_tests(args)

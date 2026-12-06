@@ -19,7 +19,7 @@ DEBUG_TOOL_PATHS = (
 )
 WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENSE.txt", "MinGW-w64-runtime-LICENSE.txt")
 CLI_MODULES = (
-    "bench_dew", "build_self_host", "checked_runtime", "codeview", "debug_runtime_layout", "dew_debug_types",
+    "bench_dew", "build_self_host", "checked_runtime", "cli_common", "codeview", "debug_runtime_layout", "dew_debug_types",
     "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm", "link_wasm_js",
     "native_link", "package_link", "self_host_matrix", "test_dew", "wasm_debug", "windows_unwind",
 )
@@ -67,13 +67,16 @@ def add_debug_tools(archive, seen):
         add_file(archive, name, (ROOT / name).read_bytes(), 0o644, seen)
 
 
-def add_cli(archive, windows, seen):
-    add_file(archive, "dew", (ROOT / "dew").read_bytes(), 0o755, seen)
-    if windows:
-        add_file(archive, "dew.cmd", b'@echo off\r\npython "%~dp0dew" %*\r\n', 0o755, seen)
-    for module in cli_module_closure():
-        path = f"scripts/{module}.py"
-        add_file(archive, path, (ROOT / path).read_bytes(), 0o644, seen)
+def add_cli(archive, windows, seen, *, native_cli=None):
+    if native_cli is not None:
+        add_file(archive, "dew.exe" if windows else "dew", native_cli.read_bytes(), 0o755, seen)
+    else:
+        add_file(archive, "dew", (ROOT / "dew").read_bytes(), 0o755, seen)
+        if windows:
+            add_file(archive, "dew.cmd", b'@echo off\r\npython "%~dp0dew" %*\r\n', 0o755, seen)
+        for module in cli_module_closure():
+            path = f"scripts/{module}.py"
+            add_file(archive, path, (ROOT / path).read_bytes(), 0o644, seen)
     for path in sorted((ROOT / "runtime").rglob("*")):
         if path.is_file() and (path.name == "NOTICE.md" or
                                path.suffix in (".dew", ".S", ".inc", ".def", ".wat", ".txt", ".wit", ".json")):
@@ -97,7 +100,7 @@ def package(args):
             add_file(archive, name, compiler.read_bytes(), 0o755, seen)
             add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644, seen)
             if not args.wasi:
-                add_cli(archive, args.windows, seen)
+                add_cli(archive, args.windows, seen, native_cli=args.native_cli)
             if args.with_debug_tools:
                 add_debug_tools(archive, seen)
             if args.windows_debug_server:
@@ -125,15 +128,16 @@ def package(args):
         if not wasm.startswith(b"\0asm\x01\0\0\0"):
             raise RuntimeError("packaged compiler smoke did not emit WebAssembly")
         if not args.wasi:
-            cli = extracted / "dew"
+            cli = extracted / ("dew.exe" if (args.native_cli and args.windows) else "dew")
             cli.chmod(0o755)
+            cli_cmd = (cli,) if args.native_cli else (sys.executable, cli)
             for subcmd, expected in (
                 (("--help",), b"usage: dew"),
                 (("test", "--help"), b"usage: dew test"),
                 (("bench", "--help"), b"usage: dew bench"),
                 (("build", "--help"), b"usage: dew build"),
             ):
-                result = subprocess.run((sys.executable, cli, *subcmd), cwd=work,
+                result = subprocess.run((*cli_cmd, *subcmd), cwd=work,
                                         capture_output=True, timeout=60)
                 if result.returncode or result.stderr or expected not in result.stdout:
                     raise RuntimeError(f"packaged dew {' '.join(subcmd)} failed with status {result.returncode}: "
@@ -151,6 +155,8 @@ def main():
     format_ = parser.add_mutually_exclusive_group()
     format_.add_argument("--wasi", action="store_true")
     format_.add_argument("--windows", action="store_true")
+    parser.add_argument("--native-cli", type=Path,
+                        help="bundle a native zero-libc Dew CLI binary as `dew` instead of Python scripts")
     parser.add_argument("--with-debug-tools", action="store_true",
                         help="include the native debugger, editor extension, runtime sources and debug fixtures")
     parser.add_argument("--windows-debug-server", type=Path,

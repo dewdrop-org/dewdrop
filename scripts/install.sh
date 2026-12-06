@@ -252,7 +252,15 @@ install_from_source() {
 
     step "Packaging clean Dewdrop installation"
     archive_out="$TMP_DIR/dewdrop-${PLATFORM}.zip"
-    (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out")
+    case "$PLATFORM" in
+        linux-*)
+            (cd "$repo_dir" && just dew-cli)
+            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew-cli)
+            ;;
+        *)
+            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out")
+            ;;
+    esac
     DEW_ARCHIVE="$archive_out"
 }
 

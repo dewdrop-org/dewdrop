@@ -1,0 +1,576 @@
+// Check x86 loop alignment (`-Dalign_loops=auto`) and `build/dew-cli build --tune-loop-alignment`.
+// Pure Dew port of scripts/check_loop_alignment.py.
+
+fn la_buf_contains_str(hay: Ref<Array<U8>>, needle: String) -> Bool {
+    if needle == null || needle.len == 0u32 { return true; }
+    if needle.len > hay.length { return false; }
+    let last = hay.length - needle.len;
+    var i = 0u32;
+    while i <= last {
+        var j = 0u32;
+        var ok = true;
+        while j < needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1u32;
+        }
+        if ok { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn la_fail(msg: String) -> I32 {
+    cli_write_stderr_str("check_loop_alignment FAIL: ");
+    cli_write_stderr_str(msg);
+    cli_write_stderr_str("\n");
+    1
+}
+
+fn la_fail_cmd(
+    label: String,
+    res: ProcessResult,
+    out_cap: Ref<Array<U8>>,
+    err_cap: Ref<Array<U8>>
+) -> I32 {
+    let msg: Array<U8> = [];
+    let _ = bytes_append_string(&msg, "check_loop_alignment FAIL: ");
+    let _ = bytes_append_string(&msg, label);
+    let _ = bytes_append_string(&msg, " (spawn_err=");
+    let _ = append_i32_decimal(&msg, res.spawn_err);
+    let _ = bytes_append_string(&msg, ", exit=");
+    let _ = append_i32_decimal(&msg, res.exit_code);
+    let _ = bytes_append_string(&msg, ")\n");
+    cli_write_stderr(&msg);
+    if out_cap.length > 0u32 {
+        cli_write_stderr_str("  stdout: ");
+        cli_write_stderr(out_cap);
+        if out_cap[out_cap.length - 1u32] != 10u8 { cli_write_stderr_str("\n"); }
+    }
+    if err_cap.length > 0u32 {
+        cli_write_stderr_str("  stderr: ");
+        cli_write_stderr(err_cap);
+        if err_cap[err_cap.length - 1u32] != 10u8 { cli_write_stderr_str("\n"); }
+    }
+    1
+}
+
+fn la_write_str_file(path: Ref<Array<U8>>, text: String) -> Bool {
+    let data: Array<U8> = [];
+    let _ = bytes_append_string(&data, text);
+    cli_write_file_all(path, &data)
+}
+
+fn la_le_u16(b: Ref<Array<U8>>, off: U32) -> U32 {
+    u32_from_u8(b[off]) | (u32_from_u8(b[off + 1u32]) << 8u32)
+}
+
+fn la_le_u32(b: Ref<Array<U8>>, off: U32) -> U32 {
+    u32_from_u8(b[off]) |
+        (u32_from_u8(b[off + 1u32]) << 8u32) |
+        (u32_from_u8(b[off + 2u32]) << 16u32) |
+        (u32_from_u8(b[off + 3u32]) << 24u32)
+}
+
+fn la_le_u64(b: Ref<Array<U8>>, off: U32) -> U64 {
+    u32_pair(la_le_u32(b, off), la_le_u32(b, off + 4u32))
+}
+
+fn la_cstr_eq(b: Ref<Array<U8>>, off: U32, lit: String) -> Bool {
+    if lit == null || off + lit.len >= b.length { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        if b[off + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    b[off + lit.len] == 0u8
+}
+
+// Extract the `.text` section bytes from an ELF64 LE object.
+fn la_extract_elf64_text(elf: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+    if elf.length < 64u32 { return false; }
+    if elf[0u32] != 127u8 || elf[1u32] != 69u8 || elf[2u32] != 76u8 || elf[3u32] != 70u8 {
+        return false;
+    }
+    if elf[4u32] != 2u8 || elf[5u32] != 1u8 { return false; }
+
+    let shoff_u64 = la_le_u64(elf, 40u32);
+    if shoff_u64 > 4294967295u64 { return false; }
+    let shoff = u32_low(shoff_u64);
+    let shentsize = la_le_u16(elf, 58u32);
+    let shnum = la_le_u16(elf, 60u32);
+    let shstrndx = la_le_u16(elf, 62u32);
+    if shentsize < 64u32 || shstrndx >= shnum { return false; }
+
+    let str_hdr = shoff + shstrndx * shentsize;
+    if str_hdr + 40u32 > elf.length { return false; }
+    let str_off = u32_low(la_le_u64(elf, str_hdr + 24u32));
+    if str_off >= elf.length { return false; }
+
+    var idx = 0u32;
+    while idx < shnum {
+        let hdr = shoff + idx * shentsize;
+        if hdr + 40u32 > elf.length { return false; }
+        let name_off = la_le_u32(elf, hdr);
+        if str_off + name_off < elf.length && la_cstr_eq(elf, str_off + name_off, ".text") {
+            let sec_off = u32_low(la_le_u64(elf, hdr + 24u32));
+            let sec_size = u32_low(la_le_u64(elf, hdr + 32u32));
+            if sec_off + sec_size > elf.length { return false; }
+            let _ = cli_buf_append_slice(out, elf, sec_off, sec_off + sec_size);
+            return true;
+        }
+        idx = idx + 1u32;
+    }
+    false
+}
+
+fn la_parse_hex_at(buf: Ref<Array<U8>>, pos: U32, end: U32, out_val: Ref<Array<U64>>) -> U32 {
+    var p = pos;
+    var val = 0u64;
+    var digits = 0u32;
+    while p < end {
+        let d = cli_hex_decode_digit(buf[p]);
+        if d < 0 { break; }
+        let b = buf[p];
+        let dig = if b <= 57u8 { u32_from_u8(b) - 48u32 } else if b <= 70u8 { u32_from_u8(b) - 55u32 } else { u32_from_u8(b) - 87u32 };
+        val = (val << 4u64) | u32_pair(dig, 0u32);
+        digits = digits + 1u32;
+        p = p + 1u32;
+    }
+    out_val[0u32] = val;
+    if digits > 0u32 { p } else { pos }
+}
+
+// Disassemble with `llvm-objdump -d --no-show-raw-insn` and return the unique
+// backward branch target address (in out_target[0]). Returns false if not found.
+fn la_find_backedge(
+    objdump: Ref<Array<U8>>,
+    root: Ref<Array<U8>>,
+    work: Ref<Array<U8>>,
+    artifact: Ref<Array<U8>>,
+    out_target: Ref<Array<U64>>
+) -> Bool {
+    let obj_path: Array<U8> = [];
+    let _ = path_join_str(work, "loop_dis.o", &obj_path);
+    if !cli_write_file_all(&obj_path, artifact) { return false; }
+
+    let argv: Array<U8> = [];
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, objdump);
+    let _ = argv_push_str(&argv, "-d");
+    let _ = argv_push_str(&argv, "--no-show-raw-insn");
+    let _ = argv_push_bytes(&argv, &obj_path);
+    let r = process_capture(objdump, &argv, root, &out_cap, &err_cap);
+    if r.spawn_err != 0 || r.exit_code != 0 { return false; }
+
+    let pc_arr: Array<U64> = [0u64];
+    let dst_arr: Array<U64> = [0u64];
+    var found = 0u32;
+    var target = 0u64;
+    var pos = 0u32;
+    while pos < out_cap.length {
+        let pair = file_line(&out_cap, pos);
+        if pair == 18446744073709551615u64 { break; }
+        let line_end = u32_low(pair);
+        let next_pos = u32_high(pair);
+        var p = pos;
+        while p < line_end && (out_cap[p] == 32u8 || out_cap[p] == 9u8) { p = p + 1u32; }
+        // Parse "<hex>:"
+        let after_pc = la_parse_hex_at(&out_cap, p, line_end, &pc_arr);
+        if after_pc > p && after_pc < line_end && out_cap[after_pc] == 58u8 {
+            p = after_pc + 1u32;
+            while p < line_end && (out_cap[p] == 32u8 || out_cap[p] == 9u8) { p = p + 1u32; }
+            // Check mnemonic starts with 'j' (106u8)
+            if p < line_end && out_cap[p] == 106u8 {
+                while p < line_end && out_cap[p] != 32u8 && out_cap[p] != 9u8 { p = p + 1u32; }
+                while p < line_end && (out_cap[p] == 32u8 || out_cap[p] == 9u8) { p = p + 1u32; }
+                if p + 2u32 < line_end && out_cap[p] == 48u8 && out_cap[p + 1u32] == 120u8 {
+                    let after_dst = la_parse_hex_at(&out_cap, p + 2u32, line_end, &dst_arr);
+                    if after_dst > p + 2u32 && dst_arr[0u32] < pc_arr[0u32] {
+                        target = dst_arr[0u32];
+                        found = found + 1u32;
+                    }
+                }
+            }
+        }
+        if next_pos <= pos { break; }
+        pos = next_pos;
+    }
+    if found != 1u32 { return false; }
+    out_target.push(target);
+    true
+}
+
+fn la_compile_obj(
+    compiler: Ref<Array<U8>>,
+    root: Ref<Array<U8>>,
+    extra_flags: Ref<Array<U8>>,
+    src_path: Ref<Array<U8>>,
+    out_obj: Ref<Array<U8>>
+) -> I32 {
+    let argv: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, compiler);
+    let nf = cli_pack_count(extra_flags);
+    let fl: Array<U8> = [];
+    var i = 0u32;
+    while i < nf {
+        cli_buf_clear(&fl);
+        if cli_pack_get(extra_flags, i, &fl) {
+            let _ = argv_push_bytes(&argv, &fl);
+        }
+        i = i + 1u32;
+    }
+    let _ = argv_push_bytes(&argv, src_path);
+    let r = process_capture(compiler, &argv, root, out_obj, &err_cap);
+    if r.spawn_err != 0 || r.exit_code != 0 || out_obj.length == 0u32 {
+        return la_fail_cmd("dewdrop-dew compile object", r, out_obj, &err_cap);
+    }
+    0
+}
+
+fn la_build_kernel_src(preamble: U32, bound: String, out: Ref<Array<U8>>) -> Unit {
+    let _ = bytes_append_string(out, "export fn kernel(x: U32, n: U32) -> U32 {\n");
+    let _ = bytes_append_string(out, "    var i = 0u32; var a = x;\n");
+    var p = 0u32;
+    while p < preamble {
+        let _ = bytes_append_string(out, "    a = a ^ ");
+        let _ = append_u32_decimal(out, 17u32 + p * 3u32);
+        let _ = bytes_append_string(out, "u32;\n");
+        p = p + 1u32;
+    }
+    let _ = bytes_append_string(out, "    while i < ");
+    let _ = bytes_append_string(out, bound);
+    let _ = bytes_append_string(out, " { a = (a ^ i) * 1664525u32 + 1013904223u32; i = i + 1u32; }\n");
+    let _ = bytes_append_string(out, "    a\n}\n");
+}
+
+// Returns: 0 = unchanged, 1 = aligned and valid, -1 = error
+fn la_check_one_preamble(
+    ctx: Ref<Array<U8>>,
+    preamble: U32,
+    bound: String,
+    positive: Bool,
+    selected_src: Ref<Array<U8>>
+) -> I32 {
+    let compiler: Array<U8> = [];
+    let root: Array<U8> = [];
+    let work: Array<U8> = [];
+    let objdump: Array<U8> = [];
+    let _ = cli_pack_get(ctx, 0u32, &compiler);
+    let _ = cli_pack_get(ctx, 1u32, &root);
+    let _ = cli_pack_get(ctx, 2u32, &work);
+    let _ = cli_pack_get(ctx, 3u32, &objdump);
+
+    let src_data: Array<U8> = [];
+    la_build_kernel_src(preamble, bound, &src_data);
+    let src_path: Array<U8> = [];
+    let _ = path_join_str(&work, "loop.dew", &src_path);
+    if !cli_write_file_all(&src_path, &src_data) {
+        let _ = la_fail("write loop.dew");
+        return -1;
+    }
+
+    let base_flags: Array<U8> = [];
+    let _ = cli_pack_push_str(&base_flags, "-Dtarget=x86_64");
+    let trial_flags: Array<U8> = [];
+    let _ = cli_pack_push_str(&trial_flags, "-Dtarget=x86_64");
+    let _ = cli_pack_push_str(&trial_flags, "-Dalign_loops=auto");
+
+    let base_obj: Array<U8> = [];
+    let trial_obj: Array<U8> = [];
+    if la_compile_obj(&compiler, &root, &base_flags, &src_path, &base_obj) != 0 { return -1; }
+    if la_compile_obj(&compiler, &root, &trial_flags, &src_path, &trial_obj) != 0 { return -1; }
+
+    let before: Array<U8> = [];
+    let after: Array<U8> = [];
+    if !la_extract_elf64_text(&base_obj, &before) || !la_extract_elf64_text(&trial_obj, &after) {
+        let _ = la_fail("failed to extract ELF64 .text section");
+        return -1;
+    }
+
+    var changed = 0;
+    if !cli_buf_eq(&before, &after) {
+        if !positive {
+            let _ = la_fail("unexpected loop alignment change for short-bound loop");
+            return -1;
+        }
+        if after.length < before.length || (after.length - before.length) > 32u32 {
+            let _ = la_fail("aligned .text size delta outside expected range");
+            return -1;
+        }
+        if objdump.length > 0u32 {
+            let old_t: Array<U64> = [];
+            let new_t: Array<U64> = [];
+            if !la_find_backedge(&objdump, &root, &work, &base_obj, &old_t) ||
+                !la_find_backedge(&objdump, &root, &work, &trial_obj, &new_t) {
+                let _ = la_fail("failed to locate loop backedge via llvm-objdump");
+                return -1;
+            }
+            if (new_t[0u32] & 15u64) != 0u64 || new_t[0u32] < old_t[0u32] {
+                let _ = la_fail("aligned backedge target is not 16-byte aligned");
+                return -1;
+            }
+        }
+        if selected_src.length == 0u32 {
+            let _ = cli_buf_append(selected_src, &src_data);
+        }
+        changed = 1;
+    }
+
+    // Debug-info identity check on preamble == 0: line and full debug info emit identical .text
+    if preamble == 0u32 {
+        let dbg_flags: Array<U8> = [];
+        let line_obj: Array<U8> = [];
+        let full_obj: Array<U8> = [];
+        let line_text: Array<U8> = [];
+        let full_text: Array<U8> = [];
+
+        let _ = cli_pack_push_str(&dbg_flags, "-Dtarget=x86_64");
+        let _ = cli_pack_push_str(&dbg_flags, "-Dalign_loops=auto");
+        let _ = cli_pack_push_str(&dbg_flags, "--opt=release");
+        let _ = cli_pack_push_str(&dbg_flags, "--debug-info=line");
+        if la_compile_obj(&compiler, &root, &dbg_flags, &src_path, &line_obj) != 0 { return -1; }
+        if !la_extract_elf64_text(&line_obj, &line_text) || line_text.length == 0u32 {
+            let _ = la_fail("failed to extract .text for --debug-info=line");
+            return -1;
+        }
+
+        cli_buf_clear(&dbg_flags);
+        let _ = cli_pack_push_str(&dbg_flags, "-Dtarget=x86_64");
+        let _ = cli_pack_push_str(&dbg_flags, "-Dalign_loops=auto");
+        let _ = cli_pack_push_str(&dbg_flags, "--opt=release");
+        let _ = cli_pack_push_str(&dbg_flags, "--debug-info=full");
+        if la_compile_obj(&compiler, &root, &dbg_flags, &src_path, &full_obj) != 0 { return -1; }
+        if !la_extract_elf64_text(&full_obj, &full_text) || !cli_buf_eq(&line_text, &full_text) {
+            let _ = la_fail("--debug-info=line and --debug-info=full emitted different aligned .text bytes");
+            return -1;
+        }
+    }
+    changed
+}
+
+fn la_check_bound_family(
+    ctx: Ref<Array<U8>>,
+    bound: String,
+    positive: Bool,
+    selected_src: Ref<Array<U8>>
+) -> I32 {
+    var changed_count = 0u32;
+    var preamble = 0u32;
+    while preamble < 6u32 {
+        let r = la_check_one_preamble(ctx, preamble, bound, positive, selected_src);
+        if r < 0 { return 1; }
+        if r > 0 { changed_count = changed_count + 1u32; }
+        preamble = preamble + 1u32;
+    }
+    let any_changed = changed_count > 0u32;
+    if any_changed != positive {
+        return la_fail("loop alignment changed/unchanged mismatch for bound");
+    }
+    0
+}
+
+fn la_check_noop_target(
+    compiler: Ref<Array<U8>>,
+    root: Ref<Array<U8>>,
+    src_path: Ref<Array<U8>>,
+    target_flag: String,
+    is_debug: Bool
+) -> I32 {
+    let f1: Array<U8> = [];
+    let f2: Array<U8> = [];
+    let _ = cli_pack_push_str(&f1, target_flag);
+    let _ = cli_pack_push_str(&f2, target_flag);
+    if is_debug {
+        let _ = cli_pack_push_str(&f1, "--opt=debug");
+        let _ = cli_pack_push_str(&f1, "--debug-info=full");
+        let _ = cli_pack_push_str(&f2, "--opt=debug");
+        let _ = cli_pack_push_str(&f2, "--debug-info=full");
+    }
+    let _ = cli_pack_push_str(&f2, "-Dalign_loops=auto");
+
+    let o1: Array<U8> = [];
+    let o2: Array<U8> = [];
+    if la_compile_obj(compiler, root, &f1, src_path, &o1) != 0 { return 1; }
+    if la_compile_obj(compiler, root, &f2, src_path, &o2) != 0 { return 1; }
+    if !cli_buf_eq(&o1, &o2) {
+        return la_fail("-Dalign_loops=auto altered object for non-x86_64 or debug build");
+    }
+    0
+}
+
+fn la_check_tune_cli(
+    cli: Ref<Array<U8>>,
+    compiler: Ref<Array<U8>>,
+    root: Ref<Array<U8>>,
+    work: Ref<Array<U8>>,
+    selected_src: Ref<Array<U8>>
+) -> I32 {
+    let argv: Array<U8> = [];
+    let out_cap: Array<U8> = [];
+    let err_cap: Array<U8> = [];
+
+    // 1. Identical objects path (no alignable loops): exits 0, stderr has "identical objects", binary returns 7
+    let simple_src: Array<U8> = [];
+    let prog_path: Array<U8> = [];
+    let _ = path_join_str(work, "simple_main.dew", &simple_src);
+    let _ = path_join_str(work, "prog_simple", &prog_path);
+    if !la_write_str_file(&simple_src, "pub fn main() -> I32 { 7 }\n") {
+        return la_fail("write simple_main.dew");
+    }
+
+    let _ = argv_push_bytes(&argv, cli);
+    let _ = argv_push_str(&argv, "build");
+    let _ = argv_push_str(&argv, "--compiler");
+    let _ = argv_push_bytes(&argv, compiler);
+    let _ = argv_push_str(&argv, "--tune-loop-alignment");
+    let _ = argv_push_str(&argv, "-o");
+    let _ = argv_push_bytes(&argv, &prog_path);
+    let _ = argv_push_bytes(&argv, &simple_src);
+    let r1 = process_capture(cli, &argv, root, &out_cap, &err_cap);
+    if r1.spawn_err != 0 || r1.exit_code != 0 || !la_buf_contains_str(&err_cap, "identical objects") {
+        return la_fail_cmd("dew-cli build --tune-loop-alignment (identical objects)", r1, &out_cap, &err_cap);
+    }
+
+    // Verify executable runs cleanly and returns 7
+    cli_buf_clear(&argv);
+    cli_buf_clear(&out_cap);
+    cli_buf_clear(&err_cap);
+    let _ = argv_push_bytes(&argv, &prog_path);
+    let re1 = process_capture(&prog_path, &argv, work, &out_cap, &err_cap);
+    if re1.spawn_err != 0 || re1.exit_code != 7 {
+        return la_fail_cmd("run simple tuned binary (expected exit 7)", re1, &out_cap, &err_cap);
+    }
+
+    let prev_bytes: Array<U8> = [];
+    if !cli_read_file_all(&prog_path, &prev_bytes) {
+        return la_fail("read previous prog_simple bytes");
+    }
+
+    // 2. Non-zero training exit must fail and leave existing executable untouched
+    let fail_train_src: Array<U8> = [];
+    let _ = path_join_str(work, "fail_train.dew", &fail_train_src);
+    let fail_code: Array<U8> = [];
+    let _ = cli_buf_append(&fail_code, selected_src);
+    let _ = bytes_append_string(&fail_code, "pub fn main() -> I32 { 7 }\n");
+    if !cli_write_file_all(&fail_train_src, &fail_code) {
+        return la_fail("write fail_train.dew");
+    }
+
+    cli_buf_clear(&argv);
+    cli_buf_clear(&out_cap);
+    cli_buf_clear(&err_cap);
+    let _ = argv_push_bytes(&argv, cli);
+    let _ = argv_push_str(&argv, "build");
+    let _ = argv_push_str(&argv, "--compiler");
+    let _ = argv_push_bytes(&argv, compiler);
+    let _ = argv_push_str(&argv, "--tune-loop-alignment");
+    let _ = argv_push_str(&argv, "-o");
+    let _ = argv_push_bytes(&argv, &prog_path);
+    let _ = argv_push_bytes(&argv, &fail_train_src);
+    let r2 = process_capture(cli, &argv, root, &out_cap, &err_cap);
+    if r2.spawn_err != 0 || r2.exit_code == 0 ||
+        !la_buf_contains_str(&err_cap, "training exited with status 7") {
+        return la_fail_cmd("dew-cli build --tune-loop-alignment (failing training)", r2, &out_cap, &err_cap);
+    }
+    let after_fail_bytes: Array<U8> = [];
+    if !cli_read_file_all(&prog_path, &after_fail_bytes) || !cli_buf_eq(&prev_bytes, &after_fail_bytes) {
+        return la_fail("failed --tune-loop-alignment modified existing output executable");
+    }
+
+    // 3. Full paired training on alignable loop with exit 0 -> produces working executable
+    let tuned_src: Array<U8> = [];
+    let tuned_bin: Array<U8> = [];
+    let _ = path_join_str(work, "tuned_loop.dew", &tuned_src);
+    let _ = path_join_str(work, "prog_tuned", &tuned_bin);
+    let tuned_code: Array<U8> = [];
+    let _ = cli_buf_append(&tuned_code, selected_src);
+    let _ = bytes_append_string(
+        &tuned_code,
+        "pub fn main() -> I32 {\n    let v = kernel(123u32, 4096u32);\n    if v == 0u32 { return 1; }\n    0\n}\n"
+    );
+    if !cli_write_file_all(&tuned_src, &tuned_code) {
+        return la_fail("write tuned_loop.dew");
+    }
+
+    cli_buf_clear(&argv);
+    cli_buf_clear(&out_cap);
+    cli_buf_clear(&err_cap);
+    let _ = argv_push_bytes(&argv, cli);
+    let _ = argv_push_str(&argv, "build");
+    let _ = argv_push_str(&argv, "--compiler");
+    let _ = argv_push_bytes(&argv, compiler);
+    let _ = argv_push_str(&argv, "--tune-loop-alignment");
+    let _ = argv_push_str(&argv, "-o");
+    let _ = argv_push_bytes(&argv, &tuned_bin);
+    let _ = argv_push_bytes(&argv, &tuned_src);
+    let r3 = process_capture(cli, &argv, root, &out_cap, &err_cap);
+    if r3.spawn_err != 0 || r3.exit_code != 0 ||
+        !la_buf_contains_str(&err_cap, "loop alignment:") ||
+        !cli_file_exists(&tuned_bin) {
+        return la_fail_cmd("dew-cli build --tune-loop-alignment (paired training)", r3, &out_cap, &err_cap);
+    }
+
+    cli_buf_clear(&argv);
+    cli_buf_clear(&out_cap);
+    cli_buf_clear(&err_cap);
+    let _ = argv_push_bytes(&argv, &tuned_bin);
+    let re3 = process_capture(&tuned_bin, &argv, work, &out_cap, &err_cap);
+    if re3.spawn_err != 0 || re3.exit_code != 0 {
+        return la_fail_cmd("run paired-tuned binary (expected exit 0)", re3, &out_cap, &err_cap);
+    }
+    0
+}
+
+pub fn main() -> I32 {
+    let root: Array<U8> = [];
+    if !cli_find_repo_root(&root) {
+        return la_fail("could not locate Dewdrop repository root");
+    }
+    let compiler: Array<U8> = [];
+    let cli: Array<U8> = [];
+    let _ = path_join_str(&root, "build/dewdrop-dew", &compiler);
+    let _ = path_join_str(&root, "build/dew-cli", &cli);
+    if !cli_file_exists(&compiler) { return la_fail("build/dewdrop-dew not found"); }
+    if !cli_file_exists(&cli) { return la_fail("build/dew-cli not found"); }
+
+    let work: Array<U8> = [];
+    if !cli_make_temp_dir("check-loop-alignment-", &work) {
+        return la_fail("could not create temp directory");
+    }
+
+    let objdump: Array<U8> = [];
+    let _ = process_find_str_in_path("llvm-objdump", &objdump);
+
+    let ctx: Array<U8> = [];
+    let _ = cli_pack_push_bytes(&ctx, &compiler);
+    let _ = cli_pack_push_bytes(&ctx, &root);
+    let _ = cli_pack_push_bytes(&ctx, &work);
+    let _ = cli_pack_push_bytes(&ctx, &objdump);
+
+    let selected_src: Array<U8> = [];
+    var rc = la_check_bound_family(&ctx, "4096u32", true, &selected_src);
+    if rc == 0 { rc = la_check_bound_family(&ctx, "64u32", false, &selected_src); }
+    if rc == 0 { rc = la_check_bound_family(&ctx, "n", true, &selected_src); }
+
+    let last_src: Array<U8> = [];
+    let _ = path_join_str(&work, "loop.dew", &last_src);
+    if rc == 0 { rc = la_check_noop_target(&compiler, &root, &last_src, "-Dtarget=aarch64", false); }
+    if rc == 0 { rc = la_check_noop_target(&compiler, &root, &last_src, "-Dtarget=riscv64", false); }
+    if rc == 0 { rc = la_check_noop_target(&compiler, &root, &last_src, "-Dtarget=wasm32-wasi", false); }
+    if rc == 0 { rc = la_check_noop_target(&compiler, &root, &last_src, "-Dtarget=x86_64", true); }
+
+    if rc == 0 && bytes_equal(cli_host_arch(), "x86_64") && bytes_equal(cli_host_os(), "linux") {
+        rc = la_check_tune_cli(&cli, &compiler, &root, &work, &selected_src);
+    }
+
+    cli_remove_tree(&work);
+    if rc != 0 { return rc; }
+
+    cli_write_stdout_str("Loop alignment selection, debug identity and tuning checks passed\n");
+    0
+}

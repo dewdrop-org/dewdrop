@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Dew project commands."""
+"""Dewdrop unified command-line interface."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -9,9 +10,23 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "scripts"))
 
 from bench_dew import main as bench_main
+from cli_common import (
+    DEW_VERSION,
+    add_compiler_options,
+    add_native_link_options,
+    add_target_options,
+    build_compiler_flags,
+    discover_project_sources,
+    expand_sources,
+    has_native_link_flags,
+    native_link_cli_args,
+    parse_defines,
+    parse_module_specs,
+)
 from link_native import FORMATS as NATIVE_FORMATS, protect_output
 from link_wasm_js import link_js
 from package_link import compiler_source_args
@@ -19,77 +34,55 @@ from self_host_matrix import native_host_arch, native_host_os
 from test_dew import default_compiler, main as test_main, tool_environment
 
 
-def build_command(arguments):
+def _resolve_sources(raw_sources, *, allow_discovery=True):
+    expanded = expand_sources(raw_sources) if raw_sources else []
+    if expanded:
+        return Path.cwd(), expanded
+    if allow_discovery:
+        return discover_project_sources(Path.cwd())
+    return Path.cwd(), []
+
+
+def _compile_to_file(compiler, compiler_flags, source_args, destination, *, cwd, env):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("wb") as stream:
+        result = subprocess.run([str(compiler), *compiler_flags, *source_args], cwd=cwd, stdout=stream, env=env)
+    return result.returncode
+
+
+def build_command(arguments, *, prog="dew build"):
     parser = argparse.ArgumentParser(
-        prog="dew build",
-        description="Compile and link a Dew executable (native host/cross targets) or a wasm-js ESM bundle.",
+        prog=prog,
+        description="Compile and link a Dew executable (native, WASI, Wasm) or a wasm32-js ESM bundle.",
     )
     parser.add_argument("-o", "--output", required=True, type=Path, help="output path or stem")
-    parser.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME=VALUE",
-                        help="compiler feature flag (e.g. -Dtarget=x86_64, -Dtarget=wasm-js, -Dos=linux)")
+    add_target_options(parser)
+    add_compiler_options(parser)
+    add_native_link_options(parser)
     parser.add_argument("--tune-loop-alignment", action="store_true",
                         help="build two native Linux x86-64 variants and run each with the training arguments")
     parser.add_argument("--training-arg", action="append", default=[], metavar="ARG",
                         help="argument to the training executable (repeatable)")
-    parser.add_argument("--compiler", type=Path, help="Dew compiler binary")
-    parser.add_argument("--opt", help="optimization mode forwarded to the compiler (e.g. debug, release)")
-    parser.add_argument("--debug-info", help="debug info mode forwarded to the compiler (e.g. line, full)")
-    parser.add_argument("--debug-prefix-map", action="append", default=[], metavar="OLD=NEW",
-                        help="remap source paths recorded in debug info")
     parser.add_argument("--esm-import", action="append", default=[], metavar="NAMESPACE[=SPECIFIER]")
     parser.add_argument("--no-top-level-await", action="store_true")
     parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"))
-    parser.add_argument("--link-object", type=Path, action="append", default=[], metavar="FILE",
-                        help="link a target-native object or static archive")
-    parser.add_argument("--link-provider", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"),
-                        help="bind a named extern block directly to a native object, archive, or shared library")
-    parser.add_argument("--allow-extern", action="append", default=[], metavar="NAMESPACE",
-                        help="allow a named extern namespace to resolve from system or linked libraries")
-    parser.add_argument("--libc", "--host-libc", dest="host_libc", action="store_true",
-                        help="link with the host C runtime/libc (for C, Zig, or Rust std libraries)")
-    parser.add_argument("-L", "--link-dir", dest="link_dir", type=Path, action="append", default=[], metavar="DIR",
-                        help="add a native library search directory")
-    parser.add_argument("-l", "--link-lib", dest="link_lib", action="append", default=[], metavar="LIB",
-                        help="link an external or system library (e.g. -lm, -lpthread)")
-    parser.add_argument("--link-arg", dest="link_arg", action="append", default=[], metavar="ARG",
-                        help="pass an extra raw argument to the native linker")
-    parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
-    parser.add_argument("--macos-sdk", type=Path, help="use this macOS SDK for a macOS native link")
-    parser.add_argument("--lockfile", type=Path)
-    parser.add_argument("--module", dest="module_sources", nargs=2, action="append", default=[],
-                        metavar=("NAME", "FILE"),
-                        help="add a source file belonging to an external module namespace")
     parser.add_argument("--emit-obj", action="store_true",
-                        help="emit a compiled native object file directly without host linking")
-    parser.add_argument("sources", nargs="+", type=Path)
-    args = parser.parse_args(arguments)
+                        help="emit a compiled object/module directly without host linking")
+    parser.add_argument("sources", nargs="*", type=Path,
+                        help="source files or @response-files (default: discover project sources)")
+    args = parser.parse_intermixed_args(arguments)
 
-    target = None
-    os_name = None
-    compiler_defines = []
-    for item in args.defines:
-        if item.startswith("target="):
-            raw = item.split("=", 1)[1]
-            target = "wasm32-js" if raw == "wasm-js" else raw
-            compiler_defines.append(f"-Dtarget={target}")
-        elif item.startswith("os="):
-            os_name = item.split("=", 1)[1]
-            compiler_defines.append(f"-D{item}")
-        else:
-            compiler_defines.append(f"-D{item}")
-
-    if target is None:
-        target = native_host_arch()
-        compiler_defines.append(f"-Dtarget={target}")
+    try:
+        defines, wasi2 = parse_defines(args.defines, target=args.target, os_name=args.os_name)
+        target = defines.setdefault("target", native_host_arch())
+        os_name = defines.get("os")
+        compiler_flags = build_compiler_flags(args, defines)
+        module_sources = parse_module_specs(args.module_sources)
+        project, sources = _resolve_sources(args.sources, allow_discovery=True)
+    except ValueError as error:
+        parser.error(str(error))
 
     compiler = (args.compiler or default_compiler()).resolve()
-    compiler_flags = list(compiler_defines)
-    if args.opt:
-        compiler_flags.append(f"--opt={args.opt}")
-    if args.debug_info:
-        compiler_flags.append(f"--debug-info={args.debug_info}")
-    for mapping in args.debug_prefix_map:
-        compiler_flags.append(f"--debug-prefix-map={mapping}")
 
     if args.training_arg and not args.tune_loop_alignment:
         parser.error("--training-arg requires --tune-loop-alignment")
@@ -97,24 +90,23 @@ def build_command(arguments):
         if ((native_host_arch(), native_host_os()) != ("x86_64", "linux")
                 or target.removesuffix("-fp16") != "x86_64" or os_name not in (None, "linux")):
             parser.error("--tune-loop-alignment needs a native Linux x86-64 executable")
-        if args.opt == "debug" or any(item.startswith("align_loops=") for item in args.defines):
+        if args.opt == "debug" or "align_loops" in defines:
             parser.error("--tune-loop-alignment selects align_loops for optimized builds")
 
+    env = tool_environment()
+    source_args = compiler_source_args(project, sources, module_sources)
+
+    # wasm32-js / wasm-js bundle
     if target in ("wasm32-js", "wasm32-js-fp16"):
-        if (args.link_object or args.link_provider or args.allow_extern or args.host_libc
-                or args.link_dir or args.link_lib or args.link_arg or args.host_tls or args.macos_sdk):
+        if has_native_link_flags(args):
             parser.error("native linking flags cannot be used with -Dtarget=wasm-js")
+        if args.emit_obj:
+            return _compile_to_file(compiler, compiler_flags, source_args, args.output, cwd=project, env=env)
         with tempfile.TemporaryDirectory(prefix="dew-build-") as work:
             raw_wasm = Path(work) / "module.wasm"
-            with raw_wasm.open("wb") as stream:
-                source_args = compiler_source_args(Path.cwd(), args.sources, args.module_sources)
-                result = subprocess.run(
-                    [str(compiler), *compiler_flags, *source_args],
-                    stdout=stream,
-                )
-            if result.returncode != 0:
-                return result.returncode
-
+            rc = _compile_to_file(compiler, compiler_flags, source_args, raw_wasm, cwd=project, env=env)
+            if rc != 0:
+                return rc
             link_args = argparse.Namespace(
                 module=raw_wasm,
                 output=args.output,
@@ -133,27 +125,45 @@ def build_command(arguments):
             link_js(link_args)
         return 0
 
-    arch = target.removesuffix("-fp16")
-    if arch not in ("x86_64", "aarch64", "riscv64"):
-        parser.error("dew build supports native targets (x86_64, aarch64, riscv64) and wasm-js / wasm32-js")
-    if args.esm_import or args.no_top_level_await or args.link_module:
-        parser.error("wasm-js flags (--esm-import, --no-top-level-await, --link-module) require -Dtarget=wasm-js")
-    host_os = os_name or native_host_os()
-    root = Path(__file__).resolve().parent
-    env = tool_environment()
-    if args.emit_obj or host_os == "none":
-        source_args = compiler_source_args(Path.cwd(), args.sources, args.module_sources)
-        if args.emit_obj or args.output.suffix == ".o":
+    # WASI / bare Wasm targets
+    base_target = target.removesuffix("-fp16")
+    if base_target in ("wasm32-wasi", "wasm32-unknown"):
+        if has_native_link_flags(args):
+            parser.error(f"native linking flags cannot be used with --target {target}")
+        if args.esm_import or args.no_top_level_await or args.link_module:
+            parser.error("wasm-js flags require --target wasm32-js")
+        if args.emit_obj or (base_target == "wasm32-unknown" and os_name != "facet"):
+            return _compile_to_file(compiler, compiler_flags, source_args, args.output, cwd=project, env=env)
+        with tempfile.TemporaryDirectory(prefix="dew-build-") as work:
+            raw_wasm = Path(work) / "module.wasm"
+            rc = _compile_to_file(compiler, compiler_flags, source_args, raw_wasm, cwd=project, env=env)
+            if rc != 0:
+                return rc
+            link_cmd = [sys.executable, str(ROOT / "scripts" / "link_wasm.py"),
+                        str(raw_wasm), str(args.output.resolve()), "--runtime-dew", str(compiler)]
+            if wasi2:
+                link_cmd.append("--wasi2")
+            if os_name == "facet":
+                link_cmd.append("--facet")
+            if args.lockfile:
+                link_cmd.extend(("--lockfile", str(args.lockfile.resolve())))
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            with args.output.open("wb") as stream:
-                result = subprocess.run([str(compiler), *compiler_flags, *source_args], stdout=stream, env=env)
-            return result.returncode
+            return subprocess.run(link_cmd, cwd=project, env=env).returncode
+
+    # Native targets
+    if base_target not in ("x86_64", "aarch64", "riscv64"):
+        parser.error(f"unsupported target {target!r}")
+    if args.esm_import or args.no_top_level_await or args.link_module:
+        parser.error("wasm-js flags (--esm-import, --no-top-level-await, --link-module) require --target wasm32-js")
+    host_os = os_name or native_host_os()
+    if args.emit_obj or host_os == "none":
+        if args.emit_obj or args.output.suffix == ".o":
+            return _compile_to_file(compiler, compiler_flags, source_args, args.output, cwd=project, env=env)
         with tempfile.TemporaryDirectory(prefix="dew-bare-build-") as work:
             raw_obj = Path(work) / "module.o"
-            with raw_obj.open("wb") as stream:
-                result = subprocess.run([str(compiler), *compiler_flags, *source_args], stdout=stream, env=env)
-            if result.returncode != 0:
-                return result.returncode
+            rc = _compile_to_file(compiler, compiler_flags, source_args, raw_obj, cwd=project, env=env)
+            if rc != 0:
+                return rc
             args.output.parent.mkdir(parents=True, exist_ok=True)
             linker = (env.get("LLD")
                       or shutil.which("ld.lld", path=env.get("PATH"))
@@ -166,46 +176,19 @@ def build_command(arguments):
                 cmd.append(flag)
             return subprocess.run(cmd, env=env).returncode
 
-    platform_name = f"{host_os}-{arch}"
+    platform_name = f"{host_os}-{base_target}"
     if platform_name not in NATIVE_FORMATS:
         parser.error(f"unsupported native platform {platform_name!r}")
     with tempfile.TemporaryDirectory(prefix="dew-build-") as work:
         raw_obj = Path(work) / "module.o"
-        with raw_obj.open("wb") as stream:
-            source_args = compiler_source_args(Path.cwd(), args.sources, args.module_sources)
-            result = subprocess.run(
-                [str(compiler), *compiler_flags, *source_args],
-                stdout=stream,
-                env=env,
-            )
-        if result.returncode != 0:
-            return result.returncode
+        rc = _compile_to_file(compiler, compiler_flags, source_args, raw_obj, cwd=project, env=env)
+        if rc != 0:
+            return rc
 
-        link_options = ["--runtime-dew", str(compiler)]
-        if args.lockfile:
-            link_options.extend(("--lockfile", str(args.lockfile)))
-        for path in args.link_object:
-            link_options.extend(("--link-object", str(path)))
-        for namespace, path in args.link_provider:
-            link_options.extend(("--link-provider", namespace, path))
-        for namespace in args.allow_extern:
-            link_options.extend(("--allow-extern", namespace))
-        if args.host_libc:
-            link_options.append("--libc")
-        for path in args.link_dir:
-            link_options.extend(("-L", str(path)))
-        for lib in args.link_lib:
-            link_options.extend(("-l", lib))
-        for flag in args.link_arg:
-            link_options.append(f"--link-arg={flag}")
-        if args.host_tls:
-            link_options.append("--host-tls")
-        if args.macos_sdk:
-            link_options.extend(("--macos-sdk", str(args.macos_sdk)))
-        for mapping in args.debug_prefix_map:
-            link_options.extend(("--debug-prefix-map", mapping))
+        link_options = ["--runtime-dew", str(compiler), *native_link_cli_args(args)]
+
         def link_object(obj, destination):
-            return subprocess.run([sys.executable, str(root / "scripts" / "link_native.py"), platform_name,
+            return subprocess.run([sys.executable, str(ROOT / "scripts" / "link_native.py"), platform_name,
                                    str(obj), str(destination), *link_options], env=env)
 
         if not args.tune_loop_alignment:
@@ -213,9 +196,9 @@ def build_command(arguments):
 
         from tune_loop_alignment import build_tuned_executable
         try:
-            protect_output(args.output, [compiler, *args.sources, args.lockfile, *args.link_object,
+            protect_output(args.output, [compiler, *sources, args.lockfile, *args.link_object,
                                          *(path for _, path in args.link_provider),
-                                         *(path for _, path in args.module_sources)])
+                                         *(path for _, path in module_sources)])
             return build_tuned_executable(raw_obj, [str(compiler), *compiler_flags], source_args,
                                           link_object, args.output, args.training_arg, env)
         except (ValueError, OSError, subprocess.CalledProcessError) as error:
@@ -223,31 +206,270 @@ def build_command(arguments):
             return 1
 
 
+def _run_cache_dir() -> Path:
+    if (ROOT / "self_host").is_dir():
+        cache = ROOT / "build" / "script-cache"
+    else:
+        cache_env = "LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME"
+        cache_home = Path(os.environ.get(cache_env) or Path.home() / ".cache")
+        cache = cache_home / "dewdrop" / "run-cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    return cache
+
+
+def run_command(arguments, *, prog="dew run"):
+    if "--" in arguments:
+        split_at = arguments.index("--")
+        cli_args, prog_args = arguments[:split_at], arguments[split_at + 1:]
+    else:
+        cli_args, prog_args = arguments, []
+
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Compile, link (with content-addressed cache), and execute a Dew program or script.",
+    )
+    add_target_options(parser, with_runner=True)
+    add_compiler_options(parser)
+    add_native_link_options(parser)
+    parser.add_argument("--no-cache", action="store_true", help="rebuild without using the script cache")
+    parser.add_argument("sources", nargs="*", type=Path,
+                        help="source files or @response-files (default: discover project sources)")
+    args = parser.parse_intermixed_args(cli_args)
+
+    try:
+        defines, wasi2 = parse_defines(args.defines, target=args.target, os_name=args.os_name, runner=args.runner)
+        runtime = defines.pop("runtime", None)
+        if runtime in ("wasmtime", "slipstream") and "target" not in defines:
+            defines["target"] = "wasm32-wasi"
+        target = defines.setdefault("target", native_host_arch())
+        compiler_flags = build_compiler_flags(args, defines)
+        module_sources = parse_module_specs(args.module_sources)
+        project, sources = _resolve_sources(args.sources, allow_discovery=True)
+    except ValueError as error:
+        parser.error(str(error))
+
+    compiler = (args.compiler or default_compiler()).resolve()
+    env = tool_environment()
+    base_target = target.removesuffix("-fp16")
+    is_wasi = base_target == "wasm32-wasi"
+    suffix = ".wasm" if is_wasi else (".exe" if os.name == "nt" else "")
+
+    digest = hashlib.sha256()
+    digest.update(str(compiler).encode())
+    st = compiler.stat()
+    digest.update(f":{st.st_size}:{st.st_mtime_ns}:".encode())
+    digest.update(("\0".join(compiler_flags)).encode())
+    digest.update(f"\0wasi2={wasi2}\0".encode())
+    digest.update(("\0".join(native_link_cli_args(args, resolve_paths=True))).encode())
+    for src in sources:
+        full = (project / src).resolve() if not src.is_absolute() else src.resolve()
+        digest.update(b"\0" + str(full).encode() + b"\0" + full.read_bytes())
+    for mname, mpath in module_sources:
+        full = (project / mpath).resolve() if not Path(mpath).is_absolute() else Path(mpath).resolve()
+        digest.update(b"\0mod:" + mname.encode() + b"\0" + full.read_bytes())
+
+    cache_path = _run_cache_dir() / f"run-{digest.hexdigest()[:24]}{suffix}"
+    if args.no_cache or not cache_path.is_file():
+        tmp_path = cache_path.with_name(cache_path.name + f".tmp.{os.getpid()}")
+        build_argv = ["-o", str(tmp_path)]
+        for name, value in defines.items():
+            build_argv.append(f"-D{name}={value}")
+        if wasi2:
+            # Replace target with wasm32-wasip2 for build_command
+            build_argv = [f for f in build_argv if not f.startswith("-Dtarget=")]
+            build_argv.extend(("--target", "wasm32-wasip2"))
+        if args.compiler:
+            build_argv.extend(("--compiler", str(args.compiler)))
+        if args.opt:
+            build_argv.extend(("--opt", args.opt))
+        if args.no_optimize:
+            build_argv.append("--no-optimize")
+        if args.debug_full:
+            build_argv.append("-g")
+        if args.debug_info:
+            build_argv.extend(("--debug-info", args.debug_info))
+        if args.debug_runtime:
+            build_argv.extend(("--debug-runtime", args.debug_runtime))
+        for mname, mpath in module_sources:
+            build_argv.extend(("--module", mname, mpath))
+        build_argv.extend(native_link_cli_args(args, resolve_paths=True))
+        build_argv.extend(str((project / s).resolve() if not s.is_absolute() else s) for s in sources)
+        rc = build_command(build_argv, prog=prog)
+        if rc != 0:
+            tmp_path.unlink(missing_ok=True)
+            return rc
+        os.replace(tmp_path, cache_path)
+
+    if is_wasi:
+        if runtime == "slipstream":
+            cmd = [env.get("DEW_SLIPSTREAM", "slip"), "run", "--dir=.=.", str(cache_path), *prog_args]
+        elif wasi2:
+            cmd = ["wasmtime", "run", "-W", "multi-memory=y", "--dir=.",
+                   "-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y", str(cache_path), *prog_args]
+        else:
+            cmd = ["wasmtime", "run", "-W", "multi-memory=y", "--dir=.", str(cache_path), *prog_args]
+        return subprocess.run(cmd, env=env).returncode
+
+    return subprocess.run([str(cache_path), *prog_args], env=env).returncode
+
+
+def compile_command(arguments, *, prog="dew compile"):
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Compile Dew source(s) to a raw native ELF object or Wasm module.",
+    )
+    parser.add_argument("-o", "--output", type=Path, help="output file path (default: stdout, or '-' for stdout)")
+    add_target_options(parser)
+    add_compiler_options(parser)
+    parser.add_argument("sources", nargs="*", type=Path, help="source files or @response-files (default: stdin)")
+    args = parser.parse_intermixed_args(arguments)
+
+    try:
+        defines, _ = parse_defines(args.defines, target=args.target, os_name=args.os_name)
+        compiler_flags = build_compiler_flags(args, defines)
+        module_sources = parse_module_specs(args.module_sources)
+        expanded = expand_sources(args.sources) if args.sources else []
+    except ValueError as error:
+        parser.error(str(error))
+
+    compiler = (args.compiler or default_compiler()).resolve()
+    source_args = compiler_source_args(Path.cwd(), expanded, module_sources) if expanded else []
+    cmd = [str(compiler), *compiler_flags, *source_args]
+    if args.output is None or str(args.output) == "-":
+        return subprocess.run(cmd).returncode
+    return _compile_to_file(compiler, compiler_flags, source_args, args.output, cwd=Path.cwd(), env=os.environ.copy())
+
+
+def check_command(arguments, *, prog="dew check"):
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Type-check and analyze Dew source(s) without emitting an output file.",
+    )
+    add_target_options(parser)
+    add_compiler_options(parser)
+    parser.add_argument("sources", nargs="*", type=Path,
+                        help="source files or @response-files (default: discover project sources)")
+    args = parser.parse_intermixed_args(arguments)
+
+    try:
+        defines, _ = parse_defines(args.defines, target=args.target, os_name=args.os_name)
+        compiler_flags = build_compiler_flags(args, defines)
+        module_sources = parse_module_specs(args.module_sources)
+        project, sources = _resolve_sources(args.sources, allow_discovery=True)
+    except ValueError as error:
+        parser.error(str(error))
+
+    compiler = (args.compiler or default_compiler()).resolve()
+    source_args = compiler_source_args(project, sources, module_sources)
+    result = subprocess.run([str(compiler), *compiler_flags, *source_args], cwd=project, stdout=subprocess.DEVNULL)
+    return result.returncode
+
+
 def fmt_command(arguments):
-    root = Path(__file__).resolve().parent
-    native_bin = root / "build" / ("dew-fmt.exe" if os.name == "nt" else "dew-fmt")
+    native_bin = ROOT / "build" / ("dew-fmt.exe" if os.name == "nt" else "dew-fmt")
     if native_bin.exists() and os.access(native_bin, os.X_OK):
         try:
             os.execv(str(native_bin), (str(native_bin), *arguments))
         except OSError as error:
             print(f"dew fmt: {error}", file=sys.stderr)
             return 1
-    # Fallback to the shared Wasm-JS formatter if the native binary is not built yet
-    wasm_fmt = root / "editors" / "vscode" / "server" / "fmt-cli.mjs"
+    wasm_fmt = ROOT / "editors" / "vscode" / "server" / "fmt-cli.mjs"
     if wasm_fmt.exists():
-        result = subprocess.run(["node", str(wasm_fmt), *arguments])
-        return result.returncode
+        return subprocess.run(["node", str(wasm_fmt), *arguments]).returncode
     print("dew fmt: build/dew-fmt is missing; run `just fmt-bin` first.", file=sys.stderr)
     return 1
 
 
-def dump_command(arguments):
-    if not arguments or arguments[0] in ("-h", "--help"):
-        print(
-            "usage: dew dump ir [--stdout | --file PATH] [--no-optimize] [--guards] "
-            "[-D NAME=VALUE ...] [--opt MODE] [--test] [--bench] [--compiler PATH] [SOURCE ...]",
-            file=sys.stdout if arguments else sys.stderr,
+def link_command(arguments, *, prog="dew link"):
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description="Link a pre-compiled Dew object or Wasm module.",
+    )
+    parser.add_argument("object", type=Path, help="compiled .o or .wasm artifact")
+    parser.add_argument("-o", "--output", required=True, type=Path, help="linked output path or stem")
+    add_target_options(parser)
+    parser.add_argument("--compiler", type=Path, help="Dew compiler binary used for runtime compilation")
+    add_native_link_options(parser)
+    parser.add_argument("--esm-import", action="append", default=[], metavar="NAMESPACE[=SPECIFIER]")
+    parser.add_argument("--no-top-level-await", action="store_true")
+    parser.add_argument("--link-module", nargs=2, action="append", default=[], metavar=("NAMESPACE", "FILE"))
+    parser.add_argument("--compiler-host", action="store_true")
+    parser.add_argument("--debugger-host", action="store_true")
+    args = parser.parse_intermixed_args(arguments)
+
+    try:
+        defines, wasi2 = parse_defines(args.defines, target=args.target, os_name=args.os_name)
+    except ValueError as error:
+        parser.error(str(error))
+
+    target = defines.get("target") or native_host_arch()
+    os_name = defines.get("os")
+    compiler = (args.compiler or default_compiler()).resolve()
+    env = tool_environment()
+    base = target.removesuffix("-fp16")
+
+    if base == "wasm32-js":
+        link_args = argparse.Namespace(
+            module=args.object,
+            output=args.output,
+            esm_import=args.esm_import,
+            no_top_level_await=args.no_top_level_await,
+            runtime_dew=compiler,
+            runtime_bootstrap=None,
+            vectors_enabled="true",
+            link_module=args.link_module,
+            lockfile=args.lockfile,
+            wat2wasm=os.environ.get("WAT2WASM", "wat2wasm"),
+            wasm_merge=os.environ.get("WASM_MERGE", "wasm-merge"),
+            wasm_opt=os.environ.get("WASM_OPT", "wasm-opt"),
+            compiler_host=args.compiler_host,
         )
+        link_js(link_args)
+        return 0
+
+    if base in ("wasm32-wasi", "wasm32-unknown"):
+        cmd = [sys.executable, str(ROOT / "scripts" / "link_wasm.py"),
+               str(args.object), str(args.output), "--runtime-dew", str(compiler)]
+        if wasi2:
+            cmd.append("--wasi2")
+        if os_name == "facet":
+            cmd.append("--facet")
+        if args.compiler_host:
+            cmd.append("--compiler-host")
+        if args.lockfile:
+            cmd.extend(("--lockfile", str(args.lockfile)))
+        return subprocess.run(cmd, env=env).returncode
+
+    platform_name = f"{os_name or native_host_os()}-{base}"
+    if platform_name not in NATIVE_FORMATS:
+        parser.error(f"unsupported native platform {platform_name!r}")
+    cmd = [sys.executable, str(ROOT / "scripts" / "link_native.py"), platform_name,
+           str(args.object), str(args.output), "--runtime-dew", str(compiler), *native_link_cli_args(args)]
+    if args.compiler_host:
+        cmd.append("--compiler-host")
+    if args.debugger_host:
+        cmd.append("--debugger-host")
+    return subprocess.run(cmd, env=env).returncode
+
+
+def debug_command(arguments):
+    if arguments[:1] == ["--bundle"]:
+        return subprocess.run([sys.executable, str(ROOT / "scripts" / "build_debug.py"), *arguments[1:]]).returncode
+    debugger = ROOT / "build" / ("ll-dew-b.exe" if os.name == "nt" else "ll-dew-b")
+    if debugger.exists() and os.access(debugger, os.X_OK):
+        os.execv(str(debugger), (str(debugger), *arguments))
+    print("dew debug: build/ll-dew-b is missing; run `just ll-dew-b` first (or pass `--bundle`).", file=sys.stderr)
+    return 1
+
+
+def dump_command(arguments):
+    usage = (
+        "usage: dew dump ir [-o PATH | --stdout | --file PATH] [--no-optimize] [--guards] "
+        "[--target TARGET] [--os OS] [-D NAME=VALUE ...] [--opt MODE] [--test] [--bench] "
+        "[--compiler PATH] [SOURCE ...]"
+    )
+    if not arguments or arguments[0] in ("-h", "--help"):
+        print(usage, file=sys.stdout if arguments else sys.stderr)
         return 0 if arguments else 1
     if arguments[0] != "ir":
         print("dew dump: expected dump ir", file=sys.stderr)
@@ -262,6 +484,8 @@ def dump_command(arguments):
     bench_flag = False
     opt_mode = None
     compiler_path = None
+    target_opt = None
+    os_opt = None
     defines = []
     sources = []
 
@@ -278,10 +502,7 @@ def dump_command(arguments):
             i += 1
             continue
         if arg in ("-h", "--help"):
-            print(
-                "usage: dew dump ir [--stdout | --file PATH] [--no-optimize] [--guards] "
-                "[-D NAME=VALUE ...] [--opt MODE] [--test] [--bench] [--compiler PATH] [SOURCE ...]"
-            )
+            print(usage)
             return 0
         if arg == "--stdout":
             if output_file is not None:
@@ -290,26 +511,29 @@ def dump_command(arguments):
             stdout_flag = True
             i += 1
             continue
-        if arg == "--file" or arg.startswith("--file="):
+        if arg in ("--file", "-o", "--output") or arg.startswith(("--file=", "--output=")):
             if stdout_flag:
                 print("dew dump: --stdout and --file are mutually exclusive", file=sys.stderr)
                 return 1
             if output_file is not None:
                 print("dew dump: --file may only be given once", file=sys.stderr)
                 return 1
-            if arg == "--file":
+            if arg in ("--file", "-o", "--output"):
                 if i + 1 >= len(args) or not args[i + 1]:
-                    print("dew dump: --file expects PATH", file=sys.stderr)
+                    print(f"dew dump: {arg} expects PATH", file=sys.stderr)
                     return 1
-                output_file = Path(args[i + 1])
+                val = args[i + 1]
                 i += 2
             else:
                 val = arg.split("=", 1)[1]
                 if not val:
                     print("dew dump: --file expects PATH", file=sys.stderr)
                     return 1
-                output_file = Path(val)
                 i += 1
+            if val == "-":
+                stdout_flag = True
+            else:
+                output_file = Path(val)
             continue
         if arg == "--no-optimize":
             no_optimize = True
@@ -338,6 +562,28 @@ def dump_command(arguments):
                 opt_mode = arg.split("=", 1)[1]
                 i += 1
             continue
+        if arg == "--target" or arg.startswith("--target="):
+            if arg == "--target":
+                if i + 1 >= len(args):
+                    print("dew dump: --target expects TARGET", file=sys.stderr)
+                    return 1
+                target_opt = args[i + 1]
+                i += 2
+            else:
+                target_opt = arg.split("=", 1)[1]
+                i += 1
+            continue
+        if arg == "--os" or arg.startswith("--os="):
+            if arg == "--os":
+                if i + 1 >= len(args):
+                    print("dew dump: --os expects OS", file=sys.stderr)
+                    return 1
+                os_opt = args[i + 1]
+                i += 2
+            else:
+                os_opt = arg.split("=", 1)[1]
+                i += 1
+            continue
         if arg == "--compiler" or arg.startswith("--compiler="):
             if arg == "--compiler":
                 if i + 1 >= len(args):
@@ -363,13 +609,20 @@ def dump_command(arguments):
         print(f"dew dump: unknown option: {arg}", file=sys.stderr)
         return 1
 
+    try:
+        expanded_sources = expand_sources(sources) if sources else []
+        parsed_defines, _ = parse_defines(defines, target=target_opt, os_name=os_opt)
+    except ValueError as error:
+        print(f"dew dump: {error}", file=sys.stderr)
+        return 1
+
     if output_file is not None and output_file.exists():
         try:
             out_stat = os.stat(output_file)
         except OSError as error:
             print(f"dew dump: cannot inspect output: {error}", file=sys.stderr)
             return 1
-        for src in sources:
+        for src in expanded_sources:
             if src.exists():
                 try:
                     src_stat = os.stat(src)
@@ -381,8 +634,8 @@ def dump_command(arguments):
 
     compiler = (compiler_path or default_compiler()).resolve()
     cmd = [str(compiler), "--dump-ir"]
-    for item in defines:
-        cmd.append(f"-D{item}")
+    for name, value in parsed_defines.items():
+        cmd.append(f"-D{name}={value}")
     if no_optimize:
         cmd.append("--no-optimize")
     if opt_mode is not None:
@@ -393,11 +646,10 @@ def dump_command(arguments):
         cmd.append("--test")
     if bench_flag:
         cmd.append("--bench")
-    cmd.extend(str(s) for s in sources)
+    cmd.extend(str(s) for s in expanded_sources)
 
     if output_file is None:
-        result = subprocess.run(cmd)
-        return result.returncode
+        return subprocess.run(cmd).returncode
 
     result = subprocess.run(cmd, stdout=subprocess.PIPE)
     if result.returncode != 0:
@@ -410,34 +662,86 @@ def dump_command(arguments):
     return 0
 
 
+def print_top_help():
+    parser = argparse.ArgumentParser(
+        prog="dew",
+        usage=(
+            "dew [COMPILER OPTIONS] [SOURCE ...]\n"
+            "       dew build -o OUTPUT [OPTIONS] [SOURCE ...]\n"
+            "       dew run [OPTIONS] [SOURCE ...] [-- ARGS...]\n"
+            "       dew compile [-o OUTPUT] [OPTIONS] [SOURCE ...]\n"
+            "       dew check [OPTIONS] [SOURCE ...]\n"
+            "       dew test [OPTIONS] [SOURCE ...]\n"
+            "       dew bench [OPTIONS] [SOURCE ...]\n"
+            "       dew fmt [--check] [--stdout] [--indent N] [FILE ...]\n"
+            "       dew dump ir [-o PATH | --stdout | --file PATH] [OPTIONS] [SOURCE ...]\n"
+            "       dew link OBJECT -o OUTPUT [OPTIONS]\n"
+            "       dew debug [--bundle ...] [ARGS...]\n"
+            "       dew help [SUBCOMMAND]"
+        ),
+        description="Unified Dewdrop CLI: compile, build, run, check, test, benchmark, format, inspect IR, link, and debug Dew programs.",
+    )
+    parser.print_help()
+
+
 def main():
+    if (sys.platform == "linux"
+            and os.environ.get("DEW_USE_PYTHON_CLI") != "1"
+            and os.environ.get("DEW_NO_NATIVE_CLI") != "1"):
+        native_cli = ROOT / "build" / "dew-cli"
+        if native_cli.is_file() and os.access(native_cli, os.X_OK):
+            os.execv(native_cli, (str(native_cli), *sys.argv[1:]))
+
     arguments = sys.argv[1:]
-    if arguments[:1] == ["test"]:
-        return test_main(arguments[1:], prog="dew test")
-    if arguments[:1] == ["bench"]:
-        return bench_main(arguments[1:], prog="dew bench")
-    if arguments[:1] == ["build"]:
-        return build_command(arguments[1:])
-    if arguments[:1] == ["dump"]:
-        return dump_command(arguments[1:])
-    if arguments[:1] == ["fmt"]:
-        return fmt_command(arguments[1:])
-    if arguments[:1] in (["-h"], ["--help"]):
-        parser = argparse.ArgumentParser(prog="dew", usage="dew [COMPILER OPTIONS] [SOURCE ...]\n"
-                                         "       dew build -o OUTPUT [OPTIONS] SOURCE ...\n"
-                                         "       dew dump ir [--stdout | --file PATH] [--no-optimize] [--guards] [OPTIONS] [SOURCE ...]\n"
-                                         "       dew fmt [--check] [--stdout] [--indent N] [FILE ...]\n"
-                                         "       dew test [OPTIONS] [SOURCE ...]\n"
-                                         "       dew bench [OPTIONS] [SOURCE ...]",
-                                         description="Compile Dew to stdout, build a native binary or wasm-js ESM bundle, disassemble IR, format Dew source, run tests, or run benchmarks.")
-        parser.print_help()
+    cmd = arguments[0] if arguments else None
+
+    if cmd in ("-V", "--version"):
+        print(DEW_VERSION)
         return 0
+    if cmd in ("-h", "--help"):
+        print_top_help()
+        return 0
+    if cmd == "help":
+        sub = arguments[1] if len(arguments) > 1 else None
+        if sub is None:
+            print_top_help()
+            return 0
+        return main_dispatch(sub, ["--help"])
+
+    if cmd in ("build", "run", "compile", "check", "test", "bench", "fmt", "dump", "link", "debug"):
+        return main_dispatch(cmd, arguments[1:])
+
     compiler = default_compiler()
     try:
         os.execv(compiler, (str(compiler), *arguments))
     except OSError as error:
         print(f"dew: {error}", file=sys.stderr)
         return 1
+
+
+def main_dispatch(cmd, rest):
+    if cmd == "build":
+        return build_command(rest)
+    if cmd == "run":
+        return run_command(rest)
+    if cmd == "compile":
+        return compile_command(rest)
+    if cmd == "check":
+        return check_command(rest)
+    if cmd == "test":
+        return test_main(rest, prog="dew test")
+    if cmd == "bench":
+        return bench_main(rest, prog="dew bench")
+    if cmd == "fmt":
+        return fmt_command(rest)
+    if cmd == "dump":
+        return dump_command(rest)
+    if cmd == "link":
+        return link_command(rest)
+    if cmd == "debug":
+        return debug_command(rest)
+    print(f"dew: unknown subcommand {cmd!r}", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

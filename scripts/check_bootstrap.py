@@ -646,7 +646,7 @@ def check_target_flags(directory, compile_source, default_target, native_os):
 
     for flags in (
         ("-Dtarget=",), ("-Dtarget=invalid",), ("-Dtarget=wasm32",), ("-Dtarget=wasm32-fp16",),
-        ("-Dtarget=wasm32-unknown", "-Dtarget=wasm32-wasi"), ("--target=wasm32-wasi",),
+        ("-Dtarget=wasm32-unknown", "-Dtarget=wasm32-wasi"), ("--unknown-option=wasm32-wasi",),
         ("-Dos=",), ("-Dos=darwin",), ("-Dos=facet", "-Dos=unknown", "-Dtarget=wasm32-unknown"),
         ("-Dos=facet", "-Dtarget=wasm32-wasi"), ("-Dos=unknown", "-Dtarget=wasm32-wasi-fp16"),
         ("-Dos=wasi", "-Dtarget=wasm32-unknown"), ("-Dos=linux", "-Dtarget=wasm32-unknown"),
