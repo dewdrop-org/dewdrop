@@ -1,0 +1,2447 @@
+// Pure Dew streaming ELF64 parser and static linker for Linux x86_64, aarch64, riscv64.
+// Designed for minimal peak RSS, zero register spills (<= 6 params per fn), and fast linking:
+//   - Pass 1 streams only ELF headers, section tables, .shstrtab, .symtab, and .strtab
+//     from one object file at a time via rt_fs_pread.
+//   - Pass 2 pre-resolves each object's .symtab once into a compact obj_sym_addrs array
+//     (O(1) array lookup per relocation), streams non-relocated sections in 16 KiB chunks
+//     with zero buffering, and patches relocated sections in-place using stdlib/binbuf.dew.
+// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/binbuf.dew, stdlib/numbers.dew,
+//           stdlib/io.dew, stdlib/fs.dew, stdlib/args.dew, stdlib/path.dew,
+//           stdlib/process.dew, tooling/cli/cli_util.dew.
+
+// ============================================================================
+// Section 1: Low-level streaming file I/O & byte helpers
+// ============================================================================
+
+fn el_open_read(path: Ref<Array<U8>>) -> I64 {
+    rt_fs_open_file(0u32, path, fs_flag_read())
+}
+
+fn el_open_create_rw(path: Ref<Array<U8>>) -> I64 {
+    let flags = fs_flag_read() | fs_flag_write() | fs_flag_create() | fs_flag_truncate();
+    rt_fs_open_file(0u32, path, flags)
+}
+
+fn el_pread_exact(fd: U32, file_off: U64, byte_len: U32, out: Ref<Array<U8>>) -> Bool {
+    binbuf_clear(out);
+    var done = 0u32;
+    while done < byte_len {
+        let rem = byte_len - done;
+        let want = if rem < 16384u32 { rem } else { 16384u32 };
+        let got = rt_fs_pread(fd, out, want, file_off + u64_from_u32(done));
+        if got <= 0 { return false; }
+        done = done + reinterpret::<U32>(got);
+    }
+    true
+}
+
+fn el_pread_append(fd: U32, file_off: U64, byte_len: U32, out: Ref<Array<U8>>) -> Bool {
+    var done = 0u32;
+    while done < byte_len {
+        let rem = byte_len - done;
+        let want = if rem < 16384u32 { rem } else { 16384u32 };
+        let got = rt_fs_pread(fd, out, want, file_off + u64_from_u32(done));
+        if got <= 0 { return false; }
+        done = done + reinterpret::<U32>(got);
+    }
+    true
+}
+
+// Loads [4B sym_sz][symtab][strtab] into a single buffer `io_buf`.
+fn el_load_sym_and_str(fd: U32, sym_off: U64, sym_sz: U32, str_off: U64, str_sz: U32, io_buf: Ref<Array<U8>>) -> Bool {
+    binbuf_clear(io_buf);
+    let _ = binbuf_write_u32_le(io_buf, sym_sz);
+    if sym_sz > 0u32 && !el_pread_append(fd, sym_off, sym_sz, io_buf) { return false; }
+    if str_sz > 0u32 && !el_pread_append(fd, str_off, str_sz, io_buf) { return false; }
+    true
+}
+
+fn el_pwrite_buf(fd: U32, file_off: U64, data: Ref<Array<U8>>, pos_scratch: Ref<Array<U64>>) -> Bool {
+    if data.length == 0u32 { return true; }
+    if rt_fs_seek(fd, reinterpret::<I64>(file_off), 0u32, pos_scratch) < 0 { return false; }
+    rt_fs_write_all(fd, data) == 0
+}
+
+fn el_copy_range(
+    fds: U64,
+    in_off: U64,
+    out_off: U64,
+    byte_len: U64,
+    scratch: Ref<Array<U8>>,
+    pos_scratch: Ref<Array<U64>>
+) -> Bool {
+    if byte_len == 0u64 { return true; }
+    let in_fd = u32_low(fds);
+    let out_fd = u32_high(fds);
+    if rt_fs_seek(out_fd, reinterpret::<I64>(out_off), 0u32, pos_scratch) < 0 { return false; }
+    var done = 0u64;
+    while done < byte_len {
+        let rem = byte_len - done;
+        let want = if rem < 16384u64 { u32_low(rem) } else { 16384u32 };
+        binbuf_clear(scratch);
+        let got = rt_fs_pread(in_fd, scratch, want, in_off + done);
+        if got <= 0 { return false; }
+        if rt_fs_write_all(out_fd, scratch) != 0 { return false; }
+        done = done + u64_from_u32(reinterpret::<U32>(got));
+    }
+    true
+}
+
+fn el_align_up_u64(v: U64, align: U64) -> U64 {
+    if align <= 1u64 { return v; }
+    let mask = align - 1u64;
+    (v + mask) & (0u64 - align)
+}
+
+fn el_cstr_len(tab: Ref<Array<U8>>, off: U32) -> U32 {
+    if off >= tab.length { return 0u32; }
+    var i = off;
+    while i < tab.length && tab[i] != 0u8 {
+        i = i + 1u32;
+    }
+    i - off
+}
+
+fn el_slice_eq_str(buf: Ref<Array<U8>>, off: U32, len: U32, s: String) -> Bool {
+    if s == null || len != s.len { return false; }
+    var i = 0u32;
+    while i < len {
+        if buf[off + i] != s[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn el_slice_starts_with(buf: Ref<Array<U8>>, off: U32, len: U32, prefix: String) -> Bool {
+    if prefix == null || len < prefix.len { return false; }
+    var i = 0u32;
+    while i < prefix.len {
+        if buf[off + i] != prefix[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn el_slices_eq(a: Ref<Array<U8>>, a_off: U32, b: Ref<Array<U8>>, b_off: U32, len: U32) -> Bool {
+    var i = 0u32;
+    while i < len {
+        if a[a_off + i] != b[b_off + i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn el_slices_cmp(pool: Ref<Array<U8>>, a_off: U32, a_len: U32, b_off: U32, b_len: U32) -> I32 {
+    let n = if a_len < b_len { a_len } else { b_len };
+    var i = 0u32;
+    while i < n {
+        let ca = pool[a_off + i];
+        let cb = pool[b_off + i];
+        if ca < cb { return -1; }
+        if ca > cb { return 1; }
+        i = i + 1u32;
+    }
+    if a_len < b_len { -1 } else if a_len > b_len { 1 } else { 0 }
+}
+
+fn el_hash_slice(buf: Ref<Array<U8>>, off: U32, len: U32) -> U32 {
+    var h = 2166136261u32;
+    var i = 0u32;
+    while i < len {
+        h = (h ^ u32_from_u8(buf[off + i])) * 16777619u32;
+        i = i + 1u32;
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+fn el_hash_str(s: String) -> U32 {
+    var h = 2166136261u32;
+    var i = 0u32;
+    while i < s.len {
+        h = (h ^ u32_from_u8(s[i])) * 16777619u32;
+        i = i + 1u32;
+    }
+    if h == 0u32 { 1u32 } else { h }
+}
+
+// ============================================================================
+// Section 2: Compact flat tables
+//   obj_tab: Array<U64>, stride 7:
+//     0: u32_pair(sec_base, shnum)
+//     1: u32_pair(symtab_shndx, strtab_shndx)
+//     2: u32_pair(has_relocs, e_flags)
+//     3: symtab_off, 4: symtab_size, 5: strtab_off, 6: strtab_size
+//
+//   sec_tab: Array<U64>, stride 9:
+//     0: u32_pair(obj_idx, bucket)      // bucket: 0=none,1=.rodata,2=.text.loc,3=.text,4=.data,5=.bss
+//     1: u32_pair(align, rela_count)
+//     2: u32_pair(name_off, name_len)   // temp sh_name/shstrndx before Pass 1B
+//     3: in_file_off, 4: size, 5: rela_off, 6: out_vaddr, 7: out_file_off, 8: sh_flags
+//
+//   sym_tab: Array<U32>, stride 12:
+//     0: name_off, 1: name_len, 2: state (0=weak_undef,1=strong_undef,2=def_weak,3=def_global,4=common,5=abs,6=alias)
+//     3: def_si (or target_gi), 4: info_or_align, 5: wrap_flags, 6: redirect_gi, 7: hash
+//     8: val_lo, 9: val_hi, 10: size_lo, 11: size_hi
+//
+//   ctx_u64: Array<U64>:
+//     0..19: layout summary
+//     20: u32_pair(in_fd, out_fd)
+//     21: u32_pair(machine, oi)
+//     22: u32_pair(sec_base, rela_count)
+//     23: sec_vaddr
+//     24: rela_off
+//     25: got_count
+//     26 + k*2 + 0: u32_pair(got_oi, got_sym_idx)
+//     26 + k*2 + 1: got_resolved_vaddr
+// ============================================================================
+
+fn el_sym_get_val(sym_tab: Ref<Array<U32>>, gi: U32) -> U64 {
+    let b = gi * 12u32;
+    u32_pair(sym_tab[b + 8u32], sym_tab[b + 9u32])
+}
+
+fn el_sym_set_val(sym_tab: Ref<Array<U32>>, gi: U32, v: U64) -> Unit {
+    let b = gi * 12u32;
+    sym_tab[b + 8u32] = u32_low(v);
+    sym_tab[b + 9u32] = u32_high(v);
+}
+
+fn el_sym_get_size(sym_tab: Ref<Array<U32>>, gi: U32) -> U64 {
+    let b = gi * 12u32;
+    u32_pair(sym_tab[b + 10u32], sym_tab[b + 11u32])
+}
+
+fn el_sym_set_size(sym_tab: Ref<Array<U32>>, gi: U32, v: U64) -> Unit {
+    let b = gi * 12u32;
+    sym_tab[b + 10u32] = u32_low(v);
+    sym_tab[b + 11u32] = u32_high(v);
+}
+
+fn el_sym_init_ht(ht: Ref<Array<U32>>, cap: U32) -> Unit {
+    var i = 0u32;
+    while i < cap {
+        ht.push(0u32);
+        i = i + 1u32;
+    }
+}
+
+fn el_sym_rehash(sym_tab: Ref<Array<U32>>, ht: Ref<Array<U32>>) -> Unit {
+    let old_cap = ht.length;
+    let new_cap = old_cap * 2u32;
+    var i = 0u32;
+    while i < old_cap {
+        ht[i] = 0u32;
+        i = i + 1u32;
+    }
+    while ht.length < new_cap {
+        ht.push(0u32);
+    }
+    let mask = new_cap - 1u32;
+    let nsyms = sym_tab.length / 12u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        let h = sym_tab[gi * 12u32 + 7u32];
+        var slot = h & mask;
+        while ht[slot] != 0u32 {
+            slot = (slot + 1u32) & mask;
+        }
+        ht[slot] = gi + 1u32;
+        gi = gi + 1u32;
+    }
+}
+
+fn el_sym_find_slice(
+    name_buf: Ref<Array<U8>>,
+    span: U64,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> U32 {
+    let off = u32_low(span);
+    let len = u32_high(span);
+    let h = el_hash_slice(name_buf, off, len);
+    let mask = ht.length - 1u32;
+    var slot = h & mask;
+    while true {
+        let entry = ht[slot];
+        if entry == 0u32 { return 4294967295u32; }
+        let gi = entry - 1u32;
+        let base = gi * 12u32;
+        if sym_tab[base + 7u32] == h && sym_tab[base + 1u32] == len {
+            if el_slices_eq(pool, sym_tab[base], name_buf, off, len) {
+                return gi;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    4294967295u32
+}
+
+fn el_sym_find_str(
+    name: String,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> U32 {
+    let h = el_hash_str(name);
+    let mask = ht.length - 1u32;
+    var slot = h & mask;
+    while true {
+        let entry = ht[slot];
+        if entry == 0u32 { return 4294967295u32; }
+        let gi = entry - 1u32;
+        let base = gi * 12u32;
+        if sym_tab[base + 7u32] == h && sym_tab[base + 1u32] == name.len {
+            if el_slice_eq_str(pool, sym_tab[base], name.len, name) {
+                return gi;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    4294967295u32
+}
+
+fn el_sym_intern_slice(
+    name_buf: Ref<Array<U8>>,
+    span: U64,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> U32 {
+    let nsyms = sym_tab.length / 12u32;
+    if (nsyms + 1u32) * 2u32 >= ht.length {
+        el_sym_rehash(sym_tab, ht);
+    }
+    let off = u32_low(span);
+    let len = u32_high(span);
+    let h = el_hash_slice(name_buf, off, len);
+    let mask = ht.length - 1u32;
+    var slot = h & mask;
+    while true {
+        let entry = ht[slot];
+        if entry == 0u32 {
+            let p_off = pool.length;
+            var i = 0u32;
+            while i < len {
+                pool.push(name_buf[off + i]);
+                i = i + 1u32;
+            }
+            let gi = sym_tab.length / 12u32;
+            sym_tab.push(p_off);
+            sym_tab.push(len);
+            sym_tab.push(0u32); // state: weak_undef
+            sym_tab.push(0u32); // def_si
+            sym_tab.push(0u32); // info_or_align
+            sym_tab.push(0u32); // wrap_flags
+            sym_tab.push(0u32); // redirect_gi
+            sym_tab.push(h);
+            sym_tab.push(0u32); // val_lo
+            sym_tab.push(0u32); // val_hi
+            sym_tab.push(0u32); // size_lo
+            sym_tab.push(0u32); // size_hi
+            ht[slot] = gi + 1u32;
+            return gi;
+        }
+        let gi = entry - 1u32;
+        let base = gi * 12u32;
+        if sym_tab[base + 7u32] == h && sym_tab[base + 1u32] == len {
+            if el_slices_eq(pool, sym_tab[base], name_buf, off, len) {
+                return gi;
+            }
+        }
+        slot = (slot + 1u32) & mask;
+    }
+    0u32
+}
+
+fn el_ctx_init(ctx: Ref<Array<U64>>) -> Unit {
+    var i = 0u32;
+    while i < 64u32 {
+        ctx.push(0u64);
+        i = i + 1u32;
+    }
+}
+
+fn el_got_register(ctx: Ref<Array<U64>>, oi: U32, sym_idx: U32) -> U32 {
+    let key = u32_pair(oi, sym_idx);
+    let n = u32_low(ctx[25u32]);
+    var i = 0u32;
+    while i < n {
+        if ctx[64u32 + i * 2u32] == key { return i; }
+        i = i + 1u32;
+    }
+    ctx.push(key);
+    ctx.push(0u64);
+    ctx[25u32] = u64_from_u32(n + 1u32);
+    n
+}
+
+fn el_got_find(ctx: Ref<Array<U64>>, oi: U32, sym_idx: U32) -> U32 {
+    let key = u32_pair(oi, sym_idx);
+    let n = u32_low(ctx[25u32]);
+    var i = 0u32;
+    while i < n {
+        if ctx[64u32 + i * 2u32] == key { return i; }
+        i = i + 1u32;
+    }
+    4294967295u32
+}
+
+// ============================================================================
+// Section 3: Streaming object inspector (replaces whole-file ln_inspect_object)
+//   Returns flags: bit 0=tasks, bit 1=uses_tls, bit 2=has_loc,
+//                  bit 3=needs_python_fallback (.dew.debug or .dew.extern),
+//                  bit 4=read_err
+// ============================================================================
+
+// Returns true if `.dew.extern` contains any non-runtime foreign import requiring dew.lock resolution.
+fn el_dew_extern_has_foreign(data: Ref<Array<U8>>, compiler_host: Bool) -> Bool {
+    var pos = 0u32;
+    while pos < data.length {
+        let ns_len = el_cstr_len(data, pos);
+        let sym_pos = pos + ns_len + 1u32;
+        if ns_len == 0u32 || sym_pos >= data.length { return true; }
+        let sym_len = el_cstr_len(data, sym_pos);
+        let next_pos = sym_pos + sym_len + 1u32;
+        if sym_len == 0u32 || next_pos > data.length { return true; }
+        let is_rt = el_slice_eq_str(data, pos, ns_len, "rt");
+        let is_ds = el_slice_starts_with(data, sym_pos, sym_len, "ds_");
+        let is_dh = compiler_host && el_slice_starts_with(data, sym_pos, sym_len, "dh_");
+        if !(is_rt && (is_ds || is_dh)) {
+            return true;
+        }
+        pos = next_pos;
+    }
+    false
+}
+
+// `machine_and_flags`: low 16 bits = e_machine, bit 16 = compiler_host.
+pub fn el_inspect_object_streaming(obj_path: Ref<Array<U8>>, machine_and_flags: U32) -> U32 {
+    let machine = machine_and_flags & 65535u32;
+    let compiler_host = (machine_and_flags & 65536u32) != 0u32;
+    let fd_res = el_open_read(obj_path);
+    if fd_res < 0i64 { return 16u32; }
+    let fd = u32_low(reinterpret::<U64>(fd_res));
+
+    let hdr: Array<U8> = [];
+    if !el_pread_exact(fd, 0u64, 64u32, &hdr) {
+        let _ = rt_fs_close(fd);
+        return 16u32;
+    }
+    if hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
+        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
+        u32_from_u16(binbuf_read_u16_le(&hdr, 16u32)) != 1u32 ||
+        u32_from_u16(binbuf_read_u16_le(&hdr, 18u32)) != machine {
+        let _ = rt_fs_close(fd);
+        return 16u32;
+    }
+
+    let shoff = binbuf_read_u64_le(&hdr, 40u32);
+    let shentsize = u32_from_u16(binbuf_read_u16_le(&hdr, 58u32));
+    let shnum = u32_from_u16(binbuf_read_u16_le(&hdr, 60u32));
+    let shstrndx = u32_from_u16(binbuf_read_u16_le(&hdr, 62u32));
+    if shentsize < 64u32 || shnum == 0u32 || shstrndx >= shnum {
+        let _ = rt_fs_close(fd);
+        return 16u32;
+    }
+
+    let sh_bytes: Array<U8> = [];
+    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
+        let _ = rt_fs_close(fd);
+        return 16u32;
+    }
+
+    let shstr_e = shstrndx * shentsize;
+    let shstr_off = binbuf_read_u64_le(&sh_bytes, shstr_e + 24u32);
+    let shstr_sz = u32_low(binbuf_read_u64_le(&sh_bytes, shstr_e + 32u32));
+    let shstr: Array<U8> = [];
+    if !el_pread_exact(fd, shstr_off, shstr_sz, &shstr) {
+        let _ = rt_fs_close(fd);
+        return 16u32;
+    }
+
+    var out = 0u32;
+    var sym_off = 0u64;
+    var sym_sz = 0u32;
+    var sym_link = 0u32;
+    var ext_off = 0u64;
+    var ext_sz = 0u32;
+    var i = 0u32;
+    while i < shnum {
+        let e = i * shentsize;
+        let name_off = binbuf_read_u32_le(&sh_bytes, e);
+        let sh_type = binbuf_read_u32_le(&sh_bytes, e + 4u32);
+        let nlen = el_cstr_len(&shstr, name_off);
+        if el_slice_eq_str(&shstr, name_off, nlen, ".dew.debug") {
+            out = out | 64u32;
+        }
+        if el_slice_eq_str(&shstr, name_off, nlen, ".dew.extern") {
+            ext_off = binbuf_read_u64_le(&sh_bytes, e + 24u32);
+            ext_sz = u32_low(binbuf_read_u64_le(&sh_bytes, e + 32u32));
+        }
+        if el_slice_starts_with(&shstr, name_off, nlen, ".text.locality.") {
+            out = out | 4u32;
+        }
+        if sh_type == 2u32 { // SHT_SYMTAB
+            sym_off = binbuf_read_u64_le(&sh_bytes, e + 24u32);
+            sym_sz = u32_low(binbuf_read_u64_le(&sh_bytes, e + 32u32));
+            sym_link = binbuf_read_u32_le(&sh_bytes, e + 40u32);
+        }
+        i = i + 1u32;
+    }
+
+    if ext_sz > 0u32 {
+        let ext_data: Array<U8> = [];
+        if !el_pread_exact(fd, ext_off, ext_sz, &ext_data) {
+            let _ = rt_fs_close(fd);
+            return 16u32;
+        }
+        if el_dew_extern_has_foreign(&ext_data, compiler_host) {
+            out = out | 32u32; // handled in pure Dew by link_native.dew
+        }
+    }
+
+    if sym_sz >= 24u32 && sym_link < shnum {
+        let str_e = sym_link * shentsize;
+        let str_off = binbuf_read_u64_le(&sh_bytes, str_e + 24u32);
+        let str_sz = u32_low(binbuf_read_u64_le(&sh_bytes, str_e + 32u32));
+        let strtab: Array<U8> = [];
+        let symtab: Array<U8> = [];
+        if el_pread_exact(fd, str_off, str_sz, &strtab) &&
+            el_pread_exact(fd, sym_off, sym_sz, &symtab) {
+            let nsyms = sym_sz / 24u32;
+            var si = 1u32;
+            while si < nsyms {
+                let so = si * 24u32;
+                let st_shndx = u32_from_u16(binbuf_read_u16_le(&symtab, so + 6u32));
+                if st_shndx == 0u32 {
+                    let st_name = binbuf_read_u32_le(&symtab, so);
+                    let slen = el_cstr_len(&strtab, st_name);
+                    if el_slice_eq_str(&strtab, st_name, slen, "dd_task_spawn") ||
+                        el_slice_eq_str(&strtab, st_name, slen, "dd_task_join") {
+                        out = out | 1u32;
+                    }
+                    if el_slice_starts_with(&strtab, st_name, slen, "ds_tls_") {
+                        out = out | 2u32;
+                    }
+                }
+                si = si + 1u32;
+            }
+        }
+    }
+
+    let _ = rt_fs_close(fd);
+    out
+}
+
+// Reads a single named section from an ELF64 relocatable object via rt_fs_pread.
+pub fn el_read_section_streaming(
+    obj_path: Ref<Array<U8>>,
+    machine: U32,
+    sec_name: String,
+    out: Ref<Array<U8>>
+) -> Bool {
+    let fd_res = el_open_read(obj_path);
+    if fd_res < 0i64 { return false; }
+    let fd = u32_low(reinterpret::<U64>(fd_res));
+
+    let hdr: Array<U8> = [];
+    if !el_pread_exact(fd, 0u64, 64u32, &hdr) ||
+        hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
+        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
+        u32_from_u16(binbuf_read_u16_le(&hdr, 16u32)) != 1u32 ||
+        u32_from_u16(binbuf_read_u16_le(&hdr, 18u32)) != machine {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+
+    let shoff = binbuf_read_u64_le(&hdr, 40u32);
+    let shentsize = u32_from_u16(binbuf_read_u16_le(&hdr, 58u32));
+    let shnum = u32_from_u16(binbuf_read_u16_le(&hdr, 60u32));
+    let shstrndx = u32_from_u16(binbuf_read_u16_le(&hdr, 62u32));
+    if shentsize < 64u32 || shnum == 0u32 || shstrndx >= shnum {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+    let sh_bytes: Array<U8> = [];
+    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+    let shstr_e = shstrndx * shentsize;
+    let shstr_off = binbuf_read_u64_le(&sh_bytes, shstr_e + 24u32);
+    let shstr_sz = u32_low(binbuf_read_u64_le(&sh_bytes, shstr_e + 32u32));
+    let shstr: Array<U8> = [];
+    if !el_pread_exact(fd, shstr_off, shstr_sz, &shstr) {
+        let _ = rt_fs_close(fd);
+        return false;
+    }
+
+    var i = 0u32;
+    while i < shnum {
+        let e = i * shentsize;
+        let name_off = binbuf_read_u32_le(&sh_bytes, e);
+        let nlen = el_cstr_len(&shstr, name_off);
+        if el_slice_eq_str(&shstr, name_off, nlen, sec_name) {
+            let s_off = binbuf_read_u64_le(&sh_bytes, e + 24u32);
+            let s_sz = u32_low(binbuf_read_u64_le(&sh_bytes, e + 32u32));
+            let ok = if s_sz == 0u32 { true } else { el_pread_exact(fd, s_off, s_sz, out) };
+            let _ = rt_fs_close(fd);
+            return ok;
+        }
+        i = i + 1u32;
+    }
+    let _ = rt_fs_close(fd);
+    false
+}
+
+// Streams defined global/weak symbol names from an ELF64 .o into NUL-separated `out_packed`.
+// Returns: 0 = ok (ELF64 ET_REL), 2 = not ET_REL (e.g. .a archive or .so -> use nm), 1 = error.
+pub fn el_elf_defined_globals_streaming(obj_path: Ref<Array<U8>>, out_packed: Ref<Array<U8>>) -> I32 {
+    let fd_res = el_open_read(obj_path);
+    if fd_res < 0i64 { return 1; }
+    let fd = u32_low(reinterpret::<U64>(fd_res));
+
+    let hdr: Array<U8> = [];
+    if !el_pread_exact(fd, 0u64, 64u32, &hdr) {
+        let _ = rt_fs_close(fd);
+        return 1;
+    }
+    if hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
+        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 ||
+        u32_from_u16(binbuf_read_u16_le(&hdr, 16u32)) != 1u32 {
+        let _ = rt_fs_close(fd);
+        return 2;
+    }
+
+    let shoff = binbuf_read_u64_le(&hdr, 40u32);
+    let shentsize = u32_from_u16(binbuf_read_u16_le(&hdr, 58u32));
+    let shnum = u32_from_u16(binbuf_read_u16_le(&hdr, 60u32));
+    if shentsize < 64u32 || shnum == 0u32 {
+        let _ = rt_fs_close(fd);
+        return 2;
+    }
+    let sh_bytes: Array<U8> = [];
+    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
+        let _ = rt_fs_close(fd);
+        return 1;
+    }
+
+    var sym_off = 0u64;
+    var sym_sz = 0u32;
+    var sym_link = 0u32;
+    var i = 0u32;
+    while i < shnum {
+        let e = i * shentsize;
+        if binbuf_read_u32_le(&sh_bytes, e + 4u32) == 2u32 {
+            sym_off = binbuf_read_u64_le(&sh_bytes, e + 24u32);
+            sym_sz = u32_low(binbuf_read_u64_le(&sh_bytes, e + 32u32));
+            sym_link = binbuf_read_u32_le(&sh_bytes, e + 40u32);
+            break;
+        }
+        i = i + 1u32;
+    }
+    if sym_sz < 24u32 || sym_link >= shnum {
+        let _ = rt_fs_close(fd);
+        return 0;
+    }
+    let str_e = sym_link * shentsize;
+    let str_off = binbuf_read_u64_le(&sh_bytes, str_e + 24u32);
+    let str_sz = u32_low(binbuf_read_u64_le(&sh_bytes, str_e + 32u32));
+    let symtab: Array<U8> = [];
+    let strtab: Array<U8> = [];
+    if !el_pread_exact(fd, sym_off, sym_sz, &symtab) || !el_pread_exact(fd, str_off, str_sz, &strtab) {
+        let _ = rt_fs_close(fd);
+        return 1;
+    }
+    let _ = rt_fs_close(fd);
+
+    let nsyms = sym_sz / 24u32;
+    let name_buf: Array<U8> = [];
+    var si = 1u32;
+    while si < nsyms {
+        let off = si * 24u32;
+        let bind = u32_from_u8(symtab[off + 4u32]) >> 4u32;
+        let st_shndx = u32_from_u16(binbuf_read_u16_le(&symtab, off + 6u32));
+        if (bind == 1u32 || bind == 2u32) && st_shndx != 0u32 {
+            let st_name = binbuf_read_u32_le(&symtab, off);
+            let nlen = el_cstr_len(&strtab, st_name);
+            if nlen > 0u32 {
+                binbuf_clear(&name_buf);
+                let _ = cli_buf_append_slice(&name_buf, &strtab, st_name, st_name + nlen);
+                cli_pack_push_bytes(out_packed, &name_buf);
+            }
+        }
+        si = si + 1u32;
+    }
+    0
+}
+
+// ============================================================================
+// Section 4: Pass 1 - Streaming object scan (headers, sections, symtab, RV GOT)
+// ============================================================================
+
+fn el_debug_bucket_for_name(shstr: Ref<Array<U8>>, off: U32, len: U32) -> U32 {
+    if el_slice_eq_str(shstr, off, len, ".debug_abbrev") { return 6u32; }
+    if el_slice_eq_str(shstr, off, len, ".debug_info") { return 7u32; }
+    if el_slice_eq_str(shstr, off, len, ".debug_line") { return 8u32; }
+    if el_slice_eq_str(shstr, off, len, ".debug_loclists") { return 9u32; }
+    if el_slice_eq_str(shstr, off, len, ".debug_rnglists") { return 10u32; }
+    if el_slice_eq_str(shstr, off, len, ".debug_frame") { return 11u32; }
+    if el_slice_eq_str(shstr, off, len, ".debug_dew_sources") { return 12u32; }
+    if el_slice_eq_str(shstr, off, len, ".debug_dew_types") { return 13u32; }
+    0u32
+}
+
+fn el_debug_bucket_name(bkt: U32) -> String {
+    if bkt == 6u32 { return ".debug_abbrev"; }
+    if bkt == 7u32 { return ".debug_info"; }
+    if bkt == 8u32 { return ".debug_line"; }
+    if bkt == 9u32 { return ".debug_loclists"; }
+    if bkt == 10u32 { return ".debug_rnglists"; }
+    if bkt == 11u32 { return ".debug_frame"; }
+    if bkt == 12u32 { return ".debug_dew_sources"; }
+    if bkt == 13u32 { return ".debug_dew_types"; }
+    ""
+}
+
+fn el_scan_headers(
+    obj_path: Ref<Array<U8>>,
+    machine_and_oi: U64,
+    obj_tab: Ref<Array<U64>>,
+    sec_tab: Ref<Array<U64>>
+) -> I32 {
+    let machine = u32_low(machine_and_oi);
+    let oi = u32_high(machine_and_oi);
+    let fd_res = el_open_read(obj_path);
+    if fd_res < 0i64 {
+        cli_write_stderr_str("dew link: cannot open object: ");
+        cli_write_stderr(obj_path);
+        cli_write_stderr_str("\n");
+        return 1;
+    }
+    let fd = u32_low(reinterpret::<U64>(fd_res));
+
+    let hdr: Array<U8> = [];
+    if !el_pread_exact(fd, 0u64, 64u32, &hdr) {
+        let _ = rt_fs_close(fd);
+        return 1;
+    }
+    // Ar archive ("!<arch>\n") -> fallback to lld.
+    if hdr[0u32] == 33u8 && hdr[1u32] == 60u8 && hdr[2u32] == 97u8 && hdr[3u32] == 114u8 {
+        let _ = rt_fs_close(fd);
+        return 2;
+    }
+    if hdr[0u32] != 127u8 || hdr[1u32] != 69u8 || hdr[2u32] != 76u8 || hdr[3u32] != 70u8 ||
+        hdr[4u32] != 2u8 || hdr[5u32] != 1u8 {
+        let _ = rt_fs_close(fd);
+        cli_write_stderr_str("dew link: invalid ELF64 header: ");
+        cli_write_stderr(obj_path);
+        cli_write_stderr_str("\n");
+        return 1;
+    }
+    let e_type = u32_from_u16(binbuf_read_u16_le(&hdr, 16u32));
+    let e_mach = u32_from_u16(binbuf_read_u16_le(&hdr, 18u32));
+    let e_flags = binbuf_read_u32_le(&hdr, 48u32);
+    if e_type != 1u32 || e_mach != machine {
+        let _ = rt_fs_close(fd);
+        return 2;
+    }
+
+    let shoff = binbuf_read_u64_le(&hdr, 40u32);
+    let shentsize = u32_from_u16(binbuf_read_u16_le(&hdr, 58u32));
+    let shnum = u32_from_u16(binbuf_read_u16_le(&hdr, 60u32));
+    let shstrndx = u32_from_u16(binbuf_read_u16_le(&hdr, 62u32));
+    if shnum == 0u32 || shentsize < 64u32 || shstrndx >= shnum || shstrndx == 65535u32 {
+        let _ = rt_fs_close(fd);
+        return 2;
+    }
+
+    let sh_bytes: Array<U8> = [];
+    if !el_pread_exact(fd, shoff, shnum * shentsize, &sh_bytes) {
+        let _ = rt_fs_close(fd);
+        return 1;
+    }
+
+    let shstr_e = shstrndx * shentsize;
+    let shstr_off = binbuf_read_u64_le(&sh_bytes, shstr_e + 24u32);
+    let shstr_sz = u32_low(binbuf_read_u64_le(&sh_bytes, shstr_e + 32u32));
+    let shstr: Array<U8> = [];
+    if shstr_sz > 0u32 {
+        if !el_pread_exact(fd, shstr_off, shstr_sz, &shstr) {
+            let _ = rt_fs_close(fd);
+            return 1;
+        }
+    }
+
+    let sec_base = sec_tab.length / 9u32;
+    let ob = oi * 7u32;
+    obj_tab.push(u32_pair(sec_base, shnum));
+    obj_tab.push(0u64); // symtab_shndx | strtab_shndx
+    obj_tab.push(u32_pair(0u32, e_flags)); // has_relocs | e_flags
+    obj_tab.push(0u64); // symtab_off
+    obj_tab.push(0u64); // symtab_size
+    obj_tab.push(0u64); // strtab_off
+    obj_tab.push(0u64); // strtab_size
+
+    var si_local = 0u32;
+    while si_local < shnum {
+        let e = si_local * shentsize;
+        let sh_name = binbuf_read_u32_le(&sh_bytes, e);
+        let sh_type = binbuf_read_u32_le(&sh_bytes, e + 4u32);
+        let sh_flags = binbuf_read_u64_le(&sh_bytes, e + 8u32);
+        let sh_off = binbuf_read_u64_le(&sh_bytes, e + 24u32);
+        let sh_size = binbuf_read_u64_le(&sh_bytes, e + 32u32);
+        let sh_link = binbuf_read_u32_le(&sh_bytes, e + 40u32);
+        let sh_align = binbuf_read_u64_le(&sh_bytes, e + 48u32);
+
+        if sh_type == 17u32 { // SHT_GROUP -> fallback
+            let _ = rt_fs_close(fd);
+            return 2;
+        }
+        if sh_type == 2u32 { // SHT_SYMTAB
+            obj_tab[ob + 1u32] = u32_pair(si_local, sh_link);
+            obj_tab[ob + 3u32] = sh_off;
+            obj_tab[ob + 4u32] = sh_size;
+            if sh_link < shnum {
+                let le = sh_link * shentsize;
+                obj_tab[ob + 5u32] = binbuf_read_u64_le(&sh_bytes, le + 24u32);
+                obj_tab[ob + 6u32] = binbuf_read_u64_le(&sh_bytes, le + 32u32);
+            }
+        }
+
+        var bucket = 0u32;
+        if (sh_flags & 2147483648u64) != 0u64 {
+            // SHF_EXCLUDE (e.g. materialized .dew.debug) -> never emit
+            bucket = 0u32;
+        } else if (sh_flags & 2u64) != 0u64 { // SHF_ALLOC
+            if (sh_flags & 1024u64) != 0u64 { // SHF_TLS -> fallback
+                let _ = rt_fs_close(fd);
+                return 2;
+            }
+            if sh_type == 8u32 {
+                bucket = 5u32; // .bss
+            } else if (sh_flags & 4u64) != 0u64 {
+                bucket = 3u32; // .text
+            } else if (sh_flags & 1u64) != 0u64 {
+                bucket = 4u32; // .data
+            } else {
+                let nlen = if sh_name < shstr.length { el_cstr_len(&shstr, sh_name) } else { 0u32 };
+                if el_slice_eq_str(&shstr, sh_name, nlen, ".eh_frame") {
+                    bucket = 14u32;
+                } else {
+                    bucket = 1u32; // .rodata
+                }
+            }
+        } else if sh_type == 1u32 && sh_size > 0u64 && sh_name < shstr.length {
+            let nlen = el_cstr_len(&shstr, sh_name);
+            bucket = el_debug_bucket_for_name(&shstr, sh_name, nlen);
+        }
+
+        let align_u32 = if sh_align == 0u64 { 1u32 } else { u32_low(sh_align) };
+        sec_tab.push(u32_pair(oi, bucket));
+        sec_tab.push(u32_pair(align_u32, 0u32));
+        sec_tab.push(u32_pair(sh_name, 0u32));
+        sec_tab.push(sh_off);
+        sec_tab.push(sh_size);
+        sec_tab.push(0u64); // rela_off
+        sec_tab.push(0u64); // out_vaddr
+        sec_tab.push(0u64); // out_file_off
+        sec_tab.push(sh_flags);
+        si_local = si_local + 1u32;
+    }
+
+    si_local = 0u32;
+    while si_local < shnum {
+        let e = si_local * shentsize;
+        let sh_type = binbuf_read_u32_le(&sh_bytes, e + 4u32);
+        if sh_type == 9u32 { // SHT_REL -> fallback
+            let _ = rt_fs_close(fd);
+            return 2;
+        }
+        if sh_type == 4u32 { // SHT_RELA
+            let target = binbuf_read_u32_le(&sh_bytes, e + 44u32);
+            let r_off = binbuf_read_u64_le(&sh_bytes, e + 24u32);
+            let r_sz = binbuf_read_u64_le(&sh_bytes, e + 32u32);
+            if target < shnum {
+                let tsi = sec_base + target;
+                let tb = tsi * 9u32;
+                if u32_high(sec_tab[tb]) != 0u32 && r_sz > 0u64 {
+                    if u32_high(sec_tab[tb + 1u32]) != 0u32 {
+                        let _ = rt_fs_close(fd);
+                        return 2;
+                    }
+                    let al = u32_low(sec_tab[tb + 1u32]);
+                    sec_tab[tb + 1u32] = u32_pair(al, u32_low(r_sz / 24u64));
+                    sec_tab[tb + 5u32] = r_off;
+                    obj_tab[ob + 2u32] = u32_pair(1u32, e_flags);
+                }
+            }
+        }
+        si_local = si_local + 1u32;
+    }
+
+    // Stash shstrndx in unused section 0's name_len slot.
+    sec_tab[sec_base * 9u32 + 2u32] = u32_pair(0u32, shstrndx);
+    let _ = rt_fs_close(fd);
+    0
+}
+
+fn el_scan_locality_names(
+    fd: U32,
+    obj_info: U64,
+    sec_tab: Ref<Array<U64>>,
+    pool: Ref<Array<U8>>
+) -> Unit {
+    let sec_base = u32_low(obj_info);
+    let shnum = u32_high(obj_info);
+    let shstrndx = u32_high(sec_tab[sec_base * 9u32 + 2u32]);
+    let shstr_b = (sec_base + shstrndx) * 9u32;
+    let shstr_off = sec_tab[shstr_b + 3u32];
+    let shstr_sz = u32_low(sec_tab[shstr_b + 4u32]);
+    if shstr_sz == 0u32 { return; }
+
+    let shstr: Array<U8> = [];
+    if !el_pread_exact(fd, shstr_off, shstr_sz, &shstr) { return; }
+    var k = 1u32;
+    while k < shnum {
+        let sb = (sec_base + k) * 9u32;
+        if u32_high(sec_tab[sb]) == 3u32 {
+            let sh_name = u32_low(sec_tab[sb + 2u32]);
+            let nlen = el_cstr_len(&shstr, sh_name);
+            if el_slice_starts_with(&shstr, sh_name, nlen, ".text.locality.") {
+                let oi = u32_low(sec_tab[sb]);
+                sec_tab[sb] = u32_pair(oi, 2u32); // promote to bucket 2
+                let p_off = pool.length;
+                var j = 0u32;
+                while j < nlen {
+                    pool.push(shstr[sh_name + j]);
+                    j = j + 1u32;
+                }
+                sec_tab[sb + 2u32] = u32_pair(p_off, nlen);
+            }
+        }
+        k = k + 1u32;
+    }
+}
+
+fn el_ingest_symtab(
+    io_buf: Ref<Array<U8>>,
+    obj_info: U64,
+    sec_tab: Ref<Array<U64>>,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> I32 {
+    let sec_base = u32_low(obj_info);
+    let shnum = u32_high(obj_info);
+    let sym_sz = binbuf_read_u32_le(io_buf, 0u32);
+    let sym_base = 4u32;
+    let str_base = 4u32 + sym_sz;
+    let nsyms = sym_sz / 24u32;
+
+    var i = 1u32;
+    while i < nsyms {
+        let off = sym_base + i * 24u32;
+        let st_info = io_buf[off + 4u32];
+        let bind = u32_from_u8(st_info) >> 4u32;
+        if bind == 1u32 || bind == 2u32 {
+            let st_name = binbuf_read_u32_le(io_buf, off);
+            let abs_name = str_base + st_name;
+            let nlen = el_cstr_len(io_buf, abs_name);
+            if nlen > 0u32 {
+                let st_shndx = u32_from_u16(binbuf_read_u16_le(io_buf, off + 6u32));
+                let st_val = binbuf_read_u64_le(io_buf, off + 8u32);
+                let st_size = binbuf_read_u64_le(io_buf, off + 16u32);
+                if st_shndx == 65535u32 { return 2; }
+
+                let gi = el_sym_intern_slice(io_buf, u32_pair(abs_name, nlen), pool, sym_tab, ht);
+                let gb = gi * 12u32;
+                let cur_state = sym_tab[gb + 2u32];
+
+                if st_shndx == 0u32 { // SHN_UNDEF
+                    if bind == 1u32 && cur_state == 0u32 {
+                        sym_tab[gb + 2u32] = 1u32;
+                    }
+                } else if st_shndx == 65521u32 { // SHN_ABS
+                    if cur_state < 3u32 || (bind == 1u32 && cur_state == 2u32) {
+                        sym_tab[gb + 2u32] = 5u32;
+                        sym_tab[gb + 4u32] = u32_from_u8(st_info);
+                        el_sym_set_val(sym_tab, gi, st_val);
+                        el_sym_set_size(sym_tab, gi, st_size);
+                    }
+                } else if st_shndx == 65522u32 { // SHN_COMMON
+                    if cur_state < 2u32 {
+                        sym_tab[gb + 2u32] = 4u32;
+                        sym_tab[gb + 4u32] = if st_val == 0u64 { 1u32 } else { u32_low(st_val) };
+                        el_sym_set_size(sym_tab, gi, st_size);
+                    } else if cur_state == 4u32 {
+                        if st_size > el_sym_get_size(sym_tab, gi) {
+                            el_sym_set_size(sym_tab, gi, st_size);
+                        }
+                        if u32_low(st_val) > sym_tab[gb + 4u32] {
+                            sym_tab[gb + 4u32] = u32_low(st_val);
+                        }
+                    }
+                } else if st_shndx < shnum {
+                    let si = sec_base + st_shndx;
+                    if u32_high(sec_tab[si * 9u32]) != 0u32 {
+                        let new_state = if bind == 1u32 { 3u32 } else { 2u32 };
+                        let replace = cur_state < 2u32 || cur_state == 4u32 ||
+                            (cur_state == 2u32 && new_state == 3u32);
+                        if replace {
+                            sym_tab[gb + 2u32] = new_state;
+                            sym_tab[gb + 3u32] = si;
+                            sym_tab[gb + 4u32] = u32_from_u8(st_info);
+                            el_sym_set_val(sym_tab, gi, st_val);
+                            el_sym_set_size(sym_tab, gi, st_size);
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u32;
+    }
+    0
+}
+
+fn el_scan_rv_got_obj(
+    fd: U32,
+    oi: U32,
+    obj_info: U64,
+    sec_tab: Ref<Array<U64>>,
+    ctx: Ref<Array<U64>>
+) -> Bool {
+    let sec_base = u32_low(obj_info);
+    let shnum = u32_high(obj_info);
+    let chunk: Array<U8> = [];
+    var k = 1u32;
+    while k < shnum {
+        let sb = (sec_base + k) * 9u32;
+        let rcnt = u32_high(sec_tab[sb + 1u32]);
+        if rcnt > 0u32 {
+            let roff = sec_tab[sb + 5u32];
+            var done = 0u32;
+            while done < rcnt {
+                let rem = rcnt - done;
+                let batch = if rem < 512u32 { rem } else { 512u32 };
+                if !el_pread_exact(fd, roff + u64_from_u32(done) * 24u64, batch * 24u32, &chunk) {
+                    return false;
+                }
+                var j = 0u32;
+                while j < batch {
+                    let r_info = binbuf_read_u64_le(&chunk, j * 24u32 + 8u32);
+                    if u32_low(r_info) == 20u32 { // R_RISCV_GOT_HI20
+                        let _ = el_got_register(ctx, oi, u32_high(r_info));
+                    }
+                    j = j + 1u32;
+                }
+                done = done + batch;
+            }
+        }
+        k = k + 1u32;
+    }
+    true
+}
+
+fn el_scan_object_body(
+    obj_path: Ref<Array<U8>>,
+    sec_tab: Ref<Array<U64>>,
+    ctx: Ref<Array<U64>>,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> I32 {
+    let machine = u32_low(ctx[21u32]);
+    let oi = u32_high(ctx[21u32]);
+    let obj_info = ctx[26u32];
+    let has_relocs = ctx[27u32] != 0u64;
+    let sym_off = ctx[28u32];
+    let sym_sz = u32_low(ctx[29u32]);
+    let str_off = ctx[30u32];
+    let str_sz = u32_low(ctx[31u32]);
+
+    let fd_res = el_open_read(obj_path);
+    if fd_res < 0i64 { return 1; }
+    let fd = u32_low(reinterpret::<U64>(fd_res));
+
+    el_scan_locality_names(fd, obj_info, sec_tab, pool);
+
+    if sym_sz >= 24u32 && str_sz > 0u32 {
+        let io_buf: Array<U8> = [];
+        if !el_load_sym_and_str(fd, sym_off, sym_sz, str_off, str_sz, &io_buf) {
+            let _ = rt_fs_close(fd);
+            return 1;
+        }
+        let rc = el_ingest_symtab(&io_buf, obj_info, sec_tab, pool, sym_tab, ht);
+        if rc != 0 {
+            let _ = rt_fs_close(fd);
+            return rc;
+        }
+    }
+
+    if machine == 243u32 && has_relocs {
+        if !el_scan_rv_got_obj(fd, oi, obj_info, sec_tab, ctx) {
+            let _ = rt_fs_close(fd);
+            return 1;
+        }
+    }
+
+    let _ = rt_fs_close(fd);
+    0
+}
+
+// ============================================================================
+// Section 5: --defsym, --wrap, symbol verification, locality sort, layout
+// ============================================================================
+
+fn el_apply_link_opts(
+    opts_packed: Ref<Array<U8>>,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>,
+    ctx: Ref<Array<U64>>
+) -> Unit {
+    let n = cli_pack_count(opts_packed);
+    let item: Array<U8> = [];
+    let tmp_name: Array<U8> = [];
+    var i = 0u32;
+    while i < n {
+        binbuf_clear(&item);
+        if cli_pack_get(opts_packed, i, &item) && item.length > 2u32 && item[1u32] == 58u8 {
+            let tag = item[0u32];
+            if tag == 73u8 { // I:1 -> emit .note.gnu.build-id (SHA-1)
+                if item[2u32] == 49u8 { ctx[32u32] = 1u64; }
+            } else if tag == 68u8 { // D:NAME=TARGET
+                let eq = cli_buf_find_byte(&item, 61u8, 2u32);
+                if eq > 2u32 && eq + 1u32 < item.length {
+                    let gi_alias = el_sym_intern_slice(&item, u32_pair(2u32, eq - 2u32), pool, sym_tab, ht);
+                    let gi_target = el_sym_intern_slice(
+                        &item,
+                        u32_pair(eq + 1u32, item.length - (eq + 1u32)),
+                        pool,
+                        sym_tab,
+                        ht
+                    );
+                    sym_tab[gi_alias * 12u32 + 2u32] = 6u32;
+                    sym_tab[gi_alias * 12u32 + 3u32] = gi_target;
+                }
+            } else if tag == 87u8 { // W:SYM
+                let sym_len = item.length - 2u32;
+                let gi_sym = el_sym_intern_slice(&item, u32_pair(2u32, sym_len), pool, sym_tab, ht);
+
+                binbuf_clear(&tmp_name);
+                let _ = binbuf_write_str(&tmp_name, "__wrap_");
+                let _ = cli_buf_append_slice(&tmp_name, &item, 2u32, item.length);
+                let gi_wrap = el_sym_intern_slice(&tmp_name, u32_pair(0u32, tmp_name.length), pool, sym_tab, ht);
+
+                binbuf_clear(&tmp_name);
+                let _ = binbuf_write_str(&tmp_name, "__real_");
+                let _ = cli_buf_append_slice(&tmp_name, &item, 2u32, item.length);
+                let gi_real = el_sym_intern_slice(&tmp_name, u32_pair(0u32, tmp_name.length), pool, sym_tab, ht);
+
+                sym_tab[gi_sym * 12u32 + 5u32] = 1u32;
+                sym_tab[gi_sym * 12u32 + 6u32] = gi_wrap;
+                sym_tab[gi_real * 12u32 + 5u32] = 2u32;
+                sym_tab[gi_real * 12u32 + 6u32] = gi_sym;
+            }
+        }
+        i = i + 1u32;
+    }
+}
+
+fn el_sym_is_defined(sym_tab: Ref<Array<U32>>, gi: U32) -> Bool {
+    var cur = gi;
+    var depth = 0u32;
+    while depth < 8u32 {
+        let st = sym_tab[cur * 12u32 + 2u32];
+        if st == 6u32 {
+            cur = sym_tab[cur * 12u32 + 3u32];
+            depth = depth + 1u32;
+        } else {
+            return st >= 2u32;
+        }
+    }
+    false
+}
+
+fn el_check_undefined(machine: U32, pool: Ref<Array<U8>>, sym_tab: Ref<Array<U32>>) -> Bool {
+    let nsyms = sym_tab.length / 12u32;
+    let msg: Array<U8> = [];
+    var ok = true;
+    var missing = 0u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        let base = gi * 12u32;
+        let st = sym_tab[base + 2u32];
+        let wf = sym_tab[base + 5u32];
+        if st == 1u32 {
+            var target = gi;
+            if wf != 0u32 { target = sym_tab[base + 6u32]; }
+            if !el_sym_is_defined(sym_tab, target) {
+                let is_rv_gp = machine == 243u32 &&
+                    el_slice_eq_str(pool, sym_tab[base], sym_tab[base + 1u32], "__global_pointer$");
+                if !is_rv_gp {
+                    if missing < 16u32 {
+                        cli_write_stderr_str("dew link: undefined symbol: ");
+                        binbuf_clear(&msg);
+                        let _ = cli_buf_append_slice(&msg, pool, sym_tab[base], sym_tab[base] + sym_tab[base + 1u32]);
+                        msg.push(10u8);
+                        cli_write_stderr(&msg);
+                    }
+                    missing = missing + 1u32;
+                    ok = false;
+                }
+            }
+        }
+        gi = gi + 1u32;
+    }
+    ok
+}
+
+fn el_sort_locality(loc_list: Ref<Array<U32>>, sec_tab: Ref<Array<U64>>, pool: Ref<Array<U8>>) -> Unit {
+    var i = 1u32;
+    while i < loc_list.length {
+        let key = loc_list[i];
+        let k_span = sec_tab[key * 9u32 + 2u32];
+        let k_off = u32_low(k_span);
+        let k_len = u32_high(k_span);
+        var j = i;
+        while j > 0u32 {
+            let prev = loc_list[j - 1u32];
+            let p_span = sec_tab[prev * 9u32 + 2u32];
+            if el_slices_cmp(pool, u32_low(p_span), u32_high(p_span), k_off, k_len) <= 0 { break; }
+            loc_list[j] = prev;
+            j = j - 1u32;
+        }
+        loc_list[j] = key;
+        i = i + 1u32;
+    }
+}
+
+fn el_compute_layout(
+    machine: U32,
+    sec_tab: Ref<Array<U64>>,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ctx: Ref<Array<U64>>
+) -> Unit {
+    let page_size = if machine == 183u32 { 65536u64 } else { 4096u64 };
+    let base_vaddr = 2097152u64; // 0x200000
+    let want_build_id = ctx[32u32] != 0u64;
+    let hdr_end = if want_build_id { 344u64 } else { 288u64 }; // 64B ELF hdr + (5 or 4)*56B PHDRs
+    let nsecs = sec_tab.length / 9u32;
+    let got_count = u32_low(ctx[25u32]);
+
+    // 1. RO segment: headers + optional .note.gnu.build-id + bucket 1 (.rodata) + optional bucket 14 (.eh_frame)
+    var cur_off = hdr_end;
+    var build_id_off = 0u64;
+    var build_id_vaddr = 0u64;
+    if want_build_id {
+        cur_off = el_align_up_u64(cur_off, 4u64);
+        build_id_off = cur_off;
+        build_id_vaddr = base_vaddr + cur_off;
+        cur_off = cur_off + 36u64;
+    }
+    cur_off = el_align_up_u64(cur_off, 16u64);
+    let rodata_off = cur_off;
+    let rodata_vaddr = base_vaddr + cur_off;
+    var si = 0u32;
+    while si < nsecs {
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == 1u32 {
+            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+            let sz = sec_tab[sb + 4u32];
+            cur_off = el_align_up_u64(cur_off, al);
+            sec_tab[sb + 6u32] = base_vaddr + cur_off;
+            sec_tab[sb + 7u32] = cur_off;
+            cur_off = cur_off + sz;
+        }
+        si = si + 1u32;
+    }
+    let rodata_sz = cur_off - rodata_off;
+
+    var eh_off = 0u64;
+    var eh_vaddr = 0u64;
+    var eh_sz = 0u64;
+    var has_eh = false;
+    si = 0u32;
+    while si < nsecs {
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == 14u32 && sec_tab[sb + 4u32] > 0u64 {
+            if !has_eh {
+                cur_off = el_align_up_u64(cur_off, 8u64);
+                eh_off = cur_off;
+                eh_vaddr = base_vaddr + cur_off;
+                has_eh = true;
+            }
+            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+            let sz = sec_tab[sb + 4u32];
+            cur_off = el_align_up_u64(cur_off, al);
+            sec_tab[sb + 6u32] = base_vaddr + cur_off;
+            sec_tab[sb + 7u32] = cur_off;
+            cur_off = cur_off + sz;
+        }
+        si = si + 1u32;
+    }
+    if has_eh {
+        cur_off = cur_off + 4u64; // standard 4-byte zero CIE terminator
+        eh_sz = cur_off - eh_off;
+    }
+    let ro_filesz = cur_off;
+
+    // 2. RX segment: sorted bucket 2 (.text.locality.*) + bucket 3 (.text*)
+    cur_off = el_align_up_u64(cur_off, page_size);
+    let rx_off = cur_off;
+    let rx_vaddr = base_vaddr + cur_off;
+
+    let loc_list: Array<U32> = [];
+    si = 0u32;
+    while si < nsecs {
+        if u32_high(sec_tab[si * 9u32]) == 2u32 { loc_list.push(si); }
+        si = si + 1u32;
+    }
+    if loc_list.length > 1u32 { el_sort_locality(&loc_list, sec_tab, pool); }
+
+    var li = 0u32;
+    while li < loc_list.length {
+        let sb = loc_list[li] * 9u32;
+        let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+        let sz = sec_tab[sb + 4u32];
+        cur_off = el_align_up_u64(cur_off, al);
+        sec_tab[sb + 6u32] = base_vaddr + cur_off;
+        sec_tab[sb + 7u32] = cur_off;
+        cur_off = cur_off + sz;
+        li = li + 1u32;
+    }
+    si = 0u32;
+    while si < nsecs {
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == 3u32 {
+            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+            let sz = sec_tab[sb + 4u32];
+            cur_off = el_align_up_u64(cur_off, al);
+            sec_tab[sb + 6u32] = base_vaddr + cur_off;
+            sec_tab[sb + 7u32] = cur_off;
+            cur_off = cur_off + sz;
+        }
+        si = si + 1u32;
+    }
+    let rx_filesz = cur_off - rx_off;
+
+    // 3. RW segment: bucket 4 (.data) + .got + bucket 5 (.bss) + SHN_COMMON
+    cur_off = el_align_up_u64(cur_off, page_size);
+    let rw_off = cur_off;
+    let rw_vaddr = base_vaddr + cur_off;
+    si = 0u32;
+    while si < nsecs {
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == 4u32 {
+            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+            let sz = sec_tab[sb + 4u32];
+            cur_off = el_align_up_u64(cur_off, al);
+            sec_tab[sb + 6u32] = base_vaddr + cur_off;
+            sec_tab[sb + 7u32] = cur_off;
+            cur_off = cur_off + sz;
+        }
+        si = si + 1u32;
+    }
+    var got_off = cur_off;
+    var got_vaddr = base_vaddr + cur_off;
+    if got_count > 0u32 {
+        cur_off = el_align_up_u64(cur_off, 8u64);
+        got_off = cur_off;
+        got_vaddr = base_vaddr + cur_off;
+        cur_off = cur_off + u64_from_u32(got_count) * 8u64;
+    }
+    let rw_filesz = cur_off - rw_off;
+
+    var bss_vaddr = base_vaddr + cur_off;
+    var cur_mem = bss_vaddr;
+    var first_bss = true;
+    si = 0u32;
+    while si < nsecs {
+        let sb = si * 9u32;
+        if u32_high(sec_tab[sb]) == 5u32 {
+            let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+            let sz = sec_tab[sb + 4u32];
+            cur_mem = el_align_up_u64(cur_mem, al);
+            if first_bss { bss_vaddr = cur_mem; first_bss = false; }
+            sec_tab[sb + 6u32] = cur_mem;
+            sec_tab[sb + 7u32] = cur_off;
+            cur_mem = cur_mem + sz;
+        }
+        si = si + 1u32;
+    }
+
+    // Finalize symbol virtual addresses and place SHN_COMMON symbols into .bss.
+    let nsyms = sym_tab.length / 12u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        let base = gi * 12u32;
+        let st = sym_tab[base + 2u32];
+        if st == 2u32 || st == 3u32 {
+            let def_si = sym_tab[base + 3u32];
+            el_sym_set_val(sym_tab, gi, sec_tab[def_si * 9u32 + 6u32] + el_sym_get_val(sym_tab, gi));
+        } else if st == 4u32 {
+            let al = u64_from_u32(sym_tab[base + 4u32]);
+            let sz = el_sym_get_size(sym_tab, gi);
+            cur_mem = el_align_up_u64(cur_mem, if al == 0u64 { 1u64 } else { al });
+            if first_bss { bss_vaddr = cur_mem; first_bss = false; }
+            el_sym_set_val(sym_tab, gi, cur_mem);
+            cur_mem = cur_mem + sz;
+        }
+        gi = gi + 1u32;
+    }
+
+    // Resolve --defsym aliases now that target vaddrs are finalized.
+    gi = 0u32;
+    while gi < nsyms {
+        let base = gi * 12u32;
+        if sym_tab[base + 2u32] == 6u32 {
+            var cur = sym_tab[base + 3u32];
+            var d = 0u32;
+            while d < 8u32 && sym_tab[cur * 12u32 + 2u32] == 6u32 {
+                cur = sym_tab[cur * 12u32 + 3u32];
+                d = d + 1u32;
+            }
+            el_sym_set_val(sym_tab, gi, el_sym_get_val(sym_tab, cur));
+            el_sym_set_size(sym_tab, gi, el_sym_get_size(sym_tab, cur));
+        }
+        gi = gi + 1u32;
+    }
+
+    let rw_memsz = cur_mem - rw_vaddr;
+    let bss_sz = cur_mem - bss_vaddr;
+    var phnum = if rw_memsz > 0u64 { 4u64 } else { 3u64 };
+    if want_build_id { phnum = phnum + 1u64; }
+
+    // 4. Non-alloc .debug_* sections (buckets 6..13) laid out sequentially after loadable segments.
+    // Each input section's `out_vaddr` is its offset within the merged .debug_* section!
+    var dbg_cur = if rw_memsz > 0u64 { rw_off + rw_filesz } else { rx_off + rx_filesz };
+    var db = 6u32;
+    while db <= 13u32 {
+        let base_al = if db == 11u32 { 8u64 } else { 1u64 };
+        var rel_off = 0u64;
+        var has_any = false;
+        var sec_file_start = 0u64;
+        si = 0u32;
+        while si < nsecs {
+            let sb = si * 9u32;
+            if u32_high(sec_tab[sb]) == db && sec_tab[sb + 4u32] > 0u64 {
+                if !has_any {
+                    dbg_cur = el_align_up_u64(dbg_cur, base_al);
+                    sec_file_start = dbg_cur;
+                    has_any = true;
+                }
+                let al = u64_from_u32(u32_low(sec_tab[sb + 1u32]));
+                let sz = sec_tab[sb + 4u32];
+                rel_off = el_align_up_u64(rel_off, al);
+                sec_tab[sb + 6u32] = rel_off;
+                sec_tab[sb + 7u32] = sec_file_start + rel_off;
+                rel_off = rel_off + sz;
+            }
+            si = si + 1u32;
+        }
+        let slot = 41u32 + (db - 6u32) * 2u32;
+        if has_any {
+            ctx[slot] = sec_file_start;
+            ctx[slot + 1u32] = rel_off;
+            dbg_cur = sec_file_start + rel_off;
+        } else {
+            ctx[slot] = 0u64;
+            ctx[slot + 1u32] = 0u64;
+        }
+        db = db + 1u32;
+    }
+
+    ctx[0u32] = page_size;
+    ctx[1u32] = base_vaddr;
+    ctx[2u32] = phnum;
+    ctx[3u32] = base_vaddr;
+    ctx[4u32] = 0u64;
+    ctx[5u32] = ro_filesz;
+    ctx[6u32] = rodata_vaddr;
+    ctx[7u32] = rodata_off;
+    ctx[8u32] = rodata_sz;
+    ctx[9u32] = rx_vaddr;
+    ctx[10u32] = rx_off;
+    ctx[11u32] = rx_filesz;
+    ctx[12u32] = rw_vaddr;
+    ctx[13u32] = rw_off;
+    ctx[14u32] = rw_filesz;
+    ctx[15u32] = rw_memsz;
+    ctx[16u32] = got_vaddr;
+    ctx[17u32] = got_off;
+    ctx[18u32] = bss_vaddr;
+    ctx[19u32] = bss_sz;
+    ctx[33u32] = build_id_vaddr;
+    ctx[34u32] = build_id_off;
+    ctx[35u32] = eh_vaddr;
+    ctx[36u32] = eh_off;
+    ctx[37u32] = eh_sz;
+    ctx[38u32] = dbg_cur;
+}
+
+// ============================================================================
+// Section 6: Architecture-specific relocation engines (x86_64, aarch64, riscv64)
+// ============================================================================
+
+fn el_resolve_obj_locals(
+    io_buf: Ref<Array<U8>>,
+    sec_base: U32,
+    sec_tab: Ref<Array<U64>>,
+    addrs: Ref<Array<U64>>
+) -> Unit {
+    let sym_sz = binbuf_read_u32_le(io_buf, 0u32);
+    let nsyms = sym_sz / 24u32;
+    var i = 0u32;
+    while i < nsyms {
+        let off = 4u32 + i * 24u32;
+        let bind = u32_from_u8(io_buf[off + 4u32]) >> 4u32;
+        var val = 0u64;
+        if bind == 0u32 && i > 0u32 {
+            let st_shndx = u32_from_u16(binbuf_read_u16_le(io_buf, off + 6u32));
+            let st_val = binbuf_read_u64_le(io_buf, off + 8u32);
+            if st_shndx == 65521u32 {
+                val = st_val;
+            } else if st_shndx > 0u32 {
+                val = sec_tab[(sec_base + st_shndx) * 9u32 + 6u32] + st_val;
+            }
+        }
+        addrs.push(val);
+        i = i + 1u32;
+    }
+}
+
+fn el_resolve_obj_globals(
+    io_buf: Ref<Array<U8>>,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>,
+    addrs: Ref<Array<U64>>
+) -> Unit {
+    let sym_sz = binbuf_read_u32_le(io_buf, 0u32);
+    let str_base = 4u32 + sym_sz;
+    let nsyms = sym_sz / 24u32;
+    var i = 1u32;
+    while i < nsyms {
+        let off = 4u32 + i * 24u32;
+        let bind = u32_from_u8(io_buf[off + 4u32]) >> 4u32;
+        if bind != 0u32 {
+            let st_name = binbuf_read_u32_le(io_buf, off);
+            let st_shndx = u32_from_u16(binbuf_read_u16_le(io_buf, off + 6u32));
+            let abs_name = str_base + st_name;
+            let nlen = el_cstr_len(io_buf, abs_name);
+            let gi = el_sym_find_slice(io_buf, u32_pair(abs_name, nlen), pool, sym_tab, ht);
+            if gi != 4294967295u32 {
+                var eff_gi = gi;
+                // Per GNU ld/lld spec: --wrap redirects ONLY undefined (SHN_UNDEF) references.
+                if st_shndx == 0u32 && sym_tab[gi * 12u32 + 5u32] != 0u32 {
+                    eff_gi = sym_tab[gi * 12u32 + 6u32];
+                }
+                addrs[i] = el_sym_get_val(sym_tab, eff_gi);
+            }
+        }
+        i = i + 1u32;
+    }
+}
+
+fn el_apply_reloc_x86_64(
+    sec_buf: Ref<Array<U8>>,
+    r_off: U32,
+    r_type: U32,
+    s_plus_a: U64,
+    p_vaddr: U64
+) -> I32 {
+    if r_type == 0u32 { return 0; }
+    if r_type == 1u32 { // R_X86_64_64
+        binbuf_patch_u64_le(sec_buf, r_off, s_plus_a);
+        return 0;
+    }
+    if r_type == 2u32 || r_type == 4u32 { // R_X86_64_PC32 / R_X86_64_PLT32
+        binbuf_patch_u32_le(sec_buf, r_off, u32_low(s_plus_a - p_vaddr));
+        return 0;
+    }
+    if r_type == 10u32 || r_type == 11u32 { // R_X86_64_32 / R_X86_64_32S
+        binbuf_patch_u32_le(sec_buf, r_off, u32_low(s_plus_a));
+        return 0;
+    }
+    if r_type == 24u32 { // R_X86_64_PC64
+        binbuf_patch_u64_le(sec_buf, r_off, s_plus_a - p_vaddr);
+        return 0;
+    }
+    2
+}
+
+fn el_apply_reloc_aarch64(
+    sec_buf: Ref<Array<U8>>,
+    r_off: U32,
+    r_type: U32,
+    s_plus_a: U64,
+    p_vaddr: U64
+) -> I32 {
+    if r_type == 0u32 { return 0; }
+    if r_type == 257u32 { // R_AARCH64_ABS64
+        binbuf_patch_u64_le(sec_buf, r_off, s_plus_a);
+        return 0;
+    }
+    if r_type == 258u32 { // R_AARCH64_ABS32
+        binbuf_patch_u32_le(sec_buf, r_off, u32_low(s_plus_a));
+        return 0;
+    }
+    if r_type == 260u32 { // R_AARCH64_PREL64
+        binbuf_patch_u64_le(sec_buf, r_off, s_plus_a - p_vaddr);
+        return 0;
+    }
+    if r_type == 261u32 { // R_AARCH64_PREL32
+        binbuf_patch_u32_le(sec_buf, r_off, u32_low(s_plus_a - p_vaddr));
+        return 0;
+    }
+    if r_type == 274u32 { // R_AARCH64_ADR_PREL_LO21
+        let d = s_plus_a - p_vaddr;
+        let insn = binbuf_read_u32_le(sec_buf, r_off);
+        let immlo = u32_low(d) & 3u32;
+        let immhi = u32_low(d >> 2u64) & 524287u32;
+        binbuf_patch_u32_le(sec_buf, r_off, (insn & 2667577375u32) | (immlo << 29u32) | (immhi << 5u32));
+        return 0;
+    }
+    if r_type == 275u32 { // R_AARCH64_ADR_PREL_PG_HI21
+        let page_mask = 0u64 - 4096u64;
+        let d = (s_plus_a & page_mask) - (p_vaddr & page_mask);
+        let imm = d >> 12u64;
+        let insn = binbuf_read_u32_le(sec_buf, r_off);
+        let immlo = u32_low(imm) & 3u32;
+        let immhi = u32_low(imm >> 2u64) & 524287u32;
+        binbuf_patch_u32_le(sec_buf, r_off, (insn & 2667577375u32) | (immlo << 29u32) | (immhi << 5u32));
+        return 0;
+    }
+    if r_type == 277u32 || r_type == 278u32 { // ADD_ABS_LO12_NC / LDST8_ABS_LO12_NC
+        let insn = binbuf_read_u32_le(sec_buf, r_off);
+        let imm = u32_low(s_plus_a) & 4095u32;
+        binbuf_patch_u32_le(sec_buf, r_off, (insn & 4290774015u32) | (imm << 10u32));
+        return 0;
+    }
+    if r_type == 284u32 || r_type == 285u32 || r_type == 286u32 || r_type == 299u32 {
+        let shift = if r_type == 284u32 { 1u32 } else if r_type == 285u32 { 2u32 } else if r_type == 286u32 { 3u32 } else { 4u32 };
+        let insn = binbuf_read_u32_le(sec_buf, r_off);
+        let imm = (u32_low(s_plus_a) & 4095u32) >> shift;
+        binbuf_patch_u32_le(sec_buf, r_off, (insn & 4290774015u32) | (imm << 10u32));
+        return 0;
+    }
+    if r_type == 282u32 || r_type == 283u32 { // JUMP26 / CALL26
+        let d = s_plus_a - p_vaddr;
+        let insn = binbuf_read_u32_le(sec_buf, r_off);
+        let imm = u32_low(d >> 2u64) & 67108863u32;
+        binbuf_patch_u32_le(sec_buf, r_off, (insn & 4227858432u32) | imm);
+        return 0;
+    }
+    2
+}
+
+fn el_rv_patch_hi20(sec_buf: Ref<Array<U8>>, r_off: U32, delta: U64) -> Unit {
+    let insn = binbuf_read_u32_le(sec_buf, r_off);
+    let hi = (u32_low(delta) + 2048u32) & 4294963200u32;
+    binbuf_patch_u32_le(sec_buf, r_off, (insn & 4095u32) | hi);
+}
+
+fn el_rv_patch_lo12_i(sec_buf: Ref<Array<U8>>, r_off: U32, delta: U64) -> Unit {
+    let insn = binbuf_read_u32_le(sec_buf, r_off);
+    let lo = u32_low(delta) & 4095u32;
+    binbuf_patch_u32_le(sec_buf, r_off, (insn & 1048575u32) | (lo << 20u32));
+}
+
+fn el_rv_patch_lo12_s(sec_buf: Ref<Array<U8>>, r_off: U32, delta: U64) -> Unit {
+    let insn = binbuf_read_u32_le(sec_buf, r_off);
+    let lo = u32_low(delta) & 4095u32;
+    let hi7 = (lo >> 5u32) & 127u32;
+    let lo5 = lo & 31u32;
+    binbuf_patch_u32_le(sec_buf, r_off, (insn & 33550463u32) | (hi7 << 25u32) | (lo5 << 7u32));
+}
+
+fn el_apply_reloc_riscv64(
+    sec_buf: Ref<Array<U8>>,
+    r_off: U32,
+    r_type: U32,
+    s_plus_a: U64,
+    p_vaddr: U64
+) -> I32 {
+    if r_type == 0u32 || r_type == 51u32 { return 0; }
+    if r_type == 1u32 { // R_RISCV_32
+        binbuf_patch_u32_le(sec_buf, r_off, u32_low(s_plus_a));
+        return 0;
+    }
+    if r_type == 2u32 { // R_RISCV_64
+        binbuf_patch_u64_le(sec_buf, r_off, s_plus_a);
+        return 0;
+    }
+    if r_type == 35u32 { // R_RISCV_ADD32
+        let old = binbuf_read_u32_le(sec_buf, r_off);
+        binbuf_patch_u32_le(sec_buf, r_off, old + u32_low(s_plus_a));
+        return 0;
+    }
+    if r_type == 39u32 { // R_RISCV_SUB32
+        let old = binbuf_read_u32_le(sec_buf, r_off);
+        binbuf_patch_u32_le(sec_buf, r_off, old - u32_low(s_plus_a));
+        return 0;
+    }
+    if r_type == 44u32 { // R_RISCV_RVC_BRANCH
+        let d = u32_low(s_plus_a - p_vaddr);
+        let insn = u32_from_u16(binbuf_read_u16_le(sec_buf, r_off));
+        let imm = (((d >> 8u32) & 1u32) << 12u32) | (((d >> 3u32) & 3u32) << 10u32) |
+            (((d >> 6u32) & 3u32) << 5u32) | (((d >> 1u32) & 3u32) << 3u32) |
+            (((d >> 5u32) & 1u32) << 2u32);
+        binbuf_patch_u16_le(sec_buf, r_off, u16_from_u32_trunc((insn & 58243u32) | imm));
+        return 0;
+    }
+    if r_type == 45u32 { // R_RISCV_RVC_JUMP
+        let d = u32_low(s_plus_a - p_vaddr);
+        let insn = u32_from_u16(binbuf_read_u16_le(sec_buf, r_off));
+        let imm = (((d >> 11u32) & 1u32) << 12u32) | (((d >> 4u32) & 1u32) << 11u32) |
+            (((d >> 8u32) & 3u32) << 9u32) | (((d >> 10u32) & 1u32) << 8u32) |
+            (((d >> 6u32) & 1u32) << 7u32) | (((d >> 7u32) & 1u32) << 6u32) |
+            (((d >> 1u32) & 7u32) << 3u32) | (((d >> 5u32) & 1u32) << 2u32);
+        binbuf_patch_u16_le(sec_buf, r_off, u16_from_u32_trunc((insn & 57347u32) | imm));
+        return 0;
+    }
+    if r_type == 52u32 { // R_RISCV_SUB6
+        let v = (u32_from_u8(sec_buf[r_off]) - u32_low(s_plus_a)) & 63u32;
+        sec_buf[r_off] = (sec_buf[r_off] & 192u8) | u8_from_u32_trunc(v);
+        return 0;
+    }
+    if r_type == 53u32 { // R_RISCV_SET6
+        let v = u32_low(s_plus_a) & 63u32;
+        sec_buf[r_off] = (sec_buf[r_off] & 192u8) | u8_from_u32_trunc(v);
+        return 0;
+    }
+    if r_type == 57u32 { // R_RISCV_32_PCREL
+        binbuf_patch_u32_le(sec_buf, r_off, u32_low(s_plus_a - p_vaddr));
+        return 0;
+    }
+    if r_type == 16u32 { // R_RISCV_BRANCH
+        let d = u32_low(s_plus_a - p_vaddr);
+        let insn = binbuf_read_u32_le(sec_buf, r_off);
+        let b12 = (d >> 12u32) & 1u32;
+        let b10_5 = (d >> 5u32) & 63u32;
+        let b4_1 = (d >> 1u32) & 15u32;
+        let b11 = (d >> 11u32) & 1u32;
+        let patched = (insn & 33550463u32) | (b12 << 31u32) | (b10_5 << 25u32) | (b4_1 << 8u32) | (b11 << 7u32);
+        binbuf_patch_u32_le(sec_buf, r_off, patched);
+        return 0;
+    }
+    if r_type == 17u32 { // R_RISCV_JAL
+        let d = u32_low(s_plus_a - p_vaddr);
+        let insn = binbuf_read_u32_le(sec_buf, r_off);
+        let b20 = (d >> 20u32) & 1u32;
+        let b10_1 = (d >> 1u32) & 1023u32;
+        let b11 = (d >> 11u32) & 1u32;
+        let b19_12 = (d >> 12u32) & 255u32;
+        let patched = (insn & 4095u32) | (b20 << 31u32) | (b10_1 << 21u32) | (b11 << 20u32) | (b19_12 << 12u32);
+        binbuf_patch_u32_le(sec_buf, r_off, patched);
+        return 0;
+    }
+    if r_type == 18u32 || r_type == 19u32 { // R_RISCV_CALL / R_RISCV_CALL_PLT
+        let d = s_plus_a - p_vaddr;
+        el_rv_patch_hi20(sec_buf, r_off, d);
+        el_rv_patch_lo12_i(sec_buf, r_off + 4u32, d);
+        return 0;
+    }
+    if r_type == 26u32 { el_rv_patch_hi20(sec_buf, r_off, s_plus_a); return 0; }
+    if r_type == 27u32 { el_rv_patch_lo12_i(sec_buf, r_off, s_plus_a); return 0; }
+    if r_type == 28u32 { el_rv_patch_lo12_s(sec_buf, r_off, s_plus_a); return 0; }
+    2
+}
+
+// Relocates one loaded section in-place using pre-resolved `obj_sym_addrs` (4 params!).
+fn el_relocate_one_section(
+    ctx: Ref<Array<U64>>,
+    sec_buf: Ref<Array<U8>>,
+    obj_sym_addrs: Ref<Array<U64>>,
+    chunk: Ref<Array<U8>>
+) -> I32 {
+    let in_fd = u32_low(ctx[20u32]);
+    let machine = u32_low(ctx[21u32]);
+    let oi = u32_high(ctx[21u32]);
+    let rela_count = u32_high(ctx[22u32]);
+    let sec_vaddr = ctx[23u32];
+    let rela_off = ctx[24u32];
+    let got_vaddr = ctx[16u32];
+
+    let hi_offs: Array<U64> = [];
+    let hi_vals: Array<U64> = [];
+
+    if machine == 243u32 {
+        var done0 = 0u32;
+        while done0 < rela_count {
+            let rem0 = rela_count - done0;
+            let batch0 = if rem0 < 512u32 { rem0 } else { 512u32 };
+            if !el_pread_exact(in_fd, rela_off + u64_from_u32(done0) * 24u64, batch0 * 24u32, chunk) {
+                return 1;
+            }
+            var j0 = 0u32;
+            while j0 < batch0 {
+                let ro = j0 * 24u32;
+                let r_off64 = binbuf_read_u64_le(chunk, ro);
+                let r_info = binbuf_read_u64_le(chunk, ro + 8u32);
+                let r_add = binbuf_read_u64_le(chunk, ro + 16u32);
+                let r_type = u32_low(r_info);
+                let r_sym = u32_high(r_info);
+                if r_type == 20u32 { // R_RISCV_GOT_HI20
+                    let s_val = if r_sym < obj_sym_addrs.length { obj_sym_addrs[r_sym] } else { 0u64 };
+                    let gslot = el_got_find(ctx, oi, r_sym);
+                    if gslot == 4294967295u32 { return 1; }
+                    ctx[64u32 + gslot * 2u32 + 1u32] = s_val;
+                    hi_offs.push(r_off64);
+                    hi_vals.push(got_vaddr + u64_from_u32(gslot) * 8u64);
+                } else if r_type == 23u32 { // R_RISCV_PCREL_HI20
+                    let s_val = if r_sym < obj_sym_addrs.length { obj_sym_addrs[r_sym] } else { 0u64 };
+                    hi_offs.push(r_off64);
+                    hi_vals.push(s_val + r_add);
+                }
+                j0 = j0 + 1u32;
+            }
+            done0 = done0 + batch0;
+        }
+    }
+
+    var done = 0u32;
+    while done < rela_count {
+        let rem = rela_count - done;
+        let batch = if rem < 512u32 { rem } else { 512u32 };
+        if !el_pread_exact(in_fd, rela_off + u64_from_u32(done) * 24u64, batch * 24u32, chunk) {
+            return 1;
+        }
+        var j = 0u32;
+        while j < batch {
+            let ro = j * 24u32;
+            let r_off64 = binbuf_read_u64_le(chunk, ro);
+            let r_info = binbuf_read_u64_le(chunk, ro + 8u32);
+            let r_add = binbuf_read_u64_le(chunk, ro + 16u32);
+            let r_type = u32_low(r_info);
+            let r_sym = u32_high(r_info);
+
+            if r_type != 0u32 && !(machine == 243u32 && r_type == 51u32) {
+                let r_off = u32_low(r_off64);
+                let p_vaddr = sec_vaddr + r_off64;
+                let s_val = if r_sym < obj_sym_addrs.length { obj_sym_addrs[r_sym] } else { 0u64 };
+                var rc = 2;
+
+                if machine == 62u32 {
+                    rc = el_apply_reloc_x86_64(sec_buf, r_off, r_type, s_val + r_add, p_vaddr);
+                } else if machine == 183u32 {
+                    rc = el_apply_reloc_aarch64(sec_buf, r_off, r_type, s_val + r_add, p_vaddr);
+                } else if machine == 243u32 {
+                    if r_type == 20u32 {
+                        let gslot = el_got_find(ctx, oi, r_sym);
+                        if gslot == 4294967295u32 { return 1; }
+                        let g_addr = got_vaddr + u64_from_u32(gslot) * 8u64;
+                        el_rv_patch_hi20(sec_buf, r_off, g_addr - p_vaddr);
+                        rc = 0;
+                    } else if r_type == 23u32 {
+                        el_rv_patch_hi20(sec_buf, r_off, (s_val + r_add) - p_vaddr);
+                        rc = 0;
+                    } else if r_type == 24u32 || r_type == 25u32 {
+                        let auipc_vaddr = s_val + r_add;
+                        let auipc_off = auipc_vaddr - sec_vaddr;
+                        var found = false;
+                        var target_vaddr = 0u64;
+                        var hk = 0u32;
+                        while hk < hi_offs.length {
+                            if hi_offs[hk] == auipc_off {
+                                target_vaddr = hi_vals[hk];
+                                found = true;
+                                break;
+                            }
+                            hk = hk + 1u32;
+                        }
+                        if !found { return 2; }
+                        let delta = target_vaddr - auipc_vaddr;
+                        if r_type == 24u32 {
+                            el_rv_patch_lo12_i(sec_buf, r_off, delta);
+                        } else {
+                            el_rv_patch_lo12_s(sec_buf, r_off, delta);
+                        }
+                        rc = 0;
+                    } else {
+                        rc = el_apply_reloc_riscv64(sec_buf, r_off, r_type, s_val + r_add, p_vaddr);
+                    }
+                }
+                if rc != 0 { return rc; }
+            }
+            j = j + 1u32;
+        }
+        done = done + batch;
+    }
+    0
+}
+
+// ============================================================================
+// Section 7: Pass 2 - Streaming emit, headers, metadata, and main entrypoint
+// ============================================================================
+
+fn el_write_elf_and_phdrs(
+    out_fd: U32,
+    machine_and_flags: U64,
+    entry_vaddr: U64,
+    shoff: U64,
+    ctx: Ref<Array<U64>>
+) -> Bool {
+    let machine = u32_low(machine_and_flags);
+    let e_flags = u32_high(machine_and_flags);
+    let page_size = ctx[0u32];
+    let phnum = u32_low(ctx[2u32]);
+    let ro_vaddr = ctx[3u32];
+    let ro_off = ctx[4u32];
+    let ro_filesz = ctx[5u32];
+    let rx_vaddr = ctx[9u32];
+    let rx_off = ctx[10u32];
+    let rx_filesz = ctx[11u32];
+    let rw_vaddr = ctx[12u32];
+    let rw_off = ctx[13u32];
+    let rw_filesz = ctx[14u32];
+    let rw_memsz = ctx[15u32];
+
+    let b: Array<U8> = [];
+    // ELF64 Header (64 bytes)
+    let _ = binbuf_write_u8(&b, 127u8);
+    let _ = binbuf_write_str(&b, "ELF");
+    let _ = binbuf_write_u8(&b, 2u8);
+    let _ = binbuf_write_u8(&b, 1u8);
+    let _ = binbuf_write_u8(&b, 1u8);
+    let _ = binbuf_write_u8(&b, 0u8);
+    let _ = binbuf_write_zeros(&b, 8u32);
+    let _ = binbuf_write_u16_le(&b, 2u16); // ET_EXEC
+    let _ = binbuf_write_u16_le(&b, u16_from_u32_trunc(machine));
+    let _ = binbuf_write_u32_le(&b, 1u32);
+    let _ = binbuf_write_u64_le(&b, entry_vaddr);
+    let _ = binbuf_write_u64_le(&b, 64u64);
+    let _ = binbuf_write_u64_le(&b, shoff);
+    let _ = binbuf_write_u32_le(&b, e_flags);
+    let _ = binbuf_write_u16_le(&b, 64u16);
+    let _ = binbuf_write_u16_le(&b, 56u16);
+    let _ = binbuf_write_u16_le(&b, u16_from_u32_trunc(phnum));
+    let _ = binbuf_write_u16_le(&b, 64u16);
+    let _ = binbuf_write_u16_le(&b, u16_from_u32_trunc(u32_low(ctx[39u32])));
+    let _ = binbuf_write_u16_le(&b, u16_from_u32_trunc(u32_low(ctx[40u32])));
+
+    // PHDR 0: PT_LOAD RO
+    let _ = binbuf_write_u32_le(&b, 1u32);
+    let _ = binbuf_write_u32_le(&b, 4u32);
+    let _ = binbuf_write_u64_le(&b, ro_off);
+    let _ = binbuf_write_u64_le(&b, ro_vaddr);
+    let _ = binbuf_write_u64_le(&b, ro_vaddr);
+    let _ = binbuf_write_u64_le(&b, ro_filesz);
+    let _ = binbuf_write_u64_le(&b, ro_filesz);
+    let _ = binbuf_write_u64_le(&b, page_size);
+
+    // PHDR 1: PT_LOAD RX
+    let _ = binbuf_write_u32_le(&b, 1u32);
+    let _ = binbuf_write_u32_le(&b, 5u32);
+    let _ = binbuf_write_u64_le(&b, rx_off);
+    let _ = binbuf_write_u64_le(&b, rx_vaddr);
+    let _ = binbuf_write_u64_le(&b, rx_vaddr);
+    let _ = binbuf_write_u64_le(&b, rx_filesz);
+    let _ = binbuf_write_u64_le(&b, rx_filesz);
+    let _ = binbuf_write_u64_le(&b, page_size);
+
+    // PHDR 2 (optional): PT_LOAD RW
+    if rw_memsz > 0u64 {
+        let _ = binbuf_write_u32_le(&b, 1u32);
+        let _ = binbuf_write_u32_le(&b, 6u32);
+        let _ = binbuf_write_u64_le(&b, rw_off);
+        let _ = binbuf_write_u64_le(&b, rw_vaddr);
+        let _ = binbuf_write_u64_le(&b, rw_vaddr);
+        let _ = binbuf_write_u64_le(&b, rw_filesz);
+        let _ = binbuf_write_u64_le(&b, rw_memsz);
+        let _ = binbuf_write_u64_le(&b, page_size);
+    }
+
+    // Optional PT_NOTE for .note.gnu.build-id
+    if ctx[32u32] != 0u64 {
+        let _ = binbuf_write_u32_le(&b, 4u32); // PT_NOTE
+        let _ = binbuf_write_u32_le(&b, 4u32); // PF_R
+        let _ = binbuf_write_u64_le(&b, ctx[34u32]);
+        let _ = binbuf_write_u64_le(&b, ctx[33u32]);
+        let _ = binbuf_write_u64_le(&b, ctx[33u32]);
+        let _ = binbuf_write_u64_le(&b, 36u64);
+        let _ = binbuf_write_u64_le(&b, 36u64);
+        let _ = binbuf_write_u64_le(&b, 4u64);
+    }
+
+    // Final PHDR: PT_GNU_STACK (non-executable)
+    let _ = binbuf_write_u32_le(&b, 1685382481u32);
+    let _ = binbuf_write_u32_le(&b, 6u32);
+    let _ = binbuf_write_u64_le(&b, 0u64);
+    let _ = binbuf_write_u64_le(&b, 0u64);
+    let _ = binbuf_write_u64_le(&b, 0u64);
+    let _ = binbuf_write_u64_le(&b, 0u64);
+    let _ = binbuf_write_u64_le(&b, 0u64);
+    let _ = binbuf_write_u64_le(&b, 16u64);
+
+    let pos: Array<U64> = [];
+    el_pwrite_buf(out_fd, 0u64, &b, &pos)
+}
+
+fn el_push_shdr(b: Ref<Array<U8>>, meta: Ref<Array<U64>>, base: U32) -> Unit {
+    let _ = binbuf_write_u32_le(b, u32_low(meta[base]));
+    let _ = binbuf_write_u32_le(b, u32_low(meta[base + 1u32]));
+    let _ = binbuf_write_u64_le(b, meta[base + 2u32]);
+    let _ = binbuf_write_u64_le(b, meta[base + 3u32]);
+    let _ = binbuf_write_u64_le(b, meta[base + 4u32]);
+    let _ = binbuf_write_u64_le(b, meta[base + 5u32]);
+    let _ = binbuf_write_u32_le(b, u32_low(meta[base + 6u32]));
+    let _ = binbuf_write_u32_le(b, u32_low(meta[base + 7u32]));
+    let _ = binbuf_write_u64_le(b, meta[base + 8u32]);
+    let _ = binbuf_write_u64_le(b, meta[base + 9u32]);
+}
+
+fn el_sym_out_shndx(sym_tab: Ref<Array<U32>>, sec_tab: Ref<Array<U64>>, gi: U32) -> U16 {
+    var cur = gi;
+    var d = 0u32;
+    while d < 8u32 && sym_tab[cur * 12u32 + 2u32] == 6u32 {
+        cur = sym_tab[cur * 12u32 + 3u32];
+        d = d + 1u32;
+    }
+    let st = sym_tab[cur * 12u32 + 2u32];
+    if st == 5u32 { return 65521u16; }
+    if st == 4u32 { return 4u16; }
+    if st == 2u32 || st == 3u32 {
+        let bkt = u32_high(sec_tab[sym_tab[cur * 12u32 + 3u32] * 9u32]);
+        if bkt == 1u32 { return 1u16; }
+        if bkt == 2u32 || bkt == 3u32 { return 2u16; }
+        if bkt == 4u32 { return 3u16; }
+        if bkt == 5u32 { return 4u16; }
+    }
+    0u16
+}
+
+fn el_write_tail_metadata(
+    out_fd: U32,
+    tail_start: U64,
+    ctx: Ref<Array<U64>>,
+    sec_tab: Ref<Array<U64>>,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>
+) -> U64 {
+    let pos: Array<U64> = [];
+    let sym_buf: Array<U8> = [];
+    let str_buf: Array<U8> = [];
+    let _ = binbuf_write_u8(&str_buf, 0u8);
+    let _ = binbuf_write_zeros(&sym_buf, 24u32);
+
+    let symtab_off = el_align_up_u64(tail_start, 8u64);
+    var cur_sym_off = symtab_off;
+    let nsyms = sym_tab.length / 12u32;
+    var gi = 0u32;
+    while gi < nsyms {
+        let base = gi * 12u32;
+        let st = sym_tab[base + 2u32];
+        if st >= 2u32 {
+            let name_off = str_buf.length;
+            let p_off = sym_tab[base];
+            let p_len = sym_tab[base + 1u32];
+            let _ = cli_buf_append_slice(&str_buf, pool, p_off, p_off + p_len);
+            let _ = binbuf_write_u8(&str_buf, 0u8);
+
+            let raw_info = sym_tab[base + 4u32];
+            let bind_bits = if st == 2u32 { 32u8 } else { 16u8 };
+            let type_bits = u8_from_u32_trunc(raw_info & 15u32);
+            let shndx = el_sym_out_shndx(sym_tab, sec_tab, gi);
+
+            let _ = binbuf_write_u32_le(&sym_buf, name_off);
+            let _ = binbuf_write_u8(&sym_buf, bind_bits | type_bits);
+            let _ = binbuf_write_u8(&sym_buf, 0u8);
+            let _ = binbuf_write_u16_le(&sym_buf, shndx);
+            let _ = binbuf_write_u64_le(&sym_buf, el_sym_get_val(sym_tab, gi));
+            let _ = binbuf_write_u64_le(&sym_buf, el_sym_get_size(sym_tab, gi));
+
+            if sym_buf.length >= 16384u32 {
+                if !el_pwrite_buf(out_fd, cur_sym_off, &sym_buf, &pos) { return 0u64; }
+                cur_sym_off = cur_sym_off + u64_from_u32(sym_buf.length);
+                binbuf_clear(&sym_buf);
+            }
+        }
+        gi = gi + 1u32;
+    }
+    if sym_buf.length > 0u32 {
+        if !el_pwrite_buf(out_fd, cur_sym_off, &sym_buf, &pos) { return 0u64; }
+        cur_sym_off = cur_sym_off + u64_from_u32(sym_buf.length);
+        binbuf_clear(&sym_buf);
+    }
+    let symtab_sz = cur_sym_off - symtab_off;
+
+    let strtab_off = cur_sym_off;
+    let strtab_sz = u64_from_u32(str_buf.length);
+    if !el_pwrite_buf(out_fd, strtab_off, &str_buf, &pos) { return 0u64; }
+
+    let shstr: Array<U8> = [];
+    let _ = binbuf_write_u8(&shstr, 0u8);
+    let n_rodata = shstr.length;
+    let _ = binbuf_write_cstr(&shstr, ".rodata");
+    let n_text = shstr.length;
+    let _ = binbuf_write_cstr(&shstr, ".text");
+    let n_data = shstr.length;
+    let _ = binbuf_write_cstr(&shstr, ".data");
+    let n_bss = shstr.length;
+    let _ = binbuf_write_cstr(&shstr, ".bss");
+
+    let meta: Array<U64> = [];
+    var z = 0u32;
+    while z < 10u32 { meta.push(0u64); z = z + 1u32; }
+    // 1: .rodata
+    meta.push(u64_from_u32(n_rodata)); meta.push(1u64); meta.push(2u64);
+    meta.push(ctx[6u32]); meta.push(ctx[7u32]); meta.push(ctx[8u32]);
+    meta.push(0u64); meta.push(0u64); meta.push(16u64); meta.push(0u64);
+    // 2: .text
+    meta.push(u64_from_u32(n_text)); meta.push(1u64); meta.push(6u64);
+    meta.push(ctx[9u32]); meta.push(ctx[10u32]); meta.push(ctx[11u32]);
+    meta.push(0u64); meta.push(0u64); meta.push(16u64); meta.push(0u64);
+    // 3: .data
+    meta.push(u64_from_u32(n_data)); meta.push(1u64); meta.push(3u64);
+    meta.push(ctx[12u32]); meta.push(ctx[13u32]); meta.push(ctx[14u32]);
+    meta.push(0u64); meta.push(0u64); meta.push(8u64); meta.push(0u64);
+    // 4: .bss
+    meta.push(u64_from_u32(n_bss)); meta.push(8u64); meta.push(3u64);
+    meta.push(ctx[18u32]); meta.push(ctx[13u32] + ctx[14u32]); meta.push(ctx[19u32]);
+    meta.push(0u64); meta.push(0u64); meta.push(64u64); meta.push(0u64);
+
+    // Optional .note.gnu.build-id
+    if ctx[32u32] != 0u64 {
+        let n_bid = shstr.length;
+        let _ = binbuf_write_cstr(&shstr, ".note.gnu.build-id");
+        meta.push(u64_from_u32(n_bid)); meta.push(7u64); meta.push(2u64); // SHT_NOTE, SHF_ALLOC
+        meta.push(ctx[33u32]); meta.push(ctx[34u32]); meta.push(36u64);
+        meta.push(0u64); meta.push(0u64); meta.push(4u64); meta.push(0u64);
+    }
+
+    // Optional .eh_frame
+    if ctx[37u32] > 0u64 {
+        let n_eh = shstr.length;
+        let _ = binbuf_write_cstr(&shstr, ".eh_frame");
+        let eh_type = if u32_low(ctx[21u32]) == 62u32 { 1879048193u64 } else { 1u64 }; // SHT_X86_64_UNWIND or PROGBITS
+        meta.push(u64_from_u32(n_eh)); meta.push(eh_type); meta.push(2u64); // SHF_ALLOC
+        meta.push(ctx[35u32]); meta.push(ctx[36u32]); meta.push(ctx[37u32]);
+        meta.push(0u64); meta.push(0u64); meta.push(8u64); meta.push(0u64);
+    }
+
+    // Optional merged .debug_* sections (buckets 6..13)
+    var db = 6u32;
+    while db <= 13u32 {
+        let slot = 41u32 + (db - 6u32) * 2u32;
+        let d_off = ctx[slot];
+        let d_sz = ctx[slot + 1u32];
+        if d_sz > 0u64 {
+            let n_dbg = shstr.length;
+            let _ = binbuf_write_cstr(&shstr, el_debug_bucket_name(db));
+            let d_al = if db == 11u32 { 8u64 } else { 1u64 };
+            meta.push(u64_from_u32(n_dbg)); meta.push(1u64); meta.push(0u64); // SHT_PROGBITS, non-alloc
+            meta.push(0u64); meta.push(d_off); meta.push(d_sz);
+            meta.push(0u64); meta.push(0u64); meta.push(d_al); meta.push(0u64);
+        }
+        db = db + 1u32;
+    }
+
+    let n_symtab = shstr.length;
+    let _ = binbuf_write_cstr(&shstr, ".symtab");
+    let n_strtab = shstr.length;
+    let _ = binbuf_write_cstr(&shstr, ".strtab");
+    let n_shstrtab = shstr.length;
+    let _ = binbuf_write_cstr(&shstr, ".shstrtab");
+
+    let shstr_off = strtab_off + strtab_sz;
+    let shstr_sz = u64_from_u32(shstr.length);
+    if !el_pwrite_buf(out_fd, shstr_off, &shstr, &pos) { return 0u64; }
+
+    let symtab_shndx = meta.length / 10u32;
+    let strtab_shndx = symtab_shndx + 1u32;
+    let shstrtab_shndx = symtab_shndx + 2u32;
+
+    // .symtab
+    meta.push(u64_from_u32(n_symtab)); meta.push(2u64); meta.push(0u64);
+    meta.push(0u64); meta.push(symtab_off); meta.push(symtab_sz);
+    meta.push(u64_from_u32(strtab_shndx)); meta.push(1u64); meta.push(8u64); meta.push(24u64);
+    // .strtab
+    meta.push(u64_from_u32(n_strtab)); meta.push(3u64); meta.push(0u64);
+    meta.push(0u64); meta.push(strtab_off); meta.push(strtab_sz);
+    meta.push(0u64); meta.push(0u64); meta.push(1u64); meta.push(0u64);
+    // .shstrtab
+    meta.push(u64_from_u32(n_shstrtab)); meta.push(3u64); meta.push(0u64);
+    meta.push(0u64); meta.push(shstr_off); meta.push(shstr_sz);
+    meta.push(0u64); meta.push(0u64); meta.push(1u64); meta.push(0u64);
+
+    let shnum = meta.length / 10u32;
+    ctx[39u32] = u64_from_u32(shnum);
+    ctx[40u32] = u64_from_u32(shstrtab_shndx);
+
+    let shoff = el_align_up_u64(shstr_off + shstr_sz, 8u64);
+    let sh_buf: Array<U8> = [];
+    var idx = 0u32;
+    while idx < shnum {
+        el_push_shdr(&sh_buf, &meta, idx * 10u32);
+        idx = idx + 1u32;
+    }
+    if !el_pwrite_buf(out_fd, shoff, &sh_buf, &pos) { return 0u64; }
+    shoff
+}
+
+fn el_emit_sections_loop(
+    ctx: Ref<Array<U64>>,
+    obj_info: U64,
+    sec_tab: Ref<Array<U64>>,
+    obj_sym_addrs: Ref<Array<U64>>
+) -> I32 {
+    let in_fd = u32_low(ctx[20u32]);
+    let out_fd = u32_high(ctx[20u32]);
+    let sec_base = u32_low(obj_info);
+    let shnum = u32_high(obj_info);
+
+    let sec_buf: Array<U8> = [];
+    let chunk: Array<U8> = [];
+    let pos_scratch: Array<U64> = [];
+    var k = 1u32;
+    while k < shnum {
+        let sb = (sec_base + k) * 9u32;
+        let bkt = u32_high(sec_tab[sb]);
+        if (bkt >= 1u32 && bkt <= 4u32) || (bkt >= 6u32 && bkt <= 14u32) {
+            let rcnt = u32_high(sec_tab[sb + 1u32]);
+            let in_off = sec_tab[sb + 3u32];
+            let sz = sec_tab[sb + 4u32];
+            let rela_off = sec_tab[sb + 5u32];
+            let out_vaddr = sec_tab[sb + 6u32];
+            let out_off = sec_tab[sb + 7u32];
+            if sz > 0u64 {
+                if rcnt == 0u32 {
+                    if !el_copy_range(u32_pair(in_fd, out_fd), in_off, out_off, sz, &sec_buf, &pos_scratch) {
+                        return 1;
+                    }
+                } else {
+                    if !el_pread_exact(in_fd, in_off, u32_low(sz), &sec_buf) { return 1; }
+                    ctx[22u32] = u32_pair(sec_base, rcnt);
+                    ctx[23u32] = out_vaddr;
+                    ctx[24u32] = rela_off;
+                    let rc = el_relocate_one_section(ctx, &sec_buf, obj_sym_addrs, &chunk);
+                    if rc != 0 { return rc; }
+                    if !el_pwrite_buf(out_fd, out_off, &sec_buf, &pos_scratch) { return 1; }
+                }
+            }
+        }
+        k = k + 1u32;
+    }
+    0
+}
+
+// Emits one object's sections into out_fd (6 params!).
+fn el_emit_one_object(
+    obj_path: Ref<Array<U8>>,
+    sec_tab: Ref<Array<U64>>,
+    ctx: Ref<Array<U64>>,
+    pool: Ref<Array<U8>>,
+    sym_tab: Ref<Array<U32>>,
+    ht: Ref<Array<U32>>
+) -> I32 {
+    let obj_info = ctx[26u32];
+    let has_relocs = ctx[27u32] != 0u64;
+    let out_fd = u32_high(ctx[20u32]);
+
+    let fd_res = el_open_read(obj_path);
+    if fd_res < 0i64 { return 1; }
+    let in_fd = u32_low(reinterpret::<U64>(fd_res));
+    ctx[20u32] = u32_pair(in_fd, out_fd);
+
+    let obj_sym_addrs: Array<U64> = [];
+    if has_relocs {
+        let sym_off = ctx[28u32];
+        let sym_sz = u32_low(ctx[29u32]);
+        let str_off = ctx[30u32];
+        let str_sz = u32_low(ctx[31u32]);
+        let io_buf: Array<U8> = [];
+        if !el_load_sym_and_str(in_fd, sym_off, sym_sz, str_off, str_sz, &io_buf) {
+            let _ = rt_fs_close(in_fd);
+            return 1;
+        }
+        el_resolve_obj_locals(&io_buf, u32_low(obj_info), sec_tab, &obj_sym_addrs);
+        el_resolve_obj_globals(&io_buf, pool, sym_tab, ht, &obj_sym_addrs);
+    }
+
+    let rc = el_emit_sections_loop(ctx, obj_info, sec_tab, &obj_sym_addrs);
+    let _ = rt_fs_close(in_fd);
+    rc
+}
+
+fn el_ctx_load_obj(ctx: Ref<Array<U64>>, obj_tab: Ref<Array<U64>>, machine: U32, oi: U32) -> Unit {
+    let ob = oi * 7u32;
+    ctx[21u32] = u32_pair(machine, oi);
+    ctx[26u32] = obj_tab[ob];
+    ctx[27u32] = u64_from_u32(u32_low(obj_tab[ob + 2u32]));
+    ctx[28u32] = obj_tab[ob + 3u32];
+    ctx[29u32] = obj_tab[ob + 4u32];
+    ctx[30u32] = obj_tab[ob + 5u32];
+    ctx[31u32] = obj_tab[ob + 6u32];
+}
+
+// Primary in-process static ELF64 linker entrypoint (4 parameters).
+//   `obj_paths_packed`: NUL-separated input `.o` file paths
+//   `opts_packed`:      NUL-separated tagged options ("D:NAME=TARGET", "W:SYM")
+//   `out_path`:         output executable path (written atomically + chmod 0755)
+//   `machine`:          ELF e_machine (62=x86_64, 183=aarch64, 243=riscv64)
+// Returns:
+//   0 = success
+//   1 = link error (undefined symbol, missing _start, I/O error)
+//   2 = unsupported ELF feature (caller may fall back to lld)
+pub fn el_link_static_elf64(
+    obj_paths_packed: Ref<Array<U8>>,
+    opts_packed: Ref<Array<U8>>,
+    out_path: Ref<Array<U8>>,
+    machine: U32
+) -> I32 {
+    let n_objs = cli_pack_count(obj_paths_packed);
+    if n_objs == 0u32 {
+        cli_write_stderr_str("dew link: no input object files\n");
+        return 1;
+    }
+
+    let obj_tab: Array<U64> = [];
+    let sec_tab: Array<U64> = [];
+    let ctx: Array<U64> = [];
+    el_ctx_init(&ctx);
+    let pool: Array<U8> = [];
+    let sym_tab: Array<U32> = [];
+    let ht: Array<U32> = [];
+    el_sym_init_ht(&ht, 4096u32);
+
+    // Pass 1: streaming scan of every input object (one file open at a time)
+    let path_buf: Array<U8> = [];
+    var e_flags = 0u32;
+    var oi = 0u32;
+    while oi < n_objs {
+        binbuf_clear(&path_buf);
+        if !cli_pack_get(obj_paths_packed, oi, &path_buf) { return 1; }
+        let rc1 = el_scan_headers(&path_buf, u32_pair(machine, oi), &obj_tab, &sec_tab);
+        if rc1 != 0 { return rc1; }
+        e_flags = e_flags | u32_high(obj_tab[oi * 7u32 + 2u32]);
+        el_ctx_load_obj(&ctx, &obj_tab, machine, oi);
+        let rc2 = el_scan_object_body(&path_buf, &sec_tab, &ctx, &pool, &sym_tab, &ht);
+        if rc2 != 0 { return rc2; }
+        oi = oi + 1u32;
+    }
+
+    // Apply --defsym, --wrap, and --build-id rules, then verify no strong undefined symbols remain.
+    el_apply_link_opts(opts_packed, &pool, &sym_tab, &ht, &ctx);
+    if !el_check_undefined(machine, &pool, &sym_tab) { return 1; }
+
+    // Compute segment & section layout and finalize symbol virtual addresses.
+    el_compute_layout(machine, &sec_tab, &pool, &sym_tab, &ctx);
+
+    // Synthesize RISC-V __global_pointer$ if referenced and not already defined.
+    if machine == 243u32 {
+        let gp_gi = el_sym_find_str("__global_pointer$", &pool, &sym_tab, &ht);
+        if gp_gi != 4294967295u32 && !el_sym_is_defined(&sym_tab, gp_gi) {
+            sym_tab[gp_gi * 12u32 + 2u32] = 5u32; // SHN_ABS
+            el_sym_set_val(&sym_tab, gp_gi, ctx[12u32] + 2048u64);
+        }
+    }
+
+    let entry_gi = el_sym_find_str("_start", &pool, &sym_tab, &ht);
+    if entry_gi == 4294967295u32 || !el_sym_is_defined(&sym_tab, entry_gi) {
+        cli_write_stderr_str("dew link: undefined entry symbol '_start'\n");
+        return 1;
+    }
+    let entry_vaddr = el_sym_get_val(&sym_tab, entry_gi);
+
+    let pending: Array<U8> = [];
+    let _ = cli_buf_append(&pending, out_path);
+    let _ = binbuf_write_str(&pending, ".tmp.");
+    let _ = append_u32_decimal(&pending, process_pid());
+
+    let out_fd_res = el_open_create_rw(&pending);
+    if out_fd_res < 0i64 {
+        cli_write_stderr_str("dew link: cannot create output file\n");
+        return 1;
+    }
+    let out_fd = u32_low(reinterpret::<U64>(out_fd_res));
+    ctx[20u32] = u32_pair(0u32, out_fd);
+
+    let tail_start = ctx[38u32];
+    let _ = rt_fs_set_len(out_fd, tail_start);
+
+    // Pass 2: stream & relocate each object one at a time directly into out_fd.
+    oi = 0u32;
+    while oi < n_objs {
+        binbuf_clear(&path_buf);
+        if !cli_pack_get(obj_paths_packed, oi, &path_buf) {
+            let _ = rt_fs_close(out_fd);
+            let _ = cli_unlink_file(&pending);
+            return 1;
+        }
+        el_ctx_load_obj(&ctx, &obj_tab, machine, oi);
+        let rc = el_emit_one_object(&path_buf, &sec_tab, &ctx, &pool, &sym_tab, &ht);
+        if rc != 0 {
+            let _ = rt_fs_close(out_fd);
+            let _ = cli_unlink_file(&pending);
+            return rc;
+        }
+        oi = oi + 1u32;
+    }
+
+    // Write .got if non-empty.
+    let got_count = u32_low(ctx[25u32]);
+    if got_count > 0u32 {
+        let got_buf: Array<U8> = [];
+        var gk = 0u32;
+        while gk < got_count {
+            let _ = binbuf_write_u64_le(&got_buf, ctx[64u32 + gk * 2u32 + 1u32]);
+            gk = gk + 1u32;
+        }
+        let pos: Array<U64> = [];
+        if !el_pwrite_buf(out_fd, ctx[17u32], &got_buf, &pos) {
+            let _ = rt_fs_close(out_fd);
+            let _ = cli_unlink_file(&pending);
+            return 1;
+        }
+    }
+
+    // Write .symtab, .strtab, .shstrtab, and section headers at tail.
+    let shoff = el_write_tail_metadata(out_fd, tail_start, &ctx, &sec_tab, &pool, &sym_tab);
+    if shoff == 0u64 {
+        let _ = rt_fs_close(out_fd);
+        let _ = cli_unlink_file(&pending);
+        return 1;
+    }
+
+    // Write ELF64 header + Program Headers at offset 0.
+    if !el_write_elf_and_phdrs(out_fd, u32_pair(machine, e_flags), entry_vaddr, shoff, &ctx) {
+        let _ = rt_fs_close(out_fd);
+        let _ = cli_unlink_file(&pending);
+        return 1;
+    }
+
+    // Compute and write .note.gnu.build-id (SHA-1 over the linked payload) if requested.
+    if ctx[32u32] != 0u64 {
+        let sha1: Array<U8> = [];
+        if !dc_sha1_fd(out_fd, tail_start, &sha1) {
+            let _ = rt_fs_close(out_fd);
+            let _ = cli_unlink_file(&pending);
+            return 1;
+        }
+        let note: Array<U8> = [];
+        let _ = binbuf_write_u32_le(&note, 4u32); // namesz ("GNU\0")
+        let _ = binbuf_write_u32_le(&note, 20u32); // descsz (SHA-1)
+        let _ = binbuf_write_u32_le(&note, 3u32); // NT_GNU_BUILD_ID
+        let _ = binbuf_write_cstr(&note, "GNU");
+        let _ = binbuf_write_bytes(&note, &sha1);
+        let pos_bid: Array<U64> = [];
+        if !el_pwrite_buf(out_fd, ctx[34u32], &note, &pos_bid) {
+            let _ = rt_fs_close(out_fd);
+            let _ = cli_unlink_file(&pending);
+            return 1;
+        }
+    }
+
+    let _ = rt_fs_close(out_fd);
+    let _ = process_chmod(&pending, 493u32); // 0o755
+    if !cli_rename_path(&pending, out_path) {
+        let _ = cli_unlink_file(&pending);
+        return 1;
+    }
+    0
+}

@@ -1,0 +1,223 @@
+// Unit and integration tests for tooling/cli/elf_linker.dew.
+// Run with:
+//   build/dew-cli test tooling/cli/tests_elf_linker.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
+
+fn tel_run_clang_asm(arch: String, src: Ref<Array<U8>>, out_obj: Ref<Array<U8>>) -> Bool {
+    let clang: Array<U8> = [];
+    if !process_find_str_in_path("clang", &clang) { return false; }
+    let cwd: Array<U8> = [];
+    let _ = binbuf_write_str(&cwd, ".");
+    let triple: Array<U8> = [];
+    let _ = binbuf_write_str(&triple, "--target=");
+    let _ = binbuf_write_str(&triple, arch);
+    let _ = binbuf_write_str(&triple, "-linux-gnu");
+
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, &clang);
+    argv_push_bytes(&argv, &triple);
+    if arch.len == 7u32 && arch[0u32] == 114u8 { // riscv64
+        argv_push_str(&argv, "-march=rv64imafd");
+        argv_push_str(&argv, "-mabi=lp64d");
+    }
+    argv_push_str(&argv, "-c");
+    argv_push_bytes(&argv, src);
+    argv_push_str(&argv, "-o");
+    argv_push_bytes(&argv, out_obj);
+    let res = process_run(&clang, &argv, &cwd);
+    res.spawn_err == 0 && res.exit_code == 0
+}
+
+fn tel_run_exe(exe: Ref<Array<U8>>) -> I32 {
+    let cwd: Array<U8> = [];
+    let _ = binbuf_write_str(&cwd, ".");
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, exe);
+    let res = process_run(exe, &argv, &cwd);
+    if res.spawn_err != 0 { return -1; }
+    res.exit_code
+}
+
+test "elf_linker: x86_64 multi-object link with defsym, wrap, weak undef, rodata, data, bss" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-test-", &work));
+
+    let s1: Array<U8> = [];
+    let s2: Array<U8> = [];
+    let o1: Array<U8> = [];
+    let o2: Array<U8> = [];
+    let exe: Array<U8> = [];
+    path_join_str(&work, "a.S", &s1);
+    path_join_str(&work, "b.S", &s2);
+    path_join_str(&work, "a.o", &o1);
+    path_join_str(&work, "b.o", &o2);
+    path_join_str(&work, "prog", &exe);
+
+    // a.S: _start calls target_fn (via --defsym) + wrapped_add (via --wrap), reads .rodata/.data/.bss, checks weak_opt == 0.
+    let asm1: Array<U8> = [];
+    let _ = binbuf_write_str(&asm1, ".section .rodata\n.balign 8\nro_val: .quad 10\nweak_slot: .weak opt_missing\n.quad opt_missing\n");
+    let _ = binbuf_write_str(&asm1, ".section .data\n.balign 8\ndata_val: .quad 7\n");
+    let _ = binbuf_write_str(&asm1, ".section .bss\n.balign 8\nbss_val: .zero 8\n");
+    let _ = binbuf_write_str(&asm1, ".section .text\n.globl _start\n_start:\n");
+    let _ = binbuf_write_str(&asm1, "  movq ro_val(%rip), %rdi\n");
+    let _ = binbuf_write_str(&asm1, "  addq data_val(%rip), %rdi\n");
+    let _ = binbuf_write_str(&asm1, "  addq bss_val(%rip), %rdi\n");
+    let _ = binbuf_write_str(&asm1, "  addq weak_slot(%rip), %rdi\n");
+    let _ = binbuf_write_str(&asm1, "  call wrapped_add\n");
+    let _ = binbuf_write_str(&asm1, "  movq %rax, %rdi\n");
+    let _ = binbuf_write_str(&asm1, "  call aliased_bonus\n");
+    let _ = binbuf_write_str(&asm1, "  movq %rax, %rdi\n");
+    let _ = binbuf_write_str(&asm1, "  movq $60, %rax\n");
+    let _ = binbuf_write_str(&asm1, "  syscall\n");
+    assert(cli_write_file_all(&s1, &asm1));
+
+    // b.S: defines wrapped_add (+5), __wrap_wrapped_add (+20 then tail-jumps __real_wrapped_add), real_bonus (+11).
+    let asm2: Array<U8> = [];
+    let _ = binbuf_write_str(&asm2, ".section .text\n.globl wrapped_add\nwrapped_add:\n  leaq 5(%rdi), %rax\n  ret\n");
+    let _ = binbuf_write_str(&asm2, ".globl __wrap_wrapped_add\n__wrap_wrapped_add:\n  addq $20, %rdi\n  jmp __real_wrapped_add\n");
+    let _ = binbuf_write_str(&asm2, ".globl real_bonus\nreal_bonus:\n  leaq 11(%rdi), %rax\n  ret\n");
+    assert(cli_write_file_all(&s2, &asm2));
+
+    assert(tel_run_clang_asm("x86_64", &s1, &o1));
+    assert(tel_run_clang_asm("x86_64", &s2, &o2));
+
+    let objs: Array<U8> = [];
+    cli_pack_push_bytes(&objs, &o1);
+    cli_pack_push_bytes(&objs, &o2);
+
+    let opts: Array<U8> = [];
+    cli_pack_push_str(&opts, "D:aliased_bonus=real_bonus");
+    cli_pack_push_str(&opts, "W:wrapped_add");
+
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 0);
+
+    // Check freestanding ELF invariants
+    let linked: Array<U8> = [];
+    assert(cli_read_file_all(&exe, &linked));
+    assert(ew_check_freestanding_elf(&linked));
+
+    // Expected exit code: ro(10) + data(7) + bss(0) + weak(0) + wrap(20) + real(5) + bonus(11) = 53
+    assert(tel_run_exe(&exe) == 53);
+
+    cli_remove_tree(&work);
+}
+
+test "elf_linker: locality sorting and streaming inspector checks" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-loc-", &work));
+
+    let s1: Array<U8> = [];
+    let o1: Array<U8> = [];
+    let exe: Array<U8> = [];
+    path_join_str(&work, "loc.S", &s1);
+    path_join_str(&work, "loc.o", &o1);
+    path_join_str(&work, "loc_exe", &exe);
+
+    // Place locality.002_second BEFORE locality.001_first in source; linker must sort by name!
+    let asm: Array<U8> = [];
+    let _ = binbuf_write_str(&asm, ".section .text.locality.002_second,\"ax\",@progbits\n.globl fn_second\nfn_second:\n  movq $2, %rax\n  ret\n");
+    let _ = binbuf_write_str(&asm, ".section .text.locality.001_first,\"ax\",@progbits\n.globl fn_first\nfn_first:\n  movq $1, %rax\n  ret\n");
+    let _ = binbuf_write_str(&asm, ".section .text\n.globl _start\n_start:\n  leaq fn_first(%rip), %rax\n  leaq fn_second(%rip), %rcx\n");
+    let _ = binbuf_write_str(&asm, "  cmpq %rcx, %rax\n  jb .Lok\n  movq $99, %rdi\n  jmp .Lexit\n.Lok:\n  movq $42, %rdi\n.Lexit:\n  movq $60, %rax\n  syscall\n");
+    let _ = binbuf_write_str(&asm, ".section .dew.extern,\"\",@progbits\n.asciz \"rt\"\n.asciz \"ds_bytes_reserve\"\n");
+    assert(cli_write_file_all(&s1, &asm));
+    assert(tel_run_clang_asm("x86_64", &s1, &o1));
+
+    // Streaming inspector should detect .text.locality.* (bit 2) and NOT flag rt/ds_* as foreign (bit 3 == 0).
+    let flags = el_inspect_object_streaming(&o1, 62u32);
+    assert((flags & 4u32) == 4u32);
+    assert((flags & 8u32) == 0u32);
+
+    let objs: Array<U8> = [];
+    cli_pack_push_bytes(&objs, &o1);
+    let opts: Array<U8> = [];
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 0);
+    assert(tel_run_exe(&exe) == 42);
+
+    // Check archive fallback code (rc == 2)
+    let ar: Array<U8> = [];
+    path_join_str(&work, "fake.a", &ar);
+    let ar_bytes: Array<U8> = [];
+    let _ = binbuf_write_str(&ar_bytes, "!<arch>\n");
+    let _ = binbuf_write_zeros(&ar_bytes, 64u32);
+    assert(cli_write_file_all(&ar, &ar_bytes));
+    let objs2: Array<U8> = [];
+    cli_pack_push_bytes(&objs2, &o1);
+    cli_pack_push_bytes(&objs2, &ar);
+    assert(el_link_static_elf64(&objs2, &opts, &exe, 62u32) == 2);
+
+    cli_remove_tree(&work);
+}
+
+test "elf_linker: aarch64 and riscv64 cross-arch linking and freestanding check" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-xarch-", &work));
+
+    // AArch64: ADRP + ADD_LO12 + CALL26 + ABS64
+    let sa: Array<U8> = [];
+    let oa: Array<U8> = [];
+    let ea: Array<U8> = [];
+    path_join_str(&work, "arm.S", &sa);
+    path_join_str(&work, "arm.o", &oa);
+    path_join_str(&work, "arm_exe", &ea);
+    let arm_asm: Array<U8> = [];
+    let _ = binbuf_write_str(&arm_asm, ".section .rodata\n.balign 8\nval_a: .quad 19\n");
+    let _ = binbuf_write_str(&arm_asm, ".section .text\n.globl helper_a\nhelper_a:\n  add x0, x0, #23\n  ret\n");
+    let _ = binbuf_write_str(&arm_asm, ".globl _start\n_start:\n  adrp x1, val_a\n  add x1, x1, :lo12:val_a\n  ldr x0, [x1]\n  bl helper_a\n  mov x8, #93\n  svc #0\n");
+    assert(cli_write_file_all(&sa, &arm_asm));
+    assert(tel_run_clang_asm("aarch64", &sa, &oa));
+
+    let objs_a: Array<U8> = [];
+    cli_pack_push_bytes(&objs_a, &oa);
+    let opts: Array<U8> = [];
+    assert(el_link_static_elf64(&objs_a, &opts, &ea, 183u32) == 0);
+    let bin_a: Array<U8> = [];
+    assert(cli_read_file_all(&ea, &bin_a));
+    assert(ew_check_freestanding_elf(&bin_a));
+
+    // RISC-V 64: GOT_HI20 + PCREL_LO12_I + CALL_PLT + BRANCH + JAL
+    let sr: Array<U8> = [];
+    let orv: Array<U8> = [];
+    let er: Array<U8> = [];
+    path_join_str(&work, "rv.S", &sr);
+    path_join_str(&work, "rv.o", &orv);
+    path_join_str(&work, "rv_exe", &er);
+    let rv_asm: Array<U8> = [];
+    let _ = binbuf_write_str(&rv_asm, ".section .rodata\n.balign 8\nval_r: .quad 31\n");
+    let _ = binbuf_write_str(&rv_asm, ".section .text\n.globl helper_r\nhelper_r:\n  addi a0, a0, 11\n  ret\n");
+    let _ = binbuf_write_str(&rv_asm, ".globl _start\n_start:\n  la gp, __global_pointer$\n  la t0, val_r\n  ld a0, 0(t0)\n  call helper_r\n  li a7, 93\n  ecall\n");
+    assert(cli_write_file_all(&sr, &rv_asm));
+    assert(tel_run_clang_asm("riscv64", &sr, &orv));
+
+    let objs_r: Array<U8> = [];
+    cli_pack_push_bytes(&objs_r, &orv);
+    assert(el_link_static_elf64(&objs_r, &opts, &er, 243u32) == 0);
+    let bin_r: Array<U8> = [];
+    assert(cli_read_file_all(&er, &bin_r));
+    assert(ew_check_freestanding_elf(&bin_r));
+
+    // Execute both cross-arch binaries under QEMU if installed!
+    let qemu_a: Array<U8> = [];
+    let cwd: Array<U8> = [];
+    let _ = binbuf_write_str(&cwd, ".");
+    if process_find_str_in_path("qemu-aarch64-static", &qemu_a) ||
+        process_find_str_in_path("qemu-aarch64", &qemu_a) {
+        let av: Array<U8> = [];
+        argv_push_bytes(&av, &qemu_a);
+        argv_push_bytes(&av, &ea);
+        let ra = process_run(&qemu_a, &av, &cwd);
+        assert(ra.spawn_err == 0);
+        assert(ra.exit_code == 42);
+    }
+    let qemu_r: Array<U8> = [];
+    if process_find_str_in_path("qemu-riscv64-static", &qemu_r) ||
+        process_find_str_in_path("qemu-riscv64", &qemu_r) {
+        let av: Array<U8> = [];
+        argv_push_bytes(&av, &qemu_r);
+        argv_push_bytes(&av, &er);
+        let rr = process_run(&qemu_r, &av, &cwd);
+        assert(rr.spawn_err == 0);
+        assert(rr.exit_code == 42);
+    }
+
+    cli_remove_tree(&work);
+}

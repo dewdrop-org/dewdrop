@@ -1,0 +1,872 @@
+// Foreign package lockfile resolution, manifest metadata parsing, and
+// compiler `--module` source grouping.
+// Requires: tooling/cli/cli_util.dew, stdlib/types.dew, stdlib/bytes.dew,
+//           stdlib/numbers.dew, stdlib/io.dew, stdlib/fs.dew, stdlib/files.dew,
+//           stdlib/json.dew, stdlib/args.dew, stdlib/env.dew, stdlib/path.dew,
+//           stdlib/process.dew.
+
+// ============================================================================
+// Low-allocation packed list and path normalization helpers
+// ============================================================================
+
+fn pkg_pack_index_of(packed: Ref<Array<U8>>, item: Ref<Array<U8>>) -> I32 {
+    var idx = 0;
+    var pos = 0u32;
+    while pos < packed.length {
+        var end = pos;
+        while end < packed.length && packed[end] != 0u8 {
+            end = end + 1u32;
+        }
+        if end - pos == item.length {
+            var j = 0u32;
+            var same = true;
+            while j < item.length {
+                if packed[pos + j] != item[j] {
+                    same = false;
+                    break;
+                }
+                j = j + 1u32;
+            }
+            if same { return idx; }
+        }
+        idx = idx + 1;
+        pos = end + 1u32;
+    }
+    -1
+}
+
+fn pkg_slice_eq_str(buf: Ref<Array<U8>>, start: U32, end: U32, lit: String) -> Bool {
+    if lit == null || end < start || end > buf.length { return false; }
+    if end - start != lit.len { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        if buf[start + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn pkg_buf_has_byte(buf: Ref<Array<U8>>, needle: U8) -> Bool {
+    var i = 0u32;
+    while i < buf.length {
+        if buf[i] == needle { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn pkg_normalize_path(raw: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
+    let is_abs = path_is_abs(raw);
+    let starts: Array<U32> = [];
+    let ends: Array<U32> = [];
+    var depth = 0u32;
+    var pos = 0u32;
+    while pos < raw.length {
+        while pos < raw.length && raw[pos] == 47u8 {
+            pos = pos + 1u32;
+        }
+        if pos >= raw.length { break; }
+        var end = pos;
+        while end < raw.length && raw[end] != 47u8 {
+            end = end + 1u32;
+        }
+        let seg_len = end - pos;
+        if seg_len == 1u32 && raw[pos] == 46u8 {
+            // Skip "."
+        } else if seg_len == 2u32 && raw[pos] == 46u8 && raw[pos + 1u32] == 46u8 {
+            if depth > 0u32 {
+                let top = depth - 1u32;
+                let top_s = starts[top];
+                let top_e = ends[top];
+                let top_is_dotdot = (top_e - top_s == 2u32) && raw[top_s] == 46u8 && raw[top_s + 1u32] == 46u8;
+                if !top_is_dotdot {
+                    depth = depth - 1u32;
+                } else if !is_abs {
+                    if depth < starts.length {
+                        starts[depth] = pos;
+                        ends[depth] = end;
+                    } else {
+                        starts.push(pos);
+                        ends.push(end);
+                    }
+                    depth = depth + 1u32;
+                }
+            } else if !is_abs {
+                if depth < starts.length {
+                    starts[depth] = pos;
+                    ends[depth] = end;
+                } else {
+                    starts.push(pos);
+                    ends.push(end);
+                }
+                depth = depth + 1u32;
+            }
+        } else {
+            if depth < starts.length {
+                starts[depth] = pos;
+                ends[depth] = end;
+            } else {
+                starts.push(pos);
+                ends.push(end);
+            }
+            depth = depth + 1u32;
+        }
+        pos = end;
+    }
+    if is_abs {
+        out.push(47u8);
+    }
+    var i = 0u32;
+    while i < depth {
+        if i > 0u32 { out.push(47u8); }
+        let _ = cli_buf_append_slice(out, raw, starts[i], ends[i]);
+        i = i + 1u32;
+    }
+    if !is_abs && depth == 0u32 {
+        out.push(46u8);
+    }
+}
+
+fn pkg_make_abs(path: Ref<Array<U8>>, base_dir: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+    if path.length == 0u32 { return false; }
+    if path_is_abs(path) {
+        pkg_normalize_path(path, out);
+        return true;
+    }
+    let joined: Array<U8> = [];
+    if base_dir.length > 0u32 {
+        let _ = path_join(base_dir, path, &joined);
+    } else {
+        let cwd: Array<U8> = [];
+        if !env_cwd(&cwd) || cwd.length == 0u32 { return false; }
+        let _ = path_join(&cwd, path, &joined);
+    }
+    pkg_normalize_path(&joined, out);
+    true
+}
+
+fn pkg_is_relative_to(path: Ref<Array<U8>>, base: Ref<Array<U8>>) -> Bool {
+    if base.length == 0u32 || path.length < base.length { return false; }
+    if cli_buf_eq(path, base) { return true; }
+    if base.length == 1u32 && base[0u32] == 47u8 {
+        return path.length >= 1u32 && path[0u32] == 47u8;
+    }
+    if path.length <= base.length || path[base.length] != 47u8 { return false; }
+    var i = 0u32;
+    while i < base.length {
+        if path[i] != base[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn pkg_nearest_manifest_root(start_dir: Ref<Array<U8>>, out_root: Ref<Array<U8>>) -> Bool {
+    let cur: Array<U8> = [];
+    let probe: Array<U8> = [];
+    let parent: Array<U8> = [];
+    let _ = cli_buf_append(&cur, start_dir);
+    var depth = 0u32;
+    while depth < 64u32 && cur.length > 0u32 {
+        cli_buf_clear(&probe);
+        let _ = path_join_str(&cur, "dew.json", &probe);
+        if cli_file_exists(&probe) {
+            let _ = cli_buf_append(out_root, &cur);
+            return true;
+        }
+        cli_buf_clear(&parent);
+        let _ = path_dirname(&cur, &parent);
+        if cli_buf_eq(&cur, &parent) { break; }
+        cli_buf_clear(&cur);
+        let _ = cli_buf_append(&cur, &parent);
+        depth = depth + 1u32;
+    }
+    false
+}
+
+// ============================================================================
+// Compiler `--module` source grouping
+// ============================================================================
+
+fn pkg_add_group_item(
+    group_names: Ref<Array<U8>>,
+    group_items_mod: Ref<Array<U32>>,
+    group_items_path: Ref<Array<U8>>,
+    mod_name: Ref<Array<U8>>,
+    file_path: Ref<Array<U8>>
+) -> Unit {
+    let existing = pkg_pack_index_of(group_names, mod_name);
+    var mod_idx = 0u32;
+    if existing >= 0 {
+        // Convert non-negative I32 to U32 safely
+        var rem = existing;
+        var bit = 1u32;
+        var b = 0u32;
+        while b < 31u32 && rem > 0 {
+            if (rem & 1) != 0 { mod_idx = mod_idx | bit; }
+            rem = rem >> 1;
+            bit = bit << 1u32;
+            b = b + 1u32;
+        }
+    } else {
+        mod_idx = cli_pack_count(group_names);
+        let _ = cli_pack_push_bytes(group_names, mod_name);
+    }
+    group_items_mod.push(mod_idx);
+    let _ = cli_pack_push_bytes(group_items_path, file_path);
+}
+
+fn pkg_classify_source(
+    proj_abs: Ref<Array<U8>>,
+    proj_root: Ref<Array<U8>>,
+    src: Ref<Array<U8>>,
+    out_owner: Ref<Array<U8>>
+) -> Bool {
+    let src_abs: Array<U8> = [];
+    if !pkg_make_abs(src, proj_abs, &src_abs) { return false; }
+    let src_dir: Array<U8> = [];
+    let _ = path_dirname(&src_abs, &src_dir);
+    let owner: Array<U8> = [];
+    if pkg_nearest_manifest_root(&src_dir, &owner) && !cli_buf_eq(&owner, proj_root) {
+        let _ = cli_buf_append(out_owner, &owner);
+        return true;
+    }
+    false
+}
+
+pub fn pkg_compiler_source_args(
+    project_dir: Ref<Array<U8>>,
+    packed_sources: Ref<Array<U8>>,
+    packed_module_pairs: Ref<Array<U8>>,
+    out_packed_args: Ref<Array<U8>>
+) -> Bool {
+    let empty_base: Array<U8> = [];
+    let proj_abs: Array<U8> = [];
+    if project_dir.length > 0u32 {
+        if !pkg_make_abs(project_dir, &empty_base, &proj_abs) { return false; }
+    } else {
+        if !env_cwd(&proj_abs) || proj_abs.length == 0u32 { return false; }
+    }
+    let proj_root: Array<U8> = [];
+    if !pkg_nearest_manifest_root(&proj_abs, &proj_root) {
+        let _ = cli_buf_append(&proj_root, &proj_abs);
+    }
+
+    let local_files: Array<U8> = [];
+    let group_names: Array<U8> = [];
+    let group_items_mod: Array<U32> = [];
+    let group_items_path: Array<U8> = [];
+
+    let src: Array<U8> = [];
+    let owner: Array<U8> = [];
+    let src_count = cli_pack_count(packed_sources);
+    var i = 0u32;
+    while i < src_count {
+        cli_buf_clear(&src);
+        cli_buf_clear(&owner);
+        if cli_pack_get(packed_sources, i, &src) {
+            if pkg_classify_source(&proj_abs, &proj_root, &src, &owner) {
+                pkg_add_group_item(&group_names, &group_items_mod, &group_items_path, &owner, &src);
+            } else {
+                let _ = cli_pack_push_bytes(&local_files, &src);
+            }
+        }
+        i = i + 1u32;
+    }
+
+    let pair_entries = cli_pack_count(packed_module_pairs);
+    if (pair_entries & 1u32) != 0u32 { return false; }
+    let mod_name: Array<U8> = [];
+    let mod_path: Array<U8> = [];
+    var p = 0u32;
+    while p < pair_entries {
+        cli_buf_clear(&mod_name);
+        cli_buf_clear(&mod_path);
+        let _ = cli_pack_get(packed_module_pairs, p, &mod_name);
+        let _ = cli_pack_get(packed_module_pairs, p + 1u32, &mod_path);
+        if mod_name.length == 0u32 { return false; }
+        pkg_add_group_item(&group_names, &group_items_mod, &group_items_path, &mod_name, &mod_path);
+        p = p + 2u32;
+    }
+
+    // Emit local files first.
+    let local_count = cli_pack_count(&local_files);
+    var l = 0u32;
+    while l < local_count {
+        cli_buf_clear(&src);
+        if cli_pack_get(&local_files, l, &src) {
+            let _ = cli_pack_push_bytes(out_packed_args, &src);
+        }
+        l = l + 1u32;
+    }
+
+    // Emit each external module group in insertion order.
+    let group_count = cli_pack_count(&group_names);
+    let item_count = group_items_mod.length;
+    var g = 0u32;
+    while g < group_count {
+        cli_buf_clear(&mod_name);
+        if cli_pack_get(&group_names, g, &mod_name) {
+            let _ = cli_pack_push_str(out_packed_args, "--module");
+            let _ = cli_pack_push_bytes(out_packed_args, &mod_name);
+            var k = 0u32;
+            while k < item_count {
+                if group_items_mod[k] == g {
+                    cli_buf_clear(&mod_path);
+                    if cli_pack_get(&group_items_path, k, &mod_path) {
+                        let _ = cli_pack_push_bytes(out_packed_args, &mod_path);
+                    }
+                }
+                k = k + 1u32;
+            }
+        }
+        g = g + 1u32;
+    }
+    true
+}
+
+// ============================================================================
+// Lockfile discovery
+// ============================================================================
+
+pub fn pkg_find_lockfile(
+    explicit_lock: Ref<Array<U8>>,
+    cwd: Ref<Array<U8>>,
+    out_lock_path: Ref<Array<U8>>
+) -> Bool {
+    if explicit_lock.length > 0u32 {
+        let cand: Array<U8> = [];
+        if !pkg_make_abs(explicit_lock, cwd, &cand) { return false; }
+        if !cli_file_exists(&cand) { return false; }
+        let _ = cli_buf_append(out_lock_path, &cand);
+        return true;
+    }
+    let empty_base: Array<U8> = [];
+    let cur: Array<U8> = [];
+    if cwd.length > 0u32 {
+        if !pkg_make_abs(cwd, &empty_base, &cur) { return false; }
+    } else {
+        if !env_cwd(&cur) || cur.length == 0u32 { return false; }
+    }
+    let probe: Array<U8> = [];
+    let parent: Array<U8> = [];
+    var depth = 0u32;
+    while depth < 64u32 && cur.length > 0u32 {
+        cli_buf_clear(&probe);
+        let _ = path_join_str(&cur, "dew.lock", &probe);
+        if cli_file_exists(&probe) {
+            let _ = cli_buf_append(out_lock_path, &probe);
+            return true;
+        }
+        cli_buf_clear(&probe);
+        let _ = path_join_str(&cur, "dew.json", &probe);
+        if cli_file_exists(&probe) {
+            return false;
+        }
+        cli_buf_clear(&parent);
+        let _ = path_dirname(&cur, &parent);
+        if cli_buf_eq(&cur, &parent) { break; }
+        cli_buf_clear(&cur);
+        let _ = cli_buf_append(&cur, &parent);
+        depth = depth + 1u32;
+    }
+    false
+}
+
+// ============================================================================
+// JSON token stream helpers (using stdlib/json.dew)
+// ============================================================================
+
+fn pkg_json_count(tokens: Ref<Array<U32>>) -> U32 {
+    tokens.length / 3u32
+}
+
+fn pkg_json_kind(tokens: Ref<Array<U32>>, idx: U32) -> U32 {
+    tokens[idx * 3u32]
+}
+
+fn pkg_json_start(tokens: Ref<Array<U32>>, idx: U32) -> U32 {
+    tokens[idx * 3u32 + 1u32]
+}
+
+fn pkg_json_end(tokens: Ref<Array<U32>>, idx: U32) -> U32 {
+    tokens[idx * 3u32 + 2u32]
+}
+
+fn pkg_json_skip(tokens: Ref<Array<U32>>, idx: U32) -> U32 {
+    let total = pkg_json_count(tokens);
+    if idx >= total { return total; }
+    let k = pkg_json_kind(tokens, idx);
+    if k != 1u32 && k != 3u32 { return idx + 1u32; }
+    var depth = 1u32;
+    var cur = idx + 1u32;
+    while cur < total && depth > 0u32 {
+        let ck = pkg_json_kind(tokens, cur);
+        if ck == 1u32 || ck == 3u32 {
+            depth = depth + 1u32;
+        } else if ck == 2u32 || ck == 4u32 {
+            depth = depth - 1u32;
+        }
+        cur = cur + 1u32;
+    }
+    cur
+}
+
+fn pkg_json_decode_str(
+    data: Ref<Array<U8>>,
+    tokens: Ref<Array<U32>>,
+    tok_idx: U32,
+    out: Ref<Array<U8>>
+) -> Bool {
+    if tok_idx >= pkg_json_count(tokens) { return false; }
+    if pkg_json_kind(tokens, tok_idx) != 5u32 { return false; }
+    let first = pkg_json_start(tokens, tok_idx);
+    let end = pkg_json_end(tokens, tok_idx);
+    json_string_value(data, first, end, out)
+}
+
+fn pkg_json_check_obj_keys(
+    data: Ref<Array<U8>>,
+    tokens: Ref<Array<U32>>,
+    obj_idx: U32
+) -> Bool {
+    let total = pkg_json_count(tokens);
+    if obj_idx >= total || pkg_json_kind(tokens, obj_idx) != 1u32 { return false; }
+    let seen: Array<U8> = [];
+    let key: Array<U8> = [];
+    var cur = obj_idx + 1u32;
+    while cur < total {
+        let k = pkg_json_kind(tokens, cur);
+        if k == 2u32 { return true; }
+        if k != 5u32 { return false; }
+        cli_buf_clear(&key);
+        if !pkg_json_decode_str(data, tokens, cur, &key) { return false; }
+        if pkg_pack_index_of(&seen, &key) >= 0 { return false; }
+        let _ = cli_pack_push_bytes(&seen, &key);
+        let val_idx = cur + 1u32;
+        if val_idx >= total { return false; }
+        cur = pkg_json_skip(tokens, val_idx);
+    }
+    false
+}
+
+recursive fn pkg_json_validate_unique_at(
+    data: Ref<Array<U8>>,
+    tokens: Ref<Array<U32>>,
+    idx: U32
+) -> Bool {
+    let total = pkg_json_count(tokens);
+    if idx >= total { return false; }
+    let k = pkg_json_kind(tokens, idx);
+    if k == 1u32 {
+        // Check keys of this object in a non-recursive frame so `seen` reclaims before recursing.
+        if !pkg_json_check_obj_keys(data, tokens, idx) { return false; }
+        var cur = idx + 1u32;
+        while cur < total {
+            let ck = pkg_json_kind(tokens, cur);
+            if ck == 2u32 { return true; }
+            let val_idx = cur + 1u32;
+            if val_idx >= total { return false; }
+            let vk = pkg_json_kind(tokens, val_idx);
+            if vk == 1u32 || vk == 3u32 {
+                if !pkg_json_validate_unique_at(data, tokens, val_idx) { return false; }
+            }
+            cur = pkg_json_skip(tokens, val_idx);
+        }
+        return false;
+    }
+    if k == 3u32 {
+        var cur = idx + 1u32;
+        while cur < total {
+            let ck = pkg_json_kind(tokens, cur);
+            if ck == 4u32 { return true; }
+            if ck == 1u32 || ck == 3u32 {
+                if !pkg_json_validate_unique_at(data, tokens, cur) { return false; }
+            }
+            cur = pkg_json_skip(tokens, cur);
+        }
+        return false;
+    }
+    true
+}
+
+fn pkg_json_obj_get_buf(
+    data: Ref<Array<U8>>,
+    tokens: Ref<Array<U32>>,
+    obj_idx: U32,
+    key_buf: Ref<Array<U8>>
+) -> U32 {
+    let total = pkg_json_count(tokens);
+    if obj_idx >= total || pkg_json_kind(tokens, obj_idx) != 1u32 { return 4294967295u32; }
+    let key: Array<U8> = [];
+    var cur = obj_idx + 1u32;
+    while cur < total {
+        let k = pkg_json_kind(tokens, cur);
+        if k == 2u32 { break; }
+        if k != 5u32 { break; }
+        let val_idx = cur + 1u32;
+        if val_idx >= total { break; }
+        cli_buf_clear(&key);
+        if pkg_json_decode_str(data, tokens, cur, &key) && cli_buf_eq(&key, key_buf) {
+            return val_idx;
+        }
+        cur = pkg_json_skip(tokens, val_idx);
+    }
+    4294967295u32
+}
+
+fn pkg_json_obj_get_str(
+    data: Ref<Array<U8>>,
+    tokens: Ref<Array<U32>>,
+    obj_idx: U32,
+    key_lit: String
+) -> U32 {
+    let key_buf: Array<U8> = [];
+    let _ = bytes_append_string(&key_buf, key_lit);
+    pkg_json_obj_get_buf(data, tokens, obj_idx, &key_buf)
+}
+
+// ============================================================================
+// Package name, path, lockfile, and manifest validation
+// ============================================================================
+
+fn pkg_is_ident_byte(b: U8) -> Bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 45u8
+}
+
+fn pkg_valid_name(name: Ref<Array<U8>>) -> Bool {
+    // Must match @[a-z0-9._-]+/[a-z0-9._-]+
+    if name.length < 4u32 || name[0u32] != 64u8 { return false; }
+    var i = 1u32;
+    var scope_len = 0u32;
+    while i < name.length && name[i] != 47u8 {
+        if !pkg_is_ident_byte(name[i]) { return false; }
+        scope_len = scope_len + 1u32;
+        i = i + 1u32;
+    }
+    if scope_len == 0u32 || i >= name.length || name[i] != 47u8 { return false; }
+    i = i + 1u32;
+    var pkg_len = 0u32;
+    while i < name.length {
+        if !pkg_is_ident_byte(name[i]) { return false; }
+        pkg_len = pkg_len + 1u32;
+        i = i + 1u32;
+    }
+    pkg_len > 0u32
+}
+
+fn pkg_valid_rel_path(loc: Ref<Array<U8>>) -> Bool {
+    if loc.length == 0u32 { return false; }
+    var i = 0u32;
+    while i < loc.length {
+        let b = loc[i];
+        if b == 92u8 || b == 58u8 || b == 0u8 { return false; }
+        i = i + 1u32;
+    }
+    // Split on '/' and reject "", ".", or ".." in any segment.
+    var pos = 0u32;
+    while true {
+        var end = pos;
+        while end < loc.length && loc[end] != 47u8 {
+            end = end + 1u32;
+        }
+        let seg_len = end - pos;
+        if seg_len == 0u32 { return false; }
+        if seg_len == 1u32 && loc[pos] == 46u8 { return false; }
+        if seg_len == 2u32 && loc[pos] == 46u8 && loc[pos + 1u32] == 46u8 { return false; }
+        if end == loc.length { break; }
+        pos = end + 1u32;
+    }
+    true
+}
+
+fn pkg_valid_target_name(target: Ref<Array<U8>>) -> Bool {
+    if target.length == 0u32 { return false; }
+    if args_buf_eq_str(target, ".") || args_buf_eq_str(target, "..") { return false; }
+    var i = 0u32;
+    while i < target.length {
+        let b = target[i];
+        if b == 47u8 || b == 92u8 || b == 58u8 || b == 0u8 { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Parse one lockfile `packages[i]` object into packed `name\0version\0pkg_dir\0`.
+fn pkg_parse_lock_entry_item(
+    data: Ref<Array<U8>>,
+    tokens: Ref<Array<U32>>,
+    elem_idx: U32,
+    lock_dir: Ref<Array<U8>>,
+    out_triple: Ref<Array<U8>>
+) -> Bool {
+    if pkg_json_kind(tokens, elem_idx) != 1u32 { return false; }
+    let name_tok = pkg_json_obj_get_str(data, tokens, elem_idx, "name");
+    let ver_tok = pkg_json_obj_get_str(data, tokens, elem_idx, "version");
+    let path_tok = pkg_json_obj_get_str(data, tokens, elem_idx, "path");
+    if name_tok == 4294967295u32 || ver_tok == 4294967295u32 || path_tok == 4294967295u32 {
+        return false;
+    }
+    let name: Array<U8> = [];
+    let ver: Array<U8> = [];
+    let loc: Array<U8> = [];
+    if !pkg_json_decode_str(data, tokens, name_tok, &name) { return false; }
+    if !pkg_json_decode_str(data, tokens, ver_tok, &ver) { return false; }
+    if !pkg_json_decode_str(data, tokens, path_tok, &loc) { return false; }
+    if !pkg_valid_name(&name) { return false; }
+    if ver.length == 0u32 { return false; }
+    if !pkg_valid_rel_path(&loc) { return false; }
+
+    let joined: Array<U8> = [];
+    let _ = path_join(lock_dir, &loc, &joined);
+    let pkg_abs: Array<U8> = [];
+    pkg_normalize_path(&joined, &pkg_abs);
+    if !pkg_is_relative_to(&pkg_abs, lock_dir) { return false; }
+
+    let base: Array<U8> = [];
+    let _ = path_basename(&pkg_abs, &base);
+    let pkg_dir: Array<U8> = [];
+    if args_buf_eq_str(&base, "dew.json") {
+        let _ = path_dirname(&pkg_abs, &pkg_dir);
+    } else {
+        let _ = cli_buf_append(&pkg_dir, &pkg_abs);
+    }
+    if !pkg_is_relative_to(&pkg_dir, lock_dir) { return false; }
+
+    let _ = cli_pack_push_bytes(out_triple, &name);
+    let _ = cli_pack_push_bytes(out_triple, &ver);
+    let _ = cli_pack_push_bytes(out_triple, &pkg_dir);
+    true
+}
+
+fn pkg_resolve_lock_entry(
+    lock_path: Ref<Array<U8>>,
+    pkg_name: Ref<Array<U8>>,
+    out_pkg_dir: Ref<Array<U8>>,
+    out_version: Ref<Array<U8>>
+) -> Bool {
+    let empty_base: Array<U8> = [];
+    let lock_abs: Array<U8> = [];
+    if !pkg_make_abs(lock_path, &empty_base, &lock_abs) { return false; }
+    let lock_dir: Array<U8> = [];
+    let _ = path_dirname(&lock_abs, &lock_dir);
+
+    let data: Array<U8> = [];
+    if !cli_read_file_all(&lock_abs, &data) { return false; }
+    let tokens: Array<U32> = [];
+    if json_parse(&data, &tokens) != 0u32 || tokens.length < 3u32 { return false; }
+    if pkg_json_kind(&tokens, 0u32) != 1u32 { return false; }
+    if !pkg_json_validate_unique_at(&data, &tokens, 0u32) { return false; }
+
+    let lv_tok = pkg_json_obj_get_str(&data, &tokens, 0u32, "lockfileVersion");
+    if lv_tok == 4294967295u32 || pkg_json_kind(&tokens, lv_tok) != 6u32 { return false; }
+    if !pkg_slice_eq_str(&data, pkg_json_start(&tokens, lv_tok), pkg_json_end(&tokens, lv_tok), "1") {
+        return false;
+    }
+
+    let pkgs_tok = pkg_json_obj_get_str(&data, &tokens, 0u32, "packages");
+    if pkgs_tok == 4294967295u32 || pkg_json_kind(&tokens, pkgs_tok) != 3u32 { return false; }
+
+    let total = pkg_json_count(&tokens);
+    let seen_pkgs: Array<U8> = [];
+    let triple: Array<U8> = [];
+    let entry_name: Array<U8> = [];
+    let found_dir: Array<U8> = [];
+    let found_ver: Array<U8> = [];
+    var found = false;
+
+    var cur = pkgs_tok + 1u32;
+    while cur < total {
+        let k = pkg_json_kind(&tokens, cur);
+        if k == 4u32 { break; }
+        cli_buf_clear(&triple);
+        if !pkg_parse_lock_entry_item(&data, &tokens, cur, &lock_dir, &triple) { return false; }
+        cli_buf_clear(&entry_name);
+        let _ = cli_pack_get(&triple, 0u32, &entry_name);
+        if pkg_pack_index_of(&seen_pkgs, &entry_name) >= 0 { return false; }
+        let _ = cli_pack_push_bytes(&seen_pkgs, &entry_name);
+        if cli_buf_eq(&entry_name, pkg_name) {
+            found = true;
+            cli_buf_clear(&found_ver);
+            cli_buf_clear(&found_dir);
+            let _ = cli_pack_get(&triple, 1u32, &found_ver);
+            let _ = cli_pack_get(&triple, 2u32, &found_dir);
+        }
+        cur = pkg_json_skip(&tokens, cur);
+    }
+
+    if !found { return false; }
+    let _ = cli_buf_append(out_pkg_dir, &found_dir);
+    let _ = cli_buf_append(out_version, &found_ver);
+    true
+}
+
+fn pkg_read_and_check_manifest(
+    pkg_dir: Ref<Array<U8>>,
+    pkg_name: Ref<Array<U8>>,
+    version: Ref<Array<U8>>,
+    out_data: Ref<Array<U8>>,
+    out_tokens: Ref<Array<U32>>
+) -> Bool {
+    let manifest: Array<U8> = [];
+    let _ = path_join_str(pkg_dir, "dew.json", &manifest);
+    if !cli_read_file_all(&manifest, out_data) { return false; }
+    if json_parse(out_data, out_tokens) != 0u32 || out_tokens.length < 3u32 { return false; }
+    if pkg_json_kind(out_tokens, 0u32) != 1u32 { return false; }
+    if !pkg_json_validate_unique_at(out_data, out_tokens, 0u32) { return false; }
+
+    let name_tok = pkg_json_obj_get_str(out_data, out_tokens, 0u32, "name");
+    let ver_tok = pkg_json_obj_get_str(out_data, out_tokens, 0u32, "version");
+    if name_tok == 4294967295u32 || ver_tok == 4294967295u32 { return false; }
+
+    let m_name: Array<U8> = [];
+    let m_ver: Array<U8> = [];
+    if !pkg_json_decode_str(out_data, out_tokens, name_tok, &m_name) { return false; }
+    if !pkg_json_decode_str(out_data, out_tokens, ver_tok, &m_ver) { return false; }
+    cli_buf_eq(&m_name, pkg_name) && cli_buf_eq(&m_ver, version)
+}
+
+fn pkg_try_artifact(
+    pkg_dir: Ref<Array<U8>>,
+    target_str: Ref<Array<U8>>,
+    ext: String,
+    out_path: Ref<Array<U8>>
+) -> Bool {
+    let lib_dir: Array<U8> = [];
+    let _ = path_join_str(pkg_dir, "lib", &lib_dir);
+    let fname: Array<U8> = [];
+    let _ = cli_buf_append(&fname, target_str);
+    let _ = bytes_append_string(&fname, ext);
+    let cand: Array<U8> = [];
+    let _ = path_join(&lib_dir, &fname, &cand);
+    let norm: Array<U8> = [];
+    pkg_normalize_path(&cand, &norm);
+    if !pkg_is_relative_to(&norm, pkg_dir) { return false; }
+    if !cli_file_exists(&norm) { return false; }
+    let _ = cli_buf_append(out_path, &norm);
+    true
+}
+
+pub fn pkg_resolve_lock_artifact(
+    lock_path: Ref<Array<U8>>,
+    pkg_name: Ref<Array<U8>>,
+    target_str: Ref<Array<U8>>,
+    out_path: Ref<Array<U8>>
+) -> Bool {
+    if !pkg_valid_target_name(target_str) { return false; }
+    let pkg_dir: Array<U8> = [];
+    let version: Array<U8> = [];
+    if !pkg_resolve_lock_entry(lock_path, pkg_name, &pkg_dir, &version) { return false; }
+    let mdata: Array<U8> = [];
+    let mtokens: Array<U32> = [];
+    if !pkg_read_and_check_manifest(&pkg_dir, pkg_name, &version, &mdata, &mtokens) { return false; }
+    if args_buf_eq_str(target_str, "wasm32") {
+        return pkg_try_artifact(&pkg_dir, target_str, ".wasm", out_path);
+    }
+    if pkg_try_artifact(&pkg_dir, target_str, ".a", out_path) { return true; }
+    pkg_try_artifact(&pkg_dir, target_str, ".o", out_path)
+}
+
+// ============================================================================
+// Native metadata resolution (`native` and `native.platforms[target]`)
+// ============================================================================
+
+// Returns -1 on error, 0 if libc=false, 1 if libc=true, 2 if libc omitted/null.
+fn pkg_parse_native_section(
+    data: Ref<Array<U8>>,
+    tokens: Ref<Array<U32>>,
+    sec_idx: U32,
+    out_libs: Ref<Array<U8>>
+) -> I32 {
+    if sec_idx >= pkg_json_count(tokens) || pkg_json_kind(tokens, sec_idx) != 1u32 {
+        return -1;
+    }
+    var libc_state = 2;
+    let libc_tok = pkg_json_obj_get_str(data, tokens, sec_idx, "libc");
+    if libc_tok != 4294967295u32 {
+        let lk = pkg_json_kind(tokens, libc_tok);
+        if lk == 7u32 {
+            libc_state = 1;
+        } else if lk == 8u32 {
+            libc_state = 0;
+        } else if lk == 9u32 {
+            libc_state = 2;
+        } else {
+            return -1;
+        }
+    }
+    let libs_tok = pkg_json_obj_get_str(data, tokens, sec_idx, "libs");
+    if libs_tok != 4294967295u32 {
+        let rk = pkg_json_kind(tokens, libs_tok);
+        if rk != 9u32 {
+            if rk != 3u32 { return -1; }
+            let total = pkg_json_count(tokens);
+            let item: Array<U8> = [];
+            var cur = libs_tok + 1u32;
+            while cur < total {
+                let ik = pkg_json_kind(tokens, cur);
+                if ik == 4u32 { break; }
+                if ik != 5u32 { return -1; }
+                cli_buf_clear(&item);
+                if !pkg_json_decode_str(data, tokens, cur, &item) { return -1; }
+                if item.length == 0u32 || pkg_buf_has_byte(&item, 0u8) { return -1; }
+                let _ = cli_pack_push_bytes(out_libs, &item);
+                cur = cur + 1u32;
+            }
+        }
+    }
+    libc_state
+}
+
+pub fn pkg_resolve_native_meta(
+    lock_path: Ref<Array<U8>>,
+    pkg_name: Ref<Array<U8>>,
+    target_str: Ref<Array<U8>>,
+    out_packed_libs: Ref<Array<U8>>
+) -> I32 {
+    let pkg_dir: Array<U8> = [];
+    let version: Array<U8> = [];
+    if !pkg_resolve_lock_entry(lock_path, pkg_name, &pkg_dir, &version) { return -1; }
+    let mdata: Array<U8> = [];
+    let mtokens: Array<U32> = [];
+    if !pkg_read_and_check_manifest(&pkg_dir, pkg_name, &version, &mdata, &mtokens) { return -1; }
+
+    let native_tok = pkg_json_obj_get_str(&mdata, &mtokens, 0u32, "native");
+    if native_tok == 4294967295u32 || pkg_json_kind(&mtokens, native_tok) == 9u32 {
+        return 0;
+    }
+
+    let collected: Array<U8> = [];
+    let base_libc = pkg_parse_native_section(&mdata, &mtokens, native_tok, &collected);
+    if base_libc < 0 { return -1; }
+    var use_libc = base_libc == 1;
+
+    let plat_tok = pkg_json_obj_get_str(&mdata, &mtokens, native_tok, "platforms");
+    if plat_tok != 4294967295u32 && pkg_json_kind(&mtokens, plat_tok) != 9u32 {
+        if pkg_json_kind(&mtokens, plat_tok) != 1u32 { return -1; }
+        let target_tok = pkg_json_obj_get_buf(&mdata, &mtokens, plat_tok, target_str);
+        if target_tok != 4294967295u32 {
+            let plat_libc = pkg_parse_native_section(&mdata, &mtokens, target_tok, &collected);
+            if plat_libc < 0 { return -1; }
+            if plat_libc == 0 {
+                use_libc = false;
+            } else if plat_libc == 1 {
+                use_libc = true;
+            }
+        }
+    }
+
+    // Commit deduplicated library names to out_packed_libs.
+    let lib: Array<U8> = [];
+    let count = cli_pack_count(&collected);
+    var i = 0u32;
+    while i < count {
+        cli_buf_clear(&lib);
+        if cli_pack_get(&collected, i, &lib) {
+            if pkg_pack_index_of(out_packed_libs, &lib) < 0 {
+                let _ = cli_pack_push_bytes(out_packed_libs, &lib);
+            }
+        }
+        i = i + 1u32;
+    }
+    if use_libc { 1 } else { 0 }
+}

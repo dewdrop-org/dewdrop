@@ -1,0 +1,763 @@
+// Pure Dew ELF64 and WebAssembly binary inspection & test/bench case discovery.
+// Requires: tooling/cli/cli_util.dew and stdlib modules.
+
+// ============================================================================
+// Little-endian readers & ULEB128 codec
+// ============================================================================
+
+pub fn ew_read_u16_le(data: Ref<Array<U8>>, off: U32) -> U32 {
+    if off > data.length || data.length - off < 2u32 { return 0u32; }
+    u32_from_u8(data[off]) | (u32_from_u8(data[off + 1u32]) << 8u32)
+}
+
+pub fn ew_read_u32_le(data: Ref<Array<U8>>, off: U32) -> U32 {
+    if off > data.length || data.length - off < 4u32 { return 0u32; }
+    u32_from_u8(data[off])
+    | (u32_from_u8(data[off + 1u32]) << 8u32)
+    | (u32_from_u8(data[off + 2u32]) << 16u32)
+    | (u32_from_u8(data[off + 3u32]) << 24u32)
+}
+
+pub fn ew_read_u64_le(data: Ref<Array<U8>>, off: U32) -> U64 {
+    if off > data.length || data.length - off < 8u32 { return 0u64; }
+    let lo = ew_read_u32_le(data, off);
+    let hi = ew_read_u32_le(data, off + 4u32);
+    u32_pair(lo, hi)
+}
+
+pub fn ew_push_uleb32(out: Ref<Array<U8>>, val: U32) -> Unit {
+    var v = val;
+    while v >= 128u32 {
+        out.push(u8_from_u32_trunc((v & 127u32) | 128u32));
+        v = v >> 7u32;
+    }
+    out.push(u8_from_u32_trunc(v));
+}
+
+fn ew_set_u32_out(out_next: Ref<Array<U32>>, val: U32) -> Unit {
+    if out_next.length == 0u32 {
+        out_next.push(val);
+    } else {
+        out_next[0u32] = val;
+    }
+}
+
+pub fn ew_read_uleb32(data: Ref<Array<U8>>, pos: U32, out_next: Ref<Array<U32>>) -> U32 {
+    var p = pos;
+    var result = 0u32;
+    var shift = 0u32;
+    while shift < 32u32 {
+        if p >= data.length {
+            ew_set_u32_out(out_next, 4294967295u32);
+            return 0u32;
+        }
+        let b = u32_from_u8(data[p]);
+        p = p + 1u32;
+        if shift == 28u32 && b >= 16u32 {
+            ew_set_u32_out(out_next, 4294967295u32);
+            return 0u32;
+        }
+        result = result | ((b & 127u32) << shift);
+        if b < 128u32 {
+            ew_set_u32_out(out_next, p);
+            return result;
+        }
+        shift = shift + 7u32;
+    }
+    ew_set_u32_out(out_next, 4294967295u32);
+    0u32
+}
+
+pub fn ew_skip_uleb_bits(data: Ref<Array<U8>>, pos: U32, end: U32, bits: U32) -> U32 {
+    var p = pos;
+    var shift = 0u32;
+    while shift < bits {
+        if p >= end { return 4294967295u32; }
+        let b = u32_from_u8(data[p]);
+        p = p + 1u32;
+        if b < 128u32 {
+            let rem = bits - shift;
+            if rem < 7u32 {
+                let limit = 1u32 << rem;
+                if b >= limit { return 4294967295u32; }
+            }
+            return p;
+        }
+        shift = shift + 7u32;
+    }
+    4294967295u32
+}
+
+// ============================================================================
+// Byte slice comparison helpers
+// ============================================================================
+
+pub fn ew_slice_eq_str(data: Ref<Array<U8>>, start: U32, end: U32, lit: String) -> Bool {
+    if lit == null || end < start || end > data.length { return false; }
+    if end - start != lit.len { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        if data[start + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+pub fn ew_slice_starts_with(data: Ref<Array<U8>>, start: U32, end: U32, prefix: String) -> Bool {
+    if prefix == null || end < start || end > data.length { return false; }
+    if end - start < prefix.len { return false; }
+    var i = 0u32;
+    while i < prefix.len {
+        if data[start + i] != prefix[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn ew_cstr_end(data: Ref<Array<U8>>, start: U32, limit: U32) -> U32 {
+    var p = start;
+    let lim = if limit > data.length { data.length } else { limit };
+    while p < lim && data[p] != 0u8 {
+        p = p + 1u32;
+    }
+    p
+}
+
+// ============================================================================
+// ELF64 parsing & validation
+// ============================================================================
+
+fn ew_elf_check_magic(data: Ref<Array<U8>>) -> Bool {
+    if data.length < 64u32 { return false; }
+    data[0u32] == 127u8
+    && data[1u32] == 69u8
+    && data[2u32] == 76u8
+    && data[3u32] == 70u8
+    && data[4u32] == 2u8
+    && data[5u32] == 1u8
+    && data[6u32] == 1u8
+}
+
+fn ew_u64_fits_len(off: U64, size: U64, len: U32) -> Bool {
+    let lim = u32_pair(len, 0u32);
+    if off > lim { return false; }
+    size <= lim - off
+}
+
+// Validate ELF64 header and write [shoff, shnum, shstr_off, shstr_size] to out_hdr.
+fn ew_elf_read_shdr_meta(data: Ref<Array<U8>>, machine: U32, out_hdr: Ref<Array<U32>>) -> Bool {
+    if !ew_elf_check_magic(data) { return false; }
+    let e_type = ew_read_u16_le(data, 16u32);
+    if e_type != 1u32 && e_type != 2u32 && e_type != 3u32 { return false; }
+    let e_machine = ew_read_u16_le(data, 18u32);
+    if machine != 0u32 && e_machine != machine { return false; }
+    let e_shoff = ew_read_u64_le(data, 40u32);
+    let e_shentsize = ew_read_u16_le(data, 58u32);
+    let e_shnum = ew_read_u16_le(data, 60u32);
+    let e_shstrndx = ew_read_u16_le(data, 62u32);
+    if e_shentsize != 64u32 || e_shnum == 0u32 || e_shstrndx >= e_shnum { return false; }
+    let table_bytes = u32_pair(e_shnum, 0u32) * 64u64;
+    if !ew_u64_fits_len(e_shoff, table_bytes, data.length) { return false; }
+    let shoff32 = u32_low(e_shoff);
+    let shstr_hdr = shoff32 + e_shstrndx * 64u32;
+    let shstr_off = ew_read_u64_le(data, shstr_hdr + 24u32);
+    let shstr_size = ew_read_u64_le(data, shstr_hdr + 32u32);
+    if !ew_u64_fits_len(shstr_off, shstr_size, data.length) { return false; }
+    out_hdr.push(shoff32);
+    out_hdr.push(e_shnum);
+    out_hdr.push(u32_low(shstr_off));
+    out_hdr.push(u32_low(shstr_size));
+    true
+}
+
+pub fn ew_elf_find_section(data: Ref<Array<U8>>, machine: U32, name: String, out_span: Ref<Array<U32>>) -> Bool {
+    let hdr: Array<U32> = [];
+    if !ew_elf_read_shdr_meta(data, machine, &hdr) { return false; }
+    let shoff = hdr[0u32];
+    let shnum = hdr[1u32];
+    let shstr_off = hdr[2u32];
+    let shstr_end = shstr_off + hdr[3u32];
+    var i = 0u32;
+    while i < shnum {
+        let entry = shoff + i * 64u32;
+        let name_off = ew_read_u32_le(data, entry);
+        if name_off < hdr[3u32] {
+            let ns = shstr_off + name_off;
+            let ne = ew_cstr_end(data, ns, shstr_end);
+            if ew_slice_eq_str(data, ns, ne, name) {
+                let sh_type = ew_read_u32_le(data, entry + 4u32);
+                let sec_off = ew_read_u64_le(data, entry + 24u32);
+                let sec_size = ew_read_u64_le(data, entry + 32u32);
+                if sh_type != 8u32 && !ew_u64_fits_len(sec_off, sec_size, data.length) {
+                    return false;
+                }
+                out_span.push(u32_low(sec_off));
+                out_span.push(u32_low(sec_size));
+                return true;
+            }
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn ew_elf_is_text_index(indices: Ref<Array<U32>>, idx: U32) -> Bool {
+    var i = 0u32;
+    while i < indices.length {
+        if indices[i] == idx { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+pub fn ew_elf_global_functions(data: Ref<Array<U8>>, machine: U32, out_packed: Ref<Array<U8>>) -> Bool {
+    let hdr: Array<U32> = [];
+    if !ew_elf_read_shdr_meta(data, machine, &hdr) { return false; }
+    let shoff = hdr[0u32];
+    let shnum = hdr[1u32];
+    let shstr_off = hdr[2u32];
+    let shstr_end = shstr_off + hdr[3u32];
+
+    let text_indices: Array<U32> = [];
+    var sym_off = 0u32;
+    var sym_size = 0u32;
+    var has_sym = false;
+    var str_off = 0u32;
+    var str_size = 0u32;
+    var has_str = false;
+
+    var i = 0u32;
+    while i < shnum {
+        let entry = shoff + i * 64u32;
+        let name_off = ew_read_u32_le(data, entry);
+        if name_off < hdr[3u32] {
+            let ns = shstr_off + name_off;
+            let ne = ew_cstr_end(data, ns, shstr_end);
+            if ew_slice_eq_str(data, ns, ne, ".text") || ew_slice_starts_with(data, ns, ne, ".text.locality.") {
+                text_indices.push(i);
+            } else if ew_slice_eq_str(data, ns, ne, ".symtab") {
+                let s_off = ew_read_u64_le(data, entry + 24u32);
+                let s_sz = ew_read_u64_le(data, entry + 32u32);
+                if !ew_u64_fits_len(s_off, s_sz, data.length) { return false; }
+                sym_off = u32_low(s_off);
+                sym_size = u32_low(s_sz);
+                has_sym = true;
+            } else if ew_slice_eq_str(data, ns, ne, ".strtab") {
+                let s_off = ew_read_u64_le(data, entry + 24u32);
+                let s_sz = ew_read_u64_le(data, entry + 32u32);
+                if !ew_u64_fits_len(s_off, s_sz, data.length) { return false; }
+                str_off = u32_low(s_off);
+                str_size = u32_low(s_sz);
+                has_str = true;
+            }
+        }
+        i = i + 1u32;
+    }
+    if !has_sym || !has_str { return false; }
+    let str_end = str_off + str_size;
+    var pos = 0u32;
+    while pos + 24u32 <= sym_size {
+        let base = sym_off + pos;
+        let st_name = ew_read_u32_le(data, base);
+        let st_info = data[base + 4u32];
+        let st_shndx = ew_read_u16_le(data, base + 6u32);
+        if st_name != 0u32 && st_info == 18u8 && ew_elf_is_text_index(&text_indices, st_shndx) {
+            if st_name < str_size {
+                let ns = str_off + st_name;
+                let ne = ew_cstr_end(data, ns, str_end);
+                cli_buf_append_slice(out_packed, data, ns, ne);
+                out_packed.push(0u8);
+            }
+        }
+        pos = pos + 24u32;
+    }
+    true
+}
+
+pub fn ew_elf_undefined_symbols(data: Ref<Array<U8>>, machine: U32, out_packed: Ref<Array<U8>>) -> Bool {
+    let sym_span: Array<U32> = [];
+    let str_span: Array<U32> = [];
+    if !ew_elf_find_section(data, machine, ".symtab", &sym_span) { return false; }
+    if !ew_elf_find_section(data, machine, ".strtab", &str_span) { return false; }
+    let sym_off = sym_span[0u32];
+    let sym_size = sym_span[1u32];
+    let str_off = str_span[0u32];
+    let str_size = str_span[1u32];
+    let str_end = str_off + str_size;
+    var pos = 0u32;
+    while pos + 24u32 <= sym_size {
+        let base = sym_off + pos;
+        let st_name = ew_read_u32_le(data, base);
+        let st_shndx = ew_read_u16_le(data, base + 6u32);
+        if st_name != 0u32 && st_shndx == 0u32 && st_name < str_size {
+            let ns = str_off + st_name;
+            let ne = ew_cstr_end(data, ns, str_end);
+            cli_buf_append_slice(out_packed, data, ns, ne);
+            out_packed.push(0u8);
+        }
+        pos = pos + 24u32;
+    }
+    true
+}
+
+fn ew_is_optional_entry(data: Ref<Array<U8>>, ns: U32, ne: U32) -> Bool {
+    ew_slice_eq_str(data, ns, ne, "dw_run")
+    || ew_slice_eq_str(data, ns, ne, "dw_main")
+    || ew_slice_eq_str(data, ns, ne, "dw_on_event")
+    || ew_slice_eq_str(data, ns, ne, "dw_bridge_entry")
+    || ew_slice_eq_str(data, ns, ne, "dh_before_run")
+    || ew_slice_eq_str(data, ns, ne, "dh_options")
+}
+
+pub fn ew_check_freestanding_elf(data: Ref<Array<U8>>) -> Bool {
+    if !ew_elf_check_magic(data) { return false; }
+    let e_type = ew_read_u16_le(data, 16u32);
+    // Must be an ELF executable (ET_EXEC = 2; ET_DYN = 3 also checked against PT_DYNAMIC/PT_INTERP).
+    if e_type != 2u32 && e_type != 3u32 { return false; }
+
+    // Check program headers: must not contain PT_DYNAMIC (2) or PT_INTERP (3).
+    let e_phoff = ew_read_u64_le(data, 32u32);
+    let e_phentsize = ew_read_u16_le(data, 54u32);
+    let e_phnum = ew_read_u16_le(data, 56u32);
+    if e_phnum == 0u32 || e_phentsize < 56u32 { return false; }
+    let ph_bytes = u32_pair(e_phnum, 0u32) * u32_pair(e_phentsize, 0u32);
+    if !ew_u64_fits_len(e_phoff, ph_bytes, data.length) { return false; }
+    let phoff32 = u32_low(e_phoff);
+    var pi = 0u32;
+    while pi < e_phnum {
+        let p_type = ew_read_u32_le(data, phoff32 + pi * e_phentsize);
+        if p_type == 2u32 || p_type == 3u32 { return false; }
+        pi = pi + 1u32;
+    }
+
+    // Check section headers for SHT_DYNAMIC (6) or SHT_DYNSYM (11).
+    let hdr: Array<U32> = [];
+    if !ew_elf_read_shdr_meta(data, 0u32, &hdr) { return false; }
+    let shoff = hdr[0u32];
+    let shnum = hdr[1u32];
+    var si = 0u32;
+    while si < shnum {
+        let sh_type = ew_read_u32_le(data, shoff + si * 64u32 + 4u32);
+        if sh_type == 6u32 || sh_type == 11u32 { return false; }
+        si = si + 1u32;
+    }
+
+    // Inspect .symtab / .strtab: must define _start and have no disallowed UND symbols.
+    let sym_span: Array<U32> = [];
+    let str_span: Array<U32> = [];
+    if !ew_elf_find_section(data, 0u32, ".symtab", &sym_span) { return false; }
+    if !ew_elf_find_section(data, 0u32, ".strtab", &str_span) { return false; }
+    let sym_off = sym_span[0u32];
+    let sym_size = sym_span[1u32];
+    let str_off = str_span[0u32];
+    let str_size = str_span[1u32];
+    let str_end = str_off + str_size;
+
+    var has_start = false;
+    var pos = 0u32;
+    while pos + 24u32 <= sym_size {
+        let base = sym_off + pos;
+        let st_name = ew_read_u32_le(data, base);
+        let st_info = data[base + 4u32];
+        let st_shndx = ew_read_u16_le(data, base + 6u32);
+        if st_name != 0u32 && st_name < str_size {
+            let ns = str_off + st_name;
+            let ne = ew_cstr_end(data, ns, str_end);
+            if st_shndx == 0u32 {
+                let bind = u32_from_u8(st_info) >> 4u32;
+                if bind != 2u32 || !ew_is_optional_entry(data, ns, ne) {
+                    return false;
+                }
+            } else if ew_slice_eq_str(data, ns, ne, "_start") {
+                has_start = true;
+            }
+        }
+        pos = pos + 24u32;
+    }
+    has_start
+}
+
+// ============================================================================
+// WebAssembly binary inspection
+// ============================================================================
+
+pub fn ew_wasm_check_header(data: Ref<Array<U8>>) -> Bool {
+    if data.length < 8u32 { return false; }
+    data[0u32] == 0u8
+    && data[1u32] == 97u8
+    && data[2u32] == 115u8
+    && data[3u32] == 109u8
+    && data[4u32] == 1u8
+    && data[5u32] == 0u8
+    && data[6u32] == 0u8
+    && data[7u32] == 0u8
+}
+
+pub fn ew_wasm_skip_valtype(data: Ref<Array<U8>>, pos: U32, end: U32) -> U32 {
+    if pos >= end { return 4294967295u32; }
+    let b = data[pos];
+    if b == 99u8 || b == 100u8 {
+        ew_skip_uleb_bits(data, pos + 1u32, end, 33u32)
+    } else {
+        pos + 1u32
+    }
+}
+
+pub fn ew_wasm_skip_limits(data: Ref<Array<U8>>, pos: U32, end: U32) -> U32 {
+    let next: Array<U32> = [0u32];
+    let flags = ew_read_uleb32(data, pos, &next);
+    var p = next[0u32];
+    if p > end { return 4294967295u32; }
+    let bits = if (flags & 4u32) != 0u32 { 64u32 } else { 32u32 };
+    p = ew_skip_uleb_bits(data, p, end, bits);
+    if p > end { return 4294967295u32; }
+    if (flags & 1u32) != 0u32 {
+        p = ew_skip_uleb_bits(data, p, end, bits);
+        if p > end { return 4294967295u32; }
+    }
+    if (flags & 8u32) != 0u32 {
+        p = ew_skip_uleb_bits(data, p, end, 32u32);
+        if p > end { return 4294967295u32; }
+    }
+    p
+}
+
+// Parse export section payload at [sec_start, sec_end) into packed names (func kind==0 only).
+fn ew_wasm_parse_func_exports(data: Ref<Array<U8>>, sec_start: U32, sec_end: U32, out_packed: Ref<Array<U8>>) -> Bool {
+    let next: Array<U32> = [0u32];
+    let count = ew_read_uleb32(data, sec_start, &next);
+    var p = next[0u32];
+    if p > sec_end { return false; }
+    var i = 0u32;
+    while i < count {
+        let nlen = ew_read_uleb32(data, p, &next);
+        let ns = next[0u32];
+        if ns > sec_end || sec_end - ns < nlen { return false; }
+        let ne = ns + nlen;
+        if ne >= sec_end { return false; }
+        let kind = data[ne];
+        let _ = ew_read_uleb32(data, ne + 1u32, &next);
+        p = next[0u32];
+        if p > sec_end { return false; }
+        if kind == 0u8 {
+            cli_buf_append_slice(out_packed, data, ns, ne);
+            out_packed.push(0u8);
+        }
+        i = i + 1u32;
+    }
+    p == sec_end
+}
+
+pub fn ew_wasm_exports(data: Ref<Array<U8>>, out_packed: Ref<Array<U8>>) -> Bool {
+    if !ew_wasm_check_header(data) { return false; }
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    while pos < data.length {
+        let sec_id = data[pos];
+        let sec_size = ew_read_uleb32(data, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > data.length || data.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == 7u8 {
+            if !ew_wasm_parse_func_exports(data, sec_start, sec_end, out_packed) { return false; }
+        }
+        pos = sec_end;
+    }
+    true
+}
+
+pub fn ew_wasm_find_custom(data: Ref<Array<U8>>, name: String, out_payload: Ref<Array<U8>>) -> Bool {
+    if !ew_wasm_check_header(data) { return false; }
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    while pos < data.length {
+        let sec_id = data[pos];
+        let sec_size = ew_read_uleb32(data, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > data.length || data.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == 0u8 {
+            let nlen = ew_read_uleb32(data, sec_start, &next);
+            let ns = next[0u32];
+            if ns > sec_end || sec_end - ns < nlen { return false; }
+            let ne = ns + nlen;
+            if ew_slice_eq_str(data, ns, ne, name) {
+                cli_buf_append_slice(out_payload, data, ne, sec_end);
+                return true;
+            }
+        }
+        pos = sec_end;
+    }
+    false
+}
+
+// Extract all Wasm imports into packed module/name buffers and kind array.
+pub fn ew_wasm_all_imports(
+    data: Ref<Array<U8>>,
+    out_mods: Ref<Array<U8>>,
+    out_names: Ref<Array<U8>>,
+    out_kinds: Ref<Array<U32>>
+) -> Bool {
+    if !ew_wasm_check_header(data) { return false; }
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    while pos < data.length {
+        let sec_id = data[pos];
+        let sec_size = ew_read_uleb32(data, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > data.length || data.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == 2u8 {
+            let count = ew_read_uleb32(data, sec_start, &next);
+            var p = next[0u32];
+            if p > sec_end { return false; }
+            var i = 0u32;
+            while i < count {
+                let mlen = ew_read_uleb32(data, p, &next);
+                let ms = next[0u32];
+                if ms > sec_end || sec_end - ms < mlen { return false; }
+                let me = ms + mlen;
+                let nlen = ew_read_uleb32(data, me, &next);
+                let ns = next[0u32];
+                if ns > sec_end || sec_end - ns < nlen { return false; }
+                let ne = ns + nlen;
+                if ne >= sec_end { return false; }
+                let kind = u32_from_u8(data[ne]);
+                p = ne + 1u32;
+                if kind == 0u32 {
+                    let _ = ew_read_uleb32(data, p, &next);
+                    p = next[0u32];
+                } else if kind == 1u32 {
+                    p = ew_wasm_skip_valtype(data, p, sec_end);
+                    if p > sec_end { return false; }
+                    p = ew_wasm_skip_limits(data, p, sec_end);
+                } else if kind == 2u32 {
+                    p = ew_wasm_skip_limits(data, p, sec_end);
+                } else if kind == 3u32 {
+                    p = ew_wasm_skip_valtype(data, p, sec_end);
+                    if p >= sec_end { return false; }
+                    p = p + 1u32;
+                } else if kind == 4u32 {
+                    if p >= sec_end { return false; }
+                    let _ = ew_read_uleb32(data, p + 1u32, &next);
+                    p = next[0u32];
+                } else {
+                    return false;
+                }
+                if p > sec_end { return false; }
+                cli_buf_append_slice(out_mods, data, ms, me);
+                out_mods.push(0u8);
+                cli_buf_append_slice(out_names, data, ns, ne);
+                out_names.push(0u8);
+                out_kinds.push(kind);
+                i = i + 1u32;
+            }
+            if p != sec_end { return false; }
+        }
+        pos = sec_end;
+    }
+    true
+}
+
+// Extract all Wasm exports (all kinds) into packed names, kind array, index array.
+pub fn ew_wasm_all_exports(
+    data: Ref<Array<U8>>,
+    out_names: Ref<Array<U8>>,
+    out_kinds: Ref<Array<U32>>,
+    out_indices: Ref<Array<U32>>
+) -> Bool {
+    if !ew_wasm_check_header(data) { return false; }
+    let next: Array<U32> = [0u32];
+    var pos = 8u32;
+    while pos < data.length {
+        let sec_id = data[pos];
+        let sec_size = ew_read_uleb32(data, pos + 1u32, &next);
+        let sec_start = next[0u32];
+        if sec_start > data.length || data.length - sec_start < sec_size { return false; }
+        let sec_end = sec_start + sec_size;
+        if sec_id == 7u8 {
+            let count = ew_read_uleb32(data, sec_start, &next);
+            var p = next[0u32];
+            if p > sec_end { return false; }
+            var i = 0u32;
+            while i < count {
+                let nlen = ew_read_uleb32(data, p, &next);
+                let ns = next[0u32];
+                if ns > sec_end || sec_end - ns < nlen { return false; }
+                let ne = ns + nlen;
+                if ne >= sec_end { return false; }
+                let kind = u32_from_u8(data[ne]);
+                let idx = ew_read_uleb32(data, ne + 1u32, &next);
+                p = next[0u32];
+                if p > sec_end { return false; }
+                cli_buf_append_slice(out_names, data, ns, ne);
+                out_names.push(0u8);
+                out_kinds.push(kind);
+                out_indices.push(idx);
+                i = i + 1u32;
+            }
+            if p != sec_end { return false; }
+        }
+        pos = sec_end;
+    }
+    true
+}
+
+// ============================================================================
+// Test & benchmark case discovery
+// ============================================================================
+
+fn ew_is_lower_hex(b: U8) -> Bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn ew_hex_val(b: U8) -> U32 {
+    if b >= 48u8 && b <= 57u8 { u32_from_u8(b) - 48u32 } else { u32_from_u8(b) - 87u32 }
+}
+
+// Check whether packed slice [s, e) matches (?:dw_)?\.(?:test|bench)\.([0-9a-f]{8})\.((?:[0-9a-f]{2})*).
+// On match, writes [offset_start, label_start] to out_pos (appending or overwriting indices 0..1) and returns true.
+fn ew_match_case_symbol(buf: Ref<Array<U8>>, s: U32, e: U32, is_bench: Bool, out_pos: Ref<Array<U32>>) -> Bool {
+    var p = s;
+    if e - p >= 3u32 && buf[p] == 100u8 && buf[p + 1u32] == 119u8 && buf[p + 2u32] == 95u8 {
+        p = p + 3u32;
+    }
+    let tag = if is_bench { ".bench." } else { ".test." };
+    if !ew_slice_starts_with(buf, p, e, tag) { return false; }
+    p = p + tag.len;
+    if e - p < 9u32 { return false; }
+    let off_start = p;
+    var k = 0u32;
+    while k < 8u32 {
+        if !ew_is_lower_hex(buf[p + k]) { return false; }
+        k = k + 1u32;
+    }
+    p = p + 8u32;
+    if buf[p] != 46u8 { return false; }
+    p = p + 1u32;
+    let label_start = p;
+    let label_len = e - label_start;
+    if (label_len & 1u32) != 0u32 { return false; }
+    var j = label_start;
+    while j < e {
+        if !ew_is_lower_hex(buf[j]) { return false; }
+        j = j + 1u32;
+    }
+    if out_pos.length < 2u32 {
+        out_pos.push(off_start);
+        out_pos.push(label_start);
+    } else {
+        out_pos[0u32] = off_start;
+        out_pos[1u32] = label_start;
+    }
+    true
+}
+
+// Compare two matched cases by (8-byte hex offset, full symbol name).
+fn ew_case_entry_cmp(buf: Ref<Array<U8>>, meta: Ref<Array<U32>>, idx1: U32, idx2: U32) -> I32 {
+    let b1 = idx1 * 4u32;
+    let b2 = idx2 * 4u32;
+    let off1 = meta[b1];
+    let s1 = meta[b1 + 1u32];
+    let e1 = meta[b1 + 2u32];
+    let off2 = meta[b2];
+    let s2 = meta[b2 + 1u32];
+    let e2 = meta[b2 + 2u32];
+    var i = 0u32;
+    while i < 8u32 {
+        let a = buf[off1 + i];
+        let b = buf[off2 + i];
+        if a < b { return -1; }
+        if a > b { return 1; }
+        i = i + 1u32;
+    }
+    let l1 = e1 - s1;
+    let l2 = e2 - s2;
+    let m = if l1 < l2 { l1 } else { l2 };
+    var k = 0u32;
+    while k < m {
+        let a = buf[s1 + k];
+        let b = buf[s2 + k];
+        if a < b { return -1; }
+        if a > b { return 1; }
+        k = k + 1u32;
+    }
+    if l1 < l2 { -1 } else if l1 > l2 { 1 } else { 0 }
+}
+
+fn ew_append_hex_decoded(out: Ref<Array<U8>>, buf: Ref<Array<U8>>, start: U32, end: U32) -> Unit {
+    var p = start;
+    while p + 1u32 < end {
+        let hi = ew_hex_val(buf[p]);
+        let lo = ew_hex_val(buf[p + 1u32]);
+        out.push(u8_from_u32_trunc((hi << 4u32) | lo));
+        p = p + 2u32;
+    }
+}
+
+pub fn ew_discover_cases(
+    data: Ref<Array<U8>>,
+    is_wasm: Bool,
+    machine: U32,
+    is_bench: Bool,
+    out_symbols: Ref<Array<U8>>,
+    out_descs: Ref<Array<U8>>
+) -> Bool {
+    let names: Array<U8> = [];
+    let ok = if is_wasm {
+        ew_wasm_exports(data, &names)
+    } else {
+        ew_elf_global_functions(data, machine, &names)
+    };
+    if !ok { return false; }
+
+    // meta holds 4 U32s per matched case: [off_start, sym_start, sym_end, label_start]
+    let meta: Array<U32> = [];
+    let order: Array<U32> = [];
+    let match_pos: Array<U32> = [0u32, 0u32];
+    var pos = 0u32;
+    while pos < names.length {
+        var end = pos;
+        while end < names.length && names[end] != 0u8 {
+            end = end + 1u32;
+        }
+        if ew_match_case_symbol(&names, pos, end, is_bench, &match_pos) {
+            let idx = order.length;
+            meta.push(match_pos[0u32]);
+            meta.push(pos);
+            meta.push(end);
+            meta.push(match_pos[1u32]);
+            order.push(idx);
+        }
+        pos = end + 1u32;
+    }
+
+    // Insertion sort order by (offset, symbol_name).
+    var i = 1u32;
+    while i < order.length {
+        let key = order[i];
+        var j = i;
+        while j > 0u32 {
+            let prev = order[j - 1u32];
+            if ew_case_entry_cmp(&names, &meta, prev, key) <= 0 { break; }
+            order[j] = prev;
+            j = j - 1u32;
+        }
+        order[j] = key;
+        i = i + 1u32;
+    }
+
+    var k = 0u32;
+    while k < order.length {
+        let b = order[k] * 4u32;
+        let sym_s = meta[b + 1u32];
+        let sym_e = meta[b + 2u32];
+        let lbl_s = meta[b + 3u32];
+        cli_buf_append_slice(out_symbols, &names, sym_s, sym_e);
+        out_symbols.push(0u8);
+        ew_append_hex_decoded(out_descs, &names, lbl_s, sym_e);
+        out_descs.push(0u8);
+        k = k + 1u32;
+    }
+    true
+}

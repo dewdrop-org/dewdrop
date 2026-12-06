@@ -1,0 +1,2249 @@
+// Pure-Dew native debug model parser (DEWDBG01/DEWDBG02) and streaming DWARF5 encoder.
+// Processes one function at a time so peak memory stays flat even on large programs.
+// Requires: stdlib/types.dew, stdlib/bytes.dew, stdlib/binbuf.dew, stdlib/numbers.dew,
+//           stdlib/json.dew, tooling/cli/cli_util.dew, tooling/cli/dwarf_crypto.dew.
+
+// Section IDs used in unified `fixups: Array<U32>` (stride 4):
+//   [owner_sec_id | (width << 8), offset_in_owner, target_sec_id, addend_u32]
+//   0=.text, 1=.debug_abbrev, 2=.debug_info, 3=.debug_line, 4=.debug_loclists,
+//   5=.debug_rnglists, 6=.debug_frame, 7=.debug_dew_sources, 8=.debug_dew_types.
+
+pub fn de_native_debug_flags(data: Ref<Array<U8>>) -> I32 {
+    if data.length < 9u32 { return -1; }
+    let is_v1 = data[0u32] == 68u8 && data[1u32] == 69u8 && data[2u32] == 87u8 && data[3u32] == 68u8 &&
+        data[4u32] == 66u8 && data[5u32] == 71u8 && data[6u32] == 48u8 && data[7u32] == 49u8;
+    let is_v2 = data[0u32] == 68u8 && data[1u32] == 69u8 && data[2u32] == 87u8 && data[3u32] == 68u8 &&
+        data[4u32] == 66u8 && data[5u32] == 71u8 && data[6u32] == 48u8 && data[7u32] == 50u8;
+    if !is_v1 && !is_v2 { return -1; }
+    let flags = u32_from_u8(data[8u32]);
+    let level = flags & 3u32;
+    if (flags & (4294967295u32 ^ 27u32)) != 0u32 || level == 3u32 || flags == 0u32 {
+        return -1;
+    }
+    if (flags & 16u32) != 0u32 && level == 0u32 { return -1; }
+    if is_v1 && (flags & 24u32) != 0u32 { return -1; }
+    reinterpret::<I32>(flags)
+}
+
+fn de_push_fixup(fixups: Ref<Array<U32>>, owner: U32, offset: U32, target: U32, addend: U32, width: U32) -> Unit {
+    fixups.push(owner | (width << 8u32));
+    fixups.push(offset);
+    fixups.push(target);
+    fixups.push(addend);
+}
+
+fn de_sec_ref(buf: Ref<Array<U8>>, fixups: Ref<Array<U32>>, owner: U32, target: U32, addend: U32, width: U32) -> Unit {
+    de_push_fixup(fixups, owner, buf.length, target, addend, width);
+    if width == 8u32 {
+        let _ = binbuf_write_u64_le(buf, 0u64);
+    } else {
+        let _ = binbuf_write_u32_le(buf, 0u32);
+    }
+}
+
+fn de_sec_addr(buf: Ref<Array<U8>>, fixups: Ref<Array<U32>>, owner: U32, pc: U32) -> Unit {
+    de_sec_ref(buf, fixups, owner, 0u32, pc, 8u32);
+}
+
+fn de_finish_len(buf: Ref<Array<U8>>, start: U32) -> Unit {
+    binbuf_patch_u32_le(buf, start, buf.length - start - 4u32);
+}
+
+fn de_pool_push_slice(pool: Ref<Array<U8>>, src: Ref<Array<U8>>, off: U32, len: U32) -> U32 {
+    let p_off = pool.length;
+    var i = 0u32;
+    while i < len {
+        pool.push(src[off + i]);
+        i = i + 1u32;
+    }
+    p_off
+}
+
+fn de_pool_push_str(pool: Ref<Array<U8>>, s: String) -> U32 {
+    let p_off = pool.length;
+    var i = 0u32;
+    while i < s.len {
+        pool.push(s[i]);
+        i = i + 1u32;
+    }
+    p_off
+}
+
+fn de_write_pool_cstr(dst: Ref<Array<U8>>, pool: Ref<Array<U8>>, off: U32, len: U32) -> Unit {
+    var i = 0u32;
+    while i < len {
+        dst.push(pool[off + i]);
+        i = i + 1u32;
+    }
+    dst.push(0u8);
+}
+
+fn de_pool_eq(pool: Ref<Array<U8>>, a_off: U32, a_len: U32, b_off: U32, b_len: U32) -> Bool {
+    if a_len != b_len { return false; }
+    var i = 0u32;
+    while i < a_len {
+        if pool[a_off + i] != pool[b_off + i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn de_pool_eq_str(pool: Ref<Array<U8>>, off: U32, len: U32, s: String) -> Bool {
+    if s == null || len != s.len { return false; }
+    var i = 0u32;
+    while i < len {
+        if pool[off + i] != s[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn de_arch_stack(machine: U32) -> U32 {
+    if machine == 62u32 { 7u32 } else if machine == 183u32 { 31u32 } else { 2u32 }
+}
+
+fn de_arch_ra(machine: U32) -> U32 {
+    if machine == 62u32 { 16u32 } else if machine == 183u32 { 30u32 } else { 1u32 }
+}
+
+fn de_arch_entry_cfa(machine: U32) -> U32 {
+    if machine == 62u32 { 8u32 } else { 0u32 }
+}
+
+fn de_arch_frame_base(machine: U32) -> U8 {
+    if machine == 62u32 { 86u8 } else { 156u8 } // 0x56 (DW_OP_reg6=RBP) or 0x9C (DW_OP_call_frame_cfa)
+}
+
+pub fn de_arch_abs64(machine: U32) -> U32 {
+    if machine == 62u32 { 1u32 } else if machine == 183u32 { 257u32 } else { 2u32 }
+}
+
+pub fn de_arch_abs32(machine: U32) -> U32 {
+    if machine == 62u32 { 10u32 } else if machine == 183u32 { 258u32 } else { 1u32 }
+}
+
+// ============================================================================
+// Section 1: .debug_abbrev (18 fixed DWARF5 abbreviations)
+// ============================================================================
+
+fn de_abbrev_entry(out: Ref<Array<U8>>, code: U32, tag: U32, has_children: U8) -> Unit {
+    let _ = binbuf_write_uleb32(out, code);
+    let _ = binbuf_write_uleb32(out, tag);
+    let _ = binbuf_write_u8(out, has_children);
+}
+
+fn de_abbrev_attr(out: Ref<Array<U8>>, attr: U32, form: U32) -> Unit {
+    let _ = binbuf_write_uleb32(out, attr);
+    let _ = binbuf_write_uleb32(out, form);
+}
+
+fn de_abbrev_end(out: Ref<Array<U8>>) -> Unit {
+    let _ = binbuf_write_u8(out, 0u8);
+    let _ = binbuf_write_u8(out, 0u8);
+}
+
+pub fn de_emit_abbrev(out: Ref<Array<U8>>) -> Unit {
+    // 1: DW_TAG_compile_unit
+    de_abbrev_entry(out, 1u32, 17u32, 1u8);
+    de_abbrev_attr(out, 37u32, 8u32);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 16u32, 23u32);
+    de_abbrev_attr(out, 17u32, 1u32);
+    de_abbrev_attr(out, 18u32, 6u32);
+    de_abbrev_end(out);
+
+    // 2: DW_TAG_base_type
+    de_abbrev_entry(out, 2u32, 36u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 62u32, 11u32);
+    de_abbrev_attr(out, 11u32, 11u32);
+    de_abbrev_end(out);
+
+    // 3: DW_TAG_subprogram (with children)
+    de_abbrev_entry(out, 3u32, 46u32, 1u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 110u32, 8u32);
+    de_abbrev_attr(out, 58u32, 15u32);
+    de_abbrev_attr(out, 59u32, 15u32);
+    de_abbrev_attr(out, 17u32, 1u32);
+    de_abbrev_attr(out, 18u32, 6u32);
+    de_abbrev_attr(out, 64u32, 24u32);
+    de_abbrev_end(out);
+
+    // 4: DW_TAG_formal_parameter (with location)
+    de_abbrev_entry(out, 4u32, 5u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 58u32, 15u32);
+    de_abbrev_attr(out, 59u32, 15u32);
+    de_abbrev_attr(out, 73u32, 19u32);
+    de_abbrev_attr(out, 2u32, 23u32);
+    de_abbrev_end(out);
+
+    // 5: DW_TAG_variable (with location)
+    de_abbrev_entry(out, 5u32, 52u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 58u32, 15u32);
+    de_abbrev_attr(out, 59u32, 15u32);
+    de_abbrev_attr(out, 73u32, 19u32);
+    de_abbrev_attr(out, 2u32, 23u32);
+    de_abbrev_end(out);
+
+    // 6: DW_TAG_lexical_block (low_pc, high_pc)
+    de_abbrev_entry(out, 6u32, 11u32, 1u8);
+    de_abbrev_attr(out, 17u32, 1u32);
+    de_abbrev_attr(out, 18u32, 6u32);
+    de_abbrev_end(out);
+
+    // 7: DW_TAG_subprogram (no children)
+    de_abbrev_entry(out, 7u32, 46u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 110u32, 8u32);
+    de_abbrev_attr(out, 58u32, 15u32);
+    de_abbrev_attr(out, 59u32, 15u32);
+    de_abbrev_attr(out, 17u32, 1u32);
+    de_abbrev_attr(out, 18u32, 6u32);
+    de_abbrev_attr(out, 64u32, 24u32);
+    de_abbrev_end(out);
+
+    // 8: DW_TAG_array_type (SIMD vector)
+    de_abbrev_entry(out, 8u32, 1u32, 1u8);
+    de_abbrev_attr(out, 73u32, 19u32);
+    de_abbrev_attr(out, 11u32, 11u32);
+    de_abbrev_attr(out, 8455u32, 25u32); // 0x2107 DW_AT_GNU_vector, DW_FORM_flag_present
+    de_abbrev_end(out);
+
+    // 9: DW_TAG_subrange_type
+    de_abbrev_entry(out, 9u32, 33u32, 0u8);
+    de_abbrev_attr(out, 55u32, 11u32);
+    de_abbrev_end(out);
+
+    // 10: DW_TAG_lexical_block (DW_AT_ranges)
+    de_abbrev_entry(out, 10u32, 11u32, 1u8);
+    de_abbrev_attr(out, 85u32, 23u32);
+    de_abbrev_end(out);
+
+    // 11: DW_TAG_typedef
+    de_abbrev_entry(out, 11u32, 22u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 73u32, 19u32);
+    de_abbrev_end(out);
+
+    // 12: DW_TAG_enumeration_type (Unit)
+    de_abbrev_entry(out, 12u32, 4u32, 1u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 73u32, 19u32);
+    de_abbrev_attr(out, 11u32, 11u32);
+    de_abbrev_end(out);
+
+    // 13: DW_TAG_enumerator
+    de_abbrev_entry(out, 13u32, 40u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 28u32, 11u32);
+    de_abbrev_end(out);
+
+    // 14: Abstract DW_TAG_subprogram (inlined callee origin)
+    de_abbrev_entry(out, 14u32, 46u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 58u32, 15u32);
+    de_abbrev_attr(out, 59u32, 15u32);
+    de_abbrev_attr(out, 32u32, 11u32);
+    de_abbrev_end(out);
+
+    // 15: DW_TAG_inlined_subroutine (no children)
+    de_abbrev_entry(out, 15u32, 29u32, 0u8);
+    de_abbrev_attr(out, 49u32, 19u32);
+    de_abbrev_attr(out, 17u32, 1u32);
+    de_abbrev_attr(out, 18u32, 6u32);
+    de_abbrev_attr(out, 88u32, 15u32);
+    de_abbrev_attr(out, 89u32, 15u32);
+    de_abbrev_end(out);
+
+    // 16: DW_TAG_inlined_subroutine (with children)
+    de_abbrev_entry(out, 16u32, 29u32, 1u8);
+    de_abbrev_attr(out, 49u32, 19u32);
+    de_abbrev_attr(out, 17u32, 1u32);
+    de_abbrev_attr(out, 18u32, 6u32);
+    de_abbrev_attr(out, 88u32, 15u32);
+    de_abbrev_attr(out, 89u32, 15u32);
+    de_abbrev_end(out);
+
+    // 17: Optimized-out DW_TAG_formal_parameter (no location)
+    de_abbrev_entry(out, 17u32, 5u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 58u32, 15u32);
+    de_abbrev_attr(out, 59u32, 15u32);
+    de_abbrev_attr(out, 73u32, 19u32);
+    de_abbrev_end(out);
+
+    // 18: Optimized-out DW_TAG_variable (no location)
+    de_abbrev_entry(out, 18u32, 52u32, 0u8);
+    de_abbrev_attr(out, 3u32, 8u32);
+    de_abbrev_attr(out, 58u32, 15u32);
+    de_abbrev_attr(out, 59u32, 15u32);
+    de_abbrev_attr(out, 73u32, 19u32);
+    de_abbrev_end(out);
+
+    let _ = binbuf_write_u8(out, 0u8);
+}
+
+// ============================================================================
+// Section 2: .debug_dew_sources, .debug_line header, .debug_frame CIE, lists
+// ============================================================================
+
+fn de_emit_sources_sec(src_pool: Ref<Array<U8>>, src_meta: Ref<Array<U64>>, out: Ref<Array<U8>>) -> Unit {
+    let n = src_meta.length / 2u32;
+    let _ = binbuf_write_str(out, "DEWSRC01");
+    let _ = binbuf_write_u32_le(out, n);
+    var i = 0u32;
+    while i < n {
+        let span = src_meta[i * 2u32];
+        let fp = src_meta[i * 2u32 + 1u32];
+        let p_off = u32_low(span);
+        let p_len = u32_high(span);
+        let _ = binbuf_write_u64_le(out, fp);
+        let _ = binbuf_write_u32_le(out, p_len);
+        let _ = binbuf_write_slice(out, src_pool, p_off, p_len);
+        i = i + 1u32;
+    }
+}
+
+fn de_init_line_header(src_pool: Ref<Array<U8>>, src_meta: Ref<Array<U64>>, out: Ref<Array<U8>>) -> Unit {
+    let n = src_meta.length / 2u32;
+    let _ = binbuf_write_u32_le(out, 0u32); // unit_length placeholder
+    let _ = binbuf_write_u16_le(out, 5u16); // version 5
+    let _ = binbuf_write_u8(out, 8u8); // address_size
+    let _ = binbuf_write_u8(out, 0u8); // segment_selector_size
+    let hdr_len_off = out.length;
+    let _ = binbuf_write_u32_le(out, 0u32); // header_length placeholder
+    // min_insn_len=1, max_ops=1, default_is_stmt=1, line_base=-5(251), line_range=14, opcode_base=13
+    let _ = binbuf_write_u8(out, 1u8);
+    let _ = binbuf_write_u8(out, 1u8);
+    let _ = binbuf_write_u8(out, 1u8);
+    let _ = binbuf_write_u8(out, 251u8);
+    let _ = binbuf_write_u8(out, 14u8);
+    let _ = binbuf_write_u8(out, 13u8);
+    // standard_opcode_lengths (12 bytes)
+    let _ = binbuf_write_u8(out, 0u8); let _ = binbuf_write_u8(out, 1u8);
+    let _ = binbuf_write_u8(out, 1u8); let _ = binbuf_write_u8(out, 1u8);
+    let _ = binbuf_write_u8(out, 1u8); let _ = binbuf_write_u8(out, 0u8);
+    let _ = binbuf_write_u8(out, 0u8); let _ = binbuf_write_u8(out, 0u8);
+    let _ = binbuf_write_u8(out, 1u8); let _ = binbuf_write_u8(out, 0u8);
+    let _ = binbuf_write_u8(out, 0u8); let _ = binbuf_write_u8(out, 1u8);
+    // directories: 1 format (path/string), count 1, "."
+    let _ = binbuf_write_u8(out, 1u8); let _ = binbuf_write_u8(out, 1u8);
+    let _ = binbuf_write_u8(out, 8u8); let _ = binbuf_write_u8(out, 1u8);
+    let _ = binbuf_write_cstr(out, ".");
+    // file names: 2 formats (path/string, dir_index/udata)
+    let _ = binbuf_write_u8(out, 2u8); let _ = binbuf_write_u8(out, 1u8);
+    let _ = binbuf_write_u8(out, 8u8); let _ = binbuf_write_u8(out, 2u8);
+    let _ = binbuf_write_u8(out, 15u8);
+    let _ = binbuf_write_uleb32(out, n);
+    var i = 0u32;
+    while i < n {
+        let span = src_meta[i * 2u32];
+        de_write_pool_cstr(out, src_pool, u32_low(span), u32_high(span));
+        let _ = binbuf_write_uleb32(out, 0u32);
+        i = i + 1u32;
+    }
+    de_finish_len(out, hdr_len_off);
+}
+
+fn de_init_frame_cie(machine: U32, out: Ref<Array<U8>>) -> Unit {
+    let _ = binbuf_write_u32_le(out, 0u32); // CIE length placeholder
+    let _ = binbuf_write_u32_le(out, 4294967295u32); // CIE_id
+    let _ = binbuf_write_u8(out, 4u8); // version 4
+    let _ = binbuf_write_u8(out, 0u8); // augmentation ""
+    let _ = binbuf_write_u8(out, 8u8); // address_size
+    let _ = binbuf_write_u8(out, 0u8); // segment_size
+    let _ = binbuf_write_u8(out, 1u8); // code_alignment_factor
+    let _ = binbuf_write_u8(out, 120u8); // data_alignment_factor (-8)
+    let ra = de_arch_ra(machine);
+    let _ = binbuf_write_u8(out, u8_from_u32_trunc(ra));
+    let _ = binbuf_write_u8(out, 12u8); // DW_CFA_def_cfa
+    let _ = binbuf_write_u8(out, u8_from_u32_trunc(de_arch_stack(machine)));
+    let ecfa = de_arch_entry_cfa(machine);
+    let _ = binbuf_write_u8(out, u8_from_u32_trunc(ecfa));
+    if ecfa != 0u32 {
+        let _ = binbuf_write_u8(out, u8_from_u32_trunc(128u32 | ra));
+        let _ = binbuf_write_u8(out, 1u8);
+    } else {
+        let _ = binbuf_write_u8(out, 8u8); // DW_CFA_same_value
+        let _ = binbuf_write_u8(out, u8_from_u32_trunc(ra));
+    }
+    let _ = binbuf_align(out, 8u32, 0u8);
+    de_finish_len(out, 0u32);
+}
+
+fn de_init_dwarf_list(out: Ref<Array<U8>>) -> Unit {
+    let _ = binbuf_write_u32_le(out, 0u32);
+    let _ = binbuf_write_u16_le(out, 5u16);
+    let _ = binbuf_write_u8(out, 8u8);
+    let _ = binbuf_write_u8(out, 0u8);
+    let _ = binbuf_write_u32_le(out, 0u32);
+}
+
+// Emits one function's line program into `line_buf`.
+// `fn_lines`: stride 5 [pc, file, row, col, flags]
+fn de_emit_fn_lines(
+    fn_bounds: U64,
+    fn_lines: Ref<Array<U32>>,
+    line_buf: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Unit {
+    let fn_first = u32_low(fn_bounds);
+    let fn_end = u32_high(fn_bounds);
+    var file = 1u32;
+    var line = 1i64;
+    var col = 0u32;
+    var is_stmt = true;
+    var pc = fn_first;
+
+    let _ = binbuf_write_u8(line_buf, 0u8);
+    let _ = binbuf_write_u8(line_buf, 9u8);
+    let _ = binbuf_write_u8(line_buf, 2u8); // DW_LNE_set_address
+    de_sec_addr(line_buf, fixups, 3u32, pc);
+
+    let nrows = fn_lines.length / 5u32;
+    var i = 0u32;
+    while i < nrows {
+        let b = i * 5u32;
+        let r_pc = fn_lines[b];
+        let r_file = fn_lines[b + 1u32];
+        let r_row = fn_lines[b + 2u32];
+        let r_col = fn_lines[b + 3u32];
+        let r_flg = fn_lines[b + 4u32];
+        let r_stmt = (r_flg & 1u32) != 0u32;
+        let r_pro = (r_flg & 2u32) != 0u32;
+        let r_epi = (r_flg & 4u32) != 0u32;
+
+        if r_pc != pc {
+            let _ = binbuf_write_u8(line_buf, 2u8);
+            let _ = binbuf_write_uleb32(line_buf, r_pc - pc);
+            pc = r_pc;
+        }
+        if r_file != file {
+            let _ = binbuf_write_u8(line_buf, 4u8);
+            let _ = binbuf_write_uleb32(line_buf, r_file);
+            file = r_file;
+        }
+        let target_line = if r_epi { 0i64 } else { reinterpret::<I64>(u64_from_u32(r_row)) };
+        if target_line != line {
+            let _ = binbuf_write_u8(line_buf, 3u8);
+            let _ = binbuf_write_sleb64(line_buf, target_line - line);
+            line = target_line;
+        }
+        if r_col != col {
+            let _ = binbuf_write_u8(line_buf, 5u8);
+            let _ = binbuf_write_uleb32(line_buf, r_col);
+            col = r_col;
+        }
+        if r_stmt != is_stmt {
+            let _ = binbuf_write_u8(line_buf, 6u8);
+            is_stmt = r_stmt;
+        }
+        if r_pro { let _ = binbuf_write_u8(line_buf, 10u8); }
+        if r_epi { let _ = binbuf_write_u8(line_buf, 11u8); }
+        let _ = binbuf_write_u8(line_buf, 1u8);
+        i = i + 1u32;
+    }
+    let _ = binbuf_write_u8(line_buf, 2u8);
+    let _ = binbuf_write_uleb32(line_buf, fn_end - pc);
+    let _ = binbuf_write_u8(line_buf, 0u8);
+    let _ = binbuf_write_u8(line_buf, 1u8);
+    let _ = binbuf_write_u8(line_buf, 1u8); // DW_LNE_end_sequence
+}
+
+// Emits one function's FDE into `frame_buf`.
+// `fn_unwind`: stride 4 [pc, op, reg, val]
+fn de_emit_fn_frame(
+    fn_bounds: U64,
+    fn_unwind: Ref<Array<U32>>,
+    frame_buf: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Bool {
+    let fn_first = u32_low(fn_bounds);
+    let fn_end = u32_high(fn_bounds);
+    let fde_start = frame_buf.length;
+    let _ = binbuf_write_u32_le(frame_buf, 0u32);
+    de_sec_ref(frame_buf, fixups, 6u32, 6u32, 0u32, 4u32); // CIE offset in .debug_frame
+    de_sec_addr(frame_buf, fixups, 6u32, fn_first);
+    let _ = binbuf_write_u64_le(frame_buf, u64_from_u32(fn_end - fn_first));
+
+    var pc = fn_first;
+    let nrules = fn_unwind.length / 4u32;
+    var i = 0u32;
+    while i < nrules {
+        let b = i * 4u32;
+        let rpc = fn_unwind[b];
+        let op = fn_unwind[b + 1u32];
+        let reg = fn_unwind[b + 2u32];
+        let val = fn_unwind[b + 3u32];
+        if rpc > pc {
+            let delta = rpc - pc;
+            if delta < 64u32 {
+                let _ = binbuf_write_u8(frame_buf, u8_from_u32_trunc(64u32 | delta));
+            } else {
+                let _ = binbuf_write_u8(frame_buf, 4u8);
+                let _ = binbuf_write_u32_le(frame_buf, delta);
+            }
+            pc = rpc;
+        }
+        if op == 12u32 { // DW_CFA_def_cfa
+            let _ = binbuf_write_u8(frame_buf, 12u8);
+            let _ = binbuf_write_uleb32(frame_buf, reg);
+            let _ = binbuf_write_uleb32(frame_buf, val);
+        } else if op == 128u32 { // DW_CFA_offset
+            if reg >= 128u32 || (val & 7u32) != 0u32 { return false; }
+            if reg < 64u32 {
+                let _ = binbuf_write_u8(frame_buf, u8_from_u32_trunc(128u32 | reg));
+            } else {
+                let _ = binbuf_write_u8(frame_buf, 5u8);
+                let _ = binbuf_write_uleb32(frame_buf, reg);
+            }
+            let _ = binbuf_write_uleb32(frame_buf, val >> 3u32);
+        } else if op == 192u32 { // DW_CFA_restore
+            if reg >= 128u32 { return false; }
+            if reg < 64u32 {
+                let _ = binbuf_write_u8(frame_buf, u8_from_u32_trunc(192u32 | reg));
+            } else {
+                let _ = binbuf_write_u8(frame_buf, 6u8);
+                let _ = binbuf_write_uleb32(frame_buf, reg);
+            }
+        } else if op == 10u32 || op == 11u32 {
+            let _ = binbuf_write_u8(frame_buf, u8_from_u32_trunc(op));
+        } else {
+            return false;
+        }
+        i = i + 1u32;
+    }
+    let _ = binbuf_align(frame_buf, 8u32, 0u8);
+    de_finish_len(frame_buf, fde_start);
+    true
+}
+
+// ============================================================================
+// Section 3: DWARF type table, origin cache & layout set (unified stride 6)
+//   shared_tabs: Array<U32>, stride 6:
+//     kind 1 (type):   [1, name_off, name_len, width, encoding, die_off]
+//     kind 2 (origin): [2, name_off, name_len, file, line, die_off]
+//     kind 3 (layout): [3, key, kind, size, 0, 0]
+// ============================================================================
+
+fn de_type_find(pool: Ref<Array<U8>>, shared_tabs: Ref<Array<U32>>, name_span: U64, width_enc: U64) -> U32 {
+    let n_off = u32_low(name_span);
+    let n_len = u32_high(name_span);
+    let w = u32_low(width_enc);
+    let enc = u32_high(width_enc);
+    let n = shared_tabs.length / 6u32;
+    var i = 0u32;
+    while i < n {
+        let b = i * 6u32;
+        if shared_tabs[b] == 1u32 && shared_tabs[b + 3u32] == w && shared_tabs[b + 4u32] == enc &&
+            de_pool_eq(pool, shared_tabs[b + 1u32], shared_tabs[b + 2u32], n_off, n_len) {
+            return shared_tabs[b + 5u32];
+        }
+        i = i + 1u32;
+    }
+    0u32
+}
+
+fn de_ensure_base_type(
+    info: Ref<Array<U8>>,
+    info_base: U32,
+    pool: Ref<Array<U8>>,
+    shared_tabs: Ref<Array<U32>>,
+    name: String,
+    width_enc: U64
+) -> U32 {
+    let n_off = de_pool_push_str(pool, name);
+    let n_len = name.len;
+    let existing = de_type_find(pool, shared_tabs, u32_pair(n_off, n_len), width_enc);
+    if existing != 0u32 { return existing; }
+    let die_off = info_base + info.length;
+    let _ = binbuf_write_u8(info, 2u8);
+    let _ = binbuf_write_cstr(info, name);
+    let _ = binbuf_write_u8(info, u8_from_u32_trunc(u32_high(width_enc)));
+    let _ = binbuf_write_u8(info, u8_from_u32_trunc(u32_low(width_enc)));
+    shared_tabs.push(1u32);
+    shared_tabs.push(n_off);
+    shared_tabs.push(n_len);
+    shared_tabs.push(u32_low(width_enc));
+    shared_tabs.push(u32_high(width_enc));
+    shared_tabs.push(die_off);
+    die_off
+}
+
+fn de_vec_elem_info(pool: Ref<Array<U8>>, off: U32, len: U32, out_name: Ref<Array<U8>>) -> U64 {
+    // Returns u32_pair(elem_width, elem_enc), or 0 if not a known SIMD vector.
+    binbuf_clear(out_name);
+    if de_pool_eq_str(pool, off, len, "V128") || de_pool_eq_str(pool, off, len, "U8x16") {
+        let _ = binbuf_write_str(out_name, "U8"); return u32_pair(1u32, 7u32);
+    }
+    if de_pool_eq_str(pool, off, len, "I8x16") { let _ = binbuf_write_str(out_name, "I8"); return u32_pair(1u32, 5u32); }
+    if de_pool_eq_str(pool, off, len, "I16x8") { let _ = binbuf_write_str(out_name, "I16"); return u32_pair(2u32, 5u32); }
+    if de_pool_eq_str(pool, off, len, "U16x8") { let _ = binbuf_write_str(out_name, "U16"); return u32_pair(2u32, 7u32); }
+    if de_pool_eq_str(pool, off, len, "F16x8") { let _ = binbuf_write_str(out_name, "F16"); return u32_pair(2u32, 4u32); }
+    if de_pool_eq_str(pool, off, len, "I32x4") { let _ = binbuf_write_str(out_name, "I32"); return u32_pair(4u32, 5u32); }
+    if de_pool_eq_str(pool, off, len, "U32x4") { let _ = binbuf_write_str(out_name, "U32"); return u32_pair(4u32, 7u32); }
+    if de_pool_eq_str(pool, off, len, "F32x4") { let _ = binbuf_write_str(out_name, "F32"); return u32_pair(4u32, 4u32); }
+    if de_pool_eq_str(pool, off, len, "I64x2") { let _ = binbuf_write_str(out_name, "I64"); return u32_pair(8u32, 5u32); }
+    if de_pool_eq_str(pool, off, len, "U64x2") { let _ = binbuf_write_str(out_name, "U64"); return u32_pair(8u32, 7u32); }
+    if de_pool_eq_str(pool, off, len, "F64x2") { let _ = binbuf_write_str(out_name, "F64"); return u32_pair(8u32, 4u32); }
+    0u64
+}
+
+fn de_ensure_type(
+    info: Ref<Array<U8>>,
+    info_base: U32,
+    pool: Ref<Array<U8>>,
+    shared_tabs: Ref<Array<U32>>,
+    name_span: U64,
+    width_enc: U64
+) -> U32 {
+    let existing = de_type_find(pool, shared_tabs, name_span, width_enc);
+    if existing != 0u32 { return existing; }
+
+    let n_off = u32_low(name_span);
+    let n_len = u32_high(name_span);
+    let w = u32_low(width_enc);
+    let enc = u32_high(width_enc);
+
+    var die_off = 0u32;
+    if enc == 0u32 {
+        // SIMD vector -> array_type (abbrev 8) + subrange (abbrev 9) + typedef (abbrev 11)
+        let ename: Array<U8> = [];
+        let einfo = de_vec_elem_info(pool, n_off, n_len, &ename);
+        if einfo == 0u64 { return 0u32; }
+        let e_off = de_pool_push_slice(pool, &ename, 0u32, ename.length);
+        let e_span = u32_pair(e_off, ename.length);
+        var elem_die = de_type_find(pool, shared_tabs, e_span, einfo);
+        if elem_die == 0u32 {
+            elem_die = info_base + info.length;
+            let _ = binbuf_write_u8(info, 2u8);
+            de_write_pool_cstr(info, pool, e_off, ename.length);
+            let _ = binbuf_write_u8(info, u8_from_u32_trunc(u32_high(einfo)));
+            let _ = binbuf_write_u8(info, u8_from_u32_trunc(u32_low(einfo)));
+            shared_tabs.push(1u32);
+            shared_tabs.push(e_off);
+            shared_tabs.push(ename.length);
+            shared_tabs.push(u32_low(einfo));
+            shared_tabs.push(u32_high(einfo));
+            shared_tabs.push(elem_die);
+        }
+        let ew = u32_low(einfo);
+        let arr_die = info_base + info.length;
+        let _ = binbuf_write_u8(info, 8u8);
+        let _ = binbuf_write_u32_le(info, elem_die);
+        let _ = binbuf_write_u8(info, u8_from_u32_trunc(w));
+        let _ = binbuf_write_u8(info, 9u8);
+        let _ = binbuf_write_u8(info, u8_from_u32_trunc(w / ew));
+        let _ = binbuf_write_u8(info, 0u8);
+        die_off = info_base + info.length;
+        let _ = binbuf_write_u8(info, 11u8);
+        de_write_pool_cstr(info, pool, n_off, n_len);
+        let _ = binbuf_write_u32_le(info, arr_die);
+    } else if enc == 256u32 {
+        let under = if w == 4u32 {
+            de_ensure_base_type(info, info_base, pool, shared_tabs, "U32", u32_pair(4u32, 7u32))
+        } else {
+            de_ensure_base_type(info, info_base, pool, shared_tabs, "U64", u32_pair(8u32, 7u32))
+        };
+        die_off = info_base + info.length;
+        let _ = binbuf_write_u8(info, 11u8);
+        de_write_pool_cstr(info, pool, n_off, n_len);
+        let _ = binbuf_write_u32_le(info, under);
+    } else if enc == 128u32 {
+        let under = de_ensure_base_type(info, info_base, pool, shared_tabs, "U8", u32_pair(1u32, 7u32));
+        die_off = info_base + info.length;
+        let _ = binbuf_write_u8(info, 12u8);
+        de_write_pool_cstr(info, pool, n_off, n_len);
+        let _ = binbuf_write_u32_le(info, under);
+        let _ = binbuf_write_u8(info, 1u8);
+        let _ = binbuf_write_u8(info, 13u8);
+        let _ = binbuf_write_cstr(info, "()");
+        let _ = binbuf_write_u8(info, 0u8);
+        let _ = binbuf_write_u8(info, 0u8);
+    } else {
+        die_off = info_base + info.length;
+        let _ = binbuf_write_u8(info, 2u8);
+        de_write_pool_cstr(info, pool, n_off, n_len);
+        let _ = binbuf_write_u8(info, u8_from_u32_trunc(enc));
+        let _ = binbuf_write_u8(info, u8_from_u32_trunc(w));
+    }
+
+    shared_tabs.push(1u32);
+    shared_tabs.push(n_off);
+    shared_tabs.push(n_len);
+    shared_tabs.push(w);
+    shared_tabs.push(enc);
+    shared_tabs.push(die_off);
+    die_off
+}
+
+fn de_ensure_origin(
+    info: Ref<Array<U8>>,
+    info_base: U32,
+    pool: Ref<Array<U8>>,
+    shared_tabs: Ref<Array<U32>>,
+    name_span: U64,
+    file_line: U64
+) -> U32 {
+    let n_off = u32_low(name_span);
+    let n_len = u32_high(name_span);
+    let fl = u32_low(file_line);
+    let ln = u32_high(file_line);
+    let n = shared_tabs.length / 6u32;
+    var i = 0u32;
+    while i < n {
+        let b = i * 6u32;
+        if shared_tabs[b] == 2u32 && shared_tabs[b + 3u32] == fl && shared_tabs[b + 4u32] == ln &&
+            de_pool_eq(pool, shared_tabs[b + 1u32], shared_tabs[b + 2u32], n_off, n_len) {
+            return shared_tabs[b + 5u32];
+        }
+        i = i + 1u32;
+    }
+    let die_off = info_base + info.length;
+    let _ = binbuf_write_u8(info, 14u8);
+    de_write_pool_cstr(info, pool, n_off, n_len);
+    let _ = binbuf_write_uleb32(info, fl);
+    let _ = binbuf_write_uleb32(info, ln);
+    let _ = binbuf_write_u8(info, 1u8); // DW_INL_inlined
+    shared_tabs.push(2u32);
+    shared_tabs.push(n_off);
+    shared_tabs.push(n_len);
+    shared_tabs.push(fl);
+    shared_tabs.push(ln);
+    shared_tabs.push(die_off);
+    die_off
+}
+
+// ============================================================================
+// Section 4: Location piece encoding & binding emission
+//   Piece table `loc_pieces: Array<U32>`, stride 4: [kind, size, val_lo, val_hi_or_off]
+//   Loc-range table `loc_ranges: Array<U32>`, stride 5: [bind_key, first, end, piece_start, piece_count]
+// ============================================================================
+
+fn de_encode_piece(
+    pieces: Ref<Array<U32>>,
+    pi: U32,
+    composite: Bool,
+    out: Ref<Array<U8>>
+) -> Unit {
+    let b = pi * 4u32;
+    let kind = pieces[b];
+    let sz = pieces[b + 1u32];
+    let lo = pieces[b + 2u32];
+    let hi = pieces[b + 3u32];
+    if kind == 0u32 { return; }
+    if kind == 1u32 { // constant
+        var v = u32_pair(lo, hi);
+        if sz < 8u32 {
+            let mask = (1u64 << u64_from_u32(sz * 8u32)) - 1u64;
+            v = v & mask;
+        }
+        if composite && sz <= 8u32 {
+            let _ = binbuf_write_u8(out, 16u8); // DW_OP_constu
+            let _ = binbuf_write_uleb64(out, v);
+            let _ = binbuf_write_u8(out, 159u8); // DW_OP_stack_value
+        } else {
+            let _ = binbuf_write_u8(out, 158u8); // DW_OP_implicit_value
+            let _ = binbuf_write_uleb32(out, sz);
+            var k = 0u32;
+            while k < sz {
+                let _ = binbuf_write_u8(out, u8_from_u32_trunc(u32_low(v >> u64_from_u32(k * 8u32))));
+                k = k + 1u32;
+            }
+        }
+    } else if kind == 2u32 { // register
+        if lo < 32u32 {
+            let _ = binbuf_write_u8(out, u8_from_u32_trunc(80u32 + lo));
+        } else {
+            let _ = binbuf_write_u8(out, 144u8); // DW_OP_regx
+            let _ = binbuf_write_uleb32(out, lo);
+        }
+    } else if kind == 3u32 { // fbreg
+        let _ = binbuf_write_u8(out, 145u8); // DW_OP_fbreg
+        let _ = binbuf_write_sleb64(out, i64_from_i32(reinterpret::<I32>(lo)));
+    } else if kind == 4u32 { // breg
+        if lo < 32u32 {
+            let _ = binbuf_write_u8(out, u8_from_u32_trunc(112u32 + lo));
+        } else {
+            let _ = binbuf_write_u8(out, 146u8); // DW_OP_bregx
+            let _ = binbuf_write_uleb32(out, lo);
+        }
+        let _ = binbuf_write_sleb64(out, i64_from_i32(reinterpret::<I32>(hi)));
+    }
+}
+
+fn de_encode_pieces(pieces: Ref<Array<U32>>, start: U32, count: U32, out: Ref<Array<U8>>) -> Unit {
+    binbuf_clear(out);
+    if count == 1u32 {
+        de_encode_piece(pieces, start, false, out);
+        return;
+    }
+    var i = 0u32;
+    while i < count {
+        de_encode_piece(pieces, start + i, true, out);
+        let _ = binbuf_write_u8(out, 147u8); // DW_OP_piece
+        let _ = binbuf_write_uleb32(out, pieces[(start + i) * 4u32 + 1u32]);
+        i = i + 1u32;
+    }
+}
+
+// ============================================================================
+// Section 5: Aggregate layout JSON encoder (Tag 8 -> .debug_dew_types)
+//   lay_meta: stride 3 [key, kind, size]
+// ============================================================================
+
+fn de_read_u32(data: Ref<Array<U8>>, cur: Ref<Array<U32>>) -> U32 {
+    let off = cur[0u32];
+    if off + 4u32 > data.length { cur[1u32] = 1u32; return 0u32; }
+    cur[0u32] = off + 4u32;
+    binbuf_read_u32_le(data, off)
+}
+
+fn de_read_u8(data: Ref<Array<U8>>, cur: Ref<Array<U32>>) -> U8 {
+    let off = cur[0u32];
+    if off >= data.length { cur[1u32] = 1u32; return 0u8; }
+    cur[0u32] = off + 1u32;
+    data[off]
+}
+
+fn de_read_str_pool(data: Ref<Array<U8>>, cur: Ref<Array<U32>>, pool: Ref<Array<U8>>) -> U64 {
+    let sz = de_read_u32(data, cur);
+    if cur[1u32] != 0u32 || sz > 65536u32 || cur[0u32] + sz > data.length {
+        cur[1u32] = 1u32;
+        return 0u64;
+    }
+    let p_off = de_pool_push_slice(pool, data, cur[0u32], sz);
+    cur[0u32] = cur[0u32] + sz;
+    u32_pair(p_off, sz)
+}
+
+fn de_json_append_quoted(dst: Ref<Array<U8>>, src: Ref<Array<U8>>, off: U32, len: U32) -> Unit {
+    dst.push(34u8);
+    var i = 0u32;
+    while i < len {
+        let c = src[off + i];
+        if c == 34u8 { let _ = binbuf_write_str(dst, "\\\""); }
+        else if c == 92u8 { let _ = binbuf_write_str(dst, "\\\\"); }
+        else if c == 10u8 { let _ = binbuf_write_str(dst, "\\n"); }
+        else if c == 13u8 { let _ = binbuf_write_str(dst, "\\r"); }
+        else if c == 9u8 { let _ = binbuf_write_str(dst, "\\t"); }
+        else if c < 32u8 {
+            let _ = binbuf_write_str(dst, "\\u00");
+            dst.push(cli_hex_nibble(u32_from_u8(c) >> 4u32));
+            dst.push(cli_hex_nibble(u32_from_u8(c) & 15u32));
+        } else {
+            dst.push(c);
+        }
+        i = i + 1u32;
+    }
+    dst.push(34u8);
+}
+
+fn de_layout_exists(shared_tabs: Ref<Array<U32>>, key: U32) -> Bool {
+    let n = shared_tabs.length / 6u32;
+    var i = 0u32;
+    while i < n {
+        let b = i * 6u32;
+        if shared_tabs[b] == 3u32 && shared_tabs[b + 1u32] == key { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn de_parse_layout_record(
+    data: Ref<Array<U8>>,
+    cur: Ref<Array<U32>>,
+    pool: Ref<Array<U8>>,
+    shared_tabs: Ref<Array<U32>>,
+    lay_json: Ref<Array<U8>>
+) -> Bool {
+    let key = de_read_u32(data, cur);
+    let kind = de_read_u32(data, cur);
+    let size = de_read_u32(data, cur);
+    let name_span = de_read_str_pool(data, cur, pool);
+    let count = de_read_u32(data, cur);
+    if cur[1u32] != 0u32 || key == 0u32 || kind < 1u32 || kind > 8u32 || size > 2097152u32 || count > 256u32 {
+        return false;
+    }
+    var has_detail = false;
+    var detail = 0u32;
+    if kind == 7u32 || kind == 8u32 {
+        has_detail = true;
+        detail = de_read_u32(data, cur);
+        if cur[1u32] != 0u32 { return false; }
+    }
+
+    let dup = de_layout_exists(shared_tabs, key);
+    let entry: Array<U8> = [];
+    if !dup {
+        let _ = binbuf_write_u8(&entry, 34u8);
+        let _ = append_u32_decimal(&entry, key);
+        let _ = binbuf_write_str(&entry, "\":{\"name\":");
+        de_json_append_quoted(&entry, pool, u32_low(name_span), u32_high(name_span));
+        let _ = binbuf_write_str(&entry, ",\"kind\":");
+        let _ = append_u32_decimal(&entry, kind);
+        let _ = binbuf_write_str(&entry, ",\"size\":");
+        let _ = append_u32_decimal(&entry, size);
+        let _ = binbuf_write_str(&entry, ",\"forms\":[");
+    }
+
+    let idx_buf: Array<U8> = [];
+    var fi = 0u32;
+    while fi < count {
+        let form_span = de_read_str_pool(data, cur, pool);
+        let nfields = de_read_u32(data, cur);
+        if cur[1u32] != 0u32 || nfields > 256u32 { return false; }
+        if !dup {
+            if fi > 0u32 { let _ = binbuf_write_u8(&entry, 44u8); }
+            let _ = binbuf_write_str(&entry, "{\"name\":");
+            de_json_append_quoted(&entry, pool, u32_low(form_span), u32_high(form_span));
+            let _ = binbuf_write_str(&entry, ",\"fields\":[");
+        }
+        var mi = 0u32;
+        while mi < nfields {
+            let fn_span = de_read_str_pool(data, cur, pool);
+            let f_off = de_read_u32(data, cur);
+            let f_enc = de_read_u32(data, cur);
+            let f_w = de_read_u32(data, cur);
+            let f_nest = de_read_u32(data, cur);
+            let f_flg = de_read_u32(data, cur);
+            if cur[1u32] != 0u32 { return false; }
+            if !dup {
+                if mi > 0u32 { let _ = binbuf_write_u8(&entry, 44u8); }
+                let _ = binbuf_write_str(&entry, "{\"name\":");
+                if u32_high(fn_span) == 0u32 {
+                    binbuf_clear(&idx_buf);
+                    let _ = append_u32_decimal(&idx_buf, mi);
+                    de_json_append_quoted(&entry, &idx_buf, 0u32, idx_buf.length);
+                } else {
+                    de_json_append_quoted(&entry, pool, u32_low(fn_span), u32_high(fn_span));
+                }
+                let _ = binbuf_write_str(&entry, ",\"offset\":");
+                let _ = append_u32_decimal(&entry, f_off);
+                let _ = binbuf_write_str(&entry, ",\"encoding\":");
+                let _ = append_u32_decimal(&entry, f_enc);
+                let _ = binbuf_write_str(&entry, ",\"size\":");
+                let _ = append_u32_decimal(&entry, f_w);
+                let _ = binbuf_write_str(&entry, ",\"type\":");
+                let _ = append_u32_decimal(&entry, f_nest);
+                let _ = binbuf_write_str(&entry, ",\"indirect\":");
+                let _ = binbuf_write_str(&entry, if f_flg != 0u32 { "true}" } else { "false}" });
+            }
+            mi = mi + 1u32;
+        }
+        if !dup { let _ = binbuf_write_str(&entry, "]}"); }
+        fi = fi + 1u32;
+    }
+
+    if !dup {
+        let _ = binbuf_write_u8(&entry, 93u8);
+        if has_detail {
+            let _ = binbuf_write_str(&entry, ",\"selector\":");
+            let _ = append_u32_decimal(&entry, detail);
+        }
+        let _ = binbuf_write_u8(&entry, 125u8);
+        if lay_json.length > 0u32 { let _ = binbuf_write_u8(lay_json, 44u8); }
+        let _ = binbuf_write_bytes(lay_json, &entry);
+        shared_tabs.push(3u32);
+        shared_tabs.push(key);
+        shared_tabs.push(kind);
+        shared_tabs.push(size);
+        shared_tabs.push(0u32);
+        shared_tabs.push(0u32);
+    }
+    true
+}
+
+// ============================================================================
+// Section 6: Single-function scope tree & DIE emission
+//   Per-function binding table `b_tab: Array<U32>`, stride 16:
+//     0: name_off, 1: name_len, 2: type_off, 3: type_len, 4: width, 5: encoding,
+//     6: file, 7: line, 8: first_pc, 9: stop_pc, 10: disp_bits, 11: role (1=param),
+//     12: key, 13: visible, 14: limit, 15: flags (bit 0=has_const, bit 1=has_locs)
+//   Per-function binding constants `b_const: Array<U64>` (1 per binding)
+//   Per-function inline sites `inlines: Array<U32>`, stride 9:
+//     [parent_u32 (0xFFFFFFFF=-1), first, end, call_file, call_line, callee_file, callee_line, name_off, name_len]
+// ============================================================================
+
+// Emits location list entries for a binding into `out_loc`, walking `sc_ivs` from `meta[12]`.
+// `meta`: [type_die_off, has_const, has_locs, key, width, disp_bits, first_pc, role, file, line, name_off, name_len, iv_head]
+fn de_emit_binding_with_loclist(
+    meta: Ref<Array<U32>>,
+    sc_ivs: Ref<Array<U32>>,
+    loc_ranges: Ref<Array<U32>>,
+    loc_pieces: Ref<Array<U32>>,
+    out_loc: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Bool {
+    let key = meta[3u32];
+    let iv_head = meta[12u32];
+    let n_lr = loc_ranges.length / 5u32;
+
+    // Collect matching loc_ranges indices sorted by (first, end).
+    let idxs: Array<U32> = [];
+    var i = 0u32;
+    while i < n_lr {
+        if loc_ranges[i * 5u32] == key { idxs.push(i); }
+        i = i + 1u32;
+    }
+    i = 1u32;
+    while i < idxs.length {
+        let cur = idxs[i];
+        let cf = loc_ranges[cur * 5u32 + 1u32];
+        let ce = loc_ranges[cur * 5u32 + 2u32];
+        var j = i;
+        while j > 0u32 {
+            let pv = idxs[j - 1u32];
+            let pf = loc_ranges[pv * 5u32 + 1u32];
+            let pe = loc_ranges[pv * 5u32 + 2u32];
+            if pf < cf || (pf == cf && pe <= ce) { break; }
+            idxs[j] = pv;
+            j = j - 1u32;
+        }
+        idxs[j] = cur;
+        i = i + 1u32;
+    }
+
+    let expr: Array<U8> = [];
+    var wrote_any = false;
+    var last_end = 0u32;
+    var has_last = false;
+    i = 0u32;
+    while i < idxs.length {
+        let lr = idxs[i] * 5u32;
+        let ef = loc_ranges[lr + 1u32];
+        let ee = loc_ranges[lr + 2u32];
+        let ps = loc_ranges[lr + 3u32];
+        let pc = loc_ranges[lr + 4u32];
+        de_encode_pieces(loc_pieces, ps, pc, &expr);
+        if expr.length > 0u32 {
+            var cur_iv = iv_head;
+            while cur_iv != 4294967295u32 {
+                let b0 = sc_ivs[cur_iv * 3u32];
+                let e0 = sc_ivs[cur_iv * 3u32 + 1u32];
+                var lo = if b0 > ef { b0 } else { ef };
+                let hi = if e0 < ee { e0 } else { ee };
+                if lo < hi {
+                    if has_last && lo < last_end { lo = last_end; }
+                    if lo < hi {
+                        let _ = binbuf_write_u8(out_loc, 7u8); // DW_LLE_start_end
+                        de_sec_addr(out_loc, fixups, 4u32, lo);
+                        de_sec_addr(out_loc, fixups, 4u32, hi);
+                        let _ = binbuf_write_uleb32(out_loc, expr.length);
+                        let _ = binbuf_write_bytes(out_loc, &expr);
+                        last_end = hi;
+                        has_last = true;
+                        wrote_any = true;
+                    }
+                }
+                cur_iv = sc_ivs[cur_iv * 3u32 + 2u32];
+            }
+        }
+        i = i + 1u32;
+    }
+    if wrote_any { let _ = binbuf_write_u8(out_loc, 0u8); }
+    wrote_any
+}
+
+fn de_emit_binding_simple_loc(
+    meta: Ref<Array<U32>>,
+    const_val: U64,
+    sc_ivs: Ref<Array<U32>>,
+    changes: Ref<Array<U32>>,
+    out_loc: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Bool {
+    let has_const = meta[1u32] != 0u32;
+    let key = meta[3u32];
+    let width = meta[4u32];
+    let disp = meta[5u32];
+    let first_pc = meta[6u32];
+    let iv_head = meta[12u32];
+    if !has_const && disp == 0u32 { return false; }
+
+    let expr: Array<U8> = [];
+    if !has_const {
+        let _ = binbuf_write_u8(&expr, 145u8); // DW_OP_fbreg
+        let _ = binbuf_write_sleb64(&expr, i64_from_i32(reinterpret::<I32>(disp)));
+    } else {
+        let _ = binbuf_write_u8(&expr, 158u8); // DW_OP_implicit_value
+        let _ = binbuf_write_uleb32(&expr, width);
+        var k = 0u32;
+        while k < width {
+            let _ = binbuf_write_u8(&expr, u8_from_u32_trunc(u32_low(const_val >> u64_from_u32(k * 8u32))));
+            k = k + 1u32;
+        }
+    }
+
+    let n_chg = changes.length / 2u32;
+    var wrote_any = false;
+    var cur_iv = iv_head;
+    while cur_iv != 4294967295u32 {
+        let raw_b = sc_ivs[cur_iv * 3u32];
+        let e0 = sc_ivs[cur_iv * 3u32 + 1u32];
+        let b0 = if raw_b > first_pc { raw_b } else { first_pc };
+        if b0 < e0 {
+            var seg_start = b0;
+            var ci = 0u32;
+            while ci < n_chg {
+                if changes[ci * 2u32 + 1u32] == key {
+                    let cpc = changes[ci * 2u32];
+                    if cpc > seg_start && cpc < e0 {
+                        let _ = binbuf_write_u8(out_loc, 7u8);
+                        de_sec_addr(out_loc, fixups, 4u32, seg_start);
+                        de_sec_addr(out_loc, fixups, 4u32, cpc);
+                        let _ = binbuf_write_uleb32(out_loc, expr.length);
+                        let _ = binbuf_write_bytes(out_loc, &expr);
+                        seg_start = cpc;
+                        wrote_any = true;
+                    }
+                }
+                ci = ci + 1u32;
+            }
+            let _ = binbuf_write_u8(out_loc, 7u8);
+            de_sec_addr(out_loc, fixups, 4u32, seg_start);
+            de_sec_addr(out_loc, fixups, 4u32, e0);
+            let _ = binbuf_write_uleb32(out_loc, expr.length);
+            let _ = binbuf_write_bytes(out_loc, &expr);
+            wrote_any = true;
+        }
+        cur_iv = sc_ivs[cur_iv * 3u32 + 2u32];
+    }
+    if wrote_any { let _ = binbuf_write_u8(out_loc, 0u8); }
+    wrote_any
+}
+
+fn de_write_binding_die(
+    info: Ref<Array<U8>>,
+    pool: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>,
+    meta: Ref<Array<U32>>,
+    has_loc_and_off: U64
+) -> Unit {
+    let type_die = meta[0u32];
+    let is_param = meta[7u32] != 0u32;
+    let file = meta[8u32];
+    let line = meta[9u32];
+    let n_off = meta[10u32];
+    let n_len = meta[11u32];
+    let has_loc = u32_low(has_loc_and_off) != 0u32;
+    let loc_off = u32_high(has_loc_and_off);
+
+    if has_loc {
+        let _ = binbuf_write_u8(info, if is_param { 4u8 } else { 5u8 });
+    } else {
+        let _ = binbuf_write_u8(info, if is_param { 17u8 } else { 18u8 });
+    }
+    de_write_pool_cstr(info, pool, n_off, n_len);
+    let _ = binbuf_write_uleb32(info, file);
+    let _ = binbuf_write_uleb32(info, line);
+    let _ = binbuf_write_u32_le(info, type_die);
+    if has_loc {
+        de_sec_ref(info, fixups, 2u32, 4u32, loc_off, 4u32);
+    }
+}
+
+// ============================================================================
+// Section 7: Scope tree construction (DEWDBG01 and DEWDBG02) & recursive emit
+//   Scope node table `sc_nodes: Array<U32>`, stride 8:
+//     0: parent_ni (0xFFFFFFFF for root)
+//     1: bind_idx (0xFFFFFFFF for root/no single local)
+//     2: first_child, 3: next_sibling (0xFFFFFFFF = none)
+//     4: iv_start (index into `sc_ivs` pairs), 5: iv_count (for root/DEWDBG01: 1 pair [first, end])
+//     6: first_extra_bind (linked list into `sc_bind_list` for root params / DEWDBG01)
+//     7: last_end (for coalescing consecutive anchor intervals)
+//   Interval list for DEWDBG02 uses a small linked list `sc_iv_links: Array<U32>` stride 3:
+//     [begin, end, next_link (0xFFFFFFFF = end)]
+//     with sc_nodes[4] = head_link, sc_nodes[5] = tail_link!
+// ============================================================================
+
+fn de_sc_new_node(sc_nodes: Ref<Array<U32>>, parent: U32, bind_idx: U32) -> U32 {
+    let ni = sc_nodes.length / 8u32;
+    sc_nodes.push(parent);
+    sc_nodes.push(bind_idx);
+    sc_nodes.push(4294967295u32); // first_child
+    sc_nodes.push(4294967295u32); // next_sibling
+    sc_nodes.push(4294967295u32); // iv_head
+    sc_nodes.push(4294967295u32); // iv_tail
+    sc_nodes.push(4294967295u32); // bind_head
+    sc_nodes.push(0u32); // last_end
+    // Append child at end of parent's child list to preserve declaration order!
+    if parent != 4294967295u32 {
+        let pb = parent * 8u32;
+        if sc_nodes[pb + 2u32] == 4294967295u32 {
+            sc_nodes[pb + 2u32] = ni;
+        } else {
+            var cur = sc_nodes[pb + 2u32];
+            while sc_nodes[cur * 8u32 + 3u32] != 4294967295u32 {
+                cur = sc_nodes[cur * 8u32 + 3u32];
+            }
+            sc_nodes[cur * 8u32 + 3u32] = ni;
+        }
+    }
+    ni
+}
+
+fn de_sc_add_iv(sc_nodes: Ref<Array<U32>>, sc_ivs: Ref<Array<U32>>, ni: U32, b0: U32, e0: U32) -> Unit {
+    let nb = ni * 8u32;
+    let tail = sc_nodes[nb + 5u32];
+    if tail != 4294967295u32 && sc_nodes[nb + 7u32] == b0 {
+        sc_ivs[tail * 3u32 + 1u32] = e0;
+        sc_nodes[nb + 7u32] = e0;
+        return;
+    }
+    let idx = sc_ivs.length / 3u32;
+    sc_ivs.push(b0);
+    sc_ivs.push(e0);
+    sc_ivs.push(4294967295u32);
+    if tail == 4294967295u32 {
+        sc_nodes[nb + 4u32] = idx;
+    } else {
+        sc_ivs[tail * 3u32 + 2u32] = idx;
+    }
+    sc_nodes[nb + 5u32] = idx;
+    sc_nodes[nb + 7u32] = e0;
+}
+
+fn de_sc_add_bind(sc_nodes: Ref<Array<U32>>, sc_blist: Ref<Array<U32>>, ni: U32, bi: U32) -> Unit {
+    let idx = sc_blist.length / 2u32;
+    sc_blist.push(bi);
+    sc_blist.push(4294967295u32);
+    let nb = ni * 8u32;
+    if sc_nodes[nb + 6u32] == 4294967295u32 {
+        sc_nodes[nb + 6u32] = idx;
+    } else {
+        var cur = sc_nodes[nb + 6u32];
+        while sc_blist[cur * 2u32 + 1u32] != 4294967295u32 {
+            cur = sc_blist[cur * 2u32 + 1u32];
+        }
+        sc_blist[cur * 2u32 + 1u32] = idx;
+    }
+}
+
+fn de_sc_find_or_add_child(sc_nodes: Ref<Array<U32>>, parent: U32, bi: U32) -> U32 {
+    var cur = sc_nodes[parent * 8u32 + 2u32];
+    while cur != 4294967295u32 {
+        if sc_nodes[cur * 8u32 + 1u32] == bi { return cur; }
+        cur = sc_nodes[cur * 8u32 + 3u32];
+    }
+    de_sc_new_node(sc_nodes, parent, bi)
+}
+
+fn de_build_source_scopes(
+    fn_bounds: U64,
+    b_tab: Ref<Array<U32>>,
+    anchors: Ref<Array<U32>>,
+    sc_nodes: Ref<Array<U32>>,
+    sc_ivs: Ref<Array<U32>>,
+    sc_blist: Ref<Array<U32>>
+) -> Unit {
+    let fn_first = u32_low(fn_bounds);
+    let fn_end = u32_high(fn_bounds);
+    let root = de_sc_new_node(sc_nodes, 4294967295u32, 4294967295u32);
+    de_sc_add_iv(sc_nodes, sc_ivs, root, fn_first, fn_end);
+
+    let nb = b_tab.length / 16u32;
+    let local_idxs: Array<U32> = [];
+    var bi = 0u32;
+    while bi < nb {
+        let bb = bi * 16u32;
+        if b_tab[bb + 11u32] != 0u32 {
+            de_sc_add_bind(sc_nodes, sc_blist, root, bi);
+        } else if b_tab[bb + 13u32] < b_tab[bb + 14u32] {
+            local_idxs.push(bi);
+        }
+        bi = bi + 1u32;
+    }
+
+    let na = anchors.length / 2u32;
+    if local_idxs.length == 0u32 || na == 0u32 { return; }
+
+    var ai = 0u32;
+    while ai < na {
+        let pc = anchors[ai * 2u32];
+        let pos = anchors[ai * 2u32 + 1u32];
+        let stop = if ai + 1u32 < na { anchors[(ai + 1u32) * 2u32] } else { fn_end };
+        if pc < stop {
+            var cur = root;
+            var li = 0u32;
+            while li < local_idxs.length {
+                let lbi = local_idxs[li];
+                let lb = lbi * 16u32;
+                let vis = b_tab[lb + 13u32];
+                let lim = b_tab[lb + 14u32];
+                if vis <= pos && pos < lim {
+                    cur = de_sc_find_or_add_child(sc_nodes, cur, lbi);
+                    de_sc_add_iv(sc_nodes, sc_ivs, cur, pc, stop);
+                }
+                li = li + 1u32;
+            }
+        }
+        ai = ai + 1u32;
+    }
+
+    // Attach each child node's own local binding to its bind list.
+    let nn = sc_nodes.length / 8u32;
+    var ni = 1u32;
+    while ni < nn {
+        let lbi = sc_nodes[ni * 8u32 + 1u32];
+        if lbi != 4294967295u32 {
+            de_sc_add_bind(sc_nodes, sc_blist, ni, lbi);
+        }
+        ni = ni + 1u32;
+    }
+}
+
+fn de_build_v1_scopes(
+    fn_bounds: U64,
+    b_tab: Ref<Array<U32>>,
+    sc_nodes: Ref<Array<U32>>,
+    sc_ivs: Ref<Array<U32>>,
+    sc_blist: Ref<Array<U32>>
+) -> Unit {
+    let fn_first = u32_low(fn_bounds);
+    let fn_end = u32_high(fn_bounds);
+    let root = de_sc_new_node(sc_nodes, 4294967295u32, 4294967295u32);
+    de_sc_add_iv(sc_nodes, sc_ivs, root, fn_first, fn_end);
+
+    let nb = b_tab.length / 16u32;
+    let locals: Array<U32> = [];
+    var bi = 0u32;
+    while bi < nb {
+        if b_tab[bi * 16u32 + 11u32] != 0u32 {
+            de_sc_add_bind(sc_nodes, sc_blist, root, bi);
+        } else {
+            locals.push(bi);
+        }
+        bi = bi + 1u32;
+    }
+    // Sort locals by (first asc, stop desc)
+    var i = 1u32;
+    while i < locals.length {
+        let cur = locals[i];
+        let cf = b_tab[cur * 16u32 + 8u32];
+        let cs = b_tab[cur * 16u32 + 9u32];
+        var j = i;
+        while j > 0u32 {
+            let pv = locals[j - 1u32];
+            let pf = b_tab[pv * 16u32 + 8u32];
+            let ps = b_tab[pv * 16u32 + 9u32];
+            if pf < cf || (pf == cf && ps >= cs) { break; }
+            locals[j] = pv;
+            j = j - 1u32;
+        }
+        locals[j] = cur;
+        i = i + 1u32;
+    }
+
+    let stack: Array<U32> = [root];
+    var sp = 1u32;
+    i = 0u32;
+    while i < locals.length {
+        let lbi = locals[i];
+        let lf = b_tab[lbi * 16u32 + 8u32];
+        let ls = b_tab[lbi * 16u32 + 9u32];
+        while sp > 1u32 {
+            let top = stack[sp - 1u32];
+            let top_iv = sc_nodes[top * 8u32 + 4u32];
+            if sc_ivs[top_iv * 3u32 + 1u32] <= lf { sp = sp - 1u32; } else { break; }
+        }
+        let parent = stack[sp - 1u32];
+        let piv = sc_nodes[parent * 8u32 + 4u32];
+        if sc_ivs[piv * 3u32] == lf && sc_ivs[piv * 3u32 + 1u32] == ls {
+            de_sc_add_bind(sc_nodes, sc_blist, parent, lbi);
+        } else {
+            let child = de_sc_new_node(sc_nodes, parent, lbi);
+            de_sc_add_iv(sc_nodes, sc_ivs, child, lf, ls);
+            de_sc_add_bind(sc_nodes, sc_blist, child, lbi);
+            if sp < stack.length { stack[sp] = child; } else { stack.push(child); }
+            sp = sp + 1u32;
+        }
+        i = i + 1u32;
+    }
+}
+
+fn de_sc_contains_range(sc_nodes: Ref<Array<U32>>, sc_ivs: Ref<Array<U32>>, ni: U32, first: U32, end: U32) -> Bool {
+    var cur = sc_nodes[ni * 8u32 + 4u32];
+    while cur != 4294967295u32 {
+        if sc_ivs[cur * 3u32] <= first && end <= sc_ivs[cur * 3u32 + 1u32] { return true; }
+        cur = sc_ivs[cur * 3u32 + 2u32];
+    }
+    false
+}
+
+fn de_sc_overlaps_range(sc_nodes: Ref<Array<U32>>, sc_ivs: Ref<Array<U32>>, ni: U32, first: U32, end: U32) -> Bool {
+    var cur = sc_nodes[ni * 8u32 + 4u32];
+    while cur != 4294967295u32 {
+        if sc_ivs[cur * 3u32] < end && first < sc_ivs[cur * 3u32 + 1u32] { return true; }
+        cur = sc_ivs[cur * 3u32 + 2u32];
+    }
+    false
+}
+
+// Places top-level inline sites (parent == 0xFFFFFFFF) into the deepest containing scope node.
+// `inl_scope[site_idx]` = target scope node index (or 0xFFFFFFFF if skipped due to overlap).
+fn de_place_inlines(
+    sc_nodes: Ref<Array<U32>>,
+    sc_ivs: Ref<Array<U32>>,
+    inlines: Ref<Array<U32>>,
+    inl_scope: Ref<Array<U32>>
+) -> Unit {
+    let n_inl = inlines.length / 9u32;
+    var i = 0u32;
+    while i < n_inl {
+        let ib = i * 9u32;
+        if inlines[ib] != 4294967295u32 {
+            inl_scope.push(4294967295u32);
+        } else {
+            let sf = inlines[ib + 1u32];
+            let se = inlines[ib + 2u32];
+            var cur = 0u32;
+            var descended = true;
+            while descended {
+                descended = false;
+                var ch = sc_nodes[cur * 8u32 + 2u32];
+                while ch != 4294967295u32 {
+                    if de_sc_contains_range(sc_nodes, sc_ivs, ch, sf, se) {
+                        cur = ch;
+                        descended = true;
+                        break;
+                    }
+                    ch = sc_nodes[ch * 8u32 + 3u32];
+                }
+            }
+            var overlaps = false;
+            var ch = sc_nodes[cur * 8u32 + 2u32];
+            while ch != 4294967295u32 {
+                if de_sc_overlaps_range(sc_nodes, sc_ivs, ch, sf, se) {
+                    overlaps = true;
+                    break;
+                }
+                ch = sc_nodes[ch * 8u32 + 3u32];
+            }
+            inl_scope.push(if overlaps { 4294967295u32 } else { cur });
+        }
+        i = i + 1u32;
+    }
+}
+
+recursive fn de_emit_inline_tree(
+    site_idx: U32,
+    inlines: Ref<Array<U32>>,
+    inl_origins: Ref<Array<U32>>,
+    info: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Unit {
+    let n_inl = inlines.length / 9u32;
+    var has_child = false;
+    var ci = 0u32;
+    while ci < n_inl {
+        if inlines[ci * 9u32] == site_idx { has_child = true; break; }
+        ci = ci + 1u32;
+    }
+    let ib = site_idx * 9u32;
+    let sf = inlines[ib + 1u32];
+    let se = inlines[ib + 2u32];
+    let _ = binbuf_write_u8(info, if has_child { 16u8 } else { 15u8 });
+    let _ = binbuf_write_u32_le(info, inl_origins[site_idx]);
+    de_sec_addr(info, fixups, 2u32, sf);
+    let _ = binbuf_write_u32_le(info, se - sf);
+    let _ = binbuf_write_uleb32(info, inlines[ib + 3u32]);
+    let _ = binbuf_write_uleb32(info, inlines[ib + 4u32]);
+    if has_child {
+        ci = 0u32;
+        while ci < n_inl {
+            if inlines[ci * 9u32] == site_idx {
+                de_emit_inline_tree(ci, inlines, inl_origins, info, fixups);
+            }
+            ci = ci + 1u32;
+        }
+        let _ = binbuf_write_u8(info, 0u8);
+    }
+}
+
+// ============================================================================
+// Section 8: Top-level single-function .dew.debug processor
+// ============================================================================
+
+fn de_emit_scope_open(
+    ni_and_rng_base: U64,
+    sc_nodes: Ref<Array<U32>>,
+    sc_ivs: Ref<Array<U32>>,
+    info: Ref<Array<U8>>,
+    rng_buf: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Unit {
+    let ni = u32_low(ni_and_rng_base);
+    let rng_base = u32_high(ni_and_rng_base);
+    if ni == 0u32 { return; }
+    let head = sc_nodes[ni * 8u32 + 4u32];
+    if head == 4294967295u32 { return; }
+    let next = sc_ivs[head * 3u32 + 2u32];
+    if next != 4294967295u32 {
+        let rng_off = rng_base + rng_buf.length;
+        let _ = binbuf_write_u8(info, 10u8); // DW_TAG_lexical_block with DW_AT_ranges
+        de_sec_ref(info, fixups, 2u32, 5u32, rng_off, 4u32);
+        var cur = head;
+        while cur != 4294967295u32 {
+            let _ = binbuf_write_u8(rng_buf, 6u8); // DW_RLE_start_end
+            de_sec_addr(rng_buf, fixups, 5u32, sc_ivs[cur * 3u32]);
+            de_sec_addr(rng_buf, fixups, 5u32, sc_ivs[cur * 3u32 + 1u32]);
+            cur = sc_ivs[cur * 3u32 + 2u32];
+        }
+        let _ = binbuf_write_u8(rng_buf, 0u8);
+    } else {
+        let b0 = sc_ivs[head * 3u32];
+        let e0 = sc_ivs[head * 3u32 + 1u32];
+        let _ = binbuf_write_u8(info, 6u8); // DW_TAG_lexical_block (low_pc, high_pc)
+        de_sec_addr(info, fixups, 2u32, b0);
+        let _ = binbuf_write_u32_le(info, e0 - b0);
+    }
+}
+
+fn de_prepare_binding_meta(
+    b_tab: Ref<Array<U32>>,
+    b_type_dies: Ref<Array<U32>>,
+    bi: U32,
+    iv_head: U32,
+    out_meta: Ref<Array<U32>>
+) -> Unit {
+    let bb = bi * 16u32;
+    let flg = b_tab[bb + 15u32];
+    out_meta[0u32] = b_type_dies[bi];
+    out_meta[1u32] = flg & 1u32;
+    out_meta[2u32] = (flg >> 1u32) & 1u32;
+    out_meta[3u32] = b_tab[bb + 12u32];
+    out_meta[4u32] = b_tab[bb + 4u32];
+    out_meta[5u32] = b_tab[bb + 10u32];
+    out_meta[6u32] = b_tab[bb + 8u32];
+    out_meta[7u32] = b_tab[bb + 11u32];
+    out_meta[8u32] = b_tab[bb + 6u32];
+    out_meta[9u32] = b_tab[bb + 7u32];
+    out_meta[10u32] = b_tab[bb];
+    out_meta[11u32] = b_tab[bb + 1u32];
+    out_meta[12u32] = iv_head;
+}
+
+// Deduplicates lines at the same PC for DEBUG_OPTIMIZED builds (exact match to dwarf_elf.py:1160-1164).
+fn de_emit_opt_fn_lines(
+    fn_bounds: U64,
+    lines: Ref<Array<U32>>,
+    line_buf: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Unit {
+    let fn_end = u32_high(fn_bounds);
+    let n = lines.length / 5u32;
+    let seen_pcs: Array<U32> = [];
+    let seen_idx: Array<U32> = [];
+    var i = 0u32;
+    while i < n {
+        let b = i * 5u32;
+        let pc = lines[b];
+        let is_stmt = (lines[b + 4u32] & 1u32) != 0u32;
+        if pc < fn_end {
+            var found = 4294967295u32;
+            var k = 0u32;
+            while k < seen_pcs.length {
+                if seen_pcs[k] == pc { found = k; break; }
+                k = k + 1u32;
+            }
+            if found == 4294967295u32 {
+                seen_pcs.push(pc);
+                seen_idx.push(i);
+            } else if is_stmt {
+                seen_idx[found] = i;
+            }
+        }
+        i = i + 1u32;
+    }
+    let out_lines: Array<U32> = [];
+    var k = 0u32;
+    while k < seen_idx.length {
+        let b = seen_idx[k] * 5u32;
+        out_lines.push(lines[b]);
+        out_lines.push(lines[b + 1u32]);
+        out_lines.push(lines[b + 2u32]);
+        out_lines.push(lines[b + 3u32]);
+        out_lines.push(lines[b + 4u32]);
+        k = k + 1u32;
+    }
+    de_emit_fn_lines(fn_bounds, &out_lines, line_buf, fixups);
+}
+
+fn de_push_handle_name(pool: Ref<Array<U8>>, shape: U32) -> U64 {
+    // pool[0..16] holds the 16-hex-char namespace when is_v2 is true.
+    let tmp: Array<U8> = [];
+    let _ = binbuf_write_str(&tmp, "DewHandle_");
+    let _ = binbuf_write_slice(&tmp, pool, 0u32, 16u32);
+    let _ = binbuf_write_u8(&tmp, 95u8);
+    let _ = append_u32_decimal(&tmp, shape);
+    let off = de_pool_push_slice(pool, &tmp, 0u32, tmp.length);
+    u32_pair(off, tmp.length)
+}
+
+fn de_find_linkage_name(link_u32: Ref<Array<U32>>, fn_first: U32) -> U64 {
+    // link_u32: stride 3 [sym_val, pool_off, pool_len]
+    let n = link_u32.length / 3u32;
+    var i = 0u32;
+    while i < n {
+        let b = i * 3u32;
+        if link_u32[b] == fn_first {
+            return u32_pair(link_u32[b + 1u32], link_u32[b + 2u32]);
+        }
+        i = i + 1u32;
+    }
+    0u64
+}
+
+fn de_skip_str(data: Ref<Array<U8>>, cur: Ref<Array<U32>>) -> Bool {
+    let sz = de_read_u32(data, cur);
+    if cur[1u32] != 0u32 || sz > 65536u32 || cur[0u32] + sz > data.length {
+        cur[1u32] = 1u32;
+        return false;
+    }
+    cur[0u32] = cur[0u32] + sz;
+    true
+}
+
+fn de_skip_words(data: Ref<Array<U8>>, cur: Ref<Array<U32>>, n: U32) -> Bool {
+    let bytes = n * 4u32;
+    if cur[0u32] + bytes > data.length {
+        cur[1u32] = 1u32;
+        return false;
+    }
+    cur[0u32] = cur[0u32] + bytes;
+    true
+}
+
+fn de_skip_record(data: Ref<Array<U8>>, cur: Ref<Array<U32>>, tag: U8, is_v2: Bool, is_opt: Bool) -> Bool {
+    if tag == 3u8 { return de_skip_words(data, cur, 5u32); }
+    if tag == 4u8 {
+        if !de_skip_str(data, cur) || !de_skip_str(data, cur) { return false; }
+        return de_skip_words(data, cur, if is_v2 { 11u32 } else { 8u32 });
+    }
+    if tag == 5u8 { return de_skip_words(data, cur, 4u32); }
+    if (tag == 6u8 || tag == 7u8) && is_v2 { return de_skip_words(data, cur, 2u32); }
+    if tag == 8u8 && is_v2 {
+        let _ = de_read_u32(data, cur);
+        let kind = de_read_u32(data, cur);
+        let _ = de_read_u32(data, cur);
+        if !de_skip_str(data, cur) { return false; }
+        let count = de_read_u32(data, cur);
+        if cur[1u32] != 0u32 || count > 256u32 { return false; }
+        if kind == 7u32 || kind == 8u32 {
+            if !de_skip_words(data, cur, 1u32) { return false; }
+        }
+        var fi = 0u32;
+        while fi < count {
+            if !de_skip_str(data, cur) { return false; }
+            let nf = de_read_u32(data, cur);
+            if cur[1u32] != 0u32 || nf > 256u32 { return false; }
+            var mi = 0u32;
+            while mi < nf {
+                if !de_skip_str(data, cur) || !de_skip_words(data, cur, 5u32) { return false; }
+                mi = mi + 1u32;
+            }
+            fi = fi + 1u32;
+        }
+        return true;
+    }
+    if tag == 9u8 && is_opt { return de_skip_words(data, cur, 3u32); }
+    if tag == 10u8 && is_opt {
+        if !de_skip_words(data, cur, 3u32) { return false; }
+        let pcnt = u32_from_u8(de_read_u8(data, cur));
+        if cur[1u32] != 0u32 || pcnt < 1u32 || pcnt > 4u32 { return false; }
+        let pbytes = pcnt * 10u32;
+        if cur[0u32] + pbytes > data.length { cur[1u32] = 1u32; return false; }
+        cur[0u32] = cur[0u32] + pbytes;
+        return true;
+    }
+    if tag == 11u8 && is_opt {
+        if !de_skip_words(data, cur, 7u32) { return false; }
+        return de_skip_str(data, cur);
+    }
+    false
+}
+
+// Pass A for one function: parse Tags 3 (Line), 5 (CfaRule), 8 (Layout), emit .debug_line, .debug_frame, lay_json.
+// Peak scratch inside Pass A: only 5 arrays!
+fn de_fn_pass_lines_frame_lay(
+    dbg_data: Ref<Array<U8>>,
+    cur: Ref<Array<U32>>,
+    pool: Ref<Array<U8>>,
+    shared_tabs: Ref<Array<U32>>,
+    fn_blobs: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Bool {
+    let flags = cur[3u32] & 255u32;
+    let is_v2 = (cur[3u32] & 256u32) != 0u32;
+    let is_opt = (flags & 16u32) != 0u32;
+    let fn_first = cur[4u32];
+    let fn_end = cur[5u32];
+    let line_base = cur[13u32];
+    let frame_base = cur[16u32];
+
+    let fn_lines: Array<U32> = [];
+    let fn_unwind: Array<U32> = [];
+    let f_line: Array<U8> = [];
+    let f_frame: Array<U8> = [];
+    let f_lay: Array<U8> = [];
+
+    while cur[0u32] < dbg_data.length && dbg_data[cur[0u32]] != 2u8 {
+        let tag = de_read_u8(dbg_data, cur);
+        if tag == 3u8 {
+            let lpc = de_read_u32(dbg_data, cur);
+            let lsrc = de_read_u32(dbg_data, cur);
+            let lrow = de_read_u32(dbg_data, cur);
+            let lcol = de_read_u32(dbg_data, cur);
+            let lflg = de_read_u32(dbg_data, cur);
+            if cur[1u32] != 0u32 || (lflg & (4294967295u32 ^ 7u32)) != 0u32 { return false; }
+            fn_lines.push(lpc); fn_lines.push(lsrc); fn_lines.push(lrow); fn_lines.push(lcol); fn_lines.push(lflg);
+        } else if tag == 5u8 {
+            let rpc = de_read_u32(dbg_data, cur);
+            let rop = de_read_u32(dbg_data, cur);
+            let rreg = de_read_u32(dbg_data, cur);
+            let rval = de_read_u32(dbg_data, cur);
+            if cur[1u32] != 0u32 { return false; }
+            if !(rpc == fn_end && rop == 11u32) {
+                fn_unwind.push(rpc); fn_unwind.push(rop); fn_unwind.push(rreg); fn_unwind.push(rval);
+            }
+        } else if tag == 8u8 && is_v2 {
+            if !de_parse_layout_record(dbg_data, cur, pool, shared_tabs, &f_lay) { return false; }
+        } else {
+            if !de_skip_record(dbg_data, cur, tag, is_v2, is_opt) { return false; }
+        }
+    }
+
+    let fix_start = fixups.length;
+    let fn_bounds = u32_pair(fn_first, fn_end);
+    if is_opt {
+        de_emit_opt_fn_lines(fn_bounds, &fn_lines, &f_line, fixups);
+    } else {
+        de_emit_fn_lines(fn_bounds, &fn_lines, &f_line, fixups);
+    }
+    if !de_emit_fn_frame(fn_bounds, &fn_unwind, &f_frame, fixups) { return false; }
+
+    var fi = fix_start;
+    while fi < fixups.length {
+        let owner = fixups[fi] & 255u32;
+        if owner == 3u32 { fixups[fi + 1u32] = fixups[fi + 1u32] + line_base; }
+        else if owner == 6u32 { fixups[fi + 1u32] = fixups[fi + 1u32] + frame_base; }
+        fi = fi + 4u32;
+    }
+
+    binbuf_clear(fn_blobs);
+    let o_line = fn_blobs.length; let _ = binbuf_write_bytes(fn_blobs, &f_line);
+    let o_frame = fn_blobs.length; let _ = binbuf_write_bytes(fn_blobs, &f_frame);
+    let o_lay = fn_blobs.length; let _ = binbuf_write_bytes(fn_blobs, &f_lay);
+    let _ = binbuf_write_u32_le(fn_blobs, o_line); let _ = binbuf_write_u32_le(fn_blobs, f_line.length);
+    let _ = binbuf_write_u32_le(fn_blobs, o_frame); let _ = binbuf_write_u32_le(fn_blobs, f_frame.length);
+    let _ = binbuf_write_u32_le(fn_blobs, o_lay); let _ = binbuf_write_u32_le(fn_blobs, f_lay.length);
+    true
+}
+
+// Pass B for one function: parse Tags 4/6/7/9/10/11, emit .debug_info, .debug_loclists, .debug_rnglists.
+// Fast-paths functions with no bindings/inlines (e.g. all --debug-info=line runtime functions).
+fn de_fn_pass_info(
+    dbg_data: Ref<Array<U8>>,
+    cur: Ref<Array<U32>>,
+    pool: Ref<Array<U8>>,
+    shared_tabs: Ref<Array<U32>>,
+    fn_blobs: Ref<Array<U8>>,
+    fixups: Ref<Array<U32>>
+) -> Bool {
+    let machine = cur[2u32];
+    let flags = cur[3u32] & 255u32;
+    let is_v2 = (cur[3u32] & 256u32) != 0u32;
+    let is_opt = (flags & 16u32) != 0u32;
+    let fn_first = cur[4u32];
+    let fn_end = cur[5u32];
+    let fn_file = cur[6u32];
+    let fn_line = cur[7u32];
+    let fn_name_off = cur[8u32];
+    let fn_name_len = cur[9u32];
+    let link_off = cur[10u32];
+    let link_len = cur[11u32];
+    let info_base = cur[12u32];
+    let loc_base = cur[14u32];
+    let rng_base = cur[15u32];
+    let fb_op = de_arch_frame_base(machine);
+
+    let f_info: Array<U8> = [];
+    let f_loc: Array<U8> = [];
+    let f_rng: Array<U8> = [];
+
+    let b_tab: Array<U32> = [];
+    let b_const: Array<U64> = [];
+    let anchors: Array<U32> = [];
+    let changes: Array<U32> = [];
+    let loc_ranges: Array<U32> = [];
+    let loc_pieces: Array<U32> = [];
+    let inlines: Array<U32> = [];
+
+    while cur[0u32] < dbg_data.length && dbg_data[cur[0u32]] != 2u8 {
+        let tag = de_read_u8(dbg_data, cur);
+        if tag == 4u8 {
+            let bname = de_read_str_pool(dbg_data, cur, pool);
+            var tname = de_read_str_pool(dbg_data, cur, pool);
+            let bw = de_read_u32(dbg_data, cur);
+            let benc = de_read_u32(dbg_data, cur);
+            let bsrc = de_read_u32(dbg_data, cur);
+            let brow = de_read_u32(dbg_data, cur);
+            let bbeg = de_read_u32(dbg_data, cur);
+            var bvis = 0u32;
+            var blim = 0u32;
+            var bstop = fn_end;
+            if is_v2 {
+                bvis = de_read_u32(dbg_data, cur);
+                blim = de_read_u32(dbg_data, cur);
+            } else {
+                bstop = de_read_u32(dbg_data, cur);
+            }
+            let bbias = de_read_u32(dbg_data, cur);
+            let brole = de_read_u32(dbg_data, cur);
+            var bkey = 0u32;
+            var bshape = 0u32;
+            if is_v2 {
+                bkey = de_read_u32(dbg_data, cur);
+                bshape = de_read_u32(dbg_data, cur);
+                if bshape != 0u32 {
+                    tname = de_push_handle_name(pool, bshape);
+                }
+            }
+            if cur[1u32] != 0u32 || brole > 1u32 { return false; }
+            b_tab.push(u32_low(bname)); b_tab.push(u32_high(bname));
+            b_tab.push(u32_low(tname)); b_tab.push(u32_high(tname));
+            b_tab.push(bw); b_tab.push(benc); b_tab.push(bsrc); b_tab.push(brow);
+            b_tab.push(bbeg); b_tab.push(bstop); b_tab.push(bbias); b_tab.push(brole);
+            b_tab.push(bkey); b_tab.push(bvis); b_tab.push(blim); b_tab.push(0u32);
+            b_const.push(0u64);
+        } else if tag == 6u8 && is_v2 {
+            let apc = de_read_u32(dbg_data, cur);
+            let apos = de_read_u32(dbg_data, cur);
+            if cur[1u32] != 0u32 { return false; }
+            if anchors.length > 0u32 && anchors[anchors.length - 2u32] == apc {
+                anchors[anchors.length - 1u32] = apos;
+            } else {
+                anchors.push(apc); anchors.push(apos);
+            }
+        } else if tag == 7u8 && is_v2 {
+            let cpc = de_read_u32(dbg_data, cur);
+            let ckey = de_read_u32(dbg_data, cur);
+            if cur[1u32] != 0u32 { return false; }
+            changes.push(cpc); changes.push(ckey);
+        } else if tag == 9u8 && is_opt {
+            let ckey = de_read_u32(dbg_data, cur);
+            let clo = de_read_u32(dbg_data, cur);
+            let chi = de_read_u32(dbg_data, cur);
+            if cur[1u32] != 0u32 { return false; }
+            let nb_cur = b_tab.length / 16u32;
+            var bi = 0u32;
+            while bi < nb_cur {
+                let bb = bi * 16u32;
+                if b_tab[bb + 12u32] == ckey {
+                    b_tab[bb + 15u32] = b_tab[bb + 15u32] | 1u32;
+                    b_const[bi] = u32_pair(clo, chi);
+                    break;
+                }
+                bi = bi + 1u32;
+            }
+        } else if tag == 10u8 && is_opt {
+            let lkey = de_read_u32(dbg_data, cur);
+            let lbeg = de_read_u32(dbg_data, cur);
+            let lend = de_read_u32(dbg_data, cur);
+            let pcnt = u32_from_u8(de_read_u8(dbg_data, cur));
+            if cur[1u32] != 0u32 || pcnt < 1u32 || pcnt > 4u32 { return false; }
+            let pstart = loc_pieces.length / 4u32;
+            var pi = 0u32;
+            while pi < pcnt {
+                let pk = u32_from_u8(de_read_u8(dbg_data, cur));
+                let ps = u32_from_u8(de_read_u8(dbg_data, cur));
+                let plo = de_read_u32(dbg_data, cur);
+                let phi = de_read_u32(dbg_data, cur);
+                if cur[1u32] != 0u32 || pk > 4u32 { return false; }
+                loc_pieces.push(pk); loc_pieces.push(ps); loc_pieces.push(plo); loc_pieces.push(phi);
+                pi = pi + 1u32;
+            }
+            if fn_first <= lbeg && lbeg < lend && lend <= fn_end {
+                loc_ranges.push(lkey); loc_ranges.push(lbeg); loc_ranges.push(lend);
+                loc_ranges.push(pstart); loc_ranges.push(pcnt);
+                let nb_cur = b_tab.length / 16u32;
+                var bi = 0u32;
+                while bi < nb_cur {
+                    let bb = bi * 16u32;
+                    if b_tab[bb + 12u32] == lkey {
+                        b_tab[bb + 15u32] = b_tab[bb + 15u32] | 2u32;
+                        break;
+                    }
+                    bi = bi + 1u32;
+                }
+            }
+        } else if tag == 11u8 && is_opt {
+            let ipar = de_read_u32(dbg_data, cur);
+            let ibeg = de_read_u32(dbg_data, cur);
+            let iend = de_read_u32(dbg_data, cur);
+            let icf = de_read_u32(dbg_data, cur);
+            let icl = de_read_u32(dbg_data, cur);
+            let ief = de_read_u32(dbg_data, cur);
+            let iel = de_read_u32(dbg_data, cur);
+            let iname = de_read_str_pool(dbg_data, cur, pool);
+            if cur[1u32] != 0u32 { return false; }
+            if fn_first <= ibeg && ibeg < iend && iend <= fn_end {
+                inlines.push(ipar); inlines.push(ibeg); inlines.push(iend);
+                inlines.push(icf); inlines.push(icl); inlines.push(ief); inlines.push(iel);
+                inlines.push(u32_low(iname)); inlines.push(u32_high(iname));
+            }
+        } else {
+            if !de_skip_record(dbg_data, cur, tag, is_v2, is_opt) { return false; }
+        }
+    }
+
+    let fix_start = fixups.length;
+    let fn_bounds = u32_pair(fn_first, fn_end);
+    let nb_fn = b_tab.length / 16u32;
+    let ni_fn = inlines.length / 9u32;
+
+    if nb_fn == 0u32 && ni_fn == 0u32 {
+        let _ = binbuf_write_u8(&f_info, 7u8);
+        de_write_pool_cstr(&f_info, pool, fn_name_off, fn_name_len);
+        de_write_pool_cstr(&f_info, pool, link_off, link_len);
+        let _ = binbuf_write_uleb32(&f_info, fn_file);
+        let _ = binbuf_write_uleb32(&f_info, fn_line);
+        de_sec_addr(&f_info, fixups, 2u32, fn_first);
+        let _ = binbuf_write_u32_le(&f_info, fn_end - fn_first);
+        let _ = binbuf_write_u8(&f_info, 1u8);
+        let _ = binbuf_write_u8(&f_info, fb_op);
+    } else {
+        let btd_fn: Array<U32> = [];
+        var bi = 0u32;
+        while bi < nb_fn {
+            let bb = bi * 16u32;
+            let tdie = de_ensure_type(&f_info, info_base, pool, shared_tabs, u32_pair(b_tab[bb + 2u32], b_tab[bb + 3u32]), u32_pair(b_tab[bb + 4u32], b_tab[bb + 5u32]));
+            if tdie == 0u32 { return false; }
+            btd_fn.push(tdie);
+            bi = bi + 1u32;
+        }
+        let inl_orig_fn: Array<U32> = [];
+        var ii = 0u32;
+        while ii < ni_fn {
+            let ib = ii * 9u32;
+            let odie = de_ensure_origin(&f_info, info_base, pool, shared_tabs, u32_pair(inlines[ib + 7u32], inlines[ib + 8u32]), u32_pair(inlines[ib + 5u32], inlines[ib + 6u32]));
+            inl_orig_fn.push(odie);
+            ii = ii + 1u32;
+        }
+
+        let sc_n: Array<U32> = [];
+        let sc_i: Array<U32> = [];
+        let sc_b: Array<U32> = [];
+        if is_v2 {
+            de_build_source_scopes(fn_bounds, &b_tab, &anchors, &sc_n, &sc_i, &sc_b);
+        } else {
+            de_build_v1_scopes(fn_bounds, &b_tab, &sc_n, &sc_i, &sc_b);
+        }
+        let inl_sc_fn: Array<U32> = [];
+        if ni_fn > 0u32 {
+            de_place_inlines(&sc_n, &sc_i, &inlines, &inl_sc_fn);
+        }
+
+        var has_children = sc_n[6u32] != 4294967295u32 || sc_n[2u32] != 4294967295u32;
+        if !has_children {
+            ii = 0u32;
+            while ii < inl_sc_fn.length {
+                if inl_sc_fn[ii] == 0u32 { has_children = true; break; }
+                ii = ii + 1u32;
+            }
+        }
+
+        let _ = binbuf_write_u8(&f_info, if has_children { 3u8 } else { 7u8 });
+        de_write_pool_cstr(&f_info, pool, fn_name_off, fn_name_len);
+        de_write_pool_cstr(&f_info, pool, link_off, link_len);
+        let _ = binbuf_write_uleb32(&f_info, fn_file);
+        let _ = binbuf_write_uleb32(&f_info, fn_line);
+        de_sec_addr(&f_info, fixups, 2u32, fn_first);
+        let _ = binbuf_write_u32_le(&f_info, fn_end - fn_first);
+        let _ = binbuf_write_u8(&f_info, 1u8);
+        let _ = binbuf_write_u8(&f_info, fb_op);
+
+        if has_children {
+            let b_meta: Array<U32> = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+            // Unified DFS stack (stride 2: [node, state]) -> saves 1 scratch slot!
+            let dfs: Array<U32> = [0u32, 0u32];
+            var sp = 1u32;
+            while sp > 0u32 {
+                let top_i = (sp - 1u32) * 2u32;
+                let cur_n = dfs[top_i];
+                let st_val = dfs[top_i + 1u32];
+                if st_val == 0u32 {
+                    de_emit_scope_open(u32_pair(cur_n, rng_base), &sc_n, &sc_i, &f_info, &f_rng, fixups);
+                    let iv_head = sc_n[cur_n * 8u32 + 4u32];
+                    var bcur = sc_n[cur_n * 8u32 + 6u32];
+                    while bcur != 4294967295u32 {
+                        let bidx = sc_b[bcur * 2u32];
+                        de_prepare_binding_meta(&b_tab, &btd_fn, bidx, iv_head, &b_meta);
+                        let loc_off = loc_base + f_loc.length;
+                        let wrote_loc = if b_meta[2u32] != 0u32 {
+                            de_emit_binding_with_loclist(&b_meta, &sc_i, &loc_ranges, &loc_pieces, &f_loc, fixups)
+                        } else {
+                            de_emit_binding_simple_loc(&b_meta, b_const[bidx], &sc_i, &changes, &f_loc, fixups)
+                        };
+                        de_write_binding_die(&f_info, pool, fixups, &b_meta, u32_pair(if wrote_loc { 1u32 } else { 0u32 }, loc_off));
+                        bcur = sc_b[bcur * 2u32 + 1u32];
+                    }
+                    let first_ch = sc_n[cur_n * 8u32 + 2u32];
+                    dfs[top_i + 1u32] = if first_ch == 4294967295u32 { 4294967295u32 } else { first_ch + 1u32 };
+                } else if st_val != 4294967295u32 {
+                    let child_n = st_val - 1u32;
+                    let next_sib = sc_n[child_n * 8u32 + 3u32];
+                    dfs[top_i + 1u32] = if next_sib == 4294967295u32 { 4294967295u32 } else { next_sib + 1u32 };
+                    let ns_i = sp * 2u32;
+                    if ns_i + 1u32 < dfs.length {
+                        dfs[ns_i] = child_n;
+                        dfs[ns_i + 1u32] = 0u32;
+                    } else {
+                        dfs.push(child_n);
+                        dfs.push(0u32);
+                    }
+                    sp = sp + 1u32;
+                } else {
+                    ii = 0u32;
+                    while ii < inl_sc_fn.length {
+                        if inl_sc_fn[ii] == cur_n {
+                            de_emit_inline_tree(ii, &inlines, &inl_orig_fn, &f_info, fixups);
+                        }
+                        ii = ii + 1u32;
+                    }
+                    let _ = binbuf_write_u8(&f_info, 0u8);
+                    sp = sp - 1u32;
+                }
+            }
+        }
+    }
+
+    var fi = fix_start;
+    while fi < fixups.length {
+        let owner = fixups[fi] & 255u32;
+        if owner == 2u32 { fixups[fi + 1u32] = fixups[fi + 1u32] + info_base; }
+        else if owner == 4u32 { fixups[fi + 1u32] = fixups[fi + 1u32] + loc_base; }
+        else if owner == 5u32 { fixups[fi + 1u32] = fixups[fi + 1u32] + rng_base; }
+        fi = fi + 4u32;
+    }
+
+    binbuf_clear(fn_blobs);
+    let o_info = fn_blobs.length; let _ = binbuf_write_bytes(fn_blobs, &f_info);
+    let o_loc = fn_blobs.length; let _ = binbuf_write_bytes(fn_blobs, &f_loc);
+    let o_rng = fn_blobs.length; let _ = binbuf_write_bytes(fn_blobs, &f_rng);
+    let _ = binbuf_write_u32_le(fn_blobs, o_info); let _ = binbuf_write_u32_le(fn_blobs, f_info.length);
+    let _ = binbuf_write_u32_le(fn_blobs, o_loc); let _ = binbuf_write_u32_le(fn_blobs, f_loc.length);
+    let _ = binbuf_write_u32_le(fn_blobs, o_rng); let _ = binbuf_write_u32_le(fn_blobs, f_rng.length);
+    true
+}
+
+// Parses Tag 1 sources and initializes .debug_abbrev + .debug_dew_sources (straight into out_blobs),
+// .debug_line header, and .debug_info CU header so `src_meta` reclaims before the function loop!
+// Returns `u32_pair(cu_low_fix_idx, cu_high_off)` or 0 on error.
+fn de_init_cu_headers(
+    dbg_data: Ref<Array<U8>>,
+    cur: Ref<Array<U32>>,
+    pool: Ref<Array<U8>>,
+    out_blobs: Ref<Array<U8>>,
+    out_meta: Ref<Array<U32>>,
+    line_info_fix: Ref<Array<U8>>
+) -> Bool {
+    // Wait: we pack abbrev (sec 1) and sources (sec 7) straight into out_blobs & out_meta[0..15]!
+    let src_meta: Array<U64> = [];
+    while cur[0u32] < dbg_data.length && dbg_data[cur[0u32]] == 1u8 {
+        cur[0u32] = cur[0u32] + 1u32;
+        let pspan = de_read_str_pool(dbg_data, cur, pool);
+        if cur[1u32] != 0u32 || cur[0u32] + 8u32 > dbg_data.length { return false; }
+        let fp = binbuf_read_u64_le(dbg_data, cur[0u32]);
+        cur[0u32] = cur[0u32] + 8u32;
+        src_meta.push(pspan);
+        src_meta.push(fp);
+    }
+    if src_meta.length == 0u32 { return false; }
+
+    var z = 0u32;
+    while z < 16u32 { out_meta.push(0u32); z = z + 1u32; }
+
+    let o1 = out_blobs.length;
+    de_emit_abbrev(out_blobs);
+    out_meta[0u32] = o1;
+    out_meta[1u32] = out_blobs.length - o1;
+
+    let o7 = out_blobs.length;
+    de_emit_sources_sec(pool, &src_meta, out_blobs);
+    out_meta[12u32] = o7;
+    out_meta[13u32] = out_blobs.length - o7;
+
+    de_init_line_header(pool, &src_meta, line_info_fix);
+    let s0 = src_meta[0u32];
+    cur[8u32] = u32_low(s0);
+    cur[9u32] = u32_high(s0);
+    true
+}
+
+// Main DWARF5 builder: reads `.dew.debug` bytes, streams every function into the DWARF5 output buffers.
+// Output buffers packed into `out_blobs: Array<U8>` + `out_meta: Array<U32>`:
+//   out_meta[0..15]:  (off, len) in out_blobs for sec IDs 1..8 (8 pairs = 16 U32s)
+//   out_meta[16..]:   fixups (stride 4: [owner|(width<<8), offset, target, addend])
+pub fn de_build_dwarf_sections(
+    dbg_data: Ref<Array<U8>>,
+    machine: U32,
+    link_pool: Ref<Array<U8>>,
+    link_u32: Ref<Array<U32>>,
+    out_blobs: Ref<Array<U8>>,
+    out_meta: Ref<Array<U32>>
+) -> Bool {
+    let flags_i = de_native_debug_flags(dbg_data);
+    if flags_i < 0 { return false; }
+    let flags = reinterpret::<U32>(flags_i);
+    let is_v2 = dbg_data[7u32] == 50u8;
+
+    if (flags & 3u32) == 0u32 {
+        if dbg_data.length != 9u32 { return false; }
+        var z = 0u32;
+        while z < 16u32 { out_meta.push(0u32); z = z + 1u32; }
+        return true;
+    }
+
+    // pool[0..16] holds the 16-hex-char layout namespace when is_v2 is true.
+    let pool: Array<U8> = [];
+    if is_v2 { dc_sha256_hex16(dbg_data, &pool); }
+    let cur: Array<U32> = [
+        9u32, 0u32, machine, flags | (if is_v2 { 256u32 } else { 0u32 }),
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32
+    ];
+
+    let line_buf: Array<U8> = [];
+    if !de_init_cu_headers(dbg_data, &cur, &pool, out_blobs, out_meta, &line_buf) { return false; }
+
+    let frame_buf: Array<U8> = [];
+    de_init_frame_cie(machine, &frame_buf);
+    let loc_buf: Array<U8> = [];
+    de_init_dwarf_list(&loc_buf);
+    let rng_buf: Array<U8> = [];
+    de_init_dwarf_list(&rng_buf);
+    let fixups: Array<U32> = [];
+
+    let info_buf: Array<U8> = [];
+    let _ = binbuf_write_u32_le(&info_buf, 0u32);
+    let _ = binbuf_write_u16_le(&info_buf, 5u16);
+    let _ = binbuf_write_u8(&info_buf, 1u8);
+    let _ = binbuf_write_u8(&info_buf, 8u8);
+    de_sec_ref(&info_buf, &fixups, 2u32, 1u32, 0u32, 4u32);
+    let _ = binbuf_write_u8(&info_buf, 1u8);
+    let _ = binbuf_write_cstr(&info_buf, "Dewdrop");
+    de_write_pool_cstr(&info_buf, &pool, cur[8u32], cur[9u32]);
+    de_sec_ref(&info_buf, &fixups, 2u32, 3u32, 0u32, 4u32);
+    let cu_low_fix_idx = fixups.length;
+    de_sec_addr(&info_buf, &fixups, 2u32, 0u32);
+    let cu_high_off = info_buf.length;
+    let _ = binbuf_write_u32_le(&info_buf, 0u32);
+
+    let shared_tabs: Array<U32> = [];
+    let lay_json: Array<U8> = [];
+    let fn_blobs: Array<U8> = [];
+
+    var fn_count = 0u32;
+    var first_fn_start = 0u32;
+    var last_fn_end = 0u32;
+
+    while cur[0u32] < dbg_data.length {
+        let ftag = de_read_u8(dbg_data, &cur);
+        if ftag != 2u8 { return false; }
+        let fn_first = de_read_u32(dbg_data, &cur);
+        let fn_end = de_read_u32(dbg_data, &cur);
+        let fn_file = de_read_u32(dbg_data, &cur);
+        let fn_line = de_read_u32(dbg_data, &cur);
+        let fn_name = de_read_str_pool(dbg_data, &cur, &pool);
+        if cur[1u32] != 0u32 { return false; }
+
+        let lspan = de_find_linkage_name(link_u32, fn_first);
+        if u32_high(lspan) == 0u32 { return false; }
+        let link_off = de_pool_push_slice(&pool, link_pool, u32_low(lspan), u32_high(lspan));
+        if fn_count == 0u32 { first_fn_start = fn_first; }
+        last_fn_end = fn_end;
+        fn_count = fn_count + 1u32;
+
+        cur[4u32] = fn_first;
+        cur[5u32] = fn_end;
+        cur[6u32] = fn_file;
+        cur[7u32] = fn_line;
+        cur[8u32] = u32_low(fn_name);
+        cur[9u32] = u32_high(fn_name);
+        cur[10u32] = link_off;
+        cur[11u32] = u32_high(lspan);
+        cur[12u32] = info_buf.length;
+        cur[13u32] = line_buf.length;
+        cur[14u32] = loc_buf.length;
+        cur[15u32] = rng_buf.length;
+        cur[16u32] = frame_buf.length;
+
+        let body_start = cur[0u32];
+        if !de_fn_pass_lines_frame_lay(dbg_data, &cur, &pool, &shared_tabs, &fn_blobs, &fixups) { return false; }
+        let tbl_a = fn_blobs.length - 24u32;
+        let _ = binbuf_write_slice(&line_buf, &fn_blobs, binbuf_read_u32_le(&fn_blobs, tbl_a), binbuf_read_u32_le(&fn_blobs, tbl_a + 4u32));
+        let _ = binbuf_write_slice(&frame_buf, &fn_blobs, binbuf_read_u32_le(&fn_blobs, tbl_a + 8u32), binbuf_read_u32_le(&fn_blobs, tbl_a + 12u32));
+        let lly = binbuf_read_u32_le(&fn_blobs, tbl_a + 20u32);
+        if lly > 0u32 {
+            if lay_json.length > 0u32 { let _ = binbuf_write_u8(&lay_json, 44u8); }
+            let _ = binbuf_write_slice(&lay_json, &fn_blobs, binbuf_read_u32_le(&fn_blobs, tbl_a + 16u32), lly);
+        }
+
+        cur[0u32] = body_start;
+        if !de_fn_pass_info(dbg_data, &cur, &pool, &shared_tabs, &fn_blobs, &fixups) { return false; }
+        let tbl_b = fn_blobs.length - 24u32;
+        let _ = binbuf_write_slice(&info_buf, &fn_blobs, binbuf_read_u32_le(&fn_blobs, tbl_b), binbuf_read_u32_le(&fn_blobs, tbl_b + 4u32));
+        let _ = binbuf_write_slice(&loc_buf, &fn_blobs, binbuf_read_u32_le(&fn_blobs, tbl_b + 8u32), binbuf_read_u32_le(&fn_blobs, tbl_b + 12u32));
+        let _ = binbuf_write_slice(&rng_buf, &fn_blobs, binbuf_read_u32_le(&fn_blobs, tbl_b + 16u32), binbuf_read_u32_le(&fn_blobs, tbl_b + 20u32));
+    }
+
+    if fn_count == 0u32 {
+        out_meta[0u32] = 0u32; out_meta[1u32] = 0u32;
+        out_meta[12u32] = 0u32; out_meta[13u32] = 0u32;
+        return true;
+    }
+
+    fixups[cu_low_fix_idx + 3u32] = first_fn_start;
+    binbuf_patch_u32_le(&info_buf, cu_high_off, last_fn_end - first_fn_start);
+    let _ = binbuf_write_u8(&info_buf, 0u8);
+    de_finish_len(&info_buf, 0u32);
+    de_finish_len(&line_buf, 0u32);
+    de_finish_len(&loc_buf, 0u32);
+    de_finish_len(&rng_buf, 0u32);
+
+    out_meta[2u32] = out_blobs.length; out_meta[3u32] = info_buf.length;
+    let _ = binbuf_write_bytes(out_blobs, &info_buf);
+    out_meta[4u32] = out_blobs.length; out_meta[5u32] = line_buf.length;
+    let _ = binbuf_write_bytes(out_blobs, &line_buf);
+    out_meta[6u32] = out_blobs.length; out_meta[7u32] = loc_buf.length;
+    let _ = binbuf_write_bytes(out_blobs, &loc_buf);
+    if rng_buf.length > 12u32 {
+        out_meta[8u32] = out_blobs.length; out_meta[9u32] = rng_buf.length;
+        let _ = binbuf_write_bytes(out_blobs, &rng_buf);
+    }
+    out_meta[10u32] = out_blobs.length; out_meta[11u32] = frame_buf.length;
+    let _ = binbuf_write_bytes(out_blobs, &frame_buf);
+
+    if lay_json.length > 0u32 {
+        binbuf_clear(&fn_blobs);
+        let _ = binbuf_write_str(&fn_blobs, "{\"namespace\":\"");
+        let _ = binbuf_write_slice(&fn_blobs, &pool, 0u32, 16u32);
+        let _ = binbuf_write_str(&fn_blobs, "\",\"types\":{");
+        let _ = binbuf_write_bytes(&fn_blobs, &lay_json);
+        let _ = binbuf_write_str(&fn_blobs, "}}");
+        out_meta[14u32] = out_blobs.length;
+        let _ = binbuf_write_str(out_blobs, "DEWTYP01");
+        let _ = binbuf_write_u32_le(out_blobs, fn_blobs.length);
+        let _ = binbuf_write_bytes(out_blobs, &fn_blobs);
+        out_meta[15u32] = out_blobs.length - out_meta[14u32];
+    }
+
+    var fi = 0u32;
+    while fi < fixups.length { out_meta.push(fixups[fi]); fi = fi + 1u32; }
+    true
+}

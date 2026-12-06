@@ -1,0 +1,519 @@
+// Loop-alignment auto-tuning for native executables.
+// Compiles baseline and `-Dalign_loops=auto` variants, runs alternating paired
+// training benchmarks, verifies identical FNV-1a64 stdout digests, and
+// atomically publishes the winning executable.
+// Requires: tooling/cli/cli_util.dew, stdlib/types.dew, stdlib/bytes.dew,
+//           stdlib/numbers.dew, stdlib/io.dew, stdlib/fs.dew, stdlib/files.dew,
+//           stdlib/args.dew, stdlib/env.dew, stdlib/path.dew, stdlib/process.dew.
+
+// ============================================================================
+// Pure math & selection logic (ratio in parts-per-million, median, wins)
+// ============================================================================
+
+// Compute rounded ratio (cand_ns / base_ns) * 1_000_000 without U64 overflow.
+pub fn ta_ratio_ppm(cand_ns: U64, base_ns: U64) -> U64 {
+    let b = if base_ns == 0u64 { 1u64 } else { base_ns };
+    let q = cand_ns / b;
+    let r = cand_ns % b;
+    let frac = if r <= 18446744073700u64 {
+        (r * 1000000u64 + (b / 2u64)) / b
+    } else {
+        let scale = b / 1000000u64;
+        if scale == 0u64 { 0u64 } else { (r + (scale / 2u64)) / scale }
+    };
+    q * 1000000u64 + frac
+}
+
+pub fn ta_median_u64(vals: Ref<Array<U64>>) -> U64 {
+    let n = vals.length;
+    if n == 0u32 { return 0u64; }
+    let sorted: Array<U64> = [];
+    var i = 0u32;
+    while i < n {
+        sorted.push(vals[i]);
+        i = i + 1u32;
+    }
+    var a = 1u32;
+    while a < n {
+        let key = sorted[a];
+        var j = a;
+        while j > 0u32 && sorted[j - 1u32] > key {
+            sorted[j] = sorted[j - 1u32];
+            j = j - 1u32;
+        }
+        sorted[j] = key;
+        a = a + 1u32;
+    }
+    let mid = n / 2u32;
+    if (n & 1u32) == 1u32 {
+        return sorted[mid];
+    }
+    let lo = sorted[mid - 1u32];
+    let hi = sorted[mid];
+    lo + (hi - lo) / 2u64
+}
+
+pub fn ta_count_wins(cand_ns: Ref<Array<U64>>, base_ns: Ref<Array<U64>>) -> U32 {
+    let n = if cand_ns.length < base_ns.length { cand_ns.length } else { base_ns.length };
+    var wins = 0u32;
+    var i = 0u32;
+    while i < n {
+        if cand_ns[i] < base_ns[i] {
+            wins = wins + 1u32;
+        }
+        i = i + 1u32;
+    }
+    wins
+}
+
+// Select aligned variant iff median gain >= 2.00% (median ratio <= 0.98) and wins >= 8/10.
+pub fn ta_should_select_aligned(median_ppm: U64, wins: U32) -> Bool {
+    median_ppm <= 980000u64 && wins >= 8u32
+}
+
+pub fn ta_format_summary(median_ppm: U64, wins: U32, use_aligned: Bool, out: Ref<Array<U8>>) -> Unit {
+    let _ = bytes_append_string(out, "loop alignment: ");
+    var abs_ppm = 0u64;
+    if median_ppm <= 1000000u64 {
+        out.push(43u8); // '+'
+        abs_ppm = 1000000u64 - median_ppm;
+    } else {
+        out.push(45u8); // '-'
+        abs_ppm = median_ppm - 1000000u64;
+    }
+    // Convert ppm (1e-6) to basis points (0.01% = 1e-4) rounded to nearest.
+    let bp = (abs_ppm + 50u64) / 100u64;
+    let whole = bp / 100u64;
+    let frac = bp % 100u64;
+    let _ = append_u64_decimal(out, whole);
+    out.push(46u8); // '.'
+    if frac < 10u64 { out.push(48u8); }
+    let _ = append_u64_decimal(out, frac);
+    let _ = bytes_append_string(out, "% median time saved, ");
+    let _ = append_u32_decimal(out, wins);
+    let _ = bytes_append_string(out, "/10 wins, using ");
+    if use_aligned {
+        let _ = bytes_append_string(out, "aligned\n");
+    } else {
+        let _ = bytes_append_string(out, "baseline\n");
+    }
+}
+
+// ============================================================================
+// Streaming file byte comparison & FNV-1a64 digest
+// ============================================================================
+
+fn ta_read_chunk(handle: U32, out: Ref<Array<U8>>, target: U32) -> I32 {
+    cli_buf_clear(out);
+    while out.length < target {
+        let rem = target - out.length;
+        let got = rt_fs_read(handle, out, rem);
+        if got < 0 { return -1; }
+        if got == 0 { break; }
+    }
+    0
+}
+
+pub fn ta_files_equal(path_a: Ref<Array<U8>>, path_b: Ref<Array<U8>>) -> Bool {
+    if !cli_file_exists(path_a) || !cli_file_exists(path_b) { return false; }
+    if cli_file_size(path_a) != cli_file_size(path_b) { return false; }
+    let fa = rt_fs_open_file(0u32, path_a, fs_flag_read());
+    if fa < 0i64 { return false; }
+    let ha = cli_u32_from_i64_nonneg(fa);
+    let fb = rt_fs_open_file(0u32, path_b, fs_flag_read());
+    if fb < 0i64 {
+        let _ = rt_fs_close(ha);
+        return false;
+    }
+    let hb = cli_u32_from_i64_nonneg(fb);
+    let ba: Array<U8> = [];
+    let bb: Array<U8> = [];
+    var equal = true;
+    while true {
+        let ra = ta_read_chunk(ha, &ba, 4096u32);
+        let rb = ta_read_chunk(hb, &bb, 4096u32);
+        if ra < 0 || rb < 0 {
+            equal = false;
+            break;
+        }
+        if !cli_buf_eq(&ba, &bb) {
+            equal = false;
+            break;
+        }
+        if ba.length == 0u32 { break; }
+    }
+    let _ = rt_fs_close(ha);
+    let _ = rt_fs_close(hb);
+    equal
+}
+
+pub fn ta_file_fnv1a64(path: Ref<Array<U8>>, out_hash: Ref<Array<U64>>) -> Bool {
+    let fd = rt_fs_open_file(0u32, path, fs_flag_read());
+    if fd < 0i64 { return false; }
+    let h = cli_u32_from_i64_nonneg(fd);
+    let buf: Array<U8> = [];
+    var digest = 14695981039346656037u64;
+    var ok = true;
+    while true {
+        cli_buf_clear(&buf);
+        let got = rt_fs_read(h, &buf, 4096u32);
+        if got < 0 {
+            ok = false;
+            break;
+        }
+        if got == 0 { break; }
+        digest = cli_fnv1a64_step(digest, &buf);
+    }
+    let _ = rt_fs_close(h);
+    if ok {
+        out_hash.push(digest);
+    }
+    ok
+}
+
+// ============================================================================
+// Link command placeholder substitution & subprocess runners
+// ============================================================================
+
+fn ta_match_at(buf: Ref<Array<U8>>, pos: U32, lit: String) -> Bool {
+    if lit == null || pos + lit.len > buf.length { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        if buf[pos + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+// Substitute `{OBJ}` and `{OUT}` inside `arg`. Returns bitmask: 1=saw OBJ, 2=saw OUT.
+fn ta_subst_arg(
+    arg: Ref<Array<U8>>,
+    obj_path: Ref<Array<U8>>,
+    exe_path: Ref<Array<U8>>,
+    out: Ref<Array<U8>>
+) -> U32 {
+    var mask = 0u32;
+    var i = 0u32;
+    while i < arg.length {
+        if ta_match_at(arg, i, "{OBJ}") {
+            let _ = cli_buf_append(out, obj_path);
+            mask = mask | 1u32;
+            i = i + 5u32;
+        } else if ta_match_at(arg, i, "{OUT}") {
+            let _ = cli_buf_append(out, exe_path);
+            mask = mask | 2u32;
+            i = i + 5u32;
+        } else {
+            out.push(arg[i]);
+            i = i + 1u32;
+        }
+    }
+    mask
+}
+
+pub fn ta_build_link_argv(
+    packed_link_cmd: Ref<Array<U8>>,
+    obj_path: Ref<Array<U8>>,
+    exe_path: Ref<Array<U8>>,
+    out_prog: Ref<Array<U8>>,
+    out_argv: Ref<Array<U8>>
+) -> Bool {
+    let count = cli_pack_count(packed_link_cmd);
+    if count == 0u32 { return false; }
+    if !cli_pack_get(packed_link_cmd, 0u32, out_prog) || out_prog.length == 0u32 {
+        return false;
+    }
+    let _ = argv_push_bytes(out_argv, out_prog);
+    let raw_arg: Array<U8> = [];
+    let sub_arg: Array<U8> = [];
+    var seen_mask = 0u32;
+    var i = 1u32;
+    while i < count {
+        cli_buf_clear(&raw_arg);
+        cli_buf_clear(&sub_arg);
+        if cli_pack_get(packed_link_cmd, i, &raw_arg) {
+            let m = ta_subst_arg(&raw_arg, obj_path, exe_path, &sub_arg);
+            seen_mask = seen_mask | m;
+            let _ = argv_push_bytes(out_argv, &sub_arg);
+        }
+        i = i + 1u32;
+    }
+    if (seen_mask & 1u32) == 0u32 {
+        let _ = argv_push_bytes(out_argv, obj_path);
+    }
+    if (seen_mask & 2u32) == 0u32 {
+        let _ = argv_push_bytes(out_argv, exe_path);
+    }
+    true
+}
+
+fn ta_append_packed_args(dst_argv: Ref<Array<U8>>, packed: Ref<Array<U8>>) -> Unit {
+    let n = cli_pack_count(packed);
+    let item: Array<U8> = [];
+    var i = 0u32;
+    while i < n {
+        cli_buf_clear(&item);
+        if cli_pack_get(packed, i, &item) {
+            let _ = argv_push_bytes(dst_argv, &item);
+        }
+        i = i + 1u32;
+    }
+}
+
+fn ta_compile_variant(
+    compiler: Ref<Array<U8>>,
+    packed_cflags: Ref<Array<U8>>,
+    packed_sources: Ref<Array<U8>>,
+    align_auto: Bool,
+    out_obj: Ref<Array<U8>>
+) -> I32 {
+    let argv: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, compiler);
+    ta_append_packed_args(&argv, packed_cflags);
+    if align_auto {
+        let _ = argv_push_str(&argv, "-Dalign_loops=auto");
+    }
+    ta_append_packed_args(&argv, packed_sources);
+    let empty_cwd: Array<U8> = [];
+    let res = process_run_to_file(compiler, &argv, &empty_cwd, out_obj);
+    if res.spawn_err != 0 || res.signal != 0 || res.exit_code != 0 {
+        return if res.exit_code > 0 { res.exit_code } else { 1 };
+    }
+    0
+}
+
+fn ta_link_variant(
+    packed_link_cmd: Ref<Array<U8>>,
+    obj_path: Ref<Array<U8>>,
+    exe_path: Ref<Array<U8>>
+) -> I32 {
+    let prog: Array<U8> = [];
+    let argv: Array<U8> = [];
+    if !ta_build_link_argv(packed_link_cmd, obj_path, exe_path, &prog, &argv) {
+        return 1;
+    }
+    let empty_cwd: Array<U8> = [];
+    let res = process_run(&prog, &argv, &empty_cwd);
+    if res.spawn_err != 0 || res.signal != 0 || res.exit_code != 0 {
+        return if res.exit_code > 0 { res.exit_code } else { 1 };
+    }
+    0
+}
+
+fn ta_run_training_once(
+    exe: Ref<Array<U8>>,
+    packed_train_args: Ref<Array<U8>>,
+    stdout_tmp: Ref<Array<U8>>,
+    out_stats: Ref<Array<U64>>
+) -> I32 {
+    let argv: Array<U8> = [];
+    let _ = argv_push_bytes(&argv, exe);
+    ta_append_packed_args(&argv, packed_train_args);
+
+    // io_paths layout: stdin\0stdout\0stderr\0 (with stdin redirected to /dev/null via flag)
+    let io_paths: Array<U8> = [];
+    io_paths.push(0u8);
+    let _ = argv_push_bytes(&io_paths, stdout_tmp);
+    io_paths.push(0u8);
+
+    let empty_cwd: Array<U8> = [];
+    let res = process_run_io(exe, &argv, &empty_cwd, &io_paths, proc_flag_stdin_null());
+    if res.spawn_err != 0 || res.signal != 0 || res.exit_code != 0 {
+        let msg: Array<U8> = [];
+        let _ = bytes_append_string(&msg, "loop alignment training exited with status ");
+        let code = if res.exit_code != 0 { res.exit_code } else { 1 };
+        let _ = append_i32_decimal(&msg, code);
+        let _ = bytes_append_string(&msg, "\n");
+        cli_write_stderr(&msg);
+        return if code > 0 { code } else { 1 };
+    }
+
+    let hash_arr: Array<U64> = [];
+    if !ta_file_fnv1a64(stdout_tmp, &hash_arr) || hash_arr.length == 0u32 {
+        cli_write_stderr_str("loop alignment training failed to hash stdout\n");
+        return 1;
+    }
+    let elapsed = if res.elapsed_ns == 0u64 { 1u64 } else { res.elapsed_ns };
+    out_stats[0u32] = elapsed;
+    out_stats[1u32] = hash_arr[0u32];
+    0
+}
+
+// Returns 0 to select baseline, 1 to select candidate (aligned), -1 on error.
+fn ta_select_alignment(
+    base_exe: Ref<Array<U8>>,
+    cand_exe: Ref<Array<U8>>,
+    packed_train_args: Ref<Array<U8>>,
+    stdout_tmp: Ref<Array<U8>>
+) -> I32 {
+    if ta_files_equal(base_exe, cand_exe) {
+        cli_write_stderr_str("loop alignment: identical executables, using baseline\n");
+        return 0;
+    }
+
+    let base_ns: Array<U64> = [];
+    let cand_ns: Array<U64> = [];
+    let ratios: Array<U64> = [];
+    let s1: Array<U64> = [0u64, 0u64];
+    let s2: Array<U64> = [0u64, 0u64];
+    var has_checksum = false;
+    var checksum = 0u64;
+
+    var pair = 0u32;
+    while pair < 11u32 {
+        var t_base = 1u64;
+        var t_cand = 1u64;
+        var d1 = 0u64;
+        var d2 = 0u64;
+
+        if (pair & 1u32) == 0u32 {
+            if ta_run_training_once(base_exe, packed_train_args, stdout_tmp, &s1) != 0 { return -1; }
+            if ta_run_training_once(cand_exe, packed_train_args, stdout_tmp, &s2) != 0 { return -1; }
+            t_base = s1[0u32];
+            d1 = s1[1u32];
+            t_cand = s2[0u32];
+            d2 = s2[1u32];
+        } else {
+            if ta_run_training_once(cand_exe, packed_train_args, stdout_tmp, &s1) != 0 { return -1; }
+            if ta_run_training_once(base_exe, packed_train_args, stdout_tmp, &s2) != 0 { return -1; }
+            t_cand = s1[0u32];
+            d1 = s1[1u32];
+            t_base = s2[0u32];
+            d2 = s2[1u32];
+        }
+
+        if !has_checksum {
+            checksum = d1;
+            has_checksum = true;
+        } else if d1 != checksum {
+            cli_write_stderr_str("loop alignment training requires identical stdout on every run\n");
+            return -1;
+        }
+        if d2 != checksum {
+            cli_write_stderr_str("loop alignment training requires identical stdout on every run\n");
+            return -1;
+        }
+
+        if pair > 0u32 {
+            base_ns.push(t_base);
+            cand_ns.push(t_cand);
+            ratios.push(ta_ratio_ppm(t_cand, t_base));
+        }
+        pair = pair + 1u32;
+    }
+
+    let median_ppm = ta_median_u64(&ratios);
+    let wins = ta_count_wins(&cand_ns, &base_ns);
+    let use_aligned = ta_should_select_aligned(median_ppm, wins);
+    let msg: Array<U8> = [];
+    ta_format_summary(median_ppm, wins, use_aligned, &msg);
+    cli_write_stderr(&msg);
+    if use_aligned { 1 } else { 0 }
+}
+
+fn ta_make_sibling_temp(out_dir: Ref<Array<U8>>, tag: String, stamp: U64, out_path: Ref<Array<U8>>) -> Unit {
+    let fname: Array<U8> = [];
+    let _ = bytes_append_string(&fname, ".dew-tune-");
+    let _ = append_u32_decimal(&fname, process_pid());
+    fname.push(45u8);
+    cli_append_hex64(&fname, stamp);
+    fname.push(45u8);
+    let _ = bytes_append_string(&fname, tag);
+    let _ = path_join(out_dir, &fname, out_path);
+}
+
+fn ta_cleanup_tmp(tmp_dir: Ref<Array<U8>>, base_obj: Ref<Array<U8>>, aligned_obj: Ref<Array<U8>>, stdout_tmp: Ref<Array<U8>>) -> Unit {
+    let _ = cli_unlink_file(base_obj);
+    let _ = cli_unlink_file(aligned_obj);
+    let _ = cli_unlink_file(stdout_tmp);
+    let _ = rt_fs_unlink(0u32, tmp_dir, true);
+}
+
+pub fn cli_tune_loop_alignment(
+    compiler: Ref<Array<U8>>,
+    packed_cflags: Ref<Array<U8>>,
+    packed_sources: Ref<Array<U8>>,
+    out_exe: Ref<Array<U8>>,
+    packed_train_args: Ref<Array<U8>>,
+    packed_link_cmd: Ref<Array<U8>>
+) -> I32 {
+    let out_dir: Array<U8> = [];
+    let _ = path_dirname(out_exe, &out_dir);
+    if !args_buf_eq_str(&out_dir, ".") {
+        if !process_mkdir_p(&out_dir) { return 1; }
+    }
+
+    let tmp_dir: Array<U8> = [];
+    if !cli_make_temp_dir("dew-tune-", &tmp_dir) { return 1; }
+
+    let base_obj: Array<U8> = [];
+    let aligned_obj: Array<U8> = [];
+    let stdout_tmp: Array<U8> = [];
+    let _ = path_join_str(&tmp_dir, "base.o", &base_obj);
+    let _ = path_join_str(&tmp_dir, "aligned.o", &aligned_obj);
+    let _ = path_join_str(&tmp_dir, "train.out", &stdout_tmp);
+
+    let rc1 = ta_compile_variant(compiler, packed_cflags, packed_sources, false, &base_obj);
+    if rc1 != 0 {
+        ta_cleanup_tmp(&tmp_dir, &base_obj, &aligned_obj, &stdout_tmp);
+        return rc1;
+    }
+    let rc2 = ta_compile_variant(compiler, packed_cflags, packed_sources, true, &aligned_obj);
+    if rc2 != 0 {
+        ta_cleanup_tmp(&tmp_dir, &base_obj, &aligned_obj, &stdout_tmp);
+        return rc2;
+    }
+
+    let stamp = cli_rt_monotonic_nanos();
+    let base_exe: Array<U8> = [];
+    let cand_exe: Array<U8> = [];
+    ta_make_sibling_temp(&out_dir, "base", stamp, &base_exe);
+    ta_make_sibling_temp(&out_dir, "aligned", stamp, &cand_exe);
+
+    let same_obj = ta_files_equal(&base_obj, &aligned_obj);
+    let lr1 = ta_link_variant(packed_link_cmd, &base_obj, &base_exe);
+    if lr1 != 0 {
+        let _ = cli_unlink_file(&base_exe);
+        ta_cleanup_tmp(&tmp_dir, &base_obj, &aligned_obj, &stdout_tmp);
+        return lr1;
+    }
+
+    if same_obj {
+        cli_write_stderr_str("loop alignment: identical objects, using baseline\n");
+        let renamed = cli_rename_path(&base_exe, out_exe);
+        if !renamed { let _ = cli_unlink_file(&base_exe); }
+        ta_cleanup_tmp(&tmp_dir, &base_obj, &aligned_obj, &stdout_tmp);
+        return if renamed { 0 } else { 1 };
+    }
+
+    let lr2 = ta_link_variant(packed_link_cmd, &aligned_obj, &cand_exe);
+    if lr2 != 0 {
+        let _ = cli_unlink_file(&base_exe);
+        let _ = cli_unlink_file(&cand_exe);
+        ta_cleanup_tmp(&tmp_dir, &base_obj, &aligned_obj, &stdout_tmp);
+        return lr2;
+    }
+
+    let choice = ta_select_alignment(&base_exe, &cand_exe, packed_train_args, &stdout_tmp);
+    var status = 1;
+    if choice == 0 {
+        if cli_rename_path(&base_exe, out_exe) {
+            status = 0;
+        } else {
+            let _ = cli_unlink_file(&base_exe);
+        }
+        let _ = cli_unlink_file(&cand_exe);
+    } else if choice == 1 {
+        if cli_rename_path(&cand_exe, out_exe) {
+            status = 0;
+        } else {
+            let _ = cli_unlink_file(&cand_exe);
+        }
+        let _ = cli_unlink_file(&base_exe);
+    } else {
+        let _ = cli_unlink_file(&base_exe);
+        let _ = cli_unlink_file(&cand_exe);
+    }
+    ta_cleanup_tmp(&tmp_dir, &base_obj, &aligned_obj, &stdout_tmp);
+    status
+}

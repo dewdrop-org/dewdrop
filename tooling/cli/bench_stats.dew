@@ -1,0 +1,678 @@
+// Statistical analysis, formatting, and output parsing for native `dew bench`.
+// Requires: stdlib/bytes.dew, stdlib/numbers.dew.
+//
+// Note: Dew's growable `Array<T>` supports integer and Bool elements only
+// (`docs/dew-syntax.md` section 3.6). Growable F64 sequences therefore use
+// `Array<U64>` storing IEEE-754 binary64 bit patterns via `bench_f64_to_bits`
+// and `bench_bits_to_f64`.
+
+pub struct BenchSummary {
+    median_ns: F64
+    mad_ns: F64
+    mean_ns: F64
+    min_ns: F64
+    p95_ns: F64
+    max_ns: F64
+    iqr_ns: F64
+    ops_per_sec: F64
+}
+
+pub struct BenchCompare {
+    delta_pct: F64
+    ci_low_pct: F64
+    ci_high_pct: F64
+    p_value: F64
+    verdict: U32
+}
+
+// ============================================================================
+// IEEE-754 F64 bit-packing, conversions, and math helpers
+// ============================================================================
+
+pub fn bench_f64_to_bits(x: F64) -> U64 {
+    reinterpret::<U64>(x)
+}
+
+pub fn bench_bits_to_f64(bits: U64) -> F64 {
+    reinterpret::<F64>(bits)
+}
+
+pub fn bench_f64_push(arr: Ref<Array<U64>>, x: F64) -> Unit {
+    arr.push(reinterpret::<U64>(x));
+}
+
+pub fn bench_f64_get(arr: Ref<Array<U64>>, idx: U32) -> F64 {
+    reinterpret::<F64>(arr[idx])
+}
+
+pub fn bench_f64_from_u32(n: U32) -> F64 {
+    reinterpret::<F64>(4841369599423283200u64 | u64_from_u32(n)) - 4503599627370496.0
+}
+
+pub fn bench_f64_from_u64(n: U64) -> F64 {
+    let lo = u32_low(n);
+    let hi = u32_high(n);
+    bench_f64_from_u32(hi) * 4294967296.0 + bench_f64_from_u32(lo)
+}
+
+fn bench_f64_is_finite(x: F64) -> Bool {
+    let bits = reinterpret::<U64>(x);
+    ((bits >> 52u64) & 2047u64) < 2047u64
+}
+
+fn bench_f64_pos_inf() -> F64 {
+    reinterpret::<F64>(9218868437227405312u64)
+}
+
+fn bench_f64_abs(x: F64) -> F64 {
+    reinterpret::<F64>(reinterpret::<U64>(x) & 9223372036854775807u64)
+}
+
+fn bench_f64_trunc_u64(x: F64) -> U64 {
+    if x <= 0.0 || !bench_f64_is_finite(x) { return 0u64; }
+    let bits = reinterpret::<U64>(x);
+    let exp_biased = u32_low((bits >> 52u64) & 2047u64);
+    if exp_biased < 1023u32 { return 0u64; }
+    let e = exp_biased - 1023u32;
+    if e >= 64u32 { return 18446744073709551615u64; }
+    let mant = 4503599627370496u64 | (bits & 4503599627370495u64);
+    if e <= 52u32 {
+        mant >> u64_from_u32(52u32 - e)
+    } else {
+        mant << u64_from_u32(e - 52u32)
+    }
+}
+
+fn bench_f64_floor_u32(x: F64) -> U32 {
+    let v = bench_f64_trunc_u64(x);
+    if v >= 4294967295u64 { 4294967295u32 } else { u32_low(v) }
+}
+
+// Compute exp(-u) for u >= 0.0 with ~15-digit accuracy via Cody-Waite reduction
+// to |r| <= ln(2)/2 and a degree-12 Horner polynomial.
+fn bench_exp_neg(u: F64) -> F64 {
+    if u <= 0.0 { return 1.0; }
+    if u >= 745.0 { return 0.0; }
+    let inv_ln2 = 1.44269504088896340736;
+    let ln2_hi = 0.69314718036912381649;
+    let ln2_lo = 1.90821492927058770002e-10;
+    let q = bench_f64_floor_u32(u * inv_ln2 + 0.5);
+    let qf = bench_f64_from_u32(q);
+    let r = (qf * ln2_hi - u) + qf * ln2_lo;
+    var p = 2.08767569878680989792e-9;
+    p = p * r + 2.50521083854417187751e-8;
+    p = p * r + 2.75573192239858906526e-7;
+    p = p * r + 2.75573192239858906526e-6;
+    p = p * r + 2.48015873015873015873e-5;
+    p = p * r + 1.98412698412698412698e-4;
+    p = p * r + 1.38888888888888888889e-3;
+    p = p * r + 8.33333333333333333333e-3;
+    p = p * r + 4.16666666666666666667e-2;
+    p = p * r + 1.66666666666666666667e-1;
+    p = p * r + 0.5;
+    p = p * r + 1.0;
+    let exp_r = p * r + 1.0;
+    if q <= 1022u32 {
+        let scale = reinterpret::<F64>(u64_from_u32(1023u32 - q) << 52u64);
+        return exp_r * scale;
+    }
+    let scale1 = reinterpret::<F64>(u64_from_u32(511u32) << 52u64);
+    let q2 = q - 512u32;
+    if q2 > 1022u32 { return 0.0; }
+    let scale2 = reinterpret::<F64>(u64_from_u32(1023u32 - q2) << 52u64);
+    (exp_r * scale1) * scale2
+}
+
+// Abramowitz & Stegun 7.1.26 approximation to erfc(x) for x >= 0 (max error ~1.5e-7).
+fn bench_erfc(x: F64) -> F64 {
+    if x <= 0.0 { return 1.0; }
+    if x >= 27.5 { return 0.0; }
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    let res = poly * bench_exp_neg(x * x);
+    if res < 0.0 { 0.0 } else if res > 1.0 { 1.0 } else { res }
+}
+
+// ============================================================================
+// Sorting, percentiles, and summary statistics
+// ============================================================================
+
+fn bench_f64_less(a: F64, b: F64) -> Bool {
+    if a != a { return false; }
+    if b != b { return true; }
+    a < b
+}
+
+fn bench_sift_down_f64(vals: Ref<Array<U64>>, start: U32, end: U32) -> Unit {
+    var root = start;
+    while root * 2u32 + 1u32 < end {
+        var child = root * 2u32 + 1u32;
+        if child + 1u32 < end && bench_f64_less(bench_bits_to_f64(vals[child]), bench_bits_to_f64(vals[child + 1u32])) {
+            child = child + 1u32;
+        }
+        if bench_f64_less(bench_bits_to_f64(vals[root]), bench_bits_to_f64(vals[child])) {
+            let tmp = vals[root];
+            vals[root] = vals[child];
+            vals[child] = tmp;
+            root = child;
+        } else {
+            return;
+        }
+    }
+}
+
+pub fn bench_sort_f64(vals: Ref<Array<U64>>) -> Unit {
+    let n = vals.length;
+    if n <= 1u32 { return; }
+    var start = n / 2u32;
+    while start > 0u32 {
+        start = start - 1u32;
+        bench_sift_down_f64(vals, start, n);
+    }
+    var end = n;
+    while end > 1u32 {
+        end = end - 1u32;
+        let tmp = vals[0u32];
+        vals[0u32] = vals[end];
+        vals[end] = tmp;
+        bench_sift_down_f64(vals, 0u32, end);
+    }
+}
+
+fn bench_sift_down_paired(vals: Ref<Array<U64>>, groups: Ref<Array<U32>>, start: U32, end: U32) -> Unit {
+    var root = start;
+    while root * 2u32 + 1u32 < end {
+        var child = root * 2u32 + 1u32;
+        if child + 1u32 < end && bench_f64_less(bench_bits_to_f64(vals[child]), bench_bits_to_f64(vals[child + 1u32])) {
+            child = child + 1u32;
+        }
+        if bench_f64_less(bench_bits_to_f64(vals[root]), bench_bits_to_f64(vals[child])) {
+            let tv = vals[root];
+            vals[root] = vals[child];
+            vals[child] = tv;
+            let tg = groups[root];
+            groups[root] = groups[child];
+            groups[child] = tg;
+            root = child;
+        } else {
+            return;
+        }
+    }
+}
+
+fn bench_sort_paired(vals: Ref<Array<U64>>, groups: Ref<Array<U32>>) -> Unit {
+    let n = vals.length;
+    if n <= 1u32 { return; }
+    var start = n / 2u32;
+    while start > 0u32 {
+        start = start - 1u32;
+        bench_sift_down_paired(vals, groups, start, n);
+    }
+    var end = n;
+    while end > 1u32 {
+        end = end - 1u32;
+        let tv = vals[0u32];
+        vals[0u32] = vals[end];
+        vals[end] = tv;
+        let tg = groups[0u32];
+        groups[0u32] = groups[end];
+        groups[end] = tg;
+        bench_sift_down_paired(vals, groups, 0u32, end);
+    }
+}
+
+fn bench_sorted_median(sorted: Ref<Array<U64>>) -> F64 {
+    let n = sorted.length;
+    if n == 0u32 { return 0.0; }
+    let mid = n / 2u32;
+    if (n & 1u32) == 1u32 {
+        bench_bits_to_f64(sorted[mid])
+    } else {
+        (bench_bits_to_f64(sorted[mid - 1u32]) + bench_bits_to_f64(sorted[mid])) * 0.5
+    }
+}
+
+fn bench_median_copy(vals: Ref<Array<U64>>) -> F64 {
+    let n = vals.length;
+    if n == 0u32 { return 0.0; }
+    let tmp: Array<U64> = [];
+    var i = 0u32;
+    while i < n {
+        tmp.push(vals[i]);
+        i = i + 1u32;
+    }
+    bench_sort_f64(&tmp);
+    bench_sorted_median(&tmp)
+}
+
+fn bench_compute_mad(ordered: Ref<Array<U64>>, med: F64) -> F64 {
+    let n = ordered.length;
+    if n == 0u32 { return 0.0; }
+    let devs: Array<U64> = [];
+    var i = 0u32;
+    while i < n {
+        devs.push(bench_f64_to_bits(bench_f64_abs(bench_bits_to_f64(ordered[i]) - med)));
+        i = i + 1u32;
+    }
+    bench_sort_f64(&devs);
+    bench_sorted_median(&devs)
+}
+
+pub fn bench_percentile(sorted: Ref<Array<U64>>, p: F64) -> F64 {
+    let n = sorted.length;
+    if n == 0u32 { return 0.0; }
+    if n == 1u32 { return bench_bits_to_f64(sorted[0u32]); }
+    if p <= 0.0 { return bench_bits_to_f64(sorted[0u32]); }
+    if p >= 1.0 { return bench_bits_to_f64(sorted[n - 1u32]); }
+    let k = bench_f64_from_u32(n - 1u32) * p;
+    let lo = bench_f64_floor_u32(k);
+    if lo >= n - 1u32 { return bench_bits_to_f64(sorted[n - 1u32]); }
+    let lo_f = bench_f64_from_u32(lo);
+    let hi = if lo_f < k { lo + 1u32 } else { lo };
+    if lo == hi { return bench_bits_to_f64(sorted[lo]); }
+    let hi_f = bench_f64_from_u32(hi);
+    bench_bits_to_f64(sorted[lo]) * (hi_f - k) + bench_bits_to_f64(sorted[hi]) * (k - lo_f)
+}
+
+pub fn bench_summarize(samples_ns: Ref<Array<U64>>) -> BenchSummary {
+    let n = samples_ns.length;
+    if n == 0u32 {
+        return BenchSummary::{
+            median_ns: 0.0
+            mad_ns: 0.0
+            mean_ns: 0.0
+            min_ns: 0.0
+            p95_ns: 0.0
+            max_ns: 0.0
+            iqr_ns: 0.0
+            ops_per_sec: 0.0
+        };
+    }
+    let ordered: Array<U64> = [];
+    var sum = 0.0;
+    var comp = 0.0;
+    var i = 0u32;
+    while i < n {
+        let bits = samples_ns[i];
+        let v = bench_bits_to_f64(bits);
+        ordered.push(bits);
+        let y = v - comp;
+        let t = sum + y;
+        comp = (t - sum) - y;
+        sum = t;
+        i = i + 1u32;
+    }
+    bench_sort_f64(&ordered);
+    let med = bench_sorted_median(&ordered);
+    let mad = bench_compute_mad(&ordered, med);
+    let mean = sum / bench_f64_from_u32(n);
+    let p95 = bench_percentile(&ordered, 0.95);
+    let iqr = bench_percentile(&ordered, 0.75) - bench_percentile(&ordered, 0.25);
+    let ops = if med > 0.0 { 1000000000.0 / med } else { bench_f64_pos_inf() };
+    BenchSummary::{
+        median_ns: med
+        mad_ns: mad
+        mean_ns: mean
+        min_ns: bench_bits_to_f64(ordered[0u32])
+        p95_ns: p95
+        max_ns: bench_bits_to_f64(ordered[n - 1u32])
+        iqr_ns: iqr
+        ops_per_sec: ops
+    }
+}
+
+// ============================================================================
+// Hypothesis testing and bootstrap comparison
+// ============================================================================
+
+pub fn bench_mann_whitney_pvalue(a: Ref<Array<U64>>, b: Ref<Array<U64>>) -> F64 {
+    let n1 = a.length;
+    let n2 = b.length;
+    if n1 == 0u32 || n2 == 0u32 { return 1.0; }
+    let vals: Array<U64> = [];
+    let groups: Array<U32> = [];
+    var i = 0u32;
+    while i < n1 {
+        vals.push(a[i]);
+        groups.push(0u32);
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < n2 {
+        vals.push(b[i]);
+        groups.push(1u32);
+        i = i + 1u32;
+    }
+    bench_sort_paired(&vals, &groups);
+    let n = n1 + n2;
+    var rank_sum_a = 0.0;
+    var tie_term = 0.0;
+    i = 0u32;
+    while i < n {
+        let vi = bench_bits_to_f64(vals[i]);
+        var j = i;
+        while j + 1u32 < n && bench_bits_to_f64(vals[j + 1u32]) == vi {
+            j = j + 1u32;
+        }
+        let avg_rank = 0.5 * bench_f64_from_u32(i + j) + 1.0;
+        let count = j - i + 1u32;
+        if count > 1u32 {
+            let cf = bench_f64_from_u32(count);
+            tie_term = tie_term + cf * (cf * cf - 1.0);
+        }
+        var k = i;
+        while k <= j {
+            if groups[k] == 0u32 {
+                rank_sum_a = rank_sum_a + avg_rank;
+            }
+            k = k + 1u32;
+        }
+        i = j + 1u32;
+    }
+    let n1f = bench_f64_from_u32(n1);
+    let n2f = bench_f64_from_u32(n2);
+    let nf = bench_f64_from_u32(n);
+    let u1 = rank_sum_a - n1f * (n1f + 1.0) * 0.5;
+    let u2 = n1f * n2f - u1;
+    let u = if u1 < u2 { u1 } else { u2 };
+    let mean_u = n1f * n2f * 0.5;
+    let denom = nf * (nf - 1.0);
+    if denom <= 0.0 { return 1.0; }
+    let var_u = (n1f * n2f / 12.0) * ((nf + 1.0) - tie_term / denom);
+    if var_u <= 0.0 { return 1.0; }
+    let z = bench_f64_abs(u - mean_u) / f64_sqrt(var_u);
+    bench_erfc(z / f64_sqrt(2.0))
+}
+
+fn bench_xorshift64star_step(s: U64) -> U64 {
+    var x = s;
+    x = x ^ (x >> 12u64);
+    x = x ^ (x << 25u64);
+    x = x ^ (x >> 27u64);
+    x
+}
+
+pub fn bench_compare_samples(base: Ref<Array<U64>>, curr: Ref<Array<U64>>) -> BenchCompare {
+    let nb = base.length;
+    let nc = curr.length;
+    if nb == 0u32 || nc == 0u32 {
+        return BenchCompare::{
+            delta_pct: 0.0
+            ci_low_pct: 0.0
+            ci_high_pct: 0.0
+            p_value: 1.0
+            verdict: 0u32
+        };
+    }
+    let base_med = bench_median_copy(base);
+    let curr_med = bench_median_copy(curr);
+    let p_val = bench_mann_whitney_pvalue(base, curr);
+    if base_med <= 0.0 {
+        return BenchCompare::{
+            delta_pct: 0.0
+            ci_low_pct: 0.0
+            ci_high_pct: 0.0
+            p_value: p_val
+            verdict: 0u32
+        };
+    }
+    let delta_pct = (curr_med / base_med - 1.0) * 100.0;
+    let nb64 = u64_from_u32(nb);
+    let nc64 = u64_from_u32(nc);
+    let sb: Array<U64> = [];
+    var init_i = 0u32;
+    while init_i < nb {
+        sb.push(0u64);
+        init_i = init_i + 1u32;
+    }
+    let sc: Array<U64> = [];
+    init_i = 0u32;
+    while init_i < nc {
+        sc.push(0u64);
+        init_i = init_i + 1u32;
+    }
+    let ratios: Array<U64> = [];
+    var rng = 0xDEADBEEFCAFEBABEu64;
+    var r = 0u32;
+    while r < 2000u32 {
+        var j = 0u32;
+        while j < nb {
+            rng = bench_xorshift64star_step(rng);
+            let rnd = rng * 2685821657736338717u64;
+            let idx = u32_low((rnd >> 16u64) % nb64);
+            sb[j] = base[idx];
+            j = j + 1u32;
+        }
+        j = 0u32;
+        while j < nc {
+            rng = bench_xorshift64star_step(rng);
+            let rnd = rng * 2685821657736338717u64;
+            let idx = u32_low((rnd >> 16u64) % nc64);
+            sc[j] = curr[idx];
+            j = j + 1u32;
+        }
+        bench_sort_f64(&sb);
+        bench_sort_f64(&sc);
+        let mb = bench_sorted_median(&sb);
+        let mc = bench_sorted_median(&sc);
+        if mb > 0.0 {
+            ratios.push(bench_f64_to_bits((mc / mb - 1.0) * 100.0));
+        }
+        r = r + 1u32;
+    }
+    bench_sort_f64(&ratios);
+    let ci_low = bench_percentile(&ratios, 0.025);
+    let ci_high = bench_percentile(&ratios, 0.975);
+    let verdict = if p_val < 0.05 && ci_high < 0.0 {
+        1u32
+    } else if p_val < 0.05 && ci_low > 0.0 {
+        2u32
+    } else {
+        0u32
+    };
+    BenchCompare::{
+        delta_pct: delta_pct
+        ci_low_pct: ci_low
+        ci_high_pct: ci_high
+        p_value: p_val
+        verdict: verdict
+    }
+}
+
+// ============================================================================
+// Formatting helpers
+// ============================================================================
+
+pub fn bench_format_f64(val: F64, decimals: U32, out: Ref<Array<U8>>) -> Unit {
+    if val != val {
+        let _ = bytes_append_string(out, "nan");
+        return;
+    }
+    if !bench_f64_is_finite(val) {
+        if val < 0.0 {
+            let _ = bytes_append_string(out, "-inf");
+        } else {
+            let _ = bytes_append_string(out, "inf");
+        }
+        return;
+    }
+    let neg = val < 0.0;
+    let v = bench_f64_abs(val);
+    let d = if decimals > 9u32 { 9u32 } else { decimals };
+    var scale_u64 = 1u64;
+    var s = 0u32;
+    while s < d {
+        scale_u64 = scale_u64 * 10u64;
+        s = s + 1u32;
+    }
+    var int_part = bench_f64_trunc_u64(v);
+    var frac_scaled = 0u64;
+    if v < 4503599627370496.0 {
+        let frac_raw = v - bench_f64_from_u64(int_part);
+        let frac_clamped = if frac_raw < 0.0 { 0.0 } else { frac_raw };
+        frac_scaled = bench_f64_trunc_u64(frac_clamped * bench_f64_from_u64(scale_u64) + 0.5);
+        if frac_scaled >= scale_u64 {
+            frac_scaled = frac_scaled - scale_u64;
+            int_part = int_part + 1u64;
+        }
+    }
+    if neg && (int_part > 0u64 || frac_scaled > 0u64) {
+        out.push(45u8);
+    }
+    let _ = append_u64_decimal(out, int_part);
+    if d > 0u32 {
+        out.push(46u8);
+        var div = scale_u64 / 10u64;
+        var rem = frac_scaled;
+        var i = 0u32;
+        while i < d {
+            let digit = u32_low(rem / div);
+            out.push(u8_from_u32_trunc(48u32 + digit));
+            rem = rem % div;
+            if div >= 10u64 { div = div / 10u64; }
+            i = i + 1u32;
+        }
+    }
+}
+
+pub fn bench_format_ns(ns: F64, out: Ref<Array<U8>>) -> Unit {
+    if !bench_f64_is_finite(ns) {
+        bench_format_f64(ns, 2u32, out);
+        let _ = bytes_append_string(out, " ns");
+        return;
+    }
+    let mag = bench_f64_abs(ns);
+    if mag < 100.0 {
+        bench_format_f64(ns, 2u32, out);
+        let _ = bytes_append_string(out, " ns");
+    } else if mag < 1000.0 {
+        bench_format_f64(ns, 1u32, out);
+        let _ = bytes_append_string(out, " ns");
+    } else if mag < 1000000.0 {
+        bench_format_f64(ns / 1000.0, 2u32, out);
+        let _ = bytes_append_string(out, " us");
+    } else if mag < 1000000000.0 {
+        bench_format_f64(ns / 1000000.0, 2u32, out);
+        let _ = bytes_append_string(out, " ms");
+    } else {
+        bench_format_f64(ns / 1000000000.0, 2u32, out);
+        let _ = bytes_append_string(out, " s");
+    }
+}
+
+pub fn bench_format_ops(ops: F64, out: Ref<Array<U8>>) -> Unit {
+    if !bench_f64_is_finite(ops) {
+        let _ = bytes_append_string(out, "inf");
+        return;
+    }
+    if ops >= 1000000000.0 {
+        bench_format_f64(ops / 1000000000.0, 2u32, out);
+        let _ = bytes_append_string(out, " G/s");
+    } else if ops >= 1000000.0 {
+        bench_format_f64(ops / 1000000.0, 2u32, out);
+        let _ = bytes_append_string(out, " M/s");
+    } else if ops >= 1000.0 {
+        bench_format_f64(ops / 1000.0, 2u32, out);
+        let _ = bytes_append_string(out, " K/s");
+    } else {
+        bench_format_f64(ops, 1u32, out);
+        let _ = bytes_append_string(out, " /s");
+    }
+}
+
+pub fn bench_format_bytes(b: U64, out: Ref<Array<U8>>) -> Unit {
+    if b < 1024u64 {
+        let _ = append_u64_decimal(out, b);
+        let _ = bytes_append_string(out, " B");
+    } else if b < 1048576u64 {
+        bench_format_f64(bench_f64_from_u64(b) / 1024.0, 1u32, out);
+        let _ = bytes_append_string(out, " KiB");
+    } else if b < 1073741824u64 {
+        bench_format_f64(bench_f64_from_u64(b) / 1048576.0, 2u32, out);
+        let _ = bytes_append_string(out, " MiB");
+    } else {
+        bench_format_f64(bench_f64_from_u64(b) / 1073741824.0, 2u32, out);
+        let _ = bytes_append_string(out, " GiB");
+    }
+}
+
+// ============================================================================
+// DEW_BENCH wire-line parser
+// ============================================================================
+
+fn bench_line_has_prefix(buf: Ref<Array<U8>>, start: U32, end: U32, prefix: String) -> Bool {
+    if end - start < prefix.len { return false; }
+    var i = 0u32;
+    while i < prefix.len {
+        if buf[start + i] != prefix[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn bench_parse_u64_slice(buf: Ref<Array<U8>>, start: U32, end: U32) -> Option<U64> {
+    if start >= end { return Option::None; }
+    var acc = 0u64;
+    var i = start;
+    while i < end {
+        let b = buf[i];
+        if b < 48u8 || b > 57u8 { return Option::None; }
+        let digit = u64_from_u32(u32_from_u8(b) - 48u32);
+        if acc > (18446744073709551615u64 - digit) / 10u64 { return Option::None; }
+        acc = acc * 10u64 + digit;
+        i = i + 1u32;
+    }
+    Option::Some(acc)
+}
+
+fn bench_parse_line_fields(buf: Ref<Array<U8>>, start: U32, end: U32, out_meta: Ref<Array<U64>>, out_samples: Ref<Array<U64>>) -> Bool {
+    let parsed: Array<U64> = [];
+    var pos = start;
+    while pos < end {
+        while pos < end && (buf[pos] == 32u8 || buf[pos] == 9u8) {
+            pos = pos + 1u32;
+        }
+        if pos >= end { break; }
+        var tok_end = pos;
+        while tok_end < end && buf[tok_end] != 32u8 && buf[tok_end] != 9u8 {
+            tok_end = tok_end + 1u32;
+        }
+        match bench_parse_u64_slice(buf, pos, tok_end) {
+            Some(v) => { parsed.push(v); }
+            None => { return false; }
+        }
+        pos = tok_end;
+    }
+    if parsed.length < 3u32 { return false; }
+    out_meta.push(parsed[0u32]);
+    out_meta.push(parsed[1u32]);
+    var i = 2u32;
+    while i < parsed.length {
+        out_samples.push(parsed[i]);
+        i = i + 1u32;
+    }
+    true
+}
+
+pub fn bench_parse_line(stdout_buf: Ref<Array<U8>>, out_meta: Ref<Array<U64>>, out_samples: Ref<Array<U64>>) -> Bool {
+    let n = stdout_buf.length;
+    var pos = 0u32;
+    while pos < n {
+        var line_end = pos;
+        while line_end < n && stdout_buf[line_end] != 10u8 {
+            line_end = line_end + 1u32;
+        }
+        let next_pos = if line_end < n { line_end + 1u32 } else { n };
+        var trimmed_end = line_end;
+        if trimmed_end > pos && stdout_buf[trimmed_end - 1u32] == 13u8 {
+            trimmed_end = trimmed_end - 1u32;
+        }
+        if bench_line_has_prefix(stdout_buf, pos, trimmed_end, "DEW_BENCH ") {
+            if bench_parse_line_fields(stdout_buf, pos + 10u32, trimmed_end, out_meta, out_samples) {
+                return true;
+            }
+        }
+        pos = next_pos;
+    }
+    false
+}

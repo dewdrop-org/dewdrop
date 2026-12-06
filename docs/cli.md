@@ -1,0 +1,115 @@
+# Dewdrop Command-Line Interface Specification
+
+This document defines the canonical CLI contract for `dew` and the underlying
+self-hosted compiler binary `dewdrop-dew`.
+
+---
+
+## 1. Subcommands
+
+| Command | Summary |
+| --- | --- |
+| `dew build [OPTIONS] [SOURCE ...]` | Compile and link an executable, native object (`--emit-obj`), WASI module (`wasm32-wasi` / `wasm32-wasip2`), bare Wasm (`wasm32-unknown`), or `wasm32-js` ESM + `.d.ts` bundle. |
+| `dew run [OPTIONS] [SOURCE ...] [-- ARGS...]` | Compile and link into a content-addressed cache and execute immediately, forwarding arguments after `--` (supports `#!/usr/bin/env -S dew run`). |
+| `dew compile [OPTIONS] [SOURCE ...]` | Compile Dew source(s) to a raw ELF object or raw Wasm module (stdout by default, or `-o PATH`). |
+| `dew check [OPTIONS] [SOURCE ...]` | Type-check and analyze Dew source(s) without emitting an output artifact. |
+| `dew test [OPTIONS] [SOURCE ...]` | Discover, compile, link, and execute `test "..." { ... }` cases. |
+| `dew bench [OPTIONS] [SOURCE ...]` | Discover, compile, link, and statistically measure `bench "..." { ... }` cases. |
+| `dew fmt [OPTIONS] [FILE ...]` | Format Dew source files using the zero-AST streaming formatter. |
+| `dew dump ir [OPTIONS] [SOURCE ...]` | Print the retained SSA IR tape (stdout by default, or `-o PATH` / `--file PATH`). |
+| `dew link [OPTIONS] OBJECT -o OUTPUT` | Link a pre-compiled Dew `.o` or `.wasm` artifact using the native, WASI, or Wasm-JS linker. |
+| `dew debug [OPTIONS] ...` | Launch `ll-dew-b` or build a split-symbol debug bundle. |
+| `dew help [SUBCOMMAND]` | Show top-level or subcommand usage. |
+| `dew --version` / `-V` | Print the Dewdrop version string. |
+
+**Backwards-compatible bare invocation:**
+`dew [COMPILER OPTIONS] [SOURCE ...]` (when the first argument is not a known
+subcommand) behaves as `dew compile` and writes the raw compiled artifact to
+stdout.
+
+---
+
+## 2. Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success (all compilations/tests/checks passed). |
+| `1` | Build, compile, link, test, or runtime execution failure. |
+| `2` | CLI usage error or driver I/O failure. |
+| `70` | Deterministic checked-runtime trap in an executed Dew program. |
+
+---
+
+## 3. Shared Flag Groups
+
+All applicable subcommands accept flags in any position relative to source
+arguments (`--` ends option parsing).
+
+### 3.1 Target, OS, and Runner
+
+| Flag | Values / Aliases | Applies to |
+| --- | --- | --- |
+| `--target <T>` | `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-wasip2`, `wasm32-unknown`, `wasm32-js` (plus `-fp16` suffixes). Aliases: `wasm-js` → `wasm32-js`, `wasm-wasi` → `wasm32-wasi`, `wasi2` / `wasm-wasip2` → `wasm32-wasip2`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
+| `--os <OS>` | `linux`, `macos`, `windows`, `wasi`, `facet`, `js`, `none`, `unknown`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
+| `--runner <R>` | `native`, `wasmtime`, `slipstream`. | `run`, `test`, `bench` |
+| `-D NAME=VALUE` / `-DNAME=VALUE` | Define a compile-time `#feature` flag. `-Dtarget=...`, `-Dos=...`, and `-Druntime=...` remain accepted as backwards-compatible aliases for `--target`, `--os`, and `--runner`. | All compiler subcommands + `dewdrop-dew` |
+
+### 3.2 Output
+
+| Flag | Meaning |
+| --- | --- |
+| `-o PATH` / `--output PATH` | Output file path (or stem for `wasm32-js`). `-o -` writes to stdout where supported. |
+| `--stdout` | Write output to stdout (`fmt`, `dump ir`). |
+| `--file PATH` | Alias for `-o PATH` in `dew dump ir`. |
+| `--save PATH` | Save JSON benchmark baseline (`dew bench`; `-o PATH` is an alias when `--json` is not redirected). |
+
+### 3.3 Compiler, Optimization, and Debug
+
+| Flag | Meaning |
+| --- | --- |
+| `--opt <MODE>` | `release` (default) or `debug`. |
+| `--no-optimize` | Disable post-lowering SSA optimization passes (equivalent to `--opt=debug` in `dewdrop-dew`). |
+| `-g` | Enable full debug info (alias for `--debug-info=full`). |
+| `--debug-info <MODE>` | `none`, `line`, or `full`. |
+| `--debug-runtime <MODE>` | `off` or `inspect`. |
+| `--debug-prefix-map OLD=NEW` | Remap source paths recorded in debug info (repeatable). |
+| `--module NAME FILE` / `--module NAME=FILE` | Associate a source file with an external module namespace (repeatable). In `dewdrop-dew`, `--module NAME` / `--module=NAME` sets the active namespace for following files. |
+| `--compiler PATH` | Override the `dewdrop-dew` compiler binary path. |
+
+### 3.4 Native and Wasm Linking
+
+Shared by `build`, `run`, `test`, `bench`, and `link`:
+
+| Flag | Meaning |
+| --- | --- |
+| `--lockfile PATH` | Path to `dew.lock` for locked foreign packages. |
+| `--link-object FILE` | Link a native `.o` or `.a` archive (repeatable). |
+| `--link-provider NS FILE` | Bind an `extern "NS"` block to a native object, archive, or shared library (repeatable). |
+| `--allow-extern NS` | Allow an `extern "NS"` block to resolve from linked/system libraries (repeatable). |
+| `--libc` / `--host-libc` | Link against the host C runtime/libc. |
+| `-L DIR` / `--link-dir DIR` | Add native library search directory (repeatable). |
+| `-l LIB` / `--link-lib LIB` | Link a system/external library (repeatable). |
+| `--link-arg ARG` | Pass a raw argument to the native linker (repeatable). |
+| `--host-tls` | Link the Linux host OpenSSL TLS provider. |
+| `--macos-sdk PATH` | macOS SDK path for macOS native linking. |
+| `--esm-import NS[=SPEC]` | Declare a static ESM import for `wasm32-js` (repeatable). |
+| `--no-top-level-await` | Omit top-level `await` in generated `wasm32-js` ESM wrapper. |
+| `--link-module NS FILE` | Link a Wasm provider module for `NS` (`wasm32-js`). |
+
+### 3.5 Filtering and Machine Output (`test` and `bench`)
+
+| Flag | Meaning |
+| --- | --- |
+| `-k SUBSTR` / `--filter SUBSTR` | Run only test/bench cases whose name contains `SUBSTR`. |
+| `--list` | List discovered test/bench cases without executing them. |
+| `--json` | Emit machine-readable JSON results. |
+
+---
+
+## 4. Project Discovery & Response Files
+
+* **Auto-discovery (`dew.json`):** When invoked with no explicit source files, `dew build`, `dew run`, `dew check`, `dew test`, and `dew bench` walk upward from the current working directory to the nearest `dew.json` (falling back to `.`).
+  * `build`, `run`, `check`: load `src/**/*.dew` (or `*.dew` if `src/` does not exist).
+  * `test`: load `src/**/*.dew` (or `*.dew`) plus `tests/**/*.dew`.
+  * `bench`: load `src/**/*.dew` (or `*.dew`) plus `benches/**/*.dew` and `tests/**/*.dew`.
+* **Response files (`@path/to/sources.txt`):** Any source argument beginning with `@` reads non-empty, non-`#` lines from that file and resolves each entry relative to the response file's directory (falling back to the current working directory if the entry already exists relative to cwd).
