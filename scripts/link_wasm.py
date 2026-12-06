@@ -25,7 +25,8 @@ COMPILER_HOST = {
     "debug_native_pc": ("i32",), "debug_native_end": ("i32",),
     "debug_native_size": (), "debug_native_emit": (),
     "source_digit_end": ("i32", "i32"), "source_word_end": ("i32", "i32"), "source_layout_end": ("i32", "i32"),
-    "source_name_hash": ("i32", "i32"), "source_name_equal": ("i32", "i32", "i32"),
+    "source_scan_token": ("i32", "i32"),
+    "source_name_hash": ("i32", "i32"), "source_name_hash64": ("i32", "i32"), "source_name_equal": ("i32", "i32", "i32"),
     "source_brace_special": ("i32", "i32"),
     "source_quote_special": ("i32", "i32"), "artifact_word": ("i32",), "artifact_byte": ("i32",),
     "artifact_source": ("i32", "i32"), "artifact_chunk": ("i64", "i32"), "artifact_finish": (),
@@ -468,7 +469,8 @@ def host_module(app, fixture, compiler_host=False, *, test_entry=None, bench_ent
     if compiler_host:
         for name, types in COMPILER_HOST.items():
             params = f"(param {' '.join(types)}) " if types else ""
-            yield f'  (import "rt" "dh_{name}" (func ${name} {params}(result i32)))'
+            result = "i64" if name in ("source_scan_token", "source_name_hash64") else "i32"
+            yield f'  (import "rt" "dh_{name}" (func ${name} {params}(result {result})))'
         for name in COMPILER_HOST:
             yield f'  (export "{name}" (func ${name}))'
     event = "on_event" in functions

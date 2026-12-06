@@ -1,6 +1,526 @@
 // The retained compiler tape starts with the result, row count in words,
 // and encoded byte count. Each seven-word row has a one- or two-byte tag
 // followed by packed 0-, 1-, 2-, or 4-byte little-endian values.
+// One-byte tags with (low >= 128 && (low & 3) == 3) never collide with the
+// generic two-byte tag (real opcodes fit in U16, so kind(op) != 3) and carry
+// word-offset delta encodings for common rows after row 0.
+const TAPE_STRIDE_WORDS: U32 = 7
+const TAPE_ROW_BYTES: U64 = 28
+const TAPE_DIV7_MAGIC: U64 = 613566757
+const TAPE_TRAP_INVALID: U32 = 17
+const TAPE_U8_MAX: U32 = 255
+const TAPE_U16_MAX: U32 = 65535
+const TAPE_DELTA_S16_BIAS: U32 = 32768
+const TAPE_SMALL_CONST_MAX: U32 = 10
+const TAPE_TY_U32: U32 = 1
+const TAPE_TY_BOOL: U32 = 5
+const TAPE_OP_CONST: U32 = 0
+const TAPE_OP_ALIAS: U32 = 3
+const TAPE_OP_CALL: U32 = 4
+const TAPE_OP_ARG_LINK: U32 = 5
+const TAPE_OP_BRANCH: U32 = 22
+const TAPE_OP_EDGE: U32 = 23
+const TAPE_OP_PHI: U32 = 24
+const TAPE_OP_RUNTIME_CALL: U32 = 28
+const TAPE_OP_EDGE_MOVE: U32 = 36
+const TAPE_OP_MUTABLE_PHI: U32 = 38
+const TAPE_OP_TOMBSTONE: U32 = 27
+const TAPE_OP_NARROW_ALIAS: U32 = 51
+const TAPE_OP_BIN_FIRST: U32 = 65
+const TAPE_OP_I32_ADD: U32 = 106
+const TAPE_VEC_TY_FIRST: U32 = 32
+const TAPE_VEC_TY_LAST: U32 = 48
+const TAPE_SIGN_BIT: U32 = 0x8000_0000
+const TAPE_LOW31_MASK: U32 = 0x7FFF_FFFF
+const TAG_DELTA_MIN: U32 = 128
+const TAPE_DELTA_MAX_ENCODED_BYTES: U64 = 9
+
+const TAG_DELTA_BIN_U32: U32 = 131
+const TAG_DELTA_BIN_BOOL: U32 = 135
+const TAG_DELTA_BIN_TY: U32 = 139
+const TAG_DELTA_BIN16_TY: U32 = 143
+const TAG_DELTA_RT_PREV: U32 = 147
+const TAG_DELTA_RT_NEAR: U32 = 151
+const TAG_DELTA_CALL_PREV: U32 = 155
+const TAG_DELTA_CALL_NONE: U32 = 159
+const TAG_DELTA_CALL_NEAR: U32 = 163
+const TAG_DELTA_BRANCH8: U32 = 167
+const TAG_DELTA_BRANCH16: U32 = 171
+const TAG_DELTA_EDGE_JMP: U32 = 175
+const TAG_DELTA_EDGE_MV: U32 = 179
+const TAG_DELTA_EDGE_PHI: U32 = 183
+const TAG_DELTA_MOVE: U32 = 187
+const TAG_DELTA_PHI: U32 = 191
+const TAG_DELTA_ARG16: U32 = 195
+const TAG_CONST_BYTE: U32 = 199
+const TAG_CONST_U16: U32 = 203
+const TAG_CONST_ZERO_U32: U32 = 207
+const TAG_CONST_ZERO_BOOL: U32 = 211
+const TAG_DELTA_MPHI: U32 = 215
+const TAG_ZERO_EDGE_MOVE: U32 = 219
+const TAG_DELTA_ALIAS_U32: U32 = 223
+const TAG_DELTA_ALIAS16_U32: U32 = 227
+const TAG_DELTA_MOVE16: U32 = 231
+
+fn tape_div7(x: U32) -> U32 {
+    u32_high(u32_pair(x, 0) * TAPE_DIV7_MAGIC)
+}
+
+fn save_delta_row(source: Address, row: U32, data: Address) -> Address {
+    let op = raw_load32(source);
+    let left = raw_load32(source + 4);
+    let right = raw_load32(source + 8);
+    let f3 = raw_load32(source + 12);
+    let f4 = raw_load32(source + 16);
+    let f5 = raw_load32(source + 20);
+    let ty = raw_load32(source + 24);
+    if op == TAPE_OP_EDGE_MOVE {
+        if (left | right | f3 | f4 | f5 | ty) == 0 {
+            raw_store8(data, TAG_ZERO_EDGE_MOVE);
+            return data + 1;
+        }
+        if left < row && f4 < row && ty < row &&
+            (right == 0 || right > row) && (f3 == 0 || f3 < row) {
+            let d1 = row - left; let q1 = tape_div7(d1);
+            let d2 = if right == 0 { 0u32 } else { right - row }; let q2 = tape_div7(d2);
+            let d3 = if f3 == 0 { 0u32 } else { row - f3 }; let q3 = tape_div7(d3);
+            let d4 = row - f4; let q4 = tape_div7(d4);
+            let d6 = row - ty; let q6 = tape_div7(d6);
+            let qrow = tape_div7(row);
+            let q5 = tape_div7(f5);
+            if q1 * 7 == d1 && q2 * 7 == d2 && q3 * 7 == d3 && q4 * 7 == d4 && q6 * 7 == d6 &&
+                qrow * 7 == row && q5 * 7 == f5 &&
+                q1 >= 1 && q1 <= TAPE_U16_MAX && q2 <= TAPE_U8_MAX && q3 <= TAPE_U8_MAX &&
+                q4 >= 1 && q4 <= TAPE_U8_MAX && q6 >= 1 && q6 <= TAPE_U16_MAX &&
+                (f5 == 0 || (q5 + TAPE_DELTA_S16_BIAS > qrow && q5 + TAPE_DELTA_S16_BIAS - qrow <= TAPE_U16_MAX)) {
+                let b5 = if f5 == 0 { 0u32 } else { q5 + TAPE_DELTA_S16_BIAS - qrow };
+                if q1 <= TAPE_U8_MAX && q6 <= TAPE_U8_MAX {
+                    raw_store8(data, TAG_DELTA_MOVE);
+                    raw_store8(data + 1, q1);
+                    raw_store8(data + 2, q2);
+                    raw_store8(data + 3, q3);
+                    raw_store8(data + 4, q4);
+                    raw_store16(data + 5, b5);
+                    raw_store8(data + 7, q6);
+                    return data + 8;
+                }
+                raw_store8(data, TAG_DELTA_MOVE16);
+                raw_store16(data + 1, q1);
+                raw_store8(data + 3, q2);
+                raw_store8(data + 4, q3);
+                raw_store8(data + 5, q4);
+                raw_store16(data + 6, b5);
+                raw_store16(data + 8, q6);
+                return data + 10;
+            }
+        }
+        return 0u64;
+    }
+    if f4 != 0 { return 0u64; }
+    if f3 != 0 || f5 != 0 {
+        if op == TAPE_OP_EDGE && left <= 1 && ty == 0 && f3 > row && f5 >= f3 {
+            let d3 = f3 - row; let q3 = tape_div7(d3);
+            let d5 = f5 - f3; let q5 = tape_div7(d5);
+            let qrow = tape_div7(row);
+            let q2 = tape_div7(right);
+            if q3 * 7 == d3 && q3 >= 1 && q3 <= TAPE_U8_MAX &&
+                q5 * 7 == d5 && q5 <= TAPE_U8_MAX &&
+                qrow * 7 == row && q2 * 7 == right &&
+                q2 + TAPE_DELTA_S16_BIAS >= qrow && q2 + TAPE_DELTA_S16_BIAS - qrow <= TAPE_U16_MAX {
+                raw_store8(data, TAG_DELTA_EDGE_MV);
+                raw_store8(data + 1, left);
+                raw_store8(data + 2, q3);
+                raw_store8(data + 3, q5);
+                raw_store16(data + 4, q2 + TAPE_DELTA_S16_BIAS - qrow);
+                return data + 6;
+            }
+        }
+        return 0u64;
+    }
+    if op == TAPE_OP_ALIAS && right == 0 && ty == TAPE_TY_U32 && left < row {
+        let d = row - left;
+        let q = tape_div7(d);
+        if q * 7 == d && q >= 1 {
+            if q <= TAPE_U8_MAX {
+                raw_store8(data, TAG_DELTA_ALIAS_U32);
+                raw_store8(data + 1, q);
+                return data + 2;
+            }
+            if q <= TAPE_U16_MAX {
+                raw_store8(data, TAG_DELTA_ALIAS16_U32);
+                raw_store16(data + 1, q);
+                return data + 3;
+            }
+        }
+        return 0u64;
+    }
+    if op == TAPE_OP_CONST && right == 0 {
+        if left == 0 && (ty == TAPE_TY_U32 || ty == TAPE_TY_BOOL) {
+            raw_store8(data, if ty == TAPE_TY_U32 { TAG_CONST_ZERO_U32 } else { TAG_CONST_ZERO_BOOL });
+            return data + 1;
+        }
+        if left <= TAPE_U8_MAX && ty <= TAPE_U8_MAX && !(ty == TAPE_TY_U32 && left >= 1 && left <= TAPE_SMALL_CONST_MAX) {
+            raw_store8(data, TAG_CONST_BYTE);
+            raw_store8(data + 1, left);
+            raw_store8(data + 2, ty);
+            return data + 3;
+        }
+        if left <= TAPE_U16_MAX && ty == TAPE_TY_U32 && !(left >= 1 && left <= TAPE_SMALL_CONST_MAX) {
+            raw_store8(data, TAG_CONST_U16);
+            raw_store16(data + 1, left);
+            return data + 3;
+        }
+        return 0u64;
+    }
+    if op == TAPE_OP_RUNTIME_CALL && left <= TAPE_U8_MAX && ty <= TAPE_U8_MAX {
+        if right == row - TAPE_STRIDE_WORDS {
+            raw_store8(data, TAG_DELTA_RT_PREV);
+            raw_store8(data + 1, left);
+            raw_store8(data + 2, ty);
+            return data + 3;
+        }
+        if right < row && row - right <= TAPE_U8_MAX {
+            raw_store8(data, TAG_DELTA_RT_NEAR);
+            raw_store8(data + 1, left);
+            raw_store8(data + 2, row - right);
+            raw_store8(data + 3, ty);
+            return data + 4;
+        }
+        return 0u64;
+    }
+    if op == TAPE_OP_CALL && left <= TAPE_U16_MAX && ty <= TAPE_U8_MAX {
+        if right == row - TAPE_STRIDE_WORDS {
+            raw_store8(data, TAG_DELTA_CALL_PREV);
+            raw_store16(data + 1, left);
+            raw_store8(data + 3, ty);
+            return data + 4;
+        }
+        if right == 0 {
+            raw_store8(data, TAG_DELTA_CALL_NONE);
+            raw_store16(data + 1, left);
+            raw_store8(data + 3, ty);
+            return data + 4;
+        }
+        if right < row && row - right <= TAPE_U8_MAX {
+            raw_store8(data, TAG_DELTA_CALL_NEAR);
+            raw_store16(data + 1, left);
+            raw_store8(data + 3, row - right);
+            raw_store8(data + 4, ty);
+            return data + 5;
+        }
+        return 0u64;
+    }
+    if op == TAPE_OP_BRANCH && left < row && row - left <= TAPE_U8_MAX && right > row && ty > row {
+        let dy = right - row;
+        let dn = ty - row;
+        if dy <= TAPE_U8_MAX && dn <= TAPE_U8_MAX {
+            raw_store8(data, TAG_DELTA_BRANCH8);
+            raw_store8(data + 1, row - left);
+            raw_store8(data + 2, dy);
+            raw_store8(data + 3, dn);
+            return data + 4;
+        }
+        if dy <= TAPE_U16_MAX && dn <= TAPE_U16_MAX {
+            raw_store8(data, TAG_DELTA_BRANCH16);
+            raw_store8(data + 1, row - left);
+            raw_store16(data + 2, dy);
+            raw_store16(data + 4, dn);
+            return data + 6;
+        }
+        return 0u64;
+    }
+    if op == TAPE_OP_EDGE {
+        if left <= 1 && ty == 0 && right + TAPE_DELTA_S16_BIAS >= row &&
+            right + TAPE_DELTA_S16_BIAS - row <= TAPE_U16_MAX {
+            raw_store8(data, TAG_DELTA_EDGE_JMP);
+            raw_store8(data + 1, left);
+            raw_store16(data + 2, right + TAPE_DELTA_S16_BIAS - row);
+            return data + 4;
+        }
+        if left < row && row - left <= TAPE_U8_MAX && right > row && right - row <= TAPE_U8_MAX &&
+            ty > row && ty - row <= TAPE_U8_MAX {
+            raw_store8(data, TAG_DELTA_EDGE_PHI);
+            raw_store8(data + 1, row - left);
+            raw_store8(data + 2, right - row);
+            raw_store8(data + 3, ty - row);
+            return data + 4;
+        }
+        return 0u64;
+    }
+    if op == TAPE_OP_MUTABLE_PHI && right < row && row - right <= TAPE_U8_MAX &&
+        (left == 0 || (left + TAPE_DELTA_S16_BIAS > row && left + TAPE_DELTA_S16_BIAS - row <= TAPE_U16_MAX)) &&
+        ty <= TAPE_U8_MAX {
+        raw_store8(data, TAG_DELTA_MPHI);
+        raw_store16(data + 1, if left == 0 { 0u32 } else { left + TAPE_DELTA_S16_BIAS - row });
+        raw_store8(data + 3, row - right);
+        raw_store8(data + 4, ty);
+        return data + 5;
+    }
+    if op == TAPE_OP_PHI && left < row && row - left <= TAPE_U8_MAX &&
+        right < row && row - right <= TAPE_U8_MAX && ty <= TAPE_U8_MAX {
+        raw_store8(data, TAG_DELTA_PHI);
+        raw_store8(data + 1, row - left);
+        raw_store8(data + 2, row - right);
+        raw_store8(data + 3, ty);
+        return data + 4;
+    }
+    if op >= TAPE_OP_BIN_FIRST && op <= TAPE_U8_MAX && left < row && right < row && ty <= TAPE_U8_MAX {
+        let dl = row - left;
+        let dr = row - right;
+        let ql = tape_div7(dl);
+        let qr = tape_div7(dr);
+        if ql * 7 == dl && qr * 7 == dr && ql >= 1 && qr >= 1 {
+            if ql <= TAPE_U8_MAX && qr <= TAPE_U8_MAX &&
+                !(op == TAPE_OP_I32_ADD && ty == TAPE_TY_U32 && dl <= TAPE_U8_MAX && dr <= TAPE_U8_MAX) {
+                if ty == TAPE_TY_U32 || ty == TAPE_TY_BOOL {
+                    raw_store8(data, if ty == TAPE_TY_U32 { TAG_DELTA_BIN_U32 } else { TAG_DELTA_BIN_BOOL });
+                    raw_store8(data + 1, op);
+                    raw_store8(data + 2, ql);
+                    raw_store8(data + 3, qr);
+                    return data + 4;
+                }
+                raw_store8(data, TAG_DELTA_BIN_TY);
+                raw_store8(data + 1, op);
+                raw_store8(data + 2, ql);
+                raw_store8(data + 3, qr);
+                raw_store8(data + 4, ty);
+                return data + 5;
+            }
+            if ql <= TAPE_U16_MAX && qr <= TAPE_U16_MAX && (ql > TAPE_U8_MAX || qr > TAPE_U8_MAX) &&
+                !(op == TAPE_OP_I32_ADD && ty == TAPE_TY_U32 && left <= TAPE_U16_MAX && right <= TAPE_U16_MAX) {
+                raw_store8(data, TAG_DELTA_BIN16_TY);
+                raw_store8(data + 1, op);
+                raw_store16(data + 2, ql);
+                raw_store16(data + 4, qr);
+                raw_store8(data + 6, ty);
+                return data + 7;
+            }
+        }
+    }
+    0u64
+}
+
+fn load_delta_row(low: U32, row: U32, data: Address, end: Address, dest: Address) -> Address {
+    var op = 0u32;
+    var f1 = 0u32;
+    var f2 = 0u32;
+    var f3 = 0u32;
+    var f6 = 0u32;
+    var next_data = data;
+    if low == TAG_DELTA_BIN_U32 || low == TAG_DELTA_BIN_BOOL || low == TAG_DELTA_BIN_TY {
+        let need = if low == TAG_DELTA_BIN_TY { 4u64 } else { 3u64 };
+        if end - data < need { checked_trap(TAPE_TRAP_INVALID); }
+        op = raw_load8(data);
+        let dl = raw_load8(data + 1) * TAPE_STRIDE_WORDS;
+        let dr = raw_load8(data + 2) * TAPE_STRIDE_WORDS;
+        if dl == 0 || dl > row || dr == 0 || dr > row { checked_trap(TAPE_TRAP_INVALID); }
+        f1 = row - dl;
+        f2 = row - dr;
+        f6 = if low == TAG_DELTA_BIN_U32 { TAPE_TY_U32 } else if low == TAG_DELTA_BIN_BOOL { TAPE_TY_BOOL } else { raw_load8(data + 3) };
+        next_data = data + need;
+    } else if low == TAG_DELTA_BIN16_TY {
+        if end - data < 6 { checked_trap(TAPE_TRAP_INVALID); }
+        op = raw_load8(data);
+        let dl = raw_load16(data + 1) * TAPE_STRIDE_WORDS;
+        let dr = raw_load16(data + 3) * TAPE_STRIDE_WORDS;
+        if dl == 0 || dl > row || dr == 0 || dr > row { checked_trap(TAPE_TRAP_INVALID); }
+        f1 = row - dl;
+        f2 = row - dr;
+        f6 = raw_load8(data + 5);
+        next_data = data + 6;
+    } else if low == TAG_DELTA_RT_PREV || low == TAG_DELTA_RT_NEAR {
+        let need = if low == TAG_DELTA_RT_PREV { 2u64 } else { 3u64 };
+        if end - data < need { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_RUNTIME_CALL;
+        f1 = raw_load8(data);
+        let darg = if low == TAG_DELTA_RT_PREV { TAPE_STRIDE_WORDS } else { raw_load8(data + 1) };
+        if darg == 0 || darg > row { checked_trap(TAPE_TRAP_INVALID); }
+        f2 = row - darg;
+        f6 = raw_load8(data + need - 1);
+        next_data = data + need;
+    } else if low == TAG_DELTA_CALL_PREV || low == TAG_DELTA_CALL_NONE || low == TAG_DELTA_CALL_NEAR {
+        let need = if low == TAG_DELTA_CALL_NEAR { 4u64 } else { 3u64 };
+        if end - data < need { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_CALL;
+        f1 = raw_load16(data);
+        if low == TAG_DELTA_CALL_PREV {
+            if row < TAPE_STRIDE_WORDS { checked_trap(TAPE_TRAP_INVALID); }
+            f2 = row - TAPE_STRIDE_WORDS;
+        } else if low == TAG_DELTA_CALL_NEAR {
+            let darg = raw_load8(data + 2);
+            if darg == 0 || darg > row { checked_trap(TAPE_TRAP_INVALID); }
+            f2 = row - darg;
+        }
+        f6 = raw_load8(data + need - 1);
+        next_data = data + need;
+    } else if low == TAG_DELTA_BRANCH8 || low == TAG_DELTA_BRANCH16 {
+        let need = if low == TAG_DELTA_BRANCH8 { 3u64 } else { 5u64 };
+        if end - data < need { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_BRANCH;
+        let dc = raw_load8(data);
+        if dc == 0 || dc > row { checked_trap(TAPE_TRAP_INVALID); }
+        f1 = row - dc;
+        if low == TAG_DELTA_BRANCH8 {
+            f2 = row + raw_load8(data + 1);
+            f6 = row + raw_load8(data + 2);
+        } else {
+            f2 = row + raw_load16(data + 1);
+            f6 = row + raw_load16(data + 3);
+        }
+        next_data = data + need;
+    } else {
+        return load_delta_row_ctrl(low, row, data, end, dest);
+    }
+    raw_store64(dest, u32_pair(op, f1));
+    raw_store64(dest + 8, u32_pair(f2, f3));
+    raw_store64(dest + 16, 0);
+    raw_store32(dest + 24, f6);
+    next_data
+}
+
+fn load_delta_row_ctrl(low: U32, row: U32, data: Address, end: Address, dest: Address) -> Address {
+    var op = 0u32;
+    var f1 = 0u32;
+    var f2 = 0u32;
+    var f3 = 0u32;
+    var f6 = 0u32;
+    var next_data = data;
+    if low == TAG_ZERO_EDGE_MOVE {
+        op = TAPE_OP_EDGE_MOVE;
+    } else if low == TAG_DELTA_ALIAS_U32 || low == TAG_DELTA_ALIAS16_U32 {
+        let need = if low == TAG_DELTA_ALIAS_U32 { 1u64 } else { 2u64 };
+        if end - data < need { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_ALIAS;
+        let q = if low == TAG_DELTA_ALIAS_U32 { raw_load8(data) } else { raw_load16(data) };
+        let d = q * TAPE_STRIDE_WORDS;
+        if q == 0 || d > row { checked_trap(TAPE_TRAP_INVALID); }
+        f1 = row - d;
+        f6 = TAPE_TY_U32;
+        next_data = data + need;
+    } else if low == TAG_DELTA_EDGE_JMP {
+        if end - data < 3 { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_EDGE;
+        f1 = raw_load8(data);
+        let biased = raw_load16(data + 1);
+        if row + biased < TAPE_DELTA_S16_BIAS { checked_trap(TAPE_TRAP_INVALID); }
+        f2 = row + biased - TAPE_DELTA_S16_BIAS;
+        next_data = data + 3;
+    } else if low == TAG_DELTA_EDGE_MV {
+        if end - data < 5 { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_EDGE;
+        f1 = raw_load8(data);
+        let q3 = raw_load8(data + 1);
+        let q5 = raw_load8(data + 2);
+        let biased = raw_load16(data + 3);
+        let qrow = tape_div7(row);
+        if q3 == 0 || qrow + biased < TAPE_DELTA_S16_BIAS { checked_trap(TAPE_TRAP_INVALID); }
+        f2 = (qrow + biased - TAPE_DELTA_S16_BIAS) * TAPE_STRIDE_WORDS;
+        f3 = row + q3 * TAPE_STRIDE_WORDS;
+        let f5 = f3 + q5 * TAPE_STRIDE_WORDS;
+        raw_store64(dest, u32_pair(op, f1));
+        raw_store64(dest + 8, u32_pair(f2, f3));
+        raw_store64(dest + 16, u32_pair(0, f5));
+        raw_store32(dest + 24, 0);
+        return data + 5;
+    } else if low == TAG_DELTA_EDGE_PHI {
+        if end - data < 3 { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_EDGE;
+        let dv = raw_load8(data);
+        if dv == 0 || dv > row { checked_trap(TAPE_TRAP_INVALID); }
+        f1 = row - dv;
+        f2 = row + raw_load8(data + 1);
+        f6 = row + raw_load8(data + 2);
+        next_data = data + 3;
+    } else if low == TAG_DELTA_MOVE || low == TAG_DELTA_MOVE16 {
+        let wide_mv = low == TAG_DELTA_MOVE16;
+        let need = if wide_mv { 9u64 } else { 7u64 };
+        if end - data < need { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_EDGE_MOVE;
+        let q1 = if wide_mv { raw_load16(data) } else { raw_load8(data) };
+        let off = if wide_mv { 2u64 } else { 1u64 };
+        let q2 = raw_load8(data + off);
+        let q3 = raw_load8(data + off + 1);
+        let q4 = raw_load8(data + off + 2);
+        let b5 = raw_load16(data + off + 3);
+        let q6 = if wide_mv { raw_load16(data + off + 5) } else { raw_load8(data + off + 5) };
+        let d1 = q1 * TAPE_STRIDE_WORDS;
+        let d3 = q3 * TAPE_STRIDE_WORDS;
+        let d4 = q4 * TAPE_STRIDE_WORDS;
+        let d6 = q6 * TAPE_STRIDE_WORDS;
+        if q1 == 0 || d1 > row || d3 > row || q4 == 0 || d4 > row || q6 == 0 || d6 > row { checked_trap(TAPE_TRAP_INVALID); }
+        f1 = row - d1;
+        f2 = if q2 == 0 { 0u32 } else { row + q2 * TAPE_STRIDE_WORDS };
+        f3 = if q3 == 0 { 0u32 } else { row - d3 };
+        let f4 = row - d4;
+        var f5 = 0u32;
+        if b5 != 0 {
+            let qrow = tape_div7(row);
+            if qrow + b5 < TAPE_DELTA_S16_BIAS { checked_trap(TAPE_TRAP_INVALID); }
+            f5 = (qrow + b5 - TAPE_DELTA_S16_BIAS) * TAPE_STRIDE_WORDS;
+        }
+        f6 = row - d6;
+        raw_store64(dest, u32_pair(op, f1));
+        raw_store64(dest + 8, u32_pair(f2, f3));
+        raw_store64(dest + 16, u32_pair(f4, f5));
+        raw_store32(dest + 24, f6);
+        return data + need;
+    } else if low == TAG_DELTA_MPHI {
+        if end - data < 4 { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_MUTABLE_PHI;
+        let raw_f1 = raw_load16(data);
+        if raw_f1 != 0 {
+            if row + raw_f1 < TAPE_DELTA_S16_BIAS { checked_trap(TAPE_TRAP_INVALID); }
+            f1 = row + raw_f1 - TAPE_DELTA_S16_BIAS;
+        }
+        let db = raw_load8(data + 2);
+        if db == 0 || db > row { checked_trap(TAPE_TRAP_INVALID); }
+        f2 = row - db;
+        f6 = raw_load8(data + 3);
+        next_data = data + 4;
+    } else if low == TAG_CONST_ZERO_U32 || low == TAG_CONST_ZERO_BOOL {
+        op = TAPE_OP_CONST;
+        f6 = if low == TAG_CONST_ZERO_U32 { TAPE_TY_U32 } else { TAPE_TY_BOOL };
+    } else if low == TAG_DELTA_PHI {
+        if end - data < 3 { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_PHI;
+        let dy = raw_load8(data);
+        let dn = raw_load8(data + 1);
+        if dy == 0 || dy > row || dn == 0 || dn > row { checked_trap(TAPE_TRAP_INVALID); }
+        f1 = row - dy;
+        f2 = row - dn;
+        f6 = raw_load8(data + 2);
+        next_data = data + 3;
+    } else if low == TAG_DELTA_ARG16 {
+        if end - data < 3 { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_ARG_LINK;
+        let link = raw_load8(data);
+        let dv = raw_load16(data + 1);
+        if link > 2 || dv == 0 || dv > row { checked_trap(TAPE_TRAP_INVALID); }
+        f1 = row - dv;
+        f2 = if link == 0 { 0u32 } else { row + link * TAPE_STRIDE_WORDS };
+        next_data = data + 3;
+    } else if low == TAG_CONST_BYTE {
+        if end - data < 2 { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_CONST;
+        f1 = raw_load8(data);
+        f6 = raw_load8(data + 1);
+        next_data = data + 2;
+    } else if low == TAG_CONST_U16 {
+        if end - data < 2 { checked_trap(TAPE_TRAP_INVALID); }
+        op = TAPE_OP_CONST;
+        f1 = raw_load16(data);
+        f6 = TAPE_TY_U32;
+        next_data = data + 2;
+    } else {
+        checked_trap(TAPE_TRAP_INVALID);
+    }
+    raw_store64(dest, u32_pair(op, f1));
+    raw_store64(dest + 8, u32_pair(f2, f3));
+    raw_store64(dest + 16, 0);
+    raw_store32(dest + 24, f6);
+    next_data
+}
+
 fn tape_cache_words(bytes: U64) -> U64 { 3 + ((bytes + 3) >> 2) }
 
 fn tape_field_kind(value: U32) -> U32 {
@@ -11,15 +531,145 @@ fn empty_tape_payload(row: Address) -> Bool {
     (raw_load64(row + 4) | raw_load64(row + 12) | raw_load64(row + 20)) == 0
 }
 
+export fn ds_compiler_grow_slot(slot: Address, needed: U32) -> U32 {
+    grow_slot(slot, needed);
+    0
+}
+
+export fn ds_compiler_reset_words(words: U64, count: U32) -> U32 {
+    let slot = borrowed_slot(words);
+    if count > raw_load32(slot) { checked_trap(TAPE_TRAP_INVALID); }
+    raw_store32(slot, count);
+    0
+}
+
+export fn ds_compiler_unalias(tape: U64, row: U32) -> U32 {
+    let slot = borrowed_slot(tape);
+    let len = raw_load32(slot);
+    let base = raw_load64(slot + 16);
+    var value = row;
+    if value >= len { checked_trap(TAPE_TRAP_INVALID); }
+    var op = raw_load32(base + word_bytes(value));
+    if op != TAPE_OP_ALIAS && op != TAPE_OP_NARROW_ALIAS && op != TAPE_OP_CALL { return value; }
+    while value > 1 && (op == TAPE_OP_ALIAS || op == TAPE_OP_NARROW_ALIAS) {
+        if value + 1 >= len { checked_trap(TAPE_TRAP_INVALID); }
+        value = raw_load32(base + word_bytes(value + 1));
+        if value >= len { checked_trap(TAPE_TRAP_INVALID); }
+        op = raw_load32(base + word_bytes(value));
+    }
+    if op == TAPE_OP_CALL {
+        if value + 6 >= len { checked_trap(TAPE_TRAP_INVALID); }
+        let home = raw_load32(base + word_bytes(value + 5));
+        if home >= TAPE_SIGN_BIT {
+            let ty = raw_load32(base + word_bytes(value + 6));
+            if ty < TAPE_VEC_TY_FIRST || ty > TAPE_VEC_TY_LAST {
+                return home & TAPE_LOW31_MASK;
+            }
+        }
+    }
+    value
+}
+
+export fn ds_compiler_clean_tape(tape: U64) -> U32 {
+    let slot = borrowed_slot(tape);
+    let end = raw_load32(slot);
+    if end < TAPE_STRIDE_WORDS || remainder_nonzero(end, TAPE_STRIDE_WORDS) != 0 {
+        checked_trap(TAPE_TRAP_INVALID);
+    }
+    let base = raw_load64(slot + 16);
+    let has_ctrl = (raw_load32(base + 24) & 1) != 0;
+    var has_edge_move = false;
+    var row = TAPE_STRIDE_WORDS;
+    while row < end {
+        let ptr = base + word_bytes(row);
+        let op = raw_load32(ptr);
+        if op <= TAPE_OP_MUTABLE_PHI {
+            if op == TAPE_OP_TOMBSTONE {
+                raw_store64(ptr + 4, 0);
+                raw_store64(ptr + 12, 0);
+                raw_store64(ptr + 20, 0);
+            } else if op == TAPE_OP_ALIAS {
+                raw_store64(ptr + 8, 0);
+                raw_store64(ptr + 16, 0);
+            } else if has_ctrl {
+                if op == TAPE_OP_EDGE_MOVE {
+                    has_edge_move = true;
+                } else if op == TAPE_OP_EDGE {
+                    var move = raw_load32(ptr + 12);
+                    if move != 0 {
+                        var head = 0u32;
+                        var tail = 0u32;
+                        while move != 0 {
+                            if move + 6 >= end { checked_trap(TAPE_TRAP_INVALID); }
+                            let mptr = base + word_bytes(move);
+                            let next = raw_load32(mptr + 8);
+                            let phi = raw_load32(mptr + 24);
+                            if phi >= end { checked_trap(TAPE_TRAP_INVALID); }
+                            if raw_load32(base + word_bytes(phi)) == TAPE_OP_MUTABLE_PHI {
+                                raw_store32(mptr + 8, 0);
+                                raw_store32(mptr + 12, tail);
+                                if tail != 0 { raw_store32(base + word_bytes(tail + 2), move); } else { head = move; }
+                                tail = move;
+                            }
+                            move = next;
+                        }
+                        raw_store32(ptr + 12, head);
+                        raw_store32(ptr + 20, tail);
+                    }
+                } else if op == TAPE_OP_MUTABLE_PHI {
+                    var move = raw_load32(ptr + 4);
+                    if move != 0 {
+                        var head = 0u32;
+                        var tail = 0u32;
+                        while move != 0 {
+                            if move + 6 >= end { checked_trap(TAPE_TRAP_INVALID); }
+                            let mptr = base + word_bytes(move);
+                            let next = raw_load32(mptr + 20);
+                            let edge = raw_load32(mptr + 16);
+                            if edge >= end { checked_trap(TAPE_TRAP_INVALID); }
+                            if raw_load32(base + word_bytes(edge)) == TAPE_OP_EDGE {
+                                raw_store32(mptr + 20, 0);
+                                if tail != 0 { raw_store32(base + word_bytes(tail + 5), move); } else { head = move; }
+                                tail = move;
+                            }
+                            move = next;
+                        }
+                        raw_store32(ptr + 4, head);
+                    }
+                }
+            }
+        }
+        row = row + TAPE_STRIDE_WORDS;
+    }
+    if !has_edge_move { return 0; }
+    row = TAPE_STRIDE_WORDS;
+    while row < end {
+        let ptr = base + word_bytes(row);
+        if raw_load32(ptr) == TAPE_OP_EDGE_MOVE {
+            let edge = raw_load32(ptr + 16);
+            let phi = raw_load32(ptr + 24);
+            if edge == 0 || phi == 0 || edge >= end || phi >= end ||
+                raw_load32(base + word_bytes(edge)) != TAPE_OP_EDGE ||
+                raw_load32(base + word_bytes(phi)) != TAPE_OP_MUTABLE_PHI {
+                raw_store64(ptr + 4, 0);
+                raw_store64(ptr + 12, 0);
+                raw_store64(ptr + 20, 0);
+            }
+        }
+        row = row + TAPE_STRIDE_WORDS;
+    }
+    0
+}
+
 export fn ds_compiler_save_tape(cache: U64, tape: U64, result: U32, count: U32) -> U32 {
     let output = borrowed_slot(cache);
     let input = borrowed_slot(tape);
     let start = raw_load32(output);
     if output == input || count == 0 || count > raw_load32(input) || remainder_nonzero(count, 7) != 0 {
-        checked_trap(17);
+        checked_trap(TAPE_TRAP_INVALID);
     }
     let capacity = u32_pair(start, 0) + tape_cache_words(u32_pair(divide_nonzero(count, 7), 0) * 30);
-    if capacity > 4294967295u64 { checked_trap(17); }
+    if capacity > 4294967295u64 { checked_trap(TAPE_TRAP_INVALID); }
     grow_slot(output, u32_low(capacity));
     let header = slot_word(output, start);
     let first = header + 12;
@@ -66,6 +716,27 @@ export fn ds_compiler_save_tape(cache: U64, tape: U64, result: U32, count: U32) 
                 }
                 if link == 3 { raw_store16(data, next); data = data + 2; }
                 source = source + 28;
+                continue;
+            }
+            if source != first_row && value < row && row - value <= TAPE_U16_MAX &&
+                (next == 0 || next == row + TAPE_STRIDE_WORDS || next == row + 2 * TAPE_STRIDE_WORDS) {
+                let link = if next == 0 { 0u32 } else if next == row + TAPE_STRIDE_WORDS { 1u32 } else { 2u32 };
+                raw_store8(data, TAG_DELTA_ARG16);
+                raw_store8(data + 1, link);
+                raw_store16(data + 2, row - value);
+                data = data + 4;
+                source = source + TAPE_ROW_BYTES;
+                continue;
+            }
+        }
+        if source != first_row && (op == TAPE_OP_CONST || op == TAPE_OP_ALIAS || op == TAPE_OP_CALL ||
+            (op >= TAPE_OP_BRANCH && op <= TAPE_OP_PHI) || op == TAPE_OP_RUNTIME_CALL ||
+            op == TAPE_OP_EDGE_MOVE || op == TAPE_OP_MUTABLE_PHI ||
+            (op >= TAPE_OP_BIN_FIRST && op <= TAPE_U8_MAX)) {
+            let saved = save_delta_row(source, u32_low((source - first_row) >> 2), data);
+            if saved != 0 {
+                data = saved;
+                source = source + TAPE_ROW_BYTES;
                 continue;
             }
         }
@@ -185,7 +856,7 @@ export fn ds_compiler_save_tape(cache: U64, tape: U64, result: U32, count: U32) 
         source = source + 28;
     }
     let bytes = data - first;
-    if bytes > 4294967295u64 { checked_trap(17); }
+    if bytes > 4294967295u64 { checked_trap(TAPE_TRAP_INVALID); }
     let words = u32_low(tape_cache_words(bytes));
     memset(data, 0, word_bytes(words - 3) - bytes);
     raw_store32(header, result);
@@ -199,7 +870,7 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
     let input = borrowed_slot(cache);
     let output = borrowed_slot(tape);
     let length_words = raw_load32(input);
-    if input == output || start > length_words || length_words - start < 3 { checked_trap(17); }
+    if input == output || start > length_words || length_words - start < 3 { checked_trap(TAPE_TRAP_INVALID); }
     let header = slot_word(input, start);
     let result = raw_load32(header);
     let count = raw_load32(header + 4);
@@ -208,7 +879,7 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
     let position = raw_load32(output);
     if words > length_words - start || count > 4294967295u32 - position ||
         count == 0 || remainder_nonzero(count, 7) != 0 || u32_pair(divide_nonzero(count, 7), 0) > u32_pair(bytes, 0) * 85 {
-        checked_trap(17);
+        checked_trap(TAPE_TRAP_INVALID);
     }
     grow_slot(output, position + count);
     var dest = slot_word(output, position);
@@ -217,29 +888,34 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
     var data = header + 12;
     let end = data + u32_pair(bytes, 0);
     while dest < stop {
-        if data == end { checked_trap(17); }
+        if data == end { checked_trap(TAPE_TRAP_INVALID); }
         let low = raw_load8(data);
         data = data + 1;
+        if low >= TAG_DELTA_MIN && (low & 3) == 3 && dest != first_row {
+            data = load_delta_row(low, u32_low((dest - first_row) >> 2), data, end, dest);
+            dest = dest + TAPE_ROW_BYTES;
+            continue;
+        }
         if low == 127 || (low >= 43 && low <= 71 && (low & 3) == 3) {
             let row = u32_low((dest - first_row) >> 2);
             let kind = (low - 43) >> 2;
             var link = kind & 3;
             var value = row - 7;
             if low == 127 {
-                if data == end { checked_trap(17); }
+                if data == end { checked_trap(TAPE_TRAP_INVALID); }
                 let packed_link = raw_load8(data);
                 data = data + 1;
                 link = packed_link & 3;
                 let gap = packed_link >> 2;
-                if gap == 0 || gap > row { checked_trap(17); }
+                if gap == 0 || gap > row { checked_trap(TAPE_TRAP_INVALID); }
                 value = row - gap;
             } else if kind >= 4 {
-                if end - data < 2 { checked_trap(17); }
+                if end - data < 2 { checked_trap(TAPE_TRAP_INVALID); }
                 value = raw_load16(data); data = data + 2;
-            } else if row < 7 { checked_trap(17); }
+            } else if row < 7 { checked_trap(TAPE_TRAP_INVALID); }
             var next = if link == 0 { 0u32 } else { row + link * 7 };
             if link == 3 {
-                if end - data < 2 { checked_trap(17); }
+                if end - data < 2 { checked_trap(TAPE_TRAP_INVALID); }
                 next = raw_load16(data); data = data + 2;
             }
             raw_store32(dest, 5); raw_store32(dest + 4, value); raw_store32(dest + 8, next);
@@ -254,20 +930,20 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
             var ty = 1u32;
             if low >= 115 {
                 if low == 123 {
-                    if end - data < 4 { checked_trap(17); }
+                    if end - data < 4 { checked_trap(TAPE_TRAP_INVALID); }
                     left = raw_load16(data); right = raw_load16(data + 2);
                     data = data + 4;
                     op = 106;
                 } else {
-                    if end - data < 2 { checked_trap(17); }
+                    if end - data < 2 { checked_trap(TAPE_TRAP_INVALID); }
                     let row = u32_low((dest - first_row) >> 2);
                     let first_gap = raw_load8(data);
                     let second = raw_load8(data + 1);
-                    if first_gap == 0 || first_gap > row { checked_trap(17); }
+                    if first_gap == 0 || first_gap > row { checked_trap(TAPE_TRAP_INVALID); }
                     left = row - first_gap;
                     if low == 115 { op = 3; ty = second; }
                     else {
-                        if second == 0 || second > row { checked_trap(17); }
+                        if second == 0 || second > row { checked_trap(TAPE_TRAP_INVALID); }
                         op = 106; right = row - second;
                     }
                     data = data + 2;
@@ -344,13 +1020,13 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
         }
         var tag = 0u32;
         if low >= 128 {
-            if data == end { checked_trap(17); }
+            if data == end { checked_trap(TAPE_TRAP_INVALID); }
             let high = raw_load8(data);
             if high >= 128 {
-                if low > 129 || high != 128 || end - data < 2 { checked_trap(17); }
+                if low > 129 || high != 128 || end - data < 2 { checked_trap(TAPE_TRAP_INVALID); }
                 let run = raw_load8(data + 1);
                 let extent = u32_pair(run, 0) * 28;
-                if run == 0 || extent > stop - dest { checked_trap(17); }
+                if run == 0 || extent > stop - dest { checked_trap(TAPE_TRAP_INVALID); }
                 let limit = dest + extent;
                 while dest < limit {
                     raw_store32(dest, if low == 128 { 27u32 } else { 59u32 });
@@ -369,7 +1045,7 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
             var value = 0u32;
             if kind != 0 {
                 let width = if kind == 3 { 4u32 } else { kind };
-                if end - data < u32_pair(width, 0) { checked_trap(17); }
+                if end - data < u32_pair(width, 0) { checked_trap(TAPE_TRAP_INVALID); }
                 value = if kind == 1 { raw_load8(data) }
                     else if kind == 2 { raw_load16(data) } else { raw_load32(data) };
                 data = data + u32_pair(width, 0);
@@ -380,7 +1056,7 @@ export fn ds_compiler_load_tape(cache: U64, start: U32, tape: U64) -> U64 {
             cell = cell + 1;
         }
     }
-    if data != end { checked_trap(17); }
+    if data != end { checked_trap(TAPE_TRAP_INVALID); }
     raw_store32(output, position + count);
     u32_pair(result, start + words)
 }

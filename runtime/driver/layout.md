@@ -92,6 +92,11 @@ bits in the first byte with its top bit set and the remaining seven bits in
 the second byte. The two-byte escapes `80 80` and `81 80` introduce a
 one-byte count of 1–255 empty tombstones or planner barriers, respectively.
 The decoder expands them at their original row addresses.
+One-byte tags `131..231` in steps of four (`low >= 128 && (low & 3) == 3`) never
+collide with generic two-byte tags and carry relative word-offset or row-index
+(`/7`) delta encodings for common post-header rows (binary ops, runtime/direct
+calls, branches, edges, edge moves, phis, mutable phis, argument links, small
+constants, and aliases).
 The body is padded to a word boundary. Parser metadata rows after the
 first row retain the opcode alone because their fields have no readers
 after parsing.
@@ -102,6 +107,14 @@ checks each read against the cached byte count and commits the output
 length after the entire body is decoded. Both functions keep raw storage
 addresses inside the call. The compiler can reuse the packed space for
 emitted code after the last reader finishes.
+
+Companion driver helpers in `tape.dew` and `compiler_hot_paths.S` provide
+`ds_compiler_grow_slot` (capacity growth for assembly tape loaders),
+`ds_compiler_reset_words` (strict truncation for scratch-buffer reuse across
+functions), `ds_compiler_unalias` (SSA alias/folded-call resolution), and
+`ds_compiler_clean_tape` (final tombstone/alias/edge-move cleanup before
+retention). `dh_source_name_hash64` hashes source identifier spans directly
+from the two 32 KiB sliding windows using 64-bit FNV-1a.
 
 A function awaiting return facts temporarily keeps its original packed body
 in function scratch. After analysis, its replay record refers to matching

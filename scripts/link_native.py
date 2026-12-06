@@ -309,7 +309,7 @@ def resolve_named_providers(parts, args):
     providers = {}
     owners = {}
     for namespace, symbol in zip(fields[0:-1:2], fields[1:-1:2]):
-        if namespace == "rt" and symbol.startswith("ds_"):
+        if namespace == "rt" and (symbol.startswith("ds_") or (args.compiler_host and symbol.startswith("dh_"))):
             continue
         if symbol in owners and owners[symbol] != namespace:
             raise ValueError(f"native symbol {symbol!r} is imported from both {owners[symbol]!r} and {namespace!r}")

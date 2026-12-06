@@ -34,11 +34,15 @@ capacity is the extent in words, saturated at the largest U32 length.
 A root stores its U64 address at offset 0 and U32 count, stride, capacity,
 committed bytes, and reserved bytes at offsets 8, 12, 16, 20, and 24.
 
-The owner context ends at byte 339456. Linux places two reusable scratch
-addresses and a count directly after that context. Linux compiler hosts place
-four addresses there and store the count at byte 339488. Wasm addresses stored in
-this layout refer to the runtime memory. Application roots use the linked
-root dispatch.
+The owner context ends at byte 339456. Linux places per-class reusable scratch
+slab caches directly after that context. Standard Linux executables cache up to
+four slabs per class from 64 KiB through 8 MiB (counts at offset `+256`). Linux
+compiler hosts (`compiler_host == "true"`) use a 16 KiB minimum slab, 1.25×
+growth above 1 MiB, `MADV_NOHUGEPAGE` at >= 2 MiB, and five size classes (8 KiB
+through 128 KiB, stride 8 slots per class, counts at offset `+320`) with per-class
+retention caps of 16 KiB = 4, 32 KiB = 2, 64 KiB = 1, and 128 KiB = 0. Wasm
+addresses stored in this layout refer to the runtime memory. Application roots
+use the linked root dispatch.
 
 `messages.txt` is indexed by the diagnostic numbers in checked Dew.
 Each fixed-width diagnostic record contains the prefixed, newline-terminated

@@ -17,10 +17,13 @@ LINK_FLAGS = ("-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none", "-Wl,-z,
 CALLBACK_HOST = ("scripts/native_callback_host.c", "scripts/native_probe.S")
 REGISTER_HOST = "scripts/native_register_host.c"
 COMPILER_HOT_PATHS = (
-    "dd_view_get", "dd_view_set", "dd_view_len", "dd_view_push",
-    "dd_mark_impl", "dd_restore", "dd_enter", "dd_leave",
+    "dd_view_get", "dd_view_set", "dd_view_len", "dd_view_push", "dd_view_probe",
+    "dd_mark", "dd_mark_impl", "dd_restore", "dd_enter", "dd_leave",
     "ds_compiler_append_tape_row", "ds_compiler_append_code", "ds_compiler_word_pair",
+    "ds_compiler_row_mask", "ds_compiler_load_tape", "ds_compiler_save_tape",
+    "ds_compiler_reset_words", "ds_compiler_unalias", "ds_compiler_clean_tape",
     "dh_source_byte", "dh_source_digit_end", "dh_source_word_end", "dh_source_layout_end",
+    "dh_source_scan_token", "dh_source_name_hash64", "dh_source_brace_special",
 )
 
 
@@ -52,8 +55,9 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=
         runtime = output
     sources = [f"runtime/linux/{target}.S", "runtime/linux/entries.S", "runtime/bridge.S",
                "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
-               "runtime/checked/stdlib_io_linux.S", "runtime/checked/net_linux.S",
                native_storage(work, "linux", compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)]
+    if not args.compiler_host:
+        sources.extend(("runtime/checked/stdlib_io_linux.S", "runtime/checked/net_linux.S"))
     if uses_libc:
         sources.append("runtime/linux/host_libc_main.c")
     if args.compiler_host:

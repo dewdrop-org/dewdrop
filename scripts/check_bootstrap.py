@@ -81,6 +81,8 @@ class Stage(Host):
         super().__init__(path)
 
     def __getattr__(self, name):
+        if name.startswith("rt_dh_"):
+            return getattr(self, "host_" + name.removeprefix("rt_dh_"))
         if name.startswith("host_debug_") and name.removeprefix("host_") in COMPILER_HOST:
             return self.debug_disabled
         raise AttributeError(name)
@@ -115,6 +117,99 @@ class Stage(Host):
             trap("invalid compiler copy range")
         output.extend(source[start + 2:end])
         return (end << 32) | result
+
+    def rt_ds_compiler_reset_words(self, caller, words, count):
+        slot = self.slot(self.rt_open_array(caller, words)).words
+        if count > len(slot):
+            trap("invalid compiler reset length")
+        del slot[count:]
+        return 0
+
+    def rt_ds_compiler_unalias(self, caller, tape, row):
+        words = self.slot(self.rt_open_array(caller, tape)).words
+        n = len(words)
+        value = row
+        if value >= n:
+            trap("invalid unalias row")
+        op = words[value]
+        if op not in (3, 51, 4):
+            return value
+        while value > 1 and op in (3, 51):
+            if value + 1 >= n:
+                trap("invalid unalias link")
+            value = words[value + 1]
+            if value >= n:
+                trap("invalid unalias target")
+            op = words[value]
+        if op == 4:
+            if value + 6 >= n:
+                trap("invalid unalias call")
+            home = words[value + 5]
+            if home >= 0x80000000:
+                ty = words[value + 6]
+                if ty < 32 or ty > 48:
+                    return home & 0x7fffffff
+        return value
+
+    def rt_ds_compiler_clean_tape(self, caller, tape):
+        words = self.slot(self.rt_open_array(caller, tape)).words
+        end = len(words)
+        if end < 7 or end % 7 != 0:
+            trap("invalid clean_tape length")
+        has_ctrl = (words[6] & 1) != 0
+        has_edge_move = False
+        for row in range(7, end, 7):
+            op = words[row]
+            if op == 27:
+                for i in range(1, 7):
+                    words[row + i] = 0
+            elif op == 3:
+                for i in range(2, 6):
+                    words[row + i] = 0
+            elif has_ctrl:
+                if op == 36:
+                    has_edge_move = True
+                elif op == 23:
+                    move = words[row + 3]
+                    if move:
+                        head = tail = 0
+                        while move:
+                            nxt = words[move + 2]
+                            if words[words[move + 6]] == 38:
+                                words[move + 2] = 0
+                                words[move + 3] = tail
+                                if tail:
+                                    words[tail + 2] = move
+                                else:
+                                    head = move
+                                tail = move
+                            move = nxt
+                        words[row + 3] = head
+                        words[row + 5] = tail
+                elif op == 38:
+                    move = words[row + 1]
+                    if move:
+                        head = tail = 0
+                        while move:
+                            nxt = words[move + 5]
+                            if words[words[move + 4]] == 23:
+                                words[move + 5] = 0
+                                if tail:
+                                    words[tail + 5] = move
+                                else:
+                                    head = move
+                                tail = move
+                            move = nxt
+                        words[row + 1] = head
+        if has_edge_move:
+            for row in range(7, end, 7):
+                if words[row] == 36:
+                    edge = words[row + 4]
+                    phi = words[row + 6]
+                    if not edge or not phi or edge >= end or phi >= end or words[edge] != 23 or words[phi] != 38:
+                        for i in range(1, 7):
+                            words[row + i] = 0
+        return 0
 
     def host_compile_warning(self, _caller, first, _end, limit):
         print(f"argument register limit {limit} exceeded at byte {first}", file=sys.stderr)
@@ -154,11 +249,20 @@ class Stage(Host):
                 break
         return start
 
+    def host_source_scan_token(self, _caller, _start, _limit):
+        return 0xffffffff
+
     def host_source_name_hash(self, _caller, start, limit):
         value = 2166136261
         for byte in self.source[start:limit]:
             value = ((value ^ byte) * 16777619) & 0xffffffff
         return value
+
+    def host_source_name_hash64(self, _caller, start, limit):
+        value = 0xcbf29ce484222325
+        for byte in self.source[start:limit]:
+            value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+        return value - (1 << 64) if value >= (1 << 63) else value
 
     def host_source_name_equal(self, _caller, first, other, length):
         return int(self.source[first:first + length] == self.source[other:other + length])

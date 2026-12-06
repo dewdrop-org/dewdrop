@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CHECKED = ROOT / "runtime" / "checked"
 FOUNDATION = ROOT / "runtime" / "foundation"
 DRIVER = ROOT / "runtime" / "driver"
-SHARED = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes",
-          "codecs", "url", "json", "time", "net", "http", "streams", "fs", "tls",
+COMPILER_CORE = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes")
+SHARED = (*COMPILER_CORE, "codecs", "url", "json", "time", "net", "http", "streams", "fs", "tls",
           "collections_hash", "collections_ordered", "collections_bits_sort")
 DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "debug_source", "debug_native", "artifact", "tape")
 CONTEXT_BYTES = 339456
@@ -53,7 +53,8 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
     files = [FOUNDATION / "unit.dew"]
     if host != "wasm":
         files.append(FOUNDATION / "native_memory.dew")
-    files.extend(CHECKED / f"{name}.dew" for name in SHARED)
+    compiler_only = getattr(args, "compiler_host", False) and not getattr(args, "debugger_host", False)
+    files.extend(CHECKED / f"{name}.dew" for name in (COMPILER_CORE if compiler_only else SHARED))
     if host == "wasm":
         files.append(CHECKED / ("wasm_js.dew" if js_host else "wasm.dew"))
     else:
@@ -62,18 +63,19 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
             files.extend((FOUNDATION / f"{host}_platform.dew", CHECKED / "desktop_memory.dew"))
         if host == "windows":
             files.append(FOUNDATION / "windows_arguments.dew")
-    if host == "wasm" and wasi2:
-        files.extend((CHECKED / "wasi2_cabi.dew", CHECKED / "stdlib_io_wasip2.dew",
-                      CHECKED / "files.dew", CHECKED / "net_wasip2.dew"))
-    else:
-        io = "linux" if host == "linux" else "wasi" if wasi else "unsupported"
-        files.append(CHECKED / f"stdlib_io_{io}.dew")
-        if io != "unsupported":
-            files.append(CHECKED / "files.dew")
-        network = "linux" if host == "linux" else "wasi" if (host == "wasm" and wasi_sockets and not js_host) else "unsupported"
-        files.append(CHECKED / f"net_{network}.dew")
-    tls_backend = "linux" if (host == "linux" and host_tls) else "unsupported"
-    files.append(CHECKED / f"tls_{tls_backend}.dew")
+    if not compiler_only:
+        if host == "wasm" and wasi2:
+            files.extend((CHECKED / "wasi2_cabi.dew", CHECKED / "stdlib_io_wasip2.dew",
+                          CHECKED / "files.dew", CHECKED / "net_wasip2.dew"))
+        else:
+            io = "linux" if host == "linux" else "wasi" if wasi else "unsupported"
+            files.append(CHECKED / f"stdlib_io_{io}.dew")
+            if io != "unsupported":
+                files.append(CHECKED / "files.dew")
+            network = "linux" if host == "linux" else "wasi" if (host == "wasm" and wasi_sockets and not js_host) else "unsupported"
+            files.append(CHECKED / f"net_{network}.dew")
+        tls_backend = "linux" if (host == "linux" and host_tls) else "unsupported"
+        files.append(CHECKED / f"tls_{tls_backend}.dew")
     if getattr(args, "compiler_host", False):
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
         if host in ("linux", "macos"):
@@ -187,11 +189,11 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
         return [".balign 64", f".globl {symbol}", f"{symbol}:", f".zero {bytes}"]
 
     source = work / "checked-storage.S"
-    scratch_spares = 40 if compiler_host and host == "linux" else (320 if host == "linux" else 32)
+    scratch_spares = 384 if compiler_host and host == "linux" else (320 if host == "linux" else 32)
     lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + scratch_spares),
-             *zero("dd_checked_stats_buffer", 160),
-             *zero("dd_fs_table", 2048),
-             *zero("dd_tls_table", 1024)]
+             *zero("dd_checked_stats_buffer", 160)]
+    if not compiler_host:
+        lines.extend((*zero("dd_fs_table", 2048), *zero("dd_tls_table", 1024)))
     if compiler_host:
         lines.extend(zero("dh_options", 512))
     if tasks:
