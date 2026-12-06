@@ -109,9 +109,12 @@ without interpreting braces inside a quoted literal or line comment.
 Integer literals may be decimal, hexadecimal (`0x` / `0X`), or binary
 (`0b` / `0B`). `_` may separate digits but may not be leading, trailing, or
 consecutive, and at least one digit is required after `0x`/`0b`. Supported
-suffixes are `u8`, `i32`, `u32`, `U`, `i64`, and `u64`. `U` is an alias for
-`u32`. A leading `-` is a unary operator, but the compiler accepts the minimum
-signed value as one literal expression.
+suffixes are `u8`, `i8`, `u16`, `i16`, `i32`, `u32`, `U`, `i64`, `u64`,
+`usize`, and `isize`. `U` is an alias for `u32`. A leading `-` is a unary
+operator, but the compiler accepts the minimum signed value as one literal
+expression. Target-width literals (`usize`/`isize`) are range-checked against
+the active compilation target width (64-bit on `x86_64`/`aarch64`/`riscv64`,
+32-bit on `wasm32-*`).
 
 An unsuffixed integer takes an expected integer type when context supplies one.
 Otherwise, a `.dew` source defaults it to `I32`; the historical `.dw` profile
@@ -529,16 +532,42 @@ The ordinary scalar types are:
 
 | Type | Meaning |
 | --- | --- |
-| `U8` | Unsigned 8-bit integer |
+| `U8`, `I8` | Unsigned and signed 8-bit integers |
+| `U16`, `I16` | Unsigned and signed 16-bit integers |
 | `I32`, `U32` | Signed and unsigned 32-bit integers |
 | `I64`, `U64` | Signed and unsigned 64-bit integers |
+| `USize`, `ISize` | Target-width unsigned and signed integers (64-bit on `x86_64`, `aarch64`, `riscv64`; 32-bit on `wasm32-*`) |
 | `F32`, `F64` | IEEE binary32 and binary64 values |
 | `Bool` | `true` or `false` |
 | `Unit` | The single value `()` |
 
-Lowercase `u8`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, and `bool` are
-accepted aliases in type position. The `u16` spelling is available only for an
-exact record field.
+Lowercase `u8`, `i8`, `u16`, `i16`, `i32`, `u32`, `i64`, `u64`, `usize`, `isize`,
+`f32`, `f64`, and `bool` are accepted aliases in type position.
+
+Integer arithmetic on fixed-width and target-width types wraps modulo $2^W$
+(two's complement for signed types), with division/remainder by zero and
+signed `MIN / -1` deterministically trapping (native exit code `70`). Shift
+counts mask modulo the type bit width (`& 7` for `U8`/`I8`, `& 15` for
+`U16`/`I16`, `& 31` for 32-bit, `& 63` for 64-bit). Narrow integer operations
+preserve canonical register representation (zero-extended for `U8`/`U16`,
+sign-extended for `I8`/`I16`).
+
+Explicit conversion intrinsics prevent silent truncation:
+- **Lossless widenings:** `u32_from_u8`, `u32_from_u16`, `i32_from_i8`,
+  `i32_from_i16`, `u64_from_u8`, `u64_from_u16`, `u64_from_u32`, `i64_from_i8`,
+  `i64_from_i16`, `i64_from_i32`, `usize_from_u8`, `usize_from_u16`,
+  `usize_from_u32`, `isize_from_i8`, `isize_from_i16`, `isize_from_i32`,
+  `u64_from_usize`, `i64_from_isize`.
+- **Checked narrowings / cross-sign conversions (trap on out-of-range):**
+  `usize_from_u64`, `isize_from_i64`, `u32_from_usize`, `i32_from_isize`,
+  `u8_from_u32`, `u8_from_usize`, `i8_from_i32`, `u16_from_u32`,
+  `u16_from_usize`, `i16_from_i32`, `usize_from_isize`, `isize_from_usize`.
+- **Explicit truncating / bit-reinterpreting conversions:**
+  `usize_from_u64_trunc`, `isize_from_i64_trunc`, `u32_from_usize_trunc`,
+  `i32_from_isize_trunc`, `u8_from_u32_trunc`, `u8_from_u64_trunc`,
+  `u8_from_usize_trunc`, `i8_from_i32_trunc`, `u16_from_u32_trunc`,
+  `u16_from_usize_trunc`, `i16_from_i32_trunc`, `usize_from_isize_bits`,
+  `isize_from_usize_bits`.
 
 The SIMD types are `V128`, `I8x16`, `U8x16`, `I16x8`, `U16x8`, `I32x4`,
 `U32x4`, `I64x2`, `U64x2`, `F16x8`, `F32x4`, and `F64x2`. Their lowercase
@@ -621,16 +650,36 @@ The tag occupies one scalar word. The payload layout is the maximum of the
 variant layouts. An enum or struct may have at most 256 fields in a single
 form, and its complete inline representation may not exceed 256 scalar words.
 
-**Thin single-value newtype enums.** When an enum has exactly one tuple variant
-carrying a single payload field (`enum Ptr<T> { Ptr(T) }`, with or without
-`opaque`), it carries no discriminant tag word and no extra allocation. At
-compile time it remains a distinct nominal type (`Ptr<U64>` is neither `U64` nor
-`Ptr<I64>`), and recursive cycles through thin newtypes are rejected. After type
-checking, the compiler erases the wrapper to its underlying representation `T`,
-so wrapping and `match`-unwrapping compile to zero runtime overhead. A thin
-newtype whose underlying representation is a scalar is eligible for `pub fn`,
-`export fn`, `extern fn`, and `freestanding;` units. Named-field single-variant
-enums retain their tagged representation.
+**Thin single-value newtype enums and module-level opacity.** When an enum has
+exactly one tuple variant carrying a single payload field (`enum Ptr<t> {
+Ptr(USize) }`, with or without `opaque`), it carries no discriminant tag word
+and no extra storage: its size and alignment match the wrapped payload type,
+and nested transparent single-variant ADTs accumulate zero representation
+overhead. At compile time it remains a distinct nominal type (`Ptr<U64>` is
+neither `USize` nor `Ptr<I64>`), supporting phantom generic parameters, and
+recursive value cycles through thin newtypes are rejected. After type checking,
+the compiler erases the wrapper to its underlying representation, so wrapping
+and `match`-unwrapping compile to zero runtime overhead. A thin newtype whose
+underlying representation is a scalar is eligible for `pub fn`, `export fn`,
+`extern fn`, and `freestanding;` units. Named-field single-variant enums retain
+their tagged representation unless annotated `#repr(transparent)`.
+
+When a single-variant enum or struct is declared `pub opaque`, **both
+construction and payload extraction** (qualified/unqualified constructors,
+`match` / `is` destructuring patterns, field access, generic instantiations
+`Type::<T>::Variant(...)`, constant evaluation, and casts) are restricted to
+source files belonging to the declaring `--module` identity. Multiple source
+files passed under the same module name share full access; external modules
+may name, store, pass, and return the type only through `pub fn` operations
+exported by the declaring module. See [`docs/native-abi.md`](native-abi.md) for
+the exact ABI and compatibility consequences of transparent ADTs.
+
+**Zero-niche optimization.** A two-variant enum having one unit variant and one
+single-payload tuple variant whose payload carries a non-zero invariant (such
+as `Option<NonNull<T>>`, `Option<fn(...) -> ...>`, or a transparent wrapper
+around a `#non_zero` type) is lowered to a single machine word (`0` = empty
+variant, non-zero = payload). Construction and `match` destructuring execute
+purely in registers with zero allocations and zero runtime calls.
 
 ### 3.5 Aliases, generics, and `Self`
 
@@ -1352,10 +1401,97 @@ The front ends differ in the following constructs and targets.
 | `wasm32-js` (`wasm-js`) ESM target | Not emitted | Accepted (`dew build -Dtarget=wasm-js`) |
 | Function parameters | Up to 6 | Up to 32 (stack spill + target-aware warnings) |
 | RV64 ELF emission (`riscv64`, `riscv64-fp16`) | Accepted | Accepted (RV64IMAFD + RVV 1.0 + Zvfh) |
+| Native memory foundation (`USize`/`ISize`, `I8`/`U16`/`I16`, `#repr`/`#align`/`#non_zero`/`#section`, `unsafe`, raw memory, fn pointers, zero-niche `Option`, atomics, `static`, `-Dos=none -Dprofile=kernel`) | Outside bootstrap grammar | Accepted |
 
 Both compilers require positional calls for free functions. Concrete inherent
 methods are implemented in the Goose bootstrap. Array member operations such
 as `values.push(value)` are available in both compilers.
+
+## 14. Native memory, `unsafe`, atomics, and bare-metal kernel profile
+
+The self-hosted compiler extends Dew with explicit, auditable systems
+programming primitives while preserving Dew's checked `Ref<T>` memory model
+and zero-AST SSA architecture. See [`docs/native-abi.md`](native-abi.md) and
+[`docs/memory-model.md`](memory-model.md) for the full ABI and memory model
+specifications.
+
+### 14.1 Native layout attributes and compile-time intrinsics
+
+Struct and enum declarations may carry layout attributes:
+- `#repr(C)` — C-ABI field layout in declaration order with natural alignment
+  and tail padding so `sizeof(T)` is a multiple of `alignof(T)`.
+- `#repr(packed)` — alignment 1 with zero internal or tail padding (field
+  accesses must use unaligned raw memory operations when taking addresses).
+- `#repr(transparent)` — single-non-zero-sized-field ABI transparency.
+- `#align(N)` — raises type or `static` alignment to power-of-two `N` (up to
+  65536; e.g., `#align(4096)` for page tables and slab pages).
+- `#non_zero` — marks a single-field scalar wrapper as carrying a non-zero
+  invariant (enabling zero-niche `Option<T>` lowering; construction requires
+  `unsafe` and rejects compile-time literal `0`).
+- `#section("name")` — places a `static` or `static mut` item into the named
+  ELF section (e.g. `.rodata.boot`, `.bss.page_tables`).
+
+Fixed-size inline arrays `[T; N]` are valid for any fixed-layout element type
+`T` (including `#repr(C)` structs, transparent wrappers, and nested arrays) with
+element stride `strideof::<T>()` and alignment `alignof::<T>()`.
+
+Eight compile-time layout intrinsics fold to constants (`USize` or `Bool`)
+during semantic analysis:
+`sizeof::<T>()`, `alignof::<T>()`, `strideof::<T>()`, `paddingof::<T>()`,
+`offsetof::<T>("field")`, `field_alignof::<T>("field")`,
+`target_pointer_width()`, and `target_is_little_endian()`.
+
+### 14.2 Explicit `unsafe`, raw memory, stack storage, and function pointers
+
+Unsafe operations require either an `unsafe { ... }` block or an `unsafe fn`
+body (enforced uniformly, including inside `freestanding;` and `-Dprofile=kernel`
+units):
+- Typed raw loads/stores: `raw_read::<T>(addr)`, `raw_write::<T>(addr, val)`,
+  `raw_read_unaligned::<T>(addr)`, `raw_write_unaligned::<T>(addr, val)`,
+  `raw_read_volatile::<T>(addr)`, `raw_write_volatile::<T>(addr, val)`.
+- Bulk memory operations: `raw_mem_copy(dst, src, bytes)`,
+  `raw_mem_move(dst, src, bytes)`, `raw_mem_set(dst, byte, bytes)`.
+- Uninitialized / zeroed stack allocations and addresses: `var buf: T = uninit;`,
+  `var buf: T = zeroed;`, `addr_of(binding)` (`USize`), `addr_of_mut(var_binding)`
+  (`USize`, requires `var`).
+- Typed function pointers: `fn(T1, T2) -> R` (and `unsafe fn(...) -> ...`),
+  with zero-niche `Option<fn(...) -> ...>`, indirect calls, and `fn_ptr_addr` /
+  `fn_ptr_from_addr` conversions.
+- Standard library pointer and slice abstractions live in `stdlib/ptr.dew`
+  (`Ptr<T>`, `MutPtr<T>`, `NonNull<T>`), `stdlib/slice.dew` (`Slice<T>`,
+  `MutSlice<T>`), `stdlib/addr.dew` (`PhysAddr`, `VirtAddr`, `PageAddr`,
+  `FrameId`, `DmaAddr`, `UserPtr<T>`, `MmioPtr<T>`, `PerCpuPtr<T>`,
+  `Handle<T>`), `stdlib/atomic.dew`, and `stdlib/alloc_foundation.dew`.
+
+### 14.3 Hardware atomics and fences
+
+Typed atomic intrinsics operate on aligned native addresses with compile-time
+checked memory ordering constants (`ORDER_RELAXED = 0`, `ORDER_ACQUIRE = 1`,
+`ORDER_RELEASE = 2`, `ORDER_ACQ_REL = 3`, `ORDER_SEQ_CST = 4`):
+`atomic_load::<T>(addr, ord)`, `atomic_store::<T>(addr, val, ord)`,
+`atomic_xchg::<T>(addr, val, ord)`, `atomic_fetch_add::<T>(addr, val, ord)`,
+`atomic_fetch_sub::<T>(addr, val, ord)`, `atomic_fetch_and::<T>(addr, val, ord)`,
+`atomic_fetch_or::<T>(addr, val, ord)`, `atomic_fetch_xor::<T>(addr, val, ord)`,
+`atomic_cas::<T>(addr, expected, desired, succ_ord, fail_ord)`,
+`compiler_fence(ord)`, and `memory_fence(ord)`. Invalid orderings (e.g.,
+`Release`/`AcqRel` on load, `Acquire`/`AcqRel` on store, or `fail_ord` stronger
+than `succ_ord` on CAS) are rejected at compile time.
+
+### 14.4 Static items and bare-metal kernel profile
+
+Module-level `[pub] static [mut] NAME: Type = zeroed | uninit | const_expr`
+declarations emit ELF64 `.bss`, `.data`, `.rodata`, or custom `#section("...")`
+symbols with requested `#align(N)`.
+
+Compiling with `-Dos=none -Dprofile=kernel` activates the bare-metal kernel
+profile:
+- Forces freestanding mode (no `dd_*` checked runtime dependencies) and disables
+  auto-SIMD/XMM/YMM register emission (`-Dno_simd=true`).
+- Supports `--emit-obj` object output and `--nostdlib` linking with custom
+  linker scripts (`--link-arg=-Tlinker.ld`).
+- Provides privileged `unsafe` CPU intrinsics (`cpu_pause`, `cpu_halt`,
+  `irq_disable`, `irq_enable`, `port_in8/16/32`, `port_out8/16/32`, `read_cr2`,
+  `read_cr3`, `write_cr3`, `invlpg`, `rdmsr`, `wrmsr`).
 
 The exact-record, callback, conditional-native, and executable-code forms are
 low-level Stage 0 facilities, not evidence for traits, source imports,
@@ -1363,6 +1499,8 @@ namespaces, closures, or derives. The implementation has no such inference.
 
 [Executable aggregate and pattern fixture](../fixtures/reference.dew),
 [generic function fixture](../fixtures/generic-functions.dew),
-[generic type fixture](../fixtures/generic-types.dew), and
+[generic type fixture](../fixtures/generic-types.dew),
+[native ABI specification](native-abi.md),
+[memory model specification](memory-model.md), and
 [runtime platform contract](runtime-platform.md) provide implementation
 examples for this specification.

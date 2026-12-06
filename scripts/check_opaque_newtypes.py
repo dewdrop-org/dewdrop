@@ -71,6 +71,18 @@ pub fn make_named_token(v: U32) -> Token {
     Token::Named::{ code: v }
 }
 
+pub fn read_secret(s: Secret) -> U32 {
+    s.value
+}
+
+pub fn read_token(t: Token) -> U32 {
+    match t {
+        Empty => 0u32
+        Num(n) => n
+        Named { code } => code
+    }
+}
+
 pub fn unwrap_ptr<T>(p: Ptr<T>) -> T {
     match p {
         Ptr(v) => v
@@ -115,18 +127,10 @@ pub fn main() -> U32 {
     let t = make_token(5u32)
     let tn = make_named_token(7u32)
     let g = guard_ptr(p)
-    let tv = match t {
-        Empty => 0u32
-        Num(n) => n
-        Named { code } => code
-    }
-    let tnv = match tn {
-        Empty => 0u32
-        Num(n) => n
-        Named { code } => code
-    }
+    let tv = read_token(t)
+    let tnv = read_token(tn)
     let h = helper_construct(1u32)
-    if s.value + g + tv + tnv == 42u32 && h == 2u32 { 42u32 } else { 1u32 }
+    if read_secret(s) + g + tv + tnv == 42u32 && h == 2u32 { 42u32 } else { 1u32 }
 }
 """,
         encoding="utf-8",
@@ -158,6 +162,13 @@ pub fn main() -> U32 {
         "enum_named_variant": "pub fn main() -> U32 { let t = Token::Named::{ code: 1u32 }; match t { Named { code } => code; _ => 0u32 } }\n",
         "newtype_qualified": "pub fn main() -> U32 { let p = Ptr::Ptr(1u32); match p { Ptr(v) => v } }\n",
         "newtype_unqualified": "pub fn main() -> U32 { let p: Ptr<U32> = Ptr(1u32); match p { Ptr(v) => v } }\n",
+        "extract_newtype_match": "pub fn main() -> U32 { let p = make_ptr(1u32); match p { Ptr(v) => v } }\n",
+        "extract_newtype_qualified": "pub fn main() -> U32 { let p = make_ptr(1u32); match p { Ptr::Ptr(v) => v } }\n",
+        "extract_newtype_is": "pub fn main() -> U32 { let p = make_ptr(1u32); if p is Ptr(v) { v } else { 0u32 } }\n",
+        "extract_newtype_generic": "fn steal<T>(p: Ptr<T>) -> T { match p { Ptr(v) => v } }\npub fn main() -> U32 { steal(make_ptr(1u32)) }\n",
+        "extract_enum_match": "pub fn main() -> U32 { let t = make_token(1u32); match t { Empty => 0u32; Num(v) => v; Named { code } => code } }\n",
+        "extract_struct_field": "pub fn main() -> U32 { let s = make_secret(1u32); s.value }\n",
+        "extract_struct_pattern": "pub fn main() -> U32 { let s = make_secret(1u32); match s { Secret { value } => value } }\n",
     }
     for name, src in bad_cases.items():
         bad_file = mod_dir / f"bad_{name}.dew"
@@ -215,10 +226,7 @@ pub fn unwrap_handle(h: Handle) -> U32 {
         """
 test "opaque across dew.json packages via factory" {
     let h = make_handle(42u32)
-    let v = match h {
-        Handle(x) => x
-    }
-    assert(v == 42u32 && unwrap_handle(h) == 42u32)
+    assert(unwrap_handle(h) == 42u32)
 }
 
 pub fn main() -> U32 {

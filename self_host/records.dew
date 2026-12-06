@@ -104,7 +104,35 @@ fn is_single_value_enum(module: Words, shape: U32) -> Bool {
 }
 
 fn is_newtype(module: Words, ty: U32) -> Bool {
-    nominal_type(ty) && module[ty - 16384 + 10] != 0
+    nominal_type(ty) && module[ty - 16384 + 10] != 0 && !shape_is_niche_zero(module, ty - 16384)
+}
+
+fn is_niche_zero_type(module: Words, ty: U32) -> Bool {
+    nominal_type(ty) && shape_is_niche_zero(module, ty - 16384)
+}
+
+recursive fn type_has_zero_niche(module: Words, ty: U32) -> Bool {
+    if fnptr_type(ty) { return true; }
+    if nominal_type(ty) {
+        let shape = ty - 16384;
+        if is_single_value_enum(module, shape) {
+            if shape_is_non_zero(module, type_family(module, shape)) { return true; }
+            return type_has_zero_niche(module, newtype_inner(module, ty));
+        }
+    }
+    false
+}
+
+fn niche_zero_empty_tag(module: Words, shape: U32) -> U32 {
+    let v0 = module[shape + 8];
+    if module[v0 + 2] == 0 { return module[v0 + 5]; }
+    module[module[v0 + 4] + 5]
+}
+
+fn niche_zero_payload_type(module: Words, shape: U32) -> U32 {
+    let v0 = module[shape + 8];
+    let vp = if module[v0 + 2] == 1 { v0 } else { module[v0 + 4] };
+    module[vp + 6 + 2]
 }
 
 fn repr_type(module: Words, ty: U32) -> U32 {
@@ -205,6 +233,7 @@ fn field_layout(module: Words, fields: U32, count: U32, start: U32, nesting: U32
     var field = fields;
     let end = fields + count * 4;
     let context = u32_pair(module[shape + 20], module[shape + 19]);
+    let is_native = shape_has_native_attr(module, shape);
     while field < end {
         let location = module[field + 2];
         let parsed = resolve_type_range(location, module[field + 3], module, context, 0, module);
@@ -216,7 +245,7 @@ fn field_layout(module: Words, fields: U32, count: U32, start: U32, nesting: U32
             let child = ty - 16384;
             if module[child + 6] == 1 {
                 // A back edge stores one immutable snapshot handle.
-                if is_single_value_enum(module, child) || !variant_cycle(module, shape, child) {
+                if is_native || is_single_value_enum(module, child) || !variant_cycle(module, shape, child) {
                     return expression_error(location);
                 }
                 module[shape + 16] = 1;
@@ -234,20 +263,26 @@ fn field_layout(module: Words, fields: U32, count: U32, start: U32, nesting: U32
                 let eff = repr_type(module, ty);
                 if inline_aggregate(eff) {
                     if module[child + 16] != 0 { module[shape + 16] = 1; }
+                    if (module[child + 15] & 131072u32) != 0 { module[shape + 15] = module[shape + 15] | 131072u32; }
                     width = aggregate_words(module, eff);
-                } else if integer_type(eff) || float_type(eff) || eff == 5 || eff == 10 || array_reference(eff) {
+                } else if integer_type(eff) || float_type(eff) || eff == 5 || eff == 10 || array_reference(eff) || fnptr_type(eff) {
                     width = if is_wide(eff) { 2u32 } else { 1u32 };
                 } else { return expression_error(location); }
             }
         } else if inline_aggregate(ty) {
             width = aggregate_words(module, ty);
-        } else if integer_type(ty) || float_type(ty) || ty == 5 || array_reference(ty) {
+        } else if integer_type(ty) || float_type(ty) || ty == 5 || ty == 10 || array_reference(ty) || fnptr_type(ty) {
             width = if is_wide(ty) { 2u32 } else { 1u32 };
+        } else if fixed_bytes(ty) || fixed_array(ty) || inline_array_type(ty) {
+            // Fixed inline array field marks this struct as native-layout.
+            module[shape + 15] = module[shape + 15] | 131072u32;
+            width = 0;
         } else { return expression_error(location); }
-        if words + width > 256 { return expression_error(location); }
+        let native_now = is_native || (module[shape + 15] & 131072u32) != 0;
+        if !native_now && words + width > 256 { return expression_error(location); }
         module[field + 2] = ty;
         module[field + 3] = slot;
-        words = words + width;
+        words = if native_now && words + width > 256 { 256u32 } else { words + width };
         field = field + 4;
     }
     u32_pair(words, 0)
@@ -284,6 +319,9 @@ recursive fn layout_shape(module: Words, shape: U32, nesting: U32) -> U32 {
             if child_depth + 1 > module[shape + 14] { module[shape + 14] = child_depth + 1; }
         }
         let repr = repr_type(module, inner);
+        if shape_is_non_zero(module, type_family(module, shape)) && !integer_type(repr) {
+            return location + 1;
+        }
         module[variant + 6 + 2] = inner;
         module[variant + 6 + 3] = 0;
         module[shape + 10] = repr;
@@ -310,10 +348,40 @@ recursive fn layout_shape(module: Words, shape: U32, nesting: U32) -> U32 {
             variant = module[variant + 4];
             remaining = remaining - 1;
         }
+        // Zero-niche optimization: 2-variant enum with one unit variant and one
+        // 1-field tuple variant whose payload carries a zero niche (NonNull<T>, fn ptr).
+        if count == 2 {
+            let v0 = fields;
+            let v1 = module[v0 + 4];
+            var vp = 0u32;
+            if module[v0 + 2] == 0 && module[v1 + 2] == 1 && module[v1 + 3] == 1 { vp = v1; }
+            else if module[v1 + 2] == 0 && module[v0 + 2] == 1 && module[v0 + 3] == 1 { vp = v0; }
+            if vp != 0 {
+                let pty = module[vp + 6 + 2];
+                if type_has_zero_niche(module, pty) {
+                    let prepr = repr_type(module, pty);
+                    if !inline_aggregate(prepr) {
+                        module[shape + 15] = module[shape + 15] | 65536u32;
+                        module[shape + 10] = prepr;
+                        module[shape + 9] = 0;
+                        module[vp + 6 + 3] = 0;
+                        module[shape + 11] = 0;
+                        module[shape + 6] = 2;
+                        module[module_info(module) + 51] = 1;
+                        return 0;
+                    }
+                }
+            }
+        }
     }
     module[shape + 9] = words;
     module[shape + 11] = 0;
     module[shape + 6] = 2;
+    if shape_has_native_attr(module, shape) {
+        if ensure_native_shape_layout(module, shape, 0) == 0 {
+            return module[shape] + 1;
+        }
+    }
     0
 }
 
@@ -1012,6 +1080,7 @@ fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U
     let field = record_field(module, tape, record_id, name);
     if field == 0 { return 0; }
     let shape = tape[record_id + 6] - 16384;
+    if !opaque_constructible(module, shape, u32_low(name)) { return 0; }
     if writing && !prepare_field_write(module, tape, record_id, caller) { return 0; }
     let cross_block = tape[3] > record_id;
     let after_call = tape[2] > record_id;

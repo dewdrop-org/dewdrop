@@ -1,0 +1,1104 @@
+// Native systems allocators and intrusive kernel data structures.
+// All seven structures operate strictly on caller-provided backing memory:
+// zero global heap, zero hidden runtime allocations, freestanding/kernel safe.
+// Requires stdlib/ptr.dew and stdlib/addr.dew.
+
+// ============================================================================
+// 1. BumpAllocator
+// ============================================================================
+
+#repr(C)
+pub struct BumpAllocator {
+    base: USize
+    cap: USize
+    offset: USize
+}
+
+pub fn bump_init(alloc: MutPtr<BumpAllocator>, backing: MutPtr<U8>, bytes: USize) -> Unit {
+    unsafe {
+        raw_write::<USize>(mut_ptr_addr(alloc) + offsetof::<BumpAllocator>("base"), mut_ptr_addr(backing))
+        raw_write::<USize>(mut_ptr_addr(alloc) + offsetof::<BumpAllocator>("cap"), bytes)
+        raw_write::<USize>(mut_ptr_addr(alloc) + offsetof::<BumpAllocator>("offset"), 0usize)
+    }
+}
+
+pub fn bump_used(alloc: Ptr<BumpAllocator>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(alloc) + offsetof::<BumpAllocator>("offset")) }
+}
+
+pub fn bump_remaining(alloc: Ptr<BumpAllocator>) -> USize {
+    let cap = unsafe { raw_read::<USize>(ptr_addr(alloc) + offsetof::<BumpAllocator>("cap")) }
+    let used = bump_used(alloc)
+    cap - used
+}
+
+pub fn bump_reset(alloc: MutPtr<BumpAllocator>) -> Unit {
+    unsafe { raw_write::<USize>(mut_ptr_addr(alloc) + offsetof::<BumpAllocator>("offset"), 0usize) }
+}
+
+pub fn bump_alloc(alloc: MutPtr<BumpAllocator>, size: USize, align: USize) -> Option<NonNull<U8>> {
+    if align == 0usize || (align & (align - 1usize)) != 0usize { return Option::None; }
+    let a = mut_ptr_addr(alloc)
+    let base = unsafe { raw_read::<USize>(a + offsetof::<BumpAllocator>("base")) }
+    let cap = unsafe { raw_read::<USize>(a + offsetof::<BumpAllocator>("cap")) }
+    let cur = unsafe { raw_read::<USize>(a + offsetof::<BumpAllocator>("offset")) }
+    let mask = align - 1usize
+    let cur_addr = base + cur
+    if cur_addr > (0usize - 1usize) - mask { return Option::None; }
+    let aligned_addr = (cur_addr + mask) & (0usize - align)
+    let start_off = aligned_addr - base
+    if size > cap || start_off > cap - size { return Option::None; }
+    let next_off = start_off + size
+    unsafe { raw_write::<USize>(a + offsetof::<BumpAllocator>("offset"), next_off) }
+    non_null_from_addr::<U8>(aligned_addr)
+}
+
+pub fn bump_alloc_typed<t>(alloc: MutPtr<BumpAllocator>) -> Option<NonNull<t>> {
+    let raw = bump_alloc(alloc, sizeof::<t>(), alignof::<t>())
+    match raw {
+        Option::None => Option::None
+        Option::Some(nn) => Option::Some(non_null_cast::<U8, t>(nn))
+    }
+}
+
+// ============================================================================
+// 2. ObjectPool<T> (fixed-size intrusive free-list object pool)
+// ============================================================================
+
+#repr(C)
+pub struct ObjectPool<t> {
+    base: USize
+    slot_stride: USize
+    capacity: USize
+    free_count: USize
+    free_head: Option<NonNull<U8>>
+}
+
+pub fn pool_slot_stride<t>() -> USize {
+    let s = strideof::<t>()
+    let ptr_sz = sizeof::<USize>()
+    let al = if alignof::<t>() > alignof::<USize>() { alignof::<t>() } else { alignof::<USize>() }
+    let min_sz = if s > ptr_sz { s } else { ptr_sz }
+    (min_sz + al - 1usize) & (0usize - al)
+}
+
+pub unsafe fn pool_init<t>(pool: MutPtr<ObjectPool<t>>, backing: MutPtr<U8>, backing_bytes: USize) -> USize {
+    let stride = pool_slot_stride::<t>()
+    let al = if alignof::<t>() > alignof::<USize>() { alignof::<t>() } else { alignof::<USize>() }
+    let raw_base = mut_ptr_addr(backing)
+    let aligned_base = (raw_base + al - 1usize) & (0usize - al)
+    let lead = aligned_base - raw_base
+    let avail_bytes = if lead >= backing_bytes { 0usize } else { backing_bytes - lead }
+    let cap = avail_bytes / stride
+    var head: Option<NonNull<U8>> = Option::None
+    var i = cap
+    while i > 0usize {
+        i = i - 1usize
+        let slot_addr = aligned_base + i * stride
+        unsafe { raw_write::<Option<NonNull<U8>>>(slot_addr, head) }
+        head = non_null_from_addr::<U8>(slot_addr)
+    }
+    let pa = mut_ptr_addr(pool)
+    unsafe {
+        raw_write::<USize>(pa + offsetof::<ObjectPool<t>>("base"), aligned_base)
+        raw_write::<USize>(pa + offsetof::<ObjectPool<t>>("slot_stride"), stride)
+        raw_write::<USize>(pa + offsetof::<ObjectPool<t>>("capacity"), cap)
+        raw_write::<USize>(pa + offsetof::<ObjectPool<t>>("free_count"), cap)
+        raw_write::<Option<NonNull<U8>>>(pa + offsetof::<ObjectPool<t>>("free_head"), head)
+    }
+    cap
+}
+
+pub fn pool_available<t>(pool: Ptr<ObjectPool<t>>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(pool) + offsetof::<ObjectPool<t>>("free_count")) }
+}
+
+pub fn pool_capacity<t>(pool: Ptr<ObjectPool<t>>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(pool) + offsetof::<ObjectPool<t>>("capacity")) }
+}
+
+pub fn pool_alloc<t>(pool: MutPtr<ObjectPool<t>>) -> Option<NonNull<t>> {
+    let pa = mut_ptr_addr(pool)
+    let head = unsafe { raw_read::<Option<NonNull<U8>>>(pa + offsetof::<ObjectPool<t>>("free_head")) }
+    match head {
+        Option::None => Option::None
+        Option::Some(slot) => {
+            let slot_addr = non_null_addr(slot)
+            let next = unsafe { raw_read::<Option<NonNull<U8>>>(slot_addr) }
+            let fc = unsafe { raw_read::<USize>(pa + offsetof::<ObjectPool<t>>("free_count")) }
+            unsafe {
+                raw_write::<Option<NonNull<U8>>>(pa + offsetof::<ObjectPool<t>>("free_head"), next)
+                raw_write::<USize>(pa + offsetof::<ObjectPool<t>>("free_count"), fc - 1usize)
+            }
+            Option::Some(non_null_cast::<U8, t>(slot))
+        }
+    }
+}
+
+pub unsafe fn pool_free<t>(pool: MutPtr<ObjectPool<t>>, item: NonNull<t>) -> Bool {
+    let pa = mut_ptr_addr(pool)
+    let base = unsafe { raw_read::<USize>(pa + offsetof::<ObjectPool<t>>("base")) }
+    let stride = unsafe { raw_read::<USize>(pa + offsetof::<ObjectPool<t>>("slot_stride")) }
+    let cap = unsafe { raw_read::<USize>(pa + offsetof::<ObjectPool<t>>("capacity")) }
+    let fc = unsafe { raw_read::<USize>(pa + offsetof::<ObjectPool<t>>("free_count")) }
+    let addr = non_null_addr(item)
+    if addr < base { return false; }
+    let rel = addr - base
+    if rel >= cap * stride || (rel % stride) != 0usize || fc >= cap { return false; }
+    let head = unsafe { raw_read::<Option<NonNull<U8>>>(pa + offsetof::<ObjectPool<t>>("free_head")) }
+    unsafe {
+        raw_write::<Option<NonNull<U8>>>(addr, head)
+        raw_write::<Option<NonNull<U8>>>(pa + offsetof::<ObjectPool<t>>("free_head"), Option::Some(non_null_cast::<t, U8>(item)))
+        raw_write::<USize>(pa + offsetof::<ObjectPool<t>>("free_count"), fc + 1usize)
+    }
+    true
+}
+
+// ============================================================================
+// 3. FrameBitmapAllocator (physical frame allocator simulation)
+// ============================================================================
+
+#repr(C)
+pub struct FrameBitmapAllocator {
+    bitmap: MutPtr<U64>
+        word_count: USize
+    base_frame: U64
+    total_frames: USize
+    free_frames: USize
+}
+
+pub unsafe fn frame_alloc_init(
+    alloc: MutPtr<FrameBitmapAllocator>,
+    bitmap: MutPtr<U64>,
+    bitmap_words: USize,
+    base_frame: U64,
+    total_frames: USize,
+) -> Bool {
+    let needed = (total_frames + 63usize) / 64usize
+    if needed > bitmap_words { return false; }
+    unsafe {
+        ptr_write_bytes::<U64>(bitmap, 0u8, needed)
+        let a = mut_ptr_addr(alloc)
+        raw_write::<MutPtr<U64>>(a + offsetof::<FrameBitmapAllocator>("bitmap"), bitmap)
+        raw_write::<USize>(a + offsetof::<FrameBitmapAllocator>("word_count"), needed)
+        raw_write::<U64>(a + offsetof::<FrameBitmapAllocator>("base_frame"), base_frame)
+        raw_write::<USize>(a + offsetof::<FrameBitmapAllocator>("total_frames"), total_frames)
+        raw_write::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames"), total_frames)
+    }
+    true
+}
+
+pub fn frame_free_count(alloc: Ptr<FrameBitmapAllocator>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(alloc) + offsetof::<FrameBitmapAllocator>("free_frames")) }
+}
+
+pub fn frame_is_allocated(alloc: Ptr<FrameBitmapAllocator>, id: FrameId) -> Bool {
+    let a = ptr_addr(alloc)
+    let base = unsafe { raw_read::<U64>(a + offsetof::<FrameBitmapAllocator>("base_frame")) }
+    let total = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("total_frames")) }
+    let raw = frame_id_raw(id)
+    if raw < base { return false; }
+    let idx = usize_from_u64(raw - base)
+    if idx >= total { return false; }
+    let bm = unsafe { raw_read::<MutPtr<U64>>(a + offsetof::<FrameBitmapAllocator>("bitmap")) }
+    let word = unsafe { mut_ptr_read(mut_ptr_add(bm, idx >> 6usize)) }
+    let bit = u64_from_usize(idx & 63usize)
+    ((word >> bit) & 1u64) != 0u64
+}
+
+pub unsafe fn frame_try_alloc(alloc: MutPtr<FrameBitmapAllocator>, out: MutPtr<FrameId>) -> Bool {
+    let a = mut_ptr_addr(alloc)
+    let ff = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames")) }
+    if ff == 0usize { return false; }
+    let words = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("word_count")) }
+    let total = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("total_frames")) }
+    let base = unsafe { raw_read::<U64>(a + offsetof::<FrameBitmapAllocator>("base_frame")) }
+    let bm = unsafe { raw_read::<MutPtr<U64>>(a + offsetof::<FrameBitmapAllocator>("bitmap")) }
+    var wi = 0usize
+    while wi < words {
+        let wp = unsafe { mut_ptr_add(bm, wi) }
+        let w = unsafe { mut_ptr_read(wp) }
+        if w != 0xFFFFFFFFFFFFFFFFu64 {
+            var b = 0u64
+            while b < 64u64 {
+                if ((w >> b) & 1u64) == 0u64 {
+                    let idx = (wi << 6usize) + usize_from_u64(b)
+                    if idx >= total { return false; }
+                    unsafe {
+                        mut_ptr_write(wp, w | (1u64 << b))
+                        raw_write::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames"), ff - 1usize)
+                        mut_ptr_write(out, frame_id_new(base + u64_from_usize(idx)))
+                    }
+                    return true
+                }
+                b = b + 1u64
+            }
+        }
+        wi = wi + 1usize
+    }
+    false
+}
+
+pub fn frame_alloc(alloc: MutPtr<FrameBitmapAllocator>) -> Option<FrameId> {
+    let a = mut_ptr_addr(alloc)
+    let ff = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames")) }
+    if ff == 0usize { return Option::None; }
+    let words = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("word_count")) }
+    let total = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("total_frames")) }
+    let base = unsafe { raw_read::<U64>(a + offsetof::<FrameBitmapAllocator>("base_frame")) }
+    let bm = unsafe { raw_read::<MutPtr<U64>>(a + offsetof::<FrameBitmapAllocator>("bitmap")) }
+    var wi = 0usize
+    while wi < words {
+        let wp = unsafe { mut_ptr_add(bm, wi) }
+        let w = unsafe { mut_ptr_read(wp) }
+        if w != 0xFFFFFFFFFFFFFFFFu64 {
+            var b = 0u64
+            while b < 64u64 {
+                if ((w >> b) & 1u64) == 0u64 {
+                    let idx = (wi << 6usize) + usize_from_u64(b)
+                    if idx >= total { return Option::None; }
+                    unsafe {
+                        mut_ptr_write(wp, w | (1u64 << b))
+                        raw_write::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames"), ff - 1usize)
+                    }
+                    return Option::Some(frame_id_new(base + u64_from_usize(idx)))
+                }
+                b = b + 1u64
+            }
+        }
+        wi = wi + 1usize
+    }
+    Option::None
+}
+
+pub fn frame_alloc_contiguous(alloc: MutPtr<FrameBitmapAllocator>, count: USize) -> Option<FrameId> {
+    if count == 0usize { return Option::None; }
+    let a = mut_ptr_addr(alloc)
+    let ff = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames")) }
+    if ff < count { return Option::None; }
+    let total = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("total_frames")) }
+    let base = unsafe { raw_read::<U64>(a + offsetof::<FrameBitmapAllocator>("base_frame")) }
+    let bm = unsafe { raw_read::<MutPtr<U64>>(a + offsetof::<FrameBitmapAllocator>("bitmap")) }
+    var run_start = 0usize
+    var run_len = 0usize
+    var idx = 0usize
+    while idx < total {
+        let w = unsafe { mut_ptr_read(mut_ptr_add(bm, idx >> 6usize)) }
+        let bit = u64_from_usize(idx & 63usize)
+        if ((w >> bit) & 1u64) == 0u64 {
+            if run_len == 0usize { run_start = idx }
+            run_len = run_len + 1usize
+            if run_len == count {
+                var k = 0usize
+                while k < count {
+                    let pos = run_start + k
+                    let wp = unsafe { mut_ptr_add(bm, pos >> 6usize) }
+                    let cur = unsafe { mut_ptr_read(wp) }
+                    unsafe { mut_ptr_write(wp, cur | (1u64 << u64_from_usize(pos & 63usize))) }
+                    k = k + 1usize
+                }
+                unsafe { raw_write::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames"), ff - count) }
+                return Option::Some(frame_id_new(base + u64_from_usize(run_start)))
+            }
+        } else {
+            run_len = 0usize
+        }
+        idx = idx + 1usize
+    }
+    Option::None
+}
+
+pub fn frame_free(alloc: MutPtr<FrameBitmapAllocator>, id: FrameId) -> Bool {
+    let a = mut_ptr_addr(alloc)
+    let base = unsafe { raw_read::<U64>(a + offsetof::<FrameBitmapAllocator>("base_frame")) }
+    let total = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("total_frames")) }
+    let raw = frame_id_raw(id)
+    if raw < base { return false; }
+    let idx = usize_from_u64(raw - base)
+    if idx >= total { return false; }
+    let bm = unsafe { raw_read::<MutPtr<U64>>(a + offsetof::<FrameBitmapAllocator>("bitmap")) }
+    let wp = unsafe { mut_ptr_add(bm, idx >> 6usize) }
+    let w = unsafe { mut_ptr_read(wp) }
+    let mask = 1u64 << u64_from_usize(idx & 63usize)
+    if (w & mask) == 0u64 { return false; } // double free detected!
+    let ff = unsafe { raw_read::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames")) }
+    unsafe {
+        mut_ptr_write(wp, w & (mask ^ 0xFFFFFFFFFFFFFFFFu64))
+        raw_write::<USize>(a + offsetof::<FrameBitmapAllocator>("free_frames"), ff + 1usize)
+    }
+    true
+}
+
+// ============================================================================
+// 4. IntrusiveList (doubly-linked list using 1-word Option<NonNull<ListNode>>)
+// ============================================================================
+
+#repr(C)
+pub struct ListNode {
+    prev: Option<NonNull<ListNode>>
+        next: Option<NonNull<ListNode>>
+}
+
+#repr(C)
+pub struct IntrusiveList {
+    head: Option<NonNull<ListNode>>
+        tail: Option<NonNull<ListNode>>
+        len: USize
+}
+
+pub fn list_node_init(node: MutPtr<ListNode>) -> Unit {
+    let na = mut_ptr_addr(node)
+    unsafe {
+        raw_write::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("prev"), Option::None)
+        raw_write::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("next"), Option::None)
+    }
+}
+
+pub fn list_init(list: MutPtr<IntrusiveList>) -> Unit {
+    let la = mut_ptr_addr(list)
+    unsafe {
+        raw_write::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("head"), Option::None)
+        raw_write::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("tail"), Option::None)
+        raw_write::<USize>(la + offsetof::<IntrusiveList>("len"), 0usize)
+    }
+}
+
+pub fn list_len(list: Ptr<IntrusiveList>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(list) + offsetof::<IntrusiveList>("len")) }
+}
+
+pub fn list_is_empty(list: Ptr<IntrusiveList>) -> Bool {
+    list_len(list) == 0usize
+}
+
+pub fn list_head(list: Ptr<IntrusiveList>) -> Option<NonNull<ListNode>> {
+    unsafe { raw_read::<Option<NonNull<ListNode>>>(ptr_addr(list) + offsetof::<IntrusiveList>("head")) }
+}
+
+pub fn list_tail(list: Ptr<IntrusiveList>) -> Option<NonNull<ListNode>> {
+    unsafe { raw_read::<Option<NonNull<ListNode>>>(ptr_addr(list) + offsetof::<IntrusiveList>("tail")) }
+}
+
+pub unsafe fn list_node_next(node: NonNull<ListNode>) -> Option<NonNull<ListNode>> {
+    unsafe { raw_read::<Option<NonNull<ListNode>>>(non_null_addr(node) + offsetof::<ListNode>("next")) }
+}
+
+pub unsafe fn list_node_prev(node: NonNull<ListNode>) -> Option<NonNull<ListNode>> {
+    unsafe { raw_read::<Option<NonNull<ListNode>>>(non_null_addr(node) + offsetof::<ListNode>("prev")) }
+}
+
+pub unsafe fn list_push_front(list: MutPtr<IntrusiveList>, node: NonNull<ListNode>) -> Unit {
+    let la = mut_ptr_addr(list)
+    let na = non_null_addr(node)
+    let old_head = unsafe { raw_read::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("head")) }
+    let len = unsafe { raw_read::<USize>(la + offsetof::<IntrusiveList>("len")) }
+    unsafe {
+        raw_write::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("prev"), Option::None)
+        raw_write::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("next"), old_head)
+    }
+    match old_head {
+        Option::None => {
+            unsafe { raw_write::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("tail"), Option::Some(node)) }
+        }
+        Option::Some(oh) => {
+            unsafe { raw_write::<Option<NonNull<ListNode>>>(non_null_addr(oh) + offsetof::<ListNode>("prev"), Option::Some(node)) }
+        }
+    }
+    unsafe {
+        raw_write::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("head"), Option::Some(node))
+        raw_write::<USize>(la + offsetof::<IntrusiveList>("len"), len + 1usize)
+    }
+}
+
+pub unsafe fn list_push_back(list: MutPtr<IntrusiveList>, node: NonNull<ListNode>) -> Unit {
+    let la = mut_ptr_addr(list)
+    let na = non_null_addr(node)
+    let old_tail = unsafe { raw_read::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("tail")) }
+    let len = unsafe { raw_read::<USize>(la + offsetof::<IntrusiveList>("len")) }
+    unsafe {
+        raw_write::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("prev"), old_tail)
+        raw_write::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("next"), Option::None)
+    }
+    match old_tail {
+        Option::None => {
+            unsafe { raw_write::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("head"), Option::Some(node)) }
+        }
+        Option::Some(ot) => {
+            unsafe { raw_write::<Option<NonNull<ListNode>>>(non_null_addr(ot) + offsetof::<ListNode>("next"), Option::Some(node)) }
+        }
+    }
+    unsafe {
+        raw_write::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("tail"), Option::Some(node))
+        raw_write::<USize>(la + offsetof::<IntrusiveList>("len"), len + 1usize)
+    }
+}
+
+pub unsafe fn list_remove(list: MutPtr<IntrusiveList>, node: NonNull<ListNode>) -> Unit {
+    let la = mut_ptr_addr(list)
+    let na = non_null_addr(node)
+    let prev = unsafe { raw_read::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("prev")) }
+    let next = unsafe { raw_read::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("next")) }
+    let len = unsafe { raw_read::<USize>(la + offsetof::<IntrusiveList>("len")) }
+    match prev {
+        Option::None => {
+            unsafe { raw_write::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("head"), next) }
+        }
+        Option::Some(p) => {
+            unsafe { raw_write::<Option<NonNull<ListNode>>>(non_null_addr(p) + offsetof::<ListNode>("next"), next) }
+        }
+    }
+    match next {
+        Option::None => {
+            unsafe { raw_write::<Option<NonNull<ListNode>>>(la + offsetof::<IntrusiveList>("tail"), prev) }
+        }
+        Option::Some(n) => {
+            unsafe { raw_write::<Option<NonNull<ListNode>>>(non_null_addr(n) + offsetof::<ListNode>("prev"), prev) }
+        }
+    }
+    unsafe {
+        raw_write::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("prev"), Option::None)
+        raw_write::<Option<NonNull<ListNode>>>(na + offsetof::<ListNode>("next"), Option::None)
+        raw_write::<USize>(la + offsetof::<IntrusiveList>("len"), len - 1usize)
+    }
+}
+
+pub unsafe fn list_pop_front(list: MutPtr<IntrusiveList>) -> Option<NonNull<ListNode>> {
+    let h = list_head(mut_ptr_as_const(list))
+    match h {
+        Option::None => Option::None
+        Option::Some(node) => {
+            unsafe { list_remove(list, node) }
+            Option::Some(node)
+        }
+    }
+}
+
+pub unsafe fn list_pop_back(list: MutPtr<IntrusiveList>) -> Option<NonNull<ListNode>> {
+    let t = list_tail(mut_ptr_as_const(list))
+    match t {
+        Option::None => Option::None
+        Option::Some(node) => {
+            unsafe { list_remove(list, node) }
+            Option::Some(node)
+        }
+    }
+}
+
+// ============================================================================
+// 5. IntrusiveAvlTree (balanced intrusive search tree with invariant verifier)
+// ============================================================================
+
+#repr(C)
+pub struct AvlNode {
+    key: U64
+    left: Option<NonNull<AvlNode>>
+        right: Option<NonNull<AvlNode>>
+        parent: Option<NonNull<AvlNode>>
+        height: I32
+    pad: U32
+}
+
+#repr(C)
+pub struct IntrusiveAvlTree {
+    root: Option<NonNull<AvlNode>>
+        len: USize
+}
+
+pub fn avl_tree_init(tree: MutPtr<IntrusiveAvlTree>) -> Unit {
+    let ta = mut_ptr_addr(tree)
+    unsafe {
+        raw_write::<Option<NonNull<AvlNode>>>(ta + offsetof::<IntrusiveAvlTree>("root"), Option::None)
+        raw_write::<USize>(ta + offsetof::<IntrusiveAvlTree>("len"), 0usize)
+    }
+}
+
+pub fn avl_node_init(node: MutPtr<AvlNode>, key: U64) -> Unit {
+    let na = mut_ptr_addr(node)
+    unsafe {
+        raw_write::<U64>(na + offsetof::<AvlNode>("key"), key)
+        raw_write::<Option<NonNull<AvlNode>>>(na + offsetof::<AvlNode>("left"), Option::None)
+        raw_write::<Option<NonNull<AvlNode>>>(na + offsetof::<AvlNode>("right"), Option::None)
+        raw_write::<Option<NonNull<AvlNode>>>(na + offsetof::<AvlNode>("parent"), Option::None)
+        raw_write::<I32>(na + offsetof::<AvlNode>("height"), 1i32)
+        raw_write::<U32>(na + offsetof::<AvlNode>("pad"), 0u32)
+    }
+}
+
+pub fn avl_len(tree: Ptr<IntrusiveAvlTree>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(tree) + offsetof::<IntrusiveAvlTree>("len")) }
+}
+
+unsafe fn avl_key(n: NonNull<AvlNode>) -> U64 {
+    unsafe { raw_read::<U64>(non_null_addr(n) + offsetof::<AvlNode>("key")) }
+}
+unsafe fn avl_left(n: NonNull<AvlNode>) -> Option<NonNull<AvlNode>> {
+    unsafe { raw_read::<Option<NonNull<AvlNode>>>(non_null_addr(n) + offsetof::<AvlNode>("left")) }
+}
+unsafe fn avl_right(n: NonNull<AvlNode>) -> Option<NonNull<AvlNode>> {
+    unsafe { raw_read::<Option<NonNull<AvlNode>>>(non_null_addr(n) + offsetof::<AvlNode>("right")) }
+}
+unsafe fn avl_parent(n: NonNull<AvlNode>) -> Option<NonNull<AvlNode>> {
+    unsafe { raw_read::<Option<NonNull<AvlNode>>>(non_null_addr(n) + offsetof::<AvlNode>("parent")) }
+}
+unsafe fn avl_set_left(n: NonNull<AvlNode>, c: Option<NonNull<AvlNode>>) -> Unit {
+    unsafe { raw_write::<Option<NonNull<AvlNode>>>(non_null_addr(n) + offsetof::<AvlNode>("left"), c) }
+}
+unsafe fn avl_set_right(n: NonNull<AvlNode>, c: Option<NonNull<AvlNode>>) -> Unit {
+    unsafe { raw_write::<Option<NonNull<AvlNode>>>(non_null_addr(n) + offsetof::<AvlNode>("right"), c) }
+}
+unsafe fn avl_set_parent(n: NonNull<AvlNode>, p: Option<NonNull<AvlNode>>) -> Unit {
+    unsafe { raw_write::<Option<NonNull<AvlNode>>>(non_null_addr(n) + offsetof::<AvlNode>("parent"), p) }
+}
+unsafe fn avl_height_opt(n: Option<NonNull<AvlNode>>) -> I32 {
+    match n {
+        Option::None => 0i32
+        Option::Some(node) => unsafe { raw_read::<I32>(non_null_addr(node) + offsetof::<AvlNode>("height")) }
+    }
+}
+unsafe fn avl_update_height(n: NonNull<AvlNode>) -> Unit {
+    let lh = unsafe { avl_height_opt(avl_left(n)) }
+    let rh = unsafe { avl_height_opt(avl_right(n)) }
+    let h = (if lh > rh { lh } else { rh }) + 1i32
+    unsafe { raw_write::<I32>(non_null_addr(n) + offsetof::<AvlNode>("height"), h) }
+}
+unsafe fn avl_balance_factor(n: NonNull<AvlNode>) -> I32 {
+    unsafe { avl_height_opt(avl_left(n)) - avl_height_opt(avl_right(n)) }
+}
+
+unsafe fn avl_replace_child(tree: MutPtr<IntrusiveAvlTree>, parent: Option<NonNull<AvlNode>>, old: NonNull<AvlNode>, repl: Option<NonNull<AvlNode>>) -> Unit {
+    match parent {
+        Option::None => {
+            unsafe { raw_write::<Option<NonNull<AvlNode>>>(mut_ptr_addr(tree) + offsetof::<IntrusiveAvlTree>("root"), repl) }
+        }
+        Option::Some(p) => {
+            let pl = unsafe { avl_left(p) }
+            let is_left = match pl {
+                Option::Some(ln) => non_null_eq(ln, old)
+                Option::None => false
+            }
+            if is_left { unsafe { avl_set_left(p, repl) } }
+            else { unsafe { avl_set_right(p, repl) } }
+        }
+    }
+    match repl {
+        Option::Some(r) => { unsafe { avl_set_parent(r, parent) }; }
+        Option::None => { let _ = 0u32; }
+    }
+}
+
+unsafe fn avl_rotate_left(tree: MutPtr<IntrusiveAvlTree>, x: NonNull<AvlNode>) -> NonNull<AvlNode> {
+    let y_opt = unsafe { avl_right(x) }
+    let y = match y_opt {
+        Option::Some(n) => n
+        Option::None => return x
+    }
+    let b = unsafe { avl_left(y) }
+    let p = unsafe { avl_parent(x) }
+    unsafe {
+        avl_set_right(x, b)
+        match b {
+            Option::Some(bn) => { avl_set_parent(bn, Option::Some(x)); }
+            Option::None => { let _ = 0u32; }
+        }
+        avl_set_left(y, Option::Some(x))
+        avl_set_parent(x, Option::Some(y))
+        avl_replace_child(tree, p, x, Option::Some(y))
+        avl_update_height(x)
+        avl_update_height(y)
+    }
+    y
+}
+
+unsafe fn avl_rotate_right(tree: MutPtr<IntrusiveAvlTree>, y: NonNull<AvlNode>) -> NonNull<AvlNode> {
+    let x_opt = unsafe { avl_left(y) }
+    let x = match x_opt {
+        Option::Some(n) => n
+        Option::None => return y
+    }
+    let b = unsafe { avl_right(x) }
+    let p = unsafe { avl_parent(y) }
+    unsafe {
+        avl_set_left(y, b)
+        match b {
+            Option::Some(bn) => { avl_set_parent(bn, Option::Some(y)); }
+            Option::None => { let _ = 0u32; }
+        }
+        avl_set_right(x, Option::Some(y))
+        avl_set_parent(y, Option::Some(x))
+        avl_replace_child(tree, p, y, Option::Some(x))
+        avl_update_height(y)
+        avl_update_height(x)
+    }
+    x
+}
+
+unsafe fn avl_rebalance_up(tree: MutPtr<IntrusiveAvlTree>, start: Option<NonNull<AvlNode>>) -> Unit {
+    var cur = start
+    while true {
+        match cur {
+            Option::None => { break; }
+            Option::Some(node) => {
+                unsafe { avl_update_height(node) }
+                let bf = unsafe { avl_balance_factor(node) }
+                var top = node
+                if bf > 1i32 {
+                    let l = unsafe { avl_left(node) }
+                    match l {
+                        Option::Some(ln) => {
+                            if unsafe { avl_balance_factor(ln) } < 0i32 {
+                                let _ = unsafe { avl_rotate_left(tree, ln) }
+                            }
+                            top = unsafe { avl_rotate_right(tree, node) }
+                        }
+                        Option::None => { let _ = 0u32; }
+                    }
+                } else if bf < -1i32 {
+                    let r = unsafe { avl_right(node) }
+                    match r {
+                        Option::Some(rn) => {
+                            if unsafe { avl_balance_factor(rn) } > 0i32 {
+                                let _ = unsafe { avl_rotate_right(tree, rn) }
+                            }
+                            top = unsafe { avl_rotate_left(tree, node) }
+                        }
+                        Option::None => { let _ = 0u32; }
+                    }
+                }
+                cur = unsafe { avl_parent(top) }
+            }
+        }
+    }
+}
+
+pub unsafe fn avl_find(tree: Ptr<IntrusiveAvlTree>, key: U64) -> Option<NonNull<AvlNode>> {
+    var cur = unsafe { raw_read::<Option<NonNull<AvlNode>>>(ptr_addr(tree) + offsetof::<IntrusiveAvlTree>("root")) }
+    while true {
+        let n = match cur {
+            Option::None => return Option::None
+            Option::Some(x) => x
+        }
+        let k = unsafe { avl_key(n) }
+        if key == k { return Option::Some(n); }
+        cur = if key < k { unsafe { avl_left(n) } } else { unsafe { avl_right(n) } }
+    }
+    Option::None
+}
+
+pub unsafe fn avl_insert(tree: MutPtr<IntrusiveAvlTree>, node: NonNull<AvlNode>) -> Bool {
+    let key = unsafe { avl_key(node) }
+    unsafe {
+        avl_set_left(node, Option::None)
+        avl_set_right(node, Option::None)
+        avl_set_parent(node, Option::None)
+        raw_write::<I32>(non_null_addr(node) + offsetof::<AvlNode>("height"), 1i32)
+    }
+    let ta = mut_ptr_addr(tree)
+    let root = unsafe { raw_read::<Option<NonNull<AvlNode>>>(ta + offsetof::<IntrusiveAvlTree>("root")) }
+    let len = unsafe { raw_read::<USize>(ta + offsetof::<IntrusiveAvlTree>("len")) }
+    match root {
+        Option::None => {
+            unsafe {
+                raw_write::<Option<NonNull<AvlNode>>>(ta + offsetof::<IntrusiveAvlTree>("root"), Option::Some(node))
+                raw_write::<USize>(ta + offsetof::<IntrusiveAvlTree>("len"), 1usize)
+            }
+            return true
+        }
+        Option::Some(r) => {
+            var cur = r
+            while true {
+                let ck = unsafe { avl_key(cur) }
+                if key == ck { return false; } // duplicate key
+                if key < ck {
+                    let l = unsafe { avl_left(cur) }
+                    match l {
+                        Option::None => {
+                            unsafe {
+                                avl_set_left(cur, Option::Some(node))
+                                avl_set_parent(node, Option::Some(cur))
+                                raw_write::<USize>(ta + offsetof::<IntrusiveAvlTree>("len"), len + 1usize)
+                                avl_rebalance_up(tree, Option::Some(cur))
+                            }
+                            return true
+                        }
+                        Option::Some(ln) => { cur = ln }
+                    }
+                } else {
+                    let rn_opt = unsafe { avl_right(cur) }
+                    match rn_opt {
+                        Option::None => {
+                            unsafe {
+                                avl_set_right(cur, Option::Some(node))
+                                avl_set_parent(node, Option::Some(cur))
+                                raw_write::<USize>(ta + offsetof::<IntrusiveAvlTree>("len"), len + 1usize)
+                                avl_rebalance_up(tree, Option::Some(cur))
+                            }
+                            return true
+                        }
+                        Option::Some(rn) => { cur = rn }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub unsafe fn avl_remove(tree: MutPtr<IntrusiveAvlTree>, node: NonNull<AvlNode>) -> Unit {
+    let ta = mut_ptr_addr(tree)
+    let len = unsafe { raw_read::<USize>(ta + offsetof::<IntrusiveAvlTree>("len")) }
+    let l = unsafe { avl_left(node) }
+    let r = unsafe { avl_right(node) }
+    let p = unsafe { avl_parent(node) }
+    var rebal = p
+    match l {
+        Option::None => {
+            unsafe { avl_replace_child(tree, p, node, r) }
+        }
+        Option::Some(ln) => {
+            match r {
+                Option::None => {
+                    unsafe { avl_replace_child(tree, p, node, Option::Some(ln)) }
+                }
+                Option::Some(rn) => {
+                    // Find in-order successor (min of right subtree)
+                    var succ = rn
+                    while true {
+                        let sl = unsafe { avl_left(succ) }
+                        match sl {
+                            Option::None => { break; }
+                            Option::Some(next_l) => { succ = next_l }
+                        }
+                    }
+                    let sp = unsafe { avl_parent(succ) }
+                    let sr = unsafe { avl_right(succ) }
+                    if non_null_eq(succ, rn) {
+                        rebal = Option::Some(succ)
+                    } else {
+                        unsafe {
+                            avl_replace_child(tree, sp, succ, sr)
+                            avl_set_right(succ, Option::Some(rn))
+                            avl_set_parent(rn, Option::Some(succ))
+                        }
+                        rebal = sp
+                    }
+                    unsafe {
+                        avl_set_left(succ, Option::Some(ln))
+                        avl_set_parent(ln, Option::Some(succ))
+                        avl_replace_child(tree, p, node, Option::Some(succ))
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        avl_set_left(node, Option::None)
+        avl_set_right(node, Option::None)
+        avl_set_parent(node, Option::None)
+        raw_write::<USize>(ta + offsetof::<IntrusiveAvlTree>("len"), len - 1usize)
+        avl_rebalance_up(tree, rebal)
+    }
+}
+
+// Verify BST ordering, parent links, heights, and AVL balance [-1, 1].
+// Returns subtree node count if valid, or U64::MAX (0xFFFFFFFFFFFFFFFF) on violation.
+unsafe recursive fn avl_verify_sub(
+    node_opt: Option<NonNull<AvlNode>>,
+    expected_parent: Option<NonNull<AvlNode>>,
+    has_min: Bool,
+    min_k: U64,
+    has_max: Bool,
+    max_k: U64,
+) -> U64 {
+    let n = match node_opt {
+        Option::None => return 0u64
+        Option::Some(x) => x
+    }
+    let actual_p = unsafe { avl_parent(n) }
+    let p_ok = match expected_parent {
+        Option::None => match actual_p { Option::None => true; Option::Some(_) => false }
+        Option::Some(ep) => match actual_p { Option::None => false; Option::Some(ap) => non_null_eq(ep, ap) }
+    }
+    if !p_ok { return 0xFFFFFFFFFFFFFFFFu64; }
+    let k = unsafe { avl_key(n) }
+    if has_min && k <= min_k { return 0xFFFFFFFFFFFFFFFFu64; }
+    if has_max && k >= max_k { return 0xFFFFFFFFFFFFFFFFu64; }
+    let l = unsafe { avl_left(n) }
+    let r = unsafe { avl_right(n) }
+    let lc = unsafe { avl_verify_sub(l, Option::Some(n), has_min, min_k, true, k) }
+    if lc == 0xFFFFFFFFFFFFFFFFu64 { return 0xFFFFFFFFFFFFFFFFu64; }
+    let rc = unsafe { avl_verify_sub(r, Option::Some(n), true, k, has_max, max_k) }
+    if rc == 0xFFFFFFFFFFFFFFFFu64 { return 0xFFFFFFFFFFFFFFFFu64; }
+    let lh = unsafe { avl_height_opt(l) }
+    let rh = unsafe { avl_height_opt(r) }
+    let bf = lh - rh
+    if bf < -1i32 || bf > 1i32 { return 0xFFFFFFFFFFFFFFFFu64; }
+    let expected_h = (if lh > rh { lh } else { rh }) + 1i32
+    let actual_h = unsafe { raw_read::<I32>(non_null_addr(n) + offsetof::<AvlNode>("height")) }
+    if actual_h != expected_h { return 0xFFFFFFFFFFFFFFFFu64; }
+    lc + rc + 1u64
+}
+
+pub unsafe fn avl_verify_invariants(tree: Ptr<IntrusiveAvlTree>) -> Bool {
+    let root = unsafe { raw_read::<Option<NonNull<AvlNode>>>(ptr_addr(tree) + offsetof::<IntrusiveAvlTree>("root")) }
+    let len = avl_len(tree)
+    let cnt = unsafe { avl_verify_sub(root, Option::None, false, 0u64, false, 0u64) }
+    cnt == u64_from_usize(len)
+}
+
+// ============================================================================
+// 6. RingBuffer<T> (fixed-capacity circular queue)
+// ============================================================================
+
+#repr(C)
+pub struct RingBuffer<t> {
+    buf: MutPtr<t>
+        cap: USize
+    head: USize
+    tail: USize
+    count: USize
+}
+
+pub unsafe fn ring_init<t>(ring: MutPtr<RingBuffer<t>>, buf: MutPtr<t>, cap: USize) -> Unit {
+    let ra = mut_ptr_addr(ring)
+    unsafe {
+        raw_write::<MutPtr<t>>(ra + offsetof::<RingBuffer<t>>("buf"), buf)
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("cap"), cap)
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("head"), 0usize)
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("tail"), 0usize)
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("count"), 0usize)
+    }
+}
+
+pub fn ring_len<t>(ring: Ptr<RingBuffer<t>>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(ring) + offsetof::<RingBuffer<t>>("count")) }
+}
+
+pub fn ring_is_empty<t>(ring: Ptr<RingBuffer<t>>) -> Bool {
+    ring_len(ring) == 0usize
+}
+
+pub fn ring_is_full<t>(ring: Ptr<RingBuffer<t>>) -> Bool {
+    let ra = ptr_addr(ring)
+    let cnt = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("count")) }
+    let cap = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("cap")) }
+    cnt == cap
+}
+
+pub fn ring_push<t>(ring: MutPtr<RingBuffer<t>>, value: t) -> Bool {
+    let ra = mut_ptr_addr(ring)
+    let cap = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("cap")) }
+    let cnt = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("count")) }
+    if cnt == cap { return false; }
+    let tail = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("tail")) }
+    let buf = unsafe { raw_read::<MutPtr<t>>(ra + offsetof::<RingBuffer<t>>("buf")) }
+    let next_tail = if tail + 1usize == cap { 0usize } else { tail + 1usize }
+    unsafe {
+        mut_ptr_write(mut_ptr_add(buf, tail), value)
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("tail"), next_tail)
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("count"), cnt + 1usize)
+    }
+    true
+}
+
+pub unsafe fn ring_try_pop<t>(ring: MutPtr<RingBuffer<t>>, out: MutPtr<t>) -> Bool {
+    let ra = mut_ptr_addr(ring)
+    let cnt = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("count")) }
+    if cnt == 0usize { return false; }
+    let cap = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("cap")) }
+    let head = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("head")) }
+    let buf = unsafe { raw_read::<MutPtr<t>>(ra + offsetof::<RingBuffer<t>>("buf")) }
+    let val = unsafe { mut_ptr_read(mut_ptr_add(buf, head)) }
+    let next_head = if head + 1usize == cap { 0usize } else { head + 1usize }
+    unsafe {
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("head"), next_head)
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("count"), cnt - 1usize)
+        mut_ptr_write(out, val)
+    }
+    true
+}
+
+pub fn ring_pop<t>(ring: MutPtr<RingBuffer<t>>) -> Option<t> {
+    let ra = mut_ptr_addr(ring)
+    let cnt = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("count")) }
+    if cnt == 0usize { return Option::None; }
+    let cap = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("cap")) }
+    let head = unsafe { raw_read::<USize>(ra + offsetof::<RingBuffer<t>>("head")) }
+    let buf = unsafe { raw_read::<MutPtr<t>>(ra + offsetof::<RingBuffer<t>>("buf")) }
+    let val = unsafe { mut_ptr_read(mut_ptr_add(buf, head)) }
+    let next_head = if head + 1usize == cap { 0usize } else { head + 1usize }
+    unsafe {
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("head"), next_head)
+        raw_write::<USize>(ra + offsetof::<RingBuffer<t>>("count"), cnt - 1usize)
+    }
+    Option::Some(val)
+}
+
+// ============================================================================
+// 7. SlabAllocator<T> (4 KiB page-sized typed slab allocator with reclamation)
+// ============================================================================
+
+#repr(C)
+pub struct SlabHeader {
+    prev: Option<NonNull<SlabHeader>>
+        next: Option<NonNull<SlabHeader>>
+        free_head: Option<NonNull<U8>>
+        in_use: U32
+    capacity: U32
+    slot_stride: USize
+    slots_base: USize
+}
+
+#repr(C)
+#align(4096)
+pub struct SlabPage {
+    bytes: [U8; 4096]
+}
+
+#repr(C)
+pub struct SlabAllocator<t> {
+    head: Option<NonNull<SlabHeader>>
+        page_count: USize
+    allocated_count: USize
+}
+
+pub fn slab_init<t>(slab: MutPtr<SlabAllocator<t>>) -> Unit {
+    let sa = mut_ptr_addr(slab)
+    unsafe {
+        raw_write::<Option<NonNull<SlabHeader>>>(sa + offsetof::<SlabAllocator<t>>("head"), Option::None)
+        raw_write::<USize>(sa + offsetof::<SlabAllocator<t>>("page_count"), 0usize)
+        raw_write::<USize>(sa + offsetof::<SlabAllocator<t>>("allocated_count"), 0usize)
+    }
+}
+
+pub fn slab_allocated_count<t>(slab: Ptr<SlabAllocator<t>>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(slab) + offsetof::<SlabAllocator<t>>("allocated_count")) }
+}
+
+pub fn slab_page_count<t>(slab: Ptr<SlabAllocator<t>>) -> USize {
+    unsafe { raw_read::<USize>(ptr_addr(slab) + offsetof::<SlabAllocator<t>>("page_count")) }
+}
+
+pub unsafe fn slab_add_page<t>(slab: MutPtr<SlabAllocator<t>>, page: MutPtr<SlabPage>) -> U32 {
+    let page_addr = mut_ptr_addr(page)
+    assert((page_addr & 4095usize) == 0usize)
+    let hdr_sz = sizeof::<SlabHeader>()
+    let stride = pool_slot_stride::<t>()
+    let al = if alignof::<t>() > alignof::<USize>() { alignof::<t>() } else { alignof::<USize>() }
+    let slots_base = (page_addr + hdr_sz + al - 1usize) & (0usize - al)
+    let avail = (page_addr + 4096usize) - slots_base
+    let cap = avail / stride
+    var fhead: Option<NonNull<U8>> = Option::None
+    var i = cap
+    while i > 0usize {
+        i = i - 1usize
+        let saddr = slots_base + i * stride
+        unsafe { raw_write::<Option<NonNull<U8>>>(saddr, fhead) }
+        fhead = non_null_from_addr::<U8>(saddr)
+    }
+    let sa = mut_ptr_addr(slab)
+    let old_head = unsafe { raw_read::<Option<NonNull<SlabHeader>>>(sa + offsetof::<SlabAllocator<t>>("head")) }
+    let pages = unsafe { raw_read::<USize>(sa + offsetof::<SlabAllocator<t>>("page_count")) }
+    let hdr_nn = unsafe { non_null_new_unchecked::<SlabHeader>(mut_ptr_from_addr::<SlabHeader>(page_addr)) }
+    unsafe {
+        raw_write::<Option<NonNull<SlabHeader>>>(page_addr + offsetof::<SlabHeader>("prev"), Option::None)
+        raw_write::<Option<NonNull<SlabHeader>>>(page_addr + offsetof::<SlabHeader>("next"), old_head)
+        raw_write::<Option<NonNull<U8>>>(page_addr + offsetof::<SlabHeader>("free_head"), fhead)
+        raw_write::<U32>(page_addr + offsetof::<SlabHeader>("in_use"), 0u32)
+        raw_write::<U32>(page_addr + offsetof::<SlabHeader>("capacity"), u32_from_usize(cap))
+        raw_write::<USize>(page_addr + offsetof::<SlabHeader>("slot_stride"), stride)
+        raw_write::<USize>(page_addr + offsetof::<SlabHeader>("slots_base"), slots_base)
+    }
+    match old_head {
+        Option::Some(oh) => { unsafe { raw_write::<Option<NonNull<SlabHeader>>>(non_null_addr(oh) + offsetof::<SlabHeader>("prev"), Option::Some(hdr_nn)) }; }
+        Option::None => { let _ = 0u32; }
+    }
+    unsafe {
+        raw_write::<Option<NonNull<SlabHeader>>>(sa + offsetof::<SlabAllocator<t>>("head"), Option::Some(hdr_nn))
+        raw_write::<USize>(sa + offsetof::<SlabAllocator<t>>("page_count"), pages + 1usize)
+    }
+    u32_from_usize(cap)
+}
+
+pub fn slab_alloc<t>(slab: MutPtr<SlabAllocator<t>>) -> Option<NonNull<t>> {
+    let sa = mut_ptr_addr(slab)
+    var cur = unsafe { raw_read::<Option<NonNull<SlabHeader>>>(sa + offsetof::<SlabAllocator<t>>("head")) }
+    while true {
+        let hdr = match cur {
+            Option::None => return Option::None
+            Option::Some(h) => h
+        }
+        let ha = non_null_addr(hdr)
+        let fhead = unsafe { raw_read::<Option<NonNull<U8>>>(ha + offsetof::<SlabHeader>("free_head")) }
+        match fhead {
+            Option::Some(slot) => {
+                let slot_addr = non_null_addr(slot)
+                let next_free = unsafe { raw_read::<Option<NonNull<U8>>>(slot_addr) }
+                let used = unsafe { raw_read::<U32>(ha + offsetof::<SlabHeader>("in_use")) }
+                let total_alloc = unsafe { raw_read::<USize>(sa + offsetof::<SlabAllocator<t>>("allocated_count")) }
+                unsafe {
+                    raw_write::<Option<NonNull<U8>>>(ha + offsetof::<SlabHeader>("free_head"), next_free)
+                    raw_write::<U32>(ha + offsetof::<SlabHeader>("in_use"), used + 1u32)
+                    raw_write::<USize>(sa + offsetof::<SlabAllocator<t>>("allocated_count"), total_alloc + 1usize)
+                }
+                return Option::Some(non_null_cast::<U8, t>(slot))
+            }
+            Option::None => {
+                cur = unsafe { raw_read::<Option<NonNull<SlabHeader>>>(ha + offsetof::<SlabHeader>("next")) }
+            }
+        }
+    }
+    Option::None
+}
+
+pub unsafe fn slab_free<t>(slab: MutPtr<SlabAllocator<t>>, item: NonNull<t>) -> Bool {
+    let addr = non_null_addr(item)
+    let page_addr = addr & (0usize - 4096usize)
+    let slots_base = unsafe { raw_read::<USize>(page_addr + offsetof::<SlabHeader>("slots_base")) }
+    let stride = unsafe { raw_read::<USize>(page_addr + offsetof::<SlabHeader>("slot_stride")) }
+    let cap = usize_from_u32(unsafe { raw_read::<U32>(page_addr + offsetof::<SlabHeader>("capacity")) })
+    let used = unsafe { raw_read::<U32>(page_addr + offsetof::<SlabHeader>("in_use")) }
+    if addr < slots_base || used == 0u32 { return false; }
+    let rel = addr - slots_base
+    if rel >= cap * stride || (rel % stride) != 0usize { return false; }
+    let fhead = unsafe { raw_read::<Option<NonNull<U8>>>(page_addr + offsetof::<SlabHeader>("free_head")) }
+    let sa = mut_ptr_addr(slab)
+    let total_alloc = unsafe { raw_read::<USize>(sa + offsetof::<SlabAllocator<t>>("allocated_count")) }
+    unsafe {
+        raw_write::<Option<NonNull<U8>>>(addr, fhead)
+        raw_write::<Option<NonNull<U8>>>(page_addr + offsetof::<SlabHeader>("free_head"), Option::Some(non_null_cast::<t, U8>(item)))
+        raw_write::<U32>(page_addr + offsetof::<SlabHeader>("in_use"), used - 1u32)
+        raw_write::<USize>(sa + offsetof::<SlabAllocator<t>>("allocated_count"), total_alloc - 1usize)
+    }
+    true
+}
+
+// Reclaim and unlink one completely empty slab page back to the caller.
+pub unsafe fn slab_reclaim_empty_page<t>(slab: MutPtr<SlabAllocator<t>>) -> Option<NonNull<SlabPage>> {
+    let sa = mut_ptr_addr(slab)
+    var cur = unsafe { raw_read::<Option<NonNull<SlabHeader>>>(sa + offsetof::<SlabAllocator<t>>("head")) }
+    while true {
+        let hdr = match cur {
+            Option::None => return Option::None
+            Option::Some(h) => h
+        }
+        let ha = non_null_addr(hdr)
+        let used = unsafe { raw_read::<U32>(ha + offsetof::<SlabHeader>("in_use")) }
+        let next = unsafe { raw_read::<Option<NonNull<SlabHeader>>>(ha + offsetof::<SlabHeader>("next")) }
+        if used == 0u32 {
+            let prev = unsafe { raw_read::<Option<NonNull<SlabHeader>>>(ha + offsetof::<SlabHeader>("prev")) }
+            match prev {
+                Option::None => { unsafe { raw_write::<Option<NonNull<SlabHeader>>>(sa + offsetof::<SlabAllocator<t>>("head"), next) }; }
+                Option::Some(p) => { unsafe { raw_write::<Option<NonNull<SlabHeader>>>(non_null_addr(p) + offsetof::<SlabHeader>("next"), next) }; }
+            }
+            match next {
+                Option::Some(n) => { unsafe { raw_write::<Option<NonNull<SlabHeader>>>(non_null_addr(n) + offsetof::<SlabHeader>("prev"), prev) }; }
+                Option::None => { let _ = 0u32; }
+            }
+            let pages = unsafe { raw_read::<USize>(sa + offsetof::<SlabAllocator<t>>("page_count")) }
+            unsafe { raw_write::<USize>(sa + offsetof::<SlabAllocator<t>>("page_count"), pages - 1usize) }
+            return Option::Some(non_null_cast::<SlabHeader, SlabPage>(hdr))
+        }
+        cur = next
+    }
+    Option::None
+}

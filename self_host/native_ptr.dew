@@ -1,0 +1,1347 @@
+// Native pointer primitives, unsafe tracking, stack alloca, typed function
+// pointers, and native/Wasm emission for effectful memory/call opcodes 600..612.
+
+// Effectful native opcodes (all use tape[row + 1] = metadata/flags,
+// tape[row + 2] = OP_ARG_LINK chain of SSA operands, tape[row + 6] = result type):
+//   600: OP_MEM_LOAD      (a = width | (signed<<4) | (volatile<<5) | (unaligned<<6), args = [addr])
+//   601: OP_MEM_STORE     (a = width | (volatile<<5) | (unaligned<<6), args = [addr, val])
+//   602: OP_ATOMIC_LOAD   (a = width | (ord<<4), args = [addr])
+//   603: OP_ATOMIC_STORE  (a = width | (ord<<4), args = [addr, val])
+//   604: OP_ATOMIC_RMW    (a = subop | (width<<4) | (ord<<8), args = [addr, val])
+//   605: OP_ATOMIC_CAS    (a = width | (succ_ord<<4) | (fail_ord<<8), args = [addr, exp, des])
+//   606: OP_FENCE         (a = kind: 0=compiler, 1=acq, 2=rel, 3=acqrel, 4=seqcst, args = [])
+//   607: OP_ALLOCA        (a = descriptor index in module [size, align, zero_init], args = [])
+//   608: OP_ADDR_STATIC   (a = static decl row, args = [])
+//   609: OP_CALL_INDIRECT (a = fnptr_ty, args = [fnptr, arg0, arg1, ...])
+//   610: OP_ADDR_FUNC     (a = fn decl row, args = [])
+//   611: OP_MEM_BULK      (a = 0=copy | 1=move | 2=set, args = [dst, src_or_byte, len])
+//   612: OP_CPU_PRIV      (a = priv op id, args = [...])
+
+fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= 612 }
+
+fn native_call_like_op(op: U32) -> Bool {
+    op == 607 || op == 609 || op == 611 || op == 612
+}
+
+// --- Unsafe context & unsafe fn tracking ---
+
+fn in_unsafe_context(module: Words) -> Bool {
+    module[module_info(module) + 64] != 0
+}
+
+fn record_unsafe_fn(module: Words, row: U32) -> Unit {
+    let info = module_info(module);
+    let entry = module.length;
+    module.push(row);
+    module.push(module[info + 65]);
+    module[info + 65] = entry;
+}
+
+fn is_unsafe_fn(module: Words, row: U32) -> Bool {
+    let target = if specialized_routine(module, row) { module[row + 24] } else { row };
+    var entry = module[module_info(module) + 65];
+    while entry != 0 {
+        if module[entry] == target { return true; }
+        entry = module[entry + 1];
+    }
+    false
+}
+
+fn unsafe_spelling(first: U32, stop: U32) -> Bool {
+    stop - first == 6 && feature_word(u32_pair(first, stop), "unsafe")
+}
+
+// --- Stack OP_ALLOCA descriptors (stored in module, index in tape[row + 1]) ---
+
+fn make_stack_alloca(tape: Words, module: Words, lay: U64, zero_init: Bool) -> U32 {
+    let sz = u32_low(lay);
+    let al = u32_high(lay);
+    let alloc_sz = if sz == 0 { 1u32 } else { sz };
+    let desc = module.length;
+    module.push(alloc_sz);
+    module.push(if al == 0 { 1u32 } else { al });
+    module.push(if zero_init { 1u32 } else { 0u32 });
+    tape[6] = tape[6] | 16384u32;
+    value_node(tape, 607, desc, 0, target_usize_type(module))
+}
+
+// --- Typed function pointers: fn(T1, T2, ...) -> R ---
+
+fn grow_fnptr_index(module: Words, info: U32) -> Unit {
+    let old = module[info + 57];
+    let count = module[info + 58];
+    let cap = module[info + 59];
+    let new_cap = if cap == 0 { 16u32 } else { cap * 2 };
+    let first = module.length;
+    var i = 0u32;
+    while i < count {
+        module.push(module[old + i]);
+        i = i + 1;
+    }
+    append_zero_words(module, new_cap - count);
+    module[info + 57] = first;
+    module[info + 59] = new_cap;
+}
+
+fn intern_fnptr_type(module: Words, ret_ty: U32, cc_flags: U32, params: Words) -> U32 {
+    let info = module_info(module);
+    let total = module[info + 58];
+    let index_base = module[info + 57];
+    let arity = params.length;
+    var i = 0u32;
+    while i < total {
+        let desc = module[index_base + i];
+        if module[desc] == arity && module[desc + 1] == ret_ty && module[desc + 2] == cc_flags {
+            var p = 0u32;
+            var same = true;
+            while p < arity {
+                if module[desc + 3 + p] != params[p] { same = false; break; }
+                p = p + 1;
+            }
+            if same { return TY_FNPTR_BASE + i; }
+        }
+        i = i + 1;
+    }
+    if total >= module[info + 59] { grow_fnptr_index(module, info); }
+    let desc = module.length;
+    module.push(arity);
+    module.push(ret_ty);
+    module.push(cc_flags);
+    var p = 0u32;
+    while p < arity { module.push(params[p]); p = p + 1; }
+    module[module[info + 57] + total] = desc;
+    module[info + 58] = total + 1;
+    TY_FNPTR_BASE + total
+}
+
+fn fnptr_desc(module: Words, ty: U32) -> U32 {
+    module[module[module_info(module) + 57] + (ty - TY_FNPTR_BASE)]
+}
+fn fnptr_arity(module: Words, ty: U32) -> U32 { module[fnptr_desc(module, ty)] }
+fn fnptr_ret(module: Words, ty: U32) -> U32 { module[fnptr_desc(module, ty) + 1] }
+fn fnptr_flags(module: Words, ty: U32) -> U32 { module[fnptr_desc(module, ty) + 2] }
+fn fnptr_param(module: Words, ty: U32, ordinal: U32) -> U32 { module[fnptr_desc(module, ty) + 3 + ordinal] }
+
+fn fnptr_type_range(bounds: U64, module: Words, context: U64, nesting: U32, bindings: Words) -> U64 {
+    let start = u32_low(bounds);
+    let limit = u32_high(bounds);
+    let syntax_only = u32_low(context) == U32_MAX;
+    let open = scan_range(start, limit);
+    if token_tag(open) != 40 { return expression_error(u32_low(open)); }
+    let params_buf: Array<U32> = [];
+    var cursor = u32_high(open);
+    var tok = scan_range(cursor, limit);
+    while token_tag(tok) != 41 {
+        if params_buf.length == 6 { return expression_error(u32_low(tok)); }
+        let pt = resolve_type_range(u32_low(tok), limit, module, context, nesting + 1, bindings);
+        if u32_high(pt) == U32_MAX { return pt; }
+        if !syntax_only {
+            let pty = u32_low(pt);
+            if !exposed_type(repr_type(module, pty)) { return expression_error(u32_low(tok)); }
+            params_buf.push(pty);
+        }
+        let split = scan_range(u32_high(pt), limit);
+        if token_tag(split) == 41 { tok = split; break; }
+        if token_tag(split) != 44 { return expression_error(u32_low(split)); }
+        tok = scan_range(u32_high(split), limit);
+    }
+    let arrow = scan_range(u32_high(tok), limit);
+    if u32_high(arrow) - u32_low(arrow) != 2 || token_tag(arrow) != 45 || source_byte(u32_low(arrow) + 1) != 62 {
+        return expression_error(u32_low(arrow));
+    }
+    let rt = resolve_type_range(u32_high(arrow), limit, module, context, nesting + 1, bindings);
+    if u32_high(rt) == U32_MAX { return rt; }
+    if syntax_only { return u32_pair(7, u32_high(rt)); }
+    let ret_ty = u32_low(rt);
+    if !exposed_type(repr_type(module, ret_ty)) { return expression_error(u32_high(arrow)); }
+    u32_pair(intern_fnptr_type(module, ret_ty, 0, &params_buf), u32_high(rt))
+}
+
+fn fnptr_type_of_decl(module: Words, decl: U32) -> U32 {
+    let arity = module[decl + 2];
+    if arity > 6 { return 0; }
+    let ret_ty = module[decl + 18];
+    if !exposed_type(repr_type(module, ret_ty)) { return 0; }
+    let params_buf: Array<U32> = [];
+    var i = 0u32;
+    while i < arity {
+        let pty = parameter_type(module, decl, i);
+        if !exposed_type(repr_type(module, pty)) { return 0; }
+        params_buf.push(pty);
+        i = i + 1;
+    }
+    let flags = if is_unsafe_fn(module, decl) { 1u32 } else { 0u32 };
+    intern_fnptr_type(module, ret_ty, flags, &params_buf)
+}
+
+// --- Arg-link builders for effectful native opcodes ---
+
+fn effect_args1(tape: Words, a0: U32) -> U32 {
+    tape[6] = tape[6] | 16384u32;
+    value_node(tape, 5, a0, 0, 0)
+}
+
+fn effect_args2(tape: Words, a0: U32, a1: U32) -> U32 {
+    tape[6] = tape[6] | 16384u32;
+    let l1 = value_node(tape, 5, a1, 0, 0);
+    value_node(tape, 5, a0, l1, 0)
+}
+
+fn effect_args3(tape: Words, a0: U32, a1: U32, a2: U32) -> U32 {
+    tape[6] = tape[6] | 16384u32;
+    let l2 = value_node(tape, 5, a2, 0, 0);
+    let l1 = value_node(tape, 5, a1, l2, 0);
+    value_node(tape, 5, a0, l1, 0)
+}
+
+// --- Scalar memory width/signed flags for OP_MEM_LOAD / OP_MEM_STORE ---
+
+fn scalar_mem_flags(module: Words, ty: U32, extra: U32) -> U32 {
+    let eff = repr_type(module, ty);
+    if eff == 10 { return 0; } // Unit: 0-byte no-op
+    if eff == 5 || eff == 6 { return 1u32 | extra; }
+    if eff == 11 { return 1u32 | 16u32 | extra; } // signed 1 byte
+    if eff == 12 { return 2u32 | extra; }
+    if eff == 13 { return 2u32 | 16u32 | extra; } // signed 2 bytes
+    if eff == 1 || eff == 2 || eff == 8 || eff == 18 || eff == 19 { return 4u32 | extra; }
+    if eff == 3 || eff == 4 || eff == 9 || eff == 14 || eff == 15 { return 8u32 | extra; }
+    if fnptr_type(eff) { return (if target_is_64bit(module) { 8u32 } else { 4u32 }) | extra; }
+    if nominal_type(eff) && shape_is_niche_zero(module, eff - 16384) {
+        return (if target_is_64bit(module) { 8u32 } else { 4u32 }) | extra;
+    }
+    U32_MAX
+}
+
+// Lower a typed read of `ty` from `addr` (USize). Supports scalars, transparent
+// newtypes, niche Option<NonNull<T>>, fnptrs, and @repr(C)/packed inline structs.
+recursive fn emit_typed_mem_read(module: Words, tape: Words, caller: U32, addr: U32, ty: U32, extra: U32) -> U32 {
+    let flags = scalar_mem_flags(module, ty, extra);
+    if flags == 0 { return constant_node(tape, ty, 0u64); }
+    if flags != U32_MAX {
+        let raw_ty = repr_type(module, ty);
+        let load_ty = if nominal_type(raw_ty) && shape_is_niche_zero(module, raw_ty - 16384) { target_usize_type(module) } else { raw_ty };
+        let loaded = value_node(tape, 600, flags, effect_args1(tape, addr), load_ty);
+        return rebrand_value(tape, loaded, ty);
+    }
+    let eff = repr_type(module, ty);
+    if nominal_type(eff) && module[eff - 16384 + 3] == 3 {
+        let shape = eff - 16384;
+        let entry = ensure_native_shape_layout(module, shape, 0);
+        if entry == 0 || aggregate_words(module, eff) == 0 { return 0; }
+        let field_extra = if shape_repr_mode(module, shape) == 2 { extra | 64u32 } else { extra };
+        use_runtime(module, caller, 64);
+        let owner = constructor_owner(tape, module, shape);
+        let count = module[shape + 2];
+        let fields = module[shape + 8];
+        let offsets = module[entry + 4];
+        reserve_payload(tape, owner, count);
+        let usize_ty = target_usize_type(module);
+        var i = 0u32;
+        while i < count {
+            let fty = module[fields + i * 4 + 2];
+            let foff = module[offsets + i * 2];
+            let faddr = if foff == 0 { addr } else { lower_operation(tape, 43, addr, constant_node(tape, usize_ty, u32_pair(foff, 0))) };
+            let fval = emit_typed_mem_read(module, tape, caller, faddr, fty, field_extra);
+            if fval == 0 { return 0; }
+            tape[tape[owner + 2] + i * 7 + 1] = fval;
+            i = i + 1;
+        }
+        finish_payload(tape, owner, module, u32_pair(fields, count), caller);
+        return rebrand_value(tape, owner, ty);
+    }
+    0
+}
+
+recursive fn emit_typed_mem_write(module: Words, tape: Words, caller: U32, addr: U32, val: U32, extra: U32) -> Bool {
+    let ty = tape[val + 6];
+    let flags = scalar_mem_flags(module, ty, extra);
+    if flags == 0 { return true; }
+    if flags != U32_MAX {
+        let raw_ty = repr_type(module, ty);
+        let store_ty = if nominal_type(raw_ty) && shape_is_niche_zero(module, raw_ty - 16384) { target_usize_type(module) } else { raw_ty };
+        let raw_val = rebrand_value(tape, val, store_ty);
+        value_node(tape, 601, flags, effect_args2(tape, addr, raw_val), 10);
+        return true;
+    }
+    let eff = repr_type(module, ty);
+    if nominal_type(eff) && module[eff - 16384 + 3] == 3 {
+        let shape = eff - 16384;
+        let entry = ensure_native_shape_layout(module, shape, 0);
+        if entry == 0 { return false; }
+        let field_extra = if shape_repr_mode(module, shape) == 2 { extra | 64u32 } else { extra };
+        let count = module[shape + 2];
+        let fields = module[shape + 8];
+        let offsets = module[entry + 4];
+        let usize_ty = target_usize_type(module);
+        var i = 0u32;
+        while i < count {
+            let f = fields + i * 4;
+            let fty = module[f + 2];
+            let foff = module[offsets + i * 2];
+            let faddr = if foff == 0 { addr } else { lower_operation(tape, 43, addr, constant_node(tape, usize_ty, u32_pair(foff, 0))) };
+            let a = module[f];
+            let b = module[f + 1];
+            let fname = if a > b { u32_pair(b, a) } else { u32_pair(a, b) };
+            let fval = select_field(module, tape, rebrand_value(tape, val, eff), fname, caller, false);
+            if fval == 0 { return false; }
+            if !emit_typed_mem_write(module, tape, caller, faddr, fval, field_extra) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    false
+}
+
+// --- Pointer & memory intrinsic parsing ---
+// Returns intrinsic kind:
+//   1 = raw_read::<T>(addr)
+//   2 = raw_write::<T>(addr, val)
+//   3 = raw_read_unaligned::<T>(addr)
+//   4 = raw_write_unaligned::<T>(addr, val)
+//   5 = raw_read_volatile::<T>(addr)
+//   6 = raw_write_volatile::<T>(addr, val)
+//   7 = raw_mem_copy(dst, src, bytes)
+//   8 = raw_mem_move(dst, src, bytes)
+//   9 = raw_mem_set(dst, byte, bytes)
+//  10 = addr_of(var)
+//  11 = addr_of_mut(var)
+//  12 = fn_ptr(name)
+//  13 = fn_ptr_address(f)
+//  14 = fn_ptr_from_addr::<FnTy>(addr)
+fn ptr_intrinsic_kind(first: U32, stop: U32) -> U32 {
+    let count = stop - first;
+    if count < 5 || count > 20 { return 0; }
+    let tok = u32_pair(first, stop);
+    let ch = source_byte(first);
+    if ch == 'r' {
+        if count == 8 && feature_word(tok, "raw_read") { return 1; }
+        if count == 9 && feature_word(tok, "raw_write") { return 2; }
+        if count == 18 && feature_word(tok, "raw_read_unaligned") { return 3; }
+        if count == 19 && feature_word(tok, "raw_write_unaligned") { return 4; }
+        if count == 17 && feature_word(tok, "raw_read_volatile") { return 5; }
+        if count == 18 && feature_word(tok, "raw_write_volatile") { return 6; }
+        if count == 12 && feature_word(tok, "raw_mem_copy") { return 7; }
+        if count == 12 && feature_word(tok, "raw_mem_move") { return 8; }
+        if count == 11 && feature_word(tok, "raw_mem_set") { return 9; }
+        if count == 8 && feature_word(tok, "read_cr2") { return 36; }
+        if count == 8 && feature_word(tok, "read_cr3") { return 37; }
+        if count == 5 && feature_word(tok, "rdmsr") { return 40; }
+        return 0;
+    }
+    if ch == 'a' {
+        if count == 7 && feature_word(tok, "addr_of") { return 10; }
+        if count == 11 && feature_word(tok, "addr_of_mut") { return 11; }
+        if count == 11 && feature_word(tok, "atomic_load") { return 15; }
+        if count == 12 && feature_word(tok, "atomic_store") { return 16; }
+        if count == 11 && feature_word(tok, "atomic_xchg") { return 17; }
+        if count == 16 && feature_word(tok, "atomic_fetch_add") { return 18; }
+        if count == 16 && feature_word(tok, "atomic_fetch_sub") { return 19; }
+        if count == 16 && feature_word(tok, "atomic_fetch_and") { return 20; }
+        if count == 15 && feature_word(tok, "atomic_fetch_or") { return 21; }
+        if count == 16 && feature_word(tok, "atomic_fetch_xor") { return 22; }
+        if count == 10 && feature_word(tok, "atomic_cas") { return 23; }
+        return 0;
+    }
+    if ch == 'c' {
+        if count == 14 && feature_word(tok, "compiler_fence") { return 24; }
+        if count == 9 && feature_word(tok, "cpu_pause") { return 26; }
+        if count == 8 && feature_word(tok, "cpu_halt") { return 27; }
+        return 0;
+    }
+    if ch == 'i' {
+        if count == 11 && feature_word(tok, "irq_disable") { return 28; }
+        if count == 10 && feature_word(tok, "irq_enable") { return 29; }
+        if count == 6 && feature_word(tok, "invlpg") { return 39; }
+        return 0;
+    }
+    if ch == 'p' {
+        if count == 8 && feature_word(tok, "port_in8") { return 30; }
+        if count == 9 && feature_word(tok, "port_in16") { return 31; }
+        if count == 9 && feature_word(tok, "port_in32") { return 32; }
+        if count == 9 && feature_word(tok, "port_out8") { return 33; }
+        if count == 10 && feature_word(tok, "port_out16") { return 34; }
+        if count == 10 && feature_word(tok, "port_out32") { return 35; }
+        return 0;
+    }
+    if ch == 'w' {
+        if count == 9 && feature_word(tok, "write_cr3") { return 38; }
+        if count == 5 && feature_word(tok, "wrmsr") { return 41; }
+        return 0;
+    }
+    if ch == 'm' {
+        if count == 12 && feature_word(tok, "memory_fence") { return 25; }
+        return 0;
+    }
+    if ch == 'f' {
+        if count == 6 && feature_word(tok, "fn_ptr") { return 12; }
+        if count == 14 && feature_word(tok, "fn_ptr_address") { return 13; }
+        if count == 16 && feature_word(tok, "fn_ptr_from_addr") { return 14; }
+    }
+    0
+}
+
+fn parse_const_ordering(bounds: U64, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let res = expression(bounds, pack_expression_mode(module, 1, 1), nesting, module, caller, tape);
+    if u32_high(res) == U32_MAX { return res; }
+    let node = unalias(tape, u32_low(res));
+    if node <= 1 || tape[node] != 0 || !integer_type(tape[node + 6]) {
+        return expression_error(u32_low(bounds));
+    }
+    let bits = constant_bits_at(tape, node);
+    if bits > 4u64 { return expression_error(u32_low(bounds)); }
+    u32_pair(u32_low(bits), u32_high(res))
+}
+
+fn valid_cas_orderings(succ: U32, fail: U32) -> Bool {
+    if succ > 4 || fail > 4 { return false; }
+    if fail == 2 || fail == 3 { return false; }
+    if fail == 4 && succ != 4 { return false; }
+    if fail == 1 && (succ == 0 || succ == 2) { return false; }
+    true
+}
+
+fn ptr_generic_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let start = u32_low(bounds);
+    let limit = u32_high(bounds);
+    if !in_unsafe_context(module) { return expression_error(start); }
+    let sep = scan_range(start, limit);
+    if token_tag(sep) != 58 || u32_high(sep) - u32_low(sep) != 2 || source_byte(u32_high(sep) - 1) != 58 {
+        return expression_error(u32_low(sep));
+    }
+    let lt = scan_range(u32_high(sep), limit);
+    if token_tag(lt) != 60 || u32_high(lt) - u32_low(lt) != 1 { return expression_error(u32_low(lt)); }
+    let ctx = routine_type_context(module, caller);
+    let resolved = require_type_layout(module, resolve_type_range(u32_high(lt), limit, module, ctx, 0, module));
+    if u32_high(resolved) == U32_MAX { return resolved; }
+    let target_ty = u32_low(resolved);
+    let gt = scan_range(u32_high(resolved), limit);
+    if range_tag(u32_low(gt), u32_high(gt)) != 62 { return expression_error(u32_low(gt)); }
+    let open = scan_range(u32_low(gt) + 1, limit);
+    if token_tag(open) != 40 { return expression_error(u32_low(open)); }
+    let usize_ty = target_usize_type(module);
+    let addr_res = expression(u32_pair(u32_high(open), limit), pack_expression_mode(module, 1, usize_ty), nesting, module, caller, tape);
+    if u32_high(addr_res) == U32_MAX { return addr_res; }
+    let addr = u32_low(addr_res);
+    if addr <= 1 || tape[addr + 6] != usize_ty { return expression_error(u32_high(open)); }
+    if kind == 14 {
+        let close = scan_range(u32_high(addr_res), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        if !fnptr_type(target_ty) { return expression_error(u32_high(lt)); }
+        return u32_pair(rebrand_value(tape, addr, target_ty), u32_high(close));
+    }
+    if kind >= 15 && kind <= 23 {
+        let mflags = scalar_mem_flags(module, target_ty, 0);
+        if mflags == 0 || mflags == U32_MAX { return expression_error(u32_high(lt)); }
+        let width = mflags & 15;
+        let signed = (mflags & 16) != 0;
+        let raw_ty = repr_type(module, target_ty);
+        let op_ty = if nominal_type(raw_ty) && shape_is_niche_zero(module, raw_ty - 16384) { usize_ty } else { raw_ty };
+        if float_type(op_ty) { return expression_error(u32_high(lt)); }
+        if kind >= 17 && width != 4 && width != 8 { return expression_error(u32_high(lt)); }
+        let c1 = scan_range(u32_high(addr_res), limit);
+        if token_tag(c1) != 44 { return expression_error(u32_low(c1)); }
+        if kind == 15 {
+            // atomic_load::<T>(addr, ord)
+            let ord_r = parse_const_ordering(u32_pair(u32_high(c1), limit), nesting, module, caller, tape);
+            if u32_high(ord_r) == U32_MAX { return ord_r; }
+            let ord = u32_low(ord_r);
+            if ord != 0 && ord != 1 && ord != 4 { return expression_error(u32_high(c1)); }
+            let close = scan_range(u32_high(ord_r), limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            let loaded = value_node(tape, 602, width | (if signed { 16u32 } else { 0u32 }) | (ord << 8), effect_args1(tape, addr), op_ty);
+            return u32_pair(rebrand_value(tape, loaded, target_ty), u32_high(close));
+        }
+        let v1_res = expression(u32_pair(u32_high(c1), limit), pack_expression_mode(module, 1, target_ty), nesting, module, caller, tape);
+        if u32_high(v1_res) == U32_MAX { return v1_res; }
+        let v1 = u32_low(v1_res);
+        if v1 <= 1 || tape[v1 + 6] != target_ty { return expression_error(u32_high(c1)); }
+        let c2 = scan_range(u32_high(v1_res), limit);
+        if token_tag(c2) != 44 { return expression_error(u32_low(c2)); }
+        if kind == 16 {
+            // atomic_store::<T>(addr, val, ord)
+            let ord_r = parse_const_ordering(u32_pair(u32_high(c2), limit), nesting, module, caller, tape);
+            if u32_high(ord_r) == U32_MAX { return ord_r; }
+            let ord = u32_low(ord_r);
+            if ord != 0 && ord != 2 && ord != 4 { return expression_error(u32_high(c2)); }
+            let close = scan_range(u32_high(ord_r), limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            value_node(tape, 603, width | (ord << 8), effect_args2(tape, addr, rebrand_value(tape, v1, op_ty)), 10);
+            return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));
+        }
+        if kind <= 22 {
+            // atomic_xchg / fetch_add/sub/and/or/xor
+            let ord_r = parse_const_ordering(u32_pair(u32_high(c2), limit), nesting, module, caller, tape);
+            if u32_high(ord_r) == U32_MAX { return ord_r; }
+            let ord = u32_low(ord_r);
+            let close = scan_range(u32_high(ord_r), limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            let subop = kind - 17;
+            let res_v = value_node(tape, 604, width | (subop << 4) | (ord << 8), effect_args2(tape, addr, rebrand_value(tape, v1, op_ty)), op_ty);
+            return u32_pair(rebrand_value(tape, res_v, target_ty), u32_high(close));
+        }
+        // kind == 23: atomic_cas::<T>(addr, expected, desired, succ_ord, fail_ord)
+        let v2_res = expression(u32_pair(u32_high(c2), limit), pack_expression_mode(module, 1, target_ty), nesting, module, caller, tape);
+        if u32_high(v2_res) == U32_MAX { return v2_res; }
+        let v2 = u32_low(v2_res);
+        if v2 <= 1 || tape[v2 + 6] != target_ty { return expression_error(u32_high(c2)); }
+        let c3 = scan_range(u32_high(v2_res), limit);
+        if token_tag(c3) != 44 { return expression_error(u32_low(c3)); }
+        let succ_r = parse_const_ordering(u32_pair(u32_high(c3), limit), nesting, module, caller, tape);
+        if u32_high(succ_r) == U32_MAX { return succ_r; }
+        let c4 = scan_range(u32_high(succ_r), limit);
+        if token_tag(c4) != 44 { return expression_error(u32_low(c4)); }
+        let fail_r = parse_const_ordering(u32_pair(u32_high(c4), limit), nesting, module, caller, tape);
+        if u32_high(fail_r) == U32_MAX { return fail_r; }
+        let succ = u32_low(succ_r);
+        let fail = u32_low(fail_r);
+        if !valid_cas_orderings(succ, fail) { return expression_error(u32_high(c3)); }
+        let close = scan_range(u32_high(fail_r), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        let args = effect_args3(tape, addr, rebrand_value(tape, v1, op_ty), rebrand_value(tape, v2, op_ty));
+        let cas_v = value_node(tape, 605, width | (succ << 8) | (fail << 12), args, op_ty);
+        return u32_pair(rebrand_value(tape, cas_v, target_ty), u32_high(close));
+    }
+    let extra = if kind == 3 || kind == 4 { 64u32 } else if kind == 5 || kind == 6 { 32u32 } else { 0u32 };
+    if kind == 1 || kind == 3 || kind == 5 {
+        let close = scan_range(u32_high(addr_res), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        let read_val = emit_typed_mem_read(module, tape, caller, addr, target_ty, extra);
+        if read_val == 0 { return expression_error(start); }
+        return u32_pair(read_val, u32_high(close));
+    }
+    let comma = scan_range(u32_high(addr_res), limit);
+    if token_tag(comma) != 44 { return expression_error(u32_low(comma)); }
+    let val_res = expression(u32_pair(u32_high(comma), limit), pack_expression_mode(module, 1, target_ty), nesting, module, caller, tape);
+    if u32_high(val_res) == U32_MAX { return val_res; }
+    let val = u32_low(val_res);
+    if val <= 1 || tape[val + 6] != target_ty { return expression_error(u32_high(comma)); }
+    let close = scan_range(u32_high(val_res), limit);
+    if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+    if !emit_typed_mem_write(module, tape, caller, addr, val, extra) { return expression_error(start); }
+    u32_pair(constant_node(tape, 10, 0u64), u32_high(close))
+}
+
+fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let start = u32_low(bounds);
+    let limit = u32_high(bounds);
+    let usize_ty = target_usize_type(module);
+    if kind >= 7 && kind <= 9 {
+        if !in_unsafe_context(module) { return expression_error(start); }
+        let a0 = expression(u32_pair(start, limit), pack_expression_mode(module, 1, usize_ty), nesting, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        if u32_low(a0) <= 1 || tape[u32_low(a0) + 6] != usize_ty { return expression_error(start); }
+        let c1 = scan_range(u32_high(a0), limit);
+        if token_tag(c1) != 44 { return expression_error(u32_low(c1)); }
+        let ty1 = if kind == 9 { 6u32 } else { usize_ty };
+        let a1 = expression(u32_pair(u32_high(c1), limit), pack_expression_mode(module, 1, ty1), nesting, module, caller, tape);
+        if u32_high(a1) == U32_MAX { return a1; }
+        if u32_low(a1) <= 1 || tape[u32_low(a1) + 6] != ty1 { return expression_error(u32_high(c1)); }
+        let c2 = scan_range(u32_high(a1), limit);
+        if token_tag(c2) != 44 { return expression_error(u32_low(c2)); }
+        let a2 = expression(u32_pair(u32_high(c2), limit), pack_expression_mode(module, 1, usize_ty), nesting, module, caller, tape);
+        if u32_high(a2) == U32_MAX { return a2; }
+        if u32_low(a2) <= 1 || tape[u32_low(a2) + 6] != usize_ty { return expression_error(u32_high(c2)); }
+        let close = scan_range(u32_high(a2), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        value_node(tape, 611, kind - 7, effect_args3(tape, u32_low(a0), u32_low(a1), u32_low(a2)), 10);
+        return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));
+    }
+    if kind == 10 || kind == 11 {
+        let name = scan_range(start, limit);
+        if !name_token(name) { return expression_error(u32_low(name)); }
+        let close = scan_range(u32_high(name), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        let binding = local_binding(tape, module, u32_low(name), u32_high(name));
+        if binding != 0 {
+            let bflags = tape[binding + 6];
+            if kind == 11 && (bflags & 1) == 0 { return expression_error(u32_low(name)); }
+            if (bflags & 1073741824u32) != 0 {
+                // Local stack-allocated buffer (uninit/zeroed): binding + 3 holds the OP_ALLOCA USize address!
+                return u32_pair(tape[binding + 3], u32_high(close));
+            }
+            // Ordinary scalar/struct local: materialize a stack slot and store current value.
+            let val = tape[binding + 3];
+            let vty = tape[val + 6];
+            let lay = native_type_layout(module, vty, 0);
+            if lay == U64_MAX { return expression_error(u32_low(name)); }
+            let slot_addr = make_stack_alloca(tape, module, lay, false);
+            if !emit_typed_mem_write(module, tape, caller, slot_addr, val, 0) { return expression_error(u32_low(name)); }
+            return u32_pair(slot_addr, u32_high(close));
+        }
+        let decl = module[find_symbol(module, u32_low(name), u32_high(name))];
+        if decl != 0 && module[decl + 3] == 8 {
+            // Static variable (Stage 5)
+            if kind == 11 && (module[decl + 15] & 1) == 0 { return expression_error(u32_low(name)); }
+            module[decl + 14] = 1; // mark static reachable
+            return u32_pair(value_node(tape, 608, decl, 0, usize_ty), u32_high(close));
+        }
+        return expression_error(u32_low(name));
+    }
+    if kind == 12 {
+        let name = scan_range(start, limit);
+        if !name_token(name) { return expression_error(u32_low(name)); }
+        let close = scan_range(u32_high(name), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        let decl = module[find_symbol(module, u32_low(name), u32_high(name))];
+        if decl == 0 || module[decl + 3] > 1 { return expression_error(u32_low(name)); }
+        let fty = fnptr_type_of_decl(module, decl);
+        if fty == 0 { return expression_error(u32_low(name)); }
+        record_invoke(module, caller, decl);
+        tape[6] = tape[6] | 16384u32;
+        return u32_pair(value_node(tape, 610, decl, 0, fty), u32_high(close));
+    }
+    if kind == 24 || kind == 25 {
+        let ord_r = parse_const_ordering(u32_pair(start, limit), nesting, module, caller, tape);
+        if u32_high(ord_r) == U32_MAX { return ord_r; }
+        let ord = u32_low(ord_r);
+        if ord == 0 || ord > 4 { return expression_error(start); }
+        let close = scan_range(u32_high(ord_r), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        value_node(tape, 606, ord | (if kind == 25 { 16u32 } else { 0u32 }), 0, 10);
+        return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));
+    }
+    if kind >= 26 && kind <= 41 {
+        if !in_unsafe_context(module) { return expression_error(start); }
+        if kind != 26 && !freestanding_module(module) { return expression_error(start); }
+        let sub = kind - 26;
+        // 0-arg ops: cpu_pause(0), cpu_halt(1), irq_disable(2), irq_enable(3), read_cr2(10), read_cr3(11)
+        if sub <= 3 || sub == 10 || sub == 11 {
+            let close = scan_range(start, limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            let rty = if sub >= 10 { 3u32 } else { 10u32 };
+            let node = value_node(tape, 612, sub, 0, rty);
+            return u32_pair(if rty == 10 { constant_node(tape, 10, 0u64) } else { node }, u32_high(close));
+        }
+        // 1-arg ops: port_in8/16/32(4..6), write_cr3(12), invlpg(13), rdmsr(14)
+        if (sub >= 4 && sub <= 6) || (sub >= 12 && sub <= 14) {
+            let aty = if sub <= 6 { 12u32 } else if sub == 12 { 3u32 } else if sub == 13 { usize_ty } else { 1u32 };
+            let a0 = expression(u32_pair(start, limit), pack_expression_mode(module, 1, aty), nesting, module, caller, tape);
+            if u32_high(a0) == U32_MAX { return a0; }
+            if u32_low(a0) <= 1 || tape[u32_low(a0) + 6] != aty { return expression_error(start); }
+            let close = scan_range(u32_high(a0), limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            let rty = if sub == 4 { 6u32 } else if sub == 5 { 12u32 } else if sub == 6 { 1u32 } else if sub == 14 { 3u32 } else { 10u32 };
+            let node = value_node(tape, 612, sub, effect_args1(tape, u32_low(a0)), rty);
+            return u32_pair(if rty == 10 { constant_node(tape, 10, 0u64) } else { node }, u32_high(close));
+        }
+        // 2-arg ops: port_out8/16/32(7..9), wrmsr(15)
+        let ty0 = if sub == 15 { 1u32 } else { 12u32 };
+        let ty1 = if sub == 7 { 6u32 } else if sub == 8 { 12u32 } else if sub == 9 { 1u32 } else { 3u32 };
+        let a0 = expression(u32_pair(start, limit), pack_expression_mode(module, 1, ty0), nesting, module, caller, tape);
+        if u32_high(a0) == U32_MAX { return a0; }
+        if u32_low(a0) <= 1 || tape[u32_low(a0) + 6] != ty0 { return expression_error(start); }
+        let c1 = scan_range(u32_high(a0), limit);
+        if token_tag(c1) != 44 { return expression_error(u32_low(c1)); }
+        let a1 = expression(u32_pair(u32_high(c1), limit), pack_expression_mode(module, 1, ty1), nesting, module, caller, tape);
+        if u32_high(a1) == U32_MAX { return a1; }
+        if u32_low(a1) <= 1 || tape[u32_low(a1) + 6] != ty1 { return expression_error(u32_high(c1)); }
+        let close = scan_range(u32_high(a1), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        value_node(tape, 612, sub, effect_args2(tape, u32_low(a0), u32_low(a1)), 10);
+        return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));
+    }
+    // kind == 13: fn_ptr_address(f) -> USize
+    let arg = expression(u32_pair(start, limit), pack_expression_mode(module, 1, 0), nesting, module, caller, tape);
+    if u32_high(arg) == U32_MAX { return arg; }
+    let fval = u32_low(arg);
+    if fval <= 1 || !fnptr_type(tape[fval + 6]) { return expression_error(start); }
+    let close = scan_range(u32_high(arg), limit);
+    if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+    u32_pair(rebrand_value(tape, fval, usize_ty), u32_high(close))
+}
+
+fn indirect_call(bounds: U64, callee_val: U32, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let fty = tape[callee_val + 6];
+    let arity = fnptr_arity(module, fty);
+    let ret_ty = fnptr_ret(module, fty);
+    if (fnptr_flags(module, fty) & 1) != 0 && !in_unsafe_context(module) {
+        return expression_error(u32_low(bounds));
+    }
+    let limit = u32_high(bounds);
+    var cursor = u32_low(bounds);
+    let head = value_node(tape, 5, callee_val, 0, 0);
+    var last = head;
+    var count = 0u32;
+    var token = scan_range(cursor, limit);
+    while token_tag(token) != 41 {
+        if count == arity { return expression_error(u32_low(token)); }
+        let expected = fnptr_param(module, fty, count);
+        let arg = expression(u32_pair(u32_low(token), limit), pack_expression_mode(module, 1, expected), nesting, module, caller, tape);
+        if u32_high(arg) == U32_MAX { return arg; }
+        let val = u32_low(arg);
+        if val <= 1 || tape[val + 6] != expected { return expression_error(u32_low(token)); }
+        let link = value_node(tape, 5, val, 0, 0);
+        tape[last + 2] = link;
+        last = link;
+        count = count + 1;
+        token = scan_range(u32_high(arg), limit);
+        if token_tag(token) == 41 { break; }
+        if token_tag(token) != 44 { return expression_error(u32_low(token)); }
+        token = scan_range(u32_high(token), limit);
+    }
+    if count != arity { return expression_error(u32_low(token)); }
+    tape[6] = tape[6] | 16384u32;
+    u32_pair(value_node(tape, 609, fty, head, ret_ty), u32_high(token))
+}
+
+// --- Native machine code emission for opcodes 600..612 ---
+
+fn native_emit_mem_load(code: Words, flags: U32) -> U32 {
+    let width = flags & 15;
+    let signed = (flags & 16) != 0;
+    let unaligned = (flags & 64) != 0;
+    if rv_target(code) && unaligned && width > 1 {
+        // RV64 unaligned load: assemble little-endian bytes from a0 into t0, then move to a0.
+        rv_i(code, 0, 0, 0, 5, 19); // mv t0, x0
+        var i = 0u32;
+        while i < width {
+            rv_i(code, i, 10, 4, 6, 3); // lbu t1, i(a0)
+            if i != 0 { rv_i(code, i * 8, 6, 1, 6, 19); } // slli t1, t1, i*8
+            rv_r(code, 0, 6, 5, 6, (5u32 << 7) | 51u32); // or t0, t0, t1
+            i = i + 1;
+        }
+        rv_i(code, 0, 5, 0, 10, 19); // mv a0, t0
+        if width == 2 && signed { return native_sext_i16(code); }
+        return 0;
+    }
+    if width == 1 {
+        if signed { return native_op3(code, 48655u32, 3, 968884224u32, 328963u32); }
+        return native_op3(code, 46607u32, 3, 960495616u32, 345347u32);
+    }
+    if width == 2 {
+        if signed { return native_op3(code, 48911u32, 3, 2042626048u32, 333059u32); }
+        return native_op3(code, 46863u32, 3, 2034237440u32, 349443u32);
+    }
+    if width == 4 { return native_op3(code, 139u32, 2, 3107979264u32, 353539u32); }
+    native_op3(code, 35656u32, 3, 4181721088u32, 341251u32)
+}
+
+fn native_emit_mem_store(code: Words, flags: U32) -> U32 {
+    let width = flags & 15;
+    let unaligned = (flags & 64) != 0;
+    if rv_target(code) && unaligned && width > 1 {
+        var i = 0u32;
+        while i < width {
+            if i == 0 { rv_s(code, 0, 11, 10, 0); }
+            else {
+                rv_i(code, i * 8, 11, 5, 6, 19); // srli t1, a1, i*8
+                rv_s(code, i, 6, 10, 0); // sb t1, i(a0)
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+    if width == 1 { return native_op3(code, 2184u32, 2, 956301313u32, 11862051u32); }
+    if width == 2 { return native_op3(code, 559462u32, 3, 2030043137u32, 11866147u32); }
+    if width == 4 { return native_op3(code, 2185u32, 2, 3103784961u32, 11870243u32); }
+    native_op3(code, 559432u32, 3, 4177526785u32, 11874339u32)
+}
+
+fn native_emit_alloca_addr(code: Words, dist: U32, al: U32, sz: U32, zero_init: Bool) -> U32 {
+    if rv_target(code) {
+        rv_immediate(code, 5, u32_pair(dist, 0), false);
+        rv_word(code, 1079313715u32); // sub a0, s0, t0
+        if al > 16 {
+            rv_immediate(code, 5, u32_pair(al - 1, 0), false);
+            rv_r(code, 0, 5, 10, 0, (10u32 << 7) | 51u32); // add a0, a0, t0
+            rv_immediate(code, 5, u32_pair(0u32 - al, 4294967295u32), true);
+            rv_r(code, 0, 5, 10, 7, (10u32 << 7) | 51u32); // and a0, a0, t0
+        }
+        if zero_init && sz != 0 {
+            rv_i(code, 0, 10, 0, 5, 19); // mv t0, a0
+            rv_immediate(code, 6, u32_pair(sz, 0), false); // li t1, sz
+            rv_s(code, 0, 0, 5, 0); // sb x0, 0(t0)
+            rv_i(code, 1, 5, 0, 5, 19); // addi t0, t0, 1
+            rv_i(code, 4095, 6, 0, 6, 19); // addi t1, t1, -1
+            rv_word(code, 4261616355u32); // bnez t1, -12
+        }
+        return 0;
+    }
+    if arm_target(code) {
+        arm_immediate(code, 11, u32_pair(dist, 0), false);
+        arm_word(code, 3406496672u32); // sub x0, x29, x11
+        if al > 16 {
+            arm_immediate(code, 11, u32_pair(al - 1, 0), false);
+            arm_word(code, 2332753920u32); // add x0, x0, x11
+            arm_immediate(code, 11, u32_pair(0u32 - al, 4294967295u32), true);
+            arm_word(code, 2315976704u32); // and x0, x0, x11
+        }
+        if zero_init && sz != 0 {
+            arm_word(code, 2852127721u32); // mov x9, x0
+            arm_immediate(code, 10, u32_pair(sz, 0), false); // mov x10, sz
+            arm_word(code, 956301631u32); // strb wzr, [x9]
+            arm_word(code, 2432697641u32); // add x9, x9, #1
+            arm_word(code, 4043310410u32); // subs x10, x10, #1
+            arm_word(code, 1426063265u32); // b.ne #-12
+        }
+        return 0;
+    }
+    // x86-64: leaq -dist(%rbp), %rax
+    code_bytes(code, 8752456u32, 3);
+    code_bytes(code, 0u32 - dist, 4);
+    if al > 16 {
+        x86_immediate(code, 1, u32_pair(al - 1, 0), true);
+        x86_binary(code, 106, true, false); // add rax, rcx
+        x86_immediate(code, 1, u32_pair(0u32 - al, 4294967295u32), true);
+        x86_binary(code, 113, true, false); // and rax, rcx
+    }
+    if zero_init && sz != 0 {
+        x86_move(code, 7, 0, true); // mov rdi, rax
+        x86_move(code, 2, 0, true); // mov rdx, rax
+        x86_immediate(code, 0, 0u64, false); // xor eax, eax
+        x86_immediate(code, 1, u32_pair(sz, 0), true); // mov rcx, sz
+        code_bytes(code, 43763u32, 2); // rep stosb
+        x86_move(code, 0, 2, true); // mov rax, rdx
+    }
+    0
+}
+
+fn native_emit_mem_bulk(code: Words, subop: U32) -> U32 {
+    // Args in rdi/rsi/rdx (x86-64), x0/x1/x2 (AArch64), a0/a1/a2 (RV64): dst, src_or_byte, count
+    if !arm_target(code) && !rv_target(code) {
+        if subop == 2 {
+            // memset(rdi=dst, rsi=byte, rdx=len): mov eax, esi; mov rcx, rdx; rep stosb
+            x86_move(code, 0, 6, false);
+            x86_move(code, 1, 2, true);
+            code_bytes(code, 43763u32, 2); // rep stosb
+            return 0;
+        }
+        if subop == 0 {
+            // memcpy(rdi=dst, rsi=src, rdx=len): mov rcx, rdx; rep movsb
+            x86_move(code, 1, 2, true);
+            code_bytes(code, 42227u32, 2); // rep movsb
+            return 0;
+        }
+        // memmove(rdi=dst, rsi=src, rdx=len): handle overlap (if dst > src copy backward)
+        x86_move(code, 1, 2, true); // mov rcx, rdx
+        code_bytes(code, 13206856u32, 3); // test rcx, rcx (48 85 c9)
+        let done_z = x86_jump(code, 132); // je done
+        code_bytes(code, 16202056u32, 3); // cmp rdi, rsi (48 39 f7)
+        let fwd = x86_jump(code, 130); // jb fwd
+        // Backward: std; add rdi, rcx; dec rdi; add rsi, rcx; dec rsi; rep movsb; cld; jmp done
+        code_bytes(code, 253u32, 1); // std
+        code_bytes(code, 13566280u32, 3); // add rdi, rcx (48 01 cf)
+        code_bytes(code, 13631304u32, 3); // dec rdi (48 ff cf)
+        code_bytes(code, 13500744u32, 3); // add rsi, rcx (48 01 ce)
+        code_bytes(code, 13565768u32, 3); // dec rsi (48 ff ce)
+        code_bytes(code, 42227u32, 2); // rep movsb
+        code_bytes(code, 252u32, 1); // cld
+        let done_b = x86_jump(code, 0);
+        x86_patch_jump(code, fwd, code[0]);
+        code_bytes(code, 42227u32, 2); // rep movsb
+        x86_patch_jump(code, done_z, code[0]);
+        x86_patch_jump(code, done_b, code[0]);
+        return 0;
+    }
+    if arm_target(code) {
+        // Portable byte loop for AArch64 (x0=dst, x1=src/byte, x2=len)
+        arm_word(code, 3019898882u32); // cbz x2, done (+24/+28)
+        let cbz_at = code[0] - 4;
+        if subop == 2 {
+            arm_word(code, 956301313u32); // strb w1, [x0]
+            arm_word(code, 2432697344u32); // add x0, x0, #1
+            arm_word(code, 4043310146u32); // subs x2, x2, #1
+            arm_word(code, 1426063265u32); // b.ne #-12
+            let skip = (code[0] - cbz_at) >> 2;
+            patch_packed_word(code, 2, cbz_at, 3019898882u32 | (skip << 5));
+            return 0;
+        }
+        // copy / move (if subop == 1 && dst > src copy backwards)
+        var back_skip = 0u32;
+        if subop == 1 {
+            arm_word(code, 3942711327u32); // cmp x0, x1
+            back_skip = arm_jump(code, 130); // b.lo fwd
+            arm_word(code, 2332164096u32); // add x0, x0, x2
+            arm_word(code, 2332164129u32); // add x1, x1, x2
+            arm_word(code, 3506439168u32); // sub x0, x0, #1
+            arm_word(code, 3506439201u32); // sub x1, x1, #1
+            arm_word(code, 960495657u32); // ldrb w9, [x1]
+            arm_word(code, 956301321u32); // strb w9, [x0]
+            arm_word(code, 4043310146u32); // subs x2, x2, #1
+            arm_word(code, 1426063169u32); // b.ne #-24
+            let done_b = arm_jump(code, 0);
+            arm_patch_jump(code, back_skip, code[0]);
+            arm_word(code, 960495657u32); // ldrb w9, [x1]
+            arm_word(code, 956301321u32); // strb w9, [x0]
+            arm_word(code, 2432697344u32); // add x0, x0, #1
+            arm_word(code, 2432697377u32); // add x1, x1, #1
+            arm_word(code, 4043310146u32); // subs x2, x2, #1
+            arm_word(code, 1426063201u32); // b.ne #-20
+            arm_patch_jump(code, done_b, code[0]);
+            let skip = (code[0] - cbz_at) >> 2;
+            patch_packed_word(code, 2, cbz_at, 3019898882u32 | (skip << 5));
+            return 0;
+        }
+        arm_word(code, 960495657u32); // ldrb w9, [x1]
+        arm_word(code, 956301321u32); // strb w9, [x0]
+        arm_word(code, 2432697344u32); // add x0, x0, #1
+        arm_word(code, 2432697377u32); // add x1, x1, #1
+        arm_word(code, 4043310146u32); // subs x2, x2, #1
+        arm_word(code, 1426063201u32); // b.ne #-20
+        let skip = (code[0] - cbz_at) >> 2;
+        patch_packed_word(code, 2, cbz_at, 3019898882u32 | (skip << 5));
+        return 0;
+    }
+    // RV64 byte loop (a0=dst, a1=src/byte, a2=len)
+    if subop == 2 {
+        rv_word(code, 395875u32); // beqz a2, +20
+        rv_s(code, 0, 11, 10, 0); // sb a1, 0(a0)
+        rv_i(code, 1, 10, 0, 10, 19); // addi a0, a0, 1
+        rv_i(code, 4095, 12, 0, 12, 19); // addi a2, a2, -1
+        rv_word(code, 4261812963u32); // bnez a2, -12
+        return 0;
+    }
+    if subop == 1 {
+        rv_r(code, 0, 12, 0, 0, (5u32 << 7) | 51u32); // mv t0, a2
+        let skip_all = rv_branch_zero(code, 5, true);
+        let go_fwd = rv_branch_ltu(code, 10, 11);
+        rv_r(code, 0, 12, 10, 0, (10u32 << 7) | 51u32); // add a0, a0, a2
+        rv_r(code, 0, 12, 11, 0, (11u32 << 7) | 51u32); // add a1, a1, a2
+        rv_i(code, 4095, 10, 0, 10, 19); // addi a0, a0, -1
+        rv_i(code, 4095, 11, 0, 11, 19); // addi a1, a1, -1
+        rv_i(code, 0, 11, 4, 6, 3); // lbu t1, 0(a1)
+        rv_s(code, 0, 6, 10, 0); // sb t1, 0(a0)
+        rv_i(code, 4095, 12, 0, 12, 19); // addi a2, a2, -1
+        rv_word(code, 4261811939u32); // bnez a2, -20
+        let done_b = rv_jump(code, 0);
+        rv_patch_jump(code, go_fwd, code[0]);
+        rv_i(code, 0, 11, 4, 6, 3); // lbu t1, 0(a1)
+        rv_s(code, 0, 6, 10, 0); // sb t1, 0(a0)
+        rv_i(code, 1, 10, 0, 10, 19); // addi a0, a0, 1
+        rv_i(code, 1, 11, 0, 11, 19); // addi a1, a1, 1
+        rv_i(code, 4095, 12, 0, 12, 19); // addi a2, a2, -1
+        rv_word(code, 4261811939u32); // bnez a2, -20
+        rv_patch_jump(code, done_b, code[0]);
+        rv_patch_jump(code, skip_all, code[0]);
+        return 0;
+    }
+    rv_word(code, 396387u32); // beqz a2, +24
+    rv_i(code, 0, 11, 4, 6, 3); // lbu t1, 0(a1)
+    rv_s(code, 0, 6, 10, 0); // sb t1, 0(a0)
+    rv_i(code, 1, 10, 0, 10, 19); // addi a0, a0, 1
+    rv_i(code, 1, 11, 0, 11, 19); // addi a1, a1, 1
+    rv_i(code, 4095, 12, 0, 12, 19); // addi a2, a2, -1
+    rv_word(code, 4261811939u32); // bnez a2, -20
+    0
+}
+
+fn rv_branch_zero(code: Words, reg: U32, eq: Bool) -> U32 {
+    // Emit beq/bne reg, x0, +8; j target (using rv_jump so rv_patch_jump works directly!)
+    rv_word(code, (if eq { 4096u32 } else { 0u32 }) | (reg << 15) | (8u32 << 7) | 99u32);
+    rv_jump(code, 0)
+}
+
+fn rv_branch_ltu(code: Words, r1: U32, r2: U32) -> U32 {
+    // Emit bgeu r1, r2, +8; j target
+    rv_word(code, (r2 << 20) | (r1 << 15) | (7u32 << 12) | (8u32 << 7) | 99u32);
+    rv_jump(code, 0)
+}
+
+fn native_emit_fence(code: Words, flags: U32) -> U32 {
+    if (flags & 16) == 0 { return 0; } // compiler_fence only
+    let ord = flags & 7;
+    if rv_target(code) {
+        if ord == 1 { return rv_word(code, 36700175u32); } // fence r, rw
+        if ord == 2 { return rv_word(code, 51380239u32); } // fence rw, w
+        return rv_word(code, 53477391u32); // fence rw, rw
+    }
+    if arm_target(code) {
+        if ord == 1 { return arm_word(code, 3573758399u32); } // dmb ishld
+        return arm_word(code, 3573758911u32); // dmb ish
+    }
+    if ord == 4 { return code_bytes(code, 15773199u32, 3); } // mfence
+    0
+}
+
+fn native_emit_atomic_load(code: Words, flags: U32) -> U32 {
+    let width = flags & 15;
+    let signed = (flags & 16) != 0;
+    let ord = (flags >> 8) & 7;
+    if rv_target(code) {
+        if ord == 4 { rv_word(code, 53477391u32); } // fence rw, rw
+        native_emit_mem_load(code, flags & 31);
+        if ord >= 1 { rv_word(code, 36700175u32); } // fence r, rw
+        return 0;
+    }
+    if arm_target(code) {
+        if ord == 0 { return native_emit_mem_load(code, flags & 31); }
+        if width == 1 {
+            arm_word(code, 148896768u32); // ldarb w0, [x0]
+            if signed { native_sext_i8(code); }
+        } else if width == 2 {
+            arm_word(code, 1222638592u32); // ldarh w0, [x0]
+            if signed { native_sext_i16(code); }
+        } else if width == 4 {
+            arm_word(code, 2296380416u32); // ldar w0, [x0]
+        } else {
+            arm_word(code, 3370122240u32); // ldar x0, [x0]
+        }
+        return 0;
+    }
+    native_emit_mem_load(code, flags & 31)
+}
+
+fn native_emit_atomic_store(code: Words, flags: U32) -> U32 {
+    let width = flags & 15;
+    let ord = (flags >> 8) & 7;
+    if rv_target(code) {
+        if ord >= 2 { rv_word(code, 51380239u32); } // fence rw, w
+        native_emit_mem_store(code, width);
+        if ord == 4 { rv_word(code, 53477391u32); } // fence rw, rw
+        return 0;
+    }
+    if arm_target(code) {
+        if ord == 0 { return native_emit_mem_store(code, width); }
+        if width == 1 { return arm_word(code, 144702465u32); } // stlrb w1, [x0]
+        if width == 2 { return arm_word(code, 1218444289u32); } // stlrh w1, [x0]
+        if width == 4 { return arm_word(code, 2292186113u32); } // stlr w1, [x0]
+        return arm_word(code, 3365927937u32); // stlr x1, [x0]
+    }
+    if ord == 4 {
+        if width == 1 { return code_bytes(code, 2182u32, 2); } // xchg %cl, (%rax)
+        if width == 2 { return code_bytes(code, 558950u32, 3); } // xchg %cx, (%rax)
+        if width == 4 { return code_bytes(code, 2183u32, 2); } // xchg %ecx, (%rax)
+        return code_bytes(code, 558920u32, 3); // xchg %rcx, (%rax)
+    }
+    native_emit_mem_store(code, width)
+}
+
+fn native_emit_atomic_rmw(code: Words, flags: U32) -> U32 {
+    let wide = (flags & 15) == 8;
+    let subop = (flags >> 4) & 15;
+    if rv_target(code) {
+        if subop == 2 {
+            rv_word(code, if wide { 1085277619u32 } else { 1085277627u32 }); // sub/subw a1, zero, a1
+        }
+        var ins = 0u32;
+        if subop == 0 { ins = if wide { 246756655u32 } else { 246752559u32 }; } // amoswap
+        else if subop == 1 || subop == 2 { ins = if wide { 112538927u32 } else { 112534831u32 }; } // amoadd
+        else if subop == 3 { ins = if wide { 1723151663u32 } else { 1723147567u32 }; } // amoand
+        else if subop == 4 { ins = if wide { 1186280751u32 } else { 1186276655u32 }; } // amoor
+        else { ins = if wide { 649409839u32 } else { 649405743u32 }; } // amoxor
+        rv_word(code, ins);
+        if !wide { rv_zero32(code, 10); }
+        return 0;
+    }
+    if arm_target(code) {
+        arm_word(code, if wide { 3361733641u32 } else { 2287991817u32 }); // ldaxr x9/w9, [x0]
+        if subop == 0 { arm_word(code, if wide { 2852193259u32 } else { 704709611u32 }); } // mov x11/w11, x1/w1
+        else if subop == 1 { arm_word(code, if wide { 2332098859u32 } else { 184615211u32 }); } // add
+        else if subop == 2 { arm_word(code, if wide { 3405840683u32 } else { 1258357035u32 }); } // sub
+        else if subop == 3 { arm_word(code, if wide { 2315321643u32 } else { 167837995u32 }); } // and
+        else if subop == 4 { arm_word(code, if wide { 2852192555u32 } else { 704708907u32 }); } // orr
+        else { arm_word(code, if wide { 3389063467u32 } else { 1241579819u32 }); } // eor
+        arm_word(code, if wide { 3356163083u32 } else { 2282421259u32 }); // stlxr w10, x11/w11, [x0]
+        arm_word(code, 905969578u32); // cbnz w10, #-12
+        return arm_word(code, if wide { 2852717536u32 } else { 705233888u32 }); // mov x0/w0, x9/w9
+    }
+    // x86-64: rax = addr, rcx = val (for xchg/add/sub)
+    if subop == 0 {
+        if wide { code_bytes(code, 558920u32, 3); } else { code_bytes(code, 2183u32, 2); }
+        return x86_move(code, 0, 1, wide);
+    }
+    if subop == 1 || subop == 2 {
+        if subop == 2 {
+            if wide { code_bytes(code, 14284616u32, 3); } else { code_bytes(code, 55799u32, 2); } // neg rcx/ecx
+        }
+        if wide {
+            code_bytes(code, 3239004400u32, 4); code_bytes(code, 8u32, 1); // lock xadd %rcx, (%rax)
+        } else {
+            code_bytes(code, 146870256u32, 4); // lock xadd %ecx, (%rax)
+        }
+        return x86_move(code, 0, 1, wide);
+    }
+    // and/or/xor CAS loop on x86-64: rdx = addr, push rcx (operand)
+    x86_move(code, 2, 0, true); // mov rdx, rax
+    code_bytes(code, 81u32, 1); // push rcx
+    if wide { code_bytes(code, 166728u32, 3); } else { code_bytes(code, 651u32, 2); } // mov (%rdx), rax/eax
+    if wide {
+        code_bytes(code, 12683592u32, 3); // mov rax, rcx
+        if subop == 3 { code_bytes(code, 604775240u32, 4); } // and (%rsp), rcx
+        else if subop == 4 { code_bytes(code, 604769096u32, 4); } // or (%rsp), rcx
+        else { code_bytes(code, 604779336u32, 4); } // xor (%rsp), rcx
+        code_bytes(code, 2970568944u32, 4); code_bytes(code, 10u32, 1); // lock cmpxchg rcx, (%rdx)
+        code_bytes(code, 62069u32, 2); // jne -14
+    } else {
+        code_bytes(code, 49545u32, 2); // mov eax, ecx
+        if subop == 3 { code_bytes(code, 2362403u32, 3); } // and (%rsp), ecx
+        else if subop == 4 { code_bytes(code, 2362379u32, 3); } // or (%rsp), ecx
+        else { code_bytes(code, 2362419u32, 3); } // xor (%rsp), ecx
+        code_bytes(code, 179376112u32, 4); // lock cmpxchg ecx, (%rdx)
+        code_bytes(code, 62837u32, 2); // jne -11
+    }
+    code_bytes(code, 89u32, 1); // pop rcx
+    0
+}
+
+fn native_emit_atomic_cas(code: Words, flags: U32) -> U32 {
+    let wide = (flags & 15) == 8;
+    if rv_target(code) {
+        // a0 = addr, a1 = expected, a2 = desired
+        if !wide { rv_i(code, 0, 11, 0, 11, 27); } // addiw a1, a1, 0 (sign-extend 32-bit expected)
+        rv_word(code, if wide { 369439407u32 } else { 369435311u32 }); // lr.d/w.aqrl t0, (a0)
+        rv_word(code, 11703907u32); // bne t0, a1, +12
+        rv_word(code, if wide { 516240175u32 } else { 516236079u32 }); // sc.d/w.aqrl t1, a2, (a0)
+        rv_word(code, 4261616355u32); // bnez t1, -12
+        rv_i(code, 0, 5, 0, 10, 19); // mv a0, t0
+        if !wide { rv_zero32(code, 10); }
+        return 0;
+    }
+    if arm_target(code) {
+        // x0 = addr, x1 = expected, x2 = desired
+        arm_word(code, if wide { 3361733641u32 } else { 2287991817u32 }); // ldaxr x9/w9, [x0]
+        arm_word(code, if wide { 3942711615u32 } else { 1795227967u32 }); // cmp x9/w9, x1/w1
+        arm_word(code, 1409286241u32); // b.ne +12 (to clrex)
+        arm_word(code, if wide { 3356163074u32 } else { 2282421250u32 }); // stlxr w10, x2/w2, [x0]
+        arm_word(code, 905969546u32); // cbnz w10, #-16
+        arm_word(code, 335544322u32); // b +8 (skip clrex)
+        arm_word(code, 3573759839u32); // clrex
+        return arm_word(code, if wide { 2852717536u32 } else { 705233888u32 }); // mov x0/w0, x9/w9
+    }
+    // x86-64: rdx = addr, rax = expected, rcx = desired -> lock cmpxchg rcx/ecx, (%rdx)
+    if wide {
+        code_bytes(code, 2970568944u32, 4);
+        return code_bytes(code, 10u32, 1);
+    }
+    code_bytes(code, 179376112u32, 4)
+}
+
+fn emit_native_effect_op(code: Words, tape: Words, row: U32, fixups: Words, module: Words, alloca_homes: Words) -> U32 {
+    let op = tape[row];
+    let ret = native_ret(code);
+    let rhs = native_rhs(code);
+    if op == 600 {
+        let addr_row = tape[tape[row + 2] + 1];
+        native_read(code, tape, addr_row, ret);
+        return native_emit_mem_load(code, tape[row + 1]);
+    }
+    if op == 601 {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        native_read(code, tape, tape[l0 + 1], ret);
+        native_read(code, tape, tape[l1 + 1], rhs);
+        return native_emit_mem_store(code, tape[row + 1]);
+    }
+    if op == 602 {
+        let addr_row = tape[tape[row + 2] + 1];
+        native_read(code, tape, addr_row, ret);
+        return native_emit_atomic_load(code, tape[row + 1]);
+    }
+    if op == 603 {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        native_read(code, tape, tape[l0 + 1], ret);
+        native_read(code, tape, tape[l1 + 1], rhs);
+        return native_emit_atomic_store(code, tape[row + 1]);
+    }
+    if op == 604 {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        native_read(code, tape, tape[l0 + 1], ret);
+        native_read(code, tape, tape[l1 + 1], rhs);
+        return native_emit_atomic_rmw(code, tape[row + 1]);
+    }
+    if op == 605 {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        let l2 = tape[l1 + 2];
+        if !arm_target(code) && !rv_target(code) {
+            native_read(code, tape, tape[l0 + 1], 2); // rdx = addr
+            native_read(code, tape, tape[l1 + 1], 0); // rax = expected
+            native_read(code, tape, tape[l2 + 1], 1); // rcx = desired
+        } else {
+            native_read(code, tape, tape[l0 + 1], native_argument(code, 0));
+            native_read(code, tape, tape[l1 + 1], native_argument(code, 1));
+            native_read(code, tape, tape[l2 + 1], native_argument(code, 2));
+        }
+        return native_emit_atomic_cas(code, tape[row + 1]);
+    }
+    if op == 606 {
+        return native_emit_fence(code, tape[row + 1]);
+    }
+    if op == 607 {
+        let desc = tape[row + 1];
+        let sz = module[desc];
+        let al = module[desc + 1];
+        let zero_init = module[desc + 2] != 0;
+        let end_home = alloca_homes[row / 7];
+        return native_emit_alloca_addr(code, end_home << 3, al, sz, zero_init);
+    }
+    if op == 608 || op == 610 {
+        let decl = tape[row + 1];
+        return native_symbol_address(code, fixups, module[decl + 10]);
+    }
+    if op == 609 {
+        // Indirect call: first arg in link chain is fnptr, rest are call args (up to 6).
+        let first_link = tape[row + 2];
+        let fnptr_row = tape[first_link + 1];
+        let fty = tape[row + 1];
+        let arity = fnptr_arity(module, fty);
+        var link = tape[first_link + 2];
+        var ordinal = 0u32;
+        var ints = 0u32;
+        var fps = 0u32;
+        while link != 0 {
+            let arg_row = tape[link + 1];
+            let pty = repr_type(module, fnptr_param(module, fty, ordinal));
+            if float_type(pty) {
+                native_read(code, tape, arg_row, ret);
+                native_fp_move(code, native_fp_reg(code, fps), ret, true, is_wide(pty));
+                fps = fps + 1;
+            } else {
+                native_read(code, tape, arg_row, native_argument(code, ints));
+                ints = ints + 1;
+            }
+            ordinal = ordinal + 1;
+            link = tape[link + 2];
+        }
+        // Load fnptr into non-arg scratch register: r11 (x86), x16 (arm), t0/x5 (rv)
+        if rv_target(code) {
+            native_read(code, tape, fnptr_row, 5);
+            rv_word(code, 164071u32); // jalr ra, t0, 0
+        } else if arm_target(code) {
+            native_read(code, tape, fnptr_row, 16);
+            arm_word(code, 3594453504u32); // blr x16
+        } else {
+            native_read(code, tape, fnptr_row, 11);
+            code_bytes(code, 13893441u32, 3); // callq *%r11
+        }
+        let rty = repr_type(module, fnptr_ret(module, fty));
+        if float_type(rty) { native_fp_move(code, native_fp_reg(code, 0), ret, false, is_wide(rty)); }
+        else if narrow_int_type(rty) { native_narrow_normalize(code, rty); }
+        return 0;
+    }
+    if op == 611 {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        let l2 = tape[l1 + 2];
+        native_read(code, tape, tape[l0 + 1], native_argument(code, 0));
+        native_read(code, tape, tape[l1 + 1], native_argument(code, 1));
+        native_read(code, tape, tape[l2 + 1], native_argument(code, 2));
+        return native_emit_mem_bulk(code, tape[row + 1]);
+    }
+    if op == 612 {
+        let sub = tape[row + 1];
+        if sub == 0 {
+            if rv_target(code) { return rv_word(code, 19u32); } // nop
+            if arm_target(code) { return arm_word(code, 3573751871u32); } // yield
+            return code_bytes(code, 37107u32, 2); // pause
+        }
+        if !arm_target(code) && !rv_target(code) {
+            if sub == 1 { return code_bytes(code, 244u32, 1); } // hlt
+            if sub == 2 { return code_bytes(code, 250u32, 1); } // cli
+            if sub == 3 { return code_bytes(code, 251u32, 1); } // sti
+            if sub == 10 { return code_bytes(code, 13639695u32, 3); } // mov cr2, rax
+            if sub == 11 { return code_bytes(code, 14163983u32, 3); } // mov cr3, rax
+            if sub >= 4 && sub <= 6 {
+                native_read(code, tape, tape[tape[row + 2] + 1], 0);
+                code_bytes(code, 49801u32, 2); // mov eax, edx
+                if sub == 4 { code_bytes(code, 49201u32, 2); return code_bytes(code, 236u32, 1); } // xor eax, eax; inb dx, al
+                if sub == 5 { code_bytes(code, 49201u32, 2); return code_bytes(code, 60774u32, 2); } // xor eax, eax; inw dx, ax
+                return code_bytes(code, 237u32, 1); // inl dx, eax
+            }
+            if sub >= 7 && sub <= 9 {
+                let l0 = tape[row + 2];
+                let l1 = tape[l0 + 2];
+                native_read(code, tape, tape[l0 + 1], 0);
+                native_read(code, tape, tape[l1 + 1], 1);
+                code_bytes(code, 49801u32, 2); // mov eax, edx
+                code_bytes(code, 51337u32, 2); // mov ecx, eax
+                if sub == 7 { return code_bytes(code, 238u32, 1); } // outb al, dx
+                if sub == 8 { return code_bytes(code, 61286u32, 2); } // outw ax, dx
+                return code_bytes(code, 239u32, 1); // outl eax, dx
+            }
+            if sub == 12 {
+                native_read(code, tape, tape[tape[row + 2] + 1], 0);
+                return code_bytes(code, 14164495u32, 3); // mov rax, cr3
+            }
+            if sub == 13 {
+                native_read(code, tape, tape[tape[row + 2] + 1], 0);
+                return code_bytes(code, 3670287u32, 3); // invlpg (%rax)
+            }
+            if sub == 14 {
+                native_read(code, tape, tape[tape[row + 2] + 1], 0);
+                code_bytes(code, 49545u32, 2); // mov eax, ecx
+                code_bytes(code, 12815u32, 2); // rdmsr
+                code_bytes(code, 551731528u32, 4); // shl $32, rdx
+                return code_bytes(code, 13633864u32, 3); // or rdx, rax
+            }
+            if sub == 15 {
+                let l0 = tape[row + 2];
+                let l1 = tape[l0 + 2];
+                native_read(code, tape, tape[l0 + 1], 0); // eax = msr
+                native_read(code, tape, tape[l1 + 1], 1); // rcx = val
+                code_bytes(code, 13273416u32, 3); // mov rcx, rdx
+                code_bytes(code, 552255816u32, 4); // shr $32, rdx
+                code_bytes(code, 145u32, 1); // xchg eax, ecx
+                return code_bytes(code, 12303u32, 2); // wrmsr
+            }
+        }
+        return 0;
+    }
+    0
+}
+
+fn emit_wasm_effect_op(encoding: Words, tape: Words, row: U32, module: Words) -> U32 {
+    let op = tape[row];
+    if op == 600 {
+        let addr_row = tape[tape[row + 2] + 1];
+        encode_value(encoding, tape, addr_row);
+        let flags = tape[row + 1];
+        let w = flags & 15;
+        let signed = (flags & 16) != 0;
+        let rty = tape[row + 6];
+        var wop = 40u32;
+        if w == 1 { wop = if signed { 44u32 } else { 45u32 }; }
+        else if w == 2 { wop = if signed { 46u32 } else { 47u32 }; }
+        else if w == 4 { wop = if rty == 8 { 42u32 } else { 40u32 }; }
+        else { wop = if rty == 9 { 43u32 } else { 41u32 }; }
+        wasm_byte(encoding, wop);
+        wasm_byte(encoding, 0);
+        return wasm_byte(encoding, 0);
+    }
+    if op == 601 {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        encode_value(encoding, tape, tape[l0 + 1]);
+        encode_value(encoding, tape, tape[l1 + 1]);
+        let flags = tape[row + 1];
+        let w = flags & 15;
+        let vty = tape[tape[l1 + 1] + 6];
+        var wop = 54u32;
+        if w == 1 { wop = 58; }
+        else if w == 2 { wop = 59; }
+        else if w == 4 { wop = if vty == 8 { 56u32 } else { 54u32 }; }
+        else { wop = if vty == 9 { 57u32 } else { 55u32 }; }
+        wasm_byte(encoding, wop);
+        wasm_byte(encoding, 0);
+        wasm_byte(encoding, 0);
+        wasm_byte(encoding, 65);
+        return wasm_byte(encoding, 0); // Unit result
+    }
+    if op == 606 {
+        wasm_byte(encoding, 65);
+        return wasm_byte(encoding, 0);
+    }
+    if op == 611 {
+        let l0 = tape[row + 2];
+        let l1 = tape[l0 + 2];
+        let l2 = tape[l1 + 2];
+        encode_value(encoding, tape, tape[l0 + 1]);
+        encode_value(encoding, tape, tape[l1 + 1]);
+        encode_value(encoding, tape, tape[l2 + 1]);
+        wasm_byte(encoding, 252);
+        if tape[row + 1] == 2 {
+            wasm_byte(encoding, 11); // memory.fill
+            wasm_byte(encoding, 0);
+        } else {
+            wasm_byte(encoding, 10); // memory.copy
+            wasm_byte(encoding, 0);
+            wasm_byte(encoding, 0);
+        }
+        wasm_byte(encoding, 65);
+        return wasm_byte(encoding, 0);
+    }
+    wasm_byte(encoding, 65);
+    wasm_byte(encoding, 0)
+}

@@ -302,3 +302,34 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
 Run `just check-io-net-tls-wasi2` to verify streams, sync FS, IPv4/IPv6 TCP + UDP,
 pure adapter-free WASI 0.2 (`wasm32-wasip2`), static zero-libc preservation, and
 end-to-end host TLS 1.3 + HTTPS.
+
+## Native systems and kernel foundation modules
+
+Zero-allocation, freestanding- and kernel-profile-safe (`-Dos=none -Dprofile=kernel`)
+modules built on transparent opaque single-variant ADTs, `#repr(C)`/`#align(N)`
+layouts, `Option<NonNull<T>>` zero-niche optimization, and explicit `unsafe` blocks:
+
+- `ptr.dew`: Opaque transparent pointer abstractions `Ptr<t>`, `MutPtr<t>`, and
+  `#non_zero NonNull<t>` with typed arithmetic (`ptr_add`, `ptr_sub`, `ptr_offset`,
+  `ptr_byte_offset`, `ptr_diff`), alignment checks, casts, aligned/unaligned/volatile
+  reads and writes, bulk memory copy/move/set, and zero-niche `Option<NonNull<t>>`
+  constructors (`non_null_new`, `non_null_from_addr`).
+- `slice.dew`: Two-word `#repr(C)` non-owning native slices `Slice<t>` and
+  `MutSlice<t>` with checked (`slice_get`, `slice_at`, `mut_slice_set`, `slice_subrange`)
+  and `unsafe` unchecked indexing plus bulk fill/copy helpers. Requires `ptr.dew`.
+- `addr.dew`: Nine distinct opaque zero-overhead address-domain types (`PhysAddr`,
+  `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr<t>`, `MmioPtr<t>`,
+  `PerCpuPtr<t>`, `Handle<t>`) preventing accidental domain mixing at compile time.
+  Requires `ptr.dew`.
+- `atomic.dew`: Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and
+  `AtomicBool` wrappers with Relaxed/Acquire/Release/AcqRel/SeqCst operations and
+  compiler/hardware memory fences. Requires `ptr.dew`.
+- `alloc_foundation.dew`: Seven caller-backed, zero-heap allocators and intrusive
+  kernel data structures: `BumpAllocator`, `ObjectPool<t>`, `FrameBitmapAllocator`,
+  `IntrusiveList`, `IntrusiveAvlTree` (with full BST/height/balance/parent invariant
+  verification), `RingBuffer<t>`, and 4 KiB page-sized `SlabAllocator<t>` with
+  empty-page reclamation. Requires `ptr.dew` and `addr.dew`.
+
+Run `just check-native-memory` to run the full positive, negative, cross-module
+opacity, native allocator execution, `llvm-objdump` codegen inspection, and
+bare-metal `-Dos=none -Dprofile=kernel` ELF verification suite.

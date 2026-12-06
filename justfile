@@ -277,6 +277,10 @@ check-language-service: language-service fmt-bin
 check-opaque-newtypes: self-host
     {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }} --bootstrap build/dewdrop
 
+# Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
+check-native-memory: self-host
+    {{ quote(PYTHON) }} scripts/check_native_memory.py --compiler {{ quote(SELF_HOST_EXE) }}
+
 # Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
 check-ir-dump *args: self-host
     {{ quote(PYTHON) }} scripts/check_ir_dump.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}

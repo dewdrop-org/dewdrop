@@ -9,7 +9,7 @@ import tempfile
 from build_self_host import ROOT, source_files
 
 
-PROLOGUE = "    native_prologue(code, arity, homes, function, module,"
+PROLOGUE = "    native_prologue(code, arity, homes, function, module, if has_vectors"
 LOOP_FAULT = """fn inject_loop_clobber(code: Words, tape: Words) -> Unit {
     var parameter = 7u32;
     while parameter < tape.length {

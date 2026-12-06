@@ -1,0 +1,637 @@
+// Native memory layout engine, declaration attributes, generalized inline
+// arrays [T; N], and compile-time layout queries (sizeof/alignof/offsetof/etc.).
+
+// Layout flags packed into declaration[shape + 15] alongside bit 0 (opaque):
+//   bits 1..3:  repr mode (0=default, 1=C, 2=packed, 3=transparent)
+//   bit 4 (16): #non_zero
+//   bits 8..15: explicit align_log2 + 1 (0=none, k -> align = 1 << (k - 1))
+//   bit 16:     niche-zero Option<NonNull<T>> / Option<fn(...)>
+//   bit 17:     has native layout attribute or inline array field
+//   bit 18:     native layout computation in progress (cycle guard)
+
+fn shape_repr_mode(module: Words, shape: U32) -> U32 { (module[shape + 15] >> 1) & 7 }
+fn shape_is_non_zero(module: Words, shape: U32) -> Bool { (module[shape + 15] & 16) != 0 }
+fn shape_is_niche_zero(module: Words, shape: U32) -> Bool { (module[shape + 15] & 65536) != 0 }
+fn shape_has_native_attr(module: Words, shape: U32) -> Bool {
+    (module[shape + 15] & (14u32 | (255u32 << 8) | 131072u32)) != 0
+}
+fn shape_explicit_align(module: Words, shape: U32) -> U32 {
+    let k = (module[shape + 15] >> 8) & 255;
+    if k == 0 { 1u32 } else { 1u32 << (k - 1) }
+}
+
+fn inline_array_type(ty: U32) -> Bool { ty >= TY_INLINE_ARRAY_BASE && ty < TY_FNPTR_BASE }
+fn fnptr_type(ty: U32) -> Bool { ty >= TY_FNPTR_BASE && ty < TY_FIXED_ARRAY_BIT }
+
+fn grow_inline_array_index(module: Words, info: U32) -> Unit {
+    let old = module[info + 54];
+    let count = module[info + 55];
+    let cap = module[info + 56];
+    let new_cap = if cap == 0 { 16u32 } else { cap * 2 };
+    let first = module.length;
+    var i = 0u32;
+    while i < count {
+        module.push(module[old + i]);
+        i = i + 1;
+    }
+    append_zero_words(module, new_cap - count);
+    module[info + 54] = first;
+    module[info + 56] = new_cap;
+}
+
+fn intern_inline_array(module: Words, elem: U32, count: U32) -> U32 {
+    let info = module_info(module);
+    let total = module[info + 55];
+    let index_base = module[info + 54];
+    var i = 0u32;
+    while i < total {
+        let desc = module[index_base + i];
+        if module[desc] == elem && module[desc + 1] == count {
+            return TY_INLINE_ARRAY_BASE + i;
+        }
+        i = i + 1;
+    }
+    if total >= module[info + 56] { grow_inline_array_index(module, info); }
+    let desc = module.length;
+    module.push(elem);
+    module.push(count);
+    module[module[info + 54] + total] = desc;
+    module[info + 55] = total + 1;
+    TY_INLINE_ARRAY_BASE + total
+}
+
+fn inline_array_elem(module: Words, ty: U32) -> U32 {
+    let desc = module[module[module_info(module) + 54] + (ty - TY_INLINE_ARRAY_BASE)];
+    module[desc]
+}
+
+fn inline_array_len(module: Words, ty: U32) -> U32 {
+    let desc = module[module[module_info(module) + 54] + (ty - TY_INLINE_ARRAY_BASE)];
+    module[desc + 1]
+}
+
+fn layout_align_up_checked(off: U32, al: U32) -> U32 {
+    if al <= 1 { return off; }
+    let add = al - 1;
+    if off > 0x7FFF_FFFFu32 - add { return U32_MAX; }
+    (off + add) & (0u32 - al)
+}
+
+fn layout_add_checked(a: U32, b: U32) -> U32 {
+    if a > 0x7FFF_FFFFu32 - b { return U32_MAX; }
+    a + b
+}
+
+fn layout_mul_checked(a: U32, b: U32) -> U32 {
+    if a == 0 || b == 0 { return 0; }
+    if a > 0x7FFF_FFFFu32 / b { return U32_MAX; }
+    a * b
+}
+
+fn power_of_two_log2(value: U32) -> U32 {
+    if value == 0 || (value & (value - 1)) != 0 || value > 16777216u32 { return 0; }
+    var v = value;
+    var k = 1u32;
+    while v > 1 { v = v >> 1; k = k + 1; }
+    k
+}
+
+fn valid_section_name_byte(ch: U32) -> Bool {
+    letter(ch) || digit(ch) || ch == '.' || ch == '-' || ch == '_'
+}
+
+// Parse zero or more leading `#...` attributes before a top-level declaration.
+// Writes packed layout flags into `out[0]` and optional section token bounds
+// into `out[1]`/`out[2]`. Returns next token offset, or U32_MAX on error
+// (recording error byte position in `out[3]`).
+fn parse_decl_attributes(start: U32, limit: U32, out: Words) -> U32 {
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = start;
+    var cursor = start;
+    while true {
+        let tok = scan_range(cursor, limit);
+        let at = u32_low(tok);
+        let stop = u32_high(tok);
+        if at == stop || source_byte(at) != '#' || stop - at != 1 { return at; }
+        let name = scan_range(stop, limit);
+        if !name_token(name) { out[3] = u32_low(name); return U32_MAX; }
+        if feature_word(name, "non_zero") {
+            if (out[0] & 16) != 0 { out[3] = u32_low(name); return U32_MAX; }
+            out[0] = out[0] | 16u32;
+            cursor = u32_high(name);
+            continue;
+        }
+        let open = scan_range(u32_high(name), limit);
+        if !feature_punctuation(open, 40) { out[3] = u32_low(open); return U32_MAX; }
+        if feature_word(name, "repr") {
+            if ((out[0] >> 1) & 7) != 0 { out[3] = u32_low(name); return U32_MAX; }
+            let arg = scan_range(u32_high(open), limit);
+            var mode = 0u32;
+            if feature_word(arg, "C") { mode = 1; }
+            else if feature_word(arg, "packed") { mode = 2; }
+            else if feature_word(arg, "transparent") { mode = 3; }
+            else { out[3] = u32_low(arg); return U32_MAX; }
+            let close = scan_range(u32_high(arg), limit);
+            if !feature_punctuation(close, 41) { out[3] = u32_low(close); return U32_MAX; }
+            out[0] = out[0] | (mode << 1);
+            cursor = u32_high(close);
+        } else if feature_word(name, "align") {
+            if ((out[0] >> 8) & 255) != 0 { out[3] = u32_low(name); return U32_MAX; }
+            let arg = scan_range(u32_high(open), limit);
+            let align_val = decimal_extent(u32_low(arg), u32_high(arg));
+            let k = if align_val == U32_MAX { 0u32 } else { power_of_two_log2(align_val) };
+            if k == 0 { out[3] = u32_low(arg); return U32_MAX; }
+            let close = scan_range(u32_high(arg), limit);
+            if !feature_punctuation(close, 41) { out[3] = u32_low(close); return U32_MAX; }
+            out[0] = out[0] | (k << 8);
+            cursor = u32_high(close);
+        } else if feature_word(name, "section") {
+            if out[1] != 0 { out[3] = u32_low(name); return U32_MAX; }
+            let arg = scan_range(u32_high(open), limit);
+            let sfirst = u32_low(arg);
+            let sstop = u32_high(arg);
+            if sstop - sfirst < 3 || source_byte(sfirst) != 34 { out[3] = sfirst; return U32_MAX; }
+            let quoted = quote_end(sfirst, sstop);
+            if u32_high(quoted) == 0 || u32_low(quoted) != sstop { out[3] = sfirst; return U32_MAX; }
+            var sc = sfirst + 1;
+            var slen = 0u32;
+            while sc < sstop - 1 {
+                let dec = quoted_byte(sc, sstop - 1);
+                if u32_high(dec) == U32_MAX { out[3] = u32_low(dec); return U32_MAX; }
+                let b = u32_low(dec);
+                if slen == 64 || !valid_section_name_byte(b) { out[3] = sc; return U32_MAX; }
+                sc = u32_high(dec);
+                slen = slen + 1;
+            }
+            if slen == 0 { out[3] = sfirst; return U32_MAX; }
+            let close = scan_range(sstop, limit);
+            if !feature_punctuation(close, 41) { out[3] = u32_low(close); return U32_MAX; }
+            out[1] = sfirst;
+            out[2] = sstop;
+            cursor = u32_high(close);
+        } else {
+            out[3] = u32_low(name);
+            return U32_MAX;
+        }
+    }
+    cursor
+}
+
+fn record_section_attr(module: Words, row: U32, span: U64) -> Unit {
+    let info = module_info(module);
+    let entry = module.length;
+    module.push(row);
+    module.push(u32_low(span));
+    module.push(u32_high(span));
+    module.push(module[info + 61]);
+    module[info + 61] = entry;
+}
+
+fn find_section_attr(module: Words, row: U32) -> U64 {
+    var entry = module[module_info(module) + 61];
+    while entry != 0 {
+        if module[entry] == row { return u32_pair(module[entry + 1], module[entry + 2]); }
+        entry = module[entry + 3];
+    }
+    0u64
+}
+
+fn find_native_layout_cache(module: Words, shape: U32) -> U32 {
+    var entry = module[module_info(module) + 60];
+    while entry != 0 {
+        if module[entry] == shape { return entry; }
+        entry = module[entry + 5];
+    }
+    0
+}
+
+// Compute and cache native byte layout for a nominal struct/enum shape.
+// Cache record: [shape, size, align, sum_field_sizes, offsets_start, next]
+// Returns cache entry index, or 0 on error (cycle / overflow / invalid layout).
+recursive fn ensure_native_shape_layout(module: Words, shape: U32, nesting: U32) -> U32 {
+    let cached = find_native_layout_cache(module, shape);
+    if cached != 0 { return cached; }
+    if nesting >= 128 || (module[shape + 15] & 262144u32) != 0 { return 0; }
+    let status = layout_shape(module, shape, 0);
+    if status != 0 { return 0; }
+    let explicit_align = shape_explicit_align(module, shape);
+    let repr_mode = shape_repr_mode(module, shape);
+    if repr_mode == 2 && explicit_align > 1 { return 0; }
+
+    module[shape + 15] = module[shape + 15] | 262144u32;
+    var total_size = 0u32;
+    var total_align = explicit_align;
+    var sum_sizes = 0u32;
+    var offsets_start = 0u32;
+    var failed = false;
+
+    let kind = module[shape + 3];
+    if kind == 4 && is_newtype(module, shape + 16384) {
+        let inner_lay = native_type_layout(module, repr_type(module, shape + 16384), nesting + 1);
+        if inner_lay == U64_MAX { failed = true; }
+        else {
+            let isz = u32_low(inner_lay);
+            let ial = u32_high(inner_lay);
+            if ial > total_align { total_align = ial; }
+            total_size = layout_align_up_checked(isz, total_align);
+            if total_size == U32_MAX { failed = true; }
+            sum_sizes = isz;
+        }
+    } else if kind == 4 && shape_is_niche_zero(module, shape) {
+        let ptr_sz = if target_is_64bit(module) { 8u32 } else { 4u32 };
+        if ptr_sz > total_align { total_align = ptr_sz; }
+        total_size = layout_align_up_checked(ptr_sz, total_align);
+        sum_sizes = ptr_sz;
+    } else if kind == 3 {
+        let count = module[shape + 2];
+        let fields = module[shape + 8];
+        let off_buf: Array<U32> = [];
+        var i = 0u32;
+        var off = 0u32;
+        var nonzero_count = 0u32;
+        var nonzero_size = 0u32;
+        var nonzero_align = 1u32;
+        while i < count {
+            let fty = module[fields + i * 4 + 2];
+            let flay = native_type_layout(module, fty, nesting + 1);
+            if flay == U64_MAX { failed = true; break; }
+            let fsz = u32_low(flay);
+            let fal = u32_high(flay);
+            sum_sizes = layout_add_checked(sum_sizes, fsz);
+            if sum_sizes == U32_MAX { failed = true; break; }
+            if repr_mode == 3 {
+                off_buf.push(0);
+                off_buf.push(fal);
+                if fsz != 0 {
+                    nonzero_count = nonzero_count + 1;
+                    nonzero_size = fsz;
+                    nonzero_align = fal;
+                }
+            } else if repr_mode == 2 {
+                off_buf.push(off);
+                off_buf.push(1);
+                off = layout_add_checked(off, fsz);
+                if off == U32_MAX { failed = true; break; }
+            } else {
+                off = layout_align_up_checked(off, fal);
+                if off == U32_MAX { failed = true; break; }
+                off_buf.push(off);
+                off_buf.push(fal);
+                off = layout_add_checked(off, fsz);
+                if off == U32_MAX { failed = true; break; }
+                if fal > total_align { total_align = fal; }
+            }
+            i = i + 1;
+        }
+        if !failed {
+            if repr_mode == 3 {
+                if count == 0 || nonzero_count > 1 { failed = true; }
+                else {
+                    if nonzero_align > total_align { total_align = nonzero_align; }
+                    total_size = layout_align_up_checked(nonzero_size, total_align);
+                    if total_size == U32_MAX { failed = true; }
+                }
+            } else if repr_mode == 2 {
+                total_align = 1;
+                total_size = off;
+            } else {
+                total_size = layout_align_up_checked(off, total_align);
+                if total_size == U32_MAX { failed = true; }
+            }
+        }
+        if !failed {
+            offsets_start = module.length;
+            var j = 0u32;
+            while j < off_buf.length {
+                module.push(off_buf[j]);
+                j = j + 1;
+            }
+        }
+    } else if kind == 4 {
+        // Tagged enum: U32 discriminant (size 4, align 4) + max variant payload.
+        var max_vsize = 0u32;
+        var max_valign = 1u32;
+        var variant = module[shape + 8];
+        var rem = module[shape + 2];
+        while rem != 0 {
+            let fcount = module[variant + 3];
+            var fi = 0u32;
+            var voff = 0u32;
+            var valign = 1u32;
+            while fi < fcount {
+                let fty = module[variant + 6 + fi * 4 + 2];
+                let flay = native_type_layout(module, fty, nesting + 1);
+                if flay == U64_MAX { failed = true; break; }
+                let fsz = u32_low(flay);
+                let fal = u32_high(flay);
+                voff = layout_align_up_checked(voff, fal);
+                if voff == U32_MAX { failed = true; break; }
+                voff = layout_add_checked(voff, fsz);
+                if voff == U32_MAX { failed = true; break; }
+                if fal > valign { valign = fal; }
+                fi = fi + 1;
+            }
+            if failed { break; }
+            voff = layout_align_up_checked(voff, valign);
+            if voff == U32_MAX { failed = true; break; }
+            if voff > max_vsize { max_vsize = voff; }
+            if valign > max_valign { max_valign = valign; }
+            variant = module[variant + 4];
+            rem = rem - 1;
+        }
+        if !failed {
+            if 4u32 > total_align { total_align = 4; }
+            if max_valign > total_align { total_align = max_valign; }
+            let payload_off = layout_align_up_checked(4, max_valign);
+            let raw_end = if payload_off == U32_MAX { U32_MAX } else { layout_add_checked(payload_off, max_vsize) };
+            total_size = if raw_end == U32_MAX { U32_MAX } else { layout_align_up_checked(raw_end, total_align) };
+            if total_size == U32_MAX { failed = true; }
+            sum_sizes = layout_add_checked(4, max_vsize);
+        }
+    } else {
+        failed = true;
+    }
+
+    module[shape + 15] = module[shape + 15] & (U32_MAX ^ 262144u32);
+    if failed { return 0; }
+    let info = module_info(module);
+    let entry = module.length;
+    module.push(shape);
+    module.push(total_size);
+    module.push(total_align);
+    module.push(sum_sizes);
+    module.push(offsets_start);
+    module.push(module[info + 60]);
+    module[info + 60] = entry;
+    entry
+}
+
+// Returns u32_pair(size_bytes, align_bytes), or U64_MAX on invalid/cyclic/overflow layout.
+recursive fn native_type_layout(module: Words, ty: U32, nesting: U32) -> U64 {
+    if nesting >= 128 { return U64_MAX; }
+    if ty == 10 { return u32_pair(0, 1); } // Unit
+    if ty == 5 || ty == 6 || ty == 11 { return u32_pair(1, 1); } // Bool, U8, I8
+    if ty == 12 || ty == 13 { return u32_pair(2, 2); } // U16, I16
+    if ty == 1 || ty == 2 || ty == 8 || ty == 18 || ty == 19 { return u32_pair(4, 4); }
+    if ty == 3 || ty == 4 || ty == 9 || ty == 14 || ty == 15 { return u32_pair(8, 8); }
+    if fnptr_type(ty) {
+        let p = if target_is_64bit(module) { 8u32 } else { 4u32 };
+        return u32_pair(p, p);
+    }
+    if vector_type(ty) {
+        let vsz = if wide_vector_type(ty) { 32u32 } else { 16u32 };
+        return u32_pair(vsz, vsz);
+    }
+    if fixed_bytes(ty) {
+        return u32_pair(ty - TY_FIXED_BYTES_BASE, 1);
+    }
+    if fixed_array(ty) {
+        let elem = fixed_array_element(ty);
+        let count = fixed_array_length(ty);
+        let elay = native_type_layout(module, elem, nesting + 1);
+        if elay == U64_MAX { return U64_MAX; }
+        let stride = layout_align_up_checked(u32_low(elay), u32_high(elay));
+        if stride == U32_MAX { return U64_MAX; }
+        let total = layout_mul_checked(stride, count);
+        if total == U32_MAX { return U64_MAX; }
+        return u32_pair(total, u32_high(elay));
+    }
+    if inline_array_type(ty) {
+        let elem = inline_array_elem(module, ty);
+        let count = inline_array_len(module, ty);
+        let elay = native_type_layout(module, elem, nesting + 1);
+        if elay == U64_MAX { return U64_MAX; }
+        let stride = layout_align_up_checked(u32_low(elay), u32_high(elay));
+        if stride == U32_MAX { return U64_MAX; }
+        let total = layout_mul_checked(stride, count);
+        if total == U32_MAX { return U64_MAX; }
+        return u32_pair(total, u32_high(elay));
+    }
+    if tuple_type(ty) {
+        let count = tuple_count(module, ty);
+        var i = 0u32;
+        var off = 0u32;
+        var max_a = 1u32;
+        while i < count {
+            let elay = native_type_layout(module, tuple_element(module, ty, i), nesting + 1);
+            if elay == U64_MAX { return U64_MAX; }
+            off = layout_align_up_checked(off, u32_high(elay));
+            if off == U32_MAX { return U64_MAX; }
+            off = layout_add_checked(off, u32_low(elay));
+            if off == U32_MAX { return U64_MAX; }
+            if u32_high(elay) > max_a { max_a = u32_high(elay); }
+            i = i + 1;
+        }
+        let sz = layout_align_up_checked(off, max_a);
+        if sz == U32_MAX { return U64_MAX; }
+        return u32_pair(sz, max_a);
+    }
+    if nominal_type(ty) {
+        let entry = ensure_native_shape_layout(module, ty - 16384, nesting);
+        if entry == 0 { return U64_MAX; }
+        return u32_pair(module[entry + 1], module[entry + 2]);
+    }
+    U64_MAX
+}
+
+fn native_type_padding(module: Words, ty: U32) -> U64 {
+    let lay = native_type_layout(module, ty, 0);
+    if lay == U64_MAX { return U64_MAX; }
+    if nominal_type(ty) {
+        let entry = ensure_native_shape_layout(module, ty - 16384, 0);
+        if entry == 0 { return U64_MAX; }
+        let total = module[entry + 1];
+        let sum = module[entry + 3];
+        return u32_pair(if total >= sum { total - sum } else { 0u32 }, 0);
+    }
+    if tuple_type(ty) {
+        let count = tuple_count(module, ty);
+        var i = 0u32;
+        var sum = 0u32;
+        while i < count {
+            let elay = native_type_layout(module, tuple_element(module, ty, i), 0);
+            if elay == U64_MAX { return U64_MAX; }
+            sum = sum + u32_low(elay);
+            i = i + 1;
+        }
+        return u32_pair(u32_low(lay) - sum, 0);
+    }
+    u32_pair(0, 0)
+}
+
+// Returns u32_pair(byte_offset, field_align) for a named field in a struct, or U64_MAX on error.
+fn native_struct_field_info(module: Words, ty: U32, first: U32, stop: U32) -> U64 {
+    if !nominal_type(ty) { return U64_MAX; }
+    let shape = ty - 16384;
+    if module[shape + 3] != 3 { return U64_MAX; }
+    let entry = ensure_native_shape_layout(module, shape, 0);
+    if entry == 0 { return U64_MAX; }
+    let fields = module[shape + 8];
+    let count = module[shape + 2];
+    let field = declared_field(module, u32_pair(fields, count), first, stop);
+    if field == 0 { return U64_MAX; }
+    let ordinal = (field - fields) / 4;
+    let offsets = module[entry + 4];
+    u32_pair(module[offsets + ordinal * 2], module[offsets + ordinal * 2 + 1])
+}
+
+// Decodes a quoted field name literal `"field"` without allocating .rodata and
+// matches it against the struct's declared fields.
+fn native_struct_field_info_quoted(module: Words, ty: U32, qfirst: U32, qstop: U32) -> U64 {
+    if qstop - qfirst < 3 || source_byte(qfirst) != 34 { return U64_MAX; }
+    let quoted = quote_end(qfirst, qstop);
+    if u32_high(quoted) == 0 || u32_low(quoted) != qstop { return U64_MAX; }
+    if !nominal_type(ty) { return U64_MAX; }
+    let shape = ty - 16384;
+    if module[shape + 3] != 3 { return U64_MAX; }
+    let entry = ensure_native_shape_layout(module, shape, 0);
+    if entry == 0 { return U64_MAX; }
+    let fields = module[shape + 8];
+    let count = module[shape + 2];
+    let extent = host_name_extent(qfirst, qstop);
+    if extent == U32_MAX || extent == 0 { return U64_MAX; }
+    var i = 0u32;
+    while i < count {
+        let f = fields + i * 4;
+        let a = module[f];
+        let b = module[f + 1];
+        let nf = if a > b { b } else { a };
+        let ns = if a > b { a } else { b };
+        if ns - nf == extent && raw_symbol_matches_source(qfirst, qstop, nf, extent) {
+            let offsets = module[entry + 4];
+            return u32_pair(module[offsets + i * 2], module[offsets + i * 2 + 1]);
+        }
+        i = i + 1;
+    }
+    U64_MAX
+}
+
+// True iff all-zero bytes are a valid representation for `ty`.
+recursive fn type_allows_zeroed(module: Words, ty: U32, nesting: U32) -> Bool {
+    if nesting >= 128 { return false; }
+    if integer_type(ty) || float_type(ty) || ty == 5 || ty == 10 || vector_type(ty) { return true; }
+    if fnptr_type(ty) { return false; }
+    if fixed_bytes(ty) { return true; }
+    if fixed_array(ty) { return type_allows_zeroed(module, fixed_array_element(ty), nesting + 1); }
+    if inline_array_type(ty) { return type_allows_zeroed(module, inline_array_elem(module, ty), nesting + 1); }
+    if tuple_type(ty) {
+        let count = tuple_count(module, ty);
+        var i = 0u32;
+        while i < count {
+            if !type_allows_zeroed(module, tuple_element(module, ty, i), nesting + 1) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    if nominal_type(ty) {
+        let shape = ty - 16384;
+        let family = type_family(module, shape);
+        if shape_is_non_zero(module, family) { return false; }
+        if shape_is_niche_zero(module, shape) { return true; }
+        if is_newtype(module, ty) { return type_allows_zeroed(module, newtype_inner(module, ty), nesting + 1); }
+        if module[shape + 3] == 3 {
+            let fields = module[shape + 8];
+            let count = module[shape + 2];
+            var i = 0u32;
+            while i < count {
+                if !type_allows_zeroed(module, module[fields + i * 4 + 2], nesting + 1) { return false; }
+                i = i + 1;
+            }
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+// Returns layout intrinsic kind:
+//   1 = sizeof::<T>()
+//   2 = alignof::<T>()
+//   3 = strideof::<T>()
+//   4 = paddingof::<T>()
+//   5 = offsetof::<T>("field")
+//   6 = field_alignof::<T>("field")
+//   7 = target_pointer_width()
+//   8 = target_is_little_endian()
+fn layout_intrinsic_kind(first: U32, stop: U32) -> U32 {
+    let count = stop - first;
+    if count < 6 || count > 23 { return 0; }
+    let tok = u32_pair(first, stop);
+    if count == 6 && feature_word(tok, "sizeof") { return 1; }
+    if count == 7 && feature_word(tok, "alignof") { return 2; }
+    if count == 8 {
+        if feature_word(tok, "strideof") { return 3; }
+        if feature_word(tok, "offsetof") { return 5; }
+    }
+    if count == 9 && feature_word(tok, "paddingof") { return 4; }
+    if count == 13 && feature_word(tok, "field_alignof") { return 6; }
+    if count == 20 && feature_word(tok, "target_pointer_width") { return 7; }
+    if count == 23 && feature_word(tok, "target_is_little_endian") { return 8; }
+    0
+}
+
+fn layout_intrinsic_call(bounds: U64, kind: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let start = u32_low(bounds);
+    let limit = u32_high(bounds);
+    let usize_ty = target_usize_type(module);
+    if kind == 7 || kind == 8 {
+        let open = scan_range(start, limit);
+        if token_tag(open) != 40 { return expression_error(u32_low(open)); }
+        let close = scan_range(u32_high(open), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        if kind == 7 {
+            let w = if target_is_64bit(module) { 8u64 } else { 4u64 };
+            return u32_pair(constant_node(tape, usize_ty, w), u32_high(close));
+        }
+        return u32_pair(constant_node(tape, 5, 1u64), u32_high(close));
+    }
+    // Parse `::<T>()` or `::<T>("field")`
+    let sep = scan_range(start, limit);
+    if token_tag(sep) != 58 || u32_high(sep) - u32_low(sep) != 2 || source_byte(u32_high(sep) - 1) != 58 {
+        return expression_error(u32_low(sep));
+    }
+    let lt = scan_range(u32_high(sep), limit);
+    if token_tag(lt) != 60 || u32_high(lt) - u32_low(lt) != 1 { return expression_error(u32_low(lt)); }
+    let ctx = if caller != 0 { routine_type_context(module, caller) } else { 0u64 };
+    let resolved = require_type_layout(module, resolve_type_range(u32_high(lt), limit, module, ctx, 0, module));
+    if u32_high(resolved) == U32_MAX { return resolved; }
+    let ty = u32_low(resolved);
+    let gt = scan_range(u32_high(resolved), limit);
+    if range_tag(u32_low(gt), u32_high(gt)) != 62 { return expression_error(u32_low(gt)); }
+    let open = scan_range(u32_low(gt) + 1, limit);
+    if token_tag(open) != 40 { return expression_error(u32_low(open)); }
+    if kind == 5 || kind == 6 {
+        let field_tok = scan_range(u32_high(open), limit);
+        let close = scan_range(u32_high(field_tok), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        let finfo = native_struct_field_info_quoted(module, ty, u32_low(field_tok), u32_high(field_tok));
+        if finfo == U64_MAX { return expression_error(u32_low(field_tok)); }
+        let val = if kind == 5 { u32_low(finfo) } else { u32_high(finfo) };
+        return u32_pair(constant_node(tape, usize_ty, u32_pair(val, 0)), u32_high(close));
+    }
+    let close = scan_range(u32_high(open), limit);
+    if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+    if kind == 4 {
+        let pad = native_type_padding(module, ty);
+        if pad == U64_MAX { return expression_error(start); }
+        return u32_pair(constant_node(tape, usize_ty, u32_pair(u32_low(pad), 0)), u32_high(close));
+    }
+    let lay = native_type_layout(module, ty, 0);
+    if lay == U64_MAX { return expression_error(start); }
+    var out = 0u32;
+    if kind == 1 { out = u32_low(lay); }
+    else if kind == 2 { out = u32_high(lay); }
+    else {
+        // strideof::<T>(): for an array type [E; N], return element stride; for any T, return align_up(sizeof(T), alignof(T)).
+        var elem_lay = lay;
+        if fixed_bytes(ty) { elem_lay = u32_pair(1, 1); }
+        else if fixed_array(ty) { elem_lay = native_type_layout(module, fixed_array_element(ty), 0); }
+        else if inline_array_type(ty) { elem_lay = native_type_layout(module, inline_array_elem(module, ty), 0); }
+        if elem_lay == U64_MAX { return expression_error(start); }
+        out = layout_align_up_checked(u32_low(elem_lay), u32_high(elem_lay));
+        if out == U32_MAX { return expression_error(start); }
+    }
+    u32_pair(constant_node(tape, usize_ty, u32_pair(out, 0)), u32_high(close))
+}
