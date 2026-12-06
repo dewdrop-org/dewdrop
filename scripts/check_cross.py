@@ -69,7 +69,7 @@ def x86_simd_oracle(args, work):
     run(args.compiler, f"-Dtarget={target}", source, obj)
     link_program(args, work, target, shared, obj, exe)
     native = platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64")
-    command = (exe,) if native else (args.qemu_x86_64, exe)
+    command = (exe,) if native else (args.qemu_x86_64, "-cpu", "max", exe)
     out, err = run(*command)
     if len(out) != 22 * 16 or err:
         raise AssertionError(f"x86_64 SIMD oracle produced {len(out)} bytes and {err!r}")

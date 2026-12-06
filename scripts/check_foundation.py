@@ -148,7 +148,7 @@ def check_linux(args, compiler, self_hosted, work, arch):
                 raise RuntimeError(f"qemu-{arch} is required to execute {binary}")
             print(f"linux-{arch}: compiled and linked, execution unavailable")
             return
-        launcher = (emulator,)
+        launcher = (emulator, "-cpu", "max") if arch == "x86_64" else (emulator,)
     source = work / "input.dew"
     command = (*launcher, binary)
     environment = {**os.environ, "DEW_FOUNDATION_VERIFY": "1"}

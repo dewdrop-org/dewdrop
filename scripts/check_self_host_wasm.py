@@ -139,6 +139,8 @@ def check_execution_fixtures(compiler, fixtures, runner, directory):
             suffix = "wasm" if target == "wasm32-wasi" else f"{target}.o"
             reference = fixtures / f"{name}.{suffix}"
             arguments = (fixture_profile(name, target),)
+            if target != "wasm32-wasi":
+                arguments = (*arguments, f"-Dos={native_host_os()}")
             native_output(compiler, source, reference, arguments)
             expect_output(runner(source, artifact, diagnostic, arguments), artifact, diagnostic, reference)
         wasm = fixtures / f"{name}.wasm"
@@ -196,14 +198,16 @@ def check_package(compiler, fixtures, runner, directory):
     diagnostic = directory / "package-stderr"
 
     def compile_files(paths, target):
-        status, _ = runner(paths, artifact, diagnostic, (f"-Dtarget={target}",), preopen)
+        flags = (f"-Dtarget={target}",) if target == "wasm32-wasi" else (f"-Dtarget={target}", f"-Dos={native_host_os()}")
+        status, _ = runner(paths, artifact, diagnostic, flags, preopen)
         return status, artifact.read_bytes(), diagnostic.read_bytes()
 
     for target in ("wasm32-wasi", *NATIVE_TARGETS):
         suffix = "wasm" if target == "wasm32-wasi" else f"{target}.o"
         reference = fixtures / f"{PACKAGE_CASE}.{suffix}"
+        flags = (f"-Dtarget={target}",) if target == "wasm32-wasi" else (f"-Dtarget={target}", f"-Dos={native_host_os()}")
         with reference.open("wb") as output:
-            subprocess.run((compiler, f"-Dtarget={target}", *sources), stdout=output, check=True)
+            subprocess.run((compiler, *flags, *sources), stdout=output, check=True)
         status, data, message = compile_files(sources, target)
         if status or message or not data or data != reference.read_bytes():
             raise RuntimeError(f"package sources {target}: status {status}, {message!r}")

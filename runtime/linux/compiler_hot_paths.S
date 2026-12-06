@@ -1988,6 +1988,21 @@ fast_entry ds_compiler_load_tape
     jnz .Lload_abort
     jmp .Lload_generic_2byte
 
+.Lload_wide_generic:
+    test %r15d, %r15d
+    jz .Lload_generic_2byte
+    cmp %r14, %r13
+    je .Lload_abort
+    movzbl (%r13), %eax
+    inc %r13
+    cmp $128, %eax
+    jb .Lload_abort
+    mov %eax, %ecx
+    and $3, %ecx
+    cmp $3, %ecx
+    jne .Lload_abort
+    jmp .Lload_generic_2byte
+
 /* Short scalar row: low <= 65 && (low & 3) == 1 */
 .Lload_short_scalar:
     mov %r14, %rcx
@@ -2224,8 +2239,8 @@ fast_entry ds_compiler_save_tape
     mov %ecx, %ecx
     cmp %rcx, %r11
     jne .Lslow_ds_compiler_save_tape
-    /* Check capacity >= start + 3 + ((q * 30 + 3) >> 2) */
-    imul $30, %rax, %rax
+    /* Check capacity >= start + 3 + ((q * 31 + 3) >> 2) */
+    imul $31, %rax, %rax
     add $3, %rax
     shr $2, %rax
     add $3, %rax
@@ -3376,6 +3391,15 @@ fast_entry ds_compiler_save_tape
     inc %r13
     jmp .Lsave_gen_emit
 .Lsave_gen_2b:
+    test %r15d, %r15d
+    jz .Lsave_gen_2b_raw
+    mov %eax, %edx
+    and $3, %edx
+    cmp $3, %edx
+    jne .Lsave_gen_2b_raw
+    movb $255, (%r13)
+    inc %r13
+.Lsave_gen_2b_raw:
     mov %eax, %edx
     and $127, %edx
     or $128, %edx
@@ -3612,13 +3636,18 @@ slow_tail ds_compiler_save_tape
     .long .Lload_generic_2byte - .Lload_jt
     .long .Lload_generic_2byte - .Lload_jt
     .long .Lload_delta_move16 - .Lload_jt
-    /* 232..255: unused delta tags */
-    .rept 6
+    /* 232..251: unused delta tags */
+    .rept 5
     .long .Lload_generic_2byte - .Lload_jt
     .long .Lload_generic_2byte - .Lload_jt
     .long .Lload_generic_2byte - .Lload_jt
     .long .Lload_delta_invalid - .Lload_jt
     .endr
+    /* 252..255: 255 = TAG_WIDE_GENERIC_ESCAPE */
+    .long .Lload_generic_2byte - .Lload_jt
+    .long .Lload_generic_2byte - .Lload_jt
+    .long .Lload_generic_2byte - .Lload_jt
+    .long .Lload_wide_generic - .Lload_jt
 
 .p2align 4
 .Lsave_jt:

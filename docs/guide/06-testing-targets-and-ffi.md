@@ -114,7 +114,7 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 
 | `-Dtarget` value | Output Format | Default `-Dos` | Other Allowed `-Dos` |
 | --- | --- | --- | --- |
-| `x86_64`, `x86_64-fp16` | Relocatable ELF64 object | Host OS (`linux`, `macos`, `windows`) | `linux`, `macos`, `windows`, `unknown` |
+| `x86_64`, `x86_64-fp16` | Relocatable ELF64 object (x86-64-v3 AVX2/FMA/BMI by default; scalar-only under `-Dno_simd=true` / `-Dprofile=kernel`) | Host OS (`linux`, `macos`, `windows`) | `linux`, `macos`, `windows`, `unknown`, `none` |
 | `aarch64`, `aarch64-fp16` | Relocatable ELF64 object | Host OS | `linux`, `macos`, `windows`, `unknown` |
 | `riscv64`, `riscv64-fp16` | Relocatable ELF64 object | Host OS | `linux`, `unknown` |
 | `wasm32-wasi`, `wasm32-wasi-fp16` | Multi-memory core Wasm module | `wasi` | *(only `wasi`)* |

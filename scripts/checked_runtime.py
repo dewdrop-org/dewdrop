@@ -35,7 +35,7 @@ def add_runtime_selection(parser):
     parser.add_argument("-Dvectors_enabled", dest="vectors_enabled", default="true",
                         choices=("true", "false"), help="select SIMD in the Dew runtime byte scanner (default: true)")
     parser.add_argument("--runtime-target", default=None,
-                        help="override target passed when compiling the Dew checked runtime (e.g. x86_64-v3)")
+                        help="override target passed when compiling the Dew checked runtime (e.g. x86_64-fp16)")
 
 
 def runtime_compiler(args):

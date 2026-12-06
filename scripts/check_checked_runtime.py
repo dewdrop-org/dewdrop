@@ -40,7 +40,7 @@ def check_native_target(args, work, runtime, target):
         qemu = shutil.which(f"qemu-{target}") or shutil.which(f"qemu-{target}-static")
         if not qemu and args.require_emulators:
             raise RuntimeError(f"missing QEMU for {target}")
-        emulator = None if not qemu else (qemu,)
+        emulator = None if not qemu else ((qemu, "-cpu", "max") if target == "x86_64" else (qemu,))
     for fixture in (*LINUX_PROBES, *BYTE_PROBES, REFERENCE_PROBE):
         name = Path(fixture).stem
         subdir = work / f"{target}-{name}"

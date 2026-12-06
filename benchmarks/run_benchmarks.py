@@ -257,7 +257,7 @@ def build_dew(suite_id: str, extra_stdlib: list[str]) -> tuple[Path, float, int]
     out = BUILD_DIR / "dew" / suite_id
     out.parent.mkdir(parents=True, exist_ok=True)
     sources = [str(ROOT / s) for s in BASE_DEW_STDLIB] + [str(ROOT / s) for s in extra_stdlib] + [str(src)]
-    cmd_compile = [str(DEW_COMPILER), "-Dtarget=x86_64-v3", *sources]
+    cmd_compile = [str(DEW_COMPILER), "-Dtarget=x86_64", *sources]
     rc, _, err, ms_compile = run_cmd(cmd_compile, stdout_path=obj)
     if rc != 0:
         raise RuntimeError(f"Dew compile failed for {suite_id}:\n{err}")
@@ -266,8 +266,6 @@ def build_dew(suite_id: str, extra_stdlib: list[str]) -> tuple[Path, float, int]
         str(LINK_NATIVE),
         "--runtime-dew",
         str(DEW_COMPILER),
-        "--runtime-target",
-        "x86_64-v3",
         "linux-x86_64",
         str(obj),
         str(out),
@@ -357,7 +355,7 @@ def generate_markdown(data: dict) -> str:
         f"- **Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
         f"- **Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
         f"- **Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
-        f"- **Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64-v3` (direct-to-SSA ELF64, static zero-libc Linux binary)",
+        f"- **Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64` (x86-64-v3, direct-to-SSA ELF64, static zero-libc Linux binary)",
         "",
     ]
 
