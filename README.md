@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/inst
 irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
 ```
 
-**New to Dewdrop?** Start with the 2-minute [Getting Started](GETTING_STARTED.md) guide, or browse the full [Documentation Hub](docs/README.md) — covering the [Language Tour](docs/guide/02-language-tour.md), [Memory & Checked References](docs/guide/04-memory-arrays-and-references.md), the [Standard Library Handbook](docs/guide/05-stdlib-handbook.md), [Testing, Benchmarking & Targets](docs/guide/06-testing-targets-and-ffi.md), [Scoped Concurrency & SIMD](docs/guide/07-concurrency-and-simd.md), [Freestanding Dew & Compiler Internals](docs/guide/08-freestanding-and-internals.md), [Source Debugging & `ll-dew-b`](docs/ll-dew-b.md), and the [Quick Reference Cheat Sheet](docs/guide/09-cheat-sheet.md).
+**New to Dewdrop?** Start with the 2-minute [Getting Started](GETTING_STARTED.md) guide, or browse the full [Documentation Hub](docs/README.md) — covering the [Language Tour](docs/guide/02-language-tour.md), [Memory & Checked References](docs/guide/04-memory-arrays-and-references.md), the [Standard Library Handbook](docs/guide/05-stdlib-handbook.md), [Testing, Benchmarking & Targets](docs/guide/06-testing-targets-and-ffi.md), [Scoped Concurrency & SIMD](docs/guide/07-concurrency-and-simd.md), [Freestanding Dew & Compiler Internals](docs/guide/08-freestanding-and-internals.md), [Source Debugging & `dewbug`](docs/dewbug.md), and the [Quick Reference Cheat Sheet](docs/guide/09-cheat-sheet.md).
 
 ## Building from Source
 
@@ -42,9 +42,9 @@ The `dew` CLI wraps the self-hosted compiler and project tooling:
 - **Compile:** `dew [OPTIONS] [SOURCE ...] > output`
 - **Test:** Declare `test "description" { ... }` blocks and run `dew test` (natively, `-Dtarget=wasm32-wasi`, `-Dtarget=wasm32-wasip2`, or `-Druntime=slipstream`). See [Test declarations](docs/dew-syntax.md#23-test-declarations).
 - **Benchmark:** Declare `bench "name" { ... }` blocks with `black_box(x)` and run `dew bench` (supports `--save`, `--compare`, `--json`, and `-Dtarget=...`).
-- **Format:** Run `dew fmt [--check] [--stdout] [--indent N] [FILE ...]` (zero-AST streaming formatter; build the native binary with `just fmt-bin`).
+- **Format:** Run `dew fmt [--check] [--stdout] [--indent N] [FILE ...]` or standalone `dewfmt` (zero-AST streaming formatter; build all tiny standalone tool binaries with `just tools`, or individually via `just dew`, `just dewlink`, `just dewfmt`, `just dewbug`, `just dewtest`, `just dewbench`).
 - **JavaScript / TypeScript ESM:** Run `dew build -Dtarget=wasm-js -o dist/app app.dew` to emit `.wasm`, `.mjs`, and `.d.ts`.
-- **Editor & Debugging:** [`editors/vscode/`](editors/vscode/) provides TextMate highlighting, a Wasm-backed LSP (`just language-service`), formatting, and source debugging backed by [`ll-dew-b`](docs/ll-dew-b.md) (`just ll-dew-b`) or LLDB ([Debugging guide](docs/debugging.md)).
+- **Editor & Debugging:** [`editors/vscode/`](editors/vscode/) provides TextMate highlighting, a Wasm-backed LSP (`just language-service`), formatting, and source debugging backed by [`dewbug`](docs/dewbug.md) (`just dewbug`) or LLDB ([Debugging guide](docs/debugging.md)).
 
 ## Verification Suites
 
@@ -69,7 +69,7 @@ The [runtime platform contract](docs/runtime-platform.md) describes how to link 
 `just check-self-host-native` and `just check-self-host-native-rebuild` verify parity and the byte-identical self-hosting fixed point natively and under Wasmtime. See [self-host build and coverage](docs/self-host.md) and the [build and verification matrix](docs/runtime-migration.md).
 Pass [standard library source files](stdlib/README.md) (35 modules covering collections, SWAR, Zig-style streams, sync FS, IPv4/IPv6 TCP+UDP, host TLS, JSON, HTTP, and WASI/Facet) alongside your application, and run `just check-stdlib-modules` and `just check-io-net-tls-wasi2`.
 
-Additional feature gates: `just check-scoped-tasks`, `just check-foreign-imports`, `just check-wasm-js`, `just check-wide-params`, `just check-bench`, `just check-fmt`, `just check-language-service`, and `just check-ll-dew-b`.
+Additional feature gates: `just check-scoped-tasks`, `just check-foreign-imports`, `just check-wasm-js`, `just check-wide-params`, `just check-bench`, `just check-fmt`, `just check-language-service`, and `just check-dewbug`.
 
 See the [Stage 0 contract](docs/stage-0.md) for the original hard-slice grammar, ownership model, host ABI, and Slipstream reuse audit.
 

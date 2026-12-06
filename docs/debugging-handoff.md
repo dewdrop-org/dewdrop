@@ -1,6 +1,6 @@
 # Dewdrop debugging handoff
 
-The last completed work package is **P9 (Linux x86-64 release completion)** on branch `feat/ll-dew-b` (branched from `feat/debugging-support` at `70bfad14`). The working PR for the initial debugging series is draft #12. P8 and P9 are complete on Linux x86-64 (plus P6/P7 CI coverage across Linux AArch64, RV64 guest, macOS x64/ARM64, Windows x64/ARM64, and Wasmtime 39.0.0); the Python-free Dew-native debugger migration (**`ll-dew-b`**) is next. [Draft PR #12](https://github.com/jtenner/dewdrop/pull/12) | [`ll-dew-b` architecture specification](ll-dew-b.md) | [Requirements manifest](debugging-manifest.md)
+The last completed work package is **P9 (Linux x86-64 release completion)** on branch `feat/dewbug` (branched from `feat/debugging-support` at `70bfad14`). The working PR for the initial debugging series is draft #12. P8 and P9 are complete on Linux x86-64 (plus P6/P7 CI coverage across Linux AArch64, RV64 guest, macOS x64/ARM64, Windows x64/ARM64, and Wasmtime 39.0.0); the Python-free Dew-native debugger migration (**`dewbug`**) is next. [Draft PR #12](https://github.com/jtenner/dewdrop/pull/12) | [`dewbug` architecture specification](dewbug.md) | [Requirements manifest](debugging-manifest.md)
 
 ## Checkpoints
 
@@ -10,7 +10,7 @@ The last completed work package is **P9 (Linux x86-64 release completion)** on b
 | Complete native feature, P6 | `09272f03a0e7a386c042864ac4ce4863dddd61b8` | Linux x86-64 and AArch64, Linux RV64 in a system-mode guest, macOS x86-64 and AArch64, and Windows x64 and ARM64 passed their recorded suites. RV64 uses Bootstrap and excludes scoped tasks. Windows ARM64 application output passed, and its compiler driver is outside the release matrix. [Exact native commands and results](debugging-platforms.md) |
 | Named Wasmtime host, P7 | `886f0431fcc5ba3580dbadbca52f4a91d230544c` | The Linux x86-64 local suite and the hosted Wasmtime 39.0.0 job passed at this commit. [Hosted job](https://github.com/jtenner/dewdrop/actions/runs/46746349667/job/142997064663) |
 | Optimized debug, symbols, and self-host dogfood, P8 | `eef6be81` | `scripts/check_optimized_debug.py`, `scripts/check_dew_debugger.py`, `scripts/check_debug_bundle.py`, `scripts/check_native_debug.py`, `scripts/check_debug_model.py`, `scripts/check_wasm_debug.py`, and `just check-wasm-runtime check-output-parity check-self-host-native-rebuild check-scoped-tasks` all passed on Linux x86-64. |
-| Reliability, bounds, benchmarks, clean install, and docs, P9 | Working tree on `feat/ll-dew-b` | `scripts/check_p9_reliability.py`, `scripts/benchmark_debug_p9.py`, `scripts/check_clean_install_debug.py`, and full P0–P9 regression gates passed on Linux x86-64; tutorial, performance report, maintenance guide, and 77-requirement manifest published. |
+| Reliability, bounds, benchmarks, clean install, and docs, P9 | Working tree on `feat/dewbug` | `scripts/check_p9_reliability.py`, `scripts/benchmark_debug_p9.py`, `scripts/check_clean_install_debug.py`, and full P0–P9 regression gates passed on Linux x86-64; tutorial, performance report, maintenance guide, and 77-requirement manifest published. |
 
 ## P9 summary and verified evidence
 
@@ -27,10 +27,10 @@ P9 completed the release-completion hardening, measurement, packaging, and docum
 - **Verified on Linux x86-64:** Full P0–P9 native and Wasmtime 39.0.0 suites pass.
 - **Undecided (do not claim global "Complete planned feature" until verified):** Matching-host re-runs of P8 optimized debug and P9 reliability/clean-install/VS Code suites on macOS Intel/AArch64, Windows x86-64/AArch64, and Linux AArch64 CI runners; real-hardware Linux RV64; optimized Mach-O/CodeView and Wasm debug; and reducing full-metadata compiler peak RSS below `2.0x` of the `1.82 MiB` release baseline (`3.15x–3.19x` currently, `5.8 MiB` absolute).
 
-## Next milestone: Python-free Dew-native debugger (`ll-dew-b`)
+## Next milestone: Python-free Dew-native debugger (`dewbug`)
 
-- Governed by `dewdrop-vscode-migration-plan.pdf` and documented in [`docs/ll-dew-b.md`](ll-dew-b.md).
-- Port the debugger core and language service to reusable Dew/Wasm modules (`ll-dew-b`) paired with a thin native LLDB SB API engine helper and TypeScript VS Code host, keeping `debugger/` frozen as the executable differential parity oracle until cutover.
+- Governed by `dewdrop-vscode-migration-plan.pdf` and documented in [`docs/dewbug.md`](dewbug.md).
+- Port the debugger core and language service to reusable Dew/Wasm modules (`dewbug`) paired with a thin native LLDB SB API engine helper and TypeScript VS Code host, keeping `debugger/` frozen as the executable differential parity oracle until cutover.
 
 ## P8 summary and verified evidence
 

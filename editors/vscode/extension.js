@@ -324,16 +324,28 @@ function activate(extension) {
       const root = checkout(extension, config);
       const backend = config.debuggerBackend || process.env.DEWDROP_DEBUGGER_BACKEND || 'python';
       const isWasm = typeof config.program === 'string' && config.program.endsWith('.wasm');
-      if (!isWasm && backend === 'll-dew-b') {
-        const defaultBin = path.join(root, 'build', process.platform === 'win32' ? 'll-dew-b.exe' : 'll-dew-b');
-        const llDewB = config.llDewB ? workspacePath(session.workspaceFolder, config.llDewB) : defaultBin;
+      if (!isWasm && backend === 'dewbug') {
+        const binName = process.platform === 'win32' ? 'dewbug.exe' : 'dewbug';
+        const defaultBin = path.join(root, 'build', binName);
+        const installedBin = path.join(root, binName);
+        let dewbugBin = config.dewbug ? workspacePath(session.workspaceFolder, config.dewbug) : defaultBin;
         try {
-          await fs.access(llDewB);
+          await fs.access(dewbugBin);
         } catch (error) {
-          await removeStagedProgram(config.program).catch(() => {});
-          throw new Error(`Dew self-hosted debugger (ll-dew-b) is missing: ${llDewB}. Build it with \`just ll-dew-b\`.`);
+          if (!config.dewbug) {
+            try {
+              await fs.access(installedBin);
+              dewbugBin = installedBin;
+            } catch (installedError) {
+              await removeStagedProgram(config.program).catch(() => {});
+              throw new Error(`Dew self-hosted debugger (dewbug) is missing: ${defaultBin}. Build it with \`just dewbug\`.`);
+            }
+          } else {
+            await removeStagedProgram(config.program).catch(() => {});
+            throw new Error(`Dew self-hosted debugger (dewbug) is missing: ${dewbugBin}. Build it with \`just dewbug\`.`);
+          }
         }
-        return new vscode.DebugAdapterExecutable(llDewB, [], { cwd: root });
+        return new vscode.DebugAdapterExecutable(dewbugBin, [], { cwd: root });
       }
       const python = config.python || 'python3';
       const lldb = config.lldb || process.env.LLDB || 'lldb';

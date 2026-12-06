@@ -254,8 +254,8 @@ install_from_source() {
     archive_out="$TMP_DIR/dewdrop-${PLATFORM}.zip"
     case "$PLATFORM" in
         linux-*)
-            (cd "$repo_dir" && just dew-cli)
-            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew-cli)
+            (cd "$repo_dir" && just tools)
+            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew)
             ;;
         *)
             (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out")
@@ -273,9 +273,11 @@ install_archive() {
 
     [ -f "$stage_dir/dewdrop" ] || fail "Archive is missing the 'dewdrop' compiler binary."
     chmod 755 "$stage_dir/dewdrop"
-    if [ -f "$stage_dir/dew" ]; then
-        chmod 755 "$stage_dir/dew"
-    fi
+    for tool in dew dewlink dewfmt dewbug dewtest dewbench; do
+        if [ -f "$stage_dir/$tool" ]; then
+            chmod 755 "$stage_dir/$tool"
+        fi
+    done
 
     mkdir -p "$(dirname "$DEW_INSTALL_DIR")"
     backup_dir=""

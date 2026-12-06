@@ -59,10 +59,10 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | `runtime/bench/` | Freestanding native benchmark harness for `dew bench`. |
 | `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly, WAT adapters, and WASI 0.2 WIT interfaces. |
 | `stdlib/` | 35 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`). |
-| `tooling/` | Self-hosted Dew developer tooling: zero-AST streaming formatter (`tooling/fmt/`) and Wasm-backed language service core (`tooling/analysis/`). |
-| `ll-dew-b/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). |
+| `tooling/` | Self-hosted Dew developer tooling: tiny standalone CLI/linker/test/bench tools (`tooling/cli/`: `dew`, `dewlink`, `dewtest`, `dewbench`), zero-AST streaming formatter (`tooling/fmt/`: `dewfmt`), and Wasm-backed language service core (`tooling/analysis/`). |
+| `dewbug/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). |
 | `debugger/` | Frozen Python DAP debugger reference oracle (LLDB/Wasmtime). |
-| `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, `ll-dew-b`/LLDB debugging). |
+| `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, `dewbug`/LLDB debugging). |
 | `scripts/` | Build, link (`link_native.py`, `link_wasm.py`, `link_wasm_js.py`), install (`install.sh`, `install.ps1`), test (`test_dew.py`), bench (`bench_dew.py`), and verification scripts. |
 | `fixtures/` | Language, stdlib, runtime, encoder, debug, tooling, and regression test fixtures. |
 | `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`), debugging docs, and normative specs (`docs/dew-syntax.md`, `docs/runtime-foundation.md`, `docs/runtime-platform.md`, `docs/self-host.md`). |
@@ -107,7 +107,7 @@ just check-wide-params               # Up to 32 function parameters & target spi
 just check-bench                     # First-class bench / black_box / ./dew bench suite
 just check-fmt                       # Streaming Dew formatter suite
 just check-language-service          # TextMate grammar, Wasm-backed LSP, and formatter suite
-just check-ll-dew-b                  # 100% self-hosted ll-dew-b debugger checks
+just check-dewbug                  # 100% self-hosted dewbug debugger checks
 just check-cross                     # x86-64, AArch64, and RV64 QEMU cross-target checks
 just check-encoders                  # Standalone x86, AArch64, RV64, and Wasm encoder suites
 just release-linux                   # Stripped Linux release + byte-identical output check

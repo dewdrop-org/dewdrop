@@ -137,12 +137,12 @@ self-host: build
         stages=$(mktemp -d "$directory/.self-host.XXXXXX")
         trap 'rm -rf -- "$stages"' EXIT
         {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/bootstrap"
-        if [[ -x build/dew-cli ]]; then
+        if [[ -x build/dewlink ]]; then
             mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
             "$stages/bootstrap" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
-            build/dew-cli link --compiler-host --target x86_64 --os linux --compiler "$stages/bootstrap" "$stages/stage2.o" -o "$stages/stage2"
+            build/dewlink --compiler-host --target x86_64 --os linux --compiler "$stages/bootstrap" "$stages/stage2.o" -o "$stages/stage2"
             "$stages/stage2" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage3.o"
-            build/dew-cli link --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
+            build/dewlink --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
         else
             {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage2" --dew-compiler "$stages/bootstrap"
             {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage3" --dew-compiler "$stages/stage2"
@@ -155,15 +155,15 @@ self-host: build
     printf '%s\n' "$spec" > "$stamp_tmp"
     mv "$stamp_tmp" "$stamp"
 
-# Build the unified zero-libc native Dew CLI (`build/dew-cli`).
-dew-cli: self-host
+# Build the standalone zero-libc native Dew linker (`build/dewlink`).
+dewlink: self-host
     #!/usr/bin/env bash
     set -euo pipefail
-    output=build/dew-cli
+    output=build/dewlink
     if [[ -x "$output" ]]; then
         outdated=false
-        for f in build/dewdrop-dew tooling/cli/sources.txt tooling/cli/*.dew \
-            stdlib/binbuf.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
+        for f in build/dewdrop-dew tooling/cli/sources_link.txt tooling/cli/*.dew \
+            stdlib/binbuf.dew stdlib/json.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
             runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
             if [[ -e "$f" && "$f" -nt "$output" ]]; then
                 outdated=true
@@ -172,29 +172,115 @@ dew-cli: self-host
         done
         if [[ "$outdated" == false ]]; then exit 0; fi
     fi
+    mapfile -t srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_link.txt | grep -v '^[[:space:]]*$')
+    tmp_obj=$(mktemp build/.dewlink.XXXXXX.o)
+    trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
+    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
     if [[ -x "$output" ]]; then
-        "$output" build -o "$output.tmp" @tooling/cli/sources.txt
-        mv "$output.tmp" "$output"
+        "$output" "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     else
-        {{ quote(PYTHON) }} dew build -o "$output" @tooling/cli/sources.txt
+        {{ quote(PYTHON) }} scripts/link_native.py {{ quote(SELF_HOST_PLATFORM) }} "$tmp_obj" "$output.tmp" --runtime-dew {{ quote(SELF_HOST_EXE) }}
+        {{ quote(STRIP) }} -s --strip-section-headers --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment "$output.tmp" || true
     fi
+    mv "$output.tmp" "$output"
 
-# Run all native Dew CLI unit tests and CLI consistency checks.
-check-cli: dew-cli fmt-bin
-    build/dew-cli test fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
-    build/dew-cli test fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
-    build/dew-cli test tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
-    build/dew-cli test tooling/cli/tests_package.dew tooling/cli/package_link.dew tooling/cli/tune_align.dew @scripts/dew/std_deps.rsp stdlib/json.dew
-    build/dew-cli test tooling/cli/tests_elf_wasm.dew tooling/cli/elf_wasm.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
-    build/dew-cli test tooling/cli/tests_elf_linker.dew tooling/cli/dwarf_crypto.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
-    build/dew-cli test tooling/cli/tests_dwarf_elf.dew tooling/cli/dwarf_crypto.dew tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/check_dew_tests.dew
+# Build the tiny zero-libc native Dew CLI (`build/dew`).
+dew: dewlink
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=build/dew
+    if [[ -x "$output" ]]; then
+        outdated=false
+        for f in build/dewdrop-dew build/dewlink tooling/cli/sources.txt \
+            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/source_args.dew \
+            tooling/cli/tune_align.dew tooling/cli/cmd_build_run.dew tooling/cli/main.dew \
+            stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
+            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
+            if [[ -e "$f" && "$f" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
+    mapfile -t srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources.txt | grep -v '^[[:space:]]*$')
+    tmp_obj=$(mktemp build/.dew.XXXXXX.o)
+    trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
+    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
+    build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+    mv "$output.tmp" "$output"
+
+# Build the standalone zero-libc native Dew test runner (`build/dewtest`).
+dewtest: dewlink
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=build/dewtest
+    if [[ -x "$output" ]]; then
+        outdated=false
+        for f in build/dewdrop-dew build/dewlink tooling/cli/sources_test.txt \
+            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/elf_wasm.dew \
+            tooling/cli/source_args.dew tooling/cli/main_test.dew \
+            stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
+            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
+            if [[ -e "$f" && "$f" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
+    mapfile -t srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_test.txt | grep -v '^[[:space:]]*$')
+    tmp_obj=$(mktemp build/.dewtest.XXXXXX.o)
+    trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
+    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
+    build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+    mv "$output.tmp" "$output"
+
+# Build the standalone zero-libc native Dew benchmark runner (`build/dewbench`).
+dewbench: dewlink
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=build/dewbench
+    if [[ -x "$output" ]]; then
+        outdated=false
+        for f in build/dewdrop-dew build/dewlink tooling/cli/sources_bench.txt \
+            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/elf_wasm.dew \
+            tooling/cli/source_args.dew tooling/cli/bench_stats.dew tooling/cli/main_bench.dew \
+            stdlib/json.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
+            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
+            if [[ -e "$f" && "$f" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
+    mapfile -t srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_bench.txt | grep -v '^[[:space:]]*$')
+    tmp_obj=$(mktemp build/.dewbench.XXXXXX.o)
+    trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
+    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
+    build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+    mv "$output.tmp" "$output"
+
+# Build all tiny standalone zero-libc Dew tools (`dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`).
+tools: dew dewlink dewfmt dewbug dewtest dewbench
+
+# Run all native Dew CLI & tool unit tests and CLI consistency checks.
+check-cli: tools
+    build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
+    build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
+    build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
+    build/dewtest tooling/cli/tests_package.dew tooling/cli/source_args.dew tooling/cli/package_link.dew tooling/cli/tune_align.dew @scripts/dew/std_deps.rsp stdlib/json.dew
+    build/dewtest tooling/cli/tests_elf_wasm.dew tooling/cli/elf_wasm.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
+    build/dewtest tooling/cli/tests_elf_linker.dew tooling/cli/dwarf_crypto.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
+    build/dewtest tooling/cli/tests_dwarf_elf.dew tooling/cli/dwarf_crypto.dew tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_dew_tests.dew
 
 # Run top-level Dew tests from the supplied package sources.
 [positional-arguments]
-test *args: dew-cli
-    build/dew-cli test --compiler {{ quote(SELF_HOST_EXE) }} "$@"
+test *args: dewtest
+    build/dewtest --compiler {{ quote(SELF_HOST_EXE) }} "$@"
 
 # Produce the compact Linux x86-64 release while retaining the unstripped
 # self-hosted compiler for debugging and core-dump symbolization.
@@ -225,17 +311,17 @@ check-self-host-native: self-host
     {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --compiler {{ quote(SELF_HOST_EXE) }} \
         --report build/self-host-measurements.json
 
-check-clobber: dew-cli
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/check_register_clobbers.dew -- {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }}
+check-clobber: dew
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_register_clobbers.dew -- {{ quote(SELF_HOST_PLATFORM) }} {{ quote(SELF_HOST_EXE) }}
 
-check-loop-alignment: dew-cli
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/check_loop_alignment.dew -- {{ quote(SELF_HOST_EXE) }}
+check-loop-alignment: dew
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_loop_alignment.dew -- {{ quote(SELF_HOST_EXE) }}
 
-check-spills: dew-cli
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/check_register_spills.dew -- {{ quote(SELF_HOST_EXE) }}
+check-spills: dew
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_register_spills.dew -- {{ quote(SELF_HOST_EXE) }}
 
-check-diagnostics: dew-cli
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/check_diagnostics.dew -- --compiler {{ quote(SELF_HOST_EXE) }}
+check-diagnostics: dew
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_diagnostics.dew -- --compiler {{ quote(SELF_HOST_EXE) }}
 
 check-scoped-tasks: self-host
     {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} {{ wine_arg }}
@@ -254,11 +340,11 @@ _link-self-host-rebuild:
     arch={{ quote(SELF_HOST_ARCH) }}
     suffix={{ quote(SELF_HOST_SUFFIX) }}
     rebuild={{ quote(SELF_REBUILD) }}
-    if [[ "$(uname -s)" == Linux && ! -x build/dew-cli ]]; then
-        {{ quote(just_executable()) }} dew-cli
+    if [[ "$(uname -s)" == Linux && ( ! -x build/dewlink || ! -x build/dew ) ]]; then
+        {{ quote(just_executable()) }} dew
     fi
-    if [[ "$platform" == linux-* && -x build/dew-cli ]]; then
-        build/dew-cli link --compiler-host --target "$arch" --os linux --compiler {{ quote(SELF_HOST_EXE) }} \
+    if [[ "$platform" == linux-* && -x build/dewlink ]]; then
+        build/dewlink --compiler-host --target "$arch" --os linux --compiler {{ quote(SELF_HOST_EXE) }} \
             "$rebuild/fixtures/complete-compiler.$arch.o" -o "$rebuild/dewdrop-native$suffix"
     else
         {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/complete-compiler.$arch.o" \
@@ -266,8 +352,8 @@ _link-self-host-rebuild:
     fi
     {{ quote(SELF_HOST_EXE) }} -Dtarget="$arch" < fixtures/self-host-native.dew > "$rebuild/probe.o"
     {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/probe.o" "$rebuild/probe$suffix"
-    if [[ -x build/dew-cli ]]; then
-        probes=$(build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/self_host_matrix.dew -- execution-probes)
+    if [[ -x build/dew ]]; then
+        probes=$(build/dew run @scripts/dew/std_deps.rsp scripts/dew/self_host_matrix.dew -- execution-probes)
     else
         probes=$({{ quote(PYTHON) }} scripts/self_host_matrix.py execution-probes)
     fi
@@ -300,11 +386,11 @@ check-foreign-imports: self-host
 check-native-ffi *args: self-host
     {{ quote(PYTHON) }} scripts/check_native_ffi.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
-ll-dew-b: dew-cli
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/build_ll_dew_b.dew -- --compiler {{ quote(SELF_HOST_EXE) }} --output build/ll-dew-b
+dewbug: dew dewlink
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_dewbug.dew -- --compiler {{ quote(SELF_HOST_EXE) }} --output build/dewbug
 
-check-ll-dew-b: self-host
-    {{ quote(PYTHON) }} scripts/check_ll_dew_b.py --compiler {{ quote(SELF_HOST_EXE) }}
+check-dewbug: self-host
+    {{ quote(PYTHON) }} scripts/check_dewbug.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 check-wasm-js: self-host
     {{ quote(PYTHON) }} scripts/check_wasm_js.py
@@ -312,19 +398,21 @@ check-wasm-js: self-host
 check-wide-params: self-host language-service
     {{ quote(PYTHON) }} scripts/check_wide_params.py
 
-check-bench: self-host language-service fmt-bin
+check-bench: self-host language-service dewfmt dewbench
     {{ quote(PYTHON) }} scripts/check_bench.py
 
-language-service: dew-cli
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/build_language_service.dew
+language-service: dew
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_language_service.dew
 
-fmt-bin: dew-cli
-    build/dew-cli run @scripts/dew/std_deps.rsp scripts/dew/build_fmt.dew
+dewfmt: dew
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_fmt.dew
 
-check-fmt: fmt-bin language-service
+alias fmt-bin := dewfmt
+
+check-fmt: dewfmt language-service
     node editors/vscode/test/fmt.test.mjs
 
-check-language-service: language-service fmt-bin
+check-language-service: language-service dewfmt
     node editors/vscode/test/grammar.test.js --all
     node editors/vscode/test/lsp.test.mjs
     node editors/vscode/test/fmt.test.mjs

@@ -89,7 +89,7 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
             "windows": "windows_debug_host.dew",
         }
         if adapter := host_adapters.get(host):
-            files.append(ROOT / "ll-dew-b" / "native" / adapter)
+            files.append(ROOT / "dewbug" / "native" / adapter)
     if tasks:
         files.extend((CHECKED / "tasks.dew", CHECKED / f"tasks_{host}.dew"))
     inspect = getattr(args, "native_debug_inspect", False)

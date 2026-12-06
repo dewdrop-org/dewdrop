@@ -218,7 +218,7 @@ Dewdrop also ships a zero-AST streaming formatter and a statistical benchmark ru
 ./dew bench --compare baseline.json hello.dew
 ```
 
-*(From a source checkout, build the native formatter binary once with `just fmt-bin`; otherwise `dew fmt` falls back to the Wasm-JS formatter under Node.js.)*
+*(From a source checkout, build the native formatter binary once with `just dewfmt`; otherwise `dew fmt` falls back to the Wasm-JS formatter under Node.js.)*
 
 ---
 

@@ -10,7 +10,7 @@ Dew is a statically typed, memory-safe systems language designed for predictabil
 - **Checked memory without garbage collection:** Instead of a tracing GC or raw pointers, Dew uses activation-scoped scratch slots, generational checked handles (`Ref<T>`, `Ref<Array<T>>`), and bounded arenas. Stale references and out-of-bounds accesses deterministically trap (exit code `70`) rather than corrupting memory.
 - **Native and WebAssembly targets:** Emit standalone, libc-free Linux executables (`x86_64`, `aarch64`, and `riscv64`), macOS and Windows binaries, or multi-memory WebAssembly modules for WASI Preview 1, adapter-free WASI 0.2 (`wasm32-wasip2`), Facet 0.1, and JavaScript/TypeScript ESM (`wasm32-js`).
 - **Structured concurrency and SIMD:** Built-in lexically scoped `spawn`/`join` tasks with static once-only join verification, plus 128-bit SIMD vectors and optional FP16 arithmetic across x86-64, AArch64, RV64 (RVV 1.0), and Wasm.
-- **Self-hosted all the way down:** The compiler (`self_host/`), production runtime (`runtime/checked/`, `runtime/driver/`), streaming formatter (`tooling/fmt/`), Wasm-backed LSP core (`tooling/analysis/`), and debugger (`ll-dew-b/`) are all written in Dew itself.
+- **Self-hosted all the way down:** The compiler (`self_host/`), production runtime (`runtime/checked/`, `runtime/driver/`), streaming formatter (`tooling/fmt/`), Wasm-backed LSP core (`tooling/analysis/`), and debugger (`dewbug/`) are all written in Dew itself.
 
 ---
 
@@ -45,7 +45,7 @@ Start here to install the toolchain, run your first program and tests, and learn
 | [Source Debugging Overview](debugging.md) | Building with `--debug-info`, inspecting Dew programs in LLDB and VS Code. |
 | [Debugging Tutorial](debugging-tutorial.md) | Step-by-step walkthrough of breakpoints, watches, compound values, and task debugging. |
 | [Dew DAP Service & VS Code Extension](dew-debugger.md) | Full VS Code extension setup, DAP requests, watches, and task inspection. |
-| [`ll-dew-b` Self-Hosted Debugger](ll-dew-b.md) | Architecture and usage of Dewdrop's 100% self-hosted zero-libc Dew debugger (`just ll-dew-b`). |
+| [`dewbug` Self-Hosted Debugger](dewbug.md) | Architecture and usage of Dewdrop's 100% self-hosted zero-libc Dew debugger (`just dewbug`). |
 | [Platform Debugging & Symbols](debugging-platforms.md) | Linux x86-64/AArch64/RV64, macOS `.dSYM`, and Windows `.pdb` verification and symbol pairing. |
 | [Wasmtime Core WASI Debugging](debugging-wasmtime.md) | Source debugging core WASI commands under Wasmtime 39.0.0. |
 | [Debugging Runtime & Model](debugging-runtime.md) | Checked-runtime inspection hooks (`DEWRT01`), [debug metadata model](debugging-model.md), and [performance notes](debugging-performance.md). |

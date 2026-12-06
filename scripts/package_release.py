@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEBUG_TOOL_PATHS = (
     "debugger", "editors/vscode", "fixtures/debug", "fixtures/scoped-task-probe.dew", "fixtures/checked/task-records.c",
     "fixtures/checked/task-records.dew", "runtime", "scripts", "docs/dew-debugger.md", "docs/debugging*.md",
-    "docs/ll-dew-b.md",
+    "docs/dewbug.md",
 )
 WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENSE.txt", "MinGW-w64-runtime-LICENSE.txt")
 CLI_MODULES = (
@@ -67,9 +67,18 @@ def add_debug_tools(archive, seen):
         add_file(archive, name, (ROOT / name).read_bytes(), 0o644, seen)
 
 
+TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench")
+
+
 def add_cli(archive, windows, seen, *, native_cli=None):
+    suffix = ".exe" if windows else ""
     if native_cli is not None:
-        add_file(archive, "dew.exe" if windows else "dew", native_cli.read_bytes(), 0o755, seen)
+        add_file(archive, f"dew{suffix}", native_cli.read_bytes(), 0o755, seen)
+        tool_dir = native_cli.resolve().parent
+        for tool in TOOL_BINARIES:
+            cand = tool_dir / f"{tool}{suffix}"
+            if cand.is_file():
+                add_file(archive, f"{tool}{suffix}", cand.read_bytes(), 0o755, seen)
     else:
         add_file(archive, "dew", (ROOT / "dew").read_bytes(), 0o755, seen)
         if windows:
@@ -128,8 +137,14 @@ def package(args):
         if not wasm.startswith(b"\0asm\x01\0\0\0"):
             raise RuntimeError("packaged compiler smoke did not emit WebAssembly")
         if not args.wasi:
-            cli = extracted / ("dew.exe" if (args.native_cli and args.windows) else "dew")
+            suffix = ".exe" if (args.native_cli and args.windows) else ""
+            cli = extracted / f"dew{suffix}"
             cli.chmod(0o755)
+            if args.native_cli:
+                for tool in TOOL_BINARIES:
+                    tpath = extracted / f"{tool}{suffix}"
+                    if tpath.is_file():
+                        tpath.chmod(0o755)
             cli_cmd = (cli,) if args.native_cli else (sys.executable, cli)
             for subcmd, expected in (
                 (("--help",), b"usage: dew"),

@@ -1,4 +1,4 @@
-"""Build the 100% self-hosted static zero-libc ll-dew-b DAP debugger binary."""
+"""Build the 100% self-hosted static zero-libc dewbug DAP debugger binary."""
 
 import argparse
 from pathlib import Path
@@ -20,18 +20,18 @@ def main():
     parser.add_argument("--mode", default="dap", choices=("dap", "cli", "test", "inspect_elf", "live_debug"))
     parser.add_argument("--emit-macos-objects", action="store_true",
                         help="stage Mach-O objects for linking with a macOS SDK")
-    parser.add_argument("--output", type=Path, default=ROOT / "build/ll-dew-b")
+    parser.add_argument("--output", type=Path, default=ROOT / "build/dewbug")
     args = parser.parse_args()
 
     host, arch = args.platform.split("-", 1)
     sources = [ROOT / line.strip()
-               for line in (ROOT / "ll-dew-b/sources.txt").read_text(encoding="utf-8").splitlines()
+               for line in (ROOT / "dewbug/sources.txt").read_text(encoding="utf-8").splitlines()
                if line.strip()]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     use_host = args.mode in ("dap", "live_debug")
 
-    with tempfile.TemporaryDirectory(prefix="ll-dew-b-build-") as directory:
-        obj = Path(directory) / "ll-dew-b.o"
+    with tempfile.TemporaryDirectory(prefix="dewbug-build-") as directory:
+        obj = Path(directory) / "dewbug.o"
         flags = [f"-Dtarget={arch}", f"-Dos={host}", f"-Dmode={args.mode}"]
         if use_host:
             flags.append("-Ddebugger_host=true")
@@ -59,9 +59,9 @@ def main():
     if args.emit_macos_objects:
         objs = sorted(args.output.glob("*.obj"))
         total = sum(p.stat().st_size for p in objs)
-        print(f"Built 100% self-hosted ll-dew-b Mach-O bundle ({args.platform}, mode={args.mode}): {args.output} ({len(objs)} objects, {total} B)")
+        print(f"Built 100% self-hosted dewbug Mach-O bundle ({args.platform}, mode={args.mode}): {args.output} ({len(objs)} objects, {total} B)")
     else:
-        print(f"Built 100% self-hosted ll-dew-b ({args.platform}, mode={args.mode}): {args.output} ({args.output.stat().st_size} B)")
+        print(f"Built 100% self-hosted dewbug ({args.platform}, mode={args.mode}): {args.output} ({args.output.stat().st_size} B)")
 
 
 if __name__ == "__main__":

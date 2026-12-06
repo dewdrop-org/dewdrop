@@ -91,7 +91,7 @@ def desktop_objects(args, work, arch, artifact, translate, *, tasks=False):
     if not macho:
         sources.append(FOUNDATION / "windows_abi.S")
         if getattr(args, "debugger_host", False):
-            sources.append(ROOT / "ll-dew-b" / "native" / "windows_debug_abi.S")
+            sources.append(ROOT / "dewbug" / "native" / "windows_debug_abi.S")
     if tasks:
         sources.extend((CHECKED / "desktop_tasks.S", CHECKED / "task_options.S"))
     if args.fixture_host:
@@ -227,7 +227,7 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
         return
 
     library = work / "kernel32.lib"
-    def_file = (ROOT / "ll-dew-b" / "native" / "kernel32_debug.def"
+    def_file = (ROOT / "dewbug" / "native" / "kernel32_debug.def"
                 if getattr(args, "debugger_host", False) else FOUNDATION / "kernel32.def")
     command(args.llvm_dlltool, "-m", "arm64" if arch == "aarch64" else "i386:x86-64",
             "-d", def_file, "-l", library)

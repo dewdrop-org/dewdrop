@@ -1,4 +1,4 @@
-"""Build and verify the 100% self-hosted Dew debugger core (ll-dew-b) across native, AArch64, and Wasmtime."""
+"""Build and verify the 100% self-hosted Dew debugger core (dewbug) across native, AArch64, and Wasmtime."""
 
 import argparse
 import json
@@ -16,9 +16,9 @@ import debug_runtime_layout as rt_layout
 from native_image import fnv1a64
 
 
-def ll_dew_b_sources():
+def dewbug_sources():
     return [ROOT / line.strip()
-            for line in (ROOT / "ll-dew-b/sources.txt").read_text(encoding="utf-8").splitlines()
+            for line in (ROOT / "dewbug/sources.txt").read_text(encoding="utf-8").splitlines()
             if line.strip()]
 
 
@@ -31,7 +31,7 @@ def compile_dew(compiler, target, extra_flags, sources, output):
 
 
 class DapClient:
-    """Minimal DAP stdio test client for driving the self-hosted ll-dew-b binary."""
+    """Minimal DAP stdio test client for driving the self-hosted dewbug binary."""
 
     def __init__(self, binary):
         self.proc = subprocess.Popen(
@@ -57,7 +57,7 @@ class DapClient:
             line = self.proc.stdout.readline()
             if not line:
                 stderr = self.proc.stderr.read().decode(errors="replace")
-                raise AssertionError(f"unexpected EOF from ll-dew-b DAP server (stderr={stderr!r})")
+                raise AssertionError(f"unexpected EOF from dewbug DAP server (stderr={stderr!r})")
             if line == b"\r\n":
                 break
             key, val = line.decode("ascii").split(":", 1)
@@ -583,43 +583,43 @@ def main():
     parser.add_argument("--wasmtime", default=shutil.which("wasmtime") or "wasmtime")
     args = parser.parse_args()
 
-    sources = ll_dew_b_sources()
-    print(f"Checking 100% self-hosted ll-dew-b ({len(sources)} Dew source files, zero external compilers/libraries)...")
+    sources = dewbug_sources()
+    print(f"Checking 100% self-hosted dewbug ({len(sources)} Dew source files, zero external compilers/libraries)...")
 
     # Sanity-check parity constants against frozen Python oracle
     assert fnv1a64(b"hello") == 11831194018420276491, "FNV-1a-64 test vector mismatch"
     assert rt_layout.DESCRIPTOR_BYTES == 288 and len(rt_layout.LAYOUT) == 58, "runtime layout size mismatch"
 
-    with tempfile.TemporaryDirectory(prefix="ll-dew-b-check-") as directory:
+    with tempfile.TemporaryDirectory(prefix="dewbug-check-") as directory:
         work = Path(directory)
 
         # 1. Native Linux x86-64 test binary (static zero-libc ELF)
-        test_o = work / "ll-dew-b-test.o"
-        test_bin = work / "ll-dew-b-test"
+        test_o = work / "dewbug-test.o"
+        test_bin = work / "dewbug-test"
         compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test"], sources, test_o)
         subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(test_o), str(test_bin)),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([str(test_bin)], capture_output=True, timeout=30)
         if res.returncode != 42:
-            raise AssertionError(f"native ll-dew-b self-test exited {res.returncode} (expected 42): {res.stderr!r}")
+            raise AssertionError(f"native dewbug self-test exited {res.returncode} (expected 42): {res.stderr!r}")
         print(f"  [ok] Linux x86-64 native self-test passed (exit=42, {test_bin.stat().st_size} B static zero-libc ELF)")
 
         # 2. Native Linux x86-64 CLI binary (-Dmode=cli)
-        cli_o = work / "ll-dew-b-cli.o"
-        cli_bin = work / "ll-dew-b-cli"
+        cli_o = work / "dewbug-cli.o"
+        cli_bin = work / "dewbug-cli"
         compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=cli"], sources, cli_o)
         subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(cli_o), str(cli_bin)),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([str(cli_bin)], capture_output=True, timeout=30)
         if res.returncode != 0:
-            raise AssertionError(f"native ll-dew-b CLI exited {res.returncode} (expected 0): {res.stderr!r}")
+            raise AssertionError(f"native dewbug CLI exited {res.returncode} (expected 0): {res.stderr!r}")
         print(f"  [ok] Linux x86-64 CLI startup self-check passed (exit=0, {cli_bin.stat().st_size} B)")
 
         # 3. Linux AArch64 cross-compile + full zero-libc --debugger-host ELF link & audit
-        arm64_o = work / "ll-dew-b-test-arm64.o"
+        arm64_o = work / "dewbug-test-arm64.o"
         compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=test"], sources, arm64_o)
-        arm64_live_o = work / "ll-dew-b-live-arm64.o"
-        arm64_live_bin = work / "ll-dew-b-live-arm64"
+        arm64_live_o = work / "dewbug-live-arm64.o"
+        arm64_live_bin = work / "dewbug-live-arm64"
         compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=live_debug", "-Ddebugger_host=true"], sources, arm64_live_o)
         subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-aarch64",
                         "--debugger-host", "--runtime-dew", str(args.compiler),
@@ -635,25 +635,25 @@ def main():
         print(f"  [ok] Linux AArch64 cross-compile + --debugger-host static ELF link passed ({arm64_live_bin.stat().st_size} B static zero-libc ARM64 ELF)")
 
         # 4. Wasm32-WASI compilation, validation, and Wasmtime execution
-        wasm_obj = work / "ll-dew-b-test.wasm"
-        wasm_cmd = work / "ll-dew-b-test-cmd.wasm"
+        wasm_obj = work / "dewbug-test.wasm"
+        wasm_cmd = work / "dewbug-test-cmd.wasm"
         compile_dew(args.compiler, "wasm32-wasi", ["-Dmode=test"], sources, wasm_obj)
         subprocess.run((sys.executable, str(ROOT / "scripts/link_wasm.py"), str(wasm_obj), str(wasm_cmd)),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([args.wasmtime, "run", "-W", "multi-memory=y", str(wasm_cmd)],
                              capture_output=True, timeout=30)
         if res.returncode != 42:
-            raise AssertionError(f"Wasmtime ll-dew-b self-test exited {res.returncode} (expected 42): {res.stderr!r}")
+            raise AssertionError(f"Wasmtime dewbug self-test exited {res.returncode} (expected 42): {res.stderr!r}")
         print(f"  [ok] Wasm32-WASI self-test passed under Wasmtime (exit=42, {wasm_cmd.stat().st_size} B)")
 
-        # 5. Live ELF64 + DWARF 5 inspection + Live zero-LLDB ptrace debugging by ll-dew-b itself!
-        probe_dbg = ROOT / "build/ll-dew-b-probe-debug"
-        probe_opt = ROOT / "build/ll-dew-b-probe-opt"
-        probe_rt = ROOT / "build/ll-dew-b-probe-runtime"
-        probe_fail = ROOT / "build/ll-dew-b-probe-fail"
-        probe_tasks = ROOT / "build/ll-dew-b-probe-tasks"
-        probe_agg = ROOT / "build/ll-dew-b-probe-agg"
-        probe_win_dir = ROOT / "build/ll-dew-b-probe-win"
+        # 5. Live ELF64 + DWARF 5 inspection + Live zero-LLDB ptrace debugging by dewbug itself!
+        probe_dbg = ROOT / "build/dewbug-probe-debug"
+        probe_opt = ROOT / "build/dewbug-probe-opt"
+        probe_rt = ROOT / "build/dewbug-probe-runtime"
+        probe_fail = ROOT / "build/dewbug-probe-fail"
+        probe_tasks = ROOT / "build/dewbug-probe-tasks"
+        probe_agg = ROOT / "build/dewbug-probe-agg"
+        probe_win_dir = ROOT / "build/dewbug-probe-win"
         shutil.rmtree(probe_win_dir, ignore_errors=True)
         try:
             subprocess.run(
@@ -713,21 +713,21 @@ def main():
                  "--output", str(probe_agg)),
                 cwd=ROOT, check=True, timeout=60,
             )
-            insp_o = work / "ll-dew-b-inspect.o"
-            insp_bin = work / "ll-dew-b-inspect"
+            insp_o = work / "dewbug-inspect.o"
+            insp_bin = work / "dewbug-inspect"
             compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=inspect_elf"], sources, insp_o)
             subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(insp_o), str(insp_bin)),
                            cwd=ROOT, check=True, timeout=60)
             res = subprocess.run([str(insp_bin)], cwd=ROOT, capture_output=True, timeout=30)
             if res.returncode != 42:
                 raise AssertionError(
-                    f"ll-dew-b live ELF/DWARF 5 inspection exited {res.returncode} (expected 42): {res.stderr!r}"
+                    f"dewbug live ELF/DWARF 5 inspection exited {res.returncode} (expected 42): {res.stderr!r}"
                 )
-            print("  [ok] ll-dew-b live DWARF 5 + Windows PE32+/PDB (MSF 7.00 / CodeView C13) inspection passed (exit=42)")
+            print("  [ok] dewbug live DWARF 5 + Windows PE32+/PDB (MSF 7.00 / CodeView C13) inspection passed (exit=42)")
 
             # Live zero-LLDB, zero-Python ptrace debugging of real compiled Dew executables!
-            live_o = work / "ll-dew-b-live.o"
-            live_bin = work / "ll-dew-b-live"
+            live_o = work / "dewbug-live.o"
+            live_bin = work / "dewbug-live"
             compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=live_debug", "-Ddebugger_host=true"], sources, live_o)
             subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
                             "--debugger-host", "--runtime-dew", str(args.compiler),
@@ -742,13 +742,13 @@ def main():
             res = subprocess.run([str(live_bin)], cwd=ROOT, capture_output=True, timeout=30)
             if res.returncode != 42:
                 raise AssertionError(
-                    f"ll-dew-b live zero-LLDB ptrace debug exited {res.returncode} (expected 42): {res.stderr!r}"
+                    f"dewbug live zero-LLDB ptrace debug exited {res.returncode} (expected 42): {res.stderr!r}"
                 )
-            print(f"  [ok] ll-dew-b live zero-LLDB ptrace debugging of real Dew binaries passed (exit=42, {live_bin.stat().st_size} B static zero-libc ELF)")
+            print(f"  [ok] dewbug live zero-LLDB ptrace debugging of real Dew binaries passed (exit=42, {live_bin.stat().st_size} B static zero-libc ELF)")
 
             # Live end-to-end stdio DAP server (-Dmode=dap -Ddebugger_host=true) on x86-64 (+ AArch64 link check!)
-            dap_o = work / "ll-dew-b-dap.o"
-            dap_bin = work / "ll-dew-b-dap"
+            dap_o = work / "dewbug-dap.o"
+            dap_bin = work / "dewbug-dap"
             compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=dap", "-Ddebugger_host=true"], sources, dap_o)
             subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
                             "--debugger-host", "--runtime-dew", str(args.compiler),
@@ -760,10 +760,10 @@ def main():
                     subprocess.check_output((readelf, "-sW", str(dap_bin))),
                 )
             run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, probe_tasks, probe_agg, work)
-            print(f"  [ok] ll-dew-b self-hosted stdio DAP server passed 14-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
+            print(f"  [ok] dewbug self-hosted stdio DAP server passed 14-session suite ({dap_bin.stat().st_size} B static zero-libc ELF)")
 
-            arm64_dap_o = work / "ll-dew-b-dap-arm64.o"
-            arm64_dap_bin = work / "ll-dew-b-dap-arm64"
+            arm64_dap_o = work / "dewbug-dap-arm64.o"
+            arm64_dap_bin = work / "dewbug-dap-arm64"
             compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=dap", "-Ddebugger_host=true"], sources, arm64_dap_o)
             subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-aarch64",
                             "--debugger-host", "--runtime-dew", str(args.compiler),
@@ -774,30 +774,30 @@ def main():
                     subprocess.check_output((readelf, "-l", "-d", str(arm64_dap_bin))),
                     subprocess.check_output((readelf, "-sW", str(arm64_dap_bin))),
                 )
-            print(f"  [ok] ll-dew-b Linux AArch64 stdio DAP static ELF link & audit passed ({arm64_dap_bin.stat().st_size} B static zero-libc ARM64 ELF)")
+            print(f"  [ok] dewbug Linux AArch64 stdio DAP static ELF link & audit passed ({arm64_dap_bin.stat().st_size} B static zero-libc ARM64 ELF)")
 
             # Cross-platform desktop builds: Windows x86-64/ARM64 PE32+ .exe + macOS ARM64/x86-64 Mach-O bundles!
-            win_x64_exe = work / "ll-dew-b-x64.exe"
-            subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
+            win_x64_exe = work / "dewbug-x64.exe"
+            subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
                             "--compiler", str(args.compiler), "--platform", "windows-x86_64",
                             "--mode", "dap", "--output", str(win_x64_exe)),
                            cwd=ROOT, check=True, timeout=60, capture_output=True)
             assert win_x64_exe.read_bytes()[:2] == b"MZ"
-            print(f"  [ok] ll-dew-b Windows x86-64 PE32+ DAP executable cross-link passed ({win_x64_exe.stat().st_size} B zero-CRT PE32+ .exe)")
+            print(f"  [ok] dewbug Windows x86-64 PE32+ DAP executable cross-link passed ({win_x64_exe.stat().st_size} B zero-CRT PE32+ .exe)")
 
-            win_arm64_exe = work / "ll-dew-b-arm64.exe"
-            subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
+            win_arm64_exe = work / "dewbug-arm64.exe"
+            subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
                             "--compiler", str(args.compiler), "--platform", "windows-aarch64",
                             "--mode", "dap", "--output", str(win_arm64_exe)),
                            cwd=ROOT, check=True, timeout=60, capture_output=True)
             assert win_arm64_exe.read_bytes()[:2] == b"MZ"
-            print(f"  [ok] ll-dew-b Windows ARM64 PE32+ DAP executable cross-link passed ({win_arm64_exe.stat().st_size} B zero-CRT PE32+ .exe)")
+            print(f"  [ok] dewbug Windows ARM64 PE32+ DAP executable cross-link passed ({win_arm64_exe.stat().st_size} B zero-CRT PE32+ .exe)")
 
             # ABI regression check for Windows CreateProcessW debug thunks (x86-64 & ARM64)
             clang = shutil.which("clang")
             objdump = shutil.which("llvm-objdump")
             if clang and objdump:
-                win_abi_s = ROOT / "ll-dew-b/native/windows_debug_abi.S"
+                win_abi_s = ROOT / "dewbug/native/windows_debug_abi.S"
                 for triple, fn_name, check_fn in (
                     (
                         "x86_64-pc-windows-gnu",
@@ -825,25 +825,25 @@ def main():
                         text=True, timeout=30,
                     )
                     assert check_fn(dis), f"Windows ABI regression for {triple}:\n{dis}"
-                print("  [ok] ll-dew-b Windows x86-64 & ARM64 CreateProcessW ABI thunk checks passed")
+                print("  [ok] dewbug Windows x86-64 & ARM64 CreateProcessW ABI thunk checks passed")
 
-            mac_arm64_dir = work / "ll-dew-b-macos-arm64"
-            subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
+            mac_arm64_dir = work / "dewbug-macos-arm64"
+            subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
                             "--compiler", str(args.compiler), "--platform", "macos-aarch64",
                             "--mode", "dap", "--emit-macos-objects", "--output", str(mac_arm64_dir)),
                            cwd=ROOT, check=True, timeout=60, capture_output=True)
             mac_arm64_objs = list(mac_arm64_dir.glob("*.obj"))
             assert len(mac_arm64_objs) >= 4
-            print(f"  [ok] ll-dew-b macOS ARM64 Mach-O DAP object bundle passed ({len(mac_arm64_objs)} Mach-O objects, {sum(p.stat().st_size for p in mac_arm64_objs)} B)")
+            print(f"  [ok] dewbug macOS ARM64 Mach-O DAP object bundle passed ({len(mac_arm64_objs)} Mach-O objects, {sum(p.stat().st_size for p in mac_arm64_objs)} B)")
 
-            mac_x64_dir = work / "ll-dew-b-macos-x64"
-            subprocess.run((sys.executable, str(ROOT / "scripts/build_ll_dew_b.py"),
+            mac_x64_dir = work / "dewbug-macos-x64"
+            subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
                             "--compiler", str(args.compiler), "--platform", "macos-x86_64",
                             "--mode", "dap", "--emit-macos-objects", "--output", str(mac_x64_dir)),
                            cwd=ROOT, check=True, timeout=60, capture_output=True)
             mac_x64_objs = list(mac_x64_dir.glob("*.obj"))
             assert len(mac_x64_objs) >= 4
-            print(f"  [ok] ll-dew-b macOS x86-64 Mach-O DAP object bundle passed ({len(mac_x64_objs)} Mach-O objects, {sum(p.stat().st_size for p in mac_x64_objs)} B)")
+            print(f"  [ok] dewbug macOS x86-64 Mach-O DAP object bundle passed ({len(mac_x64_objs)} Mach-O objects, {sum(p.stat().st_size for p in mac_x64_objs)} B)")
         finally:
             probe_dbg.unlink(missing_ok=True)
             probe_opt.unlink(missing_ok=True)
@@ -853,24 +853,24 @@ def main():
             probe_agg.unlink(missing_ok=True)
             shutil.rmtree(probe_win_dir, ignore_errors=True)
 
-        # 6. Optimized debug metadata check on ll-dew-b itself (release code identity BUILD-04 + DWARF verify)
-        opt_none = work / "ll-dew-b-rel-none.o"
-        opt_full = work / "ll-dew-b-rel-full.o"
+        # 6. Optimized debug metadata check on dewbug itself (release code identity BUILD-04 + DWARF verify)
+        opt_none = work / "dewbug-rel-none.o"
+        opt_full = work / "dewbug-rel-full.o"
         compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test", "--opt=release", "--debug-info=none"], sources, opt_none)
         compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test", "--opt=release", "--debug-info=full"], sources, opt_full)
         from dwarf_elf import DebugElf, materialize_dwarf
         e_none = DebugElf(opt_none.read_bytes())
         e_full = DebugElf(opt_full.read_bytes())
         if e_none.contents(e_none.by_name[".text"]) != e_full.contents(e_full.by_name[".text"]):
-            raise AssertionError("ll-dew-b release .text differed with --debug-info=full")
-        dwarf_o = work / "ll-dew-b-dwarf.o"
+            raise AssertionError("dewbug release .text differed with --debug-info=full")
+        dwarf_o = work / "dewbug-dwarf.o"
         dwarf_o.write_bytes(materialize_dwarf(opt_full.read_bytes()))
         dwarfdump = shutil.which("llvm-dwarfdump")
         if dwarfdump:
             subprocess.run((dwarfdump, "--verify", str(dwarf_o)), check=True, capture_output=True, timeout=30)
-        print("  [ok] ll-dew-b release BUILD-04 code identity and DWARF 5 verification passed")
+        print("  [ok] dewbug release BUILD-04 code identity and DWARF 5 verification passed")
 
-    print("100% self-hosted ll-dew-b verification PASSED.")
+    print("100% self-hosted dewbug verification PASSED.")
 
 
 if __name__ == "__main__":

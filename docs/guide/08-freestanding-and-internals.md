@@ -108,7 +108,7 @@ All **40** source files in `self_host/sources.txt`, grouped by subsystem:
 - **`runtime/bench/`:** Freestanding native benchmark harness (`native_harness.dew`) used by `dew bench`.
 - **`runtime/linux/` & `runtime/foundation/`:** Minimal assembly adapters for libc-free Linux startup/syscalls/TLS (x86-64, AArch64, RV64), macOS/Windows entry & Win64 ABI thunks, plus `runtime/linux/compiler_hot_paths.S` (14 `--wrap` x86-64 hot-path fast routines for compiler builds).
 - **`runtime/wasm/`:** WAT host glue for WASI Preview 1 (`wasi.wat`), pure WASI 0.2 (`wasi2_os.wat`, `wasi2-wit/`), Facet 0.1 (`facet.wat`), command entry (`command.wat`), WASI file I/O (`stdlib_io_wasi.wat`), and legacy WASI 0.2 socket WIT (`sockets-wit/`).
-- **`tooling/` & `ll-dew-b/`:** Self-hosted Dew developer tools—the zero-AST streaming formatter (`tooling/fmt/dew_fmt.dew`), the Wasm-backed LSP language service core (`tooling/analysis/`), and the 100% self-hosted zero-libc debugger (`ll-dew-b/`).
+- **`tooling/` & `dewbug/`:** Self-hosted Dew developer tools—the zero-AST streaming formatter (`tooling/fmt/dew_fmt.dew`), the Wasm-backed LSP language service core (`tooling/analysis/`), and the 100% self-hosted zero-libc debugger (`dewbug/`).
 
 ---
 
@@ -169,7 +169,7 @@ just check-wide-params              # Up to 32 function parameters & target spil
 just check-bench                    # First-class bench / black_box / ./dew bench suite
 just check-fmt                      # Zero-AST streaming Dew formatter suite
 just check-language-service         # TextMate grammar, Wasm-backed LSP, and formatter suite
-just check-ll-dew-b                 # 100% self-hosted ll-dew-b debugger checks
+just check-dewbug                 # 100% self-hosted dewbug debugger checks
 just check-checked-runtime          # Production Dew checked runtime verification
 just check-self-host-native-rebuild # Full self-rebuild & byte-identical fixed-point gate
 ```

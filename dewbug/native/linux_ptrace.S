@@ -1,4 +1,4 @@
-/* Linux ptrace/process-control raw syscall wrappers for ll-dew-b.
+/* Linux ptrace/process-control raw syscall wrappers for dewbug.
  * Zero libc, zero external libraries. Uses the Dew integer ABI.
  * Supports x86-64, AArch64, and RISC-V 64. */
 .text
@@ -17,7 +17,7 @@
     li a7, \generic
     ecall
 #else
-#error Unsupported ll-dew-b Linux architecture
+#error Unsupported dewbug Linux architecture
 #endif
     ret
 .endm
@@ -200,7 +200,7 @@ ll_sys_fork_exec_traceme:
     addi sp, sp, 48
     ret
 #else
-#error Unsupported ll-dew-b Linux architecture
+#error Unsupported dewbug Linux architecture
 #endif
 
 .globl ll_child_fds_ptr

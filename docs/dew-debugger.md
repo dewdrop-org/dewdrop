@@ -261,7 +261,7 @@ Launch `build/debug/dewdrop-dew` with normal compiler arguments (for example
 in `self_host/module.dew` or other `self_host/` files.
 
 For the planned Dew-native, Python-free debugger core and migration roadmap, see
-[ll-dew-b architecture and migration specification](ll-dew-b.md).
+[dewbug architecture and migration specification](dewbug.md).
 
 ## Guides, limits, and traceability
 
@@ -270,7 +270,7 @@ For the planned Dew-native, Python-free debugger core and migration roadmap, see
 - [Performance, resource limits, and overhead (T97)](debugging-performance.md) — measured compiler,
   runtime, and interactive DAP latency budgets plus enforced `cap` / `cap + 1` bounds.
 - [Maintenance guide](debugging-maintenance.md) — side-table versioning (`DEWDBG02`/`DEWTYP01`/`DEWSRC01`),
-  toolchain pins, regression fixture policy, and `ll-dew-b` parity rules.
+  toolchain pins, regression fixture policy, and `dewbug` parity rules.
 - [Requirements-to-evidence manifest](debugging-manifest.md) — complete traceability for all 77
   requirement IDs (`GOAL-*` through `WASM-*`) and `T01`–`T97`, including verified vs. undecided items.
 

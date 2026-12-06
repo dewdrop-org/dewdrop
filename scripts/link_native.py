@@ -597,7 +597,7 @@ def main():
     add_desktop_options(parser)
     parser.add_argument("--compiler-host", action="store_true", help="link the compiler I/O driver")
     parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
-    parser.add_argument("--debugger-host", action="store_true", help="link the ll-dew-b OS debugger host adapter")
+    parser.add_argument("--debugger-host", action="store_true", help="link the dewbug OS debugger host adapter")
     parser.add_argument("--test-entry", help="use the named Dew test symbol as the command entry")
     parser.add_argument("--bench-entry", help="wrap the named Dew benchmark symbol in the freestanding benchmark harness")
     parser.add_argument("--bench-config", help="benchmark harness config SAMPLES,SAMPLE_MS,WARMUP_MS (default: 25,15,20)")

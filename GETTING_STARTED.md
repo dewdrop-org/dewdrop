@@ -138,7 +138,7 @@ This emits `dist/hello.wasm`, `dist/hello.mjs`, and `dist/hello.d.ts` ready to i
 | **Build JS/TS ESM bundle** | `dew build -Dtarget=wasm-js -o dist/app app.dew` |
 | **Compile to stdout** | `dew -Dtarget=x86_64 app.dew stdlib/bytes.dew > app.o` |
 
-Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and integrated debugging via `ll-dew-b`) lives in [`editors/vscode/`](editors/vscode/).
+Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and integrated debugging via `dewbug`) lives in [`editors/vscode/`](editors/vscode/).
 
 ---
 

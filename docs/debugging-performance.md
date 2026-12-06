@@ -8,7 +8,7 @@ This report records real measured compiler, runtime, and interactive debugger me
 | --- | --- |
 | Host OS / Kernel | Linux 7.2.15-4-omarchy (`x86_64`) |
 | CPU | AMD Ryzen 7 8845HS w/ Radeon 780M Graphics (8 cores / 16 threads) |
-| Compiler under test | `build/dewdrop-dew` (`feat/ll-dew-b`, measured at `eef6be813df4`) |
+| Compiler under test | `build/dewdrop-dew` (`feat/dewbug`, measured at `eef6be813df4`) |
 | Native debugger engine | Pinned LLVM/LLDB `23.1.3` (`python3 -m debugger.adapter --check-engine`) |
 | Wasm host | Wasmtime `39.0.0` |
 | Python runtime | CPython `3.14.4` (venv) |

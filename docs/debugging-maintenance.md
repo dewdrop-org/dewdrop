@@ -1,6 +1,6 @@
 # Dewdrop Debugging Maintenance Guide
 
-This guide documents the internal invariants, binary format contracts, pinned toolchain upgrade procedures, regression policy, and the planned transition to **`ll-dew-b`**.
+This guide documents the internal invariants, binary format contracts, pinned toolchain upgrade procedures, regression policy, and the planned transition to **`dewbug`**.
 
 ## 1. Layer Architecture and Failure Diagnosis
 
@@ -73,8 +73,8 @@ python3 -u scripts/benchmark_debug_p9.py
 just check-wasm-runtime check-output-parity check-self-host-native-rebuild check-scoped-tasks
 ```
 
-## 6. Transition to `ll-dew-b` (Python-Free Dew-Native Debugger)
+## 6. Transition to `dewbug` (Python-Free Dew-Native Debugger)
 
-Following Phase 9 completion, the next major engineering phase migrates the Python debugger core (`debugger/` and `scripts/dew_debug_*.py`) into **`ll-dew-b`** — a Dew-written, Python-free debugger core and language service compiled via Dewdrop itself, paired with a thin native LLDB SB API engine helper and TypeScript VS Code host (see [`docs/ll-dew-b.md`](ll-dew-b.md)).
+Following Phase 9 completion, the next major engineering phase migrates the Python debugger core (`debugger/` and `scripts/dew_debug_*.py`) into **`dewbug`** — a Dew-written, Python-free debugger core and language service compiled via Dewdrop itself, paired with a thin native LLDB SB API engine helper and TypeScript VS Code host (see [`docs/dewbug.md`](dewbug.md)).
 
-Until `ll-dew-b` reaches full differential parity across all gates above, `debugger/` remains frozen as the executable reference oracle: any protocol or inspection semantics change must preserve parity with `scripts/check_p9_reliability.py`, `scripts/check_dew_debugger.py`, and `scripts/check_optimized_debug.py`.
+Until `dewbug` reaches full differential parity across all gates above, `debugger/` remains frozen as the executable reference oracle: any protocol or inspection semantics change must preserve parity with `scripts/check_p9_reliability.py`, `scripts/check_dew_debugger.py`, and `scripts/check_optimized_debug.py`.

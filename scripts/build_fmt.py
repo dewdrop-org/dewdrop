@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the zero-libc, zero-AST native streaming Dew formatter (`build/dew-fmt`)."""
+"""Build the zero-libc, zero-AST native streaming Dew formatter (`build/dewfmt`)."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def build_fmt(output: Path, compiler: Path, arch: str) -> None:
     ld_lld = shutil.which("ld.lld")
     ld_cmd = [ld_lld] if ld_lld else ([lld, "-flavor", "gnu"] if lld else ([shutil.which("ld")] if shutil.which("ld") else []))
     if not ld_cmd:
-        raise SystemExit("Missing lld / ld.lld / ld to link build/dew-fmt.")
+        raise SystemExit("Missing lld / ld.lld / ld to link build/dewfmt.")
 
     sources = [
         ROOT / "runtime" / "foundation" / "unit.dew",
@@ -52,7 +52,7 @@ def build_fmt(output: Path, compiler: Path, arch: str) -> None:
     ]
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="dew-fmt-build-") as work_str:
+    with tempfile.TemporaryDirectory(prefix="dewfmt-build-") as work_str:
         work = Path(work_str)
         fmt_obj = work / "dew_fmt.o"
         with fmt_obj.open("wb") as out_fp:
@@ -72,7 +72,7 @@ def build_fmt(output: Path, compiler: Path, arch: str) -> None:
             assemble(asm, obj, arch)
             objs.append(obj)
 
-        tmp_out = work / "dew-fmt"
+        tmp_out = work / "dewfmt"
         subprocess.run(
             [*ld_cmd, "-static", "--gc-sections", "-o", str(tmp_out), *(str(o) for o in objs)],
             check=True,
@@ -113,7 +113,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", default="x86_64", choices=("x86_64", "aarch64", "riscv64"))
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
-    parser.add_argument("--output", type=Path, default=ROOT / "build" / "dew-fmt")
+    parser.add_argument("--output", type=Path, default=ROOT / "build" / "dewfmt")
     args = parser.parse_args(argv)
     build_fmt(args.output.resolve(), args.compiler.resolve(), args.arch)
     return 0

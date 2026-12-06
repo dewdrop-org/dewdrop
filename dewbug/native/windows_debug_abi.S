@@ -1,4 +1,4 @@
-/* Win32 Debug API ABI thunks for ll-dew-b (SysV x64 -> Win64; pass-through on Windows ARM64).
+/* Win32 Debug API ABI thunks for dewbug (SysV x64 -> Win64; pass-through on Windows ARM64).
  * Linked ONLY when --debugger-host is passed for Windows. Zero CRT, zero external libraries. */
 .text
 #if defined(__x86_64__)
@@ -69,7 +69,7 @@ ddf_win_create_proc_debug:
     add sp, sp, #32
     ret
 #else
-#error Unsupported Windows architecture for ll-dew-b
+#error Unsupported Windows architecture for dewbug
 #endif
 
 ll_win debug_active, DebugActiveProcess

@@ -64,7 +64,7 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=
     if args.compiler_host:
         sources.append("runtime/linux/compiler_io.S")
     if getattr(args, "debugger_host", False):
-        sources.append("ll-dew-b/native/linux_ptrace.S")
+        sources.append("dewbug/native/linux_ptrace.S")
     if compiler_hot_paths(args, target, tasks):
         sources.append("runtime/linux/compiler_hot_paths.S")
     if tasks:

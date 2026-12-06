@@ -9,7 +9,7 @@ import { applyFormatPlan, loadDewEngine } from '../server/lsp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
-const NATIVE_FMT = path.resolve(REPO_ROOT, 'build/dew-fmt');
+const NATIVE_FMT = path.resolve(REPO_ROOT, 'build/dewfmt');
 const DEW_CLI = path.resolve(REPO_ROOT, 'dew');
 const SERVER_PATH = path.resolve(__dirname, '../server/lsp.mjs');
 const WASM_FMT_CLI = path.resolve(__dirname, '../server/fmt-cli.mjs');
@@ -89,7 +89,7 @@ function formatWasm(dew, text, indent = 4) {
 
 function formatNative(text, indent = 4) {
   const res = spawnSync(NATIVE_FMT, ['--indent', String(indent)], { input: text, encoding: 'utf8' });
-  assert.equal(res.status, 0, `native dew-fmt failed: ${res.stderr}`);
+  assert.equal(res.status, 0, `native dewfmt failed: ${res.stderr}`);
   return res.stdout;
 }
 
@@ -179,7 +179,7 @@ async function testRulesAndParity(dew) {
     assert.deepEqual(ops2, [0, Buffer.byteLength(expected, 'utf8')], `Expected zero-copy 2-word plan for already-formatted ${label}`);
     // Exact parity with native zero-libc binary
     const nat = formatNative(input, 4);
-    assert.equal(nat, expected, `Native dew-fmt mismatch for ${label}`);
+    assert.equal(nat, expected, `Native dewfmt mismatch for ${label}`);
   }
 
   // Indent width 2
@@ -215,7 +215,7 @@ async function testAllRepoFiles(dew) {
 }
 
 function testCli() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-fmt-cli-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dewfmt-cli-'));
   try {
     const f = path.join(tmpDir, 'messy.dew');
     const messy = 'pub fn   main()->U32{\nlet x=1+2;\nx\n}\n';

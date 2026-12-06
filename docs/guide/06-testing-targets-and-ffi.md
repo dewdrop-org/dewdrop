@@ -98,11 +98,11 @@ Format Dew source files with the zero-AST, zero-libc streaming formatter (`tooli
 ./dew fmt --stdout --indent 2 src/main.dew   # Write formatted output to stdout
 ```
 
-*(Build the native formatter binary in a checkout with `just fmt-bin`; otherwise `dew fmt` falls back to the Wasm-JS formatter under Node.js.)*
+*(Build the native formatter binary in a checkout with `just dewfmt`; otherwise `dew fmt` falls back to the Wasm-JS formatter under Node.js.)*
 
 ### VS Code extension, LSP & Source Debugging
 
-[`editors/vscode/`](../../editors/vscode/) provides Dew TextMate syntax highlighting (including Markdown ` ```dew ` fences), snippets, a Wasm-backed LSP language service (`tooling/analysis/`, built via `just language-service`), formatting, and integrated DAP debugging via either the 100% self-hosted zero-libc debugger **[`ll-dew-b`](../ll-dew-b.md)** (`just ll-dew-b`, `"debuggerBackend": "ll-dew-b"`) or LLDB ([Debugging overview](../debugging.md)).
+[`editors/vscode/`](../../editors/vscode/) provides Dew TextMate syntax highlighting (including Markdown ` ```dew ` fences), snippets, a Wasm-backed LSP language service (`tooling/analysis/`, built via `just language-service`), formatting, and integrated DAP debugging via either the 100% self-hosted zero-libc debugger **[`dewbug`](../dewbug.md)** (`just dewbug`, `"debuggerBackend": "dewbug"`) or LLDB ([Debugging overview](../debugging.md)).
 
 ---
 
@@ -170,7 +170,7 @@ Useful native linking flags (accepted by `link_native.py`, `dew build`, and `dew
 - `--lockfile path/to/dew.lock` — supply an explicit package lockfile.
 - `--host-tls` — explicitly link the Linux host OpenSSL provider (auto-enabled when `ds_tls_*` symbols are referenced).
 - `--runtime-dew build/dewdrop-dew` *(for `link_native.py`)* — compile the checked runtime with the self-hosted compiler (default uses `build/dewdrop`).
-- `--compiler-host` / `--debugger-host` *(for `link_native.py`)* — link the compiler-driver I/O layer or `ll-dew-b` OS debugger host adapter.
+- `--compiler-host` / `--debugger-host` *(for `link_native.py`)* — link the compiler-driver I/O layer or `dewbug` OS debugger host adapter.
 
 ### WebAssembly linking (`scripts/link_wasm.py`)
 
