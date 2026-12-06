@@ -15,7 +15,7 @@ from wasm_debug import FAULT_MEMORY, image_model, image_types
 from .inspection import Inspector
 
 
-VERSION = "wasmtime 39.0.0 (56b81c98a 2025-11-20)"
+VERSION = "wasmtime 51.0.1 (af889753a 2026-12-04)"
 HOST_ARGUMENTS = ("run", "-C", "cache=n", "-C", "parallel-compilation=n", "-W", "multi-memory=y",
                   "-D", "debug-info=y", "-O", "opt-level=0")
 HOST_ENVIRONMENT = {"TOKIO_WORKER_THREADS": "1"}
@@ -140,7 +140,7 @@ class WasmtimeInspector(Inspector):
     def memory_bounds(self, memory):
         if memory.stop != self.target.GetProcess().GetStopID():
             raise InspectionError("stale Wasmtime memory handle")
-        # Wasmtime v39.0.0 VMOffsets on 64-bit hosts. The linked command has
+        # Wasmtime v51.0.1 VMOffsets on 64-bit hosts. The linked command has
         # zero imported memories, so the defined-memory pointer array begins
         # at VMContext + 48. Each definition contains the current base/length.
         cell, = struct.unpack("<Q", self.read_memory(memory.instance + 48 + memory.index * 8, 8))

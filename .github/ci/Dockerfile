@@ -7,7 +7,7 @@ ENV MISE_CONFIG_DIR=/etc/mise
 ENV MISE_DATA_DIR=/opt/mise
 ENV MISE_CACHE_DIR=/tmp/mise-cache
 ENV DEW_WASI_SOCKETS_ADAPTER=/opt/dew-tools/wasi-adapter.wasm
-ENV PATH="/opt/mise/shims:/opt/dew-tools/binaryen-version_133/bin:/opt/dew-tools/qemu-user/usr/bin:/opt/dew-venv/bin:${PATH}"
+ENV PATH="/opt/mise/shims:/opt/dew-tools/binaryen-version_134.a/bin:/opt/dew-tools/qemu-user/usr/bin:/opt/dew-venv/bin:${PATH}"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       binutils \
@@ -42,15 +42,15 @@ RUN set -eux; \
     printf '%s  %s\n' 'e6bdaac070232a44b8657cad84ac0853d84b7167b55af82370af040291f55bd8' "/tmp/$qemu_package" | sha256sum --check; \
     dpkg-deb --extract "/tmp/$qemu_package" /opt/dew-tools/qemu-user; \
     rm -f "/tmp/$qemu_package"; \
-    archive=binaryen-version_133-x86_64-linux.tar.gz; \
+    archive=binaryen-version_134.a-x86_64-linux.tar.gz; \
     curl --fail --location --retry 3 --output "/tmp/$archive" \
-      "https://github.com/WebAssembly/binaryen/releases/download/version_133/$archive"; \
-    printf '%s  %s\n' '2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489' "/tmp/$archive" | sha256sum --check; \
+      "https://github.com/WebAssembly/binaryen/releases/download/version_134.a/$archive"; \
+    printf '%s  %s\n' '1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd' "/tmp/$archive" | sha256sum --check; \
     tar -xf "/tmp/$archive" -C /opt/dew-tools; \
     rm -f "/tmp/$archive"; \
     curl --fail --location --retry 3 --output /opt/dew-tools/wasi-adapter.wasm \
-      "https://github.com/bytecodealliance/wasmtime/releases/download/v39.0.0/wasi_snapshot_preview1.command.wasm"; \
-    printf '%s  %s\n' '739efea30214660695b7a1e97ece162a79dc111ca280366263a985a5483605b4' /opt/dew-tools/wasi-adapter.wasm | sha256sum --check
+      "https://github.com/bytecodealliance/wasmtime/releases/download/v51.0.1/wasi_snapshot_preview1.command.wasm"; \
+    printf '%s  %s\n' '44be20650d407ff6c42c07b14bb20d0c25e97208a44badd0e00a7e87ff6575f5' /opt/dew-tools/wasi-adapter.wasm | sha256sum --check
 
 COPY .mise.toml /etc/mise/config.toml
 RUN --mount=type=secret,id=github_token \

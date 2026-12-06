@@ -2,7 +2,7 @@
 
 # Dewdrop
 
-Dewdrop is a self-hosted ahead-of-time (AOT) compiler for the **Dew** programming language, bootstrapped with Goose v2026.4. It compiles a forward-parsed, AST-free, checked SSA tape to native ELF64 objects (`x86_64`, `aarch64`, and `riscv64`) for static zero-libc Linux, macOS, and Windows executables, as well as multi-memory WebAssembly modules (`wasm32-wasi`, adapter-free WASI 0.2, `wasm32-unknown`, Facet 0.1, and `wasm32-js` ESM + TypeScript bundles).
+Dewdrop is a self-hosted ahead-of-time (AOT) compiler for the **Dew** programming language, bootstrapped with Goose v2026.5. It compiles a forward-parsed, AST-free, checked SSA tape to native ELF64 objects (`x86_64`, `aarch64`, and `riscv64`) for static zero-libc Linux, macOS, and Windows executables, as well as multi-memory WebAssembly modules (`wasm32-wasi`, adapter-free WASI 0.2, `wasm32-unknown`, Facet 0.1, and `wasm32-js` ESM + TypeScript bundles).
 
 ## Quick Install
 
@@ -20,7 +20,7 @@ irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1
 
 ## Building from Source
 
-Build the bootstrap with Goose v2026.4, a C compiler, Bash, and `just`. Install Python 3.11 or newer, Clang, and LLD to build and link the checked Dew runtime. Install WABT and Binaryen 133 for Wasm linking, and Wasmtime 39.0.0 + `wasm-tools` for WASI execution and WASI 0.2 components. If you use mise, run `mise trust && mise install` in this checkout to install the pinned tools. Run `just --list` to see the available recipes.
+Build the bootstrap with Goose v2026.5, a C compiler, Bash, and `just`. Install Python 3.11 or newer, Clang, and LLD to build and link the checked Dew runtime. Install WABT and Binaryen 134.a for Wasm linking, and Wasmtime 51.0.1 + `wasm-tools` for WASI execution and WASI 0.2 components. If you use mise, run `mise trust && mise install` in this checkout to install the pinned tools. Run `just --list` to see the available recipes.
 
 ```sh
 just self-host

@@ -53,7 +53,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | Path | Role |
 | --- | --- |
 | `self_host/` | The 40-file self-hosted Dew compiler (build order lives in `self_host/sources.txt`). |
-| `compiler/` | The Goose bootstrap compiler (`build/dewdrop`, written in Goose v2026.4). |
+| `compiler/` | The Goose bootstrap compiler (`build/dewdrop`, written in Goose v2026.5). |
 | `runtime/checked/` | Production checked runtime written in `freestanding;` Dew (memory, references, traps, tasks, collections, streams/FS/sockets/TLS, stdlib `ds_*` intrinsics). |
 | `runtime/driver/` | Freestanding Dew compiler host (CLI options, feature B-tree, sliding source windows, tape packing, `test` launcher). |
 | `runtime/bench/` | Freestanding native benchmark harness for `dew bench`. |

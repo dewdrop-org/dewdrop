@@ -53,7 +53,7 @@ def run_wasi(engine, module, source, artifact, diagnostic, arguments=(), preopen
     sources = (source,) if isinstance(source, Path) else source
     preopen = preopen or sources[0].parent
     wasi.argv = ["dewdrop", *(path.relative_to(preopen).as_posix() for path in sources), *arguments]
-    wasi.preopen_dir(str(preopen), "/", wasmtime.DirPerms.READ_ONLY, wasmtime.FilePerms.READ_ONLY)
+    wasi.preopen_dir(str(preopen), "/", fs_mutable=False)
     wasi.stdout_file = str(artifact)
     wasi.stderr_file = str(diagnostic)
     store = wasmtime.Store(engine)
