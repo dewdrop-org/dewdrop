@@ -1,7 +1,6 @@
 """Build the Dew-written compiler for a native host."""
 
 import argparse
-import os
 from pathlib import Path
 import struct
 import subprocess
@@ -12,28 +11,18 @@ from self_host_matrix import HOST_PLATFORMS
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "self_host" / "sources.txt"
-V3_KERNELS = ROOT / "self_host" / "v3_kernels.txt"
 PLATFORMS = HOST_PLATFORMS
 
 
-def v3_kernels_enabled(explicit=False):
-    return explicit or os.environ.get("DEW_V3_KERNELS", "") in ("1", "true", "yes")
-
-
-def source_files(executable=False, v3_kernels=False):
-    include_v3 = v3_kernels_enabled(v3_kernels)
-    v3_list = [name for name in V3_KERNELS.read_text(encoding="utf-8").splitlines() if name] if include_v3 and V3_KERNELS.exists() else []
+def source_files(executable=False):
     for name in SOURCES.read_text(encoding="utf-8").splitlines():
         path = SOURCES.with_name(name)
         if executable or path.name != "main.dew":
             yield path
-        if include_v3 and name == "native_clobber.dew":
-            for kname in v3_list:
-                yield SOURCES.with_name(kname)
 
 
-def combined_source(executable=False, v3_kernels=False):
-    return "\n".join(path.read_text(encoding="utf-8") for path in source_files(executable, v3_kernels=v3_kernels))
+def combined_source(executable=False):
+    return "\n".join(path.read_text(encoding="utf-8") for path in source_files(executable))
 
 
 def write_debug_source_package(sources, combined, source_map):
@@ -54,12 +43,9 @@ def write_debug_source_package(sources, combined, source_map):
 
 
 def build(compiler, platform, output, self_hosted=False, *, tools=(), opt="release",
-          debug_info="none", debug_runtime="off", debug_prefix_map=(), v3_kernels=False):
+          debug_info="none", debug_runtime="off", debug_prefix_map=()):
     os_name, arch = platform.split("-", 1)
-    include_v3 = v3_kernels_enabled(v3_kernels)
     options = [f"-Dtarget={arch}", f"-Dos={os_name}"]
-    if include_v3:
-        options.append("-Dx86_v3_kernels=true")
     if opt != "release" or debug_info != "none" or debug_runtime != "off" or debug_prefix_map:
         options.extend((f"--opt={opt}", f"--debug-info={debug_info}", f"--debug-runtime={debug_runtime}"))
         options.extend(f"--debug-prefix-map={mapping}" for mapping in debug_prefix_map)
@@ -68,7 +54,7 @@ def build(compiler, platform, output, self_hosted=False, *, tools=(), opt="relea
         source_map = Path(directory) / "compiler.sources"
         obj = Path(directory) / "compiler.o"
         output.parent.mkdir(parents=True, exist_ok=True)
-        sources = tuple(source_files(executable=True, v3_kernels=include_v3))
+        sources = tuple(source_files(executable=True))
         if self_hosted:
             with obj.open("wb") as made:
                 subprocess.run((compiler, *options, *sources),
@@ -79,7 +65,7 @@ def build(compiler, platform, output, self_hosted=False, *, tools=(), opt="relea
                 subprocess.run((compiler, *options, "--debug-source-map", source_map, source, obj),
                                cwd=ROOT, check=True)
             else:
-                source.write_bytes(combined_source(executable=True, v3_kernels=include_v3).encode())
+                source.write_bytes(combined_source(executable=True).encode())
                 subprocess.run((compiler, *options, source, obj), cwd=ROOT, check=True)
         runtime = "--runtime-dew" if self_hosted else "--runtime-bootstrap"
         link_tools = list(tools)
@@ -105,8 +91,6 @@ def main():
     parser.add_argument("--lld")
     parser.add_argument("--llvm-dlltool")
     parser.add_argument("--emit-macos-objects", action="store_true")
-    parser.add_argument("--v3-kernels", action="store_true",
-                        help="include optional x86_64-v3 scalar-loop auto-vectorizers")
     args = parser.parse_args()
     compiler = args.dew_compiler.resolve() if args.dew_compiler else args.compiler
     tools = []
@@ -118,7 +102,7 @@ def main():
         tools.append("--emit-macos-objects")
     build(compiler, args.platform, args.output.resolve(), args.dew_compiler is not None, tools=tools,
           opt=args.opt, debug_info=args.debug_info, debug_runtime=args.debug_runtime,
-          debug_prefix_map=args.debug_prefix_map, v3_kernels=args.v3_kernels)
+          debug_prefix_map=args.debug_prefix_map)
 
 
 if __name__ == "__main__":
