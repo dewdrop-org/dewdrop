@@ -393,6 +393,12 @@ fn x86_xmm_clean_runtime_svc(svc: U32) -> Bool {
         svc == 33 || svc == 37 || svc == 38
 }
 
+const X86_YMM_REG_MASK: U32 = 15
+const X86_YMM_REG_COUNT: U32 = 16
+const X86_YMM_SLOT_WORDS: U32 = 4
+const X86_YMM_SLOT_ALIGN_MASK: U32 = 4294967292
+const X86_YMM_SLOT_TOP_OFF: U32 = 3
+
 fn x86_mark_vector_spills(tape: Words, spills: Words, calls: Words, loops: Words, fg_homes: U64, module: Words) -> U32 {
     let homes = u32_low(fg_homes);
     let fg_flags = u32_high(fg_homes);
@@ -406,12 +412,17 @@ fn x86_mark_vector_spills(tape: Words, spills: Words, calls: Words, loops: Words
     var row = 7u32;
     while row < end {
         let op = tape[row];
-        if op == 4 {
-            if tape[row + 5] < 2147483648u32 {
+        if op == OP_CALL {
+            if tape[row + 5] < U32_SIGN_BIT {
                 let callee = tape[row + 1];
-                if (module[callee + 22] & 536870912u32) == 0 && (module[callee + 15] & 67108864u32) == 0 {
-                    if module[callee + 3] == 2 && !trusted_stdlib_extern(module, callee) { calls.push(row - 1); }
-                    calls.push(row);
+                if (module[callee + 22] & U32_BIT29) == 0 && (module[callee + 15] & 67108864u32) == 0 {
+                    let is_foreign = module[callee + 3] == 2 && !trusted_stdlib_extern(module, callee);
+                    if is_foreign {
+                        calls.push(row - 1);
+                        calls.push(row);
+                    } else if !v3_opts || frame_guarded {
+                        calls.push(row);
+                    }
                 }
             }
         } else if op == 28 {
@@ -518,7 +529,7 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
             }
             let signed_int_lt = sop == 524 && (sty == 33 || sty == 35 || sty == 37 || sty == 39 || sty == 45);
             if ((sop == 524 || sop == 525) && sty != 42 && sty != 43 && sty != 48 && !signed_int_lt) ||
-                sop == 579 || sop == 580 || (sop == 517 && (sty == 42 || sty == 43 || sty == 48)) ||
+                sop == OP_VEC_FMADD || sop == OP_VEC_FNMADD || sop == OP_VEC_FMSUB || (sop == 517 && (sty == 42 || sty == 43 || sty == 48)) ||
                 (sop >= 544 && sop < 560 && (sty == 47 || sty == 48)) {
                 if min_base < 3u32 { min_base = 3u32; }
             }
@@ -848,6 +859,153 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
         if promoted { assigned.push(2147483648u32 | base); }
     }
     extent
+}
+
+fn x86_collect_vec_call_saves(tape: Words, module: Words, out_rows: Words, out_masks: Words) -> U32 {
+    let end = tape.length;
+    let call_buf: Array<U32> = [];
+    let mask_buf: Array<U32> = [];
+    let loop_buf: Array<U32> = [];
+    let c_rows = &call_buf;
+    let c_masks = &mask_buf;
+    let loops = &loop_buf;
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_CALL {
+            let callee = tape[row + 1];
+            let noreturn = (module[callee + 22] & U32_BIT29) != 0;
+            let inline_raw = module[callee + 3] == 2 && module[callee + 11] != 0 &&
+                module[callee + 11] != raw_symbol_opcode();
+            if !noreturn && !inline_raw {
+                c_rows.push(row);
+                c_masks.push(0);
+            }
+        } else if op == OP_EDGE {
+            let target = tape[row + 2];
+            if target < row && tape[target] == OP_BLOCK {
+                loops.push(target);
+                loops.push(row);
+            }
+        }
+        row = row + 7;
+    }
+    if c_rows.length == 0 { return 0; }
+    row = 7;
+    while row < end {
+        let op = tape[row];
+        if vector_type(tape[row + 6]) && tape[row + 3] != 0 && tape[row + 5] >= U32_SIGN_BIT {
+            let vreg = tape[row + 5] & X86_YMM_REG_MASK;
+            if vreg != 0 {
+                var start = if op == OP_PARAM { 0u32 } else { row };
+                var stop = if tape[row + 4] > row { tape[row + 4] } else { row };
+                if op == OP_MUTABLE_PHI {
+                    let hdr = tape[row + 2];
+                    if hdr != 0 && hdr < end && tape[hdr] == OP_BLOCK {
+                        if hdr < start { start = hdr; }
+                        if tape[hdr + 2] > stop { stop = tape[hdr + 2]; }
+                    }
+                }
+                var widened = true;
+                while widened {
+                    widened = false;
+                    var li = 0u32;
+                    while li < loops.length {
+                        let ls = loops[li];
+                        let le = loops[li + 1];
+                        if ((start <= ls && stop >= ls) || (op == OP_PHI && row > ls && row < le)) && stop < le {
+                            stop = le;
+                            widened = true;
+                        }
+                        li = li + 2;
+                    }
+                }
+                let bit = 1u32 << vreg;
+                var ci = 0u32;
+                while ci < c_rows.length {
+                    let crow = c_rows[ci];
+                    if crow != row && start < crow && stop > crow {
+                        c_masks[ci] = c_masks[ci] | bit;
+                    }
+                    ci = ci + 1;
+                }
+            }
+        } else if op == OP_EDGE {
+            let target = tape[row + 2];
+            let s0 = if row < target { row } else { target };
+            let s1 = if row < target { target } else { row };
+            var mv = tape[row + 3];
+            while mv != 0 {
+                if live_move(tape, mv) {
+                    let dst = tape[mv + 6];
+                    if dst != 0 && vector_type(tape[dst + 6]) && tape[dst + 5] >= U32_SIGN_BIT {
+                        let vreg = tape[dst + 5] & X86_YMM_REG_MASK;
+                        if vreg != 0 {
+                            let bit = 1u32 << vreg;
+                            var ci = 0u32;
+                            while ci < c_rows.length {
+                                let crow = c_rows[ci];
+                                if s0 < crow && s1 > crow { c_masks[ci] = c_masks[ci] | bit; }
+                                ci = ci + 1;
+                            }
+                        }
+                    }
+                }
+                mv = tape[mv + 2];
+            }
+            let pphi = tape[row + 6];
+            if pphi != 0 && tape[pphi] == OP_PHI && tape[pphi + 3] != 0 &&
+                vector_type(tape[pphi + 6]) && tape[pphi + 5] >= U32_SIGN_BIT {
+                let vreg = tape[pphi + 5] & X86_YMM_REG_MASK;
+                if vreg != 0 {
+                    let bit = 1u32 << vreg;
+                    var ci = 0u32;
+                    while ci < c_rows.length {
+                        let crow = c_rows[ci];
+                        if s0 < crow && s1 > crow { c_masks[ci] = c_masks[ci] | bit; }
+                        ci = ci + 1;
+                    }
+                }
+            }
+        }
+        row = row + 7;
+    }
+    var max_saves = 0u32;
+    var ci = 0u32;
+    while ci < c_rows.length {
+        let crow = c_rows[ci];
+        var m = c_masks[ci] & (U32_MAX ^ 1u32);
+        if vector_type(tape[crow + 6]) && tape[crow + 5] >= U32_SIGN_BIT {
+            m = m & (U32_MAX ^ (1u32 << (tape[crow + 5] & X86_YMM_REG_MASK)));
+        }
+        if m != 0 {
+            out_rows.push(crow);
+            out_masks.push(m);
+            var cnt = 0u32;
+            var tmp = m;
+            while tmp != 0 {
+                cnt = cnt + (tmp & 1);
+                tmp = tmp >> 1;
+            }
+            if cnt > max_saves { max_saves = cnt; }
+        }
+        ci = ci + 1;
+    }
+    max_saves
+}
+
+fn x86_emit_vec_call_saves(code: Words, mask: U32, save_base: U32, restore: Bool) -> U32 {
+    var k = 0u32;
+    var reg = 1u32;
+    while reg < X86_YMM_REG_COUNT {
+        if (mask & (1u32 << reg)) != 0 {
+            let slot_home = save_base + k * X86_YMM_SLOT_WORDS + X86_YMM_SLOT_TOP_OFF;
+            x86_vex_vec_slot(code, reg, slot_home, restore, true);
+            k = k + 1;
+        }
+        reg = reg + 1;
+    }
+    k
 }
 
 fn x86_vector_shuffle(code: Words, dest: U32, source: U32, lanes: U32) -> U32 {
@@ -1452,33 +1610,36 @@ fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32, rot_ho
         }
         return if dreg != 0 { 1u32 } else { 0u32 };
     }
-    if v3 && (op == 579 || op == 580) {
+    if v3 && (op == OP_VEC_FMADD || op == OP_VEC_FNMADD || op == OP_VEC_FMSUB) {
         let acc = tape[row + 1];
         let mul = tape[row + 2];
         let x = tape[mul + 1];
         let y = tape[mul + 2];
         let ymm = wide_vector_type(shape);
         let dhome = tape[row + 5];
-        let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+        let dreg = if dhome >= HOME_XMM_TAG && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
         let xhome = tape[x + 5];
         let yhome = tape[y + 5];
         let ahome = tape[acc + 5];
-        let xreg = if xhome >= 2147483648u32 { xhome & 31 } else { native_vector_read(code, tape, x, 1); 1u32 };
-        let yreg = if yhome >= 2147483648u32 { yhome & 31 } else { native_vector_read(code, tape, y, 2); 2u32 };
+        let xreg = if xhome >= HOME_XMM_TAG { xhome & 31 } else { native_vector_read(code, tape, x, 1); 1u32 };
+        let yreg = if yhome >= HOME_XMM_TAG { yhome & 31 } else { native_vector_read(code, tape, y, 2); 2u32 };
         let areg = if ahome >= HOME_XMM_TAG { ahome & 31 } else { X86_REG_NONE };
         if dreg != 0 && areg < X86_REG_NONE && areg != dreg {
             if dreg == xreg {
-                x86_vex_vec_fma213_pd(code, op == OP_VEC_FNMADD, ymm, dreg, yreg, areg);
+                if op == OP_VEC_FMSUB { x86_vex_vec_fmsub213_pd(code, ymm, dreg, yreg, areg); }
+                else { x86_vex_vec_fma213_pd(code, op == OP_VEC_FNMADD, ymm, dreg, yreg, areg); }
                 return 1;
             }
             if dreg == yreg {
-                x86_vex_vec_fma213_pd(code, op == OP_VEC_FNMADD, ymm, dreg, xreg, areg);
+                if op == OP_VEC_FMSUB { x86_vex_vec_fmsub213_pd(code, ymm, dreg, xreg, areg); }
+                else { x86_vex_vec_fma213_pd(code, op == OP_VEC_FNMADD, ymm, dreg, xreg, areg); }
                 return 1;
             }
         }
         let work = if dreg != 0 && (areg == dreg || (dreg != xreg && dreg != yreg)) { dreg } else { 0u32 };
         if areg != work { native_vector_read(code, tape, acc, work); }
-        x86_vex_vec_fma_pd(code, op == 580, ymm, work, xreg, yreg);
+        if op == OP_VEC_FMSUB { x86_vex_vec_fmsub_pd(code, ymm, work, xreg, yreg); }
+        else { x86_vex_vec_fma_pd(code, op == OP_VEC_FNMADD, ymm, work, xreg, yreg); }
         return if work != 0 { 1u32 } else { 0u32 };
     }
     if op >= 544 && op < 560 {

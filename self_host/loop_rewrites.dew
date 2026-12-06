@@ -713,6 +713,144 @@ fn reduce_scaled_index(tape: Words, shape: CountedLoop, context: U32) -> Bool {
     true
 }
 
+const LOOP_VER_MAX_WORDS: U32 = 2048
+const LOOP_VER_MAX_OWNERS: U32 = 3
+const LOOP_VER_MAX_STEP: U32 = 4
+
+fn loop_ver_len_svc(svc: U32) -> U32 {
+    if svc == 9 || svc == 10 { return 5; }
+    if svc == 13 || svc == 14 { return 12; }
+    if svc == 21 || svc == 23 { return 19; }
+    if svc == 22 || svc == 24 { return 20; }
+    0
+}
+
+fn loop_ver_idx_offset(tape: Words, idx_row: U32, index: U32) -> U32 {
+    let r = unalias(tape, idx_row);
+    if r == index { return 0; }
+    if r >= 7 && tape[r] == OP_I32_ADD {
+        let l = unalias(tape, tape[r + 1]);
+        let rr = unalias(tape, tape[r + 2]);
+        if l == index && tape[rr] == OP_CONST && constant_bits_at(tape, rr) <= u32_pair(LOOP_VER_MAX_STEP, 0) {
+            return u32_low(constant_bits_at(tape, rr));
+        }
+        if rr == index && tape[l] == OP_CONST && constant_bits_at(tape, l) <= u32_pair(LOOP_VER_MAX_STEP, 0) {
+            return u32_low(constant_bits_at(tape, l));
+        }
+    }
+    U32_MAX
+}
+
+// Selective two-arm loop-entry bounds versioning for Array/View loops (`while k < lim` or `while k + c < lim`).
+// Fills `out_owners` with `[owner, len_svc]` pairs for dominating owners unconditionally accessed in the
+// loop body's entry block, returning `u32_pair(bound, initial | (k_off << 28))` or `0` on rejection.
+fn loop_version_array_inputs(tape: Words, first: U32, context: U32, branch: U32, out_owners: Words) -> U64 {
+    let end = tape.length;
+    if end - first > LOOP_VER_MAX_WORDS || debug_tape_preserved(tape) { return 0u64; }
+    let leave = tape[context + 3];
+    if leave != tape[branch + 6] + 7 || tape[leave + 4] != 0 { return 0u64; }
+    let test = unalias(tape, tape[branch + 1]);
+    if test < context + 7 || test >= branch || tape[test] != OP_I32_LT_U { return 0u64; }
+    let lhs = unalias(tape, tape[test + 1]);
+    let bound = unalias(tape, tape[test + 2]);
+    if bound < 7 || bound >= first || tape[bound + 6] != TY_U32 || tape[bound] == OP_CONST { return 0u64; }
+    var index = lhs;
+    var k_off = 0u32;
+    if lhs >= context + 7 && lhs < test && tape[lhs] == OP_I32_ADD {
+        let al = unalias(tape, tape[lhs + 1]);
+        let ar = unalias(tape, tape[lhs + 2]);
+        if tape[ar] == OP_CONST && constant_bits_at(tape, ar) >= 1u64 &&
+            constant_bits_at(tape, ar) <= u32_pair(LOOP_VER_MAX_STEP, 0) {
+            index = al;
+            k_off = u32_low(constant_bits_at(tape, ar));
+        } else if tape[al] == OP_CONST && constant_bits_at(tape, al) >= 1u64 &&
+            constant_bits_at(tape, al) <= u32_pair(LOOP_VER_MAX_STEP, 0) {
+            index = ar;
+            k_off = u32_low(constant_bits_at(tape, al));
+        }
+    }
+    if tape[index + 6] != TY_U32 { return 0u64; }
+    var saved = tape[context + 2];
+    while saved != 0 && tape[saved + 5] != index { saved = tape[saved + 2]; }
+    if saved == 0 { return 0u64; }
+    let initial = unalias(tape, tape[saved + 3]);
+    if initial < 7 || (initial >= first && tape[initial] != OP_CONST) || tape[initial + 6] != TY_U32 { return 0u64; }
+    let body = tape[branch + 2];
+    let update = loop_update(tape, saved);
+    if update <= body || update >= end || tape[update] != OP_I32_ADD { return 0u64; }
+    let ul = unalias(tape, tape[update + 1]);
+    let ur = unalias(tape, tape[update + 2]);
+    let step_node = if ul == index { ur } else if ur == index { ul } else { 0u32 };
+    if step_node == 0 || tape[step_node] != OP_CONST { return 0u64; }
+    let step_v = constant_bits_at(tape, step_node);
+    if step_v < 1u64 || step_v > u32_pair(LOOP_VER_MAX_STEP, 0) || u32_pair(k_off, 0) >= step_v { return 0u64; }
+
+    var row = context + 7;
+    while row < branch {
+        let hop = tape[row];
+        if row != test && row != lhs && hop != OP_CONST && !loop_metadata(hop) { return 0u64; }
+        row = row + 7;
+    }
+
+    // Track whether we are still in the unconditional first block of the loop body (before any inner control/trap/call).
+    var in_entry_blk = true;
+    var checks = 0u32;
+    var bound_owner = 0u32;
+    if tape[bound] == OP_RUNTIME_CALL && array_action(tape[bound + 1] & RUNTIME_SVC_MASK) == 1 {
+        bound_owner = unalias(tape, tape[tape[bound + 2] + 1]);
+    }
+    row = body + 7;
+    while row < end {
+        let op = tape[row];
+        if op == OP_EDGE {
+            let target = tape[row + 2];
+            if target != 0 && target <= row { return 0u64; }
+            in_entry_blk = false;
+        } else if op == OP_BRANCH || op == OP_BLOCK || op == OP_RETURN || op == OP_UNREACHABLE || op == OP_CALL {
+            if op == OP_CALL { return 0u64; }
+            in_entry_blk = false;
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let lsvc = loop_ver_len_svc(svc);
+            if lsvc == 0 {
+                let act = array_action(svc);
+                if act == 3 || act == 4 { return 0u64; }
+                in_entry_blk = false;
+            } else {
+                let args = tape[row + 2];
+                let owner = unalias(tape, tape[args + 1]);
+                let idx_row = unalias(tape, tape[tape[args + 2] + 1]);
+                let off = loop_ver_idx_offset(tape, idx_row, index);
+                if off <= k_off && owner >= 7 && owner < first && owner != bound_owner {
+                    var found = false;
+                    var oi = 0u32;
+                    while oi < out_owners.length {
+                        if out_owners[oi] == owner { found = true; break; }
+                        oi = oi + 2;
+                    }
+                    if found {
+                        checks = checks + 1;
+                    } else if in_entry_blk && out_owners.length < LOOP_VER_MAX_OWNERS * 2 {
+                        out_owners.push(owner);
+                        out_owners.push(lsvc);
+                        checks = checks + 1;
+                    }
+                } else {
+                    // An unproved access may trap before later owners are reached; stop adding new owners.
+                    in_entry_blk = false;
+                }
+            }
+        } else if packed_mem_op(op) || (op >= 30 && op <= 42) || op == 56 ||
+            op == 109 || op == 110 || op == 111 || op == 112 ||
+            op == 127 || op == 128 || op == 129 || op == 130 {
+            in_entry_blk = false;
+        }
+        row = row + 7;
+    }
+    if out_owners.length == 0 || checks < 2 { return 0u64; }
+    u32_pair(bound, initial | (k_off << 28))
+}
+
 fn loop_version_inputs(tape: Words, first: U32, context: U32, branch: U32) -> U64 {
     let end = tape.length;
     if end - first > 8192 { return 0u64; }

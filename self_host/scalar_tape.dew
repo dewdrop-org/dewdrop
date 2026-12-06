@@ -1536,7 +1536,7 @@ fn prune_dead_values(tape: Words, result: U32, target: U32, module: Words) -> U3
             } else if op < OP_VEC_FIRST {
                 op != 140 && op != 145 && op != 154 && op != 159 && op != 172 && op != 173 && (op < 188 || op > 191)
             } else if op <= OP_VEC_LAST {
-                (op >= 515 && op <= 525) || (op >= 544 && op <= 559) || op == 579 || op == 580
+                (op >= 515 && op <= 525) || (op >= 544 && op <= 559) || (op >= OP_VEC_FMADD && op <= OP_VEC_FMSUB)
             } else { true };
             if is_bin { in2 = tape[row + 2]; }
         }
@@ -2204,6 +2204,18 @@ fn fused_branch_gap_ok(tape: Words, first: U32, branch: U32) -> Bool {
     cursor == branch
 }
 
+fn fused_branch_same_block(tape: Words, first: U32, branch: U32) -> Bool {
+    var cursor = first;
+    while cursor < branch {
+        let mid = tape[cursor];
+        if mid == OP_BLOCK || mid == OP_BRANCH || mid == OP_EDGE || mid == OP_RETURN || mid == OP_MATCH_TABLE {
+            return false;
+        }
+        cursor = cursor + 7;
+    }
+    true
+}
+
 fn fused_branch_compare(tape: Words, row: U32) -> Bool {
     let op = tape[row];
     if op < 70 || op == 80 || op > 90 { return false; }
@@ -2217,7 +2229,14 @@ fn fused_branch_compare(tape: Words, row: U32) -> Bool {
     let br_pair = tape_word_pair(tape, branch);
     if u32_low(br_pair) != OP_BRANCH || u32_high(br_pair) != row { return false; }
     if row + 7 == branch { return true; }
-    fused_branch_gap_ok(tape, row + 7, branch)
+    if fused_branch_gap_ok(tape, row + 7, branch) { return true; }
+    if debug_tape_preserved(tape) { return false; }
+    if !fused_branch_same_block(tape, row + 7, branch) { return false; }
+    let l = unalias(tape, tape[row + 1]);
+    let r = unalias(tape, tape[row + 2]);
+    let l_ok = l < 7 || tape[l] == OP_CONST || tape[l + 4] >= branch;
+    let r_ok = r < 7 || tape[r] == OP_CONST || tape[r + 4] >= branch;
+    l_ok && r_ok
 }
 
 fn loop_phi_depth(loops: Words, header: U32) -> U32 {
@@ -3868,24 +3887,53 @@ fn x86_elim_dead_struct_stores(tape: Words, result_node: U32) -> Unit {
     }
 }
 
-// Sink only nontrapping integer operations whose inputs already
-// survive until use. A constant can always be rematerialized.
+const LATE_SCHED_MAX_SPAN_ROWS: U32 = 16
+const LATE_SCHED_MIN_DIST_WORDS: U32 = 21
+const LATE_SCHED_RING_CAP: U32 = 4
+const LATE_SCHED_RING_MASK: U32 = 3
+const LATE_CMP_ABSORB_MAX_GAP_WORDS: U32 = 28
+
+fn x86_late_producer(op: U32) -> Bool {
+    x86_scalar_alu(op) || (op >= OP_I32_SHL && op <= OP_I32_SHR_U) ||
+        (op >= OP_I64_SHL && op <= OP_I64_SHR_U) || (op >= 70 && op <= 90 && op != 80)
+}
+
+// Sink only nontrapping integer operations into the latest hole covered by their inputs.
+// A constant can always be rematerialized.
 fn x86_late_slot(tape: Words, row: U32, last: U32) -> U32 {
     if row < tape[5] && tape[5] <= last { return 0; }
+    let op_row = tape[row];
     let left = tape[row + 1];
     let right = tape[row + 2];
-    if (tape[left] != 0 && tape[left + 4] < last) || (tape[right] != 0 && tape[right + 4] < last) { return 0; }
+    var limit = last;
+    if left >= 7 && tape[left] != OP_CONST && tape[left + 4] < limit { limit = tape[left + 4]; }
+    if binary_instruction(op_row) && right >= 7 && tape[right] != OP_CONST && tape[right + 4] < limit {
+        limit = tape[right + 4];
+    }
+    if limit <= row + 7 { return 0; }
     if x86_rotate_info(tape, row) != 0u64 || x86_rotate_info(tape, last) != 0u64 { return 0; }
     var dest = 0u32;
     var crossed = false;
     var at = row + 7;
+    while at < limit {
+        let op = tape[at];
+        if op == OP_BINDING || op == OP_PLANNER_BARRIER || (op == OP_TOMBSTONE && tape[at + 3] == 0) {
+            if crossed { dest = at; }
+        } else if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN || op == OP_MATCH_TABLE {
+            return 0;
+        } else if op != OP_CONST && op != OP_PARAM && op != OP_ALIAS && op != OP_ARG_LINK &&
+            op != OP_DEBUG && op != OP_RANGE_FACT && op != OP_RANGE_SCOPE && op != OP_BOOL_PROOF &&
+            op != OP_TAG_FACT && op != TAPE_OP_NARROW_ALIAS {
+            crossed = true;
+        }
+        at = at + 7;
+    }
+    if dest == 0 { return 0; }
     while at < last {
         let op = tape[at];
-        if op == 2 || op == 59 {
-            if crossed { dest = at; }
-        } else if op == 4 || op == 28 || x86_scalar_alu(op) {
-            crossed = true;
-        } else if op > 5 && op != 16 && op != 27 { return 0; }
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN || op == OP_MATCH_TABLE {
+            return 0;
+        }
         at = at + 7;
     }
     dest
@@ -3894,9 +3942,31 @@ fn x86_late_slot(tape: Words, row: U32, last: U32) -> U32 {
 // All edits precede home allocation. Keep the old expression shape for
 // instruction selection, but move its sole demand to the later definition.
 fn x86_commit_late_value(tape: Words, row: U32, dest: U32) -> Unit {
-    if tape[dest] != 2 && tape[dest] != 59 { return; }
+    if tape[dest] != OP_BINDING && tape[dest] != OP_PLANNER_BARRIER &&
+        !(tape[dest] == OP_TOMBSTONE && tape[dest + 3] == 0) { return; }
     let last = tape[row + 4];
-    if tape[last + 3] == 0 || (tape[last + 1] != row && tape[last + 2] != row) { return; }
+    let lop = tape[last];
+    var patched = false;
+    if lop == OP_BRANCH {
+        if tape[last + 1] == row { tape[last + 1] = dest; patched = true; }
+    } else if lop == OP_SELECT {
+        let p = tape[last + 3];
+        if p != 0 && tape[p + 3] != 0 {
+            if tape[last + 1] == row { tape[last + 1] = dest; patched = true; }
+            else if tape[last + 2] == row { tape[last + 2] = dest; patched = true; }
+            else if tape[last + 6] == row { tape[last + 6] = dest; patched = true; }
+        }
+    } else if lop == OP_RUNTIME_CALL || packed_mem_op(lop) {
+        var arg = tape[last + 2];
+        while arg != 0 {
+            if tape[arg + 1] == row { tape[arg + 1] = dest; patched = true; break; }
+            arg = tape[arg + 2];
+        }
+    } else if tape[last + 3] != 0 {
+        if tape[last + 1] == row { tape[last + 1] = dest; patched = true; }
+        else if tape[last + 2] == row { tape[last + 2] = dest; patched = true; }
+    }
+    if !patched { return; }
     let left = tape[row + 1];
     let right = tape[row + 2];
     tape[dest] = tape[row];
@@ -3908,19 +3978,17 @@ fn x86_commit_late_value(tape: Words, row: U32, dest: U32) -> Unit {
     tape[dest + 6] = tape[row + 6];
     tape[row + 3] = 0;
     tape[row + 4] = 0;
-    if tape[last + 1] == row { tape[last + 1] = dest; }
-    else { tape[last + 2] = dest; }
-    if tape[left] == 0 && tape[left + 4] > 1 && tape[left + 4] < dest { tape[left + 4] = dest; }
-    if tape[right] == 0 && tape[right + 4] > 1 && tape[right + 4] < dest { tape[right + 4] = dest; }
+    if tape[left] == OP_CONST && tape[left + 4] > 1 && tape[left + 4] < dest { tape[left + 4] = dest; }
+    if tape[right] == OP_CONST && tape[right + 4] > 1 && tape[right + 4] < dest { tape[right + 4] = dest; }
 }
 
 // Walk backwards after demand analysis. An entry holds a producer and its
 // proposed issue position. head/count precede four circular pairs.
 fn x86_request_late(tape: Words, ring: Words, use_at: U32, value: U32) -> U32 {
-    if value >= use_at || use_at - value < 21 { return 0; }
-    if tape[value + 3] != 1 || tape[value + 4] != use_at || !x86_scalar_alu(tape[value]) { return 0; }
+    if value < 7 || value >= use_at || use_at - value < LATE_SCHED_MIN_DIST_WORDS { return 0; }
+    if tape[value + 3] != 1 || tape[value + 4] != use_at || !x86_late_producer(tape[value]) { return 0; }
     let distance = x86_schedule_span(tape, value, use_at);
-    if distance < 21 || distance > 16 * 7 { return 0; }
+    if distance < LATE_SCHED_MIN_DIST_WORDS || distance > LATE_SCHED_MAX_SPAN_ROWS * 7 { return 0; }
     let dest = x86_late_slot(tape, value, use_at);
     if dest == 0 { return 0; }
     if ring.length == 0 { append_zero_words(ring, 10); }
@@ -3929,18 +3997,18 @@ fn x86_request_late(tape: Words, ring: Words, use_at: U32, value: U32) -> U32 {
     var span = distance;
     var i = 0u32;
     while i < count {
-        let source = ring[2u32 + 2u32 * ((head + i) & 3)];
+        let source = ring[2u32 + 2u32 * ((head + i) & LATE_SCHED_RING_MASK)];
         if source < use_at { span = span + x86_schedule_span(tape, source, use_at); }
         i = i + 1;
     }
     // Under pressure leave the oldest pending operation at its original row.
-    while count != 0 && (count == 4 || span > 16 * 7) {
+    while count != 0 && (count == LATE_SCHED_RING_CAP || span > LATE_SCHED_MAX_SPAN_ROWS * 7) {
         let source = ring[2u32 + 2u32 * head];
         if source < use_at { span = span - x86_schedule_span(tape, source, use_at); }
-        head = (head + 1) & 3;
+        head = (head + 1) & LATE_SCHED_RING_MASK;
         count = count - 1;
     }
-    let tail = 2u32 + 2u32 * ((head + count) & 3);
+    let tail = 2u32 + 2u32 * ((head + count) & LATE_SCHED_RING_MASK);
     ring[tail] = value;
     ring[tail + 1] = dest;
     ring[0] = head;
@@ -3957,12 +4025,12 @@ fn x86_resolve_late(tape: Words, ring: Words, row: U32) -> U32 {
         let slot = 2u32 + 2u32 * head;
         let source = ring[slot];
         let dest = ring[slot + 1];
-        head = (head + 1) & 3;
+        head = (head + 1) & LATE_SCHED_RING_MASK;
         count = count - 1;
         if source == row {
             if tape[row + 3] == 1 { x86_commit_late_value(tape, row, dest); }
         } else {
-            let tail = 2u32 + 2u32 * ((head + count) & 3);
+            let tail = 2u32 + 2u32 * ((head + count) & LATE_SCHED_RING_MASK);
             ring[tail] = source;
             ring[tail + 1] = dest;
             count = count + 1;
@@ -3975,7 +4043,45 @@ fn x86_resolve_late(tape: Words, ring: Words, row: U32) -> U32 {
     next
 }
 
+// Absorb non-adjacent same-block integer comparisons into their sole branch consumer
+// when extending at most one non-constant input (or a short gap) avoids materializing a Boolean.
+fn x86_absorb_branch_compares(tape: Words) -> Unit {
+    if debug_tape_preserved(tape) { return; }
+    let entry = tape[5];
+    let end = tape.length;
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op >= 70 && op <= 90 && op != 80 && tape[row + 3] == 1 {
+            let branch = tape[row + 4];
+            if branch > row + 7 && branch < end && !(row < entry && entry <= branch) &&
+                tape[branch] == OP_BRANCH && tape[branch + 1] == row &&
+                !fused_branch_gap_ok(tape, row + 7, branch) &&
+                fused_branch_same_block(tape, row + 7, branch) {
+                let raw_l = tape[row + 1];
+                let raw_r = tape[row + 2];
+                let l = unalias(tape, raw_l);
+                let r = unalias(tape, raw_r);
+                let l_need = l >= 7 && tape[l] != OP_CONST && tape[l + 4] < branch;
+                let r_need = r >= 7 && tape[r] != OP_CONST && tape[r + 4] < branch;
+                if (!l_need || !r_need) || branch - row <= LATE_CMP_ABSORB_MAX_GAP_WORDS {
+                    if l_need {
+                        tape[l + 4] = branch;
+                        if raw_l != l && raw_l >= 7 && tape[raw_l + 4] < branch { tape[raw_l + 4] = branch; }
+                    }
+                    if r_need {
+                        tape[r + 4] = branch;
+                        if raw_r != r && raw_r >= 7 && tape[raw_r + 4] < branch { tape[raw_r + 4] = branch; }
+                    }
+                }
+            }
+        }
+        row = row + 7;
+    }
+}
+
 fn x86_schedule_late(tape: Words) -> Unit {
+    x86_absorb_branch_compares(tape);
     let pending: Array<U32> = [];
     var next = 0u32;
     var row = tape.length;
@@ -3983,11 +4089,34 @@ fn x86_schedule_late(tape: Words) -> Unit {
         row = row - 7;
         if row == next { next = x86_resolve_late(tape, &pending, row); }
         let op = tape[row];
-        if tape[row + 3] != 0 && (x86_scalar_alu(op) || (op >= 70 && op <= 90)) {
+        if tape[row + 3] != 0 && x86_late_producer(op) {
             let left = x86_request_late(tape, &pending, row, tape[row + 1]);
             let right = x86_request_late(tape, &pending, row, tape[row + 2]);
             if left > next { next = left; }
             if right > next { next = right; }
+        } else if op == OP_BRANCH {
+            let pred = tape[row + 1];
+            if !fused_branch_compare(tape, pred) {
+                let c = x86_request_late(tape, &pending, row, pred);
+                if c > next { next = c; }
+            }
+        } else if op == OP_SELECT {
+            let p = tape[row + 3];
+            if p != 0 && tape[p + 3] != 0 {
+                let c1 = x86_request_late(tape, &pending, row, tape[row + 1]);
+                let c2 = x86_request_late(tape, &pending, row, tape[row + 2]);
+                let c3 = x86_request_late(tape, &pending, row, tape[row + 6]);
+                if c1 > next { next = c1; }
+                if c2 > next { next = c2; }
+                if c3 > next { next = c3; }
+            }
+        } else if op == OP_RUNTIME_CALL || packed_mem_op(op) {
+            var arg = tape[row + 2];
+            while arg != 0 {
+                let ca = x86_request_late(tape, &pending, row, tape[arg + 1]);
+                if ca > next { next = ca; }
+                arg = tape[arg + 2];
+            }
         }
     }
 }
@@ -4689,8 +4818,15 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
             } else if op != 8 && op != 15 && op != 18 && op != 29 {
                 let left = tape[row + 1];
                 let right = tape[row + 2];
-                available = release_local(tape, left, row, next, available, arity);
-                if binary_instruction(op) && right != left { available = release_local(tape, right, row, next, available, arity); }
+                if !wasm && op == OP_BRANCH && fused_branch_compare(tape, left) {
+                    let fl = tape[left + 1];
+                    let fr = tape[left + 2];
+                    available = release_local(tape, fl, row, next, available, arity);
+                    if fr != fl { available = release_local(tape, fr, row, next, available, arity); }
+                } else {
+                    available = release_local(tape, left, row, next, available, arity);
+                    if binary_instruction(op) && right != left { available = release_local(tape, right, row, next, available, arity); }
+                }
             }
             if used != 0 {
                 let consumer = tape[row + 4];
