@@ -609,7 +609,9 @@ fn rv_try_backedge_test(code: Words, tape: Words, fixups: Words, row: U32, targe
     let rr = if cmp != 0 { rv_load_branch_val(code, tape, r, if rl == 11 { 12u32 } else { 11u32 }) } else { 0u32 };
     rv_to_block_regs(code, tape, fixups, u32_pair(yes, row), cond | (rl << 16) | (rr << 24));
     let following = tape[row + 4];
-    if no != following && !x86_empty_passthrough_block(tape, following, no) {
+    let next_blk = x86_next_real(tape, row);
+    if no != following && no != next_blk && !x86_empty_passthrough_block(tape, following, no) &&
+        !(next_blk != 0 && tape[next_blk] == OP_BLOCK && x86_empty_passthrough_block(tape, next_blk, no)) {
         let _ = native_to_block(code, tape, fixups, no, 0, row);
     }
     true
@@ -758,6 +760,81 @@ fn rv_sign_bit_branch(code: Words, tape: Words, row: U32, fixups: Words, prior: 
     branch
 }
 
+fn rv_try_empty_trampoline_branch(code: Words, tape: Words, fixups: Words, row_prior: U64, incoming: Words, rc: Words) -> U32 {
+    let row = u32_low(row_prior);
+    let prior = u32_high(row_prior);
+    let predicate = unalias(tape, tape[row + 1]);
+    if rv_fused_bool_branch(tape, predicate) { return 0; }
+    let raw_yes = tape[row + 2];
+    let raw_no = tape[row + 6];
+    let following = tape[row + 4];
+    if raw_yes == raw_no || (following != raw_yes && following != raw_no) { return 0; }
+    let tramp = following;
+    let other = if tramp == raw_yes { raw_no } else { raw_yes };
+    if tramp <= row || other <= tramp || tape[tramp] != OP_BLOCK || tape[tramp + 2] != 0 { return 0; }
+    let edge = x86_next_real(tape, tramp);
+    if edge == 0 || tape[edge] != 23 || tape[edge + 3] != 0 || tape[edge + 6] != 0 { return 0; }
+    if x86_next_real(tape, edge) != other { return 0; }
+    if (incoming[tramp / 7] & U32_LOW31_MASK) != 1 { return 0; }
+    let tgt = rv_thread_block(tape, tape[edge + 2]);
+    if tgt == tramp { return 0; }
+    var cond = 133u32; // bne
+    var rl = 32u32;
+    var rr = 0u32;
+    if fused_branch_compare(tape, predicate) {
+        let op = tape[predicate];
+        let left = unalias(tape, tape[predicate + 1]);
+        let right = unalias(tape, tape[predicate + 2]);
+        cond = native_condition(if op >= 81 { op - 11 } else { op });
+        rl = rv_rc_peek_reg(code, tape, left, prior, rc);
+        rr = rv_rc_peek_reg(code, tape, right, prior, rc);
+        if rl == 32 && rr == 10 {
+            rl = rv_rc_operand(code, tape, u32_pair(left, 0), rc, 11u32 | (10u32 << 8) | (32u32 << 16));
+        } else {
+            if rl == 32 { rl = rv_rc_operand(code, tape, u32_pair(left, prior), rc, 10u32 | (rr << 8) | (32u32 << 16)); }
+            if rr == 32 { rr = rv_rc_operand(code, tape, u32_pair(right, prior), rc, 11u32 | (rl << 8) | (32u32 << 16)); }
+        }
+    } else {
+        rl = rv_rc_peek_reg(code, tape, predicate, prior, rc);
+        if rl == 32 { rl = rv_rc_operand(code, tape, u32_pair(predicate, prior), rc, 10u32 | (32u32 << 8) | (32u32 << 16)); }
+        rr = 0;
+    }
+    rv_rc_flush_at(code, rc, row + 1);
+    rv_t1_kill(rc);
+    let regs = (rl << 16) | (rr << 24);
+    let bcond = if tramp == raw_yes { cond } else { cond ^ 1 };
+    rv_to_block_regs(code, tape, fixups, u32_pair(tgt, row), bcond | regs);
+    tape[tramp + 1] = code[0];
+    other
+}
+
+fn rv_fused_select_compare(tape: Words, row: U32) -> Bool {
+    if debug_tape_preserved(tape) || row < 7 || row >= tape.length { return false; }
+    let op = tape[row];
+    if op != 70 && op != 71 && op != 81 && op != 82 { return false; }
+    if (tape[row + 3] & U32_LOW28_MASK) != 1 || (tape[row + 3] & U32_BIT28) != 0 { return false; }
+    let sel = tape[row + 4];
+    if sel <= row || sel >= tape.length || tape[sel] != 26 { return false; }
+    let entry = tape[5];
+    if row < entry && entry <= sel { return false; }
+    if unalias(tape, tape[sel + 6]) != row { return false; }
+    var nr = x86_next_real(tape, row);
+    while nr != 0 && nr < sel {
+        let nop = tape[nr];
+        if nop == 24 || nop == 38 || nop == 39 || nop == 44 || nop == 45 || nop == 51 || nop == 52 {
+            nr = x86_next_real(tape, nr);
+        } else { break; }
+    }
+    if nr != sel { return false; }
+    let phi = tape[sel + 3];
+    if phi < 7 || phi >= tape.length || tape[phi + 3] == 0 { return false; }
+    if !integer_type(tape[phi + 6]) || tape[phi + 5] >= U32_SIGN_BIT { return false; }
+    let l = unalias(tape, tape[row + 1]);
+    let r = unalias(tape, tape[row + 2]);
+    if l < 7 || r < 7 || tape[l] == OP_CONST || tape[r] != OP_CONST { return false; }
+    constant_bits_at(tape, r) == 0u64
+}
+
 fn rv_select_direct(code: Words, tape: Words, row: U32, prior: U32, rc: Words) -> U32 {
     // Returns 0 = not handled; 1 = handled (not in a0); 2 = handled (result in a0).
     let phi = tape[row + 3];
@@ -768,9 +845,12 @@ fn rv_select_direct(code: Words, tape: Words, row: U32, prior: U32, rc: Words) -
     if dhome >= U32_SIGN_BIT { return 0; }
     let left = unalias(tape, tape[row + 1]);
     let right = unalias(tape, tape[row + 2]);
-    let cond = unalias(tape, tape[row + 6]);
+    let raw_cond = unalias(tape, tape[row + 6]);
+    let fused_z = rv_fused_select_compare(tape, raw_cond);
+    let cond = if fused_z { unalias(tape, tape[raw_cond + 1]) } else { raw_cond };
+    let invert_z = fused_z && (tape[raw_cond] == 70 || tape[raw_cond] == 81);
     var mm_f3 = 0u32;
-    let cop_s = tape[cond];
+    let cop_s = if fused_z { 0u32 } else { tape[cond] };
     if (cop_s >= 72 && cop_s <= 79) || (cop_s >= 83 && cop_s <= 90) {
         let c_l = unalias(tape, tape[cond + 1]);
         let c_r = unalias(tape, tape[cond + 2]);
@@ -810,18 +890,20 @@ fn rv_select_direct(code: Words, tape: Words, row: U32, prior: U32, rc: Words) -
         rv_move(code, 5, c_use, true);
         c_use = 5;
     }
+    let cc_keep_l = if invert_z { 132u32 } else { 133u32 };
+    let cc_keep_r = if invert_z { 133u32 } else { 132u32 };
     if out_reg == rl {
         if rl != rr {
-            rv_branch_cond_regs(code, 133, c_use, 0, 8, false); // bnez c_use, +8
+            rv_branch_cond_regs(code, cc_keep_l, c_use, 0, 8, false);
             rv_move(code, out_reg, rr, true);
         }
     } else if out_reg == rr {
-        rv_branch_cond_regs(code, 132, c_use, 0, 8, false); // beqz c_use, +8
+        rv_branch_cond_regs(code, cc_keep_r, c_use, 0, 8, false);
         rv_move(code, out_reg, rl, true);
     } else {
         rv_move(code, out_reg, rl, true);
         if rl != rr {
-            rv_branch_cond_regs(code, 133, c_use, 0, 8, false); // bnez c_use, +8
+            rv_branch_cond_regs(code, cc_keep_l, c_use, 0, 8, false);
             rv_move(code, out_reg, rr, true);
         }
     }
@@ -1217,6 +1299,169 @@ fn rv_try_cmov_diamond(code: Words, tape: Words, row_prior: U64, probes: Words, 
     rv_t1_kill(rc);
     rv_direct_finish_dead(code, rc, dhome, dreg, out_reg, rv_dead_row_for(tape, phi0, rc));
     if (incoming[merge / 7] & U32_LOW31_MASK) == 2 && tape[merge + 2] == 0 {
+        tape[merge + 1] = code[0];
+        return merge | U32_SIGN_BIT;
+    }
+    merge
+}
+
+fn rv_try_cmov_load_diamond(code: Words, tape: Words, probes: Words, actions: Words, stubs: Words, rc: Words) -> U32 {
+    let row = rc[X86_RC_ARG_ROW];
+    let prior = rc[X86_RC_ARG_PRIOR];
+    let acur = rc[X86_RC_ARG_PI];
+    if acur + 6 > actions.length { return 0; }
+    let yes = tape[row + 2];
+    let no = tape[row + 6];
+    if yes <= row || no <= row || yes == no { return 0; }
+    if tape[row + 4] != yes && tape[row + 4] != no { return 0; }
+    if tape[yes + 2] != 0 || tape[no + 2] != 0 { return 0; }
+    let a_yes = x86_next_real(tape, yes);
+    let a_no = x86_next_real(tape, no);
+    if a_yes == 0 || a_no == 0 || tape[a_yes] != 28 || tape[a_no] != 28 { return 0; }
+    let e_yes = x86_next_real(tape, a_yes);
+    let e_no = x86_next_real(tape, a_no);
+    if e_yes == 0 || e_no == 0 || tape[e_yes] != 23 || tape[e_no] != 23 { return 0; }
+    let merge = tape[e_yes + 2];
+    if merge == 0 || merge != tape[e_no + 2] || merge <= e_yes || merge <= e_no { return 0; }
+    let first_after = x86_next_real(tape, row);
+    let order1 = first_after == yes && x86_next_real(tape, e_yes) == no && x86_next_real(tape, e_no) == merge;
+    let order2 = first_after == no && x86_next_real(tape, e_no) == yes && x86_next_real(tape, e_yes) == merge;
+    if !order1 && !order2 { return 0; }
+    let act_yes = if order1 { acur } else { acur + 3 };
+    let act_no = if order1 { acur + 3 } else { acur };
+    if actions[act_yes] != a_yes || actions[act_no] != a_no { return 0; }
+    if (actions[act_yes + 2] & U32_LOW31_MASK) >= 2 || (actions[act_no + 2] & U32_LOW31_MASK) >= 2 { return 0; }
+    let svc_y = tape[a_yes + 1] & 63;
+    let svc_n = tape[a_no + 1] & 63;
+    let y_rd32 = svc_y == 9 || svc_y == 21;
+    let y_rd64 = svc_y == 13 || svc_y == 22;
+    let n_rd32 = svc_n == 9 || svc_n == 21;
+    let n_rd64 = svc_n == 13 || svc_n == 22;
+    if !((y_rd32 && n_rd32) || (y_rd64 && n_rd64)) { return 0; }
+    let wide = y_rd64;
+    let is_u8 = !wide && x86_slot_call_is_u8(tape, a_yes);
+    if (!wide && x86_slot_call_is_u8(tape, a_no) != is_u8) { return 0; }
+    if tape[e_yes + 3] != 0 || tape[e_no + 3] != 0 { return 0; }
+    let phi = tape[e_yes + 6];
+    if phi == 0 || phi != tape[e_no + 6] || tape[phi] != 24 || tape[phi + 3] == 0 { return 0; }
+    let dhome = tape[phi + 5];
+    if dhome == 0 || dhome >= HOME_XMM_TAG { return 0; }
+    let ty = tape[phi + 6];
+    if !integer_type(ty) && ty != 5 { return 0; }
+    if tape[a_yes + 6] != ty || tape[a_no + 6] != ty { return 0; }
+    if unalias(tape, tape[e_yes + 1]) != a_yes || unalias(tape, tape[e_no + 1]) != a_no { return 0; }
+    if tape[a_yes + 4] != e_yes || tape[a_no + 4] != e_no { return 0; }
+    let idx = unalias(tape, tape[tape[tape[a_yes + 2] + 2] + 1]);
+    if idx != unalias(tape, tape[tape[tape[a_no + 2] + 2] + 1]) { return 0; }
+    if native_forwarded(tape, idx) { return 0; }
+    let pi_y = actions[act_yes + 1];
+    let pi_n = actions[act_no + 1];
+    if (probes[pi_y + 2] & 6) == 0 || (probes[pi_n + 2] & 6) == 0 { return 0; }
+    if (probes[pi_y + 2] & 8) != 0 || (probes[pi_n + 2] & 8) != 0 { return 0; }
+    var merge_in = 0u32;
+    var scan = 7u32;
+    while scan < tape.length {
+        if scan != row {
+            let sop = tape[scan];
+            if sop == 22 || sop == 23 {
+                let t1 = tape[scan + 2];
+                if t1 == yes || t1 == no { return 0; }
+                if t1 == merge { merge_in = merge_in + 1; }
+                if sop == 22 {
+                    let t2 = tape[scan + 6];
+                    if t2 == yes || t2 == no { return 0; }
+                    if t2 == merge { merge_in = merge_in + 1; }
+                }
+            }
+        }
+        scan = scan + 7;
+    }
+    let predicate = unalias(tape, tape[row + 1]);
+    if rv_fused_bool_branch(tape, predicate) || fused_float_branch(tape, predicate, 3) { return 0; }
+    var fcop = 0u32;
+    var cl = 32u32;
+    var cr = 0u32;
+    if fused_branch_compare(tape, predicate) {
+        let left = unalias(tape, tape[predicate + 1]);
+        let right = unalias(tape, tape[predicate + 2]);
+        if (native_forwarded(tape, left) && left != prior) || (native_forwarded(tape, right) && right != prior) { return 0; }
+        fcop = tape[predicate];
+        cl = rv_rc_peek_reg(code, tape, left, prior, rc);
+        cr = rv_rc_peek_reg(code, tape, right, prior, rc);
+        if cl == 32 && cr == 10 {
+            cl = rv_rc_operand(code, tape, u32_pair(left, 0), rc, 11u32 | (10u32 << 8) | (32u32 << 16));
+        } else {
+            if cl == 32 { cl = rv_rc_operand(code, tape, u32_pair(left, prior), rc, 10u32 | (cr << 8) | (32u32 << 16)); }
+            if cr == 32 { cr = rv_rc_operand(code, tape, u32_pair(right, prior), rc, 11u32 | (cl << 8) | (32u32 << 16)); }
+        }
+    } else {
+        if native_forwarded(tape, predicate) && predicate != prior { return 0; }
+        cl = rv_rc_peek_reg(code, tape, predicate, prior, rc);
+        if cl == 32 { cl = rv_rc_operand(code, tape, u32_pair(predicate, prior), rc, 10u32 | (32u32 << 8) | (32u32 << 16)); }
+        cr = 0;
+    }
+    // t1(6) = -1 if yes else 0
+    rv_cmov_emit_cond01(code, 6, fcop, cl, cr);
+    rv_r(code, 32, 6, 0, 0, (6u32 << 7) | 51u32); // neg t1, t1
+    let sh_y = probes[pi_y + 3];
+    let sh_n = probes[pi_n + 3];
+    let ah_y = probes[pi_y + 4];
+    let ah_n = probes[pi_n + 4];
+    let el_y = (actions[act_yes + 2] & U32_SIGN_BIT) != 0;
+    let el_n = (actions[act_no + 2] & U32_SIGN_BIT) != 0;
+    let need_chk = !el_y || !el_n;
+    // Select base pointer into t2(7) (t1=mask preserved, t3(28)=scratch).
+    let by = rv_rc_load_home(code, rc, sh_y, true, 10u32 | (32u32 << 8) | (32u32 << 16));
+    let bn = rv_rc_load_home(code, rc, sh_n, true, 11u32 | (by << 8) | (32u32 << 16));
+    if by == bn {
+        rv_move(code, 7, bn, true);
+    } else {
+        rv_r(code, 0, bn, by, 4, (28u32 << 7) | 51u32); // xor t3, by, bn
+        rv_r(code, 0, 6, 28, 7, (28u32 << 7) | 51u32);  // and t3, t3, t1
+        rv_r(code, 0, 28, bn, 4, (7u32 << 7) | 51u32);  // xor t2, bn, t3
+    }
+    if need_chk {
+        // Select length into t4(29) (t1=mask, t2=base preserved).
+        let ly = rv_rc_load_home(code, rc, ah_y, false, 10u32 | (32u32 << 8) | (32u32 << 16));
+        let ln = rv_rc_load_home(code, rc, ah_n, false, 11u32 | (ly << 8) | (32u32 << 16));
+        if ly == ln {
+            rv_move(code, 29, ln, false);
+        } else {
+            rv_r(code, 0, ln, ly, 4, (28u32 << 7) | 51u32); // xor t3, ly, ln
+            rv_r(code, 0, 6, 28, 7, (28u32 << 7) | 51u32);  // and t3, t3, t1
+            rv_r(code, 0, 28, ln, 4, (29u32 << 7) | 51u32); // xor t4, ln, t3
+        }
+    }
+    var ireg = rv_rc_peek_reg(code, tape, idx, prior, rc);
+    if ireg == 32 {
+        native_read_forwarded(code, tape, idx, 12, prior);
+        ireg = 12;
+    }
+    if need_chk {
+        let stub_pad = (stubs.length / 6u32) * 160u32 + 192u32;
+        let short_br = rv_can_short_stub(tape, row, probes, rc) && rc[RV_RC_EST_STUB] + stub_pad <= 3400u32;
+        var jae_pos = 0u32;
+        if short_br {
+            jae_pos = rv_branch_cond_regs(code, 130, ireg, 29, 0, true); // bgeu ireg, t4, .trap
+        } else {
+            rv_branch_cond_regs(code, 130, ireg, 29, 8, false);          // bltu ireg, t4, +8
+            jae_pos = rv_word(code, 111u32);                              // jal x0, .trap
+        }
+        stubs.push(jae_pos); stubs.push(0); stubs.push(0); stubs.push(0); stubs.push(0); stubs.push(0);
+        if (code[2 + (jae_pos >> 2)] & 127u32) == 99u32 { rv_add_est_stub(tape, rc, probes, false); }
+    }
+    let dreg = rv_home_reg(code, dhome);
+    let out_reg = rv_direct_out_reg(code, rc, dhome, dreg, ireg | (32u32 << 8));
+    if is_u8 {
+        rv_r(code, 0, 7, ireg, 0, (6u32 << 7) | 51u32); // add t1, ireg, t2
+        rv_i(code, 0, 6, 4, out_reg, 3);                // lbu out_reg, 0(t1)
+    } else {
+        rv_shadd(code, 6, ireg, 7, if wide { 3u32 } else { 2u32 }); // sh2add/sh3add t1, ireg, t2
+        rv_i(code, 0, 6, if wide { 3u32 } else { 2u32 }, out_reg, 3); // lw/ld out_reg, 0(t1)
+    }
+    rv_t1_kill(rc);
+    rv_direct_finish_dead(code, rc, dhome, dreg, out_reg, rv_dead_row_for(tape, phi, rc));
+    if merge_in == 2 && tape[merge + 2] == 0 {
         tape[merge + 1] = code[0];
         return merge | U32_SIGN_BIT;
     }
