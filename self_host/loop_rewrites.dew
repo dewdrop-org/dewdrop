@@ -89,20 +89,62 @@ fn unroll_has_rhs(op: U32) -> Bool {
         !(op >= 103 && op <= 105) && !(op >= 121 && op <= 123)
 }
 
-fn clone_loop_row(tape: Words, row: U32, left: U32, right: U32) -> U32 {
+fn clone_loop_row(tape: Words, row: U32, left: U32, right: U32, rv_reassoc: Bool) -> U32 {
     let op = tape[row];
     let ty = tape[row + 6];
     // Re-materialize the induction value and any other exact wrapping
     // arithmetic exposed by substituting the carried values.
     let arithmetic = if op >= 124 && op <= 126 { op - 18 } else { op };
     if arithmetic >= 106 && arithmetic <= 108 {
+        if rv_reassoc && arithmetic == 106 && (op == OP_I32_ADD || op == OP_I64_ADD) {
+            // Fold (x + c1) + c2 -> x + (c1 + c2) so unrolled IV steps collapse to a single iv + copies.
+            if tape[right] == OP_CONST && tape[left] == op {
+                let ll = unalias(tape, tape[left + 1]);
+                let lr = unalias(tape, tape[left + 2]);
+                if tape[lr] == OP_CONST {
+                    let s = constant_bits_at(tape, lr) + constant_bits_at(tape, right);
+                    let cs = constant_node(tape, ty, if op == OP_I32_ADD { u32_pair(u32_low(s), 0) } else { s });
+                    return lower_operation(tape, 43, ll, cs);
+                }
+            } else if tape[left] == OP_CONST && tape[right] == op {
+                let rl = unalias(tape, tape[right + 1]);
+                let rr = unalias(tape, tape[right + 2]);
+                if tape[rr] == OP_CONST {
+                    let s = constant_bits_at(tape, rr) + constant_bits_at(tape, left);
+                    let cs = constant_node(tape, ty, if op == OP_I32_ADD { u32_pair(u32_low(s), 0) } else { s });
+                    return lower_operation(tape, 43, rl, cs);
+                }
+            }
+            // Reassociate inv + (iv + k) -> (copy0: inv + iv) + k so array accesses fold into disp(ptr).
+            let o1 = unalias(tape, tape[row + 1]);
+            let o2 = unalias(tape, tape[row + 2]);
+            if left == o1 && tape[right] == op {
+                let rl = unalias(tape, tape[right + 1]);
+                let rr = unalias(tape, tape[right + 2]);
+                if rl == o2 && tape[rr] == OP_CONST {
+                    return lower_operation(tape, 43, row, rr);
+                }
+                if rr == o2 && tape[rl] == OP_CONST {
+                    return lower_operation(tape, 43, row, rl);
+                }
+            } else if right == o2 && tape[left] == op {
+                let ll = unalias(tape, tape[left + 1]);
+                let lr = unalias(tape, tape[left + 2]);
+                if ll == o1 && tape[lr] == OP_CONST {
+                    return lower_operation(tape, 43, row, lr);
+                }
+                if lr == o1 && tape[ll] == OP_CONST {
+                    return lower_operation(tape, 43, row, ll);
+                }
+            }
+        }
         let kind = if arithmetic == 106 { 43u32 } else if arithmetic == 107 { 45u32 } else { 42u32 };
         return lower_operation(tape, kind, left, right);
     }
     value_node(tape, op, left, right, ty)
 }
 
-fn clone_loop_iteration(tape: Words, shape: CountedLoop, mapped: Words, updates: Words) -> U32 {
+fn clone_loop_iteration(tape: Words, shape: CountedLoop, mapped: Words, updates: Words, rv_reassoc: Bool) -> U32 {
     var row = shape.body;
     while row < shape.end {
         let op = tape[row];
@@ -116,7 +158,7 @@ fn clone_loop_iteration(tape: Words, shape: CountedLoop, mapped: Words, updates:
             } else {
                 let left = unroll_operand(tape, mapped, shape.first, tape[row + 1]);
                 let right = if unroll_has_rhs(op) { unroll_operand(tape, mapped, shape.first, tape[row + 2]) } else { tape[row + 2] };
-                mapped[(row - shape.first) / 7] = clone_loop_row(tape, row, left, right);
+                mapped[(row - shape.first) / 7] = clone_loop_row(tape, row, left, right, rv_reassoc);
             }
         }
         row = row + 7;
@@ -144,13 +186,13 @@ fn peel_unrolled_tail(tape: Words, shape: CountedLoop, mapped: Words, updates: W
         mapped[(tape[item + 5] - shape.first) / 7] = tape[item + 6];
         item = tape[item + 2];
     }
-    if !runtime_bound { return clone_loop_iteration(tape, shape, mapped, updates); }
+    if !runtime_bound { return clone_loop_iteration(tape, shape, mapped, updates, false); }
     let odd = lower_operation(tape, 38, shape.limit, constant_node(tape, 1, 1u64));
     let test = lower_operation(tape, 257, odd, constant_node(tape, 1, 0u64));
     let state = snapshot_mutables(tape);
     let branch = value_node(tape, 22, test, 0, 0);
     tape[branch + 2] = begin_region(tape);
-    clone_loop_iteration(tape, shape, mapped, updates);
+    clone_loop_iteration(tape, shape, mapped, updates, false);
     let yes = value_node(tape, 23, 1, 0, 0);
     switch_arm(tape, state);
     tape[branch + 6] = begin_region(tape);
@@ -166,7 +208,7 @@ fn peel_unrolled_prefix(tape: Words, shape: CountedLoop, mapped: Words, updates:
             let left = unroll_operand(tape, mapped, shape.first, tape[row + 1]);
             let right = unroll_operand(tape, mapped, shape.first, tape[row + 2]);
             let end = tape.length;
-            let value = clone_loop_row(tape, row, left, right);
+            let value = clone_loop_row(tape, row, left, right, false);
             if value == end {
                 var field = 0u32;
                 while field < 7 { tape[slot + field] = tape[value + field]; field = field + 1; }
@@ -309,7 +351,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
     }
     var iteration = 0u32;
     while iteration < copies {
-        clone_loop_iteration(tape, shape, mapped, &updates);
+        clone_loop_iteration(tape, shape, mapped, &updates, rv_unroll && partial);
         iteration = iteration + 1;
     }
     item = shape.snapshot;
