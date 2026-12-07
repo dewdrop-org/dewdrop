@@ -47,6 +47,48 @@ fn unrollable_row(op: U32) -> Bool {
         op == 30 || op == 31 || op == 32 || op == 34 || (op >= 40 && op <= 42)
 }
 
+fn rv_unrollable_mem_row(tape: Words, row: U32) -> Bool {
+    let op = tape[row];
+    if op == OP_RUNTIME_CALL {
+        let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+        return svc == 9 || svc == 10 || svc == 13 || svc == 14 ||
+            svc == 21 || svc == 22 || svc == 23 || svc == 24;
+    }
+    op >= OP_PACKED_LOAD_U8 && op <= 594
+}
+
+fn rv_unroll_valid_args(tape: Words, mapped: Words, first: U32, row: U32) -> Bool {
+    var link = tape[row + 2];
+    if link == 0 { return false; }
+    var cnt = 0u32;
+    while link != 0 {
+        if cnt >= 4 || link < first || link >= row || tape[link] != OP_ARG_LINK { return false; }
+        if unroll_operand(tape, mapped, first, tape[link + 1]) == 0 { return false; }
+        cnt = cnt + 1;
+        link = tape[link + 2];
+    }
+    cnt >= 2
+}
+
+fn rv_clone_arg_chain(tape: Words, mapped: Words, first: U32, head_in: U32) -> U32 {
+    var head = 0u32;
+    var tail = 0u32;
+    var link = head_in;
+    while link != 0 {
+        let arg = unroll_operand(tape, mapped, first, tape[link + 1]);
+        let copy = value_node(tape, OP_ARG_LINK, arg, 0, 0);
+        if head == 0 { head = copy; } else { tape[tail + 2] = copy; }
+        tail = copy;
+        link = tape[link + 2];
+    }
+    head
+}
+
+fn unroll_has_rhs(op: U32) -> Bool {
+    binary_instruction(op) && op != OP_I32_EQZ && op != OP_I64_EQZ &&
+        !(op >= 103 && op <= 105) && !(op >= 121 && op <= 123)
+}
+
 fn clone_loop_row(tape: Words, row: U32, left: U32, right: U32) -> U32 {
     let op = tape[row];
     let ty = tape[row + 6];
@@ -64,10 +106,18 @@ fn clone_loop_iteration(tape: Words, shape: CountedLoop, mapped: Words, updates:
     var row = shape.body;
     while row < shape.end {
         let op = tape[row];
-        if !loop_metadata(op) {
-            let left = unroll_operand(tape, mapped, shape.first, tape[row + 1]);
-            let right = if binary_instruction(op) { unroll_operand(tape, mapped, shape.first, tape[row + 2]) } else { tape[row + 2] };
-            mapped[(row - shape.first) / 7] = clone_loop_row(tape, row, left, right);
+        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT {
+            if op == OP_RUNTIME_CALL || (op >= OP_PACKED_LOAD_U8 && op <= 594) {
+                let args = rv_clone_arg_chain(tape, mapped, shape.first, tape[row + 2]);
+                let p1 = if op == OP_RUNTIME_CALL { tape[row + 1] } else { 0u32 };
+                let node = value_node(tape, op, p1, args, tape[row + 6]);
+                tape[2] = node;
+                mapped[(row - shape.first) / 7] = node;
+            } else {
+                let left = unroll_operand(tape, mapped, shape.first, tape[row + 1]);
+                let right = if unroll_has_rhs(op) { unroll_operand(tape, mapped, shape.first, tape[row + 2]) } else { tape[row + 2] };
+                mapped[(row - shape.first) / 7] = clone_loop_row(tape, row, left, right);
+            }
         }
         row = row + 7;
     }
@@ -149,6 +199,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
     let trips = if first_index < limit { limit - first_index } else { 0u32 };
     let partial = runtime_bound || trips > 8;
     let peel = runtime_bound || (partial && (trips & 1) != 0);
+    let rv_unroll = (target & 3) == 3 && !debug_tape_preserved(tape);
     var row = shape.head;
     while row < shape.test {
         if !loop_metadata(tape[row]) { return 0; }
@@ -166,19 +217,38 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
     row = shape.body;
     var operations = 0u32;
     var simple_prefix = true;
+    var has_rv_mem = false;
+    var has_any_mem = false;
+    var has_fp_eff = false;
     while row < shape.end {
         let op = tape[row];
         if !loop_metadata(op) {
-            operations = operations + 1;
-            let operator = integer_tape_operator(op);
-            if operator != 43 && operator != 45 && operator != 42 { simple_prefix = false; }
-            if !unrollable_row(op) || native_fp_effect(tape, row, op, target) ||
-                unroll_operand(tape, mapped, shape.first, tape[row + 1]) == 0 ||
-                (binary_instruction(op) && unroll_operand(tape, mapped, shape.first, tape[row + 2]) == 0) { return 0; }
-            mapped[(row - shape.first) / 7] = row;
+            if op == OP_ARG_LINK || op == OP_MUTABLE_SNAPSHOT {
+                if !rv_unroll { return 0; }
+            } else if rv_unroll && rv_unrollable_mem_row(tape, row) {
+                operations = operations + 1;
+                simple_prefix = false;
+                has_rv_mem = true;
+                has_any_mem = true;
+                if !rv_unroll_valid_args(tape, mapped, shape.first, row) { return 0; }
+                mapped[(row - shape.first) / 7] = row;
+            } else {
+                operations = operations + 1;
+                if op >= 30 && op <= 34 { has_any_mem = true; }
+                let operator = integer_tape_operator(op);
+                if operator != 43 && operator != 45 && operator != 42 { simple_prefix = false; }
+                let fp_eff = native_fp_effect(tape, row, op, target);
+                if fp_eff { has_fp_eff = true; simple_prefix = false; }
+                if !unrollable_row(op) || (fp_eff && !rv_unroll) ||
+                    unroll_operand(tape, mapped, shape.first, tape[row + 1]) == 0 ||
+                    (unroll_has_rhs(op) && unroll_operand(tape, mapped, shape.first, tape[row + 2]) == 0) { return 0; }
+                mapped[(row - shape.first) / 7] = row;
+            }
         }
         row = row + 7;
     }
+    if (has_rv_mem || has_fp_eff) && !partial { return 0; }
+    if has_rv_mem && runtime_bound { return 0; }
     let updates: Array<U32> = [];
     item = shape.snapshot;
     while item != 0 {
@@ -188,11 +258,24 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         item = tape[item + 2];
     }
     let prefix_peel = peel && !runtime_bound && simple_prefix && operations <= 4 && shape.end - shape.body <= 56;
+    var copies = if partial { 1u32 } else { trips };
     if partial {
         if runtime_bound && operations < 3 { return 0; }
-        if operations > (if runtime_bound { 8u32 } else { 12u32 }) ||
+        if rv_unroll {
+            if runtime_bound {
+                if operations > 44 || updates.length > 8 { return 0; }
+            } else if !peel && (trips & 3) == 0 &&
+                ((!has_any_mem && operations <= 44 && updates.length <= 8) ||
+                    (has_any_mem && operations <= 20 && updates.length <= 6)) {
+                copies = 3u32;
+            } else if has_rv_mem && (peel || updates.length > 6) {
+                return 0;
+            } else if operations > 44 || updates.length > 10 {
+                return 0;
+            }
+        } else if operations > (if runtime_bound { 8u32 } else { 12u32 }) ||
             updates.length > (if runtime_bound { 4u32 } else { 8u32 }) { return 0; }
-        // The adjusted bound gives the doubled body an even trip count.
+        // The adjusted bound gives the unrolled body an exact trip count and preserves range proofs.
         if prefix_peel {
             let entry = tape[context + 1] - 7;
             peel_unrolled_prefix(tape, shape, mapped, &updates, entry, preheader);
@@ -217,9 +300,13 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
                 tape[bound + 6] = 1;
                 tape[shape.test + 2] = bound;
             }
+        } else if !peel && !runtime_bound && rv_unroll && copies >= 1 && tape[preheader] == OP_TOMBSTONE {
+            tape[preheader] = 0;
+            tape[preheader + 1] = limit - copies;
+            tape[preheader + 6] = ty;
+            tape[shape.test + 2] = preheader;
         }
     }
-    let copies = if partial { 1u32 } else { trips };
     var iteration = 0u32;
     while iteration < copies {
         clone_loop_iteration(tape, shape, mapped, &updates);
@@ -898,6 +985,185 @@ fn loop_version_inputs(tape: Words, first: U32, context: U32, branch: U32) -> U6
     if checks < 2 { 0u64 } else { u32_pair(owner, bound) }
 }
 
+fn rv_tombstone_row(tape: Words, row: U32) -> Unit {
+    tape[row] = OP_TOMBSTONE;
+    var f = 1u32;
+    while f < 7 { tape[row + f] = 0; f = f + 1; }
+}
+
+fn rv_flatten_loop_cond_inc(tape: Words, shape: CountedLoop) -> Bool {
+    var changed = false;
+    var cur_blk = shape.body - 7;
+    var row = shape.body;
+    while row < shape.end {
+        if tape[row] == OP_BLOCK {
+            cur_blk = row;
+        } else if tape[row] == OP_BRANCH {
+            let branch = row;
+            let pred = unalias(tape, tape[branch + 1]);
+            let left_arm = tape[branch + 2];
+            let right_arm = tape[branch + 6];
+            if pred >= 7 && pred < branch && left_arm > branch && right_arm > left_arm && right_arm < shape.end &&
+                tape[left_arm] == OP_BLOCK && tape[right_arm] == OP_BLOCK &&
+                tape[left_arm + 2] == 0 && tape[right_arm + 2] == 0 {
+                var ok = true;
+                var s = branch + 7;
+                while s < left_arm {
+                    if !loop_metadata(tape[s]) { ok = false; break; }
+                    s = s + 7;
+                }
+                var l_op = 0u32;
+                var hit = 0u32;
+                s = left_arm + 7;
+                while ok && s < right_arm {
+                    let op = tape[s];
+                    if op == OP_EDGE {
+                        if hit != 0 { ok = false; break; }
+                        hit = s;
+                    } else if op == OP_EDGE_MOVE || op == OP_MUTABLE_SNAPSHOT {
+                    } else if !loop_metadata(op) {
+                        if hit != 0 || l_op != 0 { ok = false; break; }
+                        l_op = s;
+                    }
+                    s = s + 7;
+                }
+                var join = 0u32;
+                if ok && hit != 0 {
+                    join = tape[hit + 2];
+                    if join <= right_arm || join >= shape.end || tape[join] != OP_BLOCK || tape[join + 2] != 0 {
+                        ok = false;
+                    }
+                } else { ok = false; }
+                var r_op = 0u32;
+                var miss = 0u32;
+                s = right_arm + 7;
+                while ok && s < join {
+                    let op = tape[s];
+                    if op == OP_EDGE {
+                        if miss != 0 { ok = false; break; }
+                        miss = s;
+                    } else if op == OP_EDGE_MOVE || op == OP_MUTABLE_SNAPSHOT {
+                    } else if !loop_metadata(op) {
+                        if miss != 0 || r_op != 0 { ok = false; break; }
+                        r_op = s;
+                    }
+                    s = s + 7;
+                }
+                if ok && miss != 0 && tape[miss + 2] == join &&
+                    tape[hit + 6] == 0 && tape[miss + 6] == 0 &&
+                    ((l_op != 0 && r_op == 0) || (l_op == 0 && r_op != 0)) {
+                    let yes_mv = tape[hit + 3];
+                    let no_mv = tape[miss + 3];
+                    if yes_mv != 0 && no_mv != 0 && tape[yes_mv + 2] == 0 && tape[no_mv + 2] == 0 {
+                        let phi = tape[yes_mv + 6];
+                        if phi > join && phi < shape.end && phi == tape[no_mv + 6] &&
+                            tape[phi] == OP_MUTABLE_PHI && tape[phi + 2] == join {
+                            let m0 = tape[phi + 1];
+                            let m1 = if m0 != 0 { tape[m0 + 5] } else { 0u32 };
+                            let moves_match = m0 != 0 && m1 != 0 && tape[m1 + 5] == 0 &&
+                                ((m0 == yes_mv && m1 == no_mv) || (m0 == no_mv && m1 == yes_mv));
+                            var other_phi = false;
+                            var pr = join + 7;
+                            while moves_match && pr < shape.end {
+                                let pop = tape[pr];
+                                if pr != phi && (pop == OP_PHI || pop == OP_MUTABLE_PHI) && tape[pr + 2] == join {
+                                    other_phi = true;
+                                    break;
+                                }
+                                pr = pr + 7;
+                            }
+                            if moves_match && !other_phi {
+                                let in_else = r_op != 0;
+                                let inc_row = if in_else { r_op } else { l_op };
+                                let inc_mv = if in_else { no_mv } else { yes_mv };
+                                let keep_mv = if in_else { yes_mv } else { no_mv };
+                                let base = unalias(tape, tape[keep_mv + 1]);
+                                let inc_val = unalias(tape, tape[inc_mv + 1]);
+                                let inc_op = tape[inc_row];
+                                let ty = tape[phi + 6];
+                                let is32 = (ty == TY_U32 || ty == TY_I32) && (inc_op == OP_I32_ADD || inc_op == OP_I32_SUB);
+                                let is64 = (ty == TY_U64 || ty == TY_I64) && (inc_op == OP_I64_ADD || inc_op == OP_I64_SUB);
+                                if inc_val == inc_row && base >= 7 && base < branch && (is32 || is64) && tape[inc_row + 6] == ty {
+                                    let il = unalias(tape, tape[inc_row + 1]);
+                                    let ir = unalias(tape, tape[inc_row + 2]);
+                                    let is_add = inc_op == OP_I32_ADD || inc_op == OP_I64_ADD;
+                                    let unit = if il == base { ir } else if is_add && ir == base { il } else { 0u32 };
+                                    if unit != 0 && tape[unit] == OP_CONST && constant_bits_at(tape, unit) == 1u64 {
+                                        var snap = branch;
+                                        while snap > shape.body {
+                                            snap = snap - 7;
+                                            if tape[snap] == OP_MUTABLE_SNAPSHOT {
+                                                rv_tombstone_row(tape, snap);
+                                            } else if !loop_metadata(tape[snap]) {
+                                                break;
+                                            }
+                                        }
+                                        var delta = pred;
+                                        if in_else {
+                                            tape[branch] = OP_I32_EQZ;
+                                            tape[branch + 1] = pred;
+                                            tape[branch + 2] = 0;
+                                            tape[branch + 3] = 0;
+                                            tape[branch + 4] = 0;
+                                            tape[branch + 5] = 0;
+                                            tape[branch + 6] = TY_U32;
+                                            delta = branch;
+                                        } else {
+                                            rv_tombstone_row(tape, branch);
+                                        }
+                                        if is64 {
+                                            tape[left_arm] = OP_I64_EXTEND_I32_U;
+                                            tape[left_arm + 1] = delta;
+                                            tape[left_arm + 2] = 0;
+                                            tape[left_arm + 3] = 0;
+                                            tape[left_arm + 4] = 0;
+                                            tape[left_arm + 5] = 0;
+                                            tape[left_arm + 6] = ty;
+                                            delta = left_arm;
+                                        } else {
+                                            rv_tombstone_row(tape, left_arm);
+                                        }
+                                        tape[inc_row] = inc_op;
+                                        tape[inc_row + 1] = base;
+                                        tape[inc_row + 2] = delta;
+                                        tape[inc_row + 3] = 0;
+                                        tape[inc_row + 4] = 0;
+                                        tape[inc_row + 5] = 0;
+                                        tape[inc_row + 6] = ty;
+                                        rv_tombstone_row(tape, hit);
+                                        rv_tombstone_row(tape, right_arm);
+                                        rv_tombstone_row(tape, miss);
+                                        rv_tombstone_row(tape, yes_mv);
+                                        rv_tombstone_row(tape, no_mv);
+                                        rv_tombstone_row(tape, join);
+                                        var ts = left_arm + 7;
+                                        while ts < join {
+                                            if tape[ts] == OP_MUTABLE_SNAPSHOT { rv_tombstone_row(tape, ts); }
+                                            ts = ts + 7;
+                                        }
+                                        tape[phi] = OP_ALIAS;
+                                        tape[phi + 1] = inc_row;
+                                        tape[phi + 2] = 0;
+                                        tape[phi + 3] = 0;
+                                        tape[phi + 4] = 0;
+                                        tape[phi + 5] = 0;
+                                        if tape[3] == join { tape[3] = cur_blk; }
+                                        tape[6] = tape[6] | 131072u32;
+                                        changed = true;
+                                        row = phi;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        row = row + 7;
+    }
+    changed
+}
+
 fn rewrite_counted_loop(tape: Words, first: U32, context: U32, branch: U32, target: U32, preheader: U32) -> U32 {
     let end = tape.length;
     if end - first > 8192 { return 0; }
@@ -937,6 +1203,9 @@ fn rewrite_counted_loop(tape: Words, first: U32, context: U32, branch: U32, targ
     }
     if (target & 256) == 0 && vectorize_counted_loop(tape, shape) {
         return if constant_bits_at(tape, shape.initial) == 0u64 { 1u32 } else { 3u32 };
+    }
+    if (target & 3) == 3 && !debug_tape_preserved(tape) {
+        rv_flatten_loop_cond_inc(tape, shape);
     }
     unroll_counted_loop(tape, shape, target, context, preheader)
 }
