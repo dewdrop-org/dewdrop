@@ -254,3 +254,430 @@ fn x86_check_register_clobbers(code: Words, tape: Words, constants: Words, calls
     }
     0
 }
+
+// RV64 register clobber verifier:
+// Slots 0..31 are GP x0..x31; slots 32..63 are FP f0..f31.
+// Diagnostic IDs 1024..1087 identify overlapping owners / reserved scratch homes;
+// 1088..1151 identify caller-saved RV64 registers live across a call.
+const RV_CLOBBER_GP_RESERVED: U32 = 805314047u32 // x0..x8, x10..x12, x28..x29
+const RV_CLOBBER_LEAF_RESERVED: U32 = 287u32      // x0..x4, x8
+const RV_CLOBBER_GP_VOLATILE: U32 = 4026793184u32 // x5..x7, x10..x17, x28..x31
+const RV_CLOBBER_FP_VOLATILE: U32 = 4026793215u32 // f0..f7, f10..f17, f28..f31
+
+fn rv_clobber_reserved_mask(code: Words) -> U32 {
+    if native_register_leaf(code) { RV_CLOBBER_LEAF_RESERVED } else { RV_CLOBBER_GP_RESERVED }
+}
+
+fn rv_clobber_gp_home(code: Words, home: U32) -> U32 {
+    let reg = rv_home_reg(code, home);
+    if reg >= 32 { 64u32 } else { reg }
+}
+
+fn rv_clobber_home(code: Words, tape: Words, row: U32) -> U32 {
+    let op = tape[row];
+    if tape[row + 3] == 0 { return 64; }
+    let vector = vector_type(tape[row + 6]);
+    if op == 1 && !vector { return rv_clobber_gp_home(code, tape[row + 1]); }
+    if !is_instruction(op) && op != 1 && op != 24 && op != 38 { return 64; }
+    let home = tape[row + 5];
+    if home == 0 { return 64; }
+    if home >= U32_SIGN_BIT {
+        return if op == 4 && !vector { 64u32 } else { 32u32 + rv_fp_home_reg(home & 15) };
+    }
+    if vector { return 64; }
+    rv_clobber_gp_home(code, home)
+}
+
+fn rv_clobber_call_conflict(live_until: Words, call: U32, saved_vgp_mask: U32) -> U32 {
+    let gp_vol = RV_CLOBBER_GP_VOLATILE & (U32_MAX ^ saved_vgp_mask);
+    var reg = 0u32;
+    while reg < 32 {
+        if ((gp_vol >> reg) & 1) != 0 && live_until[reg] > call { return 1088 + reg; }
+        if ((RV_CLOBBER_FP_VOLATILE >> reg) & 1) != 0 && live_until[32 + reg] > call { return 1120 + reg; }
+        reg = reg + 1;
+    }
+    0
+}
+
+fn rv_clobber_lookup_hlast(probe_spans: Words, value: U32) -> U32 {
+    if probe_spans.length == 0 { return U32_MAX; }
+    var at = 1u32 + probe_spans[0];
+    while at + 1 < probe_spans.length {
+        if probe_spans[at] == value { return probe_spans[at + 1]; }
+        at = at + 2;
+    }
+    U32_MAX
+}
+
+fn rv_clobber_last_use(tape: Words, loops: Words, probe_spans: Words, value: U32, definition: U32) -> U32 {
+    let hl = rv_clobber_lookup_hlast(probe_spans, value);
+    var last = if hl != U32_MAX { hl } else { tape[value + 4] };
+    var at = 0u32;
+    while at < loops.length {
+        if definition < loops[at] && last >= loops[at] && last < loops[at + 1] {
+            last = loops[at + 1];
+        }
+        at = at + 2;
+    }
+    last
+}
+
+fn rv_clobber_row_reads(tape: Words, r: U32, target: U32) -> Bool {
+    let op = tape[r];
+    if op == 4 || op == 28 || packed_mem_op(op) || native_effect_op(op) {
+        var arg = tape[r + 2];
+        while arg != 0 {
+            if unalias(tape, tape[arg + 1]) == target { return true; }
+            arg = tape[arg + 2];
+        }
+        return false;
+    }
+    if op == 25 || op == 22 || op == 43 { return unalias(tape, tape[r + 1]) == target; }
+    if op == 26 {
+        return unalias(tape, tape[r + 1]) == target || unalias(tape, tape[r + 2]) == target ||
+            unalias(tape, tape[r + 6]) == target;
+    }
+    if (is_instruction(op) || active_memory_op(tape, r, op)) && op != 6 && op != 8 && op != 18 && op != 29 {
+        if unalias(tape, tape[r + 1]) == target { return true; }
+        if (binary_instruction(op) || op == 12 || op == 14 || op == 32 || op == 41 || op == 47 || op == 60) &&
+            unalias(tape, tape[r + 2]) == target { return true; }
+    }
+    false
+}
+
+fn rv_clobber_chain_dead_after(code: Words, tape: Words, prev: U32, value: U32, stop: U32, reg: U32) -> Bool {
+    // Exact forward CFG reachability from `value` within (value, stop]:
+    // overwriting `prev` at `value` is safe iff no reachable row in (value, stop]
+    // reads `prev` (except an edge copying `prev` into a phi that already owns `reg`).
+    if prev < 7 || prev >= value || value >= stop || stop > tape.length { return false; }
+    if tape[prev] != 38 && tape[prev] != 24 && !is_instruction(tape[prev]) { return false; }
+    let n_rows = tape.length / 7;
+    let reach_buf: Array<U32> = [];
+    let reach = &reach_buf;
+    append_zero_words(reach, n_rows);
+    var cur_reach = true;
+    var r = value + 7;
+    while r <= stop && r < tape.length {
+        let op = tape[r];
+        if op == 21 {
+            cur_reach = reach[r / 7] != 0;
+            r = r + 7;
+            continue;
+        }
+        if !cur_reach {
+            r = r + 7;
+            continue;
+        }
+        if op == 23 {
+            if unalias(tape, tape[r + 1]) == prev {
+                let d0 = tape[r + 6];
+                if d0 == 0 || rv_clobber_home(code, tape, d0) != reg { return false; }
+            }
+            var mv = tape[r + 3];
+            while mv != 0 {
+                if live_move(tape, mv) && unalias(tape, tape[mv + 1]) == prev {
+                    let dm = tape[mv + 6];
+                    if dm == 0 || rv_clobber_home(code, tape, dm) != reg { return false; }
+                }
+                mv = tape[mv + 2];
+            }
+            let tgt = tape[r + 2];
+            if tgt > r && tgt <= stop && tgt < tape.length { reach[tgt / 7] = 1; }
+            cur_reach = false;
+        } else if op == 22 {
+            if rv_clobber_row_reads(tape, r, prev) { return false; }
+            let y = tape[r + 2];
+            let n = tape[r + 6];
+            if y > r && y <= stop && y < tape.length { reach[y / 7] = 1; }
+            if n > r && n <= stop && n < tape.length { reach[n / 7] = 1; }
+            cur_reach = false;
+        } else if op == 25 {
+            if rv_clobber_row_reads(tape, r, prev) { return false; }
+            cur_reach = false;
+        } else {
+            if rv_clobber_row_reads(tape, r, prev) { return false; }
+        }
+        r = r + 7;
+    }
+    true
+}
+
+fn rv_clobber_claim(code: Words, tape: Words, owners: Words, live_until: Words, value_at: U64, lu: U32) -> U32 {
+    let value = u32_low(value_at);
+    let at = u32_high(value_at);
+    let reg = rv_clobber_home(code, tape, value);
+    if reg >= 64 { return 0; }
+    let res_mask = rv_clobber_reserved_mask(code);
+    if reg < 32 && ((res_mask >> reg) & 1) != 0 { return 1024 + reg; }
+    if live_until[reg] > at {
+        if owners[reg] < tape.length && x86_clobber_phi_input(tape, value, owners[reg]) { return 0; }
+        let p_own = if owners[reg] < tape.length { x86_clobber_edge_phi(tape, owners[reg]) } else { 0u32 };
+        if p_own != 0 && (p_own == value || x86_clobber_edge_phi(tape, value) == p_own || x86_clobber_phi_input(tape, value, p_own)) {
+            if p_own == value {
+                owners[reg] = value;
+                if lu > live_until[reg] { live_until[reg] = lu; }
+            }
+            return 0;
+        }
+        if owners[reg] < tape.length && rv_clobber_chain_dead_after(code, tape, owners[reg], at, live_until[reg], reg) {
+            owners[reg] = value;
+            if lu > live_until[reg] { live_until[reg] = lu; }
+            return 0;
+        }
+        return 1024 + reg;
+    }
+    owners[reg] = value;
+    live_until[reg] = lu;
+    0
+}
+
+fn rv_clobber_claim_probe_reg(owners: Words, live_until: Words, reg: U32, pstart: U32, pstop: U32, res_mask: U32) -> U32 {
+    if reg >= 32 { return 0; }
+    if ((res_mask >> reg) & 1) != 0 { return 1024 + reg; }
+    if live_until[reg] > pstart { return 1024 + reg; }
+    owners[reg] = U32_MAX;
+    live_until[reg] = pstop;
+    0
+}
+
+fn rv_touch_hlast(spans: Words, h_base: U32, node: U32, at: U32, tape: Words) -> Unit {
+    if node < 7 || node >= tape.length { return; }
+    let u = unalias(tape, node);
+    var p = h_base;
+    while p + 1 < spans.length {
+        if spans[p] == u {
+            if at > spans[p + 1] { spans[p + 1] = at; }
+            return;
+        }
+        p = p + 2;
+    }
+}
+
+fn rv_compute_probe_spans(tape: Words, probes: Words, actions: Words, spans: Words) -> Unit {
+    if probes.length == 0 { return; }
+    let n = probes.length / 6;
+    spans.push(n * 5);
+    var pi = 0u32;
+    while pi < probes.length {
+        spans.push(probes[pi]);     // pstart
+        spans.push(probes[pi + 3]); // sh
+        spans.push(if (probes[pi + 2] & 6) != 0 { probes[pi + 4] } else { U32_MAX }); // ah
+        spans.push(probes[pi]);     // stop_sh (starts at pstart)
+        spans.push(probes[pi]);     // stop_ah (starts at pstart)
+        pi = pi + 6;
+    }
+    var ai = 0u32;
+    while ai < actions.length {
+        let arow = actions[ai];
+        let p = actions[ai + 1];
+        let si = 1u32 + (p / 6) * 5;
+        let pflags = probes[p + 2];
+        let is_len_act = tape[arow] == 28 && ((tape[arow + 1] & 63) == 19 || (tape[arow + 1] & 63) == 20);
+        if (!is_len_act || (pflags & 6) == 0) && arow > spans[si + 3] { spans[si + 3] = arow; }
+        if (pflags & 6) != 0 && arow > spans[si + 4] { spans[si + 4] = arow; }
+        ai = ai + 3;
+    }
+    let loops_buf: Array<U32> = [];
+    let loops = &loops_buf;
+    var r = 7u32;
+    while r < tape.length {
+        if tape[r] == 23 && tape[r + 2] < r {
+            loops.push(tape[r + 2]);
+            loops.push(r);
+        }
+        r = r + 7;
+    }
+    var widened = true;
+    while widened {
+        widened = false;
+        var li = 0u32;
+        while li < loops.length {
+            let ls = loops[li];
+            let le = loops[li + 1];
+            var i = 0u32;
+            while i < n {
+                let si = 1u32 + i * 5;
+                let ps = spans[si];
+                if ps < ls && spans[si + 3] >= ls && spans[si + 3] < le { spans[si + 3] = le; widened = true; }
+                if ps < ls && spans[si + 4] >= ls && spans[si + 4] < le { spans[si + 4] = le; widened = true; }
+                i = i + 1;
+            }
+            li = li + 2;
+        }
+    }
+    // Compute exact post-hoisting last_use for probed handles (matching x86_prioritize_gp_homes rv_skip_first_touch).
+    let h_base = spans.length;
+    pi = 0;
+    while pi < probes.length {
+        let h = unalias(tape, probes[pi + 1]);
+        var p = h_base;
+        var found = false;
+        while p + 1 < spans.length {
+            if spans[p] == h {
+                if probes[pi] > spans[p + 1] { spans[p + 1] = probes[pi]; }
+                found = true;
+                break;
+            }
+            p = p + 2;
+        }
+        if !found {
+            spans.push(h);
+            spans.push(if tape[h + 4] >= tape.length { tape[h + 4] } else { probes[pi] });
+        }
+        pi = pi + 6;
+    }
+    r = 7;
+    while r < tape.length {
+        let op = tape[r];
+        if op == 4 || op == 28 || packed_mem_op(op) || native_effect_op(op) {
+            let hoisted_op = (op == 28 || packed_mem_op(op)) && (tape[r + 1] & 64) != 0;
+            var skip0 = false;
+            if hoisted_op {
+                var is_push = false;
+                if op == 28 {
+                    let svc = tape[r + 1] & 63;
+                    is_push = svc == 11 || svc == 15 || svc == 25 || svc == 26;
+                }
+                if !is_push {
+                    var ac = 0u32;
+                    while ac < actions.length {
+                        if actions[ac] == r {
+                            if (actions[ac + 2] & U32_SIGN_BIT) != 0 || (actions[ac + 2] & U32_LOW31_MASK) == 2 {
+                                skip0 = true;
+                            }
+                            break;
+                        }
+                        ac = ac + 3;
+                    }
+                }
+            }
+            var arg = tape[r + 2];
+            var first_a = true;
+            while arg != 0 {
+                if !(first_a && skip0) { rv_touch_hlast(spans, h_base, tape[arg + 1], r, tape); }
+                first_a = false;
+                arg = tape[arg + 2];
+            }
+        } else if op == 23 {
+            if tape[r + 6] != 0 && tape[tape[r + 6]] == 24 && tape[tape[r + 6] + 3] != 0 {
+                rv_touch_hlast(spans, h_base, tape[r + 1], r, tape);
+            }
+            var mv = tape[r + 3];
+            while mv != 0 {
+                if live_move(tape, mv) { rv_touch_hlast(spans, h_base, tape[mv + 1], r, tape); }
+                mv = tape[mv + 2];
+            }
+        } else if op == 25 || op == 22 || op == 43 {
+            rv_touch_hlast(spans, h_base, tape[r + 1], r, tape);
+        } else if op == 26 {
+            rv_touch_hlast(spans, h_base, tape[r + 1], r, tape);
+            rv_touch_hlast(spans, h_base, tape[r + 2], r, tape);
+            rv_touch_hlast(spans, h_base, tape[r + 6], r, tape);
+        } else if (is_instruction(op) || active_memory_op(tape, r, op)) && op != 6 && op != 8 && op != 18 && op != 29 {
+            rv_touch_hlast(spans, h_base, tape[r + 1], r, tape);
+            if binary_instruction(op) || op == 12 || op == 14 || op == 32 || op == 41 || op == 47 || op == 60 {
+                rv_touch_hlast(spans, h_base, tape[r + 2], r, tape);
+            }
+        }
+        r = r + 7;
+    }
+}
+
+fn rv_check_register_clobbers(code: Words, tape: Words, constants: Words, calls: Words, probe_spans: Words, saved_vgp_mask: U32) -> U32 {
+    let owner_buf: Array<U32> = [];
+    let live_until_buf: Array<U32> = [];
+    let loop_buf: Array<U32> = [];
+    let phi_head_buf: Array<U32> = [];
+    let phi_next_buf: Array<U32> = [];
+    let owners = &owner_buf;
+    let live_until = &live_until_buf;
+    let loops = &loop_buf;
+    let phi_heads = &phi_head_buf;
+    let phi_next = &phi_next_buf;
+    append_zero_words(owners, 64);
+    append_zero_words(live_until, 64);
+    let res_mask = rv_clobber_reserved_mask(code);
+    let end = tape.length;
+    let const_at = if tape[5] >= 7 && tape[5] < end { tape[5] } else { 7u32 };
+    let control = (tape[6] & 1) != 0;
+    var row = 7u32;
+    if control {
+        append_zero_words(phi_heads, end / 7);
+        append_zero_words(phi_next, end / 7);
+        while row < end {
+            let op = tape[row];
+            let block = tape[row + 2];
+            if op == 38 && block != 0 && tape[block] == 21 {
+                phi_next[row / 7] = phi_heads[block / 7];
+                phi_heads[block / 7] = row;
+            } else if op == 23 && block < row {
+                loops.push(block);
+                loops.push(row);
+            }
+            row = row + 7;
+        }
+    }
+    let probe_end = if probe_spans.length != 0 { 1u32 + probe_spans[0] } else { 0u32 };
+    row = 7;
+    var next_call = 0u32;
+    while row <= end {
+        while next_call < calls.length && calls[next_call] < row {
+            let conflict = rv_clobber_call_conflict(live_until, calls[next_call], saved_vgp_mask);
+            if conflict != 0 { return conflict; }
+            next_call = next_call + 1;
+        }
+        if row == const_at {
+            var at = 0u32;
+            while at < constants.length {
+                let value = constants[at];
+                let chome = tape[value + 5];
+                let reg = if chome >= HOME_XMM_TAG { 32u32 + rv_fp_home_reg(chome & 15) }
+                    else if chome >= HOME_GP_TAG { chome & 31 }
+                    else { rv_clobber_gp_home(code, chome) };
+                if reg < 64 {
+                    if reg < 32 && ((res_mask >> reg) & 1) != 0 { return 1024 + reg; }
+                    if owners[reg] != 0 || live_until[reg] > row { return 1024 + reg; }
+                    owners[reg] = value;
+                    live_until[reg] = end;
+                }
+                at = at + 1;
+            }
+        }
+        var pi = 1u32;
+        while pi < probe_end {
+            if probe_spans[pi] == row {
+                let sh = probe_spans[pi + 1];
+                let ah = probe_spans[pi + 2];
+                let c1 = rv_clobber_claim_probe_reg(owners, live_until, rv_home_reg(code, sh), row, probe_spans[pi + 3], res_mask);
+                if c1 != 0 { return c1; }
+                if ah != U32_MAX {
+                    let c2 = rv_clobber_claim_probe_reg(owners, live_until, rv_home_reg(code, ah), row, probe_spans[pi + 4], res_mask);
+                    if c2 != 0 { return c2; }
+                }
+            }
+            pi = pi + 5;
+        }
+        while next_call < calls.length && calls[next_call] <= row {
+            let conflict = rv_clobber_call_conflict(live_until, calls[next_call], saved_vgp_mask);
+            if conflict != 0 { return conflict; }
+            next_call = next_call + 1;
+        }
+        if row == end { break; }
+        let op = tape[row];
+        if control && op == 21 {
+            var phi = phi_heads[row / 7];
+            while phi != 0 {
+                let lu = rv_clobber_last_use(tape, loops, probe_spans, phi, row);
+                let conflict = rv_clobber_claim(code, tape, owners, live_until, u32_pair(phi, row), lu);
+                if conflict != 0 { return conflict; }
+                phi = phi_next[phi / 7];
+            }
+        } else if !control || op != 38 || tape[row + 2] == 0 || tape[tape[row + 2]] != 21 {
+            let lu = rv_clobber_last_use(tape, loops, probe_spans, row, row);
+            let conflict = rv_clobber_claim(code, tape, owners, live_until, u32_pair(row, row), lu);
+            if conflict != 0 { return conflict; }
+        }
+        row = row + 7;
+    }
+    0
+}
