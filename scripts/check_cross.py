@@ -17,6 +17,10 @@ from self_host_matrix import BOOTSTRAP_NATIVE_TARGETS
 
 ROOT = Path(__file__).resolve().parents[1]
 RVV_CPU = "rv64,v=true,vext_spec=v1.0,elen=64"
+RVV_FIXTURES = frozenset({
+    "simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
+    "simd-fp16.dew", "simd-encoder-gaps.dew", "rvv-variant-pressure.dew",
+})
 FIXTURES = (
     "hard_slice.dw", "reference.dew", "scalars.dew", "ir-proofs.dew", "ir-pruning.dew",
     "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew", "native-registers.dew",
@@ -152,10 +156,16 @@ def check_target(args, work, target, qemu, simd_expected):
         symbols, _ = run(args.readelf, "-sW", exe)
         check_freestanding(headers, symbols)
         features = ",zvfh=true,zfhmin=true" if half else ""
+        uses_rvv = (not arm) and (fixture in RVV_FIXTURES)
         if arm:
             command = (qemu, "-cpu", "max", exe) if half else (qemu, exe)
-        else:
+        elif uses_rvv:
             command = (qemu, "-cpu", f"{RVV_CPU},vlen=128{features}", exe)
+        else:
+            attrs, _ = run(args.readelf, "-A", obj)
+            if b"_v1p0" in attrs or b"Tag_RISCV_arch" not in attrs:
+                raise AssertionError(f"scalar RV64 object {fixture} emitted unexpected ISA attributes: {attrs!r}")
+            command = (qemu, "-cpu", "rv64,v=false", exe)
         hard = fixture == "hard_slice.dw"
         simd = fixture == "simd-encoder-gaps.dew"
         expected = (bytes.fromhex((ROOT / "fixtures/hard_slice.hex").read_text()) if hard else
@@ -174,11 +184,6 @@ def check_target(args, work, target, qemu, simd_expected):
             out, err = run(qemu, "-cpu", f"{RVV_CPU},vlen=256{features}", exe, status=status)
             if out != expected or err:
                 raise AssertionError(f"{fixture} at RVV VLEN=256 produced {out!r} {err!r}")
-        if not arm and fixture == "scalars.dew":
-            attrs, _ = run(args.readelf, "-A", obj)
-            if b"_v1p0" in attrs or b"Tag_RISCV_arch" not in attrs:
-                raise AssertionError(f"scalar object has incorrect ISA attributes: {attrs!r}")
-            run(qemu, "-cpu", "rv64,v=false", exe, status=42)
     print(f"{target}: {len(FIXTURES)} fixtures passed")
 
 

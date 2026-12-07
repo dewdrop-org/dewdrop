@@ -95,11 +95,26 @@ def http_server():
             raise RuntimeError(f"HTTP fixture server failed: {errors}")
 
 
+def default_wasi_sockets_adapter():
+    env_path = os.environ.get("DEW_WASI_SOCKETS_ADAPTER")
+    if env_path:
+        return Path(env_path)
+    candidates = [
+        ROOT / "build" / "wasi_snapshot_preview1.command.wasm",
+        Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "dewdrop" / "wasi_snapshot_preview1.command.wasm",
+        Path.home() / ".cache" / "dewdrop" / "wasi_snapshot_preview1.command.wasm",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--wasmtime", default=os.environ.get("WASMTIME", "wasmtime"))
-    parser.add_argument("--wasi-sockets-adapter", type=Path, default=os.environ.get("DEW_WASI_SOCKETS_ADAPTER"))
+    parser.add_argument("--wasi-sockets-adapter", type=Path, default=default_wasi_sockets_adapter())
     parser.add_argument("modules", nargs="*")
     parser.add_argument("--check-wasi-compiler", action="store_true")
     args = parser.parse_args()

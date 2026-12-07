@@ -382,7 +382,14 @@ export function createLanguageService(dew, notify = () => {}) {
           .readdirSync(d)
           .filter((name) => name.endsWith('.dew') || name.endsWith('.dw'))
           .sort()
-          .map((name) => path.join(d, name));
+          .map((name) => path.join(d, name))
+          .filter((full) => {
+            try {
+              return fs.statSync(full).isFile();
+            } catch {
+              return false;
+            }
+          });
         const limit = Math.min(diskFiles.length, MAX_DISCOVERED_FILES);
         for (let i = 0; i < limit; i += 1) {
           addPath(diskFiles[i]);
@@ -966,6 +973,10 @@ export async function startStdioServer(explicitModulePath) {
             id: msg.id,
             error: { code: err.code || -32603, message: err.message || String(err) },
           });
+        } else {
+          process.stderr.write(
+            `dewdrop-language-service notification error (${msg.method || 'unknown'}): ${err && err.stack ? err.stack : String(err)}\n`
+          );
         }
       }
     }

@@ -417,15 +417,15 @@ async function runTests() {
     assertHasScope(lines[7], '"', 'punctuation.definition.string.end.dew', 1);
   }
 
-  // 4. Numbers (decimal/hex/binary integers, floats, valid suffixes, underscore rules, reject octal/u16)
+  // 4. Numbers (decimal/hex/binary integers, floats, valid suffixes, underscore rules, reject octal/u128)
   {
     const lines = tokenizeLines(dewGrammar, [
-      'let ints = (0, 42, 1_000u32, 10U, 255u8, -2i64, 9i32, 100u64, 0xFF_FFu32, 0b0111_1111u8)',
+      'let ints = (0, 42, 1_000u32, 10U, 255u8, 12i8, 1u16, -2i16, 4usize, -5isize, -2i64, 9i32, 100u64, 0xFF_FFu32, 0b0111_1111u8)',
       'let floats = (1.25, 6.02e23f64, 1.0e-5f32, 1e+10, 0f64, 1_000.25_5e+1_0f32)',
       'let bad_oct = 0o77',
-      'let bad_sep = 1__0 + 1_ + 1u16 + 1_u32',
+      'let bad_sep = 1__0 + 1_ + 1u128 + 1_u32',
     ], vsctm);
-    for (const n of ['0', '42', '255', '2', '9', '100']) {
+    for (const n of ['0', '42', '255', '12', '2', '9', '100']) {
       assertHasScope(lines[0], n, 'constant.numeric.integer.decimal.dew');
     }
     assertHasScope(lines[0], '0xFF_FF', 'constant.numeric.integer.hex.dew');
@@ -433,6 +433,11 @@ async function runTests() {
     assertHasScope(lines[0], 'u32', 'storage.type.numeric.dew');
     assertHasScope(lines[0], 'U', 'storage.type.numeric.dew');
     assertHasScope(lines[0], 'u8', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'i8', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'u16', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'i16', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'usize', 'storage.type.numeric.dew');
+    assertHasScope(lines[0], 'isize', 'storage.type.numeric.dew');
     assertHasScope(lines[0], 'i64', 'storage.type.numeric.dew');
     assertHasScope(lines[0], 'i32', 'storage.type.numeric.dew');
     assertHasScope(lines[0], 'u64', 'storage.type.numeric.dew');
@@ -444,7 +449,7 @@ async function runTests() {
     assertHasScope(lines[2], '0o77', 'invalid.illegal.numeric.dew');
     assertLacksScope(lines[2], '0o77', 'constant.numeric');
     // Malformed underscore or unsupported suffix numbers must NOT receive constant.numeric
-    for (const bad of ['1__0', '1_', '1u16', '1_u32']) {
+    for (const bad of ['1__0', '1_', '1u128', '1_u32']) {
       const idx = lines[3].line.indexOf(bad);
       const scopes = scopesAtOffset(lines[3], idx);
       assert.ok(!scopes.some((s) => s.startsWith('constant.numeric')),
