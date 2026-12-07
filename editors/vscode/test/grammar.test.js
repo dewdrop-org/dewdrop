@@ -318,6 +318,9 @@ function scanLineWithDewLexer(line, state = { inBlockComment: false }) {
       if (stop - start === 8 && bytes.subarray(end, stop).toString('ascii') === 'feature') {
         kind = 'feature';
         end = stop;
+      } else if (stop - start === 9 && bytes.subarray(end, stop).toString('ascii') === 'locality') {
+        kind = 'locality';
+        end = stop;
       }
     } else if (end < limit) {
       const next = bytes[end];
@@ -599,24 +602,64 @@ async function runTests() {
     assertHasScope(lines[2], 'return', 'keyword.control.dew');
   }
 
-  // 8. Types: valid scalars/vectors vs non-existent scalar types (I16, U16, I8, F16)
+  // 7d. Native layout directives (#repr, #align, #non_zero, #section), unsafe, static, const, fn-pointer generics
   {
     const lines = tokenizeLines(dewGrammar, [
-      'fn types(a: U8, b: I32, c: U32, d: I64, e: U64, f: F32, g: F64, h: Bool, s: String) -> Unit {}',
-      'fn lower(a: u8, b: i32, c: u32, d: i64, e: u64, f: f32, g: f64, h: bool, s: string) -> Unit {}',
-      'fn simd(a: V128, b: I8x16, c: U8x16, d: I16x8, e: U16x8, f: F16x8, g: F32x4, h: F64x2) -> i32x4 {}',
-      'fn non_scalars(a: I16, b: U16, c: i16, d: u16, e: I8, f: F16) -> U32 { 0 }',
+      '#repr(C)',
+      '#align(4096)',
+      '#section(".bss.pages")',
+      'pub static mut PAGE: [U64; 512] = zeroed',
+      '#non_zero',
+      'pub opaque enum NonZeroPtr { NonZeroPtr(USize) }',
+      'const LIMIT: USize = 64usize',
+      'unsafe fn read_slot(f: fn(U64, U32) -> U64, addr: USize) -> U64 {',
+      '    let rebuilt = fn_ptr_from_addr::<fn(U64, U32) -> U64>(addr)',
+      '    let sz = sizeof::<NonZeroPtr>() + raw_read::<U64>(addr) + atomic_load::<USize>(addr, 0)',
+      '    var tmp: U64 = uninit',
+      '    rebuilt(sz, u32_from_u64_trunc(tmp))',
+      '}',
     ], vsctm);
-    for (const t of ['U8', 'I32', 'U32', 'I64', 'U64', 'F32', 'F64', 'Bool', 'String', 'Unit']) {
+    assertHasScope(lines[0], 'repr', 'keyword.control.directive.repr.dew');
+    assertHasScope(lines[0], 'C', 'constant.language.repr.dew');
+    assertHasScope(lines[1], 'align', 'keyword.control.directive.align.dew');
+    assertHasScope(lines[1], '4096', 'constant.numeric.integer.decimal.dew');
+    assertHasScope(lines[2], 'section', 'keyword.control.directive.section.dew');
+    assertHasScope(lines[2], '.bss.pages', 'string.quoted.double.dew');
+    assertHasScope(lines[3], 'static', 'keyword.declaration.static.dew');
+    assertHasScope(lines[3], 'PAGE', 'entity.name.variable.static.dew');
+    assertHasScope(lines[3], 'zeroed', 'constant.language.null.dew');
+    assertHasScope(lines[4], 'non_zero', 'keyword.control.directive.layout.dew');
+    assertHasScope(lines[5], 'USize', 'support.type.primitive.dew');
+    assertHasScope(lines[6], 'const', 'keyword.declaration.const.dew');
+    assertHasScope(lines[6], 'LIMIT', 'entity.name.constant.dew');
+    assertHasScope(lines[7], 'unsafe', 'storage.modifier.dew');
+    assertHasScope(lines[8], 'fn_ptr_from_addr', 'support.function.builtin.dew');
+    assertHasScope(lines[8], '->', 'punctuation.separator.arrow.dew');
+    assertHasScope(lines[9], 'sizeof', 'support.function.builtin.dew');
+    assertHasScope(lines[9], 'raw_read', 'support.function.builtin.dew');
+    assertHasScope(lines[9], 'atomic_load', 'support.function.builtin.dew');
+    assertHasScope(lines[10], 'uninit', 'constant.language.null.dew');
+    assertHasScope(lines[11], 'u32_from_u64_trunc', 'support.function.builtin.dew');
+  }
+
+  // 8. Types: valid scalars (including I8/U16/I16/USize/ISize) & 128/256-bit vectors vs unsupported scalars (F16, I128, U128)
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'fn types(a: U8, b: I8, c: U16, d: I16, e: I32, f: U32, g: I64, h: U64, i: USize, j: ISize, k: F32, l: F64, m: Bool, s: String) -> Unit {}',
+      'fn lower(a: u8, b: i8, c: u16, d: i16, e: i32, f: u32, g: i64, h: u64, i: usize, j: isize, k: f32, l: f64, m: bool, s: string) -> Unit {}',
+      'fn simd(a: V128, b: I8x16, c: U8x16, d: I16x8, e: U16x8, f: F16x8, g: F32x4, h: F64x2, w: U8x32, x: I32x8, y: U32x8, z: U64x4, q: F64x4) -> i32x4 {}',
+      'fn non_scalars(a: F16, b: f16, c: I128, d: U128, e: i128, f: u128) -> U32 { 0 }',
+    ], vsctm);
+    for (const t of ['U8', 'I8', 'U16', 'I16', 'I32', 'U32', 'I64', 'U64', 'USize', 'ISize', 'F32', 'F64', 'Bool', 'String', 'Unit']) {
       assertHasScope(lines[0], t, 'support.type.primitive.dew');
     }
-    for (const t of ['u8', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64', 'bool', 'string']) {
+    for (const t of ['u8', 'i8', 'u16', 'i16', 'i32', 'u32', 'i64', 'u64', 'usize', 'isize', 'f32', 'f64', 'bool', 'string']) {
       assertHasScope(lines[1], t, 'support.type.primitive.dew');
     }
-    for (const t of ['V128', 'I8x16', 'U8x16', 'I16x8', 'U16x8', 'F16x8', 'F32x4', 'F64x2', 'i32x4']) {
+    for (const t of ['V128', 'I8x16', 'U8x16', 'I16x8', 'U16x8', 'F16x8', 'F32x4', 'F64x2', 'U8x32', 'I32x8', 'U32x8', 'U64x4', 'F64x4', 'i32x4']) {
       assertHasScope(lines[2], t, 'support.type.vector.dew');
     }
-    for (const fake of ['I16', 'U16', 'i16', 'u16', 'I8', 'F16']) {
+    for (const fake of ['F16', 'f16', 'I128', 'U128', 'i128', 'u128']) {
       assertLacksScope(lines[3], fake, 'support.type');
     }
   }
@@ -708,6 +751,9 @@ async function runTests() {
         } else if (lexTok.kind === 'feature') {
           assert.ok(startScopes.includes('keyword.control.directive.feature.dew'),
             `${relPath}:${i + 1} #feature not scoped`);
+        } else if (lexTok.kind === 'locality') {
+          assert.ok(startScopes.includes('keyword.control.directive.locality.dew'),
+            `${relPath}:${i + 1} #locality not scoped`);
         } else if (lexTok.kind === 'number') {
           assert.ok(startScopes.some((s) => s.startsWith('constant.numeric')),
             `${relPath}:${i + 1} number not scoped: ${lexTok.text} -> ${JSON.stringify(startScopes)}`);

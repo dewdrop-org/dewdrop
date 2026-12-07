@@ -116,8 +116,14 @@ def add_formatter(archive, args, compiler, work, seen):
     server = "editors/vscode/server"
     for name in ("dew-language.mjs", "dew-language.wasm"):
         add_file(archive, f"{server}/{name}", (bundle / name).read_bytes(), 0o644, seen)
-    for name in ("lsp.mjs", "fmt-cli.mjs"):
-        add_file(archive, f"{server}/{name}", (ROOT / server / name).read_bytes(), 0o644, seen)
+    for name in ("dewbug.mjs", "dewbug.wasm", "dewdrop.wasm"):
+        extra = bundle / name
+        if extra.exists():
+            add_file(archive, f"{server}/{name}", extra.read_bytes(), 0o644, seen)
+    for name in ("lsp.mjs", "fmt-cli.mjs", "dewdrop-wasm.mjs", "dewbug-wasm.mjs"):
+        src_file = ROOT / server / name
+        if src_file.exists():
+            add_file(archive, f"{server}/{name}", src_file.read_bytes(), 0o644, seen)
 
 
 def smoke_cli_project(cli_cmd, windows):
