@@ -57,6 +57,15 @@ fn rv_unrollable_mem_row(tape: Words, row: U32) -> Bool {
     op >= OP_PACKED_LOAD_U8 && op <= 594
 }
 
+fn rv_is_mem_store_row(tape: Words, row: U32) -> Bool {
+    let op = tape[row];
+    if op == OP_RUNTIME_CALL {
+        let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+        return svc == 10 || svc == 14 || svc == 23 || svc == 24;
+    }
+    op == 31 || op == 32 || op == 34 || op == 593 || op == 594
+}
+
 fn rv_unroll_valid_args(tape: Words, mapped: Words, first: U32, row: U32) -> Bool {
     var link = tape[row + 2];
     if link == 0 { return false; }
@@ -148,7 +157,7 @@ fn clone_loop_iteration(tape: Words, shape: CountedLoop, mapped: Words, updates:
     var row = shape.body;
     while row < shape.end {
         let op = tape[row];
-        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT {
+        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT && op != OP_PLANNER_BARRIER {
             if op == OP_RUNTIME_CALL || (op >= OP_PACKED_LOAD_U8 && op <= 594) {
                 let args = rv_clone_arg_chain(tape, mapped, shape.first, tape[row + 2]);
                 let p1 = if op == OP_RUNTIME_CALL { tape[row + 1] } else { 0u32 };
@@ -260,23 +269,30 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
     var operations = 0u32;
     var simple_prefix = true;
     var has_rv_mem = false;
+    var has_rv_store = false;
+    var has_rv_barrier = false;
     var has_any_mem = false;
     var has_fp_eff = false;
     while row < shape.end {
         let op = tape[row];
         if !loop_metadata(op) {
-            if op == OP_ARG_LINK || op == OP_MUTABLE_SNAPSHOT {
+            if op == OP_ARG_LINK || op == OP_MUTABLE_SNAPSHOT || (rv_unroll && op == OP_PLANNER_BARRIER) {
                 if !rv_unroll { return 0; }
+                if op == OP_PLANNER_BARRIER { has_rv_barrier = true; }
             } else if rv_unroll && rv_unrollable_mem_row(tape, row) {
                 operations = operations + 1;
                 simple_prefix = false;
                 has_rv_mem = true;
                 has_any_mem = true;
+                if rv_is_mem_store_row(tape, row) { has_rv_store = true; }
                 if !rv_unroll_valid_args(tape, mapped, shape.first, row) { return 0; }
                 mapped[(row - shape.first) / 7] = row;
             } else {
                 operations = operations + 1;
-                if op >= 30 && op <= 34 { has_any_mem = true; }
+                if op >= 30 && op <= 34 {
+                    has_any_mem = true;
+                    if rv_is_mem_store_row(tape, row) { has_rv_store = true; }
+                }
                 let operator = integer_tape_operator(op);
                 if operator != 43 && operator != 45 && operator != 42 { simple_prefix = false; }
                 let fp_eff = native_fp_effect(tape, row, op, target);
@@ -292,28 +308,47 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
     if (has_rv_mem || has_fp_eff) && !partial {
         if !rv_unroll || trips == 0 || trips > 6 || operations > 32 { return 0; }
     }
-    if has_rv_mem && runtime_bound { return 0; }
+    if has_rv_mem && runtime_bound && (!rv_unroll || has_rv_store || has_rv_barrier || operations > 18) { return 0; }
+    if has_rv_barrier && (!partial || runtime_bound) { return 0; }
     let updates: Array<U32> = [];
+    var live_updates = 0u32;
+    var rot_copies = 0u32;
     item = shape.snapshot;
     while item != 0 {
         let update = loop_update(tape, item);
         if unroll_operand(tape, mapped, shape.first, update) == 0 { return 0; }
         updates.push(update);
+        if update != tape[item + 5] { live_updates = live_updates + 1; }
+        if rv_unroll && tape[update] == OP_MUTABLE_PHI && update != tape[item + 5] {
+            var chk_s = shape.snapshot;
+            while chk_s != 0 {
+                if tape[chk_s + 5] == update { rot_copies = rot_copies + 1; break; }
+                chk_s = tape[chk_s + 2];
+            }
+        }
         item = tape[item + 2];
     }
-    if (has_rv_mem || has_fp_eff) && !partial && updates.length > 6 { return 0; }
+    if has_rv_mem && runtime_bound && live_updates > 5 { return 0; }
+    if (has_rv_mem || has_fp_eff) && !partial && live_updates > 6 { return 0; }
     let prefix_peel = peel && !runtime_bound && simple_prefix && operations <= 4 && shape.end - shape.body <= 56;
     var copies = if partial { 1u32 } else { trips };
     if partial {
         if runtime_bound && operations < 3 { return 0; }
         if rv_unroll {
             if runtime_bound {
-                if operations > 44 || updates.length > 8 { return 0; }
+                if operations > 44 || live_updates > 8 { return 0; }
+            } else if !peel && !has_rv_store && rot_copies >= 4 && live_updates <= 10 && operations <= 64 &&
+                ((trips & 7) == 0 || (trips & 3) == 0) {
+                copies = if (trips & 7) == 0 { 7u32 } else { 3u32 };
+            } else if has_rv_barrier {
+                return 0;
             } else if !peel && (trips & 3) == 0 &&
-                ((!has_any_mem && operations <= 44 && updates.length <= 8) ||
-                    (has_any_mem && operations <= 24 && updates.length <= 6)) {
+                ((!has_any_mem && operations <= 44 && live_updates <= 8) ||
+                    (has_any_mem && operations <= 24 && (if has_rv_store { updates.length } else { live_updates }) <= 6)) {
                 copies = 3u32;
-            } else if has_rv_mem && (peel || updates.length > 6) {
+            } else if has_rv_mem && (peel || (if has_rv_store { updates.length } else { live_updates }) > 6) {
+                return 0;
+            } else if has_rv_store && operations > 24 && live_updates > 6 {
                 return 0;
             } else if operations > 44 || updates.length > 10 {
                 return 0;
@@ -1351,7 +1386,7 @@ fn rv_promote_const_array_loop(tape: Words, shape: CountedLoop, context: U32, ma
     row = shape.body;
     while row < shape.end {
         let op = tape[row];
-        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT {
+        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT && op != OP_PLANNER_BARRIER {
             if op == OP_RUNTIME_CALL {
                 let svc = tape[row + 1] & RUNTIME_SVC_MASK;
                 var l_svc = 0u32;
@@ -1503,7 +1538,7 @@ fn rv_promote_const_array_loop(tape: Words, shape: CountedLoop, context: U32, ma
     row = shape.body;
     while row < shape.end {
         let op = tape[row];
-        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT {
+        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT && op != OP_PLANNER_BARRIER {
             if op == OP_RUNTIME_CALL {
                 let svc = tape[row + 1] & RUNTIME_SVC_MASK;
                 let args = tape[row + 2];
