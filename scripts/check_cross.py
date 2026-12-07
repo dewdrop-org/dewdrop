@@ -187,9 +187,31 @@ def check_target(args, work, target, qemu, simd_expected):
     print(f"{target}: {len(FIXTURES)} fixtures passed")
 
 
+def check_rv64_emitters(args, work):
+    """Compare execution, not object bytes or bootstrap-specific instruction selection."""
+    shared = linux_objects(args, work, "riscv64")
+    for name in ("rvv-variant-pressure", "loop-carried-branches"):
+        source = ROOT / "fixtures" / f"{name}.dew"
+        for kind in ("bootstrap", "self-host"):
+            obj = work / f"{name}-{kind}.o"
+            exe = obj.with_suffix("")
+            if kind == "bootstrap":
+                run(args.compiler, "-Dtarget=riscv64", source, obj)
+            else:
+                data, _ = run(args.self_host, "-Dtarget=riscv64", source)
+                obj.write_bytes(data)
+            link_program(args, work, "riscv64", shared, obj, exe)
+            for vlen in (128, 256):
+                output = run(args.qemu_riscv64, "-cpu", f"{RVV_CPU},vlen={vlen}", exe, status=42)
+                if output != (b"", b""):
+                    raise AssertionError(f"{kind} {name} at VLEN={vlen}: {output!r}")
+        print(f"rv64: bootstrap and self-host agree on {name} (VLEN=128,256)", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", default=ROOT / "build/dewdrop")
+    parser.add_argument("--self-host", type=Path, help="also execute the shared RV64 emitter fixtures")
     add_runtime_selection(parser)
     parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
     parser.add_argument("--lld", default=os.environ.get("LLD", "lld"))
@@ -206,6 +228,8 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(prefix="dewdrop-cross-") as directory:
         work = Path(directory)
+        if args.self_host:
+            check_rv64_emitters(args, work)
         simd_expected = x86_simd_oracle(args, work)
         launchers = {"aarch64": args.qemu_aarch64, "riscv64": args.qemu_riscv64}
         for target in BOOTSTRAP_NATIVE_TARGETS:

@@ -1,0 +1,254 @@
+// All registry requests use Dew streams. Cleartext is limited to loopback;
+// HTTPS uses the checked runtime's peer- and hostname-verifying TLS provider.
+fn pm_authority(origin: Ref<Array<U8>>, host: Ref<Array<U8>>) -> U32 {
+    let tls = args_buf_starts_with(origin, "https://");
+    if !tls && !args_buf_starts_with(origin, "http://") { return 0; }
+    let start = if tls { 8u32 } else { 7u32 };
+    let ipv6 = pkg_slice_eq_str(origin, start, if origin.length >= start + 5 { start + 5 } else { start }, "[::1]");
+    let end = if ipv6 { start + 5 } else { cli_buf_find_byte(origin, 58u8, start) };
+    if end <= start || end - start > 253 { return 0; }
+    if ipv6 { cli_buf_append_slice(host, origin, start + 1, end - 1); }
+    else { cli_buf_append_slice(host, origin, start, end); }
+    if !ipv6 {
+        var i = 0u32;
+        while i < host.length {
+            let c = host[i];
+            if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || pm_digit(c) || c == 45u8 || c == 46u8) { return 0; }
+            i = i + 1;
+        }
+    }
+    if !tls && !ipv6 && !args_buf_eq_str(host, "127.0.0.1") && !args_buf_eq_str(host, "localhost") { return 0; }
+    if end == origin.length { return if tls { 443u32 } else { 80u32 }; }
+    if origin[end] != 58u8 { return 0; }
+    let port = pm_decimal(origin, end + 1, origin.length);
+    if port > 65535u64 { 0u32 } else { u32_low(port) }
+}
+
+fn pm_loopback_request(method: String, req: TlsHttpRequest, out: Ref<Array<U8>>, limit: U32) -> U32 {
+    if !tls_valid_request(method, req) { return 0; }
+    let ip = if args_buf_eq_str(req.host, "::1") { ipv6_localhost() } else { ipv4_localhost() };
+    let stream = match tcp_connect_addr(socket_addr(ip, req.port)) { Err(_) => { return 0; }; Ok(s) => s };
+    let _ = tcp_set_timeout(stream, 30000, 30000);
+    let writer = tcp_writer(stream);
+    let status = match tls_http_send(&writer, method, req, 80) {
+        Err(_) => 0u32
+        Ok(_) => {
+            let reader = tcp_reader(stream);
+            match tls_http_response(&reader, method, out, limit) { Err(_) => 0u32; Ok(code) => code }
+        }
+    };
+    let _ = tcp_stream_close(stream);
+    status
+}
+
+fn pm_http(origin: Ref<Array<U8>>, method: String, path: Ref<Array<U8>>, token: Ref<Array<U8>>, content_type: String, body: Ref<Array<U8>>, out: Ref<Array<U8>>, limit: U32) -> U32 {
+    let host: Array<U8> = [];
+    let port = pm_authority(origin, &host);
+    if port == 0 { return 0; }
+    let headers = pm_string("User-Agent: dewpkg/1\r\nContent-Type: ");
+    bytes_append_string(&headers, content_type);
+    bytes_append_string(&headers, "\r\n");
+    if token.length > 0 {
+        var i = 0u32;
+        while i < token.length {
+            if token[i] <= 32u8 || token[i] >= 127u8 { return 0; }
+            i = i + 1;
+        }
+        bytes_append_string(&headers, "Authorization: Bearer ");
+        cli_buf_append(&headers, token);
+        bytes_append_string(&headers, "\r\n");
+    }
+    if args_buf_starts_with(origin, "https://") {
+        let ca: Array<U8> = [];
+        return match https_request_bytes(method, &host, port, path, &headers, body, &ca, out, limit) {
+            Err(_) => 0u32
+            Ok(status) => status
+        };
+    }
+    let req = TlsHttpRequest::{ host: &host; port: port; path: path; headers: &headers; body: body };
+    pm_loopback_request(method, req, out, limit)
+}
+
+fn pm_escape(input: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
+    var i = 0u32;
+    while i < input.length {
+        let c = input[i];
+        if pkg_is_ident_byte(c) || (c >= 65u8 && c <= 90u8) { out.push(c); }
+        else {
+            out.push(37u8);
+            let n = u32_from_u8(c);
+            out.push(cli_hex_nibble(n >> 4));
+            out.push(cli_hex_nibble(n & 15));
+        }
+        i = i + 1;
+    }
+}
+
+fn pm_versions_path(name: Ref<Array<U8>>) -> Array<U8> {
+    let out = pm_string("/api/v1/packages/");
+    var pos = 1u32;
+    while pos < name.length {
+        let end = cli_buf_find_byte(name, 47u8, pos);
+        if pkg_slice_eq_str(name, pos, end, ".") { bytes_append_string(&out, "%252E"); }
+        else if pkg_slice_eq_str(name, pos, end, "..") { bytes_append_string(&out, "%252E%252E"); }
+        else { cli_buf_append_slice(&out, name, pos, end); }
+        out.push(47u8);
+        pos = end + 1;
+    }
+    bytes_append_string(&out, "versions?limit=100");
+    out
+}
+
+fn pm_newer(a: Ref<Array<U8>>, b: Ref<Array<U8>>) -> Bool {
+    let x: Array<U32> = [];
+    let xp: Array<U8> = [];
+    let y: Array<U32> = [];
+    let yp: Array<U8> = [];
+    if !pm_version(a, &x, &xp) { return false; }
+    if b.length == 0 { return true; }
+    if !pm_version(b, &y, &yp) { return false; }
+    let order = pm_compare(&x, &xp, &y, &yp);
+    order > 0 || (order == 0 && pm_lex(a, b) < 0)
+}
+
+// Freeze pages and blobs for one install. Backtracking must not see a
+// different catalog halfway through the solve. Run the Dew HTTP reader in
+// a fresh activation context: TLS framing and the solver each use scratch
+// slots, and the checked runtime has a fixed per-process budget.
+fn pm_download(ctx: Install, path: Ref<Array<U8>>, data: Ref<Array<U8>>, limit: U32) -> Bool {
+    let key = pm_string("http-");
+    pm_hex(path, &key);
+    let cached = pm_join(ctx.work, &key);
+    if cli_file_exists(&cached) { return read_path(&cached, data, limit); }
+    let self = pm_string("/proc/self/exe");
+    let argv: Array<U8> = [];
+    argv_push_bytes(&argv, &self);
+    argv_push_str(&argv, "--fetch-v1");
+    argv_push_bytes(&argv, ctx.origin);
+    argv_push_bytes(&argv, path);
+    let size: Array<U8> = [];
+    append_u32_decimal(&size, limit);
+    argv_push_bytes(&argv, &size);
+    let rc = process_run_to_file(&self, &argv, ctx.work, &cached);
+    if rc.spawn_err != 0 || rc.exit_code != 0 {
+        let _ = cli_unlink_file(&cached);
+        return false;
+    }
+    read_path(&cached, data, limit)
+}
+
+fn pm_fetch_worker() -> I32 {
+    let origin: Array<U8> = [];
+    let path: Array<U8> = [];
+    let size: Array<U8> = [];
+    if args_count() != 5 || !args_get(2, &origin) || !args_get(3, &path) || !args_get(4, &size) { return 2; }
+    if !args_buf_starts_with(&path, "/api/v1/") { return 2; }
+    var i = 0u32;
+    while i < path.length {
+        if path[i] <= 32u8 || path[i] >= 127u8 { return 2; }
+        i = i + 1;
+    }
+    let limit = pm_decimal(&size, 0, size.length);
+    if limit > u64_from_u32(PkgLimit) { return 2; }
+    let empty: Array<U8> = [];
+    let response: Array<U8> = [];
+    if pm_http(&origin, "GET", &path, &empty, "application/octet-stream", &empty, &response, u32_low(limit)) != 200 { return 1; }
+    cli_write_stdout(&response);
+    0
+}
+
+struct Choice {
+    version: Ref<Array<U8>>
+        exact: Bool
+}
+
+fn pm_available(ver: Ref<Array<U8>>, choice: Choice) -> Bool {
+    if choice.version.length == 0 { return true; }
+    if choice.exact { return cli_buf_eq(ver, choice.version); }
+    pm_newer(choice.version, ver)
+}
+
+struct Selection {
+    name: Ref<Array<U8>>
+        requirement: Ref<Array<U8>>
+        choice: Choice
+    best: Ref<Array<U8>>
+        descriptor: Ref<Array<U8>>
+}
+
+fn pm_candidate(data: Ref<Array<U8>>, t: Ref<Array<U32>>, j: U32, end: U32, selection: Selection) -> Bool {
+    let id = pm_text(data, t, j, "name");
+    let ver = pm_text(data, t, j, "version");
+    let yanked = pkg_json_obj_get_str(data, t, j, "yanked");
+    if !cli_buf_eq(&id, selection.name) || !pm_valid_version(&ver) || yanked == Missing { return false; }
+    let empty: Array<U8> = [];
+    if pkg_json_kind(t, yanked) == 8 && pm_matches(selection.requirement, &ver, &empty) &&
+        pm_available(&ver, selection.choice) && pm_newer(&ver, selection.best) {
+        cli_buf_clear(selection.best);
+        cli_buf_append(selection.best, &ver);
+        cli_buf_clear(selection.descriptor);
+        cli_buf_append_slice(selection.descriptor, data, pkg_json_start(t, j), pkg_json_end(t, end - 1));
+    }
+    true
+}
+
+fn pm_version_page(data: Ref<Array<U8>>, selection: Selection, cursor: Ref<Array<U8>>) -> Bool {
+    let t: Array<U32> = [];
+    if !pm_parse(data, &t) || pm_number(data, &t, 0, "schemaVersion", 0) != 1 { return false; }
+    let arr = pkg_json_obj_get_str(data, &t, 0, "versions");
+    if arr == Missing || pkg_json_kind(&t, arr) != 3 { return false; }
+    var j = arr + 1;
+    while pkg_json_kind(&t, j) != 4 {
+        let end = pkg_json_skip(&t, j);
+        if !pm_candidate(data, &t, j, end, selection) { return false; }
+        j = end;
+    }
+    let next = pkg_json_obj_get_str(data, &t, 0, "nextCursor");
+    if next == Missing { return false; }
+    pkg_json_kind(&t, next) == 9 || pkg_json_decode_str(data, &t, next, cursor)
+}
+
+fn pm_release(ctx: Install, name: Ref<Array<U8>>, req: Ref<Array<U8>>, choice: Choice, selected: Ref<Array<U8>>) -> Bool {
+    let base = pm_versions_path(name);
+    let path: Array<U8> = [];
+    cli_buf_append(&path, &base);
+    let cursors: Array<U8> = [];
+    let best: Array<U8> = [];
+    let selection = Selection::{ name: name; requirement: req; choice: choice; best: &best; descriptor: selected };
+    let data: Array<U8> = [];
+    let cursor: Array<U8> = [];
+    var pages = 0u32;
+    while pages < 4096 {
+        cli_buf_clear(&data);
+        cli_buf_clear(&cursor);
+        if !pm_download(ctx, &path, &data, 8388608) { return pm_error("registry versions request failed"); }
+        if !pm_version_page(&data, selection, &cursor) { return false; }
+        if cursor.length == 0 { return true; }
+        if cursor.length > 4096 || cli_pack_contains(&cursors, &cursor) { return false; }
+        cli_pack_push_bytes(&cursors, &cursor);
+        cli_buf_clear(&path);
+        cli_buf_append(&path, &base);
+        bytes_append_string(&path, "&cursor=");
+        pm_escape(&cursor, &path);
+        pages = pages + 1;
+    }
+    false
+}
+
+fn pm_fetch(ctx: Install, blob: Ref<Array<U8>>, descriptor: Ref<Array<U8>>) -> Bool {
+    let t: Array<U32> = [];
+    if !pm_parse(descriptor, &t) { return false; }
+    let cap = pkg_json_obj_get_str(descriptor, &t, 0, "capsule");
+    let digest = pm_text(descriptor, &t, cap, "sha256");
+    if !pm_digest(&digest, 0) { return false; }
+    let size = pkg_json_obj_get_str(descriptor, &t, cap, "size");
+    if size == Missing || pkg_json_kind(&t, size) != 6 { return false; }
+    let bytes = pm_decimal(descriptor, pkg_json_start(&t, size), pkg_json_end(&t, size));
+    if bytes < 68u64 || bytes > u64_from_u32(PkgLimit) { return false; }
+    let path = pm_string("/api/v1/blobs/sha256/");
+    cli_buf_append(&path, &digest);
+    if !pm_download(ctx, &path, blob, u32_low(bytes)) || blob.length != u32_low(bytes) { return false; }
+    let actual: Array<U8> = [];
+    pm_hex(blob, &actual);
+    cli_buf_eq(&actual, &digest)
+}

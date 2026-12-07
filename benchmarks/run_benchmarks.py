@@ -408,19 +408,26 @@ def verify_checksums(all_results: dict) -> list[str]:
 
 
 def generate_markdown(data: dict) -> str:
+    langs = data["meta"]["languages"]
+    suites = data["meta"]["suites"]
     lines = [
-        "# Dewdrop vs C vs Rust vs Zig vs Goose — Comprehensive Benchmark Results",
+        "# Dewdrop Benchmark Results",
+        "",
+        f"Languages: {', '.join(langs)}. Suites: {', '.join(s['id'] for s in suites)}.",
         "",
         "## Environment & Compiler Configuration",
         "",
         f"- **CPU**: `{data['meta']['cpu']}`",
-        f"- **C**: `{data['meta']['c_version']}` (`-O3 -march=x86-64-v3 -fno-math-errno -lm`)",
-        f"- **Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
-        f"- **Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
-        f"- **Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
-        f"- **Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64` (x86-64-v3, direct-to-SSA ELF64, static zero-libc Linux binary)",
-        "",
     ]
+    configs = {
+        "c": f"**C**: `{data['meta']['c_version']}` (`-O3 -march=x86-64-v3 -fno-math-errno -lm`)",
+        "rust": f"**Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
+        "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
+        "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
+        "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64` (x86-64-v3, static zero-libc Linux binary)",
+    }
+    lines.extend("- " + configs[lang] for lang in langs)
+    lines.append("")
 
     if data["meta"].get("timing_cpu") is not None:
         lines.append(f"All benchmark processes ran on logical CPU {data['meta']['timing_cpu']}. "
@@ -430,9 +437,8 @@ def generate_markdown(data: dict) -> str:
     # Collect per-case lookup
     table: dict[tuple[str, str, str], dict[str, dict]] = {}
     order: list[tuple[str, str, str]] = []
-    langs = data["meta"]["languages"]
 
-    for suite in SUITES:
+    for suite in suites:
         sid = suite["id"]
         seen = []
         for lang in langs:
@@ -485,12 +491,12 @@ def generate_markdown(data: dict) -> str:
     add_geomean_row("**All benchmarks**", order)
     add_geomean_row("Idiomatic / Stdlib", [k for k in order if k[2] in ("idiomatic", "stdlib")])
     add_geomean_row("Best-Case Optimized", [k for k in order if k[2] == "optimized"])
-    for suite in SUITES:
+    for suite in suites:
         add_geomean_row(suite["title"], [k for k in order if k[0] == suite["id"]])
 
     # Compile time & binary size summary
     lines.extend(["", "## Build Speed & Static Binary Size", "", "| Suite | C Build / Size | Rust Build / Size | Zig Build / Size | Goose Build / Size | Dewdrop Build / Size |", "| --- | --- | --- | --- | --- | --- |"])
-    for suite in SUITES:
+    for suite in suites:
         sid = suite["id"]
         cells = []
         for l in ALL_LANGS:
@@ -502,7 +508,7 @@ def generate_markdown(data: dict) -> str:
         lines.append(f"| `{sid}` | {' | '.join(cells)} |")
 
     # Detailed tables per suite
-    for suite in SUITES:
+    for suite in suites:
         sid = suite["id"]
         suite_keys = [k for k in order if k[0] == sid]
         if not suite_keys:
@@ -537,7 +543,7 @@ def generate_markdown(data: dict) -> str:
     # Checksum status
     lines.extend(["", "## Checksum Verification", ""])
     if not data["checksum_warnings"]:
-        lines.append("All benchmark checksums matched across all languages and variants.")
+        lines.append(f"Checksum checks passed for the reported cases ({', '.join(langs)}).")
     else:
         for w in data["checksum_warnings"]:
             lines.append(f"- **WARNING**: {w}")
@@ -588,11 +594,7 @@ def generate_html_report(data: dict) -> str:
 <div class="wrap">
   <div class="meta-line">
     <div class="legend">
-      <span><span class="dot" style="background:var(--chart-1)"></span>C (clang -O3 x86-64-v3)</span>
-      <span><span class="dot" style="background:var(--chart-3)"></span>Rust (-O3 x86-64-v3 LTO)</span>
-      <span><span class="dot" style="background:var(--chart-5, #f0a830)"></span>Zig (-OReleaseFast x86_64_v3)</span>
-      <span><span class="dot" style="background:var(--chart-4)"></span>Goose (-O2 + simd fn)</span>
-      <span><span class="dot" style="background:var(--chart-2)"></span>Dewdrop (self-hosted, zero-libc)</span>
+      Languages: {', '.join(data['meta']['languages'])} · Suites: {', '.join(s['id'] for s in data['meta']['suites'])}
     </div>
     <span id="metaText"></span>
   </div>
@@ -676,12 +678,13 @@ for (const l of LANGS) {{
   const d = document.createElement('div');
   d.className = 'kpi';
   d.innerHTML = `<div class="lbl" style="color:${{COLORS[l]}}">${{LABELS[l]}} Geomean</div>
-    <div class="val">${{overall[l].toFixed(2)}}x</div>
-    <div class="sub">Idio ${{idio[l].toFixed(2)}}x · Opt ${{opt[l].toFixed(2)}}x<br>Build ${{(totalBuild[l]/1000).toFixed(2)}}s · ${{avgSize[l].toFixed(0)}} KiB</div>`;
+    <div class="val">${{overall[l] ? overall[l].toFixed(2) + 'x' : '—'}}</div>
+    <div class="sub">Idio ${{idio[l] ? idio[l].toFixed(2) + 'x' : '—'}} · Opt ${{opt[l] ? opt[l].toFixed(2) + 'x' : '—'}}<br>Build ${{(totalBuild[l]/1000).toFixed(2)}}s · ${{avgSize[l].toFixed(0)}} KiB</div>`;
   kpis.appendChild(d);
 }}
 
 const catChart = document.getElementById('catChart');
+if (!LANGS.includes('c')) catChart.parentElement.hidden = true;
 const catRows = [
   {{ title: 'All {data["meta"]["total_cases"]} Cases', sub: 'Overall geomean', keys: order }},
   ...DATA.meta.suites.map(s => ({{ title: s.title, sub: s.id, keys: order.filter(k => table[k].suite === s.id) }})),
@@ -875,7 +878,7 @@ def main():
         run_prefix = [taskset, "--cpu-list", str(args.cpu)]
 
     selected_suites = [s for s in SUITES if not args.suite or s["id"] in args.suite]
-    selected_langs = args.lang or list(ALL_LANGS)
+    selected_langs = list(dict.fromkeys(args.lang or ALL_LANGS))
 
     goose_version = get_tool_version([GOOSE, "--version"])
     if "goose" in selected_langs:
@@ -966,12 +969,18 @@ def main():
 
     print("\n=== Checksum Verification ===", flush=True)
     if not warnings:
-        print(f"  [PASS] All {total_cases} benchmark cases match across {selected_langs}!", flush=True)
+        print(f"  [PASS] Checksum checks passed for {total_cases} cases ({', '.join(selected_langs)}).", flush=True)
     else:
         for w in warnings:
             print(f"  [WARN] {w}", file=sys.stderr, flush=True)
 
-    json_path = BUILD_DIR / (f"results_{args.target}.json" if args.target != "x86_64" else "results.json")
+    filtered = bool(args.lang or args.suite)
+    report_dir = BUILD_DIR
+    if filtered:
+        suite_ids = "+".join(s["id"].split("_", 1)[0] for s in selected_suites)
+        report_dir = BUILD_DIR / "filtered" / args.target / "+".join(selected_langs) / suite_ids
+        report_dir.mkdir(parents=True, exist_ok=True)
+    json_path = report_dir / (f"results_{args.target}.json" if args.target != "x86_64" else "results.json")
     json_path.write_text(json.dumps(results, indent=2))
     print(f"\nSaved JSON results to {json_path.relative_to(ROOT)}", flush=True)
 
@@ -979,9 +988,9 @@ def main():
         sys.exit(1)
 
     if not args.no_report and args.target == "x86_64":
-        md_path = BENCH_DIR / "RESULTS.md"
+        md_path = (report_dir if filtered else BENCH_DIR) / "RESULTS.md"
         md_path.write_text(generate_markdown(results))
-        html_path = BUILD_DIR / "report.html"
+        html_path = report_dir / "report.html"
         html_path.write_text(generate_html_report(results))
         print(f"Saved Markdown report to {md_path.relative_to(ROOT)}", flush=True)
         print(f"Saved HTML report to {html_path.relative_to(ROOT)}", flush=True)

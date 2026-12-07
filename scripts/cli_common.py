@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
 
 from self_host_matrix import native_host_arch, native_host_os
 
@@ -95,6 +96,12 @@ def expand_sources(raw_sources, *, base_dir: Path | None = None) -> list[Path]:
     return result
 
 
+def dewpkg_binary():
+    root = Path(__file__).resolve().parents[1]
+    name = "dewpkg.exe" if os.name == "nt" else "dewpkg"
+    return next((p for p in (root / name, root / "build" / name) if p.is_file()), name)
+
+
 def discover_project_sources(directory: Path, *, include_tests: bool = False,
                              include_benches: bool = False) -> tuple[Path, list[Path]]:
     root = next((p for p in (directory, *directory.parents) if (p / "dew.json").is_file()), directory)
@@ -111,6 +118,13 @@ def discover_project_sources(directory: Path, *, include_tests: bool = False,
     files = sorted({p.relative_to(root) for p in candidates if p.is_file()})
     if not files:
         raise ValueError(f"no Dew sources found in {root}, or supply source paths explicitly")
+    if (root / "dew.lock").is_file() and (root / ".dew/packages").is_dir():
+        try:
+            result = subprocess.run([dewpkg_binary(), "sources", "--manifest", root, "--null"],
+                                    capture_output=True, check=True)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(os.fsdecode(error.stderr).strip()) from error
+        files.extend(Path(os.fsdecode(p)) for p in result.stdout.split(b"\0") if p)
     return root, files
 
 

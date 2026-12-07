@@ -396,8 +396,23 @@ Or run tests directly with `./dew test -Dtarget=wasm32-wasip2 ...`.
 Type: `TlsStream`. Provides host-backed TLS with strict peer certificate and hostname verification:
 
 - **Connections:** `tls_supported()`, `tls_connect(host, port)`, `tls_connect_with_ca(host, port, &ca_pem, alpn)`, `tls_connect_custom(...)`, `tls_alpn(stream, &out)`, `tls_read`, `tls_write`, `tls_shutdown`, `tls_close`.
-- **Streams & HTTPS:** `tls_reader(stream)`, `tls_writer(stream)`, and `https_get(host, port, path, &ca_pem, &body_out, max_body) -> Result<U32, IoError>`.
+- **Streams:** `tls_reader(stream)` and `tls_writer(stream)`.
+- **HTTPS:** `https_request(method, host, port, path, &headers, &request_body, &ca_pem, &body_out, max_body) -> Result<U32, IoError>`. `Ok(status)` is the server's HTTP status, including non-2xx responses. The helper appends up to `max_body` response bytes to `body_out`; a HEAD response appends none.
 - **Zero-libc preservation on Linux:** `scripts/link_native.py` automatically links the host OpenSSL provider (`--host-tls`) **only** when `ds_tls_*` symbols are referenced; binaries that do not use TLS stay 100% static and zero-libc.
+
+```dew
+let empty: Array<U8> = []
+let reply: Array<U8> = []
+let result = https_request("GET", "example.com", 443, "/status", &empty, &empty, &empty, &reply, 65536)
+```
+
+For POST or PUT, pass the payload as `request_body` and optional header lines
+in `headers` (for example, `Content-Type: application/json\r\n`). Terminate each
+line with CRLF and omit the final blank line. The client supplies `Host`,
+`Connection`, and message framing. Pass a bare hostname or IP address and
+an origin-relative path. An empty `ca_pem` uses the system trust store.
+Use `https_request_bytes` for host and path byte buffers constructed at runtime.
+`https_get` remains available as a compatibility wrapper.
 
 Run `just check-io-net-tls-wasi2` to exercise the full streams, FS, IPv4/IPv6 TCP+UDP, WASI 0.2, and TLS 1.3 + HTTPS test suite.
 

@@ -91,8 +91,8 @@ check-encoders:
         --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }} \
         --wasm-tools {{ quote(WASM_TOOLS) }} --wasm-validate {{ quote(WASM_VALIDATE) }} --cargo {{ quote(CARGO) }}
 
-check-cross: build
-    {{ quote(PYTHON) }} scripts/check_cross.py --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
+check-cross: self-host
+    {{ quote(PYTHON) }} scripts/check_cross.py --self-host {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
 check-wasm-runtime: build
     {{ quote(PYTHON) }} scripts/check_wasm_runtime.py
@@ -195,7 +195,7 @@ dew: dewlink
     if [[ -x "$output" ]]; then
         outdated=false
         for f in build/dewdrop-dew build/dewlink tooling/cli/sources.txt \
-            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/source_args.dew \
+            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/source_args.dew tooling/cli/package_link.dew stdlib/json.dew \
             tooling/cli/tune_align.dew tooling/cli/cmd_build_run.dew tooling/cli/main.dew \
             stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
             runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
@@ -265,11 +265,26 @@ dewbench: dewlink
     build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     mv "$output.tmp" "$output"
 
-# Build all tiny standalone zero-libc Dew tools (`dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`).
-tools: dew dewlink dewfmt dewbug dewtest dewbench
+# Build the standalone Dew package installer with the Linux host TLS provider.
+dewpkg: dewlink
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mapfile -t sources < tooling/dewpkg/sources.txt
+    tmp=$(mktemp -d build/.dewpkg.XXXXXX)
+    trap 'rm -rf "$tmp"' EXIT
+    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${sources[@]}" > "$tmp/pkg.o"
+    build/dewlink "$tmp/pkg.o" -o "$tmp/dewpkg" --target {{ quote(SELF_HOST_ARCH) }} --os linux --allow-extern libc --host-tls --compiler {{ quote(SELF_HOST_EXE) }} --strip
+    mv "$tmp/dewpkg" build/dewpkg
+
+tools: dew dewlink dewfmt dewbug dewtest dewbench dewpkg
+
+check-dewpkg: dewpkg dewtest
+    build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
 
 # Run all native Dew CLI & tool unit tests and CLI consistency checks.
 check-cli: tools
+    build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
+    {{ quote(PYTHON) }} scripts/check_run_cache.py
     build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
     build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
     build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
@@ -456,7 +471,7 @@ install: self-host tools
     mkdir -p "$install_dir/build" "$bin_dir"
     cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/dewdrop"
     cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/build/dewdrop-dew"
-    for tool in dew dewlink dewfmt dewbug dewtest dewbench; do
+    for tool in dew dewlink dewfmt dewbug dewtest dewbench dewpkg; do
         cp -f "build/$tool" "$install_dir/$tool"
         chmod +x "$install_dir/$tool"
     done
@@ -467,7 +482,7 @@ install: self-host tools
     done
     if [[ -f LICENSE ]]; then cp -f LICENSE "$install_dir/LICENSE"; fi
     git rev-parse HEAD > "$install_dir/REVISION" 2>/dev/null || true
-    for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench; do
+    for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench dewpkg; do
         ln -sfn "$install_dir/$bin" "$bin_dir/$bin"
     done
     printf 'installed dewdrop (%s) into %s and symlinked into %s\n' "$(git rev-parse --short HEAD 2>/dev/null || echo local)" "$install_dir" "$bin_dir"

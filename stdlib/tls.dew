@@ -25,9 +25,13 @@ pub fn tls_connect_custom(host: String, port: U32, flags: U32, ca_pem: Ref<Array
     if host == null || host.len == 0 || host.len > 253 { return Result::Err(IoError::InvalidData); }
     let host_bytes: Array<U8> = [];
     bytes_append_string(&host_bytes, host);
+    tls_connect_bytes(&host_bytes, port, flags, ca_pem, alpn)
+}
+
+fn tls_connect_bytes(host: Ref<Array<U8>>, port: U32, flags: U32, ca_pem: Ref<Array<U8>>, alpn: String) -> Result<TlsStream, IoError> {
     let alpn_bytes: Array<U8> = [];
     if alpn != null && alpn.len > 0 { bytes_append_string(&alpn_bytes, alpn); }
-    let res = rt_tls_connect(&host_bytes, port, flags, ca_pem, &alpn_bytes);
+    let res = rt_tls_connect(host, port, flags, ca_pem, &alpn_bytes);
     if res < 0i64 { return Result::Err(io_error_from_code(io_neg_i64_to_i32(res))); }
     Result::Ok(TlsStream::{ handle: u32_low(io_nonneg_to_u64(res)) })
 }
@@ -81,7 +85,7 @@ pub fn tls_writer_with_cap(stream: TlsStream, buf_cap: U32) -> Writer {
 pub fn tls_writer(stream: TlsStream) -> Writer { tls_writer_with_cap(stream, 4096) }
 
 // ============================================================================
-// Pure-Dew streaming HTTPS/1.1 GET built on TlsStream + Reader/Writer
+// Pure-Dew streaming HTTP/1.1 requests over verified TLS
 // Handles Content-Length (rejecting truncated bodies), Transfer-Encoding: chunked,
 // bodyless 204/304 responses, and Connection: close framing.
 // ============================================================================
@@ -91,26 +95,15 @@ fn tls_ascii_lower(b: U8) -> U8 {
     if v >= 65u32 && v <= 90u32 { io_u8_from_u32(v + 32u32) } else { b }
 }
 
-fn tls_valid_request_path(path: String) -> Bool {
-    if path == null || path.len == 0u32 || path[0] != 47u8 { return false; }
-    var i = 0u32;
-    while i < path.len {
-        let byte = u32_from_u8(path[i]);
-        if byte <= 32u32 || byte == 127u32 { return false; }
-        i = i + 1u32;
-    }
-    true
-}
-
 fn tls_trim_cr_len(line: Ref<Array<U8>>) -> U32 {
     if line.length > 0u32 && line[line.length - 1u32] == 13u8 { line.length - 1u32 } else { line.length }
 }
 
-fn tls_header_name_eq(line: Ref<Array<U8>>, colon: U32, expected: String) -> Bool {
-    if colon != expected.len { return false; }
+fn tls_header_name_eq(line: Ref<Array<U8>>, start: U32, colon: U32, expected: String) -> Bool {
+    if colon - start != expected.len { return false; }
     var i = 0u32;
-    while i < colon {
-        if tls_ascii_lower(line[i]) != expected[i] { return false; }
+    while i < expected.len {
+        if tls_ascii_lower(line[start + i]) != expected[i] { return false; }
         i = i + 1;
     }
     true
@@ -181,7 +174,7 @@ fn tls_parse_one_header_line(r: Ref<Array<U64>>, framing: Ref<Array<U64>>) -> U3
                 var colon = 0u32;
                 while colon < len && line[colon] != 58u8 { colon = colon + 1; }
                 if colon == 0u32 || colon == len { return 2u32; }
-                if tls_header_name_eq(&line, colon, "content-length") {
+                if tls_header_name_eq(&line, 0, colon, "content-length") {
                     match tls_parse_dec_u64(&line, colon + 1u32, len) {
                         Some(cl) => {
                             let flags = framing[0];
@@ -191,7 +184,7 @@ fn tls_parse_one_header_line(r: Ref<Array<U64>>, framing: Ref<Array<U64>>) -> U3
                         }
                         None => { return 2u32; }
                     }
-                } else if tls_header_name_eq(&line, colon, "transfer-encoding") {
+                } else if tls_header_name_eq(&line, 0, colon, "transfer-encoding") {
                     if tls_value_has_chunked(&line, colon + 1u32, len) {
                         framing[0] = framing[0] | 2u64;
                     } else { return 2u32; }
@@ -308,7 +301,7 @@ fn tls_read_chunked_body(r: Ref<Array<U64>>, body_out: Ref<Array<U8>>, max_body:
 }
 
 fn tls_read_http_body(r: Ref<Array<U64>>, status: U32, framing: Ref<Array<U64>>, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
-    if status == 204u32 || status == 304u32 { return Result::Ok(status); }
+    if status == 204u32 || status == 205u32 || status == 304u32 { return Result::Ok(status); }
     let flags = framing[0];
     if (flags & 2u64) != 0u64 {
         return match tls_read_chunked_body(r, body_out, max_body) {
@@ -330,42 +323,153 @@ fn tls_read_http_body(r: Ref<Array<U64>>, status: U32, framing: Ref<Array<U64>>,
     }
 }
 
-pub fn https_get(host: String, port: U32, path: String, ca_pem: Ref<Array<U8>>, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
-    if !tls_valid_request_path(path) { return Result::Err(IoError::InvalidData); }
-    let conn = match tls_connect_with_ca(host, port, ca_pem, "http/1.1") {
+struct TlsHttpRequest {
+    host: Ref<Array<U8>>
+    port: U32
+    path: Ref<Array<U8>>
+    headers: Ref<Array<U8>>
+    body: Ref<Array<U8>>
+}
+
+fn tls_token_byte(b: U8) -> Bool {
+    let lower = ascii_lower(b);
+    if (b >= 48u8 && b <= 57u8) || (lower >= 97u8 && lower <= 122u8) { return true; }
+    let punctuation = "!#$%&'*+-.^_`|~";
+    var i = 0u32;
+    while i < punctuation.len {
+        if punctuation[i] == b { return true; }
+        i = i + 1;
+    }
+    false
+}
+
+// Extra headers are complete CRLF-terminated field lines, without a blank line.
+fn tls_valid_request_headers(headers: Ref<Array<U8>>) -> Bool {
+    var at = 0u32;
+    while at < headers.length {
+        let start = at;
+        while at < headers.length && tls_token_byte(headers[at]) { at = at + 1; }
+        if at == start || at == headers.length || headers[at] != 58u8 { return false; }
+        if tls_header_name_eq(headers, start, at, "host") || tls_header_name_eq(headers, start, at, "connection") ||
+            tls_header_name_eq(headers, start, at, "content-length") || tls_header_name_eq(headers, start, at, "transfer-encoding") { return false; }
+        at = at + 1;
+        while at < headers.length && headers[at] != 13u8 {
+            let b = headers[at];
+            if (b < 32u8 && b != 9u8) || b == 127u8 { return false; }
+            at = at + 1;
+        }
+        if headers.length - at < 2 || headers[at + 1] != 10u8 { return false; }
+        at = at + 2;
+    }
+    true
+}
+
+fn tls_valid_request(method: String, req: TlsHttpRequest) -> Bool {
+    if method == null || method.len == 0 || bytes_equal(method, "CONNECT") { return false; }
+    var i = 0u32;
+    while i < method.len {
+        if !tls_token_byte(method[i]) { return false; }
+        i = i + 1;
+    }
+    let host = req.host;
+    if host.length == 0 || host.length > 253 || req.port == 0 || req.port > 65535 { return false; }
+    i = 0;
+    while i < host.length {
+        let b = u32_from_u8(host[i]);
+        if b <= 32 || b == 127 || b == '/' || b == '\\' || b == '?' || b == '#' || b == '@' || b == '[' || b == ']' { return false; }
+        i = i + 1;
+    }
+    let path = req.path;
+    if path.length == 0 { return false; }
+    if path[0] != 47u8 && !(path.length == 1 && path[0] == 42u8 && bytes_equal(method, "OPTIONS")) { return false; }
+    i = 0;
+    while i < path.length {
+        if path[i] <= 32u8 || path[i] == 127u8 { return false; }
+        i = i + 1;
+    }
+    tls_valid_request_headers(req.headers)
+}
+
+fn tls_http_send(w: Ref<Array<U64>>, method: String, req: TlsHttpRequest, default_port: U32) -> Result<Bool, IoError> {
+    // Writer retains the first write error; flush returns it even if a subsequent write is empty.
+    let _ = writer_write_str(w, method);
+    let _ = writer_write_byte(w, 32u8);
+    let _ = writer_write_all(w, req.path);
+    let _ = writer_write_str(w, " HTTP/1.1\r\nHost: ");
+    let host = req.host;
+    var i = 0u32;
+    while i < host.length && host[i] != 58u8 { i = i + 1; }
+    let ipv6 = i < host.length;
+    if ipv6 { let _ = writer_write_byte(w, 91u8); }
+    let _ = writer_write_all(w, host);
+    if ipv6 { let _ = writer_write_byte(w, 93u8); }
+    if req.port != default_port {
+        let _ = writer_write_byte(w, 58u8);
+        let _ = writer_write_dec_u64(w, u32_pair(req.port, 0));
+    }
+    let _ = writer_write_str(w, "\r\nConnection: close\r\n");
+    let body = req.body;
+    if body.length > 0 || (!bytes_equal(method, "GET") && !bytes_equal(method, "HEAD")) {
+        let _ = writer_write_str(w, "Content-Length: ");
+        let _ = writer_write_dec_u64(w, u32_pair(body.length, 0));
+        let _ = writer_write_str(w, "\r\n");
+    }
+    let _ = writer_write_all(w, req.headers);
+    let _ = writer_write_str(w, "\r\n");
+    let _ = writer_write_all(w, body);
+    writer_flush(w)
+}
+
+fn tls_http_response(r: Ref<Array<U64>>, method: String, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
+    let framing: Array<U64> = [0u64, 0u64];
+    var interim = 0u32;
+    while interim <= 8 {
+        let status = match tls_read_http_head(r, &framing) {
+            Ok(code) => code
+            Err(e) => { return Result::Err(e); }
+        };
+        if status >= 200 {
+            if bytes_equal(method, "HEAD") { return Result::Ok(status); }
+            return tls_read_http_body(r, status, &framing, body_out, max_body);
+        }
+        if status == 101 { break; }
+        interim = interim + 1;
+    }
+    Result::Err(IoError::InvalidData)
+}
+
+// Byte-buffer variant for callers that construct the hostname or path at runtime.
+pub fn https_request_bytes(method: String, host: Ref<Array<U8>>, port: U32, path: Ref<Array<U8>>,
+    headers: Ref<Array<U8>>, body: Ref<Array<U8>>, ca_pem: Ref<Array<U8>>, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
+    let req = TlsHttpRequest::{ host: host; port: port; path: path; headers: headers; body: body };
+    if !tls_valid_request(method, req) { return Result::Err(IoError::InvalidData); }
+    let conn = match tls_connect_bytes(host, port, 1u32, ca_pem, "http/1.1") {
         Ok(s) => s
         Err(e) => { return Result::Err(e); }
     };
     let w = tls_writer(conn);
-    let _ = writer_write_str(&w, "GET ");
-    let _ = writer_write_str(&w, path);
-    let _ = writer_write_str(&w, " HTTP/1.1\r\nHost: ");
-    let _ = writer_write_str(&w, host);
-    let _ = writer_write_str(&w, "\r\nConnection: close\r\n\r\n");
-    match writer_flush(&w) {
-        Err(e) => { let _ = tls_close(conn); return Result::Err(e); }
-        Ok(_) => {}
-    }
-
-    let r = tls_reader(conn);
-    let framing: Array<U64> = [0u64, 0u64];
-    var status = match tls_read_http_head(&r, &framing) {
-        Ok(code) => code
-        Err(e) => { let _ = tls_close(conn); return Result::Err(e); }
-    };
-    var interim = 0u32;
-    while status < 200u32 {
-        if status == 101u32 || interim == 8u32 {
-            let _ = tls_close(conn);
-            return Result::Err(IoError::InvalidData);
+    let res: Result<U32, IoError> = match tls_http_send(&w, method, req, 443) {
+        Err(e) => Result::Err(e)
+        Ok(_) => {
+            let r = tls_reader(conn);
+            tls_http_response(&r, method, body_out, max_body)
         }
-        interim = interim + 1u32;
-        status = match tls_read_http_head(&r, &framing) {
-            Ok(code) => code
-            Err(e) => { let _ = tls_close(conn); return Result::Err(e); }
-        };
-    }
-    let res = tls_read_http_body(&r, status, &framing, body_out, max_body);
+    };
     let _ = tls_close(conn);
     res
+}
+
+pub fn https_request(method: String, host: String, port: U32, path: String,
+    headers: Ref<Array<U8>>, body: Ref<Array<U8>>, ca_pem: Ref<Array<U8>>, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
+    if host == null || host.len > 253 || path == null { return Result::Err(IoError::InvalidData); }
+    let host_bytes: Array<U8> = [];
+    let path_bytes: Array<U8> = [];
+    bytes_append_string(&host_bytes, host);
+    bytes_append_string(&path_bytes, path);
+    https_request_bytes(method, &host_bytes, port, &path_bytes, headers, body, ca_pem, body_out, max_body)
+}
+
+pub fn https_get(host: String, port: U32, path: String, ca_pem: Ref<Array<U8>>, body_out: Ref<Array<U8>>, max_body: U32) -> Result<U32, IoError> {
+    let empty: Array<U8> = [];
+    https_request("GET", host, port, path, &empty, &empty, ca_pem, body_out, max_body)
 }

@@ -27,15 +27,16 @@ def read_sources() -> list[Path]:
     return files
 
 
-def build(out_mjs: Path, validate: bool = True) -> None:
-    dew_bin = ROOT / "build" / "dewdrop-dew"
+def build(out_mjs: Path, validate: bool = True, compiler: Path | None = None) -> None:
+    dew_bin = compiler or ROOT / "build" / "dewdrop-dew"
     if not dew_bin.exists():
         raise SystemExit(f"Missing {dew_bin}; run `just self-host` first.")
     out_mjs.parent.mkdir(parents=True, exist_ok=True)
     sources = [str(p) for p in read_sources()]
     cmd = [
-        str(ROOT / "dew"),
+        sys.executable, str(ROOT / "dew"),
         "build",
+        "--compiler", str(dew_bin),
         "-Dtarget=wasm-js",
         "--no-top-level-await",
         "-o",
@@ -58,9 +59,9 @@ def build(out_mjs: Path, validate: bool = True) -> None:
             raise SystemExit(f"wasm-validate failed on {wasm_path}")
 
     print(
-        f"built {out_mjs.relative_to(ROOT)} ({out_mjs.stat().st_size} B), "
-        f"{wasm_path.relative_to(ROOT)} ({wasm_path.stat().st_size} B), "
-        f"{dts_path.relative_to(ROOT)} ({dts_path.stat().st_size} B)"
+        f"built {out_mjs} ({out_mjs.stat().st_size} B), "
+        f"{wasm_path} ({wasm_path.stat().st_size} B), "
+        f"{dts_path} ({dts_path.stat().st_size} B)"
     )
 
 

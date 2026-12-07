@@ -294,7 +294,8 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
   and pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`).
 - `tls.dew`: Host-supported TLS (`TlsStream`) with strict peer certificate and
   hostname verification (`tls_connect`, `tls_connect_with_ca`, `tls_alpn`,
-  `tls_reader`, `tls_writer`, `tls_shutdown`, `tls_close`, and streaming `https_get`).
+  `tls_reader`, `tls_writer`, `tls_shutdown`, `tls_close`, and method-first
+  [`https_request`](../docs/guide/05-stdlib-handbook.md#host-tls-13--streaming-https-stdlibtlsdew)).
   On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider
   only when `ds_tls_*` symbols are referenced; non-TLS binaries remain 100% static
   and zero-libc.

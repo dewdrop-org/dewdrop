@@ -254,7 +254,7 @@ install_from_source() {
     archive_out="$TMP_DIR/dewdrop-${PLATFORM}.zip"
     case "$PLATFORM" in
         linux-*)
-            (cd "$repo_dir" && just tools)
+            (cd "$repo_dir" && SELF_HOST_PLATFORM="$PLATFORM" just tools)
             (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew)
             ;;
         *)
@@ -266,33 +266,47 @@ install_from_source() {
 
 install_archive() {
     archive_path="$1"
-    stage_dir="$TMP_DIR/stage"
+    DEW_INSTALL_DIR="${DEW_INSTALL_DIR%/}"
+    mkdir -p "$(dirname "$DEW_INSTALL_DIR")"
+    lock_dir="${DEW_INSTALL_DIR}.install-lock"
+    mkdir -m 700 "$lock_dir" || fail "Cannot start upgrade; check ${lock_dir} for an unfinished installation."
+    transaction="$lock_dir"
+    stage_dir="$transaction/stage"
 
     step "Extracting Dewdrop into ${DEW_INSTALL_DIR}"
     extract_zip "$archive_path" "$stage_dir"
 
     [ -f "$stage_dir/dewdrop" ] || fail "Archive is missing the 'dewdrop' compiler binary."
     chmod 755 "$stage_dir/dewdrop"
-    for tool in dew dewlink dewfmt dewbug dewtest dewbench; do
+    for tool in dew dewlink dewfmt dewbug dewtest dewbench dewpkg; do
         if [ -f "$stage_dir/$tool" ]; then
             chmod 755 "$stage_dir/$tool"
         fi
     done
 
-    mkdir -p "$(dirname "$DEW_INSTALL_DIR")"
-    backup_dir=""
-    if [ -e "$DEW_INSTALL_DIR" ]; then
-        backup_dir="${DEW_INSTALL_DIR}.bak.$$"
-        mv "$DEW_INSTALL_DIR" "$backup_dir"
+    verify_installation "$stage_dir"
+    if [ -e "$DEW_INSTALL_DIR" ] || [ -L "$DEW_INSTALL_DIR" ]; then
+        mv "$DEW_INSTALL_DIR" "$transaction/previous"
     fi
-
-    if mv "$stage_dir" "$DEW_INSTALL_DIR"; then
-        [ -n "$backup_dir" ] && rm -rf "$backup_dir"
-    else
-        [ -n "$backup_dir" ] && mv "$backup_dir" "$DEW_INSTALL_DIR"
-        fail "Failed to move extracted files into ${DEW_INSTALL_DIR}"
-    fi
+    swapping=1
+    mv "$stage_dir" "$DEW_INSTALL_DIR"
+    verify_installation "$DEW_INSTALL_DIR"
+    committed=1
     ok "Installed Dewdrop to ${DEW_INSTALL_DIR}"
+}
+
+cleanup() {
+    rm -rf "$TMP_DIR"
+    [ -n "$transaction" ] || return 0
+    if [ "$committed" = 0 ]; then
+        if [ "$swapping" = 1 ] && [ ! -e "$stage_dir" ] && [ -e "$DEW_INSTALL_DIR" ]; then
+            mv "$DEW_INSTALL_DIR" "$transaction/rejected" || return 1
+        fi
+        if [ -e "$transaction/previous" ] || [ -L "$transaction/previous" ]; then
+            mv "$transaction/previous" "$DEW_INSTALL_DIR" || return 1
+        fi
+    fi
+    rm -rf "$transaction"
 }
 
 verify_installation() {
@@ -301,14 +315,13 @@ verify_installation() {
     smoke_out="$TMP_DIR/smoke.wasm"
     printf 'pub fn main() -> U32 { 42 }\n' > "$smoke_src"
 
-    "$DEW_INSTALL_DIR/dewdrop" -Dtarget=wasm32-wasi "$smoke_src" > "$smoke_out" \
+    "$1/dewdrop" -Dtarget=wasm32-wasi "$smoke_src" > "$smoke_out" \
         || fail "Smoke compilation with dewdrop failed."
     [ -s "$smoke_out" ] || fail "Smoke compilation produced an empty output."
     ok "dewdrop compiled smoke test cleanly"
 
-    if [ -x "$DEW_INSTALL_DIR/dew" ] && command -v python3 >/dev/null 2>&1; then
-        "$DEW_INSTALL_DIR/dew" --help >/dev/null 2>&1 \
-            || warn "dew CLI wrapper check returned a non-zero exit code."
+    if [ -x "$1/dew" ] && command -v python3 >/dev/null 2>&1; then
+        "$1/dew" --help >/dev/null 2>&1 || fail "dew CLI wrapper check failed."
         ok "dew CLI is ready"
     fi
 }
@@ -380,7 +393,11 @@ main() {
     detect_platform
 
     TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dewdrop-install.XXXXXX")"
-    trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+    transaction=""
+    swapping=0
+    committed=0
+    trap cleanup EXIT
+    trap 'exit 1' INT TERM
 
     step "Detected platform: ${PLATFORM}"
 
@@ -414,7 +431,6 @@ main() {
 
     SHELL_RC_HINT=""
     install_archive "$DEW_ARCHIVE"
-    verify_installation
     configure_path
     check_optional_tools
 

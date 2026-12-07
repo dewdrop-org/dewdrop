@@ -1,0 +1,183 @@
+// Legacy device authorization and publish protocol. Credentials are keyed
+// by normalized origin and are only sent to that same origin in a header.
+extern "libc" {
+    fn pm_poll(fds: U64, count: U64, timeout_ms: I32) -> I32 = "poll"
+}
+fn pm_config(out: Ref<Array<U8>>) -> Bool {
+    if env_get("DEW_CONFIG_HOME", out) && out.length > 0 { return true; }
+    let base: Array<U8> = [];
+    if env_get("XDG_CONFIG_HOME", &base) && base.length > 0 { path_join_str(&base, "dew", out); return true; }
+    if !env_get("HOME", &base) { return false; }
+    path_join_str(&base, ".config/dew", out);
+    true
+}
+
+fn pm_credentials(dir: Ref<Array<U8>>, data: Ref<Array<U8>>, t: Ref<Array<U32>>) -> U32 {
+    let path = pm_path(dir, "credentials.json");
+    if cli_stat_kind(&path) == 0 { bytes_append_string(data, "{\"version\":1,\"registries\":{}}"); }
+    else if !read_path(&path, data, 1048576) { return Missing; }
+    if !pm_parse(data, t) { return Missing; }
+    let v = pkg_json_obj_get_str(data, t, 0, "version");
+    if v == Missing || !pkg_slice_eq_str(data, pkg_json_start(t, v), pkg_json_end(t, v), "1") { return Missing; }
+    let obj = pkg_json_obj_get_str(data, t, 0, "registries");
+    if obj == Missing || pkg_json_kind(t, obj) != 1 { return Missing; }
+    obj
+}
+
+fn pm_token(origin: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+    let dir: Array<U8> = [];
+    let data: Array<U8> = [];
+    let t: Array<U32> = [];
+    if !pm_config(&dir) { return false; }
+    let obj = pm_credentials(&dir, &data, &t);
+    if obj == Missing { return false; }
+    let entry = pkg_json_obj_get_buf(&data, &t, obj, origin);
+    if entry == Missing { return false; }
+    let token = pm_text(&data, &t, entry, "token");
+    cli_buf_append(out, &token);
+    out.length > 0
+}
+
+fn pm_write_login(dir: Ref<Array<U8>>, work: Ref<Array<U8>>, origin: Ref<Array<U8>>, entry: Ref<Array<U8>>) -> Bool {
+    let data: Array<U8> = [];
+    let t: Array<U32> = [];
+    let obj = pm_credentials(dir, &data, &t);
+    if obj == Missing { return false; }
+    let json = pm_string("{\"version\":1,\"registries\":{");
+    var comma = false;
+    var i = obj + 1;
+    let key: Array<U8> = [];
+    while pkg_json_kind(&t, i) != 2 {
+        cli_buf_clear(&key);
+        if !pkg_json_decode_str(&data, &t, i, &key) { return false; }
+        let end = pkg_json_skip(&t, i + 1);
+        if !cli_buf_eq(&key, origin) {
+            if comma { json.push(44u8); }
+            cli_buf_append_slice(&json, &data, pkg_json_start(&t, i), pkg_json_end(&t, end - 1));
+            comma = true;
+        }
+        i = end;
+    }
+    if entry.length > 0 {
+        if comma { json.push(44u8); }
+        let _ = json_quote(origin, &json);
+        json.push(58u8);
+        cli_buf_append(&json, entry);
+    }
+    bytes_append_string(&json, "}}\n");
+    let path = pm_path(work, "credentials.json");
+    let target = pm_path(dir, "credentials.json");
+    cli_write_file_all(&path, &json) && process_chmod(&path, 384) == 0 && cli_rename_path(&path, &target)
+}
+
+fn pm_save_login(origin: Ref<Array<U8>>, entry: Ref<Array<U8>>) -> Bool {
+    let dir: Array<U8> = [];
+    if !pm_config(&dir) || !process_mkdir_p(&dir) || process_chmod(&dir, 448) != 0 { return false; }
+    let work = pm_path(&dir, "credentials.lock");
+    if rt_fs_mkdir(0, &work) != 0 { return pm_error("credential update already in progress"); }
+    let ok = process_chmod(&work, 448) == 0 && pm_write_login(&dir, &work, origin, entry);
+    cli_remove_tree(&work);
+    ok
+}
+
+fn pm_number(data: Ref<Array<U8>>, t: Ref<Array<U32>>, obj: U32, key: String, fallback: U32) -> U32 {
+    let i = pkg_json_obj_get_str(data, t, obj, key);
+    if i == Missing || pkg_json_kind(t, i) != 6 { return fallback; }
+    let value = pm_decimal(data, pkg_json_start(t, i), pkg_json_end(t, i));
+    if value > 4294967295u64 { fallback } else { u32_low(value) }
+}
+
+fn pm_login(origin: Ref<Array<U8>>) -> Bool {
+    let start = pm_string("/api/cli/device/start");
+    let client = pm_string("{\"client\":\"dew\"}");
+    let empty: Array<U8> = [];
+    let flow: Array<U8> = [];
+    let status = pm_http(origin, "POST", &start, &empty, "application/json", &client, &flow, 1048576);
+    let t: Array<U32> = [];
+    if status < 200 || status >= 300 || !pm_parse(&flow, &t) { return pm_error("device login could not start"); }
+    let uri = pm_text(&flow, &t, 0, "verification_uri_complete");
+    let code = pm_text(&flow, &t, 0, "user_code");
+    let device = pm_text(&flow, &t, 0, "device_code");
+    if uri.length == 0 || code.length == 0 || device.length == 0 { return false; }
+    cli_write_stdout_str("Open "); cli_write_stdout(&uri);
+    cli_write_stdout_str("\nConfirm code: "); cli_write_stdout(&code); cli_write_stdout_str("\n");
+    let body = pm_string("{\"device_code\":");
+    let _ = json_quote(&device, &body);
+    body.push(125u8);
+    var interval = pm_number(&flow, &t, 0, "interval", 5);
+    if interval < 5 { interval = 5; }
+    let expires = pm_number(&flow, &t, 0, "expires_in", 600);
+    let deadline = cli_rt_monotonic_nanos() + u64_from_u32(if expires < 600 { expires } else { 600u32 }) * 1000000000u64;
+    while cli_rt_monotonic_nanos() < deadline {
+        if interval > 600 { return false; }
+        if pm_poll(0u64, 0u64, reinterpret::<I32>(interval * 1000)) != 0 || cli_rt_monotonic_nanos() >= deadline { return false; }
+        let step = pm_poll_device(origin, &body);
+        if step == 0 { return false; }
+        if step == 1 { return true; }
+        if step == 3 { interval = interval + 5; }
+    }
+    pm_error("device authorization expired")
+}
+
+// 0 denied/failed, 1 authenticated, 2 pending, 3 slow down.
+fn pm_poll_device(origin: Ref<Array<U8>>, body: Ref<Array<U8>>) -> U32 {
+    let path = pm_string("/api/cli/device/token");
+    let empty: Array<U8> = [];
+    let response: Array<U8> = [];
+    let result = pm_http(origin, "POST", &path, &empty, "application/json", body, &response, 1048576);
+    let rt: Array<U32> = [];
+    if !pm_parse(&response, &rt) { return 0; }
+    if result >= 200 && result < 300 {
+        let token = pm_text(&response, &rt, 0, "access_token");
+        let user = pm_text(&response, &rt, 0, "username");
+        if token.length == 0 || user.length == 0 { return 0; }
+        let entry = pm_string("{\"token\":");
+        let _ = json_quote(&token, &entry);
+        bytes_append_string(&entry, ",\"username\":");
+        let _ = json_quote(&user, &entry);
+        let date: Array<U8> = [];
+        let _ = time_iso_utc(epoch_seconds() + reinterpret::<I64>(u64_from_u32(pm_number(&response, &rt, 0, "expires_in", 0))), 0, &date);
+        bytes_append_string(&entry, ",\"expiresAt\":");
+        let _ = json_quote(&date, &entry);
+        entry.push(125u8);
+        return if pm_save_login(origin, &entry) { 1u32 } else { 0u32 };
+    }
+    let error = pm_text(&response, &rt, 0, "error");
+    if args_buf_eq_str(&error, "slow_down") { return 3; }
+    if args_buf_eq_str(&error, "authorization_pending") { return 2; }
+    let _ = pm_error("device authorization denied");
+    0
+}
+
+fn pm_account(cmd: Ref<Array<U8>>, origin: Ref<Array<U8>>) -> Bool {
+    if args_buf_eq_str(cmd, "login") { return pm_login(origin); }
+    let token: Array<U8> = [];
+    let empty: Array<U8> = [];
+    let response: Array<U8> = [];
+    let have = pm_token(origin, &token);
+    if args_buf_eq_str(cmd, "logout") {
+        let path = pm_string("/api/cli/token");
+        if have { let _ = pm_http(origin, "DELETE", &path, &token, "application/json", &empty, &response, 1048576); }
+        return pm_save_login(origin, &empty);
+    }
+    if !have { return pm_error("not authenticated; run dewpkg login"); }
+    let path = pm_string("/api/cli/me");
+    let status = pm_http(origin, "GET", &path, &token, "application/json", &empty, &response, 1048576);
+    let t: Array<U32> = [];
+    if status != 200 || !pm_parse(&response, &t) { return pm_error("registry rejected stored login"); }
+    let user = pm_text(&response, &t, 0, "username");
+    if user.length == 0 { return false; }
+    cli_write_stdout_str("@"); cli_write_stdout(&user); cli_write_stdout_str("\n");
+    true
+}
+
+fn pm_publish(origin: Ref<Array<U8>>, blob: Ref<Array<U8>>) -> Bool {
+    let token: Array<U8> = [];
+    if !pm_token(origin, &token) { return pm_error("not authenticated; run dewpkg login"); }
+    let path = pm_string("/api/cli/packages");
+    let response: Array<U8> = [];
+    let status = pm_http(origin, "PUT", &path, &token, "application/vnd.dewdrop.package-v1", blob, &response, 1048576);
+    if status < 200 || status >= 300 { return pm_error("registry rejected publication"); }
+    cli_write_stdout(&response); cli_write_stdout_str("\n");
+    true
+}
