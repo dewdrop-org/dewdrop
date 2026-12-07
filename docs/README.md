@@ -27,6 +27,8 @@ Start here to install the toolchain, run your first program and tests, and learn
 5. **[Standard Library Handbook](guide/05-stdlib-handbook.md)** — Practical examples and signature reference for all 35 modules: core enums, SWAR, high-performance collections, Zig-style buffered streams (`io.dew`), sync filesystem (`fs.dew`), IPv4/IPv6 TCP+UDP (`sockets.dew`), host TLS (`tls.dew`), JSON, URLs, Base64/hex, clocks, HTTP/1.1, PRNG, and WASI/Facet bindings.
 
 ### Building Real Applications & Packages?
+**[Installing and publishing Dew packages](dewpkg.md)** — Use `dewpkg` to install registry or local packages, pack source capsules, and replay a version-1 lockfile offline.
+
 6. **[Testing, Benchmarking, Targets, Linking & FFI](guide/06-testing-targets-and-ffi.md)** — First-class `dew test` and `dew bench` (`black_box`), `dew fmt`, `dew build -Dtarget=wasm-js`, cross-compilation (`-Dtarget`, `-Dos`), linking native/WASI/WASI 0.2/Facet binaries, `extern` FFI blocks, `dew.lock` resolution, and VS Code / LSP / debugging setup.
 
 ### Going Deeper: Performance, Concurrency & Systems

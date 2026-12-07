@@ -37,6 +37,11 @@ AArch64 uses Advanced SIMD. RV64 uses the LP64D ABI and requires RVV 1.0 with VL
 
 ## CLI Workflows
 
+**Dew packages (Linux):** `dewpkg install` resolves the dependencies in
+`dew.json` and writes `dew.lock`. Use `dewpkg install ./package.dpa` for a local
+source capsule, or `dewpkg pack` to make one. The installer is written in Dew;
+build it with `just dewpkg`. See [Installing and publishing Dew packages](docs/dewpkg.md).
+
 The `dew` CLI wraps the self-hosted compiler and project tooling:
 
 - **Compile:** `dew [OPTIONS] [SOURCE ...] > output`

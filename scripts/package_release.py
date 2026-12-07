@@ -78,7 +78,7 @@ def add_cli(archive, windows, seen, *, native_cli=None):
         tool_dir = native_cli.resolve().parent
         for tool in TOOL_BINARIES:
             cand = tool_dir / f"{tool}{suffix}"
-            if tool == "dewfmt" and not cand.is_file():
+            if tool in ("dewfmt", "dewpkg") and not windows and not cand.is_file():
                 raise ValueError(f"native CLI package requires {cand}")
             if cand.is_file():
                 add_file(archive, f"{tool}{suffix}", cand.read_bytes(), 0o755, seen)
@@ -158,6 +158,19 @@ def package(args):
                 pkg_name = "dewpkg.exe" if args.windows else "dewpkg"
                 if args.dewpkg:
                     add_file(archive, pkg_name, args.dewpkg.read_bytes(), 0o755, seen)
+                elif sys.platform.startswith("linux") and not (args.windows or args.native_cli or args.launcher) and args.compiler_kind == "dew":
+                    from self_host_matrix import native_host_arch
+                    platform = f"linux-{native_host_arch()}"
+                    sources = (ROOT / "tooling/dewpkg/sources.txt").read_text().splitlines()
+                    obj = work / "dewpkg.o"
+                    with obj.open("wb") as stream:
+                        subprocess.run([compiler, f"-Dtarget={native_host_arch()}", "-Dos=linux", *sources],
+                                       cwd=ROOT, stdout=stream, check=True)
+                    tool = work / pkg_name
+                    subprocess.run([sys.executable, ROOT / "scripts/link_native.py", platform, obj, tool,
+                                    "--host-tls", "--allow-extern", "libc", "--runtime-dew", compiler], check=True)
+                    subprocess.run(["strip", "-s", tool], check=True)
+                    add_file(archive, pkg_name, tool.read_bytes(), 0o755, seen)
                 if args.native_cli is None and args.compiler_kind == "dew":
                     add_formatter(archive, args, compiler, work, seen)
             if args.with_debug_tools:

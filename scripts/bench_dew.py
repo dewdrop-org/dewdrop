@@ -46,21 +46,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def bench_project_sources(directory: Path):
-    root = next((p for p in (directory, *directory.parents) if (p / "dew.json").is_file()), directory)
-    candidates = []
-    source = root / "src"
-    if source.is_dir():
-        candidates.extend(source.rglob("*.dew"))
-    else:
-        candidates.extend(root.glob("*.dew"))
-    for extra in ("benches", "tests"):
-        folder = root / extra
-        if folder.is_dir():
-            candidates.extend(folder.rglob("*.dew"))
-    files = sorted({p.relative_to(root) for p in candidates if p.is_file()})
-    if not files:
-        raise ValueError(f"no Dew sources found in {root}, or supply source paths explicitly")
-    return root, files
+    return discover_project_sources(directory, include_tests=True, include_benches=True)
 
 
 def bench_cases(data: bytes, target_platform: str | None):

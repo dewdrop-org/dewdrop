@@ -130,6 +130,10 @@ This emits `dist/hello.wasm`, `dist/hello.mjs`, and `dist/hello.d.ts` ready to i
 
 ## 5. Everyday Tools Built Into `dew`
 
+To install project dependencies on Linux, run `dewpkg install` in a directory
+with a `dew.json` manifest. See the [package guide](docs/dewpkg.md) for a local,
+offline example.
+
 | Task | Command |
 | --- | --- |
 | **Format code** | `dew fmt hello.dew` *(add `--check` for CI; the macOS and Windows packages use Node.js for the bundled Wasm formatter)* |

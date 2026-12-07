@@ -265,7 +265,7 @@ dewbench: dewlink
     build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     mv "$output.tmp" "$output"
 
-# Build the standalone zero-libc Dew package installer.
+# Build the standalone Dew package installer with the Linux host TLS provider.
 dewpkg: dewlink
     #!/usr/bin/env bash
     set -euo pipefail
@@ -273,13 +273,17 @@ dewpkg: dewlink
     tmp=$(mktemp -d build/.dewpkg.XXXXXX)
     trap 'rm -rf "$tmp"' EXIT
     {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${sources[@]}" > "$tmp/pkg.o"
-    build/dewlink "$tmp/pkg.o" -o "$tmp/dewpkg" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+    build/dewlink "$tmp/pkg.o" -o "$tmp/dewpkg" --target {{ quote(SELF_HOST_ARCH) }} --os linux --allow-extern libc --host-tls --compiler {{ quote(SELF_HOST_EXE) }} --strip
     mv "$tmp/dewpkg" build/dewpkg
 
 tools: dew dewlink dewfmt dewbug dewtest dewbench dewpkg
 
+check-dewpkg: dewpkg dewtest
+    build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
+
 # Run all native Dew CLI & tool unit tests and CLI consistency checks.
 check-cli: tools
+    build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
     {{ quote(PYTHON) }} scripts/check_run_cache.py
     build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
     build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew

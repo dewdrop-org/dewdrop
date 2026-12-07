@@ -59,7 +59,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | `runtime/bench/` | Freestanding native benchmark harness for `dew bench`. |
 | `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly, WAT adapters, and WASI 0.2 WIT interfaces. |
 | `stdlib/` | 45 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`). |
-| `tooling/` | Self-hosted Dew developer tooling: 6 standalone zero-libc CLI binaries (`tooling/cli/`: `dew`, `dewlink`, `dewtest`, `dewbench`; `tooling/fmt/`: `dewfmt`; `dewbug/`: `dewbug`) and Wasm-backed language service core (`tooling/analysis/`). |
+| `tooling/` | Self-hosted Dew developer tooling: `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, the Linux package installer `dewpkg` (`tooling/dewpkg/`, host OpenSSL), and the Wasm-backed language service core (`tooling/analysis/`). |
 | `dewbug/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). |
 | `debugger/` | Frozen Python DAP debugger reference oracle (LLDB/Wasmtime). |
 | `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, `dewbug`/LLDB debugging). |
@@ -109,7 +109,8 @@ Pinned tools are listed in [`.mise.toml`](.mise.toml) (`mise trust && mise insta
 ```sh
 just pre-pr                                    # CI-critical local meta-gate (run before opening a PR)
 just self-host                                 # Rebuild build/dewdrop and fixed-point build/dewdrop-dew
-just tools                                     # Build all 6 standalone tools (dew, dewlink, dewfmt, dewbug, dewtest, dewbench)
+just tools                                     # Build the standalone tools, including dewpkg
+just check-dewpkg                              # Package contracts, resolution, install, and consumer build
 just install                                   # Install self-hosted compiler + tools into ~/.dewdrop and ~/.local/bin
 just test <path/to/test.dew ...>               # Run first-class Dew tests (bare `./dew test` at repo root has no sources)
 ./dew bench <path/to/bench.dew>                # Run first-class Dew benchmarks (bench "..." { ... })

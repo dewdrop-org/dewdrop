@@ -118,7 +118,7 @@ def discover_project_sources(directory: Path, *, include_tests: bool = False,
     files = sorted({p.relative_to(root) for p in candidates if p.is_file()})
     if not files:
         raise ValueError(f"no Dew sources found in {root}, or supply source paths explicitly")
-    if (root / ".dew/packages").is_dir():
+    if (root / "dew.lock").is_file() and (root / ".dew/packages").is_dir():
         try:
             result = subprocess.run([dewpkg_binary(), "sources", "--manifest", root, "--null"],
                                     capture_output=True, check=True)
