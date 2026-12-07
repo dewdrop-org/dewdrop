@@ -1298,8 +1298,8 @@ fn record_body_effects(tape: Words, module: Words, caller: U32, target: U32, res
     }
     module[caller + 14] = flags;
     if !has_return && (tape[6] & 32768) != 0 { byte_flags = byte_flags | 32u32; }
-    // Retain the ABI count and a request for facts from callers of a wrapper.
-    module[caller + 22] = byte_flags | (module[caller + 22] & 297795584u32);
+    // Retain the ABI count, distinct-ref call summary bits, and a request for facts from callers of a wrapper.
+    module[caller + 22] = byte_flags | (module[caller + 22] & (297795584u32 | DECL_PARAM_PAIR_CALL_BIT | DECL_BAD_DISTINCT_REF_BIT));
     early_return
 }
 
@@ -1461,7 +1461,7 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
         module[row + 11] = 0;
         module[row + 14] = 0;
         module[row + 17] = 0;
-        module[row + 22] = module[row + 22] & 29360128u32;
+        module[row + 22] = module[row + 22] & (29360128u32 | DECL_PARAM_PAIR_CALL_BIT | DECL_BAD_DISTINCT_REF_BIT);
     }
     module[row + 6] = 1;
     module[depth_slot] = active + 1;
@@ -1548,6 +1548,105 @@ fn is_ro_agg_param(tape: Words, row: U32, arity: U32) -> Bool {
     if row == 0 || row >= tape.length { return false; }
     let r = unalias(tape, row);
     tape[r] == 1 && tape[r + 1] < arity && aggregate_type(tape[r + 6])
+}
+
+fn record_distinct_ref_calls(tape: Words, module: Words) -> U32 {
+    let end = tape.length;
+    let spawn_svc = task_spawn_service();
+    let rbuf: Array<U32> = [];
+    let tbuf: Array<U32> = [];
+    let roots = &rbuf;
+    let tys = &tbuf;
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_RUNTIME_CALL && (tape[row + 1] & RUNTIME_SVC_MASK) == spawn_svc {
+            let target_fn = tape[row + 1] >> 6;
+            if target_fn + 22 < module.length {
+                module[target_fn + 22] = module[target_fn + 22] | DECL_BAD_DISTINCT_REF_BIT;
+            }
+        } else if op == 610 {
+            let target_fn = tape[row + 1];
+            if target_fn + 22 < module.length {
+                module[target_fn + 22] = module[target_fn + 22] | DECL_BAD_DISTINCT_REF_BIT;
+            }
+        } else if op == OP_CALL && tape[row + 5] < U32_SIGN_BIT {
+            let callee = tape[row + 1];
+            if callee + 22 < module.length && module[callee + 3] == 0 && (module[callee + 15] & 268435456u32) == 0 &&
+                (module[callee + 22] & DECL_BAD_DISTINCT_REF_BIT) == 0 {
+                var rcnt = 0u32;
+                var item = tape[row + 2];
+                while item != 0 && item + 2 < end {
+                    var av = unalias(tape, tape[item + 1]);
+                    if av + 6 < end {
+                        let aty = tape[av + 6];
+                        let elem = array_element(aty);
+                        if array_reference(aty) || elem != 0 {
+                            var guard_steps = 0u32;
+                            while guard_steps < 8 && av + 2 < end && tape[av] == OP_RUNTIME_CALL &&
+                                (tape[av + 1] & RUNTIME_SVC_MASK) == SVC_ARRAY_BORROW && tape[av + 2] != 0 &&
+                                tape[av + 2] + 1 < end {
+                                av = unalias(tape, tape[tape[av + 2] + 1]);
+                                guard_steps = guard_steps + 1;
+                            }
+                            if av + 6 < end {
+                                let kty = if elem != 0 { elem } else { aty };
+                                if rcnt < roots.length {
+                                    roots[rcnt] = av;
+                                    tys[rcnt] = kty;
+                                } else {
+                                    roots.push(av);
+                                    tys.push(kty);
+                                }
+                                rcnt = rcnt + 1;
+                            }
+                        }
+                    }
+                    item = tape[item + 2];
+                }
+                if rcnt >= 2 {
+                    var bad = false;
+                    var has_pair = false;
+                    var i = 0u32;
+                    while i < rcnt && !bad {
+                        let ri = roots[i];
+                        let ti = tys[i];
+                        let si = tape[ri + 1] & RUNTIME_SVC_MASK;
+                        let loc_i = tape[ri] == OP_OBJECT_ALLOC ||
+                            (tape[ri] == OP_RUNTIME_CALL && (si == SVC_ARRAY_NEW || si == SVC_ARRAY_NEW_U8));
+                        let par_i = tape[ri] == OP_PARAM;
+                        var j = i + 1;
+                        while j < rcnt {
+                            if tys[j] == ti {
+                                let rj = roots[j];
+                                if ri == rj { bad = true; break; }
+                                let sj = tape[rj + 1] & RUNTIME_SVC_MASK;
+                                let loc_j = tape[rj] == OP_OBJECT_ALLOC ||
+                                    (tape[rj] == OP_RUNTIME_CALL && (sj == SVC_ARRAY_NEW || sj == SVC_ARRAY_NEW_U8));
+                                let par_j = tape[rj] == OP_PARAM;
+                                if (loc_i && (loc_j || par_j)) || (par_i && loc_j) {
+                                    // Fresh local vs another fresh local or caller param is always distinct.
+                                } else if par_i && par_j {
+                                    has_pair = true;
+                                } else {
+                                    bad = true; break;
+                                }
+                            }
+                            j = j + 1;
+                        }
+                        i = i + 1;
+                    }
+                    if bad {
+                        module[callee + 22] = module[callee + 22] | DECL_BAD_DISTINCT_REF_BIT;
+                    } else if has_pair {
+                        module[callee + 22] = module[callee + 22] | DECL_PARAM_PAIR_CALL_BIT;
+                    }
+                }
+            }
+        }
+        row = row + 7;
+    }
+    0
 }
 
 fn record_readonly_agg_params(tape: Words, module: Words, fn_row: U32) -> U32 {
@@ -1678,6 +1777,7 @@ fn finish_function(row: U32, module: Words, tape: Words, tail: U32, facts: U32) 
             if !has_alloc { module[row + 14] = module[row + 14] & (4294967295u32 ^ 64u32); }
         }
         record_readonly_agg_params(tape, module, row);
+        record_distinct_ref_calls(tape, module);
         if module[row + 3] != 2 && (module[row + 15] & 268435456u32) == 0 {
             var uses_xmm = false;
             var has_loop = false;
@@ -1960,6 +2060,16 @@ fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
         xmms.push(if base_xmm { 1u32 } else { 0u32 });
         i = i + 1;
     }
+    let bad_dist_buf: Array<U32> = [];
+    let bad_dist = &bad_dist_buf;
+    i = 0;
+    while i < n {
+        let r = routines[i];
+        let is_bad = module[r + 3] != 0 || (module[r + 15] & 268435456u32) != 0 ||
+            (module[r + 22] & DECL_BAD_DISTINCT_REF_BIT) != 0;
+        bad_dist.push(if is_bad { 1u32 } else { 0u32 });
+        i = i + 1;
+    }
     var changed = true;
     while changed {
         changed = false;
@@ -2009,6 +2119,29 @@ fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
             i = i + 1;
         }
     }
+    var dchanged = true;
+    while dchanged {
+        dchanged = false;
+        i = 0;
+        while i < n {
+            if bad_dist[i] != 0 {
+                let r = routines[i];
+                var edge = module[r + 8];
+                while edge != 0 {
+                    let callee = module[edge];
+                    if (module[callee + 22] & DECL_PARAM_PAIR_CALL_BIT) != 0 {
+                        let ord = module[callee + 10];
+                        if ord != 0 && ord <= n && routines[ord - 1] == callee && bad_dist[ord - 1] == 0 {
+                            bad_dist[ord - 1] = 1;
+                            dchanged = true;
+                        }
+                    }
+                    edge = module[edge + 1];
+                }
+            }
+            i = i + 1;
+        }
+    }
     i = 0;
     while i < n {
         let r = routines[i];
@@ -2017,6 +2150,9 @@ fn propagate_frame_summaries(module: Words, routines: Words) -> Unit {
             if needs[i] == 0 { module[r + 22] = module[r + 22] | 33554432u32; }
             if grows[i] == 0 { module[r + 22] = module[r + 22] | 2147483648u32; }
             if xmms[i] != 0 { module[r + 15] = module[r + 15] & (4294967295u32 ^ 67108864u32); }
+            if module[r + 3] == 0 && bad_dist[i] == 0 {
+                module[r + 22] = module[r + 22] | DECL_DISTINCT_REF_PARAMS_BIT;
+            }
         }
         i = i + 1;
     }

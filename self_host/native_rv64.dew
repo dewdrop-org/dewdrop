@@ -5727,15 +5727,22 @@ fn rv_sched_rename_temps(code: Words, info: Words, win_pack: U64, end_guard_gp: 
         i = i + 1;
     }
     if !allow_scratch { return; }
-    // Strategy 2: rename remaining killed temps into unused never-live-out scratch registers
-    // plus caller-saved ft0..ft11 / t0..t6 unused anywhere in the function.
+    // Strategy 2: live-range-aware WAR-breaking temp renaming into unused scratch registers
+    // plus any safe dead caller-saved / scratch register whose prior touch ended strictly earlier.
     let avail_gp = 805306528u32 | u32_low(fn_free_pack);
     let avail_fp = 4026531840u32 | u32_high(fn_free_pack);
     var used_gp = end_guard_gp;
     var used_fp = 0u32;
+    var win_def_gp = 0u32;
+    var win_def_fp = 0u32;
     i = 0;
     while i < m {
         let rg = info[i * 3u32];
+        let d0 = rg & 127u32;
+        if d0 != 0 && (info[i * 3u32 + 1] & RV_SCHED_HAS_RD) != 0 {
+            if d0 < 32 { win_def_gp = win_def_gp | (1u32 << d0); }
+            else { win_def_fp = win_def_fp | (1u32 << (d0 - 32u32)); }
+        }
         var fld = 0u32;
         while fld < 4 {
             let rv = (rg >> (fld * 7u32)) & 127u32;
@@ -5747,21 +5754,19 @@ fn rv_sched_rename_temps(code: Words, info: Words, win_pack: U64, end_guard_gp: 
         }
         i = i + 1;
     }
-    let free_at_buf: Array<U32> = [];
-    let free_at = &free_at_buf;
+    // Pool of caller-saved scratch registers allowed for live-range recycling:
+    // GP: t0..t4 (5,6,7,28,29), a0..a2 (10,11,12), plus any already-defined caller-saved GP in window or avail_gp.
+    // FP: all caller-saved ft0..ft11, fa0..fa7 (bits 0..7, 10..17, 28..31 = 4026792191u32) already in avail_fp or defined in window.
+    let recycle_gp = avail_gp | (win_def_gp & 4026792160u32);
+    let recycle_fp = avail_fp | (win_def_fp & 4026792191u32);
     let last_touch_buf: Array<U32> = [];
+    let reg_ready_buf: Array<U32> = [];
     let last_touch = &last_touch_buf;
+    let reg_ready = &reg_ready_buf;
     var r0 = 0u32;
-    while r0 < 32 {
-        let ok = (avail_gp & (1u32 << r0)) != 0 && (used_gp & (1u32 << r0)) == 0;
-        free_at.push(if ok { 0u32 } else { U32_MAX });
-        last_touch.push(0);
-        r0 = r0 + 1;
-    }
     while r0 < 64 {
-        let ok = (avail_fp & (1u32 << (r0 - 32u32))) != 0 && (used_fp & (1u32 << (r0 - 32u32))) == 0;
-        free_at.push(if ok { 0u32 } else { U32_MAX });
         last_touch.push(0);
+        reg_ready.push(0);
         r0 = r0 + 1;
     }
     i = 0;
@@ -5788,23 +5793,63 @@ fn rv_sched_rename_temps(code: Words, info: Words, win_pack: U64, end_guard_gp: 
                     rv_sched_pick_free(avail_fp, used_fp, true)
                 };
                 if fresh == 0 && prev_r != 0 {
-                    // Recycle the least-recently-freed rename register ONLY if its prior live range
-                    // ended strictly earlier than r's own last touch (strictly loosening WAR barriers).
-                    var best_r = 0u32;
-                    var best_t = prev_r;
-                    var lo = if r < 32 { 1u32 } else { 32u32 };
-                    let hi = if r < 32 { 32u32 } else { 64u32 };
+                    // Two-tier cycle-based recycling:
+                    // Tier 1: never-redefined avail register with smallest last_touch < prev_r.
+                    // Tier 2: already-finished (last_touch > 0) redefined caller-saved register,
+                    // never stealing untouched (last_touch == 0) registers of future independent streams.
+                    var best_nr = 0u32;
+                    var best_nt = prev_r;
+                    var best_rr = 0u32;
+                    var best_rt = prev_r;
+                    let is_gp = r < 32;
+                    let cpool = if is_gp { recycle_gp } else { recycle_fp };
+                    let apool = if is_gp { avail_gp } else { avail_fp };
+                    var lo = if is_gp { 5u32 } else { 0u32 };
+                    let hi = 32u32;
                     while lo < hi {
-                        let ft = free_at[lo];
-                        if ft < best_t { best_t = ft; best_r = lo; }
+                        let cbit = 1u32 << lo;
+                        let creg = if is_gp { lo } else { 32u32 + lo };
+                        let lt_c = last_touch[creg];
+                        if (cpool & cbit) != 0 && creg != r && lt_c < prev_r {
+                            var safe = true;
+                            var tk = i;
+                            while tk <= last_u {
+                                let rtk = info[tk * 3u32];
+                                if (rtk & 127u32) == creg || rv_sched_reads(rtk, creg) { safe = false; break; }
+                                tk = tk + 1;
+                            }
+                            if safe {
+                                var redef = false;
+                                var nk = last_u + 1;
+                                while nk < m {
+                                    let rnk = info[nk * 3u32];
+                                    if rv_sched_reads(rnk, creg) { safe = false; break; }
+                                    if (rnk & 127u32) == creg && (info[nk * 3u32 + 1] & RV_SCHED_HAS_RD) != 0 {
+                                        redef = true;
+                                        break;
+                                    }
+                                    nk = nk + 1;
+                                }
+                                if safe {
+                                    if !redef {
+                                        if (apool & cbit) != 0 && !(is_gp && (end_guard_gp & cbit) != 0) && lt_c < best_nt {
+                                            best_nt = lt_c;
+                                            best_nr = creg;
+                                        }
+                                    } else if lt_c > 0 && lt_c < best_rt {
+                                        best_rt = lt_c;
+                                        best_rr = creg;
+                                    }
+                                }
+                            }
+                        }
                         lo = lo + 1;
                     }
-                    fresh = best_r;
+                    fresh = if best_nr != 0 { best_nr } else { best_rr };
                 }
                 if fresh != 0 {
                     if fresh < 32 { used_gp = used_gp | (1u32 << fresh); }
                     else { used_fp = used_fp | (1u32 << (fresh - 32u32)); }
-                    free_at[fresh] = last_u + 1;
                     rv_sched_rewrite_rd(code, win_start + i, info, at_i, fresh);
                     var t = i + 1;
                     while t <= last_u {
@@ -5815,11 +5860,26 @@ fn rv_sched_rename_temps(code: Words, info: Words, win_pack: U64, end_guard_gp: 
             }
         }
         let rg_post = info[at_i];
-        var fld_t = 0u32;
-        while fld_t < 4 {
-            let rv_t = (rg_post >> (fld_t * 7u32)) & 127u32;
-            if rv_t != 0 && rv_t < 64 { last_touch[rv_t] = i + 1; }
-            fld_t = fld_t + 1;
+        let lat_i = info[at_i + 1] & 63u32;
+        var start_c = 1u32;
+        var fld_s = 1u32;
+        while fld_s < 4 {
+            let rv_s = (rg_post >> (fld_s * 7u32)) & 127u32;
+            if rv_s != 0 && rv_s < 64 && reg_ready[rv_s] > start_c { start_c = reg_ready[rv_s]; }
+            fld_s = fld_s + 1;
+        }
+        fld_s = 1;
+        while fld_s < 4 {
+            let rv_s = (rg_post >> (fld_s * 7u32)) & 127u32;
+            if rv_s != 0 && rv_s < 64 && start_c > last_touch[rv_s] { last_touch[rv_s] = start_c; }
+            fld_s = fld_s + 1;
+        }
+        let rd_post = rg_post & 127u32;
+        if rd_post != 0 && rd_post < 64 {
+            let done_c = start_c + lat_i;
+            reg_ready[rd_post] = done_c;
+            let eff_c = (if last_touch[rd_post] > start_c { last_touch[rd_post] } else { start_c }) + lat_i;
+            last_touch[rd_post] = eff_c;
         }
         i = i + 1;
     }
