@@ -1,0 +1,188 @@
+// All registry requests use Dew streams. Cleartext is limited to loopback;
+// HTTPS uses the checked runtime's peer- and hostname-verifying TLS provider.
+fn pm_authority(origin: Ref<Array<U8>>, host: Ref<Array<U8>>) -> U32 {
+    let tls = args_buf_starts_with(origin, "https://");
+    if !tls && !args_buf_starts_with(origin, "http://") { return 0; }
+    let start = if tls { 8u32 } else { 7u32 };
+    let ipv6 = pkg_slice_eq_str(origin, start, if origin.length >= start + 5 { start + 5 } else { start }, "[::1]");
+    let end = if ipv6 { start + 5 } else { cli_buf_find_byte(origin, 58u8, start) };
+    if end <= start || end - start > 253 { return 0; }
+    cli_buf_append_slice(host, origin, start, end);
+    if !ipv6 {
+        var i = 0u32;
+        while i < host.length {
+            let c = host[i];
+            if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || pm_digit(c) || c == 45u8 || c == 46u8) { return 0; }
+            i = i + 1;
+        }
+    }
+    if !tls && !ipv6 && !args_buf_eq_str(host, "127.0.0.1") && !args_buf_eq_str(host, "localhost") { return 0; }
+    if end == origin.length { return if tls { 443u32 } else { 80u32 }; }
+    if origin[end] != 58u8 { return 0; }
+    let port = pm_decimal(origin, end + 1, origin.length);
+    if port > 65535u64 { 0u32 } else { u32_low(port) }
+}
+
+fn pm_exchange(handle: U32, tls: Bool, head: Ref<Array<U8>>, body: Ref<Array<U8>>, out: Ref<Array<U8>>, limit: U32) -> U32 {
+    let writer = if tls { writer_to_tls_handle(handle, 4096) } else { writer_to_tcp_handle(handle, 4096) };
+    match writer_write_all(&writer, head) { Err(_) => { return 0; }; Ok(_) => {} }
+    match writer_write_all(&writer, body) { Err(_) => { return 0; }; Ok(_) => {} }
+    match writer_flush(&writer) { Err(_) => { return 0; }; Ok(_) => {} }
+    let reader = if tls { reader_from_tls_handle(handle, 8192) } else { reader_from_tcp_handle(handle, 8192) };
+    let framing: Array<U64> = [0u64, 0u64];
+    var i = 0u32;
+    while i < 8 {
+        let status = match tls_read_http_head(&reader, &framing) { Err(_) => { return 0; }; Ok(code) => code };
+        if status >= 200 {
+            return match tls_read_http_body(&reader, status, &framing, out, limit) { Err(_) => 0u32; Ok(code) => code };
+        }
+        i = i + 1;
+    }
+    0
+}
+
+fn pm_http(origin: Ref<Array<U8>>, method: String, path: Ref<Array<U8>>, token: Ref<Array<U8>>, content_type: String, body: Ref<Array<U8>>, out: Ref<Array<U8>>, limit: U32) -> U32 {
+    let host: Array<U8> = [];
+    let port = pm_authority(origin, &host);
+    if port == 0 { return 0; }
+    let tls = args_buf_starts_with(origin, "https://");
+    let head = pm_string(method);
+    head.push(32u8);
+    cli_buf_append(&head, path);
+    bytes_append_string(&head, " HTTP/1.1\r\nHost: ");
+    cli_buf_append_slice(&head, origin, if tls { 8u32 } else { 7u32 }, origin.length);
+    bytes_append_string(&head, "\r\nUser-Agent: dewpkg/1\r\nConnection: close\r\nContent-Type: ");
+    bytes_append_string(&head, content_type);
+    bytes_append_string(&head, "\r\nContent-Length: ");
+    append_u32_decimal(&head, body.length);
+    if token.length > 0 {
+        var i = 0u32;
+        while i < token.length {
+            if token[i] <= 32u8 || token[i] >= 127u8 { return 0; }
+            i = i + 1;
+        }
+        bytes_append_string(&head, "\r\nAuthorization: Bearer ");
+        cli_buf_append(&head, token);
+    }
+    bytes_append_string(&head, "\r\n\r\n");
+    let ca: Array<U8> = [];
+    let alpn = pm_string("http/1.1");
+    var handle = 0u32;
+    if tls {
+        let fd = rt_tls_connect(&host, port, 1, &ca, &alpn);
+        if fd < 0i64 { return 0; }
+        handle = cli_u32_from_i64_nonneg(fd);
+    } else {
+        let ip = if args_buf_eq_str(&host, "[::1]") { ipv6_localhost() } else { ipv4_localhost() };
+        handle = match tcp_connect_addr(socket_addr(ip, port)) { Err(_) => { return 0; }; Ok(s) => s.handle };
+        let _ = rt_net_set_timeout(handle, 30000, 30000);
+    }
+    let status = pm_exchange(handle, tls, &head, body, out, limit);
+    if tls { let _ = rt_tls_close(handle); } else { let _ = rt_net_close(handle); }
+    status
+}
+
+fn pm_escape(input: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
+    var i = 0u32;
+    while i < input.length {
+        let c = input[i];
+        if pkg_is_ident_byte(c) || (c >= 65u8 && c <= 90u8) { out.push(c); }
+        else {
+            out.push(37u8);
+            let n = u32_from_u8(c);
+            out.push(cli_hex_nibble(n >> 4));
+            out.push(cli_hex_nibble(n & 15));
+        }
+        i = i + 1;
+    }
+}
+
+fn pm_versions_path(name: Ref<Array<U8>>) -> Array<U8> {
+    let out = pm_string("/api/v1/packages/");
+    var pos = 1u32;
+    while pos < name.length {
+        let end = cli_buf_find_byte(name, 47u8, pos);
+        if pkg_slice_eq_str(name, pos, end, ".") { bytes_append_string(&out, "%252E"); }
+        else if pkg_slice_eq_str(name, pos, end, "..") { bytes_append_string(&out, "%252E%252E"); }
+        else { cli_buf_append_slice(&out, name, pos, end); }
+        out.push(47u8);
+        pos = end + 1;
+    }
+    bytes_append_string(&out, "versions?limit=100");
+    out
+}
+
+fn pm_newer(a: Ref<Array<U8>>, b: Ref<Array<U8>>) -> Bool {
+    let x: Array<U32> = [];
+    let xp: Array<U8> = [];
+    let y: Array<U32> = [];
+    let yp: Array<U8> = [];
+    if !pm_version(a, &x, &xp) { return false; }
+    if b.length == 0 { return true; }
+    if !pm_version(b, &y, &yp) { return false; }
+    let order = pm_compare(&x, &xp, &y, &yp);
+    order > 0 || (order == 0 && pm_lex(a, b) < 0)
+}
+
+fn pm_release(origin: Ref<Array<U8>>, name: Ref<Array<U8>>, req: Ref<Array<U8>>, selected: Ref<Array<U8>>) -> Bool {
+    let base = pm_versions_path(name);
+    let path: Array<U8> = [];
+    cli_buf_append(&path, &base);
+    let empty: Array<U8> = [];
+    let cursors: Array<U8> = [];
+    let best: Array<U8> = [];
+    var pages = 0u32;
+    while pages < 4096 {
+        let data: Array<U8> = [];
+        if pm_http(origin, "GET", &path, &empty, "application/json", &empty, &data, 8388608) != 200 { return pm_error("registry versions request failed"); }
+        let t: Array<U32> = [];
+        if !pm_parse(&data, &t) { return false; }
+        let arr = pkg_json_obj_get_str(&data, &t, 0, "versions");
+        if arr == Missing || pkg_json_kind(&t, arr) != 3 { return false; }
+        var j = arr + 1;
+        while pkg_json_kind(&t, j) != 4 {
+            let id = pm_text(&data, &t, j, "name");
+            let ver = pm_text(&data, &t, j, "version");
+            let yanked = pkg_json_obj_get_str(&data, &t, j, "yanked");
+            let end = pkg_json_skip(&t, j);
+            if !cli_buf_eq(&id, name) || !pm_valid_version(&ver) || yanked == Missing { return false; }
+            if pkg_json_kind(&t, yanked) == 8 && pm_matches(req, &ver, &empty) && pm_newer(&ver, &best) {
+                cli_buf_clear(&best);
+                cli_buf_append(&best, &ver);
+                cli_buf_clear(selected);
+                cli_buf_append_slice(selected, &data, pkg_json_start(&t, j), pkg_json_end(&t, end - 1));
+            }
+            j = end;
+        }
+        let cursor = pm_text(&data, &t, 0, "nextCursor");
+        if cursor.length == 0 { return selected.length != 0; }
+        if cursor.length > 4096 || cli_pack_contains(&cursors, &cursor) { return false; }
+        cli_pack_push_bytes(&cursors, &cursor);
+        cli_buf_clear(&path);
+        cli_buf_append(&path, &base);
+        bytes_append_string(&path, "&cursor=");
+        pm_escape(&cursor, &path);
+        pages = pages + 1;
+    }
+    false
+}
+
+fn pm_fetch(origin: Ref<Array<U8>>, name: Ref<Array<U8>>, req: Ref<Array<U8>>, blob: Ref<Array<U8>>, descriptor: Ref<Array<U8>>) -> Bool {
+    if !pm_release(origin, name, req, descriptor) { return pm_error("no matching registry release"); }
+    let t: Array<U32> = [];
+    if !pm_parse(descriptor, &t) { return false; }
+    let cap = pkg_json_obj_get_str(descriptor, &t, 0, "capsule");
+    let digest = pm_text(descriptor, &t, cap, "sha256");
+    if !pm_digest(&digest, 0) { return false; }
+    let size = pkg_json_obj_get_str(descriptor, &t, cap, "size");
+    if size == Missing || pkg_json_kind(&t, size) != 6 { return false; }
+    let bytes = pm_decimal(descriptor, pkg_json_start(&t, size), pkg_json_end(&t, size));
+    if bytes < 68u64 || bytes > u64_from_u32(PkgLimit) { return false; }
+    let path = pm_string("/api/v1/blobs/sha256/");
+    cli_buf_append(&path, &digest);
+    let empty: Array<U8> = [];
+    if pm_http(origin, "GET", &path, &empty, "application/octet-stream", &empty, blob, u32_low(bytes)) != 200 || blob.length != u32_low(bytes) { return false; }
+    let actual: Array<U8> = [];
+    pm_hex(blob, &actual);
+    cli_buf_eq(&actual, &digest)
+}

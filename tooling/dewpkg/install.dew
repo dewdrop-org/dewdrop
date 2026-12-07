@@ -1,0 +1,242 @@
+fn pm_find(rows: Ref<Array<U8>>, name: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+    var pos = 0u32;
+    while pos < rows.length {
+        let end = cli_buf_find_byte(rows, 0u8, pos);
+        let row: Array<U8> = [];
+        cli_buf_append_slice(&row, rows, pos, end);
+        let t: Array<U32> = [];
+        if !pm_parse(&row, &t) { return false; }
+        let key = pm_text(&row, &t, 0, "name");
+        if cli_buf_eq(&key, name) { cli_buf_append(out, &row); return true; }
+        pos = end + 1;
+    }
+    false
+}
+
+fn pm_row_matches(row: Ref<Array<U8>>, req: Ref<Array<U8>>) -> Bool {
+    let t: Array<U32> = [];
+    if !pm_parse(row, &t) { return false; }
+    let ver = pm_text(row, &t, 0, "version");
+    let source = pm_text(row, &t, 0, "source");
+    pm_matches(req, &ver, &source)
+}
+
+fn pm_check_edges(deps: Ref<Array<U8>>, rows: Ref<Array<U8>>) -> Bool {
+    let n = cli_pack_count(deps);
+    var i = 0u32;
+    while i < n {
+        let name = pm_get(deps, i);
+        let req = pm_get(deps, i + 1);
+        let row: Array<U8> = [];
+        if !pm_find(rows, &name, &row) || !pm_row_matches(&row, &req) { return false; }
+        i = i + 2;
+    }
+    true
+}
+
+fn pm_same_release(row: Ref<Array<U8>>, descriptor: Ref<Array<U8>>) -> Bool {
+    let a: Array<U32> = [];
+    let b: Array<U32> = [];
+    if !pm_parse(row, &a) || !pm_parse(descriptor, &b) { return false; }
+    var i = 0u32;
+    while i < 4 {
+        let key = match i { 0 => "name"; 1 => "version"; 2 => "integrity"; _ => "interface" };
+        let x = pm_text(row, &a, 0, key);
+        let y = pm_text(descriptor, &b, 0, if i == 3 { "interfaceFingerprint" } else { key });
+        if !cli_buf_eq(&x, &y) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+struct Install {
+    root: Ref<Array<U8>>
+    work: Ref<Array<U8>>
+    origin: Ref<Array<U8>>
+    old: Ref<Array<U8>>
+    supplied: Ref<Array<U8>>
+    offline: Bool
+}
+
+fn pm_resolve_one(ctx: Install, name: Ref<Array<U8>>, req: Ref<Array<U8>>, row: Ref<Array<U8>>) -> Bool {
+    if pm_find(ctx.supplied, name, row) { return pm_row_matches(row, req); }
+    let pinned: Array<U8> = [];
+    var exact: Array<U8> = [];
+    let locked = pm_find(ctx.old, name, &pinned) && pm_row_matches(&pinned, req);
+    if locked {
+        let t: Array<U32> = [];
+        if !pm_parse(&pinned, &t) { return false; }
+        let rel = pm_text(&pinned, &t, 0, "path");
+        let full = pm_join(ctx.root, &rel);
+        if cli_stat_kind(&full) != 0 {
+            cli_buf_append(row, &pinned);
+            return true;
+        }
+        exact = pm_text(&pinned, &t, 0, "version");
+    } else { cli_buf_append(&exact, req); }
+    if ctx.offline { return pm_error("dependency unavailable offline"); }
+    let blob: Array<U8> = [];
+    let descriptor: Array<U8> = [];
+    if !pm_fetch(ctx.origin, name, &exact, &blob, &descriptor) { return false; }
+    if locked && !pm_same_release(&pinned, &descriptor) { return pm_error("registry release differs from lock"); }
+    if !pm_install_blob(ctx.root, ctx.work, &blob, row) || !pm_same_release(row, &descriptor) { return pm_error("capsule differs from release descriptor"); }
+    true
+}
+
+fn pm_save_lock(root: Ref<Array<U8>>, work: Ref<Array<U8>>, rows: Ref<Array<U8>>) -> Bool {
+    let data = pm_string("{\"lockfileVersion\":1,\"packages\":[");
+    var pos = 0u32;
+    while pos < rows.length {
+        let end = cli_buf_find_byte(rows, 0u8, pos);
+        if pos != 0 { data.push(44u8); }
+        cli_buf_append_slice(&data, rows, pos, end);
+        pos = end + 1;
+    }
+    bytes_append_string(&data, "]}\n");
+    let pending = pm_path(work, "dew.lock");
+    let target = pm_path(root, "dew.lock");
+    data.length <= 8388608 && cli_write_file_all(&pending, &data) && cli_rename_path(&pending, &target)
+}
+
+// Topologically eliminate packages whose dependencies have been accepted.
+// Keep the graph iterative; package depth does not consume call stack.
+fn pm_acyclic(names: Ref<Array<U8>>, edges: Ref<Array<U8>>, targets: Ref<Array<U8>>) -> Bool {
+    let n = cli_pack_count(names);
+    let indegree: Array<U32> = [];
+    var i = 0u32;
+    while i < n { indegree.push(0u32); i = i + 1; }
+    let from: Array<U32> = [];
+    let to: Array<U32> = [];
+    let count = cli_pack_count(edges);
+    i = 0;
+    while i < count {
+        let owner = pm_get(edges, i);
+        let dep = pm_get(targets, i);
+        let a = pkg_pack_index_of(names, &owner);
+        let b = pkg_pack_index_of(names, &dep);
+        if a < 0 || b < 0 { return false; }
+        from.push(reinterpret::<U32>(a));
+        to.push(reinterpret::<U32>(b));
+        indegree[reinterpret::<U32>(a)] = indegree[reinterpret::<U32>(a)] + 1;
+        i = i + 1;
+    }
+    let ready: Array<U32> = [];
+    i = 0;
+    while i < n { if indegree[i] == 0 { ready.push(i); } i = i + 1; }
+    i = 0;
+    while i < ready.length {
+        var j = 0u32;
+        while j < count {
+            if to[j] == ready[i] {
+                let a = from[j];
+                indegree[a] = indegree[a] - 1;
+                if indegree[a] == 0 { ready.push(a); }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ready.length == n
+}
+
+fn pm_install(ctx: Install, specs: Ref<Array<U8>>) -> Bool {
+    let path = pm_path(ctx.root, "dew.json");
+    let json: Array<U8> = [];
+    let meta: Array<U8> = [];
+    let queue: Array<U8> = [];
+    if !read_path(&path, &json, 1048576) || !pm_manifest(&json, &meta, &queue) || !pm_lock_rows(ctx.root, ctx.old) { return pm_error("invalid manifest or lockfile"); }
+    let root_name = pm_get(&meta, 0);
+    let output: Array<U8> = [];
+    let names: Array<U8> = [];
+    let modules: Array<U8> = [];
+    let m = pm_module(&root_name);
+    cli_pack_push_bytes(&modules, &m);
+    let no_declarations = queue.length == 0;
+    var i = 0u32;
+    let old_count = cli_pack_count(ctx.old);
+    while i < old_count {
+        let row = pm_get(ctx.old, i);
+        let t: Array<U32> = [];
+        if !pm_parse(&row, &t) { return false; }
+        let name = pm_text(&row, &t, 0, "name");
+        let hash = pm_text(&row, &t, 0, "integrity");
+        if hash.length == 0 {
+            cli_pack_push_bytes(&output, &row);
+            cli_pack_push_bytes(&names, &name);
+        } else if no_declarations && specs.length == 0 {
+            let version = pm_text(&row, &t, 0, "version");
+            cli_pack_push_bytes(&queue, &name);
+            cli_pack_push_bytes(&queue, &version);
+        }
+        i = i + 1;
+    }
+    i = 0;
+    let count = cli_pack_count(specs);
+    while i < count {
+        let spec = pm_get(specs, i);
+        if spec.length > 0 && spec[0] == 64u8 {
+            let end = cli_buf_find_byte(&spec, 64u8, 1);
+            let name: Array<U8> = [];
+            let req: Array<U8> = [];
+            cli_buf_append_slice(&name, &spec, 0, end);
+            if end == spec.length { req.push(42u8); }
+            else { cli_buf_append_slice(&req, &spec, end + 1, spec.length); }
+            if !pm_name(&name) || !pm_valid_request(&req) { return pm_error("invalid package request"); }
+            cli_pack_push_bytes(&queue, &name);
+            cli_pack_push_bytes(&queue, &req);
+        } else {
+            let blob: Array<U8> = [];
+            let row: Array<U8> = [];
+            if !read_path(&spec, &blob, 268435456) || !pm_install_blob(ctx.root, ctx.work, &blob, &row) { return false; }
+            let t: Array<U32> = [];
+            if !pm_parse(&row, &t) { return false; }
+            let name = pm_text(&row, &t, 0, "name");
+            let version = pm_text(&row, &t, 0, "version");
+            let previous: Array<U8> = [];
+            if pm_find(ctx.supplied, &name, &previous) { return pm_error("duplicate supplied package"); }
+            cli_pack_push_bytes(ctx.supplied, &row);
+            cli_pack_push_bytes(&queue, &name);
+            cli_pack_push_bytes(&queue, &version);
+        }
+        i = i + 1;
+    }
+    let edges: Array<U8> = [];
+    let targets: Array<U8> = [];
+    var pos = 0u32;
+    while pos < queue.length {
+        let name: Array<U8> = [];
+        let req: Array<U8> = [];
+        let mid = cli_buf_find_byte(&queue, 0u8, pos);
+        let end = cli_buf_find_byte(&queue, 0u8, mid + 1);
+        cli_buf_append_slice(&name, &queue, pos, mid);
+        cli_buf_append_slice(&req, &queue, mid + 1, end);
+        pos = end + 1;
+        let row: Array<U8> = [];
+        if pm_find(&output, &name, &row) {
+            if !pm_row_matches(&row, &req) { return pm_error("incompatible requirements for one package"); }
+            continue;
+        }
+        let module = pm_module(&name);
+        if cli_pack_count(&names) >= 4096 || cli_pack_contains(&modules, &module) { return pm_error("package limit, root cycle, or module collision"); }
+        if !pm_resolve_one(ctx, &name, &req, &row) { return pm_error("could not resolve dependency"); }
+        let deps: Array<U8> = [];
+        let unused: Array<U8> = [];
+        if !pm_verify_row(ctx.root, &row, &deps, &unused) { return pm_error("locked package verification failed"); }
+        cli_pack_push_bytes(&output, &row);
+        cli_pack_push_bytes(&modules, &module);
+        cli_pack_push_bytes(&names, &name);
+        cli_buf_append(&queue, &deps);
+        var j = 0u32;
+        let nd = cli_pack_count(&deps);
+        while j < nd {
+            let dep = pm_get(&deps, j);
+            cli_pack_push_bytes(&edges, &name);
+            cli_pack_push_bytes(&targets, &dep);
+            j = j + 2;
+        }
+    }
+    if !pm_acyclic(&names, &edges, &targets) { return pm_error("dependency cycle"); }
+    if !pm_save_lock(ctx.root, ctx.work, &output) { return false; }
+    cli_write_stdout_str("Installed dependencies; wrote dew.lock\n");
+    true
+}

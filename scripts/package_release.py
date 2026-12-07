@@ -11,6 +11,7 @@ import tempfile
 import zipfile
 
 
+
 ROOT = Path(__file__).resolve().parents[1]
 DEBUG_TOOL_PATHS = (
     "debugger", "editors/vscode", "fixtures/debug", "fixtures/scoped-task-probe.dew", "fixtures/checked/task-records.c",
@@ -67,7 +68,7 @@ def add_debug_tools(archive, seen):
         add_file(archive, name, (ROOT / name).read_bytes(), 0o644, seen)
 
 
-TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench")
+TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench", "dewpkg")
 
 
 def add_cli(archive, windows, seen, *, native_cli=None):
@@ -154,6 +155,9 @@ def package(args):
             add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644, seen)
             if not args.wasi:
                 add_cli(archive, args.windows, seen, native_cli=args.native_cli)
+                pkg_name = "dewpkg.exe" if args.windows else "dewpkg"
+                if args.dewpkg:
+                    add_file(archive, pkg_name, args.dewpkg.read_bytes(), 0o755, seen)
                 if args.native_cli is None and args.compiler_kind == "dew":
                     add_formatter(archive, args, compiler, work, seen)
             if args.with_debug_tools:
@@ -183,6 +187,11 @@ def package(args):
         if not wasm.startswith(b"\0asm\x01\0\0\0"):
             raise RuntimeError("packaged compiler smoke did not emit WebAssembly")
         if not args.wasi:
+            installer = extracted / pkg_name
+            if installer.is_file():
+                installer.chmod(0o755)
+                subprocess.run((*args.launcher, installer, "--help"), cwd=work, stdout=subprocess.DEVNULL,
+                               timeout=30, check=True)
             suffix = ".exe" if (args.native_cli and args.windows) else ""
             cli = extracted / f"dew{suffix}"
             cli.chmod(0o755)
@@ -223,6 +232,7 @@ def main():
     format_.add_argument("--windows", action="store_true")
     parser.add_argument("--native-cli", type=Path,
                         help="bundle a native zero-libc Dew CLI binary as `dew` instead of Python scripts")
+    parser.add_argument("--dewpkg", type=Path, help="prebuilt dewpkg for the target platform")
     parser.add_argument("--formatter-bundle", type=Path,
                         help="directory with the prebuilt portable dew-language.mjs and .wasm")
     parser.add_argument("--with-debug-tools", action="store_true",

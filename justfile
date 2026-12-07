@@ -265,8 +265,18 @@ dewbench: dewlink
     build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
     mv "$output.tmp" "$output"
 
-# Build all tiny standalone zero-libc Dew tools (`dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`).
-tools: dew dewlink dewfmt dewbug dewtest dewbench
+# Build the standalone zero-libc Dew package installer.
+dewpkg: dewlink
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mapfile -t sources < tooling/dewpkg/sources.txt
+    tmp=$(mktemp -d build/.dewpkg.XXXXXX)
+    trap 'rm -rf "$tmp"' EXIT
+    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${sources[@]}" > "$tmp/pkg.o"
+    build/dewlink "$tmp/pkg.o" -o "$tmp/dewpkg" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+    mv "$tmp/dewpkg" build/dewpkg
+
+tools: dew dewlink dewfmt dewbug dewtest dewbench dewpkg
 
 # Run all native Dew CLI & tool unit tests and CLI consistency checks.
 check-cli: tools
@@ -457,7 +467,7 @@ install: self-host tools
     mkdir -p "$install_dir/build" "$bin_dir"
     cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/dewdrop"
     cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/build/dewdrop-dew"
-    for tool in dew dewlink dewfmt dewbug dewtest dewbench; do
+    for tool in dew dewlink dewfmt dewbug dewtest dewbench dewpkg; do
         cp -f "build/$tool" "$install_dir/$tool"
         chmod +x "$install_dir/$tool"
     done
@@ -468,7 +478,7 @@ install: self-host tools
     done
     if [[ -f LICENSE ]]; then cp -f LICENSE "$install_dir/LICENSE"; fi
     git rev-parse HEAD > "$install_dir/REVISION" 2>/dev/null || true
-    for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench; do
+    for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench dewpkg; do
         ln -sfn "$install_dir/$bin" "$bin_dir/$bin"
     done
     printf 'installed dewdrop (%s) into %s and symlinked into %s\n' "$(git rev-parse --short HEAD 2>/dev/null || echo local)" "$install_dir" "$bin_dir"

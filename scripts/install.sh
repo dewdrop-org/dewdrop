@@ -278,7 +278,7 @@ install_archive() {
 
     [ -f "$stage_dir/dewdrop" ] || fail "Archive is missing the 'dewdrop' compiler binary."
     chmod 755 "$stage_dir/dewdrop"
-    for tool in dew dewlink dewfmt dewbug dewtest dewbench; do
+    for tool in dew dewlink dewfmt dewbug dewtest dewbench dewpkg; do
         if [ -f "$stage_dir/$tool" ]; then
             chmod 755 "$stage_dir/$tool"
         fi
