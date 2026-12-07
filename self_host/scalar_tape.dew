@@ -1717,7 +1717,7 @@ fn x86_rotate_info(tape: Words, row: U32) -> U64 {
 }
 
 fn x86_rotate_active(tape: Words, row: U32, target: U32) -> Bool {
-    (target & 3) == 1 && !debug_tape_preserved(tape) && x86_rotate_info(tape, row) != 0
+    ((target & 3) == 1 || (target & 3) == 3) && !debug_tape_preserved(tape) && x86_rotate_info(tape, row) != 0
 }
 
 fn x86_u32_to_f64_info(tape: Words, row: U32) -> U32 {
@@ -1940,6 +1940,42 @@ fn x86_swar_lane_info(tape: Words, row: U32) -> U32 {
     m
 }
 
+fn rv_same_blk_near(tape: Words, a: U32, b: U32) -> Bool {
+    if a == 0 || a >= b || b - a > 448 { return false; }
+    var s = a + 7;
+    while s < b {
+        let op = tape[s];
+        if op == OP_BLOCK || op == OP_EDGE || op == OP_BRANCH { return false; }
+        s = s + 7;
+    }
+    true
+}
+
+fn rv_bitnot_src(tape: Words, n: U32, not_op: U32) -> U32 {
+    if tape[n] != not_op { return 0; }
+    let l = unalias(tape, tape[n + 1]);
+    let r = unalias(tape, tape[n + 2]);
+    let mask = if not_op == 133 { U64_MAX } else { 4294967295u64 };
+    if tape[r] == OP_CONST && (constant_bits_at(tape, r) == mask || constant_bits_at(tape, r) == U64_MAX) { return l; }
+    if tape[l] == OP_CONST && (constant_bits_at(tape, l) == mask || constant_bits_at(tape, l) == U64_MAX) { return r; }
+    0u32
+}
+
+fn rv_bitnot_info(tape: Words, row: U32) -> U64 {
+    let op = tape[row];
+    if op != 113 && op != 114 && op != 115 && op != 131 && op != 132 && op != 133 { return 0u64; }
+    if narrow_int_type(tape[row + 6]) { return 0u64; }
+    let left = unalias(tape, tape[row + 1]);
+    let right = unalias(tape, tape[row + 2]);
+    if tape[left] == OP_CONST || tape[right] == OP_CONST { return 0u64; }
+    let not_op = if op >= 131 { 133u32 } else { 115u32 };
+    let r_inv = rv_bitnot_src(tape, right, not_op);
+    if r_inv != 0 && rv_same_blk_near(tape, right, row) { return u32_pair(left, r_inv); }
+    let l_inv = rv_bitnot_src(tape, left, not_op);
+    if l_inv != 0 && rv_same_blk_near(tape, left, row) { return u32_pair(right, l_inv); }
+    0u64
+}
+
 fn x86_swar_lane_active(tape: Words, row: U32, target: U32) -> Bool {
     (target & 3) == 1 && !debug_tape_preserved(tape) && x86_swar_lane_info(tape, row) != 0
 }
@@ -2144,13 +2180,17 @@ fn native_forward_consumer(tape: Words, pair: U64, bounds: U64, target: U32, mod
         return first_arg != 0 && tape[first_arg + 1] == row;
     }
     if cop == 4 {
-        if (target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64 && !debug_tape_preserved(tape) && freestanding_module(module) {
+        let is_x86_t = (target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64;
+        let is_rv_t = (target & TARGET_ARCH_MASK) == 3u32;
+        if (is_x86_t || is_rv_t) && !debug_tape_preserved(tape) && freestanding_module(module) {
             let raw = x86_raw_mem_op(tape, consumer, module);
             if raw != 0 {
                 let disp = x86_raw_disp_info(tape, consumer, module);
                 if disp != 0 { return (raw == RAW_LOAD32 || raw == RAW_LOAD64 || raw == RAW_ATOMIC_LOAD64_ACQUIRE) && u32_low(disp) == row; }
-                let idxp = x86_raw_idx_parts(tape, consumer, module);
-                if idxp != 0 { return (raw == RAW_LOAD32 || raw == RAW_LOAD64 || raw == RAW_ATOMIC_LOAD64_ACQUIRE) && u32_high(idxp) == row && u32_low(idxp) != row; }
+                if is_x86_t {
+                    let idxp = x86_raw_idx_parts(tape, consumer, module);
+                    if idxp != 0 { return (raw == RAW_LOAD32 || raw == RAW_LOAD64 || raw == RAW_ATOMIC_LOAD64_ACQUIRE) && u32_high(idxp) == row && u32_low(idxp) != row; }
+                }
             }
         }
         let first_arg = tape[consumer + 2];
@@ -4457,12 +4497,14 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
     let wasm = (target & 3) == 0;
     let preserved = debug_tape_preserved(tape);
     let x86_pat = (target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64 && !preserved;
+    let rv_pat = (target & TARGET_ARCH_MASK) == 3u32 && !preserved;
     let x86_raw = x86_pat && freestanding_module(module);
+    let rv_raw = rv_pat && freestanding_module(module);
     let stackify = wasm && !debug_tape_enabled(tape);
     let forward_native = !wasm && !preserved;
     let fast_x86 = (target & PLAN_TARGET_FAST_X86_BIT) != 0;
     let schedule = x86_schedule_enabled(tape, target, module);
-    if x86_pat && !fast_x86 {
+    if (x86_pat || rv_pat) && !fast_x86 {
         if x86_sroa_local_structs(tape, result_node) {
             canonicalize_nodes(tape, module, target);
         }
@@ -4514,14 +4556,14 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
                 continue;
             }
             var pat_src = 0u32;
-            if x86_pat && (op == 114 || op == 115 || op == 132 || op == 133 || op == 136 || op == 161) {
+            if (x86_pat || rv_pat) && (op == 114 || op == 115 || op == 132 || op == 133 || op == 136 || op == 161) {
                 if op == 114 || op == 115 || op == 132 || op == 133 {
                     let rot = x86_rotate_info(tape, row);
                     if rot != 0 { pat_src = u32_low(rot); }
                     else if op == 114 { pat_src = x86_bswap32_info(tape, row); }
                 } else if op == 136 {
                     pat_src = x86_ctz64_info(tape, row);
-                    if pat_src == 0 && (target & 35) == 33 { pat_src = x86_popcnt64_info(tape, row); }
+                    if pat_src == 0 && ((target & 35) == 33 || rv_pat) { pat_src = x86_popcnt64_info(tape, row); }
                     if pat_src == 0 { pat_src = x86_swar_lane_info(tape, row); }
                 } else {
                     pat_src = x86_u32_to_f64_info(tape, row);
@@ -4530,8 +4572,14 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
             if pat_src != 0 {
                 demand(tape, pat_src, row, block);
             } else {
-                demand(tape, tape[row + 1], row, block);
-                if binary_instruction(op) { demand(tape, tape[row + 2], row, block); }
+                let bn = if rv_pat { rv_bitnot_info(tape, row) } else { 0u64 };
+                if bn != 0u64 {
+                    demand(tape, u32_low(bn), row, block);
+                    demand(tape, u32_high(bn), row, block);
+                } else {
+                    demand(tape, tape[row + 1], row, block);
+                    if binary_instruction(op) { demand(tape, tape[row + 2], row, block); }
+                }
             }
             continue;
         }
@@ -4543,7 +4591,7 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
             }
         } else if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
             var folded_raw = false;
-            if op == OP_CALL && x86_raw {
+            if op == OP_CALL && (x86_raw || rv_raw) {
                 let raw = x86_raw_mem_op(tape, row, module);
                 if raw != 0 {
                     let disp = x86_raw_disp_info(tape, row, module);
@@ -4551,7 +4599,7 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
                         demand(tape, u32_low(disp), row, block);
                         if raw == RAW_STORE32 || raw == RAW_STORE64 { demand(tape, tape[tape[tape[row + 2] + 2] + 1], row, block); }
                         folded_raw = true;
-                    } else {
+                    } else if x86_raw {
                         let idxp = x86_raw_idx_parts(tape, row, module);
                         if idxp != 0 {
                             demand(tape, u32_low(idxp), row, block);
@@ -4607,7 +4655,7 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
     let mark_at = tape[5];
     var mark_home = 0u32;
     if control {
-        if (target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64 && !debug_tape_preserved(tape) && !fast_x86 {
+        if ((target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64 || (target & TARGET_ARCH_MASK) == 3u32) && !debug_tape_preserved(tape) && !fast_x86 {
             x86_assign_fixed_homes(tape, result_arity, locals, next, fast_x86);
             x86_coalesce_loop_phi_chains(tape, target);
         } else {
@@ -4727,14 +4775,14 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
             }
             if pending != end && pending_until == row { pending = end; }
             var pat_src = 0u32;
-            if x86_pat && (op == 114 || op == 115 || op == 132 || op == 133 || op == 136 || op == 161) {
+            if (x86_pat || rv_pat) && (op == 114 || op == 115 || op == 132 || op == 133 || op == 136 || op == 161) {
                 if op == 114 || op == 115 || op == 132 || op == 133 {
                     let rot = x86_rotate_info(tape, row);
                     if rot != 0 { pat_src = u32_low(rot); }
                     else if op == 114 { pat_src = x86_bswap32_info(tape, row); }
                 } else if op == 136 {
                     pat_src = x86_ctz64_info(tape, row);
-                    if pat_src == 0 && (target & 35) == 33 { pat_src = x86_popcnt64_info(tape, row); }
+                    if pat_src == 0 && ((target & 35) == 33 || rv_pat) { pat_src = x86_popcnt64_info(tape, row); }
                     if pat_src == 0 { pat_src = x86_swar_lane_info(tape, row); }
                 } else {
                     pat_src = x86_u32_to_f64_info(tape, row);
@@ -4743,10 +4791,18 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
             if pat_src != 0 {
                 available = release_local(tape, pat_src, row, next, available, arity);
             } else {
-                let left = tape[row + 1];
-                let right = tape[row + 2];
-                available = release_local(tape, left, row, next, available, arity);
-                if binary_instruction(op) && right != left { available = release_local(tape, right, row, next, available, arity); }
+                let bn = if rv_pat { rv_bitnot_info(tape, row) } else { 0u64 };
+                if bn != 0u64 {
+                    let b_keep = u32_low(bn);
+                    let b_inv = u32_high(bn);
+                    available = release_local(tape, b_keep, row, next, available, arity);
+                    if b_inv != b_keep { available = release_local(tape, b_inv, row, next, available, arity); }
+                } else {
+                    let left = tape[row + 1];
+                    let right = tape[row + 2];
+                    available = release_local(tape, left, row, next, available, arity);
+                    if binary_instruction(op) && right != left { available = release_local(tape, right, row, next, available, arity); }
+                }
             }
             if used != 0 {
                 let consumer = tape[row + 4];
@@ -4801,7 +4857,7 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
             if pending != end && pending_until == row { pending = end; }
             if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
                 var folded_raw = false;
-                if op == OP_CALL && x86_raw {
+                if op == OP_CALL && (x86_raw || rv_raw) {
                     let raw = x86_raw_mem_op(tape, row, module);
                     if raw != 0 {
                         let disp = x86_raw_disp_info(tape, row, module);
@@ -4812,7 +4868,7 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
                                 if varg != u32_low(disp) { available = release_local(tape, varg, row, next, available, arity); }
                             }
                             folded_raw = true;
-                        } else {
+                        } else if x86_raw {
                             let idxp = x86_raw_idx_parts(tape, row, module);
                             if idxp != 0 {
                                 let rb = u32_low(idxp);
