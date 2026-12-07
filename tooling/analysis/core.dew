@@ -2,6 +2,11 @@
 // Compiled with -Dtarget=wasm32-js so JS/LSP layers call directly into natural JS objects.
 
 type Words = Ref<Array<U32>>;
+type Toks = Ref<Array<U64>>;
+
+fn ls_pack_tok(s: U32, e: U32, kind: U32) -> U64 {
+    u32_pair(s, (kind << 28u32) | (e & 268435455u32))
+}
 
 struct Cursor {
     file_idx: U32
@@ -51,9 +56,9 @@ struct SignatureResult {
 // 13=block_comment, 14=reserved_import, 15=builtin_fn
 
 // Declaration kinds (10 words per decl row):
-// [0] file_idx, [1] kind (1=fn, 2=struct, 3=enum, 4=type, 5=extern_fn, 6=test, 7=field, 8=variant, 9=extern_block),
+// [0] file_idx, [1] kind (1=fn, 2=struct, 3=enum, 4=type, 5=extern_fn, 6=test/bench, 7=field, 8=variant, 9=extern_block, 10=const, 11=static),
 // [2] name_start, [3] name_end, [4] sig_start, [5] sig_end,
-// [6] body_start, [7] body_end, [8] flags (bit0=pub, bit1=mut, bit2=recursive, bit3=export, bit4=prelude),
+// [6] body_start, [7] body_end, [8] flags (bit0=pub, bit1=mut, bit2=recursive, bit3=export, bit4=generic, bit5=freestanding, bit6=unsafe, bit7=opaque),
 // [9] parent_decl (1-based decl index + 1 for field/variant, or 0 for top-level)
 
 // Binding rows (10 words per binding):
@@ -87,19 +92,21 @@ fn ls_span_eq(src: String, a0: U32, a1: U32, b0: U32, b1: U32) -> Bool {
     let n = a1 - a0;
     if n != b1 - b0 { return false; }
     if a0 == b0 { return true; }
+    if a1 > src.len || b1 > src.len { return false; }
     var i = 0u32;
     while i < n {
-        if ls_byte(src, a0 + i) != ls_byte(src, b0 + i) { return false; }
+        if src[a0 + i] != src[b0 + i] { return false; }
         i = i + 1;
     }
     true
 }
 
 fn ls_span_is(src: String, first: U32, stop: U32, lit: String) -> Bool {
-    if stop - first != lit.len { return false; }
+    let n = lit.len;
+    if stop - first != n || stop > src.len { return false; }
     var i = 0u32;
-    while i < lit.len {
-        if ls_byte(src, first + i) != u32_from_u8(lit[i]) { return false; }
+    while i < n {
+        if src[first + i] != lit[i] { return false; }
         i = i + 1;
     }
     true
@@ -108,10 +115,10 @@ fn ls_span_is(src: String, first: U32, stop: U32, lit: String) -> Bool {
 fn ls_span_prefix(src: String, first: U32, stop: U32, p0: U32, p1: U32) -> Bool {
     let plen = p1 - p0;
     if plen == 0 { return true; }
-    if stop - first < plen { return false; }
+    if stop - first < plen || first + plen > src.len || p1 > src.len { return false; }
     var i = 0u32;
     while i < plen {
-        if (ls_byte(src, first + i) | 32u32) != (ls_byte(src, p0 + i) | 32u32) { return false; }
+        if (u32_from_u8(src[first + i]) | 32u32) != (u32_from_u8(src[p0 + i]) | 32u32) { return false; }
         i = i + 1;
     }
     true
@@ -120,7 +127,7 @@ fn ls_span_prefix(src: String, first: U32, stop: U32, p0: U32, p1: U32) -> Bool 
 // --- Exact UTF-8 byte offset <-> (0-based line, UTF-16 column) conversion ---
 
 fn ls_utf8_step(src: String, at: U32, limit: U32) -> U64 {
-    let b = ls_byte(src, at);
+    let b = if at < src.len { u32_from_u8(src[at]) } else { 0u32 };
     if b < 128 { return u32_pair(1, 1); }
     if b >= 194 && b <= 223 && at + 1 < limit { return u32_pair(2, 1); }
     if b >= 224 && b <= 239 && at + 2 < limit { return u32_pair(3, 1); }
@@ -130,18 +137,16 @@ fn ls_utf8_step(src: String, at: U32, limit: U32) -> U64 {
 
 fn ls_build_line_starts(src: String, file_start: U32, file_end: U32, out_starts: Words) -> Unit {
     out_starts.push(file_start);
+    let lim = if file_end <= src.len { file_end } else { src.len };
     var pos = file_start;
-    while pos < file_end {
-        let ch = ls_byte(src, pos);
-        if ch == 13 {
-            pos = pos + 1;
-            if pos < file_end && ls_byte(src, pos) == 10 { pos = pos + 1; }
+    while pos < lim {
+        let ch = src[pos];
+        pos = pos + 1;
+        if ch == 10u8 {
             out_starts.push(pos);
-        } else if ch == 10 {
-            pos = pos + 1;
+        } else if ch == 13u8 {
+            if pos < lim && src[pos] == 10u8 { pos = pos + 1; }
             out_starts.push(pos);
-        } else {
-            pos = pos + 1;
         }
     }
 }
@@ -282,84 +287,255 @@ fn ls_file_for_offset(file_starts: Words, file_ends: Words, offset: U32) -> U32 
 }
 
 // --- Keyword, type, and built-in classifiers (matching self_host/ + docs/dew-syntax.md) ---
+// Dispatched by first byte + length for O(1) average classification (1-3 checks instead of ~220).
 
 fn ls_is_keyword(src: String, s: U32, e: U32) -> Bool {
     let n = e - s;
-    if n < 2 || n > 12 { return false; }
-    ls_span_is(src, s, e, "fn") || ls_span_is(src, s, e, "if") || ls_span_is(src, s, e, "in") ||
-        ls_span_is(src, s, e, "is") || ls_span_is(src, s, e, "pub") || ls_span_is(src, s, e, "mut") ||
-        ls_span_is(src, s, e, "let") || ls_span_is(src, s, e, "var") || ls_span_is(src, s, e, "for") ||
-        ls_span_is(src, s, e, "ref") || ls_span_is(src, s, e, "else") || ls_span_is(src, s, e, "enum") ||
-        ls_span_is(src, s, e, "type") || ls_span_is(src, s, e, "true") || ls_span_is(src, s, e, "null") ||
-        ls_span_is(src, s, e, "impl") || ls_span_is(src, s, e, "root") || ls_span_is(src, s, e, "match") ||
-        ls_span_is(src, s, e, "while") || ls_span_is(src, s, e, "break") || ls_span_is(src, s, e, "false") ||
-        ls_span_is(src, s, e, "const") || ls_span_is(src, s, e, "guard") || ls_span_is(src, s, e, "panic") ||
-        ls_span_is(src, s, e, "return") || ls_span_is(src, s, e, "struct") ||
-        ls_span_is(src, s, e, "extern") || ls_span_is(src, s, e, "export") || ls_span_is(src, s, e, "native") ||
-        ls_span_is(src, s, e, "record") || ls_span_is(src, s, e, "opaque") ||
-        ls_span_is(src, s, e, "continue") || ls_span_is(src, s, e, "callback") ||
-        ls_span_is(src, s, e, "recursive")
+    if n < 2 || n > 9 { return false; }
+    let c0 = ls_byte(src, s);
+    match c0 {
+        98u32 => n == 5 && ls_span_is(src, s, e, "break"); // 'b'
+        99u32 => (n == 5 && ls_span_is(src, s, e, "const")) ||
+                 (n == 8 && (ls_span_is(src, s, e, "continue") || ls_span_is(src, s, e, "callback"))); // 'c'
+        101u32 => (n == 4 && (ls_span_is(src, s, e, "else") || ls_span_is(src, s, e, "enum"))) ||
+                  (n == 6 && (ls_span_is(src, s, e, "extern") || ls_span_is(src, s, e, "export"))); // 'e'
+        102u32 => (n == 2 && ls_span_is(src, s, e, "fn")) ||
+                  (n == 3 && ls_span_is(src, s, e, "for")) ||
+                  (n == 5 && ls_span_is(src, s, e, "false")); // 'f'
+        103u32 => n == 5 && ls_span_is(src, s, e, "guard"); // 'g'
+        105u32 => (n == 2 && (ls_span_is(src, s, e, "if") || ls_span_is(src, s, e, "in") || ls_span_is(src, s, e, "is"))) ||
+                  (n == 4 && ls_span_is(src, s, e, "impl")); // 'i'
+        108u32 => n == 3 && ls_span_is(src, s, e, "let"); // 'l'
+        109u32 => (n == 3 && ls_span_is(src, s, e, "mut")) ||
+                  (n == 5 && ls_span_is(src, s, e, "match")); // 'm'
+        110u32 => (n == 4 && ls_span_is(src, s, e, "null")) ||
+                  (n == 6 && ls_span_is(src, s, e, "native")); // 'n'
+        111u32 => n == 6 && ls_span_is(src, s, e, "opaque"); // 'o'
+        112u32 => (n == 3 && ls_span_is(src, s, e, "pub")) ||
+                  (n == 5 && ls_span_is(src, s, e, "panic")); // 'p'
+        114u32 => (n == 3 && ls_span_is(src, s, e, "ref")) ||
+                  (n == 4 && ls_span_is(src, s, e, "root")) ||
+                  (n == 6 && (ls_span_is(src, s, e, "return") || ls_span_is(src, s, e, "record"))) ||
+                  (n == 9 && ls_span_is(src, s, e, "recursive")); // 'r'
+        115u32 => n == 6 && (ls_span_is(src, s, e, "struct") || ls_span_is(src, s, e, "static")); // 's'
+        116u32 => n == 4 && (ls_span_is(src, s, e, "type") || ls_span_is(src, s, e, "true")); // 't'
+        117u32 => n == 6 && (ls_span_is(src, s, e, "unsafe") || ls_span_is(src, s, e, "uninit")); // 'u'
+        118u32 => n == 3 && ls_span_is(src, s, e, "var"); // 'v'
+        119u32 => n == 5 && ls_span_is(src, s, e, "while"); // 'w'
+        122u32 => n == 6 && ls_span_is(src, s, e, "zeroed"); // 'z'
+        _ => false;
+    }
 }
 
 fn ls_is_scalar_or_builtin_type(src: String, s: U32, e: U32) -> Bool {
     let n = e - s;
     if n < 2 || n > 6 { return false; }
-    ls_span_is(src, s, e, "U8") || ls_span_is(src, s, e, "u8") ||
-        ls_span_is(src, s, e, "I32") || ls_span_is(src, s, e, "i32") ||
-        ls_span_is(src, s, e, "U32") || ls_span_is(src, s, e, "u32") ||
-        ls_span_is(src, s, e, "I64") || ls_span_is(src, s, e, "i64") ||
-        ls_span_is(src, s, e, "U64") || ls_span_is(src, s, e, "u64") ||
-        ls_span_is(src, s, e, "F32") || ls_span_is(src, s, e, "f32") ||
-        ls_span_is(src, s, e, "F64") || ls_span_is(src, s, e, "f64") ||
-        ls_span_is(src, s, e, "Bool") || ls_span_is(src, s, e, "bool") ||
-        ls_span_is(src, s, e, "Unit") || ls_span_is(src, s, e, "String") || ls_span_is(src, s, e, "string") ||
-        ls_span_is(src, s, e, "Array") || ls_span_is(src, s, e, "Ref") ||
-        ls_span_is(src, s, e, "V128") || ls_span_is(src, s, e, "v128") ||
-        ls_span_is(src, s, e, "I8x16") || ls_span_is(src, s, e, "i8x16") ||
-        ls_span_is(src, s, e, "U8x16") || ls_span_is(src, s, e, "u8x16") ||
-        ls_span_is(src, s, e, "I16x8") || ls_span_is(src, s, e, "i16x8") ||
-        ls_span_is(src, s, e, "U16x8") || ls_span_is(src, s, e, "u16x8") ||
-        ls_span_is(src, s, e, "I32x4") || ls_span_is(src, s, e, "i32x4") ||
-        ls_span_is(src, s, e, "U32x4") || ls_span_is(src, s, e, "u32x4") ||
-        ls_span_is(src, s, e, "I64x2") || ls_span_is(src, s, e, "i64x2") ||
-        ls_span_is(src, s, e, "U64x2") || ls_span_is(src, s, e, "u64x2") ||
-        ls_span_is(src, s, e, "F16x8") || ls_span_is(src, s, e, "f16x8") ||
-        ls_span_is(src, s, e, "F32x4") || ls_span_is(src, s, e, "f32x4") ||
-        ls_span_is(src, s, e, "F64x2") || ls_span_is(src, s, e, "f64x2")
+    let c0 = ls_byte(src, s);
+    match c0 {
+        65u32 => n == 5 && ls_span_is(src, s, e, "Array"); // 'A'
+        66u32 => n == 4 && ls_span_is(src, s, e, "Bool"); // 'B'
+        70u32 => (n == 3 && (ls_span_is(src, s, e, "F32") || ls_span_is(src, s, e, "F64"))) ||
+                 (n == 5 && (ls_span_is(src, s, e, "F16x8") || ls_span_is(src, s, e, "F32x4") ||
+                             ls_span_is(src, s, e, "F64x2") || ls_span_is(src, s, e, "F64x4"))); // 'F'
+        73u32 => (n == 2 && ls_span_is(src, s, e, "I8")) ||
+                 (n == 3 && (ls_span_is(src, s, e, "I16") || ls_span_is(src, s, e, "I32") || ls_span_is(src, s, e, "I64"))) ||
+                 (n == 5 && (ls_span_is(src, s, e, "ISize") || ls_span_is(src, s, e, "I8x16") ||
+                             ls_span_is(src, s, e, "I16x8") || ls_span_is(src, s, e, "I32x4") ||
+                             ls_span_is(src, s, e, "I32x8") || ls_span_is(src, s, e, "I64x2"))); // 'I'
+        82u32 => n == 3 && ls_span_is(src, s, e, "Ref"); // 'R'
+        83u32 => n == 6 && ls_span_is(src, s, e, "String"); // 'S'
+        85u32 => (n == 2 && ls_span_is(src, s, e, "U8")) ||
+                 (n == 3 && (ls_span_is(src, s, e, "U16") || ls_span_is(src, s, e, "U32") || ls_span_is(src, s, e, "U64"))) ||
+                 (n == 4 && ls_span_is(src, s, e, "Unit")) ||
+                 (n == 5 && (ls_span_is(src, s, e, "USize") || ls_span_is(src, s, e, "U8x16") ||
+                             ls_span_is(src, s, e, "U8x32") || ls_span_is(src, s, e, "U16x8") ||
+                             ls_span_is(src, s, e, "U32x4") || ls_span_is(src, s, e, "U32x8") ||
+                             ls_span_is(src, s, e, "U64x2") || ls_span_is(src, s, e, "U64x4"))); // 'U'
+        86u32 => n == 4 && ls_span_is(src, s, e, "V128"); // 'V'
+        98u32 => n == 4 && ls_span_is(src, s, e, "bool"); // 'b'
+        102u32 => (n == 3 && (ls_span_is(src, s, e, "f32") || ls_span_is(src, s, e, "f64"))) ||
+                  (n == 5 && (ls_span_is(src, s, e, "f16x8") || ls_span_is(src, s, e, "f32x4") ||
+                              ls_span_is(src, s, e, "f64x2") || ls_span_is(src, s, e, "f64x4"))); // 'f'
+        105u32 => (n == 2 && ls_span_is(src, s, e, "i8")) ||
+                  (n == 3 && (ls_span_is(src, s, e, "i16") || ls_span_is(src, s, e, "i32") || ls_span_is(src, s, e, "i64"))) ||
+                  (n == 5 && (ls_span_is(src, s, e, "isize") || ls_span_is(src, s, e, "i8x16") ||
+                              ls_span_is(src, s, e, "i16x8") || ls_span_is(src, s, e, "i32x4") ||
+                              ls_span_is(src, s, e, "i32x8") || ls_span_is(src, s, e, "i64x2"))); // 'i'
+        115u32 => n == 6 && ls_span_is(src, s, e, "string"); // 's'
+        117u32 => (n == 2 && ls_span_is(src, s, e, "u8")) ||
+                  (n == 3 && (ls_span_is(src, s, e, "u16") || ls_span_is(src, s, e, "u32") || ls_span_is(src, s, e, "u64"))) ||
+                  (n == 5 && (ls_span_is(src, s, e, "usize") || ls_span_is(src, s, e, "u8x16") ||
+                              ls_span_is(src, s, e, "u8x32") || ls_span_is(src, s, e, "u16x8") ||
+                              ls_span_is(src, s, e, "u32x4") || ls_span_is(src, s, e, "u32x8") ||
+                              ls_span_is(src, s, e, "u64x2") || ls_span_is(src, s, e, "u64x4"))); // 'u'
+        118u32 => n == 4 && ls_span_is(src, s, e, "v128"); // 'v'
+        _ => false;
+    }
 }
 
 fn ls_is_unsupported_scalar(src: String, s: U32, e: U32) -> Bool {
-    ls_span_is(src, s, e, "I16") || ls_span_is(src, s, e, "U16") ||
-        ls_span_is(src, s, e, "i16") || ls_span_is(src, s, e, "I8") ||
-        ls_span_is(src, s, e, "i8") || ls_span_is(src, s, e, "F16") || ls_span_is(src, s, e, "f16")
+    let n = e - s;
+    if n == 3 {
+        let c0 = ls_byte(src, s);
+        return (c0 == 70 || c0 == 102) && ls_byte(src, s + 1) == 49 && ls_byte(src, s + 2) == 54; // F16/f16
+    }
+    if n == 4 {
+        let c0 = ls_byte(src, s);
+        if c0 == 73 || c0 == 105 || c0 == 85 || c0 == 117 {
+            return ls_byte(src, s + 1) == 49 && ls_byte(src, s + 2) == 50 && ls_byte(src, s + 3) == 56; // I128/i128/U128/u128
+        }
+    }
+    false
+}
+
+fn ls_is_conv_builtin(src: String, s: U32, e: U32) -> Bool {
+    let n = e - s;
+    if n < 11 || n > 21 { return false; }
+    let c0 = ls_byte(src, s);
+    if c0 == 117 {
+        // Quick reject: byte 1 must be '8', '1', '3', '6', or 's'
+        let c1 = ls_byte(src, s + 1);
+        if c1 != 56 && c1 != 49 && c1 != 51 && c1 != 54 && c1 != 115 { return false; }
+        return ls_span_is(src, s, e, "u32_from_u8") || ls_span_is(src, s, e, "u32_from_u16") ||
+            ls_span_is(src, s, e, "u64_from_u8") || ls_span_is(src, s, e, "u64_from_u16") ||
+            ls_span_is(src, s, e, "u64_from_u32") || ls_span_is(src, s, e, "u64_from_usize") ||
+            ls_span_is(src, s, e, "usize_from_u8") || ls_span_is(src, s, e, "usize_from_u16") ||
+            ls_span_is(src, s, e, "usize_from_u32") || ls_span_is(src, s, e, "usize_from_u64") ||
+            ls_span_is(src, s, e, "usize_from_u64_trunc") || ls_span_is(src, s, e, "u32_from_usize") ||
+            ls_span_is(src, s, e, "u32_from_usize_trunc") || ls_span_is(src, s, e, "u8_from_u32_trunc") ||
+            ls_span_is(src, s, e, "u16_from_u32_trunc") || ls_span_is(src, s, e, "u8_from_usize_trunc") ||
+            ls_span_is(src, s, e, "u16_from_usize_trunc") || ls_span_is(src, s, e, "u32_from_u64_trunc") ||
+            ls_span_is(src, s, e, "u32_from_i32_bits") || ls_span_is(src, s, e, "u64_from_i64_bits") ||
+            ls_span_is(src, s, e, "usize_from_isize_bits") || ls_span_is(src, s, e, "u8_from_i8_bits") ||
+            ls_span_is(src, s, e, "u16_from_i16_bits");
+    }
+    if c0 == 105 {
+        let c1 = ls_byte(src, s + 1);
+        if c1 != 56 && c1 != 49 && c1 != 51 && c1 != 54 && c1 != 115 { return false; }
+        return ls_span_is(src, s, e, "i32_from_i8") || ls_span_is(src, s, e, "i32_from_i16") ||
+            ls_span_is(src, s, e, "i32_from_u8") || ls_span_is(src, s, e, "i32_from_u16") ||
+            ls_span_is(src, s, e, "i64_from_i8") || ls_span_is(src, s, e, "i64_from_i16") ||
+            ls_span_is(src, s, e, "i64_from_i32") || ls_span_is(src, s, e, "i64_from_isize") ||
+            ls_span_is(src, s, e, "isize_from_i8") || ls_span_is(src, s, e, "isize_from_i16") ||
+            ls_span_is(src, s, e, "isize_from_i32") || ls_span_is(src, s, e, "isize_from_i64") ||
+            ls_span_is(src, s, e, "isize_from_i64_trunc") || ls_span_is(src, s, e, "i32_from_isize") ||
+            ls_span_is(src, s, e, "i32_from_isize_trunc") || ls_span_is(src, s, e, "i8_from_i32_trunc") ||
+            ls_span_is(src, s, e, "i16_from_i32_trunc") || ls_span_is(src, s, e, "i32_from_i64_trunc") ||
+            ls_span_is(src, s, e, "i32_from_u32_bits") || ls_span_is(src, s, e, "i64_from_u64_bits") ||
+            ls_span_is(src, s, e, "isize_from_usize_bits") || ls_span_is(src, s, e, "i8_from_u8_bits") ||
+            ls_span_is(src, s, e, "i16_from_u16_bits");
+    }
+    false
 }
 
 fn ls_is_builtin_fn(src: String, s: U32, e: U32) -> Bool {
     let n = e - s;
-    if n < 4 || n > 15 { return false; }
-    ls_span_is(src, s, e, "assert") || ls_span_is(src, s, e, "black_box") || ls_span_is(src, s, e, "depth") ||
-        ls_span_is(src, s, e, "signed_less") || ls_span_is(src, s, e, "u32_pair") ||
-        ls_span_is(src, s, e, "u32_low") || ls_span_is(src, s, e, "u32_high") ||
-        ls_span_is(src, s, e, "u32_from_u8") || ls_span_is(src, s, e, "array") ||
-        ls_span_is(src, s, e, "array_get") || ls_span_is(src, s, e, "array_set") ||
-        ls_span_is(src, s, e, "array_push") || ls_span_is(src, s, e, "array_length") ||
-        ls_span_is(src, s, e, "array_ref") || ls_span_is(src, s, e, "ref_get") ||
-        ls_span_is(src, s, e, "ref_set") || ls_span_is(src, s, e, "simd_v128") ||
-        ls_span_is(src, s, e, "simd_u32x4") || ls_span_is(src, s, e, "simd_splat") ||
-        ls_span_is(src, s, e, "simd_extract") || ls_span_is(src, s, e, "simd_replace") ||
-        ls_span_is(src, s, e, "simd_add") || ls_span_is(src, s, e, "simd_sub") ||
-        ls_span_is(src, s, e, "simd_mul") || ls_span_is(src, s, e, "simd_div") ||
-        ls_span_is(src, s, e, "simd_sum") || ls_span_is(src, s, e, "simd_and") ||
-        ls_span_is(src, s, e, "simd_or") || ls_span_is(src, s, e, "simd_xor") ||
-        ls_span_is(src, s, e, "reinterpret")
+    if n < 5 || n > 23 { return false; }
+    let c0 = ls_byte(src, s);
+    match c0 {
+        97u32 => { // 'a'
+            let c1 = ls_byte(src, s + 1);
+            if c1 == 116 { // atomic_*
+                return ls_span_is(src, s, e, "atomic_load") || ls_span_is(src, s, e, "atomic_store") ||
+                    ls_span_is(src, s, e, "atomic_xchg") || ls_span_is(src, s, e, "atomic_cas") ||
+                    ls_span_is(src, s, e, "atomic_fetch_add") || ls_span_is(src, s, e, "atomic_fetch_sub") ||
+                    ls_span_is(src, s, e, "atomic_fetch_and") || ls_span_is(src, s, e, "atomic_fetch_or") ||
+                    ls_span_is(src, s, e, "atomic_fetch_xor");
+            }
+            if c1 == 114 { // array*
+                return ls_span_is(src, s, e, "array") || ls_span_is(src, s, e, "array_get") ||
+                    ls_span_is(src, s, e, "array_set") || ls_span_is(src, s, e, "array_push") ||
+                    ls_span_is(src, s, e, "array_length") || ls_span_is(src, s, e, "array_ref");
+            }
+            ls_span_is(src, s, e, "assert") || ls_span_is(src, s, e, "alignof") ||
+                ls_span_is(src, s, e, "addr_of") || ls_span_is(src, s, e, "addr_of_mut")
+        };
+        98u32 => n == 9 && ls_span_is(src, s, e, "black_box"); // 'b'
+        99u32 => ls_span_is(src, s, e, "cpu_pause") || ls_span_is(src, s, e, "cpu_halt") ||
+                 ls_span_is(src, s, e, "compiler_fence"); // 'c'
+        100u32 => n == 5 && ls_span_is(src, s, e, "depth"); // 'd'
+        102u32 => ls_span_is(src, s, e, "fn_ptr") || ls_span_is(src, s, e, "fn_ptr_address") ||
+                  ls_span_is(src, s, e, "fn_ptr_from_addr") || ls_span_is(src, s, e, "field_alignof") ||
+                  ls_span_is(src, s, e, "f32_sqrt") || ls_span_is(src, s, e, "f64_sqrt"); // 'f'
+        105u32 => ls_is_conv_builtin(src, s, e) || ls_span_is(src, s, e, "invlpg") ||
+                  ls_span_is(src, s, e, "irq_disable") || ls_span_is(src, s, e, "irq_enable"); // 'i'
+        109u32 => n == 12 && ls_span_is(src, s, e, "memory_fence"); // 'm'
+        111u32 => n == 8 && ls_span_is(src, s, e, "offsetof"); // 'o'
+        112u32 => { // 'p'
+            let c1 = ls_byte(src, s + 1);
+            if c1 == 111 { // port_*
+                return ls_span_is(src, s, e, "port_in8") || ls_span_is(src, s, e, "port_in16") ||
+                    ls_span_is(src, s, e, "port_in32") || ls_span_is(src, s, e, "port_out8") ||
+                    ls_span_is(src, s, e, "port_out16") || ls_span_is(src, s, e, "port_out32");
+            }
+            if c1 == 97 { // packed_* / paddingof
+                return ls_span_is(src, s, e, "paddingof") ||
+                    ls_span_is(src, s, e, "packed_get_u8") || ls_span_is(src, s, e, "packed_get_u32") ||
+                    ls_span_is(src, s, e, "packed_get_u64") || ls_span_is(src, s, e, "packed_set_u8") ||
+                    ls_span_is(src, s, e, "packed_set_u32") || ls_span_is(src, s, e, "packed_set_u64");
+            }
+            false
+        };
+        114u32 => { // 'r'
+            let c1 = ls_byte(src, s + 1);
+            if c1 == 97 { // raw_*
+                return ls_span_is(src, s, e, "raw_read") || ls_span_is(src, s, e, "raw_write") ||
+                    ls_span_is(src, s, e, "raw_read_unaligned") || ls_span_is(src, s, e, "raw_write_unaligned") ||
+                    ls_span_is(src, s, e, "raw_read_volatile") || ls_span_is(src, s, e, "raw_write_volatile") ||
+                    ls_span_is(src, s, e, "raw_mem_copy") || ls_span_is(src, s, e, "raw_mem_move") ||
+                    ls_span_is(src, s, e, "raw_mem_set");
+            }
+            ls_span_is(src, s, e, "ref_get") || ls_span_is(src, s, e, "ref_set") ||
+                ls_span_is(src, s, e, "reinterpret") || ls_span_is(src, s, e, "read_cr2") ||
+                ls_span_is(src, s, e, "read_cr3") || ls_span_is(src, s, e, "rdmsr")
+        };
+        115u32 => { // 's'
+            let c1 = ls_byte(src, s + 1);
+            if c1 == 105 && n >= 7 && ls_byte(src, s + 2) == 109 && ls_byte(src, s + 3) == 100 && ls_byte(src, s + 4) == 95 { // simd_*
+                return ls_span_is(src, s, e, "simd_v128") || ls_span_is(src, s, e, "simd_u32x4") ||
+                    ls_span_is(src, s, e, "simd_splat") || ls_span_is(src, s, e, "simd_extract") ||
+                    ls_span_is(src, s, e, "simd_replace") || ls_span_is(src, s, e, "simd_add") ||
+                    ls_span_is(src, s, e, "simd_sub") || ls_span_is(src, s, e, "simd_mul") ||
+                    ls_span_is(src, s, e, "simd_div") || ls_span_is(src, s, e, "simd_sum") ||
+                    ls_span_is(src, s, e, "simd_and") || ls_span_is(src, s, e, "simd_or") ||
+                    ls_span_is(src, s, e, "simd_xor") || ls_span_is(src, s, e, "simd_andnot") ||
+                    ls_span_is(src, s, e, "simd_cmpeq") || ls_span_is(src, s, e, "simd_lt") ||
+                    ls_span_is(src, s, e, "simd_le") || ls_span_is(src, s, e, "simd_movemask") ||
+                    ls_span_is(src, s, e, "simd_sqrt") || ls_span_is(src, s, e, "simd_shl") ||
+                    ls_span_is(src, s, e, "simd_shr") || ls_span_is(src, s, e, "simd_rotl") ||
+                    ls_span_is(src, s, e, "simd_load_f64x4") || ls_span_is(src, s, e, "simd_load_u32x8") ||
+                    ls_span_is(src, s, e, "simd_load_u64x4") || ls_span_is(src, s, e, "simd_load_u8x32") ||
+                    ls_span_is(src, s, e, "simd_store_f64x4") || ls_span_is(src, s, e, "simd_store_u32x8") ||
+                    ls_span_is(src, s, e, "simd_store_u64x4");
+            }
+            ls_span_is(src, s, e, "sizeof") || ls_span_is(src, s, e, "strideof") || ls_span_is(src, s, e, "signed_less")
+        };
+        116u32 => ls_span_is(src, s, e, "target_pointer_width") || ls_span_is(src, s, e, "target_is_little_endian"); // 't'
+        117u32 => ls_is_conv_builtin(src, s, e) || ls_span_is(src, s, e, "u32_pair") ||
+                  ls_span_is(src, s, e, "u32_low") || ls_span_is(src, s, e, "u32_high"); // 'u'
+        119u32 => ls_span_is(src, s, e, "write_cr3") || ls_span_is(src, s, e, "wrmsr"); // 'w'
+        _ => false;
+    }
 }
 
 fn ls_valid_num_suffix(src: String, s: U32, e: U32, is_float: Bool) -> Bool {
-    if s == e { return true; }
-    if ls_span_is(src, s, e, "f32") || ls_span_is(src, s, e, "f64") { return true; }
+    let n = e - s;
+    if n == 0 { return true; }
+    if n > 5 { return false; }
+    let c0 = ls_byte(src, s);
+    if c0 == 102 { return n == 3 && (ls_span_is(src, s, e, "f32") || ls_span_is(src, s, e, "f64")); }
     if is_float { return false; }
-    ls_span_is(src, s, e, "u8") || ls_span_is(src, s, e, "i32") || ls_span_is(src, s, e, "u32") ||
-        ls_span_is(src, s, e, "i64") || ls_span_is(src, s, e, "u64") || ls_span_is(src, s, e, "U")
+    if c0 == 117 {
+        return (n == 2 && ls_span_is(src, s, e, "u8")) ||
+            (n == 3 && (ls_span_is(src, s, e, "u16") || ls_span_is(src, s, e, "u32") || ls_span_is(src, s, e, "u64"))) ||
+            (n == 5 && ls_span_is(src, s, e, "usize"));
+    }
+    if c0 == 105 {
+        return (n == 2 && ls_span_is(src, s, e, "i8")) ||
+            (n == 3 && (ls_span_is(src, s, e, "i16") || ls_span_is(src, s, e, "i32") || ls_span_is(src, s, e, "i64"))) ||
+            (n == 5 && ls_span_is(src, s, e, "isize"));
+    }
+    n == 1 && c0 == 85
 }
 
 // Diagnostic row (6 words): [file_idx, start, end, severity (1=err, 2=warn), code, extra]
@@ -381,30 +557,37 @@ fn ls_pair_op(a: U32, b: U32) -> Bool {
     (a == 58 || a == 38 || a == 124 || a == 42) && b == a // :: && || **
 }
 
-// Lex one file range [fstart, fend) into flat token table (3 words per token).
-fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words, diags: Words) -> Unit {
+// Lex one file range [fstart, fend) into flat 1-word U64 token table:
+// low32 = start, high32 = (kind << 28) | (end & 0x0fffffff).
+fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Toks, diags: Words) -> Unit {
+    let lim = if fend <= src.len { fend } else { src.len };
     var pos = fstart;
-    while pos < fend {
-        let ch = ls_byte(src, pos);
-        if ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+    while pos < lim {
+        let b0 = src[pos];
+        if b0 == 32u8 || b0 == 9u8 || b0 == 10u8 || b0 == 13u8 {
             pos = pos + 1;
+            while pos < lim {
+                let ws = src[pos];
+                if ws == 32u8 || ws == 9u8 || ws == 10u8 || ws == 13u8 { pos = pos + 1; } else { break; }
+            }
             continue;
         }
+        let ch = u32_from_u8(b0);
         // Line comment //
-        if ch == 47 && pos + 1 < fend && ls_byte(src, pos + 1) == 47 {
+        if ch == 47 && pos + 1 < lim && src[pos + 1] == 47u8 {
             let start = pos;
             pos = pos + 2;
-            while pos < fend && !ls_is_newline(ls_byte(src, pos)) { pos = pos + 1; }
-            tokens.push(start); tokens.push(pos); tokens.push(7);
+            while pos < lim && src[pos] != 10u8 && src[pos] != 13u8 { pos = pos + 1; }
+            tokens.push(ls_pack_tok(start, pos, 7));
             continue;
         }
         // Block comment /* ... */
-        if ch == 47 && pos + 1 < fend && ls_byte(src, pos + 1) == 42 {
+        if ch == 47 && pos + 1 < lim && src[pos + 1] == 42u8 {
             let start = pos;
             pos = pos + 2;
             var closed = false;
-            while pos + 1 < fend {
-                if ls_byte(src, pos) == 42 && ls_byte(src, pos + 1) == 47 {
+            while pos + 1 < lim {
+                if src[pos] == 42u8 && src[pos + 1] == 47u8 {
                     pos = pos + 2;
                     closed = true;
                     break;
@@ -412,11 +595,11 @@ fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words
                 pos = pos + 1;
             }
             if !closed {
-                pos = fend;
+                pos = lim;
                 ls_add_diag(diags, file_idx, start, pos, 1, 4); // E004: unterminated block comment
-                tokens.push(start); tokens.push(pos); tokens.push(13);
+                tokens.push(ls_pack_tok(start, pos, 13));
             } else {
-                tokens.push(start); tokens.push(pos); tokens.push(7);
+                tokens.push(ls_pack_tok(start, pos, 7));
             }
             continue;
         }
@@ -425,30 +608,30 @@ fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words
             let start = pos;
             pos = pos + 1;
             var closed = false;
-            while pos < fend {
-                let c = ls_byte(src, pos);
+            while pos < lim {
+                let c = u32_from_u8(src[pos]);
                 if c == 39 { pos = pos + 1; closed = true; break; }
-                if ls_is_newline(c) { break; }
+                if c == 10 || c == 13 { break; }
                 if c == 92 {
                     let esc_at = pos;
                     pos = pos + 1;
-                    if pos >= fend || ls_is_newline(ls_byte(src, pos)) {
+                    if pos >= lim || src[pos] == 10u8 || src[pos] == 13u8 {
                         ls_add_diag(diags, file_idx, esc_at, pos, 1, 2);
                         break;
                     }
-                    let e = ls_byte(src, pos);
+                    let e = u32_from_u8(src[pos]);
                     if e == 120 {
-                        if pos + 2 < fend && ls_is_hex(ls_byte(src, pos + 1)) && ls_is_hex(ls_byte(src, pos + 2)) {
+                        if pos + 2 < lim && ls_is_hex(u32_from_u8(src[pos + 1])) && ls_is_hex(u32_from_u8(src[pos + 2])) {
                             pos = pos + 3;
                         } else {
                             pos = pos + 1;
                             ls_add_diag(diags, file_idx, esc_at, pos, 1, 2);
                         }
-                    } else if e == 117 && pos + 1 < fend && ls_byte(src, pos + 1) == 123 {
+                    } else if e == 117 && pos + 1 < lim && src[pos + 1] == 123u8 {
                         pos = pos + 2;
                         var hdigits = 0u32;
-                        while pos < fend && ls_is_hex(ls_byte(src, pos)) { hdigits = hdigits + 1; pos = pos + 1; }
-                        if hdigits >= 1 && hdigits <= 6 && pos < fend && ls_byte(src, pos) == 125 {
+                        while pos < lim && ls_is_hex(u32_from_u8(src[pos])) { hdigits = hdigits + 1; pos = pos + 1; }
+                        if hdigits >= 1 && hdigits <= 6 && pos < lim && src[pos] == 125u8 {
                             pos = pos + 1;
                         } else {
                             ls_add_diag(diags, file_idx, esc_at, pos, 1, 2);
@@ -464,42 +647,40 @@ fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words
                 }
             }
             if !closed { ls_add_diag(diags, file_idx, start, pos, 1, 1); }
-            tokens.push(start);
-            tokens.push(pos);
-            tokens.push(if !closed { 12u32 } else { 4u32 });
+            tokens.push(ls_pack_tok(start, pos, if !closed { 12u32 } else { 4u32 }));
             continue;
         }
         // String, byte string, or wide string literal
-        let is_bstr = ch == 98 && pos + 1 < fend && ls_byte(src, pos + 1) == 34;
-        let is_wstr = ch == 119 && pos + 1 < fend && ls_byte(src, pos + 1) == 34;
+        let is_bstr = ch == 98 && pos + 1 < lim && src[pos + 1] == 34u8;
+        let is_wstr = ch == 119 && pos + 1 < lim && src[pos + 1] == 34u8;
         if ch == 34 || is_bstr || is_wstr {
             let start = pos;
             pos = if is_bstr || is_wstr { pos + 2 } else { pos + 1 };
             var closed = false;
-            while pos < fend {
-                let c = ls_byte(src, pos);
+            while pos < lim {
+                let c = u32_from_u8(src[pos]);
                 if c == 34 { pos = pos + 1; closed = true; break; }
-                if ls_is_newline(c) { break; }
+                if c == 10 || c == 13 { break; }
                 if c == 92 {
                     let esc_at = pos;
                     pos = pos + 1;
-                    if pos >= fend || ls_is_newline(ls_byte(src, pos)) {
+                    if pos >= lim || src[pos] == 10u8 || src[pos] == 13u8 {
                         ls_add_diag(diags, file_idx, esc_at, pos, 1, 2); // E002 invalid escape
                         break;
                     }
-                    let e = ls_byte(src, pos);
+                    let e = u32_from_u8(src[pos]);
                     if e == 120 {
-                        if pos + 2 < fend && ls_is_hex(ls_byte(src, pos + 1)) && ls_is_hex(ls_byte(src, pos + 2)) {
+                        if pos + 2 < lim && ls_is_hex(u32_from_u8(src[pos + 1])) && ls_is_hex(u32_from_u8(src[pos + 2])) {
                             pos = pos + 3;
                         } else {
                             pos = pos + 1;
                             ls_add_diag(diags, file_idx, esc_at, pos, 1, 2);
                         }
-                    } else if e == 117 && !is_bstr && pos + 1 < fend && ls_byte(src, pos + 1) == 123 {
+                    } else if e == 117 && !is_bstr && pos + 1 < lim && src[pos + 1] == 123u8 {
                         pos = pos + 2;
                         var hdigits = 0u32;
-                        while pos < fend && ls_is_hex(ls_byte(src, pos)) { hdigits = hdigits + 1; pos = pos + 1; }
-                        if hdigits >= 1 && hdigits <= 6 && pos < fend && ls_byte(src, pos) == 125 {
+                        while pos < lim && ls_is_hex(u32_from_u8(src[pos])) { hdigits = hdigits + 1; pos = pos + 1; }
+                        if hdigits >= 1 && hdigits <= 6 && pos < lim && src[pos] == 125u8 {
                             pos = pos + 1;
                         } else {
                             ls_add_diag(diags, file_idx, esc_at, pos, 1, 2);
@@ -517,26 +698,24 @@ fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words
             if !closed {
                 ls_add_diag(diags, file_idx, start, pos, 1, 1); // E001 unterminated string
             }
-            tokens.push(start);
-            tokens.push(pos);
-            tokens.push(if !closed { 12u32 } else if is_bstr || is_wstr { 6u32 } else { 5u32 });
+            tokens.push(ls_pack_tok(start, pos, if !closed { 12u32 } else if is_bstr || is_wstr { 6u32 } else { 5u32 }));
             continue;
         }
         // Numeric literal
-        if ls_is_digit(ch) {
+        if ch >= 48 && ch <= 57 {
             let start = pos;
             var invalid = false;
             var is_float = false;
             var prev_sep = false;
             var is_radix = false;
-            if ch == 48 && pos + 1 < fend {
-                let nx = ls_byte(src, pos + 1) | 32u32;
+            if ch == 48 && pos + 1 < lim {
+                let nx = u32_from_u8(src[pos + 1]) | 32u32;
                 if nx == 120 || nx == 98 {
                     is_radix = true;
                     pos = pos + 2;
                     var rdigits = 0u32;
-                    while pos < fend {
-                        let c = ls_byte(src, pos);
+                    while pos < lim {
+                        let c = u32_from_u8(src[pos]);
                         let ok_d = if nx == 120 { ls_is_hex(c) } else { c == 48 || c == 49 };
                         if ok_d { prev_sep = false; rdigits = rdigits + 1; pos = pos + 1; }
                         else if c == 95 {
@@ -556,9 +735,9 @@ fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words
                 pos = pos + 1;
             }
             if !is_radix {
-                while pos < fend {
-                    let c = ls_byte(src, pos);
-                    if ls_is_digit(c) { prev_sep = false; pos = pos + 1; }
+                while pos < lim {
+                    let c = u32_from_u8(src[pos]);
+                    if c >= 48 && c <= 57 { prev_sep = false; pos = pos + 1; }
                     else if c == 95 {
                         if prev_sep { invalid = true; }
                         prev_sep = true;
@@ -566,30 +745,33 @@ fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words
                     } else { break; }
                 }
                 if prev_sep { invalid = true; }
-                if pos + 1 < fend && ls_byte(src, pos) == 46 && ls_is_digit(ls_byte(src, pos + 1)) {
-                    is_float = true;
-                    pos = pos + 1;
-                    prev_sep = false;
-                    while pos < fend {
-                        let c = ls_byte(src, pos);
-                        if ls_is_digit(c) { prev_sep = false; pos = pos + 1; }
-                        else if c == 95 {
-                            if prev_sep { invalid = true; }
-                            prev_sep = true;
-                            pos = pos + 1;
-                        } else { break; }
+                if pos + 1 < lim && src[pos] == 46u8 {
+                    let nd = u32_from_u8(src[pos + 1]);
+                    if nd >= 48 && nd <= 57 {
+                        is_float = true;
+                        pos = pos + 1;
+                        prev_sep = false;
+                        while pos < lim {
+                            let c = u32_from_u8(src[pos]);
+                            if c >= 48 && c <= 57 { prev_sep = false; pos = pos + 1; }
+                            else if c == 95 {
+                                if prev_sep { invalid = true; }
+                                prev_sep = true;
+                                pos = pos + 1;
+                            } else { break; }
+                        }
+                        if prev_sep { invalid = true; }
                     }
-                    if prev_sep { invalid = true; }
                 }
-                if pos < fend && (ls_byte(src, pos) == 101 || ls_byte(src, pos) == 69) {
+                if pos < lim && (src[pos] == 101u8 || src[pos] == 69u8) {
                     is_float = true;
                     pos = pos + 1;
-                    if pos < fend && (ls_byte(src, pos) == 43 || ls_byte(src, pos) == 45) { pos = pos + 1; }
-                    if pos >= fend || !ls_is_digit(ls_byte(src, pos)) { invalid = true; }
+                    if pos < lim && (src[pos] == 43u8 || src[pos] == 45u8) { pos = pos + 1; }
+                    if pos >= lim || src[pos] < 48u8 || src[pos] > 57u8 { invalid = true; }
                     prev_sep = false;
-                    while pos < fend {
-                        let c = ls_byte(src, pos);
-                        if ls_is_digit(c) { prev_sep = false; pos = pos + 1; }
+                    while pos < lim {
+                        let c = u32_from_u8(src[pos]);
+                        if c >= 48 && c <= 57 { prev_sep = false; pos = pos + 1; }
                         else if c == 95 {
                             if prev_sep { invalid = true; }
                             prev_sep = true;
@@ -600,48 +782,77 @@ fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words
                 }
             }
             let suffix_start = pos;
-            while pos < fend && ls_is_word(ls_byte(src, pos)) { pos = pos + 1; }
-            if !ls_valid_num_suffix(src, suffix_start, pos, is_float) { invalid = true; }
+            while pos < lim {
+                let wc = u32_from_u8(src[pos]);
+                let wl = wc | 32u32;
+                if (wl >= 97 && wl <= 122) || (wc >= 48 && wc <= 57) || wc == 95 { pos = pos + 1; } else { break; }
+            }
+            if suffix_start < pos && !ls_valid_num_suffix(src, suffix_start, pos, is_float) { invalid = true; }
             if invalid { ls_add_diag(diags, file_idx, start, pos, 1, 3); } // E003 invalid number
-            tokens.push(start); tokens.push(pos); tokens.push(if invalid { 11u32 } else { 4u32 });
+            tokens.push(ls_pack_tok(start, pos, if invalid { 11u32 } else { 4u32 }));
             continue;
         }
-        // #feature / #locality directive
+        // #feature / #locality / #repr / #align / #non_zero / #section directive
         if ch == 35 {
             let start = pos;
             pos = pos + 1;
-            while pos < fend && ls_is_word(ls_byte(src, pos)) { pos = pos + 1; }
-            let ok = ls_span_is(src, start + 1, pos, "feature") || ls_span_is(src, start + 1, pos, "locality");
+            while pos < lim {
+                let wc = u32_from_u8(src[pos]);
+                let wl = wc | 32u32;
+                if (wl >= 97 && wl <= 122) || (wc >= 48 && wc <= 57) || wc == 95 { pos = pos + 1; } else { break; }
+            }
+            let ok = ls_span_is(src, start + 1, pos, "feature") ||
+                ls_span_is(src, start + 1, pos, "locality") ||
+                ls_span_is(src, start + 1, pos, "repr") ||
+                ls_span_is(src, start + 1, pos, "align") ||
+                ls_span_is(src, start + 1, pos, "non_zero") ||
+                ls_span_is(src, start + 1, pos, "section");
             if !ok { ls_add_diag(diags, file_idx, start, pos, 1, 8); }
-            tokens.push(start); tokens.push(pos); tokens.push(8);
+            tokens.push(ls_pack_tok(start, pos, 8));
             continue;
         }
-        // Identifier / keyword / type / builtin
-        if ls_is_letter(ch) {
+        // Identifier / keyword / type / builtin (fast-path by first byte & length, inlined ASCII loop)
+        let lower_ch = ch | 32u32;
+        if (lower_ch >= 97 && lower_ch <= 122) || ch == 95 {
             let start = pos;
             pos = pos + 1;
-            while pos < fend && ls_is_word(ls_byte(src, pos)) { pos = pos + 1; }
-            var kind = 1u32;
-            if ls_span_is(src, start, pos, "import") {
-                kind = 14;
-                ls_add_diag(diags, file_idx, start, pos, 1, 5); // E005 reserved import
-            } else if ls_is_keyword(src, start, pos) {
-                kind = 2;
-            } else if ls_is_scalar_or_builtin_type(src, start, pos) {
-                kind = 3;
-            } else if ls_is_builtin_fn(src, start, pos) {
-                kind = 15;
+            while pos < lim {
+                let wc = u32_from_u8(src[pos]);
+                let wl = wc | 32u32;
+                if (wl >= 97 && wl <= 122) || (wc >= 48 && wc <= 57) || wc == 95 {
+                    pos = pos + 1;
+                } else {
+                    break;
+                }
             }
-            tokens.push(start); tokens.push(pos); tokens.push(kind);
+            var kind = 1u32;
+            let ilen = pos - start;
+            if ch >= 65 && ch <= 90 {
+                if ilen >= 2 && ilen <= 6 && ls_is_scalar_or_builtin_type(src, start, pos) {
+                    kind = 3;
+                }
+            } else if ch != 95 {
+                if ch == 105 && ilen == 6 && ls_span_is(src, start, pos, "import") {
+                    kind = 14;
+                    ls_add_diag(diags, file_idx, start, pos, 1, 5); // E005 reserved import
+                } else if ilen >= 2 && ilen <= 9 && ls_is_keyword(src, start, pos) {
+                    kind = 2;
+                } else if ilen >= 2 && ilen <= 6 && ls_is_scalar_or_builtin_type(src, start, pos) {
+                    kind = 3;
+                } else if ilen >= 5 && ilen <= 23 && ls_is_builtin_fn(src, start, pos) {
+                    kind = 15;
+                }
+            }
+            tokens.push(ls_pack_tok(start, pos, kind));
             continue;
         }
         // Operators and punctuation
         let start = pos;
         var kind = 10u32;
-        if ch == 46 && pos + 2 < fend && ls_byte(src, pos + 1) == 46 && ls_byte(src, pos + 2) == 46 {
+        if ch == 46 && pos + 2 < lim && src[pos + 1] == 46u8 && src[pos + 2] == 46u8 {
             pos = pos + 3;
             kind = 9;
-        } else if pos + 1 < fend && ls_pair_op(ch, ls_byte(src, pos + 1)) {
+        } else if pos + 1 < lim && ls_pair_op(ch, u32_from_u8(src[pos + 1])) {
             pos = pos + 2;
             kind = 9;
         } else {
@@ -651,6 +862,235 @@ fn ls_lex_file(src: String, file_idx: U32, fstart: U32, fend: U32, tokens: Words
                 kind = 9;
             }
         }
-        tokens.push(start); tokens.push(pos); tokens.push(kind);
+        tokens.push(ls_pack_tok(start, pos, kind));
+    }
+}
+
+// Fast raw-byte skip of a `{ ... }` function/test/bench body starting at `open_pos` ('{').
+// Returns the byte offset of the matching `}` (or `fend` if unclosed).
+fn ls_skip_raw_braced_body(src: String, open_pos: U32, fend: U32) -> U32 {
+    let lim = if fend <= src.len { fend } else { src.len };
+    var pos = open_pos + 1;
+    var depth = 1u32;
+    while pos < lim {
+        let ch = src[pos];
+        if ch == 123u8 { // '{'
+            depth = depth + 1;
+            pos = pos + 1;
+        } else if ch == 125u8 { // '}'
+            depth = depth - 1;
+            if depth == 0 { return pos; }
+            pos = pos + 1;
+        } else if ch == 47u8 && pos + 1 < lim { // '/'
+            let nx = src[pos + 1];
+            if nx == 47u8 { // //
+                pos = pos + 2;
+                while pos < lim && src[pos] != 10u8 && src[pos] != 13u8 { pos = pos + 1; }
+            } else if nx == 42u8 { // /* ... */
+                pos = pos + 2;
+                while pos + 1 < lim {
+                    if src[pos] == 42u8 && src[pos + 1] == 47u8 {
+                        pos = pos + 2;
+                        break;
+                    }
+                    pos = pos + 1;
+                }
+            } else {
+                pos = pos + 1;
+            }
+        } else if ch == 34u8 || ch == 39u8 { // "..." or '...'
+            let q = ch;
+            pos = pos + 1;
+            while pos < lim {
+                let c = src[pos];
+                if c == 92u8 { pos = pos + 2; continue; }
+                pos = pos + 1;
+                if c == q || c == 10u8 { break; }
+            }
+        } else {
+            pos = pos + 1;
+        }
+    }
+    lim
+}
+
+// Fast signature-only lexer for sibling files during single-file LSP queries.
+// Lexes all top-level declarations, struct fields, enum variants, extern blocks,
+// consts/statics/types, while raw-byte-skipping fn/test/bench `{ ... }` bodies.
+fn ls_lex_file_sigs_only(src: String, fstart: U32, fend: U32, tokens: Toks) -> Unit {
+    let lim = if fend <= src.len { fend } else { src.len };
+    var pos = fstart;
+    var brace_depth = 0u32;
+    var skip_fn_body = false;
+    while pos < lim {
+        let b = src[pos];
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            pos = pos + 1;
+            while pos < lim {
+                let ws = src[pos];
+                if ws == 32u8 || ws == 9u8 || ws == 10u8 || ws == 13u8 { pos = pos + 1; } else { break; }
+            }
+            continue;
+        }
+        // Comments
+        if b == 47u8 && pos + 1 < lim {
+            let nx = src[pos + 1];
+            if nx == 47u8 {
+                pos = pos + 2;
+                while pos < lim && src[pos] != 10u8 && src[pos] != 13u8 { pos = pos + 1; }
+                continue;
+            }
+            if nx == 42u8 {
+                pos = pos + 2;
+                while pos + 1 < lim {
+                    if src[pos] == 42u8 && src[pos + 1] == 47u8 {
+                        pos = pos + 2;
+                        break;
+                    }
+                    pos = pos + 1;
+                }
+                continue;
+            }
+        }
+        // Fast raw-byte skip of fn/test/bench bodies
+        if b == 123u8 { // '{'
+            if skip_fn_body {
+                let close_pos = ls_skip_raw_braced_body(src, pos, lim);
+                tokens.push(ls_pack_tok(pos, pos + 1, 10));
+                if close_pos < lim {
+                    tokens.push(ls_pack_tok(close_pos, close_pos + 1, 10));
+                    pos = close_pos + 1;
+                } else {
+                    pos = lim;
+                }
+                skip_fn_body = false;
+                continue;
+            }
+            brace_depth = brace_depth + 1;
+            tokens.push(ls_pack_tok(pos, pos + 1, 10));
+            pos = pos + 1;
+            continue;
+        }
+        if b == 125u8 { // '}'
+            if brace_depth > 0 { brace_depth = brace_depth - 1; }
+            skip_fn_body = false;
+            tokens.push(ls_pack_tok(pos, pos + 1, 10));
+            pos = pos + 1;
+            continue;
+        }
+        if b == 59u8 { // ';'
+            if brace_depth == 0 { skip_fn_body = false; }
+            tokens.push(ls_pack_tok(pos, pos + 1, 10));
+            pos = pos + 1;
+            continue;
+        }
+        let ch = u32_from_u8(b);
+        let lower = ch | 32u32;
+        // Identifier / keyword / type (inlined ASCII loop)
+        if (lower >= 97 && lower <= 122) || ch == 95 {
+            if ch == 119 && pos + 1 < lim && src[pos + 1] == 34u8 {
+                let start = pos;
+                pos = pos + 2;
+                while pos < lim {
+                    let c = src[pos];
+                    if c == 92u8 { pos = pos + 2; continue; }
+                    pos = pos + 1;
+                    if c == 34u8 || c == 10u8 { break; }
+                }
+                tokens.push(ls_pack_tok(start, pos, 5));
+                continue;
+            }
+            let start = pos;
+            pos = pos + 1;
+            while pos < lim {
+                let wc = u32_from_u8(src[pos]);
+                let wl = wc | 32u32;
+                if (wl >= 97 && wl <= 122) || (wc >= 48 && wc <= 57) || wc == 95 {
+                    pos = pos + 1;
+                } else {
+                    break;
+                }
+            }
+            let ilen = pos - start;
+            var kind = 1u32;
+            if ch >= 65 && ch <= 90 {
+                if ilen >= 2 && ilen <= 6 && ls_is_scalar_or_builtin_type(src, start, pos) { kind = 3; }
+            } else if ch != 95 {
+                if ilen >= 2 && ilen <= 9 && ls_is_keyword(src, start, pos) {
+                    kind = 2;
+                    if brace_depth == 0 {
+                        if ch == 102 && ilen == 2 && src[start + 1] == 110u8 { // fn
+                            skip_fn_body = true;
+                        } else if (ch == 115 && ilen == 6) || (ch == 101 && (ilen == 4 || ilen == 6)) ||
+                                  (ch == 116 && ilen == 4) || (ch == 99 && ilen == 5) || (ch == 105 && ilen == 4) {
+                            skip_fn_body = false;
+                        }
+                    }
+                } else if brace_depth == 0 && ((ch == 116 && ilen == 4 && ls_span_is(src, start, pos, "test")) ||
+                                               (ch == 98 && ilen == 5 && ls_span_is(src, start, pos, "bench"))) {
+                    skip_fn_body = true;
+                } else if ilen >= 2 && ilen <= 6 && ls_is_scalar_or_builtin_type(src, start, pos) {
+                    kind = 3;
+                }
+            }
+            tokens.push(ls_pack_tok(start, pos, kind));
+            continue;
+        }
+        // String / char literal
+        if b == 34u8 || b == 39u8 {
+            let q = b;
+            let start = pos;
+            pos = pos + 1;
+            while pos < lim {
+                let c = src[pos];
+                if c == 92u8 { pos = pos + 2; continue; }
+                pos = pos + 1;
+                if c == q || c == 10u8 { break; }
+            }
+            tokens.push(ls_pack_tok(start, pos, if q == 34u8 { 5u32 } else { 6u32 }));
+            continue;
+        }
+        // Number literal
+        if ch >= 48 && ch <= 57 {
+            let start = pos;
+            pos = pos + 1;
+            while pos < lim {
+                let wc = u32_from_u8(src[pos]);
+                let wl = wc | 32u32;
+                if (wl >= 97 && wl <= 122) || (wc >= 48 && wc <= 57) || wc == 95 || wc == 46 {
+                    pos = pos + 1;
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ls_pack_tok(start, pos, 4));
+            continue;
+        }
+        // Directive #...
+        if b == 35u8 {
+            let start = pos;
+            pos = pos + 1;
+            while pos < lim {
+                let wc = u32_from_u8(src[pos]);
+                let wl = wc | 32u32;
+                if (wl >= 97 && wl <= 122) || (wc >= 48 && wc <= 57) || wc == 95 {
+                    pos = pos + 1;
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ls_pack_tok(start, pos, 8));
+            continue;
+        }
+        // Operators & punctuation
+        let start = pos;
+        var kind = 10u32;
+        if pos + 1 < lim && ls_pair_op(ch, u32_from_u8(src[pos + 1])) {
+            pos = pos + 2;
+            kind = 9;
+        } else {
+            pos = pos + 1;
+        }
+        tokens.push(ls_pack_tok(start, pos, kind));
     }
 }

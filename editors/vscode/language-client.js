@@ -45,18 +45,22 @@ function toVscodeSymbol(sym) {
   return out;
 }
 
-function resolveLanguageModule(extension) {
+function resolveBundledArtifact(extension, settingKey, serverFile, buildFile) {
   const cfg = vscode.workspace.getConfiguration('dewdrop');
-  const configured = cfg.get('languageServicePath');
+  const configured = cfg.get(settingKey);
   const candidates = [
     configured && path.resolve(configured),
-    path.join(extension.extensionPath, 'server', 'dew-language.mjs'),
-    path.resolve(extension.extensionPath, '..', '..', 'build', 'language-service', 'dew-language.mjs'),
+    path.join(extension.extensionPath, 'server', serverFile),
+    path.resolve(extension.extensionPath, '..', '..', 'build', 'language-service', buildFile || serverFile),
   ].filter(Boolean);
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
   }
   return null;
+}
+
+function resolveLanguageModule(extension) {
+  return resolveBundledArtifact(extension, 'languageServicePath', 'dew-language.mjs');
 }
 
 class DewLspClient {
@@ -87,12 +91,16 @@ class DewLspClient {
       return false;
     }
     const serverScript = path.join(this.extension.extensionPath, 'server', 'lsp.mjs');
+    const compilerWasm = resolveBundledArtifact(this.extension, 'compilerWasmPath', 'dewdrop.wasm');
+    const dewbugWasm = resolveBundledArtifact(this.extension, 'dewbugWasmPath', 'dewbug.mjs');
     this.child = childProcess.spawn(process.execPath, [serverScript], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,
         ELECTRON_RUN_AS_NODE: '1',
         DEW_LANGUAGE_SERVICE: modulePath,
+        ...(compilerWasm ? { DEWDROP_COMPILER_WASM: compilerWasm } : {}),
+        ...(dewbugWasm ? { DEWDROP_DEWBUG_WASM: dewbugWasm } : {}),
       },
       windowsHide: true,
     });
@@ -279,6 +287,16 @@ function activateLanguageClient(extension) {
         return new vscode.Location(vscode.Uri.parse(res.uri), toVscodeRange(res.range));
       },
     }),
+    vscode.languages.registerTypeDefinitionProvider(selector, {
+      async provideTypeDefinition(doc, pos) {
+        const res = await client.ensureRequest('textDocument/typeDefinition', {
+          textDocument: { uri: doc.uri.toString() },
+          position: toLspPosition(pos),
+        });
+        if (!res?.uri) return undefined;
+        return new vscode.Location(vscode.Uri.parse(res.uri), toVscodeRange(res.range));
+      },
+    }),
     vscode.languages.registerReferenceProvider(selector, {
       async provideReferences(doc, pos, context) {
         const res = await client.ensureRequest('textDocument/references', {
@@ -288,6 +306,19 @@ function activateLanguageClient(extension) {
         });
         if (!Array.isArray(res)) return [];
         return res.map((loc) => new vscode.Location(vscode.Uri.parse(loc.uri), toVscodeRange(loc.range)));
+      },
+    }),
+    vscode.languages.registerDocumentHighlightProvider(selector, {
+      async provideDocumentHighlights(doc, pos) {
+        const res = await client.ensureRequest('textDocument/documentHighlight', {
+          textDocument: { uri: doc.uri.toString() },
+          position: toLspPosition(pos),
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((h) => new vscode.DocumentHighlight(
+          toVscodeRange(h.range),
+          h.kind === 3 ? vscode.DocumentHighlightKind.Write : vscode.DocumentHighlightKind.Read,
+        ));
       },
     }),
     vscode.languages.registerCompletionItemProvider(selector, {
@@ -300,10 +331,15 @@ function activateLanguageClient(extension) {
         return res.map((entry) => {
           const item = new vscode.CompletionItem(entry.label, Math.max(0, (entry.kind || 6) - 1));
           if (entry.detail) item.detail = entry.detail;
+          if (entry.sortText) item.sortText = entry.sortText;
+          if (entry.documentation) {
+            const docVal = typeof entry.documentation === 'string' ? entry.documentation : entry.documentation.value;
+            if (docVal) item.documentation = new vscode.MarkdownString(docVal);
+          }
           return item;
         });
       },
-    }, '.', ':'),
+    }, '.', ':', '#'),
     vscode.languages.registerDocumentSymbolProvider(selector, {
       async provideDocumentSymbols(doc) {
         const res = await client.ensureRequest('textDocument/documentSymbol', {
@@ -311,6 +347,18 @@ function activateLanguageClient(extension) {
         });
         if (!Array.isArray(res)) return [];
         return res.map(toVscodeSymbol);
+      },
+    }),
+    vscode.languages.registerWorkspaceSymbolProvider({
+      async provideWorkspaceSymbols(query) {
+        const res = await client.ensureRequest('workspace/symbol', { query });
+        if (!Array.isArray(res)) return [];
+        return res.map((s) => new vscode.SymbolInformation(
+          s.name,
+          Math.max(0, (s.kind || 12) - 1),
+          s.containerName || '',
+          new vscode.Location(vscode.Uri.parse(s.location.uri), toVscodeRange(s.location.range)),
+        ));
       },
     }),
     vscode.languages.registerSignatureHelpProvider(selector, {
@@ -323,6 +371,10 @@ function activateLanguageClient(extension) {
         const help = new vscode.SignatureHelp();
         help.signatures = res.signatures.map((s) => {
           const info = new vscode.SignatureInformation(s.label);
+          if (s.documentation) {
+            const docVal = typeof s.documentation === 'string' ? s.documentation : s.documentation.value;
+            if (docVal) info.documentation = new vscode.MarkdownString(docVal);
+          }
           info.parameters = (s.parameters || []).map((p) => new vscode.ParameterInformation(p.label));
           return info;
         });
@@ -331,6 +383,165 @@ function activateLanguageClient(extension) {
         return help;
       },
     }, '(', ','),
+    vscode.languages.registerFoldingRangeProvider(selector, {
+      async provideFoldingRanges(doc) {
+        const res = await client.ensureRequest('textDocument/foldingRange', {
+          textDocument: { uri: doc.uri.toString() },
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((r) => new vscode.FoldingRange(
+          r.startLine,
+          r.endLine,
+          r.kind === 'comment' ? vscode.FoldingRangeKind.Comment : vscode.FoldingRangeKind.Region,
+        ));
+      },
+    }),
+    vscode.languages.registerInlayHintsProvider(selector, {
+      async provideInlayHints(doc, range) {
+        const res = await client.ensureRequest('textDocument/inlayHint', {
+          textDocument: { uri: doc.uri.toString() },
+          range: toLspRange(range),
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((h) => {
+          const hint = new vscode.InlayHint(
+            new vscode.Position(h.position.line, h.position.character),
+            h.label,
+            h.kind === 1 ? vscode.InlayHintKind.Type : vscode.InlayHintKind.Parameter,
+          );
+          hint.paddingLeft = Boolean(h.paddingLeft);
+          hint.paddingRight = Boolean(h.paddingRight);
+          return hint;
+        });
+      },
+    }),
+    vscode.languages.registerCodeActionsProvider(selector, {
+      async provideCodeActions(doc, range, context) {
+        const res = await client.ensureRequest('textDocument/codeAction', {
+          textDocument: { uri: doc.uri.toString() },
+          range: toLspRange(range),
+          context: {
+            diagnostics: (context.diagnostics || []).map((d) => ({
+              range: toLspRange(d.range),
+              code: typeof d.code === 'object' ? d.code.value : d.code,
+              message: d.message,
+              source: d.source,
+            })),
+          },
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((a) => {
+          const act = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
+          act.isPreferred = Boolean(a.isPreferred);
+          if (a.edit?.changes) {
+            const wsEdit = new vscode.WorkspaceEdit();
+            for (const [uriStr, edits] of Object.entries(a.edit.changes)) {
+              const u = vscode.Uri.parse(uriStr);
+              for (const e of edits) {
+                wsEdit.replace(u, toVscodeRange(e.range), e.newText);
+              }
+            }
+            act.edit = wsEdit;
+          }
+          return act;
+        });
+      },
+    }, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
+    vscode.languages.registerCallHierarchyProvider(selector, {
+      async prepareCallHierarchy(doc, pos) {
+        const res = await client.ensureRequest('textDocument/prepareCallHierarchy', {
+          textDocument: { uri: doc.uri.toString() },
+          position: toLspPosition(pos),
+        });
+        if (!Array.isArray(res) || res.length === 0) return undefined;
+        return res.map((item) => new vscode.CallHierarchyItem(
+          Math.max(0, (item.kind || 12) - 1),
+          item.name,
+          item.detail || '',
+          vscode.Uri.parse(item.uri),
+          toVscodeRange(item.range),
+          toVscodeRange(item.selectionRange),
+        ));
+      },
+      async provideCallHierarchyIncomingCalls(item) {
+        const res = await client.ensureRequest('callHierarchy/incomingCalls', {
+          item: {
+            name: item.name,
+            kind: item.kind + 1,
+            uri: item.uri.toString(),
+            range: toLspRange(item.range),
+            selectionRange: toLspRange(item.selectionRange),
+          },
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((c) => new vscode.CallHierarchyIncomingCall(
+          new vscode.CallHierarchyItem(
+            Math.max(0, (c.from.kind || 12) - 1),
+            c.from.name,
+            c.from.detail || '',
+            vscode.Uri.parse(c.from.uri),
+            toVscodeRange(c.from.range),
+            toVscodeRange(c.from.selectionRange),
+          ),
+          (c.fromRanges || []).map(toVscodeRange),
+        ));
+      },
+      async provideCallHierarchyOutgoingCalls(item) {
+        const res = await client.ensureRequest('callHierarchy/outgoingCalls', {
+          item: {
+            name: item.name,
+            kind: item.kind + 1,
+            uri: item.uri.toString(),
+            range: toLspRange(item.range),
+            selectionRange: toLspRange(item.selectionRange),
+          },
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((c) => new vscode.CallHierarchyOutgoingCall(
+          new vscode.CallHierarchyItem(
+            Math.max(0, (c.to.kind || 12) - 1),
+            c.to.name,
+            c.to.detail || '',
+            vscode.Uri.parse(c.to.uri),
+            toVscodeRange(c.to.range),
+            toVscodeRange(c.to.selectionRange),
+          ),
+          (c.fromRanges || []).map(toVscodeRange),
+        ));
+      },
+    }),
+    vscode.languages.registerSelectionRangeProvider(selector, {
+      async provideSelectionRanges(doc, positions) {
+        const res = await client.ensureRequest('textDocument/selectionRange', {
+          textDocument: { uri: doc.uri.toString() },
+          positions: positions.map(toLspPosition),
+        });
+        if (!Array.isArray(res)) return [];
+        const convert = (node) => (node
+          ? new vscode.SelectionRange(toVscodeRange(node.range), convert(node.parent))
+          : undefined);
+        return res.map(convert).filter(Boolean);
+      },
+    }),
+    vscode.languages.registerCodeLensProvider(selector, {
+      async provideCodeLenses(doc) {
+        const res = await client.ensureRequest('textDocument/codeLens', {
+          textDocument: { uri: doc.uri.toString() },
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((l) => {
+          const lens = new vscode.CodeLens(toVscodeRange(l.range));
+          if (l.command) {
+            lens.command = {
+              title: l.command.title,
+              command: l.command.command,
+              arguments: l.command.arguments,
+            };
+          }
+          return lens;
+        });
+      },
+    }),
     vscode.languages.registerDocumentFormattingEditProvider(selector, {
       async provideDocumentFormattingEdits(doc, options) {
         const res = await client.ensureRequest('textDocument/formatting', {
@@ -380,6 +591,37 @@ function activateLanguageClient(extension) {
     }),
     vscode.commands.registerCommand('dewdrop.restartLanguageService', async () => {
       await client.restart();
+    }),
+    vscode.commands.registerCommand('dewdrop.compileWasm', async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.languageId !== 'dew') {
+        vscode.window.showWarningMessage('Open a Dew source file (.dew) to compile with dewdrop.wasm.');
+        return;
+      }
+      try {
+        const res = await client.ensureRequest('dewdrop/compileCheck', {
+          textDocument: { uri: editor.document.uri.toString() },
+          target: 'wasm32-wasi',
+        });
+        if (!res) {
+          vscode.window.showErrorMessage('Dew language service is not running.');
+          return;
+        }
+        if (res.exitCode === 0) {
+          vscode.window.showInformationMessage(
+            `dewdrop.wasm compiled cleanly (${res.bytes} B Wasm in ${res.elapsedMs} ms).`,
+          );
+        } else {
+          output.appendLine(res.stderr || 'dewdrop.wasm compilation failed.');
+          output.show(true);
+          const first = res.diagnostics?.[0];
+          vscode.window.showErrorMessage(
+            first ? `dewdrop.wasm: ${first.message} (${first.file}:${first.line + 1}:${first.col + 1})` : 'dewdrop.wasm compilation failed. See Dew Language Service output.',
+          );
+        }
+      } catch (err) {
+        vscode.window.showErrorMessage(`dewdrop.wasm error: ${err.message}`);
+      }
     }),
     { dispose: () => { void client.stop(); } },
   );

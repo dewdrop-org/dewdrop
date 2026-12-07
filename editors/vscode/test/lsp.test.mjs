@@ -351,7 +351,8 @@ async function testLspStdioServer() {
       });
       const typeLabels = new Set(compType.map((c) => c.label));
       assert.ok(typeLabels.has('Point') && typeLabels.has('I32') && typeLabels.has('U32') && typeLabels.has('Ref'));
-      assert.ok(!typeLabels.has('I16') && !typeLabels.has('U16') && !typeLabels.has('import'));
+      assert.ok(typeLabels.has('I8') && typeLabels.has('U16') && typeLabels.has('I16') && typeLabels.has('USize') && typeLabels.has('ISize'));
+      assert.ok(!typeLabels.has('F16') && !typeLabels.has('I128') && !typeLabels.has('U128') && !typeLabels.has('import'));
 
       // 10. PrepareRename + Cross-file Rename (preserving extern ABI string `"c_add"`!)
       const prep = await client.request('textDocument/prepareRename', {
@@ -416,7 +417,7 @@ async function testLspStdioServer() {
         '/* valid block comment */',
         'struct CommaBad { a: I32, b: I32 }',
         'fn unclosed(p: Point) -> I32 {',
-        '    let bad: I16 = 0o77;',
+        '    let bad: I128 = 0o77;',
         '    let s = "unterminated',
         '    let next = p.',
         'fn healthy(p: Point) -> I32 {',
@@ -435,7 +436,7 @@ async function testLspStdioServer() {
       assert.ok(codes.has('E004'), `Expected E004 (block comment), got ${[...codes]}`);
       assert.ok(codes.has('E009'), `Expected E009 (comma in struct), got ${[...codes]}`);
       assert.ok(codes.has('E006'), `Expected E006 (unclosed brace), got ${[...codes]}`);
-      assert.ok(codes.has('E014'), `Expected E014 (I16), got ${[...codes]}`);
+      assert.ok(codes.has('E014'), `Expected E014 (I128), got ${[...codes]}`);
       assert.ok(codes.has('E003'), `Expected E003 (0o77), got ${[...codes]}`);
       assert.ok(codes.has('E001'), `Expected E001 (unterminated string), got ${[...codes]}`);
 
@@ -658,11 +659,468 @@ async function testAuditRegressions() {
   }
 }
 
+async function testModernDewAndLsp317() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-317-'));
+  try {
+    const filePath = path.join(tmpDir, 'modern.dew');
+    const fileUri = pathToFileURL(filePath).href;
+    const modernSrc = [
+      '#repr(C)',
+      '#align(16)',
+      '/// Inner coordinate pair.',
+      'pub struct Inner {',
+      '    val: U32',
+      '    tag: U16',
+      '}',
+      '',
+      'pub struct Outer {',
+      '    inner: Inner',
+      '    items: Array<Inner>',
+      '}',
+      '',
+      'pub struct Wrapper<T> {',
+      '    payload: T',
+      '}',
+      '',
+      'pub enum Kind {',
+      '    Empty',
+      '    Wrapped(Inner)',
+      '}',
+      '',
+      'pub const MAGIC: U32 = 42u32;',
+      'pub static mut COUNTER: Inner = zeroed;',
+      '',
+      'pub fn make_inner(v: U32) -> Inner {',
+      '    Inner::{ val: v; tag: 1u16 }',
+      '}',
+      '',
+      'pub unsafe fn low_level(addr: USize, f: fn(U32) -> U32) -> USize {',
+      '    let sz = sizeof(Inner);',
+      '    let al = alignof(Inner);',
+      '    let off = offsetof(Inner, val);',
+      '    let x: I8 = -1i8;',
+      '    let y: I32 = i32_from_i8(x);',
+      '    let _z: I16 = i16_from_i32_trunc(y);',
+      '    let _raw = raw_read::<U32>(addr);',
+      '    let _cb = fn_ptr_from_addr::<fn(U32) -> U32>(addr);',
+      '    let _buf: [U8; 16] = zeroed;',
+      '    sz + al + off + usize_from_u32(f(1u32))',
+      '}',
+      '',
+      'pub fn inspect(o: Outer, k: Kind) -> U32 {',
+      '    let a = o.inner.val;',
+      '    let b = o.items[0u32].tag;',
+      '    let c = make_inner(a).val;',
+      '    let d = COUNTER.val;',
+      '    let w = Wrapper::<Inner>::{ payload: o.inner };',
+      '    let e = w.payload.val;',
+      '    let m = match k {',
+      '        Empty => MAGIC;',
+      '        Wrapped(item) => item.val;',
+      '    };',
+      '    a + u32_from_u16(b) + c + d + e + m',
+      '}',
+      '',
+      'test "modern smoke" {',
+      '    assert(MAGIC == 42u32);',
+      '}',
+      '',
+      'bench "modern bench" {',
+      '    let _ = make_inner(1u32);',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(filePath, modernSrc);
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH },
+    });
+    const client = new LspTestClient(child);
+    try {
+      const init = await client.request('initialize', {
+        processId: process.pid,
+        rootUri: pathToFileURL(tmpDir).href,
+        capabilities: {},
+      });
+      // Advertises all new LSP 3.17 capabilities
+      assert.equal(init.capabilities.typeDefinitionProvider, true);
+      assert.equal(init.capabilities.documentHighlightProvider, true);
+      assert.equal(init.capabilities.workspaceSymbolProvider, true);
+      assert.equal(init.capabilities.foldingRangeProvider, true);
+      assert.equal(init.capabilities.inlayHintProvider, true);
+      assert.ok(init.capabilities.codeActionProvider?.codeActionKinds?.includes('quickfix'));
+      assert.equal(init.capabilities.callHierarchyProvider, true);
+      assert.equal(init.capabilities.selectionRangeProvider, true);
+      assert.ok(init.capabilities.codeLensProvider);
+      assert.ok(init.capabilities.completionProvider.triggerCharacters.includes('#'));
+      client.notify('initialized', {});
+
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: fileUri, languageId: 'dew', version: 1, text: modernSrc },
+      });
+      const diags = await client.waitForDiagnostics(fileUri);
+      assert.deepEqual(diags, [], `Modern Dew file must have zero diagnostics, got: ${JSON.stringify(diags)}`);
+
+      // Chained `o.inner.val` -> definition resolves to `val: U32` on line 4
+      const chainDef = await client.request('textDocument/definition', {
+        textDocument: { uri: fileUri },
+        position: { line: 43, character: 21 }, // `val` in `o.inner.val`
+      });
+      assert.ok(chainDef && chainDef.range.start.line === 4, `o.inner.val def wrong: ${JSON.stringify(chainDef)}`);
+
+      // Indexed `o.items[0u32].tag` -> definition resolves to `tag: U16` on line 5
+      const idxDef = await client.request('textDocument/definition', {
+        textDocument: { uri: fileUri },
+        position: { line: 44, character: 27 }, // `tag` in `o.items[0u32].tag`
+      });
+      assert.ok(idxDef && idxDef.range.start.line === 5, `o.items[0].tag def wrong: ${JSON.stringify(idxDef)}`);
+
+      // Call-result `make_inner(a).val` -> definition resolves to `val: U32` on line 4
+      const callDef = await client.request('textDocument/definition', {
+        textDocument: { uri: fileUri },
+        position: { line: 45, character: 27 }, // `val` in `make_inner(a).val`
+      });
+      assert.ok(callDef && callDef.range.start.line === 4, `make_inner(a).val def wrong: ${JSON.stringify(callDef)}`);
+
+      // Static receiver `COUNTER.val` -> definition resolves to `val: U32` on line 4
+      const staticDef = await client.request('textDocument/definition', {
+        textDocument: { uri: fileUri },
+        position: { line: 46, character: 21 }, // `val` in `COUNTER.val`
+      });
+      assert.ok(staticDef && staticDef.range.start.line === 4, `COUNTER.val def wrong: ${JSON.stringify(staticDef)}`);
+
+      // Pattern payload `item.val` -> definition resolves to `val: U32` on line 4
+      const patDef = await client.request('textDocument/definition', {
+        textDocument: { uri: fileUri },
+        position: { line: 51, character: 31 }, // `val` in `item.val`
+      });
+      assert.ok(patDef && patDef.range.start.line === 4, `item.val def wrong: ${JSON.stringify(patDef)}`);
+
+      // Hover on `Inner` skips `#repr(C)` / `#align(16)` to show `/// Inner coordinate pair.`
+      const innerHover = await client.request('textDocument/hover', {
+        textDocument: { uri: fileUri },
+        position: { line: 9, character: 12 }, // `Inner` in `inner: Inner`
+      });
+      assert.ok(innerHover && innerHover.contents.value.includes('Inner coordinate pair.'),
+        `Doc comment should skip #repr/#align directives, got: ${JSON.stringify(innerHover)}`);
+
+      // Chained dot completion on `o.inner.`
+      const chainComp = await client.request('textDocument/completion', {
+        textDocument: { uri: fileUri },
+        position: { line: 43, character: 20 }, // right after `o.inner.`
+      });
+      const chainLabels = new Set(chainComp.map((c) => c.label));
+      assert.ok(chainLabels.has('val') && chainLabels.has('tag'), `Expected val/tag on o.inner., got ${[...chainLabels]}`);
+
+      // Directive completion on `#`
+      const dirComp = await client.request('textDocument/completion', {
+        textDocument: { uri: fileUri },
+        position: { line: 0, character: 1 }, // right after `#`
+      });
+      const dirLabels = new Set(dirComp.map((c) => c.label));
+      assert.ok(dirLabels.has('repr') && dirLabels.has('align') && dirLabels.has('feature') && dirLabels.has('locality'),
+        `Expected directive completions, got ${[...dirLabels]}`);
+
+      // Struct literal field completion inside `Inner::{ `
+      const litComp = await client.request('textDocument/completion', {
+        textDocument: { uri: fileUri },
+        position: { line: 26, character: 13 }, // right after `Inner::{ `
+      });
+      assert.ok(litComp.some((c) => c.label === 'val') && litComp.some((c) => c.label === 'tag'),
+        `Expected struct literal fields, got ${JSON.stringify(litComp.map((c) => c.label))}`);
+
+      // Type Definition (`o` parameter -> `struct Outer` on line 8)
+      const typeDef = await client.request('textDocument/typeDefinition', {
+        textDocument: { uri: fileUri },
+        position: { line: 43, character: 12 }, // `o` in `o.inner.val`
+      });
+      assert.ok(typeDef && typeDef.range.start.line === 8, `typeDefinition wrong: ${JSON.stringify(typeDef)}`);
+
+      // Document Highlight (`MAGIC` has decl + refs)
+      const highlights = await client.request('textDocument/documentHighlight', {
+        textDocument: { uri: fileUri },
+        position: { line: 50, character: 18 }, // `MAGIC`
+      });
+      assert.ok(Array.isArray(highlights) && highlights.length >= 3,
+        `Expected >=3 highlights for MAGIC, got ${JSON.stringify(highlights)}`);
+
+      // Workspace Symbol search (`make`)
+      const wsSyms = await client.request('workspace/symbol', { query: 'make' });
+      assert.ok(wsSyms.some((s) => s.name === 'make_inner'), `workspace/symbol missing make_inner: ${JSON.stringify(wsSyms)}`);
+
+      // Folding Ranges
+      const folds = await client.request('textDocument/foldingRange', {
+        textDocument: { uri: fileUri },
+      });
+      assert.ok(Array.isArray(folds) && folds.length >= 6, `Expected >=6 folding ranges, got ${folds.length}`);
+
+      // Inlay Hints (inferred types on `let a = ...`, `let c = ...` and parameter names on `make_inner(a)`)
+      const hints = await client.request('textDocument/inlayHint', {
+        textDocument: { uri: fileUri },
+        range: { start: { line: 42, character: 0 }, end: { line: 54, character: 0 } },
+      });
+      assert.ok(Array.isArray(hints) && hints.length >= 2, `Expected >=2 inlay hints, got ${JSON.stringify(hints)}`);
+
+      // Call Hierarchy (prepare on `make_inner`, incoming calls includes `inspect`)
+      const chItems = await client.request('textDocument/prepareCallHierarchy', {
+        textDocument: { uri: fileUri },
+        position: { line: 25, character: 9 }, // `make_inner`
+      });
+      assert.ok(Array.isArray(chItems) && chItems.length === 1 && chItems[0].name === 'make_inner');
+      const incoming = await client.request('callHierarchy/incomingCalls', { item: chItems[0] });
+      assert.ok(incoming.some((e) => e.from.name === 'inspect'),
+        `Expected inspect in incomingCalls for make_inner, got ${JSON.stringify(incoming)}`);
+
+      // Selection Range (nested expansion from `val` -> expr -> stmt -> block -> file)
+      const selRanges = await client.request('textDocument/selectionRange', {
+        textDocument: { uri: fileUri },
+        positions: [{ line: 43, character: 21 }],
+      });
+      assert.ok(Array.isArray(selRanges) && selRanges.length === 1 && selRanges[0].parent,
+        `Expected nested selectionRange, got ${JSON.stringify(selRanges)}`);
+
+      // Code Lens (reference counts + Run Test / Run Benchmark lenses)
+      const lenses = await client.request('textDocument/codeLens', {
+        textDocument: { uri: fileUri },
+      });
+      assert.ok(Array.isArray(lenses) && lenses.length >= 5, `Expected >=5 code lenses, got ${JSON.stringify(lenses)}`);
+      assert.ok(lenses.some((l) => l.command?.title?.includes('reference')), 'Expected reference count CodeLens');
+      assert.ok(lenses.some((l) => l.command?.title?.includes('Run Test')), 'Expected Run Test CodeLens');
+      assert.ok(lenses.some((l) => l.command?.title?.includes('Run Bench')), 'Expected Run Bench CodeLens');
+
+      // Code Action quick-fixes (`E009` comma->semicolon, `E007` insert `-> Unit`)
+      const fixPath = path.join(tmpDir, 'fixes.dew');
+      const fixUri = pathToFileURL(fixPath).href;
+      const fixSrc = 'struct Bad { a: U32, b: U32 }\nfn missing_ret() { }\n';
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: fixUri, languageId: 'dew', version: 1, text: fixSrc },
+      });
+      const fixDiags = await client.waitForDiagnostics(fixUri, (d) => d.length >= 2);
+      const actions = await client.request('textDocument/codeAction', {
+        textDocument: { uri: fixUri },
+        range: { start: { line: 0, character: 0 }, end: { line: 2, character: 0 } },
+        context: { diagnostics: fixDiags },
+      });
+      assert.ok(actions.some((a) => a.title.includes(';')), `Expected E009 quick fix, got ${JSON.stringify(actions)}`);
+      assert.ok(actions.some((a) => a.title.includes('-> Unit')), `Expected E007 quick fix, got ${JSON.stringify(actions)}`);
+
+      // Latency check on real large file (`stdlib/json.dew`)
+      const jsonPath = path.join(REPO_ROOT, 'stdlib', 'json.dew');
+      const jsonUri = pathToFileURL(jsonPath).href;
+      const jsonText = fs.readFileSync(jsonPath, 'utf8');
+      const t0 = performance.now();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: jsonUri, languageId: 'dew', version: 1, text: jsonText },
+      });
+      await client.waitForDiagnostics(jsonUri);
+      const openMs = performance.now() - t0;
+      const t1 = performance.now();
+      const jsonLenses = await client.request('textDocument/codeLens', { textDocument: { uri: jsonUri } });
+      const lensMs = performance.now() - t1;
+      assert.ok(jsonLenses.length > 0, 'stdlib/json.dew should produce code lenses');
+      assert.ok(openMs < 2000 && lensMs < 500,
+        `LSP latency budget exceeded on stdlib/json.dew: open=${openMs.toFixed(1)}ms, codeLens=${lensMs.toFixed(1)}ms`);
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function testDewdropWasmCompiler() {
+  const { compileWithWasm, resolveCompilerWasmPath } = await import('../server/dewdrop-wasm.mjs');
+  const wasmPath = resolveCompilerWasmPath();
+  assert.ok(wasmPath && fs.existsSync(wasmPath), 'dewdrop.wasm must be built by `just language-service`');
+
+  // 1. Direct in-process compilation of valid Dew source -> valid Wasm binary
+  const ok = await compileWithWasm({
+    args: ['-Dtarget=wasm32-wasi', 'ok.dew'],
+    files: { 'ok.dew': 'pub fn main() -> U32 { 42u32 }\n' },
+  });
+  assert.equal(ok.exitCode, 0, `dewdrop.wasm failed on valid source: ${ok.stderr}`);
+  assert.ok(ok.artifact.length > 0 && WebAssembly.validate(ok.artifact), 'dewdrop.wasm must emit valid Wasm');
+
+  // 2. Direct in-process compilation of invalid Dew source -> structured diagnostic
+  const bad = await compileWithWasm({
+    args: ['-Dtarget=wasm32-wasi', 'bad.dew'],
+    files: { 'bad.dew': 'pub fn main() -> U32 {\n    let x: U32 = 1u64;\n    x\n}\n' },
+  });
+  assert.notEqual(bad.exitCode, 0);
+  assert.ok(bad.diagnostics.length >= 1, `Expected parsed diagnostics, got stderr: ${bad.stderr}`);
+  assert.equal(bad.diagnostics[0].file, 'bad.dew');
+  assert.equal(bad.diagnostics[0].line, 1);
+
+  // 3. LSP `dewdrop/wasmStatus` + `dewdrop/compileCheck` over stdio
+  const child = spawn(process.execPath, [SERVER_PATH], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH, DEWDROP_COMPILER_WASM: wasmPath },
+  });
+  const client = new LspTestClient(child);
+  try {
+    await client.request('initialize', { processId: process.pid, rootUri: null, capabilities: {} });
+    client.notify('initialized', {});
+    const status = await client.request('dewdrop/wasmStatus', {});
+    assert.equal(status.languageService, true);
+    assert.ok(status.compilerWasm && status.compilerWasm.endsWith('dewdrop.wasm'));
+    assert.ok(status.dewbugWasm && status.dewbugWasm.endsWith('dewbug.mjs'));
+
+    const check = await client.request('dewdrop/compileCheck', {
+      source: 'pub fn main() -> U32 { 7u32 * 6u32 }\n',
+      fileName: 'check.dew',
+      target: 'wasm32-wasi',
+    });
+    assert.equal(check.exitCode, 0, `LSP dewdrop/compileCheck failed: ${check.stderr}`);
+    assert.ok(check.bytes > 0);
+    await client.request('shutdown');
+    client.notify('exit');
+  } finally {
+    child.kill();
+  }
+}
+
+async function testDewbugWasmDebugger() {
+  const { loadDewbugWasm, encodeEvalEnv, formatEvalResult } = await import('../server/dewbug-wasm.mjs');
+  const { api } = await loadDewbugWasm();
+
+  // 1. Direct dewbug.wasm API verification: in_tape_reter, hit filter, FNV-1a, DAP frame parser
+  const { envNames, envMeta } = encodeEvalEnv([
+    { name: 'x', kind: 4, value: 19n },
+    { name: 'y', kind: 4, value: 23n },
+  ]);
+  const ev = formatEvalResult(api.dewbug_eval_expr('x + y', envNames, envMeta));
+  assert.equal(ev.ok, true);
+  assert.equal(ev.result, '42');
+  assert.equal(ev.type, 'U32');
+
+  const badEv = formatEvalResult(api.dewbug_eval_expr('x + 1u64', envNames, envMeta));
+  assert.equal(badEv.ok, false);
+  assert.equal(badEv.code, 9); // no implicit promotions
+
+  assert.equal(api.dewbug_hit_filter('>= 3', 2), 0);
+  assert.equal(api.dewbug_hit_filter('>= 3', 3), 1);
+
+  const fp = api.dewbug_fnv1a64(new TextEncoder().encode('hello'));
+  assert.equal(fp.length, 2);
+
+  const frameBytes = new TextEncoder().encode('Content-Length: 2\r\n\r\n{}');
+  const parsed = api.dewbug_dap_parse_frame(frameBytes, 0);
+  assert.equal(parsed.status, 0);
+  assert.equal(parsed.content_len, 2);
+
+  // 2. End-to-end stdio DAP session via `dewbug-wasm.mjs` + `dewdrop.wasm`
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dewbug-wasm-test-'));
+  try {
+    const srcPath = path.join(tmpDir, 'prog.dew');
+    const wasmOut = path.join(tmpDir, 'prog.wasm');
+    fs.writeFileSync(srcPath, 'pub fn main() -> U32 {\n    let answer: U32 = 21u32;\n    answer * 2u32\n}\n');
+
+    const dapScript = path.resolve(REPO_ROOT, 'editors/vscode/server/dewbug-wasm.mjs');
+    const child = spawn(process.execPath, [dapScript], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const msgs = [];
+    const waiters = [];
+    let buf = Buffer.alloc(0);
+    child.stdout.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (true) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) break;
+        const hdr = buf.subarray(0, idx).toString('ascii');
+        const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+        if (!m) break;
+        const len = Number(m[1]);
+        if (buf.length < idx + 4 + len) break;
+        const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
+        buf = buf.subarray(idx + 4 + len);
+        msgs.push(msg);
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          if (waiters[i].pred(msg)) waiters.splice(i, 1)[0].res(msg);
+        }
+      }
+    });
+    const waitFor = (pred) => {
+      const hit = msgs.find(pred);
+      if (hit) return Promise.resolve(hit);
+      return new Promise((res, rej) => {
+        const timer = setTimeout(() => rej(new Error('DAP timeout')), 10000);
+        waiters.push({ pred, res: (m) => { clearTimeout(timer); res(m); } });
+      });
+    };
+    let seq = 1;
+    const send = (command, args = {}) => {
+      const payload = Buffer.from(JSON.stringify({ seq: seq++, type: 'request', command, arguments: args }));
+      child.stdin.write(`Content-Length: ${payload.length}\r\n\r\n`);
+      child.stdin.write(payload);
+    };
+
+    try {
+      send('initialize', { adapterID: 'dewdrop' });
+      await waitFor((m) => m.event === 'initialized');
+
+      send('launch', { program: wasmOut, sources: [srcPath], build: true, stopOnEntry: true, cwd: tmpDir });
+      const launchResp = await waitFor((m) => m.command === 'launch');
+      assert.equal(launchResp.success, true, `dewbug-wasm launch failed: ${launchResp.message}`);
+      assert.ok(fs.existsSync(wasmOut), 'dewbug-wasm must emit compiled .wasm binary');
+
+      send('setBreakpoints', { source: { path: srcPath }, breakpoints: [{ line: 2 }] });
+      const bpResp = await waitFor((m) => m.command === 'setBreakpoints');
+      assert.equal(bpResp.body.breakpoints[0].verified, true);
+
+      send('configurationDone');
+      const stopped = await waitFor((m) => m.event === 'stopped');
+      assert.equal(stopped.body.reason, 'entry');
+
+      send('stackTrace', { threadId: 1 });
+      const st = await waitFor((m) => m.command === 'stackTrace');
+      assert.equal(st.body.stackFrames[0].name, 'main');
+      assert.equal(st.body.stackFrames[0].line, 2);
+
+      send('scopes', { frameId: 1 });
+      const scopes = await waitFor((m) => m.command === 'scopes');
+      assert.ok(scopes.body.scopes.length >= 2);
+
+      send('variables', { variablesReference: 1 });
+      const vars = await waitFor((m) => m.command === 'variables');
+      assert.ok(vars.body.variables.some((v) => v.name === 'answer' && v.value === '21'));
+
+      send('evaluate', { expression: 'answer * 2u32 + 1u32', frameId: 1 });
+      const evalResp = await waitFor((m) => m.command === 'evaluate');
+      assert.equal(evalResp.success, true);
+      assert.equal(evalResp.body.result, '43');
+      assert.equal(evalResp.body.type, 'U32');
+
+      send('dewdrop/tasks', {});
+      const tasksResp = await waitFor((m) => m.command === 'dewdrop/tasks');
+      assert.equal(tasksResp.success, true);
+      assert.ok(tasksResp.body.tasks.length === 1);
+
+      send('continue', { threadId: 1 });
+      const exited = await waitFor((m) => m.event === 'exited');
+      assert.equal(exited.body.exitCode, 42);
+
+      send('disconnect');
+      await new Promise((r) => child.once('close', r));
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
   await testLspStdioServer();
   await testAuditRegressions();
+  await testModernDewAndLsp317();
+  await testDewdropWasmCompiler();
+  await testDewbugWasmDebugger();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 
