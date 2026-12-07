@@ -28,7 +28,7 @@ COMPILER_HOT_PATHS = (
 
 
 def compiler_hot_paths(args, target, tasks):
-    return (args.compiler_host and target == "x86_64" and not tasks
+    return (args.compiler_host and target in ("x86_64", "riscv64") and not tasks
             and not getattr(args, "native_debug_inspect", False))
 
 
@@ -66,7 +66,7 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=
     if getattr(args, "debugger_host", False):
         sources.append("dewbug/native/linux_ptrace.S")
     if compiler_hot_paths(args, target, tasks):
-        sources.append("runtime/linux/compiler_hot_paths.S")
+        sources.append("runtime/linux/compiler_hot_paths.S" if target == "x86_64" else f"runtime/linux/compiler_hot_paths_{target}.S")
     if tasks:
         sources.extend(("runtime/checked/task_options.S", "runtime/foundation/linux_thread.S"))
     flags = ("-DDEW_DEBUG_UNWIND",) if getattr(args, "native_debug_info", "none") != "none" else ()
