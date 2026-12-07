@@ -59,6 +59,99 @@ build:
 
 alias all := build
 
+# Build the Lean proofs and audit their axiom dependencies.
+check-proofs:
+    cd proofs && lake build
+    cd proofs && lake env lean CheckAxioms.lean
+    cd proofs && lake env lean CheckKeywords.lean
+
+# Replay the compiled declarations in a separate kernel process for each module.
+check-proof-kernel: check-proofs
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd proofs
+    for source in Dewdrop/*.lean; do
+        module="${source#Dewdrop/}"
+        lake env leanchecker -v "Dewdrop.${module%.lean}"
+    done
+
+# Exercise production symbol, keyword and local binding lookup.
+check-name-resolution: self-host
+    {{ quote(PYTHON) }} scripts/check_name_resolution.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_binding_growth.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ if os() + "/" + arch() == "linux/x86_64" { quote(PYTHON) + " scripts/check_short_name_key.py --compiler " + quote(SELF_HOST_EXE) } else { "echo 'Skipping the linked x86-64 short-name probe on this host'" } }}
+
+# Execute the Windows AArch64 frame layout inside a Linux QEMU calling harness.
+check-arm-saved-frame: self-host
+    {{ quote(PYTHON) }} scripts/check_arm_saved_frame.py --compiler {{ quote(SELF_HOST_EXE) }}
+
+# Exercise record optimizer traces, initializer effects and generic-table growth on Linux.
+check-record-compiler: self-host check-proofs
+    {{ quote(PYTHON) }} scripts/check_lean_record_passes.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_record_init.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_name_resolution.py --compiler {{ quote(SELF_HOST_EXE) }} --lean
+
+# Exercise call analysis and the linked recursion runtime on Linux.
+check-call-compiler: self-host check-proofs
+    {{ quote(PYTHON) }} scripts/check_call_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
+    {{ quote(PYTHON) }} scripts/check_fnptr_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --lake lake --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
+    {{ quote(PYTHON) }} scripts/check_indirect_recursion.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_indirect_arguments.py --compiler {{ quote(SELF_HOST_EXE) }} --force-snapshot
+    {{ quote(PYTHON) }} scripts/check_guard_purity.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_call_graph.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_return_facts.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_recursion_runtime.py --compiler {{ quote(SELF_HOST_EXE) }} --bootstrap build/dewdrop
+
+# Check production token spans and fresh scalar artifacts against their source bytes.
+check-lexer-compiler: self-host check-proofs
+    {{ quote(PYTHON) }} scripts/check_lean_lexer.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_lexer_scalar.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_expression_line_breaks.py --compiler {{ quote(SELF_HOST_EXE) }}
+    if [ "$(uname -s)" = Linux ] && command -v clang >/dev/null && { command -v lld >/dev/null || command -v ld.lld >/dev/null; } && { command -v qemu-aarch64 >/dev/null || command -v qemu-aarch64-static >/dev/null; } && { command -v qemu-riscv64 >/dev/null || command -v qemu-riscv64-static >/dev/null; }; then \
+        {{ quote(PYTHON) }} scripts/check_lean_expression_line_result.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }} --run-native; \
+    else \
+        {{ quote(PYTHON) }} scripts/check_lean_expression_line_result.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}; \
+    fi
+
+# Replay packed cache records and pre-encoding row relocation on a Linux compiler host.
+check-tape-compiler: self-host check-proofs
+    {{ quote(PYTHON) }} scripts/check_tape_dispatch.py
+    {{ quote(PYTHON) }} scripts/check_lean_tape_compaction.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_tape_cache.py --compiler {{ quote(SELF_HOST_EXE) }}
+    if [ "$(uname -s)" = Linux ] && { [ "$(uname -m)" = x86_64 ] || command -v qemu-x86_64 >/dev/null || command -v qemu-x86_64-static >/dev/null; }; then \
+        {{ quote(PYTHON) }} scripts/check_tape_cache_interop.py --compiler {{ quote(SELF_HOST_EXE) }} --objcopy {{ quote(LLVM_OBJCOPY) }}; \
+    fi
+
+# Check fresh SSA dumps, Wasm modules and native objects against their sources.
+check-proof-artifacts: self-host check-proofs
+    {{ quote(PYTHON) }} scripts/check_lean_direct_calls.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_call_arguments.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_aggregate_return.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_enum.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_records.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_record_ssa.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_tape.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_numeric.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_control.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_cfg.py fixtures/proofs/control-branch.dew --compiler {{ quote(SELF_HOST_EXE) }} --signature 'branch_compare(U32,U32)->U32'
+    {{ quote(PYTHON) }} scripts/check_lean_dead_results.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_if_conversion.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_wasm.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_loop.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_call.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_x86.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_x86_leaf.py fixtures/proofs/x86-leaf-generic.dew --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_aarch64.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_aarch64_leaf.py fixtures/proofs/x86-leaf-generic.dew --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_rv64.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_rv64_leaf.py fixtures/proofs/x86-leaf-generic.dew --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_native_call.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_indirect_native.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_lean_checked_numeric.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
+    if [ "$(uname -s)" = Linux ] && { [ "$(uname -m)" = x86_64 ] || command -v qemu-x86_64 >/dev/null || command -v qemu-x86_64-static >/dev/null; }; then \
+        {{ quote(PYTHON) }} scripts/check_lean_checked_arrays.py --compiler {{ quote(SELF_HOST_EXE) }}; \
+    fi
+
 # Build and execute a fresh freestanding runtime foundation with no Zig commands.
 check-foundation *args:
     {{ quote(PYTHON) }} scripts/check_foundation.py --goose {{ quote(GOOSE) }} {{ args }}
@@ -120,6 +213,7 @@ self-host: build
         outdated=false
         for source in justfile build/dewdrop \
             scripts/build_self_host.py scripts/link_native.py scripts/native_link.py \
+            tooling/cli/link_native.dew \
             scripts/checked_runtime.py scripts/link_checked_desktop.py \
             scripts/debug_runtime_layout.py scripts/dwarf_elf.py scripts/dwarf_macho.py \
             scripts/codeview.py scripts/windows_unwind.py scripts/package_link.py \
@@ -140,12 +234,13 @@ self-host: build
         stages=$(mktemp -d "$directory/.self-host.XXXXXX")
         trap 'rm -rf -- "$stages"' EXIT
         {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/bootstrap"
-        if [[ -x build/dewlink ]]; then
+        linker=$({{ quote(just_executable()) }} --quiet _fresh-compiler-host-dewlink)
+        if [[ -n "$linker" ]]; then
             mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
             "$stages/bootstrap" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
-            build/dewlink --compiler-host --target x86_64 --os linux --compiler "$stages/bootstrap" "$stages/stage2.o" -o "$stages/stage2"
+            "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/bootstrap" "$stages/stage2.o" -o "$stages/stage2"
             "$stages/stage2" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage3.o"
-            build/dewlink --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
+            "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
         else
             {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage2" --dew-compiler "$stages/bootstrap"
             {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage3" --dew-compiler "$stages/stage2"
@@ -157,6 +252,20 @@ self-host: build
     fi
     printf '%s\n' "$spec" > "$stamp_tmp"
     mv "$stamp_tmp" "$stamp"
+
+# The compiler-host wrap list is compiled into dewlink. This selection
+# can run before self-host exists, since dewlink itself depends on it.
+_fresh-compiler-host-dewlink:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    linker=build/dewlink
+    manifest=tooling/cli/sources_link.txt
+    if [[ ! -x "$linker" || ! -s "$manifest" || "$manifest" -nt "$linker" ]]; then exit 0; fi
+    while IFS= read -r source || [[ -n "$source" ]]; do
+        if [[ "$source" =~ ^[[:space:]]*(#|$) ]]; then continue; fi
+        if [[ ! -f "$source" || "$source" -nt "$linker" ]]; then exit 0; fi
+    done < "$manifest"
+    printf '%s\n' "$linker"
 
 # Build the standalone zero-libc native Dew linker (`build/dewlink`).
 dewlink: self-host
@@ -361,8 +470,12 @@ _link-self-host-rebuild:
     if [[ "$(uname -s)" == Linux && ( ! -x build/dewlink || ! -x build/dew ) ]]; then
         {{ quote(just_executable()) }} dew
     fi
-    if [[ "$platform" == linux-* && -x build/dewlink ]]; then
-        build/dewlink --compiler-host --target "$arch" --os linux --compiler {{ quote(SELF_HOST_EXE) }} \
+    linker=""
+    if [[ "$platform" == linux-* ]]; then
+        linker=$({{ quote(just_executable()) }} --quiet _fresh-compiler-host-dewlink)
+    fi
+    if [[ -n "$linker" ]]; then
+        "$linker" --compiler-host --target "$arch" --os linux --compiler {{ quote(SELF_HOST_EXE) }} \
             "$rebuild/fixtures/complete-compiler.$arch.o" -o "$rebuild/dewdrop-native$suffix"
     else
         {{ quote(PYTHON) }} scripts/link_native.py "$platform" "$rebuild/fixtures/complete-compiler.$arch.o" \

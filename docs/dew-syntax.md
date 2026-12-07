@@ -46,8 +46,10 @@ Top-level names are unique across the joined module. Build tooling supplies
 the source files and the compiler resolves all their declarations together.
 Declare calls across a package or host ABI with `extern`.
 
-Names and keywords are case-sensitive. Source locations are byte offsets and
-diagnostics recover one-based line and column numbers from those offsets.
+Names and keywords are case-sensitive. Source locations are byte offsets.
+Terminal diagnostics report one-based lines and columns within the selected
+file. On valid UTF-8, each Unicode scalar value counts as one column, including
+a tab. The caret padding preserves tabs from the source.
 
 ### 1.2 Whitespace, line breaks, and comments
 
@@ -59,6 +61,13 @@ be used instead. Semicolons are therefore accepted but generally optional.
 An expression continues across a line break when its preceding syntax is
 incomplete, for example after a binary operator, comma, or opening delimiter.
 A line break before a new operator ends a complete outer expression.
+For example, a block ending with `99i32` on one line and `-57i32` on the
+next evaluates to `-57i32`. To subtract across lines, place the binary
+minus at the end of the first line or group the expression in parentheses.
+Inside parentheses, call argument lists, array literals, and subscripts,
+a binary operator may begin the next line. A required continuation can
+also start on the next line, for example the field name after a dot or the
+opening parenthesis after an explicit list of call type arguments.
 
 `//` starts a line comment that continues to the next CR or LF or to end of
 file. `/* ... */` delimits a block comment (non-nesting; may span multiple
@@ -73,6 +82,8 @@ digits, or `_`:
 identifier = ("A".."Z" | "a".."z" | "_")
              ("A".."Z" | "a".."z" | "0".."9" | "_")*
 ```
+
+Identifiers compare by their complete, case-sensitive ASCII spelling.
 
 Keywords, scalar type names, and built-in operation names are reserved where a
 new declaration, parameter, local, type parameter, method, or pattern binding
@@ -516,6 +527,7 @@ type         = scalar-type
              | identifier "<" types ">"
              | "Array" "<" type ">"
              | "Ref" "<" type ">"
+             | "unsafe"? "fn" "(" (type ("," type)* ","?)? ")" "->" type
              | "[" ("U8" | "u8") ";" decimal "]"
              | "(" ")"
              | "(" type ")"
@@ -524,7 +536,8 @@ type         = scalar-type
 
 `()` in type position is `Unit`. Parentheses around one type are grouping.
 Applied types accept at most six arguments, except that products have their
-separate 32-field limit.
+separate 32-field limit. A function pointer signature accepts up to six
+parameters and one result with representations supported by the scalar ABI.
 
 ### 3.1 Scalar and vector types
 
@@ -903,10 +916,19 @@ omitted or must match the concrete implementation owner. A method without
 resolved type; generic impl blocks and method-local type parameters are not
 supported.
 
-Recursion is opt-in. Every call-graph cycle must cross at least one function
-declared `recursive fn`. Entering a marked recursive function increments a
-checked runtime depth, and at most 64 marked entries may be live. Direct and
-mutual cycles that do not cross a marked entry are compile errors.
+Recursion is opt-in. Every call-graph cycle must enter a depth-charged
+`recursive fn` body. At most 256 charged entries may be live in one checked
+context. A guarded entry evaluates its guards and any early return before
+the body charges depth. A cycle entirely within those entry paths is a
+compile error.
+
+For native calls through a typed function pointer, the compiler tracks known
+Dew targets. If it cannot resolve a call to particular declarations, it
+considers address-taken Dew functions with the same signature, including
+functions whose addresses occur later in the source. This conservative check
+can reject a program when a matching function never reaches that call at
+run time. Code supplying a pointer from a foreign function or a raw address
+is responsible for its target and any re-entry into Dew.
 
 ### 6.1 Function guards (`guard`)
 
@@ -946,7 +968,7 @@ Normative rules:
   negated fact (`!cond`) for all subsequent guards and body statements.
 - **Pure conditions:** The `<expr : Bool>` condition in a `guard` must be pure
   (no mutations, allocations, loops, `assert`, `spawn`/`join`, `black_box`, or
-  calls to `extern`, `recursive`, or impure functions). Only function parameters
+  calls through function pointers or to `extern`, `recursive`, or impure functions). Only function parameters
   and `const` bindings are in scope.
 - **`freestanding;` units:** `guard <expr> panic` is disallowed in
   `freestanding;` compilation units (consistent with `assert` and implicit
@@ -1164,7 +1186,7 @@ memory when byte data is present. Serialized `emit` output is staged in a
 The machine call stack, Dew scratch-slot stack, recursive arena, exact roots,
 and callback-depth stack are separate resources. Exhausting one does not
 silently consume another. The callback stack has 32 permits and the marked
-recursion stack has 64 entries.
+recursion counter permits 256 live marked entries.
 
 The emitted Wasm object uses the multi-memory proposal: zero or more root
 memories, a scratch memory, an optional literal-byte memory, and an optional
@@ -1455,8 +1477,11 @@ units):
   `var buf: T = zeroed;`, `addr_of(binding)` (`USize`), `addr_of_mut(var_binding)`
   (`USize`, requires `var`).
 - Typed function pointers: `fn(T1, T2) -> R` (and `unsafe fn(...) -> ...`),
-  with zero-niche `Option<fn(...) -> ...>`, indirect calls, and `fn_ptr_addr` /
-  `fn_ptr_from_addr` conversions.
+  with zero-niche `Option<fn(...) -> ...>`. Native targets support
+  `fn_ptr(name)`, indirect calls, and `fn_ptr_address` / `fn_ptr_from_addr`
+  conversions. Calling an unsafe function pointer requires an `unsafe` context.
+  Wasm targets support pointer type layout and diagnose these operations during
+  compilation.
 - Standard library pointer and slice abstractions live in `stdlib/ptr.dew`
   (`Ptr<T>`, `MutPtr<T>`, `NonNull<T>`), `stdlib/slice.dew` (`Slice<T>`,
   `MutSlice<T>`), `stdlib/addr.dew` (`PhysAddr`, `VirtAddr`, `PageAddr`,

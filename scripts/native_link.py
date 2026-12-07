@@ -23,7 +23,7 @@ COMPILER_HOT_PATHS = (
     "ds_compiler_row_mask", "ds_compiler_load_tape", "ds_compiler_save_tape",
     "ds_compiler_reset_words", "ds_compiler_unalias", "ds_compiler_clean_tape",
     "dh_source_byte", "dh_source_digit_end", "dh_source_word_end", "dh_source_layout_end",
-    "dh_source_scan_token", "dh_source_name_hash64", "dh_source_brace_special",
+    "dh_source_scan_token", "dh_source_short_key", "dh_source_name_hash64", "dh_source_brace_special",
 )
 
 

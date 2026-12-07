@@ -67,6 +67,7 @@ Alongside the human-readable guides above, this repository maintains normative t
 | [Production Runtime Migration](runtime-migration.md) | Target support & verification matrix, clean no-Zig build steps, and performance measurements. |
 | [Runtime Dependency Inventory](runtime-inventory.md) | Inventory of checked runtime primitives and platform contracts. |
 | [Binary Encoders](encoders.md) | Machine-code and Wasm encoder APIs, opcode catalogs, and regeneration instructions. |
+| [Lean proofs](../proofs/README.md) | Which source programs, emitted artifacts, analyzer transformations and runtime operations have machine-checked guarantees, and how to run the checks. |
 | [Retained-Tape Scaling](retained-tape-scaling.md) | Wall-time and peak-RSS scaling benchmarks (up to 16,384 routines) and 40-file self-build timings. |
 | [Stage 0 Contract](stage-0.md) | Historical hard-slice grammar, exact records/roots, and early compiler stage design. |
 | [Checked Storage Layout](../runtime/checked/layout.md) | Byte-level layout of the checked runtime context, scratch slots, and arena. |

@@ -193,6 +193,8 @@ fn register_guard_header(module: Words, row: U32) -> U32 {
     module[info + 12] = unchecked;
     copy_locality(module, row, unchecked);
     // Recursion depth is accounted for once on entry to the unchecked body.
+    // Calls in the checked header precede that entry and remain ordinary.
+    add_recursion_edge(module, row, unchecked);
     module[row + 15] = module[row + 15] & (4294967295u32 ^ 536870912u32);
     let entry = module.length;
     module.push(row);
@@ -212,19 +214,55 @@ fn guard_service_is_pure(service: U32) -> Bool {
         service == 27 || service == 29
 }
 
+fn guard_row_is_pure(tape: Words, row: U32) -> Bool {
+    let op = tape[row];
+    // Taking an address does not call the function or access the storage.
+    // A typed indirect call, in contrast, has no guard purity guarantee.
+    if native_effect_op(op) { return op == 608 || op == 610; }
+    if op == OP_OBJECT_ALLOC || op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE ||
+        op == OP_SCRATCH_MARK || op == OP_OBJECT_COPY || op == OP_SCRATCH_RESTORE ||
+        op == OP_GUARD_TRUE || op == OP_BLACK_BOX || op == OP_OBJECT_REGION || op == OP_TRAP ||
+        (op >= 586 && op <= 588) || (op >= 592 && op <= 594) { return false; }
+    if op == OP_EDGE || op == OP_BRANCH {
+        let target = tape[row + 2];
+        if target != 0 && target <= row { return false; }
+        if op == OP_BRANCH {
+            let no_target = tape[row + 6];
+            if no_target != 0 && no_target <= row { return false; }
+        }
+    }
+    if op == OP_RUNTIME_CALL { return guard_service_is_pure(tape[row + 1] & 63); }
+    true
+}
+
+fn retained_guard_body_is_pure(module: Words, body: U32) -> Bool {
+    if body == 0 { return true; }
+    let rows: Array<U32> = [];
+    let tape = &rows;
+    load_body(module, body, tape);
+    var row = 7u32;
+    while row < tape.length {
+        if !guard_row_is_pure(tape, row) { return false; }
+        row = row + 7;
+    }
+    true
+}
+
 recursive fn guard_callee_is_pure(module: Words, callee: U32, budget: U32) -> Bool {
     if budget == 0 { return false; }
     if module[callee + 3] == 2 {
         let raw = module[callee + 11];
         return raw >= 275 && raw <= 282;
     }
-    if recursive_function(module, callee) { return false; }
+    if recursive_function(module, callee) || module[callee + 6] < 2 { return false; }
+    // Total leaves have a verified scalar body. Their arithmetic summary
+    // can reuse bits that carry effect flags for other callees.
     if total_leaf(module, callee) { return true; }
-    if module[callee + 6] < 2 { return false; }
     let readonly_rt = 1u32 | (1u32 << 5) | (1u32 << 9) | (1u32 << 12) | (1u32 << 13) |
         (1u32 << 19) | (1u32 << 20) | (1u32 << 21) | (1u32 << 22) | (1u32 << 27) | (1u32 << 29);
     if (module[callee + 14] & (4294967295u32 ^ readonly_rt)) != 0 { return false; }
     if (module[callee + 22] & (4u32 | 8u32 | 16u32 | 64u32 | 256u32)) != 0 { return false; }
+    if !retained_guard_body_is_pure(module, module[callee + 11]) { return false; }
     var edge = module[callee + 8];
     while edge != 0 {
         if !guard_callee_is_pure(module, module[edge], budget - 1) { return false; }
@@ -238,20 +276,8 @@ fn guard_expr_is_pure(tape: Words, start_row: U32, module: Words) -> Bool {
     let end = tape.length;
     while row < end {
         let op = tape[row];
-        if op == 8 || op == 12 || op == 14 || op == 18 || op == 19 || op == 20 ||
-            op == 25 || op == 42 || op == 43 || op == 47 {
-            return false;
-        }
-        if op == 22 || op == 23 {
-            let tgt = tape[row + 2];
-            if tgt != 0 && tgt <= row { return false; }
-            if op == 22 {
-                let no_tgt = tape[row + 6];
-                if no_tgt != 0 && no_tgt <= row { return false; }
-            }
-        } else if op == 28 {
-            if !guard_service_is_pure(tape[row + 1] & 63) { return false; }
-        } else if op == 4 {
+        if op == OP_RETURN || !guard_row_is_pure(tape, row) { return false; }
+        if op == OP_CALL {
             if !guard_callee_is_pure(module, tape[row + 1], 16) { return false; }
         }
         row = row + 7;
@@ -340,14 +366,15 @@ fn parse_guard_condition(start: U32, limit: U32, nesting: U32, module: Words, ca
     parsed
 }
 
-// Parse and lower the guard header inside the checked entry function `row`.
-// Returns u32_pair(live, cursor) where live == 1 if execution can reach the body.
-fn parse_guard_header_checked(tape: Words, module: Words, row: U32, entry: U32, nesting: U32) -> U64 {
+// Parse checked guards starting at the supplied cursor. The high word allows
+// the same parser to visit later guards on a discarded tape.
+fn parse_guard_header_part(tape: Words, module: Words, row: U32, entry: U32, nesting: U32, start: U64) -> U64 {
     let limit = module[row + 5];
     let guard_end = module[entry + 2];
     let expected = module[row + 18];
     let hint = if expected == 10 { 0u32 } else { expected };
-    var cursor = module[row + 4];
+    var cursor = u32_low(start);
+    let discard = u32_high(start) != 0;
     let debugging = debug_tape_enabled(tape);
     while cursor < guard_end {
         let item = scan_range(cursor, limit);
@@ -366,7 +393,10 @@ fn parse_guard_header_checked(tape: Words, module: Words, row: U32, entry: U32, 
             if u32_high(after) == 0 { return expression_error(u32_low(after)); }
             cursor = u32_low(after);
             if debugging { tape[debug_stmt + 3] = as_stop; }
-            if emit_guard_panic(tape, cond) != 0 { return u32_pair(0, cursor); }
+            if emit_guard_panic(tape, cond) != 0 {
+                if !discard { return u32_pair(0, cursor); }
+                continue;
+            }
             assume_guard_condition(tape, cond, false);
             continue;
         }
@@ -387,7 +417,9 @@ fn parse_guard_header_checked(tape: Words, module: Words, row: U32, entry: U32, 
             let prepared = prepare_return(tape, u32_low(ret_val), module, row, af);
             if u32_high(prepared) == 4294967295u32 { return prepared; }
             value_node(tape, 25, u32_low(prepared), 0, 0);
-            return u32_pair(0, u32_low(boundary));
+            cursor = u32_low(boundary);
+            if !discard { return u32_pair(0, cursor); }
+            continue;
         }
         tape[6] = tape[6] | 1u32;
         let branch = value_node(tape, 22, cond, 0, 0);
@@ -411,6 +443,28 @@ fn parse_guard_header_checked(tape: Words, module: Words, row: U32, entry: U32, 
         if !const_false { assume_guard_condition(tape, cond, false); }
     }
     u32_pair(1, cursor)
+}
+
+// A terminating guard ends emitted control flow, but later guard expressions
+// still contribute ordinary source call edges.
+fn parse_guard_header_checked(tape: Words, module: Words, row: U32, entry: U32, nesting: U32) -> U64 {
+    let live = parse_guard_header_part(tape, module, row, entry, nesting, u32_pair(module[row + 4], 0));
+    let cursor = u32_high(live);
+    if u32_low(live) == 0 && cursor < module[entry + 2] &&
+        module[module_info(module) + INFO_RECURSION_CALLER] != 0 {
+        let discarded: Array<U32> = [];
+        let saved_runtime = module[row + 14];
+        let saved_invoke_head = module[row + 8];
+        let saved_invoke_tail = module[row + 9];
+        copy_code_words(&discarded, 0, tape, 0, tape.length);
+        let parsed = parse_guard_header_part(&discarded, module, row, entry, nesting, u32_pair(cursor, 1));
+        module[row + 14] = saved_runtime;
+        module[row + 8] = saved_invoke_head;
+        module[row + 9] = saved_invoke_tail;
+        if saved_invoke_tail != 0 { module[saved_invoke_tail + 1] = 0; }
+        if u32_high(parsed) == U32_MAX { return parsed; }
+    }
+    live
 }
 
 // Build the direct delegation call from checked_row to unchecked_row after
@@ -682,8 +736,9 @@ fn emit_direct_unchecked_call(tape: Words, module: Words, routines: U64, arg_and
     let aggregate = is_aggregate_repr(module, ty);
     let copy_args = module[unchecked + 19] != 0;
     let guarded = recursive_function(module, unchecked);
-    if module[unchecked + 3] != 2 && !guarded && module[unchecked + 6] < 2 &&
-        module[module_info(module) + 6] < 32 {
+    let callee_state = module[unchecked + 6];
+    if module[unchecked + 3] != 2 && !guarded && callee_state < 2 &&
+        (callee_state == 1 || module[module_info(module) + 6] < 32) {
         let failure = evaluate_function(unchecked, module);
         if failure != 0 { return expression_error(failure - 1); }
     }
@@ -1189,11 +1244,13 @@ fn inline_callee_guards(tape: Words, module: Words, routines: U64, entry_and_arg
     let saved_branch = module[info + 28];
     let saved_heads = module[info + 29];
     let saved_gens = module[info + 30];
+    let saved_hashes = module[info + INFO_BINDING_HASHES];
     let saved_gen = module[info + 31];
     let saved_buckets = module[info + 32];
     let saved_cap = module[info + 34];
     let saved_live = module[info + 35];
     let saved_type_ctx = module[info + 45];
+    let saved_recursion_caller = module[info + INFO_RECURSION_CALLER];
     let saved_scope = tape[1];
     let next_gen = module[info + 33] + 1;
     module[info + 33] = next_gen;
@@ -1203,6 +1260,8 @@ fn inline_callee_guards(tape: Words, module: Words, routines: U64, entry_and_arg
     module[info + 32] = 0;
     module[info + 35] = 0;
     module[info + 45] = if specialized_routine(module, callee) { callee } else { 0u32 };
+    // The original checked wrapper records calls in its own guard clauses.
+    module[info + INFO_RECURSION_CALLER] = 0;
     module[entry + 4] = module[entry + 4] | 1u32;
 
     // Bind callee's parameters to the caller's already-evaluated argument SSA values
@@ -1242,6 +1301,7 @@ fn inline_callee_guards(tape: Words, module: Words, routines: U64, entry_and_arg
     } else {
         module[info + 29] = saved_heads;
         module[info + 30] = saved_gens;
+        module[info + INFO_BINDING_HASHES] = saved_hashes;
         module[info + 34] = saved_cap;
     }
     module[info + 28] = saved_branch;
@@ -1249,6 +1309,7 @@ fn inline_callee_guards(tape: Words, module: Words, routines: U64, entry_and_arg
     module[info + 32] = saved_buckets;
     module[info + 35] = saved_live;
     module[info + 45] = saved_type_ctx;
+    module[info + INFO_RECURSION_CALLER] = saved_recursion_caller;
     module[info + 6] = active;
     tape[1] = saved_scope;
 

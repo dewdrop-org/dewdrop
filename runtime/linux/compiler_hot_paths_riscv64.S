@@ -492,6 +492,10 @@ fast_entry dh_source_layout_end
 slow_tail dh_source_layout_end
 
 .p2align 2
+fast_entry dh_source_short_key
+    tail dh_source_short_key_portable
+    .size __wrap_dh_source_short_key, .-__wrap_dh_source_short_key
+
 fast_entry dh_source_name_hash64
     slli t2, a0, 32
     srli t2, t2, 32

@@ -62,6 +62,39 @@ def arm_stack_adjust(instruction, *, restore):
     return units << (12 if instruction & (1 << 22) else 0)
 
 
+def arm_stack_probe(text, pc, function):
+    """Recognize the complete page-probe loop emitted by arm_stack_probe."""
+    start = pc
+    end = function.end
+    if pc + 4 > end:
+        return None
+    movz = arm_word(text, pc)
+    if movz & 0xFFE0001F != 0x52800010:  # movz w16, #pages_low
+        return None
+    pages = (movz >> 5) & 0xFFFF
+    pc += 4
+    movk = arm_word(text, pc)
+    if movk & 0xFFE0001F == 0x72A00010:  # movk w16, #pages_high, lsl #16
+        high = (movk >> 5) & 0xFFFF
+        if not 0 < high < 16:
+            raise ValueError(f"invalid AArch64 PE stack probe page count in {function.name}")
+        pages |= high << 16
+        pc += 4
+    loop = (0xD14007FF, 0xF90003FF, 0x71000610, 0x54FFFFA1)
+    # sub sp,sp,#4096; str xzr,[sp]; subs w16,w16,#1; b.ne to sub
+    if (pages == 0 or pc + 16 > end
+            or tuple(arm_word(text, at) for at in range(pc, pc + 16, 4)) != loop):
+        raise ValueError(f"unsupported AArch64 PE stack probe at {function.name}+{start - function.first}")
+    pc += 16
+    remainder = arm_stack_adjust(arm_word(text, pc), restore=False) if pc + 4 <= end else 0
+    if remainder:
+        if (remainder >= 4096 or remainder % 16 or pc + 8 > end
+                or arm_word(text, pc + 4) != 0xF90003FF):
+            raise ValueError(f"unsupported AArch64 PE stack probe tail at {function.name}+{pc - function.first}")
+        pc += 8
+    return pc, (pages << 12) + remainder
+
+
 def arm_save_directive(registers, offset):
     if offset < 0 or offset > 504 or offset % 8:
         raise ValueError("AArch64 PE unwind save is outside its encodable stack range")
@@ -83,10 +116,22 @@ def arm_prologue(points, text, function, rules):
     points[start + 8].append(".seh_set_fp")
     pc = start + 8
     amount = 0
-    while part := arm_stack_adjust(arm_word(text, pc), restore=False):
-        amount += part
-        pc += 4
-        points[pc].append(f".seh_stackalloc {part}")
+    if probe := arm_stack_probe(text, pc, function):
+        probe_end, amount = probe
+        # Windows prologue unwind selects operations by instruction address.
+        # Each probe instruction needs a slot even if the loop repeats. The
+        # preceding set_fp unwinds SP := x29 regardless of how far the probe
+        # got. The saved GP spills follow the loop, so an unwind during it
+        # skips them. Once a spill has executed, SP is at its final offset.
+        # https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling
+        for after in range(pc + 4, probe_end + 1, 4):
+            points[after].append(".seh_nop")
+        pc = probe_end
+    else:
+        while part := arm_stack_adjust(arm_word(text, pc), restore=False):
+            amount += part
+            pc += 4
+            points[pc].append(f".seh_stackalloc {part}")
     spills = {}
     saves = (rule for rule in rules if rule.operation == 0x80 and rule.pc > start + 8)
     for address, registers in groupby(saves, key=lambda rule: rule.pc):

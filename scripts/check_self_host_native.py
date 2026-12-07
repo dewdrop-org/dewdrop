@@ -125,6 +125,62 @@ def fixture_profile(name, target):
     return f"-Dtarget={target}-fp16" if name == "simd-fp16" else f"-Dtarget={target}"
 
 
+def recursion_source(count, back_edge=None, marked=None, *, dead=False, guard=False, dead_guard=False):
+    bodies = []
+    for index in range(count):
+        prefix = "recursive " if index == marked else ""
+        target = index + 1 if index + 1 < count else back_edge
+        if target is None:
+            body = "n"
+        elif dead_guard and index == count - 1:
+            body = f"guard true return n; guard n == 0u32 return step_{target}(n); n"
+        elif dead and index == count - 1:
+            body = f"if false {{ step_{target}(n - 1u32) }} else {{ n }}"
+        elif guard and index == 0:
+            body = f"guard n == 0u32 return n; step_{target}(n - 1u32)"
+        else:
+            body = f"if n == 0u32 {{ n }} else {{ step_{target}(n - 1u32) }}"
+        bodies.append(f"{prefix}fn step_{index}(n: U32) -> U32 {{ {body} }}")
+    entry = "42u32" if dead or dead_guard else "step_0(2u32)"
+    return "\n".join(bodies) + f"\npub fn main() -> U32 {{ {entry} }}\n"
+
+
+def check_recursion_cycles(oracle, compiler, launcher, directory):
+    cases = (
+        ("deep-acyclic", recursion_source(96), True),
+        ("eager-cycle", recursion_source(31, 0), False),
+        ("at-eager-limit", recursion_source(32, 0), False),
+        ("past-eager-limit", recursion_source(33, 0), False),
+        ("late-two-cycle", recursion_source(33, 31), False),
+        ("dead-unused-cycle", recursion_source(41, 0, dead=True), False),
+        ("dead-guard-cycle", recursion_source(41, 0, dead_guard=True), False),
+        ("guarded-cycle", recursion_source(33, 0, guard=True), False),
+        ("freestanding-cycle", "freestanding;\n" +
+         recursion_source(33, 0).replace("pub fn main", "export fn main"), False),
+        ("marked-cycle", recursion_source(96, 0, marked=47), True),
+        ("marked-guarded-cycle", recursion_source(33, 0, marked=0, guard=True), True),
+    )
+    for name, source, accepted in cases:
+        path = directory / f"recursion-{name}.dew"
+        path.write_text(source, encoding="utf-8")
+        expected = 0 if accepted else 1
+        if oracle:
+            run = subprocess.run((oracle, "--check", path), capture_output=True, timeout=60)
+            if run.returncode != expected or (
+                not accepted and b"recursive call cycle requires a recursive fn" not in run.stdout
+            ):
+                raise RuntimeError(f"{path.name}: bootstrap status {run.returncode}, {run.stdout!r}, {run.stderr!r}")
+        if compiler:
+            for options in ((), ("--dump-ir", "--no-optimize", "-Dtarget=wasm32-unknown")):
+                with path.open("rb") as input_stream:
+                    run = subprocess.run((*launcher, compiler, *options), stdin=input_stream,
+                                         capture_output=True, timeout=60)
+                valid_artifact = bool(run.stdout) if accepted else not run.stdout
+                valid_diagnostic = not run.stderr if accepted else b"must be declared with `recursive fn`" in run.stderr
+                if run.returncode != expected or not valid_artifact or not valid_diagnostic:
+                    raise RuntimeError(f"{path.name} {options}: self-host status {run.returncode}, {run.stderr!r}")
+
+
 def check_source_files(directory, compile_files, targets):
     library = directory / "lib"
     library.mkdir(parents=True)
@@ -858,6 +914,9 @@ def main():
     with ExitStack() as stack:
         directory = (args.fixtures.resolve() if args.fixtures else
                      Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="dewdrop-self-host-cases-"))))
+        directory.mkdir(parents=True, exist_ok=True)
+        check_recursion_cycles(args.oracle.resolve() if args.oracle else None,
+                               args.compiler.resolve() if args.compiler else None, args.launcher, directory)
         if args.oracle:
             prepare(args.oracle.resolve(), directory)
         if args.compiler:
