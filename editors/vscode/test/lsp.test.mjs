@@ -159,6 +159,7 @@ async function testDirectWasmModule() {
 async function testLspStdioServer() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-test-'));
   try {
+    fs.writeFileSync(path.join(tmpDir, 'dew.json'), '{}\n', 'utf8');
     const typesPath = path.join(tmpDir, 'types.dew');
     const mainPath = path.join(tmpDir, 'main.dew');
     const typesUri = pathToFileURL(typesPath).href;
@@ -537,6 +538,7 @@ async function testAuditRegressions() {
   // 3. LSP ancestor sources.txt discovery and >16 sibling file discovery.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-audit-'));
   try {
+    fs.writeFileSync(path.join(tmpDir, 'dew.json'), '{}\n', 'utf8');
     // 3a. Ancestor sources.txt
     const ancDir = path.join(tmpDir, 'ancestor_pkg');
     const subDir = path.join(ancDir, 'sub');
@@ -550,6 +552,7 @@ async function testAuditRegressions() {
     // 3b. >16 sibling files (20 files)
     const bigDir = path.join(tmpDir, 'twenty_files');
     fs.mkdirSync(bigDir, { recursive: true });
+    fs.writeFileSync(path.join(bigDir, 'dew.json'), '{}\n', 'utf8');
     for (let k = 0; k < 19; k += 1) {
       fs.writeFileSync(path.join(bigDir, `f${String(k).padStart(2, '0')}.dew`), `pub fn fn_${k}() -> I32 { ${k} }\n`, 'utf8');
     }

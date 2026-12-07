@@ -112,9 +112,13 @@ def verify_wasi(engine, module, mode):
     def finish(_caller, status):
         raise CommandExit(status)
 
+    def clock_time_get(caller, _clock_id, _precision, out):
+        caller["memory"].write(caller, b"\0" * 8, out)
+        return 0
+
     handlers = {"args_sizes_get": args_sizes, "args_get": args_get, "fd_prestat_get": prestat,
                 "path_open": path_open, "fd_filestat_get": stat, "fd_pread": pread, "fd_close": close,
-                "fd_write": write, "proc_exit": finish}
+                "fd_write": write, "proc_exit": finish, "clock_time_get": clock_time_get}
     for binding in module.imports:
         if binding.module != "wasi_snapshot_preview1" or binding.name not in handlers:
             raise AssertionError(f"unexpected compiler import {binding.module}.{binding.name}")
