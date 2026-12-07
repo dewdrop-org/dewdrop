@@ -4286,3 +4286,535 @@ fn rv_prologue_with_pmap(code: Words, arity: U32, homes: U32, function: U32, mod
     }
     0
 }
+
+// --- Post-emission RV64 in-order SiFive U74-MC basic-block list scheduler ---
+// Decodes emitted 32-bit RV64GC + Zba + Zbb instructions in-place inside each
+// straight-line basic block (never moving branches, jumps, calls, labels,
+// fixups, or sp/s0/ra/gp/tp writes), breaks dead-temp false dependencies, and
+// schedules for U74 dual-issue + load/mul/FP latency hiding.
+
+const RV_SCHED_LOAD_BIT: U32 = 256
+const RV_SCHED_STORE_BIT: U32 = 512
+const RV_SCHED_HAS_RS1: U32 = 16384
+const RV_SCHED_HAS_RS2: U32 = 32768
+const RV_SCHED_HAS_RS3: U32 = 65536
+const RV_SCHED_HAS_RD: U32 = 131072
+const RV_SCHED_MAX_WIN: U32 = 64
+
+fn rv_sched_is_gp_pinned(r: U32) -> Bool {
+    r == 1 || r == 2 || r == 3 || r == 4 || r == 8
+}
+
+fn rv_sched_decode(w: U32, out: Words, at: U32) -> Bool {
+    // Writes 3 words into out[at..at+3]: [regs, meta, biased_mem_off].
+    // Reg encoding (7 bits each): 0 = none/x0, 1..31 = GP x1..x31, 32..63 = FP f0..f31.
+    let op = w & 127u32;
+    let rd = (w >> 7) & 31u32;
+    let f3 = (w >> 12) & 7u32;
+    let rs1 = (w >> 15) & 31u32;
+    let rs2 = (w >> 20) & 31u32;
+    let f7 = w >> 25;
+    var d = 0u32;
+    var s1 = 0u32;
+    var s2 = 0u32;
+    var s3 = 0u32;
+    var lat = 1u32;
+    var pipe = 0u32; // 0 = flex ALU, 1 = Pipe A mem, 2 = Pipe B mul/div/FP
+    var flags = 0u32;
+    var moff = 0u32;
+    if op == 51 || op == 59 {
+        if rv_sched_is_gp_pinned(rd) { return false; }
+        d = rd; s1 = rs1; s2 = rs2;
+        flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1 | RV_SCHED_HAS_RS2;
+        if f7 == 1 {
+            pipe = 2;
+            lat = if f3 < 4 { 3u32 } else { 20u32 };
+        }
+    } else if op == 19 || op == 27 {
+        if rv_sched_is_gp_pinned(rd) { return false; }
+        d = rd; s1 = rs1;
+        flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1;
+    } else if op == 55 {
+        if rv_sched_is_gp_pinned(rd) { return false; }
+        d = rd;
+        flags = RV_SCHED_HAS_RD;
+    } else if op == 3 {
+        if rv_sched_is_gp_pinned(rd) { return false; }
+        let msz = 1u32 << (f3 & 3u32);
+        d = rd; s1 = rs1;
+        lat = 3; pipe = 1;
+        flags = RV_SCHED_LOAD_BIT | (msz << 10) | RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1;
+        moff = (((w >> 20) & 4095u32) + 2048u32) & 4095u32;
+    } else if op == 35 {
+        let msz = 1u32 << (f3 & 3u32);
+        s1 = rs1; s2 = rs2;
+        lat = 1; pipe = 1;
+        flags = RV_SCHED_STORE_BIT | (msz << 10) | RV_SCHED_HAS_RS1 | RV_SCHED_HAS_RS2;
+        moff = ((((w >> 25) << 5) | ((w >> 7) & 31u32)) + 2048u32) & 4095u32;
+    } else if op == 7 {
+        if f3 != 2 && f3 != 3 { return false; }
+        let msz = if f3 == 3 { 8u32 } else { 4u32 };
+        d = 32u32 + rd; s1 = rs1;
+        lat = 3; pipe = 1;
+        flags = RV_SCHED_LOAD_BIT | (msz << 10) | RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1;
+        moff = (((w >> 20) & 4095u32) + 2048u32) & 4095u32;
+    } else if op == 39 {
+        if f3 != 2 && f3 != 3 { return false; }
+        let msz = if f3 == 3 { 8u32 } else { 4u32 };
+        s1 = rs1; s2 = 32u32 + rs2;
+        lat = 1; pipe = 1;
+        flags = RV_SCHED_STORE_BIT | (msz << 10) | RV_SCHED_HAS_RS1 | RV_SCHED_HAS_RS2;
+        moff = ((((w >> 25) << 5) | ((w >> 7) & 31u32)) + 2048u32) & 4095u32;
+    } else if op == 83 {
+        let f5 = w >> 27;
+        pipe = 2;
+        if f5 <= 3 {
+            d = 32u32 + rd; s1 = 32u32 + rs1; s2 = 32u32 + rs2;
+            lat = if f5 == 3 { 20u32 } else { 5u32 };
+            flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1 | RV_SCHED_HAS_RS2;
+        } else if f5 == 4 || f5 == 5 {
+            d = 32u32 + rd; s1 = 32u32 + rs1; s2 = 32u32 + rs2;
+            lat = 2;
+            flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1 | RV_SCHED_HAS_RS2;
+        } else if f5 == 8 || f5 == 11 {
+            d = 32u32 + rd; s1 = 32u32 + rs1;
+            lat = if f5 == 11 { 20u32 } else { 4u32 };
+            flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1;
+        } else if f5 == 20 {
+            if rv_sched_is_gp_pinned(rd) { return false; }
+            d = rd; s1 = 32u32 + rs1; s2 = 32u32 + rs2;
+            lat = 3;
+            flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1 | RV_SCHED_HAS_RS2;
+        } else if f5 == 24 || f5 == 28 {
+            if rv_sched_is_gp_pinned(rd) { return false; }
+            d = rd; s1 = 32u32 + rs1;
+            lat = if f5 == 24 { 4u32 } else { 3u32 };
+            flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1;
+        } else if f5 == 26 || f5 == 30 {
+            d = 32u32 + rd; s1 = rs1;
+            lat = if f5 == 26 { 4u32 } else { 3u32 };
+            flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1;
+        } else {
+            return false;
+        }
+    } else if op == 67 || op == 71 || op == 75 || op == 79 {
+        let rs3 = (w >> 27) & 31u32;
+        d = 32u32 + rd; s1 = 32u32 + rs1; s2 = 32u32 + rs2; s3 = 32u32 + rs3;
+        lat = 5; pipe = 2;
+        flags = RV_SCHED_HAS_RD | RV_SCHED_HAS_RS1 | RV_SCHED_HAS_RS2 | RV_SCHED_HAS_RS3;
+    } else {
+        return false;
+    }
+    out[at] = d | (s1 << 7) | (s2 << 14) | (s3 << 21);
+    out[at + 1] = lat | (pipe << 6) | flags;
+    out[at + 2] = moff;
+    true
+}
+
+fn rv_sched_reads(regs: U32, r: U32) -> Bool {
+    if r == 0 { return false; }
+    ((regs >> 7) & 127u32) == r || ((regs >> 14) & 127u32) == r || ((regs >> 21) & 127u32) == r
+}
+
+fn rv_sched_rewrite_rd(code: Words, idx: U32, info: Words, at: U32, new_r: U32) -> Unit {
+    let w = code[2 + idx];
+    code[2 + idx] = (w & (U32_MAX ^ (31u32 << 7))) | ((new_r & 31u32) << 7);
+    info[at] = (info[at] & (U32_MAX ^ 127u32)) | new_r;
+}
+
+fn rv_sched_rewrite_srcs(code: Words, idx: U32, info: Words, at: U32, old_r: U32, new_r: U32) -> Unit {
+    var w = code[2 + idx];
+    var regs = info[at];
+    let meta = info[at + 1];
+    let nr5 = new_r & 31u32;
+    if (meta & RV_SCHED_HAS_RS1) != 0 && ((regs >> 7) & 127u32) == old_r {
+        w = (w & (U32_MAX ^ (31u32 << 15))) | (nr5 << 15);
+        regs = (regs & (U32_MAX ^ (127u32 << 7))) | (new_r << 7);
+    }
+    if (meta & RV_SCHED_HAS_RS2) != 0 && ((regs >> 14) & 127u32) == old_r {
+        w = (w & (U32_MAX ^ (31u32 << 20))) | (nr5 << 20);
+        regs = (regs & (U32_MAX ^ (127u32 << 14))) | (new_r << 14);
+    }
+    if (meta & RV_SCHED_HAS_RS3) != 0 && ((regs >> 21) & 127u32) == old_r {
+        w = (w & (U32_MAX ^ (31u32 << 27))) | (nr5 << 27);
+        regs = (regs & (U32_MAX ^ (127u32 << 21))) | (new_r << 21);
+    }
+    code[2 + idx] = w;
+    info[at] = regs;
+}
+
+fn rv_sched_rename_temps(code: Words, info: Words, win_start: U32, m: U32, end_guard_gp: U32, allow_scratch: Bool) -> Unit {
+    // Strategy 1: fold a single-use dead temp into its sole consumer's destination register.
+    var i = 0u32;
+    while i + 1 < m {
+        let at_i = i * 3u32;
+        let r = info[at_i] & 127u32;
+        if r != 0 && (info[at_i + 1] & RV_SCHED_HAS_RD) != 0 {
+            var use_cnt = 0u32;
+            var use_idx = 0u32;
+            var killed = false;
+            var k = i + 1;
+            while k < m {
+                let rk = info[k * 3u32];
+                if rv_sched_reads(rk, r) { use_cnt = use_cnt + 1; use_idx = k; }
+                if (rk & 127u32) == r { killed = true; break; }
+                k = k + 1;
+            }
+            if killed && use_cnt == 1 {
+                let j = use_idx;
+                let at_j = j * 3u32;
+                let rj = info[at_j];
+                let d = rj & 127u32;
+                if d != 0 && d != r && (d < 32) == (r < 32) &&
+                    (info[at_j + 1] & RV_SCHED_HAS_RD) != 0 && !rv_sched_reads(rj, d) {
+                    var clob = false;
+                    var t = i + 1;
+                    while t < j {
+                        let rt = info[t * 3u32];
+                        if (rt & 127u32) == d || rv_sched_reads(rt, d) { clob = true; break; }
+                        t = t + 1;
+                    }
+                    if !clob {
+                        rv_sched_rewrite_rd(code, win_start + i, info, at_i, d);
+                        rv_sched_rewrite_srcs(code, win_start + j, info, at_j, r, d);
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if !allow_scratch { return; }
+    // Strategy 2: rename remaining killed temps into unused never-live-out scratch registers.
+    var used_gp = end_guard_gp;
+    var used_fp = 0u32;
+    i = 0;
+    while i < m {
+        let rg = info[i * 3u32];
+        var fld = 0u32;
+        while fld < 4 {
+            let rv = (rg >> (fld * 7u32)) & 127u32;
+            if rv != 0 {
+                if rv < 32 { used_gp = used_gp | (1u32 << rv); }
+                else { used_fp = used_fp | (1u32 << (rv - 32u32)); }
+            }
+            fld = fld + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i + 1 < m {
+        let at_i = i * 3u32;
+        let r = info[at_i] & 127u32;
+        if r != 0 && (info[at_i + 1] & RV_SCHED_HAS_RD) != 0 {
+            var use_cnt = 0u32;
+            var last_u = 0u32;
+            var killed = false;
+            var k = i + 1;
+            while k < m {
+                let rk = info[k * 3u32];
+                if rv_sched_reads(rk, r) { use_cnt = use_cnt + 1; last_u = k; }
+                if (rk & 127u32) == r { killed = true; break; }
+                k = k + 1;
+            }
+            if killed && use_cnt >= 1 {
+                var fresh = 0u32;
+                if r < 32 {
+                    if (used_gp & (1u32 << 28)) == 0 { fresh = 28; used_gp = used_gp | (1u32 << 28); }
+                    else if (used_gp & (1u32 << 29)) == 0 { fresh = 29; used_gp = used_gp | (1u32 << 29); }
+                    else if (used_gp & (1u32 << 7)) == 0 { fresh = 7; used_gp = used_gp | (1u32 << 7); }
+                    else if (used_gp & (1u32 << 5)) == 0 { fresh = 5; used_gp = used_gp | (1u32 << 5); }
+                } else {
+                    if (used_fp & (1u32 << 28)) == 0 { fresh = 60; used_fp = used_fp | (1u32 << 28); }
+                    else if (used_fp & (1u32 << 29)) == 0 { fresh = 61; used_fp = used_fp | (1u32 << 29); }
+                    else if (used_fp & (1u32 << 30)) == 0 { fresh = 62; used_fp = used_fp | (1u32 << 30); }
+                    else if (used_fp & (1u32 << 31)) == 0 { fresh = 63; used_fp = used_fp | (1u32 << 31); }
+                }
+                if fresh != 0 {
+                    rv_sched_rewrite_rd(code, win_start + i, info, at_i, fresh);
+                    var t = i + 1;
+                    while t <= last_u {
+                        rv_sched_rewrite_srcs(code, win_start + t, info, t * 3u32, r, fresh);
+                        t = t + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+fn rv_sched_mem_disjoint(info: Words, i: U32, j: U32) -> Bool {
+    let at_i = i * 3u32;
+    let at_j = j * 3u32;
+    let base_i = (info[at_i] >> 7) & 127u32;
+    let base_j = (info[at_j] >> 7) & 127u32;
+    if base_i == 0 || base_i != base_j { return false; }
+    let off_i = info[at_i + 2];
+    let off_j = info[at_j + 2];
+    let sz_i = (info[at_i + 1] >> 10) & 15u32;
+    let sz_j = (info[at_j + 1] >> 10) & 15u32;
+    if !(off_i + sz_i <= off_j || off_j + sz_j <= off_i) { return false; }
+    var t = i + 1;
+    while t < j {
+        if (info[t * 3u32] & 127u32) == base_i { return false; }
+        t = t + 1;
+    }
+    true
+}
+
+fn rv_sched_window(code: Words, info: Words, win_start: U32, m: U32, end_guard_gp: U32, allow_scratch: Bool) -> Unit {
+    rv_sched_rename_temps(code, info, win_start, m, end_guard_gp, allow_scratch);
+    // Build 64-bit dependency bitmasks (split into deps_lo, deps_hi for Goose compatibility).
+    let dlo_buf: Array<U32> = [];
+    let dhi_buf: Array<U32> = [];
+    let hgt_buf: Array<U32> = [];
+    let rdy_buf: Array<U32> = [];
+    let raw_buf: Array<U32> = []; // packed pair-level RAW bit isn't needed; recompute RAW in O(1) via regs!
+    let deps_lo = &dlo_buf;
+    let deps_hi = &dhi_buf;
+    let height = &hgt_buf;
+    let ready_at = &rdy_buf;
+    let orig_w = &raw_buf;
+    append_zero_words(deps_lo, m);
+    append_zero_words(deps_hi, m);
+    append_zero_words(height, m);
+    append_zero_words(ready_at, m);
+    var i = 0u32;
+    while i < m {
+        orig_w.push(code[2 + win_start + i]);
+        i = i + 1;
+    }
+    i = 0;
+    while i < m {
+        let at_i = i * 3u32;
+        let ri = info[at_i];
+        let di = ri & 127u32;
+        let mi = info[at_i + 1];
+        let mem_i = (mi & (RV_SCHED_LOAD_BIT | RV_SCHED_STORE_BIT)) != 0;
+        let st_i = (mi & RV_SCHED_STORE_BIT) != 0;
+        var j = i + 1;
+        while j < m {
+            let at_j = j * 3u32;
+            let rj = info[at_j];
+            let dj = rj & 127u32;
+            let mj = info[at_j + 1];
+            var has_dep = (di != 0 && (dj == di || rv_sched_reads(rj, di))) ||
+                (dj != 0 && rv_sched_reads(ri, dj));
+            if !has_dep && mem_i {
+                let mem_j = (mj & (RV_SCHED_LOAD_BIT | RV_SCHED_STORE_BIT)) != 0;
+                if mem_j && (st_i || (mj & RV_SCHED_STORE_BIT) != 0) {
+                    if !rv_sched_mem_disjoint(info, i, j) { has_dep = true; }
+                }
+            }
+            if has_dep {
+                if i < 32 { deps_lo[j] = deps_lo[j] | (1u32 << i); }
+                else { deps_hi[j] = deps_hi[j] | (1u32 << (i - 32u32)); }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    // Compute bottom-up critical-path heights.
+    i = m;
+    while i > 0 {
+        i = i - 1;
+        let at_i = i * 3u32;
+        let di = info[at_i] & 127u32;
+        let lati = info[at_i + 1] & 63u32;
+        var hi_v = lati;
+        var j = i + 1;
+        while j < m {
+            let has_e = if i < 32 { (deps_lo[j] & (1u32 << i)) != 0 } else { (deps_hi[j] & (1u32 << (i - 32u32))) != 0 };
+            if has_e {
+                let elat = if di != 0 && rv_sched_reads(info[j * 3u32], di) { lati } else { 1u32 };
+                let cand = elat + height[j];
+                if cand > hi_v { hi_v = cand; }
+            }
+            j = j + 1;
+        }
+        height[i] = hi_v;
+    }
+    // Dual-issue SiFive U74-MC critical-path list scheduling.
+    var iss_lo = 0u32;
+    var iss_hi = 0u32;
+    var cur_cyc = 0u32;
+    var slot = 0u32;
+    var fpipe = 0u32;
+    var step = 0u32;
+    while step < m {
+        var best = U32_MAX;
+        var best_early = U32_MAX;
+        var best_h = 0u32;
+        var best_p = 0u32;
+        var c = 0u32;
+        while c < m {
+            let is_iss = if c < 32 { (iss_lo & (1u32 << c)) != 0 } else { (iss_hi & (1u32 << (c - 32u32))) != 0 };
+            if !is_iss && (iss_lo & deps_lo[c]) == deps_lo[c] && (iss_hi & deps_hi[c]) == deps_hi[c] {
+                let pc = (info[c * 3u32 + 1] >> 6) & 3u32;
+                let rc_at = ready_at[c];
+                var early = cur_cyc;
+                if slot == 1 {
+                    let dual_ok = fpipe == 0 || pc == 0 || fpipe != pc;
+                    if rc_at <= cur_cyc && dual_ok { early = cur_cyc; }
+                    else { early = if cur_cyc + 1 > rc_at { cur_cyc + 1 } else { rc_at }; }
+                } else {
+                    if rc_at > early { early = rc_at; }
+                }
+                let hc = height[c];
+                let p_pref = if slot == 0 && pc != 0 { 1u32 } else { 0u32 };
+                let better = best == U32_MAX || early < best_early ||
+                    (early == best_early && (hc > best_h || (hc == best_h && p_pref > best_p)));
+                if better {
+                    best = c;
+                    best_early = early;
+                    best_h = hc;
+                    best_p = p_pref;
+                }
+            }
+            c = c + 1;
+        }
+        if best == U32_MAX { return; }
+        code[2 + win_start + step] = orig_w[best];
+        if best < 32 { iss_lo = iss_lo | (1u32 << best); }
+        else { iss_hi = iss_hi | (1u32 << (best - 32u32)); }
+        let b_at = best * 3u32;
+        let b_dst = info[b_at] & 127u32;
+        let b_lat = info[b_at + 1] & 63u32;
+        let b_pipe = (info[b_at + 1] >> 6) & 3u32;
+        var succ = best + 1;
+        while succ < m {
+            let has_e = if best < 32 { (deps_lo[succ] & (1u32 << best)) != 0 } else { (deps_hi[succ] & (1u32 << (best - 32u32))) != 0 };
+            if has_e {
+                let is_raw = b_dst != 0 && rv_sched_reads(info[succ * 3u32], b_dst);
+                let elat = if is_raw { b_lat } else if b_dst != 0 && (info[succ * 3u32] & 127u32) == b_dst { 1u32 } else { 0u32 };
+                let r_new = best_early + elat;
+                if r_new > ready_at[succ] { ready_at[succ] = r_new; }
+            }
+            succ = succ + 1;
+        }
+        if slot == 1 && best_early == cur_cyc {
+            cur_cyc = cur_cyc + 1;
+            slot = 0;
+            fpipe = 0;
+        } else {
+            cur_cyc = best_early;
+            slot = 1;
+            fpipe = b_pipe;
+        }
+        step = step + 1;
+    }
+}
+
+fn rv_sched_barrier_reads(w: U32) -> U32 {
+    let op = w & 127u32;
+    if op == 99 || op == 51 || op == 59 || op == 35 || op == 47 {
+        return (1u32 << ((w >> 15) & 31u32)) | (1u32 << ((w >> 20) & 31u32));
+    }
+    if op == 103 || op == 19 || op == 27 || op == 3 || op == 7 || op == 39 || op == 83 {
+        return 1u32 << ((w >> 15) & 31u32);
+    }
+    0u32
+}
+
+fn rv_schedule_machine_code(code: Words, tape: Words, fixups: Words) -> Unit {
+    let n_insns = code[0] >> 2;
+    if n_insns < 4 { return; }
+    let n_words = (n_insns + 31u32) >> 5;
+    let lbl_buf: Array<U32> = [];
+    let bar_buf: Array<U32> = [];
+    let lbls = &lbl_buf;
+    let bars = &bar_buf;
+    append_zero_words(lbls, n_words);
+    append_zero_words(bars, n_words);
+    lbls[0] = 1u32;
+    // Mark all OP_BLOCK PCs as block-start boundaries.
+    var r = 7u32;
+    while r < tape.length {
+        if tape[r] == OP_BLOCK {
+            let pc = tape[r + 1];
+            if pc < code[0] && (pc & 3) == 0 {
+                let ix = pc >> 2;
+                lbls[ix >> 5] = lbls[ix >> 5] | (1u32 << (ix & 31u32));
+            }
+        }
+        r = r + 7;
+    }
+    // Mark all fixup PCs (and paired lo12 instructions at ix + 1) as hard barriers.
+    var fi = 0u32;
+    while fi < fixups.length {
+        let pos = fixups[fi + 1];
+        if pos < code[0] && (pos & 3) == 0 {
+            let ix = pos >> 2;
+            bars[ix >> 5] = bars[ix >> 5] | (1u32 << (ix & 31u32));
+            if (code[2 + ix] & 127u32) == 23u32 && ix + 1 < n_insns {
+                let ix1 = ix + 1;
+                bars[ix1 >> 5] = bars[ix1 >> 5] | (1u32 << (ix1 & 31u32));
+            }
+        }
+        fi = fi + 3;
+    }
+    // Scan emitted words: mark all B-type/J-type targets as block starts and
+    // non-schedulable opcodes as hard barriers.
+    let tmp_buf: Array<U32> = [0u32, 0u32, 0u32];
+    let tmp = &tmp_buf;
+    var ix = 0u32;
+    while ix < n_insns {
+        let w = code[2 + ix];
+        let op = w & 127u32;
+        if op == 99 {
+            bars[ix >> 5] = bars[ix >> 5] | (1u32 << (ix & 31u32));
+            let b12 = (w >> 31) & 1u32;
+            var imm = (b12 << 12) | (((w >> 7) & 1u32) << 11) | (((w >> 25) & 63u32) << 5) | (((w >> 8) & 15u32) << 1);
+            if b12 != 0 { imm = imm | 4294959104u32; }
+            let tgt = (ix << 2) + imm;
+            if tgt < code[0] && (tgt & 3) == 0 {
+                let tix = tgt >> 2;
+                lbls[tix >> 5] = lbls[tix >> 5] | (1u32 << (tix & 31u32));
+            }
+        } else if op == 111 {
+            bars[ix >> 5] = bars[ix >> 5] | (1u32 << (ix & 31u32));
+            let j20 = (w >> 31) & 1u32;
+            var imm = (j20 << 20) | (((w >> 12) & 255u32) << 12) | (((w >> 20) & 1u32) << 11) | (((w >> 21) & 1023u32) << 1);
+            if j20 != 0 { imm = imm | 4292870144u32; }
+            let tgt = (ix << 2) + imm;
+            if tgt < code[0] && (tgt & 3) == 0 {
+                let tix = tgt >> 2;
+                lbls[tix >> 5] = lbls[tix >> 5] | (1u32 << (tix & 31u32));
+            }
+        } else if !rv_sched_decode(w, tmp, 0) {
+            bars[ix >> 5] = bars[ix >> 5] | (1u32 << (ix & 31u32));
+            if op == 23 && ix + 1 < n_insns {
+                let ix1 = ix + 1;
+                bars[ix1 >> 5] = bars[ix1 >> 5] | (1u32 << (ix1 & 31u32));
+            }
+        }
+        ix = ix + 1;
+    }
+    // Walk straight-line windows and schedule each window of >= 3 instructions.
+    let info_buf: Array<U32> = [];
+    let info = &info_buf;
+    append_zero_words(info, RV_SCHED_MAX_WIN * 3u32);
+    ix = 0;
+    while ix < n_insns {
+        if (bars[ix >> 5] & (1u32 << (ix & 31u32))) != 0 {
+            ix = ix + 1;
+            continue;
+        }
+        let win_start = ix;
+        var m = 0u32;
+        while ix < n_insns && m < RV_SCHED_MAX_WIN {
+            if m != 0 && (lbls[ix >> 5] & (1u32 << (ix & 31u32))) != 0 { break; }
+            if (bars[ix >> 5] & (1u32 << (ix & 31u32))) != 0 { break; }
+            let _ = rv_sched_decode(code[2 + ix], info, m * 3u32);
+            m = m + 1;
+            ix = ix + 1;
+        }
+        if m >= 3 {
+            let real_end = ix == n_insns ||
+                (lbls[ix >> 5] & (1u32 << (ix & 31u32))) != 0 ||
+                (bars[ix >> 5] & (1u32 << (ix & 31u32))) != 0;
+            let guard_gp = if ix < n_insns { rv_sched_barrier_reads(code[2 + ix]) } else { 0u32 };
+            rv_sched_window(code, info, win_start, m, guard_gp, real_end);
+        }
+    }
+}
