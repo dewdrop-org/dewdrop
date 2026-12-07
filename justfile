@@ -439,6 +439,7 @@ pre-pr: self-host
     {{ quote(just_executable()) }} check
     {{ quote(just_executable()) }} check-bootstrap
     {{ quote(just_executable()) }} check-foundation --dew-compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(just_executable()) }} check-checked-runtime --require-emulators --dew {{ quote(SELF_HOST_EXE) }}
     {{ quote(just_executable()) }} check-self-host-native-rebuild
     {{ quote(just_executable()) }} check-clobber
     {{ quote(just_executable()) }} check-dewbug
