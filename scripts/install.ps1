@@ -152,6 +152,18 @@ function Add-UserPathEntry {
     }
 }
 
+function Test-CompilerInstallation([string]$Directory) {
+    $smokeSrc = Join-Path $tempRoot "smoke.dew"
+    $smokeOut = Join-Path $tempRoot "smoke.wasm"
+    Set-Content -LiteralPath $smokeSrc -Value "pub fn main() -> U32 { 42 }" -Encoding Ascii
+    $proc = Start-Process -FilePath (Join-Path $Directory "dewdrop.exe") `
+        -ArgumentList @("-Dtarget=wasm32-wasi", "`"$smokeSrc`"") `
+        -RedirectStandardOutput $smokeOut -NoNewWindow -Wait -PassThru
+    if ($proc.ExitCode -ne 0 -or (Get-Item -LiteralPath $smokeOut).Length -eq 0) {
+        throw "Smoke compilation with dewdrop.exe failed (exit $($proc.ExitCode))"
+    }
+}
+
 Write-Banner
 
 $platform = Get-DewPlatform
@@ -222,36 +234,37 @@ try {
     }
 
     Write-Step "Extracting Dewdrop into $InstallDir"
-    $stageDir = Join-Path $tempRoot "stage"
-    Expand-Archive -LiteralPath $archivePath -DestinationPath $stageDir -Force
-
-    $compilerExe = Join-Path $stageDir "dewdrop.exe"
-    if (-not (Test-Path -LiteralPath $compilerExe -PathType Leaf)) {
-        throw "Archive is missing dewdrop.exe"
-    }
-
-    if (Test-Path -LiteralPath $InstallDir) {
-        Remove-Item -LiteralPath $InstallDir -Recurse -Force
-    }
+    $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
     $parentDir = Split-Path -Parent $InstallDir
     if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
         New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
     }
-    Move-Item -LiteralPath $stageDir -Destination $InstallDir
-    Write-Ok "Installed Dewdrop to $InstallDir"
-
-    Write-Step "Verifying compiler installation"
-    $smokeSrc = Join-Path $tempRoot "smoke.dew"
-    $smokeOut = Join-Path $tempRoot "smoke.wasm"
-    Set-Content -LiteralPath $smokeSrc -Value "pub fn main() -> U32 { 42 }" -Encoding Ascii
-    $installedExe = Join-Path $InstallDir "dewdrop.exe"
-    $proc = Start-Process -FilePath $installedExe `
-        -ArgumentList @("-Dtarget=wasm32-wasi", $smokeSrc) `
-        -RedirectStandardOutput $smokeOut -NoNewWindow -Wait -PassThru
-    if ($proc.ExitCode -ne 0 -or (Get-Item -LiteralPath $smokeOut).Length -eq 0) {
-        throw "Smoke compilation with dewdrop.exe failed (exit $($proc.ExitCode))"
+    $transaction = "$InstallDir.install-lock"
+    New-Item -ItemType Directory -Path $transaction | Out-Null
+    $stageDir = Join-Path $transaction "stage"
+    $backup = Join-Path $transaction "previous"
+    $installedCandidate = $false
+    try {
+        Expand-Archive -LiteralPath $archivePath -DestinationPath $stageDir
+        Test-CompilerInstallation $stageDir
+        if (Test-Path -LiteralPath $InstallDir) {
+            Move-Item -LiteralPath $InstallDir -Destination $backup
+        }
+        Move-Item -LiteralPath $stageDir -Destination $InstallDir
+        $installedCandidate = $true
+        Test-CompilerInstallation $InstallDir
+    } catch {
+        if ($installedCandidate) {
+            Move-Item -LiteralPath $InstallDir -Destination $stageDir
+        }
+        if (Test-Path -LiteralPath $backup) {
+            Move-Item -LiteralPath $backup -Destination $InstallDir
+        }
+        Remove-Item -LiteralPath $transaction -Recurse -Force
+        throw
     }
-    Write-Ok "dewdrop.exe compiled smoke test cleanly"
+    Remove-Item -LiteralPath $transaction -Recurse -Force
+    Write-Ok "Installed and verified Dewdrop at $InstallDir"
 
     Add-UserPathEntry -Directory $InstallDir
 

@@ -21,19 +21,23 @@ def read_json(path):
         raise ValueError(f"{path}: {error}") from error
 
 
-def package_lock(explicit):
+def find_package_lock(explicit):
     if explicit is not None:
-        lock = explicit.absolute()
-    else:
-        cwd = Path.cwd()
-        for root in (cwd, *cwd.parents):
-            lock = root / "dew.lock"
-            if lock.is_file():
-                break
-            if (root / "dew.json").is_file():
-                return {}
-        else:
-            return {}
+        return explicit.absolute()
+    cwd = Path.cwd()
+    for root in (cwd, *cwd.parents):
+        lock = root / "dew.lock"
+        if lock.is_file():
+            return lock
+        if (root / "dew.json").is_file():
+            break
+    return None
+
+
+def package_lock(explicit):
+    lock = find_package_lock(explicit)
+    if lock is None:
+        return {}
     data = read_json(lock)
     if (not isinstance(data, dict) or type(data.get("lockfileVersion")) is not int
             or data["lockfileVersion"] != 1 or not isinstance(data.get("packages"), list)):
@@ -112,10 +116,14 @@ def package_native_metadata(packages, name, target):
     return libc, tuple(deduped)
 
 
+def package_artifact_candidates(directory, target):
+    suffixes = ("wasm",) if target == "wasm32" else ("a", "o")
+    return [directory / "lib" / f"{target}.{suffix}" for suffix in suffixes]
+
+
 def package_artifact(packages, name, target):
     directory, _, _ = _package_manifest(packages, name)
-    suffixes = ("wasm",) if target == "wasm32" else ("a", "o")
-    candidates = [directory / "lib" / f"{target}.{suffix}" for suffix in suffixes]
+    candidates = package_artifact_candidates(directory, target)
     for candidate in candidates:
         if candidate.is_file():
             resolved = candidate.resolve()

@@ -51,4 +51,6 @@ python3 benchmarks/run_benchmarks.py --suite 04_sorting_search --lang c --lang z
 python3 benchmarks/run_benchmarks.py --build-only
 ```
 
-The runner writes the measured tables to [`RESULTS.md`](RESULTS.md) after a successful run. Use `--no-report` to keep results under `build/benchmarks/`.
+Only a successful, unfiltered x86-64 run updates [`RESULTS.md`](RESULTS.md).
+Filtered runs keep their output under `build/benchmarks/filtered/<target>/<languages>/<suite numbers>/`.
+Use `--no-report` to write only JSON.

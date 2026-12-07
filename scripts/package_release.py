@@ -77,6 +77,8 @@ def add_cli(archive, windows, seen, *, native_cli=None):
         tool_dir = native_cli.resolve().parent
         for tool in TOOL_BINARIES:
             cand = tool_dir / f"{tool}{suffix}"
+            if tool == "dewfmt" and not cand.is_file():
+                raise ValueError(f"native CLI package requires {cand}")
             if cand.is_file():
                 add_file(archive, f"{tool}{suffix}", cand.read_bytes(), 0o755, seen)
     else:
@@ -92,6 +94,48 @@ def add_cli(archive, windows, seen, *, native_cli=None):
             add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644, seen)
     for path in sorted((ROOT / "stdlib").glob("*.dew")):
         add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644, seen)
+
+
+def add_formatter(archive, args, compiler, work, seen):
+    from self_host_matrix import native_host_arch
+
+    if sys.platform.startswith("linux") and not (args.windows or args.launcher or args.formatter_bundle):
+        from build_fmt import build_fmt
+        formatter = work / "dewfmt"
+        build_fmt(formatter, compiler, native_host_arch())
+        add_file(archive, "dewfmt", formatter.read_bytes(), 0o755, seen)
+        return
+
+    bundle = args.formatter_bundle
+    if bundle is None:
+        from build_language_service import build
+        bundle = work / "formatter"
+        # With an emulator the packaged compiler need not be executable on the build host.
+        build(bundle / "dew-language.mjs", validate=False, compiler=None if args.launcher else compiler)
+    server = "editors/vscode/server"
+    for name in ("dew-language.mjs", "dew-language.wasm"):
+        add_file(archive, f"{server}/{name}", (bundle / name).read_bytes(), 0o644, seen)
+    for name in ("lsp.mjs", "fmt-cli.mjs"):
+        add_file(archive, f"{server}/{name}", (ROOT / server / name).read_bytes(), 0o644, seen)
+
+
+def smoke_cli_project(cli_cmd, windows):
+    with tempfile.TemporaryDirectory(prefix="dew-user-project-") as directory:
+        project = Path(directory)
+        source = project / "hello.dew"
+        example = 'pub fn main()->U32 {42}\n\ntest "answer" {assert(main()==42)}\n'
+        source.write_text(example, encoding="ascii")
+        subprocess.run((*cli_cmd, "fmt", source.name), cwd=project, check=True, timeout=60)
+        if source.read_text(encoding="ascii") == example:
+            raise RuntimeError("packaged formatter left the unformatted example unchanged")
+        subprocess.run((*cli_cmd, "fmt", "--check", source.name), cwd=project, check=True, timeout=60)
+        tests = subprocess.check_output((*cli_cmd, "test", source.name), cwd=project, timeout=120)
+        if b"1 passed, 0 failed" not in tests:
+            raise RuntimeError(f"packaged test runner did not run the example: {tests!r}")
+        binary = project / ("hello.exe" if windows else "hello")
+        subprocess.run((*cli_cmd, "build", "-o", binary.name, source.name), cwd=project, check=True, timeout=120)
+        if subprocess.run((binary,), cwd=project, timeout=30).returncode != 42:
+            raise RuntimeError("packaged native example did not return 42")
 
 
 def package(args):
@@ -110,6 +154,8 @@ def package(args):
             add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644, seen)
             if not args.wasi:
                 add_cli(archive, args.windows, seen, native_cli=args.native_cli)
+                if args.native_cli is None and args.compiler_kind == "dew":
+                    add_formatter(archive, args, compiler, work, seen)
             if args.with_debug_tools:
                 add_debug_tools(archive, seen)
             if args.windows_debug_server:
@@ -140,6 +186,9 @@ def package(args):
             suffix = ".exe" if (args.native_cli and args.windows) else ""
             cli = extracted / f"dew{suffix}"
             cli.chmod(0o755)
+            formatter = extracted / "dewfmt"
+            if formatter.is_file():
+                formatter.chmod(0o755)
             if args.native_cli:
                 for tool in TOOL_BINARIES:
                     tpath = extracted / f"{tool}{suffix}"
@@ -157,6 +206,8 @@ def package(args):
                 if result.returncode or result.stderr or expected not in result.stdout:
                     raise RuntimeError(f"packaged dew {' '.join(subcmd)} failed with status {result.returncode}: "
                                        f"{result.stderr!r}")
+            if args.compiler_kind == "dew" and not args.launcher:
+                smoke_cli_project(cli_cmd, args.windows)
         pending.replace(output)
     print(f"Built and smoke-tested {output}")
 
@@ -172,6 +223,8 @@ def main():
     format_.add_argument("--windows", action="store_true")
     parser.add_argument("--native-cli", type=Path,
                         help="bundle a native zero-libc Dew CLI binary as `dew` instead of Python scripts")
+    parser.add_argument("--formatter-bundle", type=Path,
+                        help="directory with the prebuilt portable dew-language.mjs and .wasm")
     parser.add_argument("--with-debug-tools", action="store_true",
                         help="include the native debugger, editor extension, runtime sources and debug fixtures")
     parser.add_argument("--windows-debug-server", type=Path,

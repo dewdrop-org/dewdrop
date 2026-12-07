@@ -100,23 +100,23 @@ dew test -Dtarget=wasm32-wasi hello.dew
 
 ```sh
 dew hello.dew > hello.o
-python3 scripts/link_native.py linux-x86_64 hello.o hello
+dew link hello.o -o hello
 ./hello
 echo $?   # 42
 ```
 
-*(Replace `linux-x86_64` with `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`.)*
+For a one-step build, use `dew build -o hello hello.dew` (`-o hello.exe` on Windows).
 
 ### WebAssembly (WASI Preview 1 or WASI 0.2)
 
 ```sh
 dew -Dtarget=wasm32-wasi hello.dew > hello.wasm
-python3 scripts/link_wasm.py hello.wasm hello-wasi.wasm
+dew link --target wasm32-wasi hello.wasm -o hello-wasi.wasm
 wasmtime run -W multi-memory=y hello-wasi.wasm
 echo $?   # 42
 ```
 
-*(Pass `--wasi2` to `link_wasm.py` for an adapter-free WASI 0.2 component with full FS/TCP/UDP support.)*
+Use `--target wasm32-wasip2` for a WASI 0.2 component.
 
 ### JavaScript / TypeScript ESM bundle (`wasm-js`)
 
@@ -132,7 +132,7 @@ This emits `dist/hello.wasm`, `dist/hello.mjs`, and `dist/hello.d.ts` ready to i
 
 | Task | Command |
 | --- | --- |
-| **Format code** | `dew fmt hello.dew` *(add `--check` for CI)* |
+| **Format code** | `dew fmt hello.dew` *(add `--check` for CI; the macOS and Windows packages use Node.js for the bundled Wasm formatter)* |
 | **Run tests** | `dew test` *(auto-discovers `src/**/*.dew` and `tests/**/*.dew`)* |
 | **Run benchmarks** | `dew bench` *(runs `bench "..." { ... }` blocks with `black_box`)* |
 | **Build JS/TS ESM bundle** | `dew build -Dtarget=wasm-js -o dist/app app.dew` |

@@ -29,7 +29,9 @@ from cli_common import (
 )
 from link_native import FORMATS as NATIVE_FORMATS, protect_output
 from link_wasm_js import link_js
-from package_link import compiler_source_args
+from package_link import (
+    compiler_source_args, find_package_lock, package_artifact_candidates, package_lock, package_native_metadata,
+)
 from self_host_matrix import native_host_arch, native_host_os
 from test_dew import default_compiler, main as test_main, tool_environment
 
@@ -217,6 +219,34 @@ def _run_cache_dir() -> Path:
     return cache
 
 
+def _hash_run_link_inputs(digest, args, platform):
+    # These options can select archives or linker scripts through the toolchain.
+    if args.link_dir or args.link_lib or args.link_arg or args.host_libc or args.host_tls or args.macos_sdk:
+        return False
+    paths = [*args.link_object, *(Path(path) for _, path in args.link_provider)]
+    lock = find_package_lock(args.lockfile)
+    if lock is not None:
+        paths.append(lock)
+        packages = package_lock(lock)
+        for name, (_, directory) in packages.items():
+            manifest = directory / "dew.json"
+            if manifest.is_file():
+                paths.append(manifest)
+                if platform != "wasm32":
+                    libc, libs = package_native_metadata(packages, name, platform)
+                    if libc or libs:
+                        return False
+            for candidate in package_artifact_candidates(directory, platform):
+                if candidate.is_file():
+                    paths.append(candidate)
+                    break
+    for path in paths:
+        digest.update(b"\0link:" + os.fsencode(path.resolve()) + b"\0")
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return True
+
+
 def run_command(arguments, *, prog="dew run"):
     if "--" in arguments:
         split_at = arguments.index("--")
@@ -268,8 +298,15 @@ def run_command(arguments, *, prog="dew run"):
         full = (project / mpath).resolve() if not Path(mpath).is_absolute() else Path(mpath).resolve()
         digest.update(b"\0mod:" + mname.encode() + b"\0" + full.read_bytes())
 
+    platform = "wasm32" if is_wasi else f"{defines.get('os', native_host_os())}-{base_target}"
+    try:
+        reusable = _hash_run_link_inputs(digest, args, platform)
+    except (OSError, ValueError):
+        # Let the linker diagnose missing required inputs; it can ignore unused lock entries.
+        reusable = False
+
     cache_path = _run_cache_dir() / f"run-{digest.hexdigest()[:24]}{suffix}"
-    if args.no_cache or not cache_path.is_file():
+    if args.no_cache or not reusable or not cache_path.is_file():
         tmp_path = cache_path.with_name(cache_path.name + f".tmp.{os.getpid()}")
         build_argv = ["-o", str(tmp_path)]
         for name, value in defines.items():
@@ -298,7 +335,11 @@ def run_command(arguments, *, prog="dew run"):
         if rc != 0:
             tmp_path.unlink(missing_ok=True)
             return rc
-        os.replace(tmp_path, cache_path)
+        if reusable:
+            os.replace(tmp_path, cache_path)
+        else:
+            # Keep this invocation's output private, even during concurrent runs.
+            cache_path = tmp_path
 
     if is_wasi:
         if runtime == "slipstream":
@@ -308,9 +349,13 @@ def run_command(arguments, *, prog="dew run"):
                    "-S", "inherit-network=y", "-S", "allow-ip-name-lookup=y", str(cache_path), *prog_args]
         else:
             cmd = ["wasmtime", "run", "-W", "multi-memory=y", "--dir=.", str(cache_path), *prog_args]
+    else:
+        cmd = [str(cache_path), *prog_args]
+    try:
         return subprocess.run(cmd, env=env).returncode
-
-    return subprocess.run([str(cache_path), *prog_args], env=env).returncode
+    finally:
+        if not reusable:
+            cache_path.unlink(missing_ok=True)
 
 
 def compile_command(arguments, *, prog="dew compile"):

@@ -88,8 +88,8 @@ check-encoders:
         --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }} \
         --wasm-tools {{ quote(WASM_TOOLS) }} --wasm-validate {{ quote(WASM_VALIDATE) }} --cargo {{ quote(CARGO) }}
 
-check-cross: build
-    {{ quote(PYTHON) }} scripts/check_cross.py --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
+check-cross: self-host
+    {{ quote(PYTHON) }} scripts/check_cross.py --self-host {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
 check-wasm-runtime: build
     {{ quote(PYTHON) }} scripts/check_wasm_runtime.py
@@ -192,7 +192,7 @@ dew: dewlink
     if [[ -x "$output" ]]; then
         outdated=false
         for f in build/dewdrop-dew build/dewlink tooling/cli/sources.txt \
-            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/source_args.dew \
+            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/source_args.dew tooling/cli/package_link.dew stdlib/json.dew \
             tooling/cli/tune_align.dew tooling/cli/cmd_build_run.dew tooling/cli/main.dew \
             stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
             runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
@@ -267,6 +267,7 @@ tools: dew dewlink dewfmt dewbug dewtest dewbench
 
 # Run all native Dew CLI & tool unit tests and CLI consistency checks.
 check-cli: tools
+    {{ quote(PYTHON) }} scripts/check_run_cache.py
     build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
     build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
     build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
