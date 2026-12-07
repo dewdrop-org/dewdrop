@@ -188,91 +188,154 @@ def run_cmd(cmd: list[str], cwd: Path = ROOT, stdout_path: Path | None = None) -
     )
 
 
-def build_c(suite_id: str) -> tuple[Path, float, int]:
+def _rv64_cc_wrapper_dir(build_root: Path) -> Path:
+    bin_dir = build_root / ".rv64-bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    cc_path = bin_dir / "cc"
+    cxx_path = bin_dir / "c++"
+    zig_bin = ZIG
+    cc_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" cc -target riscv64-linux-musl "$@"\n', encoding="utf-8")
+    cxx_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" c++ -target riscv64-linux-musl "$@"\n', encoding="utf-8")
+    cc_path.chmod(0o755)
+    cxx_path.chmod(0o755)
+    return bin_dir
+
+
+def build_c(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "c" / f"{suite_id}.c"
-    out = BUILD_DIR / "c" / suite_id
+    out = (BUILD_DIR / target / "c" / suite_id) if target != "x86_64" else (BUILD_DIR / "c" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [CLANG, "-O3", "-march=x86-64-v3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
+    if target == "riscv64":
+        cmd = [ZIG, "cc", "-target", "riscv64-linux-musl", "-O3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
+    else:
+        cmd = [CLANG, "-O3", "-march=x86-64-v3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     rc, _, err, ms = run_cmd(cmd)
     if rc != 0:
-        raise RuntimeError(f"C build failed for {suite_id}:\n{err}")
+        raise RuntimeError(f"C build failed for {suite_id} ({target}):\n{err}")
     return out, ms, out.stat().st_size
 
 
-def build_rust(suite_id: str) -> tuple[Path, float, int]:
+def build_rust(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "rust" / f"{suite_id}.rs"
-    out = BUILD_DIR / "rust" / suite_id
+    out = (BUILD_DIR / target / "rust" / suite_id) if target != "x86_64" else (BUILD_DIR / "rust" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        RUSTC,
-        "--edition=2021",
-        "-C", "opt-level=3",
-        "-C", "target-cpu=x86-64-v3",
-        "-C", "lto=fat",
-        "-C", "codegen-units=1",
-        str(src),
-        "-o", str(out),
-    ]
+    if target == "riscv64":
+        cmd = [
+            RUSTC,
+            "--edition=2021",
+            "-C", "opt-level=3",
+            "-C", "lto=fat",
+            "-C", "codegen-units=1",
+            "--target", "riscv64gc-unknown-linux-musl",
+            "-C", "target-feature=+crt-static",
+            "-C", "link-self-contained=yes",
+            "-C", "linker-flavor=ld.lld",
+            "-C", "linker=rust-lld",
+            str(src),
+            "-o", str(out),
+        ]
+    else:
+        cmd = [
+            RUSTC,
+            "--edition=2021",
+            "-C", "opt-level=3",
+            "-C", "target-cpu=x86-64-v3",
+            "-C", "lto=fat",
+            "-C", "codegen-units=1",
+            str(src),
+            "-o", str(out),
+        ]
     rc, _, err, ms = run_cmd(cmd)
     if rc != 0:
-        raise RuntimeError(f"Rust build failed for {suite_id}:\n{err}")
+        raise RuntimeError(f"Rust build failed for {suite_id} ({target}):\n{err}")
     return out, ms, out.stat().st_size
 
 
-def build_zig(suite_id: str) -> tuple[Path, float, int]:
+def build_zig(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "zig" / f"{suite_id}.zig"
-    out = BUILD_DIR / "zig" / suite_id
-    cache_dir = BUILD_DIR / "zig" / ".zig-cache" / suite_id
+    out = (BUILD_DIR / target / "zig" / suite_id) if target != "x86_64" else (BUILD_DIR / "zig" / suite_id)
+    cache_dir = (BUILD_DIR / target / "zig" / ".zig-cache" / suite_id) if target != "x86_64" else (BUILD_DIR / "zig" / ".zig-cache" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        ZIG,
-        "build-exe",
-        "-OReleaseFast",
-        "-mcpu=x86_64_v3",
-        "--cache-dir", str(cache_dir),
-        f"-femit-bin={out}",
-        str(src),
-    ]
+    if target == "riscv64":
+        cmd = [
+            ZIG,
+            "build-exe",
+            "-OReleaseFast",
+            "-target", "riscv64-linux-musl",
+            "--cache-dir", str(cache_dir),
+            f"-femit-bin={out}",
+            str(src),
+        ]
+    else:
+        cmd = [
+            ZIG,
+            "build-exe",
+            "-OReleaseFast",
+            "-mcpu=x86_64_v3",
+            "--cache-dir", str(cache_dir),
+            f"-femit-bin={out}",
+            str(src),
+        ]
     rc, out_txt, err, ms = run_cmd(cmd)
     if rc != 0:
-        raise RuntimeError(f"Zig build failed for {suite_id}:\n{out_txt}\n{err}")
+        raise RuntimeError(f"Zig build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
     return out, ms, out.stat().st_size
 
 
-def build_goose(suite_id: str) -> tuple[Path, float, int]:
+def build_goose(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "goose" / f"{suite_id}.goose"
-    out = BUILD_DIR / "goose" / suite_id
+    out = (BUILD_DIR / target / "goose" / suite_id) if target != "x86_64" else (BUILD_DIR / "goose" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [GOOSE, "build", str(src), "-O2", "-o", str(out)]
-    rc, out_txt, err, ms = run_cmd(cmd)
+    if target == "riscv64":
+        env = os.environ.copy()
+        bin_dir = _rv64_cc_wrapper_dir(BUILD_DIR / target)
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["GOOSE_HOME"] = str(BUILD_DIR / target / ".goose-home")
+        t0 = time.perf_counter()
+        proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        ms = (time.perf_counter() - t0) * 1000.0
+        rc = proc.returncode
+        out_txt = proc.stdout.decode("utf-8", errors="replace")
+        err = proc.stderr.decode("utf-8", errors="replace")
+    else:
+        rc, out_txt, err, ms = run_cmd(cmd)
     if rc != 0:
-        raise RuntimeError(f"Goose build failed for {suite_id}:\n{out_txt}\n{err}")
+        raise RuntimeError(f"Goose build failed for {suite_id} ({target}):\n{out_txt}\n{err}")
     return out, ms, out.stat().st_size
 
 
-def build_dew(suite_id: str, extra_stdlib: list[str]) -> tuple[Path, float, int]:
+def build_dew(suite_id: str, extra_stdlib: list[str], target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "dew" / f"{suite_id}.dew"
-    obj = BUILD_DIR / "dew" / f"{suite_id}.o"
-    out = BUILD_DIR / "dew" / suite_id
+    base = (BUILD_DIR / target / "dew") if target != "x86_64" else (BUILD_DIR / "dew")
+    obj = base / f"{suite_id}.o"
+    out = base / suite_id
     out.parent.mkdir(parents=True, exist_ok=True)
     sources = [str(ROOT / s) for s in BASE_DEW_STDLIB] + [str(ROOT / s) for s in extra_stdlib] + [str(src)]
-    cmd_compile = [str(DEW_COMPILER), "-Dtarget=x86_64", *sources]
+    cmd_compile = [str(DEW_COMPILER), f"-Dtarget={target}", "-Dos=linux"]
+    if target == "riscv64":
+        cmd_compile.extend(["-Dvectors_enabled=false", "-Dno_simd=true"])
+    cmd_compile.extend(sources)
     rc, _, err, ms_compile = run_cmd(cmd_compile, stdout_path=obj)
     if rc != 0:
-        raise RuntimeError(f"Dew compile failed for {suite_id}:\n{err}")
+        raise RuntimeError(f"Dew compile failed for {suite_id} ({target}):\n{err}")
     cmd_link = [
         sys.executable,
         str(LINK_NATIVE),
         "--runtime-dew",
         str(DEW_COMPILER),
-        "linux-x86_64",
+    ]
+    if target == "riscv64":
+        cmd_link.extend(["-Dvectors_enabled", "false"])
+    cmd_link.extend([
+        f"linux-{target}",
         str(obj),
         str(out),
-    ]
+    ])
     rc, _, err, ms_link = run_cmd(cmd_link)
     if rc != 0:
-        raise RuntimeError(f"Dew link failed for {suite_id}:\n{err}")
+        raise RuntimeError(f"Dew link failed for {suite_id} ({target}):\n{err}")
     return out, ms_compile + ms_link, out.stat().st_size
 
 
@@ -702,16 +765,108 @@ def get_cpu_model() -> str:
     return "unknown"
 
 
+def run_remote_suites(
+    ssh_host: str,
+    ssh_key: str | None,
+    cpu: int | None,
+    selected_suites: list[dict],
+    selected_langs: list[str],
+    binaries: dict[tuple[str, str], Path],
+) -> tuple[dict[str, dict[str, list[dict]]], str]:
+    tar_cmd = ["tar", "-czf", "-"]
+    run_entries = []
+    for index, suite in enumerate(selected_suites):
+        sid = suite["id"]
+        offset = index % len(selected_langs) if cpu is not None else 0
+        ordered = selected_langs[offset:] + selected_langs[:offset]
+        for lang in ordered:
+            exe = binaries[(lang, sid)]
+            rel = f"{lang}/{sid}"
+            tar_cmd.extend(["-C", str(exe.parent.parent), rel])
+            run_entries.append((lang, sid, rel))
+
+    pin = f"taskset --cpu-list {cpu} " if cpu is not None else ""
+    run_lines = []
+    for lang, sid, rel in run_entries:
+        run_lines.append(f'echo "BEGIN {lang} {sid}"')
+        run_lines.append(f'{pin}./{rel}')
+        run_lines.append(f'echo "END {lang} {sid}"')
+
+    remote_script = f"""
+set -e
+rm -rf /tmp/dewdrop-corpus
+mkdir -p /tmp/dewdrop-corpus
+cd /tmp/dewdrop-corpus
+tar -xzf -
+OLD_GOV=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo schedutil)
+cleanup() {{
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo "$OLD_GOV" > "$g" 2>/dev/null || true; done
+    rm -rf /tmp/dewdrop-corpus
+}}
+trap cleanup EXIT
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g" 2>/dev/null || true; done
+MODEL=$(grep -m1 -E "uarch|model name|isa" /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs || uname -m)
+FREQ=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo n/a)
+echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
+{chr(10).join(run_lines)}
+"""
+    ssh_cmd = ["ssh", "-o", "ServerAliveInterval=15"]
+    if ssh_key:
+        ssh_cmd.extend(["-i", ssh_key, "-o", "IdentitiesOnly=yes"])
+    ssh_cmd.extend([ssh_host, remote_script])
+
+    p1 = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
+    p2 = subprocess.Popen(ssh_cmd, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    assert p1.stdout is not None and p2.stdout is not None
+    p1.stdout.close()
+
+    runs: dict[str, dict[str, list[dict]]] = {l: {} for l in selected_langs}
+    remote_cpu = ssh_host
+    cur_lang = None
+    cur_sid = None
+    cur_buf: list[str] = []
+    tail_lines: list[str] = []
+    for raw_line in p2.stdout:
+        line = raw_line.rstrip("\r\n")
+        tail_lines.append(line)
+        if len(tail_lines) > 40:
+            tail_lines.pop(0)
+        if line.startswith("REMOTE_CPU "):
+            remote_cpu = line[len("REMOTE_CPU "):].strip()
+            print(f"  [{ssh_host}] {remote_cpu}", flush=True)
+        elif line.startswith("BEGIN "):
+            _, cur_lang, cur_sid = line.split()
+            cur_buf = []
+        elif line.startswith("END "):
+            assert cur_lang is not None and cur_sid is not None
+            rows = parse_results("\n".join(cur_buf))
+            runs[cur_lang][cur_sid] = rows
+            print(f"  [{ssh_host}] {cur_lang:5s} {cur_sid}: {len(rows)} cases", flush=True)
+            cur_lang = None
+            cur_sid = None
+        elif cur_lang is not None:
+            cur_buf.append(line)
+    err = p2.stderr.read() if p2.stderr else ""
+    p2.wait()
+    p1.wait()
+    if p2.returncode != 0:
+        raise RuntimeError(f"Remote execution on {ssh_host} failed ({p2.returncode}):\n{err}\n" + "\n".join(tail_lines))
+    return runs, remote_cpu
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build, verify, and run Dewdrop vs C vs Rust vs Zig vs Goose benchmarks.")
     parser.add_argument("--suite", action="append", choices=[s["id"] for s in SUITES], help="Filter suite IDs (e.g. 01_float_sci)")
     parser.add_argument("--lang", action="append", choices=ALL_LANGS, help="Filter languages")
+    parser.add_argument("--target", choices=["x86_64", "riscv64"], default="x86_64", help="Target architecture (default: x86_64)")
+    parser.add_argument("--remote", default=None, help="Run compiled binaries over SSH on this remote host (e.g. root@visionfive2)")
+    parser.add_argument("--ssh-key", default=None, help="SSH identity file for --remote")
     parser.add_argument("--build-only", action="store_true", help="Only compile suites without running")
     parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS.md and report.html")
     parser.add_argument("--cpu", type=int, help="Pin timed runs to this Linux logical CPU and rotate language order per suite")
     args = parser.parse_args()
     run_prefix = []
-    if args.cpu is not None:
+    if args.cpu is not None and not args.remote:
         if not hasattr(os, "sched_getaffinity") or args.cpu not in os.sched_getaffinity(0):
             parser.error(f"CPU {args.cpu} is unavailable in the current process affinity")
         taskset = shutil.which("taskset")
@@ -733,9 +888,10 @@ def main():
 
     results = {
         "meta": {
+            "target": args.target,
             "cpu": get_cpu_model(),
             "timing_cpu": args.cpu,
-            "c_version": get_tool_version([CLANG, "--version"]),
+            "c_version": get_tool_version([ZIG, "cc", "--version"]) if args.target == "riscv64" else get_tool_version([CLANG, "--version"]),
             "rust_version": get_tool_version([RUSTC, "--version"]),
             "zig_version": get_tool_version([ZIG, "version"]),
             "goose_version": goose_version,
@@ -751,19 +907,19 @@ def main():
 
     for suite in selected_suites:
         sid = suite["id"]
-        print(f"\n=== Building suite: {sid} ({suite['title']}) ===", flush=True)
+        print(f"\n=== Building suite: {sid} ({suite['title']}) [target={args.target}] ===", flush=True)
         for lang in selected_langs:
             try:
                 if lang == "c":
-                    exe, ms, sz = build_c(sid)
+                    exe, ms, sz = build_c(sid, args.target)
                 elif lang == "rust":
-                    exe, ms, sz = build_rust(sid)
+                    exe, ms, sz = build_rust(sid, args.target)
                 elif lang == "zig":
-                    exe, ms, sz = build_zig(sid)
+                    exe, ms, sz = build_zig(sid, args.target)
                 elif lang == "goose":
-                    exe, ms, sz = build_goose(sid)
+                    exe, ms, sz = build_goose(sid, args.target)
                 else:
-                    exe, ms, sz = build_dew(sid, suite["dew_stdlib"])
+                    exe, ms, sz = build_dew(sid, suite["dew_stdlib"], args.target)
                 binaries[(lang, sid)] = exe
                 results["builds"][lang][sid] = {"compile_ms": round(ms, 2), "binary_bytes": sz}
                 print(f"  [OK] {lang:5s}: {ms:7.1f} ms | {sz / 1024:7.1f} KiB -> {exe.relative_to(ROOT)}", flush=True)
@@ -775,25 +931,33 @@ def main():
         print("\nBuild-only succeeded.")
         return
 
-    for index, suite in enumerate(selected_suites):
-        sid = suite["id"]
-        print(f"\n=== Running suite: {sid} ===", flush=True)
-        offset = index % len(selected_langs) if args.cpu is not None else 0
-        for lang in selected_langs[offset:] + selected_langs[:offset]:
-            exe = binaries[(lang, sid)]
-            rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)])
-            if rc != 0:
-                print(f"  [RUN FAIL] {lang} {sid} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
-                sys.exit(1)
-            rows = parse_results(out)
-            results["runs"][lang][sid] = rows
-            print(f"  {lang:5s} ({wall_ms/1000:.2f}s wall): {len(rows)} cases", flush=True)
-            for r in rows:
-                print(
-                    f"    {r['name']:20s} [{r['variant']:9s}] chk={r['checksum']:<20d} "
-                    f"med={fmt_time(r['median_ns']):>10s} (min={fmt_time(r['min_ns']):>10s}, batch={r['batch']})",
-                    flush=True,
-                )
+    if args.remote:
+        print(f"\n=== Running {len(selected_suites)} suites x {len(selected_langs)} langs on {args.remote} ===", flush=True)
+        remote_runs, remote_cpu = run_remote_suites(
+            args.remote, args.ssh_key, args.cpu, selected_suites, selected_langs, binaries
+        )
+        results["runs"] = remote_runs
+        results["meta"]["cpu"] = remote_cpu
+    else:
+        for index, suite in enumerate(selected_suites):
+            sid = suite["id"]
+            print(f"\n=== Running suite: {sid} ===", flush=True)
+            offset = index % len(selected_langs) if args.cpu is not None else 0
+            for lang in selected_langs[offset:] + selected_langs[:offset]:
+                exe = binaries[(lang, sid)]
+                rc, out, err, wall_ms = run_cmd([*run_prefix, str(exe)])
+                if rc != 0:
+                    print(f"  [RUN FAIL] {lang} {sid} (rc={rc}):\n{out}\n{err}", file=sys.stderr)
+                    sys.exit(1)
+                rows = parse_results(out)
+                results["runs"][lang][sid] = rows
+                print(f"  {lang:5s} ({wall_ms/1000:.2f}s wall): {len(rows)} cases", flush=True)
+                for r in rows:
+                    print(
+                        f"    {r['name']:20s} [{r['variant']:9s}] chk={r['checksum']:<20d} "
+                        f"med={fmt_time(r['median_ns']):>10s} (min={fmt_time(r['min_ns']):>10s}, batch={r['batch']})",
+                        flush=True,
+                    )
 
     warnings = verify_checksums(results)
     results["checksum_warnings"] = warnings
@@ -807,14 +971,14 @@ def main():
         for w in warnings:
             print(f"  [WARN] {w}", file=sys.stderr, flush=True)
 
-    json_path = BUILD_DIR / "results.json"
+    json_path = BUILD_DIR / (f"results_{args.target}.json" if args.target != "x86_64" else "results.json")
     json_path.write_text(json.dumps(results, indent=2))
     print(f"\nSaved JSON results to {json_path.relative_to(ROOT)}", flush=True)
 
     if warnings:
         sys.exit(1)
 
-    if not args.no_report:
+    if not args.no_report and args.target == "x86_64":
         md_path = BENCH_DIR / "RESULTS.md"
         md_path.write_text(generate_markdown(results))
         html_path = BUILD_DIR / "report.html"

@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 // ============================================================================
 // 1. HashMap<U64, U64> (50k inserts, 100k lookups, 25k deletes, 50k lookups)
@@ -553,6 +555,7 @@ static uint64_t bench_bitset_optimized(void) {
     uint64_t acc = 0;
     for (int r = 0; r < rounds; r++) {
         uint64_t rmask = (uint64_t)(r + 1) * 0x9e3779b97f4a7c15ULL;
+#ifdef __x86_64__
         __m256i vrmask = _mm256_set1_epi64x((long long)rmask);
         for (int w = 0; w < BS_WORDS; w += 4) {
             __m256i va = _mm256_loadu_si256((const __m256i *)(g_bs_a + w));
@@ -568,6 +571,16 @@ static uint64_t bench_bitset_optimized(void) {
                 while (x3) { acc += base0 + 192ULL + (uint64_t)__builtin_ctzll(x3); x3 &= x3 - 1; }
             }
         }
+#else
+        for (int w = 0; w < BS_WORDS; w++) {
+            uint64_t x = (g_bs_b[w] & rmask) & ~g_bs_a[w];
+            c[w] = x;
+            if (x) {
+                uint64_t base0 = 1000003ULL + (uint64_t)w * 64ULL;
+                while (x) { acc += base0 + (uint64_t)__builtin_ctzll(x); x &= x - 1; }
+            }
+        }
+#endif
     }
     return acc;
 }

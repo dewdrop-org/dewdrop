@@ -471,6 +471,7 @@ fn bench_sparse_spmv_idiomatic(row_ptr: &[u32], cols: &[u32], vals: &[f64], x: &
     chk
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_sparse_spmv_optimized(row_ptr: &[u32], cols: &[u32], vals: &[f64], x: &[f64], y: &mut [f64]) -> u64 {
     use std::arch::x86_64::*;
 
@@ -521,6 +522,11 @@ fn bench_sparse_spmv_optimized(row_ptr: &[u32], cols: &[u32], vals: &[f64], x: &
         chk = (chk ^ iv).wrapping_mul(11400714819323198485).wrapping_add(r as u64);
     }
     chk
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_sparse_spmv_optimized(row_ptr: &[u32], cols: &[u32], vals: &[f64], x: &[f64], _y: &mut [f64]) -> u64 {
+    bench_sparse_spmv_idiomatic(row_ptr, cols, vals, x)
 }
 
 // ============================================================================

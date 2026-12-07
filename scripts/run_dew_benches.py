@@ -96,6 +96,7 @@ SUITES: dict[str, dict[str, object]] = {
             ("atomic", "stdlib/atomic.dew"),
             ("alloc", "stdlib/alloc_foundation.dew"),
         ],
+        "native_only": True,
     },
     "opt_passes": {
         "description": "Compiler optimization-pass microbenchmarks isolating self_host passes (24 benchmarks)",
@@ -110,6 +111,21 @@ SUITES: dict[str, dict[str, object]] = {
             "fixtures/benches/kernels_bench.dew",
         ],
         "modules": [],
+    },
+    "os_io_net": {
+        "description": "Zero-libc Linux OS fs, buffered streams, loopback UDP/TCP, and clock syscalls (6 benchmarks)",
+        "sources": [
+            "fixtures/benches/os_io_net_bench.dew",
+            "stdlib/types.dew",
+            "stdlib/bytes.dew",
+            "stdlib/buffers.dew",
+            "stdlib/io.dew",
+            "stdlib/fs.dew",
+            "stdlib/sockets.dew",
+            "stdlib/time.dew",
+        ],
+        "modules": [],
+        "native_only": True,
     },
 }
 
@@ -298,7 +314,14 @@ def main(argv: list[str]) -> int:
             print(f"{name:15s}  {spec['description']}")
         return 0
 
-    selected = list(SUITES.keys()) if "all" in args.suites else list(dict.fromkeys(args.suites))
+    if "all" in args.suites:
+        is_wasm = bool(args.target and args.target.startswith("wasm"))
+        selected = [
+            name for name, spec in SUITES.items()
+            if not (is_wasm and spec.get("native_only"))
+        ]
+    else:
+        selected = list(dict.fromkeys(args.suites))
 
     if args.list:
         total = 0

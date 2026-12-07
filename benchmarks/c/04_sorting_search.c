@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 // ============================================================================
 // 1. Sort 100,000 U64 keys (idiomatic introsort vs 2-level L1-blocked 8-bit MSD radix sort)
@@ -334,10 +336,14 @@ static uint64_t bench_bsearch_optimized(void) {
             size_t half = len >> 1;
             size_t mid = base + half;
             uint64_t v = g_sorted_u64[mid];
+#ifdef __x86_64__
             __asm__("cmp %2, %1\n\tcmovbe %3, %0"
                     : "+r"(base)
                     : "r"(v), "r"(target), "r"(mid)
                     : "cc");
+#else
+            if (v <= target) base = mid;
+#endif
             len -= half;
         }
         if (g_sorted_u64[base] == target) acc += (uint64_t)base + 1ULL;
@@ -415,6 +421,7 @@ static uint64_t bench_strsearch_idiomatic(void) {
 }
 
 static uint64_t bench_strsearch_optimized(void) {
+#ifdef __x86_64__
     size_t n = (size_t)bench_black_box_u64(TEXT_LEN);
     uint64_t total = 0;
     for (int p = 0; p < 16; p++) {
@@ -486,6 +493,9 @@ static uint64_t bench_strsearch_optimized(void) {
         total += count * 1000003ULL;
     }
     return total;
+#else
+    return bench_strsearch_idiomatic();
+#endif
 }
 
 int main(void) {

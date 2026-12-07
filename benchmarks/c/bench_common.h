@@ -22,7 +22,15 @@ static inline uint64_t bench_black_box_u64(uint64_t x) {
 }
 
 static inline double bench_black_box_f64(double x) {
+#ifdef __x86_64__
     __asm__ volatile("" : "+x"(x) : : "memory");
+#elif defined(__riscv)
+    __asm__ volatile("" : "+f"(x) : : "memory");
+#elif defined(__aarch64__)
+    __asm__ volatile("" : "+w"(x) : : "memory");
+#else
+    __asm__ volatile("" : "+m"(x) : : "memory");
+#endif
     return x;
 }
 

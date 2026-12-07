@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 // ============================================================================
 // 1. JSON Parsing (Idiomatic Scanner vs AVX2 SIMD Structural Indexer)
@@ -79,6 +81,7 @@ static uint64_t bench_json_idiomatic(void) {
 
 // True AVX2 SIMD structural JSON scanner (32 bytes/iter, single-event token-start dispatch)
 static uint64_t bench_json_optimized(void) {
+#ifdef __x86_64__
     const uint8_t *buf = g_json_buf;
     size_t n = (size_t)bench_black_box_u64((uint64_t)g_json_len);
     uint64_t chk = 0;
@@ -210,6 +213,9 @@ static uint64_t bench_json_optimized(void) {
         chk = json_tok_hash(chk, 6u, tok_start, (uint32_t)n);
     }
     return chk;
+#else
+    return bench_json_idiomatic();
+#endif
 }
 
 // ============================================================================
@@ -265,14 +271,17 @@ static uint64_t bench_csv_idiomatic(void) {
     return sum;
 }
 
+#ifdef __x86_64__
 static inline uint64_t csv_eight_digits(uint64_t word) {
     uint64_t digits = word & 0x0f0f0f0f0f0f0f0fULL;
     uint64_t pairs = ((digits * 2561ULL) >> 8) & 0x00ff00ff00ff00ffULL;
     uint64_t quads = ((pairs * 6553601ULL) >> 16) & 0x0000ffff0000ffffULL;
     return (quads * 42949672960001ULL) >> 32;
 }
+#endif
 
 static uint64_t bench_csv_optimized(void) {
+#ifdef __x86_64__
     const uint8_t *buf = g_csv_buf;
     size_t n = (size_t)bench_black_box_u64((uint64_t)g_csv_len);
     uint64_t sum = 0;
@@ -352,6 +361,9 @@ static uint64_t bench_csv_optimized(void) {
         if (i < n) i++;
     }
     return sum;
+#else
+    return bench_csv_idiomatic();
+#endif
 }
 
 // ============================================================================

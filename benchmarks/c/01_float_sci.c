@@ -1,4 +1,5 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
 
 static inline double hsum256_pd(__m256d v) {
@@ -7,6 +8,7 @@ static inline double hsum256_pd(__m256d v) {
     __m128d s = _mm_add_pd(lo, hi);
     return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
 }
+#endif
 
 // ============================================================================
 // 1. N-Body (5-body solar system, 50,000 steps)
@@ -110,6 +112,7 @@ static uint64_t bench_nbody_idiomatic(void) {
 }
 
 static uint64_t bench_nbody_optimized(void) {
+#ifdef __x86_64__
     Body b[5];
     nbody_init(b);
     const double dt = bench_black_box_f64(0.01);
@@ -189,6 +192,9 @@ static uint64_t bench_nbody_optimized(void) {
     }
     double e = nbody_energy(b);
     return (uint64_t)llround(fabs(e) * 100000000.0);
+#else
+    return bench_nbody_idiomatic();
+#endif
 }
 
 // ============================================================================
@@ -244,6 +250,7 @@ static inline uint64_t mandel_scalar(double cx, double cy) {
 }
 
 static inline uint64_t mandel_vec4(double cx0, double dx, double cy) {
+#ifdef __x86_64__
     const __m256d vcx = _mm256_set_pd(cx0 + 3.0 * dx, cx0 + 2.0 * dx, cx0 + dx, cx0);
     const __m256d vcy = _mm256_set1_pd(cy);
     const __m256d v4 = _mm256_set1_pd(4.0);
@@ -265,6 +272,12 @@ static inline uint64_t mandel_vec4(double cx0, double dx, double cy) {
     uint64_t cnts[4];
     _mm256_storeu_si256((__m256i *)cnts, vcounts);
     return cnts[0] + cnts[1] + cnts[2] + cnts[3];
+#else
+    return mandel_scalar(cx0, cy)
+         + mandel_scalar(cx0 + dx, cy)
+         + mandel_scalar(cx0 + 2.0 * dx, cy)
+         + mandel_scalar(cx0 + 3.0 * dx, cy);
+#endif
 }
 
 static uint64_t mandel_row_opt(double cy, double x0, double dx) {
@@ -337,6 +350,7 @@ static uint64_t bench_matmul_idiomatic(void) {
 }
 
 static uint64_t bench_matmul_optimized(void) {
+#ifdef __x86_64__
     for (int i = 0; i < MAT_N; i += 4) {
         const double *a0p = &g_mat_a[(i + 0) * MAT_N];
         const double *a1p = &g_mat_a[(i + 1) * MAT_N];
@@ -379,6 +393,9 @@ static uint64_t bench_matmul_optimized(void) {
         vtot = _mm256_add_pd(vtot, _mm256_loadu_pd(&g_mat_c[i]));
     }
     return (uint64_t)llround(hsum256_pd(vtot) * 4096.0);
+#else
+    return bench_matmul_idiomatic();
+#endif
 }
 
 // ============================================================================
@@ -425,6 +442,7 @@ static uint64_t bench_spectral_idiomatic(void) {
     return (uint64_t)llround(sqrt(vBv / vv) * 1000000000.0);
 }
 
+#ifdef __x86_64__
 static void spec_av_opt(const double *u, double *out) {
     const __m256d v16 = _mm256_set1_pd(16.0);
     const __m256d v32 = _mm256_set1_pd(32.0);
@@ -498,8 +516,10 @@ static void spec_atv_opt(const double *u, double *out) {
         out[i] = hsum256_pd(_mm256_add_pd(acc0, acc1));
     }
 }
+#endif
 
 static uint64_t bench_spectral_optimized(void) {
+#ifdef __x86_64__
     double u[SPEC_N], v[SPEC_N], tmp[SPEC_N];
     const double init_v = bench_black_box_f64(1.0);
     for (int i = 0; i < SPEC_N; i++) u[i] = init_v;
@@ -515,6 +535,9 @@ static uint64_t bench_spectral_optimized(void) {
         vv += v[i] * v[i];
     }
     return (uint64_t)llround(sqrt(vBv / vv) * 1000000000.0);
+#else
+    return bench_spectral_idiomatic();
+#endif
 }
 
 // ============================================================================
@@ -607,6 +630,7 @@ static uint64_t bench_raytrace_idiomatic(void) {
     return checksum;
 }
 
+#ifdef __x86_64__
 static inline uint64_t rt_clamp_byte(double lum) {
     if (lum < 0.0) lum = 0.0;
     if (lum > 1.0) lum = 1.0;
@@ -649,8 +673,10 @@ static inline uint64_t rt_shade_one(
     }
     return rt_clamp_byte(salb[hit] * (0.15 + 0.85 * ndl));
 }
+#endif
 
 static uint64_t bench_raytrace_optimized(void) {
+#ifdef __x86_64__
     Sphere spheres[RT_SPHERES];
     rt_init_spheres(spheres);
     double sx[8], sy[8], sz[8], sr2[8], sinvr[8], salb[8];
@@ -784,6 +810,9 @@ static uint64_t bench_raytrace_optimized(void) {
         }
     }
     return checksum;
+#else
+    return bench_raytrace_idiomatic();
+#endif
 }
 
 int main(void) {

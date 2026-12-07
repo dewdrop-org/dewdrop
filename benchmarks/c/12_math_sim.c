@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 // Suite 12: Multi-Precision Math, Cellular Automata, Sparse Linear Algebra & Bloom Filters
 // 1. bigint_mul   (256x256-limb u32 -> 512-limb product x 32 pairs: schoolbook vs 2-level Karatsuba + 4x delayed-carry 64x64)
@@ -477,6 +479,7 @@ static uint64_t bench_sparse_spmv_optimized(void) {
         for (uint32_t r = 0; r < SPMV_N; r++) {
             uint32_t k = rp[r];
             uint32_t end = rp[r + 1u];
+#ifdef __x86_64__
             __m256d acc0 = _mm256_setzero_pd();
             __m256d acc1 = _mm256_setzero_pd();
             while (k + 2u <= end) {
@@ -500,6 +503,18 @@ static uint64_t bench_sparse_spmv_optimized(void) {
             __m128d s2 = _mm_add_pd(lo, hi);
             __m128d sh = _mm_unpackhi_pd(s2, s2);
             y[r] += _mm_cvtsd_f64(_mm_add_sd(s2, sh));
+#else
+            double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+            for (; k < end; k++) {
+                double v = vals[k];
+                const double *xp = xb + cols[k];
+                a0 += v * xp[0];
+                a1 += v * xp[1];
+                a2 += v * xp[2];
+                a3 += v * xp[3];
+            }
+            y[r] += (a0 + a1) + (a2 + a3);
+#endif
         }
     }
     uint64_t chk = 0;

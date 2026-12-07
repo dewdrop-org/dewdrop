@@ -241,6 +241,7 @@ fn bench_bitset_idiomatic(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
     pop_sum * 1_000_003 + idx_sum
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
     use std::arch::x86_64::*;
     let rounds = black_box(40usize);
@@ -270,6 +271,11 @@ fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
         }
     }
     acc
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_bitset_optimized(a: &[u64; BS_WORDS], b: &[u64; BS_WORDS]) -> u64 {
+    bench_bitset_idiomatic(a, b)
 }
 
 // ============================================================================

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const common = @import("bench_common.zig");
 
 const SORT_N: usize = 100_000;
@@ -245,15 +246,19 @@ fn benchBsearchOptimized() u64 {
             const half = len >> 1;
             const mid = base + half;
             const v = g_sorted_u64[mid];
-            asm (
-                \\cmp %[target], %[v]
-                \\cmovbe %[mid], %[base]
-                : [base] "+r" (base),
-                : [v] "r" (v),
-                  [target] "r" (target),
-                  [mid] "r" (mid),
-                : .{ .cc = true }
-            );
+            if (comptime builtin.cpu.arch == .x86_64) {
+                asm (
+                    \\cmp %[target], %[v]
+                    \\cmovbe %[mid], %[base]
+                    : [base] "+r" (base),
+                    : [v] "r" (v),
+                      [target] "r" (target),
+                      [mid] "r" (mid),
+                    : .{ .cc = true }
+                );
+            } else {
+                base = if (v <= target) mid else base;
+            }
             len -= half;
         }
         if (g_sorted_u64[base] == target) {

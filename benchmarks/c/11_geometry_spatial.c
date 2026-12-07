@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 static inline uint64_t splitmix64_mix(uint64_t z) {
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -610,8 +612,10 @@ static uint64_t bench_triangle_raster_idiomatic(void) {
 static uint64_t bench_triangle_raster_optimized(void) {
     uint32_t *restrict fb = g_fb;
     memset(fb, 0, sizeof(g_fb));
+#ifdef __x86_64__
     const __m256i v_lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256i v_neg1 = _mm256_set1_epi32(-1);
+#endif
 
     for (int t = 0; t < TRI_N; t++) {
         int32_t x0 = g_tx0[t], y0 = g_ty0[t];
@@ -638,6 +642,7 @@ static uint64_t bench_triangle_raster_optimized(void) {
         int32_t row_e1 = dy1 * (min_y - y1) + dx1 * (min_x - x1);
         int32_t row_e2 = dy2 * (min_y - y2) + dx2 * (min_x - x2);
 
+#ifdef __x86_64__
         __m256i v_init0 = _mm256_mullo_epi32(_mm256_set1_epi32(dx0), v_lanes);
         __m256i v_init1 = _mm256_mullo_epi32(_mm256_set1_epi32(dx1), v_lanes);
         __m256i v_init2 = _mm256_mullo_epi32(_mm256_set1_epi32(dx2), v_lanes);
@@ -679,6 +684,23 @@ static uint64_t bench_triangle_raster_optimized(void) {
             row_e1 += dy1;
             row_e2 += dy2;
         }
+#else
+        for (int32_t py = min_y; py <= max_y; py++) {
+            uint32_t *row_ptr = fb + (py << 8);
+            int32_t e0 = row_e0, e1 = row_e1, e2 = row_e2;
+            for (int32_t px = min_x; px <= max_x; px++) {
+                if ((e0 | e1 | e2) >= 0) {
+                    row_ptr[px] ^= col;
+                }
+                e0 += dx0;
+                e1 += dx1;
+                e2 += dx2;
+            }
+            row_e0 += dy0;
+            row_e1 += dy1;
+            row_e2 += dy2;
+        }
+#endif
     }
     return fb_checksum(fb);
 }

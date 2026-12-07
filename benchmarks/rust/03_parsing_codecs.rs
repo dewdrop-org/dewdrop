@@ -80,6 +80,7 @@ fn bench_json_idiomatic(buf: &[u8], n: usize) -> u64 {
     chk
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_json_optimized(buf: &[u8], n: usize) -> u64 {
     use std::arch::x86_64::*;
     let buf = black_box(buf);
@@ -215,6 +216,11 @@ fn bench_json_optimized(buf: &[u8], n: usize) -> u64 {
     chk
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_json_optimized(buf: &[u8], n: usize) -> u64 {
+    bench_json_idiomatic(buf, n)
+}
+
 // ============================================================================
 // 2. CSV Parsing & Aggregation (20,000 rows x 6 columns)
 // ============================================================================
@@ -259,6 +265,7 @@ fn bench_csv_idiomatic(buf: &[u8], n: usize) -> u64 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn csv_eight_digits(word: u64) -> u64 {
     let digits = word & 0x0f0f_0f0f_0f0f_0f0fu64;
@@ -267,6 +274,7 @@ fn csv_eight_digits(word: u64) -> u64 {
     quads.wrapping_mul(42949672960001) >> 32
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_csv_optimized(buf: &[u8], n: usize) -> u64 {
     use std::arch::x86_64::*;
     let buf = black_box(buf);
@@ -348,6 +356,11 @@ fn bench_csv_optimized(buf: &[u8], n: usize) -> u64 {
         }
     }
     sum
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_csv_optimized(buf: &[u8], n: usize) -> u64 {
+    bench_csv_idiomatic(buf, n)
 }
 
 // ============================================================================

@@ -268,6 +268,7 @@ fn bench_strsearch_idiomatic(text: &[u8]) -> u64 {
     total
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_strsearch_optimized(text: &[u8]) -> u64 {
     use std::arch::x86_64::*;
     let text = black_box(text);
@@ -352,6 +353,11 @@ fn bench_strsearch_optimized(text: &[u8]) -> u64 {
         }
     }
     total
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_strsearch_optimized(text: &[u8]) -> u64 {
+    bench_strsearch_idiomatic(text)
 }
 
 fn main() {

@@ -482,6 +482,7 @@ fn bench_utf8_idiomatic(buf: &[u8]) -> u64 {
     codepoints * 1_000_003 + multibyte * 131 + valid
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_utf8_optimized(buf: &[u8]) -> u64 {
     use std::arch::x86_64::*;
 
@@ -616,6 +617,11 @@ fn bench_utf8_optimized(buf: &[u8]) -> u64 {
         }
     }
     codepoints * 1_000_003 + multibyte * 131 + valid
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_utf8_optimized(buf: &[u8]) -> u64 {
+    bench_utf8_idiomatic(buf)
 }
 
 fn main() {

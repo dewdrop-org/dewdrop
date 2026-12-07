@@ -644,6 +644,7 @@ fn bench_triangle_raster_idiomatic(tris: &TriData, fb: &mut [u32]) -> u64 {
     fb_checksum(fb)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_triangle_raster_optimized(tris: &TriData, fb: &mut [u32]) -> u64 {
     use std::arch::x86_64::*;
 
@@ -722,6 +723,11 @@ fn bench_triangle_raster_optimized(tris: &TriData, fb: &mut [u32]) -> u64 {
         }
     }
     fb_checksum(fb)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_triangle_raster_optimized(tris: &TriData, fb: &mut [u32]) -> u64 {
+    bench_triangle_raster_idiomatic(tris, fb)
 }
 
 fn main() {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 
 pub const allocator: std.mem.Allocator = std.heap.smp_allocator;
@@ -21,11 +22,31 @@ pub inline fn blackBoxU64(x: u64) u64 {
 
 pub inline fn blackBoxF64(x: f64) f64 {
     var v = x;
-    asm volatile (""
-        : [v] "+x" (v),
-        :
-        : .{ .memory = true }
-    );
+    if (comptime builtin.cpu.arch == .x86_64) {
+        asm volatile (""
+            : [v] "+x" (v),
+            :
+            : .{ .memory = true }
+        );
+    } else if (comptime builtin.cpu.arch == .riscv64 or builtin.cpu.arch == .riscv32) {
+        asm volatile (""
+            : [v] "+f" (v),
+            :
+            : .{ .memory = true }
+        );
+    } else if (comptime builtin.cpu.arch == .aarch64) {
+        asm volatile (""
+            : [v] "+w" (v),
+            :
+            : .{ .memory = true }
+        );
+    } else {
+        asm volatile (""
+            : [v] "+m" (v),
+            :
+            : .{ .memory = true }
+        );
+    }
     return v;
 }
 

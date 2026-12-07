@@ -29,6 +29,7 @@ fn bench_sieve_idiomatic() -> u64 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_sieve_optimized() -> u64 {
     use std::arch::x86_64::*;
     let n = black_box(SIEVE_N);
@@ -138,6 +139,11 @@ fn bench_sieve_optimized() -> u64 {
         }
     }
     sum
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_sieve_optimized() -> u64 {
+    bench_sieve_idiomatic()
 }
 
 // ============================================================================
@@ -299,6 +305,7 @@ fn bench_chacha20_idiomatic() -> u64 {
     acc
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_chacha20_optimized() -> u64 {
     use std::arch::x86_64::*;
     let blocks = black_box(CHACHA_BLOCKS);
@@ -378,6 +385,11 @@ fn bench_chacha20_optimized() -> u64 {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_chacha20_optimized() -> u64 {
+    bench_chacha20_idiomatic()
+}
+
 // ============================================================================
 // 4. Iterative Radix-2 Cooley-Tukey FFT (N = 8,192 complex f64)
 // ============================================================================
@@ -455,6 +467,7 @@ fn bench_fft_idiomatic(re: &mut [f64], im: &mut [f64]) -> u64 {
     (acc * 100.0).round() as u64
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_fft_optimized(re: &mut [f64], im: &mut [f64], tw_r: &[f64], tw_i: &[f64]) -> u64 {
     use std::arch::x86_64::*;
     let n = black_box(FFT_N);
@@ -510,6 +523,11 @@ fn bench_fft_optimized(re: &mut [f64], im: &mut [f64], tw_r: &[f64], tw_i: &[f64
     }
     let acc: f64 = re.iter().zip(im.iter()).map(|(r, i)| r.abs() + i.abs()).sum();
     (acc * 100.0).round() as u64
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_fft_optimized(re: &mut [f64], im: &mut [f64], _tw_r: &[f64], _tw_i: &[f64]) -> u64 {
+    bench_fft_idiomatic(re, im)
 }
 
 fn main() {

@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 // ============================================================================
 // Shared 1 MiB deterministic data buffer for CRC-32 and xxHash64
@@ -451,6 +453,7 @@ static uint64_t bench_utf8_optimized(void) {
     uint64_t multibyte = 0;
     size_t i = 0;
 
+#ifdef __x86_64__
     const __m256i fe = _mm256_set1_epi8((char)0xFE);
     const __m256i c0 = _mm256_set1_epi8((char)0xC0);
     const __m256i e0 = _mm256_set1_epi8((char)0xE0);
@@ -500,6 +503,7 @@ static uint64_t bench_utf8_optimized(void) {
         multibyte += (uint64_t)__builtin_popcount(lead & used);
         i += count;
     }
+#endif
 
     uint64_t valid = 1;
     while (i < n) {

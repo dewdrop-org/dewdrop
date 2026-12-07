@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 // ============================================================================
 // 1. LU / Gaussian Elimination Linear Solver (128x128 f64, partial pivoting)
@@ -130,9 +132,10 @@ static uint64_t bench_lu_solve_optimized(void) {
             double f1 = ai1[k] * inv_piv;
             rhs[i] -= f0 * rk;
             rhs[i + 1] -= f1 * rk;
+            int j = k + 1;
+#ifdef __x86_64__
             __m256d vf0 = _mm256_set1_pd(f0);
             __m256d vf1 = _mm256_set1_pd(f1);
-            int j = k + 1;
             for (; j + 7 < n; j += 8) {
                 __m256d ak0 = _mm256_loadu_pd(&ak[j]);
                 __m256d ak1 = _mm256_loadu_pd(&ak[j + 4]);
@@ -146,6 +149,7 @@ static uint64_t bench_lu_solve_optimized(void) {
                 _mm256_storeu_pd(&ai0[j], _mm256_fnmadd_pd(vf0, ak0, _mm256_loadu_pd(&ai0[j])));
                 _mm256_storeu_pd(&ai1[j], _mm256_fnmadd_pd(vf1, ak0, _mm256_loadu_pd(&ai1[j])));
             }
+#endif
             for (; j < n; j++) {
                 double akj = ak[j];
                 ai0[j] -= f0 * akj;
@@ -156,25 +160,31 @@ static uint64_t bench_lu_solve_optimized(void) {
             double *ai = &a[i * LU_N];
             double f = ai[k] * inv_piv;
             rhs[i] -= f * rk;
-            __m256d vf = _mm256_set1_pd(f);
             int j = k + 1;
+#ifdef __x86_64__
+            __m256d vf = _mm256_set1_pd(f);
             for (; j + 3 < n; j += 4) {
                 _mm256_storeu_pd(&ai[j], _mm256_fnmadd_pd(vf, _mm256_loadu_pd(&ak[j]), _mm256_loadu_pd(&ai[j])));
             }
+#endif
             for (; j < n; j++) ai[j] -= f * ak[j];
         }
     }
 
     for (int i = n - 1; i >= 0; i--) {
         const double *ai = &a[i * LU_N];
-        __m256d vacc = _mm256_setzero_pd();
         int j = i + 1;
+#ifdef __x86_64__
+        __m256d vacc = _mm256_setzero_pd();
         for (; j + 3 < n; j += 4) {
             vacc = _mm256_fmadd_pd(_mm256_loadu_pd(&ai[j]), _mm256_loadu_pd(&x[j]), vacc);
         }
         double lanes[4];
         _mm256_storeu_pd(lanes, vacc);
         double dot = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+#else
+        double dot = 0.0;
+#endif
         for (; j < n; j++) dot += ai[j] * x[j];
         x[i] = (rhs[i] - dot) / ai[i];
     }
@@ -243,6 +253,7 @@ static uint64_t bench_conv2d_blur_idiomatic(void) {
 
 static inline void blur_horiz_row_avx2(const uint32_t *restrict row, uint32_t *restrict out) {
     int x = 1;
+#ifdef __x86_64__
     for (; x + 7 < IMG_W - 1; x += 8) {
         __m256i l = _mm256_loadu_si256((const __m256i *)&row[x - 1]);
         __m256i c = _mm256_loadu_si256((const __m256i *)&row[x]);
@@ -250,6 +261,7 @@ static inline void blur_horiz_row_avx2(const uint32_t *restrict row, uint32_t *r
         __m256i s = _mm256_add_epi32(_mm256_add_epi32(l, r), _mm256_slli_epi32(c, 1));
         _mm256_storeu_si256((__m256i *)&out[x], s);
     }
+#endif
     for (; x < IMG_W - 1; x++) {
         out[x] = row[x - 1] + (row[x] << 1) + row[x + 1];
     }
@@ -277,6 +289,7 @@ static uint64_t bench_conv2d_blur_optimized(void) {
             blur_horiz_row_avx2(&src[(y + 1) * IMG_W], r2);
             uint32_t *drow = &dst[y * IMG_W];
             int x = 1;
+#ifdef __x86_64__
             for (; x + 7 < IMG_W - 1; x += 8) {
                 __m256i t0 = _mm256_loadu_si256((const __m256i *)&r0[x]);
                 __m256i t1 = _mm256_loadu_si256((const __m256i *)&r1[x]);
@@ -284,6 +297,7 @@ static uint64_t bench_conv2d_blur_optimized(void) {
                 __m256i s = _mm256_add_epi32(_mm256_add_epi32(t0, t2), _mm256_slli_epi32(t1, 1));
                 _mm256_storeu_si256((__m256i *)&drow[x], _mm256_srli_epi32(s, 4));
             }
+#endif
             for (; x < IMG_W - 1; x++) {
                 drow[x] = (r0[x] + (r1[x] << 1) + r2[x]) >> 4;
             }
@@ -352,6 +366,7 @@ static uint64_t bench_prefix_hist_optimized(void) {
 
     const uint32_t *restrict inp = g_ph_in;
     uint64_t *restrict out = g_ph_out;
+#ifdef __x86_64__
     __m256i vacc = _mm256_setzero_si256();
     const __m256i vzero = _mm256_setzero_si256();
     for (uint32_t i = 0; i < n; i += 4) {
@@ -373,6 +388,23 @@ static uint64_t bench_prefix_hist_optimized(void) {
         _mm256_storeu_si256((__m256i *)&out[i], psum);
         vacc = _mm256_permute4x64_epi64(psum, 0xFF);
     }
+#else
+    uint64_t acc = 0;
+    for (uint32_t i = 0; i < n; i += 4) {
+        uint32_t v0 = inp[i];
+        uint32_t v1 = inp[i + 1];
+        uint32_t v2 = inp[i + 2];
+        uint32_t v3 = inp[i + 3];
+        h0[v0 & 255u]++;
+        h1[v1 & 255u]++;
+        h2[v2 & 255u]++;
+        h3[v3 & 255u]++;
+        acc += (uint64_t)v0; out[i] = acc;
+        acc += (uint64_t)v1; out[i + 1] = acc;
+        acc += (uint64_t)v2; out[i + 2] = acc;
+        acc += (uint64_t)v3; out[i + 3] = acc;
+    }
+#endif
 
     uint64_t hist_hash = 0;
     for (uint32_t b = 0; b < 256u; b++) {
@@ -419,6 +451,7 @@ static uint64_t bench_monte_carlo_pi_idiomatic(void) {
 }
 
 static uint64_t bench_monte_carlo_pi_optimized(void) {
+#ifdef __x86_64__
     uint64_t s0 = bench_black_box_u64(0x9e3779b97f4a7c15ULL);
     uint64_t s1 = bench_black_box_u64(0xbf58476d1ce4e5b9ULL);
     uint64_t s2 = bench_black_box_u64(0x94d049bb133111ebULL);
@@ -445,6 +478,9 @@ static uint64_t bench_monte_carlo_pi_optimized(void) {
         inside += (uint64_t)__builtin_popcount((unsigned int)mask);
     }
     return inside;
+#else
+    return bench_monte_carlo_pi_idiomatic();
+#endif
 }
 
 int main(void) {

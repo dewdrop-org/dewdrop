@@ -1,8 +1,10 @@
 #[path = "bench_common.rs"]
 mod bench_common;
 use bench_common::bench_run;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum256_pd(v: __m256d) -> f64 {
     let lo = _mm256_castpd256_pd128(v);
@@ -116,6 +118,7 @@ fn bench_nbody_idiomatic() -> u64 {
     (nbody_energy(&b).abs() * 100_000_000.0).round() as u64
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_nbody_optimized() -> u64 {
     let mut b = nbody_init();
     let dt = std::hint::black_box(0.01f64);
@@ -203,6 +206,11 @@ fn bench_nbody_optimized() -> u64 {
     (nbody_energy(&b).abs() * 100_000_000.0).round() as u64
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_nbody_optimized() -> u64 {
+    bench_nbody_idiomatic()
+}
+
 // ============================================================================
 // 2. Mandelbrot (256x256, max_iter=256)
 // ============================================================================
@@ -257,6 +265,7 @@ fn mandel_scalar(cx: f64, cy: f64) -> u64 {
     MANDEL_MAX as u64
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn mandel_vec4(cx0: f64, dx: f64, cy: f64) -> u64 {
     let vcx = _mm256_set_pd(cx0 + 3.0 * dx, cx0 + 2.0 * dx, cx0 + dx, cx0);
@@ -280,6 +289,15 @@ unsafe fn mandel_vec4(cx0: f64, dx: f64, cy: f64) -> u64 {
     let mut cnts = [0u64; 4];
     _mm256_storeu_si256(cnts.as_mut_ptr() as *mut __m256i, vcounts);
     cnts[0] + cnts[1] + cnts[2] + cnts[3]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn mandel_vec4(cx0: f64, dx: f64, cy: f64) -> u64 {
+    mandel_scalar(cx0, cy)
+        + mandel_scalar(cx0 + dx, cy)
+        + mandel_scalar(cx0 + 2.0 * dx, cy)
+        + mandel_scalar(cx0 + 3.0 * dx, cy)
 }
 
 unsafe fn mandel_row_opt(cy: f64, x0: f64, dx: f64) -> u64 {
@@ -351,6 +369,7 @@ fn bench_matmul_idiomatic(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
     (total * 4096.0).round() as u64
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_matmul_optimized(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
     assert!(a.len() >= MAT_N * MAT_N && b.len() >= MAT_N * MAT_N && c.len() >= MAT_N * MAT_N);
     unsafe {
@@ -402,6 +421,11 @@ fn bench_matmul_optimized(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_matmul_optimized(a: &[f64], b: &[f64], c: &mut [f64]) -> u64 {
+    bench_matmul_idiomatic(a, b, c)
+}
+
 // ============================================================================
 // 4. Spectral Norm (N=400, 10 power iterations)
 // ============================================================================
@@ -448,6 +472,7 @@ fn bench_spectral_idiomatic() -> u64 {
     ((vbv / vv).sqrt() * 1_000_000_000.0).round() as u64
 }
 
+#[cfg(target_arch = "x86_64")]
 fn spec_av_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
     unsafe {
         let v16 = _mm256_set1_pd(16.0);
@@ -487,6 +512,7 @@ fn spec_av_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn spec_atv_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
     unsafe {
         let v16 = _mm256_set1_pd(16.0);
@@ -526,6 +552,7 @@ fn spec_atv_opt(u: &[f64; SPEC_N], out: &mut [f64; SPEC_N]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_spectral_optimized() -> u64 {
     let init_v = std::hint::black_box(1.0f64);
     let mut u = [init_v; SPEC_N];
@@ -543,6 +570,11 @@ fn bench_spectral_optimized() -> u64 {
         vv += v[i] * v[i];
     }
     ((vbv / vv).sqrt() * 1_000_000_000.0).round() as u64
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_spectral_optimized() -> u64 {
+    bench_spectral_idiomatic()
 }
 
 // ============================================================================
@@ -630,6 +662,7 @@ fn bench_raytrace_idiomatic() -> u64 {
     checksum
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn rt_shade_one(
     dx: f64, dy: f64, dz: f64, best_t: f64, hit: i32, camy: f64,
@@ -673,6 +706,7 @@ fn rt_shade_one(
     ((salb[h] * (0.15 + 0.85 * ndl)).clamp(0.0, 1.0) * 255.0).round() as u64
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_raytrace_optimized() -> u64 {
     let spheres = rt_spheres();
     let (mut sx, mut sy, mut sz, mut sr2, mut sinvr, mut salb) =
@@ -813,6 +847,11 @@ fn bench_raytrace_optimized() -> u64 {
         }
     }
     checksum
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_raytrace_optimized() -> u64 {
+    bench_raytrace_idiomatic()
 }
 
 fn main() {

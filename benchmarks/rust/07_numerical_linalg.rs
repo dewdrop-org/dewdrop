@@ -79,6 +79,7 @@ fn bench_lu_solve_idiomatic() -> u64 {
     (acc * 1_000_000.0).round() as u64
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_lu_solve_optimized(
     orig_a: &[f64],
     orig_b: &[f64],
@@ -192,6 +193,17 @@ fn bench_lu_solve_optimized(
     (acc * 1_000_000.0).round() as u64
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_lu_solve_optimized(
+    _orig_a: &[f64],
+    _orig_b: &[f64],
+    _work_a: &mut [f64],
+    _work_b: &mut [f64],
+    _work_x: &mut [f64],
+) -> u64 {
+    bench_lu_solve_idiomatic()
+}
+
 // ============================================================================
 // 2. 2D Separable Gaussian Blur (256x256 u32, 10 rounds)
 // ============================================================================
@@ -240,6 +252,7 @@ fn bench_conv2d_blur_idiomatic() -> u64 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn blur_horiz_row_avx2(row: *const u32, out: *mut u32) {
     use std::arch::x86_64::*;
@@ -258,6 +271,7 @@ unsafe fn blur_horiz_row_avx2(row: *const u32, out: *mut u32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_conv2d_blur_optimized(orig: &[u32], buf_a: &mut [u32], buf_b: &mut [u32]) -> u64 {
     use std::arch::x86_64::*;
 
@@ -316,6 +330,11 @@ fn bench_conv2d_blur_optimized(orig: &[u32], buf_a: &mut [u32], buf_b: &mut [u32
     sum
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_conv2d_blur_optimized(_orig: &[u32], _buf_a: &mut [u32], _buf_b: &mut [u32]) -> u64 {
+    bench_conv2d_blur_idiomatic()
+}
+
 // ============================================================================
 // 3. Prefix Sum + 256-Bin Histogram (262,144 u32 inputs)
 // ============================================================================
@@ -349,6 +368,7 @@ fn bench_prefix_hist_idiomatic(inp: &[u32]) -> u64 {
     hist_hash ^ out[n - 1] ^ (out[n / 2] * 31)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_prefix_hist_optimized(inp: &[u32], out: &mut [u64]) -> u64 {
     use std::arch::x86_64::*;
 
@@ -393,6 +413,11 @@ fn bench_prefix_hist_optimized(inp: &[u32], out: &mut [u64]) -> u64 {
     hist_hash ^ out[n - 1] ^ (out[n / 2] * 31)
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_prefix_hist_optimized(inp: &[u32], _out: &mut [u64]) -> u64 {
+    bench_prefix_hist_idiomatic(inp)
+}
+
 // ============================================================================
 // 4. Monte Carlo Pi (2,000,000 samples = 4 streams x 500,000 xorshift64*)
 // ============================================================================
@@ -432,6 +457,7 @@ fn bench_monte_carlo_pi_idiomatic() -> u64 {
     inside
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_monte_carlo_pi_optimized() -> u64 {
     use std::arch::x86_64::*;
 
@@ -462,6 +488,11 @@ fn bench_monte_carlo_pi_optimized() -> u64 {
         }
     }
     inside
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_monte_carlo_pi_optimized() -> u64 {
+    bench_monte_carlo_pi_idiomatic()
 }
 
 fn main() {

@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 // ============================================================================
 // 1. 0/1 Knapsack DP (N = 160 items, capacity W = 4096)
@@ -51,6 +53,7 @@ static uint64_t bench_knapsack_optimized(void) {
             cur_max = next_max;
         }
         uint32_t w = cur_max;
+#ifdef __x86_64__
         if (wi >= 8U) {
             __m256i vval = _mm256_set1_epi32((int)vi);
             uint32_t stop = wi + 7U;
@@ -63,6 +66,7 @@ static uint64_t bench_knapsack_optimized(void) {
                 w -= 8U;
             }
         }
+#endif
         while (w >= wi) {
             uint32_t cand = dp[w - wi] + vi;
             if (cand > dp[w]) dp[w] = cand;

@@ -1,5 +1,7 @@
 #include "bench_common.h"
+#ifdef __x86_64__
 #include <immintrin.h>
+#endif
 
 // ============================================================================
 // 1. Prime Sieve up to N = 1,000,000
@@ -46,7 +48,9 @@ static uint64_t bench_sieve_optimized(void) {
     // 32 KiB L1-segmented odd-byte sieve
     const uint32_t SEG_BYTES = 32736;
     uint8_t seg[32768];
+#ifdef __x86_64__
     const __m256i vzero = _mm256_setzero_si256();
+#endif
     uint64_t sum = 17; // 2 + 3 + 5 + 7
     uint32_t max_odd_idx = (n - 1) >> 1; // odd number = 2*idx + 1
     uint32_t wpos = 0;
@@ -58,7 +62,11 @@ static uint64_t bench_sieve_optimized(void) {
         uint32_t fill_len = (seg_len + 31u) & ~31u;
         uint32_t wp = wpos;
         for (uint32_t i = 0; i < fill_len; i += 32) {
+#ifdef __x86_64__
             _mm256_storeu_si256((__m256i *)(seg + i), _mm256_loadu_si256((const __m256i *)(wheel + wp)));
+#else
+            memcpy(seg + i, wheel + wp, 32);
+#endif
             wp += 32;
             if (wp >= 105) wp -= 105;
         }
@@ -89,8 +97,9 @@ static uint64_t bench_sieve_optimized(void) {
                 idx += p;
             }
         }
-        uint32_t full = seg_len & ~31u;
         uint32_t i = 0;
+#ifdef __x86_64__
+        uint32_t full = seg_len & ~31u;
         for (; i < full; i += 32) {
             uint32_t m = (uint32_t)_mm256_movemask_epi8(
                 _mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(seg + i)), vzero));
@@ -102,6 +111,7 @@ static uint64_t bench_sieve_optimized(void) {
                 }
             }
         }
+#endif
         for (; i < seg_len; i++) {
             if (seg[i] == 0) sum += (uint64_t)(seg_val_lo + (i << 1));
         }
@@ -269,6 +279,7 @@ static uint64_t bench_chacha20_idiomatic(void) {
     return acc;
 }
 
+#ifdef __x86_64__
 static inline __m256i rotl32_avx2(__m256i x, int n) {
     return _mm256_or_si256(_mm256_slli_epi32(x, n), _mm256_srli_epi32(x, 32 - n));
 }
@@ -279,8 +290,10 @@ static inline __m256i rotl32_avx2(__m256i x, int n) {
     a = _mm256_add_epi32(a, b); d = _mm256_xor_si256(d, a); d = rotl32_avx2(d, 8); \
     c = _mm256_add_epi32(c, d); b = _mm256_xor_si256(b, c); b = rotl32_avx2(b, 7); \
 } while (0)
+#endif
 
 static uint64_t bench_chacha20_optimized(void) {
+#ifdef __x86_64__
     uint32_t blocks = (uint32_t)bench_black_box_u64(CHACHA_BLOCKS);
     const uint32_t base[16] = {
         0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
@@ -337,6 +350,9 @@ static uint64_t bench_chacha20_optimized(void) {
     uint32_t fl = 0, fh = 0;
     for (int i = 0; i < 8; i++) { fl ^= lo_a[i]; fh ^= hi_a[i]; }
     return (uint64_t)fl | ((uint64_t)fh << 32);
+#else
+    return bench_chacha20_idiomatic();
+#endif
 }
 
 // ============================================================================
@@ -468,6 +484,7 @@ static uint64_t bench_fft_optimized(void) {
         const double *twr = &g_tw_re[half];
         const double *twi = &g_tw_im[half];
         for (int i = 0; i < n; i += len) {
+#ifdef __x86_64__
             for (int k = 0; k < half; k += 4) {
                 __m256d wr = _mm256_loadu_pd(&twr[k]);
                 __m256d wi = _mm256_loadu_pd(&twi[k]);
@@ -482,6 +499,19 @@ static uint64_t bench_fft_optimized(void) {
                 _mm256_storeu_pd(&g_fft_re[i + k + half], _mm256_sub_pd(ur, tr));
                 _mm256_storeu_pd(&g_fft_im[i + k + half], _mm256_sub_pd(ui, ti));
             }
+#else
+            for (int k = 0; k < half; k++) {
+                double wr = twr[k], wi = twi[k];
+                double ur = g_fft_re[i + k], ui = g_fft_im[i + k];
+                double vr = g_fft_re[i + k + half], vi = g_fft_im[i + k + half];
+                double tr = vr * wr - vi * wi;
+                double ti = vr * wi + vi * wr;
+                g_fft_re[i + k] = ur + tr;
+                g_fft_im[i + k] = ui + ti;
+                g_fft_re[i + k + half] = ur - tr;
+                g_fft_im[i + k + half] = ui - ti;
+            }
+#endif
         }
     }
     double acc = 0.0;

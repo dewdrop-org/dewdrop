@@ -53,6 +53,7 @@ fn bench_knapsack_idiomatic(wt: &[u32], val: &[u32]) -> u64 {
     dp[w_cap] as u64 * 1_000_003 + dp[w_cap / 2] as u64 * 31 + dp[w_cap / 4] as u64
 }
 
+#[cfg(target_arch = "x86_64")]
 fn bench_knapsack_optimized(wt: &[u32], val: &[u32], dp: &mut [u32]) -> u64 {
     use std::arch::x86_64::*;
 
@@ -103,6 +104,11 @@ fn bench_knapsack_optimized(wt: &[u32], val: &[u32], dp: &mut [u32]) -> u64 {
         }
     }
     dp[w_cap] as u64 * 1_000_003 + dp[w_cap / 2] as u64 * 31 + dp[w_cap / 4] as u64
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn bench_knapsack_optimized(wt: &[u32], val: &[u32], _dp: &mut [u32]) -> u64 {
+    bench_knapsack_idiomatic(wt, val)
 }
 
 // ============================================================================
