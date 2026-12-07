@@ -99,13 +99,15 @@ collide with generic two-byte tags and carry relative word-offset or row-index
 calls, branches, edges, edge moves, phis, mutable phis, argument links, small
 constants, and aliases).
 The body is padded to a word boundary. Parser metadata rows after the
-first row retain the opcode alone because their fields have no readers
-after parsing.
+first row retain the opcode alone. A reader that depends on a discarded
+field must account for its reset to zero on reload.
 
 `ds_compiler_load_tape` appends decoded words to a distinct checked view
 and returns the original result and the packed body's end word index. It
 checks each read against the cached byte count and commits the output
-length after the entire body is decoded. Both functions keep raw storage
+length after the entire body is decoded. The x86-64 fast writer checks that its worst-case reservation of 31 bytes
+per row fits the 32-bit byte-count field. Larger reservations use the portable
+writer, which checks the actual encoded byte length. Both functions keep raw storage
 addresses inside the call. The compiler can reuse the packed space for
 emitted code after the last reader finishes.
 
@@ -115,7 +117,23 @@ Companion driver helpers in `tape.dew` and `compiler_hot_paths.S` provide
 functions), `ds_compiler_unalias` (SSA alias/folded-call resolution), and
 `ds_compiler_clean_tape` (final tombstone/alias/edge-move cleanup before
 retention). `dh_source_name_hash64` hashes source identifier spans directly
-from the two 32 KiB sliding windows using 64-bit FNV-1a.
+from the two 32 KiB sliding windows using 64-bit FNV-1a. Top-level symbol
+lookup uses the hash to find candidates and compares their complete spelling
+on a hit. A different spelling continues the search.
+The symbol index keeps a word offset per top-level declaration. For names
+of 1 through 64 bytes it keeps the original bytes in consecutive words in
+the module buffer. The scanner compares a use against that copy one window
+at a time. Longer top-level names use the original source spans.
+
+For a local identifier of one through eight bytes, the binding table stores
+the spelling itself as a little-endian, zero-padded word. Identifier bytes
+are nonzero ASCII, so two such keys agree exactly when the names agree.
+Bit 63 is clear for every short name. A longer local name uses a hash with
+bit 63 set and requires an exact source-span comparison on a hit. These
+keys use the existing two-word binding slots, including during growth and
+scope restoration. The statement and expression keyword checks use packed
+spellings. The scanner reads an eight-byte word only when all eight bytes
+are in its window and masks the bytes beyond the token.
 
 A function awaiting return facts temporarily keeps its original packed body
 in function scratch. After analysis, its replay record refers to matching

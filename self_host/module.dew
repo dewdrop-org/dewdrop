@@ -1,11 +1,15 @@
 // The declaration table stores source ranges and one evaluated scalar result.
 // Body parsing starts after every signature has an index.
 type Words = Ref<Array<U32>>;
+const PACKED_SYMBOL_MAX_BYTES: U32 = 64
 
 extern "rt" {
     fn source_name_hash(first: U32, stop: U32) -> U32 = "dh_source_name_hash";
+    fn source_short_key(first: U32, stop: U32) -> U64 = "dh_source_short_key";
     fn source_name_hash64(first: U32, stop: U32) -> U64 = "dh_source_name_hash64";
     fn source_name_equal(first: U32, other: U32, count: U32) -> Bool = "dh_source_name_equal";
+    fn source_pack_name(words: Words, word: U32, first: U32, count: U32) -> U32 = "ds_compiler_pack_source_name";
+    fn source_packed_name_equal(words: Words, word: U32, first: U32, count: U32) -> Bool = "ds_compiler_compare_source_name";
 }
 
 fn same_name(first: U32, stop: U32, other: U32, other_stop: U32) -> Bool {
@@ -13,24 +17,50 @@ fn same_name(first: U32, stop: U32, other: U32, other_stop: U32) -> Bool {
     count == other_stop - other && (first == other || source_name_equal(first, other, count))
 }
 
-fn find_symbol_hash(module: Words, hash: U64) -> U32 {
+// U32_MAX selects ordinary source spelling; an extent selects a decoded host name.
+fn probe_symbol(module: Words, hash: U64, name: Token, quoted_extent: U32) -> U32 {
     let slots = module[0];
-    let mask = module[1] - 1;
+    let capacity = module[1];
+    let mask = capacity - 1;
     let hbase = module[module_info(module) + INFO_SYM_HASHES];
+    let packed_offsets = hbase + (capacity << 1);
     let lo = u32_low(hash);
     let hi = u32_high(hash);
     var slot = lo & mask;
     while true {
         let row = module[slots + slot];
+        if row == 0 { return slots + slot; }
         let hidx = hbase + (slot << 1);
-        if row == 0 || (module[hidx] == lo && module[hidx + 1] == hi) { return slots + slot; }
+        if module[hidx] == lo && module[hidx + 1] == hi {
+            let first = module[row];
+            let stop = module[row + 1];
+            let matches = if quoted_extent == U32_MAX {
+                let query = u32_low(name);
+                let count = stop - first;
+                if u32_high(name) - query != count { false }
+                else if count == 0 || query == first { true }
+                else if count > PACKED_SYMBOL_MAX_BYTES { source_name_equal(query, first, count) }
+                else {
+                    let packed = module[packed_offsets + (row - 2) / 23];
+                    source_packed_name_equal(module, packed, query, count)
+                }
+            } else {
+                stop - first == quoted_extent &&
+                    raw_symbol_matches_source(u32_low(name), u32_high(name), first, quoted_extent)
+            };
+            if matches { return slots + slot; }
+        }
         slot = (slot + 1) & mask;
     }
     0
 }
 
+fn find_symbol_hash(module: Words, hash: U64, name: Token) -> U32 {
+    probe_symbol(module, hash, name, U32_MAX)
+}
+
 fn find_symbol(module: Words, first: U32, stop: U32) -> U32 {
-    find_symbol_hash(module, source_name_hash64(first, stop))
+    find_symbol_hash(module, source_name_hash64(first, stop), u32_pair(first, stop))
 }
 
 fn main_spelling(first: U32, stop: U32) -> Bool {
@@ -734,8 +764,7 @@ fn routine_declaration(start: Token, limit: U32, decls: Words, error_at: Ref<U32
 
     let opening = u32_high(token);
     let first_body = scan_range(opening, limit);
-    let maybe_guard = !generic && u32_high(first_body) - u32_low(first_body) == 5 &&
-        source_name_hash64(u32_low(first_body), u32_high(first_body)) == HASH_KW_GUARD;
+    let maybe_guard = !generic && guard_spelling(u32_low(first_body), u32_high(first_body));
     match brace_end(opening, limit) {
         Closed(stop) => {
             let row = decls.length;
@@ -763,6 +792,120 @@ fn record_invoke(module: Words, row: U32, target: U32) -> U32 {
     if previous == 0 { module[row + 8] = edge; }
     else { module[previous + 1] = edge; }
     module[row + 9] = edge;
+    0
+}
+
+const INFO_RECURSION_CALLER: U32 = 68;
+
+fn append_recursion_edge(module: Words, caller: U32, callee: U32) -> Unit {
+    let previous = module[caller + 10];
+    let edge = module.length;
+    module.push(callee);
+    module.push(previous);
+    module[caller + 10] = edge;
+}
+
+// Before emission-index assignment, routine word 10 holds the head of the
+// source call list. A head of one denotes an active DFS frame.
+fn add_recursion_edge(module: Words, caller: U32, callee: U32) -> Unit {
+    if caller < 2 || module[callee + 3] >= 2 || recursive_function(module, callee) { return; }
+    // A finished body with no pending edges can only call other finished
+    // bodies already proved acyclic. Those dependencies cannot close a cycle.
+    if module[callee + 6] >= 2 && module[callee + 10] == 0 { return; }
+    append_recursion_edge(module, caller, callee);
+}
+
+fn record_recursion_call(module: Words, callee: U32) -> Unit {
+    add_recursion_edge(module, module[module_info(module) + INFO_RECURSION_CALLER], callee);
+}
+
+// One shared outgoing list per interned function-pointer type. It has the
+// same head slot as a routine, but no source declaration or emission index.
+fn recursion_signature_node(module: Words, fty: U32) -> U32 {
+    let desc = fnptr_desc(module, fty);
+    let slot = desc + 3 + module[desc];
+    let existing = module[slot];
+    if existing != 0 { return existing; }
+    let node = module.length;
+    append_zero_words(module, 11);
+    module[node + 3] = U32_MAX;
+    module[slot] = node;
+    node
+}
+
+fn record_recursion_address(module: Words, target: U32, fty: U32) -> Unit {
+    // Record the originating body, including marked bodies, once. Guard
+    // inlining and argument replay can copy its pointer expressions.
+    if module[module_info(module) + INFO_RECURSION_CALLER] == 0 || recursive_function(module, target) { return; }
+    if module[target + 6] >= 2 && module[target + 10] == 0 { return; }
+    append_recursion_edge(module, recursion_signature_node(module, fty), target);
+}
+
+fn record_indirect_signature(module: Words, caller: U32, fty: U32) -> Unit {
+    // The signature may acquire address-taken targets after this caller
+    // finishes. Keep the dependency even if its current list is empty.
+    append_recursion_edge(module, caller, recursion_signature_node(module, fty));
+}
+
+fn verify_recursion_from(module: Words, recursion_root: U32, stack: Words) -> U32 {
+    var lane = recursion_root + 10;
+    var edge = module[lane];
+    if edge == 0 { return 0; }
+    module[lane] = 1;
+    var stack_words = 0u32;
+    while true {
+        if edge == 0 {
+            module[lane] = 0;
+            if stack_words == 0 { return 0; }
+            stack_words = stack_words - 2;
+            lane = stack[stack_words];
+            edge = stack[stack_words + 1];
+        } else {
+            let callee = module[edge];
+            let child_lane = callee + 10;
+            let child_edge = module[child_lane];
+            if child_edge == 1 {
+                // Only real routines call through a signature. In that
+                // case point to the caller instead of the synthetic row.
+                let declaration = if module[callee + 3] == U32_MAX { lane - 10 } else { callee };
+                record_diagnostic(module, 212, module[declaration + 1]);
+                return module[declaration] + 1;
+            }
+            edge = module[edge + 1];
+            if child_edge != 0 {
+                if stack_words == stack.length {
+                    stack.push(lane);
+                    stack.push(edge);
+                } else {
+                    stack[stack_words] = lane;
+                    stack[stack_words + 1] = edge;
+                }
+                stack_words = stack_words + 2;
+                lane = child_lane;
+                edge = child_edge;
+                module[lane] = 1;
+            }
+        }
+    }
+    0
+}
+
+fn verify_recursion(module: Words) -> U32 {
+    let stack: Array<U32> = [];
+    var row = 2u32;
+    while row < module[0] {
+        if module[row + 3] < 2 {
+            let error = verify_recursion_from(module, row, &stack);
+            if error != 0 { return error; }
+        }
+        row = row + 23;
+    }
+    row = module[module_info(module) + 11];
+    while row != 0 {
+        let error = verify_recursion_from(module, row, &stack);
+        if error != 0 { return error; }
+        row = module[row + 26];
+    }
     0
 }
 
@@ -1310,6 +1453,7 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
         return module[row] + 1;
     }
     if active >= 128 { return module[row] + 1; }
+    let record_recursion = module[row + 6] == 0;
     if facts != 0 {
         // Calls have already been laid out. Keep the established ABI while
         // rebuilding the body and its effect summary with exact parameters.
@@ -1324,11 +1468,13 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
     let saved_branch = module[info + 28];
     let saved_heads = module[info + 29];
     let saved_gens = module[info + 30];
+    let saved_hashes = module[info + INFO_BINDING_HASHES];
     let saved_gen = module[info + 31];
     let saved_buckets = module[info + 32];
     let saved_cap = module[info + 34];
     let saved_live = module[info + 35];
     let saved_type_ctx = module[info + 45];
+    let saved_recursion_caller = module[info + INFO_RECURSION_CALLER];
     let next_gen = module[info + 33] + 1;
     module[info + 33] = next_gen;
     module[info + 28] = 0;
@@ -1336,6 +1482,10 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
     module[info + 32] = 0;
     module[info + 35] = 0;
     module[info + 45] = 0;
+    // Marked bodies contribute address-taken targets, but their outgoing
+    // calls do not belong to the uncharged graph. One is not a routine row.
+    module[info + INFO_RECURSION_CALLER] =
+        if !record_recursion { 0u32 } else if recursive_function(module, row) { 1u32 } else { row };
     let nodes: Array<U32> = [];
     let tape = &nodes;
     value_node(tape, 2, 0, 0, 0); // scope anchor
@@ -1350,6 +1500,7 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
     } else if active != 0 {
         module[info + 29] = saved_heads;
         module[info + 30] = saved_gens;
+        module[info + INFO_BINDING_HASHES] = saved_hashes;
         module[info + 34] = saved_cap;
     }
     module[info + 28] = saved_branch;
@@ -1357,6 +1508,7 @@ fn evaluate_function_with_arguments(row: U32, module: Words, facts: U32) -> U32 
     module[info + 32] = saved_buckets;
     module[info + 35] = saved_live;
     module[info + 45] = saved_type_ctx;
+    module[info + INFO_RECURSION_CALLER] = saved_recursion_caller;
     module[depth_slot] = active;
     if u32_high(result) == 4294967295u32 { return u32_low(result) + 1; }
     if debugging {
@@ -1716,6 +1868,7 @@ fn index_symbols(module: Words) -> U32 {
     module.push(0); // sparse unsafe fn list head (info + 65)
     module.push(0); // 64-bit symbol hash table start (info + 66)
     module.push(0); // 64-bit local-binding hash table start (info + 67)
+    module.push(0); // routine owning the source recursion edges (info + 68)
     let fact_index = module.length;
     let fact_capacity = if capacity < 512 { 512u32 } else { capacity };
     module[module_info(module) + 21] = fact_index;
@@ -1724,6 +1877,10 @@ fn index_symbols(module: Words) -> U32 {
     let sym_hashes = module.length;
     module[module_info(module) + INFO_SYM_HASHES] = sym_hashes;
     append_zero_words(module, capacity << 1);
+    // One word offset per declaration. Only nonempty names up to the cap
+    // have a copy, stored in consecutive words after the other index tables.
+    let packed_offsets = module.length;
+    append_zero_words(module, count);
     let binding_heads = module.length;
     module[module_info(module) + 29] = binding_heads;
     append_zero_words(module, 1024);
@@ -1738,16 +1895,24 @@ fn index_symbols(module: Words) -> U32 {
     while row < end {
         if !special_entry_function(module, row) {
             let first = module[row];
-            let h64 = source_name_hash64(first, module[row + 1]);
-            let slot = find_symbol_hash(module, h64);
+            let stop = module[row + 1];
+            let h64 = source_name_hash64(first, stop);
+            let slot = find_symbol_hash(module, h64, u32_pair(first, stop));
             if module[slot] != 0 {
-                record_diagnostic(module, 207, module[row + 1]);
+                record_diagnostic(module, 207, stop);
                 return first + 1;
             }
             module[slot] = row;
             let hidx = sym_hashes + ((slot - end) << 1);
             module[hidx] = u32_low(h64);
             module[hidx + 1] = u32_high(h64);
+            let bytes = stop - first;
+            if bytes != 0 && bytes <= PACKED_SYMBOL_MAX_BYTES {
+                let packed = module.length;
+                module[packed_offsets + (row - 2) / 23] = packed;
+                append_zero_words(module, (bytes + 3) >> 2);
+                source_pack_name(module, packed, first, bytes);
+            }
         }
         row = row + 23;
     }
@@ -2432,6 +2597,8 @@ fn compile_module(root_end: U32, target: U32, error_out: Words, debug_profile: U
         if raw_unit { error_out[0] = module[module_info(module) + 24]; }
         return finish_module_error(module, error_out, arguments);
     }
+    let recursion_error = verify_recursion(module);
+    if recursion_error != 0 { return finish_module_error(module, error_out, recursion_error); }
     let unsafe_worker = validate_task_workers(module);
     if unsafe_worker != 0 { return finish_module_error(module, error_out, unsafe_worker); }
     let reachable: Array<U32> = [];

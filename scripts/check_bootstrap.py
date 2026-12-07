@@ -256,6 +256,11 @@ class Stage(Host):
     def host_source_scan_token(self, _caller, _start, _limit):
         return 0xffffffff
 
+    def host_source_short_key(self, _caller, start, limit):
+        if not 0 < limit - start <= 8:
+            return 0
+        return int.from_bytes(self.source[start:limit].ljust(8, b"\0"), "little", signed=True)
+
     def host_source_name_hash(self, _caller, start, limit):
         value = 2166136261
         for byte in self.source[start:limit]:
@@ -320,6 +325,25 @@ class Stage(Host):
         packed = b"".join(word.to_bytes(4, "little") for word in data[first:stop])
         self.output_bytes.extend(packed[:count])
         return stop
+
+    def rt_ds_compiler_pack_source_name(self, caller, module, word, first, count):
+        words = self.slot(self.rt_open_array(caller, module)).words
+        needed = (count + 3) // 4
+        if word + needed > len(words) or first + count > len(self.source):
+            trap("invalid packed source name range")
+        buf = bytearray(b"".join(w.to_bytes(4, "little") for w in words[word:word + needed]))
+        buf[:count] = self.source[first:first + count]
+        for i in range(needed):
+            words[word + i] = int.from_bytes(buf[4 * i:4 * i + 4], "little")
+        return count
+
+    def rt_ds_compiler_compare_source_name(self, caller, module, word, first, count):
+        words = self.slot(self.rt_open_array(caller, module)).words
+        needed = (count + 3) // 4
+        if word + needed > len(words) or first + count > len(self.source):
+            trap("invalid packed source name range")
+        packed = b"".join(w.to_bytes(4, "little") for w in words[word:word + needed])
+        return int(packed[:count] == self.source[first:first + count])
 
     def host_token_seen(self, _caller, first, stop, kind, line_break):
         self.token = first, stop, kind, line_break

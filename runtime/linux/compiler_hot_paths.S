@@ -760,6 +760,39 @@ fast_entry dh_source_scan_token
     .size __wrap_dh_source_scan_token, .-__wrap_dh_source_scan_token
 
 .p2align 4
+/* Read a full word only inside the active scanner window. The shift pair
+ * discards all bytes after the token, including its delimiter. */
+fast_entry dh_source_short_key
+    mov %esi, %edx
+    sub %edi, %edx
+    jbe .Lshort_key_zero
+    cmp $8, %edx
+    ja .Lshort_key_zero
+    scanner_window
+    mov %edi, %r8d
+    sub (%rcx), %r8d
+    jb .Lslow_dh_source_short_key
+    mov 4(%rcx), %eax
+    sub %r8d, %eax
+    jb .Lslow_dh_source_short_key
+    cmp $8, %eax
+    jb .Lslow_dh_source_short_key
+    mov 8(%rcx), %rcx
+    mov (%rcx,%r8), %rax
+    mov %edx, %ecx
+    neg %ecx
+    shl $3, %ecx
+    shl %cl, %rax
+    shr %cl, %rax
+    ret
+.Lshort_key_zero:
+    xor %eax, %eax
+    ret
+.Lslow_dh_source_short_key:
+    jmp dh_source_short_key_portable
+    .size __wrap_dh_source_short_key, .-__wrap_dh_source_short_key
+
+.p2align 4
 fast_entry dh_source_name_hash64
     cmp %esi, %edi
     jae .Lhash64_empty
@@ -2241,6 +2274,11 @@ fast_entry ds_compiler_save_tape
     jne .Lslow_ds_compiler_save_tape
     /* Check capacity >= start + 3 + ((q * 31 + 3) >> 2) */
     imul $31, %rax, %rax
+    /* Word capacity does not bound the U32 byte field. Let the portable
+     * writer check the actual byte count when the worst case is larger. */
+    mov %eax, %r11d
+    cmp %r11, %rax
+    jne .Lslow_ds_compiler_save_tape
     add $3, %rax
     shr $2, %rax
     add $3, %rax

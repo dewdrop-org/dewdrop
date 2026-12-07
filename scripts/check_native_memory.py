@@ -2,6 +2,7 @@
 """End-to-end verification suite for Dewdrop's native memory primitives and kernel foundation."""
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -100,7 +101,7 @@ pub fn check_layouts() -> U32 {
     print("PASS: target widths, narrow ints, native layouts, nested transparent ADTs (x86_64/aarch64/riscv64/wasm32)")
 
 
-def check_stdlib_and_allocators(dew, td):
+def check_stdlib_and_allocators(dew, compiler, td):
     src = r'''
 #repr(C)
 struct Item {
@@ -289,7 +290,8 @@ pub fn main() -> U32 {
         "--module", "atomic", str(ROOT / "stdlib/atomic.dew"),
         "--module", "alloc", str(ROOT / "stdlib/alloc_foundation.dew"),
     ]
-    r = run([str(dew), "build", *mod_args, str(p), "-o", str(exe)], capture_output=True, text=True)
+    build = [str(dew), "build", "--compiler", str(compiler)]
+    r = run([*build, *mod_args, str(p), "-o", str(exe)], capture_output=True, text=True)
     assert r.returncode == 0, f"alloc_suite build failed:\n{r.stderr}"
     ex = run([str(exe)], capture_output=True)
     assert ex.returncode == 42, f"alloc_suite returned {ex.returncode}, expected 42"
@@ -305,7 +307,7 @@ pub fn main() -> U32 {
 }
 ''')
     oob_exe = td / "slice_oob"
-    r = run([str(dew), "build", "--module", "ptr", str(ROOT / "stdlib/ptr.dew"),
+    r = run([*build, "--module", "ptr", str(ROOT / "stdlib/ptr.dew"),
              "--module", "slice", str(ROOT / "stdlib/slice.dew"), str(oob_src), "-o", str(oob_exe)],
             capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
@@ -314,7 +316,7 @@ pub fn main() -> U32 {
 
     # Machine-code inspection on hot typed pointer load/store and niche unwrap
     obj = td / "alloc_suite.o"
-    r = run([str(dew), "build", "--emit-obj", *mod_args, str(p), "-o", str(obj)], capture_output=True, text=True)
+    r = run([*build, "--emit-obj", *mod_args, str(p), "-o", str(obj)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     dis = run(["llvm-objdump", "-d", str(obj)], capture_output=True, text=True).stdout
     for fn_name in ("dw_test_typed_ptr_load", "dw_test_typed_ptr_store", "dw_test_niche_unwrap"):
@@ -326,7 +328,7 @@ pub fn main() -> U32 {
     print("PASS: all 5 stdlib modules, 7 allocators/data structures, slice OOB trap (70), and objdump zero-overhead audit")
 
 
-def check_bare_metal_kernel(dew, td):
+def check_bare_metal_kernel(dew, compiler, td):
     ksrc = td / "kernel.dew"
     ksrc.write_text(r'''
 #repr(C)
@@ -366,8 +368,9 @@ pub fn kmain(dtb: USize) -> U64 {
 }
 ''')
     kobj = td / "kernel.o"
-    r = run([str(dew), "build", "-Dtarget=x86_64", "-Dos=none", "-Dprofile=kernel", str(ksrc), "-o", str(kobj)],
-            capture_output=True, text=True)
+    build = [str(dew), "build", "--compiler", str(compiler), "-Dtarget=x86_64",
+             "-Dos=none", "-Dprofile=kernel", str(ksrc)]
+    r = run([*build, "-o", str(kobj)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     syms = run(["readelf", "-Ws", str(kobj)], capture_output=True, text=True).stdout
     assert "kmain" in syms and "KERNEL_PML4" in syms and "KERNEL_MAGIC" in syms
@@ -382,10 +385,37 @@ pub fn kmain(dtb: USize) -> U64 {
     ld = td / "kernel.ld"
     ld.write_text("ENTRY(kmain)\nSECTIONS { . = 0xFFFFFFFF80000000; .rodata.boot : { *(.rodata.boot) } .text : { *(.text*) } .bss.page_tables ALIGN(4096) : { *(.bss.page_tables) } .bss : { *(.bss*) } }\n")
     kelf = td / "kernel.elf"
-    r2 = run([str(dew), "build", "-Dtarget=x86_64", "-Dos=none", "-Dprofile=kernel",
-              f"--link-arg=-T{ld}", str(ksrc), "-o", str(kelf)], capture_output=True, text=True)
+    # Only the Python CLI has a bare ELF link path for --os=none.
+    r2 = run([*build, f"--link-arg=-T{ld}", "-o", str(kelf)], capture_output=True, text=True,
+             env={**os.environ, "DEW_USE_PYTHON_CLI": "1"})
     assert r2.returncode == 0, r2.stderr
     print("PASS: bare-metal -Dos=none -Dprofile=kernel higher-half ELF (0 dd_*, 0 UND, 0 XMM/YMM)")
+
+
+def check_unsafe_fn_pointer(dew, compiler, td):
+    source = td / "unsafe_fn_pointer.dew"
+    source.write_text(r'''
+fn add_one(n: U32) -> U32 { n + 1u32 }
+unsafe fn unsafe_add_one(n: U32) -> U32 { n + 1u32 }
+
+fn keep(f: unsafe fn(U32) -> U32) -> unsafe fn(U32) -> U32 { f }
+
+pub fn main() -> U32 {
+    let safe: fn(U32) -> U32 = fn_ptr(add_one)
+    let callback: unsafe fn(U32) -> U32 = unsafe_add_one
+    let identity: fn(unsafe fn(U32) -> U32) -> unsafe fn(U32) -> U32 = fn_ptr(keep)
+    let typed = identity(callback)
+    let input = safe(40u32)
+    unsafe { typed(input) }
+}
+''')
+    executable = td / "unsafe_fn_pointer"
+    result = run([str(dew), "build", "--compiler", str(compiler), str(source),
+                  "-o", str(executable)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    result = run([str(executable)], capture_output=True)
+    assert result.returncode == 42, f"unsafe_fn_pointer returned {result.returncode}, expected 42"
+    print("PASS: explicit unsafe function pointers and nested signatures")
 
 
 def check_negatives(compiler, td):
@@ -398,6 +428,9 @@ def check_negatives(compiler, td):
         ("mix_user_ptr", "pub fn f(u: UserPtr<U8>) -> Ptr<U8> { u }\n", True),
         ("raw_read_no_unsafe", "pub fn f(p: USize) -> U64 { raw_read::<U64>(p) }\n", False),
         ("unsafe_fn_no_unsafe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { u() }\n", False),
+        ("unsafe_fn_ptr_no_unsafe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { let p: unsafe fn() -> U32 = fn_ptr(u); p() }\n", False),
+        ("unsafe_fn_ptr_as_safe", "unsafe fn u() -> U32 { 1 }\npub fn f() -> U32 { unsafe { let p: fn() -> U32 = fn_ptr(u); p() } }\n", False),
+        ("safe_fn_ptr_as_unsafe", "fn u() -> U32 { 1 }\npub fn f() -> U32 { unsafe { let p: unsafe fn() -> U32 = fn_ptr(u); p() } }\n", False),
         ("addr_of_mut_on_let", "pub fn f() -> USize { let x: U64 = 1; addr_of_mut(x) }\n", False),
         ("zeroed_on_non_zero", "#non_zero\npub opaque enum NZ { NZ(USize) }\npub fn f() -> USize { var x: NZ = zeroed; addr_of(x) }\n", False),
         ("non_zero_literal_zero", "#non_zero\npub opaque enum NZ { NZ(USize) }\npub fn f() -> NZ { unsafe { NZ::NZ(0usize) } }\n", False),
@@ -405,6 +438,7 @@ def check_negatives(compiler, td):
         ("direct_inline_cycle", "#repr(C)\nstruct Bad { next: Bad }\npub fn f() -> USize { sizeof::<Bad>() }\n", False),
         ("packed_and_align", "#repr(packed)\n#align(8)\nstruct Bad { a: U8 }\npub fn f() -> USize { sizeof::<Bad>() }\n", False),
         ("fn_ptr_from_addr_no_unsafe", "pub fn f(a: USize) -> fn(U32) -> U32 { fn_ptr_from_addr::<fn(U32) -> U32>(a) }\n", False),
+        ("unsafe_fn_ptr_from_addr_no_unsafe", "pub fn f(a: USize) -> unsafe fn(U32) -> U32 { fn_ptr_from_addr::<unsafe fn(U32) -> U32>(a) }\n", False),
         ("atomic_load_release", "pub fn f(p: USize) -> U32 { unsafe { atomic_load::<U32>(p, 2u32) } }\n", False),
         ("atomic_store_acquire", "pub fn f(p: USize) -> Unit { unsafe { atomic_store::<U32>(p, 1u32, 1u32) } }\n", False),
         ("atomic_cas_fail_release", "pub fn f(p: USize) -> U32 { unsafe { atomic_cas::<U32>(p, 0u32, 1u32, 4u32, 2u32) } }\n", False),
@@ -438,8 +472,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dew-native-mem-") as td:
         td_path = Path(td)
         check_target_widths_and_layouts(compiler, td_path)
-        check_stdlib_and_allocators(dew, td_path)
-        check_bare_metal_kernel(dew, td_path)
+        check_stdlib_and_allocators(dew, compiler, td_path)
+        check_bare_metal_kernel(dew, compiler, td_path)
+        check_unsafe_fn_pointer(dew, compiler, td_path)
         check_negatives(compiler, td_path)
     print("ALL NATIVE MEMORY & KERNEL FOUNDATION CHECKS PASSED!")
 
