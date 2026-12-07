@@ -2324,7 +2324,9 @@ fn same_phi_or_home(tape: Words, node: U32, phi: U32, phi_home: U32) -> Bool {
     (is_instruction(uop) || uop == 24 || uop == 38) && tape[u + 5] == phi_home
 }
 
-fn backedge_phi_safe_ex(tape: Words, value: U32, edge: U32, transfer: U32, phi: U32, allow_multi: Bool) -> Bool {
+fn backedge_phi_safe_ex(tape: Words, value: U32, edge: U32, transfer_in: U32, phi: U32, allow_multi: Bool) -> Bool {
+    let no_exit_ok = (transfer_in & U32_SIGN_BIT) != 0;
+    let transfer = transfer_in & U32_LOW31_MASK;
     if !allow_multi && (tape[phi + 3] & 134217728u32) != 0 { return false; }
     let phi_home = tape[phi + 5];
     if allow_multi {
@@ -2346,8 +2348,11 @@ fn backedge_phi_safe_ex(tape: Words, value: U32, edge: U32, transfer: U32, phi: 
         if other != transfer && live_move(tape, other) && same_phi_or_home(tape, tape[other + 1], phi, phi_home) { return false; }
         other = tape[other + 2];
     }
-    let dead_after = !allow_multi && tape[phi] == OP_MUTABLE_PHI && tape[phi + 2] != 0 &&
+    let dead_after_raw = !allow_multi && tape[phi] == OP_MUTABLE_PHI && tape[phi + 2] != 0 &&
         tape[tape[phi + 2] + 2] == edge && tape[phi + 4] <= edge;
+    let live_out_no_exit = !dead_after_raw && no_exit_ok && !allow_multi &&
+        tape[phi] == OP_MUTABLE_PHI && tape[phi + 2] != 0 && tape[tape[phi + 2] + 2] == edge;
+    let dead_after = dead_after_raw || live_out_no_exit;
     var scan = value + 7;
     var allow_blk = 0u32;
     while scan < edge {
@@ -2356,10 +2361,14 @@ fn backedge_phi_safe_ex(tape: Words, value: U32, edge: U32, transfer: U32, phi: 
             return false;
         }
         if dead_after {
-            if sop == 22 || sop == 25 {
+            if sop == 25 {
+                if live_out_no_exit || same_phi_or_home(tape, tape[scan + 1], phi, phi_home) { return false; }
+            } else if sop == 22 {
+                if live_out_no_exit && (tape[scan + 2] <= value || tape[scan + 2] > edge ||
+                    tape[scan + 6] <= value || tape[scan + 6] > edge) { return false; }
                 if same_phi_or_home(tape, tape[scan + 1], phi, phi_home) { return false; }
             } else if sop == 23 {
-                if tape[scan + 2] <= value { return false; }
+                if tape[scan + 2] <= value || (live_out_no_exit && tape[scan + 2] > edge) { return false; }
                 if same_phi_or_home(tape, tape[scan + 6], phi, phi_home) ||
                     same_phi_or_home(tape, tape[scan + 1], phi, phi_home) { return false; }
                 var emv = tape[scan + 3];
@@ -2651,6 +2660,8 @@ fn x86_outer_exit_in_range(tape: Words, lo: U32, e_out: U32) -> Bool {
             if tape[scan + 2] > e_out || tape[scan + 6] > e_out { return true; }
         } else if op == 23 {
             if tape[scan + 2] > e_out { return true; }
+        } else if op == 25 {
+            return true;
         }
         scan = scan + 7;
     }
@@ -2723,8 +2734,10 @@ fn x86_record_phi_edge_src(phi_src: Words, phi_cnt: Words, map: Words, aliases: 
 
 const TAPE_HAS_LOOP_BIT: U32 = 4194304
 
-fn x86_coalesce_nested_loop_phis(tape: Words, result_node: U32, items: Words, map: Words, aliases: Words, calls: Words) -> Unit {
+fn x86_coalesce_nested_loop_phis(tape: Words, result_node_flags: U32, items: Words, map: Words, aliases: Words, calls: Words) -> Unit {
     if (tape[6] & TAPE_HAS_LOOP_BIT) == 0 { return; }
+    let rv_if_coal = (result_node_flags & U32_SIGN_BIT) != 0;
+    let result_node = result_node_flags & U32_LOW31_MASK;
     let n_items = items.length / 4;
     let end = tape.length;
     let n_rows = end / 7;
@@ -2783,8 +2796,9 @@ fn x86_coalesce_nested_loop_phis(tape: Words, result_node: U32, items: Words, ma
         if sp < end { phi_sel[sp / 7] = 1; }
         si = si + 1;
     }
+    let max_pass = if rv_if_coal { 3u32 } else { 2u32 };
     var pass = 0u32;
-    while pass < 3 {
+    while pass < max_pass {
         // Pre-index per-phi incoming edge root in O(edges) for Sub-pass 1.
         var ri = 0u32;
         while ri < n_rows {
@@ -2883,7 +2897,7 @@ fn x86_coalesce_nested_loop_phis(tape: Words, result_node: U32, items: Words, ma
         }
         // Sub-pass 1b: Coalesce 1-arm `if`-update merge phis (`phi(loop_phi, updated)`) into the
         // enclosing loop `OP_MUTABLE_PHI` when the old `loop_phi` value is dead at and after `mblk`.
-        ai = 0u32;
+        ai = if rv_if_coal { 0u32 } else { n_items };
         while ai < n_items {
             let midx = ai * 4;
             let p_m = items[midx];
@@ -3367,10 +3381,24 @@ fn x86_coalesce_nested_loop_phis(tape: Words, result_node: U32, items: Words, ma
                         if tape[phi_out + 6] == tape[phi_in + 6] && items[out_idx + 3] == items[in_idx + 3] &&
                             hi_in <= e_out && !x86_has_enclosing_loop_between(tape, h_out, h_in) &&
                             (!x86_root_crosses_call(tape, items, calls, out_ai) ||
-                                x86_root_crosses_call(tape, items, calls, in_ai)) &&
-                            !(result_node != 0 && x86_node_matches_root(tape, map, aliases, result_node, out_ai)) {
+                                x86_root_crosses_call(tape, items, calls, in_ai)) {
                             let has_exit = x86_outer_exit_in_range(tape, lo_in, e_out);
-                            var safe = true;
+                            let is_res_out = result_node != 0 && x86_node_matches_root(tape, map, aliases, result_node, out_ai);
+                            var res_ok = !is_res_out;
+                            if is_res_out && !has_exit && e_out < end && tape[e_out] == 23 && tape[e_out + 2] == h_out {
+                                if tape[e_out + 6] == phi_out && x86_node_matches_root(tape, map, aliases, tape[e_out + 1], in_ai) {
+                                    res_ok = true;
+                                }
+                                var rmv = tape[e_out + 3];
+                                while !res_ok && rmv != 0 {
+                                    if live_move(tape, rmv) && tape[rmv + 6] == phi_out &&
+                                        x86_node_matches_root(tape, map, aliases, tape[rmv + 1], in_ai) {
+                                        res_ok = true;
+                                    }
+                                    rmv = tape[rmv + 2];
+                                }
+                            }
+                            var safe = res_ok;
                             var chk = lo_in;
                             while chk < end {
                                 if x86_row_uses_root(tape, map, aliases, chk, out_ai) {
@@ -3409,7 +3437,272 @@ fn x86_coalesce_nested_loop_phis(tape: Words, result_node: U32, items: Words, ma
     }
 }
 
-fn x86_assign_fixed_homes(tape: Words, result_arity: U64, locals: Words, free_next: Words, fast_x86: Bool) -> Unit {
+fn x86_prev_real_st(tape: Words, before: U32) -> U32 {
+    var sc = before;
+    while sc > 7 {
+        sc = sc - 7;
+        let op = tape[sc];
+        if op != OP_CONST && op != OP_BINDING && op != OP_ARG_LINK && op != OP_EDGE_MOVE &&
+            op != OP_DEBUG && op != OP_TOMBSTONE && op != 36 && op != 37 && op != 39 &&
+            op != 44 && op != 45 && op != 46 && op != 51 && op != 52 &&
+            op != 57 && op != 58 && op != 59 {
+            return sc;
+        }
+    }
+    0
+}
+
+fn x86_next_real_st(tape: Words, after: U32) -> U32 {
+    var sc = after + 7;
+    let end = tape.length;
+    while sc < end {
+        let op = tape[sc];
+        if op != OP_CONST && op != OP_BINDING && op != OP_ARG_LINK && op != OP_EDGE_MOVE &&
+            op != OP_DEBUG && op != OP_TOMBSTONE && op != 36 && op != 37 && op != 39 &&
+            op != 44 && op != 45 && op != 46 && op != 51 && op != 52 &&
+            op != 57 && op != 58 && op != 59 {
+            return sc;
+        }
+        sc = sc + 7;
+    }
+    0
+}
+
+fn x86_edge_src_for_phi(tape: Words, edge: U32, phi: U32) -> U32 {
+    if tape[edge + 6] == phi { return unalias(tape, tape[edge + 1]); }
+    var mv = tape[edge + 3];
+    while mv != 0 {
+        if live_move(tape, mv) && tape[mv + 6] == phi {
+            return unalias(tape, tape[mv + 1]);
+        }
+        mv = tape[mv + 2];
+    }
+    0
+}
+
+fn x86_edge_clean_for_pair(tape: Words, map: Words, aliases: Words, edge: U32, phi_and_roots: U64) -> Bool {
+    let phi = u32_low(phi_and_roots);
+    let packed = u32_high(phi_and_roots);
+    let base_r = packed & 65535u32;
+    let phi_r = packed >> 16;
+    if tape[edge + 6] != 0 && tape[edge + 6] != phi {
+        if x86_node_matches_root(tape, map, aliases, tape[edge + 6], base_r) ||
+            x86_node_matches_root(tape, map, aliases, tape[edge + 6], phi_r) ||
+            x86_node_matches_root(tape, map, aliases, tape[edge + 1], base_r) ||
+            x86_node_matches_root(tape, map, aliases, tape[edge + 1], phi_r) {
+            return false;
+        }
+    }
+    var mv = tape[edge + 3];
+    while mv != 0 {
+        if live_move(tape, mv) && tape[mv + 6] != phi {
+            if x86_node_matches_root(tape, map, aliases, tape[mv + 6], base_r) ||
+                x86_node_matches_root(tape, map, aliases, tape[mv + 6], phi_r) ||
+                x86_node_matches_root(tape, map, aliases, tape[mv + 1], base_r) ||
+                x86_node_matches_root(tape, map, aliases, tape[mv + 1], phi_r) {
+                return false;
+            }
+        }
+        mv = tape[mv + 2];
+    }
+    true
+}
+
+fn x86_coalesce_onesided_diamond_phis(tape: Words, result_node: U32, items: Words, map: Words, aliases: Words, calls: Words) -> Unit {
+    let end = tape.length;
+    let n_items = aliases.length;
+    if n_items == 0 || n_items >= 65535 { return; }
+    var sc_m = 7u32;
+    while sc_m < end {
+        if tape[sc_m] == OP_MATCH_TABLE { return; }
+        sc_m = sc_m + 7;
+    }
+    var pass = 0u32;
+    var changed = true;
+    while changed && pass < 6 {
+        changed = false;
+        pass = pass + 1;
+        var e2 = 7u32;
+        while e2 < end {
+            if tape[e2] == OP_EDGE {
+                let merge = tape[e2 + 2];
+                if merge > e2 && merge < end && tape[merge] == OP_BLOCK && tape[merge + 2] == 0 &&
+                    x86_next_real_st(tape, e2) == merge {
+                    let no_blk = x86_prev_real_st(tape, e2);
+                    if no_blk >= 7 && tape[no_blk] == OP_BLOCK && tape[no_blk + 2] == 0 {
+                        let e1 = x86_prev_real_st(tape, no_blk);
+                        if e1 >= 7 && tape[e1] == OP_EDGE && tape[e1 + 2] == merge {
+                            var br = 0u32;
+                            var bsc = e1;
+                            var bsteps = 0u32;
+                            while bsc > 7 && bsteps < 96 {
+                                bsc = bsc - 7;
+                                let bop = tape[bsc];
+                                if bop == OP_BLOCK && tape[bsc + 2] > bsc { break; }
+                                if bop == OP_BRANCH && tape[bsc + 6] == no_blk { br = bsc; break; }
+                                bsteps = bsteps + 1;
+                            }
+                            if br >= 7 && tape[br + 2] == x86_next_real_st(tape, br) {
+                                // Verify br/e1/e2 are the only external entries into (br, merge].
+                                var d_ok = true;
+                                var esc = 7u32;
+                                while esc < end {
+                                    if esc < br || esc >= merge {
+                                        let eop = tape[esc];
+                                        if eop == OP_EDGE && tape[esc + 2] > br && tape[esc + 2] <= merge {
+                                            d_ok = false; break;
+                                        } else if eop == OP_BRANCH && ((tape[esc + 2] > br && tape[esc + 2] <= merge) ||
+                                            (tape[esc + 6] > br && tape[esc + 6] <= merge)) {
+                                            d_ok = false; break;
+                                        }
+                                    } else if esc > br && esc < e1 {
+                                        let eop = tape[esc];
+                                        if eop == OP_BLOCK && tape[esc + 2] > esc {
+                                            d_ok = false; break;
+                                        } else if eop == OP_EDGE && (tape[esc + 2] <= br || tape[esc + 2] >= no_blk) {
+                                            d_ok = false; break;
+                                        } else if eop == OP_BRANCH && (tape[esc + 2] <= br || tape[esc + 6] <= br ||
+                                            tape[esc + 2] >= no_blk || tape[esc + 6] >= no_blk) {
+                                            d_ok = false; break;
+                                        }
+                                    }
+                                    esc = esc + 7;
+                                }
+                                if d_ok {
+                                    // Try each phi destination carried on e2 (primary or OP_EDGE_MOVE).
+                                    var phase = 0u32;
+                                    var mv2 = tape[e2 + 3];
+                                    while phase < 2 {
+                                        var phi = 0u32;
+                                        var src_no = 0u32;
+                                        if phase == 0 {
+                                            if tape[e2 + 6] != 0 {
+                                                phi = tape[e2 + 6];
+                                                src_no = unalias(tape, tape[e2 + 1]);
+                                            }
+                                            phase = 1;
+                                        } else {
+                                            while mv2 != 0 && !live_move(tape, mv2) { mv2 = tape[mv2 + 2]; }
+                                            if mv2 == 0 { break; }
+                                            phi = tape[mv2 + 6];
+                                            src_no = unalias(tape, tape[mv2 + 1]);
+                                            mv2 = tape[mv2 + 2];
+                                        }
+                                        if phi < 7 || phi >= end || (tape[phi] != OP_PHI && tape[phi] != OP_MUTABLE_PHI) ||
+                                            tape[phi + 3] == 0 || src_no < 7 || src_no >= br ||
+                                            tape[src_no] == OP_CONST || tape[src_no] == OP_PARAM || tape[src_no] == OP_PARAM_U8 {
+                                            continue;
+                                        }
+                                        if phi / 7 >= map.length || src_no / 7 >= map.length ||
+                                            map[phi / 7] == U32_MAX || map[src_no / 7] == U32_MAX {
+                                            continue;
+                                        }
+                                        let phi_r = x86_alias_root(aliases, map[phi / 7] / 4);
+                                        let base_r = x86_alias_root(aliases, map[src_no / 7] / 4);
+                                        if phi_r == base_r || aliases[phi_r] != U32_MAX || aliases[base_r] != U32_MAX {
+                                            continue;
+                                        }
+                                        let pidx = phi_r * 4;
+                                        let bidx = base_r * 4;
+                                        if items[pidx + 3] != 0 || items[bidx + 3] != 0 ||
+                                            tape[items[pidx] + 6] != tape[items[bidx] + 6] {
+                                            continue;
+                                        }
+                                        if x86_root_crosses_call(tape, items, calls, base_r) !=
+                                            x86_root_crosses_call(tape, items, calls, phi_r) {
+                                            continue;
+                                        }
+                                        let phi_lo = items[pidx + 1];
+                                        let phi_hi = items[pidx + 2];
+                                        if phi_lo < br || phi_lo > e1 || phi_hi < merge { continue; }
+                                        let src_yes = x86_edge_src_for_phi(tape, e1, phi);
+                                        if src_yes == 0 || tape[src_yes] == OP_CONST { continue; }
+                                        let pair_key = u32_pair(phi, base_r | (phi_r << 16));
+                                        if !x86_edge_clean_for_pair(tape, map, aliases, e1, pair_key) ||
+                                            !x86_edge_clean_for_pair(tape, map, aliases, e2, pair_key) {
+                                            continue;
+                                        }
+                                        // Verify base_r is not read in (phi_lo, e1] (nor at phi_lo unless phi_lo == src_yes
+                                        // pure op) and not written in [br, phi_hi].
+                                        var no_clob = true;
+                                        if phi_lo < e1 && phi_lo != src_yes && x86_row_uses_root(tape, map, aliases, phi_lo, base_r) {
+                                            no_clob = false;
+                                        }
+                                        var rsc = phi_lo + 7;
+                                        while no_clob && rsc <= e1 {
+                                            if x86_row_uses_root(tape, map, aliases, rsc, base_r) {
+                                                no_clob = false; break;
+                                            }
+                                            rsc = rsc + 7;
+                                        }
+                                        if no_clob {
+                                            rsc = br;
+                                            while rsc <= phi_hi && rsc < end {
+                                                if x86_row_writes_root(tape, map, aliases, rsc, base_r) {
+                                                    no_clob = false; break;
+                                                }
+                                                rsc = rsc + 7;
+                                            }
+                                        }
+                                        if !no_clob { continue; }
+                                        // Case 1: base_r dies at e2 (and is not the function return).
+                                        // Case 2: base_r is an enclosing loop phi not read in (e2, lb],
+                                        // with no early loop exit/continue in [br, lb), redefined at lb.
+                                        var safe_after = items[bidx + 2] == e2 &&
+                                            !(result_node != 0 && x86_node_matches_root(tape, map, aliases, result_node, base_r));
+                                        if !safe_after {
+                                            let bnode = items[bidx];
+                                            if tape[bnode] == OP_MUTABLE_PHI && tape[bnode + 2] >= 7 &&
+                                                tape[bnode + 2] < br {
+                                                let bhdr = tape[bnode + 2];
+                                                let blb = tape[bhdr + 2];
+                                                if blb > merge && blb < end && phi_hi <= blb &&
+                                                    x86_edge_src_for_phi(tape, blb, bnode) != 0 {
+                                                    var dead_rest = true;
+                                                    var xsc = br;
+                                                    while xsc < blb {
+                                                        let xop = tape[xsc];
+                                                        if xop == OP_RETURN { dead_rest = false; break; }
+                                                        if xop == OP_EDGE && (tape[xsc + 2] < br || tape[xsc + 2] > blb) {
+                                                            if !(tape[xsc + 2] == bhdr && xsc > e2 &&
+                                                                x86_edge_src_for_phi(tape, xsc, bnode) != 0) {
+                                                                dead_rest = false; break;
+                                                            }
+                                                        }
+                                                        if xop == OP_BRANCH && (tape[xsc + 2] < br || tape[xsc + 2] > blb ||
+                                                            tape[xsc + 6] < br || tape[xsc + 6] > blb) {
+                                                            dead_rest = false; break;
+                                                        }
+                                                        xsc = xsc + 7;
+                                                    }
+                                                    var dsc = e2 + 7;
+                                                    while dead_rest && dsc <= blb {
+                                                        if x86_row_uses_root(tape, map, aliases, dsc, base_r) {
+                                                            dead_rest = false; break;
+                                                        }
+                                                        dsc = dsc + 7;
+                                                    }
+                                                    safe_after = dead_rest;
+                                                }
+                                            }
+                                        }
+                                        if safe_after {
+                                            x86_merge_alias_group(items, aliases, n_items, phi_r, base_r);
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            e2 = e2 + 7;
+        }
+    }
+}
+
+fn x86_assign_fixed_homes(tape: Words, result_arity: U64, locals: Words, free_next: Words, rv_mode: Bool) -> Unit {
     let result_node = u32_low(result_arity);
     let arity = u32_high(result_arity);
     let end = tape.length;
@@ -3864,8 +4157,11 @@ fn x86_assign_fixed_homes(tape: Words, result_arity: U64, locals: Words, free_ne
         }
         ai = ai + 1;
     }
-    if !fast_x86 {
-        x86_coalesce_nested_loop_phis(tape, result_node, items, map, aliases, calls);
+    x86_coalesce_nested_loop_phis(tape, result_node | (if rv_mode { U32_SIGN_BIT } else { 0u32 }), items, map, aliases, calls);
+    if !rv_mode {
+        x86_coalesce_onesided_diamond_phis(tape, result_node, items, map, aliases, calls);
+    }
+    if rv_mode {
         // Coalesce dead incoming diamond-edge sources directly into their non-overlapping merge OP_PHI
         // (`items[ai*4+2] == e && items[r_out*4+1] == e`), eliminating redundant copy/spill clusters.
         var dai = 0u32;
@@ -4221,11 +4517,11 @@ fn x86_coalesce_loop_phi_chains(tape: Words, target: U32) -> Unit {
                             if !sel_ok && !edge_ok { break; }
                             esi = esi + 1;
                         }
-                        if sel_ok && sel_row != 0 && backedge_phi_safe(tape, sel_row, edge, transfer, phi) {
+                        if sel_ok && sel_row != 0 && backedge_phi_safe(tape, sel_row, edge, transfer | U32_SIGN_BIT, phi) {
                             tape[val + 5] = tape[phi + 5];
                             tape[phi + 3] = tape[phi + 3] | 134217728u32;
                         } else if edge_ok && edge_cnt >= 2 && edge_merge != 0 &&
-                            backedge_phi_safe(tape, edge_merge, edge, transfer, phi) {
+                            backedge_phi_safe(tape, edge_merge, edge, transfer | U32_SIGN_BIT, phi) {
                             let _ = has_self_edge;
                             tape[val + 5] = tape[phi + 5];
                             tape[phi + 3] = tape[phi + 3] | 134217728u32;
@@ -5016,6 +5312,158 @@ fn x86_thread_passthrough_phi_blocks(tape: Words, result_node: U32) -> Unit {
     }
 }
 
+// CSE identical checked array/view loads within a straight-line basic block or across a
+// single-predecessor OP_BRANCH -> OP_BLOCK fallthrough (e.g., `while a[i] != x { ... a[i] ... }`).
+fn x86_cse_dominating_loads(tape: Words, result_node: U32) -> Bool {
+    let end = tape.length;
+    if end < 21 { return false; }
+    var changed = false;
+    let n_rows = end / 7;
+    let preds_buf: Array<U32> = [];
+    let preds = &preds_buf;
+    append_zero_words(preds, n_rows);
+    var has_match = false;
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_BRANCH {
+            let yt = tape[row + 2];
+            let nt = tape[row + 6];
+            if yt >= 7 && yt < end { preds[yt / 7] = preds[yt / 7] + 1; }
+            if nt >= 7 && nt < end { preds[nt / 7] = preds[nt / 7] + 1; }
+        } else if op == OP_EDGE {
+            let et = tape[row + 2];
+            if et >= 7 && et < end { preds[et / 7] = preds[et / 7] + 1; }
+        } else if op == OP_MATCH_TABLE {
+            has_match = true;
+        } else if op == OP_BLOCK && row > 7 {
+            let prev = x86_prev_real_op(tape, row);
+            if prev != OP_BRANCH && prev != OP_EDGE && prev != OP_RETURN && prev != 49 && prev != 55 && prev != OP_MATCH_TABLE {
+                preds[row / 7] = preds[row / 7] + 1;
+            }
+        }
+        row = row + 7;
+    }
+    // [owner, idx, svc, val_row]
+    let tab_buf: Array<U32> = [];
+    let tab = &tab_buf;
+    var carry_blk = 0u32;
+    row = 7;
+    while row < end {
+        let op = tape[row];
+        if op == OP_DEBUG || op == OP_TOMBSTONE || op == OP_CONST || op == OP_ALIAS || op == OP_ARG_LINK {
+            row = row + 7;
+            continue;
+        }
+        if op == OP_BLOCK {
+            if row != carry_blk {
+                var ti = 0u32;
+                while ti < tab.length { tab[ti + 3] = 0; ti = ti + 4; }
+            }
+            carry_blk = 0;
+            row = row + 7;
+            continue;
+        }
+        if op == OP_BRANCH {
+            var nb = row + 7;
+            while nb < end {
+                let nop = tape[nb];
+                if nop == OP_CONST || nop == OP_ALIAS || nop == OP_ARG_LINK || nop == OP_DEBUG ||
+                    nop == OP_TOMBSTONE || nop == 36 || nop == 37 || nop == 39 ||
+                    (nop >= 44 && nop <= 46) || nop == 51 || nop == 52 ||
+                    (nop >= 57 && nop <= 59) {
+                    nb = nb + 7;
+                    continue;
+                }
+                break;
+            }
+            if !has_match && nb < end && tape[nb] == OP_BLOCK && tape[nb + 2] == 0 &&
+                (tape[row + 2] == nb || tape[row + 6] == nb) &&
+                tape[row + 2] != tape[row + 6] && preds[nb / 7] == 1 {
+                carry_blk = nb;
+            } else {
+                var ti = 0u32;
+                while ti < tab.length { tab[ti + 3] = 0; ti = ti + 4; }
+                carry_blk = 0;
+            }
+            row = row + 7;
+            continue;
+        }
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let is_load = svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+                svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64;
+            let is_len = svc == 5 || svc == 12 || svc == 19 || svc == 20;
+            if is_load {
+                let rty = tape[row + 6];
+                let args = tape[row + 2];
+                if (rty == TY_U32 || rty == TY_I32 || rty == TY_U64 || rty == TY_I64 ||
+                    rty == TY_F32 || rty == TY_F64) &&
+                    args >= 7 && args < end && tape[args + 2] >= 7 && tape[args + 2] < end {
+                    let own = unalias(tape, tape[args + 1]);
+                    let idx = unalias(tape, tape[tape[args + 2] + 1]);
+                    var hit = 0u32;
+                    var ti = 0u32;
+                    while ti < tab.length {
+                        if tab[ti + 3] != 0 && tab[ti] == own && tab[ti + 1] == idx &&
+                            tab[ti + 2] == svc && tape[tab[ti + 3] + 6] == rty {
+                            hit = tab[ti + 3];
+                            break;
+                        }
+                        ti = ti + 4;
+                    }
+                    if hit != 0 && row != result_node {
+                        var lnk = tape[row + 2];
+                        while lnk != 0 && tape[lnk] == OP_ARG_LINK {
+                            let nxt = tape[lnk + 2];
+                            tape[lnk] = OP_TOMBSTONE;
+                            tape[lnk + 1] = 0;
+                            tape[lnk + 2] = 0;
+                            tape[lnk + 3] = 0;
+                            tape[lnk + 4] = 0;
+                            tape[lnk + 5] = 0;
+                            lnk = nxt;
+                        }
+                        tape[row] = OP_ALIAS;
+                        tape[row + 1] = hit;
+                        tape[row + 2] = 0;
+                        tape[row + 3] = 0;
+                        tape[row + 4] = 0;
+                        tape[row + 5] = 0;
+                        tape[6] = tape[6] | 131072u32;
+                        changed = true;
+                    } else if hit == 0 {
+                        var placed = false;
+                        var pi = 0u32;
+                        while pi < tab.length {
+                            if tab[pi + 3] == 0 {
+                                tab[pi] = own; tab[pi + 1] = idx; tab[pi + 2] = svc; tab[pi + 3] = row;
+                                placed = true;
+                                break;
+                            }
+                            pi = pi + 4;
+                        }
+                        if !placed && tab.length < 32 {
+                            tab.push(own); tab.push(idx); tab.push(svc); tab.push(row);
+                        }
+                    }
+                }
+            } else if !is_len {
+                var ti = 0u32;
+                while ti < tab.length { tab[ti + 3] = 0; ti = ti + 4; }
+            }
+        } else if op == OP_EDGE || op == OP_RETURN || op == OP_CALL || op == OP_MATCH_TABLE ||
+            op == 24 || op == 38 || op == 6 || op == 8 || (op >= 12 && op <= 15) ||
+            (op >= 18 && op <= 20) || (op >= 30 && op <= 34) || op == 43 || op == 47 ||
+            op == 49 || op == 55 || packed_mem_op(op) || native_effect_op(op) || byte_reduce_opcode(op) {
+            var ti = 0u32;
+            while ti < tab.length { tab[ti + 3] = 0; ti = ti + 4; }
+        }
+        row = row + 7;
+    }
+    changed
+}
+
 fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, target: U32, module: Words) -> U32 {
     let result_node = u32_low(result_arity);
     let arity = u32_high(result_arity);
@@ -5035,6 +5483,9 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
         }
         x86_elim_dead_struct_stores(tape, result_node);
         x86_thread_passthrough_phi_blocks(tape, result_node);
+        if x86_pat && x86_cse_dominating_loads(tape, result_node) {
+            canonicalize_nodes(tape, module, target);
+        }
     }
     if schedule {
         x86_schedule_blocks(tape, result_node);
@@ -5181,7 +5632,7 @@ fn plan_scalar(tape: Words, result_arity: U64, frame: Bool, locals: Words, targe
     var mark_home = 0u32;
     if control {
         if ((target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64 || (target & TARGET_ARCH_MASK) == 3u32) && !debug_tape_preserved(tape) && !fast_x86 {
-            x86_assign_fixed_homes(tape, result_arity, locals, next, fast_x86);
+            x86_assign_fixed_homes(tape, result_arity, locals, next, (target & TARGET_ARCH_MASK) == 3u32);
             x86_coalesce_loop_phi_chains(tape, target);
         } else {
             let loop_buf: Array<U32> = [];
