@@ -2861,7 +2861,7 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handlePrepareRename(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const view = proj.getFullView();
+    const view = proj.getLeanView(proj.targetIndex);
     const raw = dew.query_rename(
       view.source,
       view.fileStarts,
