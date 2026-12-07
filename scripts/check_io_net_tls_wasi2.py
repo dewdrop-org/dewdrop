@@ -1,6 +1,7 @@
 """End-to-end verification for Zig-style streams, sync FS, TCP/UDP sockets, WASI 0.2, and host TLS."""
 
 from contextlib import contextmanager
+from http.client import parse_headers
 import os
 from pathlib import Path
 import socket
@@ -43,14 +44,13 @@ def tls_server(work: Path):
         raw_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         raw_listener.bind(("127.0.0.1", 0))
         raw_listener.listen(8)
-        raw_listener.settimeout(15)
+        raw_listener.settimeout(0.25)
         port = raw_listener.getsockname()[1]
         errors = []
         stop = threading.Event()
 
         def serve():
-            served = 0
-            while not stop.is_set() and served < 9:
+            while not stop.is_set():
                 try:
                     peer, _ = raw_listener.accept()
                 except socket.timeout:
@@ -61,8 +61,21 @@ def tls_server(work: Path):
                     peer.settimeout(5)
                     try:
                         with ctx.wrap_socket(peer, server_side=True) as tls_peer:
-                            data = tls_peer.recv(4096)
-                            if b"GET /chunked" in data:
+                            with tls_peer.makefile("rb") as request:
+                                data = request.readline(8192)
+                                headers = parse_headers(request)
+                                payload = request.read(int(headers.get("Content-Length", "0")))
+                            if data == b"HEAD /hello HTTP/1.1\r\n":
+                                resp = b"HTTP/1.1 200 OK\r\nContent-Length: 12345\r\n\r\n"
+                            elif data.endswith(b" /echo?test=1 HTTP/1.1\r\n"):
+                                if (headers.get("Authorization") != "Bearer fixture"
+                                        or headers.get("Content-Type") != "application/octet-stream"
+                                        or headers.get("Host") != f"localhost:{port}"):
+                                    resp = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+                                else:
+                                    body = data.split(b" ", 1)[0] + payload
+                                    resp = f"HTTP/1.1 201 Created\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+                            elif b"GET /chunked" in data:
                                 resp = (
                                     b"HTTP/1.1 200 OK\r\n"
                                     b"Transfer-Encoding: chunked\r\n"
@@ -111,10 +124,9 @@ def tls_server(work: Path):
                                     + body
                                 )
                             tls_peer.sendall(resp)
-                            served += 1
                     except ssl.SSLError:
                         # Expected when the client rejects the untrusted self-signed cert.
-                        served += 1
+                        pass
                     except OSError as exc:
                         errors.append(exc)
 
