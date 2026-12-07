@@ -354,6 +354,9 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         clone_loop_iteration(tape, shape, mapped, &updates, rv_unroll && partial);
         iteration = iteration + 1;
     }
+    if rv_unroll && partial && has_rv_mem {
+        rv_cse_unrolled_loads(tape, shape.body, tape.length);
+    }
     item = shape.snapshot;
     while item != 0 {
         tape[tape[item + 1] + 3] = mapped[(tape[item + 5] - shape.first) / 7];
@@ -980,6 +983,179 @@ fn loop_version_array_inputs(tape: Words, first: U32, context: U32, branch: U32,
     u32_pair(bound, initial | (k_off << 28))
 }
 
+// Follow unmodified inner-loop exit/header phis back to the enclosing loop phi.
+recursive fn rv_unwrap_unmod_phi(tape: Words, node_in: U32, limit_hi: U32, stop: U32, hops: U32) -> U32 {
+    let cur = unalias(tape, node_in);
+    if cur == stop || hops >= 12 || cur < 7 || cur >= limit_hi || tape[cur] != OP_MUTABLE_PHI { return cur; }
+    var uniq = 0u32;
+    var mv = tape[cur + 1];
+    while mv != 0 {
+        var v = unalias(tape, tape[mv + 1]);
+        if v > cur && tape[v] == OP_MUTABLE_PHI {
+            v = rv_unwrap_unmod_phi(tape, v, limit_hi, cur, hops + 1);
+        }
+        if v != cur {
+            if uniq == 0 { uniq = v; }
+            else if uniq != v { return cur; }
+        }
+        mv = tape[mv + 5];
+    }
+    if uniq == 0 { return cur; }
+    if uniq == stop { return stop; }
+    rv_unwrap_unmod_phi(tape, uniq, limit_hi, stop, hops + 1)
+}
+
+// Outer-loop constant-bound versioning: when an outermost counted loop (`while step < N`) contains
+// only unconditionally-entered inner constant-bound loops (`while iv < K`, K <= 256) with no calls
+// or resizes, hoist `max_k <= owner.length` guards ONCE outside the outer loop.
+fn loop_version_outer_const_inputs(tape: Words, first: U32, context: U32, branch: U32, out_owners: Words) -> U64 {
+    let end = tape.length;
+    if end - first > 12288 || tape[context + 4] > 2 || debug_tape_preserved(tape) { return 0u64; }
+    let leave = tape[context + 3];
+    if leave != tape[branch + 6] + 7 || tape[leave + 4] != 0 { return 0u64; }
+    let test = unalias(tape, tape[branch + 1]);
+    if test < context + 7 || test >= branch || tape[test] != OP_I32_LT_U { return 0u64; }
+    let index = unalias(tape, tape[test + 1]);
+    let bound = unalias(tape, tape[test + 2]);
+    if tape[index + 6] != TY_U32 || bound < 7 || tape[bound + 6] != TY_U32 { return 0u64; }
+    var saved = tape[context + 2];
+    while saved != 0 && tape[saved + 5] != index { saved = tape[saved + 2]; }
+    if saved == 0 { return 0u64; }
+    let initial = unalias(tape, tape[saved + 3]);
+    if initial < 7 || initial >= 1048576 || tape[initial + 6] != TY_U32 { return 0u64; }
+    if tape[bound] == OP_CONST {
+        if tape[initial] != OP_CONST { return 0u64; }
+        let iv0 = constant_bits_at(tape, initial);
+        let bv0 = constant_bits_at(tape, bound);
+        if bv0 < 64u64 || iv0 + 64u64 > bv0 { return 0u64; }
+    } else if bound >= first || (initial >= first && tape[initial] != OP_CONST) {
+        return 0u64;
+    }
+    let body = tape[branch + 2];
+    let update = loop_update(tape, saved);
+    if update <= body || update >= end || tape[update] != OP_I32_ADD { return 0u64; }
+    let ul = rv_unwrap_unmod_phi(tape, tape[update + 1], end, index, 0);
+    let ur = rv_unwrap_unmod_phi(tape, tape[update + 2], end, index, 0);
+    let step_node = if ul == index { unalias(tape, tape[update + 2]) } else if ur == index { unalias(tape, tape[update + 1]) } else { 0u32 };
+    if step_node == 0 || tape[step_node] != OP_CONST { return 0u64; }
+    let step_v = constant_bits_at(tape, step_node);
+    if step_v < 1u64 || step_v > 4u64 { return 0u64; }
+    var row = context + 7;
+    while row < branch {
+        let hop = tape[row];
+        if row != test && hop != OP_CONST && !loop_metadata(hop) { return 0u64; }
+        row = row + 7;
+    }
+
+    let ivs_buf: Array<U32> = []; // [iv_phi, k_val, init0]
+    let inner_ivs = &ivs_buf;
+    var max_k = 0u32;
+    var checks = 0u32;
+    row = body + 7;
+    while row < end {
+        let op = tape[row];
+        if op == OP_CALL || op == OP_RETURN || op == OP_UNREACHABLE ||
+            (op >= 109 && op <= 112) || (op >= 127 && op <= 130) ||
+            packed_mem_op(op) || (op >= 30 && op <= 34) || op == 56 {
+            return 0u64;
+        }
+        if op == OP_BRANCH {
+            let cond = unalias(tape, tape[row + 1]);
+            if cond < body || cond >= row || tape[cond] != OP_I32_LT_U { return 0u64; }
+            let iv = unalias(tape, tape[cond + 1]);
+            let knode = unalias(tape, tape[cond + 2]);
+            if iv < body || tape[iv] != OP_MUTABLE_PHI || tape[iv + 6] != TY_U32 ||
+                tape[knode] != OP_CONST { return 0u64; }
+            let kv64 = constant_bits_at(tape, knode);
+            if kv64 < 1u64 || kv64 > 256u64 { return 0u64; }
+            let kv = u32_low(kv64);
+            let hdr = tape[iv + 2];
+            if hdr <= body || hdr >= row || tape[hdr] != OP_BLOCK { return 0u64; }
+            var pre = hdr;
+            var pre_e = 0u32;
+            while pre > body {
+                pre = pre - 7;
+                let pop = tape[pre];
+                if pop == OP_EDGE && tape[pre + 2] == hdr { pre_e = pre; break; }
+                if !loop_metadata(pop) && pop != OP_EDGE_MOVE && pop != OP_MUTABLE_SNAPSHOT { break; }
+            }
+            if pre_e == 0 { return 0u64; }
+            var init_iv = 0u32;
+            var mv = tape[pre_e + 3];
+            while mv != 0 {
+                if tape[mv + 6] == iv { init_iv = unalias(tape, tape[mv + 1]); break; }
+                mv = tape[mv + 2];
+            }
+            if init_iv == 0 { return 0u64; }
+            var init0 = U32_MAX;
+            if tape[init_iv] == OP_CONST {
+                let c0 = constant_bits_at(tape, init_iv);
+                if c0 < kv64 { init0 = u32_low(c0); }
+            } else if tape[init_iv] == OP_I32_ADD {
+                let al = unalias(tape, tape[init_iv + 1]);
+                let ar = unalias(tape, tape[init_iv + 2]);
+                var p_iv = 0u32;
+                var d_c = 0u32;
+                if tape[ar] == OP_CONST && constant_bits_at(tape, ar) < 256u64 {
+                    p_iv = al; d_c = u32_low(constant_bits_at(tape, ar));
+                } else if tape[al] == OP_CONST && constant_bits_at(tape, al) < 256u64 {
+                    p_iv = ar; d_c = u32_low(constant_bits_at(tape, al));
+                }
+                if p_iv != 0 {
+                    var ii = 0u32;
+                    while ii < inner_ivs.length {
+                        if inner_ivs[ii] == p_iv {
+                            if inner_ivs[ii + 2] + d_c < kv { init0 = inner_ivs[ii + 2] + d_c; }
+                            break;
+                        }
+                        ii = ii + 3;
+                    }
+                }
+            }
+            if init0 == U32_MAX { return 0u64; }
+            inner_ivs.push(iv);
+            inner_ivs.push(kv);
+            inner_ivs.push(init0);
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let lsvc = loop_ver_len_svc(svc);
+            if lsvc == 0 { return 0u64; }
+            let args = tape[row + 2];
+            let owner = unalias(tape, tape[args + 1]);
+            let idx_row = unalias(tape, tape[tape[args + 2] + 1]);
+            if owner >= 7 && owner < first {
+                var k_req = 0u32;
+                var ii = 0u32;
+                while ii < inner_ivs.length {
+                    if inner_ivs[ii] == idx_row { k_req = inner_ivs[ii + 1]; break; }
+                    ii = ii + 3;
+                }
+                if k_req == 0 && tape[idx_row] == OP_CONST && constant_bits_at(tape, idx_row) < 256u64 {
+                    k_req = u32_low(constant_bits_at(tape, idx_row)) + 1;
+                }
+                if k_req != 0 {
+                    var found = false;
+                    var oi = 0u32;
+                    while oi < out_owners.length {
+                        if out_owners[oi] == owner { found = true; break; }
+                        oi = oi + 2;
+                    }
+                    if !found {
+                        if out_owners.length >= 16 { return 0u64; }
+                        out_owners.push(owner);
+                        out_owners.push(lsvc);
+                    }
+                    if k_req > max_k { max_k = k_req; }
+                    checks = checks + 1;
+                }
+            }
+        }
+        row = row + 7;
+    }
+    if out_owners.length == 0 || checks < 4 || max_k == 0 || max_k > 256 { return 0u64; }
+    u32_pair(bound, initial | (max_k << 20))
+}
+
 fn loop_version_inputs(tape: Words, first: U32, context: U32, branch: U32) -> U64 {
     let end = tape.length;
     if end - first > 8192 { return 0u64; }
@@ -1031,6 +1207,356 @@ fn rv_tombstone_row(tape: Words, row: U32) -> Unit {
     tape[row] = OP_TOMBSTONE;
     var f = 1u32;
     while f < 7 { tape[row + f] = 0; f = f + 1; }
+}
+
+fn rv_idx_base_off(tape: Words, idx_in: U32) -> U64 {
+    let idx = unalias(tape, idx_in);
+    if idx >= 7 && tape[idx] == OP_I32_ADD {
+        let l = unalias(tape, tape[idx + 1]);
+        let r = unalias(tape, tape[idx + 2]);
+        if tape[r] == OP_CONST && constant_bits_at(tape, r) < 65536u64 {
+            return u32_pair(l, u32_low(constant_bits_at(tape, r)));
+        }
+        if tape[l] == OP_CONST && constant_bits_at(tape, l) < 65536u64 {
+            return u32_pair(r, u32_low(constant_bits_at(tape, l)));
+        }
+    }
+    u32_pair(idx, 0u32)
+}
+
+fn rv_cse_unrolled_loads(tape: Words, body: U32, stop: U32) -> Unit {
+    // [owner, base_idx, off_c, svc, val_row]
+    let tab_buf: Array<U32> = [];
+    let tab = &tab_buf;
+    var row = body;
+    while row < stop {
+        let op = tape[row];
+        if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let is_load = svc == 9 || svc == 13 || svc == 21 || svc == 22;
+            let is_store = svc == 10 || svc == 14 || svc == 23 || svc == 24;
+            if is_load {
+                let rty = tape[row + 6];
+                if rty == TY_U32 || rty == TY_I32 || rty == TY_U64 || rty == TY_I64 {
+                    let args = tape[row + 2];
+                    let own = unalias(tape, tape[args + 1]);
+                    let bo = rv_idx_base_off(tape, tape[tape[args + 2] + 1]);
+                    let base_i = u32_low(bo);
+                    let off_c = u32_high(bo);
+                    var hit = 0u32;
+                    var ti = 0u32;
+                    while ti < tab.length {
+                        if tab[ti + 4] != 0 && tab[ti] == own && tab[ti + 1] == base_i &&
+                            tab[ti + 2] == off_c && tab[ti + 3] == svc &&
+                            tape[tab[ti + 4] + 6] == rty {
+                            hit = tab[ti + 4];
+                            break;
+                        }
+                        ti = ti + 5;
+                    }
+                    if hit != 0 {
+                        var lnk = tape[row + 2];
+                        while lnk != 0 && tape[lnk] == OP_ARG_LINK {
+                            let nxt = tape[lnk + 2];
+                            rv_tombstone_row(tape, lnk);
+                            lnk = nxt;
+                        }
+                        tape[row] = OP_ALIAS;
+                        tape[row + 1] = hit;
+                        tape[row + 2] = 0;
+                        tape[row + 3] = 0;
+                        tape[row + 4] = 0;
+                        tape[row + 5] = 0;
+                        tape[6] = tape[6] | 131072u32;
+                    } else if tab.length < 160 {
+                        tab.push(own); tab.push(base_i); tab.push(off_c); tab.push(svc); tab.push(row);
+                    }
+                }
+            } else if is_store {
+                let args = tape[row + 2];
+                let bo = rv_idx_base_off(tape, tape[tape[args + 2] + 1]);
+                let st_base = u32_low(bo);
+                let st_off = u32_high(bo);
+                let st_wide = svc == 14 || svc == 24;
+                let st_val = unalias(tape, tape[tape[tape[args + 2] + 2] + 1]);
+                let st_ty = tape[st_val + 6];
+                let st_word = st_ty == TY_U32 || st_ty == TY_I32 || st_ty == TY_U64 || st_ty == TY_I64;
+                var ti = 0u32;
+                while ti < tab.length {
+                    if tab[ti + 4] != 0 {
+                        let l_wide = tab[ti + 3] == 13 || tab[ti + 3] == 22;
+                        if !(st_word && l_wide == st_wide && tab[ti + 1] == st_base && tab[ti + 2] != st_off) {
+                            tab[ti + 4] = 0;
+                        }
+                    }
+                    ti = ti + 5;
+                }
+            } else {
+                var ti = 0u32;
+                while ti < tab.length { tab[ti + 4] = 0; ti = ti + 5; }
+            }
+        } else if packed_mem_op(op) || op == OP_CALL || (op >= 30 && op <= 34) {
+            var ti = 0u32;
+            while ti < tab.length { tab[ti + 4] = 0; ti = ti + 5; }
+        }
+        row = row + 7;
+    }
+}
+
+fn rv_promote_const_array_loop(tape: Words, shape: CountedLoop, context: U32) -> Bool {
+    if tape[shape.initial] != OP_CONST || tape[shape.limit] != OP_CONST { return false; }
+    let ty = tape[shape.index + 6];
+    if ty != TY_U32 { return false; }
+    let first_i = tape[shape.initial + 1];
+    let lim_i = tape[shape.limit + 1];
+    if first_i >= lim_i || lim_i - first_i < 2 { return false; }
+    var row = shape.head;
+    while row < shape.test {
+        if !loop_metadata(tape[row]) { return false; }
+        row = row + 7;
+    }
+    let cells: Array<U32> = [];
+    let mapped = &cells;
+    while mapped.length < (shape.end - shape.first) / 7 { mapped.push(0); }
+    let ob_buf: Array<U32> = [];
+    let oi_buf: Array<U32> = [];
+    let op_buf: Array<U32> = [];
+    let ou_buf: Array<U32> = [];
+    let orig_binds = &ob_buf;
+    let orig_inits = &oi_buf;
+    let orig_phis = &op_buf;
+    let orig_upds = &ou_buf;
+    var item = shape.snapshot;
+    while item != 0 {
+        let phi = tape[item + 5];
+        mapped[(phi - shape.first) / 7] = phi;
+        orig_binds.push(tape[item + 1]);
+        orig_inits.push(tape[item + 3]);
+        orig_phis.push(phi);
+        orig_upds.push(loop_update(tape, item));
+        item = tape[item + 2];
+    }
+    if orig_phis.length == 0 || orig_phis.length > 4 { return false; }
+
+    var owner = 0u32;
+    var load_svc = 0u32;
+    var store_svc = 0u32;
+    var elem_ty = 0u32;
+    var used_mask = 0u32;
+    var write_mask = 0u32;
+    var mem_ops = 0u32;
+    row = shape.body;
+    while row < shape.end {
+        let op = tape[row];
+        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT {
+            if op == OP_RUNTIME_CALL {
+                let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+                var l_svc = 0u32;
+                var s_svc = 0u32;
+                if svc == 9 || svc == 10 { l_svc = 9; s_svc = 10; }
+                else if svc == 13 || svc == 14 { l_svc = 13; s_svc = 14; }
+                else if svc == 21 || svc == 23 { l_svc = 21; s_svc = 23; }
+                else if svc == 22 || svc == 24 { l_svc = 22; s_svc = 24; }
+                else { return false; }
+                let args = tape[row + 2];
+                if args == 0 || tape[args + 2] == 0 { return false; }
+                let own = unalias(tape, tape[args + 1]);
+                let idx_n = unalias(tape, tape[tape[args + 2] + 1]);
+                if own < 7 || own >= shape.first || tape[idx_n] != OP_CONST { return false; }
+                let c64 = constant_bits_at(tape, idx_n);
+                if c64 >= 16u64 { return false; }
+                if owner == 0 { owner = own; load_svc = l_svc; store_svc = s_svc; }
+                else if own != owner || l_svc != load_svc { return false; }
+                let slot = u32_low(c64);
+                used_mask = used_mask | (1u32 << slot);
+                if svc == s_svc {
+                    let a2 = tape[tape[args + 2] + 2];
+                    if a2 == 0 { return false; }
+                    let val_n = unalias(tape, tape[a2 + 1]);
+                    let vty = tape[val_n + 6];
+                    if vty != TY_U32 && vty != TY_I32 && vty != TY_U64 && vty != TY_I64 { return false; }
+                    if elem_ty == 0 { elem_ty = vty; } else if vty != elem_ty { return false; }
+                    if unroll_operand(tape, mapped, shape.first, val_n) == 0 { return false; }
+                    write_mask = write_mask | (1u32 << slot);
+                } else {
+                    let rty = tape[row + 6];
+                    if rty != TY_U32 && rty != TY_I32 && rty != TY_U64 && rty != TY_I64 { return false; }
+                    if elem_ty == 0 { elem_ty = rty; } else if rty != elem_ty { return false; }
+                }
+                mem_ops = mem_ops + 1;
+                mapped[(row - shape.first) / 7] = row;
+            } else {
+                if !unrollable_row(op) || (op >= 30 && op <= 42) ||
+                    (op >= 109 && op <= 112) || (op >= 127 && op <= 130) { return false; }
+                if unroll_operand(tape, mapped, shape.first, tape[row + 1]) == 0 ||
+                    (unroll_has_rhs(op) && unroll_operand(tape, mapped, shape.first, tape[row + 2]) == 0) {
+                    return false;
+                }
+                mapped[(row - shape.first) / 7] = row;
+            }
+        }
+        row = row + 7;
+    }
+    if owner == 0 || elem_ty == 0 || write_mask == 0 { return false; }
+    var slot_cnt = 0u32;
+    var sc = 0u32;
+    while sc < 16 {
+        if (used_mask & (1u32 << sc)) != 0 { slot_cnt = slot_cnt + 1; }
+        sc = sc + 1;
+    }
+    if slot_cnt < 2 || mem_ops < slot_cnt * 2 { return false; }
+    var ui = 0u32;
+    while ui < orig_upds.length {
+        if unroll_operand(tape, mapped, shape.first, orig_upds[ui]) == 0 { return false; }
+        ui = ui + 1;
+    }
+
+    // 1. Preheader: load each accessed constant slot once before the loop.
+    let init_s_buf: Array<U32> = [];
+    let sphi_buf: Array<U32> = [];
+    let exit_s_buf: Array<U32> = [];
+    let cur_s_buf: Array<U32> = [];
+    let init_s = &init_s_buf;
+    let sphi = &sphi_buf;
+    let exit_s = &exit_s_buf;
+    let cur_s = &cur_s_buf;
+    sc = 0;
+    while sc < 16 {
+        init_s.push(0); sphi.push(0); exit_s.push(0); cur_s.push(0);
+        sc = sc + 1;
+    }
+    sc = 0;
+    while sc < 16 {
+        if (used_mask & (1u32 << sc)) != 0 {
+            let c_node = constant_node(tape, TY_U32, u32_pair(sc, 0));
+            init_s[sc] = runtime_two(tape, load_svc, owner, c_node, elem_ty);
+        }
+        sc = sc + 1;
+    }
+
+    // 2. Emit promoted loop header & phis.
+    let new_entry = value_node(tape, OP_EDGE, 0, 0, 0);
+    let new_hdr = begin_region(tape);
+    tape[new_entry + 2] = new_hdr;
+    let nop_buf: Array<U32> = [];
+    let noe_buf: Array<U32> = [];
+    let new_orig_phi = &nop_buf;
+    let new_orig_exit = &noe_buf;
+    var oi = 0u32;
+    while oi < orig_phis.length {
+        let pty = tape[orig_phis[oi] + 6];
+        let np = value_node(tape, OP_MUTABLE_PHI, 0, new_hdr, pty);
+        new_orig_phi.push(np);
+        edge_move(tape, new_entry, np, orig_inits[oi]);
+        mapped[(orig_phis[oi] - shape.first) / 7] = np;
+        oi = oi + 1;
+    }
+    sc = 0;
+    while sc < 16 {
+        if (write_mask & (1u32 << sc)) != 0 {
+            let sp = value_node(tape, OP_MUTABLE_PHI, 0, new_hdr, elem_ty);
+            sphi[sc] = sp;
+            cur_s[sc] = sp;
+            edge_move(tape, new_entry, sp, init_s[sc]);
+        } else if (used_mask & (1u32 << sc)) != 0 {
+            cur_s[sc] = init_s[sc];
+        }
+        sc = sc + 1;
+    }
+    oi = 0;
+    while oi < orig_phis.length {
+        new_orig_exit.push(value_node(tape, OP_MUTABLE_PHI, 0, 0, tape[orig_phis[oi] + 6]));
+        oi = oi + 1;
+    }
+    sc = 0;
+    while sc < 16 {
+        if (write_mask & (1u32 << sc)) != 0 {
+            exit_s[sc] = value_node(tape, OP_MUTABLE_PHI, 0, 0, elem_ty);
+        }
+        sc = sc + 1;
+    }
+
+    // 3. Emit loop test, branch, and exit edge.
+    let new_idx = mapped[(shape.index - shape.first) / 7];
+    let new_test = value_node(tape, tape[shape.test], new_idx, shape.limit, TY_BOOL);
+    let new_br = value_node(tape, OP_BRANCH, new_test, 0, 0);
+    tape[new_br + 6] = begin_region(tape);
+    let new_exit_edge = value_node(tape, OP_EDGE, 0, 0, 0);
+    oi = 0;
+    while oi < orig_phis.length {
+        edge_move(tape, new_exit_edge, new_orig_exit[oi], new_orig_phi[oi]);
+        oi = oi + 1;
+    }
+    sc = 0;
+    while sc < 16 {
+        if (write_mask & (1u32 << sc)) != 0 {
+            edge_move(tape, new_exit_edge, exit_s[sc], sphi[sc]);
+        }
+        sc = sc + 1;
+    }
+    tape[new_br + 2] = begin_region(tape);
+
+    // 4. Clone body replacing array loads/stores with scalar SSA values.
+    row = shape.body;
+    while row < shape.end {
+        let op = tape[row];
+        if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT {
+            if op == OP_RUNTIME_CALL {
+                let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+                let args = tape[row + 2];
+                let slot = u32_low(constant_bits_at(tape, unalias(tape, tape[tape[args + 2] + 1])));
+                if svc == load_svc {
+                    mapped[(row - shape.first) / 7] = cur_s[slot];
+                } else {
+                    let nv = unroll_operand(tape, mapped, shape.first, tape[tape[tape[args + 2] + 2] + 1]);
+                    cur_s[slot] = nv;
+                    mapped[(row - shape.first) / 7] = nv;
+                }
+            } else {
+                let left = unroll_operand(tape, mapped, shape.first, tape[row + 1]);
+                let right = if unroll_has_rhs(op) { unroll_operand(tape, mapped, shape.first, tape[row + 2]) } else { tape[row + 2] };
+                mapped[(row - shape.first) / 7] = clone_loop_row(tape, row, left, right, false);
+            }
+        }
+        row = row + 7;
+    }
+
+    // 5. Emit backedge carrying updated scalar slots.
+    let new_back = value_node(tape, OP_EDGE, 0, new_hdr, 0);
+    oi = 0;
+    while oi < orig_phis.length {
+        edge_move(tape, new_back, new_orig_phi[oi], unroll_operand(tape, mapped, shape.first, orig_upds[oi]));
+        oi = oi + 1;
+    }
+    sc = 0;
+    while sc < 16 {
+        if (write_mask & (1u32 << sc)) != 0 {
+            edge_move(tape, new_back, sphi[sc], cur_s[sc]);
+        }
+        sc = sc + 1;
+    }
+
+    // 6. Emit exit block, restore bindings, and store back modified slots.
+    let new_done = begin_region(tape);
+    tape[new_exit_edge + 2] = new_done;
+    oi = 0;
+    while oi < orig_phis.length {
+        tape[new_orig_exit[oi] + 2] = new_done;
+        tape[orig_binds[oi] + 3] = new_orig_exit[oi];
+        oi = oi + 1;
+    }
+    sc = 0;
+    while sc < 16 {
+        if (write_mask & (1u32 << sc)) != 0 {
+            tape[exit_s[sc] + 2] = new_done;
+            let c_node = constant_node(tape, TY_U32, u32_pair(sc, 0));
+            let _ = runtime_three(tape, store_svc, owner, c_node, exit_s[sc], elem_ty);
+        }
+        sc = sc + 1;
+    }
+    tape[0] = tape[context + 4];
+    erase_counted_loop(tape, shape.first, shape.end);
+    true
 }
 
 fn rv_flatten_loop_cond_inc(tape: Words, shape: CountedLoop) -> Bool {
@@ -1248,6 +1774,7 @@ fn rewrite_counted_loop(tape: Words, first: U32, context: U32, branch: U32, targ
     }
     if (target & 3) == 3 && !debug_tape_preserved(tape) {
         rv_flatten_loop_cond_inc(tape, shape);
+        if rv_promote_const_array_loop(tape, shape, context) { return 2; }
     }
     unroll_counted_loop(tape, shape, target, context, preheader)
 }
