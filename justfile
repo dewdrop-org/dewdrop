@@ -1,6 +1,9 @@
 GOOSE := env("GOOSE", "goose")
 CC := env("CC", "gcc")
-PYTHON := env("PYTHON", "python3")
+_default_python := if os() == "windows" { "python3" } else { "scripts/dew-python" }
+PYTHON := env("PYTHON", _default_python)
+_lean_bin := "build/lean-toolchains/lean-4.36.0-linux/bin/lake"
+LAKE := env("LAKE", if path_exists(_lean_bin) == "true" { _lean_bin } else { "lake" })
 WASM_VALIDATE := env("WASM_VALIDATE", "wasm-validate")
 WASM2WAT := env("WASM2WAT", "wasm2wat")
 OBJDUMP := env("OBJDUMP", "llvm-objdump")
@@ -428,3 +431,42 @@ check-native-memory: self-host
 # Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
 check-ir-dump *args: self-host
     {{ quote(PYTHON) }} scripts/check_ir_dump.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
+
+# Run the CI-critical local pre-PR verification gates in one command.
+# Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
+# check-stdlib-modules, check-native-ffi, check-ir-dump) in separate `just` calls.
+pre-pr: self-host
+    {{ quote(just_executable()) }} check
+    {{ quote(just_executable()) }} check-bootstrap
+    {{ quote(just_executable()) }} check-foundation --dew-compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(just_executable()) }} check-self-host-native-rebuild
+    {{ quote(just_executable()) }} check-clobber
+    {{ quote(just_executable()) }} check-dewbug
+    {{ quote(just_executable()) }} check-language-service
+    {{ quote(just_executable()) }} check-cross
+    {{ quote(just_executable()) }} check-cli
+
+# Build and install the self-hosted compiler and standalone CLI tools into ~/.dewdrop and ~/.local/bin.
+install: self-host tools
+    #!/usr/bin/env bash
+    set -euo pipefail
+    install_dir="${DEW_INSTALL_DIR:-$HOME/.dewdrop}"
+    bin_dir="${DEW_BIN_DIR:-$HOME/.local/bin}"
+    mkdir -p "$install_dir/build" "$bin_dir"
+    cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/dewdrop"
+    cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/build/dewdrop-dew"
+    for tool in dew dewlink dewfmt dewbug dewtest dewbench; do
+        cp -f "build/$tool" "$install_dir/$tool"
+        chmod +x "$install_dir/$tool"
+    done
+    chmod +x "$install_dir/dewdrop" "$install_dir/build/dewdrop-dew"
+    for dir in runtime stdlib scripts; do
+        rm -rf "$install_dir/$dir"
+        cp -a "$dir" "$install_dir/$dir"
+    done
+    if [[ -f LICENSE ]]; then cp -f LICENSE "$install_dir/LICENSE"; fi
+    git rev-parse HEAD > "$install_dir/REVISION" 2>/dev/null || true
+    for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench; do
+        ln -sfn "$install_dir/$bin" "$bin_dir/$bin"
+    done
+    printf 'installed dewdrop (%s) into %s and symlinked into %s\n' "$(git rev-parse --short HEAD 2>/dev/null || echo local)" "$install_dir" "$bin_dir"
