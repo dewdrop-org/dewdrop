@@ -50,6 +50,21 @@ def _build_wasm_js(out_mjs: Path, sources: list[Path], dew_bin: Path, validate: 
 
     wasm_path = out_mjs.with_suffix(".wasm")
     dts_path = out_mjs.with_suffix(".d.ts")
+    if shutil.which("wasm-opt"):
+        opt_tmp = out_mjs.with_suffix(".opt.wasm")
+        opt = subprocess.run(
+            [
+                "wasm-opt", "-O3",
+                "--enable-bulk-memory", "--enable-multimemory", "--enable-simd", "--enable-multivalue",
+                str(wasm_path), "-o", str(opt_tmp),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if opt.returncode == 0 and opt_tmp.exists():
+            opt_tmp.replace(wasm_path)
+        elif opt_tmp.exists():
+            opt_tmp.unlink()
     if validate and shutil.which("wasm-validate"):
         val = subprocess.run(["wasm-validate", str(wasm_path)], capture_output=True, text=True)
         if val.returncode != 0:

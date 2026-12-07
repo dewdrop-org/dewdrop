@@ -523,10 +523,303 @@ export async function loadDewEngine(explicitPath) {
 }
 
 export function createLanguageService(dew, notify = () => {}) {
-  const openDocs = new Map(); // uri -> { version, text }
+  const openDocs = new Map(); // uri -> { gen, version, text, byteLen, sigText, sigByteLen }
   const warnedDirs = new Set();
   const MAX_DISCOVERED_FILES = 4096;
+  const FS_CACHE_TTL_MS = 500;
   let workspaceRootUri = null;
+
+  // Per-directory discovery cache (dir -> { uris, scannedAt }) and per-file disk cache
+  // (uri -> { text, byteLen, sigText, sigByteLen, mtimeMs, size, checkedAt }) to eliminate
+  // redundant fs.readdirSync / fs.statSync / fs.readFileSync syscalls on every request/keystroke.
+  const dirCache = new Map();
+  const fileCache = new Map();
+
+  function stripBodiesPreservingLines(text) {
+    const len = text.length;
+    if (len < 128) return text;
+    let out = '';
+    let lastCopy = 0;
+    let pos = 0;
+    let braceDepth = 0;
+    let skipFnBody = false;
+
+    while (pos < len) {
+      const ch = text.charCodeAt(pos);
+      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+        pos += 1;
+        continue;
+      }
+      // Strip line/block comments in sibling stubs while preserving exact line count
+      if (ch === 47 && pos + 1 < len) {
+        const nx = text.charCodeAt(pos + 1);
+        if (nx === 47) {
+          const cStart = pos;
+          pos += 2;
+          while (pos < len && text.charCodeAt(pos) !== 10 && text.charCodeAt(pos) !== 13) pos += 1;
+          out += text.slice(lastCopy, cStart);
+          lastCopy = pos;
+          continue;
+        }
+        if (nx === 42) {
+          const cStart = pos;
+          let nlCount = 0;
+          pos += 2;
+          while (pos + 1 < len && !(text.charCodeAt(pos) === 42 && text.charCodeAt(pos + 1) === 47)) {
+            if (text.charCodeAt(pos) === 10) nlCount += 1;
+            pos += 1;
+          }
+          pos = Math.min(len, pos + 2);
+          out += text.slice(lastCopy, cStart) + (nlCount > 0 ? '\n'.repeat(nlCount) : ' ');
+          lastCopy = pos;
+          continue;
+        }
+      }
+      // String / char literal
+      if (ch === 34 || ch === 39) {
+        const q = ch;
+        pos += 1;
+        while (pos < len) {
+          const c = text.charCodeAt(pos);
+          if (c === 92) { pos += 2; continue; }
+          pos += 1;
+          if (c === q || c === 10) break;
+        }
+        continue;
+      }
+      // '{'
+      if (ch === 123) {
+        if (braceDepth === 0 && skipFnBody) {
+          const openPos = pos;
+          let p = pos + 1;
+          let d = 1;
+          let nlCount = 0;
+          while (p < len && d > 0) {
+            const c = text.charCodeAt(p);
+            if (c === 10) { nlCount += 1; p += 1; }
+            else if (c === 123) { d += 1; p += 1; }
+            else if (c === 125) {
+              d -= 1;
+              if (d === 0) break;
+              p += 1;
+            } else if (c === 47 && p + 1 < len) {
+              const nx = text.charCodeAt(p + 1);
+              if (nx === 47) {
+                p += 2;
+                while (p < len && text.charCodeAt(p) !== 10) p += 1;
+              } else if (nx === 42) {
+                p += 2;
+                while (p + 1 < len && !(text.charCodeAt(p) === 42 && text.charCodeAt(p + 1) === 47)) {
+                  if (text.charCodeAt(p) === 10) nlCount += 1;
+                  p += 1;
+                }
+                p = Math.min(len, p + 2);
+              } else {
+                p += 1;
+              }
+            } else if (c === 34 || c === 39) {
+              const q = c;
+              p += 1;
+              while (p < len) {
+                const sc = text.charCodeAt(p);
+                if (sc === 92) { p += 2; continue; }
+                if (sc === 10) nlCount += 1;
+                p += 1;
+                if (sc === q || sc === 10) break;
+              }
+            } else {
+              p += 1;
+            }
+          }
+          if (d === 0) {
+            // Strip multi-line bodies always, and single-line bodies when nothing else follows on the line
+            let canStrip = nlCount > 0;
+            if (!canStrip && p - openPos > 2) {
+              let k = p + 1;
+              while (k < len && (text.charCodeAt(k) === 32 || text.charCodeAt(k) === 9 || text.charCodeAt(k) === 13)) k += 1;
+              if (k >= len || text.charCodeAt(k) === 10 || (text.charCodeAt(k) === 47 && k + 1 < len && text.charCodeAt(k + 1) === 47)) {
+                canStrip = true;
+              }
+            }
+            if (canStrip) {
+              out += text.slice(lastCopy, openPos + 1) + (nlCount > 0 ? '\n'.repeat(nlCount) : '') + '}';
+              lastCopy = p + 1;
+            }
+            pos = p + 1;
+          } else {
+            pos = len;
+          }
+          skipFnBody = false;
+          continue;
+        }
+        braceDepth += 1;
+        pos += 1;
+        continue;
+      }
+      if (ch === 125) {
+        if (braceDepth > 0) braceDepth -= 1;
+        skipFnBody = false;
+        pos += 1;
+        continue;
+      }
+      if (ch === 59) {
+        if (braceDepth === 0) skipFnBody = false;
+        pos += 1;
+        continue;
+      }
+      // Identifier / keyword
+      if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95) {
+        const start = pos;
+        pos += 1;
+        while (pos < len) {
+          const c = text.charCodeAt(pos);
+          if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95) {
+            pos += 1;
+          } else {
+            break;
+          }
+        }
+        if (braceDepth === 0) {
+          const word = text.slice(start, pos);
+          if (word === 'fn' || word === 'test' || word === 'bench') {
+            skipFnBody = true;
+          } else if (
+            word === 'struct' || word === 'enum' || word === 'extern' ||
+            word === 'impl' || word === 'type' || word === 'const' || word === 'static'
+          ) {
+            skipFnBody = false;
+          }
+        }
+        continue;
+      }
+      pos += 1;
+    }
+    if (lastCopy === 0) return text;
+    return out + text.slice(lastCopy);
+  }
+
+  function getDocRecord(u, now) {
+    if (openDocs.has(u)) {
+      const doc = openDocs.get(u);
+      if (!doc.buf) {
+        doc.buf = Buffer.from(doc.text, 'utf8');
+        doc.byteLen = doc.buf.length;
+      }
+      return {
+        isOpen: true,
+        key: `${u}#g${doc.gen}:v${doc.version}:${doc.text.length}`,
+        text: doc.text,
+        buf: doc.buf,
+        byteLen: doc.byteLen,
+        getSig() {
+          if (doc.sigText === null || doc.sigText === undefined) {
+            doc.sigText = stripBodiesPreservingLines(doc.text);
+            doc.sigBuf = Buffer.from(doc.sigText, 'utf8');
+            doc.sigByteLen = doc.sigBuf.length;
+          }
+          return { text: doc.sigText, buf: doc.sigBuf, byteLen: doc.sigByteLen };
+        },
+      };
+    }
+    const existing = fileCache.get(u);
+    if (existing && (now - existing.checkedAt) < FS_CACHE_TTL_MS) {
+      return {
+        isOpen: false,
+        key: existing.key,
+        text: existing.text,
+        buf: existing.buf,
+        byteLen: existing.byteLen,
+        getSig() {
+          if (existing.sigText === null) {
+            existing.sigText = stripBodiesPreservingLines(existing.text);
+            existing.sigBuf = Buffer.from(existing.sigText, 'utf8');
+            existing.sigByteLen = existing.sigBuf.length;
+          }
+          return { text: existing.sigText, buf: existing.sigBuf, byteLen: existing.sigByteLen };
+        },
+      };
+    }
+    const p = uriToFsPath(u);
+    if (!p) {
+      const emptyBuf = Buffer.alloc(0);
+      return {
+        isOpen: false,
+        key: `${u}#none`,
+        text: '',
+        buf: emptyBuf,
+        byteLen: 0,
+        getSig: () => ({ text: '', buf: emptyBuf, byteLen: 0 }),
+      };
+    }
+    let st;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      fileCache.delete(u);
+      const emptyBuf = Buffer.alloc(0);
+      return {
+        isOpen: false,
+        key: `${u}#missing`,
+        text: '',
+        buf: emptyBuf,
+        byteLen: 0,
+        getSig: () => ({ text: '', buf: emptyBuf, byteLen: 0 }),
+      };
+    }
+    if (existing && existing.mtimeMs === st.mtimeMs && existing.size === st.size) {
+      existing.checkedAt = now;
+      return {
+        isOpen: false,
+        key: existing.key,
+        text: existing.text,
+        buf: existing.buf,
+        byteLen: existing.byteLen,
+        getSig() {
+          if (existing.sigText === null) {
+            existing.sigText = stripBodiesPreservingLines(existing.text);
+            existing.sigBuf = Buffer.from(existing.sigText, 'utf8');
+            existing.sigByteLen = existing.sigBuf.length;
+          }
+          return { text: existing.sigText, buf: existing.sigBuf, byteLen: existing.sigByteLen };
+        },
+      };
+    }
+    let text = '';
+    try {
+      text = fs.readFileSync(p, 'utf8');
+    } catch {
+      text = '';
+    }
+    const buf = Buffer.from(text, 'utf8');
+    const cached = {
+      key: `${u}#d${st.mtimeMs}:${st.size}`,
+      text,
+      buf,
+      byteLen: buf.length,
+      sigText: null,
+      sigBuf: null,
+      sigByteLen: 0,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      checkedAt: now,
+    };
+    fileCache.set(u, cached);
+    return {
+      isOpen: false,
+      key: cached.key,
+      text: cached.text,
+      buf: cached.buf,
+      byteLen: cached.byteLen,
+      getSig() {
+        if (cached.sigText === null) {
+          cached.sigText = stripBodiesPreservingLines(cached.text);
+          cached.sigBuf = Buffer.from(cached.sigText, 'utf8');
+          cached.sigByteLen = cached.sigBuf.length;
+        }
+        return { text: cached.sigText, buf: cached.sigBuf, byteLen: cached.sigByteLen };
+      },
+    };
+  }
 
   function uriToFsPath(uri) {
     if (!uri || !uri.startsWith('file://')) return null;
@@ -542,7 +835,7 @@ export function createLanguageService(dew, notify = () => {}) {
     return fsPath ? pathToFileURL(fsPath).href : uri;
   }
 
-  function discoverProjectUris(targetUri) {
+  function discoverProjectUris(targetUri, now = Date.now()) {
     const normTarget = normalizeUri(targetUri);
     const fsPath = uriToFsPath(normTarget);
     if (!fsPath) {
@@ -550,6 +843,19 @@ export function createLanguageService(dew, notify = () => {}) {
     }
     const resolvedTarget = path.resolve(fsPath);
     const dir = path.dirname(resolvedTarget);
+
+    const cachedDir = dirCache.get(dir);
+    if (cachedDir && (now - cachedDir.scannedAt) < FS_CACHE_TTL_MS) {
+      if (cachedDir.uriSet.has(normTarget)) {
+        return cachedDir.uris;
+      }
+      // Include newly opened unsaved file in this directory
+      const uris = [...cachedDir.uris, normTarget];
+      cachedDir.uris = uris;
+      cachedDir.uriSet.add(normTarget);
+      return uris;
+    }
+
     const uris = [];
     const seen = new Set();
     const addPath = (p) => {
@@ -582,6 +888,7 @@ export function createLanguageService(dew, notify = () => {}) {
           if (includesTarget && listed.length > 0) {
             for (const p of listed) addPath(p);
             addPath(resolvedTarget);
+            dirCache.set(dir, { uris, uriSet: seen, scannedAt: now });
             return uris;
           }
         } catch {
@@ -596,21 +903,14 @@ export function createLanguageService(dew, notify = () => {}) {
       curDir = parent;
     }
 
-    // Sibling discovery for package directories (cap at MAX_DISCOVERED_FILES, preserving the first sorted siblings + warning)
+    // Sibling discovery for package directories (single readdir withFileTypes avoids N statSync calls)
     const scanDir = (d) => {
       try {
-        const diskFiles = fs
-          .readdirSync(d)
-          .filter((name) => name.endsWith('.dew') || name.endsWith('.dw'))
-          .sort()
-          .map((name) => path.join(d, name))
-          .filter((full) => {
-            try {
-              return fs.statSync(full).isFile();
-            } catch {
-              return false;
-            }
-          });
+        const entries = fs.readdirSync(d, { withFileTypes: true });
+        const diskFiles = entries
+          .filter((ent) => ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw')))
+          .map((ent) => path.join(d, ent.name))
+          .sort();
         const limit = Math.min(diskFiles.length, MAX_DISCOVERED_FILES);
         for (let i = 0; i < limit; i += 1) {
           addPath(diskFiles[i]);
@@ -637,6 +937,7 @@ export function createLanguageService(dew, notify = () => {}) {
       }
     }
     addPath(resolvedTarget);
+    dirCache.set(dir, { uris, uriSet: seen, scannedAt: now });
     return uris;
   }
 
@@ -644,8 +945,15 @@ export function createLanguageService(dew, notify = () => {}) {
   const projectCache = new Map();
   const MAX_PROJECT_CACHE = 16;
   let nextDocGen = 1;
+  let workspaceSymbolsCache = null; // { key, raw, uris, sourceBytes, builtAt }
 
   function invalidateCacheForUri(uri) {
+    const fsPath = uriToFsPath(uri);
+    if (fsPath) {
+      dirCache.delete(path.dirname(path.resolve(fsPath)));
+    }
+    fileCache.delete(uri);
+    workspaceSymbolsCache = null;
     for (const [key, entry] of projectCache.entries()) {
       if (entry.uris.includes(uri)) {
         projectCache.delete(key);
@@ -670,33 +978,70 @@ export function createLanguageService(dew, notify = () => {}) {
     }
   }
 
+  const NL_BUF = Buffer.from('\n');
+
+  function buildConcatView(records, fullIndicesSet) {
+    const parts = new Array(records.length);
+    const bufs = new Array(records.length);
+    const fileStarts = new Array(records.length);
+    const fileEnds = new Array(records.length);
+    let byteOffset = 0;
+    for (let i = 0; i < records.length; i += 1) {
+      const rec = records[i];
+      let text;
+      let buf;
+      let byteLen;
+      if (fullIndicesSet === null || fullIndicesSet.has(i)) {
+        text = rec.text;
+        buf = rec.buf;
+        byteLen = rec.byteLen;
+      } else {
+        const sig = rec.getSig();
+        text = sig.text;
+        buf = sig.buf;
+        byteLen = sig.byteLen;
+      }
+      fileStarts[i] = byteOffset;
+      fileEnds[i] = byteOffset + byteLen;
+      parts[i] = text;
+      bufs[i] = buf;
+      byteOffset += byteLen + 1;
+    }
+    const source = parts.join('\n');
+    let _sourceBytes = null;
+    return {
+      source,
+      fileStarts,
+      fileEnds,
+      get sourceBytes() {
+        if (!_sourceBytes) {
+          const chunks = new Array(bufs.length * 2 - (bufs.length > 0 ? 1 : 0));
+          for (let i = 0; i < bufs.length; i += 1) {
+            chunks[i * 2] = bufs[i];
+            if (i + 1 < bufs.length) chunks[i * 2 + 1] = NL_BUF;
+          }
+          _sourceBytes = Buffer.concat(chunks, Math.max(0, byteOffset - 1));
+        }
+        return _sourceBytes;
+      },
+    };
+  }
+
   function assembleProject(targetUri) {
+    const now = Date.now();
     const normTarget = normalizeUri(targetUri);
-    const uris = discoverProjectUris(normTarget);
+    const uris = discoverProjectUris(normTarget, now);
     let targetIndex = uris.indexOf(normTarget);
     if (targetIndex < 0) {
       uris.push(normTarget);
       targetIndex = uris.length - 1;
     }
-    const keyParts = [];
+    const records = new Array(uris.length);
+    const keyParts = new Array(uris.length);
     for (let i = 0; i < uris.length; i += 1) {
-      const u = uris[i];
-      if (openDocs.has(u)) {
-        const doc = openDocs.get(u);
-        keyParts.push(`${u}#g${doc.gen}:v${doc.version}:${doc.text.length}`);
-      } else {
-        const p = uriToFsPath(u);
-        if (p) {
-          try {
-            const st = fs.statSync(p);
-            keyParts.push(`${u}#d${st.mtimeMs}:${st.size}`);
-          } catch {
-            keyParts.push(`${u}#missing`);
-          }
-        } else {
-          keyParts.push(`${u}#none`);
-        }
-      }
+      const rec = getDocRecord(uris[i], now);
+      records[i] = rec;
+      keyParts[i] = rec.key;
     }
     const cacheKey = keyParts.join('|');
     const cached = cacheGetProject(cacheKey);
@@ -704,45 +1049,53 @@ export function createLanguageService(dew, notify = () => {}) {
       return { ...cached, targetIndex };
     }
 
-    const parts = [];
-    const fileStarts = [];
-    const fileEnds = [];
-    let byteOffset = 0;
-    for (let i = 0; i < uris.length; i += 1) {
-      const u = uris[i];
-      let text = '';
-      if (openDocs.has(u)) {
-        text = openDocs.get(u).text;
-      } else {
-        const p = uriToFsPath(u);
-        if (p && fs.existsSync(p)) {
-          try {
-            text = fs.readFileSync(p, 'utf8');
-          } catch {
-            text = '';
-          }
-        }
-      }
-      const byteLen = Buffer.byteLength(text, 'utf8');
-      fileStarts.push(byteOffset);
-      fileEnds.push(byteOffset + byteLen);
-      parts.push(text);
-      byteOffset += byteLen + 1; // +1 for '\n' separator
-    }
-    const source = parts.join('\n');
-    const sourceBytes = Buffer.from(source, 'utf8');
     const entry = {
       uris,
-      source,
-      sourceBytes,
-      fileStarts,
-      fileEnds,
+      records,
+      _fullView: null,
+      _leanViews: new Map(),
+      _singleViews: new Map(),
+      getFullView() {
+        if (!this._fullView) {
+          this._fullView = buildConcatView(this.records, null);
+        }
+        return this._fullView;
+      },
+      getLeanView(idx) {
+        let view = this._leanViews.get(idx);
+        if (!view) {
+          view = buildConcatView(this.records, new Set([idx]));
+          this._leanViews.set(idx, view);
+        }
+        return view;
+      },
+      getSingleView(idx) {
+        let view = this._singleViews.get(idx);
+        if (!view) {
+          const rec = this.records[idx];
+          view = {
+            source: rec.text,
+            sourceBytes: rec.buf,
+            fileStarts: [0],
+            fileEnds: [rec.byteLen],
+          };
+          this._singleViews.set(idx, view);
+        }
+        return view;
+      },
       cache: {
         diagnosticsRaw: null,
+        diagnosticsByFile: new Map(),
+        fileIndexByFile: new Map(),
         semanticTokensByFile: new Map(),
         docSymbolsByFile: new Map(),
         foldingRangesByFile: new Map(),
         codeLensesByFile: new Map(),
+        hoverByKey: new Map(),
+        defByKey: new Map(),
+        typeDefByKey: new Map(),
+        highlightsByKey: new Map(),
+        inlayHintsByKey: new Map(),
       },
     };
     cacheSetProject(cacheKey, entry);
@@ -754,23 +1107,13 @@ export function createLanguageService(dew, notify = () => {}) {
     return sourceBytes.subarray(start, Math.min(end, sourceBytes.length)).toString('utf8');
   }
 
-  function publishDiagnosticsFor(uri) {
-    const proj = assembleProject(uri);
-    if (proj.cache.diagnosticsRaw === null) {
-      proj.cache.diagnosticsRaw = dew.analyze_diagnostics(proj.source, proj.fileStarts, proj.fileEnds);
-    }
-    const raw = proj.cache.diagnosticsRaw;
-    const byFile = new Map();
-    for (const u of proj.uris) {
-      if (openDocs.has(u)) byFile.set(u, []);
-    }
+  function decodeDiagnosticsForFile(raw, expectedFileIdx) {
+    const out = [];
     for (let i = 0; i + 6 < raw.length; i += 7) {
-      const fidx = raw[i];
-      const u = proj.uris[fidx];
-      if (!u || !byFile.has(u)) continue;
+      if (expectedFileIdx !== null && raw[i] !== expectedFileIdx) continue;
       const codeNum = raw[i + 6];
       const [codeStr, message] = DIAGNOSTIC_MESSAGES[codeNum] || [`E${String(codeNum).padStart(3, '0')}`, 'Analysis error'];
-      byFile.get(u).push({
+      out.push({
         range: makeRange(raw[i + 1], raw[i + 2], raw[i + 3], raw[i + 4]),
         severity: raw[i + 5],
         code: codeStr,
@@ -778,22 +1121,420 @@ export function createLanguageService(dew, notify = () => {}) {
         message,
       });
     }
-    for (const [docUri, diagnostics] of byFile.entries()) {
-      notify('textDocument/publishDiagnostics', { uri: docUri, diagnostics });
+    return out;
+  }
+
+  const SCALAR_TYPE_SET = new Set([
+    'U8', 'u8', 'I8', 'i8', 'U16', 'u16', 'I16', 'i16', 'I32', 'i32', 'U32', 'u32',
+    'I64', 'i64', 'U64', 'u64', 'USize', 'usize', 'ISize', 'isize', 'F32', 'f32', 'F64', 'f64',
+    'Bool', 'bool', 'Unit', 'String', 'string', 'Array', 'Ref', 'V128', 'v128',
+    'I8x16', 'i8x16', 'U8x16', 'u8x16', 'U8x32', 'u8x32', 'I16x8', 'i16x8', 'U16x8', 'u16x8',
+    'I32x4', 'i32x4', 'U32x4', 'u32x4', 'I32x8', 'i32x8', 'U32x8', 'u32x8',
+    'I64x2', 'i64x2', 'U64x2', 'u64x2', 'U64x4', 'u64x4',
+    'F16x8', 'f16x8', 'F32x4', 'f32x4', 'F64x2', 'f64x2', 'F64x4', 'f64x4',
+  ]);
+  const PRELUDE_SET = new Set(['Option', 'Result', 'Some', 'None', 'Ok', 'Err']);
+  const HOVER_KEYWORD_SET = new Set([
+    'guard', 'unsafe', 'static', 'const', 'opaque', 'uninit', 'zeroed',
+    'recursive', 'extern', 'export', 'freestanding', 'spawn', 'join', 'match', 'while', 'for', 'test', 'bench',
+  ]);
+  const DIRECTIVE_SET = new Set(['#feature', '#locality', '#repr', '#align', '#non_zero', '#section']);
+
+  function buildLineStartsBytes(buf, start, end) {
+    const starts = [start];
+    for (let i = start; i < end; i += 1) {
+      const b = buf[i];
+      if (b === 10) {
+        starts.push(i + 1);
+      } else if (b === 13) {
+        if (i + 1 < end && buf[i + 1] === 10) i += 1;
+        starts.push(i + 1);
+      }
+    }
+    return starts;
+  }
+
+  function byteOffsetToPos(buf, lineStarts, fileEnd, targetOffset) {
+    const off = Math.min(Math.max(targetOffset, lineStarts[0]), fileEnd);
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid] <= off) lo = mid;
+      else hi = mid - 1;
+    }
+    const lineStart = lineStarts[lo];
+    // Fast ASCII check; falls back to exact UTF-16 code-unit count on non-ASCII bytes
+    let col = 0;
+    for (let p = lineStart; p < off;) {
+      const b = buf[p];
+      if (b < 128) { p += 1; col += 1; }
+      else if (b >= 194 && b <= 223) { p += 2; col += 1; }
+      else if (b >= 224 && b <= 239) { p += 3; col += 1; }
+      else if (b >= 240 && b <= 244) { p += 4; col += 2; }
+      else { p += 1; col += 1; }
+    }
+    return { line: lo, character: col };
+  }
+
+  function posToByteOffset(buf, lineStarts, fileEnd, line, targetCol) {
+    if (line < 0) return lineStarts[0];
+    if (line >= lineStarts.length) return fileEnd;
+    let p = lineStarts[line];
+    const lineEnd = line + 1 < lineStarts.length ? lineStarts[line + 1] : fileEnd;
+    let col = 0;
+    while (p < lineEnd) {
+      if (col >= targetCol) return p;
+      const b = buf[p];
+      if (b === 10 || b === 13) return p;
+      let stepB = 1;
+      let stepU = 1;
+      if (b >= 194 && b <= 223 && p + 1 < lineEnd) stepB = 2;
+      else if (b >= 224 && b <= 239 && p + 2 < lineEnd) stepB = 3;
+      else if (b >= 240 && b <= 244 && p + 3 < lineEnd) { stepB = 4; stepU = 2; }
+      if (col + stepU > targetCol) return p;
+      p += stepB;
+      col += stepU;
+    }
+    return p;
+  }
+
+  function findDocCommentBytes(buf, fileStart, declStart) {
+    let lineStart = declStart;
+    while (lineStart > fileStart && buf[lineStart - 1] !== 10 && buf[lineStart - 1] !== 13) {
+      lineStart -= 1;
+    }
+    let docStart = 0;
+    let docEnd = 0;
+    let cur = lineStart;
+    let sawDoc = false;
+    while (cur > fileStart) {
+      let prevEnd = cur;
+      if (prevEnd > fileStart && buf[prevEnd - 1] === 10) prevEnd -= 1;
+      if (prevEnd > fileStart && buf[prevEnd - 1] === 13) prevEnd -= 1;
+      let prevStart = prevEnd;
+      while (prevStart > fileStart && buf[prevStart - 1] !== 10 && buf[prevStart - 1] !== 13) {
+        prevStart -= 1;
+      }
+      let p = prevStart;
+      while (p < prevEnd && (buf[p] === 32 || buf[p] === 9)) p += 1;
+      if (p + 1 < prevEnd && buf[p] === 47 && buf[p + 1] === 47) {
+        if (!sawDoc) { docEnd = prevEnd; sawDoc = true; }
+        docStart = prevStart;
+        cur = prevStart;
+      } else if (!sawDoc && p < prevEnd && buf[p] === 35) {
+        // Skip leading #repr / #align / #feature / #locality / #section / #non_zero directive line
+        cur = prevStart;
+      } else {
+        break;
+      }
+    }
+    return sawDoc ? sliceBytes(buf, docStart, docEnd) : '';
+  }
+
+  function findDocCommentAtLine(origBuf, targetLine) {
+    if (!origBuf || origBuf.length === 0 || targetLine <= 0) return '';
+    let line = 0;
+    let pos = 0;
+    const len = origBuf.length;
+    while (pos < len && line < targetLine) {
+      const b = origBuf[pos];
+      pos += 1;
+      if (b === 10) line += 1;
+      else if (b === 13) {
+        if (pos < len && origBuf[pos] === 10) pos += 1;
+        line += 1;
+      }
+    }
+    return findDocCommentBytes(origBuf, 0, pos);
+  }
+
+  function getFileIndex(proj, fileIdx) {
+    let idx = proj.cache.fileIndexByFile.get(fileIdx);
+    if (idx) return idx;
+    const view = proj.getLeanView(fileIdx);
+    const raw = dew.analyze_file_index(view.source, view.fileStarts, view.fileEnds, fileIdx);
+    const diagCount = raw[0] || 0;
+    const declCount = raw[1] || 0;
+    const bindCount = raw[2] || 0;
+    const refCount = raw[3] || 0;
+
+    const diagOff = 5;
+    const declOff = diagOff + diagCount * 7;
+    const bindOff = declOff + declCount * 10;
+    const refOff = bindOff + bindCount * 10;
+
+    const diagnostics = [];
+    for (let i = 0; i < diagCount; i += 1) {
+      const b = diagOff + i * 7;
+      const codeNum = raw[b + 6];
+      const [codeStr, message] = DIAGNOSTIC_MESSAGES[codeNum] || [`E${String(codeNum).padStart(3, '0')}`, 'Analysis error'];
+      diagnostics.push({
+        range: makeRange(raw[b + 1], raw[b + 2], raw[b + 3], raw[b + 4]),
+        severity: raw[b + 5],
+        code: codeStr,
+        source: 'dewdrop',
+        message,
+      });
+    }
+
+    // Build sorted ref intervals for O(log R) lookup at any cursor position
+    const refs = new Array(refCount);
+    for (let i = 0; i < refCount; i += 1) {
+      const b = refOff + i * 7;
+      refs[i] = {
+        s: raw[b + 1],
+        e: raw[b + 2],
+        role: raw[b + 3],
+        td: raw[b + 4],
+        tb: raw[b + 5],
+        parent: raw[b + 6],
+      };
+    }
+    refs.sort((a, b) => a.s - b.s || a.e - b.e);
+
+    const lineStartsCache = new Map();
+    function getLineStarts(fidx) {
+      let ls = lineStartsCache.get(fidx);
+      if (!ls) {
+        ls = buildLineStartsBytes(view.sourceBytes, view.fileStarts[fidx], view.fileEnds[fidx]);
+        lineStartsCache.set(fidx, ls);
+      }
+      return ls;
+    }
+
+    const topDeclCache = new Map();
+    function findTopDeclByName(name) {
+      if (!name) return 0;
+      if (topDeclCache.has(name)) return topDeclCache.get(name);
+      const buf = view.sourceBytes;
+      const nlen = Buffer.byteLength(name, 'utf8');
+      const b0 = name.charCodeAt(0);
+      let found = 0;
+      for (let i = 0; i < declCount; i += 1) {
+        const b = declOff + i * 10;
+        const k = raw[b + 1];
+        if ((k >= 1 && k <= 5) || k === 10 || k === 11) {
+          const ns = raw[b + 2];
+          const ne = raw[b + 3];
+          if (ne - ns === nlen && (b0 >= 128 || buf[ns] === b0)) {
+            if (sliceBytes(buf, ns, ne) === name) {
+              found = i + 1;
+              break;
+            }
+          }
+        }
+      }
+      topDeclCache.set(name, found);
+      return found;
+    }
+
+    function resolveTypeNameToDecl(typeText) {
+      let clean = typeText.trim();
+      const refM = /^Ref\s*<\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(clean);
+      const baseName = refM ? refM[1] : (/^([A-Za-z_][A-Za-z0-9_]*)/.exec(clean)?.[1] || '');
+      if (!baseName) return 0;
+      let d1 = findTopDeclByName(baseName);
+      for (let hops = 0; d1 > 0 && hops < 4; hops += 1) {
+        const db = declOff + (d1 - 1) * 10;
+        if (raw[db + 1] !== 4) break; // not type alias
+        const sig = sliceBytes(view.sourceBytes, raw[db + 4], raw[db + 5]);
+        const eqIdx = sig.indexOf('=');
+        if (eqIdx < 0) break;
+        const rhs = sig.slice(eqIdx + 1).trim();
+        const rRef = /^Ref\s*<\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs);
+        const rName = rRef ? rRef[1] : (/^([A-Za-z_][A-Za-z0-9_]*)/.exec(rhs)?.[1] || '');
+        const nextD = rName ? findTopDeclByName(rName) : 0;
+        if (!nextD || nextD === d1) break;
+        d1 = nextD;
+      }
+      return d1;
+    }
+
+    function findRefAt(off) {
+      // Binary search for strict interior [s, e) first, fallback to end boundary off === e
+      let lo = 0;
+      let hi = refs.length - 1;
+      let upper = refs.length;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (refs[mid].s <= off) lo = mid + 1;
+        else { upper = mid; hi = mid - 1; }
+      }
+      let endHit = null;
+      for (let i = upper - 1; i >= 0; i -= 1) {
+        const r = refs[i];
+        if (r.e < off) {
+          if (off - r.s > 256) break;
+          continue;
+        }
+        if (off >= r.s && off < r.e) return r;
+        if (off === r.e && !endHit) endHit = r;
+      }
+      return endHit;
+    }
+
+    idx = {
+      fileIdx,
+      view,
+      raw,
+      diagnostics,
+      declOff,
+      declCount,
+      bindOff,
+      bindCount,
+      refs,
+      getLineStarts,
+      findRefAt,
+      findTopDeclByName,
+      resolveTypeNameToDecl,
+      posToOffset(line, col) {
+        return posToByteOffset(view.sourceBytes, getLineStarts(fileIdx), view.fileEnds[fileIdx], line, col);
+      },
+      offsetToRange(fidx, s, e) {
+        const ls = getLineStarts(fidx);
+        const fe = view.fileEnds[fidx];
+        return {
+          start: byteOffsetToPos(view.sourceBytes, ls, fe, s),
+          end: byteOffsetToPos(view.sourceBytes, ls, fe, e),
+        };
+      },
+    };
+    proj.cache.fileIndexByFile.set(fileIdx, idx);
+    proj.cache.diagnosticsByFile.set(fileIdx, diagnostics);
+    return idx;
+  }
+
+  function publishDiagnosticsFor(uri, onlyTarget = false) {
+    const proj = assembleProject(uri);
+    const hasIndex = typeof dew.analyze_file_index === 'function';
+    if (hasIndex) {
+      if (onlyTarget) {
+        const idx = getFileIndex(proj, proj.targetIndex);
+        notify('textDocument/publishDiagnostics', { uri: proj.uris[proj.targetIndex], diagnostics: idx.diagnostics });
+        return;
+      }
+      for (let i = 0; i < proj.uris.length; i += 1) {
+        const docUri = proj.uris[i];
+        if (!openDocs.has(docUri)) continue;
+        const idx = getFileIndex(proj, i);
+        notify('textDocument/publishDiagnostics', { uri: docUri, diagnostics: idx.diagnostics });
+      }
+      return;
+    }
+    const full = proj.getFullView();
+    if (proj.cache.diagnosticsRaw === null) {
+      proj.cache.diagnosticsRaw = dew.analyze_diagnostics(full.source, full.fileStarts, full.fileEnds);
+    }
+    const raw = proj.cache.diagnosticsRaw;
+    for (let i = 0; i < proj.uris.length; i += 1) {
+      const docUri = proj.uris[i];
+      if (!openDocs.has(docUri)) continue;
+      notify('textDocument/publishDiagnostics', { uri: docUri, diagnostics: decodeDiagnosticsForFile(raw, i) });
     }
   }
 
   function handleHover(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const res = dew.query_hover(proj.source, proj.fileStarts, proj.fileEnds, {
+    const key = `${proj.targetIndex}:${params.position.line}:${params.position.character}`;
+    if (proj.cache.hoverByKey.has(key)) return proj.cache.hoverByKey.get(key);
+    if (typeof dew.analyze_file_index === 'function') {
+      const idx = getFileIndex(proj, proj.targetIndex);
+      const off = idx.posToOffset(params.position.line, params.position.character);
+      const buf = idx.view.sourceBytes;
+      const fsOff = idx.view.fileStarts[proj.targetIndex];
+      const feOff = idx.view.fileEnds[proj.targetIndex];
+      const r = idx.findRefAt(off);
+      let result = null;
+      if (r && (r.tb > 0 || r.td > 0)) {
+        const range = idx.offsetToRange(proj.targetIndex, r.s, r.e);
+        if (r.tb > 0 && r.tb <= idx.bindCount) {
+          const bb = idx.bindOff + (r.tb - 1) * 10;
+          const bkind = idx.raw[bb + 7];
+          const name = sliceBytes(buf, idx.raw[bb + 5], idx.raw[bb + 6]);
+          const sig = sliceBytes(buf, idx.raw[bb + 8], idx.raw[bb + 9]);
+          const prefix =
+            bkind === 1 ? '(parameter) '
+              : bkind === 3 ? 'var '
+                : bkind === 4 ? '(task) let '
+                  : bkind === 6 ? '(type param) '
+                    : 'let ';
+          const codeBlock = sig ? `${prefix}${name}: ${sig}` : `${prefix}${name}`;
+          result = { contents: { kind: 'markdown', value: `\`\`\`dew\n${codeBlock}\n\`\`\`` }, range };
+        } else if (r.td > 0 && r.td <= idx.declCount) {
+          const db = idx.declOff + (r.td - 1) * 10;
+          const df = idx.raw[db];
+          const name = sliceBytes(buf, idx.raw[db + 2], idx.raw[db + 3]);
+          const sig = sliceBytes(buf, idx.raw[db + 4], idx.raw[db + 5]);
+          let rawDoc = '';
+          if (df === proj.targetIndex) {
+            rawDoc = findDocCommentBytes(buf, idx.view.fileStarts[df], idx.raw[db + 4]);
+          } else if (df < proj.records.length) {
+            const declLine = byteOffsetToPos(buf, idx.getLineStarts(df), idx.view.fileEnds[df], idx.raw[db + 4]).line;
+            rawDoc = findDocCommentAtLine(proj.records[df].buf, declLine);
+          }
+          const doc = cleanDocComment(rawDoc);
+          const parts = [`\`\`\`dew\n${sig || name}\n\`\`\``];
+          if (doc) parts.push(doc);
+          result = { contents: { kind: 'markdown', value: parts.join('\n\n') }, range };
+        }
+      } else {
+        // Check keyword / builtin / scalar type / prelude / #directive under cursor in O(1)
+        let ws = off;
+        let we = off;
+        const isWordB = (b) => (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b === 95;
+        while (ws > fsOff && isWordB(buf[ws - 1])) ws -= 1;
+        while (we < feOff && isWordB(buf[we])) we += 1;
+        if (ws > fsOff && buf[ws - 1] === 35) ws -= 1; // #directive
+        if (we > ws) {
+          const tok = sliceBytes(buf, ws, we);
+          let codeBlock = '';
+          let extraDoc = '';
+          if (DIRECTIVE_SET.has(tok)) {
+            codeBlock = `directive ${tok}`;
+            extraDoc = BUILTIN_DOCS[tok] || '';
+          } else if (SCALAR_TYPE_SET.has(tok)) {
+            codeBlock = `type ${tok}`;
+            extraDoc = BUILTIN_DOCS[tok] || '';
+          } else if (PRELUDE_SET.has(tok)) {
+            codeBlock = (tok === 'Option' || tok === 'Result') ? `prelude enum ${tok}` : `prelude variant ${tok}`;
+            extraDoc = BUILTIN_DOCS[tok] || '';
+          } else if (BUILTIN_SIGNATURES[tok] || BUILTIN_DOCS[tok]) {
+            if (HOVER_KEYWORD_SET.has(tok)) {
+              codeBlock = `keyword ${tok}`;
+            } else {
+              codeBlock = BUILTIN_SIGNATURES[tok] || `builtin fn ${tok}`;
+            }
+            extraDoc = BUILTIN_DOCS[tok] || '';
+          } else if (HOVER_KEYWORD_SET.has(tok)) {
+            codeBlock = `keyword ${tok}`;
+          }
+          if (codeBlock) {
+            const parts = [`\`\`\`dew\n${codeBlock}\n\`\`\``];
+            if (extraDoc) parts.push(extraDoc);
+            result = {
+              contents: { kind: 'markdown', value: parts.join('\n\n') },
+              range: idx.offsetToRange(proj.targetIndex, ws, we),
+            };
+          }
+        }
+      }
+      proj.cache.hoverByKey.set(key, result);
+      return result;
+    }
+    const view = proj.getLeanView(proj.targetIndex);
+    const res = dew.query_hover(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: params.position.line,
       col: params.position.character,
     });
-    if (!res.found) return null;
-    const name = sliceBytes(proj.sourceBytes, res.name_start, res.name_end);
-    const sig = sliceBytes(proj.sourceBytes, res.sig_start, res.sig_end);
-    const doc = cleanDocComment(sliceBytes(proj.sourceBytes, res.doc_start, res.doc_end));
+    if (!res.found) {
+      proj.cache.hoverByKey.set(key, null);
+      return null;
+    }
+    const name = sliceBytes(view.sourceBytes, res.name_start, res.name_end);
+    const sig = sliceBytes(view.sourceBytes, res.sig_start, res.sig_end);
+    const doc = cleanDocComment(sliceBytes(view.sourceBytes, res.doc_start, res.doc_end));
 
     let codeBlock = sig || name;
     let extraDoc = doc;
@@ -821,33 +1562,64 @@ export function createLanguageService(dew, notify = () => {}) {
 
     const parts = [`\`\`\`dew\n${codeBlock}\n\`\`\``];
     if (extraDoc) parts.push(extraDoc);
-    return {
+    const result = {
       contents: { kind: 'markdown', value: parts.join('\n\n') },
       range: makeRange(res.range_start_line, res.range_start_col, res.range_end_line, res.range_end_col),
     };
+    proj.cache.hoverByKey.set(key, result);
+    return result;
   }
 
   function handleDefinition(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const res = dew.query_definition(proj.source, proj.fileStarts, proj.fileEnds, {
+    const key = `${proj.targetIndex}:${params.position.line}:${params.position.character}`;
+    if (proj.cache.defByKey.has(key)) return proj.cache.defByKey.get(key);
+    if (typeof dew.analyze_file_index === 'function') {
+      const idx = getFileIndex(proj, proj.targetIndex);
+      const off = idx.posToOffset(params.position.line, params.position.character);
+      const r = idx.findRefAt(off);
+      let out = null;
+      if (r) {
+        if (r.tb > 0 && r.tb <= idx.bindCount) {
+          const bb = idx.bindOff + (r.tb - 1) * 10;
+          const ownerD = idx.raw[bb];
+          const df = ownerD < idx.declCount ? idx.raw[idx.declOff + ownerD * 10] : proj.targetIndex;
+          out = { uri: proj.uris[df], range: idx.offsetToRange(df, idx.raw[bb + 5], idx.raw[bb + 6]) };
+        } else if (r.td > 0 && r.td <= idx.declCount) {
+          const db = idx.declOff + (r.td - 1) * 10;
+          const df = idx.raw[db];
+          if (df < proj.uris.length) {
+            out = { uri: proj.uris[df], range: idx.offsetToRange(df, idx.raw[db + 2], idx.raw[db + 3]) };
+          }
+        }
+      }
+      proj.cache.defByKey.set(key, out);
+      return out;
+    }
+    const view = proj.getLeanView(proj.targetIndex);
+    const res = dew.query_definition(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: params.position.line,
       col: params.position.character,
     });
-    if (!res.found || res.file_idx >= proj.uris.length) return null;
-    return {
-      uri: proj.uris[res.file_idx],
-      range: makeRange(res.start_line, res.start_col, res.end_line, res.end_col),
-    };
+    const out = (!res.found || res.file_idx >= proj.uris.length)
+      ? null
+      : {
+          uri: proj.uris[res.file_idx],
+          range: makeRange(res.start_line, res.start_col, res.end_line, res.end_col),
+        };
+    proj.cache.defByKey.set(key, out);
+    return out;
   }
 
   function handleReferences(params) {
     const proj = assembleProject(params.textDocument.uri);
+    const view = proj.getFullView();
     const includeDecl = params.context?.includeDeclaration !== false;
     const raw = dew.query_references(
-      proj.source,
-      proj.fileStarts,
-      proj.fileEnds,
+      view.source,
+      view.fileStarts,
+      view.fileEnds,
       {
         file_idx: proj.targetIndex,
         line: params.position.line,
@@ -869,17 +1641,259 @@ export function createLanguageService(dew, notify = () => {}) {
   }
 
   function extractPrefixAt(proj, pos) {
-    const docText = sliceBytes(proj.sourceBytes, proj.fileStarts[proj.targetIndex], proj.fileEnds[proj.targetIndex]);
+    const docText = proj.records[proj.targetIndex].text;
     const off = utf16PositionToOffset(docText, pos);
     let s = off;
     while (s > 0 && /[A-Za-z0-9_]/.test(docText[s - 1])) s -= 1;
     return docText.slice(s, off).toLowerCase();
   }
 
+  function isWordByte(b) {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b === 95;
+  }
+
   function handleCompletion(params) {
     const proj = assembleProject(params.textDocument.uri);
     const prefixLower = extractPrefixAt(proj, params.position);
-    const raw = dew.query_completions(proj.source, proj.fileStarts, proj.fileEnds, {
+
+    if (typeof dew.analyze_file_index === 'function') {
+      const idx = getFileIndex(proj, proj.targetIndex);
+      const buf = idx.view.sourceBytes;
+      const fsOff = idx.view.fileStarts[proj.targetIndex];
+      const off = idx.posToOffset(params.position.line, params.position.character);
+      let ws = off;
+      while (ws > fsOff && isWordByte(buf[ws - 1])) ws -= 1;
+      let p = ws;
+      while (p > fsOff && (buf[p - 1] === 32 || buf[p - 1] === 9)) p -= 1;
+
+      const items = [];
+      const seen = new Set();
+      const pushItem = (label, lspKind, detail, sortTier, docText) => {
+        if (!label || seen.has(label)) return;
+        if (prefixLower && !label.toLowerCase().startsWith(prefixLower)) return;
+        seen.add(label);
+        const item = { label, kind: lspKind, sortText: `${sortTier}${label}` };
+        if (detail) item.detail = detail;
+        if (docText) item.documentation = { kind: 'markdown', value: docText };
+        items.push(item);
+      };
+
+      // Case 1: `#directive` completion
+      if (ws > fsOff && buf[ws - 1] === 35) {
+        for (let bid = 120; bid <= 125; bid += 1) {
+          const entry = BUILTIN_COMPLETIONS[bid];
+          if (entry) pushItem(entry[0], entry[1], entry[2], '0_', BUILTIN_DOCS[`#${entry[0]}`]);
+        }
+        return items;
+      }
+
+      // Case 2: `Enum::` variant completion
+      if (p >= fsOff + 2 && buf[p - 1] === 58 && buf[p - 2] === 58) {
+        let qEnd = p - 2;
+        while (qEnd > fsOff && (buf[qEnd - 1] === 32 || buf[qEnd - 1] === 9)) qEnd -= 1;
+        let qStart = qEnd;
+        while (qStart > fsOff && isWordByte(buf[qStart - 1])) qStart -= 1;
+        if (qEnd > qStart) {
+          const qName = sliceBytes(buf, qStart, qEnd);
+          if (qName === 'Option') {
+            for (const bid of [110, 111]) {
+              const e = BUILTIN_COMPLETIONS[bid];
+              pushItem(e[0], e[1], e[2], '0_', BUILTIN_DOCS[e[0]]);
+            }
+            return items;
+          }
+          if (qName === 'Result') {
+            for (const bid of [112, 113]) {
+              const e = BUILTIN_COMPLETIONS[bid];
+              pushItem(e[0], e[1], e[2], '0_', BUILTIN_DOCS[e[0]]);
+            }
+            return items;
+          }
+          const d1 = idx.findTopDeclByName(qName);
+          if (d1 > 0) {
+            for (let i = 0; i < idx.declCount; i += 1) {
+              const db = idx.declOff + i * 10;
+              if (idx.raw[db + 1] === 8 && idx.raw[db + 9] === d1) {
+                const nm = sliceBytes(buf, idx.raw[db + 2], idx.raw[db + 3]);
+                const sig = sliceBytes(buf, idx.raw[db + 4], idx.raw[db + 5]);
+                pushItem(nm, declKindToCompletionKind(8), sig, '0_');
+              }
+            }
+            return items;
+          }
+        }
+      }
+
+      // Case 3: `expr.` member completion (fast-path simple `ident.`, fallback to Wasm for chained exprs)
+      if (p > fsOff && buf[p - 1] === 46) {
+        let rEnd = p - 1;
+        while (rEnd > fsOff && (buf[rEnd - 1] === 32 || buf[rEnd - 1] === 9)) rEnd -= 1;
+        let rStart = rEnd;
+        while (rStart > fsOff && isWordByte(buf[rStart - 1])) rStart -= 1;
+        let beforeRecv = rStart;
+        while (beforeRecv > fsOff && (buf[beforeRecv - 1] === 32 || buf[beforeRecv - 1] === 9)) beforeRecv -= 1;
+        const isSimpleIdent = rEnd > rStart && (beforeRecv === fsOff || (buf[beforeRecv - 1] !== 46 && buf[beforeRecv - 1] !== 41 && buf[beforeRecv - 1] !== 93));
+        if (isSimpleIdent) {
+          const recvName = sliceBytes(buf, rStart, rEnd);
+          let typeText = '';
+          // Resolve local binding in scope
+          let bestScopeSpan = 0xffffffff;
+          for (let i = 0; i < idx.bindCount; i += 1) {
+            const bb = idx.bindOff + i * 10;
+            const ss = idx.raw[bb + 3];
+            const se = idx.raw[bb + 4];
+            if (rStart >= ss && rStart <= se) {
+              const ns = idx.raw[bb + 5];
+              const ne = idx.raw[bb + 6];
+              if (ne - ns === rEnd - rStart && buf[ns] === buf[rStart] && sliceBytes(buf, ns, ne) === recvName) {
+                if (se - ss <= bestScopeSpan) {
+                  bestScopeSpan = se - ss;
+                  typeText = sliceBytes(buf, idx.raw[bb + 8], idx.raw[bb + 9]);
+                }
+              }
+            }
+          }
+          if (!typeText) {
+            const gd = idx.findTopDeclByName(recvName);
+            if (gd > 0) {
+              const gdb = idx.declOff + (gd - 1) * 10;
+              const dk = idx.raw[gdb + 1];
+              if (dk === 10 || dk === 11) {
+                const sig = sliceBytes(buf, idx.raw[gdb + 4], idx.raw[gdb + 5]);
+                const ci = sig.indexOf(':');
+                if (ci >= 0) typeText = sig.slice(ci + 1).trim();
+              }
+            }
+          }
+          if (typeText) {
+            const ownerD1 = idx.resolveTypeNameToDecl(typeText);
+            if (ownerD1 > 0) {
+              for (let i = 0; i < idx.declCount; i += 1) {
+                const db = idx.declOff + i * 10;
+                if (idx.raw[db + 1] === 7 && idx.raw[db + 9] === ownerD1) {
+                  const nm = sliceBytes(buf, idx.raw[db + 2], idx.raw[db + 3]);
+                  const sig = sliceBytes(buf, idx.raw[db + 4], idx.raw[db + 5]);
+                  pushItem(nm, declKindToCompletionKind(7), sig, '0_');
+                }
+              }
+            }
+            if (/\bArray\s*</.test(typeText)) {
+              for (const bid of [101, 102]) {
+                const e = BUILTIN_COMPLETIONS[bid];
+                pushItem(e[0], e[1], e[2], '0_', BUILTIN_DOCS[e[0]]);
+              }
+            } else if (/\bString\b|\bstring\b/.test(typeText)) {
+              const e = BUILTIN_COMPLETIONS[101];
+              pushItem(e[0], e[1], e[2], '0_', BUILTIN_DOCS[e[0]]);
+            }
+            return items;
+          }
+          // Fall through to Wasm if type couldn't be resolved simply
+        }
+      } else {
+        // Case 3b: Struct literal field completion inside `StructName::{ field: val; <cursor> }`
+        let scanP = ws;
+        let bDepth = 0;
+        let sawColonBeforeSemi = false;
+        let litOpen = -1;
+        while (scanP > fsOff) {
+          scanP -= 1;
+          const c = buf[scanP];
+          if (c === 125) bDepth += 1;
+          else if (c === 123) {
+            if (bDepth === 0) { litOpen = scanP; break; }
+            bDepth -= 1;
+          } else if (bDepth === 0 && c === 58) {
+            sawColonBeforeSemi = true;
+          } else if (bDepth === 0 && c === 59) {
+            sawColonBeforeSemi = false;
+          }
+        }
+        if (litOpen >= fsOff + 2 && !sawColonBeforeSemi) {
+          let lp = litOpen;
+          while (lp > fsOff && (buf[lp - 1] === 32 || buf[lp - 1] === 9 || buf[lp - 1] === 10 || buf[lp - 1] === 13)) lp -= 1;
+          if (lp >= fsOff + 2 && buf[lp - 1] === 58 && buf[lp - 2] === 58) {
+            lp -= 2;
+            while (lp > fsOff && (buf[lp - 1] === 32 || buf[lp - 1] === 9)) lp -= 1;
+            if (lp > fsOff && buf[lp - 1] === 62) {
+              let g = lp - 1; let gd = 1;
+              while (g > fsOff && gd > 0) { g -= 1; if (buf[g] === 62) gd += 1; else if (buf[g] === 60) gd -= 1; }
+              if (gd === 0) {
+                lp = g;
+                while (lp > fsOff && (buf[lp - 1] === 32 || buf[lp - 1] === 9)) lp -= 1;
+                if (lp >= fsOff + 2 && buf[lp - 1] === 58 && buf[lp - 2] === 58) lp -= 2;
+              }
+            }
+            while (lp > fsOff && (buf[lp - 1] === 32 || buf[lp - 1] === 9)) lp -= 1;
+            const sEnd = lp;
+            while (lp > fsOff && isWordByte(buf[lp - 1])) lp -= 1;
+            if (sEnd > lp) {
+              const sName = sliceBytes(buf, lp, sEnd);
+              const sd1 = idx.findTopDeclByName(sName);
+              if (sd1 > 0) {
+                for (let i = 0; i < idx.declCount; i += 1) {
+                  const db = idx.declOff + i * 10;
+                  if (idx.raw[db + 1] === 7 && idx.raw[db + 9] === sd1) {
+                    const nm = sliceBytes(buf, idx.raw[db + 2], idx.raw[db + 3]);
+                    const sig = sliceBytes(buf, idx.raw[db + 4], idx.raw[db + 5]);
+                    pushItem(nm, declKindToCompletionKind(7), sig, '0_');
+                  }
+                }
+                if (items.length > 0) return items;
+              }
+            }
+          }
+        }
+
+        // Case 4: General identifier completion (in-scope bindings + top-level decls + builtins/keywords)
+        // Find enclosing fn/test decl to filter local bindings
+        let encDecl = -1;
+        for (let i = 0; i < idx.declCount; i += 1) {
+          const db = idx.declOff + i * 10;
+          if (idx.raw[db] === proj.targetIndex) {
+            const k = idx.raw[db + 1];
+            if ((k === 1 || k === 6) && off >= idx.raw[db + 4] && off <= idx.raw[db + 7]) {
+              encDecl = i;
+              break;
+            }
+          }
+        }
+        if (encDecl >= 0) {
+          for (let i = 0; i < idx.bindCount; i += 1) {
+            const bb = idx.bindOff + i * 10;
+            if (idx.raw[bb] === encDecl && off >= idx.raw[bb + 3] && off <= idx.raw[bb + 4]) {
+              const ns = idx.raw[bb + 5];
+              const ne = idx.raw[bb + 6];
+              if (prefixLower && ne > ns && ((buf[ns] | 32) !== prefixLower.charCodeAt(0))) continue;
+              const nm = sliceBytes(buf, ns, ne);
+              const ty = sliceBytes(buf, idx.raw[bb + 8], idx.raw[bb + 9]) || undefined;
+              pushItem(nm, declKindToCompletionKind(20 + idx.raw[bb + 7]), ty, '0_');
+            }
+          }
+        }
+        for (let i = 0; i < idx.declCount; i += 1) {
+          const db = idx.declOff + i * 10;
+          const k = idx.raw[db + 1];
+          if ((k >= 1 && k <= 5) || k === 10 || k === 11) {
+            const ns = idx.raw[db + 2];
+            const ne = idx.raw[db + 3];
+            if (prefixLower && ne > ns && ((buf[ns] | 32) !== prefixLower.charCodeAt(0))) continue;
+            const nm = sliceBytes(buf, ns, ne);
+            const sig = sliceBytes(buf, idx.raw[db + 4], idx.raw[db + 5]) || undefined;
+            pushItem(nm, declKindToCompletionKind(k), sig, '1_');
+          }
+        }
+        for (let bid = 1; bid <= 98; bid += 1) {
+          const entry = BUILTIN_COMPLETIONS[bid];
+          if (!entry) continue;
+          pushItem(entry[0], entry[1], entry[2], '2_', BUILTIN_DOCS[entry[0]]);
+        }
+        return items;
+      }
+    }
+
+    const view = proj.getLeanView(proj.targetIndex);
+    const raw = dew.query_completions(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: params.position.line,
       col: params.position.character,
@@ -902,8 +1916,8 @@ export function createLanguageService(dew, notify = () => {}) {
         sortTier = (bid >= 101 && bid <= 125) ? '0_' : '2_';
         docText = BUILTIN_DOCS[label] || BUILTIN_DOCS[`#${label}`];
       } else {
-        label = sliceBytes(proj.sourceBytes, raw[i + 1], raw[i + 2]);
-        detail = sliceBytes(proj.sourceBytes, raw[i + 3], raw[i + 4]) || undefined;
+        label = sliceBytes(view.sourceBytes, raw[i + 1], raw[i + 2]);
+        detail = sliceBytes(view.sourceBytes, raw[i + 3], raw[i + 4]) || undefined;
         lspKind = declKindToCompletionKind(kind);
         if (kind === 7 || kind === 8 || kind >= 20) sortTier = '0_';
       }
@@ -919,18 +1933,16 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleDocumentSymbol(params) {
     const proj = assembleProject(params.textDocument.uri);
-    let raw = proj.cache.docSymbolsByFile.get(proj.targetIndex);
-    if (!raw) {
-      raw = dew.query_document_symbols(proj.source, proj.fileStarts, proj.fileEnds, proj.targetIndex);
-      proj.cache.docSymbolsByFile.set(proj.targetIndex, raw);
-    }
-    // Note: parent_decl_1based references global decl indices; match child to most recent container whose range encloses it.
+    let cached = proj.cache.docSymbolsByFile.get(proj.targetIndex);
+    if (cached) return cached;
+    const single = proj.getSingleView(proj.targetIndex);
+    const raw = dew.query_document_symbols(single.source, single.fileStarts, single.fileEnds, 0);
     const roots = [];
     const containers = [];
     for (let i = 0; i + 11 < raw.length; i += 12) {
       const kind = raw[i];
       const parentOne = raw[i + 1];
-      const name = sliceBytes(proj.sourceBytes, raw[i + 2], raw[i + 3]) || '<unnamed>';
+      const name = sliceBytes(single.sourceBytes, raw[i + 2], raw[i + 3]) || '<unnamed>';
       const range = makeRange(raw[i + 4], raw[i + 5], raw[i + 6], raw[i + 7]);
       const selectionRange = makeRange(raw[i + 8], raw[i + 9], raw[i + 10], raw[i + 11]);
       const sym = {
@@ -950,19 +1962,115 @@ export function createLanguageService(dew, notify = () => {}) {
         }
       }
     }
+    proj.cache.docSymbolsByFile.set(proj.targetIndex, roots);
     return roots;
   }
 
   function handleSignatureHelp(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const res = dew.query_signature_help(proj.source, proj.fileStarts, proj.fileEnds, {
+    if (typeof dew.analyze_file_index === 'function') {
+      const idx = getFileIndex(proj, proj.targetIndex);
+      const buf = idx.view.sourceBytes;
+      const fsOff = idx.view.fileStarts[proj.targetIndex];
+      const off = idx.posToOffset(params.position.line, params.position.character);
+      // Scan backward for enclosing unmatched '(' while counting commas at depth 0
+      let p = off;
+      let pDepth = 0;
+      let bDepth = 0;
+      let cDepth = 0;
+      let activeParam = 0;
+      let openPos = -1;
+      while (p > fsOff) {
+        p -= 1;
+        const c = buf[p];
+        if (c === 34 || c === 39) {
+          const q = c;
+          while (p > fsOff) {
+            p -= 1;
+            if (buf[p] === q && (p === fsOff || buf[p - 1] !== 92)) break;
+          }
+          continue;
+        }
+        if (c === 41) pDepth += 1;
+        else if (c === 40) {
+          if (pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            openPos = p;
+            break;
+          }
+          if (pDepth > 0) pDepth -= 1;
+        } else if (c === 93) bDepth += 1;
+        else if (c === 91) { if (bDepth > 0) bDepth -= 1; }
+        else if (c === 125) cDepth += 1;
+        else if (c === 123) {
+          if (cDepth === 0) break;
+          cDepth -= 1;
+        } else if (c === 59 && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+          break;
+        } else if (c === 44 && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+          activeParam += 1;
+        }
+      }
+      if (openPos < 0) return null;
+      let endId = openPos;
+      while (endId > fsOff && (buf[endId - 1] === 32 || buf[endId - 1] === 9 || buf[endId - 1] === 10 || buf[endId - 1] === 13)) endId -= 1;
+      // Skip optional turbofish `::<...>` or `<...>`
+      if (endId > fsOff && buf[endId - 1] === 62) {
+        let g = endId - 1;
+        let gd = 1;
+        while (g > fsOff && gd > 0) {
+          g -= 1;
+          if (buf[g] === 62) gd += 1;
+          else if (buf[g] === 60) gd -= 1;
+        }
+        if (gd === 0) {
+          endId = g;
+          while (endId > fsOff && (buf[endId - 1] === 32 || buf[endId - 1] === 9)) endId -= 1;
+          if (endId >= fsOff + 2 && buf[endId - 1] === 58 && buf[endId - 2] === 58) {
+            endId -= 2;
+            while (endId > fsOff && (buf[endId - 1] === 32 || buf[endId - 1] === 9)) endId -= 1;
+          }
+        }
+      }
+      let startId = endId;
+      while (startId > fsOff && isWordByte(buf[startId - 1])) startId -= 1;
+      if (endId <= startId) return null;
+      const callee = sliceBytes(buf, startId, endId);
+      let label = '';
+      let docStr = '';
+      const d1 = idx.findTopDeclByName(callee);
+      if (d1 > 0) {
+        const db = idx.declOff + (d1 - 1) * 10;
+        const dk = idx.raw[db + 1];
+        if (dk === 1 || dk === 5) {
+          label = sliceBytes(buf, idx.raw[db + 4], idx.raw[db + 5]);
+        }
+      }
+      if (!label) {
+        label = BUILTIN_SIGNATURES[callee] || '';
+        docStr = BUILTIN_DOCS[callee] || '';
+      }
+      if (!label) return null;
+      const paramLabels = splitSignatureParams(label);
+      const sigInfo = {
+        label,
+        parameters: paramLabels.map((pl) => ({ label: pl })),
+      };
+      if (docStr) sigInfo.documentation = { kind: 'markdown', value: docStr };
+      return {
+        signatures: [sigInfo],
+        activeSignature: 0,
+        activeParameter: Math.min(activeParam, Math.max(0, paramLabels.length - 1)),
+      };
+    }
+    const view = proj.getLeanView(proj.targetIndex);
+    const res = dew.query_signature_help(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: params.position.line,
       col: params.position.character,
     });
     if (!res.found) return null;
-    const name = sliceBytes(proj.sourceBytes, res.name_start, res.name_end);
-    let label = sliceBytes(proj.sourceBytes, res.sig_start, res.sig_end);
+    const name = sliceBytes(view.sourceBytes, res.name_start, res.name_end);
+    let label = sliceBytes(view.sourceBytes, res.sig_start, res.sig_end);
     let docStr = '';
     if (!label && name) {
       label = BUILTIN_SIGNATURES[name] || '';
@@ -986,21 +2094,87 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleTypeDefinition(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const res = dew.query_type_definition(proj.source, proj.fileStarts, proj.fileEnds, {
+    const key = `${proj.targetIndex}:${params.position.line}:${params.position.character}`;
+    if (proj.cache.typeDefByKey.has(key)) return proj.cache.typeDefByKey.get(key);
+    if (typeof dew.analyze_file_index === 'function') {
+      const idx = getFileIndex(proj, proj.targetIndex);
+      const off = idx.posToOffset(params.position.line, params.position.character);
+      const r = idx.findRefAt(off);
+      let targetD1 = 0;
+      if (r) {
+        if (r.tb > 0 && r.tb <= idx.bindCount) {
+          const bb = idx.bindOff + (r.tb - 1) * 10;
+          const tyText = sliceBytes(idx.view.sourceBytes, idx.raw[bb + 8], idx.raw[bb + 9]);
+          if (tyText) targetD1 = idx.resolveTypeNameToDecl(tyText);
+        } else if (r.td > 0 && r.td <= idx.declCount) {
+          const db = idx.declOff + (r.td - 1) * 10;
+          const dk = idx.raw[db + 1];
+          if (dk === 2 || dk === 3 || dk === 4) {
+            const nm = sliceBytes(idx.view.sourceBytes, idx.raw[db + 2], idx.raw[db + 3]);
+            targetD1 = dk === 4 ? (idx.resolveTypeNameToDecl(nm) || r.td) : r.td;
+          } else if (dk === 7 || dk === 10 || dk === 11) {
+            const sig = sliceBytes(idx.view.sourceBytes, idx.raw[db + 4], idx.raw[db + 5]);
+            const ci = sig.indexOf(':');
+            if (ci >= 0) targetD1 = idx.resolveTypeNameToDecl(sig.slice(ci + 1));
+          } else if (dk === 1 || dk === 5) {
+            const sig = sliceBytes(idx.view.sourceBytes, idx.raw[db + 4], idx.raw[db + 5]);
+            const ar = sig.lastIndexOf('->');
+            if (ar >= 0) targetD1 = idx.resolveTypeNameToDecl(sig.slice(ar + 2));
+          } else if (dk === 8) {
+            targetD1 = idx.raw[db + 9];
+          }
+        }
+      }
+      let out = null;
+      if (targetD1 > 0 && targetD1 <= idx.declCount) {
+        const tdb = idx.declOff + (targetD1 - 1) * 10;
+        const df = idx.raw[tdb];
+        if (df < proj.uris.length) {
+          out = { uri: proj.uris[df], range: idx.offsetToRange(df, idx.raw[tdb + 2], idx.raw[tdb + 3]) };
+        }
+      }
+      proj.cache.typeDefByKey.set(key, out);
+      return out;
+    }
+    const view = proj.getLeanView(proj.targetIndex);
+    const res = dew.query_type_definition(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: params.position.line,
       col: params.position.character,
     });
-    if (!res.found || res.file_idx >= proj.uris.length) return null;
-    return {
-      uri: proj.uris[res.file_idx],
-      range: makeRange(res.start_line, res.start_col, res.end_line, res.end_col),
-    };
+    const out = (!res.found || res.file_idx >= proj.uris.length)
+      ? null
+      : {
+          uri: proj.uris[res.file_idx],
+          range: makeRange(res.start_line, res.start_col, res.end_line, res.end_col),
+        };
+    proj.cache.typeDefByKey.set(key, out);
+    return out;
   }
 
   function handleDocumentHighlight(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const raw = dew.query_document_highlights(proj.source, proj.fileStarts, proj.fileEnds, {
+    const key = `${proj.targetIndex}:${params.position.line}:${params.position.character}`;
+    if (proj.cache.highlightsByKey.has(key)) return proj.cache.highlightsByKey.get(key);
+    if (typeof dew.analyze_file_index === 'function') {
+      const idx = getFileIndex(proj, proj.targetIndex);
+      const off = idx.posToOffset(params.position.line, params.position.character);
+      const r = idx.findRefAt(off);
+      const out = [];
+      if (r && (r.td > 0 || r.tb > 0)) {
+        for (let i = 0; i < idx.refs.length; i += 1) {
+          const item = idx.refs[i];
+          if ((r.td > 0 && item.td === r.td) || (r.tb > 0 && item.tb === r.tb)) {
+            const hlKind = (item.role === 6 || item.role === 7 || item.role === 8) ? 3 : 2;
+            out.push({ range: idx.offsetToRange(proj.targetIndex, item.s, item.e), kind: hlKind });
+          }
+        }
+      }
+      proj.cache.highlightsByKey.set(key, out);
+      return out;
+    }
+    const view = proj.getLeanView(proj.targetIndex);
+    const raw = dew.query_document_highlights(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: params.position.line,
       col: params.position.character,
@@ -1012,10 +2186,11 @@ export function createLanguageService(dew, notify = () => {}) {
         kind: raw[i + 4], // 2=Read, 3=Write
       });
     }
+    proj.cache.highlightsByKey.set(key, out);
     return out;
   }
 
-  function collectWorkspaceUris() {
+  function collectWorkspaceUris(now = Date.now()) {
     const uris = [];
     const seen = new Set();
     const addUri = (u) => {
@@ -1026,7 +2201,7 @@ export function createLanguageService(dew, notify = () => {}) {
       }
     };
     for (const u of openDocs.keys()) {
-      for (const pu of discoverProjectUris(u)) addUri(pu);
+      for (const pu of discoverProjectUris(u, now)) addUri(pu);
     }
     const rootFs = uriToFsPath(workspaceRootUri);
     if (rootFs && fs.existsSync(rootFs)) {
@@ -1052,39 +2227,39 @@ export function createLanguageService(dew, notify = () => {}) {
   }
 
   function handleWorkspaceSymbol(params) {
+    const now = Date.now();
     const query = String(params?.query || '').trim().toLowerCase();
-    const uris = collectWorkspaceUris();
-    if (uris.length === 0) return [];
-    const parts = [];
-    const fileStarts = [];
-    const fileEnds = [];
-    let byteOffset = 0;
-    for (const u of uris) {
-      let text = '';
-      if (openDocs.has(u)) {
-        text = openDocs.get(u).text;
-      } else {
-        const p = uriToFsPath(u);
-        if (p && fs.existsSync(p)) {
-          try { text = fs.readFileSync(p, 'utf8'); } catch { text = ''; }
-        }
+    let idx = workspaceSymbolsCache;
+    if (!idx || (now - idx.builtAt) >= FS_CACHE_TTL_MS) {
+      const uris = collectWorkspaceUris(now);
+      if (uris.length === 0) return [];
+      const records = uris.map((u) => getDocRecord(u, now));
+      const view = buildConcatView(records, new Set()); // signature-only across every file
+      const raw = dew.query_workspace_symbols(view.source, view.fileStarts, view.fileEnds);
+      const allSyms = [];
+      for (let i = 0; i + 9 < raw.length; i += 10) {
+        const fidx = raw[i];
+        if (fidx >= uris.length) continue;
+        const name = sliceBytes(view.sourceBytes, raw[i + 2], raw[i + 3]);
+        if (!name) continue;
+        const sym = {
+          name,
+          kind: declKindToSymbolKind(raw[i + 1]),
+          location: {
+            uri: uris[fidx],
+            range: makeRange(raw[i + 6], raw[i + 7], raw[i + 8], raw[i + 9]),
+          },
+        };
+        const container = sliceBytes(view.sourceBytes, raw[i + 4], raw[i + 5]);
+        if (container) sym.containerName = container;
+        allSyms.push({ lower: name.toLowerCase(), sym });
       }
-      const byteLen = Buffer.byteLength(text, 'utf8');
-      fileStarts.push(byteOffset);
-      fileEnds.push(byteOffset + byteLen);
-      parts.push(text);
-      byteOffset += byteLen + 1;
+      idx = { allSyms, builtAt: now };
+      workspaceSymbolsCache = idx;
     }
-    const source = parts.join('\n');
-    const sourceBytes = Buffer.from(source, 'utf8');
-    const raw = dew.query_workspace_symbols(source, fileStarts, fileEnds);
     const results = [];
-    for (let i = 0; i + 9 < raw.length; i += 10) {
-      const fidx = raw[i];
-      if (fidx >= uris.length) continue;
-      const name = sliceBytes(sourceBytes, raw[i + 2], raw[i + 3]);
-      if (!name) continue;
-      const lower = name.toLowerCase();
+    for (let i = 0; i < idx.allSyms.length; i += 1) {
+      const { lower, sym } = idx.allSyms[i];
       let score = 0;
       if (query) {
         if (lower === query) score = 3;
@@ -1092,16 +2267,6 @@ export function createLanguageService(dew, notify = () => {}) {
         else if (lower.includes(query)) score = 1;
         else continue;
       }
-      const sym = {
-        name,
-        kind: declKindToSymbolKind(raw[i + 1]),
-        location: {
-          uri: uris[fidx],
-          range: makeRange(raw[i + 6], raw[i + 7], raw[i + 8], raw[i + 9]),
-        },
-      };
-      const container = sliceBytes(sourceBytes, raw[i + 4], raw[i + 5]);
-      if (container) sym.containerName = container;
       results.push({ score, sym });
     }
     results.sort((a, b) => b.score - a.score || a.sym.name.localeCompare(b.sym.name));
@@ -1110,11 +2275,10 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleFoldingRange(params) {
     const proj = assembleProject(params.textDocument.uri);
-    let raw = proj.cache.foldingRangesByFile.get(proj.targetIndex);
-    if (!raw) {
-      raw = dew.query_folding_ranges(proj.source, proj.fileStarts, proj.fileEnds, proj.targetIndex);
-      proj.cache.foldingRangesByFile.set(proj.targetIndex, raw);
-    }
+    let cached = proj.cache.foldingRangesByFile.get(proj.targetIndex);
+    if (cached) return cached;
+    const single = proj.getSingleView(proj.targetIndex);
+    const raw = dew.query_folding_ranges(single.source, single.fileStarts, single.fileEnds, 0);
     const out = [];
     for (let i = 0; i + 2 < raw.length; i += 3) {
       out.push({
@@ -1123,6 +2287,7 @@ export function createLanguageService(dew, notify = () => {}) {
         kind: raw[i + 2] === 1 ? 'comment' : 'region',
       });
     }
+    proj.cache.foldingRangesByFile.set(proj.targetIndex, out);
     return out;
   }
 
@@ -1130,7 +2295,141 @@ export function createLanguageService(dew, notify = () => {}) {
     const proj = assembleProject(params.textDocument.uri);
     const startLine = params.range?.start?.line ?? 0;
     const endLine = params.range?.end?.line ?? 0x7fffffff;
-    const raw = dew.query_inlay_hints(proj.source, proj.fileStarts, proj.fileEnds, {
+    const key = `${proj.targetIndex}:${startLine}:${endLine}`;
+    if (proj.cache.inlayHintsByKey.has(key)) return proj.cache.inlayHintsByKey.get(key);
+    if (typeof dew.analyze_file_index === 'function') {
+      const idx = getFileIndex(proj, proj.targetIndex);
+      const buf = idx.view.sourceBytes;
+      const fe = idx.view.fileEnds[proj.targetIndex];
+      const ls = idx.getLineStarts(proj.targetIndex);
+      const hints = [];
+
+      // 1. Inferred type hints on unannotated let/var/task bindings
+      for (let i = 0; i < idx.bindCount; i += 1) {
+        const bb = idx.bindOff + i * 10;
+        const enc = idx.raw[bb];
+        const bk = idx.raw[bb + 7];
+        if (enc < idx.declCount && idx.raw[idx.declOff + enc * 10] === proj.targetIndex && (bk === 2 || bk === 3 || bk === 4)) {
+          const ts = idx.raw[bb + 8];
+          const te = idx.raw[bb + 9];
+          const ns = idx.raw[bb + 5];
+          const ne = idx.raw[bb + 6];
+          if (te > ts && ne > ns && !(ne - ns === 1 && buf[ns] === 95)) {
+            let p = ne;
+            while (p < fe && (buf[p] === 32 || buf[p] === 9 || buf[p] === 10 || buf[p] === 13)) p += 1;
+            if (p < fe && buf[p] !== 58) { // no explicit `:` type annotation
+              const pos = byteOffsetToPos(buf, ls, fe, ne);
+              if (pos.line >= startLine && pos.line <= endLine) {
+                const text = sliceBytes(buf, ts, te);
+                if (text) {
+                  hints.push({ position: pos, label: `: ${text}`, kind: 1, paddingLeft: true, paddingRight: false });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Parameter name hints on call sites
+      const paramNamesCache = new Map();
+      const getParamNames = (td) => {
+        if (paramNamesCache.has(td)) return paramNamesCache.get(td);
+        const db = idx.declOff + (td - 1) * 10;
+        const sig = sliceBytes(buf, idx.raw[db + 4], idx.raw[db + 5]);
+        const rawParams = splitSignatureParams(sig);
+        const names = rawParams.map((rp) => {
+          const m = /^(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*:/.exec(rp);
+          return m ? m[1] : '';
+        });
+        paramNamesCache.set(td, names);
+        return names;
+      };
+
+      const skipWsAndComments = (p) => {
+        while (p < fe) {
+          const b = buf[p];
+          if (b === 32 || b === 9 || b === 10 || b === 13) { p += 1; continue; }
+          if (b === 47 && p + 1 < fe) {
+            if (buf[p + 1] === 47) { p += 2; while (p < fe && buf[p] !== 10 && buf[p] !== 13) p += 1; continue; }
+            if (buf[p + 1] === 42) {
+              p += 2;
+              while (p + 1 < fe && !(buf[p] === 42 && buf[p + 1] === 47)) p += 1;
+              p = Math.min(fe, p + 2);
+              continue;
+            }
+          }
+          break;
+        }
+        return p;
+      };
+
+      for (let i = 0; i < idx.refs.length; i += 1) {
+        const r = idx.refs[i];
+        if (r.role !== 2 || r.td === 0 || r.td > idx.declCount) continue;
+        const db = idx.declOff + (r.td - 1) * 10;
+        const dk = idx.raw[db + 1];
+        if (dk !== 1 && dk !== 5) continue;
+        let p = skipWsAndComments(r.e);
+        // Skip optional `::<...>` or `<...>`
+        if (p + 1 < fe && buf[p] === 58 && buf[p + 1] === 58) {
+          const lt = skipWsAndComments(p + 2);
+          if (lt < fe && buf[lt] === 60) {
+            let g = lt + 1; let gd = 1;
+            while (g < fe && gd > 0) { if (buf[g] === 60) gd += 1; else if (buf[g] === 62) gd -= 1; g += 1; }
+            p = skipWsAndComments(g);
+          }
+        } else if (p < fe && buf[p] === 60) {
+          let g = p + 1; let gd = 1;
+          while (g < fe && gd > 0) { if (buf[g] === 60) gd += 1; else if (buf[g] === 62) gd -= 1; g += 1; }
+          p = skipWsAndComments(g);
+        }
+        if (p >= fe || buf[p] !== 40) continue; // '('
+        const pNames = getParamNames(r.td);
+        if (pNames.length === 0) continue;
+        p = skipWsAndComments(p + 1);
+        let argIdx = 0;
+        while (p < fe && buf[p] !== 41) {
+          const argStart = p;
+          let depth = 0;
+          while (p < fe) {
+            const c = buf[p];
+            if (c === 34 || c === 39) {
+              const q = c; p += 1;
+              while (p < fe) { if (buf[p] === 92) { p += 2; continue; } const sc = buf[p++]; if (sc === q || sc === 10) break; }
+              continue;
+            }
+            if (c === 40 || c === 91 || c === 123) depth += 1;
+            else if (c === 41 || c === 93 || c === 125) {
+              if (depth === 0) break;
+              depth -= 1;
+            } else if (c === 44 && depth === 0) {
+              break;
+            }
+            p += 1;
+          }
+          const argEnd = p;
+          const pName = argIdx < pNames.length ? pNames[argIdx] : '';
+          if (pName) {
+            // Skip redundant hint when argument is a plain ident with the exact same name
+            let ae = argEnd;
+            while (ae > argStart && (buf[ae - 1] === 32 || buf[ae - 1] === 9 || buf[ae - 1] === 10 || buf[ae - 1] === 13)) ae -= 1;
+            const sameIdent = (ae - argStart === pName.length) && sliceBytes(buf, argStart, ae) === pName;
+            if (!sameIdent) {
+              const pos = byteOffsetToPos(buf, ls, fe, argStart);
+              if (pos.line >= startLine && pos.line <= endLine) {
+                hints.push({ position: pos, label: `${pName}:`, kind: 2, paddingLeft: false, paddingRight: true });
+              }
+            }
+          }
+          argIdx += 1;
+          if (p < fe && buf[p] === 44) p = skipWsAndComments(p + 1);
+        }
+      }
+      proj.cache.inlayHintsByKey.set(key, hints);
+      return hints;
+    }
+    const view = proj.getLeanView(proj.targetIndex);
+    const raw = dew.query_inlay_hints(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: startLine,
       col: endLine,
@@ -1140,7 +2439,7 @@ export function createLanguageService(dew, notify = () => {}) {
       const line = raw[i];
       const col = raw[i + 1];
       const kind = raw[i + 2]; // 1=Type, 2=Parameter
-      const text = sliceBytes(proj.sourceBytes, raw[i + 3], raw[i + 4]);
+      const text = sliceBytes(view.sourceBytes, raw[i + 3], raw[i + 4]);
       if (!text) continue;
       hints.push({
         position: { line, character: col },
@@ -1150,13 +2449,14 @@ export function createLanguageService(dew, notify = () => {}) {
         paddingRight: kind === 2,
       });
     }
+    proj.cache.inlayHintsByKey.set(key, hints);
     return hints;
   }
 
   function handleCodeAction(params) {
     const uri = normalizeUri(params.textDocument.uri);
     const proj = assembleProject(uri);
-    const docText = sliceBytes(proj.sourceBytes, proj.fileStarts[proj.targetIndex], proj.fileEnds[proj.targetIndex]);
+    const docText = proj.records[proj.targetIndex].text;
     const lines = docText.split(/\r?\n/);
     const diagnostics = params.context?.diagnostics || [];
     const actions = [];
@@ -1244,18 +2544,18 @@ export function createLanguageService(dew, notify = () => {}) {
     return actions;
   }
 
-  function decodeCallHierarchyItem(proj, raw, offset) {
+  function decodeCallHierarchyItem(uris, sourceBytes, raw, offset) {
     const fidx = raw[offset];
-    if (fidx >= proj.uris.length) return null;
-    const name = sliceBytes(proj.sourceBytes, raw[offset + 3], raw[offset + 4]) || '<unnamed>';
+    if (fidx >= uris.length) return null;
+    const name = sliceBytes(sourceBytes, raw[offset + 3], raw[offset + 4]) || '<unnamed>';
     return {
       name,
       kind: declKindToSymbolKind(raw[offset + 2]),
-      uri: proj.uris[fidx],
+      uri: uris[fidx],
       range: makeRange(raw[offset + 5], raw[offset + 6], raw[offset + 7], raw[offset + 8]),
       selectionRange: makeRange(raw[offset + 9], raw[offset + 10], raw[offset + 11], raw[offset + 12]),
       data: {
-        uri: proj.uris[fidx],
+        uri: uris[fidx],
         line: raw[offset + 9],
         character: raw[offset + 10],
       },
@@ -1264,13 +2564,14 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handlePrepareCallHierarchy(params) {
     const proj = assembleProject(params.textDocument.uri);
-    const raw = dew.query_call_hierarchy(proj.source, proj.fileStarts, proj.fileEnds, {
+    const view = proj.getLeanView(proj.targetIndex);
+    const raw = dew.query_call_hierarchy(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: params.position.line,
       col: params.position.character,
     }, 0);
     if (raw.length < 14 || raw[0] !== 1) return [];
-    const item = decodeCallHierarchyItem(proj, raw, 1);
+    const item = decodeCallHierarchyItem(proj.uris, view.sourceBytes, raw, 1);
     return item ? [item] : [];
   }
 
@@ -1279,14 +2580,15 @@ export function createLanguageService(dew, notify = () => {}) {
     if (!item?.uri) return [];
     const pos = item.data || item.selectionRange?.start || { line: 0, character: 0 };
     const proj = assembleProject(item.uri);
-    const raw = dew.query_call_hierarchy(proj.source, proj.fileStarts, proj.fileEnds, {
+    const view = mode === 1 ? proj.getFullView() : proj.getLeanView(proj.targetIndex);
+    const raw = dew.query_call_hierarchy(view.source, view.fileStarts, view.fileEnds, {
       file_idx: proj.targetIndex,
       line: pos.line,
       col: pos.character,
     }, mode);
     const grouped = new Map();
     for (let i = 0; i + 16 < raw.length; i += 17) {
-      const target = decodeCallHierarchyItem(proj, raw, i);
+      const target = decodeCallHierarchyItem(proj.uris, view.sourceBytes, raw, i);
       if (!target) continue;
       const callRange = makeRange(raw[i + 13], raw[i + 14], raw[i + 15], raw[i + 16]);
       const key = `${target.uri}:${target.selectionRange.start.line}:${target.selectionRange.start.character}`;
@@ -1306,11 +2608,12 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleSelectionRange(params) {
     const proj = assembleProject(params.textDocument.uri);
+    const single = proj.getSingleView(proj.targetIndex);
     const positions = params.positions || [];
     const out = [];
     for (const pos of positions) {
-      const raw = dew.query_selection_ranges(proj.source, proj.fileStarts, proj.fileEnds, {
-        file_idx: proj.targetIndex,
+      const raw = dew.query_selection_ranges(single.source, single.fileStarts, single.fileEnds, {
+        file_idx: 0,
         line: pos.line,
         col: pos.character,
       });
@@ -1326,11 +2629,10 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleCodeLens(params) {
     const proj = assembleProject(params.textDocument.uri);
-    let raw = proj.cache.codeLensesByFile.get(proj.targetIndex);
-    if (!raw) {
-      raw = dew.query_code_lenses(proj.source, proj.fileStarts, proj.fileEnds, proj.targetIndex);
-      proj.cache.codeLensesByFile.set(proj.targetIndex, raw);
-    }
+    let cached = proj.cache.codeLensesByFile.get(proj.targetIndex);
+    if (cached) return cached;
+    const view = proj.getFullView();
+    const raw = dew.query_code_lenses(view.source, view.fileStarts, view.fileEnds, proj.targetIndex);
     const lenses = [];
     const targetUri = proj.uris[proj.targetIndex];
     for (let i = 0; i + 7 < raw.length; i += 8) {
@@ -1341,8 +2643,8 @@ export function createLanguageService(dew, notify = () => {}) {
       const ec = raw[i + 6];
       const count = raw[i + 7];
       if (kind === 6) {
-        const name = sliceBytes(proj.sourceBytes, raw[i + 1], raw[i + 2]);
-        const lineText = sliceBytes(proj.sourceBytes, proj.fileStarts[proj.targetIndex], raw[i + 1]);
+        const name = sliceBytes(view.sourceBytes, raw[i + 1], raw[i + 2]);
+        const lineText = sliceBytes(view.sourceBytes, view.fileStarts[proj.targetIndex], raw[i + 1]);
         const isBench = /\bbench\s*$/.test(lineText);
         lenses.push({
           range: makeRange(sl, sc, el, ec),
@@ -1363,14 +2665,195 @@ export function createLanguageService(dew, notify = () => {}) {
         });
       }
     }
+    proj.cache.codeLensesByFile.set(proj.targetIndex, lenses);
     return lenses;
+  }
+
+  const SEM_KEYWORDS = new Set([
+    'fn', 'let', 'var', 'mut', 'const', 'static', 'struct', 'enum', 'type', 'pub', 'extern',
+    'export', 'unsafe', 'opaque', 'recursive', 'if', 'else', 'while', 'for', 'in', 'match',
+    'return', 'break', 'continue', 'true', 'false', 'as', 'is', 'guard', 'panic', 'uninit',
+    'zeroed', 'impl', 'import', 'spawn', 'join', 'test', 'bench', 'freestanding',
+  ]);
+
+  function computeSemanticTokensFromIndex(idx, fileIdx) {
+    const buf = idx.view.sourceBytes;
+    const fsOff = idx.view.fileStarts[fileIdx];
+    const feOff = idx.view.fileEnds[fileIdx];
+    const refMap = new Map();
+    for (let i = idx.refs.length - 1; i >= 0; i -= 1) {
+      refMap.set(idx.refs[i].s, idx.refs[i]);
+    }
+    const out = [];
+    let prevLine = 0;
+    let prevCol = 0;
+    let line = 0;
+    let col = 0;
+    let pos = fsOff;
+
+    const emitTok = (sl, sc, lenU16, stype, smod) => {
+      if (lenU16 <= 0) return;
+      const dline = sl - prevLine;
+      const dcol = dline === 0 ? sc - prevCol : sc;
+      out.push(dline, dcol, lenU16, stype, smod);
+      prevLine = sl;
+      prevCol = sc;
+    };
+
+    const advanceUtf8To = (target) => {
+      while (pos < target) {
+        const b = buf[pos];
+        if (b < 128) {
+          if (b === 10) { line += 1; col = 0; pos += 1; }
+          else if (b === 13) { if (pos + 1 < target && buf[pos + 1] === 10) pos += 2; else pos += 1; line += 1; col = 0; }
+          else { pos += 1; col += 1; }
+        } else if (b >= 194 && b <= 223) { pos += 2; col += 1; }
+        else if (b >= 224 && b <= 239) { pos += 3; col += 1; }
+        else if (b >= 240 && b <= 244) { pos += 4; col += 2; }
+        else { pos += 1; col += 1; }
+      }
+    };
+
+    while (pos < feOff) {
+      const b = buf[pos];
+      if (b === 32 || b === 9) { pos += 1; col += 1; continue; }
+      if (b === 10) { pos += 1; line += 1; col = 0; continue; }
+      if (b === 13) { pos += (pos + 1 < feOff && buf[pos + 1] === 10) ? 2 : 1; line += 1; col = 0; continue; }
+      const sl = line;
+      const sc = col;
+      // Comments
+      if (b === 47 && pos + 1 < feOff) {
+        const nx = buf[pos + 1];
+        if (nx === 47) {
+          let end = pos + 2;
+          while (end < feOff && buf[end] !== 10 && buf[end] !== 13) end += 1;
+          advanceUtf8To(end);
+          emitTok(sl, sc, col - sc, 0, 0);
+          continue;
+        }
+        if (nx === 42) {
+          let end = pos + 2;
+          while (end + 1 < feOff && !(buf[end] === 42 && buf[end + 1] === 47)) end += 1;
+          end = Math.min(feOff, end + 2);
+          advanceUtf8To(end);
+          if (line === sl) emitTok(sl, sc, col - sc, 0, 0);
+          continue;
+        }
+      }
+      // String / byte string / wide string / char literal
+      const isPrefStr = (b === 98 || b === 119) && pos + 1 < feOff && buf[pos + 1] === 34;
+      if (b === 34 || b === 39 || isPrefStr) {
+        const q = isPrefStr ? 34 : b;
+        let end = pos + (isPrefStr ? 2 : 1);
+        while (end < feOff) {
+          const c = buf[end];
+          if (c === 92 && end + 1 < feOff) { end += 2; continue; }
+          if (c === 10 || c === 13) break;
+          end += 1;
+          if (c === q) break;
+        }
+        advanceUtf8To(end);
+        emitTok(sl, sc, col - sc, q === 39 ? 10 : 11, 0);
+        continue;
+      }
+      // Number literal
+      if (b >= 48 && b <= 57) {
+        let end = pos + 1;
+        while (end < feOff) {
+          const c = buf[end];
+          if (isWordByte(c) || (c === 46 && end + 1 < feOff && buf[end + 1] >= 48 && buf[end + 1] <= 57)) end += 1;
+          else break;
+        }
+        const len = end - pos;
+        pos = end; col += len;
+        emitTok(sl, sc, len, 10, 0);
+        continue;
+      }
+      // Directive `#...`
+      if (b === 35) {
+        let end = pos + 1;
+        while (end < feOff && isWordByte(buf[end])) end += 1;
+        const len = end - pos;
+        pos = end; col += len;
+        emitTok(sl, sc, len, 13, 0);
+        continue;
+      }
+      // Identifier / keyword / type / builtin
+      if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b === 95) {
+        const start = pos;
+        let end = pos + 1;
+        while (end < feOff && isWordByte(buf[end])) end += 1;
+        const len = end - start;
+        pos = end; col += len;
+        const r = refMap.get(start);
+        let stype = -1;
+        let smod = 0;
+        if (r) {
+          if (r.role === 7 || r.role === 8) smod |= 1;
+          if (r.role === 6) smod |= 8;
+          if (r.tb > 0 && r.tb <= idx.bindCount) {
+            const bk = idx.raw[idx.bindOff + (r.tb - 1) * 10 + 7];
+            if (bk === 1) stype = 7;
+            else if (bk === 6) stype = 14;
+            else { stype = 8; if (bk === 2) smod |= 2; }
+          } else if (r.td > 0 && r.td <= idx.declCount) {
+            const db = idx.declOff + (r.td - 1) * 10;
+            const dk = idx.raw[db + 1];
+            if (dk === 1 || dk === 5) stype = 6;
+            else if (dk === 2) stype = 3;
+            else if (dk === 3) stype = 4;
+            else if (dk === 4) stype = 2;
+            else if (dk === 7) stype = 9;
+            else if (dk === 8) stype = 5;
+            else if (dk === 10) { stype = 8; smod |= 2; }
+            else if (dk === 11) { stype = 8; if ((idx.raw[db + 8] & 2) === 0) smod |= 2; }
+          } else if (r.role === 4) stype = 9;
+          else if (r.role === 5) stype = 5;
+        } else {
+          const word = sliceBytes(buf, start, end);
+          if (SEM_KEYWORDS.has(word)) stype = 1;
+          else if (SCALAR_TYPE_SET.has(word)) { stype = 2; smod = 4; }
+          else if (BUILTIN_SIGNATURES[word]) { stype = 6; smod = 4; }
+          else if (word === 'Option' || word === 'Result') { stype = 4; smod = 4; }
+          else if (word === 'Some' || word === 'None' || word === 'Ok' || word === 'Err') { stype = 5; smod = 4; }
+        }
+        if (stype >= 0) emitTok(sl, sc, len, stype, smod);
+        continue;
+      }
+      // Operators & punctuation
+      let opLen = 1;
+      let isOp = false;
+      if (b === 46 && pos + 2 < feOff && buf[pos + 1] === 46 && buf[pos + 2] === 46) {
+        opLen = 3; isOp = true;
+      } else if (pos + 1 < feOff) {
+        const b1 = buf[pos + 1];
+        if ((b === 45 && b1 === 62) || (b === 61 && (b1 === 62 || b1 === 61)) || (b === 33 && b1 === 61) ||
+            ((b === 60 || b === 62) && (b1 === b || b1 === 61)) ||
+            ((b === 58 || b === 38 || b === 124 || b === 42) && b1 === b)) {
+          opLen = 2; isOp = true;
+        }
+      }
+      if (!isOp && (b === 43 || b === 45 || b === 42 || b === 47 || b === 37 || b === 61 ||
+          b === 60 || b === 62 || b === 33 || b === 38 || b === 124 || b === 94 || b === 64)) {
+        isOp = true;
+      }
+      if (b < 128) { pos += opLen; col += opLen; } else { advanceUtf8To(pos + 1); }
+      if (isOp) emitTok(sl, sc, opLen, 12, 0);
+    }
+    return out;
   }
 
   function handleSemanticTokens(params) {
     const proj = assembleProject(params.textDocument.uri);
     let data = proj.cache.semanticTokensByFile.get(proj.targetIndex);
     if (!data) {
-      data = dew.query_semantic_tokens(proj.source, proj.fileStarts, proj.fileEnds, proj.targetIndex);
+      if (typeof dew.analyze_file_index === 'function') {
+        const idx = getFileIndex(proj, proj.targetIndex);
+        data = computeSemanticTokensFromIndex(idx, proj.targetIndex);
+      } else {
+        const view = proj.getLeanView(proj.targetIndex);
+        data = dew.query_semantic_tokens(view.source, view.fileStarts, view.fileEnds, proj.targetIndex);
+      }
       proj.cache.semanticTokensByFile.set(proj.targetIndex, data);
     }
     return { data };
@@ -1378,10 +2861,11 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handlePrepareRename(params) {
     const proj = assembleProject(params.textDocument.uri);
+    const view = proj.getFullView();
     const raw = dew.query_rename(
-      proj.source,
-      proj.fileStarts,
-      proj.fileEnds,
+      view.source,
+      view.fileStarts,
+      view.fileEnds,
       {
         file_idx: proj.targetIndex,
         line: params.position.line,
@@ -1395,10 +2879,11 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleRename(params) {
     const proj = assembleProject(params.textDocument.uri);
+    const view = proj.getFullView();
     const raw = dew.query_rename(
-      proj.source,
-      proj.fileStarts,
-      proj.fileEnds,
+      view.source,
+      view.fileStarts,
+      view.fileEnds,
       {
         file_idx: proj.targetIndex,
         line: params.position.line,
@@ -1505,25 +2990,47 @@ export function createLanguageService(dew, notify = () => {}) {
         return undefined;
       case 'textDocument/didOpen': {
         const uri = normalizeUri(params.textDocument.uri);
+        const text = params.textDocument.text ?? '';
+        const buf = Buffer.from(text, 'utf8');
         invalidateCacheForUri(uri);
         openDocs.set(uri, {
           gen: nextDocGen++,
           version: params.textDocument.version ?? 0,
-          text: params.textDocument.text ?? '',
+          text,
+          buf,
+          byteLen: buf.length,
+          sigText: null,
+          sigBuf: null,
+          sigByteLen: 0,
         });
         publishDiagnosticsFor(uri);
         return undefined;
       }
       case 'textDocument/didChange': {
         const uri = normalizeUri(params.textDocument.uri);
-        const existing = openDocs.get(uri) || { gen: 0, version: 0, text: '' };
+        const existing = openDocs.get(uri) || { gen: 0, version: 0, text: '', sigText: null };
+        const oldSig = existing.sigText !== null && existing.sigText !== undefined
+          ? existing.sigText
+          : stripBodiesPreservingLines(existing.text);
         const updated = applyContentChanges(existing.text, params.contentChanges || []);
+        const newSig = stripBodiesPreservingLines(updated);
+        const sigUnchanged = oldSig === newSig;
+        if (!sigUnchanged) {
+          workspaceSymbolsCache = null;
+        }
+        const buf = Buffer.from(updated, 'utf8');
+        const sigBuf = Buffer.from(newSig, 'utf8');
         openDocs.set(uri, {
           gen: nextDocGen++,
           version: params.textDocument.version ?? existing.version + 1,
           text: updated,
+          buf,
+          byteLen: buf.length,
+          sigText: newSig,
+          sigBuf,
+          sigByteLen: sigBuf.length,
         });
-        publishDiagnosticsFor(uri);
+        publishDiagnosticsFor(uri, sigUnchanged);
         return undefined;
       }
       case 'textDocument/didSave': {
@@ -1595,14 +3102,14 @@ export function createLanguageService(dew, notify = () => {}) {
         const fileArgs = [];
         let preopenDir;
         if (uri) {
-          const pkg = getPackage(uri);
-          if (pkg && pkg.files.length > 0) {
-            const firstPath = uriToPath(pkg.files[0].uri);
+          const proj = assembleProject(uri);
+          if (proj && proj.uris.length > 0) {
+            const firstPath = uriToFsPath(proj.uris[0]);
             if (firstPath) preopenDir = path.dirname(firstPath);
-            for (const f of pkg.files) {
-              const fp = uriToPath(f.uri);
+            for (let i = 0; i < proj.uris.length; i += 1) {
+              const fp = uriToFsPath(proj.uris[i]);
               const name = fp ? path.basename(fp) : `file_${fileArgs.length}.dew`;
-              virtualFiles[name] = f.text;
+              virtualFiles[name] = proj.records[i].text;
               fileArgs.push(name);
             }
           }
