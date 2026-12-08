@@ -18,7 +18,7 @@ and mutation of this record belong to the compiler host.
 | 160 | U64 workspace address |
 | 168, 176 | U64 address and extent of the WASI-owned argument allocation |
 | 184 | U32 WASI directory preopen |
-| 192 | U32 entry/mode flags (low byte: 0 normal, 1 `--test`, 2 `--bench`; bit 8: `--dump-ir`; bit 9: `--guards`; bit 10: `--time-passes`) |
+| 192 | U32 entry/mode flags (low byte: 0 normal, 1 `--test`, 2 `--bench`; bit 8: `--dump-ir`; bit 9: `--guards`; bit 10: `--time-passes`; bit 11: `--time-passes=detail`; bit 12: `--time-passes=folded`) |
 | 216, 224 | U64 debug source-prefix map address and extent |
 | 232 | U32 number of debug source-prefix maps |
 | 236 | U32 debug profile and option-presence bits |
@@ -30,7 +30,8 @@ and mutation of this record belong to the compiler host.
 | 384, 392 | U64 native debug buffer address and extent |
 | 400, 404 | U32 current machine function start and end-address patch position |
 | 408, 416, 424 | Temporary module-name table address, extent, and count (released after option parsing) |
-| 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and 16-byte clock/formatting scratch (`dh_options` is 512 bytes total; `runtime/driver/text.json` has a fixed 128-entry × 128-byte = 16,384-byte table) |
+| 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and 16-byte clock/formatting scratch |
+| 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 512 bytes total; `runtime/driver/text.json` has a fixed 128-entry × 128-byte = 16,384-byte table) |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16, U32 path size at 24, and a U32
