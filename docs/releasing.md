@@ -55,15 +55,29 @@ git push origin v0.1.0
 
 ---
 
-## 4. Post-Release Goose Bootstrap Retirement (Phase 2)
+## 4. Post-Release Goose Bootstrap Retirement & `mise` Setup (Phase 2)
+
+Our release archive layout (`dewdrop-<platform>.tar.gz` / `.zip` with a single top-level `dewdrop-<platform>/` directory and executables at its root) matches `mise`'s built-in `github:` backend auto-detection out of the box (`mise` automatically picks the matching OS/arch archive, strips the single top-level folder, keeps `runtime/` and `stdlib/` alongside the binaries, and puts `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, and `dewpkg` on `PATH`).
 
 Once `v0.1.0` is published on GitHub Releases (and `bootstrap-goose-final` is pushed):
 
 1. Open a follow-up PR that:
-   - Pins `v0.1.0` and its `SHA256SUMS.txt` hashes in a small bootstrap fetch helper (downloading the matching native `dewdrop-<platform>.tar.gz` / `.zip` binary, with `dewdrop-wasm32-wasi.tar.gz` under Wasmtime as universal fallback).
-   - Switches `just self-host` and `.github/workflows/self-host.yml` to build Stage 1 directly with the pinned release `dewdrop` binary instead of `goose build compiler/dewdrop.goose`.
-   - Removes `compiler/` from `master` (`git rm -r compiler/`) and removes `goose` from `.mise.toml`.
-2. Recovery at any time remains one command away:
+   - Replaces `"github:aardappel/goose" = "2026.5"` in `.mise.toml` with the pinned Dewdrop release (plus per-platform SHA-256 checksums from `SHA256SUMS.txt` or `mise.lock`):
+     ```toml
+     [tools]
+     "github:jtenner/dewdrop" = "0.1.0"
+     "github:WebAssembly/wabt" = "1.0.42"
+     just = "1.59.0"
+     wasmtime = "51.0.1"
+     wasm-tools = "1.264.0"
+     ```
+   - Switches `just self-host` and `.github/workflows/self-host.yml` to build Stage 1 directly with the `mise`-installed `dewdrop` binary (`DEW_BOOTSTRAP=$(mise which dewdrop)` or `dewdrop` on `PATH`, with `dewdrop-wasm32-wasi.tar.gz` under Wasmtime as universal fallback for exotic hosts).
+   - Removes `compiler/` from `master` (`git rm -r compiler/`).
+2. End users can also install Dewdrop via `mise`:
+   ```sh
+   mise use -g github:jtenner/dewdrop
+   ```
+3. Recovery of the Goose bootstrap compiler at any time remains one command away:
    ```sh
    git checkout bootstrap-goose-final -- compiler/
    ```
