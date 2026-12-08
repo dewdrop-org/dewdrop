@@ -50,6 +50,7 @@ CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".ts" ContentType="text/plain"/>
   <Default Extension=".wasm" ContentType="application/wasm"/>
   <Default Extension=".md" ContentType="text/markdown"/>
+  <Default Extension=".png" ContentType="image/png"/>
   <Default Extension=".txt" ContentType="text/plain"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
   <Override PartName="/extension/LICENSE" ContentType="text/plain"/>
@@ -77,10 +78,18 @@ def build_vsix_manifest(pkg: dict) -> str:
     description = escape(pkg.get("description", ""))
     vscode_engine = escape(pkg.get("engines", {}).get("vscode", "^1.90.0"))
     categories = ",".join(pkg.get("categories", []))
+    icon = pkg.get("icon", "")
     repo_url = pkg.get("repository", {})
     if isinstance(repo_url, dict):
         repo_url = repo_url.get("url", "")
     repo_url = escape(str(repo_url))
+
+    icon_tag = f"    <Icon>extension/{escape(icon)}</Icon>\n" if icon else ""
+    icon_asset = (
+        f'    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/{escape(icon)}" Addressable="true" />\n'
+        if icon
+        else ""
+    )
 
     props = [
         f'      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="{vscode_engine}" />',
@@ -103,7 +112,8 @@ def build_vsix_manifest(pkg: dict) -> str:
         f'    <DisplayName>{display_name}</DisplayName>\n'
         f'    <Description xml:space="preserve">{description}</Description>\n'
         f'    <Categories>{escape(categories)}</Categories>\n'
-        '    <Properties>\n'
+        + icon_tag
+        + '    <Properties>\n'
         + "\n".join(props)
         + "\n"
         '    </Properties>\n'
@@ -116,7 +126,8 @@ def build_vsix_manifest(pkg: dict) -> str:
         '    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />\n'
         '    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />\n'
         '    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE" Addressable="true" />\n'
-        '  </Assets>\n'
+        + icon_asset
+        + '  </Assets>\n'
         '</PackageManifest>\n'
     )
 
@@ -167,6 +178,13 @@ def build_vsix(
             raise FileNotFoundError(f"Missing VS Code extension file: {src}")
         entries[f"extension/{rel}"] = (src.read_bytes(), 0o644)
 
+    icon_rel = pkg.get("icon")
+    if icon_rel:
+        icon_src = EXT_DIR / icon_rel
+        if not icon_src.is_file():
+            raise FileNotFoundError(f"Missing VS Code extension icon: {icon_src}")
+        entries[f"extension/{icon_rel}"] = (icon_src.read_bytes(), 0o644)
+
     for subdir in EXT_GLOB_DIRS:
         base = EXT_DIR / subdir
         if not base.is_dir():
@@ -207,6 +225,8 @@ def build_vsix(
                 "extension/server/lsp.mjs",
                 *(f"extension/server/{w}" for w in WASM_ARTIFACTS),
             }
+            if icon_rel:
+                required.add(f"extension/{icon_rel}")
             missing = sorted(required - names)
             if missing:
                 raise RuntimeError(f"VSIX verification failed; missing entries: {', '.join(missing)}")
