@@ -183,28 +183,180 @@ fn x86_clobber_edge_phi(tape: Words, value: U32) -> U32 {
     0u32
 }
 
+fn clobber_row_reads_val(tape: Words, r: U32, target: U32) -> Bool {
+    let op = tape[r];
+    if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
+        var arg = tape[r + 2];
+        while arg != 0 {
+            if unalias(tape, tape[arg + 1]) == target { return true; }
+            arg = tape[arg + 2];
+        }
+        if op == OP_CALL && tape[r + 5] >= U32_SIGN_BIT &&
+            unalias(tape, tape[r + 5] & U32_LOW31_MASK) == target {
+            return true;
+        }
+        return false;
+    }
+    if op == OP_RETURN || op == OP_BLACK_BOX {
+        return unalias(tape, tape[r + 1]) == target;
+    }
+    if op == OP_BRANCH {
+        let c = unalias(tape, tape[r + 1]);
+        if c == target { return true; }
+        if c >= 7 && c < tape.length && (fused_branch_compare(tape, c) ||
+            (tape[c] >= OP_F32_LT && tape[c] <= OP_F64_GE && (tape[c + 3] & U32_LOW31_MASK) == 1 && tape[c + 4] == r)) {
+            if unalias(tape, tape[c + 1]) == target || unalias(tape, tape[c + 2]) == target { return true; }
+        }
+        return false;
+    }
+    if op == OP_SELECT {
+        return unalias(tape, tape[r + 1]) == target || unalias(tape, tape[r + 2]) == target ||
+            unalias(tape, tape[r + 6]) == target;
+    }
+    if op == OP_EDGE {
+        let p0 = tape[r + 6];
+        if p0 != 0 && tape[p0 + 3] != 0 && unalias(tape, tape[r + 1]) == target { return true; }
+        var mv = tape[r + 3];
+        while mv != 0 {
+            if live_move(tape, mv) && unalias(tape, tape[mv + 1]) == target { return true; }
+            mv = tape[mv + 2];
+        }
+        return false;
+    }
+    if (is_instruction(op) || (op < TAPE_OP_SCALAR_LIMIT && active_memory_op(tape, r, op)) ||
+        op == OP_OBJECT_REGION || op == OP_OBJECT_SLICE || op == OP_DEFERRED_LOAD || op == OP_DEFERRED_SLICE) &&
+        op != OP_OBJECT_ELIDED && op != OP_OBJECT_ALLOC && op != OP_SCRATCH_MARK && op != OP_BYTES_LITERAL &&
+        op != OP_PARAM_U8 {
+        if unalias(tape, tape[r + 1]) == target { return true; }
+        if (binary_instruction(op) || op == OP_U32_PAIR || op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE ||
+            op == OP_GUARD_BOUNDS || op == OP_GUARD_DIV_OVERFLOW || op == OP_OBJECT_REGION || op == OP_MATCH_TABLE) &&
+            unalias(tape, tape[r + 2]) == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn clobber_edge_writes_val(tape: Words, r: U32, target: U32) -> Bool {
+    if tape[r + 6] == target { return true; }
+    var mv = tape[r + 3];
+    while mv != 0 {
+        if live_move(tape, mv) && tape[mv + 6] == target { return true; }
+        mv = tape[mv + 2];
+    }
+    false
+}
+
+// Exact CFG reachability proof: overwriting `prev` at row `at` is sound iff no
+// reachable execution path starting from `at + 7` (following both forward and
+// back edges, stopping when `prev` is redefined) ever reads `prev`.
+fn clobber_dead_after_exact(tape: Words, prev: U32, at: U32, result_node: U32) -> Bool {
+    let end = tape.length;
+    if prev < 7 || prev >= end || at >= end { return false; }
+    let pop = tape[prev];
+    if pop != OP_MUTABLE_PHI && pop != OP_PHI && !is_instruction(pop) { return false; }
+    let is_phi = pop == OP_PHI || pop == OP_MUTABLE_PHI;
+    let res_u = if result_node != 0 { unalias(tape, result_node) } else { 0u32 };
+    let vis_buf: Array<U32> = [];
+    let wl_buf: Array<U32> = [];
+    let vis = &vis_buf;
+    let wl = &wl_buf;
+    append_zero_words(vis, end / 7);
+    wl.push(at + 7);
+    var wl_len = 1u32;
+    while wl_len != 0 {
+        wl_len = wl_len - 1;
+        var r = wl[wl_len];
+        while r < end {
+            let ri = r / 7;
+            if vis[ri] != 0 { break; }
+            vis[ri] = 1;
+            let op = tape[r];
+            if op == OP_DEBUG {
+                r = r + 7;
+                continue;
+            }
+            if clobber_row_reads_val(tape, r, prev) { return false; }
+            if !is_phi && r == prev { break; }
+            if op == OP_SELECT && tape[r + 3] == prev { break; }
+            if op == OP_EDGE {
+                if !clobber_edge_writes_val(tape, r, prev) {
+                    let tgt = tape[r + 2];
+                    if tgt >= 7 && tgt < end && vis[tgt / 7] == 0 {
+                        if wl_len < wl.length { wl[wl_len] = tgt; } else { wl.push(tgt); }
+                        wl_len = wl_len + 1;
+                    }
+                }
+                break;
+            }
+            if op == OP_BRANCH {
+                let t1 = tape[r + 2];
+                let t2 = tape[r + 6];
+                if t1 >= 7 && t1 < end && vis[t1 / 7] == 0 {
+                    if wl_len < wl.length { wl[wl_len] = t1; } else { wl.push(t1); }
+                    wl_len = wl_len + 1;
+                }
+                if t2 >= 7 && t2 < end && t2 != t1 && vis[t2 / 7] == 0 {
+                    if wl_len < wl.length { wl[wl_len] = t2; } else { wl.push(t2); }
+                    wl_len = wl_len + 1;
+                }
+                break;
+            }
+            if op == OP_RETURN || op == OP_TRAP || op == OP_UNREACHABLE { break; }
+            r = r + 7;
+        }
+        if r >= end && res_u == prev { return false; }
+    }
+    true
+}
+
+fn x86_clobber_owner_ok(tape: Words, prev: U32, value: U32, at: U32, result_node: U32) -> Bool {
+    if x86_clobber_phi_input(tape, value, prev) { return true; }
+    let p_own = x86_clobber_edge_phi(tape, prev);
+    if p_own != 0 && (p_own == value || x86_clobber_edge_phi(tape, value) == p_own) { return true; }
+    clobber_dead_after_exact(tape, prev, at, result_node)
+}
+
 fn x86_clobber_claim(code: Words, tape: Words, owners: Words, live_until: Words, loops: Words, value_at: U64) -> U32 {
     let value = u32_low(value_at);
     let at = u32_high(value_at);
     let reg = x86_clobber_home(code, tape, value);
     if reg >= 32 { return 0; }
+    let lu = x86_clobber_last_use(tape, loops, value, at);
     if live_until[reg] > at {
-        // A backedge may compute a phi input directly in the phi home, or two
-        // mutually-exclusive dying inputs may coalesce into the same merge OP_PHI.
-        if x86_clobber_phi_input(tape, value, owners[reg]) { return 0; }
-        let p_own = x86_clobber_edge_phi(tape, owners[reg]);
-        if p_own != 0 && (p_own == value || x86_clobber_edge_phi(tape, value) == p_own) {
-            if p_own == value {
-                let lu = x86_clobber_last_use(tape, loops, value, at);
-                owners[reg] = value;
-                if lu > live_until[reg] { live_until[reg] = lu; }
-            }
-            return 0;
+        let res_node = if owners.length > 32 { owners[32] } else { 0u32 };
+        let prev = owners[reg];
+        if !x86_clobber_owner_ok(tape, prev, value, at, res_node) {
+            return 128 + reg;
         }
-        return 128 + reg;
+        // Also verify against any earlier still-active lifetime-hole owners of `reg`.
+        var hi = 33u32;
+        while hi + 2 < owners.length {
+            if owners[hi] == reg && owners[hi + 2] > at {
+                if !x86_clobber_owner_ok(tape, owners[hi + 1], value, at, res_node) {
+                    return 128 + reg;
+                }
+            }
+            hi = hi + 3;
+        }
+        let p_own = x86_clobber_edge_phi(tape, prev);
+        if p_own == value {
+            owners[reg] = value;
+            if lu > live_until[reg] { live_until[reg] = lu; }
+        } else if !x86_clobber_phi_input(tape, value, prev) && (p_own == 0 || x86_clobber_edge_phi(tape, value) != p_own) {
+            // Preserve `prev` in active history if its coarse span extends past `at`.
+            if owners.length >= 33 {
+                owners.push(reg);
+                owners.push(prev);
+                owners.push(live_until[reg]);
+            }
+            owners[reg] = value;
+            if lu > live_until[reg] { live_until[reg] = lu; }
+        }
+        return 0;
     }
     owners[reg] = value;
-    live_until[reg] = x86_clobber_last_use(tape, loops, value, at);
+    live_until[reg] = lu;
     0
 }
 
@@ -222,6 +374,7 @@ fn x86_check_register_clobbers(code: Words, tape: Words, constants: Words, calls
     let phi_heads = &phi_head_buf;
     let phi_next = &phi_next_buf;
     append_zero_words(owners, 32);
+    owners.push(result_node);
     append_zero_words(live_until, 32);
     let end = tape.length;
     let const_at = if tape[5] >= 7 && tape[5] < end { tape[5] } else { 7u32 };

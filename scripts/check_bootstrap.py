@@ -216,6 +216,9 @@ class Stage(Host):
         print(f"argument register limit {limit} exceeded at byte {first}", file=sys.stderr)
         return 0
 
+    def host_compile_spill_warning(self, _caller, _first, _end, _loads, _stores):
+        return 0
+
     def host_compiler_phase(self, _caller, _phase):
         return 0
 
