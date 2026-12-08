@@ -539,6 +539,12 @@ language-service: dew
 vscode-bundle: language-service
     node editors/vscode/scripts/stage-wasm.mjs
 
+# Build and verify a deterministic self-contained VS Code extension (.vsix).
+vsix: language-service
+    {{ quote(PYTHON) }} scripts/build_vsix.py --output build/dewdrop-vscode.vsix --sha256
+
+check-vsix: vsix
+
 # Stage and verify the zero-dependency @dewlang/cli npm package in build/npm-cli.
 npm-cli: language-service
     {{ quote(PYTHON) }} scripts/build_npm_cli.py --npm-pack

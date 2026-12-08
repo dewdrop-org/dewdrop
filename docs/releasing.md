@@ -18,10 +18,13 @@ Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full ve
 | `windows-x86_64` | `dewdrop-windows-x86_64.zip` | `dewdrop.exe`, `dewbug.exe`, `dew`, `dew.cmd`, `scripts/`, Wasm formatter/LSP bundle, `runtime/`, `stdlib/`, `LICENSE` |
 | `wasm32-wasi` | `dewdrop-wasm32-wasi.tar.gz` | `dewdrop.wasm`, `dew-language.wasm`, `dewbug.wasm`, `runtime/`, `stdlib/`, `LICENSE` |
 | `wasm32-js` | `dewdrop-wasm32-js.tar.gz` + npm `@dewlang/cli` | Zero-dependency Node.js >= 20 CLI (`dew`, `dewdrop`) and ESM/TS API wrapping `dewdrop.wasm`, `dew-language.{mjs,wasm}`, `dewbug.{mjs,wasm}`, `LICENSE` |
+| `vscode-vsix` | `dewdrop-vscode.vsix` | Self-contained VS Code / Cursor / VSCodium extension bundling `dew-language.wasm`, `dewdrop.wasm`, `dewbug.wasm`, grammar, snippets, `README.md`, and `LICENSE` |
 
 ---
 
-## 2. One-Time `@dewlang/cli` npm Setup (OIDC Trusted Publishing)
+## 2. One-Time `@dewlang/cli` npm & VS Code Extension Setup
+
+### A. npm (`@dewlang/cli` via OIDC Trusted Publishing)
 
 `release.yml` publishes `@dewlang/cli` with Node 24 (`npm >= 11.5.1`) using **npm Trusted Publishing (OIDC)** with `id-token: write` and `--provenance` — no long-lived `NPM_TOKEN` secret is required.
 
@@ -33,6 +36,19 @@ Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full ve
      - **Workflow filename:** `release.yml`
      - **Environment name:** *(leave blank)*
    - *(Note: npm currently requires a package to exist on the registry before attaching a Trusted Publisher in the package Settings UI. For the very first `v0.1.0` publish, you can either run `python3 scripts/build_npm_cli.py --version 0.1.0 --stage-dir build/npm-cli` and `npm publish --access public` once locally while logged into npm, or temporarily set an `NPM_TOKEN` Actions secret for the first release, then attach the Trusted Publisher and delete `NPM_TOKEN`.)*
+
+### B. VS Code Marketplace & Open VSX (`dewdrop-vscode.vsix`)
+
+`dewdrop-vscode.vsix` is always built and attached to every GitHub Release. To also auto-publish it on tag pushes:
+
+1. **VS Code Marketplace (Microsoft):**
+   - Sign in and create a publisher at https://marketplace.visualstudio.com/manage (match `"publisher"` in `editors/vscode/package.json`, currently `"dewdrop"` — or update to `"dewlang"` if preferred).
+   - Create an Azure DevOps Personal Access Token at https://dev.azure.com → **User settings → Personal access tokens** with Organization set to **All accessible organizations** and scope **Marketplace → Manage**.
+   - Add the token as GitHub Actions secret `VSCE_PAT`.
+2. **Open VSX Registry (Cursor, VSCodium, Windsurf, Gitpod):**
+   - Sign in with GitHub at https://open-vsx.org, accept the **Publisher Agreement** under your profile settings, and create an access token under **Settings → Access Tokens**.
+   - Claim your namespace (matching `"publisher"` in `editors/vscode/package.json`).
+   - Add the token as GitHub Actions secret `OVSX_PAT`.
 
 ---
 
