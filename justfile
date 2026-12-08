@@ -539,6 +539,13 @@ language-service: dew
 vscode-bundle: language-service
     node editors/vscode/scripts/stage-wasm.mjs
 
+# Stage and verify the zero-dependency @dewdrop/cli npm package in build/npm-cli.
+npm-cli: language-service
+    {{ quote(PYTHON) }} scripts/build_npm_cli.py --npm-pack
+
+check-npm-cli: language-service
+    {{ quote(PYTHON) }} scripts/build_npm_cli.py --npm-pack
+
 dewfmt: dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_fmt.dew
 

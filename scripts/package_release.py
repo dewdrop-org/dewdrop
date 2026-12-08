@@ -1,15 +1,18 @@
-"""Archive a Dewdrop compiler and smoke-test the unpacked package."""
+"""Archive a Dewdrop compiler (.zip or .tar.gz) and smoke-test the unpacked package."""
 
 import argparse
 import ast
+import gzip
+import hashlib
+import io
 import os
 from pathlib import Path
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
-
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +27,80 @@ CLI_MODULES = (
     "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm", "link_wasm_js",
     "native_link", "package_link", "self_host_matrix", "test_dew", "wasm_debug", "windows_unwind",
 )
+TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench", "dewpkg")
+RUNTIME_SUFFIXES = (".dew", ".S", ".inc", ".def", ".wat", ".txt", ".wit", ".json")
+
+
+def is_tar_gz(path: Path) -> bool:
+    name = path.name.lower()
+    return name.endswith(".tar.gz") or name.endswith(".tgz")
+
+
+class ArchiveWriter:
+    """Deterministic .zip or .tar.gz archive writer with optional top-level root folder."""
+
+    def __init__(self, path: Path, *, tar_gz: bool, root_dir: str = "") -> None:
+        self.path = path
+        self.tar_gz = tar_gz
+        self.root_dir = root_dir.strip("/")
+        self._seen: set[str] = set()
+        self._zip = None
+        self._raw = None
+        self._gz = None
+        self._tar = None
+
+    def __enter__(self) -> "ArchiveWriter":
+        if self.tar_gz:
+            self._raw = self.path.open("wb")
+            self._gz = gzip.GzipFile(filename="", mode="wb", fileobj=self._raw, mtime=0)
+            self._tar = tarfile.open(fileobj=self._gz, mode="w", format=tarfile.USTAR_FORMAT)
+        else:
+            self._zip = zipfile.ZipFile(self.path, "w")
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.tar_gz:
+            if self._tar is not None:
+                self._tar.close()
+            if self._gz is not None:
+                self._gz.close()
+            if self._raw is not None:
+                self._raw.close()
+        elif self._zip is not None:
+            self._zip.close()
+
+    def add_bytes(self, name: str, data: bytes, permissions: int) -> None:
+        rel = name.lstrip("/")
+        if rel in self._seen:
+            return
+        self._seen.add(rel)
+        arcname = f"{self.root_dir}/{rel}" if self.root_dir else rel
+        if self.tar_gz:
+            info = tarfile.TarInfo(name=arcname)
+            info.size = len(data)
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            info.mode = permissions
+            self._tar.addfile(info, fileobj=io.BytesIO(data))
+        else:
+            info = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = (stat.S_IFREG | permissions) << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            self._zip.writestr(info, data)
+
+
+def extract_archive(archive_path: Path, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    if is_tar_gz(archive_path):
+        with tarfile.open(archive_path, "r:gz") as tf:
+            tf.extractall(destination, filter="data")
+    else:
+        with zipfile.ZipFile(archive_path) as zf:
+            zf.extractall(destination)
 
 
 def cli_module_closure():
@@ -50,61 +127,51 @@ def cli_module_closure():
     return sorted(discovered)
 
 
-def add_file(archive, name, data, permissions, seen=None):
-    if seen is not None:
-        if name in seen:
-            return
-        seen.add(name)
-    info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-    info.create_system = 3
-    info.external_attr = (stat.S_IFREG | permissions) << 16
-    info.compress_type = zipfile.ZIP_DEFLATED
-    archive.writestr(info, data)
+def add_runtime_and_stdlib(archive: ArchiveWriter) -> None:
+    for path in sorted((ROOT / "runtime").rglob("*")):
+        if path.is_file() and (path.name == "NOTICE.md" or path.suffix in RUNTIME_SUFFIXES):
+            archive.add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
+    for path in sorted((ROOT / "stdlib").glob("*.dew")):
+        archive.add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
 
 
-def add_debug_tools(archive, seen):
+def add_debug_tools(archive: ArchiveWriter) -> None:
     names = subprocess.check_output(("git", "ls-files", "-z", "--", *DEBUG_TOOL_PATHS), cwd=ROOT)
     for name in sorted(os.fsdecode(item) for item in names.split(b"\0") if item):
-        add_file(archive, name, (ROOT / name).read_bytes(), 0o644, seen)
+        archive.add_bytes(name, (ROOT / name).read_bytes(), 0o644)
 
 
-TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench", "dewpkg")
-
-
-def add_cli(archive, windows, seen, *, native_cli=None):
+def add_cli(archive: ArchiveWriter, windows: bool, *, native_cli=None, allow_missing_dewpkg: bool = False) -> None:
     suffix = ".exe" if windows else ""
     if native_cli is not None:
-        add_file(archive, f"dew{suffix}", native_cli.read_bytes(), 0o755, seen)
+        archive.add_bytes(f"dew{suffix}", native_cli.read_bytes(), 0o755)
         tool_dir = native_cli.resolve().parent
         for tool in TOOL_BINARIES:
             cand = tool_dir / f"{tool}{suffix}"
-            if tool in ("dewfmt", "dewpkg") and not windows and not cand.is_file():
+            if tool == "dewfmt" and not windows and not cand.is_file():
+                raise ValueError(f"native CLI package requires {cand}")
+            if tool == "dewpkg" and not windows and not allow_missing_dewpkg and not cand.is_file():
                 raise ValueError(f"native CLI package requires {cand}")
             if cand.is_file():
-                add_file(archive, f"{tool}{suffix}", cand.read_bytes(), 0o755, seen)
+                archive.add_bytes(f"{tool}{suffix}", cand.read_bytes(), 0o755)
     else:
-        add_file(archive, "dew", (ROOT / "dew").read_bytes(), 0o755, seen)
+        archive.add_bytes("dew", (ROOT / "dew").read_bytes(), 0o755)
         if windows:
-            add_file(archive, "dew.cmd", b'@echo off\r\npython "%~dp0dew" %*\r\n', 0o755, seen)
+            archive.add_bytes("dew.cmd", b'@echo off\r\npython "%~dp0dew" %*\r\n', 0o755)
         for module in cli_module_closure():
             path = f"scripts/{module}.py"
-            add_file(archive, path, (ROOT / path).read_bytes(), 0o644, seen)
-    for path in sorted((ROOT / "runtime").rglob("*")):
-        if path.is_file() and (path.name == "NOTICE.md" or
-                               path.suffix in (".dew", ".S", ".inc", ".def", ".wat", ".txt", ".wit", ".json")):
-            add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644, seen)
-    for path in sorted((ROOT / "stdlib").glob("*.dew")):
-        add_file(archive, path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644, seen)
+            archive.add_bytes(path, (ROOT / path).read_bytes(), 0o644)
+    add_runtime_and_stdlib(archive)
 
 
-def add_formatter(archive, args, compiler, work, seen):
+def add_formatter(archive: ArchiveWriter, args, compiler: Path, work: Path) -> None:
     from self_host_matrix import native_host_arch
 
     if sys.platform.startswith("linux") and not (args.windows or args.launcher or args.formatter_bundle):
         from build_fmt import build_fmt
         formatter = work / "dewfmt"
         build_fmt(formatter, compiler, native_host_arch())
-        add_file(archive, "dewfmt", formatter.read_bytes(), 0o755, seen)
+        archive.add_bytes("dewfmt", formatter.read_bytes(), 0o755)
         return
 
     bundle = args.formatter_bundle
@@ -115,18 +182,18 @@ def add_formatter(archive, args, compiler, work, seen):
         build(bundle / "dew-language.mjs", validate=False, compiler=None if args.launcher else compiler)
     server = "editors/vscode/server"
     for name in ("dew-language.mjs", "dew-language.wasm"):
-        add_file(archive, f"{server}/{name}", (bundle / name).read_bytes(), 0o644, seen)
+        archive.add_bytes(f"{server}/{name}", (bundle / name).read_bytes(), 0o644)
     for name in ("dewbug.mjs", "dewbug.wasm", "dewdrop.wasm"):
         extra = bundle / name
         if extra.exists():
-            add_file(archive, f"{server}/{name}", extra.read_bytes(), 0o644, seen)
+            archive.add_bytes(f"{server}/{name}", extra.read_bytes(), 0o644)
     for name in ("lsp.mjs", "fmt-cli.mjs", "dewdrop-wasm.mjs", "dewbug-wasm.mjs"):
         src_file = ROOT / server / name
         if src_file.exists():
-            add_file(archive, f"{server}/{name}", src_file.read_bytes(), 0o644, seen)
+            archive.add_bytes(f"{server}/{name}", src_file.read_bytes(), 0o644)
 
 
-def smoke_cli_project(cli_cmd, windows):
+def smoke_cli_project(cli_cmd, windows: bool) -> None:
     with tempfile.TemporaryDirectory(prefix="dew-user-project-") as directory:
         project = Path(directory)
         source = project / "hello.dew"
@@ -145,26 +212,44 @@ def smoke_cli_project(cli_cmd, windows):
             raise RuntimeError("packaged native example did not return 42")
 
 
-def package(args):
+def package(args) -> None:
     compiler = args.compiler.resolve(strict=True)
     output = args.output.resolve()
     if output == compiler or (output.exists() and output.samefile(compiler)):
         raise ValueError("package output aliases the compiler")
+    tar_gz = is_tar_gz(output)
+    root_dir = (args.root_dir or "").strip("/")
     name = "dewdrop.wasm" if args.wasi else "dewdrop.exe" if args.windows else "dewdrop"
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dewdrop-package-", dir=output.parent) as directory:
         work = Path(directory)
-        pending = work / "package.zip"
-        seen = set()
-        with zipfile.ZipFile(pending, "w") as archive:
-            add_file(archive, name, compiler.read_bytes(), 0o755, seen)
-            add_file(archive, "LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644, seen)
-            if not args.wasi:
-                add_cli(archive, args.windows, seen, native_cli=args.native_cli)
+        pending = work / ("package.tar.gz" if tar_gz else "package.zip")
+        with ArchiveWriter(pending, tar_gz=tar_gz, root_dir=root_dir) as archive:
+            archive.add_bytes(name, compiler.read_bytes(), 0o755)
+            archive.add_bytes("LICENSE", (ROOT / "LICENSE").read_bytes(), 0o644)
+            if args.wasi:
+                if args.wasi_bundle:
+                    bundle = args.wasi_bundle.resolve(strict=True)
+                    for extra_wasm in ("dew-language.wasm", "dewbug.wasm"):
+                        cand = bundle / extra_wasm
+                        if cand.is_file():
+                            archive.add_bytes(extra_wasm, cand.read_bytes(), 0o644)
+                    add_runtime_and_stdlib(archive)
+            else:
+                add_cli(
+                    archive,
+                    args.windows,
+                    native_cli=args.native_cli,
+                    allow_missing_dewpkg=args.allow_missing_dewpkg,
+                )
                 pkg_name = "dewpkg.exe" if args.windows else "dewpkg"
                 if args.dewpkg:
-                    add_file(archive, pkg_name, args.dewpkg.read_bytes(), 0o755, seen)
-                elif sys.platform.startswith("linux") and not (args.windows or args.native_cli or args.launcher) and args.compiler_kind == "dew":
+                    archive.add_bytes(pkg_name, args.dewpkg.read_bytes(), 0o755)
+                elif (
+                    sys.platform.startswith("linux")
+                    and not (args.windows or args.native_cli or args.launcher or args.allow_missing_dewpkg)
+                    and args.compiler_kind == "dew"
+                ):
                     from self_host_matrix import native_host_arch
                     platform = f"linux-{native_host_arch()}"
                     sources = (ROOT / "tooling/dewpkg/sources.txt").read_text().splitlines()
@@ -176,18 +261,25 @@ def package(args):
                     subprocess.run([sys.executable, ROOT / "scripts/link_native.py", platform, obj, tool,
                                     "--host-tls", "--allow-extern", "libc", "--runtime-dew", compiler], check=True)
                     subprocess.run(["strip", "-s", tool], check=True)
-                    add_file(archive, pkg_name, tool.read_bytes(), 0o755, seen)
+                    archive.add_bytes(pkg_name, tool.read_bytes(), 0o755)
+                for extra_bin in args.extra_bin:
+                    extra_path = extra_bin.resolve(strict=True)
+                    archive.add_bytes(extra_path.name, extra_path.read_bytes(), 0o755)
                 if args.native_cli is None and args.compiler_kind == "dew":
-                    add_formatter(archive, args, compiler, work, seen)
+                    add_formatter(archive, args, compiler, work)
             if args.with_debug_tools:
-                add_debug_tools(archive, seen)
+                add_debug_tools(archive)
             if args.windows_debug_server:
                 for filename in WINDOWS_SERVER_FILES:
                     path = args.windows_debug_server / filename
-                    add_file(archive, f"debugger/llvm/{filename}", path.read_bytes(), 0o644, seen)
-        extracted = work / "extracted"
-        with zipfile.ZipFile(pending) as archive:
-            archive.extractall(extracted)
+                    archive.add_bytes(f"debugger/llvm/{filename}", path.read_bytes(), 0o644)
+
+        extracted_base = work / "extracted"
+        extract_archive(pending, extracted_base)
+        extracted = extracted_base / root_dir if root_dir else extracted_base
+        if not (extracted / "LICENSE").is_file():
+            raise RuntimeError("packaged archive is missing LICENSE")
+
         binary = extracted / name
         binary.chmod(0o755)
         source = extracted / "smoke.dew"
@@ -222,7 +314,7 @@ def package(args):
                     tpath = extracted / f"{tool}{suffix}"
                     if tpath.is_file():
                         tpath.chmod(0o755)
-            cli_cmd = (cli,) if args.native_cli else (sys.executable, cli)
+            cli_cmd = (*args.launcher, cli) if args.native_cli else (sys.executable, cli)
             for subcmd, expected in (
                 (("--help",), b"usage: dew"),
                 (("test", "--help"), b"usage: dew test"),
@@ -237,10 +329,13 @@ def package(args):
             if args.compiler_kind == "dew" and not args.launcher:
                 smoke_cli_project(cli_cmd, args.windows)
         pending.replace(output)
+        if args.sha256:
+            digest = hashlib.sha256(output.read_bytes()).hexdigest()
+            output.with_name(f"{output.name}.sha256").write_text(f"{digest}  {output.name}\n", encoding="utf-8")
     print(f"Built and smoke-tested {output}")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("output", type=Path)
@@ -249,8 +344,16 @@ def main():
     format_ = parser.add_mutually_exclusive_group()
     format_.add_argument("--wasi", action="store_true")
     format_.add_argument("--windows", action="store_true")
+    parser.add_argument("--root-dir", default="",
+                        help="optional top-level directory prefix inside the archive (e.g. dewdrop-linux-x86_64)")
+    parser.add_argument("--wasi-bundle", type=Path,
+                        help="with --wasi, also bundle dew-language.wasm, dewbug.wasm, runtime/, and stdlib/")
     parser.add_argument("--native-cli", type=Path,
                         help="bundle a native zero-libc Dew CLI binary as `dew` instead of Python scripts")
+    parser.add_argument("--allow-missing-dewpkg", action="store_true",
+                        help="do not fail or auto-build dewpkg when absent (for cross-arch Linux builds)")
+    parser.add_argument("--extra-bin", type=Path, action="append", default=[],
+                        help="additional executable binary to include at the package root (repeatable)")
     parser.add_argument("--dewpkg", type=Path, help="prebuilt dewpkg for the target platform")
     parser.add_argument("--formatter-bundle", type=Path,
                         help="directory with the prebuilt portable dew-language.mjs and .wasm")
@@ -258,11 +361,15 @@ def main():
                         help="include the native debugger, editor extension, runtime sources and debug fixtures")
     parser.add_argument("--windows-debug-server", type=Path,
                         help="include a Windows LLDB server built by scripts/build_windows_debug_server.sh")
+    parser.add_argument("--sha256", action="store_true",
+                        help="write a <output>.sha256 checksum file alongside the archive")
     parser.add_argument("--wasmtime", default="wasmtime")
     parser.add_argument("--launcher", action="append", default=[], help="native emulator command prefix")
     args = parser.parse_args()
     if args.wasi and args.with_debug_tools:
         parser.error("--with-debug-tools requires a native compiler package")
+    if args.wasi_bundle and not args.wasi:
+        parser.error("--wasi-bundle requires --wasi")
     if args.windows_debug_server and not (args.windows and args.with_debug_tools):
         parser.error("--windows-debug-server requires --windows and --with-debug-tools")
     package(args)

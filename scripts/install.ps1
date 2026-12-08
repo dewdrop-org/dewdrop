@@ -113,10 +113,12 @@ function Resolve-ReleaseAsset {
         $match = $release.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
         if ($match) {
             $shaAsset = $release.assets | Where-Object { $_.name -eq "$assetName.sha256" } | Select-Object -First 1
+            $sumsAsset = $release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
             return [PSCustomObject]@{
-                Name        = $match.name
-                Url         = $match.browser_download_url
-                ChecksumUrl = if ($shaAsset) { $shaAsset.browser_download_url } else { $null }
+                Name         = $match.name
+                Url          = $match.browser_download_url
+                ChecksumUrl  = if ($shaAsset) { $shaAsset.browser_download_url } else { $null }
+                SumsUrl      = if ($sumsAsset) { $sumsAsset.browser_download_url } else { $null }
             }
         }
     }
@@ -221,15 +223,25 @@ try {
         Write-Info "Downloading $($asset.Url)"
         Invoke-WebRequest -Uri $asset.Url -OutFile $archivePath -UseBasicParsing
 
+        $expected = $null
         if ($asset.ChecksumUrl) {
             $expected = ((Invoke-RestMethod -Uri $asset.ChecksumUrl -UseBasicParsing) -split "\s+")[0].Trim()
-            if ($expected) {
-                $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
-                if ($actual -ine $expected) {
-                    throw "Checksum mismatch for $($asset.Name): expected $expected, got $actual"
+        } elseif ($asset.SumsUrl) {
+            $sumsText = Invoke-RestMethod -Uri $asset.SumsUrl -UseBasicParsing
+            foreach ($line in ($sumsText -split "`r?`n")) {
+                $parts = $line.Trim() -split "\s+"
+                if ($parts.Length -ge 2 -and ($parts[1] -eq $asset.Name -or $parts[1] -eq ("*" + $asset.Name))) {
+                    $expected = $parts[0].Trim()
+                    break
                 }
-                Write-Ok "SHA-256 checksum verified"
             }
+        }
+        if ($expected) {
+            $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+            if ($actual -ine $expected) {
+                throw "Checksum mismatch for $($asset.Name): expected $expected, got $actual"
+            }
+            Write-Ok "SHA-256 checksum verified"
         }
     }
 
@@ -241,11 +253,25 @@ try {
     }
     $transaction = "$InstallDir.install-lock"
     New-Item -ItemType Directory -Path $transaction | Out-Null
+    $rawStage = Join-Path $transaction "extract"
     $stageDir = Join-Path $transaction "stage"
     $backup = Join-Path $transaction "previous"
     $installedCandidate = $false
     try {
-        Expand-Archive -LiteralPath $archivePath -DestinationPath $stageDir
+        Expand-Archive -LiteralPath $archivePath -DestinationPath $rawStage
+        if (Test-Path -LiteralPath (Join-Path $rawStage "dewdrop.exe") -PathType Leaf) {
+            Move-Item -LiteralPath $rawStage -Destination $stageDir
+        } else {
+            $nested = Get-ChildItem -LiteralPath $rawStage -Directory | Where-Object {
+                Test-Path -LiteralPath (Join-Path $_.FullName "dewdrop.exe") -PathType Leaf
+            } | Select-Object -First 1
+            if ($nested) {
+                Move-Item -LiteralPath $nested.FullName -Destination $stageDir
+                Remove-Item -LiteralPath $rawStage -Recurse -Force
+            } else {
+                Move-Item -LiteralPath $rawStage -Destination $stageDir
+            }
+        }
         Test-CompilerInstallation $stageDir
         if (Test-Path -LiteralPath $InstallDir) {
             Move-Item -LiteralPath $InstallDir -Destination $backup
