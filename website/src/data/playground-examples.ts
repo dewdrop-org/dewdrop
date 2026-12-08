@@ -11,8 +11,7 @@ export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
     id: 'guards',
     label: 'Function Guards & Structs',
     filename: 'guards.dew',
-    description:
-      'Top-of-function pure `guard` preconditions, nominal structs with `mut` fields, and explicit host output.',
+    description: 'Precondition guards, nominal structs, and host output.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 struct Point {
@@ -42,8 +41,7 @@ pub fn main() -> U32 {
     id: 'borrows',
     label: 'Checked Arrays & Borrowing',
     filename: 'borrows.dew',
-    description:
-      'Pass `Array<U32>` by value to copy, or pass `&items` to `Ref<Array<U32>>` for zero-copy mutation with O(1) LIFO reclaim.',
+    description: 'By-value array copy vs. zero-copy Ref<Array<U32>> borrow.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 fn push_copy(items: Array<U32>, value: U32) -> U32 {
@@ -80,8 +78,7 @@ pub fn main() -> U32 {
     id: 'enums',
     label: 'Algebraic Enums & Match',
     filename: 'shapes.dew',
-    description:
-      'Nominal tagged unions with unit, tuple, and named-field variants, plus built-in prelude `Option<T>` and exhaustive `match`.',
+    description: 'Tagged enums, Option<T>, and exhaustive match.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 enum Shape {
@@ -125,8 +122,7 @@ pub fn main() -> U32 {
     id: 'recursion',
     label: 'Explicit Recursion & Depth Guards',
     filename: 'recursion.dew',
-    description:
-      'Opt-in `recursive fn` automatically inserts bounded 256-frame depth guards so recursion never overflows the stack silently.',
+    description: 'Opt-in recursive fn with bounded depth guards.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 recursive fn fib(n: U32) -> U32 {
@@ -158,8 +154,7 @@ pub fn main() -> U32 {
     id: 'refs',
     label: 'Generational Element Refs',
     filename: 'element_refs.dew',
-    description:
-      'Borrow individual array elements with `&arr[i]` and update them in place via `ref_get` / `ref_set` with generational liveness checks.',
+    description: 'In-place array element mutation via generational Ref<U32>.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 fn add_to_ref(slot: Ref<U32>, delta: U32) -> U32 {
@@ -183,8 +178,7 @@ pub fn main() -> U32 {
     id: 'traps',
     label: 'Deterministic Safety Trap (Exit 70)',
     filename: 'safety_trap.dew',
-    description:
-      'Violating a `guard ... panic`, dividing by zero, or indexing out of bounds traps deterministically with exit code 70 instead of UB.',
+    description: 'Guard panics and bounds violations trap cleanly with exit code 70.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 fn checked_ratio(total: U32, buckets: U32) -> U32 {

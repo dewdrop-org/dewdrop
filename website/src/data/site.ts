@@ -2,7 +2,7 @@ export const SITE = {
   name: 'dewdrop',
   title: 'dewdrop — Self-Hosted Systems Programming Language',
   description:
-    'Self-hosted ahead-of-time compiler for the Dew programming language. Direct-to-SSA with zero AST, deterministic bounded regions, zero GC, static zero-libc Linux binaries, and multi-memory WebAssembly.',
+    'Fast, memory-safe systems programming language compiling to static native binaries and WebAssembly with zero garbage collection.',
   domain: 'dewdrop.sh',
   url: 'https://dewdrop.sh',
   version: 'v0.1.0',
@@ -30,25 +30,25 @@ export const INSTALL_METHODS: InstallMethod[] = [
     id: 'unix',
     label: 'macOS / Linux',
     command: 'curl -fsSL https://dewdrop.sh/install.sh | sh',
-    note: 'Installs prebuilt native binaries into ~/.dewdrop (x86_64, aarch64, riscv64).',
+    note: 'Prebuilt static binaries for x86_64, aarch64, and riscv64.',
   },
   {
     id: 'npm',
     label: 'npm',
     command: 'npm install -g @dewlang/cli',
-    note: 'Zero-dependency WebAssembly CLI & Node.js >= 20 ESM/TS API (`dew`, `dewdrop`).',
+    note: 'Zero-dependency WebAssembly CLI & Node.js API.',
   },
   {
     id: 'mise',
     label: 'mise',
     command: 'mise use -g github:jtenner/dewdrop',
-    note: 'Installs pinned Dewdrop release archives automatically via mise.',
+    note: 'Pinned release archives managed by mise.',
   },
   {
     id: 'windows',
     label: 'Windows',
     command: 'irm https://dewdrop.sh/install.ps1 | iex',
-    note: 'PowerShell 5.1 & 7+ installer into %LOCALAPPDATA%\\Dewdrop (x86_64).',
+    note: 'PowerShell installer for Windows x86_64.',
   },
 ];
 
