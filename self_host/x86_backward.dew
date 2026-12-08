@@ -457,6 +457,78 @@ fn bw_flush_all(bcode: Words, ins: Words, st: Words, spilled: Words) -> Unit {
     bw_flush_mask(bcode, ins, st, spilled, BW_SAFE_VOLATILE_MASK);
 }
 
+// Forward live-in stack-homed parameters (SysV ABI regs rdi,rsi,rdx,rcx,r8,r9) directly
+// into demanded `bw_home` registers right after `native_prologue` without reloading from stack.
+fn bw_flush_entry_params(bcode: Words, ins: Words, st: Words, spilled: Words, tape: Words, arity: U32) -> Unit {
+    // Map stack home -> ABI arg register (1 + reg) for integer params 0..min(arity,6)-1.
+    let param_homes: Array<U32> = [];
+    let param_abirs: Array<U32> = [];
+    var row = 7u32;
+    var p_idx = 0u32;
+    var int_ord = 0u32;
+    while row < tape.length && p_idx < arity {
+        if tape[row] == OP_PARAM {
+            let pty = tape[row + 6];
+            if !float_type(pty) && !vector_type(pty) {
+                if int_ord < 6 && tape[row + 5] < HOME_XMM_TAG {
+                    let ph = tape[row + 1];
+                    if bw_is_stack_home(bcode, ph) {
+                        param_homes.push(ph);
+                        param_abirs.push(x86_argument(int_ord));
+                    }
+                }
+                int_ord = int_ord + 1;
+            }
+            p_idx = p_idx + 1;
+        }
+        row = row + 7;
+    }
+    if param_homes.length == 0 {
+        bw_flush_all(bcode, ins, st, spilled);
+        return;
+    }
+    // Collect direct ABI->bw_home forwards before calling bw_flush_all so ABI moves
+    // run FIRST (immediately after native_prologue) before any stack reloads clobber rdi/rsi/r8/r9!
+    let mv_dst: Array<U32> = [];
+    let mv_src: Array<U32> = [];
+    let mv_wide: Array<U32> = [];
+    var r = 6u32;
+    while r <= 11 {
+        if st[r] != 0 {
+            let h = st[r] - 1;
+            let wide = st[16 + r];
+            var pi = 0u32;
+            while pi < param_homes.length {
+                if param_homes[pi] == h && (param_abirs[pi] == r || r == 10 || r == 11) {
+                    if param_abirs[pi] != r || wide == 0 {
+                        mv_dst.push(r);
+                        mv_src.push(param_abirs[pi]);
+                        mv_wide.push(wide);
+                    }
+                    st[r] = 0;
+                    st[16 + r] = 0;
+                    st[BW_ST_WANT_BASE + r] = 0;
+                    break;
+                }
+                pi = pi + 1;
+            }
+        }
+        r = r + 1;
+    }
+    // Emit remaining stack reloads FIRST into bcode (so they execute AFTER ABI moves).
+    bw_flush_all(bcode, ins, st, spilled);
+    // Emit ABI register moves LAST into bcode (so they execute IMMEDIATELY after prologue).
+    if mv_dst.length != 0 {
+        bw_reset_ins(ins, bcode[1]);
+        var mi = 0u32;
+        while mi < mv_dst.length {
+            let _ = x86_move(ins, mv_dst[mi], mv_src[mi], mv_wide[mi] != 0);
+            mi = mi + 1;
+        }
+        let _ = bw_prepend_ins(bcode, ins);
+    }
+}
+
 fn bw_flush_home(bcode: Words, ins: Words, st: Words, spilled: Words, home: U32) -> Unit {
     let tag = home + 1;
     var r = 6u32;
@@ -1294,11 +1366,15 @@ fn bw_can_simple_call(tape: Words, row: U32, module: Words, code: Words) -> Bool
     if tape[row + 3] != 0 && (vector_type(rty) || (explicit && float_type(rty))) { return false; }
     var arg = tape[row + 2];
     var count = 0u32;
+    var fwd_cnt = 0u32;
     while arg != 0 {
         let v = unalias(tape, tape[arg + 1]);
         let ty = tape[v + 6];
         if explicit && (vector_type(ty) || float_type(ty)) { return false; }
-        if native_forwarded(tape, v) { return false; }
+        if native_forwarded(tape, v) {
+            fwd_cnt = fwd_cnt + 1;
+            if fwd_cnt > 1 { return false; }
+        }
         count = count + 1;
         if count > 6 { return false; }
         arg = tape[arg + 2];
@@ -1406,40 +1482,51 @@ fn bw_emit_simple_call(
     var rax_arg = U32_MAX;
     i = 0;
     while i < argc {
-        let v = arg_vals[i];
-        let keep_i = (arg_keep & (1u32 << i)) != 0;
-        if tape[v] != OP_CONST {
-            let h = if tape[v] == OP_PARAM && tape[v + 5] < HOME_XMM_TAG { tape[v + 1] } else { tape[v + 5] };
-            let wide = native_wide(tape, v);
-            if bw_is_stack_home(bcode, h) {
-                if rax_ok != 0 && v == rax_ok && rax_arg == U32_MAX {
-                    rax_arg = i;
-                    arg_src_reg[i] = X86_REG_RAX;
-                    st[BW_ST_RAX_ROW] = v;
-                } else if keep_i {
-                    let prev_r = bw_find_home(st, h, wide);
-                    if prev_r < X86_REG_NONE {
-                        arg_src_reg[i] = prev_r;
-                    } else {
-                        let abi_r = x86_argument(i);
-                        var chosen = X86_REG_NONE;
-                        if (pool & (1u32 << abi_r)) != 0 && (used_bw & (1u32 << abi_r)) == 0 {
-                            chosen = abi_r;
+        if native_forwarded(tape, arg_vals[i]) {
+            rax_arg = i;
+            arg_src_reg[i] = X86_REG_RAX;
+            break;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < argc {
+        if i != rax_arg {
+            let v = arg_vals[i];
+            let keep_i = (arg_keep & (1u32 << i)) != 0;
+            if tape[v] != OP_CONST {
+                let h = if tape[v] == OP_PARAM && tape[v + 5] < HOME_XMM_TAG { tape[v + 1] } else { tape[v + 5] };
+                let wide = native_wide(tape, v);
+                if bw_is_stack_home(bcode, h) {
+                    if rax_ok != 0 && v == rax_ok && rax_arg == U32_MAX {
+                        rax_arg = i;
+                        arg_src_reg[i] = X86_REG_RAX;
+                        st[BW_ST_RAX_ROW] = v;
+                    } else if keep_i {
+                        let prev_r = bw_find_home(st, h, wide);
+                        if prev_r < X86_REG_NONE {
+                            arg_src_reg[i] = prev_r;
                         } else {
-                            let avail = safe_non_abi & (U32_MAX ^ used_bw);
-                            var k = 6u32;
-                            while k <= 11 {
-                                if (avail & (1u32 << k)) != 0 { chosen = k; break; }
-                                k = k + 1;
+                            let abi_r = x86_argument(i);
+                            var chosen = X86_REG_NONE;
+                            if (pool & (1u32 << abi_r)) != 0 && (used_bw & (1u32 << abi_r)) == 0 {
+                                chosen = abi_r;
+                            } else {
+                                let avail = safe_non_abi & (U32_MAX ^ used_bw);
+                                var k = 6u32;
+                                while k <= 11 {
+                                    if (avail & (1u32 << k)) != 0 { chosen = k; break; }
+                                    k = k + 1;
+                                }
                             }
-                        }
-                        if chosen < X86_REG_NONE {
-                            st[chosen] = h + 1;
-                            st[16 + chosen] = if wide { 1u32 } else { 0u32 };
-                            st[BW_ST_WANT_BASE + chosen] = 0;
-                            st[BW_ST_FLAGS] = st[BW_ST_FLAGS] | 4u32;
-                            used_bw = used_bw | (1u32 << chosen);
-                            arg_src_reg[i] = chosen;
+                            if chosen < X86_REG_NONE {
+                                st[chosen] = h + 1;
+                                st[16 + chosen] = if wide { 1u32 } else { 0u32 };
+                                st[BW_ST_WANT_BASE + chosen] = v / 7;
+                                st[BW_ST_FLAGS] = st[BW_ST_FLAGS] | 4u32;
+                                used_bw = used_bw | (1u32 << chosen);
+                                arg_src_reg[i] = chosen;
+                            }
                         }
                     }
                 }
