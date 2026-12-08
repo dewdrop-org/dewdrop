@@ -315,17 +315,40 @@ def package(args) -> None:
                     if tpath.is_file():
                         tpath.chmod(0o755)
             cli_cmd = (*args.launcher, cli) if args.native_cli else (sys.executable, cli)
-            for subcmd, expected in (
-                (("--help",), b"usage: dew"),
-                (("test", "--help"), b"usage: dew test"),
-                (("bench", "--help"), b"usage: dew bench"),
-                (("build", "--help"), b"usage: dew build"),
-            ):
-                result = subprocess.run((*cli_cmd, *subcmd), cwd=work,
-                                        capture_output=True, timeout=60)
-                if result.returncode or result.stderr or expected not in result.stdout:
-                    raise RuntimeError(f"packaged dew {' '.join(subcmd)} failed with status {result.returncode}: "
-                                       f"{result.stderr!r}")
+            if args.native_cli and args.launcher:
+                # Under user-mode emulation (e.g. qemu-riscv64 without binfmt_misc),
+                # `dew test`/`dew bench` cannot execve a foreign-arch sibling binary
+                # directly; verify each packaged binary under the launcher instead.
+                checks = [
+                    ((*cli_cmd, "--help"), b"usage: dew", "dew --help"),
+                    ((*cli_cmd, "build", "--help"), b"usage: dew build", "dew build --help"),
+                ]
+                for tool, expected in (
+                    ("dewtest", b"usage: dew test"),
+                    ("dewbench", b"usage: dew bench"),
+                    ("dewfmt", b"usage:"),
+                    ("dewlink", b"usage:"),
+                ):
+                    tpath = extracted / f"{tool}{suffix}"
+                    if tpath.is_file():
+                        checks.append(((*args.launcher, tpath, "--help"), expected, f"{tool} --help"))
+                for cmd, expected, label in checks:
+                    result = subprocess.run(cmd, cwd=work, capture_output=True, timeout=60)
+                    if result.returncode or result.stderr or expected not in result.stdout:
+                        raise RuntimeError(f"packaged {label} failed with status {result.returncode}: "
+                                           f"{result.stderr!r}")
+            else:
+                for subcmd, expected in (
+                    (("--help",), b"usage: dew"),
+                    (("test", "--help"), b"usage: dew test"),
+                    (("bench", "--help"), b"usage: dew bench"),
+                    (("build", "--help"), b"usage: dew build"),
+                ):
+                    result = subprocess.run((*cli_cmd, *subcmd), cwd=work,
+                                            capture_output=True, timeout=60)
+                    if result.returncode or result.stderr or expected not in result.stdout:
+                        raise RuntimeError(f"packaged dew {' '.join(subcmd)} failed with status {result.returncode}: "
+                                           f"{result.stderr!r}")
             if args.compiler_kind == "dew" and not args.launcher:
                 smoke_cli_project(cli_cmd, args.windows)
         pending.replace(output)
