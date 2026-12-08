@@ -1,0 +1,411 @@
+// Post-plan_scalar O(N) function-local TapeIndex (Epoch 2).
+// Built once per function in a single forward scan (~16-24 B/row) ignoring OP_DEBUG rows
+// so --opt=release --debug-info=full emits byte-identical code to --opt=release (BUILD-04).
+//
+// Flat Words layout:
+//   Header [0..15]:
+//     0: n_rows           (tape.length / 7)
+//     1: flags            (bit 0: has_match_table, bit 1: non_block_tgt, bit 2: xmm_built,
+//                          bit 3: xmm_always_live, bit 4: xmm_any, bit 5: vec_any)
+//     2: loops_off        (start of flat [hdr, lb] pairs sorted by hdr)
+//     3: loops_len        (word count = 2 * num_loops)
+//     4: blocks_off       (start of sorted OP_BLOCK row offsets)
+//     5: blocks_len       (num_blocks)
+//     6: bchunks_off      (start of 32-block [min_pred, max_pred] dominance chunks)
+//     7: bchunks_len      (word count = 2 * ceil(num_blocks / 32))
+//     8: vec_max_off      (optional n_rows prefix-max of live xmm0..5 vec tape[r+4], 0 if none)
+//     9: xmm_max_off      (optional n_rows prefix-max of XMM-homed tape[r+4], 0 if none)
+//    10: aux0             (caller metadata word 0 to keep <= 6 params for Goose bootstrap)
+//    11: aux1             (caller metadata word 1)
+//    12: aux2             (caller metadata word 2)
+//    13: aux3             (caller metadata word 3)
+//   Per-row table [16 .. 16 + n_rows * 4 - 1], stride 4:
+//    +0: pred_count       (low 31 bits; bit 31 = xmm_hdr_phi flag on loop header)
+//    +1: first_pred       (min predecessor row targeting this row; 0 if pred_count == 0)
+//    +2: last_pred        (max predecessor row targeting this row; 0 if pred_count == 0)
+//    +3: dom_jump_max     (max OP_EDGE/OP_BRANCH target emitted strictly before this row)
+
+const TIDX_HDR_WORDS: U32 = 16
+const TIDX_ROW_STRIDE: U32 = 4
+const TIDX_N_ROWS: U32 = 0
+const TIDX_FLAGS: U32 = 1
+const TIDX_LOOPS_OFF: U32 = 2
+const TIDX_LOOPS_LEN: U32 = 3
+const TIDX_BLOCKS_OFF: U32 = 4
+const TIDX_BLOCKS_LEN: U32 = 5
+const TIDX_BCHUNKS_OFF: U32 = 6
+const TIDX_BCHUNKS_LEN: U32 = 7
+const TIDX_VEC_MAX_OFF: U32 = 8
+const TIDX_XMM_MAX_OFF: U32 = 9
+const TIDX_AUX0: U32 = 10
+const TIDX_AUX1: U32 = 11
+const TIDX_AUX2: U32 = 12
+const TIDX_AUX3: U32 = 13
+const TIDX_LNEST_OFF: U32 = 14
+
+const TIDX_F_PRED_CNT: U32 = 0
+const TIDX_F_FIRST_PRED: U32 = 1
+const TIDX_F_LAST_PRED: U32 = 2
+const TIDX_F_DOM_MAX: U32 = 3
+
+const TIDX_FLAG_HAS_MATCH_TABLE: U32 = 1
+const TIDX_FLAG_NON_BLOCK_TGT: U32 = 2
+const TIDX_FLAG_XMM_BUILT: U32 = 4
+const TIDX_FLAG_XMM_ALWAYS: U32 = 8
+const TIDX_FLAG_XMM_ANY: U32 = 16
+const TIDX_FLAG_VEC_ANY: U32 = 32
+
+fn tidx_record_pred(tape: Words, tidx: Words, target: U32, from_row: U32, end: U32) -> U32 {
+    if target < 7 || target >= end { return 0u32; }
+    let non_blk = if tape[target] != OP_BLOCK { TIDX_FLAG_NON_BLOCK_TGT } else { 0u32 };
+    let tb = TIDX_HDR_WORDS + (target / 7) * TIDX_ROW_STRIDE;
+    let raw = tidx[tb];
+    let cnt = raw & U32_LOW31_MASK;
+    if cnt == 0 { tidx[tb + TIDX_F_FIRST_PRED] = from_row; }
+    tidx[tb] = (raw & U32_SIGN_BIT) | (cnt + 1);
+    tidx[tb + TIDX_F_LAST_PRED] = from_row;
+    non_blk
+}
+
+fn tape_index_build(tape: Words, tidx: Words) -> Unit {
+    let end = tape.length;
+    let n_rows = end / 7;
+    append_zero_words(tidx, TIDX_HDR_WORDS + n_rows * TIDX_ROW_STRIDE);
+    tidx[TIDX_N_ROWS] = n_rows;
+    let loops_buf: Array<U32> = [];
+    let blocks_buf: Array<U32> = [];
+    var flags = 0u32;
+    var cur_dom_max = 0u32;
+    var r = 7u32;
+    var ri = 1u32;
+    while r < end {
+        let rb = TIDX_HDR_WORDS + ri * TIDX_ROW_STRIDE;
+        tidx[rb + TIDX_F_DOM_MAX] = cur_dom_max;
+        let op = tape[r];
+        if op == OP_DEBUG {
+            r = r + 7;
+            ri = ri + 1;
+            continue;
+        }
+        if op == OP_BLOCK {
+            blocks_buf.push(r);
+            if tape[r + 2] > r {
+                x86_push_loop_interval(&loops_buf, r, tape[r + 2]);
+            }
+        } else if op == OP_EDGE {
+            let tgt = tape[r + 2];
+            if tgt > cur_dom_max { cur_dom_max = tgt; }
+            if tgt < r && tgt >= 7 {
+                x86_push_loop_interval(&loops_buf, tgt, r);
+            }
+            flags = flags | tidx_record_pred(tape, tidx, tgt, r, end);
+        } else if op == OP_BRANCH {
+            let t1 = tape[r + 2];
+            let t2 = tape[r + 6];
+            if t1 > cur_dom_max { cur_dom_max = t1; }
+            if t2 > cur_dom_max { cur_dom_max = t2; }
+            flags = flags | tidx_record_pred(tape, tidx, t1, r, end);
+            if t2 != t1 {
+                flags = flags | tidx_record_pred(tape, tidx, t2, r, end);
+            }
+        } else if op == OP_MATCH_TABLE {
+            flags = flags | TIDX_FLAG_HAS_MATCH_TABLE;
+        }
+        r = r + 7;
+        ri = ri + 1;
+    }
+    let loops_off = tidx.length;
+    var li = 0u32;
+    while li < loops_buf.length {
+        tidx.push(loops_buf[li]);
+        li = li + 1;
+    }
+    tidx[TIDX_LOOPS_OFF] = loops_off;
+    tidx[TIDX_LOOPS_LEN] = loops_buf.length;
+
+    let blocks_off = tidx.length;
+    var bi = 0u32;
+    while bi < blocks_buf.length {
+        tidx.push(blocks_buf[bi]);
+        bi = bi + 1;
+    }
+    tidx[TIDX_BLOCKS_OFF] = blocks_off;
+    tidx[TIDX_BLOCKS_LEN] = blocks_buf.length;
+
+    let bchunks_off = tidx.length;
+    var ci = 0u32;
+    while ci < blocks_buf.length {
+        var cmin = U32_MAX;
+        var cmax = 0u32;
+        var ck = ci;
+        let clim = if ci + 32 < blocks_buf.length { ci + 32 } else { blocks_buf.length };
+        while ck < clim {
+            let bb = TIDX_HDR_WORDS + (blocks_buf[ck] / 7) * TIDX_ROW_STRIDE;
+            if (tidx[bb] & U32_LOW31_MASK) != 0 {
+                let fp = tidx[bb + TIDX_F_FIRST_PRED];
+                let lp = tidx[bb + TIDX_F_LAST_PRED];
+                if fp < cmin { cmin = fp; }
+                if lp > cmax { cmax = lp; }
+            }
+            ck = ck + 1;
+        }
+        tidx.push(cmin);
+        tidx.push(cmax);
+        ci = clim;
+    }
+    tidx[TIDX_BCHUNKS_OFF] = bchunks_off;
+    tidx[TIDX_BCHUNKS_LEN] = tidx.length - bchunks_off;
+    if loops_buf.length != 0 {
+        let lnest_off = tidx.length;
+        let ln_buf: Array<U32> = [];
+        x86_build_loop_nest(&loops_buf, n_rows + 1, &ln_buf);
+        var lni = 0u32;
+        while lni < ln_buf.length {
+            tidx.push(ln_buf[lni]);
+            lni = lni + 1;
+        }
+        tidx[TIDX_LNEST_OFF] = lnest_off;
+    }
+    tidx[TIDX_FLAGS] = flags;
+}
+
+fn tidx_copy_loops(tidx: Words, out: Words) -> Unit {
+    let loff = tidx[TIDX_LOOPS_OFF];
+    let llen = tidx[TIDX_LOOPS_LEN];
+    var i = 0u32;
+    while i < llen {
+        out.push(tidx[loff + i]);
+        i = i + 1;
+    }
+}
+
+fn tidx_copy_loop_nest(tidx: Words, out: Words) -> Unit {
+    let lnoff = tidx[TIDX_LNEST_OFF];
+    if lnoff == 0 { return; }
+    let n = tidx[TIDX_N_ROWS] + 1;
+    var i = 0u32;
+    while i < n {
+        out.push(tidx[lnoff + i]);
+        i = i + 1;
+    }
+}
+
+fn tape_index_build_xmm(tape: Words, tidx: Words, has_vec_or_fp: Bool) -> Unit {
+    if !has_vec_or_fp {
+        tidx[TIDX_FLAGS] = tidx[TIDX_FLAGS] | TIDX_FLAG_XMM_BUILT;
+        return;
+    }
+    let end = tape.length;
+    let n_rows = tidx[TIDX_N_ROWS];
+    let vec_buf: Array<U32> = [0u32];
+    let xmm_buf: Array<U32> = [0u32];
+    var vec_cur_max = 0u32;
+    var xmm_cur_max = 0u32;
+    var vec_any = false;
+    var xmm_any = false;
+    var xmm_always = false;
+    var r = 7u32;
+    while r < end {
+        vec_buf.push(vec_cur_max);
+        xmm_buf.push(xmm_cur_max);
+        let op = tape[r];
+        if op != OP_DEBUG {
+            if vector_type(tape[r + 6]) && tape[r + 3] != 0 {
+                let vh = tape[r + 5];
+                if vh >= U32_SIGN_BIT && (vh & 31) < 6 {
+                    vec_any = true;
+                    if tape[r + 4] > vec_cur_max { vec_cur_max = tape[r + 4]; }
+                }
+            }
+            if op == OP_PARAM && (vector_type(tape[r + 6]) || x86_xmm_home(tape, r) != 0) {
+                xmm_always = true;
+            } else if op == OP_CONST && x86_xmm_home(tape, r) != 0 {
+                xmm_always = true;
+            } else if (op == OP_MUTABLE_PHI || op == OP_PHI || (is_instruction(op) && op != OP_CALL)) &&
+                x86_xmm_home(tape, r) != 0 {
+                xmm_any = true;
+                if tape[r + 4] > xmm_cur_max { xmm_cur_max = tape[r + 4]; }
+                if op == OP_MUTABLE_PHI {
+                    let ph = tape[r + 2];
+                    if ph >= 7 && ph < end && tape[ph] == OP_BLOCK && r >= ph && r < tape[ph + 2] {
+                        let pb = TIDX_HDR_WORDS + (ph / 7) * TIDX_ROW_STRIDE;
+                        tidx[pb] = tidx[pb] | U32_SIGN_BIT;
+                    }
+                }
+            }
+        }
+        r = r + 7;
+    }
+    var flags = tidx[TIDX_FLAGS] | TIDX_FLAG_XMM_BUILT;
+    if vec_any {
+        flags = flags | TIDX_FLAG_VEC_ANY;
+        let voff = tidx.length;
+        var vi = 0u32;
+        while vi < n_rows {
+            tidx.push(vec_buf[vi]);
+            vi = vi + 1;
+        }
+        tidx[TIDX_VEC_MAX_OFF] = voff;
+    }
+    if xmm_always {
+        flags = flags | TIDX_FLAG_XMM_ALWAYS;
+    } else if xmm_any {
+        flags = flags | TIDX_FLAG_XMM_ANY;
+        let xoff = tidx.length;
+        var xi = 0u32;
+        while xi < n_rows {
+            tidx.push(xmm_buf[xi]);
+            xi = xi + 1;
+        }
+        tidx[TIDX_XMM_MAX_OFF] = xoff;
+    }
+    tidx[TIDX_FLAGS] = flags;
+}
+
+fn tidx_pred_count(tidx: Words, row: U32) -> U32 {
+    tidx[TIDX_HDR_WORDS + (row / 7) * TIDX_ROW_STRIDE + TIDX_F_PRED_CNT] & U32_LOW31_MASK
+}
+
+fn tidx_first_pred(tidx: Words, row: U32) -> U32 {
+    tidx[TIDX_HDR_WORDS + (row / 7) * TIDX_ROW_STRIDE + TIDX_F_FIRST_PRED]
+}
+
+fn tidx_last_pred(tidx: Words, row: U32) -> U32 {
+    tidx[TIDX_HDR_WORDS + (row / 7) * TIDX_ROW_STRIDE + TIDX_F_LAST_PRED]
+}
+
+fn tidx_dom_jump_max(tidx: Words, row: U32) -> U32 {
+    tidx[TIDX_HDR_WORDS + (row / 7) * TIDX_ROW_STRIDE + TIDX_F_DOM_MAX]
+}
+
+fn tidx_single_pred_block(tape: Words, tidx: Words, blk: U32, from_br: U32) -> Bool {
+    if blk < 7 || tape[blk] != OP_BLOCK || tape[blk + 2] != 0 { return false; }
+    let tb = TIDX_HDR_WORDS + (blk / 7) * TIDX_ROW_STRIDE;
+    let cnt = tidx[tb] & U32_LOW31_MASK;
+    cnt == 0 || (cnt == 1 && tidx[tb + TIDX_F_FIRST_PRED] == from_br)
+}
+
+fn tidx_enclosing_loop(tidx: Words, br: U32, no: U32) -> U64 {
+    let loff = tidx[TIDX_LOOPS_OFF];
+    let llen = tidx[TIDX_LOOPS_LEN];
+    var enc_hdr = 0u32;
+    var enc_lb = 0u32;
+    var li = 0u32;
+    while li < llen {
+        let lh = tidx[loff + li];
+        if lh >= br { break; }
+        let llb = tidx[loff + li + 1];
+        if llb > no {
+            enc_hdr = lh;
+            enc_lb = llb;
+        }
+        li = li + 2;
+    }
+    u32_pair(enc_hdr, enc_lb)
+}
+
+// Returns true iff every OP_EDGE / OP_BRANCH targeting any row in [start_row, end_row)
+// originates inside [min_ok, max_ok). Exact O(log B + B_region/32).
+fn tidx_region_dominated(tape: Words, tidx: Words, start_row: U32, end_row: U32, min_ok: U32, max_ok: U32) -> Bool {
+    if start_row >= end_row { return true; }
+    if (tidx[TIDX_FLAGS] & TIDX_FLAG_NON_BLOCK_TGT) != 0 {
+        var scan = 7u32;
+        let tend = tape.length;
+        while scan < tend {
+            if scan < min_ok || scan >= max_ok {
+                let sop = tape[scan];
+                if sop == OP_EDGE {
+                    let t = tape[scan + 2];
+                    if t >= start_row && t < end_row { return false; }
+                } else if sop == OP_BRANCH {
+                    let t1 = tape[scan + 2];
+                    let t2 = tape[scan + 6];
+                    if (t1 >= start_row && t1 < end_row) || (t2 >= start_row && t2 < end_row) { return false; }
+                }
+            }
+            scan = scan + 7;
+        }
+        return true;
+    }
+    let boff = tidx[TIDX_BLOCKS_OFF];
+    let blen = tidx[TIDX_BLOCKS_LEN];
+    if blen == 0 { return true; }
+    var lo = 0u32;
+    var hi = blen;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if tidx[boff + mid] < start_row { lo = mid + 1; } else { hi = mid; }
+    }
+    let choff = tidx[TIDX_BCHUNKS_OFF];
+    var bi = lo;
+    while bi < blen {
+        let b = tidx[boff + bi];
+        if b >= end_row { break; }
+        if (bi & 31) == 0 && bi + 32 <= blen && tidx[boff + bi + 31] < end_row {
+            let co = choff + ((bi >> 5) << 1);
+            let cmin = tidx[co];
+            let cmax = tidx[co + 1];
+            if cmin < min_ok || cmax >= max_ok { return false; }
+            bi = bi + 32;
+            continue;
+        }
+        let bb = TIDX_HDR_WORDS + (b / 7) * TIDX_ROW_STRIDE;
+        if (tidx[bb] & U32_LOW31_MASK) != 0 {
+            if tidx[bb + TIDX_F_FIRST_PRED] < min_ok || tidx[bb + TIDX_F_LAST_PRED] >= max_ok {
+                return false;
+            }
+        }
+        bi = bi + 1;
+    }
+    true
+}
+
+fn tidx_vec_loop_entry_ok(tape: Words, tidx: Words, hdr: U32, probes: Words, max_rows: U32) -> Bool {
+    let lb = tape[hdr + 2];
+    if lb <= hdr || lb - hdr > VEC_TAPE_STRIDE * max_rows ||
+        tape[lb] != OP_EDGE || tape[lb + 2] != hdr || tape[lb + 6] != 0 ||
+        hdr < VEC_TAPE_STRIDE * 2 {
+        return false;
+    }
+    var pre = hdr - VEC_TAPE_STRIDE;
+    while pre >= VEC_TAPE_STRIDE && x86_vec_meta(tape[pre]) { pre = pre - VEC_TAPE_STRIDE; }
+    if pre < VEC_TAPE_STRIDE || tape[pre] != OP_EDGE || tape[pre + 2] != hdr || tape[pre + 4] != hdr {
+        return false;
+    }
+    if tidx_pred_count(tidx, hdr) != 2 { return false; }
+    var pchk = 0u32;
+    while pchk < probes.length {
+        if probes[pchk] >= hdr && probes[pchk] <= lb { return false; }
+        pchk = pchk + PROBE_STRIDE;
+    }
+    true
+}
+
+fn tidx_vec_live_at(tidx: Words, at: U32) -> Bool {
+    if (tidx[TIDX_FLAGS] & TIDX_FLAG_VEC_ANY) == 0 { return false; }
+    let voff = tidx[TIDX_VEC_MAX_OFF];
+    tidx[voff + at / 7] >= at
+}
+
+fn tidx_vec_xmm_live_at_hdr(tape: Words, tidx: Words, hdr: U32, lb: U32) -> Bool {
+    let flags = tidx[TIDX_FLAGS];
+    if (flags & TIDX_FLAG_XMM_ALWAYS) != 0 { return true; }
+    if (flags & TIDX_FLAG_XMM_ANY) == 0 { return false; }
+    let xoff = tidx[TIDX_XMM_MAX_OFF];
+    let max_before_hdr = tidx[xoff + hdr / 7];
+    if max_before_hdr >= hdr { return true; }
+    let loff = tidx[TIDX_LOOPS_OFF];
+    let llen = tidx[TIDX_LOOPS_LEN];
+    var li = 0u32;
+    while li < llen {
+        let ls = tidx[loff + li];
+        if ls >= hdr { break; }
+        if tidx[loff + li + 1] > lb {
+            if max_before_hdr > ls { return true; }
+            break;
+        }
+        li = li + 2;
+    }
+    if tidx[xoff + lb / 7] > lb { return true; }
+    (tidx[TIDX_HDR_WORDS + (hdr / 7) * TIDX_ROW_STRIDE] & U32_SIGN_BIT) != 0
+}
