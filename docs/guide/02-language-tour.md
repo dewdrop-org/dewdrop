@@ -158,6 +158,21 @@ Key rules:
 - **Visibility:** `pub fn` exports a function at the native/Wasm ABI boundary *if* its parameters and return type are host-representable scalars (or JS-hoistable types on `wasm32-js`); otherwise it remains callable within the Dew package.
 - **Evaluation order:** Function arguments, struct initializers, array elements, and binary operands always evaluate strictly **left to right**.
 
+### First-parameter method calls
+
+Any free function taking at least one parameter can be called with dot-call syntax, where the receiver is passed as the first argument (`value.f(arg)` is syntax sugar for `f(value, arg)`):
+
+```dew
+fn scale(n: U32, factor: U32) -> U32 { n * factor }
+fn identity<t>(x: t) -> t { x }
+
+let total = (21u32)
+    .scale(2u32)
+    .identity::<U32>() // 42
+```
+
+First-parameter method calls work with primitives, structs, enums, strings, arrays, `Ref<Array<T>>`, and generic functions (both inferred and with explicit `::<Type>` arguments). Member and method chains starting with `.` may continue across lines without parentheses. The receiver evaluates before the remaining arguments, and by-value copy vs. `Ref<...>` borrow semantics are identical to a positional call. Built-in array `.push(item)` always takes precedence on arrays.
+
 ### Function guards (`guard`)
 
 You can place pure precondition guards at the very top of a function body using `guard <expr> panic` or `guard <expr> return [expr]`. When `<expr>` (`Bool`) is `true`, the guard triggers immediately; otherwise the negated fact is proven for the rest of the function—and at direct call sites, the compiler inlines the guard and skips straight to the unchecked body (eliminating guards that the caller already proved):

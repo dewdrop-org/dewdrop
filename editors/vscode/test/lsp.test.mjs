@@ -519,6 +519,27 @@ async function testAuditRegressions() {
   for (let i = 0; i + 6 < namedDiags.length; i += 7) namedCodes.push(namedDiags[i + 6]);
   assert.deepEqual(namedCodes, [], `unexpected diagnostics on named-field patterns: ${namedCodes}`);
 
+  // 1b. First-parameter method calls must resolve to free functions without false E012
+  // and must still flag impure dot calls inside guard conditions.
+  const dotCallSrc = [
+    'struct Vec2 { x: U32; y: U32 }',
+    'fn translate(v: Vec2, dx: U32, dy: U32) -> Vec2 { Vec2::{ x: v.x + dx; y: v.y + dy } }',
+    'fn manhattan(v: Vec2) -> U32 { v.x + v.y }',
+    'fn identity<t>(x: t) -> t { x }',
+    'fn mutate(items: Ref<Array<U32>>, v: U32) -> Bool { items.push(v) > 0 }',
+    'pub fn ok_dots(v: Vec2) -> U32 {',
+    '    v.translate(1, 2).manhattan().identity::<U32>()',
+    '}',
+    'fn bad_guard(items: Ref<Array<U32>>) -> U32 {',
+    '    guard items.mutate(1) return 0',
+    '    1',
+    '}',
+  ].join('\n');
+  const dotDiags = dew.analyze_diagnostics(dotCallSrc, [0], [Buffer.byteLength(dotCallSrc, 'utf8')]);
+  const dotCodes = [];
+  for (let i = 0; i + 6 < dotDiags.length; i += 7) dotCodes.push(dotDiags[i + 6]);
+  assert.deepEqual(dotCodes, [20], `expected only guard-impurity E020 on dot calls, got: ${dotCodes}`);
+
   // 2. Pattern bindings must not leak outside then-block or match arm.
   const leakSrc = [
     'pub fn test_leak(o: Option<I32>) -> I32 {',

@@ -463,18 +463,20 @@ fn follow_boxed_members(owner: i64, path: const ShapeField[:], write: bool, toke
 
 var boxed_member_path: ShapeField[>..<] = [];
 
-fn field_access(owner: i64, soft: bool, write_field: bool) -> i64 {
+fn field_access(owner: i64, soft: bool, write_field: bool, hint: i64 = 0) -> i64 {
     var ty = values[owner].ty;
     boxed_member_path.resize(0);
     var offset = 0;
     while true {
         expect(".");
         let token = name();
-        if (soft || !new_line()) && at("(") {
-            if boxed_member_path.len == 0 && ty == values[owner].ty && offset == 0 { return receiver_call(owner, token); }
+        if (soft || !new_line()) && (at("(") || at("::")) {
+            if boxed_member_path.len == 0 && ty == values[owner].ty && offset == 0 {
+                return receiver_call(owner, token, hint);
+            }
             let base = follow_boxed_members(owner, boxed_member_path, false, token);
             let member = ShapeField { name: token, ty: ty, offset: offset, writable: false };
-            return receiver_call(load_member(base, member, token), token);
+            return receiver_call(load_member(base, member, token), token, hint);
         }
         if !shape_type(ty) { fail(token, "field access requires a struct"); }
         let shape = shapes[ty - CompositeBase];
@@ -483,8 +485,11 @@ fn field_access(owner: i64, soft: bool, write_field: bool) -> i64 {
         }
         var field = shape_fields[shape_named_field(shape_forms[shape.first], token)];
         field.offset += offset;
-        if (soft || !new_line()) && at(".") {
-            if byte_sequence(field.ty) {
+        if at(".") {
+            if shape.array_wrapper {
+                return append_instruction(Rebrand, field.ty, [owner], 0, 0, token);
+            }
+            if byte_sequence(field.ty) || receiver_element(field.ty) > 0 || fixed_array(field.ty) {
                 return load_member(follow_boxed_members(owner, boxed_member_path, false, token), field, token);
             }
             if field.indirect {

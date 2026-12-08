@@ -290,6 +290,37 @@ fn pack_pair(lo: U32, hi: U32) -> U64 {
         },
       },
       {
+        id: 'method-calls',
+        heading: 'First-parameter method calls',
+        paragraphs: [
+          'Any free function can be called with dot syntax (`value.f(arg)`), which transforms directly into the positional call `f(value, arg)`. Dot chains can span lines without parentheses, receivers evaluate left to right, and generics (`value.f::<T>(arg)`) and borrows follow regular call rules.',
+        ],
+        code: {
+          filename: 'dot_calls.dew',
+          meta: 'syntax sugar',
+          playgroundExample: 'dot-calls',
+          source: `struct Vec2 { x: U32; y: U32 }
+
+fn translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
+    Vec2::{ x: v.x + dx; y: v.y + dy }
+}
+
+fn manhattan(v: Vec2) -> U32 {
+    v.x + v.y
+}
+
+fn identity<t>(x: t) -> t { x }
+
+pub fn main() -> U32 {
+    // Equivalent to identity::<U32>(manhattan(translate(Vec2::{ x: 10; y: 12 }, 8, 12)))
+    Vec2::{ x: 10; y: 12 }
+        .translate(8, 12)
+        .manhattan()
+        .identity::<U32>()
+}`,
+        },
+      },
+      {
         id: 'numerics-table',
         heading: 'Scalar types',
         table: {

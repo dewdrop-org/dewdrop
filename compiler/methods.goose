@@ -36,13 +36,33 @@ fn qualified_method(owner: i64, token: i64) -> i64 {
     result
 }
 
-fn receiver_call(receiver: i64, token: i64) -> i64 {
+fn receiver_call(receiver: i64, token: i64, hint: i64 = 0) -> i64 {
+    if at("::") {
+        let generic = generic_named(token);
+        if generic < 0 { fail(token, "unknown instance method"); }
+        return parse_generic_call(generic, hint, true, token, receiver);
+    }
     let id = method_named(values[receiver].ty, token);
-    if id < 0 || !functions[id].receiver { fail(token, "unknown instance method"); }
-    expect("(");
-    let result = resolved_call(id, token, receiver);
-    expect(")");
-    result
+    if id >= 0 && functions[id].receiver {
+        expect("(");
+        let result = resolved_call(id, token, receiver);
+        expect(")");
+        return result;
+    }
+    let free = function_named(token);
+    if free >= 0 {
+        expect("(");
+        let result = resolved_call(free, token, receiver);
+        expect(")");
+        return result;
+    }
+    let generic = generic_named(token);
+    if generic >= 0 {
+        expect("(");
+        return parse_generic_call(generic, hint, false, token, receiver);
+    }
+    fail(token, "unknown instance method");
+    -1
 }
 struct MethodKey { owner: i64, name: const u8[:] }
 fn hash(key: MethodKey) -> u64 { hash_combine(hash(key.owner), hash(key.name)) }

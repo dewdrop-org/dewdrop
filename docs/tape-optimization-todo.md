@@ -26,6 +26,8 @@ These analyzer findings reproduce with the `c70845d0` compilers targeting Wasm.
 
   2026-11-30. The shared profile uses positional free-function calls, pending owner ratification. Dew previously returned 42 for the dot call and now rejects it at `biased`, matching Goose's rejection. Goose's inherent `impl U32` probe still returns 42. Dew's separate inherent-method parser gap is open. In Dew the positional spelling emits the same bytes as the former shorthand. Bootstrap parity, native rebuild, and the Wasmtime fixed point passed. The 13-run self-build median took 68.54 ms before and 68.83 ms after.
 
+  2026-12-08. Owner ratified first-parameter method calls (`value.f(arg)` as syntax sugar for `f(value, arg)`, including generics) across both the Goose bootstrap and the self-hosted Dew compiler. Both compilers now accept free-function dot calls and emit identical Wasm to positional calls (with inherent `impl` methods taking precedence in Goose).
+
 ## Analyzer output-parity gaps found by the swarm
 
 These two inputs produced different artifact bytes in the Goose bootstrap and Dew compiler on Wasm and x86-64. They give small reproducers for the optimization work below.

@@ -184,7 +184,7 @@ fn specialize_call_value(id: i64, input: i64[6]) -> i64 {
     return target;
 }
 
-fn parse_generic_call(generic: i64, hint: i64, explicit: bool, token: i64) -> i64 {
+fn parse_generic_call(generic: i64, hint: i64, explicit: bool, token: i64, receiver: i64 = -1) -> i64 {
     let item = generic_routines[generic];
     var context = ResolveContext { names: item.names, types: [0; 6], count: item.count };
     if explicit {
@@ -203,8 +203,14 @@ fn parse_generic_call(generic: i64, hint: i64, explicit: bool, token: i64) -> i6
         expect("(");
     }
     var args = [0; 6];
-    for index in item.declaration.parameter_count {
-        if index > 0 { expect(","); }
+    let first = if receiver >= 0 { 1 } else { 0 };
+    if receiver >= 0 {
+        if item.declaration.parameter_count == 0 { fail(token, "wrong number of arguments"); }
+        infer_type(item.declaration.parameter_types[0], values[receiver].ty, context, token);
+        args[0] = receiver;
+    }
+    for index in first..item.declaration.parameter_count {
+        if index > first { expect(","); }
         if at(")") { fail(token_offset(), "wrong number of arguments"); }
         let parameter = item.declaration.parameter_types[index];
         let value = typed_expression(1, expected_type(parameter, context), true);
@@ -212,7 +218,7 @@ fn parse_generic_call(generic: i64, hint: i64, explicit: bool, token: i64) -> i6
         infer_type(parameter, values[value].ty, context, token);
         args[index] = value;
     }
-    if item.declaration.parameter_count != 0 { accept(","); }
+    if item.declaration.parameter_count > first { accept(","); }
     expect(")");
     if hint != 0 && !known_type(item.declaration.result, context) {
         infer_type(item.declaration.result, hint, context, token);
