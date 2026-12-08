@@ -136,6 +136,14 @@ def build(out_mjs: Path, validate: bool = True, compiler: Path | None = None) ->
             dew_bin,
             validate,
         )
+    dewdis_manifest = ROOT / "tooling" / "dis" / "sources_wasm.txt"
+    if dewdis_manifest.exists():
+        _build_wasm_js(
+            out_mjs.parent / "dewdis.mjs",
+            read_manifest(ROOT, "tooling/dis/sources_wasm.txt"),
+            dew_bin,
+            validate,
+        )
     if (ROOT / "self_host" / "sources.txt").exists():
         _build_compiler_wasm(out_mjs.parent, dew_bin)
 

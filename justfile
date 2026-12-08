@@ -555,6 +555,9 @@ check-npm-cli: language-service
 dewfmt: dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_fmt.dew
 
+dewdis: self-host
+    {{ quote(PYTHON) }} scripts/build_dis.py --compiler {{ quote(SELF_HOST_EXE) }}
+
 alias fmt-bin := dewfmt
 
 check-fmt: dewfmt language-service
