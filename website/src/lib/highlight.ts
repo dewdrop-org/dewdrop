@@ -244,10 +244,30 @@ export function highlightWat(source: string): string {
       continue;
     }
 
-    // Numbers (including negative and hex)
+    // Special float literals: inf, -inf, nan, -nan, nan:0x...
+    if (
+      (ch === '-' && (source.startsWith('-inf', i) || source.startsWith('-nan', i))) ||
+      source.startsWith('inf', i) ||
+      source.startsWith('nan', i)
+    ) {
+      const m = source.slice(i).match(/^-?(?:inf|nan(?::0x[0-9a-fA-F]+)?)(?![A-Za-z0-9_.])/);
+      if (m) {
+        out += `<span class="dew-num">${escapeHtml(m[0])}</span>`;
+        i += m[0].length;
+        continue;
+      }
+    }
+
+    // Numbers (decimal, hex ints, and IEEE-754 hex floats like -0x1.921fb5p+1)
     if (/[0-9]/.test(ch) || (ch === '-' && /[0-9]/.test(next))) {
       let j = i + 1;
       while (j < n && /[0-9a-fA-FxX._]/.test(source[j])) j += 1;
+      if (j < n && (source[j] === 'p' || source[j] === 'P')) {
+        let k = j + 1;
+        if (k < n && (source[k] === '+' || source[k] === '-')) k += 1;
+        while (k < n && /[0-9]/.test(source[k])) k += 1;
+        if (k > j + 1) j = k;
+      }
       out += `<span class="dew-num">${escapeHtml(source.slice(i, j))}</span>`;
       i = j;
       continue;

@@ -11,6 +11,8 @@
  *   - Deterministic trap exit code 70 on OOB, divide-by-zero, stale ref, or `guard ... panic`
  */
 
+import type { DewWorkerRequest, DewWorkerResponse } from './dew-runner.worker';
+
 export class DewRuntimeTrap extends Error {
   exitCode = 70;
   reason: string;
@@ -375,6 +377,133 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     }
     throw err;
   }
+}
+
+export interface WorkerRunOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export const DEFAULT_EXECUTION_TIMEOUT_MS = 3000;
+
+let sharedWorker: Worker | null = null;
+let nextRunId = 1;
+
+function resetWorker() {
+  if (sharedWorker) {
+    sharedWorker.terminate();
+    sharedWorker = null;
+  }
+}
+
+/**
+ * Execute a compiled Dew Wasm module inside a dedicated, killable Web Worker
+ * so non-terminating loops cannot freeze the main UI thread.
+ * Falls back to direct execution in non-browser runtimes without Web Workers.
+ */
+export async function runCompiledWasmInWorker(
+  wasmBytes: Uint8Array,
+  options: WorkerRunOptions = {},
+): Promise<ExecutionResult> {
+  if (typeof Worker === 'undefined') {
+    return runCompiledWasm(wasmBytes);
+  }
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_EXECUTION_TIMEOUT_MS;
+  const signal = options.signal;
+  const startMs = performance.now();
+
+  if (signal?.aborted) {
+    return {
+      exitCode: 130,
+      returnValue: null,
+      stdoutLines: [],
+      trapMessage: 'execution cancelled by user',
+      elapsedMs: 0,
+      peakScratchSlots: 0,
+    };
+  }
+
+  if (!sharedWorker) {
+    sharedWorker = new Worker(new URL('./dew-runner.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+  }
+  const worker = sharedWorker;
+  const id = nextRunId++;
+
+  return new Promise<ExecutionResult>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      worker.removeEventListener('message', onMessage);
+      worker.removeEventListener('error', onError);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onMessage = (event: MessageEvent<DewWorkerResponse>) => {
+      if (settled || event.data.id !== id) return;
+      settled = true;
+      cleanup();
+      if (event.data.ok) {
+        resolve(event.data.result);
+      } else {
+        reject(new Error(event.data.error));
+      }
+    };
+
+    const onError = (event: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resetWorker();
+      reject(new Error(event.message || 'Web Worker execution error'));
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resetWorker();
+      resolve({
+        exitCode: 130,
+        returnValue: null,
+        stdoutLines: [],
+        trapMessage: 'execution cancelled by user (terminated worker)',
+        elapsedMs: performance.now() - startMs,
+        peakScratchSlots: 0,
+      });
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resetWorker();
+      resolve({
+        exitCode: 124,
+        returnValue: null,
+        stdoutLines: [],
+        trapMessage: `execution timed out after ${timeoutMs} ms (terminated worker)`,
+        elapsedMs: performance.now() - startMs,
+        peakScratchSlots: 0,
+      });
+    }, timeoutMs);
+
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    // Copy the byte view so the caller's compiled artifact buffer remains intact.
+    const payload = new Uint8Array(wasmBytes);
+    const req: DewWorkerRequest = { id, wasmBytes: payload };
+    worker.postMessage(req, [payload.buffer]);
+  });
 }
 
 /**
