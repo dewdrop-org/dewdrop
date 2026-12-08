@@ -28,6 +28,7 @@ const SL_CTX_PRED_NEXT_OFF: U32 = 10
 const SL_CTX_LNEST_OFF: U32 = 11
 const SL_CTX_CALLS_OFF: U32 = 12
 const SL_CTX_CALLS_LEN: U32 = 13
+const SL_CTX_TARGET: U32 = 14
 const SL_CTX_HDR_WORDS: U32 = 16
 
 // Item table stride in `sl_items`:
@@ -539,11 +540,16 @@ fn sl_sort_u32(arr: Words, count: U32) -> Unit {
 // Build exact segmented live ranges for every item in `items` (stride SL_ITEM_STRIDE)
 // using sparse per-item backward CFG liveness with per-block (in_hi, def_lo, def_hi)
 // so intra-block lifetime holes (e.g., loop update before backedge) are preserved exactly.
-fn sl_build_segments(tape: Words, ctx: Words, items: Words, map: Words, seg_pool: Words) -> Unit {
+fn sl_build_segments(tape: Words, module: Words, ctx: Words, items: Words, map: Words, seg_pool: Words) -> Unit {
     let end = tape.length;
     let n_rows = ctx[SL_CTX_N_ROWS];
     let n_blks = ctx[SL_CTX_N_BLKS];
     let n_cidx = ctx[SL_CTX_N_CIDX];
+    let target = ctx[SL_CTX_TARGET];
+    let x86_pat = (target & TARGET_ARCH_MASK) == TARGET_ARCH_X86_64;
+    let rv_pat = (target & TARGET_ARCH_MASK) == 3u32;
+    let x86_raw = x86_pat && freestanding_module(module);
+    let rv_raw = rv_pat && freestanding_module(module);
     let n_items = items.length / SL_ITEM_STRIDE;
     if n_items == 0 { return; }
 
@@ -675,10 +681,36 @@ fn sl_build_segments(tape: Words, ctx: Words, items: Words, map: Words, seg_pool
                 }
             }
         } else if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
-            var arg = tape[row + 2];
-            while arg != 0 {
-                sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[arg + 1], upos));
-                arg = tape[arg + 2];
+            var folded_raw = false;
+            if op == OP_CALL && (x86_raw || rv_raw) {
+                let raw = x86_raw_mem_op(tape, row, module);
+                if raw != 0 {
+                    let disp = x86_raw_disp_info(tape, row, module);
+                    if disp != 0 {
+                        sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(u32_low(disp), upos));
+                        if raw == RAW_STORE32 || raw == RAW_STORE64 {
+                            sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[tape[tape[row + 2] + 2] + 1], upos));
+                        }
+                        folded_raw = true;
+                    } else if x86_raw {
+                        let idxp = x86_raw_idx_parts(tape, row, module);
+                        if idxp != 0 {
+                            sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(u32_low(idxp), upos));
+                            sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(u32_high(idxp), upos));
+                            if raw == RAW_STORE32 || raw == RAW_STORE64 {
+                                sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[tape[tape[row + 2] + 2] + 1], upos));
+                            }
+                            folded_raw = true;
+                        }
+                    }
+                }
+            }
+            if !folded_raw {
+                var arg = tape[row + 2];
+                while arg != 0 {
+                    sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[arg + 1], upos));
+                    arg = tape[arg + 2];
+                }
             }
             if op == OP_CALL && tape[row + 5] >= U32_SIGN_BIT {
                 let dptr = tape[row + 5] & U32_LOW31_MASK;
@@ -695,11 +727,36 @@ fn sl_build_segments(tape: Words, ctx: Words, items: Words, map: Words, seg_pool
             }
         } else if op == OP_RETURN || op == OP_BLACK_BOX {
             sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[row + 1], upos));
-        } else if op >= 65 && op < OP_PACKED_MEM_FIRST {
-            if tape[row + 3] != 0 || native_fp_effect_maybe(op) {
-                sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[row + 1], upos));
-                if binary_instruction(op) {
-                    sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[row + 2], upos));
+        } else if op >= OP_SCALAR_BIN_FIRST && op < OP_PACKED_MEM_FIRST {
+            if tape[row + 3] != 0 || (native_fp_effect_maybe(op) && native_fp_effect(tape, row, op, target)) {
+                var pat_src = 0u32;
+                if (x86_pat || rv_pat) && (op == OP_I32_OR || op == OP_I32_XOR || op == OP_I64_OR ||
+                    op == OP_I64_XOR || op == OP_I64_SHR_U || op == OP_F64_SUB) {
+                    if op == OP_I32_OR || op == OP_I32_XOR || op == OP_I64_OR || op == OP_I64_XOR {
+                        let rot = x86_rotate_info(tape, row);
+                        if rot != 0 { pat_src = u32_low(rot); }
+                        else if op == OP_I32_OR { pat_src = x86_bswap32_info(tape, row); }
+                    } else if op == OP_I64_SHR_U {
+                        pat_src = x86_ctz64_info(tape, row);
+                        if pat_src == 0 && ((target & 35) == 33 || rv_pat) { pat_src = x86_popcnt64_info(tape, row); }
+                        if pat_src == 0 { pat_src = x86_swar_lane_info(tape, row); }
+                    } else {
+                        pat_src = x86_u32_to_f64_info(tape, row);
+                    }
+                }
+                if pat_src != 0 {
+                    sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(pat_src, upos));
+                } else {
+                    let bn = if rv_pat { rv_bitnot_info(tape, row) } else { 0u64 };
+                    if bn != 0u64 {
+                        sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(u32_low(bn), upos));
+                        sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(u32_high(bn), upos));
+                    } else {
+                        sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[row + 1], upos));
+                        if binary_instruction(op) {
+                            sl_record_use_node(tape, map, u_heads, u_vals, u_nexts, u32_pair(tape[row + 2], upos));
+                        }
+                    }
                 }
             }
         } else if (op < TAPE_OP_SCALAR_LIMIT && active_memory_op(tape, row, op)) ||
@@ -1053,19 +1110,21 @@ fn sl_is_zext_u32_pair(tape: Words, row: U32) -> Bool {
 // Replaces x86_assign_fixed_homes, x86_coalesce_nested_loop_phis,
 // x86_coalesce_onesided_diamond_phis, and x86_coalesce_loop_phi_chains.
 fn sl_assign_fixed_homes(
-    tape: Words, result_arity: U64, locals: Words, free_next: Words,
-    target: U32, warns: Words
+    tape: Words, module: Words, result_arity: U64, locals: Words, free_next: Words,
+    warns: Words
 ) -> Unit {
     let result_node = u32_low(result_arity);
     let arity = u32_high(result_arity);
+    let target = warns[0];
     let rv_mode = (target & TARGET_ARCH_MASK) == 3u32;
-    let collect_warns = warns.length != 0;
+    let collect_warns = warns[1] != 0;
     let end = tape.length;
     let n_rows = end / 7;
 
     let ctx_buf: Array<U32> = [];
     let ctx = &ctx_buf;
     sl_build_cfg(tape, result_node, ctx);
+    ctx[SL_CTX_TARGET] = target;
 
     let map_buf: Array<U32> = [];
     let map = &map_buf;
@@ -1165,7 +1224,7 @@ fn sl_assign_fixed_homes(
     // 3. Build exact segmented live ranges for all items.
     let seg_buf: Array<U32> = [];
     let seg_pool = &seg_buf;
-    sl_build_segments(tape, ctx, items, map, seg_pool);
+    sl_build_segments(tape, module, ctx, items, map, seg_pool);
 
     // 4. Collect weighted copy-affinity edges in one linear scan and bucket-sort O(E).
     let n_items = items.length / SL_ITEM_STRIDE;
@@ -1454,9 +1513,9 @@ fn sl_assign_fixed_homes(
 }
 
 // Aggregate and emit actionable hot-loop coalescing/pressure warnings via compile_spill_warning.
-// `warns` begins with sentinel [1] followed by [kind, row, extra] triples.
+// `warns` begins with header [target, warn_spills] followed by [kind, row, extra] triples.
 fn sl_emit_hot_warnings(module: Words, fn_row: U32, target: U32, warns: Words) -> Unit {
-    if warns.length <= 1 || fn_row + 1 >= module.length { return; }
+    if warns.length <= 2 || fn_row + 1 >= module.length { return; }
     let first = module[fn_row];
     let last = module[fn_row + 1];
     if last <= first { return; }
@@ -1467,7 +1526,7 @@ fn sl_emit_hot_warnings(module: Words, fn_row: U32, target: U32, warns: Words) -
     var ov_nest = 0u32;
     var pr_peak = 0u32;
     var pr_is_fp = 0u32;
-    var i = 1u32;
+    var i = 2u32;
     while i + 2 < warns.length {
         let wk = warns[i];
         let wr = warns[i + 1];
