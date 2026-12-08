@@ -39,7 +39,7 @@ export function resolveLanguageModulePath(explicitPath) {
   }
   throw new Error(
     `Could not locate dew-language.mjs. Checked: ${candidates.join(', ')}. ` +
-      'Reinstall @dewdrop/cli or set DEW_LANGUAGE_SERVICE.',
+      'Reinstall @dewlang/cli or set DEW_LANGUAGE_SERVICE.',
   );
 }
 

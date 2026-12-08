@@ -32,3 +32,12 @@ export function loadCompilerWasm(
 export function parseCompilerDiagnostics(stderrText: string): CompilerDiagnostic[];
 export function compile(options?: CompileOptions): Promise<CompileResult>;
 export const compileWithWasm: typeof compile;
+export function parseCompilerCliArgs(
+  rawArgs: string[],
+  options?: { allowOutput?: boolean; cwd?: string },
+): {
+  outPath: string | null;
+  compilerArgs: string[];
+  files: Record<string, Uint8Array>;
+  hasSourceFiles: boolean;
+};

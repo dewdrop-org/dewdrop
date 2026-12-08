@@ -50,7 +50,7 @@ export function resolveDebuggerModulePath(explicitPath) {
   }
   throw new Error(
     `Could not locate dewbug.mjs. Checked: ${candidates.join(', ')}. ` +
-      'Reinstall @dewdrop/cli or set DEWDROP_DEWBUG_WASM.',
+      'Reinstall @dewlang/cli or set DEWDROP_DEWBUG_WASM.',
   );
 }
 

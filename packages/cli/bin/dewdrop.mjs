@@ -8,7 +8,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { VERSION, compile, normalizeTarget } from '../src/index.mjs';
+import { parseCompilerCliArgs } from '../src/compiler.mjs';
+import { VERSION, compile } from '../src/index.mjs';
 
 function printHelp() {
   process.stdout.write(
@@ -29,66 +30,6 @@ function printHelp() {
   );
 }
 
-function normalizeFlagArg(arg) {
-  if (arg.startsWith('-Dtarget=')) {
-    return `-Dtarget=${normalizeTarget(arg.slice('-Dtarget='.length))}`;
-  }
-  return arg;
-}
-
-function prepareSourcesAndArgs(rawArgs) {
-  let outPath = null;
-  const compilerArgs = [];
-  /** @type {Record<string, Uint8Array>} */
-  const files = {};
-  let hasSourceFiles = false;
-  let extIndex = 0;
-
-  for (let i = 0; i < rawArgs.length; i += 1) {
-    const arg = rawArgs[i];
-    if ((arg === '-o' || arg === '--output') && i + 1 < rawArgs.length) {
-      outPath = rawArgs[++i];
-      continue;
-    }
-    if (arg.startsWith('--output=')) {
-      outPath = arg.slice('--output='.length);
-      continue;
-    }
-    if (arg === '--target' && i + 1 < rawArgs.length) {
-      compilerArgs.push(`-Dtarget=${normalizeTarget(rawArgs[++i])}`);
-      continue;
-    }
-    if (arg.startsWith('--target=')) {
-      compilerArgs.push(`-Dtarget=${normalizeTarget(arg.slice('--target='.length))}`);
-      continue;
-    }
-    if (arg === '--os' && i + 1 < rawArgs.length) {
-      compilerArgs.push(`-Dos=${rawArgs[++i]}`);
-      continue;
-    }
-    if (arg.startsWith('--os=')) {
-      compilerArgs.push(`-Dos=${arg.slice('--os='.length)}`);
-      continue;
-    }
-
-    if (!arg.startsWith('-') && fs.existsSync(arg) && fs.statSync(arg).isFile()) {
-      hasSourceFiles = true;
-      const abs = path.resolve(arg);
-      const rel = path.relative(process.cwd(), abs).replace(/\\/g, '/');
-      const virtualName = !rel.startsWith('..') && !path.isAbsolute(rel)
-        ? rel
-        : `_ext/${extIndex++}/${path.basename(abs)}`;
-      files[virtualName] = fs.readFileSync(abs);
-      compilerArgs.push(virtualName);
-    } else {
-      if (!arg.startsWith('-')) hasSourceFiles = true;
-      compilerArgs.push(normalizeFlagArg(arg));
-    }
-  }
-
-  return { outPath, compilerArgs, files, hasSourceFiles };
-}
-
 async function main() {
   const cliArgs = process.argv.slice(2);
   if (cliArgs.length === 1 && (cliArgs[0] === '-V' || cliArgs[0] === '--version')) {
@@ -104,7 +45,9 @@ async function main() {
     return 0;
   }
 
-  const { outPath, compilerArgs, files, hasSourceFiles } = prepareSourcesAndArgs(cliArgs);
+  const { outPath, compilerArgs, files, hasSourceFiles } = parseCompilerCliArgs(cliArgs, {
+    allowOutput: true,
+  });
   /** @type {Buffer | undefined} */
   let stdinData;
   if (!hasSourceFiles && !process.stdin.isTTY) {

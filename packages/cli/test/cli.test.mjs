@@ -107,11 +107,21 @@ test('CLI binaries dew and dewdrop work end-to-end', () => {
     });
     assert.ok(ir.includes('main'), ir);
 
-    // Direct `dewdrop` invocation with piped stdin
-    const piped = execFileSync(process.execPath, [dewdropBin, '-Dtarget=wasm32-wasi'], {
-      input: 'pub fn main() -> U32 { 99 }\n',
-    });
+    // Direct `dewdrop` invocation with piped stdin (including separate-valued options)
+    const piped = execFileSync(
+      process.execPath,
+      [dewdropBin, '-D', 'target=wasm32-wasi', '--opt', 'debug', '--debug-info', 'line'],
+      { input: 'pub fn main() -> U32 { 99 }\n' },
+    );
     assert.deepEqual([...piped.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d]);
+
+    // `dew compile` with piped stdin and separate-valued options on native x86_64
+    const pipedDew = execFileSync(
+      process.execPath,
+      [dewBin, 'compile', '--target', 'x86_64', '--os', 'linux', '--opt', 'release', '--debug-info', 'full'],
+      { input: 'pub fn main() -> U32 { 101 }\n' },
+    );
+    assert.deepEqual([...pipedDew.subarray(0, 4)], [0x7f, 0x45, 0x4c, 0x46]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

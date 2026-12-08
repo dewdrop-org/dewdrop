@@ -1,4 +1,4 @@
-# `@dewdrop/cli`
+# `@dewlang/cli`
 
 Zero-dependency WebAssembly CLI and Node.js ESM API for **[Dewdrop](https://github.com/jtenner/dewdrop)** — the self-hosted, direct-to-SSA ahead-of-time compiler for the Dew programming language.
 
@@ -7,9 +7,9 @@ Runs the full self-hosted `dewdrop.wasm` compiler, `dew-language.wasm` formatter
 ## Install
 
 ```sh
-npm install -g @dewdrop/cli
+npm install -g @dewlang/cli
 # or run without installing:
-npx @dewdrop/cli --help
+npx @dewlang/cli --help
 ```
 
 ## CLI Usage
@@ -38,7 +38,7 @@ dew dump ir main.dew
 ## Programmatic ESM / TypeScript API
 
 ```js
-import { compile, formatSource, loadLanguageEngine, loadDebuggerEngine } from '@dewdrop/cli';
+import { compile, formatSource, loadLanguageEngine, loadDebuggerEngine } from '@dewlang/cli';
 
 // Compile in-memory Dew source directly to WebAssembly or native object code
 const result = await compile({

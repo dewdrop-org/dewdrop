@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unified WebAssembly CLI for Dewdrop (`@dewdrop/cli`).
+ * Unified WebAssembly CLI for Dewdrop (`@dewlang/cli`).
  *
  * Subcommands:
  *   dew compile [OPTIONS...] [-o OUTPUT] [FILES...]
@@ -14,12 +14,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { VERSION, compile, formatSource, normalizeTarget } from '../src/index.mjs';
+import { parseCompilerCliArgs } from '../src/compiler.mjs';
+import { VERSION, compile, formatSource } from '../src/index.mjs';
 
 function printUsage() {
   process.stdout.write(
     `usage: dew <command> [options] [files...]\n\n` +
-      `Dewdrop ${VERSION} (WebAssembly CLI — @dewdrop/cli)\n\n` +
+      `Dewdrop ${VERSION} (WebAssembly CLI — @dewlang/cli)\n\n` +
       'Commands:\n' +
       '  compile   Compile Dew source files to WebAssembly or native object code\n' +
       '  check     Type-check and validate Dew source files without writing output\n' +
@@ -57,63 +58,6 @@ function writeFileAtomic(target, bytes) {
     }
     throw err;
   }
-}
-
-function parseCompilerCliArgs(rawArgs, { allowOutput = true } = {}) {
-  let outPath = null;
-  const compilerArgs = [];
-  /** @type {Record<string, Uint8Array>} */
-  const files = {};
-  let hasSourceFiles = false;
-  let extIndex = 0;
-
-  for (let i = 0; i < rawArgs.length; i += 1) {
-    const arg = rawArgs[i];
-    if (allowOutput && (arg === '-o' || arg === '--output') && i + 1 < rawArgs.length) {
-      outPath = rawArgs[++i];
-      continue;
-    }
-    if (allowOutput && arg.startsWith('--output=')) {
-      outPath = arg.slice('--output='.length);
-      continue;
-    }
-    if (arg === '--target' && i + 1 < rawArgs.length) {
-      compilerArgs.push(`-Dtarget=${normalizeTarget(rawArgs[++i])}`);
-      continue;
-    }
-    if (arg.startsWith('--target=')) {
-      compilerArgs.push(`-Dtarget=${normalizeTarget(arg.slice('--target='.length))}`);
-      continue;
-    }
-    if (arg === '--os' && i + 1 < rawArgs.length) {
-      compilerArgs.push(`-Dos=${rawArgs[++i]}`);
-      continue;
-    }
-    if (arg.startsWith('--os=')) {
-      compilerArgs.push(`-Dos=${arg.slice('--os='.length)}`);
-      continue;
-    }
-    if (arg.startsWith('-Dtarget=')) {
-      compilerArgs.push(`-Dtarget=${normalizeTarget(arg.slice('-Dtarget='.length))}`);
-      continue;
-    }
-
-    if (!arg.startsWith('-') && fs.existsSync(arg) && fs.statSync(arg).isFile()) {
-      hasSourceFiles = true;
-      const abs = path.resolve(arg);
-      const rel = path.relative(process.cwd(), abs).replace(/\\/g, '/');
-      const virtualName = !rel.startsWith('..') && !path.isAbsolute(rel)
-        ? rel
-        : `_ext/${extIndex++}/${path.basename(abs)}`;
-      files[virtualName] = fs.readFileSync(abs);
-      compilerArgs.push(virtualName);
-    } else {
-      if (!arg.startsWith('-')) hasSourceFiles = true;
-      compilerArgs.push(arg);
-    }
-  }
-
-  return { outPath, compilerArgs, files, hasSourceFiles };
 }
 
 async function runFmt(args) {
@@ -258,7 +202,7 @@ async function main() {
           'Install native binaries from GitHub Releases:\n' +
           '  Linux / macOS: curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh\n' +
           '  Windows:       irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex\n' +
-          'Or use `dew compile` / `dewdrop` in @dewdrop/cli to emit Wasm or native object files.\n',
+          'Or use `dew compile` / `dewdrop` in @dewlang/cli to emit Wasm or native object files.\n',
       );
       return 2;
     default:

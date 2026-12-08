@@ -54,7 +54,7 @@ export function normalizeTarget(raw) {
  * Resolve the path to `dewdrop.wasm`.
  * Search order:
  *   1. explicitPath / DEWDROP_COMPILER_WASM env var
- *   2. bundled `../dist/dewdrop.wasm` (shipped `@dewdrop/cli` package)
+ *   2. bundled `../dist/dewdrop.wasm` (shipped `@dewlang/cli` package)
  *   3. repository `build/language-service/dewdrop.wasm` (local checkout)
  *   4. repository `build/dewdrop.wasm`
  *
@@ -100,7 +100,7 @@ export async function loadCompilerWasm(source) {
   const resolved = resolveCompilerWasmPath(typeof source === 'string' ? source : undefined);
   if (!resolved) {
     throw new Error(
-      'Unable to locate dewdrop.wasm. Reinstall @dewdrop/cli or set DEWDROP_COMPILER_WASM.',
+      'Unable to locate dewdrop.wasm. Reinstall @dewlang/cli or set DEWDROP_COMPILER_WASM.',
     );
   }
   const stat = fs.statSync(resolved);
@@ -443,3 +443,108 @@ export async function compile(options = {}) {
 }
 
 export const compileWithWasm = compile;
+
+const VALUE_TAKING_OPTIONS = new Set([
+  '--opt',
+  '--debug-info',
+  '--debug-runtime',
+  '--debug-prefix-map',
+  '--module',
+]);
+
+/**
+ * Parse CLI arguments intended for `dewdrop.wasm`, distinguishing compiler options
+ * (including separate-valued options like `--opt release` or `--debug-info line`)
+ * from source file paths.
+ *
+ * @param {string[]} rawArgs
+ * @param {{ allowOutput?: boolean; cwd?: string }} [options]
+ * @returns {{
+ *   outPath: string | null;
+ *   compilerArgs: string[];
+ *   files: Record<string, Uint8Array>;
+ *   hasSourceFiles: boolean;
+ * }}
+ */
+export function parseCompilerCliArgs(rawArgs, options = {}) {
+  const allowOutput = options.allowOutput ?? true;
+  const cwd = options.cwd ?? process.cwd();
+  let outPath = null;
+  const compilerArgs = [];
+  /** @type {Record<string, Uint8Array>} */
+  const files = {};
+  let hasSourceFiles = false;
+  let extIndex = 0;
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+
+    if (!afterDoubleDash) {
+      if (arg === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (allowOutput && (arg === '-o' || arg === '--output') && i + 1 < rawArgs.length) {
+        outPath = rawArgs[++i];
+        continue;
+      }
+      if (allowOutput && arg.startsWith('--output=')) {
+        outPath = arg.slice('--output='.length);
+        continue;
+      }
+      if (arg === '--target' && i + 1 < rawArgs.length) {
+        compilerArgs.push(`-Dtarget=${normalizeTarget(rawArgs[++i])}`);
+        continue;
+      }
+      if (arg.startsWith('--target=')) {
+        compilerArgs.push(`-Dtarget=${normalizeTarget(arg.slice('--target='.length))}`);
+        continue;
+      }
+      if (arg === '--os' && i + 1 < rawArgs.length) {
+        compilerArgs.push(`-Dos=${rawArgs[++i]}`);
+        continue;
+      }
+      if (arg.startsWith('--os=')) {
+        compilerArgs.push(`-Dos=${arg.slice('--os='.length)}`);
+        continue;
+      }
+      if (arg === '-D' && i + 1 < rawArgs.length) {
+        const val = rawArgs[++i];
+        if (val.startsWith('target=')) {
+          compilerArgs.push(`-Dtarget=${normalizeTarget(val.slice('target='.length))}`);
+        } else {
+          compilerArgs.push(`-D${val}`);
+        }
+        continue;
+      }
+      if (arg.startsWith('-Dtarget=')) {
+        compilerArgs.push(`-Dtarget=${normalizeTarget(arg.slice('-Dtarget='.length))}`);
+        continue;
+      }
+      if (VALUE_TAKING_OPTIONS.has(arg) && i + 1 < rawArgs.length) {
+        compilerArgs.push(arg, rawArgs[++i]);
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        compilerArgs.push(arg);
+        continue;
+      }
+    }
+
+    hasSourceFiles = true;
+    if (fs.existsSync(arg) && fs.statSync(arg).isFile()) {
+      const abs = path.resolve(cwd, arg);
+      const rel = path.relative(cwd, abs).replace(/\\/g, '/');
+      const virtualName = !rel.startsWith('..') && !path.isAbsolute(rel)
+        ? rel
+        : `_ext/${extIndex++}/${path.basename(abs)}`;
+      files[virtualName] = fs.readFileSync(abs);
+      compilerArgs.push(virtualName);
+    } else {
+      compilerArgs.push(arg);
+    }
+  }
+
+  return { outPath, compilerArgs, files, hasSourceFiles };
+}

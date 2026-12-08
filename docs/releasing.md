@@ -1,6 +1,6 @@
 # Releasing Dewdrop & Retiring the Goose Bootstrap
 
-This document describes Dewdrop's tag-triggered release pipeline (`.github/workflows/release.yml`), the one-time `@dewdrop/cli` npm Trusted Publishing setup, and the post-release cutover that removes the Goose bootstrap compiler (`compiler/`) from `master`.
+This document describes Dewdrop's tag-triggered release pipeline (`.github/workflows/release.yml`), the one-time `@dewlang/cli` npm Trusted Publishing setup, and the post-release cutover that removes the Goose bootstrap compiler (`compiler/`) from `master`.
 
 ---
 
@@ -17,17 +17,17 @@ Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full ve
 | `macos-x86_64` | `dewdrop-macos-x86_64.tar.gz` | `dewdrop`, `dewbug`, `dew`, `scripts/`, Wasm formatter/LSP bundle, `runtime/`, `stdlib/`, `LICENSE` |
 | `windows-x86_64` | `dewdrop-windows-x86_64.zip` | `dewdrop.exe`, `dewbug.exe`, `dew`, `dew.cmd`, `scripts/`, Wasm formatter/LSP bundle, `runtime/`, `stdlib/`, `LICENSE` |
 | `wasm32-wasi` | `dewdrop-wasm32-wasi.tar.gz` | `dewdrop.wasm`, `dew-language.wasm`, `dewbug.wasm`, `runtime/`, `stdlib/`, `LICENSE` |
-| `wasm32-js` | `dewdrop-wasm32-js.tar.gz` + npm `@dewdrop/cli` | Zero-dependency Node.js >= 20 CLI (`dew`, `dewdrop`) and ESM/TS API wrapping `dewdrop.wasm`, `dew-language.{mjs,wasm}`, `dewbug.{mjs,wasm}`, `LICENSE` |
+| `wasm32-js` | `dewdrop-wasm32-js.tar.gz` + npm `@dewlang/cli` | Zero-dependency Node.js >= 20 CLI (`dew`, `dewdrop`) and ESM/TS API wrapping `dewdrop.wasm`, `dew-language.{mjs,wasm}`, `dewbug.{mjs,wasm}`, `LICENSE` |
 
 ---
 
-## 2. One-Time `@dewdrop/cli` npm Setup (OIDC Trusted Publishing)
+## 2. One-Time `@dewlang/cli` npm Setup (OIDC Trusted Publishing)
 
-`release.yml` publishes `@dewdrop/cli` with Node 24 (`npm >= 11.5.1`) using **npm Trusted Publishing (OIDC)** with `id-token: write` and `--provenance` — no long-lived `NPM_TOKEN` secret is required.
+`release.yml` publishes `@dewlang/cli` with Node 24 (`npm >= 11.5.1`) using **npm Trusted Publishing (OIDC)** with `id-token: write` and `--provenance` — no long-lived `NPM_TOKEN` secret is required.
 
-1. **Create the `@dewdrop` scope/org on npm** (https://www.npmjs.com/org/create — free for public packages).
-2. **Reserve / configure Trusted Publishing for `@dewdrop/cli`:**
-   - Option A (recommended for first publish): Run a single manual bootstrap publish of `0.1.0` once or configure a Trusted Publisher on `@dewdrop/cli` → **Settings → Publishing access → Trusted Publisher → GitHub Actions**:
+1. **Create the `@dewlang` scope/org on npm** (https://www.npmjs.com/org/create — free for public packages).
+2. **Reserve / configure Trusted Publishing for `@dewlang/cli`:**
+   - Option A (recommended for first publish): Run a single manual bootstrap publish of `0.1.0` once or configure a Trusted Publisher on `@dewlang/cli` → **Settings → Publishing access → Trusted Publisher → GitHub Actions**:
      - **Organization or user:** `jtenner`
      - **Repository:** `dewdrop`
      - **Workflow filename:** `release.yml`

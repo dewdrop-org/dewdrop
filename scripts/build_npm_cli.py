@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage, test, and optionally archive the `@dewdrop/cli` npm package."""
+"""Stage, test, and optionally archive the `@dewlang/cli` npm package."""
 
 from __future__ import annotations
 
@@ -175,7 +175,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--wasm-dir", type=Path, default=DEFAULT_WASM_DIR,
                         help="Directory containing dewdrop.wasm, dew-language.*, dewbug.*")
     parser.add_argument("--stage-dir", type=Path, default=DEFAULT_STAGE_DIR,
-                        help="Clean output directory for the staged @dewdrop/cli package")
+                        help="Clean output directory for the staged @dewlang/cli package")
     parser.add_argument("--compiler", type=Path,
                         help="Dew compiler binary if Wasm artifacts need to be built")
     parser.add_argument("--version", help="Override package.json version (e.g. 0.1.0 or v0.1.0)")
@@ -211,7 +211,7 @@ def main(argv: list[str]) -> int:
         extra = f" (sha256: {digest[:16]}...)" if digest else ""
         print(f"Built {archive_path} ({archive_path.stat().st_size} B){extra}")
     else:
-        print(f"Staged @dewdrop/cli in {stage_dir}")
+        print(f"Staged @dewlang/cli in {stage_dir}")
 
     return 0
 
