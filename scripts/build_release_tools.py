@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Build all standalone native Linux Dewdrop tools for a target architecture."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from build_fmt import build_fmt
+from self_host_matrix import native_host_arch
+
+LINUX_TOOLS = (
+    ("dewlink", "tooling/cli/sources_link.txt"),
+    ("dew", "tooling/cli/sources.txt"),
+    ("dewtest", "tooling/cli/sources_test.txt"),
+    ("dewbench", "tooling/cli/sources_bench.txt"),
+)
+
+
+def read_manifest(rel_path: str) -> list[Path]:
+    manifest = ROOT / rel_path
+    sources: list[Path] = []
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        sources.append(ROOT / item)
+    return sources
+
+
+def strip_elf(binary: Path, *, cross: bool) -> None:
+    strip = shutil.which("llvm-strip") if cross else (shutil.which("strip") or shutil.which("llvm-strip"))
+    if not strip:
+        return
+    args = [
+        strip, "-s",
+        "--remove-section=.eh_frame",
+        "--remove-section=.eh_frame_hdr",
+        "--remove-section=.comment",
+    ]
+    if "llvm-strip" not in Path(strip).name:
+        args.append("--strip-section-headers")
+    args.append(str(binary))
+    subprocess.run(args, check=False)
+
+
+def build_linux_tools(
+    platform: str,
+    compiler: Path,
+    out_dir: Path,
+    *,
+    include_dewpkg: bool = True,
+    include_dewbug: bool = True,
+) -> list[Path]:
+    os_name, arch = platform.split("-", 1)
+    if os_name != "linux":
+        raise ValueError(f"build_release_tools.py only supports linux-* platforms, got {platform}")
+    cross = arch != native_host_arch()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    built: list[Path] = []
+
+    with tempfile.TemporaryDirectory(prefix=f"dew-release-tools-{arch}-") as work_str:
+        work = Path(work_str)
+        for name, manifest in LINUX_TOOLS:
+            sources = read_manifest(manifest)
+            obj = work / f"{name}.o"
+            with obj.open("wb") as stream:
+                proc = subprocess.run(
+                    [str(compiler), f"-Dtarget={arch}", "-Dos=linux", *(str(s) for s in sources)],
+                    cwd=ROOT,
+                    stdout=stream,
+                    stderr=subprocess.PIPE,
+                )
+            if proc.returncode != 0:
+                sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+                raise RuntimeError(f"compiling {name} for {platform} failed ({proc.returncode})")
+            dest = out_dir / name
+            subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "link_native.py"),
+                    platform, str(obj), str(dest),
+                    "--runtime-dew", str(compiler),
+                ],
+                cwd=ROOT,
+                check=True,
+            )
+            strip_elf(dest, cross=cross)
+            dest.chmod(0o755)
+            built.append(dest)
+            print(f"built {name} ({platform}): {dest} ({dest.stat().st_size} B)")
+
+        # Native zero-libc streaming formatter (`dewfmt`)
+        fmt_out = out_dir / "dewfmt"
+        build_fmt(fmt_out, compiler, arch)
+        built.append(fmt_out)
+
+        # Native 100% self-hosted debugger (`dewbug`) where supported
+        if include_dewbug and arch in ("x86_64", "aarch64"):
+            dbg_out = out_dir / "dewbug"
+            subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "build_dewbug.py"),
+                    "--platform", platform,
+                    "--compiler", str(compiler),
+                    "--output", str(dbg_out),
+                ],
+                cwd=ROOT,
+                check=True,
+            )
+            strip_elf(dbg_out, cross=cross)
+            dbg_out.chmod(0o755)
+            built.append(dbg_out)
+
+        # Native package installer (`dewpkg`, links host OpenSSL on matching Linux host)
+        if include_dewpkg and not cross:
+            pkg_sources = read_manifest("tooling/dewpkg/sources.txt")
+            pkg_obj = work / "dewpkg.o"
+            with pkg_obj.open("wb") as stream:
+                proc = subprocess.run(
+                    [str(compiler), f"-Dtarget={arch}", "-Dos=linux", *(str(s) for s in pkg_sources)],
+                    cwd=ROOT,
+                    stdout=stream,
+                    stderr=subprocess.PIPE,
+                )
+            if proc.returncode != 0:
+                sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
+                raise RuntimeError(f"compiling dewpkg for {platform} failed ({proc.returncode})")
+            pkg_out = out_dir / "dewpkg"
+            subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "link_native.py"),
+                    platform, str(pkg_obj), str(pkg_out),
+                    "--host-tls", "--allow-extern", "libc",
+                    "--runtime-dew", str(compiler),
+                ],
+                cwd=ROOT,
+                check=True,
+            )
+            strip_elf(pkg_out, cross=False)
+            pkg_out.chmod(0o755)
+            built.append(pkg_out)
+            print(f"built dewpkg ({platform}): {pkg_out} ({pkg_out.stat().st_size} B)")
+
+    return built
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("platform", choices=("linux-x86_64", "linux-aarch64", "linux-riscv64"))
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--no-dewpkg", action="store_true")
+    parser.add_argument("--no-dewbug", action="store_true")
+    args = parser.parse_args(argv)
+
+    build_linux_tools(
+        args.platform,
+        args.compiler.resolve(strict=True),
+        args.out_dir.resolve(),
+        include_dewpkg=not args.no_dewpkg,
+        include_dewbug=not args.no_dewbug,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -7,7 +7,7 @@
 # Options (pass after `sh -s --` or via environment variables):
 #   -v, --version TAG       Install a specific release tag (default: latest) [DEW_VERSION]
 #   -d, --dir PATH          Install directory (default: ~/.dewdrop)          [DEW_INSTALL_DIR]
-#       --archive PATH      Install from a local dewdrop-*.zip archive       [DEW_ARCHIVE]
+#       --archive PATH      Install from a local dewdrop-*.tar.gz or .zip    [DEW_ARCHIVE]
 #       --from-source       Clone and build from source with mise + just     [DEW_FROM_SOURCE=1]
 #       --no-modify-path    Do not edit shell profile files                  [DEW_NO_MODIFY_PATH=1]
 #   -h, --help              Show this help text
@@ -63,7 +63,7 @@ Usage:
 Options:
   -v, --version TAG       Install a specific release tag (default: latest)
   -d, --dir PATH          Install directory (default: ~/.dewdrop)
-      --archive PATH      Install from a local dewdrop-*.zip archive
+      --archive PATH      Install from a local dewdrop-*.tar.gz or .zip archive
       --from-source       Clone and build Dewdrop from source (requires git, mise/goose, just)
       --no-modify-path    Skip updating shell profile PATH configuration
   -h, --help              Show this help message
@@ -71,7 +71,7 @@ Options:
 Environment variables:
   DEW_INSTALL_DIR         Override default install directory (~/.dewdrop)
   DEW_VERSION             Override release tag (default: latest)
-  DEW_ARCHIVE             Path to a local release archive (.zip)
+  DEW_ARCHIVE             Path to a local release archive (.tar.gz or .zip)
   DEW_FROM_SOURCE=1       Build from source instead of downloading a release archive
   DEW_NO_MODIFY_PATH=1    Skip shell PATH modification
   DEW_REPO                Override GitHub repository (default: jtenner/dewdrop)
@@ -170,19 +170,32 @@ fetch_text() {
     fi
 }
 
-extract_zip() {
-    zip_path="$1"
+extract_archive() {
+    archive_path="$1"
     dest_dir="$2"
     mkdir -p "$dest_dir"
-    if command -v unzip >/dev/null 2>&1; then
-        unzip -q -o "$zip_path" -d "$dest_dir"
-    elif command -v python3 >/dev/null 2>&1; then
-        python3 -m zipfile -e "$zip_path" "$dest_dir"
-    elif command -v bsdtar >/dev/null 2>&1; then
-        bsdtar -xf "$zip_path" -C "$dest_dir"
-    else
-        fail "Could not extract archive: install unzip or python3 and retry."
-    fi
+    case "$archive_path" in
+        *.tar.gz|*.tgz)
+            if command -v tar >/dev/null 2>&1; then
+                tar -xzf "$archive_path" -C "$dest_dir"
+            elif command -v python3 >/dev/null 2>&1; then
+                python3 -c 'import sys, tarfile; tarfile.open(sys.argv[1], "r:gz").extractall(sys.argv[2])' "$archive_path" "$dest_dir"
+            else
+                fail "Could not extract .tar.gz archive: install tar or python3 and retry."
+            fi
+            ;;
+        *)
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -q -o "$archive_path" -d "$dest_dir"
+            elif command -v python3 >/dev/null 2>&1; then
+                python3 -m zipfile -e "$archive_path" "$dest_dir"
+            elif command -v bsdtar >/dev/null 2>&1; then
+                bsdtar -xf "$archive_path" -C "$dest_dir"
+            else
+                fail "Could not extract .zip archive: install unzip or python3 and retry."
+            fi
+            ;;
+    esac
 }
 
 verify_sha256() {
@@ -203,7 +216,6 @@ verify_sha256() {
 }
 
 resolve_release_asset() {
-    asset_name="dewdrop-${PLATFORM}.zip"
     if [ "$DEW_VERSION" = "latest" ]; then
         api_url="https://api.github.com/repos/${DEW_REPO}/releases/latest"
     else
@@ -215,20 +227,33 @@ resolve_release_asset() {
         return 1
     fi
 
-    # Extract matching browser_download_url without requiring jq.
-    ASSET_URL="$(printf '%s\n' "$release_json" \
-        | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/${asset_name}" \
-        | head -n 1 || true)"
+    # Extract matching browser_download_url without requiring jq (prefer .tar.gz on Unix).
+    ASSET_URL=""
+    ASSET_NAME=""
+    for candidate in "dewdrop-${PLATFORM}.tar.gz" "dewdrop-${PLATFORM}.zip"; do
+        found="$(printf '%s\n' "$release_json" \
+            | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/${candidate}" \
+            | head -n 1 || true)"
+        if [ -n "$found" ]; then
+            ASSET_URL="$found"
+            ASSET_NAME="$candidate"
+            break
+        fi
+    done
 
     if [ -z "$ASSET_URL" ] && [ "$PLATFORM" = "linux-x86_64" ]; then
         ASSET_URL="$(printf '%s\n' "$release_json" \
             | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/dewdrop-linux-x86_64-stripped\\.zip" \
             | head -n 1 || true)"
+        [ -n "$ASSET_URL" ] && ASSET_NAME="dewdrop-linux-x86_64-stripped.zip"
     fi
 
     [ -n "$ASSET_URL" ] || return 1
     CHECKSUM_URL="$(printf '%s\n' "$release_json" \
         | grep -oE "${ASSET_URL}\\.sha256" \
+        | head -n 1 || true)"
+    SHA256SUMS_URL="$(printf '%s\n' "$release_json" \
+        | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/SHA256SUMS\\.txt" \
         | head -n 1 || true)"
     return 0
 }
@@ -251,14 +276,14 @@ install_from_source() {
     (cd "$repo_dir" && SELF_HOST_PLATFORM="$PLATFORM" just self-host)
 
     step "Packaging clean Dewdrop installation"
-    archive_out="$TMP_DIR/dewdrop-${PLATFORM}.zip"
+    archive_out="$TMP_DIR/dewdrop-${PLATFORM}.tar.gz"
     case "$PLATFORM" in
         linux-*)
             (cd "$repo_dir" && SELF_HOST_PLATFORM="$PLATFORM" just tools)
-            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew)
+            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --native-cli build/dew --root-dir "dewdrop-${PLATFORM}")
             ;;
         *)
-            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out")
+            (cd "$repo_dir" && python3 scripts/package_release.py build/dewdrop-dew "$archive_out" --root-dir "dewdrop-${PLATFORM}")
             ;;
     esac
     DEW_ARCHIVE="$archive_out"
@@ -271,10 +296,29 @@ install_archive() {
     lock_dir="${DEW_INSTALL_DIR}.install-lock"
     mkdir -m 700 "$lock_dir" || fail "Cannot start upgrade; check ${lock_dir} for an unfinished installation."
     transaction="$lock_dir"
+    raw_stage="$transaction/extract"
     stage_dir="$transaction/stage"
 
     step "Extracting Dewdrop into ${DEW_INSTALL_DIR}"
-    extract_zip "$archive_path" "$stage_dir"
+    extract_archive "$archive_path" "$raw_stage"
+
+    if [ -f "$raw_stage/dewdrop" ]; then
+        mv "$raw_stage" "$stage_dir"
+    else
+        nested=""
+        for candidate in "$raw_stage"/*; do
+            if [ -d "$candidate" ] && [ -f "$candidate/dewdrop" ]; then
+                nested="$candidate"
+                break
+            fi
+        done
+        if [ -n "$nested" ]; then
+            mv "$nested" "$stage_dir"
+            rm -rf "$raw_stage"
+        else
+            mv "$raw_stage" "$stage_dir"
+        fi
+    fi
 
     [ -f "$stage_dir/dewdrop" ] || fail "Archive is missing the 'dewdrop' compiler binary."
     chmod 755 "$stage_dir/dewdrop"
@@ -409,22 +453,27 @@ main() {
     else
         step "Looking up Dewdrop release (${DEW_VERSION}) for ${PLATFORM}"
         ASSET_URL=""
+        ASSET_NAME=""
         CHECKSUM_URL=""
+        SHA256SUMS_URL=""
         if resolve_release_asset; then
-            archive_file="$TMP_DIR/dewdrop-${PLATFORM}.zip"
+            archive_file="$TMP_DIR/${ASSET_NAME}"
             info "Downloading ${ASSET_URL}"
             download_file "$ASSET_URL" "$archive_file"
+            expected_hash=""
             if [ -n "$CHECKSUM_URL" ]; then
                 expected_hash="$(fetch_text "$CHECKSUM_URL" 2>/dev/null | awk '{print $1}' || true)"
-                [ -n "$expected_hash" ] && verify_sha256 "$archive_file" "$expected_hash"
+            elif [ -n "$SHA256SUMS_URL" ]; then
+                expected_hash="$(fetch_text "$SHA256SUMS_URL" 2>/dev/null | awk -v name="$ASSET_NAME" '$2 == name || $2 == ("*" name) {print $1; exit}' || true)"
             fi
+            [ -n "$expected_hash" ] && verify_sha256 "$archive_file" "$expected_hash"
             DEW_ARCHIVE="$archive_file"
         else
             warn "No prebuilt GitHub release asset found for ${PLATFORM} (${DEW_VERSION})."
             info "Build and install straight from source with:"
             info "  curl -fsSL https://raw.githubusercontent.com/${DEW_REPO}/master/scripts/install.sh | sh -s -- --from-source"
-            info "Or install from a local CI package archive:"
-            info "  sh scripts/install.sh --archive path/to/dewdrop-${PLATFORM}.zip"
+            info "Or install from a local release archive:"
+            info "  sh scripts/install.sh --archive path/to/dewdrop-${PLATFORM}.tar.gz"
             exit 1
         fi
     fi
