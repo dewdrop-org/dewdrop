@@ -252,8 +252,9 @@ def check_native_branch_fusion(compiler, directory):
         native_output(compiler, source, artifact, ("-Dtarget=x86_64", "-Dos=linux"))
         _, text = object_sections(artifact.read_bytes(), 62)[".text"]
         # A 64-bit register compare must feed the branch that skips the call.
-        # The allocator may keep the right operand in an extended register.
-        fused = rb"[\x48-\x4f][\x39\x3b][\xc0-\xff]\x0f" + bytes((condition,))
+        # The allocator may keep the right operand in an extended register, and
+        # forward branches may encode as either rel32 (0f 8x) or short rel8 (7x).
+        fused = rb"[\x48-\x4f][\x39\x3b][\xc0-\xff](?:\x0f" + bytes((condition,)) + rb"|" + bytes((condition - 0x10,)) + rb")"
         assert re.search(fused, text), f"unfused {ty} guard"
 
 

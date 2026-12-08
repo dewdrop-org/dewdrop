@@ -101,7 +101,7 @@ fn native_epilogue(code: Words, tape: Words, values: U64, fixups: Words, flags: 
     if rv_target(code) && ((mode >> 6) & 4095u32) != 0 {
         rv_save_restore_fs_regs(code, (mode >> 6) & 4095u32, (mode >> 18) & 4095u32, true);
     }
-    native_return(code, (mode >> 2) & 15, debug_tape_enabled(tape), (mode >> 6) << 4)
+    native_return(code, (mode >> 2) & 15, debug_tape_enabled(tape) && (mode & U32_SIGN_BIT) == 0, ((mode & U32_LOW31_MASK) >> 6) << 4)
 }
 
 fn scalar_move_home(tape: Words, input: U32) -> U32 {
@@ -2131,6 +2131,18 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
         let bw_rows_buf: Array<U32> = [];
         let bw_rows = &bw_rows_buf;
         bw_init_rows_and_cfg(tape, bw_rows);
+        // Bottom-tested loops redirect their backedge to `bot_loops[bi]` (often the
+        // single-predecessor loop body block). Mark those targets multi-pred so OP_BLOCK
+        // always flushes `bw_st` and starts a fresh segment instead of hoisting reloads above the loop.
+        var bi_cfg = 0u32;
+        while bi_cfg < bot_loops.length {
+            let bhdr_cfg = bot_loops[bi_cfg];
+            if bhdr_cfg != 0 && bhdr_cfg < end {
+                let bh_rb = (bhdr_cfg / 7) * BW_ROW_STRIDE;
+                bw_rows[bh_rb + BW_F_CFG] = bw_rows[bh_rb + BW_F_CFG] + 2u32;
+            }
+            bi_cfg = bi_cfg + 8;
+        }
         let global_mask = bw_global_static_mask(code, tape, pmap, gp_consts, &fast_push);
         let h_stamp_buf: Array<U32> = [];
         let h_stamp = &h_stamp_buf;
@@ -2844,6 +2856,14 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                 fwd_row = fwd_row + 7;
                 continue;
             }
+            if op == OP_BLACK_BOX {
+                bw_rows[rb + BW_F_PLAN] = BW_PLAN_NORMAL;
+                bw_mark_val_escapes(tape, tape[fwd_row + 1], bw_rows);
+                bw_rows[rb + BW_F_ESCAPES] = 1;
+                cur_seg = cur_seg + 1;
+                fwd_row = fwd_row + 7;
+                continue;
+            }
             let used = tape[fwd_row + 3];
             if op == OP_REBRAND {
                 bw_rows[rb + BW_F_PLAN] = BW_PLAN_NORMAL;
@@ -3003,7 +3023,7 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                         last_prod = 0;
                     }
                 } else if pplan == BW_PLAN_NORMAL && pop != OP_BLOCK && pop != OP_BRANCH &&
-                    pop != OP_EDGE && pop != OP_RETURN && pop != 56 && pop != 513 &&
+                    pop != OP_EDGE && pop != OP_RETURN && pop != 56 && pop != 513 && pop != OP_BLACK_BOX &&
                     pop != 30 && pop != 32 && !(pop >= 40 && pop <= 42) &&
                     !packed_mem_op(pop) && !native_effect_op(pop) &&
                     !(pop <= 8 || (pop >= 12 && pop <= 14) || (pop >= 18 && pop <= 20) || pop == 47 ||
@@ -3064,8 +3084,10 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                 bw_reset_ins(ins, bcode[1]);
                 let g0_e = guard_exits.length;
                 if inline_recur { x86_emit_inline_recur_leave(ins, ins_fix, flags, &guard_exits); }
-                let ret_off_e = ins[0];
-                let _ = native_epilogue(ins, tape, u32_pair(result, 0), ins_fix, flags, epilogue_restore);
+                let ep_nodbg = u32_pair(u32_low(epilogue_restore), u32_high(epilogue_restore) | U32_SIGN_BIT);
+                let _ = native_epilogue(ins, tape, u32_pair(result, 0), ins_fix, flags, ep_nodbg);
+                let rlen_e = if native_register_leaf(ins) { 1u32 } else { bw_x86_return_len(u32_high(epilogue_restore)) };
+                let ret_off_e = if ins[0] >= rlen_e { ins[0] - rlen_e } else { 0u32 };
                 let f0_ep = fixups.length;
                 let r1_e = bw_commit_chunk(bcode, ins, ins_fix, fixups);
                 var gi_e = g0_e;
@@ -3672,8 +3694,10 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                         bw_reset_ins(ins, bcode[1]);
                         let g0_r = guard_exits.length;
                         if inline_recur { x86_emit_inline_recur_leave(ins, ins_fix, flags, &guard_exits); }
-                        let ret_off_r = ins[0];
-                        let _ = native_epilogue(ins, tape, u32_pair(tape[brow + 1], 0), ins_fix, flags, epilogue_restore);
+                        let ep_nodbg_r = u32_pair(u32_low(epilogue_restore), u32_high(epilogue_restore) | U32_SIGN_BIT);
+                        let _ = native_epilogue(ins, tape, u32_pair(tape[brow + 1], 0), ins_fix, flags, ep_nodbg_r);
+                        let rlen_r = if native_register_leaf(ins) { 1u32 } else { bw_x86_return_len(u32_high(epilogue_restore)) };
+                        let ret_off_r = if ins[0] >= rlen_r { ins[0] - rlen_r } else { 0u32 };
                         let r1_r = bw_commit_chunk(bcode, ins, ins_fix, fixups);
                         var gi_r = g0_r;
                         while gi_r < guard_exits.length { guard_exits[gi_r] = r1_r - guard_exits[gi_r]; gi_r = gi_r + 2; }
@@ -3877,6 +3901,29 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                         else { let _ = native_vector_read(ins, tape, src513, 0); let _ = native_vector_slot(ins, 0, dh513, false); }
                         let _ = bw_prepend_ins(bcode, ins);
                     }
+                } else if op == OP_BLACK_BOX {
+                    bw_flush_all(bcode, ins, bw_st, bw_spilled);
+                    let src43 = unalias(tape, tape[brow + 1]);
+                    let ty43 = tape[brow + 6];
+                    bw_mark_val_spilled(bcode, tape, bw_spilled, src43);
+                    bw_reset_ins(ins, bcode[1]);
+                    if vector_type(ty43) {
+                        let _ = native_vector_read(ins, tape, src43, 0);
+                        if tape[brow + 3] != 0 { let _ = native_vector_slot(ins, 0, tape[brow + 5], false); }
+                    } else {
+                        if !native_forwarded(tape, src43) {
+                            let _ = native_read(ins, tape, src43, X86_REG_RAX);
+                        }
+                        if tape[brow + 3] != 0 {
+                            let dh43 = tape[brow + 5];
+                            if dh43 >= HOME_XMM_TAG {
+                                let _ = x86_fp_move(ins, dh43 & 15, X86_REG_RAX, true, is_wide(ty43));
+                            } else if dh43 != 0 {
+                                let _ = native_slot(ins, X86_REG_RAX, dh43, false, true);
+                            }
+                        }
+                    }
+                    let _ = bw_prepend_ins(bcode, ins);
                 } else {
                     // Scalar, memory, vector, or rebrand instruction!
                     let used_b = tape[brow + 3];
@@ -4325,7 +4372,7 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                 } else if ek == BW_DBG_RETURN {
                     if epc > dbg_pc_bw { native_debug_line(dbg_pos_bw, epc, 4); }
                     if !native_register_leaf(code) {
-                        bw_replay_debug_return(u32_high(epilogue_restore), epc, (u32_high(epilogue_restore) >> 2) & 15, (u32_high(epilogue_restore) >> 6) << 4);
+                        bw_replay_debug_return(code, epc, (u32_high(epilogue_restore) >> 2) & 15, ((u32_high(epilogue_restore) & U32_LOW31_MASK) >> 6) << 4);
                     }
                 }
             }
