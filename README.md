@@ -49,22 +49,12 @@ To build from source, run `just self-host`. See [GETTING_STARTED.md](GETTING_STA
 
 ## License
 
-Dewdrop uses the [Dewdrop Attribution License 1.0](LICENSE), a custom license based on MIT. Commercial products and services built with Dewdrop must display the first credit where users can readily find it, including when Dewdrop is used only during the build. Forks must include the second credit in their top-level README.
+Dewdrop is licensed under the [MIT License](LICENSE).
 
-**Commercial products and services**
-
-```markdown
-[Built with dewdrop.](https://github.com/jtenner/dewdrop)
-
-Dewdrop by Joshua Tenner.
-```
-
-**Fork README**
+If you fork or redistribute the Dewdrop compiler or toolchain, we appreciate (not required) a visible credit linking back to this repository:
 
 ```markdown
-[Forked from dewdrop.](https://github.com/jtenner/dewdrop)
-
-Dewdrop by Joshua Tenner.
+Built on [Dewdrop](https://github.com/jtenner/dewdrop) by Joshua Tenner.
 ```
 
 See [encoder provenance and notices](docs/encoders.md#source-data-and-regeneration) for separately licensed third-party materials.

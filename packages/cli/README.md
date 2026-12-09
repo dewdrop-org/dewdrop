@@ -69,5 +69,4 @@ For full native executable linking, `dew test`, `dew bench`, `dewpkg`, and nativ
 
 ## License
 
-Licensed under the [Dewdrop Attribution License 1.0](LICENSE).
-Built with dewdrop. Dewdrop by Joshua Tenner (https://github.com/jtenner/dewdrop).
+Licensed under the [MIT License](LICENSE).
