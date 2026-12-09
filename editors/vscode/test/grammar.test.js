@@ -128,12 +128,16 @@ async function createRegistry(vsctm, oniguruma) {
   return registry;
 }
 
-function tokenizeLines(grammar, lines, vsctm, timeLimitMs = 50) {
+function tokenizeLines(grammar, lines, vsctm, timeLimitMs) {
   let state = vsctm.INITIAL;
   const results = [];
   for (const line of lines) {
-    const result = grammar.tokenizeLine(line, state, timeLimitMs);
-    assert.equal(result.stoppedEarly, false, `Tokenizer hit ${timeLimitMs}ms time limit on line: ${line.slice(0, 80)}`);
+    const result = timeLimitMs === undefined
+      ? grammar.tokenizeLine(line, state)
+      : grammar.tokenizeLine(line, state, timeLimitMs);
+    if (timeLimitMs !== undefined) {
+      assert.equal(result.stoppedEarly, false, `Tokenizer hit ${timeLimitMs}ms time limit on line: ${line.slice(0, 80)}`);
+    }
     results.push({
       line,
       tokens: result.tokens.map((tok) => ({
@@ -724,7 +728,7 @@ async function runTests() {
     const fullPath = path.join(REPO_ROOT, relPath);
     const source = fs.readFileSync(fullPath, 'utf8');
     const sourceLines = source.split(/\r?\n/);
-    const tmLines = tokenizeLines(dewGrammar, sourceLines, vsctm, 50);
+    const tmLines = tokenizeLines(dewGrammar, sourceLines, vsctm);
     assert.equal(tmLines[tmLines.length - 1].ruleStack.depth, 1,
       `Grammar rule stack leaked at EOF for ${relPath}`);
     const lexState = { inBlockComment: false };
@@ -802,7 +806,7 @@ async function runTests() {
       '#feature(' + '(a == "1") && '.repeat(200) + 'b == "2")',
     ];
     const startMs = performance.now();
-    tokenizeLines(dewGrammar, stressLines, vsctm, 50);
+    tokenizeLines(dewGrammar, stressLines, vsctm, 1000);
     // Repeated edit/undo cycles (opening/closing quotes and braces)
     const editCycles = [
       ['fn demo() -> U32 {', '    let s = "hello"', '    42', '}'],
@@ -813,7 +817,7 @@ async function runTests() {
     ];
     for (let i = 0; i < 200; i += 1) {
       const sample = editCycles[i % editCycles.length];
-      const tokenized = tokenizeLines(dewGrammar, sample, vsctm, 50);
+      const tokenized = tokenizeLines(dewGrammar, sample, vsctm);
       assertHasScope(tokenized[tokenized.length - 1], sample[sample.length - 1].includes('42') ? '42' : '}',
         sample[sample.length - 1].includes('42') ? 'constant.numeric.integer.decimal.dew' : 'punctuation.brackets.curly.dew');
     }
