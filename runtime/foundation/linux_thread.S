@@ -36,6 +36,74 @@
 .endm
 
 #if defined(__x86_64__)
+#ifdef DEW_HOST_LIBC
+begin_unwind ddf_clone  /* stack top, entry, argument, tid address, TLS */
+    push %rbx
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbx, -16
+#endif
+    sub $16, %rsp
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 32
+#endif
+    mov %rcx, %rbx
+    lea -32(%rdi), %rax
+    mov %rsi, (%rax)
+    mov %rdx, 8(%rax)
+    mov %rcx, 16(%rax)
+    movq $0, 24(%rax)
+    movl $1, (%rbx)
+    mov %rsp, %rdi
+    xor %esi, %esi
+    lea .Ldew_pthread_trampoline(%rip), %rdx
+    mov %rax, %rcx
+    call pthread_create@PLT
+    test %eax, %eax
+    jnz .Lclone_fail
+    mov (%rsp), %rdi
+    call pthread_detach@PLT
+    mov $1, %eax
+    jmp .Lclone_done
+.Lclone_fail:
+    movl $0, (%rbx)
+    xor %eax, %eax
+.Lclone_done:
+    add $16, %rsp
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 16
+#endif
+    pop %rbx
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 8
+#endif
+    ret
+end_unwind ddf_clone
+
+begin_unwind .Ldew_pthread_trampoline
+    push %rbx
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbx, -16
+#endif
+    mov (%rdi), %rax
+    mov 16(%rdi), %rbx
+    mov 8(%rdi), %rdi
+    call *%rax
+    xor %eax, %eax
+    xchgl %eax, (%rbx)
+    mov %rbx, %rdi
+    mov $1, %esi
+    mov $1, %edx
+    call ddf_futex_word
+    xor %eax, %eax
+    pop %rbx
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 8
+#endif
+    ret
+end_unwind .Ldew_pthread_trampoline
+#else
 begin_unwind ddf_clone  /* stack top, entry, argument, tid address, TLS */
     sub $16, %rdi
     mov %rsi, (%rdi)
@@ -68,6 +136,7 @@ begin_unwind ddf_clone  /* stack top, entry, argument, tid address, TLS */
     parent_stack
     ret
 end_unwind ddf_clone
+#endif
 
 begin_unwind ddf_futex_word
     xor %r10d, %r10d
@@ -79,6 +148,77 @@ begin_unwind ddf_futex_word
 end_unwind ddf_futex_word
 
 #elif defined(__aarch64__)
+#ifdef DEW_HOST_LIBC
+begin_unwind ddf_clone
+    stp x29, x30, [sp, #-32]!
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 32
+    .cfi_offset x29, -32
+    .cfi_offset x30, -24
+#endif
+    mov x29, sp
+    str x19, [sp, #16]
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_offset x19, -16
+#endif
+    mov x19, x3
+    sub x9, x0, #32
+    stp x1, x2, [x9]
+    stp x3, xzr, [x9, #16]
+    mov w10, #1
+    stlr w10, [x19]
+    add x0, sp, #24
+    mov x1, xzr
+    adr x2, .Ldew_pthread_trampoline
+    mov x3, x9
+    bl pthread_create
+    cbnz w0, .Lclone_fail
+    ldr x0, [sp, #24]
+    bl pthread_detach
+    mov x0, #1
+    b .Lclone_done
+.Lclone_fail:
+    stlr wzr, [x19]
+    mov x0, xzr
+.Lclone_done:
+    ldr x19, [sp, #16]
+    ldp x29, x30, [sp], #32
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 0
+#endif
+    ret
+end_unwind ddf_clone
+
+begin_unwind .Ldew_pthread_trampoline
+    stp x29, x30, [sp, #-32]!
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 32
+    .cfi_offset x29, -32
+    .cfi_offset x30, -24
+#endif
+    mov x29, sp
+    str x19, [sp, #16]
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_offset x19, -16
+#endif
+    ldp x9, x10, [x0]
+    ldr x19, [x0, #16]
+    mov x0, x10
+    blr x9
+    stlr wzr, [x19]
+    mov x0, x19
+    mov w1, #1
+    mov w2, #1
+    bl ddf_futex_word
+    mov x0, xzr
+    ldr x19, [sp, #16]
+    ldp x29, x30, [sp], #32
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 0
+#endif
+    ret
+end_unwind .Ldew_pthread_trampoline
+#else
 begin_unwind ddf_clone
     stp x1, x2, [x0, #-16]!
     mov x1, x0
@@ -107,6 +247,7 @@ begin_unwind ddf_clone
     parent_stack
     ret
 end_unwind ddf_clone
+#endif
 
 begin_unwind ddf_futex_word
     mov x3, xzr
@@ -118,6 +259,88 @@ begin_unwind ddf_futex_word
 end_unwind ddf_futex_word
 
 #elif defined(__riscv) && __riscv_xlen == 64
+#ifdef DEW_HOST_LIBC
+begin_unwind ddf_clone
+    addi sp, sp, -32
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 32
+#endif
+    sd ra, 0(sp)
+    sd s0, 8(sp)
+    sd s1, 16(sp)
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_offset ra, -32
+    .cfi_offset s0, -24
+    .cfi_offset s1, -16
+#endif
+    mv s1, a3
+    addi t0, a0, -32
+    sd a1, 0(t0)
+    sd a2, 8(t0)
+    sd a3, 16(t0)
+    sd zero, 24(t0)
+    li t1, 1
+    fence rw, w
+    sw t1, 0(s1)
+    addi a0, sp, 24
+    li a1, 0
+    lla a2, .Ldew_pthread_trampoline
+    mv a3, t0
+    call pthread_create
+    bnez a0, .Lclone_fail
+    ld a0, 24(sp)
+    call pthread_detach
+    li a0, 1
+    j .Lclone_done
+.Lclone_fail:
+    fence rw, w
+    sw zero, 0(s1)
+    li a0, 0
+.Lclone_done:
+    ld ra, 0(sp)
+    ld s0, 8(sp)
+    ld s1, 16(sp)
+    addi sp, sp, 32
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 0
+#endif
+    ret
+end_unwind ddf_clone
+
+begin_unwind .Ldew_pthread_trampoline
+    addi sp, sp, -32
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 32
+#endif
+    sd ra, 0(sp)
+    sd s0, 8(sp)
+    sd s1, 16(sp)
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_offset ra, -32
+    .cfi_offset s0, -24
+    .cfi_offset s1, -16
+#endif
+    ld t0, 0(a0)
+    ld s1, 16(a0)
+    ld a0, 8(a0)
+    jalr t0
+    fence rw, w
+    sw zero, 0(s1)
+    mv a0, s1
+    li a1, 1
+    li a2, 1
+    call ddf_futex_word
+    li a0, 0
+    ld ra, 0(sp)
+    ld s0, 8(sp)
+    ld s1, 16(sp)
+    addi sp, sp, 32
+#ifdef DEW_DEBUG_UNWIND
+    .cfi_def_cfa_offset 0
+#endif
+    ret
+end_unwind .Ldew_pthread_trampoline
+#else
 begin_unwind ddf_clone
     addi a0, a0, -16
     sd a1, 0(a0)
@@ -148,6 +371,7 @@ begin_unwind ddf_clone
     parent_stack
     ret
 end_unwind ddf_clone
+#endif
 
 begin_unwind ddf_futex_word
     li a3, 0

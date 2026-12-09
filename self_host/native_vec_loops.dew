@@ -204,7 +204,7 @@ fn x86_vec_xmm_used_mask(tape: Words) -> U32 {
     while r < tend {
         let op = tape[r];
         if op == OP_PARAM && vector_type(tape[r + 6]) { return U32_MAX; }
-        if op == OP_CONST || op == OP_MUTABLE_PHI || op == OP_PHI || is_instruction(op) {
+        if op == OP_PARAM || op == OP_CONST || op == OP_MUTABLE_PHI || op == OP_PHI || is_instruction(op) {
             let xh = x86_xmm_home(tape, r);
             if xh != 0 { used = used | (1u32 << (xh - 1)); }
         }
@@ -222,6 +222,25 @@ fn x86_func_uses_xmm(tape: Words) -> Bool {
         r = r + VEC_TAPE_STRIDE;
     }
     false
+}
+
+fn x86_func_uses_vec(tape: Words) -> Bool {
+    var r = VEC_TAPE_STRIDE;
+    let tend = tape.length;
+    while r < tend {
+        if vector_type(tape[r + 6]) { return true; }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    false
+}
+
+fn x86_vec_save_restore_regs(code: Words, base_off: U32, count: U32, reading: Bool, ymm: Bool) -> Unit {
+    let reg_shift = if ymm { 5u32 } else { 4u32 };
+    var xr = 0u32;
+    while xr < count {
+        x86_vex_vec_rsp(code, xr, base_off + (xr << reg_shift), reading, ymm);
+        xr = xr + 1;
+    }
 }
 
 fn x86_vec_xmm_live_at_hdr(tape: Words, hdr: U32, lb: U32) -> Bool {
@@ -8888,6 +8907,20 @@ fn x86_soa_alloc_regs(nodes: Words, reg_base: U32, keep_a: U32, keep_b: U32, n_r
     true
 }
 
+fn x86_vex_vec_fma231_pd_base(code: Words, op: U32, dst: U32, src1: U32, base: U32, disp: U32) -> U32 {
+    let rxb = ((dst >> 3) << 2) | (base >> 3);
+    let has_disp = disp != 0 || (base & 7) == X86_REG_RBP;
+    let disp32 = has_disp && disp + 128u32 > 255u32;
+    let mod_bits = if disp32 { X86_MOD_DISP32 } else if has_disp { X86_MOD_DISP8 } else { 0u32 };
+    let modrm = mod_bits | ((dst & 7) << 3) | (base & 7);
+    x86_vex3(code, rxb, X86_VEX_MAP_0F38, 1, src1, X86_VEX_L256 | X86_VEX_PP_66);
+    code_bytes(code, op | (modrm << 8), 2);
+    if (base & 7) == X86_REG_RSP { code_bytes(code, X86_SIB_RSP, 1); }
+    if disp32 { return code_bytes(code, disp, 4); }
+    if has_disp { return code_bytes(code, disp & 255, 1); }
+    0
+}
+
 // Emit AVX2 instructions for `nodes[start_n .. end_n]`.
 // Invariants (kind 1) are loaded from `[rsp + F64_SOA_INV_OFF + inv_id*32]` into temp `ymm15` (or memory op).
 // `ymm4` = 0.0 (for sqrt clamp), `ymm5` = sign_bit (0x8000000000000000, for f64.neg).
@@ -8952,22 +8985,22 @@ fn x86_soa_emit_nodes(code: Words, nodes: Words, n_reg: Words, start_n: U32, end
                 x86_vex_vec_move(code, dr, n_reg[ai], true);
             }
             var xr = n_reg[xi];
-            var yr = n_reg[yi];
             if nodes[xi * 6 + 1] == 1 {
                 xr = 15;
                 x86_vex_vec_mem_base(code, 15, X86_REG_RSP, F64_SOA_INV_OFF + (nodes[xi * 6 + 3] << 5), false);
             }
             if nodes[yi * 6 + 1] == 1 {
-                // Swap commutative multiply operands if xi was a reg; else load into dr? xi!=15 only if xi not inv.
-                if xr != 15 {
-                    yr = 15;
-                    x86_vex_vec_mem_base(code, 15, X86_REG_RSP, F64_SOA_INV_OFF + (nodes[yi * 6 + 3] << 5), false);
-                }
-            }
-            if fop == OP_F64_FMSUB {
-                x86_vex_vec_fmsub_pd(code, true, dr, xr, yr);
+                let fma_op = if fop == OP_F64_FMSUB { X86_OP_VFMSUB231PD }
+                    else if fop == OP_F64_FNMADD { X86_OP_VFNMADD231PD }
+                    else { X86_OP_VFMADD231PD };
+                x86_vex_vec_fma231_pd_base(code, fma_op, dr, xr, X86_REG_RSP, F64_SOA_INV_OFF + (nodes[yi * 6 + 3] << 5));
             } else {
-                x86_vex_vec_fma_pd(code, fop == OP_F64_FNMADD, true, dr, xr, yr);
+                let yr = n_reg[yi];
+                if fop == OP_F64_FMSUB {
+                    x86_vex_vec_fmsub_pd(code, true, dr, xr, yr);
+                } else {
+                    x86_vex_vec_fma_pd(code, fop == OP_F64_FNMADD, true, dr, xr, yr);
+                }
             }
         }
         i = i + 1;
@@ -10092,7 +10125,8 @@ fn x86_fused_parse_one(tape: Words, hdr: U32, out: Words, nodes: Words, u64_cs: 
             let ai_n = x86_soa_find_node(nodes, a);
             let xi = x86_soa_find_node(nodes, fx);
             let yi = x86_soa_find_node(nodes, fy);
-            if ai_n == U32_MAX || xi == U32_MAX || yi == U32_MAX { return false; }
+            if ai_n == U32_MAX || xi == U32_MAX || yi == U32_MAX ||
+                nodes[ai_n * 6 + 1] == 5 || nodes[xi * 6 + 1] == 5 || nodes[yi * 6 + 1] == 5 { return false; }
             nodes.push(r); nodes.push(7); nodes.push(op); nodes.push(ai_n); nodes.push(xi); nodes.push(yi);
         } else if op == OP_F64_LE || op == OP_F64_LT || op == OP_F64_GE || op == OP_F64_GT {
             if cmp_row != 0 { return false; }
@@ -11466,17 +11500,14 @@ fn x86_try_vec_u32x4_slp(code: Words, tape: Words, hdr: U32, probes: Words, acti
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_RCX, X86_REG_RDX);
     let j_empty = native_jump(code, X86_JCC_JAE);
 
-    // Save only live XMM registers (zero saves when function uses no floats/vectors!) and stage rol16/rol8 masks.
+    // Save only live XMM/YMM registers (zero saves when function uses no floats/vectors!) and stage rol16/rol8 masks.
     let save_xmm = x86_func_uses_xmm(tape);
-    let slp_frame = if save_xmm { SLP_U32X4_FRAME_SZ } else { 32u32 };
-    let slp_mask_off = if save_xmm { SLP_U32X4_MASK_OFF } else { 0u32 };
+    let save_ymm = save_xmm && x86_func_uses_vec(tape);
+    let slp_mask_off = if save_ymm { X86_XMM_COUNT << 5 } else if save_xmm { SLP_U32X4_MASK_OFF } else { 0u32 };
+    let slp_frame = slp_mask_off + 32u32;
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, slp_frame, true);
-    var xr = 0u32;
     if save_xmm {
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, xr << 4, false, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, 0, X86_XMM_COUNT, false, save_ymm);
     }
     x86_immediate(code, X86_REG_RAX, SLP_U32X4_ROL16_LO, true);
     x86_gp_rsp_slot(code, X86_REG_RAX, slp_mask_off, false);
@@ -11535,11 +11566,7 @@ fn x86_try_vec_u32x4_slp(code: Words, tape: Words, hdr: U32, probes: Words, acti
     x86_vex_vmovdqu128_base(code, 2, X86_REG_RAX, 32, true);
     x86_vex_vmovdqu128_base(code, 3, X86_REG_RAX, 48, true);
     if save_xmm {
-        xr = 0;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, xr << 4, true, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, 0, X86_XMM_COUNT, true, save_ymm);
     }
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, slp_frame, true);
     native_slot(code, X86_REG_RCX, tape[i_phi + 5], false, true);
@@ -11781,9 +11808,10 @@ fn x86_try_vec_u64_byte_lut_expand(code: Words, tape: Words, hdr: U32, probes: W
     x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RDX);
     fast_exits.push(native_jump(code, X86_JCC_JE));
 
-    // Stack frame: [0..31] hi_tbl/lo_tbl, [32..63] saved r8..r11, [64..71] end2, [80..207] optional saved xmm0..7
+    // Stack frame: [0..31] hi_tbl/lo_tbl, [32..63] saved r8..r11, [64..71] end2, [80..] optional saved xmm0..7/ymm0..7
     let save_xmm = x86_func_uses_xmm(tape);
-    let frame_sz = if save_xmm { 208u32 } else { 80u32 };
+    let save_ymm = save_xmm && x86_func_uses_vec(tape);
+    let frame_sz = 80u32 + (if save_ymm { 256u32 } else if save_xmm { 128u32 } else { 0u32 });
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, frame_sz, true);
     x86_gp_rsp_slot(code, X86_REG_R8, 32, false);
     x86_gp_rsp_slot(code, X86_REG_R9, 40, false);
@@ -11844,13 +11872,9 @@ fn x86_try_vec_u64_byte_lut_expand(code: Words, tape: Words, hdr: U32, probes: W
     let j_ver = native_jump(code, X86_JCC_JB);
     native_patch_jump(code, j_ver, ver_loop);
 
-    // Verified nibble-separable! Save xmm0..7 if needed, load hi_tbl->xmm1, lo_tbl->xmm2, 0x0F->xmm3!
+    // Verified nibble-separable! Save xmm0..7/ymm0..7 if needed, load hi_tbl->xmm1, lo_tbl->xmm2, 0x0F->xmm3!
     if save_xmm {
-        var xr = 0u32;
-        while xr < 8 {
-            x86_vex_vec_rsp(code, xr, 80 + (xr << 4), false, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, 80, 8, false, save_ymm);
     }
     x86_vex_vmovdqu128_base(code, 1, X86_REG_RSP, 0, false);
     x86_vex_vmovdqu128_base(code, 2, X86_REG_RSP, 16, false);
@@ -11890,11 +11914,7 @@ fn x86_try_vec_u64_byte_lut_expand(code: Words, tape: Words, hdr: U32, probes: W
     native_patch_jump(code, j_vb, vloop);
 
     if save_xmm {
-        var xr = 0u32;
-        while xr < 8 {
-            x86_vex_vec_rsp(code, xr, 80 + (xr << 4), true, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, 80, 8, true, save_ymm);
     }
     x86_gp_rsp_slot(code, X86_REG_R8, 32, true);
     x86_gp_rsp_slot(code, X86_REG_R9, 40, true);
@@ -12162,9 +12182,10 @@ fn x86_try_vec_u64_byte_pair_lut_decode(code: Words, tape: Words, hdr: U32, prob
     //   [0..31]: saved r8..r11, [32..39]: end2, [40..47]: wi_init, [48..55]: out_ptr, [56..63]: in_ptr
     //   [64..111]: 3x16B deltas (0xD0, 0xC9, 0xA9), [112..127]: 0xF0 splat
     //   [128..191]: 4x16B deinterleave masks (staging)
-    //   [192..447]: optional saved xmm0..15
+    //   [192..]: optional saved xmm0..15/ymm0..15
     let save_xmm = x86_func_uses_xmm(tape);
-    let frame_sz = if save_xmm { 448u32 } else { 192u32 };
+    let save_ymm = save_xmm && x86_func_uses_vec(tape);
+    let frame_sz = 192u32 + (if save_ymm { X86_XMM_COUNT << 5 } else if save_xmm { X86_XMM_COUNT << 4 } else { 0u32 });
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, frame_sz, true);
     x86_gp_rsp_slot(code, X86_REG_R8, 0, false);
     x86_gp_rsp_slot(code, X86_REG_R9, 8, false);
@@ -12240,13 +12261,9 @@ fn x86_try_vec_u64_byte_pair_lut_decode(code: Words, tape: Words, hdr: U32, prob
     let jv3 = native_jump(code, X86_JCC_JB);
     native_patch_jump(code, jv3, v3);
 
-    // Verified! Save xmm0..15 if needed, stage constants & deinterleave masks!
+    // Verified! Save xmm0..15/ymm0..15 if needed, stage constants & deinterleave masks!
     if save_xmm {
-        var xr = 0u32;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, 192 + (xr << 4), false, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, 192, X86_XMM_COUNT, false, save_ymm);
     }
     // Stage deltas at [rsp+64..111] and 0xF0 at [rsp+112..127].
     x86_immediate(code, X86_REG_RAX, 0xd0d0d0d0_d0d0d0d0u64, true);
@@ -12344,11 +12361,7 @@ fn x86_try_vec_u64_byte_pair_lut_decode(code: Words, tape: Words, hdr: U32, prob
     native_patch_jump(code, j_bad, code[0]);
     x86_move(code, X86_REG_RAX, X86_REG_R10, false); // final wi in rax
     if save_xmm {
-        var xr = 0u32;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, 192 + (xr << 4), true, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, 192, X86_XMM_COUNT, true, save_ymm);
     }
     x86_gp_rsp_slot(code, X86_REG_R8, 0, true);
     x86_gp_rsp_slot(code, X86_REG_R9, 8, true);
@@ -12818,9 +12831,10 @@ fn x86_try_vec_u8_unpack4to3_lut(code: Words, tape: Words, hdr: U32, probes: Wor
     //   [0..31]: saved r8..r11, [32..39]: end_k, [40..47]: end_d, [48..55]: k_init, [56..63]: d_init
     //   [64..71]: in_ptr, [72..79]: out_ptr, [80..159]: 5x16B deltas (dA, da, d0, d1, d2)
     //   [160..191]: 2x16B ch1, ch2 splats, [192..239]: madd_b, madd_w, shuf_pack
-    //   [240..495]: optional saved xmm0..15
+    //   [240..]: optional saved xmm0..15/ymm0..15
     let save_xmm = x86_func_uses_xmm(tape);
-    let frame_sz = if save_xmm { 496u32 } else { 240u32 };
+    let save_ymm = save_xmm && x86_func_uses_vec(tape);
+    let frame_sz = 240u32 + (if save_ymm { X86_XMM_COUNT << 5 } else if save_xmm { X86_XMM_COUNT << 4 } else { 0u32 });
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, frame_sz, true);
     x86_gp_rsp_slot(code, X86_REG_R8, 0, false);
     x86_gp_rsp_slot(code, X86_REG_R9, 8, false);
@@ -12949,13 +12963,9 @@ fn x86_try_vec_u8_unpack4to3_lut(code: Words, tape: Words, hdr: U32, probes: Wor
 
     native_patch_jump(code, j_punct_ok, code[0]);
 
-    // Save xmm0..15 if function uses floats/vectors.
+    // Save xmm0..15/ymm0..15 if function uses floats/vectors.
     if save_xmm {
-        var xr = 0u32;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, 240 + (xr << 4), false, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, 240, X86_XMM_COUNT, false, save_ymm);
     }
 
     // Broadcast the 5 dynamic deltas (dA, da, d0, d1, d2) into 16B stack slots [80..144]
@@ -13090,11 +13100,7 @@ fn x86_try_vec_u8_unpack4to3_lut(code: Words, tape: Words, hdr: U32, probes: Wor
     native_patch_jump(code, j_stop1, code[0]);
     x86_move(code, X86_REG_RAX, X86_REG_R10, false); // final k
     if save_xmm {
-        var xr = 0u32;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, 240 + (xr << 4), true, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, 240, X86_XMM_COUNT, true, save_ymm);
     }
     x86_gp_rsp_slot(code, X86_REG_R8, 0, true);
     x86_gp_rsp_slot(code, X86_REG_R9, 8, true);
@@ -13765,12 +13771,13 @@ fn x86_bsq_emit_u64x4_query(code: Words, tape: Words, probes: Words, cfg: Words,
     // Frame layout:
     //   [0..63]: saved r8..r15
     //   [64 .. 64 + tot_c*64]: staged YMM constants (fallback if not hoisted)
-    //   [xmm_off .. xmm_off + 256]: optional saved xmm0..15
+    //   [xmm_off ..]: optional saved xmm0..15/ymm0..15
     //   [stg_off .. stg_off + 48]: temporary staging for pointers/scalars before loading r8..r14
     let save_xmm = x86_func_uses_xmm(tape);
+    let save_ymm = save_xmm && x86_func_uses_vec(tape);
     let const_off = BSQ_FRAME_BASE;
     let xmm_off = const_off + (tot_c << 6);
-    let stg_off = xmm_off + (if save_xmm { BSQ_XMM_SAVE_BYTES } else { 0u32 });
+    let stg_off = xmm_off + (if save_ymm { BSQ_XMM_SAVE_BYTES << 1 } else if save_xmm { BSQ_XMM_SAVE_BYTES } else { 0u32 });
     let frame_sz = stg_off + BSQ_STG_BYTES;
 
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, frame_sz, true);
@@ -13791,11 +13798,7 @@ fn x86_bsq_emit_u64x4_query(code: Words, tape: Words, probes: Words, cfg: Words,
     }
 
     if save_xmm {
-        var xr = 0u32;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, xmm_off + (xr << 4), false, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, xmm_off, X86_XMM_COUNT, false, save_ymm);
     }
 
     // Hoist constants into YMM regs or stack fallback!
@@ -13968,11 +13971,7 @@ fn x86_bsq_emit_u64x4_query(code: Words, tape: Words, probes: Words, cfg: Words,
     // Epilogue: vzeroupper, restore XMM (if saved), carry final q/hits/hhash in RAX/RCX/RDX across restore!
     x86_vec_emit_vzeroupper(code, tape, cfg[0], probes);
     if save_xmm {
-        var xr = 0u32;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, xmm_off + (xr << 4), true, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, xmm_off, X86_XMM_COUNT, true, save_ymm);
     }
     x86_move(code, X86_REG_RAX, X86_REG_R10, false); // final q
     x86_move(code, X86_REG_RCX, X86_REG_R12, true); // final hits
@@ -14929,19 +14928,17 @@ fn x86_try_vec_i32x8_affine_pred_rmw(code: Words, tape: Words, hdr: U32, probes:
 
     // Guard passed! Allocate tiny stack frame (zero GP saves!).
     let save_xmm = x86_func_uses_xmm(tape);
+    let save_ymm = save_xmm && x86_func_uses_vec(tape);
+    let save_cnt = if save_ymm { X86_XMM_COUNT } else { AFF_XMM_USED };
     let xmm_off = ((AFF_EVAL_BASE + (dag_rows.length << 3) + 15) >> 4) << 4;
-    let frame_sz = xmm_off + (if save_xmm { AFF_XMM_USED << 4 } else { 0u32 });
+    let frame_sz = xmm_off + (if save_ymm { save_cnt << 5 } else if save_xmm { save_cnt << 4 } else { 0u32 });
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, frame_sz, true);
     x86_gp_rsp_slot(code, X86_REG_RDX, 40, false); // [rsp+40] = max_x
     native_slot(code, X86_REG_RCX, px_home, true, false); // ecx = px_init
     x86_gp_rsp_slot(code, X86_REG_RCX, 32, false); // [rsp+32] = px_init
 
     if save_xmm {
-        var xr = 0u32;
-        while xr < AFF_XMM_USED {
-            x86_vex_vec_rsp(code, xr, xmm_off + (xr << 4), false, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, xmm_off, save_cnt, false, save_ymm);
     }
 
     // Stage `[0, 1, 2, 3, 4, 5, 6, 7]` at `[rsp+0..31]`.
@@ -15077,14 +15074,10 @@ fn x86_try_vec_i32x8_affine_pred_rmw(code: Words, tape: Words, hdr: U32, probes:
     x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, 1, false); // ecx = max_x + 1
     native_patch_jump(code, j_no_tail, code[0]);
 
-    // Epilogue: vzeroupper, restore XMM if needed, free frame, write back `px_final` (rcx).
+    // Epilogue: vzeroupper, restore XMM/YMM if needed, free frame, write back `px_final` (rcx).
     x86_vec_emit_vzeroupper(code, tape, hdr, probes);
     if save_xmm {
-        var xr = 0u32;
-        while xr < AFF_XMM_USED {
-            x86_vex_vec_rsp(code, xr, xmm_off + (xr << 4), true, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, xmm_off, save_cnt, true, save_ymm);
     }
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, frame_sz, true);
     native_slot(code, X86_REG_RCX, px_home, false, true);
@@ -15408,9 +15401,11 @@ fn x86_try_u32_dp_row_step(code: Words, tape: Words, hdr: U32, probes: Words, ac
     x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RCX);
     fast_exits.push(native_jump(code, X86_JCC_JE));
 
-    // Save r8..r15 (+ optional xmm0..5 if function uses XMM) and stage inputs BEFORE clobbering r8..r14!
+    // Save r8..r15 (+ optional xmm0..5/ymm0..15 if function uses XMM/YMM) and stage inputs BEFORE clobbering r8..r14!
     let save_xmm = x86_func_uses_xmm(tape);
-    let frame_sz = DP_ROW_FRAME_SZ + (if save_xmm { DP_ROW_XMM_USED << 4 } else { 0u32 });
+    let save_ymm = save_xmm && x86_func_uses_vec(tape);
+    let save_cnt = if save_ymm { X86_XMM_COUNT } else { DP_ROW_XMM_USED };
+    let frame_sz = DP_ROW_FRAME_SZ + (if save_ymm { save_cnt << 5 } else if save_xmm { save_cnt << 4 } else { 0u32 });
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, frame_sz, true);
     x86_gp_save_r8_r15(code, false);
 
@@ -15429,11 +15424,7 @@ fn x86_try_u32_dp_row_step(code: Words, tape: Words, hdr: U32, probes: Words, ac
     x86_gp_rsp_slot(code, X86_REG_RAX, DP_ROW_STG_SC, false);
 
     if save_xmm {
-        var xr = 0u32;
-        while xr < DP_ROW_XMM_USED {
-            x86_vex_vec_rsp(code, xr, DP_ROW_FRAME_SZ + (xr << 4), false, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, DP_ROW_FRAME_SZ, save_cnt, false, save_ymm);
     }
 
     // Load loop GP regs: r8=pat+base-1, r9=src, r10=dst, rcx=j_init, r11=max_j, r14=sc.
@@ -15505,11 +15496,7 @@ fn x86_try_u32_dp_row_step(code: Words, tape: Words, hdr: U32, probes: Words, ac
     native_patch_jump(code, j_vdone, code[0]);
     x86_vec_emit_vzeroupper(code, tape, hdr, probes);
     if save_xmm {
-        var xr = 0u32;
-        while xr < DP_ROW_XMM_USED {
-            x86_vex_vec_rsp(code, xr, DP_ROW_FRAME_SZ + (xr << 4), true, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, DP_ROW_FRAME_SZ, save_cnt, true, save_ymm);
     }
 
     // Branchless register-carried scalar tail for remaining `0..7` elements!
@@ -15594,28 +15581,40 @@ fn x86_wred_emit_mul64(code: Words, dr: U32, ar: U32, br: U32, a_u32: Bool, b_u3
         return;
     }
     if a_u32 {
-        x86_vex_vec_bin(code, muludq256, dr, ar, br);
         x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHR_256, WRED_YMM_SCR_A, br, 32);
         x86_vex_vec_bin(code, muludq256, WRED_YMM_SCR_A, ar, WRED_YMM_SCR_A);
         x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHL_256, WRED_YMM_SCR_A, WRED_YMM_SCR_A, 32);
+        x86_vex_vec_bin(code, muludq256, dr, ar, br);
         x86_vex_vec_bin(code, paddq256, dr, dr, WRED_YMM_SCR_A);
         return;
     }
     if b_u32 {
-        x86_vex_vec_bin(code, muludq256, dr, ar, br);
         x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHR_256, WRED_YMM_SCR_A, ar, 32);
         x86_vex_vec_bin(code, muludq256, WRED_YMM_SCR_A, WRED_YMM_SCR_A, br);
         x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHL_256, WRED_YMM_SCR_A, WRED_YMM_SCR_A, 32);
+        x86_vex_vec_bin(code, muludq256, dr, ar, br);
         x86_vex_vec_bin(code, paddq256, dr, dr, WRED_YMM_SCR_A);
         return;
     }
-    x86_vex_vec_bin(code, muludq256, dr, ar, br);
+    if dr != ar && dr != br {
+        // Avoid clobbering `WRED_YMM_SCR_B`, which may hold a spilled 64-bit constant operand `br`.
+        x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHR_256, dr, ar, 32);
+        x86_vex_vec_bin(code, muludq256, dr, dr, br);
+        x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHR_256, WRED_YMM_SCR_A, br, 32);
+        x86_vex_vec_bin(code, muludq256, WRED_YMM_SCR_A, ar, WRED_YMM_SCR_A);
+        x86_vex_vec_bin(code, paddq256, WRED_YMM_SCR_A, WRED_YMM_SCR_A, dr);
+        x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHL_256, WRED_YMM_SCR_A, WRED_YMM_SCR_A, 32);
+        x86_vex_vec_bin(code, muludq256, dr, ar, br);
+        x86_vex_vec_bin(code, paddq256, dr, dr, WRED_YMM_SCR_A);
+        return;
+    }
     x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHR_256, WRED_YMM_SCR_A, br, 32);
     x86_vex_vec_bin(code, muludq256, WRED_YMM_SCR_A, ar, WRED_YMM_SCR_A);
     x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHR_256, WRED_YMM_SCR_B, ar, 32);
     x86_vex_vec_bin(code, muludq256, WRED_YMM_SCR_B, WRED_YMM_SCR_B, br);
     x86_vex_vec_bin(code, paddq256, WRED_YMM_SCR_A, WRED_YMM_SCR_A, WRED_YMM_SCR_B);
     x86_vex_vec_shift_imm(code, X86_SHIFT_Q_SHL_256, WRED_YMM_SCR_A, WRED_YMM_SCR_A, 32);
+    x86_vex_vec_bin(code, muludq256, dr, ar, br);
     x86_vex_vec_bin(code, paddq256, dr, dr, WRED_YMM_SCR_A);
 }
 
@@ -15849,17 +15848,14 @@ fn x86_try_vec_u32_to_u64x4_weighted_reduce(code: Words, tape: Words, hdr: U32, 
     // `edx = end4 = lim - 4`.
     x86_gp_add_sub_imm(code, X86_REG_RDX, X86_GRP_SUB, WRED_STEP, false);
 
-    // Frame: [0..31] idx ramp, [32..63] temp, [64 .. 64+tot_c*32] spilled consts, [xmm_off..] optional saved xmm0..15.
+    // Frame: [0..31] idx ramp, [32..63] temp, [64 .. 64+tot_c*32] spilled consts, [xmm_off..] optional saved xmm0..15/ymm0..15.
     let save_xmm = x86_func_uses_xmm(tape);
+    let save_ymm = save_xmm && x86_func_uses_vec(tape);
     let xmm_off = WRED_FRAME_BASE + (tot_c << 5);
-    let frame_sz = xmm_off + (if save_xmm { WRED_XMM_SAVE_BYTES } else { 0u32 });
+    let frame_sz = xmm_off + (if save_ymm { WRED_XMM_SAVE_BYTES << 1 } else if save_xmm { WRED_XMM_SAVE_BYTES } else { 0u32 });
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, frame_sz, true);
     if save_xmm {
-        var xr = 0u32;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, xmm_off + (xr << 4), false, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, xmm_off, X86_XMM_COUNT, false, save_ymm);
     }
 
     let lpp = X86_VEX_L256 | X86_VEX_PP_66;
@@ -15991,11 +15987,7 @@ fn x86_try_vec_u32_to_u64x4_weighted_reduce(code: Words, tape: Words, hdr: U32, 
 
     x86_vec_emit_vzeroupper(code, tape, hdr, probes);
     if save_xmm {
-        var xr = 0u32;
-        while xr < X86_XMM_COUNT {
-            x86_vex_vec_rsp(code, xr, xmm_off + (xr << 4), true, false);
-            xr = xr + 1;
-        }
+        x86_vec_save_restore_regs(code, xmm_off, X86_XMM_COUNT, true, save_ymm);
     }
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, frame_sz, true);
 

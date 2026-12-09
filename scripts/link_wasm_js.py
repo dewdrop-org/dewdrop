@@ -74,6 +74,15 @@ JS_TOP_LEVEL_RESERVED = JS_RESERVED | {
 }
 
 
+def is_valid_abi_ident(name):
+    return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name))
+
+
+def _require_abi_ident(kind, name):
+    if not is_valid_abi_ident(name):
+        raise ValueError(f"invalid dew.js.abi {kind} identifier: {name!r}")
+
+
 def parse_js_abi(wasm_bytes):
     payload = None
     for sec_id, sec_data in sections(wasm_bytes):
@@ -117,11 +126,13 @@ def parse_js_abi(wasm_bytes):
         result = read_u32()
         return params, result
 
-    def read_fields():
+    def read_fields(named=True):
         count = read_u32()
         fields = []
         for _ in range(count):
             fname = read_str()
+            if named or fname:
+                _require_abi_ident("field", fname)
             ftype = read_u32()
             slot = read_u32()
             indirect = read_u8() != 0
@@ -170,18 +181,21 @@ def parse_js_abi(wasm_bytes):
             types[tid] = {"kind": "tuple", "words": words, "elements": elems}
         elif kind == 4:
             name = read_str()
+            _require_abi_ident("struct", name)
             words = read_u32()
             fields = read_fields()
             types[tid] = {"kind": "struct", "name": name, "words": words, "fields": fields}
         elif kind == 5:
             name = read_str()
+            _require_abi_ident("enum", name)
             words = read_u32()
             vcount = read_u32()
             variants = []
             for tag in range(vcount):
                 vname = read_str()
+                _require_abi_ident("variant", vname)
                 vform = read_u8()
-                vfields = read_fields()
+                vfields = read_fields(named=(vform == 2))
                 variants.append({"name": vname, "form": vform, "tag": tag, "fields": vfields})
             types[tid] = {"kind": "enum", "name": name, "words": words, "variants": variants}
         else:
@@ -223,6 +237,10 @@ def js_ident(name, fallback="arg", reserved=JS_RESERVED):
 def js_object_key(name):
     # Computed keys keep "__proto__" as an ordinary own data property.
     return f"[{json.dumps(name)}]"
+
+
+def ts_prop_name(name):
+    return name if is_valid_abi_ident(name) else json.dumps(name)
 
 
 JS_WRAPPER_RESERVED = frozenset({
@@ -719,7 +737,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
                             js.append(f"        {line}")
                 js.append("        return;")
                 js.append("      }")
-            js.append(f"      default: throw new TypeError(`Unknown variant tag ${{String(value?.tag)}} for {tdef['name']}`);")
+            js.append(f"      default: throw new TypeError(`Unknown variant tag ${{String(value?.tag)}} for ` + {json.dumps(tdef['name'])});")
             js.append("    }")
             js.append("  }")
             js.append(f"  function __lower_alloc_t{tid}(value) {{")
@@ -750,7 +768,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
                         for f in v["fields"]
                     )
                     js.append(f"      case {v['tag']}: return {{ tag: {json.dumps(v['name'])}, {props} }};")
-            js.append(f"      default: throw new DewTrapError(`Invalid discriminant ${{tag}} for {tdef['name']}`);")
+            js.append(f"      default: throw new DewTrapError(`Invalid discriminant ${{tag}} for ` + {json.dumps(tdef['name'])});")
             js.append("    }")
             js.append("  }")
 
@@ -877,7 +895,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
         if tdef["kind"] == "struct":
             dts.append(f"export interface {ts_names[tid]} {{")
             for f in tdef["fields"]:
-                dts.append(f"  {f['name']}: {ts_type(f['type'], types, ts_names)};")
+                dts.append(f"  {ts_prop_name(f['name'])}: {ts_type(f['type'], types, ts_names)};")
             dts.append("}")
             dts.append("")
         elif tdef["kind"] == "enum":
@@ -893,7 +911,7 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
                         ft = ", ".join(ts_type(f["type"], types, ts_names) for f in v["fields"])
                         members.append(f"{{ readonly tag: {json.dumps(v['name'])}; values: [{ft}] }}")
                 else:
-                    fprops = "; ".join(f"{f['name']}: {ts_type(f['type'], types, ts_names)}" for f in v["fields"])
+                    fprops = "; ".join(f"{ts_prop_name(f['name'])}: {ts_type(f['type'], types, ts_names)}" for f in v["fields"])
                     members.append(f"{{ readonly tag: {json.dumps(v['name'])}; {fprops} }}")
             dts.append(f"export type {ts_names[tid]} =")
             for idx, m in enumerate(members):
@@ -958,15 +976,15 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
 def resolve_output_paths(output_arg):
     out = Path(output_arg)
     if out.suffix in (".js", ".mjs"):
+        base = out.name[:-len(out.suffix)]
         js_path = out
-        stem = out.with_suffix("")
     elif out.suffix == ".wasm":
-        stem = out.with_suffix("")
-        js_path = stem.with_suffix(".mjs")
+        base = out.name[:-len(out.suffix)]
+        js_path = out.with_name(f"{base}.mjs")
     else:
-        stem = out
-        js_path = stem.with_suffix(".mjs")
-    return stem.with_suffix(".wasm"), js_path, stem.with_suffix(".d.ts")
+        base = out.name
+        js_path = out.with_name(f"{base}.mjs")
+    return out.with_name(f"{base}.wasm"), js_path, out.with_name(f"{base}.d.ts")
 
 
 def link_js(args):
@@ -1044,14 +1062,22 @@ def link_js(args):
                         combined, "-o", final), check=True)
         linked_bytes = final.read_bytes()
 
-        # Verify no unresolved internal linker imports remain
+        # Verify no unresolved internal linker or merged provider imports remain
         internal = {"rt", "app", "os", "command", "checked.host", "driver.io", "stdlib.io", "socket_abi", "js_bridge"}
         for mod, name, kind in read_imports(linked_bytes):
+            if mod in providers:
+                raise ValueError(f"unresolved wasm32-js provider import {mod}.{name}")
             if mod in internal or kind != 0:
                 raise ValueError(f"unresolved internal wasm32-js import {mod}.{name}")
 
+    js_abi = abi
+    if providers:
+        js_abi = {
+            **abi,
+            "imports": [imp for imp in abi["imports"] if imp["module"] not in providers],
+        }
     js_text, dts_text = generate_js_and_dts(
-        abi, wasm_out.name, esm_map, top_level_await=not args.no_top_level_await,
+        js_abi, wasm_out.name, esm_map, top_level_await=not args.no_top_level_await,
     )
     # Stage all three outputs in the destination directory before replacing atomically.
     staged = []

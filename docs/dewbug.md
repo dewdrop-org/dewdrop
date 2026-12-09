@@ -161,6 +161,6 @@ Additional parity and fixed-point gates:
   symbol pairing, source fingerprints, self-host compiler debugging)
 - `scripts/check_dew_debugger.py` (full headless native DAP and LLDB command suite)
 - `scripts/check_debug_bundle.py` (split symbol extraction and verification)
-- `scripts/check_wasm_debug.py` (pinned Wasmtime 39.0.0 core WASI suite)
+- `scripts/check_wasm_debug.py` (pinned Wasmtime 51.0.1 core WASI suite)
 - `scripts/check_vscode_debugger.py` (isolated VS Code integration smoke suite)
 - `just check-self-host-native-rebuild` (byte-identical native and Wasmtime fixed-point rebuild)

@@ -495,36 +495,88 @@ fn dap_step_target(
 ) -> Unit {
     let pc_reg = ll_arch_pc_reg();
     let start_line = ll_dwarf_pc_to_line(rows, dregs[pc_reg]).line;
-    let hit_bp = u32_pair(state[7u32], state[6u32]);
+    let hit_bp_state = u32_pair(state[7u32], state[6u32]);
+    let hit_bp = if hit_bp_state != 0u64 { hit_bp_state } else { dap_armed_bp_at(bps, dregs[pc_reg]) };
     state[6u32] = 0u32;
     state[7u32] = 0u32;
     var stepped = false;
+    var exited = false;
+    var exit_code = 0u32;
     if hit_bp != 0u64 {
         stepped = ll_bp_step_over(state[1u32], bps, hit_bp);
     } else {
         ll_proc_step(state[1u32]);
         let sev = ll_proc_wait(state[1u32]);
         stepped = sev.err == 0u32 && sev.stopped;
+        if sev.err == 0u32 && sev.exited {
+            exited = true;
+            exit_code = sev.exit_code;
+        }
     }
     if stepped {
         ll_proc_get_regs(state[1u32], uregs, dregs);
+        var landed_bp = dap_armed_bp_at(bps, dregs[pc_reg]);
         var steps = 0u32;
-        while steps < 64u32 {
+        while landed_bp == 0u64 && steps < 64u32 {
             let cur_ln = ll_dwarf_pc_to_line(rows, dregs[pc_reg]);
             if cur_ln.found && cur_ln.line != start_line { break; }
-            ll_proc_step(state[1u32]);
-            let sev2 = ll_proc_wait(state[1u32]);
-            if sev2.err != 0u32 || !sev2.stopped { break; }
+            let cur_bp = dap_armed_bp_at(bps, dregs[pc_reg]);
+            if cur_bp != 0u64 {
+                if !ll_bp_step_over(state[1u32], bps, cur_bp) {
+                    dap_flush_child_output(state);
+                    state[0u32] = 5u32;
+                    state[1u32] = 0u32;
+                    let tb_bp: Array<U8> = [];
+                    dap_send_event(state, "terminated", &tb_bp);
+                    return;
+                }
+            } else {
+                ll_proc_step(state[1u32]);
+                let sev2 = ll_proc_wait(state[1u32]);
+                if sev2.err != 0u32 || !sev2.stopped {
+                    dap_flush_child_output(state);
+                    state[0u32] = 5u32;
+                    state[1u32] = 0u32;
+                    if sev2.err == 0u32 && sev2.exited {
+                        let eb2: Array<U8> = [];
+                        bytes_append_string(&eb2, "{\"exitCode\":");
+                        dap_push_u64(&eb2, u32_pair(sev2.exit_code, 0u32));
+                        bytes_append_string(&eb2, "}");
+                        dap_send_event(state, "exited", &eb2);
+                    }
+                    let tb2: Array<U8> = [];
+                    dap_send_event(state, "terminated", &tb2);
+                    return;
+                }
+            }
             ll_proc_get_regs(state[1u32], uregs, dregs);
+            landed_bp = dap_armed_bp_at(bps, dregs[pc_reg]);
             steps = steps + 1u32;
+        }
+        if landed_bp != 0u64 {
+            state[6u32] = u32_high(landed_bp);
+            state[7u32] = u32_low(landed_bp);
         }
         state[0u32] = 4u32;
         dap_refresh_runtime(state);
         let sb: Array<U8> = [];
-        bytes_append_string(&sb, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+        if landed_bp != 0u64 {
+            bytes_append_string(&sb, "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}");
+        } else {
+            bytes_append_string(&sb, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+        }
         dap_send_event(state, "stopped", &sb);
     } else {
+        dap_flush_child_output(state);
         state[0u32] = 5u32;
+        state[1u32] = 0u32;
+        if exited {
+            let eb: Array<U8> = [];
+            bytes_append_string(&eb, "{\"exitCode\":");
+            dap_push_u64(&eb, u32_pair(exit_code, 0u32));
+            bytes_append_string(&eb, "}");
+            dap_send_event(state, "exited", &eb);
+        }
         let tb: Array<U8> = [];
         dap_send_event(state, "terminated", &tb);
     }
@@ -668,7 +720,7 @@ fn dap_eval_checked_ref_var(
     let handle_id = if is_ref { u32_high(raw_handle) } else { 0u32 };
     let slot_idx = if is_ref { handle_id & 127u32 } else { u32_low(raw_handle) };
     let ctx_mem: Array<U8> = [];
-    if !ll_proc_read_mem(pid, owner, 3072u32, &ctx_mem) { return 0u64; }
+    if !ll_proc_read_mem(pid, owner, 11264u32, &ctx_mem) { return 0u64; }
     let budget: Array<U32> = [0u32, 0u32, 256u32, 65536u32];
     let sreq = SlotReq::{
         base_addr: owner
@@ -1376,6 +1428,15 @@ pub fn ll_dap_serve_stdio() -> U32 {
 
         if dap_slice_eq(&payload, cmd_s, cmd_e, "initialize") {
             if args_ti < tokens.length {
+                let pf_ti = dap_json_obj_get(&payload, &tokens, args_ti, "pathFormat");
+                if pf_ti < tokens.length {
+                    ll_clear_u8(&tmp_str);
+                    if !dap_json_get_str(&payload, &tokens, pf_ti, &tmp_str) ||
+                        tmp_str.length != 4u32 || !ll_bytes_match_magic(&tmp_str, 0u32, "path") {
+                        dap_send_response(&state, u32_pair(req_seq, 0u32), &payload, cmd_bounds, "unsupported pathFormat", &empty_body);
+                        continue;
+                    }
+                }
                 let ls = dap_json_obj_get(&payload, &tokens, args_ti, "linesStartAt1");
                 let cs = dap_json_obj_get(&payload, &tokens, args_ti, "columnsStartAt1");
                 state[3u32] = if dap_json_get_bool(&tokens, ls, true) { 1u32 } else { 0u32 };
@@ -1436,6 +1497,14 @@ pub fn ll_dap_serve_stdio() -> U32 {
             let fault_addr = u32_pair(state[23u32], state[24u32]);
             if fault_addr != 0u64 { ll_bp_insert(pid, &bps, fault_addr); }
             dap_send_response(&state, u32_pair(req_seq, 1u32), &payload, cmd_bounds, "", &empty_body);
+            ll_clear_u8(&body);
+            bytes_append_string(&body, "{\"name\":");
+            json_quote(&prog_path, &body);
+            bytes_append_string(&body, ",\"systemProcessId\":");
+            dap_push_u64(&body, u32_pair(pid, 0u32));
+            bytes_append_string(&body, ",\"isLocalProcess\":true,\"startMethod\":\"launch\"}");
+            dap_send_event(&state, "process", &body);
+            ll_clear_u8(&body);
             if state[27u32] == 0u32 {
                 if dap_check_modified_sources(&elf, &tmp_str2) > 0u32 {
                     bytes_append_string(&body, "{\"category\":\"console\",\"output\":\"Warning: modified source files detected: ");
@@ -1531,6 +1600,12 @@ pub fn ll_dap_serve_stdio() -> U32 {
                 if verified { bytes_append_string(&body, "true"); } else { bytes_append_string(&body, "false"); }
                 bytes_append_string(&body, ",\"line\":");
                 dap_push_u64(&body, u32_pair(ll_out_coord(req_line, state[3u32]), 0u32));
+                if verified {
+                    let hit_loc = ll_dwarf_pc_to_line(&rows, pc_hit);
+                    let col1 = if hit_loc.found && hit_loc.column > 0u32 { hit_loc.column } else { 1u32 };
+                    bytes_append_string(&body, ",\"column\":");
+                    dap_push_u64(&body, u32_pair(ll_out_coord(col1, state[4u32]), 0u32));
+                }
                 bytes_append_string(&body, "}");
                 bi = bi + 1u32;
             }
@@ -1831,6 +1906,11 @@ pub fn ll_dap_serve_stdio() -> U32 {
                 let elem_w = u32_high(var_refs[aidx + 1u32]);
                 let start_ti = dap_json_obj_get(&payload, &tokens, args_ti, "start");
                 let count_ti = dap_json_obj_get(&payload, &tokens, args_ti, "count");
+                if (start_ti < tokens.length && tokens[start_ti] == 6u32 && payload[tokens[start_ti + 1u32]] == 45u8) ||
+                    (count_ti < tokens.length && tokens[count_ti] == 6u32 && payload[tokens[count_ti + 1u32]] == 45u8) {
+                    dap_send_response(&state, u32_pair(req_seq, 0u32), &payload, cmd_bounds, "negative pagination argument", &empty_body);
+                    continue;
+                }
                 let start = dap_json_parse_u32(&payload, &tokens, start_ti, 0u32);
                 var count = dap_json_parse_u32(&payload, &tokens, count_ti, 256u32);
                 if count > 256u32 { count = 256u32; }
@@ -1928,6 +2008,10 @@ pub fn ll_dap_serve_stdio() -> U32 {
             state[8u32] = 0u32;
             bytes_append_string(&body, "{\"allThreadsContinued\":true}");
             dap_send_response(&state, u32_pair(req_seq, 1u32), &payload, cmd_bounds, "", &body);
+            ll_clear_u8(&body);
+            bytes_append_string(&body, "{\"threadId\":1,\"allThreadsContinued\":true}");
+            dap_send_event(&state, "continued", &body);
+            ll_clear_u8(&body);
             let hit_bp = u32_pair(state[7u32], state[6u32]);
             state[6u32] = 0u32;
             state[7u32] = 0u32;
@@ -1974,6 +2058,12 @@ pub fn ll_dap_serve_stdio() -> U32 {
                 dap_emit_bp_stopped(&state, &tmp_u32b, &body);
                 break;
             }
+        } else if dap_slice_eq(&payload, cmd_s, cmd_e, "pause") {
+            if state[0u32] != 4u32 {
+                dap_send_response(&state, u32_pair(req_seq, 0u32), &payload, cmd_bounds, "target not stopped", &empty_body);
+                continue;
+            }
+            dap_send_response(&state, u32_pair(req_seq, 1u32), &payload, cmd_bounds, "", &empty_body);
         } else if dap_slice_eq(&payload, cmd_s, cmd_e, "stepIn") {
             if state[0u32] != 4u32 {
                 dap_send_response(&state, u32_pair(req_seq, 0u32), &payload, cmd_bounds, "target not stopped", &empty_body);
@@ -1995,9 +2085,17 @@ pub fn ll_dap_serve_stdio() -> U32 {
             let step_ok = dap_step_over_line(&state, &elf, &rows, &bps, &uregs, &dregs);
             if step_ok != 0u32 {
                 dap_send_response(&state, u32_pair(req_seq, 1u32), &payload, cmd_bounds, "", &empty_body);
+                ll_clear_u8(&body);
+                bytes_append_string(&body, "{\"threadId\":1,\"allThreadsContinued\":true}");
+                dap_send_event(&state, "continued", &body);
+                ll_clear_u8(&body);
                 state[0u32] = 4u32;
                 dap_refresh_runtime(&state);
-                bytes_append_string(&body, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+                if state[6u32] != 0u32 || state[7u32] != 0u32 {
+                    bytes_append_string(&body, "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}");
+                } else {
+                    bytes_append_string(&body, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+                }
                 dap_send_event(&state, "stopped", &body);
             } else if state[0u32] == 4u32 {
                 dap_refresh_runtime(&state);
@@ -2019,7 +2117,11 @@ pub fn ll_dap_serve_stdio() -> U32 {
             if dap_step_out_once(&state, &elf, &bps, &uregs, &dregs) != 0u32 {
                 state[0u32] = 4u32;
                 dap_refresh_runtime(&state);
-                bytes_append_string(&body, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+                if state[6u32] != 0u32 || state[7u32] != 0u32 {
+                    bytes_append_string(&body, "{\"reason\":\"breakpoint\",\"threadId\":1,\"allThreadsStopped\":true}");
+                } else {
+                    bytes_append_string(&body, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+                }
                 dap_send_event(&state, "stopped", &body);
             } else {
                 state[0u32] = 5u32;

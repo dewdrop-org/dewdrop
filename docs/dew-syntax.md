@@ -8,7 +8,7 @@ The implementation has two front ends: the Goose bootstrap in `compiler/` and
 the self-hosted compiler in `self_host/`. Both front ends emit WebAssembly and
 little-endian ELF64 objects for x86-64, AArch64, and RV64, and the self-hosted
 compiler additionally emits `wasm32-js` (`wasm-js`) ESM bundles and compiles its
-own complete 40-file source. A construct described below is an implemented Dew
+own complete 55-file source. A construct described below is an implemented Dew
 construct when the front end identified for it accepts it; Section 13 records
 the remaining front-end differences and the extensions excluded from the
 compatibility profile.

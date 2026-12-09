@@ -18,7 +18,7 @@ All numeric opcode constants are defined centrally in [`self_host/ir_opcodes.dew
 
 Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit implicit checked-runtime/prologue guards (`guard.recursion`, `guard.frame`, `guard.scratch`, `guard.handle`, `guard.bounds`, `guard.capacity`, `guard.ref`, `guard.task_limit`, `guard.task_join`), and append a per-function `;; guards:` count summary.
 
-## Core, Aggregate, Control, Guard & Metadata Opcodes (`0..63`)
+## Core, Aggregate, Control, Guard & Metadata Opcodes (`0..64`)
 
 | ID | Constant | Row Layout (`a, b, c, d, e, ty`) | Disassembly |
 | --- | --- | --- | --- |
@@ -80,6 +80,7 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `61` | `OP_MATCH_ENTRY` | dense match table header/entry | *(consumed by `OP_MATCH_TABLE`)* |
 | `62` | `OP_REDUCE_START` | `a`=start offset | *(consumed by byte reduction)* |
 | `63` | `OP_U32_FROM_U8` | `a`=val, `ty`=u32 | `$id = u32.extend_u8 $a` |
+| `64` | `OP_REBRAND` | `a`=val, `ty`=new nominal/thin-newtype ID | *(zero-cost type rebrand; preserves value bits)* |
 
 ## Numeric & Comparison Opcodes (`69..191`)
 
@@ -94,8 +95,12 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `106..120` | `OP_I32_ADD` .. `OP_I32_ROTR` | `$id = <ty>.<add\|sub\|mul\|div_s\|div_u\|rem_s\|rem_u\|and\|or\|xor\|shl\|shr_s\|shr_u\|rotl\|rotr> $a, $b` |
 | `124..138` | `OP_I64_ADD` .. `OP_I64_ROTR` | `$id = <ty>.<add\|sub\|mul\|div_s\|div_u\|rem_s\|rem_u\|and\|or\|xor\|shl\|shr_s\|shr_u\|rotl\|rotr> $a, $b` |
 | `140`, `154` | `OP_F32_NEG`, `OP_F64_NEG` | `$id = <f32\|f64>.neg $a` |
+| `145`, `159` | `OP_F32_SQRT`, `OP_F64_SQRT` | `$id = <f32\|f64>.sqrt $a` |
 | `146..149` | `OP_F32_ADD` .. `OP_F32_DIV` | `$id = f32.<add\|sub\|mul\|div> $a, $b` |
+| `150..152` | `OP_F32_FMADD`, `OP_F32_FNMADD`, `OP_F32_FMSUB` | fused `F32` multiply-add/sub (`a`, `b`, `c` in row) |
 | `160..163` | `OP_F64_ADD` .. `OP_F64_DIV` | `$id = f64.<add\|sub\|mul\|div> $a, $b` |
+| `164..166` | `OP_F64_FMADD`, `OP_F64_FNMADD`, `OP_F64_FMSUB` | fused `F64` multiply-add/sub (`a`, `b`, `c` in row) |
+| `172..173` | `OP_I64_EXTEND_I32_S`, `OP_I64_EXTEND_I32_U` | sign- / zero-extend 32-bit integer to 64-bit |
 | `188..191` | `OP_I32_REINTERPRET_F32` .. `OP_F64_REINTERPRET_I64` | `$id = <dst_ty>.reinterpret_<src_ty> $a` |
 
 ## Byte Reduction Opcodes (`192..196`, `256..511`)
@@ -109,14 +114,59 @@ Pass `--guards` to annotate explicit SSA guards with their trap reasons, emit im
 | `196` | `OP_BYTES_REDUCE_SUM_U64` | `$id = bytes.reduce.sum_u64 $a, $b[, start <s>]` |
 | `256..511` | `OP_BYTES_COUNT_BASE + needle` | `$id = bytes.count $a, $b, needle <n>[, start <s>]` |
 
-## SIMD Vector Opcodes (`512..575`)
+## SIMD Vector Opcodes (`512..581`)
 
-| ID / Range | Constant | Disassembly |
+| ID / Range | Constant | Disassembly / Semantics |
 | --- | --- | --- |
 | `512` | `OP_VEC_SPLAT` | `$id = <vec>.splat $a` |
 | `513` | `OP_VEC_REINTERPRET` | `$id = <vec>.reinterpret_<src_vec> $a` |
 | `514` | `OP_VEC_SUM` | `$id = <src_vec>.sum $a` |
 | `515..521` | `OP_VEC_ADD` .. `OP_VEC_XOR` | `$id = <vec>.<add\|sub\|mul\|div\|and\|or\|xor> $a, $b` |
+| `522..525` | *(SIMD intrinsic)* | `simd_andnot` (`522`), `simd_cmpeq` (`523`), `simd_lt` (`524`), `simd_le` (`525`) |
+| `526` | `OP_VEC_MOVEMASK` | lane-MSB bitmask (`simd_movemask`) |
+| `527` | *(SIMD intrinsic)* | lane-wise square root (`simd_sqrt`) |
 | `528..543` | `OP_VEC_EXTRACT_BASE + lane` | `$id = <src_vec>.extract_lane $a, <lane>` |
 | `544..559` | `OP_VEC_REPLACE_BASE + lane` | `$id = <vec>.replace_lane $a, $b, <lane>` |
 | `560..575` | `OP_VEC_F16_EXTRACT_BASE + lane` | `$id = f16x8.extract_lane $a, <lane>` |
+| `576..578` | *(SIMD intrinsic)* | lane-wise `simd_shl` (`576`), `simd_shr` (`577`), `simd_rotl` (`578`) |
+| `579..581` | `OP_VEC_FMADD`, `OP_VEC_FNMADD`, `OP_VEC_FMSUB` | fused vector multiply-add/sub (`a`, `b`, `c` in row) |
+
+## Packed Memory Opcodes (`582..594`)
+
+Bounds-checked vector and scalar loads/stores over packed `Array<T>` storage (`packed_mem_op`, `OP_PACKED_MEM_FIRST = 582` .. `594`):
+
+| ID | Constant | Intrinsic / Semantics |
+| --- | --- | --- |
+| `582` | `OP_PACKED_MEM_FIRST` | `simd_load_f64x4` (256-bit `F64x4` load) |
+| `583` | `OP_PACKED_LOAD_U32X8` | `simd_load_u32x8` (256-bit `U32x8` load) |
+| `584` | *(packed load)* | `simd_load_u64x4` (256-bit `U64x4` load) |
+| `585` | `OP_PACKED_LOAD_BYTES32` | `simd_load_u8x32` (256-bit `U8x32` load) |
+| `586` | *(packed store)* | `simd_store_f64x4` (256-bit `F64x4` store) |
+| `587` | `OP_PACKED_STORE_U32X8` | `simd_store_u32x8` (256-bit `U32x8` store) |
+| `588` | `OP_PACKED_VEC_LAST` | `simd_store_u64x4` (256-bit `U64x4` store) |
+| `589` | `OP_PACKED_LOAD_U8` | `packed_get_u8` |
+| `590` | `OP_PACKED_LOAD_U32` | `packed_get_u32` |
+| `591` | *(packed load)* | `packed_get_u64` |
+| `592` | *(packed store)* | `packed_set_u8` |
+| `593` | *(packed store)* | `packed_set_u32` |
+| `594` | *(packed store)* | `packed_set_u64` |
+
+## Native Effect Opcodes (`600..612`)
+
+Low-level memory, atomic, stack, and privileged operations emitted for `unsafe` and native systems/kernel intrinsics (`OP_NATIVE_EFFECT_FIRST = 600` .. `612`; classified as `IR_PROP_EFFECT`):
+
+| ID | Constant | Disassembly | Semantics |
+| --- | --- | --- | --- |
+| `600` | `OP_NATIVE_EFFECT_FIRST` | `$id = mem.load ...` | Typed raw/volatile/unaligned memory load |
+| `601` | *(native effect)* | `mem.store ...` | Typed raw/volatile/unaligned memory store |
+| `602` | *(native effect)* | `$id = atomic.load ...` | Hardware atomic load with explicit ordering |
+| `603` | *(native effect)* | `atomic.store ...` | Hardware atomic store with explicit ordering |
+| `604` | *(native effect)* | `$id = atomic.rmw ...` | Atomic read-modify-write (exchange/add/sub/and/or/xor) |
+| `605` | *(native effect)* | `$id = atomic.cas ...` | Atomic compare-and-exchange |
+| `606` | *(native effect)* | `mem.fence` | Hardware or compiler memory barrier |
+| `607` | `OP_STACK_ALLOCA` | `$id = stack.alloca` | Aligned stack-frame allocation (`uninit` / `zeroed` / address-taken local) |
+| `608` | *(native effect)* | `$id = addr.static` | Address of a `static` item |
+| `609` | *(native effect)* | `$id = call.indirect ...` | Indirect call through a typed function pointer |
+| `610` | *(native effect)* | `$id = addr.func` | Address of a function declaration (`fn_ptr` / `fn_ptr_address`) |
+| `611` | *(native effect)* | `mem.bulk ...` | Bulk raw `memcpy` / `memmove` / `memset` |
+| `612` | *(native effect)* | `[$id = ]cpu.priv ...` | Privileged/kernel CPU intrinsics (`cpu_pause`, `cpu_halt`, `irq_*`, `port_in/out*`, `cr2`/`cr3`, `invlpg`, `rdmsr`/`wrmsr`) |

@@ -171,13 +171,15 @@ pub fn main() -> U32 {
         code: {
           filename: 'math_test.dew',
           meta: 'dew test · dew bench',
-          source: `fn gcd(mut a: U32, mut b: U32) -> U32 {
-    while b != 0 {
-        let r = a % b
-        a = b
-        b = r
+          source: `fn gcd(a: U32, b: U32) -> U32 {
+    var x = a
+    var y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
     }
-    a
+    x
 }
 
 test "gcd computes greatest common divisor" {
@@ -246,7 +248,7 @@ pub fn main() -> U32 {
             {
               col1: 'Ref<T>',
               col2: 'Generational element handle via `&arr[i]` (`ref_get` / `ref_set`).',
-              col3: 'Invalidated on reclaim or reallocation.',
+              col3: 'Survives array growth; traps (exit 70) if used after frame reclaim.',
             },
             {
               col1: 'recursive fn',
@@ -410,8 +412,8 @@ fn safe_div(a: U32, b: U32) -> Option<U32> {
             },
             {
               col1: 'Opaque Newtype',
-              col2: 'opaque type Handle = U32',
-              col3: 'Compile-time type safety with zero runtime overhead.',
+              col2: 'opaque enum Handle { Handle(U32) }',
+              col3: 'Compile-time nominal opacity with zero runtime overhead.',
             },
             {
               col1: 'Feature Guard',
@@ -544,9 +546,9 @@ pub fn main() -> U32 {
     slug: 'stdlib',
     group: 'Standard Library & Targets',
     title: 'Standard Library Reference',
-    shortTitle: 'stdlib (45 modules)',
+    shortTitle: 'stdlib (46 modules)',
     monoLabel: true,
-    lead: '45 source modules covering collections, byte buffers, streams, files, TCP/UDP sockets, TLS, JSON, HTTP, and WASI.',
+    lead: '46 source modules covering collections, byte buffers, streams, files, CLI flags, TCP/UDP sockets, TLS, JSON, HTTP, and WASI.',
     sections: [
       {
         id: 'usage',
@@ -558,7 +560,7 @@ pub fn main() -> U32 {
           filename: 'build_with_stdlib.sh',
           lang: 'sh',
           source: `./dew app.dew stdlib/files.dew stdlib/bytes.dew > build/app.o
-dewlink --target linux-x86_64 build/app.o -o build/app`,
+dewlink --target x86_64 --os linux build/app.o -o build/app`,
         },
       },
       {

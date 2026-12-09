@@ -58,7 +58,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | `runtime/driver/` | Freestanding Dew compiler host (CLI options, feature B-tree, sliding source windows, tape packing, `test` launcher). |
 | `runtime/bench/` | Freestanding native benchmark harness for `dew bench`. |
 | `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly, WAT adapters, and WASI 0.2 WIT interfaces. |
-| `stdlib/` | 45 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`). |
+| `stdlib/` | 46 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`). |
 | `tooling/` | Self-hosted Dew developer tooling: `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, the Linux package installer `dewpkg` (`tooling/dewpkg/`, host OpenSSL), and the Wasm-backed language service core (`tooling/analysis/`). |
 | `dewbug/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). |
 | `debugger/` | Frozen Python DAP debugger reference oracle (LLDB/Wasmtime). |

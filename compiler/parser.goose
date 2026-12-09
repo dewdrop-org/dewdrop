@@ -713,9 +713,10 @@ fn declarations() {
             functions[index].parameter_types[parameter] = ty;
         }
         let result = resolve_type(item.result, context);
-        if !local && (rodata_sequence(result) || vector_type(result) || array_reference(result)) { fail(item.name, "foreign and exported results must be scalar"); }
+        let eff = repr_type(result);
+        if !local && (rodata_sequence(eff) || vector_type(eff) || array_reference(eff)) { fail(item.name, "foreign and exported results must be scalar"); }
         if item.kind == Callback && result != Int { fail(item.name, "callback result must be u32"); }
-        if is_dynamic(result) && (!local || item.parameter_count == 6) {
+        if is_dynamic(eff) && (!local || item.parameter_count == 6) {
             fail(item.name, "dynamic result requires a local signature and a destination parameter");
         }
         functions[index].result = result;
@@ -929,7 +930,13 @@ recursive fn unary(hint: i64, soft: bool, write_field: bool = false) -> i64 {
         }
         return append_instruction(Negate, values[value].ty, [value], 0, 0, token);
     }
-    if accept("+") { return unary(hint, soft); }
+    if accept("+") {
+        let value = unary(hint, soft);
+        if value < 0 || (!integer_type(values[value].ty) && !float_type(values[value].ty)) {
+            fail(token, "unary plus requires a number");
+        }
+        return value;
+    }
     if accept("&") { return primary(0, soft, false, token); }
     if accept("!") {
         let value = unary(Bool, soft);

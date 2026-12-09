@@ -48,7 +48,7 @@ just self-host
 
 This builds two compiler binaries:
 1. `build/dewdrop` — the **Goose bootstrap compiler** (written in `compiler/*.goose`), used to compile stage 1.
-2. `build/dewdrop-dew` — the **self-hosted Dew compiler** (40 files in `self_host/*.dew`), linked as a standalone native executable.
+2. `build/dewdrop-dew` — the **self-hosted Dew compiler** (55 files in `self_host/*.dew`), linked as a standalone native executable.
 
 > **Tip:** Add the repository root to your `PATH` (or invoke `./dew`) so you can run the `dew` CLI directly. Release archives ship the `dew` wrapper (and `dew.cmd` on Windows) alongside `dewdrop`.
 
@@ -228,7 +228,7 @@ While exploring the repository, you will see two binaries in `build/`:
 
 | Binary | Source | Primary Role | CLI Style |
 | --- | --- | --- | --- |
-| `build/dewdrop-dew` (via `./dew`) | `self_host/*.dew` (40 files) | **Primary Dew compiler.** Multi-file inputs or stdin, `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (+ `-fp16`), up to 32 parameters, `spawn`/`join`, `--test`, `--bench`, `--debug-info`. | `./dew [OPTIONS] [SOURCE ...] > output` |
+| `build/dewdrop-dew` (via `./dew`) | `self_host/*.dew` (55 files) | **Primary Dew compiler.** Multi-file inputs or stdin, `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (+ `-fp16`), up to 32 parameters, `spawn`/`join`, `--test`, `--bench`, `--debug-info`. | `./dew [OPTIONS] [SOURCE ...] > output` |
 | `build/dewdrop` | `compiler/*.goose` | **Goose bootstrap compiler.** Used to bootstrap stage 1, run `--check`, and compile legacy Stage-0 / `impl` / `for` fixtures. | `build/dewdrop [OPTIONS] SOURCE OUTPUT` |
 
 As a Dew user, **prefer `./dew` (`build/dewdrop-dew`)** for everyday development. See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md#6-bootstrap-vs-self-hosted-compiler) for the exact feature comparison between the two front ends.

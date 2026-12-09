@@ -42,6 +42,10 @@ def runtime_compiler(args):
     return (args.runtime_dew or args.runtime_bootstrap or ROOT / "build" / "dewdrop").resolve()
 
 
+def _cache_source_key(path):
+    return path.relative_to(ROOT) if path.is_relative_to(ROOT) else Path("cache") / path.name
+
+
 def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, tasks=False, wasm_debug=False, js_host=False):
     if (ROOT / "self_host").is_dir():
         cache = ROOT / "build" / "cache" / "dew-runtime"
@@ -126,7 +130,7 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
     digest.update(b"dew" if use_dew else b"bootstrap")
     digest.update("\0".join(options).encode())
     for path, contents in zip(files, source_text, strict=True):
-        digest.update(b"\0" + os.fsencode(path.relative_to(ROOT)) + b"\0" + contents)
+        digest.update(b"\0" + os.fsencode(_cache_source_key(path)) + b"\0" + contents)
     artifact = cache / f"{host}-{target}-{digest.hexdigest()}{suffix}"
     magic = b"\0asm" if host == "wasm" else b"\x7fELF"
     if artifact.is_file():

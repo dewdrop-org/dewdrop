@@ -167,7 +167,7 @@ fn read_aggregate(kind: i64) {
         }
     }
     if freestanding && kind != Alias && !(kind == Enumeration && form_decls.len - first == 1 &&
-       form_decls[first].kind != UnitVariant && form_decls[first].count == 1) {
+       form_decls[first].kind == TupleVariant && form_decls[first].count == 1) {
         fail(token, "freestanding declarations must use scalar storage");
     }
     declare_name(token, AggregateDeclaration, aggregate_decls.len);

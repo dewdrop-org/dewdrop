@@ -1,6 +1,7 @@
 """A rebuild at the same provider path must be visible to both dew run CLIs."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "@fixture/value"
 
 
-def check(cli, project):
+def check(cli, project, *, env=None):
     project.mkdir()
     (project / "app.dew").write_text(
         f'extern "{PACKAGE}" {{ fn value() -> U32 = "value" }}\npub fn main() -> U32 {{ value() }}\n'
@@ -28,7 +29,7 @@ def check(cli, project):
                        input=f"unsigned value(void) {{ return {value}; }}", text=True, check=True)
 
     def run(expected, *flags):
-        result = subprocess.run([cli, "run", *flags, "app.dew"], cwd=project, capture_output=True)
+        result = subprocess.run([cli, "run", *flags, "app.dew"], cwd=project, capture_output=True, env=env)
         if result.returncode != expected:
             raise AssertionError(f"{cli} {flags}: expected {expected}, got {result.returncode}: {result.stderr!r}")
 
@@ -62,5 +63,6 @@ def check(cli, project):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="dew-run-cache-") as tmp:
         for label, cli in (("python", ROOT / "dew"), ("native", ROOT / "build/dew")):
-            check(cli, Path(tmp) / label)
+            env = {**os.environ, "DEW_USE_PYTHON_CLI": "1"} if label == "python" else None
+            check(cli, Path(tmp) / label, env=env)
     print("Python and native dew run rebuilt changed explicit and locked providers")

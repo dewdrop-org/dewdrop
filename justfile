@@ -2,7 +2,7 @@ GOOSE := env("GOOSE", "goose")
 CC := env("CC", "gcc")
 _default_python := if os() == "windows" { "python3" } else { "scripts/dew-python" }
 PYTHON := env("PYTHON", _default_python)
-_lean_bin := "build/lean-toolchains/lean-4.36.0-linux/bin/lake"
+_lean_bin := justfile_directory() + "/build/lean-toolchains/lean-4.36.0-linux/bin/lake"
 LAKE := env("LAKE", if path_exists(_lean_bin) == "true" { _lean_bin } else { "lake" })
 WASM_VALIDATE := env("WASM_VALIDATE", "wasm-validate")
 WASM2WAT := env("WASM2WAT", "wasm2wat")
@@ -61,9 +61,9 @@ alias all := build
 
 # Build the Lean proofs and audit their axiom dependencies.
 check-proofs:
-    cd proofs && lake build
-    cd proofs && lake env lean CheckAxioms.lean
-    cd proofs && lake env lean CheckKeywords.lean
+    cd proofs && {{ quote(LAKE) }} build
+    cd proofs && {{ quote(LAKE) }} env lean CheckAxioms.lean
+    cd proofs && {{ quote(LAKE) }} env lean CheckKeywords.lean
 
 # Replay the compiled declarations in a separate kernel process for each module.
 check-proof-kernel: check-proofs
@@ -72,7 +72,7 @@ check-proof-kernel: check-proofs
     cd proofs
     for source in Dewdrop/*.lean; do
         module="${source#Dewdrop/}"
-        lake env leanchecker -v "Dewdrop.${module%.lean}"
+        {{ quote(LAKE) }} env leanchecker -v "Dewdrop.${module%.lean}"
     done
 
 # Exercise production symbol, keyword and local binding lookup.
@@ -94,7 +94,7 @@ check-record-compiler: self-host check-proofs
 # Exercise call analysis and the linked recursion runtime on Linux.
 check-call-compiler: self-host check-proofs
     {{ quote(PYTHON) }} scripts/check_call_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
-    {{ quote(PYTHON) }} scripts/check_fnptr_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --lake lake --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
+    {{ quote(PYTHON) }} scripts/check_fnptr_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --lake {{ quote(LAKE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
     {{ quote(PYTHON) }} scripts/check_indirect_recursion.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_indirect_arguments.py --compiler {{ quote(SELF_HOST_EXE) }} --force-snapshot
     {{ quote(PYTHON) }} scripts/check_guard_purity.py --compiler {{ quote(SELF_HOST_EXE) }}

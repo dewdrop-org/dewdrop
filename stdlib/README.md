@@ -81,7 +81,9 @@ imports.
 offsets in memory zero. Facet linear-memory calls take an explicit memory
 index. These reusable declaration files currently cover up to six scalar
 parameters and zero or one scalar result (the self-hosted compiler itself
-supports up to 32 scalar parameters).
+supports up to 32 scalar parameters). Because both are target-specific raw Wasm
+host ABI modules, do not combine `wasi.dew` and `facet.dew` with each other or
+with `args.dew` (which also declares `args_get`).
 
 ## Library modules
 
@@ -100,8 +102,10 @@ pub fn main() -> I32 {
 build/dewdrop-dew -Dtarget=wasm32-unknown app.dew stdlib/hash.dew > build/app.wasm
 ```
 
-Include `bytes.dew` with `buffers.dew`, `files.dew`, `net.dew`, `http.dew`,
-or `url.dew`.
+Include `bytes.dew` with `args.dew`, `binbuf.dew`, `buffers.dew`, `env.dew`,
+`files.dew`, `net.dew`, `http.dew`, or `url.dew` (and include `args.dew` with
+`flags.dew`, and `types.dew`, `io.dew`, `env.dew`, `path.dew`, `fs.dew` with
+`process.dew`).
 
 `hash.dew` supplies open-addressed maps and sets for `U64` or non-null
 `String` keys. Map values are `U64`. Mutation uses a borrow of the caller's
@@ -262,9 +266,21 @@ to freestanding Dew runtime kernels (`runtime/checked/collections_*.dew`):
   + SIMD `bloom_union`) and zero-allocation 64-bit register `MiniBloom`.
 
 Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time collections`
-to verify every stdlib module on Linux x86-64 and WASI, `./dew test fixtures/stdlib/tests/collections_test.dew stdlib/*.dew`
-for full unit/stress coverage, and `./dew bench fixtures/stdlib/benches/collections_bench.dew ...`
-to reproduce the benchmark suite.
+to verify every stdlib module on Linux x86-64 and WASI,
+
+```sh
+./dew test fixtures/stdlib/tests/collections_test.dew \
+  stdlib/types.dew stdlib/swar.dew stdlib/hash.dew stdlib/deque.dew \
+  stdlib/heap.dew stdlib/btree.dew stdlib/bitset.dew stdlib/arena.dew \
+  stdlib/lru.dew stdlib/disjoint_set.dew stdlib/fenwick.dew stdlib/trie.dew \
+  stdlib/fast_sort.dew stdlib/bloom.dew
+```
+
+for full collection unit/stress coverage (do not pass `stdlib/*.dew` because
+`stdlib/wasi.dew` and `stdlib/facet.dew` are target-specific standalone raw Wasm
+host ABI modules that conflict with each other and with `stdlib/args.dew`), and
+`./dew bench fixtures/stdlib/benches/collections_bench.dew ...` to reproduce the
+benchmark suite.
 
 ### Zig-style streams, synchronous FS, IPv4/IPv6 TCP & UDP, WASI 0.2, and host TLS
 
@@ -286,6 +302,23 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
   `flag_u32`, `flag_i64`, `flag_alias`, `flags_parse`, `flag_has`, `flag_get`,
   `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`,
   `flags_error`, `flags_format_usage`), dogfooded by `dewdis`.
+- `binbuf.dew` *(requires `bytes.dew`)*: Portable typed binary buffer builder,
+  backpatcher, and reader over `Array<U8>` (`Endian`, `binbuf_new`, `binbuf_align`,
+  LE/BE integer and float writes/reads/patches, LEB128 varints, fixed byte
+  arrays, and numeric array codecs).
+- `env.dew` *(requires `bytes.dew`)*: Process environment variable and working
+  directory helpers (`env_get`, `env_get_bytes`, `env_has`, `env_cwd`).
+- `path.dew` *(standalone)*: Pure byte-level POSIX/portable filesystem path
+  manipulation (`path_is_abs`, `path_join`, `path_join_str`, `path_dirname`,
+  `path_basename`, `path_has_suffix`, `path_with_suffix`), portable across
+  native and WebAssembly.
+- `process.dew` *(requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`,
+  `path.dew`, `fs.dew`)*: Native child process spawning, capture, `exec`,
+  `PATH` lookup, and filesystem helpers (`ProcessResult`, `process_pid`,
+  `process_exit`, `process_chmod`, `process_is_executable`, `process_same_file`,
+  `argv_push_str`, `argv_push_bytes`, `process_find_in_path`, `process_exec`,
+  `process_run`, `process_run_io`, `process_run_to_file`, `process_capture`,
+  `process_mkdir_p`).
 - `fs.dew`: Capability-oriented synchronous filesystem (`Dir`, `File`, `DirIter`,
   `FileStat`, `SeekFrom`, `FileKind`) with `fs_cwd`, `fs_preopen`, `dir_open_dir`,
   `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`,

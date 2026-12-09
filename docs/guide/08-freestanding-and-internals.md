@@ -85,18 +85,18 @@ flowchart LR
 
 ## 3. Codebase Map: Navigating `self_host/`
 
-All **40** source files in `self_host/sources.txt`, grouped by subsystem:
+All **55** source files in `self_host/sources.txt`, grouped by subsystem:
 
 | Subsystem | Files | What to Look Here For |
 | --- | --- | --- |
-| **Lexing & Guards** | `lexer.dew`, `features.dew`, `freestanding.dew` | Token scanning, `#feature` skipping, freestanding validation & raw intrinsics |
-| **Types & Generics** | `scalar_types.dew`, `float_bits.dew`, `simd.dew`, `type_syntax.dew`, `generic_types.dew`, `generic_routines.dew` | Exact base-$2^{32}$ decimal-to-IEEE-754 float parsing, type interning, generic inference & monomorphization |
+| **Lexing & Guards** | `lexer.dew`, `features.dew`, `freestanding.dew`, `guards.dew` | Token scanning, `#feature` skipping, freestanding validation & raw intrinsics, top-of-function `guard` declarations |
+| **Types, Layouts & Pointers** | `scalar_types.dew`, `float_bits.dew`, `simd.dew`, `type_syntax.dew`, `generic_types.dew`, `generic_routines.dew`, `native_layout.dew`, `native_ptr.dew` | Exact base-$2^{32}$ decimal-to-IEEE-754 float parsing, type interning, generic inference & monomorphization, `#repr`/`#align` layouts, inline arrays `[T; N]`, `unsafe` raw pointers/atomics/alloca/fn pointers |
 | **Aggregates & Data** | `records.dew`, `tuples.dew`, `enums.dew`, `arrays.dew`, `byte_sequences.dew` | Struct/enum word layouts, recursive arena boxing, array/ref lowering, 256-byte string literal checkpoints |
-| **SSA Tape & Control** | `scalar_tape.dew`, `control.dew`, `variables.dew`, `loops.dew`, `match.dew`, `tasks.dew` | Core SSA tape, `var` phis & parallel edge copies, exhaustive `match` + variant facts, `spawn`/`join` affine verification |
+| **SSA Tape, IR & Control** | `ir_opcodes.dew`, `ir_dump.dew`, `scalar_tape.dew`, `control.dew`, `variables.dew`, `loops.dew`, `match.dew`, `tasks.dew` | Central SSA opcode constants, `--dump-ir` tape disassembler, core 7-word SSA tape, `var` phis & parallel edge copies, exhaustive `match` + variant facts, `spawn`/`join` affine verification |
 | **Debug Metadata** | `debug_tape.dew`, `native_debug.dew`, `native_debug_types.dew` | Line/column and binding location recording, `.dew.debug` (`DEWDBG02`), `.debug_dew_types` (`DEWTYP01`), `.debug_dew_sources` (`DEWSRC01`) |
-| **Optimizations** | `range_proofs.dew`, `loop_rewrites.dew`, `byte_reduction.dew`, `return_facts.dew` | Path-sensitive bounds/null proofs, loop unrolling, SIMD byte reduction (including RVV 1.0), recursive return-fact fixed-point & constant arg propagation |
+| **Optimizations & Analysis** | `range_proofs.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `byte_reduction.dew`, `tape_index.dew`, `seg_liveness.dew`, `return_facts.dew` | Path-sensitive bounds/null proofs, loop unrolling & vector reduction lowering, SIMD byte reduction (including RVV 1.0), $O(N)$ `TapeIndex`, exact segmented liveness & coalescing, recursive return-fact fixed-point & constant arg propagation |
 | **Wasm & JS Backends** | `wasm_runtime.dew`, `scalar_wasm.dew`, `js_abi.dew` | Runtime service import planning, multi-memory core Wasm binary writer, `wasm32-js` (`DEWJS01`) ESM metadata |
-| **Native Backend** | `native_bytes.dew`, `x86.dew`, `aarch64.dew`, `riscv64.dew`, `native_machine.dew`, `native_simd.dew`, `native_tape.dew`, `elf.dew` | Machine-code encoders (x86-64, AArch64, RV64IMAFD + RVV 1.0), 4 callee-saved register homes + spill reuse, up to 32 ABI parameters, SSE2/NEON/RVV/FP16 codegen, relocatable ELF64 writer |
+| **Native Backend** | `native_bytes.dew`, `x86.dew`, `aarch64.dew`, `riscv64.dew`, `native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `x86_schedule.dew`, `native_vec_loops.dew`, `native_map.dew`, `native_tape.dew`, `native_x86.dew`, `x86_backward.dew`, `native_rv64.dew`, `elf.dew` | Machine-code encoders (x86-64, AArch64, RV64IMAFD + RVV 1.0), register-clobber & spill planning, x86-64/RV64 lowering & scheduling, AVX2/FMA/BMI loop auto-vectorization & elementwise map passes, backward x86-64 encoder, SSE2/NEON/RVV/FP16 codegen, relocatable ELF64 writer |
 | **Orchestration** | `module.dew`, `main.dew` | Top-level compilation pipeline, prelude installation, `--test`/`--bench` emission, entry point & diagnostics |
 
 ---

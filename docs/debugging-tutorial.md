@@ -186,7 +186,7 @@ Launch `build/tutorial/dewdrop-debug` under Dew DAP with arguments `["-Dtarget=x
 
 ---
 
-## 7. Wasmtime 39.0.0 WASI Debugging
+## 7. Wasmtime 51.0.1 WASI Debugging
 
 Build a debuggable linked core Wasm/WASI module:
 
@@ -201,7 +201,7 @@ python3 scripts/build_debug.py \
   --output build/tutorial/scalar.wasm
 ```
 
-Launch with `"program": "${workspaceFolder}/build/tutorial/scalar.wasm"` and `"wasmtime": "/path/to/wasmtime"` (pinned Wasmtime 39.0.0). Source breakpoints, scalar/checked locals, multi-memory inspection (`dewdrop/wasmMemories`, `dewdrop/readWasmMemory`), checked failures, and serial task views work through the same Dew DAP adapter.
+Launch with `"program": "${workspaceFolder}/build/tutorial/scalar.wasm"` and `"wasmtime": "/path/to/wasmtime"` (pinned Wasmtime 51.0.1). Source breakpoints, scalar/checked locals, multi-memory inspection (`dewdrop/wasmMemories`, `dewdrop/readWasmMemory`), checked failures, and serial task views work through the same Dew DAP adapter.
 
 ---
 

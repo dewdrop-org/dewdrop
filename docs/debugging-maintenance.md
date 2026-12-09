@@ -44,7 +44,7 @@ Tool versions are explicitly qualified and enforced at runtime:
   1. Update the version check in `debugger/adapter.py` and CI pins.
   2. Re-verify `llvm-dwarfdump --verify`, `DW_OP_piece` composite location handling, `DW_AT_location` omission for optimized-out locals, and `SBProcess` detach/pause semantics on Linux, macOS, and Windows.
   3. On Windows, re-test `scripts/build_windows_debug_server.sh` and confirm whether Dew's `lldb-server.exe` process-control patches (`23.1.3-dew-windows-control.3` for detach thread-resume, `OnDebugException` lifetime, and exit-thread join) are upstreamed or need rebasing.
-- **Wasmtime (`39.0.0`):** Pin lives in `.mise.toml` and CI. Upgrading requires re-running `scripts/check_wasm_debug.py --wasmtime <bin>` and verifying guest-memory growth, host callbacks, trap inspection, and serial task stepping.
+- **Wasmtime (`51.0.1`):** Pin lives in `.mise.toml` and CI. Upgrading requires re-running `scripts/check_wasm_debug.py --wasmtime <bin>` and verifying guest-memory growth, host callbacks, trap inspection, and serial task stepping.
 - **VS Code (`1.148.0`):** Qualified via `scripts/check_vscode_debugger.py` on clean extracted archives across Linux x86-64/AArch64, macOS Intel/AArch64, and Windows x86-64.
 
 ## 4. Regression & Security Policy

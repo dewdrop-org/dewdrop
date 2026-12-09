@@ -250,7 +250,7 @@ resolve_release_asset() {
 
     [ -n "$ASSET_URL" ] || return 1
     CHECKSUM_URL="$(printf '%s\n' "$release_json" \
-        | grep -oE "${ASSET_URL}\\.sha256" \
+        | grep -oF "${ASSET_URL}.sha256" \
         | head -n 1 || true)"
     SHA256SUMS_URL="$(printf '%s\n' "$release_json" \
         | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/SHA256SUMS\\.txt" \
@@ -465,13 +465,25 @@ main() {
             archive_file="$TMP_DIR/${ASSET_NAME}"
             info "Downloading ${ASSET_URL}"
             download_file "$ASSET_URL" "$archive_file"
-            expected_hash=""
-            if [ -n "$CHECKSUM_URL" ]; then
-                expected_hash="$(fetch_text "$CHECKSUM_URL" 2>/dev/null | awk '{print $1}' || true)"
-            elif [ -n "$SHA256SUMS_URL" ]; then
-                expected_hash="$(fetch_text "$SHA256SUMS_URL" 2>/dev/null | awk -v name="$ASSET_NAME" '$2 == name || $2 == ("*" name) {print $1; exit}' || true)"
+            if [ -n "$CHECKSUM_URL" ] || [ -n "$SHA256SUMS_URL" ]; then
+                expected_hash=""
+                if [ -n "$CHECKSUM_URL" ]; then
+                    checksum_text=""
+                    if checksum_text="$(fetch_text "$CHECKSUM_URL" 2>/dev/null)"; then
+                        expected_hash="$(printf '%s\n' "$checksum_text" | awk '{ sub(/\r$/, ""); print $1; exit }')"
+                    fi
+                fi
+                if [ -z "$expected_hash" ] && [ -n "$SHA256SUMS_URL" ]; then
+                    sums_text=""
+                    if sums_text="$(fetch_text "$SHA256SUMS_URL" 2>/dev/null)"; then
+                        expected_hash="$(printf '%s\n' "$sums_text" | awk -v name="$ASSET_NAME" '{ sub(/\r$/, ""); if ($2 == name || $2 == ("*" name)) { print $1; exit } }')"
+                    fi
+                fi
+                if [ -z "$expected_hash" ]; then
+                    fail "Failed to retrieve SHA-256 checksum for ${ASSET_NAME}."
+                fi
+                verify_sha256 "$archive_file" "$expected_hash"
             fi
-            [ -n "$expected_hash" ] && verify_sha256 "$archive_file" "$expected_hash"
             DEW_ARCHIVE="$archive_file"
         else
             warn "No prebuilt GitHub release asset found for ${PLATFORM} (${DEW_VERSION})."

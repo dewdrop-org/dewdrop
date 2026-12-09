@@ -1,35 +1,127 @@
 // `net_i32_from_bits` intrinsic lives in `numeric.dew`.
 
-// Each table row holds 56 platform bytes, a generation (at 56) and an occupied bit (at 60).
-// The trailing row 1024 takes ownership temporarily on exhaustion.
+// Each table row 0..1023 holds 56 platform bytes, a generation (at 56) and a
+// meta word (at 60: bits 0..1 = state 0=free/1=reserving/2=live/3=closing;
+// bits 2..31 = active in_use count). Trailing row 1024 holds the table lock at +0.
 fn net_row(index: U32) -> Address { tcp_table() + (u32_pair(index, 0) << 6) }
 
-fn net_lookup(handle: U32) -> Address {
+#feature(tasks_enabled == "true")
+fn net_table_lock() -> Unit { task_lock(net_row(1024)); }
+
+#feature(tasks_enabled != "true")
+fn net_table_lock() -> Unit {}
+
+#feature(tasks_enabled == "true")
+fn net_table_unlock() -> Unit { task_unlock(net_row(1024)); }
+
+#feature(tasks_enabled != "true")
+fn net_table_unlock() -> Unit {}
+
+#feature(tasks_enabled == "true")
+fn net_store_meta(row: Address, meta: U32) -> Unit { store_release(row + 60, meta); }
+
+#feature(tasks_enabled != "true")
+fn net_store_meta(row: Address, meta: U32) -> Unit { raw_store32(row + 60, meta); }
+
+#feature(tasks_enabled == "true")
+fn net_wait_meta(row: Address, expected: U32) -> Unit { task_wait(row + 60, expected); }
+
+#feature(tasks_enabled != "true")
+fn net_wait_meta(row: Address, expected: U32) -> Unit { let _ = row; let _ = expected; }
+
+#feature(tasks_enabled == "true")
+fn net_wake_meta(row: Address) -> Unit { task_wake(row + 60, true); }
+
+#feature(tasks_enabled != "true")
+fn net_wake_meta(row: Address) -> Unit { let _ = row; }
+
+fn net_acquire(handle: U32) -> Address {
     if handle == 0 { return 0; }
+    net_table_lock();
     let row = net_row(handle & 1023);
-    if raw_load32(row + 60) == 0 || raw_load32(row + 56) != (handle >> 10) { return 0; }
+    let meta = raw_load32(row + 60);
+    if (meta & 3) != 2 || raw_load32(row + 56) != (handle >> 10) {
+        net_table_unlock();
+        return 0;
+    }
+    if meta >= 4294967292u32 {
+        net_table_unlock();
+        return 0;
+    }
+    net_store_meta(row, meta + 4);
+    net_table_unlock();
     row
 }
 
-fn net_available() -> U32 {
+fn net_release(row: Address) -> Unit {
+    net_table_lock();
+    let meta = raw_load32(row + 60) - 4;
+    net_store_meta(row, meta);
+    let wake = (meta & 3) == 3 && (meta >> 2) == 0;
+    net_table_unlock();
+    if wake { net_wake_meta(row); }
+}
+
+fn net_reserve_slot() -> U32 {
+    net_table_lock();
     var index = 0u32;
     while index < 1024 {
         let row = net_row(index);
-        if raw_load32(row + 60) == 0 && raw_load32(row + 56) < 4194303 { return index; }
+        if raw_load32(row + 60) == 0 && raw_load32(row + 56) < 4194303 {
+            net_store_meta(row, 1); // reserving
+            net_table_unlock();
+            return index;
+        }
         index = index + 1;
     }
+    net_table_unlock();
     1024
 }
 
+fn net_abort_slot(index: U32) -> Unit {
+    net_table_lock();
+    net_store_meta(net_row(index), 0);
+    net_table_unlock();
+}
+
 fn net_save(index: U32, row: Address) -> U32 {
-    if index == 1024 {
-        tcp_close(row);
-        return 0;
-    }
+    net_table_lock();
     let generation = raw_load32(row + 56) + 1;
     raw_store32(row + 56, generation);
-    raw_store32(row + 60, 1);
+    net_store_meta(row, 2); // live, in_use=0
+    net_table_unlock();
     (generation << 10) | index
+}
+
+// Returns 1 on closed OK, 0 on close failure, -1 on invalid handle.
+fn net_close_handle(handle: U32) -> I32 {
+    if handle == 0 { return -1; }
+    net_table_lock();
+    let row = net_row(handle & 1023);
+    var meta = raw_load32(row + 60);
+    if (meta & 3) != 2 || raw_load32(row + 56) != (handle >> 10) {
+        net_table_unlock();
+        return -1;
+    }
+    meta = (meta & 4294967292u32) | 3; // closing
+    net_store_meta(row, meta);
+    var kicked = false;
+    while (meta >> 2) != 0 {
+        net_table_unlock();
+        if !kicked {
+            let _ = net_plat_tcp_shutdown(row, 2);
+            kicked = true;
+        }
+        net_wait_meta(row, meta);
+        net_table_lock();
+        meta = raw_load32(row + 60);
+    }
+    net_table_unlock();
+    let closed = tcp_close(row);
+    net_table_lock();
+    net_store_meta(row, 0); // free
+    net_table_unlock();
+    if closed { 1 } else { 0 }
 }
 
 // A successful address, including 0.0.0.0, has a nonzero high word.
@@ -247,51 +339,77 @@ export fn ds_tcp_resolve(name: U64) -> U64 {
 
 export fn ds_tcp_connect(ip: U32, port: U32) -> U32 {
     if !tcp_supported() || port == 0 || port > 65535 { return 0; }
-    let index = net_available();
+    let index = net_reserve_slot();
+    if index == 1024 { return 0; }
     let row = net_row(index);
     memset(row, 0, 56);
-    if !tcp_connect(row, ip, port) { return 0; }
+    if !tcp_connect(row, ip, port) {
+        net_abort_slot(index);
+        return 0;
+    }
     net_save(index, row)
 }
 
 export fn ds_tcp_listen(ip: U32, port: U32, backlog: U32) -> U32 {
     if !tcp_supported() || port > 65535 || backlog == 0 || backlog > 65535 { return 0; }
-    let index = net_available();
+    let index = net_reserve_slot();
+    if index == 1024 { return 0; }
     let row = net_row(index);
     memset(row, 0, 56);
-    if !tcp_listen(row, ip, port, backlog) { return 0; }
+    if !tcp_listen(row, ip, port, backlog) {
+        net_abort_slot(index);
+        return 0;
+    }
     net_save(index, row)
 }
 
 export fn ds_tcp_accept(handle: U32) -> U32 {
     if !tcp_supported() { return 0; }
-    let listener = net_lookup(handle);
+    let listener = net_acquire(handle);
     if listener == 0 { return 0; }
-    let index = net_available();
+    let index = net_reserve_slot();
+    if index == 1024 {
+        net_release(listener);
+        return 0;
+    }
     let row = net_row(index);
     memset(row, 0, 56);
-    if !tcp_accept(listener, row) { return 0; }
+    let ok = tcp_accept(listener, row);
+    net_release(listener);
+    if !ok {
+        net_abort_slot(index);
+        return 0;
+    }
     net_save(index, row)
 }
 
 export fn ds_tcp_port(handle: U32) -> U32 {
     if !tcp_supported() { return 0; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return 0; }
-    tcp_port(row)
+    let port = tcp_port(row);
+    net_release(row);
+    port
 }
 
 export fn ds_tcp_read(handle: U32, output: U64, limit: U32) -> I32 {
     if !tcp_supported() { return -1; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -1; }
-    if limit == 0 { return 0; }
+    if limit == 0 {
+        net_release(row);
+        return 0;
+    }
     let buffer = checked_take_scratch(65536);
-    if buffer == 0 { return -1; }
+    if buffer == 0 {
+        net_release(row);
+        return -1;
+    }
     let maximum = if limit < 8192 { limit } else { 8192u32 };
     let count = tcp_read(row, buffer, maximum);
     if count <= maximum { net_append_bytes(output, buffer, count); }
     checked_release_scratch(buffer, 65536, 0);
+    net_release(row);
     if count > maximum { return -1; }
     net_i32_from_bits(count)
 }
@@ -309,43 +427,57 @@ fn net_write_view(row: Address, slot: Address, buffer: Address, count: U32) -> B
 
 export fn ds_tcp_write(handle: U32, input: U64) -> Bool {
     if !tcp_supported() { return false; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return false; }
     let slot = borrowed_slot(input);
     let count = raw_load32(slot);
-    if count == 0 { return true; }
+    if count == 0 {
+        net_release(row);
+        return true;
+    }
     let buffer = checked_take_scratch(65536);
-    if buffer == 0 { return false; }
+    if buffer == 0 {
+        net_release(row);
+        return false;
+    }
     let written = net_write_view(row, slot, buffer, count);
     checked_release_scratch(buffer, 65536, 0);
+    net_release(row);
     written
 }
 
 export fn ds_tcp_close(handle: U32) -> Bool {
     if !tcp_supported() { return false; }
-    let row = net_lookup(handle);
-    if row == 0 { return false; }
-    raw_store32(row + 60, 0);
-    tcp_close(row)
+    net_close_handle(handle) == 1
 }
 
 // Stream bridges for runtime/checked/streams.dew (always operate on 64-byte dd_net_table rows).
 fn stream_tcp_read(handle: U32, out: Address, count: U32) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -12; }
-    if count == 0 { return 0; }
+    if count == 0 {
+        net_release(row);
+        return 0;
+    }
     let maximum = if count < 8192 { count } else { 8192u32 };
-    net_plat_tcp_read(row, out, maximum)
+    let res = net_plat_tcp_read(row, out, maximum);
+    net_release(row);
+    res
 }
 
 fn stream_tcp_write(handle: U32, input: Address, count: U32) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -12; }
-    if count == 0 { return 0; }
+    if count == 0 {
+        net_release(row);
+        return 0;
+    }
     let chunk = if count < 4096 { count } else { 4096u32 };
-    net_plat_tcp_write(row, input, chunk)
+    let res = net_plat_tcp_write(row, input, chunk);
+    net_release(row);
+    res
 }
 
 // ============================================================================
@@ -375,12 +507,15 @@ export fn ds_net_tcp_connect(addr_ref: U64) -> I64 {
     let family = raw_load32(addr);
     let port = raw_load32(addr + 4);
     if (family != 4 && family != 6) || port == 0 || port > 65535 { return -6i64; }
-    let index = net_available();
+    let index = net_reserve_slot();
     if index == 1024 { return -8i64; }
     let row = net_row(index);
     memset(row, 0, 56);
     let status = net_plat_tcp_connect(row, addr);
-    if status < 0 { return i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0)); }
+    if status < 0 {
+        net_abort_slot(index);
+        return i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0));
+    }
     i64_from_bits(u32_pair(net_save(index, row), 0))
 }
 
@@ -390,76 +525,93 @@ export fn ds_net_tcp_listen(addr_ref: U64, backlog: U32) -> I64 {
     let family = raw_load32(addr);
     let port = raw_load32(addr + 4);
     if (family != 4 && family != 6) || port > 65535 || backlog == 0 || backlog > 65535 { return -6i64; }
-    let index = net_available();
+    let index = net_reserve_slot();
     if index == 1024 { return -8i64; }
     let row = net_row(index);
     memset(row, 0, 56);
     let status = net_plat_tcp_listen(row, addr, backlog);
-    if status < 0 { return i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0)); }
+    if status < 0 {
+        net_abort_slot(index);
+        return i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0));
+    }
     i64_from_bits(u32_pair(net_save(index, row), 0))
 }
 
 export fn ds_net_tcp_accept(handle: U32, peer_out: U64) -> I64 {
     if !tcp_supported() { return -18i64; }
-    let listener = net_lookup(handle);
+    let listener = net_acquire(handle);
     if listener == 0 { return -6i64; }
-    let index = net_available();
-    if index == 1024 { return -8i64; }
+    let index = net_reserve_slot();
+    if index == 1024 {
+        net_release(listener);
+        return -8i64;
+    }
     let row = net_row(index);
     memset(row, 0, 56);
     let out = net_prepare_addr_out(peer_out);
     memset(out, 0, 24);
     let status = net_plat_tcp_accept(listener, row, out);
-    if status < 0 { return i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0)); }
+    net_release(listener);
+    if status < 0 {
+        net_abort_slot(index);
+        return i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0));
+    }
     i64_from_bits(u32_pair(net_save(index, row), 0))
 }
 
 export fn ds_net_tcp_shutdown(handle: U32, how: U32) -> I32 {
     if !tcp_supported() { return -18; }
     if how > 2 { return -6; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -12; }
-    net_plat_tcp_shutdown(row, how)
+    let res = net_plat_tcp_shutdown(row, how);
+    net_release(row);
+    res
 }
 
 export fn ds_net_tcp_set_nodelay(handle: U32, enabled: Bool) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -12; }
-    net_plat_tcp_set_nodelay(row, enabled)
+    let res = net_plat_tcp_set_nodelay(row, enabled);
+    net_release(row);
+    res
 }
 
 export fn ds_net_set_timeout(handle: U32, read_ms: U32, write_ms: U32) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -12; }
-    net_plat_set_timeout(row, read_ms, write_ms)
+    let res = net_plat_set_timeout(row, read_ms, write_ms);
+    net_release(row);
+    res
 }
 
 export fn ds_net_local_addr(handle: U32, out_ref: U64) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -6; }
     let out = net_prepare_addr_out(out_ref);
     memset(out, 0, 24);
-    net_plat_local_addr(row, out)
+    let res = net_plat_local_addr(row, out);
+    net_release(row);
+    res
 }
 
 export fn ds_net_peer_addr(handle: U32, out_ref: U64) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -12; }
     let out = net_prepare_addr_out(out_ref);
     memset(out, 0, 24);
-    net_plat_peer_addr(row, out)
+    let res = net_plat_peer_addr(row, out);
+    net_release(row);
+    res
 }
 
 export fn ds_net_close(handle: U32) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
-    if row == 0 { return -6; }
-    raw_store32(row + 60, 0);
-    if tcp_close(row) { 0 } else { -6 }
+    if net_close_handle(handle) == 1 { 0 } else { -6 }
 }
 
 // UDP exports
@@ -470,47 +622,62 @@ export fn ds_net_udp_bind(addr_ref: U64) -> I64 {
     let family = raw_load32(addr);
     let port = raw_load32(addr + 4);
     if (family != 4 && family != 6) || port > 65535 { return -6i64; }
-    let index = net_available();
+    let index = net_reserve_slot();
     if index == 1024 { return -8i64; }
     let row = net_row(index);
     memset(row, 0, 56);
     let status = net_plat_udp_bind(row, addr);
-    if status < 0 { return i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0)); }
+    if status < 0 {
+        net_abort_slot(index);
+        return i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0));
+    }
     i64_from_bits(u32_pair(net_save(index, row), 0))
 }
 
 export fn ds_net_udp_connect(handle: U32, addr_ref: U64) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -6; }
     let addr = net_read_addr_arg(addr_ref);
-    net_plat_udp_connect(row, addr)
+    let res = net_plat_udp_connect(row, addr);
+    net_release(row);
+    res
 }
 
 export fn ds_net_udp_send_to(handle: U32, data_ref: U64, addr_ref: U64) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -6; }
     let addr = net_read_addr_arg(addr_ref);
     let slot = borrowed_slot(data_ref);
     let count = raw_load32(slot);
-    if count > 65507 { return -8; }
+    if count > 65507 {
+        net_release(row);
+        return -8;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        net_release(row);
+        return -8;
+    }
     if count > 0 { net_pack_bytes(slot, 0, page, count); }
     let res = net_plat_udp_send_to(row, page, count, addr);
     checked_release_scratch(page, 65536, 0);
+    net_release(row);
     res
 }
 
 export fn ds_net_udp_recv_from(handle: U32, out_ref: U64, max_bytes: U32, addr_out: U64) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -6; }
     let out = net_prepare_addr_out(addr_out);
     memset(out, 0, 24);
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        net_release(row);
+        return -8;
+    }
     let limit = if max_bytes < 65507 { max_bytes } else { 65507u32 };
     let got = net_plat_udp_recv_from(row, page, limit, out);
     var res = got;
@@ -518,30 +685,41 @@ export fn ds_net_udp_recv_from(handle: U32, out_ref: U64, max_bytes: U32, addr_o
         if !net_append_to_slot(borrowed_slot(out_ref), page, i32_bits(got)) { res = -8; }
     }
     checked_release_scratch(page, 65536, 0);
+    net_release(row);
     res
 }
 
 export fn ds_net_udp_send(handle: U32, data_ref: U64) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -6; }
     let slot = borrowed_slot(data_ref);
     let count = raw_load32(slot);
-    if count > 65507 { return -8; }
+    if count > 65507 {
+        net_release(row);
+        return -8;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        net_release(row);
+        return -8;
+    }
     if count > 0 { net_pack_bytes(slot, 0, page, count); }
     let res = net_plat_udp_send_to(row, page, count, 0);
     checked_release_scratch(page, 65536, 0);
+    net_release(row);
     res
 }
 
 export fn ds_net_udp_recv(handle: U32, out_ref: U64, max_bytes: U32) -> I32 {
     if !tcp_supported() { return -18; }
-    let row = net_lookup(handle);
+    let row = net_acquire(handle);
     if row == 0 { return -6; }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        net_release(row);
+        return -8;
+    }
     let limit = if max_bytes < 65507 { max_bytes } else { 65507u32 };
     let got = net_plat_udp_recv_from(row, page, limit, 0);
     var res = got;
@@ -549,6 +727,7 @@ export fn ds_net_udp_recv(handle: U32, out_ref: U64, max_bytes: U32) -> I32 {
         if !net_append_to_slot(borrowed_slot(out_ref), page, i32_bits(got)) { res = -8; }
     }
     checked_release_scratch(page, 65536, 0);
+    net_release(row);
     res
 }
 

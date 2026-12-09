@@ -102,8 +102,9 @@ fn construct_product_type(members: i64[32], count: i64, token: i64) -> i64 {
     var offset = 0;
     for index in count {
         let member = members[index];
-        if vector_type(member) { fail(token, "product fields cannot store SIMD vectors"); }
-        if member == Array || (shape_type(member) && shapes[member - CompositeBase].array_wrapper) {
+        let eff = repr_type(member);
+        if vector_type(eff) { fail(token, "product fields cannot store SIMD vectors"); }
+        if eff == Array || (shape_type(eff) && shapes[eff - CompositeBase].array_wrapper) {
             fail(token, "product members require a fixed inline layout");
         }
         let indirect = incomplete_shape(member);

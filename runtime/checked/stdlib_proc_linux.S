@@ -65,40 +65,96 @@ ddf_spawn_exec:
     js .Lspawn_child_fail_x64
 
 .Lspawn_fds_x64:
-    movslq 32(%rbx), %rdi   /* stdin_fd */
-    test %rdi, %rdi
+    movslq 32(%rbx), %r12   /* stdin_fd */
+    movslq 36(%rbx), %r13   /* stdout_fd */
+    movslq 40(%rbx), %r14   /* stderr_fd */
+
+    /* Relocate stdout_fd if it is 0 (would be clobbered by stdin dup). */
+    test %r13, %r13
+    jnz .Lspawn_reloc_err_x64
+    mov %r13, %rdi
+    mov $1030, %esi         /* F_DUPFD_CLOEXEC */
+    mov $3, %edx
+    mov $72, %eax           /* SYS_fcntl */
+    syscall
+    test %rax, %rax
+    js .Lspawn_child_fail_x64
+    mov %rax, %r13
+
+.Lspawn_reloc_err_x64:
+    /* Relocate stderr_fd if it is 0 or 1 (would be clobbered by stdin/stdout dup). */
+    cmp $1, %r14
+    ja .Lspawn_stdin_x64
+    mov %r14, %rdi
+    mov $1030, %esi         /* F_DUPFD_CLOEXEC */
+    mov $3, %edx
+    mov $72, %eax           /* SYS_fcntl */
+    syscall
+    test %rax, %rax
+    js .Lspawn_child_fail_x64
+    mov %rax, %r14
+
+.Lspawn_stdin_x64:
+    test %r12, %r12
     js .Lspawn_stdout_x64
-    cmp $0, %rdi
-    je .Lspawn_stdout_x64
+    jz .Lspawn_stdin_cloexec_x64
+    mov %r12, %rdi
     xor %esi, %esi
     xor %edx, %edx
     mov $292, %eax          /* SYS_dup3 */
     syscall
     test %rax, %rax
     js .Lspawn_child_fail_x64
+    jmp .Lspawn_stdout_x64
+.Lspawn_stdin_cloexec_x64:
+    xor %edi, %edi
+    mov $2, %esi            /* F_SETFD */
+    xor %edx, %edx
+    mov $72, %eax           /* SYS_fcntl */
+    syscall
+    test %rax, %rax
+    js .Lspawn_child_fail_x64
 
 .Lspawn_stdout_x64:
-    movslq 36(%rbx), %rdi   /* stdout_fd */
-    test %rdi, %rdi
+    test %r13, %r13
     js .Lspawn_stderr_x64
-    cmp $1, %rdi
-    je .Lspawn_stderr_x64
+    cmp $1, %r13
+    je .Lspawn_stdout_cloexec_x64
+    mov %r13, %rdi
     mov $1, %esi
     xor %edx, %edx
     mov $292, %eax          /* SYS_dup3 */
     syscall
     test %rax, %rax
     js .Lspawn_child_fail_x64
+    jmp .Lspawn_stderr_x64
+.Lspawn_stdout_cloexec_x64:
+    mov $1, %edi
+    mov $2, %esi            /* F_SETFD */
+    xor %edx, %edx
+    mov $72, %eax           /* SYS_fcntl */
+    syscall
+    test %rax, %rax
+    js .Lspawn_child_fail_x64
 
 .Lspawn_stderr_x64:
-    movslq 40(%rbx), %rdi   /* stderr_fd */
-    test %rdi, %rdi
+    test %r14, %r14
     js .Lspawn_exec_x64
-    cmp $2, %rdi
-    je .Lspawn_exec_x64
+    cmp $2, %r14
+    je .Lspawn_stderr_cloexec_x64
+    mov %r14, %rdi
     mov $2, %esi
     xor %edx, %edx
     mov $292, %eax          /* SYS_dup3 */
+    syscall
+    test %rax, %rax
+    js .Lspawn_child_fail_x64
+    jmp .Lspawn_exec_x64
+.Lspawn_stderr_cloexec_x64:
+    mov $2, %edi
+    mov $2, %esi            /* F_SETFD */
+    xor %edx, %edx
+    mov $72, %eax           /* SYS_fcntl */
     syscall
     test %rax, %rax
     js .Lspawn_child_fail_x64
@@ -139,34 +195,83 @@ ddf_spawn_exec:
     tbnz x0, #63, .Lspawn_child_fail_a64
 
 .Lspawn_fds_a64:
-    ldrsw x0, [x19, #32]
-    tbnz x0, #63, .Lspawn_stdout_a64
-    cbz x0, .Lspawn_stdout_a64
+    ldrsw x20, [x19, #32]
+    ldrsw x21, [x19, #36]
+    ldrsw x22, [x19, #40]
+
+    cbnz x21, .Lspawn_reloc_err_a64
+    mov x0, x21
+    mov x1, #1030           /* F_DUPFD_CLOEXEC */
+    mov x2, #3
+    mov x8, #25             /* SYS_fcntl */
+    svc #0
+    tbnz x0, #63, .Lspawn_child_fail_a64
+    mov x21, x0
+
+.Lspawn_reloc_err_a64:
+    cmp x22, #1
+    b.hi .Lspawn_stdin_a64
+    mov x0, x22
+    mov x1, #1030           /* F_DUPFD_CLOEXEC */
+    mov x2, #3
+    mov x8, #25             /* SYS_fcntl */
+    svc #0
+    tbnz x0, #63, .Lspawn_child_fail_a64
+    mov x22, x0
+
+.Lspawn_stdin_a64:
+    tbnz x20, #63, .Lspawn_stdout_a64
+    cbz x20, .Lspawn_stdin_cloexec_a64
+    mov x0, x20
     mov x1, #0
     mov x2, #0
     mov x8, #24             /* SYS_dup3 */
     svc #0
     tbnz x0, #63, .Lspawn_child_fail_a64
+    b .Lspawn_stdout_a64
+.Lspawn_stdin_cloexec_a64:
+    mov x0, #0
+    mov x1, #2              /* F_SETFD */
+    mov x2, #0
+    mov x8, #25             /* SYS_fcntl */
+    svc #0
+    tbnz x0, #63, .Lspawn_child_fail_a64
 
 .Lspawn_stdout_a64:
-    ldrsw x0, [x19, #36]
-    tbnz x0, #63, .Lspawn_stderr_a64
-    cmp x0, #1
-    b.eq .Lspawn_stderr_a64
+    tbnz x21, #63, .Lspawn_stderr_a64
+    cmp x21, #1
+    b.eq .Lspawn_stdout_cloexec_a64
+    mov x0, x21
     mov x1, #1
     mov x2, #0
     mov x8, #24
     svc #0
     tbnz x0, #63, .Lspawn_child_fail_a64
+    b .Lspawn_stderr_a64
+.Lspawn_stdout_cloexec_a64:
+    mov x0, #1
+    mov x1, #2              /* F_SETFD */
+    mov x2, #0
+    mov x8, #25             /* SYS_fcntl */
+    svc #0
+    tbnz x0, #63, .Lspawn_child_fail_a64
 
 .Lspawn_stderr_a64:
-    ldrsw x0, [x19, #40]
-    tbnz x0, #63, .Lspawn_exec_a64
-    cmp x0, #2
-    b.eq .Lspawn_exec_a64
+    tbnz x22, #63, .Lspawn_exec_a64
+    cmp x22, #2
+    b.eq .Lspawn_stderr_cloexec_a64
+    mov x0, x22
     mov x1, #2
     mov x2, #0
     mov x8, #24
+    svc #0
+    tbnz x0, #63, .Lspawn_child_fail_a64
+    b .Lspawn_exec_a64
+.Lspawn_stderr_cloexec_a64:
+    mov x0, #2
+    mov x1, #2              /* F_SETFD */
+    mov x2, #0
+    mov x8, #25             /* SYS_fcntl */
     svc #0
     tbnz x0, #63, .Lspawn_child_fail_a64
 
@@ -208,34 +313,83 @@ ddf_spawn_exec:
     bltz a0, .Lspawn_child_fail_rv
 
 .Lspawn_fds_rv:
-    lw a0, 32(s1)
-    bltz a0, .Lspawn_stdout_rv
-    beqz a0, .Lspawn_stdout_rv
+    lw s2, 32(s1)
+    lw s3, 36(s1)
+    lw s4, 40(s1)
+
+    bnez s3, .Lspawn_reloc_err_rv
+    mv a0, s3
+    li a1, 1030             /* F_DUPFD_CLOEXEC */
+    li a2, 3
+    li a7, 25               /* SYS_fcntl */
+    ecall
+    bltz a0, .Lspawn_child_fail_rv
+    mv s3, a0
+
+.Lspawn_reloc_err_rv:
+    li t0, 1
+    bgtu s4, t0, .Lspawn_stdin_rv
+    mv a0, s4
+    li a1, 1030             /* F_DUPFD_CLOEXEC */
+    li a2, 3
+    li a7, 25               /* SYS_fcntl */
+    ecall
+    bltz a0, .Lspawn_child_fail_rv
+    mv s4, a0
+
+.Lspawn_stdin_rv:
+    bltz s2, .Lspawn_stdout_rv
+    beqz s2, .Lspawn_stdin_cloexec_rv
+    mv a0, s2
     li a1, 0
     li a2, 0
     li a7, 24               /* SYS_dup3 */
     ecall
     bltz a0, .Lspawn_child_fail_rv
+    j .Lspawn_stdout_rv
+.Lspawn_stdin_cloexec_rv:
+    li a0, 0
+    li a1, 2                /* F_SETFD */
+    li a2, 0
+    li a7, 25               /* SYS_fcntl */
+    ecall
+    bltz a0, .Lspawn_child_fail_rv
 
 .Lspawn_stdout_rv:
-    lw a0, 36(s1)
-    bltz a0, .Lspawn_stderr_rv
+    bltz s3, .Lspawn_stderr_rv
     li t0, 1
-    beq a0, t0, .Lspawn_stderr_rv
+    beq s3, t0, .Lspawn_stdout_cloexec_rv
+    mv a0, s3
     li a1, 1
     li a2, 0
     li a7, 24
     ecall
     bltz a0, .Lspawn_child_fail_rv
+    j .Lspawn_stderr_rv
+.Lspawn_stdout_cloexec_rv:
+    li a0, 1
+    li a1, 2                /* F_SETFD */
+    li a2, 0
+    li a7, 25               /* SYS_fcntl */
+    ecall
+    bltz a0, .Lspawn_child_fail_rv
 
 .Lspawn_stderr_rv:
-    lw a0, 40(s1)
-    bltz a0, .Lspawn_exec_rv
+    bltz s4, .Lspawn_exec_rv
     li t0, 2
-    beq a0, t0, .Lspawn_exec_rv
+    beq s4, t0, .Lspawn_stderr_cloexec_rv
+    mv a0, s4
     li a1, 2
     li a2, 0
     li a7, 24
+    ecall
+    bltz a0, .Lspawn_child_fail_rv
+    j .Lspawn_exec_rv
+.Lspawn_stderr_cloexec_rv:
+    li a0, 2
+    li a1, 2                /* F_SETFD */
+    li a2, 0
+    li a7, 25               /* SYS_fcntl */
     ecall
     bltz a0, .Lspawn_child_fail_rv
 
