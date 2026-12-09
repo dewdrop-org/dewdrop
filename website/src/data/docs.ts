@@ -579,8 +579,13 @@ dewlink --target linux-x86_64 build/app.o -o build/app`,
             },
             {
               col1: 'io.dew · fs.dew · files.dew · path.dew',
-              col2: 'Streams & FS',
-              col3: 'Buffered reader/writer streams, sync filesystem I/O, and path helpers.',
+              col2: 'Streams, Console & FS',
+              col3: 'write/write_ln/write_err/read_in, buffered reader/writer streams, sync FS, and path helpers.',
+            },
+            {
+              col1: 'args.dew · flags.dew · env.dew · process.dew',
+              col2: 'CLI & Process',
+              col3: 'Cross-target argv access (Linux & WASI), declarative CLI flag parser, env vars, and process spawning.',
             },
             {
               col1: 'sockets.dew · net.dew · tls.dew · http.dew',
@@ -598,6 +603,53 @@ dewlink --target linux-x86_64 build/app.o -o build/app`,
               col3: 'Low-level arenas, atomics, and typed addresses for freestanding code.',
             },
           ],
+        },
+      },
+      {
+        id: 'console-and-flags',
+        heading: 'Console I/O & CLI flags',
+        paragraphs: [
+          'Use write, write_ln, write_err, write_err_ln, and read_in from stdlib/io.dew alongside the declarative single-slot flag parser in stdlib/flags.dew (works identically on native Linux and WASI).',
+        ],
+        code: {
+          filename: 'greet.dew',
+          meta: 'stdlib/io.dew + stdlib/flags.dew',
+          source: `pub fn main() -> I32 {
+    let cli = flags_new("greet", "Echo a line from stdin with a prefix.");
+    (&cli).flag_str("prefix", 'p', "Output prefix");
+    (&cli).flag_bool("help", 'h', "Show usage");
+
+    if !(&cli).flags_parse() {
+        let err: Array<U8> = [];
+        let _ = (&cli).flags_error(&err);
+        let _ = write_err_ln_bytes(&err);
+        return 2;
+    }
+    if (&cli).flag_has("help") {
+        let usage: Array<U8> = [];
+        let _ = (&cli).flags_format_usage(&usage, "[OPTIONS]");
+        let _ = write_bytes(&usage);
+        return 0;
+    }
+
+    let prefix: Array<U8> = [];
+    if !(&cli).flag_get("prefix", &prefix) {
+        let _ = bytes_append_string(&prefix, "Hello, ");
+    }
+
+    let line: Array<U8> = [];
+    match read_in(&line, 256u32) {
+        Ok(Some(_)) => {
+            let _ = write_bytes(&prefix);
+            let _ = write_ln_bytes(&line);
+            0
+        }
+        _ => {
+            let _ = write_err_ln("greet: missing stdin line");
+            1
+        }
+    }
+}`,
         },
       },
     ],

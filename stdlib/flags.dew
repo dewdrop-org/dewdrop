@@ -1,0 +1,667 @@
+// Standard declarative CLI flag parser for Dew applications.
+// Requires stdlib/bytes.dew and stdlib/args.dew.
+//
+// Stores flag definitions, aliases, parsed values, positional arguments, and any
+// parse error in a single checked `Array<U8>` scratch slot (`type Flags = Array<U8>`).
+// Works identically on native Linux and WASI, and pairs cleanly with method calls:
+//
+//   let cli = flags_new("mytool", "Do something useful.");
+//   (&cli).flag_bool("help", 'h', "Show this help message");
+//   (&cli).flag_str("output", 'o', "Write output to FILE");
+//   (&cli).flag_u32("jobs", 'j', "Number of worker jobs");
+//   if !(&cli).flags_parse() { ... }
+
+type Flags = Array<U8>;
+
+extern "rt" {
+    fn rt_fl_bytes_truncate(buf: Ref<Array<U8>>, new_len: U32) -> U32 = "ds_bytes_truncate"
+}
+
+const FLAG_KIND_BOOL: U8 = 1u8;
+const FLAG_KIND_STR: U8 = 2u8;
+const FLAG_KIND_U32: U8 = 3u8;
+const FLAG_KIND_I64: U8 = 4u8;
+
+const FLAG_REC_PROG: U8 = 1u8;
+const FLAG_REC_DESC: U8 = 2u8;
+const FLAG_REC_DEF: U8 = 3u8;
+const FLAG_REC_ALIAS: U8 = 4u8;
+const FLAG_REC_VAL: U8 = 5u8;
+const FLAG_REC_POS: U8 = 6u8;
+const FLAG_REC_ERR: U8 = 7u8;
+
+fn fl_u8_from_u32(v: U32) -> U8 {
+    let words: U32x4 = simd_splat(v);
+    let bytes: U8x16 = reinterpret::<U8x16>(words);
+    simd_extract(bytes, 0)
+}
+
+fn fl_u16_read(buf: Ref<Array<U8>>, pos: U32) -> U32 {
+    u32_from_u8(buf[pos]) | (u32_from_u8(buf[pos + 1u32]) << 8u32)
+}
+
+fn fl_push_rec_header(f: Ref<Flags>, tag: U8, pay_len: U32) -> Unit {
+    assert(pay_len <= 65535u32);
+    f.push(tag);
+    f.push(fl_u8_from_u32(pay_len & 255u32));
+    f.push(fl_u8_from_u32((pay_len >> 8u32) & 255u32));
+}
+
+fn fl_push_rec_str(f: Ref<Flags>, tag: U8, text: String) -> Unit {
+    if text == null { return; }
+    fl_push_rec_header(f, tag, text.len);
+    let _ = bytes_append_string(f, text);
+}
+
+fn fl_push_rec_bytes(f: Ref<Flags>, tag: U8, data: Ref<Array<U8>>) -> Unit {
+    fl_push_rec_header(f, tag, data.length);
+    var i = 0u32;
+    while i < data.length {
+        f.push(data[i]);
+        i = i + 1u32;
+    }
+}
+
+fn fl_slice_eq_buf(hay: Ref<Array<U8>>, start: U32, cnt: U32, needle: Ref<Array<U8>>) -> Bool {
+    if cnt != needle.length { return false; }
+    var i = 0u32;
+    while i < cnt {
+        if hay[start + i] != needle[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn fl_slice_eq_str(hay: Ref<Array<U8>>, start: U32, cnt: U32, lit: String) -> Bool {
+    if lit == null || cnt != lit.len { return false; }
+    var i = 0u32;
+    while i < cnt {
+        if hay[start + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn fl_append_slice(dst: Ref<Array<U8>>, src: Ref<Array<U8>>, start: U32, cnt: U32) -> Unit {
+    var i = 0u32;
+    while i < cnt {
+        dst.push(src[start + i]);
+        i = i + 1u32;
+    }
+}
+
+fn fl_parse_u32_bytes(buf: Ref<Array<U8>>) -> Option<U32> {
+    if buf.length == 0u32 { return Option::None; }
+    var acc = 0u64;
+    var i = 0u32;
+    while i < buf.length {
+        let ch = buf[i];
+        if ch < 48u8 || ch > 57u8 { return Option::None; }
+        let digit = u32_pair(u32_from_u8(ch - 48u8), 0u32);
+        acc = acc * 10u64 + digit;
+        if acc > 4294967295u64 { return Option::None; }
+        i = i + 1u32;
+    }
+    Option::Some(u32_low(acc))
+}
+
+fn fl_parse_i64_bytes(buf: Ref<Array<U8>>) -> Option<I64> {
+    if buf.length == 0u32 { return Option::None; }
+    var neg = false;
+    var i = 0u32;
+    if buf[0u32] == 45u8 {
+        neg = true;
+        i = 1u32;
+    } else if buf[0u32] == 43u8 {
+        i = 1u32;
+    }
+    if i >= buf.length { return Option::None; }
+    var acc = 0u64;
+    let lim = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 };
+    while i < buf.length {
+        let ch = buf[i];
+        if ch < 48u8 || ch > 57u8 { return Option::None; }
+        let digit = u32_pair(u32_from_u8(ch - 48u8), 0u32);
+        if acc > (lim - digit) / 10u64 { return Option::None; }
+        acc = acc * 10u64 + digit;
+        i = i + 1u32;
+    }
+    if neg {
+        if acc == 9223372036854775808u64 {
+            return Option::Some(-9223372036854775807i64 - 1i64);
+        }
+        let words: U64x2 = simd_splat(acc);
+        let signed: I64x2 = reinterpret::<I64x2>(words);
+        Option::Some(0i64 - simd_extract(signed, 0))
+    } else {
+        let words: U64x2 = simd_splat(acc);
+        let signed: I64x2 = reinterpret::<I64x2>(words);
+        Option::Some(simd_extract(signed, 0))
+    }
+}
+
+// ============================================================================
+// Schema registration
+// ============================================================================
+
+pub fn flags_new(program: String, description: String) -> Flags {
+    let f: Flags = [];
+    if program != null && program.len > 0u32 {
+        fl_push_rec_str(&f, FLAG_REC_PROG, program);
+    }
+    if description != null && description.len > 0u32 {
+        fl_push_rec_str(&f, FLAG_REC_DESC, description);
+    }
+    f
+}
+
+fn fl_add_def(f: Ref<Flags>, kind: U8, name: String, short: U32, help: String) -> Unit {
+    assert(name != null && name.len > 0u32 && name.len <= 255u32);
+    let help_len = if help != null { help.len } else { 0u32 };
+    let short_byte = if short > 0u32 && short < 128u32 { fl_u8_from_u32(short) } else { 0u8 };
+    fl_push_rec_header(f, FLAG_REC_DEF, 3u32 + name.len + help_len);
+    f.push(kind);
+    f.push(short_byte);
+    f.push(fl_u8_from_u32(name.len));
+    let _ = bytes_append_string(f, name);
+    if help_len > 0u32 {
+        let _ = bytes_append_string(f, help);
+    }
+}
+
+pub fn flag_bool(f: Ref<Flags>, name: String, short: U32, help: String) -> Unit {
+    fl_add_def(f, FLAG_KIND_BOOL, name, short, help);
+}
+
+pub fn flag_str(f: Ref<Flags>, name: String, short: U32, help: String) -> Unit {
+    fl_add_def(f, FLAG_KIND_STR, name, short, help);
+}
+
+pub fn flag_u32(f: Ref<Flags>, name: String, short: U32, help: String) -> Unit {
+    fl_add_def(f, FLAG_KIND_U32, name, short, help);
+}
+
+pub fn flag_i64(f: Ref<Flags>, name: String, short: U32, help: String) -> Unit {
+    fl_add_def(f, FLAG_KIND_I64, name, short, help);
+}
+
+pub fn flag_alias(f: Ref<Flags>, alias: String, target: String) -> Unit {
+    assert(alias != null && alias.len > 0u32 && alias.len <= 255u32);
+    assert(target != null && target.len > 0u32 && target.len <= 255u32);
+    fl_push_rec_header(f, FLAG_REC_ALIAS, 1u32 + alias.len + target.len);
+    f.push(fl_u8_from_u32(alias.len));
+    let _ = bytes_append_string(f, alias);
+    let _ = bytes_append_string(f, target);
+}
+
+// ============================================================================
+// Internal lookup & recording
+// ============================================================================
+
+fn fl_resolve_alias(f: Ref<Flags>, query: Ref<Array<U8>>, out_name: Ref<Array<U8>>) -> Unit {
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_ALIAS && pay_len >= 1u32 {
+            let alen = u32_from_u8(f[pay]);
+            if 1u32 + alen < pay_len && fl_slice_eq_buf(f, pay + 1u32, alen, query) {
+                fl_append_slice(out_name, f, pay + 1u32 + alen, pay_len - 1u32 - alen);
+                return;
+            }
+        }
+        pos = pay + pay_len;
+    }
+    fl_append_slice(out_name, query, 0u32, query.length);
+}
+
+// Returns flag kind (1..4) or 0 if not found; writes canonical name to `out_name`.
+fn fl_find_long(f: Ref<Flags>, raw_name: Ref<Array<U8>>, out_name: Ref<Array<U8>>) -> U8 {
+    let resolved: Array<U8> = [];
+    fl_resolve_alias(f, raw_name, &resolved);
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_DEF && pay_len >= 3u32 {
+            let kind = f[pay];
+            let nlen = u32_from_u8(f[pay + 2u32]);
+            if 3u32 + nlen <= pay_len && fl_slice_eq_buf(f, pay + 3u32, nlen, &resolved) {
+                fl_append_slice(out_name, f, pay + 3u32, nlen);
+                return kind;
+            }
+        }
+        pos = pay + pay_len;
+    }
+    0u8
+}
+
+// Returns flag kind (1..4) or 0 if not found; writes canonical name to `out_name`.
+fn fl_find_short(f: Ref<Flags>, ch: U8, out_name: Ref<Array<U8>>) -> U8 {
+    if ch == 0u8 { return 0u8; }
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_DEF && pay_len >= 3u32 {
+            if f[pay + 1u32] == ch {
+                let kind = f[pay];
+                let nlen = u32_from_u8(f[pay + 2u32]);
+                if 3u32 + nlen <= pay_len {
+                    fl_append_slice(out_name, f, pay + 3u32, nlen);
+                    return kind;
+                }
+            }
+        }
+        pos = pay + pay_len;
+    }
+    0u8
+}
+
+fn fl_set_error(f: Ref<Flags>, prefix: String, detail: Ref<Array<U8>>) -> Unit {
+    let msg: Array<U8> = [];
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_PROG {
+            fl_append_slice(&msg, f, pay, pay_len);
+            let _ = bytes_append_string(&msg, ": ");
+            break;
+        }
+        pos = pay + pay_len;
+    }
+    let _ = bytes_append_string(&msg, prefix);
+    fl_append_slice(&msg, detail, 0u32, detail.length);
+    fl_push_rec_bytes(f, FLAG_REC_ERR, &msg);
+}
+
+fn fl_record_val(f: Ref<Flags>, kind: U8, name: Ref<Array<U8>>, val: Ref<Array<U8>>) -> Bool {
+    if kind == FLAG_KIND_U32 {
+        if !(fl_parse_u32_bytes(val) is Some(_)) {
+            let detail: Array<U8> = [];
+            let _ = bytes_append_string(&detail, "--");
+            fl_append_slice(&detail, name, 0u32, name.length);
+            let _ = bytes_append_string(&detail, "=");
+            fl_append_slice(&detail, val, 0u32, val.length);
+            fl_set_error(f, "invalid unsigned integer for ", &detail);
+            return false;
+        }
+    } else if kind == FLAG_KIND_I64 {
+        if !(fl_parse_i64_bytes(val) is Some(_)) {
+            let detail: Array<U8> = [];
+            let _ = bytes_append_string(&detail, "--");
+            fl_append_slice(&detail, name, 0u32, name.length);
+            let _ = bytes_append_string(&detail, "=");
+            fl_append_slice(&detail, val, 0u32, val.length);
+            fl_set_error(f, "invalid integer for ", &detail);
+            return false;
+        }
+    }
+    fl_push_rec_header(f, FLAG_REC_VAL, 1u32 + name.length + val.length);
+    f.push(fl_u8_from_u32(name.length));
+    fl_append_slice(f, name, 0u32, name.length);
+    fl_append_slice(f, val, 0u32, val.length);
+    true
+}
+
+fn fl_record_bool(f: Ref<Flags>, name: Ref<Array<U8>>) -> Unit {
+    let one: Array<U8> = [49u8];
+    let _ = fl_record_val(f, FLAG_KIND_BOOL, name, &one);
+}
+
+// ============================================================================
+// Parsing (packed argv and OS argv)
+// ============================================================================
+
+pub fn flags_pack_arg(packed: Ref<Array<U8>>, arg: String) -> Unit {
+    if arg != null {
+        let _ = bytes_append_string(packed, arg);
+    }
+    packed.push(0u8);
+}
+
+fn fl_packed_count(packed: Ref<Array<U8>>) -> U32 {
+    var count = 0u32;
+    var i = 0u32;
+    while i < packed.length {
+        if packed[i] == 0u8 { count = count + 1u32; }
+        i = i + 1u32;
+    }
+    count
+}
+
+fn fl_packed_get(packed: Ref<Array<U8>>, index: U32, out: Ref<Array<U8>>) -> Bool {
+    var cur = 0u32;
+    var start = 0u32;
+    var i = 0u32;
+    while i < packed.length {
+        if packed[i] == 0u8 {
+            if cur == index {
+                fl_append_slice(out, packed, start, i - start);
+                return true;
+            }
+            cur = cur + 1u32;
+            start = i + 1u32;
+        }
+        i = i + 1u32;
+    }
+    false
+}
+
+pub fn flags_parse_packed(f: Ref<Flags>, packed_argv: Ref<Array<U8>>, start_idx: U32) -> Bool {
+    let total = fl_packed_count(packed_argv);
+    let arg: Array<U8> = [];
+    let raw_name: Array<U8> = [];
+    let canon: Array<U8> = [];
+    let val: Array<U8> = [];
+    var i = start_idx;
+    var literal_only = false;
+    while i < total {
+        let _ = rt_fl_bytes_truncate(&arg, 0u32);
+        let _ = fl_packed_get(packed_argv, i, &arg);
+        if literal_only || arg.length <= 1u32 || arg[0u32] != 45u8 {
+            fl_push_rec_bytes(f, FLAG_REC_POS, &arg);
+            i = i + 1u32;
+        } else if arg.length == 2u32 && arg[1u32] == 45u8 {
+            literal_only = true;
+            i = i + 1u32;
+        } else if arg[1u32] == 45u8 {
+            // Long option: --name or --name=value
+            var eq = 2u32;
+            while eq < arg.length && arg[eq] != 61u8 {
+                eq = eq + 1u32;
+            }
+            let _ = rt_fl_bytes_truncate(&raw_name, 0u32);
+            fl_append_slice(&raw_name, &arg, 2u32, eq - 2u32);
+            let _ = rt_fl_bytes_truncate(&canon, 0u32);
+            let kind = fl_find_long(f, &raw_name, &canon);
+            if kind == 0u8 {
+                fl_set_error(f, "unknown option: ", &arg);
+                return false;
+            }
+            let has_eq = eq < arg.length;
+            if kind == FLAG_KIND_BOOL {
+                if has_eq {
+                    fl_set_error(f, "option does not take a value: ", &arg);
+                    return false;
+                }
+                fl_record_bool(f, &canon);
+                i = i + 1u32;
+            } else {
+                let _ = rt_fl_bytes_truncate(&val, 0u32);
+                if has_eq {
+                    fl_append_slice(&val, &arg, eq + 1u32, arg.length - eq - 1u32);
+                    i = i + 1u32;
+                } else {
+                    if i + 1u32 >= total {
+                        fl_set_error(f, "missing value for option: ", &arg);
+                        return false;
+                    }
+                    let _ = fl_packed_get(packed_argv, i + 1u32, &val);
+                    i = i + 2u32;
+                }
+                if !fl_record_val(f, kind, &canon, &val) { return false; }
+            }
+        } else {
+            // Short option(s): -h, -vh, -o val, -o=val, -oval
+            var j = 1u32;
+            var consumed_next = false;
+            while j < arg.length {
+                let ch = arg[j];
+                let _ = rt_fl_bytes_truncate(&canon, 0u32);
+                let kind = fl_find_short(f, ch, &canon);
+                if kind == 0u8 {
+                    let _ = rt_fl_bytes_truncate(&raw_name, 0u32);
+                    raw_name.push(45u8);
+                    raw_name.push(ch);
+                    fl_set_error(f, "unknown option: ", &raw_name);
+                    return false;
+                }
+                if kind == FLAG_KIND_BOOL {
+                    fl_record_bool(f, &canon);
+                    j = j + 1u32;
+                } else {
+                    let _ = rt_fl_bytes_truncate(&val, 0u32);
+                    if j + 1u32 < arg.length {
+                        let vstart = if arg[j + 1u32] == 61u8 { j + 2u32 } else { j + 1u32 };
+                        fl_append_slice(&val, &arg, vstart, arg.length - vstart);
+                    } else {
+                        if i + 1u32 >= total {
+                            let _ = rt_fl_bytes_truncate(&raw_name, 0u32);
+                            raw_name.push(45u8);
+                            raw_name.push(ch);
+                            fl_set_error(f, "missing value for option: ", &raw_name);
+                            return false;
+                        }
+                        let _ = fl_packed_get(packed_argv, i + 1u32, &val);
+                        consumed_next = true;
+                    }
+                    if !fl_record_val(f, kind, &canon, &val) { return false; }
+                    break;
+                }
+            }
+            i = if consumed_next { i + 2u32 } else { i + 1u32 };
+        }
+    }
+    true
+}
+
+pub fn flags_parse_range(f: Ref<Flags>, start_idx: U32) -> Bool {
+    let packed: Array<U8> = [];
+    let argc = args_count();
+    var i = 0u32;
+    while i < argc {
+        if !args_get(i, &packed) {
+            let empty: Array<U8> = [];
+            fl_set_error(f, "failed to read command-line arguments", &empty);
+            return false;
+        }
+        packed.push(0u8);
+        i = i + 1u32;
+    }
+    flags_parse_packed(f, &packed, start_idx)
+}
+
+pub fn flags_parse(f: Ref<Flags>) -> Bool {
+    flags_parse_range(f, 1u32)
+}
+
+// ============================================================================
+// Querying parsed flags, positionals, errors, and usage formatting
+// ============================================================================
+
+pub fn flag_count(f: Ref<Flags>, name: String) -> U32 {
+    if name == null { return 0u32; }
+    var count = 0u32;
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_VAL && pay_len >= 1u32 {
+            let nlen = u32_from_u8(f[pay]);
+            if 1u32 + nlen <= pay_len && fl_slice_eq_str(f, pay + 1u32, nlen, name) {
+                count = count + 1u32;
+            }
+        }
+        pos = pay + pay_len;
+    }
+    count
+}
+
+pub fn flag_has(f: Ref<Flags>, name: String) -> Bool {
+    flag_count(f, name) > 0u32
+}
+
+pub fn flag_get_at(f: Ref<Flags>, name: String, occurrence: U32, out: Ref<Array<U8>>) -> Bool {
+    if name == null { return false; }
+    var seen = 0u32;
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_VAL && pay_len >= 1u32 {
+            let nlen = u32_from_u8(f[pay]);
+            if 1u32 + nlen <= pay_len && fl_slice_eq_str(f, pay + 1u32, nlen, name) {
+                if seen == occurrence {
+                    fl_append_slice(out, f, pay + 1u32 + nlen, pay_len - 1u32 - nlen);
+                    return true;
+                }
+                seen = seen + 1u32;
+            }
+        }
+        pos = pay + pay_len;
+    }
+    false
+}
+
+pub fn flag_get(f: Ref<Flags>, name: String, out: Ref<Array<U8>>) -> Bool {
+    let count = flag_count(f, name);
+    if count == 0u32 { return false; }
+    flag_get_at(f, name, count - 1u32, out)
+}
+
+pub fn flag_get_u32(f: Ref<Flags>, name: String) -> Option<U32> {
+    let raw: Array<U8> = [];
+    if !flag_get(f, name, &raw) { return Option::None; }
+    fl_parse_u32_bytes(&raw)
+}
+
+pub fn flag_get_i64(f: Ref<Flags>, name: String) -> Option<I64> {
+    let raw: Array<U8> = [];
+    if !flag_get(f, name, &raw) { return Option::None; }
+    fl_parse_i64_bytes(&raw)
+}
+
+pub fn flag_pos_count(f: Ref<Flags>) -> U32 {
+    var count = 0u32;
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        if tag == FLAG_REC_POS { count = count + 1u32; }
+        pos = pos + 3u32 + pay_len;
+    }
+    count
+}
+
+pub fn flag_pos_get(f: Ref<Flags>, index: U32, out: Ref<Array<U8>>) -> Bool {
+    var seen = 0u32;
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_POS {
+            if seen == index {
+                fl_append_slice(out, f, pay, pay_len);
+                return true;
+            }
+            seen = seen + 1u32;
+        }
+        pos = pay + pay_len;
+    }
+    false
+}
+
+pub fn flags_error(f: Ref<Flags>, out: Ref<Array<U8>>) -> Bool {
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_ERR {
+            fl_append_slice(out, f, pay, pay_len);
+            return true;
+        }
+        pos = pay + pay_len;
+    }
+    false
+}
+
+pub fn flags_format_usage(f: Ref<Flags>, out: Ref<Array<U8>>, args_summary: String) -> U32 {
+    let _ = bytes_append_string(out, "usage: ");
+    var has_prog = false;
+    var pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_PROG {
+            fl_append_slice(out, f, pay, pay_len);
+            has_prog = true;
+            break;
+        }
+        pos = pay + pay_len;
+    }
+    if !has_prog { let _ = bytes_append_string(out, "program"); }
+    if args_summary != null && args_summary.len > 0u32 {
+        out.push(32u8);
+        let _ = bytes_append_string(out, args_summary);
+    }
+    out.push(10u8);
+
+    pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_DESC {
+            out.push(10u8);
+            fl_append_slice(out, f, pay, pay_len);
+            out.push(10u8);
+            break;
+        }
+        pos = pay + pay_len;
+    }
+
+    var wrote_header = false;
+    pos = 0u32;
+    while pos + 3u32 <= f.length {
+        let tag = f[pos];
+        let pay_len = fl_u16_read(f, pos + 1u32);
+        let pay = pos + 3u32;
+        if tag == FLAG_REC_DEF && pay_len >= 3u32 {
+            if !wrote_header {
+                let _ = bytes_append_string(out, "\nOptions:\n");
+                wrote_header = true;
+            }
+            let kind = f[pay];
+            let short = f[pay + 1u32];
+            let nlen = u32_from_u8(f[pay + 2u32]);
+            let line_start = out.length;
+            let _ = bytes_append_string(out, "  ");
+            if short != 0u8 {
+                out.push(45u8);
+                out.push(short);
+                let _ = bytes_append_string(out, ", ");
+            }
+            let _ = bytes_append_string(out, "--");
+            fl_append_slice(out, f, pay + 3u32, nlen);
+            if kind == FLAG_KIND_STR {
+                let _ = bytes_append_string(out, " <VAL>");
+            } else if kind == FLAG_KIND_U32 || kind == FLAG_KIND_I64 {
+                let _ = bytes_append_string(out, " <N>");
+            }
+            let help_len = pay_len - 3u32 - nlen;
+            if help_len > 0u32 {
+                let col = out.length - line_start;
+                var pad = if col < 20u32 { 20u32 - col } else { 2u32 };
+                while pad > 0u32 {
+                    out.push(32u8);
+                    pad = pad - 1u32;
+                }
+                fl_append_slice(out, f, pay + 3u32 + nlen, help_len);
+            }
+            out.push(10u8);
+        }
+        pos = pay + pay_len;
+    }
+    out.length
+}

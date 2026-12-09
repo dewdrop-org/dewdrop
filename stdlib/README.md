@@ -275,8 +275,17 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
   `peek_byte`, `take_byte`, `toss`, `discard`, `peek_bytes`, `read_some`,
   `read_exact`, `read_all`, SWAR-accelerated `take_delimiter_exclusive/inclusive`,
   fixed-width endian integer reads/writes (`u16`/`u32`/`u64` LE/BE), `splat_byte`,
-  `write_dec_u64/i64`, `write_hex_u64`, `reader_set_limit`, and direct packed-buffer
-  `reader_stream_to` / `reader_stream_all`.
+  `write_dec_u64/i64`, `write_hex_u64`, `reader_set_limit`, direct packed-buffer
+  `reader_stream_to` / `reader_stream_all`, plus convenience console helpers
+  `write`, `write_ln`, `write_bytes`, `write_ln_bytes`, `write_err`,
+  `write_err_ln`, `write_err_bytes`, `write_err_ln_bytes`, `read_in`, and
+  `read_in_all`.
+- `args.dew` & `flags.dew` *(requires `bytes.dew`)*: Cross-target command-line
+  argument access (`args_count`, `args_get` on Linux and WASI Preview 1) and a
+  single-slot declarative CLI flag parser (`flags_new`, `flag_bool`, `flag_str`,
+  `flag_u32`, `flag_i64`, `flag_alias`, `flags_parse`, `flag_has`, `flag_get`,
+  `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`,
+  `flags_error`, `flags_format_usage`), dogfooded by `dewdis`.
 - `fs.dew`: Capability-oriented synchronous filesystem (`Dir`, `File`, `DirIter`,
   `FileStat`, `SeekFrom`, `FileKind`) with `fs_cwd`, `fs_preopen`, `dir_open_dir`,
   `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`,

@@ -126,6 +126,56 @@ dew build -Dtarget=wasm-js -o dist/hello hello.dew
 
 This emits `dist/hello.wasm`, `dist/hello.mjs`, and `dist/hello.d.ts` ready to import from Node.js, Deno, Bun, or the browser.
 
+### Console I/O and CLI flags (`stdlib/io.dew`, `stdlib/flags.dew`)
+
+Save this as `greet.dew`:
+
+```dew
+pub fn main() -> I32 {
+    let cli = flags_new("greet", "Read a name from stdin and greet it.");
+    (&cli).flag_str("prefix", 'p', "Greeting prefix");
+    (&cli).flag_bool("help", 'h', "Show usage");
+
+    if !(&cli).flags_parse() {
+        let err: Array<U8> = [];
+        let _ = (&cli).flags_error(&err);
+        let _ = write_err_ln_bytes(&err);
+        return 2;
+    }
+    if (&cli).flag_has("help") {
+        let usage: Array<U8> = [];
+        let _ = (&cli).flags_format_usage(&usage, "[OPTIONS]");
+        let _ = write_bytes(&usage);
+        return 0;
+    }
+
+    let prefix: Array<U8> = [];
+    if !(&cli).flag_get("prefix", &prefix) {
+        let _ = bytes_append_string(&prefix, "Hello, ");
+    }
+
+    let _ = write("Name: ");
+    let name: Array<U8> = [];
+    match read_in(&name, 256u32) {
+        Ok(Some(_)) => {
+            let _ = write_bytes(&prefix);
+            let _ = write_ln_bytes(&name);
+            0
+        }
+        _ => {
+            let _ = write_err_ln("greet: expected a line on stdin");
+            1
+        }
+    }
+}
+```
+
+Run it natively (or with `-Dtarget=wasm32-wasi`):
+
+```sh
+echo "Dew" | dew run greet.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/args.dew stdlib/flags.dew -- --prefix="Hi, "
+```
+
 ---
 
 ## 5. Everyday Tools Built Into `dew`
@@ -150,6 +200,6 @@ Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and i
 
 - **[Full Getting Started & Project Workflow](docs/guide/01-getting-started.md)** — multi-file packages, writing files, and compiler options
 - **[A Tour of Dew](docs/guide/02-language-tour.md)** — syntax, strict numeric typing, control flow, and `#feature` flags
-- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 45 stdlib modules (collections, streams, FS, TCP/UDP, TLS, JSON, HTTP)
+- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 46 stdlib modules (console I/O, CLI flags, collections, streams, FS, TCP/UDP, TLS, JSON, HTTP)
 - **[Quick Reference & Cheat Sheet](docs/guide/09-cheat-sheet.md)** — everything on one page
 - **[Complete Documentation Hub](docs/README.md)** — guides, debugging, language spec, and internals

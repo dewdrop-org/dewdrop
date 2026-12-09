@@ -19,7 +19,7 @@ First public release of the self-hosted **Dewdrop** AOT compiler, checked freest
 - **Checked, deterministic region memory (no GC)**:
   - Bounded activation scratch slots, immutable recursive arena, generational checked `Ref<T>` / `Ref<Array<T>>` handles, opt-in `recursive fn` depth limits, and lexically scoped `spawn`/`join` tasks with deterministic traps.
   - Lean 4 formal verification suite (`proofs/`) covering compiler and runtime soundness invariants.
-- **Standard library (45 modules)**: Collections, byte/string/UTF-8 utilities, streams, synchronous FS, IPv4/IPv6 TCP & UDP sockets, host TLS, JSON, HTTP, crypto/hashing, math/SIMD, WASI helpers, and freestanding intrinsics.
+- **Standard library (46 modules)**: Console I/O (`write`, `write_ln`, `write_err`, `write_err_ln`, `read_in`), cross-target CLI `args` (Linux & WASI) + declarative flag parser (`stdlib/flags.dew`, dogfooded by `dewdis`), collections, byte/string/UTF-8 utilities, streams, synchronous FS, IPv4/IPv6 TCP & UDP sockets, host TLS, JSON, HTTP, crypto/hashing, math/SIMD, WASI helpers, and freestanding intrinsics.
 - **Self-hosted developer tooling**:
   - `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug` (DAP debugger), `dewdis` (pure-Dew `.wasm` / ELF64 disassembler), and `dewpkg` (Linux package installer).
   - `@dewlang/cli` zero-dependency WebAssembly CLI & Node.js ESM/TS API.
