@@ -274,9 +274,9 @@ pub fn dap_proc_exe_path(pid: U32, out_path: Ref<Array<U8>>) -> Unit {
 fn dap_task_status_name(st: U32) -> String {
     match st {
         1u32 => "queued"
-        2u32 => "running"
-        3u32 => "completed"
-        4u32 => "failed"
+        2u32 => "context transition"
+        3u32 => "running"
+        4u32 => "completed"
         5u32 => "joined"
         _ => "unknown"
     }
@@ -862,8 +862,19 @@ pub fn dap_extract_fn_bps(
 // Live stepping helpers: real `stepOut` and call-skipping `next`
 // ============================================================================
 
+// Return `addr` if an armed software breakpoint is currently patched there, else 0.
+#feature(debugger_host == "true")
+pub fn dap_armed_bp_at(bps: Ref<Array<U64>>, addr: U64) -> U64 {
+    if addr == 0u64 { return 0u64; }
+    let slot = ll_bp_find(bps, addr);
+    if slot != 4294967295u32 && (u32_high(bps[slot * 2u32 + 1u32]) & 1u32) != 0u32 {
+        return addr;
+    }
+    0u64
+}
+
 // Step out of the current frame by placing a temporary one-shot BP at the unwound return address.
-// Returns: 0 = exited/terminated, 1 = stopped in caller frame.
+// Returns: 0 = exited/terminated, 1 = stopped in caller frame (or on a user breakpoint).
 #feature(debugger_host == "true")
 pub fn dap_step_out_once(
     state: Ref<Array<U32>>,
@@ -886,11 +897,15 @@ pub fn dap_step_out_once(
     if !existed {
         if !ll_bp_insert(pid, bps, ret_pc) { return 0u32; }
     }
-    let cur_bp = u32_pair(state[7u32], state[6u32]);
+    let cur_bp_state = u32_pair(state[7u32], state[6u32]);
+    let cur_bp = if cur_bp_state != 0u64 { cur_bp_state } else { dap_armed_bp_at(bps, dregs[pc_reg]) };
     state[6u32] = 0u32;
     state[7u32] = 0u32;
     if cur_bp != 0u64 {
-        ll_bp_step_over(pid, bps, cur_bp);
+        if !ll_bp_step_over(pid, bps, cur_bp) {
+            if !existed { ll_bp_remove(pid, bps, ret_pc); }
+            return 0u32;
+        }
     }
     if !ll_proc_cont(pid, 0u32) {
         if !existed { ll_bp_remove(pid, bps, ret_pc); }
@@ -902,12 +917,18 @@ pub fn dap_step_out_once(
         return 0u32;
     }
     ll_proc_get_regs(pid, uregs, dregs);
-    let hit = ll_bp_check_and_rewind(pid, bps, uregs, dregs);
+    var hit = 0u64;
+    if ev.stop_sig == 5u32 {
+        hit = ll_bp_check_and_rewind(pid, bps, uregs, dregs);
+    }
     if !existed {
         ll_bp_remove(pid, bps, ret_pc);
         if hit == ret_pc {
             state[6u32] = 0u32;
             state[7u32] = 0u32;
+        } else if hit != 0u64 {
+            state[6u32] = u32_high(hit);
+            state[7u32] = u32_low(hit);
         }
     } else if hit != 0u64 {
         state[6u32] = u32_high(hit);
@@ -934,7 +955,8 @@ pub fn dap_step_over_line(
     let start_line = start_hit.line;
     let start_file = start_hit.file_idx;
     let start_sp = dregs[sp_reg];
-    let hit_bp = u32_pair(state[7u32], state[6u32]);
+    let hit_bp_state = u32_pair(state[7u32], state[6u32]);
+    let hit_bp = if hit_bp_state != 0u64 { hit_bp_state } else { dap_armed_bp_at(bps, dregs[pc_reg]) };
     state[6u32] = 0u32;
     state[7u32] = 0u32;
 
@@ -951,6 +973,12 @@ pub fn dap_step_over_line(
         return 0u32;
     }
     ll_proc_get_regs(pid, uregs, dregs);
+    let first_bp = dap_armed_bp_at(bps, dregs[pc_reg]);
+    if first_bp != 0u64 {
+        state[6u32] = u32_high(first_bp);
+        state[7u32] = u32_low(first_bp);
+        return 1u32;
+    }
 
     var steps = 0u32;
     while steps < 16384u32 {
@@ -961,6 +989,9 @@ pub fn dap_step_over_line(
                 state[0u32] = 5u32;
                 return 0u32;
             }
+            if state[6u32] != 0u32 || state[7u32] != 0u32 {
+                return 1u32;
+            }
             steps = steps + 1u32;
             continue;
         }
@@ -968,13 +999,29 @@ pub fn dap_step_over_line(
         if cur_ln.found && (cur_ln.line != start_line || cur_ln.file_idx != start_file) {
             return 1u32;
         }
-        ll_proc_step(pid);
-        let ev = ll_proc_wait(pid);
-        if ev.err != 0u32 || !ev.stopped {
+        let step_bp_state = u32_pair(state[7u32], state[6u32]);
+        let step_bp = if step_bp_state != 0u64 { step_bp_state } else { dap_armed_bp_at(bps, dregs[pc_reg]) };
+        state[6u32] = 0u32;
+        state[7u32] = 0u32;
+        var ok_step = false;
+        if step_bp != 0u64 {
+            ok_step = ll_bp_step_over(pid, bps, step_bp);
+        } else {
+            ll_proc_step(pid);
+            let ev = ll_proc_wait(pid);
+            ok_step = ev.err == 0u32 && ev.stopped;
+        }
+        if !ok_step {
             state[0u32] = 5u32;
             return 0u32;
         }
         ll_proc_get_regs(pid, uregs, dregs);
+        let landed_bp = dap_armed_bp_at(bps, dregs[pc_reg]);
+        if landed_bp != 0u64 {
+            state[6u32] = u32_high(landed_bp);
+            state[7u32] = u32_low(landed_bp);
+            return 1u32;
+        }
         steps = steps + 1u32;
     }
     // Budget exhausted while target is still stopped on the original source line.

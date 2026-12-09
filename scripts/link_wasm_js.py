@@ -958,15 +958,15 @@ def generate_js_and_dts(abi, wasm_filename, esm_map, *, top_level_await=True):
 def resolve_output_paths(output_arg):
     out = Path(output_arg)
     if out.suffix in (".js", ".mjs"):
+        base = out.name[:-len(out.suffix)]
         js_path = out
-        stem = out.with_suffix("")
     elif out.suffix == ".wasm":
-        stem = out.with_suffix("")
-        js_path = stem.with_suffix(".mjs")
+        base = out.name[:-len(out.suffix)]
+        js_path = out.with_name(f"{base}.mjs")
     else:
-        stem = out
-        js_path = stem.with_suffix(".mjs")
-    return stem.with_suffix(".wasm"), js_path, stem.with_suffix(".d.ts")
+        base = out.name
+        js_path = out.with_name(f"{base}.mjs")
+    return out.with_name(f"{base}.wasm"), js_path, out.with_name(f"{base}.d.ts")
 
 
 def link_js(args):
@@ -1044,14 +1044,22 @@ def link_js(args):
                         combined, "-o", final), check=True)
         linked_bytes = final.read_bytes()
 
-        # Verify no unresolved internal linker imports remain
+        # Verify no unresolved internal linker or merged provider imports remain
         internal = {"rt", "app", "os", "command", "checked.host", "driver.io", "stdlib.io", "socket_abi", "js_bridge"}
         for mod, name, kind in read_imports(linked_bytes):
+            if mod in providers:
+                raise ValueError(f"unresolved wasm32-js provider import {mod}.{name}")
             if mod in internal or kind != 0:
                 raise ValueError(f"unresolved internal wasm32-js import {mod}.{name}")
 
+    js_abi = abi
+    if providers:
+        js_abi = {
+            **abi,
+            "imports": [imp for imp in abi["imports"] if imp["module"] not in providers],
+        }
     js_text, dts_text = generate_js_and_dts(
-        abi, wasm_out.name, esm_map, top_level_await=not args.no_top_level_await,
+        js_abi, wasm_out.name, esm_map, top_level_await=not args.no_top_level_await,
     )
     # Stage all three outputs in the destination directory before replacing atomically.
     staged = []

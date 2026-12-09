@@ -522,10 +522,11 @@ def main():
         alias_mod.write_bytes(subprocess.check_output([str(compiler), "-Dtarget=wasm32-js", str(reserved_src)]))
         alias_res = subprocess.run(
             [sys.executable, str(ROOT / "scripts/link_wasm_js.py"),
-             "--compiler", str(compiler), str(alias_mod), str(alias_mod)],
+             "--runtime-dew", str(compiler), str(alias_mod), str(alias_mod)],
             cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         assert alias_res.returncode != 0, "link_wasm_js must reject js_out aliasing input module"
+        assert b"output path aliases input" in alias_res.stderr, alias_res.stderr
 
         # 10. An export named `then` would make instantiate()'s result a thenable
         # and prevent its Promise from ever resolving.

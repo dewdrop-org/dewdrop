@@ -36,8 +36,9 @@ export const TARGET_ALIASES = Object.freeze({
   'wasm-js-fp16': 'wasm32-js-fp16',
   'wasm-wasi': 'wasm32-wasi',
   'wasm-wasi-fp16': 'wasm32-wasi-fp16',
-  'wasm-wasip2': 'wasm32-wasip2',
-  wasi2: 'wasm32-wasip2',
+  'wasm32-wasip2': 'wasm32-wasi',
+  'wasm-wasip2': 'wasm32-wasi',
+  wasi2: 'wasm32-wasi',
 });
 
 /**
@@ -533,8 +534,8 @@ export function parseCompilerCliArgs(rawArgs, options = {}) {
     }
 
     hasSourceFiles = true;
-    if (fs.existsSync(arg) && fs.statSync(arg).isFile()) {
-      const abs = path.resolve(cwd, arg);
+    const abs = path.resolve(cwd, arg);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
       const rel = path.relative(cwd, abs).replace(/\\/g, '/');
       const virtualName = !rel.startsWith('..') && !path.isAbsolute(rel)
         ? rel

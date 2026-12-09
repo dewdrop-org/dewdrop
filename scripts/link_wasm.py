@@ -325,8 +325,18 @@ def dispatch(roots, body, fallback):
 
 
 def wasm_bench_wat(samples, sample_ms, warmup_ms):
-    sample_ns = sample_ms * 1_000_000
-    warmup_ns = warmup_ms * 1_000_000
+    max_i64 = (1 << 63) - 1
+    sample_ns = min(sample_ms * 1_000_000, max_i64)
+    warmup_ns = min(warmup_ms * 1_000_000, max_i64)
+    if sample_ns <= 0xFFFFFFFFFFFFFFFF // 67108864:
+        iters_expr = f"(i64.div_u (i64.mul (local.get $last_batch) (i64.const {sample_ns})) (local.get $last_ns))"
+    else:
+        max_safe_batch = 0xFFFFFFFFFFFFFFFF // sample_ns
+        iters_expr = (
+            f"(if (result i64) (i64.le_u (local.get $last_batch) (i64.const {max_safe_batch}))"
+            f" (then (i64.div_u (i64.mul (local.get $last_batch) (i64.const {sample_ns})) (local.get $last_ns)))"
+            f" (else (i64.mul (i64.div_u (i64.const {sample_ns}) (local.get $last_ns)) (local.get $last_batch))))"
+        )
     return f'''
   (func $bench_run (param $n i64) (result i64)
     (local $t0 i64) (local $t1 i64) (local $i i64)
@@ -382,7 +392,7 @@ def wasm_bench_wat(samples, sample_ms, warmup_ms):
       (br_if $cal_done (i64.ge_u (local.get $batch) (i64.const 67108864)))
       (local.set $batch (i64.shl (local.get $batch) (i64.const 1)))
       (br $cal)))
-    (local.set $iters (i64.div_u (i64.mul (local.get $last_batch) (i64.const {sample_ns})) (local.get $last_ns)))
+    (local.set $iters {iters_expr})
     (if (i64.lt_u (local.get $iters) (i64.const 1)) (then (local.set $iters (i64.const 1))))
     (if (i64.gt_u (local.get $iters) (i64.const 100000000)) (then (local.set $iters (i64.const 100000000))))
     (block $meas_done (loop $meas
@@ -487,7 +497,9 @@ def host_module(app, fixture, compiler_host=False, *, test_entry=None, bench_ent
         parts = (bench_config or "25,15,20").split(",")
         if len(parts) != 3:
             raise ValueError("--bench-config expects SAMPLES,SAMPLE_MS,WARMUP_MS")
-        samples, sample_ms, warmup_ms = (max(1, min(256, int(p))) for p in parts)
+        samples = max(1, min(256, int(parts[0])))
+        sample_ms = max(1, int(parts[1]))
+        warmup_ms = max(1, int(parts[2]))
         yield wasm_bench_wat(samples, sample_ms, warmup_ms)
     else:
         argument = " (local.get $mode)" if run else ""

@@ -179,6 +179,8 @@ def literal(number, suffix):
 def convert(value, kind):
     if value.kind not in CASTS and value.kind != "literal":
         raise EvaluationError("numeric conversion requires a Dew scalar")
+    if kind not in CASTS:
+        raise EvaluationError("numeric conversion requires a Dew scalar")
     if kind in FLOATS:
         return floating(kind, float(value.data))
     if value.kind in FLOATS:
@@ -194,6 +196,8 @@ def binary(symbol, left, right):
     if left.kind == "literal" or right.kind == "literal":
         kind = right.kind if left.kind == "literal" else left.kind
         kind = kind if kind != "literal" else "I32"
+        if kind not in CASTS:
+            raise EvaluationError("Dew operands have different types")
         if left.kind == "literal":
             left = convert(left, kind)
         if right.kind == "literal":
@@ -221,7 +225,9 @@ def binary(symbol, left, right):
         if not b:
             raise EvaluationError("division by zero")
         if signed and a == -(1 << (width - 1)) and b == -1:
-            raise EvaluationError("signed division overflow")
+            if symbol == "/":
+                raise EvaluationError("signed division overflow")
+            return integer(kind, 0)
         quotient = abs(a) // abs(b)
         if (a < 0) != (b < 0):
             quotient = -quotient
