@@ -14,16 +14,21 @@ Pass the `.dew` files you need alongside your application sources:
 
 ### Dependency rule
 
-Only **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, and **`stdlib/args.dew`** are required by other stdlib modules (46 modules total):
+Across all **46** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
 
 | If you use... | Also include |
 | --- | --- |
-| `args.dew`, `buffers.dew`, `files.dew`, `http.dew`, `net.dew`, `url.dew` | `stdlib/bytes.dew` |
+| `args.dew`, `binbuf.dew`, `buffers.dew`, `env.dew`, `files.dew`, `http.dew`, `net.dew`, `url.dew` | `stdlib/bytes.dew` |
 | `flags.dew` | `stdlib/bytes.dew`, `stdlib/args.dew` |
 | `btree.dew`, `fast_sort.dew` | `stdlib/types.dew` |
 | `io.dew` | `stdlib/types.dew`, `stdlib/bytes.dew` |
 | `fs.dew`, `sockets.dew`, `tls.dew` | `stdlib/types.dew`, `stdlib/bytes.dew`, `stdlib/io.dew` |
-| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `numbers.dew`, `option.dew`, `random.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
+| `process.dew` | `stdlib/bytes.dew`, `stdlib/types.dew`, `stdlib/io.dew`, `stdlib/env.dew`, `stdlib/path.dew`, `stdlib/fs.dew` |
+| `addr.dew`, `atomic.dew`, `slice.dew` | `stdlib/ptr.dew` |
+| `alloc_foundation.dew` | `stdlib/ptr.dew`, `stdlib/addr.dew` |
+| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `numbers.dew`, `option.dew`, `path.dew`, `ptr.dew`, `random.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
+
+> **Target-specific raw Wasm ABI files:** `stdlib/wasi.dew` and `stdlib/facet.dew` declare raw `extern "std:wasi"` / `extern "std:facet"` host imports; do not combine them with each other or with `stdlib/args.dew` (which declares `args_get`).
 
 *(For `fs.dew` and `sockets.dew` on WASI 0.2, link with `scripts/link_wasm.py --wasi2` or run `dew test -Dtarget=wasm32-wasip2`. For legacy `net.dew`/`http.dew` on Wasm, link with `--wasi-sockets-adapter`; see [Networking, Streams, FS & TLS](#10-zig-style-streams-sync-fs-ipv4ipv6-sockets-and-host-tls).)*
 
@@ -101,7 +106,7 @@ test "sorting and reversing arrays" {
 
 ---
 
-## 5. Bytes, Strings & Builders (`stdlib/bytes.dew`, `stdlib/buffers.dew`)
+## 5. Bytes, Strings, Builders & Binary Buffers (`bytes.dew`, `buffers.dew`, `binbuf.dew`)
 
 ### `stdlib/bytes.dew`
 
@@ -144,6 +149,14 @@ test "building validated UTF-8 text" {
     assert(out.len == 7 && out[0] == 100u8)
 }
 ```
+
+### `stdlib/binbuf.dew` *(requires `bytes.dew`)*
+
+Portable typed binary buffer builder and reader backed by `Array<U8>` (`pub enum Endian { Little; Big }`):
+
+- **Construction & layout:** `binbuf_new`, `binbuf_with_cap`, `binbuf_len`, `binbuf_reserve`, `binbuf_clear`, `binbuf_truncate`, `binbuf_write_zeros`, `binbuf_write_fill`, `binbuf_align`.
+- **Typed writes & LEB128:** `binbuf_write_{u8,i8,bool}`, endian-specific `binbuf_write_{u16,i16,u32,i32,f32,u64,i64,f64,usize,isize}_{le,be}` (and `Endian`-parameterized overloads), `binbuf_write_{uleb32,uleb64,sleb64}`, fixed byte arrays (`binbuf_write_fixed16/32/64`), and bulk typed arrays (`binbuf_write_*_array_{le,be}`).
+- **In-place patching & reads:** `binbuf_patch_*` helpers for backpatching lengths/offsets and bounds-checked `binbuf_read_*` decoders.
 
 ---
 
@@ -368,12 +381,13 @@ Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Arr
 - **Writing:** `writer_write_byte`, `writer_write_all`, `writer_write_str`, `writer_splat_byte`, `writer_write_dec_u64`/`i64`, `writer_write_hex_u64`, endian writes (`u16`/`u32`/`u64` LE/BE), and `writer_flush`.
 - **Console shortcuts:** `write(text)`, `write_ln(text)`, `write_bytes(&buf)`, `write_ln_bytes(&buf)` (stdout + flush); `write_err(text)`, `write_err_ln(text)`, `write_err_bytes(&buf)`, `write_err_ln_bytes(&buf)` (stderr + flush); `read_in(&out, max_bytes)` (single line from stdin without over-reading past `\n`, trimming optional `\r`) and `read_in_all(&out, max_bytes)`.
 
-### CLI Arguments & Flag Parsing (`stdlib/args.dew`, `stdlib/flags.dew`)
+### CLI Arguments, Flags, Environment, Paths & Processes (`args.dew`, `flags.dew`, `env.dew`, `path.dew`, `process.dew`)
 
-Works on both native Linux and WASI Preview 1 (`wasm32-wasi`):
-
-- **Raw arguments (`stdlib/args.dew`):** `args_count()`, `args_get(index, &out)`, `args_buf_eq_str(&buf, lit)`, `args_buf_starts_with(&buf, prefix)`, `args_buf_slice_append(&src, start, end, &dst)`.
-- **Declarative flag parser (`stdlib/flags.dew`):** Single-slot `Flags` (`Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `flags_new(program, desc)`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, and `flag_alias`; parse via `flags_parse`, `flags_parse_range`, or `flags_parse_packed`; inspect via `flag_has`, `flag_count`, `flag_get`, `flag_get_at`, `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`, `flags_error`, and `flags_format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
+- **Raw arguments (`stdlib/args.dew`, requires `bytes.dew`):** Works on native Linux and WASI Preview 1 (`wasm32-wasi`): `args_count()`, `args_get(index, &out)`, `args_buf_eq_str(&buf, lit)`, `args_buf_starts_with(&buf, prefix)`, `args_buf_slice_append(&src, start, end, &dst)`.
+- **Declarative flag parser (`stdlib/flags.dew`, requires `bytes.dew`, `args.dew`):** Single-slot `Flags` (`Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `flags_new(program, desc)`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, and `flag_alias`; parse via `flags_parse`, `flags_parse_range`, or `flags_parse_packed`; inspect via `flag_has`, `flag_count`, `flag_get`, `flag_get_at`, `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`, `flags_error`, and `flags_format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
+- **Environment & working directory (`stdlib/env.dew`, requires `bytes.dew`):** `env_get(name, &out)`, `env_get_bytes(&name, &out)`, `env_has(name)`, and `env_cwd(&out)`.
+- **POSIX/portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native and Wasm: `path_is_abs`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_has_suffix`, and `path_with_suffix`.
+- **Child processes & PATH lookup (`stdlib/process.dew`, requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`, `path.dew`, `fs.dew`):** Native process spawning, capture, and execution (`ProcessResult`, `process_pid`, `process_exit`, `process_chmod`, `process_is_executable`, `process_same_file`, `argv_push_str`, `argv_push_bytes`, `process_find_in_path`, `process_find_str_in_path`, `process_exec`, `process_run`, `process_run_io`, `process_run_to_file`, `process_capture`, `process_mkdir_p`).
 
 ### Capability-Oriented Synchronous Filesystem (`stdlib/fs.dew`)
 
@@ -427,7 +441,23 @@ Run `just check-io-net-tls-wasi2` to exercise the full streams, FS, IPv4/IPv6 TC
 
 ---
 
-## 11. Randomness & Host Declarations (`random.dew`, `wasi.dew`, `facet.dew`, `option.dew`)
+## 11. Native Systems & Kernel Foundation (`ptr.dew`, `slice.dew`, `addr.dew`, `atomic.dew`, `alloc_foundation.dew`)
+
+Zero-allocation, freestanding- and bare-metal-kernel-profile-safe (`-Dos=none -Dprofile=kernel`) modules built on transparent opaque single-variant ADTs, `#repr(C)`/`#align(N)` layouts, zero-niche `Option<NonNull<t>>`, and explicit `unsafe` blocks:
+
+| Module | Requires | Types & Highlights |
+| --- | --- | --- |
+| `stdlib/ptr.dew` | *(standalone)* | Opaque transparent `Ptr<t>`, `MutPtr<t>`, and `#non_zero NonNull<t>` with typed arithmetic (`ptr_add`, `ptr_sub`, `ptr_offset`, `ptr_byte_offset`, `ptr_diff`), alignment checks, aligned/unaligned/volatile reads & writes, bulk copy/move/set, and `non_null_new`/`non_null_from_addr` |
+| `stdlib/slice.dew` | `ptr.dew` | Two-word `#repr(C)` non-owning `Slice<t>` and `MutSlice<t>` with checked (`slice_get`, `slice_at`, `mut_slice_set`, `slice_subrange`) and `unsafe` unchecked indexing plus bulk fill/copy helpers |
+| `stdlib/addr.dew` | `ptr.dew` | Nine distinct opaque zero-overhead address-domain types (`PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr<t>`, `MmioPtr<t>`, `PerCpuPtr<t>`, `Handle<t>`) preventing domain mixing at compile time |
+| `stdlib/atomic.dew` | `ptr.dew` | Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and `AtomicBool` wrappers (`ORDER_RELAXED`, `ORDER_ACQUIRE`, `ORDER_RELEASE`, `ORDER_ACQREL`, `ORDER_SEQCST`) plus compiler and hardware fences |
+| `stdlib/alloc_foundation.dew` | `ptr.dew`, `addr.dew` | Seven caller-backed, zero-heap allocators and intrusive structures: `BumpAllocator`, `ObjectPool<t>`, `FrameBitmapAllocator`, `IntrusiveList`, `IntrusiveAvlTree`, `RingBuffer<t>`, and 4 KiB page-sized `SlabAllocator<t>` |
+
+Run `just check-native-memory` to verify the full native systems, opacity, allocator, and `-Dos=none -Dprofile=kernel` suite.
+
+---
+
+## 12. Randomness & Host Declarations (`random.dew`, `wasi.dew`, `facet.dew`, `option.dew`)
 
 ### Deterministic PRNG (`stdlib/random.dew`)
 

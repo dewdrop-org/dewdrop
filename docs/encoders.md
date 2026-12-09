@@ -6,7 +6,7 @@ Dewdrop has a small Goose encoder used by the existing compiler backends, plus b
 just check-encoders
 ```
 
-This uses upstream Goose v2026.4, Python, Cargo, LLVM MC and objcopy, wasm-tools, and WABT. Cargo downloads the locked iced-x86 crates on the first build if its cache is empty. The suite writes its summary to `build/encoders/encoder-report.txt`, along with lists of AArch64 and RISC-V forms without a unique check and LLVM vectors that could not be matched or re-encoded.
+This uses upstream Goose v2026.5, Python, Cargo, LLVM MC and objcopy, wasm-tools, and WABT. Cargo downloads the locked iced-x86 crates on the first build if its cache is empty. The suite writes its summary to `build/encoders/encoder-report.txt`, along with lists of AArch64 and RISC-V forms without a unique check and LLVM vectors that could not be matched or re-encoded.
 
 ## Opcode coverage and entry points
 
@@ -46,7 +46,7 @@ The compiler uses Goose emitters for x86-64, AArch64, RV64, and Wasm. The full x
 
 ## Source data and regeneration
 
-- The [local ARM archive](/home/jtenner/arm-reference/README.md) contains instruction diagrams and crawler scripts. The generator extracts encoding fields from its AArch64 HTML tables, version 2026.09.
+- The Arm Architecture Reference Manual A64 instruction-set XML/HTML reference (from Arm's official A-profile Architecture Exploration Tools, version 2026.09) supplies the AArch64 instruction diagrams. The generator extracts encoding fields from a local unpacked AArch64 HTML directory.
 - RISC-V fields and fixed bits come from `riscv-opcodes` at `0d854ad60bdd23ddbd13986563005a7187313e78`. [RISC-V opcode repository](https://github.com/riscv/riscv-opcodes)
 - Wasm entries use WABT's opcode table at `b861f1099288f3daeadd831f9434a8cab9bea298` and the Core GC opcode assignments. [WABT opcode table](https://github.com/WebAssembly/wabt/blob/b861f1099288f3daeadd831f9434a8cab9bea298/include/wabt/opcode.def) · [Wasm binary instructions](https://webassembly.github.io/spec/core/binary/instructions.html)
 - The typed x86 writer and its corpus use iced-x86 1.21.0. The corpus generator reads source revision `c50f29b7bc305696895c075f3fc7719751426b12`. [iced-x86 encoder](https://docs.rs/iced-x86/1.21.0/iced_x86/struct.Encoder.html)
@@ -54,11 +54,11 @@ The compiler uses Goose emitters for x86-64, AArch64, RV64, and Wasm. The full x
 
 ```sh
 python3 scripts/generate_encoder_catalogs.py \
-  --arm /home/jtenner/arm-reference/html/latest_aarch64 \
+  --arm /path/to/arm-reference/html/latest_aarch64 \
   --riscv /path/to/riscv-opcodes --wabt /path/to/wabt
 python3 scripts/extract_x86_encoder_corpus.py /path/to/iced
 python3 scripts/extract_native_encoder_corpus.py \
-  --llvm /path/to/llvm-project --arm /home/jtenner/arm-reference/html/latest_aarch64
+  --llvm /path/to/llvm-project --arm /path/to/arm-reference/html/latest_aarch64
 ```
 
 The generators verify source revisions where a Git revision is available. The checked-in catalogs and compressed known answers let the tests run without fetching these source repositories. License files accompany the imported opcode data and test vectors.

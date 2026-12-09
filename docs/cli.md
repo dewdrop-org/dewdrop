@@ -1,10 +1,10 @@
 # Dewdrop Command-Line Interface Specification
 
-This document defines the canonical CLI contract for `dew`, the standalone tool binaries (`dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`), and the underlying self-hosted compiler binary `dewdrop-dew`.
+This document defines the canonical CLI contract for `dew`, the standalone tool binaries (`dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`), and the underlying self-hosted compiler binary `dewdrop-dew`.
 
 ### Standalone Tool Binaries
 
-Running `just tools` produces compact, static, zero-libc binaries in `build/` (and in Linux release archives) that can be invoked either directly or through `dew <subcommand>`:
+Running `just tools` produces compact, static binaries in `build/` (and in Linux release archives)—all zero-libc except `dewpkg`, which links host OpenSSL for HTTPS downloads—that can be invoked either directly or through `dew <subcommand>`:
 
 | Binary | Subcommand | Role |
 | --- | --- | --- |
@@ -14,6 +14,8 @@ Running `just tools` produces compact, static, zero-libc binaries in `build/` (a
 | `dewbug` | `dew debug` | 100% self-hosted native & DAP debugger. |
 | `dewtest` | `dew test` | Test discovery and execution runner. |
 | `dewbench` | `dew bench` | Benchmark runner and baseline comparator. |
+| `dewdis` | *(standalone)* | Self-hosted disassembler for compiled `.wasm` modules (WAT) and native ELF `.o` objects (`x86_64`, `aarch64`, `riscv64`). |
+| `dewpkg` | `dew install` | Package installer, capsule packer, and deterministic `dew.lock` resolver (Linux; links host OpenSSL). |
 
 ---
 
@@ -31,6 +33,7 @@ Running `just tools` produces compact, static, zero-libc binaries in `build/` (a
 | `dew dump ir [OPTIONS] [SOURCE ...]` | Print the retained SSA IR tape (stdout by default, or `-o PATH` / `--file PATH`). |
 | `dew link [OPTIONS] OBJECT -o OUTPUT` | Link a pre-compiled Dew `.o` or `.wasm` artifact using the native, WASI, or Wasm-JS linker. |
 | `dew debug [OPTIONS] ...` | Launch `dewbug` or build a split-symbol debug bundle. |
+| `dew install [PACKAGE ...]` | Install and lock `dew.json` package dependencies (dispatches to `dewpkg install`). |
 | `dew help [SUBCOMMAND]` | Show top-level or subcommand usage. |
 | `dew --version` / `-V` | Print the Dewdrop version string. |
 
