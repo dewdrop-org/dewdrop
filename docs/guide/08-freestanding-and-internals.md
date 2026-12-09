@@ -141,7 +141,8 @@ just release-linux
 | **Scoped tasks (`spawn`/`join`)** | Not implemented | Supported (parallel native on x86-64/AArch64/RV64, serial Wasm) |
 | **First-class `test` & `bench`** | Skips `test` blocks; no `--test`/`--bench` mode | Full `--test` and `--bench` (`black_box`) emission + `dew test` / `dew bench` |
 | **Source debugging (`--debug-info`)** | Supported (`--debug-source-map`) | Full native & Wasm debug info (`DEWDBG02`, `DEWTYP01`, `DEWSRC01`) |
-| **Inherent `impl Type { ... }`** | Supported | Not implemented (use free functions) |
+| **First-parameter method calls (`x.f(y)`)** | Supported (`f(x, y)` sugar; inherent `impl` wins on conflict) | Supported (`f(x, y)` sugar, including generics) |
+| **Inherent `impl Type { ... }`** | Supported | Not implemented (use free functions + dot calls) |
 | **`for item in array` & `array_push`** | Supported | Not implemented (use indexed `while` and `.push(...)`) |
 | **Products (tuples)** | Up to 32 fields, nested tuples | 2–4 scalar fields (use `struct` for larger/nested aggregates) |
 | **Stage-0 `record`, `root`, `callback`, `code_*`, `const if native`** | Supported | Not implemented (only skipped inside inactive `#feature`) |

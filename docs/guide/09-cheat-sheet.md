@@ -56,7 +56,7 @@ for supported targets, warning counts, and a combined example.
 
 ```dew
 type Pair<t> = (t, t)                              // Transparent alias
-fn add(a: I32, b: I32) -> I32 { a + b }            // Private function
+fn add(a: I32, b: I32) -> I32 { a + b }            // Private function (`a.add(b)` == `add(a, b)`)
 fn safe_div(a: U32, b: U32) -> U32 {               // Top-of-body pure guards (trigger on true)
     guard b == 0 return 0                          // Or `guard b == 0 panic` (disallowed in freestanding;)
     a / b                                          // Direct callers inline/eliminate guards -> unchecked body

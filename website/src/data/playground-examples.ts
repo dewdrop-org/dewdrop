@@ -195,6 +195,50 @@ pub fn main() -> U32 {
 }
 `,
   },
+  {
+    id: 'dot-calls',
+    label: 'First-Parameter Method Calls',
+    filename: 'dot_calls.dew',
+    description: 'Dot-call syntax sugar (value.f(arg) -> f(value, arg)) with structs, generics, and borrows.',
+    code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
+
+struct Vec2 {
+    x: U32
+    y: U32
+}
+
+fn translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
+    Vec2::{ x: v.x + dx; y: v.y + dy }
+}
+
+fn manhattan(v: Vec2) -> U32 {
+    v.x + v.y
+}
+
+fn identity<t>(x: t) -> t {
+    x
+}
+
+fn append_val(items: Ref<Array<U32>>, value: U32) -> U32 {
+    items.push(value)
+}
+
+pub fn main() -> U32 {
+    let dist = Vec2::{ x: 10; y: 12 }
+        .translate(8, 12)
+        .manhattan()
+        .identity::<U32>()
+
+    let log: Array<U32> = []
+    let view = &log
+    let count = view.append_val(dist)
+
+    log_u32(dist)
+    log_u32(count)
+    dist
+}
+`,
+  },
 ];
 
 export function getPlaygroundExample(id: string | null | undefined): PlaygroundExample {

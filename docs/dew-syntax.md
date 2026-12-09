@@ -65,9 +65,10 @@ For example, a block ending with `99i32` on one line and `-57i32` on the
 next evaluates to `-57i32`. To subtract across lines, place the binary
 minus at the end of the first line or group the expression in parentheses.
 Inside parentheses, call argument lists, array literals, and subscripts,
-a binary operator may begin the next line. A required continuation can
-also start on the next line, for example the field name after a dot or the
-opening parenthesis after an explicit list of call type arguments.
+a binary operator may begin the next line. Member and method chains beginning
+with `.` may also start on the next line without parentheses. A required
+continuation can also start on the next line, for example the field name after
+a dot or the opening parenthesis after an explicit list of call type arguments.
 
 `//` starts a line comment that continues to the next CR or LF or to end of
 file. `/* ... */` delimits a block comment (non-nesting; may span multiple
@@ -842,9 +843,8 @@ targets execute them serially.
 
 Primary expressions include literals, local names, calls, constructors,
 parenthesized expressions and products, arrays, field and index access, `if`,
-and `match`. `if` and `match` are expressions. Function calls and indexed
-access may be followed by field or method syntax on the same physical
-expression.
+and `match`. `if` and `match` are expressions. Any expression may be followed
+by `.` field or method syntax on the same line or at the start of the next line.
 
 Unary `+`, `-`, `!`, and `&` have higher precedence than the binary operators.
 Binary precedence from lowest to highest is:
@@ -893,9 +893,24 @@ Bare `return` returns `Unit`. Every reachable path of a non-`Unit` function
 must produce the declared type. Calls are positional and may have a trailing
 comma.
 
-Call a free function with ordinary positional arguments, as in `f(value, arg)`.
-An instance call such as `value.f(arg)` resolves an inherent method declared
-in the receiver type's `impl`:
+Free functions can be called with ordinary positional arguments (`f(value, arg)`)
+or with **first-parameter method call** syntax (`value.f(arg)`), which is syntax
+sugar for passing `value` as the first argument to `f`:
+
+```dew
+fn add(a: U32, b: U32) -> U32 { a + b }
+fn identity<t>(x: t) -> t { x }
+
+let total = (40u32).add(2u32).identity::<U32>() // same as identity::<U32>(add(40u32, 2u32))
+```
+
+The receiver is evaluated before the remaining arguments, and ownership,
+borrowing, generic type inference, and explicit `::<Type>` arguments follow the
+exact same rules as positional calls. On growable arrays and array views, the
+built-in `items.push(value)` takes precedence over a free function named `push`.
+On a concrete type with an inherent `impl` (supported in the Goose bootstrap),
+an inherent instance method on the receiver type takes precedence over a free
+function of the same name:
 
 ```dew
 struct Box<t> { mut value: t }
@@ -1425,9 +1440,11 @@ The front ends differ in the following constructs and targets.
 | RV64 ELF emission (`riscv64`, `riscv64-fp16`) | Accepted | Accepted (RV64IMAFD + RVV 1.0 + Zvfh) |
 | Native memory foundation (`USize`/`ISize`, `I8`/`U16`/`I16`, `#repr`/`#align`/`#non_zero`/`#section`, `unsafe`, raw memory, fn pointers, zero-niche `Option`, atomics, `static`, `-Dos=none -Dprofile=kernel`) | Outside bootstrap grammar | Accepted |
 
-Both compilers require positional calls for free functions. Concrete inherent
-methods are implemented in the Goose bootstrap. Array member operations such
-as `values.push(value)` are available in both compilers.
+Both compilers support positional calls and first-parameter method calls
+(`value.f(arg)` desugaring to `f(value, arg)`, including generic `value.f::<T>(arg)`)
+for free functions. Concrete inherent methods are implemented in the Goose
+bootstrap. Array member operations such as `values.push(value)` are available
+in both compilers.
 
 ## 14. Native memory, `unsafe`, atomics, and bare-metal kernel profile
 

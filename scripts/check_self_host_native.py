@@ -65,11 +65,11 @@ REJECTED = {
     "generic-call-conflict": ("fn both<t>(x:t, y:t)->t { x }\npub fn main()->U32 { both(1u32,true) }", None),
     "generic-call-ambiguous": ("fn phantom<t>()->U32 { 42 }\npub fn main()->U32 { phantom() }", None),
     "duplicate-generic-formal": ("fn unused<t>(x:t,x:t)->t { x }\npub fn main()->U32 { 42 }", None),
-    "free-function-dot-call": ("fn biased(x:U32,y:U32)->U32 { x+y }\n"
-                               "pub fn main()->U32 { let value=40u32; value.biased(2u32) }", "biased(2u32)"),
     "dot-wrong-receiver": ("fn make(x:Bool)->U32 { 0 }\npub fn main()->U32 { (42u32).make() }", None),
     "dot-missing-argument": ("fn add_to(x:U32,y:U32)->U32 { x+y }\npub fn main()->U32 { (42u32).add_to() }", None),
     "dot-arity-zero": ("fn make()->U32 { 0 }\npub fn main()->U32 { true.make() }", None),
+    "dot-empty-trailing-comma": ("fn id(x:U32)->U32 { x }\npub fn main()->U32 { (42u32).id(,) }", None),
+    "dot-unknown-function": ("pub fn main()->U32 { (42u32).missing() }", "missing"),
     "unmarked-generic-cycle": ("fn loop_back<t>(x:t)->t { loop_back(x) }\n"
                                "pub fn main()->U32 { loop_back(42u32) }", "loop_back"),
     "tuple-arity": ("pub fn invalid()->U32 { let (a,b,c) = (1u32,2u32); a }\n", None),
@@ -658,13 +658,26 @@ pub fn minimum()->I64 { -9223372036854775808i64 / -1 }
 ''')
     for name, (source, _) in REJECTED.items():
         (directory / (name + ".dew")).write_bytes(source.encode())
-    free_dot = subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / "free-function-dot-call.dew",
-                               directory / "free-function-dot-call.wasm"), cwd=ROOT,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    if free_dot.returncode != 1 or b"unknown instance method" not in free_dot.stdout:
-        raise RuntimeError(f"unexpected bootstrap dot-call diagnostic: {free_dot.stdout!r}")
+    free_dot_src = directory / "free-function-dot-call.dew"
+    free_dot_src.write_text("""\
+fn biased(x: U32, y: U32) -> U32 { x + y }
+pub fn main() -> U32 { let value = 40u32; value.biased(2u32) }
+""")
+    free_pos_src = directory / "free-function-pos-call.dew"
+    free_pos_src.write_text("""\
+fn biased(x: U32, y: U32) -> U32 { x + y }
+pub fn main() -> U32 { let value = 40u32; biased(value, 2u32) }
+""")
+    subprocess.run((oracle, "-Dtarget=wasm32-wasi", free_dot_src, directory / "free-function-dot-call.wasm"),
+                   cwd=ROOT, check=True)
+    subprocess.run((oracle, "-Dtarget=wasm32-wasi", free_pos_src, directory / "free-function-pos-call.wasm"),
+                   cwd=ROOT, check=True)
+    if (directory / "free-function-dot-call.wasm").read_bytes() != (directory / "free-function-pos-call.wasm").read_bytes():
+        raise RuntimeError("bootstrap free-function dot call did not emit identical Wasm to positional call")
+    fold_oracle_local_pairs(directory / "free-function-dot-call.wasm")
     inherent = directory / "inherent-method.dew"
     inherent.write_text("""\
+fn biased(x: U32, amount: U32) -> U32 { x + amount + 100 }
 impl U32 { fn biased(self, amount: U32) -> U32 { self + amount } }
 pub fn main() -> U32 { let value = 40u32; value.biased(2u32) }
 """)
@@ -680,6 +693,8 @@ pub fn main() -> U32 { named(); empty(); 42 }
     for name in REBUILD_CASES:
         path = f"{name}.dew"
         (directory / path).write_bytes((ROOT / "fixtures" / path).read_bytes())
+    subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / "dot-calls.dew", directory / "dot-calls.bootstrap.wasm"),
+                   cwd=ROOT, check=True)
     subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / "prelude.dew", directory / "prelude.bootstrap.wasm"),
                    cwd=ROOT, check=True)
     for name in CASES:

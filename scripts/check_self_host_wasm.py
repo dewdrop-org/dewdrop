@@ -124,6 +124,14 @@ def check_fixtures(compiler, fixtures, runner, directory):
     native_output(compiler, match_source, match_reference)
     expect_output(runner(match_source, artifact, diagnostic), artifact, diagnostic, match_reference)
     check_match(artifact)
+    free_dot = Host(fixtures / "free-function-dot-call.wasm")
+    if free_dot.instance.exports(free_dot.store)["main"](free_dot.store) != 42:
+        raise RuntimeError("bootstrap free-function dot call failed")
+    expect_output(runner(fixtures / "free-function-dot-call.dew", artifact, diagnostic), artifact, diagnostic,
+                  fixtures / "free-function-dot-call.wasm")
+    dot_bootstrap = Host(fixtures / "dot-calls.bootstrap.wasm")
+    if dot_bootstrap.instance.exports(dot_bootstrap.store)["main"](dot_bootstrap.store) != 42:
+        raise RuntimeError("bootstrap dot-calls fixture failed")
     inherent = Host(fixtures / "inherent-method.wasm")
     if inherent.instance.exports(inherent.store)["main"](inherent.store) != 42:
         raise RuntimeError("bootstrap instance call failed")

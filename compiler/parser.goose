@@ -1148,7 +1148,11 @@ fn resolved_call(id: i64, token: i64, receiver: i64 = -1) -> i64 {
     if signature.kind == Callback { fail(token, "callback entry may only be called by its host"); }
     var args = [0; 6];
     let first = if receiver >= 0 { 1 } else { 0 };
-    if receiver >= 0 { args[0] = receiver; }
+    if receiver >= 0 {
+        if signature.parameter_count == 0 { fail(token, "wrong number of arguments"); }
+        require_type(receiver, signature.parameter_types[0], token);
+        args[0] = receiver;
+    }
     for index in first..signature.parameter_count {
         if index > first { expect(","); }
         if at(")") { fail(token_offset(), "wrong number of arguments"); }
@@ -1260,7 +1264,7 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
             }
         }
     }
-    while value >= 0 && (soft || !new_line()) {
+    while value >= 0 && (at(".") || soft || !new_line()) {
         if at(".") {
             let receiver = values[value].ty;
             let view = borrowed_array(receiver);
@@ -1269,33 +1273,38 @@ fn primary(hint: i64, soft: bool, write_field: bool, borrow: i64 = -1) -> i64 {
                 expect(".");
                 let member = name();
                 let word = spelling(member);
-                if word == "len" || word == "length" {
+                let call_next = (soft || !new_line()) && (at("(") || at("::"));
+                if !call_next && (word == "len" || word == "length") {
                     value = call(array_length(element, view), Int, [value], member);
-                } else if word == "push" {
+                } else if (soft || !new_line()) && at("(") && word == "push" {
                     expect("(");
                     let item = typed_expression(1, element, true);
                     require_type(item, element, member);
                     expect(")");
                     let index = call(array_push(element, view), Int, [value, item], member);
                     value = append_instruction(Add, Int, [index, constant(1, member)], 0, 0, member);
-                } else if at("(") {
-                    value = receiver_call(value, member);
+                } else if call_next {
+                    value = receiver_call(value, member, hint);
                 } else { fail(member, "unknown array member"); }
             } else if byte_sequence(values[value].ty) {
                 expect(".");
                 let member = name();
-                if spelling(member) == "len" || (byte_array(values[value].ty) && spelling(member) == "length") {
+                let call_next = (soft || !new_line()) && (at("(") || at("::"));
+                if !call_next && (spelling(member) == "len" || (byte_array(values[value].ty) && spelling(member) == "length")) {
                     value = byte_length(value, token);
-                } else if at("(") {
-                    value = receiver_call(value, member);
+                } else if call_next {
+                    value = receiver_call(value, member, hint);
                 } else { fail(member, "unknown byte-sequence member"); }
             } else if fixed_array(values[value].ty) {
                 expect(".");
                 let member = name();
-                if spelling(member) == "len" || spelling(member) == "length" {
+                let call_next = (soft || !new_line()) && (at("(") || at("::"));
+                if !call_next && (spelling(member) == "len" || spelling(member) == "length") {
                     value = constant(fixed_array_length(values[value].ty), member);
+                } else if call_next {
+                    value = receiver_call(value, member, hint);
                 } else { fail(member, "unknown fixed-array member"); }
-            } else { value = field_access(value, soft, write_field); }
+            } else { value = field_access(value, soft, write_field, hint); }
         }
         else if accept("[") {
             if byte_sequence(values[value].ty) {

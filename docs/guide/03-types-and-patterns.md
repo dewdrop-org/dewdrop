@@ -275,7 +275,7 @@ Dew keeps its type system small, fast to compile, and transparent at the machine
 | **Traits / Interfaces / Vtables** | Use algebraic `enum`s with exhaustive `match`, or monomorphized generic free functions. |
 | **Closures / Lambdas** | Write named free functions and pass explicit state (or a `Ref<Array<T>>` buffer) as arguments. |
 | **Derives (`#[derive(...)]`)** | Write small explicit helper functions (e.g., `point_equal(a, b)`). |
-| **Inherent `impl Type { ... }` blocks** | *(Note: Concrete `impl` blocks are currently supported only in the Goose bootstrap compiler, not in the self-hosted compiler.)* For portable Dew code that works everywhere, write free functions like `point_sum(p: Point) -> I32`. |
+| **Inherent `impl Type { ... }` blocks** | *(Note: Concrete `impl` blocks are currently supported only in the Goose bootstrap compiler, not in the self-hosted compiler.)* For portable Dew code that works everywhere, write free functions like `point_sum(p: Point) -> I32` and call them positionally (`point_sum(p)`) or with first-parameter method syntax (`p.point_sum()`). |
 | **Namespaces / Module paths** | Use clear prefixes (like `map_put`, `deque_push_back`, `json_parse` in the standard library). |
 
 **Next:** [Memory, Ownership, Arrays & Checked References →](04-memory-arrays-and-references.md)

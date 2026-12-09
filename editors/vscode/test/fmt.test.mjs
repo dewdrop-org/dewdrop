@@ -168,6 +168,23 @@ async function testRulesAndParity(dew) {
         '    false\n' +
         '}\n',
     ],
+    [
+      'multiline leading-dot method chains',
+      'fn chain(v: Vec2) -> U32 {\n' +
+        'let x = v\n' +
+        '.translate(1, 2)\n' +
+        '.manhattan()\n' +
+        '.identity::<U32>()\n' +
+        'x\n' +
+        '}\n',
+      'fn chain(v: Vec2) -> U32 {\n' +
+        '    let x = v\n' +
+        '        .translate(1, 2)\n' +
+        '        .manhattan()\n' +
+        '        .identity::<U32>()\n' +
+        '    x\n' +
+        '}\n',
+    ],
   ];
 
   for (const [label, input, expected] of cases) {
