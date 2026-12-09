@@ -396,7 +396,8 @@ fn area_approx(s: Shape) -> U32 {
 }
 
 fn safe_div(a: U32, b: U32) -> Option<U32> {
-    if b == 0 { None } else { Some(a / b) }
+    guard b == 0 return None
+    Some(a / b)
 }`,
         },
       },
