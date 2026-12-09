@@ -592,14 +592,17 @@ function activateLanguageClient(extension) {
     vscode.commands.registerCommand('dewdrop.restartLanguageService', async () => {
       await client.restart();
     }),
-    vscode.commands.registerCommand('dewdrop.compileWasm', async () => {
+    vscode.commands.registerCommand('dewdrop.compileWasm', async (resourceUri) => {
       const editor = vscode.window.activeTextEditor;
-      const activeDewUri = editor && editor.document.languageId === 'dew'
-        ? editor.document.uri.toString()
-        : null;
-      const folder = (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
+      const activeDewUri = (resourceUri && resourceUri.fsPath && /\.(dew|dw)$/i.test(resourceUri.fsPath))
+        ? resourceUri.toString()
+        : (editor && editor.document.languageId === 'dew' ? editor.document.uri.toString() : null);
+      const folder = (resourceUri && vscode.workspace.getWorkspaceFolder(resourceUri))
+        || (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
         || vscode.workspace.workspaceFolders?.[0];
-      const workspaceDir = folder?.uri.fsPath || (editor ? path.dirname(editor.document.uri.fsPath) : null);
+      const workspaceDir = folder?.uri.fsPath
+        || (resourceUri?.fsPath ? path.dirname(resourceUri.fsPath) : null)
+        || (editor ? path.dirname(editor.document.uri.fsPath) : null);
       if (!activeDewUri && !workspaceDir) {
         vscode.window.showWarningMessage('Open a Dew project folder or .dew file to compile with dewdrop.wasm.');
         return;

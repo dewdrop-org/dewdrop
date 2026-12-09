@@ -745,11 +745,21 @@ export class DewbugWasmSession {
         return this.emitResponse(req, false, undefined, 'No Dew source files provided to build with dewdrop.wasm.');
       }
       const virtualFiles = {};
+      const usedNames = new Set();
       const compilerArgs = ['-Dtarget=wasm32-wasi', '--opt=debug', '--debug-info=line'];
       for (const sf of this.sourceFiles) {
-        const rel = path.basename(sf.path);
-        virtualFiles[rel] = sf.text;
-        compilerArgs.push(rel);
+        let rel = cwd ? path.relative(cwd, sf.path).replace(/\\/g, '/') : '';
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+          rel = path.basename(sf.path);
+        }
+        let uniqueName = rel;
+        let suffix = 1;
+        while (usedNames.has(uniqueName)) {
+          uniqueName = `ext_${suffix++}/${path.basename(rel)}`;
+        }
+        usedNames.add(uniqueName);
+        virtualFiles[uniqueName] = sf.text;
+        compilerArgs.push(uniqueName);
       }
       const compilerWasm = args.compilerWasm || resolveCompilerWasmPath();
       const compiled = await compileWithWasm({

@@ -30,7 +30,120 @@ function isWasmDebuggerConfig(config) {
   return typeof config.program === 'string' && (config.program.endsWith('.wasm') || config.program.endsWith('.dew'));
 }
 
-function launchTemplate() {
+const SKIP_PROJECT_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
+
+function collectDewFiles(rootDir, recursive) {
+  const results = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = fsSync.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
+        results.push(path.join(dir, ent.name));
+      } else if (recursive && ent.isDirectory() && !SKIP_PROJECT_DIRS.has(ent.name)) {
+        walk(path.join(dir, ent.name));
+      }
+    }
+  };
+  walk(rootDir);
+  return results;
+}
+
+function discoverProjectForDebug(activeFile, workspaceDir) {
+  const anchorDir = activeFile ? path.dirname(path.resolve(activeFile)) : (workspaceDir ? path.resolve(workspaceDir) : null);
+  if (!anchorDir) return null;
+  const resolvedActive = activeFile ? path.resolve(activeFile) : null;
+
+  let cur = anchorDir;
+  let packageRoot = null;
+  while (true) {
+    const sourcesTxt = path.join(cur, 'sources.txt');
+    if (fsSync.existsSync(sourcesTxt)) {
+      try {
+        const listed = [];
+        let includesActive = !resolvedActive || cur === anchorDir;
+        for (const rawLine of fsSync.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
+          const entry = rawLine.trim();
+          if (!entry || entry.startsWith('#')) continue;
+          const full = path.resolve(cur, entry);
+          if (full === resolvedActive) includesActive = true;
+          if (fsSync.existsSync(full)) listed.push(full);
+        }
+        if (includesActive && listed.length > 0) {
+          if (resolvedActive && !listed.includes(resolvedActive)) listed.push(resolvedActive);
+          return { root: cur, name: path.basename(cur), sources: listed };
+        }
+      } catch {
+        // ignore unreadable sources.txt
+      }
+    }
+    if (!packageRoot && fsSync.existsSync(path.join(cur, 'dew.json'))) {
+      packageRoot = cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  if (packageRoot) {
+    const srcDir = path.join(packageRoot, 'src');
+    const sources = fsSync.existsSync(srcDir) && fsSync.statSync(srcDir).isDirectory()
+      ? collectDewFiles(srcDir, true)
+      : collectDewFiles(packageRoot, false);
+    if (resolvedActive && !sources.includes(resolvedActive)) {
+      sources.push(resolvedActive);
+    }
+    let projName = path.basename(packageRoot);
+    try {
+      const pkg = JSON.parse(fsSync.readFileSync(path.join(packageRoot, 'dew.json'), 'utf8'));
+      if (typeof pkg.name === 'string' && pkg.name.trim()) {
+        projName = pkg.name.trim().replace(/[^a-zA-Z0-9._-]+/g, '_');
+      }
+    } catch {
+      // keep folder basename
+    }
+    return { root: packageRoot, name: projName, sources };
+  }
+
+  if (resolvedActive) {
+    const siblings = collectDewFiles(anchorDir, false);
+    const sources = siblings.length > 0 ? siblings : [resolvedActive];
+    if (!sources.includes(resolvedActive)) sources.push(resolvedActive);
+    return {
+      root: workspaceDir ? path.resolve(workspaceDir) : anchorDir,
+      name: path.basename(resolvedActive, path.extname(resolvedActive)),
+      sources,
+    };
+  }
+
+  const root = path.resolve(workspaceDir);
+  const srcDir = path.join(root, 'src');
+  const sources = fsSync.existsSync(srcDir) && fsSync.statSync(srcDir).isDirectory()
+    ? collectDewFiles(srcDir, true)
+    : collectDewFiles(root, false);
+  return { root, name: path.basename(root), sources };
+}
+
+function launchTemplate(folder) {
+  const editor = vscode.window.activeTextEditor;
+  const activeFile = editor?.document.languageId === 'dew' ? editor.document.uri.fsPath : null;
+  const workspaceDir = folder?.uri.fsPath || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || null;
+  const proj = discoverProjectForDebug(activeFile, workspaceDir);
+  if (proj && proj.sources.length > 0) {
+    return {
+      name: `Debug ${proj.name} (Wasm)`, type: 'dewdrop', request: 'launch', build: true,
+      debuggerBackend: 'wasm',
+      sources: proj.sources,
+      program: path.join(proj.root, 'build', 'debug', `${proj.name}.wasm`),
+      cwd: proj.root,
+      stopOnEntry: true,
+    };
+  }
   return {
     name: 'Debug Dew (Wasm)', type: 'dewdrop', request: 'launch', build: true,
     debuggerBackend: 'wasm',
@@ -324,9 +437,9 @@ function activate(extension) {
     },
   }));
   extension.subscriptions.push(vscode.debug.registerDebugConfigurationProvider('dewdrop', {
-    resolveDebugConfiguration(_folder, config) {
+    resolveDebugConfiguration(folder, config) {
       if (!config.type && vscode.window.activeTextEditor?.document.languageId === 'dew') {
-        return launchTemplate();
+        return launchTemplate(folder);
       }
       return config;
     },
@@ -459,25 +572,36 @@ function activate(extension) {
       };
     },
   }));
-  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.debugWasm', async () => {
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.debugWasm', async (resourceUri) => {
     const editor = vscode.window.activeTextEditor;
-    if (!editor || editor.document.languageId !== 'dew') {
-      vscode.window.showWarningMessage('Open a Dew source file (.dew) to debug with dewbug.wasm.');
+    const activeFile = (resourceUri && resourceUri.fsPath && /\.(dew|dw)$/i.test(resourceUri.fsPath))
+      ? resourceUri.fsPath
+      : (editor && editor.document.languageId === 'dew' ? editor.document.uri.fsPath : null);
+    const folder = (resourceUri && vscode.workspace.getWorkspaceFolder(resourceUri))
+      || (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
+      || vscode.workspace.workspaceFolders?.[0];
+    const workspaceDir = folder?.uri.fsPath || (activeFile ? path.dirname(activeFile) : null);
+    const proj = discoverProjectForDebug(activeFile, workspaceDir);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to debug with dewbug.wasm.');
       return;
     }
-    const folder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
-    const filePath = editor.document.uri.fsPath;
-    const base = path.basename(filePath, path.extname(filePath));
-    const cwd = folder?.uri.fsPath || path.dirname(filePath);
+    // Save any dirty Dew documents in the project before compiling
+    const sourceSet = new Set(proj.sources.map((p) => path.resolve(p)));
+    for (const doc of vscode.workspace.textDocuments) {
+      if (doc.isDirty && doc.uri.scheme === 'file' && sourceSet.has(path.resolve(doc.uri.fsPath))) {
+        await doc.save();
+      }
+    }
     await vscode.debug.startDebugging(folder, {
-      name: `Debug ${base} (Wasm)`,
+      name: `Debug ${proj.name} (Wasm)`,
       type: 'dewdrop',
       request: 'launch',
       debuggerBackend: 'wasm',
       build: true,
-      sources: [filePath],
-      program: path.join(cwd, 'build', 'debug', `${base}.wasm`),
-      cwd,
+      sources: proj.sources,
+      program: path.join(proj.root, 'build', 'debug', `${proj.name}.wasm`),
+      cwd: proj.root,
       stopOnEntry: true,
     });
   }));

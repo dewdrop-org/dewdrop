@@ -22,8 +22,8 @@ Runs **100% out of the box** via bundled WebAssembly (`dew-language.wasm`, `dewd
 
 ## Commands
 
-- `Dewdrop: Compile Project (Wasm)` — compile the current Dew project to WebAssembly and report diagnostics
-- `Dewdrop: Debug Current File (Wasm)` — launch the bundled Wasm debugger on the active `.dew` file
+- **Play button (▶) on `.dew` files** / `Dewdrop: Debug Project (Wasm)` — compile and launch the bundled Wasm debugger on the current Dew project
+- `Dewdrop: Compile Project (Wasm)` — compile the current Dew project to WebAssembly and report diagnostics (also available in the Play button dropdown)
 - `Dewdrop: Restart Language Service` — restart the Wasm LSP server
 
 ## License
