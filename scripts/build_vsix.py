@@ -22,9 +22,6 @@ WASM_ARTIFACTS = (
     "dew-language.mjs",
     "dew-language.wasm",
     "dew-language.d.ts",
-    "dewbug.mjs",
-    "dewbug.wasm",
-    "dewbug.d.ts",
     "dewdrop.wasm",
 )
 
@@ -33,7 +30,6 @@ EXT_STATIC_FILES = (
     "extension.js",
     "language-client.js",
     "language-configuration.json",
-    "scripts/stage-wasm.mjs",
 )
 
 EXT_GLOB_DIRS = (
@@ -247,7 +243,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", type=Path, default=DEFAULT_OUTPUT, help="Output .vsix path")
     parser.add_argument("--wasm-dir", type=Path, default=DEFAULT_WASM_DIR,
-                        help="Directory containing dewdrop.wasm, dew-language.*, dewbug.*")
+                        help="Directory containing dewdrop.wasm and dew-language.*")
     parser.add_argument("--compiler", type=Path, help="Dew compiler binary if Wasm artifacts need to be built")
     parser.add_argument("--version", help="Override VSIX version (e.g. 0.1.0 or v0.1.0)")
     parser.add_argument("--sha256", action="store_true", help="Write <output>.sha256 sidecar")

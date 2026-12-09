@@ -537,7 +537,7 @@ check-bench: self-host language-service dewfmt dewbench
 language-service: dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_language_service.dew
 
-# Stage dew-language.wasm, dewbug.wasm, and dewdrop.wasm into editors/vscode/server/ for VSIX shipping.
+# Stage dew-language.wasm and dewdrop.wasm into editors/vscode/server/ for VSIX shipping.
 vscode-bundle: language-service
     node editors/vscode/scripts/stage-wasm.mjs
 

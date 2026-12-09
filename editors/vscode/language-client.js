@@ -92,7 +92,6 @@ class DewLspClient {
     }
     const serverScript = path.join(this.extension.extensionPath, 'server', 'lsp.mjs');
     const compilerWasm = resolveBundledArtifact(this.extension, 'compilerWasmPath', 'dewdrop.wasm');
-    const dewbugWasm = resolveBundledArtifact(this.extension, 'dewbugWasmPath', 'dewbug.mjs');
     this.child = childProcess.spawn(process.execPath, [serverScript], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
@@ -100,7 +99,6 @@ class DewLspClient {
         ELECTRON_RUN_AS_NODE: '1',
         DEW_LANGUAGE_SERVICE: modulePath,
         ...(compilerWasm ? { DEWDROP_COMPILER_WASM: compilerWasm } : {}),
-        ...(dewbugWasm ? { DEWDROP_DEWBUG_WASM: dewbugWasm } : {}),
       },
       windowsHide: true,
     });
@@ -532,11 +530,19 @@ function activateLanguageClient(extension) {
         return res.map((l) => {
           const lens = new vscode.CodeLens(toVscodeRange(l.range));
           if (l.command) {
-            lens.command = {
-              title: l.command.title,
-              command: l.command.command,
-              arguments: l.command.arguments,
-            };
+            if (l.command.command === 'editor.action.showReferences' && Array.isArray(l.command.arguments) && l.command.arguments.length >= 2) {
+              lens.command = {
+                title: l.command.title,
+                command: 'dewdrop.showReferences',
+                arguments: l.command.arguments,
+              };
+            } else {
+              lens.command = {
+                title: l.command.title,
+                command: l.command.command,
+                arguments: l.command.arguments,
+              };
+            }
           }
           return lens;
         });
@@ -589,34 +595,53 @@ function activateLanguageClient(extension) {
         return edit;
       },
     }),
+    vscode.commands.registerCommand('dewdrop.showReferences', async (uriStr, pos) => {
+      if (!uriStr || !pos) return;
+      const uri = typeof uriStr === 'string' ? vscode.Uri.parse(uriStr) : uriStr;
+      const position = new vscode.Position(Number(pos.line) || 0, Number(pos.character) || 0);
+      const locations = (await vscode.commands.executeCommand('vscode.executeReferenceProvider', uri, position)) || [];
+      await vscode.commands.executeCommand('editor.action.showReferences', uri, position, locations);
+    }),
     vscode.commands.registerCommand('dewdrop.restartLanguageService', async () => {
       await client.restart();
     }),
-    vscode.commands.registerCommand('dewdrop.compileWasm', async () => {
+    vscode.commands.registerCommand('dewdrop.compileWasm', async (resourceUri) => {
       const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document.languageId !== 'dew') {
-        vscode.window.showWarningMessage('Open a Dew source file (.dew) to compile with dewdrop.wasm.');
+      const activeDewUri = (resourceUri && resourceUri.fsPath && /\.(dew|dw)$/i.test(resourceUri.fsPath))
+        ? resourceUri.toString()
+        : (editor && editor.document.languageId === 'dew' ? editor.document.uri.toString() : null);
+      const folder = (resourceUri && vscode.workspace.getWorkspaceFolder(resourceUri))
+        || (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
+        || vscode.workspace.workspaceFolders?.[0];
+      const workspaceDir = folder?.uri.fsPath
+        || (resourceUri?.fsPath ? path.dirname(resourceUri.fsPath) : null)
+        || (editor ? path.dirname(editor.document.uri.fsPath) : null);
+      if (!activeDewUri && !workspaceDir) {
+        vscode.window.showWarningMessage('Open a Dew project folder or .dew file to compile with dewdrop.wasm.');
         return;
       }
       try {
         const res = await client.ensureRequest('dewdrop/compileCheck', {
-          textDocument: { uri: editor.document.uri.toString() },
+          ...(activeDewUri ? { textDocument: { uri: activeDewUri } } : {}),
+          ...(workspaceDir ? { workspaceDir } : {}),
           target: 'wasm32-wasi',
         });
         if (!res) {
           vscode.window.showErrorMessage('Dew language service is not running.');
           return;
         }
+        const fileCount = Array.isArray(res.files) ? res.files.length : 1;
+        const fileLabel = fileCount === 1 ? '1 file' : `${fileCount} project files`;
         if (res.exitCode === 0) {
           vscode.window.showInformationMessage(
-            `dewdrop.wasm compiled cleanly (${res.bytes} B Wasm in ${res.elapsedMs} ms).`,
+            `dewdrop.wasm compiled ${fileLabel} cleanly (${res.bytes} B Wasm in ${res.elapsedMs} ms).`,
           );
         } else {
-          output.appendLine(res.stderr || 'dewdrop.wasm compilation failed.');
+          output.appendLine(res.stderr || 'dewdrop.wasm project compilation failed.');
           output.show(true);
           const first = res.diagnostics?.[0];
           vscode.window.showErrorMessage(
-            first ? `dewdrop.wasm: ${first.message} (${first.file}:${first.line + 1}:${first.col + 1})` : 'dewdrop.wasm compilation failed. See Dew Language Service output.',
+            first ? `dewdrop.wasm: ${first.message} (${first.file}:${first.line + 1}:${first.col + 1})` : 'dewdrop.wasm project compilation failed. See Dew Language Service output.',
           );
         }
       } catch (err) {
