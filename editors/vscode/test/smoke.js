@@ -69,7 +69,7 @@ async function smoke(record) {
   const compiler = process.env.DEW_VSCODE_COMPILER;
   const python = process.env.DEW_VSCODE_PYTHON;
   const folder = vscode.workspace.workspaceFolders[0];
-  const extension = vscode.extensions.getExtension('dewdrop.dewdrop-debug');
+  const extension = vscode.extensions.getExtension('dewdrop.dewdrop-lang');
   await extension.activate();
   const badSource = path.join(folder.uri.fsPath, 'unresolved.dew');
   await fs.writeFile(badSource, 'extern fn missing() -> U32;\npub fn main() -> U32 { missing() }\n');
