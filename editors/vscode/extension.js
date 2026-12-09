@@ -3,11 +3,8 @@ const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const { promisify } = require('node:util');
 const vscode = require('vscode');
 const { activateLanguageClient } = require('./language-client');
-
-const execFile = promisify(childProcess.execFile);
 
 const SKIP_PROJECT_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
 
@@ -33,7 +30,7 @@ function collectDewFiles(rootDir, recursive) {
   return results;
 }
 
-function discoverProjectForDebug(activeFile, workspaceDir) {
+function discoverProject(activeFile, workspaceDir) {
   const anchorDir = activeFile ? path.dirname(path.resolve(activeFile)) : (workspaceDir ? path.resolve(workspaceDir) : null);
   if (!anchorDir) return null;
   const resolvedActive = activeFile ? path.resolve(activeFile) : null;
@@ -108,6 +105,43 @@ function discoverProjectForDebug(activeFile, workspaceDir) {
   return { root, name: path.basename(root), sources };
 }
 
+function resolveResourceUri(resourceUriOrString) {
+  if (!resourceUriOrString) return null;
+  if (typeof resourceUriOrString === 'string') {
+    try {
+      return resourceUriOrString.includes('://')
+        ? vscode.Uri.parse(resourceUriOrString)
+        : vscode.Uri.file(resourceUriOrString);
+    } catch {
+      return null;
+    }
+  }
+  return resourceUriOrString.fsPath ? resourceUriOrString : null;
+}
+
+function resolveProjectContext(resourceUriOrString) {
+  const uri = resolveResourceUri(resourceUriOrString);
+  const editor = vscode.window.activeTextEditor;
+  const activeFile = (uri && uri.fsPath && /\.(dew|dw)$/i.test(uri.fsPath))
+    ? uri.fsPath
+    : (editor && editor.document.languageId === 'dew' ? editor.document.uri.fsPath : null);
+  const folder = (uri && vscode.workspace.getWorkspaceFolder(uri))
+    || (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
+    || vscode.workspace.workspaceFolders?.[0];
+  const workspaceDir = folder?.uri.fsPath || (activeFile ? path.dirname(activeFile) : null);
+  const proj = discoverProject(activeFile, workspaceDir);
+  return { folder, proj };
+}
+
+async function saveProjectFiles(sources) {
+  const sourceSet = new Set(sources.map((p) => path.resolve(p)));
+  for (const doc of vscode.workspace.textDocuments) {
+    if (doc.isDirty && doc.uri.scheme === 'file' && sourceSet.has(path.resolve(doc.uri.fsPath))) {
+      await doc.save();
+    }
+  }
+}
+
 function buildLaunchConfig(proj) {
   const ext = process.platform === 'win32' ? '.exe' : '';
   if (proj && proj.sources.length > 0) {
@@ -115,7 +149,6 @@ function buildLaunchConfig(proj) {
       name: `Debug ${proj.name} (dewbug)`,
       type: 'dewdrop',
       request: 'launch',
-      debuggerBackend: 'dewbug',
       build: true,
       sources: proj.sources,
       program: path.join(proj.root, 'build', 'debug', `${proj.name}${ext}`),
@@ -128,7 +161,6 @@ function buildLaunchConfig(proj) {
     name: 'Debug Dew (dewbug)',
     type: 'dewdrop',
     request: 'launch',
-    debuggerBackend: 'dewbug',
     build: true,
     sources: ['${file}'],
     program: `\${workspaceFolder}/build/debug/dewapp${ext}`,
@@ -142,12 +174,12 @@ function launchTemplate(folder) {
   const editor = vscode.window.activeTextEditor;
   const activeFile = editor?.document.languageId === 'dew' ? editor.document.uri.fsPath : null;
   const workspaceDir = folder?.uri.fsPath || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || null;
-  const proj = discoverProjectForDebug(activeFile, workspaceDir);
+  const proj = discoverProject(activeFile, workspaceDir);
   return buildLaunchConfig(proj);
 }
 
 function checkout(extension, configuration) {
-  return path.resolve(configuration.dewdropRoot || path.join(extension.extensionPath, '../..'));
+  return path.resolve((configuration && configuration.dewdropRoot) || path.join(extension.extensionPath, '../..'));
 }
 
 function workspacePath(folder, value) {
@@ -223,12 +255,10 @@ function resolveCheckoutBuildDebug(extension, folder, config) {
   const root = checkout(extension, cfg);
   const buildDebugScript = path.join(root, 'scripts', 'build_debug.py');
   if (!fsSync.existsSync(buildDebugScript)) return null;
-  const compilerKind = cfg.compilerKind || 'dew';
-  const compilerName = (compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew') +
-    (process.platform === 'win32' ? '.exe' : '');
+  const compilerName = process.platform === 'win32' ? 'dewdrop-dew.exe' : 'dewdrop-dew';
   const compiler = cfg.compiler ? workspacePath(folder, cfg.compiler) : path.join(root, 'build', compilerName);
   if (!fsSync.existsSync(compiler)) return null;
-  return { root, buildDebugScript, compilerKind, compiler };
+  return { root, buildDebugScript, compiler };
 }
 
 function buildCommand(extension, folder, configuration, platform, stagedDirectory) {
@@ -238,7 +268,7 @@ function buildCommand(extension, folder, configuration, platform, stagedDirector
   if (!checkoutBuild) {
     const dewBin = findNativeDewBin(extension, folder, configuration);
     if (!dewBin) {
-      throw new Error('Native Dew compiler (`dew`) not found. Install Dewdrop (https://dewdrop.sh/downloads) or build with `just self-host`.');
+      throw new Error('Native Dew CLI (`dew`) not found. Install Dewdrop (https://dewdrop.sh/downloads) or build with `just self-host && just tools`.');
     }
     const args = ['build', '--opt=debug', '--debug-info=full', '-o', program];
     for (const source of configuration.sources) {
@@ -246,10 +276,10 @@ function buildCommand(extension, folder, configuration, platform, stagedDirector
     }
     return { python: dewBin, args, runtime: { cwd: folder?.uri.fsPath || process.cwd(), env: { ...process.env } } };
   }
-  const { root, buildDebugScript, compilerKind, compiler } = checkoutBuild;
+  const { root, buildDebugScript, compiler } = checkoutBuild;
   const output = stagedDirectory || (host === 'linux' ? program : `${program}.zip`);
   const args = [buildDebugScript, '--compiler', compiler,
-    '--compiler-kind', compilerKind, '--platform', `${host}-${arch}`, '--output', output,
+    '--compiler-kind', 'dew', '--platform', `${host}-${arch}`, '--output', output,
     '--debug-runtime', configuration.runtimeInspection === false ? 'off' : 'inspect'];
   if (stagedDirectory) {
     args.push('--directory');
@@ -259,7 +289,7 @@ function buildCommand(extension, folder, configuration, platform, stagedDirector
   for (const source of configuration.sources) {
     args.push('--source', workspacePath(folder, source));
   }
-  return { python: configuration.python || 'python3', args, runtime: options(root) };
+  return { python: 'python3', args, runtime: options(root) };
 }
 
 function windowsBuildTerminal({ python, args, runtime }) {
@@ -356,6 +386,32 @@ async function executeBuild(task) {
   } finally {
     subscription.dispose();
   }
+}
+
+async function runDewCliTask(extension, folder, proj, name, args, group) {
+  const dewBin = findNativeDewBin(extension, folder, {});
+  if (!dewBin) {
+    vscode.window.showErrorMessage(
+      'Native Dew CLI (`dew`) not found. Install Dewdrop (https://dewdrop.sh/downloads) or build with `just self-host && just tools`.',
+    );
+    return;
+  }
+  await saveProjectFiles(proj.sources);
+  const definition = { type: 'dewdrop', task: name };
+  const execution = new vscode.ProcessExecution(dewBin, args, {
+    cwd: proj.root,
+    env: { ...process.env },
+  });
+  const task = new vscode.Task(definition, folder || vscode.TaskScope.Workspace, name, 'dewdrop', execution, []);
+  if (group) {
+    task.group = group;
+  }
+  task.presentationOptions = {
+    reveal: vscode.TaskRevealKind.Always,
+    panel: vscode.TaskPanelKind.Shared,
+    clear: true,
+  };
+  await vscode.tasks.executeTask(task);
 }
 
 class TasksView {
@@ -460,7 +516,7 @@ function activate(extension) {
         if (!config.program || config.program.endsWith('.o')) {
           throw new Error('Select the path to a linked native Dew executable in the program setting.');
         }
-        if (config.program.endsWith('.wasm') || config.debuggerBackend === 'wasm') {
+        if (config.program.endsWith('.wasm')) {
           throw new Error('Debugging .wasm binaries is not supported. Build and debug a native Dew executable with dewbug.');
         }
         config.program = workspacePath(folder, config.program);
@@ -518,32 +574,17 @@ function activate(extension) {
     async createDebugAdapterDescriptor(session) {
       const config = session.configuration;
       const root = checkout(extension, config);
-      const backend = config.debuggerBackend || process.env.DEWDROP_DEBUGGER_BACKEND || 'dewbug';
-      if (backend === 'dewbug') {
-        const binName = process.platform === 'win32' ? 'dewbug.exe' : 'dewbug';
-        const dewbugBin = resolveNativeBin(extension, session.workspaceFolder, config, config.dewbug, binName);
-        try {
-          await fs.access(dewbugBin);
-        } catch {
-          await removeStagedProgram(config.program).catch(() => {});
-          throw new Error(`Dew self-hosted debugger (dewbug) is missing: ${dewbugBin}. Install Dewdrop (https://dewdrop.sh/downloads) or build it with \`just dewbug\`.`);
-        }
-        return new vscode.DebugAdapterExecutable(dewbugBin, [], {
-          cwd: config.cwd || session.workspaceFolder?.uri.fsPath || root,
-        });
-      }
-      const python = config.python || 'python3';
-      const lldb = config.lldb || process.env.LLDB || 'lldb';
-      const args = ['-m', 'debugger.adapter', '--lldb', lldb];
-      const runtime = options(root);
+      const binName = process.platform === 'win32' ? 'dewbug.exe' : 'dewbug';
+      const dewbugBin = resolveNativeBin(extension, session.workspaceFolder, config, config.dewbug, binName);
       try {
-        await fs.access(path.join(root, 'debugger', 'adapter.py'));
-        await execFile(python, [...args, '--check-engine'], { ...runtime, timeout: 10000 });
-      } catch (error) {
+        await fs.access(dewbugBin);
+      } catch {
         await removeStagedProgram(config.program).catch(() => {});
-        throw new Error(`Dew debugger needs its service and matching LLDB Python bindings. ${error.stderr?.trim() || error.message}`);
+        throw new Error(`Dew self-hosted debugger (dewbug) is missing: ${dewbugBin}. Install Dewdrop (https://dewdrop.sh/downloads) or build it with \`just dewbug\`.`);
       }
-      return new vscode.DebugAdapterExecutable(python, args, runtime);
+      return new vscode.DebugAdapterExecutable(dewbugBin, [], {
+        cwd: config.cwd || session.workspaceFolder?.uri.fsPath || root,
+      });
     },
   }));
   extension.subscriptions.push(vscode.debug.onDidTerminateDebugSession((session) => {
@@ -563,27 +604,82 @@ function activate(extension) {
     },
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.debugProject', async (resourceUri) => {
-    const editor = vscode.window.activeTextEditor;
-    const activeFile = (resourceUri && resourceUri.fsPath && /\.(dew|dw)$/i.test(resourceUri.fsPath))
-      ? resourceUri.fsPath
-      : (editor && editor.document.languageId === 'dew' ? editor.document.uri.fsPath : null);
-    const folder = (resourceUri && vscode.workspace.getWorkspaceFolder(resourceUri))
-      || (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
-      || vscode.workspace.workspaceFolders?.[0];
-    const workspaceDir = folder?.uri.fsPath || (activeFile ? path.dirname(activeFile) : null);
-    const proj = discoverProjectForDebug(activeFile, workspaceDir);
+    const { folder, proj } = resolveProjectContext(resourceUri);
     if (!proj || proj.sources.length === 0) {
       vscode.window.showWarningMessage('Open a Dew project folder or .dew file to debug.');
       return;
     }
-    // Save any dirty Dew documents in the project before compiling
-    const sourceSet = new Set(proj.sources.map((p) => path.resolve(p)));
-    for (const doc of vscode.workspace.textDocuments) {
-      if (doc.isDirty && doc.uri.scheme === 'file' && sourceSet.has(path.resolve(doc.uri.fsPath))) {
-        await doc.save();
-      }
-    }
+    await saveProjectFiles(proj.sources);
     await vscode.debug.startDebugging(folder, buildLaunchConfig(proj));
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runProject', async (resourceUri) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to run.');
+      return;
+    }
+    await runDewCliTask(extension, folder, proj, `Run ${proj.name}`, ['run', ...proj.sources], vscode.TaskGroup.Build);
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runProjectRelease', async (resourceUri) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to run in release mode.');
+      return;
+    }
+    await runDewCliTask(
+      extension,
+      folder,
+      proj,
+      `Run ${proj.name} (Release)`,
+      ['run', '--opt=release', ...proj.sources],
+      vscode.TaskGroup.Build,
+    );
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.buildProjectRelease', async (resourceUri) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to build in release mode.');
+      return;
+    }
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    const outPath = path.join(proj.root, 'build', 'release', `${proj.name}${ext}`);
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await runDewCliTask(
+      extension,
+      folder,
+      proj,
+      `Build ${proj.name} (Release)`,
+      ['build', '--opt=release', '-o', outPath, ...proj.sources],
+      vscode.TaskGroup.Build,
+    );
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runTest', async (resourceUri, testName) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to run tests.');
+      return;
+    }
+    const args = ['test'];
+    if (typeof testName === 'string' && testName.length > 0) {
+      args.push('-k', testName);
+    }
+    args.push(...proj.sources);
+    const label = testName ? `Test ${testName}` : `Test ${proj.name}`;
+    await runDewCliTask(extension, folder, proj, label, args, vscode.TaskGroup.Test);
+  }));
+  extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.runBench', async (resourceUri, benchName) => {
+    const { folder, proj } = resolveProjectContext(resourceUri);
+    if (!proj || proj.sources.length === 0) {
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to run benchmarks.');
+      return;
+    }
+    const args = ['bench'];
+    if (typeof benchName === 'string' && benchName.length > 0) {
+      args.push('-k', benchName);
+    }
+    args.push(...proj.sources);
+    const label = benchName ? `Bench ${benchName}` : `Bench ${proj.name}`;
+    await runDewCliTask(extension, folder, proj, label, args, vscode.TaskGroup.Test);
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.selectTask', async (taskId) => {
     const session = vscode.debug.activeDebugSession;

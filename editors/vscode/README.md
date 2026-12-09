@@ -21,8 +21,13 @@ Runs **100% out of the box** for editing, formatting, and whole-project compilat
 
 ## Commands
 
-- **Play button (▶) on `.dew` files** / `Dewdrop: Debug Project` — build and launch native `dewbug` on the current Dew project
-- `Dewdrop: Compile Project (Wasm)` — compile the current Dew project to WebAssembly and report diagnostics (also available in the Play button dropdown)
+- **Play button (▶) on `.dew` files** / `Dewdrop: Debug Project` — build with debug info and launch native `dewbug` on the current Dew project
+- `Dewdrop: Run Project` — run the current Dew project (`dew run`) in a VS Code task terminal (Play button dropdown)
+- `Dewdrop: Run Project (Release)` — run the current Dew project with release optimizations (`dew run --opt=release`)
+- `Dewdrop: Build Project (Release)` — build a release native binary into `build/release/` (`dew build --opt=release`)
+- `Dewdrop: Compile Project (Wasm)` — compile the current Dew project to WebAssembly via bundled `dewdrop.wasm` and report diagnostics
+- `Dewdrop: Run Tests` / **Run Test** CodeLens — run project tests or an individual `test "..."` block (`dew test`)
+- `Dewdrop: Run Benchmarks` / **Run Bench** CodeLens — run project benchmarks or an individual `bench "..."` block (`dew bench`)
 - `Dewdrop: Restart Language Service` — restart the Wasm LSP server
 
 ## License

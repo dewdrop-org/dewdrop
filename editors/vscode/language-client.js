@@ -530,11 +530,19 @@ function activateLanguageClient(extension) {
         return res.map((l) => {
           const lens = new vscode.CodeLens(toVscodeRange(l.range));
           if (l.command) {
-            lens.command = {
-              title: l.command.title,
-              command: l.command.command,
-              arguments: l.command.arguments,
-            };
+            if (l.command.command === 'editor.action.showReferences' && Array.isArray(l.command.arguments) && l.command.arguments.length >= 2) {
+              lens.command = {
+                title: l.command.title,
+                command: 'dewdrop.showReferences',
+                arguments: l.command.arguments,
+              };
+            } else {
+              lens.command = {
+                title: l.command.title,
+                command: l.command.command,
+                arguments: l.command.arguments,
+              };
+            }
           }
           return lens;
         });
@@ -586,6 +594,13 @@ function activateLanguageClient(extension) {
         }
         return edit;
       },
+    }),
+    vscode.commands.registerCommand('dewdrop.showReferences', async (uriStr, pos) => {
+      if (!uriStr || !pos) return;
+      const uri = typeof uriStr === 'string' ? vscode.Uri.parse(uriStr) : uriStr;
+      const position = new vscode.Position(Number(pos.line) || 0, Number(pos.character) || 0);
+      const locations = (await vscode.commands.executeCommand('vscode.executeReferenceProvider', uri, position)) || [];
+      await vscode.commands.executeCommand('editor.action.showReferences', uri, position, locations);
     }),
     vscode.commands.registerCommand('dewdrop.restartLanguageService', async () => {
       await client.restart();
