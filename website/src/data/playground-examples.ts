@@ -96,11 +96,8 @@ fn area_approx(s: Shape) -> U32 {
 }
 
 fn safe_div(a: U32, b: U32) -> Option<U32> {
-    if b == 0 {
-        None
-    } else {
-        Some(a / b)
-    }
+    guard b == 0 return None
+    Some(a / b)
 }
 
 pub fn main() -> U32 {
@@ -126,19 +123,13 @@ pub fn main() -> U32 {
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 recursive fn fib(n: U32) -> U32 {
-    if n <= 1 {
-        n
-    } else {
-        fib(n - 1) + fib(n - 2)
-    }
+    guard n <= 1 return n
+    fib(n - 1) + fib(n - 2)
 }
 
 recursive fn gcd(a: U32, b: U32) -> U32 {
-    if b == 0 {
-        a
-    } else {
-        gcd(b, a % b)
-    }
+    guard b == 0 return a
+    gcd(b, a % b)
 }
 
 pub fn main() -> U32 {
