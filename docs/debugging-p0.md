@@ -1,6 +1,6 @@
 # Debugger toolchain qualification (P0)
 
-This record covers the P0 experiments for [the debugging plan](../dewdrop-debugging-plan.pdf). The baseline is `478e489642388b50833646cffc7394c80cb2ec5a`. The scalar fixture uses the baseline bootstrap's real x86-64 code and a handwritten, fixture-specific DWARF companion. Compiler-produced debug builds and the first usable slice are P1–P2 work.
+This record covers the P0 experiments for [the debugging plan](plans/dewdrop-debugging-plan.pdf). The baseline is `478e489642388b50833646cffc7394c80cb2ec5a`. The scalar fixture uses the baseline bootstrap's real x86-64 code and a handwritten, fixture-specific DWARF companion. Compiler-produced debug builds and the first usable slice are P1–P2 work.
 
 ## Starting point and dependencies
 

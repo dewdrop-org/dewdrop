@@ -60,14 +60,13 @@ For full native executable linking, `dew test`, `dew bench`, `dewpkg`, and nativ
 
 - **Linux / macOS:**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
+  curl -fsSL https://dewdrop.sh/install.sh | sh
   ```
 - **Windows (PowerShell):**
   ```powershell
-  irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+  irm https://dewdrop.sh/install.ps1 | iex
   ```
 
 ## License
 
-Licensed under the [Dewdrop Attribution License 1.0](LICENSE).
-Built with dewdrop. Dewdrop by Joshua Tenner (https://github.com/jtenner/dewdrop).
+Licensed under the [MIT License](LICENSE).

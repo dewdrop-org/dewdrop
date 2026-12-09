@@ -385,7 +385,7 @@ dewpkg: dewlink
     build/dewlink "$tmp/pkg.o" -o "$tmp/dewpkg" --target {{ quote(SELF_HOST_ARCH) }} --os linux --allow-extern libc --host-tls --compiler {{ quote(SELF_HOST_EXE) }} --strip
     mv "$tmp/dewpkg" build/dewpkg
 
-tools: dew dewlink dewfmt dewbug dewtest dewbench dewpkg
+tools: dew dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg
 
 check-dewpkg: dewpkg dewtest
     build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
@@ -556,7 +556,7 @@ dewfmt: dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_fmt.dew
 
 dewdis: self-host
-    {{ quote(PYTHON) }} scripts/build_dis.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/build_dis.py --compiler {{ quote(SELF_HOST_EXE) }} --target linux-{{ quote(SELF_HOST_ARCH) }} --native-only
 
 alias fmt-bin := dewfmt
 
@@ -604,7 +604,7 @@ install: self-host tools
     mkdir -p "$install_dir/build" "$bin_dir"
     cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/dewdrop"
     cp -f {{ quote(SELF_HOST_EXE) }} "$install_dir/build/dewdrop-dew"
-    for tool in dew dewlink dewfmt dewbug dewtest dewbench dewpkg; do
+    for tool in dew dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg; do
         cp -f "build/$tool" "$install_dir/$tool"
         chmod +x "$install_dir/$tool"
     done
@@ -615,7 +615,7 @@ install: self-host tools
     done
     if [[ -f LICENSE ]]; then cp -f LICENSE "$install_dir/LICENSE"; fi
     git rev-parse HEAD > "$install_dir/REVISION" 2>/dev/null || true
-    for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench dewpkg; do
+    for bin in dew dewdrop dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg; do
         ln -sfn "$install_dir/$bin" "$bin_dir/$bin"
     done
     printf 'installed dewdrop (%s) into %s and symlinked into %s\n' "$(git rev-parse --short HEAD 2>/dev/null || echo local)" "$install_dir" "$bin_dir"

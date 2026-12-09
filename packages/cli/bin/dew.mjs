@@ -29,8 +29,8 @@ function printUsage() {
       '  version   Print the installed Dewdrop version\n' +
       '  help      Show this help message\n\n' +
       'For native linking, `dew test`, `dew bench`, and `dewpkg`, install a native release:\n' +
-      '  Linux / macOS: curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh\n' +
-      '  Windows:       irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex\n',
+      '  Linux / macOS: curl -fsSL https://dewdrop.sh/install.sh | sh\n' +
+      '  Windows:       irm https://dewdrop.sh/install.ps1 | iex\n',
   );
 }
 
@@ -200,8 +200,8 @@ async function main() {
       process.stderr.write(
         `dew ${cmd}: requires the native Dewdrop toolchain.\n` +
           'Install native binaries from GitHub Releases:\n' +
-          '  Linux / macOS: curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh\n' +
-          '  Windows:       irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex\n' +
+          '  Linux / macOS: curl -fsSL https://dewdrop.sh/install.sh | sh\n' +
+          '  Windows:       irm https://dewdrop.sh/install.ps1 | iex\n' +
           'Or use `dew compile` / `dewdrop` in @dewlang/cli to emit Wasm or native object files.\n',
       );
       return 2;

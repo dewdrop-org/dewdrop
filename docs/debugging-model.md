@@ -1,6 +1,6 @@
 # Compiler source model (P1)
 
-The [debugging plan](../dewdrop-debugging-plan.pdf) separates compiler source metadata from instruction locations and debugger behavior. P1 prepares the source and retained metadata and checks it before emission. [P2](debugging.md) connects the model to Linux x86-64 source and scalar debug output. The earlier [P0 compatibility probe](debugging-p0.md) uses fixture-specific metadata to test stock LLDB and lldb-dap.
+The [debugging plan](plans/dewdrop-debugging-plan.pdf) separates compiler source metadata from instruction locations and debugger behavior. P1 prepares the source and retained metadata and checks it before emission. [P2](debugging.md) connects the model to Linux x86-64 source and scalar debug output. The earlier [P0 compatibility probe](debugging-p0.md) uses fixture-specific metadata to test stock LLDB and lldb-dap.
 
 ## Build controls
 

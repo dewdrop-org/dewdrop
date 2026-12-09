@@ -2,7 +2,7 @@
 # Dewdrop cross-platform installer for macOS and Linux.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
+#   curl -fsSL https://dewdrop.sh/install.sh | sh
 #
 # Options (pass after `sh -s --` or via environment variables):
 #   -v, --version TAG       Install a specific release tag (default: latest) [DEW_VERSION]
@@ -57,8 +57,8 @@ usage() {
 Dewdrop installer for macOS and Linux
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
-  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh -s -- [OPTIONS]
+  curl -fsSL https://dewdrop.sh/install.sh | sh
+  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- [OPTIONS]
 
 Options:
   -v, --version TAG       Install a specific release tag (default: latest)
@@ -125,7 +125,7 @@ detect_platform() {
         Darwin*) PLATFORM_OS="macos" ;;
         MINGW*|MSYS*|CYGWIN*)
             fail "Detected Windows shell ($os_raw). Use PowerShell instead:
-    irm https://raw.githubusercontent.com/$DEW_REPO/master/scripts/install.ps1 | iex"
+    irm https://dewdrop.sh/install.ps1 | iex"
             ;;
         *) fail "Unsupported operating system: $os_raw" ;;
     esac
@@ -322,7 +322,7 @@ install_archive() {
 
     [ -f "$stage_dir/dewdrop" ] || fail "Archive is missing the 'dewdrop' compiler binary."
     chmod 755 "$stage_dir/dewdrop"
-    for tool in dew dewlink dewfmt dewbug dewtest dewbench dewpkg; do
+    for tool in dew dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg; do
         if [ -f "$stage_dir/$tool" ]; then
             chmod 755 "$stage_dir/$tool"
         fi
@@ -364,9 +364,12 @@ verify_installation() {
     [ -s "$smoke_out" ] || fail "Smoke compilation produced an empty output."
     ok "dewdrop compiled smoke test cleanly"
 
-    if [ -x "$1/dew" ] && command -v python3 >/dev/null 2>&1; then
-        "$1/dew" --help >/dev/null 2>&1 || fail "dew CLI wrapper check failed."
-        ok "dew CLI is ready"
+    if [ -x "$1/dew" ]; then
+        shebang="$(head -c 2 "$1/dew" 2>/dev/null || true)"
+        if [ "$shebang" != "#!" ] || command -v python3 >/dev/null 2>&1; then
+            "$1/dew" --help >/dev/null 2>&1 || fail "dew CLI check failed."
+            ok "dew CLI is ready"
+        fi
     fi
 }
 
@@ -423,7 +426,9 @@ configure_path() {
 
 check_optional_tools() {
     missing=""
-    command -v python3 >/dev/null 2>&1 || missing="${missing} python3"
+    if [ "$PLATFORM_OS" != "linux" ]; then
+        command -v python3 >/dev/null 2>&1 || missing="${missing} python3"
+    fi
     command -v clang >/dev/null 2>&1 || missing="${missing} clang"
     command -v wasmtime >/dev/null 2>&1 || missing="${missing} wasmtime"
     if [ -n "$missing" ]; then
@@ -471,7 +476,7 @@ main() {
         else
             warn "No prebuilt GitHub release asset found for ${PLATFORM} (${DEW_VERSION})."
             info "Build and install straight from source with:"
-            info "  curl -fsSL https://raw.githubusercontent.com/${DEW_REPO}/master/scripts/install.sh | sh -s -- --from-source"
+            info "  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --from-source"
             info "Or install from a local release archive:"
             info "  sh scripts/install.sh --archive path/to/dewdrop-${PLATFORM}.tar.gz"
             exit 1

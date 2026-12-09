@@ -1,7 +1,7 @@
 # Dewdrop cross-platform installer for Windows (PowerShell 5.1 & PowerShell 7+).
 #
 # Usage:
-#   irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+#   irm https://dewdrop.sh/install.ps1 | iex
 #
 # Environment variable overrides (for `irm ... | iex`):
 #   $env:DEW_VERSION = "v0.1.0"
@@ -213,9 +213,9 @@ try {
             Write-Warn "No prebuilt GitHub release asset found for $platform ($Version)."
             Write-Info "To install from a local CI package archive:"
             Write-Info "  `$env:DEW_ARCHIVE = 'C:\path\to\dewdrop-windows-x86_64.zip'"
-            Write-Info "  irm https://raw.githubusercontent.com/$Repo/master/scripts/install.ps1 | iex"
+            Write-Info "  irm https://dewdrop.sh/install.ps1 | iex"
             Write-Info "Or build from source (requires git, goose, just, python, clang/lld):"
-            Write-Info "  `$env:DEW_FROM_SOURCE = '1'; irm https://raw.githubusercontent.com/$Repo/master/scripts/install.ps1 | iex"
+            Write-Info "  `$env:DEW_FROM_SOURCE = '1'; irm https://dewdrop.sh/install.ps1 | iex"
             exit 1
         }
 

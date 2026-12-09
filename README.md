@@ -4,7 +4,7 @@
 
 Dewdrop is a fast, self-hosted systems programming language compiling to static native binaries (`x86_64`, `aarch64`, `riscv64`) and WebAssembly (`wasm32-wasi`, `wasm32-js`) with deterministic region memory and zero garbage collection.
 
-[Website](https://dewdrop.sh) · [Playground](https://dewdrop.sh/playground) · [Docs](docs/README.md) · [Discord](https://discord.gg/8UC9CGxBQg) · [Ko-fi](https://ko-fi.com/jtenner)
+[Website](https://dewdrop.sh) · [Docs](https://docs.dewdrop.sh) · [Playground](https://dewdrop.sh/playground) · [Discord](https://discord.gg/8UC9CGxBQg) · [Ko-fi](https://ko-fi.com/jtenner)
 
 ## Quickstart
 
@@ -36,34 +36,25 @@ pub fn main() -> U32 {
 }
 ```
 
-Compile to native or WebAssembly:
+Build, run, or compile to WebAssembly:
 
 ```sh
-dew compile -Dtarget=x86_64 -o hello.o hello.dew
+dew build -o hello hello.dew && ./hello   # exits with 42
+dew run hello.dew                         # build + run in one step
 dew compile -Dtarget=wasm32-wasi -o hello.wasm hello.dew
 dew test hello.dew
 ```
 
-To build from source, run `just self-host`. See [GETTING_STARTED.md](GETTING_STARTED.md) and [docs/README.md](docs/README.md) for the full guide.
+To build from source, run `just self-host`. See [GETTING_STARTED.md](GETTING_STARTED.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), and [docs/README.md](docs/README.md) for more.
 
 ## License
 
-Dewdrop uses the [Dewdrop Attribution License 1.0](LICENSE), a custom license based on MIT. Commercial products and services built with Dewdrop must display the first credit where users can readily find it, including when Dewdrop is used only during the build. Forks must include the second credit in their top-level README.
+Dewdrop is licensed under the [MIT License](LICENSE).
 
-**Commercial products and services**
-
-```markdown
-[Built with dewdrop.](https://github.com/jtenner/dewdrop)
-
-Dewdrop by Joshua Tenner.
-```
-
-**Fork README**
+If you fork or redistribute the Dewdrop compiler or toolchain, we appreciate (not required) a visible credit linking back to this repository:
 
 ```markdown
-[Forked from dewdrop.](https://github.com/jtenner/dewdrop)
-
-Dewdrop by Joshua Tenner.
+Built on [Dewdrop](https://github.com/jtenner/dewdrop) by Joshua Tenner.
 ```
 
 See [encoder provenance and notices](docs/encoders.md#source-data-and-regeneration) for separately licensed third-party materials.
