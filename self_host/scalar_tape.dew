@@ -1510,6 +1510,363 @@ fn mark_live_value(tape: Words, marks: Words, pending: Words, input: U32) -> U32
     0
 }
 
+fn fact_fill_below_msb(v_in: U64) -> U64 {
+    var v = v_in;
+    v = v | (v >> 1);
+    v = v | (v >> 2);
+    v = v | (v >> 4);
+    v = v | (v >> 8);
+    v = v | (v >> 16);
+    v | (v >> 32)
+}
+
+fn fact_type_max(ty: U32) -> U64 {
+    if ty == TY_BOOL { return 1u64; }
+    if ty == TY_U8 { return 255u64; }
+    if ty == TY_U16 { return 65535u64; }
+    if ty == TY_U32 || ty == TY_I32 { return u32_pair(U32_MAX, 0); }
+    U64_MAX
+}
+
+fn fact_is_int_ty(ty: U32) -> Bool {
+    ty == TY_BOOL || ty == TY_U8 || ty == TY_U16 ||
+        ty == TY_U32 || ty == TY_I32 || ty == TY_U64 || ty == TY_I64
+}
+
+fn fact_store(facts: Words, ri: U32, k0: U64, k1: U64, umin: U64, umax: U64) -> Unit {
+    let b = ri << 3;
+    let hi_zero = fact_fill_below_msb(umax) ^ U64_MAX;
+    let nk0 = k0 | hi_zero;
+    let nmin = if k1 > umin { k1 } else { umin };
+    let kmax = nk0 ^ U64_MAX;
+    let nmax = if kmax < umax { kmax } else { umax };
+    facts[b] = u32_low(nk0);
+    facts[b + 1] = u32_high(nk0);
+    facts[b + 2] = u32_low(k1);
+    facts[b + 3] = u32_high(k1);
+    facts[b + 4] = u32_low(nmin);
+    facts[b + 5] = u32_high(nmin);
+    facts[b + 6] = u32_low(nmax);
+    facts[b + 7] = u32_high(nmax);
+}
+
+fn fact_k0(facts: Words, ri: U32) -> U64 { let b = ri << 3; u32_pair(facts[b], facts[b + 1]) }
+fn fact_k1(facts: Words, ri: U32) -> U64 { let b = ri << 3; u32_pair(facts[b + 2], facts[b + 3]) }
+fn fact_umin(facts: Words, ri: U32) -> U64 { let b = ri << 3; u32_pair(facts[b + 4], facts[b + 5]) }
+fn fact_umax(facts: Words, ri: U32) -> U64 { let b = ri << 3; u32_pair(facts[b + 6], facts[b + 7]) }
+
+fn propagate_tape_facts(tape: Words) -> U32 {
+    let end = tape.length;
+    if end < 21 { return 0; }
+    let n_rows = row_index(end);
+    // Per-row dense facts (stride 8 U32s = 4 U64s): [k0, k1, umin, umax].
+    let f_buf: Array<U32> = [];
+    let facts = &f_buf;
+    append_zero_words(facts, n_rows << 3);
+
+    var folded_branch = 0u32;
+    var rewrote_any = 0u32;
+    var row = 7u32;
+    var ri = 1u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_DEBUG || op == OP_TOMBSTONE {
+            row = row + 7;
+            ri = ri + 1;
+            continue;
+        }
+        let ty = tape[row + 6];
+        let is_wide_ty = ty == TY_U64 || ty == TY_I64;
+        let wmask_ty = if is_wide_ty { U64_MAX } else { u32_pair(U32_MAX, 0) };
+        let norm_producer = op == OP_CONST || op == 15 || op == OP_CALL || op == OP_RUNTIME_CALL ||
+            op == 13 || op == OP_PHI || op == OP_MUTABLE_PHI ||
+            (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U);
+        let tmax = if !fact_is_int_ty(ty) { U64_MAX }
+            else if norm_producer { fact_type_max(ty) }
+            else { wmask_ty };
+        let tzero = tmax ^ U64_MAX;
+        var k0 = tzero;
+        var k1 = 0u64;
+        var umin = 0u64;
+        var umax = tmax;
+
+        if op == OP_CONST && fact_is_int_ty(ty) {
+            let bits = constant_bits_at(tape, row) & tmax;
+            k1 = bits;
+            k0 = bits ^ U64_MAX;
+            umin = bits;
+            umax = bits;
+        } else if op == OP_ALIAS || op == OP_REBRAND {
+            let src = unalias(tape, tape[row + 1]);
+            if src >= 7 && src < row {
+                let si = row_index(src);
+                k0 = fact_k0(facts, si) | tzero;
+                k1 = fact_k1(facts, si) & tmax;
+                umin = fact_umin(facts, si);
+                umax = fact_umax(facts, si);
+                if umax > tmax { umax = tmax; }
+            }
+        } else if op == 15 {
+            k0 = 255u64 ^ U64_MAX;
+            k1 = 0u64;
+            umin = 0u64;
+            umax = 255u64;
+        } else if op == 9 {
+            let src = unalias(tape, tape[row + 1]);
+            if src >= 7 && src < row {
+                let si = row_index(src);
+                let m32 = u32_pair(U32_MAX, 0);
+                k0 = fact_k0(facts, si) | (m32 ^ U64_MAX);
+                k1 = fact_k1(facts, si) & m32;
+                let smax = fact_umax(facts, si);
+                if smax <= m32 { umin = fact_umin(facts, si); umax = smax; }
+            }
+        } else if op == 10 {
+            let src = unalias(tape, tape[row + 1]);
+            if src >= 7 && src < row {
+                let si = row_index(src);
+                let m32 = u32_pair(U32_MAX, 0);
+                k0 = (fact_k0(facts, si) >> 32) | (m32 ^ U64_MAX);
+                k1 = fact_k1(facts, si) >> 32;
+                umin = fact_umin(facts, si) >> 32;
+                umax = fact_umax(facts, si) >> 32;
+            }
+        } else if op == 11 {
+            let lo = unalias(tape, tape[row + 1]);
+            let hi = unalias(tape, tape[row + 2]);
+            if lo >= 7 && lo < row && hi >= 7 && hi < row {
+                let li = row_index(lo);
+                let hi_i = row_index(hi);
+                let m32 = u32_pair(U32_MAX, 0);
+                k0 = (fact_k0(facts, li) & m32) | (fact_k0(facts, hi_i) << 32);
+                k1 = (fact_k1(facts, li) & m32) | (fact_k1(facts, hi_i) << 32);
+                umin = (fact_umin(facts, li) & m32) | (fact_umin(facts, hi_i) << 32);
+                umax = (fact_umax(facts, li) & m32) | (fact_umax(facts, hi_i) << 32);
+            }
+        } else if op == 173 {
+            let src = unalias(tape, tape[row + 1]);
+            if src >= 7 && src < row {
+                let si = row_index(src);
+                let m32 = u32_pair(U32_MAX, 0);
+                k0 = fact_k0(facts, si) | (m32 ^ U64_MAX);
+                k1 = fact_k1(facts, si) & m32;
+                umin = fact_umin(facts, si) & m32;
+                umax = fact_umax(facts, si) & m32;
+            }
+        } else if op == OP_PHI && fact_is_int_ty(ty) {
+            let e1 = tape[row + 1];
+            let e2 = tape[row + 2];
+            var v1 = 0u32;
+            var v2 = 0u32;
+            if e1 != 0 && tape[e1] == OP_EDGE { v1 = unalias(tape, tape[e1 + 1]); }
+            else if e1 != 0 && tape[e1] == OP_SELECT {
+                v1 = unalias(tape, tape[e1 + 1]);
+                v2 = unalias(tape, tape[e1 + 2]);
+            }
+            if v2 == 0 && e2 != 0 && tape[e2] == OP_EDGE { v2 = unalias(tape, tape[e2 + 1]); }
+            if v1 >= 7 && v1 < row && v2 >= 7 && v2 < row {
+                let i1 = row_index(v1);
+                let i2 = row_index(v2);
+                k0 = fact_k0(facts, i1) & fact_k0(facts, i2);
+                k1 = fact_k1(facts, i1) & fact_k1(facts, i2);
+                let mn1 = fact_umin(facts, i1);
+                let mn2 = fact_umin(facts, i2);
+                let mx1 = fact_umax(facts, i1);
+                let mx2 = fact_umax(facts, i2);
+                umin = if mn1 < mn2 { mn1 } else { mn2 };
+                umax = if mx1 > mx2 { mx1 } else { mx2 };
+            }
+        } else if (op >= OP_I32_EQ && op <= OP_I32_GE_U) || (op >= OP_I64_EQ && op <= OP_I64_GE_U) {
+            let l = unalias(tape, tape[row + 1]);
+            let r = unalias(tape, tape[row + 2]);
+            if l >= 7 && l < row && r >= 7 && r < row {
+                let li = row_index(l);
+                let r_i = row_index(r);
+                let ak0 = fact_k0(facts, li); let ak1 = fact_k1(facts, li);
+                let bk0 = fact_k0(facts, r_i); let bk1 = fact_k1(facts, r_i);
+                let amin = fact_umin(facts, li); let amax = fact_umax(facts, li);
+                let bmin = fact_umin(facts, r_i); let bmax = fact_umax(facts, r_i);
+                let wide = op >= OP_I64_EQ;
+                let norm = if wide { op - 11u32 } else { op };
+                let sbit = if wide { 1u64 << 63 } else { u32_pair(U32_SIGN_BIT, 0) };
+                let both_nonneg = ((ak0 & bk0) & sbit) != 0u64;
+                var decided = 0u32;
+                if norm == 70 || norm == 71 {
+                    if ((ak1 & bk0) | (bk1 & ak0)) != 0u64 || amax < bmin || bmax < amin {
+                        decided = if norm == 71 { 2u32 } else { 1u32 };
+                    } else if amin == amax && bmin == bmax && amin == bmin {
+                        decided = if norm == 70 { 2u32 } else { 1u32 };
+                    }
+                } else if norm == 73 || (norm == 72 && both_nonneg) {
+                    if amax < bmin { decided = 2; }
+                    else if amin >= bmax { decided = 1; }
+                } else if norm == 77 || (norm == 76 && both_nonneg) {
+                    if amax <= bmin { decided = 2; }
+                    else if amin > bmax { decided = 1; }
+                } else if norm == 75 || (norm == 74 && both_nonneg) {
+                    if amin > bmax { decided = 2; }
+                    else if amax <= bmin { decided = 1; }
+                } else if norm == 79 || (norm == 78 && both_nonneg) {
+                    if amin >= bmax { decided = 2; }
+                    else if amax < bmin { decided = 1; }
+                }
+                if decided != 0 {
+                    let cv = if decided == 2 { 1u32 } else { 0u32 };
+                    tape[row] = OP_CONST;
+                    tape[row + 1] = cv;
+                    tape[row + 2] = 0;
+                    rewrote_any = 2;
+                    k1 = u32_pair(cv, 0);
+                    k0 = k1 ^ U64_MAX;
+                    umin = k1;
+                    umax = k1;
+                }
+            }
+        } else if ((op >= 106 && op <= 118) || (op >= 124 && op <= 136)) && fact_is_int_ty(ty) {
+            let l = unalias(tape, tape[row + 1]);
+            let r = unalias(tape, tape[row + 2]);
+            if l >= 7 && l < row && r >= 7 && r < row {
+                let li = row_index(l);
+                let r_i = row_index(r);
+                let ak0 = fact_k0(facts, li); let ak1 = fact_k1(facts, li);
+                let bk0 = fact_k0(facts, r_i); let bk1 = fact_k1(facts, r_i);
+                let amin = fact_umin(facts, li); let amax = fact_umax(facts, li);
+                let bmin = fact_umin(facts, r_i); let bmax = fact_umax(facts, r_i);
+                let wide = op >= 124;
+                let norm = if wide { op - 18u32 } else { op };
+                let wmask = if wide { U64_MAX } else { u32_pair(U32_MAX, 0) };
+                var aliased = 0u32;
+                if norm == 113 {
+                    if ((ak0 ^ U64_MAX) & (bk1 ^ U64_MAX) & wmask) == 0u64 && tape[l + 6] == ty {
+                        aliased = l;
+                    } else if ((bk0 ^ U64_MAX) & (ak1 ^ U64_MAX) & wmask) == 0u64 && tape[r + 6] == ty {
+                        aliased = r;
+                    }
+                    k1 = ak1 & bk1;
+                    k0 = ak0 | bk0;
+                    umin = k1;
+                    umax = if amax < bmax { amax } else { bmax };
+                    if (k0 ^ U64_MAX) < umax { umax = k0 ^ U64_MAX; }
+                } else if norm == 114 {
+                    if ((bk0 ^ U64_MAX) & (ak1 ^ U64_MAX) & wmask) == 0u64 && tape[l + 6] == ty {
+                        aliased = l;
+                    } else if ((ak0 ^ U64_MAX) & (bk1 ^ U64_MAX) & wmask) == 0u64 && tape[r + 6] == ty {
+                        aliased = r;
+                    }
+                    k1 = ak1 | bk1;
+                    k0 = ak0 & bk0;
+                    umin = if amin > bmin { amin } else { bmin };
+                    if k1 > umin { umin = k1; }
+                    umax = (k0 ^ U64_MAX) & wmask;
+                    if amax <= wmask - bmax && amax + bmax < umax { umax = amax + bmax; }
+                } else if norm == 115 {
+                    k1 = (ak1 & bk0) | (ak0 & bk1);
+                    k0 = (ak1 & bk1) | (ak0 & bk0);
+                    umin = k1;
+                    umax = (k0 ^ U64_MAX) & wmask;
+                } else if norm == 116 {
+                    if bmin == bmax {
+                        let sh = narrow_shift(ty, bmin);
+                        let sh32 = u32_low(sh);
+                        let wbits = if wide { 64u32 } else { 32u32 };
+                        k1 = (ak1 << sh) & wmask;
+                        let low_z = if sh32 == 0 { 0u64 } else { (1u64 << sh) - 1u64 };
+                        k0 = (ak0 << sh) | low_z | (wmask ^ U64_MAX);
+                        if sh32 == 0 {
+                            umin = amin; umax = amax;
+                        } else if sh32 < wbits && (amax >> u32_pair(wbits - sh32, 0)) == 0u64 {
+                            umin = amin << sh;
+                            umax = amax << sh;
+                        }
+                    }
+                } else if norm == 118 {
+                    if bmin == bmax {
+                        let sh = narrow_shift(ty, bmin);
+                        k1 = (ak1 & wmask) >> sh;
+                        let hi_z = wmask ^ (wmask >> sh);
+                        k0 = ((ak0 & wmask) >> sh) | hi_z | (wmask ^ U64_MAX);
+                        umin = amin >> sh;
+                        umax = amax >> sh;
+                    }
+                } else if norm == 117 {
+                    if bmin == bmax {
+                        let sh = narrow_shift(ty, bmin);
+                        let sbit = if wide { 1u64 << 63 } else { u32_pair(U32_SIGN_BIT, 0) };
+                        let hi_f = wmask ^ (wmask >> sh);
+                        k1 = ((ak1 & wmask) >> sh) | (if (ak1 & sbit) != 0u64 { hi_f } else { 0u64 });
+                        k0 = ((ak0 & wmask) >> sh) | (if (ak0 & sbit) != 0u64 { hi_f } else { 0u64 }) | (wmask ^ U64_MAX);
+                        if (ak0 & sbit) != 0u64 { umin = amin >> sh; umax = amax >> sh; }
+                    }
+                } else if norm == 106 {
+                    if amax <= wmask - bmax {
+                        umin = amin + bmin;
+                        umax = amax + bmax;
+                    }
+                    if ((ak0 ^ U64_MAX) & (bk0 ^ U64_MAX) & wmask) == 0u64 {
+                        k1 = ak1 | bk1;
+                        k0 = ak0 & bk0;
+                    }
+                } else if norm == 107 {
+                    if amin >= bmax {
+                        umin = amin - bmax;
+                        umax = amax - bmin;
+                    }
+                } else if norm == 108 {
+                    if amax <= 65535u64 && bmax <= 65535u64 {
+                        umin = amin * bmin;
+                        umax = amax * bmax;
+                    }
+                } else if norm == 110 {
+                    if bmin == bmax && bmin != 0u64 {
+                        umin = amin / bmin;
+                        umax = amax / bmin;
+                    }
+                } else if norm == 112 {
+                    if bmin == bmax && bmin != 0u64 {
+                        if amax < bmin && tape[l + 6] == ty {
+                            aliased = l;
+                            k0 = ak0; k1 = ak1; umin = amin; umax = amax;
+                        } else {
+                            umin = 0u64;
+                            umax = if amax < bmin - 1u64 { amax } else { bmin - 1u64 };
+                        }
+                    }
+                }
+                if aliased != 0 {
+                    tape[row] = OP_ALIAS;
+                    tape[row + 1] = aliased;
+                    rewrote_any = 2;
+                } else if umin == umax && norm != 109 && norm != 110 && norm != 111 && norm != 112 {
+                    tape[row] = OP_CONST;
+                    tape[row + 1] = u32_low(umin);
+                    tape[row + 2] = u32_high(umin);
+                    rewrote_any = 2;
+                    k1 = umin;
+                    k0 = umin ^ U64_MAX;
+                } else if umin == umax && (norm == 110 || norm == 112) && bmin == bmax && bmin != 0u64 {
+                    tape[row] = OP_CONST;
+                    tape[row + 1] = u32_low(umin);
+                    tape[row + 2] = u32_high(umin);
+                    rewrote_any = 2;
+                    k1 = umin;
+                    k0 = umin ^ U64_MAX;
+                }
+            }
+        } else if op == OP_BRANCH {
+            let cond = unalias(tape, tape[row + 1]);
+            if cond >= 7 && cond < end && tape[cond] == OP_CONST {
+                tape[row + 1] = cond;
+                folded_branch = 1;
+            }
+        }
+        fact_store(facts, ri, k0, k1, umin, umax);
+        row = row + 7;
+        ri = ri + 1;
+    }
+
+    folded_branch | rewrote_any
+}
+
 // Root liveness at observable effects and control. A cycle of unused loop
 // values stays dead, as do unused pattern projections and synthetic copies.
 fn prune_dead_values(tape: Words, result: U32, target: U32, module: Words) -> U32 {
