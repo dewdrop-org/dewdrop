@@ -998,6 +998,39 @@ async function testDewdropWasmCompiler() {
     });
     assert.equal(check.exitCode, 0, `LSP dewdrop/compileCheck failed: ${check.stderr}`);
     assert.ok(check.bytes > 0);
+
+    // 4. Whole-project compileCheck with dew.json + nested src/ subdirectories (including colliding basenames)
+    const projTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-proj-compile-'));
+    try {
+      fs.writeFileSync(path.join(projTmp, 'dew.json'), '{"name":"demo","version":"0.1.0"}\n');
+      fs.mkdirSync(path.join(projTmp, 'src', 'a'), { recursive: true });
+      fs.mkdirSync(path.join(projTmp, 'src', 'b'), { recursive: true });
+      const fileA = path.join(projTmp, 'src', 'a', 'mod.dew');
+      const fileB = path.join(projTmp, 'src', 'b', 'mod.dew');
+      const fileMain = path.join(projTmp, 'src', 'main.dew');
+      fs.writeFileSync(fileA, 'pub fn left_part() -> U32 { 20u32 }\n');
+      fs.writeFileSync(fileB, 'pub fn right_part() -> U32 { 22u32 }\n');
+      fs.writeFileSync(fileMain, 'pub fn main() -> U32 { left_part() + right_part() }\n');
+
+      const byFile = await client.request('dewdrop/compileCheck', {
+        textDocument: { uri: pathToFileURL(fileMain).href },
+        workspaceDir: projTmp,
+        target: 'wasm32-wasi',
+      });
+      assert.equal(byFile.exitCode, 0, `Whole-project compileCheck by file failed: ${byFile.stderr}`);
+      assert.equal(byFile.files.length, 3, `Expected 3 project files, got ${JSON.stringify(byFile.files)}`);
+      assert.ok(byFile.bytes > 0);
+
+      const byWorkspace = await client.request('dewdrop/compileCheck', {
+        workspaceDir: projTmp,
+        target: 'wasm32-wasi',
+      });
+      assert.equal(byWorkspace.exitCode, 0, `Whole-project compileCheck by workspaceDir failed: ${byWorkspace.stderr}`);
+      assert.equal(byWorkspace.files.length, 3, `Expected 3 project files, got ${JSON.stringify(byWorkspace.files)}`);
+    } finally {
+      fs.rmSync(projTmp, { recursive: true, force: true });
+    }
+
     await client.request('shutdown');
     client.notify('exit');
   } finally {

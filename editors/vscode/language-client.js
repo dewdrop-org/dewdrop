@@ -594,29 +594,38 @@ function activateLanguageClient(extension) {
     }),
     vscode.commands.registerCommand('dewdrop.compileWasm', async () => {
       const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document.languageId !== 'dew') {
-        vscode.window.showWarningMessage('Open a Dew source file (.dew) to compile with dewdrop.wasm.');
+      const activeDewUri = editor && editor.document.languageId === 'dew'
+        ? editor.document.uri.toString()
+        : null;
+      const folder = (editor && vscode.workspace.getWorkspaceFolder(editor.document.uri))
+        || vscode.workspace.workspaceFolders?.[0];
+      const workspaceDir = folder?.uri.fsPath || (editor ? path.dirname(editor.document.uri.fsPath) : null);
+      if (!activeDewUri && !workspaceDir) {
+        vscode.window.showWarningMessage('Open a Dew project folder or .dew file to compile with dewdrop.wasm.');
         return;
       }
       try {
         const res = await client.ensureRequest('dewdrop/compileCheck', {
-          textDocument: { uri: editor.document.uri.toString() },
+          ...(activeDewUri ? { textDocument: { uri: activeDewUri } } : {}),
+          ...(workspaceDir ? { workspaceDir } : {}),
           target: 'wasm32-wasi',
         });
         if (!res) {
           vscode.window.showErrorMessage('Dew language service is not running.');
           return;
         }
+        const fileCount = Array.isArray(res.files) ? res.files.length : 1;
+        const fileLabel = fileCount === 1 ? '1 file' : `${fileCount} project files`;
         if (res.exitCode === 0) {
           vscode.window.showInformationMessage(
-            `dewdrop.wasm compiled cleanly (${res.bytes} B Wasm in ${res.elapsedMs} ms).`,
+            `dewdrop.wasm compiled ${fileLabel} cleanly (${res.bytes} B Wasm in ${res.elapsedMs} ms).`,
           );
         } else {
-          output.appendLine(res.stderr || 'dewdrop.wasm compilation failed.');
+          output.appendLine(res.stderr || 'dewdrop.wasm project compilation failed.');
           output.show(true);
           const first = res.diagnostics?.[0];
           vscode.window.showErrorMessage(
-            first ? `dewdrop.wasm: ${first.message} (${first.file}:${first.line + 1}:${first.col + 1})` : 'dewdrop.wasm compilation failed. See Dew Language Service output.',
+            first ? `dewdrop.wasm: ${first.message} (${first.file}:${first.line + 1}:${first.col + 1})` : 'dewdrop.wasm project compilation failed. See Dew Language Service output.',
           );
         }
       } catch (err) {

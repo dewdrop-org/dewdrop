@@ -61,20 +61,69 @@ function nativePlatform() {
   return { host, arch };
 }
 
+function findOnPath(binName) {
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, binName);
+    if (fsSync.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function defaultDewdropInstallDir() {
+  if (process.env.DEW_INSTALL_DIR) return process.env.DEW_INSTALL_DIR;
+  if (process.platform === 'win32') {
+    return path.join(process.env.LOCALAPPDATA || os.homedir(), 'Dewdrop');
+  }
+  return path.join(os.homedir(), '.dewdrop');
+}
+
+function resolveNativeBin(extension, folder, config, explicitPath, binName) {
+  if (explicitPath) {
+    return workspacePath(folder, explicitPath);
+  }
+  const root = checkout(extension, config);
+  const installDir = defaultDewdropInstallDir();
+  const candidates = [
+    findOnPath(binName),
+    path.join(installDir, binName),
+    path.join(root, 'build', binName),
+    path.join(root, binName),
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    if (fsSync.existsSync(cand)) return cand;
+  }
+  return path.join(root, 'build', binName);
+}
+
 function buildCommand(extension, folder, configuration, platform, stagedDirectory) {
   const root = checkout(extension, configuration);
   const { host, arch } = platform;
+  const program = workspacePath(folder, configuration.program);
+  const wasm = program.endsWith('.wasm');
+  const buildDebugScript = path.join(root, 'scripts', 'build_debug.py');
+  if (!fsSync.existsSync(buildDebugScript)) {
+    const dewBinName = host === 'windows' ? 'dew.cmd' : 'dew';
+    const dewBin = resolveNativeBin(extension, folder, configuration, null, dewBinName);
+    const args = ['build', '--debug-info=full', '-o', program];
+    if (wasm) {
+      args.push('-Dtarget=wasm32-wasi');
+    }
+    for (const source of configuration.sources) {
+      args.push(workspacePath(folder, source));
+    }
+    return { python: dewBin, args, runtime: { cwd: folder?.uri.fsPath || process.cwd(), env: { ...process.env } } };
+  }
   const compilerKind = configuration.compilerKind || 'dew';
   const compilerName = (compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew') +
     (host === 'windows' ? '.exe' : '');
   const compiler = configuration.compiler ? workspacePath(folder, configuration.compiler) : path.join(root, 'build', compilerName);
-  const program = workspacePath(folder, configuration.program);
-  const wasm = program.endsWith('.wasm');
   if (wasm && (host !== 'linux' || arch !== 'x86_64')) {
     throw new Error('The Wasmtime debugger requires Linux x86-64.');
   }
   const output = stagedDirectory || (host === 'linux' ? program : `${program}.zip`);
-  const args = [path.join(root, 'scripts', 'build_debug.py'), '--compiler', compiler,
+  const args = [buildDebugScript, '--compiler', compiler,
     '--compiler-kind', compilerKind, '--platform', wasm ? 'wasm32-wasi' : `${host}-${arch}`, '--output', output,
     '--debug-runtime', wasm || configuration.runtimeInspection === false ? 'off' : 'inspect'];
   if (stagedDirectory) {
@@ -369,26 +418,16 @@ function activate(extension) {
       }
       if (!isWasm && backend === 'dewbug') {
         const binName = process.platform === 'win32' ? 'dewbug.exe' : 'dewbug';
-        const defaultBin = path.join(root, 'build', binName);
-        const installedBin = path.join(root, binName);
-        let dewbugBin = config.dewbug ? workspacePath(session.workspaceFolder, config.dewbug) : defaultBin;
+        const dewbugBin = resolveNativeBin(extension, session.workspaceFolder, config, config.dewbug, binName);
         try {
           await fs.access(dewbugBin);
-        } catch (error) {
-          if (!config.dewbug) {
-            try {
-              await fs.access(installedBin);
-              dewbugBin = installedBin;
-            } catch (installedError) {
-              await removeStagedProgram(config.program).catch(() => {});
-              throw new Error(`Dew self-hosted debugger (dewbug) is missing: ${defaultBin}. Build it with \`just dewbug\`.`);
-            }
-          } else {
-            await removeStagedProgram(config.program).catch(() => {});
-            throw new Error(`Dew self-hosted debugger (dewbug) is missing: ${dewbugBin}. Build it with \`just dewbug\`.`);
-          }
+        } catch {
+          await removeStagedProgram(config.program).catch(() => {});
+          throw new Error(`Dew self-hosted debugger (dewbug) is missing: ${dewbugBin}. Install Dewdrop (https://dewdrop.sh/downloads) or build it with \`just dewbug\`.`);
         }
-        return new vscode.DebugAdapterExecutable(dewbugBin, [], { cwd: root });
+        return new vscode.DebugAdapterExecutable(dewbugBin, [], {
+          cwd: config.cwd || session.workspaceFolder?.uri.fsPath || root,
+        });
       }
       const python = config.python || 'python3';
       const lldb = config.lldb || process.env.LLDB || 'lldb';

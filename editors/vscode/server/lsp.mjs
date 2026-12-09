@@ -903,42 +903,146 @@ export function createLanguageService(dew, notify = () => {}) {
       curDir = parent;
     }
 
-    // Sibling discovery for package directories (single readdir withFileTypes avoids N statSync calls)
-    const scanDir = (d) => {
-      try {
-        const entries = fs.readdirSync(d, { withFileTypes: true });
-        const diskFiles = entries
-          .filter((ent) => ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw')))
-          .map((ent) => path.join(d, ent.name))
-          .sort();
-        const limit = Math.min(diskFiles.length, MAX_DISCOVERED_FILES);
-        for (let i = 0; i < limit; i += 1) {
-          addPath(diskFiles[i]);
+    // Sibling / recursive project discovery
+    const SKIP_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
+    const scanDir = (d, recursive = false) => {
+      const collected = [];
+      const walk = (cur) => {
+        if (collected.length > MAX_DISCOVERED_FILES) return;
+        let entries;
+        try {
+          entries = fs.readdirSync(cur, { withFileTypes: true });
+        } catch {
+          return;
         }
-        if (diskFiles.length > MAX_DISCOVERED_FILES && !warnedDirs.has(d)) {
-          warnedDirs.add(d);
-          notify('window/logMessage', {
-            type: 2,
-            message: `Dew LSP: directory ${d} contains ${diskFiles.length} Dew files; truncated sibling discovery to the first ${MAX_DISCOVERED_FILES} files. Add a sources.txt manifest to control package membership.`,
-          });
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const ent of entries) {
+          if (collected.length > MAX_DISCOVERED_FILES) break;
+          if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
+            collected.push(path.join(cur, ent.name));
+          } else if (recursive && ent.isDirectory() && !SKIP_DIRS.has(ent.name)) {
+            walk(path.join(cur, ent.name));
+          }
         }
-      } catch {
-        // Directory may not exist on disk yet
+      };
+      walk(d);
+      const limit = Math.min(collected.length, MAX_DISCOVERED_FILES);
+      for (let i = 0; i < limit; i += 1) {
+        addPath(collected[i]);
+      }
+      if (collected.length > MAX_DISCOVERED_FILES && !warnedDirs.has(d)) {
+        warnedDirs.add(d);
+        notify('window/logMessage', {
+          type: 2,
+          message: `Dew LSP: directory ${d} contains more than ${MAX_DISCOVERED_FILES} Dew files; truncated discovery. Add a sources.txt manifest to control package membership.`,
+        });
       }
     };
-    scanDir(dir);
-    if (packageRoot && packageRoot !== dir) {
-      scanDir(packageRoot);
+    if (packageRoot) {
+      const srcDir = path.join(packageRoot, 'src');
+      if (fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory()) {
+        scanDir(srcDir, true);
+      } else {
+        scanDir(packageRoot, false);
+      }
+      if (dir !== packageRoot && !dir.startsWith(srcDir + path.sep) && dir !== srcDir) {
+        scanDir(dir, false);
+      }
+    } else {
+      scanDir(dir, false);
     }
+    const openScopeDir = packageRoot || dir;
     for (const openUri of openDocs.keys()) {
       const op = uriToFsPath(openUri);
-      if (op && path.dirname(path.resolve(op)) === dir) {
-        addPath(op);
+      if (!op) continue;
+      const resolvedOpen = path.resolve(op);
+      if (packageRoot) {
+        const srcDir = path.join(packageRoot, 'src');
+        const inSrc = fs.existsSync(srcDir) && (resolvedOpen.startsWith(srcDir + path.sep));
+        if (inSrc || path.dirname(resolvedOpen) === openScopeDir) {
+          addPath(resolvedOpen);
+        }
+      } else if (path.dirname(resolvedOpen) === dir) {
+        addPath(resolvedOpen);
       }
     }
     addPath(resolvedTarget);
     dirCache.set(dir, { uris, uriSet: seen, scannedAt: now });
     return uris;
+  }
+
+  function findProjectRootForDir(startDir) {
+    let cur = path.resolve(startDir);
+    while (true) {
+      if (fs.existsSync(path.join(cur, 'dew.json')) || fs.existsSync(path.join(cur, 'sources.txt'))) {
+        return cur;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return path.resolve(startDir);
+  }
+
+  function collectWorkspaceProjectUris(startDir) {
+    const root = findProjectRootForDir(startDir);
+    const uris = [];
+    const seen = new Set();
+    const addPath = (p) => {
+      const u = pathToFileURL(path.resolve(p)).href;
+      if (!seen.has(u)) {
+        seen.add(u);
+        uris.push(u);
+      }
+    };
+    const sourcesTxt = path.join(root, 'sources.txt');
+    if (fs.existsSync(sourcesTxt)) {
+      try {
+        for (const rawLine of fs.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
+          const entry = rawLine.trim();
+          if (!entry || entry.startsWith('#')) continue;
+          const full = path.resolve(root, entry);
+          if (openDocs.has(pathToFileURL(full).href) || fs.existsSync(full)) {
+            addPath(full);
+          }
+        }
+        if (uris.length > 0) return { root, uris };
+      } catch {
+        // fall through to directory scan
+      }
+    }
+    const SKIP_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
+    const srcDir = path.join(root, 'src');
+    const scanRoot = fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory() ? srcDir : root;
+    const recursive = scanRoot === srcDir;
+    const walk = (cur) => {
+      if (uris.length >= MAX_DISCOVERED_FILES) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(cur, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const ent of entries) {
+        if (uris.length >= MAX_DISCOVERED_FILES) break;
+        if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
+          addPath(path.join(cur, ent.name));
+        } else if (recursive && ent.isDirectory() && !SKIP_DIRS.has(ent.name)) {
+          walk(path.join(cur, ent.name));
+        }
+      }
+    };
+    walk(scanRoot);
+    for (const openUri of openDocs.keys()) {
+      const op = uriToFsPath(openUri);
+      if (!op) continue;
+      const resolvedOpen = path.resolve(op);
+      if (recursive ? resolvedOpen.startsWith(scanRoot + path.sep) : path.dirname(resolvedOpen) === scanRoot) {
+        addPath(resolvedOpen);
+      }
+    }
+    return { root, uris };
   }
 
   // Bounded LRU cache keyed by ordered (URI, monotonic open-doc gen | disk mtime+size) tuples.
@@ -3096,22 +3200,48 @@ export function createLanguageService(dew, notify = () => {}) {
         };
       case 'dewdrop/compileCheck': {
         const uri = params?.textDocument?.uri ? normalizeUri(params.textDocument.uri) : null;
+        const workspaceDir = typeof params?.workspaceDir === 'string' && params.workspaceDir
+          ? path.resolve(params.workspaceDir)
+          : (workspaceRootUri ? uriToFsPath(workspaceRootUri) : null);
         const target = params?.target || 'wasm32-wasi';
         const extraArgs = Array.isArray(params?.args) ? params.args : [];
         const virtualFiles = {};
         const fileArgs = [];
-        let preopenDir;
+        let projectRoot;
+        const addVirtualProject = (rootDir, uris, records) => {
+          projectRoot = rootDir;
+          const usedNames = new Set();
+          for (let i = 0; i < uris.length; i += 1) {
+            const fp = uriToFsPath(uris[i]);
+            let rel = fp && rootDir ? path.relative(rootDir, fp).replace(/\\/g, '/') : '';
+            if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+              rel = fp ? path.basename(fp) : `file_${i}.dew`;
+            }
+            let uniqueName = rel;
+            let suffix = 1;
+            while (usedNames.has(uniqueName)) {
+              uniqueName = `ext_${suffix++}/${path.basename(rel)}`;
+            }
+            usedNames.add(uniqueName);
+            const text = records ? records[i].text : getDocRecord(uris[i], Date.now())?.text;
+            if (typeof text === 'string') {
+              virtualFiles[uniqueName] = text;
+              fileArgs.push(uniqueName);
+            }
+          }
+        };
         if (uri) {
           const proj = assembleProject(uri);
           if (proj && proj.uris.length > 0) {
-            const firstPath = uriToFsPath(proj.uris[0]);
-            if (firstPath) preopenDir = path.dirname(firstPath);
-            for (let i = 0; i < proj.uris.length; i += 1) {
-              const fp = uriToFsPath(proj.uris[i]);
-              const name = fp ? path.basename(fp) : `file_${fileArgs.length}.dew`;
-              virtualFiles[name] = proj.records[i].text;
-              fileArgs.push(name);
-            }
+            const anchorFs = uriToFsPath(uri) || uriToFsPath(proj.uris[0]);
+            const rootDir = anchorFs ? findProjectRootForDir(path.dirname(anchorFs)) : workspaceDir;
+            addVirtualProject(rootDir, proj.uris, proj.records);
+          }
+        }
+        if (fileArgs.length === 0 && workspaceDir) {
+          const found = collectWorkspaceProjectUris(workspaceDir);
+          if (found.uris.length > 0) {
+            addVirtualProject(found.root, found.uris, null);
           }
         }
         if (fileArgs.length === 0 && typeof params?.source === 'string') {
@@ -3119,16 +3249,29 @@ export function createLanguageService(dew, notify = () => {}) {
           virtualFiles[name] = params.source;
           fileArgs.push(name);
         }
+        if (fileArgs.length === 0) {
+          return {
+            exitCode: 2,
+            bytes: 0,
+            elapsedMs: 0,
+            stderr: 'No Dew source files found in the current project or workspace.',
+            diagnostics: [],
+            files: [],
+            projectRoot: projectRoot || workspaceDir || null,
+          };
+        }
         return compileWithWasm({
           args: [`-Dtarget=${target}`, ...extraArgs, ...fileArgs],
           files: virtualFiles,
-          preopenDir,
+          preopenDir: projectRoot || workspaceDir || undefined,
         }).then((res) => ({
           exitCode: res.exitCode,
           bytes: res.artifact.length,
           elapsedMs: Number(res.elapsedMs.toFixed(2)),
           stderr: res.stderr,
           diagnostics: res.diagnostics,
+          files: fileArgs,
+          projectRoot: projectRoot || workspaceDir || null,
         }));
       }
       default:

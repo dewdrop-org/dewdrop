@@ -33,7 +33,6 @@ EXT_STATIC_FILES = (
     "extension.js",
     "language-client.js",
     "language-configuration.json",
-    "scripts/stage-wasm.mjs",
 )
 
 EXT_GLOB_DIRS = (
