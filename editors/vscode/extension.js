@@ -129,27 +129,70 @@ function discoverProjectForDebug(activeFile, workspaceDir) {
   return { root, name: path.basename(root), sources };
 }
 
-function launchTemplate(folder) {
-  const editor = vscode.window.activeTextEditor;
-  const activeFile = editor?.document.languageId === 'dew' ? editor.document.uri.fsPath : null;
-  const workspaceDir = folder?.uri.fsPath || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || null;
-  const proj = discoverProjectForDebug(activeFile, workspaceDir);
+function buildLaunchConfig(extension, folder, proj) {
+  const useNative = hasNativeDebuggerSetup(extension, folder);
   if (proj && proj.sources.length > 0) {
+    if (useNative) {
+      const ext = process.platform === 'win32' ? '.exe' : '';
+      return {
+        name: `Debug ${proj.name} (dewbug)`,
+        type: 'dewdrop',
+        request: 'launch',
+        debuggerBackend: 'dewbug',
+        build: true,
+        sources: proj.sources,
+        program: path.join(proj.root, 'build', 'debug', `${proj.name}${ext}`),
+        cwd: proj.root,
+        runtimeInspection: true,
+        stopOnEntry: false,
+      };
+    }
     return {
-      name: `Debug ${proj.name} (Wasm)`, type: 'dewdrop', request: 'launch', build: true,
+      name: `Debug ${proj.name} (Wasm)`,
+      type: 'dewdrop',
+      request: 'launch',
       debuggerBackend: 'wasm',
+      build: true,
       sources: proj.sources,
       program: path.join(proj.root, 'build', 'debug', `${proj.name}.wasm`),
       cwd: proj.root,
       stopOnEntry: true,
     };
   }
+  if (useNative) {
+    const ext = process.platform === 'win32' ? '.exe' : '';
+    return {
+      name: 'Debug Dew (dewbug)',
+      type: 'dewdrop',
+      request: 'launch',
+      debuggerBackend: 'dewbug',
+      build: true,
+      sources: ['${file}'],
+      program: `\${workspaceFolder}/build/debug/dewapp${ext}`,
+      cwd: '${workspaceFolder}',
+      runtimeInspection: true,
+      stopOnEntry: false,
+    };
+  }
   return {
-    name: 'Debug Dew (Wasm)', type: 'dewdrop', request: 'launch', build: true,
+    name: 'Debug Dew (Wasm)',
+    type: 'dewdrop',
+    request: 'launch',
     debuggerBackend: 'wasm',
-    sources: ['${file}'], program: '${workspaceFolder}/build/debug/dewapp.wasm',
-    cwd: '${workspaceFolder}', stopOnEntry: true,
+    build: true,
+    sources: ['${file}'],
+    program: '${workspaceFolder}/build/debug/dewapp.wasm',
+    cwd: '${workspaceFolder}',
+    stopOnEntry: true,
   };
+}
+
+function launchTemplate(extension, folder) {
+  const editor = vscode.window.activeTextEditor;
+  const activeFile = editor?.document.languageId === 'dew' ? editor.document.uri.fsPath : null;
+  const workspaceDir = folder?.uri.fsPath || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || null;
+  const proj = discoverProjectForDebug(activeFile, workspaceDir);
+  return buildLaunchConfig(extension, folder, proj);
 }
 
 function checkout(extension, configuration) {
@@ -196,7 +239,7 @@ function resolveNativeBin(extension, folder, config, explicitPath, binName) {
   if (explicitPath) {
     return workspacePath(folder, explicitPath);
   }
-  const root = checkout(extension, config);
+  const root = checkout(extension, config || {});
   const installDir = defaultDewdropInstallDir();
   const candidates = [
     findOnPath(binName),
@@ -210,16 +253,59 @@ function resolveNativeBin(extension, folder, config, explicitPath, binName) {
   return path.join(root, 'build', binName);
 }
 
+function findExistingNativeBin(extension, folder, config, explicitPath, binName) {
+  const resolved = resolveNativeBin(extension, folder, config, explicitPath, binName);
+  return resolved && fsSync.existsSync(resolved) ? resolved : null;
+}
+
+function findNativeDewBin(extension, folder, config) {
+  const names = process.platform === 'win32' ? ['dew.exe', 'dew.cmd'] : ['dew'];
+  for (const name of names) {
+    const found = findExistingNativeBin(extension, folder, config, null, name);
+    if (found) return found;
+  }
+  return null;
+}
+
+function resolveCheckoutBuildDebug(extension, folder, config) {
+  const cfg = config || {};
+  const root = checkout(extension, cfg);
+  const buildDebugScript = path.join(root, 'scripts', 'build_debug.py');
+  if (!fsSync.existsSync(buildDebugScript)) return null;
+  const compilerKind = cfg.compilerKind || 'dew';
+  const compilerName = (compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew') +
+    (process.platform === 'win32' ? '.exe' : '');
+  const compiler = cfg.compiler ? workspacePath(folder, cfg.compiler) : path.join(root, 'build', compilerName);
+  if (!fsSync.existsSync(compiler)) return null;
+  return { root, buildDebugScript, compilerKind, compiler };
+}
+
+function hasNativeDebuggerSetup(extension, folder, config = {}) {
+  const envBackend = process.env.DEWDROP_DEBUGGER_BACKEND;
+  if (envBackend === 'wasm') return false;
+  let host;
+  try {
+    ({ host } = nativePlatform());
+  } catch {
+    return false;
+  }
+  const dewbugName = host === 'windows' ? 'dewbug.exe' : 'dewbug';
+  const dewbugBin = findExistingNativeBin(extension, folder, config, config.dewbug, dewbugName);
+  if (!dewbugBin) return false;
+  return Boolean(resolveCheckoutBuildDebug(extension, folder, config) || findNativeDewBin(extension, folder, config));
+}
+
 function buildCommand(extension, folder, configuration, platform, stagedDirectory) {
-  const root = checkout(extension, configuration);
   const { host, arch } = platform;
   const program = workspacePath(folder, configuration.program);
   const wasm = program.endsWith('.wasm');
-  const buildDebugScript = path.join(root, 'scripts', 'build_debug.py');
-  if (!fsSync.existsSync(buildDebugScript)) {
-    const dewBinName = host === 'windows' ? 'dew.cmd' : 'dew';
-    const dewBin = resolveNativeBin(extension, folder, configuration, null, dewBinName);
-    const args = ['build', '--debug-info=full', '-o', program];
+  const checkoutBuild = resolveCheckoutBuildDebug(extension, folder, configuration);
+  if (!checkoutBuild) {
+    const dewBin = findNativeDewBin(extension, folder, configuration);
+    if (!dewBin) {
+      throw new Error('Native Dew compiler (`dew`) not found. Install Dewdrop (https://dewdrop.sh/downloads) or build with `just self-host`.');
+    }
+    const args = ['build', '--opt=debug', '--debug-info=full', '-o', program];
     if (wasm) {
       args.push('-Dtarget=wasm32-wasi');
     }
@@ -228,10 +314,7 @@ function buildCommand(extension, folder, configuration, platform, stagedDirector
     }
     return { python: dewBin, args, runtime: { cwd: folder?.uri.fsPath || process.cwd(), env: { ...process.env } } };
   }
-  const compilerKind = configuration.compilerKind || 'dew';
-  const compilerName = (compilerKind === 'bootstrap' ? 'dewdrop' : 'dewdrop-dew') +
-    (host === 'windows' ? '.exe' : '');
-  const compiler = configuration.compiler ? workspacePath(folder, configuration.compiler) : path.join(root, 'build', compilerName);
+  const { root, buildDebugScript, compilerKind, compiler } = checkoutBuild;
   if (wasm && (host !== 'linux' || arch !== 'x86_64')) {
     throw new Error('The Wasmtime debugger requires Linux x86-64.');
   }
@@ -439,7 +522,7 @@ function activate(extension) {
   extension.subscriptions.push(vscode.debug.registerDebugConfigurationProvider('dewdrop', {
     resolveDebugConfiguration(folder, config) {
       if (!config.type && vscode.window.activeTextEditor?.document.languageId === 'dew') {
-        return launchTemplate(folder);
+        return launchTemplate(extension, folder);
       }
       return config;
     },
@@ -479,7 +562,9 @@ function activate(extension) {
             const { host } = nativePlatform();
             const name = path.basename(config.program);
             const title = `Build ${name}`;
-            if (host === 'linux') {
+            const useCheckoutStaging = host !== 'linux' && Boolean(resolveCheckoutBuildDebug(extension, folder, config));
+            if (!useCheckoutStaging) {
+              await fs.mkdir(path.dirname(config.program), { recursive: true });
               await executeBuild(buildTask(extension, folder, config, title));
             } else {
               config.cwd ||= folder?.uri.fsPath || process.cwd();
@@ -509,7 +594,7 @@ function activate(extension) {
     async createDebugAdapterDescriptor(session) {
       const config = session.configuration;
       const root = checkout(extension, config);
-      const backend = config.debuggerBackend || process.env.DEWDROP_DEBUGGER_BACKEND || (isWasmDebuggerConfig(config) ? 'wasm' : 'python');
+      const backend = config.debuggerBackend || process.env.DEWDROP_DEBUGGER_BACKEND || (isWasmDebuggerConfig(config) ? 'wasm' : 'dewbug');
       const isWasm = typeof config.program === 'string' && config.program.endsWith('.wasm');
       if (backend === 'wasm') {
         const dewbugAdapter = path.join(extension.extensionPath, 'server', 'dewbug-wasm.mjs');
@@ -583,7 +668,7 @@ function activate(extension) {
     const workspaceDir = folder?.uri.fsPath || (activeFile ? path.dirname(activeFile) : null);
     const proj = discoverProjectForDebug(activeFile, workspaceDir);
     if (!proj || proj.sources.length === 0) {
-      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to debug with dewbug.wasm.');
+      vscode.window.showWarningMessage('Open a Dew project folder or .dew file to debug.');
       return;
     }
     // Save any dirty Dew documents in the project before compiling
@@ -593,17 +678,7 @@ function activate(extension) {
         await doc.save();
       }
     }
-    await vscode.debug.startDebugging(folder, {
-      name: `Debug ${proj.name} (Wasm)`,
-      type: 'dewdrop',
-      request: 'launch',
-      debuggerBackend: 'wasm',
-      build: true,
-      sources: proj.sources,
-      program: path.join(proj.root, 'build', 'debug', `${proj.name}.wasm`),
-      cwd: proj.root,
-      stopOnEntry: true,
-    });
+    await vscode.debug.startDebugging(folder, buildLaunchConfig(extension, folder, proj));
   }));
   extension.subscriptions.push(vscode.commands.registerCommand('dewdrop.selectTask', async (taskId) => {
     const session = vscode.debug.activeDebugSession;

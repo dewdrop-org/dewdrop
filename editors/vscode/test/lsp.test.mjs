@@ -1121,9 +1121,11 @@ async function testDewbugWasmDebugger() {
       assert.equal(launchResp.success, true, `dewbug-wasm launch failed: ${launchResp.message}`);
       assert.ok(fs.existsSync(wasmOut), 'dewbug-wasm must emit compiled .wasm binary');
 
-      send('setBreakpoints', { source: { path: srcPath }, breakpoints: [{ line: 2 }] });
+      send('setBreakpoints', { source: { path: srcPath }, breakpoints: [{ line: 2 }, { line: 3 }] });
       const bpResp = await waitFor((m) => m.command === 'setBreakpoints');
       assert.equal(bpResp.body.breakpoints[0].verified, true);
+      assert.equal(bpResp.body.breakpoints[1].verified, false);
+      assert.match(bpResp.body.breakpoints[1].message || '', /native dewbug/i);
 
       send('configurationDone');
       const stopped = await waitFor((m) => m.event === 'stopped');

@@ -830,6 +830,49 @@ export class DewbugWasmSession {
     };
     this.state = 1;
     this.emitResponse(req, true);
+    this.reverifyBreakpoints();
+  }
+
+  verifyBreakpoint(srcPath, line) {
+    if (this.elfBytes && srcPath) {
+      const pcs = this.dewbug.dewbug_elf_line_to_pcs(this.elfBytes, path.basename(srcPath), line);
+      const verified = pcs.length > 0;
+      return {
+        verified,
+        message: verified ? undefined : 'No executable PC mapped to this line in DWARF .debug_line',
+      };
+    }
+    const entryPath = this.currentFrame?.path ? path.resolve(this.currentFrame.path) : '';
+    const entryLine = this.currentFrame?.line || 1;
+    const verified = Boolean(entryPath && srcPath === entryPath && line === entryLine);
+    return {
+      verified,
+      message: verified
+        ? undefined
+        : 'Mid-function breakpoints require native dewbug (install Dewdrop from https://dewdrop.sh/downloads and use debuggerBackend: "dewbug").',
+    };
+  }
+
+  reverifyBreakpoints() {
+    for (const [srcPath, list] of this.breakpoints.entries()) {
+      for (const bp of list) {
+        const check = this.verifyBreakpoint(srcPath, bp.line);
+        if (check.verified !== bp.verified || check.message !== bp.message) {
+          bp.verified = check.verified;
+          bp.message = check.message;
+          this.emitEvent('breakpoint', {
+            reason: 'changed',
+            breakpoint: {
+              id: bp.id,
+              line: bp.line,
+              verified: bp.verified,
+              ...(bp.source ? { source: bp.source } : {}),
+              ...(bp.message ? { message: bp.message } : {}),
+            },
+          });
+        }
+      }
+    }
   }
 
   onSetBreakpoints(req) {
@@ -842,13 +885,7 @@ export class DewbugWasmSession {
     const list = [];
     for (const bp of requested) {
       const line = Math.max(1, Number(bp.line) || 1);
-      let verified = true;
-      let message;
-      if (this.elfBytes && srcPath) {
-        const pcs = this.dewbug.dewbug_elf_line_to_pcs(this.elfBytes, path.basename(srcPath), line);
-        verified = pcs.length > 0;
-        if (!verified) message = 'No executable PC mapped to this line in DWARF .debug_line';
-      }
+      const { verified, message } = this.verifyBreakpoint(srcPath, line);
       const record = {
         id: this.nextBpId++,
         line,

@@ -16,13 +16,13 @@ Runs **100% out of the box** via bundled WebAssembly (`dew-language.wasm`, `dewd
   - Rename, Quick-Fix Code Actions, CodeLens, Inlay Hints, Folding & Selection Ranges
 - **Formatting (`dew fmt`)** powered by the Dew-compiled Wasm formatter.
 - **Whole-project Wasm compilation (`Dewdrop: Compile Project (Wasm)`):** compiles your entire Dew project (including unsaved editor buffers) using bundled `dewdrop.wasm`.
-- **Integrated DAP debugger:**
-  - `wasm` *(default)* — zero-dependency bundled `dewbug.wasm` + `dewdrop.wasm`
-  - `dewbug` — native self-hosted `dewbug` binary (auto-discovered on `PATH` or `~/.dewdrop/dewbug`) with **Dew Tasks** view for `spawn`/`join` inspection
+- **Integrated DAP debugger (native-first with Wasm fallback):**
+  - Clicking **Play (▶)** on any `.dew` file or pressing **`F5`** automatically uses native **`dewbug`** (auto-discovered on `PATH` or `~/.dewdrop/dewbug`) when Dewdrop is installed—giving you full in-editor line breakpoints, stepping, locals/registers, and the **Dew Tasks** view for `spawn`/`join` inspection.
+  - When no native toolchain is installed, it falls back seamlessly to bundled zero-dependency **`dewbug.wasm` + `dewdrop.wasm`** (entry-line inspection, expression evaluation, and Wasm execution).
 
 ## Commands
 
-- **Play button (▶) on `.dew` files** / `Dewdrop: Debug Project (Wasm)` — compile and launch the bundled Wasm debugger on the current Dew project
+- **Play button (▶) on `.dew` files** / `Dewdrop: Debug Project` — compile and debug the current Dew project (auto-selects native `dewbug` with full breakpoints when installed, or bundled `dewbug.wasm` otherwise)
 - `Dewdrop: Compile Project (Wasm)` — compile the current Dew project to WebAssembly and report diagnostics (also available in the Play button dropdown)
 - `Dewdrop: Restart Language Service` — restart the Wasm LSP server
 
