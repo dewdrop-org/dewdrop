@@ -109,10 +109,11 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
         close(fd);
         return -17;
     }
-    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-#ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
-    SSL_CTX_set_options(ctx, SSL_OP_IGNORE_UNEXPECTED_EOF);
-#endif
+    if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1) {
+        SSL_CTX_free(ctx);
+        close(fd);
+        return -17;
+    }
 
     int insecure = (req->flags & 2u) != 0;
     if (insecure) {
@@ -155,20 +156,48 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
 
     int is_ip = is_ip_literal(host);
     if (!is_ip) {
-        SSL_set_tlsext_host_name(ssl, host);
+        if (SSL_set_tlsext_host_name(ssl, host) != 1) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close(fd);
+            return -17;
+        }
     }
     if (!insecure) {
         X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+        if (!param) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close(fd);
+            return -17;
+        }
         if (is_ip) {
-            X509_VERIFY_PARAM_set1_ip_asc(param, host);
+            if (X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1) {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                close(fd);
+                return -17;
+            }
         } else {
             X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-            X509_VERIFY_PARAM_set1_host(param, host, req->host_len);
+            if (X509_VERIFY_PARAM_set1_host(param, host, req->host_len) != 1) {
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                close(fd);
+                return -17;
+            }
         }
     }
 
-    SSL_set_fd(ssl, fd);
+    if (SSL_set_fd(ssl, fd) != 1) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        close(fd);
+        return -17;
+    }
+    ERR_clear_error();
     if (SSL_connect(ssl) != 1) {
+        ERR_clear_error();
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         close(fd);
@@ -194,12 +223,29 @@ int32_t dd_tls_prov_read(uint64_t handle, uint64_t out_addr, uint32_t count) {
     DewTlsConn *conn = (DewTlsConn *)(uintptr_t)handle;
     if (!conn || !conn->ssl) return -12;
     if (count == 0) return 0;
-    int got = SSL_read(conn->ssl, (void *)(uintptr_t)out_addr, (int)count);
+    int req = count > 2147483647u ? 2147483647 : (int)count;
+    ERR_clear_error();
+    errno = 0;
+    int got = SSL_read(conn->ssl, (void *)(uintptr_t)out_addr, req);
     if (got > 0) return (int32_t)got;
     int err = SSL_get_error(conn->ssl, got);
     if (err == SSL_ERROR_ZERO_RETURN) return 0;
-    if (err == SSL_ERROR_SYSCALL && errno == 0) return 0;
-    if (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) return -4;
+    if (err == SSL_ERROR_SYSCALL) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return -4;
+        if (errno == 0) return -5; /* UnexpectedEof: truncated without TLS close_notify */
+        return -17;
+    }
+    if (err == SSL_ERROR_SSL) {
+        unsigned long ssl_err = ERR_peek_error();
+        ERR_clear_error();
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+        if (ERR_GET_REASON(ssl_err) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+            return -5; /* UnexpectedEof: truncated without TLS close_notify */
+        }
+#else
+        (void)ssl_err;
+#endif
+    }
     return -17;
 }
 
@@ -207,16 +253,22 @@ int32_t dd_tls_prov_write(uint64_t handle, uint64_t in_addr, uint32_t count) {
     DewTlsConn *conn = (DewTlsConn *)(uintptr_t)handle;
     if (!conn || !conn->ssl) return -12;
     if (count == 0) return 0;
-    int wrote = SSL_write(conn->ssl, (const void *)(uintptr_t)in_addr, (int)count);
+    int req = count > 2147483647u ? 2147483647 : (int)count;
+    ERR_clear_error();
+    errno = 0;
+    int wrote = SSL_write(conn->ssl, (const void *)(uintptr_t)in_addr, req);
     if (wrote > 0) return (int32_t)wrote;
     int err = SSL_get_error(conn->ssl, wrote);
     if (err == SSL_ERROR_SYSCALL && errno == EPIPE) return -7;
+    if (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) return -4;
+    ERR_clear_error();
     return -17;
 }
 
 int32_t dd_tls_prov_shutdown(uint64_t handle) {
     DewTlsConn *conn = (DewTlsConn *)(uintptr_t)handle;
     if (!conn || !conn->ssl) return -12;
+    ERR_clear_error();
     int rc = SSL_shutdown(conn->ssl);
     return rc >= 0 ? 0 : -17;
 }

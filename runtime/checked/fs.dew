@@ -1,37 +1,142 @@
 // Checked generational filesystem handle table and synchronous FS exports.
-// Each row in fs_table() is 32 bytes (64 slots total, handles 1..63 + generation):
+// Slot 0 of fs_table() is reserved for table metadata (fs_table() + 0 = table lock)
+// and handle 0 is the CWD capability sentinel.
+// Each row 1..63 in fs_table() is 32 bytes (handles 1..63 + generation):
 //   [0..4)   fd         (platform fd / WASI descriptor resource)
 //   [4..8)   kind       (1=File, 2=Dir, 3=DirIter)
 //   [8..12)  flags      (bit0=read, bit1=write, bit2=preopen/no-close)
 //   [12..16) aux0       (DirIter cursor / cookie low / WASI2 stream handle)
-//   [16..20) aux1       (DirIter valid bytes / cookie high)
-//   [20..24) aux2       (DirIter scratch page low word)
+//   [16..20) aux1       (DirIter valid bytes / cookie high / scratch page low word)
+//   [20..24) aux2       (DirIter scratch page high word)
 //   [24..28) generation
-//   [28..32) occupied   (0=free, 1=live)
-// Handle 0 is reserved as the CWD capability sentinel.
+//   [28..32) meta       (bits 0..1: 0=free, 1=reserving, 2=live, 3=closing;
+//                        bit 2: iter_busy; bits 3..31: active in_use count)
 
 fn fs_row(index: U32) -> Address { fs_table() + (u32_pair(index, 0) << 5) }
 
-fn fs_lookup(handle: U32, expected_kind: U32) -> Address {
+#feature(tasks_enabled == "true")
+fn fs_table_lock() -> Unit { task_lock(fs_table()); }
+
+#feature(tasks_enabled != "true")
+fn fs_table_lock() -> Unit {}
+
+#feature(tasks_enabled == "true")
+fn fs_table_unlock() -> Unit { task_unlock(fs_table()); }
+
+#feature(tasks_enabled != "true")
+fn fs_table_unlock() -> Unit {}
+
+#feature(tasks_enabled == "true")
+fn fs_store_meta(row: Address, meta: U32) -> Unit { store_release(row + 28, meta); }
+
+#feature(tasks_enabled != "true")
+fn fs_store_meta(row: Address, meta: U32) -> Unit { raw_store32(row + 28, meta); }
+
+#feature(tasks_enabled == "true")
+fn fs_wait_meta(row: Address, expected: U32) -> Unit { task_wait(row + 28, expected); }
+
+#feature(tasks_enabled != "true")
+fn fs_wait_meta(row: Address, expected: U32) -> Unit { let _ = row; let _ = expected; }
+
+#feature(tasks_enabled == "true")
+fn fs_wake_meta(row: Address) -> Unit { task_wake(row + 28, true); }
+
+#feature(tasks_enabled != "true")
+fn fs_wake_meta(row: Address) -> Unit { let _ = row; }
+
+fn fs_acquire(handle: U32, expected_kind: U32) -> Address {
     if handle == 0 { return 0; }
     let index = handle & 63;
+    if index == 0 { return 0; }
+    fs_table_lock();
     let row = fs_row(index);
-    if raw_load32(row + 28) == 0 || raw_load32(row + 24) != (handle >> 6) { return 0; }
-    if expected_kind != 0 && raw_load32(row + 4) != expected_kind { return 0; }
+    let meta = raw_load32(row + 28);
+    if (meta & 3) != 2 || raw_load32(row + 24) != (handle >> 6) {
+        fs_table_unlock();
+        return 0;
+    }
+    if expected_kind != 0 && raw_load32(row + 4) != expected_kind {
+        fs_table_unlock();
+        return 0;
+    }
+    if meta >= 4294967288u32 {
+        fs_table_unlock();
+        return 0;
+    }
+    fs_store_meta(row, meta + 8);
+    fs_table_unlock();
     row
 }
 
-fn fs_alloc_slot() -> U32 {
+fn fs_release(row: Address) -> Unit {
+    fs_table_lock();
+    let meta = raw_load32(row + 28) - 8;
+    fs_store_meta(row, meta);
+    let wake = (meta & 3) == 3 && (meta >> 3) == 0;
+    fs_table_unlock();
+    if wake { fs_wake_meta(row); }
+}
+
+fn fs_acquire_iter(handle: U32) -> Address {
+    if handle == 0 { return 0; }
+    let index = handle & 63;
+    if index == 0 { return 0; }
+    fs_table_lock();
+    let row = fs_row(index);
+    while true {
+        let meta = raw_load32(row + 28);
+        if (meta & 3) != 2 || raw_load32(row + 24) != (handle >> 6) || raw_load32(row + 4) != 3 {
+            fs_table_unlock();
+            return 0;
+        }
+        if (meta & 4) == 0 {
+            if meta >= 4294967288u32 {
+                fs_table_unlock();
+                return 0;
+            }
+            fs_store_meta(row, (meta + 8) | 4);
+            fs_table_unlock();
+            return row;
+        }
+        fs_table_unlock();
+        fs_wait_meta(row, meta);
+        fs_table_lock();
+    }
+    0
+}
+
+fn fs_release_iter(row: Address) -> Unit {
+    fs_table_lock();
+    let meta = (raw_load32(row + 28) - 8) & 4294967291u32;
+    fs_store_meta(row, meta);
+    fs_table_unlock();
+    fs_wake_meta(row);
+}
+
+fn fs_reserve_slot() -> U32 {
+    fs_table_lock();
     var index = 1u32; // Keep index 0 unused so handle 0 is unambiguously CWD/invalid.
     while index < 64 {
         let row = fs_row(index);
-        if raw_load32(row + 28) == 0 && raw_load32(row + 24) < 67108863 { return index; }
+        if raw_load32(row + 28) == 0 && raw_load32(row + 24) < 67108863 {
+            fs_store_meta(row, 1); // reserving
+            fs_table_unlock();
+            return index;
+        }
         index = index + 1;
     }
+    fs_table_unlock();
     64
 }
 
+fn fs_abort_slot(index: U32) -> Unit {
+    fs_table_lock();
+    fs_store_meta(fs_row(index), 0);
+    fs_table_unlock();
+}
+
 fn fs_install(index: U32, fd: U32, kind: U32, flags: U32) -> U32 {
+    fs_table_lock();
     let row = fs_row(index);
     let generation = raw_load32(row + 24) + 1;
     raw_store32(row, fd);
@@ -41,15 +146,9 @@ fn fs_install(index: U32, fd: U32, kind: U32, flags: U32) -> U32 {
     raw_store32(row + 16, 0);
     raw_store32(row + 20, 0);
     raw_store32(row + 24, generation);
-    raw_store32(row + 28, 1);
+    fs_store_meta(row, 2); // live, iter_busy=0, in_use=0
+    fs_table_unlock();
     (generation << 6) | index
-}
-
-fn fs_resolve_dir_fd(dir_handle: U32) -> U32 {
-    if dir_handle == 0 { return fs_plat_cwd_fd(); }
-    let row = fs_lookup(dir_handle, 2);
-    if row == 0 { return 4294967295u32; }
-    raw_load32(row)
 }
 
 fn fs_copy_path_from_slot(slot: Address, out: Address) -> U32 {
@@ -73,20 +172,36 @@ fn fs_copy_path_from_slot(slot: Address, out: Address) -> U32 {
 // Bridges for runtime/checked/streams.dew
 fn stream_fs_read(handle: U32, out: Address, count: U32) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    if (raw_load32(row + 8) & 1) == 0 { return -2; }
-    if count == 0 { return 0; }
-    fs_plat_read(raw_load32(row), out, count)
+    if (raw_load32(row + 8) & 1) == 0 {
+        fs_release(row);
+        return -2;
+    }
+    if count == 0 {
+        fs_release(row);
+        return 0;
+    }
+    let res = fs_plat_read(raw_load32(row), out, count);
+    fs_release(row);
+    res
 }
 
 fn stream_fs_write(handle: U32, input: Address, count: U32) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    if (raw_load32(row + 8) & 2) == 0 { return -2; }
-    if count == 0 { return 0; }
-    fs_plat_write(raw_load32(row), input, count)
+    if (raw_load32(row + 8) & 2) == 0 {
+        fs_release(row);
+        return -2;
+    }
+    if count == 0 {
+        fs_release(row);
+        return 0;
+    }
+    let res = fs_plat_write(raw_load32(row), input, count);
+    fs_release(row);
+    res
 }
 
 fn stream_stdio_read(fd: U32, out: Address, count: U32) -> I32 {
@@ -107,21 +222,36 @@ fn stream_stdio_write(fd: U32, input: Address, count: U32) -> I32 {
 
 export fn ds_fs_preopen(index: U32) -> U32 {
     if !fs_supported() { return 0; }
+    let slot_idx = fs_reserve_slot();
+    if slot_idx == 64 { return 0; }
     let fd = fs_plat_preopen(index);
-    if fd == 4294967295u32 { return 0; }
-    let slot = fs_alloc_slot();
-    if slot == 64 { return 0; }
-    fs_install(slot, fd, 2, 5) // readable + preopen (do not close underlying preopen fd)
+    if fd == 4294967295u32 {
+        fs_abort_slot(slot_idx);
+        return 0;
+    }
+    fs_install(slot_idx, fd, 2, 5) // readable + preopen (do not close underlying preopen fd)
 }
 
 export fn ds_fs_open_file(dir_handle: U32, path_ref: U64, flags: U32) -> I64 {
     if !fs_supported() { return -18i64; }
-    let dir_fd = fs_resolve_dir_fd(dir_handle);
-    if dir_fd == 4294967295u32 { return -6i64; }
-    let slot_idx = fs_alloc_slot();
-    if slot_idx == 64 { return -8i64; }
+    var dir_row = 0u64;
+    var dir_fd = fs_plat_cwd_fd();
+    if dir_handle != 0 {
+        dir_row = fs_acquire(dir_handle, 2);
+        if dir_row == 0 { return -6i64; }
+        dir_fd = raw_load32(dir_row);
+    }
+    let slot_idx = fs_reserve_slot();
+    if slot_idx == 64 {
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8i64;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8i64; }
+    if page == 0 {
+        fs_abort_slot(slot_idx);
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8i64;
+    }
     let path_len = fs_copy_path_from_slot(borrowed_slot(path_ref), page);
     var res = -6i64;
     if path_len != 4294967295u32 {
@@ -129,6 +259,7 @@ export fn ds_fs_open_file(dir_handle: U32, path_ref: U64, flags: U32) -> I64 {
         raw_store32(out_fd, 4294967295u32);
         let status = fs_plat_open_file(dir_fd, page, path_len, flags, out_fd);
         if status < 0 {
+            fs_abort_slot(slot_idx);
             res = i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0));
         } else {
             let fd = raw_load32(out_fd);
@@ -136,19 +267,34 @@ export fn ds_fs_open_file(dir_handle: U32, path_ref: U64, flags: U32) -> I64 {
             let handle = fs_install(slot_idx, fd, 1, rw);
             res = i64_from_bits(u32_pair(handle, 0));
         }
+    } else {
+        fs_abort_slot(slot_idx);
     }
     checked_release_scratch(page, 65536, 0);
+    if dir_row != 0 { fs_release(dir_row); }
     res
 }
 
 export fn ds_fs_open_dir(dir_handle: U32, path_ref: U64) -> I64 {
     if !fs_supported() { return -18i64; }
-    let dir_fd = fs_resolve_dir_fd(dir_handle);
-    if dir_fd == 4294967295u32 { return -6i64; }
-    let slot_idx = fs_alloc_slot();
-    if slot_idx == 64 { return -8i64; }
+    var dir_row = 0u64;
+    var dir_fd = fs_plat_cwd_fd();
+    if dir_handle != 0 {
+        dir_row = fs_acquire(dir_handle, 2);
+        if dir_row == 0 { return -6i64; }
+        dir_fd = raw_load32(dir_row);
+    }
+    let slot_idx = fs_reserve_slot();
+    if slot_idx == 64 {
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8i64;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8i64; }
+    if page == 0 {
+        fs_abort_slot(slot_idx);
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8i64;
+    }
     let path_len = fs_copy_path_from_slot(borrowed_slot(path_ref), page);
     var res = -6i64;
     if path_len != 4294967295u32 {
@@ -156,38 +302,74 @@ export fn ds_fs_open_dir(dir_handle: U32, path_ref: U64) -> I64 {
         raw_store32(out_fd, 4294967295u32);
         let status = fs_plat_open_dir(dir_fd, page, path_len, out_fd);
         if status < 0 {
+            fs_abort_slot(slot_idx);
             res = i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0));
         } else {
             let handle = fs_install(slot_idx, raw_load32(out_fd), 2, 1);
             res = i64_from_bits(u32_pair(handle, 0));
         }
+    } else {
+        fs_abort_slot(slot_idx);
     }
     checked_release_scratch(page, 65536, 0);
+    if dir_row != 0 { fs_release(dir_row); }
     res
 }
 
 export fn ds_fs_close(handle: U32) -> I32 {
     if !fs_supported() { return -18; }
     if handle == 0 { return 0; } // closing CWD sentinel is a safe no-op
-    let row = fs_lookup(handle, 0);
-    if row == 0 { return -6; }
+    let index = handle & 63;
+    if index == 0 { return -6; }
+    fs_table_lock();
+    let row = fs_row(index);
+    var meta = raw_load32(row + 28);
+    if (meta & 3) != 2 || raw_load32(row + 24) != (handle >> 6) {
+        fs_table_unlock();
+        return -6;
+    }
+    meta = (meta & 4294967292u32) | 3; // closing
+    fs_store_meta(row, meta);
+    while (meta >> 3) != 0 {
+        fs_table_unlock();
+        fs_wait_meta(row, meta);
+        fs_table_lock();
+        meta = raw_load32(row + 28);
+    }
     let kind = raw_load32(row + 4);
     let flags = raw_load32(row + 8);
     let fd = raw_load32(row);
-    raw_store32(row + 28, 0);
-    if kind == 3 { return fs_plat_readdir_close(row); }
-    if (flags & 4) != 0 { return 0; } // preopen descriptor stays owned by host
-    fs_plat_close(fd)
+    fs_table_unlock();
+    var res = 0i32;
+    if kind == 3 {
+        res = fs_plat_readdir_close(row);
+    } else if (flags & 4) == 0 {
+        res = fs_plat_close(fd);
+    }
+    fs_table_lock();
+    fs_store_meta(row, 0); // free
+    fs_table_unlock();
+    fs_wake_meta(row);
+    res
 }
 
 export fn ds_fs_read(handle: U32, out_ref: U64, max_bytes: U32) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    if (raw_load32(row + 8) & 1) == 0 { return -2; }
-    if max_bytes == 0 { return 0; }
+    if (raw_load32(row + 8) & 1) == 0 {
+        fs_release(row);
+        return -2;
+    }
+    if max_bytes == 0 {
+        fs_release(row);
+        return 0;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        fs_release(row);
+        return -8;
+    }
     let chunk = if max_bytes < 16384 { max_bytes } else { 16384u32 };
     let got = fs_plat_read(raw_load32(row), page, chunk);
     var res = got;
@@ -196,36 +378,56 @@ export fn ds_fs_read(handle: U32, out_ref: U64, max_bytes: U32) -> I32 {
         if !net_append_to_slot(borrowed_slot(out_ref), page, count) { res = -8; }
     }
     checked_release_scratch(page, 65536, 0);
+    fs_release(row);
     res
 }
 
 export fn ds_fs_write(handle: U32, data_ref: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    if (raw_load32(row + 8) & 2) == 0 { return -2; }
+    if (raw_load32(row + 8) & 2) == 0 {
+        fs_release(row);
+        return -2;
+    }
     let slot = borrowed_slot(data_ref);
     let count = raw_load32(slot);
-    if count == 0 { return 0; }
+    if count == 0 {
+        fs_release(row);
+        return 0;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        fs_release(row);
+        return -8;
+    }
     let chunk = if count < 16384 { count } else { 16384u32 };
     net_pack_bytes(slot, 0, page, chunk);
     let wrote = fs_plat_write(raw_load32(row), page, chunk);
     checked_release_scratch(page, 65536, 0);
+    fs_release(row);
     wrote
 }
 
 export fn ds_fs_write_all(handle: U32, data_ref: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    if (raw_load32(row + 8) & 2) == 0 { return -2; }
+    if (raw_load32(row + 8) & 2) == 0 {
+        fs_release(row);
+        return -2;
+    }
     let slot = borrowed_slot(data_ref);
     let total = raw_load32(slot);
-    if total == 0 { return 0; }
+    if total == 0 {
+        fs_release(row);
+        return 0;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        fs_release(row);
+        return -8;
+    }
     let fd = raw_load32(row);
     var at = 0u32;
     var status = 0i32;
@@ -242,17 +444,27 @@ export fn ds_fs_write_all(handle: U32, data_ref: U64) -> I32 {
         at = at + chunk;
     }
     checked_release_scratch(page, 65536, 0);
+    fs_release(row);
     status
 }
 
 export fn ds_fs_pread(handle: U32, out_ref: U64, max_bytes: U32, file_offset: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    if (raw_load32(row + 8) & 1) == 0 { return -2; }
-    if max_bytes == 0 { return 0; }
+    if (raw_load32(row + 8) & 1) == 0 {
+        fs_release(row);
+        return -2;
+    }
+    if max_bytes == 0 {
+        fs_release(row);
+        return 0;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        fs_release(row);
+        return -8;
+    }
     let chunk = if max_bytes < 16384 { max_bytes } else { 16384u32 };
     let got = fs_plat_pread(raw_load32(row), page, chunk, file_offset);
     var res = got;
@@ -260,49 +472,69 @@ export fn ds_fs_pread(handle: U32, out_ref: U64, max_bytes: U32, file_offset: U6
         if !net_append_to_slot(borrowed_slot(out_ref), page, i32_bits(got)) { res = -8; }
     }
     checked_release_scratch(page, 65536, 0);
+    fs_release(row);
     res
 }
 
 export fn ds_fs_pwrite(handle: U32, data_ref: U64, file_offset: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    if (raw_load32(row + 8) & 2) == 0 { return -2; }
+    if (raw_load32(row + 8) & 2) == 0 {
+        fs_release(row);
+        return -2;
+    }
     let slot = borrowed_slot(data_ref);
     let count = raw_load32(slot);
-    if count == 0 { return 0; }
+    if count == 0 {
+        fs_release(row);
+        return 0;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        fs_release(row);
+        return -8;
+    }
     let chunk = if count < 16384 { count } else { 16384u32 };
     net_pack_bytes(slot, 0, page, chunk);
     let wrote = fs_plat_pwrite(raw_load32(row), page, chunk, file_offset);
     checked_release_scratch(page, 65536, 0);
+    fs_release(row);
     wrote
 }
 
 export fn ds_fs_seek(handle: U32, file_offset: I64, whence: U32, out_ref: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
     let out_slot = borrowed_slot(out_ref);
     if raw_load32(out_slot) < 2 { grow_slot(out_slot, 2); raw_store32(out_slot, 2); }
     let pos_addr = raw_load64(out_slot + 16);
-    fs_plat_seek(raw_load32(row), file_offset, whence, pos_addr)
+    let res = fs_plat_seek(raw_load32(row), file_offset, whence, pos_addr);
+    fs_release(row);
+    res
 }
 
 export fn ds_fs_set_len(handle: U32, new_size: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    if (raw_load32(row + 8) & 2) == 0 { return -2; }
-    fs_plat_set_len(raw_load32(row), new_size)
+    if (raw_load32(row + 8) & 2) == 0 {
+        fs_release(row);
+        return -2;
+    }
+    let res = fs_plat_set_len(raw_load32(row), new_size);
+    fs_release(row);
+    res
 }
 
 export fn ds_fs_sync(handle: U32, data_only: Bool) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 1);
+    let row = fs_acquire(handle, 1);
     if row == 0 { return -6; }
-    fs_plat_sync(raw_load32(row), data_only)
+    let res = fs_plat_sync(raw_load32(row), data_only);
+    fs_release(row);
+    res
 }
 
 fn fs_write_stat_to_u64_array(out_ref: U64, stat_buf: Address) -> Unit {
@@ -318,23 +550,35 @@ fn fs_write_stat_to_u64_array(out_ref: U64, stat_buf: Address) -> Unit {
 
 export fn ds_fs_stat_fd(handle: U32, out_ref: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let row = fs_lookup(handle, 0);
+    let row = fs_acquire(handle, 0);
     if row == 0 { return -6; }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        fs_release(row);
+        return -8;
+    }
     memset(page, 0, 32);
     let status = fs_plat_stat_fd(raw_load32(row), page);
     if status == 0 { fs_write_stat_to_u64_array(out_ref, page); }
     checked_release_scratch(page, 65536, 0);
+    fs_release(row);
     status
 }
 
 export fn ds_fs_stat_path(dir_handle: U32, path_ref: U64, out_ref: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let dir_fd = fs_resolve_dir_fd(dir_handle);
-    if dir_fd == 4294967295u32 { return -6; }
+    var dir_row = 0u64;
+    var dir_fd = fs_plat_cwd_fd();
+    if dir_handle != 0 {
+        dir_row = fs_acquire(dir_handle, 2);
+        if dir_row == 0 { return -6; }
+        dir_fd = raw_load32(dir_row);
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8;
+    }
     let path_len = fs_copy_path_from_slot(borrowed_slot(path_ref), page);
     var status = -6i32;
     if path_len != 4294967295u32 {
@@ -343,56 +587,107 @@ export fn ds_fs_stat_path(dir_handle: U32, path_ref: U64, out_ref: U64) -> I32 {
         if status == 0 { fs_write_stat_to_u64_array(out_ref, page + 4096); }
     }
     checked_release_scratch(page, 65536, 0);
+    if dir_row != 0 { fs_release(dir_row); }
     status
 }
 
 export fn ds_fs_mkdir(dir_handle: U32, path_ref: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let dir_fd = fs_resolve_dir_fd(dir_handle);
-    if dir_fd == 4294967295u32 { return -6; }
+    var dir_row = 0u64;
+    var dir_fd = fs_plat_cwd_fd();
+    if dir_handle != 0 {
+        dir_row = fs_acquire(dir_handle, 2);
+        if dir_row == 0 { return -6; }
+        dir_fd = raw_load32(dir_row);
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8;
+    }
     let path_len = fs_copy_path_from_slot(borrowed_slot(path_ref), page);
     let status = if path_len == 4294967295u32 { -6i32 } else { fs_plat_mkdir(dir_fd, page, path_len) };
     checked_release_scratch(page, 65536, 0);
+    if dir_row != 0 { fs_release(dir_row); }
     status
 }
 
 export fn ds_fs_unlink(dir_handle: U32, path_ref: U64, is_dir: Bool) -> I32 {
     if !fs_supported() { return -18; }
-    let dir_fd = fs_resolve_dir_fd(dir_handle);
-    if dir_fd == 4294967295u32 { return -6; }
+    var dir_row = 0u64;
+    var dir_fd = fs_plat_cwd_fd();
+    if dir_handle != 0 {
+        dir_row = fs_acquire(dir_handle, 2);
+        if dir_row == 0 { return -6; }
+        dir_fd = raw_load32(dir_row);
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8;
+    }
     let path_len = fs_copy_path_from_slot(borrowed_slot(path_ref), page);
     let status = if path_len == 4294967295u32 { -6i32 } else { fs_plat_unlink(dir_fd, page, path_len, is_dir) };
     checked_release_scratch(page, 65536, 0);
+    if dir_row != 0 { fs_release(dir_row); }
     status
 }
 
 export fn ds_fs_rename(old_dir: U32, old_path: U64, new_dir: U32, new_path: U64) -> I32 {
     if !fs_supported() { return -18; }
-    let old_fd = fs_resolve_dir_fd(old_dir);
-    let new_fd = fs_resolve_dir_fd(new_dir);
-    if old_fd == 4294967295u32 || new_fd == 4294967295u32 { return -6; }
+    var old_row = 0u64;
+    var old_fd = fs_plat_cwd_fd();
+    if old_dir != 0 {
+        old_row = fs_acquire(old_dir, 2);
+        if old_row == 0 { return -6; }
+        old_fd = raw_load32(old_row);
+    }
+    var new_row = 0u64;
+    var new_fd = fs_plat_cwd_fd();
+    if new_dir != 0 {
+        new_row = fs_acquire(new_dir, 2);
+        if new_row == 0 {
+            if old_row != 0 { fs_release(old_row); }
+            return -6;
+        }
+        new_fd = raw_load32(new_row);
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8; }
+    if page == 0 {
+        if new_row != 0 { fs_release(new_row); }
+        if old_row != 0 { fs_release(old_row); }
+        return -8;
+    }
     let old_len = fs_copy_path_from_slot(borrowed_slot(old_path), page);
     let new_len = fs_copy_path_from_slot(borrowed_slot(new_path), page + 4096);
     let status = if old_len == 4294967295u32 || new_len == 4294967295u32 { -6i32 }
         else { fs_plat_rename(old_fd, page, old_len, new_fd, page + 4096, new_len) };
     checked_release_scratch(page, 65536, 0);
+    if new_row != 0 { fs_release(new_row); }
+    if old_row != 0 { fs_release(old_row); }
     status
 }
 
 export fn ds_fs_readdir_open(dir_handle: U32, path_ref: U64) -> I64 {
     if !fs_supported() { return -18i64; }
-    let dir_fd = fs_resolve_dir_fd(dir_handle);
-    if dir_fd == 4294967295u32 { return -6i64; }
-    let slot_idx = fs_alloc_slot();
-    if slot_idx == 64 { return -8i64; }
+    var dir_row = 0u64;
+    var dir_fd = fs_plat_cwd_fd();
+    if dir_handle != 0 {
+        dir_row = fs_acquire(dir_handle, 2);
+        if dir_row == 0 { return -6i64; }
+        dir_fd = raw_load32(dir_row);
+    }
+    let slot_idx = fs_reserve_slot();
+    if slot_idx == 64 {
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8i64;
+    }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8i64; }
+    if page == 0 {
+        fs_abort_slot(slot_idx);
+        if dir_row != 0 { fs_release(dir_row); }
+        return -8i64;
+    }
     let path_len = fs_copy_path_from_slot(borrowed_slot(path_ref), page);
     var res = -6i64;
     if path_len != 4294967295u32 {
@@ -400,13 +695,17 @@ export fn ds_fs_readdir_open(dir_handle: U32, path_ref: U64) -> I64 {
         raw_store32(out_fd, 4294967295u32);
         let status = fs_plat_open_dir(dir_fd, page, path_len, out_fd);
         if status < 0 {
+            fs_abort_slot(slot_idx);
             res = i64_from_bits(0u64 - u32_pair(0u32 - i32_bits(status), 0));
         } else {
             let handle = fs_install(slot_idx, raw_load32(out_fd), 3, 1);
             res = i64_from_bits(u32_pair(handle, 0));
         }
+    } else {
+        fs_abort_slot(slot_idx);
     }
     checked_release_scratch(page, 65536, 0);
+    if dir_row != 0 { fs_release(dir_row); }
     res
 }
 
@@ -414,10 +713,13 @@ export fn ds_fs_readdir_open(dir_handle: U32, path_ref: U64) -> I64 {
 // positive = ((kind << 32) | name_len) with name bytes appended to name_out.
 export fn ds_fs_readdir_next(handle: U32, name_out: U64) -> I64 {
     if !fs_supported() { return -18i64; }
-    let row = fs_lookup(handle, 3);
+    let row = fs_acquire_iter(handle);
     if row == 0 { return -6i64; }
     let page = checked_take_scratch(65536);
-    if page == 0 { return -8i64; }
+    if page == 0 {
+        fs_release_iter(row);
+        return -8i64;
+    }
     raw_store32(page + 4096, 4);
     let got = fs_plat_readdir(row, page, page + 4096);
     var res = 0i64;
@@ -433,5 +735,6 @@ export fn ds_fs_readdir_next(handle: U32, name_out: U64) -> I64 {
         }
     }
     checked_release_scratch(page, 65536, 0);
+    fs_release_iter(row);
     res
 }
