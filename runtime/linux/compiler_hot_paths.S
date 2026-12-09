@@ -259,12 +259,20 @@ fast_entry ds_compiler_clean_tape
     push %rdi
     push %rbx
     push %rbp
+    push %r12
     xor %ebx, %ebx                /* head = 0 */
     xor %ebp, %ebp                /* tail = 0 */
+    mov %ecx, %r12d               /* remaining step budget = end */
 .Lclean_edge_walk:
-    lea 6(%rsi), %r10d
-    cmp %ecx, %r10d
+    test %r12d, %r12d
+    jz .Lclean_edge_abort
+    dec %r12d
+    cmp %ecx, %esi
     jae .Lclean_edge_abort
+    mov %ecx, %r10d
+    sub %esi, %r10d
+    cmp $6, %r10d
+    jbe .Lclean_edge_abort
     lea (%r8,%rsi,4), %r10        /* mptr */
     mov 24(%r10), %edi            /* phi */
     cmp %ecx, %edi
@@ -290,11 +298,14 @@ fast_entry ds_compiler_clean_tape
     jnz .Lclean_edge_walk
     mov %ebx, 12(%rax)
     mov %ebp, 20(%rax)
+    pop %r12
     pop %rbp
     pop %rbx
     pop %rdi
     jmp .Lclean_next
 .Lclean_edge_abort:
+    movl $-1, 12(%rax)
+    pop %r12
     pop %rbp
     pop %rbx
     pop %rdi
@@ -306,16 +317,24 @@ fast_entry ds_compiler_clean_tape
     push %rdi
     push %rbx
     push %rbp
+    push %r12
     xor %ebx, %ebx                /* head = 0 */
     xor %ebp, %ebp                /* tail = 0 */
+    mov %ecx, %r12d               /* remaining step budget = end */
 .Lclean_mphi_walk:
-    lea 6(%rsi), %r10d
-    cmp %ecx, %r10d
-    jae .Lclean_edge_abort
+    test %r12d, %r12d
+    jz .Lclean_mphi_abort
+    dec %r12d
+    cmp %ecx, %esi
+    jae .Lclean_mphi_abort
+    mov %ecx, %r10d
+    sub %esi, %r10d
+    cmp $6, %r10d
+    jbe .Lclean_mphi_abort
     lea (%r8,%rsi,4), %r10        /* mptr */
     mov 16(%r10), %edi            /* edge */
     cmp %ecx, %edi
-    jae .Lclean_edge_abort
+    jae .Lclean_mphi_abort
     mov 20(%r10), %edi            /* next */
     push %rdi
     mov 16(%r10), %edi            /* edge */
@@ -335,10 +354,18 @@ fast_entry ds_compiler_clean_tape
     test %esi, %esi
     jnz .Lclean_mphi_walk
     mov %ebx, 4(%rax)
+    pop %r12
     pop %rbp
     pop %rbx
     pop %rdi
     jmp .Lclean_next
+.Lclean_mphi_abort:
+    movl $-1, 4(%rax)
+    pop %r12
+    pop %rbp
+    pop %rbx
+    pop %rdi
+    jmp .Lslow_ds_compiler_clean_tape
 slow_tail ds_compiler_clean_tape
 
 .p2align 4
