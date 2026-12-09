@@ -989,7 +989,6 @@ async function testDewdropWasmCompiler() {
     const status = await client.request('dewdrop/wasmStatus', {});
     assert.equal(status.languageService, true);
     assert.ok(status.compilerWasm && status.compilerWasm.endsWith('dewdrop.wasm'));
-    assert.ok(status.dewbugWasm && status.dewbugWasm.endsWith('dewbug.mjs'));
 
     const check = await client.request('dewdrop/compileCheck', {
       source: 'pub fn main() -> U32 { 7u32 * 6u32 }\n',
@@ -1038,137 +1037,6 @@ async function testDewdropWasmCompiler() {
   }
 }
 
-async function testDewbugWasmDebugger() {
-  const { loadDewbugWasm, encodeEvalEnv, formatEvalResult } = await import('../server/dewbug-wasm.mjs');
-  const { api } = await loadDewbugWasm();
-
-  // 1. Direct dewbug.wasm API verification: in_tape_reter, hit filter, FNV-1a, DAP frame parser
-  const { envNames, envMeta } = encodeEvalEnv([
-    { name: 'x', kind: 4, value: 19n },
-    { name: 'y', kind: 4, value: 23n },
-  ]);
-  const ev = formatEvalResult(api.dewbug_eval_expr('x + y', envNames, envMeta));
-  assert.equal(ev.ok, true);
-  assert.equal(ev.result, '42');
-  assert.equal(ev.type, 'U32');
-
-  const badEv = formatEvalResult(api.dewbug_eval_expr('x + 1u64', envNames, envMeta));
-  assert.equal(badEv.ok, false);
-  assert.equal(badEv.code, 9); // no implicit promotions
-
-  assert.equal(api.dewbug_hit_filter('>= 3', 2), 0);
-  assert.equal(api.dewbug_hit_filter('>= 3', 3), 1);
-
-  const fp = api.dewbug_fnv1a64(new TextEncoder().encode('hello'));
-  assert.equal(fp.length, 2);
-
-  const frameBytes = new TextEncoder().encode('Content-Length: 2\r\n\r\n{}');
-  const parsed = api.dewbug_dap_parse_frame(frameBytes, 0);
-  assert.equal(parsed.status, 0);
-  assert.equal(parsed.content_len, 2);
-
-  // 2. End-to-end stdio DAP session via `dewbug-wasm.mjs` + `dewdrop.wasm`
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dewbug-wasm-test-'));
-  try {
-    const srcPath = path.join(tmpDir, 'prog.dew');
-    const wasmOut = path.join(tmpDir, 'prog.wasm');
-    fs.writeFileSync(srcPath, 'pub fn main() -> U32 {\n    let answer: U32 = 21u32;\n    answer * 2u32\n}\n');
-
-    const dapScript = path.resolve(REPO_ROOT, 'editors/vscode/server/dewbug-wasm.mjs');
-    const child = spawn(process.execPath, [dapScript], { stdio: ['pipe', 'pipe', 'pipe'] });
-    const msgs = [];
-    const waiters = [];
-    let buf = Buffer.alloc(0);
-    child.stdout.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
-      while (true) {
-        const idx = buf.indexOf('\r\n\r\n');
-        if (idx < 0) break;
-        const hdr = buf.subarray(0, idx).toString('ascii');
-        const m = /Content-Length:\s*(\d+)/i.exec(hdr);
-        if (!m) break;
-        const len = Number(m[1]);
-        if (buf.length < idx + 4 + len) break;
-        const msg = JSON.parse(buf.subarray(idx + 4, idx + 4 + len).toString('utf8'));
-        buf = buf.subarray(idx + 4 + len);
-        msgs.push(msg);
-        for (let i = waiters.length - 1; i >= 0; i--) {
-          if (waiters[i].pred(msg)) waiters.splice(i, 1)[0].res(msg);
-        }
-      }
-    });
-    const waitFor = (pred) => {
-      const hit = msgs.find(pred);
-      if (hit) return Promise.resolve(hit);
-      return new Promise((res, rej) => {
-        const timer = setTimeout(() => rej(new Error('DAP timeout')), 10000);
-        waiters.push({ pred, res: (m) => { clearTimeout(timer); res(m); } });
-      });
-    };
-    let seq = 1;
-    const send = (command, args = {}) => {
-      const payload = Buffer.from(JSON.stringify({ seq: seq++, type: 'request', command, arguments: args }));
-      child.stdin.write(`Content-Length: ${payload.length}\r\n\r\n`);
-      child.stdin.write(payload);
-    };
-
-    try {
-      send('initialize', { adapterID: 'dewdrop' });
-      await waitFor((m) => m.event === 'initialized');
-
-      send('launch', { program: wasmOut, sources: [srcPath], build: true, stopOnEntry: true, cwd: tmpDir });
-      const launchResp = await waitFor((m) => m.command === 'launch');
-      assert.equal(launchResp.success, true, `dewbug-wasm launch failed: ${launchResp.message}`);
-      assert.ok(fs.existsSync(wasmOut), 'dewbug-wasm must emit compiled .wasm binary');
-
-      send('setBreakpoints', { source: { path: srcPath }, breakpoints: [{ line: 2 }, { line: 3 }] });
-      const bpResp = await waitFor((m) => m.command === 'setBreakpoints');
-      assert.equal(bpResp.body.breakpoints[0].verified, true);
-      assert.equal(bpResp.body.breakpoints[1].verified, false);
-      assert.match(bpResp.body.breakpoints[1].message || '', /native dewbug/i);
-
-      send('configurationDone');
-      const stopped = await waitFor((m) => m.event === 'stopped');
-      assert.equal(stopped.body.reason, 'entry');
-
-      send('stackTrace', { threadId: 1 });
-      const st = await waitFor((m) => m.command === 'stackTrace');
-      assert.equal(st.body.stackFrames[0].name, 'main');
-      assert.equal(st.body.stackFrames[0].line, 2);
-
-      send('scopes', { frameId: 1 });
-      const scopes = await waitFor((m) => m.command === 'scopes');
-      assert.ok(scopes.body.scopes.length >= 2);
-
-      send('variables', { variablesReference: 1 });
-      const vars = await waitFor((m) => m.command === 'variables');
-      assert.ok(vars.body.variables.some((v) => v.name === 'answer' && v.value === '21'));
-
-      send('evaluate', { expression: 'answer * 2u32 + 1u32', frameId: 1 });
-      const evalResp = await waitFor((m) => m.command === 'evaluate');
-      assert.equal(evalResp.success, true);
-      assert.equal(evalResp.body.result, '43');
-      assert.equal(evalResp.body.type, 'U32');
-
-      send('dewdrop/tasks', {});
-      const tasksResp = await waitFor((m) => m.command === 'dewdrop/tasks');
-      assert.equal(tasksResp.success, true);
-      assert.ok(tasksResp.body.tasks.length === 1);
-
-      send('continue', { threadId: 1 });
-      const exited = await waitFor((m) => m.event === 'exited');
-      assert.equal(exited.body.exitCode, 42);
-
-      send('disconnect');
-      await new Promise((r) => child.once('close', r));
-    } finally {
-      child.kill();
-    }
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
@@ -1176,7 +1044,6 @@ async function main() {
   await testAuditRegressions();
   await testModernDewAndLsp317();
   await testDewdropWasmCompiler();
-  await testDewbugWasmDebugger();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

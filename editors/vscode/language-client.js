@@ -92,7 +92,6 @@ class DewLspClient {
     }
     const serverScript = path.join(this.extension.extensionPath, 'server', 'lsp.mjs');
     const compilerWasm = resolveBundledArtifact(this.extension, 'compilerWasmPath', 'dewdrop.wasm');
-    const dewbugWasm = resolveBundledArtifact(this.extension, 'dewbugWasmPath', 'dewbug.mjs');
     this.child = childProcess.spawn(process.execPath, [serverScript], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
@@ -100,7 +99,6 @@ class DewLspClient {
         ELECTRON_RUN_AS_NODE: '1',
         DEW_LANGUAGE_SERVICE: modulePath,
         ...(compilerWasm ? { DEWDROP_COMPILER_WASM: compilerWasm } : {}),
-        ...(dewbugWasm ? { DEWDROP_DEWBUG_WASM: dewbugWasm } : {}),
       },
       windowsHide: true,
     });

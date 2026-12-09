@@ -18,7 +18,7 @@ Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full ve
 | `windows-x86_64` | `dewdrop-windows-x86_64.zip` | `dewdrop.exe`, `dewbug.exe`, `dew`, `dew.cmd`, `scripts/`, Wasm formatter/LSP bundle, `runtime/`, `stdlib/`, `LICENSE` |
 | `wasm32-wasi` | `dewdrop-wasm32-wasi.tar.gz` | `dewdrop.wasm`, `dew-language.wasm`, `dewbug.wasm`, `runtime/`, `stdlib/`, `LICENSE` |
 | `wasm32-js` | `dewdrop-wasm32-js.tar.gz` + npm `@dewlang/cli` | Zero-dependency Node.js >= 20 CLI (`dew`, `dewdrop`) and ESM/TS API wrapping `dewdrop.wasm`, `dew-language.{mjs,wasm}`, `dewbug.{mjs,wasm}`, `LICENSE` |
-| `vscode-vsix` | `dewdrop-vscode.vsix` | Self-contained VS Code / Cursor / VSCodium extension bundling `dew-language.wasm`, `dewdrop.wasm`, `dewbug.wasm`, grammar, snippets, `README.md`, and `LICENSE` |
+| `vscode-vsix` | `dewdrop-vscode.vsix` | Self-contained VS Code / Cursor / VSCodium extension bundling `dew-language.wasm`, `dewdrop.wasm`, grammar, snippets, `README.md`, and `LICENSE` |
 
 ---
 

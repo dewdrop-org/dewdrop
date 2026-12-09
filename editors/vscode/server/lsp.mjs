@@ -7,7 +7,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileWithWasm, resolveCompilerWasmPath } from './dewdrop-wasm.mjs';
-import { resolveDewbugWasmPath } from './dewbug-wasm.mjs';
 
 export const SEMANTIC_TOKEN_TYPES = [
   'comment',
@@ -3196,7 +3195,6 @@ export function createLanguageService(dew, notify = () => {}) {
         return {
           languageService: true,
           compilerWasm: resolveCompilerWasmPath(),
-          dewbugWasm: resolveDewbugWasmPath(),
         };
       case 'dewdrop/compileCheck': {
         const uri = params?.textDocument?.uri ? normalizeUri(params.textDocument.uri) : null;

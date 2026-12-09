@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Stage the Dew-compiled Wasm bundles (`dew-language.{mjs,wasm,d.ts}`,
- * `dewbug.{mjs,wasm,d.ts}`, and `dewdrop.wasm`) from `build/language-service/`
+ * Stage the Dew-compiled Wasm bundles (`dew-language.{mjs,wasm,d.ts}`
+ * and `dewdrop.wasm`) from `build/language-service/`
  * into `editors/vscode/server/` for self-contained VS Code extension packaging.
  */
 
@@ -20,9 +20,6 @@ const ARTIFACTS = [
   'dew-language.mjs',
   'dew-language.wasm',
   'dew-language.d.ts',
-  'dewbug.mjs',
-  'dewbug.wasm',
-  'dewbug.d.ts',
   'dewdrop.wasm',
 ];
 
