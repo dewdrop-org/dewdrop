@@ -46,6 +46,8 @@ __wrap_\name:
 .p2align 4
 fast_entry dd_view_get
     slot .Lslow_dd_view_get
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_dd_view_get
     mov %esi, %esi
     cmp (%r10), %esi
     jae .Lslow_dd_view_get
@@ -57,6 +59,8 @@ slow_tail dd_view_get
 .p2align 4
 fast_entry ds_compiler_word_pair
     slot .Lslow_ds_compiler_word_pair
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_word_pair
     mov %esi, %esi
     lea 1(%rsi), %rax
     mov (%r10), %ecx
@@ -70,6 +74,8 @@ slow_tail ds_compiler_word_pair
 .p2align 4
 fast_entry dd_view_set
     slot .Lslow_dd_view_set
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_dd_view_set
     mov %esi, %esi
     cmp (%r10), %esi
     jae .Lslow_dd_view_set
@@ -82,6 +88,8 @@ slow_tail dd_view_set
 .p2align 4
 fast_entry dd_view_push
     slot .Lslow_dd_view_push
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_dd_view_push
     mov (%r10), %eax
     cmp 12(%r10), %eax
     jae .Lslow_dd_view_push
@@ -441,6 +449,8 @@ slow_tail dd_restore
 .p2align 4
 fast_entry ds_compiler_append_tape_row
     slot .Lslow_ds_compiler_append_tape_row
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_append_tape_row
     mov (%r10), %eax
     mov %eax, %r9d
     add $7, %r9d
@@ -460,6 +470,8 @@ slow_tail ds_compiler_append_tape_row
 .p2align 4
 fast_entry ds_compiler_append_code
     slot .Lslow_ds_compiler_append_code
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_append_code
     lea -1(%rdx), %eax
     cmp $3, %eax
     ja .Lslow_ds_compiler_append_code
@@ -869,6 +881,8 @@ slow_tail dh_source_brace_special
 .p2align 4
 fast_entry ds_compiler_row_mask
     slot .Lslow_ds_compiler_row_mask
+    testl $0x20000000, 4(%r10)
+    jnz .Lslow_ds_compiler_row_mask
     mov (%r10), %r9d
     cmp %r9d, %esi
     ja .Lslow_ds_compiler_row_mask
@@ -883,9 +897,9 @@ fast_entry ds_compiler_row_mask
     mov $1, %r11d
     test %rcx, %rcx
     jnz .Lrm_loop
-    cmp $64, %r8d
+    cmp $128, %r8d
     jb .Lrm_loop
-    /* Branchless high==0, above>=64 fast path (~99% of all calls). */
+    /* Branchless high==0, above>=128 fast path (~99% of all calls). */
     xor %edi, %edi
     lea 896(%r10), %rcx
     cmp %r9, %rcx

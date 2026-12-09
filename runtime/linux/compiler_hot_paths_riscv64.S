@@ -54,6 +54,9 @@ __wrap_\name:
 .p2align 2
 fast_entry dd_view_get
     slot .Lslow_dd_view_get
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_dd_view_get
     lw t1, 0(t0)
     bgeu a1, t1, .Lslow_dd_view_get
     ld t2, 16(t0)
@@ -67,6 +70,9 @@ slow_tail dd_view_get
 .p2align 2
 fast_entry ds_compiler_word_pair
     slot .Lslow_ds_compiler_word_pair
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_ds_compiler_word_pair
     lwu t1, 0(t0)
     slli t3, a1, 32
     srli t3, t3, 32
@@ -85,6 +91,9 @@ slow_tail ds_compiler_word_pair
 .p2align 2
 fast_entry dd_view_set
     slot .Lslow_dd_view_set
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_dd_view_set
     lw t1, 0(t0)
     bgeu a1, t1, .Lslow_dd_view_set
     ld t2, 16(t0)
@@ -99,6 +108,9 @@ slow_tail dd_view_set
 .p2align 2
 fast_entry dd_view_push
     slot .Lslow_dd_view_push
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_dd_view_push
     lw t1, 0(t0)
     lw t2, 12(t0)
     bgeu t1, t2, .Lslow_dd_view_push
@@ -259,6 +271,9 @@ slow_tail dd_restore
 .p2align 2
 fast_entry ds_compiler_append_tape_row
     slot .Lslow_ds_compiler_append_tape_row
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_ds_compiler_append_tape_row
     lwu t1, 0(t0)
     lwu t2, 12(t0)
     addi t3, t1, 7
@@ -284,6 +299,9 @@ slow_tail ds_compiler_append_tape_row
 .p2align 2
 fast_entry ds_compiler_append_code
     slot .Lslow_ds_compiler_append_code
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_ds_compiler_append_code
     slli t1, a2, 32
     srli t1, t1, 32         /* count (u64) */
     addi t2, t1, -1
@@ -342,6 +360,9 @@ slow_tail ds_compiler_append_code
 .p2align 2
 fast_entry ds_compiler_row_mask
     slot .Lslow_ds_compiler_row_mask
+    lw t4, 4(t0)
+    slli t4, t4, 34
+    bltz t4, .Lslow_ds_compiler_row_mask
     bnez a3, .Lslow_ds_compiler_row_mask
     lwu t1, 0(t0)           /* words */
     slli t2, a1, 32
@@ -349,8 +370,9 @@ fast_entry ds_compiler_row_mask
     bltu t1, t2, .Lslow_ds_compiler_row_mask
     slli t3, a4, 32
     srli t3, t3, 32         /* above */
-    li t4, 64
+    li t4, 128
     bltu t3, t4, .Lslow_ds_compiler_row_mask
+    li t4, 64
     ld t5, 16(t0)           /* base */
     slli t1, t1, 2
     add t1, t5, t1          /* stop_ptr */
