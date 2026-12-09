@@ -395,6 +395,8 @@ check-cli: tools
     build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
     {{ quote(PYTHON) }} scripts/check_run_cache.py
     build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
+    build/dewtest fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
+    build/dewtest -Dtarget=wasm32-wasi fixtures/checked/stdlib_flags_test.dew stdlib/bytes.dew stdlib/args.dew stdlib/flags.dew
     build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
     build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
     build/dewtest tooling/cli/tests_package.dew tooling/cli/source_args.dew tooling/cli/package_link.dew tooling/cli/tune_align.dew @scripts/dew/std_deps.rsp stdlib/json.dew

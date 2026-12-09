@@ -14,11 +14,12 @@ Pass the `.dew` files you need alongside your application sources:
 
 ### Dependency rule
 
-Only **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, and **`stdlib/io.dew`** are required by other stdlib modules (35 modules total):
+Only **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, and **`stdlib/args.dew`** are required by other stdlib modules (46 modules total):
 
 | If you use... | Also include |
 | --- | --- |
-| `buffers.dew`, `files.dew`, `http.dew`, `net.dew`, `url.dew` | `stdlib/bytes.dew` |
+| `args.dew`, `buffers.dew`, `files.dew`, `http.dew`, `net.dew`, `url.dew` | `stdlib/bytes.dew` |
+| `flags.dew` | `stdlib/bytes.dew`, `stdlib/args.dew` |
 | `btree.dew`, `fast_sort.dew` | `stdlib/types.dew` |
 | `io.dew` | `stdlib/types.dew`, `stdlib/bytes.dew` |
 | `fs.dew`, `sockets.dew`, `tls.dew` | `stdlib/types.dew`, `stdlib/bytes.dew`, `stdlib/io.dew` |
@@ -365,6 +366,14 @@ Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Arr
 - **Constructors:** `reader_from_bytes`, `reader_from_str`, `reader_from_writer`, `reader_empty`, `reader_stdin`, `reader_from_file_handle`, `reader_from_tcp_handle`, `reader_from_tls_handle`; matching `writer_to_bytes`, `writer_stdout`, `writer_stderr`, `writer_discard`, and handle writers.
 - **Reading:** `reader_peek_byte`, `reader_take_byte`, `reader_toss`, `reader_discard`, `reader_peek_bytes`, `reader_read_some`, `reader_read_exact`, `reader_read_all`, SWAR-accelerated `reader_take_delimiter_exclusive` / `reader_take_delimiter_inclusive`, `reader_set_limit`, endian reads (`u16`/`u32`/`u64` LE/BE), and direct packed-buffer `reader_stream_to` / `reader_stream_all`.
 - **Writing:** `writer_write_byte`, `writer_write_all`, `writer_write_str`, `writer_splat_byte`, `writer_write_dec_u64`/`i64`, `writer_write_hex_u64`, endian writes (`u16`/`u32`/`u64` LE/BE), and `writer_flush`.
+- **Console shortcuts:** `write(text)`, `write_ln(text)`, `write_bytes(&buf)`, `write_ln_bytes(&buf)` (stdout + flush); `write_err(text)`, `write_err_ln(text)`, `write_err_bytes(&buf)`, `write_err_ln_bytes(&buf)` (stderr + flush); `read_in(&out, max_bytes)` (single line from stdin without over-reading past `\n`, trimming optional `\r`) and `read_in_all(&out, max_bytes)`.
+
+### CLI Arguments & Flag Parsing (`stdlib/args.dew`, `stdlib/flags.dew`)
+
+Works on both native Linux and WASI Preview 1 (`wasm32-wasi`):
+
+- **Raw arguments (`stdlib/args.dew`):** `args_count()`, `args_get(index, &out)`, `args_buf_eq_str(&buf, lit)`, `args_buf_starts_with(&buf, prefix)`, `args_buf_slice_append(&src, start, end, &dst)`.
+- **Declarative flag parser (`stdlib/flags.dew`):** Single-slot `Flags` (`Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `flags_new(program, desc)`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, and `flag_alias`; parse via `flags_parse`, `flags_parse_range`, or `flags_parse_packed`; inspect via `flag_has`, `flag_count`, `flag_get`, `flag_get_at`, `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`, `flags_error`, and `flags_format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
 
 ### Capability-Oriented Synchronous Filesystem (`stdlib/fs.dew`)
 
