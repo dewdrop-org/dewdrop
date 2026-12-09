@@ -1612,6 +1612,129 @@ fn x86_try_cmov_store_if(code: Words, tape: Words, probes: Words, actions: Words
     merge
 }
 
+fn x86_bool_operand_live_at(tape: Words, node: U32, from_row: U32, logic_row: U32, branch: U32, other: U32) -> Bool {
+    if node < 7 || tape[node] == OP_CONST { return true; }
+    let nh1 = x86_home_of(tape, node);
+    if native_forwarded(tape, node) || nh1 == 0 { return false; }
+    if tape[node + 4] >= branch { return true; }
+    let nh = nh1 - 1;
+    var s = from_row + 7;
+    while s < logic_row {
+        if s != other {
+            let sop = tape[s];
+            if sop == OP_CONST || sop == OP_DEBUG || sop == OP_TOMBSTONE || sop == OP_ALIAS ||
+                sop == OP_EDGE_MOVE || sop == OP_RANGE_FACT || sop == OP_RANGE_SCOPE ||
+                sop == OP_BOOL_PROOF || sop == OP_PLANNER_BARRIER || sop == OP_BINDING ||
+                sop == OP_ARG_LINK || sop == OP_GENERIC_ALIAS || sop == OP_PATTERN_STATE ||
+                sop == OP_TAG_FACT {
+                // Zero emitted bytes / does not clobber node.
+            } else if (pure_instruction(sop) || sop == OP_REBRAND) && tape[s + 5] != nh {
+                // Pure ALU instruction writing a different home does not clobber node.
+            } else {
+                return false;
+            }
+        }
+        s = s + 7;
+    }
+    true
+}
+
+fn x86_fused_bool_cmp(tape: Words, c: U32, logic_row: U32, branch: U32, other: U32) -> Bool {
+    if c < 7 || c >= logic_row || !(tape[c] >= 70 && tape[c] <= 90 && tape[c] != 80) { return false; }
+    if (tape[c + 3] & (U32_MAX ^ U32_BIT29)) != 1 || tape[c + 4] != logic_row { return false; }
+    let entry = tape[5];
+    if c < entry && entry <= branch { return false; }
+    if !fused_branch_same_block(tape, c + 7, branch) { return false; }
+    let l = unalias(tape, tape[c + 1]);
+    let r = unalias(tape, tape[c + 2]);
+    let oth_ok = if other != 0 && other >= 7 && other < logic_row &&
+        tape[other] >= 70 && tape[other] <= 90 && tape[other] != 80 &&
+        (tape[other + 3] & (U32_MAX ^ U32_BIT29)) == 1 && tape[other + 4] == logic_row { other } else { 0u32 };
+    x86_bool_operand_live_at(tape, l, c, logic_row, branch, oth_ok) &&
+        x86_bool_operand_live_at(tape, r, c, logic_row, branch, oth_ok)
+}
+
+fn x86_fused_bool_branch(tape: Words, row: U32) -> Bool {
+    if debug_tape_preserved(tape) || row < 7 || row >= tape.length { return false; }
+    let op = tape[row];
+    if op != OP_I32_AND && op != OP_I32_OR { return false; }
+    if tape[row + 6] != TY_BOOL { return false; }
+    let use_cons = tape_word_pair(tape, row + 3);
+    let branch = u32_high(use_cons);
+    if (u32_low(use_cons) & (U32_MAX ^ U32_BIT29)) != 1 || branch >= tape.length { return false; }
+    let entry = tape[5];
+    if row < entry && entry <= branch { return false; }
+    if tape[branch] != OP_BRANCH || unalias(tape, tape[branch + 1]) != row { return false; }
+    if row + 7 != branch && !fused_branch_gap_ok(tape, row + 7, branch) { return false; }
+    let a = unalias(tape, tape[row + 1]);
+    let b = unalias(tape, tape[row + 2]);
+    if a < 7 || b < 7 || tape[a] == OP_CONST || tape[b] == OP_CONST ||
+        tape[a + 6] != TY_BOOL || tape[b + 6] != TY_BOOL { return false; }
+    let a_cmp = x86_fused_bool_cmp(tape, a, row, branch, b);
+    let b_cmp = x86_fused_bool_cmp(tape, b, row, branch, a);
+    if !a_cmp && !b_cmp { return false; }
+    if !a_cmp && (native_forwarded(tape, a) || x86_home_of(tape, a) == 0) { return false; }
+    if !b_cmp && (native_forwarded(tape, b) || x86_home_of(tape, b) == 0) { return false; }
+    true
+}
+
+fn x86_fused_bool_cmp_skip(tape: Words, row: U32) -> Bool {
+    if debug_tape_preserved(tape) || row < 7 || row >= tape.length ||
+        !(tape[row] >= 70 && tape[row] <= 90 && tape[row] != 80) { return false; }
+    if (tape[row + 3] & (U32_MAX ^ U32_BIT29)) != 1 { return false; }
+    let parent = tape[row + 4];
+    if parent <= row || parent >= tape.length || !x86_fused_bool_branch(tape, parent) { return false; }
+    let branch = tape[parent + 4];
+    let pa = unalias(tape, tape[parent + 1]);
+    let pb = unalias(tape, tape[parent + 2]);
+    if pa != row && pb != row { return false; }
+    let other = if pa == row { pb } else { pa };
+    x86_fused_bool_cmp(tape, row, parent, branch, other)
+}
+
+fn x86_emit_bool_term_flags(code: Words, tape: Words, term: U32, is_cmp: Bool) -> U32 {
+    if is_cmp {
+        var cop = tape[term];
+        var left = unalias(tape, tape[term + 1]);
+        var right = unalias(tape, tape[term + 2]);
+        if reverse_tape_compare(cop) != 0 && tape[left] == OP_CONST && tape[right] != OP_CONST {
+            cop = reverse_tape_compare(cop);
+            let sw = left; left = right; right = sw;
+        }
+        let wide = cop >= 81;
+        let scalar = if wide { cop - 11 } else { cop };
+        let lhome = x86_home_of(tape, left);
+        let lreg = if lhome != 0 { x86_home_reg(code, lhome - 1) } else { X86_REG_NONE };
+        var emitted = false;
+        if lreg < X86_REG_NONE {
+            if tape[right] == OP_CONST && x86_cmp_reg_imm(code, lreg, constant_bits_at(tape, right), wide) {
+                emitted = true;
+            } else {
+                let rhome = x86_home_of(tape, right);
+                if rhome != 0 && x86_alu_reg_home(code, 70, wide, lreg, rhome - 1) {
+                    emitted = true;
+                }
+            }
+        }
+        if !emitted {
+            let _ = native_read(code, tape, left, X86_REG_RAX);
+            let _ = native_compare_rhs(code, tape, right, wide);
+        }
+        return native_condition(scalar) - 16u32;
+    }
+    let th = x86_home_of(tape, term);
+    if th != 0 {
+        let tr = x86_home_reg(code, th - 1);
+        if tr < X86_REG_NONE {
+            let _ = x86_test_rr(code, false, tr, tr);
+            return 133u32;
+        }
+    }
+    let _ = native_read(code, tape, term, X86_REG_RAX);
+    let _ = native_test_a(code, false);
+    133u32
+}
+
 fn x86_pure_cmp_operands_ok(tape: Words, cmp: U32) -> Bool {
     if cmp < 7 || cmp >= tape.length { return false; }
     let op = tape[cmp];
@@ -12074,12 +12197,14 @@ fn x86_assign_volatile_gp_homes(tape: Words, module: Words, probes: Words, actio
                 if flh != 0 && flh - 1 < homes { x86_touch_home(v_lo, v_hi, flh - 1, row); weights[flh - 1] = weights[flh - 1] + w; }
                 let frh = x86_home_of(tape, unalias(tape, tape[cond_node + 2]));
                 if frh != 0 && frh - 1 < homes { x86_touch_home(v_lo, v_hi, frh - 1, row); weights[frh - 1] = weights[frh - 1] + w; }
-            } else if op == 22 && is_rv && (tape[cond_node] == 113 || tape[cond_node] == 114) && rv_fused_bool_branch(tape, cond_node) {
+            } else if op == 22 && (tape[cond_node] == 113 || tape[cond_node] == 114) &&
+                ((is_rv && rv_fused_bool_branch(tape, cond_node)) || (!is_rv && x86_fused_bool_branch(tape, cond_node))) {
                 var bi_v = 0u32;
                 while bi_v < 2 {
                     let term = unalias(tape, tape[cond_node + 1 + bi_v]);
                     let top = tape[term];
-                    if top >= 70 && top <= 90 && top != 80 && rv_fused_bool_cmp_skip(tape, term) {
+                    if top >= 70 && top <= 90 && top != 80 &&
+                        ((is_rv && rv_fused_bool_cmp_skip(tape, term)) || (!is_rv && x86_fused_bool_cmp_skip(tape, term))) {
                         let tlh = x86_home_of(tape, unalias(tape, tape[term + 1]));
                         if tlh != 0 && tlh - 1 < homes { x86_touch_home(v_lo, v_hi, tlh - 1, row); weights[tlh - 1] = weights[tlh - 1] + w; }
                         let trh = x86_home_of(tape, unalias(tape, tape[term + 2]));
@@ -12122,10 +12247,12 @@ fn x86_assign_volatile_gp_homes(tape: Words, module: Words, probes: Words, actio
             }
         } else if (is_instruction(op) || (op < TAPE_OP_SCALAR_LIMIT && active_memory_op(tape, row, op))) &&
             !(op == 4 && tape[row + 5] >= U32_SIGN_BIT) {
-            let skip_rv_ghost = is_rv && (
+            let skip_rv_ghost = (is_rv && (
                 ((op == 113 || op == 114) && rv_fused_bool_branch(tape, row)) ||
                 (op >= 70 && op <= 90 && op != 80 && (rv_fused_bool_cmp_skip(tape, row) || fused_branch_compare(tape, row))) ||
-                rv_fused_select_compare(tape, row));
+                rv_fused_select_compare(tape, row))) || (!is_rv && (
+                ((op == 113 || op == 114) && x86_fused_bool_branch(tape, row)) ||
+                (op >= 70 && op <= 90 && op != 80 && x86_fused_bool_cmp_skip(tape, row))));
             let dh = tape[row + 5];
             if !skip_rv_ghost && dh > 0 && dh < homes && tape[row + 3] != 0 {
                 if float_type(tape[row + 6]) || vector_type(tape[row + 6]) { ok[dh] = 0; }
@@ -13836,12 +13963,14 @@ fn x86_prioritize_gp_homes(tape: Words, module: Words, probes: Words, actions: W
                 if flh != 0 && flh - 1 < homes { weights[flh - 1] = weights[flh - 1] + w; if w > max_w[flh - 1] { max_w[flh - 1] = w; } x86_touch_home(h_lo, h_hi, flh - 1, row); }
                 let frh = x86_home_of(tape, unalias(tape, tape[cond_node + 2]));
                 if frh != 0 && frh - 1 < homes { weights[frh - 1] = weights[frh - 1] + w; if w > max_w[frh - 1] { max_w[frh - 1] = w; } x86_touch_home(h_lo, h_hi, frh - 1, row); }
-            } else if reg_budget == 11 && (tape[cond_node] == 113 || tape[cond_node] == 114) && rv_fused_bool_branch(tape, cond_node) {
+            } else if (tape[cond_node] == 113 || tape[cond_node] == 114) &&
+                ((reg_budget == 11 && rv_fused_bool_branch(tape, cond_node)) || (reg_budget != 11 && x86_fused_bool_branch(tape, cond_node))) {
                 var bi_t = 0u32;
                 while bi_t < 2 {
                     let term = unalias(tape, tape[cond_node + 1 + bi_t]);
                     let top = tape[term];
-                    if top >= 70 && top <= 90 && top != 80 && rv_fused_bool_cmp_skip(tape, term) {
+                    if top >= 70 && top <= 90 && top != 80 &&
+                        ((reg_budget == 11 && rv_fused_bool_cmp_skip(tape, term)) || (reg_budget != 11 && x86_fused_bool_cmp_skip(tape, term))) {
                         let tlh = x86_home_of(tape, unalias(tape, tape[term + 1]));
                         if tlh != 0 && tlh - 1 < homes { weights[tlh - 1] = weights[tlh - 1] + w; if w > max_w[tlh - 1] { max_w[tlh - 1] = w; } x86_touch_home(h_lo, h_hi, tlh - 1, row); }
                         let trh = x86_home_of(tape, unalias(tape, tape[term + 2]));
@@ -13950,9 +14079,12 @@ fn x86_prioritize_gp_homes(tape: Words, module: Words, probes: Words, actions: W
                 }
             }
         } else if is_instruction(op) || active_memory_op(tape, row, op) || op == 24 {
-            let skip_rv_sc = reg_budget == 11 && (
+            let skip_rv_sc = (reg_budget == 11 && (
                 ((op == 113 || op == 114) && rv_fused_bool_branch(tape, row)) ||
-                (op >= 70 && op <= 90 && op != 80 && rv_fused_bool_cmp_skip(tape, row)));
+                (op >= 70 && op <= 90 && op != 80 && rv_fused_bool_cmp_skip(tape, row)))) ||
+                (reg_budget != 11 && (
+                ((op == 113 || op == 114) && x86_fused_bool_branch(tape, row)) ||
+                (op >= 70 && op <= 90 && op != 80 && x86_fused_bool_cmp_skip(tape, row))));
             let skip_rv_sel_w = reg_budget == 11 && rv_fused_select_compare(tape, row);
             let dh = tape[row + 5];
             if !skip_rv_sc && dh > 0 && dh < homes {
@@ -16722,6 +16854,24 @@ fn x86_assign_cold_call_gp_homes(
                 let w = x86_loop_weight_at(lnest, row);
                 weights[ph] = weights[ph] + w;
                 if w > max_nest[ph] { max_nest[ph] = w; }
+            }
+        } else if op == OP_BRANCH {
+            let bc_cc = unalias(tape, tape[row + 1]);
+            if x86_fused_bool_branch(tape, bc_cc) {
+                var bi_cc = 0u32;
+                while bi_cc < 2 {
+                    let tm_cc = unalias(tape, tape[bc_cc + 1 + bi_cc]);
+                    if x86_fused_bool_cmp_skip(tape, tm_cc) {
+                        let tl_cc = x86_home_of(tape, unalias(tape, tape[tm_cc + 1]));
+                        if tl_cc != 0 && tl_cc - 1 >= 5 && tl_cc - 1 < homes { x86_touch_home(v_lo, v_hi, tl_cc - 1, row); }
+                        let tr_cc = x86_home_of(tape, unalias(tape, tape[tm_cc + 2]));
+                        if tr_cc != 0 && tr_cc - 1 >= 5 && tr_cc - 1 < homes { x86_touch_home(v_lo, v_hi, tr_cc - 1, row); }
+                    } else {
+                        let th_cc = x86_home_of(tape, tm_cc);
+                        if th_cc != 0 && th_cc - 1 >= 5 && th_cc - 1 < homes { x86_touch_home(v_lo, v_hi, th_cc - 1, row); }
+                    }
+                    bi_cc = bi_cc + 1;
+                }
             }
         } else if op == OP_RETURN {
             let sh = x86_home_of(tape, unalias(tape, tape[row + 1]));
