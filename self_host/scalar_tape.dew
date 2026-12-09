@@ -3562,8 +3562,8 @@ fn mvn_indices_disjoint(tape: Words, idx1: U32, idx2: U32) -> Bool {
 }
 
 fn mvn_scalar_val_type(ty: U32) -> Bool {
-    ty == TY_U32 || ty == TY_I32 || ty == TY_U64 || ty == TY_I64 ||
-        ty == TY_F32 || ty == TY_F64
+    ty == TY_BOOL || ty == TY_U8 || ty == TY_U32 || ty == TY_I32 ||
+        ty == TY_U64 || ty == TY_I64 || ty == TY_F32 || ty == TY_F64
 }
 
 // Entry layout in tab (stride 5): [owner, idx, load_svc, val_row, src_row_and_kind]
@@ -3586,15 +3586,61 @@ fn mvn_record_entry(tab: Words, own: U32, idx: U32, svc: U32, val_row: U32, src_
         }
         pi = pi + 5;
     }
-    if tab.length < 40 {
+    if tab.length < 320 {
         tab.push(own); tab.push(idx); tab.push(svc); tab.push(val_row); tab.push(src_tag);
     }
 }
 
-// Per-owner Memory Value Numbering + bounded Store-to-Load Forwarding:
-// CSE identical checked array/view loads and forward recent dominating stores within a basic block
-// or across a single-predecessor OP_BRANCH -> OP_BLOCK fallthrough, preserving valid facts
-// across unrelated memory operations, provably distinct indices, read-only ops, and pure calls.
+fn mvn_dom_event_safe(tape: Words, local_fresh: Words, mut_ev: Words, loops: Words, def_cur: U64, own_idx_len: U64) -> Bool {
+    let def_row = u32_low(def_cur);
+    let cur_row = u32_high(def_cur);
+    let own = u32_low(own_idx_len);
+    let idx_raw = u32_high(own_idx_len);
+    let is_len = (idx_raw & U32_SIGN_BIT) != 0;
+    let idx = idx_raw & U32_LOW31_MASK;
+    var chk_end = cur_row;
+    var li = 0u32;
+    while li < loops.length {
+        let lh = loops[li];
+        let lb = loops[li + 1];
+        if lh > def_row && lh < cur_row && lb >= cur_row && lb > chk_end { chk_end = lb; }
+        li = li + 2;
+    }
+    let own_fresh = own >= 7 && own < tape.length && local_fresh[own / 7] != 0;
+    var ei = 0u32;
+    while ei < mut_ev.length {
+        let er = mut_ev[ei];
+        if er >= chk_end { break; }
+        if er > def_row {
+            let ek = mut_ev[ei + 1]; // 1 = set, 2 = push, 3 = unknown_non_fresh, 4 = runtime_other, 5 = hard_clobber
+            if ek == 5 { return false; }
+            if ek == 1 {
+                if !is_len {
+                    let eown = mut_ev[ei + 2];
+                    let eidx = mut_ev[ei + 3];
+                    if !mvn_owners_disjoint(tape, local_fresh, own, eown) &&
+                        !(own == eown && mvn_indices_disjoint(tape, idx, eidx)) {
+                        return false;
+                    }
+                }
+            } else if ek == 2 {
+                let eown = mut_ev[ei + 2];
+                if !mvn_owners_disjoint(tape, local_fresh, own, eown) { return false; }
+            } else if ek == 3 {
+                if !own_fresh { return false; }
+            } else if ek == 4 {
+                if !own_fresh || mut_ev[ei + 2] == own { return false; }
+            }
+        }
+        ei = ei + 4;
+    }
+    true
+}
+
+// Per-owner Memory Value Numbering + Dominator Load/Len CSE + bounded Store-to-Load Forwarding:
+// CSE identical checked array/view loads and lengths across dominating blocks and forward recent
+// dominating stores, preserving valid facts across unrelated memory operations, provably distinct
+// indices, read-only ops, and total-leaf calls.
 fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Bool {
     let end = tape.length;
     if end < 21 { return false; }
@@ -3606,6 +3652,10 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
     let fresh_buf: Array<U32> = [];
     let local_fresh = &fresh_buf;
     mvn_mark_local_fresh_arrays(tape, local_fresh);
+    let loops_buf: Array<U32> = [];
+    let loops = &loops_buf;
+    let mut_buf: Array<U32> = [];
+    let mut_ev = &mut_buf; // stride 4: [row, kind, own, idx]
     var has_match = false;
     var row = 7u32;
     while row < end {
@@ -3618,19 +3668,79 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
         } else if op == OP_EDGE {
             let et = tape[row + 2];
             if et >= 7 && et < end { preds[et / 7] = preds[et / 7] + 1; }
+            if et >= 7 && et < row && tape[et] == OP_BLOCK {
+                if tape[et + 2] == 0 { has_match = true; }
+                loops.push(et);
+                loops.push(row);
+            }
         } else if op == OP_MATCH_TABLE {
             has_match = true;
-        } else if op == OP_BLOCK && row > 7 {
-            let prev = x86_prev_real_op(tape, row);
-            if prev != OP_BRANCH && prev != OP_EDGE && prev != OP_RETURN && prev != OP_UNREACHABLE && prev != OP_TRAP && prev != OP_MATCH_TABLE {
-                preds[row / 7] = preds[row / 7] + 1;
+        } else if op == OP_BLOCK {
+            if tape[row + 2] > row {
+                loops.push(row);
+                loops.push(tape[row + 2]);
             }
+            if row > 7 {
+                let prev = x86_prev_real_op(tape, row);
+                if prev != OP_BRANCH && prev != OP_EDGE && prev != OP_RETURN && prev != OP_UNREACHABLE && prev != OP_TRAP && prev != OP_MATCH_TABLE {
+                    preds[row / 7] = preds[row / 7] + 1;
+                }
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            let is_load = svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+                svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64;
+            let is_ro = svc == 5 || svc == 12 || svc == 19 || svc == 20 ||
+                svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8;
+            if !is_load && !is_ro {
+                let is_set = svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
+                    svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64;
+                let is_push = svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
+                    svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64;
+                let args = tape[row + 2];
+                if is_set {
+                    let a1 = if args >= 7 && args < end { tape[args + 2] } else { 0u32 };
+                    if a1 >= 7 && a1 < end {
+                        mut_ev.push(row); mut_ev.push(1);
+                        mut_ev.push(unalias(tape, tape[args + 1]));
+                        mut_ev.push(unalias(tape, tape[a1 + 1]));
+                    } else {
+                        mut_ev.push(row); mut_ev.push(5); mut_ev.push(0); mut_ev.push(0);
+                    }
+                } else if is_push {
+                    if args >= 7 && args < end {
+                        mut_ev.push(row); mut_ev.push(2);
+                        mut_ev.push(unalias(tape, tape[args + 1]));
+                        mut_ev.push(0);
+                    } else {
+                        mut_ev.push(row); mut_ev.push(5); mut_ev.push(0); mut_ev.push(0);
+                    }
+                } else {
+                    let a0 = if args >= 7 && args < end { unalias(tape, tape[args + 1]) } else { 0u32 };
+                    mut_ev.push(row); mut_ev.push(4); mut_ev.push(a0); mut_ev.push(0);
+                }
+            }
+        } else if op == OP_CALL {
+            if !total_leaf(module, tape[row + 1]) {
+                mut_ev.push(row); mut_ev.push(3); mut_ev.push(0); mut_ev.push(0);
+            }
+        } else if op == 14 || (op >= 18 && op <= 20) || op == 43 || op == 47 ||
+            packed_mem_op(op) || native_effect_op(op) || byte_reduce_opcode(op) {
+            mut_ev.push(row); mut_ev.push(5); mut_ev.push(0); mut_ev.push(0);
         }
         row = row + 7;
     }
+    let reg_buf: Array<U32> = [];
+    let par_buf: Array<U32> = [];
+    let regions = &reg_buf;
+    let parents = &par_buf;
+    if !has_match { value_regions(tape, regions, parents); }
     // [owner, idx, load_svc, val_row, src_tag]
     let tab_buf: Array<U32> = [];
     let tab = &tab_buf;
+    // Dominator-scoped load/len table (stride 6): [owner, idx, svc, val_row, def_row, def_reg]
+    let dom_buf: Array<U32> = [];
+    let dom_loads = &dom_buf;
     var carry_blk = 0u32;
     row = 7;
     while row < end {
@@ -3677,19 +3787,20 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
             let svc = tape[row + 1] & RUNTIME_SVC_MASK;
             let is_load = svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
                 svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64;
+            let is_len = svc == 5 || svc == 12 || svc == 19 || svc == 20;
             let is_store = svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_SET64 ||
                 svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64;
             let is_push = svc == SVC_ARRAY_PUSH32 || svc == SVC_ARRAY_PUSH64 ||
                 svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64;
-            let is_readonly = svc == 5 || svc == 12 || svc == 19 || svc == 20 ||
-                svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8;
-            if is_load {
+            let is_readonly = is_len || svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8;
+            if is_load || is_len {
                 let rty = tape[row + 6];
                 let args = tape[row + 2];
-                if mvn_scalar_val_type(rty) &&
-                    args >= 7 && args < end && tape[args + 2] >= 7 && tape[args + 2] < end {
+                let args_ok = if is_len { args >= 7 && args < end }
+                    else { args >= 7 && args < end && tape[args + 2] >= 7 && tape[args + 2] < end };
+                if mvn_scalar_val_type(rty) && args_ok {
                     let own = unalias(tape, tape[args + 1]);
-                    let idx = unalias(tape, tape[tape[args + 2] + 1]);
+                    let idx = if is_len { 0u32 } else { unalias(tape, tape[tape[args + 2] + 1]) };
                     var hit = 0u32;
                     var ti = 0u32;
                     while ti < tab.length {
@@ -3698,12 +3809,29 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
                             let stag = tab[ti + 4];
                             let is_st = (stag & U32_SIGN_BIT) != 0;
                             let srow = stag & U32_LOW31_MASK;
-                            if !is_st || (row > srow && x86_schedule_span(tape, srow, row) <= 16 * 7) {
+                            if !is_st || (row > srow && x86_schedule_span(tape, srow, row) <= 24 * 7) {
                                 hit = tab[ti + 3];
                                 break;
                             }
                         }
                         ti = ti + 5;
+                    }
+                    if hit == 0 && !has_match {
+                        let cur_reg = regions[row_index(row)];
+                        var di = dom_loads.length;
+                        while di > 0 {
+                            di = di - 6;
+                            if dom_loads[di] == own && dom_loads[di + 1] == idx &&
+                                dom_loads[di + 2] == svc && tape[dom_loads[di + 3] + 6] == rty &&
+                                region_dominates(parents, dom_loads[di + 5], cur_reg) {
+                                let drow = dom_loads[di + 4];
+                                let oil = u32_pair(own, if is_len { U32_SIGN_BIT } else { idx });
+                                if mvn_dom_event_safe(tape, local_fresh, mut_ev, loops, u32_pair(drow, row), oil) {
+                                    hit = dom_loads[di + 3];
+                                    break;
+                                }
+                            }
+                        }
                     }
                     if hit != 0 && row != result_node {
                         var lnk = tape[row + 2];
@@ -3727,6 +3855,14 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
                         changed = true;
                     } else if hit == 0 {
                         mvn_record_entry(tab, own, idx, svc, row, row);
+                        if !has_match {
+                            dom_loads.push(own);
+                            dom_loads.push(idx);
+                            dom_loads.push(svc);
+                            dom_loads.push(row);
+                            dom_loads.push(row);
+                            dom_loads.push(regions[row_index(row)]);
+                        }
                     }
                 }
             } else if is_store {
@@ -3740,7 +3876,9 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
                     var ti = 0u32;
                     while ti < tab.length {
                         if tab[ti + 3] != 0 {
-                            if !mvn_owners_disjoint(tape, local_fresh, tab[ti], own) &&
+                            let tsvc = tab[ti + 2];
+                            let tis_len = tsvc == 5 || tsvc == 12 || tsvc == 19 || tsvc == 20;
+                            if !tis_len && !mvn_owners_disjoint(tape, local_fresh, tab[ti], own) &&
                                 !(tab[ti] == own && mvn_indices_disjoint(tape, tab[ti + 1], idx)) {
                                 tab[ti + 3] = 0;
                             }
