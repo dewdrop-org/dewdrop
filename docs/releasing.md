@@ -10,9 +10,9 @@ Every `v*.*.*` tag push (or manual `workflow_dispatch` dry-run) runs the full ve
 
 | Target | Archive | Contents |
 | --- | --- | --- |
-| `linux-x86_64` | `dewdrop-linux-x86_64.tar.gz` | Stripped `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewpkg`, `runtime/`, `stdlib/`, `LICENSE` |
-| `linux-aarch64` | `dewdrop-linux-aarch64.tar.gz` | Stripped `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewpkg`, `runtime/`, `stdlib/`, `LICENSE` |
-| `linux-riscv64` | `dewdrop-linux-riscv64.tar.gz` | Stripped `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `runtime/`, `stdlib/`, `LICENSE` (QEMU-verified) |
+| `linux-x86_64` | `dewdrop-linux-x86_64.tar.gz` | Stripped `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`, `runtime/`, `stdlib/`, `LICENSE` |
+| `linux-aarch64` | `dewdrop-linux-aarch64.tar.gz` | Stripped `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`, `dewpkg`, `runtime/`, `stdlib/`, `LICENSE` |
+| `linux-riscv64` | `dewdrop-linux-riscv64.tar.gz` | Stripped `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewdis`, `runtime/`, `stdlib/`, `LICENSE` (QEMU-verified) |
 | `macos-aarch64` | `dewdrop-macos-aarch64.tar.gz` | `dewdrop`, `dewbug`, `dew`, `scripts/`, Wasm formatter/LSP bundle, `runtime/`, `stdlib/`, `LICENSE` |
 | `macos-x86_64` | `dewdrop-macos-x86_64.tar.gz` | `dewdrop`, `dewbug`, `dew`, `scripts/`, Wasm formatter/LSP bundle, `runtime/`, `stdlib/`, `LICENSE` |
 | `windows-x86_64` | `dewdrop-windows-x86_64.zip` | `dewdrop.exe`, `dewbug.exe`, `dew`, `dew.cmd`, `scripts/`, Wasm formatter/LSP bundle, `runtime/`, `stdlib/`, `LICENSE` |
@@ -73,7 +73,7 @@ git push origin v0.1.0
 
 ## 4. Post-Release Goose Bootstrap Retirement & `mise` Setup (Phase 2)
 
-Our release archive layout (`dewdrop-<platform>.tar.gz` / `.zip` with a single top-level `dewdrop-<platform>/` directory and executables at its root) matches `mise`'s built-in `github:` backend auto-detection out of the box (`mise` automatically picks the matching OS/arch archive, strips the single top-level folder, keeps `runtime/` and `stdlib/` alongside the binaries, and puts `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, and `dewpkg` on `PATH`).
+Our release archive layout (`dewdrop-<platform>.tar.gz` / `.zip` with a single top-level `dewdrop-<platform>/` directory and executables at its root) matches `mise`'s built-in `github:` backend auto-detection out of the box (`mise` automatically picks the matching OS/arch archive, strips the single top-level folder, keeps `runtime/` and `stdlib/` alongside the binaries, and puts `dewdrop`, `dew`, `dewlink`, `dewfmt`, `dewbug`, `dewtest`, `dewbench`, `dewdis`, and `dewpkg` on `PATH`).
 
 Once `v0.1.0` is published on GitHub Releases (and `bootstrap-goose-final` is pushed):
 

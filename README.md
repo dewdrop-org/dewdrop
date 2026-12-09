@@ -36,15 +36,16 @@ pub fn main() -> U32 {
 }
 ```
 
-Compile to native or WebAssembly:
+Build, run, or compile to WebAssembly:
 
 ```sh
-dew compile -Dtarget=x86_64 -o hello.o hello.dew
+dew build -o hello hello.dew && ./hello   # exits with 42
+dew run hello.dew                         # build + run in one step
 dew compile -Dtarget=wasm32-wasi -o hello.wasm hello.dew
 dew test hello.dew
 ```
 
-To build from source, run `just self-host`. See [GETTING_STARTED.md](GETTING_STARTED.md) and [docs/README.md](docs/README.md) for the full guide.
+To build from source, run `just self-host`. See [GETTING_STARTED.md](GETTING_STARTED.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), and [docs/README.md](docs/README.md) for more.
 
 ## License
 

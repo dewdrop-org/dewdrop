@@ -27,7 +27,7 @@ CLI_MODULES = (
     "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm", "link_wasm_js",
     "native_link", "package_link", "self_host_matrix", "test_dew", "wasm_debug", "windows_unwind",
 )
-TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench", "dewpkg")
+TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench", "dewdis", "dewpkg")
 RUNTIME_SUFFIXES = (".dew", ".S", ".inc", ".def", ".wat", ".txt", ".wit", ".json")
 
 
@@ -328,6 +328,7 @@ def package(args) -> None:
                     ("dewbench", b"usage: dew bench"),
                     ("dewfmt", b"usage:"),
                     ("dewlink", b"usage:"),
+                    ("dewdis", b"usage: dewdis"),
                 ):
                     tpath = extracted / f"{tool}{suffix}"
                     if tpath.is_file():
@@ -350,6 +351,12 @@ def package(args) -> None:
                         raise RuntimeError(f"packaged dew {' '.join(subcmd)} failed with status {result.returncode}: "
                                            f"{result.stderr!r}")
             if args.compiler_kind == "dew" and not args.launcher:
+                dis_bin = extracted / f"dewdis{suffix}"
+                if dis_bin.is_file():
+                    dis_res = subprocess.run((dis_bin, "--help"), cwd=work, capture_output=True, timeout=30)
+                    if dis_res.returncode or dis_res.stderr or b"usage: dewdis" not in dis_res.stdout:
+                        raise RuntimeError(f"packaged dewdis --help failed with status {dis_res.returncode}: "
+                                           f"{dis_res.stderr!r}")
                 smoke_cli_project(cli_cmd, args.windows)
         pending.replace(output)
         if args.sha256:

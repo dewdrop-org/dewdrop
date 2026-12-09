@@ -9,13 +9,13 @@ Get up and running with **Dew** and the self-hosted **Dewdrop** compiler in two 
 ### macOS & Linux
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
+curl -fsSL https://dewdrop.sh/install.sh | sh
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+irm https://dewdrop.sh/install.ps1 | iex
 ```
 
 The installer detects your OS and CPU architecture (`linux-x86_64`, `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`), verifies the compiler binary, and adds `dew` to your `PATH`.
@@ -25,17 +25,17 @@ The installer detects your OS and CPU architecture (`linux-x86_64`, `linux-aarch
 
 - **Install from source (macOS / Linux):**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh -s -- --from-source
+  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --from-source
   ```
 - **Pin a version or custom directory (macOS / Linux):**
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh -s -- --version v0.1.0 --dir "$HOME/.local/dewdrop"
+  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.1.0 --dir "$HOME/.local/dewdrop"
   ```
 - **Windows environment overrides:**
   ```powershell
   $env:DEW_INSTALL_DIR = "$env:LOCALAPPDATA\Dewdrop"
   $env:DEW_FROM_SOURCE = "1"   # optional: build from source
-  irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+  irm https://dewdrop.sh/install.ps1 | iex
   ```
 - **From a git checkout:**
   ```sh
@@ -150,6 +150,6 @@ Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and i
 
 - **[Full Getting Started & Project Workflow](docs/guide/01-getting-started.md)** — multi-file packages, writing files, and compiler options
 - **[A Tour of Dew](docs/guide/02-language-tour.md)** — syntax, strict numeric typing, control flow, and `#feature` flags
-- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 35 stdlib modules (collections, streams, FS, TCP/UDP, TLS, JSON, HTTP)
+- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 45 stdlib modules (collections, streams, FS, TCP/UDP, TLS, JSON, HTTP)
 - **[Quick Reference & Cheat Sheet](docs/guide/09-cheat-sheet.md)** — everything on one page
 - **[Complete Documentation Hub](docs/README.md)** — guides, debugging, language spec, and internals

@@ -21,6 +21,7 @@ LINUX_TOOLS = (
     ("dew", "tooling/cli/sources.txt"),
     ("dewtest", "tooling/cli/sources_test.txt"),
     ("dewbench", "tooling/cli/sources_bench.txt"),
+    ("dewdis", "tooling/dis/sources.txt"),
 )
 
 

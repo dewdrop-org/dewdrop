@@ -12,12 +12,12 @@ This guide walks you through installing or building the self-hosted Dew compiler
 
 **macOS & Linux:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.sh | sh
+curl -fsSL https://dewdrop.sh/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-irm https://raw.githubusercontent.com/jtenner/dewdrop/master/scripts/install.ps1 | iex
+irm https://dewdrop.sh/install.ps1 | iex
 ```
 
 The installer detects your platform (`linux-x86_64`, `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`), verifies the compiler binary, and adds `dew` to your `PATH`. Pass `--from-source` (macOS/Linux) or `$env:DEW_FROM_SOURCE = "1"` (Windows) to build straight from GitHub source.
@@ -34,9 +34,9 @@ mise install
 ### Manual source prerequisites
 
 To build and link programs from a checkout without `mise`, you need:
-- **Goose v2026.4**, a C compiler (`gcc` or `clang`), `bash`, and [`just`](https://github.com/casey/just) (to build the stage-1 bootstrap compiler)
+- **Goose v2026.5**, a C compiler (`gcc` or `clang`), `bash`, and [`just`](https://github.com/casey/just) (to build the stage-1 bootstrap compiler)
 - **Python 3.11+**, **Clang**, and **LLD** (to link native executables and compile runtime assembly)
-- **WABT** (`wat2wasm`, `wasm-validate`), **Binaryen 133** (`wasm-merge`, `wasm-opt`), **`wasm-tools`**, and **Wasmtime 39.0.0** (to link and run WebAssembly/WASI/WASI 0.2 commands)
+- **WABT** (`wat2wasm`, `wasm-validate`), **Binaryen 134.a** (`wasm-merge`, `wasm-opt`), **`wasm-tools`**, and **Wasmtime 51.0.1** (to link and run WebAssembly/WASI/WASI 0.2 commands)
 
 ### Build the self-hosted compiler
 
