@@ -80,6 +80,9 @@ const VEC_PLAN_FMA: U32 = 5
 const VEC_PLAN_SHIFT: U32 = 6
 const VEC_PLAN_LOAD_ZEXT32: U32 = 7
 const VEC_PLAN_MULUDQ: U32 = 8
+const VEC_PLAN_CMP_PD: U32 = 9
+const VEC_PLAN_BLEND_PD: U32 = 10
+const VEC_PLAN_BITWISE_PD: U32 = 11
 
 // U8 predicate kinds for x86_try_vec_u8_pred_reduce
 const U8_PRED_EQ: U32 = 0
@@ -502,9 +505,14 @@ fn x86_vec_f64_hfms4(code: Words, is_sub: Bool, sum_xmm: U32, vx: U32, vy: U32) 
 // Emits bit-exact 4-wide AVX2 (FMA emitted ONLY when scalar tape already fused).
 // ============================================================================
 
-const F64_DAG_MAX_STREAMS: U32 = 4
-const F64_DAG_MAX_INVS: U32 = 4
-const F64_DAG_FRAME_BYTES: U32 = 160
+const F64_DAG_MAX_STREAMS: U32 = 6
+const F64_DAG_MAX_INVS: U32 = 6
+const F64_DAG_MAX_STORES: U32 = 4
+const F64_DAG_FRAME_BYTES: U32 = 176
+
+fn x86_f64_dag_stream_reg(sid: U32) -> U32 {
+    if sid < 4 { X86_REG_R8 + sid } else { X86_REG_R13 + (sid - 4) }
+}
 
 fn x86_f64_dag_find_stream(streams: Words, pi: U32, base_row: U32) -> U32 {
     var i = 0u32;
@@ -541,12 +549,38 @@ fn x86_f64_dag_find_reg(reg_rows: Words, reg_ids: Words, val: U32) -> U32 {
     U32_MAX
 }
 
+fn x86_f64_dag_pin_row(reg_rows: Words, reg_pins: Words, val: U32, until_row: U32) -> Unit {
+    var i = 0u32;
+    while i < reg_rows.length {
+        if reg_rows[i] == val {
+            if until_row > reg_pins[i] { reg_pins[i] = until_row; }
+            return;
+        }
+        i = i + 1;
+    }
+}
+
 fn x86_f64_dag_alloc_reg(tape: Words, reg_rows: Words, reg_ids: Words, row: U32, avoid1: U32, avoid2: U32) -> U32 {
     var i = 0u32;
     while i < reg_rows.length {
         let rid = reg_ids[i];
         if rid != avoid1 && rid != avoid2 && (reg_rows[i] == 0 || tape[reg_rows[i] + 4] <= row) {
             reg_rows[i] = row;
+            return rid;
+        }
+        i = i + 1;
+    }
+    U32_MAX
+}
+
+fn x86_f64_dag_alloc_reg_pin(tape: Words, reg_rows: Words, reg_ids: Words, reg_pins: Words, row: U32, avoid_pair: U64) -> U32 {
+    var i = 0u32;
+    while i < reg_rows.length {
+        let rid = reg_ids[i];
+        if rid != u32_low(avoid_pair) && rid != u32_high(avoid_pair) &&
+            (reg_rows[i] == 0 || (tape[reg_rows[i] + 4] <= row && reg_pins[i] <= row)) {
+            reg_rows[i] = row;
+            reg_pins[i] = 0;
             return rid;
         }
         i = i + 1;
@@ -567,6 +601,98 @@ fn x86_f64_dag_inv_reg(tape: Words, hdr: U32, val: U32, inv_vals: Words, inv_reg
     inv_regs[slot]
 }
 
+fn x86_f64_dag_const_mask_reg(tag: U32, inv_vals: Words, inv_regs: Words) -> U32 {
+    // Sentinel values in inv_vals: 1 = abs mask (0x7FFF..FFFF), 2 = neg mask (0x8000..0000).
+    var i = 0u32;
+    while i < inv_vals.length {
+        if inv_vals[i] == tag { return inv_regs[i]; }
+        i = i + 1;
+    }
+    if inv_vals.length >= inv_regs.length { return U32_MAX; }
+    let slot = inv_vals.length;
+    inv_vals.push(tag);
+    inv_regs[slot]
+}
+
+fn x86_f64_dag_cmp_pred(op: U32) -> U32 {
+    if op == OP_F64_EQ { return 0; }
+    if op == OP_F64_NE { return 4; }
+    if op == OP_F64_LT { return X86_VCMPPD_LT_OQ; }
+    if op == OP_F64_LE { return X86_VCMPPD_LE_OQ; }
+    if op == OP_F64_GT { return 14; }
+    X86_VCMPPD_GE_OQ
+}
+
+fn x86_f64_dag_pure_diamond(tape: Words, br: U32, lb: U32, out_info: Words) -> Bool {
+    let blk1 = tape[br + 2];
+    let blk2 = tape[br + 6];
+    if blk1 <= br || blk2 <= br || blk1 >= lb || blk2 >= lb || blk1 == blk2 { return false; }
+    if tape[blk1] != OP_BLOCK || tape[blk2] != OP_BLOCK { return false; }
+    let first_blk = if blk1 < blk2 { blk1 } else { blk2 };
+    let second_blk = if blk1 < blk2 { blk2 } else { blk1 };
+    var e1 = 0u32;
+    var r = first_blk + VEC_TAPE_STRIDE;
+    while r < second_blk {
+        let op = tape[r];
+        if op == OP_EDGE {
+            if e1 != 0 || tape[r + 3] != 0 { return false; }
+            e1 = r;
+        } else if e1 != 0 {
+            if !x86_vec_meta(op) { return false; }
+        } else if op == OP_RUNTIME_CALL || op == OP_CALL || op == OP_BRANCH || op == OP_BLOCK ||
+            op == OP_MUTABLE_PHI || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_RETURN {
+            return false;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if e1 == 0 { return false; }
+    let join_blk = tape[e1 + 2];
+    if join_blk <= second_blk || join_blk >= lb || tape[join_blk] != OP_BLOCK { return false; }
+    var e2 = 0u32;
+    r = second_blk + VEC_TAPE_STRIDE;
+    while r < join_blk {
+        let op = tape[r];
+        if op == OP_EDGE {
+            if e2 != 0 || tape[r + 3] != 0 || tape[r + 2] != join_blk { return false; }
+            e2 = r;
+        } else if e2 != 0 {
+            if !x86_vec_meta(op) { return false; }
+        } else if op == OP_RUNTIME_CALL || op == OP_CALL || op == OP_BRANCH || op == OP_BLOCK ||
+            op == OP_MUTABLE_PHI || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_RETURN {
+            return false;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if e2 == 0 { return false; }
+    var last_phi = join_blk;
+    r = join_blk + VEC_TAPE_STRIDE;
+    while r < lb {
+        let op = tape[r];
+        if op == OP_PHI {
+            let pe1 = tape[r + 1];
+            let pe2 = tape[r + 2];
+            if !((pe1 == e1 && pe2 == e2) || (pe1 == e2 && pe2 == e1)) { return false; }
+            if tape[r + 6] != TY_F64 { return false; }
+            last_phi = r;
+        } else if !x86_vec_meta(op) {
+            break;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if last_phi == join_blk { return false; }
+    let te = if blk1 < blk2 { e1 } else { e2 };
+    let fe = if blk1 < blk2 { e2 } else { e1 };
+    out_info.push(te);
+    out_info.push(fe);
+    out_info.push(join_blk);
+    out_info.push(last_phi);
+    true
+}
+
 fn x86_f64_dag_emit_plan(code: Words, plan: Words) -> Unit {
     var pe = 0u32;
     while pe < plan.length {
@@ -575,25 +701,42 @@ fn x86_f64_dag_emit_plan(code: Words, plan: Words) -> Unit {
         let a1 = plan[pe + 2];
         let a2 = plan[pe + 3];
         if kind == VEC_PLAN_LOAD || kind == VEC_PLAN_STORE {
-            let base_reg = X86_REG_R8 + a1;
+            let base_reg = x86_f64_dag_stream_reg(a1);
             x86_vex_vec_mem_sib(code, dst, base_reg | (X86_REG_RAX << 8) | (VEC_SCALE_U64 << 16),
                 a2 << VEC_SCALE_U64, kind == VEC_PLAN_STORE);
         } else if kind == VEC_PLAN_BIN {
             x86_vex_vector_binary_op(code, a1, VEC_SHAPE_F64X4, dst, a2 & 15, (a2 >> 8) & 15);
         } else if kind == VEC_PLAN_UNARY {
             x86_vex_vec_sqrt_pd(code, true, dst, a2);
+        } else if kind == VEC_PLAN_CMP_PD {
+            x86_vex_vcmppd(code, dst, a2 & 15, (a2 >> 8) & 15, a1);
+        } else if kind == VEC_PLAN_BLEND_PD {
+            x86_vex_vblendvpd(code, dst, a2 & 15, (a2 >> 8) & 15, a1);
+        } else if kind == VEC_PLAN_BITWISE_PD {
+            x86_vex_vec_bin(code, 1u32 | (5u32 << 8) | (a1 << 16), dst, a2 & 15, (a2 >> 8) & 15);
         } else if kind == VEC_PLAN_FMA {
-            let is_sub = (a1 & 1) != 0;
             let acc_r = a2 & 15;
             let x_r = (a2 >> 8) & 15;
             let y_r = (a2 >> 16) & 15;
-            if dst == y_r {
-                x86_vex_vec_fma213_pd(code, is_sub, true, dst, x_r, acc_r);
-            } else if dst == x_r {
-                x86_vex_vec_fma213_pd(code, is_sub, true, dst, y_r, acc_r);
+            if a1 == 2 {
+                if dst == y_r {
+                    x86_vex_vec_fmsub213_pd(code, true, dst, x_r, acc_r);
+                } else if dst == x_r {
+                    x86_vex_vec_fmsub213_pd(code, true, dst, y_r, acc_r);
+                } else {
+                    if dst != acc_r { x86_vex_vec_move(code, dst, acc_r, true); }
+                    x86_vex_vec_fmsub_pd(code, true, dst, x_r, y_r);
+                }
             } else {
-                if dst != acc_r { x86_vex_vec_move(code, dst, acc_r, true); }
-                x86_vex_vec_fma_pd(code, is_sub, true, dst, x_r, y_r);
+                let is_sub = (a1 & 1) != 0;
+                if dst == y_r {
+                    x86_vex_vec_fma213_pd(code, is_sub, true, dst, x_r, acc_r);
+                } else if dst == x_r {
+                    x86_vex_vec_fma213_pd(code, is_sub, true, dst, y_r, acc_r);
+                } else {
+                    if dst != acc_r { x86_vex_vec_move(code, dst, acc_r, true); }
+                    x86_vex_vec_fma_pd(code, is_sub, true, dst, x_r, y_r);
+                }
             }
         }
         pe = pe + 4;
@@ -656,39 +799,54 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     }
     if free_xmms.length < 3 { return false; }
 
-    // Locate the single SET64 store in (body, lb) first so stream 0 is always dst.
-    var store_call = 0u32;
+    // Locate all SET64 stores in (body, lb) first (up to F64_DAG_MAX_STORES) and reserve their streams.
+    // store_info stride 5: [call_row, reint_row, f64_val_row, sid, disp]
+    let streams: Array<U32> = []; // [pi, base_row, max_disp, min_disp]
+    let store_info: Array<U32> = [];
+    let dst_disp_by_stream: Array<U32> = [U32_MAX, U32_MAX, U32_MAX, U32_MAX, U32_MAX, U32_MAX];
+    var dst_stream_mask = 0u32;
+    var expect_acts = 0u32;
     var r = body + VEC_TAPE_STRIDE;
     while r < lb {
         if tape[r] == OP_RUNTIME_CALL {
             let svc = tape[r + 1] & RUNTIME_SVC_MASK;
             if svc == SVC_VIEW_SET64 || svc == SVC_ARRAY_SET64 {
-                if store_call != 0 || tape[r + 3] != 0 { return false; }
-                store_call = r;
+                if store_info.length >= F64_DAG_MAX_STORES * 5u32 || tape[r + 3] != 0 { return false; }
+                let st_act = x86_vec_find_write_act_f64(r, hdr, probes, actions);
+                if st_act == U64_MAX { return false; }
+                let dst_pi = u32_low(st_act);
+                let st_idx_arg = tape[tape[r + 2] + 2];
+                if st_idx_arg == 0 || tape[st_idx_arg + 2] == 0 { return false; }
+                let st_addr = x86_vec_parse_affine_addr(tape, tape[st_idx_arg + 1], idx, hdr, &inv_phis);
+                if st_addr == U64_MAX { return false; }
+                let dst_base = u32_low(st_addr);
+                let dst_disp = u32_high(st_addr);
+                let st_raw_val = unalias(tape, tape[tape[st_idx_arg + 2] + 1]);
+                var st_reint = 0u32;
+                var st_f64_val = st_raw_val;
+                if tape[st_raw_val] == OP_I64_REINTERPRET_F64 {
+                    if st_raw_val <= body || st_raw_val >= lb || tape[st_raw_val + 4] > lb { return false; }
+                    st_reint = st_raw_val;
+                    st_f64_val = unalias(tape, tape[st_raw_val + 1]);
+                } else if tape[st_raw_val + 6] != TY_F64 {
+                    return false;
+                }
+                let sid = x86_f64_dag_add_stream(&streams, dst_pi, dst_base, dst_disp);
+                if sid == U32_MAX { return false; }
+                if dst_disp_by_stream[sid] != U32_MAX { return false; }
+                dst_disp_by_stream[sid] = dst_disp;
+                dst_stream_mask = dst_stream_mask | (1u32 << sid);
+                store_info.push(r);
+                store_info.push(st_reint);
+                store_info.push(st_f64_val);
+                store_info.push(sid);
+                store_info.push(dst_disp);
+                expect_acts = expect_acts + 1;
             }
         }
         r = r + VEC_TAPE_STRIDE;
     }
-    if store_call == 0 { return false; }
-    let st_act = x86_vec_find_write_act_f64(store_call, hdr, probes, actions);
-    if st_act == U64_MAX { return false; }
-    let dst_pi = u32_low(st_act);
-    let st_idx_arg = tape[tape[store_call + 2] + 2];
-    if st_idx_arg == 0 || tape[st_idx_arg + 2] == 0 { return false; }
-    let st_addr = x86_vec_parse_affine_addr(tape, tape[st_idx_arg + 1], idx, hdr, &inv_phis);
-    if st_addr == U64_MAX { return false; }
-    let dst_base = u32_low(st_addr);
-    let dst_disp = u32_high(st_addr);
-    let st_raw_val = unalias(tape, tape[tape[st_idx_arg + 2] + 1]);
-    var st_reint = 0u32;
-    var st_f64_val = st_raw_val;
-    if tape[st_raw_val] == OP_I64_REINTERPRET_F64 {
-        if st_raw_val <= body || st_raw_val >= lb || tape[st_raw_val + 4] > lb { return false; }
-        st_reint = st_raw_val;
-        st_f64_val = unalias(tape, tape[st_raw_val + 1]);
-    } else if tape[st_raw_val + 6] != TY_F64 {
-        return false;
-    }
+    if store_info.length == 0 { return false; }
 
     // Reserve up to F64_DAG_MAX_INVS registers from the end of free_xmms for invariants,
     // leaving at least 2 working registers for the DAG.
@@ -697,10 +855,12 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     let work_cnt = free_xmms.length - max_invs;
     let reg_rows: Array<U32> = [];
     let reg_ids: Array<U32> = [];
+    let reg_pins: Array<U32> = [];
     var wi = 0u32;
     while wi < work_cnt {
         reg_rows.push(0);
         reg_ids.push(free_xmms[wi]);
+        reg_pins.push(0);
         wi = wi + 1;
     }
     let inv_regs: Array<U32> = [];
@@ -710,28 +870,51 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
         ii = ii + 1;
     }
     let inv_vals: Array<U32> = [];
-    let streams: Array<U32> = []; // [pi, base_row, max_disp, min_disp]
-    let _ = x86_f64_dag_add_stream(&streams, dst_pi, dst_base, dst_disp);
     let plan: Array<U32> = [];
 
-    // Pending GET64 calls waiting for OP_F64_REINTERPRET_I64: [call_row, stream_id, disp]
+    // Pending GET64 calls waiting for OP_F64_REINTERPRET_I64: [call_row, lbase, ldisp]
     let pend_loads: Array<U32> = [];
-    var expect_acts = 1u32;
-    var saw_store = false;
+    // Pending f64_abs chains: [reint_i64_row, src_f64_reg, and_row]
+    let pend_abs: Array<U32> = [];
+    // SSA rows currently holding a vcmppd mask (vs an F64 value)
+    let cmp_rows: Array<U32> = [];
+    // Active pure diamond state
+    var dm_active = false;
+    var dm_br = 0u32;
+    var dm_te = 0u32;
+    var dm_fe = 0u32;
+    var dm_join = 0u32;
+    var dm_last_phi = 0u32;
+    var dm_cond_reg = U32_MAX;
+    var written_mask = 0u32;
+    var stores_done = 0u32;
 
     r = body + VEC_TAPE_STRIDE;
     while r < lb {
         let op = tape[r];
-        if r == store_call {
+        var st_idx = U32_MAX;
+        var is_st_reint = false;
+        var sk = 0u32;
+        while sk < store_info.length {
+            if store_info[sk] == r { st_idx = sk; break; }
+            if store_info[sk + 1] == r && r != 0 { is_st_reint = true; break; }
+            sk = sk + 5;
+        }
+        if st_idx != U32_MAX {
+            if dm_active { return false; }
+            let st_f64_val = store_info[st_idx + 2];
+            let st_sid = store_info[st_idx + 3];
+            let st_disp = store_info[st_idx + 4];
             var sreg = x86_f64_dag_find_reg(&reg_rows, &reg_ids, st_f64_val);
             if sreg == U32_MAX { sreg = x86_f64_dag_inv_reg(tape, hdr, st_f64_val, &inv_vals, &inv_regs); }
             if sreg == U32_MAX { return false; }
-            plan.push(VEC_PLAN_STORE); plan.push(sreg); plan.push(0); plan.push(dst_disp);
-            saw_store = true;
-        } else if r == st_reint || r == idx_upd {
+            plan.push(VEC_PLAN_STORE); plan.push(sreg); plan.push(st_sid); plan.push(st_disp);
+            written_mask = written_mask | (1u32 << st_sid);
+            stores_done = stores_done + 1;
+        } else if is_st_reint || r == idx_upd {
             // already validated
         } else if op == OP_RUNTIME_CALL {
-            if saw_store { return false; }
+            if dm_active { return false; }
             let svc = tape[r + 1] & RUNTIME_SVC_MASK;
             if (svc != SVC_VIEW_GET64 && svc != SVC_ARRAY_GET64) || tape[r + 4] > lb { return false; }
             let idx_arg = tape[tape[r + 2] + 2];
@@ -746,9 +929,10 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
                 let lpi = u32_low(ract);
                 let sid = x86_f64_dag_add_stream(&streams, lpi, lbase, ldisp);
                 if sid == U32_MAX { return false; }
-                if sid == 0 && ldisp != dst_disp { return false; }
+                if (written_mask & (1u32 << sid)) != 0 { return false; }
+                if (dst_stream_mask & (1u32 << sid)) != 0 && ldisp != dst_disp_by_stream[sid] { return false; }
                 expect_acts = expect_acts + (u32_high(ract) >> 1);
-                let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
                 if dr == U32_MAX { return false; }
                 plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(ldisp);
             } else if tape[r + 6] == TY_U64 || tape[r + 6] == TY_I64 {
@@ -758,29 +942,110 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             } else {
                 return false;
             }
+        } else if op == OP_I64_REINTERPRET_F64 {
+            // Possible start of `f64_abs`: bits_to_f64(f64_to_bits(x) & 0x7FFF_FFFF_FFFF_FFFF)
+            if tape[r + 4] > lb { return false; }
+            let src = unalias(tape, tape[r + 1]);
+            var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
+            if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
+            if sr == U32_MAX { return false; }
+            let lu1 = tape[r + 4];
+            if lu1 > r && lu1 < lb && tape[lu1] == OP_I64_AND && tape[lu1 + 4] < lb {
+                x86_f64_dag_pin_row(&reg_rows, &reg_pins, src, tape[lu1 + 4]);
+            }
+            pend_abs.push(r);
+            pend_abs.push(sr);
+            pend_abs.push(0);
+        } else if op == OP_I64_AND {
+            if tape[r + 4] > lb { return false; }
+            let l = unalias(tape, tape[r + 1]);
+            let rr_n = unalias(tape, tape[r + 2]);
+            var matched_abs = false;
+            var ak = 0u32;
+            while ak < pend_abs.length {
+                if pend_abs[ak] != 0 && pend_abs[ak + 2] == 0 {
+                    if (l == pend_abs[ak] && tape[rr_n] == OP_CONST && constant_bits_at(tape, rr_n) == 0x7FFF_FFFF_FFFF_FFFFu64) ||
+                        (rr_n == pend_abs[ak] && tape[l] == OP_CONST && constant_bits_at(tape, l) == 0x7FFF_FFFF_FFFF_FFFFu64) {
+                        pend_abs[ak + 2] = r;
+                        matched_abs = true;
+                        break;
+                    }
+                }
+                ak = ak + 3;
+            }
+            if !matched_abs && !dm_active {
+                // Also handle `bits_to_f64(a[i] & 0x7FFF_FFFF_FFFF_FFFF)` where canonicalization cancelled f64_to_bits(bits_to_f64(..)).
+                var src_load = 0u32;
+                if tape[rr_n] == OP_CONST && constant_bits_at(tape, rr_n) == 0x7FFF_FFFF_FFFF_FFFFu64 { src_load = l; }
+                else if tape[l] == OP_CONST && constant_bits_at(tape, l) == 0x7FFF_FFFF_FFFF_FFFFu64 { src_load = rr_n; }
+                if src_load != 0 {
+                    var pk = 0u32;
+                    while pk < pend_loads.length {
+                        if pend_loads[pk] == src_load {
+                            let ract = x86_vec_find_read_act_f64(src_load, src_load, hdr, probes, actions);
+                            if ract == U64_MAX { return false; }
+                            let lpi = u32_low(ract);
+                            let sid = x86_f64_dag_add_stream(&streams, lpi, pend_loads[pk + 1], pend_loads[pk + 2]);
+                            if sid == U32_MAX { return false; }
+                            if (written_mask & (1u32 << sid)) != 0 { return false; }
+                            if (dst_stream_mask & (1u32 << sid)) != 0 && pend_loads[pk + 2] != dst_disp_by_stream[sid] { return false; }
+                            expect_acts = expect_acts + (u32_high(ract) >> 1);
+                            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                            if dr == U32_MAX { return false; }
+                            plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[pk + 2]);
+                            if tape[r + 4] < lb { x86_f64_dag_pin_row(&reg_rows, &reg_pins, r, tape[r + 4]); }
+                            pend_loads[pk] = 0;
+                            pend_abs.push(src_load);
+                            pend_abs.push(dr);
+                            pend_abs.push(r);
+                            matched_abs = true;
+                            break;
+                        }
+                        pk = pk + 3;
+                    }
+                }
+            }
+            if !matched_abs { return false; }
         } else if op == OP_F64_REINTERPRET_I64 {
-            if saw_store || tape[r + 4] > lb { return false; }
-            let src_call = unalias(tape, tape[r + 1]);
+            if tape[r + 4] > lb { return false; }
+            let src_n = unalias(tape, tape[r + 1]);
             var pk = 0u32;
             var found_p = U32_MAX;
             while pk < pend_loads.length {
-                if pend_loads[pk] == src_call { found_p = pk; break; }
+                if pend_loads[pk] == src_n { found_p = pk; break; }
                 pk = pk + 3;
             }
-            if found_p == U32_MAX { return false; }
-            let ract = x86_vec_find_read_act_f64(src_call, r, hdr, probes, actions);
-            if ract == U64_MAX { return false; }
-            let lpi = u32_low(ract);
-            let sid = x86_f64_dag_add_stream(&streams, lpi, pend_loads[found_p + 1], pend_loads[found_p + 2]);
-            if sid == U32_MAX { return false; }
-            if sid == 0 && pend_loads[found_p + 2] != dst_disp { return false; }
-            expect_acts = expect_acts + (u32_high(ract) >> 1);
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
-            if dr == U32_MAX { return false; }
-            plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[found_p + 2]);
-            pend_loads[found_p] = 0; // consumed
+            if found_p != U32_MAX {
+                if dm_active { return false; }
+                let ract = x86_vec_find_read_act_f64(src_n, r, hdr, probes, actions);
+                if ract == U64_MAX { return false; }
+                let lpi = u32_low(ract);
+                let sid = x86_f64_dag_add_stream(&streams, lpi, pend_loads[found_p + 1], pend_loads[found_p + 2]);
+                if sid == U32_MAX { return false; }
+                if (written_mask & (1u32 << sid)) != 0 { return false; }
+                if (dst_stream_mask & (1u32 << sid)) != 0 && pend_loads[found_p + 2] != dst_disp_by_stream[sid] { return false; }
+                expect_acts = expect_acts + (u32_high(ract) >> 1);
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[found_p + 2]);
+                pend_loads[found_p] = 0; // consumed
+            } else {
+                var ak = 0u32;
+                var found_a = U32_MAX;
+                while ak < pend_abs.length {
+                    if pend_abs[ak] != 0 && pend_abs[ak + 2] == src_n { found_a = ak; break; }
+                    ak = ak + 3;
+                }
+                if found_a == U32_MAX { return false; }
+                let mr = x86_f64_dag_const_mask_reg(1, &inv_vals, &inv_regs);
+                if mr == U32_MAX { return false; }
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_BITWISE_PD); plan.push(dr); plan.push(0x54u32); plan.push(pend_abs[found_a + 1] | (mr << 8));
+                pend_abs[found_a] = 0;
+            }
         } else if op == OP_F64_ADD || op == OP_F64_SUB || op == OP_F64_MUL || op == OP_F64_DIV {
-            if saw_store || tape[r + 4] > lb { return false; }
+            if tape[r + 4] > lb { return false; }
             let lhs = unalias(tape, tape[r + 1]);
             let rhs = unalias(tape, tape[r + 2]);
             var lr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, lhs);
@@ -788,7 +1053,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             if lr == U32_MAX { lr = x86_f64_dag_inv_reg(tape, hdr, lhs, &inv_vals, &inv_regs); }
             if rr == U32_MAX { rr = x86_f64_dag_inv_reg(tape, hdr, rhs, &inv_vals, &inv_regs); }
             if lr == U32_MAX || rr == U32_MAX { return false; }
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
             if dr == U32_MAX { return false; }
             let vop = match op {
                 OP_F64_ADD => OP_VEC_ADD
@@ -798,16 +1063,27 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             };
             plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(vop); plan.push(lr | (rr << 8));
         } else if op == OP_F64_SQRT {
-            if saw_store || tape[r + 4] > lb { return false; }
+            if tape[r + 4] > lb { return false; }
             let src = unalias(tape, tape[r + 1]);
             var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
             if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
             if sr == U32_MAX { return false; }
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
             if dr == U32_MAX { return false; }
             plan.push(VEC_PLAN_UNARY); plan.push(dr); plan.push(op); plan.push(sr);
-        } else if op == OP_F64_FMADD || op == OP_F64_FNMADD {
-            if saw_store || tape[r + 4] > lb { return false; }
+        } else if op == OP_F64_NEG {
+            if tape[r + 4] > lb { return false; }
+            let src = unalias(tape, tape[r + 1]);
+            var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
+            if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
+            if sr == U32_MAX { return false; }
+            let mr = x86_f64_dag_const_mask_reg(2, &inv_vals, &inv_regs);
+            if mr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_BITWISE_PD); plan.push(dr); plan.push(0x57u32); plan.push(sr | (mr << 8));
+        } else if op == OP_F64_FMADD || op == OP_F64_FNMADD || op == OP_F64_FMSUB {
+            if tape[r + 4] > lb { return false; }
             let acc = unalias(tape, tape[r + 1]);
             let mul = tape[r + 2];
             if tape[mul] != OP_TOMBSTONE { return false; }
@@ -821,12 +1097,11 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             if yr == U32_MAX { yr = x86_f64_dag_inv_reg(tape, hdr, fy, &inv_vals, &inv_regs); }
             if ar == U32_MAX || xr == U32_MAX || yr == U32_MAX { return false; }
             var dr = U32_MAX;
-            // Prefer in-place update of fy's dead register (213 FMA matches scalar FMA NaN operand order),
-            // otherwise reuse acc's dead register (231 FMA).
             var ri = 0u32;
             while ri < reg_rows.length {
-                if reg_rows[ri] == fy && tape[fy + 4] <= r {
+                if reg_rows[ri] == fy && tape[fy + 4] <= r && reg_pins[ri] <= r {
                     reg_rows[ri] = r;
+                    reg_pins[ri] = 0;
                     dr = reg_ids[ri];
                     break;
                 }
@@ -835,8 +1110,9 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             if dr == U32_MAX {
                 ri = 0;
                 while ri < reg_rows.length {
-                    if reg_rows[ri] == acc && tape[acc + 4] <= r {
+                    if reg_rows[ri] == acc && tape[acc + 4] <= r && reg_pins[ri] <= r {
                         reg_rows[ri] = r;
+                        reg_pins[ri] = 0;
                         dr = reg_ids[ri];
                         break;
                     }
@@ -844,11 +1120,115 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
                 }
             }
             if dr == U32_MAX {
-                dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, xr, yr);
+                dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(xr, yr));
             }
             if dr == U32_MAX { return false; }
-            let fflags = if op == OP_F64_FNMADD { 1u32 } else { 0u32 };
+            let fflags = if op == OP_F64_FMSUB { 2u32 } else if op == OP_F64_FNMADD { 1u32 } else { 0u32 };
             plan.push(VEC_PLAN_FMA); plan.push(dr); plan.push(fflags); plan.push(ar | (xr << 8) | (yr << 16));
+        } else if op >= OP_F64_EQ && op <= OP_F64_GE {
+            if tape[r + 4] > lb { return false; }
+            let lhs = unalias(tape, tape[r + 1]);
+            let rhs = unalias(tape, tape[r + 2]);
+            var lr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, lhs);
+            var rr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, rhs);
+            if lr == U32_MAX { lr = x86_f64_dag_inv_reg(tape, hdr, lhs, &inv_vals, &inv_regs); }
+            if rr == U32_MAX { rr = x86_f64_dag_inv_reg(tape, hdr, rhs, &inv_vals, &inv_regs); }
+            if lr == U32_MAX || rr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_CMP_PD); plan.push(dr); plan.push(x86_f64_dag_cmp_pred(op)); plan.push(lr | (rr << 8));
+            cmp_rows.push(r);
+        } else if op == OP_I32_AND || op == OP_I32_OR {
+            if tape[r + 4] > lb { return false; }
+            let lhs = unalias(tape, tape[r + 1]);
+            let rhs = unalias(tape, tape[r + 2]);
+            var l_is_cmp = false;
+            var r_is_cmp = false;
+            var ci = 0u32;
+            while ci < cmp_rows.length {
+                if cmp_rows[ci] == lhs { l_is_cmp = true; }
+                if cmp_rows[ci] == rhs { r_is_cmp = true; }
+                ci = ci + 1;
+            }
+            if !l_is_cmp || !r_is_cmp { return false; }
+            let lr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, lhs);
+            let rr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, rhs);
+            if lr == U32_MAX || rr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            let b_op = if op == OP_I32_AND { 0x54u32 } else { 0x56u32 };
+            plan.push(VEC_PLAN_BITWISE_PD); plan.push(dr); plan.push(b_op); plan.push(lr | (rr << 8));
+            cmp_rows.push(r);
+        } else if op == OP_SELECT {
+            let phi = tape[r + 3];
+            if phi <= r || phi >= lb || tape[phi] != OP_PHI || tape[phi + 6] != TY_F64 || tape[phi + 4] > lb { return false; }
+            let cond_n = unalias(tape, tape[r + 6]);
+            var c_ok = false;
+            var ci = 0u32;
+            while ci < cmp_rows.length {
+                if cmp_rows[ci] == cond_n { c_ok = true; break; }
+                ci = ci + 1;
+            }
+            if !c_ok { return false; }
+            let cr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, cond_n);
+            if cr == U32_MAX { return false; }
+            let tv = unalias(tape, tape[r + 1]);
+            let fv = unalias(tape, tape[r + 2]);
+            var tr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, tv);
+            var fr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fv);
+            if tr == U32_MAX { tr = x86_f64_dag_inv_reg(tape, hdr, tv, &inv_vals, &inv_regs); }
+            if fr == U32_MAX { fr = x86_f64_dag_inv_reg(tape, hdr, fv, &inv_vals, &inv_regs); }
+            if tr == U32_MAX || fr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, phi, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_BLEND_PD); plan.push(dr); plan.push(cr); plan.push(fr | (tr << 8));
+        } else if op == OP_BRANCH {
+            if dm_active { return false; }
+            let cond_n = unalias(tape, tape[r + 1]);
+            var c_ok = false;
+            var ci = 0u32;
+            while ci < cmp_rows.length {
+                if cmp_rows[ci] == cond_n { c_ok = true; break; }
+                ci = ci + 1;
+            }
+            if !c_ok { return false; }
+            let cr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, cond_n);
+            if cr == U32_MAX { return false; }
+            let dm_out: Array<U32> = [];
+            if !x86_f64_dag_pure_diamond(tape, r, lb, &dm_out) { return false; }
+            dm_active = true;
+            dm_br = r;
+            dm_te = dm_out[0];
+            dm_fe = dm_out[1];
+            dm_join = dm_out[2];
+            dm_last_phi = dm_out[3];
+            dm_cond_reg = cr;
+            x86_f64_dag_pin_row(&reg_rows, &reg_pins, cond_n, dm_last_phi);
+        } else if op == OP_BLOCK {
+            if !dm_active || (r != tape[dm_br + 2] && r != tape[dm_br + 6] && r != dm_join) { return false; }
+        } else if op == OP_EDGE {
+            if !dm_active || (r != dm_te && r != dm_fe) { return false; }
+            let ev = unalias(tape, tape[r + 1]);
+            x86_f64_dag_pin_row(&reg_rows, &reg_pins, ev, dm_last_phi);
+        } else if op == OP_PHI {
+            if dm_active && r > dm_join && r <= dm_last_phi {
+                if tape[r + 4] > lb { return false; }
+                let tv = unalias(tape, tape[dm_te + 1]);
+                let fv = unalias(tape, tape[dm_fe + 1]);
+                var tr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, tv);
+                var fr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fv);
+                if tr == U32_MAX { tr = x86_f64_dag_inv_reg(tape, hdr, tv, &inv_vals, &inv_regs); }
+                if fr == U32_MAX { fr = x86_f64_dag_inv_reg(tape, hdr, fv, &inv_vals, &inv_regs); }
+                if tr == U32_MAX || fr == U32_MAX { return false; }
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_BLEND_PD); plan.push(dr); plan.push(dm_cond_reg); plan.push(fr | (tr << 8));
+                if r == dm_last_phi { dm_active = false; }
+            } else if tape[r + 1] != 0 && tape[tape[r + 1]] == OP_SELECT {
+                // bound when OP_SELECT was visited
+            } else {
+                return false;
+            }
         } else if op == OP_I32_ADD {
             if tape[r + 4] > lb { return false; }
         } else if !x86_vec_meta(op) {
@@ -856,12 +1236,17 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
         }
         r = r + VEC_TAPE_STRIDE;
     }
-    if !saw_store { return false; }
-    // Every pending load must have been consumed by an OP_F64_REINTERPRET_I64.
+    if dm_active || stores_done != store_info.length / 5u32 { return false; }
+    // Every pending load and abs chain must have been consumed.
     var pc = 0u32;
     while pc < pend_loads.length {
         if pend_loads[pc] != 0 { return false; }
         pc = pc + 3;
+    }
+    var ac = 0u32;
+    while ac < pend_abs.length {
+        if pend_abs[ac] != 0 { return false; }
+        ac = ac + 3;
     }
     // Confirm total action count in [body, lb) matches exactly.
     var act_cnt = 0u32;
@@ -873,17 +1258,20 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     if act_cnt != expect_acts { return false; }
 
     let num_streams = streams.length / 4u32;
+    let num_stores = store_info.length / 5u32;
+    let min_iters = if num_stores > 1 || num_streams > 4 { 12u32 } else { VEC_WIDTH_4 };
+    if tape[lim] == OP_CONST && constant_bits_at(tape, lim) < u32_pair(min_iters, 0) { return false; }
     let idx_home = tape[idx + 5];
     let exits: Array<U32> = [];
 
-    // Fast preheader guard (rax, rcx, rdx only): idx_0 < lim && (lim - idx_0) >= 4.
+    // Fast preheader guard (rax, rcx, rdx only): idx_0 < lim && (lim - idx_0) >= min_iters.
     native_slot(code, X86_REG_RCX, idx_home, true, false);
     native_read(code, tape, lim, X86_REG_RDX);
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_RCX, X86_REG_RDX);
     exits.push(native_jump(code, X86_JCC_JAE));
     x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
     x86_alu_rr(code, OP_I32_SUB, false, X86_REG_RAX, X86_REG_RCX);
-    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(VEC_WIDTH_4, 0), false);
+    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(min_iters, 0), false);
     exits.push(native_jump(code, X86_JCC_JB));
     // eax = n = (lim - idx_0) & ~3, edx = lim4 = idx_0 + n.
     x86_group_immediate(code, X86_GRP_AND, u32_pair(U32_ALIGN4_MASK, 0), false);
@@ -911,14 +1299,14 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
         si = si + 1;
     }
 
-    // Frame (160B): [0..63] saved r8..r15, [64..95] ptrs[0..3], [96] n, [104] lim4.
+    // Frame (176B): [0..63] saved r8..r15, [64..111] ptrs[0..5], [112] n, [120] lim4, [128] mask scratch.
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, F64_DAG_FRAME_BYTES, true);
     x86_gp_save_r8_r15(code, false);
-    x86_gp_rsp_slot(code, X86_REG_RDX, 104, false); // lim4
+    x86_gp_rsp_slot(code, X86_REG_RDX, 120, false); // lim4
     native_slot(code, X86_REG_RCX, idx_home, true, false); // idx_0
     x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
     x86_alu_rr(code, OP_I32_SUB, false, X86_REG_RAX, X86_REG_RCX); // n
-    x86_gp_rsp_slot(code, X86_REG_RAX, 96, false);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 112, false);
 
     // Stage all stream start pointers BEFORE clobbering r8..r15.
     si = 0;
@@ -937,57 +1325,76 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
         si = si + 1;
     }
 
-    // Broadcast loop-invariant F64 scalars into inv_regs BEFORE touching GP regs.
+    // Broadcast loop-invariant F64 scalars & sign/abs masks into inv_regs BEFORE touching GP regs.
     ii = 0;
     while ii < inv_vals.length {
         let yr = inv_regs[ii];
-        x86_fp_read(code, tape, inv_vals[ii], 0);
-        x86_vex_vec_broadcast(code, yr, 0, VEC_SCALE_U64, true);
+        let iv = inv_vals[ii];
+        if iv == 1 || iv == 2 {
+            let bits = if iv == 1 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { U64_SIGN_BIT };
+            x86_immediate(code, X86_REG_RAX, bits, true);
+            x86_gp_rsp_slot(code, X86_REG_RAX, 128, false);
+            x86_vex_vbroadcastsd_rsp(code, yr, 128);
+        } else {
+            x86_fp_read(code, tape, iv, 0);
+            x86_vex_vec_broadcast(code, yr, 0, VEC_SCALE_U64, true);
+        }
         ii = ii + 1;
     }
 
-    // Load stream pointers into r8..r{8+num_streams-1} and n into r12.
+    // Load stream pointers into r8..r11, r13..r14 and n into r12.
     si = 0;
     while si < num_streams {
-        x86_gp_rsp_slot(code, X86_REG_R8 + si, 64u32 + (si << 3), true);
+        x86_gp_rsp_slot(code, x86_f64_dag_stream_reg(si), 64u32 + (si << 3), true);
         si = si + 1;
     }
-    x86_gp_rsp_slot(code, X86_REG_R12, 96, true); // n
+    x86_gp_rsp_slot(code, X86_REG_R12, 112, true); // n
 
-    // Alias checks for every source stream 1..num_streams-1 against dst (r8).
+    // Pairwise alias checks: every written stream `di` against every other stream `sj`.
     let alias_fails: Array<U32> = [];
-    var max_all_disp = dst_disp;
-    si = 1;
+    var max_all_disp = 0u32;
+    si = 0;
     while si < num_streams {
         let smax = streams[si * 4u32 + 2u32];
         if smax > max_all_disp { max_all_disp = smax; }
         si = si + 1;
     }
     if num_streams > 1 {
-        x86_move(code, X86_REG_R13, X86_REG_R12, true);
+        x86_move(code, X86_REG_R15, X86_REG_R12, true);
         if max_all_disp != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_R13, X86_GRP_ADD, max_all_disp, true);
+            x86_gp_add_sub_imm(code, X86_REG_R15, X86_GRP_ADD, max_all_disp, true);
         }
-        x86_shift_reg_imm(code, X86_SHIFT_SHL, VEC_SCALE_U64, true, X86_REG_R13); // span_bytes
-        si = 1;
-        while si < num_streams {
-            let sreg = X86_REG_R8 + si;
-            let same_disp_only = streams[si * 4u32 + 2u32] == dst_disp && streams[si * 4u32 + 3u32] == dst_disp;
-            var same_ok = 0u32;
-            if same_disp_only {
-                x86_alu_rr(code, OP_I32_EQ, true, X86_REG_R8, sreg);
-                same_ok = native_jump(code, X86_JCC_JE);
+        x86_shift_reg_imm(code, X86_SHIFT_SHL, VEC_SCALE_U64, true, X86_REG_R15); // span_bytes
+        var di = 0u32;
+        while di < num_streams {
+            if (dst_stream_mask & (1u32 << di)) != 0 {
+                let dreg = x86_f64_dag_stream_reg(di);
+                let ddisp = dst_disp_by_stream[di];
+                var sj = 0u32;
+                while sj < num_streams {
+                    let sj_written = (dst_stream_mask & (1u32 << sj)) != 0;
+                    if sj != di && (!sj_written || sj > di) {
+                        let sreg = x86_f64_dag_stream_reg(sj);
+                        let same_disp_only = !sj_written && streams[sj * 4u32 + 2u32] == ddisp && streams[sj * 4u32 + 3u32] == ddisp;
+                        var same_ok = 0u32;
+                        if same_disp_only {
+                            x86_alu_rr(code, OP_I32_EQ, true, dreg, sreg);
+                            same_ok = native_jump(code, X86_JCC_JE);
+                        }
+                        x86_move(code, X86_REG_RAX, dreg, true);
+                        x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RAX, sreg);
+                        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R15);
+                        alias_fails.push(native_jump(code, X86_JCC_JB));
+                        x86_move(code, X86_REG_RAX, sreg, true);
+                        x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RAX, dreg);
+                        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R15);
+                        alias_fails.push(native_jump(code, X86_JCC_JB));
+                        if same_ok != 0 { native_patch_jump(code, same_ok, code[0]); }
+                    }
+                    sj = sj + 1;
+                }
             }
-            x86_move(code, X86_REG_RAX, X86_REG_R8, true);
-            x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RAX, sreg);
-            x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R13);
-            alias_fails.push(native_jump(code, X86_JCC_JB));
-            x86_move(code, X86_REG_RAX, sreg, true);
-            x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RAX, X86_REG_R8);
-            x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R13);
-            alias_fails.push(native_jump(code, X86_JCC_JB));
-            if same_ok != 0 { native_patch_jump(code, same_ok, code[0]); }
-            si = si + 1;
+            di = di + 1;
         }
     }
 
@@ -1003,7 +1410,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     }
 
     // Epilogue (success): commit idx = lim4, restore r8..r15, vzeroupper.
-    x86_gp_rsp_slot(code, X86_REG_RAX, 104, true);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 120, true);
     x86_gp_save_r8_r15(code, true);
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, F64_DAG_FRAME_BYTES, true);
     native_slot(code, X86_REG_RAX, idx_home, false, true);
