@@ -331,7 +331,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
     }
     if has_rv_mem && runtime_bound && live_updates > 5 { return 0; }
     if (has_rv_mem || has_fp_eff) && !partial && live_updates > 6 { return 0; }
-    let prefix_peel = peel && !runtime_bound && simple_prefix && operations <= 4 && shape.end - shape.body <= 56;
+    let prefix_peel = peel && !runtime_bound && simple_prefix && operations <= 4 && non_debug_span(tape, shape.body, shape.end) <= 56;
     var copies = if partial { 1u32 } else { trips };
     if partial {
         if runtime_bound && operations < 3 { return 0; }
@@ -455,7 +455,7 @@ fn hoist_byte_header_access(tape: Words, preheader: U32, context: U32, branch: U
 
 fn hoist_loop_arithmetic(tape: Words, preheader: U32, branch: U32) -> U32 {
     let end = tape.length;
-    if end - preheader > 8192 { return 0; }
+    if end - preheader > 8192 && non_debug_span(tape, preheader, end) > 8192 { return 0; }
     let body = tape[branch + 2] + 7;
     var row = body;
     var slot = preheader;
@@ -527,6 +527,7 @@ fn hoist_byte_loop_checks(tape: Words, preheader: U32, context: U32, branch: U32
 
     var invariant = bound;
     if bound >= preheader {
+        if tape[preheader] != OP_TOMBSTONE || tape[preheader + 7] != OP_TOMBSTONE { return 0; }
         let head = context + 7;
         if bound <= head || bound >= test { return 0; }
         var row = head;
@@ -920,7 +921,7 @@ fn loop_ver_idx_offset(tape: Words, idx_row: U32, index: U32) -> U32 {
 // loop body's entry block, returning `u32_pair(bound, initial | (k_off << 28))` or `0` on rejection.
 fn loop_version_array_inputs(tape: Words, first: U32, context: U32, branch: U32, out_owners: Words) -> U64 {
     let end = tape.length;
-    if end - first > LOOP_VER_MAX_WORDS || debug_tape_preserved(tape) { return 0u64; }
+    if (end - first > LOOP_VER_MAX_WORDS && non_debug_span(tape, first, end) > LOOP_VER_MAX_WORDS) || debug_tape_preserved(tape) { return 0u64; }
     let leave = tape[context + 3];
     if leave != tape[branch + 6] + 7 || tape[leave + 4] != 0 { return 0u64; }
     let test = unalias(tape, tape[branch + 1]);
@@ -1052,7 +1053,7 @@ recursive fn rv_unwrap_unmod_phi(tape: Words, node_in: U32, limit_hi: U32, stop:
 // or resizes, hoist `max_k <= owner.length` guards ONCE outside the outer loop.
 fn loop_version_outer_const_inputs(tape: Words, first: U32, context: U32, branch: U32, out_owners: Words) -> U64 {
     let end = tape.length;
-    if end - first > 12288 || tape[context + 4] > 2 || debug_tape_preserved(tape) { return 0u64; }
+    if (end - first > 12288 && non_debug_span(tape, first, end) > 12288) || tape[context + 4] > 2 || debug_tape_preserved(tape) { return 0u64; }
     let leave = tape[context + 3];
     if leave != tape[branch + 6] + 7 || tape[leave + 4] != 0 { return 0u64; }
     let test = unalias(tape, tape[branch + 1]);
@@ -1089,16 +1090,22 @@ fn loop_version_outer_const_inputs(tape: Words, first: U32, context: U32, branch
         row = row + 7;
     }
 
-    let ivs_buf: Array<U32> = []; // [iv_phi, k_val, init0]
+    let ivs_buf: Array<U32> = []; // [iv_phi, k_val, init0, done_blk]
     let inner_ivs = &ivs_buf;
     var max_k = 0u32;
     var checks = 0u32;
+    var cur_blk = body;
     row = body + 7;
     while row < end {
         let op = tape[row];
-        if op == OP_CALL || op == OP_RETURN || op == OP_UNREACHABLE ||
+        if op == OP_BLOCK {
+            cur_blk = row;
+            row = row + 7;
+            continue;
+        }
+        if op == OP_CALL || op == OP_RETURN || op == OP_UNREACHABLE || op == OP_MATCH_TABLE ||
             (op >= 109 && op <= 112) || (op >= 127 && op <= 130) ||
-            packed_mem_op(op) || (op >= 30 && op <= 34) || op == 56 {
+            packed_mem_op(op) || (op >= 30 && op <= 34) || op == OP_TRAP {
             return 0u64;
         }
         if op == OP_BRANCH {
@@ -1112,7 +1119,35 @@ fn loop_version_outer_const_inputs(tape: Words, first: U32, context: U32, branch
             if kv64 < 1u64 || kv64 > 256u64 { return 0u64; }
             let kv = u32_low(kv64);
             let hdr = tape[iv + 2];
-            if hdr <= body || hdr >= row || tape[hdr] != OP_BLOCK { return 0u64; }
+            if hdr <= body || hdr != cur_blk || hdr >= row || tape[hdr] != OP_BLOCK { return 0u64; }
+            var inner_ctx = 0u32;
+            var scan_c = hdr + 7;
+            while scan_c < row {
+                if tape[scan_c] == OP_LOOP_CONTEXT && tape[scan_c + 1] == hdr {
+                    inner_ctx = scan_c;
+                    break;
+                }
+                scan_c = scan_c + 7;
+            }
+            if inner_ctx == 0 { return 0u64; }
+            let inner_leave = tape[inner_ctx + 3];
+            let inner_exit_blk = tape[row + 6];
+            let inner_body_blk = tape[row + 2];
+            if inner_leave == 0 || inner_exit_blk <= row || inner_leave >= end || inner_leave != inner_exit_blk + 7 ||
+                tape[inner_leave] != OP_EDGE || tape[inner_leave + 4] != 0 { return 0u64; }
+            let inner_done = tape[inner_leave + 2];
+            if inner_done <= row || inner_done >= end || tape[inner_done] != OP_BLOCK ||
+                inner_body_blk <= inner_exit_blk || inner_body_blk >= inner_done { return 0u64; }
+            var has_back = false;
+            var scan_b = inner_body_blk + 7;
+            while scan_b < inner_done {
+                if tape[scan_b] == OP_EDGE && tape[scan_b + 2] == hdr {
+                    has_back = true;
+                    break;
+                }
+                scan_b = scan_b + 7;
+            }
+            if !has_back { return 0u64; }
             var pre = hdr;
             var pre_e = 0u32;
             while pre > body {
@@ -1146,11 +1181,11 @@ fn loop_version_outer_const_inputs(tape: Words, first: U32, context: U32, branch
                 if p_iv != 0 {
                     var ii = 0u32;
                     while ii < inner_ivs.length {
-                        if inner_ivs[ii] == p_iv {
+                        if inner_ivs[ii] == p_iv && row < inner_ivs[ii + 3] {
                             if inner_ivs[ii + 2] + d_c < kv { init0 = inner_ivs[ii + 2] + d_c; }
                             break;
                         }
-                        ii = ii + 3;
+                        ii = ii + 4;
                     }
                 }
             }
@@ -1158,6 +1193,7 @@ fn loop_version_outer_const_inputs(tape: Words, first: U32, context: U32, branch
             inner_ivs.push(iv);
             inner_ivs.push(kv);
             inner_ivs.push(init0);
+            inner_ivs.push(inner_done);
         } else if op == OP_RUNTIME_CALL {
             let svc = tape[row + 1] & RUNTIME_SVC_MASK;
             let lsvc = loop_ver_len_svc(svc);
@@ -1169,8 +1205,8 @@ fn loop_version_outer_const_inputs(tape: Words, first: U32, context: U32, branch
                 var k_req = 0u32;
                 var ii = 0u32;
                 while ii < inner_ivs.length {
-                    if inner_ivs[ii] == idx_row { k_req = inner_ivs[ii + 1]; break; }
-                    ii = ii + 3;
+                    if inner_ivs[ii] == idx_row && row < inner_ivs[ii + 3] { k_req = inner_ivs[ii + 1]; break; }
+                    ii = ii + 4;
                 }
                 if k_req == 0 && tape[idx_row] == OP_CONST && constant_bits_at(tape, idx_row) < 256u64 {
                     k_req = u32_low(constant_bits_at(tape, idx_row)) + 1;
@@ -1200,11 +1236,11 @@ fn loop_version_outer_const_inputs(tape: Words, first: U32, context: U32, branch
 
 fn loop_version_inputs(tape: Words, first: U32, context: U32, branch: U32) -> U64 {
     let end = tape.length;
-    if end - first > 8192 { return 0u64; }
+    if end - first > 8192 && non_debug_span(tape, first, end) > 8192 { return 0u64; }
     let leave = tape[context + 3];
     if leave != tape[branch + 6] + 7 || tape[leave + 4] != 0 { return 0u64; }
     let test = unalias(tape, tape[branch + 1]);
-    if test != branch - 7 || tape[test] != 73 { return 0u64; }
+    if test != prev_control_row(tape, branch - 7) || tape[test] != OP_I32_LT_U { return 0u64; }
     let index = unalias(tape, tape[test + 1]);
     let bound = unalias(tape, tape[test + 2]);
     if tape[index + 6] != 1 || tape[bound] != 1 { return 0u64; }
@@ -1778,7 +1814,7 @@ fn rv_flatten_loop_cond_inc(tape: Words, shape: CountedLoop, target: U32) -> Boo
 
 fn rewrite_counted_loop(tape: Words, first: U32, context: U32, branch: U32, target: U32, preheader: U32) -> U32 {
     let end = tape.length;
-    if end - first > 8192 { return 0; }
+    if end - first > 8192 && non_debug_span(tape, first, end) > 8192 { return 0; }
     let exit_edge = tape[context + 3];
     if exit_edge == 0 || tape[exit_edge + 4] != 0 || exit_edge != tape[branch + 6] + 7 { return 0; }
     let test = unalias(tape, tape[branch + 1]);

@@ -101,6 +101,7 @@ fn declaration_head() -> bool {
 // its signature and body never reach the parser or the declaration index.
 fn skip_feature_declaration() {
     var braced = true;
+    var const_decl = false;
     var had_locality = false;
     if lexer.current.kind == Locality {
         read_locality_directive();
@@ -118,6 +119,7 @@ fn skip_feature_declaration() {
         if at("type") || at("root") || at("const") {
             if had_locality { fail(token_offset(), "#locality requires a function declaration"); }
             braced = false;
+            const_decl = at("const");
         } else if at("opaque") {
             if had_locality { fail(token_offset(), "#locality requires a function declaration"); }
             advance_token();
@@ -138,10 +140,10 @@ fn skip_feature_declaration() {
         }
         advance_token();
     }
-    skip_feature_extent(braced, false);
+    skip_feature_extent(braced, false, const_decl);
 }
 
-fn skip_feature_extent(braced: bool, field: bool) {
+fn skip_feature_extent(braced: bool, field: bool, const_decl: bool = false) {
     if field && (lexer.current.kind == End || lexer.current.kind == Feature || at(";") || at("}")) {
         fail(token_offset(), "expected a field type after ':'");
     }
@@ -149,6 +151,7 @@ fn skip_feature_extent(braced: bool, field: bool) {
     var brackets = 0;
     var angles = 0;
     var continued = true;
+    var in_initializer = false;
     while lexer.current.kind != End {
         let outer = parens == 0 && brackets == 0 && angles == 0;
         if field && (at("{") || at("}")) {
@@ -185,10 +188,11 @@ fn skip_feature_extent(braced: bool, field: bool) {
         else if at(")") { parens--; }
         else if at("[") { brackets++; }
         else if at("]") { brackets--; }
-        else if !braced && at("<") { angles++; }
-        else if !braced && at(">") { angles--; }
-        else if !braced && at(">>") { angles -= 2; }
+        else if !braced && !in_initializer && at("<") { angles++; }
+        else if !braced && !in_initializer && at(">") { angles--; }
+        else if !braced && !in_initializer && at(">>") { angles -= 2; }
         if parens < 0 || brackets < 0 || angles < 0 { fail(token_offset(), "unbalanced inactive declaration"); }
+        if const_decl && outer && at("=") { in_initializer = true; }
         if !braced { continued = at("=") || at("->") || at(":") || at(".") || (field && at("@")); }
         advance_token();
     }
