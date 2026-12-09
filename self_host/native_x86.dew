@@ -6599,12 +6599,36 @@ fn x86_iv_is_even_step2(tape: Words, phi: U32) -> Bool {
     has_pre && has_back
 }
 
+fn x86_dom_no_shrink(tape: Words, module: Words, tidx: Words, rj: U32, r: U32, h_shrink: U64) -> Bool {
+    let h = u32_low(h_shrink);
+    let last_shrink = u32_high(h_shrink);
+    if last_shrink == 0 || rj > last_shrink { return true; }
+    var chk_end = r;
+    let loff = tidx[TIDX_LOOPS_OFF];
+    let llen = tidx[TIDX_LOOPS_LEN];
+    var li = 0u32;
+    while li < llen {
+        let lh = tidx[loff + li];
+        if lh >= r { break; }
+        let lb = tidx[loff + li + 1];
+        if lh > rj && lb >= r && lb > chk_end { chk_end = lb; }
+        li = li + 2;
+    }
+    x86_no_resize_between_for(tape, module, rj, chk_end, h)
+}
+
 fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: Words, v3_fn: U64, tidx: Words) -> Unit {
     let v3 = u32_low(v3_fn) != 0;
     let function = u32_high(v3_fn);
     if actions.length == 0 { return; }
     let last_shrink = x86_last_possible_shrink(tape, module);
     let end = tape.length;
+    let has_dom = (tidx[TIDX_FLAGS] & TIDX_FLAG_HAS_MATCH_TABLE) == 0;
+    let reg_buf: Array<U32> = [];
+    let par_buf: Array<U32> = [];
+    let regions = &reg_buf;
+    let parents = &par_buf;
+    if has_dom { value_regions(tape, regions, parents); }
     // Collect loops [hdr, lb] and their header guard (idx, bound) when `while idx < bound` (or `<=` on v3).
     let lguard_buf: Array<U32> = [];
     let lguards = &lguard_buf; // [br(|SIGN if <=), lb, idx, bound]
@@ -6750,11 +6774,13 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                     proven = true;
                 }
                 if !proven && ai > 0 {
+                    let r_reg = if has_dom { regions[row_index(r)] } else { 0u32 };
+                    let h_sh = u32_pair(unalias(tape, probes[pi + 1]), last_shrink);
                     var aj = ai;
                     while aj > 0 {
                         aj = aj - 3;
                         let rj = actions[aj];
-                        if !x86_no_control_between(tape, rj, r) { break; }
+                        if !has_dom && !x86_no_control_between(tape, rj, r) { break; }
                         let fj = actions[aj + 2] & U32_LOW31_MASK;
                         if fj != 2 && actions[aj + 1] == pi {
                             let rjop = tape[rj];
@@ -6762,7 +6788,11 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                                 let chk = if fj == 3 {
                                     tape[unalias(tape, tape[rj + 1]) + 2] + 1
                                 } else if rjop == 12 { tape[rj + 6] } else { tape[rj + 2] };
-                                if req <= chk { proven = true; break; }
+                                if req <= chk && (!has_dom ||
+                                    (region_dominates(parents, regions[row_index(rj)], r_reg) &&
+                                     x86_dom_no_shrink(tape, module, tidx, rj, r, h_sh))) {
+                                    proven = true; break;
+                                }
                             }
                         }
                     }
@@ -6853,17 +6883,26 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                 let span_m1 = if rop == 583 || rop == 587 { 7u32 } else { 3u32 };
                 let a1 = tape[tape[r + 2] + 2];
                 let idx = unalias(tape, tape[a1 + 1]);
+                let r_reg_p = if has_dom { regions[row_index(r)] } else { 0u32 };
+                let h_sh_p = u32_pair(unalias(tape, probes[pi + 1]), last_shrink);
                 var aj = ai;
                 while aj > 0 {
                     aj = aj - 3;
                     let rj = actions[aj];
-                    if !x86_no_control_between(tape, rj, r) { break; }
+                    if !has_dom && !x86_no_control_between(tape, rj, r) { break; }
                     let fj = actions[aj + 2] & U32_LOW31_MASK;
                     let rjop = tape[rj];
                     if fj != 2 && actions[aj + 1] == pi && packed_mem_op(rjop) && rjop >= 582 && rjop <= 588 && rjop != 585 {
                         let jspan_m1 = if rjop == 583 || rjop == 587 { 7u32 } else { 3u32 };
                         let jidx = unalias(tape, tape[tape[tape[rj + 2] + 2] + 1]);
-                        if jidx == idx && jspan_m1 >= span_m1 { proven = true; break; }
+                        let cov = (jidx == idx && jspan_m1 >= span_m1) ||
+                            (tape[idx] == 0 && tape[jidx] == 0 &&
+                             constant_bits_at(tape, idx) + u32_pair(span_m1, 0) <= constant_bits_at(tape, jidx) + u32_pair(jspan_m1, 0));
+                        if cov && (!has_dom ||
+                            (region_dominates(parents, regions[row_index(rj)], r_reg_p) &&
+                             x86_dom_no_shrink(tape, module, tidx, rj, r, h_sh_p))) {
+                            proven = true; break;
+                        }
                     }
                 }
                 if !proven {
@@ -6928,19 +6967,48 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                 if is_acc {
                     let a1 = tape[tape[acc_row + 2] + 2];
                     let idx = unalias(tape, tape[a1 + 1]);
-                    // Proof 1: same-block duplicate (probe, idx) access.
+                    // Proof 1: dominating duplicate, constant-covered, or bracketed-offset (probe, idx) access.
+                    let r_reg = if has_dom { regions[row_index(r)] } else { 0u32 };
+                    let h_sh = u32_pair(unalias(tape, probes[pi + 1]), last_shrink);
+                    let idx_const = tape[idx] == 0;
+                    let idx_cval = if idx_const { constant_bits_at(tape, idx) } else { 0u64 };
+                    let p_idx = if !idx_const { x86_peel_const_add(tape, idx) } else { 0u64 };
+                    let idx_base = u32_low(p_idx);
+                    let idx_off = u32_high(p_idx);
+                    var seen_lo = false;
+                    var seen_hi = false;
                     var aj = ai;
                     while aj > 0 {
                         aj = aj - 3;
                         let rj = actions[aj];
-                        if !x86_no_control_between(tape, rj, r) { break; }
+                        if !has_dom && !x86_no_control_between(tape, rj, r) { break; }
                         let fj = actions[aj + 2] & U32_LOW31_MASK;
                         if fj != 2 && actions[aj + 1] == pi && (tape[rj] == 28 || fj == 4) {
                             let jrow = if fj == 4 { unalias(tape, tape[rj + 1]) } else { rj };
                             let jsvc = tape[jrow + 1] & 63;
                             if jsvc == 9 || jsvc == 10 || jsvc == 13 || jsvc == 14 || (jsvc >= 21 && jsvc <= 24) {
                                 let jidx = unalias(tape, tape[tape[tape[jrow + 2] + 2] + 1]);
-                                if jidx == idx { proven = true; break; }
+                                var match_kind = 0u32; // 1 = direct prove, 2 = lo, 3 = hi
+                                if jidx == idx {
+                                    match_kind = 1;
+                                } else if idx_const && tape[jidx] == 0 && idx_cval <= constant_bits_at(tape, jidx) {
+                                    match_kind = 1;
+                                } else if !idx_const && idx_off <= 1023 && tape[jidx] != 0 {
+                                    let p_jidx = x86_peel_const_add(tape, jidx);
+                                    if u32_low(p_jidx) == idx_base {
+                                        let joff = u32_high(p_jidx);
+                                        if joff <= idx_off { match_kind = 2; }
+                                        else if joff <= 1023 { match_kind = 3; }
+                                    }
+                                }
+                                if match_kind != 0 && (!has_dom ||
+                                    (region_dominates(parents, regions[row_index(rj)], r_reg) &&
+                                     x86_dom_no_shrink(tape, module, tidx, rj, r, h_sh))) {
+                                    if match_kind == 1 { proven = true; break; }
+                                    if match_kind == 2 { seen_lo = true; }
+                                    else { seen_hi = true; }
+                                    if seen_lo && seen_hi { proven = true; break; }
+                                }
                             }
                         }
                     }
