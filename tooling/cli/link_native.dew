@@ -960,10 +960,11 @@ fn ln_prepare_objs(
         cli_write_stderr_str("dew link: failed to compile checked runtime\n");
         return false;
     }
+    let wrapped_mask: Array<U8> = [];
     if has_debug {
         let rt_dbg: Array<U8> = [];
         path_join_str(&work, "runtime-debug.o", &rt_dbg);
-        if !do_materialize_dwarf(&tmp_obj, &rt_dbg, inspect) {
+        if !do_materialize_dwarf_masked(&tmp_obj, &rt_dbg, inspect, &wrapped_mask) {
             cli_write_stderr_str("dew link: failed to materialize DWARF for checked runtime\n");
             return false;
         }
@@ -973,7 +974,7 @@ fn ln_prepare_objs(
     }
 
     if inspect {
-        if !do_write_mutation_wrappers(&work) {
+        if !do_write_mutation_wrappers_masked(&work, &wrapped_mask) {
             cli_write_stderr_str("dew link: failed to write debug mutation wrappers\n");
             return false;
         }
@@ -1184,6 +1185,10 @@ fn ln_try_in_process_elf_link(
                 let _ = cli_buf_append_slice(&sub, &tmp, 2u32, tmp.length);
                 cli_pack_push_bytes(&all_objs, &sub);
             } else if !has_entry && (tag == 84u8 || tag == 66u8) {
+                if tmp.length <= 2u32 {
+                    cli_write_stderr_str("dew link: empty --test-entry or --bench-entry symbol\n");
+                    return 1;
+                }
                 cli_buf_clear(&sub);
                 bytes_append_string(&sub, if tag == 84u8 { "D:dw_main=" } else { "D:dw_bench_target=" });
                 let _ = cli_buf_append_slice(&sub, &tmp, 2u32, tmp.length);
@@ -1607,6 +1612,56 @@ fn ln_collect_explicit_and_allowed(
     true
 }
 
+fn ln_normalize_abs_path(cwd: Ref<Array<U8>>, raw: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
+    cli_buf_clear(out);
+    let combined: Array<U8> = [];
+    if path_is_abs(raw) {
+        let _ = cli_buf_append(&combined, raw);
+    } else {
+        path_join(cwd, raw, &combined);
+    }
+    let seg_starts: Array<U32> = [];
+    let seg_ends: Array<U32> = [];
+    var seg_cnt = 0u32;
+    var p = 0u32;
+    while p < combined.length {
+        while p < combined.length && combined[p] == 47u8 {
+            p = p + 1u32;
+        }
+        let s = p;
+        while p < combined.length && combined[p] != 47u8 {
+            p = p + 1u32;
+        }
+        let slen = p - s;
+        if slen == 0u32 || (slen == 1u32 && combined[s] == 46u8) {
+            // Skip empty or "." segment
+        } else if slen == 2u32 && combined[s] == 46u8 && combined[s + 1u32] == 46u8 {
+            if seg_cnt > 0u32 {
+                seg_cnt = seg_cnt - 1u32;
+            }
+        } else {
+            if seg_cnt < seg_starts.length {
+                seg_starts[seg_cnt] = s;
+                seg_ends[seg_cnt] = p;
+            } else {
+                seg_starts.push(s);
+                seg_ends.push(p);
+            }
+            seg_cnt = seg_cnt + 1u32;
+        }
+    }
+    if seg_cnt == 0u32 {
+        out.push(47u8);
+        return;
+    }
+    var i = 0u32;
+    while i < seg_cnt {
+        out.push(47u8);
+        let _ = cli_buf_append_slice(out, &combined, seg_starts[i], seg_ends[i]);
+        i = i + 1u32;
+    }
+}
+
 // Resolves foreign `.dew.extern` namespaces via `--link-provider`, `--allow-extern`, and `dew.lock`,
 // verifies symbol ownership, and appends `O:<artifact>` / `l:<lib>` into `out_opts`.
 // Returns: -1 on error, 0 if ok (libc unchanged), 1 if resolved packages need libc.
@@ -1647,8 +1702,25 @@ fn ln_resolve_foreign_externs(
     let lock_path: Array<U8> = [];
     let has_lock = pkg_find_lockfile(&exp_lock, &cwd, &lock_path);
 
+    // Pre-collect normalized --link-object paths so provider artifacts never duplicate them.
+    let extra_objs: Array<U8> = [];
+    ln_collect_tagged(packed_opts, 79u8, &extra_objs);
+    let extra_norm: Array<U8> = [];
+    let norm_buf: Array<U8> = [];
+    let ne_pre = cli_pack_count(&extra_objs);
+    var epi = 0u32;
+    while epi < ne_pre {
+        cli_buf_clear(&exp_lock);
+        if cli_pack_get(&extra_objs, epi, &exp_lock) {
+            ln_normalize_abs_path(&cwd, &exp_lock, &norm_buf);
+            cli_pack_push_bytes(&extra_norm, &norm_buf);
+        }
+        epi = epi + 1u32;
+    }
+
     // Resolve each required symbol's namespace to a provider artifact path.
     let prov_paths: Array<U8> = [];
+    let prov_norm: Array<U8> = [];
     let sym_to_prov: Array<U32> = [];
     let all_bound_syms: Array<U8> = [];
     let pkg_libs: Array<U8> = [];
@@ -1686,10 +1758,12 @@ fn ln_resolve_foreign_externs(
                 }
                 if meta_rc == 1 { needs_libc = true; }
             }
-            var pidx = pkg_pack_index_of(&prov_paths, &art);
+            ln_normalize_abs_path(&cwd, &art, &norm_buf);
+            var pidx = pkg_pack_index_of(&prov_norm, &norm_buf);
             if pidx < 0 {
                 pidx = reinterpret::<I32>(cli_pack_count(&prov_paths));
                 cli_pack_push_bytes(&prov_paths, &art);
+                cli_pack_push_bytes(&prov_norm, &norm_buf);
             }
             sym_to_prov.push(reinterpret::<U32>(pidx));
             cli_pack_push_bytes(&all_bound_syms, &sym);
@@ -1718,25 +1792,29 @@ fn ln_resolve_foreign_externs(
         if !ln_verify_one_provider(&art, &own_syms, &all_bound_syms) {
             return -1;
         }
+        ln_normalize_abs_path(&cwd, &art, &norm_buf);
         cli_buf_clear(&tagged);
         bytes_append_string(&tagged, "O:");
         let _ = cli_buf_append(&tagged, &art);
-        cli_pack_push_bytes(out_opts, &tagged);
+        if !ln_pack_contains(&extra_norm, &norm_buf) && !ln_pack_contains(out_opts, &tagged) {
+            cli_pack_push_bytes(out_opts, &tagged);
+        }
         pi = pi + 1u32;
     }
 
     // Verify extra --link-object inputs do not shadow provider-owned symbols.
     if n_prov > 0u32 {
-        let extra_objs: Array<U8> = [];
-        ln_collect_tagged(packed_opts, 79u8, &extra_objs);
         let ne = cli_pack_count(&extra_objs);
         cli_buf_clear(&own_syms); // empty: extra objects must own ZERO provider symbols
         var ei = 0u32;
         while ei < ne {
             cli_buf_clear(&art);
-            if cli_pack_get(&extra_objs, ei, &art) && !ln_pack_contains(&prov_paths, &art) {
-                if !ln_verify_one_provider(&art, &own_syms, &all_bound_syms) {
-                    return -1;
+            if cli_pack_get(&extra_objs, ei, &art) {
+                ln_normalize_abs_path(&cwd, &art, &norm_buf);
+                if !ln_pack_contains(&prov_norm, &norm_buf) {
+                    if !ln_verify_one_provider(&art, &own_syms, &all_bound_syms) {
+                        return -1;
+                    }
                 }
             }
             ei = ei + 1u32;

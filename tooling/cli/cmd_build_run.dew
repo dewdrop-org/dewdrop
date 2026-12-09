@@ -1,20 +1,59 @@
 // Native Dew CLI commands: build, run (content-addressed cached), compile, check.
 // Delegates all linking to the standalone `dewlink` binary.
 
-fn cbr_script_cache_dir(root: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+fn cbr_make_exclusive_tmp_dir(prefix: String, out: Ref<Array<U8>>) -> Bool {
+    let base: Array<U8> = [];
+    if !env_get("TMPDIR", &base) || base.length == 0u32 || !cli_is_dir(&base) {
+        cli_buf_clear(&base);
+        bytes_append_string(&base, "/tmp");
+    }
+    let pid = process_pid();
+    let name: Array<U8> = [];
+    var attempt = 0u32;
+    while attempt < 64u32 {
+        var nonce = cli_rt_monotonic_nanos() ^ u32_pair(attempt, pid);
+        nonce = (nonce ^ (nonce >> 30u64)) * 13787848793156543929u64;
+        nonce = (nonce ^ (nonce >> 27u64)) * 10723151780598845931u64;
+        nonce = nonce ^ (nonce >> 31u64);
+        cli_buf_clear(&name);
+        bytes_append_string(&name, prefix);
+        let _ = append_u32_decimal(&name, pid);
+        name.push(45u8);
+        cli_append_hex64(&name, nonce);
+        cli_buf_clear(out);
+        path_join(&base, &name, out);
+        if rt_fs_mkdir(0u32, out) == 0 {
+            if process_chmod(out, 448u32) != 0 {
+                let _ = rt_fs_unlink(0u32, out, true);
+                return false;
+            }
+            return true;
+        }
+        attempt = attempt + 1u32;
+    }
+    cli_buf_clear(out);
+    false
+}
+
+// Returns 0 on failure, 1 for persistent user/repo cache dir, 2 for ephemeral per-invocation temp dir.
+fn cbr_script_cache_dir(root: Ref<Array<U8>>, out: Ref<Array<U8>>) -> U32 {
     let probe: Array<U8> = [];
     path_join_str(root, "self_host", &probe);
     if cli_is_dir(&probe) {
         path_join_str(root, "build/script-cache", out);
-        return process_mkdir_p(out);
+        return if process_mkdir_p(out) { 1u32 } else { 0u32 };
+    }
+    let xdg: Array<U8> = [];
+    if env_get("XDG_CACHE_HOME", &xdg) && xdg.length > 0u32 {
+        path_join_str(&xdg, "dewdrop/run-cache", out);
+        return if process_mkdir_p(out) { 1u32 } else { 0u32 };
     }
     let home: Array<U8> = [];
     if env_get("HOME", &home) && home.length > 0u32 {
         path_join_str(&home, ".cache/dewdrop/run-cache", out);
-        return process_mkdir_p(out);
+        return if process_mkdir_p(out) { 1u32 } else { 0u32 };
     }
-    bytes_append_string(out, "/tmp/dewdrop-run-cache");
-    process_mkdir_p(out)
+    if cbr_make_exclusive_tmp_dir("dewdrop-run-", out) { 2u32 } else { 0u32 }
 }
 
 fn cbr_validate_tune_flags(
@@ -214,11 +253,13 @@ pub fn cmd_build(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
         // Loop alignment tuning via native Dew tuner + dewlink
         let train_args: Array<U8> = [];
         let n = cli_pack_count(&lists);
+        let item: Array<U8> = [];
+        let v: Array<U8> = [];
         var i = 0u32;
         while i < n {
-            let item: Array<U8> = [];
+            cli_buf_clear(&item);
             if cli_pack_get(&lists, i, &item) && item.length >= 2u32 && item[0u32] == 82u8 && item[1u32] == 58u8 {
-                let v: Array<U8> = [];
+                cli_buf_clear(&v);
                 cli_buf_append_slice(&v, &item, 2u32, item.length);
                 cli_pack_push_bytes(&train_args, &v);
             }
@@ -301,6 +342,9 @@ fn cbr_locked_inputs(lock: Ref<Array<U8>>, platform: Ref<Array<U8>>, paths: Ref<
     let count = cli_pack_count(&entries);
     let dir: Array<U8> = [];
     let path: Array<U8> = [];
+    let name: Array<U8> = [];
+    let version: Array<U8> = [];
+    let libs: Array<U8> = [];
     var i = 2u32;
     while i < count {
         cli_buf_clear(&dir);
@@ -310,9 +354,9 @@ fn cbr_locked_inputs(lock: Ref<Array<U8>>, platform: Ref<Array<U8>>, paths: Ref<
         if cli_file_exists(&path) {
             cli_pack_push_bytes(paths, &path);
             if !args_buf_eq_str(platform, "wasm32") {
-                let name: Array<U8> = [];
-                let version: Array<U8> = [];
-                let libs: Array<U8> = [];
+                cli_buf_clear(&name);
+                cli_buf_clear(&version);
+                cli_buf_clear(&libs);
                 let _ = cli_pack_get(&entries, i - 2u32, &name);
                 let _ = cli_pack_get(&entries, i - 1u32, &version);
                 if pkg_entry_native_meta(&dir, &name, &version, platform, &libs) != 0 || libs.length > 0u32 {
@@ -452,10 +496,13 @@ pub fn cmd_run(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
     }
 
     let cache_dir: Array<U8> = [];
-    if !cbr_script_cache_dir(root, &cache_dir) {
+    let cache_mode = cbr_script_cache_dir(root, &cache_dir);
+    if cache_mode == 0u32 {
         cli_write_stderr_str("dew run: could not create script cache directory\n");
         return 1;
     }
+    let ephemeral_dir = cache_mode == 2u32;
+    let can_cache = reusable && !ephemeral_dir;
     let cache_name: Array<U8> = [];
     bytes_append_string(&cache_name, "dew-run-");
     cli_append_hex64(&cache_name, h);
@@ -464,13 +511,20 @@ pub fn cmd_run(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
     path_join(&cache_dir, &cache_name, &cache_bin);
 
     let no_cache = (fl.bits & 1024u32) != 0u32;
-    if no_cache || !reusable || !cli_file_exists(&cache_bin) {
+    if no_cache || !can_cache || !cli_file_exists(&cache_bin) {
         let work: Array<U8> = [];
-        if !cli_make_temp_dir("dew-run-", &work) { return 1; }
+        if !cbr_make_exclusive_tmp_dir("dew-run-work-", &work) {
+            if ephemeral_dir { cli_remove_tree(&cache_dir); }
+            return 1;
+        }
         let raw: Array<U8> = [];
         path_join_str(&work, if is_wasi { "mod.wasm" } else { "mod.o" }, &raw);
         let crc = cp_compile_object(&compiler, &cflags, &src_args, &project, &raw);
-        if crc != 0 { cli_remove_tree(&work); return crc; }
+        if crc != 0 {
+            cli_remove_tree(&work);
+            if ephemeral_dir { cli_remove_tree(&cache_dir); }
+            return crc;
+        }
 
         let tmp_out: Array<U8> = [];
         cli_buf_append(&tmp_out, &cache_bin);
@@ -492,9 +546,10 @@ pub fn cmd_run(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
         cli_remove_tree(&work);
         if lrc != 0 {
             let _ = cli_unlink_file(&tmp_out);
+            if ephemeral_dir { cli_remove_tree(&cache_dir); }
             return lrc;
         }
-        if !reusable {
+        if !can_cache {
             cli_buf_clear(&cache_bin);
             cli_buf_append(&cache_bin, &tmp_out);
         } else if !cli_rename_path(&tmp_out, &cache_bin) {
@@ -503,7 +558,7 @@ pub fn cmd_run(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
         }
     }
 
-    // For a private link, wait for execution before removing this invocation's binary.
+    // For a private or ephemeral link, wait for execution before removing this invocation's binary/dir.
     let exec_argv: Array<U8> = [];
     let tool: Array<U8> = [];
     let runner: Array<U8> = [];
@@ -512,7 +567,8 @@ pub fn cmd_run(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
         if args_buf_eq_str(&runner, "slipstream") {
             if !cli_find_env_or_tool("DEW_SLIPSTREAM", "slip", "", &tool) {
                 cli_write_stderr_str("dew run: slip runner not found\n");
-                if !reusable { let _ = cli_unlink_file(&cache_bin); }
+                if ephemeral_dir { cli_remove_tree(&cache_dir); }
+                else if !can_cache { let _ = cli_unlink_file(&cache_bin); }
                 return 1;
             }
             argv_push_bytes(&exec_argv, &tool);
@@ -522,7 +578,8 @@ pub fn cmd_run(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
         } else {
             if !process_find_str_in_path("wasmtime", &tool) {
                 cli_write_stderr_str("dew run: wasmtime not found in PATH\n");
-                if !reusable { let _ = cli_unlink_file(&cache_bin); }
+                if ephemeral_dir { cli_remove_tree(&cache_dir); }
+                else if !can_cache { let _ = cli_unlink_file(&cache_bin); }
                 return 1;
             }
             argv_push_bytes(&exec_argv, &tool);
@@ -543,15 +600,17 @@ pub fn cmd_run(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
         argv_push_bytes(&exec_argv, &tool);
     }
     let npa = cli_pack_count(&prog_args);
+    let pa: Array<U8> = [];
     var pi = 0u32;
     while pi < npa {
-        let pa: Array<U8> = [];
+        cli_buf_clear(&pa);
         if cli_pack_get(&prog_args, pi, &pa) { argv_push_bytes(&exec_argv, &pa); }
         pi = pi + 1u32;
     }
-    if !reusable {
+    if !can_cache {
         let res = process_run(&tool, &exec_argv, &cwd);
-        let _ = cli_unlink_file(&cache_bin);
+        if ephemeral_dir { cli_remove_tree(&cache_dir); }
+        else { let _ = cli_unlink_file(&cache_bin); }
         if res.spawn_err != 0 { return 1; }
         return res.exit_code;
     }
@@ -601,18 +660,19 @@ pub fn cmd_compile(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
     // Exec compiler directly so stdout/stdin pass through zero-copy!
     let argv: Array<U8> = [];
     argv_push_bytes(&argv, &compiler);
+    let tmp_arg: Array<U8> = [];
     let nc = cli_pack_count(&cflags);
     var i = 0u32;
     while i < nc {
-        let f: Array<U8> = [];
-        if cli_pack_get(&cflags, i, &f) { argv_push_bytes(&argv, &f); }
+        cli_buf_clear(&tmp_arg);
+        if cli_pack_get(&cflags, i, &tmp_arg) { argv_push_bytes(&argv, &tmp_arg); }
         i = i + 1u32;
     }
     let ns = cli_pack_count(&src_args);
     i = 0u32;
     while i < ns {
-        let s: Array<U8> = [];
-        if cli_pack_get(&src_args, i, &s) { argv_push_bytes(&argv, &s); }
+        cli_buf_clear(&tmp_arg);
+        if cli_pack_get(&src_args, i, &tmp_arg) { argv_push_bytes(&argv, &tmp_arg); }
         i = i + 1u32;
     }
     let _ = process_exec(&compiler, &argv);
@@ -660,18 +720,19 @@ pub fn cmd_check(root: Ref<Array<U8>>, start_idx: U32) -> I32 {
 
     let argv: Array<U8> = [];
     argv_push_bytes(&argv, &compiler);
+    let tmp_arg: Array<U8> = [];
     let nc = cli_pack_count(&cflags);
     var i = 0u32;
     while i < nc {
-        let f: Array<U8> = [];
-        if cli_pack_get(&cflags, i, &f) { argv_push_bytes(&argv, &f); }
+        cli_buf_clear(&tmp_arg);
+        if cli_pack_get(&cflags, i, &tmp_arg) { argv_push_bytes(&argv, &tmp_arg); }
         i = i + 1u32;
     }
     let ns = cli_pack_count(&src_args);
     i = 0u32;
     while i < ns {
-        let s: Array<U8> = [];
-        if cli_pack_get(&src_args, i, &s) { argv_push_bytes(&argv, &s); }
+        cli_buf_clear(&tmp_arg);
+        if cli_pack_get(&src_args, i, &tmp_arg) { argv_push_bytes(&argv, &tmp_arg); }
         i = i + 1u32;
     }
     let empty: Array<U8> = [];
