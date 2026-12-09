@@ -60,6 +60,7 @@ const VEC_ACTION_STRIDE: U32 = 3
 const VEC_ACTION_KIND_FP_FUSED: U32 = 4
 const VEC_MAX_BODY_ROWS: U32 = 128
 const VEC_MAX_DISP_ELEMS: U32 = 65535
+const VEC_DISP_BIAS: U32 = 65536
 const VEC_WIDTH_4: U32 = 4
 const VEC_WIDTH_8: U32 = 8
 const VEC_WIDTH_32: U32 = 32
@@ -80,6 +81,9 @@ const VEC_PLAN_FMA: U32 = 5
 const VEC_PLAN_SHIFT: U32 = 6
 const VEC_PLAN_LOAD_ZEXT32: U32 = 7
 const VEC_PLAN_MULUDQ: U32 = 8
+const VEC_PLAN_CMP_PD: U32 = 9
+const VEC_PLAN_BLEND_PD: U32 = 10
+const VEC_PLAN_BITWISE_PD: U32 = 11
 
 // U8 predicate kinds for x86_try_vec_u8_pred_reduce
 const U8_PRED_EQ: U32 = 0
@@ -394,6 +398,116 @@ fn x86_vec_parse_affine_addr(tape: Words, input: U32, idx: U32, hdr: U32, inv_ph
     u32_pair(base, disp)
 }
 
+fn x86_vec_disp_bytes(biased: U32, scale: U32) -> U32 {
+    (biased - VEC_DISP_BIAS) << scale
+}
+
+// Peel one `OP_I32_ADD(x, c)` (or canonicalized `x + (0 - c)`) or `OP_I32_SUB(x, c)` layer
+// if |c| <= VEC_MAX_DISP_ELEMS and accumulated displacement stays within [-VEC_MAX_DISP_ELEMS, +VEC_MAX_DISP_ELEMS].
+fn x86_vec_peel_disp(tape: Words, row: U32, cur_biased: U32) -> U64 {
+    let op = tape[row];
+    if op == OP_I32_ADD {
+        let l = unalias(tape, tape[row + 1]);
+        let r = unalias(tape, tape[row + 2]);
+        if tape[l] == OP_CONST || tape[r] == OP_CONST {
+            let lit = if tape[l] == OP_CONST { l } else { r };
+            let other = if lit == l { r } else { l };
+            let n = constant_bits_at(tape, lit);
+            if n <= u32_pair(VEC_MAX_DISP_ELEMS, 0) {
+                let nb = cur_biased + u32_low(n);
+                if nb > VEC_DISP_BIAS + VEC_MAX_DISP_ELEMS { return U64_MAX; }
+                return u32_pair(other, nb);
+            }
+            let neg = 0u32 - u32_low(n);
+            if u32_high(n) == 0 && neg >= 1 && neg <= VEC_MAX_DISP_ELEMS {
+                if cur_biased <= neg { return U64_MAX; }
+                return u32_pair(other, cur_biased - neg);
+            }
+        }
+    } else if op == OP_I32_SUB {
+        let l = unalias(tape, tape[row + 1]);
+        let r = unalias(tape, tape[row + 2]);
+        if tape[r] == OP_CONST {
+            let n = constant_bits_at(tape, r);
+            if n <= u32_pair(VEC_MAX_DISP_ELEMS, 0) {
+                let c = u32_low(n);
+                if cur_biased <= c { return U64_MAX; }
+                return u32_pair(l, cur_biased - c);
+            }
+        }
+    }
+    u32_pair(row, cur_biased)
+}
+
+// Parse signed affine index expression into u32_pair(base_row_or_0, biased_disp) where
+// biased_disp = VEC_DISP_BIAS + signed_disp, signed_disp in [-VEC_MAX_DISP_ELEMS, +VEC_MAX_DISP_ELEMS].
+// Matches: idx, idx +/- c, base + idx, (base + idx) +/- c, base + (idx +/- c), (base +/- c) + idx,
+// and combinations thereof where `base` is a loop-invariant U32 (or invariant header phi).
+fn x86_vec_parse_signed_affine_addr(tape: Words, input: U32, idx: U32, hdr: U32, inv_phis: Words) -> U64 {
+    let p0 = x86_vec_peel_disp(tape, unalias(tape, input), VEC_DISP_BIAS);
+    if p0 == U64_MAX { return U64_MAX; }
+    let row = u32_low(p0);
+    let disp0 = u32_high(p0);
+    if row == idx { return u32_pair(0, disp0); }
+    if tape[row] != OP_I32_ADD { return U64_MAX; }
+    let l = unalias(tape, tape[row + 1]);
+    let r = unalias(tape, tape[row + 2]);
+    let pl = x86_vec_peel_disp(tape, l, disp0);
+    if pl != U64_MAX && u32_low(pl) == idx {
+        if x86_vec_valid_u32_inv_or_phi(tape, r, hdr, inv_phis) {
+            return u32_pair(r, u32_high(pl));
+        }
+        let pr_b = x86_vec_peel_disp(tape, r, u32_high(pl));
+        if pr_b != U64_MAX && x86_vec_valid_u32_inv_or_phi(tape, u32_low(pr_b), hdr, inv_phis) {
+            return u32_pair(u32_low(pr_b), u32_high(pr_b));
+        }
+    }
+    let pr = x86_vec_peel_disp(tape, r, disp0);
+    if pr != U64_MAX && u32_low(pr) == idx {
+        if x86_vec_valid_u32_inv_or_phi(tape, l, hdr, inv_phis) {
+            return u32_pair(l, u32_high(pr));
+        }
+        let pl_b = x86_vec_peel_disp(tape, l, u32_high(pr));
+        if pl_b != U64_MAX && x86_vec_valid_u32_inv_or_phi(tape, u32_low(pl_b), hdr, inv_phis) {
+            return u32_pair(u32_low(pl_b), u32_high(pl_b));
+        }
+    }
+    U64_MAX
+}
+
+// Emit exact 64-bit lower (underflow) and upper bounds checks for one signed-disp stream.
+// Precondition: rdx = lim_vec (zero-extended U32). Clobbers rax, rcx; preserves rdx.
+fn x86_vec_emit_stream_bounds(code: Words, tape: Words, len_home: U32, base_idx: U64, smin_max: U64, exits: Words) -> Unit {
+    let sbase = u32_low(base_idx);
+    let idx_home = u32_high(base_idx);
+    let smin_b = u32_low(smin_max);
+    let smax_b = u32_high(smin_max);
+    if smin_b < VEC_DISP_BIAS {
+        let neg_min = VEC_DISP_BIAS - smin_b;
+        native_slot(code, X86_REG_RCX, idx_home, true, false);
+        if sbase != 0 {
+            native_read(code, tape, sbase, X86_REG_RAX);
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RAX);
+        }
+        x86_cmp_reg_imm(code, X86_REG_RCX, u32_pair(neg_min, 0), true);
+        exits.push(native_jump(code, X86_JCC_JB));
+    }
+    if sbase == 0 {
+        x86_move(code, X86_REG_RCX, X86_REG_RDX, true);
+    } else {
+        native_read(code, tape, sbase, X86_REG_RCX);
+        x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RDX);
+    }
+    if smax_b > VEC_DISP_BIAS {
+        x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, smax_b - VEC_DISP_BIAS, true);
+    } else if smax_b < VEC_DISP_BIAS {
+        x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_SUB, VEC_DISP_BIAS - smax_b, true);
+    }
+    native_slot(code, X86_REG_RAX, len_home, true, false);
+    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
+    exits.push(native_jump(code, X86_JCC_JA));
+}
+
 fn x86_vec_find_read_act_f64(load_call: U32, load_f64: U32, hdr: U32, probes: Words, actions: Words) -> U64 {
     var ai = 0u32;
     while ai < actions.length && actions[ai] < load_call { ai = ai + VEC_ACTION_STRIDE; }
@@ -488,6 +602,52 @@ fn x86_vec_f64_hfms4(code: Words, is_sub: Bool, sum_xmm: U32, vx: U32, vy: U32) 
     x86_vex_fma_reg(code, fma_kind, true, sum_xmm, 0, 1);
 }
 
+// Bit-exact left-to-right IEEE-754 chained two-term reduction of 4 F64 lanes:
+//   for k in 0..4: sum_xmm = (sum_xmm op1 v1[k]) op2 v2[k]
+// Clobbers xmm0 and xmm1; requires v1, v2, sum_xmm all >= 2.
+fn x86_vec_f64_hsum4_pair(code: Words, ops_pack: U32, sum_xmm: U32, v1: U32, v2: U32) -> Unit {
+    let op1 = ops_pack & 15;
+    let op2 = (ops_pack >> 8) & 15;
+    let unpck = x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_PP_66, X86_OP_VUNPCKHPD);
+    // Lane 0
+    x86_vex_fp_math_reg(code, op1, true, sum_xmm, sum_xmm, v1);
+    x86_vex_fp_math_reg(code, op2, true, sum_xmm, sum_xmm, v2);
+    // Lane 1
+    x86_vex_vec_bin(code, unpck, 0, v1, v1);
+    x86_vex_vec_bin(code, unpck, 1, v2, v2);
+    x86_vex_fp_math_reg(code, op1, true, sum_xmm, sum_xmm, 0);
+    x86_vex_fp_math_reg(code, op2, true, sum_xmm, sum_xmm, 1);
+    // Lane 2
+    x86_vex_extract128(code, 0, v1, 1, true);
+    x86_vex_extract128(code, 1, v2, 1, true);
+    x86_vex_fp_math_reg(code, op1, true, sum_xmm, sum_xmm, 0);
+    x86_vex_fp_math_reg(code, op2, true, sum_xmm, sum_xmm, 1);
+    // Lane 3
+    x86_vex_vec_bin(code, unpck, 0, 0, 0);
+    x86_vex_vec_bin(code, unpck, 1, 1, 1);
+    x86_vex_fp_math_reg(code, op1, true, sum_xmm, sum_xmm, 0);
+    x86_vex_fp_math_reg(code, op2, true, sum_xmm, sum_xmm, 1);
+}
+
+// Horizontal 4-lane F64 min/max reduction of `acc_vec` into scalar `acc_xmm` (preserving `acc` as 2nd operand).
+// Clobbers xmm0 and xmm1; requires acc_vec >= 2.
+fn x86_vec_f64_hminmax4(code: Words, is_max: Bool, acc_xmm: U32, acc_vec: U32) -> Unit {
+    let opb = if is_max { 0x5Fu32 } else { 0x5Du32 };
+    let sd_spec = 1u32 | (3u32 << 8) | (opb << 16); // VMINSD / VMAXSD (0F, F2)
+    let unpck = x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_PP_66, X86_OP_VUNPCKHPD);
+    // Lane 0 into acc_xmm (acc_xmm already holds initial value; lane 0 of acc_vec already includes it)
+    x86_vex_vec_bin(code, sd_spec, acc_xmm, acc_vec, acc_xmm);
+    // Lane 1
+    x86_vex_vec_bin(code, unpck, 1, acc_vec, acc_vec);
+    x86_vex_vec_bin(code, sd_spec, acc_xmm, 1, acc_xmm);
+    // Lane 2
+    x86_vex_extract128(code, 1, acc_vec, 1, true);
+    x86_vex_vec_bin(code, sd_spec, acc_xmm, 1, acc_xmm);
+    // Lane 3
+    x86_vex_vec_bin(code, unpck, 1, 1, 1);
+    x86_vex_vec_bin(code, sd_spec, acc_xmm, 1, acc_xmm);
+}
+
 // ============================================================================
 // Pass 1: General Straight-Line F64 DAG Map / Fill / Stencil / AXPY Vectorizer
 //
@@ -502,9 +662,14 @@ fn x86_vec_f64_hfms4(code: Words, is_sub: Bool, sum_xmm: U32, vx: U32, vy: U32) 
 // Emits bit-exact 4-wide AVX2 (FMA emitted ONLY when scalar tape already fused).
 // ============================================================================
 
-const F64_DAG_MAX_STREAMS: U32 = 4
-const F64_DAG_MAX_INVS: U32 = 4
-const F64_DAG_FRAME_BYTES: U32 = 160
+const F64_DAG_MAX_STREAMS: U32 = 6
+const F64_DAG_MAX_INVS: U32 = 6
+const F64_DAG_MAX_STORES: U32 = 4
+const F64_DAG_FRAME_BYTES: U32 = 176
+
+fn x86_f64_dag_stream_reg(sid: U32) -> U32 {
+    if sid < 4 { X86_REG_R8 + sid } else { X86_REG_R13 + (sid - 4) }
+}
 
 fn x86_f64_dag_find_stream(streams: Words, pi: U32, base_row: U32) -> U32 {
     var i = 0u32;
@@ -541,12 +706,38 @@ fn x86_f64_dag_find_reg(reg_rows: Words, reg_ids: Words, val: U32) -> U32 {
     U32_MAX
 }
 
+fn x86_f64_dag_pin_row(reg_rows: Words, reg_pins: Words, val: U32, until_row: U32) -> Unit {
+    var i = 0u32;
+    while i < reg_rows.length {
+        if reg_rows[i] == val {
+            if until_row > reg_pins[i] { reg_pins[i] = until_row; }
+            return;
+        }
+        i = i + 1;
+    }
+}
+
 fn x86_f64_dag_alloc_reg(tape: Words, reg_rows: Words, reg_ids: Words, row: U32, avoid1: U32, avoid2: U32) -> U32 {
     var i = 0u32;
     while i < reg_rows.length {
         let rid = reg_ids[i];
         if rid != avoid1 && rid != avoid2 && (reg_rows[i] == 0 || tape[reg_rows[i] + 4] <= row) {
             reg_rows[i] = row;
+            return rid;
+        }
+        i = i + 1;
+    }
+    U32_MAX
+}
+
+fn x86_f64_dag_alloc_reg_pin(tape: Words, reg_rows: Words, reg_ids: Words, reg_pins: Words, row: U32, avoid_pair: U64) -> U32 {
+    var i = 0u32;
+    while i < reg_rows.length {
+        let rid = reg_ids[i];
+        if rid != u32_low(avoid_pair) && rid != u32_high(avoid_pair) &&
+            (reg_rows[i] == 0 || (tape[reg_rows[i] + 4] <= row && reg_pins[i] <= row)) {
+            reg_rows[i] = row;
+            reg_pins[i] = 0;
             return rid;
         }
         i = i + 1;
@@ -567,6 +758,98 @@ fn x86_f64_dag_inv_reg(tape: Words, hdr: U32, val: U32, inv_vals: Words, inv_reg
     inv_regs[slot]
 }
 
+fn x86_f64_dag_const_mask_reg(tag: U32, inv_vals: Words, inv_regs: Words) -> U32 {
+    // Sentinel values in inv_vals: 1 = abs mask (0x7FFF..FFFF), 2 = neg mask (0x8000..0000).
+    var i = 0u32;
+    while i < inv_vals.length {
+        if inv_vals[i] == tag { return inv_regs[i]; }
+        i = i + 1;
+    }
+    if inv_vals.length >= inv_regs.length { return U32_MAX; }
+    let slot = inv_vals.length;
+    inv_vals.push(tag);
+    inv_regs[slot]
+}
+
+fn x86_f64_dag_cmp_pred(op: U32) -> U32 {
+    if op == OP_F64_EQ { return 0; }
+    if op == OP_F64_NE { return 4; }
+    if op == OP_F64_LT { return X86_VCMPPD_LT_OQ; }
+    if op == OP_F64_LE { return X86_VCMPPD_LE_OQ; }
+    if op == OP_F64_GT { return 14; }
+    X86_VCMPPD_GE_OQ
+}
+
+fn x86_f64_dag_pure_diamond(tape: Words, br: U32, lb: U32, out_info: Words) -> Bool {
+    let blk1 = tape[br + 2];
+    let blk2 = tape[br + 6];
+    if blk1 <= br || blk2 <= br || blk1 >= lb || blk2 >= lb || blk1 == blk2 { return false; }
+    if tape[blk1] != OP_BLOCK || tape[blk2] != OP_BLOCK { return false; }
+    let first_blk = if blk1 < blk2 { blk1 } else { blk2 };
+    let second_blk = if blk1 < blk2 { blk2 } else { blk1 };
+    var e1 = 0u32;
+    var r = first_blk + VEC_TAPE_STRIDE;
+    while r < second_blk {
+        let op = tape[r];
+        if op == OP_EDGE {
+            if e1 != 0 || tape[r + 3] != 0 { return false; }
+            e1 = r;
+        } else if e1 != 0 {
+            if !x86_vec_meta(op) { return false; }
+        } else if op == OP_RUNTIME_CALL || op == OP_CALL || op == OP_BRANCH || op == OP_BLOCK ||
+            op == OP_MUTABLE_PHI || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_RETURN {
+            return false;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if e1 == 0 { return false; }
+    let join_blk = tape[e1 + 2];
+    if join_blk <= second_blk || join_blk >= lb || tape[join_blk] != OP_BLOCK { return false; }
+    var e2 = 0u32;
+    r = second_blk + VEC_TAPE_STRIDE;
+    while r < join_blk {
+        let op = tape[r];
+        if op == OP_EDGE {
+            if e2 != 0 || tape[r + 3] != 0 || tape[r + 2] != join_blk { return false; }
+            e2 = r;
+        } else if e2 != 0 {
+            if !x86_vec_meta(op) { return false; }
+        } else if op == OP_RUNTIME_CALL || op == OP_CALL || op == OP_BRANCH || op == OP_BLOCK ||
+            op == OP_MUTABLE_PHI || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_RETURN {
+            return false;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if e2 == 0 { return false; }
+    var last_phi = join_blk;
+    r = join_blk + VEC_TAPE_STRIDE;
+    while r < lb {
+        let op = tape[r];
+        if op == OP_PHI {
+            let pe1 = tape[r + 1];
+            let pe2 = tape[r + 2];
+            if !((pe1 == e1 && pe2 == e2) || (pe1 == e2 && pe2 == e1)) { return false; }
+            if tape[r + 6] != TY_F64 { return false; }
+            last_phi = r;
+        } else if !x86_vec_meta(op) {
+            break;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if last_phi == join_blk { return false; }
+    let te = if blk1 < blk2 { e1 } else { e2 };
+    let fe = if blk1 < blk2 { e2 } else { e1 };
+    out_info.push(te);
+    out_info.push(fe);
+    out_info.push(join_blk);
+    out_info.push(last_phi);
+    true
+}
+
 fn x86_f64_dag_emit_plan(code: Words, plan: Words) -> Unit {
     var pe = 0u32;
     while pe < plan.length {
@@ -575,25 +858,42 @@ fn x86_f64_dag_emit_plan(code: Words, plan: Words) -> Unit {
         let a1 = plan[pe + 2];
         let a2 = plan[pe + 3];
         if kind == VEC_PLAN_LOAD || kind == VEC_PLAN_STORE {
-            let base_reg = X86_REG_R8 + a1;
+            let base_reg = x86_f64_dag_stream_reg(a1);
             x86_vex_vec_mem_sib(code, dst, base_reg | (X86_REG_RAX << 8) | (VEC_SCALE_U64 << 16),
-                a2 << VEC_SCALE_U64, kind == VEC_PLAN_STORE);
+                x86_vec_disp_bytes(a2, VEC_SCALE_U64), kind == VEC_PLAN_STORE);
         } else if kind == VEC_PLAN_BIN {
             x86_vex_vector_binary_op(code, a1, VEC_SHAPE_F64X4, dst, a2 & 15, (a2 >> 8) & 15);
         } else if kind == VEC_PLAN_UNARY {
             x86_vex_vec_sqrt_pd(code, true, dst, a2);
+        } else if kind == VEC_PLAN_CMP_PD {
+            x86_vex_vcmppd(code, dst, a2 & 15, (a2 >> 8) & 15, a1);
+        } else if kind == VEC_PLAN_BLEND_PD {
+            x86_vex_vblendvpd(code, dst, a2 & 15, (a2 >> 8) & 15, a1);
+        } else if kind == VEC_PLAN_BITWISE_PD {
+            x86_vex_vec_bin(code, 1u32 | (5u32 << 8) | (a1 << 16), dst, a2 & 15, (a2 >> 8) & 15);
         } else if kind == VEC_PLAN_FMA {
-            let is_sub = (a1 & 1) != 0;
             let acc_r = a2 & 15;
             let x_r = (a2 >> 8) & 15;
             let y_r = (a2 >> 16) & 15;
-            if dst == y_r {
-                x86_vex_vec_fma213_pd(code, is_sub, true, dst, x_r, acc_r);
-            } else if dst == x_r {
-                x86_vex_vec_fma213_pd(code, is_sub, true, dst, y_r, acc_r);
+            if a1 == 2 {
+                if dst == y_r {
+                    x86_vex_vec_fmsub213_pd(code, true, dst, x_r, acc_r);
+                } else if dst == x_r {
+                    x86_vex_vec_fmsub213_pd(code, true, dst, y_r, acc_r);
+                } else {
+                    if dst != acc_r { x86_vex_vec_move(code, dst, acc_r, true); }
+                    x86_vex_vec_fmsub_pd(code, true, dst, x_r, y_r);
+                }
             } else {
-                if dst != acc_r { x86_vex_vec_move(code, dst, acc_r, true); }
-                x86_vex_vec_fma_pd(code, is_sub, true, dst, x_r, y_r);
+                let is_sub = (a1 & 1) != 0;
+                if dst == y_r {
+                    x86_vex_vec_fma213_pd(code, is_sub, true, dst, x_r, acc_r);
+                } else if dst == x_r {
+                    x86_vex_vec_fma213_pd(code, is_sub, true, dst, y_r, acc_r);
+                } else {
+                    if dst != acc_r { x86_vex_vec_move(code, dst, acc_r, true); }
+                    x86_vex_vec_fma_pd(code, is_sub, true, dst, x_r, y_r);
+                }
             }
         }
         pe = pe + 4;
@@ -656,39 +956,54 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     }
     if free_xmms.length < 3 { return false; }
 
-    // Locate the single SET64 store in (body, lb) first so stream 0 is always dst.
-    var store_call = 0u32;
+    // Locate all SET64 stores in (body, lb) first (up to F64_DAG_MAX_STORES) and reserve their streams.
+    // store_info stride 5: [call_row, reint_row, f64_val_row, sid, disp]
+    let streams: Array<U32> = []; // [pi, base_row, max_disp, min_disp]
+    let store_info: Array<U32> = [];
+    let dst_disp_by_stream: Array<U32> = [U32_MAX, U32_MAX, U32_MAX, U32_MAX, U32_MAX, U32_MAX];
+    var dst_stream_mask = 0u32;
+    var expect_acts = 0u32;
     var r = body + VEC_TAPE_STRIDE;
     while r < lb {
         if tape[r] == OP_RUNTIME_CALL {
             let svc = tape[r + 1] & RUNTIME_SVC_MASK;
             if svc == SVC_VIEW_SET64 || svc == SVC_ARRAY_SET64 {
-                if store_call != 0 || tape[r + 3] != 0 { return false; }
-                store_call = r;
+                if store_info.length >= F64_DAG_MAX_STORES * 5u32 || tape[r + 3] != 0 { return false; }
+                let st_act = x86_vec_find_write_act_f64(r, hdr, probes, actions);
+                if st_act == U64_MAX { return false; }
+                let dst_pi = u32_low(st_act);
+                let st_idx_arg = tape[tape[r + 2] + 2];
+                if st_idx_arg == 0 || tape[st_idx_arg + 2] == 0 { return false; }
+                let st_addr = x86_vec_parse_signed_affine_addr(tape, tape[st_idx_arg + 1], idx, hdr, &inv_phis);
+                if st_addr == U64_MAX { return false; }
+                let dst_base = u32_low(st_addr);
+                let dst_disp = u32_high(st_addr);
+                let st_raw_val = unalias(tape, tape[tape[st_idx_arg + 2] + 1]);
+                var st_reint = 0u32;
+                var st_f64_val = st_raw_val;
+                if tape[st_raw_val] == OP_I64_REINTERPRET_F64 {
+                    if st_raw_val <= body || st_raw_val >= lb || tape[st_raw_val + 4] > lb { return false; }
+                    st_reint = st_raw_val;
+                    st_f64_val = unalias(tape, tape[st_raw_val + 1]);
+                } else if tape[st_raw_val + 6] != TY_F64 {
+                    return false;
+                }
+                let sid = x86_f64_dag_add_stream(&streams, dst_pi, dst_base, dst_disp);
+                if sid == U32_MAX { return false; }
+                if dst_disp_by_stream[sid] != U32_MAX { return false; }
+                dst_disp_by_stream[sid] = dst_disp;
+                dst_stream_mask = dst_stream_mask | (1u32 << sid);
+                store_info.push(r);
+                store_info.push(st_reint);
+                store_info.push(st_f64_val);
+                store_info.push(sid);
+                store_info.push(dst_disp);
+                expect_acts = expect_acts + 1;
             }
         }
         r = r + VEC_TAPE_STRIDE;
     }
-    if store_call == 0 { return false; }
-    let st_act = x86_vec_find_write_act_f64(store_call, hdr, probes, actions);
-    if st_act == U64_MAX { return false; }
-    let dst_pi = u32_low(st_act);
-    let st_idx_arg = tape[tape[store_call + 2] + 2];
-    if st_idx_arg == 0 || tape[st_idx_arg + 2] == 0 { return false; }
-    let st_addr = x86_vec_parse_affine_addr(tape, tape[st_idx_arg + 1], idx, hdr, &inv_phis);
-    if st_addr == U64_MAX { return false; }
-    let dst_base = u32_low(st_addr);
-    let dst_disp = u32_high(st_addr);
-    let st_raw_val = unalias(tape, tape[tape[st_idx_arg + 2] + 1]);
-    var st_reint = 0u32;
-    var st_f64_val = st_raw_val;
-    if tape[st_raw_val] == OP_I64_REINTERPRET_F64 {
-        if st_raw_val <= body || st_raw_val >= lb || tape[st_raw_val + 4] > lb { return false; }
-        st_reint = st_raw_val;
-        st_f64_val = unalias(tape, tape[st_raw_val + 1]);
-    } else if tape[st_raw_val + 6] != TY_F64 {
-        return false;
-    }
+    if store_info.length == 0 { return false; }
 
     // Reserve up to F64_DAG_MAX_INVS registers from the end of free_xmms for invariants,
     // leaving at least 2 working registers for the DAG.
@@ -697,10 +1012,12 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     let work_cnt = free_xmms.length - max_invs;
     let reg_rows: Array<U32> = [];
     let reg_ids: Array<U32> = [];
+    let reg_pins: Array<U32> = [];
     var wi = 0u32;
     while wi < work_cnt {
         reg_rows.push(0);
         reg_ids.push(free_xmms[wi]);
+        reg_pins.push(0);
         wi = wi + 1;
     }
     let inv_regs: Array<U32> = [];
@@ -710,33 +1027,56 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
         ii = ii + 1;
     }
     let inv_vals: Array<U32> = [];
-    let streams: Array<U32> = []; // [pi, base_row, max_disp, min_disp]
-    let _ = x86_f64_dag_add_stream(&streams, dst_pi, dst_base, dst_disp);
     let plan: Array<U32> = [];
 
-    // Pending GET64 calls waiting for OP_F64_REINTERPRET_I64: [call_row, stream_id, disp]
+    // Pending GET64 calls waiting for OP_F64_REINTERPRET_I64: [call_row, lbase, ldisp]
     let pend_loads: Array<U32> = [];
-    var expect_acts = 1u32;
-    var saw_store = false;
+    // Pending f64_abs chains: [reint_i64_row, src_f64_reg, and_row]
+    let pend_abs: Array<U32> = [];
+    // SSA rows currently holding a vcmppd mask (vs an F64 value)
+    let cmp_rows: Array<U32> = [];
+    // Active pure diamond state
+    var dm_active = false;
+    var dm_br = 0u32;
+    var dm_te = 0u32;
+    var dm_fe = 0u32;
+    var dm_join = 0u32;
+    var dm_last_phi = 0u32;
+    var dm_cond_reg = U32_MAX;
+    var written_mask = 0u32;
+    var stores_done = 0u32;
 
     r = body + VEC_TAPE_STRIDE;
     while r < lb {
         let op = tape[r];
-        if r == store_call {
+        var st_idx = U32_MAX;
+        var is_st_reint = false;
+        var sk = 0u32;
+        while sk < store_info.length {
+            if store_info[sk] == r { st_idx = sk; break; }
+            if store_info[sk + 1] == r && r != 0 { is_st_reint = true; break; }
+            sk = sk + 5;
+        }
+        if st_idx != U32_MAX {
+            if dm_active { return false; }
+            let st_f64_val = store_info[st_idx + 2];
+            let st_sid = store_info[st_idx + 3];
+            let st_disp = store_info[st_idx + 4];
             var sreg = x86_f64_dag_find_reg(&reg_rows, &reg_ids, st_f64_val);
             if sreg == U32_MAX { sreg = x86_f64_dag_inv_reg(tape, hdr, st_f64_val, &inv_vals, &inv_regs); }
             if sreg == U32_MAX { return false; }
-            plan.push(VEC_PLAN_STORE); plan.push(sreg); plan.push(0); plan.push(dst_disp);
-            saw_store = true;
-        } else if r == st_reint || r == idx_upd {
+            plan.push(VEC_PLAN_STORE); plan.push(sreg); plan.push(st_sid); plan.push(st_disp);
+            written_mask = written_mask | (1u32 << st_sid);
+            stores_done = stores_done + 1;
+        } else if is_st_reint || r == idx_upd {
             // already validated
         } else if op == OP_RUNTIME_CALL {
-            if saw_store { return false; }
+            if dm_active { return false; }
             let svc = tape[r + 1] & RUNTIME_SVC_MASK;
             if (svc != SVC_VIEW_GET64 && svc != SVC_ARRAY_GET64) || tape[r + 4] > lb { return false; }
             let idx_arg = tape[tape[r + 2] + 2];
             if idx_arg == 0 { return false; }
-            let addr = x86_vec_parse_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
+            let addr = x86_vec_parse_signed_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
             if addr == U64_MAX { return false; }
             let lbase = u32_low(addr);
             let ldisp = u32_high(addr);
@@ -746,9 +1086,10 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
                 let lpi = u32_low(ract);
                 let sid = x86_f64_dag_add_stream(&streams, lpi, lbase, ldisp);
                 if sid == U32_MAX { return false; }
-                if sid == 0 && ldisp != dst_disp { return false; }
+                if (written_mask & (1u32 << sid)) != 0 { return false; }
+                if (dst_stream_mask & (1u32 << sid)) != 0 && ldisp != dst_disp_by_stream[sid] { return false; }
                 expect_acts = expect_acts + (u32_high(ract) >> 1);
-                let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
                 if dr == U32_MAX { return false; }
                 plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(ldisp);
             } else if tape[r + 6] == TY_U64 || tape[r + 6] == TY_I64 {
@@ -758,29 +1099,110 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             } else {
                 return false;
             }
+        } else if op == OP_I64_REINTERPRET_F64 {
+            // Possible start of `f64_abs`: bits_to_f64(f64_to_bits(x) & 0x7FFF_FFFF_FFFF_FFFF)
+            if tape[r + 4] > lb { return false; }
+            let src = unalias(tape, tape[r + 1]);
+            var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
+            if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
+            if sr == U32_MAX { return false; }
+            let lu1 = tape[r + 4];
+            if lu1 > r && lu1 < lb && tape[lu1] == OP_I64_AND && tape[lu1 + 4] < lb {
+                x86_f64_dag_pin_row(&reg_rows, &reg_pins, src, tape[lu1 + 4]);
+            }
+            pend_abs.push(r);
+            pend_abs.push(sr);
+            pend_abs.push(0);
+        } else if op == OP_I64_AND {
+            if tape[r + 4] > lb { return false; }
+            let l = unalias(tape, tape[r + 1]);
+            let rr_n = unalias(tape, tape[r + 2]);
+            var matched_abs = false;
+            var ak = 0u32;
+            while ak < pend_abs.length {
+                if pend_abs[ak] != 0 && pend_abs[ak + 2] == 0 {
+                    if (l == pend_abs[ak] && tape[rr_n] == OP_CONST && constant_bits_at(tape, rr_n) == 0x7FFF_FFFF_FFFF_FFFFu64) ||
+                        (rr_n == pend_abs[ak] && tape[l] == OP_CONST && constant_bits_at(tape, l) == 0x7FFF_FFFF_FFFF_FFFFu64) {
+                        pend_abs[ak + 2] = r;
+                        matched_abs = true;
+                        break;
+                    }
+                }
+                ak = ak + 3;
+            }
+            if !matched_abs && !dm_active {
+                // Also handle `bits_to_f64(a[i] & 0x7FFF_FFFF_FFFF_FFFF)` where canonicalization cancelled f64_to_bits(bits_to_f64(..)).
+                var src_load = 0u32;
+                if tape[rr_n] == OP_CONST && constant_bits_at(tape, rr_n) == 0x7FFF_FFFF_FFFF_FFFFu64 { src_load = l; }
+                else if tape[l] == OP_CONST && constant_bits_at(tape, l) == 0x7FFF_FFFF_FFFF_FFFFu64 { src_load = rr_n; }
+                if src_load != 0 {
+                    var pk = 0u32;
+                    while pk < pend_loads.length {
+                        if pend_loads[pk] == src_load {
+                            let ract = x86_vec_find_read_act_f64(src_load, src_load, hdr, probes, actions);
+                            if ract == U64_MAX { return false; }
+                            let lpi = u32_low(ract);
+                            let sid = x86_f64_dag_add_stream(&streams, lpi, pend_loads[pk + 1], pend_loads[pk + 2]);
+                            if sid == U32_MAX { return false; }
+                            if (written_mask & (1u32 << sid)) != 0 { return false; }
+                            if (dst_stream_mask & (1u32 << sid)) != 0 && pend_loads[pk + 2] != dst_disp_by_stream[sid] { return false; }
+                            expect_acts = expect_acts + (u32_high(ract) >> 1);
+                            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                            if dr == U32_MAX { return false; }
+                            plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[pk + 2]);
+                            if tape[r + 4] < lb { x86_f64_dag_pin_row(&reg_rows, &reg_pins, r, tape[r + 4]); }
+                            pend_loads[pk] = 0;
+                            pend_abs.push(src_load);
+                            pend_abs.push(dr);
+                            pend_abs.push(r);
+                            matched_abs = true;
+                            break;
+                        }
+                        pk = pk + 3;
+                    }
+                }
+            }
+            if !matched_abs { return false; }
         } else if op == OP_F64_REINTERPRET_I64 {
-            if saw_store || tape[r + 4] > lb { return false; }
-            let src_call = unalias(tape, tape[r + 1]);
+            if tape[r + 4] > lb { return false; }
+            let src_n = unalias(tape, tape[r + 1]);
             var pk = 0u32;
             var found_p = U32_MAX;
             while pk < pend_loads.length {
-                if pend_loads[pk] == src_call { found_p = pk; break; }
+                if pend_loads[pk] == src_n { found_p = pk; break; }
                 pk = pk + 3;
             }
-            if found_p == U32_MAX { return false; }
-            let ract = x86_vec_find_read_act_f64(src_call, r, hdr, probes, actions);
-            if ract == U64_MAX { return false; }
-            let lpi = u32_low(ract);
-            let sid = x86_f64_dag_add_stream(&streams, lpi, pend_loads[found_p + 1], pend_loads[found_p + 2]);
-            if sid == U32_MAX { return false; }
-            if sid == 0 && pend_loads[found_p + 2] != dst_disp { return false; }
-            expect_acts = expect_acts + (u32_high(ract) >> 1);
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
-            if dr == U32_MAX { return false; }
-            plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[found_p + 2]);
-            pend_loads[found_p] = 0; // consumed
+            if found_p != U32_MAX {
+                if dm_active { return false; }
+                let ract = x86_vec_find_read_act_f64(src_n, r, hdr, probes, actions);
+                if ract == U64_MAX { return false; }
+                let lpi = u32_low(ract);
+                let sid = x86_f64_dag_add_stream(&streams, lpi, pend_loads[found_p + 1], pend_loads[found_p + 2]);
+                if sid == U32_MAX { return false; }
+                if (written_mask & (1u32 << sid)) != 0 { return false; }
+                if (dst_stream_mask & (1u32 << sid)) != 0 && pend_loads[found_p + 2] != dst_disp_by_stream[sid] { return false; }
+                expect_acts = expect_acts + (u32_high(ract) >> 1);
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[found_p + 2]);
+                pend_loads[found_p] = 0; // consumed
+            } else {
+                var ak = 0u32;
+                var found_a = U32_MAX;
+                while ak < pend_abs.length {
+                    if pend_abs[ak] != 0 && pend_abs[ak + 2] == src_n { found_a = ak; break; }
+                    ak = ak + 3;
+                }
+                if found_a == U32_MAX { return false; }
+                let mr = x86_f64_dag_const_mask_reg(1, &inv_vals, &inv_regs);
+                if mr == U32_MAX { return false; }
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_BITWISE_PD); plan.push(dr); plan.push(0x54u32); plan.push(pend_abs[found_a + 1] | (mr << 8));
+                pend_abs[found_a] = 0;
+            }
         } else if op == OP_F64_ADD || op == OP_F64_SUB || op == OP_F64_MUL || op == OP_F64_DIV {
-            if saw_store || tape[r + 4] > lb { return false; }
+            if tape[r + 4] > lb { return false; }
             let lhs = unalias(tape, tape[r + 1]);
             let rhs = unalias(tape, tape[r + 2]);
             var lr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, lhs);
@@ -788,7 +1210,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             if lr == U32_MAX { lr = x86_f64_dag_inv_reg(tape, hdr, lhs, &inv_vals, &inv_regs); }
             if rr == U32_MAX { rr = x86_f64_dag_inv_reg(tape, hdr, rhs, &inv_vals, &inv_regs); }
             if lr == U32_MAX || rr == U32_MAX { return false; }
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
             if dr == U32_MAX { return false; }
             let vop = match op {
                 OP_F64_ADD => OP_VEC_ADD
@@ -798,16 +1220,27 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             };
             plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(vop); plan.push(lr | (rr << 8));
         } else if op == OP_F64_SQRT {
-            if saw_store || tape[r + 4] > lb { return false; }
+            if tape[r + 4] > lb { return false; }
             let src = unalias(tape, tape[r + 1]);
             var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
             if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
             if sr == U32_MAX { return false; }
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
             if dr == U32_MAX { return false; }
             plan.push(VEC_PLAN_UNARY); plan.push(dr); plan.push(op); plan.push(sr);
-        } else if op == OP_F64_FMADD || op == OP_F64_FNMADD {
-            if saw_store || tape[r + 4] > lb { return false; }
+        } else if op == OP_F64_NEG {
+            if tape[r + 4] > lb { return false; }
+            let src = unalias(tape, tape[r + 1]);
+            var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
+            if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
+            if sr == U32_MAX { return false; }
+            let mr = x86_f64_dag_const_mask_reg(2, &inv_vals, &inv_regs);
+            if mr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_BITWISE_PD); plan.push(dr); plan.push(0x57u32); plan.push(sr | (mr << 8));
+        } else if op == OP_F64_FMADD || op == OP_F64_FNMADD || op == OP_F64_FMSUB {
+            if tape[r + 4] > lb { return false; }
             let acc = unalias(tape, tape[r + 1]);
             let mul = tape[r + 2];
             if tape[mul] != OP_TOMBSTONE { return false; }
@@ -821,12 +1254,11 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             if yr == U32_MAX { yr = x86_f64_dag_inv_reg(tape, hdr, fy, &inv_vals, &inv_regs); }
             if ar == U32_MAX || xr == U32_MAX || yr == U32_MAX { return false; }
             var dr = U32_MAX;
-            // Prefer in-place update of fy's dead register (213 FMA matches scalar FMA NaN operand order),
-            // otherwise reuse acc's dead register (231 FMA).
             var ri = 0u32;
             while ri < reg_rows.length {
-                if reg_rows[ri] == fy && tape[fy + 4] <= r {
+                if reg_rows[ri] == fy && tape[fy + 4] <= r && reg_pins[ri] <= r {
                     reg_rows[ri] = r;
+                    reg_pins[ri] = 0;
                     dr = reg_ids[ri];
                     break;
                 }
@@ -835,8 +1267,9 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             if dr == U32_MAX {
                 ri = 0;
                 while ri < reg_rows.length {
-                    if reg_rows[ri] == acc && tape[acc + 4] <= r {
+                    if reg_rows[ri] == acc && tape[acc + 4] <= r && reg_pins[ri] <= r {
                         reg_rows[ri] = r;
+                        reg_pins[ri] = 0;
                         dr = reg_ids[ri];
                         break;
                     }
@@ -844,24 +1277,133 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
                 }
             }
             if dr == U32_MAX {
-                dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, xr, yr);
+                dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(xr, yr));
             }
             if dr == U32_MAX { return false; }
-            let fflags = if op == OP_F64_FNMADD { 1u32 } else { 0u32 };
+            let fflags = if op == OP_F64_FMSUB { 2u32 } else if op == OP_F64_FNMADD { 1u32 } else { 0u32 };
             plan.push(VEC_PLAN_FMA); plan.push(dr); plan.push(fflags); plan.push(ar | (xr << 8) | (yr << 16));
-        } else if op == OP_I32_ADD {
+        } else if op >= OP_F64_EQ && op <= OP_F64_GE {
+            if tape[r + 4] > lb { return false; }
+            let lhs = unalias(tape, tape[r + 1]);
+            let rhs = unalias(tape, tape[r + 2]);
+            var lr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, lhs);
+            var rr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, rhs);
+            if lr == U32_MAX { lr = x86_f64_dag_inv_reg(tape, hdr, lhs, &inv_vals, &inv_regs); }
+            if rr == U32_MAX { rr = x86_f64_dag_inv_reg(tape, hdr, rhs, &inv_vals, &inv_regs); }
+            if lr == U32_MAX || rr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_CMP_PD); plan.push(dr); plan.push(x86_f64_dag_cmp_pred(op)); plan.push(lr | (rr << 8));
+            cmp_rows.push(r);
+        } else if op == OP_I32_AND || op == OP_I32_OR {
+            if tape[r + 4] > lb { return false; }
+            let lhs = unalias(tape, tape[r + 1]);
+            let rhs = unalias(tape, tape[r + 2]);
+            var l_is_cmp = false;
+            var r_is_cmp = false;
+            var ci = 0u32;
+            while ci < cmp_rows.length {
+                if cmp_rows[ci] == lhs { l_is_cmp = true; }
+                if cmp_rows[ci] == rhs { r_is_cmp = true; }
+                ci = ci + 1;
+            }
+            if !l_is_cmp || !r_is_cmp { return false; }
+            let lr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, lhs);
+            let rr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, rhs);
+            if lr == U32_MAX || rr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            let b_op = if op == OP_I32_AND { 0x54u32 } else { 0x56u32 };
+            plan.push(VEC_PLAN_BITWISE_PD); plan.push(dr); plan.push(b_op); plan.push(lr | (rr << 8));
+            cmp_rows.push(r);
+        } else if op == OP_SELECT {
+            let phi = tape[r + 3];
+            if phi <= r || phi >= lb || tape[phi] != OP_PHI || tape[phi + 6] != TY_F64 || tape[phi + 4] > lb { return false; }
+            let cond_n = unalias(tape, tape[r + 6]);
+            var c_ok = false;
+            var ci = 0u32;
+            while ci < cmp_rows.length {
+                if cmp_rows[ci] == cond_n { c_ok = true; break; }
+                ci = ci + 1;
+            }
+            if !c_ok { return false; }
+            let cr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, cond_n);
+            if cr == U32_MAX { return false; }
+            let tv = unalias(tape, tape[r + 1]);
+            let fv = unalias(tape, tape[r + 2]);
+            var tr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, tv);
+            var fr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fv);
+            if tr == U32_MAX { tr = x86_f64_dag_inv_reg(tape, hdr, tv, &inv_vals, &inv_regs); }
+            if fr == U32_MAX { fr = x86_f64_dag_inv_reg(tape, hdr, fv, &inv_vals, &inv_regs); }
+            if tr == U32_MAX || fr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, phi, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_BLEND_PD); plan.push(dr); plan.push(cr); plan.push(fr | (tr << 8));
+        } else if op == OP_BRANCH {
+            if dm_active { return false; }
+            let cond_n = unalias(tape, tape[r + 1]);
+            var c_ok = false;
+            var ci = 0u32;
+            while ci < cmp_rows.length {
+                if cmp_rows[ci] == cond_n { c_ok = true; break; }
+                ci = ci + 1;
+            }
+            if !c_ok { return false; }
+            let cr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, cond_n);
+            if cr == U32_MAX { return false; }
+            let dm_out: Array<U32> = [];
+            if !x86_f64_dag_pure_diamond(tape, r, lb, &dm_out) { return false; }
+            dm_active = true;
+            dm_br = r;
+            dm_te = dm_out[0];
+            dm_fe = dm_out[1];
+            dm_join = dm_out[2];
+            dm_last_phi = dm_out[3];
+            dm_cond_reg = cr;
+            x86_f64_dag_pin_row(&reg_rows, &reg_pins, cond_n, dm_last_phi);
+        } else if op == OP_BLOCK {
+            if !dm_active || (r != tape[dm_br + 2] && r != tape[dm_br + 6] && r != dm_join) { return false; }
+        } else if op == OP_EDGE {
+            if !dm_active || (r != dm_te && r != dm_fe) { return false; }
+            let ev = unalias(tape, tape[r + 1]);
+            x86_f64_dag_pin_row(&reg_rows, &reg_pins, ev, dm_last_phi);
+        } else if op == OP_PHI {
+            if dm_active && r > dm_join && r <= dm_last_phi {
+                if tape[r + 4] > lb { return false; }
+                let tv = unalias(tape, tape[dm_te + 1]);
+                let fv = unalias(tape, tape[dm_fe + 1]);
+                var tr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, tv);
+                var fr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fv);
+                if tr == U32_MAX { tr = x86_f64_dag_inv_reg(tape, hdr, tv, &inv_vals, &inv_regs); }
+                if fr == U32_MAX { fr = x86_f64_dag_inv_reg(tape, hdr, fv, &inv_vals, &inv_regs); }
+                if tr == U32_MAX || fr == U32_MAX { return false; }
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_BLEND_PD); plan.push(dr); plan.push(dm_cond_reg); plan.push(fr | (tr << 8));
+                if r == dm_last_phi { dm_active = false; }
+            } else if tape[r + 1] != 0 && tape[tape[r + 1]] == OP_SELECT {
+                // bound when OP_SELECT was visited
+            } else {
+                return false;
+            }
+        } else if op == OP_I32_ADD || op == OP_I32_SUB {
             if tape[r + 4] > lb { return false; }
         } else if !x86_vec_meta(op) {
             return false;
         }
         r = r + VEC_TAPE_STRIDE;
     }
-    if !saw_store { return false; }
-    // Every pending load must have been consumed by an OP_F64_REINTERPRET_I64.
+    if dm_active || stores_done != store_info.length / 5u32 { return false; }
+    // Every pending load and abs chain must have been consumed.
     var pc = 0u32;
     while pc < pend_loads.length {
         if pend_loads[pc] != 0 { return false; }
         pc = pc + 3;
+    }
+    var ac = 0u32;
+    while ac < pend_abs.length {
+        if pend_abs[ac] != 0 { return false; }
+        ac = ac + 3;
     }
     // Confirm total action count in [body, lb) matches exactly.
     var act_cnt = 0u32;
@@ -873,17 +1415,20 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     if act_cnt != expect_acts { return false; }
 
     let num_streams = streams.length / 4u32;
+    let num_stores = store_info.length / 5u32;
+    let min_iters = if num_stores > 1 || num_streams > 4 { 12u32 } else { VEC_WIDTH_4 };
+    if tape[lim] == OP_CONST && constant_bits_at(tape, lim) < u32_pair(min_iters, 0) { return false; }
     let idx_home = tape[idx + 5];
     let exits: Array<U32> = [];
 
-    // Fast preheader guard (rax, rcx, rdx only): idx_0 < lim && (lim - idx_0) >= 4.
+    // Fast preheader guard (rax, rcx, rdx only): idx_0 < lim && (lim - idx_0) >= min_iters.
     native_slot(code, X86_REG_RCX, idx_home, true, false);
     native_read(code, tape, lim, X86_REG_RDX);
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_RCX, X86_REG_RDX);
     exits.push(native_jump(code, X86_JCC_JAE));
     x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
     x86_alu_rr(code, OP_I32_SUB, false, X86_REG_RAX, X86_REG_RCX);
-    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(VEC_WIDTH_4, 0), false);
+    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(min_iters, 0), false);
     exits.push(native_jump(code, X86_JCC_JB));
     // eax = n = (lim - idx_0) & ~3, edx = lim4 = idx_0 + n.
     x86_group_immediate(code, X86_GRP_AND, u32_pair(U32_ALIGN4_MASK, 0), false);
@@ -896,29 +1441,19 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
         let spi = streams[si * 4u32];
         let sbase = streams[si * 4u32 + 1u32];
         let smax_d = streams[si * 4u32 + 2u32];
-        if sbase == 0 {
-            x86_move(code, X86_REG_RCX, X86_REG_RDX, true);
-        } else {
-            native_read(code, tape, sbase, X86_REG_RCX);
-            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RDX);
-        }
-        if smax_d != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, smax_d, true);
-        }
-        native_slot(code, X86_REG_RAX, probes[spi + 4], true, false);
-        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
-        exits.push(native_jump(code, X86_JCC_JA));
+        let smin_d = streams[si * 4u32 + 3u32];
+        x86_vec_emit_stream_bounds(code, tape, probes[spi + 4], u32_pair(sbase, idx_home), u32_pair(smin_d, smax_d), &exits);
         si = si + 1;
     }
 
-    // Frame (160B): [0..63] saved r8..r15, [64..95] ptrs[0..3], [96] n, [104] lim4.
+    // Frame (176B): [0..63] saved r8..r15, [64..111] ptrs[0..5], [112] n, [120] lim4, [128] mask scratch.
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, F64_DAG_FRAME_BYTES, true);
     x86_gp_save_r8_r15(code, false);
-    x86_gp_rsp_slot(code, X86_REG_RDX, 104, false); // lim4
+    x86_gp_rsp_slot(code, X86_REG_RDX, 120, false); // lim4
     native_slot(code, X86_REG_RCX, idx_home, true, false); // idx_0
     x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
     x86_alu_rr(code, OP_I32_SUB, false, X86_REG_RAX, X86_REG_RCX); // n
-    x86_gp_rsp_slot(code, X86_REG_RAX, 96, false);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 112, false);
 
     // Stage all stream start pointers BEFORE clobbering r8..r15.
     si = 0;
@@ -929,7 +1464,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             x86_move(code, X86_REG_RAX, X86_REG_RCX, false);
         } else {
             native_read(code, tape, sbase, X86_REG_RAX);
-            x86_alu_rr(code, OP_I32_ADD, false, X86_REG_RAX, X86_REG_RCX);
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, X86_REG_RCX);
         }
         native_slot(code, X86_REG_RDX, probes[spi + 3], true, true);
         x86_vec_lea_idx(code, X86_REG_RDX, X86_REG_RDX, X86_REG_RAX, VEC_SCALE_U64);
@@ -937,57 +1472,80 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
         si = si + 1;
     }
 
-    // Broadcast loop-invariant F64 scalars into inv_regs BEFORE touching GP regs.
+    // Broadcast loop-invariant F64 scalars & sign/abs masks into inv_regs BEFORE touching GP regs.
     ii = 0;
     while ii < inv_vals.length {
         let yr = inv_regs[ii];
-        x86_fp_read(code, tape, inv_vals[ii], 0);
-        x86_vex_vec_broadcast(code, yr, 0, VEC_SCALE_U64, true);
+        let iv = inv_vals[ii];
+        if iv == 1 || iv == 2 {
+            let bits = if iv == 1 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { U64_SIGN_BIT };
+            x86_immediate(code, X86_REG_RAX, bits, true);
+            x86_gp_rsp_slot(code, X86_REG_RAX, 128, false);
+            x86_vex_vbroadcastsd_rsp(code, yr, 128);
+        } else {
+            x86_fp_read(code, tape, iv, 0);
+            x86_vex_vec_broadcast(code, yr, 0, VEC_SCALE_U64, true);
+        }
         ii = ii + 1;
     }
 
-    // Load stream pointers into r8..r{8+num_streams-1} and n into r12.
+    // Load stream pointers into r8..r11, r13..r14 and n into r12.
     si = 0;
     while si < num_streams {
-        x86_gp_rsp_slot(code, X86_REG_R8 + si, 64u32 + (si << 3), true);
+        x86_gp_rsp_slot(code, x86_f64_dag_stream_reg(si), 64u32 + (si << 3), true);
         si = si + 1;
     }
-    x86_gp_rsp_slot(code, X86_REG_R12, 96, true); // n
+    x86_gp_rsp_slot(code, X86_REG_R12, 112, true); // n
 
-    // Alias checks for every source stream 1..num_streams-1 against dst (r8).
+    // Pairwise alias checks: every written stream `di` against every other stream `sj`.
     let alias_fails: Array<U32> = [];
-    var max_all_disp = dst_disp;
-    si = 1;
+    var max_all_disp = 0u32;
+    var min_all_disp = U32_MAX;
+    si = 0;
     while si < num_streams {
         let smax = streams[si * 4u32 + 2u32];
+        let smin = streams[si * 4u32 + 3u32];
         if smax > max_all_disp { max_all_disp = smax; }
+        if smin < min_all_disp { min_all_disp = smin; }
         si = si + 1;
     }
+    let span_extra = if max_all_disp > min_all_disp { max_all_disp - min_all_disp } else { 0u32 };
     if num_streams > 1 {
-        x86_move(code, X86_REG_R13, X86_REG_R12, true);
-        if max_all_disp != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_R13, X86_GRP_ADD, max_all_disp, true);
+        x86_move(code, X86_REG_R15, X86_REG_R12, true);
+        if span_extra != 0 {
+            x86_gp_add_sub_imm(code, X86_REG_R15, X86_GRP_ADD, span_extra, true);
         }
-        x86_shift_reg_imm(code, X86_SHIFT_SHL, VEC_SCALE_U64, true, X86_REG_R13); // span_bytes
-        si = 1;
-        while si < num_streams {
-            let sreg = X86_REG_R8 + si;
-            let same_disp_only = streams[si * 4u32 + 2u32] == dst_disp && streams[si * 4u32 + 3u32] == dst_disp;
-            var same_ok = 0u32;
-            if same_disp_only {
-                x86_alu_rr(code, OP_I32_EQ, true, X86_REG_R8, sreg);
-                same_ok = native_jump(code, X86_JCC_JE);
+        x86_shift_reg_imm(code, X86_SHIFT_SHL, VEC_SCALE_U64, true, X86_REG_R15); // span_bytes
+        var di = 0u32;
+        while di < num_streams {
+            if (dst_stream_mask & (1u32 << di)) != 0 {
+                let dreg = x86_f64_dag_stream_reg(di);
+                let ddisp = dst_disp_by_stream[di];
+                var sj = 0u32;
+                while sj < num_streams {
+                    let sj_written = (dst_stream_mask & (1u32 << sj)) != 0;
+                    if sj != di && (!sj_written || sj > di) {
+                        let sreg = x86_f64_dag_stream_reg(sj);
+                        let same_disp_only = !sj_written && streams[sj * 4u32 + 2u32] == ddisp && streams[sj * 4u32 + 3u32] == ddisp;
+                        var same_ok = 0u32;
+                        if same_disp_only {
+                            x86_alu_rr(code, OP_I32_EQ, true, dreg, sreg);
+                            same_ok = native_jump(code, X86_JCC_JE);
+                        }
+                        x86_move(code, X86_REG_RAX, dreg, true);
+                        x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RAX, sreg);
+                        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R15);
+                        alias_fails.push(native_jump(code, X86_JCC_JB));
+                        x86_move(code, X86_REG_RAX, sreg, true);
+                        x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RAX, dreg);
+                        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R15);
+                        alias_fails.push(native_jump(code, X86_JCC_JB));
+                        if same_ok != 0 { native_patch_jump(code, same_ok, code[0]); }
+                    }
+                    sj = sj + 1;
+                }
             }
-            x86_move(code, X86_REG_RAX, X86_REG_R8, true);
-            x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RAX, sreg);
-            x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R13);
-            alias_fails.push(native_jump(code, X86_JCC_JB));
-            x86_move(code, X86_REG_RAX, sreg, true);
-            x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RAX, X86_REG_R8);
-            x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_R13);
-            alias_fails.push(native_jump(code, X86_JCC_JB));
-            if same_ok != 0 { native_patch_jump(code, same_ok, code[0]); }
-            si = si + 1;
+            di = di + 1;
         }
     }
 
@@ -1003,7 +1561,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     }
 
     // Epilogue (success): commit idx = lim4, restore r8..r15, vzeroupper.
-    x86_gp_rsp_slot(code, X86_REG_RAX, 104, true);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 120, true);
     x86_gp_save_r8_r15(code, true);
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, F64_DAG_FRAME_BYTES, true);
     native_slot(code, X86_REG_RAX, idx_home, false, true);
@@ -1044,7 +1602,93 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
 // using exact left-to-right 4-lane scalar FMA so IEEE-754 parity is 100% exact.
 // ============================================================================
 
-const F64_RED_FRAME_BYTES: U32 = 128
+const F64_RED_FRAME_BYTES: U32 = 176
+const F64_RED_MAX_ACCS: U32 = 3
+
+// Classify a single F64 accumulator update `acc_upd` updating `acc_phi`.
+// Appends 6 words to `out`: [kind, row1, row2, aux_row, flags, extra_row]
+//   kind 0 = add/sub single: row1 = term, flags = is_sub (0/1)
+//   kind 1 = fma single: row1 = fx, row2 = fy, flags = is_sub (0/1)
+//   kind 2 = chained 2-term add/sub: row1 = term1, row2 = term2, aux_row = mid_row, flags = op1 | (op2 << 8)
+//   kind 3 = min/max via OP_SELECT: row1 = term, aux_row = sel_row, extra_row = cmp_row, flags = is_max (0/1)
+fn x86_f64_red_classify_acc(tape: Words, acc_phi: U32, acc_upd: U32, body: U32, lb: U32, out: Words) -> Bool {
+    let op = tape[acc_upd];
+    if op == OP_F64_ADD || op == OP_F64_SUB {
+        let l = unalias(tape, tape[acc_upd + 1]);
+        let rt = unalias(tape, tape[acc_upd + 2]);
+        if op == OP_F64_ADD && (l == acc_phi || rt == acc_phi) {
+            let term = if l == acc_phi { rt } else { l };
+            if term == acc_phi { return false; }
+            out.push(0); out.push(term); out.push(0); out.push(0); out.push(0); out.push(0);
+            return true;
+        }
+        if op == OP_F64_SUB && l == acc_phi && rt != acc_phi {
+            out.push(0); out.push(rt); out.push(0); out.push(0); out.push(1); out.push(0);
+            return true;
+        }
+        // Chained 2-term: (acc +/- t1) +/- t2
+        let mid = if l > body && l < acc_upd && (tape[l] == OP_F64_ADD || tape[l] == OP_F64_SUB) &&
+            (tape[l + 3] & U32_LOW28_MASK) == 1 && tape[l + 4] == acc_upd { l }
+            else if op == OP_F64_ADD && rt > body && rt < acc_upd && (tape[rt] == OP_F64_ADD || tape[rt] == OP_F64_SUB) &&
+                (tape[rt + 3] & U32_LOW28_MASK) == 1 && tape[rt + 4] == acc_upd { rt }
+            else { 0u32 };
+        if mid != 0 {
+            let t2 = if mid == l { rt } else { l };
+            let ml = unalias(tape, tape[mid + 1]);
+            let mr = unalias(tape, tape[mid + 2]);
+            let mop = tape[mid];
+            var t1 = 0u32;
+            var op1 = X86_FP_OP_ADD;
+            if mop == OP_F64_ADD && (ml == acc_phi || mr == acc_phi) {
+                t1 = if ml == acc_phi { mr } else { ml };
+            } else if mop == OP_F64_SUB && ml == acc_phi {
+                t1 = mr;
+                op1 = X86_FP_OP_SUB;
+            }
+            if t1 != 0 && t1 != acc_phi && t2 != acc_phi {
+                let op2 = if op == OP_F64_SUB { X86_FP_OP_SUB } else { X86_FP_OP_ADD };
+                out.push(2); out.push(t1); out.push(t2); out.push(mid); out.push(op1 | (op2 << 8)); out.push(0);
+                return true;
+            }
+        }
+        return false;
+    }
+    if op == OP_F64_FMADD || op == OP_F64_FNMADD {
+        if unalias(tape, tape[acc_upd + 1]) != acc_phi { return false; }
+        let mul = tape[acc_upd + 2];
+        if tape[mul] != OP_TOMBSTONE { return false; }
+        let fx = unalias(tape, tape[mul + 1]);
+        let fy = unalias(tape, tape[mul + 2]);
+        if fx == acc_phi || fy == acc_phi { return false; }
+        let is_sub = if op == OP_F64_FNMADD { 1u32 } else { 0u32 };
+        out.push(1); out.push(fx); out.push(fy); out.push(0); out.push(is_sub); out.push(0);
+        return true;
+    }
+    // Min/max via OP_PHI fed by OP_SELECT: `acc = if term < acc { term } else { acc }` (or `>`).
+    if op == OP_PHI && tape[acc_upd + 1] != 0 && tape[tape[acc_upd + 1]] == OP_SELECT {
+        let sel = tape[acc_upd + 1];
+        if sel <= body || sel >= lb || tape[sel + 3] != acc_upd { return false; }
+        let cmp = unalias(tape, tape[sel + 6]);
+        if cmp <= body || cmp >= sel || (tape[cmp + 3] & U32_LOW28_MASK) != 1 || tape[cmp + 4] != sel { return false; }
+        let cop = tape[cmp];
+        if cop != OP_F64_LT && cop != OP_F64_GT { return false; }
+        let cl = unalias(tape, tape[cmp + 1]);
+        let cr = unalias(tape, tape[cmp + 2]);
+        let tv = unalias(tape, tape[sel + 1]);
+        let fv = unalias(tape, tape[sel + 2]);
+        // Only match strict `if term < acc { term } else { acc }` (min) or `if term > acc { term } else { acc }` (max)
+        // or flipped `if acc > term { term } else { acc }` (min) / `if acc < term { term } else { acc }` (max).
+        if fv == acc_phi && tv != acc_phi {
+            let is_min = (cop == OP_F64_LT && cl == tv && cr == acc_phi) || (cop == OP_F64_GT && cl == acc_phi && cr == tv);
+            let is_max = (cop == OP_F64_GT && cl == tv && cr == acc_phi) || (cop == OP_F64_LT && cl == acc_phi && cr == tv);
+            if is_min || is_max {
+                out.push(3); out.push(tv); out.push(0); out.push(sel); out.push(if is_max { 1u32 } else { 0u32 }); out.push(cmp);
+                return true;
+            }
+        }
+    }
+    false
+}
 
 fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, actions: Words, tidx: Words) -> Bool {
     if probes.length == 0 || actions.length == 0 { return false; }
@@ -1070,11 +1714,11 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     if tape[idx] != OP_MUTABLE_PHI || tape[idx + 2] != hdr || tape[idx + 6] != TY_U32 ||
         tape[idx + 5] == 0 || tape[idx + 5] >= HOME_XMM_TAG { return false; }
 
-    // Backedge carries idx (+1), 1 F64 accumulator phi, and optional invariant phis.
+    // Backedge carries idx (+1), 1..F64_RED_MAX_ACCS F64 accumulator phis, and optional invariant phis.
     let inv_phis: Array<U32> = [];
+    let acc_phis: Array<U32> = [];
+    let acc_upds: Array<U32> = [];
     var idx_upd = 0u32;
-    var acc_phi = 0u32;
-    var acc_upd = 0u32;
     var mv = tape[lb + 3];
     while mv != 0 {
         if live_move(tape, mv) {
@@ -1086,72 +1730,76 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
             } else if d == s && tape[d] == OP_MUTABLE_PHI && tape[d + 2] == hdr {
                 inv_phis.push(d);
             } else if tape[d] == OP_MUTABLE_PHI && tape[d + 2] == hdr && tape[d + 6] == TY_F64 &&
-                acc_phi == 0 {
-                acc_phi = d;
-                acc_upd = s;
+                acc_phis.length < F64_RED_MAX_ACCS {
+                acc_phis.push(d);
+                acc_upds.push(s);
             } else {
                 return false;
             }
         }
         mv = tape[mv + 2];
     }
-    if idx_upd == 0 || acc_phi == 0 || acc_upd <= body || acc_upd >= lb || tape[acc_upd + 4] > lb {
-        return false;
-    }
+    if idx_upd == 0 || acc_phis.length == 0 { return false; }
     if !x86_vec_valid_u32_inv_or_phi(tape, lim, hdr, &inv_phis) { return false; }
 
-    // Identify reduction update: acc +/- term OR fma(x, y, acc).
-    let acc_op_row = tape[acc_upd];
-    var is_fma_red = false;
-    var is_sub = false;
-    var term_row = 0u32;
-    var fma_x = 0u32;
-    var fma_y = 0u32;
-    if acc_op_row == OP_F64_ADD {
-        let l = unalias(tape, tape[acc_upd + 1]);
-        let rt = unalias(tape, tape[acc_upd + 2]);
-        if l == acc_phi { term_row = rt; }
-        else if rt == acc_phi { term_row = l; }
-        else { return false; }
-    } else if acc_op_row == OP_F64_SUB {
-        if unalias(tape, tape[acc_upd + 1]) != acc_phi { return false; }
-        term_row = unalias(tape, tape[acc_upd + 2]);
-        is_sub = true;
-    } else if acc_op_row == OP_F64_FMADD || acc_op_row == OP_F64_FNMADD {
-        if unalias(tape, tape[acc_upd + 1]) != acc_phi { return false; }
-        let mul = tape[acc_upd + 2];
-        if tape[mul] != OP_TOMBSTONE { return false; }
-        fma_x = unalias(tape, tape[mul + 1]);
-        fma_y = unalias(tape, tape[mul + 2]);
-        is_fma_red = true;
-        is_sub = acc_op_row == OP_F64_FNMADD;
-    } else {
-        return false;
+    // Classify every accumulator update (stride 6: [kind, r1, r2, aux, flags, extra]).
+    let acc_meta: Array<U32> = [];
+    var need_scratch01 = false;
+    var n_minmax = 0u32;
+    var ai_k = 0u32;
+    while ai_k < acc_phis.length {
+        let up = acc_upds[ai_k];
+        if up <= body || up >= lb || tape[up + 4] > lb { return false; }
+        if !x86_f64_red_classify_acc(tape, acc_phis[ai_k], up, body, lb, &acc_meta) { return false; }
+        let kind = acc_meta[ai_k * 6u32];
+        if kind == 1 || kind == 2 || kind == 3 { need_scratch01 = true; }
+        if kind == 3 { n_minmax = n_minmax + 1; }
+        ai_k = ai_k + 1;
     }
 
     // Reserve free YMMs:
-    //   - For non-FMA reduction: xmm1 is scratch for hsum4; working pool uses 0 + unused 2..15.
-    //   - For FMA reduction: xmm0 & xmm1 are scratch for hfms4; working pool uses unused 2..15.
+    //   - If any acc needs xmm0 & xmm1 scratch (FMA / 2-term / minmax): working pool uses unused 2..15.
+    //   - Otherwise xmm1 is scratch for hsum4; working pool uses 0 + unused 2..15.
     let used_mask = x86_vec_xmm_used_mask(tape);
     if used_mask == U32_MAX { return false; }
-    let acc_xh = x86_xmm_home(tape, acc_phi);
-    let acc_in_reg = acc_xh >= X86_XMM_FIRST_USER + 1;
     let free_xmms: Array<U32> = [];
-    if !is_fma_red { free_xmms.push(0); }
+    if !need_scratch01 { free_xmms.push(0); }
     var cand = X86_XMM_FIRST_USER;
     while cand < X86_XMM_COUNT {
         if (used_mask & (1u32 << cand)) == 0 { free_xmms.push(cand); }
         cand = cand + 1;
     }
     var free_len = free_xmms.length;
-    var acc_xmm = if acc_in_reg { acc_xh - 1 } else { X86_REG_NONE };
-    if !acc_in_reg {
-        if free_len < 3 || tape[acc_phi + 5] == 0 { return false; }
-        acc_xmm = free_xmms[free_len - 1];
-        if acc_xmm < X86_XMM_FIRST_USER { return false; }
-        free_len = free_len - 1;
+    let acc_xmms: Array<U32> = [];
+    let acc_in_regs: Array<U32> = [];
+    let acc_vecs: Array<U32> = [];
+    ai_k = 0;
+    while ai_k < acc_phis.length {
+        let ap = acc_phis[ai_k];
+        let xh = x86_xmm_home(tape, ap);
+        let in_r = xh >= X86_XMM_FIRST_USER + 1;
+        acc_in_regs.push(if in_r { 1u32 } else { 0u32 });
+        if in_r {
+            acc_xmms.push(xh - 1);
+        } else {
+            if free_len < 3 || tape[ap + 5] == 0 { return false; }
+            let ax = free_xmms[free_len - 1];
+            if ax < X86_XMM_FIRST_USER { return false; }
+            free_len = free_len - 1;
+            acc_xmms.push(ax);
+        }
+        if acc_meta[ai_k * 6u32] == 3 {
+            if free_len < 2 { return false; }
+            let av = free_xmms[free_len - 1];
+            if av < X86_XMM_FIRST_USER { return false; }
+            free_len = free_len - 1;
+            acc_vecs.push(av);
+        } else {
+            acc_vecs.push(X86_REG_NONE);
+        }
+        ai_k = ai_k + 1;
     }
-    let min_work = if is_fma_red { 2u32 } else { 1u32 };
+    let min_work = if need_scratch01 || acc_phis.length > 1 { 2u32 } else { 1u32 };
     if free_len < min_work { return false; }
 
     var max_invs = free_len - min_work;
@@ -1159,10 +1807,12 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     let work_cnt = free_len - max_invs;
     let reg_rows: Array<U32> = [];
     let reg_ids: Array<U32> = [];
+    let reg_pins: Array<U32> = [];
     var wi = 0u32;
     while wi < work_cnt {
         reg_rows.push(0);
         reg_ids.push(free_xmms[wi]);
+        reg_pins.push(0);
         wi = wi + 1;
     }
     let inv_regs: Array<U32> = [];
@@ -1175,19 +1825,42 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     let streams: Array<U32> = []; // [pi, base_row, max_disp, min_disp]
     let plan: Array<U32> = [];
     let pend_loads: Array<U32> = [];
+    let pend_abs: Array<U32> = [];
+    let cmp_rows: Array<U32> = [];
+    var dm_active = false;
+    var dm_br = 0u32;
+    var dm_te = 0u32;
+    var dm_fe = 0u32;
+    var dm_join = 0u32;
+    var dm_last_phi = 0u32;
+    var dm_cond_reg = U32_MAX;
     var expect_acts = 0u32;
 
     var r = body + VEC_TAPE_STRIDE;
     while r < lb {
         let op = tape[r];
-        if r == acc_upd || r == idx_upd {
-            // validated
+        var is_acc_row = r == idx_upd;
+        if !is_acc_row {
+            var ak = 0u32;
+            while ak < acc_phis.length {
+                let off = ak * 6u32;
+                if r == acc_upds[ak] || (acc_meta[off + 3] != 0 && r == acc_meta[off + 3]) ||
+                    (acc_meta[off + 5] != 0 && r == acc_meta[off + 5]) {
+                    is_acc_row = true;
+                    break;
+                }
+                ak = ak + 1;
+            }
+        }
+        if is_acc_row {
+            // validated reduction root/aux row
         } else if op == OP_RUNTIME_CALL {
+            if dm_active { return false; }
             let svc = tape[r + 1] & RUNTIME_SVC_MASK;
             if (svc != SVC_VIEW_GET64 && svc != SVC_ARRAY_GET64) || tape[r + 4] > lb { return false; }
             let idx_arg = tape[tape[r + 2] + 2];
             if idx_arg == 0 { return false; }
-            let addr = x86_vec_parse_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
+            let addr = x86_vec_parse_signed_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
             if addr == U64_MAX { return false; }
             let lbase = u32_low(addr);
             let ldisp = u32_high(addr);
@@ -1197,7 +1870,7 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
                 let sid = x86_f64_dag_add_stream(&streams, u32_low(ract), lbase, ldisp);
                 if sid == U32_MAX { return false; }
                 expect_acts = expect_acts + (u32_high(ract) >> 1);
-                let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
                 if dr == U32_MAX { return false; }
                 plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(ldisp);
             } else if tape[r + 6] == TY_U64 || tape[r + 6] == TY_I64 {
@@ -1207,36 +1880,110 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
             } else {
                 return false;
             }
+        } else if op == OP_I64_REINTERPRET_F64 {
+            if tape[r + 4] > lb { return false; }
+            let src = unalias(tape, tape[r + 1]);
+            var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
+            if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
+            if sr == U32_MAX { return false; }
+            let lu1 = tape[r + 4];
+            if lu1 > r && lu1 < lb && tape[lu1] == OP_I64_AND && tape[lu1 + 4] < lb {
+                x86_f64_dag_pin_row(&reg_rows, &reg_pins, src, tape[lu1 + 4]);
+            }
+            pend_abs.push(r);
+            pend_abs.push(sr);
+            pend_abs.push(0);
+        } else if op == OP_I64_AND {
+            if tape[r + 4] > lb { return false; }
+            let l = unalias(tape, tape[r + 1]);
+            let rr_n = unalias(tape, tape[r + 2]);
+            var matched_abs = false;
+            var ak = 0u32;
+            while ak < pend_abs.length {
+                if pend_abs[ak] != 0 && pend_abs[ak + 2] == 0 {
+                    if (l == pend_abs[ak] && tape[rr_n] == OP_CONST && constant_bits_at(tape, rr_n) == 0x7FFF_FFFF_FFFF_FFFFu64) ||
+                        (rr_n == pend_abs[ak] && tape[l] == OP_CONST && constant_bits_at(tape, l) == 0x7FFF_FFFF_FFFF_FFFFu64) {
+                        pend_abs[ak + 2] = r;
+                        matched_abs = true;
+                        break;
+                    }
+                }
+                ak = ak + 3;
+            }
+            if !matched_abs && !dm_active {
+                var src_load = 0u32;
+                if tape[rr_n] == OP_CONST && constant_bits_at(tape, rr_n) == 0x7FFF_FFFF_FFFF_FFFFu64 { src_load = l; }
+                else if tape[l] == OP_CONST && constant_bits_at(tape, l) == 0x7FFF_FFFF_FFFF_FFFFu64 { src_load = rr_n; }
+                if src_load != 0 {
+                    var pk = 0u32;
+                    while pk < pend_loads.length {
+                        if pend_loads[pk] == src_load {
+                            let ract = x86_vec_find_read_act_f64(src_load, src_load, hdr, probes, actions);
+                            if ract == U64_MAX { return false; }
+                            let sid = x86_f64_dag_add_stream(&streams, u32_low(ract), pend_loads[pk + 1], pend_loads[pk + 2]);
+                            if sid == U32_MAX { return false; }
+                            expect_acts = expect_acts + (u32_high(ract) >> 1);
+                            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                            if dr == U32_MAX { return false; }
+                            plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[pk + 2]);
+                            if tape[r + 4] < lb { x86_f64_dag_pin_row(&reg_rows, &reg_pins, r, tape[r + 4]); }
+                            pend_loads[pk] = 0;
+                            pend_abs.push(src_load);
+                            pend_abs.push(dr);
+                            pend_abs.push(r);
+                            matched_abs = true;
+                            break;
+                        }
+                        pk = pk + 3;
+                    }
+                }
+            }
+            if !matched_abs { return false; }
         } else if op == OP_F64_REINTERPRET_I64 {
             if tape[r + 4] > lb { return false; }
-            let src_call = unalias(tape, tape[r + 1]);
+            let src_n = unalias(tape, tape[r + 1]);
             var pk = 0u32;
             var found_p = U32_MAX;
             while pk < pend_loads.length {
-                if pend_loads[pk] == src_call { found_p = pk; break; }
+                if pend_loads[pk] == src_n { found_p = pk; break; }
                 pk = pk + 3;
             }
-            if found_p == U32_MAX { return false; }
-            let ract = x86_vec_find_read_act_f64(src_call, r, hdr, probes, actions);
-            if ract == U64_MAX { return false; }
-            let sid = x86_f64_dag_add_stream(&streams, u32_low(ract), pend_loads[found_p + 1], pend_loads[found_p + 2]);
-            if sid == U32_MAX { return false; }
-            expect_acts = expect_acts + (u32_high(ract) >> 1);
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
-            if dr == U32_MAX { return false; }
-            plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[found_p + 2]);
-            pend_loads[found_p] = 0;
+            if found_p != U32_MAX {
+                if dm_active { return false; }
+                let ract = x86_vec_find_read_act_f64(src_n, r, hdr, probes, actions);
+                if ract == U64_MAX { return false; }
+                let sid = x86_f64_dag_add_stream(&streams, u32_low(ract), pend_loads[found_p + 1], pend_loads[found_p + 2]);
+                if sid == U32_MAX { return false; }
+                expect_acts = expect_acts + (u32_high(ract) >> 1);
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(pend_loads[found_p + 2]);
+                pend_loads[found_p] = 0;
+            } else {
+                var ak = 0u32;
+                var found_a = U32_MAX;
+                while ak < pend_abs.length {
+                    if pend_abs[ak] != 0 && pend_abs[ak + 2] == src_n { found_a = ak; break; }
+                    ak = ak + 3;
+                }
+                if found_a == U32_MAX { return false; }
+                let mr = x86_f64_dag_const_mask_reg(1, &inv_vals, &inv_regs);
+                if mr == U32_MAX { return false; }
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_BITWISE_PD); plan.push(dr); plan.push(0x54u32); plan.push(pend_abs[found_a + 1] | (mr << 8));
+                pend_abs[found_a] = 0;
+            }
         } else if op == OP_F64_ADD || op == OP_F64_SUB || op == OP_F64_MUL || op == OP_F64_DIV {
             if tape[r + 4] > lb { return false; }
             let lhs = unalias(tape, tape[r + 1]);
             let rhs = unalias(tape, tape[r + 2]);
-            if lhs == acc_phi || rhs == acc_phi { return false; }
             var lr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, lhs);
             var rr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, rhs);
             if lr == U32_MAX { lr = x86_f64_dag_inv_reg(tape, hdr, lhs, &inv_vals, &inv_regs); }
             if rr == U32_MAX { rr = x86_f64_dag_inv_reg(tape, hdr, rhs, &inv_vals, &inv_regs); }
             if lr == U32_MAX || rr == U32_MAX { return false; }
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
             if dr == U32_MAX { return false; }
             let vop = match op {
                 OP_F64_ADD => OP_VEC_ADD
@@ -1248,21 +1995,30 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         } else if op == OP_F64_SQRT {
             if tape[r + 4] > lb { return false; }
             let src = unalias(tape, tape[r + 1]);
-            if src == acc_phi { return false; }
             var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
             if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
             if sr == U32_MAX { return false; }
-            let dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, U32_MAX, U32_MAX);
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
             if dr == U32_MAX { return false; }
             plan.push(VEC_PLAN_UNARY); plan.push(dr); plan.push(op); plan.push(sr);
-        } else if op == OP_F64_FMADD || op == OP_F64_FNMADD {
+        } else if op == OP_F64_NEG {
+            if tape[r + 4] > lb { return false; }
+            let src = unalias(tape, tape[r + 1]);
+            var sr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, src);
+            if sr == U32_MAX { sr = x86_f64_dag_inv_reg(tape, hdr, src, &inv_vals, &inv_regs); }
+            if sr == U32_MAX { return false; }
+            let mr = x86_f64_dag_const_mask_reg(2, &inv_vals, &inv_regs);
+            if mr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_BITWISE_PD); plan.push(dr); plan.push(0x57u32); plan.push(sr | (mr << 8));
+        } else if op == OP_F64_FMADD || op == OP_F64_FNMADD || op == OP_F64_FMSUB {
             if tape[r + 4] > lb { return false; }
             let a = unalias(tape, tape[r + 1]);
             let mul = tape[r + 2];
             if tape[mul] != OP_TOMBSTONE { return false; }
             let fx = unalias(tape, tape[mul + 1]);
             let fy = unalias(tape, tape[mul + 2]);
-            if a == acc_phi || fx == acc_phi || fy == acc_phi { return false; }
             var ar = x86_f64_dag_find_reg(&reg_rows, &reg_ids, a);
             var xr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fx);
             var yr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fy);
@@ -1273,32 +2029,130 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
             var dr = U32_MAX;
             var ri = 0u32;
             while ri < reg_rows.length {
-                if reg_rows[ri] == a && tape[a + 4] <= r {
+                if reg_rows[ri] == a && tape[a + 4] <= r && reg_pins[ri] <= r {
                     reg_rows[ri] = r;
+                    reg_pins[ri] = 0;
                     dr = reg_ids[ri];
                     break;
                 }
                 ri = ri + 1;
             }
             if dr == U32_MAX {
-                dr = x86_f64_dag_alloc_reg(tape, &reg_rows, &reg_ids, r, xr, yr);
+                dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(xr, yr));
             }
             if dr == U32_MAX { return false; }
-            let fflags = if op == OP_F64_FNMADD { 1u32 } else { 0u32 };
+            let fflags = if op == OP_F64_FMSUB { 2u32 } else if op == OP_F64_FNMADD { 1u32 } else { 0u32 };
             plan.push(VEC_PLAN_FMA); plan.push(dr); plan.push(fflags); plan.push(ar | (xr << 8) | (yr << 16));
-        } else if op == OP_I32_ADD {
+        } else if op >= OP_F64_EQ && op <= OP_F64_GE {
+            if tape[r + 4] > lb { return false; }
+            let lhs = unalias(tape, tape[r + 1]);
+            let rhs = unalias(tape, tape[r + 2]);
+            var lr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, lhs);
+            var rr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, rhs);
+            if lr == U32_MAX { lr = x86_f64_dag_inv_reg(tape, hdr, lhs, &inv_vals, &inv_regs); }
+            if rr == U32_MAX { rr = x86_f64_dag_inv_reg(tape, hdr, rhs, &inv_vals, &inv_regs); }
+            if lr == U32_MAX || rr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_CMP_PD); plan.push(dr); plan.push(x86_f64_dag_cmp_pred(op)); plan.push(lr | (rr << 8));
+            cmp_rows.push(r);
+        } else if op == OP_SELECT {
+            let phi = tape[r + 3];
+            if phi <= r || phi >= lb || tape[phi] != OP_PHI || tape[phi + 6] != TY_F64 || tape[phi + 4] > lb { return false; }
+            let cond_n = unalias(tape, tape[r + 6]);
+            var c_ok = false;
+            var ci = 0u32;
+            while ci < cmp_rows.length {
+                if cmp_rows[ci] == cond_n { c_ok = true; break; }
+                ci = ci + 1;
+            }
+            if !c_ok { return false; }
+            let cr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, cond_n);
+            if cr == U32_MAX { return false; }
+            let tv = unalias(tape, tape[r + 1]);
+            let fv = unalias(tape, tape[r + 2]);
+            var tr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, tv);
+            var fr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fv);
+            if tr == U32_MAX { tr = x86_f64_dag_inv_reg(tape, hdr, tv, &inv_vals, &inv_regs); }
+            if fr == U32_MAX { fr = x86_f64_dag_inv_reg(tape, hdr, fv, &inv_vals, &inv_regs); }
+            if tr == U32_MAX || fr == U32_MAX { return false; }
+            let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, phi, u32_pair(U32_MAX, U32_MAX));
+            if dr == U32_MAX { return false; }
+            plan.push(VEC_PLAN_BLEND_PD); plan.push(dr); plan.push(cr); plan.push(fr | (tr << 8));
+        } else if op == OP_BRANCH {
+            if dm_active { return false; }
+            let cond_n = unalias(tape, tape[r + 1]);
+            var c_ok = false;
+            var ci = 0u32;
+            while ci < cmp_rows.length {
+                if cmp_rows[ci] == cond_n { c_ok = true; break; }
+                ci = ci + 1;
+            }
+            if !c_ok { return false; }
+            let cr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, cond_n);
+            if cr == U32_MAX { return false; }
+            let dm_out: Array<U32> = [];
+            if !x86_f64_dag_pure_diamond(tape, r, lb, &dm_out) { return false; }
+            dm_active = true;
+            dm_br = r;
+            dm_te = dm_out[0];
+            dm_fe = dm_out[1];
+            dm_join = dm_out[2];
+            dm_last_phi = dm_out[3];
+            dm_cond_reg = cr;
+            x86_f64_dag_pin_row(&reg_rows, &reg_pins, cond_n, dm_last_phi);
+        } else if op == OP_BLOCK {
+            if !dm_active || (r != tape[dm_br + 2] && r != tape[dm_br + 6] && r != dm_join) { return false; }
+        } else if op == OP_EDGE {
+            if !dm_active || (r != dm_te && r != dm_fe) { return false; }
+            let ev = unalias(tape, tape[r + 1]);
+            x86_f64_dag_pin_row(&reg_rows, &reg_pins, ev, dm_last_phi);
+        } else if op == OP_PHI {
+            if dm_active && r > dm_join && r <= dm_last_phi {
+                if tape[r + 4] > lb { return false; }
+                let tv = unalias(tape, tape[dm_te + 1]);
+                let fv = unalias(tape, tape[dm_fe + 1]);
+                var tr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, tv);
+                var fr = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fv);
+                if tr == U32_MAX { tr = x86_f64_dag_inv_reg(tape, hdr, tv, &inv_vals, &inv_regs); }
+                if fr == U32_MAX { fr = x86_f64_dag_inv_reg(tape, hdr, fv, &inv_vals, &inv_regs); }
+                if tr == U32_MAX || fr == U32_MAX { return false; }
+                let dr = x86_f64_dag_alloc_reg_pin(tape, &reg_rows, &reg_ids, &reg_pins, r, u32_pair(U32_MAX, U32_MAX));
+                if dr == U32_MAX { return false; }
+                plan.push(VEC_PLAN_BLEND_PD); plan.push(dr); plan.push(dm_cond_reg); plan.push(fr | (tr << 8));
+                if r == dm_last_phi { dm_active = false; }
+            } else if tape[r + 1] != 0 && tape[tape[r + 1]] == OP_SELECT {
+                // bound when OP_SELECT was visited
+            } else {
+                return false;
+            }
+        } else if op == OP_I32_ADD || op == OP_I32_SUB {
             if tape[r + 4] > lb { return false; }
         } else if !x86_vec_meta(op) {
             return false;
         }
+        // Pin accumulator term rows until end of body so multi-acc / chained terms are not clobbered before epilogue reduce.
+        var pk_a = 0u32;
+        while pk_a < acc_phis.length {
+            let off = pk_a * 6u32;
+            if r == acc_meta[off + 1] || (acc_meta[off + 2] != 0 && r == acc_meta[off + 2]) {
+                x86_f64_dag_pin_row(&reg_rows, &reg_pins, r, lb);
+            }
+            pk_a = pk_a + 1;
+        }
         r = r + VEC_TAPE_STRIDE;
     }
 
-    if streams.length == 0 { return false; }
+    if dm_active || streams.length == 0 { return false; }
     var pc = 0u32;
     while pc < pend_loads.length {
         if pend_loads[pc] != 0 { return false; }
         pc = pc + 3;
+    }
+    var ac = 0u32;
+    while ac < pend_abs.length {
+        if pend_abs[ac] != 0 { return false; }
+        ac = ac + 3;
     }
     var act_cnt = 0u32;
     var ai = 0u32;
@@ -1308,33 +2162,43 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     }
     if act_cnt != expect_acts { return false; }
 
-    var term_reg = U32_MAX;
-    var vx_reg = U32_MAX;
-    var vy_reg = U32_MAX;
-    if is_fma_red {
-        vx_reg = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fma_x);
-        if vx_reg == U32_MAX { vx_reg = x86_f64_dag_inv_reg(tape, hdr, fma_x, &inv_vals, &inv_regs); }
-        vy_reg = x86_f64_dag_find_reg(&reg_rows, &reg_ids, fma_y);
-        if vy_reg == U32_MAX { vy_reg = x86_f64_dag_inv_reg(tape, hdr, fma_y, &inv_vals, &inv_regs); }
-        if vx_reg == U32_MAX || vy_reg == U32_MAX || vx_reg < 2 || vy_reg < 2 { return false; }
-    } else {
-        term_reg = x86_f64_dag_find_reg(&reg_rows, &reg_ids, term_row);
-        if term_reg == U32_MAX { term_reg = x86_f64_dag_inv_reg(tape, hdr, term_row, &inv_vals, &inv_regs); }
-        if term_reg == U32_MAX || term_reg == 1 { return false; }
+    // Resolve registers for every accumulator's operands.
+    let acc_r1: Array<U32> = [];
+    let acc_r2: Array<U32> = [];
+    ai_k = 0;
+    while ai_k < acc_phis.length {
+        let off = ai_k * 6u32;
+        let kind = acc_meta[off];
+        let row1 = acc_meta[off + 1];
+        let row2 = acc_meta[off + 2];
+        var v1 = x86_f64_dag_find_reg(&reg_rows, &reg_ids, row1);
+        if v1 == U32_MAX { v1 = x86_f64_dag_inv_reg(tape, hdr, row1, &inv_vals, &inv_regs); }
+        if v1 == U32_MAX || (need_scratch01 && v1 < 2) || (!need_scratch01 && v1 == 1) { return false; }
+        var v2 = U32_MAX;
+        if kind == 1 || kind == 2 {
+            v2 = x86_f64_dag_find_reg(&reg_rows, &reg_ids, row2);
+            if v2 == U32_MAX { v2 = x86_f64_dag_inv_reg(tape, hdr, row2, &inv_vals, &inv_regs); }
+            if v2 == U32_MAX || v2 < 2 { return false; }
+        }
+        acc_r1.push(v1);
+        acc_r2.push(v2);
+        ai_k = ai_k + 1;
     }
 
     let num_streams = streams.length / 4u32;
+    let min_iters = if acc_phis.length > 1 || num_streams > 3 || n_minmax != 0 { 8u32 } else { VEC_WIDTH_4 };
+    if tape[lim] == OP_CONST && constant_bits_at(tape, lim) < u32_pair(min_iters, 0) { return false; }
     let idx_home = tape[idx + 5];
     let exits: Array<U32> = [];
 
-    // Fast preheader guard (rax, rcx, rdx only): idx_0 < lim && (lim - idx_0) >= 4.
+    // Fast preheader guard (rax, rcx, rdx only): idx_0 < lim && (lim - idx_0) >= min_iters.
     native_slot(code, X86_REG_RCX, idx_home, true, false);
     native_read(code, tape, lim, X86_REG_RDX);
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_RCX, X86_REG_RDX);
     exits.push(native_jump(code, X86_JCC_JAE));
     x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
     x86_alu_rr(code, OP_I32_SUB, false, X86_REG_RAX, X86_REG_RCX);
-    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(VEC_WIDTH_4, 0), false);
+    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(min_iters, 0), false);
     exits.push(native_jump(code, X86_JCC_JB));
     x86_group_immediate(code, X86_GRP_AND, u32_pair(U32_ALIGN4_MASK, 0), false);
     x86_move(code, X86_REG_RDX, X86_REG_RCX, false);
@@ -1346,29 +2210,19 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         let spi = streams[si * 4u32];
         let sbase = streams[si * 4u32 + 1u32];
         let smax_d = streams[si * 4u32 + 2u32];
-        if sbase == 0 {
-            x86_move(code, X86_REG_RCX, X86_REG_RDX, true);
-        } else {
-            native_read(code, tape, sbase, X86_REG_RCX);
-            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RDX);
-        }
-        if smax_d != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, smax_d, true);
-        }
-        native_slot(code, X86_REG_RAX, probes[spi + 4], true, false);
-        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
-        exits.push(native_jump(code, X86_JCC_JA));
+        let smin_d = streams[si * 4u32 + 3u32];
+        x86_vec_emit_stream_bounds(code, tape, probes[spi + 4], u32_pair(sbase, idx_home), u32_pair(smin_d, smax_d), &exits);
         si = si + 1;
     }
 
-    // Frame (128B): [0..63] saved r8..r15, [64..95] ptrs[0..3], [96] n, [104] lim4.
+    // Frame (176B): [0..63] saved r8..r15, [64..111] ptrs[0..5], [112] n, [120] lim4, [128] mask scratch.
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, F64_RED_FRAME_BYTES, true);
     x86_gp_save_r8_r15(code, false);
-    x86_gp_rsp_slot(code, X86_REG_RDX, 104, false);
+    x86_gp_rsp_slot(code, X86_REG_RDX, 120, false);
     native_slot(code, X86_REG_RCX, idx_home, true, false);
     x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
     x86_alu_rr(code, OP_I32_SUB, false, X86_REG_RAX, X86_REG_RCX);
-    x86_gp_rsp_slot(code, X86_REG_RAX, 96, false);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 112, false);
 
     si = 0;
     while si < num_streams {
@@ -1378,7 +2232,7 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
             x86_move(code, X86_REG_RAX, X86_REG_RCX, false);
         } else {
             native_read(code, tape, sbase, X86_REG_RAX);
-            x86_alu_rr(code, OP_I32_ADD, false, X86_REG_RAX, X86_REG_RCX);
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, X86_REG_RCX);
         }
         native_slot(code, X86_REG_RDX, probes[spi + 3], true, true);
         x86_vec_lea_idx(code, X86_REG_RDX, X86_REG_RDX, X86_REG_RAX, VEC_SCALE_U64);
@@ -1386,33 +2240,60 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         si = si + 1;
     }
 
-    if !acc_in_reg {
-        x86_fp_slot(code, acc_xmm, tape[acc_phi + 5], true, true);
+    ai_k = 0;
+    while ai_k < acc_phis.length {
+        if acc_in_regs[ai_k] == 0 {
+            x86_fp_slot(code, acc_xmms[ai_k], tape[acc_phis[ai_k] + 5], true, true);
+        }
+        if acc_meta[ai_k * 6u32] == 3 {
+            x86_vex_vec_broadcast(code, acc_vecs[ai_k], acc_xmms[ai_k], VEC_SCALE_U64, true);
+        }
+        ai_k = ai_k + 1;
     }
     ii = 0;
     while ii < inv_vals.length {
         let yr = inv_regs[ii];
-        x86_fp_read(code, tape, inv_vals[ii], 0);
-        x86_vex_vec_broadcast(code, yr, 0, VEC_SCALE_U64, true);
+        let iv = inv_vals[ii];
+        if iv == 1 || iv == 2 {
+            let bits = if iv == 1 { 0x7FFF_FFFF_FFFF_FFFFu64 } else { U64_SIGN_BIT };
+            x86_immediate(code, X86_REG_RAX, bits, true);
+            x86_gp_rsp_slot(code, X86_REG_RAX, 128, false);
+            x86_vex_vbroadcastsd_rsp(code, yr, 128);
+        } else {
+            x86_fp_read(code, tape, iv, 0);
+            x86_vex_vec_broadcast(code, yr, 0, VEC_SCALE_U64, true);
+        }
         ii = ii + 1;
     }
 
     si = 0;
     while si < num_streams {
-        x86_gp_rsp_slot(code, X86_REG_R8 + si, 64u32 + (si << 3), true);
+        x86_gp_rsp_slot(code, x86_f64_dag_stream_reg(si), 64u32 + (si << 3), true);
         si = si + 1;
     }
-    x86_gp_rsp_slot(code, X86_REG_R12, 96, true);
+    x86_gp_rsp_slot(code, X86_REG_R12, 112, true);
 
     x86_immediate(code, X86_REG_RAX, 0u64, false);
-    let acc_fp_op = if is_sub { X86_FP_OP_SUB } else { X86_FP_OP_ADD };
     x86_align_nops(code, X86_ALIGN_VLOOP);
     let top = code[0];
     x86_f64_dag_emit_plan(code, &plan);
-    if is_fma_red {
-        x86_vec_f64_hfms4(code, is_sub, acc_xmm, vx_reg, vy_reg);
-    } else {
-        x86_vec_f64_hsum4(code, acc_fp_op, acc_xmm, term_reg);
+    ai_k = 0;
+    while ai_k < acc_phis.length {
+        let off = ai_k * 6u32;
+        let kind = acc_meta[off];
+        let flags = acc_meta[off + 4];
+        if kind == 0 {
+            let acc_fp_op = if flags != 0 { X86_FP_OP_SUB } else { X86_FP_OP_ADD };
+            x86_vec_f64_hsum4(code, acc_fp_op, acc_xmms[ai_k], acc_r1[ai_k]);
+        } else if kind == 1 {
+            x86_vec_f64_hfms4(code, flags != 0, acc_xmms[ai_k], acc_r1[ai_k], acc_r2[ai_k]);
+        } else if kind == 2 {
+            x86_vec_f64_hsum4_pair(code, flags, acc_xmms[ai_k], acc_r1[ai_k], acc_r2[ai_k]);
+        } else {
+            let opb = if flags != 0 { 0x5Fu32 } else { 0x5Du32 }; // VMAXPD / VMINPD
+            x86_vex_vec_bin(code, 1u32 | (5u32 << 8) | (opb << 16), acc_vecs[ai_k], acc_r1[ai_k], acc_vecs[ai_k]);
+        }
+        ai_k = ai_k + 1;
     }
     x86_group_immediate(code, X86_GRP_ADD, u32_pair(VEC_WIDTH_4, 0), false);
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_RAX, X86_REG_R12);
@@ -1420,11 +2301,24 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         native_patch_jump(code, native_jump(code, X86_JCC_JB), top);
     }
 
-    x86_gp_rsp_slot(code, X86_REG_RAX, 104, true);
+    // Horizontal epilogue for any vector min/max accumulators.
+    ai_k = 0;
+    while ai_k < acc_phis.length {
+        if acc_meta[ai_k * 6u32] == 3 {
+            x86_vec_f64_hminmax4(code, acc_meta[ai_k * 6u32 + 4] != 0, acc_xmms[ai_k], acc_vecs[ai_k]);
+        }
+        ai_k = ai_k + 1;
+    }
+
+    x86_gp_rsp_slot(code, X86_REG_RAX, 120, true);
     x86_gp_save_r8_r15(code, true);
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, F64_RED_FRAME_BYTES, true);
-    if !acc_in_reg {
-        x86_fp_slot(code, acc_xmm, tape[acc_phi + 5], false, true);
+    ai_k = 0;
+    while ai_k < acc_phis.length {
+        if acc_in_regs[ai_k] == 0 {
+            x86_fp_slot(code, acc_xmms[ai_k], tape[acc_phis[ai_k] + 5], false, true);
+        }
+        ai_k = ai_k + 1;
     }
     native_slot(code, X86_REG_RAX, idx_home, false, true);
     x86_vec_emit_vzeroupper(code, tape, hdr, probes);
@@ -1452,36 +2346,76 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
 // loads in U64 reductions (4-wide via vpmovzxdq + vpmuludq/vpaddq).
 // ============================================================================
 
-const INT_RED_MAX_STREAMS: U32 = 3
-const INT_RED_MAX_INVS: U32 = 3
-const INT_RED_WORK_REGS: U32 = 5
-const INT_RED_ACC_YMM: U32 = 7
+const INT_RED_MAX_STREAMS: U32 = 6
+const INT_RED_MAX_ACCS: U32 = 3
+const INT_RED_MAX_INVS: U32 = 5
 const INT_RED_INV_BASE_YMM: U32 = 8
-const INT_RED_FRAME_BYTES: U32 = 128
+const INT_RED_IOTA_YMM: U32 = 13
+const INT_RED_STEP_YMM: U32 = 14
+const INT_RED_SCRATCH_YMM: U32 = 15
+const INT_RED_FRAME_BYTES: U32 = 176
+const INT_RED_PLAN_LOAD_ZEXT8: U32 = 12
+const INT_RED_PLAN_CMP: U32 = 13
+const INT_RED_PLAN_BLEND: U32 = 14
+const INT_RED_PLAN_VSHIFT: U32 = 15
+const INT_RED_PLAN_SAR: U32 = 16
+const INT_RED_PLAN_NOT: U32 = 17
+const INT_RED_INV_SIGN_BIAS: U32 = 1
+const INT_RED_INV_SHMASK: U32 = 2
+const INT_RED_INV_ALL_ONES: U32 = 3
+const INT_RED_INV_ZERO: U32 = 4
+
+// Reduction kinds: 0=ADD, 1=SUB, 2=XOR, 3=OR, 4=AND, 5=MIN_S, 6=MAX_S, 7=MIN_U, 8=MAX_U
+const INT_RED_OP_ADD: U32 = 0
+const INT_RED_OP_SUB: U32 = 1
+const INT_RED_OP_XOR: U32 = 2
+const INT_RED_OP_OR: U32 = 3
+const INT_RED_OP_AND: U32 = 4
+const INT_RED_OP_MIN_S: U32 = 5
+const INT_RED_OP_MAX_S: U32 = 6
+const INT_RED_OP_MIN_U: U32 = 7
+const INT_RED_OP_MAX_U: U32 = 8
 
 fn x86_int_red_stream(streams: Words, pi: U32, base_row: U32, disp: U32, scale: U32) -> U32 {
     var i = 0u32;
     while i < streams.length {
-        if streams[i] == pi && streams[i + 1] == base_row && streams[i + 3] == scale {
+        if streams[i] == pi && streams[i + 1] == base_row && streams[i + 4] == scale {
             if disp > streams[i + 2] { streams[i + 2] = disp; }
-            return i / 4u32;
+            if disp < streams[i + 3] { streams[i + 3] = disp; }
+            return i / 5u32;
         }
-        i = i + 4;
+        i = i + 5;
     }
-    if streams.length >= INT_RED_MAX_STREAMS * 4u32 { return U32_MAX; }
-    let id = streams.length / 4u32;
+    if streams.length >= INT_RED_MAX_STREAMS * 5u32 { return U32_MAX; }
+    let id = streams.length / 5u32;
     streams.push(pi);
     streams.push(base_row);
-    streams.push(disp);
+    streams.push(disp); // max_disp
+    streams.push(disp); // min_disp
     streams.push(scale);
     id
+}
+
+fn x86_int_red_type_ok(ty: U32, is_u64: Bool) -> Bool {
+    if is_u64 { ty == TY_U64 || ty == TY_I64 } else { ty == TY_U32 || ty == TY_I32 }
+}
+
+fn x86_int_red_const_inv_reg(tag: U32, inv_vals: Words) -> U32 {
+    var i = 0u32;
+    while i < inv_vals.length {
+        if inv_vals[i] == tag { return INT_RED_INV_BASE_YMM + i; }
+        i = i + 1;
+    }
+    if inv_vals.length >= INT_RED_MAX_INVS { return U32_MAX; }
+    let slot = inv_vals.length;
+    inv_vals.push(tag);
+    INT_RED_INV_BASE_YMM + slot
 }
 
 fn x86_int_red_inv_reg(tape: Words, hdr: U32, val: U32, is_u64: Bool, inv_vals: Words) -> U32 {
     if val >= hdr && tape[val] != OP_CONST { return U32_MAX; }
     let ty = tape[val + 6];
-    if is_u64 { if ty != TY_U64 && ty != TY_I64 { return U32_MAX; } }
-    else { if ty != TY_U32 && ty != TY_I32 { return U32_MAX; } }
+    if !x86_int_red_type_ok(ty, is_u64) && !(ty == TY_U8 && !is_u64) { return U32_MAX; }
     if tape[val] != OP_CONST && tape[val] != OP_PARAM &&
         (tape[val + 5] == 0 || tape[val + 5] >= HOME_XMM_TAG) { return U32_MAX; }
     var i = 0u32;
@@ -1495,25 +2429,680 @@ fn x86_int_red_inv_reg(tape: Words, hdr: U32, val: U32, is_u64: Bool, inv_vals: 
     INT_RED_INV_BASE_YMM + slot
 }
 
-fn x86_int_red_alloc_reg(tape: Words, regs: Words, row: U32) -> U32 {
-    var i = 0u32;
-    while i < regs.length {
-        if regs[i] == 0 || tape[regs[i] + 4] <= row {
-            regs[i] = row;
-            return i;
-        }
-        i = i + 1;
+fn x86_int_red_find_reg(row_ids: Words, row_regs: Words, val: U32) -> U32 {
+    var i = row_ids.length;
+    while i > 0 {
+        i = i - 1;
+        if row_ids[i] == val { return row_regs[i]; }
     }
     U32_MAX
 }
 
-fn x86_int_red_find_reg(regs: Words, val: U32) -> U32 {
+fn x86_int_red_in_list(list: Words, val: U32) -> Bool {
     var i = 0u32;
-    while i < regs.length {
-        if regs[i] == val { return i; }
+    while i < list.length {
+        if list[i] == val { return true; }
         i = i + 1;
     }
+    false
+}
+
+fn x86_int_red_is_acc_input(acc_info: Words, val: U32) -> Bool {
+    var i = 0u32;
+    while i < acc_info.length {
+        if acc_info[i + 2] == val || acc_info[i + 3] == val { return true; }
+        i = i + 8;
+    }
+    false
+}
+
+fn x86_int_red_alloc_reg(reg_last: Words, reg_pins: Words, row_ids: Words, row_regs: Words, row_use: U64, cap: U32) -> U32 {
+    let row = u32_low(row_use);
+    let last_use = u32_high(row_use);
+    var ri = 0u32;
+    while ri < cap {
+        if reg_last[ri] <= row && reg_pins[ri] <= row {
+            reg_last[ri] = last_use;
+            reg_pins[ri] = 0;
+            row_ids.push(row);
+            row_regs.push(ri);
+            return ri;
+        }
+        ri = ri + 1;
+    }
     U32_MAX
+}
+
+fn x86_int_red_pin_val(row_ids: Words, row_regs: Words, reg_pins: Words, val: U32, until_row: U32, cap: U32) -> Unit {
+    let r = x86_int_red_find_reg(row_ids, row_regs, val);
+    if r < cap && until_row > reg_pins[r] {
+        reg_pins[r] = until_row;
+    }
+}
+
+fn x86_int_red_cmp_kind(op: U32, is_u64: Bool) -> U32 {
+    if is_u64 {
+        if op == OP_I64_EQ { return 0; }
+        if op == OP_I64_NE { return 1; }
+        if op == OP_I64_GT_S { return 2; }
+        if op == OP_I64_LT_S { return 3; }
+        if op == OP_I64_LE_S { return 4; }
+        if op == OP_I64_GE_S { return 5; }
+        if op == OP_I64_GT_U { return 6; }
+        if op == OP_I64_LT_U { return 7; }
+        if op == OP_I64_LE_U { return 8; }
+        if op == OP_I64_GE_U { return 9; }
+        return U32_MAX;
+    }
+    if op == OP_I32_EQ { return 0; }
+    if op == OP_I32_NE { return 1; }
+    if op == OP_I32_GT_S { return 2; }
+    if op == OP_I32_LT_S { return 3; }
+    if op == OP_I32_LE_S { return 4; }
+    if op == OP_I32_GE_S { return 5; }
+    if op == OP_I32_GT_U { return 6; }
+    if op == OP_I32_LT_U { return 7; }
+    if op == OP_I32_LE_U { return 8; }
+    if op == OP_I32_GE_U { return 9; }
+    U32_MAX
+}
+
+fn x86_int_red_bin_kind(op: U32, is_u64: Bool) -> U32 {
+    if is_u64 {
+        if op == OP_I64_ADD { return INT_RED_OP_ADD; }
+        if op == OP_I64_SUB { return INT_RED_OP_SUB; }
+        if op == OP_I64_XOR { return INT_RED_OP_XOR; }
+        if op == OP_I64_OR { return INT_RED_OP_OR; }
+        if op == OP_I64_AND { return INT_RED_OP_AND; }
+        return U32_MAX;
+    }
+    if op == OP_I32_ADD { return INT_RED_OP_ADD; }
+    if op == OP_I32_SUB { return INT_RED_OP_SUB; }
+    if op == OP_I32_XOR { return INT_RED_OP_XOR; }
+    if op == OP_I32_OR { return INT_RED_OP_OR; }
+    if op == OP_I32_AND { return INT_RED_OP_AND; }
+    U32_MAX
+}
+
+fn x86_int_red_edge_move_src(tape: Words, edge: U32, dst_phi: U32) -> U32 {
+    var mv = tape[edge + 3];
+    while mv != 0 {
+        if live_move(tape, mv) && tape[mv + 6] == dst_phi {
+            return unalias(tape, tape[mv + 1]);
+        }
+        mv = tape[mv + 2];
+    }
+    0
+}
+
+// Normalize `if c { term } else { acc }` (or flipped) where `c` compares `term` and `acc`.
+// Returns INT_RED_OP_MIN_S..MAX_U or U32_MAX.
+fn x86_int_red_parse_minmax_cmp(tape: Words, cmp_row: U32, acc_phi: U32, term_row: U32, term_on_true: Bool, is_u64: Bool) -> U32 {
+    let ck0 = x86_int_red_cmp_kind(tape[cmp_row], is_u64);
+    if ck0 < 2 || ck0 == U32_MAX { return U32_MAX; }
+    let cl = unalias(tape, tape[cmp_row + 1]);
+    let cr = unalias(tape, tape[cmp_row + 2]);
+    var ck = ck0;
+    if cl == acc_phi && cr == term_row {
+        // Flip operand direction: GT<->LT, LE<->GE.
+        ck = match ck0 {
+            2 => 3u32; 3 => 2u32; 4 => 5u32; 5 => 4u32;
+            6 => 7u32; 7 => 6u32; 8 => 9u32; _ => 8u32
+        };
+    } else if !(cl == term_row && cr == acc_phi) {
+        return U32_MAX;
+    }
+    if !term_on_true {
+        // Invert predicate: GT<->LE, LT<->GE.
+        ck = match ck {
+            2 => 4u32; 3 => 5u32; 4 => 2u32; 5 => 3u32;
+            6 => 8u32; 7 => 9u32; 8 => 6u32; _ => 7u32
+        };
+    }
+    if ck == 3 || ck == 4 { return INT_RED_OP_MIN_S; }
+    if ck == 2 || ck == 5 { return INT_RED_OP_MAX_S; }
+    if ck == 7 || ck == 8 { return INT_RED_OP_MIN_U; }
+    INT_RED_OP_MAX_U
+}
+
+// Find pure 2-arm diamond in (body, lb) whose join_blk contains `phi_row` (OP_PHI or OP_MUTABLE_PHI).
+// Appends [br, te, fe, join_blk] to `out` if found.
+fn x86_int_red_find_phi_diamond(tape: Words, body: U32, lb: U32, phi_row: U32, out: Words) -> Bool {
+    var r = body + VEC_TAPE_STRIDE;
+    while r < phi_row {
+        if tape[r] == OP_BRANCH {
+            let blk1 = tape[r + 2];
+            let blk2 = tape[r + 6];
+            if blk1 > r && blk2 > r && blk1 < phi_row && blk2 < phi_row && blk1 != blk2 &&
+                tape[blk1] == OP_BLOCK && tape[blk2] == OP_BLOCK {
+                let first_blk = if blk1 < blk2 { blk1 } else { blk2 };
+                let second_blk = if blk1 < blk2 { blk2 } else { blk1 };
+                var e1 = 0u32;
+                var ok = true;
+                var s = first_blk + VEC_TAPE_STRIDE;
+                while s < second_blk {
+                    let op = tape[s];
+                    if op == OP_EDGE {
+                        if e1 != 0 { ok = false; break; }
+                        e1 = s;
+                    } else if e1 != 0 && !x86_vec_meta(op) {
+                        ok = false; break;
+                    }
+                    s = s + VEC_TAPE_STRIDE;
+                }
+                if ok && e1 != 0 {
+                    let join_blk = tape[e1 + 2];
+                    if join_blk > second_blk && join_blk < phi_row && tape[join_blk] == OP_BLOCK {
+                        var e2 = 0u32;
+                        s = second_blk + VEC_TAPE_STRIDE;
+                        while s < join_blk {
+                            let op = tape[s];
+                            if op == OP_EDGE {
+                                if e2 != 0 || tape[s + 2] != join_blk { ok = false; break; }
+                                e2 = s;
+                            } else if e2 != 0 && !x86_vec_meta(op) {
+                                ok = false; break;
+                            }
+                            s = s + VEC_TAPE_STRIDE;
+                        }
+                        if ok && e2 != 0 {
+                            let is_match = if tape[phi_row] == OP_MUTABLE_PHI {
+                                tape[phi_row + 2] == join_blk &&
+                                x86_int_red_edge_move_src(tape, e1, phi_row) != 0 &&
+                                x86_int_red_edge_move_src(tape, e2, phi_row) != 0
+                            } else if tape[phi_row] == OP_PHI && tape[e1 + 3] == 0 && tape[e2 + 3] == 0 {
+                                let p1 = tape[phi_row + 1];
+                                let p2 = tape[phi_row + 2];
+                                (p1 == e1 && p2 == e2) || (p1 == e2 && p2 == e1)
+                            } else { false };
+                            if is_match {
+                                let te = if blk1 < blk2 { e1 } else { e2 };
+                                let fe = if blk1 < blk2 { e2 } else { e1 };
+                                out.push(r);
+                                out.push(te);
+                                out.push(fe);
+                                out.push(join_blk);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    false
+}
+
+// Parse one accumulator update `acc_phi <- acc_upd`.
+// Appends 8 words to `acc_info`:
+//   [acc_phi, red_kind, term_row, cond_row (0 if uncond), inv_cond (0/1), skip_bin, skip_sel_or_cmp, acc_upd]
+// If a min/max diamond is exclusively used by this accumulator, pushes its br to `minmax_brs`.
+fn x86_int_red_parse_acc(tape: Words, body_lb: U64, acc_upd_pair: U64, is_u64: Bool, acc_info: Words, minmax_brs: Words) -> Bool {
+    let body = u32_low(body_lb);
+    let lb = u32_high(body_lb);
+    let acc_phi = u32_low(acc_upd_pair);
+    let acc_upd = u32_high(acc_upd_pair);
+    let op = tape[acc_upd];
+    // Form 1: unconditional associative binary op (+, -, ^, |, &).
+    let bk = x86_int_red_bin_kind(op, is_u64);
+    if bk != U32_MAX {
+        let lhs = unalias(tape, tape[acc_upd + 1]);
+        let rhs = unalias(tape, tape[acc_upd + 2]);
+        let term = if bk == INT_RED_OP_SUB {
+            if lhs == acc_phi && rhs != acc_phi { rhs } else { 0u32 }
+        } else if lhs == acc_phi && rhs != acc_phi { rhs }
+        else if rhs == acc_phi && lhs != acc_phi { lhs }
+        else { 0u32 };
+        if term == 0 { return false; }
+        acc_info.push(acc_phi); acc_info.push(bk); acc_info.push(term);
+        acc_info.push(0); acc_info.push(0);
+        acc_info.push(acc_upd); acc_info.push(0); acc_info.push(acc_upd);
+        return true;
+    }
+    // Form 2: OP_PHI fed by OP_SELECT.
+    if op == OP_PHI {
+        var sel = 0u32;
+        if tape[acc_upd + 1] != 0 && tape[tape[acc_upd + 1]] == OP_SELECT && tape[tape[acc_upd + 1] + 3] == acc_upd {
+            sel = tape[acc_upd + 1];
+        } else if tape[acc_upd + 2] != 0 && tape[tape[acc_upd + 2]] == OP_SELECT && tape[tape[acc_upd + 2] + 3] == acc_upd {
+            sel = tape[acc_upd + 2];
+        }
+        if sel != 0 {
+            let tv = unalias(tape, tape[sel + 1]);
+            let fv = unalias(tape, tape[sel + 2]);
+            let c_row = unalias(tape, tape[sel + 6]);
+            if (tv == acc_phi) == (fv == acc_phi) { return false; }
+            let other = if tv == acc_phi { fv } else { tv };
+            let other_on_true = tv != acc_phi;
+            // Sub-case 2a: min/max comparing other vs acc_phi.
+            let mm = x86_int_red_parse_minmax_cmp(tape, c_row, acc_phi, other, other_on_true, is_u64);
+            if mm != U32_MAX {
+                acc_info.push(acc_phi); acc_info.push(mm); acc_info.push(other);
+                acc_info.push(0); acc_info.push(0);
+                acc_info.push(sel); acc_info.push(c_row); acc_info.push(acc_upd);
+                return true;
+            }
+            // Sub-case 2b: conditional associative op `select(c, acc OP term, acc)`.
+            if other > body && other < sel {
+                let bk2 = x86_int_red_bin_kind(tape[other], is_u64);
+                if bk2 != U32_MAX {
+                    let bl = unalias(tape, tape[other + 1]);
+                    let br2 = unalias(tape, tape[other + 2]);
+                    let term = if bk2 == INT_RED_OP_SUB {
+                        if bl == acc_phi && br2 != acc_phi { br2 } else { 0u32 }
+                    } else if bl == acc_phi && br2 != acc_phi { br2 }
+                    else if br2 == acc_phi && bl != acc_phi { bl }
+                    else { 0u32 };
+                    if term != 0 && c_row > body && c_row < sel {
+                        acc_info.push(acc_phi); acc_info.push(bk2); acc_info.push(term);
+                        acc_info.push(c_row); acc_info.push(if other_on_true { 0u32 } else { 1u32 });
+                        acc_info.push(other); acc_info.push(sel); acc_info.push(acc_upd);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    // Form 3: OP_PHI or OP_MUTABLE_PHI at join_blk of a pure 2-arm diamond.
+    if op == OP_PHI || op == OP_MUTABLE_PHI {
+        let dm: Array<U32> = [];
+        if !x86_int_red_find_phi_diamond(tape, body, lb, acc_upd, &dm) { return false; }
+        let br = dm[0];
+        let te = dm[1];
+        let fe = dm[2];
+        let c_row = unalias(tape, tape[br + 1]);
+        let tv = if op == OP_PHI { unalias(tape, tape[te + 1]) } else { x86_int_red_edge_move_src(tape, te, acc_upd) };
+        let fv = if op == OP_PHI { unalias(tape, tape[fe + 1]) } else { x86_int_red_edge_move_src(tape, fe, acc_upd) };
+        if (tv == acc_phi) == (fv == acc_phi) { return false; }
+        let other = if tv == acc_phi { fv } else { tv };
+        let other_on_true = tv != acc_phi;
+        // Sub-case 3a: diamond min/max (`if x < acc { acc = x; }`).
+        let mm = x86_int_red_parse_minmax_cmp(tape, c_row, acc_phi, other, other_on_true, is_u64);
+        if mm != U32_MAX {
+            minmax_brs.push(br);
+            acc_info.push(acc_phi); acc_info.push(mm); acc_info.push(other);
+            acc_info.push(0); acc_info.push(0);
+            acc_info.push(0); acc_info.push(c_row); acc_info.push(acc_upd);
+            return true;
+        }
+        // Sub-case 3b: conditional associative op inside diamond (`if cond { acc = acc OP term; }`).
+        if other > br && other < acc_upd {
+            let bk3 = x86_int_red_bin_kind(tape[other], is_u64);
+            if bk3 != U32_MAX {
+                let bl = unalias(tape, tape[other + 1]);
+                let br3 = unalias(tape, tape[other + 2]);
+                let term = if bk3 == INT_RED_OP_SUB {
+                    if bl == acc_phi && br3 != acc_phi { br3 } else { 0u32 }
+                } else if bl == acc_phi && br3 != acc_phi { br3 }
+                else if br3 == acc_phi && bl != acc_phi { bl }
+                else { 0u32 };
+                if term != 0 && c_row > body && c_row < br {
+                    acc_info.push(acc_phi); acc_info.push(bk3); acc_info.push(term);
+                    acc_info.push(c_row); acc_info.push(if other_on_true { 0u32 } else { 1u32 });
+                    acc_info.push(other); acc_info.push(0); acc_info.push(acc_upd);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn x86_int_red_pure_diamond(tape: Words, br_lb: U64, is_u64: Bool, acc_info: Words, out_info: Words) -> Bool {
+    let br = u32_low(br_lb);
+    let lb = u32_high(br_lb);
+    let blk1 = tape[br + 2];
+    let blk2 = tape[br + 6];
+    if blk1 <= br || blk2 <= br || blk1 >= lb || blk2 >= lb || blk1 == blk2 { return false; }
+    if tape[blk1] != OP_BLOCK || tape[blk2] != OP_BLOCK { return false; }
+    let first_blk = if blk1 < blk2 { blk1 } else { blk2 };
+    let second_blk = if blk1 < blk2 { blk2 } else { blk1 };
+    var e1 = 0u32;
+    var r = first_blk + VEC_TAPE_STRIDE;
+    while r < second_blk {
+        let op = tape[r];
+        if op == OP_EDGE {
+            if e1 != 0 { return false; }
+            e1 = r;
+        } else if e1 != 0 {
+            if !x86_vec_meta(op) { return false; }
+        } else if op == OP_RUNTIME_CALL || op == OP_CALL || op == OP_BRANCH || op == OP_BLOCK ||
+            op == OP_MUTABLE_PHI || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_RETURN {
+            return false;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if e1 == 0 { return false; }
+    let join_blk = tape[e1 + 2];
+    if join_blk <= second_blk || join_blk >= lb || tape[join_blk] != OP_BLOCK { return false; }
+    var e2 = 0u32;
+    r = second_blk + VEC_TAPE_STRIDE;
+    while r < join_blk {
+        let op = tape[r];
+        if op == OP_EDGE {
+            if e2 != 0 || tape[r + 2] != join_blk { return false; }
+            e2 = r;
+        } else if e2 != 0 {
+            if !x86_vec_meta(op) { return false; }
+        } else if op == OP_RUNTIME_CALL || op == OP_CALL || op == OP_BRANCH || op == OP_BLOCK ||
+            op == OP_MUTABLE_PHI || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            op == OP_GUARD_ZERO || op == OP_GUARD_DIV_OVERFLOW || op == OP_GUARD_TRUE ||
+            op == OP_TRAP || op == OP_UNREACHABLE || op == OP_RETURN {
+            return false;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if e2 == 0 { return false; }
+    var has_moves = false;
+    var mv = tape[e1 + 3];
+    while mv != 0 {
+        if live_move(tape, mv) {
+            let d = tape[mv + 6];
+            if tape[d] != OP_MUTABLE_PHI || tape[d + 2] != join_blk { return false; }
+            if !x86_int_red_type_ok(tape[d + 6], is_u64) && tape[d + 6] != TY_BOOL { return false; }
+            has_moves = true;
+        }
+        mv = tape[mv + 2];
+    }
+    mv = tape[e2 + 3];
+    while mv != 0 {
+        if live_move(tape, mv) {
+            let d = tape[mv + 6];
+            if tape[d] != OP_MUTABLE_PHI || tape[d + 2] != join_blk { return false; }
+            if !x86_int_red_type_ok(tape[d + 6], is_u64) && tape[d + 6] != TY_BOOL { return false; }
+            has_moves = true;
+        }
+        mv = tape[mv + 2];
+    }
+    var last_phi = join_blk;
+    var live_phis = 0u32;
+    r = join_blk + VEC_TAPE_STRIDE;
+    while r < lb {
+        let op = tape[r];
+        if op == OP_PHI {
+            if tape[r + 3] == 0 {
+                last_phi = r;
+            } else {
+                if has_moves { return false; }
+                let pe1 = tape[r + 1];
+                let pe2 = tape[r + 2];
+                if !((pe1 == e1 && pe2 == e2) || (pe1 == e2 && pe2 == e1)) { return false; }
+                if !x86_int_red_type_ok(tape[r + 6], is_u64) && tape[r + 6] != TY_BOOL { return false; }
+                last_phi = r;
+                live_phis = live_phis + 1;
+            }
+        } else if op == OP_MUTABLE_PHI {
+            if !has_moves || tape[r + 2] != join_blk { return false; }
+            if !x86_int_red_type_ok(tape[r + 6], is_u64) && tape[r + 6] != TY_BOOL { return false; }
+            if x86_int_red_edge_move_src(tape, e1, r) == 0 || x86_int_red_edge_move_src(tape, e2, r) == 0 {
+                return false;
+            }
+            last_phi = r;
+            live_phis = live_phis + 1;
+        } else if !x86_vec_meta(op) {
+            break;
+        }
+        r = r + VEC_TAPE_STRIDE;
+    }
+    if live_phis == 0 || last_phi == join_blk { return false; }
+    // Ensure acc_info rows inside this diamond belong to valid parsed accumulators.
+    let te = if blk1 < blk2 { e1 } else { e2 };
+    let fe = if blk1 < blk2 { e2 } else { e1 };
+    let _ = acc_info.length;
+    out_info.push(te);
+    out_info.push(fe);
+    out_info.push(join_blk);
+    out_info.push(last_phi);
+    true
+}
+
+fn x86_int_red_mark_data(is_data: Words, body: U32, lb: U32, val: U32) -> Unit {
+    if val > body && val < lb {
+        is_data[(val - body) / VEC_TAPE_STRIDE] = 1;
+    }
+}
+
+fn x86_int_red_build_data_map(tape: Words, body: U32, lb: U32, idx_upd: U32, acc_info: Words, is_data: Words) -> Unit {
+    let nslots = (lb - body) / VEC_TAPE_STRIDE;
+    var k = 0u32;
+    while k < nslots {
+        is_data.push(0);
+        k = k + 1;
+    }
+    var ai = 0u32;
+    while ai < acc_info.length {
+        x86_int_red_mark_data(is_data, body, lb, acc_info[ai + 2]);
+        if acc_info[ai + 3] != 0 { x86_int_red_mark_data(is_data, body, lb, acc_info[ai + 3]); }
+        ai = ai + 8;
+    }
+    var r = lb;
+    while r > body + VEC_TAPE_STRIDE {
+        r = r - VEC_TAPE_STRIDE;
+        if r == idx_upd { continue; }
+        let op = tape[r];
+        if op == OP_RUNTIME_CALL {
+            // load index arg is address-only
+        } else if op == OP_I32_ADD || op == OP_I32_SUB {
+            if is_data[(r - body) / VEC_TAPE_STRIDE] != 0 {
+                x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 1]));
+                x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 2]));
+            }
+        } else if op == OP_EDGE {
+            if tape[r + 3] == 0 {
+                x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 1]));
+            } else {
+                var mv = tape[r + 3];
+                while mv != 0 {
+                    if live_move(tape, mv) {
+                        x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[mv + 1]));
+                    }
+                    mv = tape[mv + 2];
+                }
+            }
+        } else if op == OP_BRANCH {
+            x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 1]));
+        } else if op == OP_SELECT {
+            x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 1]));
+            x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 2]));
+            x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 6]));
+        } else if op == OP_I32_EQZ || op == OP_I64_EQZ || op == OP_I64_EXTEND_I32_U || op == OP_U32_FROM_U8 {
+            x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 1]));
+        } else if op == OP_U32_PAIR || (op >= OP_I32_EQ && op <= OP_I64_GE_U && op != OP_I64_EQZ) ||
+            (op >= OP_I32_ADD && op <= OP_I32_SHR_U) || (op >= OP_I64_ADD && op <= OP_I64_SHR_U) {
+            x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 1]));
+            x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 2]));
+        }
+    }
+}
+
+fn x86_int_red_emit_cmp(code: Words, is_u64: Bool, vshape: U32, dst_r: U32, a1: U32, a2: U32) -> Unit {
+    let ck = a1 & 255;
+    let sign_r = (a1 >> 8) & 15;
+    let ones_r = (a1 >> 16) & 15;
+    let lr = a2 & 15;
+    let rr = (a2 >> 8) & 15;
+    let lpp = X86_VEX_L256 | X86_VEX_PP_66;
+    let eq_spec = if is_u64 { x86_vex_spec(X86_VEX_MAP_0F38, lpp, 0x29) }
+        else { x86_vex_spec(X86_VEX_MAP_0F, lpp, 0x76) };
+    let gt_spec = if is_u64 { x86_vex_spec(X86_VEX_MAP_0F38, lpp, 0x37) }
+        else { x86_vex_spec(X86_VEX_MAP_0F, lpp, 0x66) };
+    if ck == 10 {
+        x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, INT_RED_SCRATCH_YMM, INT_RED_SCRATCH_YMM, INT_RED_SCRATCH_YMM);
+        x86_vex_vec_bin(code, eq_spec, dst_r, lr, INT_RED_SCRATCH_YMM);
+        return;
+    }
+    if ck == 0 || ck == 1 {
+        x86_vex_vec_bin(code, eq_spec, dst_r, lr, rr);
+        if ck == 1 { x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, dst_r, ones_r); }
+        return;
+    }
+    if ck == 2 || ck == 4 {
+        x86_vex_vec_bin(code, gt_spec, dst_r, lr, rr);
+        if ck == 4 { x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, dst_r, ones_r); }
+        return;
+    }
+    if ck == 3 || ck == 5 {
+        x86_vex_vec_bin(code, gt_spec, dst_r, rr, lr);
+        if ck == 5 { x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, dst_r, ones_r); }
+        return;
+    }
+    x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, INT_RED_SCRATCH_YMM, rr, sign_r);
+    x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, lr, sign_r);
+    if ck == 6 || ck == 8 {
+        x86_vex_vec_bin(code, gt_spec, dst_r, dst_r, INT_RED_SCRATCH_YMM);
+    } else {
+        x86_vex_vec_bin(code, gt_spec, dst_r, INT_RED_SCRATCH_YMM, dst_r);
+    }
+    if ck == 8 || ck == 9 {
+        x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, dst_r, ones_r);
+    }
+}
+
+fn x86_int_red_emit_vshift(code: Words, is_u64: Bool, vshape: U32, dst_r: U32, a1: U32, a2: U32) -> Unit {
+    let sh_op = a1 & 255;
+    let mask_r = (a1 >> 8) & 15;
+    let lr = a2 & 15;
+    let rr = (a2 >> 8) & 15;
+    x86_vex_vector_binary_op(code, OP_VEC_AND, vshape, INT_RED_SCRATCH_YMM, rr, mask_r);
+    let opc = if sh_op == 0 { 0x47u32 } else if sh_op == 1 { 0x45u32 } else { 0x46u32 };
+    let spec = x86_vex_spec(X86_VEX_MAP_0F38, X86_VEX_L256 | X86_VEX_PP_66, opc) |
+        (if is_u64 { X86_VEX_W1_SPEC_BIT } else { 0u32 });
+    x86_vex_vec_bin(code, spec, dst_r, lr, INT_RED_SCRATCH_YMM);
+}
+
+fn x86_int_red_emit_iota_init(code: Words, is_u64: Bool, scale: U32, width: U32, vshape: U32) -> Unit {
+    if is_u64 {
+        x86_immediate(code, X86_REG_RAX, 0u64, true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 128, false);
+        x86_immediate(code, X86_REG_RAX, 1u64, true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 136, false);
+        x86_immediate(code, X86_REG_RAX, 2u64, true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 144, false);
+        x86_immediate(code, X86_REG_RAX, 3u64, true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 152, false);
+    } else {
+        x86_immediate(code, X86_REG_RAX, u32_pair(0u32, 1u32), true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 128, false);
+        x86_immediate(code, X86_REG_RAX, u32_pair(2u32, 3u32), true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 136, false);
+        x86_immediate(code, X86_REG_RAX, u32_pair(4u32, 5u32), true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 144, false);
+        x86_immediate(code, X86_REG_RAX, u32_pair(6u32, 7u32), true);
+        x86_gp_rsp_slot(code, X86_REG_RAX, 152, false);
+    }
+    x86_vex_vec_rsp(code, INT_RED_IOTA_YMM, 128, true, true);
+    x86_fp_move(code, INT_RED_SCRATCH_YMM, X86_REG_RCX, true, is_u64);
+    x86_vex_vec_broadcast(code, INT_RED_SCRATCH_YMM, INT_RED_SCRATCH_YMM, scale, false);
+    x86_vex_vector_binary_op(code, OP_VEC_ADD, vshape, INT_RED_IOTA_YMM, INT_RED_IOTA_YMM, INT_RED_SCRATCH_YMM);
+    x86_immediate(code, X86_REG_RAX, u32_pair(width, 0), is_u64);
+    x86_fp_move(code, INT_RED_STEP_YMM, X86_REG_RAX, true, is_u64);
+    x86_vex_vec_broadcast(code, INT_RED_STEP_YMM, INT_RED_STEP_YMM, scale, false);
+}
+
+fn x86_int_red_emit_inv(code: Words, tape: Words, is_u64: Bool, scale: U32, vshape: U32, inv_vals: Words) -> Unit {
+    var ii = 0u32;
+    while ii < inv_vals.length {
+        let iv = inv_vals[ii];
+        let yr = INT_RED_INV_BASE_YMM + ii;
+        if iv == INT_RED_INV_ZERO {
+            x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, yr, yr, yr);
+        } else if iv == INT_RED_INV_ALL_ONES {
+            let eqd_spec = x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_L256 | X86_VEX_PP_66, 0x76);
+            x86_vex_vec_bin(code, eqd_spec, yr, yr, yr);
+        } else if iv == INT_RED_INV_SIGN_BIAS {
+            if is_u64 {
+                x86_immediate(code, X86_REG_RAX, u32_pair(0u32, 0x80000000u32), true);
+            } else {
+                x86_immediate(code, X86_REG_RAX, 0x80000000u64, false);
+            }
+            x86_fp_move(code, yr, X86_REG_RAX, true, is_u64);
+            x86_vex_vec_broadcast(code, yr, yr, scale, false);
+        } else if iv == INT_RED_INV_SHMASK {
+            x86_immediate(code, X86_REG_RAX, if is_u64 { 63u64 } else { 31u64 }, is_u64);
+            x86_fp_move(code, yr, X86_REG_RAX, true, is_u64);
+            x86_vex_vec_broadcast(code, yr, yr, scale, false);
+        } else if tape[iv] == OP_CONST && constant_bits_at(tape, iv) == 0u64 {
+            x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, yr, yr, yr);
+        } else {
+            native_read(code, tape, iv, X86_REG_RAX);
+            x86_fp_move(code, yr, X86_REG_RAX, true, is_u64);
+            x86_vex_vec_broadcast(code, yr, yr, scale, false);
+        }
+        ii = ii + 1;
+    }
+}
+
+fn x86_int_red_minmax_opc(rk: U32) -> U32 {
+    if rk == INT_RED_OP_MIN_S { return 0x39; }
+    if rk == INT_RED_OP_MAX_S { return 0x3D; }
+    if rk == INT_RED_OP_MIN_U { return 0x3B; }
+    0x3F
+}
+
+fn x86_int_red_emit_minmax(code: Words, is_u64: Bool, ymm: Bool, rk_sign: U32, acc_r: U32, other_r: U32) -> Unit {
+    let rk = rk_sign & 15;
+    let sign_r = (rk_sign >> 8) & 15;
+    let scratch2 = (rk_sign >> 16) & 15;
+    let lpp = if ymm { X86_VEX_L256 | X86_VEX_PP_66 } else { X86_VEX_PP_66 };
+    if !is_u64 {
+        let spec = x86_vex_spec(X86_VEX_MAP_0F38, lpp, x86_int_red_minmax_opc(rk));
+        x86_vex_vec_bin(code, spec, acc_r, acc_r, other_r);
+        return;
+    }
+    let gtq_spec = x86_vex_spec(X86_VEX_MAP_0F38, lpp, 0x37);
+    let vsh = if ymm { VEC_SHAPE_U64X4 } else { VEC_SHAPE_U64X2 };
+    if rk == INT_RED_OP_MIN_S || rk == INT_RED_OP_MAX_S {
+        if rk == INT_RED_OP_MIN_S {
+            x86_vex_vec_bin(code, gtq_spec, INT_RED_SCRATCH_YMM, acc_r, other_r);
+        } else {
+            x86_vex_vec_bin(code, gtq_spec, INT_RED_SCRATCH_YMM, other_r, acc_r);
+        }
+    } else {
+        x86_vex_vector_binary_op(code, OP_VEC_XOR, vsh, INT_RED_SCRATCH_YMM, acc_r, sign_r);
+        x86_vex_vector_binary_op(code, OP_VEC_XOR, vsh, scratch2, other_r, sign_r);
+        if rk == INT_RED_OP_MIN_U {
+            x86_vex_vec_bin(code, gtq_spec, INT_RED_SCRATCH_YMM, INT_RED_SCRATCH_YMM, scratch2);
+        } else {
+            x86_vex_vec_bin(code, gtq_spec, INT_RED_SCRATCH_YMM, scratch2, INT_RED_SCRATCH_YMM);
+        }
+    }
+    if ymm {
+        x86_vex_vpblendvb(code, acc_r, acc_r, other_r, INT_RED_SCRATCH_YMM);
+    } else {
+        x86_vex_vpblendvb128(code, acc_r, acc_r, other_r, INT_RED_SCRATCH_YMM);
+    }
+}
+
+fn x86_int_red_emit_hreduce(code: Words, is_u64: Bool, rk: U32, acc_r: U32, sign_r: U32) -> Unit {
+    let vshape128 = if is_u64 { VEC_SHAPE_U64X2 } else { VEC_SHAPE_U32X4 };
+    if rk >= INT_RED_OP_MIN_S {
+        let rk_s = rk | (sign_r << 8) | (1u32 << 16); // scratch2 = xmm1 (free in epilogue)
+        x86_vex_extract128(code, 0, acc_r, 1, false);
+        x86_int_red_emit_minmax(code, is_u64, false, rk_s, acc_r, 0);
+        x86_vex_vpshufd(code, 0, acc_r, X86_SHUF_HI64_TO_LO64, false);
+        x86_int_red_emit_minmax(code, is_u64, false, rk_s, acc_r, 0);
+        if !is_u64 {
+            x86_vex_vpshufd(code, 0, acc_r, X86_SHUF_LANE1_TO_LANE0, false);
+            x86_int_red_emit_minmax(code, false, false, rk_s, acc_r, 0);
+        }
+    } else {
+        let vop = if rk == INT_RED_OP_ADD || rk == INT_RED_OP_SUB { OP_VEC_ADD }
+            else if rk == INT_RED_OP_XOR { OP_VEC_XOR }
+            else if rk == INT_RED_OP_OR { OP_VEC_OR }
+            else { OP_VEC_AND };
+        x86_vex_extract128(code, 0, acc_r, 1, false);
+        x86_vex_vector_binary_op(code, vop, vshape128, acc_r, acc_r, 0);
+        x86_vex_vpshufd(code, 0, acc_r, X86_SHUF_HI64_TO_LO64, false);
+        x86_vex_vector_binary_op(code, vop, vshape128, acc_r, acc_r, 0);
+        if !is_u64 {
+            x86_vex_vpshufd(code, 0, acc_r, X86_SHUF_LANE1_TO_LANE0, false);
+            x86_vex_vector_binary_op(code, vop, vshape128, acc_r, acc_r, 0);
+        }
+    }
 }
 
 fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, actions: Words, tidx: Words) -> Bool {
@@ -1542,9 +3131,10 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         tape[idx + 5] == 0 || tape[idx + 5] >= HOME_XMM_TAG { return false; }
 
     let inv_phis: Array<U32> = [];
+    let acc_phis: Array<U32> = [];
+    let acc_upds: Array<U32> = [];
     var idx_upd = 0u32;
-    var acc_phi = 0u32;
-    var acc_upd = 0u32;
+    var is_u64 = false;
     var mv = tape[lb + 3];
     while mv != 0 {
         if live_move(tape, mv) {
@@ -1555,163 +3145,335 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
                 idx_upd = s;
             } else if d == s && tape[d] == OP_MUTABLE_PHI && tape[d + 2] == hdr {
                 inv_phis.push(d);
-            } else if tape[d] == OP_MUTABLE_PHI && tape[d + 2] == hdr && acc_phi == 0 &&
+            } else if tape[d] == OP_MUTABLE_PHI && tape[d + 2] == hdr &&
+                acc_phis.length < INT_RED_MAX_ACCS &&
                 tape[d + 5] != 0 && tape[d + 5] < HOME_XMM_TAG {
                 let dty = tape[d + 6];
                 if dty != TY_U32 && dty != TY_I32 && dty != TY_U64 && dty != TY_I64 { return false; }
-                acc_phi = d;
-                acc_upd = s;
+                let d_u64 = dty == TY_U64 || dty == TY_I64;
+                if acc_phis.length == 0 { is_u64 = d_u64; }
+                else if d_u64 != is_u64 { return false; }
+                if s <= body || s >= lb || tape[s + 4] > lb { return false; }
+                acc_phis.push(d);
+                acc_upds.push(s);
             } else {
                 return false;
             }
         }
         mv = tape[mv + 2];
     }
-    if idx_upd == 0 || acc_phi == 0 || acc_upd <= body || acc_upd >= lb || tape[acc_upd + 4] > lb {
-        return false;
-    }
+    let num_accs = acc_phis.length;
+    if idx_upd == 0 || num_accs == 0 { return false; }
     if !x86_vec_valid_u32_inv_or_phi(tape, lim, hdr, &inv_phis) { return false; }
 
-    let is_u64 = tape[acc_phi + 6] == TY_U64 || tape[acc_phi + 6] == TY_I64;
-    let red_op = tape[acc_upd];
-    var red_vop = 0u32;
-    var red_scalar_op = 0u32;
-    if is_u64 {
-        if red_op == OP_I64_ADD { red_vop = OP_VEC_ADD; red_scalar_op = OP_I32_ADD; }
-        else if red_op == OP_I64_XOR { red_vop = OP_VEC_XOR; red_scalar_op = OP_I32_XOR; }
-        else if red_op == OP_I64_OR { red_vop = OP_VEC_OR; red_scalar_op = OP_I32_OR; }
-        else if red_op == OP_I64_AND { red_vop = OP_VEC_AND; red_scalar_op = OP_I32_AND; }
-        else { return false; }
-    } else {
-        if red_op == OP_I32_ADD { red_vop = OP_VEC_ADD; red_scalar_op = OP_I32_ADD; }
-        else if red_op == OP_I32_XOR { red_vop = OP_VEC_XOR; red_scalar_op = OP_I32_XOR; }
-        else if red_op == OP_I32_OR { red_vop = OP_VEC_OR; red_scalar_op = OP_I32_OR; }
-        else if red_op == OP_I32_AND { red_vop = OP_VEC_AND; red_scalar_op = OP_I32_AND; }
-        else { return false; }
+    // Parse each accumulator update.
+    let acc_info: Array<U32> = []; // 8 words per acc
+    let minmax_brs: Array<U32> = [];
+    let skip_rows: Array<U32> = [];
+    var has_minmax = false;
+    var has_u64_uminmax = false;
+    var has_cond_and = false;
+    var aci = 0u32;
+    while aci < num_accs {
+        if !x86_int_red_parse_acc(tape, u32_pair(body, lb), u32_pair(acc_phis[aci], acc_upds[aci]),
+            is_u64, &acc_info, &minmax_brs) { return false; }
+        let base_a = aci * 8u32;
+        let rk = acc_info[base_a + 1];
+        if rk >= INT_RED_OP_MIN_S { has_minmax = true; }
+        if is_u64 && (rk == INT_RED_OP_MIN_U || rk == INT_RED_OP_MAX_U) { has_u64_uminmax = true; }
+        if rk == INT_RED_OP_AND && acc_info[base_a + 3] != 0 { has_cond_and = true; }
+        if acc_info[base_a + 5] != 0 { skip_rows.push(acc_info[base_a + 5]); }
+        if acc_info[base_a + 6] != 0 { skip_rows.push(acc_info[base_a + 6]); }
+        skip_rows.push(acc_info[base_a + 7]);
+        aci = aci + 1;
     }
-    let term_row = x86_vec_other_bin(tape, acc_upd, red_op, acc_phi);
-    if term_row == 0 { return false; }
 
     let width = if is_u64 { VEC_WIDTH_4 } else { VEC_WIDTH_8 };
     let vshape = if is_u64 { VEC_SHAPE_U64X4 } else { VEC_SHAPE_U32X8 };
     let lane_scale = if is_u64 { VEC_SCALE_U64 } else { VEC_SCALE_U32 };
+    let work_cap = 8u32 - num_accs;
 
-    let regs: Array<U32> = [0, 0, 0, 0, 0];
+    let is_data: Array<U32> = [];
+    x86_int_red_build_data_map(tape, body, lb, idx_upd, &acc_info, &is_data);
+
+    let reg_last: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let reg_pins: Array<U32> = [0, 0, 0, 0, 0, 0, 0];
+    let row_ids: Array<U32> = [];
+    let row_regs: Array<U32> = [];
+    let cmp_rows: Array<U32> = [];
     let inv_vals: Array<U32> = [];
-    let streams: Array<U32> = []; // [pi, base_row, max_disp, scale]
+    let streams: Array<U32> = []; // [pi, base_row, max_disp, min_disp, scale]
     let plan: Array<U32> = [];
-    // Pending U32 loads in a U64 reduction waiting for OP_U32_PAIR(load, 0): [call_row, sid, disp]
-    let pend_zext: Array<U32> = [];
-    // Track which SSA rows are known zero-extended 32-bit values (so U64 mul can use vpmuludq!)
+    let pend_zext: Array<U32> = []; // [call_row, sid, disp, is_u8 (0/1)]
     let zext_rows: Array<U32> = [];
+    var uses_iota = false;
     var expect_acts = 0u32;
+
+    var dm_active = false;
+    var dm_is_minmax = false;
+    var dm_br = 0u32;
+    var dm_te = 0u32;
+    var dm_fe = 0u32;
+    var dm_join = 0u32;
+    var dm_last_phi = 0u32;
+    var dm_cond_reg = 0u32;
 
     var r = body + VEC_TAPE_STRIDE;
     while r < lb {
         let op = tape[r];
-        if r == acc_upd || r == idx_upd {
+        if r == idx_upd {
             // validated
+        } else if x86_int_red_in_list(&skip_rows, r) {
+            // Part of a parsed accumulator update.
+            if dm_active && r == dm_last_phi { dm_active = false; dm_is_minmax = false; }
         } else if op == OP_RUNTIME_CALL {
+            if dm_active { return false; }
             let svc = tape[r + 1] & RUNTIME_SVC_MASK;
             let is_g32 = svc == SVC_VIEW_GET32 || svc == SVC_ARRAY_GET32;
             let is_g64 = svc == SVC_VIEW_GET64 || svc == SVC_ARRAY_GET64;
             if (!is_g32 && !is_g64) || tape[r + 4] > lb { return false; }
-            if is_g32 && x86_slot_call_is_u8(tape, r) { return false; }
             if !is_u64 && is_g64 { return false; }
+            let is_u8_load = is_g32 && x86_slot_call_is_u8(tape, r);
             let exp_ro = if is_g64 { PROBE_RO_U64 } else { PROBE_RO_U32 };
             let pi = x86_vec_find_act_pi(r, hdr, exp_ro, probes, actions);
             if pi == U32_MAX { return false; }
             let idx_arg = tape[tape[r + 2] + 2];
             if idx_arg == 0 { return false; }
-            let addr = x86_vec_parse_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
+            let addr = x86_vec_parse_signed_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
             if addr == U64_MAX { return false; }
             let lbase = u32_low(addr);
             let ldisp = u32_high(addr);
             expect_acts = expect_acts + 1;
-            if is_u64 && is_g32 {
+            if is_u8_load {
+                let sid = x86_int_red_stream(&streams, pi, lbase, ldisp, VEC_SCALE_U8);
+                if sid == U32_MAX { return false; }
+                let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+                if dr == U32_MAX { return false; }
+                plan.push(INT_RED_PLAN_LOAD_ZEXT8); plan.push(dr); plan.push(sid); plan.push(ldisp);
+                zext_rows.push(r);
+            } else if is_u64 && is_g32 {
                 if tape[r + 6] != TY_U32 { return false; }
                 let sid = x86_int_red_stream(&streams, pi, lbase, ldisp, VEC_SCALE_U32);
                 if sid == U32_MAX { return false; }
-                pend_zext.push(r);
-                pend_zext.push(sid);
-                pend_zext.push(ldisp);
+                pend_zext.push(r); pend_zext.push(sid); pend_zext.push(ldisp);
             } else {
-                let ty = tape[r + 6];
-                if is_u64 { if ty != TY_U64 && ty != TY_I64 { return false; } }
-                else { if ty != TY_U32 && ty != TY_I32 { return false; } }
+                if !x86_int_red_type_ok(tape[r + 6], is_u64) { return false; }
                 let sid = x86_int_red_stream(&streams, pi, lbase, ldisp, lane_scale);
                 if sid == U32_MAX { return false; }
-                let dr = x86_int_red_alloc_reg(tape, &regs, r);
+                let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
                 if dr == U32_MAX { return false; }
                 plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(ldisp);
             }
-        } else if is_u64 && op == OP_U32_PAIR {
+        } else if (op == OP_I32_ADD || op == OP_I32_SUB) && is_data[(r - body) / VEC_TAPE_STRIDE] == 0 {
             if tape[r + 4] > lb { return false; }
-            let lo = x86_vec_is_zext_u32(tape, r);
-            if lo == 0 { return false; }
-            var pk = 0u32;
-            var found_p = U32_MAX;
-            while pk < pend_zext.length {
-                if pend_zext[pk] == lo { found_p = pk; break; }
-                pk = pk + 3;
-            }
-            if found_p == U32_MAX { return false; }
-            let dr = x86_int_red_alloc_reg(tape, &regs, r);
-            if dr == U32_MAX { return false; }
-            plan.push(VEC_PLAN_LOAD_ZEXT32);
-            plan.push(dr);
-            plan.push(pend_zext[found_p + 1]);
-            plan.push(pend_zext[found_p + 2]);
-            pend_zext[found_p] = 0;
+        } else if op == OP_U32_FROM_U8 {
+            if tape[r + 4] > lb { return false; }
+            let src = unalias(tape, tape[r + 1]);
+            let sr = x86_int_red_find_reg(&row_ids, &row_regs, src);
+            if sr == U32_MAX { return false; }
+            row_ids.push(r);
+            row_regs.push(sr);
+            if sr < work_cap && tape[r + 4] > reg_last[sr] { reg_last[sr] = tape[r + 4]; }
             zext_rows.push(r);
-        } else if (is_u64 && (op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL ||
-            op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR || op == OP_I64_SHL || op == OP_I64_SHR_U)) ||
-            (!is_u64 && (op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL ||
-            op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR || op == OP_I32_SHL || op == OP_I32_SHR_U)) {
+        } else if is_u64 && (op == OP_U32_PAIR || op == OP_I64_EXTEND_I32_U) {
+            if tape[r + 4] > lb { return false; }
+            let lo = if op == OP_I64_EXTEND_I32_U { unalias(tape, tape[r + 1]) }
+                else { x86_vec_is_zext_u32(tape, r) };
+            if lo == 0 { return false; }
+            if lo == idx {
+                uses_iota = true;
+                row_ids.push(r);
+                row_regs.push(INT_RED_IOTA_YMM);
+                zext_rows.push(r);
+            } else {
+                let existing = x86_int_red_find_reg(&row_ids, &row_regs, lo);
+                if existing != U32_MAX && x86_int_red_in_list(&zext_rows, lo) {
+                    // Already widened (e.g. U8 loaded via vpmovzxbq -> OP_U32_FROM_U8 -> OP_U32_PAIR).
+                    row_ids.push(r);
+                    row_regs.push(existing);
+                    if existing < work_cap && tape[r + 4] > reg_last[existing] { reg_last[existing] = tape[r + 4]; }
+                    zext_rows.push(r);
+                } else {
+                    var pk = 0u32;
+                    var found_p = U32_MAX;
+                    while pk < pend_zext.length {
+                        if pend_zext[pk] == lo { found_p = pk; break; }
+                        pk = pk + 3;
+                    }
+                    if found_p == U32_MAX { return false; }
+                    let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+                    if dr == U32_MAX { return false; }
+                    plan.push(VEC_PLAN_LOAD_ZEXT32);
+                    plan.push(dr);
+                    plan.push(pend_zext[found_p + 1]);
+                    plan.push(pend_zext[found_p + 2]);
+                    pend_zext[found_p] = 0;
+                    zext_rows.push(r);
+                }
+            }
+        } else if (op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR) &&
+            x86_int_red_in_list(&cmp_rows, unalias(tape, tape[r + 1])) &&
+            x86_int_red_in_list(&cmp_rows, unalias(tape, tape[r + 2])) {
+            if tape[r + 4] > lb { return false; }
+            let lr = x86_int_red_find_reg(&row_ids, &row_regs, unalias(tape, tape[r + 1]));
+            let rr = x86_int_red_find_reg(&row_ids, &row_regs, unalias(tape, tape[r + 2]));
+            if lr == U32_MAX || rr == U32_MAX { return false; }
+            let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+            if dr == U32_MAX { return false; }
+            let vop = if op == OP_I32_AND { OP_VEC_AND } else if op == OP_I32_OR { OP_VEC_OR } else { OP_VEC_XOR };
+            plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(vop); plan.push(lr | (rr << 8));
+            cmp_rows.push(r);
+        } else if (op == OP_I32_EQ || op == OP_I32_NE) &&
+            (x86_int_red_in_list(&cmp_rows, unalias(tape, tape[r + 1])) ||
+             x86_int_red_in_list(&cmp_rows, unalias(tape, tape[r + 2]))) {
             if tape[r + 4] > lb { return false; }
             let lhs = unalias(tape, tape[r + 1]);
             let rhs = unalias(tape, tape[r + 2]);
-            if lhs == acc_phi || rhs == acc_phi { return false; }
-            let is_shift = if is_u64 { op == OP_I64_SHL || op == OP_I64_SHR_U }
-                else { op == OP_I32_SHL || op == OP_I32_SHR_U };
-            let lr = x86_int_red_find_reg(&regs, lhs);
-            if is_shift {
-                if lr == U32_MAX || tape[rhs] != OP_CONST { return false; }
-                let sh = u32_low(constant_bits_at(tape, rhs)) & (if is_u64 { 63u32 } else { 31u32 });
-                let dr = x86_int_red_alloc_reg(tape, &regs, r);
+            let l_is = x86_int_red_in_list(&cmp_rows, lhs);
+            let r_is = x86_int_red_in_list(&cmp_rows, rhs);
+            if l_is && r_is {
+                let lr = x86_int_red_find_reg(&row_ids, &row_regs, lhs);
+                let rr = x86_int_red_find_reg(&row_ids, &row_regs, rhs);
+                if lr == U32_MAX || rr == U32_MAX { return false; }
+                let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
                 if dr == U32_MAX { return false; }
-                let sflags = if is_u64 { if op == OP_I64_SHL { VEC_SHIFT_U64_SHL } else { VEC_SHIFT_U64_SHR } }
-                    else { if op == OP_I32_SHL { VEC_SHIFT_U32_SHL } else { VEC_SHIFT_U32_SHR } };
-                plan.push(VEC_PLAN_SHIFT); plan.push(dr); plan.push(lr | (sflags << 8)); plan.push(sh);
-            } else {
-                let rr = x86_int_red_find_reg(&regs, rhs);
-                if lr == U32_MAX && rr == U32_MAX {
-                    if op == OP_I32_ADD { r = r + VEC_TAPE_STRIDE; continue; }
-                    return false;
-                }
-                var s1 = lr;
-                var s2 = rr;
-                if s1 == U32_MAX { s1 = x86_int_red_inv_reg(tape, hdr, lhs, is_u64, &inv_vals); }
-                if s2 == U32_MAX { s2 = x86_int_red_inv_reg(tape, hdr, rhs, is_u64, &inv_vals); }
-                if s1 == U32_MAX || s2 == U32_MAX { return false; }
-                if is_u64 && op == OP_I64_MUL {
-                    // Only emit single-instruction vpmuludq when both operands are proven 32-bit zero-extended!
-                    var lz = x86_vec_is_zext_u32(tape, lhs) != 0 ||
-                        (tape[lhs] == OP_CONST && u32_high(constant_bits_at(tape, lhs)) == 0);
-                    var rz = x86_vec_is_zext_u32(tape, rhs) != 0 ||
-                        (tape[rhs] == OP_CONST && u32_high(constant_bits_at(tape, rhs)) == 0);
-                    var zi = 0u32;
-                    while zi < zext_rows.length {
-                        if zext_rows[zi] == lhs { lz = true; }
-                        if zext_rows[zi] == rhs { rz = true; }
-                        zi = zi + 1;
-                    }
-                    if !lz || !rz { return false; }
-                    let dr = x86_int_red_alloc_reg(tape, &regs, r);
-                    if dr == U32_MAX { return false; }
-                    plan.push(VEC_PLAN_MULUDQ); plan.push(dr); plan.push(0); plan.push(s1 | (s2 << 8));
+                if op == OP_I32_NE {
+                    plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(OP_VEC_XOR); plan.push(lr | (rr << 8));
                 } else {
-                    let dr = x86_int_red_alloc_reg(tape, &regs, r);
+                    plan.push(INT_RED_PLAN_CMP); plan.push(dr); plan.push(0); plan.push(lr | (rr << 8));
+                }
+            } else {
+                let m_row = if l_is { lhs } else { rhs };
+                let c_row = if l_is { rhs } else { lhs };
+                if tape[c_row] != OP_CONST { return false; }
+                let mr = x86_int_red_find_reg(&row_ids, &row_regs, m_row);
+                if mr == U32_MAX { return false; }
+                let c_true = constant_bits_at(tape, c_row) != 0u64;
+                let invert = (op == OP_I32_EQ && !c_true) || (op == OP_I32_NE && c_true);
+                if invert {
+                    let ones_r = x86_int_red_const_inv_reg(INT_RED_INV_ALL_ONES, &inv_vals);
+                    if ones_r == U32_MAX { return false; }
+                    let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+                    if dr == U32_MAX { return false; }
+                    plan.push(INT_RED_PLAN_NOT); plan.push(dr); plan.push(mr); plan.push(ones_r);
+                } else {
+                    row_ids.push(r);
+                    row_regs.push(mr);
+                    if mr < work_cap && tape[r + 4] > reg_last[mr] { reg_last[mr] = tape[r + 4]; }
+                }
+            }
+            cmp_rows.push(r);
+        } else if op == OP_I32_EQZ || (is_u64 && op == OP_I64_EQZ) {
+            if tape[r + 4] > lb { return false; }
+            let src = unalias(tape, tape[r + 1]);
+            let is_mask = op == OP_I32_EQZ && x86_int_red_in_list(&cmp_rows, src);
+            var sr = x86_int_red_find_reg(&row_ids, &row_regs, src);
+            if !is_mask && sr == U32_MAX && !is_u64 && src == idx { sr = INT_RED_IOTA_YMM; uses_iota = true; }
+            if sr == U32_MAX { return false; }
+            if !is_mask && !x86_int_red_type_ok(tape[src + 6], is_u64) { return false; }
+            let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+            if dr == U32_MAX { return false; }
+            if is_mask {
+                let ones_r = x86_int_red_const_inv_reg(INT_RED_INV_ALL_ONES, &inv_vals);
+                if ones_r == U32_MAX { return false; }
+                plan.push(INT_RED_PLAN_NOT); plan.push(dr); plan.push(sr); plan.push(ones_r);
+            } else {
+                plan.push(INT_RED_PLAN_CMP); plan.push(dr); plan.push(10); plan.push(sr);
+            }
+            cmp_rows.push(r);
+        } else if x86_int_red_cmp_kind(op, is_u64) != U32_MAX {
+            if tape[r + 4] > lb { return false; }
+            let ck = x86_int_red_cmp_kind(op, is_u64);
+            let lhs = unalias(tape, tape[r + 1]);
+            let rhs = unalias(tape, tape[r + 2]);
+            if x86_int_red_in_list(&acc_phis, lhs) || x86_int_red_in_list(&acc_phis, rhs) ||
+                x86_int_red_in_list(&cmp_rows, lhs) || x86_int_red_in_list(&cmp_rows, rhs) { return false; }
+            var lr = x86_int_red_find_reg(&row_ids, &row_regs, lhs);
+            var rr = x86_int_red_find_reg(&row_ids, &row_regs, rhs);
+            if lr == U32_MAX && !is_u64 && lhs == idx { lr = INT_RED_IOTA_YMM; uses_iota = true; }
+            if rr == U32_MAX && !is_u64 && rhs == idx { rr = INT_RED_IOTA_YMM; uses_iota = true; }
+            if lr == U32_MAX && rr == U32_MAX { return false; }
+            if lr == U32_MAX { lr = x86_int_red_inv_reg(tape, hdr, lhs, is_u64, &inv_vals); }
+            if rr == U32_MAX { rr = x86_int_red_inv_reg(tape, hdr, rhs, is_u64, &inv_vals); }
+            if lr == U32_MAX || rr == U32_MAX { return false; }
+            var sign_r = 0u32;
+            var ones_r = 0u32;
+            if ck >= 6 {
+                sign_r = x86_int_red_const_inv_reg(INT_RED_INV_SIGN_BIAS, &inv_vals);
+                if sign_r == U32_MAX { return false; }
+            }
+            if ck == 1 || ck == 4 || ck == 5 || ck == 8 || ck == 9 {
+                ones_r = x86_int_red_const_inv_reg(INT_RED_INV_ALL_ONES, &inv_vals);
+                if ones_r == U32_MAX { return false; }
+            }
+            let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+            if dr == U32_MAX { return false; }
+            plan.push(INT_RED_PLAN_CMP);
+            plan.push(dr);
+            plan.push(ck | (sign_r << 8) | (ones_r << 16));
+            plan.push(lr | (rr << 8));
+            cmp_rows.push(r);
+        } else if (is_u64 && (op == OP_I64_ADD || op == OP_I64_SUB || op == OP_I64_MUL ||
+            op == OP_I64_AND || op == OP_I64_OR || op == OP_I64_XOR || op == OP_I64_SHL || op == OP_I64_SHR_U)) ||
+            (!is_u64 && (op == OP_I32_ADD || op == OP_I32_SUB || op == OP_I32_MUL ||
+            op == OP_I32_AND || op == OP_I32_OR || op == OP_I32_XOR || op == OP_I32_SHL ||
+            op == OP_I32_SHR_U || op == OP_I32_SHR_S)) {
+            if tape[r + 4] > lb || !x86_int_red_type_ok(tape[r + 6], is_u64) { return false; }
+            let lhs = unalias(tape, tape[r + 1]);
+            let rhs = unalias(tape, tape[r + 2]);
+            if x86_int_red_in_list(&acc_phis, lhs) || x86_int_red_in_list(&acc_phis, rhs) ||
+                x86_int_red_in_list(&cmp_rows, lhs) || x86_int_red_in_list(&cmp_rows, rhs) { return false; }
+            let is_shift = if is_u64 { op == OP_I64_SHL || op == OP_I64_SHR_U }
+                else { op == OP_I32_SHL || op == OP_I32_SHR_U || op == OP_I32_SHR_S };
+            var lr = x86_int_red_find_reg(&row_ids, &row_regs, lhs);
+            if lr == U32_MAX && !is_u64 && lhs == idx { lr = INT_RED_IOTA_YMM; uses_iota = true; }
+            if is_shift {
+                if lr == U32_MAX { lr = x86_int_red_inv_reg(tape, hdr, lhs, is_u64, &inv_vals); }
+                if lr == U32_MAX { return false; }
+                if tape[rhs] == OP_CONST {
+                    let sh = u32_low(constant_bits_at(tape, rhs)) & (if is_u64 { 63u32 } else { 31u32 });
+                    let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+                    if dr == U32_MAX { return false; }
+                    if op == OP_I32_SHR_S {
+                        plan.push(INT_RED_PLAN_SAR); plan.push(dr); plan.push(lr); plan.push(sh);
+                    } else {
+                        let sflags = if is_u64 { if op == OP_I64_SHL { VEC_SHIFT_U64_SHL } else { VEC_SHIFT_U64_SHR } }
+                            else { if op == OP_I32_SHL { VEC_SHIFT_U32_SHL } else { VEC_SHIFT_U32_SHR } };
+                        plan.push(VEC_PLAN_SHIFT); plan.push(dr); plan.push(lr | (sflags << 8)); plan.push(sh);
+                    }
+                } else {
+                    var rr = x86_int_red_find_reg(&row_ids, &row_regs, rhs);
+                    if rr == U32_MAX && !is_u64 && rhs == idx { rr = INT_RED_IOTA_YMM; uses_iota = true; }
+                    if rr == U32_MAX { rr = x86_int_red_inv_reg(tape, hdr, rhs, is_u64, &inv_vals); }
+                    if rr == U32_MAX { return false; }
+                    let mask_r = x86_int_red_const_inv_reg(INT_RED_INV_SHMASK, &inv_vals);
+                    if mask_r == U32_MAX { return false; }
+                    let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+                    if dr == U32_MAX { return false; }
+                    let sh_op = if op == OP_I32_SHL || op == OP_I64_SHL { 0u32 }
+                        else if op == OP_I32_SHR_U || op == OP_I64_SHR_U { 1u32 } else { 2u32 };
+                    plan.push(INT_RED_PLAN_VSHIFT); plan.push(dr); plan.push(sh_op | (mask_r << 8)); plan.push(lr | (rr << 8));
+                }
+            } else {
+                var rr = x86_int_red_find_reg(&row_ids, &row_regs, rhs);
+                if rr == U32_MAX && !is_u64 && rhs == idx { rr = INT_RED_IOTA_YMM; uses_iota = true; }
+                if lr == U32_MAX && rr == U32_MAX { return false; }
+                if lr == U32_MAX { lr = x86_int_red_inv_reg(tape, hdr, lhs, is_u64, &inv_vals); }
+                if rr == U32_MAX { rr = x86_int_red_inv_reg(tape, hdr, rhs, is_u64, &inv_vals); }
+                if lr == U32_MAX || rr == U32_MAX { return false; }
+                if is_u64 && op == OP_I64_MUL {
+                    let lz = x86_vec_is_zext_u32(tape, lhs) != 0 ||
+                        (tape[lhs] == OP_CONST && u32_high(constant_bits_at(tape, lhs)) == 0) ||
+                        x86_int_red_in_list(&zext_rows, lhs);
+                    let rz = x86_vec_is_zext_u32(tape, rhs) != 0 ||
+                        (tape[rhs] == OP_CONST && u32_high(constant_bits_at(tape, rhs)) == 0) ||
+                        x86_int_red_in_list(&zext_rows, rhs);
+                    if !lz || !rz { return false; }
+                    let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+                    if dr == U32_MAX { return false; }
+                    plan.push(VEC_PLAN_MULUDQ); plan.push(dr); plan.push(0); plan.push(lr | (rr << 8));
+                } else {
+                    let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
                     if dr == U32_MAX { return false; }
                     let vop = if is_u64 {
                         match op {
@@ -1731,18 +3493,160 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
                             _ => OP_VEC_XOR
                         }
                     };
-                    plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(vop); plan.push(s1 | (s2 << 8));
+                    plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(vop); plan.push(lr | (rr << 8));
                 }
             }
-        } else if op == OP_I32_ADD {
-            if tape[r + 4] > lb { return false; }
+        } else if op == OP_SELECT {
+            let phi = tape[r + 3];
+            if phi <= r || phi >= lb || tape[phi] != OP_PHI || tape[phi + 4] > lb { return false; }
+            let is_bool_phi = tape[phi + 6] == TY_BOOL;
+            if !is_bool_phi && !x86_int_red_type_ok(tape[phi + 6], is_u64) { return false; }
+            let cond_n = unalias(tape, tape[r + 6]);
+            if !x86_int_red_in_list(&cmp_rows, cond_n) { return false; }
+            let cr = x86_int_red_find_reg(&row_ids, &row_regs, cond_n);
+            if cr == U32_MAX { return false; }
+            let tv = unalias(tape, tape[r + 1]);
+            let fv = unalias(tape, tape[r + 2]);
+            var tr = x86_int_red_find_reg(&row_ids, &row_regs, tv);
+            var fr = x86_int_red_find_reg(&row_ids, &row_regs, fv);
+            if !is_bool_phi {
+                if x86_int_red_in_list(&cmp_rows, tv) || x86_int_red_in_list(&cmp_rows, fv) { return false; }
+                if tr == U32_MAX && !is_u64 && tv == idx { tr = INT_RED_IOTA_YMM; uses_iota = true; }
+                if fr == U32_MAX && !is_u64 && fv == idx { fr = INT_RED_IOTA_YMM; uses_iota = true; }
+                if tr == U32_MAX { tr = x86_int_red_inv_reg(tape, hdr, tv, is_u64, &inv_vals); }
+                if fr == U32_MAX { fr = x86_int_red_inv_reg(tape, hdr, fv, is_u64, &inv_vals); }
+                if tr == U32_MAX || fr == U32_MAX { return false; }
+                let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(phi, tape[phi + 4]), work_cap);
+                if dr == U32_MAX { return false; }
+                plan.push(INT_RED_PLAN_BLEND); plan.push(dr); plan.push(cr); plan.push(fr | (tr << 8));
+            } else {
+                let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(phi, tape[phi + 4]), work_cap);
+                if dr == U32_MAX { return false; }
+                if tr != U32_MAX && (fv == cond_n || (tape[fv] == OP_CONST && constant_bits_at(tape, fv) == 0u64)) {
+                    plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(OP_VEC_AND); plan.push(cr | (tr << 8));
+                } else if fr != U32_MAX && (tv == cond_n || (tape[tv] == OP_CONST && constant_bits_at(tape, tv) != 0u64)) {
+                    plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(OP_VEC_OR); plan.push(cr | (fr << 8));
+                } else {
+                    if tr == U32_MAX && tape[tv] == OP_CONST {
+                        tr = x86_int_red_const_inv_reg(if constant_bits_at(tape, tv) != 0u64 { INT_RED_INV_ALL_ONES } else { INT_RED_INV_ZERO }, &inv_vals);
+                    }
+                    if fr == U32_MAX && tape[fv] == OP_CONST {
+                        fr = x86_int_red_const_inv_reg(if constant_bits_at(tape, fv) != 0u64 { INT_RED_INV_ALL_ONES } else { INT_RED_INV_ZERO }, &inv_vals);
+                    }
+                    if tr == U32_MAX || fr == U32_MAX { return false; }
+                    plan.push(INT_RED_PLAN_BLEND); plan.push(dr); plan.push(cr); plan.push(fr | (tr << 8));
+                }
+                cmp_rows.push(phi);
+            }
+            if x86_int_red_is_acc_input(&acc_info, phi) {
+                x86_int_red_pin_val(&row_ids, &row_regs, &reg_pins, phi, lb, work_cap);
+            }
+        } else if op == OP_BRANCH {
+            if dm_active { return false; }
+            let dm_out: Array<U32> = [];
+            if !x86_int_red_pure_diamond(tape, u32_pair(r, lb), is_u64, &acc_info, &dm_out) { return false; }
+            if x86_int_red_in_list(&minmax_brs, r) {
+                dm_active = true;
+                dm_is_minmax = true;
+                dm_br = r;
+                dm_te = dm_out[0];
+                dm_fe = dm_out[1];
+                dm_join = dm_out[2];
+                dm_last_phi = dm_out[3];
+                dm_cond_reg = U32_MAX;
+            } else {
+                let cond_n = unalias(tape, tape[r + 1]);
+                if !x86_int_red_in_list(&cmp_rows, cond_n) { return false; }
+                let cr = x86_int_red_find_reg(&row_ids, &row_regs, cond_n);
+                if cr == U32_MAX { return false; }
+                dm_active = true;
+                dm_is_minmax = false;
+                dm_br = r;
+                dm_te = dm_out[0];
+                dm_fe = dm_out[1];
+                dm_join = dm_out[2];
+                dm_last_phi = dm_out[3];
+                dm_cond_reg = cr;
+                x86_int_red_pin_val(&row_ids, &row_regs, &reg_pins, cond_n, dm_last_phi, work_cap);
+            }
+        } else if op == OP_BLOCK {
+            if !dm_active || (r != tape[dm_br + 2] && r != tape[dm_br + 6] && r != dm_join) { return false; }
+        } else if op == OP_EDGE {
+            if !dm_active || (r != dm_te && r != dm_fe) { return false; }
+            if !dm_is_minmax {
+                if tape[r + 3] == 0 {
+                    x86_int_red_pin_val(&row_ids, &row_regs, &reg_pins, unalias(tape, tape[r + 1]), dm_last_phi, work_cap);
+                } else {
+                    var emv = tape[r + 3];
+                    while emv != 0 {
+                        if live_move(tape, emv) {
+                            x86_int_red_pin_val(&row_ids, &row_regs, &reg_pins, unalias(tape, tape[emv + 1]), dm_last_phi, work_cap);
+                        }
+                        emv = tape[emv + 2];
+                    }
+                }
+            }
+        } else if op == OP_PHI || op == OP_MUTABLE_PHI {
+            if dm_active && r > dm_join && r <= dm_last_phi {
+                if op == OP_PHI && tape[r + 3] == 0 {
+                    if r == dm_last_phi { dm_active = false; dm_is_minmax = false; }
+                    r = r + VEC_TAPE_STRIDE;
+                    continue;
+                }
+                if dm_is_minmax || tape[r + 4] > lb { return false; }
+                let tv = if op == OP_PHI { unalias(tape, tape[dm_te + 1]) }
+                    else { x86_int_red_edge_move_src(tape, dm_te, r) };
+                let fv = if op == OP_PHI { unalias(tape, tape[dm_fe + 1]) }
+                    else { x86_int_red_edge_move_src(tape, dm_fe, r) };
+                let is_bool_phi = tape[r + 6] == TY_BOOL;
+                var tr = x86_int_red_find_reg(&row_ids, &row_regs, tv);
+                var fr = x86_int_red_find_reg(&row_ids, &row_regs, fv);
+                if !is_bool_phi {
+                    if x86_int_red_in_list(&cmp_rows, tv) || x86_int_red_in_list(&cmp_rows, fv) { return false; }
+                    if tr == U32_MAX && !is_u64 && tv == idx { tr = INT_RED_IOTA_YMM; uses_iota = true; }
+                    if fr == U32_MAX && !is_u64 && fv == idx { fr = INT_RED_IOTA_YMM; uses_iota = true; }
+                    if tr == U32_MAX { tr = x86_int_red_inv_reg(tape, hdr, tv, is_u64, &inv_vals); }
+                    if fr == U32_MAX { fr = x86_int_red_inv_reg(tape, hdr, fv, is_u64, &inv_vals); }
+                    if tr == U32_MAX || fr == U32_MAX { return false; }
+                    let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+                    if dr == U32_MAX { return false; }
+                    plan.push(INT_RED_PLAN_BLEND); plan.push(dr); plan.push(dm_cond_reg); plan.push(fr | (tr << 8));
+                } else {
+                    let cond_orig = unalias(tape, tape[dm_br + 1]);
+                    let dr = x86_int_red_alloc_reg(&reg_last, &reg_pins, &row_ids, &row_regs, u32_pair(r, tape[r + 4]), work_cap);
+                    if dr == U32_MAX { return false; }
+                    if tr != U32_MAX && (fv == cond_orig || (tape[fv] == OP_CONST && constant_bits_at(tape, fv) == 0u64)) {
+                        plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(OP_VEC_AND); plan.push(dm_cond_reg | (tr << 8));
+                    } else if fr != U32_MAX && (tv == cond_orig || (tape[tv] == OP_CONST && constant_bits_at(tape, tv) != 0u64)) {
+                        plan.push(VEC_PLAN_BIN); plan.push(dr); plan.push(OP_VEC_OR); plan.push(dm_cond_reg | (fr << 8));
+                    } else {
+                        if tr == U32_MAX && tape[tv] == OP_CONST {
+                            tr = x86_int_red_const_inv_reg(if constant_bits_at(tape, tv) != 0u64 { INT_RED_INV_ALL_ONES } else { INT_RED_INV_ZERO }, &inv_vals);
+                        }
+                        if fr == U32_MAX && tape[fv] == OP_CONST {
+                            fr = x86_int_red_const_inv_reg(if constant_bits_at(tape, fv) != 0u64 { INT_RED_INV_ALL_ONES } else { INT_RED_INV_ZERO }, &inv_vals);
+                        }
+                        if tr == U32_MAX || fr == U32_MAX { return false; }
+                        plan.push(INT_RED_PLAN_BLEND); plan.push(dr); plan.push(dm_cond_reg); plan.push(fr | (tr << 8));
+                    }
+                    cmp_rows.push(r);
+                }
+                if r == dm_last_phi { dm_active = false; dm_is_minmax = false; }
+            } else if op == OP_PHI && x86_int_red_find_reg(&row_ids, &row_regs, r) != U32_MAX {
+                // bound when OP_SELECT was visited
+            } else {
+                return false;
+            }
         } else if !x86_vec_meta(op) {
             return false;
+        }
+        if x86_int_red_is_acc_input(&acc_info, r) {
+            x86_int_red_pin_val(&row_ids, &row_regs, &reg_pins, r, lb, work_cap);
         }
         r = r + VEC_TAPE_STRIDE;
     }
 
-    if streams.length == 0 { return false; }
+    if dm_active || streams.length == 0 { return false; }
     var pc = 0u32;
     while pc < pend_zext.length {
         if pend_zext[pc] != 0 { return false; }
@@ -1756,23 +3660,102 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     }
     if act_cnt != expect_acts { return false; }
 
-    var term_reg = x86_int_red_find_reg(&regs, term_row);
-    if term_reg == U32_MAX { term_reg = x86_int_red_inv_reg(tape, hdr, term_row, is_u64, &inv_vals); }
-    if term_reg == U32_MAX { return false; }
+    // Resolve each accumulator's term register and optional condition mask register.
+    var u64_sign_r = 0u32;
+    if has_u64_uminmax {
+        u64_sign_r = x86_int_red_const_inv_reg(INT_RED_INV_SIGN_BIAS, &inv_vals);
+        if u64_sign_r == U32_MAX { return false; }
+    }
+    var ones_inv_r = 0u32;
+    if has_cond_and {
+        ones_inv_r = x86_int_red_const_inv_reg(INT_RED_INV_ALL_ONES, &inv_vals);
+        if ones_inv_r == U32_MAX { return false; }
+    }
 
-    let num_streams = streams.length / 4u32;
+    let acc_term_regs: Array<U32> = [];
+    let acc_cond_regs: Array<U32> = [];
+    aci = 0;
+    while aci < num_accs {
+        let base_a = aci * 8u32;
+        let term_row = acc_info[base_a + 2];
+        let cond_row = acc_info[base_a + 3];
+        if x86_int_red_in_list(&cmp_rows, term_row) {
+            let cur_rk = acc_info[base_a + 1];
+            if cur_rk == INT_RED_OP_ADD {
+                acc_info[base_a + 1] = INT_RED_OP_SUB;
+            } else if cur_rk == INT_RED_OP_SUB {
+                acc_info[base_a + 1] = INT_RED_OP_ADD;
+            } else {
+                return false;
+            }
+        }
+        var tr = x86_int_red_find_reg(&row_ids, &row_regs, term_row);
+        if tr == U32_MAX && !is_u64 && term_row == idx { tr = INT_RED_IOTA_YMM; uses_iota = true; }
+        if tr == U32_MAX { tr = x86_int_red_inv_reg(tape, hdr, term_row, is_u64, &inv_vals); }
+        if tr == U32_MAX { return false; }
+        // Make sure term_row wasn't overwritten by a later DAG op before loop bottom!
+        if tr < work_cap && reg_last[tr] > lb { return false; }
+        var cr = U32_MAX;
+        if cond_row != 0 {
+            if !x86_int_red_in_list(&cmp_rows, cond_row) { return false; }
+            cr = x86_int_red_find_reg(&row_ids, &row_regs, cond_row);
+            if cr == U32_MAX { return false; }
+        }
+        // Verify neither tr nor cr was clobbered after its definition by checking reg_rows ownership:
+        // If another later row was allocated to tr/cr before lb, reject cleanly.
+        var chk_i = row_ids.length;
+        while chk_i > 0 {
+            chk_i = chk_i - 1;
+            let ri_r = row_regs[chk_i];
+            if ri_r == tr && tr < work_cap {
+                if row_ids[chk_i] != term_row && !x86_int_red_in_list(&zext_rows, row_ids[chk_i]) { return false; }
+                break;
+            }
+        }
+        if cr != U32_MAX && cr < work_cap {
+            chk_i = row_ids.length;
+            while chk_i > 0 {
+                chk_i = chk_i - 1;
+                if row_regs[chk_i] == cr {
+                    if row_ids[chk_i] != cond_row { return false; }
+                    break;
+                }
+            }
+        }
+        acc_term_regs.push(tr);
+        acc_cond_regs.push(cr);
+        aci = aci + 1;
+    }
+
+    // Pick a free scratch2 work register if 64-bit unsigned min/max is needed in the loop body.
+    var u64_scratch2 = 0u32;
+    if has_u64_uminmax {
+        u64_scratch2 = U32_MAX;
+        var sr_i = 0u32;
+        while sr_i < work_cap {
+            if !x86_int_red_in_list(&acc_term_regs, sr_i) && !x86_int_red_in_list(&acc_cond_regs, sr_i) {
+                u64_scratch2 = sr_i;
+                break;
+            }
+            sr_i = sr_i + 1;
+        }
+        if u64_scratch2 == U32_MAX { return false; }
+    }
+
+    let num_streams = streams.length / 5u32;
+    let min_iters = if num_accs > 1 || num_streams > 3 || has_minmax { width * 2u32 } else { width };
+    if tape[lim] == OP_CONST && constant_bits_at(tape, lim) < u32_pair(min_iters, 0) { return false; }
     let idx_home = tape[idx + 5];
-    let acc_home = tape[acc_phi + 5];
     let exits: Array<U32> = [];
 
-    // Fast preheader guard (rax, rcx, rdx only): idx_0 < lim && (lim - idx_0) >= width.
+    // Fast preheader guard (rax, rcx, rdx only): idx_0 < lim && (lim - idx_0) >= min_iters.
     native_slot(code, X86_REG_RCX, idx_home, true, false);
     native_read(code, tape, lim, X86_REG_RDX);
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_RCX, X86_REG_RDX);
     exits.push(native_jump(code, X86_JCC_JAE));
     x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
     x86_alu_rr(code, OP_I32_SUB, false, X86_REG_RAX, X86_REG_RCX);
-    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(width, 0), false);
+    x86_cmp_reg_imm(code, X86_REG_RAX, u32_pair(min_iters, 0), false);
     exits.push(native_jump(code, X86_JCC_JB));
     x86_group_immediate(code, X86_GRP_AND, u32_pair(0u32 - width, 0), false);
     x86_move(code, X86_REG_RDX, X86_REG_RCX, false);
@@ -1781,43 +3764,33 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     // Exact 64-bit bounds check for every stream BEFORE saving frame.
     var si = 0u32;
     while si < num_streams {
-        let spi = streams[si * 4u32];
-        let sbase = streams[si * 4u32 + 1u32];
-        let smax_d = streams[si * 4u32 + 2u32];
-        if sbase == 0 {
-            x86_move(code, X86_REG_RCX, X86_REG_RDX, true);
-        } else {
-            native_read(code, tape, sbase, X86_REG_RCX);
-            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RDX);
-        }
-        if smax_d != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, smax_d, true);
-        }
-        native_slot(code, X86_REG_RAX, probes[spi + 4], true, false);
-        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
-        exits.push(native_jump(code, X86_JCC_JA));
+        let spi = streams[si * 5u32];
+        let sbase = streams[si * 5u32 + 1u32];
+        let smax_d = streams[si * 5u32 + 2u32];
+        let smin_d = streams[si * 5u32 + 3u32];
+        x86_vec_emit_stream_bounds(code, tape, probes[spi + 4], u32_pair(sbase, idx_home), u32_pair(smin_d, smax_d), &exits);
         si = si + 1;
     }
 
-    // Frame (128B): [0..63] saved r8..r15, [64..87] ptrs[0..2], [96] n, [104] lim_vec.
+    // Frame (176B): [0..63] saved r8..r15, [64..111] ptrs[0..5], [112] n, [120] lim_vec, [128..159] iota scratch.
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, INT_RED_FRAME_BYTES, true);
     x86_gp_save_r8_r15(code, false);
-    x86_gp_rsp_slot(code, X86_REG_RDX, 104, false);
+    x86_gp_rsp_slot(code, X86_REG_RDX, 120, false);
     native_slot(code, X86_REG_RCX, idx_home, true, false);
     x86_move(code, X86_REG_RAX, X86_REG_RDX, false);
     x86_alu_rr(code, OP_I32_SUB, false, X86_REG_RAX, X86_REG_RCX);
-    x86_gp_rsp_slot(code, X86_REG_RAX, 96, false);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 112, false);
 
     si = 0;
     while si < num_streams {
-        let spi = streams[si * 4u32];
-        let sbase = streams[si * 4u32 + 1u32];
-        let sscale = streams[si * 4u32 + 3u32];
+        let spi = streams[si * 5u32];
+        let sbase = streams[si * 5u32 + 1u32];
+        let sscale = streams[si * 5u32 + 4u32];
         if sbase == 0 {
             x86_move(code, X86_REG_RAX, X86_REG_RCX, false);
         } else {
             native_read(code, tape, sbase, X86_REG_RAX);
-            x86_alu_rr(code, OP_I32_ADD, false, X86_REG_RAX, X86_REG_RCX);
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, X86_REG_RCX);
         }
         native_slot(code, X86_REG_RDX, probes[spi + 3], true, true);
         x86_vec_lea_idx(code, X86_REG_RDX, X86_REG_RDX, X86_REG_RAX, sscale);
@@ -1825,38 +3798,39 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         si = si + 1;
     }
 
-    // Broadcast loop-invariant scalars BEFORE touching GP regs.
-    var ii = 0u32;
-    while ii < inv_vals.length {
-        let yr = INT_RED_INV_BASE_YMM + ii;
-        let iv = inv_vals[ii];
-        if tape[iv] == OP_CONST && constant_bits_at(tape, iv) == 0u64 {
-            x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, yr, yr, yr);
-        } else {
-            native_read(code, tape, iv, X86_REG_RAX);
-            x86_fp_move(code, yr, X86_REG_RAX, true, is_u64);
-            x86_vex_vec_broadcast(code, yr, yr, lane_scale, false);
-        }
-        ii = ii + 1;
+    if uses_iota {
+        x86_int_red_emit_iota_init(code, is_u64, lane_scale, width, vshape);
     }
+    x86_int_red_emit_inv(code, tape, is_u64, lane_scale, vshape, &inv_vals);
 
-    // Initialize vector accumulator ymm7 to identity element (0 for +/^/|, ~0 for &).
-    if red_vop == OP_VEC_AND {
-        x86_immediate(code, X86_REG_RAX, U64_MAX, true);
-        x86_fp_move(code, INT_RED_ACC_YMM, X86_REG_RAX, true, true);
-        x86_vex_vec_broadcast(code, INT_RED_ACC_YMM, INT_RED_ACC_YMM, VEC_SCALE_U64, false);
-    } else {
-        x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, INT_RED_ACC_YMM, INT_RED_ACC_YMM, INT_RED_ACC_YMM);
+    // Initialize vector accumulators ymm7, ymm6, ymm5 BEFORE touching GP regs (r8..r15 still hold live homes!).
+    aci = 0;
+    while aci < num_accs {
+        let base_a = aci * 8u32;
+        let rk = acc_info[base_a + 1];
+        let acc_r = 7u32 - aci;
+        if rk >= INT_RED_OP_MIN_S {
+            native_slot(code, X86_REG_RAX, tape[acc_info[base_a] + 5], true, is_u64);
+            x86_fp_move(code, acc_r, X86_REG_RAX, true, is_u64);
+            x86_vex_vec_broadcast(code, acc_r, acc_r, lane_scale, false);
+        } else if rk == INT_RED_OP_AND {
+            let eqd_spec = x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_L256 | X86_VEX_PP_66, 0x76);
+            x86_vex_vec_bin(code, eqd_spec, acc_r, acc_r, acc_r);
+        } else {
+            x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, acc_r, acc_r, acc_r);
+        }
+        aci = aci + 1;
     }
 
     si = 0;
     while si < num_streams {
-        x86_gp_rsp_slot(code, X86_REG_R8 + si, 64u32 + (si << 3), true);
+        x86_gp_rsp_slot(code, x86_f64_dag_stream_reg(si), 64u32 + (si << 3), true);
         si = si + 1;
     }
-    x86_gp_rsp_slot(code, X86_REG_R12, 96, true);
+    x86_gp_rsp_slot(code, X86_REG_R12, 112, true);
 
     let muludq_spec = x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_L256 | X86_VEX_PP_66, X86_OP_VPMULUDQ);
+    let pandn_spec = x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_L256 | X86_VEX_PP_66, 0xDF);
     x86_immediate(code, X86_REG_RAX, 0u64, false);
     x86_align_nops(code, X86_ALIGN_VLOOP);
     let top = code[0];
@@ -1867,48 +3841,116 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         let a1 = plan[pe + 2];
         let a2 = plan[pe + 3];
         if kind == VEC_PLAN_LOAD {
-            let sscale = streams[a1 * 4u32 + 3u32];
-            x86_vex_vec_mem_sib(code, dst_r, (X86_REG_R8 + a1) | (X86_REG_RAX << 8) | (sscale << 16),
-                a2 << sscale, false);
+            let sscale = streams[a1 * 5u32 + 4u32];
+            x86_vex_vec_mem_sib(code, dst_r, x86_f64_dag_stream_reg(a1) | (X86_REG_RAX << 8) | (sscale << 16),
+                x86_vec_disp_bytes(a2, sscale), false);
         } else if kind == VEC_PLAN_LOAD_ZEXT32 {
-            x86_vex_vpmovzxdq_sib(code, dst_r, (X86_REG_R8 + a1) | (X86_REG_RAX << 8) | (VEC_SCALE_U32 << 16),
-                a2 << VEC_SCALE_U32);
+            x86_vex_vpmovzxdq_sib(code, dst_r, x86_f64_dag_stream_reg(a1) | (X86_REG_RAX << 8) | (VEC_SCALE_U32 << 16),
+                x86_vec_disp_bytes(a2, VEC_SCALE_U32));
+        } else if kind == INT_RED_PLAN_LOAD_ZEXT8 {
+            let sib = x86_f64_dag_stream_reg(a1) | (X86_REG_RAX << 8) | (VEC_SCALE_U8 << 16);
+            let bdisp = x86_vec_disp_bytes(a2, VEC_SCALE_U8);
+            if is_u64 { x86_vex_vpmovzxbq_sib(code, dst_r, sib, bdisp); }
+            else { x86_vex_vpmovzxbd_sib(code, dst_r, sib, bdisp); }
         } else if kind == VEC_PLAN_SHIFT {
             x86_vex_vec_shift_imm(code, a1 >> 8, dst_r, a1 & 15, a2);
+        } else if kind == INT_RED_PLAN_SAR {
+            x86_vex_vpsrad_imm(code, dst_r, a1, a2);
+        } else if kind == INT_RED_PLAN_VSHIFT {
+            x86_int_red_emit_vshift(code, is_u64, vshape, dst_r, a1, a2);
         } else if kind == VEC_PLAN_MULUDQ {
             x86_vex_vec_bin(code, muludq_spec, dst_r, a2 & 15, (a2 >> 8) & 15);
+        } else if kind == INT_RED_PLAN_CMP {
+            x86_int_red_emit_cmp(code, is_u64, vshape, dst_r, a1, a2);
+        } else if kind == INT_RED_PLAN_BLEND {
+            x86_vex_vpblendvb(code, dst_r, a2 & 15, (a2 >> 8) & 15, a1);
+        } else if kind == INT_RED_PLAN_NOT {
+            x86_vex_vector_binary_op(code, OP_VEC_XOR, vshape, dst_r, a1, a2);
         } else {
             x86_vex_vector_binary_op(code, a1, vshape, dst_r, a2 & 15, (a2 >> 8) & 15);
         }
         pe = pe + 4;
     }
-    x86_vex_vector_binary_op(code, red_vop, vshape, INT_RED_ACC_YMM, INT_RED_ACC_YMM, term_reg);
+
+    // Update all accumulators ymm7, ymm6, ymm5.
+    aci = 0;
+    while aci < num_accs {
+        let base_a = aci * 8u32;
+        let rk = acc_info[base_a + 1];
+        let inv_c = acc_info[base_a + 4];
+        let acc_r = 7u32 - aci;
+        let tr = acc_term_regs[aci];
+        let cr = acc_cond_regs[aci];
+        if rk >= INT_RED_OP_MIN_S {
+            x86_int_red_emit_minmax(code, is_u64, true, rk | (u64_sign_r << 8) | (u64_scratch2 << 16), acc_r, tr);
+        } else {
+            let vop = if rk == INT_RED_OP_ADD || rk == INT_RED_OP_SUB { OP_VEC_ADD }
+                else if rk == INT_RED_OP_XOR { OP_VEC_XOR }
+                else if rk == INT_RED_OP_OR { OP_VEC_OR }
+                else { OP_VEC_AND };
+            var src_r = tr;
+            if cr != U32_MAX {
+                if rk == INT_RED_OP_AND {
+                    if inv_c == 0 {
+                        x86_vex_vpblendvb(code, INT_RED_SCRATCH_YMM, ones_inv_r, tr, cr);
+                    } else {
+                        x86_vex_vpblendvb(code, INT_RED_SCRATCH_YMM, tr, ones_inv_r, cr);
+                    }
+                } else if inv_c == 0 {
+                    x86_vex_vector_binary_op(code, OP_VEC_AND, vshape, INT_RED_SCRATCH_YMM, tr, cr);
+                } else {
+                    x86_vex_vec_bin(code, pandn_spec, INT_RED_SCRATCH_YMM, cr, tr);
+                }
+                src_r = INT_RED_SCRATCH_YMM;
+            }
+            x86_vex_vector_binary_op(code, vop, vshape, acc_r, acc_r, src_r);
+        }
+        aci = aci + 1;
+    }
+
+    if uses_iota {
+        x86_vex_vector_binary_op(code, OP_VEC_ADD, vshape, INT_RED_IOTA_YMM, INT_RED_IOTA_YMM, INT_RED_STEP_YMM);
+    }
     x86_group_immediate(code, X86_GRP_ADD, u32_pair(width, 0), false);
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_RAX, X86_REG_R12);
     if !x86_short_backedge(code, top, X86_JCC_JB) {
         native_patch_jump(code, native_jump(code, X86_JCC_JB), top);
     }
 
-    // Horizontal reduction of ymm7 -> rcx (exact for +, ^, |, &).
-    let vshape128 = if is_u64 { VEC_SHAPE_U64X2 } else { VEC_SHAPE_U32X4 };
-    x86_vex_extract128(code, 0, INT_RED_ACC_YMM, 1, false);
-    x86_vex_vector_binary_op(code, red_vop, vshape128, INT_RED_ACC_YMM, INT_RED_ACC_YMM, 0);
-    x86_vex_vpshufd(code, 0, INT_RED_ACC_YMM, X86_SHUF_HI64_TO_LO64, false);
-    x86_vex_vector_binary_op(code, red_vop, vshape128, INT_RED_ACC_YMM, INT_RED_ACC_YMM, 0);
-    if !is_u64 {
-        x86_vex_vpshufd(code, 0, INT_RED_ACC_YMM, X86_SHUF_LANE1_TO_LANE0, false);
-        x86_vex_vector_binary_op(code, red_vop, vshape128, INT_RED_ACC_YMM, INT_RED_ACC_YMM, 0);
+    // Horizontal reduction of each accumulator in place into xmm(7 - aci) lane 0.
+    aci = 0;
+    while aci < num_accs {
+        let rk = acc_info[aci * 8u32 + 1];
+        x86_int_red_emit_hreduce(code, is_u64, rk, 7u32 - aci, u64_sign_r);
+        aci = aci + 1;
     }
-    x86_fp_move(code, INT_RED_ACC_YMM, X86_REG_RCX, false, is_u64);
+    // vzeroupper preserves xmm0..xmm15 lane 0!
     x86_vec_emit_vzeroupper(code, tape, hdr, probes);
 
-    // Epilogue: restore r8..r15, combine rcx into acc_home, commit idx = lim_vec.
-    x86_gp_rsp_slot(code, X86_REG_RDX, 104, true);
+    // Epilogue: restore r8..r15 and rsp, then commit each accumulator and idx = lim_vec.
+    x86_gp_rsp_slot(code, X86_REG_RDX, 120, true);
     x86_gp_save_r8_r15(code, true);
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, INT_RED_FRAME_BYTES, true);
-    native_slot(code, X86_REG_RAX, acc_home, true, is_u64);
-    x86_alu_rr(code, red_scalar_op, is_u64, X86_REG_RAX, X86_REG_RCX);
-    native_slot(code, X86_REG_RAX, acc_home, false, is_u64);
+    aci = 0;
+    while aci < num_accs {
+        let base_a = aci * 8u32;
+        let rk = acc_info[base_a + 1];
+        let ahome = tape[acc_info[base_a] + 5];
+        x86_fp_move(code, 7u32 - aci, X86_REG_RCX, false, is_u64);
+        if rk >= INT_RED_OP_MIN_S {
+            native_slot(code, X86_REG_RCX, ahome, false, is_u64);
+        } else {
+            let sop = if rk == INT_RED_OP_ADD { OP_I32_ADD }
+                else if rk == INT_RED_OP_SUB { OP_I32_SUB }
+                else if rk == INT_RED_OP_XOR { OP_I32_XOR }
+                else if rk == INT_RED_OP_OR { OP_I32_OR }
+                else { OP_I32_AND };
+            native_slot(code, X86_REG_RAX, ahome, true, is_u64);
+            x86_alu_rr(code, sop, is_u64, X86_REG_RAX, X86_REG_RCX);
+            native_slot(code, X86_REG_RAX, ahome, false, is_u64);
+        }
+        aci = aci + 1;
+    }
     native_slot(code, X86_REG_RDX, idx_home, false, true);
 
     let scalar = code[0];
@@ -8226,57 +10268,91 @@ fn x86_parse_u8_range_ladder(tape: Words, start_blk: U32, start_br: U32, b_ext: 
     while steps < U8_PAIR_DEC_MAX_RANGES {
         if cur_br == 0 || cur_br >= lb || tape[cur_br] != OP_BRANCH { return U64_MAX; }
         let cmp_lo = unalias(tape, tape[cur_br + 1]);
-        if tape[cmp_lo] != OP_I32_GE_U { return U64_MAX; }
-        let lo_l = unalias(tape, tape[cmp_lo + 1]);
-        let lo_r = unalias(tape, tape[cmp_lo + 2]);
-        if lo_l != b_ext || tape[lo_r] != OP_CONST { return U64_MAX; }
-        let lo_v = constant_bits_at(tape, lo_r);
-        if lo_v > 254u64 { return U64_MAX; }
+        var lo_v = 0u64;
+        var hi_v = 0u64;
+        var val_blk = 0u32;
+        var next_blk = 0u32;
+        var br_after = 0u32;
+        var pre_sub = 0u32;
+        var r = 0u32;
 
-        let hi_blk = tape[cur_br + 2];
-        let fail_blk = tape[cur_br + 6];
-        if hi_blk <= cur_br || hi_blk >= lb || tape[hi_blk] != OP_BLOCK { return U64_MAX; }
+        if tape[cmp_lo] == OP_I32_GE_U {
+            let lo_l = unalias(tape, tape[cmp_lo + 1]);
+            let lo_r = unalias(tape, tape[cmp_lo + 2]);
+            if lo_l != b_ext || tape[lo_r] != OP_CONST { return U64_MAX; }
+            lo_v = constant_bits_at(tape, lo_r);
+            if lo_v > 254u64 { return U64_MAX; }
 
-        // Parse `hi_blk`: `b_ext <= hi_v`, branching to `(val_blk, fail_blk)` directly or via 1 bool join.
-        var cmp_hi = 0u32;
-        var br_hi = 0u32;
-        var r = hi_blk + VEC_TAPE_STRIDE;
-        while r < lb {
-            let op = tape[r];
-            if op == OP_BRANCH { br_hi = r; break; }
-            if op == OP_EDGE {
-                // Unthreaded short-circuit `&&` join block!
-                let jb = tape[r + 2];
-                if jb <= r || jb >= lb || tape[jb] != OP_BLOCK { return U64_MAX; }
-                var jr = jb + VEC_TAPE_STRIDE;
-                while jr < lb && tape[jr] != OP_BRANCH { jr = jr + VEC_TAPE_STRIDE; }
-                if jr < lb { br_hi = jr; }
-                break;
+            let hi_blk = tape[cur_br + 2];
+            if hi_blk <= cur_br || hi_blk >= lb || tape[hi_blk] != OP_BLOCK { return U64_MAX; }
+
+            // Parse `hi_blk`: `b_ext <= hi_v`, branching to `(val_blk, fail_blk)` directly or via 1 bool join.
+            var cmp_hi = 0u32;
+            var br_hi = 0u32;
+            r = hi_blk + VEC_TAPE_STRIDE;
+            while r < lb {
+                let op = tape[r];
+                if op == OP_BRANCH { br_hi = r; break; }
+                if op == OP_EDGE {
+                    // Unthreaded short-circuit `&&` join block!
+                    let jb = tape[r + 2];
+                    if jb <= r || jb >= lb || tape[jb] != OP_BLOCK { return U64_MAX; }
+                    var jr = jb + VEC_TAPE_STRIDE;
+                    while jr < lb && tape[jr] != OP_BRANCH { jr = jr + VEC_TAPE_STRIDE; }
+                    if jr < lb { br_hi = jr; }
+                    break;
+                }
+                if op == OP_I32_LE_U && cmp_hi == 0 { cmp_hi = r; }
+                else if !x86_vec_meta(op) { return U64_MAX; }
+                r = r + VEC_TAPE_STRIDE;
             }
-            if op == OP_I32_LE_U && cmp_hi == 0 { cmp_hi = r; }
-            else if !x86_vec_meta(op) { return U64_MAX; }
-            r = r + VEC_TAPE_STRIDE;
+            if cmp_hi == 0 || br_hi == 0 { return U64_MAX; }
+            let hi_l = unalias(tape, tape[cmp_hi + 1]);
+            let hi_r = unalias(tape, tape[cmp_hi + 2]);
+            if hi_l != b_ext || tape[hi_r] != OP_CONST { return U64_MAX; }
+            hi_v = constant_bits_at(tape, hi_r);
+            if hi_v < lo_v || hi_v > 255u64 || (hi_v - lo_v) > 254u64 { return U64_MAX; }
+            val_blk = tape[br_hi + 2];
+            next_blk = tape[br_hi + 6];
+            br_after = br_hi;
+        } else if tape[cmp_lo] == OP_I32_LE_U || tape[cmp_lo] == OP_I32_LT_U {
+            // Fused unsigned range check: `(b_ext - lo_v) <=u (hi_v - lo_v)` (or `<u span + 1`).
+            let fl = unalias(tape, tape[cmp_lo + 1]);
+            let fr = unalias(tape, tape[cmp_lo + 2]);
+            if tape[fr] != OP_CONST { return U64_MAX; }
+            let lim_v = constant_bits_at(tape, fr);
+            if tape[cmp_lo] == OP_I32_LT_U && lim_v == 0u64 { return U64_MAX; }
+            let span_v = if tape[cmp_lo] == OP_I32_LT_U { lim_v - 1u64 } else { lim_v };
+            if fl == b_ext {
+                lo_v = 0u64;
+            } else if tape[fl] == OP_I32_SUB && unalias(tape, tape[fl + 1]) == b_ext {
+                let sr = unalias(tape, tape[fl + 2]);
+                if tape[sr] != OP_CONST { return U64_MAX; }
+                lo_v = constant_bits_at(tape, sr);
+                pre_sub = fl;
+            } else {
+                return U64_MAX;
+            }
+            if lo_v > 254u64 || span_v > 254u64 || lo_v + span_v > 255u64 { return U64_MAX; }
+            hi_v = lo_v + span_v;
+            val_blk = tape[cur_br + 2];
+            next_blk = tape[cur_br + 6];
+            br_after = cur_br;
+        } else {
+            return U64_MAX;
         }
-        if cmp_hi == 0 || br_hi == 0 { return U64_MAX; }
-        let hi_l = unalias(tape, tape[cmp_hi + 1]);
-        let hi_r = unalias(tape, tape[cmp_hi + 2]);
-        if hi_l != b_ext || tape[hi_r] != OP_CONST { return U64_MAX; }
-        let hi_v = constant_bits_at(tape, hi_r);
-        if hi_v < lo_v || hi_v > 255u64 || (hi_v - lo_v) > 254u64 { return U64_MAX; }
 
-        let val_blk = tape[br_hi + 2];
-        let next_blk = tape[br_hi + 6];
-        if val_blk <= br_hi || val_blk >= lb || tape[val_blk] != OP_BLOCK { return U64_MAX; }
-        // Parse `val_blk`: `t = b_ext - lo_v`, optional `t2 = t + bias`, edge to `join_blk`.
-        var sub_r = 0u32;
+        if val_blk <= br_after || val_blk >= lb || tape[val_blk] != OP_BLOCK { return U64_MAX; }
+        // Parse `val_blk`: `t = b_ext - lo_v` (or reused `pre_sub`), optional `t2 = t + bias`, edge to `join_blk`.
+        var sub_r = pre_sub;
         var bias_v = 0u32;
-        var val_res = 0u32;
+        var val_res = pre_sub;
         var ve = 0u32;
         r = val_blk + VEC_TAPE_STRIDE;
         while r < lb {
             let op = tape[r];
             if op == OP_EDGE { ve = r; break; }
-            if op == OP_I32_SUB && sub_r == 0 {
+            if op == OP_I32_SUB && (sub_r == 0 || sub_r == pre_sub) {
                 if unalias(tape, tape[r + 1]) != b_ext { return U64_MAX; }
                 let sr = unalias(tape, tape[r + 2]);
                 if tape[sr] != OP_CONST || constant_bits_at(tape, sr) != lo_v { return U64_MAX; }
@@ -8315,8 +10391,8 @@ fn x86_parse_u8_range_ladder(tape: Words, start_blk: U32, start_br: U32, b_ext: 
         ranges.push(bias_v);
         steps = steps + 1;
 
-        // Advance to `next_blk`: either another range test (`OP_I32_GE_U` + `OP_BRANCH`), or final default `OP_EDGE` -> `join_blk`.
-        if next_blk <= br_hi || next_blk >= join_blk || tape[next_blk] != OP_BLOCK { return U64_MAX; }
+        // Advance to `next_blk`: either another range test (`OP_I32_GE_U` or fused `SUB+LE_U/LT_U`), or default `OP_EDGE`.
+        if next_blk <= br_after || next_blk >= join_blk || tape[next_blk] != OP_BLOCK { return U64_MAX; }
         var nr = next_blk + VEC_TAPE_STRIDE;
         var next_br = 0u32;
         var def_edge = 0u32;
@@ -8324,7 +10400,9 @@ fn x86_parse_u8_range_ladder(tape: Words, start_blk: U32, start_br: U32, b_ext: 
             let nop = tape[nr];
             if nop == OP_BRANCH { next_br = nr; break; }
             if nop == OP_EDGE { def_edge = nr; break; }
-            if nop != OP_I32_GE_U && !x86_vec_meta(nop) { return U64_MAX; }
+            if nop != OP_I32_GE_U && nop != OP_I32_SUB && nop != OP_I32_LE_U && nop != OP_I32_LT_U && !x86_vec_meta(nop) {
+                return U64_MAX;
+            }
             nr = nr + VEC_TAPE_STRIDE;
         }
         if def_edge != 0 {
@@ -8466,7 +10544,7 @@ fn x86_try_vec_u8_pair_decode(code: Words, tape: Words, hdr: U32, probes: Words,
             ai = ai + VEC_ACTION_STRIDE;
         } else if op == OP_U32_FROM_U8 && unalias(tape, tape[r + 1]) == b0_row {
             b0_ext = r;
-        } else if op != OP_I32_GE_U && !x86_vec_meta(op) {
+        } else if op != OP_I32_GE_U && op != OP_I32_SUB && op != OP_I32_LE_U && op != OP_I32_LT_U && !x86_vec_meta(op) {
             return false;
         }
         r = r + VEC_TAPE_STRIDE;
@@ -8506,7 +10584,7 @@ fn x86_try_vec_u8_pair_decode(code: Words, tape: Words, hdr: U32, probes: Words,
             ai = ai + VEC_ACTION_STRIDE;
         } else if op == OP_U32_FROM_U8 && unalias(tape, tape[r + 1]) == b1_row {
             b1_ext = r;
-        } else if op != OP_I32_GE_U && !x86_vec_meta(op) {
+        } else if op != OP_I32_GE_U && op != OP_I32_SUB && op != OP_I32_LE_U && op != OP_I32_LT_U && !x86_vec_meta(op) {
             return false;
         }
         r = r + VEC_TAPE_STRIDE;
@@ -9734,7 +11812,7 @@ fn x86_try_vec_u8_pack3to4_lut(code: Words, tape: Words, hdr: U32, probes: Words
             let rr = unalias(tape, tape[r + 2]);
             if l == pack_v && pack_v != 0 && tape[rr] == OP_CONST {
                 let amt = constant_bits_at(tape, rr);
-                if amt == 18u64 { s18 = r; }
+                if amt == 18u64 { s18 = r; m0 = r; }
                 else if amt == 12u64 { s12 = r; }
                 else if amt == 6u64 { s6 = r; }
                 else { return false; }
@@ -16026,8 +18104,8 @@ fn x86_try_avx2_int_loops(code: Words, tape: Words, hdr: U32, probes: Words, act
     if x86_try_vec_i32x8_affine_pred_rmw(code, tape, hdr, probes, actions, tidx) { return 1; }
     if x86_try_u32_dp_row_step(code, tape, hdr, probes, actions, tidx) { return 1; }
     if x86_try_vec_u32_to_u64x4_weighted_reduce(code, tape, hdr, probes, actions, tidx) { return 1; }
-    if x86_try_vec_int_reduce(code, tape, hdr, probes, actions, tidx) { return 1; }
     if x86_try_vec_u8_pred_reduce(code, tape, hdr, probes, actions, tidx) { return 1; }
+    if x86_try_vec_int_reduce(code, tape, hdr, probes, actions, tidx) { return 1; }
     let stencil_res = x86_try_vec_u64x4_stencil(code, tape, hdr, probes, actions, tidx);
     if stencil_res != 0 { return stencil_res; }
     if x86_try_vec_i32_pred_map(code, tape, hdr, probes, actions, tidx) { return 1; }

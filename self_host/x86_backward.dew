@@ -1497,6 +1497,12 @@ fn bw_emit_scalar_misc(bcode: Words, ins: Words, st: Words, spilled: Words, tape
 fn bw_branch_jcc(tape: Words, pred: U32, keep_bits: U32) -> U32 {
     if fused_branch_compare(tape, pred) {
         var cop = tape[pred];
+        if (keep_bits & 128) != 0 {
+            if (keep_bits & 256) != 0 && reverse_tape_compare(cop) != 0 {
+                cop = reverse_tape_compare(cop);
+            }
+            return native_condition(if cop >= 81 { cop - 11 } else { cop }) - 16u32;
+        }
         if (keep_bits & 8) != 0 {
             let sc = if cop >= 81 { cop - 11 } else { cop };
             let is_eq = sc == 70;
@@ -1518,6 +1524,109 @@ fn bw_branch_jcc(tape: Words, pred: U32, keep_bits: U32) -> U32 {
         return if fp < 4 { 135u32 } else { 131u32 };
     }
     133u32
+}
+
+fn bw_same_cmp_operand(tape: Words, a: U32, b: U32) -> Bool {
+    a == b || (tape[a] == OP_CONST && tape[b] == OP_CONST && constant_bits_at(tape, a) == constant_bits_at(tape, b))
+}
+
+// Check if single-pred block `tgt` immediately executes a fused integer OP_BRANCH comparing
+// the exact same (l1, r1, wide1) operands as its sole predecessor `br1`. If so, mark `br2`
+// with BW_F_KEEP bit 128 (reuse EFLAGS) and optional bit 256 (reverse compare predicate).
+fn bw_try_reuse_branch_target(tape: Words, bw_rows: Words, probes: Words, fast_push: Words, br1_tgt: U64, cmp1_lrw: U64) -> Unit {
+    let br1 = u32_low(br1_tgt);
+    let tgt = u32_high(br1_tgt);
+    let end = tape.length;
+    if tgt <= br1 || tgt >= end || tape[tgt] != OP_BLOCK || tape[tgt + 2] != 0 { return; }
+    let tb = (tgt / 7) * BW_ROW_STRIDE;
+    if bw_rows[tb + BW_F_PLAN] != BW_PLAN_NORMAL || (bw_rows[tb + BW_F_CFG] & 65535u32) != 1 { return; }
+    if bw_block_has_phi_or_probe(tape, tgt, probes, fast_push) { return; }
+    // Verify the immediately preceding non-skip row before `tgt` is a control terminator
+    // so straight-line code cannot fall through into `tgt` without passing through `br1`.
+    var prev = tgt;
+    while prev > 7 {
+        prev = prev - 7;
+        let pb = (prev / 7) * BW_ROW_STRIDE;
+        if bw_rows[pb + BW_F_PLAN] != BW_PLAN_SKIP {
+            let pop = tape[prev];
+            if pop != OP_BRANCH && pop != OP_EDGE && pop != OP_RETURN && pop != OP_TRAP && pop != OP_UNREACHABLE {
+                return;
+            }
+            break;
+        }
+    }
+    // Find first emitted row after `tgt`; every skipped row in between must emit zero code and not be entry hook.
+    var scan = tgt + 7;
+    while scan < end {
+        if scan == tape[5] { return; }
+        let sb = (scan / 7) * BW_ROW_STRIDE;
+        if bw_rows[sb + BW_F_PLAN] != BW_PLAN_SKIP { break; }
+        scan = scan + 7;
+    }
+    if scan >= end || tape[scan] != OP_BRANCH { return; }
+    let br2_rb = (scan / 7) * BW_ROW_STRIDE;
+    let plan2 = bw_rows[br2_rb + BW_F_PLAN];
+    if plan2 != BW_PLAN_NORMAL && plan2 != BW_PLAN_BRANCH_TRAMP { return; }
+    let bkm2 = bw_rows[br2_rb + BW_F_KEEP];
+    if (bkm2 & (4u32 | 8u32 | 16u32 | 128u32)) != 0 { return; }
+    let p2 = unalias(tape, tape[scan + 1]);
+    if !fused_branch_compare(tape, p2) { return; }
+    let cop2 = tape[p2];
+    let wide2 = if cop2 >= 81 { 1u32 } else { 0u32 };
+    let l1 = u32_low(cmp1_lrw);
+    let r1 = u32_high(cmp1_lrw) & U32_LOW31_MASK;
+    let wide1 = u32_high(cmp1_lrw) >> 31;
+    if wide1 != wide2 { return; }
+    let l2 = unalias(tape, tape[p2 + 1]);
+    let r2 = unalias(tape, tape[p2 + 2]);
+    if bw_same_cmp_operand(tape, l1, l2) && bw_same_cmp_operand(tape, r1, r2) {
+        bw_rows[br2_rb + BW_F_KEEP] = bkm2 | 128u32;
+    } else if bw_same_cmp_operand(tape, l1, r2) && bw_same_cmp_operand(tape, r1, l2) {
+        bw_rows[br2_rb + BW_F_KEEP] = bkm2 | 128u32 | 256u32;
+    }
+}
+
+// Post-Phase-1 pass: eliminate redundant `cmp` in 3-way compare cascades (`if a < b ... else if a > b ...`)
+// when a single-predecessor block immediately branches on the same integer compare operands as its predecessor.
+fn bw_mark_cmp_flag_reuse(tape: Words, bw_rows: Words, probes: Words, fast_push: Words) -> Unit {
+    let end = tape.length;
+    var row = 7u32;
+    while row < end {
+        if tape[row] == OP_BRANCH {
+            let rb = (row / 7) * BW_ROW_STRIDE;
+            let plan1 = bw_rows[rb + BW_F_PLAN];
+            if plan1 == BW_PLAN_NORMAL || plan1 == BW_PLAN_BRANCH_TRAMP {
+                let bkm1 = bw_rows[rb + BW_F_KEEP];
+                if (bkm1 & (4u32 | 8u32 | 16u32 | 128u32)) == 0 {
+                    let p1 = unalias(tape, tape[row + 1]);
+                    if fused_branch_compare(tape, p1) {
+                        var cop1 = tape[p1];
+                        var l1 = unalias(tape, tape[p1 + 1]);
+                        var r1 = unalias(tape, tape[p1 + 2]);
+                        if reverse_tape_compare(cop1) != 0 && (native_forwarded(tape, r1) || (tape[l1] == OP_CONST && !native_forwarded(tape, r1))) {
+                            cop1 = reverse_tape_compare(cop1);
+                            let sw = l1; l1 = r1; r1 = sw;
+                        }
+                        let wide1 = if cop1 >= 81 { U32_SIGN_BIT } else { 0u32 };
+                        let cmp1_lrw = u32_pair(l1, r1 | wide1);
+                        var yes1 = tape[row + 2];
+                        var no1 = tape[row + 6];
+                        if plan1 == BW_PLAN_BRANCH_TRAMP {
+                            let flw1 = tape[row + 4];
+                            let tr1 = bw_rows[rb + BW_F_AUX2];
+                            if yes1 == flw1 { yes1 = tr1; }
+                            if no1 == flw1 { no1 = tr1; }
+                        }
+                        if yes1 != no1 {
+                            bw_try_reuse_branch_target(tape, bw_rows, probes, fast_push, u32_pair(row, yes1), cmp1_lrw);
+                            bw_try_reuse_branch_target(tape, bw_rows, probes, fast_push, u32_pair(row, no1), cmp1_lrw);
+                        }
+                    }
+                }
+            }
+        }
+        row = row + 7;
+    }
 }
 
 // Emit comparison/test for OP_BRANCH into `ins`, returning the 0F-jcc opcode (e.g. 133 = jne).
@@ -2277,8 +2386,17 @@ fn bw_emit_slot_ro_get(bcode: Words, ins: Words, st: Words, spilled: Words, tape
     }
     var jae_pos = 0u32;
     if !bounds_elided {
-        let _ = x86_alu_reg_home(ins, 70, false, ireg, aux_home);
-        jae_pos = native_jump(ins, 131); // jae .slow
+        let span_d = (tape[row + 1] >> 16) & 1023u32;
+        if span_d != 0 {
+            let tmp_r = if ireg != X86_REG_RAX { X86_REG_RAX } else { X86_REG_RDX };
+            let _ = x86_move(ins, tmp_r, ireg, false);
+            let _ = x86_mem_base(ins, X86_OP_LEA, tmp_r, tmp_r, span_d, true);
+            let _ = x86_alu_reg_home(ins, 70, true, tmp_r, aux_home);
+            jae_pos = native_jump(ins, 131); // jae .oob
+        } else {
+            let _ = x86_alu_reg_home(ins, 70, false, ireg, aux_home);
+            jae_pos = native_jump(ins, 131); // jae .slow
+        }
     }
     let mbase = if sreg < 16 {
         sreg
