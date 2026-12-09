@@ -11,7 +11,7 @@ export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
     id: 'guards',
     label: 'Function Guards & Structs',
     filename: 'guards.dew',
-    description: 'Precondition guards, nominal structs, and host output.',
+    description: 'Check inputs at the top of a function with guard, update a struct field, and log results.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 struct Point {
@@ -41,7 +41,7 @@ pub fn main() -> U32 {
     id: 'borrows',
     label: 'Checked Arrays & Borrowing',
     filename: 'borrows.dew',
-    description: 'By-value array copy vs. zero-copy Ref<Array<U32>> borrow.',
+    description: 'Compare passing an array by value against borrowing it in place with Ref<Array<U32>>.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 fn push_copy(items: Array<U32>, value: U32) -> U32 {
@@ -78,7 +78,7 @@ pub fn main() -> U32 {
     id: 'enums',
     label: 'Algebraic Enums & Match',
     filename: 'shapes.dew',
-    description: 'Tagged enums, Option<T>, and exhaustive match.',
+    description: 'Define tagged enum variants, return Option<U32>, and handle every case with match.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 enum Shape {
@@ -122,7 +122,7 @@ pub fn main() -> U32 {
     id: 'recursion',
     label: 'Explicit Recursion & Depth Guards',
     filename: 'recursion.dew',
-    description: 'Opt-in recursive fn with bounded depth guards.',
+    description: 'Opt into recursion with recursive fn, guarded by a bounded 256-frame depth limit.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 recursive fn fib(n: U32) -> U32 {
@@ -154,7 +154,7 @@ pub fn main() -> U32 {
     id: 'refs',
     label: 'Generational Element Refs',
     filename: 'element_refs.dew',
-    description: 'In-place array element mutation via generational Ref<U32>.',
+    description: 'Mutate a single array element in place through a generational Ref<U32> handle.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 fn add_to_ref(slot: Ref<U32>, delta: U32) -> U32 {
@@ -178,7 +178,7 @@ pub fn main() -> U32 {
     id: 'traps',
     label: 'Deterministic Safety Trap (Exit 70)',
     filename: 'safety_trap.dew',
-    description: 'Guard panics and bounds violations trap cleanly with exit code 70.',
+    description: 'Trigger a guard panic and see how Dewdrop stops cleanly with exit code 70.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 fn checked_ratio(total: U32, buckets: U32) -> U32 {
@@ -199,7 +199,7 @@ pub fn main() -> U32 {
     id: 'dot-calls',
     label: 'First-Parameter Method Calls',
     filename: 'dot_calls.dew',
-    description: 'Dot-call syntax sugar (value.f(arg) -> f(value, arg)) with structs, generics, and borrows.',
+    description: 'Chain free functions with dot syntax across structs, generics, and checked borrows.',
     code: `extern "env" { fn log_u32(val: U32) -> Unit = "log_u32"; }
 
 struct Vec2 {
