@@ -66,6 +66,7 @@ dd_os_publish:
     syscall
     test %rax, %rax
     sete %al
+    movzbl %al, %eax
     ret
 
 .globl dd_os_release
@@ -74,6 +75,7 @@ dd_os_release:
     syscall
     test %rax, %rax
     sete %al
+    movzbl %al, %eax
     ret
 
 .globl dd_os_write
