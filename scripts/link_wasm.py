@@ -335,7 +335,9 @@ def wasm_bench_wat(samples, sample_ms, warmup_ms):
         iters_expr = (
             f"(if (result i64) (i64.le_u (local.get $last_batch) (i64.const {max_safe_batch}))"
             f" (then (i64.div_u (i64.mul (local.get $last_batch) (i64.const {sample_ns})) (local.get $last_ns)))"
-            f" (else (i64.mul (i64.div_u (i64.const {sample_ns}) (local.get $last_ns)) (local.get $last_batch))))"
+            f" (else (i64.trunc_f64_u (f64.min (f64.const 100000000.0) (f64.max (f64.const 1.0)"
+            f" (f64.div (f64.mul (f64.convert_i64_u (local.get $last_batch))"
+            f" (f64.convert_i64_u (i64.const {sample_ns}))) (f64.convert_i64_u (local.get $last_ns))))))))"
         )
     return f'''
   (func $bench_run (param $n i64) (result i64)
