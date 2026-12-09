@@ -1,8 +1,8 @@
 export const SITE = {
   name: 'dewdrop',
-  title: 'dewdrop — Self-Hosted Systems Programming Language',
+  title: 'dewdrop — Systems Programming Language',
   description:
-    'Fast, memory-safe systems programming language compiling to static native binaries and WebAssembly with zero garbage collection.',
+    'Dewdrop is a systems programming language that compiles to static native binaries and WebAssembly with bounded memory and no garbage collector.',
   domain: 'dewdrop.sh',
   url: 'https://dewdrop.sh',
   docsDomain: 'docs.dewdrop.sh',
@@ -32,25 +32,25 @@ export const INSTALL_METHODS: InstallMethod[] = [
     id: 'unix',
     label: 'macOS / Linux',
     command: 'curl -fsSL https://dewdrop.sh/install.sh | sh',
-    note: 'Prebuilt static binaries for x86_64, aarch64, and riscv64.',
+    note: 'Installs prebuilt binaries for x86_64, aarch64, and riscv64.',
   },
   {
     id: 'npm',
     label: 'npm',
     command: 'npm install -g @dewlang/cli',
-    note: 'Zero-dependency WebAssembly CLI & Node.js API.',
+    note: 'Installs the WebAssembly CLI and Node.js API with no native dependencies.',
   },
   {
     id: 'mise',
     label: 'mise',
     command: 'mise use -g github:jtenner/dewdrop',
-    note: 'Pinned release archives managed by mise.',
+    note: 'Installs and pins the release archive through mise.',
   },
   {
     id: 'windows',
     label: 'Windows',
     command: 'irm https://dewdrop.sh/install.ps1 | iex',
-    note: 'PowerShell installer for Windows x86_64.',
+    note: 'Installs the Windows x86_64 toolchain in PowerShell.',
   },
 ];
 

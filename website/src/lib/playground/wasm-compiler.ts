@@ -483,12 +483,6 @@ export async function loadLanguageEngine(): Promise<DewLanguageEngine> {
   return cachedLanguagePromise;
 }
 
-export async function formatInBrowser(sourceText: string, indentWidth = 4): Promise<string> {
-  const engine = await loadLanguageEngine();
-  const ops = engine.format_plan(sourceText, indentWidth);
-  return applyFormatPlan(sourceText, ops);
-}
-
 export const DIS_KIND = {
   AUTO: 0,
   WASM: 1,
