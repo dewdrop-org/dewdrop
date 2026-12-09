@@ -4,7 +4,7 @@
 
 Dewdrop is a fast, self-hosted systems programming language compiling to static native binaries (`x86_64`, `aarch64`, `riscv64`) and WebAssembly (`wasm32-wasi`, `wasm32-js`) with deterministic region memory and zero garbage collection.
 
-[Website](https://dewdrop.sh) · [Playground](https://dewdrop.sh/playground) · [Docs](docs/README.md) · [Discord](https://discord.gg/8UC9CGxBQg) · [Ko-fi](https://ko-fi.com/jtenner)
+[Website](https://dewdrop.sh) · [Docs](https://docs.dewdrop.sh) · [Playground](https://dewdrop.sh/playground) · [Discord](https://discord.gg/8UC9CGxBQg) · [Ko-fi](https://ko-fi.com/jtenner)
 
 ## Quickstart
 

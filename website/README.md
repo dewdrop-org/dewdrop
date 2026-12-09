@@ -15,7 +15,7 @@ cd website
 npm install
 npm run dev      # syncs install scripts + Wasm bundle, starts Astro dev server
 npm run check    # runs Astro & TypeScript diagnostics
-npm run build    # outputs static site into website/dist/
+npm run build    # outputs main site into website/dist/ and docs site into website/dist-docs/
 npm run preview  # serves the built static site locally
 ```
 
