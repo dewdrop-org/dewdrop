@@ -60,6 +60,7 @@ const VEC_ACTION_STRIDE: U32 = 3
 const VEC_ACTION_KIND_FP_FUSED: U32 = 4
 const VEC_MAX_BODY_ROWS: U32 = 128
 const VEC_MAX_DISP_ELEMS: U32 = 65535
+const VEC_DISP_BIAS: U32 = 65536
 const VEC_WIDTH_4: U32 = 4
 const VEC_WIDTH_8: U32 = 8
 const VEC_WIDTH_32: U32 = 32
@@ -395,6 +396,116 @@ fn x86_vec_parse_affine_addr(tape: Words, input: U32, idx: U32, hdr: U32, inv_ph
     let base = if l == idx { r } else if r == idx { l } else { return U64_MAX; };
     if !x86_vec_valid_u32_inv_or_phi(tape, base, hdr, inv_phis) { return U64_MAX; }
     u32_pair(base, disp)
+}
+
+fn x86_vec_disp_bytes(biased: U32, scale: U32) -> U32 {
+    (biased - VEC_DISP_BIAS) << scale
+}
+
+// Peel one `OP_I32_ADD(x, c)` (or canonicalized `x + (0 - c)`) or `OP_I32_SUB(x, c)` layer
+// if |c| <= VEC_MAX_DISP_ELEMS and accumulated displacement stays within [-VEC_MAX_DISP_ELEMS, +VEC_MAX_DISP_ELEMS].
+fn x86_vec_peel_disp(tape: Words, row: U32, cur_biased: U32) -> U64 {
+    let op = tape[row];
+    if op == OP_I32_ADD {
+        let l = unalias(tape, tape[row + 1]);
+        let r = unalias(tape, tape[row + 2]);
+        if tape[l] == OP_CONST || tape[r] == OP_CONST {
+            let lit = if tape[l] == OP_CONST { l } else { r };
+            let other = if lit == l { r } else { l };
+            let n = constant_bits_at(tape, lit);
+            if n <= u32_pair(VEC_MAX_DISP_ELEMS, 0) {
+                let nb = cur_biased + u32_low(n);
+                if nb > VEC_DISP_BIAS + VEC_MAX_DISP_ELEMS { return U64_MAX; }
+                return u32_pair(other, nb);
+            }
+            let neg = 0u32 - u32_low(n);
+            if u32_high(n) == 0 && neg >= 1 && neg <= VEC_MAX_DISP_ELEMS {
+                if cur_biased <= neg { return U64_MAX; }
+                return u32_pair(other, cur_biased - neg);
+            }
+        }
+    } else if op == OP_I32_SUB {
+        let l = unalias(tape, tape[row + 1]);
+        let r = unalias(tape, tape[row + 2]);
+        if tape[r] == OP_CONST {
+            let n = constant_bits_at(tape, r);
+            if n <= u32_pair(VEC_MAX_DISP_ELEMS, 0) {
+                let c = u32_low(n);
+                if cur_biased <= c { return U64_MAX; }
+                return u32_pair(l, cur_biased - c);
+            }
+        }
+    }
+    u32_pair(row, cur_biased)
+}
+
+// Parse signed affine index expression into u32_pair(base_row_or_0, biased_disp) where
+// biased_disp = VEC_DISP_BIAS + signed_disp, signed_disp in [-VEC_MAX_DISP_ELEMS, +VEC_MAX_DISP_ELEMS].
+// Matches: idx, idx +/- c, base + idx, (base + idx) +/- c, base + (idx +/- c), (base +/- c) + idx,
+// and combinations thereof where `base` is a loop-invariant U32 (or invariant header phi).
+fn x86_vec_parse_signed_affine_addr(tape: Words, input: U32, idx: U32, hdr: U32, inv_phis: Words) -> U64 {
+    let p0 = x86_vec_peel_disp(tape, unalias(tape, input), VEC_DISP_BIAS);
+    if p0 == U64_MAX { return U64_MAX; }
+    let row = u32_low(p0);
+    let disp0 = u32_high(p0);
+    if row == idx { return u32_pair(0, disp0); }
+    if tape[row] != OP_I32_ADD { return U64_MAX; }
+    let l = unalias(tape, tape[row + 1]);
+    let r = unalias(tape, tape[row + 2]);
+    let pl = x86_vec_peel_disp(tape, l, disp0);
+    if pl != U64_MAX && u32_low(pl) == idx {
+        if x86_vec_valid_u32_inv_or_phi(tape, r, hdr, inv_phis) {
+            return u32_pair(r, u32_high(pl));
+        }
+        let pr_b = x86_vec_peel_disp(tape, r, u32_high(pl));
+        if pr_b != U64_MAX && x86_vec_valid_u32_inv_or_phi(tape, u32_low(pr_b), hdr, inv_phis) {
+            return u32_pair(u32_low(pr_b), u32_high(pr_b));
+        }
+    }
+    let pr = x86_vec_peel_disp(tape, r, disp0);
+    if pr != U64_MAX && u32_low(pr) == idx {
+        if x86_vec_valid_u32_inv_or_phi(tape, l, hdr, inv_phis) {
+            return u32_pair(l, u32_high(pr));
+        }
+        let pl_b = x86_vec_peel_disp(tape, l, u32_high(pr));
+        if pl_b != U64_MAX && x86_vec_valid_u32_inv_or_phi(tape, u32_low(pl_b), hdr, inv_phis) {
+            return u32_pair(u32_low(pl_b), u32_high(pl_b));
+        }
+    }
+    U64_MAX
+}
+
+// Emit exact 64-bit lower (underflow) and upper bounds checks for one signed-disp stream.
+// Precondition: rdx = lim_vec (zero-extended U32). Clobbers rax, rcx; preserves rdx.
+fn x86_vec_emit_stream_bounds(code: Words, tape: Words, len_home: U32, base_idx: U64, smin_max: U64, exits: Words) -> Unit {
+    let sbase = u32_low(base_idx);
+    let idx_home = u32_high(base_idx);
+    let smin_b = u32_low(smin_max);
+    let smax_b = u32_high(smin_max);
+    if smin_b < VEC_DISP_BIAS {
+        let neg_min = VEC_DISP_BIAS - smin_b;
+        native_slot(code, X86_REG_RCX, idx_home, true, false);
+        if sbase != 0 {
+            native_read(code, tape, sbase, X86_REG_RAX);
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RAX);
+        }
+        x86_cmp_reg_imm(code, X86_REG_RCX, u32_pair(neg_min, 0), true);
+        exits.push(native_jump(code, X86_JCC_JB));
+    }
+    if sbase == 0 {
+        x86_move(code, X86_REG_RCX, X86_REG_RDX, true);
+    } else {
+        native_read(code, tape, sbase, X86_REG_RCX);
+        x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RDX);
+    }
+    if smax_b > VEC_DISP_BIAS {
+        x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, smax_b - VEC_DISP_BIAS, true);
+    } else if smax_b < VEC_DISP_BIAS {
+        x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_SUB, VEC_DISP_BIAS - smax_b, true);
+    }
+    native_slot(code, X86_REG_RAX, len_home, true, false);
+    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
+    exits.push(native_jump(code, X86_JCC_JA));
 }
 
 fn x86_vec_find_read_act_f64(load_call: U32, load_f64: U32, hdr: U32, probes: Words, actions: Words) -> U64 {
@@ -749,7 +860,7 @@ fn x86_f64_dag_emit_plan(code: Words, plan: Words) -> Unit {
         if kind == VEC_PLAN_LOAD || kind == VEC_PLAN_STORE {
             let base_reg = x86_f64_dag_stream_reg(a1);
             x86_vex_vec_mem_sib(code, dst, base_reg | (X86_REG_RAX << 8) | (VEC_SCALE_U64 << 16),
-                a2 << VEC_SCALE_U64, kind == VEC_PLAN_STORE);
+                x86_vec_disp_bytes(a2, VEC_SCALE_U64), kind == VEC_PLAN_STORE);
         } else if kind == VEC_PLAN_BIN {
             x86_vex_vector_binary_op(code, a1, VEC_SHAPE_F64X4, dst, a2 & 15, (a2 >> 8) & 15);
         } else if kind == VEC_PLAN_UNARY {
@@ -863,7 +974,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
                 let dst_pi = u32_low(st_act);
                 let st_idx_arg = tape[tape[r + 2] + 2];
                 if st_idx_arg == 0 || tape[st_idx_arg + 2] == 0 { return false; }
-                let st_addr = x86_vec_parse_affine_addr(tape, tape[st_idx_arg + 1], idx, hdr, &inv_phis);
+                let st_addr = x86_vec_parse_signed_affine_addr(tape, tape[st_idx_arg + 1], idx, hdr, &inv_phis);
                 if st_addr == U64_MAX { return false; }
                 let dst_base = u32_low(st_addr);
                 let dst_disp = u32_high(st_addr);
@@ -965,7 +1076,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             if (svc != SVC_VIEW_GET64 && svc != SVC_ARRAY_GET64) || tape[r + 4] > lb { return false; }
             let idx_arg = tape[tape[r + 2] + 2];
             if idx_arg == 0 { return false; }
-            let addr = x86_vec_parse_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
+            let addr = x86_vec_parse_signed_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
             if addr == U64_MAX { return false; }
             let lbase = u32_low(addr);
             let ldisp = u32_high(addr);
@@ -1275,7 +1386,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             } else {
                 return false;
             }
-        } else if op == OP_I32_ADD {
+        } else if op == OP_I32_ADD || op == OP_I32_SUB {
             if tape[r + 4] > lb { return false; }
         } else if !x86_vec_meta(op) {
             return false;
@@ -1330,18 +1441,8 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
         let spi = streams[si * 4u32];
         let sbase = streams[si * 4u32 + 1u32];
         let smax_d = streams[si * 4u32 + 2u32];
-        if sbase == 0 {
-            x86_move(code, X86_REG_RCX, X86_REG_RDX, true);
-        } else {
-            native_read(code, tape, sbase, X86_REG_RCX);
-            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RDX);
-        }
-        if smax_d != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, smax_d, true);
-        }
-        native_slot(code, X86_REG_RAX, probes[spi + 4], true, false);
-        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
-        exits.push(native_jump(code, X86_JCC_JA));
+        let smin_d = streams[si * 4u32 + 3u32];
+        x86_vec_emit_stream_bounds(code, tape, probes[spi + 4], u32_pair(sbase, idx_home), u32_pair(smin_d, smax_d), &exits);
         si = si + 1;
     }
 
@@ -1363,7 +1464,7 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
             x86_move(code, X86_REG_RAX, X86_REG_RCX, false);
         } else {
             native_read(code, tape, sbase, X86_REG_RAX);
-            x86_alu_rr(code, OP_I32_ADD, false, X86_REG_RAX, X86_REG_RCX);
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, X86_REG_RCX);
         }
         native_slot(code, X86_REG_RDX, probes[spi + 3], true, true);
         x86_vec_lea_idx(code, X86_REG_RDX, X86_REG_RDX, X86_REG_RAX, VEC_SCALE_U64);
@@ -1399,16 +1500,20 @@ fn x86_try_vec_f64_dag_map(code: Words, tape: Words, hdr: U32, probes: Words, ac
     // Pairwise alias checks: every written stream `di` against every other stream `sj`.
     let alias_fails: Array<U32> = [];
     var max_all_disp = 0u32;
+    var min_all_disp = U32_MAX;
     si = 0;
     while si < num_streams {
         let smax = streams[si * 4u32 + 2u32];
+        let smin = streams[si * 4u32 + 3u32];
         if smax > max_all_disp { max_all_disp = smax; }
+        if smin < min_all_disp { min_all_disp = smin; }
         si = si + 1;
     }
+    let span_extra = if max_all_disp > min_all_disp { max_all_disp - min_all_disp } else { 0u32 };
     if num_streams > 1 {
         x86_move(code, X86_REG_R15, X86_REG_R12, true);
-        if max_all_disp != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_R15, X86_GRP_ADD, max_all_disp, true);
+        if span_extra != 0 {
+            x86_gp_add_sub_imm(code, X86_REG_R15, X86_GRP_ADD, span_extra, true);
         }
         x86_shift_reg_imm(code, X86_SHIFT_SHL, VEC_SCALE_U64, true, X86_REG_R15); // span_bytes
         var di = 0u32;
@@ -1755,7 +1860,7 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
             if (svc != SVC_VIEW_GET64 && svc != SVC_ARRAY_GET64) || tape[r + 4] > lb { return false; }
             let idx_arg = tape[tape[r + 2] + 2];
             if idx_arg == 0 { return false; }
-            let addr = x86_vec_parse_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
+            let addr = x86_vec_parse_signed_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
             if addr == U64_MAX { return false; }
             let lbase = u32_low(addr);
             let ldisp = u32_high(addr);
@@ -2021,7 +2126,7 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
             } else {
                 return false;
             }
-        } else if op == OP_I32_ADD {
+        } else if op == OP_I32_ADD || op == OP_I32_SUB {
             if tape[r + 4] > lb { return false; }
         } else if !x86_vec_meta(op) {
             return false;
@@ -2105,18 +2210,8 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         let spi = streams[si * 4u32];
         let sbase = streams[si * 4u32 + 1u32];
         let smax_d = streams[si * 4u32 + 2u32];
-        if sbase == 0 {
-            x86_move(code, X86_REG_RCX, X86_REG_RDX, true);
-        } else {
-            native_read(code, tape, sbase, X86_REG_RCX);
-            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RDX);
-        }
-        if smax_d != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, smax_d, true);
-        }
-        native_slot(code, X86_REG_RAX, probes[spi + 4], true, false);
-        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
-        exits.push(native_jump(code, X86_JCC_JA));
+        let smin_d = streams[si * 4u32 + 3u32];
+        x86_vec_emit_stream_bounds(code, tape, probes[spi + 4], u32_pair(sbase, idx_home), u32_pair(smin_d, smax_d), &exits);
         si = si + 1;
     }
 
@@ -2137,7 +2232,7 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
             x86_move(code, X86_REG_RAX, X86_REG_RCX, false);
         } else {
             native_read(code, tape, sbase, X86_REG_RAX);
-            x86_alu_rr(code, OP_I32_ADD, false, X86_REG_RAX, X86_REG_RCX);
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, X86_REG_RCX);
         }
         native_slot(code, X86_REG_RDX, probes[spi + 3], true, true);
         x86_vec_lea_idx(code, X86_REG_RDX, X86_REG_RDX, X86_REG_RAX, VEC_SCALE_U64);
@@ -2284,17 +2379,19 @@ const INT_RED_OP_MAX_U: U32 = 8
 fn x86_int_red_stream(streams: Words, pi: U32, base_row: U32, disp: U32, scale: U32) -> U32 {
     var i = 0u32;
     while i < streams.length {
-        if streams[i] == pi && streams[i + 1] == base_row && streams[i + 3] == scale {
+        if streams[i] == pi && streams[i + 1] == base_row && streams[i + 4] == scale {
             if disp > streams[i + 2] { streams[i + 2] = disp; }
-            return i / 4u32;
+            if disp < streams[i + 3] { streams[i + 3] = disp; }
+            return i / 5u32;
         }
-        i = i + 4;
+        i = i + 5;
     }
-    if streams.length >= INT_RED_MAX_STREAMS * 4u32 { return U32_MAX; }
-    let id = streams.length / 4u32;
+    if streams.length >= INT_RED_MAX_STREAMS * 5u32 { return U32_MAX; }
+    let id = streams.length / 5u32;
     streams.push(pi);
     streams.push(base_row);
-    streams.push(disp);
+    streams.push(disp); // max_disp
+    streams.push(disp); // min_disp
     streams.push(scale);
     id
 }
@@ -2789,7 +2886,7 @@ fn x86_int_red_build_data_map(tape: Words, body: U32, lb: U32, idx_upd: U32, acc
         let op = tape[r];
         if op == OP_RUNTIME_CALL {
             // load index arg is address-only
-        } else if op == OP_I32_ADD {
+        } else if op == OP_I32_ADD || op == OP_I32_SUB {
             if is_data[(r - body) / VEC_TAPE_STRIDE] != 0 {
                 x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 1]));
                 x86_int_red_mark_data(is_data, body, lb, unalias(tape, tape[r + 2]));
@@ -3105,7 +3202,7 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     let row_regs: Array<U32> = [];
     let cmp_rows: Array<U32> = [];
     let inv_vals: Array<U32> = [];
-    let streams: Array<U32> = []; // [pi, base_row, max_disp, scale]
+    let streams: Array<U32> = []; // [pi, base_row, max_disp, min_disp, scale]
     let plan: Array<U32> = [];
     let pend_zext: Array<U32> = []; // [call_row, sid, disp, is_u8 (0/1)]
     let zext_rows: Array<U32> = [];
@@ -3142,7 +3239,7 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
             if pi == U32_MAX { return false; }
             let idx_arg = tape[tape[r + 2] + 2];
             if idx_arg == 0 { return false; }
-            let addr = x86_vec_parse_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
+            let addr = x86_vec_parse_signed_affine_addr(tape, tape[idx_arg + 1], idx, hdr, &inv_phis);
             if addr == U64_MAX { return false; }
             let lbase = u32_low(addr);
             let ldisp = u32_high(addr);
@@ -3167,7 +3264,7 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
                 if dr == U32_MAX { return false; }
                 plan.push(VEC_PLAN_LOAD); plan.push(dr); plan.push(sid); plan.push(ldisp);
             }
-        } else if op == OP_I32_ADD && is_data[(r - body) / VEC_TAPE_STRIDE] == 0 {
+        } else if (op == OP_I32_ADD || op == OP_I32_SUB) && is_data[(r - body) / VEC_TAPE_STRIDE] == 0 {
             if tape[r + 4] > lb { return false; }
         } else if op == OP_U32_FROM_U8 {
             if tape[r + 4] > lb { return false; }
@@ -3631,7 +3728,7 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         if u64_scratch2 == U32_MAX { return false; }
     }
 
-    let num_streams = streams.length / 4u32;
+    let num_streams = streams.length / 5u32;
     let min_iters = if num_accs > 1 || num_streams > 3 || has_minmax { width * 2u32 } else { width };
     if tape[lim] == OP_CONST && constant_bits_at(tape, lim) < u32_pair(min_iters, 0) { return false; }
     let idx_home = tape[idx + 5];
@@ -3653,21 +3750,11 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     // Exact 64-bit bounds check for every stream BEFORE saving frame.
     var si = 0u32;
     while si < num_streams {
-        let spi = streams[si * 4u32];
-        let sbase = streams[si * 4u32 + 1u32];
-        let smax_d = streams[si * 4u32 + 2u32];
-        if sbase == 0 {
-            x86_move(code, X86_REG_RCX, X86_REG_RDX, true);
-        } else {
-            native_read(code, tape, sbase, X86_REG_RCX);
-            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RCX, X86_REG_RDX);
-        }
-        if smax_d != 0 {
-            x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_ADD, smax_d, true);
-        }
-        native_slot(code, X86_REG_RAX, probes[spi + 4], true, false);
-        x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
-        exits.push(native_jump(code, X86_JCC_JA));
+        let spi = streams[si * 5u32];
+        let sbase = streams[si * 5u32 + 1u32];
+        let smax_d = streams[si * 5u32 + 2u32];
+        let smin_d = streams[si * 5u32 + 3u32];
+        x86_vec_emit_stream_bounds(code, tape, probes[spi + 4], u32_pair(sbase, idx_home), u32_pair(smin_d, smax_d), &exits);
         si = si + 1;
     }
 
@@ -3682,14 +3769,14 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
 
     si = 0;
     while si < num_streams {
-        let spi = streams[si * 4u32];
-        let sbase = streams[si * 4u32 + 1u32];
-        let sscale = streams[si * 4u32 + 3u32];
+        let spi = streams[si * 5u32];
+        let sbase = streams[si * 5u32 + 1u32];
+        let sscale = streams[si * 5u32 + 4u32];
         if sbase == 0 {
             x86_move(code, X86_REG_RAX, X86_REG_RCX, false);
         } else {
             native_read(code, tape, sbase, X86_REG_RAX);
-            x86_alu_rr(code, OP_I32_ADD, false, X86_REG_RAX, X86_REG_RCX);
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, X86_REG_RCX);
         }
         native_slot(code, X86_REG_RDX, probes[spi + 3], true, true);
         x86_vec_lea_idx(code, X86_REG_RDX, X86_REG_RDX, X86_REG_RAX, sscale);
@@ -3740,16 +3827,17 @@ fn x86_try_vec_int_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         let a1 = plan[pe + 2];
         let a2 = plan[pe + 3];
         if kind == VEC_PLAN_LOAD {
-            let sscale = streams[a1 * 4u32 + 3u32];
+            let sscale = streams[a1 * 5u32 + 4u32];
             x86_vex_vec_mem_sib(code, dst_r, x86_f64_dag_stream_reg(a1) | (X86_REG_RAX << 8) | (sscale << 16),
-                a2 << sscale, false);
+                x86_vec_disp_bytes(a2, sscale), false);
         } else if kind == VEC_PLAN_LOAD_ZEXT32 {
             x86_vex_vpmovzxdq_sib(code, dst_r, x86_f64_dag_stream_reg(a1) | (X86_REG_RAX << 8) | (VEC_SCALE_U32 << 16),
-                a2 << VEC_SCALE_U32);
+                x86_vec_disp_bytes(a2, VEC_SCALE_U32));
         } else if kind == INT_RED_PLAN_LOAD_ZEXT8 {
             let sib = x86_f64_dag_stream_reg(a1) | (X86_REG_RAX << 8) | (VEC_SCALE_U8 << 16);
-            if is_u64 { x86_vex_vpmovzxbq_sib(code, dst_r, sib, a2); }
-            else { x86_vex_vpmovzxbd_sib(code, dst_r, sib, a2); }
+            let bdisp = x86_vec_disp_bytes(a2, VEC_SCALE_U8);
+            if is_u64 { x86_vex_vpmovzxbq_sib(code, dst_r, sib, bdisp); }
+            else { x86_vex_vpmovzxbd_sib(code, dst_r, sib, bdisp); }
         } else if kind == VEC_PLAN_SHIFT {
             x86_vex_vec_shift_imm(code, a1 >> 8, dst_r, a1 & 15, a2);
         } else if kind == INT_RED_PLAN_SAR {
