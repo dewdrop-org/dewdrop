@@ -664,7 +664,7 @@ def test_metadata_and_reader_fuzzing(compiler, work):
     expect_raises(EvaluationError, lambda: evaluate("helper(1)", lambda _: Value("U32", 0)), "target call rejected")
     # Division by zero / signed overflow / negative exponent / type mismatch
     env = {"x": Value("I32", -(1 << 31)), "y": Value("I32", -1), "z": Value("U32", 0)}
-    expect(evaluate("x % y", lambda k: env[k]).data, 0, "I32_MIN % -1 == 0")
+    expect(evaluate("x % y", lambda k: env[k]).data, 0)
     for expr in ("z / 0u32", "x / y", "2i32 ** -1i32", "x + z", "1 < 2 < 3", "1 == true"):
         expect_raises(EvaluationError, lambda e=expr: evaluate(e, lambda k: env[k]), f"eval error {expr}")
     alphabet = ["x", "y", "z", "0", "1", "2u32", "+", "-", "*", "/", "%", "**", "<<", ">>",
