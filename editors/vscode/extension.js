@@ -261,6 +261,13 @@ function resolveCheckoutBuildDebug(extension, folder, config) {
   return { root, buildDebugScript, compiler };
 }
 
+function wrapCommandForPlatform(executable, args) {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
+    return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/c', executable, ...args] };
+  }
+  return { command: executable, args };
+}
+
 function buildCommand(extension, folder, configuration, platform, stagedDirectory) {
   const { host, arch } = platform;
   const program = workspacePath(folder, configuration.program);
@@ -270,11 +277,18 @@ function buildCommand(extension, folder, configuration, platform, stagedDirector
     if (!dewBin) {
       throw new Error('Native Dew CLI (`dew`) not found. Install Dewdrop (https://dewdrop.sh/downloads) or build with `just self-host && just tools`.');
     }
-    const args = ['build', '--opt=debug', '--debug-info=full', '-o', program];
-    for (const source of configuration.sources) {
-      args.push(workspacePath(folder, source));
+    // Standalone `dew build` emits full DWARF for native dewbug breakpoints/stepping/locals;
+    // `--debug-runtime=inspect` is currently only supported via checkout `scripts/build_debug.py`.
+    const rawArgs = ['build', '--opt=debug', '--debug-info=full'];
+    if (configuration.compiler) {
+      rawArgs.push('--compiler', workspacePath(folder, configuration.compiler));
     }
-    return { python: dewBin, args, runtime: { cwd: folder?.uri.fsPath || process.cwd(), env: { ...process.env } } };
+    rawArgs.push('-o', program);
+    for (const source of configuration.sources) {
+      rawArgs.push(workspacePath(folder, source));
+    }
+    const { command, args } = wrapCommandForPlatform(dewBin, rawArgs);
+    return { python: command, args, runtime: { cwd: folder?.uri.fsPath || process.cwd(), env: { ...process.env } } };
   }
   const { root, buildDebugScript, compiler } = checkoutBuild;
   const output = stagedDirectory || (host === 'linux' ? program : `${program}.zip`);
@@ -398,7 +412,8 @@ async function runDewCliTask(extension, folder, proj, name, args, group) {
   }
   await saveProjectFiles(proj.sources);
   const definition = { type: 'dewdrop', task: name };
-  const execution = new vscode.ProcessExecution(dewBin, args, {
+  const wrapped = wrapCommandForPlatform(dewBin, args);
+  const execution = new vscode.ProcessExecution(wrapped.command, wrapped.args, {
     cwd: proj.root,
     env: { ...process.env },
   });
