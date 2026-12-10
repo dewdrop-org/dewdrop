@@ -33,6 +33,9 @@ const X86_OP_MOV32_RM: U32 = 0x8B
 const X86_GRP_ADD: U32 = 0
 const X86_GRP_AND: U32 = 4
 const X86_GRP_SUB: U32 = 5
+const X86_GRP_XOR: U32 = 6
+const X86_OP_VPMULDQ: U32 = 0x28
+const X86_OP_VPCMPGTQ: U32 = 0x37
 const X86_SHIFT_SHL: U32 = 4
 const X86_SHIFT_SHR: U32 = 5
 const X86_FP_OP_ADD: U32 = 0
@@ -162,6 +165,44 @@ fn x86_gp_save_r8_r15(code: Words, restore: Bool) -> Unit {
         x86_gp_rsp_slot(code, r, (r - X86_REG_R8) << 3, restore);
         r = r + 1;
     }
+}
+
+fn x86_vec_dead_pure(op: U32) -> Bool {
+    ((ir_opcode_props(op) & IR_PROP_PURE()) != 0) &&
+        op != OP_I32_DIV_S && op != OP_I32_DIV_U && op != OP_I32_REM_S && op != OP_I32_REM_U &&
+        op != OP_I64_DIV_S && op != OP_I64_DIV_U && op != OP_I64_REM_S && op != OP_I64_REM_U
+}
+
+fn x86_vex_vpmovzxdq_base(code: Words, dst: U32, base: U32, disp: U32) -> U32 {
+    let rxb = ((dst >> 3) << 2) | (base >> 3);
+    let has_disp = disp != 0 || (base & 7) == X86_REG_RBP;
+    let disp32 = has_disp && disp + 128u32 > 255u32;
+    let mod_bits = if disp32 { X86_MOD_DISP32 } else if has_disp { X86_MOD_DISP8 } else { 0u32 };
+    let modrm = mod_bits | ((dst & 7) << 3) | (base & 7);
+    x86_vex3(code, rxb, X86_VEX_MAP_0F38, 0, 0, X86_VEX_L256 | X86_VEX_PP_66);
+    code_bytes(code, X86_OP_VPMOVZXDQ | (modrm << 8), 2);
+    if (base & 7) == X86_REG_RSP { code_bytes(code, X86_SIB_RSP, 1); }
+    if disp32 { return code_bytes(code, disp, 4); }
+    if has_disp { return code_bytes(code, disp & 255, 1); }
+    0
+}
+
+fn x86_vec_find_strict_probe(actions: Words, probes: Words, row: U32, hdr: U32, exp_ro: U32) -> U32 {
+    var ai = 0u32;
+    while ai < actions.length {
+        if actions[ai] == row {
+            let pi = actions[ai + 1];
+            if probes[pi] < hdr &&
+                (probes[pi + 2] & (PROBE_RO_MASK | PROBE_BYTE_LEN_BIT)) == exp_ro &&
+                probes[pi + 3] < HOME_XMM_TAG && probes[pi + 4] < HOME_XMM_TAG &&
+                (actions[ai + 2] & U32_LOW31_MASK) < 2 {
+                return pi;
+            }
+            return U32_MAX;
+        }
+        ai = ai + VEC_ACTION_STRIDE;
+    }
+    U32_MAX
 }
 
 fn x86_vec_meta(op: U32) -> Bool {
@@ -13070,6 +13111,8 @@ fn x86_try_avx2_f64_loops(code: Words, tape: Words, hdr: U32, probes: Words, act
     if x86_try_vec_f64_pred_any_skip(code, tape, hdr, probes, actions, tidx) { return true; }
     if x86_try_vec_f64_idx_reduce(code, tape, hdr, probes, actions, tidx) { return true; }
     if x86_try_vec_f64_gather_reduce(code, tape, hdr, probes, actions, tidx) { return true; }
+    if x86_try_vec_u32_mask_affine_f64_store(code, tape, hdr, probes, actions, tidx) { return true; }
+    if x86_try_vec_f64_abs_sum_reduce(code, tape, hdr, probes, actions, tidx) { return true; }
     if x86_try_vec_f64_dag_map(code, tape, hdr, probes, actions, tidx) { return true; }
     x86_try_vec_f64_reduce(code, tape, hdr, probes, actions, tidx)
 }
@@ -15230,7 +15273,7 @@ const BSQ_YMM_LIMIT: U32 = 14
 const BSQ_YMM_SCRATCH_A: U32 = 14
 const BSQ_YMM_SCRATCH_B: U32 = 15
 const BSQ_XMM_SAVE_BYTES: U32 = 256
-const BSQ_STG_BYTES: U32 = 48
+const BSQ_STG_BYTES: U32 = 64
 const BSQ_SHIFT_WORD_BITS: U32 = 6
 const BSQ_BITS_PER_WORD_MASK: U64 = 63u64
 const BSQ_IMM32_MAX: U64 = 2147483647u64
@@ -15858,6 +15901,7 @@ fn x86_bsq_emit_u64x4_query(code: Words, tape: Words, probes: Words, cfg: Words,
 
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, frame_sz, true);
     x86_gp_save_r8_r15(code, false);
+    if hhash_phi != 0 { x86_gp_rsp_slot(code, X86_REG_RSI, stg_off + 48, false); }
 
     // Stage all inputs from home regs/slots BEFORE clobbering r8..r15!
     x86_gp_rsp_slot(code, X86_REG_RAX, stg_off + 16, false); // q_init
@@ -15912,7 +15956,18 @@ fn x86_bsq_emit_u64x4_query(code: Words, tape: Words, probes: Words, cfg: Words,
         x86_gp_rsp_slot(code, X86_REG_R13, stg_off + 40, true);
         m_val = u32_pair(cfg[10], cfg[11]);
         a_val = u32_pair(cfg[12], cfg[13]);
-        if m_val != 1u64 { x86_immediate(code, X86_REG_R14, m_val, true); }
+        x86_immediate(code, X86_REG_R14, m_val, true);
+        // Strength-reduce running q_val = q * M + A in RSI (eliminates 4x imulq per iteration!).
+        x86_move(code, X86_REG_RSI, X86_REG_R10, false);
+        if m_val != 1u64 { x86_alu_rr(code, OP_I32_MUL, true, X86_REG_RSI, X86_REG_R14); }
+        if a_val != 0u64 {
+            if a_val <= BSQ_IMM32_MAX {
+                x86_gp_add_sub_imm(code, X86_REG_RSI, X86_GRP_ADD, u32_low(a_val), true);
+            } else {
+                x86_immediate(code, X86_REG_RAX, a_val, true);
+                x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RSI, X86_REG_RAX);
+            }
+        }
     }
 
     let lpp = X86_VEX_L256 | X86_VEX_PP_66;
@@ -16021,20 +16076,10 @@ fn x86_bsq_emit_u64x4_query(code: Words, tape: Words, probes: Words, cfg: Words,
         x86_gp_add_sub_imm(code, X86_REG_RCX, X86_GRP_AND, 1, false); // rcx = ok (0 or 1, zero-extended!)
         x86_alu_rr(code, OP_I32_ADD, true, X86_REG_R12, X86_REG_RCX); // hits += ok
         if hhash_phi != 0 {
-            x86_immediate(code, X86_REG_RDX, 0u64, false);
-            x86_alu_rr(code, OP_I32_SUB, true, X86_REG_RDX, X86_REG_RCX); // rdx = 0 or -1
-            x86_move(code, X86_REG_RAX, X86_REG_R10, false);
-            if lane != 0 { x86_gp_add_sub_imm(code, X86_REG_RAX, X86_GRP_ADD, lane, false); }
-            if m_val != 1u64 { x86_alu_rr(code, OP_I32_MUL, true, X86_REG_RAX, X86_REG_R14); }
-            if a_val != 0u64 {
-                if a_val <= BSQ_IMM32_MAX { x86_gp_add_sub_imm(code, X86_REG_RAX, X86_GRP_ADD, u32_low(a_val), true); }
-                else {
-                    x86_immediate(code, X86_REG_RCX, a_val, true);
-                    x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, X86_REG_RCX);
-                }
-            }
-            x86_alu_rr(code, OP_I32_AND, true, X86_REG_RAX, X86_REG_RDX);
-            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_R13, X86_REG_RAX);
+            x86_neg_r(code, true, X86_REG_RCX);                     // rcx = 0 or -1
+            x86_alu_rr(code, OP_I32_AND, true, X86_REG_RCX, X86_REG_RSI); // rcx = ok ? q_val : 0
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_R13, X86_REG_RCX); // hhash += rcx
+            x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RSI, X86_REG_R14); // q_val += M
         }
         lane = lane + 1;
     }
@@ -16051,7 +16096,10 @@ fn x86_bsq_emit_u64x4_query(code: Words, tape: Words, probes: Words, cfg: Words,
     }
     x86_move(code, X86_REG_RAX, X86_REG_R10, false); // final q
     x86_move(code, X86_REG_RCX, X86_REG_R12, true); // final hits
-    if hhash_phi != 0 { x86_move(code, X86_REG_RDX, X86_REG_R13, true); } // final hhash
+    if hhash_phi != 0 {
+        x86_move(code, X86_REG_RDX, X86_REG_R13, true); // final hhash
+        x86_gp_rsp_slot(code, X86_REG_RSI, stg_off + 48, true);
+    }
     x86_gp_save_r8_r15(code, true);
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, frame_sz, true);
 
@@ -18174,7 +18222,7 @@ fn x86_try_vec_u32_to_u64x4_prefix_sum(code: Words, tape: Words, hdr: U32, probe
     while r < lb {
         let op = tape[r];
         if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE { return false; }
-        if op != OP_RUNTIME_CALL && !x86_vec_meta(op) && tape[r + 3] == 0 {
+        if x86_vec_dead_pure(op) && !x86_vec_meta(op) && tape[r + 3] == 0 {
             r = r + VEC_TAPE_STRIDE;
             continue;
         }
@@ -18332,6 +18380,18 @@ fn x86_try_vec_u32_to_u64x4_prefix_sum(code: Words, tape: Words, hdr: U32, probe
             return false;
         }
         k_chk = k_chk + 1;
+    }
+    if has_hist {
+        var ha = 0u32;
+        while ha < step {
+            if hget_rows[ha] >= hset_rows[ha] { return false; }
+            var hb = ha + 1u32;
+            while hb < step {
+                if hset_rows[ha] >= hget_rows[hb] && hset_rows[hb] >= hget_rows[ha] { return false; }
+                hb = hb + 1u32;
+            }
+            ha = ha + 1u32;
+        }
     }
 
     // Check probe homes are valid GP/stack homes.
@@ -18569,6 +18629,13 @@ fn x86_try_avx2_int_loops(code: Words, tape: Words, hdr: U32, probes: Words, act
         return 0;
     }
     if x86_try_vec_u32_to_u64x4_prefix_sum(code, tape, hdr, probes, actions, tidx) { return 1; }
+    if x86_try_vec_u64_affine_filter(code, tape, hdr, probes, actions, tidx) { return 1; }
+    if x86_try_vec_u64_sumdiff_extremes(code, tape, hdr, probes, actions, tidx) { return 1; }
+    if x86_try_u32_4byte_radix_hist(code, tape, hdr, probes, actions, tidx) { return 1; }
+    if x86_try_vec_u64x4_toroidal_life(code, tape, hdr, probes, actions, tidx) { return 1; }
+    if x86_try_u64_hi2byte_radix_hist(code, tape, hdr, probes, actions, tidx) { return 1; }
+    if x86_try_vec_u64_b64_enc12_lut(code, tape, hdr, probes, actions, tidx) { return 1; }
+    if x86_try_vec_u64_b64_dec4_lut(code, tape, hdr, probes, actions, tidx) { return 1; }
     if x86_try_vec_u32x4_slp(code, tape, hdr, probes, actions, tidx) { return 1; }
     if x86_try_vec_u64_byte_lut_expand(code, tape, hdr, probes, actions, tidx) { return 1; }
     if x86_try_vec_u64_byte_pair_lut_decode(code, tape, hdr, probes, actions, tidx) { return 1; }
