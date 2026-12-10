@@ -1,0 +1,567 @@
+// Shared single-pass, zero-AST, zero-token-array streaming Dew formatter core.
+// Parameterized over generic byte-source (`Src`), output-sink (`Sink`), and deep-nesting
+// spill (`Ml`) types so both checked wasm32-js (`String` / `Ref<Array<U32>>`) and
+// freestanding native Linux (`Address`) monomorphize the exact same state machine.
+//
+// Host adapters provide 6 small functions in the flat compilation unit:
+//   fn fmt_host_byte(src, at: U32) -> U32
+//   fn fmt_host_ml_set(ml, idx: U32, val: U32) -> Bool
+//   fn fmt_host_ml_get(ml, idx: U32) -> Bool
+//   fn fmt_host_emit_first(sink, src, cur_s: U32, cur_e: U32) -> Bool
+//   fn fmt_host_emit_gap(sink, src, prev_e_cur_s: U64, cur_e: U32, want_nl_sp: U64) -> Bool
+//   fn fmt_host_emit_eof(sink, src, prev_e: U32, limit: U32) -> Bool
+//
+// Packed token kind tags:
+//   0=eof, 1=word(ident/type/builtin), 2=number, 3=string/char/bstr/wstr,
+//   4=comment, 5=directive(#...), 6=punct/op, 7=kw_value, 8=kw_ctrl
+
+fn fmt_is_digit(ch: U32) -> Bool { ch >= 48 && ch <= 57 }
+fn fmt_is_letter(ch: U32) -> Bool { let l = ch | 32u32; (l >= 97 && l <= 122) || ch == 95 }
+fn fmt_is_word(ch: U32) -> Bool { fmt_is_letter(ch) || fmt_is_digit(ch) }
+fn fmt_is_newline(ch: U32) -> Bool { ch == 10 || ch == 13 }
+
+fn fmt_pair_op(a: U32, b: U32) -> Bool {
+    if a == 45 { return b == 62; }
+    if a == 61 { return b == 62 || b == 61; }
+    if a == 33 { return b == 61; }
+    if a == 60 || a == 62 { return b == a || b == 61; }
+    (a == 58 || a == 38 || a == 124 || a == 42) && b == a
+}
+
+fn fmt_pack4(a: U32, b: U32, c: U32, d: U32) -> U32 {
+    a | (b << 8) | (c << 16) | (d << 24)
+}
+
+fn fmt_tok_is_char<S>(src: S, s: U32, e: U32, ch: U32) -> Bool {
+    e - s == 1 && fmt_host_byte(src, s) == ch
+}
+
+fn fmt_eq2<S>(src: S, s: U32, e: U32, a: U32, b: U32) -> Bool {
+    e - s == 2 && fmt_host_byte(src, s) == a && fmt_host_byte(src, s + 1) == b
+}
+
+fn fmt_eq3<S>(src: S, s: U32, e: U32, a: U32, b: U32, c: U32) -> Bool {
+    e - s == 3 && fmt_host_byte(src, s) == a && fmt_host_byte(src, s + 1) == b && fmt_host_byte(src, s + 2) == c
+}
+
+fn fmt_eq4<S>(src: S, s: U32, e: U32, w0: U32) -> Bool {
+    e - s == 4 &&
+        fmt_host_byte(src, s) == (w0 & 255) &&
+        fmt_host_byte(src, s + 1) == ((w0 >> 8) & 255) &&
+        fmt_host_byte(src, s + 2) == ((w0 >> 16) & 255) &&
+        fmt_host_byte(src, s + 3) == ((w0 >> 24) & 255)
+}
+
+fn fmt_eq5<S>(src: S, s: U32, e: U32, w0: U32, w1: U32) -> Bool {
+    e - s == 5 &&
+        fmt_host_byte(src, s) == (w0 & 255) &&
+        fmt_host_byte(src, s + 1) == ((w0 >> 8) & 255) &&
+        fmt_host_byte(src, s + 2) == ((w0 >> 16) & 255) &&
+        fmt_host_byte(src, s + 3) == ((w0 >> 24) & 255) &&
+        fmt_host_byte(src, s + 4) == w1
+}
+
+fn fmt_eq6<S>(src: S, s: U32, e: U32, w0: U32, w1: U32) -> Bool {
+    e - s == 6 &&
+        fmt_host_byte(src, s) == (w0 & 255) &&
+        fmt_host_byte(src, s + 1) == ((w0 >> 8) & 255) &&
+        fmt_host_byte(src, s + 2) == ((w0 >> 16) & 255) &&
+        fmt_host_byte(src, s + 3) == ((w0 >> 24) & 255) &&
+        fmt_host_byte(src, s + 4) == (w1 & 255) &&
+        fmt_host_byte(src, s + 5) == ((w1 >> 8) & 255)
+}
+
+fn fmt_is_value_kw<S>(src: S, s: U32, e: U32) -> Bool {
+    fmt_eq4(src, s, e, fmt_pack4(116, 114, 117, 101)) || // true
+        fmt_eq4(src, s, e, fmt_pack4(110, 117, 108, 108)) || // null
+        fmt_eq5(src, s, e, fmt_pack4(102, 97, 108, 115), 101) || // false
+        fmt_eq6(src, s, e, fmt_pack4(117, 110, 105, 110), 105u32 | (116u32 << 8)) || // uninit
+        fmt_eq6(src, s, e, fmt_pack4(122, 101, 114, 111), 101u32 | (100u32 << 8)) // zeroed
+}
+
+fn fmt_is_keyword<S>(src: S, s: U32, e: U32) -> Bool {
+    let n = e - s;
+    if n < 2 || n > 9 { return false; }
+    if n == 2 {
+        return fmt_eq2(src, s, e, 102, 110) || // fn
+            fmt_eq2(src, s, e, 105, 102) || // if
+            fmt_eq2(src, s, e, 105, 110) || // in
+            fmt_eq2(src, s, e, 105, 115); // is
+    }
+    if n == 3 {
+        return fmt_eq3(src, s, e, 112, 117, 98) || // pub
+            fmt_eq3(src, s, e, 109, 117, 116) || // mut
+            fmt_eq3(src, s, e, 108, 101, 116) || // let
+            fmt_eq3(src, s, e, 118, 97, 114) || // var
+            fmt_eq3(src, s, e, 102, 111, 114) || // for
+            fmt_eq3(src, s, e, 114, 101, 102); // ref
+    }
+    if n == 4 {
+        return fmt_eq4(src, s, e, fmt_pack4(101, 108, 115, 101)) || // else
+            fmt_eq4(src, s, e, fmt_pack4(101, 110, 117, 109)) || // enum
+            fmt_eq4(src, s, e, fmt_pack4(116, 121, 112, 101)) || // type
+            fmt_eq4(src, s, e, fmt_pack4(105, 109, 112, 108)) || // impl
+            fmt_eq4(src, s, e, fmt_pack4(114, 111, 111, 116)); // root
+    }
+    if n == 5 {
+        return fmt_eq5(src, s, e, fmt_pack4(109, 97, 116, 99), 104) || // match
+            fmt_eq5(src, s, e, fmt_pack4(119, 104, 105, 108), 101) || // while
+            fmt_eq5(src, s, e, fmt_pack4(98, 114, 101, 97), 107) || // break
+            fmt_eq5(src, s, e, fmt_pack4(99, 111, 110, 115), 116) || // const
+            fmt_eq5(src, s, e, fmt_pack4(103, 117, 97, 114), 100) || // guard
+            fmt_eq5(src, s, e, fmt_pack4(112, 97, 110, 105), 99); // panic
+    }
+    if n == 6 {
+        return fmt_eq6(src, s, e, fmt_pack4(114, 101, 116, 117), 114u32 | (110u32 << 8)) || // return
+            fmt_eq6(src, s, e, fmt_pack4(115, 116, 114, 117), 99u32 | (116u32 << 8)) || // struct
+            fmt_eq6(src, s, e, fmt_pack4(101, 120, 116, 101), 114u32 | (110u32 << 8)) || // extern
+            fmt_eq6(src, s, e, fmt_pack4(101, 120, 112, 111), 114u32 | (116u32 << 8)) || // export
+            fmt_eq6(src, s, e, fmt_pack4(110, 97, 116, 105), 118u32 | (101u32 << 8)) || // native
+            fmt_eq6(src, s, e, fmt_pack4(114, 101, 99, 111), 114u32 | (100u32 << 8)) || // record
+            fmt_eq6(src, s, e, fmt_pack4(111, 112, 97, 113), 117u32 | (101u32 << 8)) || // opaque
+            fmt_eq6(src, s, e, fmt_pack4(117, 110, 115, 97), 102u32 | (101u32 << 8)) || // unsafe
+            fmt_eq6(src, s, e, fmt_pack4(115, 116, 97, 116), 105u32 | (99u32 << 8)) || // static
+            fmt_eq6(src, s, e, fmt_pack4(105, 109, 112, 111), 114u32 | (116u32 << 8)); // import
+    }
+    if n == 8 {
+        let c0 = fmt_host_byte(src, s);
+        if c0 == 99 && fmt_host_byte(src, s + 1) == 111 && fmt_host_byte(src, s + 2) == 110 &&
+            fmt_host_byte(src, s + 3) == 116 && fmt_host_byte(src, s + 4) == 105 && fmt_host_byte(src, s + 5) == 110 &&
+            fmt_host_byte(src, s + 6) == 117 && fmt_host_byte(src, s + 7) == 101 { return true; }
+        if c0 == 99 && fmt_host_byte(src, s + 1) == 97 && fmt_host_byte(src, s + 2) == 108 &&
+            fmt_host_byte(src, s + 3) == 108 && fmt_host_byte(src, s + 4) == 98 && fmt_host_byte(src, s + 5) == 97 &&
+            fmt_host_byte(src, s + 6) == 99 && fmt_host_byte(src, s + 7) == 107 { return true; }
+        return false;
+    }
+    if n == 9 {
+        return fmt_host_byte(src, s) == 114 && fmt_host_byte(src, s + 1) == 101 && fmt_host_byte(src, s + 2) == 99 &&
+            fmt_host_byte(src, s + 3) == 117 && fmt_host_byte(src, s + 4) == 114 && fmt_host_byte(src, s + 5) == 115 &&
+            fmt_host_byte(src, s + 6) == 105 && fmt_host_byte(src, s + 7) == 118 && fmt_host_byte(src, s + 8) == 101;
+    }
+    false
+}
+
+fn fmt_is_decl_kw<S>(src: S, s: U32, e: U32) -> Bool {
+    fmt_eq2(src, s, e, 102, 110) || // fn
+        fmt_eq4(src, s, e, fmt_pack4(101, 110, 117, 109)) || // enum
+        fmt_eq4(src, s, e, fmt_pack4(116, 121, 112, 101)) || // type
+        fmt_eq4(src, s, e, fmt_pack4(105, 109, 112, 108)) || // impl
+        fmt_eq6(src, s, e, fmt_pack4(115, 116, 114, 117), 99u32 | (116u32 << 8)) || // struct
+        fmt_eq6(src, s, e, fmt_pack4(114, 101, 99, 111), 114u32 | (100u32 << 8)) // record
+}
+
+fn fmt_is_space_before_paren_kw<S>(src: S, s: U32, e: U32) -> Bool {
+    fmt_eq2(src, s, e, 105, 102) || // if
+        fmt_eq2(src, s, e, 105, 110) || // in
+        fmt_eq2(src, s, e, 105, 115) || // is
+        fmt_eq3(src, s, e, 108, 101, 116) || // let
+        fmt_eq3(src, s, e, 118, 97, 114) || // var
+        fmt_eq3(src, s, e, 102, 111, 114) || // for
+        fmt_eq3(src, s, e, 109, 117, 116) || // mut
+        fmt_eq3(src, s, e, 114, 101, 102) || // ref
+        fmt_eq4(src, s, e, fmt_pack4(101, 108, 115, 101)) || // else
+        fmt_eq5(src, s, e, fmt_pack4(119, 104, 105, 108), 101) || // while
+        fmt_eq5(src, s, e, fmt_pack4(109, 97, 116, 99), 104) || // match
+        fmt_eq5(src, s, e, fmt_pack4(98, 114, 101, 97), 107) || // break
+        fmt_eq5(src, s, e, fmt_pack4(103, 117, 97, 114), 100) || // guard
+        fmt_eq6(src, s, e, fmt_pack4(114, 101, 116, 117), 114u32 | (110u32 << 8)) // return
+}
+
+fn fmt_is_type_like_word<S>(src: S, s: U32, e: U32) -> Bool {
+    if e <= s { return false; }
+    let c0 = fmt_host_byte(src, s);
+    c0 >= 65 && c0 <= 90
+}
+
+fn fmt_is_cont_op<S>(src: S, s: U32, e: U32, kind: U32) -> Bool {
+    if kind != 6 { return false; }
+    let n = e - s;
+    let c0 = fmt_host_byte(src, s);
+    if n == 1 {
+        return c0 == 61 || c0 == 43 || c0 == 45 || c0 == 42 || c0 == 47 || c0 == 37 ||
+            c0 == 38 || c0 == 124 || c0 == 94 || c0 == 60 || c0 == 62;
+    }
+    if n == 2 { return !(c0 == 58 && fmt_host_byte(src, s + 1) == 58); }
+    false
+}
+
+// Whether a previous token means a following `-` or `&` is unary rather than binary.
+fn fmt_prev_allows_unary<S>(src: S, ps: U32, pe: U32, pk: U32) -> Bool {
+    if pk == 0 || pk == 8 || pk == 4 { return true; }
+    if pk == 6 {
+        if pe - ps == 1 {
+            let c = fmt_host_byte(src, ps);
+            if c == 41 || c == 93 { return false; }
+            return true;
+        }
+        return true;
+    }
+    false
+}
+
+// Returns u32_pair(end_offset, kind).
+fn fmt_scan_token<S>(src: S, start: U32, limit: U32) -> U64 {
+    if start >= limit { return u32_pair(limit, 0); }
+    let ch = fmt_host_byte(src, start);
+    // Line comment //
+    if ch == 47 && start + 1 < limit && fmt_host_byte(src, start + 1) == 47 {
+        var pos = start + 2;
+        while pos < limit && !fmt_is_newline(fmt_host_byte(src, pos)) { pos = pos + 1; }
+        while pos > start + 2 && (fmt_host_byte(src, pos - 1) == 32 || fmt_host_byte(src, pos - 1) == 9) {
+            pos = pos - 1;
+        }
+        return u32_pair(pos, 4);
+    }
+    // Block comment /* ... */
+    if ch == 47 && start + 1 < limit && fmt_host_byte(src, start + 1) == 42 {
+        var pos = start + 2;
+        while pos + 1 < limit && !(fmt_host_byte(src, pos) == 42 && fmt_host_byte(src, pos + 1) == 47) {
+            pos = pos + 1;
+        }
+        if pos + 1 < limit { pos = pos + 2; } else { pos = limit; }
+        return u32_pair(pos, 4);
+    }
+    // Character literal
+    if ch == 39 {
+        var pos = start + 1;
+        while pos < limit {
+            let c = fmt_host_byte(src, pos);
+            if c == 39 { pos = pos + 1; break; }
+            if fmt_is_newline(c) { break; }
+            if c == 92 {
+                pos = pos + 1;
+                if pos < limit && !fmt_is_newline(fmt_host_byte(src, pos)) { pos = pos + 1; }
+            } else {
+                pos = pos + 1;
+            }
+        }
+        return u32_pair(pos, 3);
+    }
+    // String, byte string, or wide string literal
+    let is_pstr = (ch == 98 || ch == 119) && start + 1 < limit && fmt_host_byte(src, start + 1) == 34;
+    if ch == 34 || is_pstr {
+        var pos = if is_pstr { start + 2 } else { start + 1 };
+        while pos < limit {
+            let c = fmt_host_byte(src, pos);
+            if c == 34 { pos = pos + 1; break; }
+            if fmt_is_newline(c) { break; }
+            if c == 92 {
+                pos = pos + 1;
+                if pos < limit && !fmt_is_newline(fmt_host_byte(src, pos)) { pos = pos + 1; }
+            } else {
+                pos = pos + 1;
+            }
+        }
+        return u32_pair(pos, 3);
+    }
+    // Numeric literal
+    if fmt_is_digit(ch) {
+        var pos = start + 1;
+        if ch == 48 && pos < limit {
+            let p = fmt_host_byte(src, pos) | 32u32;
+            if p == 120 || p == 98 {
+                pos = pos + 1;
+                while pos < limit && fmt_is_word(fmt_host_byte(src, pos)) { pos = pos + 1; }
+                return u32_pair(pos, 2);
+            }
+        }
+        while pos < limit && (fmt_is_digit(fmt_host_byte(src, pos)) || fmt_host_byte(src, pos) == 95) { pos = pos + 1; }
+        if pos + 1 < limit && fmt_host_byte(src, pos) == 46 && fmt_is_digit(fmt_host_byte(src, pos + 1)) {
+            pos = pos + 1;
+            while pos < limit && (fmt_is_digit(fmt_host_byte(src, pos)) || fmt_host_byte(src, pos) == 95) { pos = pos + 1; }
+        }
+        if pos < limit && (fmt_host_byte(src, pos) == 101 || fmt_host_byte(src, pos) == 69) {
+            pos = pos + 1;
+            if pos < limit && (fmt_host_byte(src, pos) == 43 || fmt_host_byte(src, pos) == 45) { pos = pos + 1; }
+        }
+        while pos < limit && fmt_is_word(fmt_host_byte(src, pos)) { pos = pos + 1; }
+        return u32_pair(pos, 2);
+    }
+    // #directive
+    if ch == 35 {
+        var pos = start + 1;
+        while pos < limit && fmt_is_word(fmt_host_byte(src, pos)) { pos = pos + 1; }
+        return u32_pair(pos, 5);
+    }
+    // Identifier / keyword
+    if fmt_is_letter(ch) {
+        var pos = start + 1;
+        while pos < limit && fmt_is_word(fmt_host_byte(src, pos)) { pos = pos + 1; }
+        if fmt_is_value_kw(src, start, pos) { return u32_pair(pos, 7); }
+        if fmt_is_keyword(src, start, pos) { return u32_pair(pos, 8); }
+        return u32_pair(pos, 1);
+    }
+    // Operators and punctuation
+    if ch == 46 && start + 2 < limit && fmt_host_byte(src, start + 1) == 46 && fmt_host_byte(src, start + 2) == 46 {
+        return u32_pair(start + 3, 6);
+    }
+    if start + 1 < limit && fmt_pair_op(ch, fmt_host_byte(src, start + 1)) {
+        return u32_pair(start + 2, 6);
+    }
+    u32_pair(start + 1, 6)
+}
+
+// Check if source[a..b] is already exactly `newlines` (0, 1, or 2) '\n' followed by `spaces` ASCII ' '.
+fn fmt_gap_matches<S>(src: S, a: U32, b: U32, newlines: U32, spaces: U32) -> Bool {
+    if b - a != newlines + spaces { return false; }
+    var i = 0u32;
+    while i < newlines {
+        if fmt_host_byte(src, a + i) != 10 { return false; }
+        i = i + 1;
+    }
+    var j = 0u32;
+    while j < spaces {
+        if fmt_host_byte(src, a + newlines + j) != 32 { return false; }
+        j = j + 1;
+    }
+    true
+}
+
+// Decide single-line spacing (0 or 1 space) between prev_span and cur_span.
+fn fmt_same_line_space<S>(src: S, prev_span: U64, cur_span: U64, kinds_and_flags: U64) -> U32 {
+    let ps = u32_low(prev_span);
+    let pe = u32_high(prev_span);
+    let cs = u32_low(cur_span);
+    let ce = u32_high(cur_span);
+    let pk = u32_low(kinds_and_flags) & 255;
+    let ck = (u32_low(kinds_and_flags) >> 8) & 255;
+    let prev_unary = ((u32_low(kinds_and_flags) >> 16) & 1) != 0;
+    let angle_depth = u32_high(kinds_and_flags) & 65535;
+    let cur_is_generic_open = ((u32_high(kinds_and_flags) >> 16) & 1) != 0;
+    let prev_was_generic_close = ((u32_high(kinds_and_flags) >> 17) & 1) != 0;
+
+    if pk == 0 { return 0; }
+    if ck == 4 { return 1; }
+    if prev_unary { return 0; }
+    if pk == 6 {
+        if fmt_tok_is_char(src, ps, pe, 40) || fmt_tok_is_char(src, ps, pe, 91) ||
+            fmt_tok_is_char(src, ps, pe, 46) || fmt_eq2(src, ps, pe, 58, 58) {
+            return 0;
+        }
+        if angle_depth > 0 && fmt_tok_is_char(src, ps, pe, 60) { return 0; }
+    }
+    if pk == 5 && fmt_tok_is_char(src, cs, ce, 40) { return 0; }
+
+    if ck == 6 {
+        if fmt_tok_is_char(src, cs, ce, 44) || fmt_tok_is_char(src, cs, ce, 59) ||
+            fmt_tok_is_char(src, cs, ce, 58) || fmt_tok_is_char(src, cs, ce, 46) ||
+            fmt_tok_is_char(src, cs, ce, 41) || fmt_tok_is_char(src, cs, ce, 93) ||
+            fmt_eq2(src, cs, ce, 58, 58) {
+            return 0;
+        }
+        if cur_is_generic_open { return 0; }
+        if angle_depth > 0 && (fmt_tok_is_char(src, cs, ce, 62) || fmt_eq2(src, cs, ce, 62, 62)) {
+            return 0;
+        }
+        if fmt_tok_is_char(src, cs, ce, 40) {
+            if pk == 1 || pk == 5 || prev_was_generic_close { return 0; }
+            if pk == 6 && (fmt_tok_is_char(src, ps, pe, 41) || fmt_tok_is_char(src, ps, pe, 93)) { return 0; }
+            if pk == 8 && !fmt_is_space_before_paren_kw(src, ps, pe) { return 0; }
+            return 1;
+        }
+        if fmt_tok_is_char(src, cs, ce, 91) {
+            if pk == 1 || (pk == 6 && (fmt_tok_is_char(src, ps, pe, 41) || fmt_tok_is_char(src, ps, pe, 93))) {
+                return 0;
+            }
+            return 1;
+        }
+        if fmt_tok_is_char(src, cs, ce, 125) {
+            if pk == 6 && fmt_tok_is_char(src, ps, pe, 123) { return 0; }
+            return 1;
+        }
+        if fmt_tok_is_char(src, cs, ce, 123) {
+            if pk == 6 && fmt_eq2(src, ps, pe, 58, 58) { return 0; }
+            return 1;
+        }
+        return 1;
+    }
+    if prev_was_generic_close { return 1; }
+    1
+}
+
+fn fmt_bit64(n: U32) -> U64 { 1u64 << u32_pair(n, 0) }
+fn fmt_test64(mask: U64, n: U32) -> Bool { ((mask >> u32_pair(n, 0)) & 1u64) != 0 }
+
+// Stream `src[0..limit]` through the canonical Dew formatter state machine.
+// Returns: 0 = no tokens emitted (empty/whitespace-only), 1 = formatted, 2 = host OOM/error.
+fn fmt_stream_format<Src, Sink, Ml>(src: Src, sink: Sink, ml: Ml, limit: U32, iw: U32) -> U32 {
+    if limit == 0 { return 0; }
+
+    var ml_lo = 0u64;
+    var ml_hi = 0u64;
+    var nest_depth = 0u32;
+    var indent_level = 0u32;
+    var cont_indent = 0u32;
+    var angle_depth = 0u32;
+
+    var pos = 0u32;
+    var prev_s = 0u32;
+    var prev_e = 0u32;
+    var prev_k = 0u32;
+    var prev_unary = false;
+    var prev_was_generic_close = false;
+    var after_decl_kw = false;
+    var line_cont_op = false;
+    var pending_open_idx = 4294967295u32;
+
+    while pos < limit {
+        var nl_count = 0u32;
+        while pos < limit {
+            let c = fmt_host_byte(src, pos);
+            if c == 32 || c == 9 { pos = pos + 1; }
+            else if c == 13 {
+                pos = pos + 1;
+                if pos < limit && fmt_host_byte(src, pos) == 10 { pos = pos + 1; }
+                nl_count = nl_count + 1;
+            } else if c == 10 {
+                pos = pos + 1;
+                nl_count = nl_count + 1;
+            } else { break; }
+        }
+        if pos >= limit { break; }
+
+        let cur_s = pos;
+        let scanned = fmt_scan_token(src, cur_s, limit);
+        let cur_e = u32_low(scanned);
+        let cur_k = u32_high(scanned);
+        pos = cur_e;
+
+        let cur_is_close_brace = cur_k == 6 && fmt_tok_is_char(src, cur_s, cur_e, 125);
+        let cur_is_close_paren = cur_k == 6 && fmt_tok_is_char(src, cur_s, cur_e, 41);
+        let cur_is_close_brack = cur_k == 6 && fmt_tok_is_char(src, cur_s, cur_e, 93);
+        let cur_is_close = cur_is_close_brace || cur_is_close_paren || cur_is_close_brack;
+        let cur_is_open = cur_k == 6 && (
+            fmt_tok_is_char(src, cur_s, cur_e, 123) ||
+            fmt_tok_is_char(src, cur_s, cur_e, 40) ||
+            fmt_tok_is_char(src, cur_s, cur_e, 91)
+        );
+
+        var cur_is_generic_open = false;
+        if cur_k == 6 && fmt_tok_is_char(src, cur_s, cur_e, 60) {
+            if (prev_k == 6 && fmt_eq2(src, prev_s, prev_e, 58, 58)) ||
+                (prev_k == 1 && (after_decl_kw || fmt_is_type_like_word(src, prev_s, prev_e))) {
+                cur_is_generic_open = true;
+            }
+        }
+
+        if prev_k == 0 {
+            if !fmt_host_emit_first(sink, src, cur_s, cur_e) { return 2; }
+        } else if nl_count > 0 {
+            if pending_open_idx != 4294967295u32 {
+                if pending_open_idx < 64 { ml_lo = ml_lo | fmt_bit64(pending_open_idx); }
+                else if pending_open_idx < 128 { ml_hi = ml_hi | fmt_bit64(pending_open_idx - 64); }
+                else if !fmt_host_ml_set(ml, pending_open_idx, 1) { return 2; }
+                indent_level = indent_level + 1;
+                pending_open_idx = 4294967295u32;
+                cont_indent = 0;
+            } else if line_cont_op || (cur_k == 6 && fmt_tok_is_char(src, cur_s, cur_e, 46)) {
+                if cont_indent == 0 { cont_indent = 1; }
+            } else if prev_k != 4 {
+                cont_indent = 0;
+            }
+            line_cont_op = false;
+
+            var pop_level = 0u32;
+            if cur_is_close && nest_depth > 0 {
+                var peek_pos = cur_s;
+                var d_off = 0u32;
+                while peek_pos < limit && d_off < nest_depth {
+                    let pc = fmt_host_byte(src, peek_pos);
+                    if pc == 32 || pc == 9 { peek_pos = peek_pos + 1; continue; }
+                    if pc == 125 || pc == 41 || pc == 93 {
+                        let idx = nest_depth - 1 - d_off;
+                        let was_ml = if idx < 64 { fmt_test64(ml_lo, idx) }
+                            else if idx < 128 { fmt_test64(ml_hi, idx - 64) }
+                            else { fmt_host_ml_get(ml, idx) };
+                        if was_ml { pop_level = pop_level + 1; }
+                        d_off = d_off + 1;
+                        peek_pos = peek_pos + 1;
+                    } else { break; }
+                }
+                if pop_level > 0 { cont_indent = 0; }
+            }
+            let eff = if indent_level >= pop_level { indent_level - pop_level + cont_indent } else { 0u32 };
+            let want_nl = if nl_count >= 2 { 2u32 } else { 1u32 };
+            let want_sp = eff * iw;
+            if !fmt_host_emit_gap(sink, src, u32_pair(prev_e, cur_s), cur_e, u32_pair(want_nl, want_sp)) {
+                return 2;
+            }
+        } else {
+            let lo_flags = prev_k | (cur_k << 8) | (if prev_unary { 65536u32 } else { 0u32 });
+            let hi_flags = angle_depth |
+                (if cur_is_generic_open { 65536u32 } else { 0u32 }) |
+                (if prev_was_generic_close { 131072u32 } else { 0u32 });
+            let want_sp = fmt_same_line_space(
+                src,
+                u32_pair(prev_s, prev_e),
+                u32_pair(cur_s, cur_e),
+                u32_pair(lo_flags, hi_flags)
+            );
+            if !fmt_host_emit_gap(sink, src, u32_pair(prev_e, cur_s), cur_e, u32_pair(0u32, want_sp)) {
+                return 2;
+            }
+        }
+
+        if cur_is_open {
+            if nest_depth < 64 { ml_lo = ml_lo & (18446744073709551615u64 ^ fmt_bit64(nest_depth)); }
+            else if nest_depth < 128 { ml_hi = ml_hi & (18446744073709551615u64 ^ fmt_bit64(nest_depth - 64)); }
+            else if !fmt_host_ml_set(ml, nest_depth, 0) { return 2; }
+            if pending_open_idx == 4294967295u32 { pending_open_idx = nest_depth; }
+            nest_depth = nest_depth + 1;
+            if fmt_tok_is_char(src, cur_s, cur_e, 123) { cont_indent = 0; }
+        } else if cur_is_close {
+            if nest_depth > 0 {
+                nest_depth = nest_depth - 1;
+                if pending_open_idx == nest_depth {
+                    pending_open_idx = 4294967295u32;
+                } else {
+                    let was_ml = if nest_depth < 64 { fmt_test64(ml_lo, nest_depth) }
+                        else if nest_depth < 128 { fmt_test64(ml_hi, nest_depth - 64) }
+                        else { fmt_host_ml_get(ml, nest_depth) };
+                    if was_ml && indent_level > 0 { indent_level = indent_level - 1; }
+                }
+            }
+            if cur_is_close_brace { cont_indent = 0; }
+        } else if cur_k == 6 && (fmt_tok_is_char(src, cur_s, cur_e, 59) || fmt_tok_is_char(src, cur_s, cur_e, 44)) {
+            cont_indent = 0;
+        }
+
+        prev_was_generic_close = false;
+        if cur_is_generic_open {
+            angle_depth = angle_depth + 1;
+        } else if angle_depth > 0 && cur_k == 6 {
+            if fmt_tok_is_char(src, cur_s, cur_e, 62) {
+                angle_depth = angle_depth - 1;
+                prev_was_generic_close = true;
+            } else if fmt_eq2(src, cur_s, cur_e, 62, 62) {
+                angle_depth = if angle_depth >= 2 { angle_depth - 2 } else { 0u32 };
+                prev_was_generic_close = true;
+            } else if fmt_tok_is_char(src, cur_s, cur_e, 59) || fmt_tok_is_char(src, cur_s, cur_e, 123) {
+                angle_depth = 0;
+            }
+        }
+
+        prev_unary = false;
+        if cur_k == 6 && cur_e - cur_s == 1 {
+            let c = fmt_host_byte(src, cur_s);
+            if c == 33 || c == 126 { prev_unary = true; }
+            else if (c == 45 || c == 38) && (nl_count > 0 || fmt_prev_allows_unary(src, prev_s, prev_e, prev_k)) {
+                prev_unary = true;
+            }
+        }
+
+        if cur_k == 8 && fmt_is_decl_kw(src, cur_s, cur_e) { after_decl_kw = true; }
+        else if cur_k != 1 { after_decl_kw = false; }
+
+        if cur_k != 4 { line_cont_op = fmt_is_cont_op(src, cur_s, cur_e, cur_k); }
+        prev_s = cur_s;
+        prev_e = cur_e;
+        prev_k = cur_k;
+    }
+
+    if prev_k != 0 {
+        if !fmt_host_emit_eof(sink, src, prev_e, limit) { return 2; }
+        return 1;
+    }
+    0
+}

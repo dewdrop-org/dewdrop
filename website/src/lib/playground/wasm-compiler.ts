@@ -3,6 +3,8 @@
  * for `dew-language.mjs` / `dew-language.wasm`.
  */
 
+import { applyFormatPlan as applyFormatPlanResult } from '../../../../editors/vscode/server/dew-metadata.mjs';
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
 
@@ -140,6 +142,13 @@ export interface DewLanguageEngine {
     file_starts: readonly number[],
     file_ends: readonly number[],
     span: { file_idx: number; line: number; col: number },
+  ): number[];
+  file_signature_hash?(source: string | null): bigint;
+  query_file_bundle?(
+    source: string | null,
+    file_starts: readonly number[],
+    file_ends: readonly number[],
+    file_idx: number,
   ): number[];
 }
 
@@ -417,46 +426,7 @@ export async function compileInBrowser(options: {
 }
 
 export function applyFormatPlan(sourceText: string, ops: Uint32Array | number[]): string {
-  const sourceBytes = encoder.encode(sourceText);
-  if (ops.length === 0) return '';
-  if (ops.length === 2 && ops[0] === 0 && ops[1] === sourceBytes.length) return sourceText;
-
-  let total = 0;
-  for (let i = 0; i + 1 < ops.length; i += 2) {
-    const a = ops[i] >>> 0;
-    const b = ops[i + 1] >>> 0;
-    if (a < 0x80000000) {
-      total += b - a;
-    } else {
-      const spaces = a & 0x7fffffff;
-      total += (b === 10 ? 1 : b === 20 ? 2 : 0) + spaces;
-    }
-  }
-  const out = new Uint8Array(total);
-  let dst = 0;
-  for (let i = 0; i + 1 < ops.length; i += 2) {
-    const a = ops[i] >>> 0;
-    const b = ops[i + 1] >>> 0;
-    if (a < 0x80000000) {
-      if (b > a) {
-        out.set(sourceBytes.subarray(a, b), dst);
-        dst += b - a;
-      }
-    } else {
-      const spaces = a & 0x7fffffff;
-      if (b === 10) {
-        out[dst++] = 10;
-      } else if (b === 20) {
-        out[dst++] = 10;
-        out[dst++] = 10;
-      }
-      if (spaces > 0) {
-        out.fill(32, dst, dst + spaces);
-        dst += spaces;
-      }
-    }
-  }
-  return decoder.decode(out);
+  return applyFormatPlanResult(sourceText, ops).text;
 }
 
 export async function loadLanguageEngine(): Promise<DewLanguageEngine> {
