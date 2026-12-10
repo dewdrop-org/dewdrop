@@ -4627,6 +4627,9 @@ recursive fn x86_known_idx_simple_rec(tape: Words, idx_in: U32, budget: U32) -> 
         let s = unalias(tape, tape[idx + 1]);
         if s >= 7 && tape[s + 6] == TY_U8 { return 255; }
     }
+    if op == 136 && (x86_ctz64_info(tape, idx) != 0 || x86_popcnt64_info(tape, idx) != 0) {
+        return 64;
+    }
     if budget == 0 { return U32_MAX; }
     if op == OP_U32_LOW {
         let m64 = x86_known_u64_max(tape, tape[idx + 1], budget - 1);
@@ -4795,6 +4798,45 @@ fn x86_lguard_max_u32_direct(tape: Words, bnd: U32, lguards: Words, at_row: U32)
 fn x86_lguard_max_u32(tape: Words, bnd: U32, lguards: Words, at_row: U32) -> U32 {
     if bnd < 7 { return U32_MAX; }
     var best = x86_lguard_max_u32_direct(tape, bnd, lguards, at_row);
+    // Transitive bounds through dominating non-constant guards (up to 2 hops, e.g. i < full <= seg_len <= 32736).
+    var gi = 0u32;
+    while gi < lguards.length {
+        let lbr = lguards[gi] & 1048575u32;
+        let sub_m = (lguards[gi] >> 20) & 1023u32;
+        let incl = (lguards[gi] & U32_SIGN_BIT) != 0;
+        if at_row > lbr && at_row < lguards[gi + 1] && lguards[gi + 2] == bnd {
+            let gbnd = lguards[gi + 3];
+            if gbnd >= 7 && gbnd != bnd && tape[gbnd] != OP_CONST {
+                var gm = x86_lguard_max_u32_direct(tape, gbnd, lguards, at_row);
+                if gm == U32_MAX {
+                    var gj = 0u32;
+                    while gj < lguards.length {
+                        let jbr = lguards[gj] & 1048575u32;
+                        let jsub = (lguards[gj] >> 20) & 1023u32;
+                        let jincl = (lguards[gj] & U32_SIGN_BIT) != 0;
+                        if at_row > jbr && at_row < lguards[gj + 1] && lguards[gj + 2] == gbnd {
+                            let jbnd = lguards[gj + 3];
+                            if jbnd >= 7 && jbnd != gbnd && jbnd != bnd && tape[jbnd] != OP_CONST {
+                                let jm = x86_lguard_max_u32_direct(tape, jbnd, lguards, at_row);
+                                if jm > 0 && jm < U32_MAX {
+                                    var jup = if jincl { jm } else { jm - 1 };
+                                    if jsub != 0 { jup = if jup >= jsub { jup - jsub } else { 0u32 }; }
+                                    if jup < gm { gm = jup; }
+                                }
+                            }
+                        }
+                        gj = gj + 4;
+                    }
+                }
+                if gm > 0 && gm < U32_MAX {
+                    var up = if incl { gm } else { gm - 1 };
+                    if sub_m != 0 { up = if up >= sub_m { up - sub_m } else { 0u32 }; }
+                    if up < best { best = up; }
+                }
+            }
+        }
+        gi = gi + 4;
+    }
     if tape[bnd] == 116 {
         let sr = unalias(tape, tape[bnd + 2]);
         if tape[sr] == 0 {
@@ -5289,12 +5331,58 @@ fn x86_known_idx_guard(tape: Words, idx: U32, lguards: Words, klens: Words, at_r
                         let up = if incl { k - c_add } else { k - c_add - 1 };
                         if up < best { best = up; }
                     }
+                } else if v3 && tape[gidx] == OP_I32_SUB && sub_m == 0 {
+                    // Unsigned offset range check: `(idx - a) <=u k_eff` with `a + k_eff < 2^32` proves `a <= idx <= a + k_eff`.
+                    let gl = unalias(tape, tape[gidx + 1]);
+                    let gr = unalias(tape, tape[gidx + 2]);
+                    if gl == idx && tape[gr] == OP_CONST {
+                        let a64 = constant_bits_at(tape, gr);
+                        let k_eff = if incl { k } else { k - 1 };
+                        if a64 <= 1073741824u64 && u32_pair(k_eff, 0) <= 1073741824u64 {
+                            let up = u32_low(a64) + k_eff;
+                            if up < best { best = up; }
+                        }
+                    }
                 }
             }
         }
         gi = gi + 4;
     }
     best
+}
+
+recursive fn x86_shrinking_self_phi(tape: Words, s: U32, phi: U32, scan: U32, lim: U32) -> Bool {
+    if s == phi { return true; }
+    if lim == 0 || s < 7 { return false; }
+    let sop = tape[s];
+    if sop == OP_I32_SHR_U {
+        return x86_shrinking_self_phi(tape, unalias(tape, tape[s + 1]), phi, scan, lim - 1);
+    }
+    if sop == OP_I32_AND {
+        return x86_shrinking_self_phi(tape, unalias(tape, tape[s + 1]), phi, scan, lim - 1) ||
+            x86_shrinking_self_phi(tape, unalias(tape, tape[s + 2]), phi, scan, lim - 1);
+    }
+    if sop == OP_I32_SUB {
+        let sl = unalias(tape, tape[s + 1]);
+        let sr = unalias(tape, tape[s + 2]);
+        if sl == phi && tape[sr] == OP_CONST {
+            let cv = constant_bits_at(tape, sr);
+            if cv >= 1u64 && cv <= 1024u64 && x86_branch_proves_ge_u32(tape, scan, phi, cv) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn x86_select_is_umin(tape: Words, cond: U32, tv: U32, fv: U32) -> Bool {
+    if cond < 7 || cond >= tape.length { return false; }
+    let cop = tape[cond];
+    if cop != OP_I32_GT_U && cop != OP_I32_GE_U && cop != OP_I32_LT_U && cop != OP_I32_LE_U { return false; }
+    let cl = unalias(tape, tape[cond + 1]);
+    let cr = unalias(tape, tape[cond + 2]);
+    if (cop == OP_I32_GT_U || cop == OP_I32_GE_U) && cl == fv && cr == tv { return true; }
+    (cop == OP_I32_LT_U || cop == OP_I32_LE_U) && cl == tv && cr == fv
 }
 
 fn x86_known_idx_phi_once(tape: Words, idx: U32, lguards: Words, klens: Words) -> U32 {
@@ -5311,17 +5399,37 @@ fn x86_known_idx_phi_once(tape: Words, idx: U32, lguards: Words, klens: Words) -
             while smv != 0 {
                 if tape[smv + 6] == idx {
                     let s = unalias(tape, tape[smv + 1]);
-                    if s != idx {
+                    if !x86_shrinking_self_phi(tape, s, idx, scan, 3) {
                         var sm = x86_known_idx_guard(tape, s, lguards, klens, scan | U32_SIGN_BIT);
                         if sm == U32_MAX && tape[s] == 24 {
                             let ye = tape[s + 1];
                             let ne = tape[s + 2];
-                            if ye >= 7 && ne >= 7 && tape[ye] == 23 && tape[ne] == 23 {
+                            if ye >= 7 && tape[ye] == OP_SELECT {
+                                let sl = unalias(tape, tape[ye + 1]);
+                                let sr = unalias(tape, tape[ye + 2]);
+                                let lm = if x86_shrinking_self_phi(tape, sl, idx, ye, 3) { 0u32 } else { x86_known_idx_guard(tape, sl, lguards, klens, ye | U32_SIGN_BIT) };
+                                let rm = if x86_shrinking_self_phi(tape, sr, idx, ye, 3) { 0u32 } else { x86_known_idx_guard(tape, sr, lguards, klens, ye | U32_SIGN_BIT) };
+                                if x86_select_is_umin(tape, unalias(tape, tape[ye + 6]), sl, sr) {
+                                    sm = if lm < rm { lm } else { rm };
+                                } else {
+                                    sm = if lm > rm { lm } else { rm };
+                                }
+                            } else if ye >= 7 && ne >= 7 && tape[ye] == 23 && tape[ne] == 23 {
                                 let yv = unalias(tape, tape[ye + 1]);
                                 let nv = unalias(tape, tape[ne + 1]);
-                                let ym = if yv == idx { 0u32 } else { x86_known_idx_guard(tape, yv, lguards, klens, ye | U32_SIGN_BIT) };
-                                let nm = if nv == idx { 0u32 } else { x86_known_idx_guard(tape, nv, lguards, klens, ne | U32_SIGN_BIT) };
+                                let ym = if x86_shrinking_self_phi(tape, yv, idx, ye, 3) { 0u32 } else { x86_known_idx_guard(tape, yv, lguards, klens, ye | U32_SIGN_BIT) };
+                                let nm = if x86_shrinking_self_phi(tape, nv, idx, ne, 3) { 0u32 } else { x86_known_idx_guard(tape, nv, lguards, klens, ne | U32_SIGN_BIT) };
                                 sm = if ym > nm { ym } else { nm };
+                            }
+                        } else if sm == U32_MAX && tape[s] == OP_SELECT {
+                            let sl = unalias(tape, tape[s + 1]);
+                            let sr = unalias(tape, tape[s + 2]);
+                            let lm = if x86_shrinking_self_phi(tape, sl, idx, s, 3) { 0u32 } else { x86_known_idx_guard(tape, sl, lguards, klens, s | U32_SIGN_BIT) };
+                            let rm = if x86_shrinking_self_phi(tape, sr, idx, s, 3) { 0u32 } else { x86_known_idx_guard(tape, sr, lguards, klens, s | U32_SIGN_BIT) };
+                            if x86_select_is_umin(tape, unalias(tape, tape[s + 6]), sl, sr) {
+                                sm = if lm < rm { lm } else { rm };
+                            } else {
+                                sm = if lm > rm { lm } else { rm };
                             }
                         }
                         if sm == U32_MAX { all_ok = false; break; }
@@ -5335,9 +5443,13 @@ fn x86_known_idx_phi_once(tape: Words, idx: U32, lguards: Words, klens: Words) -
         } else if tape[scan] == OP_SELECT && tape[scan + 3] == idx {
             let sl = unalias(tape, tape[scan + 1]);
             let sr = unalias(tape, tape[scan + 2]);
-            let lm = if sl == idx { 0u32 } else { x86_known_idx_guard(tape, sl, lguards, klens, scan | U32_SIGN_BIT) };
-            let rm = if sr == idx { 0u32 } else { x86_known_idx_guard(tape, sr, lguards, klens, scan | U32_SIGN_BIT) };
-            let sm = if lm > rm { lm } else { rm };
+            let lm = if x86_shrinking_self_phi(tape, sl, idx, scan, 3) { 0u32 } else { x86_known_idx_guard(tape, sl, lguards, klens, scan | U32_SIGN_BIT) };
+            let rm = if x86_shrinking_self_phi(tape, sr, idx, scan, 3) { 0u32 } else { x86_known_idx_guard(tape, sr, lguards, klens, scan | U32_SIGN_BIT) };
+            let sm = if x86_select_is_umin(tape, unalias(tape, tape[scan + 6]), sl, sr) {
+                if lm < rm { lm } else { rm }
+            } else {
+                if lm > rm { lm } else { rm }
+            };
             if sm == U32_MAX { all_ok = false; break; }
             if sm > phi_max { phi_max = sm; }
             edge_cnt = edge_cnt + 1;
@@ -5361,17 +5473,41 @@ fn x86_known_idx_phi(tape: Words, idx: U32, lguards: Words, klens: Words) -> U32
             while smv != 0 {
                 if tape[smv + 6] == idx {
                     let s = unalias(tape, tape[smv + 1]);
-                    if s != idx {
+                    if !x86_shrinking_self_phi(tape, s, idx, scan, 3) {
                         var sm = x86_known_idx_guard(tape, s, lguards, klens, scan | U32_SIGN_BIT);
                         if sm == U32_MAX && tape[s] == 24 {
                             let ye = tape[s + 1];
                             let ne = tape[s + 2];
-                            if ye >= 7 && ne >= 7 && tape[ye] == 23 && tape[ne] == 23 {
+                            if ye >= 7 && tape[ye] == OP_SELECT {
+                                let sl = unalias(tape, tape[ye + 1]);
+                                let sr = unalias(tape, tape[ye + 2]);
+                                var lm = if x86_shrinking_self_phi(tape, sl, idx, ye, 3) { 0u32 } else { x86_known_idx_guard(tape, sl, lguards, klens, ye | U32_SIGN_BIT) };
+                                if lm == U32_MAX && tape[sl] == 38 && sl < idx { lm = x86_known_idx_phi_once(tape, sl, lguards, klens); }
+                                var rm = if x86_shrinking_self_phi(tape, sr, idx, ye, 3) { 0u32 } else { x86_known_idx_guard(tape, sr, lguards, klens, ye | U32_SIGN_BIT) };
+                                if rm == U32_MAX && tape[sr] == 38 && sr < idx { rm = x86_known_idx_phi_once(tape, sr, lguards, klens); }
+                                if x86_select_is_umin(tape, unalias(tape, tape[ye + 6]), sl, sr) {
+                                    sm = if lm < rm { lm } else { rm };
+                                } else {
+                                    sm = if lm > rm { lm } else { rm };
+                                }
+                            } else if ye >= 7 && ne >= 7 && tape[ye] == 23 && tape[ne] == 23 {
                                 let yv = unalias(tape, tape[ye + 1]);
                                 let nv = unalias(tape, tape[ne + 1]);
-                                let ym = if yv == idx { 0u32 } else { x86_known_idx_guard(tape, yv, lguards, klens, ye | U32_SIGN_BIT) };
-                                let nm = if nv == idx { 0u32 } else { x86_known_idx_guard(tape, nv, lguards, klens, ne | U32_SIGN_BIT) };
+                                let ym = if x86_shrinking_self_phi(tape, yv, idx, ye, 3) { 0u32 } else { x86_known_idx_guard(tape, yv, lguards, klens, ye | U32_SIGN_BIT) };
+                                let nm = if x86_shrinking_self_phi(tape, nv, idx, ne, 3) { 0u32 } else { x86_known_idx_guard(tape, nv, lguards, klens, ne | U32_SIGN_BIT) };
                                 sm = if ym > nm { ym } else { nm };
+                            }
+                        } else if sm == U32_MAX && tape[s] == OP_SELECT {
+                            let sl = unalias(tape, tape[s + 1]);
+                            let sr = unalias(tape, tape[s + 2]);
+                            var lm = if x86_shrinking_self_phi(tape, sl, idx, s, 3) { 0u32 } else { x86_known_idx_guard(tape, sl, lguards, klens, s | U32_SIGN_BIT) };
+                            if lm == U32_MAX && tape[sl] == 38 && sl < idx { lm = x86_known_idx_phi_once(tape, sl, lguards, klens); }
+                            var rm = if x86_shrinking_self_phi(tape, sr, idx, s, 3) { 0u32 } else { x86_known_idx_guard(tape, sr, lguards, klens, s | U32_SIGN_BIT) };
+                            if rm == U32_MAX && tape[sr] == 38 && sr < idx { rm = x86_known_idx_phi_once(tape, sr, lguards, klens); }
+                            if x86_select_is_umin(tape, unalias(tape, tape[s + 6]), sl, sr) {
+                                sm = if lm < rm { lm } else { rm };
+                            } else {
+                                sm = if lm > rm { lm } else { rm };
                             }
                         } else if sm == U32_MAX && tape[s] == 38 && s < idx {
                             sm = x86_known_idx_phi_once(tape, s, lguards, klens);
@@ -5387,11 +5523,15 @@ fn x86_known_idx_phi(tape: Words, idx: U32, lguards: Words, klens: Words) -> U32
         } else if tape[scan] == OP_SELECT && tape[scan + 3] == idx {
             let sl = unalias(tape, tape[scan + 1]);
             let sr = unalias(tape, tape[scan + 2]);
-            var lm = if sl == idx { 0u32 } else { x86_known_idx_guard(tape, sl, lguards, klens, scan | U32_SIGN_BIT) };
+            var lm = if x86_shrinking_self_phi(tape, sl, idx, scan, 3) { 0u32 } else { x86_known_idx_guard(tape, sl, lguards, klens, scan | U32_SIGN_BIT) };
             if lm == U32_MAX && tape[sl] == 38 && sl < idx { lm = x86_known_idx_phi_once(tape, sl, lguards, klens); }
-            var rm = if sr == idx { 0u32 } else { x86_known_idx_guard(tape, sr, lguards, klens, scan | U32_SIGN_BIT) };
+            var rm = if x86_shrinking_self_phi(tape, sr, idx, scan, 3) { 0u32 } else { x86_known_idx_guard(tape, sr, lguards, klens, scan | U32_SIGN_BIT) };
             if rm == U32_MAX && tape[sr] == 38 && sr < idx { rm = x86_known_idx_phi_once(tape, sr, lguards, klens); }
-            let sm = if lm > rm { lm } else { rm };
+            let sm = if x86_select_is_umin(tape, unalias(tape, tape[scan + 6]), sl, sr) {
+                if lm < rm { lm } else { rm }
+            } else {
+                if lm > rm { lm } else { rm }
+            };
             if sm == U32_MAX { all_ok = false; break; }
             if sm > phi_max { phi_max = sm; }
             edge_cnt = edge_cnt + 1;
@@ -5431,7 +5571,20 @@ fn x86_known_idx_leaf(tape: Words, idx: U32, lguards: Words, klens: Words, at_ro
     if v3 && tape[idx] == 24 {
         let y_edge = tape[idx + 1];
         let n_edge = tape[idx + 2];
-        if y_edge >= 7 && n_edge >= 7 && tape[y_edge] == 23 && tape[n_edge] == 23 {
+        if y_edge >= 7 && tape[y_edge] == OP_SELECT {
+            let sl = unalias(tape, tape[y_edge + 1]);
+            let sr = unalias(tape, tape[y_edge + 2]);
+            var lm = x86_known_idx_guard(tape, sl, lguards, klens, y_edge | U32_SIGN_BIT);
+            if lm == U32_MAX && tape[sl] == 38 { lm = x86_known_idx_phi(tape, sl, lguards, klens); }
+            var rm = x86_known_idx_guard(tape, sr, lguards, klens, y_edge | U32_SIGN_BIT);
+            if rm == U32_MAX && tape[sr] == 38 { rm = x86_known_idx_phi(tape, sr, lguards, klens); }
+            let jm = if x86_select_is_umin(tape, unalias(tape, tape[y_edge + 6]), sl, sr) {
+                if lm < rm { lm } else { rm }
+            } else {
+                if lm > rm { lm } else { rm }
+            };
+            if jm < best { best = jm; }
+        } else if y_edge >= 7 && n_edge >= 7 && tape[y_edge] == 23 && tape[n_edge] == 23 {
             let yv = unalias(tape, tape[y_edge + 1]);
             let nv = unalias(tape, tape[n_edge + 1]);
             var ym = x86_known_idx_guard(tape, yv, lguards, klens, y_edge | U32_SIGN_BIT);
@@ -5449,7 +5602,11 @@ fn x86_known_idx_leaf(tape: Words, idx: U32, lguards: Words, klens: Words, at_ro
         if lm == U32_MAX && tape[sl] == 38 { lm = x86_known_idx_phi(tape, sl, lguards, klens); }
         var rm = x86_known_idx_guard(tape, sr, lguards, klens, at_row_in);
         if rm == U32_MAX && tape[sr] == 38 { rm = x86_known_idx_phi(tape, sr, lguards, klens); }
-        let sm = if lm > rm { lm } else { rm };
+        let sm = if x86_select_is_umin(tape, unalias(tape, tape[idx + 6]), sl, sr) {
+            if lm < rm { lm } else { rm }
+        } else {
+            if lm > rm { lm } else { rm }
+        };
         if sm < best { best = sm; }
     }
     if v3 && tape[idx] == 38 {
@@ -7675,7 +7832,11 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                 let a1 = tape[tape[r + 2] + 2];
                 let idx = unalias(tape, tape[a1 + 1]);
                 if klens.length != 0 {
-                    let imax = x86_known_idx_max(tape, idx, lguards, klens, r | (if v3 { U32_SIGN_BIT } else { 0u32 }));
+                    let imax = if v3 {
+                        x86_known_idx_max_v3(tape, idx, lguards, klens, r | U32_SIGN_BIT)
+                    } else {
+                        x86_known_idx_max(tape, idx, lguards, klens, r)
+                    };
                     if imax < U32_MAX - span_m1 {
                         let h = unalias(tape, probes[pi + 1]);
                         let h64 = h | U32_SIGN_BIT;
@@ -7695,57 +7856,92 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                     let base_idx = u32_low(peeled);
                     let off_c = u32_high(peeled);
                     let need_margin = off_c + span_m1;
+                    // Also allow relational `base + var + off_c` where `ub(var) <= 1024`.
+                    var base_idx2 = 0u32;
+                    var need_margin2 = U32_MAX;
+                    if base_idx >= 7 && tape[base_idx] == OP_I32_ADD {
+                        let al_p = unalias(tape, tape[base_idx + 1]);
+                        let ar_p = unalias(tape, tape[base_idx + 2]);
+                        let mr_p = x86_known_idx_max_v3(tape, ar_p, lguards, klens, r | U32_SIGN_BIT);
+                        if mr_p <= 1024u32 {
+                            base_idx2 = al_p; need_margin2 = need_margin + mr_p;
+                        } else {
+                            let ml_p = x86_known_idx_max_v3(tape, al_p, lguards, klens, r | U32_SIGN_BIT);
+                            if ml_p <= 1024u32 { base_idx2 = ar_p; need_margin2 = need_margin + ml_p; }
+                        }
+                    }
                     var gi = 0u32;
                     while gi < lguards.length {
                         let lbr = lguards[gi] & 1048575u32;
                         let sub_m = (lguards[gi] >> 20) & 1023u32;
                         let incl = (lguards[gi] & U32_SIGN_BIT) != 0;
-                        if r > lbr && r < lguards[gi + 1] && lguards[gi + 2] == base_idx {
-                            let gbnd = lguards[gi + 3];
-                            var extra = x86_byte_len_minus(tape, module, u32_pair(gbnd, r), probes, u32_pair(pi, last_shrink), klens);
-                            if extra == U32_MAX {
-                                var gj = 0u32;
-                                while gj < lguards.length {
-                                    let jbr = lguards[gj] & 1048575u32;
-                                    if r > jbr && r < lguards[gj + 1] && lguards[gj + 2] == gbnd {
-                                        let jbnd = lguards[gj + 3];
-                                        var m = x86_byte_len_minus(tape, module, u32_pair(jbnd, r), probes, u32_pair(pi, last_shrink), klens);
-                                        if m == U32_MAX && jbnd >= 7 && tape[jbnd] == 107 {
-                                            let bl = unalias(tape, tape[jbnd + 1]);
-                                            let br_c = unalias(tape, tape[jbnd + 2]);
-                                            if tape[br_c] == 0 && constant_bits_at(tape, br_c) >= 1u64 && constant_bits_at(tape, br_c) <= 1024u64 &&
-                                                x86_is_arr_byte_len(tape, module, bl, probes, u32_pair(pi, last_shrink)) {
-                                                let min_c = constant_bits_at(tape, br_c);
-                                                var ge_ok = x86_branch_proves_ge_u32(tape, jbnd, bl, min_c);
-                                                if !ge_ok {
-                                                    var gk = 0u32;
-                                                    while gk < lguards.length {
-                                                        let kbr = lguards[gk] & 1048575u32;
-                                                        let kincl = (lguards[gk] & U32_SIGN_BIT) != 0;
-                                                        if r > kbr && r < lguards[gk + 1] && lguards[gk + 3] == bl &&
-                                                            lguards[gk + 2] >= 7 && tape[lguards[gk + 2]] == 0 {
-                                                            let kv = constant_bits_at(tape, lguards[gk + 2]);
-                                                            if (kincl && kv >= min_c) || (!kincl && kv + 1u64 >= min_c) {
-                                                                ge_ok = true; break;
-                                                            }
-                                                        }
-                                                        gk = gk + 4;
-                                                    }
-                                                }
-                                                if ge_ok { m = u32_low(min_c); }
-                                            }
-                                        }
-                                        if m < U32_MAX { extra = m; break; }
-                                    }
-                                    gj = gj + 4;
+                        if r > lbr && r < lguards[gi + 1] {
+                            let gidx = lguards[gi + 2];
+                            var gbase = gidx;
+                            var gadd = sub_m;
+                            if tape[gidx] == OP_I32_ADD {
+                                let gl = unalias(tape, tape[gidx + 1]);
+                                let gr = unalias(tape, tape[gidx + 2]);
+                                if tape[gr] == OP_CONST && constant_bits_at(tape, gr) <= 1024u64 &&
+                                    (x86_safe_step_phi_with_guard(tape, u32_pair(gl, lguards[gi + 1]), lguards[gi + 3], lguards, klens) ||
+                                     x86_known_idx_wrapfree(tape, gl) < U32_MAX - u32_low(constant_bits_at(tape, gr))) {
+                                    gbase = gl; gadd = u32_low(constant_bits_at(tape, gr));
+                                } else if tape[gl] == OP_CONST && constant_bits_at(tape, gl) <= 1024u64 &&
+                                    (x86_safe_step_phi_with_guard(tape, u32_pair(gr, lguards[gi + 1]), lguards[gi + 3], lguards, klens) ||
+                                     x86_known_idx_wrapfree(tape, gr) < U32_MAX - u32_low(constant_bits_at(tape, gl))) {
+                                    gbase = gr; gadd = u32_low(constant_bits_at(tape, gl));
                                 }
                             }
-                            if extra < U32_MAX {
-                                let total_m = sub_m + extra;
-                                let avail_m = if incl { if total_m >= 1 { total_m - 1 } else { 0u32 } } else { total_m };
-                                if (!incl || total_m >= 1) && avail_m >= need_margin {
-                                    proven = true;
-                                    break;
+                            let eff_need = if gbase == base_idx { need_margin }
+                                else if base_idx2 != 0 && gbase == base_idx2 { need_margin2 }
+                                else { U32_MAX };
+                            if eff_need < U32_MAX {
+                                let gbnd = lguards[gi + 3];
+                                var extra = x86_byte_len_minus(tape, module, u32_pair(gbnd, r), probes, u32_pair(pi, last_shrink), klens);
+                                if extra == U32_MAX {
+                                    var gj = 0u32;
+                                    while gj < lguards.length {
+                                        let jbr = lguards[gj] & 1048575u32;
+                                        if r > jbr && r < lguards[gj + 1] && lguards[gj + 2] == gbnd {
+                                            let jbnd = lguards[gj + 3];
+                                            var m = x86_byte_len_minus(tape, module, u32_pair(jbnd, r), probes, u32_pair(pi, last_shrink), klens);
+                                            if m == U32_MAX && jbnd >= 7 && tape[jbnd] == 107 {
+                                                let bl = unalias(tape, tape[jbnd + 1]);
+                                                let br_c = unalias(tape, tape[jbnd + 2]);
+                                                if tape[br_c] == 0 && constant_bits_at(tape, br_c) >= 1u64 && constant_bits_at(tape, br_c) <= 1024u64 &&
+                                                    x86_is_arr_byte_len(tape, module, bl, probes, u32_pair(pi, last_shrink)) {
+                                                    let min_c = constant_bits_at(tape, br_c);
+                                                    var ge_ok = x86_branch_proves_ge_u32(tape, jbnd, bl, min_c);
+                                                    if !ge_ok {
+                                                        var gk = 0u32;
+                                                        while gk < lguards.length {
+                                                            let kbr = lguards[gk] & 1048575u32;
+                                                            let kincl = (lguards[gk] & U32_SIGN_BIT) != 0;
+                                                            if r > kbr && r < lguards[gk + 1] && lguards[gk + 3] == bl &&
+                                                                lguards[gk + 2] >= 7 && tape[lguards[gk + 2]] == 0 {
+                                                                let kv = constant_bits_at(tape, lguards[gk + 2]);
+                                                                if (kincl && kv >= min_c) || (!kincl && kv + 1u64 >= min_c) {
+                                                                    ge_ok = true; break;
+                                                                }
+                                                            }
+                                                            gk = gk + 4;
+                                                        }
+                                                    }
+                                                    if ge_ok { m = u32_low(min_c); }
+                                                }
+                                            }
+                                            if m < U32_MAX { extra = m; break; }
+                                        }
+                                        gj = gj + 4;
+                                    }
+                                }
+                                if extra < U32_MAX {
+                                    let total_m = gadd + extra;
+                                    let avail_m = if incl { if total_m >= 1 { total_m - 1 } else { 0u32 } } else { total_m };
+                                    if (!incl || total_m >= 1) && avail_m >= eff_need {
+                                        proven = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -7909,6 +8105,19 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                                             match_kind = 1;
                                         } else if joff <= idx_off { match_kind = 2; }
                                         else if joff <= 1023 { match_kind = 3; }
+                                    } else if v3 && tape[idx] == OP_I32_SUB && tape[jidx] == OP_I32_SUB {
+                                        // Check subsumption: `k - c2 < len` subsumed by `k - c1 < len` when `c2 > c1` and `k >= c2`.
+                                        let il_s = unalias(tape, tape[idx + 1]);
+                                        let ir_s = unalias(tape, tape[idx + 2]);
+                                        let jl_s = unalias(tape, tape[jidx + 1]);
+                                        let jr_s = unalias(tape, tape[jidx + 2]);
+                                        if il_s == jl_s && tape[ir_s] == OP_CONST && tape[jr_s] == OP_CONST {
+                                            let c2_s = constant_bits_at(tape, ir_s);
+                                            let c1_s = constant_bits_at(tape, jr_s);
+                                            if c2_s > c1_s && c2_s <= 1024u64 && x86_branch_proves_ge_u32(tape, r, il_s, c2_s) {
+                                                match_kind = 1;
+                                            }
+                                        }
                                     }
                                 }
                                 if match_kind != 0 && (!has_dom ||
@@ -8016,6 +8225,19 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                             if x86_is_bool01_node(tape, ir) { base_idx = il; off_c = 1u32; }
                             else if x86_is_bool01_node(tape, il) { base_idx = ir; off_c = 1u32; }
                         }
+                        var base_idx2 = 0u32;
+                        var off_c2 = U32_MAX;
+                        if v3 && base_idx >= 7 && tape[base_idx] == OP_I32_ADD {
+                            let al_s = unalias(tape, tape[base_idx + 1]);
+                            let ar_s = unalias(tape, tape[base_idx + 2]);
+                            let mr_s = x86_known_idx_max_v3(tape, ar_s, lguards, klens, r | U32_SIGN_BIT);
+                            if mr_s <= 1024u32 {
+                                base_idx2 = al_s; off_c2 = off_c + mr_s;
+                            } else {
+                                let ml_s = x86_known_idx_max_v3(tape, al_s, lguards, klens, r | U32_SIGN_BIT);
+                                if ml_s <= 1024u32 { base_idx2 = ar_s; off_c2 = off_c + ml_s; }
+                            }
+                        }
                         var gi = 0u32;
                         while gi < lguards.length {
                             let lbr = lguards[gi] & 1048575u32;
@@ -8029,14 +8251,18 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                                     let gl = unalias(tape, tape[gidx + 1]);
                                     let gr = unalias(tape, tape[gidx + 2]);
                                     if tape[gr] == 0 && constant_bits_at(tape, gr) <= 1024 &&
-                                        x86_safe_step_phi_with_guard(tape, u32_pair(gl, lguards[gi + 1]), lguards[gi + 3], lguards, klens) {
+                                        (x86_safe_step_phi_with_guard(tape, u32_pair(gl, lguards[gi + 1]), lguards[gi + 3], lguards, klens) ||
+                                         x86_known_idx_wrapfree(tape, gl) < U32_MAX - u32_low(constant_bits_at(tape, gr))) {
                                         gbase = gl; gadd = u32_low(constant_bits_at(tape, gr));
                                     } else if tape[gl] == 0 && constant_bits_at(tape, gl) <= 1024 &&
-                                        x86_safe_step_phi_with_guard(tape, u32_pair(gr, lguards[gi + 1]), lguards[gi + 3], lguards, klens) {
+                                        (x86_safe_step_phi_with_guard(tape, u32_pair(gr, lguards[gi + 1]), lguards[gi + 3], lguards, klens) ||
+                                         x86_known_idx_wrapfree(tape, gr) < U32_MAX - u32_low(constant_bits_at(tape, gl))) {
                                         gbase = gr; gadd = u32_low(constant_bits_at(tape, gl));
                                     }
                                 }
-                                if (gidx == idx && !incl) || ((off_c != 0 || gadd != 0 || incl) && gbase == base_idx) {
+                                let hit_b1 = (off_c != 0 || gadd != 0 || incl) && gbase == base_idx;
+                                let hit_b2 = !hit_b1 && base_idx2 != 0 && gbase == base_idx2;
+                                if (gidx == idx && !incl) || hit_b1 || hit_b2 {
                                     let gbnd = lguards[gi + 3];
                                     let bm = x86_bound_probe_margin(tape, module, gbnd, probes, u32_pair(pi, last_shrink), klens);
                                     if u32_low(bm) != 0 {
@@ -8044,8 +8270,9 @@ fn x86_elide_proven_bounds(tape: Words, module: Words, probes: Words, actions: W
                                             proven = true;
                                             break;
                                         }
+                                        let eff_off = if hit_b2 { off_c2 } else { off_c };
                                         let avail_raw = u32_high(bm) + gadd;
-                                        if (!incl || avail_raw >= 1) && (avail_raw - (if incl { 1u32 } else { 0u32 })) >= off_c {
+                                        if (!incl || avail_raw >= 1) && (avail_raw - (if incl { 1u32 } else { 0u32 })) >= eff_off {
                                             proven = true;
                                             break;
                                         }
