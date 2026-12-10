@@ -164,7 +164,16 @@ def diagnostic_records():
 
 
 def compiler_records():
-    return strings(json.loads((DRIVER / "text.json").read_text(encoding="ascii")), STORAGE_SIZES["compiler_record_bytes"])
+    records = [text.encode("ascii") for text in json.loads((DRIVER / "text.json").read_text(encoding="ascii"))]
+    offset = len(records) * 4
+    header = bytearray()
+    payload = bytearray()
+    for encoded in records:
+        header.extend(offset.to_bytes(4, "little"))
+        payload.extend(encoded)
+        payload.append(0)
+        offset += len(encoded) + 1
+    return bytes(header + payload)
 
 
 def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=False):
