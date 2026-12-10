@@ -360,6 +360,17 @@ def package(args) -> None:
                     if dis_res.returncode or dis_res.stderr or b"usage: dewdis" not in dis_res.stdout:
                         raise RuntimeError(f"packaged dewdis --help failed with status {dis_res.returncode}: "
                                            f"{dis_res.stderr!r}")
+                    dis_wasm = work / "smoke-dis.wasm"
+                    dis_wasm.write_bytes(wasm)
+                    wat_res = subprocess.run((dis_bin, dis_wasm), cwd=work, capture_output=True, timeout=30)
+                    if (
+                        wat_res.returncode
+                        or wat_res.stderr
+                        or b"(module" not in wat_res.stdout
+                        or b'(export "main"' not in wat_res.stdout
+                    ):
+                        raise RuntimeError(f"packaged dewdis wasm smoke failed with status {wat_res.returncode}: "
+                                           f"{wat_res.stderr!r}")
                 smoke_cli_project(cli_cmd, args.windows)
         pending.replace(output)
         if args.sha256:

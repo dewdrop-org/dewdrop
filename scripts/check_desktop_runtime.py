@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("macos-x86_64", "macos-aarch64", "windows-x86_64", "windows-aarch64")
 SOURCES = ("self-host-native.dew", "growable-arrays.dew")
 STDLIB_SMOKE_NAME = "desktop-stdlib-smoke"
+STDLIB_NONET_NAME = "desktop-nonet-probe"
 STDLIB_SMOKE_SOURCES = (
     "stdlib/types.dew",
     "stdlib/bytes.dew",
@@ -42,6 +43,15 @@ STDLIB_SMOKE_SOURCES = (
     "stdlib/net.dew",
     "stdlib/sockets.dew",
     "fixtures/checked/desktop-stdlib-smoke.dew",
+)
+STDLIB_NONET_SOURCES = (
+    "stdlib/types.dew",
+    "stdlib/bytes.dew",
+    "stdlib/io.dew",
+    "stdlib/files.dew",
+    "stdlib/args.dew",
+    "stdlib/env.dew",
+    "stdlib/tls.dew",
 )
 
 
@@ -62,8 +72,20 @@ def archive(args, directory, platform):
     host, arch = platform.split("-")
     args.platform = platform
     needs_sdk = host == "macos" and native_host_os() != "macos" and args.macos_sdk is None
+    nonet_probe = directory / platform / STDLIB_NONET_NAME / "probe.dew"
+    nonet_probe.parent.mkdir(parents=True, exist_ok=True)
+    nonet_probe.write_text(
+        'pub fn main() -> U32 {\n'
+        '    if tls_supported() { return 1u32; }\n'
+        '    let _ = write_ln("nonet-ok");\n'
+        '    if args_count() == 0u32 { return 2u32; }\n'
+        '    0u32\n'
+        '}\n',
+        encoding="ascii",
+    )
     jobs = [(Path(source).stem, (ROOT / "fixtures" / source,)) for source in SOURCES]
     jobs.append((STDLIB_SMOKE_NAME, tuple(ROOT / path for path in STDLIB_SMOKE_SOURCES)))
+    jobs.append((STDLIB_NONET_NAME, (*(ROOT / path for path in STDLIB_NONET_SOURCES), nonet_probe)))
     for stem, source_paths in jobs:
         output = executable(directory, platform, stem)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -90,13 +112,14 @@ def verify(args, directory, platform):
     hard_slice = executable(directory, platform, SOURCES[0])
     arrays = executable(directory, platform, SOURCES[1])
     stdlib_smoke = executable(directory, platform, STDLIB_SMOKE_NAME)
+    nonet_probe = executable(directory, platform, STDLIB_NONET_NAME)
     if host == "macos":
         if native_host_os() != "macos" and args.macos_sdk is None:
             return
         sdk = macos_sdk(args.macos_sdk)
         run(args.clang, f"--target={arch}-apple-macos12", "-isysroot", sdk, "-fsyntax-only",
             ROOT / "fixtures" / "foundation" / "macos_layout_probe.c")
-        for output in (hard_slice, arrays, stdlib_smoke):
+        for output in (hard_slice, arrays, stdlib_smoke, nonet_probe):
             if output.is_file():
                 continue
             objects = sorted(output.parent.glob("*.obj"))
@@ -106,7 +129,7 @@ def verify(args, directory, platform):
         tool = ("xcrun", "otool", "-L") if native_host_os() == "macos" else (
             args.objdump, "--macho", "--dylibs-used",
         )
-        for binary in (hard_slice, stdlib_smoke):
+        for binary in (hard_slice, stdlib_smoke, nonet_probe):
             imports, _ = run(*tool, binary)
             assert re.findall(rb"^\s+(/[^ ]+)", imports, re.M) == [b"/usr/lib/libSystem.B.dylib"]
     elif not args.skip_windows_import_audit:
@@ -114,6 +137,8 @@ def verify(args, directory, platform):
         assert [name.lower() for name in re.findall(rb"Name: (\S+\.dll)", imports, re.I)] == [b"kernel32.dll"]
         for name in (b"VirtualAlloc", b"VirtualProtect", b"WriteFile", b"ExitProcess", b"CreateThread"):
             assert name in imports
+        nonet_imports, _ = run(args.readobj, "--coff-imports", nonet_probe)
+        assert [name.lower() for name in re.findall(rb"Name: (\S+\.dll)", nonet_imports, re.I)] == [b"kernel32.dll"]
         net_imports, _ = run(args.readobj, "--coff-imports", stdlib_smoke)
         dlls = sorted({name.lower() for name in re.findall(rb"Name: (\S+\.dll)", net_imports, re.I)})
         assert dlls == [b"kernel32.dll", b"ws2_32.dll"], dlls
@@ -141,6 +166,9 @@ def verify(args, directory, platform):
     output, errors = run(*launcher, arrays, status=42)
     if output or b"trap:" in errors:
         raise AssertionError(f"{platform} arrays produced {output!r} and {errors!r}")
+    output, errors = run(*launcher, nonet_probe)
+    if output != b"nonet-ok\n" or errors:
+        raise AssertionError(f"{platform} nonet probe produced {output!r} and {errors!r}")
     with tempfile.TemporaryDirectory(prefix="dewdrop-stdlib-smoke-") as work_dir:
         smoke_env = dict(os.environ)
         smoke_env["DEW_DESKTOP_TEST_VAR"] = "dew-parity-ok"

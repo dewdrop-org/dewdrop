@@ -80,11 +80,26 @@ wasmtime build/scalars-wasi.wasm
 
 The native linker also takes `linux-aarch64`, `linux-riscv64`, `macos-x86_64`,
 `macos-aarch64`, `windows-x86_64`, and `windows-aarch64` for objects of the matching
-architecture. macOS links libSystem and uses `MAP_JIT` for code publication.
-Windows imports kernel32 and publishes code with `VirtualProtect` and
+architecture. macOS links `libSystem` and uses `MAP_JIT` for code publication.
+Windows imports `kernel32.dll` and publishes code with `VirtualProtect` and
 `FlushInstructionCache`. Dew's x86-64 functions use the System V ABI on Windows,
-so foreign Win32 functions need a shim that receives Dew arguments and calls the
-Win32 function with the system ABI.
+so foreign Win32 and Winsock2 functions go through ABI thunks in
+`runtime/foundation/windows_abi.S` and `runtime/checked/windows_net_abi.S` that
+receive Dew arguments and invoke the Microsoft x64 calling convention.
+Native macOS and Windows checked runtimes provide full stdlib parity for console
+streams, files/filesystem (`stdlib/files.dew`, `stdlib/fs.dew`), clocks
+(`stdlib/time.dew`), CLI args/environment/cwd (`stdlib/args.dew`,
+`stdlib/env.dew`), child processes (`stdlib/process.dew`), and IPv4/IPv6
+TCP/UDP/DNS networking (`stdlib/net.dew`, `stdlib/sockets.dew`,
+`stdlib/http.dew`). On Windows, `ws2_32.dll` (`runtime/checked/net_windows.dew`
+and `windows_net_abi.S`) is linked **on demand** only when `ds_tcp_*`,
+`ds_net_*`, or `ds_http_*` symbols are referenced, so non-network binaries stay
+strictly `kernel32.dll`-only. Host TLS (`stdlib/tls.dew`) remains Linux-only;
+macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`).
+Desktop release archives for macOS and Windows ship native `dewdrop`, `dewbug`,
+and `dewdis` binaries alongside the portable Python `dew` CLI wrapper and the
+Wasm formatter/LSP bundle (native `dew`/`dewlink`/`dewtest`/`dewbench`/`dewfmt`
+and `dewpkg` currently ship on Linux).
 [Apple JIT documentation](https://developer.apple.com/documentation/apple-silicon/porting-just-in-time-compilers-to-apple-silicon)
 [Win32 VirtualProtect documentation](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualprotect)
 

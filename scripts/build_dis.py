@@ -36,7 +36,7 @@ def build_native(output: Path, compiler: Path, target: str) -> None:
     if not compiler.exists():
         raise SystemExit(f"Missing {compiler}; run `just self-host` first.")
     sources = read_manifest(ROOT / "tooling" / "dis" / "sources.txt")
-    arch = target.split("-", 1)[1] if "-" in target else target
+    os_name, arch = target.split("-", 1) if "-" in target else ("linux", target)
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="dewdis-build-") as work_str:
@@ -44,7 +44,7 @@ def build_native(output: Path, compiler: Path, target: str) -> None:
         obj = work / "dewdis.o"
         with obj.open("wb") as fp:
             proc = subprocess.run(
-                [str(compiler), f"-Dtarget={arch}", "-Dos=linux", "--opt=release", *(str(s) for s in sources)],
+                [str(compiler), f"-Dtarget={arch}", f"-Dos={os_name}", "--opt=release", *(str(s) for s in sources)],
                 cwd=ROOT,
                 stdout=fp,
                 stderr=subprocess.PIPE,
@@ -53,7 +53,7 @@ def build_native(output: Path, compiler: Path, target: str) -> None:
             sys.stderr.write(proc.stderr.decode("utf-8", errors="replace"))
             raise SystemExit(f"compiling dewdis failed ({proc.returncode})")
 
-        tmp_bin = work / "dewdis"
+        tmp_bin = work / ("dewdis.exe" if os_name == "windows" else "dewdis")
         link = subprocess.run(
             [
                 sys.executable,

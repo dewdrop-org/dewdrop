@@ -77,7 +77,7 @@ def _desktop_runtime_object(args, work, runtime, arch, host, triple, defines, tr
 def _artifact_needs_windows_net(artifact, machine):
     from link_native import object_sections, undefined_symbols
     parts = object_sections(artifact.read_bytes(), machine)
-    return any(sym.startswith(("ds_tcp_", "ds_net_", "ds_http_", "ds_tls_")) for sym in undefined_symbols(parts))
+    return any(sym.startswith(("ds_tcp_", "ds_net_", "ds_http_")) for sym in undefined_symbols(parts))
 
 
 def desktop_objects(args, work, arch, artifact, translate, *, tasks=False, windows_net=None):
