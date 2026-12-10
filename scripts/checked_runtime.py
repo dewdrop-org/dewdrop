@@ -43,7 +43,7 @@ def _cache_source_key(path):
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else Path("cache") / path.name
 
 
-def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, tasks=False, wasm_debug=False, js_host=False):
+def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, tasks=False, wasm_debug=False, js_host=False, windows_net=False):
     if (ROOT / "self_host").is_dir():
         cache = ROOT / "build" / "cache" / "dew-runtime"
     else:
@@ -69,15 +69,25 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
             files.extend((CHECKED / "wasi2_cabi.dew", CHECKED / "stdlib_io_wasip2.dew",
                           CHECKED / "files.dew", CHECKED / "net_wasip2.dew"))
         else:
-            io = "linux" if host == "linux" else "wasi" if wasi else "unsupported"
+            io = host if host in ("linux", "macos", "windows") else "wasi" if wasi else "unsupported"
             files.append(CHECKED / f"stdlib_io_{io}.dew")
             if io != "unsupported":
                 files.append(CHECKED / "files.dew")
-            network = "linux" if host == "linux" else "wasi" if (host == "wasm" and wasi_sockets and not js_host) else "unsupported"
+            network = (
+                "linux" if host == "linux"
+                else "macos" if host == "macos"
+                else "windows" if (host == "windows" and windows_net)
+                else "wasi" if (host == "wasm" and wasi_sockets and not js_host)
+                else "unsupported"
+            )
             files.append(CHECKED / f"net_{network}.dew")
         tls_backend = "linux" if (host == "linux" and host_tls) else "unsupported"
         files.append(CHECKED / f"tls_{tls_backend}.dew")
-        proc_backend = "linux" if host == "linux" else "wasi" if (host == "wasm" and wasi and not wasi2 and not js_host) else "unsupported"
+        proc_backend = (
+            host if host in ("linux", "macos", "windows")
+            else "wasi" if (host == "wasm" and wasi and not wasi2 and not js_host)
+            else "unsupported"
+        )
         files.append(CHECKED / f"stdlib_proc_{proc_backend}.dew")
     if getattr(args, "compiler_host", False):
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
@@ -176,7 +186,7 @@ def compiler_records():
     return bytes(header + payload)
 
 
-def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=False):
+def native_storage(work, host, *, compiler_host=False, debugger_host=False, tasks=False, inspect=False):
     prefix = "_" if host == "macos" else ""
 
     def data(symbol, contents):
@@ -199,9 +209,14 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
     lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + scratch_spares),
              *zero("dd_checked_stats_buffer", STORAGE_SIZES["stats_buffer_bytes"]),
              *zero("dd_proc_args", STORAGE_SIZES["proc_args_bytes"])]
-    if not compiler_host:
+    compiler_only = compiler_host and not debugger_host
+    if not compiler_only:
         lines.extend((*zero("dd_fs_table", STORAGE_SIZES["fs_table_bytes"]),
                       *zero("dd_tls_table", STORAGE_SIZES["tls_table_bytes"])))
+        if host in ("macos", "windows"):
+            lines.extend(zero("dd_net_table", STORAGE_SIZES["net_table_bytes"]))
+        if host == "windows":
+            lines.extend(zero("dd_win_fs_handles", STORAGE_SIZES["win_fs_handles_bytes"]))
     if compiler_host:
         lines.extend(zero("dh_options", STORAGE_SIZES["options_bytes"]))
     if tasks:

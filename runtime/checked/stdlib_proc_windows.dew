@@ -1,0 +1,684 @@
+// Windows (Win32 kernel32) process, argv, env, and path intrinsics for checked Dew.
+
+extern "dew.platform" {
+    fn win_proc_pid() -> U32 = "ddf_win_current_pid";
+    fn win_proc_env_w(name: Address, out: Address, capacity: U32) -> U32 = "ddf_win_env_w";
+    fn win_proc_cwd_w(capacity: U32, out: Address) -> U32 = "ddf_win_current_dir_w";
+    fn win_proc_create_pipe(out_r: Address, out_w: Address, security: Address, size: U32) -> U32 = "ddf_win_create_pipe";
+    fn win_proc_set_handle_info(handle: U64, mask: U32, flags: U32) -> U32 = "ddf_win_set_handle_info";
+    fn win_proc_create_process(app_w: Address, cmdline_w: Address, inherit_handles: U32, cwd_w: Address, startup_info: Address, proc_info: Address) -> U32 = "ddf_win_create_process";
+    fn win_proc_exit_code(handle: U64, out_code: Address) -> U32 = "ddf_win_exit_code_proc";
+    fn win_proc_peek_pipe(handle: U64, buf: Address, size: U32, read: Address, avail: Address, left: Address) -> U32 = "ddf_win_peek_named_pipe";
+}
+
+fn proc_cstr_len(ptr: Address) -> U32 {
+    var n = 0u32;
+    while n < 1048576 && raw_load8(ptr + u32_pair(n, 0)) != 0 {
+        n = n + 1;
+    }
+    n
+}
+
+export fn ds_bytes_truncate(buf_ref: U64, new_len: U32) -> U32 {
+    let slot = borrowed_slot(buf_ref);
+    if new_len < raw_load32(slot) { raw_store32(slot, new_len); }
+    raw_load32(slot)
+}
+
+export fn ds_args_count() -> U32 {
+    let argc = raw_load64(proc_args_slot());
+    if argc > 4294967295u64 { 4294967295u32 } else { u32_low(argc) }
+}
+
+export fn ds_args_get(index: U32, output: U64) -> Bool {
+    let slot = proc_args_slot();
+    let argc = raw_load64(slot);
+    let argv = raw_load64(slot + 8);
+    let idx = u32_pair(index, 0);
+    if argv == 0 || idx >= argc { return false; }
+    let ptr = raw_load64(argv + (idx << 3));
+    if ptr == 0 { return false; }
+    let out_slot = borrowed_slot(output);
+    let len = proc_cstr_len(ptr);
+    stdlib_append_chunk(out_slot, ptr, len);
+    true
+}
+
+export fn ds_env_get(name_ref: U64, output: U64) -> Bool {
+    let name_slot = borrowed_slot(name_ref);
+    let name_len = raw_load32(name_slot);
+    if name_len == 0 || name_len >= 4096 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var found = false;
+    if stdlib_copy_path(name_slot, page, name_len) {
+        let name_w = page + 4096;
+        if ddf_wide_path(page, name_len, name_w, 4096) != 0 {
+            let val_w = page + 12288; // up to 16384 UTF-16 units = 32768 bytes
+            let got_w = win_proc_env_w(name_w, val_w, 16384u32);
+            if got_w == 0 {
+                // Empty value vs not found: ERROR_ENVVAR_NOT_FOUND = 203.
+                if win_io_last_error() != 203u32 { found = true; }
+            } else if got_w < 16384u32 {
+                let utf8_buf = page + 45056; // 20480 bytes
+                let utf8_len = win_utf16_to_utf8(val_w, got_w, utf8_buf, 20480u32);
+                let out_slot = borrowed_slot(output);
+                stdlib_append_chunk(out_slot, utf8_buf, utf8_len);
+                found = true;
+            }
+        }
+    }
+    checked_release_scratch(page, 65536, 0);
+    found
+}
+
+export fn ds_env_cwd(output: U64) -> Bool {
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    let cwd_w = page;
+    let units = win_proc_cwd_w(16384u32, cwd_w);
+    var ok = false;
+    if units > 0 && units < 16384u32 {
+        let utf8_buf = page + 32768;
+        let len = win_utf16_to_utf8(cwd_w, units, utf8_buf, 32768u32);
+        let out_slot = borrowed_slot(output);
+        stdlib_append_chunk(out_slot, utf8_buf, len);
+        ok = true;
+    }
+    checked_release_scratch(page, 65536, 0);
+    ok
+}
+
+export fn ds_proc_pid() -> U32 { win_proc_pid() }
+
+export fn ds_proc_exit(code: I32) -> Unit {
+    checked_exit(i32_bits(code) & 255u32);
+}
+
+export fn ds_proc_chmod(path_ref: U64, mode: U32) -> I32 {
+    let _ = mode;
+    let path_slot = borrowed_slot(path_ref);
+    let path_len = raw_load32(path_slot);
+    if path_len == 0 || path_len >= 4096 { return -6; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return -8; }
+    var rc = -6;
+    if stdlib_copy_path(path_slot, page, path_len) {
+        let wide = page + 4096;
+        if ddf_wide_path(page, path_len, wide, 4096) != 0 {
+            let attrs = win_io_file_attrs(wide);
+            rc = if attrs == 4294967295u32 { win_last_io_err() } else { 0 };
+        }
+    }
+    checked_release_scratch(page, 65536, 0);
+    rc
+}
+
+export fn ds_proc_is_executable(path_ref: U64) -> Bool {
+    let path_slot = borrowed_slot(path_ref);
+    let path_len = raw_load32(path_slot);
+    if path_len == 0 || path_len >= 4096 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var ok = false;
+    if stdlib_copy_path(path_slot, page, path_len) {
+        let wide = page + 4096;
+        if ddf_wide_path(page, path_len, wide, 4096) != 0 {
+            let attrs = win_io_file_attrs(wide);
+            if attrs != 4294967295u32 && (attrs & 16u32) == 0u32 { ok = true; }
+        }
+    }
+    checked_release_scratch(page, 65536, 0);
+    ok
+}
+
+export fn ds_proc_same_file(a_ref: U64, b_ref: U64) -> Bool {
+    let a_slot = borrowed_slot(a_ref);
+    let b_slot = borrowed_slot(b_ref);
+    let a_len = raw_load32(a_slot);
+    let b_len = raw_load32(b_slot);
+    if a_len == 0 || b_len == 0 || a_len >= 4096 || b_len >= 4096 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var same = false;
+    if stdlib_copy_path(a_slot, page, a_len) && stdlib_copy_path(b_slot, page + 4096, b_len) {
+        let wa = page + 8192;
+        let wb = page + 16384;
+        if ddf_wide_path(page, a_len, wa, 4096) != 0 && ddf_wide_path(page + 4096, b_len, wb, 4096) != 0 {
+            // FILE_FLAG_BACKUP_SEMANTICS = 0x02000000 allows opening both files and directories with 0 access.
+            let ha = win_io_create_file(wa, 0u32, 7u32, 0, 3u32, 33554432u32);
+            let hb = win_io_create_file(wb, 0u32, 7u32, 0, 3u32, 33554432u32);
+            if ha != 0 && ha != 18446744073709551615u64 && hb != 0 && hb != 18446744073709551615u64 {
+                let ia = page + 24576;
+                let ib = page + 24704;
+                if win_io_file_info_handle(ha, ia) != 0 && win_io_file_info_handle(hb, ib) != 0 {
+                    same = raw_load32(ia + 28) == raw_load32(ib + 28) &&
+                           raw_load32(ia + 44) == raw_load32(ib + 44) &&
+                           raw_load32(ia + 48) == raw_load32(ib + 48);
+                }
+            }
+            if ha != 0 && ha != 18446744073709551615u64 { let _ = win_close(ha); }
+            if hb != 0 && hb != 18446744073709551615u64 { let _ = win_close(hb); }
+        }
+    }
+    checked_release_scratch(page, 65536, 0);
+    same
+}
+
+fn win_proc_copy_packed(slot: Address, dest: Address, max_bytes: U32) -> U32 {
+    let count = raw_load32(slot);
+    if count >= max_bytes { return 4294967295u32; }
+    let is_bytes = slot_is_bytes(slot);
+    let src = raw_load64(slot + 16);
+    if is_bytes {
+        if count != 0 { memcpy(dest, src, u32_pair(count, 0)); }
+    } else {
+        var i = 0u32;
+        while i < count {
+            raw_store8(dest + u32_pair(i, 0), raw_load8(src + (u32_pair(i, 0) << 2)));
+            i = i + 1;
+        }
+    }
+    raw_store8(dest + u32_pair(count, 0), 0);
+    count
+}
+
+// Append one Windows CommandLineToArgvW-escaped argument to `out` starting at `pos`.
+fn win_append_quoted_arg(out: Address, pos: U32, cap: U32, arg: Address, len: U32) -> U32 {
+    var needs_quote = len == 0;
+    var i = 0u32;
+    while i < len {
+        let b = raw_load8(arg + u32_pair(i, 0));
+        if b == 32 || b == 9 || b == 34 { needs_quote = true; break; }
+        i = i + 1;
+    }
+    var at = pos;
+    if !needs_quote {
+        if at + len >= cap { return 4294967295u32; }
+        memcpy(out + u32_pair(at, 0), arg, u32_pair(len, 0));
+        return at + len;
+    }
+    if at + 1 >= cap { return 4294967295u32; }
+    raw_store8(out + u32_pair(at, 0), 34); // '"'
+    at = at + 1;
+    var backslashes = 0u32;
+    i = 0;
+    while i < len {
+        let b = raw_load8(arg + u32_pair(i, 0));
+        if b == 92 {
+            backslashes = backslashes + 1;
+        } else if b == 34 {
+            // Double pending backslashes + escape quote
+            let emit_bs = backslashes * 2 + 1;
+            if at + emit_bs + 1 >= cap { return 4294967295u32; }
+            var k = 0u32;
+            while k < emit_bs {
+                raw_store8(out + u32_pair(at, 0), 92);
+                at = at + 1;
+                k = k + 1;
+            }
+            raw_store8(out + u32_pair(at, 0), 34);
+            at = at + 1;
+            backslashes = 0;
+        } else {
+            if backslashes != 0 {
+                if at + backslashes >= cap { return 4294967295u32; }
+                var k = 0u32;
+                while k < backslashes {
+                    raw_store8(out + u32_pair(at, 0), 92);
+                    at = at + 1;
+                    k = k + 1;
+                }
+                backslashes = 0;
+            }
+            if at + 1 >= cap { return 4294967295u32; }
+            raw_store8(out + u32_pair(at, 0), b);
+            at = at + 1;
+        }
+        i = i + 1;
+    }
+    if backslashes != 0 {
+        let emit_bs = backslashes * 2;
+        if at + emit_bs >= cap { return 4294967295u32; }
+        var k = 0u32;
+        while k < emit_bs {
+            raw_store8(out + u32_pair(at, 0), 92);
+            at = at + 1;
+            k = k + 1;
+        }
+    }
+    if at + 1 >= cap { return 4294967295u32; }
+    raw_store8(out + u32_pair(at, 0), 34);
+    at + 1
+}
+
+// Build a NUL-terminated UTF-8 Windows command line from NUL-separated `packed_buf[0..packed_len]`.
+// If packed_len == 0, uses `prog_buf[0..prog_len]` as argv[0].
+fn win_build_cmdline_utf8(prog_buf: Address, prog_len: U32, packed_buf: Address, packed_len: U32, out: Address, cap: U32) -> U32 {
+    var out_len = 0u32;
+    if packed_len == 0 {
+        out_len = win_append_quoted_arg(out, 0, cap, prog_buf, prog_len);
+        if out_len == 4294967295u32 { return 4294967295u32; }
+        raw_store8(out + u32_pair(out_len, 0), 0);
+        return out_len;
+    }
+    var pos = 0u32;
+    var first = true;
+    while pos < packed_len {
+        var end = pos;
+        while end < packed_len && raw_load8(packed_buf + u32_pair(end, 0)) != 0 {
+            end = end + 1;
+        }
+        if !first {
+            if out_len + 1 >= cap { return 4294967295u32; }
+            raw_store8(out + u32_pair(out_len, 0), 32); // ' '
+            out_len = out_len + 1;
+        }
+        first = false;
+        out_len = win_append_quoted_arg(out, out_len, cap, packed_buf + u32_pair(pos, 0), end - pos);
+        if out_len == 4294967295u32 { return 4294967295u32; }
+        pos = if end < packed_len { end + 1 } else { packed_len };
+    }
+    raw_store8(out + u32_pair(out_len, 0), 0);
+    out_len
+}
+
+fn win_proc_store_metrics(metrics_ref: U64, exit_code: U32, elapsed_ns: U64) -> Unit {
+    let slot = borrowed_slot(metrics_ref);
+    grow_slot(slot, 8);
+    let base = raw_load64(slot + 16);
+    raw_store64(base + 0, u32_pair(exit_code, 0));
+    raw_store64(base + 8, 0u64);
+    raw_store64(base + 16, 0u64);
+    raw_store64(base + 24, elapsed_ns);
+    raw_store32(slot, 8);
+}
+
+fn win_proc_open_redir(path: Address, len: U32, writing: Bool, sa: Address, scratch_w: Address) -> U64 {
+    if ddf_wide_path(path, len, scratch_w, 4096) == 0 { return 18446744073709551615u64; }
+    let access = if writing { 1073741824u32 } else { 2147483648u32 };
+    let disp = if writing { 2u32 } else { 3u32 };
+    win_io_create_file(scratch_w, access, 7u32, sa, disp, 128u32)
+}
+
+fn win_proc_open_nul(writing: Bool, sa: Address, scratch_w: Address) -> U64 {
+    // L"NUL\0"
+    raw_store16(scratch_w + 0, 78);
+    raw_store16(scratch_w + 2, 85);
+    raw_store16(scratch_w + 4, 76);
+    raw_store16(scratch_w + 6, 0);
+    let access = if writing { 1073741824u32 } else { 2147483648u32 };
+    win_io_create_file(scratch_w, access, 7u32, sa, 3u32, 128u32)
+}
+
+export fn ds_proc_exec(program_ref: U64, packed_argv_ref: U64) -> I32 {
+    let prog_slot = borrowed_slot(program_ref);
+    let prog_len = raw_load32(prog_slot);
+    if prog_len == 0 || prog_len >= 4096 { return -6; }
+    let argv_slot = borrowed_slot(packed_argv_ref);
+    let page = checked_take_scratch(131072);
+    if page == 0 { return -8; }
+    var rc = -6i32;
+    if stdlib_copy_path(prog_slot, page, prog_len) {
+        let packed_buf = page + 4096;
+        let cmd_utf8 = page + 36864;
+        let app_w = page + 69632;
+        let cmd_w = page + 77824;
+        let copied = win_proc_copy_packed(argv_slot, packed_buf, 32760u32);
+        if copied != 4294967295u32 {
+            let clen = win_build_cmdline_utf8(page, prog_len, packed_buf, copied, cmd_utf8, 32760u32);
+            if clen != 4294967295u32 &&
+                ddf_wide_path(page, prog_len, app_w, 4096) != 0 &&
+                ddf_wide_path(cmd_utf8, clen, cmd_w, 24576) != 0 {
+                let si = page + 126976;
+                let pi = page + 127104;
+                memset(si, 0, 128);
+                memset(pi, 0, 32);
+                raw_store32(si + 0, 104); // sizeof(STARTUPINFOW)
+                if win_proc_create_process(app_w, cmd_w, 1u32, 0u64, si, pi) != 0 {
+                    let hproc = raw_load64(pi + 0);
+                    let hthread = raw_load64(pi + 8);
+                    let _ = win_close(hthread);
+                    let _ = win_wait(hproc, 4294967295u32);
+                    let code_cell = page + 127168;
+                    raw_store32(code_cell, 0);
+                    let _ = win_proc_exit_code(hproc, code_cell);
+                    let code = raw_load32(code_cell);
+                    let _ = win_close(hproc);
+                    checked_release_scratch(page, 131072, 0);
+                    checked_exit(code);
+                    return 0;
+                } else {
+                    rc = win_last_io_err();
+                }
+            }
+        }
+    }
+    checked_release_scratch(page, 131072, 0);
+    rc
+}
+
+export fn ds_proc_run(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, io_paths_ref: U64, flags: U32, metrics_ref: U64) -> I32 {
+    let prog_slot = borrowed_slot(program_ref);
+    let prog_len = raw_load32(prog_slot);
+    if prog_len == 0 || prog_len >= 4096 { return -6; }
+    let cwd_slot = borrowed_slot(cwd_ref);
+    let cwd_len = raw_load32(cwd_slot);
+    if cwd_len >= 4096 { return -6; }
+    let io_slot = borrowed_slot(io_paths_ref);
+    let io_len = raw_load32(io_slot);
+    if io_len >= 12280 { return -6; }
+    let argv_slot = borrowed_slot(packed_argv_ref);
+    // 196608 B (3 * 64 KiB) scratch workspace:
+    //   +0      prog utf8 (4096)
+    //   +4096   cwd utf8 (4096)
+    //   +8192   io_paths packed (12288)
+    //   +20480  packed argv (32768)
+    //   +53248  cmdline utf8 (32768)
+    //   +86016  app_w (8192)
+    //   +94208  cwd_w (8192)
+    //   +102400 tmp_w (8192)
+    //   +110592 cmd_w (65536 = 32768 WCHARs)
+    //   +176128 structs (sa, si, pi, code_cell)
+    let page = checked_take_scratch(196608);
+    if page == 0 { return -8; }
+
+    var rc = -6i32;
+    var h_in = 18446744073709551615u64;
+    var h_out = 18446744073709551615u64;
+    var h_err = 18446744073709551615u64;
+    var own_in = false;
+    var own_out = false;
+    var own_err = false;
+    if stdlib_copy_path(prog_slot, page, prog_len) {
+        var cwd_ok = true;
+        var cwd_w_ptr = 0u64;
+        if cwd_len != 0 {
+            cwd_ok = stdlib_copy_path(cwd_slot, page + 4096, cwd_len) &&
+                     ddf_wide_path(page + 4096, cwd_len, page + 94208, 4096) != 0;
+            cwd_w_ptr = page + 94208;
+        }
+        let io_buf = page + 8192;
+        let io_copied = win_proc_copy_packed(io_slot, io_buf, 12280u32);
+        let packed_buf = page + 20480;
+        let copied = win_proc_copy_packed(argv_slot, packed_buf, 32760u32);
+        let cmd_utf8 = page + 53248;
+        let app_w = page + 86016;
+        let tmp_w = page + 102400;
+        let cmd_w = page + 110592;
+        if cwd_ok && io_copied != 4294967295u32 && copied != 4294967295u32 {
+            let clen = win_build_cmdline_utf8(page, prog_len, packed_buf, copied, cmd_utf8, 32760u32);
+            if clen != 4294967295u32 &&
+                ddf_wide_path(page, prog_len, app_w, 4096) != 0 &&
+                ddf_wide_path(cmd_utf8, clen, cmd_w, 32768) != 0 {
+                let sa = page + 176128;
+                memset(sa, 0, 24);
+                raw_store32(sa + 0, 24);
+                raw_store32(sa + 16, 1); // bInheritHandle = TRUE
+
+                let p0 = io_buf;
+                let l0 = proc_cstr_len(p0);
+                let p1 = if l0 + 1 <= io_copied { p0 + u32_pair(l0 + 1, 0) } else { io_buf + u32_pair(io_copied, 0) };
+                let l1 = proc_cstr_len(p1);
+                let p2 = if l0 + 1 + l1 + 1 <= io_copied { p1 + u32_pair(l1 + 1, 0) } else { io_buf + u32_pair(io_copied, 0) };
+                let l2 = proc_cstr_len(p2);
+
+                var io_ok = true;
+                var custom_io = false;
+                if l0 != 0 {
+                    h_in = win_proc_open_redir(p0, l0, false, sa, tmp_w);
+                    if h_in == 18446744073709551615u64 { io_ok = false; } else { own_in = true; custom_io = true; }
+                } else if (flags & 1u32) != 0u32 {
+                    h_in = win_proc_open_nul(false, sa, tmp_w);
+                    if h_in == 18446744073709551615u64 { io_ok = false; } else { own_in = true; custom_io = true; }
+                }
+                if io_ok {
+                    if l1 != 0 {
+                        h_out = win_proc_open_redir(p1, l1, true, sa, tmp_w);
+                        if h_out == 18446744073709551615u64 { io_ok = false; } else { own_out = true; custom_io = true; }
+                    } else if (flags & 2u32) != 0u32 {
+                        h_out = win_proc_open_nul(true, sa, tmp_w);
+                        if h_out == 18446744073709551615u64 { io_ok = false; } else { own_out = true; custom_io = true; }
+                    }
+                }
+                if io_ok {
+                    if l2 != 0 {
+                        h_err = win_proc_open_redir(p2, l2, true, sa, tmp_w);
+                        if h_err == 18446744073709551615u64 { io_ok = false; } else { own_err = true; custom_io = true; }
+                    } else if (flags & 4u32) != 0u32 {
+                        h_err = win_proc_open_nul(true, sa, tmp_w);
+                        if h_err == 18446744073709551615u64 { io_ok = false; } else { own_err = true; custom_io = true; }
+                    }
+                }
+
+                if io_ok {
+                    let si = page + 176192;
+                    let pi = page + 176320;
+                    memset(si, 0, 128);
+                    memset(pi, 0, 32);
+                    raw_store32(si + 0, 104); // sizeof(STARTUPINFOW)
+                    if custom_io {
+                        raw_store32(si + 60, 256u32); // STARTF_USESTDHANDLES
+                        raw_store64(si + 80, if own_in { h_in } else { win_standard_handle(4294967286u32) });
+                        raw_store64(si + 88, if own_out { h_out } else { win_standard_handle(4294967285u32) });
+                        raw_store64(si + 96, if own_err { h_err } else { win_standard_handle(4294967284u32) });
+                    }
+                    let t0 = ds_monotonic_nanos();
+                    let created = win_proc_create_process(app_w, cmd_w, 1u32, cwd_w_ptr, si, pi);
+                    if own_in { let _ = win_close(h_in); own_in = false; }
+                    if own_out { let _ = win_close(h_out); own_out = false; }
+                    if own_err { let _ = win_close(h_err); own_err = false; }
+                    if created == 0 {
+                        rc = win_last_io_err();
+                    } else {
+                        let hproc = raw_load64(pi + 0);
+                        let hthread = raw_load64(pi + 8);
+                        let _ = win_close(hthread);
+                        let _ = win_wait(hproc, 4294967295u32);
+                        let t1 = ds_monotonic_nanos();
+                        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 };
+                        let code_cell = page + 176384;
+                        raw_store32(code_cell, 0);
+                        let _ = win_proc_exit_code(hproc, code_cell);
+                        let exit_code = raw_load32(code_cell);
+                        let _ = win_close(hproc);
+                        win_proc_store_metrics(metrics_ref, exit_code, elapsed);
+                        rc = 0;
+                    }
+                } else {
+                    rc = -1;
+                }
+            }
+        }
+    }
+    if own_in { let _ = win_close(h_in); }
+    if own_out { let _ = win_close(h_out); }
+    if own_err { let _ = win_close(h_err); }
+    checked_release_scratch(page, 196608, 0);
+    rc
+}
+
+// Capture stdout and stderr concurrently via PeekNamedPipe + WaitForSingleObject(hproc, 1) (zero deadlock).
+export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, stdout_ref: U64, stderr_ref: U64, metrics_ref: U64) -> I32 {
+    let prog_slot = borrowed_slot(program_ref);
+    let prog_len = raw_load32(prog_slot);
+    if prog_len == 0 || prog_len >= 4096 { return -6; }
+    let cwd_slot = borrowed_slot(cwd_ref);
+    let cwd_len = raw_load32(cwd_slot);
+    if cwd_len >= 4096 { return -6; }
+    let argv_slot = borrowed_slot(packed_argv_ref);
+    let page = checked_take_scratch(196608);
+    if page == 0 { return -8; }
+
+    var rc = -6i32;
+    if stdlib_copy_path(prog_slot, page, prog_len) {
+        var cwd_ok = true;
+        var cwd_w_ptr = 0u64;
+        if cwd_len != 0 {
+            cwd_ok = stdlib_copy_path(cwd_slot, page + 4096, cwd_len) &&
+                     ddf_wide_path(page + 4096, cwd_len, page + 94208, 4096) != 0;
+            cwd_w_ptr = page + 94208;
+        }
+        let packed_buf = page + 20480;
+        let copied = win_proc_copy_packed(argv_slot, packed_buf, 32760u32);
+        let cmd_utf8 = page + 53248;
+        let app_w = page + 86016;
+        let cmd_w = page + 110592;
+        if cwd_ok && copied != 4294967295u32 {
+            let clen = win_build_cmdline_utf8(page, prog_len, packed_buf, copied, cmd_utf8, 32760u32);
+            if clen != 4294967295u32 &&
+                ddf_wide_path(page, prog_len, app_w, 4096) != 0 &&
+                ddf_wide_path(cmd_utf8, clen, cmd_w, 32768) != 0 {
+                let sa = page + 176128;
+                memset(sa, 0, 24);
+                raw_store32(sa + 0, 24);
+                raw_store32(sa + 16, 1); // bInheritHandle = TRUE
+
+                let pipes = page + 176160; // out_r (+0), out_w (+8), err_r (+16), err_w (+24)
+                memset(pipes, 0, 32);
+                let ok1 = win_proc_create_pipe(pipes + 0, pipes + 8, sa, 0u32) != 0;
+                let ok2 = if ok1 { win_proc_create_pipe(pipes + 16, pipes + 24, sa, 0u32) != 0 } else { false };
+                if ok1 && ok2 {
+                    let out_r = raw_load64(pipes + 0);
+                    let out_w = raw_load64(pipes + 8);
+                    let err_r = raw_load64(pipes + 16);
+                    let err_w = raw_load64(pipes + 24);
+                    // Prevent child from inheriting parent's read ends.
+                    let _ = win_proc_set_handle_info(out_r, 1u32, 0u32);
+                    let _ = win_proc_set_handle_info(err_r, 1u32, 0u32);
+
+                    let si = page + 176192;
+                    let pi = page + 176320;
+                    memset(si, 0, 128);
+                    memset(pi, 0, 32);
+                    raw_store32(si + 0, 104);
+                    raw_store32(si + 60, 256u32); // STARTF_USESTDHANDLES
+                    raw_store64(si + 80, win_standard_handle(4294967286u32));
+                    raw_store64(si + 88, out_w);
+                    raw_store64(si + 96, err_w);
+
+                    let t0 = ds_monotonic_nanos();
+                    let created = win_proc_create_process(app_w, cmd_w, 1u32, cwd_w_ptr, si, pi);
+                    let _ = win_close(out_w);
+                    let _ = win_close(err_w);
+                    if created == 0 {
+                        let _ = win_close(out_r);
+                        let _ = win_close(err_r);
+                        rc = win_last_io_err();
+                    } else {
+                        let hproc = raw_load64(pi + 0);
+                        let hthread = raw_load64(pi + 8);
+                        let _ = win_close(hthread);
+                        let rbuf = page + 176640; // 8192 bytes available up to 196608
+                        let avail_cell = page + 176384;
+                        let got_cell = page + 176388;
+                        var out_open = true;
+                        var err_open = true;
+                        let out_slot = borrowed_slot(stdout_ref);
+                        let err_slot = borrowed_slot(stderr_ref);
+                        while out_open || err_open {
+                            var activity = false;
+                            if out_open {
+                                raw_store32(avail_cell, 0);
+                                if win_proc_peek_pipe(out_r, 0, 0, 0, avail_cell, 0) == 0 {
+                                    let _ = win_close(out_r);
+                                    out_open = false;
+                                    activity = true;
+                                } else {
+                                    let avail = raw_load32(avail_cell);
+                                    if avail > 0 {
+                                        let to_read = if avail > 8192 { 8192u32 } else { avail };
+                                        raw_store32(got_cell, 0);
+                                        if win_read(out_r, rbuf, to_read, got_cell, 0) == 0 {
+                                            let _ = win_close(out_r);
+                                            out_open = false;
+                                        } else {
+                                            let got = raw_load32(got_cell);
+                                            if got == 0 {
+                                                let _ = win_close(out_r);
+                                                out_open = false;
+                                            } else {
+                                                stdlib_append_chunk(out_slot, rbuf, got);
+                                            }
+                                        }
+                                        activity = true;
+                                    }
+                                }
+                            }
+                            if err_open {
+                                raw_store32(avail_cell, 0);
+                                if win_proc_peek_pipe(err_r, 0, 0, 0, avail_cell, 0) == 0 {
+                                    let _ = win_close(err_r);
+                                    err_open = false;
+                                    activity = true;
+                                } else {
+                                    let avail = raw_load32(avail_cell);
+                                    if avail > 0 {
+                                        let to_read = if avail > 8192 { 8192u32 } else { avail };
+                                        raw_store32(got_cell, 0);
+                                        if win_read(err_r, rbuf, to_read, got_cell, 0) == 0 {
+                                            let _ = win_close(err_r);
+                                            err_open = false;
+                                        } else {
+                                            let got = raw_load32(got_cell);
+                                            if got == 0 {
+                                                let _ = win_close(err_r);
+                                                err_open = false;
+                                            } else {
+                                                stdlib_append_chunk(err_slot, rbuf, got);
+                                            }
+                                        }
+                                        activity = true;
+                                    }
+                                }
+                            }
+                            if !activity && (out_open || err_open) {
+                                // Sleep up to 1 ms or wake immediately when the child exits.
+                                let w = win_wait(hproc, 1u32);
+                                if w == 0 {
+                                    // Child exited; drain one more time on next loop, and if pipes still report 0
+                                    // bytes while open (e.g. inherited by grandchild or broken), PeekNamedPipe will
+                                    // detect ERROR_BROKEN_PIPE once the write end closes.
+                                    var still_data = false;
+                                    if out_open {
+                                        raw_store32(avail_cell, 0);
+                                        if win_proc_peek_pipe(out_r, 0, 0, 0, avail_cell, 0) != 0 && raw_load32(avail_cell) > 0 {
+                                            still_data = true;
+                                        }
+                                    }
+                                    if err_open {
+                                        raw_store32(avail_cell, 0);
+                                        if win_proc_peek_pipe(err_r, 0, 0, 0, avail_cell, 0) != 0 && raw_load32(avail_cell) > 0 {
+                                            still_data = true;
+                                        }
+                                    }
+                                    if !still_data { break; }
+                                }
+                            }
+                        }
+                        if out_open { let _ = win_close(out_r); }
+                        if err_open { let _ = win_close(err_r); }
+                        let _ = win_wait(hproc, 4294967295u32);
+                        let t1 = ds_monotonic_nanos();
+                        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 };
+                        let code_cell = page + 176384;
+                        raw_store32(code_cell, 0);
+                        let _ = win_proc_exit_code(hproc, code_cell);
+                        let exit_code = raw_load32(code_cell);
+                        let _ = win_close(hproc);
+                        win_proc_store_metrics(metrics_ref, exit_code, elapsed);
+                        rc = 0;
+                    }
+                } else {
+                    if ok1 {
+                        let _ = win_close(raw_load64(pipes + 0));
+                        let _ = win_close(raw_load64(pipes + 8));
+                    }
+                    rc = -8;
+                }
+            }
+        }
+    }
+    checked_release_scratch(page, 196608, 0);
+    rc
+}

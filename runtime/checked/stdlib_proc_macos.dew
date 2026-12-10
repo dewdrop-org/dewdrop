@@ -1,0 +1,513 @@
+// macOS (Darwin libSystem) process, argv, env, and path intrinsics for checked Dew.
+
+extern "dew.platform" {
+    fn macos_proc_environ() -> Address = "_NSGetEnviron";
+    fn macos_proc_getcwd(buf: Address, capacity: U64) -> Address = "getcwd";
+    fn macos_proc_getpid() -> U32 = "getpid";
+    fn macos_proc_pipe(fds: Address) -> U32 = "pipe";
+    fn macos_proc_fcntl(fd: U32, cmd: U32, arg: U64) -> U32 = "ddf_macos_fcntl";
+    fn macos_proc_wait4(pid: I32, wstatus: Address, options: U32, rusage: Address) -> I32 = "wait4";
+    fn macos_proc_execve(path: Address, argv: Address, envp: Address) -> U32 = "execve";
+    fn macos_proc_fchmodat(dirfd: U32, path: Address, mode: U32, flags: U32) -> U32 = "fchmodat";
+    fn macos_proc_faccessat(dirfd: U32, path: Address, mode: U32, flags: U32) -> U32 = "faccessat";
+    fn macos_proc_poll(fds: Address, nfds: U32, timeout_ms: I32) -> I32 = "poll";
+    fn macos_proc_spawn_exec(spec: Address) -> I64 = "ddf_macos_spawn_exec";
+}
+
+fn proc_cstr_len(ptr: Address) -> U32 {
+    var n = 0u32;
+    while n < 1048576 && raw_load8(ptr + u32_pair(n, 0)) != 0 {
+        n = n + 1;
+    }
+    n
+}
+
+fn proc_envp() -> Address {
+    let cell = macos_proc_environ();
+    if cell == 0 { 0u64 } else { raw_load64(cell) }
+}
+
+export fn ds_bytes_truncate(buf_ref: U64, new_len: U32) -> U32 {
+    let slot = borrowed_slot(buf_ref);
+    if new_len < raw_load32(slot) { raw_store32(slot, new_len); }
+    raw_load32(slot)
+}
+
+export fn ds_args_count() -> U32 {
+    let argc = raw_load64(proc_args_slot());
+    if argc > 4294967295u64 { 4294967295u32 } else { u32_low(argc) }
+}
+
+export fn ds_args_get(index: U32, output: U64) -> Bool {
+    let slot = proc_args_slot();
+    let argc = raw_load64(slot);
+    let argv = raw_load64(slot + 8);
+    let idx = u32_pair(index, 0);
+    if argv == 0 || idx >= argc { return false; }
+    let ptr = raw_load64(argv + (idx << 3));
+    if ptr == 0 { return false; }
+    let out_slot = borrowed_slot(output);
+    let len = proc_cstr_len(ptr);
+    stdlib_append_chunk(out_slot, ptr, len);
+    true
+}
+
+export fn ds_env_get(name_ref: U64, output: U64) -> Bool {
+    let name_slot = borrowed_slot(name_ref);
+    let name_len = raw_load32(name_slot);
+    if name_len == 0 || name_len >= 4096 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var found = false;
+    if stdlib_copy_path(name_slot, page, name_len) {
+        let val_ptr = env_value(page);
+        if val_ptr != 0 {
+            let val_len = proc_cstr_len(val_ptr);
+            let out_slot = borrowed_slot(output);
+            stdlib_append_chunk(out_slot, val_ptr, val_len);
+            found = true;
+        }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    found
+}
+
+export fn ds_env_cwd(output: U64) -> Bool {
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    let res = macos_proc_getcwd(page, 4096);
+    var ok = false;
+    if res != 0 {
+        let len = proc_cstr_len(page);
+        let out_slot = borrowed_slot(output);
+        stdlib_append_chunk(out_slot, page, len);
+        ok = true;
+    }
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+fn proc_u32_from_i32(v: I32) -> U32 { i32_bits(v) }
+
+export fn ds_proc_pid() -> U32 { macos_proc_getpid() }
+
+export fn ds_proc_exit(code: I32) -> Unit {
+    checked_exit(proc_u32_from_i32(code) & 255u32);
+}
+
+export fn ds_proc_chmod(path_ref: U64, mode: U32) -> I32 {
+    let path_slot = borrowed_slot(path_ref);
+    let path_len = raw_load32(path_slot);
+    if path_len == 0 || path_len >= 4096 { return -6; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return -8; }
+    var rc = -6;
+    if stdlib_copy_path(path_slot, page, path_len) {
+        let r = macos_proc_fchmodat(4294967294u32, page, mode, 0);
+        rc = if r != 0 { macos_last_io_err() } else { 0 };
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+export fn ds_proc_is_executable(path_ref: U64) -> Bool {
+    let path_slot = borrowed_slot(path_ref);
+    let path_len = raw_load32(path_slot);
+    if path_len == 0 || path_len >= 4096 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var ok = false;
+    if stdlib_copy_path(path_slot, page, path_len) {
+        let r = macos_proc_faccessat(4294967294u32, page, 1u32, 0u32);
+        if r == 0 { ok = true; }
+    }
+    checked_release_scratch(page, 65536, 4096);
+    ok
+}
+
+fn proc_copy_packed(slot: Address, dest: Address, max_bytes: U32) -> U32 {
+    let count = raw_load32(slot);
+    if count >= max_bytes { return 4294967295u32; }
+    let is_bytes = slot_is_bytes(slot);
+    let src = raw_load64(slot + 16);
+    if is_bytes {
+        if count != 0 { memcpy(dest, src, u32_pair(count, 0)); }
+    } else {
+        var i = 0u32;
+        while i < count {
+            raw_store8(dest + u32_pair(i, 0), raw_load8(src + (u32_pair(i, 0) << 2)));
+            i = i + 1;
+        }
+    }
+    raw_store8(dest + u32_pair(count, 0), 0);
+    count
+}
+
+fn proc_build_argv_ptrs(text_buf: Address, text_len: U32, ptr_table: Address, max_ptrs: U32) -> U32 {
+    var argc = 0u32;
+    var pos = 0u32;
+    while pos < text_len {
+        if argc + 1 >= max_ptrs { return 4294967295u32; }
+        raw_store64(ptr_table + (u32_pair(argc, 0) << 3), text_buf + u32_pair(pos, 0));
+        argc = argc + 1;
+        while pos < text_len && raw_load8(text_buf + u32_pair(pos, 0)) != 0 {
+            pos = pos + 1;
+        }
+        if pos < text_len { pos = pos + 1; }
+    }
+    raw_store64(ptr_table + (u32_pair(argc, 0) << 3), 0);
+    argc
+}
+
+fn proc_open_devnull(writing: Bool) -> I32 {
+    let page = checked_take_scratch(65536);
+    if page == 0 { return -1; }
+    // "/dev/null\0"
+    raw_store8(page + 0, 47);
+    raw_store8(page + 1, 100);
+    raw_store8(page + 2, 101);
+    raw_store8(page + 3, 118);
+    raw_store8(page + 4, 47);
+    raw_store8(page + 5, 110);
+    raw_store8(page + 6, 117);
+    raw_store8(page + 7, 108);
+    raw_store8(page + 8, 108);
+    raw_store8(page + 9, 0);
+    let flags = if writing { 16777217u32 } else { 16777216u32 }; // O_CLOEXEC | (O_WRONLY or O_RDONLY)
+    let fd = macos_io_openat(4294967294u32, page, flags, 0);
+    checked_release_scratch(page, 65536, 16);
+    if fd == 4294967295u32 { -1 } else { net_i32_from_bits(fd) }
+}
+
+fn proc_open_redir(path: Address, writing: Bool) -> I32 {
+    let flags = if writing { 16778753u32 } else { 16777216u32 }; // O_CLOEXEC | (O_WRONLY|O_CREAT|O_TRUNC)
+    var fd = macos_io_openat(4294967294u32, path, flags, 438);
+    while fd == 4294967295u32 && macos_errno() == 4 {
+        fd = macos_io_openat(4294967294u32, path, flags, 438);
+    }
+    if fd == 4294967295u32 { -1 } else { net_i32_from_bits(fd) }
+}
+
+fn proc_store_metrics(metrics_ref: U64, wstatus: U32, max_rss_bytes: U64, elapsed_ns: U64) -> Unit {
+    let slot = borrowed_slot(metrics_ref);
+    let sig = wstatus & 127u32;
+    let exit_code = if sig == 0u32 { (wstatus >> 8) & 255u32 } else { 128u32 + sig };
+    grow_slot(slot, 8);
+    let base = raw_load64(slot + 16);
+    raw_store64(base + 0, u32_pair(exit_code, 0));
+    raw_store64(base + 8, u32_pair(sig, 0));
+    raw_store64(base + 16, max_rss_bytes);
+    raw_store64(base + 24, elapsed_ns);
+    raw_store32(slot, 8);
+}
+
+fn proc_wait_child(pid: I64, scratch: Address) -> I32 {
+    let pid32 = net_i32_from_bits(u32_low(i64_bits(pid)));
+    let wstatus_ptr = scratch;
+    let rusage_ptr = scratch + 16;
+    memset(rusage_ptr, 0, 160);
+    var res = macos_proc_wait4(pid32, wstatus_ptr, 0u32, rusage_ptr);
+    while res < 0 && macos_errno() == 4 {
+        res = macos_proc_wait4(pid32, wstatus_ptr, 0u32, rusage_ptr);
+    }
+    if res < 0 { macos_last_io_err() } else { 0 }
+}
+
+fn macos_make_cloexec_pipe(fds: Address) -> Bool {
+    if macos_proc_pipe(fds) != 0 { return false; }
+    let rfd = raw_load32(fds);
+    let wfd = raw_load32(fds + 4);
+    let _ = macos_proc_fcntl(rfd, 2u32, 1u64); // F_SETFD, FD_CLOEXEC
+    let _ = macos_proc_fcntl(wfd, 2u32, 1u64);
+    true
+}
+
+export fn ds_proc_exec(program_ref: U64, packed_argv_ref: U64) -> I32 {
+    let prog_slot = borrowed_slot(program_ref);
+    let prog_len = raw_load32(prog_slot);
+    if prog_len == 0 || prog_len >= 4096 { return -6; }
+    let argv_slot = borrowed_slot(packed_argv_ref);
+    let argv_bytes = raw_load32(argv_slot);
+    let extent = if argv_bytes + 16384 > 65536 {
+        ((u32_pair(argv_bytes, 0) + 16384 + 65535) >> 16) << 16
+    } else { 65536u64 };
+    let page = checked_take_scratch(extent);
+    if page == 0 { return -8; }
+    var rc = -6;
+    if stdlib_copy_path(prog_slot, page, prog_len) {
+        let ptr_table = page + 4096;
+        let text_buf = page + 12288;
+        let max_text = u32_low(extent - 12288);
+        let copied = proc_copy_packed(argv_slot, text_buf, max_text);
+        if copied != 4294967295u32 {
+            let argc = proc_build_argv_ptrs(text_buf, copied, ptr_table, 1024);
+            if argc != 4294967295u32 {
+                let _ = macos_proc_execve(page, ptr_table, proc_envp());
+                rc = macos_last_io_err();
+            }
+        }
+    }
+    checked_release_scratch(page, extent, 4096);
+    rc
+}
+
+export fn ds_proc_run(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, io_paths_ref: U64, flags: U32, metrics_ref: U64) -> I32 {
+    let prog_slot = borrowed_slot(program_ref);
+    let prog_len = raw_load32(prog_slot);
+    if prog_len == 0 || prog_len >= 4096 { return -6; }
+    let cwd_slot = borrowed_slot(cwd_ref);
+    let cwd_len = raw_load32(cwd_slot);
+    if cwd_len >= 4096 { return -6; }
+    let io_slot = borrowed_slot(io_paths_ref);
+    let io_len = raw_load32(io_slot);
+    if io_len >= 12280 { return -6; }
+    let argv_slot = borrowed_slot(packed_argv_ref);
+    let argv_bytes = raw_load32(argv_slot);
+    let needed = u32_pair(argv_bytes, 0) + 30720;
+    let extent = if needed > 65536 { ((needed + 65535) >> 16) << 16 } else { 65536u64 };
+    let page = checked_take_scratch(extent);
+    if page == 0 { return -8; }
+
+    var rc = -6;
+    var fd_in = -1i32;
+    var fd_out = -1i32;
+    var fd_err = -1i32;
+    if stdlib_copy_path(prog_slot, page, prog_len) {
+        var cwd_ptr = 0u64;
+        var cwd_ok = true;
+        if cwd_len != 0 {
+            cwd_ok = stdlib_copy_path(cwd_slot, page + 4096, cwd_len);
+            cwd_ptr = page + 4096;
+        }
+        let io_buf = page + 8192;
+        let io_copied = proc_copy_packed(io_slot, io_buf, 12280);
+        let ptr_table = page + 21504;
+        let text_buf = page + 29696;
+        let copied = proc_copy_packed(argv_slot, text_buf, u32_low(extent - 29696));
+        if cwd_ok && io_copied != 4294967295u32 && copied != 4294967295u32 {
+            let argc = proc_build_argv_ptrs(text_buf, copied, ptr_table, 1024);
+            if argc != 4294967295u32 {
+                let p0 = io_buf;
+                let l0 = proc_cstr_len(p0);
+                let p1 = if l0 + 1 <= io_copied { p0 + u32_pair(l0 + 1, 0) } else { io_buf + u32_pair(io_copied, 0) };
+                let l1 = proc_cstr_len(p1);
+                let p2 = if l0 + 1 + l1 + 1 <= io_copied { p1 + u32_pair(l1 + 1, 0) } else { io_buf + u32_pair(io_copied, 0) };
+                let l2 = proc_cstr_len(p2);
+
+                var io_ok = true;
+                if l0 != 0 {
+                    fd_in = proc_open_redir(p0, false);
+                    if fd_in < 0 { io_ok = false; }
+                } else if (flags & 1u32) != 0u32 {
+                    fd_in = proc_open_devnull(false);
+                    if fd_in < 0 { io_ok = false; }
+                }
+                if io_ok {
+                    if l1 != 0 {
+                        fd_out = proc_open_redir(p1, true);
+                        if fd_out < 0 { io_ok = false; }
+                    } else if (flags & 2u32) != 0u32 {
+                        fd_out = proc_open_devnull(true);
+                        if fd_out < 0 { io_ok = false; }
+                    }
+                }
+                if io_ok {
+                    if l2 != 0 {
+                        fd_err = proc_open_redir(p2, true);
+                        if fd_err < 0 { io_ok = false; }
+                    } else if (flags & 4u32) != 0u32 {
+                        fd_err = proc_open_devnull(true);
+                        if fd_err < 0 { io_ok = false; }
+                    }
+                }
+
+                if io_ok {
+                    let spec = page + 20480;
+                    raw_store64(spec + 0, page);
+                    raw_store64(spec + 8, ptr_table);
+                    raw_store64(spec + 16, proc_envp());
+                    raw_store64(spec + 24, cwd_ptr);
+                    raw_store32(spec + 32, proc_u32_from_i32(fd_in));
+                    raw_store32(spec + 36, proc_u32_from_i32(fd_out));
+                    raw_store32(spec + 40, proc_u32_from_i32(fd_err));
+                    let t0 = ds_monotonic_nanos();
+                    let pid = macos_proc_spawn_exec(spec);
+                    if fd_in >= 0 { let _ = close_source(proc_u32_from_i32(fd_in)); fd_in = -1; }
+                    if fd_out >= 0 { let _ = close_source(proc_u32_from_i32(fd_out)); fd_out = -1; }
+                    if fd_err >= 0 { let _ = close_source(proc_u32_from_i32(fd_err)); fd_err = -1; }
+                    if pid < 0 {
+                        rc = -1;
+                    } else {
+                        let wait_buf = page + 20544;
+                        rc = proc_wait_child(pid, wait_buf);
+                        let t1 = ds_monotonic_nanos();
+                        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 };
+                        if rc == 0 {
+                            let wstatus = raw_load32(wait_buf);
+                            // On Darwin, struct rusage.ru_maxrss (offset +32) is already in bytes.
+                            let rss_bytes = raw_load64(wait_buf + 16 + 32);
+                            proc_store_metrics(metrics_ref, wstatus, rss_bytes, elapsed);
+                        }
+                    }
+                } else {
+                    rc = -1;
+                }
+            }
+        }
+    }
+    if fd_in >= 0 { let _ = close_source(proc_u32_from_i32(fd_in)); }
+    if fd_out >= 0 { let _ = close_source(proc_u32_from_i32(fd_out)); }
+    if fd_err >= 0 { let _ = close_source(proc_u32_from_i32(fd_err)); }
+    checked_release_scratch(page, extent, 4096);
+    rc
+}
+
+export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, stdout_ref: U64, stderr_ref: U64, metrics_ref: U64) -> I32 {
+    let prog_slot = borrowed_slot(program_ref);
+    let prog_len = raw_load32(prog_slot);
+    if prog_len == 0 || prog_len >= 4096 { return -6; }
+    let cwd_slot = borrowed_slot(cwd_ref);
+    let cwd_len = raw_load32(cwd_slot);
+    if cwd_len >= 4096 { return -6; }
+    let argv_slot = borrowed_slot(packed_argv_ref);
+    let argv_bytes = raw_load32(argv_slot);
+    let needed = u32_pair(argv_bytes, 0) + 32768;
+    let extent = if needed > 65536 { ((needed + 65535) >> 16) << 16 } else { 65536u64 };
+    let page = checked_take_scratch(extent);
+    if page == 0 { return -8; }
+
+    var rc = -6;
+    if stdlib_copy_path(prog_slot, page, prog_len) {
+        var cwd_ptr = 0u64;
+        var cwd_ok = true;
+        if cwd_len != 0 {
+            cwd_ok = stdlib_copy_path(cwd_slot, page + 4096, cwd_len);
+            cwd_ptr = page + 4096;
+        }
+        let ptr_table = page + 16384;
+        let text_buf = page + 24576;
+        let copied = proc_copy_packed(argv_slot, text_buf, u32_low(extent - 24576));
+        if cwd_ok && copied != 4294967295u32 {
+            let argc = proc_build_argv_ptrs(text_buf, copied, ptr_table, 1024);
+            if argc != 4294967295u32 {
+                let pipes = page + 8192;
+                let ok1 = macos_make_cloexec_pipe(pipes);
+                let ok2 = if ok1 { macos_make_cloexec_pipe(pipes + 8) } else { false };
+                if ok1 && ok2 {
+                    let out_r = raw_load32(pipes);
+                    let out_w = raw_load32(pipes + 4);
+                    let err_r = raw_load32(pipes + 8);
+                    let err_w = raw_load32(pipes + 12);
+                    let spec = page + 8256;
+                    raw_store64(spec + 0, page);
+                    raw_store64(spec + 8, ptr_table);
+                    raw_store64(spec + 16, proc_envp());
+                    raw_store64(spec + 24, cwd_ptr);
+                    raw_store32(spec + 32, 4294967295u32);
+                    raw_store32(spec + 36, out_w);
+                    raw_store32(spec + 40, err_w);
+                    let t0 = ds_monotonic_nanos();
+                    let pid = macos_proc_spawn_exec(spec);
+                    let _ = close_source(out_w);
+                    let _ = close_source(err_w);
+                    if pid < 0 {
+                        let _ = close_source(out_r);
+                        let _ = close_source(err_r);
+                        rc = -1;
+                    } else {
+                        let pfd = page + 8320;
+                        let rbuf = page + 8384;
+                        var out_open = true;
+                        var err_open = true;
+                        let out_slot = borrowed_slot(stdout_ref);
+                        let err_slot = borrowed_slot(stderr_ref);
+                        while out_open || err_open {
+                            raw_store32(pfd + 0, if out_open { out_r } else { 4294967295u32 });
+                            raw_store32(pfd + 4, 1u32); // POLLIN=1, revents=0
+                            raw_store32(pfd + 8, if err_open { err_r } else { 4294967295u32 });
+                            raw_store32(pfd + 12, 1u32);
+                            let pr = macos_proc_poll(pfd, 2, -1);
+                            if pr < 0 && macos_errno() == 4 { continue; }
+                            if pr < 0 { break; }
+                            if out_open {
+                                let rev = raw_load32(pfd + 4) >> 16;
+                                if (rev & 25u32) != 0u32 { // POLLIN|POLLERR|POLLHUP
+                                    var got = macos_io_read(out_r, rbuf, 7936);
+                                    while got == 18446744073709551615u64 && macos_errno() == 4 {
+                                        got = macos_io_read(out_r, rbuf, 7936);
+                                    }
+                                    if got == 0 || got == 18446744073709551615u64 {
+                                        let _ = close_source(out_r);
+                                        out_open = false;
+                                    } else {
+                                        stdlib_append_chunk(out_slot, rbuf, u32_low(got));
+                                    }
+                                }
+                            }
+                            if err_open {
+                                let rev = raw_load32(pfd + 12) >> 16;
+                                if (rev & 25u32) != 0u32 {
+                                    var got = macos_io_read(err_r, rbuf, 7936);
+                                    while got == 18446744073709551615u64 && macos_errno() == 4 {
+                                        got = macos_io_read(err_r, rbuf, 7936);
+                                    }
+                                    if got == 0 || got == 18446744073709551615u64 {
+                                        let _ = close_source(err_r);
+                                        err_open = false;
+                                    } else {
+                                        stdlib_append_chunk(err_slot, rbuf, u32_low(got));
+                                    }
+                                }
+                            }
+                        }
+                        if out_open { let _ = close_source(out_r); }
+                        if err_open { let _ = close_source(err_r); }
+                        let wait_buf = page + 8384;
+                        rc = proc_wait_child(pid, wait_buf);
+                        let t1 = ds_monotonic_nanos();
+                        let elapsed = if t1 >= t0 { t1 - t0 } else { 0u64 };
+                        if rc == 0 {
+                            let wstatus = raw_load32(wait_buf);
+                            let rss_bytes = raw_load64(wait_buf + 16 + 32);
+                            proc_store_metrics(metrics_ref, wstatus, rss_bytes, elapsed);
+                        }
+                    }
+                } else {
+                    if ok1 {
+                        let _ = close_source(raw_load32(pipes));
+                        let _ = close_source(raw_load32(pipes + 4));
+                    }
+                    rc = -8;
+                }
+            }
+        }
+    }
+    checked_release_scratch(page, extent, 4096);
+    rc
+}
+
+export fn ds_proc_same_file(a_ref: U64, b_ref: U64) -> Bool {
+    let a_slot = borrowed_slot(a_ref);
+    let b_slot = borrowed_slot(b_ref);
+    let a_len = raw_load32(a_slot);
+    let b_len = raw_load32(b_slot);
+    if a_len == 0 || b_len == 0 || a_len >= 4096 || b_len >= 4096 { return false; }
+    let page = checked_take_scratch(65536);
+    if page == 0 { return false; }
+    var same = false;
+    if stdlib_copy_path(a_slot, page, a_len) && stdlib_copy_path(b_slot, page + 4096, b_len) {
+        let st_a = page + 8192;
+        let st_b = page + 8448;
+        let ra = macos_io_fstatat(4294967294u32, page, st_a, 0);
+        let rb = macos_io_fstatat(4294967294u32, page + 4096, st_b, 0);
+        if ra == 0 && rb == 0 {
+            let dev_a = raw_load32(st_a + 0);
+            let dev_b = raw_load32(st_b + 0);
+            let ino_a = raw_load64(st_a + 8);
+            let ino_b = raw_load64(st_b + 8);
+            same = dev_a == dev_b && ino_a == ino_b;
+        }
+    }
+    checked_release_scratch(page, 65536, 0);
+    same
+}

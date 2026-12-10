@@ -74,23 +74,40 @@ def _desktop_runtime_object(args, work, runtime, arch, host, triple, defines, tr
     return runtime_obj
 
 
-def desktop_objects(args, work, arch, artifact, translate, *, tasks=False):
+def _artifact_needs_windows_net(artifact, machine):
+    from link_native import object_sections, undefined_symbols
+    parts = object_sections(artifact.read_bytes(), machine)
+    return any(sym.startswith(("ds_tcp_", "ds_net_", "ds_http_", "ds_tls_")) for sym in undefined_symbols(parts))
+
+
+def desktop_objects(args, work, arch, artifact, translate, *, tasks=False, windows_net=None):
     host = args.platform.split("-", 1)[0]
     macho = host == "macos"
     machine = 62 if arch == "x86_64" else 183
     triple = f"{arch}-apple-macos12" if macho else f"{arch}-windows-gnu"
-    runtime = compile_checked(args, work, arch, host, tasks=tasks)
+    debugger_host = getattr(args, "debugger_host", False)
+    compiler_only = args.compiler_host and not debugger_host
+    if host == "windows" and not compiler_only and windows_net is None:
+        windows_net = _artifact_needs_windows_net(artifact, machine)
+    use_win_net = host == "windows" and not compiler_only and bool(windows_net)
+    runtime = compile_checked(args, work, arch, host, tasks=tasks, windows_net=use_win_net)
     inspect = getattr(args, "native_debug_inspect", False)
     program_source = work / "program.S"
     program_source.write_text("\n".join(translate(
         artifact.read_bytes(), machine, host, args.fixture_host, args.compiler_host)) + "\n",
         encoding="utf-8")
-    storage = native_storage(work, host, compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)
+    storage = native_storage(work, host, compiler_host=args.compiler_host,
+                             debugger_host=debugger_host, tasks=tasks, inspect=inspect)
     sources = [program_source, storage,
                CHECKED / "desktop_entry.S", ROOT / "runtime" / "bridge.S"]
-    if not macho:
+    if macho:
+        if not compiler_only:
+            sources.append(CHECKED / "macos_abi.S")
+    else:
         sources.append(FOUNDATION / "windows_abi.S")
-        if getattr(args, "debugger_host", False):
+        if use_win_net:
+            sources.append(CHECKED / "windows_net_abi.S")
+        if debugger_host:
             sources.append(ROOT / "dewbug" / "native" / "windows_debug_abi.S")
     if tasks:
         sources.extend((CHECKED / "desktop_tasks.S", CHECKED / "task_options.S"))
@@ -202,15 +219,18 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
                          translate, verify_providers, tasks=False,
                          link_dirs=(), link_libs=(), link_args=()):
     host = args.platform.split("-", 1)[0]
+    machine = 62 if arch == "x86_64" else 183
+    debugger_host = getattr(args, "debugger_host", False)
+    compiler_only = args.compiler_host and not debugger_host
+    windows_net = (host == "windows" and not compiler_only and _artifact_needs_windows_net(artifact, machine))
     sdk = macos_sdk(args.macos_sdk) if host == "macos" else None
-    objects = desktop_objects(args, work, arch, artifact, translate, tasks=tasks)
+    objects = desktop_objects(args, work, arch, artifact, translate, tasks=tasks, windows_net=windows_net)
     verify_providers(providers, (*objects, *foreign_objects), args)
     inputs = (*objects, *providers, *foreign_objects)
     output = args.output.resolve()
     if host == "macos":
         staged = work / "linked" / output.name
         staged.parent.mkdir(parents=True, exist_ok=True)
-        machine = 62 if arch == "x86_64" else 183
         order_file = macos_locality_order_file(work, machine, (artifact.read_bytes(),))
         link_macos_objects(args, arch, sdk, inputs, staged, order_file=order_file,
                            link_dirs=link_dirs, link_libs=link_libs, link_args=link_args)
@@ -226,11 +246,16 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
         publish_file_atomic(staged, output)
         return
 
+    dlltool_arch = "arm64" if arch == "aarch64" else "i386:x86-64"
     library = work / "kernel32.lib"
     def_file = (ROOT / "dewbug" / "native" / "kernel32_debug.def"
-                if getattr(args, "debugger_host", False) else FOUNDATION / "kernel32.def")
-    command(args.llvm_dlltool, "-m", "arm64" if arch == "aarch64" else "i386:x86-64",
-            "-d", def_file, "-l", library)
+                if debugger_host else FOUNDATION / "kernel32.def")
+    command(args.llvm_dlltool, "-m", dlltool_arch, "-d", def_file, "-l", library)
+    sys_libs = [library]
+    if windows_net:
+        ws2_lib = work / "ws2_32.lib"
+        command(args.llvm_dlltool, "-m", dlltool_arch, "-d", FOUNDATION / "ws2_32.def", "-l", ws2_lib)
+        sys_libs.append(ws2_lib)
     win_dirs = tuple(f"/LIBPATH:{path}" for path in link_dirs)
     win_libs = tuple(lib if lib.lower().endswith(".lib") else f"{lib}.lib" for lib in link_libs)
     if getattr(args, "native_debug_info", "none") != "none":
@@ -240,13 +265,14 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
         debug = ("/debug:full", "/Brepro", f"/pdb:{symbols}", "/pdbaltpath:%_PDB%",
                  "/pdbsourcepath:/dew-build")
         staged_inputs = tuple(path.relative_to(work) if path.is_relative_to(work) else path for path in inputs)
+        staged_sys_libs = tuple(lib.name for lib in sys_libs)
         subprocess.run((args.lld, "-flavor", "link", "/entry:mainCRTStartup", "/subsystem:console",
                         "/nodefaultlib", f"/out:{staged}", *debug, *win_dirs, *staged_inputs,
-                        *win_libs, library.name, *link_args), cwd=work, check=True)
+                        *win_libs, *staged_sys_libs, *link_args), cwd=work, check=True)
         publish_file_atomic(work / symbols, desktop_symbols(output, host))
         publish_file_atomic(work / staged, output)
         return
     staged = work / output.name
     command(args.lld, "-flavor", "link", "/entry:mainCRTStartup", "/subsystem:console",
-            "/nodefaultlib", f"/out:{staged}", *win_dirs, *inputs, *win_libs, library, *link_args)
+            "/nodefaultlib", f"/out:{staged}", *win_dirs, *inputs, *win_libs, *sys_libs, *link_args)
     publish_file_atomic(staged, output)

@@ -352,8 +352,10 @@ def package(args) -> None:
                         raise RuntimeError(f"packaged dew {' '.join(subcmd)} failed with status {result.returncode}: "
                                            f"{result.stderr!r}")
             if args.compiler_kind == "dew" and not args.launcher:
-                dis_bin = extracted / f"dewdis{suffix}"
+                exe_suffix = ".exe" if args.windows else ""
+                dis_bin = extracted / f"dewdis{exe_suffix}"
                 if dis_bin.is_file():
+                    dis_bin.chmod(0o755)
                     dis_res = subprocess.run((dis_bin, "--help"), cwd=work, capture_output=True, timeout=30)
                     if dis_res.returncode or dis_res.stderr or b"usage: dewdis" not in dis_res.stdout:
                         raise RuntimeError(f"packaged dewdis --help failed with status {dis_res.returncode}: "

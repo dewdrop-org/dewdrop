@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from check_desktop_runtime import STDLIB_SMOKE_NAME, STDLIB_SMOKE_SOURCES
 from check_self_host_native import PACKAGE_CASE, fixture_profile, package_sources
 from self_host_matrix import EXECUTION_PROBES, HOST_PLATFORMS, SELF_HOST_NATIVE_TARGETS, native_host_os
 
@@ -53,6 +54,24 @@ def stage_platform(compiler, platform, probe_dir, fixtures_dir, artifacts_dir):
         run((
             sys.executable, ROOT / "scripts" / "link_native.py",
             platform, obj, platform_dir / f"{name}{suffix}",
+            *link_options,
+        ))
+    smoke_obj = probe_dir / f"{STDLIB_SMOKE_NAME}.{platform}.o"
+    with smoke_obj.open("wb") as stream:
+        run((compiler, f"-Dtarget={arch}", f"-Dos={os_name}", *(ROOT / s for s in STDLIB_SMOKE_SOURCES)), stdout=stream)
+    run((
+        sys.executable, ROOT / "scripts" / "link_native.py",
+        platform, smoke_obj, platform_dir / f"{STDLIB_SMOKE_NAME}{suffix}",
+        *link_options,
+    ))
+    if os_name in ("macos", "windows"):
+        dis_sources = [ROOT / line.strip() for line in (ROOT / "tooling/dis/sources.txt").read_text(encoding="utf-8").splitlines() if line.strip()]
+        dis_obj = probe_dir / f"dewdis.{platform}.o"
+        with dis_obj.open("wb") as stream:
+            run((compiler, f"-Dtarget={arch}", f"-Dos={os_name}", *dis_sources), stdout=stream)
+        run((
+            sys.executable, ROOT / "scripts" / "link_native.py",
+            platform, dis_obj, platform_dir / f"dewdis{suffix}",
             *link_options,
         ))
 
