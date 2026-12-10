@@ -23,16 +23,36 @@ The machine-readable module and symbol table lives in `stdlib/manifest.json` (ge
 
 ## First shelf
 
-- `numbers.dew`: checked whole-string decimal parsers and append-based decimal
-  formatting for `U32`, `I32`, `U64`, and `I64`.
+- `numbers.dew`: checked whole-string and `Ref<Array<U8>>`/slice parsers and
+  append-based formatters for decimal, hexadecimal, binary, and arbitrary-radix
+  integers (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`) plus `F64` parsing
+  and fixed-point formatting.
 - `option.dew`: an optional explicit declaration of the prelude's `Option<T>`.
-- `arrays.dew`: extend, repeat, copy, range-copy, reverse, and `U32` search
-  helpers for growable arrays.
-- `bytes.dew`: equality, ordering, prefix/suffix/search, ASCII case conversion,
-  and copying immutable strings into growable byte arrays.
+- `arrays.dew`: by-reference (`Ref<Array<t>>`) extend, repeat, fill, copy,
+  range-copy, reverse, scalar linear search, and `truncate`/`clear`/`pop`/
+  `swap_remove`/`reserve` helpers for growable arrays.
+- `bytes.dew`: immutable `String` and zero-copy `Ref<Array<U8>>`/slice equality,
+  ordering, case-insensitive comparison, prefix/suffix/search, ASCII
+  classification and case folding, trim, `split_once`, `replace`, and buffer
+  lifecycle helpers.
+- `utf8.dew`: pure-Dew UTF-8 codepoint decoding/encoding (`utf8_decode_next`,
+  `utf8_encode_char`, `utf8_char_count`, `utf8_is_char_boundary`) and
+  UTF-8 ↔ UTF-16LE (`w"..."`) conversion.
+- `strlist.dew` *(requires `bytes.dew`)*: single-slot NUL-separated `StringList`
+  (`strlist_new`, `strlist_push_*`, `strlist_count`, `strlist_get`,
+  `strlist_contains*`, `strlist_sort`).
+- `crypto.dew`: pure-Dew zero-libc digests and checksums (`sha256`, `sha256_hex`,
+  `sha1`, `sha1_hex`, `hmac_sha256`, `hmac_sha256_hex`, `crc32`, `crc32_update`,
+  `fnv1a64`, `ct_bytes_equal`).
+- `math.dew`: pure-Dew zero-libc IEEE-754 math (`MATH_PI`, `MATH_E`, `f64_sqrt`,
+  `f64_exp`, `f64_ln`/`log2`/`log10`, `f64_pow`, `f64_sin`/`cos`/`tan`,
+  `f64_atan`/`atan2`/`asin`/`acos`, `f64_hypot`, `f64_erf`/`erfc`, rounding,
+  classification) and portable integer bitops (`rotl`/`rotr`, `clz`/`ctz`,
+  `popcnt`, `bswap`, `next_pow2`).
 - `sort.dew`: ascending in-place introsort for every ordered integer
   array type currently supported by Dew's growable arrays (see also
-  `fast_sort.dew` for linear-time radix and counting sorts).
+  `fast_sort.dew` for linear-time radix/counting sorts, total-order float
+  bit-array sorts, and native `fn_ptr` comparator sorts).
 
 Parsers return `Option<T>` and reject empty strings, signs without digits,
 non-decimal bytes, and overflow. Formatting, mutation, and append helpers return
@@ -142,16 +162,18 @@ compiled by native- and WASI-hosted Dew compilers.
 
 `json.dew` reads UTF-8 from a borrowed `Array<U8>`. `json_parse` appends
 three `U32` words per token to a caller-owned array: kind, start byte, and
-exclusive end byte. Kinds 1–9 are object begin, object end, array begin, array
-end, string, number, true, false, and null. String token ranges include the
-quotes, and object keys precede their values in the stream. `json_print`
-validates and appends compact JSON to a byte array, preserving object order,
-duplicate keys, string escapes, and number spelling. Both return zero on
-success, the error byte offset plus one for invalid input, and
-`4294967295u32` if input storage exceeds the runtime's temporary buffer limit.
-Validation errors leave the caller's output intact. Use
-`json_string_value` with a string token's byte range to append the decoded
-UTF-8. Use `json_quote` to append a JSON string literal from UTF-8 bytes.
+exclusive end byte. Named constants `JSON_OBJ_BEGIN`..`JSON_NULL` (1–9) and
+`JSON_NOT_FOUND` identify token kinds (string ranges include quotes, and object
+keys precede their values). Tape navigation helpers (`json_token_count`,
+`json_token_kind`/`start`/`end`, `json_skip`, `json_decode_string`,
+`json_object_get[_bytes][_pos]`, `json_array_len`/`get[_pos]`,
+`json_token_is_null`/`as_bool`/`as_u64`/`as_i64`) traverse parsed tokens directly
+without allocating a DOM. `json_print` and `json_pretty` validate and append
+compact or indented JSON, preserving object order, duplicate keys, string
+escapes, and number spelling. Validation errors return the error byte offset
+plus one (or `4294967295u32` on temp buffer overflow) and leave the caller's
+output intact. Use `json_string_value` and `json_quote` for raw string decoding
+and quoting.
 
 `buffers.dew` supplies `ByteBuffer` and `StringBuilder`. Create a buffer with `buffer_new`, then borrow it to
 reserve capacity, append, or push bytes. `builder_append` adds a `String`.
@@ -193,29 +215,31 @@ Run the networking fixtures with
 `python3 scripts/check_stdlib_modules.py --wasi-sockets-adapter path/to/adapter.wasm net`.
 
 `http.dew` provides a blocking, cleartext HTTP/1.1 client over the runtime TCP implementation.
-`http_request(url, method, &request_body, &headers, &response_body, max_body)`
-returns the final status code. It appends CRLF-terminated response header
-lines and the decoded body to separate arrays. It handles content-length,
-chunked and close-delimited responses, and bodyless HEAD, 204 and 304
-responses. It opens one connection per request. Transport, URL, framing
-and size failures return zero and leave the two output arrays intact.
+`http_request` and `http_request_bytes` return the final status code, append
+CRLF-terminated response header lines and the decoded body to separate arrays,
+and handle content-length, chunked and close-delimited responses, plus bodyless
+HEAD, 204 and 304 responses. Use `http_header_get` for case-insensitive lookup
+over captured response headers. Transport, URL, framing and size failures return
+zero and leave the two output arrays intact.
 
 `random.dew` supplies the deterministic SplitMix64 sequence. Store the
 result of `random_seed` in a caller-owned `U64` and pass a reference to
-`random_next_u64`, `random_next_u32`, or `random_bounded`. Bounded draws
-are uniform in the range from zero through one less than the nonzero bound.
+`random_next_u64`, `random_next_u32`, `random_bounded`, `random_u64_bounded`,
+`random_bool`, `random_f64`, `random_fill_bytes`, or in-place Fisher–Yates
+`random_shuffle_u32`/`random_shuffle_u64`.
 
 `url.dew` parses absolute ASCII URLs with an authority, including bracketed
 IPv6 hosts and optional ports. `url_parse` and `url_parse_bytes` append
-13 words: start and exclusive end offsets for scheme, authority, host, path,
-query and fragment, then the numeric port. An absent query, fragment or port
-is represented by all ones. The offsets refer to the input, and query and
-fragment ranges exclude their delimiters.
+13 words addressed by named `URL_*` offset constants (`URL_ABSENT` when a
+query, fragment, or port is omitted), alongside RFC 3986 percent-encoding
+(`url_encode`, `url_encode_str`, `url_decode`, `url_decode_slice`) and query
+helpers (`url_query_get`, `url_query_append`).
 
 `base64.dew` and `hex.dew` append encoded or decoded bytes to caller-owned
-arrays. Base64 uses the standard padded alphabet. Hex emits lowercase and
-accepts either case. Decoders return false for malformed input and leave the
-output unchanged.
+arrays. `base64.dew` provides runtime-accelerated standard padded Base64 plus
+pure-Dew unpadded (`base64_*_nopad`) and URL-safe (`base64url_*`,
+`base64url_*_nopad`) variants. Hex emits lowercase and accepts either case.
+Decoders return false for malformed input and leave the output unchanged.
 
 `heap.dew` supplies a cache-friendly 4-ary min-heap (`BinaryHeap`) and max-heap
 (`MaxHeap`) ordered by `U64`, backed by freestanding runtime kernels with `O(N)`
@@ -225,11 +249,10 @@ and payload values, pack the priority into the high word and the payload into
 the low word.
 
 `time.dew` exposes signed Unix seconds and monotonic nanoseconds on Linux
-and WASI. Clock failure yields the minimum `I64` for `epoch_seconds` or the
-maximum `U64` for `monotonic_nanos`. Durations use unsigned nanoseconds.
-Overflow or reversed instants yield the maximum `U64`. `time_iso_utc` appends
-a UTC timestamp for years 0000 through 9999, with nine fractional digits when
-the nanosecond argument is nonzero.
+and WASI, duration unit helpers (`duration_from_secs`/`millis`/`micros`,
+`duration_seconds`/`millis`/`micros`), ISO-8601 UTC formatting (`time_iso_utc`),
+and civil UTC calendar conversion and parsing (`DateTimeUtc`, `time_from_epoch`,
+`time_to_epoch`, `time_is_leap_year`, `time_days_in_month`, `time_parse_iso_utc`).
 
 ### Core algebraic types, SWAR & high-performance collections
 
@@ -263,8 +286,9 @@ to freestanding Dew runtime kernels (`runtime/checked/collections_*.dew`):
 - `bitset.dew`: 64-bit word-packed `BitSet` with 128-bit SIMD bulk
   `and`/`or`/`xor`/`and_not`, SWAR popcount, and `O(popcount)` sparse iteration
   (`bitset_next_set`, `bitset_next_set_or`, `bitset_first_set`, `bitset_last_set`).
-- `arena.dew`: Generational dense `SlotMap` returning ABA-safe `SlotKey` (`U64`)
-  handles with `O(1)` insert, checked lookup, swap-remove, and dense iteration.
+- `arena.dew`: Generational dense `SlotMap` returning ABA-safe `pub opaque`
+  `SlotKey` handles with `O(1)` insert, checked lookup, swap-remove, and dense
+  iteration.
 - `lru.dew`: Fixed-capacity `O(1)` `LruCache` (SWAR hash index + intrusive
   doubly-linked list) with zero post-init allocations, `lru_peek`, and hit/miss
   counters.
@@ -282,7 +306,7 @@ to freestanding Dew runtime kernels (`runtime/checked/collections_*.dew`):
   `SearchResult`, `O(N)` Quickselect `nth_element_u64`/`i64`, `is_sorted`, and
   in-place `dedup`.
 - `bloom.dew`: 512-bit cache-line blocked `BloomFilter` (1 cache line per query
-  + SIMD `bloom_union`) and zero-allocation 64-bit register `MiniBloom`.
+  + SIMD `bloom_union`) and zero-allocation 64-bit register `pub opaque` `MiniBloom`.
 
 Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time collections`
 to verify every stdlib module on Linux x86-64 and WASI,
@@ -328,8 +352,9 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
 - `env.dew` *(requires `bytes.dew`)*: Process environment variable and working
   directory helpers (`env_get`, `env_get_bytes`, `env_has`, `env_cwd`).
 - `path.dew` *(standalone)*: Pure byte-level POSIX/portable filesystem path
-  manipulation (`path_is_abs`, `path_join`, `path_join_str`, `path_dirname`,
-  `path_basename`, `path_has_suffix`, `path_with_suffix`), portable across
+  manipulation (`path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`,
+  `path_dirname`, `path_basename`, `path_extension`, `path_stem`,
+  `path_normalize`, `path_has_suffix`, `path_with_suffix`), portable across
   native and WebAssembly.
 - `process.dew` *(requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`,
   `path.dew`, `fs.dew`)*: Native child process spawning, capture, `exec`,
@@ -338,25 +363,26 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
   `argv_push_str`, `argv_push_bytes`, `process_find_in_path`, `process_exec`,
   `process_run`, `process_run_io`, `process_run_to_file`, `process_capture`,
   `process_mkdir_p`).
-- `fs.dew`: Capability-oriented synchronous filesystem (`Dir`, `File`, `DirIter`,
-  `FileStat`, `SeekFrom`, `FileKind`) with `fs_cwd`, `fs_preopen`, `dir_open_dir`,
-  `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`,
-  `dir_remove_file`, `dir_rename`, `dir_iter_open`/`next`/`close`, `file_read`,
-  `file_write`, `file_pread`, `file_pwrite`, `file_seek`, `file_tell`,
-  `file_set_len`, `file_sync`, `file_sync_data`, `file_stat`, `file_close`, and
-  first-class stream adapters (`file_reader`, `file_writer`). Backed by zero-libc
-  Linux syscalls, WASI Preview 1, and native WASI 0.2.
-- `sockets.dew`: Typed IPv4/IPv6 sockets (`IpAddr`, `SocketAddr`, `TcpStream`,
-  `TcpListener`, `UdpSocket`, `Shutdown`) with `net_resolve_first`, `tcp_connect_addr`,
-  `tcp_listen_addr` (`SO_REUSEADDR`), `tcp_accept_stream`, `tcp_shutdown`,
-  `tcp_set_nodelay`, `tcp_set_timeout`, `tcp_reader`/`tcp_writer`, and full UDP
-  datagram operations (`udp_bind`, `udp_connect`, `udp_send_to`, `udp_recv_from`,
-  `udp_send`, `udp_recv`, `udp_set_timeout`, `udp_close`) on Linux (zero libc)
-  and pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`).
-- `tls.dew`: Host-supported TLS (`TlsStream`) with strict peer certificate and
-  hostname verification (`tls_connect`, `tls_connect_with_ca`, `tls_alpn`,
-  `tls_reader`, `tls_writer`, `tls_shutdown`, `tls_close`, and method-first
-  [`https_request`](../docs/guide/05-stdlib-handbook.md#host-tls-13--streaming-https-stdlibtlsdew)).
+- `fs.dew`: Capability-oriented synchronous filesystem (`pub opaque` `Dir`,
+  `File`, `DirIter`, plus `FileStat`, `SeekFrom`, `FileKind`) with `fs_cwd`,
+  `fs_preopen`, `dir_open_dir`, `dir_open_file`, `dir_stat`, `dir_mkdir`,
+  `dir_mkdir_all`, `dir_rmdir`, `dir_remove_file`, `dir_remove_all`,
+  `dir_copy_file_bytes`, `dir_read_all`/`write_all`, `dir_rename`,
+  `dir_iter_open`/`next`/`close`, `*_bytes` overloads, CWD shortcuts
+  (`fs_read_all*`, `fs_write_all*`, `fs_copy_file*`, `fs_remove_all*`), file
+  read/write/seek/sync ops, and stream adapters (`file_reader`, `file_writer`).
+  Backed by zero-libc Linux syscalls, WASI Preview 1, and native WASI 0.2.
+- `sockets.dew`: Typed IPv4/IPv6 sockets (`IpAddr`, `SocketAddr`, `pub opaque`
+  `TcpStream`, `TcpListener`, `UdpSocket`, `Shutdown`) with pure-Dew
+  `ip_parse*`/`ip_format`/`socket_addr_parse*`/`socket_addr_format`,
+  `net_resolve_first[_bytes]`, `net_resolve_all[_bytes]`/`net_resolved_get`,
+  TCP stream/listener ops, `tcp_reader`/`tcp_writer`, and full UDP datagram
+  operations on Linux (zero libc) and pure adapter-free WASI 0.2.
+- `tls.dew`: Host-supported TLS (`pub opaque` `TlsStream`) with strict peer
+  certificate and hostname verification (`tls_connect`, `tls_connect_bytes`,
+  `tls_connect_with_ca`, `tls_alpn`, `tls_reader`, `tls_writer`, `tls_shutdown`,
+  `tls_close`, structured [`https_send`](../docs/guide/05-stdlib-handbook.md#host-tls-13--streaming-https-stdlibtlsdew)
+  capturing response headers + body with `https_header_get`, and `https_request`).
   On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider
   only when `ds_tls_*` symbols are referenced; non-TLS binaries remain 100% static
   and zero-libc.
@@ -384,8 +410,8 @@ layouts, `Option<NonNull<T>>` zero-niche optimization, and explicit `unsafe` blo
   `PerCpuPtr<t>`, `Handle<t>`) preventing accidental domain mixing at compile time.
   Requires `ptr.dew`.
 - `atomic.dew`: Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and
-  `AtomicBool` wrappers with Relaxed/Acquire/Release/AcqRel/SeqCst operations and
-  compiler/hardware memory fences. Requires `ptr.dew`.
+  `AtomicBool` (`U32`-backed) wrappers with Relaxed/Acquire/Release/AcqRel/SeqCst
+  operations, compiler/hardware memory fences, and `SpinLock`. Requires `ptr.dew`.
 - `alloc_foundation.dew`: Seven caller-backed, zero-heap allocators and intrusive
   kernel data structures: `BumpAllocator`, `ObjectPool<t>`, `FrameBitmapAllocator`,
   `IntrusiveList`, `IntrusiveAvlTree` (with full BST/height/balance/parent invariant

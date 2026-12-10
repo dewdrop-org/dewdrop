@@ -40,11 +40,11 @@ build/dewdrop-dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
 
 ### Dependency rule
 
-Across all **46** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
+Across all **50** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
 
 | If you use... | Also include |
 | --- | --- |
-| `args.dew`, `binbuf.dew`, `buffers.dew`, `env.dew`, `files.dew`, `http.dew`, `net.dew`, `url.dew` | `stdlib/bytes.dew` |
+| `args.dew`, `binbuf.dew`, `buffers.dew`, `env.dew`, `files.dew`, `http.dew`, `net.dew`, `strlist.dew`, `url.dew` | `stdlib/bytes.dew` |
 | `flags.dew` | `stdlib/bytes.dew`, `stdlib/args.dew` |
 | `btree.dew`, `fast_sort.dew` | `stdlib/types.dew` |
 | `io.dew` | `stdlib/types.dew`, `stdlib/bytes.dew` |
@@ -52,7 +52,7 @@ Across all **46** stdlib modules, the shared dependency modules are **`stdlib/by
 | `process.dew` | `stdlib/bytes.dew`, `stdlib/types.dew`, `stdlib/io.dew`, `stdlib/env.dew`, `stdlib/path.dew`, `stdlib/fs.dew` |
 | `addr.dew`, `atomic.dew`, `slice.dew` | `stdlib/ptr.dew` |
 | `alloc_foundation.dew` | `stdlib/ptr.dew`, `stdlib/addr.dew` |
-| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `numbers.dew`, `option.dew`, `path.dew`, `ptr.dew`, `random.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
+| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `crypto.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `ptr.dew`, `random.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
 
 > **Target-specific raw Wasm ABI files:** `stdlib/wasi.dew` and `stdlib/facet.dew` declare raw `extern "std:wasi"` / `extern "std:facet"` host imports; do not combine them with each other or with `stdlib/args.dew` (which declares `args_get`).
 
@@ -71,16 +71,21 @@ The entire standard library follows a consistent, zero-surprise style:
 
 ---
 
-## 3. Numbers & Decimal Formatting (`stdlib/numbers.dew`)
+## 3. Numbers, Math & Formatting (`stdlib/numbers.dew`, `stdlib/math.dew`)
 
-Checked whole-string decimal parsers (rejecting `null`, empty strings, lone `-`, non-digits, and overflow) and append-based formatters:
+`stdlib/numbers.dew` provides checked whole-string and `Ref<Array<U8>>`/slice parsers (rejecting `null`, empty input, non-digits, and overflow) and append-based formatters for decimal, hex, binary, arbitrary radix (`2..36`), narrow integers (`U8`/`I8`/`U16`/`I16`), and `F64`:
 
 | Function | Signature | Notes |
 | --- | --- | --- |
-| `parse_u32_decimal` / `parse_u64_decimal` | `(text: String) -> Option<U32 \| U64>` | Returns `None` on invalid text or overflow |
-| `parse_i32_decimal` / `parse_i64_decimal` | `(text: String) -> Option<I32 \| I64>` | Accepts leading `-`, including `MIN` values |
-| `append_u32_decimal` / `append_u64_decimal` | `(output: Ref<Array<U8>>, value: U32 \| U64) -> U32` | Appends ASCII digits; returns new length |
-| `append_i32_decimal` / `append_i64_decimal` | `(output: Ref<Array<U8>>, value: I32 \| I64) -> U32` | Appends optional `-` + digits; returns new length |
+| `parse_{u32,u64,i32,i64}_decimal[_bytes\|_slice]` | `(...) -> Option<T>` | Whole-string, buffer, or `[start, end)` slice decimal parsing |
+| `parse_{u8,i8,u16,i16}_decimal_slice` | `(buf, start, end) -> Option<T>` | Checked narrow-integer slice parsing |
+| `parse_{u32,u64}_hex[_bytes\|_slice]` / `parse_u64_radix_slice` | `(...) -> Option<U32 \| U64>` | Hexadecimal and base-2..36 unsigned parsers |
+| `parse_f64[_bytes\|_slice]` | `(...) -> Option<F64>` | Decimal/scientific `F64` plus `+/-inf` and `nan` |
+| `append_{u32,u64,i32,i64}_decimal` | `(output, value) -> U32` | Appends ASCII digits; returns new length |
+| `append_{u32,u64}_hex[_padded]` / `append_{u32,u64}_bin` | `(output, value[, upper]) -> U32` | Hex (compact or zero-padded) and binary integer formatting |
+| `append_f64_fixed` | `(output, val, decimals) -> U32` | Fixed-point decimal formatting (up to 9 fractional digits, rounding carries, `nan`/`inf`) |
+
+`stdlib/math.dew` provides zero-libc pure IEEE-754 floating-point math (`MATH_PI`, `MATH_TAU`, `MATH_E`, `MATH_LN2`, `MATH_SQRT2`, `f64_sqrt`, `f64_exp`, `f64_ln`, `f64_log2`, `f64_log10`, `f64_pow`, `f64_sin`, `f64_cos`, `f64_tan`, `f64_atan`, `f64_atan2`, `f64_asin`, `f64_acos`, `f64_hypot`, `f64_erf`, `f64_erfc`, `f64_floor`/`ceil`/`trunc`/`round`/`mod`/`lerp`, `f64_*`/`f32_*` classification) and portable integer bit operations (`rotl`/`rotr`, `clz`/`ctz`, `popcnt`, `bswap16/32/64`, `is_pow2`, `next_pow2`).
 
 ```dew
 test "parse and format integers" {
@@ -102,13 +107,13 @@ test "parse and format integers" {
 
 | Function | Signature | Notes |
 | --- | --- | --- |
-| `array_extend<t>` | `(output: Ref<Array<t>>, input: Array<t>) -> U32` | Appends all items from `input` |
-| `array_repeat<t>` | `(output: Ref<Array<t>>, value: t, count: U32) -> U32` | Pushes `value` `count` times |
-| `array_copy<t>` | `(input: Array<t>) -> Array<t>` | Returns an independent copy |
-| `array_copy_range<t>` | `(input: Array<t>, first: U32, stop: U32) -> Array<t>` | Copies `[first, stop)`; asserts valid bounds |
+| `array_extend<t>` | `(output: Ref<Array<t>>, input: Ref<Array<t>>) -> U32` | Appends all items from `input` (self-extend safe) |
+| `array_repeat<t>` / `array_fill<t>` | `(items: Ref<Array<t>>, value: t[, count]) -> U32` | Pushes `count` copies or overwrites every element |
+| `array_copy<t>` | `(input: Ref<Array<t>>) -> Array<t>` | Returns an independent copy |
+| `array_copy_range<t>` | `(input: Ref<Array<t>>, first: U32, stop: U32) -> Array<t>` | Copies `[first, stop)`; asserts valid bounds |
 | `array_reverse<t>` | `(items: Ref<Array<t>>) -> U32` | Reverses in place |
-| `array_index_u32` | `(items: Array<U32>, sought: U32) -> Option<U32>` | First matching index |
-| `array_contains_u32` | `(items: Array<U32>, sought: U32) -> Bool` | Membership test |
+| `array_index_{u8,u32,i32,u64,i64}` / `array_contains_*` | `(items: Ref<Array<T>>, sought: T)` | First matching index or membership test |
+| `array_{truncate,clear,pop,swap_remove,reserve}_{u8,u32,i32,u64,i64}` | `(items: Ref<Array<T>>, ...)` | In-place length, pop, O(1) swap-remove, and reserve helpers |
 
 ### `stdlib/sort.dew`
 
@@ -145,8 +150,9 @@ test "sorting and reversing arrays" {
 | `bytes_contains` | `(value: String, needle: String) -> Bool` | Substring test |
 | `bytes_append_string` | `(output: Ref<Array<U8>>, value: String) -> U32` | Asserts `value != null`; copies bytes into `output` |
 | `bytes_append` | `(output: Ref<Array<U8>>, value: Array<U8>) -> U32` | Appends an `Array<U8>` |
-| `ascii_lower` / `ascii_upper` | `(byte: U8) -> U8` | ASCII letter case conversion |
-| `bytes_append_ascii_lower` | `(output: Ref<Array<U8>>, value: String) -> U32` | Asserts non-null; appends lowercased bytes |
+| `ascii_lower` / `ascii_upper` / `ascii_is_*` | `(byte: U8) -> U8 \| Bool` | ASCII letter case folding and classification (`digit`, `hex`, `alpha`, `alnum`, `space`, `upper`, `lower`) |
+| `bytes_append_ascii_lower` / `bytes_append_ascii_upper` | `(output: Ref<Array<U8>>, value: String) -> U32` | Asserts non-null; appends ASCII-folded bytes |
+| `bytes_buf_*` / `bytes_slice_*` | `(buf: Ref<Array<U8>>, ...)` | Zero-copy `Array<U8>` and `[start, end)` slice parity: `clear`, `truncate`, `reserve`, self-append-safe `bytes_append_buf`, `equal`/`eq_str`/`eq_ci`/`compare`, `starts_with`/`ends_with`, `find_byte`/`rfind_byte`/`find`/`contains`, `trim*`, `split_once`, `replace`, `to_ascii_lower`/`upper` |
 
 ### `stdlib/buffers.dew` *(requires `bytes.dew`)*
 
@@ -182,7 +188,12 @@ Portable typed binary buffer builder and reader backed by `Array<U8>` (`pub enum
 
 - **Construction & layout:** `binbuf_new`, `binbuf_with_cap`, `binbuf_len`, `binbuf_reserve`, `binbuf_clear`, `binbuf_truncate`, `binbuf_write_zeros`, `binbuf_write_fill`, `binbuf_align`.
 - **Typed writes & LEB128:** `binbuf_write_{u8,i8,bool}`, endian-specific `binbuf_write_{u16,i16,u32,i32,f32,u64,i64,f64,usize,isize}_{le,be}` (and `Endian`-parameterized overloads), `binbuf_write_{uleb32,uleb64,sleb64}`, fixed byte arrays (`binbuf_write_fixed16/32/64`), and bulk typed arrays (`binbuf_write_*_array_{le,be}`).
-- **In-place patching & reads:** `binbuf_patch_*` helpers for backpatching lengths/offsets and bounds-checked `binbuf_read_*` decoders.
+- **In-place patching, LEB128 & checked/cursor reads:** `binbuf_patch_*` helpers for backpatching lengths/offsets, `Endian`-parameterized `binbuf_read_*` decoders, non-trapping `binbuf_try_read_*` (`Option`), advancing `Ref<U32>` cursor `binbuf_take_*`, and checked `binbuf_read_{uleb32,uleb64,sleb64}` decoders.
+
+### `stdlib/utf8.dew` & `stdlib/strlist.dew`
+
+- **`stdlib/utf8.dew`** *(standalone)*: `Utf8Decode`, `utf8_decode_next`, `utf8_encode_char`, `utf8_is_valid`, `utf8_char_count`, `utf8_is_char_boundary`, `utf8_to_utf16le`, and `utf16le_to_utf8` (matching Dew's `w"..."` literals).
+- **`stdlib/strlist.dew`** *(requires `bytes.dew`)*: Single-slot NUL-separated `StringList` (`strlist_new`, `strlist_clear`, `strlist_push_str`, `strlist_push_bytes`, `strlist_push_slice`, `strlist_count`, `strlist_get`, `strlist_contains`, `strlist_contains_str`, `strlist_sort`).
 
 ---
 
@@ -198,8 +209,8 @@ Types: `HashMap`, `HashSet`, `StringMap`, `StringSet` (all aliases for `Array<U6
 | --- | --- |
 | **`U64` → `U64` Map** | `map_new()`, `map_put(&m, k, v) -> Bool` (`true` if newly inserted), `map_get(&m, k, fallback) -> U64`, `map_get_opt(&m, k) -> Option<U64>`, `map_get_or_insert(&m, k, def)`, `map_contains(&m, k) -> Bool`, `map_remove(&m, k) -> Bool`, `map_len(&m) -> U32`, `map_reserve`, `map_clear`, `map_keys`, `map_values` |
 | **`U64` Set** | `set_new()`, `set_add(&s, k) -> Bool`, `set_contains(&s, k) -> Bool`, `set_remove(&s, k) -> Bool`, `set_len(&s) -> U32` |
-| **`String` → `U64` Map** | `string_map_new()`, `string_map_put(&m, k, v)`, `string_map_get(&m, k, fallback)`, `string_map_contains(&m, k)`, `string_map_remove(&m, k)`, `string_map_len(&m)`, plus zero-copy `*_slice` variants for `Array<U8>` slices |
-| **`String` Set** | `string_set_new()`, `string_set_add(&s, k)`, `string_set_contains(&s, k)`, `string_set_remove(&s, k)`, `string_set_len(&s)`, plus `*_slice` variants |
+| **`String` → `U64` Map** | `string_map_new()`, `string_map_put(&m, k, v)`, `string_map_get(&m, k, fallback)`, `string_map_get_opt`/`get_slice_opt`, `string_map_get_or_insert`, `string_map_inc`, `string_map_contains`, `string_map_remove`, `string_map_len`/`is_empty`/`reserve`, plus zero-copy `*_slice` variants |
+| **`String` Set** | `string_set_new()`, `string_set_add(&s, k)`, `string_set_contains(&s, k)`, `string_set_remove(&s, k)`, `string_set_len`/`is_empty`/`reserve`, plus `*_slice` variants |
 
 ```dew
 test "string hash map" {
@@ -245,32 +256,28 @@ All extended collections occupy a **single** checked `Array<U64>` (or `Array<I64
 | --- | --- | --- |
 | `stdlib/btree.dew` *(needs `types.dew`)* | `BTreeMap`, `BTreeSet` | Order-16 flat-pool B-Tree (15 keys/node), `put`/`get`/`remove`, `min`/`max`/`pop_min`/`pop_max`, `lower_bound`/`upper_bound`, `Bound<U64>` range scans |
 | `stdlib/bitset.dew` | `BitSet` | 64 bits/word, 128-bit SIMD `bitset_and`/`or`/`xor`/`and_not`, SWAR `bitset_count`, $O(\text{popcount})$ `bitset_next_set` / `bitset_next_set_or` |
-| `stdlib/arena.dew` | `SlotMap`, `SlotKey` | Generational sparse-to-dense arena with ABA protection, $O(1)$ insert/get/delete, contiguous dense iteration |
+| `stdlib/arena.dew` | `SlotMap`, opaque `SlotKey` | Generational sparse-to-dense arena with ABA protection, `pub opaque` thin-newtype `SlotKey`, $O(1)$ insert/get/delete, contiguous dense iteration |
 | `stdlib/lru.dew` | `LruCache` | Fixed-capacity $O(1)$ LRU cache (SWAR hash index + intrusive doubly-linked list), zero post-init allocations, `lru_peek`, hit/miss stats |
 | `stdlib/disjoint_set.dew` | `DisjointSet` | Union-Find with iterative path-halving + union-by-size, `dsu_connected`, `dsu_component_size`, `dsu_components`, `dsu_add`, `dsu_reset` |
 | `stdlib/fenwick.dew` | `FenwickTree` | Binary Indexed Tree (`I64`), $O(N)$ `fenwick_from_array`, $O(\log N)$ `fenwick_add`, `fenwick_prefix_sum`, `fenwick_range_sum`, binary-lifted `fenwick_lower_bound` |
 | `stdlib/trie.dew` | `Interner`, `ByteTrie` | $O(1)$ packed UTF-8 string interner (`U32` symbol IDs) + compact 24B/node prefix trie with `trie_prefix_count` and `trie_longest_prefix` |
-| `stdlib/fast_sort.dew` *(needs `types.dew`)* | uses `SearchResult` | Linear-time 8-bit LSD Radix Sort (`fast_sort_u32/i32/u64/i64`), $O(N)$ `fast_sort_u8` counting sort, branchless `binary_search_*`, $O(N)$ `nth_element_*`, `is_sorted_*`, `dedup_*` |
-| `stdlib/bloom.dew` | `BloomFilter`, `MiniBloom` | 512-bit cache-line blocked Bloom filter (1 cache line/query + SIMD `bloom_union`) and 64-bit register `MiniBloom` |
+| `stdlib/fast_sort.dew` *(needs `types.dew`)* | uses `SearchResult` | Linear-time 8-bit LSD Radix Sort (`fast_sort_u32/i32/u64/i64`), $O(N)$ `fast_sort_u8` counting sort, IEEE-754 total-order `sort_f64_bits`/`sort_f32_bits`/`sort_f64_bits_paired`, native `fn`-pointer `sort_{u32,i32,u64,i64}_by`, branchless `binary_search_*`, $O(N)$ `nth_element_*`, `is_sorted_*`, `dedup_*` |
+| `stdlib/bloom.dew` | `BloomFilter`, opaque `MiniBloom` | 512-bit cache-line blocked Bloom filter (1 cache line/query + SIMD `bloom_union`) and 64-bit register `pub opaque` `MiniBloom` |
 
 > **Tight-loop tip:** In Dew, aggregate returns such as `Option<T>` allocate a caller-scoped scratch slot (256 slots per activation; non-escaping loop temporaries are reclaimed per iteration). Inside long loops within one function, prefer the zero-scratch scalar helpers (`map_get`, `btree_pop_min_key`, `bitset_next_set_or`, `slotmap_get_or`, `slotmap_delete`, `lru_get`, `binary_search_u64_pos`, `fenwick_lower_bound_raw`).
 
 ---
 
-## 7. Codecs, URLs & JSON (`base64.dew`, `hex.dew`, `url.dew`, `json.dew`)
+## 7. Codecs, Crypto, URLs & JSON (`base64.dew`, `hex.dew`, `crypto.dew`, `url.dew`, `json.dew`)
 
-### Base64 & Hex (`stdlib/base64.dew`, `stdlib/hex.dew`)
+### Base64, Hex & Pure-Dew Crypto (`stdlib/base64.dew`, `stdlib/hex.dew`, `stdlib/crypto.dew`)
 
-All four return `Bool` and leave `output` intact on malformed input:
-- `base64_encode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` (standard padded alphabet)
-- `base64_decode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool`
-- `hex_encode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` (lowercase hex)
-- `hex_decode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` (accepts upper or lower case)
+- **Base64 & Hex:** `base64_encode`/`base64_decode` (standard padded, runtime-accelerated), `base64_encode_nopad`/`base64_decode_nopad`, `base64url_encode`/`base64url_decode`, `base64url_encode_nopad`/`base64url_decode_nopad`, and `hex_encode`/`hex_decode`. All decoders roll back `output` on malformed input.
+- **Crypto & Checksums (`stdlib/crypto.dew`, standalone, zero libc):** `sha256`/`sha256_hex`, `sha1`/`sha1_hex`, `hmac_sha256`/`hmac_sha256_hex`, incremental `crc32`/`crc32_update`, `fnv1a64`/`fnv1a64_update`/`fnv1a64_str`, and constant-time `ct_bytes_equal`.
 
-### URL Parser (`stdlib/url.dew`, requires `bytes.dew`)
+### URL Parser, Percent-Encoding & Queries (`stdlib/url.dew`, requires `bytes.dew`)
 
-- `url_parse(input: String, output: Ref<Array<U32>>) -> Bool`
-- `url_parse_bytes(input: Ref<Array<U8>>, output: Ref<Array<U32>>) -> Bool`
+- `url_parse`, `url_parse_bytes` (with named `URL_*` offset constants and `URL_ABSENT`), `url_encode`, `url_encode_str`, `url_decode`, `url_decode_slice`, `url_query_get`, and `url_query_append`.
 
 Parses absolute ASCII URLs with an authority (including bracketed IPv6 hosts and optional ports) and appends **13 `U32` words** to `output`:
 
@@ -284,18 +291,21 @@ Parses absolute ASCII URLs with an authority (including bracketed IPv6 hosts and
 | `10, 11` | `fragment` start, exclusive end (without `#`; `4294967295u32` if absent) |
 | `12` | numeric `port` (`4294967295u32` if absent) |
 
-### JSON Tokenizer & Compactor (`stdlib/json.dew`)
+### JSON Tokenizer, Tape Navigator & Pretty-Printer (`stdlib/json.dew`)
 
 Instead of building a heap-allocated DOM, `json.dew` parses UTF-8 JSON into a flat **token tape** of 3 `U32`s per token: `(kind, start_byte, end_byte_excl)`.
 
 | Function | Signature | Return value |
 | --- | --- | --- |
 | `json_parse` | `(input: Ref<Array<U8>>, tokens: Ref<Array<U32>>) -> U32` | `0` = OK; `offset + 1` = syntax error; `4294967295u32` = input exceeds temp buffer limit |
-| `json_print` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> U32` | Validates & appends compact JSON; same return codes |
-| `json_string_value` | `(input: Ref<Array<U8>>, first: U32, end: U32, output: Ref<Array<U8>>) -> Bool` | Unescapes a string token range into UTF-8 bytes |
+| `json_print` / `json_pretty` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>[, indent: U32]) -> U32` | Validates & appends compact or pretty-printed JSON; same return codes |
+| `json_string_value` / `json_decode_string` | `(...) -> Bool` | Unescapes a string token range (or token index) into UTF-8 bytes |
 | `json_quote` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` | Appends a quoted JSON string literal from UTF-8 bytes |
+| `json_token_count` / `kind` / `start` / `end` / `json_skip` | `(tokens: Ref<Array<U32>>, idx: U32) -> U32` | Tape metadata access and subtree skipping (`JSON_NOT_FOUND` on bounds miss) |
+| `json_object_get[_bytes][_pos]` / `json_array_len` / `json_array_get[_pos]` | `(...) -> Option<U32> \| U32` | Direct object key lookup and array element indexing on the token tape |
+| `json_token_is_null` / `as_bool` / `as_u64` / `as_i64` | `(...) -> Bool \| Option<T>` | Typed scalar extraction from token indices |
 
-Token `kind` codes: `1` = `{`, `2` = `}`, `3` = `[`, `4` = `]`, `5` = string *(range includes quotes)*, `6` = number, `7` = `true`, `8` = `false`, `9` = `null`.
+Named token `kind` constants: `JSON_OBJ_BEGIN` (`1`), `JSON_OBJ_END` (`2`), `JSON_ARR_BEGIN` (`3`), `JSON_ARR_END` (`4`), `JSON_STRING` (`5`, range includes quotes), `JSON_NUMBER` (`6`), `JSON_TRUE` (`7`), `JSON_FALSE` (`8`), `JSON_NULL` (`9`), and `JSON_NOT_FOUND` (`4294967295u32`).
 
 ```dew
 test "tokenize and decode JSON string" {
@@ -338,15 +348,16 @@ while true {
 }
 ```
 
-### Clocks & Durations (`stdlib/time.dew`)
+### Clocks, Durations & UTC Calendar (`stdlib/time.dew`)
 
 Supported on native Linux, macOS, Windows, and WASI:
 - `epoch_seconds() -> I64` — signed Unix seconds (`I64::MIN` on clock error).
 - `monotonic_nanos() -> U64` — monotonic clock in nanoseconds (`U64::MAX` on error).
 - `duration_between(start: U64, end: U64) -> U64` — elapsed nanoseconds (`U64::MAX` if reversed or invalid).
 - `duration_add(left: U64, right: U64) -> U64` — adds durations (`U64::MAX` on overflow).
-- `duration_seconds(nanos: U64) -> U64` and `duration_subsecond_nanos(nanos: U64) -> U32`.
+- `duration_from_secs`, `duration_from_millis`, `duration_from_micros`, `duration_seconds`, `duration_millis`, `duration_micros`, and `duration_subsecond_nanos`.
 - `time_iso_utc(seconds: I64, nanos: U32, output: Ref<Array<U8>>) -> Bool` — appends ISO-8601 UTC timestamp for years `0000`–`9999` (adds 9 fractional digits iff `nanos != 0`).
+- `DateTimeUtc`, `time_from_epoch`, `time_to_epoch`, `time_is_leap_year`, `time_days_in_month`, and `time_parse_iso_utc` — civil UTC date/time decomposition, reconstruction, and RFC 3339 / ISO-8601 UTC parsing (including `Z` and `±HH:MM` offsets).
 
 ---
 
@@ -381,7 +392,7 @@ pub fn http_request(
 ) -> U32
 ```
 
-Returns the final HTTP status code (or `0` on transport/URL/framing/size failure, leaving `headers` and `output` untouched). Handles `Content-Length`, chunked transfer encoding, close-delimited bodies, and bodyless `HEAD`/`204`/`304` responses.
+Returns the final HTTP status code (or `0` on transport/URL/framing/size failure, leaving `headers` and `output` untouched). Handles `Content-Length`, chunked transfer encoding, close-delimited bodies, and bodyless `HEAD`/`204`/`304` responses. Also provides `http_request_bytes` for runtime-constructed URLs and case-insensitive `http_header_get(&headers, name, &out)` for inspecting captured CRLF response headers.
 
 **Linking for WASI 0.2 sockets:**
 
@@ -402,9 +413,9 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
 
 Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Array<U64>` (1 byte/byte with inline buffer + closed-tag runtime dispatch, zero vtables):
 
-- **Constructors:** `reader_from_bytes`, `reader_from_str`, `reader_from_writer`, `reader_empty`, `reader_stdin`, `reader_from_file_handle`, `reader_from_tcp_handle`, `reader_from_tls_handle`; matching `writer_to_bytes`, `writer_stdout`, `writer_stderr`, `writer_discard`, and handle writers.
-- **Reading:** `reader_peek_byte`, `reader_take_byte`, `reader_toss`, `reader_discard`, `reader_peek_bytes`, `reader_read_some`, `reader_read_exact`, `reader_read_all`, SWAR-accelerated `reader_take_delimiter_exclusive` / `reader_take_delimiter_inclusive`, `reader_set_limit`, endian reads (`u16`/`u32`/`u64` LE/BE), and direct packed-buffer `reader_stream_to` / `reader_stream_all`.
-- **Writing:** `writer_write_byte`, `writer_write_all`, `writer_write_str`, `writer_splat_byte`, `writer_write_dec_u64`/`i64`, `writer_write_hex_u64`, endian writes (`u16`/`u32`/`u64` LE/BE), and `writer_flush`.
+- **Constructors:** `reader_from_bytes`, `reader_from_str`, `reader_from_writer`, `reader_empty`, `reader_stdin`, `reader_from_file_handle`, `reader_from_tcp_handle`, `reader_from_tls_handle`; matching `writer_to_memory`, `writer_stdout`, `writer_stderr`, `writer_discard`, and handle writers.
+- **Reading:** `reader_peek_byte`, `reader_take_byte`, `reader_toss`, `reader_discard`, `reader_peek_bytes`, `reader_read_some`, `reader_read_exact`, `reader_read_all`, `reader_read_line`, `reader_read_line_trim_cr`, SWAR-accelerated `reader_take_delimiter_exclusive` / `reader_take_delimiter_inclusive`, `reader_set_limit`, endian reads (`u16`/`u32`/`u64` LE/BE), and direct packed-buffer `reader_stream_to` / `reader_stream_all`.
+- **Writing:** `writer_write_byte`, `writer_write_all`, `writer_write_str`, `writer_splat_byte`, `writer_write_dec_u32`/`i32`/`u64`/`i64`, `writer_write_hex_u64`, endian writes (`u16`/`u32`/`u64` LE/BE), and `writer_flush`.
 - **Console shortcuts:** `write(text)`, `write_ln(text)`, `write_bytes(&buf)`, `write_ln_bytes(&buf)` (stdout + flush); `write_err(text)`, `write_err_ln(text)`, `write_err_bytes(&buf)`, `write_err_ln_bytes(&buf)` (stderr + flush); `read_in(&out, max_bytes)` (single line from stdin without over-reading past `\n`, trimming optional `\r`) and `read_in_all(&out, max_bytes)`.
 
 ### CLI Arguments, Flags, Environment, Paths & Processes (`args.dew`, `flags.dew`, `env.dew`, `path.dew`, `process.dew`)
@@ -412,21 +423,21 @@ Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Arr
 - **Raw arguments (`stdlib/args.dew`, requires `bytes.dew`):** Works on native Linux, macOS, Windows, and WASI Preview 1 (`wasm32-wasi`): `args_count()`, `args_get(index, &out)`, `args_buf_eq_str(&buf, lit)`, `args_buf_starts_with(&buf, prefix)`, `args_buf_slice_append(&src, start, end, &dst)`.
 - **Declarative flag parser (`stdlib/flags.dew`, requires `bytes.dew`, `args.dew`):** Single-slot `Flags` (`Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `flags_new(program, desc)`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, and `flag_alias`; parse via `flags_parse`, `flags_parse_range`, or `flags_parse_packed`; inspect via `flag_has`, `flag_count`, `flag_get`, `flag_get_at`, `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`, `flags_error`, and `flags_format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
 - **Environment & working directory (`stdlib/env.dew`, requires `bytes.dew`):** `env_get(name, &out)`, `env_get_bytes(&name, &out)`, `env_has(name)`, and `env_cwd(&out)`.
-- **POSIX/portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native and Wasm: `path_is_abs`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_has_suffix`, and `path_with_suffix`.
+- **POSIX/portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native and Wasm: `path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_extension`, `path_stem`, `path_normalize`, `path_has_suffix`, and `path_with_suffix`.
 - **Child processes & PATH lookup (`stdlib/process.dew`, requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`, `path.dew`, `fs.dew`):** Native process spawning, capture, and execution (`ProcessResult`, `process_pid`, `process_exit`, `process_chmod`, `process_is_executable`, `process_same_file`, `argv_push_str`, `argv_push_bytes`, `process_find_in_path`, `process_find_str_in_path`, `process_exec`, `process_run`, `process_run_io`, `process_run_to_file`, `process_capture`, `process_mkdir_p`).
 
 ### Capability-Oriented Synchronous Filesystem (`stdlib/fs.dew`)
 
-Types: `Dir`, `File`, `DirIter`, `FileStat`, `SeekFrom`, `FileKind`. Works on native Linux (zero-libc syscalls), native macOS (`libSystem`), native Windows (`kernel32.dll`), WASI Preview 1, and native WASI 0.2:
+Types: `pub opaque` `Dir`, `File`, `DirIter`, plus `FileStat`, `SeekFrom`, `FileKind`. Works on native Linux (zero-libc syscalls), native macOS (`libSystem`), native Windows (`kernel32.dll`), WASI Preview 1, and native WASI 0.2:
 
-- **Directories:** `fs_cwd`, `fs_preopen`, `dir_open_dir`, `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`, `dir_remove_file`, `dir_rename`, `dir_iter_open` / `dir_iter_next` / `dir_iter_close`.
+- **Directories & CWD helpers:** `fs_cwd`, `fs_preopen`, `dir_open_dir`, `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`, `dir_remove_file`, `dir_remove_all`, `dir_copy_file_bytes`, `dir_read_all`, `dir_write_all`, `dir_rename`, `dir_iter_open` / `dir_iter_next` / `dir_iter_close`, matching `*_bytes` overloads for runtime-built paths, and CWD shortcuts `fs_read_all*`, `fs_write_all*`, `fs_copy_file*`, `fs_remove_all*`.
 - **Files & Streams:** `file_read`, `file_write`, `file_pread`, `file_pwrite`, `file_seek`, `file_tell`, `file_set_len`, `file_sync`, `file_sync_data`, `file_stat`, `file_close`, plus `file_reader(file)` and `file_writer(file)` stream adapters.
 
 ### Typed IPv4/IPv6 TCP & UDP Sockets (`stdlib/sockets.dew`)
 
-Types: `IpAddr`, `SocketAddr`, `TcpStream`, `TcpListener`, `UdpSocket`, `Shutdown`. Runs on zero-libc Linux, native macOS (`libSystem`), native Windows (on-demand `ws2_32.dll`), and pure adapter-free WASI 0.2:
+Types: `IpAddr`, `SocketAddr`, `pub opaque` `TcpStream`, `TcpListener`, `UdpSocket`, and `Shutdown`. Runs on zero-libc Linux, native macOS (`libSystem`), native Windows (on-demand `ws2_32.dll`), and pure adapter-free WASI 0.2:
 
-- **Addressing & DNS:** `ipv4(a, b, c, d)`, `ipv4_localhost()`, `ipv6_localhost()`, `socket_addr(ip, port)`, `net_resolve_first(host)`.
+- **Addressing, Parsing & DNS:** `ipv4(a, b, c, d)`, `ipv4_localhost()`, `ipv6_localhost()`, `socket_addr(ip, port)`, pure-Dew `ip_parse_v4*`, `ip_parse_v6*`, `ip_parse*`, `ip_format`, `socket_addr_parse*`, `socket_addr_format`, plus `net_resolve_first[_bytes]` and `net_resolve_all[_bytes]` / `net_resolved_get`.
 - **TCP:** `tcp_connect_addr`, `tcp_listen_addr` (`SO_REUSEADDR`), `tcp_accept_stream`, `tcp_shutdown`, `tcp_set_nodelay`, `tcp_set_timeout`, `tcp_stream_local_addr`, `tcp_stream_peer_addr`, `tcp_stream_close`, `tcp_listener_close`, plus `tcp_reader(stream)` and `tcp_writer(stream)`.
 - **UDP:** `udp_bind`, `udp_connect`, `udp_send_to`, `udp_recv_from`, `udp_send`, `udp_recv`, `udp_local_addr`, `udp_set_timeout`, `udp_close`.
 
@@ -442,11 +453,11 @@ Or run tests directly with `./dew test -Dtarget=wasm32-wasip2 ...`.
 
 ### Host TLS 1.3 & Streaming HTTPS (`stdlib/tls.dew`)
 
-Type: `TlsStream`. Provides host-backed TLS with strict peer certificate and hostname verification:
+Type: `pub opaque` `TlsStream`. Provides host-backed TLS with strict peer certificate and hostname verification:
 
-- **Connections:** `tls_supported()`, `tls_connect(host, port)`, `tls_connect_with_ca(host, port, &ca_pem, alpn)`, `tls_connect_custom(...)`, `tls_alpn(stream, &out)`, `tls_read`, `tls_write`, `tls_shutdown`, `tls_close`.
+- **Connections:** `tls_supported()`, `tls_connect(host, port)`, `tls_connect_bytes(&host, port)`, `tls_connect_with_ca(host, port, &ca_pem, alpn)`, `tls_connect_custom(...)`, `tls_alpn(stream, &out)`, `tls_read`, `tls_write`, `tls_shutdown`, `tls_close`.
 - **Streams:** `tls_reader(stream)` and `tls_writer(stream)`.
-- **HTTPS:** `https_request(method, host, port, path, &headers, &request_body, &ca_pem, &body_out, max_body) -> Result<U32, IoError>`. `Ok(status)` is the server's HTTP status, including non-2xx responses. The helper appends up to `max_body` response bytes to `body_out`; a HEAD response appends none.
+- **HTTPS:** `https_send(method, HttpsRequest, HttpsResponseOut) -> Result<U32, IoError>` (structured request capturing both CRLF response headers and body, with case-insensitive `https_header_get`), plus `https_request` / `https_request_bytes` / `https_get`. `Ok(status)` is the server's HTTP status, including non-2xx responses. The helper appends up to `max_body` response bytes to `body_out`; a HEAD response appends none.
 - **Platform support & zero-libc preservation on Linux:** Host OpenSSL TLS is currently Linux-only; macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`). On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider (`--host-tls`) **only** when `ds_tls_*` symbols are referenced; binaries that do not use TLS stay 100% static and zero-libc.
 
 ```dew
@@ -476,7 +487,7 @@ Zero-allocation, freestanding- and bare-metal-kernel-profile-safe (`-Dos=none -D
 | `stdlib/ptr.dew` | *(standalone)* | Opaque transparent `Ptr<t>`, `MutPtr<t>`, and `#non_zero NonNull<t>` with typed arithmetic (`ptr_add`, `ptr_sub`, `ptr_offset`, `ptr_byte_offset`, `ptr_diff`), alignment checks, aligned/unaligned/volatile reads & writes, bulk copy/move/set, and `non_null_new`/`non_null_from_addr` |
 | `stdlib/slice.dew` | `ptr.dew` | Two-word `#repr(C)` non-owning `Slice<t>` and `MutSlice<t>` with checked (`slice_get`, `slice_at`, `mut_slice_set`, `slice_subrange`) and `unsafe` unchecked indexing plus bulk fill/copy helpers |
 | `stdlib/addr.dew` | `ptr.dew` | Nine distinct opaque zero-overhead address-domain types (`PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr<t>`, `MmioPtr<t>`, `PerCpuPtr<t>`, `Handle<t>`) preventing domain mixing at compile time |
-| `stdlib/atomic.dew` | `ptr.dew` | Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and `AtomicBool` wrappers (`ORDER_RELAXED`, `ORDER_ACQUIRE`, `ORDER_RELEASE`, `ORDER_ACQREL`, `ORDER_SEQCST`) plus compiler and hardware fences |
+| `stdlib/atomic.dew` | `ptr.dew` | Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and `AtomicBool` (`U32`-backed for native `xchg`/`cas`) wrappers (`ORDER_RELAXED`..`ORDER_SEQCST`), compiler/hardware fences, and `SpinLock` (`spinlock_new`/`lock`/`try_lock`/`unlock`/`is_locked`) |
 | `stdlib/alloc_foundation.dew` | `ptr.dew`, `addr.dew` | Seven caller-backed, zero-heap allocators and intrusive structures: `BumpAllocator`, `ObjectPool<t>`, `FrameBitmapAllocator`, `IntrusiveList`, `IntrusiveAvlTree`, `RingBuffer<t>`, and 4 KiB page-sized `SlabAllocator<t>` |
 
 Run `just check-native-memory` to verify the full native systems, opacity, allocator, and `-Dos=none -Dprofile=kernel` suite.
@@ -492,7 +503,10 @@ SplitMix64 generator using caller-owned `U64` state borrowed from a 1-element ar
 - `random_seed(seed: U64) -> U64`
 - `random_next_u64(state: Ref<U64>) -> U64`
 - `random_next_u32(state: Ref<U64>) -> U32`
-- `random_bounded(state: Ref<U64>, bound: U32) -> U32` — unbiased draw in `[0, bound)` (asserts `bound != 0`)
+- `random_bounded(state: Ref<U64>, bound: U32) -> U32` / `random_u64_bounded(state: Ref<U64>, bound: U64) -> U64` — unbiased draws in `[0, bound)` (asserts `bound != 0`)
+- `random_bool(state: Ref<U64>) -> Bool` / `random_f64(state: Ref<U64>) -> F64` — uniform coin flip and `[0.0, 1.0)` float draw
+- `random_fill_bytes(state: Ref<U64>, out: Ref<Array<U8>>, count: U32) -> U32` — appends `count` pseudorandom bytes
+- `random_shuffle_u32(state: Ref<U64>, items: Ref<Array<U32>>)` / `random_shuffle_u64(state: Ref<U64>, items: Ref<Array<U64>>)` — in-place Fisher–Yates shuffle
 
 ```dew
 test "deterministic PRNG" {
