@@ -1132,9 +1132,9 @@ async function testStdlibAutoResolutionLsp() {
       });
       assert.equal(checkRes.exitCode, 0, `LSP compileCheck on auto-stdlib file failed: ${checkRes.stderr}`);
 
-      // Inline source compileCheck also auto-resolves stdlib
+      // Inline source compileCheck also auto-resolves stdlib (including after float literals like `1.0 + binbuf_read_f64_le`)
       const inlineCheck = await client.request('dewdrop/compileCheck', {
-        source: 'pub fn main() -> I32 { write_ln("inline"); 0 }\n',
+        source: 'pub fn main() -> I32 {\n    let b = binbuf_new();\n    let _ = binbuf_write_f64_le(&b, 2.5);\n    let v = 1.0 + binbuf_read_f64_le(&b, 0u32);\n    write_ln("inline");\n    if v > 3.0 { 0 } else { 1 }\n}\n',
         fileName: 'inline.dew',
         target: 'wasm32-wasi',
       });

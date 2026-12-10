@@ -51,10 +51,10 @@ INTERNAL_EXTERN_EXPORTS = frozenset({
     "buffer_append_zero_qwords_raw",
 })
 
-_TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*|[A-Za-z_][A-Za-z0-9_]*|[{}();:=,<>]|::|->")
-_IDENT_RE = re.compile(r"(?<![0-9A-Za-z_])[A-Za-z_][A-Za-z0-9_]*\b")
+_TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|->|\S")
 _DECL_MODIFIERS = frozenset({"pub", "opaque", "recursive", "unsafe", "extern"})
 _DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
+_BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
 
 
 def strip_comments_and_literals(text: str) -> str:
@@ -88,7 +88,7 @@ def strip_comments_and_literals(text: str) -> str:
                 i += 2 if (text[i] == "\\" and i + 1 < n) else 1
             if i < n:
                 i += 1
-            out.append(" ")
+            out.append(" 0 ")
             continue
         # String or char literal
         if c == '"' or c == "'":
@@ -98,7 +98,7 @@ def strip_comments_and_literals(text: str) -> str:
                 i += 2 if (text[i] == "\\" and i + 1 < n) else 1
             if i < n:
                 i += 1
-            out.append(" ")
+            out.append(" 0 ")
             continue
         out.append(c)
         i += 1
@@ -173,7 +173,29 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
                 i += 2
                 continue
         i += 1
-    idents = set(_IDENT_RE.findall(clean))
+    # Collect referenced identifiers, filtering .field, param:, ::Variant, #decorator(...), and let/var bindings
+    idents: set[str] = set()
+    idx = 0
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "#" and idx + 1 < n and (tokens[idx + 1][0].isalpha() or tokens[idx + 1][0] == "_"):
+            idx += 2
+            if idx < n and tokens[idx] == "(":
+                pdepth = 1
+                idx += 1
+                while idx < n and pdepth > 0:
+                    if tokens[idx] == "(":
+                        pdepth += 1
+                    elif tokens[idx] == ")":
+                        pdepth -= 1
+                    idx += 1
+            continue
+        if tok and (tok[0].isalpha() or tok[0] == "_"):
+            prev = tokens[idx - 1] if idx > 0 else ""
+            nxt = tokens[idx + 1] if idx + 1 < n else ""
+            if prev not in (".", "#", "::") and prev not in _BINDING_PREV and nxt != ":":
+                idents.add(tok)
+        idx += 1
     return sorted(exports), sorted(decls), idents
 
 

@@ -351,6 +351,99 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         r = run([*dew_cmd, "dump", "ir", "--no-auto-stdlib", "--stdout", str(hello)], cwd=work, env=base_env)
         assert_fail(r, f"{mode_name}: dew dump ir --no-auto-stdlib")
 
+        # 16. Explicit stdlib/wasi.dew (CLI and dew.json) does NOT collide with auto-resolved stdlib/args.dew on args_get
+        wasi_app = work / "wasi_app.dew"
+        wasi_app.write_text(
+            'pub fn main() -> U32 {\n'
+            '    let _ = args_get(0u32, 0u32);\n'
+            '    0u32\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run(
+            [*dew_cmd, "check", "--target", "wasm32-wasi", str(ROOT / "stdlib" / "wasi.dew"), str(wasi_app)],
+            cwd=work,
+            env=base_env,
+        )
+        assert_ok(r, f"{mode_name}: explicit stdlib/wasi.dew + args_get() avoids args.dew collision")
+
+        wasi_proj = work / "wasi_proj"
+        wasi_proj.mkdir()
+        (wasi_proj / "dew.json").write_text(
+            '{"name":"@t/wasi","version":"0.1.0","stdlib":["wasi"]}\n',
+            encoding="utf-8",
+        )
+        (wasi_proj / "main.dew").write_text(wasi_app.read_text(encoding="utf-8"), encoding="utf-8")
+        r = run([*dew_cmd, "check", "--target", "wasm32-wasi"], cwd=wasi_proj, env=base_env)
+        assert_ok(r, f"{mode_name}: dew.json stdlib:[wasi] + args_get() avoids args.dew collision")
+
+        # 17. Float literal followed by operator and stdlib call (`1.0 + binbuf_read_f64_le(...)`)
+        float_app = work / "float_app.dew"
+        float_app.write_text(
+            'pub fn main() -> I32 {\n'
+            '    let b = binbuf_new();\n'
+            '    let _ = binbuf_write_f64_le(&b, 2.5);\n'
+            '    let v = 1.0 + binbuf_read_f64_le(&b, 0u32);\n'
+            '    if v > 3.0 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "run", str(float_app)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: float literal + binbuf_read_f64_le auto-resolution")
+
+        # 18. Symlinked stdlib file & symlinked DEW_STDLIB_DIR deduplicate cleanly
+        sym_stdlib_dir = work / "sym_stdlib"
+        os.symlink(ROOT / "stdlib", sym_stdlib_dir)
+        sym_io = work / "my_io_link.dew"
+        os.symlink(ROOT / "stdlib" / "io.dew", sym_io)
+        sym_env = {**base_env, "DEW_STDLIB_DIR": str(sym_stdlib_dir)}
+        r = run(
+            [*dew_cmd, "run", str(sym_io), str(hello)],
+            cwd=work,
+            env=sym_env,
+        )
+        assert_ok(r, f"{mode_name}: symlinked stdlib file & DEW_STDLIB_DIR deduplication")
+        assert r.stdout == "Hello, world!\n"
+
+        # 19. User file in `src/stdlib/io.dew` (no manifest.json) is NOT misclassified as official stdlib
+        user_std_proj = work / "user_std_proj"
+        (user_std_proj / "src" / "stdlib").mkdir(parents=True)
+        (user_std_proj / "dew.json").write_text('{"name":"@t/userstd","version":"0.1.0"}\n', encoding="utf-8")
+        (user_std_proj / "src" / "stdlib" / "io.dew").write_text(
+            'pub fn write_ln(x: I32) -> I32 { x + 1 }\n',
+            encoding="utf-8",
+        )
+        (user_std_proj / "src" / "main.dew").write_text(
+            'pub fn main() -> I32 {\n'
+            '    if write_ln(41) == 42 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "run"], cwd=user_std_proj, env=base_env)
+        assert_ok(r, f"{mode_name}: user src/stdlib/io.dew not misclassified as Dew stdlib")
+
+        # 20. Decorator arguments (`#feature(write == "1")`) do not trigger stdlib auto-inclusion
+        deco_app = work / "deco_app.dew"
+        deco_app.write_text(
+            '#feature(write == "1")\n'
+            'pub fn main() -> I32 { 0 }\n'
+            '#feature(write != "1")\n'
+            'pub fn main() -> I32 { 0 }\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "dump", "ir", "--stdout", str(deco_app)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: #feature(write == \"1\") skips decorator args")
+        assert "func write_ln" not in r.stdout, f"decorator arg falsely pulled stdlib/io.dew:\n{r.stdout[:400]}"
+
+        # 21. Explicit stdlib file passed BEFORE user source still finds user's dew.json
+        r = run(
+            [*dew_cmd, "run", "--no-auto-stdlib", str(ROOT / "stdlib" / "bytes.dew"), str(mf_proj / "src" / "main.dew")],
+            cwd=work,
+            env=base_env,
+        )
+        assert_ok(r, f"{mode_name}: explicit stdlib before user source still resolves dew.json stdlib")
+        assert r.stdout == "from-manifest\n"
+
     print(f"  [ok] {mode_name} stdlib auto-resolution checks passed")
 
 

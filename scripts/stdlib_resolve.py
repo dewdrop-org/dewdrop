@@ -27,7 +27,7 @@ _DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
 _BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
 
 _MOD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*|[A-Za-z_][A-Za-z0-9_]*|::|->|[{}();:=,<>#.]")
+_TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|->|\S")
 
 
 def _is_valid_mod_name(name: str) -> bool:
@@ -129,7 +129,7 @@ def _strip_comments_and_literals(text: str) -> str:
                 i += 2 if (text[i] == "\\" and i + 1 < n) else 1
             if i < n:
                 i += 1
-            out.append(" ")
+            out.append(" 0 ")
             continue
         if c == '"' or c == "'":
             quote = c
@@ -138,7 +138,7 @@ def _strip_comments_and_literals(text: str) -> str:
                 i += 2 if (text[i] == "\\" and i + 1 < n) else 1
             if i < n:
                 i += 1
-            out.append(" ")
+            out.append(" 0 ")
             continue
         out.append(c)
         i += 1
@@ -210,18 +210,36 @@ def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
         i += 1
 
     # Pass 2: collect referenced identifiers and types, ignoring function-local variable bindings
+    # and #decorator(...) arguments.
     depth = 0
     fn_locals: set[str] = set()
-    for idx, tok in enumerate(tokens):
+    idx = 0
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "#" and idx + 1 < n and _is_ident(tokens[idx + 1]):
+            idx += 2
+            if idx < n and tokens[idx] == "(":
+                pdepth = 1
+                idx += 1
+                while idx < n and pdepth > 0:
+                    if tokens[idx] == "(":
+                        pdepth += 1
+                    elif tokens[idx] == ")":
+                        pdepth -= 1
+                    idx += 1
+            continue
         if tok == "{":
             depth += 1
+            idx += 1
             continue
         if tok == "}":
             depth = max(0, depth - 1)
             if depth == 0:
                 fn_locals.clear()
+            idx += 1
             continue
         if not _is_ident(tok):
+            idx += 1
             continue
         if depth == 0 and tok in ("fn", "test", "bench"):
             fn_locals.clear()
@@ -230,16 +248,22 @@ def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
         if prev in ("let", "var") or (depth == 0 and nxt == ":"):
             if tok not in _KEYWORDS and tok not in _PRELUDE:
                 fn_locals.add(tok)
+            idx += 1
             continue
         if tok in _KEYWORDS or tok in _PRELUDE:
+            idx += 1
             continue
         if prev in (".", "#", "::") or prev in _BINDING_PREV:
+            idx += 1
             continue
         if nxt == ":":
+            idx += 1
             continue
         if tok in fn_locals and nxt != "(":
+            idx += 1
             continue
         refs.add(tok)
+        idx += 1
 
     return decls, refs, is_freestanding
 
@@ -262,8 +286,7 @@ def _is_explicit_stdlib_path(path: Path, project_dir: Path, stdlib_dir: Path | N
         return None
     if stdlib_dir is not None and resolved.parent == stdlib_dir:
         return stem
-    parts = path.parts
-    if len(parts) >= 2 and parts[-2] == "stdlib" and parts[-1] == f"{stem}.dew":
+    if _is_valid_stdlib_dir(resolved.parent):
         return stem
     return None
 
@@ -308,7 +331,7 @@ def resolve_stdlib_sources(
     proj_abs = project_dir.resolve()
     std_dir = stdlib_dir.resolve() if stdlib_dir is not None else find_stdlib_dir()
 
-    # Locate applicable dew.json manifest
+    # Locate applicable dew.json manifest (skipping explicit stdlib files from any valid stdlib dir)
     dew_json: Path | None = None
     if discovered:
         cand = proj_abs / "dew.json"
@@ -317,7 +340,7 @@ def resolve_stdlib_sources(
     else:
         for src in sources:
             resolved = (proj_abs / src).resolve() if not src.is_absolute() else src.resolve()
-            if std_dir is not None and resolved.parent == std_dir:
+            if (std_dir is not None and resolved.parent == std_dir) or _is_valid_stdlib_dir(resolved.parent):
                 continue
             dew_json = _nearest_dew_json(resolved.parent)
             break
@@ -364,7 +387,14 @@ def resolve_stdlib_sources(
 
     # 2. Automatic symbol-based stdlib resolution
     if auto_stdlib and user_files:
-        user_decls: set[str] = set()
+        occupied_decls: set[str] = set()
+        # Seed occupied_decls with all declarations from already-selected stdlib modules
+        # (e.g. explicit stdlib/wasi.dew declares `args_get`, blocking auto-inclusion of stdlib/args.dew).
+        for m in selected:
+            info = modules[m]
+            occupied_decls.update(info.get("exports", ()))
+            occupied_decls.update(info.get("private_decls", ()))
+
         user_refs: set[str] = set()
         any_freestanding = False
         for src in user_files:
@@ -376,10 +406,36 @@ def resolve_stdlib_sources(
             except OSError:
                 continue
             d, r, fs = scan_dew_source(text)
-            user_decls.update(d)
+            occupied_decls.update(d)
             user_refs.update(r)
             if fs:
                 any_freestanding = True
+
+        if not any_freestanding:
+            # Also expand missing transitive deps of explicitly passed CLI stdlib modules
+            for cli_mod in sorted(cli_stdlib_mods):
+                missing_deps = [d for d in modules[cli_mod]["deps"] if d not in selected]
+                if not missing_deps:
+                    continue
+                blocked = False
+                for m in missing_deps:
+                    if not (std_dir / f"{m}.dew").is_file():
+                        blocked = True
+                        break
+                    info = modules[m]
+                    for sym in (*info.get("exports", ()), *info.get("private_decls", ())):
+                        if sym in occupied_decls:
+                            blocked = True
+                            break
+                    if blocked:
+                        break
+                if not blocked:
+                    for m in missing_deps:
+                        selected.add(m)
+                        ordered_to_add.append(m)
+                        info = modules[m]
+                        occupied_decls.update(info.get("exports", ()))
+                        occupied_decls.update(info.get("private_decls", ()))
 
         if not any_freestanding and user_refs:
             export_to_mod: dict[str, str] = {}
@@ -392,7 +448,7 @@ def resolve_stdlib_sources(
             candidates = sorted({
                 export_to_mod[ref]
                 for ref in user_refs
-                if ref not in user_decls and ref in export_to_mod
+                if ref not in occupied_decls and ref in export_to_mod
             })
 
             for cand in candidates:
@@ -400,7 +456,7 @@ def resolve_stdlib_sources(
                 missing = [m for m in closure if m not in selected]
                 if not missing:
                     continue
-                # Safety rule: never auto-include if any module in closure collides with user decls
+                # Safety rule: never auto-include if any module in closure collides with user or selected decls
                 blocked = False
                 for m in missing:
                     if not (std_dir / f"{m}.dew").is_file():
@@ -408,7 +464,7 @@ def resolve_stdlib_sources(
                         break
                     info = modules[m]
                     for sym in (*info.get("exports", ()), *info.get("private_decls", ())):
-                        if sym in user_decls:
+                        if sym in occupied_decls:
                             blocked = True
                             break
                     if blocked:
@@ -418,6 +474,9 @@ def resolve_stdlib_sources(
                 for m in missing:
                     selected.add(m)
                     ordered_to_add.append(m)
+                    info = modules[m]
+                    occupied_decls.update(info.get("exports", ()))
+                    occupied_decls.update(info.get("private_decls", ()))
 
     if not ordered_to_add:
         return list(sources)

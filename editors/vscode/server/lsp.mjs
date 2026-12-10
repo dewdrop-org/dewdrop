@@ -464,7 +464,7 @@ export function createLanguageService(dew, notify = () => {}) {
       return { fsPath: p, text };
     });
     const extraStdlib = resolveStdlibFiles(filesForStdlib, {
-      targetFsPath: uris.length > 0 ? uriToFsPath(uris[0]) : null,
+      targetFsPath: null,
       workspaceDir: root,
     });
     for (const sp of extraStdlib) {
