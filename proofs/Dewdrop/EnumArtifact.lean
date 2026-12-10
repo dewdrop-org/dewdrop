@@ -168,7 +168,7 @@ private def call (index : Nat) (s : State) : Flow :=
   | 2 =>
     match s.stack, s.object with
     | arena :: count :: rest, none =>
-      if arena = 0 ∧ count = 2 ∧ s.core.scratchTop < 80 then
+      if arena = 0 ∧ count = 2 ∧ s.core.scratchTop < 256 then
         let handle := s.core.scratchTop
         .normal ⟨{ s.core with stack := handle :: rest, scratchTop := handle + 1 }, some (handle, [0, 0])⟩
       else .invalid
@@ -296,7 +296,7 @@ private def constructed (selector payload top : UInt32) : State :=
 
 set_option maxRecDepth 8192
 set_option maxHeartbeats 8000000
-private theorem run_construct (selector payload top : UInt32) (rest : Code) (room : top < 80) :
+private theorem run_construct (selector payload top : UInt32) (rest : Code) (room : top < 256) :
     run (construct rest) (initial 8 selector payload top) = run rest (constructed selector payload top) := by
   by_cases first : selector = 0
   · subst selector
@@ -331,13 +331,13 @@ private theorem sourceMatch_total (shape : Shape) (subject : EnumMatch.Subject 3
 private theorem initial_empty (locals : Nat) (selector payload top : UInt32) :
     (initial locals selector payload top).withStack [] = initial locals selector payload top := rfl
 
-private theorem execute_expected (shape : Shape) (selector payload top : UInt32) (room : top < 80) :
+private theorem execute_expected (shape : Shape) (selector payload top : UInt32) (room : top < 256) :
     execute (expected shape) selector payload top =
       (sourceEval shape selector payload).map (fun value => ⟨value, top, [.mark top, .restore top]⟩) := by
   have saved : top ≤ top + 1 := by
     rw [UInt32.le_iff_toNat_le, UInt32.toNat_add]
     have topFits : top.toNat + 1 < 2 ^ 32 := by
-      have room' : top.toNat < 80 := UInt32.lt_iff_toNat_lt.mp room
+      have room' : top.toNat < 256 := UInt32.lt_iff_toNat_lt.mp room
       omega
     have one : (1 : UInt32).toNat = 1 := rfl
     rw [one, Nat.mod_eq_of_lt topFits]
@@ -374,7 +374,7 @@ def invoke (wasm : ByteArray) (name : String) (selector payload top : UInt32) : 
 theorem accepted_pair_sound {shape : Shape} {source wasm : ByteArray}
     (accepted : accepts shape source wasm = true) :
     source = (sourceText shape).toUTF8 ∧
-    ∀ selector payload top : UInt32, top < 80 →
+    ∀ selector payload top : UInt32, top < 256 →
       invoke wasm exportName selector payload top =
         (sourceEval shape selector payload).map (fun value => ⟨value, top, [.mark top, .restore top]⟩) ∧
       (sourceEval shape selector payload).isSome = true := by

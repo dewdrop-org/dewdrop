@@ -141,7 +141,7 @@ def witness(source, wasm, candidate, accepted):
         result = """theorem certified :
     (∃ text, RecordSource.ModuleSpells program text ∧ sourceBytes.data.toList = text.toUTF8.data.toList) ∧
     ∀ position (fn : RecordSource.Function program.schema), program.functions[position]? = some fn →
-      ∀ (args : ScalarSource.Env fn.arity.val) (scratchTop : Nat), scratchTop < 80 →
+      ∀ (args : ScalarSource.Env fn.arity.val) (scratchTop : Nat), scratchTop < 256 →
         RecordArtifact.invoke wasmBytes program position args.toList scratchTop =
           some ⟨RecordSource.eval fn args, scratchTop⟩ :=
   RecordArtifact.checkPair_sound (Bool.and_eq_true_iff.mpr ⟨sourceChecked, wasmChecked⟩)
@@ -150,12 +150,12 @@ theorem certifiedScratch (position : Nat) (fn : RecordSource.Function program.sc
     (selected : program.functions[position]? = some fn) (args : ScalarSource.Env fn.arity.val)
     (hook : ScratchRestore.ReleaseHook) (before : ScratchRestore.State) (context : ScratchRestore.Address) :
     let run := RecordScratch.invoke wasmBytes program position args.toList hook before context
-    (∀ room : before.top.toNat < 80,
+    (∀ room : before.top.toNat < 256,
       (before.slots (RecordScratch.localSlot before room)).extent = 0 →
       ¬ RecordScratch.exhausted (before.slots (RecordScratch.localSlot before room)) →
       ∃ after, run = some (.returned (RecordSource.eval fn args) after) ∧ RecordScratch.Restored before after) ∧
-    (before.top.toNat = 80 → run = some (.trapped 7 before)) ∧
-    (∀ room : before.top.toNat < 80,
+    (before.top.toNat = 256 → run = some (.trapped 7 before)) ∧
+    (∀ room : before.top.toNat < 256,
       RecordScratch.exhausted (before.slots (RecordScratch.localSlot before room)) →
       run = some (.trapped 0 before)) :=
   ⟨RecordScratch.checked_returns wasmChecked position fn selected args hook before context,

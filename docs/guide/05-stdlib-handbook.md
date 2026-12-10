@@ -253,7 +253,7 @@ All extended collections occupy a **single** checked `Array<U64>` (or `Array<I64
 | `stdlib/fast_sort.dew` *(needs `types.dew`)* | uses `SearchResult` | Linear-time 8-bit LSD Radix Sort (`fast_sort_u32/i32/u64/i64`), $O(N)$ `fast_sort_u8` counting sort, branchless `binary_search_*`, $O(N)$ `nth_element_*`, `is_sorted_*`, `dedup_*` |
 | `stdlib/bloom.dew` | `BloomFilter`, `MiniBloom` | 512-bit cache-line blocked Bloom filter (1 cache line/query + SIMD `bloom_union`) and 64-bit register `MiniBloom` |
 
-> **Tight-loop tip:** In Dew, aggregate returns such as `Option<T>` allocate a caller-scoped scratch slot (80 slots per activation). Inside long loops within one function, prefer the zero-scratch scalar helpers (`map_get`, `btree_pop_min_key`, `bitset_next_set_or`, `slotmap_get_or`, `slotmap_delete`, `lru_get`, `binary_search_u64_pos`, `fenwick_lower_bound_raw`).
+> **Tight-loop tip:** In Dew, aggregate returns such as `Option<T>` allocate a caller-scoped scratch slot (256 slots per activation; non-escaping loop temporaries are reclaimed per iteration). Inside long loops within one function, prefer the zero-scratch scalar helpers (`map_get`, `btree_pop_min_key`, `bitset_next_set_or`, `slotmap_get_or`, `slotmap_delete`, `lru_get`, `binary_search_u64_pos`, `fenwick_lower_bound_raw`).
 
 ---
 

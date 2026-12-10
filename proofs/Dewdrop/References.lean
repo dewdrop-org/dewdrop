@@ -20,10 +20,10 @@ when the destination was observed. Trusted truncation is outside this model.
 
 namespace Dewdrop.References
 
-abbrev SlotId := Fin 80
-abbrev Generation := Fin 33554432
+abbrev SlotId := Fin 256
+abbrev Generation := Fin 16777215
 
-def maxGeneration : Generation := ⟨33554431, by decide⟩
+def maxGeneration : Generation := ⟨16777214, by decide⟩
 
 structure Storage where
   base : Nat

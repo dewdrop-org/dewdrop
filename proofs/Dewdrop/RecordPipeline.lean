@@ -66,7 +66,7 @@ theorem sound {source lifted optimized wasm : ByteArray} {program : RecordSource
       ∃ early late, before[position]? = some early ∧ after[position]? = some late ∧
         early.name = fn.name.spelling ∧ late.name = fn.name.spelling ∧
         ∀ (args : Env fn.arity.val) (top : Nat),
-          top + early.tape.scratchSlots ≤ 80 → top + late.tape.scratchSlots ≤ 80 → top < 80 →
+          top + early.tape.scratchSlots ≤ 256 → top + late.tape.scratchSlots ≤ 256 → top < 256 →
           let value := RecordSource.eval fn args
           RecordSSA.invoke program before position args.toList top = some ⟨value, top⟩ ∧
           RecordSSA.invoke program after position args.toList top = some ⟨value, top⟩ ∧
@@ -81,25 +81,25 @@ theorem sound {source lifted optimized wasm : ByteArray} {program : RecordSource
     ⟨firstRun args top room₁, lastRun args top room₂,
       RecordArtifact.checkWasm_sound wasmOK position fn present args top roomWasm⟩⟩
 
-/-- A mapped inline scratch region ends before the arena at offset 77312.
+/-- A mapped inline scratch region ends before the arena at offset 88576.
 Its Wasm address fits without wrapping the installed U64 base calculation. -/
 theorem inline_backing (context : ScratchRestore.Address) (slot : References.SlotId) (limit : Nat)
-    (mapped : context.toNat + 77312 ≤ limit) (wasmLimit : limit ≤ 2^32) :
+    (mapped : context.toNat + 88576 ≤ limit) (wasmLimit : limit ≤ 2^32) :
     (RecordScratch.inlineBase context slot).toNat = RecordSSA.inlineBase context.toNat slot.val ∧
     (RecordScratch.inlineBase context slot).toNat + 32 ≤ limit := by
   have slotFits := slot.isLt
   by_cases early : slot.val < 64
   · simp only [RecordScratch.inlineBase, RecordSSA.inlineBase, early, ite_true, BitVec.toNat_add,
       BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_ofNat]
-    change ((context.toNat + 11264) % 2^64 + (slot.val % 2^64 * 1024) % 2^64) % 2^64 =
-        context.toNat + 11264 + 1024 * slot.val ∧
-      ((context.toNat + 11264) % 2^64 + (slot.val % 2^64 * 1024) % 2^64) % 2^64 + 32 ≤ limit
+    change ((context.toNat + 16896) % 2^64 + (slot.val % 2^64 * 1024) % 2^64) % 2^64 =
+        context.toNat + 16896 + 1024 * slot.val ∧
+      ((context.toNat + 16896) % 2^64 + (slot.val % 2^64 * 1024) % 2^64) % 2^64 + 32 ≤ limit
     omega
   · simp only [RecordScratch.inlineBase, RecordSSA.inlineBase, early, ite_false, BitVec.toNat_add,
       BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_ofNat]
-    change ((context.toNat + 76800) % 2^64 + ((slot.val - 64) % 2^64 * 32) % 2^64) % 2^64 =
-        context.toNat + 76800 + 32 * (slot.val - 64) ∧
-      ((context.toNat + 76800) % 2^64 + ((slot.val - 64) % 2^64 * 32) % 2^64) % 2^64 + 32 ≤ limit
+    change ((context.toNat + 82432) % 2^64 + ((slot.val - 64) % 2^64 * 32) % 2^64) % 2^64 =
+        context.toNat + 82432 + 32 * (slot.val - 64) ∧
+      ((context.toNat + 82432) % 2^64 + ((slot.val - 64) % 2^64 * 32) % 2^64) % 2^64 + 32 ≤ limit
     omega
 
 /-- Both SSA reports and the actual Wasm export agree with the checked
@@ -116,9 +116,9 @@ def RuntimeCorrect (source lifted optimized wasm : ByteArray) (program : RecordS
         early.name = fn.name.spelling ∧ late.name = fn.name.spelling ∧
         ∀ (args : Env fn.arity.val) (hook : ScratchRestore.ReleaseHook) (state : ScratchRestore.State)
           (context : ScratchRestore.Address) (memory : ReferenceStorage.Memory) (limit : Nat),
-          context.toNat + 77312 ≤ limit → limit ≤ 2^32 →
-          state.top.toNat + early.tape.scratchSlots ≤ 80 → state.top.toNat + late.tape.scratchSlots ≤ 80 →
-          ∀ (room : state.top.toNat < 80),
+          context.toNat + 88576 ≤ limit → limit ≤ 2^32 →
+          state.top.toNat + early.tape.scratchSlots ≤ 256 → state.top.toNat + late.tape.scratchSlots ≤ 256 →
+          ∀ (room : state.top.toNat < 256),
           let slot := RecordScratch.localSlot state room
           (state.slots slot).extent = 0 → ¬ RecordScratch.exhausted (state.slots slot) →
           let value := RecordSource.eval fn args

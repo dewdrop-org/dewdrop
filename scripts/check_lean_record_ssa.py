@@ -112,7 +112,7 @@ theorem emittedSSACorrect :
     (RecordSSA.renderReport sourceBytes stage entries).toUTF8.data = reportBytes.data ∧
     ∀ position (fn : RecordSource.Function program.schema), program.functions[position]? = some fn →
       ∃ entry, entries[position]? = some entry ∧ entry.name = fn.name.spelling ∧
-        ∀ (args : ScalarSource.Env fn.arity.val) (scratchTop : Nat), scratchTop + entry.tape.scratchSlots ≤ 80 →
+        ∀ (args : ScalarSource.Env fn.arity.val) (scratchTop : Nat), scratchTop + entry.tape.scratchSlots ≤ 256 →
           RecordSSA.invoke program entries position args.toList scratchTop =
             some ⟨RecordSource.eval fn args, scratchTop⟩ :=
   RecordSSA.checkPair_sound ssaChecked
@@ -243,7 +243,7 @@ theorem emittedPipelineCorrect :
       ∃ early late, liftedEntries[position]? = some early ∧ optimizedEntries[position]? = some late ∧
         early.name = fn.name.spelling ∧ late.name = fn.name.spelling ∧
         ∀ (args : ScalarSource.Env fn.arity.val) (top : Nat),
-          top + early.tape.scratchSlots ≤ 80 → top + late.tape.scratchSlots ≤ 80 → top < 80 →
+          top + early.tape.scratchSlots ≤ 256 → top + late.tape.scratchSlots ≤ 256 → top < 256 →
           let value := RecordSource.eval fn args
           RecordSSA.invoke program liftedEntries position args.toList top = some ⟨value, top⟩ ∧
           RecordSSA.invoke program optimizedEntries position args.toList top = some ⟨value, top⟩ ∧

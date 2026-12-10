@@ -230,13 +230,17 @@ destinations, so mutually dependent loop variables can exchange values.
 Early returns restore the scratch frame. Functions declared `recursive` use
 the runtime's recursion depth hooks, including mutual calls.
 
-Type aliases resolve before bodies are checked. Growable scalar arrays support
-literal construction, indexing, assignment, length, and `push`. `&items`
-borrows an array view and `&items[i]` borrows a scalar element. Element
-references can be passed to `ref_get` and `ref_set`, stored in growable arrays,
-and used after their owner grows. Calls copy owned arrays and pass borrowed
-handles by value. `u32_pair`, `u32_low`, and `u32_high` lower to the same word
-operations used by aggregate layout.
+Type aliases resolve before bodies are checked. Growable arrays support all
+scalar/float/narrow/target-int types, `String`, scalar/`String` element
+references, and fixed-layout inline aggregates (structs, enums, tuples) with
+literal construction, indexing, assignment, length, `for` loops, and `push`.
+Non-native structs may own multiple `Array<T>` fields with deep-copy value
+semantics. `&items` borrows an array view and `&items[i]` borrows a scalar or
+`String` element. Element references can be passed to `ref_get` and `ref_set`,
+stored in growable arrays, and used after their owner grows. Calls copy owned
+arrays and array-owning structs and pass borrowed handles by value. `u32_pair`,
+`u32_low`, and `u32_high` lower to the same word operations used by aggregate
+layout.
 
 Immutable strings and fixed `[U8; N]` arrays support literals, `.len`,
 indexing, and `null` checks. The compiler stores source ranges for literals

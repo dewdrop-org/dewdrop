@@ -12,9 +12,10 @@ import wasmtime
 PAGE = 65_536
 MAX_ROOT_BYTES = 16_384 * PAGE
 MAX_OUTPUT_BYTES = 16_384 * PAGE
-ARRAYS = 80
-SCRATCH_BITS = 7
+ARRAYS = 256
+SCRATCH_BITS = 8
 SCRATCH_MASK = (1 << SCRATCH_BITS) - 1
+MAX_SERIAL = (1 << (32 - SCRATCH_BITS)) - 2
 ITEMS = 256
 MAX_DEPTH = 32
 ARENA_SLOTS = 256
@@ -47,7 +48,7 @@ class Slot:
     def invalidate_references(self):
         if not self.has_references:
             return
-        if self.serial == (1 << 25) - 1:
+        if self.serial >= MAX_SERIAL:
             trap("array reference identity exhausted")
         self.serial += 1
         self.has_references = False
@@ -373,6 +374,59 @@ class Host:
     def rt_push64(self, _caller, handle, value):
         return self.push(handle, value, 2)
 
+    def rt_push_words(self, _caller, handle, src, src_off, words):
+        slot = self.slot(handle)
+        source = self.slot(src)
+        if not slot.growable:
+            trap("array storage exhausted")
+        src_words = len(source.words)
+        if src_off > src_words or words > src_words - src_off:
+            trap("invalid aggregate field extent")
+        old_words = len(slot.words)
+        if words > U32_MAX - old_words:
+            trap("array storage exhausted")
+        try:
+            if words:
+                slot.words.extend(source.words[src_off:src_off + words])
+        except (MemoryError, OverflowError):
+            del slot.words[old_words:]
+            trap("array storage exhausted")
+        return old_words
+
+    def rt_get_words(self, _caller, handle, index, dst, words):
+        slot = self.slot(handle)
+        target = self.slot(dst)
+        if words == 0 or words > len(target.words):
+            trap("invalid aggregate field extent")
+        total = len(slot.words)
+        off = index * words
+        if off >= total or words > total - off:
+            trap("array index out of bounds")
+        target.words[0:words] = slot.words[off:off + words]
+        return dst
+
+    def rt_set_words(self, _caller, handle, index, src, src_off, words):
+        slot = self.slot(handle)
+        source = self.slot(src)
+        src_words = len(source.words)
+        if words == 0 or src_off > src_words or words > src_words - src_off:
+            trap("invalid aggregate field extent")
+        total = len(slot.words)
+        off = index * words
+        if off < total and words <= total - off:
+            slot.words[off:off + words] = source.words[src_off:src_off + words]
+            return 0
+        if off == total and slot.growable:
+            if words > U32_MAX - total:
+                trap("array storage exhausted")
+            try:
+                slot.words.extend(source.words[src_off:src_off + words])
+            except (MemoryError, OverflowError):
+                del slot.words[total:]
+                trap("array storage exhausted")
+            return 0
+        trap("array index out of bounds")
+
     def rt_borrow_array(self, _caller, handle):
         slot = self.slot(handle)
         if not slot.growable:
@@ -493,6 +547,8 @@ class Host:
 
     def reference_slot(self, reference):
         identity = reference >> 32
+        if identity == U32_MAX:
+            trap("expired array reference")
         handle = identity & SCRATCH_MASK
         if handle >= self.top:
             trap("expired array reference")

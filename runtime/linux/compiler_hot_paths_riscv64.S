@@ -45,6 +45,7 @@ __wrap_\name:
     add t0, t0, t2
     not t1, t1
     sext.w t1, t1
+    beqz t1, \slow
     lw t2, 8(t0)
     bne t1, t2, \slow
 .endm

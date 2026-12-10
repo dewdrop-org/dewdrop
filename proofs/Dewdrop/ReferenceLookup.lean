@@ -14,29 +14,35 @@ def slotToken (generation : Generation) (slot : SlotId) : Word :=
 private theorem asWord_toNat {n : Nat} (h : n < 2^32) :
     (BitVec.ofNat 32 n).toNat = n := Nat.mod_eq_of_lt h
 
-private theorem generationFits (g : Generation) : BitVec.ofNat 32 g.val ≤ 0x1ffffff := by
+private theorem generationFits (g : Generation) : BitVec.ofNat 32 g.val ≤ 0xfffffe := by
   have hg := g.isLt
-  change (BitVec.ofNat 32 g.val).toNat ≤ 33554431
+  change (BitVec.ofNat 32 g.val).toNat ≤ 16777214
   rw [asWord_toNat (by omega)]
   omega
 
-private theorem slotFits (slot : SlotId) : BitVec.ofNat 32 slot.val < 80 := by
+private theorem generationFits24 (g : Generation) : BitVec.ofNat 32 g.val ≤ 0xffffff := by
+  have hg := g.isLt
+  change (BitVec.ofNat 32 g.val).toNat ≤ 16777215
+  rw [asWord_toNat (by omega)]
+  omega
+
+private theorem slotFits (slot : SlotId) : BitVec.ofNat 32 slot.val < 256 := by
   have hs := slot.isLt
-  change (BitVec.ofNat 32 slot.val).toNat < 80
+  change (BitVec.ofNat 32 slot.val).toNat < 256
   rwa [asWord_toNat (by omega)]
 
 private theorem slotToken_eq (a b : Generation) (slot : SlotId) :
     slotToken a slot = slotToken b slot ↔ a = b := by
   have ha := a.isLt
   have hb := b.isLt
-  simp only [slotToken, token_eq_iff _ _ _ _ (generationFits a) (slotFits slot)
-    (generationFits b) (slotFits slot),
+  simp only [slotToken, token_eq_iff _ _ _ _ (generationFits24 a) (slotFits slot)
+    (generationFits24 b) (slotFits slot),
     and_true, BitVec.toNat_eq, asWord_toNat (n := a.val) (by omega),
     asWord_toNat (n := b.val) (by omega), Fin.ext_iff]
 
 private theorem slotToken_ne_zero (generation : Generation) (slot : SlotId) :
     slotToken generation slot ≠ 0 := by
-  exact cleared_token_rejects _ _ (slotFits slot)
+  exact cleared_token_rejects _ _ (generationFits generation) (slotFits slot)
 
 /-- Model the word at slot offset 8 after observation, release or renewal. -/
 def storedToken (s : Slot) (slot : SlotId) : Word :=

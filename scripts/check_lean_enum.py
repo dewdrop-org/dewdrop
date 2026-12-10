@@ -41,7 +41,7 @@ def check(compiler, work):
         "theorem accepted : accepts fixture source original = true := by decide +kernel",
         "theorem sourceBound : source = (sourceText fixture).toUTF8 :=",
         "  (accepted_pair_sound accepted).1",
-        "theorem matchesAllInputs (selector payload top : UInt32) (room : top < 80) :",
+        "theorem matchesAllInputs (selector payload top : UInt32) (room : top < 256) :",
         "    invoke original exportName selector payload top =",
         "      (sourceEval fixture selector payload).map (fun value => ⟨value, top, [.mark top, .restore top]⟩) ∧",
         "    (sourceEval fixture selector payload).isSome = true :=",

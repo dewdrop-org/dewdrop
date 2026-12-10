@@ -555,6 +555,34 @@ def main():
         assert namespace_res.returncode != 0, "wasm32-js must reject its internal extern namespace"
         assert b"extern namespace '__dew_js' is reserved" in namespace_res.stderr, namespace_res.stderr
 
+        # 12. Structs owning Array<T> fields are rejected cleanly at the wasm32-js ABI boundary.
+        owned_arr_src = work / "owned_arr_struct.dew"
+        owned_arr_src.write_text(
+            "struct Graph { nodes: Array<U32>; count: U32; }\n"
+            "pub fn make_graph() -> Graph { Graph::{ nodes: [1u32]; count: 1u32 } }\n"
+            "pub fn ping() -> U32 { make_graph().count }\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [sys.executable, str(ROOT / "dew"), "build", "-Dtarget=wasm32-js",
+             "--compiler", str(compiler), "-o", str(work / "owned_arr.mjs"), str(owned_arr_src)],
+            cwd=ROOT, check=True,
+        )
+        owned_dts = (work / "owned_arr.d.ts").read_text(encoding="utf-8")
+        assert "ping(" in owned_dts and "make_graph(" not in owned_dts, owned_dts
+
+        owned_export_src = work / "owned_arr_export.dew"
+        owned_export_src.write_text(
+            "struct Graph { nodes: Array<U32>; count: U32; }\n"
+            "export fn take_graph(g: Graph) -> U32 { g.count }\n",
+            encoding="utf-8",
+        )
+        owned_export_res = subprocess.run(
+            [str(compiler), "-Dtarget=wasm32-js", str(owned_export_src)],
+            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        assert owned_export_res.returncode != 0, "wasm32-js must reject export fn taking a struct owning Array<T>"
+
 
 if __name__ == "__main__":
     main()

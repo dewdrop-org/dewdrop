@@ -34,7 +34,7 @@ def handle (slot : SlotId) : Word := BitVec.ofNat 32 slot.val
 
 /-- `slot_at` for the untagged scratch handles accepted by this fragment. -/
 def resolve (state : Slots) (input : Word) : Except Nat RegionCopy.Slot :=
-  if live : input.toNat < state.top.toNat ∧ input.toNat < 80 then
+  if live : input.toNat < state.top.toNat ∧ input.toNat < 256 then
     let slot := state.slots ⟨input.toNat, live.2⟩
     .ok ⟨slot.base.toNat, slot.count⟩
   else .error 5
@@ -44,7 +44,7 @@ def backing (state : Slots) (slot : SlotId) : RegionCopy.Slot :=
 
 theorem resolve_live (state : Slots) (slot : SlotId) (live : slot.val < state.top.toNat) :
     resolve state (handle slot) = .ok (backing state slot) := by
-  have valid : (handle slot).toNat < state.top.toNat ∧ (handle slot).toNat < 80 :=
+  have valid : (handle slot).toNat < state.top.toNat ∧ (handle slot).toNat < 256 :=
     by simpa using And.intro live slot.isLt
   simp only [resolve, dite_eq_left valid]
   have same : (⟨(handle slot).toNat, valid.2⟩ : SlotId) = slot := Fin.ext (handle_value slot)
@@ -97,7 +97,7 @@ theorem rangeWrite_nested (state : Slots) (marks : Marks)
     simp [ScratchRestore.State.rangeWrite, calleeSlot, same]
 
 theorem restore_nested (hook : ReleaseHook) (state : Slots) (marks : Marks)
-    (bounded : state.top.toNat ≤ 80) (ordered : marks.caller.toNat ≤ marks.callee.toNat)
+    (bounded : state.top.toNat ≤ 256) (ordered : marks.caller.toNat ≤ marks.callee.toNat)
     (calleeLive : marks.callee.toNat ≤ state.top.toNat)
     (releasable : state.ReadyToRelease hook marks.caller.toNat) :
     ScratchRestore.restore hook marks.callee state = .done (state.rangeWrite marks.callee) ∧
@@ -111,7 +111,7 @@ theorem restore_nested (hook : ReleaseHook) (state : Slots) (marks : Marks)
     rw [ScratchRestore.caller_slot_unchanged state marks.callee slot bounds.2]
     exact releasable slot (by omega)
   refine ⟨ScratchRestore.restore_success bounded calleeLive calleeReleases, ?_⟩
-  rw [ScratchRestore.restore_success (by change marks.callee.toNat ≤ 80; omega) ordered callerReleases,
+  rw [ScratchRestore.restore_success (by change marks.callee.toNat ≤ 256; omega) ordered callerReleases,
     rangeWrite_nested state marks ordered calleeLive]
 
 private theorem projection_copied (state : State) (target source : SlotId) (origin words : Word)
@@ -134,7 +134,7 @@ are dead and their reference tokens are rejected. -/
 theorem return_projection (hook : ReleaseHook) (state : State) (marks : Marks)
     (target source : SlotId) (origin words : Word)
     (targetOlder : target.val < marks.caller.toNat) (sourceLive : source.val < state.slots.top.toNat)
-    (bounded : state.slots.top.toNat ≤ 80) (ordered : marks.caller.toNat ≤ marks.callee.toNat)
+    (bounded : state.slots.top.toNat ≤ 256) (ordered : marks.caller.toNat ≤ marks.callee.toNat)
     (calleeLive : marks.callee.toNat ≤ state.slots.top.toNat)
     (releasable : state.slots.ReadyToRelease hook marks.caller.toNat)
     (whole : words = (state.slots.slots target).count)
@@ -217,11 +217,11 @@ section Allocation
 
 private theorem allocated_shape {state next : Slots} {context : Address} {words : RecordWasm.InlineWords}
     (accepted : RecordScratch.allocate state context words = some (.allocated next)) :
-    ∃ room : state.top.toNat < 80,
+    ∃ room : state.top.toNat < 256,
       next.top.toNat = state.top.toNat + 1 ∧
       (next.slots (RecordScratch.localSlot state room)).count = words.val.toBitVec ∧
       ∀ older : SlotId, older.val < state.top.toNat → next.slots older = state.slots older := by
-  by_cases room : state.top.toNat < 80
+  by_cases room : state.top.toNat < 256
   · by_cases retired : RecordScratch.exhausted (state.slots (RecordScratch.localSlot state room))
     · simp [RecordScratch.allocate, room, retired] at accepted
     · obtain ⟨result, equal, _, length, top⟩ := RecordScratch.allocate_inline_slot state context words room retired
@@ -254,7 +254,7 @@ def reserveSlots (context : Address) : List RecordWasm.InlineWords → Slots →
 theorem reserve_ready {context : Address} {counts : List RecordWasm.InlineWords} {prior after : Slots}
     (accepted : reserveSlots context counts prior = some (.ready after)) :
     after.top.toNat = prior.top.toNat + counts.length ∧
-      (prior.top.toNat ≤ 80 → after.top.toNat ≤ 80) ∧
+      (prior.top.toNat ≤ 256 → after.top.toNat ≤ 256) ∧
       ∀ slot : SlotId, slot.val < prior.top.toNat → after.slots slot = prior.slots slot := by
   induction counts generalizing prior with
   | nil =>
@@ -278,7 +278,7 @@ theorem reserve_ready {context : Address} {counts : List RecordWasm.InlineWords}
         · exact (preserved slot (by omega)).trans (old slot older)
 
 theorem reserve_full {context : Address} {prior : Slots} (words : RecordWasm.InlineWords)
-    (later : List RecordWasm.InlineWords) (full : prior.top.toNat = 80) :
+    (later : List RecordWasm.InlineWords) (full : prior.top.toNat = 256) :
     reserveSlots context (words :: later) prior = some (.trapped 7 prior) := by
   simp [reserveSlots, RecordScratch.allocate, full]
 
@@ -292,7 +292,7 @@ theorem allocation_order {context : Address} {initial withResult atEntry withTem
     (localsAllocated : reserveSlots context locals atEntry = some (.ready withTemps)) :
     ∃ target : SlotId, target.val = initial.top.toNat ∧ target.val < withResult.top.toNat ∧
       atEntry.top.toNat = withResult.top.toNat + args.length ∧
-      withTemps.top.toNat = atEntry.top.toNat + locals.length ∧ withTemps.top.toNat ≤ 80 ∧
+      withTemps.top.toNat = atEntry.top.toNat + locals.length ∧ withTemps.top.toNat ≤ 256 ∧
       withTemps.slots target = withResult.slots target ∧
       (withTemps.slots target).count = resultWords.val.toBitVec := by
   obtain ⟨room, resultTop, length, _⟩ := allocated_shape resultAllocated
@@ -402,7 +402,7 @@ private def fixtureHook : ReleaseHook := fun _ _ _ => false
 
 private def fixtureObject (state : State) (words : RecordWasm.InlineWords) : Option State := do
   let .allocated next ← RecordScratch.allocate state.slots 4096 words | none
-  let base := (next.slots (Fin.ofNat 80 state.slots.top.toNat)).base.toNat
+  let base := (next.slots (Fin.ofNat 256 state.slots.top.toNat)).base.toNat
   return ⟨next, RecordFieldMemory.zeroFields state.memory base words.val.toNat⟩
 
 /-- Replay the operations identified by the exact fixture report. `dd_copy`

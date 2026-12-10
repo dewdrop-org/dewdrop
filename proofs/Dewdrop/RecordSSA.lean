@@ -136,7 +136,7 @@ open RecordStorage (loadWord storeWord)
 /-- Inline data addresses in the checked context. Slots 0 through 63
 reserve 256 words each. Later scratch slots reserve eight words each. -/
 def inlineBase (context slot : Nat) : Nat :=
-  if slot < 64 then context + 11264 + 1024 * slot else context + 76800 + 32 * (slot - 64)
+  if slot < 64 then context + 16896 + 1024 * slot else context + 82432 + 32 * (slot - 64)
 
 theorem inline_spans_apart (context : Nat) {left right words : Nat}
     (earlier : left < right) (fits : words ≤ 8) :
@@ -214,14 +214,14 @@ def Tape.scratchSlots (tape : Tape) : Nat := tape.code.countP Instr.allocates
 
 theorem Tape.scratch_prefix_fits (tape : Tape) (prefixCode suffixCode : List Instr)
     (split : tape.code = prefixCode ++ suffixCode) {top : Nat}
-    (room : top + tape.scratchSlots ≤ 80) : top + prefixCode.countP Instr.allocates ≤ 80 := by
+    (room : top + tape.scratchSlots ≤ 256) : top + prefixCode.countP Instr.allocates ≤ 256 := by
   simp [Tape.scratchSlots, split, List.countP_append] at room
   omega
 
 theorem Tape.scratch_room_at_alloc (tape : Tape) (prefixCode suffixCode : List Instr)
     (id : Nat) (name : String) (words : Nat)
     (split : tape.code = prefixCode ++ .alloc id name words :: suffixCode) {top : Nat}
-    (room : top + tape.scratchSlots ≤ 80) : top + prefixCode.countP Instr.allocates < 80 := by
+    (room : top + tape.scratchSlots ≤ 256) : top + prefixCode.countP Instr.allocates < 256 := by
   simp [Tape.scratchSlots, split, List.countP_append, List.countP_cons, Instr.allocates] at room
   omega
 
@@ -418,7 +418,7 @@ def invoke (program : RecordSource.Module) (exports : List Export) (position : N
     (args : List UInt32) (scratchTop : Nat) : Option Returned := do
   let fn ← program.functions[position]?
   let entry ← exports[position]?
-  if args.length = fn.arity.val ∧ scratchTop + entry.tape.scratchSlots ≤ 80 then
+  if args.length = fn.arity.val ∧ scratchTop + entry.tape.scratchSlots ≤ 256 then
     let value ← execute (Layout.ofSchema program.schema) entry.tape args
     return ⟨value, scratchTop⟩
   else none
@@ -447,7 +447,7 @@ theorem checkPair_sound {source report : ByteArray} {stage : Stage} {program : R
     (renderReport source stage exports).toUTF8.data = report.data ∧
     ∀ position (fn : RecordSource.Function program.schema), program.functions[position]? = some fn →
       ∃ entry, exports[position]? = some entry ∧ entry.name = fn.name.spelling ∧
-        ∀ (args : Env fn.arity.val) (scratchTop : Nat), scratchTop + entry.tape.scratchSlots ≤ 80 →
+        ∀ (args : Env fn.arity.val) (scratchTop : Nat), scratchTop + entry.tape.scratchSlots ≤ 256 →
           invoke program exports position args.toList scratchTop = some ⟨RecordSource.eval fn args, scratchTop⟩ := by
   have pieces : RecordSource.checkModule source.data.toList program = true ∧
       ((renderReport source stage exports).toUTF8.data = report.data ∧ (exports.map Export.index).Nodup) ∧

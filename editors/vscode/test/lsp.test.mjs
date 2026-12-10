@@ -1208,19 +1208,25 @@ async function testStdlibAutoResolutionLsp() {
 async function testGeneralArraysAndMultiArrayStructs() {
   const { compileWithWasm } = await import('../server/dewdrop-wasm.mjs');
   const sample = [
+    'struct Box<t> { value: t; }',
     'struct Edge { from: U32; to: U32; weight: F64; }',
     'struct Graph {',
     '    nodes: Array<U32>;',
     '    edges: Array<Edge>;',
+    '    boxes: Array<Box<U32>>;',
+    '    after: U32;',
     '    labels: Array<String>;',
     '    weights: Array<F64>;',
     '    mut count: U32;',
     '}',
-    'pub fn inspect(g: Graph, pairs: Array<(U32, U64)>) -> F64 {',
-    '    g.nodes.push(1u32);',
+    'pub fn inspect(g: Graph, view: Ref<Array<Edge>>, pairs: Array<(U32, U64)>) -> F64 {',
+    '    g.nodes.push(g.after);',
     '    let mut total: F64 = 0.0;',
     '    for e in g.edges {',
     '        total = total + e.weight;',
+    '    }',
+    '    for ev in view {',
+    '        total = total + ev.weight;',
     '    }',
     '    for (a, b) in pairs {',
     '        let _x = a;',
@@ -1258,14 +1264,43 @@ async function testGeneralArraysAndMultiArrayStructs() {
     // Hover on `e` inside `for e in g.edges` should report `Edge`
     const eHover = await client.request('textDocument/hover', {
       textDocument: { uri: fileUri },
-      position: { line: 12, character: 24 }, // `e` in `e.weight`
+      position: { line: 15, character: 24 }, // `e` in `e.weight`
     });
     assert.ok(eHover && eHover.contents.value.includes('Edge'), `Expected Edge hover on for-loop var e, got ${JSON.stringify(eHover)}`);
+
+    // Hover on `ev` inside `for ev in view` (Ref<Array<Edge>>) should report `Edge` without trailing `>`
+    const evHover = await client.request('textDocument/hover', {
+      textDocument: { uri: fileUri },
+      position: { line: 18, character: 24 }, // `ev` in `ev.weight`
+    });
+    assert.ok(evHover && evHover.contents.value.includes('Edge') && !evHover.contents.value.includes('Edge>'),
+      `Expected clean Edge hover on Ref<Array<Edge>> loop var ev, got ${JSON.stringify(evHover)}`);
+
+    // Dot-completion on `ev.` inside `for ev in view` should offer `from`, `to`, `weight`
+    const evComp = await client.request('textDocument/completion', {
+      textDocument: { uri: fileUri },
+      position: { line: 18, character: 27 }, // right after `ev.`
+    });
+    const evLabels = new Set(evComp.map((c) => c.label));
+    assert.ok(evLabels.has('from') && evLabels.has('to') && evLabels.has('weight'),
+      `Expected Edge fields on ev., got ${[...evLabels]}`);
+
+    // Hover on tuple loop vars `a` (U32) and `b` (U64) inside `for (a, b) in pairs`
+    const aHover = await client.request('textDocument/hover', {
+      textDocument: { uri: fileUri },
+      position: { line: 21, character: 17 }, // `a` in `let _x = a;`
+    });
+    assert.ok(aHover && aHover.contents.value.includes('U32'), `Expected U32 hover on tuple var a, got ${JSON.stringify(aHover)}`);
+    const bHover = await client.request('textDocument/hover', {
+      textDocument: { uri: fileUri },
+      position: { line: 22, character: 17 }, // `b` in `let _y = b;`
+    });
+    assert.ok(bHover && bHover.contents.value.includes('U64'), `Expected U64 hover on tuple var b, got ${JSON.stringify(bHover)}`);
 
     // Dot-completion on `e.` inside `for e in g.edges` should offer `from`, `to`, `weight`
     const eComp = await client.request('textDocument/completion', {
       textDocument: { uri: fileUri },
-      position: { line: 12, character: 26 }, // right after `e.`
+      position: { line: 15, character: 26 }, // right after `e.`
     });
     const eLabels = new Set(eComp.map((c) => c.label));
     assert.ok(eLabels.has('from') && eLabels.has('to') && eLabels.has('weight'),
@@ -1274,7 +1309,7 @@ async function testGeneralArraysAndMultiArrayStructs() {
     // Dot-completion on `g.nodes.` should offer `len`, `length`, `push`
     const nodesComp = await client.request('textDocument/completion', {
       textDocument: { uri: fileUri },
-      position: { line: 9, character: 12 }, // right after `g.nodes.`
+      position: { line: 12, character: 12 }, // right after `g.nodes.`
     });
     const nLabels = new Set(nodesComp.map((c) => c.label));
     assert.ok(nLabels.has('len') && nLabels.has('length') && nLabels.has('push'),

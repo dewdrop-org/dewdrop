@@ -40,10 +40,10 @@ Why separate regions?
 Growable arrays support:
 - All scalar integers, target integers, booleans, and floats: `Bool`, `U8`, `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize`, `F32`, `F64` (and thin newtypes over them)
 - `String` (checked indexing, `.push`, `.len`/`.length`, `for`, `&arr` borrows, `null`)
-- Checked references: `Ref<T>` and `Ref<Array<T>>`
-- Fixed-layout inline aggregates: `Array<Struct>`, `Array<Enum>`, and `Array<(A, B, ...)>` stored contiguously inline in the backing buffer
+- Checked scalar/`String` element references (`Ref<T>`)
+- Fixed-layout inline aggregates (1..256 scalar words): `Array<Struct>`, `Array<Enum>`, and `Array<(A, B, ...)>` stored contiguously inline in the backing buffer
 
-*(SIMD vectors and structs that themselves own `Array<T>` fields are not supported directly as `Array<T>` elements.)*
+*(Nested `Array<Array<T>>`, `Array<Ref<Array<T>>>`, SIMD vectors, fixed `[T; N]` arrays, `#repr(C)`/`#repr(packed)` native structs, 0-word/>256-word aggregates, and structs that own `Array<T>` fields are not supported directly as `Array<T>` elements.)*
 
 ### Struct-owned growable arrays
 

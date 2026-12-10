@@ -39,7 +39,7 @@ abbrev ReleaseHook := Address → Address → Word → Bool
 def slotOffset (slot : SlotId) : Nat := 512 + slot.val * 32
 
 theorem slotOffset_in_context (slot : SlotId) :
-    512 ≤ slotOffset slot ∧ slotOffset slot + 32 ≤ 3072 := by
+    512 ≤ slotOffset slot ∧ slotOffset slot + 32 ≤ 8704 := by
   have fits := slot.isLt
   unfold slotOffset
   omega
@@ -76,11 +76,7 @@ theorem restored_fields (slot : PackedSlot) :
   by_cases inline : slot.extent = 0#64 <;> simp [restored, cleared, inline]
 
 def generation (slot : PackedSlot) : Generation :=
-  ⟨(slot.flags &&& 33554431#32).toNat, by
-    rw [BitVec.toNat_and]
-    change slot.flags.toNat &&& (2^25 - 1) < 33554432
-    rw [Nat.and_two_pow_sub_one_eq_mod]
-    exact Nat.mod_lt _ (by decide)⟩
+  ⟨min (slot.flags &&& 16777215#32).toNat 16777214, by omega⟩
 
 def observed (slot : PackedSlot) : Bool := (slot.flags &&& 1073741824#32) != 0
 
@@ -167,7 +163,7 @@ guard keeps the array model total on inconsistent input. -/
 def loop (hook : ReleaseHook) : Nat → State → Outcome
   | 0, s => .done s
   | fuel + 1, s =>
-    if within : 0 < s.top.toNat ∧ s.top.toNat ≤ 80 then
+    if within : 0 < s.top.toNat ∧ s.top.toNat ≤ 256 then
       let slot : SlotId := ⟨s.top.toNat - 1, by omega⟩
       match pop hook s slot with
       | .done next => loop hook fuel next
@@ -192,7 +188,7 @@ theorem restore_invalid_mark (hook : ReleaseHook) (mark : Word) (s : State)
   simp only [restore, ite_eq_right different, ite_eq_left invalid]
 
 private theorem loop_success (hook : ReleaseHook) (iterations : Nat) (s : State)
-    (bounded : s.top.toNat ≤ 80) (enough : iterations ≤ s.top.toNat)
+    (bounded : s.top.toNat ≤ 256) (enough : iterations ≤ s.top.toNat)
     (releases : s.ReadyToRelease hook (s.top.toNat - iterations)) :
     loop hook iterations s =
       .done (s.rangeWrite (BitVec.ofNat 32 (s.top.toNat - iterations))) := by
@@ -206,7 +202,7 @@ private theorem loop_success (hook : ReleaseHook) (iterations : Nat) (s : State)
       simp [State.rangeWrite, show ∀ i : SlotId, ¬(top.toNat ≤ i.val ∧ i.val < top.toNat)
         from fun _ h => Nat.not_lt_of_ge h.1 h.2]
   | succ fuel ih =>
-    have within : 0 < s.top.toNat ∧ s.top.toNat ≤ 80 := ⟨by omega, bounded⟩
+    have within : 0 < s.top.toNat ∧ s.top.toNat ≤ 256 := ⟨by omega, bounded⟩
     let slot : SlotId := ⟨s.top.toNat - 1, by omega⟩
     have slotVal : slot.val = s.top.toNat - 1 := rfl
     have popReady := releases slot (by rw [slotVal]; omega)
@@ -256,7 +252,7 @@ private theorem loop_success (hook : ReleaseHook) (iterations : Nat) (s : State)
 /-- With a bounded top and a valid mark, the loop visits exactly the slots
 from original top minus one down to the mark. -/
 theorem restore_success {hook : ReleaseHook} {mark : Word} {s : State}
-    (bounded : s.top.toNat ≤ 80) (valid : mark.toNat ≤ s.top.toNat)
+    (bounded : s.top.toNat ≤ 256) (valid : mark.toNat ≤ s.top.toNat)
     (releases : s.ReadyToRelease hook mark.toNat) :
     restore hook mark s = .done (s.rangeWrite mark) := by
   have sameMark : s.top.toNat - (s.top.toNat - mark.toNat) = mark.toNat := by omega
@@ -295,7 +291,7 @@ theorem inactive_backing_preserved {s : State} {mark : Word}
 /-- The successful return exposes the final top and the two sides of the
 caller/callee split directly on the packed state. -/
 theorem restore_metadata_effects {hook : ReleaseHook} {mark : Word} {s next : State}
-    (bounded : s.top.toNat ≤ 80) (valid : mark.toNat ≤ s.top.toNat)
+    (bounded : s.top.toNat ≤ 256) (valid : mark.toNat ≤ s.top.toNat)
     (releases : s.ReadyToRelease hook mark.toNat) (done : restore hook mark s = .done next) :
     next.top = mark ∧
       (∀ i : SlotId, i.val < mark.toNat → next.slots i = s.slots i) ∧
@@ -330,7 +326,7 @@ theorem project_rangeWrite (s : State) (mark : Word) (layout : SlotId → Layout
     simp only [popped, ↓reduceIte, sameLive]
 
 theorem restore_refines {hook : ReleaseHook} {mark : Word} {s next : State}
-    (bounded : s.top.toNat ≤ 80) (valid : mark.toNat ≤ s.top.toNat)
+    (bounded : s.top.toNat ≤ 256) (valid : mark.toNat ≤ s.top.toNat)
     (releases : s.ReadyToRelease hook mark.toNat) (done : restore hook mark s = .done next)
     (layout : SlotId → Layout) :
     next.project layout = (s.project layout).restore mark.toNat := by
@@ -364,10 +360,14 @@ def rawLookup (s : State) (layout : SlotId → Layout) (r : Reference) : Option 
 private theorem slotToken_nonzero (generation : Generation) (slot : SlotId) :
     slotToken generation slot ≠ 0 := by
   apply cleared_token_rejects
-  change (BitVec.ofNat 32 slot.val).toNat < 80
-  have bound := slot.isLt
-  rw [show (BitVec.ofNat 32 slot.val).toNat = slot.val from Nat.mod_eq_of_lt (by omega)]
-  exact bound
+  · change (BitVec.ofNat 32 generation.val).toNat ≤ 16777214
+    have gbound := generation.isLt
+    rw [show (BitVec.ofNat 32 generation.val).toNat = generation.val from Nat.mod_eq_of_lt (by omega)]
+    omega
+  · change (BitVec.ofNat 32 slot.val).toNat < 256
+    have bound := slot.isLt
+    rw [show (BitVec.ofNat 32 slot.val).toNat = slot.val from Nat.mod_eq_of_lt (by omega)]
+    exact bound
 
 theorem rawLookup_eq_lookup {s : State} {layout : SlotId → Layout}
     (consistent : s.TokenConsistent layout) (r : Reference) :
@@ -398,7 +398,7 @@ theorem restored_raw_lookup_preserves_caller (s : State) (mark : Word)
 every later abstract history with token-consistent final metadata. -/
 theorem restored_raw_lookup_stays_stale {hook : ReleaseHook} {mark : Word}
     {s restored next : State} {layout : SlotId → Layout} {r : Reference} {loc : Location}
-    (bounded : s.top.toNat ≤ 80) (valid : mark.toNat ≤ s.top.toNat)
+    (bounded : s.top.toNat ≤ 256) (valid : mark.toNat ≤ s.top.toNat)
     (releases : s.ReadyToRelease hook mark.toNat)
     (done : restore hook mark s = .done restored)
     (initialTokens : s.TokenConsistent layout) (finalTokens : next.TokenConsistent layout)

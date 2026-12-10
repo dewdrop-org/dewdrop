@@ -26,7 +26,20 @@ REFERENCE_PROBE = "checked/reference-lifetime.dew"
 DIV_ZERO_TRAP = b"trap: division by zero\n"
 SIGNED_OVERFLOW_TRAP = b"trap: signed division overflow\n"
 OOB_TRAP = b"trap: array index out of bounds\n"
+SCRATCH_EXHAUSTED_TRAP = b"trap: scratch capacity exhausted\n"
 EXPIRED = b"trap: expired array reference\n"
+NEGATIVE_ARRAY_STRUCT_CASES = (
+    ("nested-array", "fn f(xs: Array<Array<U32>>) -> U32 { xs.length }\n"),
+    ("array-of-array-struct", "struct G { a: Array<U32>; } fn f(xs: Array<G>) -> U32 { xs.length }\n"),
+    ("array-of-array-view", "fn f(xs: Array<Ref<Array<U32>>>) -> U32 { xs.length }\n"),
+    ("array-of-native-struct", "#repr(C)\nstruct N { x: U32; }\nfn f(xs: Array<N>) -> U32 { xs.length }\n"),
+    ("array-of-v128", "fn f(xs: Array<V128>) -> U32 { xs.length }\n"),
+    ("native-struct-with-array", "#repr(C)\nstruct BadNative { xs: Array<U32>; }\nfn f() -> U32 { 0u32 }\n"),
+    ("enum-with-array", "enum BadEnum { A(Array<U32>); B; }\nfn f() -> U32 { 0u32 }\n"),
+    ("tuple-with-array", "fn f(t: (Array<U32>, U32)) -> U32 { 0u32 }\n"),
+    ("borrow-agg-array-elem", "struct P { x: U32; }\nfn f() -> U32 { let pts: Array<P> = [P::{ x: 1u32 }]; let _ = &pts[0u32]; 0u32 }\n"),
+    ("assign-immut-array-field", "struct G { edges: Array<U32>; }\nfn f() -> U32 { let g = G::{ edges: [1u32] }; g.edges = [2u32]; 0u32 }\n"),
+)
 
 
 def execute(*args, capture=False):
@@ -120,6 +133,8 @@ def check_wasm(args, work, runtime):
         if fixture == GENERAL_ARRAYS_PROBE:
             assert run_wasi(engine, mod, work, 1) == (70, b"", OOB_TRAP)
             assert run_wasi(engine, mod, work, 2) == (70, b"", OOB_TRAP)
+            assert run_wasi(engine, mod, work, 3) == (70, b"", EXPIRED)
+            assert run_wasi(engine, mod, work, 4) == (70, b"", SCRATCH_EXHAUSTED_TRAP)
     scalar_config = wasmtime.Config()
     scalar_config.wasm_multi_memory = True
     scalar_config.wasm_relaxed_simd = False
@@ -148,6 +163,14 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dewdrop-serial-") as directory:
         work = Path(directory)
+        neg_work = work / "negative"
+        neg_work.mkdir()
+        for name, source in NEGATIVE_ARRAY_STRUCT_CASES:
+            src_path = neg_work / f"{name}.dew"
+            src_path.write_text(source, encoding="utf-8")
+            res = subprocess.run((args.dew, src_path), cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            if res.returncode == 0:
+                raise AssertionError(f"expected compiler rejection for negative case {name!r}")
         wasm_work = work / "wasm"
         wasm_work.mkdir()
         runtime = ("--runtime-dew", args.dew)
