@@ -49,6 +49,7 @@ import {
   formatHoverContent,
   splitSignatureParams,
 } from '../../../../editors/vscode/server/dew-metadata.mjs';
+import { buildPlaygroundPrelude } from './prelude';
 
 // Configure Monaco's minimal base web worker so Vite bundles cleanly with zero 404s.
 (globalThis as unknown as { MonacoEnvironment?: monaco.Environment }).MonacoEnvironment = {
@@ -151,9 +152,21 @@ let dewRegistered = false;
 let dewEngine: DewLanguageEngine | null = null;
 
 function singleView(model: monaco.editor.ITextModel) {
-  const source = model.getValue();
-  const sourceBytes = utf8Enc.encode(source);
-  return { source, sourceBytes, starts: [0], ends: [sourceBytes.length] };
+  const userSource = model.getValue();
+  const prelude = buildPlaygroundPrelude(userSource, false);
+  if (!prelude) {
+    const sourceBytes = utf8Enc.encode(userSource);
+    return { source: userSource, sourceBytes, starts: [0], ends: [sourceBytes.length] };
+  }
+  const userBytes = utf8Enc.encode(userSource);
+  const combined = `${userSource}\n${prelude}`;
+  const combinedBytes = utf8Enc.encode(combined);
+  return {
+    source: combined,
+    sourceBytes: combinedBytes,
+    starts: [0, userBytes.length + 1],
+    ends: [userBytes.length, combinedBytes.length],
+  };
 }
 
 function registerDewLanguageOnce() {
@@ -474,7 +487,7 @@ function registerDewLanguageOnce() {
         line: position.lineNumber - 1,
         col: position.column - 1,
       });
-      if (!res.found) return null;
+      if (!res.found || res.file_idx !== 0) return null;
       return {
         uri: model.uri,
         range: toMonacoRange(res.start_line, res.start_col, res.end_line, res.end_col),
@@ -491,7 +504,7 @@ function registerDewLanguageOnce() {
         line: position.lineNumber - 1,
         col: position.column - 1,
       });
-      if (!res.found) return null;
+      if (!res.found || res.file_idx !== 0) return null;
       return {
         uri: model.uri,
         range: toMonacoRange(res.start_line, res.start_col, res.end_line, res.end_col),
@@ -513,6 +526,7 @@ function registerDewLanguageOnce() {
       );
       const locs: monaco.languages.Location[] = [];
       for (let i = 0; i + 4 < raw.length; i += 5) {
+        if (raw[i] !== 0) continue;
         locs.push({
           uri: model.uri,
           range: toMonacoRange(raw[i + 1], raw[i + 2], raw[i + 3], raw[i + 4]),
@@ -627,7 +641,7 @@ function registerDewLanguageOnce() {
         { file_idx: 0, line: position.lineNumber - 1, col: position.column - 1 },
         '',
       );
-      if (raw.length < 6 || raw[0] !== 10) {
+      if (raw.length < 6 || raw[0] !== 10 || raw[1] !== 0) {
         return { range: new monaco.Range(1, 1, 1, 1), text: '', rejectReason: 'Symbol cannot be renamed' };
       }
       const range = toMonacoRange(raw[2], raw[3], raw[4], raw[5]);
@@ -648,6 +662,7 @@ function registerDewLanguageOnce() {
       }
       const edits: monaco.languages.IWorkspaceTextEdit[] = [];
       for (let i = 1; i + 4 < raw.length; i += 5) {
+        if (raw[i] !== 0) continue;
         edits.push({
           resource: model.uri,
           textEdit: {

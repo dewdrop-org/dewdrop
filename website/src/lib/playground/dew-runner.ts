@@ -314,24 +314,77 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     checked_state: () => 0,
   };
 
+  const lineBytes: number[] = [];
+  const textEnc = new TextEncoder();
+  const textDec = new TextDecoder('utf-8');
+
+  function appendText(text: string) {
+    for (const b of textEnc.encode(text)) {
+      lineBytes.push(b);
+    }
+  }
+
+  function flushLine() {
+    stdoutLines.push(textDec.decode(new Uint8Array(lineBytes)));
+    lineBytes.length = 0;
+  }
+
+  function flushPartial() {
+    if (lineBytes.length > 0) {
+      flushLine();
+    }
+  }
+
   const env: WebAssembly.ModuleImports = {
+    write_byte: (b: number) => {
+      const byte = b & 0xff;
+      if (byte === 10) flushLine();
+      else lineBytes.push(byte);
+    },
+    flush_line: () => {
+      flushLine();
+    },
+    write_u32: (v: number) => {
+      appendText(String(v >>> 0));
+    },
+    write_i32: (v: number) => {
+      appendText(String(v | 0));
+    },
+    write_u64: (v: bigint) => {
+      appendText(BigInt.asUintN(64, v).toString());
+    },
+    write_i64: (v: bigint) => {
+      appendText(BigInt.asIntN(64, v).toString());
+    },
+    write_f64: (v: number) => {
+      appendText(String(v));
+    },
+    write_bool: (v: number) => {
+      appendText(v ? 'true' : 'false');
+    },
     log_u32: (v: number) => {
-      stdoutLines.push(String(v >>> 0));
+      appendText(String(v >>> 0));
+      flushLine();
     },
     log_i32: (v: number) => {
-      stdoutLines.push(String(v | 0));
+      appendText(String(v | 0));
+      flushLine();
     },
     log_u64: (v: bigint) => {
-      stdoutLines.push(BigInt.asUintN(64, v).toString());
+      appendText(BigInt.asUintN(64, v).toString());
+      flushLine();
     },
     log_i64: (v: bigint) => {
-      stdoutLines.push(BigInt.asIntN(64, v).toString());
+      appendText(BigInt.asIntN(64, v).toString());
+      flushLine();
     },
     log_f64: (v: number) => {
-      stdoutLines.push(String(v));
+      appendText(String(v));
+      flushLine();
     },
     log_bool: (v: number) => {
-      stdoutLines.push(v ? 'true' : 'false');
+      appendText(v ? 'true' : 'false');
+      flushLine();
     },
   };
 
@@ -344,6 +397,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
 
   try {
     const ret = entry();
+    flushPartial();
     const elapsedMs = performance.now() - startMs;
     return {
       exitCode: 0,
@@ -354,6 +408,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       peakScratchSlots,
     };
   } catch (err) {
+    flushPartial();
     const elapsedMs = performance.now() - startMs;
     if (err instanceof DewRuntimeTrap) {
       return {

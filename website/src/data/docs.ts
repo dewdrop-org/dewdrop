@@ -46,10 +46,7 @@ export const DOC_PAGES: DocPage[] = [
     sections: [
       {
         id: 'install',
-        heading: 'Install the toolchain',
-        paragraphs: [
-          'Pick the command for your platform below. Each option installs the `dew` CLI together with the compiler and standard library.',
-        ],
+        heading: 'Install',
         code: {
           filename: 'install.sh',
           lang: 'sh',
@@ -68,28 +65,22 @@ mise use -g github:jtenner/dewdrop`,
       },
       {
         id: 'first-program',
-        heading: 'Write your first program',
+        heading: 'Hello, world',
         paragraphs: [
-          'Save the program below as `hello.dew`. Execution starts at `pub fn main()`, which takes no parameters and returns the process exit code.',
+          'Save as `hello.dew` and run with `dew run hello.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew`.',
         ],
         code: {
           filename: 'hello.dew',
-          playgroundExample: 'guards',
-          source: `fn answer(left: U32, right: U32) -> U32 {
-    left + right
-}
-
-pub fn main() -> U32 {
-    answer(20, 22)
+          playgroundExample: 'hello',
+          source: `pub fn main() -> U32 {
+    let _ = write_ln("Hello, world!")
+    0
 }`,
         },
       },
       {
         id: 'compile-commands',
-        heading: 'Build for a target',
-        paragraphs: [
-          'Once your code builds locally, you can pass `-Dtarget` to emit native object files or WebAssembly from the same source file.',
-        ],
+        heading: 'Targets',
         table: {
           headers: ['Command', 'Target', 'Output'],
           rows: [
@@ -132,10 +123,7 @@ pub fn main() -> U32 {
     sections: [
       {
         id: 'cli-overview',
-        heading: 'Everyday commands',
-        paragraphs: [
-          'Every subcommand below runs directly from the installed toolchain without extra plugins or build runners.',
-        ],
+        heading: 'Commands',
         table: {
           headers: ['Command', 'Tool', 'What it does'],
           rows: [
@@ -580,9 +568,6 @@ dewlink --target x86_64 --os linux build/app.o -o build/app`,
       {
         id: 'modules-table',
         heading: 'Core modules',
-        paragraphs: [
-          'The table below groups the most common modules by task.',
-        ],
         table: {
           headers: ['Modules', 'Area', 'What they provide'],
           rows: [
