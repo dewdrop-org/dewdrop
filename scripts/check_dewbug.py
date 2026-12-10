@@ -16,10 +16,13 @@ import debug_runtime_layout as rt_layout
 from native_image import fnv1a64
 
 
-def dewbug_sources():
-    return [ROOT / line.strip()
-            for line in (ROOT / "dewbug/sources.txt").read_text(encoding="utf-8").splitlines()
-            if line.strip()]
+def dewbug_sources(*, include_tests=False):
+    sources = [ROOT / line.strip()
+               for line in (ROOT / "dewbug/sources.txt").read_text(encoding="utf-8").splitlines()
+               if line.strip()]
+    if include_tests:
+        sources.append(ROOT / "dewbug/tests/self_test.dew")
+    return sources
 
 
 def compile_dew(compiler, target, extra_flags, sources, output):
@@ -584,7 +587,8 @@ def main():
     args = parser.parse_args()
 
     sources = dewbug_sources()
-    print(f"Checking 100% self-hosted dewbug ({len(sources)} Dew source files, zero external compilers/libraries)...")
+    test_sources = dewbug_sources(include_tests=True)
+    print(f"Checking 100% self-hosted dewbug ({len(sources)} production + 1 test Dew source files, zero external compilers/libraries)...")
 
     # Sanity-check parity constants against frozen Python oracle
     assert fnv1a64(b"hello") == 11831194018420276491, "FNV-1a-64 test vector mismatch"
@@ -596,7 +600,7 @@ def main():
         # 1. Native Linux x86-64 test binary (static zero-libc ELF)
         test_o = work / "dewbug-test.o"
         test_bin = work / "dewbug-test"
-        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test"], sources, test_o)
+        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test"], test_sources, test_o)
         subprocess.run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64", str(test_o), str(test_bin)),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([str(test_bin)], capture_output=True, timeout=30)
@@ -617,7 +621,7 @@ def main():
 
         # 3. Linux AArch64 cross-compile + full zero-libc --debugger-host ELF link & audit
         arm64_o = work / "dewbug-test-arm64.o"
-        compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=test"], sources, arm64_o)
+        compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=test"], test_sources, arm64_o)
         arm64_live_o = work / "dewbug-live-arm64.o"
         arm64_live_bin = work / "dewbug-live-arm64"
         compile_dew(args.compiler, "aarch64", ["-Dos=linux", "-Dmode=live_debug", "-Ddebugger_host=true"], sources, arm64_live_o)
@@ -637,7 +641,7 @@ def main():
         # 4. Wasm32-WASI compilation, validation, and Wasmtime execution
         wasm_obj = work / "dewbug-test.wasm"
         wasm_cmd = work / "dewbug-test-cmd.wasm"
-        compile_dew(args.compiler, "wasm32-wasi", ["-Dmode=test"], sources, wasm_obj)
+        compile_dew(args.compiler, "wasm32-wasi", ["-Dmode=test"], test_sources, wasm_obj)
         subprocess.run((sys.executable, str(ROOT / "scripts/link_wasm.py"), str(wasm_obj), str(wasm_cmd)),
                        cwd=ROOT, check=True, timeout=60)
         res = subprocess.run([args.wasmtime, "run", "-W", "multi-memory=y", str(wasm_cmd)],
@@ -856,8 +860,8 @@ def main():
         # 6. Optimized debug metadata check on dewbug itself (release code identity BUILD-04 + DWARF verify)
         opt_none = work / "dewbug-rel-none.o"
         opt_full = work / "dewbug-rel-full.o"
-        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test", "--opt=release", "--debug-info=none"], sources, opt_none)
-        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test", "--opt=release", "--debug-info=full"], sources, opt_full)
+        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test", "--opt=release", "--debug-info=none"], test_sources, opt_none)
+        compile_dew(args.compiler, "x86_64", ["-Dos=linux", "-Dmode=test", "--opt=release", "--debug-info=full"], test_sources, opt_full)
         from dwarf_elf import DebugElf, materialize_dwarf
         e_none = DebugElf(opt_none.read_bytes())
         e_full = DebugElf(opt_full.read_bytes())
