@@ -94,12 +94,16 @@ _ddf_macos_spawn_exec:
     test %r12, %r12
     js .Lmacos_spawn_stdout_x64
     jz .Lmacos_spawn_stdin_cloexec_x64
+.Lmacos_spawn_dup_in_x64:
     mov %r12d, %edi
     xor %esi, %esi
     call _dup2
     test %eax, %eax
-    js .Lmacos_spawn_fail_x64
-    jmp .Lmacos_spawn_stdout_x64
+    jns .Lmacos_spawn_stdout_x64
+    call ___error
+    cmpl $4, (%rax)         /* EINTR */
+    je .Lmacos_spawn_dup_in_x64
+    jmp .Lmacos_spawn_fail_x64
 .Lmacos_spawn_stdin_cloexec_x64:
     xor %edi, %edi
     mov $2, %esi            /* F_SETFD */
@@ -113,12 +117,16 @@ _ddf_macos_spawn_exec:
     js .Lmacos_spawn_stderr_x64
     cmp $1, %r13
     je .Lmacos_spawn_stdout_cloexec_x64
+.Lmacos_spawn_dup_out_x64:
     mov %r13d, %edi
     mov $1, %esi
     call _dup2
     test %eax, %eax
-    js .Lmacos_spawn_fail_x64
-    jmp .Lmacos_spawn_stderr_x64
+    jns .Lmacos_spawn_stderr_x64
+    call ___error
+    cmpl $4, (%rax)         /* EINTR */
+    je .Lmacos_spawn_dup_out_x64
+    jmp .Lmacos_spawn_fail_x64
 .Lmacos_spawn_stdout_cloexec_x64:
     mov $1, %edi
     mov $2, %esi            /* F_SETFD */
@@ -132,12 +140,16 @@ _ddf_macos_spawn_exec:
     js .Lmacos_spawn_exec_x64
     cmp $2, %r14
     je .Lmacos_spawn_stderr_cloexec_x64
+.Lmacos_spawn_dup_err_x64:
     mov %r14d, %edi
     mov $2, %esi
     call _dup2
     test %eax, %eax
-    js .Lmacos_spawn_fail_x64
-    jmp .Lmacos_spawn_exec_x64
+    jns .Lmacos_spawn_exec_x64
+    call ___error
+    cmpl $4, (%rax)         /* EINTR */
+    je .Lmacos_spawn_dup_err_x64
+    jmp .Lmacos_spawn_fail_x64
 .Lmacos_spawn_stderr_cloexec_x64:
     mov $2, %edi
     mov $2, %esi            /* F_SETFD */
@@ -172,6 +184,7 @@ _ddf_macos_openat:
     sub sp, sp, #32
     stp x29, x30, [sp, #16]
     add x29, sp, #16
+    mov w3, w3
     str x3, [sp]
     bl _openat
     ldp x29, x30, [sp, #16]
@@ -250,11 +263,16 @@ _ddf_macos_spawn_exec:
 .Lmacos_spawn_stdin_a64:
     tbnz x20, #63, .Lmacos_spawn_stdout_a64
     cbz x20, .Lmacos_spawn_stdin_cloexec_a64
+.Lmacos_spawn_dup_in_a64:
     mov x0, x20
     mov w1, #0
     bl _dup2
-    tbnz w0, #31, .Lmacos_spawn_fail_a64
-    b .Lmacos_spawn_stdout_a64
+    tbz w0, #31, .Lmacos_spawn_stdout_a64
+    bl ___error
+    ldr w8, [x0]
+    cmp w8, #4              /* EINTR */
+    b.eq .Lmacos_spawn_dup_in_a64
+    b .Lmacos_spawn_fail_a64
 .Lmacos_spawn_stdin_cloexec_a64:
     mov w0, #0
     mov w1, #2              /* F_SETFD */
@@ -266,11 +284,16 @@ _ddf_macos_spawn_exec:
     tbnz x21, #63, .Lmacos_spawn_stderr_a64
     cmp x21, #1
     b.eq .Lmacos_spawn_stdout_cloexec_a64
+.Lmacos_spawn_dup_out_a64:
     mov x0, x21
     mov w1, #1
     bl _dup2
-    tbnz w0, #31, .Lmacos_spawn_fail_a64
-    b .Lmacos_spawn_stderr_a64
+    tbz w0, #31, .Lmacos_spawn_stderr_a64
+    bl ___error
+    ldr w8, [x0]
+    cmp w8, #4              /* EINTR */
+    b.eq .Lmacos_spawn_dup_out_a64
+    b .Lmacos_spawn_fail_a64
 .Lmacos_spawn_stdout_cloexec_a64:
     mov w0, #1
     mov w1, #2              /* F_SETFD */
@@ -282,11 +305,16 @@ _ddf_macos_spawn_exec:
     tbnz x22, #63, .Lmacos_spawn_exec_a64
     cmp x22, #2
     b.eq .Lmacos_spawn_stderr_cloexec_a64
+.Lmacos_spawn_dup_err_a64:
     mov x0, x22
     mov w1, #2
     bl _dup2
-    tbnz w0, #31, .Lmacos_spawn_fail_a64
-    b .Lmacos_spawn_exec_a64
+    tbz w0, #31, .Lmacos_spawn_exec_a64
+    bl ___error
+    ldr w8, [x0]
+    cmp w8, #4              /* EINTR */
+    b.eq .Lmacos_spawn_dup_err_a64
+    b .Lmacos_spawn_fail_a64
 .Lmacos_spawn_stderr_cloexec_a64:
     mov w0, #2
     mov w1, #2              /* F_SETFD */

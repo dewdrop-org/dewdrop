@@ -14,6 +14,19 @@ extern "dew.platform" {
     fn macos_proc_spawn_exec(spec: Address) -> I64 = "ddf_macos_spawn_exec";
 }
 
+// Serialize pipe(FD_CLOEXEC) + fork across concurrent tasks using reserved slot 0 of dd_fs_table (+8).
+#feature(tasks_enabled == "true")
+fn macos_proc_spawn_lock() -> Unit { task_lock(fs_table() + 8); }
+
+#feature(tasks_enabled != "true")
+fn macos_proc_spawn_lock() -> Unit {}
+
+#feature(tasks_enabled == "true")
+fn macos_proc_spawn_unlock() -> Unit { task_unlock(fs_table() + 8); }
+
+#feature(tasks_enabled != "true")
+fn macos_proc_spawn_unlock() -> Unit {}
+
 fn proc_cstr_len(ptr: Address) -> U32 {
     var n = 0u32;
     while n < 1048576 && raw_load8(ptr + u32_pair(n, 0)) != 0 {
@@ -60,12 +73,23 @@ export fn ds_env_get(name_ref: U64, output: U64) -> Bool {
     if page == 0 { return false; }
     var found = false;
     if stdlib_copy_path(name_slot, page, name_len) {
-        let val_ptr = env_value(page);
-        if val_ptr != 0 {
-            let val_len = proc_cstr_len(val_ptr);
-            let out_slot = borrowed_slot(output);
-            stdlib_append_chunk(out_slot, val_ptr, val_len);
-            found = true;
+        var valid_key = true;
+        var ki = 0u32;
+        while ki < name_len {
+            if raw_load8(page + u32_pair(ki, 0)) == 61 { // '='
+                valid_key = false;
+                break;
+            }
+            ki = ki + 1;
+        }
+        if valid_key {
+            let val_ptr = env_value(page);
+            if val_ptr != 0 {
+                let val_len = proc_cstr_len(val_ptr);
+                let out_slot = borrowed_slot(output);
+                stdlib_append_chunk(out_slot, val_ptr, val_len);
+                found = true;
+            }
         }
     }
     checked_release_scratch(page, 65536, 4096);
@@ -174,7 +198,10 @@ fn proc_open_devnull(writing: Bool) -> I32 {
     raw_store8(page + 8, 108);
     raw_store8(page + 9, 0);
     let flags = if writing { 16777217u32 } else { 16777216u32 }; // O_CLOEXEC | (O_WRONLY or O_RDONLY)
-    let fd = macos_io_openat(4294967294u32, page, flags, 0);
+    var fd = macos_io_openat(4294967294u32, page, flags, 0);
+    while fd == 4294967295u32 && macos_errno() == 4 {
+        fd = macos_io_openat(4294967294u32, page, flags, 0);
+    }
     checked_release_scratch(page, 65536, 16);
     if fd == 4294967295u32 { -1 } else { net_i32_from_bits(fd) }
 }
@@ -190,6 +217,7 @@ fn proc_open_redir(path: Address, writing: Bool) -> I32 {
 
 fn proc_store_metrics(metrics_ref: U64, wstatus: U32, max_rss_bytes: U64, elapsed_ns: U64) -> Unit {
     let slot = borrowed_slot(metrics_ref);
+    if slot_is_bytes(slot) { checked_trap(11); }
     let sig = wstatus & 127u32;
     let exit_code = if sig == 0u32 { (wstatus >> 8) & 255u32 } else { 128u32 + sig };
     grow_slot(slot, 8);
@@ -217,8 +245,11 @@ fn macos_make_cloexec_pipe(fds: Address) -> Bool {
     if macos_proc_pipe(fds) != 0 { return false; }
     let rfd = raw_load32(fds);
     let wfd = raw_load32(fds + 4);
-    let _ = macos_proc_fcntl(rfd, 2u32, 1u64); // F_SETFD, FD_CLOEXEC
-    let _ = macos_proc_fcntl(wfd, 2u32, 1u64);
+    if macos_proc_fcntl(rfd, 2u32, 1u64) != 0 || macos_proc_fcntl(wfd, 2u32, 1u64) != 0 {
+        let _ = close_source(rfd);
+        let _ = close_source(wfd);
+        return false;
+    }
     true
 }
 
@@ -228,8 +259,9 @@ export fn ds_proc_exec(program_ref: U64, packed_argv_ref: U64) -> I32 {
     if prog_len == 0 || prog_len >= 4096 { return -6; }
     let argv_slot = borrowed_slot(packed_argv_ref);
     let argv_bytes = raw_load32(argv_slot);
-    let extent = if argv_bytes + 16384 > 65536 {
-        ((u32_pair(argv_bytes, 0) + 16384 + 65535) >> 16) << 16
+    let needed = u32_pair(argv_bytes, 0) + 16384;
+    let extent = if needed > 65536 {
+        ((needed + 65535) >> 16) << 16
     } else { 65536u64 };
     let page = checked_take_scratch(extent);
     if page == 0 { return -8; }
@@ -331,7 +363,9 @@ export fn ds_proc_run(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, io_p
                     raw_store32(spec + 36, proc_u32_from_i32(fd_out));
                     raw_store32(spec + 40, proc_u32_from_i32(fd_err));
                     let t0 = ds_monotonic_nanos();
+                    macos_proc_spawn_lock();
                     let pid = macos_proc_spawn_exec(spec);
+                    macos_proc_spawn_unlock();
                     if fd_in >= 0 { let _ = close_source(proc_u32_from_i32(fd_in)); fd_in = -1; }
                     if fd_out >= 0 { let _ = close_source(proc_u32_from_i32(fd_out)); fd_out = -1; }
                     if fd_err >= 0 { let _ = close_source(proc_u32_from_i32(fd_err)); fd_err = -1; }
@@ -391,6 +425,7 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
             let argc = proc_build_argv_ptrs(text_buf, copied, ptr_table, 1024);
             if argc != 4294967295u32 {
                 let pipes = page + 8192;
+                macos_proc_spawn_lock();
                 let ok1 = macos_make_cloexec_pipe(pipes);
                 let ok2 = if ok1 { macos_make_cloexec_pipe(pipes + 8) } else { false };
                 if ok1 && ok2 {
@@ -408,6 +443,7 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
                     raw_store32(spec + 40, err_w);
                     let t0 = ds_monotonic_nanos();
                     let pid = macos_proc_spawn_exec(spec);
+                    macos_proc_spawn_unlock();
                     let _ = close_source(out_w);
                     let _ = close_source(err_w);
                     if pid < 0 {
@@ -431,7 +467,10 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
                             if pr < 0 { break; }
                             if out_open {
                                 let rev = raw_load32(pfd + 4) >> 16;
-                                if (rev & 25u32) != 0u32 { // POLLIN|POLLERR|POLLHUP
+                                if (rev & 32u32) != 0u32 { // POLLNVAL
+                                    let _ = close_source(out_r);
+                                    out_open = false;
+                                } else if (rev & 25u32) != 0u32 { // POLLIN|POLLERR|POLLHUP
                                     var got = macos_io_read(out_r, rbuf, 7936);
                                     while got == 18446744073709551615u64 && macos_errno() == 4 {
                                         got = macos_io_read(out_r, rbuf, 7936);
@@ -446,7 +485,10 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
                             }
                             if err_open {
                                 let rev = raw_load32(pfd + 12) >> 16;
-                                if (rev & 25u32) != 0u32 {
+                                if (rev & 32u32) != 0u32 { // POLLNVAL
+                                    let _ = close_source(err_r);
+                                    err_open = false;
+                                } else if (rev & 25u32) != 0u32 {
                                     var got = macos_io_read(err_r, rbuf, 7936);
                                     while got == 18446744073709551615u64 && macos_errno() == 4 {
                                         got = macos_io_read(err_r, rbuf, 7936);
@@ -477,6 +519,7 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
                         let _ = close_source(raw_load32(pipes));
                         let _ = close_source(raw_load32(pipes + 4));
                     }
+                    macos_proc_spawn_unlock();
                     rc = -8;
                 }
             }
