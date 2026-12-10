@@ -9,7 +9,7 @@ import subprocess
 
 from self_host_matrix import native_host_arch, native_host_os
 
-DEW_VERSION = "dewdrop 0.1.0 (self-hosted)"
+DEW_VERSION = "dewdrop 0.2.0 (self-hosted)"
 
 TARGET_ALIASES = {
     "wasm-js": "wasm32-js",

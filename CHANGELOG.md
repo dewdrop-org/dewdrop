@@ -6,7 +6,24 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
-## [0.1.0] — Unreleased
+## [0.2.0] — 2026-12-10
+
+Major compiler performance, self-hosting purity, and developer experience release.
+
+### Highlights
+
+- **Faster x86-64 codegen (`0.81×` overall / `0.97×` optimized vs Clang 23)**: Expanded SSA tape fact recovery, bounds-check elimination, branch fusion, AVX2 loop auto-vectorization, and instruction scheduling across 99 checksum-verified benchmarks (50/99 wins vs Clang 23, 49 vs Rust, 55 vs Zig, 73 vs Goose).
+- **4× faster release compilation (`11.4 ms` median suite build)**: Deterministic parallel native function emission, fast-gated vectorizers, hash-indexed CSE/BCE passes, and native `dewlink` linking (`5.1 MiB` median peak RSS; full 57-file, 108k-line self-host rebuild in `440.9 ms` / `26.1 MiB` RSS).
+- **100% self-hosted bootstrap**: Retired the legacy Goose Stage-0 bootstrap (`compiler/`) from `master`; CI and `just self-host` now bootstrap directly from published Dewdrop releases.
+- **Architectural consolidation (-5,421 LOC)**: Shared metadata and runtime manifests across the compiler, freestanding runtime, driver, CLI tooling, VS Code LSP, and `dewbug`.
+- **Tooling, VS Code & Website**:
+  - `dewdis`: skip trailing inter-function `int3` alignment padding on x86-64.
+  - VS Code extension renamed to `dewdrop.dewdrop-lang` with Open VSX publishing support.
+  - Interactive benchmark visualizer (`All` / `Idiomatic` / `Optimized` / `Build & RSS`), streamlined website copy, and upgraded browser playground with Hello, World and built-in UTF-8 I/O helpers.
+
+---
+
+## [0.1.0] — 2026-12-08
 
 First public release of the self-hosted **Dewdrop** AOT compiler, checked freestanding runtime, standard library, and developer toolchain.
 
