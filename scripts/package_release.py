@@ -161,6 +161,7 @@ def add_cli(archive: ArchiveWriter, windows: bool, *, native_cli=None, allow_mis
         for module in cli_module_closure():
             path = f"scripts/{module}.py"
             archive.add_bytes(path, (ROOT / path).read_bytes(), 0o644)
+        archive.add_bytes("dewbug/src/runtime.dew", (ROOT / "dewbug/src/runtime.dew").read_bytes(), 0o644)
     add_runtime_and_stdlib(archive)
 
 

@@ -15,6 +15,7 @@ cargo_path := env("HOME", ".") / ".cargo/bin/cargo"
 default_cargo := if path_exists(cargo_path) == "true" { cargo_path } else { "cargo" }
 CARGO := env("CARGO", default_cargo)
 STRIP := env("STRIP", "strip")
+STRIP_FLAGS := "-s --strip-section-headers --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment"
 WINE := env("WINE", "")
 wine_arg := if WINE == "" { "" } else { "--wine " + quote(WINE) }
 DEW_SEED_COMPILER := env("DEW_SEED_COMPILER", "")
@@ -181,7 +182,7 @@ self-host:
         outdated=false
         for source in justfile \
             scripts/build_self_host.py scripts/link_native.py scripts/native_link.py \
-            tooling/cli/link_native.dew \
+            tooling/cli/checked_runtime.dew tooling/cli/link_native.dew \
             scripts/checked_runtime.py scripts/link_checked_desktop.py \
             scripts/debug_runtime_layout.py scripts/dwarf_elf.py scripts/dwarf_macho.py \
             scripts/codeview.py scripts/windows_unwind.py scripts/package_link.py \
@@ -257,16 +258,20 @@ _fresh-compiler-host-dewlink:
     done < "$manifest"
     printf '%s\n' "$linker"
 
-# Build the standalone zero-libc native Dew linker (`build/dewlink`).
-dewlink: self-host
+# Build a standalone zero-libc native CLI tool from its sources manifest.
+_build-cli-tool name manifest bootstrap_link="false":
     #!/usr/bin/env bash
     set -euo pipefail
-    output=build/dewlink
+    output="build/{{ name }}"
+    mapfile -t srcs < <(grep -v '^[[:space:]]*#' {{ quote(manifest) }} | grep -v '^[[:space:]]*$')
     if [[ -x "$output" ]]; then
         outdated=false
-        for f in build/dewdrop-dew tooling/cli/sources_link.txt tooling/cli/*.dew \
-            stdlib/binbuf.dew stdlib/json.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
-            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
+        deps=({{ quote(SELF_HOST_EXE) }} {{ quote(manifest) }} "${srcs[@]}" \
+            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S)
+        if [[ {{ quote(bootstrap_link) }} != true ]]; then
+            deps+=(build/dewlink)
+        fi
+        for f in "${deps[@]}"; do
             if [[ -e "$f" && "$f" -nt "$output" ]]; then
                 outdated=true
                 break
@@ -274,95 +279,35 @@ dewlink: self-host
         done
         if [[ "$outdated" == false ]]; then exit 0; fi
     fi
-    mapfile -t srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_link.txt | grep -v '^[[:space:]]*$')
-    tmp_obj=$(mktemp build/.dewlink.XXXXXX.o)
+    tmp_obj=$(mktemp "build/.{{ name }}.XXXXXX.o")
     trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
     {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
-    if [[ -x "$output" ]]; then
-        "$output" "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
-    else
+    if [[ -x build/dewlink ]]; then
+        build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
+    elif [[ {{ quote(bootstrap_link) }} == true ]]; then
         {{ quote(PYTHON) }} scripts/link_native.py {{ quote(SELF_HOST_PLATFORM) }} "$tmp_obj" "$output.tmp" --runtime-dew {{ quote(SELF_HOST_EXE) }}
-        {{ quote(STRIP) }} -s --strip-section-headers --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment "$output.tmp" || true
+        {{ quote(STRIP) }} {{ STRIP_FLAGS }} "$output.tmp" || true
+    else
+        echo "missing build/dewlink" >&2
+        exit 1
     fi
     mv "$output.tmp" "$output"
+
+# Build the standalone zero-libc native Dew linker (`build/dewlink`).
+dewlink: self-host
+    @{{ quote(just_executable()) }} _build-cli-tool dewlink tooling/cli/sources_link.txt true
 
 # Build the tiny zero-libc native Dew CLI (`build/dew`).
 dew: dewlink
-    #!/usr/bin/env bash
-    set -euo pipefail
-    output=build/dew
-    if [[ -x "$output" ]]; then
-        outdated=false
-        for f in build/dewdrop-dew build/dewlink tooling/cli/sources.txt \
-            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/source_args.dew tooling/cli/package_link.dew stdlib/json.dew \
-            tooling/cli/tune_align.dew tooling/cli/cmd_build_run.dew tooling/cli/main.dew \
-            stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
-            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
-            if [[ -e "$f" && "$f" -nt "$output" ]]; then
-                outdated=true
-                break
-            fi
-        done
-        if [[ "$outdated" == false ]]; then exit 0; fi
-    fi
-    mapfile -t srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources.txt | grep -v '^[[:space:]]*$')
-    tmp_obj=$(mktemp build/.dew.XXXXXX.o)
-    trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
-    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
-    build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
-    mv "$output.tmp" "$output"
+    @{{ quote(just_executable()) }} _build-cli-tool dew tooling/cli/sources.txt
 
 # Build the standalone zero-libc native Dew test runner (`build/dewtest`).
 dewtest: dewlink
-    #!/usr/bin/env bash
-    set -euo pipefail
-    output=build/dewtest
-    if [[ -x "$output" ]]; then
-        outdated=false
-        for f in build/dewdrop-dew build/dewlink tooling/cli/sources_test.txt \
-            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/elf_wasm.dew \
-            tooling/cli/source_args.dew tooling/cli/main_test.dew \
-            stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
-            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
-            if [[ -e "$f" && "$f" -nt "$output" ]]; then
-                outdated=true
-                break
-            fi
-        done
-        if [[ "$outdated" == false ]]; then exit 0; fi
-    fi
-    mapfile -t srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_test.txt | grep -v '^[[:space:]]*$')
-    tmp_obj=$(mktemp build/.dewtest.XXXXXX.o)
-    trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
-    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
-    build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
-    mv "$output.tmp" "$output"
+    @{{ quote(just_executable()) }} _build-cli-tool dewtest tooling/cli/sources_test.txt
 
 # Build the standalone zero-libc native Dew benchmark runner (`build/dewbench`).
 dewbench: dewlink
-    #!/usr/bin/env bash
-    set -euo pipefail
-    output=build/dewbench
-    if [[ -x "$output" ]]; then
-        outdated=false
-        for f in build/dewdrop-dew build/dewlink tooling/cli/sources_bench.txt \
-            tooling/cli/cli_util.dew tooling/cli/cli_parse.dew tooling/cli/elf_wasm.dew \
-            tooling/cli/source_args.dew tooling/cli/bench_stats.dew tooling/cli/main_bench.dew \
-            stdlib/json.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew \
-            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S; do
-            if [[ -e "$f" && "$f" -nt "$output" ]]; then
-                outdated=true
-                break
-            fi
-        done
-        if [[ "$outdated" == false ]]; then exit 0; fi
-    fi
-    mapfile -t srcs < <(grep -v '^[[:space:]]*#' tooling/cli/sources_bench.txt | grep -v '^[[:space:]]*$')
-    tmp_obj=$(mktemp build/.dewbench.XXXXXX.o)
-    trap 'rm -f -- "$tmp_obj" "$output.tmp"' EXIT
-    {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${srcs[@]}" > "$tmp_obj"
-    build/dewlink "$tmp_obj" -o "$output.tmp" --target {{ quote(SELF_HOST_ARCH) }} --os linux --compiler {{ quote(SELF_HOST_EXE) }} --strip
-    mv "$output.tmp" "$output"
+    @{{ quote(just_executable()) }} _build-cli-tool dewbench tooling/cli/sources_bench.txt
 
 # Build the standalone Dew package installer with the Linux host TLS provider.
 dewpkg: dewlink
@@ -390,7 +335,7 @@ check-cli: tools
     build/dewtest fixtures/checked/stdlib_proc_test.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/fs.dew stdlib/args.dew stdlib/env.dew stdlib/path.dew stdlib/process.dew
     build/dewtest tooling/cli/tests_bench.dew tooling/cli/bench_stats.dew @scripts/dew/std_deps.rsp
     build/dewtest tooling/cli/tests_package.dew tooling/cli/source_args.dew tooling/cli/package_link.dew tooling/cli/tune_align.dew @scripts/dew/std_deps.rsp stdlib/json.dew
-    build/dewtest tooling/cli/tests_elf_wasm.dew tooling/cli/elf_wasm.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
+    build/dewtest tooling/cli/tests_elf_wasm.dew tooling/cli/elf_wasm.dew tooling/cli/checked_runtime.dew tooling/cli/link_wasm.dew tooling/cli/link_wasm_js.dew @scripts/dew/std_deps.rsp stdlib/json.dew
     build/dewtest tooling/cli/tests_elf_linker.dew tooling/cli/dwarf_crypto.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
     build/dewtest tooling/cli/tests_dwarf_elf.dew tooling/cli/dwarf_crypto.dew tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
@@ -417,8 +362,7 @@ release-linux: self-host
     actual=$(mktemp build/dewdrop-release-actual.XXXXXX)
     trap 'rm -f -- "$temporary" "$expected" "$actual"' EXIT
     cp --preserve=mode -- "$input" "$temporary"
-    {{ quote(STRIP) }} -s --strip-section-headers \
-        --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment "$temporary"
+    {{ quote(STRIP) }} {{ STRIP_FLAGS }} "$temporary"
     mapfile -t sources < <(sed 's|^|self_host/|' self_host/sources.txt)
     "$input" -Dtarget=wasm32-wasi "${sources[@]}" > "$expected"
     "$temporary" -Dtarget=wasm32-wasi "${sources[@]}" > "$actual"

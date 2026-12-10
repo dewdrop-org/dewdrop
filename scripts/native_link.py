@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from checked_runtime import ROOT, compile_checked, native_storage
+from checked_runtime import COMPILER_HOT_PATHS, ROOT, compile_checked, native_storage
 from debug_runtime_layout import MUTATION_ENTRIES, assembly_constants, write_mutation_wrappers
 from dwarf_elf import materialize_dwarf
 
@@ -16,15 +16,6 @@ C_FLAGS = ("-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding", "
 LINK_FLAGS = ("-nostdlib", "-static", "-no-pie", "-Wl,--build-id=none", "-Wl,-z,noexecstack")
 CALLBACK_HOST = ("scripts/native_callback_host.c", "scripts/native_probe.S")
 REGISTER_HOST = "scripts/native_register_host.c"
-COMPILER_HOT_PATHS = (
-    "dd_view_get", "dd_view_set", "dd_view_len", "dd_view_push", "dd_view_probe",
-    "dd_mark", "dd_mark_impl", "dd_restore", "dd_enter", "dd_leave",
-    "ds_compiler_append_tape_row", "ds_compiler_append_code", "ds_compiler_word_pair",
-    "ds_compiler_row_mask", "ds_compiler_load_tape", "ds_compiler_save_tape",
-    "ds_compiler_reset_words", "ds_compiler_unalias", "ds_compiler_clean_tape",
-    "dh_source_byte", "dh_source_digit_end", "dh_source_word_end", "dh_source_layout_end",
-    "dh_source_scan_token", "dh_source_short_key", "dh_source_name_hash64", "dh_source_brace_special",
-)
 
 
 def compiler_hot_paths(args, target, tasks):

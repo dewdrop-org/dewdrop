@@ -14,15 +14,16 @@ ROOT = Path(__file__).resolve().parents[1]
 CHECKED = ROOT / "runtime" / "checked"
 FOUNDATION = ROOT / "runtime" / "foundation"
 DRIVER = ROOT / "runtime" / "driver"
-COMPILER_CORE = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots", "bytes")
-SHARED = (*COMPILER_CORE, "codecs", "url", "json", "time", "net", "http", "streams", "fs", "tls",
-          "collections_hash", "collections_ordered", "collections_bits_sort")
-DRIVER_SOURCES = ("state", "features", "sources", "options", "scanner", "debug_source", "debug_native", "artifact", "tape")
-CONTEXT_BYTES = 339456
-COMMAND_STRINGS = (
-    "trap", "callback-trap", "--stats", "root live ", " B, committed ",
-    " B, reserved ", " B, scratch extents ", " B\n",
-)
+MANIFEST_PATH = ROOT / "runtime" / "manifest.json"
+MANIFEST = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+COMPILER_CORE = tuple(MANIFEST["compiler_core"])
+SHARED = (*COMPILER_CORE, *MANIFEST["shared_modules"])
+DRIVER_SOURCES = tuple(MANIFEST["driver_sources"])
+STORAGE_SIZES = MANIFEST["storage_sizes"]
+CONTEXT_BYTES = STORAGE_SIZES["checked_state_bytes"]
+COMMAND_STRINGS = tuple(MANIFEST["command_strings"])
+COMPILER_HOT_PATHS = tuple(MANIFEST["compiler_hot_paths"])
+COMPILER_HOST_EXPORTS = MANIFEST["compiler_host_exports"]
 
 
 def add_runtime_selection(parser):
@@ -119,6 +120,7 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
     compiler = runtime_compiler(args)
     source_text = [path.read_bytes() for path in files]
     digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(MANIFEST_PATH.read_bytes())
     digest.update(os.fsencode(compiler))
     with compiler.open("rb") as stream:
         digest.update(hashlib.file_digest(stream, "sha256").digest())
@@ -158,11 +160,11 @@ def strings(records, width):
 
 def diagnostic_records():
     reasons = (CHECKED / "messages.txt").read_text(encoding="ascii").splitlines()
-    return strings((f"trap: {reason}\n" for reason in reasons), 64)
+    return strings((f"trap: {reason}\n" for reason in reasons), STORAGE_SIZES["diag_record_bytes"])
 
 
 def compiler_records():
-    return strings(json.loads((DRIVER / "text.json").read_text(encoding="ascii")), 128)
+    return strings(json.loads((DRIVER / "text.json").read_text(encoding="ascii")), STORAGE_SIZES["compiler_record_bytes"])
 
 
 def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=False):
@@ -180,23 +182,28 @@ def native_storage(work, host, *, compiler_host=False, tasks=False, inspect=Fals
         return [".balign 64", f".globl {symbol}", f"{symbol}:", f".zero {bytes}"]
 
     source = work / "checked-storage.S"
-    scratch_spares = 384 if compiler_host and host == "linux" else (320 if host == "linux" else 32)
+    scratch_spares = (
+        STORAGE_SIZES["scratch_spares_linux_compiler"] if compiler_host and host == "linux"
+        else STORAGE_SIZES["scratch_spares_linux"] if host == "linux"
+        else STORAGE_SIZES["scratch_spares_desktop"]
+    )
     lines = [".bss", *zero("dd_checked_state", CONTEXT_BYTES + scratch_spares),
-             *zero("dd_checked_stats_buffer", 160),
-             *zero("dd_proc_args", 32)]
+             *zero("dd_checked_stats_buffer", STORAGE_SIZES["stats_buffer_bytes"]),
+             *zero("dd_proc_args", STORAGE_SIZES["proc_args_bytes"])]
     if not compiler_host:
-        lines.extend((*zero("dd_fs_table", 2048), *zero("dd_tls_table", 1024)))
+        lines.extend((*zero("dd_fs_table", STORAGE_SIZES["fs_table_bytes"]),
+                      *zero("dd_tls_table", STORAGE_SIZES["tls_table_bytes"])))
     if compiler_host:
-        lines.extend(zero("dh_options", 512))
+        lines.extend(zero("dh_options", STORAGE_SIZES["options_bytes"]))
     if tasks:
-        lines.extend(zero("dd_task_state", 2304))
+        lines.extend(zero("dd_task_state", STORAGE_SIZES["task_state_bytes"]))
     if inspect:
         debug_state, debug_descriptor = storage_sections(tasks, host)
         lines.extend(debug_state)
     sections = {"macos": ".section __TEXT,__const", "windows": '.section .rdata,"dr"',
                 "linux": ".section .rodata"}
     lines.extend((sections[host], ".balign 8", *data("dd_checked_messages", diagnostic_records()),
-                  *data("dd_checked_command_data", strings(COMMAND_STRINGS, 32))))
+                  *data("dd_checked_command_data", strings(COMMAND_STRINGS, STORAGE_SIZES["command_record_bytes"]))))
     if inspect:
         lines.extend(debug_descriptor)
     if compiler_host:
@@ -224,18 +231,18 @@ def wasm_storage(work, compiler_host=False, debug_fault=None, *, js_host=False):
         imports.append(f'  (import "host" "{name}" (func ${name}{params}{returns}))')
         exports.append(f'  (export "{name}" (func ${name}))')
     messages = diagnostic_records()
-    if len(messages) > 65536 - 1024:
+    if len(messages) > STORAGE_SIZES["wasm_diag_max_bytes"]:
         raise ValueError("checked diagnostics do not fit in the runtime static page")
     def init(position, data):
         encoded = "".join(f"\\{byte:02x}" for byte in data)
         return f'  (data (memory $runtime) (i32.const {position}) "{encoded}")'
 
-    data = [init(1024, messages)]
+    data = [init(STORAGE_SIZES["wasm_diag_offset"], messages)]
     if compiler_host:
         records = compiler_records()
-        if len(records) > 16384:
+        if len(records) > STORAGE_SIZES["wasm_compiler_max_bytes"]:
             raise ValueError("compiler diagnostics do not fit in the runtime static page")
-        data.append(init(16384, records))
+        data.append(init(STORAGE_SIZES["wasm_compiler_offset"], records))
     if debug_fault:
         data.extend(('  (memory $debug_state (export "debug-state") 1 1)',
                      '  (global $fault_marker (mut i32) (i32.const 0))',

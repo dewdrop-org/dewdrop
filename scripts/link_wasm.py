@@ -6,7 +6,9 @@ import os
 import subprocess
 import tempfile
 
-from checked_runtime import add_runtime_selection, compile_checked, runtime_compiler, wasm_storage
+from checked_runtime import (
+    COMPILER_HOST_EXPORTS, add_runtime_selection, compile_checked, runtime_compiler, wasm_storage,
+)
 from package_link import package_artifact, package_lock
 
 
@@ -14,28 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 BINDINGS = ROOT / "runtime" / "wasm"
 FEATURES = ("--enable-multimemory", "--enable-bulk-memory", "--enable-simd", "--enable-multivalue", "--enable-fp16")
 HEADER = b"\0asm\x01\0\0\0"
-COMPILER_HOST = {
-    "source_length": (), "compiler_target": (), "compiler_testing": (), "compiler_native_checks": (),
-    "source_byte": ("i32",), "source_line_end": ("i32", "i32"),
-    "compiler_debug_profile": (), "compiler_debug_unavailable": (),
-    "debug_prepare_sources": (), "debug_valid_span": ("i32", "i32"),
-    "debug_source_coordinate": ("i32", "i32"), "debug_native_header": (), "debug_wasm_header": (),
-    "debug_native_allowed": (), "debug_native_begin": ("i32", "i32", "i32"),
-    "debug_native_word": ("i32", "i32"), "debug_native_source": ("i32", "i32"),
-    "debug_native_pc": ("i32",), "debug_native_end": ("i32",),
-    "debug_native_size": (), "debug_native_emit": (),
-    "source_digit_end": ("i32", "i32"), "source_word_end": ("i32", "i32"), "source_layout_end": ("i32", "i32"),
-    "source_scan_token": ("i32", "i32"), "source_short_key": ("i32", "i32"),
-    "source_name_hash": ("i32", "i32"), "source_name_hash64": ("i32", "i32"), "source_name_equal": ("i32", "i32", "i32"),
-    "source_brace_special": ("i32", "i32"),
-    "source_quote_special": ("i32", "i32"), "artifact_word": ("i32",), "artifact_byte": ("i32",),
-    "artifact_source": ("i32", "i32"), "artifact_chunk": ("i64", "i32"), "artifact_finish": (),
-    "compile_error": ("i32", "i32", "i32"), "compile_dependency_error": ("i32", "i32"), "compile_warning": ("i32", "i32", "i32"),
-    "compiler_phase": ("i32",),
-    "compile_spill_warning": ("i32", "i32", "i32", "i32"),
-    "source_file_end": ("i32",), "source_module_id": ("i32",), "source_prelude": ("i32",),
-    "feature_lookup": ("i32", "i32"), "feature_byte": ("i32", "i32"),
-}
+COMPILER_HOST = {name: tuple(spec["params"]) for name, spec in COMPILER_HOST_EXPORTS.items()}
+COMPILER_HOST_RESULTS = {name: spec["result"] for name, spec in COMPILER_HOST_EXPORTS.items()}
 
 
 class OutputAliasesInput(ValueError):
@@ -482,7 +464,7 @@ def host_module(app, fixture, compiler_host=False, *, test_entry=None, bench_ent
     if compiler_host:
         for name, types in COMPILER_HOST.items():
             params = f"(param {' '.join(types)}) " if types else ""
-            result = "i64" if name in ("source_scan_token", "source_short_key", "source_name_hash64") else "i32"
+            result = COMPILER_HOST_RESULTS[name]
             yield f'  (import "rt" "dh_{name}" (func ${name} {params}(result {result})))'
         for name in COMPILER_HOST:
             yield f'  (export "{name}" (func ${name}))'

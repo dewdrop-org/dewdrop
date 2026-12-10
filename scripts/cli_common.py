@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
 from self_host_matrix import native_host_arch, native_host_os
@@ -188,6 +189,7 @@ def add_native_link_options(parser, *, include_macos_sdk: bool = True) -> None:
     parser.add_argument("--link-arg", dest="link_arg", action="append", default=[], metavar="ARG",
                         help="pass an extra raw argument to the native linker")
     parser.add_argument("--host-tls", action="store_true", help="link the Linux host OpenSSL TLS provider")
+    parser.add_argument("--strip", action="store_true", help="strip symbols and unwind metadata from Linux executables")
     if include_macos_sdk:
         parser.add_argument("--macos-sdk", type=Path, help="use this macOS SDK for a macOS native link")
 
@@ -257,6 +259,30 @@ def has_native_link_flags(args) -> bool:
         or getattr(args, "host_tls", False)
         or getattr(args, "macos_sdk", None)
     )
+
+
+def strip_linux_binary(path: Path, *, env=None) -> None:
+    env_map = env if env is not None else os.environ
+    search_path = env_map.get("PATH")
+    strip_env = env_map.get("STRIP")
+    strip_bin = (
+        (shutil.which(strip_env, path=search_path) if strip_env else None)
+        or shutil.which("strip", path=search_path)
+        or shutil.which("llvm-strip", path=search_path)
+    )
+    if not strip_bin:
+        return
+    cmd = [
+        strip_bin,
+        "-s",
+        "--remove-section=.eh_frame",
+        "--remove-section=.eh_frame_hdr",
+        "--remove-section=.comment",
+    ]
+    if "llvm-strip" not in Path(strip_bin).name.lower():
+        cmd.append("--strip-section-headers")
+    cmd.append(str(path))
+    subprocess.run(cmd, env=env)
 
 
 def host_platform_default() -> tuple[str, str]:
