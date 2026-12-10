@@ -1655,6 +1655,7 @@ fn bw_branch_jcc(tape: Words, pred: U32, keep_bits: U32) -> U32 {
         }
         let pop_z = tape[pred];
         if pop_z == 35 { return 132u32; }
+        if pop_z == 113 || pop_z == 114 || pop_z == 115 { return 133u32; }
         let sc_z2 = if pop_z >= 81 { pop_z - 11 } else { pop_z };
         return native_condition(sc_z2) - 16u32;
     }
@@ -1749,28 +1750,186 @@ fn bw_try_reuse_branch_target(tape: Words, bw_rows: Words, probes: Words, fast_p
     }
 }
 
+fn bw_alu_sets_flags(tape: Words, prev: U32, paux: U32, wide_e: Bool) -> Bool {
+    let pop = tape[prev];
+    if !x86_scalar_alu(pop) || (pop >= 124) != wide_e { return false; }
+    if (paux & 3) != 0 { return true; }
+    if (pop == 114 || pop == 115 || pop == 132 || pop == 133) &&
+        x86_rotate_info(tape, prev) == 0 && (pop != 114 || x86_bswap32_info(tape, prev) == 0) {
+        return true;
+    }
+    if pop == 113 || pop == 131 {
+        let al_e = unalias(tape, tape[prev + 1]);
+        let ar_e = unalias(tape, tape[prev + 2]);
+        var bad_and = false;
+        if tape[al_e] == OP_CONST {
+            let cb_a = constant_bits_at(tape, al_e);
+            if cb_a == 255u64 || cb_a == 65535u64 || cb_a == 4294967295u64 { bad_and = true; }
+        }
+        if tape[ar_e] == OP_CONST {
+            let cb_b = constant_bits_at(tape, ar_e);
+            if cb_b == 255u64 || cb_b == 65535u64 || cb_b == 4294967295u64 { bad_and = true; }
+        }
+        if !bad_and { return true; }
+    }
+    if (pop == 107 || pop == 125) && tape[unalias(tape, tape[prev + 2])] != OP_CONST {
+        return true;
+    }
+    if (pop == 117 || pop == 118 || pop == 135 || pop == 136) && (paux & (32 | 64 | 128)) == 0 &&
+        (pop != 136 || (x86_ctz64_info(tape, prev) == 0 && x86_popcnt64_info(tape, prev) == 0 && x86_swar_lane_info(tape, prev) == 0)) {
+        let ar_s = unalias(tape, tape[prev + 2]);
+        if tape[ar_s] == OP_CONST {
+            let smask = if wide_e { 63u64 } else { 31u64 };
+            if (constant_bits_at(tape, ar_s) & smask) != 0u64 { return true; }
+        }
+    }
+    false
+}
+
+fn bw_edge_has_moves(tape: Words, edge_row: U32, skip_iv: U32) -> Bool {
+    if native_primary_move_needed(tape, edge_row) { return true; }
+    var mv = tape[edge_row + 3];
+    while mv != 0 {
+        if native_move_needed(tape, mv) && (skip_iv == 0 || unalias(tape, tape[mv + 1]) != skip_iv) {
+            return true;
+        }
+        mv = tape[mv + 2];
+    }
+    false
+}
+
+fn bw_row_has_probe_or_fp(row: U32, probes: Words, fast_push: Words) -> Bool {
+    var pi = 0u32;
+    while pi < probes.length {
+        if probes[pi] == row { return true; }
+        pi = pi + 6;
+    }
+    var fi = 0u32;
+    while fi < fast_push.length {
+        if fast_push[fi] == row { return true; }
+        fi = fi + 2;
+    }
+    false
+}
+
+fn bw_edge_feeds_phi(tape: Words, edge_row: U32, phi: U32, src: U32) -> Bool {
+    if tape[edge_row + 6] == phi && unalias(tape, tape[edge_row + 1]) == src { return true; }
+    var mv = tape[edge_row + 3];
+    while mv != 0 {
+        if live_move(tape, mv) && tape[mv + 6] == phi && unalias(tape, tape[mv + 1]) == src {
+            return true;
+        }
+        mv = tape[mv + 2];
+    }
+    false
+}
+
 // Post-Phase-1 pass: eliminate redundant `cmp` in 3-way compare cascades (`if a < b ... else if a > b ...`)
-// when a single-predecessor block immediately branches on the same integer compare operands as its predecessor.
-fn bw_mark_cmp_flag_reuse(code: Words, tape: Words, bw_rows: Words, probes: Words, fast_push: Words) -> Unit {
+// when a single-predecessor block immediately branches on the same integer compare operands as its predecessor,
+// and eliminate redundant `test` when the immediately preceding ALU op already set ZF/SF.
+fn bw_mark_cmp_flag_reuse(code: Words, tape: Words, bw_rows: Words, probes: Words, fast_push: Words, bot_loops: Words) -> Unit {
     let end = tape.length;
     var row = 7u32;
     while row < end {
-        if tape[row] == OP_BRANCH {
+        let op_r = tape[row];
+        if op_r == OP_EDGE {
+            let rb_e = (row / 7) * BW_ROW_STRIDE;
+            if bw_rows[rb_e + BW_F_PLAN] == BW_PLAN_BOT_BACK && bot_loops.length != 0 {
+                let bi_e = bw_rows[rb_e + BW_F_AUX];
+                let iv_raw_e = bot_loops[bi_e + 5];
+                let sj_e = bot_loops[bi_e + 7];
+                let jcc_e = (sj_e >> 8) & 255u32;
+                if (iv_raw_e & U32_BIT30) != 0 && (iv_raw_e & U32_BIT29) == 0 &&
+                    bot_loops[bi_e + 6] == 0 && (sj_e & 255u32) == 0 &&
+                    ((sj_e >> 16) & 127u32) == 0 && (sj_e & 8388608u32) == 0 &&
+                    (jcc_e == X86_JCC_JNZ || jcc_e == X86_JCC_JE) &&
+                    !bw_edge_has_moves(tape, row, bot_loops[bi_e + 1]) {
+                    var prev_b = row;
+                    while prev_b > 7 {
+                        prev_b = prev_b - 7;
+                        if tape[prev_b] == OP_DEBUG { continue; }
+                        if prev_b == tape[5] { break; }
+                        let pb_b = (prev_b / 7) * BW_ROW_STRIDE;
+                        if bw_rows[pb_b + BW_F_PLAN] == BW_PLAN_SKIP { continue; }
+                        let wide_b = (sj_e & 33554432u32) != 0;
+                        if bw_rows[pb_b + BW_F_PLAN] == BW_PLAN_NORMAL &&
+                            bw_rows[pb_b + BW_F_SEG] == bw_rows[rb_e + BW_F_SEG] &&
+                            tape[prev_b + 3] != 0 && !narrow_int_type(tape[prev_b + 6]) &&
+                            tape[prev_b + 5] != 0 && tape[prev_b + 5] < U32_SIGN_BIT &&
+                            x86_home_reg(code, tape[prev_b + 5]) == (iv_raw_e & 255u32) &&
+                            bw_alu_sets_flags(tape, prev_b, bw_rows[pb_b + BW_F_AUX], wide_b) {
+                            bw_rows[rb_e + BW_F_KEEP] = bw_rows[rb_e + BW_F_KEEP] | 512u32;
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if op_r == OP_BRANCH {
             let rb = (row / 7) * BW_ROW_STRIDE;
             let plan1 = bw_rows[rb + BW_F_PLAN];
             if plan1 == BW_PLAN_NORMAL || plan1 == BW_PLAN_BRANCH_TRAMP || plan1 == BW_PLAN_BRANCH_COLD {
                 let bkm1 = bw_rows[rb + BW_F_KEEP];
                 var reused_prod = false;
                 if (bkm1 & (4u32 | 8u32 | 16u32 | 128u32 | 512u32 | 1024u32)) == 0 && row != tape[5] {
-                    // Find immediately preceding emitted row in the same segment.
+                    // Find immediately preceding emitted row in the same segment (or across an empty
+                    // fallthrough OP_EDGE into a 1-effective-predecessor block such as a rotated loop header).
                     var prev = row;
                     var prev_ok = false;
+                    var cross_edge = 0u32;
+                    var cross_blk = 0u32;
                     while prev > 7 {
                         prev = prev - 7;
                         if tape[prev] == OP_DEBUG { continue; }
                         if prev == tape[5] { break; }
                         let pb_s = (prev / 7) * BW_ROW_STRIDE;
                         if bw_rows[pb_s + BW_F_PLAN] == BW_PLAN_SKIP { continue; }
+                        if tape[prev] == OP_BLOCK && bw_rows[pb_s + BW_F_PLAN] == BW_PLAN_NORMAL &&
+                            !bw_row_has_probe_or_fp(prev, probes, fast_push) {
+                            var eff_preds = bw_rows[pb_s + BW_F_CFG] & 65535u32;
+                            var bi_p = 0u32;
+                            while bi_p < bot_loops.length {
+                                let bl_t = bot_loops[bi_p];
+                                let bl_lb = bot_loops[bi_p + 4];
+                                if bl_t != 0 && bl_t != prev && bl_lb != 0 && tape[bl_lb + 2] == prev && eff_preds > 0 {
+                                    eff_preds = eff_preds - 1;
+                                }
+                                bi_p = bi_p + 8;
+                            }
+                            if eff_preds == 1 {
+                                var er = prev;
+                                while er > 7 {
+                                    er = er - 7;
+                                    if tape[er] == OP_DEBUG { continue; }
+                                    if er == tape[5] { er = 0; break; }
+                                    let eb_s = (er / 7) * BW_ROW_STRIDE;
+                                    if bw_rows[eb_s + BW_F_PLAN] == BW_PLAN_SKIP { continue; }
+                                    if tape[er] == OP_EDGE && bw_rows[eb_s + BW_F_PLAN] == BW_PLAN_NORMAL &&
+                                        tape[er + 2] == prev && !bw_edge_has_moves(tape, er, 0) &&
+                                        !bw_row_has_probe_or_fp(er, probes, fast_push) {
+                                        cross_blk = prev;
+                                        cross_edge = er;
+                                        var p2 = er;
+                                        while p2 > 7 {
+                                            p2 = p2 - 7;
+                                            if tape[p2] == OP_DEBUG { continue; }
+                                            if p2 == tape[5] { break; }
+                                            let p2_s = (p2 / 7) * BW_ROW_STRIDE;
+                                            if bw_rows[p2_s + BW_F_PLAN] == BW_PLAN_SKIP { continue; }
+                                            if bw_rows[p2_s + BW_F_PLAN] == BW_PLAN_NORMAL &&
+                                                bw_rows[p2_s + BW_F_SEG] == bw_rows[eb_s + BW_F_SEG] &&
+                                                tape[p2 + 3] != 0 && !narrow_int_type(tape[p2 + 6]) &&
+                                                !(bw_is_stack_home(code, tape[p2 + 5]) && bw_rows[p2_s + BW_F_ESCAPES] == 0) {
+                                                prev = p2;
+                                                prev_ok = true;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
                         if bw_rows[pb_s + BW_F_PLAN] == BW_PLAN_NORMAL &&
                             bw_rows[pb_s + BW_F_SEG] == bw_rows[rb + BW_F_SEG] &&
                             tape[prev + 3] != 0 && !narrow_int_type(tape[prev + 6]) &&
@@ -1783,6 +1942,7 @@ fn bw_mark_cmp_flag_reuse(code: Words, tape: Words, bw_rows: Words, probes: Word
                         let p1_e = unalias(tape, tape[row + 1]);
                         let pb = (prev / 7) * BW_ROW_STRIDE;
                         let pop = tape[prev];
+                        let paux = bw_rows[pb + BW_F_AUX];
                         if fused_branch_compare(tape, p1_e) {
                             var cop_e = tape[p1_e];
                             var lx_e = unalias(tape, tape[p1_e + 1]);
@@ -1791,43 +1951,23 @@ fn bw_mark_cmp_flag_reuse(code: Words, tape: Words, bw_rows: Words, probes: Word
                                 cop_e = reverse_tape_compare(cop_e);
                                 let sw_e = lx_e; lx_e = rx_e; rx_e = sw_e;
                             }
-                            if lx_e == prev && tape[rx_e] == OP_CONST && constant_bits_at(tape, rx_e) == 0u64 {
+                            let lx_match = lx_e == prev ||
+                                (cross_edge != 0 && (tape[lx_e] == OP_MUTABLE_PHI || tape[lx_e] == OP_PHI) &&
+                                 tape[lx_e + 2] == cross_blk && bw_edge_feeds_phi(tape, cross_edge, lx_e, prev));
+                            if lx_match && tape[rx_e] == OP_CONST && constant_bits_at(tape, rx_e) == 0u64 {
                                 let wide_e = cop_e >= 81;
                                 let sc_e = if wide_e { cop_e - 11 } else { cop_e };
                                 if (sc_e == 70 || sc_e == 71 || sc_e == 72 || sc_e == 75 || sc_e == 77 || sc_e == 78) &&
-                                    x86_scalar_alu(pop) && (pop >= 124) == wide_e {
-                                    let paux = bw_rows[pb + BW_F_AUX];
-                                    var flag_ok = (paux & 3) != 0;
-                                    if !flag_ok && (pop == 114 || pop == 115 || pop == 132 || pop == 133) &&
-                                        x86_rotate_info(tape, prev) == 0 && (pop != 114 || x86_bswap32_info(tape, prev) == 0) {
-                                        flag_ok = true;
-                                    }
-                                    if !flag_ok && (pop == 113 || pop == 131) {
-                                        let al_e = unalias(tape, tape[prev + 1]);
-                                        let ar_e = unalias(tape, tape[prev + 2]);
-                                        var bad_and = false;
-                                        if tape[al_e] == OP_CONST {
-                                            let cb_a = constant_bits_at(tape, al_e);
-                                            if cb_a == 255u64 || cb_a == 65535u64 || cb_a == 4294967295u64 { bad_and = true; }
-                                        }
-                                        if tape[ar_e] == OP_CONST {
-                                            let cb_b = constant_bits_at(tape, ar_e);
-                                            if cb_b == 255u64 || cb_b == 65535u64 || cb_b == 4294967295u64 { bad_and = true; }
-                                        }
-                                        if !bad_and { flag_ok = true; }
-                                    }
-                                    if !flag_ok && (pop == 107 || pop == 125) &&
-                                        tape[unalias(tape, tape[prev + 2])] != OP_CONST {
-                                        flag_ok = true;
-                                    }
-                                    if flag_ok {
-                                        bw_rows[rb + BW_F_KEEP] = bkm1 | 128u32 | 512u32;
-                                        reused_prod = true;
-                                    }
+                                    bw_alu_sets_flags(tape, prev, paux, wide_e) {
+                                    bw_rows[rb + BW_F_KEEP] = bkm1 | 128u32 | 512u32;
+                                    reused_prod = true;
                                 }
                             }
-                        } else if !fused_float_branch(tape, p1_e, 1) && p1_e == prev {
+                        } else if cross_edge == 0 && !fused_float_branch(tape, p1_e, 1) && p1_e == prev {
                             if pop == 35 {
+                                bw_rows[rb + BW_F_KEEP] = bkm1 | 128u32 | 512u32;
+                                reused_prod = true;
+                            } else if (pop == 113 || pop == 114 || pop == 115) && bw_alu_sets_flags(tape, prev, paux, false) {
                                 bw_rows[rb + BW_F_KEEP] = bkm1 | 128u32 | 512u32;
                                 reused_prod = true;
                             } else if (pop >= 70 && pop <= 79) || (pop >= 81 && pop <= 90) {
