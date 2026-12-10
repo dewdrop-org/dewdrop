@@ -38,20 +38,71 @@ EXT_GLOB_DIRS = (
     "server",
 )
 
-CONTENT_TYPES_XML = """<?xml version="1.0" encoding="utf-8"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension=".json" ContentType="application/json"/>
-  <Default Extension=".js" ContentType="application/javascript"/>
-  <Default Extension=".mjs" ContentType="application/javascript"/>
-  <Default Extension=".ts" ContentType="text/plain"/>
-  <Default Extension=".wasm" ContentType="application/wasm"/>
-  <Default Extension=".md" ContentType="text/markdown"/>
-  <Default Extension=".png" ContentType="image/png"/>
-  <Default Extension=".txt" ContentType="text/plain"/>
-  <Default Extension=".vsixmanifest" ContentType="text/xml"/>
-  <Override PartName="/extension/LICENSE" ContentType="text/plain"/>
-</Types>
-"""
+CONTENT_TYPE_BY_EXT: dict[str, str] = {
+    ".json": "application/json",
+    ".js": "application/javascript",
+    ".mjs": "application/javascript",
+    ".mts": "text/plain",
+    ".ts": "text/plain",
+    ".wasm": "application/wasm",
+    ".md": "text/markdown",
+    ".png": "image/png",
+    ".txt": "text/plain",
+    ".vsixmanifest": "text/xml",
+}
+
+
+def build_content_types_xml(arcnames: list[str]) -> str:
+    exts: set[str] = {".vsixmanifest"}
+    overrides: list[str] = []
+    for name in sorted(arcnames):
+        if name == "[Content_Types].xml":
+            continue
+        suffix = Path(name).suffix.lower()
+        if suffix:
+            if suffix not in CONTENT_TYPE_BY_EXT:
+                raise ValueError(f"Unmapped VSIX content-type extension {suffix!r} for {name}")
+            exts.add(suffix)
+        else:
+            overrides.append(f'  <Override PartName="/{escape(name)}" ContentType="text/plain"/>')
+    lines = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">',
+        *(f'  <Default Extension="{ext}" ContentType="{CONTENT_TYPE_BY_EXT[ext]}"/>' for ext in sorted(exts)),
+        *overrides,
+        "</Types>",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_vsix_tags(pkg: dict) -> str:
+    tags: list[str] = []
+    seen: set[str] = set()
+
+    def add(tag: str) -> None:
+        cleaned = tag.strip()
+        if cleaned and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            tags.append(cleaned)
+
+    for kw in pkg.get("keywords", []):
+        add(str(kw))
+    contributes = pkg.get("contributes", {})
+    if contributes.get("snippets"):
+        add("snippet")
+    if contributes.get("debuggers"):
+        add("debuggers")
+    for lang in contributes.get("languages", []):
+        if lang.get("id"):
+            add(str(lang["id"]))
+        for alias in lang.get("aliases", []):
+            add(str(alias))
+        for ext in lang.get("extensions", []):
+            ext_clean = str(ext).lstrip(".")
+            if ext_clean:
+                add(f"__ext_{ext_clean}")
+    return ",".join(tags)
 
 
 def normalize_version(raw: str) -> str:
@@ -74,11 +125,17 @@ def build_vsix_manifest(pkg: dict) -> str:
     description = escape(pkg.get("description", ""))
     vscode_engine = escape(pkg.get("engines", {}).get("vscode", "^1.90.0"))
     categories = ",".join(pkg.get("categories", []))
+    tags = build_vsix_tags(pkg)
     icon = pkg.get("icon", "")
     repo_url = pkg.get("repository", {})
     if isinstance(repo_url, dict):
         repo_url = repo_url.get("url", "")
     repo_url = escape(str(repo_url))
+    bugs_url = pkg.get("bugs", {})
+    if isinstance(bugs_url, dict):
+        bugs_url = bugs_url.get("url", "")
+    bugs_url = escape(str(bugs_url))
+    homepage_url = escape(str(pkg.get("homepage", "")))
 
     icon_tag = f"    <Icon>extension/{escape(icon)}</Icon>\n" if icon else ""
     icon_asset = (
@@ -91,13 +148,24 @@ def build_vsix_manifest(pkg: dict) -> str:
         f'      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="{vscode_engine}" />',
         '      <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />',
         '      <Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="" />',
-        '      <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="ui,workspace" />',
+        '      <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace" />',
         '      <Property Id="Microsoft.VisualStudio.Code.LocalizedLanguages" Value="" />',
+        '      <Property Id="Microsoft.VisualStudio.Code.EnabledApiProposals" Value="" />',
+        '      <Property Id="Microsoft.VisualStudio.Code.ExecutesCode" Value="true" />',
     ]
     if repo_url:
         props.append(f'      <Property Id="Microsoft.VisualStudio.Services.Links.Source" Value="{repo_url}" />')
         props.append(f'      <Property Id="Microsoft.VisualStudio.Services.Links.Getstarted" Value="{repo_url}" />')
-        props.append(f'      <Property Id="Microsoft.VisualStudio.Services.Links.Repository" Value="{repo_url}" />')
+        if "github.com" in repo_url.lower():
+            props.append(f'      <Property Id="Microsoft.VisualStudio.Services.Links.GitHub" Value="{repo_url}" />')
+        else:
+            props.append(f'      <Property Id="Microsoft.VisualStudio.Services.Links.Repository" Value="{repo_url}" />')
+    if bugs_url:
+        props.append(f'      <Property Id="Microsoft.VisualStudio.Services.Links.Support" Value="{bugs_url}" />')
+    if homepage_url:
+        props.append(f'      <Property Id="Microsoft.VisualStudio.Services.Links.Learn" Value="{homepage_url}" />')
+    props.append('      <Property Id="Microsoft.VisualStudio.Services.GitHubFlavoredMarkdown" Value="true" />')
+    props.append('      <Property Id="Microsoft.VisualStudio.Services.Content.Pricing" Value="Free" />')
 
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -107,13 +175,16 @@ def build_vsix_manifest(pkg: dict) -> str:
         f'    <Identity Language="en-US" Id="{name}" Version="{version}" Publisher="{publisher}" />\n'
         f'    <DisplayName>{display_name}</DisplayName>\n'
         f'    <Description xml:space="preserve">{description}</Description>\n'
+        f'    <Tags>{escape(tags)}</Tags>\n'
         f'    <Categories>{escape(categories)}</Categories>\n'
-        + icon_tag
-        + '    <Properties>\n'
+        '    <GalleryFlags>Public</GalleryFlags>\n'
+        '    <Properties>\n'
         + "\n".join(props)
         + "\n"
         '    </Properties>\n'
-        '  </Metadata>\n'
+        '    <License>extension/LICENSE.txt</License>\n'
+        + icon_tag
+        + '  </Metadata>\n'
         '  <Installation>\n'
         '    <InstallationTarget Id="Microsoft.VisualStudio.Code" />\n'
         '  </Installation>\n'
@@ -121,7 +192,7 @@ def build_vsix_manifest(pkg: dict) -> str:
         '  <Assets>\n'
         '    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />\n'
         '    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />\n'
-        '    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE" Addressable="true" />\n'
+        '    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.txt" Addressable="true" />\n'
         + icon_asset
         + '  </Assets>\n'
         '</PackageManifest>\n'
@@ -163,10 +234,9 @@ def build_vsix(
         pkg["version"] = normalize_version(pkg["version"])
 
     entries: dict[str, tuple[bytes, int]] = {}
-    entries["[Content_Types].xml"] = (CONTENT_TYPES_XML.encode("utf-8"), 0o644)
     entries["extension.vsixmanifest"] = (build_vsix_manifest(pkg).encode("utf-8"), 0o644)
     entries["extension/package.json"] = ((json.dumps(pkg, indent=2) + "\n").encode("utf-8"), 0o644)
-    entries["extension/LICENSE"] = ((ROOT / "LICENSE").read_bytes(), 0o644)
+    entries["extension/LICENSE.txt"] = ((ROOT / "LICENSE").read_bytes(), 0o644)
 
     for rel in EXT_STATIC_FILES:
         src = EXT_DIR / rel
@@ -200,6 +270,8 @@ def build_vsix(
             raise FileNotFoundError(f"Missing Wasm artifact for VSIX: {src}")
         entries[f"extension/server/{name}"] = (src.read_bytes(), 0o644)
 
+    entries["[Content_Types].xml"] = (build_content_types_xml(list(entries)).encode("utf-8"), 0o644)
+
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="dewdrop-vsix-", dir=output.parent) as tmp_str:
         pending = Path(tmp_str) / output.name
@@ -208,14 +280,14 @@ def build_vsix(
                 data, mode = entries[arcname]
                 add_zip_bytes(zf, arcname, data, mode)
 
-        # Verify archive integrity and required VSIX members
+        # Verify archive integrity, manifest visibility, and required VSIX members
         with zipfile.ZipFile(pending, "r") as zf:
             names = set(zf.namelist())
             required = {
                 "[Content_Types].xml",
                 "extension.vsixmanifest",
                 "extension/package.json",
-                "extension/LICENSE",
+                "extension/LICENSE.txt",
                 "extension/README.md",
                 "extension/extension.js",
                 "extension/server/lsp.mjs",
@@ -227,6 +299,16 @@ def build_vsix(
             missing = sorted(required - names)
             if missing:
                 raise RuntimeError(f"VSIX verification failed; missing entries: {', '.join(missing)}")
+            manifest_xml = zf.read("extension.vsixmanifest").decode("utf-8")
+            if "<GalleryFlags>Public</GalleryFlags>" not in manifest_xml:
+                raise RuntimeError("VSIX verification failed: missing <GalleryFlags>Public</GalleryFlags>")
+            content_types_xml = zf.read("[Content_Types].xml").decode("utf-8")
+            for arcname in sorted(names):
+                if arcname == "[Content_Types].xml":
+                    continue
+                suffix = Path(arcname).suffix.lower()
+                if suffix and f'Extension="{suffix}"' not in content_types_xml:
+                    raise RuntimeError(f"VSIX verification failed: {suffix} missing from [Content_Types].xml")
             bad = zf.testzip()
             if bad is not None:
                 raise RuntimeError(f"Corrupt VSIX entry: {bad}")
