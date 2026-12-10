@@ -25,7 +25,7 @@ from self_host_matrix import native_host_arch, native_host_os
 
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("macos-x86_64", "macos-aarch64", "windows-x86_64", "windows-aarch64")
-SOURCES = ("hard_slice.dw", "growable-arrays.dew")
+SOURCES = ("self-host-native.dew", "growable-arrays.dew")
 
 
 def run(*args, status=0):
@@ -49,8 +49,10 @@ def archive(args, directory, platform):
         output = executable(directory, platform, source)
         output.parent.mkdir(parents=True, exist_ok=True)
         obj = output.with_suffix(".o")
-        run(args.compiler, f"-Dtarget={arch}", f"-Dos={host}", ROOT / "fixtures" / source, obj)
-        args.fixture_host = source == "hard_slice.dw"
+        with obj.open("wb") as stream:
+            subprocess.run((args.compiler, f"-Dtarget={arch}", f"-Dos={host}", ROOT / "fixtures" / source),
+                           cwd=ROOT, stdout=stream, check=True, timeout=90)
+        args.fixture_host = False
         args.output = output
         if needs_sdk:
             objects = desktop_objects(args, output.parent, arch, obj, translated_assembly)
@@ -102,18 +104,18 @@ def verify(args, directory, platform):
         print(f"{platform}: native execution unavailable")
         return
 
-    expected = bytes.fromhex((ROOT / "fixtures" / "hard_slice.hex").read_text())
     output, errors = run(*launcher, hard_slice)
-    if output != expected or b"trap:" in errors:
-        raise AssertionError(f"{platform} hard slice produced {output.hex()} and {errors!r}")
-    for mode in ("trap", "callback-trap"):
+    if output or b"trap:" in errors:
+        raise AssertionError(f"{platform} native probe produced {output.hex()} and {errors!r}")
+    for mode, expected_trap in (("trap", b"trap: division by zero"),
+                                ("callback-trap", b"trap: signed division overflow")):
         output, errors = run(*launcher, hard_slice, mode, status=70)
-        if output or b"trap: assertion failed" not in errors.splitlines():
+        if output or expected_trap not in errors.splitlines():
             raise AssertionError(f"{platform} {mode} produced {output!r} and {errors!r}")
     output, errors = run(*launcher, arrays, status=42)
     if output or b"trap:" in errors:
         raise AssertionError(f"{platform} arrays produced {output!r} and {errors!r}")
-    print(f"{platform}: hard slice, trap modes and arrays passed" + (" under Wine" if launcher else " natively"))
+    print(f"{platform}: native probe, trap modes and arrays passed" + (" under Wine" if launcher else " natively"))
 
 
 def check(args, directory):
@@ -125,7 +127,7 @@ def check(args, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
     parser.add_argument("--lld", default=os.environ.get("LLD", "lld"))
     parser.add_argument("--objdump", default="llvm-objdump")
@@ -144,8 +146,8 @@ def main():
         parser.error("--skip-windows-import-audit requires --verify-artifacts")
     args.compiler = args.compiler.resolve()
     args.compiler_host = False
-    if args.runtime_bootstrap is None and args.runtime_dew is None:
-        args.runtime_bootstrap = args.compiler
+    if args.runtime_dew is None:
+        args.runtime_dew = args.compiler
     if args.verify_artifacts is not None:
         check(args, args.verify_artifacts.resolve(strict=True))
     elif args.output is not None:

@@ -1,4 +1,3 @@
-GOOSE := env("GOOSE", "goose")
 CC := env("CC", "gcc")
 _default_python := if os() == "windows" { "python3" } else { "scripts/dew-python" }
 PYTHON := env("PYTHON", _default_python)
@@ -18,6 +17,7 @@ CARGO := env("CARGO", default_cargo)
 STRIP := env("STRIP", "strip")
 WINE := env("WINE", "")
 wine_arg := if WINE == "" { "" } else { "--wine " + quote(WINE) }
+DEW_SEED_COMPILER := env("DEW_SEED_COMPILER", "")
 SELF_HOST_PLATFORM := env("SELF_HOST_PLATFORM", "linux-x86_64")
 SELF_HOST_ARCH := replace_regex(SELF_HOST_PLATFORM, "^[^-]+-", "")
 SELF_HOST_SUFFIX := if SELF_HOST_PLATFORM =~ "^windows-" { ".exe" } else { "" }
@@ -30,34 +30,12 @@ SELF_PARITY_PROBE_DIRECTORY := env("SELF_PARITY_PROBE_DIRECTORY", SELF_REBUILD)
 SELF_PARITY_PROBE_SUFFIX := env("SELF_PARITY_PROBE_SUFFIX", SELF_HOST_SUFFIX)
 SELF_PARITY_REPORT := env("SELF_PARITY_REPORT", SELF_REBUILD / "native-measurements.json")
 
-# Build the Goose bootstrap compiler when a source or build input changes.
-build:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    output=build/dewdrop
-    stamp=build/dewdrop.goose-toolchain
-    stamp_tmp=build/dewdrop.goose-toolchain.tmp
-    goose_path=$(command -v {{ quote(GOOSE) }})
-    goose_version=$({{ quote(GOOSE) }} --version)
-    toolchain="$goose_path|$goose_version"
-    if [[ -x "$output" && -f "$stamp" && "$(command cat "$stamp")" == "$toolchain" ]]; then
-        outdated=false
-        for source in justfile .mise.toml compiler compiler/*.{goose,c,build}; do
-            if [[ "$source" -nt "$output" ]]; then
-                outdated=true
-                break
-            fi
-        done
-        if [[ "$outdated" == false ]]; then exit 0; fi
-    fi
-    mkdir -p build
-    temporary=build/dewdrop.tmp
-    {{ quote(GOOSE) }} build compiler/dewdrop.goose -O2 -o "$temporary"
-    mv "$temporary" "$output"
-    printf '%s\n' "$toolchain" > "$stamp_tmp"
-    mv "$stamp_tmp" "$stamp"
+# Fetch the latest published Dewdrop release into build/seed as a local seed compiler.
+fetch-seed *args:
+    sh scripts/install.sh --dir "{{ justfile_directory() }}/build/seed" --no-modify-path {{ args }}
 
-alias all := build
+alias build := self-host
+alias all := self-host
 
 # Build the Lean proofs and audit their axiom dependencies.
 check-proofs:
@@ -100,7 +78,7 @@ check-call-compiler: self-host check-proofs
     {{ quote(PYTHON) }} scripts/check_guard_purity.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_lean_call_graph.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_lean_return_facts.py --compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(PYTHON) }} scripts/check_lean_recursion_runtime.py --compiler {{ quote(SELF_HOST_EXE) }} --bootstrap build/dewdrop
+    {{ quote(PYTHON) }} scripts/check_lean_recursion_runtime.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Check production token spans and fresh scalar artifacts against their source bytes.
 check-lexer-compiler: self-host check-proofs
@@ -153,56 +131,46 @@ check-proof-artifacts: self-host check-proofs
     fi
 
 # Build and execute a fresh freestanding runtime foundation with no Zig commands.
-check-foundation *args:
-    {{ quote(PYTHON) }} scripts/check_foundation.py --goose {{ quote(GOOSE) }} {{ args }}
+check-foundation *args: self-host
+    {{ quote(PYTHON) }} scripts/check_foundation.py --dew-compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
-# Run ordinary checked fixtures against the Dew serial runtime in development.
-check-checked-runtime *args: build
-    {{ quote(PYTHON) }} scripts/check_checked_runtime.py --bootstrap build/dewdrop {{ args }}
+# Run ordinary checked fixtures against the Dew serial runtime.
+check-checked-runtime *args: self-host
+    {{ quote(PYTHON) }} scripts/check_checked_runtime.py --dew {{ quote(SELF_HOST_EXE) }} {{ args }}
 
-check *args:
-    {{ quote(PYTHON) }} scripts/check.py --goose {{ quote(GOOSE) }} --cc {{ quote(CC) }} \
-        --wasm-validate {{ quote(WASM_VALIDATE) }} --wasm2wat {{ quote(WASM2WAT) }} \
-        --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }} \
-        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }} {{ args }}
-    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop \
+check *args: self-host
+    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
+    {{ quote(PYTHON) }} scripts/check_feature_flags.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
 
-check-stdlib: build
-    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop \
+check-stdlib: self-host
+    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
-
-check-stdlib-self-host: self-host
-    {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler build/dewdrop --self-host {{ quote(SELF_HOST_EXE) }} \
-        --wasm-validate {{ quote(WASM_VALIDATE) }}
-
-check-output-parity: build
-    {{ quote(PYTHON) }} scripts/check_bootstrap_output_parity.py --compiler build/dewdrop --goose {{ quote(GOOSE) }}
 
 check-encoders:
-    {{ quote(PYTHON) }} scripts/check_encoders.py --goose {{ quote(GOOSE) }} \
+    {{ quote(PYTHON) }} scripts/check_encoders.py \
         --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }} \
-        --wasm-tools {{ quote(WASM_TOOLS) }} --wasm-validate {{ quote(WASM_VALIDATE) }} --cargo {{ quote(CARGO) }}
+        --wasm-tools {{ quote(WASM_TOOLS) }} --cargo {{ quote(CARGO) }}
 
 check-cross: self-host
-    {{ quote(PYTHON) }} scripts/check_cross.py --self-host {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
+    {{ quote(PYTHON) }} scripts/check_cross.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
 
-check-wasm-runtime: build
-    {{ quote(PYTHON) }} scripts/check_wasm_runtime.py
+check-wasm-runtime: self-host
+    {{ quote(PYTHON) }} scripts/check_wasm_runtime.py --compiler {{ quote(SELF_HOST_EXE) }}
 
-check-desktop: build
-    {{ quote(PYTHON) }} scripts/check_desktop_runtime.py --objdump {{ quote(OBJDUMP) }} \
+check-desktop: self-host
+    {{ quote(PYTHON) }} scripts/check_desktop_runtime.py --compiler {{ quote(SELF_HOST_EXE) }} \
+        --runtime-dew {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} \
         --readobj {{ quote(READOBJ) }} {{ wine_arg }}
 
-check-bootstrap: build
-    {{ quote(PYTHON) }} scripts/check_bootstrap.py --goose {{ quote(GOOSE) }}
-
-self-host: build
+self-host:
     #!/usr/bin/env bash
     set -euo pipefail
     output={{ quote(SELF_HOST_EXE) }}
     platform={{ quote(SELF_HOST_PLATFORM) }}
-    mode=bootstrap
+    suffix={{ quote(SELF_HOST_SUFFIX) }}
+    mode=seed
     if [[ "$platform" == linux-x86_64 && "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]; then
         mode=fixed-point
     fi
@@ -211,7 +179,7 @@ self-host: build
     spec="$platform|$output|$mode"
     if [[ -x "$output" && -f "$stamp" && "$(command cat "$stamp")" == "$spec" ]]; then
         outdated=false
-        for source in justfile build/dewdrop \
+        for source in justfile \
             scripts/build_self_host.py scripts/link_native.py scripts/native_link.py \
             tooling/cli/link_native.dew \
             scripts/checked_runtime.py scripts/link_checked_desktop.py \
@@ -228,27 +196,49 @@ self-host: build
         fi
         if [[ "$outdated" == false ]]; then exit 0; fi
     fi
+    seed={{ quote(DEW_SEED_COMPILER) }}
+    if [[ -z "$seed" ]]; then
+        if [[ -x "$output" ]]; then
+            seed="$output"
+        elif [[ -x "build/seed/dewdrop$suffix" ]]; then
+            seed="build/seed/dewdrop$suffix"
+        elif command -v dewdrop >/dev/null 2>&1; then
+            seed="$(command -v dewdrop)"
+        elif [[ -x "$HOME/.dewdrop/dewdrop$suffix" ]]; then
+            seed="$HOME/.dewdrop/dewdrop$suffix"
+        else
+            sh scripts/install.sh --dir "$PWD/build/seed" --no-modify-path
+            seed="$PWD/build/seed/dewdrop$suffix"
+        fi
+    fi
+    if [[ ! -x "$seed" ]]; then
+        echo "seed compiler is not executable: $seed" >&2
+        exit 1
+    fi
+    directory=$(dirname -- "$output")
+    mkdir -p -- "$directory"
+    stages=$(mktemp -d "$directory/.self-host.XXXXXX")
+    trap 'rm -rf -- "$stages"' EXIT
+    cp --preserve=mode -- "$seed" "$stages/seed$suffix"
     if [[ "$mode" == fixed-point ]]; then
-        directory=$(dirname -- "$output")
-        mkdir -p -- "$directory"
-        stages=$(mktemp -d "$directory/.self-host.XXXXXX")
-        trap 'rm -rf -- "$stages"' EXIT
-        {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/bootstrap"
         linker=$({{ quote(just_executable()) }} --quiet _fresh-compiler-host-dewlink)
         if [[ -n "$linker" ]]; then
             mapfile -t sh_sources < <(sed 's|^|self_host/|' self_host/sources.txt)
-            "$stages/bootstrap" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
-            "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/bootstrap" "$stages/stage2.o" -o "$stages/stage2"
+            "$stages/seed$suffix" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage1.o"
+            "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/seed$suffix" "$stages/stage1.o" -o "$stages/stage1"
+            "$stages/stage1" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage2.o"
+            "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage1" "$stages/stage2.o" -o "$stages/stage2"
             "$stages/stage2" -Dtarget=x86_64 -Dos=linux "${sh_sources[@]}" > "$stages/stage3.o"
             "$linker" --compiler-host --target x86_64 --os linux --compiler "$stages/stage2" "$stages/stage3.o" -o "$stages/stage3"
         else
-            {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage2" --dew-compiler "$stages/bootstrap"
+            {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage1" --dew-compiler "$stages/seed$suffix"
+            {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage2" --dew-compiler "$stages/stage1"
             {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$stages/stage3" --dew-compiler "$stages/stage2"
         fi
         cmp -- "$stages/stage2" "$stages/stage3"
         mv -- "$stages/stage3" "$output"
     else
-        {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$output"
+        {{ quote(PYTHON) }} scripts/build_self_host.py "$platform" "$output" --dew-compiler "$stages/seed$suffix"
     fi
     printf '%s\n' "$spec" > "$stamp_tmp"
     mv "$stamp_tmp" "$stamp"
@@ -437,7 +427,7 @@ release-linux: self-host
     printf 'built %s: %s -> %s bytes\n' "$output" "$(wc -c < "$input")" "$(wc -c < "$output")"
 
 check-self-host-native: self-host
-    {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --compiler {{ quote(SELF_HOST_EXE) }} \
+    {{ quote(PYTHON) }} scripts/check_self_host_native.py --prepare-with {{ quote(SELF_HOST_EXE) }} --compiler {{ quote(SELF_HOST_EXE) }} \
         --report build/self-host-measurements.json
 
 check-clobber: dew
@@ -456,7 +446,7 @@ check-scoped-tasks: self-host
     {{ quote(PYTHON) }} scripts/check_scoped_tasks.py --compiler {{ quote(SELF_HOST_EXE) }} {{ wine_arg }}
 
 check-self-host-rebuild: self-host
-    {{ quote(PYTHON) }} scripts/check_self_host_native.py --oracle build/dewdrop --fixtures {{ quote(SELF_REBUILD / "fixtures") }}
+    {{ quote(PYTHON) }} scripts/check_self_host_native.py --prepare-with {{ quote(SELF_HOST_EXE) }} --fixtures {{ quote(SELF_REBUILD / "fixtures") }}
     {{ quote(PYTHON) }} scripts/check_self_host_wasm.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --fixtures {{ quote(SELF_REBUILD / "fixtures") }} --output {{ quote(SELF_REBUILD) }}
 
@@ -503,7 +493,7 @@ check-self-host-parity:
 
 _check-self-host-fp:
     if [ {{ quote(SELF_HOST_PLATFORM) }} = linux-x86_64 ]; then \
-        {{ quote(PYTHON) }} scripts/check_native_fp_effects.py --oracle build/dewdrop \
+        {{ quote(PYTHON) }} scripts/check_native_fp_effects.py \
             --compiler {{ quote(SELF_REBUILD / "dewdrop-native") }} --cc {{ quote(CC) }}; \
     fi
 
@@ -572,7 +562,7 @@ check-language-service: language-service dewfmt
 
 # Verify opaque ADT enforcement and thin single-value newtype enums.
 check-opaque-newtypes: self-host
-    {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }} --bootstrap build/dewdrop
+    {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
 check-native-memory: self-host
@@ -587,9 +577,8 @@ check-ir-dump *args: self-host
 # check-stdlib-modules, check-native-ffi, check-ir-dump) in separate `just` calls.
 pre-pr: self-host
     {{ quote(just_executable()) }} check
-    {{ quote(just_executable()) }} check-bootstrap
-    {{ quote(just_executable()) }} check-foundation --dew-compiler {{ quote(SELF_HOST_EXE) }}
-    {{ quote(just_executable()) }} check-checked-runtime --require-emulators --dew {{ quote(SELF_HOST_EXE) }}
+    {{ quote(just_executable()) }} check-foundation
+    {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(just_executable()) }} check-self-host-native-rebuild
     {{ quote(just_executable()) }} check-clobber
     {{ quote(just_executable()) }} check-dewbug

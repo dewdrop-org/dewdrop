@@ -145,7 +145,7 @@ def recursion_source(count, back_edge=None, marked=None, *, dead=False, guard=Fa
     return "\n".join(bodies) + f"\npub fn main() -> U32 {{ {entry} }}\n"
 
 
-def check_recursion_cycles(oracle, compiler, launcher, directory):
+def check_recursion_cycles(compiler, launcher, directory):
     cases = (
         ("deep-acyclic", recursion_source(96), True),
         ("eager-cycle", recursion_source(31, 0), False),
@@ -164,12 +164,6 @@ def check_recursion_cycles(oracle, compiler, launcher, directory):
         path = directory / f"recursion-{name}.dew"
         path.write_text(source, encoding="utf-8")
         expected = 0 if accepted else 1
-        if oracle:
-            run = subprocess.run((oracle, "--check", path), capture_output=True, timeout=60)
-            if run.returncode != expected or (
-                not accepted and b"recursive call cycle requires a recursive fn" not in run.stdout
-            ):
-                raise RuntimeError(f"{path.name}: bootstrap status {run.returncode}, {run.stdout!r}, {run.stderr!r}")
         if compiler:
             for options in ((), ("--dump-ir", "--no-optimize", "-Dtarget=wasm32-unknown")):
                 with path.open("rb") as input_stream:
@@ -265,19 +259,18 @@ pub fn arithmetic(a:F64,b:F64)->F64 { ((a+2.5)*b) / (a-b) }
 ''')
 
 
-def fold_oracle_local_pairs(path):
-    # The Goose oracle emits separate local.set and local.get instructions.
-    # Round-trip the original first so the reference changes only by the fold.
-    text = subprocess.check_output(("wasm-tools", "print", path))
-    folded = re.sub(rb"(?m)^([ \t]*)local\.set (\d+)\n\1local\.get \2\b", rb"\1local.tee \2", text)
-    if folded == text:
-        return
-    if subprocess.check_output(("wasm-tools", "parse", "-"), input=text) != path.read_bytes():
-        raise RuntimeError(f"{path.name}: Wasm tools did not preserve the Goose oracle artifact")
-    path.write_bytes(subprocess.check_output(("wasm-tools", "parse", "-"), input=folded))
+def compile_reference(compiler, source, artifact):
+    with artifact.open("wb") as stream:
+        result = subprocess.run((compiler, "-Dtarget=wasm32-wasi", source),
+                                cwd=ROOT, stdout=stream, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise RuntimeError(
+            f"{source.name}: Dew compiler status {result.returncode}\n"
+            f"{result.stderr.decode(errors='replace')}"
+        )
 
 
-def prepare(oracle, directory):
+def prepare(compiler, directory):
     directory.mkdir(parents=True, exist_ok=True)
     prepare_floats(directory)
     large_source = directory / "large-source.dew"
@@ -668,20 +661,10 @@ pub fn main() -> U32 { let value = 40u32; value.biased(2u32) }
 fn biased(x: U32, y: U32) -> U32 { x + y }
 pub fn main() -> U32 { let value = 40u32; biased(value, 2u32) }
 """)
-    subprocess.run((oracle, "-Dtarget=wasm32-wasi", free_dot_src, directory / "free-function-dot-call.wasm"),
-                   cwd=ROOT, check=True)
-    subprocess.run((oracle, "-Dtarget=wasm32-wasi", free_pos_src, directory / "free-function-pos-call.wasm"),
-                   cwd=ROOT, check=True)
+    compile_reference(compiler, free_dot_src, directory / "free-function-dot-call.wasm")
+    compile_reference(compiler, free_pos_src, directory / "free-function-pos-call.wasm")
     if (directory / "free-function-dot-call.wasm").read_bytes() != (directory / "free-function-pos-call.wasm").read_bytes():
-        raise RuntimeError("bootstrap free-function dot call did not emit identical Wasm to positional call")
-    fold_oracle_local_pairs(directory / "free-function-dot-call.wasm")
-    inherent = directory / "inherent-method.dew"
-    inherent.write_text("""\
-fn biased(x: U32, amount: U32) -> U32 { x + amount + 100 }
-impl U32 { fn biased(self, amount: U32) -> U32 { self + amount } }
-pub fn main() -> U32 { let value = 40u32; value.biased(2u32) }
-""")
-    subprocess.run((oracle, "-Dtarget=wasm32-wasi", inherent, directory / "inherent-method.wasm"), cwd=ROOT, check=True)
+        raise RuntimeError("free-function dot call did not emit identical Wasm to positional call")
     (directory / "unit-results.dew").write_text("""\
 fn named() -> Unit { }
 fn empty() -> () { return (); }
@@ -693,17 +676,8 @@ pub fn main() -> U32 { named(); empty(); 42 }
     for name in REBUILD_CASES:
         path = f"{name}.dew"
         (directory / path).write_bytes((ROOT / "fixtures" / path).read_bytes())
-    subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / "dot-calls.dew", directory / "dot-calls.bootstrap.wasm"),
-                   cwd=ROOT, check=True)
-    subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / "prelude.dew", directory / "prelude.bootstrap.wasm"),
-                   cwd=ROOT, check=True)
     for name in CASES:
-        artifact = directory / f"{name}.wasm"
-        result = subprocess.run((oracle, "-Dtarget=wasm32-wasi", directory / f"{name}.dew", artifact),
-                                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if result.returncode:
-            raise RuntimeError(f"{name}: Goose compiler status {result.returncode}\n{result.stdout}")
-        fold_oracle_local_pairs(artifact)
+        compile_reference(compiler, directory / f"{name}.dew", directory / f"{name}.wasm")
 
 
 def windows_peak_rss(process):
@@ -893,7 +867,7 @@ def check(compiler, directory, samples, output_path, launcher=(), rebuild=False,
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, help="use this compiler to prepare the test cases")
+    parser.add_argument("--prepare-with", type=Path, help="use this Dew compiler to prepare the reference test cases")
     parser.add_argument("--compiler", type=Path, help="check this native executable")
     parser.add_argument("--fixtures", type=Path, help="persist prepared fixtures or use existing fixtures")
     parser.add_argument("--launcher", action="append", default=[], help="prefix the test executable command")
@@ -914,9 +888,9 @@ def main():
     parser.add_argument("--parity-samples", type=int, default=1)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
-    if args.samples < 1 or args.parity_samples < 1 or not (args.oracle or args.compiler):
-        parser.error("specify --oracle or --compiler and at least one sample")
-    if not args.fixtures and not (args.oracle and args.compiler):
+    if args.samples < 1 or args.parity_samples < 1 or not (args.prepare_with or args.compiler):
+        parser.error("specify --prepare-with or --compiler and at least one sample")
+    if not args.fixtures and not (args.prepare_with and args.compiler):
         parser.error("specify --fixtures when preparing and testing separately")
     if (args.rebuild or args.rebuild_native or args.rebuild_native_all) and not (args.compiler and args.fixtures):
         parser.error("--rebuild requires a compiler and prepared fixtures")
@@ -930,10 +904,9 @@ def main():
         directory = (args.fixtures.resolve() if args.fixtures else
                      Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="dewdrop-self-host-cases-"))))
         directory.mkdir(parents=True, exist_ok=True)
-        check_recursion_cycles(args.oracle.resolve() if args.oracle else None,
-                               args.compiler.resolve() if args.compiler else None, args.launcher, directory)
-        if args.oracle:
-            prepare(args.oracle.resolve(), directory)
+        check_recursion_cycles((args.compiler or args.prepare_with).resolve(), args.launcher, directory)
+        if args.prepare_with:
+            prepare(args.prepare_with.resolve(), directory)
         if args.compiler:
             check(args.compiler.resolve(), directory, args.samples, args.report, args.launcher,
                   args.rebuild, rebuild_native, args.probe.resolve() if args.probe else None,

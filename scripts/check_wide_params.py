@@ -32,7 +32,6 @@ def check_x86_bool_abi(work: Path):
         raise AssertionError("x86 Bool ABI check requires clang and cc")
     args = SimpleNamespace(
         runtime_dew=COMPILER,
-        runtime_bootstrap=None,
         vectors_enabled="true",
         compiler_host=False,
         clang=clang,

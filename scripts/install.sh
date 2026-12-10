@@ -64,7 +64,7 @@ Options:
   -v, --version TAG       Install a specific release tag (default: latest)
   -d, --dir PATH          Install directory (default: ~/.dewdrop)
       --archive PATH      Install from a local dewdrop-*.tar.gz or .zip archive
-      --from-source       Clone and build Dewdrop from source (requires git, mise/goose, just)
+      --from-source       Clone and build Dewdrop from source (requires git, just, python3, clang/lld)
       --no-modify-path    Skip updating shell profile PATH configuration
   -h, --help              Show this help message
 
@@ -161,8 +161,19 @@ download_file() {
 
 fetch_text() {
     url="$1"
+    token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 15 -H "Accept: application/vnd.github+json" "$url"
+        case "$url" in
+            https://api.github.com/*)
+                if [ -n "$token" ]; then
+                    curl -fsSL --retry 3 --connect-timeout 15 \
+                        -H "Accept: application/vnd.github+json" \
+                        -H "Authorization: Bearer ${token}" "$url"
+                    return
+                fi
+                ;;
+        esac
+        curl -fsSL --retry 3 --connect-timeout 15 -H "Accept: application/vnd.github+json" "$url"
     elif command -v wget >/dev/null 2>&1; then
         wget -qO- "$url"
     else

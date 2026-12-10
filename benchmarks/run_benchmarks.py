@@ -883,8 +883,8 @@ def main():
     goose_version = get_tool_version([GOOSE, "--version"])
     if "goose" in selected_langs:
         with (ROOT / ".mise.toml").open("rb") as config:
-            release = tomllib.load(config)["tools"]["github:aardappel/goose"]
-        if not goose_version.startswith(f"goose v{release} (runtime "):
+            release = tomllib.load(config).get("tools", {}).get("github:aardappel/goose")
+        if release and not goose_version.startswith(f"goose v{release} (runtime "):
             parser.error(f"expected upstream Goose v{release} from .mise.toml, got {goose_version!r} from {GOOSE}")
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)

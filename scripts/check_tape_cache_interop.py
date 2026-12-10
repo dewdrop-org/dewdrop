@@ -226,7 +226,6 @@ def main():
             parser.error("qemu-x86_64 is required to run the Linux x86-64 codec on this host")
         runner = (qemu, "-cpu", "max")
     args.runtime_dew = args.compiler.resolve()
-    args.runtime_bootstrap = None
     args.compiler_host = True
     args.vectors_enabled = "true"
     build = ROOT / "build"

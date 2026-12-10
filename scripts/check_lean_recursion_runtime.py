@@ -82,33 +82,13 @@ def check_wasi(args, work):
         expect([args.wasmtime, output], *CASES[case])
 
 
-def check_bootstrap(args, runner, work):
-    original = ROOT / "fixtures/recursion-limits.dew"
-    overflow = work / "bootstrap-overflow.dew"
-    text = original.read_text(encoding="utf-8")
-    changed = text.replace("descend(255, 0)", "descend(256, 0)", 1)
-    assert changed != text
-    overflow.write_text(changed, encoding="utf-8")
-    for case, source in (("bounded", original), ("overflow", overflow)):
-        obj = work / f"bootstrap-{case}.o"
-        executable = work / f"bootstrap-{case}"
-        subprocess.run([args.bootstrap, "-Dtarget=x86_64", "-Dos=linux", source, obj], check=True,
-                       capture_output=True)
-        subprocess.run([sys.executable, ROOT / "scripts/link_native.py", "linux-x86_64", obj, executable,
-                        "--runtime-dew", args.compiler], check=True)
-        expect([*runner, executable], *CASES[case])
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
-    parser.add_argument("--bootstrap", type=Path, help="also compare a Goose bootstrap executable")
     parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
     parser.add_argument("--wasmtime", default=os.environ.get("WASMTIME", "wasmtime"))
     args = parser.parse_args()
     args.compiler = args.compiler.resolve()
-    if args.bootstrap:
-        args.bootstrap = args.bootstrap.resolve()
     runner = ()
     if platform.system() != "Linux" or platform.machine().lower() not in ("x86_64", "amd64"):
         qemu = shutil.which("qemu-x86_64") or shutil.which("qemu-x86_64-static")
@@ -119,13 +99,9 @@ def main():
         work = Path(directory)
         check_native(args, runner, work)
         check_wasi(args, work)
-        if args.bootstrap:
-            check_bootstrap(args, runner, work)
     print("Native and WASI accepted 256 recursive entries and trapped on the 257th.")
     print("Native diagnostics matched for unmatched leave, leaked depth, and missing context.")
     print("Child tasks inherited the depth boundary with zero and one configured workers.")
-    if args.bootstrap:
-        print("The bootstrap linked against the same checked runtime matched both depth boundaries.")
 
 
 if __name__ == "__main__":

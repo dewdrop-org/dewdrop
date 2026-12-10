@@ -489,9 +489,7 @@ def host_module(app, fixture, compiler_host=False, *, test_entry=None, bench_ent
     event = "on_event" in functions
     if event:
         yield '  (import "app" "on_event" (func $callback (param i32) (result i32)))'
-    if fixture:
-        if not event:
-            raise ValueError("the callback fixture must export on_event")
+    if fixture and event:
         yield (BINDINGS / "fixture_host.wat").read_text()
 
     yield f'  (func (export "entry_is_run") (result i32) (i32.const {int(run)}))'

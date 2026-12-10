@@ -228,7 +228,6 @@ def check(args, target, kind, work, emulator, cpu):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bootstrap", type=Path, default=ROOT / "build" / "dewdrop")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--qemu-aarch64", default="qemu-aarch64-static")
     parser.add_argument("--qemu-riscv64", default="qemu-riscv64-static")
@@ -243,10 +242,9 @@ def main():
     parser.add_argument("--native", action="store_true", help="use local Linux process control on AArch64 or RV64")
     args = parser.parse_args()
     targets = (
-        ("linux-aarch64", args.qemu_aarch64, (), args.bootstrap, "bootstrap"),
         ("linux-aarch64", args.qemu_aarch64, (), args.compiler, "dew"),
         ("linux-riscv64", args.qemu_riscv64, ("-cpu", "rv64,v=true,vext_spec=v1.0,vlen=128,elen=64"),
-         args.bootstrap, "bootstrap"),
+         args.compiler, "dew"),
     )
     if args.arch:
         targets = tuple(entry for entry in targets if entry[0].removeprefix("linux-") in args.arch)

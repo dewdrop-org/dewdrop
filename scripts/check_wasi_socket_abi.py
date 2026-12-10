@@ -192,11 +192,9 @@ def check(raw):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    compilers = parser.add_mutually_exclusive_group(required=True)
-    compilers.add_argument("--bootstrap", type=Path)
-    compilers.add_argument("--dew", type=Path)
+    parser.add_argument("--dew", type=Path, default=ROOT / "build" / "dewdrop-dew")
     args = parser.parse_args()
-    compiler = (args.bootstrap or args.dew).resolve()
+    compiler = args.dew.resolve()
     units = ("lifecycle", "numeric", "aggregates", "references", "packed_words", "roots",
              "bytes", "wasm", "net_wasi")
     sources = [FOUNDATION / "unit.dew", *(CHECKED / f"{name}.dew" for name in units),
@@ -205,7 +203,7 @@ def main():
         work = Path(temporary)
         for vectors in ("true", "false"):
             raw = work / f"abi-{vectors}.wasm"
-            compile_unit(compiler, args.dew is not None,
+            compile_unit(compiler, True,
                          ("-Dtarget=wasm32-wasi", f"-Dvectors_enabled={vectors}"), sources, raw)
             check(raw)
     print("WASI socket retries, allocation loans, EOF, and resource drops passed")

@@ -416,20 +416,16 @@ def check_component(args, compiler, self_hosted, work):
 def verify(args, work):
     entry = work / "input.dew"
     entry.write_bytes(b"freestanding;\n")
-    self_hosted = args.dew_compiler is not None
-    compiler = args.dew_compiler or args.bootstrap
-    if compiler is None:
-        compiler = work / "dewdrop-bootstrap"
-        run(args.goose, "build", ROOT / "compiler" / "dewdrop.goose", "-O2", "-o", compiler)
-    check_rejections(compiler, self_hosted, work)
+    compiler = args.dew_compiler
+    check_rejections(compiler, True, work)
     for arch in MACHINES:
-        check_linux(args, compiler, self_hosted, work, arch)
-    check_wasm(args, compiler, self_hosted, work, False)
-    check_wasm(args, compiler, self_hosted, work, True)
+        check_linux(args, compiler, True, work, arch)
+    check_wasm(args, compiler, True, work, False)
+    check_wasm(args, compiler, True, work, True)
     if args.wasi_adapter:
-        check_component(args, compiler, self_hosted, work)
+        check_component(args, compiler, True, work)
     for platform in args.desktop:
-        check_desktop(args, compiler, self_hosted, work, platform)
+        check_desktop(args, compiler, True, work, platform)
     if "windows-x86_64" in args.desktop and native_host_arch() == "x86_64" and host_platform.system() == "Linux":
         binary = work / "windows-x86_64-abi"
         run(args.clang, "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--gc-sections", "-o", binary,
@@ -438,7 +434,7 @@ def verify(args, work):
         print("windows-x86_64: stack arguments and callback preservation passed with a local ABI probe")
         arguments = work / "windows-argv.o"
         sources = [FOUNDATION / name for name in ("unit.dew", "native_memory.dew", "windows_arguments.dew")]
-        compile_unit(compiler, self_hosted, ("-Dtarget=x86_64", "-Dos=windows"), sources, arguments)
+        compile_unit(compiler, True, ("-Dtarget=x86_64", "-Dos=windows"), sources, arguments)
         parser = work / "windows-argv"
         run(args.clang, "-O2", "-Wall", "-Wextra", "-Werror", "-o", parser,
             FIXTURES / "windows_arguments_probe.c", arguments)
@@ -448,9 +444,8 @@ def verify(args, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    compiler = parser.add_mutually_exclusive_group()
-    compiler.add_argument("--bootstrap", type=lambda name: Path(name).resolve())
-    compiler.add_argument("--dew-compiler", type=lambda name: Path(name).resolve())
+    parser.add_argument("--dew-compiler", type=lambda name: Path(name).resolve(),
+                        default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--output", type=lambda name: Path(name).resolve())
     parser.add_argument("--require-no-zig", action="store_true")
     parser.add_argument("--require-emulators", action="store_true")
@@ -461,7 +456,7 @@ def main():
     parser.add_argument("--wine")
     parser.add_argument("--wasi-adapter", type=lambda name: Path(name).resolve(),
                         help="WASI Preview 1 command adapter for the socket component test")
-    for name, default in (("goose", "goose"), ("clang", "clang"), ("lld", "lld"),
+    for name, default in (("clang", "clang"), ("lld", "lld"),
                           ("readelf", "readelf"), ("wat2wasm", "wat2wasm"),
                           ("wasm-merge", "wasm-merge"), ("wasmtime", "wasmtime"),
                           ("llvm-dlltool", "llvm-dlltool"), ("llvm-readobj", "llvm-readobj"),
@@ -475,8 +470,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix="dewdrop-desktop-") as directory:
             verify_desktop_artifacts(target, Path(artifacts).resolve(), Path(directory))
         return
-    if args.require_no_zig and (shutil.which("zig") or args.bootstrap or args.dew_compiler):
-        parser.error("--require-no-zig requires Zig absent from PATH and a fresh bootstrap build")
+    if args.require_no_zig and shutil.which("zig"):
+        parser.error("--require-no-zig requires Zig absent from PATH")
     if args.output:
         args.output.mkdir(parents=True, exist_ok=False)
         verify(args, args.output)

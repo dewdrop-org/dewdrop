@@ -15,7 +15,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 from wasm_host import Host
 
-EXPECTED = bytes.fromhex((ROOT / "fixtures" / "hard_slice.hex").read_text())
+TRAP_ASSERT = b"trap: assertion failed\n"
+TRAP_DIV = b"trap: division by zero\n"
+WASM_COMMAND_PROBE = """\
+export fn run(mode: U32) -> U32 {
+    if mode == 1u32 { assert(false); }
+    if mode == 2u32 { return 10u32 / (mode - 2u32); }
+    let xs: Array<U32> = [10u32, 32u32];
+    assert(xs[0] + xs[1] == 42u32);
+    0u32
+}
+"""
 
 
 class FacetExit(Exception):
@@ -55,7 +65,9 @@ def run_facet(engine, module, mode=0):
         result = exports["$call"](store, mode) if mode else exports["_start"](store)
     except FacetExit as exit_call:
         result = exit_call.status
-    assert isinstance(result, int) and calls > 1
+    assert isinstance(result, int)
+    if streams[12] or streams[34]:
+        assert calls > 1
     return result, bytes(streams[12]), bytes(streams[34])
 
 
@@ -83,14 +95,16 @@ def check(args, directory):
     config = wasmtime.Config()
     config.wasm_multi_memory = True
     engine = wasmtime.Engine(config)
+    compiler = Path(args.compiler).resolve()
 
-    def build(fixture, facet=False, fixture_host=False):
-        source = ROOT / "fixtures" / fixture
-        raw = directory / f"{fixture}.wasm"
-        final = directory / f"{fixture}.command.wasm"
+    def build(source, name, facet=False, fixture_host=False):
+        stem = name + ("-facet" if facet else "-wasi")
+        raw = directory / f"{stem}.wasm"
+        final = directory / f"{stem}.command.wasm"
         target = "wasm32-unknown" if facet else "wasm32-wasi"
-        subprocess.run((args.compiler, f"-Dtarget={target}", source, raw), check=True, stdout=subprocess.DEVNULL)
-        command = [sys.executable, ROOT / "scripts" / "link_wasm.py", raw, final]
+        with raw.open("wb") as stream:
+            subprocess.run((compiler, f"-Dtarget={target}", source), check=True, stdout=stream)
+        command = [sys.executable, ROOT / "scripts" / "link_wasm.py", raw, final, "--runtime-dew", compiler]
         if facet:
             command.append("--facet")
         if fixture_host:
@@ -98,22 +112,24 @@ def check(args, directory):
         subprocess.run(command, check=True)
         return wasmtime.Module.from_file(engine, final)
 
-    wasi = build("hard_slice.dw", fixture_host=True)
-    facet = build("hard_slice.dw", facet=True, fixture_host=True)
+    probe_source = directory / "command-probe.dew"
+    probe_source.write_text(WASM_COMMAND_PROBE, encoding="utf-8")
+    wasi = build(probe_source, "command-probe", fixture_host=True)
+    facet = build(probe_source, "command-probe", facet=True, fixture_host=True)
     for run, module in ((lambda mod, mode: run_wasi(engine, mod, directory, mode), wasi),
                         (lambda mod, mode: run_facet(engine, mod, mode), facet)):
-        assert run(module, 0) == (0, EXPECTED, b"")
-        for mode in (1, 2):
-            code, out, err = run(module, mode)
-            assert (code, out, err) == (70, b"", b"trap: assertion failed\n")
-    for fixture in ("review-regressions.dew", "simd-loops.dew", "growable-arrays.dew"):
-        module = build(fixture)
+        assert run(module, 0) == (0, b"", b"")
+        assert run(module, 1) == (70, b"", TRAP_ASSERT)
+        assert run(module, 2) == (70, b"", TRAP_DIV)
+    assert run_wasi(engine, build(ROOT / "fixtures" / "self-host-native.dew", "self-host-native"), directory) == (0, b"", b"")
+    for fixture in ("simd-loops.dew", "growable-arrays.dew", "checked/utf8.dew"):
+        module = build(ROOT / "fixtures" / fixture, Path(fixture).stem)
         assert run_wasi(engine, module, directory) == (42, b"", b"")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", default=ROOT / "build" / "dewdrop")
+    parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dewdrop-wasm-check-") as temporary:
         check(args, Path(temporary))

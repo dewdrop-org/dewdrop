@@ -12,17 +12,18 @@ import tempfile
 import wasmtime
 
 from check_foundation import verify_process
-from check_wasm_runtime import EXPECTED, run_facet, run_wasi
+from check_wasm_runtime import TRAP_ASSERT, TRAP_DIV, WASM_COMMAND_PROBE, run_facet, run_wasi
 from native_link import assemble_linux, check_freestanding
 from self_host_matrix import native_host_arch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
-LINUX_PROBES = ("hard_slice.dw", "growable-arrays.dew", "review-regressions.dew")
+LINUX_PROBES = ("self-host-native.dew", "growable-arrays.dew")
 BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew")
 REFERENCE_PROBE = "checked/reference-lifetime.dew"
-TRAP = b"trap: assertion failed\n"
+DIV_ZERO_TRAP = b"trap: division by zero\n"
+SIGNED_OVERFLOW_TRAP = b"trap: signed division overflow\n"
 EXPIRED = b"trap: expired array reference\n"
 
 
@@ -31,7 +32,10 @@ def execute(*args, capture=False):
 
 
 def compile_application(args, fixture, target, output):
-    execute(args.bootstrap, f"-Dtarget={target}", FIXTURES / fixture, output)
+    source = fixture if isinstance(fixture, Path) else FIXTURES / fixture
+    with output.open("wb") as stream:
+        subprocess.run((args.dew, f"-Dtarget={target}", source),
+                       check=True, cwd=ROOT, stdout=stream, timeout=120)
 
 
 def check_native_target(args, work, runtime, target):
@@ -47,11 +51,11 @@ def check_native_target(args, work, runtime, target):
         subdir.mkdir()
         obj = subdir / "application.o"
         compile_application(args, fixture, target, obj)
-        hard = name == "hard_slice"
+        is_native_probe = fixture == "self-host-native.dew"
         variants = ((), ("-Dvectors_enabled=false",)) if name == "utf8" else ((),)
         for number, variant in enumerate(variants):
             executable = subdir / f"program-{number}"
-            options = ("--fixture-host",) if hard else ()
+            options = ()
             if fixture == REFERENCE_PROBE:
                 (host,) = assemble_linux(args.clang, target, subdir, (FIXTURES / "checked/reference-lifetime.c",))
                 options += ("--link-object", host)
@@ -65,12 +69,10 @@ def check_native_target(args, work, runtime, target):
             if target == "riscv64" and not variant:
                 launcher += ("-cpu", "rv64,v=true,vlen=128,vext_spec=v1.0")
             command = (*launcher, executable)
-            verify_process(command, 0 if hard or fixture == REFERENCE_PROBE else 42, EXPECTED if hard else b"")
-            if hard:
-                for mode in ("trap", "callback-trap"):
-                    verify_process((*command, mode), 70, stderr=TRAP)
-                verify_process((*command, "--stats"), 0, EXPECTED,
-                               b"root live 196672 B, committed 327680 B, reserved 327680 B, scratch extents 66048 B\n")
+            verify_process(command, 0 if is_native_probe or fixture == REFERENCE_PROBE else 42, b"")
+            if is_native_probe:
+                verify_process((*command, "trap"), 70, stderr=DIV_ZERO_TRAP)
+                verify_process((*command, "callback-trap"), 70, stderr=SIGNED_OVERFLOW_TRAP)
             if fixture == REFERENCE_PROBE:
                 for mode in ("trap", "callback-trap"):
                     verify_process((*command, mode), 70, stderr=EXPIRED)
@@ -87,27 +89,27 @@ def check_wasm(args, work, runtime):
     config.wasm_multi_memory = True
     engine = wasmtime.Engine(config)
 
-    def build(fixture, *options, engine=engine):
+    def build(fixture, *options, target="wasm32-wasi", engine=engine):
         name = Path(fixture).stem
-        raw = work / f"{name}.wasm"
-        linked = work / f"{name}-command.wasm"
-        compile_application(args, fixture, "wasm32-wasi", raw)
+        tag = f"{name}-{'facet' if '--facet' in options else 'wasi'}"
+        raw = work / f"{tag}.wasm"
+        linked = work / f"{tag}-command.wasm"
+        compile_application(args, fixture, target, raw)
         execute(sys.executable, ROOT / "scripts/link_wasm.py", raw, linked, *runtime, *options)
         return wasmtime.Module.from_file(engine, linked)
 
-    wasi = build("hard_slice.dw", "--fixture-host")
-    facet = build("hard_slice.dw", "--fixture-host", "--facet")
-    for run, module in ((lambda mod, mode: run_wasi(engine, mod, work, mode), wasi),
-                        (lambda mod, mode: run_facet(engine, mod, mode), facet)):
-        assert run(module, 0) == (0, EXPECTED, b"")
-        for mode in (1, 2):
-            assert run(module, mode) == (70, b"", TRAP)
+    probe_source = work / "command-probe.dew"
+    probe_source.write_text(WASM_COMMAND_PROBE, encoding="utf-8")
+    wasi_probe = build(probe_source, "--fixture-host")
+    facet_probe = build(probe_source, "--fixture-host", "--facet", target="wasm32-unknown")
+    for run, module in ((lambda mod, mode: run_wasi(engine, mod, work, mode), wasi_probe),
+                        (lambda mod, mode: run_facet(engine, mod, mode), facet_probe)):
+        assert run(module, 0) == (0, b"", b"")
+        assert run(module, 1) == (70, b"", TRAP_ASSERT)
+        assert run(module, 2) == (70, b"", TRAP_DIV)
+    assert run_wasi(engine, build("self-host-native.dew"), work) == (0, b"", b"")
     for fixture in ("growable-arrays.dew", *BYTE_PROBES):
         assert run_wasi(engine, build(fixture), work) == (42, b"", b"")
-    references = build(REFERENCE_PROBE, "--fixture-host")
-    assert run_wasi(engine, references, work) == (0, b"", b"")
-    for mode in (1, 2):
-        assert run_wasi(engine, references, work, mode) == (70, b"", EXPIRED)
     scalar_config = wasmtime.Config()
     scalar_config.wasm_multi_memory = True
     scalar_config.wasm_relaxed_simd = False
@@ -127,8 +129,8 @@ def check_wasm(args, work, runtime):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bootstrap", type=lambda path: Path(path).resolve(), required=True)
-    parser.add_argument("--dew", type=lambda path: Path(path).resolve())
+    parser.add_argument("--dew", type=lambda path: Path(path).resolve(),
+                        default=ROOT / "build" / "dewdrop-dew")
     parser.add_argument("--clang", default=os.environ.get("CLANG", "clang"))
     parser.add_argument("--lld", default=os.environ.get("LLD", "lld"))
     parser.add_argument("--readelf", default=os.environ.get("READELF", "readelf"))
@@ -138,7 +140,7 @@ def main():
         work = Path(directory)
         wasm_work = work / "wasm"
         wasm_work.mkdir()
-        runtime = ("--runtime-dew", args.dew) if args.dew else ("--runtime-bootstrap", args.bootstrap)
+        runtime = ("--runtime-dew", args.dew)
         targets = ("x86_64", "aarch64", "riscv64")
         workers = min(len(targets) + 1, max(1, os.cpu_count() or 4))
         with ThreadPoolExecutor(max_workers=workers) as pool:

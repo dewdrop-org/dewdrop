@@ -53,7 +53,6 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | Path | Role |
 | --- | --- |
 | `self_host/` | Self-hosted Dew compiler (build order lives in `self_host/sources.txt`). |
-| `compiler/` | The Goose bootstrap compiler (`build/dewdrop`, written in Goose v2026.5). |
 | `runtime/checked/` | Production checked runtime written in `freestanding;` Dew (memory, references, traps, tasks, collections, streams/FS/sockets/TLS, stdlib `ds_*` intrinsics). |
 | `runtime/driver/` | Freestanding Dew compiler host (CLI options, feature B-tree, sliding source windows, tape packing, `test` launcher). |
 | `runtime/bench/` | Freestanding native benchmark harness for `dew bench`. |
@@ -68,9 +67,9 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`), debugging docs, and normative specs (`docs/dew-syntax.md`, `docs/runtime-foundation.md`, `docs/runtime-platform.md`, `docs/self-host.md`, `docs/ir-opcodes.md`). |
 | `dew` | Top-level CLI wrapper (`./dew` compiles to stdout; `./dew build`, `./dew fmt`, `./dew test`, `./dew bench`, `./dew dump ir`). |
 
-### Two compilers to keep straight
-- **`build/dewdrop-dew` (via `./dew`):** Primary self-hosted compiler. Multi-file inputs or **seekable** stdin (pipes fail with exit `2`), writes artifact to stdout. Supports `x86_64` (AVX2/FMA/BMI v3 by default), `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), up to 32 parameters (warning above 6 on x86-64, 8 on AArch64/RV64), `spawn`/`join`, `guard`, `--test`, `--bench`, `--time-passes`, and `--debug-info=line|full` (`line` only on Wasm; not a bare boolean flag).
-- **`build/dewdrop`:** Goose bootstrap compiler. Single-file `SOURCE OUTPUT` or `--check SOURCE` (defaults to native ELF, not Wasm). Enforces a 6-parameter cap and bootstrap-only reserved names (`length`, `native`, `root`, `offset`, `depth`, `ref`). Also supports inherent `impl` blocks, `for item in array`, and legacy Stage-0 `record`/`root`/`callback`/`code_*` fixtures.
+### Self-hosted compiler (`build/dewdrop-dew`)
+- **`build/dewdrop-dew` (via `./dew`):** Self-hosted Dew compiler (the former Goose Stage-0 bootstrap was retired after `v0.1.0` / tag `bootstrap-goose-final`). Multi-file inputs or **seekable** stdin (pipes fail with exit `2`), writes artifact to stdout. Supports `x86_64` (AVX2/FMA/BMI v3 by default), `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), up to 32 parameters (warning above 6 on x86-64, 8 on AArch64/RV64), `spawn`/`join`, `guard`, `--test`, `--bench`, `--time-passes`, and `--debug-info=line|full` (`line` only on Wasm; not a bare boolean flag).
+- **Seed bootstrap (`just self-host`):** Compiles `self_host/` through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying `cmp stage2 stage3`) using `DEW_SEED_COMPILER`, an existing local/installed `dewdrop`, or the latest published GitHub release fetched and SHA-256-verified by `scripts/install.sh`.
 
 ---
 
@@ -87,10 +86,10 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 - **Always bound debugger/emulator commands with `timeout`:** Wrap `dewbug`, `gdb`, QEMU, and interactive probes with a hard timeout (e.g., `timeout 30s ...`) so a hung target or loop can never stall a session.
 - **Use `--time-passes` for compiler latency:** Run `build/dewdrop-dew --time-passes ...` to profile compiler phases without `perf` or ad-hoc `gdb` loops.
 
-### Dew, Goose & Compiler Invariants
+### Dew & Compiler Invariants
 - **Check the spec first:** Read [`docs/dew-syntax.md`](docs/dew-syntax.md) (and [`docs/runtime-foundation.md`](docs/runtime-foundation.md) for freestanding runtime work) before changing syntax, semantics, or ABI behavior.
 - **Named-field & decorator syntax:** Separate struct/enum named fields, constructors (`Point::{ x: 1; y: 2 }`), and named patterns (`Point { x; y }`) with **newlines or semicolons (`;`)**, never commas. Decorators always use `#` (`#repr`, `#align`, `#non_zero`, `#section`, `#locality`, `#feature`), never `@`.
-- **Goose bootstrap compatibility in `self_host/`:** Keep `self_host/` code compatible with `build/dewdrop`—avoid Goose-reserved local names (`length`, `native`, `root`, `offset`, `depth`, `ref`), respect Goose's 6-parameter cap in bootstrap-compiled functions, and mirror any new lexer tokens/keywords or driver externs in `scripts/check_bootstrap.py`.
+- **Seed-release compatibility in `self_host/`:** Ensure `self_host/` remains compilable by the latest published Dewdrop release (which CI downloads as the stage-0 seed compiler) before introducing new syntax into the compiler's own source.
 - **Freestanding purity & safety:** Any file compiled with `freestanding;` must not introduce implicit runtime calls, checked traps, or managed allocations. Freestanding `ds_*` kernels must validate all caller-mutable `Array<U64>` header fields against actual backing capacities before dereferencing, and remember that freestanding compilation does not automatically inline private helpers on hot paths.
 - **SSA constants & `OP_DEBUG` preservation:** Use named constants in `self_host/ir_opcodes.dew` (`OP_*`, `CODE_FLAG_*`, `MOD_*`) instead of raw opcode literals (`op == 4`, `op == 16`) or ad-hoc bit numbers. Every optimization pass that scans or rewrites SSA tape rows must preserve `OP_DEBUG` (`op == 16`) so `--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release`.
 - **Keep `self_host/sources.txt` in sync:** If you add or rename files under `self_host/`, update `self_host/sources.txt` in exact dependency order.
@@ -108,17 +107,17 @@ Pinned tools are listed in [`.mise.toml`](.mise.toml) (`mise trust && mise insta
 
 ```sh
 just pre-pr                                    # CI-critical local meta-gate (run before opening a PR)
-just self-host                                 # Rebuild build/dewdrop and fixed-point build/dewdrop-dew
+just self-host                                 # Build fixed-point build/dewdrop-dew from seed Dewdrop compiler
+just fetch-seed                                # Download and verify the latest published Dewdrop seed binary
 just tools                                     # Build the standalone tools, including dewpkg
 just check-dewpkg                              # Package contracts, resolution, install, and consumer build
 just install                                   # Install self-hosted compiler + tools into ~/.dewdrop and ~/.local/bin
 just test <path/to/test.dew ...>               # Run first-class Dew tests (bare `./dew test` at repo root has no sources)
 ./dew bench <path/to/bench.dew>                # Run first-class Dew benchmarks (bench "..." { ... })
 just check-fmt                                 # Build language-service + dewfmt and run formatter suite
-just check                                     # Bootstrap + golden native/Wasm checks + first-shelf stdlib
-just check-bootstrap                           # Goose bootstrap parser/lexer/oracle checks (required after syntax/driver edits)
-just check-foundation --dew-compiler build/dewdrop-dew  # Freestanding runtime foundation with self-hosted compiler
-just check-self-host-native                    # Differential checks of self-host vs. Goose oracle
+just check                                     # First-shelf stdlib, feature/target flags, and opaque/newtype checks
+just check-foundation                          # Freestanding runtime foundation with self-hosted compiler
+just check-self-host-native                    # Self-hosted native parity and compile-time/RSS benchmark
 just check-self-host-native-rebuild            # Full self-rebuild & byte-identical fixed-point gate (native + Wasmtime)
 just check-checked-runtime                     # Production freestanding Dew checked runtime checks
 just check-stdlib-modules [fixture-groups...]  # Stdlib suite (takes fixture stems from fixtures/stdlib/, e.g. `hash` `collections`)
@@ -140,6 +139,6 @@ just check-cli                                 # Standalone CLI/linker/test/benc
 just check-language-service                    # TextMate grammar, Wasm-backed LSP, and formatter suite
 just check-dewbug                              # 100% self-hosted dewbug debugger checks
 just check-cross                               # x86-64, AArch64, and RV64 (non-RVV + explicit RVV) QEMU cross-target checks
-just check-encoders                            # Standalone x86, AArch64, RV64, and Wasm encoder suites
+just check-encoders                            # Standalone Rust x86-64 encoder corpus checks
 just release-linux                             # Stripped Linux release + byte-identical output check
 ```

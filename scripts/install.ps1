@@ -214,7 +214,7 @@ try {
             Write-Info "To install from a local CI package archive:"
             Write-Info "  `$env:DEW_ARCHIVE = 'C:\path\to\dewdrop-windows-x86_64.zip'"
             Write-Info "  irm https://dewdrop.sh/install.ps1 | iex"
-            Write-Info "Or build from source (requires git, goose, just, python, clang/lld):"
+            Write-Info "Or build from source (requires git, just, python, clang/lld):"
             Write-Info "  `$env:DEW_FROM_SOURCE = '1'; irm https://dewdrop.sh/install.ps1 | iex"
             exit 1
         }

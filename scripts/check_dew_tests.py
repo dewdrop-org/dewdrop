@@ -14,7 +14,6 @@ from test_dew import tool_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER = ROOT / "build" / "dewdrop-dew"
-BOOTSTRAP = ROOT / "build" / "dewdrop"
 CLI = ROOT / "dew"
 
 APP = b"""pub fn main() -> U32 { 42 }
@@ -104,11 +103,8 @@ test "inactive" { missing_function() }
         for future in futures:
             future.result()
 
-    obj = work / "bootstrap.o"
-    subprocess.run((BOOTSTRAP, first, obj), check=True, capture_output=True)
-    for command in ((COMPILER, malformed), (BOOTSTRAP, malformed, obj)):
-        result = subprocess.run(command, capture_output=True)
-        assert result.returncode == 1, result
+    result = subprocess.run((COMPILER, malformed), capture_output=True)
+    assert result.returncode == 1, result
 
     project = work / "project"
     source = project / "src"

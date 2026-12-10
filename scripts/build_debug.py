@@ -13,7 +13,6 @@ from types import SimpleNamespace
 from uuid import UUID
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
-from build_self_host import write_debug_source_package
 from debug_runtime_layout import MAGIC as RUNTIME_DEBUG_MAGIC
 from link_checked_desktop import desktop_symbols
 from link_native import FORMATS, ROOT, named_providers, object_sections, protect_output
@@ -94,14 +93,9 @@ def package(output, program, symbols):
 
 
 def compile_object(args, compiler, sources, artifact, flags):
-    if args.compiler_kind == "bootstrap":
-        source = artifact.with_suffix(".dew")
-        mapping = artifact.with_suffix(".sources")
-        write_debug_source_package(sources, source, mapping)
-        subprocess.run((compiler, *flags, "--debug-source-map", mapping, source, artifact), check=True)
-    else:
-        with artifact.open("wb") as stream:
-            subprocess.run((compiler, *flags, *sources), stdout=stream, check=True)
+    del args
+    with artifact.open("wb") as stream:
+        subprocess.run((compiler, *flags, *sources), stdout=stream, check=True)
 
 
 def build_wasm(args):
@@ -126,8 +120,7 @@ def build_wasm(args):
         providers, _ = resolve_providers(artifact.read_bytes(), args)
         protect_wasm_output(output, providers.values())
         program = work / "command.wasm"
-        runtime = "--runtime-bootstrap" if args.compiler_kind == "bootstrap" else "--runtime-dew"
-        command = [sys.executable, ROOT / "scripts" / "link_wasm.py", artifact, program, "--debug-dwarf", runtime, compiler]
+        command = [sys.executable, ROOT / "scripts" / "link_wasm.py", artifact, program, "--debug-dwarf", "--runtime-dew", compiler]
         for namespace, module in args.link_module:
             command.extend(("--link-module", namespace, module))
         if args.lockfile:
@@ -180,8 +173,7 @@ def build(args):
         if host == "windows" and not name.lower().endswith(".exe"):
             name += ".exe"
         program = payload / name
-        runtime = "--runtime-bootstrap" if args.compiler_kind == "bootstrap" else "--runtime-dew"
-        command = [sys.executable, ROOT / "scripts" / "link_native.py", args.platform, artifact, program, runtime, compiler]
+        command = [sys.executable, ROOT / "scripts" / "link_native.py", args.platform, artifact, program, "--runtime-dew", compiler]
         for item in extras:
             command.extend(("--link-object", item))
         if lockfile:
@@ -212,7 +204,7 @@ def build(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
-    parser.add_argument("--compiler-kind", choices=("dew", "bootstrap"), default="dew",
+    parser.add_argument("--compiler-kind", choices=("dew",), default="dew",
                         help="compiler driver to invoke (default: dew)")
     parser.add_argument("--platform", choices=(*FORMATS, "wasm32-wasi"), required=True)
     parser.add_argument("--source", action="append", required=True, type=Path)

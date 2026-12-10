@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from build_self_host import write_debug_source_package
 from debug_runtime_layout import dew_layout, storage_sections
 
 
@@ -27,11 +26,8 @@ COMMAND_STRINGS = (
 
 
 def add_runtime_selection(parser):
-    runtime = parser.add_mutually_exclusive_group()
-    runtime.add_argument("--runtime-bootstrap", type=Path, metavar="COMPILER",
-                         help="use the Dew serial runtime compiled by the Goose bootstrap")
-    runtime.add_argument("--runtime-dew", type=Path, metavar="COMPILER",
-                         help="use the Dew serial runtime compiled by the self-hosted compiler")
+    parser.add_argument("--runtime-dew", type=Path, metavar="COMPILER",
+                        help="use the Dew serial runtime compiled by this Dew compiler")
     parser.add_argument("-Dvectors_enabled", dest="vectors_enabled", default="true",
                         choices=("true", "false"), help="select SIMD in the Dew runtime byte scanner (default: true)")
     parser.add_argument("--runtime-target", default=None,
@@ -39,7 +35,7 @@ def add_runtime_selection(parser):
 
 
 def runtime_compiler(args):
-    return (args.runtime_dew or args.runtime_bootstrap or ROOT / "build" / "dewdrop").resolve()
+    return (getattr(args, "runtime_dew", None) or ROOT / "build" / "dewdrop-dew").resolve()
 
 
 def _cache_source_key(path):
@@ -120,14 +116,13 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
         options.extend(f"--debug-prefix-map={mapping}" for mapping in args.debug_prefix_map)
         if inspect and tasks:
             options.append(f"--debug-prefix-map={files[-1].parent}=<dew-generated>")
-    use_dew = bool(args.runtime_dew) or (host == "wasm" and wasi2)
-    compiler = (args.runtime_dew or (ROOT / "build" / "dewdrop-dew" if use_dew else runtime_compiler(args))).resolve()
+    compiler = runtime_compiler(args)
     source_text = [path.read_bytes() for path in files]
     digest = hashlib.sha256(Path(__file__).read_bytes())
     digest.update(os.fsencode(compiler))
     with compiler.open("rb") as stream:
         digest.update(hashlib.file_digest(stream, "sha256").digest())
-    digest.update(b"dew" if use_dew else b"bootstrap")
+    digest.update(b"dew")
     digest.update("\0".join(options).encode())
     for path, contents in zip(files, source_text, strict=True):
         digest.update(b"\0" + os.fsencode(_cache_source_key(path)) + b"\0" + contents)
@@ -140,18 +135,8 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
     with tempfile.NamedTemporaryFile(prefix=f"{host}-{target}-", suffix=suffix, dir=cache, delete=False) as pending:
         output = Path(pending.name)
     try:
-        if not use_dew:
-            source = work / "checked.dew"
-            if debug_info == "none":
-                source.write_bytes(b"\n".join(source_text))
-            else:
-                mapping = work / "checked.sources"
-                write_debug_source_package(files, source, mapping)
-                options.extend(("--debug-source-map", mapping))
-            subprocess.run((compiler, *options, source, output), cwd=ROOT, check=True)
-        else:
-            with output.open("wb") as stream:
-                subprocess.run((compiler, *options, *files), cwd=ROOT, stdout=stream, check=True)
+        with output.open("wb") as stream:
+            subprocess.run((compiler, *options, *files), cwd=ROOT, stdout=stream, check=True)
         with output.open("rb") as stream:
             if stream.read(4) != magic:
                 raise ValueError(f"{compiler} did not produce a checked runtime object")
