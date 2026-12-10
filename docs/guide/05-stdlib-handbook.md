@@ -293,7 +293,7 @@ test "tokenize and decode JSON string" {
 
 ### Files (`stdlib/files.dew`, requires `bytes.dew`)
 
-Works on Linux paths and paths relative to WASI Preview 1's first preopened directory (`--dir=.`):
+Works on native Linux, macOS, and Windows paths, as well as paths relative to WASI Preview 1's first preopened directory (`--dir=.`):
 
 - `read_file(path: String, output: Ref<Array<U8>>, limit: U32) -> Bool` — appends up to `limit` bytes; returns `false` (rolling back `output`) on error or if file exceeds `limit`.
 - `write_file(path: String, input: Ref<Array<U8>>) -> Bool` — creates or truncates and writes the entire array.
@@ -314,7 +314,7 @@ while true {
 
 ### Clocks & Durations (`stdlib/time.dew`)
 
-Supported on Linux and WASI:
+Supported on native Linux, macOS, Windows, and WASI:
 - `epoch_seconds() -> I64` — signed Unix seconds (`I64::MIN` on clock error).
 - `monotonic_nanos() -> U64` — monotonic clock in nanoseconds (`U64::MAX` on error).
 - `duration_between(start: U64, end: U64) -> U64` — elapsed nanoseconds (`U64::MAX` if reversed or invalid).
@@ -328,7 +328,7 @@ Supported on Linux and WASI:
 
 ### Blocking IPv4 TCP (`stdlib/net.dew`, requires `bytes.dew`)
 
-Works on Linux (direct syscalls, `/etc/hosts`, and UDP DNS from `/etc/resolv.conf`) and WASI 0.2:
+Works on native Linux (direct syscalls, `/etc/hosts`, and UDP DNS from `/etc/resolv.conf`), native macOS (`libSystem` BSD sockets + `getaddrinfo`), native Windows (on-demand `ws2_32.dll` Winsock2 + `getaddrinfo`), and WASI 0.2:
 
 | Function | Signature | Notes |
 | --- | --- | --- |
@@ -370,7 +370,7 @@ wasmtime run -S inherit-network=y -S allow-ip-name-lookup=y build/app-sockets.wa
 
 ## 10. Zig-Style Streams, Sync FS, IPv4/IPv6 Sockets, and Host TLS
 
-Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these modules. All four return typed `Result<T, IoError>` values and run on zero-libc Linux syscalls (TLS opts into host OpenSSL automatically) as well as pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`).
+Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these modules. All four return typed `Result<T, IoError>` values and run on zero-libc Linux syscalls (with host OpenSSL TLS), native macOS (`libSystem`), native Windows (`kernel32.dll` + on-demand `ws2_32.dll`), and pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`). Host TLS (`stdlib/tls.dew`) remains Linux-only; macOS and Windows return `tls_supported() == false`.
 
 ### Buffered Streams (`stdlib/io.dew`)
 
@@ -383,7 +383,7 @@ Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Arr
 
 ### CLI Arguments, Flags, Environment, Paths & Processes (`args.dew`, `flags.dew`, `env.dew`, `path.dew`, `process.dew`)
 
-- **Raw arguments (`stdlib/args.dew`, requires `bytes.dew`):** Works on native Linux and WASI Preview 1 (`wasm32-wasi`): `args_count()`, `args_get(index, &out)`, `args_buf_eq_str(&buf, lit)`, `args_buf_starts_with(&buf, prefix)`, `args_buf_slice_append(&src, start, end, &dst)`.
+- **Raw arguments (`stdlib/args.dew`, requires `bytes.dew`):** Works on native Linux, macOS, Windows, and WASI Preview 1 (`wasm32-wasi`): `args_count()`, `args_get(index, &out)`, `args_buf_eq_str(&buf, lit)`, `args_buf_starts_with(&buf, prefix)`, `args_buf_slice_append(&src, start, end, &dst)`.
 - **Declarative flag parser (`stdlib/flags.dew`, requires `bytes.dew`, `args.dew`):** Single-slot `Flags` (`Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `flags_new(program, desc)`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, and `flag_alias`; parse via `flags_parse`, `flags_parse_range`, or `flags_parse_packed`; inspect via `flag_has`, `flag_count`, `flag_get`, `flag_get_at`, `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`, `flags_error`, and `flags_format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
 - **Environment & working directory (`stdlib/env.dew`, requires `bytes.dew`):** `env_get(name, &out)`, `env_get_bytes(&name, &out)`, `env_has(name)`, and `env_cwd(&out)`.
 - **POSIX/portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native and Wasm: `path_is_abs`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_has_suffix`, and `path_with_suffix`.
@@ -391,14 +391,14 @@ Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Arr
 
 ### Capability-Oriented Synchronous Filesystem (`stdlib/fs.dew`)
 
-Types: `Dir`, `File`, `DirIter`, `FileStat`, `SeekFrom`, `FileKind`. Works on Linux (zero-libc syscalls), WASI Preview 1, and native WASI 0.2:
+Types: `Dir`, `File`, `DirIter`, `FileStat`, `SeekFrom`, `FileKind`. Works on native Linux (zero-libc syscalls), native macOS (`libSystem`), native Windows (`kernel32.dll`), WASI Preview 1, and native WASI 0.2:
 
 - **Directories:** `fs_cwd`, `fs_preopen`, `dir_open_dir`, `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`, `dir_remove_file`, `dir_rename`, `dir_iter_open` / `dir_iter_next` / `dir_iter_close`.
 - **Files & Streams:** `file_read`, `file_write`, `file_pread`, `file_pwrite`, `file_seek`, `file_tell`, `file_set_len`, `file_sync`, `file_sync_data`, `file_stat`, `file_close`, plus `file_reader(file)` and `file_writer(file)` stream adapters.
 
 ### Typed IPv4/IPv6 TCP & UDP Sockets (`stdlib/sockets.dew`)
 
-Types: `IpAddr`, `SocketAddr`, `TcpStream`, `TcpListener`, `UdpSocket`, `Shutdown`. Runs on zero-libc Linux and pure adapter-free WASI 0.2:
+Types: `IpAddr`, `SocketAddr`, `TcpStream`, `TcpListener`, `UdpSocket`, `Shutdown`. Runs on zero-libc Linux, native macOS (`libSystem`), native Windows (on-demand `ws2_32.dll`), and pure adapter-free WASI 0.2:
 
 - **Addressing & DNS:** `ipv4(a, b, c, d)`, `ipv4_localhost()`, `ipv6_localhost()`, `socket_addr(ip, port)`, `net_resolve_first(host)`.
 - **TCP:** `tcp_connect_addr`, `tcp_listen_addr` (`SO_REUSEADDR`), `tcp_accept_stream`, `tcp_shutdown`, `tcp_set_nodelay`, `tcp_set_timeout`, `tcp_stream_local_addr`, `tcp_stream_peer_addr`, `tcp_stream_close`, `tcp_listener_close`, plus `tcp_reader(stream)` and `tcp_writer(stream)`.
@@ -421,7 +421,7 @@ Type: `TlsStream`. Provides host-backed TLS with strict peer certificate and hos
 - **Connections:** `tls_supported()`, `tls_connect(host, port)`, `tls_connect_with_ca(host, port, &ca_pem, alpn)`, `tls_connect_custom(...)`, `tls_alpn(stream, &out)`, `tls_read`, `tls_write`, `tls_shutdown`, `tls_close`.
 - **Streams:** `tls_reader(stream)` and `tls_writer(stream)`.
 - **HTTPS:** `https_request(method, host, port, path, &headers, &request_body, &ca_pem, &body_out, max_body) -> Result<U32, IoError>`. `Ok(status)` is the server's HTTP status, including non-2xx responses. The helper appends up to `max_body` response bytes to `body_out`; a HEAD response appends none.
-- **Zero-libc preservation on Linux:** `scripts/link_native.py` automatically links the host OpenSSL provider (`--host-tls`) **only** when `ds_tls_*` symbols are referenced; binaries that do not use TLS stay 100% static and zero-libc.
+- **Platform support & zero-libc preservation on Linux:** Host OpenSSL TLS is currently Linux-only; macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`). On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider (`--host-tls`) **only** when `ds_tls_*` symbols are referenced; binaries that do not use TLS stay 100% static and zero-libc.
 
 ```dew
 let empty: Array<U8> = []

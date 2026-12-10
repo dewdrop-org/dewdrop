@@ -20,10 +20,13 @@ static int probe(const char16_t *line, size_t argc, const char *const *expected)
 
 int main(void) {
     const char16_t unmatched[] = { 'p', ' ', 0xD801, 0 };
-    const char *quoted[] = { "", "space file", "", "x\"y", "a\\", "z" };
-    const char *unicode[] = { "", "\xF0\x9F\x99\x82", "caf\xC3\xA9" };
-    const char *surrogate[] = { "", "\xED\xA0\x81" };
+    const char *quoted[] = { "C:\\Program Files\\dew.exe", "space file", "", "x\"y", "a\\", "z" };
+    const char *unicode[] = { "dew", "\xF0\x9F\x99\x82", "caf\xC3\xA9" };
+    const char *surrogate[] = { "p", "\xED\xA0\x81" };
+    const char *echo_roundtrip[] = { "D:\\a\\app.exe", "--child-echo", "a b \"c\" d\\e\\" };
     return probe(u"\"C:\\Program Files\\dew.exe\" \"space file\" \"\" x\\\"y a\\ z", 6, quoted) ||
         probe(u"dew \U0001F642 caf\u00e9", 3, unicode) ||
-        probe(unmatched, 2, surrogate) || probe(u"", 0, NULL);
+        probe(unmatched, 2, surrogate) ||
+        probe(u"D:\\a\\app.exe --child-echo \"a b \\\"c\\\" d\\e\\\\\"", 3, echo_roundtrip) ||
+        probe(u"", 0, NULL);
 }

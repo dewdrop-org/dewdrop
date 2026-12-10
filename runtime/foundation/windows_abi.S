@@ -149,6 +149,61 @@ dew_entry dd_os_spawn_probe, dd_checked_spawn_probe, 2
 .globl ddc_task_start
 dew_entry ddc_task_start, dd_task_worker_main, 1
 #endif
+
+/* CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
+ *             dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile=NULL) */
+#ifndef __ELF__
+.seh_proc ddf_win_create_file
+#endif
+.globl ddf_win_create_file
+ddf_win_create_file:
+    sub $56, %rsp
+#ifndef __ELF__
+    .seh_stackalloc 56
+    .seh_endprologue
+#endif
+    mov %r8, 32(%rsp)
+    mov %r9, 40(%rsp)
+    movq $0, 48(%rsp)
+    mov %rcx, %r9
+    mov %rdx, %r8
+    mov %rsi, %rdx
+    mov %rdi, %rcx
+    call CreateFileW
+    add $56, %rsp
+    ret
+#ifndef __ELF__
+.seh_endproc
+#endif
+
+/* CreateProcessW(lpApplicationName, lpCommandLine, NULL, NULL, bInheritHandles,
+ *                0, NULL, lpCurrentDirectory, lpStartupInfo, lpProcessInformation) */
+#ifndef __ELF__
+.seh_proc ddf_win_create_process
+#endif
+.globl ddf_win_create_process
+ddf_win_create_process:
+    sub $88, %rsp
+#ifndef __ELF__
+    .seh_stackalloc 88
+    .seh_endprologue
+#endif
+    mov %rdx, 32(%rsp)      /* arg5: bInheritHandles */
+    movq $0, 40(%rsp)       /* arg6: dwCreationFlags = 0 */
+    movq $0, 48(%rsp)       /* arg7: lpEnvironment = NULL */
+    mov %rcx, 56(%rsp)      /* arg8: lpCurrentDirectory */
+    mov %r8, 64(%rsp)       /* arg9: lpStartupInfo */
+    mov %r9, 72(%rsp)       /* arg10: lpProcessInformation */
+    mov %rdi, %rcx          /* arg1: lpApplicationName */
+    mov %rsi, %rdx          /* arg2: lpCommandLine */
+    xor %r8d, %r8d          /* arg3: lpProcessAttributes = NULL */
+    xor %r9d, %r9d          /* arg4: lpThreadAttributes = NULL */
+    call CreateProcessW
+    add $88, %rsp
+    ret
+#ifndef __ELF__
+.seh_endproc
+#endif
 #else
 .globl ddf_worker_address
 ddf_worker_address:
@@ -183,6 +238,37 @@ dd_os_spawn_probe:
 ddc_task_start:
     b dd_task_worker_main
 #endif
+
+.globl ddf_win_create_file
+ddf_win_create_file:
+    mov x6, xzr
+    b CreateFileW
+
+.seh_proc ddf_win_create_process
+.globl ddf_win_create_process
+ddf_win_create_process:
+    sub sp, sp, #32
+    .seh_stackalloc 32
+    stp x29, x30, [sp, #16]
+    .seh_save_fplr 16
+    .seh_endprologue
+    str x4, [sp, #0]
+    str x5, [sp, #8]
+    mov x7, x3
+    mov x4, x2
+    mov x2, xzr
+    mov x3, xzr
+    mov x5, xzr
+    mov x6, xzr
+    bl CreateProcessW
+    .seh_startepilogue
+    ldp x29, x30, [sp, #16]
+    .seh_save_fplr 16
+    add sp, sp, #32
+    .seh_stackalloc 32
+    .seh_endepilogue
+    ret
+.seh_endproc
 #else
 .globl ddf_worker_address
 ddf_worker_address:
@@ -214,6 +300,33 @@ win lock, AcquireSRWLockExclusive
 win unlock, ReleaseSRWLockExclusive
 win wait_condition, SleepConditionVariableSRW
 win notify_condition, WakeAllConditionVariable
+
+#ifdef DEW_CHECKED_RUNTIME
+win last_error, GetLastError
+win set_last_error, SetLastError
+win set_eof, SetEndOfFile
+win flush_file, FlushFileBuffers
+win file_info_handle, GetFileInformationByHandle
+win file_attrs_ex, GetFileAttributesExW
+win file_attrs, GetFileAttributesW
+win create_dir, CreateDirectoryW
+win delete_file, DeleteFileW
+win remove_dir, RemoveDirectoryW
+win move_file_ex, MoveFileExW
+win find_first, FindFirstFileW
+win find_next, FindNextFileW
+win find_close, FindClose
+win system_time_ft, GetSystemTimePreciseAsFileTime
+win qpc, QueryPerformanceCounter
+win qpf, QueryPerformanceFrequency
+win current_pid, GetCurrentProcessId
+win env_w, GetEnvironmentVariableW
+win current_dir_w, GetCurrentDirectoryW
+win create_pipe, CreatePipe
+win set_handle_info, SetHandleInformation
+win exit_code_proc, GetExitCodeProcess
+win peek_named_pipe, PeekNamedPipe
+#endif
 
 
 #ifdef __ELF__

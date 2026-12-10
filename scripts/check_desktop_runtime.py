@@ -26,10 +26,37 @@ from self_host_matrix import native_host_arch, native_host_os
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("macos-x86_64", "macos-aarch64", "windows-x86_64", "windows-aarch64")
 SOURCES = ("self-host-native.dew", "growable-arrays.dew")
+STDLIB_SMOKE_NAME = "desktop-stdlib-smoke"
+STDLIB_NONET_NAME = "desktop-nonet-probe"
+STDLIB_SMOKE_SOURCES = (
+    "stdlib/types.dew",
+    "stdlib/bytes.dew",
+    "stdlib/numbers.dew",
+    "stdlib/io.dew",
+    "stdlib/files.dew",
+    "stdlib/fs.dew",
+    "stdlib/time.dew",
+    "stdlib/args.dew",
+    "stdlib/env.dew",
+    "stdlib/path.dew",
+    "stdlib/process.dew",
+    "stdlib/net.dew",
+    "stdlib/sockets.dew",
+    "fixtures/checked/desktop-stdlib-smoke.dew",
+)
+STDLIB_NONET_SOURCES = (
+    "stdlib/types.dew",
+    "stdlib/bytes.dew",
+    "stdlib/io.dew",
+    "stdlib/files.dew",
+    "stdlib/args.dew",
+    "stdlib/env.dew",
+    "stdlib/tls.dew",
+)
 
 
-def run(*args, status=0):
-    process = subprocess.run(args, cwd=ROOT, capture_output=True, timeout=90)
+def run(*args, status=0, env=None):
+    process = subprocess.run(args, cwd=ROOT, capture_output=True, timeout=90, env=env)
     if process.returncode != status:
         raise AssertionError(f"{args!r} exited {process.returncode}, expected {status}\n"
                              + process.stderr.decode(errors="replace"))
@@ -45,12 +72,26 @@ def archive(args, directory, platform):
     host, arch = platform.split("-")
     args.platform = platform
     needs_sdk = host == "macos" and native_host_os() != "macos" and args.macos_sdk is None
-    for source in SOURCES:
-        output = executable(directory, platform, source)
+    nonet_probe = directory / platform / STDLIB_NONET_NAME / "probe.dew"
+    nonet_probe.parent.mkdir(parents=True, exist_ok=True)
+    nonet_probe.write_text(
+        'pub fn main() -> U32 {\n'
+        '    if tls_supported() { return 1u32; }\n'
+        '    let _ = write_ln("nonet-ok");\n'
+        '    if args_count() == 0u32 { return 2u32; }\n'
+        '    0u32\n'
+        '}\n',
+        encoding="ascii",
+    )
+    jobs = [(Path(source).stem, (ROOT / "fixtures" / source,)) for source in SOURCES]
+    jobs.append((STDLIB_SMOKE_NAME, tuple(ROOT / path for path in STDLIB_SMOKE_SOURCES)))
+    jobs.append((STDLIB_NONET_NAME, (*(ROOT / path for path in STDLIB_NONET_SOURCES), nonet_probe)))
+    for stem, source_paths in jobs:
+        output = executable(directory, platform, stem)
         output.parent.mkdir(parents=True, exist_ok=True)
         obj = output.with_suffix(".o")
         with obj.open("wb") as stream:
-            subprocess.run((args.compiler, f"-Dtarget={arch}", f"-Dos={host}", ROOT / "fixtures" / source),
+            subprocess.run((args.compiler, f"-Dtarget={arch}", f"-Dos={host}", *source_paths),
                            cwd=ROOT, stdout=stream, check=True, timeout=90)
         args.fixture_host = False
         args.output = output
@@ -70,13 +111,15 @@ def verify(args, directory, platform):
     host, arch = platform.split("-")
     hard_slice = executable(directory, platform, SOURCES[0])
     arrays = executable(directory, platform, SOURCES[1])
+    stdlib_smoke = executable(directory, platform, STDLIB_SMOKE_NAME)
+    nonet_probe = executable(directory, platform, STDLIB_NONET_NAME)
     if host == "macos":
         if native_host_os() != "macos" and args.macos_sdk is None:
             return
         sdk = macos_sdk(args.macos_sdk)
         run(args.clang, f"--target={arch}-apple-macos12", "-isysroot", sdk, "-fsyntax-only",
             ROOT / "fixtures" / "foundation" / "macos_layout_probe.c")
-        for output in (hard_slice, arrays):
+        for output in (hard_slice, arrays, stdlib_smoke, nonet_probe):
             if output.is_file():
                 continue
             objects = sorted(output.parent.glob("*.obj"))
@@ -86,13 +129,21 @@ def verify(args, directory, platform):
         tool = ("xcrun", "otool", "-L") if native_host_os() == "macos" else (
             args.objdump, "--macho", "--dylibs-used",
         )
-        imports, _ = run(*tool, hard_slice)
-        assert re.findall(rb"^\s+(/[^ ]+)", imports, re.M) == [b"/usr/lib/libSystem.B.dylib"]
+        for binary in (hard_slice, stdlib_smoke, nonet_probe):
+            imports, _ = run(*tool, binary)
+            assert re.findall(rb"^\s+(/[^ ]+)", imports, re.M) == [b"/usr/lib/libSystem.B.dylib"]
     elif not args.skip_windows_import_audit:
         imports, _ = run(args.readobj, "--coff-imports", hard_slice)
         assert [name.lower() for name in re.findall(rb"Name: (\S+\.dll)", imports, re.I)] == [b"kernel32.dll"]
         for name in (b"VirtualAlloc", b"VirtualProtect", b"WriteFile", b"ExitProcess", b"CreateThread"):
             assert name in imports
+        nonet_imports, _ = run(args.readobj, "--coff-imports", nonet_probe)
+        assert [name.lower() for name in re.findall(rb"Name: (\S+\.dll)", nonet_imports, re.I)] == [b"kernel32.dll"]
+        net_imports, _ = run(args.readobj, "--coff-imports", stdlib_smoke)
+        dlls = sorted({name.lower() for name in re.findall(rb"Name: (\S+\.dll)", net_imports, re.I)})
+        assert dlls == [b"kernel32.dll", b"ws2_32.dll"], dlls
+        for name in (b"CreateProcessW", b"FindFirstFileW", b"WSAStartup", b"socket", b"getaddrinfo"):
+            assert name in net_imports, name
     if host != "windows" or not args.skip_windows_import_audit:
         print(f"{platform}: linked and system imports verified")
 
@@ -115,7 +166,16 @@ def verify(args, directory, platform):
     output, errors = run(*launcher, arrays, status=42)
     if output or b"trap:" in errors:
         raise AssertionError(f"{platform} arrays produced {output!r} and {errors!r}")
-    print(f"{platform}: native probe, trap modes and arrays passed" + (" under Wine" if launcher else " natively"))
+    output, errors = run(*launcher, nonet_probe)
+    if output != b"nonet-ok\n" or errors:
+        raise AssertionError(f"{platform} nonet probe produced {output!r} and {errors!r}")
+    with tempfile.TemporaryDirectory(prefix="dewdrop-stdlib-smoke-") as work_dir:
+        smoke_env = dict(os.environ)
+        smoke_env["DEW_DESKTOP_TEST_VAR"] = "dew-parity-ok"
+        output, errors = run(*launcher, stdlib_smoke.resolve(), work_dir, "hello-arg", env=smoke_env)
+        if b"desktop-stdlib: start\n" not in output or b"desktop-stdlib: ok\n" not in output or errors:
+            raise AssertionError(f"{platform} stdlib smoke produced {output!r} and {errors!r}")
+    print(f"{platform}: native probe, trap modes, arrays, and stdlib smoke passed" + (" under Wine" if launcher else " natively"))
 
 
 def check(args, directory):

@@ -15,7 +15,7 @@ param(
     [string]$Version = $(if ($env:DEW_VERSION) { $env:DEW_VERSION } else { "latest" }),
     [string]$InstallDir = $(if ($env:DEW_INSTALL_DIR) { $env:DEW_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Dewdrop" }),
     [string]$Archive = $env:DEW_ARCHIVE,
-    [string]$Repo = $(if ($env:DEW_REPO) { $env:DEW_REPO } else { "jtenner/dewdrop" }),
+    [string]$Repo = $(if ($env:DEW_REPO) { $env:DEW_REPO } else { "dewdrop-org/dewdrop" }),
     [switch]$FromSource = ($env:DEW_FROM_SOURCE -eq "1"),
     [switch]$NoModifyPath = ($env:DEW_NO_MODIFY_PATH -eq "1")
 )

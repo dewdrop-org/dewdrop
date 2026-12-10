@@ -14,7 +14,7 @@
 
 set -eu
 
-DEW_REPO="${DEW_REPO:-jtenner/dewdrop}"
+DEW_REPO="${DEW_REPO:-dewdrop-org/dewdrop}"
 DEW_VERSION="${DEW_VERSION:-latest}"
 DEW_INSTALL_DIR="${DEW_INSTALL_DIR:-$HOME/.dewdrop}"
 DEW_ARCHIVE="${DEW_ARCHIVE:-}"
@@ -243,7 +243,7 @@ resolve_release_asset() {
     ASSET_NAME=""
     for candidate in "dewdrop-${PLATFORM}.tar.gz" "dewdrop-${PLATFORM}.zip"; do
         found="$(printf '%s\n' "$release_json" \
-            | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/${candidate}" \
+            | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/${candidate}" \
             | head -n 1 || true)"
         if [ -n "$found" ]; then
             ASSET_URL="$found"
@@ -254,7 +254,7 @@ resolve_release_asset() {
 
     if [ -z "$ASSET_URL" ] && [ "$PLATFORM" = "linux-x86_64" ]; then
         ASSET_URL="$(printf '%s\n' "$release_json" \
-            | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/dewdrop-linux-x86_64-stripped\\.zip" \
+            | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/dewdrop-linux-x86_64-stripped\\.zip" \
             | head -n 1 || true)"
         [ -n "$ASSET_URL" ] && ASSET_NAME="dewdrop-linux-x86_64-stripped.zip"
     fi
@@ -264,7 +264,7 @@ resolve_release_asset() {
         | grep -oF "${ASSET_URL}.sha256" \
         | head -n 1 || true)"
     SHA256SUMS_URL="$(printf '%s\n' "$release_json" \
-        | grep -oE "https://github\\.com/${DEW_REPO}/releases/download/[^\"]+/SHA256SUMS\\.txt" \
+        | grep -oE "https://github\\.com/[^/]+/[^/]+/releases/download/[^\"]+/SHA256SUMS\\.txt" \
         | head -n 1 || true)"
     return 0
 }
