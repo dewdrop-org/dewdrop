@@ -830,40 +830,99 @@ fn guard_callee_non_resizing(module: Words, callee: U32) -> Bool {
     true
 }
 
-fn guard_caller_no_shrink_before(tape: Words, module: Words, limit: U32) -> Bool {
-    var r = 7u32;
-    while r < limit {
-        let op = tape[r];
-        if op == 14 || (op >= 18 && op <= 20) || op == 47 { return false; }
-        if op == 4 {
-            let callee = tape[r + 1];
-            if module[callee + 3] == 2 { return false; }
-            if !total_leaf(module, callee) && (module[callee + 22] & 2684354560u32) == 0 &&
-                !guard_callee_non_resizing(module, callee) {
-                if (module[callee + 22] & 364) != 0 || (module[callee + 14] & (U32_MAX ^ 2021274145u32)) != 0 {
-                    return false;
-                }
+fn guard_callee_non_shrinking(module: Words, callee: U32) -> Bool {
+    // Allow non-resizing services plus array/view set & push (svc 10,11,14,15,23,24,25,26),
+    // which may grow an array but can never shrink any existing array.
+    let allow_mask = CALLEE_NON_SHRINK_SVC_MASK |
+        (1u32 << SVC_ARRAY_SET32) | (1u32 << SVC_ARRAY_PUSH32) |
+        (1u32 << SVC_ARRAY_SET64) | (1u32 << SVC_ARRAY_PUSH64) |
+        (1u32 << SVC_VIEW_SET32) | (1u32 << SVC_VIEW_SET64) |
+        (1u32 << SVC_VIEW_PUSH32) | (1u32 << SVC_VIEW_PUSH64);
+    let seen_buf: Array<U32> = [];
+    let seen = &seen_buf;
+    seen.push(callee);
+    var head = 0u32;
+    while head < seen.length {
+        let cur = seen[head];
+        head = head + 1;
+        if module[cur + 3] == CALLEE_KIND_EXTERN || module[cur + 6] < 2 ||
+            (module[cur + 22] & CALLEE_MUT_FLAGS_MASK) != 0 { return false; }
+        if (module[cur + 14] & (U32_MAX ^ allow_mask)) != 0 { return false; }
+        var edge = module[cur + 8];
+        while edge != 0 {
+            let sub = module[edge];
+            var found = false;
+            var si = 0u32;
+            while si < seen.length {
+                if seen[si] == sub { found = true; break; }
+                si = si + 1;
             }
-        } else if op == 28 {
-            let svc = tape[r + 1] & 63;
-            let ok = svc == 4 || svc == SVC_ARRAY_NEW_U8 || svc == 5 || (svc >= 9 && svc <= 15) || svc == 17 ||
-                (svc >= 19 && svc <= 30) || svc == 33;
-            if !ok { return false; }
+            if !found {
+                if seen.length >= 32 { return false; }
+                seen.push(sub);
+            }
+            edge = module[edge + 1];
         }
-        r = r + 7;
     }
     true
 }
 
-fn guard_atom_proven_false_parts(tape: Words, module: Words, caller_entry: U32, op: U32, left: U32, right: U32) -> Bool {
-    if op != 73 && op != 75 && op != 77 && op != 79 { return false; }
+// Returns bitmask: bit 0 = no-shrink, bit 1 = no-grow (bit 1 implies bit 0).
+fn guard_caller_len_stability_before(tape: Words, module: Words, limit: U32) -> U32 {
+    var no_grow = true;
+    var r = 7u32;
+    while r < limit {
+        let op = tape[r];
+        if op == OP_OBJECT_REPLACE || (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) ||
+            op == OP_OBJECT_REGION { return 0; }
+        if op == OP_CALL {
+            let callee = tape[r + 1];
+            if module[callee + 3] == CALLEE_KIND_EXTERN { return 0; }
+            if !total_leaf(module, callee) && (module[callee + 22] & CALLEE_SAFE_FLAGS_MASK) == 0 &&
+                !guard_callee_non_resizing(module, callee) {
+                if guard_callee_non_shrinking(module, callee) {
+                    no_grow = false;
+                } else {
+                    return 0;
+                }
+            }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            let can_grow = svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_PUSH32 ||
+                svc == SVC_ARRAY_SET64 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64;
+            let ok_ro = svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 || svc == 5 ||
+                svc == SVC_ARRAY_GET32 || svc == 12 || svc == SVC_ARRAY_GET64 ||
+                svc == SVC_ARRAY_BORROW || svc == 19 || svc == 20 ||
+                svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+                (svc >= 27 && svc <= 30) || svc == 33;
+            if can_grow {
+                no_grow = false;
+            } else if !ok_ro {
+                return 0;
+            }
+        }
+        r = r + 7;
+    }
+    if no_grow { 3u32 } else { 1u32 }
+}
+
+// Bit 31 of `op_flags` encodes `no_grow` (required for array-to-array & upper-bound proofs).
+fn guard_atom_proven_false_parts(tape: Words, module: Words, caller_entry: U32, op_flags: U32, left: U32, right: U32) -> Bool {
+    let no_grow = (op_flags & U32_SIGN_BIT) != 0;
+    let op = op_flags & U32_LOW31_MASK;
+    if op != OP_I32_LT_U && op != OP_I32_GT_U && op != OP_I32_LE_U && op != OP_I32_GE_U { return false; }
+    if left == right && (op == OP_I32_LT_U || op == OP_I32_GT_U) { return true; }
     let l_arr = guard_array_owner_param(tape, left);
     let r_arr = guard_array_owner_param(tape, right);
     // Check a.length < b.length or a.length <= b.length against caller array-to-array facts.
     if l_arr != U32_MAX && r_arr != U32_MAX {
-        let a_p = if op == 73 || op == 77 { l_arr } else { r_arr };
-        let b_p = if op == 73 || op == 77 { r_arr } else { l_arr };
-        let need_strict = op == 77 || op == 79;
+        if !no_grow { return false; }
+        if l_arr == r_arr && (op == OP_I32_LT_U || op == OP_I32_GT_U) { return true; }
+        let a_p = if op == OP_I32_LT_U || op == OP_I32_LE_U { l_arr } else { r_arr };
+        let b_p = if op == OP_I32_LT_U || op == OP_I32_LE_U { r_arr } else { l_arr };
+        let need_strict = op == OP_I32_LE_U || op == OP_I32_GE_U;
         var fact = module[caller_entry + 5];
         while fact != 0 {
             if module[fact] == (a_p | U32_BIT30) && (module[fact + 1] & U32_LOW31_MASK) == b_p {
@@ -873,10 +932,10 @@ fn guard_atom_proven_false_parts(tape: Words, module: Words, caller_entry: U32, 
         }
         return false;
     }
-    let reversed = op == 75 || op == 79;
+    let reversed = op == OP_I32_GT_U || op == OP_I32_GE_U;
     let owner_p = if reversed { r_arr } else { l_arr };
     let bound = if reversed { left } else { right };
-    let need_strict = op == 77 || op == 79;
+    let need_strict = op == OP_I32_LE_U || op == OP_I32_GE_U;
     if owner_p == U32_MAX {
         // Also check scalar parameter upper-bound facts: !(p > K) => p <= K.
         var s_node = 0u32;
@@ -903,7 +962,7 @@ fn guard_atom_proven_false_parts(tape: Words, module: Words, caller_entry: U32, 
         }
         return false;
     }
-    if tape[bound] == 0 {
+    if tape[bound] == OP_CONST {
         let kv = constant_bits_at(tape, bound);
         let req = kv + (if need_strict { 1u64 } else { 0u64 });
         if req >= 4294967295u64 { return false; }
@@ -915,7 +974,7 @@ fn guard_atom_proven_false_parts(tape: Words, module: Words, caller_entry: U32, 
         }
         return false;
     }
-    if tape[bound] == 1 {
+    if tape[bound] == OP_PARAM {
         let bp = tape[bound + 1];
         var fact = module[caller_entry + 5];
         while fact != 0 {
@@ -928,53 +987,69 @@ fn guard_atom_proven_false_parts(tape: Words, module: Words, caller_entry: U32, 
     false
 }
 
-fn guard_atom_proven_false(tape: Words, module: Words, caller_entry: U32, cond_in: U32) -> Bool {
-    let cond = unalias(tape, cond_in);
+fn guard_atom_proven_false(tape: Words, module: Words, caller_entry: U32, cond_flags: U32) -> Bool {
+    let no_grow_bit = cond_flags & U32_SIGN_BIT;
+    let cond = unalias(tape, cond_flags & U32_LOW31_MASK);
     let op = tape[cond];
     if op != OP_I32_LT_U && op != OP_I32_GT_U && op != OP_I32_LE_U && op != OP_I32_GE_U { return false; }
     let left = unalias(tape, tape[cond + 1]);
     let right = unalias(tape, tape[cond + 2]);
-    guard_atom_proven_false_parts(tape, module, caller_entry, op, left, right)
+    guard_atom_proven_false_parts(tape, module, caller_entry, op | no_grow_bit, left, right)
 }
 
-fn guard_body_no_shrink(tape: Words, module: Words, caller: U32) -> Bool {
+// Returns bitmask: bit 0 = no-shrink, bit 1 = no-grow (bit 1 implies bit 0).
+fn guard_body_len_stability(tape: Words, module: Words, caller: U32) -> U32 {
+    var no_grow = true;
     var r = 7u32;
     let end = tape.length;
     while r < end {
         let op = tape[r];
         if op == OP_OBJECT_REPLACE || op == OP_SCRATCH_MARK || op == OP_OBJECT_COPY ||
-            op == OP_SCRATCH_RESTORE || op == OP_OBJECT_REGION { return false; }
+            op == OP_SCRATCH_RESTORE || op == OP_OBJECT_REGION { return 0; }
         if op == OP_CALL {
             let callee = tape[r + 1];
             if callee != caller {
-                if module[callee + 3] == CALLEE_KIND_EXTERN { return false; }
+                if module[callee + 3] == CALLEE_KIND_EXTERN { return 0; }
                 if !total_leaf(module, callee) && (module[callee + 22] & CALLEE_SAFE_FLAGS_MASK) == 0 &&
                     !guard_callee_non_resizing(module, callee) {
-                    if module[callee + 6] < 2 || (module[callee + 22] & CALLEE_MUT_FLAGS_MASK) != 0 ||
-                        (module[callee + 14] & (U32_MAX ^ CALLEE_NON_SHRINK_SVC_MASK)) != 0 {
-                        return false;
+                    if guard_callee_non_shrinking(module, callee) {
+                        no_grow = false;
+                    } else {
+                        return 0;
                     }
                 }
             }
         } else if op == OP_RUNTIME_CALL {
             let svc = tape[r + 1] & RUNTIME_SVC_MASK;
-            let ok = svc == 4 || svc == SVC_ARRAY_NEW_U8 || svc == 5 || (svc >= SVC_ARRAY_GET32 && svc <= SVC_ARRAY_PUSH64) || svc == 17 ||
-                (svc >= 19 && svc <= 30) || svc == 33;
-            if !ok { return false; }
+            let can_grow = svc == SVC_ARRAY_SET32 || svc == SVC_ARRAY_PUSH32 ||
+                svc == SVC_ARRAY_SET64 || svc == SVC_ARRAY_PUSH64 ||
+                svc == SVC_VIEW_SET32 || svc == SVC_VIEW_SET64 ||
+                svc == SVC_VIEW_PUSH32 || svc == SVC_VIEW_PUSH64;
+            let ok_ro = svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 || svc == 5 ||
+                svc == SVC_ARRAY_GET32 || svc == 12 || svc == SVC_ARRAY_GET64 ||
+                svc == SVC_ARRAY_BORROW || svc == 19 || svc == 20 ||
+                svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 ||
+                (svc >= 27 && svc <= 30) || svc == 33;
+            if can_grow {
+                no_grow = false;
+            } else if !ok_ro {
+                return 0;
+            }
         }
         r = r + 7;
     }
-    true
+    if no_grow { 3u32 } else { 1u32 }
 }
 
-fn guard_ok_proven_true(tape: Words, module: Words, caller_entry: U32, ok_in: U32) -> Bool {
-    let ok = unalias(tape, ok_in);
+fn guard_ok_proven_true(tape: Words, module: Words, caller_entry: U32, ok_flags: U32) -> Bool {
+    let no_grow_bit = ok_flags & U32_SIGN_BIT;
+    let ok = unalias(tape, ok_flags & U32_LOW31_MASK);
     let op = tape[ok];
     if op == OP_I32_LT_U || op == OP_I32_GT_U || op == OP_I32_LE_U || op == OP_I32_GE_U {
         let inv = invert_guard_compare(op);
         let left = unalias(tape, tape[ok + 1]);
         let right = unalias(tape, tape[ok + 2]);
-        return guard_atom_proven_false_parts(tape, module, caller_entry, inv, left, right);
+        return guard_atom_proven_false_parts(tape, module, caller_entry, inv | no_grow_bit, left, right);
     }
     if op == OP_I32_EQ {
         let l = unalias(tape, tape[ok + 1]);
@@ -988,7 +1063,7 @@ fn guard_ok_proven_true(tape: Words, module: Words, caller_entry: U32, ok_in: U3
             while i < work.length {
                 let node = unalias(tape, work[i]);
                 if tape[node] != OP_BOOL_PROOF {
-                    if !guard_atom_proven_false(tape, module, caller_entry, node) { return false; }
+                    if !guard_atom_proven_false(tape, module, caller_entry, node | no_grow_bit) { return false; }
                 } else if tape[node + 4] == BOOL_PROOF_OR {
                     work.push(tape[node + 2]);
                     work.push(tape[node + 3]);
@@ -1069,12 +1144,14 @@ fn guard_param_has_fact(module: Words, caller_entry: U32, owner_p: U32) -> Bool 
 
 fn elide_proven_guard_panics(tape: Words, module: Words, caller: U32, caller_entry: U32) -> Unit {
     if caller_entry == 0 || module[caller_entry + 5] == 0 { return; }
-    if !guard_body_no_shrink(tape, module, caller) { return; }
+    let stab = guard_body_len_stability(tape, module, caller);
+    if stab == 0 { return; }
+    let no_grow_bit = if (stab & 2) != 0 { U32_SIGN_BIT } else { 0u32 };
     var r = 7u32;
     let end = tape.length;
     var changed = false;
     while r < end {
-        if tape[r] == OP_GUARD_TRUE && guard_ok_proven_true(tape, module, caller_entry, tape[r + 1]) {
+        if tape[r] == OP_GUARD_TRUE && guard_ok_proven_true(tape, module, caller_entry, tape[r + 1] | no_grow_bit) {
             tape[r] = OP_TOMBSTONE;
             changed = true;
         }
@@ -1105,18 +1182,20 @@ fn elide_proven_guard_panics(tape: Words, module: Words, caller: U32, caller_ent
 }
 
 fn guard_cond_proven_false(tape: Words, module: Words, caller: U32, expr_start: U32, cond: U32) -> Bool {
-    if tape[0] != 0 { return false; }
+    if tape[0] > 2 { return false; }
     let caller_entry = guard_entry_for_unchecked(module, caller);
     if caller_entry == 0 || module[caller_entry + 5] == 0 { return false; }
-    if !guard_caller_no_shrink_before(tape, module, expr_start) { return false; }
-    if tape[cond] != 51 { return guard_atom_proven_false(tape, module, caller_entry, cond); }
+    let stab = guard_caller_len_stability_before(tape, module, expr_start);
+    if stab == 0 { return false; }
+    let no_grow_bit = if (stab & 2) != 0 { U32_SIGN_BIT } else { 0u32 };
+    if tape[cond] != OP_BOOL_PROOF { return guard_atom_proven_false(tape, module, caller_entry, cond | no_grow_bit); }
     let work: Array<U32> = [cond];
     var i = 0u32;
     while i < work.length {
         let node = work[i];
-        if tape[node] != 51 {
-            if !guard_atom_proven_false(tape, module, caller_entry, node) { return false; }
-        } else if tape[node + 4] == 2 {
+        if tape[node] != OP_BOOL_PROOF {
+            if !guard_atom_proven_false(tape, module, caller_entry, node | no_grow_bit) { return false; }
+        } else if tape[node + 4] == BOOL_PROOF_OR {
             // `a || b` is proven false iff both `a` and `b` are proven false.
             work.push(tape[node + 2]);
             work.push(tape[node + 3]);
