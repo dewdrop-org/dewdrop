@@ -161,6 +161,7 @@ def add_cli(archive: ArchiveWriter, windows: bool, *, native_cli=None, allow_mis
         for module in cli_module_closure():
             path = f"scripts/{module}.py"
             archive.add_bytes(path, (ROOT / path).read_bytes(), 0o644)
+        archive.add_bytes("dewbug/src/runtime.dew", (ROOT / "dewbug/src/runtime.dew").read_bytes(), 0o644)
     add_runtime_and_stdlib(archive)
 
 
@@ -187,7 +188,7 @@ def add_formatter(archive: ArchiveWriter, args, compiler: Path, work: Path) -> N
         extra = bundle / name
         if extra.exists():
             archive.add_bytes(f"{server}/{name}", extra.read_bytes(), 0o644)
-    for name in ("lsp.mjs", "fmt-cli.mjs", "dewdrop-wasm.mjs"):
+    for name in ("lsp.mjs", "dew-metadata.mjs", "fmt-cli.mjs", "dewdrop-wasm.mjs"):
         src_file = ROOT / server / name
         if src_file.exists():
             archive.add_bytes(f"{server}/{name}", src_file.read_bytes(), 0o644)

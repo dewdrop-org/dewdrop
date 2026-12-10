@@ -1,4 +1,5 @@
 // Freestanding Dew macOS Mach debugger host adapter for dewbug.
+// Implements the OS-neutral ds_dbg_host_* port directly over Mach/libSystem APIs.
 // Compiled into the checked runtime ONLY when --debugger-host is passed for macOS.
 // Calls libSystem directly (zero external libraries, zero C compiler).
 
@@ -23,6 +24,16 @@ extern "dew.platform" {
     fn mac_kill(pid: U32, sig: U32) -> U32 = "kill";
     fn mac_read(fd: U32, buf: Address, count: U64) -> U64 = "read";
 }
+
+// OS-neutral structured wait event kinds (must match DBG_WAIT_* in dewbug/src/ptrace.dew)
+const DBG_HOST_WAIT_EXITED: U32 = 1u32
+const DBG_HOST_WAIT_SIGNALED: U32 = 2u32
+const DBG_HOST_WAIT_STOP_TRAP: U32 = 3u32
+const DBG_HOST_WAIT_STOP_FAULT: U32 = 4u32
+
+const MAC_SIGTRAP: U32 = 5u32
+const MAC_SIGKILL: U32 = 9u32
+const MAC_SIGSTOP: U32 = 17u32
 
 fn mac_copy_path(slot: Address, dst: Address, count: U32) -> Bool {
     let step = if slot_is_bytes(slot) { 1u64 } else { 4u64 };
@@ -91,7 +102,7 @@ fn mac_first_thread(task: U32, tmp: Address) -> U32 {
 }
 
 // Read file on macOS via libSystem open/pread/close.
-export fn ds_ll_read_file(path: U64, output: U64, limit: U32) -> Bool {
+export fn ds_dbg_host_read_file(path: U64, output: U64, limit: U32) -> Bool {
     let path_slot = borrowed_slot(path);
     let path_bytes = raw_load32(path_slot);
     if path_bytes == 0 || path_bytes >= 4096 { return false; }
@@ -135,8 +146,13 @@ fn mac_pending_stop_slot() -> Address {
     checked_owner_context() + 339472u64
 }
 
+fn mac_clear_pending_if(pid: U32) -> Unit {
+    let pending = mac_pending_stop_slot();
+    if raw_load32(pending) == pid { raw_store32(pending, 0u32); }
+}
+
 // Launch executable suspended via posix_spawn(POSIX_SPAWN_START_SUSPENDED = 0x0080).
-export fn ds_ll_launch(path: U64) -> U64 {
+export fn ds_dbg_host_launch(path: U64) -> U64 {
     let path_slot = borrowed_slot(path);
     let path_bytes = raw_load32(path_slot);
     if path_bytes == 0 || path_bytes >= 4096 { return 0u64; }
@@ -166,39 +182,15 @@ export fn ds_ll_launch(path: U64) -> U64 {
     pid_res
 }
 
-// Unified process control: req 5=POKEDATA, 7=CONT, 8=KILL, 9=STEP, 16=ATTACH, 17=DETACH.
-export fn ds_ll_ptrace(req: U32, pid: U32, addr: U64, data: U64) -> U64 {
-    if req == 8u32 {
-        let pending = mac_pending_stop_slot();
-        if raw_load32(pending) == pid { raw_store32(pending, 0u32); }
-        return u32_pair(mac_kill(pid, 9u32), 0);
-    }
+export fn ds_dbg_host_attach(pid: U32) -> U64 {
     let page = checked_take_scratch(65536);
     if page == 0 { return 18446744073709551615u64; }
     let task = mac_get_task(pid, page);
     var rc = 18446744073709551615u64;
     if task != 0u32 {
-        if req == 5u32 {
-            // Write 8-byte word into target code/data via mach_vm_protect + mach_vm_write
-            let paddr = addr & 18446744073709547520u64; // 4 KiB page align
-            raw_store64(page + 16, data);
-            if mac_vm_protect(task, paddr, 4096u64, 0u32, 19u32) == 0u32 { // READ|WRITE|COPY
-                let wr = mac_vm_write(task, addr, page + 16, 8u32);
-                let restored = mac_vm_protect(task, paddr, 4096u64, 0u32, 5u32); // READ|EXECUTE
-                rc = if wr == 0u32 && restored == 0u32 { 0u64 } else { 18446744073709551615u64 };
-            }
-        } else if req == 7u32 || req == 17u32 {
-            let pending = mac_pending_stop_slot();
-            if raw_load32(pending) == pid { raw_store32(pending, 0u32); }
-            rc = if mac_task_resume(task) == 0u32 { 0u64 } else { 18446744073709551615u64 };
-        } else if req == 16u32 {
-            if mac_task_suspend(task) == 0u32 {
-                raw_store32(mac_pending_stop_slot(), pid);
-                rc = 0u64;
-            }
-        } else if req == 9u32 {
-            // Hardware single-step requires a Mach exception port; fail closed instead of free-running.
-            rc = 18446744073709551615u64;
+        if mac_task_suspend(task) == 0u32 {
+            raw_store32(mac_pending_stop_slot(), pid);
+            rc = 0u64;
         }
         mac_port_deallocate(mac_task_self(), task);
     }
@@ -206,7 +198,39 @@ export fn ds_ll_ptrace(req: U32, pid: U32, addr: U64, data: U64) -> U64 {
     rc
 }
 
-export fn ds_ll_peek_u64(pid: U32, addr: U64, out_word: U64) -> U64 {
+fn mac_resume_pid(pid: U32) -> U64 {
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var rc = 18446744073709551615u64;
+    if task != 0u32 {
+        mac_clear_pending_if(pid);
+        if mac_task_resume(task) == 0u32 { rc = 0u64; }
+        mac_port_deallocate(mac_task_self(), task);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+export fn ds_dbg_host_detach(pid: U32) -> U64 {
+    mac_resume_pid(pid)
+}
+
+export fn ds_dbg_host_continue(pid: U32, signal: U32) -> U64 {
+    mac_resume_pid(pid)
+}
+
+export fn ds_dbg_host_step(pid: U32) -> U64 {
+    // Hardware single-step requires a Mach exception port; fail closed instead of free-running.
+    18446744073709551615u64
+}
+
+export fn ds_dbg_host_kill(pid: U32) -> U64 {
+    mac_clear_pending_if(pid);
+    u32_pair(mac_kill(pid, MAC_SIGKILL), 0)
+}
+
+export fn ds_dbg_host_read_word(pid: U32, addr: U64, out_word: U64) -> U64 {
     let out_slot = borrowed_slot(out_word);
     let page = checked_take_scratch(65536);
     if page == 0 { return 18446744073709551615u64; }
@@ -220,7 +244,7 @@ export fn ds_ll_peek_u64(pid: U32, addr: U64, out_word: U64) -> U64 {
             if raw_load32(out_slot) >= 2 {
                 raw_store64(raw_load64(out_slot + 16), val);
             } else {
-                push_slot(out_slot, val, true);
+                push_slot64(out_slot, val);
             }
             rc = 0u64;
         }
@@ -230,24 +254,42 @@ export fn ds_ll_peek_u64(pid: U32, addr: U64, out_word: U64) -> U64 {
     rc
 }
 
-export fn ds_ll_wait(pid: U32, options: U32, out_status: U64) -> U64 {
-    let status_slot = borrowed_slot(out_status);
+// Write 8-byte word into target code/data via mach_vm_protect + mach_vm_write.
+export fn ds_dbg_host_write_word(pid: U32, addr: U64, word: U64) -> U64 {
+    let page = checked_take_scratch(65536);
+    if page == 0 { return 18446744073709551615u64; }
+    let task = mac_get_task(pid, page);
+    var rc = 18446744073709551615u64;
+    if task != 0u32 {
+        let paddr = addr & 18446744073709547520u64; // 4 KiB page align
+        raw_store64(page + 16, word);
+        if mac_vm_protect(task, paddr, 4096u64, 0u32, 19u32) == 0u32 { // READ|WRITE|COPY
+            let wr = mac_vm_write(task, addr, page + 16, 8u32);
+            let restored = mac_vm_protect(task, paddr, 4096u64, 0u32, 5u32); // READ|EXECUTE
+            if wr == 0u32 && restored == 0u32 { rc = 0u64; }
+        }
+        mac_port_deallocate(mac_task_self(), task);
+    }
+    checked_release_scratch(page, 65536, 4096);
+    rc
+}
+
+// Wait for target state change and emit structured out_event = [kind, code].
+export fn ds_dbg_host_wait(pid: U32, out_event: U64) -> U64 {
+    let ev_slot = borrowed_slot(out_event);
     let pending = mac_pending_stop_slot();
     let pending_pid = raw_load32(pending);
     if pending_pid != 0u32 && (pid == pending_pid || pid == 4294967295u32) {
         raw_store32(pending, 0u32);
-        let st = 1407u32; // WIFSTOPPED(SIGTRAP) = (5 << 8) | 0x7f
-        if raw_load32(status_slot) >= 1 {
-            raw_store32(raw_load64(status_slot + 16), st);
-        } else {
-            push_slot(status_slot, u32_pair(st, 0), false);
-        }
+        raw_store32(ev_slot, 0u32);
+        push_slot32(ev_slot, DBG_HOST_WAIT_STOP_TRAP);
+        push_slot32(ev_slot, MAC_SIGTRAP);
         return u32_pair(pending_pid, 0);
     }
     let page = checked_take_scratch(65536);
     if page == 0 { return 18446744073709551615u64; }
     raw_store32(page, 0u32);
-    let wait_opts = options | 2u32; // WUNTRACED on macOS
+    let wait_opts = 2u32; // WUNTRACED on macOS
     var w = mac_waitpid(pid, page, wait_opts);
     while w == 4294967295u32 && raw_load32(error_cell()) == 4u32 {
         w = mac_waitpid(pid, page, wait_opts);
@@ -255,28 +297,31 @@ export fn ds_ll_wait(pid: U32, options: U32, out_status: U64) -> U64 {
     var res = 18446744073709551615u64;
     if w != 4294967295u32 {
         let st = raw_load32(page);
-        if raw_load32(status_slot) >= 1 {
-            raw_store32(raw_load64(status_slot + 16), st);
-        } else {
-            push_slot(status_slot, u32_pair(st, 0), false);
+        var kind = DBG_HOST_WAIT_SIGNALED;
+        var code = st & 127u32;
+        if (st & 127u32) == 0u32 {
+            kind = DBG_HOST_WAIT_EXITED;
+            code = (st >> 8u32) & 255u32;
+        } else if (st & 255u32) == 127u32 {
+            code = (st >> 8u32) & 255u32;
+            kind = if code == MAC_SIGTRAP || code == MAC_SIGSTOP {
+                DBG_HOST_WAIT_STOP_TRAP
+            } else {
+                DBG_HOST_WAIT_STOP_FAULT
+            };
         }
+        raw_store32(ev_slot, 0u32);
+        push_slot32(ev_slot, kind);
+        push_slot32(ev_slot, code);
         res = u32_pair(w, 0);
     }
     checked_release_scratch(page, 65536, 4096);
     res
 }
 
-export fn ds_ll_kill(pid: U32, sig: U32) -> U64 {
-    if sig == 9u32 {
-        let pending = mac_pending_stop_slot();
-        if raw_load32(pending) == pid { raw_store32(pending, 0u32); }
-    }
-    u32_pair(mac_kill(pid, sig), 0)
-}
-
 // macOS ARM64 thread_get_state(ARM_THREAD_STATE64 = 6, 68 x u32 = 34 x u64: x0..x30, sp, pc, cpsr).
 #feature(target == "aarch64" || target == "aarch64-fp16")
-export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
+export fn ds_dbg_host_get_regs(pid: U32, out_regs: U64) -> U64 {
     let out_slot = borrowed_slot(out_regs);
     let page = checked_take_scratch(65536);
     if page == 0 { return 18446744073709551615u64; }
@@ -310,7 +355,7 @@ export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
 }
 
 #feature(target == "aarch64" || target == "aarch64-fp16")
-export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
+export fn ds_dbg_host_set_regs(pid: U32, regs: U64) -> U64 {
     let regs_slot = borrowed_slot(regs);
     if raw_load32(regs_slot) < 68u32 { return 18446744073709551615u64; }
     let page = checked_take_scratch(65536);
@@ -337,9 +382,9 @@ export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
     rc
 }
 
-// macOS x86-64 thread_get_state(x86_THREAD_STATE64 = 4, 42 x u32 = 21 x u64) remapped to 27-word Linux layout.
+// macOS x86-64 thread_get_state(x86_THREAD_STATE64 = 4, 42 x u32 = 21 x u64) mapped to canonical 27-word x86-64 reg block.
 #feature(target == "x86_64" || target == "x86_64-fp16")
-export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
+export fn ds_dbg_host_get_regs(pid: U32, out_regs: U64) -> U64 {
     let out_slot = borrowed_slot(out_regs);
     let page = checked_take_scratch(65536);
     if page == 0 { return 18446744073709551615u64; }
@@ -388,7 +433,7 @@ export fn ds_ll_getregs(pid: U32, out_regs: U64) -> U64 {
 }
 
 #feature(target == "x86_64" || target == "x86_64-fp16")
-export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
+export fn ds_dbg_host_set_regs(pid: U32, regs: U64) -> U64 {
     let regs_slot = borrowed_slot(regs);
     if raw_load32(regs_slot) < 54u32 { return 18446744073709551615u64; }
     let page = checked_take_scratch(65536);
@@ -430,7 +475,7 @@ export fn ds_ll_setregs(pid: U32, regs: U64) -> U64 {
     rc
 }
 
-export fn ds_ll_read_mem(pid: U32, remote_addr: U64, count: U32, out_bytes: U64) -> U64 {
+export fn ds_dbg_host_read_mem(pid: U32, remote_addr: U64, count: U32, out_bytes: U64) -> U64 {
     if count > 65536u32 { return 18446744073709551615u64; }
     if count == 0u32 { return 0u64; }
     let out_slot = borrowed_slot(out_bytes);
@@ -458,7 +503,7 @@ export fn ds_ll_read_mem(pid: U32, remote_addr: U64, count: U32, out_bytes: U64)
     if ok { u32_pair(done, 0) } else { 18446744073709551615u64 }
 }
 
-export fn ds_ll_stdin_read(out_bytes: U64, max_count: U32) -> U32 {
+export fn ds_dbg_host_stdin_read(out_bytes: U64, max_count: U32) -> U32 {
     if max_count == 0u32 { return 0u32; }
     let out_slot = borrowed_slot(out_bytes);
     let page = checked_take_scratch(65536);
@@ -474,7 +519,7 @@ export fn ds_ll_stdin_read(out_bytes: U64, max_count: U32) -> U32 {
     n
 }
 
-export fn ds_ll_stdout_write(input: U64) -> Bool {
+export fn ds_dbg_host_stdout_write(input: U64) -> Bool {
     let in_slot = borrowed_slot(input);
     let count = raw_load32(in_slot);
     if count == 0u32 { return true; }
@@ -506,8 +551,4 @@ export fn ds_ll_stdout_write(input: U64) -> Bool {
     ok
 }
 
-export fn ds_ll_clear_arr(arr: U64) -> Unit {
-    raw_store32(borrowed_slot(arr), 0u32);
-}
-
-export fn ds_ll_drain_child_output(stream: U32, out_bytes: U64) -> U32 { 0u32 }
+export fn ds_dbg_host_drain_output(stream: U32, out_bytes: U64) -> U32 { 0u32 }

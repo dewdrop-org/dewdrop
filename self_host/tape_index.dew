@@ -15,10 +15,8 @@
 //     7: bchunks_len      (word count = 2 * ceil(num_blocks / 32))
 //     8: vec_max_off      (optional n_rows prefix-max of live xmm0..5 vec tape[r+4], 0 if none)
 //     9: xmm_max_off      (optional n_rows prefix-max of XMM-homed tape[r+4], 0 if none)
-//    10: aux0             (caller metadata word 0 to keep <= 6 params for Goose bootstrap)
-//    11: aux1             (caller metadata word 1)
-//    12: aux2             (caller metadata word 2)
-//    13: aux3             (caller metadata word 3)
+//    10..13: reserved
+//    14: lnest_off        (optional n_rows+1 weighted loop-nest table, 0 if no loops)
 //   Per-row table [16 .. 16 + n_rows * 4 - 1], stride 4:
 //    +0: pred_count       (low 31 bits; bit 31 = xmm_hdr_phi flag on loop header)
 //    +1: first_pred       (min predecessor row targeting this row; 0 if pred_count == 0)
@@ -37,11 +35,15 @@ const TIDX_BCHUNKS_OFF: U32 = 6
 const TIDX_BCHUNKS_LEN: U32 = 7
 const TIDX_VEC_MAX_OFF: U32 = 8
 const TIDX_XMM_MAX_OFF: U32 = 9
-const TIDX_AUX0: U32 = 10
-const TIDX_AUX1: U32 = 11
-const TIDX_AUX2: U32 = 12
-const TIDX_AUX3: U32 = 13
 const TIDX_LNEST_OFF: U32 = 14
+
+struct NativeHoistCtx {
+    tape: Words;
+    module: Words;
+    probes: Words;
+    actions: Words;
+    tidx: Words;
+}
 
 const TIDX_F_PRED_CNT: U32 = 0
 const TIDX_F_FIRST_PRED: U32 = 1
@@ -90,13 +92,13 @@ fn tape_index_build(tape: Words, tidx: Words) -> Unit {
         if op == OP_BLOCK {
             blocks_buf.push(r);
             if tape[r + 2] > r {
-                x86_push_loop_interval(&loops_buf, r, tape[r + 2]);
+                tidx_push_loop_interval(&loops_buf, r, tape[r + 2]);
             }
         } else if op == OP_EDGE {
             let tgt = tape[r + 2];
             if tgt > cur_dom_max { cur_dom_max = tgt; }
             if tgt < r && tgt >= 7 {
-                x86_push_loop_interval(&loops_buf, tgt, r);
+                tidx_push_loop_interval(&loops_buf, tgt, r);
             }
             flags = flags | tidx_record_pred(tape, tidx, tgt, r, end);
         } else if op == OP_BRANCH {
@@ -158,7 +160,7 @@ fn tape_index_build(tape: Words, tidx: Words) -> Unit {
     if loops_buf.length != 0 {
         let lnest_off = tidx.length;
         let ln_buf: Array<U32> = [];
-        x86_build_loop_nest(&loops_buf, n_rows + 1, &ln_buf);
+        tidx_build_loop_nest(&loops_buf, n_rows + 1, &ln_buf);
         var lni = 0u32;
         while lni < ln_buf.length {
             tidx.push(ln_buf[lni]);
@@ -410,4 +412,351 @@ fn tidx_vec_xmm_live_at_hdr(tape: Words, tidx: Words, hdr: U32, lb: U32) -> Bool
     }
     if tidx[xoff + lb / 7] > lb { return true; }
     (tidx[TIDX_HDR_WORDS + (hdr / 7) * TIDX_ROW_STRIDE] & U32_SIGN_BIT) != 0
+}
+
+// Target-neutral loop-interval and nesting builders (owned by TapeIndex).
+fn tidx_push_loop_interval(loops: Words, hdr: U32, backedge: U32) -> Unit {
+    let n_pairs = loops.length >> 1;
+    var lo = 0u32;
+    var hi = n_pairs;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let cur = loops[mid << 1];
+        if cur < hdr { lo = mid + 1; }
+        else if cur > hdr { hi = mid; }
+        else {
+            if backedge > loops[(mid << 1) + 1] { loops[(mid << 1) + 1] = backedge; }
+            return;
+        }
+    }
+    let pos = lo << 1;
+    loops.push(0);
+    loops.push(0);
+    var j = loops.length - 2;
+    while j > pos {
+        loops[j] = loops[j - 2];
+        loops[j + 1] = loops[j - 1];
+        j = j - 2;
+    }
+    loops[pos] = hdr;
+    loops[pos + 1] = backedge;
+}
+
+fn tidx_build_loop_depth(loops: Words, n_rows: U32, out_depth: Words) -> Unit {
+    if loops.length == 0 { return; }
+    let max_be_buf: Array<U32> = [];
+    let max_be = &max_be_buf;
+    append_zero_words(max_be, n_rows);
+    var li = 0u32;
+    while li < loops.length {
+        let lhi = loops[li] / 7;
+        let lb = loops[li + 1];
+        if lhi < n_rows && lb > max_be[lhi] { max_be[lhi] = lb; }
+        li = li + 2;
+    }
+    let base = out_depth.length;
+    append_zero_words(out_depth, n_rows + 1);
+    var hri = 1u32;
+    while hri < n_rows {
+        let lb = max_be[hri];
+        if lb != 0 {
+            let le_i = lb / 7;
+            out_depth[base + hri] = out_depth[base + hri] + 1;
+            if le_i + 1 < n_rows { out_depth[base + le_i + 1] = out_depth[base + le_i + 1] - 1; }
+        }
+        hri = hri + 1;
+    }
+    var acc = 0u32;
+    var ri = 0u32;
+    while ri < n_rows {
+        acc = acc + out_depth[base + ri];
+        out_depth[base + ri] = acc;
+        ri = ri + 1;
+    }
+}
+
+fn tidx_build_loop_nest(loops: Words, n_rows: U32, loop_nest: Words) -> Unit {
+    if loops.length == 0 { return; }
+    append_zero_words(loop_nest, n_rows);
+    var li = 0u32;
+    while li < loops.length {
+        let ls_i = loops[li] / 7;
+        let le_i = loops[li + 1] / 7;
+        if ls_i < n_rows { loop_nest[ls_i] = loop_nest[ls_i] + 1; }
+        if le_i + 1 < n_rows { loop_nest[le_i + 1] = loop_nest[le_i + 1] - 1; }
+        li = li + 2;
+    }
+    var acc = 0u32;
+    var ri = 0u32;
+    while ri < n_rows {
+        acc = acc + loop_nest[ri];
+        let c = if acc > 4 { 4u32 } else { acc };
+        loop_nest[ri] = 1u32 << (c * 4);
+        ri = ri + 1;
+    }
+}
+
+// Authoritative SSA row-use & folded-pattern query module.
+// `out[0]` stores the active count so callers can reuse one scratch buffer with zero allocations.
+const ROW_READ_FUSED_BRANCH: U32 = 1
+const ROW_READ_FMA: U32 = 2
+const ROW_READ_FOLDED_PAT: U32 = 4
+const ROW_READ_FOLDED_CALL_ARG: U32 = 8
+const ROW_READ_CALL_FPTR: U32 = 16
+const ROW_READ_EDGE: U32 = 32
+const ROW_READ_CLOBBER_MEM: U32 = 64
+const ROW_READ_FUSED_BOOL_BRANCH: U32 = 128
+const ROW_READ_BW_OPS: U32 = 256
+const ROW_READ_VGP_LINKS: U32 = 512
+
+const ROW_READ_MODE_BW: U32 = 303          // FUSED_BRANCH | FMA | FOLDED_PAT | FOLDED_CALL_ARG | EDGE | BW_OPS
+const ROW_READ_MODE_X86_CLOBBER: U32 = 241 // FUSED_BRANCH | CALL_FPTR | EDGE | CLOBBER_MEM | FUSED_BOOL_BRANCH
+const ROW_READ_MODE_RV_CLOBBER: U32 = 64   // CLOBBER_MEM (plain branch/return/select/mem)
+const ROW_READ_MODE_VGP: U32 = 560         // CALL_FPTR | EDGE | VGP_LINKS
+
+fn tape_uses_reset(out: Words) -> Unit {
+    if out.length == 0 { out.push(0u32); } else { out[0] = 0u32; }
+}
+
+fn tape_uses_push(out: Words, val: U32) -> Unit {
+    let n = out[0] + 1;
+    if n < out.length { out[n] = val; } else { out.push(val); }
+    out[0] = n;
+}
+
+fn tape_folded_pat_src(tape: Words, row: U32, allow_popcnt: Bool) -> U32 {
+    let op = tape[row];
+    if op == OP_I32_OR || op == OP_I32_XOR || op == OP_I64_OR || op == OP_I64_XOR {
+        let rot = x86_rotate_info(tape, row);
+        if rot != 0u64 { return u32_low(rot); }
+        if op == OP_I32_OR { return x86_bswap32_info(tape, row); }
+        return 0;
+    }
+    if op == OP_I64_SHR_U {
+        var ps = x86_ctz64_info(tape, row);
+        if ps == 0 && allow_popcnt { ps = x86_popcnt64_info(tape, row); }
+        if ps == 0 { ps = x86_swar_lane_info(tape, row); }
+        return ps;
+    }
+    if op == OP_F64_SUB { return x86_u32_to_f64_info(tape, row); }
+    0
+}
+
+fn tape_push_folded_call_arg(tape: Words, raw: U32, out: Words) -> Unit {
+    let v = unalias(tape, raw);
+    tape_uses_push(out, v);
+    if v < 7 || v >= tape.length || tape[v + 3] != 0 || tape[v] != OP_I64_ADD { return; }
+    let l = unalias(tape, tape[v + 1]);
+    let r = unalias(tape, tape[v + 2]);
+    tape_uses_push(out, l);
+    tape_uses_push(out, r);
+    if l >= 7 && l < tape.length && tape[l + 3] == 0 && tape[l] == OP_I64_SHL {
+        let idx = unalias(tape, tape[l + 1]);
+        tape_uses_push(out, idx);
+        if idx >= 7 && idx < tape.length && tape[idx + 3] == 0 && tape[idx] == OP_U32_PAIR {
+            tape_uses_push(out, tape[idx + 1]);
+        }
+    }
+    if r >= 7 && r < tape.length && tape[r + 3] == 0 && tape[r] == OP_I64_SHL {
+        let idx = unalias(tape, tape[r + 1]);
+        tape_uses_push(out, idx);
+        if idx >= 7 && idx < tape.length && tape[idx + 3] == 0 && tape[idx] == OP_U32_PAIR {
+            tape_uses_push(out, tape[idx + 1]);
+        }
+    }
+}
+
+fn tape_node_uses_target(tape: Words, node: U32, target_val: U32) -> Bool {
+    if node < 7 || node >= tape.length { return false; }
+    let u = unalias(tape, node);
+    if u == target_val { return true; }
+    if u < 7 || u >= tape.length { return false; }
+    let uop = tape[u];
+    if uop != OP_CONST && uop != OP_PARAM && uop != OP_BLOCK && uop != OP_TOMBSTONE &&
+        tape[u + 5] == 0 {
+        let um = cached_link_mask(uop);
+        var f = 1u32;
+        while (um >> f) != 0 {
+            if (um & (1u32 << f)) != 0 {
+                let sub = tape[u + f];
+                if sub >= 7 && sub < tape.length && (sub % 7) == 0 {
+                    if unalias(tape, sub) == target_val { return true; }
+                }
+            }
+            f = f + 1;
+        }
+    }
+    false
+}
+
+fn tape_row_reads(tape: Words, row: U32, flags: U32, out: Words) -> Unit {
+    tape_uses_reset(out);
+    let op = tape[row];
+    if (flags & ROW_READ_VGP_LINKS) != 0 {
+        if op == OP_CONST || op == OP_PARAM || op == OP_TOMBSTONE || op == OP_ALIAS || op == OP_ARG_LINK ||
+            op == OP_DEBUG || op == OP_BLOCK || op == OP_PHI || op == OP_MUTABLE_PHI ||
+            op == OP_MUTABLE_SNAPSHOT || op == OP_LOOP_CONTEXT || op == OP_BINDING ||
+            op == OP_UNREACHABLE || op == OP_PATTERN_STATE || op == OP_PATTERN_BINDING ||
+            op == OP_PATTERN_SLOT || op == OP_BOOL_PROOF || op == OP_TAG_FACT ||
+            op == OP_RANGE_FACT || op == OP_RANGE_SCOPE || op == OP_PLANNER_BARRIER {
+            return;
+        }
+    }
+    if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) || native_effect_op(op) {
+        var item = tape[row + 2];
+        while item != 0 {
+            if op == OP_CALL && (flags & ROW_READ_FOLDED_CALL_ARG) != 0 {
+                tape_push_folded_call_arg(tape, tape[item + 1], out);
+            } else {
+                tape_uses_push(out, tape[item + 1]);
+            }
+            item = tape[item + 2];
+        }
+        if op == OP_CALL && (flags & ROW_READ_CALL_FPTR) != 0 && tape[row + 5] >= U32_SIGN_BIT {
+            tape_uses_push(out, tape[row + 5] & U32_LOW31_MASK);
+        }
+        return;
+    }
+    if op == OP_EDGE {
+        if (flags & ROW_READ_EDGE) == 0 { return; }
+        var mv = tape[row + 3];
+        while mv != 0 {
+            if live_move(tape, mv) { tape_uses_push(out, tape[mv + 1]); }
+            mv = tape[mv + 2];
+        }
+        let phi = tape[row + 6];
+        if phi != 0 && tape[phi + 3] != 0 &&
+            ((flags & ROW_READ_CLOBBER_MEM) != 0 || tape[phi] == OP_PHI) {
+            tape_uses_push(out, tape[row + 1]);
+        }
+        return;
+    }
+    if (flags & ROW_READ_VGP_LINKS) != 0 {
+        let lmask = cached_link_mask(op);
+        var f = 1u32;
+        while (lmask >> f) != 0 {
+            if (lmask & (1u32 << f)) != 0 {
+                let arg = tape[row + f];
+                if arg >= 7 && arg < tape.length && (arg % 7) == 0 {
+                    tape_uses_push(out, arg);
+                }
+            }
+            f = f + 1;
+        }
+        return;
+    }
+    if op == OP_SELECT {
+        tape_uses_push(out, tape[row + 1]);
+        tape_uses_push(out, tape[row + 2]);
+        tape_uses_push(out, tape[row + 6]);
+        return;
+    }
+    if op == OP_BRANCH {
+        let c = unalias(tape, tape[row + 1]);
+        if (flags & ROW_READ_FUSED_BRANCH) != 0 && c >= 7 && c < tape.length {
+            let fused_cmp = fused_branch_compare(tape, c);
+            let fused_fp = if (flags & ROW_READ_BW_OPS) != 0 {
+                fused_float_branch(tape, c, 1)
+            } else {
+                tape[c] >= OP_F32_LT && tape[c] <= OP_F64_GE &&
+                    (tape[c + 3] & U32_LOW31_MASK) == 1 && tape[c + 4] == row
+            };
+            if fused_cmp || fused_fp {
+                if (flags & ROW_READ_CLOBBER_MEM) != 0 { tape_uses_push(out, c); }
+                tape_uses_push(out, tape[c + 1]);
+                tape_uses_push(out, tape[c + 2]);
+                return;
+            }
+            if (flags & ROW_READ_FUSED_BOOL_BRANCH) != 0 && x86_fused_bool_branch(tape, c) {
+                tape_uses_push(out, c);
+                var bi = 0u32;
+                while bi < 2 {
+                    let term = unalias(tape, tape[c + 1 + bi]);
+                    tape_uses_push(out, term);
+                    if term >= 7 && term < tape.length && x86_fused_bool_cmp_skip(tape, term) {
+                        tape_uses_push(out, tape[term + 1]);
+                        tape_uses_push(out, tape[term + 2]);
+                    }
+                    bi = bi + 1;
+                }
+                return;
+            }
+        }
+        tape_uses_push(out, c);
+        return;
+    }
+    if op == OP_RETURN || op == OP_BLACK_BOX {
+        tape_uses_push(out, tape[row + 1]);
+        return;
+    }
+    if (flags & ROW_READ_FMA) != 0 && native_fma_op(op) {
+        tape_uses_push(out, tape[row + 1]);
+        let mul = tape[row + 2];
+        tape_uses_push(out, tape[mul + 1]);
+        tape_uses_push(out, tape[mul + 2]);
+        return;
+    }
+    if (flags & ROW_READ_BW_OPS) != 0 {
+        if op != OP_OBJECT_ELIDED && op != OP_OBJECT_ALLOC && op != OP_PARAM_U8 &&
+            op != OP_SCRATCH_MARK && op != OP_BYTES_LITERAL &&
+            (op == OP_REBRAND || op == OP_GUARD_NULL || op == OP_GUARD_BOUNDS ||
+            (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) ||
+            (op >= OP_OBJECT_STORE && op <= OP_OBJECT_REPLACE) ||
+            op == OP_OBJECT_COPY || op == OP_SCRATCH_RESTORE || op == OP_OBJECT_REGION ||
+            is_instruction(op)) {
+            if (flags & ROW_READ_FOLDED_PAT) != 0 {
+                let ps = tape_folded_pat_src(tape, row, true);
+                if ps != 0 {
+                    tape_uses_push(out, ps);
+                    return;
+                }
+            }
+            tape_uses_push(out, tape[row + 1]);
+            if binary_instruction(op) || op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE ||
+                op == OP_GUARD_BOUNDS || op == OP_GUARD_DIV_OVERFLOW ||
+                op == OP_OBJECT_REGION || op == OP_MATCH_TABLE {
+                tape_uses_push(out, tape[row + 2]);
+            }
+        }
+        return;
+    }
+    if (flags & ROW_READ_CLOBBER_MEM) != 0 {
+        let is_x86_mem = (flags & ROW_READ_FUSED_BRANCH) != 0;
+        let match_op = if is_x86_mem {
+            (is_instruction(op) || (op < TAPE_OP_SCALAR_LIMIT && active_memory_op(tape, row, op)) ||
+                op == OP_OBJECT_REGION || op == OP_OBJECT_SLICE ||
+                op == OP_DEFERRED_LOAD || op == OP_DEFERRED_SLICE) &&
+                op != OP_OBJECT_ELIDED && op != OP_OBJECT_ALLOC && op != OP_SCRATCH_MARK &&
+                op != OP_BYTES_LITERAL && op != OP_PARAM_U8
+        } else {
+            (is_instruction(op) || active_memory_op(tape, row, op)) &&
+                op != OP_OBJECT_ELIDED && op != OP_OBJECT_ALLOC &&
+                op != OP_SCRATCH_MARK && op != OP_BYTES_LITERAL
+        };
+        if match_op {
+            tape_uses_push(out, tape[row + 1]);
+            if binary_instruction(op) || op == OP_U32_PAIR || op == OP_OBJECT_STORE ||
+                op == OP_OBJECT_REPLACE || op == OP_GUARD_BOUNDS || op == OP_GUARD_DIV_OVERFLOW ||
+                op == OP_OBJECT_REGION || op == OP_MATCH_TABLE {
+                tape_uses_push(out, tape[row + 2]);
+            }
+        }
+    }
+}
+
+fn tape_row_reads_target(tape: Words, row: U32, target: U32, flags: U32, scratch: Words) -> Bool {
+    if (flags & ROW_READ_VGP_LINKS) != 0 && tape[row] == OP_MATCH_TABLE { return true; }
+    tape_row_reads(tape, row, flags, scratch);
+    let n = scratch[0];
+    let expand_unhomed = (flags & ROW_READ_VGP_LINKS) != 0;
+    var i = 1u32;
+    while i <= n {
+        if expand_unhomed {
+            if tape_node_uses_target(tape, scratch[i], target) { return true; }
+        } else {
+            if unalias(tape, scratch[i]) == target { return true; }
+        }
+        i = i + 1;
+    }
+    false
 }

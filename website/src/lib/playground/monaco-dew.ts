@@ -38,6 +38,17 @@ import {
   type CompilerDiagnostic,
   type DewLanguageEngine,
 } from './wasm-compiler';
+import {
+  BUILTIN_COMPLETIONS,
+  BUILTIN_DOCS,
+  BUILTIN_SIGNATURES,
+  DIAGNOSTIC_MESSAGES,
+  SEMANTIC_TOKEN_MODIFIERS,
+  SEMANTIC_TOKEN_TYPES,
+  cleanDocComment,
+  formatHoverContent,
+  splitSignatureParams,
+} from '../../../../editors/vscode/server/dew-metadata.mjs';
 
 // Configure Monaco's minimal base web worker so Vite bundles cleanly with zero 404s.
 (globalThis as unknown as { MonacoEnvironment?: monaco.Environment }).MonacoEnvironment = {
@@ -48,131 +59,6 @@ import {
 
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder('utf-8');
-
-const SEMANTIC_TOKEN_TYPES = [
-  'comment',
-  'keyword',
-  'type',
-  'struct',
-  'enum',
-  'enumMember',
-  'function',
-  'parameter',
-  'variable',
-  'property',
-  'number',
-  'string',
-  'operator',
-  'macro',
-  'typeParameter',
-];
-
-const SEMANTIC_TOKEN_MODIFIERS = ['declaration', 'readonly', 'defaultLibrary', 'modification'];
-
-const DIAGNOSTIC_MESSAGES: Record<number, [string, string]> = {
-  1: ['E001', 'Unterminated string literal'],
-  2: ['E002', 'Invalid escape sequence in string literal'],
-  3: ['E003', 'Invalid numeric literal or suffix'],
-  4: ['E004', 'Unterminated block comment /* ... */'],
-  5: ['E005', '`import` is not part of Dew; package files share a flat scope and external symbols use `extern`'],
-  6: ['E006', 'Unclosed delimiter'],
-  7: ['E007', 'Function declaration requires an explicit `-> ReturnType`'],
-  8: ['E008', 'Unknown directive; supported: #feature, #locality, #repr, #align, #non_zero, #section'],
-  9: ['E009', 'Named fields and variants are separated by newlines or `;`, not `,`'],
-  10: ['E010', 'Duplicate top-level declaration name in package'],
-  11: ['E011', 'Unresolved identifier'],
-  12: ['E012', 'Unknown field or variant on type'],
-  13: ['E013', 'Unexpected closing delimiter'],
-  14: ['E014', 'Unsupported scalar type'],
-  15: ['W001', 'Too many arguments for target; consider using up to 6 parameters'],
-  16: ['E015', 'Functions support at most 32 parameters'],
-  17: ['E016', 'Constant names must start with an uppercase letter (A-Z)'],
-  18: ['E017', '`guard` statements must appear at the top of a function body'],
-  19: ['E018', '`guard` statement requires `panic` or `return` after its condition'],
-  20: ['E019', '`guard` condition must be pure'],
-  21: ['E020', '`guard ... panic` is not allowed in `freestanding;` modules'],
-};
-
-const BUILTIN_COMPLETIONS: Record<number, [string, number, string]> = {
-  1: ['U8', 25, '8-bit unsigned integer'],
-  2: ['I8', 25, '8-bit signed integer'],
-  3: ['U16', 25, '16-bit unsigned integer'],
-  4: ['I16', 25, '16-bit signed integer'],
-  5: ['I32', 25, '32-bit signed integer'],
-  6: ['U32', 25, '32-bit unsigned integer'],
-  7: ['I64', 25, '64-bit signed integer'],
-  8: ['U64', 25, '64-bit unsigned integer'],
-  9: ['USize', 25, 'Pointer-sized unsigned integer'],
-  10: ['ISize', 25, 'Pointer-sized signed integer'],
-  11: ['F32', 25, '32-bit IEEE 754 float'],
-  12: ['F64', 25, '64-bit IEEE 754 float'],
-  13: ['Bool', 25, 'Boolean (`true` | `false`)'],
-  14: ['Unit', 25, 'Empty unit type'],
-  15: ['String', 25, 'UTF-8 byte string'],
-  16: ['Array', 25, 'Array<T> checked growable array'],
-  17: ['Ref', 25, 'Ref<T> generational checked reference'],
-  18: ['Option', 13, 'Option<T> (Some | None)'],
-  19: ['Result', 13, 'Result<T, E> (Ok | Err)'],
-  20: ['V128', 25, '128-bit untyped SIMD vector'],
-  26: ['I32x4', 25, '4-lane signed 32-bit SIMD vector'],
-  27: ['U32x4', 25, '4-lane unsigned 32-bit SIMD vector'],
-  34: ['F32x4', 25, '4-lane IEEE 754 FP32 SIMD vector'],
-  35: ['F64x2', 25, '2-lane IEEE 754 FP64 SIMD vector'],
-  40: ['assert', 3, 'fn assert(cond: Bool) -> Unit'],
-  41: ['black_box', 3, 'fn black_box<T>(value: T) -> T'],
-  42: ['u32_pair', 3, 'fn u32_pair(lo: U32, hi: U32) -> U64'],
-  43: ['u32_low', 3, 'fn u32_low(v: U64) -> U32'],
-  44: ['u32_high', 3, 'fn u32_high(v: U64) -> U32'],
-  45: ['u32_from_u8', 3, 'fn u32_from_u8(v: U8) -> U32'],
-  46: ['u64_from_u32', 3, 'fn u64_from_u32(v: U32) -> U64'],
-  47: ['u32_from_u64_trunc', 3, 'fn u32_from_u64_trunc(v: U64) -> U32'],
-  50: ['f32_sqrt', 3, 'fn f32_sqrt(v: F32) -> F32'],
-  51: ['f64_sqrt', 3, 'fn f64_sqrt(v: F64) -> F64'],
-  52: ['ref_get', 3, 'fn ref_get<T>(r: Ref<T>) -> T'],
-  53: ['ref_set', 3, 'fn ref_set<T>(r: Ref<T>, value: T) -> Unit'],
-  54: ['array_ref', 3, 'fn array_ref<T>(arr: Array<T>, index: U32) -> Ref<T>'],
-  55: ['array_length', 3, 'fn array_length<T>(arr: Array<T>) -> U32'],
-  56: ['reinterpret', 3, 'fn reinterpret::<T>(value: V) -> T'],
-  57: ['sizeof', 3, 'fn sizeof::<T>() -> USize'],
-  58: ['alignof', 3, 'fn alignof::<T>() -> USize'],
-  90: ['Some', 20, 'Option::Some(value)'],
-  91: ['None', 20, 'Option::None'],
-  92: ['Ok', 20, 'Result::Ok(value)'],
-  93: ['Err', 20, 'Result::Err(error)'],
-  94: ['guard', 14, 'Top-of-function pure guard precondition'],
-  95: ['spawn', 14, 'Spawn lexically scoped task'],
-  96: ['join', 14, 'Join lexically scoped task'],
-  97: ['match', 14, 'Exhaustive pattern match expression'],
-  98: ['unsafe', 14, 'Explicit unsafe block or function'],
-  101: ['len', 5, 'Length (U32)'],
-  102: ['push', 2, 'Append element to Array<T>'],
-  103: ['length', 5, 'Length (U32)'],
-  110: ['Some', 20, 'Some(T)'],
-  111: ['None', 20, 'None'],
-  112: ['Ok', 20, 'Ok(T)'],
-  113: ['Err', 20, 'Err(E)'],
-  120: ['feature', 14, '#feature(expr) — Conditional compilation'],
-  121: ['locality', 14, '#locality("group") — Native code-placement hint'],
-  122: ['repr', 14, '#repr(C | packed | transparent)'],
-  123: ['align', 14, '#align(N) — Power-of-two alignment override'],
-  124: ['non_zero', 14, '#non_zero — Zero-niche Option<T> invariant'],
-  125: ['section', 14, '#section("name") — Named ELF section'],
-};
-
-const BUILTIN_SIGNATURES: Record<string, string> = {
-  assert: 'fn assert(cond: Bool) -> Unit',
-  black_box: 'fn black_box<T>(value: T) -> T',
-  u32_pair: 'fn u32_pair(lo: U32, hi: U32) -> U64',
-  u32_low: 'fn u32_low(value: U64) -> U32',
-  u32_high: 'fn u32_high(value: U64) -> U32',
-  u32_from_u8: 'fn u32_from_u8(value: U8) -> U32',
-  f32_sqrt: 'fn f32_sqrt(value: F32) -> F32',
-  f64_sqrt: 'fn f64_sqrt(value: F64) -> F64',
-  ref_get: 'fn ref_get<T>(reference: Ref<T>) -> T',
-  ref_set: 'fn ref_set<T>(reference: Ref<T>, value: T) -> Unit',
-  array_ref: 'fn array_ref<T>(array: Array<T>, index: U32) -> Ref<T>',
-  array_length: 'fn array_length<T>(array: Array<T>) -> U32',
-};
 
 function sliceBytes(bytes: Uint8Array, start: number, end: number): string {
   if (end <= start || start >= bytes.length) return '';
@@ -186,29 +72,6 @@ function toMonacoRange(sl: number, sc: number, el: number, ec: number): monaco.I
     endLineNumber: el + 1,
     endColumn: ec + 1,
   };
-}
-
-function splitSignatureParams(sig: string): string[] {
-  const open = sig.indexOf('(');
-  const close = sig.indexOf(')', open + 1);
-  if (open < 0 || close <= open + 1) return [];
-  const inner = sig.slice(open + 1, close);
-  const params: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < inner.length; i += 1) {
-    const ch = inner[i];
-    if (ch === '<' || ch === '(' || ch === '[') depth += 1;
-    else if (ch === '>' || ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
-    else if (ch === ',' && depth === 0) {
-      const part = inner.slice(start, i).trim();
-      if (part) params.push(part);
-      start = i + 1;
-    }
-  }
-  const tail = inner.slice(start).trim();
-  if (tail) params.push(tail);
-  return params;
 }
 
 function lspKindToMonacoCompletion(kind: number): monaco.languages.CompletionItemKind {
@@ -496,35 +359,11 @@ function registerDewLanguageOnce() {
       if (!res.found) return null;
       const name = sliceBytes(sourceBytes, res.name_start, res.name_end);
       const sig = sliceBytes(sourceBytes, res.sig_start, res.sig_end);
-      const doc = sliceBytes(sourceBytes, res.doc_start, res.doc_end)
-        .split('\n')
-        .map((l) => l.replace(/^\s*\/\/\/?\s?/, ''))
-        .join('\n')
-        .trim();
-
-      let codeBlock = sig || name;
-      if (res.kind === 10) codeBlock = `type ${name}`;
-      else if (res.kind === 11) codeBlock = BUILTIN_SIGNATURES[name] || `builtin fn ${name}`;
-      else if (res.kind === 12) codeBlock = `directive ${name}`;
-      else if (res.kind === 13)
-        codeBlock = name === 'Option' || name === 'Result' ? `prelude enum ${name}` : `prelude variant ${name}`;
-      else if (res.kind === 14) codeBlock = `keyword ${name}`;
-      else if (res.kind >= 21 && res.kind <= 26) {
-        const prefix =
-          res.kind === 21
-            ? '(parameter) '
-            : res.kind === 23
-              ? 'var '
-              : res.kind === 24
-                ? '(task) let '
-                : res.kind === 26
-                  ? '(type param) '
-                  : 'let ';
-        codeBlock = sig ? `${prefix}${name}: ${sig}` : `${prefix}${name}`;
-      }
+      const doc = cleanDocComment(sliceBytes(sourceBytes, res.doc_start, res.doc_end));
+      const { codeBlock, extraDoc } = formatHoverContent(res.kind, name, sig, doc);
 
       const contents: monaco.IMarkdownString[] = [{ value: `\`\`\`dew\n${codeBlock}\n\`\`\`` }];
-      if (doc) contents.push({ value: doc });
+      if (extraDoc) contents.push({ value: extraDoc });
       return {
         range: toMonacoRange(res.range_start_line, res.range_start_col, res.range_end_line, res.range_end_col),
         contents,
@@ -561,6 +400,7 @@ function registerDewLanguageOnce() {
         let detail = '';
         let monacoKind = monaco.languages.CompletionItemKind.Text;
         let sortTier = '1_';
+        let docText: string | undefined;
         if (bid > 0) {
           const entry = BUILTIN_COMPLETIONS[bid];
           if (!entry) continue;
@@ -569,6 +409,7 @@ function registerDewLanguageOnce() {
           detail = entry[2];
           if (prefixLower && !label.toLowerCase().startsWith(prefixLower)) continue;
           sortTier = bid >= 101 && bid <= 125 ? '0_' : '2_';
+          docText = BUILTIN_DOCS[label] || BUILTIN_DOCS[`#${label}`];
         } else {
           label = sliceBytes(sourceBytes, raw[i + 1], raw[i + 2]);
           detail = sliceBytes(sourceBytes, raw[i + 3], raw[i + 4]);
@@ -582,6 +423,7 @@ function registerDewLanguageOnce() {
           kind: monacoKind,
           insertText: label,
           detail: detail || undefined,
+          documentation: docText ? { value: docText } : undefined,
           sortText: `${sortTier}${label}`,
           range,
         });

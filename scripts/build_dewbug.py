@@ -27,6 +27,8 @@ def main():
     sources = [ROOT / line.strip()
                for line in (ROOT / "dewbug/sources.txt").read_text(encoding="utf-8").splitlines()
                if line.strip()]
+    if args.mode == "test":
+        sources.append(ROOT / "dewbug/tests/self_test.dew")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     use_host = args.mode in ("dap", "live_debug")
 

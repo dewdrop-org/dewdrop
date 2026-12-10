@@ -1,6 +1,7 @@
 """ABI for the 64-bit native Dew runtime inspection descriptor."""
 
 from pathlib import Path
+import re
 import struct
 import tempfile
 import zlib
@@ -13,68 +14,25 @@ FEATURE_OWNER = 1
 FEATURE_TASKS = 2
 HEADER = struct.Struct("<8s6I3Q")
 
+_LAYOUT_CONST_RE = re.compile(r"^pub const RT_LAYOUT_([A-Z0-9_]+): U32 = (\d+)u32\s*$")
+
+
+def _load_layout_from_runtime_dew() -> dict[str, int]:
+    """Parse the canonical 58-word runtime inspection layout from dewbug/src/runtime.dew."""
+    source = Path(__file__).resolve().parents[1] / "dewbug" / "src" / "runtime.dew"
+    layout: dict[str, int] = {}
+    for line in source.read_text(encoding="utf-8").splitlines():
+        match = _LAYOUT_CONST_RE.match(line)
+        if match:
+            layout[match.group(1).lower()] = int(match.group(2))
+    if len(layout) != 58:
+        raise RuntimeError(f"Expected 58 RT_LAYOUT_* constants in {source}, found {len(layout)}")
+    return layout
+
+
 # The checked context and scratch slots are owned by runtime/checked. The
 # inspection state is allocated only for runtime inspection builds.
-LAYOUT = {
-    "context_size": 339456,
-    "context_progress": 60,
-    "context_scratch_top": 0,
-    "context_arena_top": 4,
-    "scratch_slots": 512,
-    "scratch_count": 80,
-    "arena_slots": 3072,
-    "arena_count": 256,
-    "slot_size": 32,
-    "slot_length": 0,
-    "slot_generation": 4,
-    "slot_identity": 8,
-    "slot_capacity": 12,
-    "slot_address": 16,
-    "slot_extent": 24,
-    "root_base": 128,
-    "root_count": 8,
-    "root_size": 32,
-    "root_address": 0,
-    "root_length": 8,
-    "root_stride": 12,
-    "root_capacity": 16,
-    "root_committed": 20,
-    "root_reserved": 24,
-    "code_flags": 16,
-    "code_generation": 20,
-    "code_storage": 24,
-    "code_extent": 65536,
-    "state_size": 64 + (896 + 128) * 88,
-    "state_sequence": 0,
-    "state_lock": 4,
-    "state_owner_tid": 8,
-    "state_owner_boundary": 16,
-    "state_next_task": 24,
-    "state_history_next": 32,
-    "state_history_used": 36,
-    "state_history_dropped": 40,
-    "state_overflow": 48,
-    "state_active_watermark": 52,
-    "state_active": 64,
-    "state_active_count": 896,
-    "state_history": 64 + 896 * 88,
-    "state_history_count": 128,
-    "task_size": 88,
-    "task_id": 0,
-    "task_parent": 8,
-    "task_entry": 16,
-    "task_context": 24,
-    "task_boundary": 32,
-    "task_thread": 40,
-    "task_status": 48,
-    "task_input": 52,
-    "task_result": 56,
-    "task_arity": 60,
-    "task_slot": 64,
-    "task_enclosing": 72,
-    "task_site": 80,
-    "task_runtime_index": 28,
-}
+LAYOUT = _load_layout_from_runtime_dew()
 TABLE = struct.Struct(f"<{len(LAYOUT)}I")
 DESCRIPTOR_BYTES = HEADER.size + TABLE.size
 ABI = zlib.crc32(TABLE.pack(*LAYOUT.values()))

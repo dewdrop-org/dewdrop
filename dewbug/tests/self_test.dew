@@ -439,12 +439,18 @@ fn test_dwarf_unit() -> Unit {
 }
 
 fn test_ptrace_unit() -> Unit {
-    // Wait status decoding: exited(75) => 75<<8, stopped(SIGTRAP=5) => (5<<8)|0x7f, signaled(SIGKILL=9) => 9
-    assert(ll_wait_exited(75u32 << 8u32) && ll_wait_exit_code(75u32 << 8u32) == 75u32);
-    assert(!ll_wait_stopped(75u32 << 8u32) && !ll_wait_signaled(75u32 << 8u32));
-    let trap_st = (5u32 << 8u32) | 127u32;
-    assert(ll_wait_stopped(trap_st) && ll_wait_stop_sig(trap_st) == 5u32 && !ll_wait_exited(trap_st));
-    assert(ll_wait_signaled(9u32) && ll_wait_term_sig(9u32) == 9u32);
+    // OS-neutral structured wait event construction (exited, trap stop, fault stop, signaled, error)
+    let ev_ex = ll_wait_event_from_host(123u32, DBG_WAIT_EXITED, 75u32);
+    assert(ev_ex.err == 0u32 && ev_ex.pid == 123u32 && ev_ex.exited && ev_ex.exit_code == 75u32);
+    assert(!ev_ex.stopped && !ev_ex.is_trap);
+    let ev_tr = ll_wait_event_from_host(123u32, DBG_WAIT_STOP_TRAP, 5u32);
+    assert(ev_tr.err == 0u32 && ev_tr.stopped && ev_tr.is_trap && !ev_tr.exited && ev_tr.code == 5u32);
+    let ev_ft = ll_wait_event_from_host(123u32, DBG_WAIT_STOP_FAULT, 11u32);
+    assert(ev_ft.err == 0u32 && ev_ft.stopped && !ev_ft.is_trap && !ev_ft.exited && ev_ft.code == 11u32);
+    let ev_sg = ll_wait_event_from_host(123u32, DBG_WAIT_SIGNALED, 9u32);
+    assert(ev_sg.err == 0u32 && !ev_sg.stopped && !ev_sg.exited && ev_sg.code == 9u32);
+    let ev_er = ll_wait_event_error();
+    assert(ev_er.err != 0u32 && ev_er.kind == DBG_WAIT_ERROR && !ev_er.stopped && !ev_er.exited);
 
     // Checked-safe signed address offset arithmetic (CFA - 8, CFA + 16)
     assert(ll_addr_add_signed(4096u64, 18446744073709551608u64) == 4088u64);
@@ -591,6 +597,104 @@ fn test_dwarf_cfa_and_malformed() -> Unit {
     assert(rr[18u32] == 1u32 && u32_pair(rr[19u32], rr[20u32]) == 18446744073709551600u64);
 }
 
+fn wire_contains(buf: Ref<Array<U8>>, needle: String) -> Bool {
+    if needle.len == 0u32 || needle.len > buf.length { return false; }
+    var i = 0u32;
+    let limit = buf.length - needle.len;
+    while i <= limit {
+        if ll_bytes_match_magic(buf, i, needle) { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn drive_dap_req(
+    state: Ref<Array<U32>>,
+    req_str: String,
+    out_wire: Ref<Array<U8>>,
+    elf: Ref<Array<U8>>,
+    sess_u32: Ref<Array<U32>>,
+    sess_u64: Ref<Array<U64>>,
+) -> U32 {
+    let payload: Array<U8> = [];
+    str_to_bytes(req_str, &payload);
+    ll_clear_u8(out_wire);
+    dap_handle_request(state, &payload, out_wire, elf, sess_u32, sess_u64)
+}
+
+// Drive the real stdio-decoupled `dap_handle_request` dispatcher directly in-process
+// over the mock debug-target adapter (runs on both native Linux and Wasmtime WASI!).
+fn test_dap_session_in_process() -> Unit {
+    let state: Array<U32> = [];
+    let elf: Array<U8> = [];
+    let sess_u32: Array<U32> = [];
+    let sess_u64: Array<U64> = [];
+    let wire: Array<U8> = [];
+    dap_session_init(&state, &sess_u32, &sess_u64, DAP_TRANSPORT_BUFFER);
+
+    // 1. Unsupported pathFormat rejected before transitioning phase
+    assert(drive_dap_req(&state, "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"pathFormat\":\"uri\"}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(state[DAP_ST_PHASE] == DAP_PHASE_NEW);
+    assert(wire_contains(&wire, "\"success\":false") && wire_contains(&wire, "unsupported pathFormat"));
+
+    // 2. Valid initialize emits response + initialized event and moves to DAP_PHASE_INITIALIZED
+    assert(drive_dap_req(&state, "{\"seq\":2,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"linesStartAt1\":true,\"columnsStartAt1\":true}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(state[DAP_ST_PHASE] == DAP_PHASE_INITIALIZED);
+    let f1 = ll_dap_parse_frame(&wire, 0u32);
+    assert(f1.status == 0u32);
+    let f2 = ll_dap_parse_frame(&wire, f1.next_cursor);
+    assert(f2.status == 0u32 && f2.next_cursor == wire.length);
+    assert(wire_contains(&wire, "\"supportsSetVariable\":false") && wire_contains(&wire, "\"event\":\"initialized\""));
+
+    // 3. Duplicate initialize and non-goal setVariable rejected cleanly
+    assert(drive_dap_req(&state, "{\"seq\":3,\"type\":\"request\",\"command\":\"initialize\"}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"success\":false") && wire_contains(&wire, "already initialized"));
+    assert(drive_dap_req(&state, "{\"seq\":4,\"type\":\"request\",\"command\":\"setVariable\"}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"success\":false") && wire_contains(&wire, "unsupported request"));
+
+    // 4. Failed launch leaves session initialized so a clean retry succeeds
+    assert(drive_dap_req(&state, "{\"seq\":5,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"mock://noexec\"}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(state[DAP_ST_PHASE] == DAP_PHASE_INITIALIZED);
+    assert(wire_contains(&wire, "\"success\":false") && wire_contains(&wire, "failed to launch target"));
+
+    // 5. Valid mock launch with stopOnEntry emits launch response + process event
+    assert(drive_dap_req(&state, "{\"seq\":6,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{\"program\":\"mock://program\",\"stopOnEntry\":true}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(state[DAP_ST_PHASE] == DAP_PHASE_CONFIGURING && state[DAP_ST_PID] == 1001u32);
+    assert(wire_contains(&wire, "\"command\":\"launch\"") && wire_contains(&wire, "\"event\":\"process\""));
+
+    // 6. modules returns ELF build-id hex ("deadbeef") and source reads mock://source.dew
+    assert(drive_dap_req(&state, "{\"seq\":7,\"type\":\"request\",\"command\":\"modules\"}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"id\":\"deadbeef\"") && wire_contains(&wire, "mock://program"));
+    assert(drive_dap_req(&state, "{\"seq\":8,\"type\":\"request\",\"command\":\"source\",\"arguments\":{\"source\":{\"path\":\"mock://source.dew\"}}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"success\":true") && wire_contains(&wire, "pub fn main()"));
+
+    // 7. configurationDone with stopOnEntry -> stopped(entry)
+    assert(drive_dap_req(&state, "{\"seq\":9,\"type\":\"request\",\"command\":\"configurationDone\"}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(state[DAP_ST_PHASE] == DAP_PHASE_STOPPED);
+    assert(wire_contains(&wire, "\"event\":\"stopped\"") && wire_contains(&wire, "\"reason\":\"entry\""));
+
+    // 8. threads, stackTrace, scopes, evaluate via in_tape_reter, and exceptionInfo
+    assert(drive_dap_req(&state, "{\"seq\":10,\"type\":\"request\",\"command\":\"threads\"}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"name\":\"main\""));
+    assert(drive_dap_req(&state, "{\"seq\":11,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"totalFrames\":1") && wire_contains(&wire, "\"id\":1"));
+    assert(drive_dap_req(&state, "{\"seq\":12,\"type\":\"request\",\"command\":\"scopes\",\"arguments\":{\"frameId\":1}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"name\":\"Locals\"") && wire_contains(&wire, "\"variablesReference\":2"));
+    assert(drive_dap_req(&state, "{\"seq\":13,\"type\":\"request\",\"command\":\"evaluate\",\"arguments\":{\"frameId\":1,\"expression\":\"6u32 * 7u32\"}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"result\":\"42\"") && wire_contains(&wire, "\"type\":\"U32\""));
+
+    // 9. continue -> continued + exited(42) + terminated, invalidating stop-epoch handles
+    assert(drive_dap_req(&state, "{\"seq\":14,\"type\":\"request\",\"command\":\"continue\",\"arguments\":{\"threadId\":1}}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(state[DAP_ST_PHASE] == DAP_PHASE_EXITED);
+    assert(wire_contains(&wire, "\"event\":\"continued\"") && wire_contains(&wire, "\"exitCode\":42") && wire_contains(&wire, "\"event\":\"terminated\""));
+
+    // 10. disconnect -> DAP_PHASE_DISCONNECTED, post-disconnect request rejected
+    assert(drive_dap_req(&state, "{\"seq\":15,\"type\":\"request\",\"command\":\"disconnect\"}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(state[DAP_ST_PHASE] == DAP_PHASE_DISCONNECTED && wire_contains(&wire, "\"success\":true"));
+    assert(drive_dap_req(&state, "{\"seq\":16,\"type\":\"request\",\"command\":\"threads\"}", &wire, &elf, &sess_u32, &sess_u64) == 0u32);
+    assert(wire_contains(&wire, "\"success\":false"));
+}
+
 #feature(mode == "test")
 pub fn main() -> U32 {
     test_in_tape_reter();
@@ -601,5 +705,6 @@ pub fn main() -> U32 {
     test_protocol();
     test_ptrace_unit();
     test_macho_pe_and_dap_features();
+    test_dap_session_in_process();
     42u32
 }

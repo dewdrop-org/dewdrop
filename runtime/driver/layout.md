@@ -31,7 +31,7 @@ and mutation of this record belong to the compiler host.
 | 400, 404 | U32 current machine function start and end-address patch position |
 | 408, 416, 424 | Temporary module-name table address, extent, and count (released after option parsing) |
 | 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and 16-byte clock/formatting scratch |
-| 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 512 bytes total; `runtime/driver/text.json` has a fixed 128-entry × 128-byte = 16,384-byte table) |
+| 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 512 bytes total; `runtime/driver/text.json` packs into a compact `U32[N]` offset table followed by contiguous NUL-terminated ASCII strings) |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16, U32 path size at 24, and a U32
