@@ -23,6 +23,7 @@ extern "dew.platform" {
     fn win_io_system_time_ft(out_ft: Address) -> Unit = "ddf_win_system_time_ft";
     fn win_io_qpc(out: Address) -> U32 = "ddf_win_qpc";
     fn win_io_qpf(out: Address) -> U32 = "ddf_win_qpf";
+    fn win_io_cwd_w(capacity: U32, out: Address) -> U32 = "ddf_win_current_dir_w";
 }
 
 #feature(tasks_enabled == "true")
@@ -43,15 +44,15 @@ fn win_err_to_io(code: U32) -> I32 {
     if code == 0 { return 0; }
     match code {
         2, 3, 15 => -1;            // ERROR_FILE_NOT_FOUND, PATH_NOT_FOUND, INVALID_DRIVE
-        5, 32, 1314 => -2;         // ERROR_ACCESS_DENIED, SHARING_VIOLATION, PRIVILEGE_NOT_HELD
-        4, 39, 112 => -8;          // TOO_MANY_OPEN_FILES, HANDLE_DISK_FULL, DISK_FULL
+        5, 19, 32, 1314 => -2;     // ERROR_ACCESS_DENIED, WRITE_PROTECT, SHARING_VIOLATION, PRIVILEGE_NOT_HELD
+        4, 8, 14, 39, 112 => -8;   // TOO_MANY_OPEN_FILES, NOT_ENOUGH_MEMORY, OUTOFMEMORY, HANDLE_DISK_FULL, DISK_FULL
         6, 87, 123, 206 => -6;     // INVALID_HANDLE, INVALID_PARAMETER, INVALID_NAME, FILENAME_EXCED_RANGE
         80, 183 => -13;            // ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS
         109, 232 => -7;            // ERROR_BROKEN_PIPE, ERROR_NO_DATA
         145 => -16;                // ERROR_DIR_NOT_EMPTY
         267 => -15;                // ERROR_DIRECTORY (NotDirectory)
         50, 120 => -18;            // ERROR_NOT_SUPPORTED, ERROR_CALL_NOT_IMPLEMENTED
-        _ => 0 - net_i32_from_bits(code);
+        _ => if code > 2147482647u32 { -1000 } else { -1000 - net_i32_from_bits(code) };
     }
 }
 
@@ -145,13 +146,16 @@ fn win_fs_is_abs_path(path: Address, path_len: U32) -> Bool {
     if path_len == 0 { return false; }
     let b0 = raw_load8(path);
     if b0 == 47 || b0 == 92 { return true; }
-    path_len >= 2 && raw_load8(path + 1) == 58
+    if path_len < 3 { return false; }
+    let is_alpha = (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122);
+    let b2 = raw_load8(path + 2);
+    is_alpha && raw_load8(path + 1) == 58 && (b2 == 47 || b2 == 92)
 }
 
-// Resolve (dir_fd, path[0..path_len]) into a NUL-terminated UTF-8 path at `out_utf8` (max 4095 bytes).
-// Returns resolved byte length or 0 on error.
+// Resolve (dir_fd, path[0..path_len]) into a NUL-terminated UTF-8 path at `out_utf8` (max 4092 bytes,
+// leaving headroom for `\*` + NUL in `fs_plat_readdir`). Returns resolved byte length or 0 on error.
 fn win_fs_resolve_utf8(dir_fd: U32, path: Address, path_len: U32, out_utf8: Address) -> U32 {
-    if path_len == 0 || path_len >= 4096 { return 0; }
+    if path_len == 0 || path_len >= 4093 { return 0; }
     if dir_fd == 4294967294u32 || win_fs_is_abs_path(path, path_len) {
         memcpy(out_utf8, path, u32_pair(path_len, 0));
         raw_store8(out_utf8 + u32_pair(path_len, 0), 0);
@@ -171,7 +175,7 @@ fn win_fs_resolve_utf8(dir_fd: U32, path: Address, path_len: U32, out_utf8: Addr
     let last = raw_load8(dpage + u32_pair(dlen - 1, 0));
     if last == 47 || last == 92 { need_sep = false; }
     let total = dlen + (if need_sep { 1u32 } else { 0u32 }) + path_len;
-    if total >= 4096 { return 0; }
+    if total >= 4093 { return 0; }
     memcpy(out_utf8, dpage, u32_pair(dlen, 0));
     var off = dlen;
     if need_sep {
@@ -212,12 +216,19 @@ fn stdlib_open_file(path: Address, path_bytes: U32, writing: Bool, io_args: Addr
 fn stdlib_close_file(fd: U32) -> Bool {
     if fd == 0 || fd >= 128 { return false; }
     let row = win_fs_row(fd);
-    let state = raw_load32(row + 16);
-    if state != 1 { return false; }
-    let handle = raw_load64(row + 0);
     win_fs_lock();
+    let state = raw_load32(row + 16);
+    if state != 1 {
+        win_fs_unlock();
+        return false;
+    }
+    let handle = raw_load64(row + 0);
     raw_store64(row + 0, 0);
+    raw_store64(row + 8, 0);
     raw_store32(row + 16, 0);
+    raw_store32(row + 20, 0);
+    raw_store32(row + 24, 0);
+    raw_store32(row + 28, 0);
     win_fs_unlock();
     win_close(handle) != 0
 }
@@ -282,6 +293,7 @@ export fn ds_monotonic_nanos() -> U64 {
         // Scale down both numerator and denominator if freq is unexpectedly huge (> 10^10 Hz).
         win_u64_div(rem, win_u64_div(freq, 1000000000u64))
     };
+    if sec == 18446744073u64 && sub_ns > 709551615u64 { return 18446744073709551615u64; }
     sec * 1000000000u64 + sub_ns
 }
 
@@ -344,10 +356,47 @@ fn fs_plat_open_file(dir_fd: U32, path: Address, path_len: U32, flags: U32, out_
 fn fs_plat_open_dir(dir_fd: U32, path: Address, path_len: U32, out_fd: Address) -> I32 {
     let page = checked_take_scratch(65536);
     if page == 0 { return -8; }
-    let utf8_len = win_fs_resolve_utf8(dir_fd, path, path_len, page);
+    var utf8_len = win_fs_resolve_utf8(dir_fd, path, path_len, page);
     if utf8_len == 0 {
         checked_release_scratch(page, 65536, 0);
         return -6;
+    }
+    // Anchor relative directory paths against current directory so later CWD changes cannot drift.
+    if !win_fs_is_abs_path(page, utf8_len) {
+        let rel_buf = page + 4096;
+        memcpy(rel_buf, page, u32_pair(utf8_len, 0));
+        let cwd_w = page + 8192;
+        let cwd_units = win_io_cwd_w(4096u32, cwd_w);
+        if cwd_units == 0 || cwd_units >= 4096u32 {
+            checked_release_scratch(page, 65536, 0);
+            return -6;
+        }
+        let cwd_len = win_utf16_to_utf8(cwd_w, cwd_units, page, 4092u32);
+        if cwd_len == 0 {
+            checked_release_scratch(page, 65536, 0);
+            return -6;
+        }
+        if utf8_len == 1 && raw_load8(rel_buf) == 46 {
+            raw_store8(page + u32_pair(cwd_len, 0), 0);
+            utf8_len = cwd_len;
+        } else {
+            var need_sep = true;
+            let last = raw_load8(page + u32_pair(cwd_len - 1, 0));
+            if last == 47 || last == 92 { need_sep = false; }
+            let total = cwd_len + (if need_sep { 1u32 } else { 0u32 }) + utf8_len;
+            if total >= 4093 {
+                checked_release_scratch(page, 65536, 0);
+                return -6;
+            }
+            var off = cwd_len;
+            if need_sep {
+                raw_store8(page + u32_pair(off, 0), 92); // '\\'
+                off = off + 1;
+            }
+            memcpy(page + u32_pair(off, 0), rel_buf, u32_pair(utf8_len, 0));
+            raw_store8(page + u32_pair(total, 0), 0);
+            utf8_len = total;
+        }
     }
     let wide = page + 8192;
     if ddf_wide_path(page, utf8_len, wide, 4096) == 0 {
@@ -400,7 +449,8 @@ fn fs_plat_read(fd: U32, out: Address, count: U32) -> I32 {
     let row = win_fs_row(fd);
     if raw_load32(row + 16) != 1 { return -6; }
     let handle = raw_load64(row + 0);
-    let cell = checked_context() + 96;
+    // Use checked_context() + 120 (disjoint from streams.dew integer scratch at +96..115).
+    let cell = checked_context() + 120;
     raw_store32(cell, 0);
     if win_read(handle, out, count, cell, 0) == 0 {
         if win_io_last_error() == 109 { return 0; }
@@ -417,7 +467,7 @@ fn fs_plat_write(fd: U32, input: Address, count: U32) -> I32 {
     if (raw_load32(row + 24) & 1) != 0 {
         let _ = win_seek(handle, 0, 0, 2); // FILE_END for O_APPEND
     }
-    let cell = checked_context() + 96;
+    let cell = checked_context() + 120;
     raw_store32(cell, 0);
     if win_write(handle, input, count, cell, 0) == 0 { return win_last_io_err(); }
     net_i32_from_bits(raw_load32(cell))
@@ -426,13 +476,25 @@ fn fs_plat_write(fd: U32, input: Address, count: U32) -> I32 {
 fn fs_plat_pread(fd: U32, out: Address, count: U32, file_offset: U64) -> I32 {
     if fd == 0 || fd >= 128 { return -6; }
     let row = win_fs_row(fd);
-    if raw_load32(row + 16) != 1 { return -6; }
+    win_fs_lock();
+    if raw_load32(row + 16) != 1 {
+        win_fs_unlock();
+        return -6;
+    }
     let handle = raw_load64(row + 0);
-    let cell = checked_context() + 96;
+    let cell = checked_context() + 120;
     raw_store64(cell, 0);
-    if win_seek(handle, 0, cell, 1) == 0 { return win_last_io_err(); }
+    if win_seek(handle, 0, cell, 1) == 0 {
+        let err = win_last_io_err();
+        win_fs_unlock();
+        return err;
+    }
     let saved = raw_load64(cell);
-    if win_seek(handle, file_offset, 0, 0) == 0 { return win_last_io_err(); }
+    if win_seek(handle, file_offset, 0, 0) == 0 {
+        let err = win_last_io_err();
+        win_fs_unlock();
+        return err;
+    }
     raw_store32(cell, 0);
     var res = 0i32;
     if win_read(handle, out, count, cell, 0) == 0 {
@@ -441,19 +503,32 @@ fn fs_plat_pread(fd: U32, out: Address, count: U32, file_offset: U64) -> I32 {
         res = net_i32_from_bits(raw_load32(cell));
     }
     let _ = win_seek(handle, saved, 0, 0);
+    win_fs_unlock();
     res
 }
 
 fn fs_plat_pwrite(fd: U32, input: Address, count: U32, file_offset: U64) -> I32 {
     if fd == 0 || fd >= 128 { return -6; }
     let row = win_fs_row(fd);
-    if raw_load32(row + 16) != 1 { return -6; }
+    win_fs_lock();
+    if raw_load32(row + 16) != 1 {
+        win_fs_unlock();
+        return -6;
+    }
     let handle = raw_load64(row + 0);
-    let cell = checked_context() + 96;
+    let cell = checked_context() + 120;
     raw_store64(cell, 0);
-    if win_seek(handle, 0, cell, 1) == 0 { return win_last_io_err(); }
+    if win_seek(handle, 0, cell, 1) == 0 {
+        let err = win_last_io_err();
+        win_fs_unlock();
+        return err;
+    }
     let saved = raw_load64(cell);
-    if win_seek(handle, file_offset, 0, 0) == 0 { return win_last_io_err(); }
+    if win_seek(handle, file_offset, 0, 0) == 0 {
+        let err = win_last_io_err();
+        win_fs_unlock();
+        return err;
+    }
     raw_store32(cell, 0);
     var res = 0i32;
     if win_write(handle, input, count, cell, 0) == 0 {
@@ -462,6 +537,7 @@ fn fs_plat_pwrite(fd: U32, input: Address, count: U32, file_offset: U64) -> I32 
         res = net_i32_from_bits(raw_load32(cell));
     }
     let _ = win_seek(handle, saved, 0, 0);
+    win_fs_unlock();
     res
 }
 
@@ -477,15 +553,29 @@ fn fs_plat_seek(fd: U32, file_offset: I64, whence: U32, out_pos: Address) -> I32
 fn fs_plat_set_len(fd: U32, new_size: U64) -> I32 {
     if fd == 0 || fd >= 128 { return -6; }
     let row = win_fs_row(fd);
-    if raw_load32(row + 16) != 1 { return -6; }
+    win_fs_lock();
+    if raw_load32(row + 16) != 1 {
+        win_fs_unlock();
+        return -6;
+    }
     let handle = raw_load64(row + 0);
-    let cell = checked_context() + 96;
-    if win_seek(handle, 0, cell, 1) == 0 { return win_last_io_err(); }
+    let cell = checked_context() + 120;
+    raw_store64(cell, 0);
+    if win_seek(handle, 0, cell, 1) == 0 {
+        let err = win_last_io_err();
+        win_fs_unlock();
+        return err;
+    }
     let saved = raw_load64(cell);
-    if win_seek(handle, new_size, 0, 0) == 0 { return win_last_io_err(); }
+    if win_seek(handle, new_size, 0, 0) == 0 {
+        let err = win_last_io_err();
+        win_fs_unlock();
+        return err;
+    }
     var res = 0i32;
     if win_io_set_eof(handle) == 0 { res = win_last_io_err(); }
     let _ = win_seek(handle, saved, 0, 0);
+    win_fs_unlock();
     res
 }
 
@@ -506,7 +596,12 @@ fn win_store_stat_fields(attrs: U32, size_hi: U32, size_lo: U32, mtime_ft: U64, 
         else { 420u32 }; // 0644
     let size = u32_pair(size_lo, size_hi);
     let unix_epoch_ft = 116444736000000000u64;
-    let mtime_ns = if mtime_ft >= unix_epoch_ft { (mtime_ft - unix_epoch_ft) * 100u64 } else { 0u64 };
+    let mtime_ns = if mtime_ft < unix_epoch_ft {
+        0u64
+    } else {
+        let delta = mtime_ft - unix_epoch_ft;
+        if delta > 184467440737095516u64 { 18446744073709551615u64 } else { delta * 100u64 }
+    };
     raw_store32(out_stat, kind);
     raw_store32(out_stat + 4, mode);
     raw_store64(out_stat + 8, size);
@@ -545,7 +640,7 @@ fn fs_plat_stat_path(dir_fd: U32, path: Address, path_len: U32, out_stat: Addres
         checked_release_scratch(page, 65536, 0);
         return -6;
     }
-    let info = out_stat + 64;
+    let info = page + 16384;
     memset(info, 0, 64);
     var rc = 0i32;
     if win_io_file_attrs_ex(wide, 0, info) == 0 {
@@ -623,7 +718,7 @@ fn fs_plat_readdir(row: Address, name_out: Address, out_kind: Address) -> I32 {
         if find_buf == 0 { return -8; }
         let dpage = raw_load64(wrow + 8);
         let dlen = raw_load32(wrow + 20);
-        if dpage == 0 || dlen == 0 || dlen >= 4090 {
+        if dpage == 0 || dlen == 0 || dlen >= 4093 {
             checked_release_scratch(find_buf, 65536, 0);
             return -6;
         }
@@ -700,7 +795,7 @@ fn fs_plat_stdio_read(fd: U32, out: Address, count: U32) -> I32 {
     if fd != 0 { return -6; }
     let handle = win_standard_handle(4294967286u32); // STD_INPUT_HANDLE (-10)
     if handle == 0 || handle == 18446744073709551615u64 { return -6; }
-    let cell = checked_context() + 96;
+    let cell = checked_context() + 120;
     raw_store32(cell, 0);
     if win_read(handle, out, count, cell, 0) == 0 {
         if win_io_last_error() == 109 { return 0; }
@@ -713,7 +808,7 @@ fn fs_plat_stdio_write(fd: U32, input: Address, count: U32) -> I32 {
     let std_id = if fd == 1 { 4294967285u32 } else if fd == 2 { 4294967284u32 } else { return -6; };
     let handle = win_standard_handle(std_id);
     if handle == 0 || handle == 18446744073709551615u64 { return -6; }
-    let cell = checked_context() + 96;
+    let cell = checked_context() + 120;
     raw_store32(cell, 0);
     if win_write(handle, input, count, cell, 0) == 0 { return win_last_io_err(); }
     net_i32_from_bits(raw_load32(cell))

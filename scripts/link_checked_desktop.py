@@ -74,10 +74,29 @@ def _desktop_runtime_object(args, work, runtime, arch, host, triple, defines, tr
     return runtime_obj
 
 
-def _artifact_needs_windows_net(artifact, machine):
+def _artifact_needs_windows_net(artifact, machine, extra_inputs=(), nm="llvm-nm"):
+    import subprocess
     from link_native import object_sections, undefined_symbols
-    parts = object_sections(artifact.read_bytes(), machine)
-    return any(sym.startswith(("ds_tcp_", "ds_net_", "ds_http_")) for sym in undefined_symbols(parts))
+    prefixes = ("ds_tcp_", "ds_net_", "ds_http_")
+    for path in (artifact, *extra_inputs):
+        blob = path.read_bytes()
+        if blob[:4] == b"\x7fELF":
+            parts = object_sections(blob, machine)
+            if any(sym.startswith(prefixes) for sym in undefined_symbols(parts)):
+                return True
+            continue
+        res = subprocess.run([nm, "--undefined-only", "--just-symbol-name", str(path)],
+                             capture_output=True, text=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                sym = line.strip()
+                if sym.startswith("__imp_"):
+                    sym = sym[6:]
+                elif sym.startswith("_"):
+                    sym = sym[1:]
+                if sym.startswith(prefixes):
+                    return True
+    return False
 
 
 def desktop_objects(args, work, arch, artifact, translate, *, tasks=False, windows_net=None):
@@ -222,7 +241,16 @@ def link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
     machine = 62 if arch == "x86_64" else 183
     debugger_host = getattr(args, "debugger_host", False)
     compiler_only = args.compiler_host and not debugger_host
-    windows_net = (host == "windows" and not compiler_only and _artifact_needs_windows_net(artifact, machine))
+    windows_net = (
+        host == "windows"
+        and not compiler_only
+        and _artifact_needs_windows_net(
+            artifact,
+            machine,
+            extra_inputs=(*providers, *foreign_objects),
+            nm=getattr(args, "nm", "llvm-nm"),
+        )
+    )
     sdk = macos_sdk(args.macos_sdk) if host == "macos" else None
     objects = desktop_objects(args, work, arch, artifact, translate, tasks=tasks, windows_net=windows_net)
     verify_providers(providers, (*objects, *foreign_objects), args)

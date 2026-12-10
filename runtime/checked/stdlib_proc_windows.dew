@@ -9,7 +9,22 @@ extern "dew.platform" {
     fn win_proc_create_process(app_w: Address, cmdline_w: Address, inherit_handles: U32, cwd_w: Address, startup_info: Address, proc_info: Address) -> U32 = "ddf_win_create_process";
     fn win_proc_exit_code(handle: U64, out_code: Address) -> U32 = "ddf_win_exit_code_proc";
     fn win_proc_peek_pipe(handle: U64, buf: Address, size: U32, read: Address, avail: Address, left: Address) -> U32 = "ddf_win_peek_named_pipe";
+    fn win_proc_set_last_error(code: U32) -> Unit = "ddf_win_set_last_error";
 }
+
+// Serialize inheritable handle creation + CreateProcessW + child-handle close across concurrent tasks.
+// Uses unused word +8 in reserved slot 0 of dd_win_fs_handles (independent of win_fs_lock at +0).
+#feature(tasks_enabled == "true")
+fn win_proc_spawn_lock() -> Unit { task_lock(win_fs_handles() + 8); }
+
+#feature(tasks_enabled != "true")
+fn win_proc_spawn_lock() -> Unit {}
+
+#feature(tasks_enabled == "true")
+fn win_proc_spawn_unlock() -> Unit { task_unlock(win_fs_handles() + 8); }
+
+#feature(tasks_enabled != "true")
+fn win_proc_spawn_unlock() -> Unit {}
 
 fn proc_cstr_len(ptr: Address) -> U32 {
     var n = 0u32;
@@ -54,17 +69,34 @@ export fn ds_env_get(name_ref: U64, output: U64) -> Bool {
     if stdlib_copy_path(name_slot, page, name_len) {
         let name_w = page + 4096;
         if ddf_wide_path(page, name_len, name_w, 4096) != 0 {
-            let val_w = page + 12288; // up to 16384 UTF-16 units = 32768 bytes
-            let got_w = win_proc_env_w(name_w, val_w, 16384u32);
+            // Fast path: 10240 UTF-16 units (20480 B) -> 32768 B UTF-8 (>= 10240 * 3, zero truncation).
+            let val_w = page + 12288;
+            win_proc_set_last_error(0u32);
+            let got_w = win_proc_env_w(name_w, val_w, 10240u32);
             if got_w == 0 {
-                // Empty value vs not found: ERROR_ENVVAR_NOT_FOUND = 203.
-                if win_io_last_error() != 203u32 { found = true; }
-            } else if got_w < 16384u32 {
-                let utf8_buf = page + 45056; // 20480 bytes
-                let utf8_len = win_utf16_to_utf8(val_w, got_w, utf8_buf, 20480u32);
+                // Empty value leaves LastError == 0; missing var sets ERROR_ENVVAR_NOT_FOUND (203).
+                if win_io_last_error() == 0u32 { found = true; }
+            } else if got_w < 10240u32 {
+                let utf8_buf = page + 32768;
+                let utf8_len = win_utf16_to_utf8(val_w, got_w, utf8_buf, 32768u32);
                 let out_slot = borrowed_slot(output);
                 stdlib_append_chunk(out_slot, utf8_buf, utf8_len);
                 found = true;
+            } else if got_w <= 32768u32 {
+                // Large env var (up to Windows' 32767 WCHAR max): 65536 B UTF-16 + 131072 B UTF-8 (>= 32768 * 3).
+                let big = checked_take_scratch(196608);
+                if big != 0 {
+                    win_proc_set_last_error(0u32);
+                    let got2 = win_proc_env_w(name_w, big, 32768u32);
+                    if got2 > 0 && got2 < 32768u32 {
+                        let utf8_buf = big + 65536;
+                        let utf8_len = win_utf16_to_utf8(big, got2, utf8_buf, 131072u32);
+                        let out_slot = borrowed_slot(output);
+                        stdlib_append_chunk(out_slot, utf8_buf, utf8_len);
+                        found = true;
+                    }
+                    checked_release_scratch(big, 196608, 0);
+                }
             }
         }
     }
@@ -76,11 +108,12 @@ export fn ds_env_cwd(output: U64) -> Bool {
     let page = checked_take_scratch(65536);
     if page == 0 { return false; }
     let cwd_w = page;
-    let units = win_proc_cwd_w(16384u32, cwd_w);
+    // 10240 UTF-16 units (20480 B) -> 45056 B UTF-8 (>= 10240 * 3, zero truncation).
+    let units = win_proc_cwd_w(10240u32, cwd_w);
     var ok = false;
-    if units > 0 && units < 16384u32 {
-        let utf8_buf = page + 32768;
-        let len = win_utf16_to_utf8(cwd_w, units, utf8_buf, 32768u32);
+    if units > 0 && units < 10240u32 {
+        let utf8_buf = page + 20480;
+        let len = win_utf16_to_utf8(cwd_w, units, utf8_buf, 45056u32);
         let out_slot = borrowed_slot(output);
         stdlib_append_chunk(out_slot, utf8_buf, len);
         ok = true;
@@ -425,6 +458,7 @@ export fn ds_proc_run(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, io_p
 
                 var io_ok = true;
                 var custom_io = false;
+                win_proc_spawn_lock();
                 if l0 != 0 {
                     h_in = win_proc_open_redir(p0, l0, false, sa, tmp_w);
                     if h_in == 18446744073709551615u64 { io_ok = false; } else { own_in = true; custom_io = true; }
@@ -464,12 +498,15 @@ export fn ds_proc_run(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, io_p
                         raw_store64(si + 96, if own_err { h_err } else { win_standard_handle(4294967284u32) });
                     }
                     let t0 = ds_monotonic_nanos();
-                    let created = win_proc_create_process(app_w, cmd_w, 1u32, cwd_w_ptr, si, pi);
+                    let inherit = if custom_io { 1u32 } else { 0u32 };
+                    let created = win_proc_create_process(app_w, cmd_w, inherit, cwd_w_ptr, si, pi);
+                    let spawn_err = if created == 0 { win_last_io_err() } else { 0 };
                     if own_in { let _ = win_close(h_in); own_in = false; }
                     if own_out { let _ = win_close(h_out); own_out = false; }
                     if own_err { let _ = win_close(h_err); own_err = false; }
+                    win_proc_spawn_unlock();
                     if created == 0 {
-                        rc = win_last_io_err();
+                        rc = spawn_err;
                     } else {
                         let hproc = raw_load64(pi + 0);
                         let hthread = raw_load64(pi + 8);
@@ -486,6 +523,10 @@ export fn ds_proc_run(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, io_p
                         rc = 0;
                     }
                 } else {
+                    if own_in { let _ = win_close(h_in); own_in = false; }
+                    if own_out { let _ = win_close(h_out); own_out = false; }
+                    if own_err { let _ = win_close(h_err); own_err = false; }
+                    win_proc_spawn_unlock();
                     rc = -1;
                 }
             }
@@ -536,6 +577,7 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
 
                 let pipes = page + 176160; // out_r (+0), out_w (+8), err_r (+16), err_w (+24)
                 memset(pipes, 0, 32);
+                win_proc_spawn_lock();
                 let ok1 = win_proc_create_pipe(pipes + 0, pipes + 8, sa, 0u32) != 0;
                 let ok2 = if ok1 { win_proc_create_pipe(pipes + 16, pipes + 24, sa, 0u32) != 0 } else { false };
                 if ok1 && ok2 {
@@ -559,12 +601,14 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
 
                     let t0 = ds_monotonic_nanos();
                     let created = win_proc_create_process(app_w, cmd_w, 1u32, cwd_w_ptr, si, pi);
+                    let spawn_err = if created == 0 { win_last_io_err() } else { 0 };
                     let _ = win_close(out_w);
                     let _ = win_close(err_w);
+                    win_proc_spawn_unlock();
                     if created == 0 {
                         let _ = win_close(out_r);
                         let _ = win_close(err_r);
-                        rc = win_last_io_err();
+                        rc = spawn_err;
                     } else {
                         let hproc = raw_load64(pi + 0);
                         let hthread = raw_load64(pi + 8);
@@ -633,27 +677,9 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
                                 }
                             }
                             if !activity && (out_open || err_open) {
-                                // Sleep up to 1 ms or wake immediately when the child exits.
-                                let w = win_wait(hproc, 1u32);
-                                if w == 0 {
-                                    // Child exited; drain one more time on next loop, and if pipes still report 0
-                                    // bytes while open (e.g. inherited by grandchild or broken), PeekNamedPipe will
-                                    // detect ERROR_BROKEN_PIPE once the write end closes.
-                                    var still_data = false;
-                                    if out_open {
-                                        raw_store32(avail_cell, 0);
-                                        if win_proc_peek_pipe(out_r, 0, 0, 0, avail_cell, 0) != 0 && raw_load32(avail_cell) > 0 {
-                                            still_data = true;
-                                        }
-                                    }
-                                    if err_open {
-                                        raw_store32(avail_cell, 0);
-                                        if win_proc_peek_pipe(err_r, 0, 0, 0, avail_cell, 0) != 0 && raw_load32(avail_cell) > 0 {
-                                            still_data = true;
-                                        }
-                                    }
-                                    if !still_data { break; }
-                                }
+                                // Sleep up to 1 ms or wake when the child exits; keep draining until
+                                // PeekNamedPipe reports ERROR_BROKEN_PIPE / EOF on both pipes.
+                                let _ = win_wait(hproc, 1u32);
                             }
                         }
                         if out_open { let _ = win_close(out_r); }
@@ -674,6 +700,7 @@ export fn ds_proc_capture(program_ref: U64, packed_argv_ref: U64, cwd_ref: U64, 
                         let _ = win_close(raw_load64(pipes + 0));
                         let _ = win_close(raw_load64(pipes + 8));
                     }
+                    win_proc_spawn_unlock();
                     rc = -8;
                 }
             }

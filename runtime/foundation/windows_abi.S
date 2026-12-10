@@ -303,6 +303,7 @@ win notify_condition, WakeAllConditionVariable
 
 #ifdef DEW_CHECKED_RUNTIME
 win last_error, GetLastError
+win set_last_error, SetLastError
 win set_eof, SetEndOfFile
 win flush_file, FlushFileBuffers
 win file_info_handle, GetFileInformationByHandle
