@@ -72,6 +72,7 @@ MUTATION_ENTRIES = (
     "ds_slotmap_init", "ds_slotmap_insert", "ds_slotmap_set", "ds_slotmap_remove", "ds_slotmap_clear",
     "ds_sort_u8", "ds_sort_u32", "ds_sort_i32", "ds_sort_u64", "ds_sort_i64",
     "ds_nth_u64", "ds_nth_i64", "ds_dedup_u64", "ds_dedup_u32",
+    "dd_push_words", "dd_set_words", "dd_get_words",
 )
 
 

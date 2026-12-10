@@ -39,9 +39,7 @@ __wrap_\name:
     bne t1, t2, \slow
     context \slow
     srli t1, a0, 32
-    andi t2, t1, 127
-    li t3, 80
-    bgeu t2, t3, \slow
+    andi t2, t1, 255
     slli t2, t2, 5
     addi t0, t0, 512
     add t0, t0, t2

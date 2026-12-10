@@ -37,9 +37,7 @@ __wrap_\name:
     mov %rdi, %rax
     shr $32, %rax
     mov %eax, %r11d
-    and $127, %r11d
-    cmp $80, %r11d
-    jae \slow
+    and $255, %r11d
     shl $5, %r11d
     lea 512(%r10,%r11), %r10
     not %eax

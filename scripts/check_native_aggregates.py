@@ -47,9 +47,9 @@ def serial_fixture_storage(client, context, handle, size):
         index = handle & ((1 << 31) - 1)
         if not index < arena <= 256:
             raise AssertionError("aggregate fixture has an invalid arena index")
-        slot = context + 3072 + index * 32
+        slot = context + 8704 + index * 32
     else:
-        if not 0 <= handle < scratch <= 80:
+        if not 0 <= handle < scratch <= 256:
             raise AssertionError("aggregate fixture has an invalid scratch index")
         slot = context + 512 + handle * 32
     length, _, _, capacity, pointer, _ = struct.unpack("<IIIIQQ", memory(client, slot, 32))
