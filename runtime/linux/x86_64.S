@@ -283,4 +283,5 @@ dd_os_memmove:
 .balign 8
 .Lmain_tls:
     .quad .Lmain_tls
+    .quad 0
 .section .note.GNU-stack,"",@progbits

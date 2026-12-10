@@ -19,7 +19,8 @@ REGISTER_HOST = "scripts/native_register_host.c"
 
 
 def compiler_hot_paths(args, target, tasks):
-    return (args.compiler_host and target in ("x86_64", "riscv64") and not tasks
+    return (args.compiler_host
+            and (target == "x86_64" or (target == "riscv64" and not tasks))
             and not getattr(args, "native_debug_inspect", False))
 
 

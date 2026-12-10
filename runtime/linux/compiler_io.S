@@ -96,4 +96,11 @@ dd_compiler_read_at:
 #else
 #error Unsupported compiler I/O architecture
 #endif
+.section .rodata
+.balign 8
+.weak dw_emit_parallel_worker
+.globl dd_par_worker_slot
+.hidden dd_par_worker_slot
+dd_par_worker_slot:
+    .quad dw_emit_parallel_worker
 .section .note.GNU-stack,"",%progbits

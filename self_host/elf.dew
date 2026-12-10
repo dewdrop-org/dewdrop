@@ -1,3 +1,19 @@
+extern "rt" {
+    fn par_emit_workers() -> U32 = "ds_compiler_par_workers";
+    fn par_run(nw: U32) -> U32 = "ds_compiler_par_run";
+    fn par_emit_begin(module: Words, jobs: Words, target: U32, workers: U32) -> U32 = "ds_compiler_par_begin";
+    fn par_borrow_module(dummy: Words) -> U32 = "ds_compiler_par_borrow_module";
+    fn par_release_module(dummy: Words) -> U32 = "ds_compiler_par_release_module";
+    fn par_next_job() -> U32 = "ds_compiler_par_next_job";
+    fn par_job_row(j: U32) -> U32 = "ds_compiler_par_job_row";
+    fn par_target() -> U32 = "ds_compiler_par_target";
+    fn par_append_words(dst: Words, src: Words) -> U32 = "ds_compiler_par_append_words";
+    fn par_record_job(j: U32, wid_c_off: U64, c_len_f_off: U64, f_len_pref: U64, avail: U32) -> U32 = "ds_compiler_par_record_job";
+    fn par_handover(wid: U32, code_all: Words, fix_all: Words) -> U32 = "ds_compiler_par_handover";
+    fn par_load_job(j: U32, out_code: Words, out_fixups: Words) -> U64 = "ds_compiler_par_load_job";
+    fn par_emit_end() -> U32 = "ds_compiler_par_end";
+}
+
 fn emit_little(word: U32, count: U32) -> U32 { artifact_chunk(u32_pair(word, 0), count) }
 
 fn zero_bytes(count: U32) -> U32 {
@@ -799,7 +815,7 @@ fn encode_native_into(module: Words, row_target: U64, fixups: Words, scratch_tap
         reset_words(scratch_tape, 0);
         let loaded = load_body_extent(module, packed, scratch_tape);
         available = u32_high(loaded) - packed;
-        module[row + 16] = available * 4;
+        if module[row + 16] != available * 4 { module[row + 16] = available * 4; }
         prefix = encode_native(code, scratch_tape, u32_low(loaded), fixups, row, module);
         if tp { trace_phase(PHASE_FN_STOP_BIT | (scratch_tape.length & 1073741823u32)); }
     } else {
@@ -811,7 +827,7 @@ fn encode_native_into(module: Words, row_target: U64, fixups: Words, scratch_tap
         let tape = &nodes;
         let loaded = load_body_extent(module, packed, tape);
         available = u32_high(loaded) - packed;
-        module[row + 16] = available * 4;
+        if module[row + 16] != available * 4 { module[row + 16] = available * 4; }
         prefix = encode_native(code, tape, u32_low(loaded), fixups, row, module);
         if tp { trace_phase(PHASE_FN_STOP_BIT | (tape.length & 1073741823u32)); }
     }
@@ -860,6 +876,114 @@ fn emit_native_body(module: Words, row_target: U64, overflow: Words, fixups: Wor
     let err = commit_native_body(module, u32_pair(row, first_fixup), overflow, spans, code, pa);
     if err != 0 { return err; }
     module[row + 13] = fixups.length;
+    0
+}
+
+fn par_job_weight(module: Words, row: U32) -> U32 {
+    module[module[row + 11] + 1]
+}
+
+fn par_sift_down(module: Words, rows: Words, ords: Words, start: U32, limit: U32) -> Unit {
+    var root = start;
+    while root * 2 + 1 < limit {
+        var child = root * 2 + 1;
+        let right = child + 1;
+        if right < limit {
+            let wc = par_job_weight(module, rows[child]);
+            let wr = par_job_weight(module, rows[right]);
+            if wr < wc || (wr == wc && ords[right] > ords[child]) {
+                child = right;
+            }
+        }
+        let wroot = par_job_weight(module, rows[root]);
+        let wch = par_job_weight(module, rows[child]);
+        if wch < wroot || (wch == wroot && ords[child] > ords[root]) {
+            let tr = rows[root]; rows[root] = rows[child]; rows[child] = tr;
+            let to = ords[root]; ords[root] = ords[child]; ords[child] = to;
+            root = child;
+        } else {
+            return;
+        }
+    }
+}
+
+// Sort parallel emit jobs by uncompressed tape word count descending (LPT).
+fn sort_par_jobs(module: Words, rows: Words, ords: Words) -> Unit {
+    let n = rows.length;
+    if n < 2 { return; }
+    var i = n / 2;
+    while i > 0 {
+        i = i - 1;
+        par_sift_down(module, rows, ords, i, n);
+    }
+    var end = n;
+    while end > 1 {
+        end = end - 1;
+        let tr = rows[0]; rows[0] = rows[end]; rows[end] = tr;
+        let to = ords[0]; ords[0] = ords[end]; ords[end] = to;
+        par_sift_down(module, rows, ords, 0, end);
+    }
+}
+
+fn emit_par_large_job(module: Words, j_wid: U64, row_target: U64, code_all: Words, fix_all: Words, scratch_tape: Words) -> Unit {
+    let j = u32_low(j_wid);
+    let wid = u32_high(j_wid);
+    let target = u32_high(row_target);
+    let first_fix = fix_all.length;
+    let large_code_buf: Array<U32> = [0, target];
+    let large_code = &large_code_buf;
+    let pa = encode_native_into(module, row_target, fix_all, scratch_tape, large_code);
+    let c_off = par_append_words(code_all, large_code);
+    let c_len = large_code.length;
+    let f_len = fix_all.length - first_fix;
+    let _ = par_record_job(j, u32_pair(wid, c_off), u32_pair(c_len, first_fix), u32_pair(f_len, u32_low(pa)), u32_high(pa));
+}
+
+pub fn emit_parallel_worker(wid: U32) -> U32 {
+    let mod_dummy: Array<U32> = [];
+    let module = &mod_dummy;
+    if par_borrow_module(module) == 0 { return 1u32; }
+    let target = par_target();
+    let code_all_buf: Array<U32> = [];
+    let fix_all_buf: Array<U32> = [];
+    let scratch_code_buf: Array<U32> = [0, target];
+    let scratch_tape_buf: Array<U32> = [];
+    let code_all = &code_all_buf;
+    let fix_all = &fix_all_buf;
+    let scratch_code = &scratch_code_buf;
+    let scratch_tape = &scratch_tape_buf;
+    while true {
+        let j = par_next_job();
+        if j == U32_MAX { break; }
+        let row = par_job_row(j);
+        let packed = module[row + 11];
+        if module[packed + 1] < ELF_LARGE_BODY_WORDS {
+            let first_fix = fix_all.length;
+            reset_words(scratch_code, 2);
+            scratch_code[0] = 0;
+            scratch_code[1] = target;
+            let pa = encode_native_into(module, u32_pair(row, target), fix_all, scratch_tape, scratch_code);
+            let c_off = par_append_words(code_all, scratch_code);
+            let c_len = scratch_code.length;
+            let f_len = fix_all.length - first_fix;
+            let _ = par_record_job(j, u32_pair(wid, c_off), u32_pair(c_len, first_fix), u32_pair(f_len, u32_low(pa)), u32_high(pa));
+        } else {
+            emit_par_large_job(module, u32_pair(j, wid), u32_pair(row, target), code_all, fix_all, scratch_tape);
+        }
+    }
+    let _ = par_handover(wid, code_all, fix_all);
+    let _ = par_release_module(module);
+    0u32
+}
+
+fn commit_par_job(module: Words, row_job: U64, overflow: Words, patches: Words, spans: Words, code: Words) -> U32 {
+    let row = u32_low(row_job);
+    let job = u32_high(row_job);
+    let first_fixup = patches.length;
+    let pa = par_load_job(job, code, patches);
+    let err = commit_native_body(module, u32_pair(row, first_fixup), overflow, spans, code, pa);
+    if err != 0 { return err; }
+    module[row + 13] = patches.length;
     0
 }
 
@@ -1525,7 +1649,13 @@ fn emit_elf_locality(overflow: Words, fixups: Words, module: Words, routines: Wo
 const ELF_HUGE_BODY_WORDS: U32 = 32768
 const ELF_LARGE_BODY_WORDS: U32 = 4096
 
+fn par_task_anchor(v: U32) -> U32 { v }
+
 fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
+    if target == 0 {
+        let t = spawn par_task_anchor(0u32);
+        let _ = join t;
+    }
     let overflow: Array<U32> = [];
     let patches: Array<U32> = [];
     let spans: Array<U32> = [];
@@ -1575,14 +1705,75 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
     let align_loops = target == 1 && (module[module_info(module) + 43] & 8) != 0;
     let scratch_buf: Array<U32> = [];
     let scratch_tape = &scratch_buf;
+    let scratch_code_buf: Array<U32> = [0, target];
+    let scratch_code = &scratch_code_buf;
+    let job_of_ordinal: Array<U32> = [];
+    var par_active = false;
+    let max_workers = par_emit_workers();
+    if !debugging && !align_loops && !time_passes_detail(module) && (module[module_info(module) + 43] & 3) == 0 && max_workers > 1 {
+        let job_rows: Array<U32> = [];
+        let job_ords: Array<U32> = [];
+        var total_words = 0u32;
+        var oi = 0u32;
+        while oi < end {
+            let r = routines[oi];
+            if module[r + 3] < 2 && (module[r + 14] & 1) != 0 {
+                let packed = module[r + 11];
+                if packed != 0 {
+                    job_rows.push(r);
+                    job_ords.push(oi);
+                    let w = module[packed + 1];
+                    total_words = if w > U32_MAX - total_words { U32_MAX } else { total_words + w };
+                }
+            }
+            oi = oi + 1;
+        }
+        if job_rows.length >= 2 && total_words >= 3000 {
+            var nw = max_workers;
+            if job_rows.length < nw { nw = job_rows.length; }
+            let by_work = total_words / 1500;
+            if by_work < nw { nw = if by_work < 2 { 2u32 } else { by_work }; }
+            // Precompute the two read-mostly module fields before workers borrow `module`.
+            oi = 0u32;
+            while oi < end {
+                let r = routines[oi];
+                let _ = native_non_resizing_callee(module, r);
+                let _ = native_non_shrinking_callee(module, r);
+                oi = oi + 1;
+            }
+            var ji = 0u32;
+            while ji < job_rows.length {
+                let r = job_rows[ji];
+                let packed = module[r + 11];
+                let avail = 3u32 + ((module[packed + 2] + 3u32) >> 2);
+                module[r + 16] = avail << 2;
+                ji = ji + 1;
+            }
+            sort_par_jobs(module, &job_rows, &job_ords);
+            let _ = append_zero_words(&job_of_ordinal, end);
+            ji = 0u32;
+            while ji < job_ords.length {
+                job_of_ordinal[job_ords[ji]] = ji + 1;
+                ji = ji + 1;
+            }
+            if par_emit_begin(module, &job_rows, target, nw) != 0 {
+                let _ = par_run(nw);
+                par_active = true;
+            }
+        }
+    }
     // Loop padding needs the final offset inside the text section.
     while ordinal < end && !debugging && !align_loops {
         let row = routines[ordinal];
         if module[row + 3] < 2 && (module[row + 14] & 1) != 0 {
             let packed = module[row + 11];
             if packed != 0 && module[packed + 1] >= ELF_HUGE_BODY_WORDS {
-                let err = emit_native_body(module, u32_pair(row, target), &overflow, &patches, &spans, scratch_tape);
-                if err != 0 { return err; }
+                let err = if par_active && job_of_ordinal[ordinal] != 0 {
+                    commit_par_job(module, u32_pair(row, job_of_ordinal[ordinal] - 1), &overflow, &patches, &spans, scratch_code)
+                } else {
+                    emit_native_body(module, u32_pair(row, target), &overflow, &patches, &spans, scratch_tape)
+                };
+                if err != 0 { if par_active { let _ = par_emit_end(); } return err; }
             }
         }
         ordinal = ordinal + 1;
@@ -1593,14 +1784,16 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
         if module[row + 3] < 2 && (module[row + 14] & 1) != 0 {
             let packed = module[row + 11];
             if packed != 0 && module[packed + 1] >= ELF_LARGE_BODY_WORDS {
-                let err = emit_native_body(module, u32_pair(row, target), &overflow, &patches, &spans, scratch_tape);
-                if err != 0 { return err; }
+                let err = if par_active && job_of_ordinal[ordinal] != 0 {
+                    commit_par_job(module, u32_pair(row, job_of_ordinal[ordinal] - 1), &overflow, &patches, &spans, scratch_code)
+                } else {
+                    emit_native_body(module, u32_pair(row, target), &overflow, &patches, &spans, scratch_tape)
+                };
+                if err != 0 { if par_active { let _ = par_emit_end(); } return err; }
             }
         }
         ordinal = ordinal + 1;
     }
-    let scratch_code_buf: Array<U32> = [0, target];
-    let scratch_code = &scratch_code_buf;
     if group_count != 0 && !debugging {
         let extents: Array<U32> = [];
         var g = 0u32;
@@ -1614,27 +1807,31 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
                 if align_loops { module[module_info(module) + 26] = extent; }
                 if (module[row + 14] & 1) == 0 || module[row + 11] != 0 {
                     let packed = module[row + 11];
-                    if (module[row + 14] & 1) == 0 || module[packed + 1] < ELF_LARGE_BODY_WORDS {
+                    if par_active && (module[row + 14] & 1) != 0 && job_of_ordinal[ordinal] != 0 {
+                        let err = commit_par_job(module, u32_pair(row, job_of_ordinal[ordinal] - 1), &overflow, &patches, &spans, scratch_code);
+                        if err != 0 { let _ = par_emit_end(); return err; }
+                    } else if (module[row + 14] & 1) == 0 || module[packed + 1] < ELF_LARGE_BODY_WORDS {
                         let first_fixup = patches.length;
                         reset_words(scratch_code, 2);
                         scratch_code[0] = 0;
                         scratch_code[1] = target;
                         let pa = encode_native_into(module, u32_pair(row, target), &patches, scratch_tape, scratch_code);
                         let err = commit_native_body(module, u32_pair(row, first_fixup), &overflow, &spans, scratch_code, pa);
-                        if err != 0 { return err; }
+                        if err != 0 { if par_active { let _ = par_emit_end(); } return err; }
                         module[row + 13] = patches.length;
                     } else {
                         let err = emit_native_body(module, u32_pair(row, target), &overflow, &patches, &spans, scratch_tape);
-                        if err != 0 { return err; }
+                        if err != 0 { if par_active { let _ = par_emit_end(); } return err; }
                     }
                 }
                 module[row + 11] = extent;
                 let count = module[row + 17];
-                if count > 2147483647u32 - extent { return 1; }
+                if count > 2147483647u32 - extent { if par_active { let _ = par_emit_end(); } return 1; }
                 extents[grp] = extent + count;
             }
             ordinal = ordinal + 1;
         }
+        if par_active { let _ = par_emit_end(); }
         return emit_elf_locality(&overflow, &patches, module, routines, &group_tokens, &index_groups);
     }
     var extent = 0u32;
@@ -1645,26 +1842,30 @@ fn emit_native(module: Words, target: U32, routines: Words) -> U32 {
             if debugging || align_loops { module[module_info(module) + 26] = extent; }
             if (module[row + 14] & 1) == 0 || module[row + 11] != 0 {
                 let packed = module[row + 11];
-                if (module[row + 14] & 1) == 0 || module[packed + 1] < ELF_LARGE_BODY_WORDS {
+                if par_active && (module[row + 14] & 1) != 0 && job_of_ordinal[ordinal] != 0 {
+                    let err = commit_par_job(module, u32_pair(row, job_of_ordinal[ordinal] - 1), &overflow, &patches, &spans, scratch_code);
+                    if err != 0 { let _ = par_emit_end(); return err; }
+                } else if (module[row + 14] & 1) == 0 || module[packed + 1] < ELF_LARGE_BODY_WORDS {
                     let first_fixup = patches.length;
                     reset_words(scratch_code, 2);
                     scratch_code[0] = 0;
                     scratch_code[1] = target;
                     let pa = encode_native_into(module, u32_pair(row, target), &patches, scratch_tape, scratch_code);
                     let err = commit_native_body(module, u32_pair(row, first_fixup), &overflow, &spans, scratch_code, pa);
-                    if err != 0 { return err; }
+                    if err != 0 { if par_active { let _ = par_emit_end(); } return err; }
                     module[row + 13] = patches.length;
                 } else {
                     let err = emit_native_body(module, u32_pair(row, target), &overflow, &patches, &spans, scratch_tape);
-                    if err != 0 { return err; }
+                    if err != 0 { if par_active { let _ = par_emit_end(); } return err; }
                 }
             }
             module[row + 11] = extent;
             let count = module[row + 17];
-            if count > 2147483647u32 - extent { return 1; }
+            if count > 2147483647u32 - extent { if par_active { let _ = par_emit_end(); } return 1; }
             extent = extent + count;
         }
         ordinal = ordinal + 1;
     }
+    if par_active { let _ = par_emit_end(); }
     emit_elf(&overflow, &patches, module, routines, u32_pair(extent, target))
 }
