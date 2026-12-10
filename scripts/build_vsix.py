@@ -219,6 +219,7 @@ def build_vsix(
                 "extension/README.md",
                 "extension/extension.js",
                 "extension/server/lsp.mjs",
+                "extension/server/dew-metadata.mjs",
                 *(f"extension/server/{w}" for w in WASM_ARTIFACTS),
             }
             if icon_rel:

@@ -188,7 +188,7 @@ def add_formatter(archive: ArchiveWriter, args, compiler: Path, work: Path) -> N
         extra = bundle / name
         if extra.exists():
             archive.add_bytes(f"{server}/{name}", extra.read_bytes(), 0o644)
-    for name in ("lsp.mjs", "fmt-cli.mjs", "dewdrop-wasm.mjs"):
+    for name in ("lsp.mjs", "dew-metadata.mjs", "fmt-cli.mjs", "dewdrop-wasm.mjs"):
         src_file = ROOT / server / name
         if src_file.exists():
             archive.add_bytes(f"{server}/{name}", src_file.read_bytes(), 0o644)
