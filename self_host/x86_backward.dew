@@ -1421,17 +1421,26 @@ fn bw_emit_scalar_misc(bcode: Words, ins: Words, st: Words, spilled: Words, tape
         let wide = op >= 134;
         let scalar = if op == 17 { 118u32 } else if wide { op - 18 } else { op };
         if tape[right] == OP_CONST {
-            let lfwd_s = native_forwarded(tape, left);
-            let use_fwd_s = lfwd_s && left == st[BW_ST_FWD_OK] && dreg != X86_REG_RAX;
-            let lreg = if use_fwd_s { dreg } else if lfwd_s { X86_REG_RAX } else {
-                bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(left, keep_l | (dreg << 1)))
+            let is_hi_shr = op == OP_I32_SHR_U && (aux_m & 128) != 0;
+            let sh_left = if is_hi_shr { unalias(tape, tape[left + 1]) } else { left };
+            let sh_wide = if is_hi_shr { true } else { wide };
+            let lfwd_s = native_forwarded(tape, sh_left);
+            let use_fwd_s = lfwd_s && sh_left == st[BW_ST_FWD_OK] && dreg != X86_REG_RAX;
+            var lreg = if use_fwd_s { dreg } else if lfwd_s { X86_REG_RAX } else {
+                bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(sh_left, keep_l | (dreg << 1)))
             };
+            if is_hi_shr && lreg >= X86_REG_NONE {
+                bw_mark_val_spilled(bcode, tape, spilled, sh_left);
+                let _ = native_read(ins, tape, sh_left, dreg);
+                lreg = dreg;
+            }
             if lreg < X86_REG_NONE {
-                if use_fwd_s { st[BW_ST_FWD_ROW] = left; st[BW_ST_FWD_REG] = dreg; }
+                if use_fwd_s { st[BW_ST_FWD_ROW] = sh_left; st[BW_ST_FWD_REG] = dreg; }
                 let grp = if scalar == 116 { 4u32 } else if scalar == 117 { 7u32 } else { 5u32 };
-                let sh_amt = u32_low(constant_bits_at(tape, right)) & (if wide { 63u32 } else { 31u32 });
-                if dreg != lreg || (!wide && sh_amt == 0) { let _ = x86_move(ins, dreg, lreg, wide); }
-                let _ = x86_shift_reg_imm(ins, grp, sh_amt, wide, dreg);
+                let sh_amt = if is_hi_shr { 32u32 + (u32_low(constant_bits_at(tape, right)) & 31u32) }
+                    else { u32_low(constant_bits_at(tape, right)) & (if wide { 63u32 } else { 31u32 }) };
+                if dreg != lreg || (!sh_wide && sh_amt == 0) { let _ = x86_move(ins, dreg, lreg, sh_wide); }
+                let _ = x86_shift_reg_imm(ins, grp, sh_amt, sh_wide, dreg);
                 return true;
             }
         }
@@ -1525,6 +1534,48 @@ fn bw_emit_scalar_misc(bcode: Words, ins: Words, st: Words, spilled: Words, tape
     }
     // Integer comparisons (70..79, 81..90).
     if (op >= 70 && op <= 79) || (op >= 81 && op <= 90) {
+        let aux_c = hi >> 8;
+        if (aux_c & 1) != 0 && (op == 70 || op == 71 || op == 81 || op == 82) {
+            // BMI1 fused `(a & b) == a` / `!= a` -> `andn tmp, b, a; sete/setne dreg`
+            let wide_a = op >= 81;
+            let tside_a = (aux_c >> 1) & 1;
+            let bside_a = (aux_c >> 2) & 1;
+            let t_and = unalias(tape, tape[row + (if tside_a == 0 { 1u32 } else { 2u32 })]);
+            let a_op = unalias(tape, tape[row + (if tside_a == 0 { 2u32 } else { 1u32 })]);
+            let b_op = unalias(tape, tape[t_and + (if bside_a == 0 { 1u32 } else { 2u32 })]);
+            let ka = keep_l;
+            let kb = keep_r;
+            var breg = bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(b_op, kb | (X86_REG_NONE << 1)));
+            let bavoid = ((if breg < X86_REG_NONE { 1u32 << breg } else { 0u32 }) | 1u32) << 6;
+            var areg = bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(a_op, ka | (X86_REG_NONE << 1) | bavoid));
+            if breg >= X86_REG_NONE {
+                let dst_b = if areg == X86_REG_RAX { X86_REG_RDX } else { X86_REG_RAX };
+                bw_mark_val_spilled(bcode, tape, spilled, b_op);
+                let _ = native_read(ins, tape, b_op, dst_b);
+                breg = dst_b;
+            }
+            let cond_a = if op == 70 || op == 81 { 148u32 } else { 149u32 };
+            if areg >= X86_REG_NONE {
+                let ahome = x86_home_of(tape, a_op);
+                if ahome != 0 && ahome - 1 < HOME_GP_TAG && x86_home_reg(bcode, ahome - 1) >= X86_REG_NONE {
+                    bw_mark_val_spilled(bcode, tape, spilled, a_op);
+                    let pre_z = dreg != breg && dreg != X86_REG_RAX;
+                    if pre_z { let _ = x86_alu_rr(ins, OP_I32_XOR, false, dreg, dreg); }
+                    let _ = x86_andn_rrm(ins, wide_a, X86_REG_RAX, breg, ahome - 1);
+                    let _ = x86_set_bool_reg(ins, dreg, cond_a, pre_z);
+                    return true;
+                }
+                let dst_a = if breg == X86_REG_RDX { X86_REG_RAX } else { X86_REG_RDX };
+                bw_mark_val_spilled(bcode, tape, spilled, a_op);
+                let _ = native_read(ins, tape, a_op, dst_a);
+                areg = dst_a;
+            }
+            let pre_z = dreg != breg && dreg != areg && dreg != X86_REG_RAX;
+            if pre_z { let _ = x86_alu_rr(ins, OP_I32_XOR, false, dreg, dreg); }
+            let _ = x86_andn_rrr(ins, wide_a, X86_REG_RAX, breg, areg);
+            let _ = x86_set_bool_reg(ins, dreg, cond_a, pre_z);
+            return true;
+        }
         var cop = op;
         var left = unalias(tape, tape[row + 1]);
         var right = unalias(tape, tape[row + 2]);
