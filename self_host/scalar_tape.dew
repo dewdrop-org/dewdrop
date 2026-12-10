@@ -1867,6 +1867,274 @@ fn propagate_tape_facts(tape: Words) -> U32 {
     folded_branch | rewrote_any
 }
 
+fn mask_cmp_info(tape: Words, row: U32) -> U64 {
+    if row < 7 || row >= tape.length { return 0u64; }
+    let op = tape[row];
+    if op != OP_I32_EQ && op != OP_I32_NE && op != OP_I64_EQ && op != OP_I64_NE { return 0u64; }
+    let is_wide_c = op == OP_I64_EQ || op == OP_I64_NE;
+    let is_eq_c = op == OP_I32_EQ || op == OP_I64_EQ;
+    let flags_base = (if is_wide_c { 1u32 } else { 0u32 }) | (if is_eq_c { 2u32 } else { 0u32 });
+    let lv = unalias(tape, tape[row + 1]);
+    let rv = unalias(tape, tape[row + 2]);
+    if lv < 7 || rv < 7 { return 0u64; }
+    var vnode = 0u32;
+    var znode = 0u32;
+    if tape[rv] == OP_CONST && constant_bits_at(tape, rv) == 0u64 {
+        vnode = lv; znode = rv;
+    } else if tape[lv] == OP_CONST && constant_bits_at(tape, lv) == 0u64 {
+        vnode = rv; znode = lv;
+    }
+    if vnode != 0 {
+        if tape[vnode] == OP_CONST { return 0u64; }
+        let vty = tape[vnode + 6];
+        if !integer_type(vty) || narrow_int_type(vty) || is_wide(vty) != is_wide_c { return 0u64; }
+        return u32_pair(vnode, flags_base | (znode << 4));
+    }
+    let and_op = if is_wide_c { OP_I64_AND } else { OP_I32_AND };
+    var anode = 0u32;
+    if tape[lv] == and_op && (unalias(tape, tape[lv + 1]) == rv || unalias(tape, tape[lv + 2]) == rv) {
+        anode = rv;
+    } else if tape[rv] == and_op && (unalias(tape, tape[rv + 1]) == lv || unalias(tape, tape[rv + 2]) == lv) {
+        anode = lv;
+    }
+    if anode != 0 && tape[anode] != OP_CONST {
+        let aty = tape[anode + 6];
+        if integer_type(aty) && !narrow_int_type(aty) && is_wide(aty) == is_wide_c {
+            return u32_pair(row, flags_base | 4u32);
+        }
+    }
+    0u64
+}
+
+fn fold_eager_bool_mask_ops(tape: Words, result_in: U32) -> Unit {
+    let end = tape.length;
+    if end < 28 || debug_tape_preserved(tape) { return; }
+    let n_rows = row_index(end);
+    let uses_buf: Array<U32> = [];
+    let blk_buf: Array<U32> = [];
+    let tgt_buf: Array<U32> = [];
+    let uses = &uses_buf;
+    let blk_of = &blk_buf;
+    let targeted = &tgt_buf;
+    append_zero_words(uses, n_rows);
+    append_zero_words(blk_of, n_rows);
+    append_zero_words(targeted, n_rows);
+    var row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_EDGE {
+            let tb = tape[row + 2];
+            if tb >= 7 && tb < end { targeted[row_index(tb)] = 1; }
+        } else if op == OP_BRANCH {
+            let tb1 = tape[row + 2];
+            let tb2 = tape[row + 6];
+            if tb1 >= 7 && tb1 < end { targeted[row_index(tb1)] = 1; }
+            if tb2 >= 7 && tb2 < end { targeted[row_index(tb2)] = 1; }
+        }
+        row = row + 7;
+    }
+    var cur_blk = 0u32;
+    var zero32 = 0u32;
+    var zero64 = 0u32;
+    row = 7u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_BLOCK && targeted[row_index(row)] != 0 { cur_blk = cur_blk + 1; }
+        blk_of[row_index(row)] = cur_blk;
+        if op == OP_CONST && cur_blk == 0 && constant_bits_at(tape, row) == 0u64 {
+            let cty = tape[row + 6];
+            if zero32 == 0 && (cty == 1 || cty == 2) { zero32 = row; }
+            else if zero64 == 0 && (cty == 3 || cty == 4) { zero64 = row; }
+        }
+        if op == OP_SELECT {
+            let c = unalias(tape, tape[row + 6]);
+            let t = unalias(tape, tape[row + 1]);
+            let f = unalias(tape, tape[row + 2]);
+            if c >= 7 && c < end { uses[row_index(c)] = uses[row_index(c)] + 1; }
+            if t >= 7 && t < end && t != c { uses[row_index(t)] = uses[row_index(t)] + 1; }
+            if f >= 7 && f < end && f != c && f != t { uses[row_index(f)] = uses[row_index(f)] + 1; }
+        } else if op == OP_CALL || op == OP_RUNTIME_CALL || op >= OP_PACKED_MEM_FIRST {
+            var arg = tape[row + 2];
+            while arg != 0 {
+                let av = unalias(tape, tape[arg + 1]);
+                if av >= 7 && av < end { uses[row_index(av)] = uses[row_index(av)] + 1; }
+                arg = tape[arg + 2];
+            }
+        } else if op == OP_EDGE {
+            let ev = unalias(tape, tape[row + 1]);
+            if ev >= 7 && ev < end { uses[row_index(ev)] = uses[row_index(ev)] + 1; }
+            var mv = tape[row + 3];
+            while mv != 0 {
+                let mval = unalias(tape, tape[mv + 1]);
+                if mval >= 7 && mval < end { uses[row_index(mval)] = uses[row_index(mval)] + 1; }
+                mv = tape[mv + 2];
+            }
+        } else if op == OP_BRANCH || op == OP_RETURN {
+            let bv = unalias(tape, tape[row + 1]);
+            if bv >= 7 && bv < end { uses[row_index(bv)] = uses[row_index(bv)] + 1; }
+        } else if (op >= OP_REBRAND && op < OP_PACKED_MEM_FIRST) ||
+            (op < TAPE_OP_SCALAR_LIMIT && (
+                ((PRUNE_BFS_IN1_LOW_MASK >> u32_pair(op, 0)) & 1) != 0 ||
+                op == OP_OBJECT_LOAD || op == OP_OBJECT_STORE || op == OP_OBJECT_REPLACE || op == OP_OBJECT_COPY
+            )) {
+            let i1 = unalias(tape, tape[row + 1]);
+            if i1 >= 7 && i1 < end { uses[row_index(i1)] = uses[row_index(i1)] + 1; }
+            let is_bin = if op < TAPE_OP_SCALAR_LIMIT {
+                ((BINARY_LOW_OP_MASK >> u32_pair(op, 0)) & 1) != 0
+            } else if op < OP_FP_NEG_FIRST {
+                op != OP_REBRAND
+            } else if op < OP_VEC_FIRST {
+                op != 140 && op != 145 && op != 154 && op != 159 && op != 172 && op != 173 && (op < 188 || op > 191)
+            } else if op <= OP_VEC_LAST {
+                (op >= 515 && op <= 525) || (op >= 544 && op <= 559) || (op >= OP_VEC_FMADD && op <= OP_VEC_FMSUB)
+            } else { true };
+            if is_bin {
+                let i2 = unalias(tape, tape[row + 2]);
+                if i2 >= 7 && i2 < end { uses[row_index(i2)] = uses[row_index(i2)] + 1; }
+            }
+            if (op >= OP_F64_FMADD && op <= OP_F64_FMSUB) || (op >= OP_VEC_FMADD && op <= OP_VEC_FMSUB) {
+                let i3 = unalias(tape, tape[row + 3]);
+                if i3 >= 7 && i3 < end { uses[row_index(i3)] = uses[row_index(i3)] + 1; }
+            }
+        }
+        row = row + 7;
+    }
+    let res_u = unalias(tape, result_in);
+    if res_u >= 7 && res_u < end { uses[row_index(res_u)] = uses[row_index(res_u)] + 2; }
+
+    row = 7;
+    while row < end {
+        let op = tape[row];
+        if op == OP_SELECT {
+            let phi = tape[row + 3];
+            if phi > row && phi < end && tape[phi] == OP_PHI && tape[phi + 6] == 5 &&
+                blk_of[row_index(phi)] == blk_of[row_index(row)] {
+                let cond = unalias(tape, tape[row + 6]);
+                let tval = unalias(tape, tape[row + 1]);
+                let fval = unalias(tape, tape[row + 2]);
+                var lhs = 0u32;
+                var rhs = 0u32;
+                var want_eq = false;
+                var matched = false;
+                if tval == cond || (tval >= 7 && tape[tval] == OP_CONST && constant_bits_at(tape, tval) != 0u64) {
+                    lhs = cond; rhs = fval; want_eq = false; matched = true;
+                } else if fval == cond || (fval >= 7 && tape[fval] == OP_CONST && constant_bits_at(tape, fval) == 0u64) {
+                    lhs = cond; rhs = tval; want_eq = true; matched = true;
+                }
+                if matched && lhs >= 7 && rhs >= 7 && lhs < row && rhs < row && lhs != rhs &&
+                    blk_of[row_index(lhs)] == blk_of[row_index(row)] &&
+                    blk_of[row_index(rhs)] == blk_of[row_index(row)] &&
+                    uses[row_index(lhs)] == 1 && uses[row_index(rhs)] == 1 {
+                    let mil = mask_cmp_info(tape, lhs);
+                    let mir = mask_cmp_info(tape, rhs);
+                    if mil != 0u64 && mir != 0u64 {
+                        let fl = u32_high(mil);
+                        let fr = u32_high(mir);
+                        let is_wide_m = (fl & 1) != 0;
+                        let eq_l = (fl & 2) != 0;
+                        let eq_r = (fr & 2) != 0;
+                        if is_wide_m == ((fr & 1) != 0) && eq_l == want_eq && eq_r == want_eq {
+                            var zrow = fl >> 4;
+                            if zrow == 0 { zrow = fr >> 4; }
+                            if zrow == 0 { zrow = if is_wide_m { zero64 } else { zero32 }; }
+                            if zrow != 0 {
+                                let xor_op = if is_wide_m { OP_I64_XOR } else { OP_I32_XOR };
+                                let or_op = if is_wide_m { OP_I64_OR } else { OP_I32_OR };
+                                let cmp_op = if is_wide_m {
+                                    if want_eq { OP_I64_EQ } else { OP_I64_NE }
+                                } else {
+                                    if want_eq { OP_I32_EQ } else { OP_I32_NE }
+                                };
+                                let val_ty = if is_wide_m { 3u32 } else { 1u32 };
+                                var vx = u32_low(mil);
+                                var vy = u32_low(mir);
+                                if (fl & 4) != 0 {
+                                    tape[lhs] = xor_op;
+                                    tape[lhs + 3] = 0; tape[lhs + 4] = 0; tape[lhs + 5] = 0;
+                                    tape[lhs + 6] = val_ty;
+                                    vx = lhs;
+                                } else {
+                                    tape[lhs] = OP_TOMBSTONE;
+                                    tape[lhs + 1] = 0; tape[lhs + 2] = 0; tape[lhs + 3] = 0;
+                                }
+                                if (fr & 4) != 0 {
+                                    tape[rhs] = xor_op;
+                                    tape[rhs + 3] = 0; tape[rhs + 4] = 0; tape[rhs + 5] = 0;
+                                    tape[rhs + 6] = val_ty;
+                                    vy = rhs;
+                                } else {
+                                    tape[rhs] = OP_TOMBSTONE;
+                                    tape[rhs + 1] = 0; tape[rhs + 2] = 0; tape[rhs + 3] = 0;
+                                }
+                                tape[row] = or_op;
+                                tape[row + 1] = vx; tape[row + 2] = vy;
+                                tape[row + 3] = 0; tape[row + 4] = 0; tape[row + 5] = 0;
+                                tape[row + 6] = val_ty;
+                                tape[phi] = cmp_op;
+                                tape[phi + 1] = row; tape[phi + 2] = zrow;
+                                tape[phi + 3] = 0; tape[phi + 4] = 0; tape[phi + 5] = 0;
+                                tape[phi + 6] = 5;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (op == OP_I32_OR || op == OP_I32_AND) && tape[row + 6] == 5 {
+            let want_eq = op == OP_I32_AND;
+            let l0 = unalias(tape, tape[row + 1]);
+            let r0 = unalias(tape, tape[row + 2]);
+            if l0 >= 7 && r0 >= 7 && l0 < row && r0 < row && l0 != r0 &&
+                blk_of[row_index(l0)] == blk_of[row_index(row)] &&
+                blk_of[row_index(r0)] == blk_of[row_index(row)] &&
+                uses[row_index(l0)] == 1 && uses[row_index(r0)] == 1 {
+                let lo_op = if l0 < r0 { l0 } else { r0 };
+                let hi_op = if l0 < r0 { r0 } else { l0 };
+                let mil = mask_cmp_info(tape, lo_op);
+                let mih = mask_cmp_info(tape, hi_op);
+                if mil != 0u64 && mih != 0u64 {
+                    let fl = u32_high(mil);
+                    let fh = u32_high(mih);
+                    let is_wide_m = (fl & 1) != 0;
+                    if is_wide_m == ((fh & 1) != 0) && ((fl & 2) != 0) == want_eq &&
+                        ((fh & 2) != 0) == want_eq && (fh & 4) == 0 {
+                        let zrow = fh >> 4;
+                        if zrow != 0 {
+                            let xor_op = if is_wide_m { OP_I64_XOR } else { OP_I32_XOR };
+                            let or_op = if is_wide_m { OP_I64_OR } else { OP_I32_OR };
+                            let cmp_op = if is_wide_m {
+                                if want_eq { OP_I64_EQ } else { OP_I64_NE }
+                            } else {
+                                if want_eq { OP_I32_EQ } else { OP_I32_NE }
+                            };
+                            let val_ty = if is_wide_m { 3u32 } else { 1u32 };
+                            var vx = u32_low(mil);
+                            let vy = u32_low(mih);
+                            if (fl & 4) != 0 {
+                                tape[lo_op] = xor_op;
+                                tape[lo_op + 3] = 0; tape[lo_op + 4] = 0; tape[lo_op + 5] = 0;
+                                tape[lo_op + 6] = val_ty;
+                                vx = lo_op;
+                            } else {
+                                tape[lo_op] = OP_TOMBSTONE;
+                                tape[lo_op + 1] = 0; tape[lo_op + 2] = 0; tape[lo_op + 3] = 0;
+                            }
+                            tape[hi_op] = or_op;
+                            tape[hi_op + 1] = vx; tape[hi_op + 2] = vy;
+                            tape[hi_op + 3] = 0; tape[hi_op + 4] = 0; tape[hi_op + 5] = 0;
+                            tape[hi_op + 6] = val_ty;
+                            tape[row] = cmp_op;
+                            tape[row + 1] = hi_op; tape[row + 2] = zrow;
+                            tape[row + 3] = 0; tape[row + 4] = 0; tape[row + 5] = 0;
+                            tape[row + 6] = 5;
+                        }
+                    }
+                }
+            }
+        }
+        row = row + 7;
+    }
+}
+
 // Root liveness at observable effects and control. A cycle of unused loop
 // values stays dead, as do unused pattern projections and synthetic copies.
 fn prune_dead_values(tape: Words, result: U32, target: U32, module: Words) -> U32 {
