@@ -26,11 +26,16 @@ _DECL_MODIFIERS = frozenset({"pub", "opaque", "recursive", "unsafe", "extern"})
 _DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
 _BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
 
-_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|::|->|[{}();:=,<>#.]")
+_MOD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*|[A-Za-z_][A-Za-z0-9_]*|::|->|[{}();:=,<>#.]")
+
+
+def _is_valid_mod_name(name: str) -> bool:
+    return isinstance(name, str) and bool(_MOD_NAME_RE.fullmatch(name))
 
 
 def _is_valid_stdlib_dir(path: Path) -> bool:
-    return path.is_dir() and ((path / "manifest.json").is_file() or (path / "io.dew").is_file())
+    return path.is_dir() and (path / "manifest.json").is_file()
 
 
 def find_stdlib_dir(root: Path | None = None) -> Path | None:
@@ -56,6 +61,19 @@ def find_stdlib_dir(root: Path | None = None) -> Path | None:
     return None
 
 
+def _validate_str_list(manifest_path: Path, mod_name: str, field: str, value) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{manifest_path}: module {mod_name!r} field {field!r} must be a list of strings")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError(f"{manifest_path}: module {mod_name!r} field {field!r} contains invalid entry {item!r}")
+        out.append(item)
+    return out
+
+
 def load_stdlib_manifest(stdlib_dir: Path) -> dict:
     manifest_path = stdlib_dir / "manifest.json"
     if not manifest_path.is_file():
@@ -66,6 +84,21 @@ def load_stdlib_manifest(stdlib_dir: Path) -> dict:
         raise ValueError(f"{manifest_path}: {error}") from error
     if not isinstance(data, dict) or data.get("schema") != "dew-stdlib-v1" or not isinstance(data.get("modules"), dict):
         raise ValueError(f"{manifest_path}: expected dew-stdlib-v1 manifest")
+    modules = data["modules"]
+    for mod_name, info in modules.items():
+        if not _is_valid_mod_name(mod_name):
+            raise ValueError(f"{manifest_path}: invalid module name {mod_name!r}")
+        if not isinstance(info, dict):
+            raise ValueError(f"{manifest_path}: module {mod_name!r} entry must be an object")
+        auto = info.get("auto", False)
+        if not isinstance(auto, bool):
+            raise ValueError(f"{manifest_path}: module {mod_name!r} field 'auto' must be a boolean")
+        deps = _validate_str_list(manifest_path, mod_name, "deps", info.get("deps"))
+        for dep in deps:
+            if not _is_valid_mod_name(dep) or dep not in modules:
+                raise ValueError(f"{manifest_path}: module {mod_name!r} has invalid dependency {dep!r}")
+        _validate_str_list(manifest_path, mod_name, "exports", info.get("exports"))
+        _validate_str_list(manifest_path, mod_name, "private_decls", info.get("private_decls"))
     return data
 
 
@@ -90,7 +123,7 @@ def _strip_comments_and_literals(text: str) -> str:
                 i += 1
             out.append(" ")
             continue
-        if c == "w" and i + 1 < n and text[i + 1] == '"':
+        if c in ("w", "b") and i + 1 < n and text[i + 1] == '"':
             i += 2
             while i < n and text[i] != '"':
                 i += 2 if (text[i] == "\\" and i + 1 < n) else 1
@@ -176,17 +209,35 @@ def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
                 continue
         i += 1
 
-    # Pass 2: collect referenced identifiers and types
+    # Pass 2: collect referenced identifiers and types, ignoring function-local variable bindings
+    depth = 0
+    fn_locals: set[str] = set()
     for idx, tok in enumerate(tokens):
+        if tok == "{":
+            depth += 1
+            continue
+        if tok == "}":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                fn_locals.clear()
+            continue
         if not _is_ident(tok):
+            continue
+        if depth == 0 and tok in ("fn", "test", "bench"):
+            fn_locals.clear()
+        prev = tokens[idx - 1] if idx > 0 else ""
+        nxt = tokens[idx + 1] if idx + 1 < n else ""
+        if prev in ("let", "var") or (depth == 0 and nxt == ":"):
+            if tok not in _KEYWORDS and tok not in _PRELUDE:
+                fn_locals.add(tok)
             continue
         if tok in _KEYWORDS or tok in _PRELUDE:
             continue
-        prev = tokens[idx - 1] if idx > 0 else ""
-        nxt = tokens[idx + 1] if idx + 1 < n else ""
         if prev in (".", "#", "::") or prev in _BINDING_PREV:
             continue
         if nxt == ":":
+            continue
+        if tok in fn_locals and nxt != "(":
             continue
         refs.add(tok)
 
@@ -236,7 +287,7 @@ def _read_manifest_stdlib(manifest_path: Path) -> list[str]:
         stem = item.strip()
         if stem.endswith(".dew"):
             stem = stem[:-4]
-        if not stem or "/" in stem or "\\" in stem:
+        if not _is_valid_mod_name(stem):
             raise ValueError(f'{manifest_path}: invalid stdlib module name "{item}"')
         result.append(stem)
     return result
@@ -275,10 +326,10 @@ def resolve_stdlib_sources(
     if not manifest_mods and not auto_stdlib:
         return list(sources)
 
-    if std_dir is None:
+    if std_dir is None or not (std_dir / "manifest.json").is_file():
         if manifest_mods:
             raise ValueError(
-                f'{dew_json}: cannot resolve "stdlib" modules because the Dew stdlib directory was not found '
+                f'{dew_json}: cannot resolve "stdlib" modules because the Dew stdlib manifest was not found '
                 '(set DEW_STDLIB_DIR)'
             )
         return list(sources)
@@ -299,12 +350,15 @@ def resolve_stdlib_sources(
     ordered_to_add: list[str] = []
     selected: set[str] = set(cli_stdlib_mods)
 
-    # 1. Explicit dew.json `"stdlib"` entries (with transitive dependency expansion)
+    # 1. Explicit dew.json `"stdlib"` entries (with transitive dependency expansion & existence checks)
     for mod in manifest_mods:
         if mod not in modules or not (std_dir / f"{mod}.dew").is_file():
             raise ValueError(f'{dew_json}: unknown stdlib module "{mod}"')
         for dep in (*modules[mod]["deps"], mod):
             if dep not in selected:
+                dep_file = std_dir / f"{dep}.dew"
+                if not dep_file.is_file():
+                    raise ValueError(f'{dew_json}: missing stdlib dependency "{dep}" for module "{mod}"')
                 selected.add(dep)
                 ordered_to_add.append(dep)
 
@@ -347,22 +401,19 @@ def resolve_stdlib_sources(
                 if not missing:
                     continue
                 # Safety rule: never auto-include if any module in closure collides with user decls
-                collides = False
+                blocked = False
                 for m in missing:
+                    if not (std_dir / f"{m}.dew").is_file():
+                        blocked = True
+                        break
                     info = modules[m]
                     for sym in (*info.get("exports", ()), *info.get("private_decls", ())):
                         if sym in user_decls:
-                            collides = True
+                            blocked = True
                             break
-                    if collides:
+                    if blocked:
                         break
-                if collides:
-                    continue
-                for m in missing:
-                    if not (std_dir / f"{m}.dew").is_file():
-                        collides = True
-                        break
-                if collides:
+                if blocked:
                     continue
                 for m in missing:
                     selected.add(m)

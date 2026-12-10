@@ -19,9 +19,25 @@ ROOT = Path(__file__).resolve().parents[1]
 STDLIB_DIR = ROOT / "stdlib"
 MANIFEST_PATH = STDLIB_DIR / "manifest.json"
 
-# Target-specific raw ABI / prelude-duplicate modules that must NEVER be auto-included.
-# They remain valid when listed explicitly in dew.json `"stdlib"` or passed on the CLI.
-NON_AUTO_MODULES = frozenset({"wasi", "facet", "option"})
+# Target-specific raw ABI / prelude-duplicate modules whose top-level names conflict with
+# portable stdlib modules (`args_get`) or the compiler prelude (`Option`).
+CONFLICTING_ABI_MODULES = frozenset({"wasi", "facet", "option"})
+
+# Modules that must NEVER be auto-included into flat root scope:
+# - wasi, facet, option: raw target ABI / prelude duplicates
+# - addr, ptr, slice, atomic, alloc_foundation: low-level unsafe/opaque systems modules
+#   whose opaque boundaries and native-only atomics require explicit opt-in.
+# All remain valid when listed explicitly in dew.json `"stdlib"` or passed on the CLI.
+NON_AUTO_MODULES = frozenset({
+    "wasi",
+    "facet",
+    "option",
+    "addr",
+    "ptr",
+    "slice",
+    "atomic",
+    "alloc_foundation",
+})
 
 # Internal extern "rt" helpers in stdlib that are implementation details, not public API.
 INTERNAL_EXTERN_EXPORTS = frozenset({
@@ -35,8 +51,8 @@ INTERNAL_EXTERN_EXPORTS = frozenset({
     "buffer_append_zero_qwords_raw",
 })
 
-_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[{}();:=,<>]|::|->")
-_IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*|[A-Za-z_][A-Za-z0-9_]*|[{}();:=,<>]|::|->")
+_IDENT_RE = re.compile(r"(?<![0-9A-Za-z_])[A-Za-z_][A-Za-z0-9_]*\b")
 _DECL_MODIFIERS = frozenset({"pub", "opaque", "recursive", "unsafe", "extern"})
 _DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
 
@@ -65,8 +81,8 @@ def strip_comments_and_literals(text: str) -> str:
                 i += 1
             out.append(" ")
             continue
-        # UTF-16LE string literal w"..."
-        if c == "w" and i + 1 < n and text[i + 1] == '"':
+        # Prefixed string literal w"..." (UTF-16LE) or b"..." (bytes)
+        if c in ("w", "b") and i + 1 < n and text[i + 1] == '"':
             i += 2
             while i < n and text[i] != '"':
                 i += 2 if (text[i] == "\\" and i + 1 < n) else 1
@@ -169,7 +185,7 @@ def build_manifest(stdlib_dir: Path = STDLIB_DIR) -> dict:
 
     sym_owner: dict[str, str] = {}
     for stem, (_, decls, _) in sorted(parsed.items()):
-        if stem in NON_AUTO_MODULES:
+        if stem in CONFLICTING_ABI_MODULES:
             continue
         for decl in decls:
             if decl in sym_owner:

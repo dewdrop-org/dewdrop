@@ -1,6 +1,6 @@
 # Dew standard library
 
-The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, and `dew compile`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies** based on the symbols your code uses—with zero language syntax changes:
+The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, `dew compile`, and `dew dump ir`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies** based on the symbols your code uses—with zero language syntax changes:
 
 ```sh
 dew run hello.dew        # auto-resolves stdlib/io.dew, stdlib/bytes.dew, stdlib/types.dew, etc.
@@ -17,7 +17,7 @@ You can also declare stdlib modules explicitly in `dew.json` (transitive depende
 }
 ```
 
-Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_STDLIB_DIR` to override the stdlib directory. Target-specific raw Wasm ABI files (`wasi.dew`, `facet.dew`) and `option.dew` (already in the compiler prelude) are never auto-included; modules that collide with a top-level declaration in your own sources are skipped automatically. When invoking `dewdrop` directly (or passing explicit `stdlib/*.dew` paths alongside your sources), all declarations continue to share one flat package scope and explicit stdlib paths are deduplicated cleanly.
+Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_STDLIB_DIR` to override the stdlib directory. Target-specific raw Wasm ABI files (`wasi.dew`, `facet.dew`), `option.dew` (already in the compiler prelude), and low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included—list them explicitly in `dew.json` `"stdlib"` or on the CLI when needed. Modules that collide with a top-level declaration in your own sources (or `freestanding;` units) are skipped automatically. When invoking `dewdrop` directly (or passing explicit `stdlib/*.dew` paths alongside your sources), all declarations continue to share one flat package scope and explicit stdlib paths are deduplicated cleanly.
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check`).
 

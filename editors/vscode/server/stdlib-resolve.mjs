@@ -25,15 +25,19 @@ const PRELUDE = new Set([
 const DECL_MODIFIERS = new Set(['pub', 'opaque', 'recursive', 'unsafe', 'extern']);
 const DECL_KINDS = new Set(['fn', 'struct', 'enum', 'type', 'const', 'static']);
 const BINDING_PREV = new Set(['let', 'var', 'fn', 'struct', 'enum', 'type', 'const', 'static']);
-const TOKEN_RE = /[A-Za-z_][A-Za-z0-9_]*|::|->|[{}();:=,<>#.]/g;
+const MOD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const TOKEN_RE = /[0-9][0-9A-Za-z_]*|[A-Za-z_][A-Za-z0-9_]*|::|->|[{}();:=,<>#.]/g;
 
 const manifestCache = new Map();
+
+function isValidModName(name) {
+  return typeof name === 'string' && MOD_NAME_RE.test(name);
+}
 
 function isValidStdlibDir(dir) {
   if (!dir) return false;
   try {
-    if (!fs.statSync(dir).isDirectory()) return false;
-    return fs.existsSync(path.join(dir, 'manifest.json')) || fs.existsSync(path.join(dir, 'io.dew'));
+    return fs.statSync(dir).isDirectory() && fs.existsSync(path.join(dir, 'manifest.json'));
   } catch {
     return false;
   }
@@ -72,6 +76,15 @@ export function findStdlibDir(hintDirs = []) {
   return null;
 }
 
+function validateStrArray(arr) {
+  if (arr === undefined || arr === null) return [];
+  if (!Array.isArray(arr)) return null;
+  for (const item of arr) {
+    if (typeof item !== 'string' || item.includes('\0')) return null;
+  }
+  return arr;
+}
+
 export function loadStdlibManifest(stdlibDir) {
   const mfPath = path.join(stdlibDir, 'manifest.json');
   let st;
@@ -86,22 +99,72 @@ export function loadStdlibManifest(stdlibDir) {
   }
   try {
     const raw = JSON.parse(fs.readFileSync(mfPath, 'utf8'));
-    if (!raw || typeof raw !== 'object' || raw.schema !== 'dew-stdlib-v1' || !raw.modules) {
+    if (
+      !raw || typeof raw !== 'object' || Array.isArray(raw) ||
+      raw.schema !== 'dew-stdlib-v1' ||
+      !raw.modules || typeof raw.modules !== 'object' || Array.isArray(raw.modules)
+    ) {
       return null;
     }
+    const modules = {};
+    const rawMods = raw.modules;
+    for (const [modName, info] of Object.entries(rawMods)) {
+      if (!isValidModName(modName)) return null;
+      if (!info || typeof info !== 'object' || Array.isArray(info)) return null;
+      if (info.auto !== undefined && typeof info.auto !== 'boolean') return null;
+      const deps = validateStrArray(info.deps);
+      const exportsList = validateStrArray(info.exports);
+      const privList = validateStrArray(info.private_decls);
+      if (!deps || !exportsList || !privList) return null;
+      for (const dep of deps) {
+        if (!isValidModName(dep) || !Object.prototype.hasOwnProperty.call(rawMods, dep)) {
+          return null;
+        }
+      }
+      modules[modName] = {
+        auto: Boolean(info.auto),
+        deps,
+        exports: exportsList,
+        private_decls: privList,
+      };
+    }
     const exportToMod = new Map();
-    for (const [modName, info] of Object.entries(raw.modules)) {
-      if (!info || !info.auto) continue;
-      for (const sym of info.exports || []) {
+    for (const [modName, info] of Object.entries(modules)) {
+      if (!info.auto) continue;
+      for (const sym of info.exports) {
         exportToMod.set(sym, modName);
       }
     }
-    const data = { modules: raw.modules, exportToMod };
+    const data = { modules, exportToMod };
     manifestCache.set(mfPath, { mtimeMs: st.mtimeMs, size: st.size, data });
     return data;
   } catch {
     return null;
   }
+}
+
+/**
+ * If `fsPath` is a `.dew` file living directly inside a valid stdlib directory,
+ * return the ordered list of absolute paths for its transitive manifest `deps` + itself.
+ * Otherwise return `null`.
+ */
+export function resolveStdlibModuleClosure(fsPath) {
+  if (!fsPath || !fsPath.endsWith('.dew')) return null;
+  const resolved = path.resolve(fsPath);
+  const dir = path.dirname(resolved);
+  if (!isValidStdlibDir(dir)) return null;
+  const manifest = loadStdlibManifest(dir);
+  if (!manifest) return null;
+  const stem = path.basename(resolved, '.dew');
+  if (!Object.prototype.hasOwnProperty.call(manifest.modules, stem)) return null;
+  const info = manifest.modules[stem];
+  const out = [];
+  for (const dep of info.deps) {
+    const depPath = path.join(dir, `${dep}.dew`);
+    if (fs.existsSync(depPath)) out.push(depPath);
+  }
+  out.push(resolved);
+  return out;
 }
 
 function stripCommentsAndLiterals(text) {
@@ -128,7 +191,7 @@ function stripCommentsAndLiterals(text) {
       out.push(' ');
       continue;
     }
-    if (c === 119 && i + 1 < n && text.charCodeAt(i + 1) === 34) {
+    if ((c === 119 || c === 98) && i + 1 < n && text.charCodeAt(i + 1) === 34) {
       i += 2;
       while (i < n && text.charCodeAt(i) !== 34) {
         i += (text.charCodeAt(i) === 92 && i + 1 < n) ? 2 : 1;
@@ -228,13 +291,33 @@ export function scanDewSource(text) {
     i += 1;
   }
 
+  depth = 0;
+  const fnLocals = new Set();
   for (let idx = 0; idx < n; idx += 1) {
     const tok = tokens[idx];
-    if (!isIdent(tok) || KEYWORDS.has(tok) || PRELUDE.has(tok)) continue;
+    if (tok === '{') {
+      depth += 1;
+      continue;
+    }
+    if (tok === '}') {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) fnLocals.clear();
+      continue;
+    }
+    if (!isIdent(tok)) continue;
+    if (depth === 0 && (tok === 'fn' || tok === 'test' || tok === 'bench')) {
+      fnLocals.clear();
+    }
     const prev = idx > 0 ? tokens[idx - 1] : '';
     const next = idx + 1 < n ? tokens[idx + 1] : '';
+    if (prev === 'let' || prev === 'var' || (depth === 0 && next === ':')) {
+      if (!KEYWORDS.has(tok) && !PRELUDE.has(tok)) fnLocals.add(tok);
+      continue;
+    }
+    if (KEYWORDS.has(tok) || PRELUDE.has(tok)) continue;
     if (prev === '.' || prev === '#' || prev === '::' || BINDING_PREV.has(prev)) continue;
     if (next === ':') continue;
+    if (fnLocals.has(tok) && next !== '(') continue;
     refs.add(tok);
   }
   return { decls, refs, isFreestanding };
@@ -275,7 +358,7 @@ function readManifestStdlib(manifestPath, warn) {
     }
     let stem = item.trim();
     if (stem.endsWith('.dew')) stem = stem.slice(0, -4);
-    if (!stem || stem.includes('/') || stem.includes('\\')) {
+    if (!isValidModName(stem)) {
       if (warn) warn(`${manifestPath}: invalid stdlib module name "${item}"`);
       continue;
     }
@@ -323,7 +406,7 @@ export function resolveStdlibFiles(files, { targetFsPath = null, workspaceDir = 
 
   const orderedToAdd = [];
 
-  // 1. Explicit dew.json "stdlib" entries
+  // 1. Explicit dew.json "stdlib" entries (checking transitive dep file existence too)
   const anchorDir = targetFsPath
     ? path.dirname(path.resolve(targetFsPath))
     : (userFiles[0]?.fsPath ? path.dirname(path.resolve(userFiles[0].fsPath)) : null);
@@ -336,7 +419,16 @@ export function resolveStdlibFiles(files, { targetFsPath = null, workspaceDir = 
       if (warn) warn(`${dewJson}: unknown stdlib module "${mod}"`);
       continue;
     }
-    for (const dep of [...(info.deps || []), mod]) {
+    let depsOk = true;
+    for (const dep of info.deps) {
+      if (!selected.has(dep) && !fs.existsSync(path.join(stdlibDir, `${dep}.dew`))) {
+        if (warn) warn(`${dewJson}: missing stdlib dependency "${dep}" for module "${mod}"`);
+        depsOk = false;
+        break;
+      }
+    }
+    if (!depsOk) continue;
+    for (const dep of [...info.deps, mod]) {
       if (!selected.has(dep)) {
         selected.add(dep);
         orderedToAdd.push(dep);
@@ -366,7 +458,7 @@ export function resolveStdlibFiles(files, { targetFsPath = null, workspaceDir = 
       const candidates = [...candidateSet].sort();
       for (const cand of candidates) {
         const info = modules[cand];
-        const closure = [...(info.deps || []), cand];
+        const closure = [...info.deps, cand];
         const missing = closure.filter((m) => !selected.has(m));
         if (missing.length === 0) continue;
         let blocked = false;
@@ -376,7 +468,7 @@ export function resolveStdlibFiles(files, { targetFsPath = null, workspaceDir = 
             blocked = true;
             break;
           }
-          for (const sym of [...(minfo.exports || []), ...(minfo.private_decls || [])]) {
+          for (const sym of [...minfo.exports, ...minfo.private_decls]) {
             if (userDecls.has(sym)) {
               blocked = true;
               break;

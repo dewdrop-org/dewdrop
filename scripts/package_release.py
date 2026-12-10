@@ -134,8 +134,9 @@ def add_runtime_and_stdlib(archive: ArchiveWriter) -> None:
     for path in sorted((ROOT / "stdlib").glob("*.dew")):
         archive.add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
     stdlib_manifest = ROOT / "stdlib" / "manifest.json"
-    if stdlib_manifest.is_file():
-        archive.add_bytes("stdlib/manifest.json", stdlib_manifest.read_bytes(), 0o644)
+    if not stdlib_manifest.is_file():
+        raise FileNotFoundError(f"Missing stdlib manifest: {stdlib_manifest}")
+    archive.add_bytes("stdlib/manifest.json", stdlib_manifest.read_bytes(), 0o644)
 
 
 def add_debug_tools(archive: ArchiveWriter) -> None:

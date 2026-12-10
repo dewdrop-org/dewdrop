@@ -6,7 +6,7 @@ Dew's standard library lives in [`stdlib/`](../../stdlib/) as ordinary `.dew` so
 
 ## 1. How to Include Standard Library Modules
 
-The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, and `dew compile`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies**—with zero language syntax changes:
+The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, `dew compile`, and `dew dump ir`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies**—with zero language syntax changes:
 
 ```sh
 dew run app.dew          # automatically includes referenced stdlib modules + transitive deps
@@ -31,8 +31,8 @@ Projects can also pin stdlib modules explicitly in `dew.json` (accepting bare st
 - **Opt out:** Pass `--no-auto-stdlib` to disable symbol-based auto-resolution (explicit `dew.json` `"stdlib"` entries and CLI file arguments still apply).
 - **Collision safety:** Auto-resolution never includes a stdlib module if any of its top-level declarations collide with a symbol declared in your own sources, and skips `freestanding;` compilation units.
 - **No duplicates:** Explicit `stdlib/*.dew` file arguments (e.g. `dew build app.dew stdlib/io.dew stdlib/bytes.dew stdlib/types.dew`) are deduplicated cleanly against auto-resolved modules.
-- **Raw ABI / prelude exclusions:** `wasi.dew`, `facet.dew`, and `option.dew` are never auto-included (`Option` is already in the prelude; list `wasi` or `facet` explicitly in `dew.json` `"stdlib"` or on the CLI when targeting raw WASI/Facet imports).
-- **Direct compiler invocation:** When invoking `build/dewdrop-dew` directly (without `dew build`/`run`/`check`/`test`/`bench`/`compile`), pass the `.dew` files explicitly:
+- **Explicit-only modules:** `wasi.dew`, `facet.dew`, `option.dew`, and the low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included (`Option` is already in the prelude; list the others explicitly in `dew.json` `"stdlib"` or on the CLI when needed).
+- **Direct compiler invocation:** When invoking `build/dewdrop-dew` directly (without `dew build`/`run`/`check`/`test`/`bench`/`compile`/`dump ir`), pass the `.dew` files explicitly:
 
 ```sh
 build/dewdrop-dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o

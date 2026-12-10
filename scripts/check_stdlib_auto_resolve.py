@@ -244,12 +244,15 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         r = run([*dew_cmd, "run", str(opt_prog)], cwd=work, env=base_env)
         assert_ok(r, f"{mode_name}: Option prelude without option.dew")
 
-        # 10. Local variable / struct field named `write` or `request` does not break builds
+        # 10. Local variable / struct field named `write` or `request` does not break builds,
+        # and `b"..."` / `w"..."` / hex numeric literals (`0xff`) do not falsely pull stdlib
         local_names = work / "local_names.dew"
         local_names.write_text(
             'struct Req { write: I32; request: I32 }\n'
             'fn use_req(write: I32, request: I32) -> I32 {\n'
             '    let r = Req::{ write: write; request: request };\n'
+            '    let _ = 0xff;\n'
+            '    let _ = w"write_ln map_new";\n'
             '    r.write + r.request\n'
             '}\n'
             'pub fn main() -> I32 {\n'
@@ -258,7 +261,95 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
             encoding="utf-8",
         )
         r = run([*dew_cmd, "run", str(local_names)], cwd=work, env=base_env)
-        assert_ok(r, f"{mode_name}: local/field names matching stdlib symbols")
+        assert_ok(r, f"{mode_name}: local/field names + hex/prefixed literals")
+
+        # 11. `freestanding;` suppresses stdlib auto-resolution
+        fs_file = work / "fs_unit.dew"
+        fs_file.write_text(
+            'freestanding;\n'
+            'pub fn main() -> I32 {\n'
+            '    write_ln("must not auto-include io.dew in freestanding");\n'
+            '    0\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "check", str(fs_file)], cwd=work, env=base_env)
+        assert_fail(r, f"{mode_name}: freestanding; suppresses auto-stdlib")
+
+        # 12. Unsafe/opaque systems modules (ptr, addr, slice, atomic, alloc_foundation) are NOT auto-included,
+        # but CAN be explicitly requested via dew.json `"stdlib"` with transitive dep expansion.
+        sys_auto = work / "sys_auto.dew"
+        sys_auto.write_text(
+            'pub fn main() -> I32 {\n'
+            '    let p = ptr_null::<U8>();\n'
+            '    if ptr_is_null(p) { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "check", str(sys_auto)], cwd=work, env=base_env)
+        assert_fail(r, f"{mode_name}: ptr.dew must NOT be auto-included")
+
+        sys_mf = work / "sys_manifest_proj"
+        sys_mf.mkdir()
+        (sys_mf / "dew.json").write_text(
+            '{"name": "@test/sys", "version": "0.1.0", "stdlib": ["alloc_foundation"]}\n',
+            encoding="utf-8",
+        )
+        (sys_mf / "main.dew").write_text(
+            'pub fn main() -> I32 {\n'
+            '    let p = ptr_null::<U8>();\n'
+            '    let a = phys_addr_new(0u64);\n'
+            '    if ptr_is_null(p) && phys_addr_raw(a) == 0u64 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "check"], cwd=sys_mf, env=base_env)
+        assert_ok(r, f"{mode_name}: explicit dew.json alloc_foundation expands ptr + addr")
+
+        # 13. Path traversal & NUL-byte injection rejected in dew.json
+        for idx, bad_json in enumerate((
+            '{"name":"@t/a","version":"0.1.0","stdlib":["../../etc/passwd"]}\n',
+            '{"name":"@t/b","version":"0.1.0","stdlib":[".."]}\n',
+            '{"name":"@t/c","version":"0.1.0","stdlib":["io\\u0000fs"]}\n',
+            '{"name":"@t/d","version":"0.1.0","stdlib":[123]}\n',
+            '{invalid json\n',
+        )):
+            bdir = work / f"bad_json_{idx}"
+            bdir.mkdir()
+            (bdir / "dew.json").write_text(bad_json, encoding="utf-8")
+            (bdir / "main.dew").write_text("pub fn main() -> I32 { 0 }\n", encoding="utf-8")
+            r = run([*dew_cmd, "check"], cwd=bdir, env=base_env)
+            assert_fail(r, f"{mode_name}: reject malformed/traversal dew.json case {idx}")
+
+        # "stdlib": null is treated as absent (valid)
+        null_mf = work / "null_mf"
+        null_mf.mkdir()
+        (null_mf / "dew.json").write_text(
+            '{"name":"@t/null","version":"0.1.0","stdlib":null}\n',
+            encoding="utf-8",
+        )
+        (null_mf / "main.dew").write_text("pub fn main() -> I32 { 0 }\n", encoding="utf-8")
+        r = run([*dew_cmd, "check"], cwd=null_mf, env=base_env)
+        assert_ok(r, f"{mode_name}: dew.json stdlib:null treated as absent")
+
+        # 14. Malicious stdlib/manifest.json with path traversal key is rejected
+        evil_std = work / "evil_stdlib"
+        evil_std.mkdir()
+        (evil_std / "manifest.json").write_text(
+            '{"schema":"dew-stdlib-v1","modules":{"../evil":{"auto":true,"deps":[],"exports":["evil_fn"],"private_decls":[]}}}\n',
+            encoding="utf-8",
+        )
+        evil_env = {**base_env, "DEW_STDLIB_DIR": str(evil_std)}
+        r = run([*dew_cmd, "check", str(hello)], cwd=work, env=evil_env)
+        assert_fail(r, f"{mode_name}: reject path traversal key in stdlib/manifest.json")
+
+        # 15. `dew dump ir` resolves stdlib automatically and honors `--no-auto-stdlib`
+        r = run([*dew_cmd, "dump", "ir", "--stdout", str(hello)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: dew dump ir auto-resolves stdlib")
+        assert ";; Dewdrop IR v1" in r.stdout
+
+        r = run([*dew_cmd, "dump", "ir", "--no-auto-stdlib", "--stdout", str(hello)], cwd=work, env=base_env)
+        assert_fail(r, f"{mode_name}: dew dump ir --no-auto-stdlib")
 
     print(f"  [ok] {mode_name} stdlib auto-resolution checks passed")
 
@@ -300,11 +391,42 @@ def check_installed_layout() -> None:
         assert_ok(r1, "installed layout: binary-relative stdlib/")
         assert r1.stdout == "installed-ok\n", f"unexpected output: {r1.stdout!r}"
 
-        # Move stdlib/ away and verify DEW_STDLIB_DIR override works
+        # Invoke via PATH through a symlink in a separate bin dir (e.g. ~/.local/bin/dew -> /opt/dewdrop/dew)
+        symlink_bin = base / "symlink_bin"
+        symlink_bin.mkdir()
+        os.symlink(install_dir / "dew", symlink_bin / "dew")
+        path_env = {
+            **clean_env,
+            "PATH": f"{symlink_bin}:{clean_env['PATH']}",
+        }
+        r_sym = run(["dew", "run", str(app)], cwd=user_dir, env=path_env)
+        assert_ok(r_sym, "installed layout: PATH + symlinked binary resolves /proc/self/exe stdlib/")
+        assert r_sym.stdout == "installed-ok\n", f"unexpected symlink run output: {r_sym.stdout!r}"
+
+        # Move stdlib/ away and verify:
+        # (a) program using stdlib fails without DEW_STDLIB_DIR
+        # (b) program NOT using stdlib still succeeds gracefully when manifest.json is missing
+        # (c) DEW_STDLIB_DIR override restores stdlib resolution
         moved_stdlib = base / "custom_stdlib"
         shutil.move(str(install_dir / "stdlib"), str(moved_stdlib))
         r_missing = run([str(install_dir / "dew"), "check", str(app)], cwd=user_dir, env=clean_env)
         assert_fail(r_missing, "installed layout: missing stdlib without DEW_STDLIB_DIR")
+
+        plain = user_dir / "plain.dew"
+        plain.write_text("pub fn main() -> I32 { 0 }\n", encoding="utf-8")
+        # Stale dir with io.dew but no manifest.json must NOT crash plain programs
+        stale_stdlib = base / "stale_stdlib"
+        stale_stdlib.mkdir()
+        shutil.copy2(moved_stdlib / "io.dew", stale_stdlib / "io.dew")
+        stale_env = {**clean_env, "DEW_STDLIB_DIR": str(stale_stdlib)}
+        r_plain_native = run([str(install_dir / "dew"), "check", str(plain)], cwd=user_dir, env=stale_env)
+        assert_ok(r_plain_native, "installed layout: missing manifest.json fallback (native)")
+        r_plain_py = run(
+            [sys.executable, str(ROOT / "dew"), "check", str(plain)],
+            cwd=user_dir,
+            env={**stale_env, "DEW_USE_PYTHON_CLI": "1"},
+        )
+        assert_ok(r_plain_py, "installed layout: missing manifest.json fallback (python)")
 
         env_override = {**clean_env, "DEW_STDLIB_DIR": str(moved_stdlib)}
         r2 = run([str(install_dir / "dew"), "run", str(app)], cwd=user_dir, env=env_override)

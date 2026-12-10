@@ -1132,6 +1132,54 @@ async function testStdlibAutoResolutionLsp() {
       });
       assert.equal(checkRes.exitCode, 0, `LSP compileCheck on auto-stdlib file failed: ${checkRes.stderr}`);
 
+      // Inline source compileCheck also auto-resolves stdlib
+      const inlineCheck = await client.request('dewdrop/compileCheck', {
+        source: 'pub fn main() -> I32 { write_ln("inline"); 0 }\n',
+        fileName: 'inline.dew',
+        target: 'wasm32-wasi',
+      });
+      assert.equal(inlineCheck.exitCode, 0, `LSP inline compileCheck failed: ${inlineCheck.stderr}`);
+
+      // Rename on auto-resolved stdlib symbol `write_ln` MUST be rejected
+      const prepStdlibRename = await client.request('textDocument/prepareRename', {
+        textDocument: { uri: appUri },
+        position: { line: 3, character: 6 },
+      });
+      assert.equal(prepStdlibRename, null, 'prepareRename on stdlib symbol write_ln must return null');
+      await assert.rejects(
+        () => client.request('textDocument/rename', {
+          textDocument: { uri: appUri },
+          position: { line: 3, character: 6 },
+          newName: 'my_write_ln',
+        }),
+        /standard library/i,
+        'rename on stdlib symbol write_ln must be rejected',
+      );
+
+      // Opening a stdlib file directly loads only its manifest deps closure (not all 46 stdlib files)
+      const bytesStdPath = path.join(REPO_ROOT, 'stdlib', 'bytes.dew');
+      const bytesStdUri = pathToFileURL(bytesStdPath).href;
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: bytesStdUri, languageId: 'dew', version: 1, text: fs.readFileSync(bytesStdPath, 'utf8') },
+      });
+      assert.deepEqual(await client.waitForDiagnostics(bytesStdUri), [], 'stdlib/bytes.dew opened directly should have 0 diagnostics');
+
+      const filesStdPath = path.join(REPO_ROOT, 'stdlib', 'files.dew');
+      const filesCheck = await client.request('dewdrop/compileCheck', {
+        textDocument: { uri: pathToFileURL(filesStdPath).href },
+        target: 'wasm32-wasi',
+      });
+      assert.equal(filesCheck.files.length, 2, `Opening stdlib/files.dew should scope to 2 closure files (bytes, files), got ${JSON.stringify(filesCheck.files)}`);
+
+      const ioPath = path.join(REPO_ROOT, 'stdlib', 'io.dew');
+      const ioUri = pathToFileURL(ioPath).href;
+      const ioCheck = await client.request('dewdrop/compileCheck', {
+        textDocument: { uri: ioUri },
+        target: 'wasm32-wasi',
+      });
+      assert.equal(ioCheck.files.length, 3, `Opening stdlib/io.dew should scope to 3 closure files (bytes, types, io), got ${JSON.stringify(ioCheck.files)}`);
+
       // dew.json "stdlib": ["btree"]
       client.clearNotifications();
       client.notify('textDocument/didOpen', {
