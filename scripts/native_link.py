@@ -19,7 +19,8 @@ REGISTER_HOST = "scripts/native_register_host.c"
 
 
 def compiler_hot_paths(args, target, tasks):
-    return (args.compiler_host and target in ("x86_64", "riscv64") and not tasks
+    return (args.compiler_host
+            and (target == "x86_64" or (target == "riscv64" and not tasks))
             and not getattr(args, "native_debug_inspect", False))
 
 
@@ -88,6 +89,7 @@ def check_freestanding(elf_headers, symbols):
         raise AssertionError("Native fixture does not contain the runtime's entry point")
     optional_entries = {
         b"dw_run", b"dw_main", b"dw_on_event", b"dw_bridge_entry", b"dh_before_run", b"dh_options",
+        b"dw_emit_parallel_worker",
     }
     undefined = [
         name for binding, name in re.findall(rb"\b(\w+)[ \t]+\w+[ \t]+UND[ \t]+(\S+)$", symbols, re.M)

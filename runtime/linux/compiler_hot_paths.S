@@ -15,14 +15,18 @@ __wrap_\name:
     .size __wrap_\name, .-__wrap_\name
 .endm
 
-/* r10 receives the command context. Leave all argument registers intact. */
+/* r10 receives the active checked context. Leave all argument registers intact. */
 .macro context slow
+    mov %fs:8, %r10
+    test %r10, %r10
+    jnz .Lctx_ok_\@
     lea dd_checked_state(%rip), %r10
     mov %fs:0, %rax
     test %rax, %rax
     je \slow
     cmp %rax, 48(%r10)
     jne \slow
+.Lctx_ok_\@:
 .endm
 
 /* r10 receives a live whole-array slot, after validating its generation. */
