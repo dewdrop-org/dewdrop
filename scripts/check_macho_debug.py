@@ -10,7 +10,6 @@ import sys
 import tempfile
 
 from build_debug import package, verify_desktop
-from build_self_host import write_debug_source_package
 from check_debug_bundle import configure_source_breakpoints, unpack_bundle
 from check_debug_probe import TIMEOUT, expect, run
 from check_dew_debugger import (adapter, check_attach_wait, check_thread_control, checked_data, checked_failure,
@@ -71,13 +70,8 @@ def stage(args, compiler, kind, arch, directory):
         work = Path(temporary)
         artifact = work / "application.o"
         for name, sources in cases(kind).items():
-            if kind == "bootstrap":
-                package, mapping = work / "package.dew", work / "package.sources"
-                write_debug_source_package(sources, package, mapping)
-                run(compiler, *flags, "--debug-source-map", mapping, package, artifact)
-            else:
-                with artifact.open("wb") as output:
-                    run(compiler, *flags, *sources, stdout=output)
+            with artifact.open("wb") as output:
+                run(compiler, *flags, *sources, stdout=output)
             objects = directory / f"{name}.objects"
             run(sys.executable, ROOT / "scripts/link_native.py", target, artifact, objects,
                 f"--runtime-{kind}", compiler, "--emit-macos-objects", "--clang", args.clang)
@@ -253,7 +247,6 @@ def check(args, work, artifacts, kind, arch, native):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bootstrap", default=ROOT / "build/dewdrop", type=Path)
     parser.add_argument("--compiler", default=ROOT / "build/dewdrop-dew", type=Path)
     parser.add_argument("--arch", choices=ARCHITECTURES, action="append")
     mode = parser.add_mutually_exclusive_group()
@@ -274,7 +267,7 @@ def main():
     if args.native and (args.output or not native or args.arch and any(arch != native for arch in args.arch)):
         parser.error("--native requires a matching macOS host and an execution test")
     arches = args.arch or ((native,) if args.native else ARCHITECTURES)
-    compilers = {"bootstrap": args.bootstrap, "dew": args.compiler}
+    compilers = {"dew": args.compiler}
     if args.output:
         output = args.output.resolve()
         if output.exists():

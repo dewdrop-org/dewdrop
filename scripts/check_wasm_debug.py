@@ -320,7 +320,6 @@ def check_linked_provider(wasmtime, artifact):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
-    parser.add_argument("--bootstrap", type=Path, default=ROOT / "build/dewdrop")
     parser.add_argument("--wasmtime", type=Path, required=True, help="path to the pinned Wasmtime executable")
     parser.add_argument("--lldb", default="lldb")
     parser.add_argument("--dwarfdump", default="llvm-dwarfdump")
@@ -336,59 +335,47 @@ def main():
             provider = work / f"{namespace}.wasm"
             run(("wat2wasm", MEMORY.with_name(source), "-o", provider))
             providers.extend(("--link-module", namespace, provider))
-        for compiler, bootstrap in ((args.bootstrap, True), (args.compiler, False)):
-            for profile in ("line", "full"):
-                object_file = work / f"{compiler.name}-{profile}.object.wasm"
-                artifact = work / f"{compiler.name}-{profile}.wasm"
-                build(compiler.resolve(), bootstrap, object_file, profile)
-                check_source_model(object_file)
-                run((sys.executable, ROOT / "scripts/link_wasm.py", object_file, artifact, "--debug-dwarf"))
-                run(("wasm-validate", artifact))
-                run((args.dwarfdump, "--verify", artifact))
-                image_model(artifact.read_bytes())
-                if any(name.startswith(LINK_EXPORT_PREFIX) for kind, data in sections(artifact.read_bytes()) if kind == 7
-                       for name, _, _ in exports(data)):
-                    raise AssertionError("temporary Wasm debug exports escaped the final link")
-                check_source_session(args.lldb, wasmtime, artifact, profile)
-                print(f"{compiler.name} {profile}: final WASI source stops, frames and stepping passed" +
-                      (" with scalar inspection" if profile == "full" else ""))
-                if profile == "full":
-                    check_adapter(wasmtime, artifact)
-                    print(f"{compiler.name}: Dew DAP Wasmtime launch, source steps and read-only inspection passed")
-            object_file = work / f"{compiler.name}-failure.object.wasm"
-            artifact = work / f"{compiler.name}-failure.wasm"
-            build(compiler.resolve(), bootstrap, object_file, "full", FAILURE)
+        compiler = args.compiler
+        bootstrap = False
+        for profile in ("line", "full"):
+            object_file = work / f"{compiler.name}-{profile}.object.wasm"
+            artifact = work / f"{compiler.name}-{profile}.wasm"
+            build(compiler.resolve(), bootstrap, object_file, profile)
+            check_source_model(object_file)
             run((sys.executable, ROOT / "scripts/link_wasm.py", object_file, artifact, "--debug-dwarf"))
-            check_checked_failure(wasmtime, artifact)
-            check_cli_failure(args.lldb, wasmtime, artifact)
-            print(f"{compiler.name}: Wasmtime checked failure code, live stack and exit diagnostic passed")
-            object_file = work / f"{compiler.name}-memory.object.wasm"
-            artifact = work / f"{compiler.name}-memory.wasm"
-            build(compiler.resolve(), bootstrap, object_file, "full", MEMORY)
-            run((sys.executable, ROOT / "scripts/link_wasm.py", object_file, artifact, "--debug-dwarf", *providers))
-            check_independent_memories(wasmtime, artifact)
-            print(f"{compiler.name}: distinct linked memories, foreign call, growth and continuation passed")
+            run(("wasm-validate", artifact))
+            run((args.dwarfdump, "--verify", artifact))
+            image_model(artifact.read_bytes())
+            if any(name.startswith(LINK_EXPORT_PREFIX) for kind, data in sections(artifact.read_bytes()) if kind == 7
+                   for name, _, _ in exports(data)):
+                raise AssertionError("temporary Wasm debug exports escaped the final link")
+            check_source_session(args.lldb, wasmtime, artifact, profile)
+            print(f"{compiler.name} {profile}: final WASI source stops, frames and stepping passed" +
+                  (" with scalar inspection" if profile == "full" else ""))
+            if profile == "full":
+                check_adapter(wasmtime, artifact)
+                print(f"{compiler.name}: Dew DAP Wasmtime launch, source steps and read-only inspection passed")
+        object_file = work / f"{compiler.name}-failure.object.wasm"
+        artifact = work / f"{compiler.name}-failure.wasm"
+        build(compiler.resolve(), bootstrap, object_file, "full", FAILURE)
+        run((sys.executable, ROOT / "scripts/link_wasm.py", object_file, artifact, "--debug-dwarf"))
+        check_checked_failure(wasmtime, artifact)
+        check_cli_failure(args.lldb, wasmtime, artifact)
+        print(f"{compiler.name}: Wasmtime checked failure code, live stack and exit diagnostic passed")
+        object_file = work / f"{compiler.name}-memory.object.wasm"
+        artifact = work / f"{compiler.name}-memory.wasm"
+        build(compiler.resolve(), bootstrap, object_file, "full", MEMORY)
+        run((sys.executable, ROOT / "scripts/link_wasm.py", object_file, artifact, "--debug-dwarf", *providers))
+        check_independent_memories(wasmtime, artifact)
+        print(f"{compiler.name}: distinct linked memories, foreign call, growth and continuation passed")
         object_file = work / "serial.object.wasm"
         artifact = work / "serial.wasm"
         build(args.compiler.resolve(), False, object_file, "full", TASKS)
         run((sys.executable, ROOT / "scripts/link_wasm.py", object_file, artifact, "--debug-dwarf"))
         check_serial_tasks(wasmtime, artifact)
         print("Dew serial tasks: parent and child IDs, entry, selection, completion and join passed")
-        for source, options, inspect in ((CALLBACK, ("--fixture-host",), check_callback),
-                                         (TRAP, providers, check_hardware_trap)):
-            object_file = work / f"{source.stem}.object.wasm"
-            artifact = work / f"{source.stem}.wasm"
-            build(args.bootstrap.resolve(), True, object_file, "full", source)
-            run((sys.executable, ROOT / "scripts/link_wasm.py", object_file, artifact, "--debug-dwarf", *options))
-            inspect(wasmtime, artifact)
         provider = work / "dew-provider.wasm"
         build(args.compiler.resolve(), False, provider, "full", PROVIDER)
-        object_file = work / "root.object.wasm"
-        artifact = work / "root.wasm"
-        build(args.bootstrap.resolve(), True, object_file, "full", ROOTS)
-        run((sys.executable, ROOT / "scripts/link_wasm.py", object_file, artifact, "--debug-dwarf", "--link-module", "probe", provider))
-        check_root(wasmtime, artifact)
-        print("Wasmtime callback, hardware trap and typed root-memory inspection passed")
         object_file = work / "linked.object.wasm"
         artifact = work / "linked.wasm"
         build(args.compiler.resolve(), False, object_file, "full", LINKED)

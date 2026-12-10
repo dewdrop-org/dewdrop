@@ -92,8 +92,6 @@ def compile_source(args, source, output, target="x86_64", *, system=None):
 
 def task_runtime_options(args):
     options = [f"-Dvectors_enabled={args.vectors_enabled}"]
-    if args.runtime_bootstrap is not None:
-        options.extend(("--runtime-bootstrap", args.runtime_bootstrap.resolve()))
     if args.runtime_dew is not None:
         options.extend(("--runtime-dew", args.runtime_dew.resolve()))
     return options

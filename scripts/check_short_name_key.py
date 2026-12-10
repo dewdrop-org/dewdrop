@@ -26,7 +26,6 @@ def main():
         runner = (qemu, "-cpu", "max")
 
     args.runtime_dew = args.compiler.resolve()
-    args.runtime_bootstrap = None
     args.compiler_host = True
     args.vectors_enabled = "true"
     with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="short-name-key-") as directory:

@@ -181,33 +181,21 @@ HARD_BOUND_CALL = BOUND_CALL_SETUP + """    let value: U32 = handler
 class Compiler:
     name: str
     path: Path
-    bootstrap: bool
 
     def compile(self, source, artifact, arch):
         flags = (f"-Dtarget={arch}", "-Dos=linux")
-        argv = (self.path, *flags, source)
-        if self.bootstrap:
-            result = invoke((*argv, artifact))
-        else:
-            result = invoke(argv)
-            artifact.write_bytes(result.stdout)
+        result = invoke((self.path, *flags, source))
+        artifact.write_bytes(result.stdout)
         if result.returncode != 0 or not artifact.is_file() or artifact.read_bytes()[:4] != b"\x7fELF":
-            diagnostic = result.stdout if self.bootstrap else result.stderr
-            raise AssertionError(f"{self.name} {source.name}: native compilation failed: {diagnostic!r}")
+            raise AssertionError(f"{self.name} {source.name}: native compilation failed: {result.stderr!r}")
 
     def reject(self, source, arch, line, column, token=None, message=None):
+        del token
         flags = (f"-Dtarget={arch}", "-Dos=linux")
-        if self.bootstrap:
-            result = invoke((self.path, *flags, "--check", source))
-            diagnostic = result.stdout
-            location = f"line {line}:{column}:".encode()
-            reported_token = f"(at `{token}`)".encode() in diagnostic
-        else:
-            result = invoke((self.path, *flags, source))
-            diagnostic = result.stderr
-            location = f"{source.name}:{line}:{column}\n".encode()
-            reported_token = not result.stdout
-        if (result.returncode != 1 or location not in diagnostic or not reported_token
+        result = invoke((self.path, *flags, source))
+        diagnostic = result.stderr
+        location = f"{source.name}:{line}:{column}\n".encode()
+        if (result.returncode != 1 or location not in diagnostic or result.stdout
                 or (message is not None and message not in diagnostic)):
             raise AssertionError(f"{self.name} {source.name}: expected rejection at {line}:{column}, "
                                  f"got exit {result.returncode} and diagnostic {diagnostic!r}")
@@ -221,9 +209,8 @@ def compile_and_run(compiler, source, work, arch):
     name = f"{source.stem}-{compiler.name}"
     artifact, executable = work / f"{name}.o", work / name
     compiler.compile(source, artifact, arch)
-    runtime = "--runtime-bootstrap" if compiler.bootstrap else "--runtime-dew"
     linked = invoke((sys.executable, ROOT / "scripts/link_native.py", f"linux-{arch}",
-                     artifact, executable, runtime, compiler.path), timeout=60)
+                     artifact, executable, "--runtime-dew", compiler.path), timeout=60)
     if linked.returncode != 0:
         raise AssertionError(f"{name}: native link failed: {linked.stderr!r}")
     run = invoke((executable,), timeout=8)
@@ -232,21 +219,18 @@ def compile_and_run(compiler, source, work, arch):
                              f"stdout {run.stdout!r}, stderr {run.stderr!r}")
 
 
-def check(compilers, work, arch):
-    oracle, self_hosted = compilers
+def check(self_hosted, work, arch):
     for newline, suffix in ((b"\n", "lf"), (b"\r\n", "crlf")):
         for fixture, contents in (("ambiguous-minus", AMBIGUOUS_MINUS), ("continuations", SOFT_AND_COMMENTS)):
             source = work / f"{fixture}-{suffix}.dew"
             source.write_bytes(contents.encode("ascii").replace(b"\n", newline))
-            for compiler in compilers:
-                compile_and_run(compiler, source, work, arch)
-            print(f"{fixture} {suffix.upper()}: Goose and self-hosted executables exited 42", flush=True)
+            compile_and_run(self_hosted, source, work, arch)
+            print(f"{fixture} {suffix.upper()}: self-hosted executable exited 42", flush=True)
         for name, contents, line, column, token in REJECTIONS:
             source = work / f"{name}-{suffix}.dew"
             source.write_bytes(contents.encode("ascii").replace(b"\n", newline))
-            for compiler in compilers:
-                compiler.reject(source, arch, line, column, token)
-        print(f"{suffix.upper()}: both compilers rejected all {len(REJECTIONS)} hard breaks", flush=True)
+            self_hosted.reject(source, arch, line, column, token)
+        print(f"{suffix.upper()}: self-hosted compiler rejected all {len(REJECTIONS)} hard breaks", flush=True)
 
         soft = work / f"soft-bound-call-{suffix}.dew"
         hard = work / f"hard-bound-call-{suffix}.dew"
@@ -254,26 +238,21 @@ def check(compilers, work, arch):
         hard.write_bytes(HARD_BOUND_CALL.encode("ascii").replace(b"\n", newline))
         compile_and_run(self_hosted, soft, work, arch)
         self_hosted.reject(hard, arch, 4, 9)
-        for variant in (soft, hard):
-            oracle.reject(variant, arch, 3, 18, "fn", b"unknown type")
-        print(f"{suffix.upper()}: self-hosted bound-call continuation checked; Goose lacks fn pointer types",
-              flush=True)
+        print(f"{suffix.upper()}: self-hosted bound-call continuation checked", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
-    parser.add_argument("--oracle", type=Path, default=ROOT / "build/dewdrop")
     args = parser.parse_args()
     arch = native_host_arch()
     if native_host_os() != "linux" or arch not in SELF_HOST_NATIVE_TARGETS:
         parser.error("the native line-break regression requires a supported Linux host")
-    compilers = (Compiler("goose", args.oracle.resolve(strict=True), True),
-                 Compiler("self-hosted", args.compiler.resolve(strict=True), False))
+    self_hosted = Compiler("self-hosted", args.compiler.resolve(strict=True))
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=build, prefix="expression-line-breaks-") as directory:
-        check(compilers, Path(directory), arch)
+        check(self_hosted, Path(directory), arch)
 
 
 if __name__ == "__main__":

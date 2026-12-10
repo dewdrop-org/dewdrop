@@ -15,7 +15,7 @@ from time import perf_counter
 
 import wasmtime
 
-from check_bootstrap import check_feature_flags, check_target_flags
+from check_feature_flags import check_feature_flags, check_target_flags
 from build_self_host import combined_source, source_files
 from check_self_host_native import (
     CASES, NATIVE_TARGETS, PACKAGE_CASE, REBUILD_CASES, REJECTED, ROOT, SELF_SOURCE, check_source_files, fixture_profile,
@@ -126,16 +126,10 @@ def check_fixtures(compiler, fixtures, runner, directory):
     check_match(artifact)
     free_dot = Host(fixtures / "free-function-dot-call.wasm")
     if free_dot.instance.exports(free_dot.store)["main"](free_dot.store) != 42:
-        raise RuntimeError("bootstrap free-function dot call failed")
+        raise RuntimeError("free-function dot call failed")
     expect_output(runner(fixtures / "free-function-dot-call.dew", artifact, diagnostic), artifact, diagnostic,
                   fixtures / "free-function-dot-call.wasm")
-    dot_bootstrap = Host(fixtures / "dot-calls.bootstrap.wasm")
-    if dot_bootstrap.instance.exports(dot_bootstrap.store)["main"](dot_bootstrap.store) != 42:
-        raise RuntimeError("bootstrap dot-calls fixture failed")
-    inherent = Host(fixtures / "inherent-method.wasm")
-    if inherent.instance.exports(inherent.store)["main"](inherent.store) != 42:
-        raise RuntimeError("bootstrap instance call failed")
-    print(f"{len(CASES)} Goose reference modules, {len(REJECTED)} invalid inputs and match execution passed")
+    print(f"{len(CASES)} reference modules, {len(REJECTED)} invalid inputs and match execution passed")
 
 
 def check_execution_fixtures(compiler, fixtures, runner, directory):
@@ -163,11 +157,9 @@ def check_execution_fixtures(compiler, fixtures, runner, directory):
             if host.instance.exports(host.store)["main"](host.store) != 42:
                 raise RuntimeError(f"{name}: Wasmtime execution fixture failed")
         if name == "prelude":
-            bootstrap = Host(fixtures / "prelude.bootstrap.wasm")
-            for engine in (bootstrap, host):
-                exports = engine.instance.exports(engine.store)
-                if any(exports[entry](engine.store) != 42 for entry in ("option", "result")):
-                    raise RuntimeError("compiler prelude did not expose both enums")
+            exports = host.instance.exports(host.store)
+            if any(exports[entry](host.store) != 42 for entry in ("option", "result")):
+                raise RuntimeError("compiler prelude did not expose both enums")
         if name in ("simd-loops", "return-facts"):
             wat = subprocess.check_output(("wasm-dis", "--enable-multimemory", wasm), text=True)
             export = "unrolled" if name == "simd-loops" else "mu_observer"

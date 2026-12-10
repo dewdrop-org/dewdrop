@@ -268,7 +268,7 @@ pub fn main() -> U32 {
     assert bad_build.returncode != 0, "expected dew build to reject opaque construction across dew.json packages"
 
 
-def check_thin_newtype_enums(compiler: pathlib.Path, bootstrap: pathlib.Path, tmp: pathlib.Path) -> None:
+def check_thin_newtype_enums(compiler: pathlib.Path, tmp: pathlib.Path) -> None:
     fixture = ROOT / "fixtures" / "opaque-newtypes.dew"
 
     # 1. Zero-overhead IR check on self-hosted compiler.
@@ -385,7 +385,7 @@ pub fn main() -> U32 {
         f.write_text(src, encoding="utf-8")
         compile_self_host(compiler, ["-Dtarget=x86_64", str(f)], expect_ok=False)
 
-    # 6. Freestanding thin scalar newtype enum (self-host + Goose bootstrap).
+    # 6. Freestanding thin scalar newtype enum.
     fs_src = tmp / "freestanding_newtype.dew"
     fs_src.write_text(
         """
@@ -434,32 +434,16 @@ pub fn complete() -> Done {
     done_wat = run(["wasm2wat", str(done_wasm)]).stdout.decode("utf-8", "replace")
     assert '(import "host" "finish"' in done_wat
 
-    # 8. Goose bootstrap compiler parity on opaque + thin newtypes + freestanding + native + extern Unit wrapper.
-    boot_wasm = tmp / "boot_checked.wasm"
-    run([str(bootstrap), "-Dtarget=wasm32-unknown", str(fixture), str(boot_wasm)])
-    run(["wasm-validate", "--enable-all", str(boot_wasm)])
-    for target in ("x86_64", "aarch64", "riscv64"):
-        run([str(bootstrap), f"-Dtarget={target}", str(fixture), str(tmp / f"boot_{target}.o")])
-    boot_done_wasm = tmp / "boot_done.wasm"
-    run([str(bootstrap), "-Dtarget=wasm32-unknown", str(done_src), str(boot_done_wasm)])
-    run(["wasm-validate", "--enable-all", str(boot_done_wasm)])
-    boot_fs_wasm = tmp / "boot_fs.wasm"
-    run([str(bootstrap), "-Dtarget=wasm32-unknown", str(fs_src), str(boot_fs_wasm)])
-    run(["wasm-validate", "--enable-all", str(boot_fs_wasm)])
-    boot_bad = run([str(bootstrap), "--check", str(tmp / "reject_nominal_plain.dew")], check=False)
-    assert boot_bad.returncode != 0, "expected bootstrap compiler to reject nominal mismatch"
-
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--compiler", type=pathlib.Path, default=ROOT / "build" / "dewdrop-dew")
-    parser.add_argument("--bootstrap", type=pathlib.Path, default=ROOT / "build" / "dewdrop")
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="dew-opaque-newtypes-") as d:
         tmp = pathlib.Path(d)
         check_opaque_modules(args.compiler.resolve(), tmp)
-        check_thin_newtype_enums(args.compiler.resolve(), args.bootstrap.resolve(), tmp)
+        check_thin_newtype_enums(args.compiler.resolve(), tmp)
 
     print("opaque ADT and thin single-value newtype enum checks passed")
 

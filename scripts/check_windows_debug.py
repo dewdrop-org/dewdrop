@@ -301,7 +301,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     windows = native_host_os() == "windows"
     executable = ".exe" if windows else ""
-    parser.add_argument("--bootstrap", default=ROOT / f"build/dewdrop{executable}", type=Path)
     parser.add_argument("--compiler", default=ROOT / f"build/dewdrop-dew{executable}", type=Path)
     parser.add_argument("--arch", choices=ARCHITECTURES, action="append")
     mode = parser.add_mutually_exclusive_group()
@@ -319,7 +318,7 @@ def main():
     if args.native and (args.output or not native or args.arch and any(arch != native for arch in args.arch)):
         parser.error("--native requires a matching Windows host and an execution test")
     arches = args.arch or ((native,) if args.native else ARCHITECTURES)
-    compilers = {"bootstrap": args.bootstrap, "dew": args.compiler}
+    compilers = {"dew": args.compiler}
     if args.output:
         output = args.output.resolve()
         if output.exists():

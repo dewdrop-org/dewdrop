@@ -111,7 +111,6 @@ def run_probe(executable):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=ROOT / "build" / "dewdrop-dew")
-    parser.add_argument("--runtime-bootstrap", type=Path)
     parser.add_argument("--clang", default="clang")
     parser.add_argument("--lld", default="lld")
     parser.add_argument("--serve", type=Path, help=argparse.SUPPRESS)
@@ -134,8 +133,7 @@ def main():
         compiler = args.compiler.resolve()
         with obj.open("wb") as output:
             subprocess.run((compiler, f"-Dtarget={arch}", "-Dos=linux", *sources), stdout=output, check=True)
-        runtime = (("--runtime-bootstrap", args.runtime_bootstrap.resolve()) if args.runtime_bootstrap
-                   else ("--runtime-dew", compiler))
+        runtime = ("--runtime-dew", compiler)
         subprocess.run((sys.executable, ROOT / "scripts/link_native.py", f"linux-{arch}", obj, executable,
                         "--clang", args.clang, "--lld", args.lld, *runtime), check=True)
         subprocess.run(("unshare", "--user", "--map-root-user", "--mount", "--net", "--propagation", "private",

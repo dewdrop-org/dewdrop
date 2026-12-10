@@ -65,7 +65,6 @@ int main(void) {
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--compiler", type=Path, required=True)
     parser.add_argument("--cc", default="cc")
     args = parser.parse_args()
@@ -75,20 +74,14 @@ def main():
         host = root / "effects.c"
         source.write_text(SOURCE)
         host.write_text(HOST)
-        status = 0
-        for name in ("Goose", "Dew"):
-            artifact = root / f"{name}.o"
-            executable = root / name
-            if name == "Goose":
-                subprocess.run((args.oracle.resolve(), "-Dtarget=x86_64", source, artifact), check=True)
-            else:
-                with artifact.open("wb") as output:
-                    subprocess.run((args.compiler.resolve(), "-Dtarget=x86_64", source),
-                                   stdout=output, check=True)
-            subprocess.run((args.cc, "-O2", host, artifact, "-o", executable), check=True)
-            print(name, flush=True)
-            status |= subprocess.run((executable,)).returncode
-        return status
+        artifact = root / "Dew.o"
+        executable = root / "Dew"
+        with artifact.open("wb") as output:
+            subprocess.run((args.compiler.resolve(), "-Dtarget=x86_64", source),
+                           stdout=output, check=True)
+        subprocess.run((args.cc, "-O2", host, artifact, "-o", executable), check=True)
+        print("Dew", flush=True)
+        return subprocess.run((executable,)).returncode
 
 
 if __name__ == "__main__":
