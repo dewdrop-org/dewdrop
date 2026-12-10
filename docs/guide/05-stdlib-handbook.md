@@ -6,10 +6,36 @@ Dew's standard library lives in [`stdlib/`](../../stdlib/) as ordinary `.dew` so
 
 ## 1. How to Include Standard Library Modules
 
-Pass the `.dew` files you need alongside your application sources:
+The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, and `dew compile`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies**—with zero language syntax changes:
 
 ```sh
-./dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
+dew run app.dew          # automatically includes referenced stdlib modules + transitive deps
+dew build -o app app.dew
+dew test app_test.dew
+```
+
+### Explicit `dew.json` `"stdlib"` manifest list
+
+Projects can also pin stdlib modules explicitly in `dew.json` (accepting bare stems like `"io"` or filenames like `"io.dew"`). Transitive dependencies are expanded automatically:
+
+```json
+{
+  "name": "@example/app",
+  "version": "0.1.0",
+  "stdlib": ["io", "fs", "json"]
+}
+```
+
+### Safety rules & opt-out
+
+- **Opt out:** Pass `--no-auto-stdlib` to disable symbol-based auto-resolution (explicit `dew.json` `"stdlib"` entries and CLI file arguments still apply).
+- **Collision safety:** Auto-resolution never includes a stdlib module if any of its top-level declarations collide with a symbol declared in your own sources, and skips `freestanding;` compilation units.
+- **No duplicates:** Explicit `stdlib/*.dew` file arguments (e.g. `dew build app.dew stdlib/io.dew stdlib/bytes.dew stdlib/types.dew`) are deduplicated cleanly against auto-resolved modules.
+- **Raw ABI / prelude exclusions:** `wasi.dew`, `facet.dew`, and `option.dew` are never auto-included (`Option` is already in the prelude; list `wasi` or `facet` explicitly in `dew.json` `"stdlib"` or on the CLI when targeting raw WASI/Facet imports).
+- **Direct compiler invocation:** When invoking `build/dewdrop-dew` directly (without `dew build`/`run`/`check`/`test`/`bench`/`compile`), pass the `.dew` files explicitly:
+
+```sh
+build/dewdrop-dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
 ```
 
 ### Dependency rule

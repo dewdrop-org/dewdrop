@@ -1,8 +1,27 @@
-# Dew standard library: first shelf
+# Dew standard library
 
-Pass the needed standard-library files alongside your application's sources.
-All declarations share the package's scope. For the Goose bootstrap compiler,
-concatenate the sources into one file with line breaks between them.
+The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, and `dew compile`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies** based on the symbols your code uses—with zero language syntax changes:
+
+```sh
+dew run hello.dew        # auto-resolves stdlib/io.dew, stdlib/bytes.dew, stdlib/types.dew, etc.
+dew test app_test.dew    # auto-resolves referenced stdlib modules
+```
+
+You can also declare stdlib modules explicitly in `dew.json` (transitive dependencies are expanded automatically):
+
+```json
+{
+  "name": "@example/app",
+  "version": "0.1.0",
+  "stdlib": ["io", "fs", "json"]
+}
+```
+
+Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_STDLIB_DIR` to override the stdlib directory. Target-specific raw Wasm ABI files (`wasi.dew`, `facet.dew`) and `option.dew` (already in the compiler prelude) are never auto-included; modules that collide with a top-level declaration in your own sources are skipped automatically. When invoking `dewdrop` directly (or passing explicit `stdlib/*.dew` paths alongside your sources), all declarations continue to share one flat package scope and explicit stdlib paths are deduplicated cleanly.
+
+The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check`).
+
+## First shelf
 
 - `numbers.dew`: checked whole-string decimal parsers and append-based decimal
   formatting for `U32`, `I32`, `U64`, and `I64`.

@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""End-to-end verification of CLI & dew.json stdlib auto-resolution.
+
+Exercises BOTH the self-hosted native Dew CLI (`build/dew`) and the Python CLI
+wrapper (`DEW_USE_PYTHON_CLI=1 ./dew`) across all subcommands and safety rules.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def assert_ok(res: subprocess.CompletedProcess[str], label: str) -> None:
+    if res.returncode != 0:
+        raise AssertionError(
+            f"{label} failed (exit {res.returncode})\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
+
+
+def assert_fail(res: subprocess.CompletedProcess[str], label: str) -> None:
+    if res.returncode == 0:
+        raise AssertionError(
+            f"{label} unexpectedly succeeded\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
+
+
+def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str]) -> None:
+    print(f"Checking stdlib auto-resolution via {mode_name}...")
+    with tempfile.TemporaryDirectory(prefix=f"dew-stdlib-auto-{mode_name}-") as td:
+        work = Path(td)
+
+        # 1. Single-file `dew run hello.dew` calling write_ln + map_new with ZERO manual stdlib args
+        hello = work / "hello.dew"
+        hello.write_text(
+            'pub fn main() -> I32 {\n'
+            '    let m = map_new();\n'
+            '    map_put(&m, 7u64, 42u64);\n'
+            '    write_ln("Hello, world!");\n'
+            '    if map_get(&m, 7u64, 0u64) == 42u64 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "run", str(hello)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: dew run hello.dew")
+        assert r.stdout == "Hello, world!\n", f"unexpected stdout: {r.stdout!r}"
+
+        # 2. `dew build`, `dew check`, `dew compile` with ZERO manual stdlib args
+        hello_bin = work / "hello_bin"
+        r = run([*dew_cmd, "build", "-o", str(hello_bin), str(hello)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: dew build hello.dew")
+        exec_r = run([str(hello_bin)], cwd=work, env=base_env)
+        assert_ok(exec_r, f"{mode_name}: execute hello_bin")
+        assert exec_r.stdout == "Hello, world!\n"
+
+        r = run([*dew_cmd, "check", str(hello)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: dew check hello.dew")
+
+        hello_obj = work / "hello.o"
+        r = run([*dew_cmd, "compile", "-o", str(hello_obj), str(hello)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: dew compile hello.dew")
+        assert hello_obj.is_file() and hello_obj.stat().st_size > 0
+
+        # 3. `dew test` and `dew bench` using hash, json, fs, flags, process with ZERO manual stdlib args
+        multi = work / "multi_stdlib.dew"
+        multi.write_text(
+            'test "hash + json + fs + flags + process auto-resolve" {\n'
+            '    // hash\n'
+            '    let m = map_new();\n'
+            '    map_put(&m, 1u64, 99u64);\n'
+            '    assert(map_get(&m, 1u64, 0u64) == 99u64);\n'
+            '    // json\n'
+            '    let raw: Array<U8> = [];\n'
+            '    bytes_append_string(&raw, "{\\"ok\\":true}");\n'
+            '    let toks: Array<U32> = [];\n'
+            '    assert(json_parse(&raw, &toks) == 0u32);\n'
+            '    // fs (transitive: types, bytes, io, fs)\n'
+            '    let cwd_dir = fs_cwd();\n'
+            '    assert(cwd_dir.handle >= 0u32);\n'
+            '    // flags (transitive: bytes, args, flags)\n'
+            '    let fl = flags_new("demo", "demo cli");\n'
+            '    flag_bool(&fl, "verbose", \'v\', "verbose output");\n'
+            '    assert(!flag_has(&fl, "verbose"));\n'
+            '    // process (transitive: types, bytes, io, env, path, fs, process)\n'
+            '    assert(process_pid() > 0u32);\n'
+            '}\n'
+            'bench "auto stdlib hash lookup" {\n'
+            '    let m = map_new();\n'
+            '    map_put(&m, 7u64, 123u64);\n'
+            '    let _ = black_box(map_get(&m, black_box(7u64), 0u64));\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "test", str(multi)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: dew test multi_stdlib.dew")
+        assert "1 passed, 0 failed" in r.stdout, f"unexpected test output: {r.stdout!r}"
+
+        r = run(
+            [*dew_cmd, "bench", "--samples", "3", "--sample-ms", "5", "--warmup-ms", "5", "--json", str(multi)],
+            cwd=work,
+            env=base_env,
+        )
+        assert_ok(r, f"{mode_name}: dew bench multi_stdlib.dew")
+        assert '"auto stdlib hash lookup"' in r.stdout, f"unexpected bench output: {r.stdout!r}"
+
+        # 4. `dew.json` "stdlib": ["io", "btree.dew"] transitive expansion (even with --no-auto-stdlib!)
+        mf_proj = work / "manifest_proj"
+        (mf_proj / "src").mkdir(parents=True)
+        (mf_proj / "dew.json").write_text(
+            '{\n  "name": "@test/mf",\n  "version": "0.1.0",\n  "stdlib": ["io", "btree.dew"]\n}\n',
+            encoding="utf-8",
+        )
+        (mf_proj / "src" / "main.dew").write_text(
+            'pub fn main() -> I32 {\n'
+            '    let bt = btree_new();\n'
+            '    btree_put(&bt, 10u64, 42u64);\n'
+            '    write_ln("from-manifest");\n'
+            '    if btree_get(&bt, 10u64, 0u64) == 42u64 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        # Works with --no-auto-stdlib because dew.json explicitly declared ["io", "btree.dew"]
+        r = run([*dew_cmd, "run", "--no-auto-stdlib"], cwd=mf_proj, env=base_env)
+        assert_ok(r, f"{mode_name}: dew.json stdlib expansion")
+        assert r.stdout == "from-manifest\n", f"unexpected manifest run output: {r.stdout!r}"
+
+        # 4b. `dew.json` with unknown stdlib module -> clear error diagnostic
+        bad_mf = work / "bad_manifest_proj"
+        bad_mf.mkdir()
+        (bad_mf / "dew.json").write_text(
+            '{"name": "@test/bad", "version": "0.1.0", "stdlib": ["io", "does_not_exist"]}\n',
+            encoding="utf-8",
+        )
+        (bad_mf / "main.dew").write_text("pub fn main() -> I32 { 0 }\n", encoding="utf-8")
+        r = run([*dew_cmd, "check"], cwd=bad_mf, env=base_env)
+        assert_fail(r, f"{mode_name}: dew.json unknown stdlib module")
+        assert "does_not_exist" in r.stderr, f"expected unknown module name in stderr: {r.stderr!r}"
+
+        # 4c. `dew.json` with non-array "stdlib" -> clear error diagnostic
+        bad_type_mf = work / "bad_type_manifest_proj"
+        bad_type_mf.mkdir()
+        (bad_type_mf / "dew.json").write_text(
+            '{"name": "@test/badtype", "version": "0.1.0", "stdlib": "io"}\n',
+            encoding="utf-8",
+        )
+        (bad_type_mf / "main.dew").write_text("pub fn main() -> I32 { 0 }\n", encoding="utf-8")
+        r = run([*dew_cmd, "check"], cwd=bad_type_mf, env=base_env)
+        assert_fail(r, f"{mode_name}: dew.json non-array stdlib")
+        assert "stdlib" in r.stderr, f"expected stdlib error in stderr: {r.stderr!r}"
+
+        # 5. User-defined symbols colliding with stdlib names (no false collision!)
+        collision = work / "collision.dew"
+        collision.write_text(
+            'struct Range {\n'
+            '    lo: I32\n'
+            '    hi: I32\n'
+            '}\n'
+            'enum Ordering {\n'
+            '    Same\n'
+            '}\n'
+            'fn read_file(x: I32) -> I32 { x + 1 }\n'
+            'pub fn main() -> I32 {\n'
+            '    let r = Range::{ lo: 1; hi: 5 };\n'
+            '    let _ = Ordering::Same;\n'
+            '    let v = read_file(r.lo + r.hi);\n'
+            '    if v == 7 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "run", str(collision)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: user symbol collision avoidance")
+
+        # 6. Explicit stdlib file arguments mixed with auto-resolution (zero duplicates!)
+        mixed = work / "mixed.dew"
+        mixed.write_text(
+            'pub fn main() -> I32 {\n'
+            '    let m = map_new();\n'
+            '    map_put(&m, 1u64, 5u64);\n'
+            '    write_ln("mixed-ok");\n'
+            '    if map_get(&m, 1u64, 0u64) == 5u64 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run(
+            [
+                *dew_cmd,
+                "run",
+                str(mixed),
+                str(ROOT / "stdlib" / "io.dew"),
+                str(ROOT / "stdlib" / "bytes.dew"),
+                str(ROOT / "stdlib" / "types.dew"),
+            ],
+            cwd=work,
+            env=base_env,
+        )
+        assert_ok(r, f"{mode_name}: explicit stdlib + auto-resolution deduplication")
+        assert r.stdout == "mixed-ok\n"
+
+        # 7. `--no-auto-stdlib` disables auto-resolution across subcommands
+        for sub in (["check"], ["compile", "-o", str(work / "fail.o")], ["build", "-o", str(work / "fail_bin")], ["test"]):
+            r = run([*dew_cmd, *sub, "--no-auto-stdlib", str(hello)], cwd=work, env=base_env)
+            assert_fail(r, f"{mode_name}: dew {' '.join(sub)} --no-auto-stdlib")
+
+        # 8. Comments, string literals, and `freestanding;` do not trigger false auto-includes
+        comments_only = work / "comments.dew"
+        comments_only.write_text(
+            '// write_ln("in line comment") map_new()\n'
+            '/* fs_cwd() json_parse() btree_new() */\n'
+            'pub fn main() -> I32 {\n'
+            '    let s = "write_ln map_new read_file";\n'
+            '    if s.len > 0u32 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "run", str(comments_only)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: comments/strings ignored")
+
+        # 9. Prelude Option does not pull option.dew; wasi/facet are never auto-included
+        opt_prog = work / "opt_prog.dew"
+        opt_prog.write_text(
+            'pub fn main() -> I32 {\n'
+            '    let x: Option<I32> = Option::Some(0);\n'
+            '    match x { Option::Some(v) => v; Option::None => 1; }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "run", str(opt_prog)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: Option prelude without option.dew")
+
+        # 10. Local variable / struct field named `write` or `request` does not break builds
+        local_names = work / "local_names.dew"
+        local_names.write_text(
+            'struct Req { write: I32; request: I32 }\n'
+            'fn use_req(write: I32, request: I32) -> I32 {\n'
+            '    let r = Req::{ write: write; request: request };\n'
+            '    r.write + r.request\n'
+            '}\n'
+            'pub fn main() -> I32 {\n'
+            '    if use_req(20, 22) == 42 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "run", str(local_names)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: local/field names matching stdlib symbols")
+
+    print(f"  [ok] {mode_name} stdlib auto-resolution checks passed")
+
+
+def check_installed_layout() -> None:
+    print("Checking simulated installed toolchain layout (binary-relative stdlib/ and DEW_STDLIB_DIR)...")
+    with tempfile.TemporaryDirectory(prefix="dew-installed-layout-") as td:
+        base = Path(td)
+        install_dir = base / "toolchain"
+        install_dir.mkdir()
+        user_dir = base / "user_project"
+        user_dir.mkdir()
+
+        # Populate a clean installed layout outside the repo
+        shutil.copy2(ROOT / "build" / "dew", install_dir / "dew")
+        shutil.copy2(ROOT / "build" / "dewdrop-dew", install_dir / "dewdrop")
+        shutil.copy2(ROOT / "build" / "dewlink", install_dir / "dewlink")
+        shutil.copy2(ROOT / "build" / "dewtest", install_dir / "dewtest")
+        shutil.copytree(ROOT / "runtime", install_dir / "runtime")
+        shutil.copytree(ROOT / "stdlib", install_dir / "stdlib")
+
+        app = user_dir / "greet.dew"
+        app.write_text(
+            'pub fn main() -> I32 {\n'
+            '    write_ln("installed-ok");\n'
+            '    0\n'
+            '}\n',
+            encoding="utf-8",
+        )
+
+        # Clean environment pointing HOME away from ~/.dewdrop so ONLY binary-relative stdlib/ can resolve!
+        clean_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(base / "empty_home"),
+        }
+        (base / "empty_home").mkdir()
+
+        r1 = run([str(install_dir / "dew"), "run", str(app)], cwd=user_dir, env=clean_env)
+        assert_ok(r1, "installed layout: binary-relative stdlib/")
+        assert r1.stdout == "installed-ok\n", f"unexpected output: {r1.stdout!r}"
+
+        # Move stdlib/ away and verify DEW_STDLIB_DIR override works
+        moved_stdlib = base / "custom_stdlib"
+        shutil.move(str(install_dir / "stdlib"), str(moved_stdlib))
+        r_missing = run([str(install_dir / "dew"), "check", str(app)], cwd=user_dir, env=clean_env)
+        assert_fail(r_missing, "installed layout: missing stdlib without DEW_STDLIB_DIR")
+
+        env_override = {**clean_env, "DEW_STDLIB_DIR": str(moved_stdlib)}
+        r2 = run([str(install_dir / "dew"), "run", str(app)], cwd=user_dir, env=env_override)
+        assert_ok(r2, "installed layout: DEW_STDLIB_DIR override")
+        assert r2.stdout == "installed-ok\n", f"unexpected output: {r2.stdout!r}"
+
+        # Also test Python CLI with DEW_STDLIB_DIR from outside the repo
+        py_env = {**env_override, "DEW_USE_PYTHON_CLI": "1"}
+        r3 = run([sys.executable, str(ROOT / "dew"), "check", str(app)], cwd=user_dir, env=py_env)
+        assert_ok(r3, "installed layout: Python CLI with DEW_STDLIB_DIR")
+
+    print("  [ok] installed layout & DEW_STDLIB_DIR checks passed")
+
+
+def main() -> int:
+    # 0. Verify stdlib/manifest.json is up to date with stdlib/*.dew
+    mf_check = run([sys.executable, str(ROOT / "scripts" / "generate_stdlib_manifest.py"), "--check"], cwd=ROOT, env=os.environ.copy())
+    assert_ok(mf_check, "stdlib/manifest.json freshness check")
+
+    native_cli = ROOT / "build" / "dew"
+    assert native_cli.is_file(), "build/dew is missing; run `just tools` first"
+
+    env_native = os.environ.copy()
+    env_native.pop("DEW_USE_PYTHON_CLI", None)
+    check_cli_mode("native-dew", [str(native_cli)], env_native)
+
+    env_py = {**os.environ, "DEW_USE_PYTHON_CLI": "1"}
+    check_cli_mode("python-dew", [sys.executable, str(ROOT / "dew")], env_py)
+
+    check_installed_layout()
+    print("ALL STDLIB AUTO-RESOLUTION CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

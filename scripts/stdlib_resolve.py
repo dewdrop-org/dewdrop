@@ -1,0 +1,373 @@
+"""Stdlib manifest and automatic symbol-based resolution for the Dew Python CLI."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[1]
+
+_KEYWORDS = frozenset({
+    "as", "bench", "break", "const", "continue", "else", "enum", "extern",
+    "false", "fn", "for", "freestanding", "guard", "if", "in", "join", "let",
+    "match", "null", "opaque", "panic", "pub", "recursive", "return", "spawn",
+    "static", "struct", "test", "true", "type", "unsafe", "var", "while",
+})
+
+_PRELUDE = frozenset({
+    "Array", "Bool", "Err", "F16", "F32", "F64", "I8", "I16", "I32", "I64",
+    "ISize", "None", "Ok", "Option", "Ref", "Result", "Some", "String",
+    "U8", "U16", "U32", "U64", "USize", "Unit",
+})
+
+_DECL_MODIFIERS = frozenset({"pub", "opaque", "recursive", "unsafe", "extern"})
+_DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
+_BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
+
+_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|::|->|[{}();:=,<>#.]")
+
+
+def _is_valid_stdlib_dir(path: Path) -> bool:
+    return path.is_dir() and ((path / "manifest.json").is_file() or (path / "io.dew").is_file())
+
+
+def find_stdlib_dir(root: Path | None = None) -> Path | None:
+    """Locate the Dew stdlib directory across repo checkouts and installed toolchains."""
+    candidates: list[Path] = []
+    env_stdlib = os.environ.get("DEW_STDLIB_DIR")
+    if env_stdlib:
+        candidates.append(Path(env_stdlib))
+    env_root = os.environ.get("DEW_ROOT")
+    if env_root:
+        candidates.append(Path(env_root) / "stdlib")
+    candidates.append((root or ROOT) / "stdlib")
+    env_install = os.environ.get("DEW_INSTALL_DIR")
+    if env_install:
+        candidates.append(Path(env_install) / "stdlib")
+    try:
+        candidates.append(Path.home() / ".dewdrop" / "stdlib")
+    except RuntimeError:
+        pass
+    for cand in candidates:
+        if _is_valid_stdlib_dir(cand):
+            return cand.resolve()
+    return None
+
+
+def load_stdlib_manifest(stdlib_dir: Path) -> dict:
+    manifest_path = stdlib_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"stdlib manifest not found: {manifest_path}")
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{manifest_path}: {error}") from error
+    if not isinstance(data, dict) or data.get("schema") != "dew-stdlib-v1" or not isinstance(data.get("modules"), dict):
+        raise ValueError(f"{manifest_path}: expected dew-stdlib-v1 manifest")
+    return data
+
+
+def _strip_comments_and_literals(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+            out.append(" ")
+            continue
+        if c == "w" and i + 1 < n and text[i + 1] == '"':
+            i += 2
+            while i < n and text[i] != '"':
+                i += 2 if (text[i] == "\\" and i + 1 < n) else 1
+            if i < n:
+                i += 1
+            out.append(" ")
+            continue
+        if c == '"' or c == "'":
+            quote = c
+            i += 1
+            while i < n and text[i] != quote:
+                i += 2 if (text[i] == "\\" and i + 1 < n) else 1
+            if i < n:
+                i += 1
+            out.append(" ")
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _is_ident(tok: str) -> bool:
+    return bool(tok) and (tok[0].isalpha() or tok[0] == "_")
+
+
+def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
+    """Lexically scan a Dew source file for top-level declarations, referenced identifiers, and freestanding."""
+    clean = _strip_comments_and_literals(text)
+    tokens = _TOKEN_RE.findall(clean)
+    n = len(tokens)
+    decls: set[str] = set()
+    refs: set[str] = set()
+    is_freestanding = False
+
+    # Pass 1: collect top-level declarations and detect `freestanding;`
+    depth = 0
+    in_extern = False
+    extern_depth = -1
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        if tok == "{":
+            depth += 1
+            i += 1
+            continue
+        if tok == "}":
+            if in_extern and depth == extern_depth:
+                in_extern = False
+                extern_depth = -1
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 or (in_extern and depth == extern_depth):
+            if depth == 0 and tok == "freestanding" and i + 1 < n and tokens[i + 1] == ";":
+                is_freestanding = True
+                i += 2
+                continue
+            if depth == 0 and tok == "extern":
+                k = i + 1
+                while k < n and tokens[k] not in ("{", "fn", "static", ";"):
+                    k += 1
+                if k < n and tokens[k] == "{":
+                    in_extern = True
+                    extern_depth = depth + 1
+                    depth += 1
+                    i = k + 1
+                    continue
+                if k < n and tokens[k] in ("fn", "static") and k + 1 < n and _is_ident(tokens[k + 1]):
+                    decls.add(tokens[k + 1])
+                    i = k + 2
+                    continue
+            if tok in _DECL_MODIFIERS:
+                j = i + 1
+                while j < n and tokens[j] in _DECL_MODIFIERS:
+                    j += 1
+                if j < n and tokens[j] in _DECL_KINDS and j + 1 < n and _is_ident(tokens[j + 1]):
+                    decls.add(tokens[j + 1])
+                    i = j + 2
+                    continue
+            elif tok in _DECL_KINDS and i + 1 < n and _is_ident(tokens[i + 1]):
+                decls.add(tokens[i + 1])
+                i += 2
+                continue
+        i += 1
+
+    # Pass 2: collect referenced identifiers and types
+    for idx, tok in enumerate(tokens):
+        if not _is_ident(tok):
+            continue
+        if tok in _KEYWORDS or tok in _PRELUDE:
+            continue
+        prev = tokens[idx - 1] if idx > 0 else ""
+        nxt = tokens[idx + 1] if idx + 1 < n else ""
+        if prev in (".", "#", "::") or prev in _BINDING_PREV:
+            continue
+        if nxt == ":":
+            continue
+        refs.add(tok)
+
+    return decls, refs, is_freestanding
+
+
+def _nearest_dew_json(start_dir: Path) -> Path | None:
+    cur = start_dir.resolve()
+    for candidate in (cur, *cur.parents):
+        manifest = candidate / "dew.json"
+        if manifest.is_file():
+            return manifest
+    return None
+
+
+def _is_explicit_stdlib_path(path: Path, project_dir: Path, stdlib_dir: Path | None, modules: dict) -> str | None:
+    resolved = (project_dir / path).resolve() if not path.is_absolute() else path.resolve()
+    if resolved.suffix != ".dew":
+        return None
+    stem = resolved.stem
+    if stem not in modules:
+        return None
+    if stdlib_dir is not None and resolved.parent == stdlib_dir:
+        return stem
+    parts = path.parts
+    if len(parts) >= 2 and parts[-2] == "stdlib" and parts[-1] == f"{stem}.dew":
+        return stem
+    return None
+
+
+def _read_manifest_stdlib(manifest_path: Path) -> list[str]:
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{manifest_path}: {error}") from error
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("stdlib")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f'{manifest_path}: "stdlib" must be an array of stdlib module names')
+    result: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f'{manifest_path}: "stdlib" entries must be non-empty strings')
+        stem = item.strip()
+        if stem.endswith(".dew"):
+            stem = stem[:-4]
+        if not stem or "/" in stem or "\\" in stem:
+            raise ValueError(f'{manifest_path}: invalid stdlib module name "{item}"')
+        result.append(stem)
+    return result
+
+
+def resolve_stdlib_sources(
+    project_dir: Path,
+    sources: list[Path],
+    *,
+    auto_stdlib: bool = True,
+    discovered: bool = False,
+    stdlib_dir: Path | None = None,
+) -> list[Path]:
+    """Append required stdlib/*.dew paths from dew.json `"stdlib"` and symbol auto-resolution."""
+    if not sources:
+        return list(sources)
+
+    proj_abs = project_dir.resolve()
+    std_dir = stdlib_dir.resolve() if stdlib_dir is not None else find_stdlib_dir()
+
+    # Locate applicable dew.json manifest
+    dew_json: Path | None = None
+    if discovered:
+        cand = proj_abs / "dew.json"
+        if cand.is_file():
+            dew_json = cand
+    else:
+        for src in sources:
+            resolved = (proj_abs / src).resolve() if not src.is_absolute() else src.resolve()
+            if std_dir is not None and resolved.parent == std_dir:
+                continue
+            dew_json = _nearest_dew_json(resolved.parent)
+            break
+
+    manifest_mods = _read_manifest_stdlib(dew_json) if dew_json is not None else []
+    if not manifest_mods and not auto_stdlib:
+        return list(sources)
+
+    if std_dir is None:
+        if manifest_mods:
+            raise ValueError(
+                f'{dew_json}: cannot resolve "stdlib" modules because the Dew stdlib directory was not found '
+                '(set DEW_STDLIB_DIR)'
+            )
+        return list(sources)
+
+    manifest = load_stdlib_manifest(std_dir)
+    modules: dict[str, dict] = manifest["modules"]
+
+    # Identify explicitly passed stdlib files for deduplication
+    cli_stdlib_mods: set[str] = set()
+    user_files: list[Path] = []
+    for src in sources:
+        stem = _is_explicit_stdlib_path(src, proj_abs, std_dir, modules)
+        if stem is not None:
+            cli_stdlib_mods.add(stem)
+        else:
+            user_files.append(src)
+
+    ordered_to_add: list[str] = []
+    selected: set[str] = set(cli_stdlib_mods)
+
+    # 1. Explicit dew.json `"stdlib"` entries (with transitive dependency expansion)
+    for mod in manifest_mods:
+        if mod not in modules or not (std_dir / f"{mod}.dew").is_file():
+            raise ValueError(f'{dew_json}: unknown stdlib module "{mod}"')
+        for dep in (*modules[mod]["deps"], mod):
+            if dep not in selected:
+                selected.add(dep)
+                ordered_to_add.append(dep)
+
+    # 2. Automatic symbol-based stdlib resolution
+    if auto_stdlib and user_files:
+        user_decls: set[str] = set()
+        user_refs: set[str] = set()
+        any_freestanding = False
+        for src in user_files:
+            full = (proj_abs / src).resolve() if not src.is_absolute() else src.resolve()
+            if not full.is_file():
+                continue
+            try:
+                text = full.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            d, r, fs = scan_dew_source(text)
+            user_decls.update(d)
+            user_refs.update(r)
+            if fs:
+                any_freestanding = True
+
+        if not any_freestanding and user_refs:
+            export_to_mod: dict[str, str] = {}
+            for mod_name, info in modules.items():
+                if not info.get("auto", False):
+                    continue
+                for sym in info.get("exports", ()):
+                    export_to_mod[sym] = mod_name
+
+            candidates = sorted({
+                export_to_mod[ref]
+                for ref in user_refs
+                if ref not in user_decls and ref in export_to_mod
+            })
+
+            for cand in candidates:
+                closure = (*modules[cand]["deps"], cand)
+                missing = [m for m in closure if m not in selected]
+                if not missing:
+                    continue
+                # Safety rule: never auto-include if any module in closure collides with user decls
+                collides = False
+                for m in missing:
+                    info = modules[m]
+                    for sym in (*info.get("exports", ()), *info.get("private_decls", ())):
+                        if sym in user_decls:
+                            collides = True
+                            break
+                    if collides:
+                        break
+                if collides:
+                    continue
+                for m in missing:
+                    if not (std_dir / f"{m}.dew").is_file():
+                        collides = True
+                        break
+                if collides:
+                    continue
+                for m in missing:
+                    selected.add(m)
+                    ordered_to_add.append(m)
+
+    if not ordered_to_add:
+        return list(sources)
+    return [*sources, *(std_dir / f"{m}.dew" for m in ordered_to_add)]

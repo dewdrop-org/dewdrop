@@ -340,6 +340,7 @@ check-cli: tools
     build/dewtest tooling/cli/tests_dwarf_elf.dew tooling/cli/dwarf_crypto.dew tooling/cli/dwarf_elf.dew tooling/cli/dwarf_obj.dew tooling/cli/elf_wasm.dew tooling/cli/elf_linker.dew stdlib/binbuf.dew @scripts/dew/std_deps.rsp
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_dew_tests.dew
+    {{ quote(PYTHON) }} scripts/check_stdlib_auto_resolve.py
 
 # Run top-level Dew tests from the supplied package sources.
 [positional-arguments]

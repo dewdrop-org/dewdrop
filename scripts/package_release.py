@@ -25,7 +25,7 @@ WINDOWS_SERVER_FILES = ("lldb-server.exe", "LLVM-LICENSE.txt", "MinGW-w64-LICENS
 CLI_MODULES = (
     "bench_dew", "build_self_host", "checked_runtime", "cli_common", "codeview", "debug_runtime_layout", "dew_debug_types",
     "dwarf_elf", "dwarf_macho", "link_checked_desktop", "link_native", "link_wasm", "link_wasm_js",
-    "native_link", "package_link", "self_host_matrix", "test_dew", "wasm_debug", "windows_unwind",
+    "native_link", "package_link", "self_host_matrix", "stdlib_resolve", "test_dew", "wasm_debug", "windows_unwind",
 )
 TOOL_BINARIES = ("dewlink", "dewfmt", "dewbug", "dewtest", "dewbench", "dewdis", "dewpkg")
 RUNTIME_SUFFIXES = (".dew", ".S", ".inc", ".def", ".wat", ".txt", ".wit", ".json")
@@ -133,6 +133,9 @@ def add_runtime_and_stdlib(archive: ArchiveWriter) -> None:
             archive.add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
     for path in sorted((ROOT / "stdlib").glob("*.dew")):
         archive.add_bytes(path.relative_to(ROOT).as_posix(), path.read_bytes(), 0o644)
+    stdlib_manifest = ROOT / "stdlib" / "manifest.json"
+    if stdlib_manifest.is_file():
+        archive.add_bytes("stdlib/manifest.json", stdlib_manifest.read_bytes(), 0o644)
 
 
 def add_debug_tools(archive: ArchiveWriter) -> None:
@@ -188,7 +191,7 @@ def add_formatter(archive: ArchiveWriter, args, compiler: Path, work: Path) -> N
         extra = bundle / name
         if extra.exists():
             archive.add_bytes(f"{server}/{name}", extra.read_bytes(), 0o644)
-    for name in ("lsp.mjs", "dew-metadata.mjs", "fmt-cli.mjs", "dewdrop-wasm.mjs"):
+    for name in ("lsp.mjs", "dew-metadata.mjs", "fmt-cli.mjs", "dewdrop-wasm.mjs", "stdlib-resolve.mjs"):
         src_file = ROOT / server / name
         if src_file.exists():
             archive.add_bytes(f"{server}/{name}", src_file.read_bytes(), 0o644)
@@ -211,6 +214,14 @@ def smoke_cli_project(cli_cmd, windows: bool) -> None:
         subprocess.run((*cli_cmd, "build", "-o", binary.name, source.name), cwd=project, check=True, timeout=120)
         if subprocess.run((binary,), cwd=project, timeout=30).returncode != 42:
             raise RuntimeError("packaged native example did not return 42")
+        # Also verify out-of-the-box stdlib auto-resolution from the installed archive
+        stdlib_src = project / "greet.dew"
+        stdlib_src.write_text('pub fn main() -> I32 {\n    write_ln("hello-stdlib");\n    0\n}\n', encoding="ascii")
+        greet_bin = project / ("greet.exe" if windows else "greet")
+        subprocess.run((*cli_cmd, "build", "-o", greet_bin.name, stdlib_src.name), cwd=project, check=True, timeout=120)
+        greet_out = subprocess.check_output((greet_bin,), cwd=project, timeout=30)
+        if b"hello-stdlib" not in greet_out:
+            raise RuntimeError(f"packaged stdlib auto-resolution binary produced unexpected output: {greet_out!r}")
 
 
 def package(args) -> None:

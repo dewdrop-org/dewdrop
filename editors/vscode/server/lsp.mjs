@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileWithWasm, resolveCompilerWasmPath } from './dewdrop-wasm.mjs';
+import { resolveStdlibFiles } from './stdlib-resolve.mjs';
 import {
   BUILTIN_COMPLETIONS,
   BUILTIN_DOCS,
@@ -439,6 +440,27 @@ export function createLanguageService(dew, notify = () => {}) {
         addPath(resolvedOpen);
       }
     }
+    const filesForStdlib = uris.map((u) => {
+      const p = uriToFsPath(u);
+      let text = '';
+      if (openDocs.has(u)) {
+        text = openDocs.get(u).text;
+      } else if (p) {
+        try {
+          text = fs.readFileSync(p, 'utf8');
+        } catch {
+          text = '';
+        }
+      }
+      return { fsPath: p, text };
+    });
+    const extraStdlib = resolveStdlibFiles(filesForStdlib, {
+      targetFsPath: uris.length > 0 ? uriToFsPath(uris[0]) : null,
+      workspaceDir: root,
+    });
+    for (const sp of extraStdlib) {
+      addPath(sp);
+    }
     return { root, uris };
   }
 
@@ -518,18 +540,39 @@ export function createLanguageService(dew, notify = () => {}) {
   function assembleProject(targetUri) {
     const now = Date.now();
     const normTarget = normalizeUri(targetUri);
-    const uris = discoverProjectUris(normTarget, now);
-    let targetIndex = uris.indexOf(normTarget);
+    const baseUris = [...discoverProjectUris(normTarget, now)];
+    let targetIndex = baseUris.indexOf(normTarget);
     if (targetIndex < 0) {
-      uris.push(normTarget);
-      targetIndex = uris.length - 1;
+      baseUris.push(normTarget);
+      targetIndex = baseUris.length - 1;
     }
-    const records = new Array(uris.length);
-    const keyParts = new Array(uris.length);
-    for (let i = 0; i < uris.length; i += 1) {
-      const rec = getDocRecord(uris[i], now);
-      records[i] = rec;
-      keyParts[i] = rec.key;
+    const baseRecords = new Array(baseUris.length);
+    for (let i = 0; i < baseUris.length; i += 1) {
+      baseRecords[i] = getDocRecord(baseUris[i], now);
+    }
+    const wsDir = workspaceRootUri ? uriToFsPath(workspaceRootUri) : null;
+    const stdlibPaths = resolveStdlibFiles(
+      baseUris.map((u, i) => ({ fsPath: uriToFsPath(u), text: baseRecords[i].text })),
+      {
+        targetFsPath: uriToFsPath(normTarget),
+        workspaceDir: wsDir,
+        warn: (message) => notify('window/logMessage', { type: 2, message: `Dew LSP: ${message}` }),
+      },
+    );
+    const uris = [...baseUris];
+    const records = [...baseRecords];
+    const uriSet = new Set(uris);
+    for (const sp of stdlibPaths) {
+      const su = pathToFileURL(path.resolve(sp)).href;
+      if (!uriSet.has(su)) {
+        uriSet.add(su);
+        uris.push(su);
+        records.push(getDocRecord(su, now));
+      }
+    }
+    const keyParts = new Array(records.length);
+    for (let i = 0; i < records.length; i += 1) {
+      keyParts[i] = records[i].key;
     }
     const cacheKey = keyParts.join('|');
     const cached = cacheGetProject(cacheKey);

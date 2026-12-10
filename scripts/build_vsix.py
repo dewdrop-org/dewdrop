@@ -39,6 +39,7 @@ EXT_GLOB_DIRS = (
 )
 
 CONTENT_TYPE_BY_EXT: dict[str, str] = {
+    ".dew": "text/plain",
     ".json": "application/json",
     ".js": "application/javascript",
     ".mjs": "application/javascript",
@@ -269,6 +270,13 @@ def build_vsix(
         if not src.is_file():
             raise FileNotFoundError(f"Missing Wasm artifact for VSIX: {src}")
         entries[f"extension/server/{name}"] = (src.read_bytes(), 0o644)
+
+    stdlib_dir = ROOT / "stdlib"
+    for path in sorted(stdlib_dir.glob("*.dew")):
+        entries[f"extension/stdlib/{path.name}"] = (path.read_bytes(), 0o644)
+    stdlib_manifest = stdlib_dir / "manifest.json"
+    if stdlib_manifest.is_file():
+        entries["extension/stdlib/manifest.json"] = (stdlib_manifest.read_bytes(), 0o644)
 
     entries["[Content_Types].xml"] = (build_content_types_xml(list(entries)).encode("utf-8"), 0o644)
 
