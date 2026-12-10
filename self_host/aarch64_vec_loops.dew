@@ -1,0 +1,1039 @@
+// AArch64 NEON 128-bit auto-vectorization for hot counted scalar array loops.
+// Emits a pre-loop NEON fast path right before the scalar loop header `OP_BLOCK`,
+// falling straight through to the original scalar loop for the tail (< VLEN) or
+// on any runtime bounds/aliasing check failure. Uses only caller-saved scratch
+// registers (x0..x7, x16..x17, v0..v5), preserving all GP/FP homes and OP_DEBUG.
+
+fn arm_vl_unwrap_fp(tape: Words, node_in: U32) -> U32 {
+    let v = unalias(tape, node_in);
+    let op = tape[v];
+    if op == OP_F64_REINTERPRET_I64 || op == OP_F32_REINTERPRET_I32 ||
+        op == OP_I64_REINTERPRET_F64 || op == OP_I32_REINTERPRET_F32 {
+        return unalias(tape, tape[v + 1]);
+    }
+    v
+}
+
+fn arm_vl_is_inv(tape: Words, node_in: U32, hdr: U32) -> Bool {
+    let v = unalias(tape, node_in);
+    if v < 7 { return false; }
+    let op = tape[v];
+    op == OP_CONST || op == OP_PARAM || v < hdr
+}
+
+fn arm_vl_is_inv_or_phi(tape: Words, node_in: U32, hdr: U32, inv_phis: Words) -> Bool {
+    let v = unalias(tape, node_in);
+    if arm_vl_is_inv(tape, v, hdr) { return true; }
+    if tape[v] == OP_MUTABLE_PHI && tape[v + 2] == hdr && tape[v + 5] != 0 {
+        var i = 0u32;
+        while i < inv_phis.length {
+            if inv_phis[i] == v { return true; }
+            i = i + 1;
+        }
+    }
+    false
+}
+
+fn arm_vl_find_probe(actions: Words, probes: Words, row: U32, hdr: U32, exp_ro: U32) -> U32 {
+    var ai = 0u32;
+    while ai < actions.length {
+        if actions[ai] == row {
+            let pi = actions[ai + 1];
+            let k = actions[ai + 2] & U32_LOW31_MASK;
+            if probes[pi] < hdr &&
+                (probes[pi + 2] & (PROBE_RO_MASK | PROBE_BYTE_LEN_BIT)) == exp_ro &&
+                probes[pi + 3] < HOME_XMM_TAG && probes[pi + 4] < HOME_XMM_TAG &&
+                (k < 2 || k == ACTION_KIND_ELIDED) {
+                return pi;
+            }
+            return U32_MAX;
+        }
+        ai = ai + VEC_ACTION_STRIDE;
+    }
+    U32_MAX
+}
+
+fn arm_vl_read_gp(code: Words, tape: Words, node_in: U32, dst: U32, wide: Bool) -> Unit {
+    let v = unalias(tape, node_in);
+    let op = tape[v];
+    if op == OP_CONST {
+        arm_immediate(code, dst, constant_bits_at(tape, v), wide);
+        return;
+    }
+    let home = if op == OP_PARAM { tape[v + 1] } else { tape[v + 5] };
+    let r = arm_home_reg(code, home);
+    if r < 32 {
+        if r != dst || !wide { arm_move_reg(code, dst, r, wide); }
+    } else {
+        arm_slot(code, dst, home, true, wide);
+    }
+}
+
+fn arm_vl_load_home(code: Words, home: U32, dst: U32, wide: Bool) -> Unit {
+    let r = arm_home_reg(code, home);
+    if r < 32 {
+        if r != dst || !wide { arm_move_reg(code, dst, r, wide); }
+    } else {
+        arm_slot(code, dst, home, true, wide);
+    }
+}
+
+fn arm_vl_store_home(code: Words, src: U32, home: U32, wide: Bool) -> Unit {
+    let r = arm_home_reg(code, home);
+    if r < 32 {
+        if r != src || !wide { arm_move_reg(code, r, src, wide); }
+    } else {
+        arm_slot(code, src, home, false, wide);
+    }
+}
+
+// Parse an array get/set call row and resolve its hoisted RO probe + affine index (base + i + disp).
+// Appends 6 words to `out`: [pi, base_row, disp_biased, elem_scale, is_store, val_node].
+// elem_scale: 0 = U8, 2 = 32-bit (U32/I32/F32), 3 = 64-bit (U64/I64/F64).
+fn arm_vl_parse_stream(
+    tape: Words,
+    row_hdr: U64,
+    idx_phi: U32,
+    inv_phis: Words,
+    probes: Words,
+    actions: Words
+) -> U64 {
+    let row = u32_low(row_hdr);
+    let hdr = u32_high(row_hdr);
+    if tape[row] != OP_RUNTIME_CALL { return U64_MAX; }
+    let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+    var is_store = false;
+    var scale = 2u32;
+    if svc == SVC_ARRAY_GET32 || svc == SVC_VIEW_GET32 {
+        is_store = false;
+        scale = if native_slot_call_is_u8(tape, row) { 0u32 } else { 2u32 };
+    } else if svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET64 {
+        is_store = false;
+        scale = 3u32;
+    } else if svc == SVC_ARRAY_SET32 || svc == SVC_VIEW_SET32 {
+        is_store = true;
+        scale = if native_slot_call_is_u8(tape, row) { 0u32 } else { 2u32 };
+    } else if svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64 {
+        is_store = true;
+        scale = 3u32;
+    } else {
+        return U64_MAX;
+    }
+    let exp_ro = if scale == 3 { PROBE_RO_U64 } else { PROBE_RO_U32 };
+    let pi = arm_vl_find_probe(actions, probes, row, hdr, exp_ro);
+    if pi == U32_MAX || pi >= 65535 { return U64_MAX; }
+    let a1 = tape[tape[row + 2] + 2];
+    if a1 == 0 { return U64_MAX; }
+    let idx_arg = unalias(tape, tape[a1 + 1]);
+    let aff = x86_vec_parse_affine_addr(tape, idx_arg, idx_phi, hdr, inv_phis);
+    if aff == U64_MAX { return U64_MAX; }
+    let base_row = u32_low(aff);
+    let disp = u32_high(aff);
+    if disp > 15 || base_row >= 16777215 { return U64_MAX; }
+    let lo = pi | (scale << 24) | (if is_store { 268435456u32 } else { 0u32 });
+    let hi = base_row | (disp << 24);
+    u32_pair(lo, hi)
+}
+
+// Emit stream bounds check & starting pointer into `ptr_reg` (using x5=idx_init, x6=lim, x7/x16/x17 scratch).
+// Appends any exit-branch patch positions to `exits`.
+fn arm_vl_emit_stream_setup(
+    code: Words,
+    tape: Words,
+    probes: Words,
+    stream_info: U64,
+    ptr_reg: U32,
+    exits: Words
+) -> Unit {
+    let lo = u32_low(stream_info);
+    let hi = u32_high(stream_info);
+    let pi = lo & 65535u32;
+    let scale = (lo >> 24) & 3u32;
+    let base_row = hi & 16777215u32;
+    let disp = hi >> 24;
+    let slot_home = probes[pi + 3];
+    let aux_home = probes[pi + 4];
+    // Compute x16 = (u64)base + (u64)disp + (u64)lim (max exclusive index)
+    // and x7 = (u64)base + (u64)disp + (u64)idx_init (starting index).
+    if base_row != 0 {
+        arm_vl_read_gp(code, tape, base_row, 16, false); // w16 = base (zero-extended to x16)
+        if disp != 0 { arm_alu_imm_reg(code, 106, 16, 16, u32_pair(disp, 0), 3); }
+        arm_alu_reg(code, 106, true, 7, 16, 5);  // x7 = base + disp + idx_init
+        arm_alu_reg(code, 106, true, 16, 16, 6); // x16 = base + disp + lim
+    } else if disp != 0 {
+        arm_alu_imm_reg(code, 106, 7, 5, u32_pair(disp, 0), 3);
+        arm_alu_imm_reg(code, 106, 16, 6, u32_pair(disp, 0), 3);
+    } else {
+        arm_move_reg(code, 7, 5, true);
+        arm_move_reg(code, 16, 6, true);
+    }
+    // Check x16 <= (u64)len (if x16 > len -> branch to scalar fallback!)
+    arm_vl_load_home(code, aux_home, 17, false); // w17 = len (zero-extended to x17)
+    arm_cmp_regs(code, true, 16, 17);
+    exits.push(arm_b_cond(code, 8u32, 0)); // b.hi .done
+    // Load base data pointer & add x7 << scale
+    arm_vl_load_home(code, slot_home, ptr_reg, true);
+    if scale == 0 {
+        arm_alu_reg(code, 106, true, ptr_reg, ptr_reg, 7);
+    } else {
+        arm_alu_shifted(code, 106u32 | 256u32 | (scale << 24), ptr_reg, ptr_reg, 7); // add xPtr, xPtr, x7, lsl #scale
+    }
+}
+
+// Emit 3-instruction no-forward-overlap check between xDst and xSrc for 16-byte vectors:
+// Fails only if 1 <= (xDst - xSrc) <= 15 (forward loop-carried overlap).
+fn arm_vl_emit_no_overlap(code: Words, dst_r: U32, src_r: U32, exits: Words) -> Unit {
+    arm_alu_reg(code, 107, true, 16, dst_r, src_r);   // sub x16, xDst, xSrc
+    arm_alu_imm_reg(code, 107, 17, 16, 1u64, 3);      // sub x17, x16, #1
+    arm_cmp_imm(code, true, 17, 15u32);               // cmp x17, #15
+    exits.push(arm_b_cond(code, 3u32, 0));            // b.lo .done
+}
+
+// Emit common entry prologue: load w5 = idx_init, w6 = lim, compute w0 = lim - idx_init,
+// check rem >= min_iters, compute w4 = rem & ~(vlen - 1).
+fn arm_vl_emit_entry(
+    code: Words,
+    tape: Words,
+    idx_home: U32,
+    lim_node: U32,
+    signed_vlen: U32,
+    exits: Words
+) -> Unit {
+    let signed_cmp = (signed_vlen & 256u32) != 0;
+    let vlen = signed_vlen & 255u32;
+    arm_vl_load_home(code, idx_home, 5, false); // w5 = idx (zero-ext to x5)
+    arm_vl_read_gp(code, tape, lim_node, 6, false); // w6 = lim (zero-ext to x6)
+    if signed_cmp {
+        // Ensure both idx >= 0 and lim >= 0 so unsigned pointer math matches signed bounds!
+        exits.push(arm_tbz(code, 5, 31, true, 0)); // tbnz w5, #31, .done
+        exits.push(arm_tbz(code, 6, 31, true, 0)); // tbnz w6, #31, .done
+    }
+    arm_cmp_regs(code, false, 5, 6);
+    exits.push(arm_b_cond(code, 2u32, 0)); // b.hs .done (idx >= lim)
+    arm_alu_reg(code, 107, false, 0, 6, 5); // sub w0, w6, w5 (rem)
+    arm_cmp_imm(code, false, 0, vlen);
+    exits.push(arm_b_cond(code, 3u32, 0)); // b.lo .done (rem < vlen)
+    // w4 = rem & ~(vlen - 1) (number of elements handled by vector loop)
+    let mask = u32_pair(U32_MAX ^ (vlen - 1u32), 0);
+    let _ = arm_alu_imm_reg(code, 113, 4, 0, mask, 1);
+    arm_move_reg(code, 0, 4, false); // w0 = countdown in elements
+}
+
+fn arm_vl_patch_exits(code: Words, exits: Words) -> Unit {
+    let done_pc = code[0];
+    var i = 0u32;
+    while i < exits.length {
+        arm_patch_jump(code, exits[i], done_pc);
+        i = i + 1;
+    }
+}
+
+// Check that `acc_upd` updates `acc_phi` cleanly and classify the single-block loop body.
+// Recognizes:
+//   1. Copy / Fill (0 acc phis, 1 store, 0 or 1 load)
+//   2. Binary Map / SAXPY / DAXPY (0 acc phis, 1 store, 1 or 2 loads)
+//   3. Reductions (1 acc phi, 0 stores, 1 or 2 loads):
+//      - F64/F32 sum & dot product (bit-exact left-to-right!)
+//      - U32/I32/U64/I64 sum & xor
+//      - U8 byte sum (u32_from_u8) & U8 byte count (if a[i] == k { c += 1 })
+fn arm_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: Words, tidx: Words) -> Bool {
+    if probes.length == 0 || actions.length == 0 { return false; }
+    if !x86_vec_loop_entry_ok(tape, hdr, probes, 160) { return false; }
+    let lb = tape[hdr + 2];
+    // 1. Scan header up to OP_BRANCH and extract idx_phi / lim_node.
+    var br = hdr + 7;
+    while br < lb && tape[br] != OP_BRANCH {
+        let op = tape[br];
+        if op != OP_MUTABLE_PHI && op != OP_LOOP_CONTEXT &&
+            op != OP_I32_LT_U && op != OP_I32_LT_S && !x86_vec_meta(op) {
+            return false;
+        }
+        br = br + 7;
+    }
+    if br >= lb { return false; }
+    // Verify header branch exits past `lb` on false and enters `body` on true.
+    let body = tape[br + 2];
+    let exit_blk = tape[br + 6];
+    if body <= br || body >= lb || tape[body] != OP_BLOCK || exit_blk <= lb { return false; }
+    let cond = unalias(tape, tape[br + 1]);
+    let cop = tape[cond];
+    if cop != OP_I32_LT_U && cop != OP_I32_LT_S { return false; }
+    let signed_cmp = cop == OP_I32_LT_S;
+    let idx_phi = unalias(tape, tape[cond + 1]);
+    let lim_node = unalias(tape, tape[cond + 2]);
+    if tape[idx_phi] != OP_MUTABLE_PHI || tape[idx_phi + 2] != hdr { return false; }
+    let idx_home = tape[idx_phi + 5];
+    if idx_home == 0 || idx_home >= HOME_XMM_TAG { return false; }
+
+    // 2. Parse backedge `lb` moves to find `idx_upd`, `inv_phis`, and optional `acc_phi`/`acc_upd`.
+    let inv_phis_buf: Array<U32> = [];
+    let inv_phis = &inv_phis_buf;
+    var idx_upd = 0u32;
+    var acc_phi = 0u32;
+    var acc_upd = 0u32;
+    var mv = tape[lb + 3];
+    while mv != 0 {
+        if live_move(tape, mv) {
+            let dphi = tape[mv + 6];
+            let sval = unalias(tape, tape[mv + 1]);
+            if dphi == idx_phi {
+                idx_upd = sval;
+            } else if dphi == sval && tape[dphi] == OP_MUTABLE_PHI && tape[dphi + 2] == hdr {
+                inv_phis.push(dphi);
+            } else if acc_phi == 0 && tape[dphi] == OP_MUTABLE_PHI && tape[dphi + 2] == hdr {
+                acc_phi = dphi;
+                acc_upd = sval;
+            } else {
+                return false;
+            }
+        }
+        mv = tape[mv + 2];
+    }
+    if idx_upd == 0 { return false; }
+    if !arm_vl_is_inv_or_phi(tape, lim_node, hdr, inv_phis) { return false; }
+    // Verify `idx_upd` is `idx_phi + 1u32`.
+    if tape[idx_upd] != OP_I32_ADD { return false; }
+    let il = unalias(tape, tape[idx_upd + 1]);
+    let ir = unalias(tape, tape[idx_upd + 2]);
+    let idx_step_ok = (il == idx_phi && tape[ir] == OP_CONST && constant_bits_at(tape, ir) == 1u64) ||
+        (ir == idx_phi && tape[il] == OP_CONST && constant_bits_at(tape, il) == 1u64);
+    if !idx_step_ok { return false; }
+
+    // 3. Scan body `[body, lb)` for control flow, side effects, loads, and stores.
+    var inner_br = 0u32;
+    var n_blocks = 0u32;
+    var store_row = 0u32;
+    var store_cnt = 0u32;
+    var load0 = 0u32;
+    var load1 = 0u32;
+    var load_cnt = 0u32;
+    var scan = body + 7;
+    while scan < lb {
+        let sop = tape[scan];
+        if sop == OP_BLOCK { n_blocks = n_blocks + 1; }
+        else if sop == OP_BRANCH {
+            if inner_br != 0 { return false; }
+            inner_br = scan;
+        } else if sop == OP_CALL || sop == OP_RETURN || sop == OP_TRAP ||
+            packed_mem_op(sop) || native_effect_op(sop) ||
+            sop == 6 || sop == 8 || sop == 12 || sop == 13 || sop == 14 ||
+            (sop >= 18 && sop <= 20) || sop == 47 || byte_reduce_opcode(sop) {
+            return false;
+        } else if sop == OP_RUNTIME_CALL {
+            let svc = tape[scan + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_SET32 || svc == SVC_VIEW_SET32 ||
+                svc == SVC_ARRAY_SET64 || svc == SVC_VIEW_SET64 {
+                store_cnt = store_cnt + 1;
+                if store_cnt > 1 { return false; }
+                store_row = scan;
+            } else if svc == SVC_ARRAY_GET32 || svc == SVC_VIEW_GET32 ||
+                svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET64 {
+                load_cnt = load_cnt + 1;
+                if load_cnt == 1 { load0 = scan; }
+                else if load_cnt == 2 { load1 = scan; }
+                else { return false; }
+            } else {
+                return false;
+            }
+        }
+        scan = scan + 7;
+    }
+
+    // --- CASE A: Byte-count diamond (`if a[i] == target { acc += 1 }`) ---
+    if inner_br != 0 {
+        if acc_phi == 0 || acc_upd == 0 || store_cnt != 0 || load_cnt != 1 || n_blocks > 3 { return false; }
+        let meta: Array<U32> = [hdr, lb, idx_phi, acc_phi, lim_node, inner_br, load0, if signed_cmp { 256u32 } else { 0u32 }];
+        return arm_vl_try_byte_count_diamond(code, tape, &meta, inv_phis, probes, actions);
+    }
+    if n_blocks != 0 { return false; }
+
+    // --- CASE B: Single-block Store Loop (Copy, Fill, Binary Map, SAXPY/DAXPY) ---
+    if store_cnt == 1 && acc_phi == 0 {
+        let s_dst = arm_vl_parse_stream(tape, u32_pair(store_row, hdr), idx_phi, inv_phis, probes, actions);
+        if s_dst == U64_MAX { return false; }
+        let dst_scale = (u32_low(s_dst) >> 24) & 3u32;
+        let vlen = if dst_scale == 0 { 16u32 } else if dst_scale == 2 { 4u32 } else { 2u32 };
+        let val_raw = unalias(tape, tape[tape[tape[tape[store_row + 2] + 2] + 2] + 1]);
+        let val_node = arm_vl_unwrap_fp(tape, val_raw);
+        let is_fp = float_type(tape[val_node + 6]);
+        let signed_vlen = vlen | (if signed_cmp { 256u32 } else { 0u32 });
+
+        // B1. Fill: dst[i] = loop-invariant scalar
+        if load_cnt == 0 && arm_vl_is_inv_or_phi(tape, val_node, hdr, inv_phis) {
+            let exits_buf: Array<U32> = [];
+            let exits = &exits_buf;
+            arm_vl_emit_entry(code, tape, idx_home, lim_node, signed_vlen, exits);
+            arm_vl_emit_stream_setup(code, tape, probes, s_dst, 1, exits); // x1 = dst_ptr
+            if is_fp {
+                arm_fp_read(code, tape, val_node, 0);
+                arm_neon_dup_lane0(code, dst_scale == 3, 0, 0);
+            } else {
+                arm_vl_read_gp(code, tape, val_node, 7, dst_scale == 3);
+                arm_neon_dup_gp(code, dst_scale, 0, 7);
+            }
+            let loop_pc = code[0];
+            arm_q_post16(code, 1, 0, true); // str q0, [x1], #16
+            arm_subs_imm(code, false, 0, 0, vlen);
+            arm_b_cond(code, 1u32, loop_pc - code[0]); // b.ne loop_pc
+            arm_alu_reg(code, 106, false, 5, 5, 4);
+            arm_vl_store_home(code, 5, idx_home, false);
+            arm_vl_patch_exits(code, exits);
+            return true;
+        }
+
+        // B2. Copy: dst[i] = src[i] (same element size)
+        if load_cnt == 1 && val_node == load0 {
+            let s_src = arm_vl_parse_stream(tape, u32_pair(load0, hdr), idx_phi, inv_phis, probes, actions);
+            if s_src == U64_MAX || ((u32_low(s_src) >> 24) & 3u32) != dst_scale { return false; }
+            let exits_buf: Array<U32> = [];
+            let exits = &exits_buf;
+            arm_vl_emit_entry(code, tape, idx_home, lim_node, signed_vlen, exits);
+            arm_vl_emit_stream_setup(code, tape, probes, s_dst, 1, exits); // x1 = dst_ptr
+            arm_vl_emit_stream_setup(code, tape, probes, s_src, 2, exits); // x2 = src_ptr
+            arm_vl_emit_no_overlap(code, 1, 2, exits);
+            let loop_pc = code[0];
+            arm_q_post16(code, 2, 0, false); // ldr q0, [x2], #16
+            arm_q_post16(code, 1, 0, true);  // str q0, [x1], #16
+            arm_subs_imm(code, false, 0, 0, vlen);
+            arm_b_cond(code, 1u32, loop_pc - code[0]);
+            arm_alu_reg(code, 106, false, 5, 5, 4);
+            arm_vl_store_home(code, 5, idx_home, false);
+            arm_vl_patch_exits(code, exits);
+            return true;
+        }
+
+        // B3. DAXPY / SAXPY: y[i] = y[i] +/- k * x[i] (FMA-fused 150/151/164/165 or unfused add/sub + mul)
+        if load_cnt == 2 && is_fp && (dst_scale == 2 || dst_scale == 3) {
+            let vop = tape[val_node];
+            let wide_f = dst_scale == 3;
+            let fma_add = if wide_f { 164u32 } else { 150u32 };
+            let fma_sub = if wide_f { 165u32 } else { 151u32 };
+            let f_add = if wide_f { 160u32 } else { 146u32 };
+            let f_sub = if wide_f { 161u32 } else { 147u32 };
+            let f_mul = if wide_f { 162u32 } else { 148u32 };
+            var ax_is_sub = false;
+            var y_node = 0u32;
+            var x_node = 0u32;
+            var k_node = 0u32;
+            if vop == fma_add || vop == fma_sub {
+                ax_is_sub = vop == fma_sub;
+                y_node = arm_vl_unwrap_fp(tape, tape[val_node + 1]);
+                let mul_r = tape[val_node + 2];
+                let ma = arm_vl_unwrap_fp(tape, tape[mul_r + 1]);
+                let mb = arm_vl_unwrap_fp(tape, tape[mul_r + 2]);
+                if arm_vl_is_inv_or_phi(tape, ma, hdr, inv_phis) { k_node = unalias(tape, tape[mul_r + 1]); x_node = mb; }
+                else if arm_vl_is_inv_or_phi(tape, mb, hdr, inv_phis) { k_node = unalias(tape, tape[mul_r + 2]); x_node = ma; }
+            } else if vop == f_add || vop == f_sub {
+                ax_is_sub = vop == f_sub;
+                let a = unalias(tape, tape[val_node + 1]);
+                let b = unalias(tape, tape[val_node + 2]);
+                var mnode = 0u32;
+                if tape[b] == f_mul { y_node = arm_vl_unwrap_fp(tape, a); mnode = b; }
+                else if !ax_is_sub && tape[a] == f_mul { y_node = arm_vl_unwrap_fp(tape, b); mnode = a; }
+                if mnode != 0 {
+                    let ma = arm_vl_unwrap_fp(tape, tape[mnode + 1]);
+                    let mb = arm_vl_unwrap_fp(tape, tape[mnode + 2]);
+                    if arm_vl_is_inv_or_phi(tape, ma, hdr, inv_phis) { k_node = unalias(tape, tape[mnode + 1]); x_node = mb; }
+                    else if arm_vl_is_inv_or_phi(tape, mb, hdr, inv_phis) { k_node = unalias(tape, tape[mnode + 2]); x_node = ma; }
+                }
+            }
+            if k_node != 0 && ((y_node == load0 && x_node == load1) || (y_node == load1 && x_node == load0)) {
+                let s_y = arm_vl_parse_stream(tape, u32_pair(y_node, hdr), idx_phi, inv_phis, probes, actions);
+                let s_x = arm_vl_parse_stream(tape, u32_pair(x_node, hdr), idx_phi, inv_phis, probes, actions);
+                if s_y != U64_MAX && s_x != U64_MAX &&
+                    ((u32_low(s_y) >> 24) & 3u32) == dst_scale && ((u32_low(s_x) >> 24) & 3u32) == dst_scale {
+                    let exits_buf: Array<U32> = [];
+                    let exits = &exits_buf;
+                    arm_vl_emit_entry(code, tape, idx_home, lim_node, signed_vlen, exits);
+                    arm_vl_emit_stream_setup(code, tape, probes, s_dst, 1, exits); // x1 = dst_ptr
+                    arm_vl_emit_stream_setup(code, tape, probes, s_y, 2, exits);   // x2 = y_ptr
+                    arm_vl_emit_stream_setup(code, tape, probes, s_x, 3, exits);   // x3 = x_ptr
+                    arm_vl_emit_no_overlap(code, 1, 2, exits);
+                    arm_vl_emit_no_overlap(code, 1, 3, exits);
+                    arm_fp_read(code, tape, k_node, 3);
+                    arm_neon_dup_lane0(code, wide_f, 3, 3); // v3 = splat(k)
+                    let loop_pc = code[0];
+                    arm_q_post16(code, 2, 0, false); // ldr q0, [x2], #16 (y)
+                    arm_q_post16(code, 3, 1, false); // ldr q1, [x3], #16 (x)
+                    if ax_is_sub { arm_neon_fmls(code, wide_f, 0, 1, 3); } // v0 -= v1 * v3
+                    else { arm_neon_fmla(code, wide_f, 0, 1, 3); }         // v0 += v1 * v3
+                    arm_q_post16(code, 1, 0, true);  // str q0, [x1], #16
+                    arm_subs_imm(code, false, 0, 0, vlen);
+                    arm_b_cond(code, 1u32, loop_pc - code[0]);
+                    arm_alu_reg(code, 106, false, 5, 5, 4);
+                    arm_vl_store_home(code, 5, idx_home, false);
+                    arm_vl_patch_exits(code, exits);
+                    return true;
+                }
+            }
+        }
+
+        // B4. Elementwise binary map: dst[i] = src1[i] op src2[i] or src1[i] op inv
+        let vop = tape[val_node];
+        let map_kind = arm_vl_classify_map_op(vop, dst_scale, is_fp);
+        if map_kind != 0 && (load_cnt == 1 || load_cnt == 2) {
+            let ml = arm_vl_unwrap_fp(tape, tape[val_node + 1]);
+            let mr = arm_vl_unwrap_fp(tape, tape[val_node + 2]);
+            let ml_raw = unalias(tape, tape[val_node + 1]);
+            let mr_raw = unalias(tape, tape[val_node + 2]);
+            if load_cnt == 2 && ((ml == load0 && mr == load1) || (ml == load1 && mr == load0)) {
+                let s_l = arm_vl_parse_stream(tape, u32_pair(ml, hdr), idx_phi, inv_phis, probes, actions);
+                let s_r = arm_vl_parse_stream(tape, u32_pair(mr, hdr), idx_phi, inv_phis, probes, actions);
+                if s_l != U64_MAX && s_r != U64_MAX &&
+                    ((u32_low(s_l) >> 24) & 3u32) == dst_scale && ((u32_low(s_r) >> 24) & 3u32) == dst_scale {
+                    let exits_buf: Array<U32> = [];
+                    let exits = &exits_buf;
+                    arm_vl_emit_entry(code, tape, idx_home, lim_node, signed_vlen, exits);
+                    arm_vl_emit_stream_setup(code, tape, probes, s_dst, 1, exits);
+                    arm_vl_emit_stream_setup(code, tape, probes, s_l, 2, exits);
+                    arm_vl_emit_stream_setup(code, tape, probes, s_r, 3, exits);
+                    arm_vl_emit_no_overlap(code, 1, 2, exits);
+                    arm_vl_emit_no_overlap(code, 1, 3, exits);
+                    let loop_pc = code[0];
+                    arm_q_post16(code, 2, 0, false);
+                    arm_q_post16(code, 3, 1, false);
+                    arm_vl_emit_map_op(code, map_kind, dst_scale, 0, 0, 1);
+                    arm_q_post16(code, 1, 0, true);
+                    arm_subs_imm(code, false, 0, 0, vlen);
+                    arm_b_cond(code, 1u32, loop_pc - code[0]);
+                    arm_alu_reg(code, 106, false, 5, 5, 4);
+                    arm_vl_store_home(code, 5, idx_home, false);
+                    arm_vl_patch_exits(code, exits);
+                    return true;
+                }
+            } else if load_cnt == 1 && ((ml == load0 && arm_vl_is_inv_or_phi(tape, mr_raw, hdr, inv_phis)) ||
+                (mr == load0 && arm_vl_is_inv_or_phi(tape, ml_raw, hdr, inv_phis))) {
+                let s_l = arm_vl_parse_stream(tape, u32_pair(load0, hdr), idx_phi, inv_phis, probes, actions);
+                if s_l != U64_MAX && ((u32_low(s_l) >> 24) & 3u32) == dst_scale {
+                    let inv_is_lhs = mr == load0;
+                    let inv_node = if inv_is_lhs { ml_raw } else { mr_raw };
+                    let exits_buf: Array<U32> = [];
+                    let exits = &exits_buf;
+                    arm_vl_emit_entry(code, tape, idx_home, lim_node, signed_vlen, exits);
+                    arm_vl_emit_stream_setup(code, tape, probes, s_dst, 1, exits);
+                    arm_vl_emit_stream_setup(code, tape, probes, s_l, 2, exits);
+                    arm_vl_emit_no_overlap(code, 1, 2, exits);
+                    if is_fp {
+                        arm_fp_read(code, tape, inv_node, 3);
+                        arm_neon_dup_lane0(code, dst_scale == 3, 3, 3);
+                    } else {
+                        arm_vl_read_gp(code, tape, inv_node, 7, dst_scale == 3);
+                        arm_neon_dup_gp(code, dst_scale, 3, 7);
+                    }
+                    let loop_pc = code[0];
+                    arm_q_post16(code, 2, 0, false);
+                    if inv_is_lhs { arm_vl_emit_map_op(code, map_kind, dst_scale, 0, 3, 0); }
+                    else { arm_vl_emit_map_op(code, map_kind, dst_scale, 0, 0, 3); }
+                    arm_q_post16(code, 1, 0, true);
+                    arm_subs_imm(code, false, 0, 0, vlen);
+                    arm_b_cond(code, 1u32, loop_pc - code[0]);
+                    arm_alu_reg(code, 106, false, 5, 5, 4);
+                    arm_vl_store_home(code, 5, idx_home, false);
+                    arm_vl_patch_exits(code, exits);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // --- CASE C: Single-block Reduction Loop (0 stores, 1 acc phi, 1 or 2 loads) ---
+    if store_cnt == 0 && acc_phi != 0 && acc_upd != 0 && (load_cnt == 1 || load_cnt == 2) {
+        let acc_home = tape[acc_phi + 5];
+        if acc_home == 0 { return false; }
+        let acc_ty = tape[acc_phi + 6];
+        let uop = tape[acc_upd];
+        let signed_flag = if signed_cmp { 256u32 } else { 0u32 };
+
+        // C0. Branchless byte-count select: acc = select(a[i] == target, acc + 1, acc)
+        if load_cnt == 1 && uop == OP_SELECT && !float_type(acc_ty) && !is_wide(acc_ty) &&
+            !narrow_int_type(acc_ty) && acc_home < HOME_XMM_TAG {
+            let s0 = arm_vl_parse_stream(tape, u32_pair(load0, hdr), idx_phi, inv_phis, probes, actions);
+            if s0 != U64_MAX && ((u32_low(s0) >> 24) & 3u32) == 0 {
+                let scond = unalias(tape, tape[acc_upd + 1]);
+                let scop = tape[scond];
+                if scop == OP_I32_EQ || scop == OP_I32_NE {
+                    let s_yes = unalias(tape, tape[acc_upd + 2]);
+                    let s_no = unalias(tape, tape[acc_upd + 3]);
+                    let inc_v = if scop == OP_I32_EQ { s_yes } else { s_no };
+                    let keep_v = if scop == OP_I32_EQ { s_no } else { s_yes };
+                    if keep_v == acc_phi && tape[inc_v] == OP_I32_ADD {
+                        let al = unalias(tape, tape[inc_v + 1]);
+                        let ar = unalias(tape, tape[inc_v + 2]);
+                        let inc1 = (al == acc_phi && tape[ar] == OP_CONST && constant_bits_at(tape, ar) == 1u64) ||
+                            (ar == acc_phi && tape[al] == OP_CONST && constant_bits_at(tape, al) == 1u64);
+                        if inc1 {
+                            let cl = unalias(tape, tape[scond + 1]);
+                            let cr = unalias(tape, tape[scond + 2]);
+                            let cl_u = if tape[cl] == 63 { unalias(tape, tape[cl + 1]) } else { cl };
+                            let cr_u = if tape[cr] == 63 { unalias(tape, tape[cr + 1]) } else { cr };
+                            var target_node = 0u32;
+                            if cl_u == load0 && arm_vl_is_inv_or_phi(tape, cr, hdr, inv_phis) { target_node = cr; }
+                            else if cr_u == load0 && arm_vl_is_inv_or_phi(tape, cl, hdr, inv_phis) { target_node = cl; }
+                            if target_node != 0 {
+                                let exits_buf: Array<U32> = [];
+                                let exits = &exits_buf;
+                                arm_vl_emit_entry(code, tape, idx_home, lim_node, 16u32 | signed_flag, exits);
+                                arm_vl_emit_stream_setup(code, tape, probes, s0, 1, exits);
+                                arm_vl_read_gp(code, tape, target_node, 7, false);
+                                arm_neon_dup_gp(code, 0, 3, 7);
+                                arm_neon_movi_16b_1(code, 4);
+                                arm_neon_zero(code, 2);
+                                let loop_pc = code[0];
+                                arm_q_post16(code, 1, 0, false);
+                                arm_neon_cmeq_16b(code, 1, 0, 3);
+                                arm_neon_bitwise(code, 0, 1, 1, 4);
+                                arm_neon_uaddlp_8h(code, 1, 1);
+                                arm_neon_uadalp_4s(code, 2, 1);
+                                arm_subs_imm(code, false, 0, 0, 16u32);
+                                arm_b_cond(code, 1u32, loop_pc - code[0]);
+                                arm_neon_addv_4s(code, 0, 2);
+                                arm_fp_move(code, 0, 7, false, false);
+                                arm_vl_load_home(code, acc_home, 3, false);
+                                arm_alu_reg(code, 106, false, 3, 3, 7);
+                                arm_vl_store_home(code, 3, acc_home, false);
+                                arm_alu_reg(code, 106, false, 5, 5, 4);
+                                arm_vl_store_home(code, 5, idx_home, false);
+                                arm_vl_patch_exits(code, exits);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // C1. F64 / F32 bit-exact sum & dot-product reduction
+        if float_type(acc_ty) {
+            let wide_f = is_wide(acc_ty);
+            let exp_scale = if wide_f { 3u32 } else { 2u32 };
+            let vlen = if wide_f { 2u32 } else { 4u32 };
+            let fma_add = if wide_f { 164u32 } else { 150u32 };
+            let fma_sub = if wide_f { 165u32 } else { 151u32 };
+            let f_add = if wide_f { 160u32 } else { 146u32 };
+            let f_sub = if wide_f { 161u32 } else { 147u32 };
+            let f_mul = if wide_f { 162u32 } else { 148u32 };
+            // Check FMA dot product: acc = fmadd/fmsub(acc, a[i] * b[i]) or unfused acc +/- a[i] * b[i]
+            if (uop == fma_add || uop == fma_sub || uop == f_add || uop == f_sub) && load_cnt == 2 {
+                var mul_r = 0u32;
+                var is_sub = uop == fma_sub || uop == f_sub;
+                if uop == fma_add || uop == fma_sub {
+                    if unalias(tape, tape[acc_upd + 1]) == acc_phi { mul_r = tape[acc_upd + 2]; }
+                } else {
+                    let ul = unalias(tape, tape[acc_upd + 1]);
+                    let ur = unalias(tape, tape[acc_upd + 2]);
+                    if ul == acc_phi && tape[ur] == f_mul { mul_r = ur; }
+                    else if !is_sub && ur == acc_phi && tape[ul] == f_mul { mul_r = ul; }
+                }
+                if mul_r != 0 {
+                    let ma = arm_vl_unwrap_fp(tape, tape[mul_r + 1]);
+                    let mb = arm_vl_unwrap_fp(tape, tape[mul_r + 2]);
+                    if (ma == load0 && mb == load1) || (ma == load1 && mb == load0) {
+                        let s0 = arm_vl_parse_stream(tape, u32_pair(ma, hdr), idx_phi, inv_phis, probes, actions);
+                        let s1 = arm_vl_parse_stream(tape, u32_pair(mb, hdr), idx_phi, inv_phis, probes, actions);
+                        if s0 != U64_MAX && s1 != U64_MAX &&
+                            ((u32_low(s0) >> 24) & 3u32) == exp_scale && ((u32_low(s1) >> 24) & 3u32) == exp_scale {
+                            let exits_buf: Array<U32> = [];
+                            let exits = &exits_buf;
+                            arm_vl_emit_entry(code, tape, idx_home, lim_node, vlen | signed_flag, exits);
+                            arm_vl_emit_stream_setup(code, tape, probes, s0, 1, exits);
+                            arm_vl_emit_stream_setup(code, tape, probes, s1, 2, exits);
+                            let acc_fp = if acc_home >= U32_SIGN_BIT { arm_fp_home_reg(acc_home & 31) } else { 2u32 };
+                            if acc_home < U32_SIGN_BIT { arm_fp_read(code, tape, acc_phi, 2); }
+                            let is_fma = uop == fma_add || uop == fma_sub;
+                            let fma_k = if is_sub { 1u32 } else { 0u32 };
+                            let mop = if is_sub { 1u32 } else { 0u32 };
+                            let loop_pc = code[0];
+                            arm_q_post16(code, 1, 0, false); // ldr q0, [x1], #16
+                            arm_q_post16(code, 2, 1, false); // ldr q1, [x2], #16
+                            if wide_f {
+                                if is_fma {
+                                    arm_fp_fma_regs(code, fma_k, true, acc_fp, 0u32 | (1u32 << 8) | (acc_fp << 16));
+                                    arm_neon_ext8(code, 0, 0, 0);
+                                    arm_neon_ext8(code, 1, 1, 1);
+                                    arm_fp_fma_regs(code, fma_k, true, acc_fp, 0u32 | (1u32 << 8) | (acc_fp << 16));
+                                } else {
+                                    arm_neon_fmul(code, true, 0, 0, 1);
+                                    arm_fp_math_regs(code, mop, true, acc_fp, acc_fp, 0);
+                                    arm_neon_ext8(code, 0, 0, 0);
+                                    arm_fp_math_regs(code, mop, true, acc_fp, acc_fp, 0);
+                                }
+                            } else {
+                                if is_fma {
+                                    arm_fp_fma_regs(code, fma_k, false, acc_fp, 0u32 | (1u32 << 8) | (acc_fp << 16));
+                                    arm_word(code, 1845501952u32 | (0u32 << 16) | (0u32 << 5) | 3u32);
+                                    arm_word(code, 1845501952u32 | (1u32 << 16) | (1u32 << 5) | 4u32);
+                                    arm_fp_fma_regs(code, fma_k, false, acc_fp, 3u32 | (4u32 << 8) | (acc_fp << 16));
+                                    arm_neon_ext8(code, 0, 0, 0);
+                                    arm_neon_ext8(code, 1, 1, 1);
+                                    arm_fp_fma_regs(code, fma_k, false, acc_fp, 0u32 | (1u32 << 8) | (acc_fp << 16));
+                                    arm_word(code, 1845501952u32 | (0u32 << 16) | (0u32 << 5) | 3u32);
+                                    arm_word(code, 1845501952u32 | (1u32 << 16) | (1u32 << 5) | 4u32);
+                                    arm_fp_fma_regs(code, fma_k, false, acc_fp, 3u32 | (4u32 << 8) | (acc_fp << 16));
+                                } else {
+                                    arm_neon_fmul(code, false, 0, 0, 1);
+                                    arm_fp_math_regs(code, mop, false, acc_fp, acc_fp, 0);
+                                    arm_word(code, 1845501952u32 | (0u32 << 5) | 3u32);
+                                    arm_fp_math_regs(code, mop, false, acc_fp, acc_fp, 3);
+                                    arm_neon_ext8(code, 0, 0, 0);
+                                    arm_fp_math_regs(code, mop, false, acc_fp, acc_fp, 0);
+                                    arm_word(code, 1845501952u32 | (0u32 << 5) | 3u32);
+                                    arm_fp_math_regs(code, mop, false, acc_fp, acc_fp, 3);
+                                }
+                            }
+                            arm_subs_imm(code, false, 0, 0, vlen);
+                            arm_b_cond(code, 1u32, loop_pc - code[0]);
+                            if acc_home < U32_SIGN_BIT { arm_fp_store_home(code, 2, acc_home, wide_f); }
+                            arm_alu_reg(code, 106, false, 5, 5, 4);
+                            arm_vl_store_home(code, 5, idx_home, false);
+                            arm_vl_patch_exits(code, exits);
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Plain F64/F32 sum: acc = acc + a[i] (or acc - a[i])
+            if (uop == f_add || uop == f_sub) && load_cnt == 1 {
+                let ul = unalias(tape, tape[acc_upd + 1]);
+                let ur = unalias(tape, tape[acc_upd + 2]);
+                let is_sub = uop == f_sub;
+                let term = if ul == acc_phi { arm_vl_unwrap_fp(tape, ur) }
+                    else if !is_sub && ur == acc_phi { arm_vl_unwrap_fp(tape, ul) }
+                    else { 0u32 };
+                if term == load0 {
+                    let s0 = arm_vl_parse_stream(tape, u32_pair(load0, hdr), idx_phi, inv_phis, probes, actions);
+                    if s0 != U64_MAX && ((u32_low(s0) >> 24) & 3u32) == exp_scale {
+                        let exits_buf: Array<U32> = [];
+                        let exits = &exits_buf;
+                        arm_vl_emit_entry(code, tape, idx_home, lim_node, vlen | signed_flag, exits);
+                        arm_vl_emit_stream_setup(code, tape, probes, s0, 1, exits);
+                        let acc_fp = if acc_home >= U32_SIGN_BIT { arm_fp_home_reg(acc_home & 31) } else { 2u32 };
+                        if acc_home < U32_SIGN_BIT { arm_fp_read(code, tape, acc_phi, 2); }
+                        let mop = if is_sub { 1u32 } else { 0u32 };
+                        let loop_pc = code[0];
+                        arm_q_post16(code, 1, 0, false);
+                        if wide_f {
+                            arm_fp_math_regs(code, mop, true, acc_fp, acc_fp, 0);
+                            arm_neon_ext8(code, 0, 0, 0);
+                            arm_fp_math_regs(code, mop, true, acc_fp, acc_fp, 0);
+                        } else {
+                            arm_fp_math_regs(code, mop, false, acc_fp, acc_fp, 0);
+                            arm_word(code, 1845501952u32 | (0u32 << 5) | 3u32);
+                            arm_fp_math_regs(code, mop, false, acc_fp, acc_fp, 3);
+                            arm_neon_ext8(code, 0, 0, 0);
+                            arm_fp_math_regs(code, mop, false, acc_fp, acc_fp, 0);
+                            arm_word(code, 1845501952u32 | (0u32 << 5) | 3u32);
+                            arm_fp_math_regs(code, mop, false, acc_fp, acc_fp, 3);
+                        }
+                        arm_subs_imm(code, false, 0, 0, vlen);
+                        arm_b_cond(code, 1u32, loop_pc - code[0]);
+                        if acc_home < U32_SIGN_BIT { arm_fp_store_home(code, 2, acc_home, wide_f); }
+                        arm_alu_reg(code, 106, false, 5, 5, 4);
+                        arm_vl_store_home(code, 5, idx_home, false);
+                        arm_vl_patch_exits(code, exits);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // C2. Integer reductions (U8 byte sum, U32/I32 sum/xor, U64/I64 sum/xor)
+        if load_cnt == 1 && acc_home < HOME_XMM_TAG && !narrow_int_type(acc_ty) {
+            let wide_a = is_wide(acc_ty);
+            let is_add = if wide_a { uop == OP_I64_ADD } else { uop == OP_I32_ADD };
+            let is_xor = if wide_a { uop == OP_I64_XOR } else { uop == OP_I32_XOR };
+            if is_add || is_xor {
+                let ul = unalias(tape, tape[acc_upd + 1]);
+                let ur = unalias(tape, tape[acc_upd + 2]);
+                let other = if ul == acc_phi { ur } else if ur == acc_phi { ul } else { 0u32 };
+                if other != 0 {
+                    let s0 = arm_vl_parse_stream(tape, u32_pair(load0, hdr), idx_phi, inv_phis, probes, actions);
+                    if s0 != U64_MAX {
+                        let sc = (u32_low(s0) >> 24) & 3u32;
+                        // U8 byte count (folded branchless): acc (U32) += (a[i] == target) or (a[i] != target)
+                        if sc == 0 && !wide_a && is_add && (tape[other] == OP_I32_EQ || tape[other] == OP_I32_NE) {
+                            let is_ne = tape[other] == OP_I32_NE;
+                            let cl = unalias(tape, tape[other + 1]);
+                            let cr = unalias(tape, tape[other + 2]);
+                            let cl_u = if tape[cl] == 63 { unalias(tape, tape[cl + 1]) } else { cl };
+                            let cr_u = if tape[cr] == 63 { unalias(tape, tape[cr + 1]) } else { cr };
+                            var target_node = 0u32;
+                            if cl_u == load0 && arm_vl_is_inv_or_phi(tape, cr, hdr, inv_phis) { target_node = cr; }
+                            else if cr_u == load0 && arm_vl_is_inv_or_phi(tape, cl, hdr, inv_phis) { target_node = cl; }
+                            if target_node != 0 {
+                                let exits_buf: Array<U32> = [];
+                                let exits = &exits_buf;
+                                arm_vl_emit_entry(code, tape, idx_home, lim_node, 16u32 | signed_flag, exits);
+                                arm_vl_emit_stream_setup(code, tape, probes, s0, 1, exits);
+                                arm_vl_read_gp(code, tape, target_node, 7, false);
+                                arm_neon_dup_gp(code, 0, 3, 7);   // v3.16b = splat(target)
+                                arm_neon_movi_16b_1(code, 4);     // v4.16b = 1
+                                arm_neon_zero(code, 2);           // v2.4s = 0
+                                let loop_pc = code[0];
+                                arm_q_post16(code, 1, 0, false);          // ldr q0, [x1], #16
+                                arm_neon_cmeq_16b(code, 1, 0, 3);         // cmeq v1.16b, v0.16b, v3.16b
+                                if is_ne {
+                                    // bic v1.16b, v4.16b, v1.16b (0x4E601C00 | (vm << 16) | (vn << 5) | vd)
+                                    arm_word(code, 1314921472u32 | (1u32 << 16) | (4u32 << 5) | 1u32);
+                                } else {
+                                    arm_neon_bitwise(code, 0, 1, 1, 4);   // and v1.16b, v1.16b, v4.16b
+                                }
+                                arm_neon_uaddlp_8h(code, 1, 1);           // uaddlp v1.8h, v1.16b
+                                arm_neon_uadalp_4s(code, 2, 1);           // uadalp v2.4s, v1.8h
+                                arm_subs_imm(code, false, 0, 0, 16u32);
+                                arm_b_cond(code, 1u32, loop_pc - code[0]);
+                                arm_neon_addv_4s(code, 0, 2);
+                                arm_fp_move(code, 0, 7, false, false);
+                                arm_vl_load_home(code, acc_home, 3, false);
+                                arm_alu_reg(code, 106, false, 3, 3, 7);
+                                arm_vl_store_home(code, 3, acc_home, false);
+                                arm_alu_reg(code, 106, false, 5, 5, 4);
+                                arm_vl_store_home(code, 5, idx_home, false);
+                                arm_vl_patch_exits(code, exits);
+                                return true;
+                            }
+                        }
+                        // U8 byte sum: acc (U32) += u32_from_u8(a[i]) or a[i]
+                        let is_u8_term = sc == 0 && !wide_a && is_add &&
+                            (other == load0 || (tape[other] == 63 && unalias(tape, tape[other + 1]) == load0));
+                        if is_u8_term {
+                            let exits_buf: Array<U32> = [];
+                            let exits = &exits_buf;
+                            arm_vl_emit_entry(code, tape, idx_home, lim_node, 16u32 | signed_flag, exits);
+                            arm_vl_emit_stream_setup(code, tape, probes, s0, 1, exits);
+                            arm_neon_zero(code, 2); // v2.4s = 0
+                            let loop_pc = code[0];
+                            arm_q_post16(code, 1, 0, false);   // ldr q0, [x1], #16
+                            arm_neon_uaddlp_8h(code, 1, 0);    // uaddlp v1.8h, v0.16b
+                            arm_neon_uadalp_4s(code, 2, 1);    // uadalp v2.4s, v1.8h
+                            arm_subs_imm(code, false, 0, 0, 16u32);
+                            arm_b_cond(code, 1u32, loop_pc - code[0]);
+                            arm_neon_addv_4s(code, 0, 2);      // addv s0, v2.4s
+                            arm_fp_move(code, 0, 7, false, false); // fmov w7, s0
+                            arm_vl_load_home(code, acc_home, 3, false);
+                            arm_alu_reg(code, 106, false, 3, 3, 7);
+                            arm_vl_store_home(code, 3, acc_home, false);
+                            arm_alu_reg(code, 106, false, 5, 5, 4);
+                            arm_vl_store_home(code, 5, idx_home, false);
+                            arm_vl_patch_exits(code, exits);
+                            return true;
+                        }
+                        // Same-width U32x4 / U64x2 sum or xor
+                        let same_w = other == load0 && ((wide_a && sc == 3) || (!wide_a && sc == 2));
+                        if same_w {
+                            let vlen = if wide_a { 2u32 } else { 4u32 };
+                            let exits_buf: Array<U32> = [];
+                            let exits = &exits_buf;
+                            arm_vl_emit_entry(code, tape, idx_home, lim_node, vlen | signed_flag, exits);
+                            arm_vl_emit_stream_setup(code, tape, probes, s0, 1, exits);
+                            arm_neon_zero(code, 2); // v2 = 0
+                            let loop_pc = code[0];
+                            arm_q_post16(code, 1, 0, false); // ldr q0, [x1], #16
+                            if is_add { arm_neon_add(code, sc, 2, 2, 0); }
+                            else { arm_neon_bitwise(code, 2, 2, 2, 0); } // eor.16b
+                            arm_subs_imm(code, false, 0, 0, vlen);
+                            arm_b_cond(code, 1u32, loop_pc - code[0]);
+                            if is_add {
+                                if wide_a {
+                                    arm_neon_addp_2d(code, 0, 2);
+                                    arm_fp_move(code, 0, 7, false, true);
+                                } else {
+                                    arm_neon_addv_4s(code, 0, 2);
+                                    arm_fp_move(code, 0, 7, false, false);
+                                }
+                                arm_vl_load_home(code, acc_home, 3, wide_a);
+                                arm_alu_reg(code, 106, wide_a, 3, 3, 7);
+                                arm_vl_store_home(code, 3, acc_home, wide_a);
+                            } else {
+                                arm_neon_ext8(code, 1, 2, 2);
+                                arm_neon_bitwise(code, 2, 2, 2, 1); // fold hi64 ^ lo64
+                                if wide_a {
+                                    arm_fp_move(code, 2, 7, false, true);
+                                } else {
+                                    arm_word(code, 1845501952u32 | (2u32 << 16) | (2u32 << 5) | 1u32);
+                                    arm_neon_bitwise(code, 2, 2, 2, 1);
+                                    arm_fp_move(code, 2, 7, false, false);
+                                }
+                                arm_vl_load_home(code, acc_home, 3, wide_a);
+                                arm_alu_reg(code, 115, wide_a, 3, 3, 7);
+                                arm_vl_store_home(code, 3, acc_home, wide_a);
+                            }
+                            arm_alu_reg(code, 106, false, 5, 5, 4);
+                            arm_vl_store_home(code, 5, idx_home, false);
+                            arm_vl_patch_exits(code, exits);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn arm_vl_classify_map_op(op: U32, scale: U32, is_fp: Bool) -> U32 {
+    // Returns: 1=add, 2=sub, 4=and, 5=orr, 6=eor, 9=fadd, 10=fsub, 11=fmul
+    if is_fp {
+        if scale == 3 {
+            if op == 160 { return 9u32; }
+            if op == 161 { return 10u32; }
+            if op == 162 { return 11u32; }
+        } else if scale == 2 {
+            if op == 146 { return 9u32; }
+            if op == 147 { return 10u32; }
+            if op == 148 { return 11u32; }
+        }
+        return 0u32;
+    }
+    if scale == 3 {
+        if op == OP_I64_ADD { return 1u32; }
+        if op == OP_I64_SUB { return 2u32; }
+        if op == OP_I64_AND { return 4u32; }
+        if op == OP_I64_OR { return 5u32; }
+        if op == OP_I64_XOR { return 6u32; }
+    } else if scale == 2 {
+        if op == OP_I32_ADD { return 1u32; }
+        if op == OP_I32_SUB { return 2u32; }
+        if op == OP_I32_AND { return 4u32; }
+        if op == OP_I32_OR { return 5u32; }
+        if op == OP_I32_XOR { return 6u32; }
+    }
+    0u32
+}
+
+fn arm_vl_emit_map_op(code: Words, kind: U32, scale: U32, vd: U32, vn: U32, vm: U32) -> Unit {
+    if kind == 1 {
+        if scale == 3 { arm_neon_add(code, 3, vd, vn, vm); }
+        else { arm_neon_add(code, 2, vd, vn, vm); }
+    } else if kind == 2 {
+        if scale == 3 { arm_neon_sub(code, 3, vd, vn, vm); }
+        else { arm_neon_sub(code, 2, vd, vn, vm); }
+    } else if kind == 4 {
+        arm_neon_bitwise(code, 0, vd, vn, vm);
+    } else if kind == 5 {
+        arm_neon_bitwise(code, 1, vd, vn, vm);
+    } else if kind == 6 {
+        arm_neon_bitwise(code, 2, vd, vn, vm);
+    } else if kind == 9 {
+        arm_neon_fadd(code, scale == 3, vd, vn, vm);
+    } else if kind == 10 {
+        arm_neon_fsub(code, scale == 3, vd, vn, vm);
+    } else if kind == 11 {
+        arm_neon_fmul(code, scale == 3, vd, vn, vm);
+    }
+}
+
+// Recognize `if a[base + i] == target { acc = acc + 1 }` diamond inside counted loop.
+fn arm_vl_try_byte_count_diamond(
+    code: Words,
+    tape: Words,
+    meta: Words,
+    inv_phis: Words,
+    probes: Words,
+    actions: Words
+) -> Bool {
+    let hdr = meta[0];
+    let lb = meta[1];
+    let idx_phi = meta[2];
+    let acc_phi = meta[3];
+    let lim_node = meta[4];
+    let inner_br = meta[5];
+    let load0 = meta[6];
+    let signed_flag = meta[7];
+    let acc_ty = tape[acc_phi + 6];
+    let acc_home = tape[acc_phi + 5];
+    if float_type(acc_ty) || is_wide(acc_ty) || narrow_int_type(acc_ty) || acc_home == 0 || acc_home >= HOME_XMM_TAG {
+        return false;
+    }
+    let s0 = arm_vl_parse_stream(tape, u32_pair(load0, hdr), idx_phi, inv_phis, probes, actions);
+    if s0 == U64_MAX || ((u32_low(s0) >> 24) & 3u32) != 0 { return false; }
+    let icond = unalias(tape, tape[inner_br + 1]);
+    let icop = tape[icond];
+    if icop != OP_I32_EQ && icop != OP_I32_NE { return false; }
+    let cl = unalias(tape, tape[icond + 1]);
+    let cr = unalias(tape, tape[icond + 2]);
+    let cl_u = if tape[cl] == 63 { unalias(tape, tape[cl + 1]) } else { cl };
+    let cr_u = if tape[cr] == 63 { unalias(tape, tape[cr + 1]) } else { cr };
+    var target_node = 0u32;
+    if cl_u == load0 && arm_vl_is_inv_or_phi(tape, cr, hdr, inv_phis) { target_node = cr; }
+    else if cr_u == load0 && arm_vl_is_inv_or_phi(tape, cl, hdr, inv_phis) { target_node = cl; }
+    else { return false; }
+    // Verify the branch increments acc_phi by 1 on the matching arm and leaves it unchanged on the other.
+    let yes_blk = tape[inner_br + 2];
+    let no_blk = tape[inner_br + 6];
+    let inc_blk = if icop == OP_I32_EQ { yes_blk } else { no_blk };
+    let skip_blk = if icop == OP_I32_EQ { no_blk } else { yes_blk };
+    if inc_blk <= inner_br || inc_blk >= lb || skip_blk <= inner_br || skip_blk >= lb { return false; }
+    // Find the join phi (either OP_PHI via OP_EDGE or OP_MUTABLE_PHI via OP_EDGE_MOVE) feeding acc_phi on backedge `lb`.
+    var join_phi = 0u32;
+    var mv0 = tape[lb + 3];
+    while mv0 != 0 {
+        if live_move(tape, mv0) && tape[mv0 + 6] == acc_phi {
+            join_phi = unalias(tape, tape[mv0 + 1]);
+            break;
+        }
+        mv0 = tape[mv0 + 2];
+    }
+    if join_phi <= inner_br || join_phi >= lb { return false; }
+    let jop = tape[join_phi];
+    if jop != OP_PHI && jop != OP_MUTABLE_PHI { return false; }
+    var inc_ok = false;
+    var skip_ok = false;
+    var r = inner_br + 7;
+    while r < lb {
+        if tape[r] == OP_EDGE {
+            var sv = 0u32;
+            if jop == OP_PHI && tape[r + 6] == join_phi {
+                sv = unalias(tape, tape[r + 1]);
+            } else if jop == OP_MUTABLE_PHI {
+                var emv = tape[r + 3];
+                while emv != 0 {
+                    if live_move(tape, emv) && tape[emv + 6] == join_phi {
+                        sv = unalias(tape, tape[emv + 1]);
+                        break;
+                    }
+                    emv = tape[emv + 2];
+                }
+            }
+            if sv == acc_phi {
+                skip_ok = true;
+            } else if sv != 0 && tape[sv] == OP_I32_ADD {
+                let al = unalias(tape, tape[sv + 1]);
+                let ar = unalias(tape, tape[sv + 2]);
+                if (al == acc_phi && tape[ar] == OP_CONST && constant_bits_at(tape, ar) == 1u64) ||
+                    (ar == acc_phi && tape[al] == OP_CONST && constant_bits_at(tape, al) == 1u64) {
+                    inc_ok = true;
+                }
+            }
+        }
+        r = r + 7;
+    }
+    if !inc_ok || !skip_ok { return false; }
+    let idx_home = tape[idx_phi + 5];
+    let exits_buf: Array<U32> = [];
+    let exits = &exits_buf;
+    arm_vl_emit_entry(code, tape, idx_home, lim_node, 16u32 | signed_flag, exits);
+    arm_vl_emit_stream_setup(code, tape, probes, s0, 1, exits);
+    arm_vl_read_gp(code, tape, target_node, 7, false);
+    arm_neon_dup_gp(code, 0, 3, 7);   // v3.16b = splat(target)
+    arm_neon_movi_16b_1(code, 4);     // v4.16b = 1
+    arm_neon_zero(code, 2);           // v2.4s = 0
+    let loop_pc = code[0];
+    arm_q_post16(code, 1, 0, false);          // ldr q0, [x1], #16
+    arm_neon_cmeq_16b(code, 1, 0, 3);         // cmeq v1.16b, v0.16b, v3.16b
+    arm_neon_bitwise(code, 0, 1, 1, 4);       // and v1.16b, v1.16b, v4.16b
+    arm_neon_uaddlp_8h(code, 1, 1);           // uaddlp v1.8h, v1.16b
+    arm_neon_uadalp_4s(code, 2, 1);           // uadalp v2.4s, v1.8h
+    arm_subs_imm(code, false, 0, 0, 16u32);
+    arm_b_cond(code, 1u32, loop_pc - code[0]);
+    arm_neon_addv_4s(code, 0, 2);
+    arm_fp_move(code, 0, 7, false, false);
+    arm_vl_load_home(code, acc_home, 3, false);
+    arm_alu_reg(code, 106, false, 3, 3, 7);
+    arm_vl_store_home(code, 3, acc_home, false);
+    arm_alu_reg(code, 106, false, 5, 5, 4);
+    arm_vl_store_home(code, 5, idx_home, false);
+    arm_vl_patch_exits(code, exits);
+    true
+}
