@@ -484,3 +484,203 @@ pub fn parse_u64_radix_slice(buf: Ref<Array<U8>>, start: U32, end: U32, radix: U
     }
     Option::Some(value)
 }
+
+// ============================================================================
+// Floating-point formatting & parsing (F64, standalone IEEE-754)
+// ============================================================================
+
+fn num_f64_from_u32(n: U32) -> F64 {
+    reinterpret::<F64>(0x4330000000000000u64 | u64_from_u32(n)) - 4503599627370496.0
+}
+
+fn num_f64_from_u64(n: U64) -> F64 {
+    num_f64_from_u32(u32_high(n)) * 4294967296.0 + num_f64_from_u32(u32_low(n))
+}
+
+fn num_f64_trunc_u64(x: F64) -> U64 {
+    if x <= 0.0 || ((reinterpret::<U64>(x) >> 52u64) & 2047u64) >= 2047u64 { return 0u64; }
+    let bits = reinterpret::<U64>(x);
+    let exp_biased = u32_low((bits >> 52u64) & 2047u64);
+    if exp_biased < 1023u32 { return 0u64; }
+    let e = exp_biased - 1023u32;
+    if e >= 64u32 { return 18446744073709551615u64; }
+    let mant = 4503599627370496u64 | (bits & 4503599627370495u64);
+    if e <= 52u32 { mant >> u64_from_u32(52u32 - e) } else { mant << u64_from_u32(e - 52u32) }
+}
+
+fn num_push_str(out: Ref<Array<U8>>, lit: String) -> U32 {
+    var i = 0u32;
+    while i < lit.len { out.push(lit[i]); i = i + 1u32; }
+    out.length
+}
+
+// Appends fixed-point decimal representation of val with up to 9 fractional digits.
+pub fn append_f64_fixed(output: Ref<Array<U8>>, val: F64, decimals: U32) -> U32 {
+    if val != val { return num_push_str(output, "nan"); }
+    if ((reinterpret::<U64>(val) >> 52u64) & 2047u64) >= 2047u64 {
+        return if val < 0.0 { num_push_str(output, "-inf") } else { num_push_str(output, "inf") };
+    }
+    let neg = val < 0.0;
+    let v = reinterpret::<F64>(reinterpret::<U64>(val) & 0x7fffffffffffffffu64);
+    let d = if decimals > 9u32 { 9u32 } else { decimals };
+    var scale_u64 = 1u64;
+    var s = 0u32;
+    while s < d { scale_u64 = scale_u64 * 10u64; s = s + 1u32; }
+    var int_part = num_f64_trunc_u64(v);
+    var frac_scaled = 0u64;
+    if v < 4503599627370496.0 {
+        let frac_raw = v - num_f64_from_u64(int_part);
+        let frac_clamped = if frac_raw < 0.0 { 0.0 } else { frac_raw };
+        frac_scaled = num_f64_trunc_u64(frac_clamped * num_f64_from_u64(scale_u64) + 0.5);
+        if frac_scaled >= scale_u64 {
+            frac_scaled = frac_scaled - scale_u64;
+            int_part = int_part + 1u64;
+        }
+    }
+    if neg && (int_part > 0u64 || frac_scaled > 0u64) { output.push(45u8); }
+    let _ = append_u64_decimal(output, int_part);
+    if d > 0u32 {
+        output.push(46u8);
+        var div = scale_u64 / 10u64;
+        var rem = frac_scaled;
+        var i = 0u32;
+        while i < d {
+            let digit = u32_low(rem / div);
+            output.push(u8_from_u32_trunc(48u32 + digit));
+            rem = rem % div;
+            if div >= 10u64 { div = div / 10u64; }
+            i = i + 1u32;
+        }
+    }
+    output.length
+}
+
+fn num_slice_eq_ci(buf: Ref<Array<U8>>, start: U32, end: U32, lower_lit: String) -> Bool {
+    if end - start != lower_lit.len { return false; }
+    var i = 0u32;
+    while i < lower_lit.len {
+        let b = buf[start + i];
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b };
+        if lb != lower_lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn num_pow10_f64(exp: I32) -> F64 {
+    var e = if exp < 0 { 0 - exp } else { exp };
+    var base = 10.0;
+    var acc = 1.0;
+    while e > 0 {
+        if (e & 1) != 0 { acc = acc * base; }
+        base = base * base;
+        e = e >> 1;
+    }
+    acc
+}
+
+// Parses decimal/scientific F64 from buf[start..end), including +/-inf and nan.
+pub fn parse_f64_slice(buf: Ref<Array<U8>>, start: U32, end: U32) -> Option<F64> {
+    if start >= end || end > buf.length { return Option::None; }
+    var i = start;
+    var neg = false;
+    if buf[i] == 45u8 { neg = true; i = i + 1u32; }
+    else if buf[i] == 43u8 { i = i + 1u32; }
+    if i >= end { return Option::None; }
+
+    if num_slice_eq_ci(buf, i, end, "inf") || num_slice_eq_ci(buf, i, end, "infinity") {
+        let inf = reinterpret::<F64>(if neg { 0xfff0000000000000u64 } else { 0x7ff0000000000000u64 });
+        return Option::Some(inf);
+    }
+    if num_slice_eq_ci(buf, i, end, "nan") {
+        return Option::Some(reinterpret::<F64>(0x7ff8000000000000u64));
+    }
+
+    var mant = 0u64;
+    var sig_digits = 0u32;
+    var any_digits = false;
+    var exp10 = 0i32;
+
+    while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+        any_digits = true;
+        let d = u32_from_u8(buf[i] - 48u8);
+        if sig_digits == 0u32 && d == 0u32 {
+            // Skip leading zeros.
+        } else if sig_digits < 19u32 {
+            mant = mant * 10u64 + u64_from_u32(d);
+            sig_digits = sig_digits + 1u32;
+        } else {
+            exp10 = exp10 + 1;
+        }
+        i = i + 1u32;
+    }
+
+    if i < end && buf[i] == 46u8 {
+        i = i + 1u32;
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            any_digits = true;
+            let d = u32_from_u8(buf[i] - 48u8);
+            if sig_digits == 0u32 && d == 0u32 {
+                exp10 = exp10 - 1;
+            } else if sig_digits < 19u32 {
+                mant = mant * 10u64 + u64_from_u32(d);
+                sig_digits = sig_digits + 1u32;
+                exp10 = exp10 - 1;
+            }
+            i = i + 1u32;
+        }
+    }
+
+    if !any_digits { return Option::None; }
+
+    if i < end && (buf[i] == 101u8 || buf[i] == 69u8) {
+        i = i + 1u32;
+        if i >= end { return Option::None; }
+        var exp_neg = false;
+        if buf[i] == 45u8 { exp_neg = true; i = i + 1u32; }
+        else if buf[i] == 43u8 { i = i + 1u32; }
+        if i >= end || buf[i] < 48u8 || buf[i] > 57u8 { return Option::None; }
+        var e_val = 0i32;
+        while i < end && buf[i] >= 48u8 && buf[i] <= 57u8 {
+            if e_val < 10000 {
+                e_val = e_val * 10 + reinterpret::<I32>(u32_from_u8(buf[i] - 48u8));
+            }
+            i = i + 1u32;
+        }
+        exp10 = if exp_neg { exp10 - e_val } else { exp10 + e_val };
+    }
+
+    if i != end { return Option::None; }
+
+    var res = num_f64_from_u64(mant);
+    if mant != 0u64 {
+        if exp10 > 308 {
+            res = reinterpret::<F64>(0x7ff0000000000000u64);
+        } else if exp10 < -340 {
+            res = 0.0;
+        } else if exp10 > 0 {
+            res = res * num_pow10_f64(exp10);
+        } else if exp10 < 0 {
+            let neg_e = 0 - exp10;
+            if neg_e > 300 {
+                res = res / num_pow10_f64(300) / num_pow10_f64(neg_e - 300);
+            } else {
+                res = res / num_pow10_f64(neg_e);
+            }
+        }
+    }
+    if neg { res = reinterpret::<F64>(reinterpret::<U64>(res) | 0x8000000000000000u64); }
+    Option::Some(res)
+}
+
+pub fn parse_f64_bytes(buf: Ref<Array<U8>>) -> Option<F64> {
+    parse_f64_slice(buf, 0u32, buf.length)
+}
+
+pub fn parse_f64(text: String) -> Option<F64> {
+    if text == null || text.len == 0u32 { return Option::None; }
+    let buf: Array<U8> = [];
+    var i = 0u32;
+    while i < text.len { buf.push(text[i]); i = i + 1u32; }
+    parse_f64_slice(&buf, 0u32, buf.length)
+}
