@@ -158,11 +158,32 @@ function Test-CompilerInstallation([string]$Directory) {
     $smokeSrc = Join-Path $tempRoot "smoke.dew"
     $smokeOut = Join-Path $tempRoot "smoke.wasm"
     Set-Content -LiteralPath $smokeSrc -Value "pub fn main() -> U32 { 42 }" -Encoding Ascii
-    $proc = Start-Process -FilePath (Join-Path $Directory "dewdrop.exe") `
-        -ArgumentList @("-Dtarget=wasm32-wasi", "`"$smokeSrc`"") `
-        -RedirectStandardOutput $smokeOut -NoNewWindow -Wait -PassThru
-    if ($proc.ExitCode -ne 0 -or (Get-Item -LiteralPath $smokeOut).Length -eq 0) {
-        throw "Smoke compilation with dewdrop.exe failed (exit $($proc.ExitCode))"
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $Directory "dewdrop.exe"
+    $psi.Arguments = "-Dtarget=wasm32-wasi `"$smokeSrc`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    try {
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $fs = [System.IO.File]::Create($smokeOut)
+        try {
+            $proc.StandardOutput.BaseStream.CopyTo($fs)
+        } finally {
+            $fs.Dispose()
+        }
+        $proc.WaitForExit()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        if ($proc.ExitCode -ne 0 -or (Get-Item -LiteralPath $smokeOut).Length -eq 0) {
+            $detail = if ($stderr) { ": $($stderr.Trim())" } else { "" }
+            throw "Smoke compilation with dewdrop.exe failed (exit $($proc.ExitCode))$detail"
+        }
+    } finally {
+        $proc.Dispose()
     }
 }
 
