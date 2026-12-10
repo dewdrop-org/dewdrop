@@ -12,9 +12,9 @@ Understanding this model takes five minutes and unlocks idiomatic, high-performa
 
 ```mermaid
 flowchart TD
-    ctx["Execution Context (339 KiB per command / task)"]
+    ctx["Execution Context (342.5 KiB per command / task)"]
     ctx --> stack["Machine Call Stack<br/>(scalars, SIMD, local frames)"]
-    ctx --> scratch["Activation Scratch (80 slots)<br/>LIFO frame reclaim on function return"]
+    ctx --> scratch["Activation Scratch (256 slots)<br/>LIFO frame reclaim on function return"]
     ctx --> arena["Recursive Arena (256 nodes)<br/>Immutable boxed recursive enum snapshots"]
     ctx --> literals["Immutable Literal Data<br/>Strings and fixed byte arrays"]
     ctx --> roots["Exact Roots (up to 8 tapes)<br/>Stage-0 append-only records"]
@@ -38,10 +38,27 @@ Why separate regions?
 ### Supported element types
 
 Growable arrays support:
-- Scalar integers and booleans: `Bool`, `U8`, `I32`, `U32`, `I64`, `U64`
+- All scalar integers, target integers, booleans, and floats: `Bool`, `U8`, `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize`, `F32`, `F64` (and thin newtypes over them)
+- `String` (checked indexing, `.push`, `.len`/`.length`, `for`, `&arr` borrows, `null`)
 - Checked references: `Ref<T>` and `Ref<Array<T>>`
+- Fixed-layout inline aggregates: `Array<Struct>`, `Array<Enum>`, and `Array<(A, B, ...)>` stored contiguously inline in the backing buffer
 
-*(Floats, SIMD vectors, `String`, and general structs/enums are not directly supported as `Array<T>` elements—for structured tables, pack fields into parallel arrays or `U64` words using `u32_pair`, as `stdlib/hash.dew` and `stdlib/heap.dew` do.)*
+*(SIMD vectors and structs that themselves own `Array<T>` fields are not supported directly as `Array<T>` elements.)*
+
+### Struct-owned growable arrays
+
+Non-native structs can own one or more `Array<T>` fields alongside scalar and nested struct fields:
+
+```dew
+struct Edge { from: U32; to: U32; weight: F64 }
+struct Graph {
+    nodes: Array<U32>
+    edges: Array<Edge>
+    mut count: U32
+}
+```
+
+Mutate owned array fields directly (`g.nodes.push(1u32)`, `g.edges[0u32] = ...`) or borrow them (`&g.nodes`). Copying, passing by value, or returning a struct with owned arrays deep-copies its array slots so value semantics and LIFO scratch reclamation remain alias-free and deterministic.
 
 ### Creating and mutating arrays
 
@@ -71,7 +88,7 @@ fn array_basics() -> U32 {
 
 ### How array growth works
 
-Each scratch slot begins with an inline buffer (256 words for slots 0–63; 8 words for slots 64–79). When an array grows past its inline buffer, the runtime transparently promotes it to an overflow extent that doubles in 64 KiB steps (OS mappings on native, power-of-two free-list pages on Wasm). There is no individual `free` or `shrink` operation; the backing mapping is released or cached when the owning function returns.
+Each scratch slot begins with an inline buffer (256 words for slots 0–63; 8 words for slots 64–255). When an array grows past its inline buffer, the runtime transparently promotes it to an overflow extent that doubles in 64 KiB steps (OS mappings on native, power-of-two free-list pages on Wasm). There is no individual `free` or `shrink` operation; the backing mapping is released or cached when the owning function returns.
 
 ---
 
@@ -144,7 +161,7 @@ test "element references survive array growth" {
 ### How can `&items[0]` survive reallocation without dangling?
 
 A `Ref<T>` is **not a raw memory address**. Internally, it is a 64-bit checked handle encoding:
-- **High 32 bits:** a 25-bit **generation serial** + 7-bit **scratch slot index**.
+- **High 32 bits:** a 24-bit **generation serial** + 8-bit **scratch slot index**.
 - **Low 32 bits:** the logical element index (or `0xFFFFFFFF` for a whole-array `Ref<Array<T>>`).
 
 Because the handle refers to the *slot and logical index* rather than a raw pointer:
@@ -197,7 +214,7 @@ Key properties:
 
 ## 6. Staying Well Within Bounds: Practical Memory Tips
 
-Because scratch slots (80 per context) and recursive arena nodes (256 per context) are deliberately bounded:
+Because scratch slots (256 per context) and recursive arena nodes (256 per context) are deliberately bounded:
 
 1. **Reuse buffers in loops:** Allocate `let buf: Array<U8> = []` *outside* a loop or inside a helper function that returns cleanly, rather than allocating a brand-new `Array<T>` on every iteration of a loop inside the same function (each new array in the same frame consumes another scratch slot until the function returns!).
    ```dew

@@ -20,10 +20,12 @@ from self_host_matrix import native_host_arch
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 LINUX_PROBES = ("self-host-native.dew", "growable-arrays.dew")
-BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew")
+BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew")
+GENERAL_ARRAYS_PROBE = "checked/general_arrays_and_structs.dew"
 REFERENCE_PROBE = "checked/reference-lifetime.dew"
 DIV_ZERO_TRAP = b"trap: division by zero\n"
 SIGNED_OVERFLOW_TRAP = b"trap: signed division overflow\n"
+OOB_TRAP = b"trap: array index out of bounds\n"
 EXPIRED = b"trap: expired array reference\n"
 
 
@@ -69,13 +71,16 @@ def check_native_target(args, work, runtime, target):
             if target == "riscv64" and not variant:
                 launcher += ("-cpu", "rv64,v=true,vlen=128,vext_spec=v1.0")
             command = (*launcher, executable)
-            verify_process(command, 0 if is_native_probe or fixture == REFERENCE_PROBE else 42, b"")
+            verify_process(command, 0 if is_native_probe or fixture in (REFERENCE_PROBE, GENERAL_ARRAYS_PROBE) else 42, b"")
             if is_native_probe:
                 verify_process((*command, "trap"), 70, stderr=DIV_ZERO_TRAP)
                 verify_process((*command, "callback-trap"), 70, stderr=SIGNED_OVERFLOW_TRAP)
             if fixture == REFERENCE_PROBE:
                 for mode in ("trap", "callback-trap"):
                     verify_process((*command, mode), 70, stderr=EXPIRED)
+            if fixture == GENERAL_ARRAYS_PROBE:
+                for mode in ("trap", "callback-trap"):
+                    verify_process((*command, mode), 70, stderr=OOB_TRAP)
     return f"linux-{target}: compiled and linked" + (", executed" if emulator is not None else "")
 
 
@@ -109,7 +114,12 @@ def check_wasm(args, work, runtime):
         assert run(module, 2) == (70, b"", TRAP_DIV)
     assert run_wasi(engine, build("self-host-native.dew"), work) == (0, b"", b"")
     for fixture in ("growable-arrays.dew", *BYTE_PROBES):
-        assert run_wasi(engine, build(fixture), work) == (42, b"", b"")
+        mod = build(fixture, "--fixture-host") if fixture == GENERAL_ARRAYS_PROBE else build(fixture)
+        expected_status = 0 if fixture == GENERAL_ARRAYS_PROBE else 42
+        assert run_wasi(engine, mod, work) == (expected_status, b"", b"")
+        if fixture == GENERAL_ARRAYS_PROBE:
+            assert run_wasi(engine, mod, work, 1) == (70, b"", OOB_TRAP)
+            assert run_wasi(engine, mod, work, 2) == (70, b"", OOB_TRAP)
     scalar_config = wasmtime.Config()
     scalar_config.wasm_multi_memory = True
     scalar_config.wasm_relaxed_simd = False

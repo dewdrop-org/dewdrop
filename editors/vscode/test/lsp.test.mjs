@@ -1205,6 +1205,89 @@ async function testStdlibAutoResolutionLsp() {
   }
 }
 
+async function testGeneralArraysAndMultiArrayStructs() {
+  const { compileWithWasm } = await import('../server/dewdrop-wasm.mjs');
+  const sample = [
+    'struct Edge { from: U32; to: U32; weight: F64; }',
+    'struct Graph {',
+    '    nodes: Array<U32>;',
+    '    edges: Array<Edge>;',
+    '    labels: Array<String>;',
+    '    weights: Array<F64>;',
+    '    mut count: U32;',
+    '}',
+    'pub fn inspect(g: Graph, pairs: Array<(U32, U64)>) -> F64 {',
+    '    g.nodes.push(1u32);',
+    '    let mut total: F64 = 0.0;',
+    '    for e in g.edges {',
+    '        total = total + e.weight;',
+    '    }',
+    '    for (a, b) in pairs {',
+    '        let _x = a;',
+    '        let _y = b;',
+    '    }',
+    '    total',
+    '}',
+    '',
+  ].join('\n');
+
+  const compiled = await compileWithWasm({
+    args: ['-Dtarget=wasm32-wasi', 'graph.dew'],
+    files: { 'graph.dew': sample },
+  });
+  assert.equal(compiled.exitCode, 0, `dewdrop.wasm failed on general arrays / multi-array struct: ${compiled.stderr}`);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-gen-arr-'));
+  const filePath = path.join(tmpDir, 'graph.dew');
+  const fileUri = pathToFileURL(filePath).href;
+  fs.writeFileSync(filePath, sample);
+  const child = spawn(process.execPath, [SERVER_PATH], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH },
+  });
+  const client = new LspTestClient(child);
+  try {
+    await client.request('initialize', { processId: process.pid, rootUri: pathToFileURL(tmpDir).href, capabilities: {} });
+    client.notify('initialized', {});
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: fileUri, languageId: 'dew', version: 1, text: sample },
+    });
+    const diag = await client.waitForDiagnostics(fileUri);
+    assert.equal(diag.length, 0, `Unexpected LSP diagnostics on general arrays/structs: ${JSON.stringify(diag)}`);
+
+    // Hover on `e` inside `for e in g.edges` should report `Edge`
+    const eHover = await client.request('textDocument/hover', {
+      textDocument: { uri: fileUri },
+      position: { line: 12, character: 24 }, // `e` in `e.weight`
+    });
+    assert.ok(eHover && eHover.contents.value.includes('Edge'), `Expected Edge hover on for-loop var e, got ${JSON.stringify(eHover)}`);
+
+    // Dot-completion on `e.` inside `for e in g.edges` should offer `from`, `to`, `weight`
+    const eComp = await client.request('textDocument/completion', {
+      textDocument: { uri: fileUri },
+      position: { line: 12, character: 26 }, // right after `e.`
+    });
+    const eLabels = new Set(eComp.map((c) => c.label));
+    assert.ok(eLabels.has('from') && eLabels.has('to') && eLabels.has('weight'),
+      `Expected Edge fields on e., got ${[...eLabels]}`);
+
+    // Dot-completion on `g.nodes.` should offer `len`, `length`, `push`
+    const nodesComp = await client.request('textDocument/completion', {
+      textDocument: { uri: fileUri },
+      position: { line: 9, character: 12 }, // right after `g.nodes.`
+    });
+    const nLabels = new Set(nodesComp.map((c) => c.label));
+    assert.ok(nLabels.has('len') && nLabels.has('length') && nLabels.has('push'),
+      `Expected Array members on g.nodes., got ${[...nLabels]}`);
+
+    await client.request('shutdown');
+    client.notify('exit');
+  } finally {
+    child.kill();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
@@ -1213,6 +1296,7 @@ async function main() {
   await testModernDewAndLsp317();
   await testDewdropWasmCompiler();
   await testStdlibAutoResolutionLsp();
+  await testGeneralArraysAndMultiArrayStructs();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 
