@@ -19,7 +19,12 @@ _LAYOUT_CONST_RE = re.compile(r"^pub const RT_LAYOUT_([A-Z0-9_]+): U32 = (\d+)u3
 
 def _load_layout_from_runtime_dew() -> dict[str, int]:
     """Parse the canonical 58-word runtime inspection layout from dewbug/src/runtime.dew."""
-    source = Path(__file__).resolve().parents[1] / "dewbug" / "src" / "runtime.dew"
+    script_dir = Path(__file__).resolve().parent
+    candidates = (
+        script_dir.parent / "dewbug" / "src" / "runtime.dew",
+        script_dir / "dewbug_runtime.dew",
+    )
+    source = next((p for p in candidates if p.is_file()), candidates[0])
     layout: dict[str, int] = {}
     for line in source.read_text(encoding="utf-8").splitlines():
         match = _LAYOUT_CONST_RE.match(line)
