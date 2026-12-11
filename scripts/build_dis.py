@@ -24,18 +24,49 @@ def read_manifest(path: Path) -> list[Path]:
     return files
 
 
-def build_wasm(out_mjs: Path, compiler: Path, validate: bool = True) -> None:
+def _is_fresh(outputs: list[Path], inputs: list[Path], extra_dirs: tuple[Path, ...] = ()) -> bool:
+    oldest_out: int | None = None
+    for out in outputs:
+        if not out.is_file():
+            return False
+        mtime = out.stat().st_mtime_ns
+        if oldest_out is None or mtime < oldest_out:
+            oldest_out = mtime
+    if oldest_out is None:
+        return False
+    for dep in inputs:
+        if dep.exists() and dep.stat().st_mtime_ns > oldest_out:
+            return False
+    for directory in extra_dirs:
+        if not directory.is_dir():
+            continue
+        for item in directory.rglob("*"):
+            if item.is_file() and item.stat().st_mtime_ns > oldest_out:
+                return False
+    return True
+
+
+def build_wasm(out_mjs: Path, compiler: Path, validate: bool = True, force: bool = False) -> None:
     from build_language_service import _build_wasm_js
 
-    sources = read_manifest(ROOT / "tooling" / "dis" / "sources_wasm.txt")
+    manifest = ROOT / "tooling" / "dis" / "sources_wasm.txt"
+    sources = read_manifest(manifest)
+    outputs = [out_mjs, out_mjs.with_suffix(".wasm"), out_mjs.with_suffix(".d.ts")]
+    inputs = [compiler, manifest, *sources, Path(__file__).resolve(), ROOT / "scripts" / "link_wasm_js.py"]
+    if not force and _is_fresh(outputs, inputs, extra_dirs=(ROOT / "runtime",)):
+        return
     out_mjs.parent.mkdir(parents=True, exist_ok=True)
     _build_wasm_js(out_mjs, sources, compiler, validate)
 
 
-def build_native(output: Path, compiler: Path, target: str) -> None:
+def build_native(output: Path, compiler: Path, target: str, force: bool = False) -> None:
     if not compiler.exists():
         raise SystemExit(f"Missing {compiler}; run `just self-host` first.")
-    sources = read_manifest(ROOT / "tooling" / "dis" / "sources.txt")
+    manifest = ROOT / "tooling" / "dis" / "sources.txt"
+    sources = read_manifest(manifest)
+    inputs = [compiler, manifest, *sources, Path(__file__).resolve(), ROOT / "scripts" / "link_native.py"]
+    if not force and _is_fresh([output], inputs, extra_dirs=(ROOT / "runtime",)):
+        return
     os_name, arch = target.split("-", 1) if "-" in target else ("linux", target)
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -88,13 +119,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--wasm-only", action="store_true")
     parser.add_argument("--native-only", action="store_true")
     parser.add_argument("--no-validate", action="store_true")
+    parser.add_argument("--force", action="store_true", help="rebuild even when outputs appear up to date")
     args = parser.parse_args(argv)
 
     compiler = args.compiler.resolve()
     if not args.native_only:
-        build_wasm(args.wasm_output.resolve(), compiler, validate=not args.no_validate)
+        build_wasm(args.wasm_output.resolve(), compiler, validate=not args.no_validate, force=args.force)
     if not args.wasm_only:
-        build_native(args.output.resolve(), compiler, args.target)
+        build_native(args.output.resolve(), compiler, args.target, force=args.force)
     return 0
 
 

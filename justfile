@@ -71,7 +71,7 @@ check-record-compiler: self-host check-proofs
     {{ quote(PYTHON) }} scripts/check_name_resolution.py --compiler {{ quote(SELF_HOST_EXE) }} --lean
 
 # Exercise call analysis and the linked recursion runtime on Linux.
-check-call-compiler: self-host check-proofs
+check-call-compiler: dew check-proofs
     {{ quote(PYTHON) }} scripts/check_call_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
     {{ quote(PYTHON) }} scripts/check_fnptr_signature.py --compiler {{ quote(SELF_HOST_EXE) }} --lake {{ quote(LAKE) }} --wasmtime {{ quote(env("WASMTIME", "wasmtime")) }}
     {{ quote(PYTHON) }} scripts/check_indirect_recursion.py --compiler {{ quote(SELF_HOST_EXE) }}
@@ -102,7 +102,7 @@ check-tape-compiler: self-host check-proofs
     fi
 
 # Check fresh SSA dumps, Wasm modules and native objects against their sources.
-check-proof-artifacts: self-host check-proofs
+check-proof-artifacts: dew check-proofs
     {{ quote(PYTHON) }} scripts/check_lean_direct_calls.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_lean_call_arguments.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_lean_aggregate_return.py --compiler {{ quote(SELF_HOST_EXE) }}
@@ -139,14 +139,22 @@ check-foundation *args: self-host
 check-checked-runtime *args: self-host
     {{ quote(PYTHON) }} scripts/check_checked_runtime.py --dew {{ quote(SELF_HOST_EXE) }} {{ args }}
 
-check *args: self-host
+# Regenerate stdlib/manifest.json from stdlib/*.dew.
+update-stdlib-manifest:
+    {{ quote(PYTHON) }} scripts/generate_stdlib_manifest.py
+
+# Verify stdlib/manifest.json matches stdlib/*.dew (fails loudly with regeneration command if stale).
+check-stdlib-manifest:
+    {{ quote(PYTHON) }} scripts/generate_stdlib_manifest.py --check
+
+check *args: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
     {{ quote(PYTHON) }} scripts/check_feature_flags.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
 
-check-stdlib: self-host
+check-stdlib: self-host check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
 
@@ -267,8 +275,7 @@ _build-cli-tool name manifest bootstrap_link="false":
     mapfile -t srcs < <(grep -v '^[[:space:]]*#' {{ quote(manifest) }} | grep -v '^[[:space:]]*$')
     if [[ -x "$output" ]]; then
         outdated=false
-        deps=({{ quote(SELF_HOST_EXE) }} {{ quote(manifest) }} "${srcs[@]}" \
-            runtime/checked/stdlib_proc_linux.dew runtime/checked/stdlib_proc_linux.S)
+        deps=({{ quote(SELF_HOST_EXE) }} justfile {{ quote(manifest) }} "${srcs[@]}")
         if [[ {{ quote(bootstrap_link) }} != true ]]; then
             deps+=(build/dewlink)
         fi
@@ -278,6 +285,9 @@ _build-cli-tool name manifest bootstrap_link="false":
                 break
             fi
         done
+        if [[ "$outdated" == false ]] && [[ -n "$(find runtime -newer "$output" -print -quit)" ]]; then
+            outdated=true
+        fi
         if [[ "$outdated" == false ]]; then exit 0; fi
     fi
     tmp_obj=$(mktemp "build/.{{ name }}.XXXXXX.o")
@@ -314,12 +324,27 @@ dewbench: dewlink
 dewpkg: dewlink
     #!/usr/bin/env bash
     set -euo pipefail
-    mapfile -t sources < tooling/dewpkg/sources.txt
+    output=build/dewpkg
+    manifest=tooling/dewpkg/sources.txt
+    mapfile -t sources < <(grep -v '^[[:space:]]*#' "$manifest" | grep -v '^[[:space:]]*$')
+    if [[ -x "$output" ]]; then
+        outdated=false
+        for f in {{ quote(SELF_HOST_EXE) }} build/dewlink justfile "$manifest" "${sources[@]}"; do
+            if [[ -e "$f" && "$f" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]] && [[ -n "$(find runtime -newer "$output" -print -quit)" ]]; then
+            outdated=true
+        fi
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
     tmp=$(mktemp -d build/.dewpkg.XXXXXX)
     trap 'rm -rf "$tmp"' EXIT
     {{ quote(SELF_HOST_EXE) }} -Dtarget={{ quote(SELF_HOST_ARCH) }} -Dos=linux "${sources[@]}" > "$tmp/pkg.o"
     build/dewlink "$tmp/pkg.o" -o "$tmp/dewpkg" --target {{ quote(SELF_HOST_ARCH) }} --os linux --allow-extern libc --host-tls --compiler {{ quote(SELF_HOST_EXE) }} --strip
-    mv "$tmp/dewpkg" build/dewpkg
+    mv "$tmp/dewpkg" "$output"
 
 tools: dew dewlink dewfmt dewbug dewtest dewbench dewdis dewpkg
 
@@ -327,7 +352,7 @@ check-dewpkg: dewpkg dewtest
     build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
 
 # Run all native Dew CLI & tool unit tests and CLI consistency checks.
-check-cli: tools
+check-cli: tools check-stdlib-manifest
     build/dewtest --allow-extern libc --host-tls @tooling/dewpkg/sources.txt tooling/dewpkg/tests.dew
     {{ quote(PYTHON) }} scripts/check_run_cache.py
     build/dewtest fixtures/checked/stdlib_binbuf_test.dew stdlib/bytes.dew stdlib/binbuf.dew
@@ -342,6 +367,7 @@ check-cli: tools
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_dew_tests.dew
     {{ quote(PYTHON) }} scripts/check_stdlib_auto_resolve.py
+    {{ quote(PYTHON) }} scripts/check_artifact_freshness.py
 
 # Run top-level Dew tests from the supplied package sources.
 [positional-arguments]
@@ -405,7 +431,7 @@ _link-self-host-rebuild:
     arch={{ quote(SELF_HOST_ARCH) }}
     suffix={{ quote(SELF_HOST_SUFFIX) }}
     rebuild={{ quote(SELF_REBUILD) }}
-    if [[ "$(uname -s)" == Linux && ( ! -x build/dewlink || ! -x build/dew ) ]]; then
+    if [[ "$(uname -s)" == Linux ]]; then
         {{ quote(just_executable()) }} dew
     fi
     linker=""
@@ -443,10 +469,10 @@ _check-self-host-fp:
             --compiler {{ quote(SELF_REBUILD / "dewdrop-native") }} --cc {{ quote(CC) }}; \
     fi
 
-check-stdlib-modules *modules: self-host
+check-stdlib-modules *modules: self-host check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib_modules.py --compiler {{ quote(SELF_HOST_EXE) }} {{ modules }}
 
-check-io-net-tls-wasi2: self-host
+check-io-net-tls-wasi2: dew dewtest check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_io_net_tls_wasi2.py
 
 check-foreign-imports: self-host
@@ -456,21 +482,79 @@ check-native-ffi *args: self-host
     {{ quote(PYTHON) }} scripts/check_native_ffi.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 dewbug: dew dewlink
-    build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_dewbug.dew -- --compiler {{ quote(SELF_HOST_EXE) }} --output build/dewbug
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=build/dewbug
+    manifest=dewbug/sources.txt
+    mapfile -t srcs < <(grep -v '^[[:space:]]*#' "$manifest" | grep -v '^[[:space:]]*$')
+    if [[ -x "$output" ]]; then
+        outdated=false
+        for f in {{ quote(SELF_HOST_EXE) }} build/dewlink justfile scripts/dew/build_dewbug.dew "$manifest" "${srcs[@]}"; do
+            if [[ -e "$f" && "$f" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]] && [[ -n "$(find dewbug/native runtime -newer "$output" -print -quit)" ]]; then
+            outdated=true
+        fi
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
+    build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_dewbug.dew -- --compiler {{ quote(SELF_HOST_EXE) }} --output "$output"
 
-check-dewbug: self-host
+check-dewbug: self-host dewbug
     {{ quote(PYTHON) }} scripts/check_dewbug.py --compiler {{ quote(SELF_HOST_EXE) }}
 
-check-wasm-js: self-host
+check-wasm-js: dew
     {{ quote(PYTHON) }} scripts/check_wasm_js.py
 
-check-wide-params: self-host language-service
+check-wide-params: dew language-service
     {{ quote(PYTHON) }} scripts/check_wide_params.py
 
-check-bench: self-host language-service dewfmt dewbench
+check-bench: dew language-service dewfmt dewbench
     {{ quote(PYTHON) }} scripts/check_bench.py
 
 language-service: dew
+    #!/usr/bin/env bash
+    set -euo pipefail
+    outputs=(
+        build/language-service/dew-language.mjs
+        build/language-service/dew-language.wasm
+        build/language-service/dew-language.d.ts
+        build/language-service/dewbug.mjs
+        build/language-service/dewbug.wasm
+        build/language-service/dewbug.d.ts
+        build/language-service/dewdrop.wasm
+    )
+    oldest=""
+    all_exist=true
+    for out in "${outputs[@]}"; do
+        if [[ ! -f "$out" ]]; then
+            all_exist=false
+            break
+        fi
+        if [[ -z "$oldest" || "$oldest" -nt "$out" ]]; then
+            oldest="$out"
+        fi
+    done
+    if [[ "$all_exist" == true ]]; then
+        outdated=false
+        mapfile -t ls_srcs < <(grep -v '^[[:space:]]*#' tooling/analysis/sources.txt | grep -v '^[[:space:]]*$' | sed 's|^|tooling/analysis/|')
+        mapfile -t dbg_srcs < <(grep -v '^[[:space:]]*#' dewbug/sources_wasm.txt | grep -v '^[[:space:]]*$')
+        for f in {{ quote(SELF_HOST_EXE) }} build/dew build/dewlink justfile dew \
+            scripts/dew/build_language_service.dew scripts/link_wasm_js.py scripts/link_wasm.py \
+            tooling/analysis/sources.txt dewbug/sources_wasm.txt \
+            "${ls_srcs[@]}" "${dbg_srcs[@]}"; do
+            if [[ -e "$f" && "$f" -nt "$oldest" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]] && [[ -n "$(find self_host runtime -newer "$oldest" -print -quit)" ]]; then
+            outdated=true
+        fi
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_language_service.dew
 
 # Stage dew-language.wasm and dewdrop.wasm into editors/vscode/server/ for VSIX shipping.
@@ -491,9 +575,45 @@ check-npm-cli: language-service
     {{ quote(PYTHON) }} scripts/build_npm_cli.py --npm-pack
 
 dewfmt: dew
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=build/dewfmt
+    if [[ -x "$output" ]]; then
+        outdated=false
+        for f in {{ quote(SELF_HOST_EXE) }} justfile scripts/dew/build_fmt.dew \
+            runtime/foundation/unit.dew runtime/foundation/native_memory.dew \
+            tooling/fmt/format_core.dew tooling/fmt/dew_fmt.dew \
+            runtime/linux/{{ SELF_HOST_ARCH }}.S runtime/foundation/linux_syscalls.S \
+            runtime/checked/stdlib_io_linux.S; do
+            if [[ -e "$f" && "$f" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/build_fmt.dew
 
 dewdis: self-host
+    #!/usr/bin/env bash
+    set -euo pipefail
+    output=build/dewdis
+    manifest=tooling/dis/sources.txt
+    mapfile -t srcs < <(grep -v '^[[:space:]]*#' "$manifest" | grep -v '^[[:space:]]*$')
+    if [[ -x "$output" ]]; then
+        outdated=false
+        for f in {{ quote(SELF_HOST_EXE) }} justfile scripts/build_dis.py scripts/link_native.py \
+            "$manifest" "${srcs[@]}"; do
+            if [[ -e "$f" && "$f" -nt "$output" ]]; then
+                outdated=true
+                break
+            fi
+        done
+        if [[ "$outdated" == false ]] && [[ -n "$(find runtime -newer "$output" -print -quit)" ]]; then
+            outdated=true
+        fi
+        if [[ "$outdated" == false ]]; then exit 0; fi
+    fi
     {{ quote(PYTHON) }} scripts/build_dis.py --compiler {{ quote(SELF_HOST_EXE) }} --target linux-{{ quote(SELF_HOST_ARCH) }} --native-only
 
 alias fmt-bin := dewfmt
@@ -501,17 +621,17 @@ alias fmt-bin := dewfmt
 check-fmt: dewfmt language-service
     node editors/vscode/test/fmt.test.mjs
 
-check-language-service: language-service dewfmt
+check-language-service: language-service dewfmt check-stdlib-manifest
     node editors/vscode/test/grammar.test.js --all
     node editors/vscode/test/lsp.test.mjs
     node editors/vscode/test/fmt.test.mjs
 
 # Verify opaque ADT enforcement and thin single-value newtype enums.
-check-opaque-newtypes: self-host
+check-opaque-newtypes: dew dewtest
     {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify type-namespaced functions, value/ref receiver aliasing, and stdlib methods.
-check-type-namespaced-functions: self-host
+check-type-namespaced-functions: self-host check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
@@ -519,14 +639,15 @@ check-native-memory: self-host
     {{ quote(PYTHON) }} scripts/check_native_memory.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify the self-hosted IR tape disassembler, --guards, and dew dump ir CLI.
-check-ir-dump *args: self-host
+check-ir-dump *args: dew
     {{ quote(PYTHON) }} scripts/check_ir_dump.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
 # check-stdlib-modules, check-native-ffi, check-ir-dump) in separate `just` calls.
-pre-pr: self-host
+pre-pr: self-host check-stdlib-manifest
     {{ quote(just_executable()) }} check
+    {{ quote(just_executable()) }} check-diagnostics
     {{ quote(just_executable()) }} check-foundation
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(just_executable()) }} check-self-host-native-rebuild
