@@ -79,8 +79,8 @@ inspection_end dd_debug_update_end
     .cfi_def_cfa_offset 80
     sd ra, 72(sp)
     .cfi_offset ra, -8
-    sd s0, 64(sp)
-    .cfi_offset s0, -16
+    sd s1, 64(sp)
+    .cfi_offset s1, -16
     sd a0, 0(sp)
     sd a1, 8(sp)
     sd a2, 16(sp)
@@ -90,7 +90,7 @@ inspection_end dd_debug_update_end
     sd a6, 48(sp)
     sd a7, 56(sp)
     call dd_debug_current_context
-    mv s0, a0
+    mv s1, a0
     call dd_debug_update_begin
     ld a0, 0(sp)
     ld a1, 8(sp)
@@ -102,11 +102,11 @@ inspection_end dd_debug_update_end
     ld a7, 56(sp)
     call dew_debug_impl_\name
     sd a0, 0(sp)
-    mv a0, s0
+    mv a0, s1
     call dd_debug_update_end
     ld a0, 0(sp)
-    ld s0, 64(sp)
-    .cfi_restore s0
+    ld s1, 64(sp)
+    .cfi_restore s1
     ld ra, 72(sp)
     .cfi_restore ra
     addi sp, sp, 80

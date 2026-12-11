@@ -43,7 +43,7 @@ def _cache_source_key(path):
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else Path("cache") / path.name
 
 
-def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, tasks=False, wasm_debug=False, js_host=False, windows_net=False):
+def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, host_libc=False, tasks=False, wasm_debug=False, js_host=False, windows_net=False):
     if (ROOT / "self_host").is_dir():
         cache = ROOT / "build" / "cache" / "dew-runtime"
     else:
@@ -116,6 +116,8 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
         options.append("-Dcompiler_host=true")
     if host != "wasm":
         options.append(f"-Dos={host}")
+    if host == "linux" and (host_libc or host_tls):
+        options.append("-Dhost_libc=true")
     if tasks:
         options.append("-Dtasks_enabled=true")
     if inspect or wasm_debug:

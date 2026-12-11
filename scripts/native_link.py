@@ -38,9 +38,9 @@ def assemble_linux(clang, target, work, sources, *, flags=()):
 
 def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=False):
     rt_target = getattr(args, "runtime_target", None) or target
-    runtime = compile_checked(args, work, rt_target, "linux", host_tls=host_tls, tasks=tasks)
-    inspect = getattr(args, "native_debug_inspect", False)
     uses_libc = host_libc or host_tls
+    runtime = compile_checked(args, work, rt_target, "linux", host_tls=host_tls, host_libc=uses_libc, tasks=tasks)
+    inspect = getattr(args, "native_debug_inspect", False)
     if getattr(args, "native_debug_info", "none") != "none":
         output = work / "runtime-debug.o"
         output.write_bytes(materialize_dwarf(runtime.read_bytes(), wrap=MUTATION_ENTRIES if inspect else ()))
