@@ -22,6 +22,7 @@ from cli_common import (
     native_link_cli_args,
     parse_defines,
     parse_module_specs,
+    resolve_stdlib_sources,
 )
 from link_native import FORMATS, global_functions, object_sections
 from link_wasm import exports, sections
@@ -94,7 +95,14 @@ def run_tests(args):
     if platform is None and has_native_link_flags(args):
         raise ValueError("native linking flags require -Druntime=native")
     raw_sources = expand_sources(args.sources) if args.sources else []
+    discovered = not raw_sources
     project, sources = (Path.cwd(), raw_sources) if raw_sources else project_sources(Path.cwd())
+    sources = resolve_stdlib_sources(
+        project,
+        sources,
+        auto_stdlib=not getattr(args, "no_auto_stdlib", False),
+        discovered=discovered,
+    )
     env = tool_environment()
     options = build_compiler_flags(args, defines)
     module_sources = parse_module_specs(getattr(args, "module_sources", ()))

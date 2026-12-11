@@ -1037,6 +1037,174 @@ async function testDewdropWasmCompiler() {
   }
 }
 
+async function testStdlibAutoResolutionLsp() {
+  const { resolveCompilerWasmPath } = await import('../server/dewdrop-wasm.mjs');
+  const wasmPath = resolveCompilerWasmPath();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-stdlib-auto-'));
+  try {
+    // 1. Standalone file calling write_ln and map_new with zero manual stdlib files
+    const appPath = path.join(tmpDir, 'hello.dew');
+    const appUri = pathToFileURL(appPath).href;
+    const appSrc = [
+      'pub fn main() -> I32 {',
+      '    let m = map_new();',
+      '    map_put(&m, 7u64, 42u64);',
+      '    write_ln("Hello from LSP!");',
+      '    if map_get(&m, 7u64, 0u64) == 42u64 { 0 } else { 1 }',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(appPath, appSrc, 'utf8');
+
+    // 2. Project with dew.json "stdlib": ["btree"]
+    const mfDir = path.join(tmpDir, 'mf_proj');
+    fs.mkdirSync(mfDir, { recursive: true });
+    fs.writeFileSync(path.join(mfDir, 'dew.json'), '{"name":"@test/lsp-mf","version":"0.1.0","stdlib":["btree"]}\n', 'utf8');
+    const mfAppPath = path.join(mfDir, 'main.dew');
+    const mfAppUri = pathToFileURL(mfAppPath).href;
+    const mfAppSrc = [
+      'pub fn main() -> I32 {',
+      '    let b = btree_new();',
+      '    btree_put(&b, 1u64, 2u64);',
+      '    if btree_get(&b, 1u64, 0u64) == 2u64 { 0 } else { 1 }',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(mfAppPath, mfAppSrc, 'utf8');
+
+    // 3. Collision safety: user defines read_file and Range
+    const colDir = path.join(tmpDir, 'col_proj');
+    fs.mkdirSync(colDir, { recursive: true });
+    const colPath = path.join(colDir, 'col.dew');
+    const colUri = pathToFileURL(colPath).href;
+    const colSrc = [
+      'struct Range { lo: I32; hi: I32 }',
+      'fn read_file(x: I32) -> I32 { x + 1 }',
+      'pub fn main() -> I32 {',
+      '    let r = Range::{ lo: 1; hi: 2 };',
+      '    read_file(r.lo + r.hi)',
+      '}',
+      '',
+    ].join('\n');
+    fs.writeFileSync(colPath, colSrc, 'utf8');
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH, DEWDROP_COMPILER_WASM: wasmPath },
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: process.pid,
+        rootUri: pathToFileURL(tmpDir).href,
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+
+      // Standalone auto-resolution: 0 diagnostics, hover + goto-def into stdlib/io.dew & stdlib/hash.dew
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: appUri, languageId: 'dew', version: 1, text: appSrc },
+      });
+      assert.deepEqual(await client.waitForDiagnostics(appUri), [], 'hello.dew using write_ln/map_new should have 0 diagnostics');
+
+      const hoverWriteLn = await client.request('textDocument/hover', {
+        textDocument: { uri: appUri },
+        position: { line: 3, character: 6 },
+      });
+      assert.ok(hoverWriteLn && hoverWriteLn.contents.value.includes('write_ln'), 'Hover on write_ln should resolve stdlib/io.dew');
+
+      const defWriteLn = await client.request('textDocument/definition', {
+        textDocument: { uri: appUri },
+        position: { line: 3, character: 6 },
+      });
+      assert.ok(defWriteLn && defWriteLn.uri.endsWith('/stdlib/io.dew'), `Expected goto-def in stdlib/io.dew, got ${JSON.stringify(defWriteLn)}`);
+
+      const defMapNew = await client.request('textDocument/definition', {
+        textDocument: { uri: appUri },
+        position: { line: 1, character: 14 },
+      });
+      assert.ok(defMapNew && defMapNew.uri.endsWith('/stdlib/hash.dew'), `Expected goto-def in stdlib/hash.dew, got ${JSON.stringify(defMapNew)}`);
+
+      // Wasm compileCheck on hello.dew succeeds with auto-resolved stdlib files
+      const checkRes = await client.request('dewdrop/compileCheck', {
+        textDocument: { uri: appUri },
+        target: 'wasm32-wasi',
+      });
+      assert.equal(checkRes.exitCode, 0, `LSP compileCheck on auto-stdlib file failed: ${checkRes.stderr}`);
+
+      // Inline source compileCheck also auto-resolves stdlib (including after float literals like `1.0 + binbuf_read_f64_le`)
+      const inlineCheck = await client.request('dewdrop/compileCheck', {
+        source: 'pub fn main() -> I32 {\n    let b = binbuf_new();\n    let _ = binbuf_write_f64_le(&b, 2.5);\n    let v = 1.0 + binbuf_read_f64_le(&b, 0u32);\n    write_ln("inline");\n    if v > 3.0 { 0 } else { 1 }\n}\n',
+        fileName: 'inline.dew',
+        target: 'wasm32-wasi',
+      });
+      assert.equal(inlineCheck.exitCode, 0, `LSP inline compileCheck failed: ${inlineCheck.stderr}`);
+
+      // Rename on auto-resolved stdlib symbol `write_ln` MUST be rejected
+      const prepStdlibRename = await client.request('textDocument/prepareRename', {
+        textDocument: { uri: appUri },
+        position: { line: 3, character: 6 },
+      });
+      assert.equal(prepStdlibRename, null, 'prepareRename on stdlib symbol write_ln must return null');
+      await assert.rejects(
+        () => client.request('textDocument/rename', {
+          textDocument: { uri: appUri },
+          position: { line: 3, character: 6 },
+          newName: 'my_write_ln',
+        }),
+        /standard library/i,
+        'rename on stdlib symbol write_ln must be rejected',
+      );
+
+      // Opening a stdlib file directly loads only its manifest deps closure (not all 46 stdlib files)
+      const bytesStdPath = path.join(REPO_ROOT, 'stdlib', 'bytes.dew');
+      const bytesStdUri = pathToFileURL(bytesStdPath).href;
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: bytesStdUri, languageId: 'dew', version: 1, text: fs.readFileSync(bytesStdPath, 'utf8') },
+      });
+      assert.deepEqual(await client.waitForDiagnostics(bytesStdUri), [], 'stdlib/bytes.dew opened directly should have 0 diagnostics');
+
+      const filesStdPath = path.join(REPO_ROOT, 'stdlib', 'files.dew');
+      const filesCheck = await client.request('dewdrop/compileCheck', {
+        textDocument: { uri: pathToFileURL(filesStdPath).href },
+        target: 'wasm32-wasi',
+      });
+      assert.equal(filesCheck.files.length, 2, `Opening stdlib/files.dew should scope to 2 closure files (bytes, files), got ${JSON.stringify(filesCheck.files)}`);
+
+      const ioPath = path.join(REPO_ROOT, 'stdlib', 'io.dew');
+      const ioUri = pathToFileURL(ioPath).href;
+      const ioCheck = await client.request('dewdrop/compileCheck', {
+        textDocument: { uri: ioUri },
+        target: 'wasm32-wasi',
+      });
+      assert.equal(ioCheck.files.length, 3, `Opening stdlib/io.dew should scope to 3 closure files (bytes, types, io), got ${JSON.stringify(ioCheck.files)}`);
+
+      // dew.json "stdlib": ["btree"]
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: mfAppUri, languageId: 'dew', version: 1, text: mfAppSrc },
+      });
+      assert.deepEqual(await client.waitForDiagnostics(mfAppUri), [], 'dew.json stdlib project should have 0 diagnostics');
+
+      // Collision avoidance: user's read_file & Range have 0 diagnostics
+      client.clearNotifications();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: colUri, languageId: 'dew', version: 1, text: colSrc },
+      });
+      assert.deepEqual(await client.waitForDiagnostics(colUri), [], 'user-defined read_file/Range should not collide with stdlib');
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+    console.log('  LSP stdlib auto-resolution, dew.json stdlib, hover/goto-def, and collision safety passed');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
@@ -1044,6 +1212,7 @@ async function main() {
   await testAuditRegressions();
   await testModernDewAndLsp317();
   await testDewdropWasmCompiler();
+  await testStdlibAutoResolutionLsp();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

@@ -124,11 +124,17 @@ pub fn main() -> U32 {
 }
 ```
 
-Compile it by passing the needed standard library files alongside your source:
+Compile and run it directly—`dew` automatically resolves `stdlib/files.dew` and `stdlib/bytes.dew` (and any transitive stdlib dependencies) from the symbols your code calls:
 
 ```sh
-./dew greet.dew stdlib/files.dew stdlib/bytes.dew > build/greet.o
-python3 scripts/link_native.py linux-x86_64 build/greet.o build/greet
+./dew run greet.dew
+cat greeting.txt
+```
+
+Or build a standalone static executable:
+
+```sh
+./dew build -o build/greet greet.dew
 ./build/greet
 cat greeting.txt
 ```
@@ -136,10 +142,11 @@ cat greeting.txt
 To run the same program under WASI, preopen the current directory with `--dir=.`:
 
 ```sh
-./dew -Dtarget=wasm32-wasi greet.dew stdlib/files.dew stdlib/bytes.dew > build/greet.wasm
-python3 scripts/link_wasm.py build/greet.wasm build/greet-wasi.wasm
+./dew build -Dtarget=wasm32-wasi -o build/greet-wasi.wasm greet.dew
 wasmtime run -W multi-memory=y --dir=. build/greet-wasi.wasm
 ```
+
+*(You can also list modules explicitly in `dew.json` under `"stdlib": ["files"]`, pass explicit `stdlib/*.dew` files to `dewdrop`, or opt out of automatic symbol-based resolution with `--no-auto-stdlib`.)*
 
 ---
 

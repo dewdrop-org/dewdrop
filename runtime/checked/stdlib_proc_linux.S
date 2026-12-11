@@ -28,6 +28,7 @@ proc_call ddf_execve, 59, 221
 proc_call ddf_fchmodat, 268, 53
 proc_call ddf_faccessat, 269, 48
 proc_call ddf_ppoll, 271, 73
+proc_call ddf_readlinkat, 267, 78
 
 /* ddf_spawn_exec(spec: Address) -> I64
  * spec layout:

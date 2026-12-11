@@ -8,6 +8,7 @@ import shutil
 import subprocess
 
 from self_host_matrix import native_host_arch, native_host_os
+from stdlib_resolve import resolve_stdlib_sources
 
 DEW_VERSION = "dewdrop 0.2.0 (self-hosted)"
 
@@ -170,6 +171,8 @@ def add_compiler_options(parser, *, default_compiler=None) -> None:
     parser.add_argument("--module", dest="module_sources", nargs=2, action="append", default=[],
                         metavar=("NAME", "FILE"),
                         help="add a source file belonging to an external module namespace")
+    parser.add_argument("--no-auto-stdlib", action="store_true",
+                        help="disable automatic symbol-based stdlib module resolution")
 
 
 def add_native_link_options(parser, *, include_macos_sdk: bool = True) -> None:

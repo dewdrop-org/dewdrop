@@ -170,11 +170,13 @@ pub fn main() -> I32 {
 }
 ```
 
-Run it natively (or with `-Dtarget=wasm32-wasi`):
+Run it natively (or with `-Dtarget=wasm32-wasi`)—`dew` automatically resolves the required standard library modules (`io`, `flags`, `args`, `bytes`, `types`) with no manual stdlib paths:
 
 ```sh
-echo "Dew" | dew run greet.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew stdlib/args.dew stdlib/flags.dew -- --prefix="Hi, "
+echo "Dew" | dew run greet.dew -- --prefix="Hi, "
 ```
+
+*(You can also pin modules explicitly in `dew.json` via `"stdlib": ["io", "flags"]`, or disable automatic resolution with `--no-auto-stdlib`.)*
 
 ---
 
@@ -190,7 +192,7 @@ offline example.
 | **Run tests** | `dew test` *(auto-discovers `src/**/*.dew` and `tests/**/*.dew`)* |
 | **Run benchmarks** | `dew bench` *(runs `bench "..." { ... }` blocks with `black_box`)* |
 | **Build JS/TS ESM bundle** | `dew build -Dtarget=wasm-js -o dist/app app.dew` |
-| **Compile to stdout** | `dew -Dtarget=x86_64 app.dew stdlib/bytes.dew > app.o` |
+| **Compile object** | `dew compile -o app.o app.dew` *(auto-resolves stdlib; add `--no-auto-stdlib` to opt out)* |
 
 Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and integrated debugging via `dewbug`) lives in [`editors/vscode/`](editors/vscode/).
 

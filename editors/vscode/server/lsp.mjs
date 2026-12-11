@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileWithWasm, resolveCompilerWasmPath } from './dewdrop-wasm.mjs';
+import { resolveStdlibFiles, resolveStdlibModuleClosure } from './stdlib-resolve.mjs';
 import {
   BUILTIN_COMPLETIONS,
   BUILTIN_DOCS,
@@ -241,6 +242,12 @@ export function createLanguageService(dew, notify = () => {}) {
       return [normTarget];
     }
     const resolvedTarget = path.resolve(fsPath);
+    // When opening a stdlib/*.dew file directly (e.g. via Go-to-Definition), scope it to
+    // just that module + its manifest transitive deps rather than scanning all 46 stdlib files.
+    const stdlibClosure = resolveStdlibModuleClosure(resolvedTarget);
+    if (stdlibClosure) {
+      return stdlibClosure.map((p) => pathToFileURL(path.resolve(p)).href);
+    }
     const dir = path.dirname(resolvedTarget);
 
     const cachedDir = dirCache.get(dir);
@@ -393,6 +400,7 @@ export function createLanguageService(dew, notify = () => {}) {
       }
     };
     const sourcesTxt = path.join(root, 'sources.txt');
+    let fromSourcesTxt = false;
     if (fs.existsSync(sourcesTxt)) {
       try {
         for (const rawLine of fs.readFileSync(sourcesTxt, 'utf8').split(/\r?\n/)) {
@@ -403,41 +411,64 @@ export function createLanguageService(dew, notify = () => {}) {
             addPath(full);
           }
         }
-        if (uris.length > 0) return { root, uris };
+        if (uris.length > 0) fromSourcesTxt = true;
       } catch {
         // fall through to directory scan
       }
     }
-    const SKIP_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
-    const srcDir = path.join(root, 'src');
-    const scanRoot = fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory() ? srcDir : root;
-    const recursive = scanRoot === srcDir;
-    const walk = (cur) => {
-      if (uris.length >= MAX_DISCOVERED_FILES) return;
-      let entries;
-      try {
-        entries = fs.readdirSync(cur, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      entries.sort((a, b) => a.name.localeCompare(b.name));
-      for (const ent of entries) {
-        if (uris.length >= MAX_DISCOVERED_FILES) break;
-        if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
-          addPath(path.join(cur, ent.name));
-        } else if (recursive && ent.isDirectory() && !SKIP_DIRS.has(ent.name)) {
-          walk(path.join(cur, ent.name));
+    if (!fromSourcesTxt) {
+      const SKIP_DIRS = new Set(['.git', 'node_modules', 'build', '.dew', 'dist', 'dist-docs', '.astro']);
+      const srcDir = path.join(root, 'src');
+      const scanRoot = fs.existsSync(srcDir) && fs.statSync(srcDir).isDirectory() ? srcDir : root;
+      const recursive = scanRoot === srcDir;
+      const walk = (cur) => {
+        if (uris.length >= MAX_DISCOVERED_FILES) return;
+        let entries;
+        try {
+          entries = fs.readdirSync(cur, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const ent of entries) {
+          if (uris.length >= MAX_DISCOVERED_FILES) break;
+          if (ent.isFile() && (ent.name.endsWith('.dew') || ent.name.endsWith('.dw'))) {
+            addPath(path.join(cur, ent.name));
+          } else if (recursive && ent.isDirectory() && !SKIP_DIRS.has(ent.name)) {
+            walk(path.join(cur, ent.name));
+          }
+        }
+      };
+      walk(scanRoot);
+      for (const openUri of openDocs.keys()) {
+        const op = uriToFsPath(openUri);
+        if (!op) continue;
+        const resolvedOpen = path.resolve(op);
+        if (recursive ? resolvedOpen.startsWith(scanRoot + path.sep) : path.dirname(resolvedOpen) === scanRoot) {
+          addPath(resolvedOpen);
         }
       }
-    };
-    walk(scanRoot);
-    for (const openUri of openDocs.keys()) {
-      const op = uriToFsPath(openUri);
-      if (!op) continue;
-      const resolvedOpen = path.resolve(op);
-      if (recursive ? resolvedOpen.startsWith(scanRoot + path.sep) : path.dirname(resolvedOpen) === scanRoot) {
-        addPath(resolvedOpen);
+    }
+    const filesForStdlib = uris.map((u) => {
+      const p = uriToFsPath(u);
+      let text = '';
+      if (openDocs.has(u)) {
+        text = openDocs.get(u).text;
+      } else if (p) {
+        try {
+          text = fs.readFileSync(p, 'utf8');
+        } catch {
+          text = '';
+        }
       }
+      return { fsPath: p, text };
+    });
+    const extraStdlib = resolveStdlibFiles(filesForStdlib, {
+      targetFsPath: null,
+      workspaceDir: root,
+    });
+    for (const sp of extraStdlib) {
+      addPath(sp);
     }
     return { root, uris };
   }
@@ -518,18 +549,41 @@ export function createLanguageService(dew, notify = () => {}) {
   function assembleProject(targetUri) {
     const now = Date.now();
     const normTarget = normalizeUri(targetUri);
-    const uris = discoverProjectUris(normTarget, now);
-    let targetIndex = uris.indexOf(normTarget);
+    const baseUris = [...discoverProjectUris(normTarget, now)];
+    let targetIndex = baseUris.indexOf(normTarget);
     if (targetIndex < 0) {
-      uris.push(normTarget);
-      targetIndex = uris.length - 1;
+      baseUris.push(normTarget);
+      targetIndex = baseUris.length - 1;
     }
-    const records = new Array(uris.length);
-    const keyParts = new Array(uris.length);
-    for (let i = 0; i < uris.length; i += 1) {
-      const rec = getDocRecord(uris[i], now);
-      records[i] = rec;
-      keyParts[i] = rec.key;
+    const baseRecords = new Array(baseUris.length);
+    for (let i = 0; i < baseUris.length; i += 1) {
+      baseRecords[i] = getDocRecord(baseUris[i], now);
+    }
+    const wsDir = workspaceRootUri ? uriToFsPath(workspaceRootUri) : null;
+    const stdlibPaths = resolveStdlibFiles(
+      baseUris.map((u, i) => ({ fsPath: uriToFsPath(u), text: baseRecords[i].text })),
+      {
+        targetFsPath: uriToFsPath(normTarget),
+        workspaceDir: wsDir,
+        warn: (message) => notify('window/logMessage', { type: 2, message: `Dew LSP: ${message}` }),
+      },
+    );
+    const uris = [...baseUris];
+    const records = [...baseRecords];
+    const uriSet = new Set(uris);
+    const stdlibUriSet = new Set();
+    for (const sp of stdlibPaths) {
+      const su = pathToFileURL(path.resolve(sp)).href;
+      stdlibUriSet.add(su);
+      if (!uriSet.has(su)) {
+        uriSet.add(su);
+        uris.push(su);
+        records.push(getDocRecord(su, now));
+      }
+    }
+    const keyParts = new Array(records.length);
+    for (let i = 0; i < records.length; i += 1) {
+      keyParts[i] = records[i].key;
     }
     const cacheKey = keyParts.join('|');
     const cached = cacheGetProject(cacheKey);
@@ -540,6 +594,7 @@ export function createLanguageService(dew, notify = () => {}) {
     const entry = {
       uris,
       records,
+      stdlibUriSet,
       _fullView: null,
       _singleViews: new Map(),
       getFullView() {
@@ -669,6 +724,7 @@ export function createLanguageService(dew, notify = () => {}) {
     for (let i = 0; i < proj.uris.length; i += 1) {
       const docUri = proj.uris[i];
       if (!openDocs.has(docUri)) continue;
+      if (i !== proj.targetIndex && proj.stdlibUriSet && proj.stdlibUriSet.has(docUri)) continue;
       const diagnostics = populateFileBundle(proj, i);
       notify('textDocument/publishDiagnostics', { uri: docUri, diagnostics });
     }
@@ -1230,7 +1286,17 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handlePrepareRename(params) {
     const proj = assembleProject(params.textDocument.uri);
+    const targetUri = proj.uris[proj.targetIndex];
+    if (proj.stdlibUriSet && proj.stdlibUriSet.has(targetUri)) return null;
     const view = proj.getFullView();
+    const defRes = dew.query_definition(view.source, view.fileStarts, view.fileEnds, {
+      file_idx: proj.targetIndex,
+      line: params.position.line,
+      col: params.position.character,
+    });
+    if (defRes.found && defRes.file_idx < proj.uris.length && proj.stdlibUriSet && proj.stdlibUriSet.has(proj.uris[defRes.file_idx])) {
+      return null;
+    }
     const raw = dew.query_rename(
       view.source,
       view.fileStarts,
@@ -1248,7 +1314,23 @@ export function createLanguageService(dew, notify = () => {}) {
 
   function handleRename(params) {
     const proj = assembleProject(params.textDocument.uri);
+    const targetUri = proj.uris[proj.targetIndex];
+    if (proj.stdlibUriSet && proj.stdlibUriSet.has(targetUri)) {
+      const err = new Error('Cannot rename a standard library symbol');
+      err.code = -32602;
+      throw err;
+    }
     const view = proj.getFullView();
+    const defRes = dew.query_definition(view.source, view.fileStarts, view.fileEnds, {
+      file_idx: proj.targetIndex,
+      line: params.position.line,
+      col: params.position.character,
+    });
+    if (defRes.found && defRes.file_idx < proj.uris.length && proj.stdlibUriSet && proj.stdlibUriSet.has(proj.uris[defRes.file_idx])) {
+      const err = new Error('Cannot rename a standard library symbol');
+      err.code = -32602;
+      throw err;
+    }
     const raw = dew.query_rename(
       view.source,
       view.fileStarts,
@@ -1276,6 +1358,11 @@ export function createLanguageService(dew, notify = () => {}) {
       const fidx = raw[i];
       if (fidx < proj.uris.length) {
         const u = proj.uris[fidx];
+        if (proj.stdlibUriSet && proj.stdlibUriSet.has(u)) {
+          const err = new Error('Cannot rename a standard library symbol');
+          err.code = -32602;
+          throw err;
+        }
         if (!changes[u]) changes[u] = [];
         changes[u].push({
           range: makeRange(raw[i + 1], raw[i + 2], raw[i + 3], raw[i + 4]),
@@ -1505,6 +1592,21 @@ export function createLanguageService(dew, notify = () => {}) {
           const name = params.fileName || 'input.dew';
           virtualFiles[name] = params.source;
           fileArgs.push(name);
+          const extraStdlib = resolveStdlibFiles(
+            [{ fsPath: null, text: params.source }],
+            { workspaceDir },
+          );
+          for (const sp of extraStdlib) {
+            try {
+              const vname = `stdlib/${path.basename(sp)}`;
+              if (!(vname in virtualFiles)) {
+                virtualFiles[vname] = fs.readFileSync(sp, 'utf8');
+                fileArgs.push(vname);
+              }
+            } catch {
+              // ignore unreadable stdlib file
+            }
+          }
         }
         if (fileArgs.length === 0) {
           return {

@@ -322,6 +322,7 @@ win qpf, QueryPerformanceFrequency
 win current_pid, GetCurrentProcessId
 win env_w, GetEnvironmentVariableW
 win current_dir_w, GetCurrentDirectoryW
+win module_file_name_w, GetModuleFileNameW
 win create_pipe, CreatePipe
 win set_handle_info, SetHandleInformation
 win exit_code_proc, GetExitCodeProcess
