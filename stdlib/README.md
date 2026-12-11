@@ -19,9 +19,16 @@ You can also declare stdlib modules explicitly in `dew.json` (transitive depende
 
 Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_STDLIB_DIR` to override the stdlib directory. Target-specific raw Wasm ABI files (`wasi.dew`, `facet.dew`), `option.dew` (already in the compiler prelude), and low-level `unsafe`/opaque systems modules (`ptr.dew`, `addr.dew`, `slice.dew`, `atomic.dew`, `alloc_foundation.dew`) are never auto-included—list them explicitly in `dew.json` `"stdlib"` or on the CLI when needed. Modules that collide with a top-level declaration in your own sources (or `freestanding;` units) are skipped automatically. When invoking `dewdrop` directly (or passing explicit `stdlib/*.dew` paths alongside your sources), all declarations continue to share one flat package scope and explicit stdlib paths are deduplicated cleanly.
 
-The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check`).
+The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check` or `just check-stdlib-manifest`).
 
 Most stdlib modules also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `Uuid::parse`, `HashMap::new`) alongside the classic free-function APIs. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
+
+**Nominal types vs. transparent handle aliases in `stdlib/`:**
+- **Nominal structs & thin single-value newtype enums** (`Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`) are distinct compile-time types (thin newtypes have zero runtime overhead) and support both `Type::method(...)` and `value.method(...)` dot-call syntax.
+- **Intentionally transparent `type` aliases** erase to their underlying type so callers retain direct operator or flat checked-array compatibility:
+  - Integer lane aliases: `Swar32 = U32` and `Swar64 = U64` (`swar.dew`), kept transparent so bitwise/arithmetic operators work directly without unwrapping.
+  - Backing-array collection/buffer/document handles: `HashMap`, `HashSet`, `StringMap`, `StringSet`, `Deque`, `BinaryHeap`, `MaxHeap`, `BitSet`, `BTreeMap`, `BTreeSet`, `BloomFilter`, `DisjointSet`, `FenwickTree`, `LruCache`, `SlotMap`, `Interner`, `ByteTrie`, `JsonState`, `Sha256State`, `Reader`, `Writer` (`Array<U64>`), `ByteBuffer`, `StringBuilder`, `StringList`, `Flags` (`Array<U8>`), `YamlDoc`, `TomlDoc` (`Array<U32>`), and their `Ref<Array<...>>` view aliases (`Arena`, `BTree`, `Bits`, `Bloom`, `Dsu`, `Fenwick`, `Heap`, `Lru`, `Ring`, `SymbolTable`, `Table`, `Trie`).
+  - Call namespaced methods on transparent aliases with explicit qualification (`HashMap::put(&m, k, v)`, `Swar64::has_zero_u8(w)`); dot-calls on those values dispatch on the underlying type (`Array` or `U64`). For user-defined handle types that should support nominal dot-methods with zero runtime overhead, prefer a thin single-value newtype enum (`enum MyHandle { MyHandle(U64) }`).
 
 ## First shelf
 
