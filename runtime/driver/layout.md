@@ -22,6 +22,7 @@ and mutation of this record belong to the compiler host.
 | 216, 224 | U64 debug source-prefix map address and extent |
 | 232 | U32 number of debug source-prefix maps |
 | 236 | U32 debug profile and option-presence bits |
+| 240..255 | U32[4] diagnostic detail slots 0..3 (`dh_compile_error_detail`) |
 | 320, 328 | U64 debug source index address and extent |
 | 336, 344 | U64 debug line-start index address and extent |
 | 352, 360 | U64 debug UTF-16 adjustments address and extent |
@@ -32,6 +33,7 @@ and mutation of this record belong to the compiler host.
 | 408, 416, 424 | Temporary module-name table address, extent, and count (released after option parsing) |
 | 432, 440, 448 | `--time-passes` start timestamp (U64 ns), previous phase timestamp (U64 ns), and 16-byte clock/formatting scratch |
 | 464 | U64 pointer to lazily allocated 4 KiB `--time-passes` detail/folded accumulator buffer (`0` when disabled or summary-only; `dh_options` is 512 bytes total; `runtime/driver/text.json` packs into a compact `U32[N]` offset table followed by contiguous NUL-terminated ASCII strings) |
+| 496..511 | U32[4] diagnostic detail slots 4..7 (`dh_compile_error_detail`; slots 8..9 reuse `448..455` on fatal error exit) |
 
 Each source record is 32 bytes. It stores the U64 descriptor at 0, U32 start
 and end at 8 and 12, U64 path address at 16, U32 path size at 24, and a U32
