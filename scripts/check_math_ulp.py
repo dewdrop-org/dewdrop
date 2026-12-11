@@ -34,7 +34,7 @@ def _build_unary_inputs(fn_name: str) -> list[float]:
     # Universal edge cases
     pts.extend([0.0, -0.0, float("inf"), float("-inf"), float("nan")])
     if fn_name in ("f64_exp", "f64_expm1"):
-        pts.extend([-1000.0, -745.1332191019412, -744.0, -709.0, -708.0, -37.0, -20.0, -1.0,
+        pts.extend([-1000.0, -745.1332191019412, -744.0, -709.0, -708.0, -38.0, -37.5, -37.2, -37.0, -20.0, -1.0,
                     -0.5, -0.34657359, -0.1, -1e-3, -1e-4, -1.0001e-4, -1e-6, -1e-12, -1e-17, -1e-300,
                     1e-300, 1e-17, 1e-12, 1e-6, 0.9999e-4, 1e-4, 1.0001e-4, 1e-3, 0.1, 0.34657359,
                     0.5, 0.6931471805599453, 1.0, 2.0, 10.0, 50.0, 500.0, 709.0, 709.782712893384, 710.0, 1000.0])
@@ -46,34 +46,42 @@ def _build_unary_inputs(fn_name: str) -> list[float]:
             pts.append(i * 1.3e-5)
     elif fn_name in ("f64_ln", "f64_log2", "f64_log10"):
         pts.extend([-1.0, 1e-323, 5e-324, 1e-308, 2.2250738585072014e-308, 1e-200, 1e-50, 1e-10,
-                    0.25, 0.5, 0.7071067811865475, 0.999, 0.999999, 1.0, 1.0 + 2.220446049250313e-16,
-                    1.000001, 1.001, 1.4142135623730951, 1.5, 2.0, 2.718281828459045, 4.0, 8.0, 10.0,
+                    0.25, 0.5, 0.7071067811865475, 0.937499, 0.9375, 0.993, 0.9956, 0.999, 0.999999,
+                    1.0, 1.0 + 2.220446049250313e-16, 1.000001, 1.001, 1.0078125, 1.0625, 1.062501,
+                    1.4142135623730951, 1.5, 2.0, 2.718281828459045, 4.0, 8.0, 10.0,
                     100.0, 1000.0, 1e10, 1e50, 1e200, 1e308, 1.7976931348623157e308])
+        for i in range(0, 129):
+            pts.append(0.9375 + i * (0.125 / 128.0))
         for e in range(-300, 301, 5):
             for m in (1.0, 1.13, 1.414, 1.73, 1.99):
                 pts.append(math.ldexp(m, e))
         for i in range(1, 400):
             pts.append(0.5 + i * 0.004)
     elif fn_name == "f64_log1p":
-        pts.extend([-2.0, -1.0, -0.999999999, -0.999, -0.5, -0.25, -0.02, -0.015, -1e-3, -1.0001e-4,
+        pts.extend([-2.0, -1.0, -0.999999999, -0.999, -0.5, -0.25, -0.07, -0.062501, -0.0625,
+                    -0.02, -0.016, -0.0155, -0.015, -1e-3, -1.0001e-4,
                     -1e-4, -0.9999e-4, -1e-6, -1e-12, -1e-17, 1e-17, 1e-12, 1e-6, 0.9999e-4, 1e-4,
-                    1.0001e-4, 1e-3, 0.015, 0.02, 0.25, 0.5, 1.0, 10.0, 1e6, 1e20, 1e100, 1e308])
+                    1.0001e-4, 1e-3, 0.015, 0.0155, 0.02, 0.0625, 0.062501, 0.07,
+                    0.25, 0.5, 1.0, 10.0, 1e6, 1e20, 1e100, 1e308])
+        for i in range(-70, 71):
+            pts.append(i * 0.001)
         for i in range(-190, 201):
             pts.append(i * 0.005)
         for i in range(-100, 101):
             pts.append(i * 1.3e-5)
     elif fn_name in ("f64_sin", "f64_cos", "f64_tan"):
-        pts.extend([-1e18, -1e12, -1e8, -1e6, -1048576.0, -1000.0, -100.0, -10.0, -math.pi, -math.pi/2,
+        kahan = float(6381956970095103) * (2.0 ** 797)
+        pts.extend([-1.7976931348623157e308, -1e300, -kahan, -1e100, -1.3210228847736698e36, -1e25,
+                    -1e18, -1e12, -1e8, -1e6, -1048576.0, -1000.0, -100.0, -10.0, -math.pi, -math.pi/2,
                     -1.0, -0.5, -1e-6, -1e-15, 1e-15, 1e-6, 0.5, 1.0, math.pi/6, math.pi/4, math.pi/3,
                     math.pi/2, math.pi, 3*math.pi/2, 2*math.pi, 10.0, 100.0, 1000.0, 1048576.0, 1e6,
-                    1e8, 1e12, 1e18, 1e25, 1e100, 1e300])
+                    1e8, 1e12, 1e18, 1e25, 1.3210228847736698e36, 1e100, kahan, 1e300, 1.7976931348623157e308])
         for i in range(-400, 401):
             pts.append(i * 0.01731)
         for k in range(1, 30):
             pts.append(k * math.pi + 1e-7)
             pts.append(k * math.pi - 1e-7)
-            if fn_name != "f64_tan":
-                pts.append(k * math.pi / 2.0 + 1e-7)
+            pts.append(k * math.pi / 2.0 + 1e-7)
     elif fn_name == "f64_atan":
         pts.extend([-1e300, -1e10, -100.0, -5.0, -2.5, -1.5, -1.0, -0.6875, -0.5, -0.4375, -0.26795,
                     -0.25, -0.1, -1e-6, -1e-15, 1e-15, 1e-6, 0.1, 0.25, 0.26795, 0.4375, 0.5, 0.6875,
@@ -89,9 +97,9 @@ def _build_unary_inputs(fn_name: str) -> list[float]:
         for i in range(-200, 201):
             pts.append(i * 0.00499)
     elif fn_name in ("f64_sinh", "f64_cosh", "f64_tanh"):
-        pts.extend([-1000.0, -710.0, -709.5, -709.0, -50.0, -20.0, -10.0, -1.0, -0.5, -0.1, -1e-3,
+        pts.extend([-1000.0, -710.47586, -710.4758, -710.0, -709.8, -709.5, -709.0, -50.0, -20.0, -10.0, -1.0, -0.5, -0.1, -1e-3,
                     -1.0001e-4, -1e-4, -1e-6, -1e-12, 1e-12, 1e-6, 1e-4, 1.0001e-4, 1e-3, 0.1, 0.5,
-                    1.0, 10.0, 20.0, 50.0, 709.0, 709.5, 710.0, 1000.0])
+                    1.0, 10.0, 20.0, 50.0, 709.0, 709.5, 709.8, 710.0, 710.4758, 710.47586, 1000.0])
         for i in range(-200, 201):
             pts.append(i * 0.051)
         for i in range(-100, 101):
@@ -117,6 +125,7 @@ def _build_binary_inputs(fn_name: str) -> list[tuple[float, float]]:
         for y in vals:
             for x in vals:
                 pts.append((y, x))
+        pts.extend([(-1e-300, 1e300), (1e-300, 1e300), (-1e-300, -1e300)])
         for i in range(-30, 31):
             pts.append((i * 0.17, (31 - abs(i)) * 0.23 - 3.5))
     elif fn_name == "f64_pow":
@@ -127,6 +136,14 @@ def _build_binary_inputs(fn_name: str) -> list[tuple[float, float]]:
         for b in bases:
             for e in exps:
                 pts.append((b, e))
+        pts.extend([
+            (1.0078, 90000.0),
+            (1.0078, -90000.0),
+            (1.0078125, 90000.0),
+            (-2.0, -1075.0),
+            (2.0, -1050.0),
+            (-2.0, 4503599627370497.0),
+        ])
         for i in range(1, 80):
             pts.append((1.0 + i * 0.037, -15.0 + i * 0.41))
             pts.append((0.1 + i * 0.011, 2.5 + i * 0.25))
@@ -157,7 +174,7 @@ def ulp_distance(got_bits: int, exp_bits: int) -> tuple[bool, int]:
     if math.isinf(exp) or math.isinf(got):
         return (got_bits == exp_bits, 0 if got_bits == exp_bits else 10**18)
     if got == 0.0 and exp == 0.0:
-        return (True, 0)
+        return (got_bits == exp_bits, 0 if got_bits == exp_bits else 1000000)
     # Ordered signed-magnitude mapping so +0 and -0 are adjacent (0 ULP apart).
     def ordered(b: int) -> int:
         if b & (1 << 63):

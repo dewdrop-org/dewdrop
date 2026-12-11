@@ -39,7 +39,9 @@ export fn ds_probe_verify_u8_slot(r: U64, expected_cap: U32) -> U32 {
     if (flags & 536870912u32) == 0 { return 2; }
     if (base & 63u64) != 0 { return 3; }
     if len > cap { return 5; }
-    if expected_cap != 0 && cap != expected_cap { return 7; }
+    if expected_cap == 1u32 {
+        if extent == 0 || cap < 65472u32 { return 7; }
+    } else if expected_cap != 0 && cap != expected_cap { return 7; }
     if extent != 0 {
         if u32_pair(cap, 0) + 64u64 > extent { return 4; }
     }
@@ -51,12 +53,44 @@ export fn ds_probe_verify_u8_slot(r: U64, expected_cap: U32) -> U32 {
     }
     0u32
 }
+
+fn probe_verify_word_tail_zero(r: U64, check_words: U32) -> U32 {
+    let slot = dd_view_probe(r);
+    if slot == 0 { return 1; }
+    let len_words = load32(slot);
+    let cap = load32(slot + 12);
+    let base = load64(slot + 16);
+    let extent = load64(slot + 24);
+    if extent != 0 { return 2; }
+    if check_words > cap { return 3; }
+    var i = len_words;
+    while i < check_words {
+        if load32(base + (u32_pair(i, 0) << 2)) != 0u32 { return 4; }
+        i = i + 1u32;
+    }
+    0u32
+}
+
+export fn ds_probe_verify_u64_tail_zero(r: U64, check_words: U32) -> U32 {
+    probe_verify_word_tail_zero(r, check_words)
+}
+
+export fn ds_probe_verify_u32_tail_zero(r: U64, check_words: U32) -> U32 {
+    probe_verify_word_tail_zero(r, check_words)
+}
 """
 
 TEST_DEW = """extern "rt" {
     fn probe_verify_u8_slot(r: Ref<Array<U8>>, expected_cap: U32) -> U32 = "ds_probe_verify_u8_slot"
+    fn probe_verify_u64_tail_zero(r: Ref<Array<U64>>, check_words: U32) -> U32 = "ds_probe_verify_u64_tail_zero"
+    fn probe_verify_u32_tail_zero(r: Ref<Array<U32>>, check_words: U32) -> U32 = "ds_probe_verify_u32_tail_zero"
     fn ds_bytes_truncate(r: Ref<Array<U8>>, new_len: U32) -> U32 = "ds_bytes_truncate"
     fn ds_base64_decode(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool = "ds_base64_decode"
+    fn ds_reader_init_bytes(r: Ref<Array<U64>>, src: Ref<Array<U8>>) -> U32 = "ds_reader_init_bytes"
+    fn ds_reader_take_delimiter(r: Ref<Array<U64>>, delim: U32, out: Ref<Array<U8>>, max_bytes: U32, inclusive: Bool) -> I32 = "ds_reader_take_delimiter"
+    fn ds_reader_read_exact(r: Ref<Array<U64>>, out: Ref<Array<U8>>, count: U32) -> I32 = "ds_reader_read_exact"
+    fn ds_dedup_u64(a: Ref<Array<U64>>) -> U32 = "ds_dedup_u64"
+    fn ds_dedup_u32(a: Ref<Array<U32>>) -> U32 = "ds_dedup_u32"
 }
 
 fn check(r: Ref<Array<U8>>, expected_cap: U32, code_base: U32) -> U32 {
@@ -210,9 +244,11 @@ fn check_truncate_and_replace() -> U32 {
     let r4b = check(&c2, 65472u32, 135u32);
     if r4b != 0u32 { return r4b; }
 
-    // Failed base64 decode rollback preserves zeroed slack
+    // Failed base64 decode rollback preserves zeroed slack:
+    // 8 valid quads ("QUJD" * 8) + invalid quad ("!!!!") + valid final quad ("QUJD")
+    // so upfront final-quad validation passes, partial bytes are written, and then
+    // the mid-stream failure rolls back and zeroes the slack.
     let bad: Array<U8> = [];
-    // "QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD" (32 valid chars) + "!!!!" (invalid)
     var k = 0u32;
     while k < 8u32 {
         bad.push(81u8);
@@ -225,6 +261,10 @@ fn check_truncate_and_replace() -> U32 {
     bad.push(33u8);
     bad.push(33u8);
     bad.push(33u8);
+    bad.push(81u8);
+    bad.push(85u8);
+    bad.push(74u8);
+    bad.push(68u8);
     let out: Array<U8> = [];
     out.push(42u8);
     let ok = ds_base64_decode(&bad, &out);
@@ -232,6 +272,99 @@ fn check_truncate_and_replace() -> U32 {
     if out.length != 1u32 { return 141u32; }
     let r5 = check(&out, 960u32, 150u32);
     if r5 != 0u32 { return r5; }
+    0u32
+}
+
+fn check_stream_reader_growth_and_rollback() -> U32 {
+    // 1. ds_reader_take_delimiter into a small inline Array<U8> receiving a
+    //    >960 B line must expand cleanly to a 65472 B slab (testing slot+12 cap check).
+    let src: Array<U8> = [];
+    var i = 0u32;
+    while i < 1200u32 {
+        src.push(120u8);
+        i = i + 1u32;
+    }
+    src.push(10u8);
+    let rdr: Array<U64> = [];
+    let _ = ds_reader_init_bytes(&rdr, &src);
+    let line: Array<U8> = [];
+    let got = ds_reader_take_delimiter(&rdr, 10u32, &line, 4096u32, false);
+    if got != 1200i32 { return 160u32; }
+    if line.length != 1200u32 { return 161u32; }
+    if line[0u32] != 120u8 || line[1199u32] != 120u8 { return 162u32; }
+    let r0 = check(&line, 1u32, 163u32);
+    if r0 != 0u32 { return r0; }
+
+    // 2. ds_reader_take_delimiter LimitExceeded preserves length and zeroed slack.
+    let src2: Array<U8> = [];
+    var j = 0u32;
+    while j < 100u32 {
+        src2.push(97u8);
+        j = j + 1u32;
+    }
+    src2.push(10u8);
+    let rdr2: Array<U64> = [];
+    let _ = ds_reader_init_bytes(&rdr2, &src2);
+    let out2: Array<U8> = [];
+    out2.push(42u8);
+    let got2 = ds_reader_take_delimiter(&rdr2, 10u32, &out2, 50u32, false);
+    if got2 != -8i32 { return 175u32; }
+    if out2.length != 1u32 { return 176u32; }
+    let r1 = check(&out2, 960u32, 177u32);
+    if r1 != 0u32 { return r1; }
+
+    // 3. ds_reader_read_exact writes 50 bytes then hits UnexpectedEof (-5) and
+    //    rolls back via stream_rollback_slot; rolled-back slack bytes must be zeroed.
+    let src3: Array<U8> = [];
+    var m = 0u32;
+    while m < 50u32 {
+        src3.push(170u8);
+        m = m + 1u32;
+    }
+    let rdr3: Array<U64> = [];
+    let _ = ds_reader_init_bytes(&rdr3, &src3);
+    let out3: Array<U8> = [];
+    out3.push(42u8);
+    let got3 = ds_reader_read_exact(&rdr3, &out3, 100u32);
+    if got3 != -5i32 { return 185u32; }
+    if out3.length != 1u32 { return 186u32; }
+    let r2 = check(&out3, 960u32, 187u32);
+    if r2 != 0u32 { return r2; }
+    0u32
+}
+
+fn check_dedup_u64_inline() -> U32 {
+    let a: Array<U64> = [];
+    a.push(1234567890123456789u64);
+    a.push(1234567890123456789u64);
+    a.push(2345678901234567890u64);
+    a.push(2345678901234567890u64);
+    a.push(2345678901234567890u64);
+    a.push(3456789012345678901u64);
+    a.push(3456789012345678901u64);
+    a.push(4567890123456789012u64);
+    let kept = ds_dedup_u64(&a);
+    if kept != 4u32 || a.length != 4u32 { return 200u32; }
+    let rc = probe_verify_u64_tail_zero(&a, 16u32);
+    if rc != 0u32 { return 200u32 + rc; }
+    0u32
+}
+
+fn check_dedup_u32_inline() -> U32 {
+    let a: Array<U32> = [];
+    a.push(111111111u32);
+    a.push(111111111u32);
+    a.push(222222222u32);
+    a.push(222222222u32);
+    var i = 0u32;
+    while i < 16u32 {
+        a.push(3735928559u32);
+        i = i + 1u32;
+    }
+    let kept = ds_dedup_u32(&a);
+    if kept != 3u32 || a.length != 3u32 { return 210u32; }
+    let rc = probe_verify_u32_tail_zero(&a, 20u32);
+    if rc != 0u32 { return 210u32 + rc; }
     0u32
 }
 
@@ -256,6 +389,16 @@ pub fn main() -> U32 {
     if r9 != 0u32 { return r9; }
     let r10 = check_truncate_and_replace();
     if r10 != 0u32 { return r10; }
+    let r11 = check_stream_reader_growth_and_rollback();
+    if r11 != 0u32 { return r11; }
+    let r12 = check_dedup_u64_inline();
+    if r12 != 0u32 { return r12; }
+    let r13 = check_reused_inline_after_dirty();
+    if r13 != 0u32 { return r13; }
+    let r14 = check_dedup_u32_inline();
+    if r14 != 0u32 { return r14; }
+    let r15 = check_reused_inline_after_dirty();
+    if r15 != 0u32 { return r15; }
     0u32
 }
 """

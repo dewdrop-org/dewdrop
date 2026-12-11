@@ -60,6 +60,7 @@ EXACT_PARITY_CASES = {
     "pbkdf2_sha256_1k",
     "ct_bytes_equal_64k",
     "adler32_256k",
+    "deflate_decompress_64k",
     "fmt_u64_10k",
     "parse_u64_10k",
     "array_u8_grow_256k",
@@ -294,16 +295,12 @@ def main() -> int:
 
     zig_timings: dict[str, dict] = {}
     zig_rss = 0
-    if have_zig and not args.group:
+    if have_zig:
         print("Running Zig peer...", flush=True)
-        rc, z_out, z_err, zig_rss = run_with_rss([str(zig_bin)])
+        rc, z_out, z_err, zig_rss = run_with_rss([str(zig_bin), *group_args])
         if rc != 0:
             print(f"Zig run failed ({rc}):\n{z_err}", file=sys.stderr)
         else:
-            zig_timings, _ = parse_results(z_out)
-    elif have_zig and args.group:
-        rc, z_out, z_err, zig_rss = run_with_rss([str(zig_bin)])
-        if rc == 0:
             zig_timings, _ = parse_results(z_out)
 
     # Verify exact parity checksums

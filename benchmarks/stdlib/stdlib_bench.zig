@@ -166,8 +166,10 @@ fn benchFindSub(c: BytesCtx) u64 {
 fn benchCopyAppend(c: BytesCtx) u64 {
     var acc: u64 = 0;
     for (0..64) |_| {
-        const dst = allocator.alloc(u8, c.a.len) catch unreachable;
-        @memcpy(dst, c.a);
+        const src = blackBoxSlice(c.a);
+        const dst = allocator.alloc(u8, src.len) catch unreachable;
+        @memcpy(dst, src);
+        std.mem.doNotOptimizeAway(dst.ptr);
         acc += dst.len + dst[dst.len - 1];
         allocator.free(dst);
     }
@@ -176,8 +178,10 @@ fn benchCopyAppend(c: BytesCtx) u64 {
 fn benchAsciiLower(c: BytesCtx) u64 {
     var acc: u64 = 0;
     for (0..32) |_| {
-        const out = allocator.alloc(u8, c.a.len) catch unreachable;
-        for (c.a, 0..) |ch, idx| out[idx] = std.ascii.toLower(ch);
+        const src = blackBoxSlice(c.a);
+        const out = allocator.alloc(u8, src.len) catch unreachable;
+        for (src, 0..) |ch, idx| out[idx] = std.ascii.toLower(ch);
+        std.mem.doNotOptimizeAway(out.ptr);
         acc += out.len + out[0] + out[out.len - 1];
         allocator.free(out);
     }
@@ -185,12 +189,20 @@ fn benchAsciiLower(c: BytesCtx) u64 {
 }
 fn benchUtf8Valid(c: BytesCtx) u64 {
     var acc: u64 = 0;
-    for (0..32) |_| if (std.unicode.utf8ValidateSlice(c.u8buf)) { acc += 1; };
+    for (0..32) |_| {
+        const s = blackBoxSlice(c.u8buf);
+        std.mem.doNotOptimizeAway(s.ptr);
+        if (std.unicode.utf8ValidateSlice(s)) { acc += 1; }
+    }
     return acc;
 }
 fn benchUtf8Count(c: BytesCtx) u64 {
     var acc: u64 = 0;
-    for (0..32) |_| acc += std.unicode.utf8CountCodepoints(c.u8buf) catch 0;
+    for (0..32) |_| {
+        const s = blackBoxSlice(c.u8buf);
+        std.mem.doNotOptimizeAway(s.ptr);
+        acc += std.unicode.utf8CountCodepoints(s) catch 0;
+    }
     return acc;
 }
 
@@ -228,8 +240,12 @@ fn benchPbkdf2(c: CryptoCtx) u64 {
 fn benchCtEq(c: CryptoCtx) u64 {
     var acc: u64 = 0;
     for (0..128) |_| {
+        const a = blackBoxSlice(c.d64);
+        const b = blackBoxSlice(c.d64b);
+        std.mem.doNotOptimizeAway(a.ptr);
+        std.mem.doNotOptimizeAway(b.ptr);
         var diff: u8 = 0;
-        for (c.d64, c.d64b) |x, y| diff |= x ^ y;
+        for (a, b) |x, y| diff |= x ^ y;
         if (diff == 0) acc += 1;
     }
     return acc;
@@ -376,111 +392,143 @@ fn benchMathExpm1Log1pCbrt(_: EmptyCtx) u64 {
     return @as(u64, @bitCast(acc)) >> 20;
 }
 
-pub fn main() !void {
+fn wantGroup(filter: ?[]const u8, g: []const u8) bool {
+    if (filter) |f| return std.mem.eql(u8, f, g);
+    return true;
+}
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    var filter: ?[]const u8 = null;
+    const argv = init.args.vector;
+    var arg_i: usize = 1;
+    while (arg_i < argv.len) : (arg_i += 1) {
+        const arg = std.mem.span(argv[arg_i]);
+        if (std.mem.eql(u8, arg, "--group") and arg_i + 1 < argv.len) {
+            arg_i += 1;
+            filter = std.mem.span(argv[arg_i]);
+        }
+    }
+
     // bytes_utf8
-    const a = try allocator.alloc(u8, 65536);
-    defer allocator.free(a);
-    const b = try allocator.alloc(u8, 65536);
-    defer allocator.free(b);
-    const hay = try allocator.alloc(u8, 65536);
-    defer allocator.free(hay);
-    const u8buf = try allocator.alloc(u8, 65536);
-    defer allocator.free(u8buf);
-    fillAsciiText(a);
-    @memcpy(b, a);
-    @memcpy(hay, a);
-    hay[65500] = '!';
-    const needle = "NEEDLE_12345";
-    @memcpy(hay[65400..65412], needle);
-    fillUtf8Mixed(u8buf);
-    const bc = BytesCtx{ .a = a, .b = b, .hay = hay, .needle = needle, .u8buf = u8buf };
-    runCase("bytes_utf8", "bytes_eq_64k", bc, benchBytesEq);
-    runCase("bytes_utf8", "bytes_find_byte_64k", bc, benchFindByte);
-    runCase("bytes_utf8", "bytes_find_sub_64k", bc, benchFindSub);
-    runCase("bytes_utf8", "bytes_copy_append_64k", bc, benchCopyAppend);
-    runCase("bytes_utf8", "bytes_ascii_lower_64k", bc, benchAsciiLower);
-    runCase("bytes_utf8", "utf8_valid_64k", bc, benchUtf8Valid);
-    runCase("bytes_utf8", "utf8_char_count_64k", bc, benchUtf8Count);
+    if (wantGroup(filter, "bytes_utf8")) {
+        const a = try allocator.alloc(u8, 65536);
+        defer allocator.free(a);
+        const b = try allocator.alloc(u8, 65536);
+        defer allocator.free(b);
+        const hay = try allocator.alloc(u8, 65536);
+        defer allocator.free(hay);
+        const u8buf = try allocator.alloc(u8, 65536);
+        defer allocator.free(u8buf);
+        fillAsciiText(a);
+        @memcpy(b, a);
+        @memcpy(hay, a);
+        hay[65500] = '!';
+        const needle = "NEEDLE_12345";
+        @memcpy(hay[65400..65412], needle);
+        fillUtf8Mixed(u8buf);
+        const bc = BytesCtx{ .a = a, .b = b, .hay = hay, .needle = needle, .u8buf = u8buf };
+        runCase("bytes_utf8", "bytes_eq_64k", bc, benchBytesEq);
+        runCase("bytes_utf8", "bytes_find_byte_64k", bc, benchFindByte);
+        runCase("bytes_utf8", "bytes_find_sub_64k", bc, benchFindSub);
+        runCase("bytes_utf8", "bytes_copy_append_64k", bc, benchCopyAppend);
+        runCase("bytes_utf8", "bytes_ascii_lower_64k", bc, benchAsciiLower);
+        runCase("bytes_utf8", "utf8_valid_64k", bc, benchUtf8Valid);
+        runCase("bytes_utf8", "utf8_char_count_64k", bc, benchUtf8Count);
+    }
 
-    // crypto
-    const d256 = try allocator.alloc(u8, 262144);
-    defer allocator.free(d256);
-    const d64 = try allocator.alloc(u8, 65536);
-    defer allocator.free(d64);
-    const d64b = try allocator.alloc(u8, 65536);
-    defer allocator.free(d64b);
-    fillPatternBytes(d256, 0xfeedfacecafebeef);
-    fillPatternBytes(d64, 0xfeedfacecafebeef);
-    @memcpy(d64b, d64);
-    const cc = CryptoCtx{ .d256 = d256, .d64 = d64, .d64b = d64b, .key = "super-secret-benchmark-key-0123456789", .salt = "benchmark-salt-16b" };
-    runCase("crypto", "crc32_256k", cc, benchCrc32);
-    runCase("crypto", "sha256_256k", cc, benchSha256);
-    runCase("crypto", "sha512_256k", cc, benchSha512);
-    runCase("crypto", "blake3_256k", cc, benchBlake3);
-    runCase("crypto", "hmac_sha256_64k", cc, benchHmacSha256);
-    runCase("crypto", "pbkdf2_sha256_1k", cc, benchPbkdf2);
-    runCase("crypto", "ct_bytes_equal_64k", cc, benchCtEq);
-
-    // compress
-    runCase("compress", "adler32_256k", CompCtx{ .d256 = d256 }, benchAdler32);
+    // crypto & compress
+    if (wantGroup(filter, "crypto") or wantGroup(filter, "compress")) {
+        const d256 = try allocator.alloc(u8, 262144);
+        defer allocator.free(d256);
+        fillPatternBytes(d256, 0xfeedfacecafebeef);
+        if (wantGroup(filter, "crypto")) {
+            const d64 = try allocator.alloc(u8, 65536);
+            defer allocator.free(d64);
+            const d64b = try allocator.alloc(u8, 65536);
+            defer allocator.free(d64b);
+            fillPatternBytes(d64, 0xfeedfacecafebeef);
+            @memcpy(d64b, d64);
+            const cc = CryptoCtx{ .d256 = d256, .d64 = d64, .d64b = d64b, .key = "super-secret-benchmark-key-0123456789", .salt = "benchmark-salt-16b" };
+            runCase("crypto", "crc32_256k", cc, benchCrc32);
+            runCase("crypto", "sha256_256k", cc, benchSha256);
+            runCase("crypto", "sha512_256k", cc, benchSha512);
+            runCase("crypto", "blake3_256k", cc, benchBlake3);
+            runCase("crypto", "hmac_sha256_64k", cc, benchHmacSha256);
+            runCase("crypto", "pbkdf2_sha256_1k", cc, benchPbkdf2);
+            runCase("crypto", "ct_bytes_equal_64k", cc, benchCtEq);
+        }
+        if (wantGroup(filter, "compress")) {
+            runCase("compress", "adler32_256k", CompCtx{ .d256 = d256 }, benchAdler32);
+        }
+    }
 
     // numbers
-    var ubuf = try allocator.alloc(u8, 220000);
-    defer allocator.free(ubuf);
-    var uoffs = try allocator.alloc(u32, 20000);
-    defer allocator.free(uoffs);
-    var upos: usize = 0;
-    var s: u64 = 0x9e3779b97f4a7c15;
-    for (0..10000) |i| {
-        uoffs[i * 2] = @intCast(upos);
-        s +%= 11400714819323198485;
-        const v = sm64Mix(s) >> @intCast((i & 3) * 16);
-        const sl = try std.fmt.bufPrint(ubuf[upos..], "{d}", .{v});
-        upos += sl.len;
-        uoffs[i * 2 + 1] = @intCast(upos);
-        ubuf[upos] = '\n';
-        upos += 1;
+    if (wantGroup(filter, "numbers")) {
+        var ubuf = try allocator.alloc(u8, 220000);
+        defer allocator.free(ubuf);
+        var uoffs = try allocator.alloc(u32, 20000);
+        defer allocator.free(uoffs);
+        var upos: usize = 0;
+        var s: u64 = 0x9e3779b97f4a7c15;
+        for (0..10000) |i| {
+            uoffs[i * 2] = @intCast(upos);
+            s +%= 11400714819323198485;
+            const v = sm64Mix(s) >> @intCast((i & 3) * 16);
+            const sl = try std.fmt.bufPrint(ubuf[upos..], "{d}", .{v});
+            upos += sl.len;
+            uoffs[i * 2 + 1] = @intCast(upos);
+            ubuf[upos] = '\n';
+            upos += 1;
+        }
+        var fbuf = try allocator.alloc(u8, 240000);
+        defer allocator.free(fbuf);
+        var foffs = try allocator.alloc(u32, 20000);
+        defer allocator.free(foffs);
+        var fpos: usize = 0;
+        const fstrs = [_][]const u8{ "3.141592653589793", "-12345.67890123", "6.02214076e23", "1.602176634e-19" };
+        for (0..10000) |i| {
+            foffs[i * 2] = @intCast(fpos);
+            const st = fstrs[i & 3];
+            @memcpy(fbuf[fpos .. fpos + st.len], st);
+            fpos += st.len;
+            foffs[i * 2 + 1] = @intCast(fpos);
+            fbuf[fpos] = '\n';
+            fpos += 1;
+        }
+        const nc = NumCtx{ .ubuf = ubuf, .uoffs = uoffs, .fbuf = fbuf, .foffs = foffs };
+        runCase("numbers", "fmt_u64_10k", nc, benchFmtU64);
+        runCase("numbers", "parse_u64_10k", nc, benchParseU64);
+        runCase("numbers", "fmt_f64_10k", nc, benchFmtF64);
+        runCase("numbers", "parse_f64_10k", nc, benchParseF64);
     }
-    var fbuf = try allocator.alloc(u8, 240000);
-    defer allocator.free(fbuf);
-    var foffs = try allocator.alloc(u32, 20000);
-    defer allocator.free(foffs);
-    var fpos: usize = 0;
-    const fstrs = [_][]const u8{ "3.141592653589793", "-12345.67890123", "6.02214076e23", "1.602176634e-19" };
-    for (0..10000) |i| {
-        foffs[i * 2] = @intCast(fpos);
-        const st = fstrs[i & 3];
-        @memcpy(fbuf[fpos .. fpos + st.len], st);
-        fpos += st.len;
-        foffs[i * 2 + 1] = @intCast(fpos);
-        fbuf[fpos] = '\n';
-        fpos += 1;
-    }
-    const nc = NumCtx{ .ubuf = ubuf, .uoffs = uoffs, .fbuf = fbuf, .foffs = foffs };
-    runCase("numbers", "fmt_u64_10k", nc, benchFmtU64);
-    runCase("numbers", "parse_u64_10k", nc, benchParseU64);
-    runCase("numbers", "fmt_f64_10k", nc, benchFmtF64);
-    runCase("numbers", "parse_f64_10k", nc, benchParseF64);
 
     // parsers (JSON)
-    var jlist: std.ArrayList(u8) = .empty;
-    defer jlist.deinit(allocator);
-    try jlist.append(allocator, '[');
-    var jtmp: [256]u8 = undefined;
-    for (0..600) |i| {
-        if (i > 0) try jlist.append(allocator, ',');
-        const piece = try std.fmt.bufPrint(&jtmp, "{{\"id\":{d},\"name\":\"item_{d}\",\"active\":true,\"score\":{d},\"tags\":[\"alpha\",\"beta\",\"gamma\"]}}", .{ i, i, (i * 97) & 1023 });
-        try jlist.appendSlice(allocator, piece);
+    if (wantGroup(filter, "parsers")) {
+        var jlist: std.ArrayList(u8) = .empty;
+        defer jlist.deinit(allocator);
+        try jlist.append(allocator, '[');
+        var jtmp: [256]u8 = undefined;
+        for (0..600) |i| {
+            if (i > 0) try jlist.append(allocator, ',');
+            const piece = try std.fmt.bufPrint(&jtmp, "{{\"id\":{d},\"name\":\"item_{d}\",\"active\":true,\"score\":{d},\"tags\":[\"alpha\",\"beta\",\"gamma\"]}}", .{ i, i, (i * 97) & 1023 });
+            try jlist.appendSlice(allocator, piece);
+        }
+        try jlist.append(allocator, ']');
+        runCase("parsers", "json_scan_nav_64k", JsonCtx{ .doc = jlist.items }, benchJsonScan);
     }
-    try jlist.append(allocator, ']');
-    runCase("parsers", "json_scan_nav_64k", JsonCtx{ .doc = jlist.items }, benchJsonScan);
 
     // alloc_io
-    runCase("alloc_io", "array_u8_grow_256k", AllocCtx{ .chunk = a[0..64] }, benchGrow256k);
+    if (wantGroup(filter, "alloc_io")) {
+        var chunk: [64]u8 = undefined;
+        fillAsciiText(&chunk);
+        runCase("alloc_io", "array_u8_grow_256k", AllocCtx{ .chunk = &chunk }, benchGrow256k);
+    }
 
     // math
-    runCase("math", "math_exp_ln_50k", EmptyCtx{}, benchMathExpLn);
-    runCase("math", "math_sin_cos_50k", EmptyCtx{}, benchMathSinCos);
-    runCase("math", "math_atan2_pow_20k", EmptyCtx{}, benchMathAtan2Pow);
-    runCase("math", "math_expm1_log1p_cbrt_50k", EmptyCtx{}, benchMathExpm1Log1pCbrt);
+    if (wantGroup(filter, "math")) {
+        runCase("math", "math_exp_ln_50k", EmptyCtx{}, benchMathExpLn);
+        runCase("math", "math_sin_cos_50k", EmptyCtx{}, benchMathSinCos);
+        runCase("math", "math_atan2_pow_20k", EmptyCtx{}, benchMathAtan2Pow);
+        runCase("math", "math_expm1_log1p_cbrt_50k", EmptyCtx{}, benchMathExpm1Log1pCbrt);
+    }
 }

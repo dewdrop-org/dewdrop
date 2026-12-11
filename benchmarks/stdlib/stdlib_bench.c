@@ -54,7 +54,8 @@ static void fill_ascii_text(uint8_t *out, size_t count) {
 static void fill_utf8_mixed(uint8_t *out, size_t target_len) {
     size_t len = 0;
     uint32_t i = 0;
-    uint8_t tmp[target_len + 16];
+    uint8_t *tmp = malloc(target_len + 16);
+    if (!tmp) abort();
     while (len < target_len) {
         uint32_t r = i & 15U;
         if (r < 12U) {
@@ -71,6 +72,7 @@ static void fill_utf8_mixed(uint8_t *out, size_t target_len) {
         i++;
     }
     memcpy(out, tmp, target_len);
+    free(tmp);
     if (target_len >= 4) {
         out[target_len - 4] = 'a';
         out[target_len - 3] = 'b';
@@ -199,8 +201,10 @@ static uint64_t bench_bytes_find_sub_64k(const uint8_t *hay, size_t n, const uin
 static uint64_t bench_bytes_copy_append_64k(const uint8_t *src, size_t n) {
     uint64_t acc = 0;
     for (int i = 0; i < 64; i++) {
+        __asm__ volatile("" : "+r"(src) : : "memory");
         uint8_t *dst = malloc(n);
         memcpy(dst, src, n);
+        __asm__ volatile("" : : "r"(dst) : "memory");
         acc += n + dst[n - 1];
         free(dst);
     }
@@ -210,11 +214,13 @@ static uint64_t bench_bytes_copy_append_64k(const uint8_t *src, size_t n) {
 static uint64_t bench_bytes_ascii_lower_64k(const uint8_t *src, size_t n) {
     uint64_t acc = 0;
     for (int i = 0; i < 32; i++) {
+        __asm__ volatile("" : "+r"(src) : : "memory");
         uint8_t *out = malloc(n);
         for (size_t j = 0; j < n; j++) {
             uint8_t c = src[j];
             out[j] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
         }
+        __asm__ volatile("" : : "r"(out) : "memory");
         acc += n + out[0] + out[n - 1];
         free(out);
     }
@@ -223,13 +229,19 @@ static uint64_t bench_bytes_ascii_lower_64k(const uint8_t *src, size_t n) {
 
 static uint64_t bench_utf8_valid_64k(const uint8_t *src, size_t n) {
     uint64_t acc = 0;
-    for (int i = 0; i < 32; i++) if (c_utf8_valid(src, n)) acc++;
+    for (int i = 0; i < 32; i++) {
+        __asm__ volatile("" : "+r"(src) : : "memory");
+        if (c_utf8_valid(src, n)) acc++;
+    }
     return acc;
 }
 
 static uint64_t bench_utf8_char_count_64k(const uint8_t *src, size_t n) {
     uint64_t acc = 0;
-    for (int i = 0; i < 32; i++) acc += c_utf8_char_count(src, n);
+    for (int i = 0; i < 32; i++) {
+        __asm__ volatile("" : "+r"(src) : : "memory");
+        acc += c_utf8_char_count(src, n);
+    }
     return acc;
 }
 
@@ -301,6 +313,7 @@ static uint64_t digest_chk(const uint8_t *d) {
 static uint64_t bench_ct_eq_64k(const uint8_t *a, const uint8_t *b, size_t n) {
     uint64_t acc = 0;
     for (int r = 0; r < 128; r++) {
+        __asm__ volatile("" : "+r"(a), "+r"(b) : : "memory");
         uint8_t diff = 0;
         for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
         if (diff == 0) acc++;
@@ -397,10 +410,12 @@ static uint64_t bench_array_u8_grow_256k(const uint8_t *chunk) {
         size_t cap = 64, len = 0;
         uint8_t *buf = malloc(cap);
         for (int k = 0; k < 4096; k++) {
+            __asm__ volatile("" : "+r"(chunk) : : "memory");
             if (len + 64 > cap) { cap *= 2; buf = realloc(buf, cap); }
             memcpy(buf + len, chunk, 64);
             len += 64;
         }
+        __asm__ volatile("" : : "r"(buf) : "memory");
         acc += len + buf[len - 1];
         free(buf);
     }
