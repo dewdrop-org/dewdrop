@@ -552,6 +552,27 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
     var reg_limit = if x86 { 12u32 } else { 8u32 };
     if x86 && v3_opts && !debug_tape_preserved(tape) {
         x86_coalesce_vec_reinterprets(tape, homes);
+        // Forward single-use adjacent vsqrtpd directly in ymm0 so it never steals a YMM home.
+        var qrow = 7u32;
+        while qrow < tape.length {
+            if tape[qrow] == 527 && vector_type(tape[qrow + 6]) &&
+                (tape[qrow + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 {
+                let qnxt = native_next_real(tape, qrow);
+                if qnxt != 0 && tape[qrow + 4] == qnxt {
+                    let nop = tape[qnxt];
+                    let nty = tape[qnxt + 6];
+                    if nop >= 515 && nop <= 525 && nty != 41 && x86_vex_vec_bin_spec(nop, nty) != 0 {
+                        let nl = unalias(tape, tape[qnxt + 1]);
+                        let nr = unalias(tape, tape[qnxt + 2]);
+                        let comm_q = nop == 515 || nop == 517 || (nop >= 519 && nop <= 521) || nop == 523;
+                        if (nl == qrow && nr != qrow) || (nr == qrow && nl != qrow && comm_q) {
+                            tape[qrow + 5] = 2147483648u32; // HOME_XMM_TAG | 0 (ymm0)
+                        }
+                    }
+                }
+            }
+            qrow = qrow + 7;
+        }
         // Reserve only the YMM scratch regs actually needed by vector ops in this function.
         var min_base = 1u32;
         var srow = 7u32;
@@ -657,6 +678,8 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
     var extent = homes;
     let min_spill_extent = if rv { 11u32 } else if (options & 16) != 0 { 10u32 } else { 5u32 };
     var ordinal = 0u32;
+    let yint_buf: Array<U32> = [];
+    let yints = &yint_buf; // [reg_offset, lo, hi]
     if x86 && v3_opts && !debug_tape_preserved(tape) {
         // Loop-weighted disjoint-interval YMM allocator across ymm4..ymm15.
         let v_lo_buf: Array<U32> = [];
@@ -761,8 +784,6 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
         let placed = &placed_buf;
         home = 0;
         while home < homes { placed.push(0); home = home + 1; }
-        let yint_buf: Array<U32> = [];
-        let yints = &yint_buf; // [reg_offset, lo, hi]
         while true {
             var best = homes;
             var best_w = 0u32;
@@ -849,19 +870,13 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
         let op = tape[row];
         if vector_type(tape[row + 6]) {
             if op == 1 { tape[row + 5] = assigned[tape[row + 1]]; }
-            else if (is_instruction(op) || op == 24 || op == 38) && tape[row + 5] != 0 {
+            else if (is_instruction(op) || op == 24 || op == 38) && tape[row + 5] != 0 && tape[row + 5] < 2147483648u32 {
                 tape[row + 5] = assigned[tape[row + 5]];
             }
         }
         row = row + 7;
     }
-    if x86 && v3_opts && !debug_tape_preserved(tape) && vector_regs < reg_limit {
-        let free_n = reg_limit - vector_regs;
-        let fend_buf: Array<U32> = [];
-        let fend = &fend_buf;
-        var fi = 0u32;
-        while fi < free_n { fend.push(0); fi = fi + 1; }
-        var promoted = false;
+    if x86 && v3_opts && !debug_tape_preserved(tape) {
         row = 7;
         while row < tape.length {
             let op = tape[row];
@@ -887,10 +902,23 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
                         li = li + 2;
                     }
                     if !x86_span_crosses_call(calls, row, stop) {
-                        var k = 0u32;
-                        while k < free_n && fend[k] > row { k = k + 1; }
-                        if k < free_n {
-                            let new_h = 2147483648u32 | (base + vector_regs + k);
+                        var chosen_p = reg_limit;
+                        var yr_p = 0u32;
+                        while yr_p < reg_limit {
+                            var conf_p = false;
+                            var yi_p = 0u32;
+                            while yi_p < yints.length {
+                                if yints[yi_p] == yr_p && !(yints[yi_p + 2] < row || stop < yints[yi_p + 1]) {
+                                    conf_p = true;
+                                    break;
+                                }
+                                yi_p = yi_p + 3;
+                            }
+                            if !conf_p { chosen_p = yr_p; break; }
+                            yr_p = yr_p + 1;
+                        }
+                        if chosen_p < reg_limit {
+                            let new_h = 2147483648u32 | (base + chosen_p);
                             tape[row + 5] = new_h;
                             var cr = row + 7;
                             while cr <= stop && cr < tape.length {
@@ -899,15 +927,16 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
                                 }
                                 cr = cr + 7;
                             }
-                            fend[k] = stop;
-                            promoted = true;
+                            yints.push(chosen_p);
+                            yints.push(row);
+                            yints.push(stop);
+                            assigned.push(new_h);
                         }
                     }
                 }
             }
             row = row + 7;
         }
-        if promoted { assigned.push(2147483648u32 | base); }
     }
     extent
 }
@@ -1659,7 +1688,7 @@ fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32, rot_ho
         let dhome = tape[row + 5];
         let dreg = if dhome >= 2147483648u32 && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
         x86_vex_vec_sqrt_pd(code, wide_vector_type(shape), dreg, sreg);
-        return if dreg != 0 { 1u32 } else { 0u32 };
+        return if dhome >= 2147483648u32 && tape[row + 3] != 0 { 1u32 } else { 0u32 };
     }
     if v3 && op == OP_VEC_PERM4 {
         let imm = tape[row + 2];
