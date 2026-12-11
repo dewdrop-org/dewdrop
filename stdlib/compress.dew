@@ -1,0 +1,790 @@
+// Pure-Dew RFC 1951 DEFLATE, RFC 1950 zlib, RFC 1952 gzip, and Adler-32.
+// Standalone, zero-libc; works identically on native targets and WebAssembly.
+
+extern "rt" {
+    fn cmp_rt_truncate(buf: Ref<Array<U8>>, new_len: U32) -> U32 = "ds_bytes_truncate"
+}
+
+// ============================================================================
+// Adler-32 (RFC 1950) & internal CRC-32 (RFC 1952)
+// ============================================================================
+
+pub fn adler32_update(state: U32, data: Ref<Array<U8>>) -> U32 {
+    var s1 = state & 65535u32;
+    var s2 = (state >> 16u32) & 65535u32;
+    var i = 0u32;
+    while i < data.length {
+        s1 = s1 + u32_from_u8(data[i]);
+        if s1 >= 65521u32 { s1 = s1 - 65521u32; }
+        s2 = s2 + s1;
+        if s2 >= 65521u32 { s2 = s2 - 65521u32; }
+        i = i + 1u32;
+    }
+    (s2 << 16u32) | s1
+}
+
+pub fn adler32(data: Ref<Array<U8>>) -> U32 {
+    adler32_update(1u32, data)
+}
+
+fn cmp_crc32(data: Ref<Array<U8>>, start: U32, end: U32) -> U32 {
+    var crc = 0xffffffffu32;
+    var i = start;
+    while i < end {
+        crc = crc ^ u32_from_u8(data[i]);
+        var b = 0u32;
+        while b < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb88320u32;
+            } else {
+                crc = crc >> 1u32;
+            }
+            b = b + 1u32;
+        }
+        i = i + 1u32;
+    }
+    crc ^ 0xffffffffu32
+}
+
+// ============================================================================
+// RFC 1951 DEFLATE Inflate (stored, fixed Huffman, and dynamic Huffman)
+// ============================================================================
+// Bit reader state (Array<U32>, 4 words): [byte_pos, end_pos, bit_buf, bit_cnt]
+
+fn inf_bits(src: Ref<Array<U8>>, bs: Ref<Array<U32>>, need: U32) -> I32 {
+    var buf = bs[2u32];
+    var cnt = bs[3u32];
+    var pos = bs[0u32];
+    let end = bs[1u32];
+    while cnt < need {
+        if pos >= end { return -1; }
+        buf = buf | (u32_from_u8(src[pos]) << cnt);
+        pos = pos + 1u32;
+        cnt = cnt + 8u32;
+    }
+    let val = buf & ((1u32 << need) - 1u32);
+    bs[0u32] = pos;
+    bs[2u32] = buf >> need;
+    bs[3u32] = cnt - need;
+    reinterpret::<I32>(val)
+}
+
+fn inf_align_byte(bs: Ref<Array<U32>>) -> Unit {
+    let drop = bs[3u32] & 7u32;
+    if drop > 0u32 {
+        bs[2u32] = bs[2u32] >> drop;
+        bs[3u32] = bs[3u32] - drop;
+    }
+}
+
+fn inf_read_byte_aligned(src: Ref<Array<U8>>, bs: Ref<Array<U32>>) -> I32 {
+    if bs[3u32] >= 8u32 {
+        let v = bs[2u32] & 255u32;
+        bs[2u32] = bs[2u32] >> 8u32;
+        bs[3u32] = bs[3u32] - 8u32;
+        return reinterpret::<I32>(v);
+    }
+    if bs[0u32] >= bs[1u32] { return -1; }
+    let v = u32_from_u8(src[bs[0u32]]);
+    bs[0u32] = bs[0u32] + 1u32;
+    reinterpret::<I32>(v)
+}
+
+// Canonical Huffman table construction (puff.c algorithm).
+// counts: length 16 (counts[1..15]); symbols: length n_syms.
+// Returns true if valid (not oversubscribed).
+fn inf_build_huff(
+    lengths: Ref<Array<U32>>,
+    len_off: U32,
+    n: U32,
+    counts: Ref<Array<U32>>,
+    symbols: Ref<Array<U32>>,
+) -> Bool {
+    var i = 0u32;
+    while i < 16u32 {
+        if i < counts.length { counts[i] = 0u32; } else { counts.push(0u32); }
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < n {
+        let l = lengths[len_off + i];
+        if l > 15u32 { return false; }
+        counts[l] = counts[l] + 1u32;
+        i = i + 1u32;
+    }
+    if counts[0u32] == n { return true; }
+
+    var left = 1i32;
+    i = 1u32;
+    while i <= 15u32 {
+        left = left << 1;
+        left = left - reinterpret::<I32>(counts[i]);
+        if left < 0 { return false; } // oversubscribed
+        i = i + 1u32;
+    }
+
+    let offs: Array<U32> = [];
+    i = 0u32;
+    while i < 16u32 { offs.push(0u32); i = i + 1u32; }
+    i = 1u32;
+    while i < 15u32 {
+        offs[i + 1u32] = offs[i] + counts[i];
+        i = i + 1u32;
+    }
+    while symbols.length < n { symbols.push(0u32); }
+    i = 0u32;
+    while i < n {
+        let l = lengths[len_off + i];
+        if l != 0u32 {
+            symbols[offs[l]] = i;
+            offs[l] = offs[l] + 1u32;
+        }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn inf_decode_sym(
+    src: Ref<Array<U8>>,
+    bs: Ref<Array<U32>>,
+    counts: Ref<Array<U32>>,
+    symbols: Ref<Array<U32>>,
+) -> I32 {
+    var code = 0u32;
+    var first = 0u32;
+    var index = 0u32;
+    var len = 1u32;
+    while len <= 15u32 {
+        let bit = inf_bits(src, bs, 1u32);
+        if bit < 0 { return -1; }
+        code = code | reinterpret::<U32>(bit);
+        let cnt = counts[len];
+        if code >= first && code - first < cnt {
+            return reinterpret::<I32>(symbols[index + (code - first)]);
+        }
+        index = index + cnt;
+        first = (first + cnt) << 1u32;
+        code = code << 1u32;
+        len = len + 1u32;
+    }
+    -1
+}
+
+fn inf_len_base(sym: U32) -> U32 {
+    match sym {
+        257u32 => 3u32;   258u32 => 4u32;   259u32 => 5u32;   260u32 => 6u32
+        261u32 => 7u32;   262u32 => 8u32;   263u32 => 9u32;   264u32 => 10u32
+        265u32 => 11u32;  266u32 => 13u32;  267u32 => 15u32;  268u32 => 17u32
+        269u32 => 19u32;  270u32 => 23u32;  271u32 => 27u32;  272u32 => 31u32
+        273u32 => 35u32;  274u32 => 43u32;  275u32 => 51u32;  276u32 => 59u32
+        277u32 => 67u32;  278u32 => 83u32;  279u32 => 99u32;  280u32 => 115u32
+        281u32 => 131u32; 282u32 => 163u32; 283u32 => 195u32; 284u32 => 227u32
+        _ => 258u32
+    }
+}
+
+fn inf_len_extra(sym: U32) -> U32 {
+    if sym <= 264u32 || sym == 285u32 { return 0u32; }
+    (sym - 261u32) >> 2u32
+}
+
+fn inf_dist_base(sym: U32) -> U32 {
+    match sym {
+        0u32 => 1u32;     1u32 => 2u32;     2u32 => 3u32;     3u32 => 4u32
+        4u32 => 5u32;     5u32 => 7u32;     6u32 => 9u32;     7u32 => 13u32
+        8u32 => 17u32;    9u32 => 25u32;    10u32 => 33u32;   11u32 => 49u32
+        12u32 => 65u32;   13u32 => 97u32;   14u32 => 129u32;  15u32 => 193u32
+        16u32 => 257u32;  17u32 => 385u32;  18u32 => 513u32;  19u32 => 769u32
+        20u32 => 1025u32; 21u32 => 1537u32; 22u32 => 2049u32; 23u32 => 3073u32
+        24u32 => 4097u32; 25u32 => 6145u32; 26u32 => 8193u32; 27u32 => 12289u32
+        28u32 => 16385u32
+        _ => 24577u32
+    }
+}
+
+fn inf_dist_extra(sym: U32) -> U32 {
+    if sym <= 3u32 { return 0u32; }
+    (sym - 2u32) >> 1u32
+}
+
+fn inf_clen_order(i: U32) -> U32 {
+    match i {
+        0u32 => 16u32;  1u32 => 17u32;  2u32 => 18u32;  3u32 => 0u32
+        4u32 => 8u32;   5u32 => 7u32;   6u32 => 9u32;   7u32 => 6u32
+        8u32 => 10u32;  9u32 => 5u32;   10u32 => 11u32; 11u32 => 4u32
+        12u32 => 12u32; 13u32 => 3u32;  14u32 => 13u32; 15u32 => 2u32
+        16u32 => 14u32; 17u32 => 1u32
+        _ => 15u32
+    }
+}
+
+fn inf_decode_huff_block(
+    src: Ref<Array<U8>>,
+    bs: Ref<Array<U32>>,
+    tables: Ref<Array<U32>>, // packed: [0..16]=ll_cnt, [16..304]=ll_sym, [304..320]=d_cnt, [320..352]=d_sym
+    out: Ref<Array<U8>>,
+    base_and_max: U64,       // u32_pair(base_out_len, max_out)
+) -> Bool {
+    let base_out = u32_low(base_and_max);
+    let max_out = u32_high(base_and_max);
+    let ll_cnt: Array<U32> = [];
+    let ll_sym: Array<U32> = [];
+    let d_cnt: Array<U32> = [];
+    let d_sym: Array<U32> = [];
+    var i = 0u32;
+    while i < 16u32 { ll_cnt.push(tables[i]); d_cnt.push(tables[304u32 + i]); i = i + 1u32; }
+    i = 0u32;
+    while i < 288u32 { ll_sym.push(tables[16u32 + i]); i = i + 1u32; }
+    i = 0u32;
+    while i < 32u32 { d_sym.push(tables[320u32 + i]); i = i + 1u32; }
+
+    while true {
+        let sym_i = inf_decode_sym(src, bs, &ll_cnt, &ll_sym);
+        if sym_i < 0 { return false; }
+        let sym = reinterpret::<U32>(sym_i);
+        if sym < 256u32 {
+            if out.length - base_out >= max_out { return false; }
+            out.push(u8_from_u32_trunc(sym));
+        } else if sym == 256u32 {
+            return true;
+        } else {
+            if sym > 285u32 { return false; }
+            let extra_l = inf_len_extra(sym);
+            let le_v = if extra_l > 0u32 { inf_bits(src, bs, extra_l) } else { 0 };
+            if le_v < 0 { return false; }
+            let match_len = inf_len_base(sym) + reinterpret::<U32>(le_v);
+
+            let dsym_i = inf_decode_sym(src, bs, &d_cnt, &d_sym);
+            if dsym_i < 0 { return false; }
+            let dsym = reinterpret::<U32>(dsym_i);
+            if dsym > 29u32 { return false; }
+            let extra_d = inf_dist_extra(dsym);
+            let de_v = if extra_d > 0u32 { inf_bits(src, bs, extra_d) } else { 0 };
+            if de_v < 0 { return false; }
+            let dist = inf_dist_base(dsym) + reinterpret::<U32>(de_v);
+
+            let produced = out.length - base_out;
+            if dist == 0u32 || dist > produced { return false; }
+            if produced + match_len > max_out { return false; }
+
+            var k = 0u32;
+            while k < match_len {
+                let b = out[out.length - dist];
+                out.push(b);
+                k = k + 1u32;
+            }
+        }
+    }
+    false
+}
+
+fn inf_pack_tables(
+    ll_cnt: Ref<Array<U32>>,
+    ll_sym: Ref<Array<U32>>,
+    d_cnt: Ref<Array<U32>>,
+    d_sym: Ref<Array<U32>>,
+    tables: Ref<Array<U32>>,
+) -> Unit {
+    while tables.length < 352u32 { tables.push(0u32); }
+    var i = 0u32;
+    while i < 16u32 { tables[i] = ll_cnt[i]; tables[304u32 + i] = d_cnt[i]; i = i + 1u32; }
+    i = 0u32;
+    while i < 288u32 { tables[16u32 + i] = if i < ll_sym.length { ll_sym[i] } else { 0u32 }; i = i + 1u32; }
+    i = 0u32;
+    while i < 32u32 { tables[320u32 + i] = if i < d_sym.length { d_sym[i] } else { 0u32 }; i = i + 1u32; }
+}
+
+fn inf_inflate_range(
+    src: Ref<Array<U8>>,
+    start: U32,
+    end: U32,
+    out: Ref<Array<U8>>,
+    max_out: U32,
+    out_end_pos: Ref<Array<U32>>,
+) -> Bool {
+    let saved = out.length;
+    let bs: Array<U32> = [start, end, 0u32, 0u32];
+    let tables: Array<U32> = [];
+    let ll_cnt: Array<U32> = [];
+    let ll_sym: Array<U32> = [];
+    let d_cnt: Array<U32> = [];
+    let d_sym: Array<U32> = [];
+
+    var bfinal = 0;
+    while bfinal == 0 {
+        bfinal = inf_bits(src, &bs, 1u32);
+        let btype = inf_bits(src, &bs, 2u32);
+        if bfinal < 0 || btype < 0 {
+            let _ = cmp_rt_truncate(out, saved);
+            return false;
+        }
+        if btype == 0 {
+            // Stored block
+            inf_align_byte(&bs);
+            let l0 = inf_read_byte_aligned(src, &bs);
+            let l1 = inf_read_byte_aligned(src, &bs);
+            let n0 = inf_read_byte_aligned(src, &bs);
+            let n1 = inf_read_byte_aligned(src, &bs);
+            if l0 < 0 || l1 < 0 || n0 < 0 || n1 < 0 {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+            let blen = reinterpret::<U32>(l0) | (reinterpret::<U32>(l1) << 8u32);
+            let nlen = reinterpret::<U32>(n0) | (reinterpret::<U32>(n1) << 8u32);
+            if (blen ^ nlen) != 65535u32 {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+            if (out.length - saved) + blen > max_out {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+            var k = 0u32;
+            while k < blen {
+                let bv = inf_read_byte_aligned(src, &bs);
+                if bv < 0 {
+                    let _ = cmp_rt_truncate(out, saved);
+                    return false;
+                }
+                out.push(u8_from_u32_trunc(reinterpret::<U32>(bv)));
+                k = k + 1u32;
+            }
+        } else if btype == 1 {
+            // Fixed Huffman
+            let lens: Array<U32> = [];
+            var i = 0u32;
+            while i < 144u32 { lens.push(8u32); i = i + 1u32; }
+            while i < 256u32 { lens.push(9u32); i = i + 1u32; }
+            while i < 280u32 { lens.push(7u32); i = i + 1u32; }
+            while i < 288u32 { lens.push(8u32); i = i + 1u32; }
+            let dlens: Array<U32> = [];
+            i = 0u32;
+            while i < 32u32 { dlens.push(5u32); i = i + 1u32; }
+            if !inf_build_huff(&lens, 0u32, 288u32, &ll_cnt, &ll_sym) ||
+                !inf_build_huff(&dlens, 0u32, 32u32, &d_cnt, &d_sym) {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+            inf_pack_tables(&ll_cnt, &ll_sym, &d_cnt, &d_sym, &tables);
+            if !inf_decode_huff_block(src, &bs, &tables, out, u32_pair(saved, max_out)) {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+        } else if btype == 2 {
+            // Dynamic Huffman
+            let hlit_i = inf_bits(src, &bs, 5u32);
+            let hdist_i = inf_bits(src, &bs, 5u32);
+            let hclen_i = inf_bits(src, &bs, 4u32);
+            if hlit_i < 0 || hdist_i < 0 || hclen_i < 0 {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+            let nlen = reinterpret::<U32>(hlit_i) + 257u32;
+            let ndist = reinterpret::<U32>(hdist_i) + 1u32;
+            let ncode = reinterpret::<U32>(hclen_i) + 4u32;
+            if nlen > 286u32 || ndist > 30u32 {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+
+            let clens: Array<U32> = [];
+            var i = 0u32;
+            while i < 19u32 { clens.push(0u32); i = i + 1u32; }
+            i = 0u32;
+            while i < ncode {
+                let v = inf_bits(src, &bs, 3u32);
+                if v < 0 { let _ = cmp_rt_truncate(out, saved); return false; }
+                clens[inf_clen_order(i)] = reinterpret::<U32>(v);
+                i = i + 1u32;
+            }
+            let c_cnt: Array<U32> = [];
+            let c_sym: Array<U32> = [];
+            if !inf_build_huff(&clens, 0u32, 19u32, &c_cnt, &c_sym) {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+
+            let total_codes = nlen + ndist;
+            let lengths: Array<U32> = [];
+            while lengths.length < total_codes {
+                let sym_i = inf_decode_sym(src, &bs, &c_cnt, &c_sym);
+                if sym_i < 0 { let _ = cmp_rt_truncate(out, saved); return false; }
+                let sym = reinterpret::<U32>(sym_i);
+                if sym < 16u32 {
+                    lengths.push(sym);
+                } else {
+                    var rep_val = 0u32;
+                    var rep_cnt = 0u32;
+                    if sym == 16u32 {
+                        if lengths.length == 0u32 { let _ = cmp_rt_truncate(out, saved); return false; }
+                        rep_val = lengths[lengths.length - 1u32];
+                        let eb = inf_bits(src, &bs, 2u32);
+                        if eb < 0 { let _ = cmp_rt_truncate(out, saved); return false; }
+                        rep_cnt = 3u32 + reinterpret::<U32>(eb);
+                    } else if sym == 17u32 {
+                        let eb = inf_bits(src, &bs, 3u32);
+                        if eb < 0 { let _ = cmp_rt_truncate(out, saved); return false; }
+                        rep_cnt = 3u32 + reinterpret::<U32>(eb);
+                    } else {
+                        let eb = inf_bits(src, &bs, 7u32);
+                        if eb < 0 { let _ = cmp_rt_truncate(out, saved); return false; }
+                        rep_cnt = 11u32 + reinterpret::<U32>(eb);
+                    }
+                    if lengths.length + rep_cnt > total_codes {
+                        let _ = cmp_rt_truncate(out, saved);
+                        return false;
+                    }
+                    var r = 0u32;
+                    while r < rep_cnt { lengths.push(rep_val); r = r + 1u32; }
+                }
+            }
+            if lengths[256u32] == 0u32 {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+            if !inf_build_huff(&lengths, 0u32, nlen, &ll_cnt, &ll_sym) ||
+                !inf_build_huff(&lengths, nlen, ndist, &d_cnt, &d_sym) {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+            inf_pack_tables(&ll_cnt, &ll_sym, &d_cnt, &d_sym, &tables);
+            if !inf_decode_huff_block(src, &bs, &tables, out, u32_pair(saved, max_out)) {
+                let _ = cmp_rt_truncate(out, saved);
+                return false;
+            }
+        } else {
+            let _ = cmp_rt_truncate(out, saved);
+            return false;
+        }
+    }
+
+    inf_align_byte(&bs);
+    // Rewind unread whole bytes sitting in the bit buffer.
+    let buffered_bytes = bs[3u32] >> 3u32;
+    let final_pos = bs[0u32] - buffered_bytes;
+    if out_end_pos.length > 0u32 { out_end_pos[0u32] = final_pos; } else { out_end_pos.push(final_pos); }
+    true
+}
+
+// Decompresses raw RFC 1951 DEFLATE stream into out (capped at max_out bytes).
+// Rolls back out on error.
+pub fn deflate_decompress(src: Ref<Array<U8>>, out: Ref<Array<U8>>, max_out: U32) -> Bool {
+    let end_pos: Array<U32> = [0u32];
+    inf_inflate_range(src, 0u32, src.length, out, max_out, &end_pos)
+}
+
+// ============================================================================
+// RFC 1951 DEFLATE Compress (LZ77 hash-chain + fixed Huffman, stored fallback)
+// ============================================================================
+// Bit writer state (Array<U32>, 2 words): [bit_buf, bit_cnt]
+
+fn def_put_bits(bw: Ref<Array<U32>>, out: Ref<Array<U8>>, bits: U32, count: U32) -> Unit {
+    var buf = bw[0u32] | (bits << bw[1u32]);
+    var cnt = bw[1u32] + count;
+    while cnt >= 8u32 {
+        out.push(u8_from_u32_trunc(buf & 255u32));
+        buf = buf >> 8u32;
+        cnt = cnt - 8u32;
+    }
+    bw[0u32] = buf;
+    bw[1u32] = cnt;
+}
+
+fn def_flush_bits(bw: Ref<Array<U32>>, out: Ref<Array<U8>>) -> Unit {
+    if bw[1u32] > 0u32 {
+        out.push(u8_from_u32_trunc(bw[0u32] & 255u32));
+        bw[0u32] = 0u32;
+        bw[1u32] = 0u32;
+    }
+}
+
+fn def_rev_bits(code: U32, len: U32) -> U32 {
+    var c = code;
+    var r = 0u32;
+    var i = 0u32;
+    while i < len {
+        r = (r << 1u32) | (c & 1u32);
+        c = c >> 1u32;
+        i = i + 1u32;
+    }
+    r
+}
+
+fn def_emit_fixed_litlen(bw: Ref<Array<U32>>, out: Ref<Array<U8>>, sym: U32) -> Unit {
+    if sym <= 143u32 {
+        def_put_bits(bw, out, def_rev_bits(48u32 + sym, 8u32), 8u32);
+    } else if sym <= 255u32 {
+        def_put_bits(bw, out, def_rev_bits(400u32 + (sym - 144u32), 9u32), 9u32);
+    } else if sym <= 279u32 {
+        def_put_bits(bw, out, def_rev_bits(sym - 256u32, 7u32), 7u32);
+    } else {
+        def_put_bits(bw, out, def_rev_bits(192u32 + (sym - 280u32), 8u32), 8u32);
+    }
+}
+
+fn def_emit_match(bw: Ref<Array<U32>>, out: Ref<Array<U8>>, match_len: U32, dist: U32) -> Unit {
+    // Length symbol 257..285
+    var lsym = 257u32;
+    if match_len == 258u32 {
+        lsym = 285u32;
+    } else {
+        while lsym < 284u32 && inf_len_base(lsym + 1u32) <= match_len {
+            lsym = lsym + 1u32;
+        }
+    }
+    def_emit_fixed_litlen(bw, out, lsym);
+    let lextra = inf_len_extra(lsym);
+    if lextra > 0u32 {
+        def_put_bits(bw, out, match_len - inf_len_base(lsym), lextra);
+    }
+
+    // Distance symbol 0..29 (5-bit fixed Huffman code, MSB-first reversed)
+    var dsym = 0u32;
+    while dsym < 29u32 && inf_dist_base(dsym + 1u32) <= dist {
+        dsym = dsym + 1u32;
+    }
+    def_put_bits(bw, out, def_rev_bits(dsym, 5u32), 5u32);
+    let dextra = inf_dist_extra(dsym);
+    if dextra > 0u32 {
+        def_put_bits(bw, out, dist - inf_dist_base(dsym), dextra);
+    }
+}
+
+fn def_hash3(src: Ref<Array<U8>>, pos: U32) -> U32 {
+    let v = (u32_from_u8(src[pos]) << 16u32) |
+        (u32_from_u8(src[pos + 1u32]) << 8u32) |
+        u32_from_u8(src[pos + 2u32]);
+    ((v * 2654435761u32) >> 20u32) & 4095u32
+}
+
+fn def_write_stored(src: Ref<Array<U8>>, out: Ref<Array<U8>>) -> U32 {
+    if src.length == 0u32 {
+        out.push(1u8); // BFINAL=1, BTYPE=00
+        out.push(0u8); out.push(0u8); out.push(255u8); out.push(255u8);
+        return out.length;
+    }
+    var pos = 0u32;
+    while pos < src.length {
+        let rem = src.length - pos;
+        let chunk = if rem > 65535u32 { 65535u32 } else { rem };
+        let is_last = pos + chunk == src.length;
+        out.push(if is_last { 1u8 } else { 0u8 });
+        out.push(u8_from_u32_trunc(chunk & 255u32));
+        out.push(u8_from_u32_trunc((chunk >> 8u32) & 255u32));
+        let nchunk = chunk ^ 65535u32;
+        out.push(u8_from_u32_trunc(nchunk & 255u32));
+        out.push(u8_from_u32_trunc((nchunk >> 8u32) & 255u32));
+        var i = 0u32;
+        while i < chunk { out.push(src[pos + i]); i = i + 1u32; }
+        pos = pos + chunk;
+    }
+    out.length
+}
+
+// Compresses src into raw RFC 1951 DEFLATE stream appended to out.
+pub fn deflate_compress(src: Ref<Array<U8>>, out: Ref<Array<U8>>) -> U32 {
+    let saved = out.length;
+    if src.length == 0u32 {
+        out.push(3u8); // BFINAL=1, BTYPE=01 (fixed), EOB (7 zeros) -> 0x03, 0x00
+        out.push(0u8);
+        return out.length;
+    }
+
+    let head: Array<U32> = [];
+    let prev: Array<U32> = [];
+    var i = 0u32;
+    while i < 4096u32 { head.push(4294967295u32); i = i + 1u32; }
+    i = 0u32;
+    while i < 32768u32 { prev.push(4294967295u32); i = i + 1u32; }
+
+    let bw: Array<U32> = [0u32, 0u32];
+    def_put_bits(&bw, out, 3u32, 3u32); // BFINAL=1, BTYPE=01 (fixed Huffman)
+
+    var pos = 0u32;
+    while pos < src.length {
+        var best_len = 0u32;
+        var best_dist = 0u32;
+        if pos + 2u32 < src.length {
+            let h = def_hash3(src, pos);
+            var cand = head[h];
+            prev[pos & 32767u32] = cand;
+            head[h] = pos;
+            var steps = 0u32;
+            while cand != 4294967295u32 && steps < 16u32 {
+                let dist = pos - cand;
+                if dist == 0u32 || dist > 32768u32 { break; }
+                let max_l = if src.length - pos < 258u32 { src.length - pos } else { 258u32 };
+                var ml = 0u32;
+                while ml < max_l && src[cand + ml] == src[pos + ml] {
+                    ml = ml + 1u32;
+                }
+                if ml >= 3u32 && ml > best_len {
+                    best_len = ml;
+                    best_dist = dist;
+                    if best_len == 258u32 { break; }
+                }
+                cand = prev[cand & 32767u32];
+                steps = steps + 1u32;
+            }
+        }
+        if best_len >= 3u32 {
+            def_emit_match(&bw, out, best_len, best_dist);
+            var advance = 1u32;
+            while advance < best_len {
+                let np = pos + advance;
+                if np + 2u32 < src.length {
+                    let h2 = def_hash3(src, np);
+                    prev[np & 32767u32] = head[h2];
+                    head[h2] = np;
+                }
+                advance = advance + 1u32;
+            }
+            pos = pos + best_len;
+        } else {
+            def_emit_fixed_litlen(&bw, out, u32_from_u8(src[pos]));
+            pos = pos + 1u32;
+        }
+    }
+    def_emit_fixed_litlen(&bw, out, 256u32); // EOB
+    def_flush_bits(&bw, out);
+
+    // If fixed-Huffman expanded incompressible data beyond stored overhead, emit stored blocks.
+    let compressed_len = out.length - saved;
+    let stored_est = src.length + ((src.length / 65535u32) + 1u32) * 5u32;
+    if compressed_len > stored_est {
+        let _ = cmp_rt_truncate(out, saved);
+        return def_write_stored(src, out);
+    }
+    out.length
+}
+
+// ============================================================================
+// RFC 1950 zlib & RFC 1952 gzip wrappers
+// ============================================================================
+
+pub fn zlib_compress(src: Ref<Array<U8>>, out: Ref<Array<U8>>) -> U32 {
+    out.push(0x78u8); // CM=8 (DEFLATE), CINFO=7 (32K window)
+    out.push(0x9cu8); // FCHECK passes: (0x78*256 + 0x9c) % 31 == 0
+    let _ = deflate_compress(src, out);
+    let chk = adler32(src);
+    out.push(u8_from_u32_trunc((chk >> 24u32) & 255u32));
+    out.push(u8_from_u32_trunc((chk >> 16u32) & 255u32));
+    out.push(u8_from_u32_trunc((chk >> 8u32) & 255u32));
+    out.push(u8_from_u32_trunc(chk & 255u32));
+    out.length
+}
+
+pub fn zlib_decompress(src: Ref<Array<U8>>, out: Ref<Array<U8>>, max_out: U32) -> Bool {
+    if src.length < 6u32 { return false; }
+    let cmf = u32_from_u8(src[0u32]);
+    let flg = u32_from_u8(src[1u32]);
+    if (cmf & 15u32) != 8u32 || (cmf >> 4u32) > 7u32 { return false; }
+    if ((cmf << 8u32) | flg) % 31u32 != 0u32 { return false; }
+    if (flg & 32u32) != 0u32 { return false; } // FDICT unsupported
+
+    let saved = out.length;
+    let end_pos: Array<U32> = [0u32];
+    if !inf_inflate_range(src, 2u32, src.length - 4u32, out, max_out, &end_pos) {
+        return false;
+    }
+    let tr = end_pos[0u32];
+    if tr + 4u32 > src.length {
+        let _ = cmp_rt_truncate(out, saved);
+        return false;
+    }
+    let expect = (u32_from_u8(src[tr]) << 24u32) |
+        (u32_from_u8(src[tr + 1u32]) << 16u32) |
+        (u32_from_u8(src[tr + 2u32]) << 8u32) |
+        u32_from_u8(src[tr + 3u32]);
+    // Compute Adler-32 over newly appended output slice.
+    var s1 = 1u32;
+    var s2 = 0u32;
+    var i = saved;
+    while i < out.length {
+        s1 = s1 + u32_from_u8(out[i]);
+        if s1 >= 65521u32 { s1 = s1 - 65521u32; }
+        s2 = s2 + s1;
+        if s2 >= 65521u32 { s2 = s2 - 65521u32; }
+        i = i + 1u32;
+    }
+    let actual = (s2 << 16u32) | s1;
+    if actual != expect {
+        let _ = cmp_rt_truncate(out, saved);
+        return false;
+    }
+    true
+}
+
+pub fn gzip_compress(src: Ref<Array<U8>>, out: Ref<Array<U8>>) -> U32 {
+    // 10-byte minimal RFC 1952 header
+    out.push(0x1fu8); out.push(0x8bu8); out.push(0x08u8); out.push(0x00u8);
+    out.push(0u8); out.push(0u8); out.push(0u8); out.push(0u8);
+    out.push(0u8); out.push(255u8);
+    let _ = deflate_compress(src, out);
+    let crc = cmp_crc32(src, 0u32, src.length);
+    let isize = src.length;
+    out.push(u8_from_u32_trunc(crc & 255u32));
+    out.push(u8_from_u32_trunc((crc >> 8u32) & 255u32));
+    out.push(u8_from_u32_trunc((crc >> 16u32) & 255u32));
+    out.push(u8_from_u32_trunc((crc >> 24u32) & 255u32));
+    out.push(u8_from_u32_trunc(isize & 255u32));
+    out.push(u8_from_u32_trunc((isize >> 8u32) & 255u32));
+    out.push(u8_from_u32_trunc((isize >> 16u32) & 255u32));
+    out.push(u8_from_u32_trunc((isize >> 24u32) & 255u32));
+    out.length
+}
+
+pub fn gzip_decompress(src: Ref<Array<U8>>, out: Ref<Array<U8>>, max_out: U32) -> Bool {
+    if src.length < 18u32 { return false; }
+    if src[0u32] != 0x1fu8 || src[1u32] != 0x8bu8 || src[2u32] != 0x08u8 { return false; }
+    let flg = u32_from_u8(src[3u32]);
+    if (flg & 0xe0u32) != 0u32 { return false; } // reserved bits
+    var pos = 10u32;
+    if (flg & 4u32) != 0u32 { // FEXTRA
+        if pos + 2u32 > src.length { return false; }
+        let xlen = u32_from_u8(src[pos]) | (u32_from_u8(src[pos + 1u32]) << 8u32);
+        pos = pos + 2u32 + xlen;
+        if pos > src.length { return false; }
+    }
+    if (flg & 8u32) != 0u32 { // FNAME
+        while pos < src.length && src[pos] != 0u8 { pos = pos + 1u32; }
+        if pos >= src.length { return false; }
+        pos = pos + 1u32;
+    }
+    if (flg & 16u32) != 0u32 { // FCOMMENT
+        while pos < src.length && src[pos] != 0u8 { pos = pos + 1u32; }
+        if pos >= src.length { return false; }
+        pos = pos + 1u32;
+    }
+    if (flg & 2u32) != 0u32 { // FHCRC
+        pos = pos + 2u32;
+        if pos > src.length { return false; }
+    }
+    if pos + 8u32 > src.length { return false; }
+
+    let saved = out.length;
+    let end_pos: Array<U32> = [0u32];
+    if !inf_inflate_range(src, pos, src.length - 8u32, out, max_out, &end_pos) {
+        return false;
+    }
+    let tr = end_pos[0u32];
+    if tr + 8u32 > src.length {
+        let _ = cmp_rt_truncate(out, saved);
+        return false;
+    }
+    let expect_crc = u32_from_u8(src[tr]) |
+        (u32_from_u8(src[tr + 1u32]) << 8u32) |
+        (u32_from_u8(src[tr + 2u32]) << 16u32) |
+        (u32_from_u8(src[tr + 3u32]) << 24u32);
+    let expect_len = u32_from_u8(src[tr + 4u32]) |
+        (u32_from_u8(src[tr + 5u32]) << 8u32) |
+        (u32_from_u8(src[tr + 6u32]) << 16u32) |
+        (u32_from_u8(src[tr + 7u32]) << 24u32);
+    let actual_len = out.length - saved;
+    let actual_crc = cmp_crc32(out, saved, out.length);
+    if actual_len != expect_len || actual_crc != expect_crc {
+        let _ = cmp_rt_truncate(out, saved);
+        return false;
+    }
+    true
+}
