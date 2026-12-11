@@ -263,6 +263,24 @@ def check_cli_mode(mode_name: str, dew_cmd: list[str], base_env: dict[str, str])
         r = run([*dew_cmd, "run", str(local_names)], cwd=work, env=base_env)
         assert_ok(r, f"{mode_name}: local/field names + hex/prefixed literals")
 
+        # 10b. Type-namespaced stdlib calls auto-resolve modules with ZERO free-function references
+        ns_auto = work / "ns_auto.dew"
+        ns_auto.write_text(
+            'pub fn main() -> I32 {\n'
+            '    let xs: Array<U32> = [3u32, 1u32, 2u32];\n'
+            '    Array::reverse(&xs);\n'
+            '    let m = HashMap::new();\n'
+            '    HashMap::put(&m, 1u64, 42u64);\n'
+            '    let sq = F64::sqrt(16.0);\n'
+            '    let ok_s = String::starts_with("dewdrop", "dew");\n'
+            '    let opt: Option<U32> = Option::Some(7u32);\n'
+            '    if xs[0u32] == 2u32 && HashMap::get(&m, 1u64, 0u64) == 42u64 && sq == 4.0 && ok_s && Option::unwrap_or(opt, 0u32) == 7u32 { 0 } else { 1 }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        r = run([*dew_cmd, "run", str(ns_auto)], cwd=work, env=base_env)
+        assert_ok(r, f"{mode_name}: type-namespaced stdlib auto-resolution")
+
         # 11. `freestanding;` suppresses stdlib auto-resolution
         fs_file = work / "fs_unit.dew"
         fs_file.write_text(

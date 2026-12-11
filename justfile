@@ -144,6 +144,7 @@ check *args: self-host
         --wasm-validate {{ quote(WASM_VALIDATE) }}
     {{ quote(PYTHON) }} scripts/check_feature_flags.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
+    {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 check-stdlib: self-host
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
@@ -508,6 +509,10 @@ check-language-service: language-service dewfmt
 # Verify opaque ADT enforcement and thin single-value newtype enums.
 check-opaque-newtypes: self-host
     {{ quote(PYTHON) }} scripts/check_opaque_newtypes.py --compiler {{ quote(SELF_HOST_EXE) }}
+
+# Verify type-namespaced functions, value/ref receiver aliasing, and stdlib methods.
+check-type-namespaced-functions: self-host
+    {{ quote(PYTHON) }} scripts/check_type_namespaced_functions.py --compiler {{ quote(SELF_HOST_EXE) }}
 
 # Verify native memory primitives, layouts, atomics, kernel profile, and allocators.
 check-native-memory: self-host

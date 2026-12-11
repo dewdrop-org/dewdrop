@@ -1323,6 +1323,109 @@ async function testGeneralArraysAndMultiArrayStructs() {
   }
 }
 
+async function testTypeNamespacedFunctionsLsp() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-nsfn-'));
+  const filePath = path.join(tmpDir, 'nsfn.dew');
+  const fileUri = pathToFileURL(filePath).href;
+  const src = [
+    'struct Point {',
+    '    x: U32',
+    '    y: U32',
+    '}',
+    '',
+    'pub fn Point::new(x: U32, y: U32) -> Point {',
+    '    Point::{ x: x; y: y }',
+    '}',
+    '',
+    'pub fn Point::sum(p: Point) -> U32 {',
+    '    p.x + p.y',
+    '}',
+    '',
+    'fn Array::add<t>(val: Ref<Array<t>>, a: t) -> U32 {',
+    '    val.push(a)',
+    '}',
+    '',
+    'pub fn main() -> I32 {',
+    '    let p = Point::new(20u32, 22u32);',
+    '    let s = p.sum();',
+    '    let xs: Array<U32> = [1u32];',
+    '    let n = Array::add(&xs, 2u32);',
+    '    let m = xs.add(3u32);',
+    '    if s == 42u32 && n == 2u32 && m == 3u32 { 0 } else { 1 }',
+    '}',
+    '',
+  ].join('\n');
+  fs.writeFileSync(filePath, src, 'utf8');
+
+  const child = spawn(process.execPath, [SERVER_PATH], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, DEW_LANGUAGE_SERVICE: MODULE_PATH },
+  });
+  const client = new LspTestClient(child);
+  try {
+    await client.request('initialize', {
+      processId: process.pid,
+      rootUri: pathToFileURL(tmpDir).href,
+      capabilities: {},
+    });
+    client.notify('initialized', {});
+    client.notify('textDocument/didOpen', {
+      textDocument: { uri: fileUri, languageId: 'dew', version: 1, text: src },
+    });
+    const diags = await client.waitForDiagnostics(fileUri);
+    assert.deepEqual(diags, [], `Expected 0 diagnostics for type-namespaced functions, got ${JSON.stringify(diags)}`);
+
+    // Go-to-definition on `Point::new` (line 18, `new` starts at col 19)
+    const defNew = await client.request('textDocument/definition', {
+      textDocument: { uri: fileUri },
+      position: { line: 18, character: 20 },
+    });
+    assert.ok(defNew && defNew.range.start.line === 5, `Expected def of Point::new on line 5, got ${JSON.stringify(defNew)}`);
+
+    // Go-to-definition on `p.sum()` (line 19, `sum` starts at col 14)
+    const defSum = await client.request('textDocument/definition', {
+      textDocument: { uri: fileUri },
+      position: { line: 19, character: 15 },
+    });
+    assert.ok(defSum && defSum.range.start.line === 9, `Expected def of Point::sum on line 9, got ${JSON.stringify(defSum)}`);
+
+    // Hover on `Array::add` (line 21, `add` starts at col 19)
+    const hoverAdd = await client.request('textDocument/hover', {
+      textDocument: { uri: fileUri },
+      position: { line: 21, character: 20 },
+    });
+    assert.ok(hoverAdd && hoverAdd.contents.value.includes('add'), `Expected hover on Array::add, got ${JSON.stringify(hoverAdd)}`);
+
+    // Go-to-definition on `xs.add(3u32)` (line 22, `add` starts at col 15)
+    const defDotAdd = await client.request('textDocument/definition', {
+      textDocument: { uri: fileUri },
+      position: { line: 22, character: 16 },
+    });
+    assert.ok(defDotAdd && defDotAdd.range.start.line === 13, `Expected def of xs.add on line 13, got ${JSON.stringify(defDotAdd)}`);
+
+    // Qualified completion after `Point::` (line 18, col 19) and `Array::` (line 21, col 19)
+    const compNs = await client.request('textDocument/completion', {
+      textDocument: { uri: fileUri },
+      position: { line: 18, character: 19 },
+    });
+    const nsLabels = new Set(compNs.map((c) => c.label));
+    assert.ok(nsLabels.has('new') && nsLabels.has('sum'), `Expected Point::new and Point::sum in completion, got ${[...nsLabels]}`);
+
+    const compArrNs = await client.request('textDocument/completion', {
+      textDocument: { uri: fileUri },
+      position: { line: 21, character: 19 },
+    });
+    const arrNsLabels = new Set(compArrNs.map((c) => c.label));
+    assert.ok(arrNsLabels.has('add'), `Expected Array::add in completion, got ${[...arrNsLabels]}`);
+
+    await client.request('shutdown');
+    client.notify('exit');
+  } finally {
+    child.kill();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
@@ -1332,6 +1435,7 @@ async function main() {
   await testDewdropWasmCompiler();
   await testStdlibAutoResolutionLsp();
   await testGeneralArraysAndMultiArrayStructs();
+  await testTypeNamespacedFunctionsLsp();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 
