@@ -346,6 +346,8 @@ fn native_edge(code: Words, tape: Words, row: U32, fixups: Words) -> U32 {
     0
 }
 const FIXUP_KIND_CALL: U32 = 0
+const FIXUP_KIND_CONST64_LO: U32 = 10
+const FIXUP_KIND_CONST64_HI: U32 = 11
 const FIXUP_KIND_RESOLVED: U32 = 99
 
 fn bw_emit_fused_bool_branch(bcode: Words, aux_ins: Words, fixups: Words, bw_rows: Words, tape: Words, meta: Words) -> Unit {
@@ -413,7 +415,7 @@ fn native_branch(code: Words, tape: Words, row: U32, fixups: Words, prior: U32) 
         let wide = op >= 99;
         let pred = op - (if wide { 97u32 } else { 91u32 });
         let exchange = pred == 2 || pred == 4;
-        x86_fp_compare_operands(code, tape, left, right, exchange, wide);
+        x86_fp_compare_operands_pool(code, fixups, tape, left, right, (if exchange { 1u32 } else { 0u32 }) | (if wide { 2u32 } else { 0u32 }));
         condition = if pred < 4 { 135u32 } else { 131u32 };
     } else {
         native_read_forwarded(code, tape, predicate, native_ret(code), prior);
@@ -892,8 +894,13 @@ fn native_guard(code: Words, tape: Words, row: U32, fixups: Words, flags: U64, d
         native_compare(code, false);
         condition = 130; // jb
     } else if op == 41 {
-        native_immediate(code, native_rhs(code), div_min_bits(tape[left + 6]), wide);
-        native_compare(code, wide);
+        if !arm_target(code) && !rv_target(code) {
+            let _ = x86_immediate(code, X86_REG_RDX, div_min_bits(tape[left + 6]), wide);
+            let _ = x86_alu_rr(code, 70, wide, X86_REG_RAX, X86_REG_RDX);
+        } else {
+            native_immediate(code, native_rhs(code), div_min_bits(tape[left + 6]), wide);
+            native_compare(code, wide);
+        }
         other = native_jump(code, 133);
         native_read(code, tape, tape[row + 2], ret);
         native_compare_minus_one(code, wide);
@@ -918,7 +925,9 @@ fn native_guard_failure(code: Words, fixups: Words, flags: U64, reason: U32) -> 
     native_trap_op(code)
 }
 
-fn native_primitive(code: Words, tape: Words, row: U32, fixups: Words, module: Words, prior: U32) -> U32 {
+fn native_primitive(code: Words, tape: Words, row: U32, fixups: Words, module: Words, prior_in: U32) -> U32 {
+    let allow_pool = (prior_in & U32_SIGN_BIT) == 0;
+    let prior = prior_in & U32_LOW31_MASK;
     var op = tape[row];
     let ret = native_ret(code);
     let rhs = native_rhs(code);
@@ -1008,7 +1017,7 @@ fn native_primitive(code: Words, tape: Words, row: U32, fixups: Words, module: W
             }
             let predicate = op - (if wide { 97u32 } else { 91u32 });
             let exchange = predicate == 2 || predicate == 4;
-            x86_fp_compare_operands(code, tape, left, right, exchange, wide);
+            x86_fp_compare_operands_pool(code, fixups, tape, left, right, (if exchange { 1u32 } else { 0u32 }) | (if wide { 2u32 } else { 0u32 }) | (if allow_pool { 0u32 } else { 4u32 }));
             return x86_float_compare_setcc(code, predicate);
         }
         if native_commutative(op) && native_forwarded(tape, right) {
@@ -1019,15 +1028,23 @@ fn native_primitive(code: Words, tape: Words, row: U32, fixups: Words, module: W
             if !x86_float_in_xmm0(tape, right) { x86_fp_move(code, 0, 0, true, wide); }
             let lxmm = x86_xmm_home(tape, left);
             if lxmm != 0 { return x86_vex_fp_math_reg(code, operation, wide, 0, lxmm - 1, 0); }
-            x86_fp_read(code, tape, left, 1);
+            if allow_pool { x86_fp_read_pool(code, fixups, tape, left, 1); }
+            else { x86_fp_read(code, tape, left, 1); }
             return x86_vex_fp_math_reg(code, operation, wide, 0, 1, 0);
         }
-        x86_fp_read(code, tape, left, 0);
+        if allow_pool { x86_fp_read_pool(code, fixups, tape, left, 0); }
+        else { x86_fp_read(code, tape, left, 0); }
         let rxmm = x86_xmm_home(tape, right);
         if rxmm != 0 { return x86_fp_math_reg(code, operation, wide, rxmm - 1); }
         let rhome = native_home_of(tape, right);
         if rhome != 0 && x86_home_reg(code, rhome - 1) == 16 { return x86_fp_math_mem(code, operation, wide, rhome - 1); }
-        x86_fp_read(code, tape, right, 1);
+        let rbits_f = if allow_pool { x86_uncached_fp_const_bits(tape, right) } else { 0u64 };
+        if rbits_f != 0 {
+            let fspec = (operation << 8) | (if wide { 2048u32 } else { 0u32 });
+            return x86_fp_math_rip(code, fixups, fspec, rbits_f);
+        }
+        if allow_pool { x86_fp_read_pool(code, fixups, tape, right, 1); }
+        else { x86_fp_read(code, tape, right, 1); }
         return x86_float_math(code, operation, wide);
     }
     if (native_commutative(op) || reverse_tape_compare(op) != 0) &&
@@ -1051,6 +1068,19 @@ fn native_primitive(code: Words, tape: Words, row: U32, fixups: Words, module: W
         tape[unalias(tape, left)] == OP_CONST && constant_bits_at(tape, unalias(tape, left)) == 0u64 &&
         native_forwarded(tape, right) {
         return x86_neg_r(code, op == OP_I64_SUB, 0);
+    }
+    if x86 && ((op >= OP_I32_DIV_S && op <= OP_I32_REM_U) || (op >= OP_I64_DIV_S && op <= OP_I64_REM_U)) &&
+        !native_forwarded(tape, right) {
+        let rhome_d = native_home_of(tape, right);
+        if rhome_d != 0 && rhome_d - 1 < HOME_XMM_TAG {
+            let dreg_d = x86_home_reg(code, rhome_d - 1);
+            if dreg_d < X86_REG_NONE && dreg_d != X86_REG_RAX && dreg_d != X86_REG_RDX && dreg_d != X86_REG_RCX {
+                native_read_forwarded(code, tape, left, X86_REG_RAX, prior);
+                let dwide = op >= OP_I64_DIV_S;
+                let dscalar = if dwide { op - 18u32 } else { op };
+                return x86_divide_reg(code, dscalar, dwide, dreg_d);
+            }
+        }
     }
     native_read_forwarded(code, tape, left, ret, prior);
     if op == 140 || op == 154 {
@@ -1147,6 +1177,10 @@ fn native_primitive(code: Words, tape: Words, row: U32, fixups: Words, module: W
         else if rv { rv_binary_immediate(code, scalar, bits, ty) }
         else { x86_binary_immediate(code, scalar, bits, ty) };
         if immediate { return 0; }
+        if x86 && allow_pool && is_wide(ty) && tape[right + 5] == 0 && x86_is_wide_imm64_const(tape, right) &&
+            x86_alu_reg_rip64(code, fixups, scalar, X86_REG_RAX, bits) {
+            return 0;
+        }
     }
     if x86 {
         if x86_v3(code) && op != 17 && scalar >= 116 && scalar <= 118 {
@@ -2050,6 +2084,7 @@ struct NativeEmitCtx {
     binding_tape: Words;
     fp_consts: Words;
     gp_consts: Words;
+    post_reloads: Words;
     gp_call_saves: Words;
     vec_call_rows: Words;
     vec_call_masks: Words;
@@ -2208,6 +2243,8 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
     let fp_consts = &fp_const_buf;
     let gp_const_buf: Array<U32> = [];
     let gp_consts = &gp_const_buf;
+    let post_reload_buf: Array<U32> = [];
+    let post_reloads = &post_reload_buf;
     if fast_leaf {
         code[1] = code[1] | X86_FLAG_FAST_LEAF;
     } else if leaf_mode == 2 {
@@ -2384,9 +2421,13 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
             (if rv_target(code) { 4u32 } else { 0u32 }) |
             (if v3_vec { 8u32 } else { 0u32 }) |
             (if arm_target(code) && !arm_win(code) { 16u32 } else { 0u32 });
-        homes = place_native_vectors(tape, &slots, &vectors, first_home, u32_pair(function, options), module);
+        var fused_vec_fma = false;
         if !arm_target(code) && !rv_target(code) && (target & 16) != 0 && !debug_tape_preserved(tape) {
-            x86_fuse_vec_fma(tape);
+            fused_vec_fma = x86_fuse_vec_fma_rows(tape);
+        }
+        homes = place_native_vectors(tape, &slots, &vectors, first_home, u32_pair(function, options), module);
+        if fused_vec_fma {
+            x86_coalesce_vec_fma(tape);
         }
         var vi = 0u32;
         while vi < vectors.length {
@@ -2677,11 +2718,51 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
         frame_home = x86_prioritize_gp_homes(hctx, pmap, (arity & 63) | ((reg_budget & 1023) << 6) | (frame_home << 16), gp_homes_end);
         if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_PRIO_GP); }
         if reg_budget == 5 {
+            if !has_vectors {
+                var pre_used0 = 0u32;
+                var pk_c0 = 0u32;
+                while pk_c0 < arity {
+                    let ph_c0 = if pk_c0 < pmap.length { pmap[pk_c0] } else { pk_c0 };
+                    if ph_c0 < HOME_XMM_TAG {
+                        let pr_c0 = x86_home_reg(code, ph_c0);
+                        if pr_c0 < X86_REG_NONE { pre_used0 = pre_used0 | (1u32 << pr_c0); }
+                    }
+                    pk_c0 = pk_c0 + 1;
+                }
+                if frame && frame_home < HOME_XMM_TAG {
+                    let fr_c0 = x86_home_reg(code, frame_home);
+                    if fr_c0 < X86_REG_NONE { pre_used0 = pre_used0 | (1u32 << fr_c0); }
+                }
+                var pi_c0 = 0u32;
+                while pi_c0 < probes.length {
+                    let sr_c0 = x86_home_reg(code, probes[pi_c0 + 3]);
+                    if sr_c0 < X86_REG_NONE { pre_used0 = pre_used0 | (1u32 << sr_c0); }
+                    else { pre_used0 = pre_used0 | (1u32 << X86_REG_RDI); }
+                    let pf_c0 = probes[pi_c0 + 2];
+                    if (pf_c0 & 6) != 0 {
+                        let ar_c0 = x86_home_reg(code, probes[pi_c0 + 4]);
+                        if ar_c0 < X86_REG_NONE { pre_used0 = pre_used0 | (1u32 << ar_c0); }
+                        else { pre_used0 = pre_used0 | (1u32 << X86_REG_RDI); }
+                    }
+                    if (pf_c0 & 8) != 0 {
+                        let par_c0 = x86_home_reg(code, pf_c0 >> 8);
+                        if par_c0 < X86_REG_NONE { pre_used0 = pre_used0 | (1u32 << par_c0); }
+                        else { pre_used0 = pre_used0 | (1u32 << X86_REG_RDI); }
+                    }
+                    pi_c0 = pi_c0 + 6;
+                }
+                let cwc0_flags = (if frame || (guarded && !inline_recur) { CWC_FLAG_EXIT_CALL } else { 0u32 }) | 2u32;
+                if x86_cache_wide_int_consts(code, hctx, gp_consts, u32_pair(homes | (pre_used0 << 16), cwc0_flags)) {
+                    has_vgp_regs = true;
+                }
+            }
             if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_VGP_HOMES); }
             let x86_vgp_flags = (if frame || (guarded && !inline_recur) || x86_has_call_probe_at(probes, tape[5]) { 1u32 } else { 0u32 }) | (if frame || (guarded && !inline_recur) { 2u32 } else { 0u32 }) | (if x86_v3(code) && !guarded { 8u32 } else { 0u32 });
-            has_vgp_regs = x86_assign_volatile_gp_homes(hctx, u32_pair(result, gp_homes_end), frame_home, x86_vgp_flags);
+            if x86_assign_volatile_gp_homes(hctx, u32_pair(result, gp_homes_end), frame_home, x86_vgp_flags) {
+                has_vgp_regs = true;
+            }
             if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_VGP_HOMES); }
-            if x86_v3(code) && !has_vectors && gp_homes_end > 5 && result < 1048576u32 && frame_home < 4096u32 && gp_homes_end < 65535u32 {
+            if x86_v3(code) && gp_homes_end > 5 && result < 1048576u32 && frame_home < 4096u32 && gp_homes_end < 65535u32 {
                 if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_COLD_CALL_GP); }
                 let cc_flags = (if frame || (guarded && !inline_recur) || x86_has_call_probe_at(probes, tape[5]) { 1u32 } else { 0u32 }) |
                     (if frame || (guarded && !inline_recur) { 2u32 } else { 0u32 });
@@ -2817,10 +2898,15 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
             }
             let cwc_flags = if frame || (guarded && !inline_recur) { CWC_FLAG_EXIT_CALL } else { 0u32 };
             if tp { let _ = compiler_phase(PHASE_SUB_BEGIN | PHASE_SUB_CACHE_WIDE_INT); }
-            if x86_cache_wide_int_consts(code, tape, module, probes, gp_consts, u32_pair(homes | (pre_used_mask << 16), cwc_flags)) {
+            if x86_cache_wide_int_consts(code, hctx, gp_consts, u32_pair(homes | (pre_used_mask << 16), cwc_flags)) {
                 has_vgp_regs = true;
             }
             if tp { let _ = compiler_phase(PHASE_SUB_END | PHASE_SUB_CACHE_WIDE_INT); }
+            if x86_v3(code) && !frame && !guarded && !x86_check_clobbers && probes.length != 0 && !native_register_leaf(code) {
+                if x86_promote_post_probe_params(code, hctx, pmap, gp_consts, post_reloads, u32_pair(arity, pre_used_mask)) {
+                    has_vgp_regs = true;
+                }
+            }
         }
     }
     var has_edge_probes = false;
@@ -2936,7 +3022,7 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
             code: code; tape: tape; remaining: remaining; module: module; tidx: tidx;
             probes: probes; actions: actions; skipped: skipped; pmap: pmap; fixups: fixups;
             stubs: stubs; binding_tape: binding_tape; fp_consts: fp_consts;
-            gp_consts: gp_consts; gp_call_saves: gp_call_saves; vec_call_rows: vec_call_rows;
+            gp_consts: gp_consts; post_reloads: post_reloads; gp_call_saves: gp_call_saves; vec_call_rows: vec_call_rows;
             vec_call_masks: vec_call_masks; alloca_homes: alloca_homes;
         };
         let plan_buf: Array<U32> = [
@@ -3219,6 +3305,11 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                     x86_fp_move(code, tape[fc + 5] & 15, 0, true, fwide);
                 }
                 fci = fci + 1;
+            }
+            var pri_f = 0u32;
+            while pri_f < post_reloads.length {
+                let _ = x86_slot(code, post_reloads[pri_f], post_reloads[pri_f + 1], true, true);
+                pri_f = pri_f + 2;
             }
             var gci = 0u32;
             while gci < gp_consts.length {
@@ -4069,7 +4160,7 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
             }
             if !inplace_done && is_x86 && used != 0 && (op >= OP_I32_ADD || op == 11 || op == 17) &&
                 (tape[row + 5] != 0 || (is_v3 && float_arithmetic(op))) {
-                inplace_done = x86_try_direct_op(code, tape, row, prior, &rc);
+                inplace_done = x86_try_direct_op(code, tape, row, prior, &rc, fixups);
                 if inplace_done { rc_fallthrough_blk = 0; }
             }
             if !inplace_done && rv_target(code) && used != 0 && !preserved {
@@ -4109,7 +4200,7 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
                 if op <= 8 || (op >= 12 && op <= 14) || (op >= 18 && op <= 20) || op == 47 {
                     rv_rc_flush_and_clear(code, &rc);
                     native_memory(code, tape, row, fixups, flags);
-                } else if vector_opcode(op) || (op >= 595 && op <= 598) {
+                } else if vector_opcode(op) || (op >= 595 && op <= OP_VEC_PERM4) {
                     rv_rc_flush_and_clear(code, &rc);
                     vec_direct = native_vector_instruction(code, tape, row, op, rot_homes);
                 } else {
@@ -4336,6 +4427,9 @@ fn encode_native(code: Words, tape: Words, result_in: U32, remaining: Words, fun
         if cold_gp_mask != 0 { x86_emit_gp_call_saves(code, cold_gp_mask, gp_call_save_base, true); }
         code_fixup(fixups, 2, native_jump(code, 0), cold_calls[ci + 2]);
         ci = ci + 3;
+    }
+    if !arm_target(code) && !rv_target(code) {
+        x86_emit_const64_pool(code, fixups);
     }
     native_report_spills(code, module, function, native_checks);
     let rv_sched_ok = rv_target(code) && !preserved && !native_register_leaf(code);

@@ -43,7 +43,10 @@ fn unroll_operand(tape: Words, mapped: Words, first: U32, input: U32) -> U32 {
 }
 
 fn unrollable_row(op: U32) -> Bool {
-    (pure_instruction(op) && op != 15 && op != 29 && op != 60 && !byte_reduce_opcode(op)) ||
+    (pure_instruction(op) && op != 15 && op != 29 && op != 60 && !byte_reduce_opcode(op) &&
+        !(op >= OP_F32_FMADD && op <= OP_F32_FMSUB) &&
+        !(op >= OP_F64_FMADD && op <= OP_F64_FMSUB) &&
+        !(op >= OP_VEC_FMADD && op <= OP_VEC_FMSUB)) ||
         op == 30 || op == 31 || op == 32 || op == 34 || (op >= 40 && op <= 42)
 }
 
@@ -63,7 +66,7 @@ fn rv_is_mem_store_row(tape: Words, row: U32) -> Bool {
         let svc = tape[row + 1] & RUNTIME_SVC_MASK;
         return svc == 10 || svc == 14 || svc == 23 || svc == 24;
     }
-    op == 31 || op == 32 || op == 34 || op == 593 || op == 594
+    op == 31 || op == 32 || op == 34 || (op >= 586 && op <= 588) || (op >= 592 && op <= 594)
 }
 
 fn rv_unroll_valid_args(tape: Words, mapped: Words, first: U32, row: U32) -> Bool {
@@ -147,8 +150,50 @@ fn clone_loop_row(tape: Words, row: U32, left: U32, right: U32, rv_reassoc: Bool
                 }
             }
         }
+        if rv_reassoc && arithmetic == 107 && (op == OP_I32_SUB || op == OP_I64_SUB) {
+            // Fold (x - c1) - c2 -> x - (c1 + c2) so unrolled count-down steps collapse to one base - k.
+            if tape[right] == OP_CONST && tape[left] == op {
+                let ll = unalias(tape, tape[left + 1]);
+                let lr = unalias(tape, tape[left + 2]);
+                if tape[lr] == OP_CONST {
+                    let s = constant_bits_at(tape, lr) + constant_bits_at(tape, right);
+                    let cs = constant_node(tape, ty, if op == OP_I32_SUB { u32_pair(u32_low(s), 0) } else { s });
+                    return lower_operation(tape, 45, ll, cs);
+                }
+            }
+            // Reassociate (x - c) - y -> (copy0: x - y) - c so unrolled count-down addresses share copy0.
+            let o1 = unalias(tape, tape[row + 1]);
+            let o2 = unalias(tape, tape[row + 2]);
+            if right == o2 && tape[left] == op {
+                let ll = unalias(tape, tape[left + 1]);
+                let lr = unalias(tape, tape[left + 2]);
+                if ll == o1 && tape[lr] == OP_CONST {
+                    return lower_operation(tape, 45, row, lr);
+                }
+            }
+        }
         let kind = if arithmetic == 106 { 43u32 } else if arithmetic == 107 { 45u32 } else { 42u32 };
         return lower_operation(tape, kind, left, right);
+    }
+    if rv_reassoc && (op == OP_I32_SHL || op == OP_I64_SHL) && tape[right] == OP_CONST {
+        let sh = constant_bits_at(tape, right);
+        let max_sh = if op == OP_I32_SHL { 32u64 } else { 64u64 };
+        let add_op = if op == OP_I32_SHL { OP_I32_ADD } else { OP_I64_ADD };
+        if sh < max_sh && right == unalias(tape, tape[row + 2]) && tape[left] == add_op {
+            let o1 = unalias(tape, tape[row + 1]);
+            let ll = unalias(tape, tape[left + 1]);
+            let lr = unalias(tape, tape[left + 2]);
+            if ll == o1 && tape[lr] == OP_CONST {
+                let sc = constant_bits_at(tape, lr) << sh;
+                let cs = constant_node(tape, ty, if op == OP_I32_SHL { u32_pair(u32_low(sc), 0) } else { sc });
+                return lower_operation(tape, 43, row, cs);
+            }
+            if lr == o1 && tape[ll] == OP_CONST {
+                let sc = constant_bits_at(tape, ll) << sh;
+                let cs = constant_node(tape, ty, if op == OP_I32_SHL { u32_pair(u32_low(sc), 0) } else { sc });
+                return lower_operation(tape, 43, row, cs);
+            }
+        }
     }
     value_node(tape, op, left, right, ty)
 }
@@ -158,7 +203,7 @@ fn clone_loop_iteration(tape: Words, shape: CountedLoop, mapped: Words, updates:
     while row < shape.end {
         let op = tape[row];
         if !loop_metadata(op) && op != OP_ARG_LINK && op != OP_MUTABLE_SNAPSHOT && op != OP_PLANNER_BARRIER {
-            if op == OP_RUNTIME_CALL || (op >= OP_PACKED_LOAD_U8 && op <= 594) {
+            if op == OP_RUNTIME_CALL || (op >= OP_PACKED_MEM_FIRST && op <= 594) {
                 let args = rv_clone_arg_chain(tape, mapped, shape.first, tape[row + 2]);
                 let p1 = if op == OP_RUNTIME_CALL { tape[row + 1] } else { 0u32 };
                 let node = value_node(tape, op, p1, args, tape[row + 6]);
@@ -189,14 +234,14 @@ fn clone_loop_iteration(tape: Words, shape: CountedLoop, mapped: Words, updates:
     0
 }
 
-fn peel_unrolled_tail(tape: Words, shape: CountedLoop, mapped: Words, updates: Words, runtime_bound: Bool) -> U32 {
+fn peel_unrolled_tail(tape: Words, shape: CountedLoop, mapped: Words, updates: Words, runtime_bound: Bool, step: U32) -> U32 {
     var item = shape.snapshot;
     while item != 0 {
         mapped[(tape[item + 5] - shape.first) / 7] = tape[item + 6];
         item = tape[item + 2];
     }
     if !runtime_bound { return clone_loop_iteration(tape, shape, mapped, updates, false); }
-    let odd = lower_operation(tape, 38, shape.limit, constant_node(tape, 1, 1u64));
+    let odd = lower_operation(tape, 38, shape.limit, constant_node(tape, 1, u32_pair(step, 0)));
     let test = lower_operation(tape, 257, odd, constant_node(tape, 1, 0u64));
     let state = snapshot_mutables(tape);
     let branch = value_node(tape, 22, test, 0, 0);
@@ -238,6 +283,147 @@ fn peel_unrolled_prefix(tape: Words, shape: CountedLoop, mapped: Words, updates:
     0
 }
 
+recursive fn x86_row_uses_loop_load(tape: Words, node: U32, body: U32, limit_row: U32, depth: U32) -> Bool {
+    if node < body || node >= limit_row { return false; }
+    let op = tape[node];
+    if op == OP_RUNTIME_CALL {
+        let svc = tape[node + 1] & RUNTIME_SVC_MASK;
+        return svc == 9 || svc == 13 || svc == 21 || svc == 22;
+    }
+    if op == OP_PACKED_LOAD_U8 || op == OP_PACKED_LOAD_U32 || op == OP_PACKED_LOAD_U64 { return true; }
+    if depth == 0 { return false; }
+    if op == OP_U32_FROM_U8 || op == OP_U32_LOW || op == OP_U32_HIGH || op == 172 || op == 173 {
+        return x86_row_uses_loop_load(tape, unalias(tape, tape[node + 1]), body, limit_row, depth - 1);
+    }
+    if op >= 106 && op <= 136 {
+        let l = unalias(tape, tape[node + 1]);
+        if x86_row_uses_loop_load(tape, l, body, limit_row, depth - 1) { return true; }
+        let r = unalias(tape, tape[node + 2]);
+        return x86_row_uses_loop_load(tape, r, body, limit_row, depth - 1);
+    }
+    false
+}
+
+fn unroll_countdown_simd_loop(tape: Words, shape: CountedLoop, target: U32, context: U32, preheader: U32, step: U32) -> U32 {
+    if (target & 3) != 1 || debug_tape_preserved(tape) { return 0; }
+    if tape[shape.index + 6] != TY_U32 || shape.limit >= preheader { return 0; }
+    if tape[preheader] != OP_TOMBSTONE || tape[preheader + 35] != OP_TOMBSTONE { return 0; }
+    var row = shape.head;
+    while row < shape.test {
+        if !loop_metadata(tape[row]) { return 0; }
+        row = row + 7;
+    }
+    let cells: Array<U32> = [];
+    let mapped = &cells;
+    while mapped.length < (shape.end - shape.first) / 7 { mapped.push(0); }
+    var item = shape.snapshot;
+    while item != 0 {
+        mapped[(tape[item + 5] - shape.first) / 7] = tape[item + 3];
+        item = tape[item + 2];
+    }
+    row = shape.body;
+    var operations = 0u32;
+    var has_simd = false;
+    while row < shape.end {
+        let op = tape[row];
+        if !loop_metadata(op) {
+            if op >= OP_VEC_FIRST && op <= OP_VEC_PERM4 { has_simd = true; }
+            if op == OP_ARG_LINK || op == OP_MUTABLE_SNAPSHOT {
+                // Allowed argument chain rows.
+            } else if rv_unrollable_mem_row(tape, row) || (op >= OP_PACKED_MEM_FIRST && op <= OP_PACKED_VEC_LAST) {
+                operations = operations + 1;
+                if !rv_unroll_valid_args(tape, mapped, shape.first, row) { return 0; }
+                mapped[(row - shape.first) / 7] = row;
+            } else {
+                operations = operations + 1;
+                if !unrollable_row(op) ||
+                    unroll_operand(tape, mapped, shape.first, tape[row + 1]) == 0 ||
+                    (unroll_has_rhs(op) && unroll_operand(tape, mapped, shape.first, tape[row + 2]) == 0) { return 0; }
+                mapped[(row - shape.first) / 7] = row;
+            }
+        }
+        row = row + 7;
+    }
+    if !has_simd || operations < 3 || operations > 32 { return 0; }
+    let updates: Array<U32> = [];
+    var live_updates = 0u32;
+    item = shape.snapshot;
+    while item != 0 {
+        let update = loop_update(tape, item);
+        if unroll_operand(tape, mapped, shape.first, update) == 0 { return 0; }
+        updates.push(update);
+        if update != tape[item + 5] { live_updates = live_updates + 1; }
+        item = tape[item + 2];
+    }
+    if live_updates > 8 { return 0; }
+    // Compute saturating `sat_bound = (stop + (step - 1)) | (0 - ((stop + (step - 1)) < stop))`
+    // in preheader so `w > sat_bound` holds iff `w >= stop + step` without U32 overflow.
+    tape[preheader] = OP_CONST;
+    tape[preheader + 1] = step - 1;
+    tape[preheader + 2] = 0;
+    tape[preheader + 6] = TY_U32;
+    let sum_r = preheader + 7;
+    tape[sum_r] = OP_I32_ADD;
+    tape[sum_r + 1] = shape.limit;
+    tape[sum_r + 2] = preheader;
+    tape[sum_r + 6] = TY_U32;
+    let ovf_r = preheader + 14;
+    tape[ovf_r] = OP_I32_LT_U;
+    tape[ovf_r + 1] = sum_r;
+    tape[ovf_r + 2] = shape.limit;
+    tape[ovf_r + 6] = TY_U32;
+    let z_r = preheader + 21;
+    tape[z_r] = OP_CONST;
+    tape[z_r + 1] = 0;
+    tape[z_r + 2] = 0;
+    tape[z_r + 6] = TY_U32;
+    let mask_r = preheader + 28;
+    tape[mask_r] = OP_I32_SUB;
+    tape[mask_r + 1] = z_r;
+    tape[mask_r + 2] = ovf_r;
+    tape[mask_r + 6] = TY_U32;
+    let sat_r = preheader + 35;
+    tape[sat_r] = OP_I32_OR;
+    tape[sat_r + 1] = sum_r;
+    tape[sat_r + 2] = mask_r;
+    tape[sat_r + 6] = TY_U32;
+    tape[shape.test] = OP_I32_GT_U;
+    tape[shape.test + 2] = sat_r;
+    var ordinal = 0u32;
+    item = shape.snapshot;
+    while item != 0 {
+        mapped[(tape[item + 5] - shape.first) / 7] = updates[ordinal];
+        ordinal = ordinal + 1;
+        item = tape[item + 2];
+    }
+    clone_loop_iteration(tape, shape, mapped, &updates, true);
+    item = shape.snapshot;
+    while item != 0 {
+        tape[tape[item + 1] + 3] = mapped[(tape[item + 5] - shape.first) / 7];
+        item = tape[item + 2];
+    }
+    loop_edge(tape, context, true);
+    loop_done(tape, context);
+    // Tail: `if w_exit >= stop { body(w_exit); }`
+    item = shape.snapshot;
+    while item != 0 {
+        mapped[(tape[item + 5] - shape.first) / 7] = tape[item + 6];
+        item = tape[item + 2];
+    }
+    let idx_exit = mapped[(shape.index - shape.first) / 7];
+    let tail_test = lower_operation(tape, 261, idx_exit, shape.limit);
+    let state = snapshot_mutables(tape);
+    let branch = value_node(tape, 22, tail_test, 0, 0);
+    tape[branch + 2] = begin_region(tape);
+    clone_loop_iteration(tape, shape, mapped, &updates, false);
+    let yes = value_node(tape, 23, 1, 0, 0);
+    switch_arm(tape, state);
+    tape[branch + 6] = begin_region(tape);
+    let no = value_node(tape, 23, 1, 0, 0);
+    join_edges(tape, yes, no, 0, state);
+    2
+}
+
 // Return 1 for a removed loop and 2 when a retained loop and tail are done.
 fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U32, preheader: U32) -> U32 {
     if tape[shape.initial] != 0 { return 0; }
@@ -245,13 +431,33 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
     let runtime_bound = tape[shape.limit] != 0;
     let ty = tape[shape.index + 6];
     if runtime_bound && (first_index != 0 || ty != 1 || shape.limit >= preheader) { return 0; }
+    let inc_l = unalias(tape, tape[shape.increment + 1]);
+    let inc_r = unalias(tape, tape[shape.increment + 2]);
+    let inc_u = if inc_l == shape.index { inc_r } else { inc_l };
+    let step = u32_low(constant_bits_at(tape, inc_u));
     let limit = if runtime_bound { 0u32 } else { tape[shape.limit + 1] };
     if ty == 2 && (first_index > 2147483647u32 || limit > 2147483647u32) { return 0; }
-    let trips = if first_index < limit { limit - first_index } else { 0u32 };
+    if step != 1 {
+        if ty != 1 || first_index != 0 { return 0; }
+        if !runtime_bound && limit > 2147483647u32 { return 0; }
+        if runtime_bound {
+            if tape[shape.limit] != OP_I32_AND { return 0; }
+            let ll_s = unalias(tape, tape[shape.limit + 1]);
+            let lr_s = unalias(tape, tape[shape.limit + 2]);
+            let mask_ok = (tape[lr_s] == OP_CONST && (u32_low(constant_bits_at(tape, lr_s)) & (step - 1)) == 0) ||
+                (tape[ll_s] == OP_CONST && (u32_low(constant_bits_at(tape, ll_s)) & (step - 1)) == 0);
+            if !mask_ok { return 0; }
+        }
+    }
+    let trips = if first_index < limit {
+        if step == 1 { limit - first_index } else { (limit - first_index + step - 1) / step }
+    } else { 0u32 };
     let partial = runtime_bound || trips > 8;
     let peel = runtime_bound || (partial && (trips & 1) != 0);
     let rv_unroll = ((target & 3) == 3 || (target & 3) == 2) && !debug_tape_preserved(tape);
     let x86_unroll = (target & 3) == 1 && !debug_tape_preserved(tape);
+    let mem_unroll = rv_unroll || x86_unroll;
+    if step != 1 && !x86_unroll { return 0; }
     var row = shape.head;
     while row < shape.test {
         if !loop_metadata(tape[row]) { return 0; }
@@ -274,15 +480,19 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
     var has_rv_barrier = false;
     var has_any_mem = false;
     var has_fp_eff = false;
+    var has_simd = false;
+    var has_indirect_mem = false;
     var rv_mem_loads = 0u32;
     var rv_nonunit = false;
     while row < shape.end {
         let op = tape[row];
         if !loop_metadata(op) {
-            if op == OP_ARG_LINK || op == OP_MUTABLE_SNAPSHOT || (rv_unroll && op == OP_PLANNER_BARRIER) {
-                if !rv_unroll { return 0; }
+            if op >= OP_VEC_FIRST && op <= OP_VEC_PERM4 { has_simd = true; }
+            if op == OP_ARG_LINK || op == OP_MUTABLE_SNAPSHOT || (mem_unroll && op == OP_PLANNER_BARRIER) {
+                if !mem_unroll { return 0; }
                 if op == OP_PLANNER_BARRIER { has_rv_barrier = true; }
-            } else if rv_unroll && rv_unrollable_mem_row(tape, row) {
+            } else if (rv_unroll && rv_unrollable_mem_row(tape, row)) ||
+                (x86_unroll && (rv_unrollable_mem_row(tape, row) || (op >= OP_PACKED_MEM_FIRST && op <= OP_PACKED_VEC_LAST))) {
                 operations = operations + 1;
                 simple_prefix = false;
                 has_rv_mem = true;
@@ -290,6 +500,15 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
                 if rv_is_mem_store_row(tape, row) { has_rv_store = true; }
                 else { rv_mem_loads = rv_mem_loads + 1; }
                 if !rv_unroll_valid_args(tape, mapped, shape.first, row) { return 0; }
+                if x86_unroll && !has_indirect_mem {
+                    let a1_link = tape[tape[row + 2] + 2];
+                    if a1_link != 0 {
+                        let idx_n = unalias(tape, tape[a1_link + 1]);
+                        if x86_row_uses_loop_load(tape, idx_n, shape.body, row, 4) {
+                            has_indirect_mem = true;
+                        }
+                    }
+                }
                 mapped[(row - shape.first) / 7] = row;
             } else {
                 operations = operations + 1;
@@ -304,7 +523,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
                 if operator != 43 && operator != 45 && operator != 42 { simple_prefix = false; }
                 let fp_eff = native_fp_effect(tape, row, op, target);
                 if fp_eff { has_fp_eff = true; simple_prefix = false; }
-                if !unrollable_row(op) || (fp_eff && !rv_unroll) ||
+                if !unrollable_row(op) || (fp_eff && !mem_unroll) ||
                     unroll_operand(tape, mapped, shape.first, tape[row + 1]) == 0 ||
                     (unroll_has_rhs(op) && unroll_operand(tape, mapped, shape.first, tape[row + 2]) == 0) { return 0; }
                 mapped[(row - shape.first) / 7] = row;
@@ -312,10 +531,12 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         }
         row = row + 7;
     }
+    if step != 1 && !has_simd { return 0; }
     if (has_rv_mem || has_fp_eff) && !partial {
-        if !rv_unroll || trips == 0 || trips > 6 || operations > 32 { return 0; }
+        if !rv_unroll && !(x86_unroll && (has_simd || !has_any_mem)) { return 0; }
+        if trips == 0 || trips > 6 || operations > 32 { return 0; }
     }
-    if has_rv_mem && runtime_bound && (!rv_unroll || has_rv_store || has_rv_barrier || operations > 18) { return 0; }
+    if has_rv_mem && runtime_bound && (!mem_unroll || has_rv_store || has_rv_barrier || operations > (if x86_unroll && has_simd { 24u32 } else { 18u32 })) { return 0; }
     if has_rv_barrier && (!partial || runtime_bound) { return 0; }
     let updates: Array<U32> = [];
     var live_updates = 0u32;
@@ -326,7 +547,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         if unroll_operand(tape, mapped, shape.first, update) == 0 { return 0; }
         updates.push(update);
         if update != tape[item + 5] { live_updates = live_updates + 1; }
-        if rv_unroll && tape[update] == OP_MUTABLE_PHI && update != tape[item + 5] {
+        if mem_unroll && tape[update] == OP_MUTABLE_PHI && update != tape[item + 5] {
             var chk_s = shape.snapshot;
             while chk_s != 0 {
                 if tape[chk_s + 5] == update { rot_copies = rot_copies + 1; break; }
@@ -335,7 +556,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         }
         item = tape[item + 2];
     }
-    if has_rv_mem && runtime_bound && live_updates > 5 { return 0; }
+    if has_rv_mem && runtime_bound && live_updates > (if x86_unroll && has_simd { 6u32 } else { 5u32 }) { return 0; }
     if (has_rv_mem || has_fp_eff) && !partial && live_updates > 6 { return 0; }
     // On AArch64 (NEON) and RV64 with explicit `-Drvv=true`, leave simple unit-stride read-only
     // reductions un-unrolled so auto-vectorization matches them at step == 1.
@@ -345,7 +566,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         live_updates <= 2 && rv_mem_loads <= 2 && !rv_nonunit {
         return 0;
     }
-    let prefix_peel = peel && !runtime_bound && simple_prefix && operations <= 4 && non_debug_span(tape, shape.body, shape.end) <= 56;
+    let prefix_peel = step == 1 && peel && !runtime_bound && simple_prefix && operations <= 4 && non_debug_span(tape, shape.body, shape.end) <= 56;
     var copies = if partial { 1u32 } else { trips };
     if partial {
         if runtime_bound && operations < 3 { return 0; }
@@ -368,9 +589,39 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
             } else if operations > 44 || updates.length > 10 {
                 return 0;
             }
-        } else if x86_unroll && !has_any_mem && !has_fp_eff && !peel && !runtime_bound && (trips & 3) == 0 &&
-            operations <= 16 && live_updates <= 6 {
-            copies = 3u32;
+        } else if x86_unroll && has_simd {
+            if has_rv_barrier { return 0; }
+            if !peel && !runtime_bound && (trips & 3) == 0 && operations <= 18 && live_updates <= 6 {
+                copies = 3u32;
+            } else if operations <= 44 && live_updates <= 10 &&
+                (!runtime_bound || (!has_rv_store && operations <= 24 && live_updates <= 6)) {
+                copies = 1u32;
+            } else {
+                return 0;
+            }
+        } else if x86_unroll && !has_any_mem {
+            if !peel && !runtime_bound && rot_copies >= 4 && live_updates <= 10 && operations <= 64 &&
+                ((trips & 7) == 0 || (trips & 3) == 0) {
+                copies = if (trips & 7) == 0 && operations <= 32 { 7u32 } else { 3u32 };
+            } else if !has_fp_eff && !peel && !runtime_bound && (trips & 3) == 0 &&
+                operations <= 16 && live_updates <= 6 {
+                copies = 3u32;
+            } else if has_fp_eff && !peel && !runtime_bound && operations <= 24 && live_updates <= 6 {
+                copies = 1u32;
+            } else if has_fp_eff || operations > (if runtime_bound { 8u32 } else { 12u32 }) ||
+                updates.length > (if runtime_bound { 4u32 } else { 8u32 }) {
+                return 0;
+            }
+        } else if x86_unroll && has_indirect_mem && !runtime_bound && !peel && !has_rv_barrier {
+            if (trips & 3) == 0 && operations <= 16 && live_updates <= 4 {
+                copies = 3u32;
+            } else if (trips & 1) == 0 && operations <= 36 && live_updates <= 6 {
+                copies = 1u32;
+            } else {
+                return 0;
+            }
+        } else if x86_unroll {
+            return 0;
         } else if operations > (if runtime_bound { 8u32 } else { 12u32 }) ||
             updates.length > (if runtime_bound { 4u32 } else { 8u32 }) { return 0; }
         // The adjusted bound gives the unrolled body an exact trip count and preserves range proofs.
@@ -387,7 +638,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         }
         if peel && !prefix_peel {
             tape[preheader] = 0;
-            tape[preheader + 1] = if runtime_bound { 4294967294u32 } else { limit - 1 };
+            tape[preheader + 1] = if runtime_bound { 0u32 - (step << 1) } else { first_index + (trips - 1) * step };
             tape[preheader + 6] = ty;
             tape[shape.test + 2] = preheader;
             if runtime_bound {
@@ -400,7 +651,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
             }
         } else if !peel && !runtime_bound && (rv_unroll || x86_unroll) && copies >= 1 && tape[preheader] == OP_TOMBSTONE {
             tape[preheader] = 0;
-            tape[preheader + 1] = limit - copies;
+            tape[preheader + 1] = first_index + (trips - copies - 1) * step + 1;
             tape[preheader + 6] = ty;
             tape[shape.test + 2] = preheader;
         }
@@ -410,7 +661,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         clone_loop_iteration(tape, shape, mapped, &updates, (rv_unroll || x86_unroll) && partial);
         iteration = iteration + 1;
     }
-    if rv_unroll && partial && has_rv_mem {
+    if mem_unroll && partial && has_rv_mem {
         rv_cse_unrolled_loads(tape, shape.body, tape.length);
     }
     item = shape.snapshot;
@@ -422,7 +673,7 @@ fn unroll_counted_loop(tape: Words, shape: CountedLoop, target: U32, context: U3
         if !peel || prefix_peel { return 0; } // The caller still emits a backedge.
         loop_edge(tape, context, true);
         loop_done(tape, context);
-        peel_unrolled_tail(tape, shape, mapped, &updates, runtime_bound);
+        peel_unrolled_tail(tape, shape, mapped, &updates, runtime_bound, step);
         return 2;
     }
     erase_counted_loop(tape, shape.first, shape.end);
@@ -1925,7 +2176,8 @@ fn rewrite_counted_loop(tape: Words, first: U32, context: U32, branch: U32, targ
     let test = unalias(tape, tape[branch + 1]);
     if test < context + 7 || test >= branch { return 0; }
     let op = tape[test];
-    if integer_tape_operator(op) != 258 && integer_tape_operator(op) != 259 { return 0; }
+    let top_op = integer_tape_operator(op);
+    if top_op != 258 && top_op != 259 && !((target & 3) == 1 && !debug_tape_preserved(tape) && op == OP_I32_GE_U) { return 0; }
     var after = test + 7;
     while after < branch {
         if !loop_metadata(tape[after]) { return 0; }
@@ -1937,9 +2189,21 @@ fn rewrite_counted_loop(tape: Words, first: U32, context: U32, branch: U32, targ
     var item = snapshot;
     while item != 0 && tape[item + 5] != index { item = tape[item + 2]; }
     let ty = tape[index + 6];
-    if item == 0 || !integer_type(ty) || (op != wasm_operator(258, ty) && op != wasm_operator(259, ty)) { return 0; }
+    if item == 0 || !integer_type(ty) { return 0; }
     let body = tape[branch + 2] + 7;
     let increment = loop_update(tape, item);
+    if op == OP_I32_GE_U {
+        if ty != TY_U32 || increment < body || increment >= end || tape[increment] != OP_I32_SUB { return 0; }
+        let sub_l = unalias(tape, tape[increment + 1]);
+        let sub_r = unalias(tape, tape[increment + 2]);
+        if sub_l != index || tape[sub_r] != OP_CONST { return 0; }
+        let dstep = constant_bits_at(tape, sub_r);
+        if dstep != 1u64 && dstep != 2u64 && dstep != 4u64 && dstep != 8u64 && dstep != 16u64 && dstep != 32u64 { return 0; }
+        let dshape = CountedLoop::{ first:first; snapshot:snapshot; head:context + 7; test:test;
+            body:body; end:end; index:index; initial:unalias(tape, tape[item + 3]); limit:limit; increment:increment };
+        return unroll_countdown_simd_loop(tape, dshape, target, context, preheader, u32_low(dstep));
+    }
+    if op != wasm_operator(258, ty) && op != wasm_operator(259, ty) { return 0; }
     if increment < body || increment >= end || tape[increment] != wasm_operator(43, ty) { return 0; }
     let left = unalias(tape, tape[increment + 1]);
     let right = unalias(tape, tape[increment + 2]);
@@ -1950,7 +2214,14 @@ fn rewrite_counted_loop(tape: Words, first: U32, context: U32, branch: U32, targ
         body:body; end:end; index:index; initial:unalias(tape, tape[item + 3]); limit:limit; increment:increment };
     if step != 0 && remove_empty_loop(tape, shape, step) { return 1; }
     if step == 1 && op == wasm_operator(258, ty) && reduce_scaled_index(tape, shape, context) { return 0; }
-    if step != 1 || op != wasm_operator(258, ty) || (ty != 1 && ty != 2) { return 0; }
+    if step != 1 {
+        if (target & 3) == 1 && !debug_tape_preserved(tape) && op == wasm_operator(258, ty) && ty == 1 &&
+            (step == 2u64 || step == 4u64 || step == 8u64 || step == 16u64 || step == 32u64) {
+            return unroll_counted_loop(tape, shape, target, context, preheader);
+        }
+        return 0;
+    }
+    if op != wasm_operator(258, ty) || (ty != 1 && ty != 2) { return 0; }
     if (target & 256) == 0 && (target & 19) == 17 && !debug_tape_preserved(tape) {
         if vectorize_integer_reduction(tape, shape) || vectorize_matching_index_sum(tape, shape) { return 4; }
     }
