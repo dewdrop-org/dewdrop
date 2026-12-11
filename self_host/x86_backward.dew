@@ -2544,6 +2544,79 @@ fn bw_emit_select(bcode: Words, ins: Words, st: Words, spilled: Words, tape: Wor
     let kt = if (keep_bits & 4) != 0 { 1u32 } else { 0u32 };
     let kl = if (keep_bits & 1) != 0 { 1u32 } else { 0u32 };
     let kr = if (keep_bits & 2) != 0 { 1u32 } else { 0u32 };
+    if (aux_sel & 16) != 0 {
+        // Fused `select((x & const_mask) == 0 / != 0, l, r)` -> `test x, const_mask; cmovcc`.
+        let cop_t = tape[cond_v];
+        let cwide_t = cop_t >= 81;
+        let cscalar_t = if cwide_t { cop_t - 11 } else { cop_t };
+        let cmov_cc_t = native_condition(cscalar_t) ^ 1u32;
+        let cp1_t = unalias(tape, tape[cond_v + 1]);
+        let cp2_t = unalias(tape, tape[cond_v + 2]);
+        let and_t = if tape[cp2_t] == OP_CONST && constant_bits_at(tape, cp2_t) == 0u64 { cp1_t } else { cp2_t };
+        let al_t = unalias(tape, tape[and_t + 1]);
+        let ar_t = unalias(tape, tape[and_t + 2]);
+        let tx = if tape[ar_t] == OP_CONST { al_t } else { ar_t };
+        let tm = if tape[ar_t] == OP_CONST { ar_t } else { al_t };
+        let ktx = if (aux_sel & 2) != 0 { 1u32 } else { 0u32 };
+        let txreg = bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(tx, ktx | (X86_REG_NONE << 1) | (1u32 << 6)));
+        let txavoid = 1u32 | (if txreg < X86_REG_NONE { 1u32 << txreg } else { 0u32 });
+        let lreg_t = if l_fwd { X86_REG_RAX } else {
+            bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(left, kl | (dreg << 1) | (txavoid << 6)))
+        };
+        let lavoid_t = txavoid | (if lreg_t < X86_REG_NONE && !l_fwd { 1u32 << lreg_t } else { 0u32 });
+        var rreg_t = if r_fwd { X86_REG_RAX } else {
+            bw_resolve_operand(bcode, ins, st, spilled, tape, u32_pair(right, kr | (X86_REG_NONE << 1) | ((lavoid_t | (1u32 << dreg)) << 6)))
+        };
+        let target_t = if dreg != rreg_t && dreg != txreg && dreg != X86_REG_RCX && dreg != X86_REG_RDX { dreg } else { X86_REG_RAX };
+        if r_fwd && target_t == X86_REG_RAX {
+            let _ = x86_move(ins, X86_REG_RDX, X86_REG_RAX, wide);
+            rreg_t = X86_REG_RDX;
+        }
+        if lreg_t < X86_REG_NONE {
+            if target_t != lreg_t || !wide { let _ = x86_move(ins, target_t, lreg_t, wide); }
+        } else {
+            bw_mark_val_spilled(bcode, tape, spilled, left);
+            let _ = native_read(ins, tape, left, target_t);
+        }
+        var right_is_mem_t = false;
+        var right_home_t = 0u32;
+        var right_reg_t = rreg_t;
+        if rreg_t >= X86_REG_NONE {
+            let rhome_t = native_home_of(tape, right);
+            if rhome_t != 0 && x86_home_reg(bcode, rhome_t - 1) >= X86_REG_NONE {
+                bw_mark_val_spilled(bcode, tape, spilled, right);
+                right_is_mem_t = true;
+                right_home_t = rhome_t - 1;
+            } else {
+                bw_mark_val_spilled(bcode, tape, spilled, right);
+                let _ = native_read(ins, tape, right, X86_REG_RDX);
+                right_reg_t = X86_REG_RDX;
+            }
+        } else if right_reg_t == X86_REG_RCX {
+            let _ = x86_move(ins, X86_REG_RDX, X86_REG_RCX, wide);
+            right_reg_t = X86_REG_RDX;
+        }
+        var treg = txreg;
+        if treg >= X86_REG_NONE {
+            bw_mark_val_spilled(bcode, tape, spilled, tx);
+            let _ = native_read(ins, tape, tx, X86_REG_RCX);
+            treg = X86_REG_RCX;
+        }
+        let bits_st = constant_bits_at(tape, tm);
+        let use_wide_st = cwide_t && bits_st > X86_MASK_U32_MAX_U64;
+        let rex_st = (if use_wide_st { 72u32 } else { 64u32 }) | (treg >> 3);
+        let modrm_st = X86_MOD_REG | (treg & 7);
+        if rex_st != 64 { code_bytes(ins, rex_st, 1); }
+        code_bytes(ins, X86_OP_GRP3_IMM | (modrm_st << 8), 2);
+        code_bytes(ins, u32_low(bits_st), 4);
+        if right_is_mem_t {
+            let _ = x86_cmov_rm_home(ins, cmov_cc_t, wide, target_t, right_home_t);
+        } else {
+            let _ = x86_cmov_rr(ins, cmov_cc_t, wide, target_t, right_reg_t);
+        }
+        if target_t != dreg { let _ = x86_move(ins, dreg, target_t, wide); }
+        return true;
+    }
     if (aux_sel & 8) != 0 {
         var cop2 = tape[cond_v];
         let cl2 = unalias(tape, tape[cond_v + 1]);
@@ -4814,7 +4887,51 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                                 let scr = unalias(tape, tape[sel_c + 2]);
                                 let scl_c = tape[scl] == OP_CONST;
                                 let scr_c = tape[scr] == OP_CONST;
-                                var sc_ok = !(scl_c && scr_c) &&
+                                // Try folding `(x & const_mask) == 0 / != 0` into `test x, const_mask; cmovcc`.
+                                var fused_sel_test = false;
+                                if dual_sel2 == 0 && (scop == 70 || scop == 71 || scop == 81 || scop == 82) {
+                                    var and_s = 0u32;
+                                    if scr_c && constant_bits_at(tape, scr) == 0u64 { and_s = scl; }
+                                    else if scl_c && constant_bits_at(tape, scl) == 0u64 { and_s = scr; }
+                                    let want_and_s = if scwide { OP_I64_AND } else { OP_I32_AND };
+                                    if and_s >= 7 && and_s != result && tape[and_s] == want_and_s &&
+                                        (tape[and_s + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 &&
+                                        tape[and_s + 4] == sel_c && !(and_s < tape[5] && tape[5] <= fwd_row) {
+                                        let arb_s = (and_s / 7) * BW_ROW_STRIDE;
+                                        if bw_rows[arb_s + BW_F_PLAN] == BW_PLAN_NORMAL &&
+                                            bw_rows[arb_s + BW_F_SEG] == cur_seg && bw_rows[arb_s + BW_F_AUX] == 0 {
+                                            let a1_s = unalias(tape, tape[and_s + 1]);
+                                            let a2_s = unalias(tape, tape[and_s + 2]);
+                                            var tx_s = 0u32;
+                                            var tm_s = 0u32;
+                                            if tape[a2_s] == OP_CONST && tape[a1_s] != OP_CONST { tx_s = a1_s; tm_s = a2_s; }
+                                            else if tape[a1_s] == OP_CONST && tape[a2_s] != OP_CONST { tx_s = a2_s; tm_s = a1_s; }
+                                            if tx_s >= 7 && !native_forwarded(tape, tx_s) {
+                                                let mb_s = constant_bits_at(tape, tm_s);
+                                                let htx_s = native_home_of(tape, tx_s);
+                                                let rtx_s = if htx_s != 0 { x86_home_reg(code, htx_s - 1) } else { X86_REG_NONE };
+                                                if (!scwide || mb_s <= X86_MASK_U32_MAX_U64 || mb_s >= X86_SIGN_EXT32_MIN_U64) &&
+                                                    htx_s != 0 && rtx_s != X86_REG_RCX && rtx_s != X86_REG_RDX &&
+                                                    x86_base_unclobbered(tape, tx_s, and_s + 7, fwd_row) {
+                                                    bw_rows[arb_s + BW_F_PLAN] = BW_PLAN_SKIP;
+                                                    bw_rows[arb_s + BW_F_AUX] = fwd_row;
+                                                    bw_rows[scrb + BW_F_PLAN] = BW_PLAN_SKIP;
+                                                    bw_rows[scrb + BW_F_AUX] = fwd_row;
+                                                    bw_rows[scrb + BW_F_AUX2] = 0;
+                                                    bw_touch_row_use(tape, sel_l, cur_seg, bw_rows);
+                                                    bw_touch_row_use(tape, sel_r, cur_seg, bw_rows);
+                                                    bw_touch_row_use(tape, tx_s, cur_seg, bw_rows);
+                                                    if bw_record_home_read(code, tape, sel_l, cur_seg, h_stamp) { skm = skm | 1u32; }
+                                                    if bw_record_home_read(code, tape, sel_r, cur_seg, h_stamp) { skm = skm | 2u32; }
+                                                    let ktx_s = if bw_record_home_read(code, tape, tx_s, cur_seg, h_stamp) { 2u32 } else { 0u32 };
+                                                    saux = 16u32 | ktx_s;
+                                                    fused_sel_test = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                var sc_ok = !fused_sel_test && !(scl_c && scr_c) &&
                                     !native_forwarded(tape, scl) && !native_forwarded(tape, scr);
                                 if sc_ok && scl_c {
                                     let sb = constant_bits_at(tape, scl);
