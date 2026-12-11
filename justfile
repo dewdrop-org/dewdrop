@@ -642,12 +642,17 @@ check-native-memory: self-host
 check-ir-dump *args: dew
     {{ quote(PYTHON) }} scripts/check_ir_dump.py --compiler {{ quote(SELF_HOST_EXE) }} {{ args }}
 
+# Verify the opt-in SSA IR verifier (--verify-ir), fault-injection checks, and capacity guards.
+check-verify-ir: self-host
+    {{ quote(PYTHON) }} scripts/check_verify_ir.py --compiler {{ quote(SELF_HOST_EXE) }}
+
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
 # check-stdlib-modules, check-native-ffi, check-ir-dump) in separate `just` calls.
 pre-pr: self-host check-stdlib-manifest
     {{ quote(just_executable()) }} check
     {{ quote(just_executable()) }} check-diagnostics
+    {{ quote(just_executable()) }} check-verify-ir
     {{ quote(just_executable()) }} check-foundation
     {{ quote(just_executable()) }} check-checked-runtime --require-emulators
     {{ quote(just_executable()) }} check-self-host-native-rebuild
