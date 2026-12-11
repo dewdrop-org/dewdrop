@@ -751,6 +751,243 @@ export interface DewMonacoController {
   revealPosition(line: number, col: number): void;
 }
 
+const TOUCH_TAP_MAX_MOVE_PX = 10;
+const TOUCH_TAP_MAX_DURATION_MS = 500;
+
+function getFoldStateAtLine(
+  model: monaco.editor.ITextModel,
+  lineNumber: number,
+): 'collapsed' | 'expanded' | null {
+  const decorations = model.getLineDecorations(lineNumber);
+  if (!decorations) return null;
+  let isExpanded = false;
+  for (const dec of decorations) {
+    if (dec.range.startLineNumber !== lineNumber) continue;
+    const opts = dec.options;
+    const firstLineClass = opts.firstLineDecorationClassName ?? '';
+    if (
+      opts.afterContentClassName === 'inline-folded' ||
+      firstLineClass.includes('folding-collapsed') ||
+      firstLineClass.includes('folding-manual-collapsed')
+    ) {
+      return 'collapsed';
+    }
+    if (
+      firstLineClass.includes('folding-expanded') ||
+      firstLineClass.includes('folding-manual-expanded')
+    ) {
+      isExpanded = true;
+    }
+  }
+  return isExpanded ? 'expanded' : null;
+}
+
+function resolveTouchFoldAction(
+  editor: monaco.editor.IStandaloneCodeEditor,
+  clientX: number,
+  clientY: number,
+): { lineNumber: number; action: 'fold' | 'unfold' } | null {
+  const model = editor.getModel();
+  if (!model) return null;
+  const target = editor.getTargetAtClientPoint(clientX, clientY);
+  if (!target) return null;
+
+  const lineNumber = target.range?.startLineNumber ?? target.position?.lineNumber;
+  if (!lineNumber || lineNumber < 1 || lineNumber > model.getLineCount()) return null;
+
+  const state = getFoldStateAtLine(model, lineNumber);
+  if (!state) return null;
+
+  if (target.type === monaco.editor.MouseTargetType.GUTTER_LINE_DECORATIONS) {
+    return { lineNumber, action: state === 'collapsed' ? 'unfold' : 'fold' };
+  }
+
+  if (state === 'collapsed') {
+    if (target.type === monaco.editor.MouseTargetType.CONTENT_EMPTY) {
+      const detail = target.detail as { isAfterLines?: boolean } | null | undefined;
+      if (!detail?.isAfterLines) {
+        return { lineNumber, action: 'unfold' };
+      }
+    } else if (target.type === monaco.editor.MouseTargetType.CONTENT_TEXT) {
+      const maxCol = model.getLineMaxColumn(lineNumber);
+      const col = target.range?.startColumn ?? target.position?.column ?? 0;
+      if (col >= maxCol) {
+        return { lineNumber, action: 'unfold' };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Work around two Monaco mobile touch-folding bugs:
+ * 1. On phones, Monaco's `PointerEventHandler` ignores touch `pointerdown` yet
+ *    forwards touch `pointerup` alongside compatibility `mousedown`/`mouseup`,
+ *    while `FoldingController.onEditorMouseUp` leaves `mouseDownInfo` stale—so
+ *    a second tap on a folded gutter icon unfolds on `pointerup` and immediately
+ *    re-folds on compatibility `mouseup`.
+ * 2. Taps on the inline `...` placeholder or after end-of-line are swallowed by
+ *    Monaco's `Gesture` tap handler and never reach `FoldingController`.
+ */
+function installTouchFoldingHandler(
+  container: HTMLElement,
+  editor: monaco.editor.IStandaloneCodeEditor,
+): void {
+  type ActiveTap = { id: number; x: number; y: number; time: number; moved: boolean };
+  let activePointer: ActiveTap | null = null;
+  let activeTouch: ActiveTap | null = null;
+  let suppressPairUntil = 0;
+  let suppressGestureTapUntil = 0;
+
+  const triggerFold = (lineNumber: number, action: 'fold' | 'unfold') => {
+    editor.trigger('mobile-touch-fold', action === 'unfold' ? 'editor.unfold' : 'editor.fold', {
+      selectionLines: [lineNumber - 1],
+      levels: 1,
+    });
+  };
+
+  const onPointerDown = (e: PointerEvent) => {
+    if (e.pointerType !== 'touch') return;
+    suppressPairUntil = 0;
+    suppressGestureTapUntil = 0;
+    if (!e.isPrimary || activePointer !== null) {
+      activePointer = null;
+      return;
+    }
+    activePointer = { id: e.pointerId, x: e.clientX, y: e.clientY, time: Date.now(), moved: false };
+  };
+
+  const onPointerMove = (e: PointerEvent) => {
+    if (e.pointerType !== 'touch' || !activePointer || activePointer.id !== e.pointerId) return;
+    if (Math.hypot(e.clientX - activePointer.x, e.clientY - activePointer.y) > TOUCH_TAP_MAX_MOVE_PX) {
+      activePointer.moved = true;
+    }
+  };
+
+  const onPointerCancel = (e: PointerEvent) => {
+    if (e.pointerType !== 'touch') return;
+    activePointer = null;
+  };
+
+  const onPointerUp = (e: PointerEvent) => {
+    if (e.pointerType !== 'touch') return;
+    const tap = activePointer;
+    activePointer = null;
+
+    if (Date.now() <= suppressPairUntil) {
+      suppressPairUntil = 0;
+      e.stopPropagation();
+      return;
+    }
+    if (!tap || tap.id !== e.pointerId || tap.moved || Date.now() - tap.time >= TOUCH_TAP_MAX_DURATION_MS) {
+      return;
+    }
+
+    const match = resolveTouchFoldAction(editor, e.clientX, e.clientY);
+    if (!match) return;
+
+    const until = Date.now() + 250;
+    suppressPairUntil = until;
+    suppressGestureTapUntil = until;
+    e.stopPropagation();
+    triggerFold(match.lineNumber, match.action);
+  };
+
+  const onTouchStart = (e: TouchEvent) => {
+    suppressPairUntil = 0;
+    suppressGestureTapUntil = 0;
+    if (e.touches.length !== 1) {
+      activeTouch = null;
+      return;
+    }
+    const t = e.touches[0];
+    activeTouch = { id: t.identifier, x: t.clientX, y: t.clientY, time: Date.now(), moved: false };
+  };
+
+  const onTouchMove = (e: TouchEvent) => {
+    if (!activeTouch) return;
+    if (e.touches.length !== 1) {
+      activeTouch.moved = true;
+      return;
+    }
+    const t = e.touches[0];
+    if (
+      t.identifier !== activeTouch.id ||
+      Math.hypot(t.clientX - activeTouch.x, t.clientY - activeTouch.y) > TOUCH_TAP_MAX_MOVE_PX
+    ) {
+      activeTouch.moved = true;
+    }
+  };
+
+  const onTouchCancel = () => {
+    activeTouch = null;
+  };
+
+  const onTouchEnd = (e: TouchEvent) => {
+    const tap = activeTouch;
+    activeTouch = null;
+
+    if (Date.now() <= suppressPairUntil) {
+      suppressPairUntil = 0;
+      // Prevent browser compatibility mouse events, but let `touchend` bubble to
+      // `document` so Monaco's Gesture tracker cleans up `activeTouches`.
+      e.preventDefault();
+      return;
+    }
+    if (!tap || tap.moved || Date.now() - tap.time >= TOUCH_TAP_MAX_DURATION_MS) {
+      return;
+    }
+
+    let ended: Touch | null = null;
+    for (let i = 0; i < e.changedTouches.length; i += 1) {
+      if (e.changedTouches[i].identifier === tap.id) {
+        ended = e.changedTouches[i];
+        break;
+      }
+    }
+    if (!ended) return;
+
+    const match = resolveTouchFoldAction(editor, ended.clientX, ended.clientY);
+    if (!match) return;
+
+    const until = Date.now() + 250;
+    suppressPairUntil = until;
+    suppressGestureTapUntil = until;
+    e.preventDefault();
+    triggerFold(match.lineNumber, match.action);
+  };
+
+  const onGestureTap = (e: Event) => {
+    if (Date.now() <= suppressGestureTapUntil) {
+      suppressGestureTapUntil = 0;
+      e.stopPropagation();
+    }
+  };
+
+  container.addEventListener('pointerdown', onPointerDown, true);
+  container.addEventListener('pointermove', onPointerMove, true);
+  container.addEventListener('pointercancel', onPointerCancel, true);
+  container.addEventListener('pointerup', onPointerUp, true);
+  container.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+  container.addEventListener('touchmove', onTouchMove, { capture: true, passive: true });
+  container.addEventListener('touchcancel', onTouchCancel, true);
+  container.addEventListener('touchend', onTouchEnd, { capture: true, passive: false });
+  container.addEventListener('-monaco-gesturetap', onGestureTap, true);
+
+  editor.onDidDispose(() => {
+    container.removeEventListener('pointerdown', onPointerDown, true);
+    container.removeEventListener('pointermove', onPointerMove, true);
+    container.removeEventListener('pointercancel', onPointerCancel, true);
+    container.removeEventListener('pointerup', onPointerUp, true);
+    container.removeEventListener('touchstart', onTouchStart, true);
+    container.removeEventListener('touchmove', onTouchMove, true);
+    container.removeEventListener('touchcancel', onTouchCancel, true);
+    container.removeEventListener('touchend', onTouchEnd, true);
+    container.removeEventListener('-monaco-gesturetap', onGestureTap, true);
+  });
+}
+
 export async function mountDewMonaco(options: {
   container: HTMLElement;
   initialCode: string;
@@ -792,8 +1029,11 @@ export async function mountDewMonaco(options: {
     suggestOnTriggerCharacters: true,
     parameterHints: { enabled: true },
     folding: true,
+    unfoldOnClickAfterEndOfLine: true,
     wordWrap: 'off',
   });
+
+  installTouchFoldingHandler(options.container, editor);
 
   // Sync light/dark theme toggle automatically
   const themeObserver = new MutationObserver(() => {
