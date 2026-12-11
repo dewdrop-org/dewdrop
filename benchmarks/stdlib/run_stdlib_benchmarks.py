@@ -257,7 +257,7 @@ def main() -> int:
         zig = find_zig()
         if zig:
             r = subprocess.run(
-                [zig, "build-exe", "-OReleaseFast", "-mcpu=x86_64_v3", str(BENCH_DIR / "stdlib_bench.zig"), f"-femit-bin={zig_bin}"],
+                [zig, "build-exe", "-OReleaseFast", "-mcpu=x86_64_v3", str(BENCH_DIR.parent / "zig" / "stdlib_bench.zig"), f"-femit-bin={zig_bin}"],
                 cwd=BUILD_DIR,
                 stderr=subprocess.PIPE,
                 text=True,
