@@ -4,16 +4,27 @@ export interface DocTableRow {
   col3: string;
 }
 
+export interface DocCodeBlock {
+  filename: string;
+  lang?: 'dew' | 'sh' | 'js' | 'wat' | 'plain';
+  playgroundExample?: string;
+  source: string;
+}
+
+export interface DocCallout {
+  title: string;
+  body: string;
+  tone?: 'note' | 'warning';
+}
+
 export interface DocSection {
   id: string;
   heading: string;
   paragraphs?: string[];
-  code?: {
-    filename: string;
-    lang?: 'dew' | 'sh' | 'plain';
-    playgroundExample?: string;
-    source: string;
-  };
+  steps?: string[];
+  callout?: DocCallout;
+  code?: DocCodeBlock;
+  codes?: DocCodeBlock[];
   table?: {
     headers: [string, string, string];
     rows: DocTableRow[];
@@ -67,7 +78,7 @@ mise use -g github:jtenner/dewdrop`,
         id: 'first-program',
         heading: 'Hello, world',
         paragraphs: [
-          'Save as `hello.dew` and run with `dew run hello.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew`.',
+          'Save as `hello.dew` and run with `dew run hello.dew`. The CLI automatically resolves the standard library modules your code references (`io`, `bytes`, `types`, and transitive dependencies) with no manual file lists.',
         ],
         code: {
           filename: 'hello.dew',
@@ -92,12 +103,12 @@ mise use -g github:jtenner/dewdrop`,
             {
               col1: 'dew compile -Dtarget=aarch64 -o hello.o hello.dew',
               col2: 'aarch64 ELF64',
-              col3: '64-bit ARM object file with NEON SIMD support.',
+              col3: '64-bit ARM object file with 128-bit NEON auto-vectorization.',
             },
             {
               col1: 'dew compile -Dtarget=riscv64 -o hello.o hello.dew',
               col2: 'riscv64 LP64D',
-              col3: '64-bit RISC-V object file scheduled for SiFive U74.',
+              col3: 'Scalar RV64GC by default; add `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization.',
             },
             {
               col1: 'dew compile -Dtarget=wasm32-wasi -o hello.wasm hello.dew',
@@ -127,6 +138,11 @@ mise use -g github:jtenner/dewdrop`,
         table: {
           headers: ['Command', 'Tool', 'What it does'],
           rows: [
+            {
+              col1: 'dew build / dew run [FILE ...]',
+              col2: 'dew + dewlink',
+              col3: 'Auto-discovers `dew.json`, auto-resolves stdlib modules (`--no-auto-stdlib` to opt out), and links on demand with executable DCE.',
+            },
             {
               col1: 'dew test path/to/file.dew',
               col2: 'dewtest',
@@ -198,7 +214,7 @@ bench "gcd throughput" {
         id: 'copy-vs-borrow',
         heading: 'Copy a value or borrow it in place',
         paragraphs: [
-          'Passing an `Array<T>` by value gives the callee its own copy, so the caller stays untouched. When you want to update an array in place without copying, pass `&items` as a `Ref<Array<T>>` borrow.',
+          'Passing an `Array<T>` by value gives the callee its own copy, so the caller stays untouched. When you want to update an array in place without copying, pass `&items` as a `Ref<Array<T>>` borrow—or dot-call a `Ref<Array<T>>` function directly on an owned `Array<T>` to auto-borrow with zero copy.',
         ],
         code: {
           filename: 'borrows.dew',
@@ -214,9 +230,14 @@ fn append_in_place(items: Ref<Array<U32>>, value: U32) -> U32 {
 pub fn main() -> U32 {
     let data: Array<U32> = [1, 2]
     let copy_len = append_to_copy(data, 99)
-    let shared_len = append_in_place(&data, 3)
-    // copy_len == 3, shared_len == 3, data[2] == 3
-    copy_len + shared_len + data[2]
+    // Dot-call auto-borrows owned Array<U32> -> Ref<Array<U32>>
+    let shared_len = data.append_in_place(3)
+
+    var total: U32 = 0
+    for n in data {
+        total = total + n
+    }
+    copy_len + shared_len + total
 }`,
         },
       },
@@ -224,19 +245,19 @@ pub fn main() -> U32 {
         id: 'region-table',
         heading: 'What the runtime checks',
         paragraphs: [
-          'Because every handle tracks its bounds and generation, invalid memory access never corrupts state silently. Instead, the program traps with exit code 70.',
+          'Every command runs with 256 bounded activation scratch slots. Because every handle tracks its bounds and generation, invalid memory access never corrupts state silently—instead, the program traps with exit code 70.',
         ],
         table: {
           headers: ['Primitive', 'How it works', 'If a check fails'],
           rows: [
             {
               col1: 'Array<T>',
-              col2: 'Growable array stored in the frame region and reclaimed on return.',
+              col2: 'Growable array of scalars, `String`, `Ref<T>`, or inline structs/enums/tuples (structs may also own `Array<T>` fields). `Array<U8>` is packed 1B/elem with 64-byte alignment and 64-byte zeroed slack.',
               col3: 'Out-of-bounds access traps with exit code 70.',
             },
             {
               col1: 'Ref<Array<T>>',
-              col2: 'Checked borrow created with `&arr` to mutate an array without copying.',
+              col2: 'Checked borrow created with `&arr` (or auto-borrowed via dot-call) to mutate an array without copying.',
               col3: 'Using a borrow after its frame returns traps with exit code 70.',
             },
             {
@@ -286,31 +307,34 @@ fn pack_pair(lo: U32, hi: U32) -> U64 {
       },
       {
         id: 'method-calls',
-        heading: 'Chain calls with dot syntax',
+        heading: 'Type-namespaced methods and dot chains',
         paragraphs: [
-          'You can call any free function with dot syntax (`value.f(arg)`), which rewrites directly to `f(value, arg)`. Chains can span multiple lines without extra parentheses, and they work the same way with generics and borrows.',
+          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `Ref<T>` receivers on arrays and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
         ],
         code: {
           filename: 'dot_calls.dew',
           playgroundExample: 'dot-calls',
           source: `struct Vec2 { x: U32; y: U32 }
 
-fn translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
+fn Vec2::new(x: U32, y: U32) -> Vec2 {
+    Vec2::{ x: x; y: y }
+}
+
+fn Vec2::translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
     Vec2::{ x: v.x + dx; y: v.y + dy }
 }
 
-fn manhattan(v: Vec2) -> U32 {
+fn Vec2::manhattan(v: Vec2) -> U32 {
     v.x + v.y
 }
 
 fn identity<t>(x: t) -> t { x }
 
 pub fn main() -> U32 {
-    // Equivalent to identity::<U32>(manhattan(translate(Vec2::{ x: 10; y: 12 }, 8, 12)))
-    Vec2::{ x: 10; y: 12 }
+    Vec2::new(10, 12)
         .translate(8, 12)
         .manhattan()
-        .identity::<U32>()
+        .identity::<U32>() // 42
 }`,
         },
       },
@@ -362,9 +386,9 @@ pub fn main() -> U32 {
     sections: [
       {
         id: 'structs-and-enums',
-        heading: 'Define variants and match every case',
+        heading: 'Define variants, methods, and `Array<Enum>`',
         paragraphs: [
-          'Separate named fields with newlines or semicolons (`;`), never commas. Both `Option<T>` and `Result<T, E>` are built into the prelude so you can return missing values or errors clearly.',
+          'Separate named fields with newlines or semicolons (`;`), never commas. Attach methods directly with `fn Shape::area(...)`, store inline structs or enums directly in `Array<T>`, and iterate with `for s in shapes`. Both `Option<T>` and `Result<T, E>` are built into the prelude.',
         ],
         code: {
           filename: 'shapes.dew',
@@ -375,7 +399,7 @@ pub fn main() -> U32 {
     Rect { width: U32; height: U32 }
 }
 
-fn area_approx(s: Shape) -> U32 {
+fn Shape::area(s: Shape) -> U32 {
     match s {
         Empty => 0
         Circle(r) => r * r * 3
@@ -383,9 +407,12 @@ fn area_approx(s: Shape) -> U32 {
     }
 }
 
-fn safe_div(a: U32, b: U32) -> Option<U32> {
-    guard b == 0 return None
-    Some(a / b)
+fn total_area(shapes: Ref<Array<Shape>>) -> U32 {
+    var sum: U32 = 0
+    for s in shapes {
+        sum = sum + s.area()
+    }
+    sum
 }`,
         },
       },
@@ -393,7 +420,7 @@ fn safe_div(a: U32, b: U32) -> Option<U32> {
         id: 'decorators-table',
         heading: 'Data layouts and compile-time guards',
         paragraphs: [
-          'When you need tighter type boundaries or platform-specific code, use opaque newtypes and `#` directives.',
+          'Structs can also own growable `Array<T>` fields with deterministic deep-copy semantics, while opaque newtypes and `#` directives enforce tighter type and platform boundaries.',
         ],
         table: {
           headers: ['Construct', 'Syntax', 'How it behaves'],
@@ -401,12 +428,12 @@ fn safe_div(a: U32, b: U32) -> Option<U32> {
             {
               col1: 'Tuple',
               col2: 'let (a, b): (U32, Bool) = (42, true)',
-              col3: 'Fixed-layout inline pair or group of values.',
+              col3: 'Fixed-layout inline pair or group (2–4 scalar fields); destructures in `let` and `for (a, b) in pairs`.',
             },
             {
-              col1: 'Struct',
-              col2: 'struct Vec2 { mut x: F64; mut y: F64 }',
-              col3: 'Nominal value record where mutable fields use explicit `mut`.',
+              col1: 'Struct & Owned Arrays',
+              col2: 'struct Path { points: Array<Point>; mut scale: U32 }',
+              col3: 'Nominal value record; mutable fields use `mut`, and owned `Array<T>` fields deep-copy on value pass/return.',
             },
             {
               col1: 'Opaque Newtype',
@@ -470,8 +497,8 @@ fn require_nonzero(b: U32) -> U32 {
               col3: 'Runs in deterministic serial order under WASI.',
             },
             {
-              col1: '128-bit SIMD + -fp16',
-              col2: 'Lowers to AVX2/FMA/BMI on x86-64, NEON on AArch64, and RVV 1.0 on RV64.',
+              col1: '128-bit SIMD + auto-vec',
+              col2: 'AVX2/FMA/BMI on x86-64, 128-bit NEON on AArch64, and opt-in `-Drvv=true` RVV 1.0 on RV64 (scalar RV64GC default).',
               col3: 'Lowers to WebAssembly SIMD 128 and FP16.',
             },
           ],
@@ -517,22 +544,27 @@ pub fn main() -> U32 {
             {
               col1: '-Dtarget=x86_64',
               col2: 'ELF64 / Mach-O / PE',
-              col3: 'Uses x86-64-v3 by default and links statically without libc on Linux.',
+              col3: 'x86-64-v3 default, static zero-libc Linux with on-demand runtime linking & DCE, plus full native macOS/Windows stdlib parity (`ws2_32.dll` on demand on Windows).',
             },
             {
               col1: '-Dtarget=aarch64',
               col2: 'ELF64 / Mach-O',
-              col3: 'Targets Apple Silicon and Linux ARM64 with NEON.',
+              col3: 'Optimizing AArch64 backend with 128-bit NEON auto-vectorization for Linux and Apple Silicon.',
             },
             {
               col1: '-Dtarget=riscv64',
               col2: 'ELF64 (LP64D)',
-              col3: 'Scheduled for SiFive U74, with optional RVV 1.0 vector support.',
+              col3: 'Scalar RV64GC default (SiFive U74 safe); add `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization.',
             },
             {
               col1: '-Dtarget=wasm32-wasi',
               col2: 'WASI Preview 1 / 2',
               col3: 'Add `--wasi2` to emit WASI 0.2 components.',
+            },
+            {
+              col1: '-Dtarget=wasm32-unknown',
+              col2: 'Core Wasm (.wasm)',
+              col3: 'Standalone multi-memory Wasm module. Pair with `freestanding;` for zero runtime imports (see **Wasm Freestanding ABI**).',
             },
             {
               col1: '-Dtarget=wasm32-js',
@@ -545,24 +577,467 @@ pub fn main() -> U32 {
     ],
   },
   {
+    slug: 'wasm-freestanding-abi',
+    group: 'Standard Library & Targets',
+    title: 'WebAssembly Freestanding ABI Tutorial',
+    shortTitle: 'Wasm Freestanding ABI',
+    lead: 'Build zero-runtime, zero-import WebAssembly modules with `freestanding;` and `-Dtarget=wasm32-unknown`. Learn the two-memory contract, the compiler-provided host stack API, passive-data UTF-8 strings, and how complicated `#repr(C)` structs are returned on the stack via `sret`.',
+    sections: [
+      {
+        id: 'overview',
+        heading: 'When to use freestanding Wasm',
+        paragraphs: [
+          'If you want automatic JavaScript and TypeScript bindings for Dew’s managed collections, compile with `-Dtarget=wasm-js`. Reach for `freestanding;` with `-Dtarget=wasm32-unknown` when you want a tiny, standalone core Wasm module with **zero checked-runtime (`rt.*`) imports**—ideal for plugins, compute/DSP kernels, custom JS/Rust/Go/Wasmtime embedders, or writing a runtime itself.',
+          'Place `freestanding;` as the very first tokens of your first source file and compile directly to a `.wasm` binary. Neither `dew compile` nor `dew build` links the checked runtime for `wasm32-unknown`.',
+        ],
+        code: {
+          filename: 'build.sh',
+          lang: 'sh',
+          source: `# Compile a freestanding Dew module straight to a standalone core Wasm binary
+dew compile -Dtarget=wasm32-unknown -o abi_demo.wasm abi_demo.dew
+
+# Equivalent: dew build emits the core module directly for wasm32-unknown
+dew build -Dtarget=wasm32-unknown -o abi_demo.wasm abi_demo.dew`,
+        },
+      },
+      {
+        id: 'abi-contract',
+        heading: 'The binary contract: two memories, globals & types',
+        paragraphs: [
+          'A `freestanding;` Wasm module strips all implicit scratch marks, restores, recursion counters, and checked-runtime calls. Every `export fn` and `pub fn` is exported under its exact Dew name, private `fn` stays internal, and only explicit `extern "<ns>"` blocks you declare appear as Wasm imports.',
+          'To keep host data completely isolated from internal runtime state, the compiler defines and exports **two** linear memories (each starting at 1 page / 64 KiB, completely zeroed at startup): **memory `0` (`"memory"`)** is untouched by the host ABI and reserved for low-level internal storage (`extern "dew.raw"` `load*`/`store*`), while **memory `1` (`"$application"`)** is the dedicated host-facing stack used by `Ptr<T>`/`MutPtr<T>`, `raw_read`/`raw_write`/`raw_mem_*`, strings, local stack allocations, and `#repr(C)` structs.',
+        ],
+        callout: {
+          tone: 'note',
+          title: 'On-demand host stack & true void () returns',
+          body: 'The compiler only emits the host stack pointer global (`$__host_sp`) and the `__dew_stack_*` exports when your module actually uses the host stack, strings, `#repr(C)` structs, or stack locals—minimal scalar/memory-0 modules emit no extra globals or exports. Exported `-> Unit` and `sret` functions emit true WebAssembly void `()` (0 results), matching `extern` `-> Unit` imports.',
+        },
+        table: {
+          headers: ['Dew boundary type', 'Wasm signature', 'Host contract (JS / embedder)'],
+          rows: [
+            {
+              col1: 'Bool · U8 · U16 · U32 · USize',
+              col2: 'i32',
+              col3: 'Unsigned / zero-extended (`USize` is 32-bit on `wasm32`). In JS, normalize unsigned `U32`/`USize` returns with `>>> 0` and `Bool` with `!== 0`.',
+            },
+            {
+              col1: 'I8 · I16 · I32 · ISize',
+              col2: 'i32',
+              col3: 'Signed two’s complement; Dew sign-extends narrow `I8`/`I16` parameters on entry.',
+            },
+            {
+              col1: 'U64 · I64',
+              col2: 'i64',
+              col3: 'Passed and returned as `BigInt` in JS (use `BigInt.asUintN(64, v)` for unsigned `U64`).',
+            },
+            {
+              col1: 'F32 · F64',
+              col2: 'f32 · f64',
+              col3: 'Standard IEEE-754 numbers (`number` in JS).',
+            },
+            {
+              col1: 'opaque enum Id { Id(U32) }',
+              col2: 'Inner scalar',
+              col3: 'Single-variant, single-payload tuple enums erase completely to their inner scalar with zero tag word.',
+            },
+            {
+              col1: 'Unit (return only)',
+              col2: '() (void)',
+              col3: 'Zero Wasm results for both exported Dew `-> Unit` functions (`undefined` in JS) and `extern` `-> Unit` imports.',
+            },
+            {
+              col1: 'Ptr<T> · MutPtr<T>',
+              col2: 'i32',
+              col3: 'Byte offset in memory `1` (`$application`). Works with `stdlib/ptr.dew` directly in freestanding mode.',
+            },
+            {
+              col1: 'String',
+              col2: 'i32',
+              col3: 'Pointer to UTF-8 byte `0` in memory `1` (`$application`), preceded by a 4-byte LE `byte_len` at `ptr - 4` and terminated by `0x00` at `ptr + len`.',
+            },
+            {
+              col1: '#repr(C) struct (param)',
+              col2: 'i32',
+              col3: 'Pointer to a caller-allocated struct in memory `1` (`$application`), matching `sizeof`/`alignof`/`offsetof`.',
+            },
+            {
+              col1: '#repr(C) struct (return)',
+              col2: 'leading param 0: i32 -> ()',
+              col3: 'Caller allocates the output slot on `$application` and passes its offset as the **first** Wasm argument (`$out`); the function writes the struct and returns void `()`.',
+            },
+          ],
+        },
+      },
+      {
+        id: 'host-stack-api',
+        heading: 'The built-in host stack & globals (what functions to call)',
+        paragraphs: [
+          'You do **not** need to write a stack allocator by hand. Whenever a freestanding Wasm module uses strings, `#repr(C)` structs, `host_stack_*`, or local stack buffers, the compiler emits a mutable Wasm global stack pointer (`$__host_sp`, global `0`, initialized to `64` so addresses `0..63` stay reserved as a null-pointer guard) and exports four host stack functions operating on memory `1` (`$application`).',
+          'Guest Dew code gets matching built-in intrinsics (`host_stack_save`, `host_stack_alloc`, `host_stack_restore`, `host_stack_reset`) with zero boilerplate, plus direct Wasm global intrinsics (`host_sp_get`, `host_sp_set`, `global_get`, `global_set`) for scalar `static` and `static mut` globals. Allocations automatically call `memory.grow 1` when needed, and invalid restores (`mark < 64` or `mark > sp`) or non-power-of-two alignments trap deterministically.',
+        ],
+        table: {
+          headers: ['Host export (Wasm)', 'Guest intrinsic (Dew)', 'Behavior on memory 1 (`$application`)'],
+          rows: [
+            {
+              col1: '__dew_stack_save() -> i32',
+              col2: 'host_stack_save() -> USize',
+              col3: 'Returns the current `$__host_sp` watermark (starts at `64`).',
+            },
+            {
+              col1: '__dew_stack_alloc(size, align) -> i32',
+              col2: 'host_stack_alloc(size, align) -> USize',
+              col3: 'Aligns `$__host_sp` up to `align` (power of two), grows memory `1` if needed, advances `$__host_sp`, and returns the allocated offset.',
+            },
+            {
+              col1: '__dew_stack_restore(mark) -> ()',
+              col2: 'host_stack_restore(mark) -> Unit',
+              col3: 'Rewinds `$__host_sp` to `mark`, reclaiming the whole frame in O(1). Traps if `mark < 64` or `mark > sp`.',
+            },
+            {
+              col1: '__dew_stack_reset() -> ()',
+              col2: 'host_stack_reset() -> Unit',
+              col3: 'Resets `$__host_sp` back to `64` (useful between top-level host requests).',
+            },
+            {
+              col1: '— (Wasm globals)',
+              col2: 'global_get(G) / unsafe { global_set(G, v) }',
+              col3: 'Reads or updates a scalar `static` / `static mut` Wasm global (`host_sp_get` / `host_sp_set` target global `0`).',
+            },
+          ],
+        },
+        codes: [
+          {
+            filename: 'abi_demo.dew (globals & stack)',
+            lang: 'dew',
+            source: `freestanding;
+
+// Scalar static mut lowers directly to a mutable WebAssembly global.
+static mut CALL_COUNT: U32 = 0u32
+
+export fn next_call_id() -> U32 {
+    let next = unsafe { global_get(CALL_COUNT) } + 1u32
+    unsafe { global_set(CALL_COUNT, next) }
+    next
+}
+
+// Guest code can allocate directly on memory 1 ($application) using host_stack_alloc.
+export fn alloc_scratch_u64(val: U64) -> USize {
+    let p = host_stack_alloc(8usize, 8usize)
+    unsafe { raw_write::<U64>(p, val) }
+    p
+}`,
+          },
+          {
+            filename: 'host_frame.mjs',
+            lang: 'js',
+            source: `// Wrap every host call in a save/restore frame on memory 1 ($application).
+function withStackFrame(wasm, fn) {
+  const mark = wasm.__dew_stack_save() >>> 0;
+  try {
+    return fn();
+  } finally {
+    wasm.__dew_stack_restore(mark);
+  }
+}`,
+          },
+        ],
+      },
+      {
+        id: 'strings',
+        heading: 'Passing and extracting UTF-8 strings',
+        paragraphs: [
+          'Ordinary `"..."` string literals, `const` strings, and `b"..."` byte arrays work directly in `freestanding;` Wasm with **zero checked-runtime imports**. The compiler stores literal bytes in a **WebAssembly passive data segment** (keeping both `memory` and `$application` completely zeroed at startup) and copies a literal onto memory `1`’s stack on demand with `memory.init`.',
+          'Every `String` crossing the freestanding ABI uses a single 32-bit pointer `ptr` into memory `1` (`$application`) with a length prefix and trailing NUL byte: `[u32 byte_len (4B LE)][UTF-8 bytes...][0x00]`, where `ptr` points directly to byte `0` of the UTF-8 payload (`ptr - 4` holds `byte_len`, `ptr + byte_len` holds `0`). To read a returned string in JS, read `len` at `ptr - 4` and decode `[ptr .. ptr + len)` from a **fresh** `wasm["$application"].buffer`.',
+        ],
+        codes: [
+          {
+            filename: 'abi_demo.dew (strings)',
+            lang: 'dew',
+            source: `const PREFIX: String = "Hello, "
+
+// Returning a string literal copies from the passive data segment onto $application.
+export fn get_greeting() -> String {
+    "Hello, Dewdrop 💧!"
+}
+
+// Build a dynamic string in [u32 len][utf8...][0] format on memory 1 ($application).
+export fn concat_greeting(name: String) -> String {
+    let p_len = usize_from_u32(PREFIX.len)
+    let n_len = usize_from_u32(name.len)
+    let total = p_len + n_len + 1usize
+    let base = host_stack_alloc(4usize + total + 1usize, 4usize)
+    let out = base + 4usize
+    unsafe {
+        raw_write::<U32>(base, u32_from_usize_trunc(total))
+        raw_mem_copy(out, str_ptr(PREFIX), p_len)
+        raw_mem_copy(out + p_len, str_ptr(name), n_len)
+        raw_write::<U8>(out + p_len + n_len, u8_from_u32_trunc('!'))
+        raw_write::<U8>(out + total, 0u8)
+        str_from_ptr(out)
+    }
+}`,
+          },
+          {
+            filename: 'host_strings.mjs',
+            lang: 'js',
+            source: `const utf8Enc = new TextEncoder();
+const utf8Dec = new TextDecoder('utf-8');
+
+function pushString(wasm, str) {
+  const raw = utf8Enc.encode(str);
+  const base = wasm.__dew_stack_alloc(4 + raw.length + 1, 4) >>> 0;
+  // Always read wasm["$application"].buffer fresh — memory.grow detaches older views!
+  const dv = new DataView(wasm['$application'].buffer);
+  const u8 = new Uint8Array(wasm['$application'].buffer);
+  dv.setUint32(base, raw.length, true);
+  u8.set(raw, base + 4);
+  u8[base + 4 + raw.length] = 0;
+  return base + 4;
+}
+
+function readString(wasm, ptr) {
+  const p = ptr >>> 0;
+  if (p === 0) return null;
+  const dv = new DataView(wasm['$application'].buffer);
+  const u8 = new Uint8Array(wasm['$application'].buffer);
+  const len = dv.getUint32(p - 4, true);
+  return utf8Dec.decode(u8.subarray(p, p + len));
+}
+
+const greeting = withStackFrame(wasm, () => {
+  const namePtr = pushString(wasm, 'Wasm');
+  return readString(wasm, wasm.concat_greeting(namePtr)); // "Hello, Wasm!"
+});`,
+          },
+        ],
+      },
+      {
+        id: 'structs-on-stack',
+        heading: 'Returning complicated `#repr(C)` structs on the stack (`sret`)',
+        paragraphs: [
+          'Freestanding Wasm supports `#repr(C)` structs directly in function signatures—including nested structs, mixed scalar widths, `String` fields, and inline `[U8; N]` arrays—using the same **caller-allocated leading `sret`** convention as C and Rust on `wasm32-unknown-unknown`.',
+          'In Dew, return the struct by value (`export fn build_report(...) -> Report`). In WebAssembly, the compiler adds a hidden first parameter `$out: i32` pointing to caller-allocated memory in `$application` and changes the Wasm return type to void `()`. Export `sizeof`, `alignof`, and `offsetof` queries (each folds to a single `i32.const`) so the host reads every field at the exact compiler-computed byte offset without guessing padding.',
+        ],
+        table: {
+          headers: ['Field', 'Type', 'Byte offset in `$application` (wasm32 `#repr(C)`)'],
+          rows: [
+            {
+              col1: 'header',
+              col2: 'Header (`U16`, `U8`, pad 1B, `U32`)',
+              col3: 'Offset `0` (8 bytes; `version` @ +0, `flags` @ +2, `id` @ +4).',
+            },
+            {
+              col1: 'total',
+              col2: 'U64',
+              col3: 'Offset `8` (8-byte aligned little-endian unsigned 64-bit integer).',
+            },
+            {
+              col1: 'score',
+              col2: 'F64',
+              col3: 'Offset `16` (8-byte aligned IEEE-754 double).',
+            },
+            {
+              col1: 'label',
+              col2: 'String (`i32` ptr in `$application`)',
+              col3: 'Offset `24` (4-byte pointer to `[len][utf8...][0]` on the same stack frame).',
+            },
+            {
+              col1: 'tag',
+              col2: '[U8; 4]',
+              col3: 'Offset `28` (4 inline bytes → **32 bytes total, align 8**).',
+            },
+          ],
+        },
+        codes: [
+          {
+            filename: 'abi_demo.dew (structs)',
+            lang: 'dew',
+            source: `#repr(C)
+struct Header {
+    version: U16
+    flags: U8
+    id: U32
+}
+
+#repr(C)
+struct Report {
+    header: Header
+    total: U64
+    score: F64
+    label: String
+    tag: [U8; 4]
+}
+
+// Layout queries fold to i32.const on wasm32 — query once at startup.
+export fn report_size() -> USize { sizeof::<Report>() }
+export fn report_align() -> USize { alignof::<Report>() }
+export fn report_off_header() -> USize { offsetof::<Report>("header") }
+export fn report_off_total() -> USize { offsetof::<Report>("total") }
+export fn report_off_score() -> USize { offsetof::<Report>("score") }
+export fn report_off_label() -> USize { offsetof::<Report>("label") }
+export fn report_off_tag() -> USize { offsetof::<Report>("tag") }
+export fn header_off_version() -> USize { offsetof::<Header>("version") }
+export fn header_off_flags() -> USize { offsetof::<Header>("flags") }
+export fn header_off_id() -> USize { offsetof::<Header>("id") }
+
+fn make_header(id: U32) -> Header {
+    Header::{ version: 2u16; flags: 5u8; id: id }
+}
+
+// Wasm signature: (param $out i32, name i32, id i32, total i64, score f64) -> ()
+export fn build_report(name: String, id: U32, total: U64, score: F64) -> Report {
+    let _ = next_call_id()
+    Report::{
+        header: make_header(id)
+        total: total
+        score: score
+        label: concat_greeting(name)
+        tag: b"DEW\\0"
+    }
+}
+
+// Passing a #repr(C) struct back into Dew takes its i32 offset in $application.
+export fn sum_report_fields(r: Report) -> U64 {
+    let id = u64_from_u32(r.header.id)
+    let label_len = u64_from_u32(r.label.len)
+    let first_tag = u64_from_u32(u32_from_u8(r.tag[0]))
+    r.total + id + label_len + first_tag
+}`,
+          },
+          {
+            filename: 'host_struct.mjs',
+            lang: 'js',
+            source: `import fs from 'node:fs/promises';
+
+const wasmBytes = await fs.readFile('./abi_demo.wasm');
+const { instance } = await WebAssembly.instantiate(wasmBytes);
+const wasm = instance.exports;
+
+// Read #repr(C) layout once at startup (size: 32, align: 8)
+const layout = {
+  size: wasm.report_size() >>> 0,
+  align: wasm.report_align() >>> 0,
+  header: wasm.report_off_header() >>> 0,
+  total: wasm.report_off_total() >>> 0,
+  score: wasm.report_off_score() >>> 0,
+  label: wasm.report_off_label() >>> 0,
+  tag: wasm.report_off_tag() >>> 0,
+  hdrVersion: wasm.header_off_version() >>> 0,
+  hdrFlags: wasm.header_off_flags() >>> 0,
+  hdrId: wasm.header_off_id() >>> 0,
+};
+
+function callBuildReport(name, id, total, score) {
+  return withStackFrame(wasm, () => {
+    const out = wasm.__dew_stack_alloc(layout.size, layout.align) >>> 0;
+    const namePtr = pushString(wasm, name);
+
+    // Leading sret argument ($out) comes first; return value is void (undefined)
+    wasm.build_report(out, namePtr, id >>> 0, BigInt(total), score);
+
+    // Re-read $application.buffer AFTER calling into Wasm
+    const dv = new DataView(wasm['$application'].buffer);
+    const bytes = new Uint8Array(wasm['$application'].buffer);
+    const hdr = out + layout.header;
+    const labelPtr = dv.getUint32(out + layout.label, true);
+
+    return {
+      header: {
+        version: dv.getUint16(hdr + layout.hdrVersion, true),
+        flags: dv.getUint8(hdr + layout.hdrFlags),
+        id: dv.getUint32(hdr + layout.hdrId, true),
+      },
+      total: dv.getBigUint64(out + layout.total, true),
+      score: dv.getFloat64(out + layout.score, true),
+      label: readString(wasm, labelPtr),
+      tag: Array.from(bytes.subarray(out + layout.tag, out + layout.tag + 4)),
+      checksum: wasm.sum_report_fields(out),
+    };
+  });
+}
+
+console.log(callBuildReport('Wasm', 77, 12345678901234567n, 98.5));`,
+          },
+        ],
+      },
+      {
+        id: 'call-order',
+        heading: 'Host lifecycle: what to call, in order',
+        paragraphs: [
+          'Whether your host is JavaScript, Rust (`wasmtime`), Go (`wazero`), or C, follow the same five-step sequence on every call into a freestanding Wasm module:',
+        ],
+        steps: [
+          '**Instantiate once:** Pass only your own `extern` namespaces (or none at all). Both `memory` (0) and `$application` (1) start zeroed with zero `rt.*` or WASI imports.',
+          '**Query `#repr(C)` layout constants once:** Cache `sizeof`, `alignof`, and `offsetof` exports at startup so your host never hardcodes C struct alignment or padding.',
+          '**Open a host stack frame before each call:** Call `const mark = wasm.__dew_stack_save() >>> 0` and wrap the call in `try { ... } finally { wasm.__dew_stack_restore(mark) }`.',
+          '**Stage inputs & reserve `sret` slots:** Call `wasm.__dew_stack_alloc(size, align)` on `$application` for any input strings, input structs, or leading `sret` output struct, copy input bytes in, and invoke the Dew export (passing `$out` as argument `0` for struct returns).',
+          '**Re-acquire `wasm["$application"].buffer` before reading outputs:** Because `__dew_stack_alloc` or guest `host_stack_alloc` may invoke `memory.grow 1`, always create fresh `DataView` / `Uint8Array` views *after* the Wasm call returns, extract all strings and struct fields into host values, and let `finally` call `wasm.__dew_stack_restore(mark)`.',
+        ],
+      },
+      {
+        id: 'sharp-edges',
+        heading: 'Sharp edges & freestanding rules to keep in mind',
+        paragraphs: [
+          'Freestanding Wasm stays intentionally close to raw WebAssembly. Keep these six rules in mind to avoid subtle bugs:',
+        ],
+        table: {
+          headers: ['Rule / Gotcha', 'What happens', 'What to do instead'],
+          rows: [
+            {
+              col1: 'Detached ArrayBuffer',
+              col2: 'Any `memory.grow 1` inside `__dew_stack_alloc` or guest `host_stack_alloc` detaches previously created JS `Uint8Array` / `DataView` views.',
+              col3: 'Never cache `wasm["$application"].buffer` across calls; construct fresh views right after each Wasm call returns.',
+            },
+            {
+              col1: 'Multi-memory & bulk-memory',
+              col2: 'Freestanding modules export `memory` (0) and `$application` (1) and use `memory.copy` / `memory.init` (enabled by default in Node.js 20+, modern browsers, and Wasmtime).',
+              col3: 'If embedding an older Wasm engine or disassembler, enable the multi-memory and bulk-memory proposals (`wasm2wat --enable-all`).',
+            },
+            {
+              col1: 'addr_of(static) on Wasm',
+              col2: 'Scalar `static` / `static mut` items live in Wasm globals, which have no linear-memory address, so `addr_of(G)` is rejected at compile time on Wasm.',
+              col3: 'Read and write scalar globals with `global_get(G)` and `unsafe { global_set(G, v) }`, or store addressable state in memory `0` / `1`.',
+            },
+            {
+              col1: 'Non-constant `/` and `%`',
+              col2: 'Ordinary integer division/remainder inserts a `numeric_trap` guard, which freestanding rejects unless the divisor is a nonzero constant.',
+              col3: 'Check `b == 0` yourself and call `extern "dew.raw"` `u32_div_nonzero` / `u32_rem_nonzero`.',
+            },
+            {
+              col1: 'JS unsigned sign bits',
+              col2: 'WebAssembly `i32` values arrive in JS as signed 32-bit ints, so pointers or `U32` values above `2^31 - 1` look negative.',
+              col3: 'Always apply `>>> 0` on returned `U32`/`USize` values and `BigInt.asUintN(64, v)` on `U64` values.',
+            },
+            {
+              col1: 'Stack frame lifetime',
+              col2: 'Pointers to returned strings or structs in `$application` are invalidated as soon as `__dew_stack_restore(mark)` or `__dew_stack_reset()` runs.',
+              col3: 'Decode strings and copy struct fields into host objects before restoring the stack mark.',
+            },
+          ],
+        },
+      },
+    ],
+  },
+  {
     slug: 'stdlib',
     group: 'Standard Library & Targets',
     title: 'Standard Library Reference',
-    shortTitle: 'stdlib (46 modules)',
+    shortTitle: 'stdlib (58 modules)',
     monoLabel: true,
-    lead: 'Dewdrop includes 46 source modules for collections, byte buffers, console I/O, files, CLI flags, networking, codecs, and freestanding primitives.',
+    lead: 'Dewdrop includes 58 source modules for collections, packed byte buffers, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, ULP-gated math, atomics, and freestanding primitives—with type-namespaced methods across 39 modules.',
     sections: [
       {
         id: 'usage',
-        heading: 'Include only what you use',
+        heading: 'Automatic stdlib resolution & `dew.json`',
         paragraphs: [
-          'Because package files share one flat scope, you include standard library modules by passing their file paths alongside your own source files, or by listing them in `dew.json`.',
+          'You no longer need to pass `stdlib/*.dew` paths manually: `dew` scans your sources against `stdlib/manifest.json` and pulls in required stdlib modules and transitive dependencies automatically. You can also pin modules in `dew.json` via `"stdlib": ["io", "flags", "yaml"]`, or pass `--no-auto-stdlib` to opt out.',
         ],
         code: {
           filename: 'build_with_stdlib.sh',
           lang: 'sh',
-          source: `./dew app.dew stdlib/files.dew stdlib/bytes.dew > build/app.o
-dewlink --target x86_64 --os linux build/app.o -o build/app`,
+          source: `# Automatically resolves referenced stdlib modules and links only what you use
+dew run app.dew
+dew build -o build/app app.dew`,
         },
       },
       {
@@ -574,81 +1049,86 @@ dewlink --target x86_64 --os linux build/app.o -o build/app`,
             {
               col1: 'hash.dew · btree.dew · heap.dew · lru.dew',
               col2: 'Collections',
-              col3: 'Hash maps, B-trees, heaps, LRU caches, tries, bloom filters, and Fenwick trees.',
+              col3: 'SWAR hash maps, B-trees, 4-ary heaps, LRU caches, tries, opaque `SlotKey` arenas, bloom filters, and Fenwick trees.',
             },
             {
-              col1: 'bytes.dew · binbuf.dew · swar.dew · slice.dew',
-              col2: 'Buffers & SWAR',
-              col3: 'Checked byte builders, binary codecs, and fast SWAR byte scanning.',
+              col1: 'bytes.dew · utf8.dew · binbuf.dew · swar.dew',
+              col2: 'Bytes & UTF-8',
+              col3: 'Packed 64B-aligned `Array<U8>`, SWAR/SIMD bulk byte & UTF-8 kernels, `StringList`, and typed binary codecs.',
             },
             {
               col1: 'io.dew · fs.dew · files.dew · path.dew',
               col2: 'Console & Files',
-              col3: '`write`, `write_ln`, `write_err`, `read_in`, buffered streams, sync file I/O, and paths.',
+              col3: '`write`, `write_ln`, `read_in`, buffered streams, opaque `Dir`/`File` sync FS, atomic writes, and portable paths across Linux, macOS, Windows, and WASI.',
             },
             {
-              col1: 'args.dew · flags.dew · env.dew · process.dew',
+              col1: 'args.dew · flags.dew · env.dew · process.dew · platform.dew',
               col2: 'CLI & Process',
-              col3: 'Cross-target argument reading (Linux and WASI), CLI flag parsing, environment variables, and process spawning.',
+              col3: 'Cross-target args, `Flags::*` parser, env/temp dirs, child processes, and compile-time target/OS introspection.',
             },
             {
-              col1: 'sockets.dew · net.dew · tls.dew · http.dew',
+              col1: 'sockets.dew · net.dew · tls.dew · http.dew · url.dew',
               col2: 'Networking',
-              col3: 'IPv4/IPv6 TCP and UDP sockets, host OpenSSL TLS, HTTP helpers, and URL parsing.',
+              col3: 'Opaque IPv4/IPv6 TCP & UDP sockets (Linux, macOS, Windows, WASI 0.2), Linux host OpenSSL TLS, HTTP/1.1 wire & redirect helpers, and URL parsing.',
             },
             {
-              col1: 'json.dew · base64.dew · hex.dew · numbers.dew',
-              col2: 'Codecs',
-              col3: 'Streaming JSON, base64 and hex codecs, and exact number formatting.',
+              col1: 'json.dew · yaml.dew · toml.dew · csv.dew · semver.dew · uuid.dew · glob.dew',
+              col2: 'Formats',
+              col3: 'Zero-DOM tape/node-table JSON, YAML 1.2 (`YamlDoc::*`), TOML 1.0 (`TomlDoc::*`), RFC 4180 CSV, SemVer 2.0, UUID v4/v7, and path globs.',
             },
             {
-              col1: 'arena.dew · alloc_foundation.dew · atomic.dew · ptr.dew',
-              col2: 'Freestanding',
-              col3: 'Arenas, atomics, and typed addresses for freestanding code.',
+              col1: 'crypto.dew · compress.dew · numbers.dew · math.dew',
+              col2: 'Crypto, Zip & Math',
+              col3: 'Zero-libc SHA-256/SHA-512, AVX2 BLAKE3, HKDF/PBKDF2, DEFLATE/zlib/gzip, Eisel-Lemire/Ryu floats, and ULP-gated transcendentals.',
+            },
+            {
+              col1: 'atomic.dew · arena.dew · alloc_foundation.dew · ptr.dew',
+              col2: 'Systems & Atomics',
+              col3: '`Atomic*`, `SpinLock`, `RwSpinLock`, `Once`, `WaitGroup`, `SpscRing`, typed addresses, and freestanding allocators.',
             },
           ],
         },
       },
       {
         id: 'console-and-flags',
-        heading: 'Build a CLI with `io.dew` and `flags.dew`',
+        heading: 'Build a CLI with `io.dew` and `Flags`',
         paragraphs: [
-          'Combine `stdlib/io.dew` and `stdlib/flags.dew` to read command-line flags and standard input with the same code on native Linux and WASI.',
+          'Combine `stdlib/io.dew` and `stdlib/flags.dew` to read command-line flags and standard input with the same code on native Linux, macOS, Windows, and WASI. Because `Flags` is a transparent alias for `Array<U8>`, call its methods with `Flags::...` qualification; `dew run greet.dew` resolves all stdlib dependencies automatically.',
         ],
         code: {
           filename: 'greet.dew',
           source: `pub fn main() -> I32 {
-    let cli = flags_new("greet", "Echo a line from stdin with a prefix.");
-    (&cli).flag_str("prefix", 'p', "Output prefix");
-    (&cli).flag_bool("help", 'h', "Show usage");
+    let cli = Flags::new("greet", "Echo a line from stdin with a prefix.")
+    Flags::str_flag(&cli, "prefix", 'p', "Output prefix")
+    Flags::bool_flag(&cli, "help", 'h', "Show usage")
 
-    if !(&cli).flags_parse() {
-        let err: Array<U8> = [];
-        let _ = (&cli).flags_error(&err);
-        let _ = write_err_ln_bytes(&err);
-        return 2;
+    if !Flags::parse(&cli) {
+        let err: Array<U8> = []
+        let _ = Flags::error(&cli, &err)
+        let _ = write_err_ln_bytes(&err)
+        return 2
     }
-    if (&cli).flag_has("help") {
-        let usage: Array<U8> = [];
-        let _ = (&cli).flags_format_usage(&usage, "[OPTIONS]");
-        let _ = write_bytes(&usage);
-        return 0;
-    }
-
-    let prefix: Array<U8> = [];
-    if !(&cli).flag_get("prefix", &prefix) {
-        let _ = bytes_append_string(&prefix, "Hello, ");
+    if Flags::has(&cli, "help") {
+        let usage: Array<U8> = []
+        let _ = Flags::format_usage(&cli, &usage, "[OPTIONS]")
+        let _ = write_bytes(&usage)
+        return 0
     }
 
-    let line: Array<U8> = [];
+    let prefix: Array<U8> = []
+    if !Flags::get(&cli, "prefix", &prefix) {
+        let _ = bytes_append_string(&prefix, "Hello, ")
+    }
+
+    let line: Array<U8> = []
     match read_in(&line, 256u32) {
         Ok(Some(_)) => {
-            let _ = write_bytes(&prefix);
-            let _ = write_ln_bytes(&line);
+            let _ = write_bytes(&prefix)
+            let _ = write_ln_bytes(&line)
             0
         }
         _ => {
-            let _ = write_err_ln("greet: missing stdin line");
+            let _ = write_err_ln("greet: missing stdin line")
             1
         }
     }

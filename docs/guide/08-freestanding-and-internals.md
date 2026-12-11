@@ -103,12 +103,12 @@ All **60** source files in `self_host/sources.txt`, grouped by subsystem:
 
 ## 4. Runtime, Driver & Self-Hosted Tooling Architecture
 
-- **`runtime/checked/`:** The freestanding Dew implementation of memory regions (`aggregates.dew`, `references.dew`, `roots.dew`), numeric traps (`numeric.dew`), lifecycle & callbacks (`lifecycle.dew`), task pool & OS thread backends (`tasks.dew`, `tasks_{linux,macos,windows}.dew`), accelerated collection kernels (`collections_*.dew`), Zig-style streams & sync FS (`streams.dew`, `fs.dew`), IPv4/IPv6 TCP+UDP & WASI 0.2 (`net*.dew`, `stdlib_io_wasip2.dew`, `wasi2_cabi.dew`), host TLS (`tls*.dew`, `tls_linux_openssl.c`), `wasm32-js` runtime (`wasm_js.dew`), and stdlib native services (`bytes.dew`, `codecs.dew`, `url.dew`, `json.dew`, `files.dew`, `time.dew`, `http.dew`).
+- **`runtime/checked/`:** The freestanding Dew implementation of memory regions (`aggregates.dew`, `references.dew`, `roots.dew`, including 256 scratch slots and packed 64-byte-aligned `Array<U8>` with 64-byte zeroed slack), numeric traps (`numeric.dew`), lifecycle & callbacks (`lifecycle.dew`), task pool & OS thread backends (`tasks.dew`, `tasks_{linux,macos,windows}.dew`), accelerated collection & SWAR/SIMD bulk byte/UTF-8 kernels (`collections_*.dew`, `ds_bytes_*`, `ds_utf8_*`), Zig-style streams, sync FS, and process/net backends across Linux, macOS, and Windows (`streams.dew`, `fs.dew`, `stdlib_io_{macos,windows}.dew`, `stdlib_proc_{macos,windows}.dew`, `net*.dew`, `stdlib_io_wasip2.dew`, `wasi2_cabi.dew`), host TLS (`tls*.dew`, `tls_linux_openssl.c`), `wasm32-js` runtime (`wasm_js.dew`), and stdlib native services (`bytes.dew`, `codecs.dew`, `url.dew`, `json.dew`, `files.dew`, `time.dew`, `http.dew`).
 - **`runtime/driver/`:** The freestanding Dew compiler host—CLI parsing (`options.dew`), 2-3-4 B-tree feature flag table (`features.dew`), source window cache (`scanner.dew`, `sources.dew`), 3 KiB artifact stager (`artifact.dew`), retained-tape packer (`tape.dew`), and Linux/macOS `dew test` dispatcher (`test_command.dew`).
 - **`runtime/bench/`:** Freestanding native benchmark harness (`native_harness.dew`) used by `dew bench`.
-- **`runtime/linux/` & `runtime/foundation/`:** Minimal assembly adapters for libc-free Linux startup/syscalls/TLS (x86-64, AArch64, RV64), macOS/Windows entry & Win64 ABI thunks, plus `runtime/linux/compiler_hot_paths.S` (14 `--wrap` x86-64 hot-path fast routines for compiler builds).
+- **`runtime/linux/` & `runtime/foundation/`:** Minimal assembly adapters for libc-free Linux startup/syscalls/TLS (x86-64, AArch64, RV64), macOS ABI (`macos_abi.S`), Windows entry, Win64 & Winsock2 ABI thunks (`windows_abi.S`, `windows_net_abi.S`, `ws2_32.def`), plus `runtime/linux/compiler_hot_paths.S` (x86-64/RV64 hot-path fast routines for compiler builds).
 - **`runtime/wasm/`:** WAT host glue for WASI Preview 1 (`wasi.wat`), pure WASI 0.2 (`wasi2_os.wat`, `wasi2-wit/`), Facet 0.1 (`facet.wat`), command entry (`command.wat`), WASI file I/O (`stdlib_io_wasi.wat`), and legacy WASI 0.2 socket WIT (`sockets-wit/`).
-- **`tooling/` & `dewbug/`:** Self-hosted Dew developer tools—the zero-AST streaming formatter (`tooling/fmt/dew_fmt.dew`), the Wasm-backed LSP language service core (`tooling/analysis/`), and the 100% self-hosted zero-libc debugger (`dewbug/`).
+- **`tooling/` & `dewbug/`:** Self-hosted Dew developer tools—the CLI driver (`tooling/cli/`, including `dew.json` & automatic stdlib resolution), `dewlink` (with on-demand runtime linking & executable DCE), the zero-AST streaming formatter (`tooling/fmt/dew_fmt.dew`), the Wasm-backed LSP language service core (`tooling/analysis/`), the disassembler (`dewdis`), and the 100% self-hosted zero-libc debugger (`dewbug/`).
 
 ---
 
@@ -117,7 +117,7 @@ All **60** source files in `self_host/sources.txt`, grouped by subsystem:
 Dewdrop verifies a **true byte-identical self-hosting fixed point**:
 
 ```sh
-# 1. Build the self-hosted compiler via the Goose bootstrap
+# 1. Build the self-hosted compiler through a 3-stage fixed point (seed -> stage1 -> stage2 -> stage3)
 just self-host
 
 # 2. Rebuild the compiler with ITSELF (both native and WASI) and assert byte identity!
@@ -131,23 +131,23 @@ just release-linux
 
 ---
 
-## 6. Bootstrap vs. Self-Hosted Compiler
+## 6. Self-Hosted Compiler Capabilities
 
-| Feature / Target | Goose Bootstrap (`build/dewdrop`) | Self-Hosted (`build/dewdrop-dew`) |
-| --- | --- | --- |
-| **CLI style** | `build/dewdrop [OPTS] SRC OUT` or `--check SRC` | `./dew [OPTS] [SRC ...] > OUT` (multi-file or seekable stdin) |
-| **Targets** | `x86_64`, `aarch64` (`arm64`), `riscv64` (`rv64`), `wasm32-wasi`, `wasm32-unknown` (+ `-fp16`) | `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`) |
-| **Function parameters** | Up to 6 ABI parameters | Up to 32 parameters (stack spill + target-aware warning >6 x86-64 / >8 AArch64 & RV64) |
-| **Scoped tasks (`spawn`/`join`)** | Not implemented | Supported (parallel native on x86-64/AArch64/RV64, serial Wasm) |
-| **First-class `test` & `bench`** | Skips `test` blocks; no `--test`/`--bench` mode | Full `--test` and `--bench` (`black_box`) emission + `dew test` / `dew bench` |
-| **Source debugging (`--debug-info`)** | Supported (`--debug-source-map`) | Full native & Wasm debug info (`DEWDBG02`, `DEWTYP01`, `DEWSRC01`) |
-| **First-parameter method calls (`x.f(y)`)** | Supported (`f(x, y)` sugar; inherent `impl` wins on conflict) | Supported (`f(x, y)` sugar, including generics) |
-| **Inherent `impl Type { ... }`** | Supported | Not implemented (use free functions + dot calls) |
-| **`for item in array` & `array_push`** | Supported | Not implemented (use indexed `while` and `.push(...)`) |
-| **Products (tuples)** | Up to 32 fields, nested tuples | 2–4 scalar fields (use `struct` for larger/nested aggregates) |
-| **Stage-0 `record`, `root`, `callback`, `code_*`, `const if native`** | Supported | Not implemented (only skipped inside inactive `#feature`) |
-| **Diagnostics** | Per-error descriptive messages | Line/column locations (`--> file:line:col`) with single-line source snippet & ASCII arrow (`^`) (+ freestanding dependency & spill warnings) |
-| **Self-hosting fixed point** | Stage-1 bootstrapper | Compiles itself byte-for-byte identically natively and under Wasmtime |
+The legacy Goose Stage-0 bootstrap (`compiler/*.goose`) was retired after `v0.1.0` (preserved at tag `bootstrap-goose-final`). Today `build/dewdrop-dew` (invoked via `./dew`) is the sole, 100% self-hosted compiler:
+
+| Capability | Self-Hosted (`build/dewdrop-dew` via `./dew`) |
+| --- | --- |
+| **CLI style** | `./dew [SUBCOMMAND] [OPTS] [SRC ...]` (auto-discovers `dew.json` + stdlib modules; bare invocation compiles to stdout) |
+| **Targets** | `x86_64` (AVX2/FMA/BMI), `aarch64` (128-bit NEON), `riscv64` (RV64GC default; `-Drvv=true` for RVV 1.0), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`) |
+| **Function parameters** | Up to 32 parameters (stack spill + target-aware warning >6 x86-64 / >8 AArch64 & RV64) |
+| **Methods & namespaces** | Type-namespaced functions (`fn Type::name<t>(...) -> Ret`), first-parameter dot calls, and automatic `T` ↔ `Ref<T>` value/ref aliasing |
+| **Arrays & iteration** | General `Array<T>` element types (scalars, `String`, `Ref<T>`, inline structs/enums/tuples), struct-owned growable arrays, packed 64B-aligned `Array<U8>`, `for item in array` / `for (a, b) in pairs`, and `.push(...)` |
+| **Scoped tasks (`spawn`/`join`)** | Parallel native worker pool on x86-64/AArch64/RV64 (Linux, macOS, Windows); deterministic serial execution on Wasm |
+| **First-class `test` & `bench`** | Full `--test` and `--bench` (`black_box`) emission + `dew test` / `dew bench` |
+| **Source debugging (`--debug-info`)** | Full native & Wasm debug info (`DEWDBG02`, `DEWTYP01`, `DEWSRC01`) |
+| **Linking & footprint** | On-demand runtime group linking and executable dead-function elimination (DCE) |
+| **Diagnostics** | Line/column locations (`--> file:line:col`) with source snippet & ASCII caret (`^`) (+ freestanding dependency & spill warnings) |
+| **Self-hosting fixed point** | Compiles itself byte-for-byte identically natively and under Wasmtime (`seed -> stage1 -> stage2 == stage3`) |
 
 ---
 
@@ -156,8 +156,8 @@ just release-linux
 Run `just --list` for all recipes. Key verification gates:
 
 ```sh
-just check                          # Bootstrap + golden native/Wasm checks + first-shelf stdlib
-just check-cross                    # Cross-target x86-64, AArch64, and RV64 QEMU execution checks
+just check                          # First-shelf stdlib, feature/target flags, opaque/newtypes, and type-namespaced functions
+just check-cross                    # Cross-target x86-64, AArch64, and RV64 (scalar RV64GC + explicit -Drvv=true RVV) QEMU checks
 just check-encoders                 # Standalone x86/AArch64/RV64/Wasm encoder & LLVM MC corpus checks
 just check-wasm-runtime             # Linked WASI Preview 1 and Facet 0.1 checks under Wasmtime
 just check-wasm-js                  # wasm32-js ESM + TypeScript bundle verification

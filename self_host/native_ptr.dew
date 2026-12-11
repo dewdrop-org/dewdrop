@@ -17,10 +17,21 @@
 //   611: OP_MEM_BULK      (a = 0=copy | 1=move | 2=set, args = [dst, src_or_byte, len])
 //   612: OP_CPU_PRIV      (a = priv op id, args = [...])
 
-fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= 612 }
+fn native_effect_op(op: U32) -> Bool { op >= 600 && op <= OP_NATIVE_EFFECT_LAST }
 
 fn native_call_like_op(op: U32) -> Bool {
-    op == 607 || op == 609 || op == 611 || op == 612
+    op == 607 || op == 609 || op == 611 || op == 612 || op == 615
+}
+
+fn is_wasm_global_scalar(module: Words, ty: U32) -> Bool {
+    let r = repr_type(module, ty);
+    integer_type(r) || float_type(r) || r == 5
+}
+
+fn wasm_mark_host_stack(module: Words) -> Unit {
+    let info = module_info(module);
+    module[info + INFO_WASM_HOST_STACK_FLAGS] =
+        module[info + INFO_WASM_HOST_STACK_FLAGS] | WASM_HOST_STACK_ACTIVE_BIT;
 }
 
 // --- Unsafe context & unsafe fn tracking ---
@@ -62,6 +73,9 @@ fn make_stack_alloca(tape: Words, module: Words, lay: U64, zero_init: Bool) -> U
     module.push(if al == 0 { 1u32 } else { al });
     module.push(if zero_init { 1u32 } else { 0u32 });
     tape[6] = tape[6] | 16384u32;
+    if !target_is_64bit(module) && freestanding_module(module) {
+        wasm_mark_host_stack(module);
+    }
     value_node(tape, 607, desc, 0, target_usize_type(module))
 }
 
@@ -211,6 +225,7 @@ fn scalar_mem_flags(module: Words, ty: U32, extra: U32) -> U32 {
     if eff == 12 { return 2u32 | extra; }
     if eff == 13 { return 2u32 | 16u32 | extra; } // signed 2 bytes
     if eff == 1 || eff == 2 || eff == 8 || eff == 18 || eff == 19 { return 4u32 | extra; }
+    if eff == 16 && !target_is_64bit(module) && freestanding_module(module) { return 4u32 | extra; }
     if eff == 3 || eff == 4 || eff == 9 || eff == 14 || eff == 15 { return 8u32 | extra; }
     if fnptr_type(eff) { return (if target_is_64bit(module) { 8u32 } else { 4u32 }) | extra; }
     if nominal_type(eff) && shape_is_niche_zero(module, eff - 16384) {
@@ -231,6 +246,16 @@ recursive fn emit_typed_mem_read(module: Words, tape: Words, caller: U32, addr: 
         return rebrand_value(tape, loaded, ty);
     }
     let eff = repr_type(module, ty);
+    if wasm_freestanding_sret_type(module, eff) {
+        let lay = native_type_layout(module, eff, 0);
+        if lay == U64_MAX { return 0; }
+        let sz = u32_low(lay);
+        let dst = make_stack_alloca(tape, module, lay, false);
+        if sz != 0 {
+            value_node(tape, 611, 0, effect_args3(tape, dst, addr, constant_node(tape, 18, u32_pair(sz, 0))), 10);
+        }
+        return rebrand_value(tape, dst, ty);
+    }
     if nominal_type(eff) && module[eff - 16384 + 3] == 3 {
         let shape = eff - 16384;
         let entry = ensure_native_shape_layout(module, shape, 0);
@@ -271,6 +296,15 @@ recursive fn emit_typed_mem_write(module: Words, tape: Words, caller: U32, addr:
         return true;
     }
     let eff = repr_type(module, ty);
+    if wasm_freestanding_sret_type(module, eff) {
+        let lay = native_type_layout(module, eff, 0);
+        if lay == U64_MAX { return false; }
+        let sz = u32_low(lay);
+        if sz != 0 {
+            value_node(tape, 611, 0, effect_args3(tape, addr, rebrand_value(tape, val, 18), constant_node(tape, 18, u32_pair(sz, 0))), 10);
+        }
+        return true;
+    }
     if nominal_type(eff) && module[eff - 16384 + 3] == 3 {
         let shape = eff - 16384;
         let entry = ensure_native_shape_layout(module, shape, 0);
@@ -383,6 +417,25 @@ fn ptr_intrinsic_kind(first: U32, stop: U32) -> U32 {
         if count == 6 && feature_word(tok, "fn_ptr") { return 12; }
         if count == 14 && feature_word(tok, "fn_ptr_address") { return 13; }
         if count == 16 && feature_word(tok, "fn_ptr_from_addr") { return 14; }
+        return 0;
+    }
+    if ch == 'h' {
+        if count == 15 && feature_word(tok, "host_stack_save") { return 42; }
+        if count == 16 && feature_word(tok, "host_stack_alloc") { return 43; }
+        if count == 18 && feature_word(tok, "host_stack_restore") { return 44; }
+        if count == 16 && feature_word(tok, "host_stack_reset") { return 45; }
+        if count == 11 && feature_word(tok, "host_sp_get") { return 46; }
+        if count == 11 && feature_word(tok, "host_sp_set") { return 47; }
+        return 0;
+    }
+    if ch == 'g' {
+        if count == 10 && feature_word(tok, "global_get") { return 48; }
+        if count == 10 && feature_word(tok, "global_set") { return 49; }
+        return 0;
+    }
+    if ch == 's' {
+        if count == 7 && feature_word(tok, "str_ptr") { return 50; }
+        if count == 12 && feature_word(tok, "str_from_ptr") { return 51; }
     }
     0
 }
@@ -578,7 +631,8 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
         }
         let decl = module[find_symbol(module, u32_low(name), u32_high(name))];
         if decl != 0 && module[decl + 3] == 8 {
-            // Static variable (Stage 5)
+            // Static variable (Stage 5). Wasm has no linear-memory address for statics.
+            if !target_is_64bit(module) { return expression_error(u32_low(name)); }
             if kind == 11 && (module[decl + 15] & 1) == 0 { return expression_error(u32_low(name)); }
             module[decl + 14] = 1; // mark static reachable
             return u32_pair(value_node(tape, 608, decl, 0, usize_ty), u32_high(close));
@@ -660,6 +714,94 @@ fn ptr_plain_call(bounds: U64, kind: U32, nesting: U32, module: Words, caller: U
         if token_tag(close) != 41 { return expression_error(u32_low(close)); }
         value_node(tape, 612, sub, effect_args2(tape, u32_low(a0), u32_low(a1)), 10);
         return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));
+    }
+    if kind >= 42 && kind <= 51 {
+        if target_is_64bit(module) || !freestanding_module(module) { return expression_error(start); }
+        if kind == 42 || kind == 45 || kind == 46 {
+            let close = scan_range(start, limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            wasm_mark_host_stack(module);
+            tape[6] = tape[6] | 16384u32;
+            if kind == 46 {
+                return u32_pair(value_node(tape, OP_WASM_GLOBAL_GET, 0, 0, usize_ty), u32_high(close));
+            }
+            if kind == 42 {
+                return u32_pair(value_node(tape, OP_HOST_STACK_OP, 0, 0, usize_ty), u32_high(close));
+            }
+            value_node(tape, OP_HOST_STACK_OP, 3, 0, 10);
+            return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));
+        }
+        if kind == 43 {
+            let a0 = expression(u32_pair(start, limit), pack_expression_mode(module, 1, usize_ty), nesting | EXPR_SOFT, module, caller, tape);
+            if u32_high(a0) == U32_MAX { return a0; }
+            if u32_low(a0) <= 1 || tape[u32_low(a0) + 6] != usize_ty { return expression_error(start); }
+            let c1 = scan_range(u32_high(a0), limit);
+            if token_tag(c1) != 44 { return expression_error(u32_low(c1)); }
+            let a1 = expression(u32_pair(u32_high(c1), limit), pack_expression_mode(module, 1, usize_ty), nesting | EXPR_SOFT, module, caller, tape);
+            if u32_high(a1) == U32_MAX { return a1; }
+            if u32_low(a1) <= 1 || tape[u32_low(a1) + 6] != usize_ty { return expression_error(u32_high(c1)); }
+            let close = scan_range(u32_high(a1), limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            wasm_mark_host_stack(module);
+            tape[6] = tape[6] | 16384u32;
+            return u32_pair(value_node(tape, OP_HOST_STACK_OP, 1, effect_args2(tape, u32_low(a0), u32_low(a1)), usize_ty), u32_high(close));
+        }
+        if kind == 44 || kind == 47 {
+            if kind == 47 && !in_unsafe_context(module) { return expression_error(start); }
+            let a0 = expression(u32_pair(start, limit), pack_expression_mode(module, 1, usize_ty), nesting | EXPR_SOFT, module, caller, tape);
+            if u32_high(a0) == U32_MAX { return a0; }
+            if u32_low(a0) <= 1 || tape[u32_low(a0) + 6] != usize_ty { return expression_error(start); }
+            let close = scan_range(u32_high(a0), limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            wasm_mark_host_stack(module);
+            tape[6] = tape[6] | 16384u32;
+            if kind == 44 {
+                value_node(tape, OP_HOST_STACK_OP, 2, effect_args1(tape, u32_low(a0)), 10);
+            } else {
+                value_node(tape, OP_WASM_GLOBAL_SET, 0, effect_args1(tape, u32_low(a0)), 10);
+            }
+            return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));
+        }
+        if kind == 48 || kind == 49 {
+            let name = scan_range(start, limit);
+            if !name_token(name) { return expression_error(u32_low(name)); }
+            let decl = module[find_symbol(module, u32_low(name), u32_high(name))];
+            if decl == 0 || module[decl + 3] != 8 { return expression_error(u32_low(name)); }
+            let sty = module[decl + 18];
+            if !is_wasm_global_scalar(module, sty) { return expression_error(u32_low(name)); }
+            let sflags = module[decl + 15];
+            if kind == 48 {
+                if (sflags & 8) != 0 || ((sflags & 1) != 0 && !in_unsafe_context(module)) { return expression_error(u32_low(name)); }
+                let close = scan_range(u32_high(name), limit);
+                if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+                module[decl + 14] = 1;
+                tape[6] = tape[6] | 16384u32;
+                return u32_pair(value_node(tape, OP_WASM_GLOBAL_GET, decl, 0, sty), u32_high(close));
+            }
+            if (sflags & 1) == 0 || !in_unsafe_context(module) { return expression_error(u32_low(name)); }
+            let c1 = scan_range(u32_high(name), limit);
+            if token_tag(c1) != 44 { return expression_error(u32_low(c1)); }
+            let val = expression(u32_pair(u32_high(c1), limit), pack_expression_mode(module, 1, sty), nesting | EXPR_SOFT, module, caller, tape);
+            if u32_high(val) == U32_MAX { return val; }
+            if u32_low(val) <= 1 || tape[u32_low(val) + 6] != sty { return expression_error(u32_high(c1)); }
+            let close = scan_range(u32_high(val), limit);
+            if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+            module[decl + 14] = 1;
+            tape[6] = tape[6] | 16384u32;
+            value_node(tape, OP_WASM_GLOBAL_SET, decl, effect_args1(tape, u32_low(val)), 10);
+            return u32_pair(constant_node(tape, 10, 0u64), u32_high(close));
+        }
+        // kind == 50 (str_ptr) or 51 (str_from_ptr)
+        if kind == 51 && !in_unsafe_context(module) { return expression_error(start); }
+        let want_ty = if kind == 50 { 16u32 } else { usize_ty };
+        let res_ty = if kind == 50 { usize_ty } else { 16u32 };
+        let arg = expression(u32_pair(start, limit), pack_expression_mode(module, 1, want_ty), nesting | EXPR_SOFT, module, caller, tape);
+        if u32_high(arg) == U32_MAX { return arg; }
+        let aval = u32_low(arg);
+        if aval <= 1 || tape[aval + 6] != want_ty { return expression_error(start); }
+        let close = scan_range(u32_high(arg), limit);
+        if token_tag(close) != 41 { return expression_error(u32_low(close)); }
+        return u32_pair(rebrand_value(tape, aval, res_ty), u32_high(close));
     }
     // kind == 13: fn_ptr_address(f) -> USize
     if !target_is_64bit(module) { return expression_diagnostic(module, start, start, 226); }
@@ -1460,6 +1602,7 @@ fn emit_native_effect_op(code: Words, tape: Words, row: U32, fixups: Words, modu
 
 fn emit_wasm_effect_op(encoding: Words, tape: Words, row: U32, module: Words) -> U32 {
     let op = tape[row];
+    let host_mem = freestanding_module(module);
     if op == 600 {
         let addr_row = tape[tape[row + 2] + 1];
         encode_value(encoding, tape, addr_row);
@@ -1473,7 +1616,12 @@ fn emit_wasm_effect_op(encoding: Words, tape: Words, row: U32, module: Words) ->
         else if w == 4 { wop = if rty == 8 { 42u32 } else { 40u32 }; }
         else { wop = if rty == 9 { 43u32 } else { 41u32 }; }
         wasm_byte(encoding, wop);
-        wasm_byte(encoding, 0);
+        if host_mem {
+            wasm_byte(encoding, 64); // align=0 + multi-memory flag
+            wasm_byte(encoding, 1);  // memory 1 ($application host stack)
+        } else {
+            wasm_byte(encoding, 0);
+        }
         return wasm_byte(encoding, 0);
     }
     if op == 601 {
@@ -1490,7 +1638,12 @@ fn emit_wasm_effect_op(encoding: Words, tape: Words, row: U32, module: Words) ->
         else if w == 4 { wop = if vty == 8 { 56u32 } else { 54u32 }; }
         else { wop = if vty == 9 { 57u32 } else { 55u32 }; }
         wasm_byte(encoding, wop);
-        wasm_byte(encoding, 0);
+        if host_mem {
+            wasm_byte(encoding, 64); // align=0 + multi-memory flag
+            wasm_byte(encoding, 1);  // memory 1 ($application host stack)
+        } else {
+            wasm_byte(encoding, 0);
+        }
         wasm_byte(encoding, 0);
         wasm_byte(encoding, 65);
         return wasm_byte(encoding, 0); // Unit result
@@ -1499,6 +1652,17 @@ fn emit_wasm_effect_op(encoding: Words, tape: Words, row: U32, module: Words) ->
         wasm_byte(encoding, 65);
         return wasm_byte(encoding, 0);
     }
+    if op == 607 {
+        let desc = tape[row + 1];
+        let sz = module[desc];
+        let al = module[desc + 1];
+        let z = module[desc + 2];
+        let hbase = module[module_info(module) + INFO_WASM_HOST_HELPER_BASE];
+        wasm_byte(encoding, 65); write_sleb(encoding, u32_pair(sz, 0), 1);
+        wasm_byte(encoding, 65); write_sleb(encoding, u32_pair(al, 0), 1);
+        wasm_byte(encoding, 16);
+        return write_uleb(encoding, hbase + (if z != 0 { 4u32 } else { 1u32 }));
+    }
     if op == 611 {
         let l0 = tape[row + 2];
         let l1 = tape[l0 + 2];
@@ -1506,15 +1670,60 @@ fn emit_wasm_effect_op(encoding: Words, tape: Words, row: U32, module: Words) ->
         encode_value(encoding, tape, tape[l0 + 1]);
         encode_value(encoding, tape, tape[l1 + 1]);
         encode_value(encoding, tape, tape[l2 + 1]);
+        let mem_idx = if host_mem { 1u32 } else { 0u32 };
         wasm_byte(encoding, 252);
         if tape[row + 1] == 2 {
             wasm_byte(encoding, 11); // memory.fill
-            wasm_byte(encoding, 0);
+            wasm_byte(encoding, mem_idx);
         } else {
             wasm_byte(encoding, 10); // memory.copy
-            wasm_byte(encoding, 0);
-            wasm_byte(encoding, 0);
+            wasm_byte(encoding, mem_idx);
+            wasm_byte(encoding, mem_idx);
         }
+        wasm_byte(encoding, 65);
+        return wasm_byte(encoding, 0);
+    }
+    if op == OP_WASM_GLOBAL_GET {
+        let decl = tape[row + 1];
+        let gidx = if decl == 0 { 0u32 } else { module[decl + 10] - 1 };
+        wasm_byte(encoding, 35); // global.get
+        return write_uleb(encoding, gidx);
+    }
+    if op == OP_WASM_GLOBAL_SET {
+        let l0 = tape[row + 2];
+        encode_value(encoding, tape, tape[l0 + 1]);
+        let decl = tape[row + 1];
+        let gidx = if decl == 0 { 0u32 } else { module[decl + 10] - 1 };
+        wasm_byte(encoding, 36); // global.set
+        write_uleb(encoding, gidx);
+        wasm_byte(encoding, 65);
+        return wasm_byte(encoding, 0); // Unit result
+    }
+    if op == OP_HOST_STACK_OP {
+        let sub = tape[row + 1];
+        let hbase = module[module_info(module) + INFO_WASM_HOST_HELPER_BASE];
+        if sub == 0 {
+            wasm_byte(encoding, 16);
+            return write_uleb(encoding, hbase); // __dew_stack_save
+        }
+        if sub == 1 {
+            let l0 = tape[row + 2];
+            let l1 = tape[l0 + 2];
+            encode_value(encoding, tape, tape[l0 + 1]);
+            encode_value(encoding, tape, tape[l1 + 1]);
+            wasm_byte(encoding, 16);
+            return write_uleb(encoding, hbase + 1); // __dew_stack_alloc
+        }
+        if sub == 2 {
+            let l0 = tape[row + 2];
+            encode_value(encoding, tape, tape[l0 + 1]);
+            wasm_byte(encoding, 16);
+            write_uleb(encoding, hbase + 2); // __dew_stack_restore
+            wasm_byte(encoding, 65);
+            return wasm_byte(encoding, 0);
+        }
+        wasm_byte(encoding, 16);
+        write_uleb(encoding, hbase + 3); // __dew_stack_reset
         wasm_byte(encoding, 65);
         return wasm_byte(encoding, 0);
     }

@@ -40,7 +40,7 @@ build/dewdrop-dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
 
 ### Dependency rule
 
-Across all **56** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
+Across all **58** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
 
 | If you use... | Also include |
 | --- | --- |
@@ -52,7 +52,7 @@ Across all **56** stdlib modules, the shared dependency modules are **`stdlib/by
 | `process.dew` | `stdlib/bytes.dew`, `stdlib/types.dew`, `stdlib/io.dew`, `stdlib/env.dew`, `stdlib/path.dew`, `stdlib/fs.dew` |
 | `addr.dew`, `atomic.dew`, `slice.dew` | `stdlib/ptr.dew` |
 | `alloc_foundation.dew` | `stdlib/ptr.dew`, `stdlib/addr.dew` |
-| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `compress.dew`, `crypto.dew`, `csv.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `glob.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `platform.dew`, `ptr.dew`, `random.dew`, `semver.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `uuid.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
+| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `compress.dew`, `crypto.dew`, `csv.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `glob.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `platform.dew`, `ptr.dew`, `random.dew`, `semver.dew`, `sort.dew`, `swar.dew`, `time.dew`, `toml.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `uuid.dew`, `wasi.dew`, `yaml.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
 
 > **Target-specific raw Wasm ABI files:** `stdlib/wasi.dew` and `stdlib/facet.dew` declare raw `extern "std:wasi"` / `extern "std:facet"` host imports; do not combine them with each other or with `stdlib/args.dew` (which declares `args_get`).
 
@@ -68,28 +68,29 @@ The entire standard library follows a consistent, zero-surprise style:
 2. **Atomic rollback on error:** Fallible appending functions (`base64_decode`, `hex_decode`, `read_file`, `builder_finish`, `json_parse`, `json_print`, `url_parse`, `http_request`, `time_iso_utc`) leave your output array **completely intact** when they fail.
 3. **Mutating helpers return the new length:** Functions like `array_extend`, `bytes_append_string`, `append_u32_decimal`, `sort_u32`, `deque_push_back`, and `heap_push` return the resulting `U32` length.
 4. **Fallback-based containers:** `hash`, `deque`, and `heap` lookups/pops take a caller-chosen `fallback: U64` so they stay lightweight and non-allocating; use `*_contains` or `*_len` when you need to distinguish an empty/missing entry from a stored fallback value.
-5. **Type-namespaced methods & transparent aliases vs. thin newtypes:**
-   - **Nominal `struct` and thin single-value newtype `enum` types** (such as `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `PhysAddr`, `Ptr<t>`, `Option<t>`, `Result<t, e>`) support both qualified `Type::method(...)` calls and `value.method(...)` dot-call syntax (thin newtypes compile with zero runtime overhead).
-   - **Intentionally transparent `type` aliases** — integer lane aliases (`Swar32 = U32`, `Swar64 = U64`) and flat backing-array handles (`HashMap = Array<U64>`, `Deque = Array<U64>`, `BitSet = Array<U64>`, `Reader = Array<U64>`, `YamlDoc = Array<U32>`, `TomlDoc = Array<U32>`, etc., plus their `Ref<Array<...>>` view aliases) — erase to their underlying type so existing callers keep direct operator and checked-array compatibility. Call their namespaced functions with explicit qualification (`HashMap::put(&m, k, v)`, `Swar64::has_zero_u8(w)`), because dot-call syntax dispatches on the erased underlying type (`Array` or `U64`). In your own code, define a thin single-value newtype enum (`enum MyHandle { MyHandle(U64) }`) whenever you want nominal dot-method dispatch with zero runtime cost.
+5. **Type-namespaced methods (39 modules) & transparent aliases vs. thin newtypes:**
+   - **Nominal `struct`, `pub opaque`, and thin single-value newtype `enum` types** (such as `Dir`, `File`, `TcpStream`, `TcpListener`, `UdpSocket`, `TlsStream`, `Uuid`, `SemVer`, `DateTimeUtc`, `SlotKey`, `MiniBloom`, `Ordering`, `IpAddr`, `SocketAddr`, `PhysAddr`, `Ptr<t>`, `Atomic*`, `SpinLock`, `Option<t>`, `Result<t, e>`) support both qualified `Type::method(...)` calls and `value.method(...)` dot-call syntax with automatic `T` ↔ `Ref<T>` value/ref aliasing (thin newtypes compile with zero runtime overhead).
+   - **Intentionally transparent `type` aliases** — integer lane aliases (`Swar32 = U32`, `Swar64 = U64`) and flat backing-array handles (`HashMap = Array<U64>`, `Flags = Array<U8>`, `Deque = Array<U64>`, `BitSet = Array<U64>`, `Reader = Array<U64>`, `Writer = Array<U64>`, `JsonState = Array<U64>`, `Sha256State = Array<U64>`, `YamlDoc = Array<U32>`, `TomlDoc = Array<U32>`, etc., plus their `Ref<Array<...>>` view aliases) — erase to their underlying type so existing callers keep direct operator and checked-array compatibility. Call their namespaced functions with explicit qualification (`Flags::new(...)`, `Flags::parse(&cli)`, `HashMap::put(&m, k, v)`, `YamlDoc::parse(&src, &doc)`, `Swar64::has_zero_u8(w)`), because dot-call syntax dispatches on the erased underlying type (`Array` or `U64`). In your own code, define a thin single-value newtype enum (`enum MyHandle { MyHandle(U64) }`) whenever you want nominal dot-method dispatch with zero runtime cost.
+   - **Built-in/prelude namespaces** (`Array::`, `String::`, `U8::`, `U32::`, `I32::`, `U64::`, `I64::`, `F32::`, `F64::`, `Option::`, `Result::`): `dew` auto-resolves on qualified `Type::method` calls and stdlib-declared types; bare dot-calls on built-ins (`xs.reverse()`, `s.starts_with(...)`, `x.sqrt()`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
 ---
 
 ## 3. Numbers, Math & Formatting (`stdlib/numbers.dew`, `stdlib/math.dew`)
 
-`stdlib/numbers.dew` provides checked whole-string and `Ref<Array<U8>>`/slice parsers (rejecting `null`, empty input, non-digits, and overflow) and append-based formatters for decimal, hex, binary, arbitrary radix (`2..36`), narrow integers (`U8`/`I8`/`U16`/`I16`), and `F64`:
+`stdlib/numbers.dew` provides checked whole-string and `Ref<Array<U8>>`/slice parsers (rejecting `null`, empty input, non-digits, and overflow), 0-ULP exact Eisel-Lemire + BigInt float parsing (`F64` and `F32`), Ryu shortest-round-trip float formatting, and zero-temp-alloc 2-digit LUT integer formatters for decimal, hex, binary, arbitrary radix (`2..36`), and narrow integers (`U8`/`I8`/`U16`/`I16`):
 
 | Function | Signature | Notes |
 | --- | --- | --- |
-| `parse_{u32,u64,i32,i64}_decimal[_bytes\|_slice]` | `(...) -> Option<T>` | Whole-string, buffer, or `[start, end)` slice decimal parsing |
-| `parse_{u8,i8,u16,i16}_decimal_slice` | `(buf, start, end) -> Option<T>` | Checked narrow-integer slice parsing |
+| `parse_{u32,u64,i32,i64}_decimal[_bytes\|_slice]` | `(...) -> Option<T>` | Whole-string, buffer, or `[start, end)` slice decimal parsing (`U32::parse`, `I64::parse`, ...) |
+| `parse_{u8,i8,u16,i16}_decimal_slice` | `(buf, start, end) -> Option<T>` | Checked narrow-integer slice parsing (`U8::parse_slice`, ...) |
 | `parse_{u32,u64}_hex[_bytes\|_slice]` / `parse_u64_radix_slice` | `(...) -> Option<U32 \| U64>` | Hexadecimal and base-2..36 unsigned parsers |
-| `parse_f64[_bytes\|_slice]` | `(...) -> Option<F64>` | Decimal/scientific `F64` plus `+/-inf` and `nan` |
-| `append_{u32,u64,i32,i64}_decimal` | `(output, value) -> U32` | Appends ASCII digits; returns new length |
+| `parse_{f64,f32}[_bytes\|_slice]` | `(...) -> Option<F64 \| F32>` | 0-ULP exact Eisel-Lemire + BigInt decimal/scientific parsing plus `+/-inf` and `nan` (`F64::parse*`) |
+| `append_{u32,u64,i32,i64}_decimal` | `(output, value) -> U32` | Zero-temp-alloc 2-digit LUT ASCII formatting; returns new length |
 | `append_{u32,u64}_hex[_padded]` / `append_{u32,u64}_bin` | `(output, value[, upper]) -> U32` | Hex (compact or zero-padded) and binary integer formatting |
-| `append_f64_fixed` | `(output, val, decimals) -> U32` | Fixed-point decimal formatting (up to 9 fractional digits, rounding carries, `nan`/`inf`) |
-| `{u32,u64,i32,i64}_{checked,saturating}_*`, `u64_mul_hi` | `(a, b) -> Option<T> \| T` | Checked, saturating, and 128-bit high-word integer arithmetic |
+| `append_{f64,f32}_decimal` / `append_f64_fixed` | `(output, val[, decimals]) -> U32` | Ryu shortest-round-trip decimal formatting and fixed-point formatting (`nan`/`inf` safe) |
+| `{u32,u64,i32,i64}_{checked,saturating}_*`, `u64_mul_hi` | `(a, b) -> Option<T> \| T` | Checked, saturating, and 128-bit high-word integer arithmetic (`U32::checked_add`, ...) |
 
-`stdlib/math.dew` provides zero-libc pure IEEE-754 floating-point math (`MATH_PI`, `MATH_TAU`, `MATH_E`, `MATH_LN2`, `MATH_SQRT2`, `f64_sqrt`, `f64_cbrt`, `f64_exp`/`expm1`, `f64_ln`/`log1p`/`log2`/`log10`, `f64_pow`, `f64_sin`/`cos`/`tan`, `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`, `f64_hypot`, `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*` transcendentals, rounding, classification) and portable integer bit operations (`rotl`/`rotr`, `clz`/`ctz`, `popcnt`, `bswap16/32/64`, `is_pow2`, `next_pow2`).
+`stdlib/math.dew` provides zero-libc pure IEEE-754 table-driven transcendentals (`MATH_PI`, `MATH_TAU`, `MATH_E`, `MATH_LN2`, `MATH_SQRT2`, `f64_sqrt`, `f64_cbrt`, `f64_exp`/`expm1`, `f64_ln`/`log1p`/`log2`/`log10`, `f64_pow`, `f64_sin`/`cos`/`tan` with exact Payne-Hanek large-angle reduction up to `F64::MAX`, `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`, `f64_hypot`, `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*` transcendentals, rounding, classification), portable integer bit operations (`rotl`/`rotr`, `clz`/`ctz`, `popcnt`, `bswap16/32/64`, `is_pow2`, `next_pow2`), and `F64::*` / `F32::*` / `U32::*` / `U64::*` / `U16::bswap` type-namespaced methods—all gated by a strict ULP accuracy suite (`scripts/check_math_ulp.py`: `0 ULP` `sqrt`, `<= 1 ULP` `exp`/`ln`, `<= 2 ULP` trig/hyperbolic/log/cbrt/hypot, `<= 3 ULP` `tan`/`pow`).
 
 ```dew
 test "parse and format integers" {
@@ -145,6 +146,8 @@ test "sorting and reversing arrays" {
 
 ### `stdlib/bytes.dew`
 
+Backed by packed 1-byte `Array<U8>` storage (64-byte aligned base + 64-byte zeroed slack) and freestanding SWAR/SIMD bulk kernels (`ds_bytes_equal`, `ds_bytes_compare`, `ds_bytes_find_byte`, `ds_bytes_rfind_byte`, `ds_bytes_find_slice`, `ds_bytes_append_slice`, `ds_bytes_ascii_case`, `ds_bytes_eq_ci`, `ds_bytes_fill`). Also provides `U8::is_ascii_*` / `U8::to_ascii_*` and `String::eq` / `compare` / `starts_with` / `ends_with` / `find` / `contains` type-namespaced methods.
+
 | Function | Signature | Notes |
 | --- | --- | --- |
 | `bytes_equal` | `(left: String, right: String) -> Bool` | Null-safe (`null == null` is `true`) |
@@ -156,7 +159,7 @@ test "sorting and reversing arrays" {
 | `bytes_append` | `(output: Ref<Array<U8>>, value: Array<U8>) -> U32` | Appends an `Array<U8>` |
 | `ascii_lower` / `ascii_upper` / `ascii_is_*` | `(byte: U8) -> U8 \| Bool` | ASCII letter case folding and classification (`digit`, `hex`, `alpha`, `alnum`, `space`, `upper`, `lower`) |
 | `bytes_append_ascii_lower` / `bytes_append_ascii_upper` | `(output: Ref<Array<U8>>, value: String) -> U32` | Asserts non-null; appends ASCII-folded bytes |
-| `bytes_buf_*` / `bytes_slice_*` | `(buf: Ref<Array<U8>>, ...)` | Zero-copy `Array<U8>` and `[start, end)` slice parity: `clear`, `truncate`, `reserve`, self-append-safe `bytes_append_buf`, `equal`/`eq_str`/`eq_ci`/`compare`, `starts_with`/`ends_with`, `find_byte`/`rfind_byte`/`find`/`contains`, `trim*`, `split_once`, `replace`, `to_ascii_lower`/`upper` |
+| `bytes_buf_*` / `bytes_slice_*` | `(buf: Ref<Array<U8>>, ...)` | Zero-copy SWAR-accelerated `Array<U8>` and `[start, end)` slice parity: `clear`, `truncate`, `reserve`, self-append-safe `bytes_append_buf`, `equal`/`eq_str`/`eq_ci`/`compare`, `starts_with`/`ends_with`, `find_byte`/`rfind_byte`/`bytes_buf_find`/`find`/`contains`, `trim*`, `split_once`, `replace`, `to_ascii_lower`/`upper` |
 
 ### `stdlib/buffers.dew` *(requires `bytes.dew`)*
 
@@ -196,7 +199,7 @@ Portable typed binary buffer builder and reader backed by `Array<U8>` (`pub enum
 
 ### `stdlib/utf8.dew` & `stdlib/strlist.dew`
 
-- **`stdlib/utf8.dew`** *(standalone)*: `Utf8Decode`, `utf8_decode_next`, `utf8_encode_char`, `utf8_is_valid`, `utf8_char_count`, `utf8_is_char_boundary`, `utf8_to_utf16le`, and `utf16le_to_utf8` (matching Dew's `w"..."` literals).
+- **`stdlib/utf8.dew`** *(standalone)*: SWAR/SIMD-accelerated UTF-8 validation (`ds_utf8_valid`, `utf8_is_valid`), `Utf8Decode`, `utf8_decode_next`, `utf8_encode_char`, `utf8_char_count`, `utf8_is_char_boundary`, `utf8_to_utf16le`, and `utf16le_to_utf8` (matching Dew's `w"..."` literals).
 - **`stdlib/strlist.dew`** *(requires `bytes.dew`)*: Single-slot NUL-separated `StringList` (`strlist_new`, `strlist_clear`, `strlist_push_str`, `strlist_push_bytes`, `strlist_push_slice`, `strlist_count`, `strlist_get`, `strlist_contains`, `strlist_contains_str`, `strlist_sort`).
 
 ---
@@ -272,18 +275,18 @@ All extended collections occupy a **single** checked `Array<U64>` (or `Array<I64
 
 ---
 
-## 7. Codecs, Crypto, Compression, Formats, URLs & JSON (`base64.dew`, `hex.dew`, `crypto.dew`, `compress.dew`, `csv.dew`, `glob.dew`, `semver.dew`, `uuid.dew`, `url.dew`, `json.dew`)
+## 7. Codecs, Crypto, Compression, Formats, URLs, JSON, YAML & TOML (`base64.dew`, `hex.dew`, `crypto.dew`, `compress.dew`, `csv.dew`, `glob.dew`, `semver.dew`, `uuid.dew`, `url.dew`, `json.dew`, `yaml.dew`, `toml.dew`)
 
 ### Base64, Hex, Pure-Dew Crypto & Compression (`base64.dew`, `hex.dew`, `crypto.dew`, `compress.dew`)
 
 - **Base64 & Hex:** `base64_encode`/`base64_decode` (standard padded, runtime-accelerated), `base64_encode_nopad`/`base64_decode_nopad`, `base64url_encode`/`base64url_decode`, `base64url_encode_nopad`/`base64url_decode_nopad`, and `hex_encode`/`hex_decode`. All decoders roll back `output` on malformed input.
-- **Crypto & KDFs (`stdlib/crypto.dew`, standalone, zero libc):** `sha256`/`sha256_hex`, streaming `sha256_init`/`update`/`update_slice`/`final`/`final_hex`, `sha512`/`sha512_hex`, `sha1`/`sha1_hex`, `hmac_sha256`/`hmac_sha512`, `blake3`/`blake3_hex`/`blake3_keyed`/`blake3_derive_key`, `hkdf_sha256*`, `pbkdf2_hmac_sha256`, incremental `crc32`/`crc32_update`, `fnv1a64*`, and constant-time `ct_bytes_equal`.
-- **Compression (`stdlib/compress.dew`, standalone, zero libc):** RFC 1951 `deflate_compress`/`deflate_decompress` (stored, fixed, and dynamic Huffman inflate + LZ77 deflate), RFC 1950 `zlib_compress`/`zlib_decompress` + `adler32`, and RFC 1952 `gzip_compress`/`gzip_decompress` (CRC-32 + ISIZE checked, zip-bomb `max_out` capped with atomic rollback).
+- **Crypto & KDFs (`stdlib/crypto.dew`, standalone, zero libc):** `sha256`/`sha256_hex`, streaming `Sha256State` (`Sha256State::new`/`update`/`update_slice`/`finalize`/`finalize_hex` and `sha256_init`/`update`/`final`/`final_hex`), `sha512`/`sha512_hex`, `sha1`/`sha1_hex`, `hmac_sha256`/`hmac_sha512`/`hmac_sha512_hex`, AVX2 8-way/4-way SIMD-accelerated `blake3`/`blake3_hex`/`blake3_keyed`/`blake3_derive_key`, `hkdf_sha256`/`hkdf_sha256_expand`, `pbkdf2_hmac_sha256`, incremental `crc32`/`crc32_update`, `fnv1a64*`, and constant-time `ct_bytes_equal`.
+- **Compression (`stdlib/compress.dew`, standalone, zero libc):** Precomputed `.rodata`-table RFC 1951 `deflate_compress`/`deflate_decompress` (stored, fixed, and dynamic Huffman inflate + LZ77 deflate), RFC 1950 `zlib_compress`/`zlib_decompress` + incremental `adler32`/`adler32_update`, and RFC 1952 `gzip_compress`/`gzip_decompress` (CRC-32 + ISIZE checked, zip-bomb `max_out` capped with atomic rollback).
 - **Text/ID Formats (`glob.dew`, `semver.dew`, `csv.dew`, `uuid.dew` — all standalone):**
   - `glob.dew`: iterative O(P×T) path-aware (`*`, `**`, `?`, `[a-z]`, `[!a-z]`, `\`) and raw wildcard matching (`glob_match*`, `glob_match_raw*`).
-  - `semver.dew`: SemVer 2.0.0 parsing, precedence comparison, formatting, and range matching (`^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
-  - `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, and auto-quoting writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field*`).
-  - `uuid.dew`: RFC 9562 16-byte `Uuid` parser, formatter, and v4/v7 constructors (`uuid_parse*`, `uuid_format*`, `uuid_v4_from_bytes`, `uuid_v7_from_parts`).
+  - `semver.dew`: SemVer 2.0.0 parsing, precedence comparison, formatting, and range matching (`SemVer::parse*`, `SemVer::compare*`, `SemVer::matches_req*`, and `^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
+  - `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, and auto-quoting writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field`, `csv_write_field_str`).
+  - `uuid.dew`: RFC 9562 16-byte `Uuid` parser, formatter, and v4/v7 constructors (`Uuid::parse*`, `Uuid::format*`, `Uuid::v4_from_bytes`, `Uuid::v7_from_parts`).
 
 ### URL Parser, Percent-Encoding & Queries (`stdlib/url.dew`, requires `bytes.dew`)
 
@@ -333,6 +336,19 @@ test "tokenize and decode JSON string" {
     assert(decoded.len == 3 && decoded[0] == 100u8) // 'd'
 }
 ```
+
+### YAML 1.2 & TOML 1.0 Parsers & Writers (`stdlib/yaml.dew`, `stdlib/toml.dew` — standalone)
+
+Both modules parse UTF-8 source buffers (`src: Ref<Array<U8>>`) into a compact flat node table (`4-word header + 6 U32 words/node`, zero AST/DOM allocations) working identically on native and Wasm, with both free functions and qualified `YamlDoc::*` / `TomlDoc::*` type-namespaced methods:
+
+- **`stdlib/yaml.dew` (`type YamlDoc = Array<U32>`):** YAML 1.2 Core Schema parser, zero-rescan navigator, and writer.
+  - Node kinds: `YAML_NONE`, `YAML_NULL`, `YAML_BOOL`, `YAML_INT`, `YAML_FLOAT`, `YAML_STR`, `YAML_SEQ`, `YAML_MAP`; error codes `YAML_OK` / `YAML_ERR_*`.
+  - Parse & navigate: `YamlDoc::new()`, `YamlDoc::parse(&src, &doc)`, `YamlDoc::root()`, `YamlDoc::error_code`/`error_pos`/`node_count`, `YamlDoc::node_kind`/`len`/`first_child`/`next_sibling`/`as_raw_bounds`, `YamlDoc::is_null`/`as_bool`/`as_i64`/`as_f64`/`as_str`, `YamlDoc::seq_get`, `YamlDoc::map_get`/`map_get_bytes` (plus `yaml_*` free functions).
+  - Writer: `yaml_write_indent`, `yaml_write_str`/`str_lit`, `yaml_write_key`/`key_bytes`, `yaml_write_seq_item`, `yaml_write_bool`/`null`/`i64`/`f64`.
+- **`stdlib/toml.dew` (`type TomlDoc = Array<U32>`):** TOML 1.0 parser, dotted-path navigator, and writer.
+  - Node kinds: `TOML_NONE`, `TOML_STR`, `TOML_INT`, `TOML_FLOAT`, `TOML_BOOL`, `TOML_DATETIME`, `TOML_ARRAY`, `TOML_TABLE`; error codes `TOML_OK` / `TOML_ERR_*`.
+  - Parse & navigate: `TomlDoc::new()`, `TomlDoc::parse(&src, &doc)`, `TomlDoc::root()`, `TomlDoc::error_code`/`error_pos`/`node_count`, `TomlDoc::node_kind`/`len`/`first_child`/`next_sibling`/`as_raw_bounds`/`is_datetime`, `TomlDoc::as_bool`/`as_i64`/`as_f64`/`as_str`, `TomlDoc::array_get`, `TomlDoc::table_get`/`table_get_bytes`, and dotted-path `TomlDoc::path_get(&src, &doc, "server.port")` (plus `toml_*` free functions).
+  - Writer: `toml_write_table_header`, `toml_write_array_table_header`, `toml_write_str_value`/`str_lit`, `toml_write_key_str`/`key_str_lit`/`key_i64`/`key_f64`/`key_bool`.
 
 ---
 
@@ -408,17 +424,19 @@ Returns the final HTTP status code (or `0` on transport/URL/framing/size failure
 **Linking for WASI 0.2 sockets:**
 
 ```sh
-./dew -Dtarget=wasm32-wasi app.dew stdlib/http.dew stdlib/bytes.dew > build/app.wasm
+./dew compile -Dtarget=wasm32-wasi -o build/app.wasm app.dew
 python3 scripts/link_wasm.py build/app.wasm build/app-sockets.wasm \
   --wasi-sockets-adapter path/to/wasi_snapshot_preview1.command.wasm
 wasmtime run -S inherit-network=y -S allow-ip-name-lookup=y build/app-sockets.wasm
 ```
 
+*(When invoking `build/dewdrop-dew` directly or using `--no-auto-stdlib`, pass `stdlib/http.dew stdlib/bytes.dew` explicitly.)*
+
 ---
 
 ## 10. Zig-Style Streams, Sync FS, IPv4/IPv6 Sockets, and Host TLS
 
-Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these modules. All four return typed `Result<T, IoError>` values and run on zero-libc Linux syscalls (with host OpenSSL TLS), native macOS (`libSystem`), native Windows (`kernel32.dll` + on-demand `ws2_32.dll`), and pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`). Host TLS (`stdlib/tls.dew`) remains Linux-only; macOS and Windows return `tls_supported() == false`.
+`dew` resolves `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` automatically when you use these modules (pass them explicitly only with direct `build/dewdrop-dew` or `--no-auto-stdlib`). All four return typed `Result<T, IoError>` values and run on zero-libc Linux syscalls (with host OpenSSL TLS), native macOS (`libSystem`), native Windows (`kernel32.dll` + on-demand `ws2_32.dll`), and pure adapter-free WASI 0.2 (`--wasi2` / `-Dtarget=wasm32-wasip2`). Host TLS (`stdlib/tls.dew`) remains Linux-only; macOS and Windows return `tls_supported() == false`.
 
 ### Buffered Streams (`stdlib/io.dew`)
 
@@ -432,7 +450,7 @@ Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Arr
 ### CLI Arguments, Flags, Environment, Paths & Processes (`args.dew`, `flags.dew`, `env.dew`, `path.dew`, `process.dew`)
 
 - **Raw arguments (`stdlib/args.dew`, requires `bytes.dew`):** Works on native Linux, macOS, Windows, and WASI Preview 1 (`wasm32-wasi`): `args_count()`, `args_get(index, &out)`, `args_buf_eq_str(&buf, lit)`, `args_buf_starts_with(&buf, prefix)`, `args_buf_slice_append(&src, start, end, &dst)`.
-- **Declarative flag parser (`stdlib/flags.dew`, requires `bytes.dew`, `args.dew`):** Single-slot `Flags` (`Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `flags_new(program, desc)`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, and `flag_alias`; parse via `flags_parse`, `flags_parse_range`, or `flags_parse_packed`; inspect via `flag_has`, `flag_count`, `flag_get`, `flag_get_at`, `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`, `flags_error`, and `flags_format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
+- **Declarative flag parser (`stdlib/flags.dew`, requires `bytes.dew`, `args.dew`):** Single-slot `Flags` (`type Flags = Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `Flags::new(program, desc)`, `Flags::bool_flag`, `Flags::str_flag`, `Flags::u32_flag`, `Flags::i64_flag`, and `Flags::alias` (or free functions `flags_new`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, `flag_alias`); parse via `Flags::parse` / `parse_range` / `parse_packed`; inspect via `Flags::has`, `count`, `get`, `get_at`, `get_u32`, `get_i64`, `pos_count`, `pos_get`, `error`, and `format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
 - **Platform introspection (`stdlib/platform.dew`, standalone):** Compile-time target/OS queries: `platform_arch`, `platform_os`, `platform_is_windows`, `platform_is_unix`, `platform_is_wasm`, `platform_path_sep`, `platform_path_list_sep`, `platform_exe_suffix`, and `platform_line_ending`.
 - **Environment & working directory (`stdlib/env.dew`, requires `bytes.dew`):** `env_get(name, &out)`, `env_get_bytes(&name, &out)`, `env_has(name)`, `env_cwd(&out)`, and `env_temp_dir(&out)`.
 - **Portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native (POSIX `/` on Unix/Wasm; `\` + drive-prefix aware on Windows): `path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_extension`, `path_stem`, `path_normalize`, `path_has_suffix`, and `path_with_suffix`.
@@ -456,7 +474,7 @@ Types: `IpAddr`, `SocketAddr`, `pub opaque` `TcpStream`, `TcpListener`, `UdpSock
 **Linking for pure adapter-free WASI 0.2:**
 
 ```sh
-./dew -Dtarget=wasm32-wasi app.dew stdlib/sockets.dew stdlib/io.dew stdlib/bytes.dew stdlib/types.dew > build/app.wasm
+./dew compile -Dtarget=wasm32-wasi -o build/app.wasm app.dew
 python3 scripts/link_wasm.py --wasi2 build/app.wasm build/app-wasi2.wasm
 wasmtime run -W multi-memory=y --dir=. -S inherit-network=y -S allow-ip-name-lookup=y build/app-wasi2.wasm
 ```

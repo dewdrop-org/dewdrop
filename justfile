@@ -508,6 +508,9 @@ check-dewbug: self-host dewbug
 check-wasm-js: dew
     {{ quote(PYTHON) }} scripts/check_wasm_js.py
 
+check-wasm-freestanding-abi: self-host
+    {{ quote(PYTHON) }} scripts/check_wasm_freestanding_abi.py --compiler {{ quote(SELF_HOST_EXE) }}
+
 check-wide-params: dew language-service
     {{ quote(PYTHON) }} scripts/check_wide_params.py
 

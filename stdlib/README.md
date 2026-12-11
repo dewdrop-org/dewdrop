@@ -1,4 +1,4 @@
-# Dew standard library
+# Dew standard library (58 modules)
 
 The `dew` CLI (`dew build`, `dew run`, `dew check`, `dew test`, `dew bench`, `dew compile`, and `dew dump ir`) and the VS Code LSP **automatically resolve standard library modules and their transitive dependencies** based on the symbols your code uses—with zero language syntax changes:
 
@@ -21,7 +21,7 @@ Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check` or `just check-stdlib-manifest`).
 
-Most stdlib modules also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `Uuid::parse`, `HashMap::new`) alongside the classic free-function APIs. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
+Most stdlib modules (39 of 58) also provide type-namespaced functions and methods (e.g. `Array::reverse`, `String::starts_with`, `Option::unwrap_or`, `F64::sqrt`, `Uuid::parse`, `HashMap::new`, `Flags::new`, `YamlDoc::parse`, `TomlDoc::parse`) alongside the classic free-function APIs. Concrete `struct`/`enum`/`pub opaque` types support dot-call syntax (`file.read(...)`, `uuid.format(&out)`) with automatic `T` ↔ `Ref<T>` value/ref aliasing, while transparent `type` aliases (`HashMap`, `Flags`, `Reader`, `YamlDoc`, `TomlDoc`) require explicit `Type::method(...)` qualification. Auto-resolution in `dew` and the LSP triggers on qualified `Type::method` calls and stdlib-declared type names; bare dot-calls on prelude/built-in types (such as `xs.reverse()` or `opt.unwrap_or(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 
 **Nominal types vs. transparent handle aliases in `stdlib/`:**
 - **Nominal structs & thin single-value newtype enums** (`Uuid`, `SemVer`, `DateTimeUtc`, `Range`, `Option`, `Result`, `Ordering`, `SlotKey`, `MiniBloom`, `PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr`, `MmioPtr`, `PerCpuPtr`, `Handle`, `Ptr<t>`, `MutPtr<t>`, `NonNull<t>`) are distinct compile-time types (thin newtypes have zero runtime overhead) and support both `Type::method(...)` and `value.method(...)` dot-call syntax.
@@ -33,48 +33,62 @@ Most stdlib modules also provide type-namespaced functions and methods (e.g. `Ar
 ## First shelf
 
 - `numbers.dew`: checked whole-string and `Ref<Array<U8>>`/slice parsers,
-  append-based formatters for decimal, hexadecimal, binary, and arbitrary-radix
-  integers (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`), `F64` parsing and
-  fixed-point formatting, plus checked/saturating integer arithmetic and
-  `u64_mul_hi`.
+  0-ULP exact Eisel-Lemire + BigInt `F64`/`F32` parsers (`parse_f64*`,
+  `parse_f32*`), Ryu shortest-round-trip float formatters
+  (`append_f64_decimal`, `append_f32_decimal`, `append_f64_fixed`), zero-temp-alloc
+  2-digit LUT decimal/hex/binary/arbitrary-radix integer formatters
+  (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`), checked/saturating integer
+  arithmetic, and `u64_mul_hi`.
 - `option.dew`: an optional explicit declaration of the prelude's `Option<T>`.
 - `arrays.dew`: by-reference (`Ref<Array<t>>`) extend, repeat, fill, copy,
   range-copy, reverse, scalar linear search, and `truncate`/`clear`/`pop`/
   `swap_remove`/`reserve` helpers for growable arrays.
 - `bytes.dew`: immutable `String` and zero-copy `Ref<Array<U8>>`/slice equality,
-  ordering, case-insensitive comparison, prefix/suffix/search, ASCII
-  classification and case folding, trim, `split_once`, `replace`, and buffer
-  lifecycle helpers.
-- `utf8.dew`: pure-Dew UTF-8 codepoint decoding/encoding (`utf8_decode_next`,
-  `utf8_encode_char`, `utf8_char_count`, `utf8_is_char_boundary`) and
+  ordering, case-insensitive comparison, prefix/suffix/search (`bytes_buf_find`),
+  ASCII classification and case folding, trim, `split_once`, `replace`, and
+  buffer lifecycle helpers backed by packed 1-byte `Array<U8>` (64B aligned +
+  64B zeroed slack) and freestanding SWAR/SIMD bulk byte kernels (`ds_bytes_*`).
+- `utf8.dew`: SWAR/SIMD-accelerated UTF-8 validation (`ds_utf8_valid`,
+  `utf8_is_valid`), codepoint decoding/encoding (`utf8_decode_next`,
+  `utf8_encode_char`, `utf8_char_count`, `utf8_is_char_boundary`), and
   UTF-8 ↔ UTF-16LE (`w"..."`) conversion.
 - `strlist.dew` *(requires `bytes.dew`)*: single-slot NUL-separated `StringList`
-  (`strlist_new`, `strlist_push_*`, `strlist_count`, `strlist_get`,
+  (`StringList::new`, `strlist_new`, `strlist_push_*`, `strlist_count`, `strlist_get`,
   `strlist_contains*`, `strlist_sort`).
 - `crypto.dew`: pure-Dew zero-libc digests and KDFs (`sha256`, `sha256_hex`,
-  streaming `sha256_init`/`update`/`final`, `sha512`, `hmac_sha256`,
-  `hmac_sha512`, `blake3`/`blake3_keyed`/`blake3_derive_key`, `hkdf_sha256`,
-  `pbkdf2_hmac_sha256`, `sha1`, `crc32`, `fnv1a64`, `ct_bytes_equal`).
-- `math.dew`: pure-Dew zero-libc IEEE-754 math (`MATH_PI`, `MATH_E`, `f64_sqrt`,
-  `f64_cbrt`, `f64_exp`/`expm1`, `f64_ln`/`log1p`/`log2`/`log10`, `f64_pow`,
-  `f64_sin`/`cos`/`tan`, `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`,
-  `f64_hypot`, `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*`
-  transcendentals, rounding, classification) and portable integer bitops.
+  streaming `Sha256State` / `sha256_init`/`update`/`final`, `sha512`, `hmac_sha256`,
+  `hmac_sha512`/`hmac_sha512_hex`, AVX2 8-way/4-way SIMD `blake3`/`blake3_keyed`/
+  `blake3_derive_key`, `hkdf_sha256`/`hkdf_sha256_expand`, `pbkdf2_hmac_sha256`,
+  `sha1`, `crc32`, `fnv1a64`, `ct_bytes_equal`).
+- `math.dew`: pure-Dew zero-libc table-driven IEEE-754 math (`MATH_PI`, `MATH_E`,
+  `f64_sqrt`, `f64_cbrt`, `f64_exp`/`expm1`, `f64_ln`/`log1p`/`log2`/`log10`,
+  `f64_pow`, `f64_sin`/`cos`/`tan` with exact Payne-Hanek large-angle reduction,
+  `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`, `f64_hypot`,
+  `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*` transcendentals,
+  rounding, classification) and portable integer bitops, gated by
+  `scripts/check_math_ulp.py`.
 - `platform.dew`: compile-time target/OS introspection (`platform_arch`,
   `platform_os`, `platform_is_windows`/`is_unix`/`is_wasm`, `platform_path_sep`,
   `platform_path_list_sep`, `platform_exe_suffix`, `platform_line_ending`).
 - `glob.dew`: iterative O(P×T) path-aware (`*`, `**`, `?`, `[a-z]`, `[!a-z]`,
   `\`) and raw wildcard matching (`glob_match*`, `glob_match_raw*`).
 - `semver.dew`: SemVer 2.0.0 parsing, comparison, formatting, and range matching
-  (`^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
+  (`SemVer::*`, `^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
 - `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, and auto-quoting
-  writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field*`).
+  writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field`, `csv_write_field_str`).
 - `uuid.dew`: RFC 9562 16-byte `Uuid` value type, parser, formatter, and v4/v7
-  constructors (`uuid_parse*`, `uuid_format*`, `uuid_v4_from_bytes`,
+  constructors (`Uuid::*`, `uuid_parse*`, `uuid_format*`, `uuid_v4_from_bytes`,
   `uuid_v7_from_parts`).
-- `compress.dew`: pure-Dew zero-libc RFC 1951 DEFLATE (stored, fixed, and dynamic
-  Huffman inflate + LZ77 deflate), RFC 1950 `zlib_compress`/`zlib_decompress`,
-  RFC 1952 `gzip_compress`/`gzip_decompress`, and `adler32`.
+- `yaml.dew`: standalone YAML 1.2 Core Schema zero-DOM flat node-table parser,
+  navigator, and writer (`YamlDoc::new`/`parse`/`map_get`/`seq_get`/`as_*` and
+  `yaml_*` free functions).
+- `toml.dew`: standalone TOML 1.0 zero-DOM flat node-table parser, dotted-path
+  navigator, and writer (`TomlDoc::new`/`parse`/`table_get`/`path_get`/`as_*`
+  and `toml_*` free functions).
+- `compress.dew`: pure-Dew zero-libc precomputed-table RFC 1951 DEFLATE (stored,
+  fixed, and dynamic Huffman inflate + LZ77 deflate), RFC 1950
+  `zlib_compress`/`zlib_decompress`, RFC 1952 `gzip_compress`/`gzip_decompress`,
+  and `adler32`/`adler32_update`.
 - `sort.dew`: ascending in-place introsort for every ordered integer
   array type currently supported by Dew's growable arrays (see also
   `fast_sort.dew` for linear-time radix/counting sorts, total-order float
@@ -86,33 +100,8 @@ the resulting array length. They take `Ref<Array<T>>` when mutation must be
 visible because ordinary array arguments are copied by value.
 
 Run `just check-stdlib` to compile the joined fixture for Linux x86-64 and Wasm,
-execute both, and require the same result.
-
-Run `just check-stdlib-self-host` to repeat those executions with the Dew-written
-compiler. It also compares its native object and Wasm module byte-for-byte with
-the Goose bootstrap outputs and reports the result as a code-generation probe.
-
-## Self-host compatibility notes
-
-Both compilers supply `Option` and `Result` through the shared prelude. Mutating
-helpers return their resulting length.
-
-The artifact probe currently reports a pre-existing analyzer/code-generation
-difference even though all four shelf executables return 42. This smaller case
-also returns 42 from both compilers on native and Wasm, but its artifacts differ:
-
-```dew
-fn safe_divide(value: U32, divisor: U32) -> U32 {
-    if divisor != 0u32 { value / divisor } else { 0u32 }
-}
-pub fn main() -> I32 {
-    if safe_divide(84u32, 2u32) == 42u32 { 42 } else { 0 }
-}
-```
-
-Inspection of the emitted Wasm proves the attribution to the analyzers: the
-Goose compiler specializes `safe_divide` to its known call result, while the Dew
-compiler retains the general branch, division, and redundant division trap.
+execute both, and require the same result. Run `just check-type-namespaced-functions`
+to verify type-namespaced methods and value/ref receiver aliasing across the stdlib.
 
 ## WASI and Facet declarations
 
@@ -152,25 +141,28 @@ with `args.dew` (which also declares `args_get`).
 
 ## Library modules
 
-For example, save this program as `app.dew` and pass `stdlib/hash.dew` when
-you compile it.
+For example, save this program as `app.dew` and run it directly—`dew` automatically
+resolves `stdlib/hash.dew`:
 
 ```dew
 pub fn main() -> I32 {
-    let map = map_new();
-    map_put(&map, 7u64, 42u64);
-    if map_get(&map, 7u64, 0u64) == 42u64 { 42 } else { 1 }
+    let map = HashMap::new();
+    HashMap::put(&map, 7u64, 42u64);
+    if HashMap::get(&map, 7u64, 0u64) == 42u64 { 42 } else { 1 }
 }
 ```
 
 ```sh
+./dew run app.dew
+# Or when invoking build/dewdrop-dew directly (or passing --no-auto-stdlib):
 build/dewdrop-dew -Dtarget=wasm32-unknown app.dew stdlib/hash.dew > build/app.wasm
 ```
 
-Include `bytes.dew` with `args.dew`, `binbuf.dew`, `buffers.dew`, `env.dew`,
-`files.dew`, `net.dew`, `http.dew`, or `url.dew` (and include `args.dew` with
+When invoking `build/dewdrop-dew` directly (or using `--no-auto-stdlib`), include
+`bytes.dew` with `args.dew`, `binbuf.dew`, `buffers.dew`, `env.dew`, `files.dew`,
+`net.dew`, `http.dew`, `strlist.dew`, or `url.dew` (and include `args.dew` with
 `flags.dew`, and `types.dew`, `io.dew`, `env.dew`, `path.dew`, `fs.dew` with
-`process.dew`).
+`process.dew`). `dew` expands all of these automatically.
 
 `hash.dew` supplies open-addressed maps and sets for `U64` or non-null
 `String` keys. Map values are `U64`. Mutation uses a borrow of the caller's
@@ -286,11 +278,13 @@ and civil UTC calendar conversion and parsing (`DateTimeUtc`, `time_from_epoch`,
 
 ### Core algebraic types, SWAR & high-performance collections
 
-Pass `stdlib/types.dew` alongside `stdlib/btree.dew` or `stdlib/fast_sort.dew`.
-All other modules are standalone (only relying on the compiler prelude's
-`Option<T>` and `Result<T, E>`). Every collection stores its entire state in a
-single checked `Array<U64>` or `Array<I64>` scratch slot and delegates hot loops
-to freestanding Dew runtime kernels (`runtime/checked/collections_*.dew`):
+`dew` resolves `stdlib/types.dew` automatically when you use `btree.dew` or
+`fast_sort.dew` (pass `stdlib/types.dew` explicitly only with direct
+`build/dewdrop-dew` or `--no-auto-stdlib`). All other modules are standalone
+(only relying on the compiler prelude's `Option<T>` and `Result<T, E>`). Every
+collection stores its entire state in a single checked `Array<U64>` or
+`Array<I64>` scratch slot and delegates hot loops to freestanding Dew runtime
+kernels (`runtime/checked/collections_*.dew`):
 
 - `types.dew`: Core algebraic enums (`Ordering`, `Either<l, r>`,
   `ControlFlow<b, c>`, `Bound<t>`, `EntryState<v>`, `SearchResult`,
@@ -342,22 +336,14 @@ Run `just check-stdlib-modules hash json bytes fs deque random codecs heap time 
 to verify every stdlib module on Linux x86-64 and WASI,
 
 ```sh
-./dew test fixtures/stdlib/tests/collections_test.dew \
-  stdlib/types.dew stdlib/swar.dew stdlib/hash.dew stdlib/deque.dew \
-  stdlib/heap.dew stdlib/btree.dew stdlib/bitset.dew stdlib/arena.dew \
-  stdlib/lru.dew stdlib/disjoint_set.dew stdlib/fenwick.dew stdlib/trie.dew \
-  stdlib/fast_sort.dew stdlib/bloom.dew
+./dew test fixtures/stdlib/tests/collections_test.dew
 ```
 
-for full collection unit/stress coverage (do not pass `stdlib/*.dew` because
-`stdlib/wasi.dew` and `stdlib/facet.dew` are target-specific standalone raw Wasm
-host ABI modules that conflict with each other and with `stdlib/args.dew`), and
-`./dew bench fixtures/stdlib/benches/collections_bench.dew ...` to reproduce the
-benchmark suite.
+for full collection unit/stress coverage (`dew` auto-resolves the collection modules; do not pass `stdlib/*.dew` because `stdlib/wasi.dew` and `stdlib/facet.dew` are target-specific standalone raw Wasm host ABI modules that conflict with each other and with `stdlib/args.dew`), and `./dew bench fixtures/stdlib/benches/collections_bench.dew` to reproduce the benchmark suite.
 
 ### Zig-style streams, synchronous FS, IPv4/IPv6 TCP & UDP, WASI 0.2, and host TLS
 
-Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these modules:
+`dew` resolves `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` automatically alongside these modules (pass them explicitly only with direct `build/dewdrop-dew` or `--no-auto-stdlib`):
 
 - `io.dew`: Concrete Zig-style buffered `Reader` and `Writer` (`Array<U64>` packed
   1 byte/byte with inline buffer + closed-tag runtime dispatch, zero vtables):

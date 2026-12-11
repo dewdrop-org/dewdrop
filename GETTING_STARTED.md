@@ -29,7 +29,7 @@ The installer detects your OS and CPU architecture (`linux-x86_64`, `linux-aarch
   ```
 - **Pin a version or custom directory (macOS / Linux):**
   ```sh
-  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.1.0 --dir "$HOME/.local/dewdrop"
+  curl -fsSL https://dewdrop.sh/install.sh | sh -s -- --version v0.2.0 --dir "$HOME/.local/dewdrop"
   ```
 - **Windows environment overrides:**
   ```powershell
@@ -132,25 +132,25 @@ Save this as `greet.dew`:
 
 ```dew
 pub fn main() -> I32 {
-    let cli = flags_new("greet", "Read a name from stdin and greet it.");
-    (&cli).flag_str("prefix", 'p', "Greeting prefix");
-    (&cli).flag_bool("help", 'h', "Show usage");
+    let cli = Flags::new("greet", "Read a name from stdin and greet it.");
+    Flags::str_flag(&cli, "prefix", 'p', "Greeting prefix");
+    Flags::bool_flag(&cli, "help", 'h', "Show usage");
 
-    if !(&cli).flags_parse() {
+    if !Flags::parse(&cli) {
         let err: Array<U8> = [];
-        let _ = (&cli).flags_error(&err);
+        let _ = Flags::error(&cli, &err);
         let _ = write_err_ln_bytes(&err);
         return 2;
     }
-    if (&cli).flag_has("help") {
+    if Flags::has(&cli, "help") {
         let usage: Array<U8> = [];
-        let _ = (&cli).flags_format_usage(&usage, "[OPTIONS]");
+        let _ = Flags::format_usage(&cli, &usage, "[OPTIONS]");
         let _ = write_bytes(&usage);
         return 0;
     }
 
     let prefix: Array<U8> = [];
-    if !(&cli).flag_get("prefix", &prefix) {
+    if !Flags::get(&cli, "prefix", &prefix) {
         let _ = bytes_append_string(&prefix, "Hello, ");
     }
 
@@ -170,7 +170,7 @@ pub fn main() -> I32 {
 }
 ```
 
-Run it natively (or with `-Dtarget=wasm32-wasi`)—`dew` automatically resolves the required standard library modules (`io`, `flags`, `args`, `bytes`, `types`) with no manual stdlib paths:
+Run it natively on Linux, macOS, or Windows (or with `-Dtarget=wasm32-wasi`)—`dew` automatically resolves the required standard library modules (`io`, `flags`, `args`, `bytes`, `types`) with no manual stdlib paths:
 
 ```sh
 echo "Dew" | dew run greet.dew -- --prefix="Hi, "
@@ -202,6 +202,6 @@ Editor support (TextMate syntax highlighting, Wasm-backed LSP, formatting, and i
 
 - **[Full Getting Started & Project Workflow](docs/guide/01-getting-started.md)** — multi-file packages, writing files, and compiler options
 - **[A Tour of Dew](docs/guide/02-language-tour.md)** — syntax, strict numeric typing, control flow, and `#feature` flags
-- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 46 stdlib modules (console I/O, CLI flags, collections, streams, FS, TCP/UDP, TLS, JSON, HTTP)
+- **[Standard Library Handbook](docs/guide/05-stdlib-handbook.md)** — all 58 stdlib modules (console I/O, CLI flags, collections, streams, FS, TCP/UDP, TLS, JSON/YAML/TOML/CSV, crypto, compression, ULP-gated math, atomics/locks, HTTP)
 - **[Quick Reference & Cheat Sheet](docs/guide/09-cheat-sheet.md)** — everything on one page
 - **[Complete Documentation Hub](docs/README.md)** — guides, debugging, language spec, and internals

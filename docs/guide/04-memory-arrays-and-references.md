@@ -12,7 +12,7 @@ Understanding this model takes five minutes and unlocks idiomatic, high-performa
 
 ```mermaid
 flowchart TD
-    ctx["Execution Context (342.5 KiB per command / task)"]
+    ctx["Execution Context (360.5 KiB per command / task)"]
     ctx --> stack["Machine Call Stack<br/>(scalars, SIMD, local frames)"]
     ctx --> scratch["Activation Scratch (256 slots)<br/>LIFO frame reclaim on function return"]
     ctx --> arena["Recursive Arena (256 nodes)<br/>Immutable boxed recursive enum snapshots"]
@@ -20,7 +20,7 @@ flowchart TD
     ctx --> roots["Exact Roots (up to 8 tapes)<br/>Stage-0 append-only records"]
     ctx --> guards["Depth Guards<br/>Recursion limit + 32 callback permits"]
 
-    scratch --> inline["Inline buffer (256 or 8 words)"]
+    scratch --> inline["Inline buffer (256 or 8 words;<br/>packed Array&lt;U8&gt;: 960 B or 64 B + 64 B slack)"]
     scratch --> overflow["Overflow OS mapping / Wasm pages<br/>(64 KiB doubling for large arrays)"]
 ```
 
@@ -79,16 +79,26 @@ fn array_basics() -> U32 {
     // Append by writing at index == length
     nums[nums.length] = 50            // length is now 5
 
+    // Iterate directly with `for`
+    var sum = 0u32
+    for n in nums {
+        sum = sum + n
+    }
+
     // `.length`, `.len`, and `array_length(...)` are equivalent
-    assert(empty.len == 0)
+    assert(empty.len == 0 && sum == 155)
     assert(nums.length == 5 && nums.len == 5 && array_length(nums) == 5 && new_len == 4)
     nums[4]
 }
 ```
 
-### How array growth works
+### How array growth & packed `Array<U8>` work
 
-Each scratch slot begins with an inline buffer (256 words for slots 0–63; 8 words for slots 64–255). When an array grows past its inline buffer, the runtime transparently promotes it to an overflow extent that doubles in 64 KiB steps (OS mappings on native, power-of-two free-list pages on Wasm). There is no individual `free` or `shrink` operation; the backing mapping is released or cached when the owning function returns.
+Each scratch slot begins with an inline buffer:
+- **Word/aggregate arrays:** 256 words (1024 B) inline for slots 0–63; 8 words inline for slots 64–255.
+- **Packed byte arrays (`Array<U8>`):** Compact 1-byte-per-element storage (`SLOT_BYTES`) with a **64-byte aligned base** and **64 bytes of zeroed slack** past `len` (960 bytes inline for slots 0–63; 64 bytes inline for slots 64–255) so freestanding SWAR/SIMD byte and UTF-8 kernels can safely read full aligned vectors past the end.
+
+When an array grows past its inline buffer, the runtime transparently promotes it to an overflow extent that doubles in 64 KiB steps (OS mappings on native, power-of-two free-list pages on Wasm). There is no individual `free` or `shrink` operation; the backing mapping is released or cached when the owning function returns.
 
 ---
 
@@ -124,7 +134,8 @@ test "by-value copies while Ref borrows" {
 ```
 
 Notice how convenient borrowed array views are:
-- Indexing (`view[i]`, `view[i] = v`), `.len`/`.length`, `.push(v)`, and taking an element reference (`&view[i]`) all work identically on `Ref<Array<T>>` and `Array<T>`.
+- Indexing (`view[i]`, `view[i] = v`), `.len`/`.length`, `.push(v)`, `for x in view`, and taking an element reference (`&view[i]`) all work identically on `Ref<Array<T>>` and `Array<T>`.
+- **Value/ref method aliasing:** Calling a method or function taking `Ref<Array<T>>` with dot syntax on an owned `Array<T>` (e.g., `data.append_in_place(3)`) automatically borrows `&data` with zero copy! Conversely, dot-calling a by-value `Array<T>` function on a `Ref<Array<T>>` preserves by-value copy semantics.
 - Returning a newly created `Array<T>` from a function is completely safe: the caller pre-allocates a destination slot *below* the callee's scratch mark so the returned array survives the callee's frame cleanup!
 - Even for read-only helpers, prefer `Ref<Array<T>>` when the array might be large so you avoid unnecessary copying.
 
@@ -208,7 +219,7 @@ Key properties:
 - **Byte-oriented:** `.len` returns byte count (`U32`), and `s[i]` returns `U8`. Dew does not perform Unicode normalization or scalar-value indexing.
 - **Nullable:** `null` represents an absent `String` (or `[U8; N]` when expected). Calling `.len` or indexing `null` traps.
 - **No content `==`:** `s == null` and `s != null` are built in; for content equality or ordering, use `bytes_equal` and `bytes_compare` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings--builders-stdlibbytesdew-stdlibbuffersdew).
-- **Building dynamic strings:** Use `Array<U8>`, `ByteBuffer`, or `StringBuilder` from `stdlib/buffers.dew` + `stdlib/bytes.dew`.
+- **Building & scanning dynamic strings:** Use packed `Array<U8>`, `ByteBuffer`, or `StringBuilder` from `stdlib/buffers.dew`, SWAR/SIMD-accelerated byte and UTF-8 kernels in `stdlib/bytes.dew` + `stdlib/utf8.dew`, and `StringList` in `stdlib/strlist.dew`.
 
 ---
 
