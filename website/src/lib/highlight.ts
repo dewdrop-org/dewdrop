@@ -530,3 +530,90 @@ export function highlightIr(source: string): string {
 
   return out;
 }
+
+const JS_KEYWORDS = new Set([
+  'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue',
+  'default', 'else', 'export', 'extends', 'false', 'finally', 'for', 'from',
+  'function', 'if', 'import', 'in', 'instanceof', 'let', 'new', 'null', 'of',
+  'return', 'switch', 'this', 'throw', 'true', 'try', 'typeof', 'undefined',
+  'var', 'void', 'while',
+]);
+
+const JS_BUILTINS = new Set([
+  'Array', 'ArrayBuffer', 'BigInt', 'DataView', 'Error', 'Number', 'Object',
+  'TextDecoder', 'TextEncoder', 'TypeError', 'Uint8Array', 'WebAssembly',
+]);
+
+export function highlightJs(source: string): string {
+  let out = '';
+  let i = 0;
+  const n = source.length;
+
+  while (i < n) {
+    const ch = source[i];
+    const next = i + 1 < n ? source[i + 1] : '';
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      let j = i + 2;
+      while (j < n && source[j] !== '\n') j += 1;
+      out += `<span class="dew-cmt">${escapeHtml(source.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      let j = i + 2;
+      while (j + 1 < n && !(source[j] === '*' && source[j + 1] === '/')) j += 1;
+      j = Math.min(n, j + 2);
+      out += `<span class="dew-cmt">${escapeHtml(source.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+
+    // String or template literal
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const quote = ch;
+      let j = i + 1;
+      while (j < n && source[j] !== quote) {
+        if (source[j] === '\\' && j + 1 < n) j += 2;
+        else j += 1;
+      }
+      if (j < n) j += 1;
+      out += `<span class="dew-str">${escapeHtml(source.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+
+    // Number (decimal, hex, BigInt n suffix)
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9A-Fa-fxX_.n]/.test(source[j])) j += 1;
+      out += `<span class="dew-num">${escapeHtml(source.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+
+    // Identifiers, keywords, and built-in types
+    if (/[A-Za-z_$]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_$]/.test(source[j])) j += 1;
+      const word = source.slice(i, j);
+      if (JS_KEYWORDS.has(word)) {
+        out += `<span class="dew-kw">${escapeHtml(word)}</span>`;
+      } else if (JS_BUILTINS.has(word)) {
+        out += `<span class="dew-ty">${escapeHtml(word)}</span>`;
+      } else {
+        out += escapeHtml(word);
+      }
+      i = j;
+      continue;
+    }
+
+    out += escapeHtml(ch);
+    i += 1;
+  }
+
+  return out;
+}
