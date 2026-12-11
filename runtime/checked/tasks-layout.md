@@ -30,7 +30,7 @@ debug-inspection builds (leaving task record offset 28 free for the debugger's
 
 A local record holds the active context and a list of spare contexts. An
 activation uses a 393,216-byte private mapping. Its checked context occupies
-bytes 0 through 350719. The next pointer for the spare list is at 350720.
+bytes 0 through 369151. The next pointer for the spare list is at 369152.
 An inline child temporarily replaces the active context and restores the
 parent when it finishes. The child inherits the parent's recursion depth.
 Worker locals are accessed by the worker itself, and the owner reclaims
