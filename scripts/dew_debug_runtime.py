@@ -186,9 +186,9 @@ class Runtime:
 
         words, capacity, storage, extent = field("length"), field("capacity"), field("address", 8), field("extent", 8)
         generation, live = field("generation"), field("identity")
-        serial = generation & 0x01FFFFFF
+        serial = generation & 0x00FFFFFF
         is_bytes = bool(generation & (1 << 29))
-        if identity is not None and (live != (identity ^ 0xFFFFFFFF) or serial != identity >> 7 or serial == 0):
+        if identity is not None and (live == 0 or live != (identity ^ 0xFFFFFFFF) or serial != identity >> 8 or serial == 0 or serial > 0xFFFFFE):
             raise InspectionError("stale Dew checked reference")
         max_cap = extent if is_bytes else extent // 4
         if words > capacity or (extent and capacity > max_cap) or storage % 4:
@@ -217,7 +217,7 @@ class Runtime:
         return result
 
     def elements(self, context, slot, encoding, width, start, count, decode=None):
-        if width not in (1, 4, 8) or not 0 <= count <= MAX_PAGE:
+        if (width != 1 and not (4 <= width <= 1024 and width % 4 == 0)) or not 0 <= count <= MAX_PAGE:
             raise InspectionError("Dew array page exceeds its limit")
         step = 1 if slot.is_bytes else max(4, width)
         size = slot.words if slot.is_bytes else slot.words * 4
@@ -237,7 +237,7 @@ class Runtime:
         if not 0 < reference < U64_LIMIT:
             raise InspectionError("invalid Dew checked reference")
         identity = reference >> 32
-        slot = self.slot(context, identity & 127, identity=identity)
+        slot = self.slot(context, identity & 255, identity=identity)
         index = reference & 0xFFFFFFFF
         if index == 0xFFFFFFFF:
             return self.elements(context, slot, encoding, width, 0, 0)[0]
@@ -327,7 +327,7 @@ class Runtime:
             if not 0 < bits < U64_LIMIT or (bits & 0xFFFFFFFF) != 0xFFFFFFFF:
                 raise InspectionError("invalid Dew array view")
             identity = bits >> 32
-            slot = self.slot(context, identity & 127, identity=identity)
+            slot = self.slot(context, identity & 255, identity=identity)
         else:
             slot = self.slot(context, bits)
         element = layout["forms"][0]["fields"][0]
@@ -335,4 +335,20 @@ class Runtime:
         if element["encoding"] == 258:
             def decoder(raw):
                 return self.value(context, layouts, element["type"], int.from_bytes(raw, "little"), depth=depth + 1)
+        elif element["encoding"] == 0 and element.get("type"):
+            def packed(type_key, item):
+                sub_layout = layouts.get(str(type_key))
+                if sub_layout is None:
+                    raise InspectionError("unknown Dew aggregate type")
+                sub_slot = self.slot(context, item)
+                size = sub_layout["size"]
+                if sub_slot.growable or sub_slot.words * 4 != size:
+                    raise InspectionError("Dew slot disagrees with its aggregate type")
+                return self.bytes(sub_slot.storage, size)
+
+            def decoder(raw):
+                return decode_aggregate(
+                    layouts, str(element["type"]), raw, indirect=packed,
+                    checked=lambda nested, value: self.value(context, layouts, nested, value, depth=depth + 1),
+                )
         return self.elements(context, slot, element["encoding"], element["size"], start, count, decoder)

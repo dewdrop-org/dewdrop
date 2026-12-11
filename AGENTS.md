@@ -38,7 +38,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 3. **Self-hosted all the way down (zero Zig, zero libc on Linux):**
    Both the compiler (`self_host/`) and the production checked runtime and compiler driver (`runtime/checked/`, `runtime/driver/`) are written in Dew (`freestanding;` Dew for runtime layers). Linux executables link statically with **no libc** and no dynamic interpreter. Do not reintroduce Zig or unnecessary external runtime dependencies.
 4. **Checked, bounded memory safety without a GC:**
-   Dew has no garbage collector, no general-purpose heap allocator, no destructors, no unwinding, and no raw pointers in checked code. Safety rests on isolated, bounded regions (80 activation scratch slots with LIFO reclaim, 256-node immutable recursive arena, generational checked handles `Ref<T>`/`Ref<Array<T>>`, opt-in `recursive fn` depth limits, and lexically scoped `spawn`/`join` tasks). Violations deterministically **trap** (native exit code `70`).
+   Dew has no garbage collector, no general-purpose heap allocator, no destructors, no unwinding, and no raw pointers in checked code. Safety rests on isolated, bounded regions (256 activation scratch slots with LIFO reclaim, 256-node immutable recursive arena, generational checked handles `Ref<T>`/`Ref<Array<T>>`, opt-in `recursive fn` depth limits, and lexically scoped `spawn`/`join` tasks). Violations deterministically **trap** (native exit code `70`).
 5. **Explicitness and disciplined scope:**
    - Zero implicit numeric promotions—binary operands must match types exactly.
    - No `import` statements or module namespaces—package files share one flat scope; cross-package/host boundaries use explicit `extern` declarations and `dew.lock`.

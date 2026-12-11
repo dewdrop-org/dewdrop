@@ -555,7 +555,7 @@ def test_metadata_and_reader_fuzzing(compiler, work):
     write_u64(slot0 + rt_layout.LAYOUT["slot_address"], storage_addr)
     write_u64(slot0 + rt_layout.LAYOUT["slot_extent"], 16)
     write_u32(slot0 + rt_layout.LAYOUT["slot_generation"], (1 << 31) | 1)  # growable, serial 1
-    write_u32(slot0 + rt_layout.LAYOUT["slot_identity"], ((1 << 7) | 0) ^ 0xFFFFFFFF)
+    write_u32(slot0 + rt_layout.LAYOUT["slot_identity"], ((1 << 8) | 0) ^ 0xFFFFFFFF)
     for i in range(4):
         write_u32(storage_addr + i * 4, 10 + i)
 
@@ -584,7 +584,7 @@ def test_metadata_and_reader_fuzzing(compiler, work):
     write_u64(slot1 + rt_layout.LAYOUT["slot_address"], struct_storage)
     write_u64(slot1 + rt_layout.LAYOUT["slot_extent"], 4)
     write_u32(slot1 + rt_layout.LAYOUT["slot_generation"], 1)  # non-growable, serial 1
-    write_u32(slot1 + rt_layout.LAYOUT["slot_identity"], ((1 << 7) | 1) ^ 0xFFFFFFFF)
+    write_u32(slot1 + rt_layout.LAYOUT["slot_identity"], ((1 << 8) | 1) ^ 0xFFFFFFFF)
     write_u32(struct_storage, 1)  # points back to handle 1
     cyclic_struct = {"2": {"name": "Cycle", "kind": 1, "size": 4,
                            "forms": [{"name": "", "fields": [{"name": "self", "offset": 0, "encoding": 258, "size": 4, "type": 2, "indirect": False}]}]}}

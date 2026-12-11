@@ -634,10 +634,16 @@ type identifies one struct. Field separators may be line breaks, semicolons,
 or both. Constructor spread and field defaults are not supported.
 
 Only a field declared `mut` may be assigned after construction. A field or
-index assignment is a block item, not a general value expression. A struct may
-wrap one growable array when that array is its only field and the field is not
-`mut`; the wrapper then has the array's dynamic representation. Other direct
-aggregate storage of growable arrays is rejected.
+index assignment is a block item, not a general value expression. A non-native
+struct may own one or more growable `Array<T>` fields alongside scalar and
+nested struct fields (including nested structs that own arrays). Array contents
+may be mutated through field access (`s.nodes.push(...)`, `s.nodes[i] = ...`)
+or borrowed (`&s.nodes`). Copying, passing by value, or returning a struct that
+owns growable arrays deep-copies its owned array slots so ownership and LIFO
+scratch reclamation remain deterministic and alias-free. Enums, tuples,
+`#repr(C)`/`#repr(packed)` native structs, `Array<T>` elements, and `wasm32-js`
+exported ABI boundaries cannot directly contain structs that own growable
+arrays.
 
 ### 3.4 Enums
 
@@ -723,12 +729,23 @@ no type arguments.
 
 ### 3.6 Arrays and references
 
-`Array<T>` is a growable, ordered sequence. Supported element types are
-`Bool`, `U8`, `I32`, `U32`, `I64`, `U64`, and the element or whole-array
-reference types supported by this profile.
+`Array<T>` is a growable, ordered sequence. Supported element types are:
+- All scalar integers, target integers, booleans, and floats: `Bool`, `U8`,
+  `I8`, `U16`, `I16`, `I32`, `U32`, `I64`, `U64`, `USize`, `ISize`, `F32`,
+  `F64` (and thin newtypes over them)
+- `String` (immutable byte-sequence descriptor)
+- Checked scalar/`String` element references (`Ref<T>`)
+- Fixed-layout inline aggregates (1..256 scalar words): non-native structs
+  (without owned `Array<T>` fields), enums, and tuples `(A, B, ...)` stored
+  contiguously inline in the backing buffer
+
 The historical bare `Array` spelling is an `Array<U32>` compatibility type.
-Floating-point, SIMD, byte-sequence, and general aggregate elements are not
-supported.
+Nested growable arrays (`Array<Array<T>>`), arrays of borrowed array views
+(`Array<Ref<Array<T>>>`), SIMD vectors, fixed `[T; N]` arrays, `#repr(C)` /
+`#repr(packed)` native structs, zero-word or >256-word aggregates, and structs
+owning growable arrays are not supported as `Array<T>` elements. At the
+`wasm32-js` export ABI boundary, direct array exports remain limited to the core
+scalar element types (`Bool`, `U8`, `I32`, `U32`, `I64`, `U64`).
 
 An array literal infers its element type from its first element or uses an
 expected array type. An empty literal therefore requires an expected type.
@@ -1024,9 +1041,10 @@ type-checked.
 ### 7.2 Loops
 
 `while condition { ... }` requires a Boolean condition. `for name in array {
-... }` iterates a scalar array or borrowed scalar-array view from index zero to
-the length captured before the loop. The loop variable is an immutable
-pattern binding. General ranges and iterator protocols are not supported.
+... }` (or `for (a, b) in tuple_array { ... }`) iterates any supported
+`Array<T>` or borrowed `Ref<Array<T>>` view from index zero to the length
+captured before the loop. The loop variable is an immutable pattern binding.
+General ranges and iterator protocols are not supported.
 
 `break` exits the innermost loop and `continue` enters its next iteration.
 They do not carry values. Mutated outer bindings are joined at loop headers
@@ -1161,9 +1179,10 @@ checked handles rather than unbounded inline expansion.
 Nonrecursive aggregate temporaries use activation scratch storage. A function
 records the scratch top on entry and restores it on every normal return.
 Dynamic return values use a caller-owned destination allocated below argument
-copies, so the destination survives the callee's restore. There are 80 scratch
-slots per runtime context. Each slot begins with 256 inline words; a growable
-array may acquire a larger power-of-two backing extent. Exhaustion traps.
+copies, so the destination survives the callee's restore. There are 256 scratch
+slots per runtime context (slots 0–63 begin with 256 inline words; slots 64–255
+begin with 8 inline words); a growable array may acquire a larger power-of-two
+backing extent. Exhaustion traps.
 
 Recursive aggregate snapshots use a separate linear arena. It holds at most
 256 nodes, each no larger than 256 scalar words, for the command invocation.
@@ -1358,7 +1377,7 @@ suggestions:
 | Expression operator nesting | 64 pending operators |
 | Exact roots per module | 8 |
 | Exact-root reserved extent | 32 64-KiB pages each |
-| Scratch slots per context | 80 |
+| Scratch slots per context | 256 |
 | Recursive arena nodes | 256 |
 | Marked recursive entries | 256 live |
 | Callback permits | 32 live |

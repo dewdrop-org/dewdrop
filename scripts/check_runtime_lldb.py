@@ -175,7 +175,7 @@ def check(debugger, mode):
         inspection_error(lambda: runtime.value(owner, layouts, key, reference ^ (1 << 40)), "stale Dew checked reference")
         inspection_error(lambda: page(item, "data", 2, 1), "Dew array page is out of bounds")
         _, _, view = variable(item, "data")
-        snapshots["old_storage"] = runtime.slot(owner, (view >> 32) & 127).storage
+        snapshots["old_storage"] = runtime.slot(owner, (view >> 32) & 255).storage
     elif mode == "array-update":
         item = frame("inspect")
         inspection_error(lambda: page(item, "data", 0, 1), "Dew checked context update in progress")
@@ -185,7 +185,7 @@ def check(debugger, mode):
         expect(page(item, "data", 140, 2), (142, [18446744073709551614] * 2))
         expect(runtime.value(owner, *variable(item, "first")), 42)
         _, _, view = variable(item, "data")
-        if runtime.slot(owner, (view >> 32) & 127).storage == snapshots["old_storage"]:
+        if runtime.slot(owner, (view >> 32) & 255).storage == snapshots["old_storage"]:
             raise AssertionError("wide array backing storage did not move")
     elif mode == "nested-inline":
         leaf, branch, main = frame("leaf"), frame("branch"), frame("main")

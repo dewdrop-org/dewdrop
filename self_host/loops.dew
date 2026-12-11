@@ -63,12 +63,96 @@ fn loop_done(tape: Words, context: U32) -> U32 {
     0
 }
 
+fn loop_can_reclaim_scratch(tape: Words, module: Words, context: U32, mark: U32, stop: U32) -> Bool {
+    var has_alloc = false;
+    var row = mark + 7;
+    while row < stop {
+        let op = tape[row];
+        if op == OP_OBJECT_ALLOC {
+            if (tape[row + 1] & 512) == 0 { has_alloc = true; }
+        } else if op == OP_OBJECT_COPY {
+            has_alloc = true;
+        } else if op == OP_CALL {
+            let rty = tape[row + 6];
+            if owned_array(rty) { has_alloc = true; }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8 {
+                has_alloc = true;
+            } else if svc == SVC_ARRAY_REF || svc == SVC_ARRAY_BORROW {
+                let args = tape[row + 2];
+                if args != 0 && unalias(tape, tape[args + 1]) > mark { return false; }
+            }
+        } else if op == OP_OBJECT_STORE {
+            if unalias(tape, tape[row + 1]) < mark {
+                let val = tape[row + 2];
+                if val > 1 {
+                    let vty = tape[val + 6];
+                    if is_aggregate_repr(module, vty) || owned_array(vty) || array_reference(vty) {
+                        return false;
+                    }
+                }
+            }
+        } else if op == OP_OBJECT_REGION {
+            if unalias(tape, tape[row + 1]) < mark { return false; }
+        }
+        row = row + 7;
+    }
+    if !has_alloc { return false; }
+    var item = tape[context + 2];
+    while item != 0 {
+        let init_val = tape[item + 3];
+        let init_unaliased = unalias(tape, init_val);
+        let ty = tape[init_val + 6];
+        if is_aggregate_repr(module, ty) || owned_array(ty) || array_reference(ty) {
+            let hdr_phi = tape[item + 5];
+            let exit_phi = tape[item + 6];
+            let binding = tape[item + 1];
+            if unalias(tape, tape[binding + 3]) != hdr_phi { return false; }
+            row = mark + 7;
+            while row < stop {
+                if tape[row] == OP_EDGE_MOVE {
+                    let dst = tape[row + 6];
+                    if dst == hdr_phi || dst == exit_phi {
+                        let src = unalias(tape, tape[row + 1]);
+                        if src != hdr_phi && src != init_unaliased { return false; }
+                    }
+                }
+                row = row + 7;
+            }
+        }
+        item = tape[item + 2];
+    }
+    true
+}
+
+fn loop_has_continue(tape: Words, header: U32, loop_mark: U32, stop: U32) -> Bool {
+    var row = loop_mark + 7;
+    while row < stop {
+        if tape[row] == OP_EDGE && tape[row + 2] == header { return true; }
+        row = row + 7;
+    }
+    false
+}
+
+fn patch_loop_continue_restores(tape: Words, header: U32, loop_mark: U32, stop: U32) -> Unit {
+    var row = loop_mark + 7;
+    while row < stop {
+        if tape[row] == OP_EDGE && tape[row + 2] == header && row >= 14 && tape[row - 7] == OP_TOMBSTONE {
+            tape[row - 7] = OP_SCRATCH_RESTORE;
+            tape[row - 6] = loop_mark;
+        }
+        row = row + 7;
+    }
+}
+
 recursive fn while_body(bounds: U64, nesting: U32, module: Words, caller: U32, tape: Words, allow_version: Bool) -> U64 {
     if nesting >= 128 { return expression_error(u32_low(bounds)); }
     let previous_flags = tape[6];
     let previous_region = tape[3];
     let previous_call = tape[2];
     if (previous_flags & 4) != 0 { log_all_mutables_to_branch(tape, module); }
+    let loop_mark = value_node(tape, OP_SCRATCH_MARK, 0, 0, 1);
     let preheader = value_node(tape, 27, 0, 0, 0);
     value_node(tape, 27, 0, 0, 0);
     value_node(tape, 27, 0, 0, 0);
@@ -105,6 +189,7 @@ recursive fn while_body(bounds: U64, nesting: U32, module: Words, caller: U32, t
         if allow_version {
             let inputs = loop_version_inputs(tape, first, context, branch);
             if inputs != 0 {
+                tape[loop_mark] = OP_TOMBSTONE;
                 switch_arm(tape, state);
                 erase_counted_loop(tape, preheader, tape.length);
                 tape[0] = parent;
@@ -140,6 +225,7 @@ recursive fn while_body(bounds: U64, nesting: U32, module: Words, caller: U32, t
                 let arr_owners: Array<U32> = [];
                 let arr_v = loop_version_array_inputs(tape, first, context, branch, &arr_owners);
                 if arr_v != 0u64 {
+                    tape[loop_mark] = OP_TOMBSTONE;
                     switch_arm(tape, state);
                     erase_counted_loop(tape, preheader, tape.length);
                     tape[0] = parent;
@@ -269,8 +355,10 @@ recursive fn while_body(bounds: U64, nesting: U32, module: Words, caller: U32, t
                 }
             }
         }
+        let reclaim = loop_can_reclaim_scratch(tape, module, context, loop_mark, tape.length);
+        if !reclaim { tape[loop_mark] = OP_TOMBSTONE; }
         let vec_target = if (module[module_info(module) + 63] & 4) != 0 { module[module_info(module) + 7] | 256u32 } else { module[module_info(module) + 7] };
-        let rewritten = if allow_version { rewrite_counted_loop(tape, first, context, branch, vec_target, preheader) }
+        let rewritten = if allow_version && !reclaim { rewrite_counted_loop(tape, first, context, branch, vec_target, preheader) }
                         else { 0u32 };
         // A replacement vector loop still needs loop-phi liveness and its exit region.
         if rewritten == 4 {
@@ -285,12 +373,122 @@ recursive fn while_body(bounds: U64, nesting: U32, module: Words, caller: U32, t
             else { tape[3] = previous_region; }
             return u32_pair(1, u32_high(body));
         }
+        if reclaim {
+            patch_loop_continue_restores(tape, header, loop_mark, tape.length);
+            value_node(tape, OP_SCRATCH_RESTORE, loop_mark, 0, 0);
+        }
         loop_edge(tape, context, true);
+    } else if loop_has_continue(tape, header, loop_mark, tape.length) &&
+              loop_can_reclaim_scratch(tape, module, context, loop_mark, tape.length) {
+        patch_loop_continue_restores(tape, header, loop_mark, tape.length);
+    } else {
+        tape[loop_mark] = OP_TOMBSTONE;
     }
     hoist_byte_header_access(tape, preheader, context, branch);
     hoist_byte_loop_checks(tape, preheader, context, branch);
     hoist_view_loop_length(tape, preheader, context, branch);
     hoist_loop_arithmetic(tape, preheader, branch);
     loop_done(tape, context);
+    if tape[loop_mark] == OP_SCRATCH_MARK { value_node(tape, OP_SCRATCH_RESTORE, loop_mark, 0, 0); }
+    u32_pair(1, u32_high(body))
+}
+
+recursive fn for_body(bounds: U64, nesting: U32, module: Words, caller: U32, tape: Words) -> U64 {
+    let limit = u32_high(bounds);
+    let start = u32_low(bounds);
+    if nesting >= 128 { return expression_error(start); }
+    let pat_tok = scan_range(start, limit);
+    let destructure = token_tag(pat_tok) == 40;
+    var pat_end = pat_tok;
+    if destructure {
+        pat_end = tuple_pattern_end(u32_high(pat_tok), limit);
+        if u32_high(pat_end) == 4294967295u32 { return pat_end; }
+    } else if !name_token(pat_tok) {
+        return expression_error(u32_low(pat_tok));
+    }
+    let in_tok = scan_range(u32_high(pat_end), limit);
+    if u32_high(in_tok) - u32_low(in_tok) != 2 ||
+        source_short_key(u32_low(in_tok), u32_high(in_tok)) != KEY_KW_IN {
+        return expression_error(u32_low(in_tok));
+    }
+    let iter = expression(u32_pair(u32_high(in_tok), limit), 1, nesting + 1, module, caller, tape);
+    if u32_high(iter) == 4294967295u32 { return iter; }
+    let owner = u32_low(iter);
+    if owner <= 1 { return expression_error(u32_high(in_tok)); }
+    let arr_ty = tape[owner + 6];
+    let elem = array_element_in(module, arr_ty);
+    if elem == 0 { return expression_error(u32_high(in_tok)); }
+    let open = scan_range(u32_high(iter), limit);
+    if token_tag(open) != 123 { return expression_error(u32_low(open)); }
+    let count = emit_array_length(tape, module, owner);
+    let elem_slot = if array_elem_is_aggregate(module, elem) {
+        allocate_aggregate(tape, module, caller, elem)
+    } else { 0u32 };
+    if (tape[6] & 4) != 0 { log_all_mutables_to_branch(tape, module); }
+    let loop_mark = value_node(tape, OP_SCRATCH_MARK, 0, 0, 1);
+    tape[6] = tape[6] | 9u32;
+    let zero = constant_node(tape, TY_U32, 0u64);
+    let state = snapshot_mutables(tape);
+    let entry = value_node(tape, OP_EDGE, 0, 0, 0);
+    let header = begin_region(tape);
+    tape[entry + 2] = header;
+    loop_header_phis(tape, state, entry, header);
+    let idx_phi = value_node(tape, OP_MUTABLE_PHI, 0, header, TY_U32);
+    edge_move(tape, entry, idx_phi, zero);
+    let context = value_node(tape, OP_LOOP_CONTEXT, header, state, 0);
+    tape[context + 4] = tape[0];
+    let cond = lower_operation(tape, 258, idx_phi, count);
+    let branch = value_node(tape, OP_BRANCH, cond, 0, 0);
+    tape[branch + 6] = begin_region(tape);
+    loop_edge(tape, context, false);
+    tape[branch + 2] = begin_region(tape);
+    tape[0] = context;
+    let scope = tape[1];
+    let debugging = debug_tape_enabled(tape);
+    let debug_scope = if debugging { debug_tape_scope(tape, start) } else { 0u32 };
+    assume_integer_range(tape, cond, true);
+    let idx_next = lower_operation(tape, 43, idx_phi, constant_node(tape, TY_U32, 1u64));
+    tape[context + 5] = idx_phi;
+    tape[context + 6] = idx_next;
+    let elem_val = emit_array_get_into(tape, module, caller, owner, idx_phi, elem_slot);
+    if destructure {
+        let status = bind_tuple(tape, elem_val, u32_pair(u32_high(pat_tok), u32_high(pat_end)), module, caller, u32_low(open));
+        if u32_high(status) == 4294967295u32 {
+            if debugging {
+                debug_tape_end_bindings(tape, scope, u32_low(open));
+                debug_tape_close_scope(tape, debug_scope, u32_low(open));
+            }
+            restore_scope(tape, module, scope);
+            tape[0] = tape[context + 4];
+            return status;
+        }
+    } else if source_byte(u32_low(pat_tok)) != 95 {
+        let b = bind_scalar(tape, module, u32_low(pat_tok), u32_high(pat_tok), elem_val);
+        if debugging { debug_tape_local(tape, pat_tok, b, elem_val, u32_low(open)); }
+    }
+    let body = block_items(u32_pair(u32_high(open), limit), 0, nesting, module, caller, tape);
+    if debugging {
+        let end_pos = if u32_high(body) == 4294967295u32 { u32_high(open) } else { u32_high(body) };
+        debug_tape_end_bindings(tape, scope, end_pos);
+        debug_tape_close_scope(tape, debug_scope, end_pos);
+    }
+    restore_scope(tape, module, scope);
+    if u32_high(body) == 4294967295u32 { return body; }
+    if u32_low(body) != 0 {
+        if loop_can_reclaim_scratch(tape, module, context, loop_mark, tape.length) {
+            patch_loop_continue_restores(tape, header, loop_mark, tape.length);
+            value_node(tape, OP_SCRATCH_RESTORE, loop_mark, 0, 0);
+        } else {
+            tape[loop_mark] = OP_TOMBSTONE;
+        }
+        loop_edge(tape, context, true);
+    } else if loop_has_continue(tape, header, loop_mark, tape.length) &&
+              loop_can_reclaim_scratch(tape, module, context, loop_mark, tape.length) {
+        patch_loop_continue_restores(tape, header, loop_mark, tape.length);
+    } else {
+        tape[loop_mark] = OP_TOMBSTONE;
+    }
+    loop_done(tape, context);
+    if tape[loop_mark] == OP_SCRATCH_MARK { value_node(tape, OP_SCRATCH_RESTORE, loop_mark, 0, 0); }
     u32_pair(1, u32_high(body))
 }

@@ -37,12 +37,12 @@ __wrap_\name:
     mov %rdi, %rax
     shr $32, %rax
     mov %eax, %r11d
-    and $127, %r11d
-    cmp $80, %r11d
-    jae \slow
+    and $255, %r11d
     shl $5, %r11d
     lea 512(%r10,%r11), %r10
     not %eax
+    test %eax, %eax
+    jz \slow
     cmp %eax, 8(%r10)
     jne \slow
 .endm
@@ -1071,24 +1071,24 @@ fast_entry ds_compiler_load_tape
     mov %rdi, %rax
     shr $32, %rax
     mov %eax, %r11d
-    and $127, %r11d
-    cmp $80, %r11d
-    jae .Lslow_ds_compiler_load_tape
+    and $255, %r11d
     shl $5, %r11d
     lea 512(%r10,%r11), %r8
     not %eax
+    test %eax, %eax
+    jz .Lslow_ds_compiler_load_tape
     cmp %eax, 8(%r8)
     jne .Lslow_ds_compiler_load_tape
     /* Resolve output slot (%rdx -> %r9) */
     mov %rdx, %rax
     shr $32, %rax
     mov %eax, %r11d
-    and $127, %r11d
-    cmp $80, %r11d
-    jae .Lslow_ds_compiler_load_tape
+    and $255, %r11d
     shl $5, %r11d
     lea 512(%r10,%r11), %r9
     not %eax
+    test %eax, %eax
+    jz .Lslow_ds_compiler_load_tape
     cmp %eax, 8(%r9)
     jne .Lslow_ds_compiler_load_tape
     cmp %r8, %r9
@@ -2281,24 +2281,24 @@ fast_entry ds_compiler_save_tape
     mov %rdi, %rax
     shr $32, %rax
     mov %eax, %r11d
-    and $127, %r11d
-    cmp $80, %r11d
-    jae .Lslow_ds_compiler_save_tape
+    and $255, %r11d
     shl $5, %r11d
     lea 512(%r10,%r11), %r8
     not %eax
+    test %eax, %eax
+    jz .Lslow_ds_compiler_save_tape
     cmp %eax, 8(%r8)
     jne .Lslow_ds_compiler_save_tape
     /* Resolve input slot (%rsi -> %r9) */
     mov %rsi, %rax
     shr $32, %rax
     mov %eax, %r11d
-    and $127, %r11d
-    cmp $80, %r11d
-    jae .Lslow_ds_compiler_save_tape
+    and $255, %r11d
     shl $5, %r11d
     lea 512(%r10,%r11), %r9
     not %eax
+    test %eax, %eax
+    jz .Lslow_ds_compiler_save_tape
     cmp %eax, 8(%r9)
     jne .Lslow_ds_compiler_save_tape
     cmp %r8, %r9

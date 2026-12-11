@@ -20,11 +20,29 @@ from self_host_matrix import native_host_arch
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "fixtures"
 LINUX_PROBES = ("self-host-native.dew", "growable-arrays.dew")
-BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew")
+BYTE_PROBES = ("checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew", "checked/general_arrays_and_structs.dew")
+GENERAL_ARRAYS_PROBE = "checked/general_arrays_and_structs.dew"
 REFERENCE_PROBE = "checked/reference-lifetime.dew"
 DIV_ZERO_TRAP = b"trap: division by zero\n"
 SIGNED_OVERFLOW_TRAP = b"trap: signed division overflow\n"
+OOB_TRAP = b"trap: array index out of bounds\n"
+SCRATCH_EXHAUSTED_TRAP = b"trap: scratch capacity exhausted\n"
 EXPIRED = b"trap: expired array reference\n"
+NEGATIVE_ARRAY_STRUCT_CASES = (
+    ("nested-array", "fn f(xs: Array<Array<U32>>) -> U32 { xs.length }\n"),
+    ("array-of-array-struct", "struct G { a: Array<U32>; } fn f(xs: Array<G>) -> U32 { xs.length }\n"),
+    ("array-of-array-view", "fn f(xs: Array<Ref<Array<U32>>>) -> U32 { xs.length }\n"),
+    ("array-of-native-struct", "#repr(C)\nstruct N { x: U32; }\nfn f(xs: Array<N>) -> U32 { xs.length }\n"),
+    ("array-of-v128", "fn f(xs: Array<V128>) -> U32 { xs.length }\n"),
+    ("native-struct-with-array", "#repr(C)\nstruct BadNative { xs: Array<U32>; }\nfn f() -> U32 { 0u32 }\n"),
+    ("enum-with-array", "enum BadEnum { A(Array<U32>); B; }\nfn f() -> U32 { 0u32 }\n"),
+    ("tuple-with-array", "fn f(t: (Array<U32>, U32)) -> U32 { 0u32 }\n"),
+    ("borrow-agg-array-elem", "struct P { x: U32; }\nfn f() -> U32 { let pts: Array<P> = [P::{ x: 1u32 }]; let _ = &pts[0u32]; 0u32 }\n"),
+    ("assign-immut-array-field", "struct G { edges: Array<U32>; }\nfn f() -> U32 { let g = G::{ edges: [1u32] }; g.edges = [2u32]; 0u32 }\n"),
+    ("array-of-newtype-array-struct", "struct Bag { xs: Array<U32>; }\nenum BagWrap { Wrap(Bag); }\nstruct Outer { w: BagWrap; }\nfn f(xs: Array<Outer>) -> U32 { xs.length }\n"),
+    ("enum-of-newtype-array-struct", "struct Bag { xs: Array<U32>; }\nenum BagWrap { Wrap(Bag); }\nenum BadE { A(BagWrap); B; }\nfn f() -> U32 { 0u32 }\n"),
+    ("native-of-newtype-array-struct", "struct Bag { xs: Array<U32>; }\nenum BagWrap { Wrap(Bag); }\n#repr(C)\nstruct BadN { w: BagWrap; }\nfn f() -> U32 { 0u32 }\n"),
+)
 
 
 def execute(*args, capture=False):
@@ -69,13 +87,16 @@ def check_native_target(args, work, runtime, target):
             if target == "riscv64" and not variant:
                 launcher += ("-cpu", "rv64,v=true,vlen=128,vext_spec=v1.0")
             command = (*launcher, executable)
-            verify_process(command, 0 if is_native_probe or fixture == REFERENCE_PROBE else 42, b"")
+            verify_process(command, 0 if is_native_probe or fixture in (REFERENCE_PROBE, GENERAL_ARRAYS_PROBE) else 42, b"")
             if is_native_probe:
                 verify_process((*command, "trap"), 70, stderr=DIV_ZERO_TRAP)
                 verify_process((*command, "callback-trap"), 70, stderr=SIGNED_OVERFLOW_TRAP)
             if fixture == REFERENCE_PROBE:
                 for mode in ("trap", "callback-trap"):
                     verify_process((*command, mode), 70, stderr=EXPIRED)
+            if fixture == GENERAL_ARRAYS_PROBE:
+                for mode in ("trap", "callback-trap"):
+                    verify_process((*command, mode), 70, stderr=OOB_TRAP)
     return f"linux-{target}: compiled and linked" + (", executed" if emulator is not None else "")
 
 
@@ -109,7 +130,14 @@ def check_wasm(args, work, runtime):
         assert run(module, 2) == (70, b"", TRAP_DIV)
     assert run_wasi(engine, build("self-host-native.dew"), work) == (0, b"", b"")
     for fixture in ("growable-arrays.dew", *BYTE_PROBES):
-        assert run_wasi(engine, build(fixture), work) == (42, b"", b"")
+        mod = build(fixture, "--fixture-host") if fixture == GENERAL_ARRAYS_PROBE else build(fixture)
+        expected_status = 0 if fixture == GENERAL_ARRAYS_PROBE else 42
+        assert run_wasi(engine, mod, work) == (expected_status, b"", b"")
+        if fixture == GENERAL_ARRAYS_PROBE:
+            assert run_wasi(engine, mod, work, 1) == (70, b"", OOB_TRAP)
+            assert run_wasi(engine, mod, work, 2) == (70, b"", OOB_TRAP)
+            assert run_wasi(engine, mod, work, 3) == (70, b"", EXPIRED)
+            assert run_wasi(engine, mod, work, 4) == (70, b"", SCRATCH_EXHAUSTED_TRAP)
     scalar_config = wasmtime.Config()
     scalar_config.wasm_multi_memory = True
     scalar_config.wasm_relaxed_simd = False
@@ -138,6 +166,14 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dewdrop-serial-") as directory:
         work = Path(directory)
+        neg_work = work / "negative"
+        neg_work.mkdir()
+        for name, source in NEGATIVE_ARRAY_STRUCT_CASES:
+            src_path = neg_work / f"{name}.dew"
+            src_path.write_text(source, encoding="utf-8")
+            res = subprocess.run((args.dew, src_path), cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            if res.returncode == 0:
+                raise AssertionError(f"expected compiler rejection for negative case {name!r}")
         wasm_work = work / "wasm"
         wasm_work.mkdir()
         runtime = ("--runtime-dew", args.dew)

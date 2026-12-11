@@ -54,7 +54,7 @@ def inspectFrame (wasm : ByteArray) (module : RecordSource.Module) (position : N
 
 def invokeFrame (wasm : ByteArray) (module : RecordSource.Module) (position : Nat)
     (args : List UInt32) (scratchTop : Nat) : Option RecordWasm.FrameResult :=
-  if scratchTop < 80 then inspectFrame wasm module position args else none
+  if scratchTop < 256 then inspectFrame wasm module position args else none
 
 /-- The scratch context follows the five runtime contracts. The caller
     supplies one free inline slot and the runtime invariants for using it.
@@ -84,7 +84,7 @@ private theorem checkedBody (functions : List (RecordSource.Function schema)) (b
 theorem checkWasm_sound {wasm : ByteArray} {module : RecordSource.Module}
     (accepted : checkWasm wasm module = true) (position : Nat) (fn : RecordSource.Function module.schema)
     (selected : module.functions[position]? = some fn) (args : Env fn.arity.val) (scratchTop : Nat)
-    (room : scratchTop < 80) :
+    (room : scratchTop < 256) :
     invoke wasm module position args.toList scratchTop = some ⟨RecordSource.eval fn args, scratchTop⟩ := by
   cases extracted : extract wasm module with
   | none => simp [checkWasm, extracted] at accepted
@@ -104,7 +104,7 @@ theorem checkWasm_sound {wasm : ByteArray} {module : RecordSource.Module}
 theorem checkWasm_frame {wasm : ByteArray} {module : RecordSource.Module}
     (accepted : checkWasm wasm module = true) (position : Nat) (fn : RecordSource.Function module.schema)
     (selected : module.functions[position]? = some fn) (args : Env fn.arity.val) (scratchTop : Nat)
-    (room : scratchTop < 80) :
+    (room : scratchTop < 256) :
     ∃ frame, invokeFrame wasm module position args.toList scratchTop = some frame ∧
       frame.value = RecordSource.eval fn args := by
   have returned := checkWasm_sound accepted position fn selected args scratchTop room
@@ -126,7 +126,7 @@ theorem checkPair_sound {source wasm : ByteArray} {module : RecordSource.Module}
     (accepted : checkPair source wasm module = true) :
     (∃ text, RecordSource.ModuleSpells module text ∧ source.data.toList = text.toUTF8.data.toList) ∧
     ∀ position (fn : RecordSource.Function module.schema), module.functions[position]? = some fn →
-      ∀ (args : Env fn.arity.val) (scratchTop : Nat), scratchTop < 80 →
+      ∀ (args : Env fn.arity.val) (scratchTop : Nat), scratchTop < 256 →
         invoke wasm module position args.toList scratchTop = some ⟨RecordSource.eval fn args, scratchTop⟩ := by
   obtain ⟨sourceAccepted, wasmAccepted⟩ := Bool.and_eq_true_iff.mp accepted
   exact ⟨RecordSource.checkModule_sound sourceAccepted, checkWasm_sound wasmAccepted⟩

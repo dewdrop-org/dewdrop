@@ -157,6 +157,156 @@ fn is_inline_aggregate_repr(module: Words, ty: U32) -> Bool {
     inline_aggregate(repr_type(module, ty))
 }
 
+fn shape_has_owned_array_ty(module: Words, ty: U32) -> Bool {
+    let eff = repr_type(module, ty);
+    nominal_type(eff) && (module[eff - 16384 + 15] & SHAPE_HAS_OWNED_ARRAY) != 0
+}
+
+recursive fn init_owned_array_fields(tape: Words, module: Words, caller: U32, dest: U32, base_off: U32, ty: U32) -> Unit {
+    let eff = repr_type(module, ty);
+    if !nominal_type(eff) { return; }
+    let shape = eff - 16384;
+    if module[shape + 3] != 3 || (module[shape + 15] & SHAPE_HAS_OWNED_ARRAY) == 0 { return; }
+    var field = module[shape + 8];
+    let end = field + module[shape + 2] * 4;
+    while field < end {
+        let fty = module[field + 2];
+        let feff = repr_type(module, fty);
+        let slot = module[field + 3];
+        let off = base_off + (slot & 511);
+        if owned_array(feff) {
+            let arr = runtime_zero(tape, array_new_service(module, feff), feff);
+            value_node(tape, OP_OBJECT_STORE, dest, arr, off);
+        } else if shape_has_owned_array_ty(module, feff) {
+            init_owned_array_fields(tape, module, caller, dest, off, feff);
+        }
+        field = field + 4;
+    }
+}
+
+fn is_fresh_owned_array(tape: Words, owner: U32, value: U32, stop: U32, no_mut_writes: Bool) -> Bool {
+    if !no_mut_writes { return false; }
+    let cur = unalias(tape, value);
+    if cur <= owner { return false; }
+    let op = tape[cur];
+    var ok = op == OP_OBJECT_COPY || op == OP_CALL;
+    if !ok && op == OP_RUNTIME_CALL {
+        let svc = tape[cur + 1] & RUNTIME_SVC_MASK;
+        ok = svc == SVC_ARRAY_NEW || svc == SVC_ARRAY_NEW_U8;
+    }
+    if !ok { return false; }
+    var row = cur + 7;
+    while row < stop {
+        let rop = tape[row];
+        if rop == OP_BLOCK || rop == OP_BRANCH || rop == OP_EDGE || rop == OP_RETURN { return false; }
+        if rop == OP_BINDING && unalias(tape, tape[row + 3]) == cur { return false; }
+        if uses_scratch_owner(tape, row, cur) {
+            if rop == OP_RUNTIME_CALL {
+                let rsvc = tape[row + 1] & RUNTIME_SVC_MASK;
+                let args = tape[row + 2];
+                if (rsvc == SVC_ARRAY_PUSH32 || rsvc == SVC_ARRAY_PUSH64 || rsvc == SVC_ARRAY_PUSH_WORDS) &&
+                    args != 0 && unalias(tape, tape[args + 1]) == cur {
+                    row = row + 7;
+                    continue;
+                }
+            }
+            return false;
+        }
+        row = row + 7;
+    }
+    true
+}
+
+recursive fn deep_copy_owned_arrays(tape: Words, module: Words, caller: U32, objs: U64, target: U64) -> Unit {
+    let dest = u32_low(objs);
+    let src = u32_high(objs);
+    let base_off = u32_low(target);
+    let ty = u32_high(target);
+    let eff = repr_type(module, ty);
+    if !nominal_type(eff) { return; }
+    let shape = eff - 16384;
+    if module[shape + 3] != 3 || (module[shape + 15] & SHAPE_HAS_OWNED_ARRAY) == 0 { return; }
+    let src_stor = aggregate_storage(tape, src);
+    let src_root = u32_low(src_stor);
+    let src_base = u32_high(src_stor);
+    let dst_stor = aggregate_storage(tape, dest);
+    let dst_root = u32_low(dst_stor);
+    let dst_base = u32_high(dst_stor);
+    var field = module[shape + 8];
+    let end = field + module[shape + 2] * 4;
+    while field < end {
+        let fty = module[field + 2];
+        let feff = repr_type(module, fty);
+        let slot = module[field + 3] & 511;
+        if owned_array(feff) {
+            use_runtime(module, caller, 512 | 128 | 1024);
+            let arr = load_inline_words(module, tape, src_root, src_base + slot, feff, OP_OBJECT_LOAD);
+            let copy = value_node(tape, OP_OBJECT_COPY, arr, 0, feff);
+            value_node(tape, OP_OBJECT_STORE, dst_root, copy, dst_base + base_off + slot);
+        } else if shape_has_owned_array_ty(module, feff) {
+            let sub_src = value_node(tape, OP_OBJECT_SLICE, src_root, src_base + slot, feff);
+            deep_copy_owned_arrays(tape, module, caller, u32_pair(dest, sub_src), u32_pair(base_off + slot, feff));
+        }
+        field = field + 4;
+    }
+}
+
+fn deep_copy_aggregate(tape: Words, module: Words, caller: U32, src: U32, ty: U32) -> U32 {
+    let eff = repr_type(module, ty);
+    assert(materialize_local(tape, src, module, caller));
+    use_runtime(module, caller, 64);
+    let dest = value_node(tape, OP_OBJECT_ALLOC, aggregate_layout(module, eff), 0, ty);
+    append_region(tape, u32_pair(dest, 0), aggregate_storage(tape, src), aggregate_words(module, eff));
+    deep_copy_owned_arrays(tape, module, caller, u32_pair(dest, src), u32_pair(0, eff));
+    dest
+}
+
+recursive fn deep_replace_aggregate(tape: Words, module: Words, caller: U32, objs: U64, target: U64) -> Unit {
+    let dest = u32_low(objs);
+    let src = u32_high(objs);
+    let base_off = u32_low(target);
+    let ty = u32_high(target);
+    let eff = repr_type(module, ty);
+    if !nominal_type(eff) { return; }
+    let shape = eff - 16384;
+    if module[shape + 3] != 3 { return; }
+    assert(materialize_local(tape, src, module, caller));
+    let dst_stor = aggregate_storage(tape, dest);
+    let dst_root = u32_low(dst_stor);
+    let dst_base = u32_high(dst_stor) + base_off;
+    let src_stor = aggregate_storage(tape, src);
+    let src_root = u32_low(src_stor);
+    let src_base = u32_high(src_stor);
+    var field = module[shape + 8];
+    let end = field + module[shape + 2] * 4;
+    while field < end {
+        let fty = module[field + 2];
+        let feff = repr_type(module, fty);
+        let slot = module[field + 3];
+        let off = slot & 511;
+        if owned_array(feff) {
+            use_runtime(module, caller, 512 | 256);
+            let dst_arr = load_inline_words(module, tape, dst_root, dst_base + off, feff, OP_OBJECT_LOAD);
+            let src_arr = load_inline_words(module, tape, src_root, src_base + off, feff, OP_OBJECT_LOAD);
+            value_node(tape, OP_OBJECT_REPLACE, dst_arr, src_arr, 0);
+        } else if shape_has_owned_array_ty(module, feff) {
+            let sub_src = value_node(tape, OP_OBJECT_SLICE, src_root, src_base + off, feff);
+            deep_replace_aggregate(tape, module, caller, u32_pair(dest, sub_src), u32_pair(base_off + off, feff));
+        } else if (slot & 512) != 0 {
+            use_runtime(module, caller, 512 | 1024);
+            let sbox = value_node(tape, OP_OBJECT_LOAD, src_root, src_base + off, feff);
+            value_node(tape, OP_OBJECT_STORE, dst_root, sbox, dst_base + off);
+        } else if inline_aggregate(feff) {
+            append_region(tape, u32_pair(dst_root, dst_base + off), u32_pair(src_root, src_base + off), aggregate_words(module, feff));
+        } else {
+            use_runtime(module, caller, 512 | 1024);
+            let sval = load_inline_words(module, tape, src_root, src_base + off, feff, OP_OBJECT_LOAD);
+            store_inline_field(module, tape, dst_root, sval, dst_base + off);
+        }
+        field = field + 4;
+    }
+}
+
 fn rebrand_value(tape: Words, value: U32, target_ty: U32) -> U32 {
     if value <= 1 || tape[value + 6] == target_ty { return value; }
     if tape[value] == 0 {
@@ -263,22 +413,38 @@ fn field_layout(module: Words, fields: U32, count: U32, start: U32, nesting: U32
                 let eff = repr_type(module, ty);
                 if inline_aggregate(eff) {
                     if module[child + 16] != 0 { module[shape + 16] = 1; }
-                    if (module[child + 15] & 131072u32) != 0 { module[shape + 15] = module[shape + 15] | 131072u32; }
+                    if (module[child + 15] & 131072u32) != 0 ||
+                        (nominal_type(eff) && (module[eff - 16384 + 15] & 131072u32) != 0) {
+                        module[shape + 15] = module[shape + 15] | 131072u32;
+                    }
+                    if (module[child + 15] & SHAPE_HAS_OWNED_ARRAY) != 0 || shape_has_owned_array_ty(module, eff) {
+                        if module[shape + 3] != 3 || is_native { return expression_error(location); }
+                        module[shape + 15] = module[shape + 15] | SHAPE_HAS_OWNED_ARRAY;
+                    }
                     width = aggregate_words(module, eff);
-                } else if integer_type(eff) || float_type(eff) || eff == 5 || eff == 10 || array_reference(eff) || fnptr_type(eff) {
-                    width = if is_wide(eff) { 2u32 } else { 1u32 };
+                } else if owned_array(eff) {
+                    if module[shape + 3] != 3 || is_native { return expression_error(location); }
+                    module[shape + 15] = module[shape + 15] | SHAPE_HAS_OWNED_ARRAY;
+                    width = 1;
+                } else if integer_type(eff) || float_type(eff) || eff == 5 || eff == 10 || eff == 16 || array_reference(eff) || fnptr_type(eff) {
+                    width = if elem_is_wide(module, eff) { 2u32 } else { 1u32 };
                 } else { return expression_error(location); }
             }
         } else if inline_aggregate(ty) {
             width = aggregate_words(module, ty);
-        } else if integer_type(ty) || float_type(ty) || ty == 5 || ty == 10 || array_reference(ty) || fnptr_type(ty) {
-            width = if is_wide(ty) { 2u32 } else { 1u32 };
+        } else if owned_array(ty) {
+            if module[shape + 3] != 3 || is_native { return expression_error(location); }
+            module[shape + 15] = module[shape + 15] | SHAPE_HAS_OWNED_ARRAY;
+            width = 1;
+        } else if integer_type(ty) || float_type(ty) || ty == 5 || ty == 10 || ty == 16 || array_reference(ty) || fnptr_type(ty) {
+            width = if elem_is_wide(module, ty) { 2u32 } else { 1u32 };
         } else if fixed_bytes(ty) || fixed_array(ty) || inline_array_type(ty) {
             // Fixed inline array field marks this struct as native-layout.
             module[shape + 15] = module[shape + 15] | 131072u32;
             width = 0;
         } else { return expression_error(location); }
         let native_now = is_native || (module[shape + 15] & 131072u32) != 0;
+        if native_now && (module[shape + 15] & SHAPE_HAS_OWNED_ARRAY) != 0 { return expression_error(location); }
         if !native_now && words + width > 256 { return expression_error(location); }
         module[field + 2] = ty;
         module[field + 3] = slot;
@@ -327,6 +493,9 @@ recursive fn layout_shape(module: Words, shape: U32, nesting: U32) -> U32 {
         module[shape + 10] = repr;
         module[shape + 9] = if inline_aggregate(repr) { aggregate_words(module, repr) } else { 0u32 };
         module[shape + 16] = if nominal_type(repr) { module[repr - 16384 + 16] } else { 0u32 };
+        if nominal_type(repr) {
+            module[shape + 15] = module[shape + 15] | (module[repr - 16384 + 15] & (SHAPE_HAS_OWNED_ARRAY | 131072u32));
+        }
         module[shape + 11] = 0;
         module[shape + 6] = 2;
         module[module_info(module) + 51] = 1;
@@ -470,13 +639,13 @@ recursive fn copied_word(tape: Words, owner: U32, slot: U32, before: U32, nestin
     result
 }
 
-fn copied_field(tape: Words, owner: U32, slot: U32, ty: U32) -> U32 {
+fn copied_field(module: Words, tape: Words, owner: U32, slot: U32, ty: U32) -> U32 {
     let storage = aggregate_storage(tape, owner);
     let backing = u32_low(storage);
     let position = u32_high(storage) + slot;
     let low = copied_word(tape, backing, position, tape.length, 0);
     if low == 0 { return 0; }
-    if !is_wide(ty) {
+    if !elem_is_wide(module, ty) {
         return if tape[low + 6] == float_storage(ty) { reinterpret_float(tape, low, ty) } else { 0u32 };
     }
     let high = copied_word(tape, backing, position + 1, tape.length, 0);
@@ -635,9 +804,13 @@ fn own_aggregate(tape: Words, value: U32, module: Words, caller: U32) -> U32 {
     var owned = 0u32;
     if tape[cur] == 48 {
         let ty = tape[cur + 6];
-        let local = allocate_aggregate(tape, module, caller, ty);
-        append_region(tape, u32_pair(local, 0), aggregate_storage(tape, cur), aggregate_words(module, ty));
-        owned = local;
+        if shape_has_owned_array_ty(module, ty) {
+            owned = deep_copy_aggregate(tape, module, caller, cur, ty);
+        } else {
+            let local = allocate_aggregate(tape, module, caller, ty);
+            append_region(tape, u32_pair(local, 0), aggregate_storage(tape, cur), aggregate_words(module, ty));
+            owned = local;
+        }
     } else if materialize_local(tape, cur, module, caller) {
         owned = cur;
     }
@@ -826,7 +999,7 @@ fn record_parameter_regions(tape: Words, module: Words, routine: U32, result: U3
     var table = 0u32;
     while row < tape[5] {
         let ty = tape[row + 6];
-        if tape[row] == 1 && row != result && inline_aggregate(ty) {
+        if tape[row] == 1 && row != result && inline_aggregate(ty) && !shape_has_owned_array_ty(module, ty) {
             let words = aggregate_words(module, ty);
             if words > 1 && words <= 32 {
                 let region = demanded_parameter_region(tape, row, words);
@@ -882,14 +1055,14 @@ fn read_inline_member_typed(module: Words, tape: Words, owner: U32, slot_offset:
         if opcode == 53 { tape[field + 5] = 1; }
         return field;
     }
-    let loaded = read_inline_member(tape, owner, slot_offset, eff, opcode);
+    let loaded = read_inline_member(module, tape, owner, slot_offset, eff, opcode);
     rebrand_value(tape, loaded, ty)
 }
 
-fn read_inline_field(tape: Words, owner: U32, slot_offset: U32, ty: U32) -> U32 {
+fn read_inline_field(module: Words, tape: Words, owner: U32, slot_offset: U32, ty: U32) -> U32 {
     let op = tape[owner];
     let proven = (op == 38 || op == 48) && tape[owner + 5] == 1;
-    read_inline_member(tape, owner, slot_offset, ty, if proven { 53u32 } else { 13u32 })
+    read_inline_member(module, tape, owner, slot_offset, ty, if proven { 53u32 } else { 13u32 })
 }
 
 fn read_boxed_member(tape: Words, owner: U32, position: U32, ty: U32, opcode: U32) -> U32 {
@@ -898,7 +1071,7 @@ fn read_boxed_member(tape: Words, owner: U32, position: U32, ty: U32, opcode: U3
     value_node(tape, opcode, u32_low(storage), u32_high(storage) + position, ty)
 }
 
-fn read_inline_member(tape: Words, owner: U32, slot_offset: U32, ty: U32, opcode: U32) -> U32 {
+fn read_inline_member(module: Words, tape: Words, owner: U32, slot_offset: U32, ty: U32, opcode: U32) -> U32 {
     let storage = aggregate_storage(tape, owner);
     let position = u32_high(storage) + slot_offset;
     if inline_aggregate(ty) {
@@ -907,13 +1080,13 @@ fn read_inline_member(tape: Words, owner: U32, slot_offset: U32, ty: U32, opcode
         return field;
     }
     if opcode == 53 { tape[6] = tape[6] | 256u32; }
-    load_inline_words(tape, u32_low(storage), position, ty, opcode)
+    load_inline_words(module, tape, u32_low(storage), position, ty, opcode)
 }
 
-fn store_inline_field(tape: Words, owner: U32, value: U32, slot_offset: U32) -> U64 {
+fn store_inline_field(module: Words, tape: Words, owner: U32, value: U32, slot_offset: U32) -> U64 {
     let scalar = float_storage(tape[value + 6]);
     let bits = reinterpret_float(tape, value, scalar);
-    if !is_wide(scalar) {
+    if !elem_is_wide(module, scalar) {
         value_node(tape, 12, owner, bits, slot_offset);
         return 0u64;
     }
@@ -927,8 +1100,8 @@ fn store_inline_field(tape: Words, owner: U32, value: U32, slot_offset: U32) -> 
     u32_pair(low, high)
 }
 
-fn load_inline_words(tape: Words, owner: U32, slot_offset: U32, ty: U32, opcode: U32) -> U32 {
-    if !is_wide(ty) { return reinterpret_float(tape, value_node(tape, opcode, owner, slot_offset, float_storage(ty)), ty); }
+fn load_inline_words(module: Words, tape: Words, owner: U32, slot_offset: U32, ty: U32, opcode: U32) -> U32 {
+    if !elem_is_wide(module, ty) { return reinterpret_float(tape, value_node(tape, opcode, owner, slot_offset, float_storage(ty)), ty); }
     let low = value_node(tape, opcode, owner, slot_offset, 1);
     let high = value_node(tape, opcode, owner, slot_offset + 1, 1);
     pair_inline_field(tape, low, high, ty)
@@ -993,10 +1166,11 @@ fn named_payload(bounds: U64, nesting: U32, module: Words, targets: U64, tape: W
     0u64
 }
 
-fn finish_payload(tape: Words, owner: U32, module: Words, fields: U64, caller: U32) -> U32 {
+fn finish_payload(tape: Words, owner: U32, module: Words, fields: U64, caller: U32, no_mut_writes: Bool) -> U32 {
     if (tape[2] > owner || tape[3] > owner) && aggregate_words(module, tape[owner + 6]) != 0 {
         assert(materialize_local(tape, owner, module, caller));
     }
+    let finish_start = tape.length;
     var field = tape[owner + 2];
     let end = field + u32_high(fields) * 7;
     var descriptor = u32_low(fields);
@@ -1010,12 +1184,25 @@ fn finish_payload(tape: Words, owner: U32, module: Words, fields: U64, caller: U
             let words = aggregate_words(module, eff);
             let box = value_node(tape, 8, words | 512u32, 0, eff);
             append_region(tape, u32_pair(box, 0), aggregate_storage(tape, child), words);
-            store_inline_field(tape, owner, box, slot_offset & 511);
+            store_inline_field(module, tape, owner, box, slot_offset & 511);
         } else if inline_aggregate(eff) {
             append_region(tape, u32_pair(owner, slot_offset), aggregate_storage(tape, child), aggregate_words(module, eff));
+            if shape_has_owned_array_ty(module, eff) {
+                let uchild = unalias(tape, child);
+                if !no_mut_writes || uchild <= owner || tape[uchild] == OP_OBJECT_SLICE ||
+                    tape[uchild] == OP_PHI || tape[uchild] == OP_MUTABLE_PHI || tape[uchild] == OP_PARAM {
+                    assert(materialize_local(tape, owner, module, caller));
+                    deep_copy_owned_arrays(tape, module, caller, u32_pair(owner, child), u32_pair(slot_offset, eff));
+                }
+            }
         } else {
-            let raw = rebrand_value(tape, child, eff);
-            parts = store_inline_field(tape, owner, raw, slot_offset);
+            var raw = rebrand_value(tape, child, eff);
+            if owned_array(eff) && !is_fresh_owned_array(tape, owner, child, finish_start, no_mut_writes) {
+                use_runtime(module, caller, 128);
+                raw = value_node(tape, OP_OBJECT_COPY, raw, 0, eff);
+                tape[field + 1] = rebrand_value(tape, raw, ty);
+            }
+            parts = store_inline_field(module, tape, owner, raw, slot_offset);
         }
         tape[field + 2] = u32_low(parts);
         tape[field + 3] = u32_high(parts);
@@ -1031,13 +1218,15 @@ fn record_literal(bounds: U64, nesting: U32, module: Words, targets: U64, tape: 
     if !opaque_constructible(module, shape, u32_low(bounds)) { return expression_error(u32_low(bounds)); }
     let fields = u32_pair(module[shape + 8], module[shape + 2]);
     use_runtime(module, caller, 64);
+    let prev_writes = module[module_info(module) + INFO_MUT_WRITES];
     let owner = constructor_owner(tape, module, shape);
     let result = named_payload(bounds, nesting, module, u32_pair(caller, owner), tape, fields);
     if u32_high(result) == 4294967295u32 { return result; }
     let resolved = specialize_constructor(module, tape, owner, u32_low(bounds));
     if u32_high(resolved) == 4294967295u32 { return resolved; }
     let concrete = u32_low(resolved);
-    finish_payload(tape, owner, module, u32_pair(module[concrete + 8], module[concrete + 2]), caller);
+    let no_mut_writes = module[module_info(module) + INFO_MUT_WRITES] == prev_writes;
+    finish_payload(tape, owner, module, u32_pair(module[concrete + 8], module[concrete + 2]), caller, no_mut_writes);
     result
 }
 
@@ -1058,7 +1247,7 @@ fn prepare_field_write(module: Words, tape: Words, record_id: U32, caller: U32) 
     true
 }
 
-fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, value: U32) -> U32 {
+fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, value: U32, caller: U32) -> U32 {
     let storage = aggregate_storage(tape, record_id);
     let owner = u32_low(storage);
     let field_type = module[field + 2];
@@ -1069,10 +1258,16 @@ fn write_record_field(module: Words, tape: Words, record_id: U32, field: U32, va
         let words = aggregate_words(module, eff);
         let box = value_node(tape, 8, words | 512u32, 0, eff);
         append_region(tape, u32_pair(box, 0), aggregate_storage(tape, value), words);
-        store_inline_field(tape, owner, box, slot_offset);
+        store_inline_field(module, tape, owner, box, slot_offset);
+    } else if owned_array(eff) {
+        use_runtime(module, caller, 512 | 256);
+        let existing = load_inline_words(module, tape, owner, slot_offset, eff, 13);
+        value_node(tape, OP_OBJECT_REPLACE, existing, rebrand_value(tape, value, eff), 0);
+    } else if shape_has_owned_array_ty(module, eff) {
+        deep_replace_aggregate(tape, module, caller, u32_pair(owner, value), u32_pair(slot_offset, eff));
     } else if inline_aggregate(eff) {
         append_region(tape, u32_pair(owner, slot_offset), aggregate_storage(tape, value), aggregate_words(module, eff));
-    } else { store_inline_field(tape, owner, rebrand_value(tape, value, eff), slot_offset); }
+    } else { store_inline_field(module, tape, owner, rebrand_value(tape, value, eff), slot_offset); }
     0
 }
 
@@ -1104,14 +1299,14 @@ fn select_field(module: Words, tape: Words, record_id: U32, name: U64, caller: U
                 let copy = value_node(tape, 8, words | 512u32, 0, field_type);
                 append_region(tape, u32_pair(copy, 0), u32_pair(box, 0), words);
                 let storage = aggregate_storage(tape, record_id);
-                store_inline_field(tape, u32_low(storage), copy, u32_high(storage) + (slot & 511));
+                store_inline_field(module, tape, u32_low(storage), copy, u32_high(storage) + (slot & 511));
                 return value_node(tape, 48, copy, 0, field_type);
             }
             return value_node(tape, 48, box, 0, field_type);
         }
         if !inline_aggregate(eff) {
             if scalar && (tape[6] & 128) != 0 {
-                let copied = copied_field(tape, record_id, slot, eff);
+                let copied = copied_field(module, tape, record_id, slot, eff);
                 if copied != 0 { return rebrand_value(tape, copied, field_type); }
             }
             use_runtime(module, caller, 512);
