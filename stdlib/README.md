@@ -23,10 +23,11 @@ The machine-readable module and symbol table lives in `stdlib/manifest.json` (ge
 
 ## First shelf
 
-- `numbers.dew`: checked whole-string and `Ref<Array<U8>>`/slice parsers and
+- `numbers.dew`: checked whole-string and `Ref<Array<U8>>`/slice parsers,
   append-based formatters for decimal, hexadecimal, binary, and arbitrary-radix
-  integers (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`) plus `F64` parsing
-  and fixed-point formatting.
+  integers (`U8`/`I8`/`U16`/`I16`/`U32`/`I32`/`U64`/`I64`), `F64` parsing and
+  fixed-point formatting, plus checked/saturating integer arithmetic and
+  `u64_mul_hi`.
 - `option.dew`: an optional explicit declaration of the prelude's `Option<T>`.
 - `arrays.dew`: by-reference (`Ref<Array<t>>`) extend, repeat, fill, copy,
   range-copy, reverse, scalar linear search, and `truncate`/`clear`/`pop`/
@@ -41,14 +42,30 @@ The machine-readable module and symbol table lives in `stdlib/manifest.json` (ge
 - `strlist.dew` *(requires `bytes.dew`)*: single-slot NUL-separated `StringList`
   (`strlist_new`, `strlist_push_*`, `strlist_count`, `strlist_get`,
   `strlist_contains*`, `strlist_sort`).
-- `crypto.dew`: pure-Dew zero-libc digests and checksums (`sha256`, `sha256_hex`,
-  `sha1`, `sha1_hex`, `hmac_sha256`, `hmac_sha256_hex`, `crc32`, `crc32_update`,
-  `fnv1a64`, `ct_bytes_equal`).
+- `crypto.dew`: pure-Dew zero-libc digests and KDFs (`sha256`, `sha256_hex`,
+  streaming `sha256_init`/`update`/`final`, `sha512`, `hmac_sha256`,
+  `hmac_sha512`, `blake3`/`blake3_keyed`/`blake3_derive_key`, `hkdf_sha256`,
+  `pbkdf2_hmac_sha256`, `sha1`, `crc32`, `fnv1a64`, `ct_bytes_equal`).
 - `math.dew`: pure-Dew zero-libc IEEE-754 math (`MATH_PI`, `MATH_E`, `f64_sqrt`,
-  `f64_exp`, `f64_ln`/`log2`/`log10`, `f64_pow`, `f64_sin`/`cos`/`tan`,
-  `f64_atan`/`atan2`/`asin`/`acos`, `f64_hypot`, `f64_erf`/`erfc`, rounding,
-  classification) and portable integer bitops (`rotl`/`rotr`, `clz`/`ctz`,
-  `popcnt`, `bswap`, `next_pow2`).
+  `f64_cbrt`, `f64_exp`/`expm1`, `f64_ln`/`log1p`/`log2`/`log10`, `f64_pow`,
+  `f64_sin`/`cos`/`tan`, `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`,
+  `f64_hypot`, `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*`
+  transcendentals, rounding, classification) and portable integer bitops.
+- `platform.dew`: compile-time target/OS introspection (`platform_arch`,
+  `platform_os`, `platform_is_windows`/`is_unix`/`is_wasm`, `platform_path_sep`,
+  `platform_path_list_sep`, `platform_exe_suffix`, `platform_line_ending`).
+- `glob.dew`: iterative O(P×T) path-aware (`*`, `**`, `?`, `[a-z]`, `[!a-z]`,
+  `\`) and raw wildcard matching (`glob_match*`, `glob_match_raw*`).
+- `semver.dew`: SemVer 2.0.0 parsing, comparison, formatting, and range matching
+  (`^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
+- `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, and auto-quoting
+  writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field*`).
+- `uuid.dew`: RFC 9562 16-byte `Uuid` value type, parser, formatter, and v4/v7
+  constructors (`uuid_parse*`, `uuid_format*`, `uuid_v4_from_bytes`,
+  `uuid_v7_from_parts`).
+- `compress.dew`: pure-Dew zero-libc RFC 1951 DEFLATE (stored, fixed, and dynamic
+  Huffman inflate + LZ77 deflate), RFC 1950 `zlib_compress`/`zlib_decompress`,
+  RFC 1952 `gzip_compress`/`gzip_decompress`, and `adler32`.
 - `sort.dew`: ascending in-place introsort for every ordered integer
   array type currently supported by Dew's growable arrays (see also
   `fast_sort.dew` for linear-time radix/counting sorts, total-order float
@@ -167,8 +184,11 @@ exclusive end byte. Named constants `JSON_OBJ_BEGIN`..`JSON_NULL` (1–9) and
 keys precede their values). Tape navigation helpers (`json_token_count`,
 `json_token_kind`/`start`/`end`, `json_skip`, `json_decode_string`,
 `json_object_get[_bytes][_pos]`, `json_array_len`/`get[_pos]`,
-`json_token_is_null`/`as_bool`/`as_u64`/`as_i64`) traverse parsed tokens directly
-without allocating a DOM. `json_print` and `json_pretty` validate and append
+`json_token_is_null`/`as_bool`/`as_u64`/`as_i64`/`as_f64`) traverse parsed tokens
+directly without allocating a DOM, and streaming `JsonState` (`json_writer_new`,
+`json_write_obj_begin`/`end`, `json_write_arr_begin`/`end`, `json_write_key*`,
+`json_write_str`/`bytes`/`u64`/`i64`/`bool`/`null`/`raw_bytes`) builds compact
+JSON safely without manual comma tracking. `json_print` and `json_pretty` validate and append
 compact or indented JSON, preserving object order, duplicate keys, string
 escapes, and number spelling. Validation errors return the error byte offset
 plus one (or `4294967295u32` on temp buffer overflow) and leave the caller's
@@ -214,13 +234,14 @@ and applications without sockets can use the core Preview 1 link path.
 Run the networking fixtures with
 `python3 scripts/check_stdlib_modules.py --wasi-sockets-adapter path/to/adapter.wasm net`.
 
-`http.dew` provides a blocking, cleartext HTTP/1.1 client over the runtime TCP implementation.
-`http_request` and `http_request_bytes` return the final status code, append
-CRLF-terminated response header lines and the decoded body to separate arrays,
-and handle content-length, chunked and close-delimited responses, plus bodyless
-HEAD, 204 and 304 responses. Use `http_header_get` for case-insensitive lookup
-over captured response headers. Transport, URL, framing and size failures return
-zero and leave the two output arrays intact.
+`http.dew` provides a blocking, cleartext HTTP/1.1 client plus pure-Dew HTTP/1.1
+wire helpers. `http_request`, `http_request_bytes`, and `http_request_follow`
+return the final status code, append CRLF-terminated response header lines and
+the decoded body to separate arrays, and handle content-length, chunked, and
+close-delimited responses plus redirects. Also provides `http_header_get`,
+`http_header_iter`, `http_parse_request_head`, `http_parse_response_head`,
+`http_write_response_head`, `http_status_reason`, `http_chunked_encode`/`decode`,
+and `http_resolve_location`.
 
 `random.dew` supplies the deterministic SplitMix64 sequence. Store the
 result of `random_seed` in a caller-owned `U64` and pass a reference to
@@ -349,13 +370,14 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
   backpatcher, and reader over `Array<U8>` (`Endian`, `binbuf_new`, `binbuf_align`,
   LE/BE integer and float writes/reads/patches, LEB128 varints, fixed byte
   arrays, and numeric array codecs).
-- `env.dew` *(requires `bytes.dew`)*: Process environment variable and working
-  directory helpers (`env_get`, `env_get_bytes`, `env_has`, `env_cwd`).
-- `path.dew` *(standalone)*: Pure byte-level POSIX/portable filesystem path
+- `env.dew` *(requires `bytes.dew`)*: Process environment variable, working
+  directory, and temp directory helpers (`env_get`, `env_get_bytes`, `env_has`,
+  `env_cwd`, `env_temp_dir`).
+- `path.dew` *(standalone)*: Pure byte-level portable filesystem path
   manipulation (`path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`,
   `path_dirname`, `path_basename`, `path_extension`, `path_stem`,
-  `path_normalize`, `path_has_suffix`, `path_with_suffix`), portable across
-  native and WebAssembly.
+  `path_normalize`, `path_has_suffix`, `path_with_suffix`), POSIX `/` on
+  Unix/Wasm and Windows `\` + drive-prefix aware on Windows.
 - `process.dew` *(requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`,
   `path.dew`, `fs.dew`)*: Native child process spawning, capture, `exec`,
   `PATH` lookup, and filesystem helpers (`ProcessResult`, `process_pid`,
@@ -367,9 +389,12 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
   `File`, `DirIter`, plus `FileStat`, `SeekFrom`, `FileKind`) with `fs_cwd`,
   `fs_preopen`, `dir_open_dir`, `dir_open_file`, `dir_stat`, `dir_mkdir`,
   `dir_mkdir_all`, `dir_rmdir`, `dir_remove_file`, `dir_remove_all`,
-  `dir_copy_file_bytes`, `dir_read_all`/`write_all`, `dir_rename`,
+  `dir_copy_file_bytes`, `dir_walk*`, `dir_write_atomic*`,
+  `dir_create_temp_dir`/`file`, `dir_read_all`/`write_all`, `dir_rename`,
   `dir_iter_open`/`next`/`close`, `*_bytes` overloads, CWD shortcuts
-  (`fs_read_all*`, `fs_write_all*`, `fs_copy_file*`, `fs_remove_all*`), file
+  (`fs_exists*`, `fs_is_file*`, `fs_is_dir*`, `fs_file_size*`, `fs_file_mtime*`,
+  `fs_unlink*`, `fs_read_all*`, `fs_write_all*`, `fs_write_atomic*`,
+  `fs_copy_file*`, `fs_walk*`, `fs_remove_all*`), file
   read/write/seek/sync ops, and stream adapters (`file_reader`, `file_writer`).
   Backed by zero-libc Linux syscalls, WASI Preview 1, and native WASI 0.2.
 - `sockets.dew`: Typed IPv4/IPv6 sockets (`IpAddr`, `SocketAddr`, `pub opaque`
@@ -382,7 +407,8 @@ Pass `stdlib/types.dew`, `stdlib/bytes.dew`, and `stdlib/io.dew` alongside these
   certificate and hostname verification (`tls_connect`, `tls_connect_bytes`,
   `tls_connect_with_ca`, `tls_alpn`, `tls_reader`, `tls_writer`, `tls_shutdown`,
   `tls_close`, structured [`https_send`](../docs/guide/05-stdlib-handbook.md#host-tls-13--streaming-https-stdlibtlsdew)
-  capturing response headers + body with `https_header_get`, and `https_request`).
+  / `https_send_follow` capturing response headers + body with `https_header_get`,
+  and `https_request`).
   On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider
   only when `ds_tls_*` symbols are referenced; non-TLS binaries remain 100% static
   and zero-libc.
@@ -411,7 +437,8 @@ layouts, `Option<NonNull<T>>` zero-niche optimization, and explicit `unsafe` blo
   Requires `ptr.dew`.
 - `atomic.dew`: Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and
   `AtomicBool` (`U32`-backed) wrappers with Relaxed/Acquire/Release/AcqRel/SeqCst
-  operations, compiler/hardware memory fences, and `SpinLock`. Requires `ptr.dew`.
+  operations, compiler/hardware fences, `SpinLock`, `Once`, `RwSpinLock`,
+  `WaitGroup`, and lock-free `SpscRing`. Requires `ptr.dew`.
 - `alloc_foundation.dew`: Seven caller-backed, zero-heap allocators and intrusive
   kernel data structures: `BumpAllocator`, `ObjectPool<t>`, `FrameBitmapAllocator`,
   `IntrusiveList`, `IntrusiveAvlTree` (with full BST/height/balance/parent invariant

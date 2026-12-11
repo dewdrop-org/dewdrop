@@ -40,7 +40,7 @@ build/dewdrop-dew app.dew stdlib/bytes.dew stdlib/json.dew > build/app.o
 
 ### Dependency rule
 
-Across all **50** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
+Across all **56** stdlib modules, the shared dependency modules are **`stdlib/bytes.dew`**, **`stdlib/types.dew`**, **`stdlib/io.dew`**, **`stdlib/args.dew`**, **`stdlib/env.dew`**, **`stdlib/path.dew`**, **`stdlib/fs.dew`**, **`stdlib/ptr.dew`**, and **`stdlib/addr.dew`**:
 
 | If you use... | Also include |
 | --- | --- |
@@ -52,7 +52,7 @@ Across all **50** stdlib modules, the shared dependency modules are **`stdlib/by
 | `process.dew` | `stdlib/bytes.dew`, `stdlib/types.dew`, `stdlib/io.dew`, `stdlib/env.dew`, `stdlib/path.dew`, `stdlib/fs.dew` |
 | `addr.dew`, `atomic.dew`, `slice.dew` | `stdlib/ptr.dew` |
 | `alloc_foundation.dew` | `stdlib/ptr.dew`, `stdlib/addr.dew` |
-| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `crypto.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `ptr.dew`, `random.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
+| `arena.dew`, `arrays.dew`, `base64.dew`, `bitset.dew`, `bloom.dew`, `bytes.dew`, `compress.dew`, `crypto.dew`, `csv.dew`, `deque.dew`, `disjoint_set.dew`, `facet.dew`, `fenwick.dew`, `glob.dew`, `hash.dew`, `heap.dew`, `hex.dew`, `json.dew`, `lru.dew`, `math.dew`, `numbers.dew`, `option.dew`, `path.dew`, `platform.dew`, `ptr.dew`, `random.dew`, `semver.dew`, `sort.dew`, `swar.dew`, `time.dew`, `trie.dew`, `types.dew`, `utf8.dew`, `uuid.dew`, `wasi.dew` | *(standalone — `Option` and `Result` are built into the compiler prelude)* |
 
 > **Target-specific raw Wasm ABI files:** `stdlib/wasi.dew` and `stdlib/facet.dew` declare raw `extern "std:wasi"` / `extern "std:facet"` host imports; do not combine them with each other or with `stdlib/args.dew` (which declares `args_get`).
 
@@ -84,8 +84,9 @@ The entire standard library follows a consistent, zero-surprise style:
 | `append_{u32,u64,i32,i64}_decimal` | `(output, value) -> U32` | Appends ASCII digits; returns new length |
 | `append_{u32,u64}_hex[_padded]` / `append_{u32,u64}_bin` | `(output, value[, upper]) -> U32` | Hex (compact or zero-padded) and binary integer formatting |
 | `append_f64_fixed` | `(output, val, decimals) -> U32` | Fixed-point decimal formatting (up to 9 fractional digits, rounding carries, `nan`/`inf`) |
+| `{u32,u64,i32,i64}_{checked,saturating}_*`, `u64_mul_hi` | `(a, b) -> Option<T> \| T` | Checked, saturating, and 128-bit high-word integer arithmetic |
 
-`stdlib/math.dew` provides zero-libc pure IEEE-754 floating-point math (`MATH_PI`, `MATH_TAU`, `MATH_E`, `MATH_LN2`, `MATH_SQRT2`, `f64_sqrt`, `f64_exp`, `f64_ln`, `f64_log2`, `f64_log10`, `f64_pow`, `f64_sin`, `f64_cos`, `f64_tan`, `f64_atan`, `f64_atan2`, `f64_asin`, `f64_acos`, `f64_hypot`, `f64_erf`, `f64_erfc`, `f64_floor`/`ceil`/`trunc`/`round`/`mod`/`lerp`, `f64_*`/`f32_*` classification) and portable integer bit operations (`rotl`/`rotr`, `clz`/`ctz`, `popcnt`, `bswap16/32/64`, `is_pow2`, `next_pow2`).
+`stdlib/math.dew` provides zero-libc pure IEEE-754 floating-point math (`MATH_PI`, `MATH_TAU`, `MATH_E`, `MATH_LN2`, `MATH_SQRT2`, `f64_sqrt`, `f64_cbrt`, `f64_exp`/`expm1`, `f64_ln`/`log1p`/`log2`/`log10`, `f64_pow`, `f64_sin`/`cos`/`tan`, `f64_atan`/`atan2`/`asin`/`acos`, `f64_sinh`/`cosh`/`tanh`, `f64_hypot`, `f64_erf`/`erfc`, `f64_from_f32`/`f32_from_f64`, full `f32_*` transcendentals, rounding, classification) and portable integer bit operations (`rotl`/`rotr`, `clz`/`ctz`, `popcnt`, `bswap16/32/64`, `is_pow2`, `next_pow2`).
 
 ```dew
 test "parse and format integers" {
@@ -268,12 +269,18 @@ All extended collections occupy a **single** checked `Array<U64>` (or `Array<I64
 
 ---
 
-## 7. Codecs, Crypto, URLs & JSON (`base64.dew`, `hex.dew`, `crypto.dew`, `url.dew`, `json.dew`)
+## 7. Codecs, Crypto, Compression, Formats, URLs & JSON (`base64.dew`, `hex.dew`, `crypto.dew`, `compress.dew`, `csv.dew`, `glob.dew`, `semver.dew`, `uuid.dew`, `url.dew`, `json.dew`)
 
-### Base64, Hex & Pure-Dew Crypto (`stdlib/base64.dew`, `stdlib/hex.dew`, `stdlib/crypto.dew`)
+### Base64, Hex, Pure-Dew Crypto & Compression (`base64.dew`, `hex.dew`, `crypto.dew`, `compress.dew`)
 
 - **Base64 & Hex:** `base64_encode`/`base64_decode` (standard padded, runtime-accelerated), `base64_encode_nopad`/`base64_decode_nopad`, `base64url_encode`/`base64url_decode`, `base64url_encode_nopad`/`base64url_decode_nopad`, and `hex_encode`/`hex_decode`. All decoders roll back `output` on malformed input.
-- **Crypto & Checksums (`stdlib/crypto.dew`, standalone, zero libc):** `sha256`/`sha256_hex`, `sha1`/`sha1_hex`, `hmac_sha256`/`hmac_sha256_hex`, incremental `crc32`/`crc32_update`, `fnv1a64`/`fnv1a64_update`/`fnv1a64_str`, and constant-time `ct_bytes_equal`.
+- **Crypto & KDFs (`stdlib/crypto.dew`, standalone, zero libc):** `sha256`/`sha256_hex`, streaming `sha256_init`/`update`/`update_slice`/`final`/`final_hex`, `sha512`/`sha512_hex`, `sha1`/`sha1_hex`, `hmac_sha256`/`hmac_sha512`, `blake3`/`blake3_hex`/`blake3_keyed`/`blake3_derive_key`, `hkdf_sha256*`, `pbkdf2_hmac_sha256`, incremental `crc32`/`crc32_update`, `fnv1a64*`, and constant-time `ct_bytes_equal`.
+- **Compression (`stdlib/compress.dew`, standalone, zero libc):** RFC 1951 `deflate_compress`/`deflate_decompress` (stored, fixed, and dynamic Huffman inflate + LZ77 deflate), RFC 1950 `zlib_compress`/`zlib_decompress` + `adler32`, and RFC 1952 `gzip_compress`/`gzip_decompress` (CRC-32 + ISIZE checked, zip-bomb `max_out` capped with atomic rollback).
+- **Text/ID Formats (`glob.dew`, `semver.dew`, `csv.dew`, `uuid.dew` — all standalone):**
+  - `glob.dew`: iterative O(P×T) path-aware (`*`, `**`, `?`, `[a-z]`, `[!a-z]`, `\`) and raw wildcard matching (`glob_match*`, `glob_match_raw*`).
+  - `semver.dew`: SemVer 2.0.0 parsing, precedence comparison, formatting, and range matching (`^`, `~`, `=`, `>`, `>=`, `<`, `<=`, `*`, `,`, `||`).
+  - `csv.dew`: RFC 4180 zero-DOM tape row parser, field unescaper, and auto-quoting writer (`csv_parse_row`, `csv_decode_field`, `csv_write_field*`).
+  - `uuid.dew`: RFC 9562 16-byte `Uuid` parser, formatter, and v4/v7 constructors (`uuid_parse*`, `uuid_format*`, `uuid_v4_from_bytes`, `uuid_v7_from_parts`).
 
 ### URL Parser, Percent-Encoding & Queries (`stdlib/url.dew`, requires `bytes.dew`)
 
@@ -303,7 +310,8 @@ Instead of building a heap-allocated DOM, `json.dew` parses UTF-8 JSON into a fl
 | `json_quote` | `(input: Ref<Array<U8>>, output: Ref<Array<U8>>) -> Bool` | Appends a quoted JSON string literal from UTF-8 bytes |
 | `json_token_count` / `kind` / `start` / `end` / `json_skip` | `(tokens: Ref<Array<U32>>, idx: U32) -> U32` | Tape metadata access and subtree skipping (`JSON_NOT_FOUND` on bounds miss) |
 | `json_object_get[_bytes][_pos]` / `json_array_len` / `json_array_get[_pos]` | `(...) -> Option<U32> \| U32` | Direct object key lookup and array element indexing on the token tape |
-| `json_token_is_null` / `as_bool` / `as_u64` / `as_i64` | `(...) -> Bool \| Option<T>` | Typed scalar extraction from token indices |
+| `json_token_is_null` / `as_bool` / `as_u64` / `as_i64` / `as_f64` | `(...) -> Bool \| Option<T>` | Typed scalar extraction from token indices |
+| `json_writer_new`, `json_write_*` | `(st: Ref<Array<U64>>, out: Ref<Array<U8>>, ...)` | Zero-DOM streaming JSON writer (automatic comma/colon state up to 64 nesting levels) |
 
 Named token `kind` constants: `JSON_OBJ_BEGIN` (`1`), `JSON_OBJ_END` (`2`), `JSON_ARR_BEGIN` (`3`), `JSON_ARR_END` (`4`), `JSON_STRING` (`5`, range includes quotes), `JSON_NUMBER` (`6`), `JSON_TRUE` (`7`), `JSON_FALSE` (`8`), `JSON_NULL` (`9`), and `JSON_NOT_FOUND` (`4294967295u32`).
 
@@ -392,7 +400,7 @@ pub fn http_request(
 ) -> U32
 ```
 
-Returns the final HTTP status code (or `0` on transport/URL/framing/size failure, leaving `headers` and `output` untouched). Handles `Content-Length`, chunked transfer encoding, close-delimited bodies, and bodyless `HEAD`/`204`/`304` responses. Also provides `http_request_bytes` for runtime-constructed URLs and case-insensitive `http_header_get(&headers, name, &out)` for inspecting captured CRLF response headers.
+Returns the final HTTP status code (or `0` on transport/URL/framing/size failure, leaving `headers` and `output` untouched). Handles `Content-Length`, chunked transfer encoding, close-delimited bodies, and bodyless `HEAD`/`204`/`304` responses. Also provides `http_request_bytes`, `http_request_follow` (redirect following), `http_header_get`/`http_header_iter`, `http_parse_request_head`/`http_parse_response_head`, `http_write_response_head`, `http_status_reason`, `http_chunked_encode`/`decode`, and `http_resolve_location`.
 
 **Linking for WASI 0.2 sockets:**
 
@@ -422,15 +430,16 @@ Concrete Zig-style buffered `Reader` and `Writer` backed by a single packed `Arr
 
 - **Raw arguments (`stdlib/args.dew`, requires `bytes.dew`):** Works on native Linux, macOS, Windows, and WASI Preview 1 (`wasm32-wasi`): `args_count()`, `args_get(index, &out)`, `args_buf_eq_str(&buf, lit)`, `args_buf_starts_with(&buf, prefix)`, `args_buf_slice_append(&src, start, end, &dst)`.
 - **Declarative flag parser (`stdlib/flags.dew`, requires `bytes.dew`, `args.dew`):** Single-slot `Flags` (`Array<U8>`) parser with O(1) scratch-slot parsing across arbitrary argument counts. Register options with `flags_new(program, desc)`, `flag_bool`, `flag_str`, `flag_u32`, `flag_i64`, and `flag_alias`; parse via `flags_parse`, `flags_parse_range`, or `flags_parse_packed`; inspect via `flag_has`, `flag_count`, `flag_get`, `flag_get_at`, `flag_get_u32`, `flag_get_i64`, `flag_pos_count`, `flag_pos_get`, `flags_error`, and `flags_format_usage`. Supports short flags (`-h`, `-vh`, `-o val`, `-o=val`, `-oval`), long flags (`--flag`, `--opt val`, `--opt=val`), `--` end-of-options, and `-` as a positional argument. Dogfooded by `dewdis` (`tooling/dis/main.dew`).
-- **Environment & working directory (`stdlib/env.dew`, requires `bytes.dew`):** `env_get(name, &out)`, `env_get_bytes(&name, &out)`, `env_has(name)`, and `env_cwd(&out)`.
-- **POSIX/portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native and Wasm: `path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_extension`, `path_stem`, `path_normalize`, `path_has_suffix`, and `path_with_suffix`.
+- **Platform introspection (`stdlib/platform.dew`, standalone):** Compile-time target/OS queries: `platform_arch`, `platform_os`, `platform_is_windows`, `platform_is_unix`, `platform_is_wasm`, `platform_path_sep`, `platform_path_list_sep`, `platform_exe_suffix`, and `platform_line_ending`.
+- **Environment & working directory (`stdlib/env.dew`, requires `bytes.dew`):** `env_get(name, &out)`, `env_get_bytes(&name, &out)`, `env_has(name)`, `env_cwd(&out)`, and `env_temp_dir(&out)`.
+- **Portable path helpers (`stdlib/path.dew`, standalone):** Pure byte-level helpers working on native (POSIX `/` on Unix/Wasm; `\` + drive-prefix aware on Windows): `path_is_abs`, `path_is_relative`, `path_join`, `path_join_str`, `path_dirname`, `path_basename`, `path_extension`, `path_stem`, `path_normalize`, `path_has_suffix`, and `path_with_suffix`.
 - **Child processes & PATH lookup (`stdlib/process.dew`, requires `bytes.dew`, `types.dew`, `io.dew`, `env.dew`, `path.dew`, `fs.dew`):** Native process spawning, capture, and execution (`ProcessResult`, `process_pid`, `process_exit`, `process_chmod`, `process_is_executable`, `process_same_file`, `argv_push_str`, `argv_push_bytes`, `process_find_in_path`, `process_find_str_in_path`, `process_exec`, `process_run`, `process_run_io`, `process_run_to_file`, `process_capture`, `process_mkdir_p`).
 
 ### Capability-Oriented Synchronous Filesystem (`stdlib/fs.dew`)
 
 Types: `pub opaque` `Dir`, `File`, `DirIter`, plus `FileStat`, `SeekFrom`, `FileKind`. Works on native Linux (zero-libc syscalls), native macOS (`libSystem`), native Windows (`kernel32.dll`), WASI Preview 1, and native WASI 0.2:
 
-- **Directories & CWD helpers:** `fs_cwd`, `fs_preopen`, `dir_open_dir`, `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`, `dir_remove_file`, `dir_remove_all`, `dir_copy_file_bytes`, `dir_read_all`, `dir_write_all`, `dir_rename`, `dir_iter_open` / `dir_iter_next` / `dir_iter_close`, matching `*_bytes` overloads for runtime-built paths, and CWD shortcuts `fs_read_all*`, `fs_write_all*`, `fs_copy_file*`, `fs_remove_all*`.
+- **Directories & CWD helpers:** `fs_cwd`, `fs_preopen`, `dir_open_dir`, `dir_open_file`, `dir_stat`, `dir_mkdir`, `dir_mkdir_all`, `dir_rmdir`, `dir_remove_file`, `dir_remove_all`, `dir_copy_file_bytes`, `dir_walk*`, `dir_write_atomic*`, `dir_create_temp_dir`/`file`, `dir_read_all`, `dir_write_all`, `dir_rename`, `dir_iter_open` / `dir_iter_next` / `dir_iter_close`, matching `*_bytes` overloads for runtime-built paths, and CWD shortcuts `fs_exists*`, `fs_is_file*`, `fs_is_dir*`, `fs_file_size*`, `fs_file_mtime*`, `fs_unlink*`, `fs_read_all*`, `fs_write_all*`, `fs_write_atomic*`, `fs_copy_file*`, `fs_walk*`, `fs_remove_all*`.
 - **Files & Streams:** `file_read`, `file_write`, `file_pread`, `file_pwrite`, `file_seek`, `file_tell`, `file_set_len`, `file_sync`, `file_sync_data`, `file_stat`, `file_close`, plus `file_reader(file)` and `file_writer(file)` stream adapters.
 
 ### Typed IPv4/IPv6 TCP & UDP Sockets (`stdlib/sockets.dew`)
@@ -457,7 +466,7 @@ Type: `pub opaque` `TlsStream`. Provides host-backed TLS with strict peer certif
 
 - **Connections:** `tls_supported()`, `tls_connect(host, port)`, `tls_connect_bytes(&host, port)`, `tls_connect_with_ca(host, port, &ca_pem, alpn)`, `tls_connect_custom(...)`, `tls_alpn(stream, &out)`, `tls_read`, `tls_write`, `tls_shutdown`, `tls_close`.
 - **Streams:** `tls_reader(stream)` and `tls_writer(stream)`.
-- **HTTPS:** `https_send(method, HttpsRequest, HttpsResponseOut) -> Result<U32, IoError>` (structured request capturing both CRLF response headers and body, with case-insensitive `https_header_get`), plus `https_request` / `https_request_bytes` / `https_get`. `Ok(status)` is the server's HTTP status, including non-2xx responses. The helper appends up to `max_body` response bytes to `body_out`; a HEAD response appends none.
+- **HTTPS:** `https_send(method, HttpsRequest, HttpsResponseOut) -> Result<U32, IoError>` and `https_send_follow(method, req, out, max_redirects)` (structured requests capturing both CRLF response headers and body, with case-insensitive `https_header_get`), plus `https_request` / `https_request_bytes` / `https_get`. `Ok(status)` is the server's HTTP status, including non-2xx responses. The helper appends up to `max_body` response bytes to `body_out`; a HEAD response appends none.
 - **Platform support & zero-libc preservation on Linux:** Host OpenSSL TLS is currently Linux-only; macOS and Windows link `tls_unsupported.dew` (`tls_supported() == false`). On Linux, `scripts/link_native.py` automatically links the host OpenSSL provider (`--host-tls`) **only** when `ds_tls_*` symbols are referenced; binaries that do not use TLS stay 100% static and zero-libc.
 
 ```dew
@@ -487,7 +496,7 @@ Zero-allocation, freestanding- and bare-metal-kernel-profile-safe (`-Dos=none -D
 | `stdlib/ptr.dew` | *(standalone)* | Opaque transparent `Ptr<t>`, `MutPtr<t>`, and `#non_zero NonNull<t>` with typed arithmetic (`ptr_add`, `ptr_sub`, `ptr_offset`, `ptr_byte_offset`, `ptr_diff`), alignment checks, aligned/unaligned/volatile reads & writes, bulk copy/move/set, and `non_null_new`/`non_null_from_addr` |
 | `stdlib/slice.dew` | `ptr.dew` | Two-word `#repr(C)` non-owning `Slice<t>` and `MutSlice<t>` with checked (`slice_get`, `slice_at`, `mut_slice_set`, `slice_subrange`) and `unsafe` unchecked indexing plus bulk fill/copy helpers |
 | `stdlib/addr.dew` | `ptr.dew` | Nine distinct opaque zero-overhead address-domain types (`PhysAddr`, `VirtAddr`, `PageAddr`, `FrameId`, `DmaAddr`, `UserPtr<t>`, `MmioPtr<t>`, `PerCpuPtr<t>`, `Handle<t>`) preventing domain mixing at compile time |
-| `stdlib/atomic.dew` | `ptr.dew` | Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and `AtomicBool` (`U32`-backed for native `xchg`/`cas`) wrappers (`ORDER_RELAXED`..`ORDER_SEQCST`), compiler/hardware fences, and `SpinLock` (`spinlock_new`/`lock`/`try_lock`/`unlock`/`is_locked`) |
+| `stdlib/atomic.dew` | `ptr.dew` | Explicit-ordering `AtomicU32`, `AtomicU64`, `AtomicUSize`, and `AtomicBool` (`U32`-backed for native `xchg`/`cas`) wrappers (`ORDER_RELAXED`..`ORDER_SEQCST`), compiler/hardware fences, `SpinLock`, `Once`, `RwSpinLock`, `WaitGroup`, and lock-free `SpscRing` |
 | `stdlib/alloc_foundation.dew` | `ptr.dew`, `addr.dew` | Seven caller-backed, zero-heap allocators and intrusive structures: `BumpAllocator`, `ObjectPool<t>`, `FrameBitmapAllocator`, `IntrusiveList`, `IntrusiveAvlTree`, `RingBuffer<t>`, and 4 KiB page-sized `SlabAllocator<t>` |
 
 Run `just check-native-memory` to verify the full native systems, opacity, allocator, and `-Dos=none -Dprofile=kernel` suite.
