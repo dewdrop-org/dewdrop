@@ -343,7 +343,8 @@ fn benchGrow256k(c: AllocCtx) u64 {
     var acc: u64 = 0;
     for (0..8) |_| {
         var list: std.ArrayList(u8) = .empty;
-        for (0..4096) |_| list.appendSlice(allocator, c.chunk) catch unreachable;
+        for (0..4096) |_| list.appendSlice(allocator, blackBoxSlice(c.chunk)) catch unreachable;
+        std.mem.doNotOptimizeAway(list.items.ptr);
         acc += list.items.len + list.items[list.items.len - 1];
         list.deinit(allocator);
     }

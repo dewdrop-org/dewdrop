@@ -91,6 +91,8 @@ TEST_DEW = """extern "rt" {
     fn ds_reader_read_exact(r: Ref<Array<U64>>, out: Ref<Array<U8>>, count: U32) -> I32 = "ds_reader_read_exact"
     fn ds_dedup_u64(a: Ref<Array<U64>>) -> U32 = "ds_dedup_u64"
     fn ds_dedup_u32(a: Ref<Array<U32>>) -> U32 = "ds_dedup_u32"
+    fn ds_file_read(path: Ref<Array<U8>>, output: Ref<Array<U8>>, limit: U32) -> Bool = "ds_file_read"
+    fn ds_json_scan(input: Ref<Array<U8>>, tokens: Ref<Array<U32>>) -> U32 = "ds_json_scan"
 }
 
 fn check(r: Ref<Array<U8>>, expected_cap: U32, code_base: U32) -> U32 {
@@ -368,6 +370,71 @@ fn check_dedup_u32_inline() -> U32 {
     0u32
 }
 
+fn append_str(dst: Ref<Array<U8>>, s: String) -> Unit {
+    var i = 0u32;
+    while i < s.len {
+        dst.push(s[i]);
+        i = i + 1u32;
+    }
+}
+
+fn check_file_read_limit_rollback() -> U32 {
+    // Oversize file (9000 bytes of 0xAA) with limit = 8192 writes chunk 1 (8192 B),
+    // then hits overflow on chunk 2 and must roll back out with zeroed 64B slack.
+    let path: Array<U8> = [];
+    append_str(&path, "__OVERSIZE_PATH__");
+    let out: Array<U8> = [];
+    out.push(42u8);
+    let ok = ds_file_read(&path, &out, 8192u32);
+    if ok { return 220u32; }
+    if out.length != 1u32 { return 221u32; }
+    if out[0u32] != 42u8 { return 222u32; }
+    check(&out, 1u32, 223u32)
+}
+
+fn dirty_json_scan_fail() -> U32 {
+    let tokens: Array<U32> = [];
+    let bad: Array<U8> = [];
+    append_str(&bad, "[1,2,3,4,@");
+    let status = ds_json_scan(&bad, &tokens);
+    if status == 0u32 { return 230u32; }
+    if tokens.length != 0u32 { return 231u32; }
+    let rc = probe_verify_u32_tail_zero(&tokens, 32u32);
+    if rc != 0u32 { return 232u32 + rc; }
+    0u32
+}
+
+fn dirty_reader_reinit_shrink() -> U32 {
+    let r: Array<U64> = [];
+    let src_big: Array<U8> = [];
+    var i = 0u32;
+    while i < 300u32 {
+        src_big.push(171u8);
+        i = i + 1u32;
+    }
+    let n1 = ds_reader_init_bytes(&r, &src_big);
+    if n1 != 300u32 { return 240u32; }
+    let src_small: Array<U8> = [];
+    src_small.push(65u8);
+    let n2 = ds_reader_init_bytes(&r, &src_small);
+    if n2 != 1u32 { return 241u32; }
+    let rc = probe_verify_u64_tail_zero(&r, 90u32);
+    if rc != 0u32 { return 242u32 + rc; }
+    0u32
+}
+
+fn check_reused_inline_after_dirty_wide() -> U32 {
+    let b: Array<U8> = [];
+    let r0 = check(&b, 960u32, 250u32);
+    if r0 != 0u32 { return r0; }
+    var i = 0u32;
+    while i < 200u32 {
+        b.push(67u8);
+        i = i + 1u32;
+    }
+    check(&b, 960u32, 260u32)
+}
+
 pub fn main() -> U32 {
     let r1 = dirty_inline_u8();
     if r1 != 0u32 { return r1; }
@@ -399,6 +466,16 @@ pub fn main() -> U32 {
     if r14 != 0u32 { return r14; }
     let r15 = check_reused_inline_after_dirty();
     if r15 != 0u32 { return r15; }
+    let r16 = check_file_read_limit_rollback();
+    if r16 != 0u32 { return r16; }
+    let r17 = dirty_json_scan_fail();
+    if r17 != 0u32 { return r17; }
+    let r18 = check_reused_inline_after_dirty_wide();
+    if r18 != 0u32 { return r18; }
+    let r19 = dirty_reader_reinit_shrink();
+    if r19 != 0u32 { return r19; }
+    let r20 = check_reused_inline_after_dirty_wide();
+    if r20 != 0u32 { return r20; }
     0u32
 }
 """
@@ -414,8 +491,14 @@ def main() -> int:
         test_obj = tmp / "test.o"
         exe = tmp / "test_packed_bytes"
 
+        oversize_file = tmp / "oversize.bin"
+        oversize_file.write_bytes(b"\xAA" * 9000)
+
         probe_src.write_text(PROBE_FREESTANDING, encoding="utf-8")
-        test_src.write_text(TEST_DEW, encoding="utf-8")
+        test_src.write_text(
+            TEST_DEW.replace("__OVERSIZE_PATH__", str(oversize_file).replace("\\", "\\\\")),
+            encoding="utf-8",
+        )
 
         probe_res = subprocess.run(
             [str(compiler), "--target", "x86_64", str(probe_src)],

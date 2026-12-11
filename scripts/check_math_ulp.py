@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import decimal
 import math
 from pathlib import Path
 import struct
@@ -28,6 +29,19 @@ for _name, _nargs in [
     fn.argtypes = [ctypes.c_double] * _nargs
     fn.restype = ctypes.c_double
 
+
+def _exact_cbrt(x: float) -> float:
+    """60-digit exact IEEE-754 cbrt oracle (glibc libm cbrt has up to 3-ULP error on x86-64)."""
+    if math.isnan(x) or math.isinf(x) or x == 0.0:
+        return x
+    with decimal.localcontext() as ctx:
+        ctx.prec = 60
+        d = decimal.Decimal.from_float(abs(x))
+        y = d ** (decimal.Decimal(1) / decimal.Decimal(3))
+        for _ in range(3):
+            y = (2 * y + d / (y * y)) / 3
+        return math.copysign(float(y), x)
+
 # Unary functions: (dew_name, libm_name, max_ulp_allowed, test_inputs)
 def _build_unary_inputs(fn_name: str) -> list[float]:
     pts: list[float] = []
@@ -47,7 +61,7 @@ def _build_unary_inputs(fn_name: str) -> list[float]:
     elif fn_name in ("f64_ln", "f64_log2", "f64_log10"):
         pts.extend([-1.0, 1e-323, 5e-324, 1e-308, 2.2250738585072014e-308, 1e-200, 1e-50, 1e-10,
                     0.25, 0.5, 0.7071067811865475, 0.937499, 0.9375, 0.993, 0.9956, 0.999, 0.999999,
-                    1.0, 1.0 + 2.220446049250313e-16, 1.000001, 1.001, 1.0078125, 1.0625, 1.062501,
+                    1.0, 1.0 + 2.220446049250313e-16, 1.000001, 1.001, 1.0078025, 1.0078125, 1.0078135, 1.0625, 1.062501,
                     1.4142135623730951, 1.5, 2.0, 2.718281828459045, 4.0, 8.0, 10.0,
                     100.0, 1000.0, 1e10, 1e50, 1e200, 1e308, 1.7976931348623157e308])
         for i in range(0, 129):
@@ -92,8 +106,10 @@ def _build_unary_inputs(fn_name: str) -> list[float]:
             pts.append(math.ldexp(1.2345, e))
             pts.append(-math.ldexp(1.2345, e))
     elif fn_name in ("f64_asin", "f64_acos"):
-        pts.extend([-2.0, -1.0, -0.9999999, -0.999, -0.9, -0.75, -0.5001, -0.5, -0.4999, -0.25,
-                    -1e-6, -1e-15, 1e-15, 1e-6, 0.25, 0.4999, 0.5, 0.5001, 0.75, 0.9, 0.999, 0.9999999, 1.0, 2.0])
+        pts.extend([-2.0, -1.0, -0.9999999, -0.999, -0.9, -0.75, -0.7071067811865476, -0.7071067811865475,
+                    -0.5336180860944006, -0.5324060960656121, -0.5001, -0.5, -0.4999, -0.25,
+                    -1e-6, -1e-15, 1e-15, 1e-6, 0.25, 0.4999, 0.5, 0.5001, 0.5271529933239395,
+                    0.7071067811865475, 0.7071067811865476, 0.75, 0.9, 0.999, 0.9999999, 1.0, 2.0])
         for i in range(-200, 201):
             pts.append(i * 0.00499)
     elif fn_name in ("f64_sinh", "f64_cosh", "f64_tanh"):
@@ -105,11 +121,15 @@ def _build_unary_inputs(fn_name: str) -> list[float]:
         for i in range(-100, 101):
             pts.append(i * 1.3e-5)
     elif fn_name == "f64_cbrt":
-        pts.extend([-1e308, -1e100, -1000.0, -27.0, -8.0, -1.0, -0.125, -1e-100, -1e-308, -1e-320,
-                    1e-320, 1e-308, 1e-100, 0.125, 1.0, 8.0, 27.0, 1000.0, 1e100, 1e308])
-        for e in range(-300, 301, 4):
-            pts.append(math.ldexp(1.37, e))
-            pts.append(-math.ldexp(1.73, e))
+        pts.extend([-1.7976931348623157e308, -1e308, -1e100, -3.1775916615891364e96, -1000.0, -27.0, -8.0, -1.0,
+                    -0.125, -1e-100, -2.2250738585072014e-308, -1e-308, -1e-320, -5e-324,
+                    5e-324, 1e-320, 1e-308, 2.2250738585072014e-308, 1e-100, 0.125, 1.0, 8.0, 27.0, 1000.0,
+                    1e100, 2.3558053227335318e172, 3.2329203384950595e180, 7.125331764577837e298,
+                    1e308, 1.7976931348623157e308])
+        for e in range(-1020, 1021, 19):
+            for i, m in enumerate((1.0003, 1.19, 1.37, 1.618, 1.87, 1.9997)):
+                v = math.ldexp(m, e)
+                pts.append(v if ((e + i) & 1) == 0 else -v)
     elif fn_name == "f64_sqrt":
         pts.extend([-1.0, 1e-323, 1e-308, 1e-100, 0.25, 1.0, 2.0, 3.0, 9.0, 1e100, 1e308])
         for e in range(-300, 301, 5):
@@ -285,7 +305,7 @@ def main() -> int:
     print("-" * 86)
 
     for dew_fn, libm_fn, lim, pts in unary_cases:
-        ref_fn = getattr(_libm, libm_fn)
+        ref_fn = _exact_cbrt if libm_fn == "cbrt" else getattr(_libm, libm_fn)
         max_ulp = 0
         worst = ""
         special_fail = False
