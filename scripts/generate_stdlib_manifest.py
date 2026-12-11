@@ -141,11 +141,16 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
                     i = k + 1
                     continue
                 if k < n and tokens[k] in ("fn", "static") and k + 1 < n:
-                    name = tokens[k + 1]
+                    if tokens[k] == "fn" and k + 3 < n and tokens[k + 2] == "::":
+                        name = f"{tokens[k + 1]}::{tokens[k + 3]}"
+                        step = 4
+                    else:
+                        name = tokens[k + 1]
+                        step = 2
                     decls.add(name)
                     if not name.startswith("rt_") and not name.startswith("binbuf_rt_") and name not in INTERNAL_EXTERN_EXPORTS:
                         exports.add(name)
-                    i = k + 2
+                    i = k + step
                     continue
             if tok in _DECL_MODIFIERS:
                 is_pub = tok == "pub"
@@ -156,21 +161,31 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
                     j += 1
                 if j < n and tokens[j] in _DECL_KINDS and j + 1 < n:
                     kind = tokens[j]
-                    name = tokens[j + 1]
+                    if kind == "fn" and j + 3 < n and tokens[j + 2] == "::":
+                        name = f"{tokens[j + 1]}::{tokens[j + 3]}"
+                        step = 4
+                    else:
+                        name = tokens[j + 1]
+                        step = 2
                     decls.add(name)
                     if is_pub or kind in ("type", "struct", "enum"):
                         exports.add(name)
-                    i = j + 2
+                    i = j + step
                     continue
             elif tok in _DECL_KINDS and i + 1 < n:
-                name = tokens[i + 1]
+                if tok == "fn" and i + 3 < n and tokens[i + 2] == "::":
+                    name = f"{tokens[i + 1]}::{tokens[i + 3]}"
+                    step = 4
+                else:
+                    name = tokens[i + 1]
+                    step = 2
                 decls.add(name)
                 if in_extern:
                     if not name.startswith("rt_") and not name.startswith("binbuf_rt_") and name not in INTERNAL_EXTERN_EXPORTS:
                         exports.add(name)
                 elif tok in ("type", "struct", "enum"):
                     exports.add(name)
-                i += 2
+                i += step
                 continue
         i += 1
     # Collect referenced identifiers, filtering .field, param:, ::Variant, #decorator(...), and let/var bindings
@@ -195,6 +210,8 @@ def parse_stdlib_module(path: Path) -> tuple[list[str], list[str], set[str]]:
             nxt = tokens[idx + 1] if idx + 1 < n else ""
             if prev not in (".", "#", "::") and prev not in _BINDING_PREV and nxt != ":":
                 idents.add(tok)
+                if nxt == "::" and idx + 2 < n and tokens[idx + 2] and (tokens[idx + 2][0].isalpha() or tokens[idx + 2][0] == "_"):
+                    idents.add(f"{tok}::{tokens[idx + 2]}")
         idx += 1
     return sorted(exports), sorted(decls), idents
 
