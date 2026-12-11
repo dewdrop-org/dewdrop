@@ -806,16 +806,27 @@ def run_remote_suites(
             tar_cmd.extend(["-C", str(exe.parent.parent), rel])
             run_entries.append((lang, sid, rel))
 
-    pin = f"taskset -c {cpu} " if cpu is not None else ""
     run_lines = []
     for lang, sid, rel in run_entries:
         run_lines.append(f'echo "BEGIN {lang} {sid}"')
-        run_lines.append(f'{pin}./{rel}')
+        if cpu is not None:
+            run_lines.append(f'run_pinned ./{rel}')
+        else:
+            run_lines.append(f'./{rel}')
         run_lines.append(f'echo "END {lang} {sid}"')
 
     cpu_idx = cpu if cpu is not None else 0
+    pin_candidates = " ".join(str(c) for c in dict.fromkeys([cpu_idx, 7, 6, 5, 4]))
     remote_script = f"""
 set -e
+run_pinned() {{
+    for _c in {pin_candidates}; do
+        if taskset -c "$_c" true 2>/dev/null; then
+            taskset -c "$_c" "$@" && return 0
+        fi
+    done
+    "$@"
+}}
 WORK="${{TMPDIR:-/tmp}}/dewdrop-corpus"
 rm -rf "$WORK"
 mkdir -p "$WORK"
