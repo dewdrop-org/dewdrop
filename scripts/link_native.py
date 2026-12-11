@@ -563,7 +563,7 @@ def native_link(args, work):
             host_tls=uses_tls,
             debugger_host=getattr(args, "debugger_host", False),
             bench_entry=bool(args.bench_entry),
-            all_optional=bool(providers or foreign_objects),
+            all_optional=bool(providers or foreign_objects or args.native_debug_inspect),
         )
         link_dew_linux(args, work, arch, artifact, providers, foreign_objects,
                        tasks=bool(required_tasks), host_tls=uses_tls, host_libc=uses_libc,
