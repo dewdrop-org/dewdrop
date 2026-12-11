@@ -302,7 +302,9 @@ install_from_source() {
 
 install_archive() {
     archive_path="$1"
-    DEW_INSTALL_DIR="${DEW_INSTALL_DIR%/}"
+    while [ "$DEW_INSTALL_DIR" != "/" ] && [ "${DEW_INSTALL_DIR%/}" != "$DEW_INSTALL_DIR" ]; do
+        DEW_INSTALL_DIR="${DEW_INSTALL_DIR%/}"
+    done
     mkdir -p "$(dirname "$DEW_INSTALL_DIR")"
     lock_dir="${DEW_INSTALL_DIR}.install-lock"
     mkdir -m 700 "$lock_dir" || fail "Cannot start upgrade; check ${lock_dir} for an unfinished installation."

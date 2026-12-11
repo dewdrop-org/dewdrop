@@ -263,7 +263,16 @@ function resolveCheckoutBuildDebug(extension, folder, config) {
 
 function wrapCommandForPlatform(executable, args) {
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
-    return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/c', executable, ...args] };
+    const directExe = executable.replace(/\.(cmd|bat)$/i, '.exe');
+    if (fsSync.existsSync(directExe)) {
+      return { command: directExe, args };
+    }
+    for (const arg of [executable, ...args]) {
+      if (/[\r\n\0&|<>^%!]/.test(arg)) {
+        throw new Error(`Unsafe metacharacter in argument passed to batch wrapper: ${JSON.stringify(arg)}`);
+      }
+    }
+    return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', executable, ...args] };
   }
   return { command: executable, args };
 }
@@ -443,8 +452,14 @@ class TasksView {
     try {
       const update = await session.customRequest('dewdrop/tasks');
       if (generation === this.generation) {
-        this.records = update.tasks;
-        this.dropped = update.droppedHistory;
+        const rawTasks = Array.isArray(update?.tasks) ? update.tasks : [];
+        this.records = rawTasks.map((record) => ({
+          ...record,
+          parentId: record.parentId ?? record.parent ?? 0,
+          state: record.state ?? record.status ?? 'unknown',
+          result: record.result !== undefined ? record.result : null,
+        }));
+        this.dropped = String(update?.droppedHistory ?? update?.historyDropped ?? 0);
         this.changed.fire();
       }
     } catch {
@@ -463,10 +478,12 @@ class TasksView {
 
   getChildren(item) {
     if (item) {
-      return item.id ? this.records.filter((record) => record.parentId === item.id) : [];
+      return item.id !== undefined && item.id !== null
+        ? this.records.filter((record) => String(record.parentId) === String(item.id))
+        : [];
     }
-    const ids = new Set(this.records.map((record) => record.id));
-    const roots = this.records.filter((record) => !ids.has(record.parentId));
+    const ids = new Set(this.records.map((record) => String(record.id)));
+    const roots = this.records.filter((record) => !ids.has(String(record.parentId)));
     if (this.dropped !== '0') {
       roots.push({ label: `${this.dropped} older joined tasks dropped` });
     }
@@ -474,10 +491,10 @@ class TasksView {
   }
 
   getTreeItem(record) {
-    if (!record.id) {
+    if (record.id === undefined || record.id === null) {
       return new vscode.TreeItem(record.label);
     }
-    const expandable = this.records.some((child) => child.parentId === record.id);
+    const expandable = this.records.some((child) => String(child.parentId) === String(record.id));
     const item = new vscode.TreeItem(`Task ${record.id}`,
       expandable ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
     item.id = `dewdrop-task-${record.id}`;

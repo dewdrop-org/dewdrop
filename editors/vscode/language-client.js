@@ -72,6 +72,7 @@ class DewLspClient {
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = Buffer.alloc(0);
+    this.ready = false;
     this.readyPromise = null;
   }
 
@@ -110,6 +111,7 @@ class DewLspClient {
       }
       this.pending.clear();
       this.child = null;
+      this.ready = false;
       this.readyPromise = null;
     });
 
@@ -119,6 +121,7 @@ class DewLspClient {
       capabilities: {},
     });
     this.notify('initialized', {});
+    this.ready = true;
 
     for (const doc of vscode.workspace.textDocuments) {
       if (doc.languageId === 'dew') this.didOpen(doc);
@@ -133,6 +136,7 @@ class DewLspClient {
 
   async stop() {
     this.diagnostics.clear();
+    this.ready = false;
     if (!this.child) {
       this.readyPromise = null;
       return;
@@ -218,7 +222,7 @@ class DewLspClient {
   }
 
   didOpen(doc) {
-    if (!this.child) return;
+    if (!this.child || !this.ready) return;
     this.notify('textDocument/didOpen', {
       textDocument: {
         uri: doc.uri.toString(),
@@ -230,7 +234,7 @@ class DewLspClient {
   }
 
   didChange(event) {
-    if (!this.child) return;
+    if (!this.child || !this.ready) return;
     this.notify('textDocument/didChange', {
       textDocument: { uri: event.document.uri.toString(), version: event.document.version },
       contentChanges: event.contentChanges.map((c) => ({
@@ -241,7 +245,7 @@ class DewLspClient {
   }
 
   didClose(doc) {
-    if (!this.child) return;
+    if (!this.child || !this.ready) return;
     this.notify('textDocument/didClose', { textDocument: { uri: doc.uri.toString() } });
   }
 }
