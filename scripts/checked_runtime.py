@@ -18,7 +18,55 @@ MANIFEST_PATH = ROOT / "runtime" / "manifest.json"
 MANIFEST = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 COMPILER_CORE = tuple(MANIFEST["compiler_core"])
 SHARED = (*COMPILER_CORE, *MANIFEST["shared_modules"])
+DEMAND_GROUPS = MANIFEST["demand_groups"]
+ALL_DEMAND_GROUPS = frozenset(DEMAND_GROUPS.keys())
 DRIVER_SOURCES = tuple(MANIFEST["driver_sources"])
+
+
+def demand_groups_for_symbols(undef_symbols, *, host_tls=False, debugger_host=False, bench_entry=False, all_optional=False):
+    """Map undefined ds_* symbols to the transitive closure of manifest demand_groups."""
+    if all_optional:
+        return ALL_DEMAND_GROUPS
+    needed = set()
+    if debugger_host or bench_entry:
+        needed.add("io_files")
+    if host_tls:
+        needed.add("fs_net_streams_tls")
+    core_prefixes = ("ds_compiler_", "ds_utf8_", "ds_ll_", "ds_bytes_", "ds_bench_")
+    prefix_map = (
+        (("ds_file_", "ds_epoch_", "ds_monotonic_"), "io_files"),
+        (("ds_args_", "ds_env_", "ds_proc_"), "proc"),
+        (("ds_json_",), "json"),
+        (("ds_base64_", "ds_hex_"), "codecs"),
+        (("ds_url_",), "url"),
+        (("ds_time_",), "time"),
+        (("ds_fs_", "ds_reader_", "ds_writer_", "ds_net_", "ds_tcp_", "ds_udp_", "ds_tls_"), "fs_net_streams_tls"),
+        (("ds_http_",), "http"),
+        (("ds_hash_", "ds_intern_", "ds_lru_"), "collections_hash"),
+        (("ds_btree_", "ds_deque_", "ds_dsu_", "ds_fenwick_", "ds_heap_", "ds_trie_"), "collections_ordered"),
+        (("ds_bitset_", "ds_bloom_", "ds_bsearch_", "ds_dedup_", "ds_is_sorted_", "ds_nth_", "ds_slotmap_", "ds_sort_"), "collections_bits_sort"),
+    )
+    for sym in undef_symbols:
+        if not sym.startswith("ds_") or sym.startswith(core_prefixes):
+            continue
+        matched = False
+        for prefixes, group in prefix_map:
+            if sym.startswith(prefixes):
+                needed.add(group)
+                matched = True
+                break
+        if not matched:
+            return ALL_DEMAND_GROUPS
+    # Transitive closure over manifest requires.
+    changed = True
+    while changed:
+        changed = False
+        for g in tuple(needed):
+            for req in DEMAND_GROUPS[g]["requires"]:
+                if req not in needed:
+                    needed.add(req)
+                    changed = True
+    return frozenset(needed)
 STORAGE_SIZES = MANIFEST["storage_sizes"]
 CONTEXT_BYTES = STORAGE_SIZES["checked_state_bytes"]
 COMMAND_STRINGS = tuple(MANIFEST["command_strings"])
@@ -45,7 +93,7 @@ def _cache_source_key(path):
     return path.relative_to(ROOT) if path.is_relative_to(ROOT) else Path("cache") / path.name
 
 
-def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, host_libc=False, tasks=False, wasm_debug=False, js_host=False, windows_net=False):
+def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False, wasi2=False, host_tls=False, host_libc=False, tasks=False, wasm_debug=False, js_host=False, windows_net=False, demand_groups=None):
     if (ROOT / "self_host").is_dir():
         cache = ROOT / "build" / "cache" / "dew-runtime"
     else:
@@ -57,7 +105,20 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
     if host != "wasm":
         files.append(FOUNDATION / "native_memory.dew")
     compiler_only = getattr(args, "compiler_host", False) and not getattr(args, "debugger_host", False)
-    files.extend(CHECKED / f"{name}.dew" for name in (COMPILER_CORE if compiler_only else SHARED))
+    if compiler_only:
+        files.extend(CHECKED / f"{name}.dew" for name in COMPILER_CORE)
+    elif host == "linux" and demand_groups is not None:
+        files.extend(CHECKED / f"{name}.dew" for name in COMPILER_CORE)
+        selected_shared = set()
+        for g in demand_groups:
+            for mod in DEMAND_GROUPS[g]["modules"]:
+                if mod in MANIFEST["shared_modules"]:
+                    selected_shared.add(mod)
+        for name in MANIFEST["shared_modules"]:
+            if name in selected_shared:
+                files.append(CHECKED / f"{name}.dew")
+    else:
+        files.extend(CHECKED / f"{name}.dew" for name in SHARED)
     if host == "wasm":
         files.append(CHECKED / ("wasm_js.dew" if js_host else "wasm.dew"))
     else:
@@ -67,9 +128,21 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
         if host == "windows":
             files.append(FOUNDATION / "windows_arguments.dew")
     if not compiler_only:
-        if host == "wasm" and wasi2:
+        if host == "linux" and demand_groups is not None:
+            if "io_files" in demand_groups:
+                files.extend((CHECKED / "stdlib_io_linux.dew", CHECKED / "files.dew"))
+            if "fs_net_streams_tls" in demand_groups:
+                files.append(CHECKED / "net_linux.dew")
+                tls_backend = "linux" if host_tls else "unsupported"
+                files.append(CHECKED / f"tls_{tls_backend}.dew")
+            if "proc" in demand_groups:
+                files.append(CHECKED / "stdlib_proc_linux.dew")
+        elif host == "wasm" and wasi2:
             files.extend((CHECKED / "wasi2_cabi.dew", CHECKED / "stdlib_io_wasip2.dew",
                           CHECKED / "files.dew", CHECKED / "net_wasip2.dew"))
+            tls_backend = "unsupported"
+            files.append(CHECKED / f"tls_{tls_backend}.dew")
+            files.append(CHECKED / "stdlib_proc_unsupported.dew")
         else:
             io = host if host in ("linux", "macos", "windows") else "wasi" if wasi else "unsupported"
             files.append(CHECKED / f"stdlib_io_{io}.dew")
@@ -83,14 +156,14 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
                 else "unsupported"
             )
             files.append(CHECKED / f"net_{network}.dew")
-        tls_backend = "linux" if (host == "linux" and host_tls) else "unsupported"
-        files.append(CHECKED / f"tls_{tls_backend}.dew")
-        proc_backend = (
-            host if host in ("linux", "macos", "windows")
-            else "wasi" if (host == "wasm" and wasi and not wasi2 and not js_host)
-            else "unsupported"
-        )
-        files.append(CHECKED / f"stdlib_proc_{proc_backend}.dew")
+            tls_backend = "linux" if (host == "linux" and host_tls) else "unsupported"
+            files.append(CHECKED / f"tls_{tls_backend}.dew")
+            proc_backend = (
+                host if host in ("linux", "macos", "windows")
+                else "wasi" if (host == "wasm" and wasi and not wasi2 and not js_host)
+                else "unsupported"
+            )
+            files.append(CHECKED / f"stdlib_proc_{proc_backend}.dew")
     if getattr(args, "compiler_host", False):
         files.extend(DRIVER / f"{name}.dew" for name in (*DRIVER_SOURCES, host))
         if host in ("linux", "macos"):
