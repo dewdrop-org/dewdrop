@@ -4806,21 +4806,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
   "optimizedCases": 48,
   "summary": {
     "all": {
-      "dew": 1.3694,
+      "dew": 0.8288,
       "c": 1.0,
       "rust": 1.112,
       "zig": 1.0268,
       "goose": 1.3143
     },
     "idiomatic": {
-      "dew": 1.4645,
+      "dew": 1.1092,
       "c": 1.0,
       "rust": 1.102,
       "zig": 1.0735,
       "goose": 1.6989
     },
     "optimized": {
-      "dew": 1.275,
+      "dew": 0.6081,
       "c": 1.0,
       "rust": 1.1227,
       "zig": 0.9795,
@@ -4829,14 +4829,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
   },
   "buildSummary": {
     "medianCompileMs": {
-      "dew": 632.0,
+      "dew": 434.0,
       "c": 28.8,
       "rust": 1684.2,
       "zig": 679.0,
       "goose": 526.9
     },
     "medianBinKiB": {
-      "dew": 410.2,
+      "dew": 254.9,
       "c": 1676.3,
       "rust": 2771.4,
       "zig": 1490.4,
@@ -4879,14 +4879,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "nbody",
           "variant": "idiomatic",
           "ns": {
-            "dew": 96848454,
+            "dew": 87788286,
             "c": 68809633,
             "rust": 61012920,
             "zig": 67554348,
             "goose": 76594094
           },
           "ratios": {
-            "dew": 1.4075,
+            "dew": 1.2758,
             "c": 1.0,
             "rust": 0.8867,
             "zig": 0.9818,
@@ -4897,14 +4897,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "nbody",
           "variant": "optimized",
           "ns": {
-            "dew": 96959457,
+            "dew": 43114003,
             "c": 68794883,
             "rust": 61010170,
             "zig": 68148865,
             "goose": 61976945
           },
           "ratios": {
-            "dew": 1.4094,
+            "dew": 0.6267,
             "c": 1.0,
             "rust": 0.8868,
             "zig": 0.9906,
@@ -4915,14 +4915,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "mandelbrot",
           "variant": "idiomatic",
           "ns": {
-            "dew": 140215665,
+            "dew": 98376717,
             "c": 98676201,
             "rust": 119447519,
             "zig": 119437268,
             "goose": 119438266
           },
           "ratios": {
-            "dew": 1.421,
+            "dew": 0.997,
             "c": 1.0,
             "rust": 1.2105,
             "zig": 1.2104,
@@ -4933,14 +4933,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "mandelbrot",
           "variant": "optimized",
           "ns": {
-            "dew": 14762912,
+            "dew": 7789386,
             "c": 9767267,
             "rust": 10961050,
             "zig": 7038067,
             "goose": 6384549
           },
           "ratios": {
-            "dew": 1.5115,
+            "dew": 0.7975,
             "c": 1.0,
             "rust": 1.1222,
             "zig": 0.7206,
@@ -4951,14 +4951,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "matmul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 37125536,
+            "dew": 32115560,
             "c": 29581810,
             "rust": 39906842,
             "zig": 40560610,
             "goose": 131942858
           },
           "ratios": {
-            "dew": 1.255,
+            "dew": 1.0857,
             "c": 1.0,
             "rust": 1.349,
             "zig": 1.3711,
@@ -4969,14 +4969,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "matmul",
           "variant": "optimized",
           "ns": {
-            "dew": 8320982,
+            "dew": 5852102,
             "c": 29571809,
             "rust": 39908592,
             "zig": 8934994,
             "goose": 32242632
           },
           "ratios": {
-            "dew": 0.2814,
+            "dew": 0.1979,
             "c": 1.0,
             "rust": 1.3495,
             "zig": 0.3021,
@@ -4987,14 +4987,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "spectral_norm",
           "variant": "idiomatic",
           "ns": {
-            "dew": 303364219,
+            "dew": 266026113,
             "c": 273446235,
             "rust": 309758476,
             "zig": 303356298,
             "goose": 318656963
           },
           "ratios": {
-            "dew": 1.1094,
+            "dew": 0.9729,
             "c": 1.0,
             "rust": 1.1328,
             "zig": 1.1094,
@@ -5005,14 +5005,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "spectral_norm",
           "variant": "optimized",
           "ns": {
-            "dew": 303372969,
+            "dew": 55820466,
             "c": 273459235,
             "rust": 309738224,
             "zig": 259255590,
             "goose": 297816142
           },
           "ratios": {
-            "dew": 1.1094,
+            "dew": 0.2041,
             "c": 1.0,
             "rust": 1.1327,
             "zig": 0.9481,
@@ -5023,14 +5023,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "raytrace_spheres",
           "variant": "idiomatic",
           "ns": {
-            "dew": 17428487,
+            "dew": 12518716,
             "c": 12097081,
             "rust": 10917549,
             "zig": 11084553,
             "goose": 13783376
           },
           "ratios": {
-            "dew": 1.4407,
+            "dew": 1.0349,
             "c": 1.0,
             "rust": 0.9025,
             "zig": 0.9163,
@@ -5041,14 +5041,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "raytrace_spheres",
           "variant": "optimized",
           "ns": {
-            "dew": 16792218,
+            "dew": 11298196,
             "c": 12096831,
             "rust": 10916798,
             "zig": 5119640,
             "goose": 7577457
           },
           "ratios": {
-            "dew": 1.3882,
+            "dew": 0.934,
             "c": 1.0,
             "rust": 0.9025,
             "zig": 0.4232,
@@ -5058,21 +5058,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.1399,
+          "dew": 0.6948,
           "c": 1.0,
           "rust": 1.0735,
           "zig": 0.8234,
           "goose": 1.1333
         },
         "idiomatic": {
-          "dew": 1.3203,
+          "dew": 1.0681,
           "c": 1.0,
           "rust": 1.0816,
           "zig": 1.1062,
           "goose": 1.5149
         },
         "optimized": {
-          "dew": 0.9841,
+          "dew": 0.452,
           "c": 1.0,
           "rust": 1.0654,
           "zig": 0.613,
@@ -5080,14 +5080,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 674.3,
+        "dew": 427.0,
         "c": 28.6,
         "rust": 1624.5,
         "zig": 705.0,
         "goose": 1030.0
       },
       "binKiB": {
-        "dew": 427.9,
+        "dew": 257.1,
         "c": 1672.3,
         "rust": 2767.6,
         "zig": 1493.4,
@@ -5102,14 +5102,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sieve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 21074088,
+            "dew": 19574838,
             "c": 20205802,
             "rust": 20094798,
             "zig": 17561730,
             "goose": 16190192
           },
           "ratios": {
-            "dew": 1.043,
+            "dew": 0.9688,
             "c": 1.0,
             "rust": 0.9945,
             "zig": 0.8691,
@@ -5120,14 +5120,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sieve",
           "variant": "optimized",
           "ns": {
-            "dew": 5872539,
+            "dew": 2388624,
             "c": 4805297,
             "rust": 19982796,
             "zig": 3323090,
             "goose": 4026193
           },
           "ratios": {
-            "dew": 1.2221,
+            "dew": 0.4971,
             "c": 1.0,
             "rust": 4.1585,
             "zig": 0.6915,
@@ -5138,14 +5138,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sha256",
           "variant": "idiomatic",
           "ns": {
-            "dew": 11721827,
+            "dew": 6009478,
             "c": 7902465,
             "rust": 7659459,
             "zig": 7569957,
             "goose": 7564206
           },
           "ratios": {
-            "dew": 1.4833,
+            "dew": 0.7605,
             "c": 1.0,
             "rust": 0.9692,
             "zig": 0.9579,
@@ -5156,14 +5156,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sha256",
           "variant": "optimized",
           "ns": {
-            "dew": 12517849,
+            "dew": 6103605,
             "c": 7344575,
             "rust": 6801685,
             "zig": 7560207,
             "goose": 7679460
           },
           "ratios": {
-            "dew": 1.7044,
+            "dew": 0.831,
             "c": 1.0,
             "rust": 0.9261,
             "zig": 1.0294,
@@ -5174,14 +5174,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "chacha20",
           "variant": "idiomatic",
           "ns": {
-            "dew": 21193591,
+            "dew": 9305911,
             "c": 11317059,
             "rust": 10803295,
             "zig": 11329060,
             "goose": 11326809
           },
           "ratios": {
-            "dew": 1.8727,
+            "dew": 0.8223,
             "c": 1.0,
             "rust": 0.9546,
             "zig": 1.0011,
@@ -5192,14 +5192,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "chacha20",
           "variant": "optimized",
           "ns": {
-            "dew": 21165091,
+            "dew": 7315126,
             "c": 11316059,
             "rust": 10804045,
             "zig": 33222658,
             "goose": 23888652
           },
           "ratios": {
-            "dew": 1.8704,
+            "dew": 0.6464,
             "c": 1.0,
             "rust": 0.9548,
             "zig": 2.9359,
@@ -5210,14 +5210,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "fft",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3839273,
+            "dew": 2867949,
             "c": 2548969,
             "rust": 2152767,
             "zig": 3004332,
             "goose": 9301504
           },
           "ratios": {
-            "dew": 1.5062,
+            "dew": 1.1251,
             "c": 1.0,
             "rust": 0.8446,
             "zig": 1.1786,
@@ -5228,14 +5228,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "fft",
           "variant": "optimized",
           "ns": {
-            "dew": 3595850,
+            "dew": 2299489,
             "c": 3348029,
             "rust": 2151975,
             "zig": 1687546,
             "goose": 8830991
           },
           "ratios": {
-            "dew": 1.074,
+            "dew": 0.6868,
             "c": 1.0,
             "rust": 0.6428,
             "zig": 0.504,
@@ -5245,21 +5245,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.4377,
+          "dew": 0.7711,
           "c": 1.0,
           "rust": 1.079,
           "zig": 1.0043,
           "goose": 1.3866
         },
         "idiomatic": {
-          "dew": 1.4453,
+          "dew": 0.9086,
           "c": 1.0,
           "rust": 0.9389,
           "zig": 0.9956,
           "goose": 1.2937
         },
         "optimized": {
-          "dew": 1.4302,
+          "dew": 0.6544,
           "c": 1.0,
           "rust": 1.2399,
           "zig": 1.0131,
@@ -5267,14 +5267,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 631.4,
+        "dew": 431.9,
         "c": 28.9,
         "rust": 1582.8,
         "zig": 750.9,
         "goose": 527.5
       },
       "binKiB": {
-        "dew": 405.7,
+        "dew": 222.4,
         "c": 1721.4,
         "rust": 2762.1,
         "zig": 1516.5,
@@ -5289,14 +5289,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "json_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1285110,
+            "dew": 1008195,
             "c": 983044,
             "rust": 1159323,
             "zig": 670280,
             "goose": 1109453
           },
           "ratios": {
-            "dew": 1.3073,
+            "dew": 1.0256,
             "c": 1.0,
             "rust": 1.1793,
             "zig": 0.6818,
@@ -5307,14 +5307,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "json_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 1298422,
+            "dew": 742091,
             "c": 983205,
             "rust": 1166948,
             "zig": 2644222,
             "goose": 623201
           },
           "ratios": {
-            "dew": 1.3206,
+            "dew": 0.7548,
             "c": 1.0,
             "rust": 1.1869,
             "zig": 2.6894,
@@ -5325,14 +5325,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "csv_parse",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6162422,
+            "dew": 4184405,
             "c": 5934412,
             "rust": 5876660,
             "zig": 5095889,
             "goose": 5475524
           },
           "ratios": {
-            "dew": 1.0384,
+            "dew": 0.7051,
             "c": 1.0,
             "rust": 0.9903,
             "zig": 0.8587,
@@ -5343,14 +5343,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "csv_parse",
           "variant": "optimized",
           "ns": {
-            "dew": 5476152,
+            "dew": 4293824,
             "c": 5935287,
             "rust": 5452024,
             "zig": 10067275,
             "goose": 4092778
           },
           "ratios": {
-            "dew": 0.9226,
+            "dew": 0.7234,
             "c": 1.0,
             "rust": 0.9186,
             "zig": 1.6962,
@@ -5361,14 +5361,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "base64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 3078898,
+            "dew": 2459592,
             "c": 2052606,
             "rust": 2576132,
             "zig": 2051606,
             "goose": 2577570
           },
           "ratios": {
-            "dew": 1.5,
+            "dew": 1.1983,
             "c": 1.0,
             "rust": 1.2551,
             "zig": 0.9995,
@@ -5379,14 +5379,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "base64",
           "variant": "optimized",
           "ns": {
-            "dew": 1987805,
+            "dew": 1484497,
             "c": 2115641,
             "rust": 1999376,
             "zig": 2125849,
             "goose": 2411649
           },
           "ratios": {
-            "dew": 0.9396,
+            "dew": 0.7017,
             "c": 1.0,
             "rust": 0.945,
             "zig": 1.0048,
@@ -5397,14 +5397,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "lz_compress",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2844229,
+            "dew": 2129745,
             "c": 1640652,
             "rust": 2429066,
             "zig": 1761869,
             "goose": 2501018
           },
           "ratios": {
-            "dew": 1.7336,
+            "dew": 1.2981,
             "c": 1.0,
             "rust": 1.4805,
             "zig": 1.0739,
@@ -5415,14 +5415,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "lz_compress",
           "variant": "optimized",
           "ns": {
-            "dew": 2342898,
+            "dew": 1946533,
             "c": 1665951,
             "rust": 1779392,
             "zig": 1640544,
             "goose": 1727890
           },
           "ratios": {
-            "dew": 1.4063,
+            "dew": 1.1684,
             "c": 1.0,
             "rust": 1.0681,
             "zig": 0.9847,
@@ -5433,14 +5433,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "expr_eval",
           "variant": "idiomatic",
           "ns": {
-            "dew": 8787246,
+            "dew": 5020086,
             "c": 3570660,
             "rust": 3719039,
             "zig": 3512033,
             "goose": 9041997
           },
           "ratios": {
-            "dew": 2.461,
+            "dew": 1.4059,
             "c": 1.0,
             "rust": 1.0416,
             "zig": 0.9836,
@@ -5451,14 +5451,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "expr_eval",
           "variant": "optimized",
           "ns": {
-            "dew": 4488875,
+            "dew": 3163929,
             "c": 2571720,
             "rust": 2545219,
             "zig": 2802126,
             "goose": 2513168
           },
           "ratios": {
-            "dew": 1.7455,
+            "dew": 1.2303,
             "c": 1.0,
             "rust": 0.9897,
             "zig": 1.0896,
@@ -5468,21 +5468,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.3765,
+          "dew": 0.9863,
           "c": 1.0,
           "rust": 1.0943,
           "zig": 1.1176,
           "goose": 1.0981
         },
         "idiomatic": {
-          "dew": 1.5409,
+          "dew": 1.096,
           "c": 1.0,
           "rust": 1.1771,
           "zig": 0.9083,
           "goose": 1.3824
         },
         "optimized": {
-          "dew": 1.2296,
+          "dew": 0.8875,
           "c": 1.0,
           "rust": 1.0172,
           "zig": 1.3752,
@@ -5490,14 +5490,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 631.3,
+        "dew": 436.1,
         "c": 29.6,
         "rust": 1848.5,
         "zig": 1626.1,
         "goose": 433.7
       },
       "binKiB": {
-        "dew": 414.8,
+        "dew": 252.6,
         "c": 1692.1,
         "rust": 2785.5,
         "zig": 1881.8,
@@ -5512,14 +5512,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sort_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 14845414,
+            "dew": 11163692,
             "c": 11840323,
             "rust": 11466063,
             "zig": 32880398,
             "goose": 58143588
           },
           "ratios": {
-            "dew": 1.2538,
+            "dew": 0.9429,
             "c": 1.0,
             "rust": 0.9684,
             "zig": 2.777,
@@ -5530,14 +5530,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sort_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 9035503,
+            "dew": 6947369,
             "c": 7450454,
             "rust": 6878688,
             "zig": 7602707,
             "goose": 14368392
           },
           "ratios": {
-            "dew": 1.2127,
+            "dew": 0.9325,
             "c": 1.0,
             "rust": 0.9233,
             "zig": 1.0204,
@@ -5548,14 +5548,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sort_u32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 13551378,
+            "dew": 9818919,
             "c": 10078275,
             "rust": 10150777,
             "zig": 20333555,
             "goose": 29285299
           },
           "ratios": {
-            "dew": 1.3446,
+            "dew": 0.9743,
             "c": 1.0,
             "rust": 1.0072,
             "zig": 2.0176,
@@ -5566,14 +5566,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sort_u32",
           "variant": "optimized",
           "ns": {
-            "dew": 9229508,
+            "dew": 6672115,
             "c": 8079470,
             "rust": 7801463,
             "zig": 8126722,
             "goose": 10834796
           },
           "ratios": {
-            "dew": 1.1423,
+            "dew": 0.8258,
             "c": 1.0,
             "rust": 0.9656,
             "zig": 1.0058,
@@ -5584,14 +5584,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "binary_search",
           "variant": "idiomatic",
           "ns": {
-            "dew": 26791997,
+            "dew": 22982394,
             "c": 24175910,
             "rust": 22977878,
             "zig": 22550116,
             "goose": 40528607
           },
           "ratios": {
-            "dew": 1.1082,
+            "dew": 0.9506,
             "c": 1.0,
             "rust": 0.9504,
             "zig": 0.9328,
@@ -5602,14 +5602,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "binary_search",
           "variant": "optimized",
           "ns": {
-            "dew": 26450238,
+            "dew": 8681149,
             "c": 22344110,
             "rust": 22048352,
             "zig": 22695870,
             "goose": 41578885
           },
           "ratios": {
-            "dew": 1.1838,
+            "dew": 0.3885,
             "c": 1.0,
             "rust": 0.9868,
             "zig": 1.0157,
@@ -5620,14 +5620,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "string_search",
           "variant": "idiomatic",
           "ns": {
-            "dew": 50190651,
+            "dew": 33303322,
             "c": 31157350,
             "rust": 37311019,
             "zig": 29842065,
             "goose": 29987069
           },
           "ratios": {
-            "dew": 1.6109,
+            "dew": 1.0689,
             "c": 1.0,
             "rust": 1.1975,
             "zig": 0.9578,
@@ -5638,14 +5638,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "string_search",
           "variant": "optimized",
           "ns": {
-            "dew": 61679222,
+            "dew": 5537095,
             "c": 30891594,
             "rust": 37389021,
             "zig": 52549685,
             "goose": 52277927
           },
           "ratios": {
-            "dew": 1.9966,
+            "dew": 0.1792,
             "c": 1.0,
             "rust": 1.2103,
             "zig": 1.7011,
@@ -5655,21 +5655,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.3311,
+          "dew": 0.6877,
           "c": 1.0,
           "rust": 1.0211,
           "zig": 1.3138,
           "goose": 1.9236
         },
         "idiomatic": {
-          "dew": 1.3171,
+          "dew": 0.9829,
           "c": 1.0,
           "rust": 1.0265,
           "zig": 1.4957,
           "goose": 2.1905
         },
         "optimized": {
-          "dew": 1.3452,
+          "dew": 0.4812,
           "c": 1.0,
           "rust": 1.0158,
           "zig": 1.154,
@@ -5677,14 +5677,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 672.5,
+        "dew": 464.7,
         "c": 28.7,
         "rust": 1697.4,
         "zig": 845.8,
         "goose": 515.2
       },
       "binKiB": {
-        "dew": 655.8,
+        "dew": 476.1,
         "c": 1669.3,
         "rust": 2779.8,
         "zig": 1512.0,
@@ -5699,14 +5699,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "dijkstra",
           "variant": "idiomatic",
           "ns": {
-            "dew": 7996724,
+            "dew": 6967620,
             "c": 4492623,
             "rust": 5453273,
             "zig": 4395203,
             "goose": 17108717
           },
           "ratios": {
-            "dew": 1.78,
+            "dew": 1.5509,
             "c": 1.0,
             "rust": 1.2138,
             "zig": 0.9783,
@@ -5717,14 +5717,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "dijkstra",
           "variant": "optimized",
           "ns": {
-            "dew": 5372525,
+            "dew": 2295839,
             "c": 3642266,
             "rust": 3569264,
             "zig": 3574097,
             "goose": 9431757
           },
           "ratios": {
-            "dew": 1.4751,
+            "dew": 0.6303,
             "c": 1.0,
             "rust": 0.98,
             "zig": 0.9813,
@@ -5735,14 +5735,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "kruskal_mst",
           "variant": "idiomatic",
           "ns": {
-            "dew": 12388846,
+            "dew": 9503663,
             "c": 8108721,
             "rust": 8925744,
             "zig": 21340083,
             "goose": 37260267
           },
           "ratios": {
-            "dew": 1.5278,
+            "dew": 1.172,
             "c": 1.0,
             "rust": 1.1008,
             "zig": 2.6317,
@@ -5753,14 +5753,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "kruskal_mst",
           "variant": "optimized",
           "ns": {
-            "dew": 5804287,
+            "dew": 4283823,
             "c": 4618001,
             "rust": 4747379,
             "zig": 4849507,
             "goose": 9139749
           },
           "ratios": {
-            "dew": 1.2569,
+            "dew": 0.9276,
             "c": 1.0,
             "rust": 1.028,
             "zig": 1.0501,
@@ -5771,14 +5771,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "graph_scc_bfs",
           "variant": "idiomatic",
           "ns": {
-            "dew": 6056419,
+            "dew": 5108087,
             "c": 4124612,
             "rust": 4577500,
             "zig": 3285756,
             "goose": 5198517
           },
           "ratios": {
-            "dew": 1.4684,
+            "dew": 1.2384,
             "c": 1.0,
             "rust": 1.1098,
             "zig": 0.7966,
@@ -5789,14 +5789,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "graph_scc_bfs",
           "variant": "optimized",
           "ns": {
-            "dew": 2691887,
+            "dew": 2073993,
             "c": 2154683,
             "rust": 2060264,
             "zig": 1974262,
             "goose": 3735268
           },
           "ratios": {
-            "dew": 1.2493,
+            "dew": 0.9626,
             "c": 1.0,
             "rust": 0.9562,
             "zig": 0.9163,
@@ -5806,21 +5806,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.4488,
+          "dew": 1.0402,
           "c": 1.0,
           "rust": 1.0612,
           "zig": 1.1164,
           "goose": 2.41
         },
         "idiomatic": {
-          "dew": 1.5865,
+          "dew": 1.3106,
           "c": 1.0,
           "rust": 1.1403,
           "zig": 1.2705,
           "goose": 2.8044
         },
         "optimized": {
-          "dew": 1.3231,
+          "dew": 0.8256,
           "c": 1.0,
           "rust": 0.9876,
           "zig": 0.981,
@@ -5828,14 +5828,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 660.9,
+        "dew": 459.3,
         "c": 28.7,
         "rust": 1601.0,
         "zig": 652.9,
         "goose": 548.0
       },
       "binKiB": {
-        "dew": 530.2,
+        "dew": 285.6,
         "c": 1673.5,
         "rust": 2765.6,
         "zig": 1487.4,
@@ -5850,14 +5850,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "hashmap_u64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 43867475,
+            "dew": 33064566,
             "c": 37249766,
             "rust": 28295022,
             "zig": 31550861,
             "goose": 43540688
           },
           "ratios": {
-            "dew": 1.1777,
+            "dew": 0.8876,
             "c": 1.0,
             "rust": 0.7596,
             "zig": 0.847,
@@ -5868,14 +5868,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "hashmap_u64",
           "variant": "optimized",
           "ns": {
-            "dew": 23754663,
+            "dew": 13666984,
             "c": 22514865,
             "rust": 22890124,
             "zig": 23139632,
             "goose": 30184074
           },
           "ratios": {
-            "dew": 1.0551,
+            "dew": 0.607,
             "c": 1.0,
             "rust": 1.0167,
             "zig": 1.0277,
@@ -5886,14 +5886,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "hashmap_str",
           "variant": "idiomatic",
           "ns": {
-            "dew": 12590101,
+            "dew": 7894635,
             "c": 6599930,
             "rust": 23631645,
             "zig": 7083944,
             "goose": 8858742
           },
           "ratios": {
-            "dew": 1.9076,
+            "dew": 1.1962,
             "c": 1.0,
             "rust": 3.5806,
             "zig": 1.0733,
@@ -5904,14 +5904,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "hashmap_str",
           "variant": "optimized",
           "ns": {
-            "dew": 1901946,
+            "dew": 1510414,
             "c": 2312563,
             "rust": 2108724,
             "zig": 2274145,
             "goose": 4641376
           },
           "ratios": {
-            "dew": 0.8224,
+            "dew": 0.6531,
             "c": 1.0,
             "rust": 0.9119,
             "zig": 0.9834,
@@ -5922,14 +5922,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "btree_ordered",
           "variant": "stdlib",
           "ns": {
-            "dew": 35018478,
+            "dew": 29476754,
             "c": 21416584,
             "rust": 25308441,
             "zig": 20128799,
             "goose": 47756553
           },
           "ratios": {
-            "dew": 1.6351,
+            "dew": 1.3764,
             "c": 1.0,
             "rust": 1.1817,
             "zig": 0.9399,
@@ -5940,14 +5940,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "bitset_ops",
           "variant": "idiomatic",
           "ns": {
-            "dew": 17438486,
+            "dew": 17256545,
             "c": 21210579,
             "rust": 24019156,
             "zig": 21161827,
             "goose": 35816727
           },
           "ratios": {
-            "dew": 0.8222,
+            "dew": 0.8136,
             "c": 1.0,
             "rust": 1.1324,
             "zig": 0.9977,
@@ -5958,14 +5958,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "bitset_ops",
           "variant": "optimized",
           "ns": {
-            "dew": 3675227,
+            "dew": 96538,
             "c": 2251436,
             "rust": 23926903,
             "zig": 1931767,
             "goose": 7659709
           },
           "ratios": {
-            "dew": 1.6324,
+            "dew": 0.0429,
             "c": 1.0,
             "rust": 10.6274,
             "zig": 0.858,
@@ -5976,14 +5976,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "lru_cache",
           "variant": "stdlib",
           "ns": {
-            "dew": 12932861,
+            "dew": 10426178,
             "c": 7539456,
             "rust": 12692846,
             "zig": 16953462,
             "goose": 16077439
           },
           "ratios": {
-            "dew": 1.7154,
+            "dew": 1.3829,
             "c": 1.0,
             "rust": 1.6835,
             "zig": 2.2486,
@@ -5994,14 +5994,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "fenwick_tree",
           "variant": "stdlib",
           "ns": {
-            "dew": 42345932,
+            "dew": 35482856,
             "c": 27624753,
             "rust": 28039015,
             "zig": 27008487,
             "goose": 58369843
           },
           "ratios": {
-            "dew": 1.5329,
+            "dew": 1.2845,
             "c": 1.0,
             "rust": 1.015,
             "zig": 0.9777,
@@ -6011,21 +6011,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.3085,
+          "dew": 0.691,
           "c": 1.0,
           "rust": 1.5797,
           "zig": 1.0554,
           "goose": 1.8416
         },
         "idiomatic": {
-          "dew": 1.4125,
+          "dew": 1.1327,
           "c": 1.0,
           "rust": 1.3561,
           "zig": 1.1104,
           "goose": 1.728
         },
         "optimized": {
-          "dew": 1.1231,
+          "dew": 0.2571,
           "c": 1.0,
           "rust": 2.1438,
           "zig": 0.9536,
@@ -6033,14 +6033,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 621.7,
+        "dew": 429.2,
         "c": 29.2,
         "rust": 1899.7,
         "zig": 914.9,
         "goose": 614.4
       },
       "binKiB": {
-        "dew": 399.1,
+        "dew": 355.4,
         "c": 1696.1,
         "rust": 2802.9,
         "zig": 1573.2,
@@ -6055,14 +6055,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "lu_solve",
           "variant": "idiomatic",
           "ns": {
-            "dew": 8583240,
+            "dew": 8359643,
             "c": 8524732,
             "rust": 11573066,
             "zig": 10802795,
             "goose": 31566111
           },
           "ratios": {
-            "dew": 1.0069,
+            "dew": 0.9806,
             "c": 1.0,
             "rust": 1.3576,
             "zig": 1.2672,
@@ -6073,14 +6073,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "lu_solve",
           "variant": "optimized",
           "ns": {
-            "dew": 7850219,
+            "dew": 5638346,
             "c": 7520705,
             "rust": 11570816,
             "zig": 3734601,
             "goose": 24959681
           },
           "ratios": {
-            "dew": 1.0438,
+            "dew": 0.7497,
             "c": 1.0,
             "rust": 1.5385,
             "zig": 0.4966,
@@ -6091,14 +6091,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "conv2d_blur",
           "variant": "idiomatic",
           "ns": {
-            "dew": 14319400,
+            "dew": 10681682,
             "c": 9806767,
             "rust": 9327754,
             "zig": 13278862,
             "goose": 34451940
           },
           "ratios": {
-            "dew": 1.4602,
+            "dew": 1.0892,
             "c": 1.0,
             "rust": 0.9512,
             "zig": 1.3541,
@@ -6109,14 +6109,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "conv2d_blur",
           "variant": "optimized",
           "ns": {
-            "dew": 13747884,
+            "dew": 7066121,
             "c": 7473454,
             "rust": 9323004,
             "zig": 5783282,
             "goose": 18042242
           },
           "ratios": {
-            "dew": 1.8396,
+            "dew": 0.9455,
             "c": 1.0,
             "rust": 1.2475,
             "zig": 0.7738,
@@ -6127,14 +6127,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "prefix_hist",
           "variant": "idiomatic",
           "ns": {
-            "dew": 4748882,
+            "dew": 4219947,
             "c": 10067275,
             "rust": 5539776,
             "zig": 6563304,
             "goose": 6433675
           },
           "ratios": {
-            "dew": 0.4717,
+            "dew": 0.4192,
             "c": 1.0,
             "rust": 0.5503,
             "zig": 0.6519,
@@ -6145,14 +6145,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "prefix_hist",
           "variant": "optimized",
           "ns": {
-            "dew": 2991083,
+            "dew": 2285489,
             "c": 2057306,
             "rust": 5550651,
             "zig": 2178434,
             "goose": 4919384
           },
           "ratios": {
-            "dew": 1.4539,
+            "dew": 1.1109,
             "c": 1.0,
             "rust": 2.698,
             "zig": 1.0589,
@@ -6163,14 +6163,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "monte_carlo_pi",
           "variant": "idiomatic",
           "ns": {
-            "dew": 68081901,
+            "dew": 21351864,
             "c": 52053419,
             "rust": 49377597,
             "zig": 52039920,
             "goose": 52046919
           },
           "ratios": {
-            "dew": 1.3079,
+            "dew": 0.4102,
             "c": 1.0,
             "rust": 0.9486,
             "zig": 0.9997,
@@ -6181,14 +6181,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "monte_carlo_pi",
           "variant": "optimized",
           "ns": {
-            "dew": 23023143,
+            "dew": 17349546,
             "c": 52051169,
             "rust": 49373596,
             "zig": 31861619,
             "goose": 750
           },
           "ratios": {
-            "dew": 0.4423,
+            "dew": 0.3333,
             "c": 1.0,
             "rust": 0.9486,
             "zig": 0.6121,
@@ -6198,21 +6198,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.0143,
+          "dew": 0.6845,
           "c": 1.0,
           "rust": 1.1614,
           "zig": 0.8523,
           "goose": 0.4678
         },
         "idiomatic": {
-          "dew": 0.9759,
+          "dew": 0.6546,
           "c": 1.0,
           "rust": 0.9061,
           "zig": 1.0284,
           "goose": 1.698
         },
         "optimized": {
-          "dew": 1.0541,
+          "dew": 0.7158,
           "c": 1.0,
           "rust": 1.4887,
           "zig": 0.7064,
@@ -6220,14 +6220,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 632.6,
+        "dew": 428.2,
         "c": 28.9,
         "rust": 1577.0,
         "zig": 517.3,
         "goose": 512.5
       },
       "binKiB": {
-        "dew": 396.6,
+        "dew": 214.4,
         "c": 1665.2,
         "rust": 2757.3,
         "zig": 1386.0,
@@ -6242,14 +6242,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "crc32",
           "variant": "idiomatic",
           "ns": {
-            "dew": 7883970,
+            "dew": 6480235,
             "c": 6477802,
             "rust": 6479676,
             "zig": 6476551,
             "goose": 11384811
           },
           "ratios": {
-            "dew": 1.2171,
+            "dew": 1.0004,
             "c": 1.0,
             "rust": 1.0003,
             "zig": 0.9998,
@@ -6260,14 +6260,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "crc32",
           "variant": "optimized",
           "ns": {
-            "dew": 4640296,
+            "dew": 2690245,
             "c": 2977018,
             "rust": 2627071,
             "zig": 2976081,
             "goose": 7442703
           },
           "ratios": {
-            "dew": 1.5587,
+            "dew": 0.9037,
             "c": 1.0,
             "rust": 0.8825,
             "zig": 0.9997,
@@ -6278,14 +6278,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "xxhash64",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2651324,
+            "dew": 3130490,
             "c": 2037091,
             "rust": 3546159,
             "zig": 1948767,
             "goose": 2037055
           },
           "ratios": {
-            "dew": 1.3015,
+            "dew": 1.5367,
             "c": 1.0,
             "rust": 1.7408,
             "zig": 0.9566,
@@ -6296,14 +6296,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "xxhash64",
           "variant": "optimized",
           "ns": {
-            "dew": 1008105,
+            "dew": 592735,
             "c": 2102985,
             "rust": 1752516,
             "zig": 2123891,
             "goose": 2321271
           },
           "ratios": {
-            "dew": 0.4794,
+            "dew": 0.2819,
             "c": 1.0,
             "rust": 0.8333,
             "zig": 1.0099,
@@ -6314,14 +6314,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "varint_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 7127199,
+            "dew": 5754472,
             "c": 4399370,
             "rust": 6041789,
             "zig": 4661627,
             "goose": 8292476
           },
           "ratios": {
-            "dew": 1.62,
+            "dew": 1.308,
             "c": 1.0,
             "rust": 1.3733,
             "zig": 1.0596,
@@ -6332,14 +6332,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "varint_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 8907499,
+            "dew": 8715649,
             "c": 6946689,
             "rust": 7088193,
             "zig": 6917438,
             "goose": 7983718
           },
           "ratios": {
-            "dew": 1.2823,
+            "dew": 1.2546,
             "c": 1.0,
             "rust": 1.0204,
             "zig": 0.9958,
@@ -6350,14 +6350,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "utf8_count",
           "variant": "idiomatic",
           "ns": {
-            "dew": 2989333,
+            "dew": 2458166,
             "c": 1668201,
             "rust": 1661076,
             "zig": 1667670,
             "goose": 1672920
           },
           "ratios": {
-            "dew": 1.792,
+            "dew": 1.4735,
             "c": 1.0,
             "rust": 0.9957,
             "zig": 0.9997,
@@ -6368,14 +6368,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "utf8_count",
           "variant": "optimized",
           "ns": {
-            "dew": 2383816,
+            "dew": 1445599,
             "c": 1656156,
             "rust": 1661420,
             "zig": 4143696,
             "goose": 1014956
           },
           "ratios": {
-            "dew": 1.4394,
+            "dew": 0.8729,
             "c": 1.0,
             "rust": 1.0032,
             "zig": 2.502,
@@ -6385,21 +6385,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.2597,
+          "dew": 0.9765,
           "c": 1.0,
           "rust": 1.0757,
           "zig": 1.1241,
           "goose": 1.2626
         },
         "idiomatic": {
-          "dew": 1.4644,
+          "dew": 1.312,
           "c": 1.0,
           "rust": 1.2422,
           "zig": 1.0033,
           "goose": 1.3501
         },
         "optimized": {
-          "dew": 1.0837,
+          "dew": 0.7267,
           "c": 1.0,
           "rust": 0.9315,
           "zig": 1.2594,
@@ -6407,14 +6407,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 631.0,
+        "dew": 440.9,
         "c": 28.7,
         "rust": 1670.9,
         "zig": 520.5,
         "goose": 489.9
       },
       "binKiB": {
-        "dew": 393.7,
+        "dew": 213.1,
         "c": 1672.3,
         "rust": 2775.3,
         "zig": 1372.0,
@@ -6429,14 +6429,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "knapsack_dp",
           "variant": "idiomatic",
           "ns": {
-            "dew": 4040279,
+            "dew": 3194804,
             "c": 3687933,
             "rust": 4764296,
             "zig": 3077084,
             "goose": 8749988
           },
           "ratios": {
-            "dew": 1.0955,
+            "dew": 0.8663,
             "c": 1.0,
             "rust": 1.2919,
             "zig": 0.8344,
@@ -6447,14 +6447,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "knapsack_dp",
           "variant": "optimized",
           "ns": {
-            "dew": 4020945,
+            "dew": 1865948,
             "c": 2948130,
             "rust": 4762380,
             "zig": 1387871,
             "goose": 6421550
           },
           "ratios": {
-            "dew": 1.3639,
+            "dew": 0.6329,
             "c": 1.0,
             "rust": 1.6154,
             "zig": 0.4708,
@@ -6465,14 +6465,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "edit_distance",
           "variant": "idiomatic",
           "ns": {
-            "dew": 5920790,
+            "dew": 3217929,
             "c": 3834271,
             "rust": 2769875,
             "zig": 3774519,
             "goose": 3758102
           },
           "ratios": {
-            "dew": 1.5442,
+            "dew": 0.8393,
             "c": 1.0,
             "rust": 0.7224,
             "zig": 0.9844,
@@ -6483,14 +6483,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "edit_distance",
           "variant": "optimized",
           "ns": {
-            "dew": 121745,
+            "dew": 75222,
             "c": 98427,
             "rust": 90007,
             "zig": 98050,
             "goose": 97545
           },
           "ratios": {
-            "dew": 1.2369,
+            "dew": 0.7642,
             "c": 1.0,
             "rust": 0.9145,
             "zig": 0.9962,
@@ -6501,14 +6501,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "nqueens_bt",
           "variant": "idiomatic",
           "ns": {
-            "dew": 177447453,
+            "dew": 179453544,
             "c": 95272597,
             "rust": 98554187,
             "zig": 78453639,
             "goose": 86436107
           },
           "ratios": {
-            "dew": 1.8625,
+            "dew": 1.8836,
             "c": 1.0,
             "rust": 1.0344,
             "zig": 0.8235,
@@ -6519,14 +6519,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "nqueens_bt",
           "variant": "optimized",
           "ns": {
-            "dew": 13152367,
+            "dew": 8523644,
             "c": 9976772,
             "rust": 9322504,
             "zig": 10202528,
             "goose": 750
           },
           "ratios": {
-            "dew": 1.3183,
+            "dew": 0.8543,
             "c": 1.0,
             "rust": 0.9344,
             "zig": 1.0226,
@@ -6537,14 +6537,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "astar_grid",
           "variant": "idiomatic",
           "ns": {
-            "dew": 10279787,
+            "dew": 8946401,
             "c": 7659708,
             "rust": 5936287,
             "zig": 7270698,
             "goose": 22692369
           },
           "ratios": {
-            "dew": 1.3421,
+            "dew": 1.168,
             "c": 1.0,
             "rust": 0.775,
             "zig": 0.9492,
@@ -6555,14 +6555,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "astar_grid",
           "variant": "optimized",
           "ns": {
-            "dew": 10115533,
+            "dew": 3094052,
             "c": 5550776,
             "rust": 5334270,
             "zig": 5603152,
             "goose": 14944658
           },
           "ratios": {
-            "dew": 1.8224,
+            "dew": 0.5574,
             "c": 1.0,
             "rust": 0.961,
             "zig": 1.0094,
@@ -6572,21 +6572,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.4264,
+          "dew": 0.8827,
           "c": 1.0,
           "rust": 0.9991,
           "zig": 0.8641,
           "goose": 0.4781
         },
         "idiomatic": {
-          "dew": 1.434,
+          "dew": 1.1246,
           "c": 1.0,
           "rust": 0.93,
           "zig": 0.8951,
           "goose": 1.5812
         },
         "optimized": {
-          "dew": 1.4189,
+          "dew": 0.6928,
           "c": 1.0,
           "rust": 1.0732,
           "zig": 0.8341,
@@ -6594,14 +6594,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 625.8,
+        "dew": 428.5,
         "c": 28.5,
         "rust": 1658.0,
         "zig": 598.8,
         "goose": 526.2
       },
       "binKiB": {
-        "dew": 394.2,
+        "dew": 349.8,
         "c": 1680.4,
         "rust": 2763.4,
         "zig": 1404.0,
@@ -6616,14 +6616,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "huffman_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 15202174,
+            "dew": 13642981,
             "c": 11011800,
             "rust": 10258529,
             "zig": 10137526,
             "goose": 16315694
           },
           "ratios": {
-            "dew": 1.3805,
+            "dew": 1.2389,
             "c": 1.0,
             "rust": 0.9316,
             "zig": 0.9206,
@@ -6634,14 +6634,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "huffman_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 3106461,
+            "dew": 1809186,
             "c": 2311813,
             "rust": 2307979,
             "zig": 2304854,
             "goose": 4572957
           },
           "ratios": {
-            "dew": 1.3437,
+            "dew": 0.7826,
             "c": 1.0,
             "rust": 0.9983,
             "zig": 0.997,
@@ -6652,14 +6652,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "hex_codec",
           "variant": "idiomatic",
           "ns": {
-            "dew": 30349847,
+            "dew": 22227376,
             "c": 20723815,
             "rust": 22387110,
             "zig": 19603534,
             "goose": 13331613
           },
           "ratios": {
-            "dew": 1.4645,
+            "dew": 1.0726,
             "c": 1.0,
             "rust": 1.0803,
             "zig": 0.9459,
@@ -6670,14 +6670,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "hex_codec",
           "variant": "optimized",
           "ns": {
-            "dew": 8044975,
+            "dew": 3654978,
             "c": 9349255,
             "rust": 9129249,
             "zig": 9432257,
             "goose": 15240665
           },
           "ratios": {
-            "dew": 0.8605,
+            "dew": 0.3909,
             "c": 1.0,
             "rust": 0.9765,
             "zig": 1.0089,
@@ -6688,14 +6688,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "glob_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 1193063055,
+            "dew": 1246164836,
             "c": 577629483,
             "rust": 919802548,
             "zig": 806017693,
             "goose": 1240186253
           },
           "ratios": {
-            "dew": 2.0654,
+            "dew": 2.1574,
             "c": 1.0,
             "rust": 1.5924,
             "zig": 1.3954,
@@ -6706,14 +6706,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "glob_match",
           "variant": "optimized",
           "ns": {
-            "dew": 37329042,
+            "dew": 3270116,
             "c": 14494895,
             "rust": 10694291,
             "zig": 11881823,
             "goose": 14287389
           },
           "ratios": {
-            "dew": 2.5753,
+            "dew": 0.2256,
             "c": 1.0,
             "rust": 0.7378,
             "zig": 0.8197,
@@ -6724,14 +6724,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "ip_cidr_match",
           "variant": "idiomatic",
           "ns": {
-            "dew": 37007283,
+            "dew": 31850776,
             "c": 22472862,
             "rust": 24360163,
             "zig": 23553141,
             "goose": 45610741
           },
           "ratios": {
-            "dew": 1.6468,
+            "dew": 1.4173,
             "c": 1.0,
             "rust": 1.084,
             "zig": 1.0481,
@@ -6742,14 +6742,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "ip_cidr_match",
           "variant": "optimized",
           "ns": {
-            "dew": 3373094,
+            "dew": 3193136,
             "c": 3677350,
             "rust": 3581722,
             "zig": 3416468,
             "goose": 4569624
           },
           "ratios": {
-            "dew": 0.9173,
+            "dew": 0.8683,
             "c": 1.0,
             "rust": 0.974,
             "zig": 0.9291,
@@ -6759,21 +6759,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.4428,
+          "dew": 0.8381,
           "c": 1.0,
           "rust": 1.0248,
           "zig": 0.9969,
           "goose": 1.4186
         },
         "idiomatic": {
-          "dew": 1.6194,
+          "dew": 1.4198,
           "c": 1.0,
           "rust": 1.148,
           "zig": 1.0623,
           "goose": 1.4276
         },
         "optimized": {
-          "dew": 1.2856,
+          "dew": 0.4948,
           "c": 1.0,
           "rust": 0.9149,
           "zig": 0.9355,
@@ -6781,14 +6781,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 640.0,
+        "dew": 427.0,
         "c": 29.7,
         "rust": 1775.8,
         "zig": 623.4,
         "goose": 874.8
       },
       "binKiB": {
-        "dew": 423.8,
+        "dew": 252.3,
         "c": 1675.4,
         "rust": 2791.3,
         "zig": 1437.2,
@@ -6803,14 +6803,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "convex_hull",
           "variant": "idiomatic",
           "ns": {
-            "dew": 17076726,
+            "dew": 12452956,
             "c": 11013550,
             "rust": 11306807,
             "zig": 24725923,
             "goose": 48771328
           },
           "ratios": {
-            "dew": 1.5505,
+            "dew": 1.1307,
             "c": 1.0,
             "rust": 1.0266,
             "zig": 2.245,
@@ -6821,14 +6821,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "convex_hull",
           "variant": "optimized",
           "ns": {
-            "dew": 3034959,
+            "dew": 1521469,
             "c": 2265895,
             "rust": 2303021,
             "zig": 2657722,
             "goose": 3841021
           },
           "ratios": {
-            "dew": 1.3394,
+            "dew": 0.6715,
             "c": 1.0,
             "rust": 1.0164,
             "zig": 1.1729,
@@ -6839,14 +6839,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "aabb_broadphase",
           "variant": "idiomatic",
           "ns": {
-            "dew": 13981641,
+            "dew": 12187201,
             "c": 11216056,
             "rust": 12076828,
             "zig": 10086275,
             "goose": 23909901
           },
           "ratios": {
-            "dew": 1.2466,
+            "dew": 1.0866,
             "c": 1.0,
             "rust": 1.0767,
             "zig": 0.8993,
@@ -6857,14 +6857,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "aabb_broadphase",
           "variant": "optimized",
           "ns": {
-            "dew": 556129,
+            "dew": 254412,
             "c": 435308,
             "rust": 310036,
             "zig": 402635,
             "goose": 519743
           },
           "ratios": {
-            "dew": 1.2776,
+            "dew": 0.5844,
             "c": 1.0,
             "rust": 0.7122,
             "zig": 0.9249,
@@ -6875,14 +6875,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "kdtree_nn",
           "variant": "idiomatic",
           "ns": {
-            "dew": 772779821,
+            "dew": 603698925,
             "c": 281215653,
             "rust": 302002719,
             "zig": 272841924,
             "goose": 435363095
           },
           "ratios": {
-            "dew": 2.748,
+            "dew": 2.1467,
             "c": 1.0,
             "rust": 1.0739,
             "zig": 0.9702,
@@ -6893,14 +6893,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "kdtree_nn",
           "variant": "optimized",
           "ns": {
-            "dew": 12523099,
+            "dew": 4632951,
             "c": 7441952,
             "rust": 8255974,
             "zig": 7385201,
             "goose": 10659790
           },
           "ratios": {
-            "dew": 1.6828,
+            "dew": 0.6225,
             "c": 1.0,
             "rust": 1.1094,
             "zig": 0.9924,
@@ -6911,14 +6911,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "triangle_raster",
           "variant": "idiomatic",
           "ns": {
-            "dew": 44839252,
+            "dew": 17559037,
             "c": 11237056,
             "rust": 12721846,
             "zig": 12149081,
             "goose": 18964516
           },
           "ratios": {
-            "dew": 3.9903,
+            "dew": 1.5626,
             "c": 1.0,
             "rust": 1.1321,
             "zig": 1.0812,
@@ -6929,14 +6929,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "triangle_raster",
           "variant": "optimized",
           "ns": {
-            "dew": 16010696,
+            "dew": 7892629,
             "c": 11295058,
             "rust": 12716346,
             "zig": 27728505,
             "goose": 36044731
           },
           "ratios": {
-            "dew": 1.4175,
+            "dew": 0.6988,
             "c": 1.0,
             "rust": 1.1258,
             "zig": 2.4549,
@@ -6946,21 +6946,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.7464,
+          "dew": 0.957,
           "c": 1.0,
           "rust": 1.0247,
           "zig": 1.2402,
           "goose": 1.9715
         },
         "idiomatic": {
-          "dew": 2.1456,
+          "dew": 1.4248,
           "c": 1.0,
           "rust": 1.0767,
           "zig": 1.2063,
           "goose": 2.2285
         },
         "optimized": {
-          "dew": 1.4214,
+          "dew": 0.6428,
           "c": 1.0,
           "rust": 0.9751,
           "zig": 1.275,
@@ -6968,14 +6968,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 672.0,
+        "dew": 461.2,
         "c": 28.6,
         "rust": 1721.4,
         "zig": 8999.7,
         "goose": 672.7
       },
       "binKiB": {
-        "dew": 545.4,
+        "dew": 319.8,
         "c": 1677.2,
         "rust": 2783.0,
         "zig": 5435.8,
@@ -6990,14 +6990,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "bigint_mul",
           "variant": "idiomatic",
           "ns": {
-            "dew": 19882305,
+            "dew": 12768693,
             "c": 9956021,
             "rust": 11406810,
             "zig": 9948521,
             "goose": 33839420
           },
           "ratios": {
-            "dew": 1.997,
+            "dew": 1.2825,
             "c": 1.0,
             "rust": 1.1457,
             "zig": 0.9992,
@@ -7008,14 +7008,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "bigint_mul",
           "variant": "optimized",
           "ns": {
-            "dew": 11141561,
+            "dew": 4240064,
             "c": 5272143,
             "rust": 4832798,
             "zig": 5285143,
             "goose": 37212012
           },
           "ratios": {
-            "dew": 2.1133,
+            "dew": 0.8042,
             "c": 1.0,
             "rust": 0.9167,
             "zig": 1.0025,
@@ -7026,14 +7026,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "game_of_life",
           "variant": "idiomatic",
           "ns": {
-            "dew": 195470456,
+            "dew": 108113750,
             "c": 120215268,
             "rust": 161313887,
             "zig": 104985355,
             "goose": 108057438
           },
           "ratios": {
-            "dew": 1.626,
+            "dew": 0.8993,
             "c": 1.0,
             "rust": 1.3419,
             "zig": 0.8733,
@@ -7044,14 +7044,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "game_of_life",
           "variant": "optimized",
           "ns": {
-            "dew": 5263022,
+            "dew": 2500012,
             "c": 2421107,
             "rust": 1934481,
             "zig": 2421566,
             "goose": 4223864
           },
           "ratios": {
-            "dew": 2.1738,
+            "dew": 1.0326,
             "c": 1.0,
             "rust": 0.799,
             "zig": 1.0002,
@@ -7062,14 +7062,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sparse_spmv",
           "variant": "idiomatic",
           "ns": {
-            "dew": 145075050,
+            "dew": 138503426,
             "c": 109508727,
             "rust": 140546572,
             "zig": 127328212,
             "goose": 355677171
           },
           "ratios": {
-            "dew": 1.3248,
+            "dew": 1.2648,
             "c": 1.0,
             "rust": 1.2834,
             "zig": 1.1627,
@@ -7080,14 +7080,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "sparse_spmv",
           "variant": "optimized",
           "ns": {
-            "dew": 49120871,
+            "dew": 8178364,
             "c": 34608440,
             "rust": 140634825,
             "zig": 33245405,
             "goose": 120294271
           },
           "ratios": {
-            "dew": 1.4193,
+            "dew": 0.2363,
             "c": 1.0,
             "rust": 4.0636,
             "zig": 0.9606,
@@ -7098,14 +7098,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "bloom_filter",
           "variant": "idiomatic",
           "ns": {
-            "dew": 12147089,
+            "dew": 9668181,
             "c": 6911187,
             "rust": 6662181,
             "zig": 6669306,
             "goose": 14155385
           },
           "ratios": {
-            "dew": 1.7576,
+            "dew": 1.3989,
             "c": 1.0,
             "rust": 0.964,
             "zig": 0.965,
@@ -7116,14 +7116,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
           "name": "bloom_filter",
           "variant": "optimized",
           "ns": {
-            "dew": 11016558,
+            "dew": 7158443,
             "c": 5549526,
             "rust": 4356368,
             "zig": 5327020,
             "goose": 21751091
           },
           "ratios": {
-            "dew": 1.9851,
+            "dew": 1.2899,
             "c": 1.0,
             "rust": 0.785,
             "zig": 0.9599,
@@ -7133,21 +7133,21 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
       ],
       "geomean": {
         "all": {
-          "dew": 1.7735,
+          "dew": 0.9208,
           "c": 1.0,
           "rust": 1.205,
           "zig": 0.9876,
           "goose": 2.7643
         },
         "idiomatic": {
-          "dew": 1.6582,
+          "dew": 1.1952,
           "c": 1.0,
           "rust": 1.1744,
           "zig": 0.9947,
           "goose": 2.1233
         },
         "optimized": {
-          "dew": 1.8968,
+          "dew": 0.7093,
           "c": 1.0,
           "rust": 1.2363,
           "zig": 0.9806,
@@ -7155,14 +7155,14 @@ export const BENCHMARKS_RISCV64: BenchmarkDataset = {
         }
       },
       "buildMs": {
-        "dew": 623.7,
+        "dew": 447.6,
         "c": 29.1,
         "rust": 1712.2,
         "zig": 612.3,
         "goose": 435.0
       },
       "binKiB": {
-        "dew": 399.9,
+        "dew": 225.0,
         "c": 1693.9,
         "rust": 2767.6,
         "zig": 1431.5,
