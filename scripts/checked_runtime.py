@@ -31,6 +31,8 @@ def add_runtime_selection(parser):
                         help="use the Dew serial runtime compiled by this Dew compiler")
     parser.add_argument("-Dvectors_enabled", dest="vectors_enabled", default="true",
                         choices=("true", "false"), help="select SIMD in the Dew runtime byte scanner (default: true)")
+    parser.add_argument("--bench-stats", dest="bench_stats", action="store_true",
+                        help="enable opt-in runtime allocation/mmap counters for benchmark probing")
     parser.add_argument("--runtime-target", default=None,
                         help="override target passed when compiling the Dew checked runtime (e.g. x86_64-fp16)")
 
@@ -114,6 +116,8 @@ def compile_checked(args, work, target, host, *, wasi=False, wasi_sockets=False,
     options = [f"-Dtarget={target}", f"-Dvectors_enabled={args.vectors_enabled}"]
     if host == "linux" and getattr(args, "compiler_host", False):
         options.append("-Dcompiler_host=true")
+    if getattr(args, "bench_stats", False):
+        options.append("-Dbench_stats=true")
     if host != "wasm":
         options.append(f"-Dos={host}")
     if host == "linux" and (host_libc or host_tls):
