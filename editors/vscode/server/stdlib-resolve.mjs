@@ -1,6 +1,14 @@
 // Stdlib manifest (`dew.json` "stdlib") and automatic symbol-based stdlib resolution
-// for the Dewdrop VS Code LSP server. Mirrors scripts/stdlib_resolve.py and
-// tooling/cli/stdlib_resolve.dew using stdlib/manifest.json as single source of truth.
+// for the Dewdrop VS Code LSP server.
+//
+// Single-source-of-truth architecture:
+//   - When the Wasm language-service engine (`dew-language.wasm`, compiled directly
+//     from `tooling/common/stdlib_scan.dew`) is registered via `setStdlibScannerEngine`
+//     or passed via `{ engine }`, `scanDewSource` invokes `engine.scan_stdlib_source`
+//     so the LSP and native `build/dew` execute the exact same Dew scanner.
+//   - When invoked standalone without a Wasm engine, `scanDewSourceJs` runs the
+//     canonical rule-driven JS fallback loaded from `tooling/common/stdlib_resolver_rules.json`
+//     (with an embedded mirror for self-contained VSIX/release bundles).
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,26 +17,117 @@ import { fileURLToPath } from 'node:url';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 
-const KEYWORDS = new Set([
-  'as', 'bench', 'break', 'const', 'continue', 'else', 'enum', 'extern',
-  'false', 'fn', 'for', 'freestanding', 'guard', 'if', 'in', 'join', 'let',
-  'match', 'null', 'opaque', 'panic', 'pub', 'recursive', 'return', 'spawn',
-  'static', 'struct', 'test', 'true', 'type', 'unsafe', 'var', 'while',
-]);
+// Embedded mirror of `tooling/common/stdlib_resolver_rules.json` for VSIX/release
+// environments where `tooling/common/` is not bundled alongside the server.
+// Verified identical to the JSON file by `scripts/check_stdlib_auto_resolve.py`.
+export const EMBEDDED_RESOLVER_RULES = {
+  schema: 'dew-stdlib-resolver-rules-v1',
+  keywords: [
+    'as', 'bench', 'break', 'const', 'continue', 'else', 'enum', 'export',
+    'extern', 'false', 'fn', 'for', 'freestanding', 'guard', 'if', 'in',
+    'join', 'let', 'match', 'mut', 'null', 'opaque', 'panic', 'pub',
+    'recursive', 'return', 'spawn', 'static', 'struct', 'test', 'true',
+    'type', 'unsafe', 'var', 'while',
+  ],
+  prelude: [
+    'Array', 'Bool', 'Err', 'F16', 'F16x8', 'F32', 'F32x4', 'F64', 'F64x2',
+    'F64x4', 'I8', 'I8x16', 'I16', 'I16x8', 'I32', 'I32x4', 'I32x8', 'I64',
+    'I64x2', 'ISize', 'None', 'Ok', 'Option', 'Ref', 'Result', 'Some',
+    'String', 'U8', 'U8x16', 'U8x32', 'U16', 'U16x8', 'U32', 'U32x4',
+    'U32x8', 'U64', 'U64x2', 'U64x4', 'USize', 'Unit', 'V128',
+  ],
+  decl_modifiers: ['pub', 'opaque', 'recursive', 'unsafe', 'extern', 'export'],
+  decl_kinds: ['fn', 'struct', 'enum', 'type', 'const', 'static'],
+  local_intros: ['let', 'var', 'for'],
+  binding_prev: ['let', 'var', 'mut', 'fn', 'struct', 'enum', 'type', 'const', 'static'],
+  builtin_ns_names: [
+    '',
+    'U8', 'I8', 'U16', 'I16', 'U32', 'I32', 'U64', 'I64',
+    'USize', 'ISize', 'F32', 'F64', 'Bool', 'Unit', 'String',
+    'V128', 'I8x16', 'U8x16', 'I16x8', 'U16x8', 'I32x4', 'U32x4',
+    'I64x2', 'U64x2', 'F16x8', 'F32x4', 'F64x2', 'U8x32', 'I32x8',
+    'U32x8', 'U64x4', 'F64x4',
+  ],
+  canon_builtin_types: {
+    u8: 'U8',
+    i8: 'I8',
+    u16: 'U16',
+    i16: 'I16',
+    u32: 'U32',
+    i32: 'I32',
+    u64: 'U64',
+    i64: 'I64',
+    usize: 'USize',
+    Usize: 'USize',
+    isize: 'ISize',
+    Isize: 'ISize',
+    f32: 'F32',
+    f64: 'F64',
+    bool: 'Bool',
+    string: 'String',
+    v128: 'V128',
+    i8x16: 'I8x16',
+    u8x16: 'U8x16',
+    i16x8: 'I16x8',
+    u16x8: 'U16x8',
+    i32x4: 'I32x4',
+    u32x4: 'U32x4',
+    i64x2: 'I64x2',
+    u64x2: 'U64x2',
+    f16x8: 'F16x8',
+    f32x4: 'F32x4',
+    f64x2: 'F64x2',
+    u8x32: 'U8x32',
+    i32x8: 'I32x8',
+    u32x8: 'U32x8',
+    u64x4: 'U64x4',
+    f64x4: 'F64x4',
+  },
+};
 
-const PRELUDE = new Set([
-  'Array', 'Bool', 'Err', 'F16', 'F32', 'F64', 'I8', 'I16', 'I32', 'I64',
-  'ISize', 'None', 'Ok', 'Option', 'Ref', 'Result', 'Some', 'String',
-  'U8', 'U16', 'U32', 'U64', 'USize', 'Unit',
-]);
+function loadCanonicalResolverRules() {
+  const candidates = [
+    path.resolve(SERVER_DIR, '../../../tooling/common/stdlib_resolver_rules.json'),
+    path.resolve(SERVER_DIR, '../tooling/common/stdlib_resolver_rules.json'),
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand)) {
+        const parsed = JSON.parse(fs.readFileSync(cand, 'utf8'));
+        if (parsed && parsed.schema === 'dew-stdlib-resolver-rules-v1') {
+          return parsed;
+        }
+      }
+    } catch {
+      // fall through to embedded mirror
+    }
+  }
+  return EMBEDDED_RESOLVER_RULES;
+}
 
-const DECL_MODIFIERS = new Set(['pub', 'opaque', 'recursive', 'unsafe', 'extern']);
-const DECL_KINDS = new Set(['fn', 'struct', 'enum', 'type', 'const', 'static']);
-const BINDING_PREV = new Set(['let', 'var', 'fn', 'struct', 'enum', 'type', 'const', 'static']);
+const RULES = loadCanonicalResolverRules();
+const KEYWORDS = new Set(RULES.keywords);
+const PRELUDE = new Set(RULES.prelude);
+const DECL_MODIFIERS = new Set(RULES.decl_modifiers);
+const DECL_KINDS = new Set(RULES.decl_kinds);
+const LOCAL_INTROS = new Set(RULES.local_intros);
+const BINDING_PREV = new Set(RULES.binding_prev);
+const BUILTIN_NS_NAMES = RULES.builtin_ns_names;
+const CANON_BUILTIN_TYPES = new Map(Object.entries(RULES.canon_builtin_types));
+
 const MOD_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const TOKEN_RE = /[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|->|\S/g;
+const TOKEN_RE = /[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|>>|->|\S/g;
 
 const manifestCache = new Map();
+let activeScannerEngine = null;
+
+export function setStdlibScannerEngine(engine) {
+  activeScannerEngine = engine && typeof engine.scan_stdlib_source === 'function' ? engine : null;
+}
+
+export function getStdlibScannerEngine() {
+  return activeScannerEngine;
+}
 
 function realPathSafe(p) {
   try {
@@ -175,6 +274,43 @@ export function resolveStdlibModuleClosure(fsPath) {
   return out;
 }
 
+// Canonical Dew Wasm scanner adapter (executes `tooling/common/stdlib_scan.dew`).
+export function scanDewSourceWasm(text, engine = activeScannerEngine) {
+  if (!engine || typeof engine.scan_stdlib_source !== 'function') {
+    throw new Error('scanDewSourceWasm requires a dew-language engine exposing scan_stdlib_source');
+  }
+  const words = engine.scan_stdlib_source(text);
+  const buf = Buffer.from(text, 'utf8');
+  const flags = (words[0] || 0) >>> 0;
+  const declCount = (words[1] || 0) >>> 0;
+  const refCount = (words[2] || 0) >>> 0;
+  const decls = new Set();
+  const refs = new Set();
+  const decode = (base, target) => {
+    const nsHead = words[base] >>> 0;
+    const nsEnd = words[base + 1] >>> 0;
+    const nameS = words[base + 2] >>> 0;
+    const nameE = words[base + 3] >>> 0;
+    const name = buf.subarray(nameS, nameE).toString('utf8');
+    if (nsEnd !== 0) {
+      const typeName = (nsHead & 0x80000000) !== 0
+        ? (BUILTIN_NS_NAMES[nsHead & 0x7fffffff] || '')
+        : buf.subarray(nsHead, nsEnd).toString('utf8');
+      target.add(`${typeName}::${name}`);
+    } else if (name) {
+      target.add(name);
+    }
+  };
+  let off = 3;
+  for (let i = 0; i < declCount; i += 1, off += 4) {
+    decode(off, decls);
+  }
+  for (let i = 0; i < refCount; i += 1, off += 4) {
+    decode(off, refs);
+  }
+  return { decls, refs, isFreestanding: (flags & 1) !== 0 };
+}
+
 function stripCommentsAndLiterals(text) {
   const out = [];
   let i = 0;
@@ -224,13 +360,6 @@ function stripCommentsAndLiterals(text) {
   return out.join('');
 }
 
-const CANON_BUILTIN_TYPES = new Map([
-  ['u8', 'U8'], ['i8', 'I8'], ['u16', 'U16'], ['i16', 'I16'],
-  ['u32', 'U32'], ['i32', 'I32'], ['u64', 'U64'], ['i64', 'I64'],
-  ['usize', 'USize'], ['isize', 'ISize'],
-  ['f32', 'F32'], ['f64', 'F64'], ['bool', 'Bool'], ['string', 'String'],
-]);
-
 function canonNsType(tok) {
   return CANON_BUILTIN_TYPES.get(tok) || tok;
 }
@@ -241,7 +370,43 @@ function isIdent(tok) {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
 }
 
-export function scanDewSource(text) {
+function isPreludeOrBuiltin(tok) {
+  return PRELUDE.has(tok) || CANON_BUILTIN_TYPES.has(tok);
+}
+
+function skipGenericAngles(tokens, ltIdx) {
+  let depth = 1;
+  let k = ltIdx + 1;
+  const n = tokens.length;
+  while (k < n && depth > 0) {
+    const t = tokens[k];
+    if (t === '<') depth += 1;
+    else if (t === '>') depth -= 1;
+    else if (t === '>>') depth = depth >= 2 ? depth - 2 : 0;
+    else if (t === '{' || t === '}' || t === ';') return n;
+    k += 1;
+  }
+  return depth === 0 ? k : n;
+}
+
+function emitDeclAt(tokens, kindIdx, decls) {
+  const n = tokens.length;
+  const kind = tokens[kindIdx];
+  if (kindIdx + 1 >= n || !isIdent(tokens[kindIdx + 1])) return kindIdx + 1;
+  if (kind === 'static' && tokens[kindIdx + 1] === 'mut' && kindIdx + 2 < n && isIdent(tokens[kindIdx + 2])) {
+    decls.add(tokens[kindIdx + 2]);
+    return kindIdx + 3;
+  }
+  if (kind === 'fn' && kindIdx + 3 < n && tokens[kindIdx + 2] === '::' && isIdent(tokens[kindIdx + 3])) {
+    decls.add(`${canonNsType(tokens[kindIdx + 1])}::${tokens[kindIdx + 3]}`);
+    return kindIdx + 4;
+  }
+  decls.add(tokens[kindIdx + 1]);
+  return kindIdx + 2;
+}
+
+// Standalone JS fallback mirroring `tooling/common/stdlib_scan.dew` identically.
+export function scanDewSourceJs(text) {
   const clean = stripCommentsAndLiterals(text);
   const tokens = clean.match(TOKEN_RE) || [];
   const n = tokens.length;
@@ -287,38 +452,20 @@ export function scanDewSource(text) {
           i = k + 1;
           continue;
         }
-        if (k + 1 < n && (tokens[k] === 'fn' || tokens[k] === 'static') && isIdent(tokens[k + 1])) {
-          if (tokens[k] === 'fn' && k + 3 < n && tokens[k + 2] === '::' && isIdent(tokens[k + 3])) {
-            decls.add(`${tokens[k + 1]}::${tokens[k + 3]}`);
-            i = k + 4;
-          } else {
-            decls.add(tokens[k + 1]);
-            i = k + 2;
-          }
+        if (k < n && (tokens[k] === 'fn' || tokens[k] === 'static')) {
+          i = emitDeclAt(tokens, k, decls);
           continue;
         }
       }
       if (DECL_MODIFIERS.has(tok)) {
         let j = i + 1;
         while (j < n && DECL_MODIFIERS.has(tokens[j])) j += 1;
-        if (j + 1 < n && DECL_KINDS.has(tokens[j]) && isIdent(tokens[j + 1])) {
-          if (tokens[j] === 'fn' && j + 3 < n && tokens[j + 2] === '::' && isIdent(tokens[j + 3])) {
-            decls.add(`${canonNsType(tokens[j + 1])}::${tokens[j + 3]}`);
-            i = j + 4;
-          } else {
-            decls.add(tokens[j + 1]);
-            i = j + 2;
-          }
+        if (j < n && DECL_KINDS.has(tokens[j])) {
+          i = emitDeclAt(tokens, j, decls);
           continue;
         }
-      } else if (DECL_KINDS.has(tok) && i + 1 < n && isIdent(tokens[i + 1])) {
-        if (tok === 'fn' && i + 3 < n && tokens[i + 2] === '::' && isIdent(tokens[i + 3])) {
-          decls.add(`${canonNsType(tokens[i + 1])}::${tokens[i + 3]}`);
-          i += 4;
-        } else {
-          decls.add(tokens[i + 1]);
-          i += 2;
-        }
+      } else if (DECL_KINDS.has(tok)) {
+        i = emitDeclAt(tokens, i, decls);
         continue;
       }
     }
@@ -357,21 +504,37 @@ export function scanDewSource(text) {
       fnLocals.clear();
     }
     const prev = idx > 0 ? tokens[idx - 1] : '';
+    const prev2 = idx > 1 ? tokens[idx - 2] : '';
     const next = idx + 1 < n ? tokens[idx + 1] : '';
-    if (prev === 'let' || prev === 'var' || (depth === 0 && next === ':')) {
-      if (!KEYWORDS.has(tok) && !PRELUDE.has(tok)) fnLocals.add(tok);
+    const prevIsLocal = LOCAL_INTROS.has(prev) || (prev === 'mut' && prev2 === 'let');
+    if (prevIsLocal || (depth === 0 && next === ':')) {
+      if (!KEYWORDS.has(tok) && !isPreludeOrBuiltin(tok)) fnLocals.add(tok);
       continue;
     }
     if (prev === '.' || prev === '#' || prev === '::' || BINDING_PREV.has(prev)) continue;
-    if (next === '::' && idx + 2 < n && isIdent(tokens[idx + 2])) {
-      refs.add(`${canonNsType(tok)}::${tokens[idx + 2]}`);
+    if (next === '::' && idx + 2 < n) {
+      if (isIdent(tokens[idx + 2])) {
+        refs.add(`${canonNsType(tok)}::${tokens[idx + 2]}`);
+      } else if (tokens[idx + 2] === '<') {
+        const afterGt = skipGenericAngles(tokens, idx + 2);
+        if (afterGt + 1 < n && tokens[afterGt] === '::' && isIdent(tokens[afterGt + 1])) {
+          refs.add(`${canonNsType(tok)}::${tokens[afterGt + 1]}`);
+        }
+      }
     }
-    if (KEYWORDS.has(tok) || PRELUDE.has(tok)) continue;
+    if (KEYWORDS.has(tok) || isPreludeOrBuiltin(tok)) continue;
     if (next === ':') continue;
     if (fnLocals.has(tok) && next !== '(') continue;
     refs.add(tok);
   }
   return { decls, refs, isFreestanding };
+}
+
+export function scanDewSource(text, engine = activeScannerEngine) {
+  if (engine && typeof engine.scan_stdlib_source === 'function') {
+    return scanDewSourceWasm(text, engine);
+  }
+  return scanDewSourceJs(text);
 }
 
 function nearestDewJson(startDir) {
@@ -434,13 +597,23 @@ function explicitStdlibStem(fsPath, stdlibDir, modules) {
  * Resolve additional stdlib/*.dew file paths for a list of project files.
  * `files` is an array of `{ fsPath: string|null, text: string }`.
  */
-export function resolveStdlibFiles(files, { targetFsPath = null, workspaceDir = null, warn = null } = {}) {
+export function resolveStdlibFiles(
+  files,
+  {
+    targetFsPath = null,
+    workspaceDir = null,
+    warn = null,
+    engine = activeScannerEngine,
+    autoStdlib = true,
+    stdlibDir: explicitStdlibDir = null,
+  } = {},
+) {
   if (!files || files.length === 0) return [];
   const hintDirs = [];
   if (targetFsPath) hintDirs.push(path.dirname(targetFsPath));
   if (workspaceDir) hintDirs.push(workspaceDir);
 
-  const stdlibDir = findStdlibDir(hintDirs);
+  const stdlibDir = explicitStdlibDir ? realPathSafe(explicitStdlibDir) : findStdlibDir(hintDirs);
   if (!stdlibDir) return [];
   const manifest = loadStdlibManifest(stdlibDir);
   if (!manifest) return [];
@@ -490,7 +663,7 @@ export function resolveStdlibFiles(files, { targetFsPath = null, workspaceDir = 
   }
 
   // 2. Automatic symbol-based stdlib resolution
-  if (userFiles.length > 0) {
+  if (autoStdlib && userFiles.length > 0) {
     const occupiedDecls = new Set();
     for (const m of selected) {
       const minfo = modules[m];
@@ -500,7 +673,7 @@ export function resolveStdlibFiles(files, { targetFsPath = null, workspaceDir = 
     let anyFreestanding = false;
     for (const f of userFiles) {
       if (!f.text) continue;
-      const { decls, refs, isFreestanding } = scanDewSource(f.text);
+      const { decls, refs, isFreestanding } = scanDewSource(f.text, engine);
       for (const d of decls) occupiedDecls.add(d);
       for (const r of refs) userRefs.add(r);
       if (isFreestanding) anyFreestanding = true;

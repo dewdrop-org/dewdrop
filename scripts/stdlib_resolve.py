@@ -1,4 +1,9 @@
-"""Stdlib manifest and automatic symbol-based resolution for the Dew Python CLI."""
+"""Stdlib manifest and automatic symbol-based resolution for the Dew Python CLI.
+
+Reads canonical lexical/namespace rules from `tooling/common/stdlib_resolver_rules.json`
+(falling back to the verified embedded mirror when run outside a full checkout) and
+mirrors the canonical Dew scanner `tooling/common/stdlib_scan.dew`.
+"""
 
 from __future__ import annotations
 
@@ -9,25 +14,74 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 
-_KEYWORDS = frozenset({
-    "as", "bench", "break", "const", "continue", "else", "enum", "extern",
-    "false", "fn", "for", "freestanding", "guard", "if", "in", "join", "let",
-    "match", "null", "opaque", "panic", "pub", "recursive", "return", "spawn",
-    "static", "struct", "test", "true", "type", "unsafe", "var", "while",
-})
+# Embedded mirror of `tooling/common/stdlib_resolver_rules.json` for stripped release
+# archives where `tooling/common/` is not shipped alongside `scripts/`.
+# Verified identical to the JSON file by `scripts/check_stdlib_auto_resolve.py`.
+EMBEDDED_RESOLVER_RULES: dict = {
+    "schema": "dew-stdlib-resolver-rules-v1",
+    "keywords": [
+        "as", "bench", "break", "const", "continue", "else", "enum", "export",
+        "extern", "false", "fn", "for", "freestanding", "guard", "if", "in",
+        "join", "let", "match", "mut", "null", "opaque", "panic", "pub",
+        "recursive", "return", "spawn", "static", "struct", "test", "true",
+        "type", "unsafe", "var", "while",
+    ],
+    "prelude": [
+        "Array", "Bool", "Err", "F16", "F16x8", "F32", "F32x4", "F64", "F64x2",
+        "F64x4", "I8", "I8x16", "I16", "I16x8", "I32", "I32x4", "I32x8", "I64",
+        "I64x2", "ISize", "None", "Ok", "Option", "Ref", "Result", "Some",
+        "String", "U8", "U8x16", "U8x32", "U16", "U16x8", "U32", "U32x4",
+        "U32x8", "U64", "U64x2", "U64x4", "USize", "Unit", "V128",
+    ],
+    "decl_modifiers": ["pub", "opaque", "recursive", "unsafe", "extern", "export"],
+    "decl_kinds": ["fn", "struct", "enum", "type", "const", "static"],
+    "local_intros": ["let", "var", "for"],
+    "binding_prev": ["let", "var", "mut", "fn", "struct", "enum", "type", "const", "static"],
+    "builtin_ns_names": [
+        "",
+        "U8", "I8", "U16", "I16", "U32", "I32", "U64", "I64",
+        "USize", "ISize", "F32", "F64", "Bool", "Unit", "String",
+        "V128", "I8x16", "U8x16", "I16x8", "U16x8", "I32x4", "U32x4",
+        "I64x2", "U64x2", "F16x8", "F32x4", "F64x2", "U8x32", "I32x8",
+        "U32x8", "U64x4", "F64x4",
+    ],
+    "canon_builtin_types": {
+        "u8": "U8", "i8": "I8", "u16": "U16", "i16": "I16",
+        "u32": "U32", "i32": "I32", "u64": "U64", "i64": "I64",
+        "usize": "USize", "Usize": "USize", "isize": "ISize", "Isize": "ISize",
+        "f32": "F32", "f64": "F64", "bool": "Bool", "string": "String",
+        "v128": "V128", "i8x16": "I8x16", "u8x16": "U8x16", "i16x8": "I16x8",
+        "u16x8": "U16x8", "i32x4": "I32x4", "u32x4": "U32x4", "i64x2": "I64x2",
+        "u64x2": "U64x2", "f16x8": "F16x8", "f32x4": "F32x4", "f64x2": "F64x2",
+        "u8x32": "U8x32", "i32x8": "I32x8", "u32x8": "U32x8", "u64x4": "U64x4",
+        "f64x4": "F64x4",
+    },
+}
 
-_PRELUDE = frozenset({
-    "Array", "Bool", "Err", "F16", "F32", "F64", "I8", "I16", "I32", "I64",
-    "ISize", "None", "Ok", "Option", "Ref", "Result", "Some", "String",
-    "U8", "U16", "U32", "U64", "USize", "Unit",
-})
 
-_DECL_MODIFIERS = frozenset({"pub", "opaque", "recursive", "unsafe", "extern"})
-_DECL_KINDS = frozenset({"fn", "struct", "enum", "type", "const", "static"})
-_BINDING_PREV = frozenset({"let", "var", "fn", "struct", "enum", "type", "const", "static"})
+def load_resolver_rules() -> dict:
+    rules_path = ROOT / "tooling" / "common" / "stdlib_resolver_rules.json"
+    if rules_path.is_file():
+        try:
+            data = json.loads(rules_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema") == "dew-stdlib-resolver-rules-v1":
+                return data
+        except (OSError, ValueError):
+            pass
+    return EMBEDDED_RESOLVER_RULES
+
+
+_RULES = load_resolver_rules()
+_KEYWORDS = frozenset(_RULES["keywords"])
+_PRELUDE = frozenset(_RULES["prelude"])
+_DECL_MODIFIERS = frozenset(_RULES["decl_modifiers"])
+_DECL_KINDS = frozenset(_RULES["decl_kinds"])
+_LOCAL_INTROS = frozenset(_RULES["local_intros"])
+_BINDING_PREV = frozenset(_RULES["binding_prev"])
+_CANON_BUILTIN_TYPES: dict[str, str] = dict(_RULES["canon_builtin_types"])
 
 _MOD_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|->|\S")
+_TOKEN_RE = re.compile(r"[0-9][0-9A-Za-z_]*(?:\.[0-9][0-9A-Za-z_]*)?|[A-Za-z_][A-Za-z0-9_]*|::|>>|->|\S")
 
 
 def _is_valid_mod_name(name: str) -> bool:
@@ -145,20 +199,49 @@ def _strip_comments_and_literals(text: str) -> str:
     return "".join(out)
 
 
-_CANON_BUILTIN_TYPES = {
-    "u8": "U8", "i8": "I8", "u16": "U16", "i16": "I16",
-    "u32": "U32", "i32": "I32", "u64": "U64", "i64": "I64",
-    "usize": "USize", "isize": "ISize",
-    "f32": "F32", "f64": "F64", "bool": "Bool", "string": "String",
-}
-
-
 def _canon_ns_type(tok: str) -> str:
     return _CANON_BUILTIN_TYPES.get(tok, tok)
 
 
 def _is_ident(tok: str) -> bool:
     return bool(tok) and (tok[0].isalpha() or tok[0] == "_")
+
+
+def _is_prelude_or_builtin(tok: str) -> bool:
+    return tok in _PRELUDE or tok in _CANON_BUILTIN_TYPES
+
+
+def _skip_generic_angles(tokens: list[str], lt_idx: int) -> int:
+    depth = 1
+    k = lt_idx + 1
+    n = len(tokens)
+    while k < n and depth > 0:
+        t = tokens[k]
+        if t == "<":
+            depth += 1
+        elif t == ">":
+            depth -= 1
+        elif t == ">>":
+            depth = depth - 2 if depth >= 2 else 0
+        elif t in ("{", "}", ";"):
+            return n
+        k += 1
+    return k if depth == 0 else n
+
+
+def _emit_decl_at(tokens: list[str], kind_idx: int, decls: set[str]) -> int:
+    n = len(tokens)
+    kind = tokens[kind_idx]
+    if kind_idx + 1 >= n or not _is_ident(tokens[kind_idx + 1]):
+        return kind_idx + 1
+    if kind == "static" and tokens[kind_idx + 1] == "mut" and kind_idx + 2 < n and _is_ident(tokens[kind_idx + 2]):
+        decls.add(tokens[kind_idx + 2])
+        return kind_idx + 3
+    if kind == "fn" and kind_idx + 3 < n and tokens[kind_idx + 2] == "::" and _is_ident(tokens[kind_idx + 3]):
+        decls.add(f"{_canon_ns_type(tokens[kind_idx + 1])}::{tokens[kind_idx + 3]}")
+        return kind_idx + 4
+    decls.add(tokens[kind_idx + 1])
+    return kind_idx + 2
 
 
 def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
@@ -203,33 +286,18 @@ def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
                     depth += 1
                     i = k + 1
                     continue
-                if k < n and tokens[k] in ("fn", "static") and k + 1 < n and _is_ident(tokens[k + 1]):
-                    if tokens[k] == "fn" and k + 3 < n and tokens[k + 2] == "::" and _is_ident(tokens[k + 3]):
-                        decls.add(f"{tokens[k + 1]}::{tokens[k + 3]}")
-                        i = k + 4
-                    else:
-                        decls.add(tokens[k + 1])
-                        i = k + 2
+                if k < n and tokens[k] in ("fn", "static"):
+                    i = _emit_decl_at(tokens, k, decls)
                     continue
             if tok in _DECL_MODIFIERS:
                 j = i + 1
                 while j < n and tokens[j] in _DECL_MODIFIERS:
                     j += 1
-                if j < n and tokens[j] in _DECL_KINDS and j + 1 < n and _is_ident(tokens[j + 1]):
-                    if tokens[j] == "fn" and j + 3 < n and tokens[j + 2] == "::" and _is_ident(tokens[j + 3]):
-                        decls.add(f"{_canon_ns_type(tokens[j + 1])}::{tokens[j + 3]}")
-                        i = j + 4
-                    else:
-                        decls.add(tokens[j + 1])
-                        i = j + 2
+                if j < n and tokens[j] in _DECL_KINDS:
+                    i = _emit_decl_at(tokens, j, decls)
                     continue
-            elif tok in _DECL_KINDS and i + 1 < n and _is_ident(tokens[i + 1]):
-                if tok == "fn" and i + 3 < n and tokens[i + 2] == "::" and _is_ident(tokens[i + 3]):
-                    decls.add(f"{_canon_ns_type(tokens[i + 1])}::{tokens[i + 3]}")
-                    i += 4
-                else:
-                    decls.add(tokens[i + 1])
-                    i += 2
+            elif tok in _DECL_KINDS:
+                i = _emit_decl_at(tokens, i, decls)
                 continue
         i += 1
 
@@ -268,18 +336,25 @@ def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
         if depth == 0 and tok in ("fn", "test", "bench"):
             fn_locals.clear()
         prev = tokens[idx - 1] if idx > 0 else ""
+        prev2 = tokens[idx - 2] if idx > 1 else ""
         nxt = tokens[idx + 1] if idx + 1 < n else ""
-        if prev in ("let", "var") or (depth == 0 and nxt == ":"):
-            if tok not in _KEYWORDS and tok not in _PRELUDE:
+        prev_is_local = prev in _LOCAL_INTROS or (prev == "mut" and prev2 == "let")
+        if prev_is_local or (depth == 0 and nxt == ":"):
+            if tok not in _KEYWORDS and not _is_prelude_or_builtin(tok):
                 fn_locals.add(tok)
             idx += 1
             continue
         if prev in (".", "#", "::") or prev in _BINDING_PREV:
             idx += 1
             continue
-        if nxt == "::" and idx + 2 < n and _is_ident(tokens[idx + 2]):
-            refs.add(f"{_canon_ns_type(tok)}::{tokens[idx + 2]}")
-        if tok in _KEYWORDS or tok in _PRELUDE:
+        if nxt == "::" and idx + 2 < n:
+            if _is_ident(tokens[idx + 2]):
+                refs.add(f"{_canon_ns_type(tok)}::{tokens[idx + 2]}")
+            elif tokens[idx + 2] == "<":
+                after_gt = _skip_generic_angles(tokens, idx + 2)
+                if after_gt + 1 < n and tokens[after_gt] == "::" and _is_ident(tokens[after_gt + 1]):
+                    refs.add(f"{_canon_ns_type(tok)}::{tokens[after_gt + 1]}")
+        if tok in _KEYWORDS or _is_prelude_or_builtin(tok):
             idx += 1
             continue
         if nxt == ":":
