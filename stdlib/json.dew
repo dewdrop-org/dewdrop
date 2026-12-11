@@ -316,3 +316,286 @@ pub fn json_pretty(input: Ref<Array<U8>>, output: Ref<Array<U8>>, indent_spaces:
     }
     0u32
 }
+
+// ============================================================================
+// Float token extraction (standalone, no dependency on numbers.dew)
+// ============================================================================
+
+fn json_f64_from_u32(n: U32) -> F64 {
+    reinterpret::<F64>(0x4330000000000000u64 | u64_from_u32(n)) - 4503599627370496.0
+}
+
+fn json_f64_from_u64(v: U64) -> F64 {
+    let hi = u32_high(v);
+    let lo = u32_low(v);
+    json_f64_from_u32(hi) * 4294967296.0 + json_f64_from_u32(lo)
+}
+
+fn json_pow10_f64(exp: I32) -> F64 {
+    var e = if exp < 0 { 0 - exp } else { exp };
+    var base = 10.0;
+    var acc = 1.0;
+    while e > 0 {
+        if (e & 1) != 0 { acc = acc * base; }
+        base = base * base;
+        e = e >> 1;
+    }
+    acc
+}
+
+// Extracts an F64 from a JSON_NUMBER token at idx.
+pub fn json_token_as_f64(input: Ref<Array<U8>>, tokens: Ref<Array<U32>>, idx: U32) -> Option<F64> {
+    if json_token_kind(tokens, idx) != JSON_NUMBER { return Option::None; }
+    let s = json_token_start(tokens, idx);
+    let e = json_token_end(tokens, idx);
+    if s >= e || e > input.length { return Option::None; }
+    var i = s;
+    var neg = false;
+    if input[i] == 45u8 { neg = true; i = i + 1u32; }
+    if i >= e { return Option::None; }
+
+    var mant = 0u64;
+    var sig = 0u32;
+    var any = false;
+    var exp10 = 0i32;
+
+    while i < e && input[i] >= 48u8 && input[i] <= 57u8 {
+        any = true;
+        let d = u32_from_u8(input[i] - 48u8);
+        if !(sig == 0u32 && d == 0u32) {
+            if sig < 19u32 {
+                mant = mant * 10u64 + u64_from_u32(d);
+                sig = sig + 1u32;
+            } else {
+                exp10 = exp10 + 1;
+            }
+        }
+        i = i + 1u32;
+    }
+    if i < e && input[i] == 46u8 {
+        i = i + 1u32;
+        while i < e && input[i] >= 48u8 && input[i] <= 57u8 {
+            any = true;
+            let d = u32_from_u8(input[i] - 48u8);
+            if sig == 0u32 && d == 0u32 {
+                exp10 = exp10 - 1;
+            } else if sig < 19u32 {
+                mant = mant * 10u64 + u64_from_u32(d);
+                sig = sig + 1u32;
+                exp10 = exp10 - 1;
+            }
+            i = i + 1u32;
+        }
+    }
+    if !any { return Option::None; }
+    if i < e && (input[i] == 101u8 || input[i] == 69u8) {
+        i = i + 1u32;
+        var exp_neg = false;
+        if i < e && input[i] == 45u8 { exp_neg = true; i = i + 1u32; }
+        else if i < e && input[i] == 43u8 { i = i + 1u32; }
+        if i >= e || input[i] < 48u8 || input[i] > 57u8 { return Option::None; }
+        var ev = 0i32;
+        while i < e && input[i] >= 48u8 && input[i] <= 57u8 {
+            if ev < 10000 { ev = ev * 10 + reinterpret::<I32>(u32_from_u8(input[i] - 48u8)); }
+            i = i + 1u32;
+        }
+        exp10 = if exp_neg { exp10 - ev } else { exp10 + ev };
+    }
+    if i != e { return Option::None; }
+    var res = json_f64_from_u64(mant);
+    if mant != 0u64 {
+        if exp10 > 308 {
+            res = reinterpret::<F64>(0x7ff0000000000000u64);
+        } else if exp10 < -340 {
+            res = 0.0;
+        } else if exp10 > 0 {
+            res = res * json_pow10_f64(exp10);
+        } else if exp10 < 0 {
+            let ne = 0 - exp10;
+            if ne > 300 {
+                res = res / json_pow10_f64(300) / json_pow10_f64(ne - 300);
+            } else {
+                res = res / json_pow10_f64(ne);
+            }
+        }
+    }
+    if neg { res = reinterpret::<F64>(reinterpret::<U64>(res) | 0x8000000000000000u64); }
+    Option::Some(res)
+}
+
+// ============================================================================
+// Streaming zero-DOM JSON Writer (up to 64 nesting levels, single-slot state)
+// ============================================================================
+// Layout of JsonState (Array<U64>, 3 words):
+//   [0]: nesting depth (0..64)
+//   [1]: need_comma bitmask (bit d = 1 if depth d+1 already emitted an element/pair)
+//   [2]: expect_value bitmask (bit d = 1 if depth d+1 just wrote an object key)
+
+type JsonState = Array<U64>;
+
+pub fn json_writer_new() -> JsonState {
+    [0u64, 0u64, 0u64]
+}
+
+fn json_w_before_value(st: Ref<Array<U64>>, out: Ref<Array<U8>>) -> Unit {
+    if st.length < 3u32 { return; }
+    let depth = st[0u32];
+    if depth == 0u64 || depth > 64u64 { return; }
+    let bit = 1u64 << (depth - 1u64);
+    if (st[2u32] & bit) != 0u64 {
+        // Following an object key; ':' was already written.
+        st[2u32] = st[2u32] & (0xffffffffffffffffu64 ^ bit);
+        return;
+    }
+    if (st[1u32] & bit) != 0u64 {
+        out.push(44u8);
+    } else {
+        st[1u32] = st[1u32] | bit;
+    }
+}
+
+fn json_w_push_str_raw(out: Ref<Array<U8>>, text: String) -> Unit {
+    if text == null { return; }
+    var i = 0u32;
+    while i < text.len { out.push(text[i]); i = i + 1u32; }
+}
+
+fn json_w_push_u64_dec(out: Ref<Array<U8>>, val: U64) -> Unit {
+    if val == 0u64 { out.push(48u8); return; }
+    let rev: Array<U8> = [];
+    var n = val;
+    while n > 0u64 {
+        rev.push(u8_from_u32_trunc(48u32 + u32_low(n % 10u64)));
+        n = n / 10u64;
+    }
+    var i = rev.length;
+    while i > 0u32 {
+        i = i - 1u32;
+        out.push(rev[i]);
+    }
+}
+
+pub fn json_write_obj_begin(st: Ref<Array<U64>>, out: Ref<Array<U8>>) -> U32 {
+    json_w_before_value(st, out);
+    out.push(123u8);
+    if st.length >= 3u32 && st[0u32] < 64u64 {
+        let bit = 1u64 << st[0u32];
+        let mask = 0xffffffffffffffffu64 ^ bit;
+        st[1u32] = st[1u32] & mask;
+        st[2u32] = st[2u32] & mask;
+        st[0u32] = st[0u32] + 1u64;
+    }
+    out.length
+}
+
+pub fn json_write_obj_end(st: Ref<Array<U64>>, out: Ref<Array<U8>>) -> U32 {
+    if st.length >= 3u32 && st[0u32] > 0u64 {
+        st[0u32] = st[0u32] - 1u64;
+    }
+    out.push(125u8);
+    out.length
+}
+
+pub fn json_write_arr_begin(st: Ref<Array<U64>>, out: Ref<Array<U8>>) -> U32 {
+    json_w_before_value(st, out);
+    out.push(91u8);
+    if st.length >= 3u32 && st[0u32] < 64u64 {
+        let bit = 1u64 << st[0u32];
+        let mask = 0xffffffffffffffffu64 ^ bit;
+        st[1u32] = st[1u32] & mask;
+        st[2u32] = st[2u32] & mask;
+        st[0u32] = st[0u32] + 1u64;
+    }
+    out.length
+}
+
+pub fn json_write_arr_end(st: Ref<Array<U64>>, out: Ref<Array<U8>>) -> U32 {
+    if st.length >= 3u32 && st[0u32] > 0u64 {
+        st[0u32] = st[0u32] - 1u64;
+    }
+    out.push(93u8);
+    out.length
+}
+
+pub fn json_write_key_bytes(st: Ref<Array<U64>>, out: Ref<Array<U8>>, key: Ref<Array<U8>>) -> Bool {
+    if st.length >= 3u32 && st[0u32] > 0u64 && st[0u32] <= 64u64 {
+        let bit = 1u64 << (st[0u32] - 1u64);
+        if (st[1u32] & bit) != 0u64 {
+            out.push(44u8);
+        } else {
+            st[1u32] = st[1u32] | bit;
+        }
+        st[2u32] = st[2u32] | bit;
+    }
+    if !json_quote(key, out) { return false; }
+    out.push(58u8);
+    true
+}
+
+pub fn json_write_key(st: Ref<Array<U64>>, out: Ref<Array<U8>>, key: String) -> Bool {
+    let kb: Array<U8> = [];
+    json_w_push_str_raw(&kb, key);
+    json_write_key_bytes(st, out, &kb)
+}
+
+pub fn json_write_bytes(st: Ref<Array<U64>>, out: Ref<Array<U8>>, val: Ref<Array<U8>>) -> Bool {
+    json_w_before_value(st, out);
+    json_quote(val, out)
+}
+
+pub fn json_write_str(st: Ref<Array<U64>>, out: Ref<Array<U8>>, val: String) -> Bool {
+    let vb: Array<U8> = [];
+    json_w_push_str_raw(&vb, val);
+    json_write_bytes(st, out, &vb)
+}
+
+pub fn json_write_slice(st: Ref<Array<U64>>, out: Ref<Array<U8>>, src: Ref<Array<U8>>, start: U32, end: U32) -> Bool {
+    let vb: Array<U8> = [];
+    var i = start;
+    while i < end && i < src.length {
+        vb.push(src[i]);
+        i = i + 1u32;
+    }
+    json_write_bytes(st, out, &vb)
+}
+
+pub fn json_write_u64(st: Ref<Array<U64>>, out: Ref<Array<U8>>, val: U64) -> U32 {
+    json_w_before_value(st, out);
+    json_w_push_u64_dec(out, val);
+    out.length
+}
+
+pub fn json_write_i64(st: Ref<Array<U64>>, out: Ref<Array<U8>>, val: I64) -> U32 {
+    json_w_before_value(st, out);
+    if val < 0i64 {
+        out.push(45u8);
+        let mag = if val == -9223372036854775808i64 {
+            9223372036854775808u64
+        } else {
+            reinterpret::<U64>(0i64 - val)
+        };
+        json_w_push_u64_dec(out, mag);
+    } else {
+        json_w_push_u64_dec(out, reinterpret::<U64>(val));
+    }
+    out.length
+}
+
+pub fn json_write_bool(st: Ref<Array<U64>>, out: Ref<Array<U8>>, val: Bool) -> U32 {
+    json_w_before_value(st, out);
+    json_w_push_str_raw(out, if val { "true" } else { "false" });
+    out.length
+}
+
+pub fn json_write_null(st: Ref<Array<U64>>, out: Ref<Array<U8>>) -> U32 {
+    json_w_before_value(st, out);
+    json_w_push_str_raw(out, "null");
+    out.length
+}
+
+pub fn json_write_raw_bytes(st: Ref<Array<U64>>, out: Ref<Array<U8>>, raw: Ref<Array<U8>>) -> U32 {
+    json_w_before_value(st, out);
+    var i = 0u32;
+    while i < raw.length { out.push(raw[i]); i = i + 1u32; }
+    out.length
+}

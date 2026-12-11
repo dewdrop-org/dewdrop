@@ -613,3 +613,285 @@ pub fn fs_copy_file(src_path: String, dst_path: String) -> Result<U64, IoError> 
 pub fn fs_copy_file_bytes(src_path: Ref<Array<U8>>, dst_path: Ref<Array<U8>>) -> Result<U64, IoError> {
     dir_copy_file_bytes(fs_cwd(), src_path, fs_cwd(), dst_path)
 }
+
+// ============================================================================
+// Additional stat predicates, atomic write, iterative walk, and temp creation
+// ============================================================================
+
+fn fs_stat_kind_raw(dir_handle: U32, path: Ref<Array<U8>>) -> U32 {
+    if path.length == 0u32 { return 0u32; }
+    let words: Array<U64> = [];
+    if rt_fs_stat_path(dir_handle, path, &words) < 0 || words.length == 0u32 {
+        return 0u32;
+    }
+    u32_low(words[0u32])
+}
+
+pub fn dir_is_file_bytes(dir: Dir, path: Ref<Array<U8>>) -> Bool {
+    fs_stat_kind_raw(dir.handle, path) == 1u32
+}
+
+pub fn dir_is_file(dir: Dir, path: String) -> Bool {
+    let name: Array<U8> = [];
+    if !fs_path_bytes(path, &name) { return false; }
+    dir_is_file_bytes(dir, &name)
+}
+
+pub fn dir_is_dir_bytes(dir: Dir, path: Ref<Array<U8>>) -> Bool {
+    fs_stat_kind_raw(dir.handle, path) == 2u32
+}
+
+pub fn dir_is_dir(dir: Dir, path: String) -> Bool {
+    let name: Array<U8> = [];
+    if !fs_path_bytes(path, &name) { return false; }
+    dir_is_dir_bytes(dir, &name)
+}
+
+pub fn fs_is_file_bytes(path: Ref<Array<U8>>) -> Bool { dir_is_file_bytes(fs_cwd(), path) }
+pub fn fs_is_file(path: String) -> Bool { dir_is_file(fs_cwd(), path) }
+pub fn fs_is_dir_bytes(path: Ref<Array<U8>>) -> Bool { dir_is_dir_bytes(fs_cwd(), path) }
+pub fn fs_is_dir(path: String) -> Bool { dir_is_dir(fs_cwd(), path) }
+
+pub fn fs_file_size_bytes(path: Ref<Array<U8>>) -> Result<U64, IoError> {
+    let words: Array<U64> = [];
+    if path.length == 0u32 { return Result::Err(IoError::InvalidData); }
+    let st = rt_fs_stat_path(fs_cwd().handle, path, &words);
+    if st < 0 { return Result::Err(io_error_from_code(st)); }
+    Result::Ok(if words.length > 1u32 { words[1u32] } else { 0u64 })
+}
+
+pub fn fs_file_size(path: String) -> Result<U64, IoError> {
+    let name: Array<U8> = [];
+    if !fs_path_bytes(path, &name) { return Result::Err(IoError::InvalidData); }
+    fs_file_size_bytes(&name)
+}
+
+pub fn fs_file_mtime_bytes(path: Ref<Array<U8>>) -> Result<U64, IoError> {
+    let words: Array<U64> = [];
+    if path.length == 0u32 { return Result::Err(IoError::InvalidData); }
+    let st = rt_fs_stat_path(fs_cwd().handle, path, &words);
+    if st < 0 { return Result::Err(io_error_from_code(st)); }
+    Result::Ok(if words.length > 2u32 { words[2u32] } else { 0u64 })
+}
+
+pub fn fs_file_mtime(path: String) -> Result<U64, IoError> {
+    let name: Array<U8> = [];
+    if !fs_path_bytes(path, &name) { return Result::Err(IoError::InvalidData); }
+    fs_file_mtime_bytes(&name)
+}
+
+pub fn fs_unlink_bytes(path: Ref<Array<U8>>) -> Result<Bool, IoError> { fs_remove_file_bytes(path) }
+pub fn fs_unlink(path: String) -> Result<Bool, IoError> { fs_remove_file(path) }
+
+fn fs_append_u32_dec(out: Ref<Array<U8>>, val: U32) -> Unit {
+    if val == 0u32 { out.push(48u8); return; }
+    let rev: Array<U8> = [];
+    var n = val;
+    while n > 0u32 {
+        rev.push(u8_from_u32_trunc(48u32 + (n % 10u32)));
+        n = n / 10u32;
+    }
+    var i = rev.length;
+    while i > 0u32 {
+        i = i - 1u32;
+        out.push(rev[i]);
+    }
+}
+
+// Atomically writes data to path by creating a unique sibling temp file,
+// writing + flushing + syncing, and renaming into place.
+pub fn dir_write_atomic_bytes(dir: Dir, path: Ref<Array<U8>>, data: Ref<Array<U8>>) -> Result<Bool, IoError> {
+    if path.length == 0u32 { return Result::Err(IoError::InvalidData); }
+    let tmp: Array<U8> = [];
+    let flags = fs_flag_write() | fs_flag_create() | fs_flag_create_new();
+    var fd_handle = 0u32;
+    var opened = false;
+    var attempt = 0u32;
+    while attempt < 1024u32 {
+        let _ = bytes_buf_clear(&tmp);
+        let _ = bytes_append_buf(&tmp, path);
+        let _ = bytes_append_string(&tmp, ".tmp.");
+        fs_append_u32_dec(&tmp, attempt);
+        let res = rt_fs_open_file(dir.handle, &tmp, flags);
+        if res >= 0i64 {
+            fd_handle = u32_low(io_nonneg_to_u64(res));
+            opened = true;
+            break;
+        }
+        let code = io_neg_i64_to_i32(res);
+        if code != -13 {
+            return Result::Err(io_error_from_code(code));
+        }
+        attempt = attempt + 1u32;
+    }
+    if !opened { return Result::Err(IoError::AlreadyExists); }
+
+    let file = File::{ handle: fd_handle };
+    let w = file_writer(file);
+    let mut_err = match writer_write_all(&w, data) {
+        Ok(_) => match writer_flush(&w) {
+            Ok(_) => 0
+            Err(e) => {
+                let _ = rt_fs_close(fd_handle);
+                let _ = rt_fs_unlink(dir.handle, &tmp, false);
+                return Result::Err(e);
+            }
+        }
+        Err(e) => {
+            let _ = rt_fs_close(fd_handle);
+            let _ = rt_fs_unlink(dir.handle, &tmp, false);
+            return Result::Err(e);
+        }
+    };
+    let _ = mut_err;
+    let _ = rt_fs_sync(fd_handle, true);
+    let _ = rt_fs_close(fd_handle);
+    let r = rt_fs_rename(dir.handle, &tmp, dir.handle, path);
+    if r < 0 {
+        let _ = rt_fs_unlink(dir.handle, &tmp, false);
+        return Result::Err(io_error_from_code(r));
+    }
+    Result::Ok(true)
+}
+
+pub fn dir_write_atomic(dir: Dir, path: String, data: Ref<Array<U8>>) -> Result<Bool, IoError> {
+    let name: Array<U8> = [];
+    if !fs_path_bytes(path, &name) { return Result::Err(IoError::InvalidData); }
+    dir_write_atomic_bytes(dir, &name, data)
+}
+
+pub fn fs_write_atomic_bytes(path: Ref<Array<U8>>, data: Ref<Array<U8>>) -> Result<Bool, IoError> {
+    dir_write_atomic_bytes(fs_cwd(), path, data)
+}
+
+pub fn fs_write_atomic(path: String, data: Ref<Array<U8>>) -> Result<Bool, IoError> {
+    dir_write_atomic(fs_cwd(), path, data)
+}
+
+// Creates a unique temporary directory under dir with prefix + counter (atomic via mkdir).
+// Appends the created directory name/path to name_out.
+pub fn dir_create_temp_dir(dir: Dir, prefix: String, seed: U32, name_out: Ref<Array<U8>>) -> Result<Bool, IoError> {
+    let base_len = name_out.length;
+    var attempt = 0u32;
+    while attempt < 4096u32 {
+        let _ = bytes_buf_truncate(name_out, base_len);
+        if prefix != null { let _ = bytes_append_string(name_out, prefix); }
+        fs_append_u32_dec(name_out, seed + attempt);
+        let st = rt_fs_mkdir(dir.handle, name_out);
+        if st >= 0 { return Result::Ok(true); }
+        if st != -13 {
+            let _ = bytes_buf_truncate(name_out, base_len);
+            return Result::Err(io_error_from_code(st));
+        }
+        attempt = attempt + 1u32;
+    }
+    let _ = bytes_buf_truncate(name_out, base_len);
+    Result::Err(IoError::AlreadyExists)
+}
+
+// Creates a unique temporary file under dir with prefix + counter (atomic via O_CREAT|O_EXCL).
+// Appends the created filename to name_out and returns the opened File handle.
+pub fn dir_create_temp_file(dir: Dir, prefix: String, seed: U32, name_out: Ref<Array<U8>>) -> Result<File, IoError> {
+    let base_len = name_out.length;
+    let flags = fs_flag_read() | fs_flag_write() | fs_flag_create() | fs_flag_create_new();
+    var attempt = 0u32;
+    while attempt < 4096u32 {
+        let _ = bytes_buf_truncate(name_out, base_len);
+        if prefix != null { let _ = bytes_append_string(name_out, prefix); }
+        fs_append_u32_dec(name_out, seed + attempt);
+        let res = rt_fs_open_file(dir.handle, name_out, flags);
+        if res >= 0i64 {
+            return Result::Ok(File::{ handle: u32_low(io_nonneg_to_u64(res)) });
+        }
+        let code = io_neg_i64_to_i32(res);
+        if code != -13 {
+            let _ = bytes_buf_truncate(name_out, base_len);
+            return Result::Err(io_error_from_code(code));
+        }
+        attempt = attempt + 1u32;
+    }
+    let _ = bytes_buf_truncate(name_out, base_len);
+    Result::Err(IoError::AlreadyExists)
+}
+
+fn fs_walk_step(
+    dir_handle: U32,
+    rel: Ref<Array<U8>>,
+    pending_dirs: Ref<Array<U8>>,
+    out_list: Ref<Array<U8>>,
+) -> I64 {
+    let iter_res = rt_fs_readdir_open(dir_handle, rel);
+    if iter_res < 0i64 { return iter_res; }
+    let iter_h = u32_low(io_nonneg_to_u64(iter_res));
+    let entry: Array<U8> = [];
+    let child: Array<U8> = [];
+    var added = 0i64;
+    while true {
+        let _ = bytes_buf_clear(&entry);
+        let next = rt_fs_readdir_next(iter_h, &entry);
+        if next < 0i64 {
+            let _ = rt_fs_close(iter_h);
+            return next;
+        }
+        if next == 0i64 { break; }
+        let is_dot = entry.length == 1u32 && entry[0u32] == 46u8;
+        let is_dotdot = entry.length == 2u32 && entry[0u32] == 46u8 && entry[1u32] == 46u8;
+        if is_dot || is_dotdot { continue; }
+        let kind = u32_high(io_nonneg_to_u64(next));
+        let _ = bytes_buf_clear(&child);
+        if !(rel.length == 1u32 && rel[0u32] == 46u8) {
+            let _ = bytes_append_buf(&child, rel);
+            if child.length > 0u32 && !fs_is_path_sep(child[child.length - 1u32]) {
+                child.push(47u8);
+            }
+        }
+        let _ = bytes_append_buf(&child, &entry);
+        let _ = bytes_append_buf(out_list, &child);
+        out_list.push(0u8);
+        added = added + 1i64;
+        if kind == 2u32 {
+            let _ = bytes_append_buf(pending_dirs, &child);
+            pending_dirs.push(0u8);
+        }
+    }
+    let _ = rt_fs_close(iter_h);
+    added
+}
+
+// Iterative O(1)-scratch-slot directory tree walk.
+// Appends NUL-terminated paths (compatible with StringList) into out_list and returns total entries added.
+pub fn dir_walk_bytes(dir: Dir, path: Ref<Array<U8>>, out_list: Ref<Array<U8>>) -> Result<U32, IoError> {
+    if path.length == 0u32 { return Result::Err(IoError::InvalidData); }
+    let pending: Array<U8> = [];
+    let _ = bytes_append_buf(&pending, path);
+    pending.push(0u8);
+    let cur: Array<U8> = [];
+    var cursor = 0u32;
+    var count = 0u32;
+    while cursor < pending.length {
+        let _ = bytes_buf_clear(&cur);
+        while cursor < pending.length && pending[cursor] != 0u8 {
+            cur.push(pending[cursor]);
+            cursor = cursor + 1u32;
+        }
+        if cursor < pending.length { cursor = cursor + 1u32; }
+        let step = fs_walk_step(dir.handle, &cur, &pending, out_list);
+        if step < 0i64 { return Result::Err(io_error_from_code(io_neg_i64_to_i32(step))); }
+        count = count + u32_low(io_nonneg_to_u64(step));
+    }
+    Result::Ok(count)
+}
+
+pub fn dir_walk(dir: Dir, path: String, out_list: Ref<Array<U8>>) -> Result<U32, IoError> {
+    let name: Array<U8> = [];
+    if !fs_path_bytes(path, &name) { return Result::Err(IoError::InvalidData); }
+    dir_walk_bytes(dir, &name, out_list)
+}
+
+pub fn fs_walk_bytes(path: Ref<Array<U8>>, out_list: Ref<Array<U8>>) -> Result<U32, IoError> {
+    dir_walk_bytes(fs_cwd(), path, out_list)
+}
+
+pub fn fs_walk(path: String, out_list: Ref<Array<U8>>) -> Result<U32, IoError> {
+    dir_walk(fs_cwd(), path, out_list)
+}
