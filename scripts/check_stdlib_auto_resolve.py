@@ -7,6 +7,8 @@ wrapper (`DEW_USE_PYTHON_CLI=1 ./dew`) across all subcommands and safety rules.
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +17,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import stdlib_resolve as py_sr
 
 
 def run(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -565,19 +570,439 @@ def check_installed_layout() -> None:
     print("  [ok] installed layout & DEW_STDLIB_DIR checks passed")
 
 
-def main() -> int:
-    # 0. Verify stdlib/manifest.json is up to date with stdlib/*.dew
-    mf_check = run([sys.executable, str(ROOT / "scripts" / "generate_stdlib_manifest.py"), "--check"], cwd=ROOT, env=os.environ.copy())
+def check_rules_sync() -> None:
+    print("Checking canonical stdlib resolver rules sync across JSON, Python, and JS...")
+    rules_path = ROOT / "tooling" / "common" / "stdlib_resolver_rules.json"
+    canonical = json.loads(rules_path.read_text(encoding="utf-8"))
+    assert py_sr.EMBEDDED_RESOLVER_RULES == canonical, (
+        "scripts/stdlib_resolve.py EMBEDDED_RESOLVER_RULES drifted from tooling/common/stdlib_resolver_rules.json"
+    )
+    assert py_sr.load_resolver_rules() == canonical
+
+    node = shutil.which("node")
+    assert node is not None, "node is required for cross-resolver JS/Wasm parity checks"
+    js_probe = (
+        f"import {{ EMBEDDED_RESOLVER_RULES }} from {json.dumps((ROOT / 'editors' / 'vscode' / 'server' / 'stdlib-resolve.mjs').as_uri())};\n"
+        "process.stdout.write(JSON.stringify(EMBEDDED_RESOLVER_RULES));\n"
+    )
+    res = run([node, "--input-type=module", "-e", js_probe], cwd=ROOT, env=os.environ.copy())
+    assert_ok(res, "load JS EMBEDDED_RESOLVER_RULES")
+    js_embedded = json.loads(res.stdout)
+    assert js_embedded == canonical, (
+        "editors/vscode/server/stdlib-resolve.mjs EMBEDDED_RESOLVER_RULES drifted from tooling/common/stdlib_resolver_rules.json"
+    )
+    print("  [ok] canonical rules JSON == Python mirror == JS mirror")
+
+
+def check_cross_resolver_parity(native_cli: Path, base_env: dict[str, str]) -> None:
+    """Run identical test cases across Native Dew CLI, Python, Wasm-LSP, and JS fallback resolvers."""
+    print("Checking cross-resolver parity (Dew CLI == Python == Wasm LSP == JS fallback)...")
+    node = shutil.which("node")
+    assert node is not None, "node is required for cross-resolver parity checks"
+    std_dir = (ROOT / "stdlib").resolve()
+    wasm_mod = ROOT / "build" / "language-service" / "dew-language.mjs"
+    has_wasm = wasm_mod.is_file()
+
+    # Each case: (label, files_dict, expected_stems, extra_opts)
+    # extra_opts may include: dew_json, auto_stdlib (default True), extra_cli_stdlib (list[str])
+    cases: list[tuple[str, dict[str, str], list[str], dict]] = [
+        (
+            "builtin types uppercase (U32, I64, F64, String, Array, Option, Bool)",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let a = U32::clz(8u32);\n"
+                    "    let b = I64::checked_add(1i64, 2i64);\n"
+                    "    let c = F64::sqrt(16.0);\n"
+                    "    let d = String::starts_with(\"dew\", \"d\");\n"
+                    "    let xs: Array<U32> = [1u32, 2u32];\n"
+                    "    Array::reverse(&xs);\n"
+                    "    let opt: Option<U32> = Option::Some(1u32);\n"
+                    "    let e = Option::is_some(opt);\n"
+                    "    let f: Bool = true;\n"
+                    "    if a > 0u32 && c > 0.0 && d && e && f { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            ["arrays", "bytes", "math", "compress", "numbers", "types"],
+            {},
+        ),
+        (
+            "lowercase primitive aliases (u32, i64, f64, string, bool)",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let a = u32::clz(8u32);\n"
+                    "    let b = i64::checked_add(1i64, 2i64);\n"
+                    "    let c = f64::sqrt(9.0);\n"
+                    "    let d = string::contains(\"dewdrop\", \"dew\");\n"
+                    "    let e: bool = true;\n"
+                    "    if a > 0u32 && c > 0.0 && d && e { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            ["bytes", "math", "compress", "numbers"],
+            {},
+        ),
+        (
+            "Type::method static and Type::method::<T> generic calls",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let m = HashMap::new();\n"
+                    "    let xs: Array<U32> = [3u32, 1u32];\n"
+                    "    Array::reverse::<U32>(&xs);\n"
+                    "    let _ = U32::clamp::<U32>(1u32, 0u32, 2u32);\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            ["arrays", "hash", "types"],
+            {},
+        ),
+        (
+            "Type::<T>::method generic type-qualified calls with nested type arg",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let xs: Array<U32> = [1u32];\n"
+                    "    Array::<Ref<HashMap>>::reverse(&xs);\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            ["arrays", "hash"],
+            {},
+        ),
+        (
+            "dot-calls: chained calls and Ref<T> stdlib receiver",
+            {
+                "main.dew": (
+                    "fn read_buf(d: Ref<Dir>) -> U32 {\n"
+                    "    d.handle\n"
+                    "}\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let n = HashMap::new().len();\n"
+                    "    if n == 0u32 { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            ["bytes", "types", "io", "fs", "hash"],
+            {},
+        ),
+        (
+            "dot-calls on local/builtin receivers must NOT pull unrelated stdlib",
+            {
+                "main.dew": (
+                    "struct Local { x: I32 }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let p = Local::{ x: 1 };\n"
+                    "    let _ = p.write(1);\n"
+                    "    let _ = p.read_file().map_new();\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "spawn Type::method uppercase and lowercase",
+            {
+                "main.dew": (
+                    "pub fn main() -> U32 {\n"
+                    "    let t1 = spawn U32::clz(7u32);\n"
+                    "    let t2 = spawn u32::checked_add(1u32);\n"
+                    "    join t1 + join t2\n"
+                    "}\n"
+                ),
+            },
+            ["math", "compress", "numbers"],
+            {},
+        ),
+        (
+            "spawn x.method does NOT pull unrelated stdlib",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let write = 1;\n"
+                    "    let _ = spawn write.read_file(1);\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "shadowing: user fn f64::sqrt suppresses math.dew on F64::sqrt",
+            {
+                "main.dew": (
+                    "fn f64::sqrt(x: F64) -> F64 { x + 1.0 }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    if F64::sqrt(41.0) == 42.0 { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "shadowing: extern fn f64::sqrt and export fn string::starts_with canonicalize",
+            {
+                "main.dew": (
+                    "extern \"C\" fn f64::sqrt(x: F64) -> F64;\n"
+                    "export fn string::starts_with(a: String, b: String) -> Bool { true }\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let _ = F64::sqrt(4.0);\n"
+                    "    let _ = String::starts_with(\"a\", \"a\");\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "shadowing: let mut, static mut, for loop var, params, fields, decorators",
+            {
+                "main.dew": (
+                    "static mut write: I32 = 0;\n"
+                    "struct Boxed { read_file: I32 }\n"
+                    "#feature(map_new == \"1\")\n"
+                    "pub fn demo(flags_new: I32) -> I32 {\n"
+                    "    let mut fs_cwd = 1;\n"
+                    "    let xs: Array<I32> = [1, 2];\n"
+                    "    for process_pid in xs {\n"
+                    "        let _ = process_pid + fs_cwd + write + flags_new;\n"
+                    "    }\n"
+                    "    let b = Boxed::{ read_file: 1 };\n"
+                    "    b.read_file\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "shadowing: cross-file user decl suppresses stdlib in another file",
+            {
+                "a.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    write_ln(\"custom\");\n"
+                    "    0\n"
+                    "}\n"
+                ),
+                "b.dew": (
+                    "pub fn write_ln(s: String) -> Unit {}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "shadowing: freestanding; suppresses all auto-resolution",
+            {
+                "main.dew": (
+                    "freestanding;\n"
+                    "pub fn main() -> I32 {\n"
+                    "    let _ = HashMap::new();\n"
+                    "    let _ = f64::sqrt(4.0);\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "transitive dependencies from stdlib/manifest.json (process)",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    if process_pid() > 0u32 { 0 } else { 1 }\n"
+                    "}\n"
+                ),
+            },
+            ["bytes", "env", "types", "io", "fs", "path", "process"],
+            {},
+        ),
+        (
+            "transitive dependencies via dew.json stdlib with --no-auto-stdlib",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let _ = btree_new();\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            ["types", "btree"],
+            {
+                "dew_json": '{"name":"@test/p","version":"0.1.0","stdlib":["btree.dew"]}\n',
+                "auto_stdlib": False,
+            },
+        ),
+        (
+            "explicit CLI stdlib/fs.dew expands missing transitive deps without duplicating fs",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let _ = fs_cwd();\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            ["bytes", "types", "io"],
+            {"extra_cli_stdlib": ["fs"]},
+        ),
+        (
+            "non-auto systems module (ptr) is NOT auto-included",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let p = ptr_null::<U8>();\n"
+                    "    0\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+        (
+            "prelude Option::Some without stdlib method pulls nothing",
+            {
+                "main.dew": (
+                    "pub fn main() -> I32 {\n"
+                    "    let x: Option<I32> = Option::Some(0);\n"
+                    "    match x { Option::Some(v) => v; Option::None => 1; }\n"
+                    "}\n"
+                ),
+            },
+            [],
+            {},
+        ),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="dew-stdlib-parity-") as td:
+        root_tmp = Path(td)
+        js_specs = []
+        py_results: dict[str, list[str]] = {}
+        dew_results: dict[str, list[str]] = {}
+
+        for idx, (label, files_map, expected, opts) in enumerate(cases):
+            cdir = root_tmp / f"case_{idx:02d}"
+            cdir.mkdir()
+            if "dew_json" in opts:
+                (cdir / "dew.json").write_text(opts["dew_json"], encoding="utf-8")
+
+            src_paths: list[Path] = []
+            for mod in opts.get("extra_cli_stdlib", ()):
+                src_paths.append(std_dir / f"{mod}.dew")
+            for rel, content in files_map.items():
+                p = cdir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+                src_paths.append(p)
+
+            auto_stdlib = opts.get("auto_stdlib", True)
+
+            # 1. Python resolver
+            resolved_py = py_sr.resolve_stdlib_sources(
+                cdir,
+                src_paths,
+                auto_stdlib=auto_stdlib,
+                discovered=False,
+                stdlib_dir=std_dir,
+            )
+            added_py = [p.stem for p in resolved_py[len(src_paths):]]
+            py_results[label] = added_py
+
+            # 2. Native Dew CLI (`build/dew resolve-stdlib`)
+            dew_args = [str(native_cli), "resolve-stdlib"]
+            if not auto_stdlib:
+                dew_args.append("--no-auto-stdlib")
+            dew_args.extend(str(p) for p in src_paths)
+            r_dew = run(dew_args, cwd=cdir, env=base_env)
+            assert_ok(r_dew, f"native dew resolve-stdlib ({label})")
+            added_dew = [Path(line).stem for line in r_dew.stdout.splitlines() if line.strip()]
+            dew_results[label] = added_dew
+
+            js_specs.append({
+                "label": label,
+                "autoStdlib": auto_stdlib,
+                "files": [
+                    {"fsPath": str(p), "text": p.read_text(encoding="utf-8")}
+                    for p in src_paths
+                ],
+                "targetFsPath": str(src_paths[-1]),
+                "workspaceDir": str(cdir),
+            })
+
+        # 3 & 4. VS Code JS resolver (both Wasm-backed and standalone JS fallback) in one fast Node run
+        js_driver = (
+            f"import path from 'node:path';\n"
+            f"import {{ resolveStdlibFiles, scanDewSourceWasm, scanDewSourceJs }} from {json.dumps((ROOT / 'editors' / 'vscode' / 'server' / 'stdlib-resolve.mjs').as_uri())};\n"
+            f"const stdDir = {json.dumps(str(std_dir))};\n"
+            f"const specs = {json.dumps(js_specs)};\n"
+            f"let engine = null;\n"
+            f"if ({json.dumps(has_wasm)}) {{\n"
+            f"  const mod = await import({json.dumps(wasm_mod.as_uri())});\n"
+            f"  engine = await mod.instantiate();\n"
+            f"}}\n"
+            f"const out = {{ hasWasm: Boolean(engine), js: {{}}, wasm: {{}} }};\n"
+            f"for (const s of specs) {{\n"
+            f"  const jsPaths = resolveStdlibFiles(s.files, {{ targetFsPath: s.targetFsPath, workspaceDir: s.workspaceDir, autoStdlib: s.autoStdlib, engine: null, stdlibDir: stdDir }});\n"
+            f"  out.js[s.label] = jsPaths.map((p) => path.basename(p, '.dew'));\n"
+            f"  if (engine) {{\n"
+            f"    const wasmPaths = resolveStdlibFiles(s.files, {{ targetFsPath: s.targetFsPath, workspaceDir: s.workspaceDir, autoStdlib: s.autoStdlib, engine, stdlibDir: stdDir }});\n"
+            f"    out.wasm[s.label] = wasmPaths.map((p) => path.basename(p, '.dew'));\n"
+            f"  }}\n"
+            f"}}\n"
+            f"process.stdout.write(JSON.stringify(out));\n"
+        )
+        r_js = run([node, "--input-type=module", "-e", js_driver], cwd=ROOT, env=base_env)
+        assert_ok(r_js, "JS/Wasm cross-resolver parity driver")
+        js_out = json.loads(r_js.stdout)
+
+        for label, _, expected, _ in cases:
+            got_dew = dew_results[label]
+            got_py = py_results[label]
+            got_js = js_out["js"][label]
+            assert got_dew == got_py, f"[{label}] Dew CLI != Python: dew={got_dew} py={got_py}"
+            assert got_dew == got_js, f"[{label}] Dew CLI != JS fallback: dew={got_dew} js={got_js}"
+            if js_out["hasWasm"]:
+                got_wasm = js_out["wasm"][label]
+                assert got_dew == got_wasm, f"[{label}] Dew CLI != Wasm LSP: dew={got_dew} wasm={got_wasm}"
+            assert got_dew == expected, f"[{label}] resolved modules mismatch: got {got_dew}, expected {expected}"
+
+    mode_desc = "4/4 resolvers (Dew CLI, Python, Wasm LSP, JS fallback)" if has_wasm else "3/3 resolvers (Dew CLI, Python, JS fallback; build language-service for Wasm)"
+    print(f"  [ok] cross-resolver parity passed ({len(cases)} cases across {mode_desc})")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compiler", default=None, help="Path to self-hosted Dew compiler binary (DEW_COMPILER)")
+    args = parser.parse_args(argv)
+
+    base_env = os.environ.copy()
+    if args.compiler:
+        base_env["DEW_COMPILER"] = str(Path(args.compiler).resolve())
+
+    # 0. Verify stdlib/manifest.json is up to date with stdlib/*.dew and rules tables match
+    mf_check = run([sys.executable, str(ROOT / "scripts" / "generate_stdlib_manifest.py"), "--check"], cwd=ROOT, env=base_env)
     assert_ok(mf_check, "stdlib/manifest.json freshness check")
+    check_rules_sync()
 
     native_cli = ROOT / "build" / "dew"
     assert native_cli.is_file(), "build/dew is missing; run `just tools` first"
 
-    env_native = os.environ.copy()
+    env_native = base_env.copy()
     env_native.pop("DEW_USE_PYTHON_CLI", None)
+    check_cross_resolver_parity(native_cli, env_native)
     check_cli_mode("native-dew", [str(native_cli)], env_native)
 
-    env_py = {**os.environ, "DEW_USE_PYTHON_CLI": "1"}
+    env_py = {**base_env, "DEW_USE_PYTHON_CLI": "1"}
     check_cli_mode("python-dew", [sys.executable, str(ROOT / "dew")], env_py)
 
     check_installed_layout()

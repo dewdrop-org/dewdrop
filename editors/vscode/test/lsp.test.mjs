@@ -1516,6 +1516,32 @@ async function testTypeNamespacedFunctionsLsp() {
     const arrNsLabels = new Set(compArrNs.map((c) => c.label));
     assert.ok(arrNsLabels.has('add'), `Expected Array::add in completion, got ${[...arrNsLabels]}`);
 
+    // Verify canonical Wasm stdlib scanner matches JS fallback on type-namespaced & spawn forms
+    const { loadDewEngine } = await import('../server/lsp.mjs');
+    const { scanDewSourceWasm, scanDewSourceJs } = await import('../server/stdlib-resolve.mjs');
+    const engine = await loadDewEngine(MODULE_PATH);
+    const probeSrc = [
+      'extern "C" fn f64::sqrt(x: F64) -> F64;',
+      'static mut write: I32 = 0;',
+      'pub fn main() -> I32 {',
+      '    let mut request = 1;',
+      '    let t = spawn u32::popcount(7u32);',
+      '    let _ = Array::<U32>::reverse(&xs);',
+      '    let _ = HashMap::new().len();',
+      '    0',
+      '}',
+    ].join('\n');
+    const wScan = scanDewSourceWasm(probeSrc, engine);
+    const jScan = scanDewSourceJs(probeSrc);
+    assert.deepEqual([...wScan.decls].sort(), [...jScan.decls].sort(), 'Wasm vs JS stdlib scan decls mismatch');
+    assert.deepEqual([...wScan.refs].sort(), [...jScan.refs].sort(), 'Wasm vs JS stdlib scan refs mismatch');
+    assert.equal(wScan.isFreestanding, jScan.isFreestanding);
+    assert.ok(wScan.decls.has('F64::sqrt'), 'extern fn f64::sqrt must canonicalize to F64::sqrt');
+    assert.ok(wScan.decls.has('write'), 'static mut write must record write in decls');
+    assert.ok(wScan.refs.has('U32::popcount'), 'spawn u32::popcount must emit U32::popcount');
+    assert.ok(wScan.refs.has('Array::reverse'), 'Array::<U32>::reverse must emit Array::reverse');
+    assert.ok(!wScan.refs.has('request'), 'let mut request must not emit request ref');
+
     await client.request('shutdown');
     client.notify('exit');
   } finally {

@@ -7,7 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileWithWasm, resolveCompilerWasmPath } from './dewdrop-wasm.mjs';
-import { resolveStdlibFiles, resolveStdlibModuleClosure } from './stdlib-resolve.mjs';
+import {
+  resolveStdlibFiles,
+  resolveStdlibModuleClosure,
+  setStdlibScannerEngine,
+} from './stdlib-resolve.mjs';
 import {
   BUILTIN_COMPLETIONS,
   BUILTIN_DOCS,
@@ -136,10 +140,13 @@ export function resolveDewLanguageModule(explicitPath) {
 export async function loadDewEngine(explicitPath) {
   const modPath = resolveDewLanguageModule(explicitPath);
   const mod = await import(pathToFileURL(modPath).href);
-  return mod.instantiate();
+  const engine = await mod.instantiate();
+  setStdlibScannerEngine(engine);
+  return engine;
 }
 
 export function createLanguageService(dew, notify = () => {}) {
+  setStdlibScannerEngine(dew);
   const openDocs = new Map(); // uri -> { gen, version, text, buf, byteLen, sigHash }
   const warnedDirs = new Set();
   const MAX_DISCOVERED_FILES = 4096;
@@ -472,6 +479,7 @@ export function createLanguageService(dew, notify = () => {}) {
     const extraStdlib = resolveStdlibFiles(filesForStdlib, {
       targetFsPath: null,
       workspaceDir: root,
+      engine: dew,
     });
     for (const sp of extraStdlib) {
       addPath(sp);
@@ -572,6 +580,7 @@ export function createLanguageService(dew, notify = () => {}) {
         targetFsPath: uriToFsPath(normTarget),
         workspaceDir: wsDir,
         warn: (message) => notify('window/logMessage', { type: 2, message: `Dew LSP: ${message}` }),
+        engine: dew,
       },
     );
     const uris = [...baseUris];
@@ -1600,7 +1609,7 @@ export function createLanguageService(dew, notify = () => {}) {
           fileArgs.push(name);
           const extraStdlib = resolveStdlibFiles(
             [{ fsPath: null, text: params.source }],
-            { workspaceDir },
+            { workspaceDir, engine: dew },
           );
           for (const sp of extraStdlib) {
             try {

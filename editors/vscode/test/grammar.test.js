@@ -549,6 +549,39 @@ async function runTests() {
     assertHasScope(lines[6], '::', 'punctuation.accessor.double-colon.dew');
   }
 
+  // 6b. Type-namespaced declarations, qualified calls, generic dot-calls, and spawn Type::method
+  {
+    const lines = tokenizeLines(dewGrammar, [
+      'pub fn Point::new(x: U32, y: U32) -> Point {',
+      'pub fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {',
+      'fn f64::sqrt(x: f64) -> f64 { x }',
+      'let t1 = spawn Math::work(3u32)',
+      'let t2 = spawn Math :: work::<U32>(4u32)',
+      'let spawn = 1u32',
+      'let n = xs.push::<U32>(1u32) + Buf::read(&b)',
+    ], vsctm);
+    assertHasScope(lines[0], 'fn', 'keyword.declaration.function.dew');
+    assertHasScope(lines[0], 'Point', 'entity.name.type.dew', 0);
+    assertHasScope(lines[0], '::', 'punctuation.accessor.double-colon.dew');
+    assertHasScope(lines[0], 'new', 'entity.name.function.dew');
+    assertHasScope(lines[1], 'Array', 'entity.name.type.dew', 0);
+    assertHasScope(lines[1], 'push', 'entity.name.function.dew');
+    assertHasScope(lines[1], 't', 'entity.name.type.parameter.dew', 0);
+    assertHasScope(lines[2], 'f64', 'entity.name.type.dew', 0);
+    assertHasScope(lines[2], 'sqrt', 'entity.name.function.dew');
+    assertHasScope(lines[3], 'spawn', 'keyword.control.task.dew');
+    assertHasScope(lines[3], 'Math', 'entity.name.type.dew');
+    assertHasScope(lines[3], 'work', 'entity.name.function.call.dew');
+    assertHasScope(lines[4], 'spawn', 'keyword.control.task.dew');
+    assertHasScope(lines[4], 'Math', 'entity.name.type.dew');
+    assertHasScope(lines[4], 'work', 'entity.name.function.call.dew');
+    assertLacksScope(lines[5], 'spawn', 'keyword.control.task.dew');
+    assertHasScope(lines[6], 'push', 'entity.name.function.method.dew');
+    assertHasScope(lines[6], 'Buf', 'entity.name.type.dew');
+    assertHasScope(lines[6], 'read', 'entity.name.function.call.dew');
+    assertLacksScope(lines[6], 'read', 'support.function.builtin.dew');
+  }
+
   // 7. #feature directives and incomplete feature string recovery
   {
     const lines = tokenizeLines(dewGrammar, [

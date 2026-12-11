@@ -43,6 +43,7 @@ def build_fmt(output: Path, compiler: Path, arch: str) -> None:
     sources = [
         ROOT / "runtime" / "foundation" / "unit.dew",
         ROOT / "runtime" / "foundation" / "native_memory.dew",
+        ROOT / "tooling" / "common" / "syntax_lex.dew",
         ROOT / "tooling" / "fmt" / "format_core.dew",
         ROOT / "tooling" / "fmt" / "dew_fmt.dew",
     ]

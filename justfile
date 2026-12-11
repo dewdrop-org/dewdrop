@@ -582,7 +582,7 @@ dewfmt: dew
         outdated=false
         for f in {{ quote(SELF_HOST_EXE) }} justfile scripts/dew/build_fmt.dew \
             runtime/foundation/unit.dew runtime/foundation/native_memory.dew \
-            tooling/fmt/format_core.dew tooling/fmt/dew_fmt.dew \
+            tooling/common/syntax_lex.dew tooling/fmt/format_core.dew tooling/fmt/dew_fmt.dew \
             runtime/linux/{{ SELF_HOST_ARCH }}.S runtime/foundation/linux_syscalls.S \
             runtime/checked/stdlib_io_linux.S; do
             if [[ -e "$f" && "$f" -nt "$output" ]]; then
