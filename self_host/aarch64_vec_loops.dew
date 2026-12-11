@@ -330,8 +330,10 @@ fn arm_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: 
             inner_br = scan;
         } else if sop == OP_CALL || sop == OP_RETURN || sop == OP_TRAP ||
             sop == OP_GUARD_NULL || sop == OP_GUARD_BOUNDS ||
+            sop == OP_BYTES_LEN || sop == OP_BYTES_ADDR || sop == OP_BYTES_LOAD8 || sop == OP_BYTES_IS_NULL ||
             (sop >= OP_GUARD_ZERO && sop <= OP_BLACK_BOX) ||
             sop == OP_UNREACHABLE || sop == OP_OBJECT_SLICE || sop == OP_MATCH_TABLE ||
+            sop == OP_DEFERRED_LOAD || sop == OP_DEFERRED_SLICE || sop == OP_REDUCE_START ||
             (sop >= OP_I32_DIV_S && sop <= OP_I32_REM_U) || (sop >= OP_I64_DIV_S && sop <= OP_I64_REM_U) ||
             (sop == OP_EDGE && inner_br == 0) ||
             packed_mem_op(sop) || native_effect_op(sop) ||
@@ -431,6 +433,7 @@ fn arm_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: 
             let f_add = if wide_f { OP_F64_ADD } else { OP_F32_ADD };
             let f_sub = if wide_f { OP_F64_SUB } else { OP_F32_SUB };
             let f_mul = if wide_f { OP_F64_MUL } else { OP_F32_MUL };
+            let is_fma = vop == fma_add || vop == fma_sub;
             var ax_is_sub = false;
             var y_node = 0u32;
             var x_node = 0u32;
@@ -475,8 +478,14 @@ fn arm_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: 
                     let loop_pc = code[0];
                     arm_q_post16(code, 2, 0, false); // ldr q0, [x2], #16 (y)
                     arm_q_post16(code, 3, 1, false); // ldr q1, [x3], #16 (x)
-                    if ax_is_sub { arm_neon_fmls(code, wide_f, 0, 1, 3); } // v0 -= v1 * v3
-                    else { arm_neon_fmla(code, wide_f, 0, 1, 3); }         // v0 += v1 * v3
+                    if is_fma {
+                        if ax_is_sub { arm_neon_fmls(code, wide_f, 0, 1, 3); } // v0 -= v1 * v3
+                        else { arm_neon_fmla(code, wide_f, 0, 1, 3); }         // v0 += v1 * v3
+                    } else {
+                        arm_neon_fmul(code, wide_f, 1, 1, 3);                  // v1 = v1 * v3
+                        if ax_is_sub { arm_neon_fsub(code, wide_f, 0, 0, 1); } // v0 = v0 - v1
+                        else { arm_neon_fadd(code, wide_f, 0, 0, 1); }         // v0 = v0 + v1
+                    }
                     arm_q_post16(code, 1, 0, true);  // str q0, [x1], #16
                     arm_subs_imm(code, false, 0, 0, vlen);
                     arm_b_cond(code, 1u32, loop_pc - code[0]);
@@ -564,68 +573,6 @@ fn arm_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: 
         let acc_ty = tape[acc_phi + 6];
         let uop = tape[acc_upd];
         let signed_flag = if signed_cmp { 256u32 } else { 0u32 };
-
-        // C0. Branchless byte-count select: acc = select(a[i] == target, acc + 1, acc)
-        if load_cnt == 1 && uop == OP_SELECT && !float_type(acc_ty) && !is_wide(acc_ty) &&
-            !narrow_int_type(acc_ty) && acc_home < HOME_XMM_TAG {
-            let s0 = arm_vl_parse_stream(tape, u32_pair(load0, hdr), idx_phi, inv_phis, probes, actions);
-            if s0 != U64_MAX && ((u32_low(s0) >> 24) & 3u32) == 0 {
-                let scond = unalias(tape, tape[acc_upd + 1]);
-                let scop = tape[scond];
-                if scop == OP_I32_EQ || scop == OP_I32_NE {
-                    let s_yes = unalias(tape, tape[acc_upd + 2]);
-                    let s_no = unalias(tape, tape[acc_upd + 3]);
-                    let inc_v = if scop == OP_I32_EQ { s_yes } else { s_no };
-                    let keep_v = if scop == OP_I32_EQ { s_no } else { s_yes };
-                    if keep_v == acc_phi && tape[inc_v] == OP_I32_ADD {
-                        let al = unalias(tape, tape[inc_v + 1]);
-                        let ar = unalias(tape, tape[inc_v + 2]);
-                        let inc1 = (al == acc_phi && tape[ar] == OP_CONST && constant_bits_at(tape, ar) == 1u64) ||
-                            (ar == acc_phi && tape[al] == OP_CONST && constant_bits_at(tape, al) == 1u64);
-                        if inc1 {
-                            let cl = unalias(tape, tape[scond + 1]);
-                            let cr = unalias(tape, tape[scond + 2]);
-                            let cl_u = if tape[cl] == OP_U32_FROM_U8 { unalias(tape, tape[cl + 1]) } else { cl };
-                            let cr_u = if tape[cr] == OP_U32_FROM_U8 { unalias(tape, tape[cr + 1]) } else { cr };
-                            var target_node = 0u32;
-                            if cl_u == load0 && arm_vl_is_inv_or_phi(tape, cr, hdr, inv_phis) { target_node = cr; }
-                            else if cr_u == load0 && arm_vl_is_inv_or_phi(tape, cl, hdr, inv_phis) { target_node = cl; }
-                            if target_node != 0 {
-                                let exits_buf: Array<U32> = [];
-                                let exits = &exits_buf;
-                                arm_vl_emit_entry(code, tape, idx_home, lim_node, 16u32 | signed_flag, exits);
-                                arm_vl_emit_stream_setup(code, tape, probes, s0, 1, exits);
-                                arm_vl_read_gp(code, tape, target_node, 7, false);
-                                if tape[target_node + 6] != TY_U8 {
-                                    arm_cmp_imm(code, false, 7, 255u32);
-                                    exits.push(arm_b_cond(code, 8u32, 0)); // b.hi .done (target > 255)
-                                }
-                                arm_neon_dup_gp(code, 0, 3, 7);
-                                arm_neon_movi_16b_1(code, 4);
-                                arm_neon_zero(code, 2);
-                                let loop_pc = code[0];
-                                arm_q_post16(code, 1, 0, false);
-                                arm_neon_cmeq_16b(code, 1, 0, 3);
-                                arm_neon_bitwise(code, 0, 1, 1, 4);
-                                arm_neon_uaddlp_8h(code, 1, 1);
-                                arm_neon_uadalp_4s(code, 2, 1);
-                                arm_subs_imm(code, false, 0, 0, 16u32);
-                                arm_b_cond(code, 1u32, loop_pc - code[0]);
-                                arm_neon_addv_4s(code, 0, 2);
-                                arm_fp_move(code, 0, 7, false, false);
-                                arm_vl_load_home(code, acc_home, 3, false);
-                                arm_alu_reg(code, OP_I32_ADD, false, 3, 3, 7);
-                                arm_vl_store_home(code, 3, acc_home, false);
-                                arm_alu_reg(code, OP_I32_ADD, false, 5, 5, 4);
-                                arm_vl_store_home(code, 5, idx_home, false);
-                                arm_vl_patch_exits(code, exits);
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
 
         // C1. F64 / F32 bit-exact sum & dot-product reduction
         if float_type(acc_ty) {

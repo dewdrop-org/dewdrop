@@ -196,6 +196,33 @@ pub fn main() -> U32 {
             if run_rc is not None:
                 assert run_rc == 47, f"mixed {arch} returned {run_rc}, expected 47"
 
+            # Stack-passed (>8) float params used inside a loop (exercises FP register homes dest >= U32_SIGN_BIT)
+            float10_src = """
+fn sum_10_f64_loop(
+    n: U32,
+    a0: F64, a1: F64, a2: F64, a3: F64, a4: F64,
+    a5: F64, a6: F64, a7: F64, a8: F64, a9: F64
+) -> F64 {
+    var acc = 0.0;
+    var i = 0u32;
+    while i < n {
+        acc = acc + a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+        i = i + 1u32;
+    }
+    acc
+}
+
+pub fn main() -> U32 {
+    let s = sum_10_f64_loop(black_box(4u32), 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+    if s == 220.0 { 42u32 } else { 1u32 }
+}
+"""
+            rc, err, run_rc = build_and_run_native(work, f"float10_{arch}", float10_src, arch)
+            assert rc == 0, f"float10 {arch} failed: {err}"
+            assert "Please consider using up to 8 parameters for this function" in err
+            if run_rc is not None:
+                assert run_rc == 42, f"float10 {arch} returned {run_rc}, expected 42"
+
         # 5. wasm32-js: 32 params + mixed struct return -> NO spill warning, wasm-validate + Node execution
         wasm_src = (
             "struct Pair { first: U32; second: U32 }\n"
