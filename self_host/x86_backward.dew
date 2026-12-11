@@ -12,6 +12,7 @@ const BW_PLAN_BRANCH_COLD: U32 = 7
 const BW_PLAN_SLOT_FAST: U32 = 8
 const BW_PLAN_FAST_PUSH: U32 = 9
 const BW_PLAN_PACKED_HOIST: U32 = 10
+const BW_PLAN_ZERO32: U32 = 11
 
 // Flat per-row metadata table (`bw_rows`, stride 8 words per tape row `ri = row / 7`):
 const BW_ROW_STRIDE: U32 = 8
@@ -1945,6 +1946,120 @@ fn bw_edge_feeds_phi(tape: Words, edge_row: U32, phi: U32, src: U32) -> Bool {
 // Post-Phase-1 pass: eliminate redundant `cmp` in 3-way compare cascades (`if a < b ... else if a > b ...`)
 // when a single-predecessor block immediately branches on the same integer compare operands as its predecessor,
 // and eliminate redundant `test` when the immediately preceding ALU op already set ZF/SF.
+// Coalesce runs of 4 consecutive bounds-elided constant-0 U64 stores (or 8 U32 stores)
+// on the same register-homed RO array/view base into `vxorps xmm0, xmm0, xmm0; vmovdqu [base+disp], ymm0`.
+fn bw_coalesce_zero_stores(code: Words, tape: Words, bw_rows: Words, probes: Words, actions: Words, has_vectors: Bool) -> Unit {
+    if !x86_v3(code) || debug_tape_preserved(tape) || has_vectors || actions.length == 0 { return; }
+    let end = tape.length;
+    var row = 7u32;
+    var run_rows: Array<U32> = [];
+    var run_base = X86_REG_NONE;
+    var run_seg = 0u32;
+    var run_elem = 0u32; // 4 or 8
+    var run_disp0 = 0u32;
+    var run_next = 0u32;
+    var run_len = 0u32;
+    var prev_emitted_zero = false;
+    var prev_zero_seg = 0u32;
+    while row < end {
+        let op = tape[row];
+        if op == OP_DEBUG || op == OP_TOMBSTONE || op == OP_CONST || op == OP_ARG_LINK || op == OP_ALIAS {
+            row = row + 7;
+            continue;
+        }
+        let rb = (row / 7) * BW_ROW_STRIDE;
+        let plan = bw_rows[rb + BW_F_PLAN];
+        if plan == BW_PLAN_SKIP {
+            row = row + 7;
+            continue;
+        }
+        var matched = false;
+        var m_base = X86_REG_NONE;
+        var m_elem = 0u32;
+        var m_disp = 0u32;
+        let m_seg = bw_rows[rb + BW_F_SEG];
+        if plan == BW_PLAN_SLOT_FAST && op == OP_RUNTIME_CALL && tape[row + 3] == 0 {
+            let ac_z = bw_rows[rb + BW_F_AUX];
+            if ac_z + 2 < actions.length && actions[ac_z] == row {
+                let flg_z = actions[ac_z + 2];
+                let akind_z = flg_z & U32_LOW31_MASK;
+                let pi_z = actions[ac_z + 1];
+                let pflg_z = probes[pi_z + 2];
+                let svc_z = tape[row + 1] & RUNTIME_SVC_MASK;
+                let is_w64 = svc_z == SVC_ARRAY_SET64 || svc_z == SVC_VIEW_SET64;
+                let is_w32 = (svc_z == SVC_ARRAY_SET32 || svc_z == SVC_VIEW_SET32) && !native_slot_call_is_u8(tape, row);
+                if (flg_z & U32_SIGN_BIT) != 0 && akind_z < 2 && (pflg_z & PROBE_RO_MASK) != 0 && (is_w64 || is_w32) {
+                    let sreg_z = x86_home_reg(code, probes[pi_z + 3]);
+                    let a0_z = tape[row + 2];
+                    let a1_z = if a0_z != 0 { tape[a0_z + 2] } else { 0u32 };
+                    let a2_z = if a1_z != 0 { tape[a1_z + 2] } else { 0u32 };
+                    if sreg_z < 16 && a1_z != 0 && a2_z != 0 {
+                        let idx_z = unalias(tape, tape[a1_z + 1]);
+                        let val_z = unalias(tape, tape[a2_z + 1]);
+                        if tape[idx_z] == OP_CONST && tape[val_z] == OP_CONST &&
+                            integer_type(tape[val_z + 6]) && constant_bits_at(tape, val_z) == 0u64 {
+                            let cidx = constant_bits_at(tape, idx_z);
+                            let sc_z = if is_w64 { 3u32 } else { 2u32 };
+                            if (cidx << u32_pair(sc_z, 0)) <= u32_pair(2147483615u32, 0) {
+                                var p_hit = false;
+                                var pz = 0u32;
+                                while pz < probes.length {
+                                    if probes[pz] == row { p_hit = true; break; }
+                                    pz = pz + 6;
+                                }
+                                if !p_hit {
+                                    matched = true;
+                                    m_base = sreg_z;
+                                    m_elem = if is_w64 { 8u32 } else { 4u32 };
+                                    m_disp = u32_low(cidx) << sc_z;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            if run_len != 0 && m_base == run_base && m_seg == run_seg && m_elem == run_elem && m_disp == run_next {
+                if run_len < run_rows.length { run_rows[run_len] = row; } else { run_rows.push(row); }
+                run_len = run_len + 1;
+                run_next = run_next + m_elem;
+                let need_n = if m_elem == 8 { 4u32 } else { 8u32 };
+                if run_len == need_n {
+                    var k = 0u32;
+                    while k + 1 < need_n {
+                        let rbk = (run_rows[k] / 7) * BW_ROW_STRIDE;
+                        bw_rows[rbk + BW_F_PLAN] = BW_PLAN_SKIP;
+                        k = k + 1;
+                    }
+                    let rblast = (run_rows[need_n - 1] / 7) * BW_ROW_STRIDE;
+                    let need_vx = if prev_emitted_zero && prev_zero_seg == m_seg { 0u32 } else { 16u32 };
+                    bw_rows[rblast + BW_F_PLAN] = BW_PLAN_ZERO32;
+                    bw_rows[rblast + BW_F_AUX] = m_base | need_vx;
+                    bw_rows[rblast + BW_F_AUX2] = run_disp0;
+                    tape[6] = tape[6] | 64u32;
+                    prev_emitted_zero = true;
+                    prev_zero_seg = m_seg;
+                    run_len = 0;
+                }
+            } else {
+                if run_len != 0 || m_seg != prev_zero_seg { prev_emitted_zero = false; }
+                if run_rows.length == 0 { run_rows.push(row); } else { run_rows[0] = row; }
+                run_base = m_base;
+                run_seg = m_seg;
+                run_elem = m_elem;
+                run_disp0 = m_disp;
+                run_next = m_disp + m_elem;
+                run_len = 1;
+            }
+        } else {
+            run_len = 0;
+            prev_emitted_zero = false;
+        }
+        row = row + 7;
+    }
+}
+
 fn bw_mark_cmp_flag_reuse(code: Words, tape: Words, bw_rows: Words, probes: Words, fast_push: Words, bot_loops: Words) -> Unit {
     let end = tape.length;
     var row = 7u32;
@@ -4196,8 +4311,8 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
             let bh_rb = (bhdr_cfg / 7) * BW_ROW_STRIDE;
             bw_rows[bh_rb + BW_F_CFG] = bw_rows[bh_rb + BW_F_CFG] + 2u32;
         }
+        let blb_cfg = bot_loops[bi_cfg + 4];
         if (bot_loops[bi_cfg + 5] & U32_BIT28) != 0 {
-            let blb_cfg = bot_loops[bi_cfg + 4];
             var bbr_cfg = tape[blb_cfg + 2] + 7;
             while bbr_cfg < blb_cfg && tape[bbr_cfg] != OP_BRANCH { bbr_cfg = bbr_cfg + 7; }
             if bbr_cfg < blb_cfg {
@@ -4206,6 +4321,12 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                     let bex_rb = (bex_cfg / 7) * BW_ROW_STRIDE;
                     bw_rows[bex_rb + BW_F_CFG] = bw_rows[bex_rb + BW_F_CFG] + 2u32;
                 }
+            }
+        } else if blb_cfg != 0 && blb_cfg < end {
+            let bft_cfg = native_next_real(tape, blb_cfg);
+            if bft_cfg != 0 && bft_cfg < end && tape[bft_cfg] == OP_BLOCK {
+                let bft_rb = (bft_cfg / 7) * BW_ROW_STRIDE;
+                bw_rows[bft_rb + BW_F_CFG] = bw_rows[bft_rb + BW_F_CFG] + 2u32;
             }
         }
         bi_cfg = bi_cfg + 8;
@@ -6729,6 +6850,9 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
     }
     // Eliminate redundant `cmp`/`test` in 3-way compare cascades and producer-to-branch pairs before Phase 2 emission.
     bw_mark_cmp_flag_reuse(code, tape, bw_rows, probes, &fast_push, &bot_loops);
+    if !check_clobbers {
+        bw_coalesce_zero_stores(code, tape, bw_rows, probes, actions, has_vectors);
+    }
     // Compute per-segment available volatile GP register pools.
     let seg_pool_buf: Array<U32> = [];
     let seg_pool = &seg_pool_buf;
@@ -7083,14 +7207,18 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
                     if is_wide_iv { code_bytes(ins, 72u32, 1); }
                     code_bytes(ins, 131u32 | ((X86_MOD_REG | (7u32 << 3)) << 8) | (k_off << 16), 3);
                 } else if k_off != 0 {
-                    let _ = x86_mem_base(ins, 141, X86_REG_RAX, iv_reg, k_off, is_wide_iv);
-                    if lim_is_reg { let _ = x86_alu_home(ins, 70, is_wide_iv, lim_val); }
+                    let kd_r = (step_jcc >> 26) & 15u32;
+                    let _ = x86_mem_base(ins, 141, kd_r, iv_reg, k_off, is_wide_iv);
+                    if lim_is_reg { let _ = x86_alu_reg_home(ins, 70, is_wide_iv, kd_r, lim_val); }
                     else if lim_val <= 127u32 {
-                        if is_wide_iv { code_bytes(ins, 72u32, 1); }
-                        code_bytes(ins, 131u32 | ((X86_MOD_REG | (7u32 << 3)) << 8) | (lim_val << 16), 3);
+                        let rex_kd = (if is_wide_iv { 72u32 } else { 64u32 }) | (kd_r >> 3);
+                        if rex_kd != 64 { code_bytes(ins, rex_kd, 1); }
+                        code_bytes(ins, 131u32 | ((X86_MOD_REG | (7u32 << 3) | (kd_r & 7)) << 8) | (lim_val << 16), 3);
                     } else {
-                        if is_wide_iv { code_bytes(ins, 72u32, 1); }
-                        code_bytes(ins, 61u32, 1); code_bytes(ins, lim_val, 4);
+                        let rex_kd = (if is_wide_iv { 72u32 } else { 64u32 }) | (kd_r >> 3);
+                        if rex_kd != 64 { code_bytes(ins, rex_kd, 1); }
+                        code_bytes(ins, 129u32 | ((X86_MOD_REG | (7u32 << 3) | (kd_r & 7)) << 8), 2);
+                        code_bytes(ins, lim_val, 4);
                     }
                 } else if lim_is_reg {
                     let _ = x86_alu_reg_home(ins, 70, is_wide_iv, iv_reg, lim_val);
@@ -7198,6 +7326,15 @@ fn x86_emit_backward_function(ctx: NativeEmitCtx, plan: Words) -> U32 {
             let fborrow = if akind == 1 { 1u32 } else { 0u32 };
             let fpi_tag = api_cur | STUB_FAST_PUSH_FLAG | (flen_r << STUB_LEN_REG_SHIFT) | (fdata_r << STUB_DATA_REG_SHIFT);
             stubs.push(r1_fp - fjae); stubs.push(r1_fp - fdone); stubs.push(brow); stubs.push(probes[api_cur + 1]); stubs.push(fborrow); stubs.push(fpi_tag);
+        } else if plan == BW_PLAN_ZERO32 {
+            let z_aux = bw_rows[rb + BW_F_AUX];
+            let z_base = z_aux & 15u32;
+            let z_vxor = (z_aux & 16u32) != 0;
+            let z_disp = bw_rows[rb + BW_F_AUX2];
+            bw_reset_ins(ins, bcode[1]);
+            if z_vxor { let _ = x86_vex_vxorps_zero(ins, 0); }
+            let _ = x86_vex_vmovdqu256_base(ins, 0, z_base, z_disp, true);
+            let _ = bw_prepend_ins(bcode, ins);
         } else if plan == BW_PLAN_SLOT_FAST {
             let ac_sf = bw_rows[rb + BW_F_AUX];
             let api_sf = actions[ac_sf + 1];
