@@ -323,14 +323,85 @@ function isAsmRegister(word: string): boolean {
   return /^([xw](?:[0-9]|[12][0-9]|30)|[xy]mm(?:[0-9]|1[0-5]))$/.test(word);
 }
 
+function highlightAsmDirectiveRest(rest: string): string {
+  let out = '';
+  let i = 0;
+  while (i < rest.length) {
+    const ch = rest[i];
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < rest.length && rest[j] !== '"') {
+        if (rest[j] === '\\' && j + 1 < rest.length) j += 2;
+        else j += 1;
+      }
+      if (j < rest.length) j += 1;
+      out += `<span class="dew-str">${escapeHtml(rest.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch) || (ch === '-' && i + 1 < rest.length && /[0-9]/.test(rest[i + 1]) && (i === 0 || /[\s,]/.test(rest[i - 1])))) {
+      let j = i + 1;
+      while (j < rest.length && /[0-9a-fA-FxX]/.test(rest[j])) j += 1;
+      out += `<span class="dew-num">${escapeHtml(rest.slice(i, j))}</span>`;
+      i = j;
+      continue;
+    }
+    out += escapeHtml(ch);
+    i += 1;
+  }
+  return out;
+}
+
+function highlightAsmComment(comment: string): string {
+  let out = '';
+  let i = 0;
+  let plainStart = 0;
+  while (i < comment.length) {
+    const ch = comment[i];
+    if (ch === '"' || (ch === 'w' && i + 1 < comment.length && comment[i + 1] === '"' && (i === 0 || comment[i - 1] === ' '))) {
+      if (i > plainStart) {
+        out += `<span class="dew-cmt">${escapeHtml(comment.slice(plainStart, i))}</span>`;
+      }
+      let j = ch === 'w' ? i + 2 : i + 1;
+      while (j < comment.length && comment[j] !== '"') {
+        if (comment[j] === '\\' && j + 1 < comment.length) j += 2;
+        else j += 1;
+      }
+      if (j < comment.length) j += 1;
+      out += `<span class="dew-str">${escapeHtml(comment.slice(i, j))}</span>`;
+      i = j;
+      plainStart = j;
+      continue;
+    }
+    i += 1;
+  }
+  if (plainStart < comment.length) {
+    out += `<span class="dew-cmt">${escapeHtml(comment.slice(plainStart))}</span>`;
+  }
+  return out;
+}
+
 export function highlightAsm(source: string): string {
   const lines = source.split('\n');
   return lines
     .map((line) => {
-      // Split comment (# ..., // ..., ; ...) while keeping '#' immediates like #0x10 intact
+      // Split comment (# ..., // ..., ; ...) while skipping quoted strings and '#' immediates like #0x10
       let commentIdx = -1;
+      let inString = false;
       for (let i = 0; i < line.length; i += 1) {
         const ch = line[i];
+        if (inString) {
+          if (ch === '\\' && i + 1 < line.length) {
+            i += 1;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+          continue;
+        }
         const next = i + 1 < line.length ? line[i + 1] : '';
         if ((ch === '/' && next === '/') || ch === ';') {
           commentIdx = i;
@@ -352,10 +423,10 @@ export function highlightAsm(source: string): string {
         // Function or block label
         html = `<span class="dew-fn">${escapeHtml(codePart)}</span>`;
       } else if (trimmed.startsWith('.')) {
-        // Assembler directive (.text, .globl, .intel_syntax, .word, ...)
+        // Assembler directive (.text, .globl, .intel_syntax, .ascii, .long, .word, ...)
         const m = /^(\s*)(\.[A-Za-z0-9_]+)(.*)$/.exec(codePart);
         if (m) {
-          html = `${escapeHtml(m[1])}<span class="dew-attr">${escapeHtml(m[2])}</span>${escapeHtml(m[3])}`;
+          html = `${escapeHtml(m[1])}<span class="dew-attr">${escapeHtml(m[2])}</span>${highlightAsmDirectiveRest(m[3])}`;
         } else {
           html = escapeHtml(codePart);
         }
@@ -418,7 +489,7 @@ export function highlightAsm(source: string): string {
       }
 
       if (commentPart) {
-        html += `<span class="dew-cmt">${escapeHtml(commentPart)}</span>`;
+        html += highlightAsmComment(commentPart);
       }
       return html;
     })

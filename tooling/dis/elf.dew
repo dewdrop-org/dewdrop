@@ -1,6 +1,7 @@
 // dewdis: Bounds-checked ELF64 section, symbol table, and .rela.text relocation reader.
-// Extracts .text byte span, sorted function symbols, and relocation target names
-// so x86_64, aarch64, and riscv64 disassemblers emit clean standalone assembly.
+// Extracts .text code/literal-pool spans, optional .rodata section, sorted function
+// symbols, and relocation target names so x86_64, aarch64, and riscv64 disassemblers
+// emit clean standalone assembly with readable string literals and read-only data.
 
 pub struct ElfTextView {
     is_elf: Bool
@@ -9,6 +10,17 @@ pub struct ElfTextView {
     text_off: U32
     text_size: U32
     text_addr: U64
+    code_size: U32
+    pool_rel: U32
+    rodata_idx: U32
+    rodata_off: U32
+    rodata_size: U32
+    rodata_addr: U64
+    sym_off: U32
+    sym_size: U32
+    sym_entsize: U32
+    str_off: U32
+    str_size: U32
 }
 
 fn elf_name_eq(data: Ref<Array<U8>>, off: U32, want: String) -> Bool {
@@ -31,6 +43,28 @@ fn elf_cstr_end(data: Ref<Array<U8>>, start: U32, limit: U32) -> U32 {
     cur
 }
 
+fn elf_empty_view(is_elf: Bool, machine: U32, raw_size: U32) -> ElfTextView {
+    ElfTextView::{
+        is_elf: is_elf
+        machine: machine
+        text_idx: 0u32
+        text_off: 0u32
+        text_size: raw_size
+        text_addr: 0u64
+        code_size: raw_size
+        pool_rel: raw_size
+        rodata_idx: 0u32
+        rodata_off: 0u32
+        rodata_size: 0u32
+        rodata_addr: 0u64
+        sym_off: 0u32
+        sym_size: 0u32
+        sym_entsize: 24u32
+        str_off: 0u32
+        str_size: 0u32
+    }
+}
+
 pub fn elf_parse_text_and_syms(
     data: Ref<Array<U8>>,
     sym_offs: Ref<Array<U32>>,
@@ -44,14 +78,7 @@ pub fn elf_parse_text_and_syms(
     if data.length < 64u32 ||
        data[0] != 127u8 || data[1] != 69u8 || data[2] != 76u8 || data[3] != 70u8 ||
        data[4] != 2u8 || data[5] != 1u8 {
-        return ElfTextView::{
-            is_elf: false
-            machine: 0u32
-            text_idx: 0u32
-            text_off: 0u32
-            text_size: data.length
-            text_addr: 0u64
-        };
+        return elf_empty_view(false, 0u32, data.length);
     }
 
     let machine = dis_rd_u16(data, 18u32);
@@ -61,27 +88,13 @@ pub fn elf_parse_text_and_syms(
     let shstrndx = dis_rd_u16(data, 62u32);
 
     if shoff_u64 > 2147483647u64 || shentsize < 64u32 || shnum == 0u32 || shstrndx >= shnum {
-        return ElfTextView::{
-            is_elf: true
-            machine: machine
-            text_idx: 0u32
-            text_off: 0u32
-            text_size: 0u32
-            text_addr: 0u64
-        };
+        return elf_empty_view(true, machine, 0u32);
     }
 
     let shoff = u32_low(shoff_u64);
     let shstr_hdr = shoff + shstrndx * shentsize;
     if shstr_hdr + 64u32 > data.length {
-        return ElfTextView::{
-            is_elf: true
-            machine: machine
-            text_idx: 0u32
-            text_off: 0u32
-            text_size: 0u32
-            text_addr: 0u64
-        };
+        return elf_empty_view(true, machine, 0u32);
     }
     let shstr_off = u32_low(dis_rd_u64(data, shstr_hdr + 24u32));
 
@@ -89,6 +102,10 @@ pub fn elf_parse_text_and_syms(
     var text_off = 0u32;
     var text_size = 0u32;
     var text_addr = 0u64;
+    var rodata_idx = 0u32;
+    var rodata_off = 0u32;
+    var rodata_size = 0u32;
+    var rodata_addr = 0u64;
     var sym_off = 0u32;
     var sym_size = 0u32;
     var sym_entsize = 24u32;
@@ -115,6 +132,11 @@ pub fn elf_parse_text_and_syms(
                 text_off = s_off;
                 text_size = s_size;
                 text_addr = s_addr;
+            } else if sh_type == 1u32 && elf_name_eq(data, shstr_off + name_off, ".rodata") {
+                rodata_idx = idx;
+                rodata_off = s_off;
+                rodata_size = s_size;
+                rodata_addr = s_addr;
             } else if sh_type == 2u32 && elf_name_eq(data, shstr_off + name_off, ".symtab") {
                 sym_off = s_off;
                 sym_size = s_size;
@@ -131,6 +153,18 @@ pub fn elf_parse_text_and_syms(
         idx = idx + 1u32;
     }
 
+    if text_off + text_size > data.length {
+        text_size = if text_off < data.length { data.length - text_off } else { 0u32 };
+    }
+    if rodata_off + rodata_size > data.length {
+        rodata_size = if rodata_off < data.length { data.length - rodata_off } else { 0u32 };
+    }
+
+    var dollar_d = 0u32;
+    var func_count = 0u32;
+    var sized_func_count = 0u32;
+    var max_func_end = 0u32;
+
     // Collect defined symbols in .text
     let str_end = str_off + str_size;
     if sym_size > 0u32 && str_size > 0u32 && text_idx > 0u32 {
@@ -143,17 +177,33 @@ pub fn elf_parse_text_and_syms(
             let st_info = dis_rd_u8(data, e + 4u32);
             let st_shndx = dis_rd_u16(data, e + 6u32);
             let st_val = dis_rd_u64(data, e + 8u32);
+            let st_size = dis_rd_u64(data, e + 16u32);
             let st_type = st_info & 15u32;
-            // STT_NOTYPE (0) or STT_FUNC (2) inside .text with non-empty, non-mapping ($x/$d) name
+            // STT_NOTYPE (0) or STT_FUNC (2) inside .text
             if st_shndx == text_idx && st_name > 0u32 && (st_type == 2u32 || st_type == 0u32) {
                 let ns = str_off + st_name;
                 let ne = elf_cstr_end(data, ns, str_end);
-                if ne > ns && data[ns] != 36u8 {
-                    let rel_val = if st_val >= text_addr { u32_low(st_val - text_addr) } else { u32_low(st_val) };
+                let rel_val = if st_val >= text_addr { u32_low(st_val - text_addr) } else { u32_low(st_val) };
+                if ne - ns == 2u32 && data[ns] == 36u8 && data[ns + 1u32] == 100u8 {
+                    // "$d" mapping symbol marks start of embedded data in .text (e.g. AArch64)
+                    if rel_val > 0u32 && rel_val < text_size && (dollar_d == 0u32 || rel_val < dollar_d) {
+                        dollar_d = rel_val;
+                    }
+                } else if ne > ns && data[ns] != 36u8 {
                     if rel_val <= text_size {
                         sym_offs.push(rel_val);
                         sym_nstarts.push(ns);
                         sym_nends.push(ne);
+                        if st_type == 2u32 {
+                            func_count = func_count + 1u32;
+                            if st_size > 0u64 && st_size <= 2147483647u64 {
+                                let fend = rel_val + u32_low(st_size);
+                                if fend <= text_size {
+                                    sized_func_count = sized_func_count + 1u32;
+                                    if fend > max_func_end { max_func_end = fend; }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -209,8 +259,29 @@ pub fn elf_parse_text_and_syms(
         }
     }
 
-    if text_off + text_size > data.length {
-        text_size = if text_off < data.length { data.length - text_off } else { 0u32 };
+    var code_size = text_size;
+    var pool_rel = text_size;
+    if dollar_d > 0u32 && dollar_d < text_size {
+        pool_rel = dollar_d;
+        code_size = if max_func_end > 0u32 && max_func_end <= dollar_d { max_func_end } else { dollar_d };
+    } else if func_count > 0u32 && func_count == sized_func_count && max_func_end > 0u32 && max_func_end < text_size {
+        let aligned = (max_func_end + 3u32) & 4294967292u32;
+        if aligned < text_size {
+            var only_code_pad = true;
+            var pi = aligned;
+            while pi < text_size {
+                let pb = dis_rd_u8(data, text_off + pi);
+                if pb != 204u32 && pb != 144u32 {
+                    only_code_pad = false;
+                    break;
+                }
+                pi = pi + 1u32;
+            }
+            if !only_code_pad {
+                code_size = max_func_end;
+                pool_rel = aligned;
+            }
+        }
     }
 
     ElfTextView::{
@@ -220,6 +291,17 @@ pub fn elf_parse_text_and_syms(
         text_off: text_off
         text_size: text_size
         text_addr: text_addr
+        code_size: code_size
+        pool_rel: pool_rel
+        rodata_idx: rodata_idx
+        rodata_off: rodata_off
+        rodata_size: rodata_size
+        rodata_addr: rodata_addr
+        sym_off: sym_off
+        sym_size: sym_size
+        sym_entsize: sym_entsize
+        str_off: str_off
+        str_size: str_size
     }
 }
 
@@ -244,4 +326,370 @@ pub fn elf_find_sym_at(sym_offs: Ref<Array<U32>>, target: U32) -> U32 {
         i = i + 1u32;
     }
     4294967295u32
+}
+
+pub fn elf_add_pool_ref(pool_refs: Ref<Array<U32>>, target: U32) -> Unit {
+    var i = 0u32;
+    while i < pool_refs.length {
+        if pool_refs[i] == target { return; }
+        if pool_refs[i] > target { break; }
+        i = i + 1u32;
+    }
+    pool_refs.push(target);
+    var j = pool_refs.length - 1u32;
+    while j > i {
+        pool_refs[j] = pool_refs[j - 1u32];
+        j = j - 1u32;
+    }
+    pool_refs[i] = target;
+}
+
+fn elf_has_pool_ref(pool_refs: Ref<Array<U32>>, target: U32) -> Bool {
+    var i = 0u32;
+    while i < pool_refs.length {
+        if pool_refs[i] == target { return true; }
+        if pool_refs[i] > target { return false; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn elf_is_utf8_cont(b: U32) -> Bool {
+    b >= 128u32 && b <= 191u32
+}
+
+pub fn elf_is_printable_text(data: Ref<Array<U8>>, start: U32, len: U32) -> Bool {
+    if len == 0u32 { return true; }
+    if start > data.length || len > data.length - start { return false; }
+    var i = 0u32;
+    while i < len {
+        let b = dis_rd_u8(data, start + i);
+        if (b >= 32u32 && b <= 126u32) || b == 9u32 || b == 10u32 || b == 13u32 {
+            i = i + 1u32;
+        } else if b >= 194u32 && b <= 223u32 && i + 1u32 < len &&
+                  elf_is_utf8_cont(dis_rd_u8(data, start + i + 1u32)) {
+            i = i + 2u32;
+        } else if b >= 224u32 && b <= 239u32 && i + 2u32 < len &&
+                  elf_is_utf8_cont(dis_rd_u8(data, start + i + 1u32)) &&
+                  elf_is_utf8_cont(dis_rd_u8(data, start + i + 2u32)) {
+            i = i + 3u32;
+        } else if b >= 240u32 && b <= 244u32 && i + 3u32 < len &&
+                  elf_is_utf8_cont(dis_rd_u8(data, start + i + 1u32)) &&
+                  elf_is_utf8_cont(dis_rd_u8(data, start + i + 2u32)) &&
+                  elf_is_utf8_cont(dis_rd_u8(data, start + i + 3u32)) {
+            i = i + 4u32;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn elf_is_utf16le_ascii(data: Ref<Array<U8>>, start: U32, len: U32) -> Bool {
+    if len < 2u32 || (len & 1u32) != 0u32 { return false; }
+    if start > data.length || len > data.length - start { return false; }
+    var i = 0u32;
+    while i < len {
+        let lo = dis_rd_u8(data, start + i);
+        let hi = dis_rd_u8(data, start + i + 1u32);
+        if hi != 0u32 { return false; }
+        if !((lo >= 32u32 && lo <= 126u32) || lo == 9u32 || lo == 10u32 || lo == 13u32) {
+            return false;
+        }
+        i = i + 2u32;
+    }
+    true
+}
+
+fn elf_emit_escaped_byte(out: Ref<Array<U8>>, c: U8) -> Unit {
+    if c == 34u8 { dis_str(out, "\\\""); }
+    else if c == 92u8 { dis_str(out, "\\\\"); }
+    else if c == 10u8 { dis_str(out, "\\n"); }
+    else if c == 13u8 { dis_str(out, "\\r"); }
+    else if c == 9u8 { dis_str(out, "\\t"); }
+    else if (c >= 32u8 && c <= 126u8) || c >= 128u8 { dis_ch(out, c); }
+    else {
+        dis_str(out, "\\x");
+        dis_hex_u8(out, c);
+    }
+}
+
+pub fn elf_emit_quoted_bytes(
+    out: Ref<Array<U8>>,
+    data: Ref<Array<U8>>,
+    start: U32,
+    len: U32,
+    max_len: U32,
+) -> Unit {
+    dis_ch(out, 34u8);
+    let clamped = if start >= data.length { 0u32 }
+        else if len > data.length - start { data.length - start }
+        else { len };
+    var limit = clamped;
+    var truncated = false;
+    if max_len > 0u32 && limit > max_len {
+        limit = max_len;
+        while limit > 0u32 && elf_is_utf8_cont(dis_rd_u8(data, start + limit)) {
+            limit = limit - 1u32;
+        }
+        truncated = true;
+    }
+    var i = 0u32;
+    while i < limit {
+        elf_emit_escaped_byte(out, data[start + i]);
+        i = i + 1u32;
+    }
+    if truncated { dis_str(out, "..."); }
+    dis_ch(out, 34u8);
+}
+
+fn elf_emit_utf16le_preview(
+    out: Ref<Array<U8>>,
+    data: Ref<Array<U8>>,
+    start: U32,
+    len: U32,
+    max_chars: U32,
+) -> Unit {
+    dis_str(out, "w\"");
+    let chars = len >> 1u32;
+    let limit = if max_chars > 0u32 && chars > max_chars { max_chars } else { chars };
+    var i = 0u32;
+    while i < limit {
+        elf_emit_escaped_byte(out, data[start + (i << 1u32)]);
+        i = i + 1u32;
+    }
+    if max_chars > 0u32 && chars > max_chars { dis_str(out, "..."); }
+    dis_ch(out, 34u8);
+}
+
+pub fn elf_annotate_pool_ref(
+    out: Ref<Array<U8>>,
+    data: Ref<Array<U8>>,
+    text_off: U32,
+    text_size: U32,
+    pool_rel: U32,
+    target_rel: U32,
+) -> Unit {
+    if target_rel < pool_rel || target_rel >= text_size { return; }
+    dis_str(out, " -> .L");
+    dis_hex_pad(out, u32_pair(target_rel, 0u32), 4u32);
+    if target_rel + 4u32 <= text_size {
+        let slen = dis_rd_u32(data, text_off + target_rel);
+        let avail = text_size - (target_rel + 4u32);
+        if slen <= avail {
+            if elf_is_printable_text(data, text_off + target_rel + 4u32, slen) {
+                dis_ch(out, 32u8);
+                elf_emit_quoted_bytes(out, data, text_off + target_rel + 4u32, slen, 48u32);
+            } else if elf_is_utf16le_ascii(data, text_off + target_rel + 4u32, slen) {
+                dis_ch(out, 32u8);
+                elf_emit_utf16le_preview(out, data, text_off + target_rel + 4u32, slen, 48u32);
+            }
+        }
+    }
+}
+
+fn elf_emit_byte_lines(
+    out: Ref<Array<U8>>,
+    data: Ref<Array<U8>>,
+    base_off: U32,
+    start: U32,
+    end: U32,
+) -> Unit {
+    var cur = start;
+    while cur < end {
+        let line_end = if cur + 8u32 < end { cur + 8u32 } else { end };
+        dis_str(out, "  .byte ");
+        var i = cur;
+        while i < line_end {
+            if i > cur { dis_str(out, ", "); }
+            dis_hex_u32(out, dis_rd_u8(data, base_off + i));
+            i = i + 1u32;
+        }
+        dis_nl(out);
+        cur = line_end;
+    }
+}
+
+pub fn elf_emit_literal_pool(
+    out: Ref<Array<U8>>,
+    data: Ref<Array<U8>>,
+    view: ElfTextView,
+    pool_refs: Ref<Array<U32>>,
+    cmt: String,
+    word_dir: String,
+) -> Unit {
+    if view.pool_rel >= view.text_size { return; }
+    dis_nl(out);
+    dis_str(out, cmt);
+    dis_str(out, " .rodata (literal pool)\n");
+
+    var off = view.pool_rel;
+    while off < view.text_size {
+        var next_ref = view.text_size;
+        var ri = 0u32;
+        while ri < pool_refs.length {
+            if pool_refs[ri] > off {
+                next_ref = pool_refs[ri];
+                break;
+            }
+            ri = ri + 1u32;
+        }
+
+        if off + 4u32 <= next_ref {
+            let slen = dis_rd_u32(data, view.text_off + off);
+            let avail = next_ref - (off + 4u32);
+            if slen <= avail && (slen > 0u32 || elf_has_pool_ref(pool_refs, off)) &&
+               elf_is_printable_text(data, view.text_off + off + 4u32, slen) {
+                dis_str(out, ".L");
+                dis_hex_pad(out, u32_pair(off, 0u32), 4u32);
+                dis_str(out, ":\n");
+                dis_str(out, "  ");
+                dis_str(out, word_dir);
+                dis_ch(out, 32u8);
+                dis_u32(out, slen);
+                if slen == 0u32 {
+                    dis_str(out, "    ");
+                    dis_str(out, cmt);
+                    dis_str(out, " \"\"\n");
+                } else {
+                    dis_nl(out);
+                    dis_str(out, "  .ascii ");
+                    elf_emit_quoted_bytes(out, data, view.text_off + off + 4u32, slen, 0u32);
+                    dis_nl(out);
+                }
+                let raw_end = off + 4u32 + slen;
+                let aligned_end = (raw_end + 3u32) & 4294967292u32;
+                let pad_lim = if aligned_end < next_ref { aligned_end } else { next_ref };
+                var all_zero = true;
+                var pz = raw_end;
+                while pz < pad_lim {
+                    if dis_rd_u8(data, view.text_off + pz) != 0u32 {
+                        all_zero = false;
+                        break;
+                    }
+                    pz = pz + 1u32;
+                }
+                off = if all_zero { pad_lim } else { raw_end };
+                continue;
+            }
+            if slen > 0u32 && slen <= avail &&
+               elf_is_utf16le_ascii(data, view.text_off + off + 4u32, slen) {
+                dis_str(out, ".L");
+                dis_hex_pad(out, u32_pair(off, 0u32), 4u32);
+                dis_str(out, ":\n");
+                dis_str(out, "  ");
+                dis_str(out, word_dir);
+                dis_ch(out, 32u8);
+                dis_u32(out, slen);
+                dis_str(out, "    ");
+                dis_str(out, cmt);
+                dis_ch(out, 32u8);
+                elf_emit_utf16le_preview(out, data, view.text_off + off + 4u32, slen, 0u32);
+                dis_nl(out);
+                elf_emit_byte_lines(out, data, view.text_off, off + 4u32, off + 4u32 + slen);
+                let raw_end = off + 4u32 + slen;
+                let aligned_end = (raw_end + 3u32) & 4294967292u32;
+                let pad_lim = if aligned_end < next_ref { aligned_end } else { next_ref };
+                var all_zero = true;
+                var pz = raw_end;
+                while pz < pad_lim {
+                    if dis_rd_u8(data, view.text_off + pz) != 0u32 {
+                        all_zero = false;
+                        break;
+                    }
+                    pz = pz + 1u32;
+                }
+                off = if all_zero { pad_lim } else { raw_end };
+                continue;
+            }
+        }
+
+        dis_str(out, ".L");
+        dis_hex_pad(out, u32_pair(off, 0u32), 4u32);
+        dis_str(out, ":\n");
+        elf_emit_byte_lines(out, data, view.text_off, off, next_ref);
+        off = next_ref;
+    }
+}
+
+pub fn elf_emit_rodata_section(
+    out: Ref<Array<U8>>,
+    data: Ref<Array<U8>>,
+    view: ElfTextView,
+) -> Unit {
+    if !view.is_elf || view.rodata_idx == 0u32 || view.rodata_size == 0u32 { return; }
+
+    let rsym_offs: Array<U32> = [];
+    let rsym_nstarts: Array<U32> = [];
+    let rsym_nends: Array<U32> = [];
+
+    let str_end = view.str_off + view.str_size;
+    if view.sym_size > 0u32 && view.str_size > 0u32 {
+        let sym_count = view.sym_size / view.sym_entsize;
+        var si = 0u32;
+        while si < sym_count {
+            let e = view.sym_off + si * view.sym_entsize;
+            if e + 24u32 > data.length { break; }
+            let st_name = dis_rd_u32(data, e);
+            let st_info = dis_rd_u8(data, e + 4u32);
+            let st_shndx = dis_rd_u16(data, e + 6u32);
+            let st_val = dis_rd_u64(data, e + 8u32);
+            let st_type = st_info & 15u32;
+            if st_shndx == view.rodata_idx && st_name > 0u32 && st_type != 3u32 {
+                let ns = view.str_off + st_name;
+                let ne = elf_cstr_end(data, ns, str_end);
+                if ne > ns && data[ns] != 36u8 {
+                    let rel_val = if st_val >= view.rodata_addr { u32_low(st_val - view.rodata_addr) } else { u32_low(st_val) };
+                    if rel_val < view.rodata_size {
+                        rsym_offs.push(rel_val);
+                        rsym_nstarts.push(ns);
+                        rsym_nends.push(ne);
+                    }
+                }
+            }
+            si = si + 1u32;
+        }
+        var k = 1u32;
+        while k < rsym_offs.length {
+            let ko = rsym_offs[k];
+            let ks = rsym_nstarts[k];
+            let ke = rsym_nends[k];
+            var j = k;
+            while j > 0u32 && rsym_offs[j - 1u32] > ko {
+                rsym_offs[j] = rsym_offs[j - 1u32];
+                rsym_nstarts[j] = rsym_nstarts[j - 1u32];
+                rsym_nends[j] = rsym_nends[j - 1u32];
+                j = j - 1u32;
+            }
+            rsym_offs[j] = ko;
+            rsym_nstarts[j] = ks;
+            rsym_nends[j] = ke;
+            k = k + 1u32;
+        }
+    }
+
+    dis_nl(out);
+    dis_str(out, ".section .rodata\n");
+    var cur = 0u32;
+    var sym_i = 0u32;
+    while cur < view.rodata_size {
+        while sym_i < rsym_offs.length && rsym_offs[sym_i] <= cur {
+            if rsym_offs[sym_i] == cur {
+                dis_slice(out, data, rsym_nstarts[sym_i], rsym_nends[sym_i]);
+                dis_str(out, ":\n");
+            }
+            sym_i = sym_i + 1u32;
+        }
+        let seg_end = if sym_i < rsym_offs.length { rsym_offs[sym_i] } else { view.rodata_size };
+        let seg_len = seg_end - cur;
+        if seg_len >= 2u32 && dis_rd_u8(data, view.rodata_off + seg_end - 1u32) == 0u32 &&
+           elf_is_printable_text(data, view.rodata_off + cur, seg_len - 1u32) {
+            dis_str(out, "  .asciz ");
+            elf_emit_quoted_bytes(out, data, view.rodata_off + cur, seg_len - 1u32, 0u32);
+            dis_nl(out);
+        } else {
+            elf_emit_byte_lines(out, data, view.rodata_off, cur, seg_end);
+        }
+        cur = seg_end;
+    }
 }

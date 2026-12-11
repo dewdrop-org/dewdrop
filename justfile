@@ -367,6 +367,7 @@ check-cli: tools check-stdlib-manifest
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_cli_consistency.dew
     build/dew run @scripts/dew/std_deps.rsp scripts/dew/check_dew_tests.dew
     {{ quote(PYTHON) }} scripts/check_stdlib_auto_resolve.py
+    {{ quote(PYTHON) }} scripts/check_dewdis.py --compiler {{ quote(SELF_HOST_EXE) }}
     {{ quote(PYTHON) }} scripts/check_artifact_freshness.py
 
 # Run top-level Dew tests from the supplied package sources.
