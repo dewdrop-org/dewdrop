@@ -12263,25 +12263,22 @@ fn x86_collect_bottom_counted_loops(code: Words, tape: Words, probes: Words, out
                             unalias(tape, tape[nxt_c + 1]) == cmp_r {
                             let kal = unalias(tape, tape[cmp_r + 1]);
                             let kar = unalias(tape, tape[cmp_r + 2]);
-                            let kdh_c = tape[cmp_r + 5];
-                            let kdr_c = if kdh_c == 0 {
-                                if (tape[cmp_r + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 && tape[cmp_r + 4] == nxt_c { X86_REG_RAX } else { X86_REG_NONE }
-                            } else if kdh_c < HOME_XMM_TAG {
-                                x86_home_reg(code, kdh_c)
-                            } else { X86_REG_NONE };
-                            if kdr_c < 16 && kdr_c != X86_REG_RSP && tape[kar] == OP_CONST && constant_bits_at(tape, kar) >= 1u64 && constant_bits_at(tape, kar) <= 127u64 {
+                            if tape[cmp_r + 5] == 0 && tape[kar] == OP_CONST && constant_bits_at(tape, kar) >= 1u64 && constant_bits_at(tape, kar) <= 127u64 {
                                 k_off_r = cmp_r;
                                 k_off_v = u32_low(constant_bits_at(tape, kar));
-                                k_dst_reg = kdr_c;
                                 cmp_r = nxt_c;
-                            } else if kdr_c < 16 && kdr_c != X86_REG_RSP && tape[kal] == OP_CONST && constant_bits_at(tape, kal) >= 1u64 && constant_bits_at(tape, kal) <= 127u64 {
+                            } else if tape[cmp_r + 5] == 0 && tape[kal] == OP_CONST && constant_bits_at(tape, kal) >= 1u64 && constant_bits_at(tape, kal) <= 127u64 {
                                 k_off_r = cmp_r;
                                 k_off_v = u32_low(constant_bits_at(tape, kal));
-                                k_dst_reg = kdr_c;
                                 cmp_r = nxt_c;
-                            } else if kdr_c < 16 && kdr_c != X86_REG_RSP {
-                                let kdr = kdr_c;
-                                if true {
+                            } else {
+                                let kdh = tape[cmp_r + 5];
+                                let kdr = if kdh == 0 {
+                                    if (tape[cmp_r + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 && tape[cmp_r + 4] == nxt_c { X86_REG_RAX } else { X86_REG_NONE }
+                                } else if kdh < HOME_XMM_TAG {
+                                    x86_home_reg(code, kdh)
+                                } else { X86_REG_NONE };
+                                if kdr < 16 && kdr != X86_REG_RSP {
                                     var cand_inv = 0u32;
                                     if kal >= 7 && tape[kal] == OP_MUTABLE_PHI && tape[kal + 2] == hdr && kar >= 7 && kar < hdr {
                                         cand_inv = kar;
@@ -14701,6 +14698,33 @@ fn x86_leaf_rcx_clean(tape: Words, module: Words) -> Bool {
     true
 }
 
+// Returns 0 if `row` is a potentially returning runtime call, 1 if it is a hoisted
+// noreturn OOB-trap op that preserves r8..r11/rsi/rdi, or 2 if it is a hoisted
+// noreturn `packed_mem_op` whose fast path may clobber rdi (non-elided or non-RO).
+fn x86_is_noreturn_hoisted_op(tape: Words, row: U32, probes: Words, actions: Words) -> U32 {
+    let op = tape[row];
+    let ai = x86_find_action(actions, row);
+    if ai == U32_MAX { return 0u32; }
+    let flg = actions[ai + 2];
+    if (flg & U32_LOW31_MASK) == ACTION_KIND_ELIDED { return 1u32; }
+    let pi = actions[ai + 1];
+    let pflags = probes[pi + 2];
+    if op == OP_RUNTIME_CALL {
+        let svc = tape[row + 1] & RUNTIME_SVC_MASK;
+        if (svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 ||
+            svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64) &&
+            (pflags & PROBE_RO_MASK) != 0 && (pflags & 16) == 0 {
+            return 1u32;
+        }
+        return 0u32;
+    }
+    if packed_mem_op(op) {
+        if (flg & U32_SIGN_BIT) != 0 && (pflags & PROBE_RO_MASK) != 0 { return 1u32; }
+        return 2u32;
+    }
+    0u32
+}
+
 fn x86_assign_volatile_gp_homes(hctx: NativeHoistCtx, bounds: U64, frame_home: U32, info_flags: U32) -> Bool {
     let tape = hctx.tape;
     let module = hctx.module;
@@ -14719,9 +14743,11 @@ fn x86_assign_volatile_gp_homes(hctx: NativeHoistCtx, bounds: U64, frame_home: U
     if homes <= saved_lim { return false; }
     let end = tape.length;
     let call_buf: Array<U32> = [];
+    let rdi_clob_buf: Array<U32> = [];
     let loop_buf: Array<U32> = [];
     let ret_keep_buf: Array<U32> = [];
     let calls = &call_buf;
+    let rdi_clobbers = &rdi_clob_buf;
     let loops = &loop_buf;
     let ret_keep = &ret_keep_buf;
     // Entry services run before the first row produces its result.
@@ -14760,10 +14786,12 @@ fn x86_assign_volatile_gp_homes(hctx: NativeHoistCtx, bounds: U64, frame_home: U
                 calls.push(row);
                 if foreign_call { calls.push(row + 1); }
             }
-        } else if op == 28 {
-            if (tape[row + 1] & 64) == 0 { calls.push(row); }
-        } else if packed_mem_op(op) {
-            if (tape[row + 1] & 64) == 0 { calls.push(row); }
+        } else if op == 28 || packed_mem_op(op) {
+            if (tape[row + 1] & 64) == 0 {
+                let nrk = if is_rv { 0u32 } else { x86_is_noreturn_hoisted_op(tape, row, probes, actions) };
+                if nrk == 0 { calls.push(row); }
+                else if nrk == 2 { rdi_clobbers.push(row); }
+            }
         } else if op == 12 || op == 13 {
             if !native_is_action_row(actions, row) { calls.push(row); }
         } else if op == 6 || op == 8 || op == 14 || (op >= 18 && op <= 20) ||
@@ -14984,7 +15012,8 @@ fn x86_assign_volatile_gp_homes(hctx: NativeHoistCtx, bounds: U64, frame_home: U
         } else if op == OP_RUNTIME_CALL || packed_mem_op(op) {
             let elided_act = op == OP_RUNTIME_CALL && x86_is_elided_action(actions, row);
             let dh = tape[row + 5];
-            let is_call = (tape[row + 1] & 64) == 0;
+            let is_call = (tape[row + 1] & 64) == 0 &&
+                (is_rv || x86_is_noreturn_hoisted_op(tape, row, probes, actions) == 0);
             if !elided_act && dh > 0 && dh < homes {
                 if float_type(tape[row + 6]) || vector_type(tape[row + 6]) { ok[dh] = 0; }
                 else {
@@ -15230,6 +15259,27 @@ fn x86_assign_volatile_gp_homes(hctx: NativeHoistCtx, bounds: U64, frame_home: U
                     if rnode >= 7 && rnode < end {
                         let rh = native_home_of(tape, rnode);
                         if rh != 0 && rh - 1 < homes { native_touch_home(v_lo, v_hi, rh - 1, row); weights[rh - 1] = weights[rh - 1] + w; }
+                    }
+                    if !is_rv && w >= 16 && fused_branch_compare(tape, row) && lnode >= 7 && lnode < end && rnode >= 7 && rnode < end {
+                        let l_is_get = tape[lnode] == OP_RUNTIME_CALL && (tape[lnode + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 &&
+                            tape[lnode + 4] == row && x86_find_action(actions, lnode) != U32_MAX;
+                        let r_is_get = tape[rnode] == OP_RUNTIME_CALL && (tape[rnode + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) == 1 &&
+                            tape[rnode + 4] == row && x86_find_action(actions, rnode) != U32_MAX;
+                        if l_is_get != r_is_get {
+                            let inv_cand = if l_is_get { rnode } else { lnode };
+                            let ich = native_home_of(tape, inv_cand);
+                            if ich != 0 && ich - 1 >= saved_lim && ich - 1 < homes && loops.length != 0 {
+                                var in_hdr = 0u32;
+                                var li_c = 0u32;
+                                while li_c < loops.length {
+                                    if loops[li_c] < row && row < loops[li_c + 1] { in_hdr = loops[li_c]; }
+                                    li_c = li_c + 2;
+                                }
+                                if in_hdr != 0 && inv_cand < in_hdr {
+                                    weights[ich - 1] = weights[ich - 1] + w * 2;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -15516,6 +15566,18 @@ fn x86_assign_volatile_gp_homes(hctx: NativeHoistCtx, bounds: U64, frame_home: U
         }
     }
 
+    if !is_rv && rdi_clobbers.length != 0 {
+        var rch = saved_lim;
+        while rch < ok.length {
+            if (ok[rch] & VGP_MASK_RDI) != 0 && v_lo[rch] <= v_hi[rch] {
+                if x86_span_clobbers_sorted_rows(rdi_clobbers, v_lo[rch], v_hi[rch]) {
+                    ok[rch] = ok[rch] & (VGP_MASK_ALL ^ VGP_MASK_RDI);
+                }
+            }
+            rch = rch + 1;
+        }
+    }
+
     // Disjoint-interval linear-scan packing across volatile GP registers (x86: %r8..%r11, %rsi, %rdi, %rcx; RV64: t6, t5, a7..a4).
     let vregs_buf: Array<U32> = [8, 9, 10, 11, 6, 7, 1];
     let vregs = &vregs_buf;
@@ -15576,6 +15638,22 @@ fn x86_assign_volatile_gp_homes(hctx: NativeHoistCtx, bounds: U64, frame_home: U
                 }
             }
             ppi_v = ppi_v + 6;
+        }
+    } else {
+        var crow_x = 7u32;
+        while crow_x < end {
+            if tape[crow_x] == OP_CONST {
+                let ch_x = tape[crow_x + 5];
+                if ch_x >= U32_BIT30 && ch_x < U32_SIGN_BIT {
+                    let creg_x = ch_x & 15;
+                    var vi_x = 0u32;
+                    while vi_x < 7 {
+                        if vregs[vi_x] == creg_x { rv_const_forbid = rv_const_forbid | (1u32 << vi_x); }
+                        vi_x = vi_x + 1;
+                    }
+                }
+            }
+            crow_x = crow_x + 7;
         }
     }
     var fs_extra_ok = !is_rv && freestanding_module(module) && !win_abi;
@@ -16162,23 +16240,9 @@ fn x86_promote_post_probe_params(
                 if !is_tail { return false; }
             }
         } else if (op == OP_RUNTIME_CALL || packed_mem_op(op)) && (tape[row + 1] & 64) == 0 {
-            var is_trap_get = false;
-            if op == OP_RUNTIME_CALL {
-                let svc_p = tape[row + 1] & RUNTIME_SVC_MASK;
-                if svc_p == SVC_ARRAY_GET32 || svc_p == SVC_ARRAY_GET64 || svc_p == SVC_VIEW_GET32 || svc_p == SVC_VIEW_GET64 {
-                    let acts_p = hctx.actions;
-                    var ac_p = 0u32;
-                    while ac_p < acts_p.length && acts_p[ac_p] < row { ac_p = ac_p + 3; }
-                    if ac_p + 2 < acts_p.length && acts_p[ac_p] == row {
-                        let pi_p = acts_p[ac_p + 1];
-                        if (acts_p[ac_p + 2] & U32_LOW31_MASK) == ACTION_KIND_ELIDED ||
-                            ((probes[pi_p + 2] & PROBE_RO_MASK) != 0 && (probes[pi_p + 2] & 16) == 0) {
-                            is_trap_get = true;
-                        }
-                    }
-                }
-            }
-            if !is_trap_get { return false; }
+            let nrk_p = x86_is_noreturn_hoisted_op(tape, row, probes, hctx.actions);
+            if nrk_p == 0 { return false; }
+            if nrk_p == 2 { used_mask = used_mask | (1u32 << X86_REG_RDI); }
         } else if native_call_like_op(op) || op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC ||
             op == OP_OBJECT_STORE || op == OP_OBJECT_LOAD || op == OP_OBJECT_REPLACE ||
             (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) || op == OP_OBJECT_REGION || byte_reduce_opcode(op) {
@@ -16275,17 +16339,22 @@ fn x86_promote_post_probe_params(
     promoted
 }
 
-fn x86_cache_wide_int_consts(code: Words, tape: Words, module: Words, probes: Words, gp_consts: Words, meta: U64) -> Bool {
+fn x86_cache_wide_int_consts(code: Words, hctx: NativeHoistCtx, gp_consts: Words, meta: U64) -> Bool {
+    let tape = hctx.tape;
+    let module = hctx.module;
+    let probes = hctx.probes;
+    let actions = hctx.actions;
     if arm_target(code) || rv_target(code) || debug_tape_preserved(tape) { return false; }
     let homes = u32_low(meta) & 65535u32;
     var used_mask = u32_low(meta) >> 16;
     let flags = u32_high(meta);
     let exit_call = (flags & CWC_FLAG_EXIT_CALL) != 0;
+    let pre_hot = (flags & 2u32) != 0;
     let end = tape.length;
     var has_wide_imm = false;
     var wchk = 7u32;
     while wchk < end {
-        if x86_is_wide_imm64_const(tape, wchk) { has_wide_imm = true; break; }
+        if x86_is_wide_imm64_const(tape, wchk) && tape[wchk + 5] == 0 { has_wide_imm = true; break; }
         wchk = wchk + 7;
     }
     if !has_wide_imm { return false; }
@@ -16336,7 +16405,9 @@ fn x86_cache_wide_int_consts(code: Words, tape: Words, module: Words, probes: Wo
                 if !is_tail { has_body_call = true; }
             }
         } else if (op == OP_RUNTIME_CALL || packed_mem_op(op)) && (tape[row + 1] & 64) == 0 {
-            has_body_call = true;
+            let nrk_c = x86_is_noreturn_hoisted_op(tape, row, probes, actions);
+            if nrk_c == 0 { has_body_call = true; }
+            else if nrk_c == 2 { used_mask = used_mask | (1u32 << X86_REG_RDI); }
         } else if native_call_like_op(op) {
             has_body_call = true;
         } else if op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC || op == OP_OBJECT_STORE ||
@@ -16426,12 +16497,15 @@ fn x86_cache_wide_int_consts(code: Words, tape: Words, module: Words, probes: Wo
 
     var used_vgp = false;
     var fi = 0u32;
-    while fi < free_regs.length {
+    var picked = 0u32;
+    let min_w = if pre_hot { 63u32 } else { 1u32 };
+    let pick_cap = if pre_hot { 4u32 } else { free_regs.length };
+    while fi < free_regs.length && picked < pick_cap {
         var best_idx = 0u32;
-        var best_w = 1u32; // Require >= 2 weighted uses (or >= 1 inside a loop).
+        var best_w = min_w; // Require >= 2 weighted uses (or >= 64 for pre-vgp hot consts).
         var idx = 1u32;
         while idx < n_rows {
-            if cweights[idx] > best_w {
+            if cweights[idx] > best_w && tape[idx * 7 + 5] == 0 {
                 best_w = cweights[idx];
                 best_idx = idx;
             }
@@ -16445,6 +16519,7 @@ fn x86_cache_wide_int_consts(code: Words, tape: Words, module: Words, probes: Wo
         gp_consts.push(crow);
         if (reg >= X86_REG_R8 && reg <= X86_REG_R11) || reg == X86_REG_RSI || reg == X86_REG_RDI { used_vgp = true; }
         fi = fi + 1;
+        picked = picked + 1;
     }
     used_vgp
 }
@@ -17386,7 +17461,11 @@ fn x86_prioritize_gp_homes(hctx: NativeHoistCtx, pmap: Words, meta_lo: U32, home
                     if nxt == 0 || tape[nxt] == OP_RETURN { tail_ret = true; }
                 }
                 if !raw_ok && !noreturn && !tail_ret { csites.push(row); }
-            } else if ((op == 28 || packed_mem_op(op)) && (tape[row + 1] & 64) == 0) || native_call_like_op(op) ||
+            } else if ((op == 28 || packed_mem_op(op)) && (tape[row + 1] & 64) == 0) {
+                if is_risc || x86_is_noreturn_hoisted_op(tape, row, probes, actions) == 0 {
+                    csites.push(row);
+                }
+            } else if native_call_like_op(op) ||
                 op == 6 || op == 8 || op == 14 || (op >= 18 && op <= 20) || op == 47 || byte_reduce_opcode(op) {
                 csites.push(row);
             }
