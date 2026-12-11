@@ -77,7 +77,13 @@ function utf16PositionToOffset(text, pos) {
       i += 1;
     }
   }
-  return Math.min(n, i + pos.character);
+  let lineEnd = i;
+  while (lineEnd < n) {
+    const ch = text.charCodeAt(lineEnd);
+    if (ch === 13 || ch === 10) break;
+    lineEnd += 1;
+  }
+  return Math.min(lineEnd, i + Math.max(0, pos.character));
 }
 
 function endPositionOfText(text) {

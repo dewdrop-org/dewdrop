@@ -27,6 +27,7 @@ ll_syscall ll_sys_wait4, 61, 260
 ll_syscall ll_sys_kill, 62, 129
 ll_syscall ll_sys_process_vm_readv, 310, 270
 ll_syscall ll_sys_pipe2, 293, 59
+ll_syscall ll_sys_fcntl, 72, 25
 
 /* ll_sys_fork_exec_traceme(path, argv, envp, fds_ptr) -> child_pid or -errno.
  * fds_ptr (optional, 0 to inherit): 4 x u32 = [out_rfd, out_wfd, err_rfd, err_wfd].
@@ -51,14 +52,31 @@ ll_sys_fork_exec_traceme:
     test %r14, %r14
     jz .Lll_skip_redir
     mov 4(%r14), %edi      /* out_wfd */
+    cmp $1, %edi
+    je .Lll_x64_clear_cloexec_1
     mov $1, %esi           /* stdout */
     xor %edx, %edx         /* flags = 0 (clear O_CLOEXEC on fd 1) */
     mov $292, %eax         /* SYS_dup3 */
     syscall
+    jmp .Lll_x64_redir_err
+.Lll_x64_clear_cloexec_1:
+    mov $2, %esi           /* F_SETFD */
+    xor %edx, %edx         /* 0 (clear FD_CLOEXEC) */
+    mov $72, %eax          /* SYS_fcntl */
+    syscall
+.Lll_x64_redir_err:
     mov 12(%r14), %edi     /* err_wfd */
+    cmp $2, %edi
+    je .Lll_x64_clear_cloexec_2
     mov $2, %esi           /* stderr */
     xor %edx, %edx
     mov $292, %eax         /* SYS_dup3 */
+    syscall
+    jmp .Lll_skip_redir
+.Lll_x64_clear_cloexec_2:
+    mov $2, %esi           /* F_SETFD */
+    xor %edx, %edx
+    mov $72, %eax          /* SYS_fcntl */
     syscall
 .Lll_skip_redir:
     /* Child: ptrace(PTRACE_TRACEME=0, 0, 0, 0) */
@@ -107,14 +125,31 @@ ll_sys_fork_exec_traceme:
     cbnz x0, .Lll_fork_parent
     cbz x22, .Lll_skip_redir
     ldr w0, [x22, #4]      /* out_wfd */
+    cmp w0, #1
+    b.eq .Lll_a64_clear_cloexec_1
     mov x1, #1
     mov x2, #0
     mov x8, #24            /* SYS_dup3 */
     svc #0
+    b .Lll_a64_redir_err
+.Lll_a64_clear_cloexec_1:
+    mov x1, #2             /* F_SETFD */
+    mov x2, #0
+    mov x8, #25            /* SYS_fcntl */
+    svc #0
+.Lll_a64_redir_err:
     ldr w0, [x22, #12]     /* err_wfd */
+    cmp w0, #2
+    b.eq .Lll_a64_clear_cloexec_2
     mov x1, #2
     mov x2, #0
     mov x8, #24            /* SYS_dup3 */
+    svc #0
+    b .Lll_skip_redir
+.Lll_a64_clear_cloexec_2:
+    mov x1, #2             /* F_SETFD */
+    mov x2, #0
+    mov x8, #25            /* SYS_fcntl */
     svc #0
 .Lll_skip_redir:
     mov x0, #0             /* PTRACE_TRACEME */
@@ -162,14 +197,31 @@ ll_sys_fork_exec_traceme:
     bnez a0, .Lll_fork_parent
     beqz s3, .Lll_skip_redir
     lwu a0, 4(s3)
+    li t0, 1
+    beq a0, t0, .Lll_rv64_clear_cloexec_1
     li a1, 1
     li a2, 0
     li a7, 24              /* SYS_dup3 */
     ecall
+    j .Lll_rv64_redir_err
+.Lll_rv64_clear_cloexec_1:
+    li a1, 2               /* F_SETFD */
+    li a2, 0
+    li a7, 25              /* SYS_fcntl */
+    ecall
+.Lll_rv64_redir_err:
     lwu a0, 12(s3)
+    li t0, 2
+    beq a0, t0, .Lll_rv64_clear_cloexec_2
     li a1, 2
     li a2, 0
     li a7, 24              /* SYS_dup3 */
+    ecall
+    j .Lll_skip_redir
+.Lll_rv64_clear_cloexec_2:
+    li a1, 2               /* F_SETFD */
+    li a2, 0
+    li a7, 25              /* SYS_fcntl */
     ecall
 .Lll_skip_redir:
     li a0, 0               /* PTRACE_TRACEME */

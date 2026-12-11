@@ -17,7 +17,8 @@ param(
     [string]$Archive = $env:DEW_ARCHIVE,
     [string]$Repo = $(if ($env:DEW_REPO) { $env:DEW_REPO } else { "dewdrop-org/dewdrop" }),
     [switch]$FromSource = ($env:DEW_FROM_SOURCE -eq "1"),
-    [switch]$NoModifyPath = ($env:DEW_NO_MODIFY_PATH -eq "1")
+    [switch]$NoModifyPath = ($env:DEW_NO_MODIFY_PATH -eq "1"),
+    [switch]$SkipVerify = ($env:DEW_SKIP_VERIFY -eq "1")
 )
 
 $ErrorActionPreference = "Stop"
@@ -246,18 +247,35 @@ try {
 
         $expected = $null
         if ($asset.ChecksumUrl) {
-            $expected = ((Invoke-RestMethod -Uri $asset.ChecksumUrl -UseBasicParsing) -split "\s+")[0].Trim()
-        } elseif ($asset.SumsUrl) {
+            try {
+                $candidate = ((Invoke-RestMethod -Uri $asset.ChecksumUrl -UseBasicParsing) -split "\s+")[0].Trim()
+                if ($candidate -match '^[0-9a-fA-F]{64}$') {
+                    $expected = $candidate
+                }
+            } catch {
+                $expected = $null
+            }
+        }
+        if (-not $expected -and $asset.SumsUrl) {
             $sumsText = Invoke-RestMethod -Uri $asset.SumsUrl -UseBasicParsing
             foreach ($line in ($sumsText -split "`r?`n")) {
                 $parts = $line.Trim() -split "\s+"
                 if ($parts.Length -ge 2 -and ($parts[1] -eq $asset.Name -or $parts[1] -eq ("*" + $asset.Name))) {
-                    $expected = $parts[0].Trim()
-                    break
+                    $candidate = $parts[0].Trim()
+                    if ($candidate -match '^[0-9a-fA-F]{64}$') {
+                        $expected = $candidate
+                        break
+                    }
                 }
             }
         }
-        if ($expected) {
+        if (-not $expected) {
+            if ($SkipVerify) {
+                Write-Warn "Skipping SHA-256 verification because -SkipVerify / DEW_SKIP_VERIFY=1 was requested."
+            } else {
+                throw "No valid SHA-256 checksum found for $($asset.Name); aborting download (pass -SkipVerify or set DEW_SKIP_VERIFY=1 to override)."
+            }
+        } else {
             $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
             if ($actual -ine $expected) {
                 throw "Checksum mismatch for $($asset.Name): expected $expected, got $actual"
