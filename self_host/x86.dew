@@ -965,6 +965,152 @@ fn x86_fp_ucomi_mem(code: Words, wide: Bool, home: U32) -> U32 {
     else { code_bytes(code, displacement, 4) }
 }
 
+fn x86_record_const64_rip(fixups: Words, disp_pos: U32, bits: U64) -> U32 {
+    code_fixup(fixups, FIXUP_KIND_CONST64_LO, disp_pos, u32_low(bits));
+    code_fixup(fixups, FIXUP_KIND_CONST64_HI, disp_pos, u32_high(bits));
+    disp_pos
+}
+
+fn x86_emit_const64_pool(code: Words, fixups: Words) -> Unit {
+    var has_any = false;
+    var fi = 0u32;
+    while fi < fixups.length {
+        if fixups[fi] == FIXUP_KIND_CONST64_LO { has_any = true; break; }
+        fi = fi + 3;
+    }
+    if !has_any { return; }
+    let lo_buf: Array<U32> = [];
+    let hi_buf: Array<U32> = [];
+    let p_buf: Array<U32> = [];
+    let pool_lo = &lo_buf;
+    let pool_hi = &hi_buf;
+    let patches = &p_buf;
+    fi = 0;
+    while fi + 5 < fixups.length {
+        if fixups[fi] == FIXUP_KIND_CONST64_LO && fixups[fi + 3] == FIXUP_KIND_CONST64_HI {
+            let disp_pos = fixups[fi + 1];
+            let lo = fixups[fi + 2];
+            let hi = fixups[fi + 5];
+            fixups[fi] = FIXUP_KIND_RESOLVED;
+            fixups[fi + 3] = FIXUP_KIND_RESOLVED;
+            var idx = 0u32;
+            var found = false;
+            while idx < pool_lo.length {
+                if pool_lo[idx] == lo && pool_hi[idx] == hi { found = true; break; }
+                idx = idx + 1;
+            }
+            if !found {
+                idx = pool_lo.length;
+                pool_lo.push(lo);
+                pool_hi.push(hi);
+            }
+            patches.push(disp_pos);
+            patches.push(idx);
+            fi = fi + 6;
+            continue;
+        }
+        fi = fi + 3;
+    }
+    if pool_lo.length == 0 { return; }
+    while (code[0] & 7u32) != 0 { code_bytes(code, 204u32, 1); } // int3 pad to 8-byte alignment
+    let pool_base = code[0];
+    var ei = 0u32;
+    while ei < pool_lo.length {
+        code_bytes(code, pool_lo[ei], 4);
+        code_bytes(code, pool_hi[ei], 4);
+        ei = ei + 1;
+    }
+    var pi = 0u32;
+    while pi < patches.length {
+        x86_patch_jump(code, patches[pi], pool_base + (patches[pi + 1] << 3));
+        pi = pi + 2;
+    }
+}
+
+fn x86_alu_reg_rip64_pos(code: Words, scalar: U32, dst: U32) -> U32 {
+    if dst >= 16 { return 0; }
+    let rex = 72u32 | ((dst >> 3) << 2);
+    let modrm = ((dst & 7) << 3) | 5u32;
+    if scalar == 108 {
+        code_bytes(code, rex | (15u32 << 8) | (175u32 << 16) | (modrm << 24), 4); // imul dst, [rip+disp32]
+        return code_bytes(code, 0, 4) + 1;
+    }
+    let opcode = if scalar == 106 { 3u32 }
+        else if scalar == 114 { 11u32 }
+        else if scalar == 113 { 35u32 }
+        else if scalar == 107 { 43u32 }
+        else if scalar == 115 { 51u32 }
+        else if scalar == 70 { 59u32 }
+        else { 0u32 };
+    if opcode == 0 { return 0; }
+    code_bytes(code, rex | (opcode << 8) | (modrm << 16), 3);
+    code_bytes(code, 0, 4) + 1
+}
+
+fn x86_alu_reg_rip64(code: Words, fixups: Words, scalar: U32, dst: U32, bits: U64) -> Bool {
+    let p1 = x86_alu_reg_rip64_pos(code, scalar, dst);
+    if p1 == 0 { return false; }
+    x86_record_const64_rip(fixups, p1 - 1, bits);
+    true
+}
+
+fn x86_fp_load_rip(code: Words, fixups: Words, dst: U32, wide: Bool, bits: U64) -> U32 {
+    let modrm = ((dst & 7) << 3) | 5u32;
+    if (code[1] & X86_FLAG_V3) != 0 {
+        x86_vex3(code, (dst >> 3) << 2, 1, 0, 0, if wide { 3u32 } else { 2u32 });
+        code_bytes(code, 16u32 | (modrm << 8), 2);
+        return x86_record_const64_rip(fixups, code_bytes(code, 0, 4), bits);
+    }
+    let prefix = if wide { 242u32 } else { 243u32 };
+    if dst >= 8 {
+        code_bytes(code, prefix | (68u32 << 8), 2);
+        code_bytes(code, 15u32 | (16u32 << 8) | (modrm << 16), 3);
+    } else {
+        code_bytes(code, prefix | (15u32 << 8) | (16u32 << 16) | (modrm << 24), 4);
+    }
+    x86_record_const64_rip(fixups, code_bytes(code, 0, 4), bits)
+}
+
+// spec = dst | (src1 << 4) | (operation << 8) | (if wide { 2048 } else { 0 })
+fn x86_fp_math_rip(code: Words, fixups: Words, spec: U32, bits: U64) -> U32 {
+    let dst = spec & 15u32;
+    let src1 = (spec >> 4) & 15u32;
+    let operation = (spec >> 8) & 7u32;
+    let wide = (spec & 2048u32) != 0;
+    let opcode: U32 = match operation { 0 => 88; 1 => 92; 2 => 89; _ => 94 };
+    let modrm = ((dst & 7) << 3) | 5u32;
+    if (code[1] & X86_FLAG_V3) != 0 {
+        x86_vex3(code, (dst >> 3) << 2, 1, 0, src1, if wide { 3u32 } else { 2u32 });
+        code_bytes(code, opcode | (modrm << 8), 2);
+        return x86_record_const64_rip(fixups, code_bytes(code, 0, 4), bits);
+    }
+    let prefix = if wide { 242u32 } else { 243u32 };
+    if dst >= 8 {
+        code_bytes(code, prefix | (68u32 << 8), 2);
+        code_bytes(code, 15u32 | (opcode << 8) | (modrm << 16), 3);
+    } else {
+        code_bytes(code, prefix | (15u32 << 8) | (opcode << 16) | (modrm << 24), 4);
+    }
+    x86_record_const64_rip(fixups, code_bytes(code, 0, 4), bits)
+}
+
+fn x86_fp_ucomi_rip_pos(code: Words, wide: Bool, src: U32) -> U32 {
+    let modrm = ((src & 7) << 3) | 5u32;
+    if (code[1] & X86_FLAG_V3) != 0 {
+        x86_vex3(code, (src >> 3) << 2, 1, 0, 0, if wide { 1u32 } else { 0u32 });
+        code_bytes(code, 46u32 | (modrm << 8), 2);
+        return code_bytes(code, 0, 4) + 1;
+    }
+    if wide { code_bytes(code, 102, 1); }
+    if src >= 8 { code_bytes(code, 68, 1); }
+    code_bytes(code, 15u32 | (46u32 << 8) | (modrm << 16), 3);
+    code_bytes(code, 0, 4) + 1
+}
+
+fn x86_fp_ucomi_rip(code: Words, fixups: Words, wide: Bool, src: U32, bits: U64) -> U32 {
+    x86_record_const64_rip(fixups, x86_fp_ucomi_rip_pos(code, wide, src) - 1, bits)
+}
+
 fn x86_float_compare_flags(code: Words, predicate: U32, wide: Bool) -> U32 {
     let exchange = predicate == 2 || predicate == 4;
     let modrm = if exchange { 200u32 } else { 193u32 };
