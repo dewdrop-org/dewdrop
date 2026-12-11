@@ -594,6 +594,31 @@ fn x86_vec_f64_hsum4_pair(code: Words, ops_pack: U32, sum_xmm: U32, v1: U32, v2:
     x86_vex_fp_math_reg(code, op2, true, sum_xmm, sum_xmm, 1);
 }
 
+// Emit runtime byte-range non-overlap check between probes `pi_a` (scale `scale_a`) and
+// `pi_b` (scale `scale_b`), clobbering only `RAX` and `tmp2` (never touching `RSP` or other regs).
+// Bails to `exits` if `[ptr_a, ptr_a + len_a<<scale_a)` overlaps `[ptr_b, ptr_b + len_b<<scale_b)`.
+fn x86_vec_emit_disjoint_probes(code: Words, probes: Words, pis: U64, cfg: U32, exits: Words) -> Unit {
+    let pi_a = u32_low(pis);
+    let pi_b = u32_high(pis);
+    let scale_a = cfg & 255u32;
+    let scale_b = (cfg >> 8) & 255u32;
+    let tmp2 = (cfg >> 16) & 255u32;
+    native_slot(code, X86_REG_RAX, probes[pi_a + 4], true, false);
+    if scale_a != 0 { x86_shift_reg_imm(code, X86_SHIFT_SHL, scale_a, true, X86_REG_RAX); }
+    native_slot(code, tmp2, probes[pi_a + 3], true, true);
+    x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, tmp2); // rax = end_a
+    native_slot(code, tmp2, probes[pi_b + 3], true, true); // tmp2 = ptr_b
+    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, tmp2);
+    let j_ok = native_jump(code, X86_JCC_JBE); // end_a <= ptr_b => disjoint
+    native_slot(code, X86_REG_RAX, probes[pi_b + 4], true, false);
+    if scale_b != 0 { x86_shift_reg_imm(code, X86_SHIFT_SHL, scale_b, true, X86_REG_RAX); }
+    x86_alu_rr(code, OP_I32_ADD, true, X86_REG_RAX, tmp2); // rax = end_b
+    native_slot(code, tmp2, probes[pi_a + 3], true, true); // tmp2 = ptr_a
+    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, tmp2);
+    exits.push(native_jump(code, X86_JCC_JA)); // end_b > ptr_a => overlap
+    native_patch_jump(code, j_ok, code[0]);
+}
+
 // Horizontal 4-lane F64 min/max reduction of `acc_vec` into scalar `acc_xmm` (preserving `acc` as 2nd operand).
 // Clobbers xmm0 and xmm1; requires acc_vec >= 2.
 fn x86_vec_f64_hminmax4(code: Words, is_max: Bool, acc_xmm: U32, acc_vec: U32) -> Unit {
@@ -2205,10 +2230,20 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
         si = si + 1;
     }
 
+    var has_minmax = false;
+    ai_k = 0;
+    while ai_k < acc_phis.length {
+        if acc_meta[ai_k * 6u32] == 3 { has_minmax = true; }
+        ai_k = ai_k + 1;
+    }
     ai_k = 0;
     while ai_k < acc_phis.length {
         if acc_in_regs[ai_k] == 0 {
             x86_fp_slot(code, acc_xmms[ai_k], tape[acc_phis[ai_k] + 5], true, true);
+        }
+        if has_minmax {
+            x86_fp_move(code, acc_xmms[ai_k], X86_REG_RAX, false, true);
+            x86_gp_rsp_slot(code, X86_REG_RAX, 136u32 + (ai_k << 3), false);
         }
         if acc_meta[ai_k * 6u32] == 3 {
             x86_vex_vec_broadcast(code, acc_vecs[ai_k], acc_xmms[ai_k], VEC_SCALE_U64, true);
@@ -2267,10 +2302,16 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     }
 
     // Horizontal epilogue for any vector min/max accumulators.
+    let minmax_zero_bails: Array<U32> = [];
     ai_k = 0;
     while ai_k < acc_phis.length {
         if acc_meta[ai_k * 6u32] == 3 {
             x86_vec_f64_hminmax4(code, acc_meta[ai_k * 6u32 + 4] != 0, acc_xmms[ai_k], acc_vecs[ai_k]);
+            // Signed-zero order tie-break safety: if final min/max is +-0.0, bail to scalar loop.
+            x86_fp_move(code, acc_xmms[ai_k], X86_REG_RAX, false, true);
+            x86_shift_reg_imm(code, X86_SHIFT_SHL, 1, true, X86_REG_RAX);
+            let _ = x86_test_rr(code, true, X86_REG_RAX, X86_REG_RAX);
+            minmax_zero_bails.push(native_jump(code, X86_JCC_JE));
         }
         ai_k = ai_k + 1;
     }
@@ -2287,8 +2328,27 @@ fn x86_try_vec_f64_reduce(code: Words, tape: Words, hdr: U32, probes: Words, act
     }
     native_slot(code, X86_REG_RAX, idx_home, false, true);
     x86_vec_emit_vzeroupper(code, tape, hdr, probes);
+    var j_skip_mm_bail = 0u32;
+    if minmax_zero_bails.length > 0 {
+        j_skip_mm_bail = native_jump(code, 0);
+        var mi_b = 0u32;
+        while mi_b < minmax_zero_bails.length {
+            native_patch_jump(code, minmax_zero_bails[mi_b], code[0]);
+            mi_b = mi_b + 1;
+        }
+        ai_k = 0;
+        while ai_k < acc_phis.length {
+            x86_gp_rsp_slot(code, X86_REG_RAX, 136u32 + (ai_k << 3), true);
+            x86_fp_move(code, acc_xmms[ai_k], X86_REG_RAX, true, true);
+            ai_k = ai_k + 1;
+        }
+        x86_gp_save_r8_r15(code, true);
+        x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, F64_RED_FRAME_BYTES, true);
+        x86_vec_emit_vzeroupper(code, tape, hdr, probes);
+    }
 
     let scalar = code[0];
+    if j_skip_mm_bail != 0 { native_patch_jump(code, j_skip_mm_bail, scalar); }
     var ei = 0u32;
     while ei < exits.length {
         native_patch_jump(code, exits[ei], scalar);
@@ -5455,7 +5515,7 @@ fn x86_u8_skip_match_fast_arm(
 
 fn x86_u8_skip_entry_ok(tape: Words, hdr: U32, probes: Words) -> Bool {
     let lb = tape[hdr + 2];
-    if lb <= hdr || lb - hdr > VEC_TAPE_STRIDE * U8_SKIP_MAX_LOOP_ROWS ||
+    if lb <= hdr || count_non_debug_rows(tape, hdr, lb) > U8_SKIP_MAX_LOOP_ROWS ||
         tape[lb] != OP_EDGE || tape[lb + 2] != hdr || tape[lb + 6] != 0 {
         return false;
     }
@@ -6229,13 +6289,7 @@ fn x86_try_vec_u64x4_stencil(code: Words, tape: Words, hdr: U32, probes: Words, 
                 (dst_is_local && (src_is_local || src_is_param)) ||
                 (dst_is_param && src_is_local));
             if !proven_disjoint {
-                if !loaded_dst_ptr {
-                    native_slot(code, X86_REG_RCX, probes[dst_pi + 3], true, true); // rcx = dst_ptr
-                    loaded_dst_ptr = true;
-                }
-                native_slot(code, X86_REG_RAX, probes[spi + 3], true, true);
-                code_bytes(code, X86_INSN_CMP_RAX_RCX, 3); // cmp %rcx, %rax
-                fast_exits.push(native_jump(code, X86_JCC_JE));
+                x86_vec_emit_disjoint_probes(code, probes, u32_pair(dst_pi, spi), VEC_SCALE_U64 | (VEC_SCALE_U64 << 8) | (X86_REG_RCX << 16), &fast_exits);
             }
         }
         si = si + 1;
@@ -7691,14 +7745,9 @@ fn x86_try_vec_f64_outer_gemm(code: Words, tape: Words, hdr: U32, probes: Words,
     let _ = x86_test_rr(code, false, X86_REG_RAX, X86_REG_RAX);
     fast_exits.push(native_jump(code, X86_JCC_JE));
 
-    // Guard 2: no-alias c_ptr != a_ptr && c_ptr != b_ptr.
-    native_slot(code, X86_REG_RCX, probes[c_pi + 3], true, true);
-    native_slot(code, X86_REG_RAX, probes[a_pi + 3], true, true);
-    code_bytes(code, X86_INSN_CMP_RAX_RCX, 3);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
-    native_slot(code, X86_REG_RAX, probes[b_pi + 3], true, true);
-    code_bytes(code, X86_INSN_CMP_RAX_RCX, 3);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
+    // Guard 2: byte-range non-overlap of C against A and B.
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(c_pi, a_pi), VEC_SCALE_U64 | (VEC_SCALE_U64 << 8) | (X86_REG_RCX << 16), &fast_exits);
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(c_pi, b_pi), VEC_SCALE_U64 | (VEC_SCALE_U64 << 8) | (X86_REG_RCX << 16), &fast_exits);
 
     // Guard 3: exact 64-bit bounds checks on A, B, C.
     // C: zext32(c_base) + zext32(end8) <= c.len
@@ -7735,14 +7784,15 @@ fn x86_try_vec_f64_outer_gemm(code: Words, tape: Words, hdr: U32, probes: Words,
     code_bytes(code, X86_INSN_CMP_RAX_RCX, 3);
     fast_exits.push(native_jump(code, X86_JCC_JA));
 
-    // Save r8..r13 (48B) + staging slots [48..79] -> 80B stack frame.
-    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 80, true);
+    // Save r8..r13 (48B) + staging slots [48..79] + saved xmm2 [80..95] -> 96B stack frame.
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 96, true);
     x86_gp_rsp_slot(code, X86_REG_R8, 0, false);
     x86_gp_rsp_slot(code, X86_REG_R9, 8, false);
     x86_gp_rsp_slot(code, X86_REG_R10, 16, false);
     x86_gp_rsp_slot(code, X86_REG_R11, 24, false);
     x86_gp_rsp_slot(code, X86_REG_R12, 32, false);
     x86_gp_rsp_slot(code, X86_REG_R13, 40, false);
+    x86_vex_vec_rsp(code, 2, 80, false, false);
     x86_gp_rsp_slot(code, X86_REG_RDX, 48, false); // [rsp+48] = end8
 
     // Stage a_ptr + a_base*8 -> [rsp+56], b_ptr + (b_base + j)*8 -> [rsp+64], c_ptr + (c_base + j)*8 -> [rsp+72].
@@ -7809,8 +7859,9 @@ fn x86_try_vec_f64_outer_gemm(code: Words, tape: Words, hdr: U32, probes: Words,
     let j_jback = native_jump(code, X86_JCC_JB);
     native_patch_jump(code, j_jback, j_loop);
 
-    // Epilogue: vzeroupper, save end8 to rax, restore r8..r13 BEFORE writing j_home!
+    // Epilogue: vzeroupper, restore xmm2, save end8 to rax, restore r8..r13 BEFORE writing j_home!
     x86_vec_emit_vzeroupper(code, tape, hdr, probes);
+    x86_vex_vec_rsp(code, 2, 80, true, false);
     x86_move(code, X86_REG_RAX, X86_REG_R12, false);
     x86_gp_rsp_slot(code, X86_REG_R8, 0, true);
     x86_gp_rsp_slot(code, X86_REG_R9, 8, true);
@@ -7818,7 +7869,7 @@ fn x86_try_vec_f64_outer_gemm(code: Words, tape: Words, hdr: U32, probes: Words,
     x86_gp_rsp_slot(code, X86_REG_R11, 24, true);
     x86_gp_rsp_slot(code, X86_REG_R12, 32, true);
     x86_gp_rsp_slot(code, X86_REG_R13, 40, true);
-    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, 80, true);
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, 96, true);
     native_slot(code, X86_REG_RAX, j_home, false, true);
 
     var fi = 0u32;
@@ -8078,7 +8129,8 @@ fn x86_try_vec_f64_outer_escape(code: Words, tape: Words, hdr: U32, probes: Word
             esc_cmp = r;
             esc_val_idx = li;
             esc_lim_idx = ri;
-            esc_pred_stay = if op == OP_F64_GT { X86_VCMPPD_LE_OQ } else { X86_VCMPPD_LT_OQ };
+            // Unordered complements: NGT_UQ (10) = !(a > b) = (a <= b || NaN); NGE_UQ (9) = !(a >= b) = (a < b || NaN).
+            esc_pred_stay = if op == OP_F64_GT { 10u32 } else { 9u32 };
         } else if op == OP_F64_ADD || op == OP_F64_SUB || op == OP_F64_MUL {
             if tape[r + 3] == 0 { r = r + VEC_TAPE_STRIDE; continue; }
             if tape[r + 4] > inner_lb || n_row.length >= OUTER_ESC_MAX_NODES { return false; }
@@ -8231,9 +8283,9 @@ fn x86_try_vec_f64_outer_escape(code: Words, tape: Words, hdr: U32, probes: Word
     let _ = x86_test_rr(code, false, X86_REG_RAX, X86_REG_RAX);
     fast_exits.push(native_jump(code, X86_JCC_JE));
 
-    // Stack frame (320B): [0..255] saved live xmm regs (16B each), [256..287] saved r8..r11, [288..319] scratch 4xF64 iota.
+    // Stack frame (384B): [0..255] saved live xmm regs, [256..287] saved r8..r11, [288..319] s0/s1 init, [320..351] 4xF64 iota, [352..367] x0.
     let save_xmm_mask = x86_vec_xmm_used_mask(tape);
-    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 320, true);
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 384, true);
     var xr = 0u32;
     while xr < X86_XMM_COUNT {
         if (save_xmm_mask & (1u32 << xr)) != 0 {
@@ -8273,33 +8325,14 @@ fn x86_try_vec_f64_outer_escape(code: Words, tape: Words, hdr: U32, probes: Word
     let paddq128 = x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_PP_66, X86_OP_VPADDQ);
 
     x86_esc_load_f64_bcast(code, tape, x0_row, 0, 0); // ymm0 = splat(x0)
+    x86_vex_vec_rsp(code, 0, 352, false, false);      // [rsp+352] = x0
     x86_esc_load_f64_bcast(code, tape, dx_row, 1, 0); // ymm1 = splat(dx)
-    // Load [px_0, px_0+1, px_0+2, px_0+3] as F64 via magic 0x4330000000000000 trick into ymm2!
-    x86_gp_rsp_slot(code, X86_REG_RAX, 312, true); // rax = zext32(px_0)
-    x86_immediate(code, X86_REG_RCX, X86_F64_SIGN_EXP_MAGIC, true);
-    x86_alu_rr(code, OP_I32_OR, true, X86_REG_RAX, X86_REG_RCX);
-    x86_gp_rsp_slot(code, X86_REG_R8, 288, true);  // r8 = end4
-    x86_gp_rsp_slot(code, X86_REG_R9, 296, true);  // r9 = max_iter
-    x86_gp_rsp_slot(code, X86_REG_R10, 304, true); // r10 = tot
-    x86_gp_rsp_slot(code, X86_REG_R11, 312, true); // r11 = px_0
-    // Now [rsp+288..319] is free scratch for the 4 F64 lane values!
-    x86_gp_rsp_slot(code, X86_REG_RAX, 288, false);
-    x86_gp_add_sub_imm(code, X86_REG_RAX, X86_GRP_ADD, 1, true);
-    x86_gp_rsp_slot(code, X86_REG_RAX, 296, false);
-    x86_gp_add_sub_imm(code, X86_REG_RAX, X86_GRP_ADD, 1, true);
-    x86_gp_rsp_slot(code, X86_REG_RAX, 304, false);
-    x86_gp_add_sub_imm(code, X86_REG_RAX, X86_GRP_ADD, 1, true);
-    x86_gp_rsp_slot(code, X86_REG_RAX, 312, false);
-    x86_vex_vec_mem_base(code, 2, X86_REG_RSP, 288, false); // ymm2 = magic | [px_0..px_0+3]
-    x86_fp_move(code, 3, X86_REG_RCX, true, true);
-    x86_vex_vec_broadcast(code, 3, 3, VEC_SCALE_U64, true);   // ymm3 = splat(magic)
-    x86_vex_vec_bin(code, subpd256, 2, 2, 3);               // ymm2 = f64([px_0..px_0+3])
-    x86_vex_vec_bin(code, mulpd256, 2, 2, 1);               // ymm2 = f64(px)*dx
-    x86_vex_vec_bin(code, addpd256, 0, 0, 2);               // ymm0 = cx = x0 + f64(px)*dx
-    x86_vex_vec_bin(code, addpd256, 1, 1, 1);               // ymm1 = 2*dx
-    x86_vex_vec_bin(code, addpd256, 1, 1, 1);               // ymm1 = 4*dx
+    x86_gp_rsp_slot(code, X86_REG_R8, 288, true);     // r8 = end4
+    x86_gp_rsp_slot(code, X86_REG_R9, 296, true);     // r9 = max_iter
+    x86_gp_rsp_slot(code, X86_REG_R10, 304, true);    // r10 = tot
+    x86_gp_rsp_slot(code, X86_REG_R11, 312, true);    // r11 = px_0
 
-    // Check if s0_init and s1_init are 0.0 (common fast path); else stage them at [rsp+288] and [rsp+296].
+    // Check if s0_init and s1_init are 0.0 (common fast path); else stage them at [rsp+288] and [rsp+304].
     let s0_is_zero = tape[s0_init] == OP_CONST && constant_bits_at(tape, s0_init) == 0u64;
     let s1_is_zero = tape[s1_init] == OP_CONST && constant_bits_at(tape, s1_init) == 0u64;
     if !s0_is_zero {
@@ -8314,6 +8347,28 @@ fn x86_try_vec_f64_outer_escape(code: Words, tape: Words, hdr: U32, probes: Word
     // Outer loop `px = r11 < r8` (step +4).
     x86_align_nops(code, X86_ALIGN_VLOOP);
     let px_loop = code[0];
+    // Recompute exact `cx = x0 + f64([px..px+3]) * dx` per outer step (zero ULP drift, matching FMA vs MUL+ADD).
+    x86_move(code, X86_REG_RAX, X86_REG_R11, false);
+    x86_immediate(code, X86_REG_RCX, X86_F64_SIGN_EXP_MAGIC, true);
+    x86_alu_rr(code, OP_I32_OR, true, X86_REG_RAX, X86_REG_RCX);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 320, false);
+    x86_gp_add_sub_imm(code, X86_REG_RAX, X86_GRP_ADD, 1, true);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 328, false);
+    x86_gp_add_sub_imm(code, X86_REG_RAX, X86_GRP_ADD, 1, true);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 336, false);
+    x86_gp_add_sub_imm(code, X86_REG_RAX, X86_GRP_ADD, 1, true);
+    x86_gp_rsp_slot(code, X86_REG_RAX, 344, false);
+    x86_vex_vec_mem_base(code, 2, X86_REG_RSP, 320, false);
+    x86_fp_move(code, 3, X86_REG_RCX, true, true);
+    x86_vex_vec_broadcast(code, 3, 3, VEC_SCALE_U64, true);
+    x86_vex_vec_bin(code, subpd256, 2, 2, 3);               // ymm2 = f64([px..px+3])
+    x86_vex_vbroadcastsd_rsp(code, 0, 352);                 // ymm0 = splat(x0)
+    if tape[cx_row] == OP_F64_FMADD {
+        x86_vex_vec_fma_pd(code, false, true, 0, 2, 1);     // ymm0 = fmadd(f64(px), dx, x0)
+    } else {
+        x86_vex_vec_bin(code, mulpd256, 2, 2, 1);           // ymm2 = f64(px) * dx
+        x86_vex_vec_bin(code, addpd256, 0, 0, 2);           // ymm0 = x0 + f64(px) * dx
+    }
     if s0_is_zero { x86_vex_vec_bin(code, xorpd256, 2, 2, 2); }
     else { x86_vex_vbroadcastsd_rsp(code, 2, 288); }
     if s1_is_zero { x86_vex_vec_bin(code, xorpd256, 3, 3, 3); }
@@ -8388,7 +8443,6 @@ fn x86_try_vec_f64_outer_escape(code: Words, tape: Words, hdr: U32, probes: Word
     x86_fp_move(code, 5, X86_REG_RAX, false, true);   // rax = sum
     x86_alu_rr(code, OP_I32_ADD, true, X86_REG_R10, X86_REG_RAX);
 
-    x86_vex_vec_bin(code, addpd256, 0, 0, 1); // cx += 4*dx
     x86_gp_add_sub_imm(code, X86_REG_R11, X86_GRP_ADD, VEC_WIDTH_4, false);
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_R11, X86_REG_R8);
     let j_pxback = native_jump(code, X86_JCC_JB);
@@ -8409,7 +8463,7 @@ fn x86_try_vec_f64_outer_escape(code: Words, tape: Words, hdr: U32, probes: Word
     x86_gp_rsp_slot(code, X86_REG_R9, 264, true);
     x86_gp_rsp_slot(code, X86_REG_R10, 272, true);
     x86_gp_rsp_slot(code, X86_REG_R11, 280, true);
-    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, 320, true);
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, 384, true);
     native_slot(code, X86_REG_RAX, px_home, false, true);
     native_slot(code, X86_REG_RCX, tot_home, false, true);
 
@@ -8474,7 +8528,7 @@ fn x86_u32_filter_reaches_skip(tape: Words, start_blk: U32, skip_blk: U32, lb: U
 
 fn x86_dispatch_loop_entry_ok(tape: Words, hdr: U32, probes: Words, max_rows: U32) -> Bool {
     let lb = tape[hdr + 2];
-    if lb <= hdr || lb - hdr > VEC_TAPE_STRIDE * max_rows ||
+    if lb <= hdr || count_non_debug_rows(tape, hdr, lb) > max_rows ||
         tape[lb] != OP_EDGE || tape[lb + 2] != hdr || tape[lb + 6] != 0 {
         return false;
     }
@@ -8865,6 +8919,27 @@ fn x86_u8_stencil_col_disp(tape: Words, node: U32, x_phi: U32) -> U64 {
     U64_MAX
 }
 
+fn x86_u8_edge_value(tape: Words, edge: U32, dst_phi: U32) -> U32 {
+    if edge == 0 { return 0; }
+    if tape[edge + 6] == dst_phi { return unalias(tape, tape[edge + 1]); }
+    var mv = tape[edge + 3];
+    while mv != 0 {
+        if live_move(tape, mv) && tape[mv + 6] == dst_phi { return unalias(tape, tape[mv + 1]); }
+        mv = tape[mv + 2];
+    }
+    0
+}
+
+fn x86_u8_strip_cast(tape: Words, v: U32) -> U32 {
+    var cur = unalias(tape, v);
+    var steps = 0u32;
+    while cur >= 7 && steps < 4 && (tape[cur] == OP_U32_FROM_U8 || tape[cur] == OP_REBRAND) {
+        cur = unalias(tape, tape[cur + 1]);
+        steps = steps + 1;
+    }
+    cur
+}
+
 // General backedge-reentrant 16-wide AVX2 U16-exact 2D/1D byte-stencil cellular map (`dispatch:`).
 // Computes exact 16-bit neighbor sums via `vpmovzxbw` + `vpaddw` (zero overflow for all U8 0..255!)
 // for totalistic rules `(sum == C1) || (sum == C2 && center != 0)` -> `dst[dst_base + x] = 0/1`.
@@ -9066,13 +9141,12 @@ fn x86_try_vec_u8_stencil_map(code: Words, tape: Words, hdr: U32, probes: Words,
     while store_blk > br1 && tape[store_blk] != OP_BLOCK { store_blk = store_blk - VEC_TAPE_STRIDE; }
     if store_blk <= br1 || tape[store_blk] != OP_BLOCK { return false; }
 
-    // Check `br1`'s true arm reaches `store_blk` directly (or via single edge), and false arm checks `sum == C2` then `center != 0`.
+    // Check `br1`'s true arm reaches `store_blk` via single edge, and false arm checks `sum == C2` then `center != 0`.
     let b1_t = tape[br1 + 2];
     let b1_f = tape[br1 + 6];
-    if b1_t != store_blk {
-        let e1 = x86_u8_phi_single_edge(tape, b1_t, lb);
-        if e1 == 0 || tape[e1 + 2] != store_blk { return false; }
-    }
+    if b1_t == store_blk { return false; }
+    let e1 = x86_u8_phi_single_edge(tape, b1_t, lb);
+    if e1 == 0 || tape[e1 + 2] != store_blk { return false; }
     if b1_f <= br1 || b1_f >= store_blk || tape[b1_f] != OP_BLOCK { return false; }
     var cmp2 = 0u32;
     var br2 = 0u32;
@@ -9116,14 +9190,14 @@ fn x86_try_vec_u8_stencil_map(code: Words, tape: Words, hdr: U32, probes: Words,
         return false;
     }
     let join_inner = tape[e3 + 2];
+    var ej = 0u32;
     if join_inner != store_blk {
-        let ej = x86_u8_phi_single_edge(tape, join_inner, lb);
+        ej = x86_u8_phi_single_edge(tape, join_inner, lb);
         if ej == 0 || tape[ej + 2] != store_blk { return false; }
     }
-    if b2_f != store_blk && b2_f != join_inner {
-        let ef = x86_u8_phi_single_edge(tape, b2_f, lb);
-        if ef == 0 || (tape[ef + 2] != store_blk && tape[ef + 2] != join_inner) { return false; }
-    }
+    if b2_f == store_blk || b2_f == join_inner { return false; }
+    let ef = x86_u8_phi_single_edge(tape, b2_f, lb);
+    if ef == 0 || (tape[ef + 2] != store_blk && tape[ef + 2] != join_inner) { return false; }
 
     // Parse `store_blk..lb`: single hoisted U8 SET `dst[dst_base + x_phi] = u8(phi)`.
     var dst_pi = U32_MAX;
@@ -9174,6 +9248,22 @@ fn x86_try_vec_u8_stencil_map(code: Words, tape: Words, hdr: U32, probes: Words,
     }
     if st_row == 0 || dst_pi == U32_MAX || dst_pi == src_pi { return false; }
 
+    // Verify exact incoming values feeding `st_phi`: e1 -> 1, e3 -> cmp3 (0/1), ef -> 0.
+    let v1 = x86_u8_strip_cast(tape, x86_u8_edge_value(tape, e1, st_phi));
+    if v1 == 0 || tape[v1] != OP_CONST || constant_bits_at(tape, v1) != 1u64 { return false; }
+    if join_inner == store_blk {
+        if x86_u8_strip_cast(tape, x86_u8_edge_value(tape, e3, st_phi)) != cmp3 { return false; }
+        let vf = x86_u8_strip_cast(tape, x86_u8_edge_value(tape, ef, st_phi));
+        if vf == 0 || tape[vf] != OP_CONST || constant_bits_at(tape, vf) != 0u64 { return false; }
+    } else {
+        let j_val = x86_u8_strip_cast(tape, x86_u8_edge_value(tape, ej, st_phi));
+        if j_val <= join_inner || j_val >= ej || (tape[j_val] != OP_PHI && tape[j_val] != OP_MUTABLE_PHI) { return false; }
+        if x86_u8_strip_cast(tape, x86_u8_edge_value(tape, e3, j_val)) != cmp3 { return false; }
+        let ef_phi = if tape[ef + 2] == join_inner { j_val } else { st_phi };
+        let vf = x86_u8_strip_cast(tape, x86_u8_edge_value(tape, ef, ef_phi));
+        if vf == 0 || tape[vf] != OP_CONST || constant_bits_at(tape, vf) != 0u64 { return false; }
+    }
+
     // === Emit backedge-reentrant `dispatch:` 16-wide AVX2 U16-exact byte-stencil loop ===
     x86_align_nops(code, X86_ALIGN_VLOOP);
     tape[hdr + 1] = code[0];
@@ -9204,11 +9294,8 @@ fn x86_try_vec_u8_stencil_map(code: Words, tape: Words, hdr: U32, probes: Words,
     x86_alu_rr(code, OP_I32_ADD, false, X86_REG_RAX, X86_REG_RCX);
     x86_move(code, X86_REG_RDX, X86_REG_RAX, true); // rdx = zext32(end16)
 
-    // Guard 2: no-alias dst_ptr != src_ptr + exact 64-bit bounds checks on dst and every unique src row!
-    native_slot(code, X86_REG_RAX, probes[src_pi + 3], true, true);
-    native_slot(code, X86_REG_RCX, probes[dst_pi + 3], true, true);
-    code_bytes(code, X86_INSN_CMP_RAX_RCX, 3);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
+    // Guard 2: byte-range non-overlap of dst vs src + exact 64-bit bounds checks on dst and every unique src row!
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(dst_pi, src_pi), VEC_SCALE_U8 | (VEC_SCALE_U8 << 8) | (X86_REG_RCX << 16), &fast_exits);
 
     if dst_base == 0 {
         x86_move(code, X86_REG_RAX, X86_REG_RDX, true);
@@ -10142,14 +10229,9 @@ fn x86_try_vec_u8_nibble_lut(code: Words, tape: Words, hdr: U32, probes: Words, 
     x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RCX);
     fast_exits.push(native_jump(code, X86_JCC_JA));
 
-    // Guard 3: runtime non-aliasing `dst_ptr != src_ptr && dst_ptr != lut_ptr`.
-    native_slot(code, X86_REG_RAX, probes[dst_pi + 3], true, true);
-    native_slot(code, X86_REG_RCX, probes[src_pi + 3], true, true);
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RCX);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
-    native_slot(code, X86_REG_RCX, probes[lut_pi + 3], true, true);
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RCX);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
+    // Guard 3: runtime byte-range non-overlap `dst` vs `src` and `lut`.
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(dst_pi, src_pi), VEC_SCALE_U8 | (VEC_SCALE_U8 << 8) | (X86_REG_RCX << 16), &fast_exits);
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(dst_pi, lut_pi), VEC_SCALE_U8 | (VEC_SCALE_U8 << 8) | (X86_REG_RCX << 16), &fast_exits);
 
     // Save r8..r10 (24B) + staging [24..55] = 64B frame.
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 64, true);
@@ -10638,10 +10720,7 @@ fn x86_try_vec_u8_pair_decode(code: Words, tape: Words, hdr: U32, probes: Words,
     native_slot(code, X86_REG_RCX, probes[dst_pi + 4], true, false);
     code_bytes(code, X86_INSN_CMP_RCX_TO_RDX, 3);
     fast_exits.push(native_jump(code, X86_JCC_JA));
-    native_slot(code, X86_REG_RAX, probes[src_pi + 3], true, true);
-    native_slot(code, X86_REG_RCX, probes[dst_pi + 3], true, true);
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RCX);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(dst_pi, src_pi), VEC_SCALE_U8 | (VEC_SCALE_U8 << 8) | (X86_REG_RCX << 16), &fast_exits);
 
     // Stack frame (112B): [0..23] saved r8..r10, [24..47] staging (end16, src, dst), [48..111] 4x16B deinterleave masks!
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 112, true);
@@ -11013,12 +11092,7 @@ fn x86_soa_emit_nodes(code: Words, nodes: Words, n_reg: Words, start_n: U32, end
             if op == OP_F64_NEG {
                 x86_vex_vec_bin(code, xorpd256, dr, ar, 5);
             } else {
-                if clamp_sqrt {
-                    x86_vex_vec_bin(code, maxpd256, 15, ar, 4);
-                    x86_vex_vec_sqrt_pd(code, true, dr, 15);
-                } else {
-                    x86_vex_vec_sqrt_pd(code, true, dr, ar);
-                }
+                x86_vex_vec_sqrt_pd(code, true, dr, ar);
             }
         } else if knd == 5 {
             let fop = nodes[base + 2];
@@ -11129,6 +11203,14 @@ fn x86_try_vec_f64_pred_argmin(code: Words, tape: Words, hdr: U32, probes: Words
     if miss_blk != merge_blk {
         let em = x86_u8_phi_single_edge(tape, miss_blk, lb);
         if em == 0 || tape[em + 2] != merge_blk { return false; }
+        var mmv = tape[em + 3];
+        while mmv != 0 {
+            if live_move(tape, mmv) {
+                let ms = unalias(tape, tape[mmv + 1]);
+                if ms != best_t && ms != best_i { return false; }
+            }
+            mmv = tape[mmv + 2];
+        }
     }
 
     // Parse DAG2 (`hit_blk..br2`): ends with `cand_t > eps` (`br2`).
@@ -11187,6 +11269,42 @@ fn x86_try_vec_f64_pred_argmin(code: Words, tape: Words, hdr: U32, probes: Words
     if j_upd_tgt != merge_blk {
         let ej2 = x86_u8_phi_single_edge(tape, j_upd_tgt, lb);
         if ej2 == 0 || tape[ej2 + 2] != merge_blk { return false; }
+    }
+    // Validate `br2` false arm, `br3` false arm, and `merge_blk..lb` have no side effects or unexpected mutations.
+    let f2_blk = tape[br2 + 6];
+    if f2_blk != merge_blk && f2_blk != j_upd_tgt && f2_blk != miss_blk {
+        let e_f2 = x86_u8_phi_single_edge(tape, f2_blk, lb);
+        if e_f2 == 0 || (tape[e_f2 + 2] != merge_blk && tape[e_f2 + 2] != j_upd_tgt) { return false; }
+        var fmv = tape[e_f2 + 3];
+        while fmv != 0 {
+            if live_move(tape, fmv) {
+                let fs = unalias(tape, tape[fmv + 1]);
+                if fs != best_t && fs != best_i { return false; }
+            }
+            fmv = tape[fmv + 2];
+        }
+    }
+    let f3_blk = tape[br3 + 6];
+    if f3_blk != merge_blk && f3_blk != j_upd_tgt && f3_blk != miss_blk && f3_blk != f2_blk {
+        let e_f3 = x86_u8_phi_single_edge(tape, f3_blk, lb);
+        if e_f3 == 0 || (tape[e_f3 + 2] != merge_blk && tape[e_f3 + 2] != j_upd_tgt) { return false; }
+        var fmv3 = tape[e_f3 + 3];
+        while fmv3 != 0 {
+            if live_move(tape, fmv3) {
+                let fs = unalias(tape, tape[fmv3 + 1]);
+                if fs != best_t && fs != best_i { return false; }
+            }
+            fmv3 = tape[fmv3 + 2];
+        }
+    }
+    var mr = merge_blk + VEC_TAPE_STRIDE;
+    while mr < lb {
+        let mop = tape[mr];
+        if mop != OP_PHI && mop != OP_MUTABLE_PHI && mop != OP_I32_ADD && !x86_vec_meta(mop) {
+            return false;
+        }
+        if mop == OP_I32_ADD && mr != i_upd { return false; }
+        mr = mr + VEC_TAPE_STRIDE;
     }
 
     // Allocate YMM registers in `6..14` (ymm0=best_t, ymm1=best_i, ymm2=v_i, ymm3=v_4, ymm4=0.0, ymm5=sign_bit, ymm15=tmp).
@@ -11837,14 +11955,9 @@ fn x86_try_vec_u8_pack3to4_lut(code: Words, tape: Words, hdr: U32, probes: Words
     x86_alu_rr(code, OP_I32_EQ, false, X86_REG_RCX, X86_REG_RDX);
     fast_exits.push(native_jump(code, X86_JCC_JA));
 
-    // Non-aliasing check.
-    native_slot(code, X86_REG_RCX, probes[dst_pi + 3], true, true);
-    native_slot(code, X86_REG_RAX, probes[src_pi + 3], true, true);
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
-    native_slot(code, X86_REG_RAX, probes[lut_pi + 3], true, true);
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
+    // Non-aliasing check (byte-range).
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(dst_pi, src_pi), VEC_SCALE_U8 | (VEC_SCALE_U8 << 8) | (X86_REG_RCX << 16), &fast_exits);
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(dst_pi, lut_pi), VEC_SCALE_U8 | (VEC_SCALE_U8 << 8) | (X86_REG_RCX << 16), &fast_exits);
 
     // Stack frame (112B): [0..31] r8..r11, [32..79] staging (in_lim16, out_lim16, src, lut, dst), [80..95] shuf mask!
     x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 112, true);
@@ -12313,7 +12426,7 @@ fn x86_fused_can_read_seed(tape: Words, s_init: U32, hdr0: U32) -> Bool {
 
 fn x86_try_vec_u64x4_fused_loops(code: Words, tape: Words, hdr0: U32, tidx: Words) -> U32 {
     let lb0 = tape[hdr0 + 2];
-    if lb0 <= hdr0 || lb0 - hdr0 > FUSED_U64X4_MAX_ROWS * VEC_TAPE_STRIDE { return 0; }
+    if lb0 <= hdr0 || count_non_debug_rows(tape, hdr0, lb0) > FUSED_U64X4_MAX_ROWS { return 0; }
     let empty_p0: Array<U32> = [];
     if !tidx_vec_loop_entry_ok(tape, tidx, hdr0, &empty_p0, FUSED_U64X4_MAX_ROWS) { return 0; }
     let out0: Array<U32> = [];
@@ -12937,6 +13050,11 @@ fn x86_try_vec_f64_gather_reduce(code: Words, tape: Words, hdr: U32, probes: Wor
         x86_gp_rsp_slot(code, X86_REG_RCX, 96, true);
     }
 
+    // Save xmm2/xmm3 across gather loop (they are user XMM homes and may hold sum_home itself!).
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_SUB, 32, true);
+    x86_vex_vec_rsp(code, 2, 0, false, false);
+    x86_vex_vec_rsp(code, 3, 16, false, false);
+
     // Zero dual scalar FMA accumulators xmm0, xmm1 (added into sum_home once at exit).
     let xorpd128 = x86_vex_spec(X86_VEX_MAP_0F, X86_VEX_PP_66, X86_OP_VPXOR);
     x86_vex_vec_bin(code, xorpd128, 0, 0, 0);
@@ -12996,8 +13114,11 @@ fn x86_try_vec_f64_gather_reduce(code: Words, tape: Words, hdr: U32, probes: Wor
     native_patch_jump(code, j_bail0b, code[0]);
     native_patch_jump(code, j_normal, code[0]);
 
-    // Combine dual accumulators into `sum_home`.
+    // Combine dual accumulators into `sum_home` after restoring xmm2/xmm3.
     x86_vex_fp_math_reg(code, X86_FP_OP_ADD, true, 0, 0, 1);
+    x86_vex_vec_rsp(code, 2, 0, true, false);
+    x86_vex_vec_rsp(code, 3, 16, true, false);
+    x86_gp_add_sub_imm(code, X86_REG_RSP, X86_GRP_ADD, 32, true);
     if !direct_regs {
         x86_move(code, X86_REG_RAX, X86_REG_R11, false);
         x86_gp_rsp_slot(code, X86_REG_R8, 0, true);
@@ -13372,24 +13493,49 @@ fn x86_slp_emit_phase(code: Words, dag: Words) -> Bool {
         i = i + 1;
     }
 
-    // Move the 4 outputs back into xmm0..xmm3 cleanly (use xmm8..xmm11 staging only if needed).
-    var needs_stage = false;
+    // Parallel-move the 4 outputs cleanly into xmm0..xmm3 using SLP_U32X4_SCRATCH_XMM to break cycles.
+    let pm_src: Array<U32> = [0, 0, 0, 0];
+    let pm_done: Array<U32> = [0, 0, 0, 0];
     oi = 0;
     while oi < SLP_U32X4_LANES {
-        if nreg[dag[out_base + oi]] != oi { needs_stage = true; break; }
+        pm_src[oi] = nreg[dag[out_base + oi]];
+        if pm_src[oi] == oi { pm_done[oi] = 1; }
         oi = oi + 1;
     }
-    if needs_stage {
-        oi = 0;
-        while oi < SLP_U32X4_LANES {
-            x86_vex_vec_move(code, 8 + oi, nreg[dag[out_base + oi]], false);
-            oi = oi + 1;
+    var psteps = 0u32;
+    while psteps < 8 {
+        var moved = false;
+        var any_left = false;
+        var first_left = 0u32;
+        var pi = 0u32;
+        while pi < SLP_U32X4_LANES {
+            if pm_done[pi] == 0 {
+                if !any_left { first_left = pi; }
+                any_left = true;
+                var used_as_src = false;
+                var pj = 0u32;
+                while pj < SLP_U32X4_LANES {
+                    if pm_done[pj] == 0 && pm_src[pj] == pi { used_as_src = true; break; }
+                    pj = pj + 1;
+                }
+                if !used_as_src {
+                    x86_vex_vec_move(code, pi, pm_src[pi], false);
+                    pm_done[pi] = 1;
+                    moved = true;
+                }
+            }
+            pi = pi + 1;
         }
-        oi = 0;
-        while oi < SLP_U32X4_LANES {
-            x86_vex_vec_move(code, oi, 8 + oi, false);
-            oi = oi + 1;
+        if !any_left { break; }
+        if !moved {
+            x86_vex_vec_move(code, SLP_U32X4_SCRATCH_XMM, first_left, false);
+            var pj = 0u32;
+            while pj < SLP_U32X4_LANES {
+                if pm_done[pj] == 0 && pm_src[pj] == first_left { pm_src[pj] = SLP_U32X4_SCRATCH_XMM; }
+                pj = pj + 1;
+            }
         }
+        psteps = psteps + 1;
     }
     true
 }
@@ -13848,11 +13994,8 @@ fn x86_try_vec_u64_byte_lut_expand(code: Words, tape: Words, hdr: U32, probes: W
     x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RDX, X86_REG_RAX);
     fast_exits.push(native_jump(code, X86_JCC_JA));
 
-    // Guard 4: non-overlap of in_u64 and out_u64
-    native_slot(code, X86_REG_RAX, probes[in_pi + 3], true, true);
-    native_slot(code, X86_REG_RDX, probes[out_pi + 3], true, true);
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RDX);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
+    // Guard 4: byte-range non-overlap of in_u64 and out_u64
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(in_pi, out_pi), VEC_SCALE_U64 | (VEC_SCALE_U64 << 8) | (X86_REG_RDX << 16), &fast_exits);
 
     // Stack frame: [0..31] hi_tbl/lo_tbl, [32..63] saved r8..r11, [64..71] end2, [80..] optional saved xmm0..7/ymm0..7
     let save_xmm = x86_func_uses_xmm(tape);
@@ -14218,11 +14361,8 @@ fn x86_try_vec_u64_byte_pair_lut_decode(code: Words, tape: Words, hdr: U32, prob
     x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RDX, X86_REG_RAX);
     fast_exits.push(native_jump(code, X86_JCC_JA));
 
-    // Guard 4: non-overlap of in_u64 and out_u64
-    native_slot(code, X86_REG_RAX, probes[in_pi + 3], true, true);
-    native_slot(code, X86_REG_RDX, probes[out_pi + 3], true, true);
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RDX);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
+    // Guard 4: byte-range non-overlap of in_u64 and out_u64
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(in_pi, out_pi), VEC_SCALE_U64 | (VEC_SCALE_U64 << 8) | (X86_REG_RDX << 16), &fast_exits);
 
     // Stack frame:
     //   [0..31]: saved r8..r11, [32..39]: end2, [40..47]: wi_init, [48..55]: out_ptr, [56..63]: in_ptr
@@ -14901,9 +15041,9 @@ fn x86_try_vec_u8_unpack4to3_lut(code: Words, tape: Words, hdr: U32, probes: Wor
     x86_gp_rsp_slot(code, X86_REG_RCX, 80, false); // temp lut_ptr
 
     let ver_fails: Array<U32> = [];
-    // Non-overlap check: in_ptr != out_ptr
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RDX);
-    ver_fails.push(native_jump(code, X86_JCC_JE));
+    // Byte-range non-overlap check: out vs in and lut
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(out_pi, in_pi), VEC_SCALE_U8 | (VEC_SCALE_U8 << 8) | (X86_REG_RDX << 16), &ver_fails);
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(out_pi, lut_pi), VEC_SCALE_U8 | (VEC_SCALE_U8 << 8) | (X86_REG_RDX << 16), &ver_fails);
 
     x86_gp_rsp_slot(code, X86_REG_R8, 80, true); // r8 = lut_ptr
 
@@ -17446,11 +17586,8 @@ fn x86_try_u32_dp_row_step(code: Words, tape: Words, hdr: U32, probes: Words, ac
     x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RCX, X86_REG_RAX);
     fast_exits.push(native_jump(code, X86_JCC_JA));
 
-    // Guard 3: `src_ptr != dst_ptr` (non-aliasing).
-    native_slot(code, X86_REG_RAX, probes[src_pi + 3], true, true);
-    native_slot(code, X86_REG_RCX, probes[dst_pi + 3], true, true);
-    x86_alu_rr(code, OP_I32_EQ, true, X86_REG_RAX, X86_REG_RCX);
-    fast_exits.push(native_jump(code, X86_JCC_JE));
+    // Guard 3: byte-range non-overlap of src and dst.
+    x86_vec_emit_disjoint_probes(code, probes, u32_pair(src_pi, dst_pi), VEC_SCALE_U32 | (VEC_SCALE_U32 << 8) | (X86_REG_RCX << 16), &fast_exits);
 
     // Save r8..r15 (+ optional xmm0..5/ymm0..15 if function uses XMM/YMM) and stage inputs BEFORE clobbering r8..r14!
     let save_xmm = x86_func_uses_xmm(tape);
