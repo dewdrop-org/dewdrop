@@ -7,7 +7,7 @@ This document defines the memory, safety, provenance, aliasing, initialization, 
 ## 1. Coexistence of Checked and Native Memory
 
 Dewdrop preserves its checked memory model without compromise:
-- **Checked layer (default safe Dew):** `Ref<T>`, `Array<T>`, `Ref<Array<T>>`, bounded activation scratch slots (LIFO reclaim), immutable recursive arena, generational handle checks, and lexically scoped `spawn`/`join` tasks. No garbage collector, no implicit heap allocator, no raw pointers in safe code; violations deterministically trap (exit code `70`).
+- **Checked layer (default safe Dew):** `Ref<T>`, general `Array<T>` (scalars, `String`, `Ref<T>`, and fixed-layout structs/enums/tuples), struct-owned growable arrays with deep copy/replace semantics, compact 1-byte packed `Array<U8>` (64-byte aligned base + 64-byte zeroed slack), `Ref<Array<T>>`, 256 bounded activation scratch slots (LIFO reclaim), immutable recursive arena, generational handle checks, and lexically scoped `spawn`/`join` tasks. No garbage collector, no implicit heap allocator, no raw pointers in safe code; violations deterministically trap (exit code `70`).
 - **Native layer (explicit `unsafe` systems code):** Caller-managed physical/virtual memory accessed through opaque transparent pointer wrappers (`Ptr<T>`, `MutPtr<T>`, `NonNull<T>`) and typed slices (`Slice<T>`, `MutSlice<T>`), backed by caller-provided arenas, stack allocations (`uninit`/`zeroed`), `static` buffers, or hardware MMIO mappings.
 - **No replacement of `Ref<T>`:** `Ref<T>` handles remain checked generational references and are never silently converted to or from `Ptr<T>`/`MutPtr<T>`.
 - **Auditability invariant:** Every operation capable of violating memory safety (raw load/store, volatile MMIO, unaligned access, bulk copy/move/set, pointer-offset dereference, `#non_zero` unchecked construction, atomic raw access, privileged CPU instruction) is gated behind explicit `unsafe { ... }` or `unsafe fn` — including in `freestanding;` and `-Dprofile=kernel` builds.
@@ -62,7 +62,7 @@ For any `unsafe` memory access of type `T` at address `addr`:
 
 ## 5. Atomic Memory Ordering & Hardware Mappings
 
-Dewdrop adopts the C11/C++20/Rust acquire-release memory ordering model for `atomic_*` intrinsics and `stdlib/atomic.dew` (`AtomicU32`, `AtomicU64`, `AtomicUSize`, `AtomicBool`):
+Dewdrop adopts the C11/C++20/Rust acquire-release memory ordering model for `atomic_*` intrinsics and `stdlib/atomic.dew` (`AtomicU32`, `AtomicU64`, `AtomicUSize`, `AtomicBool`, plus lock/sync primitives `SpinLock`, `Once`, `RwSpinLock`, `WaitGroup`, and `SpscRing`, all with type-namespaced constructors and operations such as `AtomicU32::init` and `SpinLock::init`):
 
 | Constant | Value | Meaning | Valid Operations |
 | --- | --- | --- | --- |

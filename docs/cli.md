@@ -9,13 +9,15 @@ Running `just tools` produces compact, static binaries in `build/` (and in Linux
 | Binary | Subcommand | Role |
 | --- | --- | --- |
 | `dew` | `dew ...` | Front-end driver (`build`, `run`, `compile`, `check`, `dump ir`, `help`, `--version`) and subcommand dispatcher. |
-| `dewlink` | `dew link` / `dew debug --bundle` | Native ELF64/DWARF5, macOS/Windows, WASI/Facet, and `wasm32-js` linker (with demand-driven runtime trimming and `--strip`). |
+| `dewlink` | `dew link` / `dew debug --bundle` | Native ELF64/DWARF5, macOS/Windows (including on-demand `ws2_32.dll`), WASI/Facet, and `wasm32-js` linker with on-demand runtime linking, executable dead-function elimination (DCE), and `--strip`. |
 | `dewfmt` | `dew fmt` | Zero-AST streaming source formatter. |
 | `dewbug` | `dew debug` | 100% self-hosted native & DAP debugger. |
 | `dewtest` | `dew test` | Test discovery and execution runner. |
 | `dewbench` | `dew bench` | Benchmark runner and baseline comparator. |
 | `dewdis` | *(standalone)* | Self-hosted disassembler for compiled `.wasm` modules (WAT) and native ELF `.o` objects (`x86_64`, `aarch64`, `riscv64`). |
 | `dewpkg` | `dew install` | Package installer, capsule packer, and deterministic `dew.lock` resolver (Linux; links host OpenSSL). |
+
+> **Desktop platforms (macOS & Windows):** Native `dewdrop`, `dewbug`, and `dewdis` binaries ship alongside the Python `dew` wrapper and bundled Wasm formatter/LSP, with full native stdlib runtime parity for console I/O, filesystem, clocks, args/env, processes, and IPv4/IPv6 TCP/UDP networking.
 
 ---
 
@@ -67,7 +69,7 @@ arguments (`--` ends option parsing).
 | `--target <T>` | `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-wasip2`, `wasm32-unknown`, `wasm32-js` (plus `-fp16` suffixes). Aliases: `wasm-js` → `wasm32-js`, `wasm-wasi` → `wasm32-wasi`, `wasi2` / `wasm-wasip2` → `wasm32-wasip2`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
 | `--os <OS>` | `linux`, `macos`, `windows`, `wasi`, `facet`, `js`, `none`, `unknown`. | `build`, `run`, `compile`, `check`, `test`, `bench`, `dump`, `link` |
 | `--runner <R>` | `native`, `wasmtime`, `slipstream`. | `run`, `test`, `bench` |
-| `-D NAME=VALUE` / `-DNAME=VALUE` | Define a compile-time `#feature` flag. `-Dtarget=...`, `-Dos=...`, and `-Druntime=...` remain accepted as backwards-compatible aliases for `--target`, `--os`, and `--runner`. | All compiler subcommands + `dewdrop-dew` |
+| `-D NAME=VALUE` / `-DNAME=VALUE` | Define a compile-time `#feature` flag. `-Dtarget=...`, `-Dos=...`, and `-Druntime=...` remain accepted as backwards-compatible aliases for `--target`, `--os`, and `--runner`. Pass `-Drvv=true` on `riscv64` to enable VLEN-agnostic RVV 1.0 auto-vectorization (default `riscv64` emits scalar RV64GC with zero RVV instructions). | All compiler subcommands + `dewdrop-dew` |
 
 ### 3.2 Output
 
@@ -90,6 +92,7 @@ arguments (`--` ends option parsing).
 | `--debug-prefix-map OLD=NEW` | Remap source paths recorded in debug info (repeatable). |
 | `--module NAME FILE` / `--module NAME=FILE` | Associate a source file with an external module namespace (repeatable). In `dewdrop-dew`, `--module NAME` / `--module=NAME` sets the active namespace for following files. |
 | `--compiler PATH` | Override the `dewdrop-dew` compiler binary path. |
+| `--no-auto-stdlib` | Disable automatic symbol-based standard library module resolution (supported across `build`, `run`, `compile`, `check`, `test`, `bench`, and `dump ir`). |
 
 ### 3.4 Native and Wasm Linking
 
@@ -121,10 +124,14 @@ Shared by `build`, `run`, `test`, `bench`, and `link`:
 
 ---
 
-## 4. Project Discovery & Response Files
+## 4. Project Discovery, `dew.json`, Auto-Stdlib & Response Files
 
 * **Auto-discovery (`dew.json`):** When invoked with no explicit source files, `dew build`, `dew run`, `dew check`, `dew test`, and `dew bench` walk upward from the current working directory to the nearest `dew.json` (falling back to `.`).
   * `build`, `run`, `check`: load `src/**/*.dew` (or `*.dew` if `src/` does not exist).
   * `test`: load `src/**/*.dew` (or `*.dew`) plus `tests/**/*.dew`.
   * `bench`: load `src/**/*.dew` (or `*.dew`) plus `benches/**/*.dew` and `tests/**/*.dew`.
+* **Automatic stdlib resolution (`stdlib/manifest.json` & `dew.json` `"stdlib"`):**
+  * By default, `dew` scans your source files for referenced stdlib symbols and qualified `Type::method` calls, resolves matching modules and their transitive dependencies from `stdlib/manifest.json` (override path with `DEW_STDLIB_DIR`), and includes them automatically—no manual `stdlib/*.dew` CLI arguments needed.
+  * You can also pin explicit modules in `dew.json` via `"stdlib": ["io", "flags", "json"]` or opt out with `--no-auto-stdlib`.
+  * *Note on built-in/prelude dot-calls:* Auto-resolution triggers on qualified `Type::method` calls and stdlib-declared type names. Bare dot-calls on built-in/prelude types (such as `xs.reverse()` or `s.starts_with(...)`) require at least one qualified `Type::method` reference or an explicit `"stdlib"` entry in `dew.json`.
 * **Response files (`@path/to/sources.txt`):** Any source argument beginning with `@` reads non-empty, non-`#` lines from that file and resolves each entry relative to the response file's directory (falling back to the current working directory if the entry already exists relative to cwd).

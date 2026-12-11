@@ -6,6 +6,24 @@ Dewdrop follows `0.x` pre-1.0 versioning: minor releases (`0.x.0`) may refine sy
 
 ---
 
+## [Unreleased]
+
+Major language ergonomics, standard library expansion, cross-platform parity, and backend optimization updates since `v0.2.0`.
+
+### Highlights
+
+- **Type-namespaced functions & value/ref method aliasing**: Declare methods directly in a type's namespace (`fn Type::name<t>(...) -> Ret`) and call them via `Type::name(...)` or dot syntax `val.name(...)` with automatic `T` ↔ `Ref<T>` receiver aliasing (owned `Array<T>` auto-borrows to `Ref<Array<T>>`, borrowed `Ref<Array<T>>` opens to `Array<T>`, `Ref<T>` dereferences to `T`). Added type-namespaced methods across 39 standard library modules.
+- **General `Array<T>` element types, struct-owned growable arrays & 256 scratch slots**: `Array<T>` now holds fixed-layout structs, enums, and tuples alongside scalars and strings; structs can own one or more growable `Array<T>` fields with deep copy/replace semantics; `for item in array` / `for (a, b) in pairs` iteration works natively in the self-hosted compiler; activation scratch ceiling raised from 80 to 256 slots.
+- **`dew.json` & automatic standard library resolution**: `dew` scans source files against `stdlib/manifest.json` (and reads `"stdlib"` in `dew.json`) to pull in required stdlib modules and transitive dependencies automatically—no manual `stdlib/*.dew` CLI arguments needed (`--no-auto-stdlib` to opt out).
+- **Standard library expansion (46 → 58 modules) & SWAR/SIMD performance**:
+  - New modules: `yaml.dew` (YAML 1.2), `toml.dew` (TOML 1.0), `crypto.dew` (streaming SHA-256/SHA-512, AVX2 BLAKE3, HKDF, PBKDF2, HMAC), `compress.dew` (DEFLATE/zlib/gzip), `csv.dew`, `glob.dew`, `semver.dew`, `uuid.dew`, `utf8.dew`, `strlist.dew`, `math.dew` (table-driven transcendentals, Payne-Hanek trig, strict ULP accuracy gate), and `platform.dew`, plus `SpinLock`, `RwSpinLock`, `Once`, `WaitGroup`, `SpscRing` in `atomic.dew` and opaque FS/net/TLS/collection handles.
+  - Packed 1-byte `Array<U8>` storage with 64-byte aligned base + 64-byte zeroed slack, freestanding SWAR/SIMD bulk byte & UTF-8 kernels, Eisel-Lemire/Ryu exact float parsing & formatting, on-demand runtime linking, and executable dead-function elimination (DCE).
+- **AArch64 & RV64 optimizer parity + NEON/RVV auto-vectorization**: Unlocked full SSA, guard, inline, loop, and liveness passes on AArch64 and RV64, added 128-bit NEON loop auto-vectorization on AArch64 and opt-in VLEN-agnostic RVV 1.0 loop auto-vectorization on RV64 (`-Drvv=true`; default RV64GC stays scalar).
+- **Native macOS & Windows stdlib parity**: Full native console streams, filesystem, clocks, args/env, process spawning, and IPv4/IPv6 TCP/UDP/DNS networking backends on macOS and Windows (with on-demand `ws2_32.dll` linking on Windows).
+- **Codebase reliability audit**: Resolved 105 bugs across the compiler frontend, SSA/vectorizers, runtime, stdlib, tooling, `dewbug`, and VS Code extension.
+
+---
+
 ## [0.2.0] — 2026-12-10
 
 Major compiler performance, self-hosting purity, and developer experience release.

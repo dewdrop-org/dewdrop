@@ -34,7 +34,7 @@ mise install
 ### Manual source prerequisites
 
 To build and link programs from a checkout without `mise`, you need:
-- **Goose v2026.5**, a C compiler (`gcc` or `clang`), `bash`, and [`just`](https://github.com/casey/just) (to build the stage-1 bootstrap compiler)
+- A seed Dewdrop compiler (`just fetch-seed`, an existing `dewdrop`, or `DEW_SEED_COMPILER`), a C compiler (`gcc` or `clang`), `bash`, and [`just`](https://github.com/casey/just)
 - **Python 3.11+**, **Clang**, and **LLD** (to link native executables and compile runtime assembly)
 - **WABT** (`wat2wasm`, `wasm-validate`), **Binaryen 134.a** (`wasm-merge`, `wasm-opt`), **`wasm-tools`**, and **Wasmtime 51.0.1** (to link and run WebAssembly/WASI/WASI 0.2 commands)
 
@@ -46,9 +46,7 @@ From the repository root, run:
 just self-host
 ```
 
-This builds two compiler binaries:
-1. `build/dewdrop` — the **Goose bootstrap compiler** (written in `compiler/*.goose`), used to compile stage 1.
-2. `build/dewdrop-dew` — the **self-hosted Dew compiler** (55 files in `self_host/*.dew`), linked as a standalone native executable.
+This builds `build/dewdrop-dew` — the **self-hosted Dew compiler** (60 files in `self_host/*.dew`) — through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying byte-identical `stage2 == stage3`) and links it as a standalone native executable.
 
 > **Tip:** Add the repository root to your `PATH` (or invoke `./dew`) so you can run the `dew` CLI directly. Release archives ship the `dew` wrapper (and `dew.cmd` on Windows) alongside `dewdrop`.
 
@@ -87,7 +85,7 @@ echo $?   # prints 42
 
 Notice what `link_native.py` produced on Linux: a **static, libc-free executable** backed by Dew's own checked runtime (which is itself compiled from freestanding Dew).
 
-For other native hosts, replace `linux-x86_64` with `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`, and pass `-Dtarget=aarch64` or `-Dtarget=riscv64` if cross-compiling from x86-64.
+For other native hosts, replace `linux-x86_64` with `linux-aarch64`, `linux-riscv64`, `macos-aarch64`, `macos-x86_64`, or `windows-x86_64`, and pass `-Dtarget=aarch64` or `-Dtarget=riscv64` if cross-compiling from x86-64. Native macOS and Windows builds have full stdlib runtime parity for console I/O, files/FS, clocks, args/env, processes, and IPv4/IPv6 TCP/UDP networking (with `ws2_32.dll` linked on demand on Windows).
 
 ### Compile and run as WebAssembly (WASI or JavaScript ESM)
 
@@ -150,18 +148,19 @@ wasmtime run -W multi-memory=y --dir=. build/greet-wasi.wasm
 
 ---
 
-## 4. Multi-File Programs (Package Scope)
+## 4. Multi-File Programs (`dew.json` & Package Scope)
 
-Dew does **not** use `import` statements (`import` is reserved). Instead, a Dew package is the set of `.dew` files you pass together to the compiler:
+Dew does **not** use `import` statements (`import` is reserved). Instead, a Dew package is the set of `.dew` files in your project (auto-discovered from `src/**/*.dew` or `*.dew` next to `dew.json`, or passed explicitly on the CLI):
 
 ```sh
-./dew main.dew math.dew stdlib/numbers.dew > build/app.o
+./dew build -o build/app main.dew math.dew
 ```
 
 How multi-file compilation works:
 - All top-level declarations across all supplied files share **one flat package scope**.
 - **Declaration order does not matter**—functions and types in `main.dew` can freely call private or public functions declared in `math.dew`, and vice versa.
-- Top-level names must be unique across the joined files.
+- **Automatic stdlib resolution:** `dew` scans your sources against `stdlib/manifest.json` and automatically adds any stdlib modules and transitive dependencies you reference (you can also pin modules in `dew.json` via `"stdlib": ["io", "json"]` or opt out with `--no-auto-stdlib`).
+- Top-level names must be unique across the joined files; per-type method names live in their own `Type::method` namespace without colliding.
 - Calls to external native libraries, Wasm host imports, or locked packages use [`extern` blocks](06-testing-targets-and-ffi.md#5-foreign-functions-extern).
 
 ---
@@ -229,16 +228,15 @@ Dewdrop also ships a zero-AST streaming formatter and a statistical benchmark ru
 
 ---
 
-## 7. Two Compilers: Self-Hosted vs. Bootstrap
+## 7. Compiler & Tooling Binaries
 
-While exploring the repository, you will see two binaries in `build/`:
+From a source checkout, `just self-host` builds `build/dewdrop-dew` (60 files in `self_host/*.dew`) and `just tools` builds the standalone CLI suite (`dew`, `dewlink`, `dewfmt`, `dewtest`, `dewbench`, `dewbug`, `dewdis`, and Linux `dewpkg`).
 
-| Binary | Source | Primary Role | CLI Style |
-| --- | --- | --- | --- |
-| `build/dewdrop-dew` (via `./dew`) | `self_host/*.dew` (55 files) | **Primary Dew compiler.** Multi-file inputs or stdin, `x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (+ `-fp16`), up to 32 parameters, `spawn`/`join`, `--test`, `--bench`, `--debug-info`. | `./dew [OPTIONS] [SOURCE ...] > output` |
-| `build/dewdrop` | `compiler/*.goose` | **Goose bootstrap compiler.** Used to bootstrap stage 1, run `--check`, and compile legacy Stage-0 / `impl` / `for` fixtures. | `build/dewdrop [OPTIONS] SOURCE OUTPUT` |
+For everyday development, invoke everything through `./dew` (or installed `dew`):
+- `dew build` / `dew run` / `dew compile` / `dew check` — automatically resolve stdlib modules, discover `dew.json` projects, and apply on-demand runtime linking + executable dead-function elimination.
+- `dew test` / `dew bench` / `dew fmt` / `dew debug` / `dew dump ir` — unified test, benchmark, formatter, debugger, and SSA tape inspector commands.
 
-As a Dew user, **prefer `./dew` (`build/dewdrop-dew`)** for everyday development. See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md#6-bootstrap-vs-self-hosted-compiler) for the exact feature comparison between the two front ends.
+See [Freestanding Dew & Compiler Internals](08-freestanding-and-internals.md) for the compiler pipeline and 3-stage self-hosting fixed point.
 
 ---
 
@@ -254,7 +252,8 @@ As a Dew user, **prefer `./dew` (`build/dewdrop-dew`)** for everyday development
 # Select an explicit target
 ./dew -Dtarget=x86_64 main.dew > app.o
 ./dew -Dtarget=aarch64 main.dew > app.o
-./dew -Dtarget=riscv64 main.dew > app.o
+./dew -Dtarget=riscv64 main.dew > app.o            # scalar RV64GC default
+./dew -Dtarget=riscv64 -Drvv=true main.dew > app.o # opt-in RVV 1.0 auto-vectorization
 ./dew -Dtarget=wasm32-wasi main.dew > app.wasm
 ./dew -Dtarget=wasm32-unknown main.dew > app.wasm
 
@@ -267,11 +266,11 @@ As a Dew user, **prefer `./dew` (`build/dewdrop-dew`)** for everyday development
 # Pass custom feature flags or override OS
 ./dew -Dtarget=aarch64 -Dos=macos -Dmode=fast main.dew > app.o
 
-# Format, test, and benchmark
+# Format, test, and benchmark (stdlib modules resolve automatically; pass --no-auto-stdlib to opt out)
 ./dew fmt main.dew
 ./dew test
-./dew test -Dtarget=wasm32-wasi app.dew stdlib/bytes.dew
-./dew test -Dtarget=wasm32-wasip2 app.dew stdlib/io.dew stdlib/fs.dew stdlib/bytes.dew stdlib/types.dew
+./dew test -Dtarget=wasm32-wasi app.dew
+./dew test -Dtarget=wasm32-wasip2 app.dew
 ./dew bench
 ```
 

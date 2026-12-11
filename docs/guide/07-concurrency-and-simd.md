@@ -76,7 +76,7 @@ fn sum_squares(limit: U32) -> U32 {
 - **Native (`x86_64`, `aarch64`, and `riscv64` on Linux; `x86_64` and `aarch64` on macOS and Windows):** The linker automatically links the task executor *only* if your program uses `spawn`/`join`.
   - Starts up to **2 background worker threads** lazily on the first `spawn` (Linux: `clone` + 64 KiB guarded 1 MiB stacks + futexes; macOS: `pthread` + mutex/cond; Windows: `CreateThread` + `SRWLOCK`/`CONDITION_VARIABLE`).
   - Uses a bounded **16-entry job queue** and **64 task records**.
-  - **Isolated activation contexts:** Each active task gets its own 393 KiB checked scratch/arena context (reused across tasks on the same thread) and inherits the parent's recursion depth. No data is shared; a trap in any child terminates the whole program.
+  - **Isolated activation contexts:** Each active task gets its own 384 KiB (`393,216` bytes: 360.5 KiB owner context + task slab/link metadata) checked scratch/arena context (reused across tasks on the same thread) and inherits the parent's recursion depth. No data is shared; a trap in any child terminates the whole program.
   - **Graceful inline fallback & work-stealing:** If the queue or 64-record pool is full (or workers are set to 0), `spawn` runs inline immediately; `join` can also steal a queued child and run it inline before blocking.
   - **Runtime tuning via environment variables:**
     - `DEW_TASK_WORKERS=0|1|2` (`0` forces inline execution for deterministic debugging)
@@ -86,7 +86,7 @@ fn sum_squares(limit: U32) -> U32 {
 
 ## 2. 128-Bit SIMD and FP16
 
-Dew exposes portable 128-bit SIMD vector types that map cleanly to **x86-64 SSE2** (plus AVX-512 FP16/VL), **AArch64 Advanced SIMD / NEON** (plus FP16), **RV64 RVV 1.0** (plus Zvfh), and **WebAssembly SIMD128** (plus the Wasm FP16 proposal).
+Dew exposes portable 128-bit SIMD vector types that map cleanly to **x86-64 SSE2/AVX2** (plus AVX-512 FP16/VL), **AArch64 Advanced SIMD / NEON** (plus FP16), **RV64 RVV 1.0** (plus Zvfh; default `riscv64` targets scalar RV64GC with zero RVV instructions until `-Drvv=true` is passed for loop auto-vectorization), and **WebAssembly SIMD128** (plus the Wasm FP16 proposal).
 
 ### Vector types
 
@@ -150,13 +150,16 @@ test "SIMD F32x4 lanes" {
 
 ---
 
-## 3. Automatic Loop Optimizations
+## 3. Automatic Loop Optimizations & Cross-Target Auto-Vectorization
 
-Even when you write plain scalar Dew loops, the self-hosted compiler's `loop_rewrites.dew` and `byte_reduction.dew` passes automatically optimize common patterns:
+Even when you write plain scalar Dew loops, the self-hosted compiler's target-independent SSA passes (`range_proofs.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `byte_reduction.dew`) and native vectorizers run across **all three native backends** (`x86_64`, `aarch64`, and `riscv64`):
 
-1. **Counted loop unrolling:** Unit-step `while` loops with up to **8** statically known iterations are fully unrolled on the SSA tape.
-2. **Loop-invariant & bounds hoisting:** Range and non-null proofs (`range_proofs.dew`) hoist redundant bounds checks and simplify scaled indexing.
-3. **Automatic SIMD byte reductions:** Zero-based loops that accumulate a `U8` **sum**, **AND**, **OR**, or **XOR** over an immutable `String` are automatically lowered to a vectorized 128-bit SIMD loop plus a checked scalar remainder on both native and Wasm!
+1. **Counted loop unrolling & SSA loop opts:** Unit-step loops with small statically known trip counts unroll on the SSA tape, while guards, bounds checks, and loop-invariant address calculations hoist out of loops across x86-64, AArch64, and RV64 (including edge-probe jump threading and strided loop pointers on RV64).
+2. **Backend loop auto-vectorization:**
+   - **x86-64 (`native_vec_loops.dew`, `native_map.dew`):** AVX2/FMA/BMI loop vectorization and elementwise map passes enabled by default (x86-64-v3).
+   - **AArch64 (`aarch64_vec_loops.dew`):** Optimizing AArch64 backend with register banks, slot hoisting, and 128-bit NEON loop auto-vectorization.
+   - **RV64 (`rv64_vec_loops.dew`):** Scalar RV64GC by default so non-vector hardware (like StarFive VisionFive 2) executes cleanly; pass **`-Drvv=true`** to enable VLEN-agnostic RVV 1.0 loop auto-vectorization.
+3. **Automatic SIMD byte reductions & packed byte kernels:** Zero-based loops that accumulate a `U8` **sum**, **AND**, **OR**, or **XOR** over an immutable `String` lower to a vectorized 128-bit SIMD loop plus a checked scalar remainder on native and Wasm, and stdlib byte/UTF-8 operations run on freestanding SWAR/SIMD kernels backed by 64-byte-aligned packed `Array<U8>` buffers with 64 bytes of zeroed slack.
 
 ```dew
 // Automatically vectorized by `self_host/byte_reduction.dew`!

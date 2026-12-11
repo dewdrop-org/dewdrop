@@ -7,12 +7,17 @@ A concise one-page reference for writing, compiling, and testing Dew.
 ## CLI Commands
 
 ```sh
+./dew build -o app main.dew lib.dew                # Compile & link executable (auto-resolves stdlib)
+./dew run main.dew -- --flag=val                   # Build (cached) & run with forwarded args
+./dew check main.dew                               # Type-check without emitting output
 ./dew main.dew lib.dew > app.o                     # Compile to native ELF object (host arch)
 ./dew < main.dew > app.o                           # Compile from seekable stdin (native only)
-./dew -Dtarget=riscv64 main.dew > app-rv.o         # Cross-compile to RISC-V 64 (RV64IMAFD + RVV)
+./dew -Dtarget=riscv64 main.dew > app-rv.o         # Cross-compile to RISC-V 64 (scalar RV64GC default)
+./dew -Dtarget=riscv64 -Drvv=true main.dew > rv.o  # Opt into VLEN-agnostic RVV 1.0 auto-vectorization
 ./dew -Dtarget=wasm32-wasi main.dew > app.wasm     # Compile to WASI core Wasm module
 ./dew -Dtarget=aarch64 -Dos=macos main.dew > a.o   # Cross-compile with explicit OS feature
 ./dew -Dmode=fast main.dew > app.o                 # Pass custom #feature flag
+./dew --no-auto-stdlib main.dew > app.o            # Disable automatic stdlib resolution
 ./dew -Dtarget=x86_64 -Dclobber=true main.dew > app.o # Check x86-64 register assignments
 ./dew -Dspills=true main.dew > app.o                # Warn about excessive native register spills
 
@@ -20,7 +25,7 @@ A concise one-page reference for writing, compiling, and testing Dew.
 ./dew fmt [--check] [--stdout] main.dew            # Format Dew source (zero-AST streaming)
 
 ./dew test                                         # Discover & run project tests natively
-./dew test file.dew stdlib/bytes.dew               # Run tests in specific files
+./dew test file.dew                                # Run tests in specific files (auto-resolves stdlib)
 ./dew test -Dtarget=wasm32-wasi                    # Run tests under Wasmtime (Preview 1)
 ./dew test -Dtarget=wasm32-wasip2                  # Run tests under Wasmtime (pure WASI 0.2)
 ./dew test -Druntime=slipstream                    # Run tests under Slipstream
@@ -45,8 +50,8 @@ for supported targets, warning counts, and a combined example.
 | **Floats** | `F32`, `F64` (or lowercase) | Suffixes: `f32`, `f64`. Unsuffixed defaults to `F64`. |
 | **Bool / Unit** | `Bool` (`true`, `false`), `Unit` / `()` | `if` and `while` require `Bool`. |
 | **Byte sequences** | `String` (`"hi\n"`), `[U8; N]` (`b"hi"`) | Immutable, byte-indexed (`s.len`, `s[i]`), nullable (`null`). Use `bytes_equal` for content equality. |
-| **Arrays & Refs** | `Array<T>`, `Ref<Array<T>>`, `Ref<T>` | `T` can be any scalar/float/narrow/target int, `String`, scalar/`String` `Ref<T>`, or fixed-layout inline struct/enum/tuple. Arrays copy on call; pass `&arr` to borrow. |
-| **Products** | `(T, U, ...)` | 2–4 scalar fields in self-host (up to 32 in bootstrap); destructure with `let (a, b) = pair`. |
+| **Arrays & Refs** | `Array<T>`, `Ref<Array<T>>`, `Ref<T>` | `T` can be any scalar/float/narrow/target int, `String`, scalar/`String` `Ref<T>`, or fixed-layout inline struct/enum/tuple. Structs may own `Array<T>` fields (deep copy/replace). `Array<U8>` is packed 1B/elem (64B aligned + 64B zeroed slack). Arrays copy on call; pass `&arr` to borrow (dot-calls auto-borrow `Array<T>` → `Ref<Array<T>>`). |
+| **Products** | `(T, U, ...)` | 2–4 scalar fields; destructure with `let (a, b) = pair`. Use `struct` for larger/nested aggregates. |
 | **Structs / Enums** | `struct S<t> { mut a: t; b: U32 }` / `enum E<t> { A; B(t); C { x: t } }` | Separate named fields with newlines or `;` (never commas). Construct with `S::{ a: 1; b: 2 }` or `{ a: 1; b: 2 }` (contextual). `Option<T>` & `Result<T, E>` are in the prelude. |
 | **SIMD** | `V128`, `I8x16`..`U64x2`, `F16x8`, `F32x4`, `F64x2` | Append `-fp16` to `-Dtarget` for packed FP16 arithmetic. |
 
@@ -56,7 +61,8 @@ for supported targets, warning counts, and a combined example.
 
 ```dew
 type Pair<t> = (t, t)                              // Transparent alias
-fn add(a: I32, b: I32) -> I32 { a + b }            // Private function (`a.add(b)` == `add(a, b)`)
+fn add(a: I32, b: I32) -> I32 { a + b }            // Free function (`a.add(b)` == `add(a, b)`)
+fn Vec2::scale(v: Vec2, k: U32) -> Vec2 { ... }    // Type-namespaced method (`v.scale(k)` / `Vec2::scale(v, k)`)
 fn safe_div(a: U32, b: U32) -> U32 {               // Top-of-body pure guards (trigger on true)
     guard b == 0 return 0                          // Or `guard b == 0 panic` (disallowed in freestanding;)
     a / b                                          // Direct callers inline/eliminate guards -> unchecked body
@@ -73,7 +79,7 @@ let x = 10                                         // Immutable binding
 let mut y = 20                                     // Mutable binding (`var y = 20` is identical)
 let v = if cond { 1 } else { 2 }                   // Expression `if`
 while cond { ... }                                 // Loop (`break`, `continue`)
-// Use `while i < items.len` in self-host (`for item in items` is bootstrap-only)
+for item in items { ... }                          // Iterate over `Array<T>` or `Ref<Array<T>>` (`for (a, b) in pairs`)
 let h = spawn worker(arg); let r = join h          // Scoped concurrency (`(U32) -> U32`, no externs)
 ```
 
@@ -124,14 +130,14 @@ let n = if value is Some(x) && x > 0 { x } else { 0 }  // Guarded conditional bi
 
 | Resource | Limit |
 | --- | --- |
-| Function parameters | 32 in self-host (spill warning >6 x86-64 / >8 AArch64 & RV64; 6 in bootstrap) |
+| Function parameters | 32 (spill warning >6 x86-64 / >8 AArch64 & RV64) |
 | Type parameters / applied type arguments | 6 |
 | Generic function specializations per module | 256 |
-| Product fields | 32 |
+| Product fields | 2–4 scalar fields |
 | Struct fields / enum variants / inline aggregate words | 256 / 256 / 256 words |
-| Scratch slots per context | 80 (64 × 256-word + 16 × 8-word inline; arrays overflow dynamically) |
+| Scratch slots per context | 256 (64 × 256-word [or 960B+64B slack `Array<U8>`] + 192 × 8-word [or 64B+64B slack `Array<U8>`]; arrays overflow dynamically) |
 | Recursive arena nodes | 256 (max 256 words each) |
-| Live `recursive fn` depth / callback permits | 256 (self-host) / 32 |
+| Live `recursive fn` depth / callback permits | 256 / 32 |
 | Scoped task pool (native) | 2 workers, 16-job queue, 64 task records (`DEW_TASK_WORKERS`, `DEW_TASK_QUEUE`) |
 | Trap exit code (native) | `70` (stderr prints `trap: ...`) |
 

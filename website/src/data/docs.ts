@@ -67,7 +67,7 @@ mise use -g github:jtenner/dewdrop`,
         id: 'first-program',
         heading: 'Hello, world',
         paragraphs: [
-          'Save as `hello.dew` and run with `dew run hello.dew stdlib/types.dew stdlib/bytes.dew stdlib/io.dew`.',
+          'Save as `hello.dew` and run with `dew run hello.dew`. The CLI automatically resolves the standard library modules your code references (`io`, `bytes`, `types`, and transitive dependencies) with no manual file lists.',
         ],
         code: {
           filename: 'hello.dew',
@@ -92,12 +92,12 @@ mise use -g github:jtenner/dewdrop`,
             {
               col1: 'dew compile -Dtarget=aarch64 -o hello.o hello.dew',
               col2: 'aarch64 ELF64',
-              col3: '64-bit ARM object file with NEON SIMD support.',
+              col3: '64-bit ARM object file with 128-bit NEON auto-vectorization.',
             },
             {
               col1: 'dew compile -Dtarget=riscv64 -o hello.o hello.dew',
               col2: 'riscv64 LP64D',
-              col3: '64-bit RISC-V object file scheduled for SiFive U74.',
+              col3: 'Scalar RV64GC by default; add `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization.',
             },
             {
               col1: 'dew compile -Dtarget=wasm32-wasi -o hello.wasm hello.dew',
@@ -127,6 +127,11 @@ mise use -g github:jtenner/dewdrop`,
         table: {
           headers: ['Command', 'Tool', 'What it does'],
           rows: [
+            {
+              col1: 'dew build / dew run [FILE ...]',
+              col2: 'dew + dewlink',
+              col3: 'Auto-discovers `dew.json`, auto-resolves stdlib modules (`--no-auto-stdlib` to opt out), and links on demand with executable DCE.',
+            },
             {
               col1: 'dew test path/to/file.dew',
               col2: 'dewtest',
@@ -198,7 +203,7 @@ bench "gcd throughput" {
         id: 'copy-vs-borrow',
         heading: 'Copy a value or borrow it in place',
         paragraphs: [
-          'Passing an `Array<T>` by value gives the callee its own copy, so the caller stays untouched. When you want to update an array in place without copying, pass `&items` as a `Ref<Array<T>>` borrow.',
+          'Passing an `Array<T>` by value gives the callee its own copy, so the caller stays untouched. When you want to update an array in place without copying, pass `&items` as a `Ref<Array<T>>` borrow—or dot-call a `Ref<Array<T>>` function directly on an owned `Array<T>` to auto-borrow with zero copy.',
         ],
         code: {
           filename: 'borrows.dew',
@@ -214,9 +219,14 @@ fn append_in_place(items: Ref<Array<U32>>, value: U32) -> U32 {
 pub fn main() -> U32 {
     let data: Array<U32> = [1, 2]
     let copy_len = append_to_copy(data, 99)
-    let shared_len = append_in_place(&data, 3)
-    // copy_len == 3, shared_len == 3, data[2] == 3
-    copy_len + shared_len + data[2]
+    // Dot-call auto-borrows owned Array<U32> -> Ref<Array<U32>>
+    let shared_len = data.append_in_place(3)
+
+    var total: U32 = 0
+    for n in data {
+        total = total + n
+    }
+    copy_len + shared_len + total
 }`,
         },
       },
@@ -224,19 +234,19 @@ pub fn main() -> U32 {
         id: 'region-table',
         heading: 'What the runtime checks',
         paragraphs: [
-          'Because every handle tracks its bounds and generation, invalid memory access never corrupts state silently. Instead, the program traps with exit code 70.',
+          'Every command runs with 256 bounded activation scratch slots. Because every handle tracks its bounds and generation, invalid memory access never corrupts state silently—instead, the program traps with exit code 70.',
         ],
         table: {
           headers: ['Primitive', 'How it works', 'If a check fails'],
           rows: [
             {
               col1: 'Array<T>',
-              col2: 'Growable array stored in the frame region and reclaimed on return.',
+              col2: 'Growable array of scalars, `String`, `Ref<T>`, or inline structs/enums/tuples (structs may also own `Array<T>` fields). `Array<U8>` is packed 1B/elem with 64-byte alignment and 64-byte zeroed slack.',
               col3: 'Out-of-bounds access traps with exit code 70.',
             },
             {
               col1: 'Ref<Array<T>>',
-              col2: 'Checked borrow created with `&arr` to mutate an array without copying.',
+              col2: 'Checked borrow created with `&arr` (or auto-borrowed via dot-call) to mutate an array without copying.',
               col3: 'Using a borrow after its frame returns traps with exit code 70.',
             },
             {
@@ -286,31 +296,34 @@ fn pack_pair(lo: U32, hi: U32) -> U64 {
       },
       {
         id: 'method-calls',
-        heading: 'Chain calls with dot syntax',
+        heading: 'Type-namespaced methods and dot chains',
         paragraphs: [
-          'You can call any free function with dot syntax (`value.f(arg)`), which rewrites directly to `f(value, arg)`. Chains can span multiple lines without extra parentheses, and they work the same way with generics and borrows.',
+          'Declare functions inside a type namespace (`fn Vec2::translate(...)`) or as free functions, and call them positionally or with dot syntax (`v.translate(...)`). Method lookup checks `Type::method` first, automatically aliases `T` ↔ `Ref<T>` receivers on arrays and element refs, and lets chains span multiple lines without parentheses. Transparent `type` aliases (such as `HashMap` or `Flags`) use explicit `Alias::method(...)` qualification.',
         ],
         code: {
           filename: 'dot_calls.dew',
           playgroundExample: 'dot-calls',
           source: `struct Vec2 { x: U32; y: U32 }
 
-fn translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
+fn Vec2::new(x: U32, y: U32) -> Vec2 {
+    Vec2::{ x: x; y: y }
+}
+
+fn Vec2::translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
     Vec2::{ x: v.x + dx; y: v.y + dy }
 }
 
-fn manhattan(v: Vec2) -> U32 {
+fn Vec2::manhattan(v: Vec2) -> U32 {
     v.x + v.y
 }
 
 fn identity<t>(x: t) -> t { x }
 
 pub fn main() -> U32 {
-    // Equivalent to identity::<U32>(manhattan(translate(Vec2::{ x: 10; y: 12 }, 8, 12)))
-    Vec2::{ x: 10; y: 12 }
+    Vec2::new(10, 12)
         .translate(8, 12)
         .manhattan()
-        .identity::<U32>()
+        .identity::<U32>() // 42
 }`,
         },
       },
@@ -362,9 +375,9 @@ pub fn main() -> U32 {
     sections: [
       {
         id: 'structs-and-enums',
-        heading: 'Define variants and match every case',
+        heading: 'Define variants, methods, and `Array<Enum>`',
         paragraphs: [
-          'Separate named fields with newlines or semicolons (`;`), never commas. Both `Option<T>` and `Result<T, E>` are built into the prelude so you can return missing values or errors clearly.',
+          'Separate named fields with newlines or semicolons (`;`), never commas. Attach methods directly with `fn Shape::area(...)`, store inline structs or enums directly in `Array<T>`, and iterate with `for s in shapes`. Both `Option<T>` and `Result<T, E>` are built into the prelude.',
         ],
         code: {
           filename: 'shapes.dew',
@@ -375,7 +388,7 @@ pub fn main() -> U32 {
     Rect { width: U32; height: U32 }
 }
 
-fn area_approx(s: Shape) -> U32 {
+fn Shape::area(s: Shape) -> U32 {
     match s {
         Empty => 0
         Circle(r) => r * r * 3
@@ -383,9 +396,12 @@ fn area_approx(s: Shape) -> U32 {
     }
 }
 
-fn safe_div(a: U32, b: U32) -> Option<U32> {
-    guard b == 0 return None
-    Some(a / b)
+fn total_area(shapes: Ref<Array<Shape>>) -> U32 {
+    var sum: U32 = 0
+    for s in shapes {
+        sum = sum + s.area()
+    }
+    sum
 }`,
         },
       },
@@ -393,7 +409,7 @@ fn safe_div(a: U32, b: U32) -> Option<U32> {
         id: 'decorators-table',
         heading: 'Data layouts and compile-time guards',
         paragraphs: [
-          'When you need tighter type boundaries or platform-specific code, use opaque newtypes and `#` directives.',
+          'Structs can also own growable `Array<T>` fields with deterministic deep-copy semantics, while opaque newtypes and `#` directives enforce tighter type and platform boundaries.',
         ],
         table: {
           headers: ['Construct', 'Syntax', 'How it behaves'],
@@ -401,12 +417,12 @@ fn safe_div(a: U32, b: U32) -> Option<U32> {
             {
               col1: 'Tuple',
               col2: 'let (a, b): (U32, Bool) = (42, true)',
-              col3: 'Fixed-layout inline pair or group of values.',
+              col3: 'Fixed-layout inline pair or group (2–4 scalar fields); destructures in `let` and `for (a, b) in pairs`.',
             },
             {
-              col1: 'Struct',
-              col2: 'struct Vec2 { mut x: F64; mut y: F64 }',
-              col3: 'Nominal value record where mutable fields use explicit `mut`.',
+              col1: 'Struct & Owned Arrays',
+              col2: 'struct Path { points: Array<Point>; mut scale: U32 }',
+              col3: 'Nominal value record; mutable fields use `mut`, and owned `Array<T>` fields deep-copy on value pass/return.',
             },
             {
               col1: 'Opaque Newtype',
@@ -470,8 +486,8 @@ fn require_nonzero(b: U32) -> U32 {
               col3: 'Runs in deterministic serial order under WASI.',
             },
             {
-              col1: '128-bit SIMD + -fp16',
-              col2: 'Lowers to AVX2/FMA/BMI on x86-64, NEON on AArch64, and RVV 1.0 on RV64.',
+              col1: '128-bit SIMD + auto-vec',
+              col2: 'AVX2/FMA/BMI on x86-64, 128-bit NEON on AArch64, and opt-in `-Drvv=true` RVV 1.0 on RV64 (scalar RV64GC default).',
               col3: 'Lowers to WebAssembly SIMD 128 and FP16.',
             },
           ],
@@ -517,17 +533,17 @@ pub fn main() -> U32 {
             {
               col1: '-Dtarget=x86_64',
               col2: 'ELF64 / Mach-O / PE',
-              col3: 'Uses x86-64-v3 by default and links statically without libc on Linux.',
+              col3: 'x86-64-v3 default, static zero-libc Linux with on-demand runtime linking & DCE, plus full native macOS/Windows stdlib parity (`ws2_32.dll` on demand on Windows).',
             },
             {
               col1: '-Dtarget=aarch64',
               col2: 'ELF64 / Mach-O',
-              col3: 'Targets Apple Silicon and Linux ARM64 with NEON.',
+              col3: 'Optimizing AArch64 backend with 128-bit NEON auto-vectorization for Linux and Apple Silicon.',
             },
             {
               col1: '-Dtarget=riscv64',
               col2: 'ELF64 (LP64D)',
-              col3: 'Scheduled for SiFive U74, with optional RVV 1.0 vector support.',
+              col3: 'Scalar RV64GC default (SiFive U74 safe); add `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization.',
             },
             {
               col1: '-Dtarget=wasm32-wasi',
@@ -548,21 +564,22 @@ pub fn main() -> U32 {
     slug: 'stdlib',
     group: 'Standard Library & Targets',
     title: 'Standard Library Reference',
-    shortTitle: 'stdlib (46 modules)',
+    shortTitle: 'stdlib (58 modules)',
     monoLabel: true,
-    lead: 'Dewdrop includes 46 source modules for collections, byte buffers, console I/O, files, CLI flags, networking, codecs, and freestanding primitives.',
+    lead: 'Dewdrop includes 58 source modules for collections, packed byte buffers, SWAR/SIMD kernels, console I/O, files, CLI flags, networking, crypto, compression, JSON/YAML/TOML/CSV, ULP-gated math, atomics, and freestanding primitives—with type-namespaced methods across 39 modules.',
     sections: [
       {
         id: 'usage',
-        heading: 'Include only what you use',
+        heading: 'Automatic stdlib resolution & `dew.json`',
         paragraphs: [
-          'Because package files share one flat scope, you include standard library modules by passing their file paths alongside your own source files, or by listing them in `dew.json`.',
+          'You no longer need to pass `stdlib/*.dew` paths manually: `dew` scans your sources against `stdlib/manifest.json` and pulls in required stdlib modules and transitive dependencies automatically. You can also pin modules in `dew.json` via `"stdlib": ["io", "flags", "yaml"]`, or pass `--no-auto-stdlib` to opt out.',
         ],
         code: {
           filename: 'build_with_stdlib.sh',
           lang: 'sh',
-          source: `./dew app.dew stdlib/files.dew stdlib/bytes.dew > build/app.o
-dewlink --target x86_64 --os linux build/app.o -o build/app`,
+          source: `# Automatically resolves referenced stdlib modules and links only what you use
+dew run app.dew
+dew build -o build/app app.dew`,
         },
       },
       {
@@ -574,81 +591,86 @@ dewlink --target x86_64 --os linux build/app.o -o build/app`,
             {
               col1: 'hash.dew · btree.dew · heap.dew · lru.dew',
               col2: 'Collections',
-              col3: 'Hash maps, B-trees, heaps, LRU caches, tries, bloom filters, and Fenwick trees.',
+              col3: 'SWAR hash maps, B-trees, 4-ary heaps, LRU caches, tries, opaque `SlotKey` arenas, bloom filters, and Fenwick trees.',
             },
             {
-              col1: 'bytes.dew · binbuf.dew · swar.dew · slice.dew',
-              col2: 'Buffers & SWAR',
-              col3: 'Checked byte builders, binary codecs, and fast SWAR byte scanning.',
+              col1: 'bytes.dew · utf8.dew · binbuf.dew · swar.dew',
+              col2: 'Bytes & UTF-8',
+              col3: 'Packed 64B-aligned `Array<U8>`, SWAR/SIMD bulk byte & UTF-8 kernels, `StringList`, and typed binary codecs.',
             },
             {
               col1: 'io.dew · fs.dew · files.dew · path.dew',
               col2: 'Console & Files',
-              col3: '`write`, `write_ln`, `write_err`, `read_in`, buffered streams, sync file I/O, and paths.',
+              col3: '`write`, `write_ln`, `read_in`, buffered streams, opaque `Dir`/`File` sync FS, atomic writes, and portable paths across Linux, macOS, Windows, and WASI.',
             },
             {
-              col1: 'args.dew · flags.dew · env.dew · process.dew',
+              col1: 'args.dew · flags.dew · env.dew · process.dew · platform.dew',
               col2: 'CLI & Process',
-              col3: 'Cross-target argument reading (Linux and WASI), CLI flag parsing, environment variables, and process spawning.',
+              col3: 'Cross-target args, `Flags::*` parser, env/temp dirs, child processes, and compile-time target/OS introspection.',
             },
             {
-              col1: 'sockets.dew · net.dew · tls.dew · http.dew',
+              col1: 'sockets.dew · net.dew · tls.dew · http.dew · url.dew',
               col2: 'Networking',
-              col3: 'IPv4/IPv6 TCP and UDP sockets, host OpenSSL TLS, HTTP helpers, and URL parsing.',
+              col3: 'Opaque IPv4/IPv6 TCP & UDP sockets (Linux, macOS, Windows, WASI 0.2), Linux host OpenSSL TLS, HTTP/1.1 wire & redirect helpers, and URL parsing.',
             },
             {
-              col1: 'json.dew · base64.dew · hex.dew · numbers.dew',
-              col2: 'Codecs',
-              col3: 'Streaming JSON, base64 and hex codecs, and exact number formatting.',
+              col1: 'json.dew · yaml.dew · toml.dew · csv.dew · semver.dew · uuid.dew · glob.dew',
+              col2: 'Formats',
+              col3: 'Zero-DOM tape/node-table JSON, YAML 1.2 (`YamlDoc::*`), TOML 1.0 (`TomlDoc::*`), RFC 4180 CSV, SemVer 2.0, UUID v4/v7, and path globs.',
             },
             {
-              col1: 'arena.dew · alloc_foundation.dew · atomic.dew · ptr.dew',
-              col2: 'Freestanding',
-              col3: 'Arenas, atomics, and typed addresses for freestanding code.',
+              col1: 'crypto.dew · compress.dew · numbers.dew · math.dew',
+              col2: 'Crypto, Zip & Math',
+              col3: 'Zero-libc SHA-256/SHA-512, AVX2 BLAKE3, HKDF/PBKDF2, DEFLATE/zlib/gzip, Eisel-Lemire/Ryu floats, and ULP-gated transcendentals.',
+            },
+            {
+              col1: 'atomic.dew · arena.dew · alloc_foundation.dew · ptr.dew',
+              col2: 'Systems & Atomics',
+              col3: '`Atomic*`, `SpinLock`, `RwSpinLock`, `Once`, `WaitGroup`, `SpscRing`, typed addresses, and freestanding allocators.',
             },
           ],
         },
       },
       {
         id: 'console-and-flags',
-        heading: 'Build a CLI with `io.dew` and `flags.dew`',
+        heading: 'Build a CLI with `io.dew` and `Flags`',
         paragraphs: [
-          'Combine `stdlib/io.dew` and `stdlib/flags.dew` to read command-line flags and standard input with the same code on native Linux and WASI.',
+          'Combine `stdlib/io.dew` and `stdlib/flags.dew` to read command-line flags and standard input with the same code on native Linux, macOS, Windows, and WASI. Because `Flags` is a transparent alias for `Array<U8>`, call its methods with `Flags::...` qualification; `dew run greet.dew` resolves all stdlib dependencies automatically.',
         ],
         code: {
           filename: 'greet.dew',
           source: `pub fn main() -> I32 {
-    let cli = flags_new("greet", "Echo a line from stdin with a prefix.");
-    (&cli).flag_str("prefix", 'p', "Output prefix");
-    (&cli).flag_bool("help", 'h', "Show usage");
+    let cli = Flags::new("greet", "Echo a line from stdin with a prefix.")
+    Flags::str_flag(&cli, "prefix", 'p', "Output prefix")
+    Flags::bool_flag(&cli, "help", 'h', "Show usage")
 
-    if !(&cli).flags_parse() {
-        let err: Array<U8> = [];
-        let _ = (&cli).flags_error(&err);
-        let _ = write_err_ln_bytes(&err);
-        return 2;
+    if !Flags::parse(&cli) {
+        let err: Array<U8> = []
+        let _ = Flags::error(&cli, &err)
+        let _ = write_err_ln_bytes(&err)
+        return 2
     }
-    if (&cli).flag_has("help") {
-        let usage: Array<U8> = [];
-        let _ = (&cli).flags_format_usage(&usage, "[OPTIONS]");
-        let _ = write_bytes(&usage);
-        return 0;
-    }
-
-    let prefix: Array<U8> = [];
-    if !(&cli).flag_get("prefix", &prefix) {
-        let _ = bytes_append_string(&prefix, "Hello, ");
+    if Flags::has(&cli, "help") {
+        let usage: Array<U8> = []
+        let _ = Flags::format_usage(&cli, &usage, "[OPTIONS]")
+        let _ = write_bytes(&usage)
+        return 0
     }
 
-    let line: Array<U8> = [];
+    let prefix: Array<U8> = []
+    if !Flags::get(&cli, "prefix", &prefix) {
+        let _ = bytes_append_string(&prefix, "Hello, ")
+    }
+
+    let line: Array<U8> = []
     match read_in(&line, 256u32) {
         Ok(Some(_)) => {
-            let _ = write_bytes(&prefix);
-            let _ = write_ln_bytes(&line);
+            let _ = write_bytes(&prefix)
+            let _ = write_ln_bytes(&line)
             0
         }
         _ => {
-            let _ = write_err_ln("greet: missing stdin line");
+            let _ = write_err_ln("greet: missing stdin line")
             1
         }
     }

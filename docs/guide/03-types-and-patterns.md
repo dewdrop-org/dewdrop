@@ -35,7 +35,7 @@ let (left, right, _) = triple
 Rules to remember:
 - `(T)` is grouping, **not** a 1-element tuple. `()` is `Unit`.
 - Destructuring is allowed only in immutable `let` bindings (not `let mut`/`var`).
-- The self-hosted compiler supports **2 to 4 scalar fields** per tuple (and tuples inside structs/enums). For nested aggregates or more than 4 fields, use a `struct`. *(The Goose bootstrap supports nested tuples of up to 32 fields.)*
+- Tuples support **2 to 4 scalar fields** (and tuples inside structs, enums, and `Array<(A, B)>`). For nested aggregates or more than 4 fields, use a `struct`.
 - Products require a fixed inline layout and cannot directly contain a growable `Array<T>`.
 
 ---
@@ -68,7 +68,7 @@ Important details:
 - Field initializer expressions evaluate strictly in **source order**, then populate the struct.
 - Only fields declared `mut` can be assigned after construction.
 - **By-value copy semantics:** Passing a struct to a function copies it, so mutating a `mut` field inside a callee does **not** mutate the caller's struct. Local aliases (`let b = a`) refer to the same local object within the same function.
-- **Array-wrapper structs:** A struct may contain a growable `Array<T>` *only* when that array is its sole field and is not marked `mut` (giving the struct the array's dynamic representation).
+- **Struct-owned growable arrays:** Non-native structs may own one or more growable `Array<T>` fields alongside scalar and nested struct fields (`struct Batch { items: Array<Item>; mut count: U32 }`). Mutate or borrow them directly (`b.items.push(item)`, `&b.items`); copying, passing by value, or returning the struct deep-copies its owned array slots so value semantics and LIFO scratch reclamation stay deterministic.
 
 ---
 
@@ -275,7 +275,7 @@ Dew keeps its type system small, fast to compile, and transparent at the machine
 | **Traits / Interfaces / Vtables** | Use algebraic `enum`s with exhaustive `match`, or monomorphized generic free functions. |
 | **Closures / Lambdas** | Write named free functions and pass explicit state (or a `Ref<Array<T>>` buffer) as arguments. |
 | **Derives (`#[derive(...)]`)** | Write small explicit helper functions (e.g., `point_equal(a, b)`). |
-| **Inherent `impl Type { ... }` blocks** | *(Note: Concrete `impl` blocks are currently supported only in the Goose bootstrap compiler, not in the self-hosted compiler.)* For portable Dew code that works everywhere, write free functions like `point_sum(p: Point) -> I32` and call them positionally (`point_sum(p)`) or with first-parameter method syntax (`p.point_sum()`). |
-| **Namespaces / Module paths** | Use clear prefixes (like `map_put`, `deque_push_back`, `json_parse` in the standard library). |
+| **Inherent `impl Type { ... }` blocks** | Declare **type-namespaced functions** directly with `fn Point::sum(p: Point) -> I32` and call them positionally (`Point::sum(p)`) or with dot-call syntax (`p.sum()`), with automatic `T` ↔ `Ref<T>` value/ref aliasing. |
+| **Module paths / `import` trees** | Package files share one flat scope, while per-type namespaces (`fn Type::method(...)`, used across 39 stdlib modules like `Flags::new`, `HashMap::put`, `YamlDoc::parse`, `TomlDoc::parse`) keep method names scoped to their types without collisions. |
 
 **Next:** [Memory, Ownership, Arrays & Checked References →](04-memory-arrays-and-references.md)
