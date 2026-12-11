@@ -268,11 +268,11 @@ function wrapCommandForPlatform(executable, args) {
       return { command: directExe, args };
     }
     for (const arg of [executable, ...args]) {
-      if (/[\r\n\0&|<>^%!]/.test(arg)) {
+      if (/[\r\n\0"&|<>^%!]/.test(arg)) {
         throw new Error(`Unsafe metacharacter in argument passed to batch wrapper: ${JSON.stringify(arg)}`);
       }
     }
-    return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', executable, ...args] };
+    return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/c', executable, ...args] };
   }
   return { command: executable, args };
 }

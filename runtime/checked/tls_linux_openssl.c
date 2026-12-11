@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -85,11 +86,25 @@ static int tcp_connect_host(const char *host, uint32_t port) {
         tv.tv_usec = 0;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        int rc;
-        do {
-            rc = connect(s, it->ai_addr, it->ai_addrlen);
-        } while (rc < 0 && errno == EINTR);
-        if (rc == 0 || (rc < 0 && errno == EISCONN)) {
+        int rc = connect(s, it->ai_addr, it->ai_addrlen);
+        if (rc < 0 && errno == EINTR) {
+            struct pollfd pfd;
+            pfd.fd = s;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int prc;
+            do {
+                prc = poll(&pfd, 1, 30000);
+            } while (prc < 0 && errno == EINTR);
+            if (prc > 0) {
+                int so_err = 0;
+                socklen_t so_len = (socklen_t)sizeof(so_err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
+                    rc = 0;
+                }
+            }
+        }
+        if (rc == 0) {
             fd = s;
             break;
         }
