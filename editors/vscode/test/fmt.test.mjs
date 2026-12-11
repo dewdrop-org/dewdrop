@@ -185,6 +185,17 @@ async function testRulesAndParity(dew) {
         '    x\n' +
         '}\n',
     ],
+    [
+      'type-namespaced functions and generic method syntax',
+      'pub fn   Array::push < t > ( val : Ref < Array < t > > , a : t ) -> U32 {\n' +
+        'let n = Array::push :: < U32 > ( & arry , a );\n' +
+        'arry.push( a )\n' +
+        '}\n',
+      'pub fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {\n' +
+        '    let n = Array::push::<U32>(&arry, a);\n' +
+        '    arry.push(a)\n' +
+        '}\n',
+    ],
   ];
 
   for (const [label, input, expected] of cases) {

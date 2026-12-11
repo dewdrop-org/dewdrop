@@ -224,6 +224,17 @@ function stripCommentsAndLiterals(text) {
   return out.join('');
 }
 
+const CANON_BUILTIN_TYPES = new Map([
+  ['u8', 'U8'], ['i8', 'I8'], ['u16', 'U16'], ['i16', 'I16'],
+  ['u32', 'U32'], ['i32', 'I32'], ['u64', 'U64'], ['i64', 'I64'],
+  ['usize', 'USize'], ['isize', 'ISize'],
+  ['f32', 'F32'], ['f64', 'F64'], ['bool', 'Bool'], ['string', 'String'],
+]);
+
+function canonNsType(tok) {
+  return CANON_BUILTIN_TYPES.get(tok) || tok;
+}
+
 function isIdent(tok) {
   if (!tok) return false;
   const c = tok.charCodeAt(0);
@@ -277,8 +288,13 @@ export function scanDewSource(text) {
           continue;
         }
         if (k + 1 < n && (tokens[k] === 'fn' || tokens[k] === 'static') && isIdent(tokens[k + 1])) {
-          decls.add(tokens[k + 1]);
-          i = k + 2;
+          if (tokens[k] === 'fn' && k + 3 < n && tokens[k + 2] === '::' && isIdent(tokens[k + 3])) {
+            decls.add(`${tokens[k + 1]}::${tokens[k + 3]}`);
+            i = k + 4;
+          } else {
+            decls.add(tokens[k + 1]);
+            i = k + 2;
+          }
           continue;
         }
       }
@@ -286,13 +302,23 @@ export function scanDewSource(text) {
         let j = i + 1;
         while (j < n && DECL_MODIFIERS.has(tokens[j])) j += 1;
         if (j + 1 < n && DECL_KINDS.has(tokens[j]) && isIdent(tokens[j + 1])) {
-          decls.add(tokens[j + 1]);
-          i = j + 2;
+          if (tokens[j] === 'fn' && j + 3 < n && tokens[j + 2] === '::' && isIdent(tokens[j + 3])) {
+            decls.add(`${canonNsType(tokens[j + 1])}::${tokens[j + 3]}`);
+            i = j + 4;
+          } else {
+            decls.add(tokens[j + 1]);
+            i = j + 2;
+          }
           continue;
         }
       } else if (DECL_KINDS.has(tok) && i + 1 < n && isIdent(tokens[i + 1])) {
-        decls.add(tokens[i + 1]);
-        i += 2;
+        if (tok === 'fn' && i + 3 < n && tokens[i + 2] === '::' && isIdent(tokens[i + 3])) {
+          decls.add(`${canonNsType(tokens[i + 1])}::${tokens[i + 3]}`);
+          i += 4;
+        } else {
+          decls.add(tokens[i + 1]);
+          i += 2;
+        }
         continue;
       }
     }
@@ -336,8 +362,11 @@ export function scanDewSource(text) {
       if (!KEYWORDS.has(tok) && !PRELUDE.has(tok)) fnLocals.add(tok);
       continue;
     }
-    if (KEYWORDS.has(tok) || PRELUDE.has(tok)) continue;
     if (prev === '.' || prev === '#' || prev === '::' || BINDING_PREV.has(prev)) continue;
+    if (next === '::' && idx + 2 < n && isIdent(tokens[idx + 2])) {
+      refs.add(`${canonNsType(tok)}::${tokens[idx + 2]}`);
+    }
+    if (KEYWORDS.has(tok) || PRELUDE.has(tok)) continue;
     if (next === ':') continue;
     if (fnLocals.has(tok) && next !== '(') continue;
     refs.add(tok);

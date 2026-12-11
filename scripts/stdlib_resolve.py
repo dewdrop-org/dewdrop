@@ -145,6 +145,18 @@ def _strip_comments_and_literals(text: str) -> str:
     return "".join(out)
 
 
+_CANON_BUILTIN_TYPES = {
+    "u8": "U8", "i8": "I8", "u16": "U16", "i16": "I16",
+    "u32": "U32", "i32": "I32", "u64": "U64", "i64": "I64",
+    "usize": "USize", "isize": "ISize",
+    "f32": "F32", "f64": "F64", "bool": "Bool", "string": "String",
+}
+
+
+def _canon_ns_type(tok: str) -> str:
+    return _CANON_BUILTIN_TYPES.get(tok, tok)
+
+
 def _is_ident(tok: str) -> bool:
     return bool(tok) and (tok[0].isalpha() or tok[0] == "_")
 
@@ -192,20 +204,32 @@ def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
                     i = k + 1
                     continue
                 if k < n and tokens[k] in ("fn", "static") and k + 1 < n and _is_ident(tokens[k + 1]):
-                    decls.add(tokens[k + 1])
-                    i = k + 2
+                    if tokens[k] == "fn" and k + 3 < n and tokens[k + 2] == "::" and _is_ident(tokens[k + 3]):
+                        decls.add(f"{tokens[k + 1]}::{tokens[k + 3]}")
+                        i = k + 4
+                    else:
+                        decls.add(tokens[k + 1])
+                        i = k + 2
                     continue
             if tok in _DECL_MODIFIERS:
                 j = i + 1
                 while j < n and tokens[j] in _DECL_MODIFIERS:
                     j += 1
                 if j < n and tokens[j] in _DECL_KINDS and j + 1 < n and _is_ident(tokens[j + 1]):
-                    decls.add(tokens[j + 1])
-                    i = j + 2
+                    if tokens[j] == "fn" and j + 3 < n and tokens[j + 2] == "::" and _is_ident(tokens[j + 3]):
+                        decls.add(f"{_canon_ns_type(tokens[j + 1])}::{tokens[j + 3]}")
+                        i = j + 4
+                    else:
+                        decls.add(tokens[j + 1])
+                        i = j + 2
                     continue
             elif tok in _DECL_KINDS and i + 1 < n and _is_ident(tokens[i + 1]):
-                decls.add(tokens[i + 1])
-                i += 2
+                if tok == "fn" and i + 3 < n and tokens[i + 2] == "::" and _is_ident(tokens[i + 3]):
+                    decls.add(f"{_canon_ns_type(tokens[i + 1])}::{tokens[i + 3]}")
+                    i += 4
+                else:
+                    decls.add(tokens[i + 1])
+                    i += 2
                 continue
         i += 1
 
@@ -250,10 +274,12 @@ def scan_dew_source(text: str) -> tuple[set[str], set[str], bool]:
                 fn_locals.add(tok)
             idx += 1
             continue
-        if tok in _KEYWORDS or tok in _PRELUDE:
+        if prev in (".", "#", "::") or prev in _BINDING_PREV:
             idx += 1
             continue
-        if prev in (".", "#", "::") or prev in _BINDING_PREV:
+        if nxt == "::" and idx + 2 < n and _is_ident(tokens[idx + 2]):
+            refs.add(f"{_canon_ns_type(tok)}::{tokens[idx + 2]}")
+        if tok in _KEYWORDS or tok in _PRELUDE:
             idx += 1
             continue
         if nxt == ":":

@@ -205,7 +205,7 @@ declaration     = visibility? function-decl
 visibility      = "pub"
 
 function-decl   = "recursive"? function-head block
-function-head   = "fn" identifier type-params?
+function-head   = "fn" (identifier "::")? identifier type-params?
                   "(" parameters? ")" "->" type
 parameters      = parameter ("," parameter)* ","?
 parameter       = identifier ":" type
@@ -910,24 +910,64 @@ Bare `return` returns `Unit`. Every reachable path of a non-`Unit` function
 must produce the declared type. Calls are positional and may have a trailing
 comma.
 
-Free functions can be called with ordinary positional arguments (`f(value, arg)`)
-or with **first-parameter method call** syntax (`value.f(arg)`), which is syntax
-sugar for passing `value` as the first argument to `f`:
+Free functions and **type-namespaced functions** (`fn Type::name<t>(...) -> Ret`)
+can be called with ordinary positional arguments (`f(value, arg)`,
+`Type::name(value, arg)`) or with **first-parameter method call** syntax
+(`value.f(arg)`, `value.name(arg)`), which passes `value` as the first argument:
 
 ```dew
 fn add(a: U32, b: U32) -> U32 { a + b }
 fn identity<t>(x: t) -> t { x }
+fn Array::push<t>(val: Ref<Array<t>>, a: t) -> U32 {
+    let n = val.len
+    val[n] = a
+    val.len
+}
 
 let total = (40u32).add(2u32).identity::<U32>() // same as identity::<U32>(add(40u32, 2u32))
+let items: Array<U32> = [1u32]
+items.push(2u32) // resolves to Array::push(&items, 2u32) via value/ref receiver aliasing
 ```
+
+In a type-namespaced declaration `fn Type::name<...>(...) -> Ret`, `Type` must
+name a built-in type (`Array`, `String`, `Ref`, scalar, or SIMD type) or a
+declared `struct`, `enum`, or `type` alias. Lowercase built-in spellings
+(`u32`, `f64`, `string`, etc.) canonicalize to their uppercase built-in
+namespace (`U32`, `F64`, `String`). Type-namespaced functions live in their
+type's namespace and do not collide with free functions or identically named
+methods on other types, but they may not share a name with a variant on the
+same `enum` or collide with a free function sharing the mangled ABI name
+`Type__name`.
+
+Transparent `type` aliases (such as `type HashMap = Array<U64>`) erase to their
+underlying type during type resolution: their namespaced functions are called
+with explicit qualification (`HashMap::put(&m, k, v)`), while dot-call syntax
+dispatches on the underlying resolved type (`Array`).
+
+When calling `receiver.method(args...)` (or `receiver.method::<T>(args...)`):
+1. The compiler looks up `Type::method` on the receiver's type namespace first
+   (unwrapping `Ref<T>` and `Ref<Array<T>>` to `T` / `Array`), falling back to
+   a free function `method`.
+2. Exact receiver type matches take precedence (so `view.identity()` binds
+   `t = Ref<Array<T>>`). If the receiver and first parameter differ only by
+   `T` versus `Ref<T>`, the compiler aliases them automatically:
+   - An owned `Array<T>` receiver auto-borrows to `Ref<Array<T>>`.
+   - A borrowed `Ref<Array<T>>` receiver opens to `Array<T>` (retaining
+     by-value copy semantics).
+   - An element reference `Ref<T>` receiver dereferences to `T`.
+3. On growable arrays and array views, built-in `items.push(value)` is used
+   unless a user-defined `fn Array::push` is declared in scope.
+4. Automatic standard-library resolution in `dew` and the LSP triggers on
+   qualified `Type::method` calls and stdlib-declared type names; bare dot-calls
+   on prelude/built-in types (`xs.reverse()`, `s.starts_with(...)`) require at
+   least one qualified `Type::method` reference or an explicit `"stdlib"` entry
+   in `dew.json`.
 
 The receiver is evaluated before the remaining arguments, and ownership,
 borrowing, generic type inference, and explicit `::<Type>` arguments follow the
-exact same rules as positional calls. On growable arrays and array views, the
-built-in `items.push(value)` takes precedence over a free function named `push`.
-On a concrete type with an inherent `impl` (supported in the Goose bootstrap),
-an inherent instance method on the receiver type takes precedence over a free
-function of the same name:
+exact same rules as positional calls. On a concrete type with an inherent `impl`
+(supported in the Goose bootstrap), an inherent instance method on the receiver
+type takes precedence over a free function of the same name:
 
 ```dew
 struct Box<t> { mut value: t }
