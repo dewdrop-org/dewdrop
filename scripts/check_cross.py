@@ -26,6 +26,7 @@ FIXTURES = (
     "ssa-followups.dew", "simd-lanes.dew", "simd-loops.dew",
     "simd-fp16.dew", "growable-arrays.dew",
     "rvv-variant-pressure.dew", "loop-carried-branches.dew",
+    "auto-vec-loops.dew",
     "checked/utf8.dew", "checked/codec-ranges.dew", "checked/json_edges.dew",
 )
 
@@ -40,8 +41,8 @@ def run(*args, status=0):
     return result.stdout, result.stderr
 
 
-def compile_dew(compiler, profile, source, output):
-    data, _ = run(compiler, f"-Dtarget={profile}", "-Dos=linux", source)
+def compile_dew(compiler, profile, source, output, extra_flags=()):
+    data, _ = run(compiler, f"-Dtarget={profile}", "-Dos=linux", *extra_flags, source)
     output.write_bytes(data)
 
 
@@ -108,6 +109,19 @@ def check_target(args, work, target, qemu):
                 raise AssertionError(f"missing AArch64 FP16 arithmetic in {obj}")
             if not arm and b"vfadd.vv" not in assembly:
                 raise AssertionError(f"missing RVV FP16 arithmetic in {obj}")
+        if fixture == "auto-vec-loops.dew" and arm:
+            daxpy_add = body(args, obj, "daxpy_add_f64", extra_objdump)
+            if b"fmla" not in daxpy_add:
+                raise AssertionError(f"missing AArch64 NEON fmla in auto-vec-loops.dew daxpy_add_f64:\n{daxpy_add.decode()}")
+            daxpy_sub = body(args, obj, "daxpy_sub_f64", extra_objdump)
+            if b"fmls" not in daxpy_sub:
+                raise AssertionError(f"missing AArch64 NEON fmls in auto-vec-loops.dew daxpy_sub_f64:\n{daxpy_sub.decode()}")
+            map_add = body(args, obj, "map_add_u32", extra_objdump)
+            if not re.search(rb"\badd\tv\d+\.4s", map_add):
+                raise AssertionError(f"missing AArch64 NEON add.4s in auto-vec-loops.dew map_add_u32:\n{map_add.decode()}")
+            cnt_u8 = body(args, obj, "count_u8_diamond", extra_objdump)
+            if b"cmeq" not in cnt_u8:
+                raise AssertionError(f"missing AArch64 NEON cmeq in auto-vec-loops.dew count_u8_diamond:\n{cnt_u8.decode()}")
         if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "simd-fp16.dew", "rvv-variant-pressure.dew"):
             assembly, _ = run(args.objdump, "-d", *extra_objdump, obj)
             if re.search(rb"\bv(?:2[4-9]|3[01])\b", assembly):
@@ -142,6 +156,29 @@ def check_target(args, work, target, qemu):
             out, err = run(qemu, "-cpu", f"{RVV_CPU},vlen=256{features}", exe, status=42)
             if out or err:
                 raise AssertionError(f"{fixture} at RVV VLEN=256 produced {out!r} {err!r}")
+        if not arm and fixture == "auto-vec-loops.dew":
+            rvv_obj = work / f"{target}-rvv-{tag}.o"
+            rvv_exe = work / f"{target}-rvv-{tag}"
+            compile_dew(args.compiler, profile, ROOT / "fixtures" / fixture, rvv_obj, ("-Drvv=true",))
+            rvv_asm, _ = run(args.objdump, "-d", *extra_objdump, rvv_obj)
+            if re.search(rb"\bv(?:2[4-9]|3[01])\b", rvv_asm):
+                raise AssertionError(f"RV64 -Drvv=true auto-vec-loops.dew clobbers v24-v31")
+            for sym, pat in (
+                ("daxpy_add_f64", b"vfmacc.vf"),
+                ("daxpy_sub_f64", b"vfnmsac.vf"),
+                ("sum_f64", b"vfredosum.vs"),
+                ("sum_u32", b"vredsum.vs"),
+                ("sum_u8", b"vwredsumu.vs"),
+                ("count_u8_diamond", b"vcpop.m"),
+            ):
+                fn_asm = body(args, rvv_obj, sym, extra_objdump)
+                if pat not in fn_asm:
+                    raise AssertionError(f"missing RVV {pat.decode()} in -Drvv=true {sym}:\n{fn_asm.decode()}")
+            link_program(args, work, target, shared, rvv_obj, rvv_exe)
+            for vlen in (128, 256):
+                out, err = run(qemu, "-cpu", f"{RVV_CPU},vlen={vlen}", rvv_exe, status=42)
+                if out or err:
+                    raise AssertionError(f"auto-vec-loops.dew -Drvv=true at VLEN={vlen} produced {out!r} {err!r}")
     print(f"{target}: {len(FIXTURES)} fixtures passed")
 
 

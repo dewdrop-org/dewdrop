@@ -85,7 +85,7 @@ flowchart LR
 
 ## 3. Codebase Map: Navigating `self_host/`
 
-All **55** source files in `self_host/sources.txt`, grouped by subsystem:
+All **60** source files in `self_host/sources.txt`, grouped by subsystem:
 
 | Subsystem | Files | What to Look Here For |
 | --- | --- | --- |
@@ -96,7 +96,7 @@ All **55** source files in `self_host/sources.txt`, grouped by subsystem:
 | **Debug Metadata** | `debug_tape.dew`, `native_debug.dew`, `native_debug_types.dew` | Line/column and binding location recording, `.dew.debug` (`DEWDBG02`), `.debug_dew_types` (`DEWTYP01`), `.debug_dew_sources` (`DEWSRC01`) |
 | **Optimizations & Analysis** | `range_proofs.dew`, `loop_rewrites.dew`, `loop_vector_reduction.dew`, `byte_reduction.dew`, `tape_index.dew`, `seg_liveness.dew`, `return_facts.dew` | Path-sensitive bounds/null proofs, loop unrolling & vector reduction lowering, SIMD byte reduction (including RVV 1.0), $O(N)$ `TapeIndex`, exact segmented liveness & coalescing, recursive return-fact fixed-point & constant arg propagation |
 | **Wasm & JS Backends** | `wasm_runtime.dew`, `scalar_wasm.dew`, `js_abi.dew` | Runtime service import planning, multi-memory core Wasm binary writer, `wasm32-js` (`DEWJS01`) ESM metadata |
-| **Native Backend** | `native_bytes.dew`, `x86.dew`, `aarch64.dew`, `riscv64.dew`, `native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `x86_schedule.dew`, `native_vec_loops.dew`, `native_map.dew`, `native_tape.dew`, `native_x86.dew`, `x86_backward.dew`, `native_rv64.dew`, `elf.dew` | Machine-code encoders (x86-64, AArch64, RV64IMAFD + RVV 1.0), register-clobber & spill planning, x86-64/RV64 lowering & scheduling, AVX2/FMA/BMI loop auto-vectorization & elementwise map passes, backward x86-64 encoder, SSE2/NEON/RVV/FP16 codegen, relocatable ELF64 writer |
+| **Native Backend** | `native_bytes.dew`, `x86.dew`, `aarch64.dew`, `riscv64.dew`, `native_machine.dew`, `native_simd.dew`, `native_clobber.dew`, `x86_schedule.dew`, `native_vec_loops.dew`, `native_map.dew`, `native_tape.dew`, `native_x86.dew`, `x86_backward.dew`, `native_aarch64.dew`, `aarch64_vec_loops.dew`, `native_rv64.dew`, `rv64_vec_loops.dew`, `elf.dew` | Machine-code encoders (x86-64, AArch64, RV64IMAFD + RVV 1.0), register-clobber & spill planning, x86-64/AArch64/RV64 lowering & scheduling, AVX2/NEON/RVV 1.0 loop auto-vectorization & elementwise map passes, backward x86-64 encoder, SSE2/NEON/RVV/FP16 codegen, relocatable ELF64 writer |
 | **Orchestration** | `module.dew`, `main.dew` | Top-level compilation pipeline, prelude installation, `--test`/`--bench` emission, entry point & diagnostics |
 
 ---

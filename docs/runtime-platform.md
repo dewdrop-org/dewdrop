@@ -80,7 +80,9 @@ wasmtime build/scalars-wasi.wasm
 
 The native linker also takes `linux-aarch64`, `linux-riscv64`, `macos-x86_64`,
 `macos-aarch64`, `windows-x86_64`, and `windows-aarch64` for objects of the matching
-architecture. macOS links `libSystem` and uses `MAP_JIT` for code publication.
+architecture. On `riscv64`, default builds target RV64GC with zero RVV 1.0 instructions
+so scalar hardware (such as StarFive VisionFive 2) executes cleanly; pass `-Drvv=true`
+to enable VLEN-agnostic RVV 1.0 auto-vectorization for counted scalar loops. macOS links `libSystem` and uses `MAP_JIT` for code publication.
 Windows imports `kernel32.dll` and publishes code with `VirtualProtect` and
 `FlushInstructionCache`. Dew's x86-64 functions use the System V ABI on Windows,
 so foreign Win32 and Winsock2 functions go through ABI thunks in
