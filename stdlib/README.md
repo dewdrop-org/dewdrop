@@ -21,6 +21,8 @@ Pass `--no-auto-stdlib` to opt out of symbol-based auto-resolution, or set `DEW_
 
 The machine-readable module and symbol table lives in `stdlib/manifest.json` (generated and checked with `python3 scripts/generate_stdlib_manifest.py --check`).
 
+Most stdlib modules also provide type-namespaced functions and methods (e.g. `Array::reverse` / `xs.reverse()`, `String::starts_with` / `s.starts_with(...)`, `Option::unwrap_or` / `opt.unwrap_or(...)`, `F64::sqrt` / `x.sqrt()`, `Uuid::parse`, `HashMap::new`) alongside the classic free-function APIs, with full auto-resolution support in `dew` and the LSP.
+
 ## First shelf
 
 - `numbers.dew`: checked whole-string and `Ref<Array<U8>>`/slice parsers,
