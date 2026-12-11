@@ -1,0 +1,1996 @@
+// Pure-Dew SWAR/bulk-accelerated TOML 1.0 parser, zero-rescan navigator, and writer.
+// Non-AST flat node table: 4-word header + 6 U32 words per node, referencing caller's src buffer.
+// Standalone module; works on all native and WebAssembly targets.
+
+extern "rt" {
+    fn toml_rt_truncate_u32(buf: Ref<Array<U32>>, new_len: U32) -> U32 = "ds_bytes_truncate"
+    fn toml_rt_reserve_u32(buf: Ref<Array<U32>>, capacity: U32) -> Bool = "ds_bytes_reserve"
+    fn toml_rt_truncate_u8(buf: Ref<Array<U8>>, new_len: U32) -> U32 = "ds_bytes_truncate"
+    fn toml_rt_reserve_u8(buf: Ref<Array<U8>>, capacity: U32) -> Bool = "ds_bytes_reserve"
+    fn toml_rt_equal(a: Ref<Array<U8>>, a_off: U32, b: Ref<Array<U8>>, b_off: U32, len: U32) -> Bool = "ds_bytes_equal"
+    fn toml_rt_find_byte(buf: Ref<Array<U8>>, start: U32, end: U32, needle: U32) -> U32 = "ds_bytes_find_byte"
+    fn toml_rt_append_slice(dst: Ref<Array<U8>>, src: Ref<Array<U8>>, start: U32, end: U32) -> U32 = "ds_bytes_append_slice"
+    fn toml_rt_utf8_valid(buf: Ref<Array<U8>>) -> Bool = "ds_utf8_valid"
+}
+
+type TomlDoc = Array<U32>;
+
+pub const TOML_NONE: U32 = 4294967295u32;
+pub const TOML_STR: U32 = 1u32;
+pub const TOML_INT: U32 = 2u32;
+pub const TOML_FLOAT: U32 = 3u32;
+pub const TOML_BOOL: U32 = 4u32;
+pub const TOML_DATETIME: U32 = 5u32;
+pub const TOML_ARRAY: U32 = 6u32;
+pub const TOML_TABLE: U32 = 7u32;
+
+pub const TOML_OK: U32 = 0u32;
+pub const TOML_ERR_SYNTAX: U32 = 1u32;
+pub const TOML_ERR_DUPLICATE_KEY: U32 = 2u32;
+pub const TOML_ERR_UNTERM_STR: U32 = 3u32;
+pub const TOML_ERR_ESCAPE: U32 = 4u32;
+pub const TOML_ERR_NUMBER: U32 = 5u32;
+pub const TOML_ERR_DATETIME: U32 = 6u32;
+pub const TOML_ERR_DEPTH: U32 = 7u32;
+
+// Header layout: [error_code, error_pos, node_count, root_id]
+// Node layout (6 U32s per node at 4 + id * 6):
+//   +0: kind_flags
+//   +1: start (scalar) / child_count (table pairs or array items)
+//   +2: end (scalar) / last_child (container)
+//   +3: parent
+//   +4: first_child
+//   +5: next_sibling
+const TOML_HDR_WORDS: U32 = 4u32;
+const TOML_NODE_WORDS: U32 = 6u32;
+
+const TOML_STYLE_RAW: U32 = 0u32;
+const TOML_STYLE_BASIC: U32 = 1u32;
+const TOML_STYLE_ML_LIT: U32 = 2u32;
+const TOML_STYLE_ML_BASIC: U32 = 3u32;
+
+const TOML_FLAG_ESCAPED: U32 = 2048u32; // 1 << 11
+
+const TOML_TBL_EXPLICIT: U32 = 256u32; // 1 << 8
+const TOML_TBL_INLINE: U32 = 512u32;   // 1 << 9
+const TOML_TBL_DOTTED: U32 = 1024u32;  // 1 << 10
+const TOML_ARR_AOT: U32 = 2048u32;     // 1 << 11
+const TOML_TBL_HAS_DOTTED: U32 = 4096u32; // 1 << 12
+
+const TOML_MAX_DEPTH: U32 = 128u32;
+
+const TOML_VSTK_ARR: U32 = 1u32;
+const TOML_VSTK_ITBL: U32 = 2u32;
+
+pub fn toml_doc_new() -> TomlDoc {
+    let d: Array<U32> = [];
+    d
+}
+
+pub fn toml_root() -> U32 { 0u32 }
+
+pub fn toml_error_code(doc: Ref<TomlDoc>) -> U32 {
+    if doc.length < TOML_HDR_WORDS { return TOML_ERR_SYNTAX; }
+    doc[0u32]
+}
+
+pub fn toml_error_pos(doc: Ref<TomlDoc>) -> U32 {
+    if doc.length < TOML_HDR_WORDS { return 0u32; }
+    doc[1u32]
+}
+
+pub fn toml_node_count(doc: Ref<TomlDoc>) -> U32 {
+    if doc.length < TOML_HDR_WORDS { return 0u32; }
+    doc[2u32]
+}
+
+fn toml_set_err(doc: Ref<TomlDoc>, code: U32, pos: U32) -> Bool {
+    if doc.length >= TOML_HDR_WORDS {
+        doc[0u32] = code;
+        doc[1u32] = pos;
+        doc[3u32] = TOML_NONE;
+    }
+    false
+}
+
+fn toml_pack_str_flags(style: U32, escaped: Bool) -> U32 {
+    let esc_bit = if escaped { TOML_FLAG_ESCAPED } else { 0u32 };
+    TOML_STR | ((style & 7u32) << 8u32) | esc_bit
+}
+
+fn toml_add_node(doc: Ref<TomlDoc>, kind_flags: U32, f1: U32, f2: U32) -> U32 {
+    let id = doc[2u32];
+    doc[2u32] = id + 1u32;
+    doc.push(kind_flags);
+    doc.push(f1);
+    doc.push(f2);
+    doc.push(TOML_NONE);
+    doc.push(TOML_NONE);
+    doc.push(TOML_NONE);
+    id
+}
+
+fn toml_add_container(doc: Ref<TomlDoc>, kind_flags: U32) -> U32 {
+    toml_add_node(doc, kind_flags, 0u32, TOML_NONE)
+}
+
+fn toml_attach(doc: Ref<TomlDoc>, parent_id: U32, child_id: U32, inc_count: Bool) -> Unit {
+    let cbase = TOML_HDR_WORDS + child_id * TOML_NODE_WORDS;
+    doc[cbase + 3u32] = parent_id;
+    if parent_id == TOML_NONE {
+        doc[3u32] = child_id;
+        return;
+    }
+    let pbase = TOML_HDR_WORDS + parent_id * TOML_NODE_WORDS;
+    let last = doc[pbase + 2u32];
+    if last == TOML_NONE {
+        doc[pbase + 4u32] = child_id;
+    } else {
+        let lbase = TOML_HDR_WORDS + last * TOML_NODE_WORDS;
+        doc[lbase + 5u32] = child_id;
+    }
+    doc[pbase + 2u32] = child_id;
+    if inc_count {
+        doc[pbase + 1u32] = doc[pbase + 1u32] + 1u32;
+    }
+}
+
+fn toml_is_ws(b: U8) -> Bool { b == 32u8 || b == 9u8 }
+fn toml_is_eol(b: U8) -> Bool { b == 10u8 || b == 13u8 }
+
+fn toml_is_bare_key_char(b: U8) -> Bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+}
+
+fn toml_hex_val(b: U8) -> U32 {
+    if b >= 48u8 && b <= 57u8 { u32_from_u8(b - 48u8) }
+    else if b >= 97u8 && b <= 102u8 { u32_from_u8(b - 87u8) }
+    else if b >= 65u8 && b <= 70u8 { u32_from_u8(b - 55u8) }
+    else { 16u32 }
+}
+
+fn toml_push_utf8(out: Ref<Array<U8>>, cp: U32) -> Bool {
+    if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return false; }
+    if cp < 0x80u32 {
+        out.push(u8_from_u32_trunc(cp));
+    } else if cp < 0x800u32 {
+        out.push(u8_from_u32_trunc(0xc0u32 | (cp >> 6u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3fu32)));
+    } else if cp < 0x10000u32 {
+        out.push(u8_from_u32_trunc(0xe0u32 | (cp >> 12u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 6u32) & 0x3fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3fu32)));
+    } else {
+        out.push(u8_from_u32_trunc(0xf0u32 | (cp >> 18u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 12u32) & 0x3fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 6u32) & 0x3fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3fu32)));
+    }
+    true
+}
+
+fn toml_slice_eq_lit(src: Ref<Array<U8>>, s: U32, e: U32, lit: String) -> Bool {
+    if e < s || e - s != lit.len { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        if src[s + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn toml_skip_ws(src: Ref<Array<U8>>, start: U32, len: U32) -> U32 {
+    var i = start;
+    while i < len && toml_is_ws(src[i]) { i = i + 1u32; }
+    i
+}
+
+fn toml_skip_comment(src: Ref<Array<U8>>, start: U32, len: U32) -> U32 {
+    var i = start + 1u32;
+    while i < len {
+        let b = src[i];
+        if b == 10u8 { return i + 1u32; }
+        if b == 13u8 {
+            if i + 1u32 < len && src[i + 1u32] == 10u8 { return i + 2u32; }
+            return TOML_NONE;
+        }
+        if (b < 32u8 && b != 9u8) || b == 127u8 { return TOML_NONE; }
+        i = i + 1u32;
+    }
+    len
+}
+
+fn toml_skip_ws_nl_comments(src: Ref<Array<U8>>, start: U32, len: U32) -> U32 {
+    var i = start;
+    while i < len {
+        let b = src[i];
+        if b == 32u8 || b == 9u8 || b == 10u8 {
+            i = i + 1u32;
+        } else if b == 13u8 {
+            if i + 1u32 < len && src[i + 1u32] == 10u8 {
+                i = i + 2u32;
+            } else {
+                return TOML_NONE;
+            }
+        } else if b == 35u8 { // '#' comment to '\n' / '\r\n'
+            let next = toml_skip_comment(src, i, len);
+            if next == TOML_NONE { return TOML_NONE; }
+            i = next;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+// Expects end-of-line (ws + optional comment + LF/CRLF/EOF). Returns next pos or TOML_NONE.
+fn toml_expect_eol(src: Ref<Array<U8>>, start: U32, len: U32) -> U32 {
+    var i = toml_skip_ws(src, start, len);
+    if i >= len { return len; }
+    if src[i] == 35u8 {
+        return toml_skip_comment(src, i, len);
+    }
+    if src[i] == 13u8 && i + 1u32 < len && src[i + 1u32] == 10u8 { return i + 2u32; }
+    if src[i] == 10u8 { return i + 1u32; }
+    TOML_NONE
+}
+
+// ============================================================================
+// String Scanners (basic, multiline basic, literal, multiline literal)
+// ============================================================================
+
+fn toml_is_bad_ctrl(b: U8) -> Bool {
+    (b < 32u8 && b != 9u8) || b == 127u8
+}
+
+fn toml_is_bad_ml_byte(src: Ref<Array<U8>>, idx: U32, len: U32) -> Bool {
+    let b = src[idx];
+    if b == 13u8 {
+        return idx + 1u32 >= len || src[idx + 1u32] != 10u8;
+    }
+    (b < 32u8 && b != 9u8 && b != 10u8) || b == 127u8
+}
+
+// Scans single-line basic string "..." starting at pos (src[pos] == '"').
+// Returns u32_pair(end_after_quote, flags) or u32_pair(TOML_NONE, err_code).
+// Content is src[pos+1 .. end_after_quote-1].
+fn toml_scan_basic_str(src: Ref<Array<U8>>, pos: U32, len: U32) -> U64 {
+    var i = pos + 1u32;
+    var escaped = false;
+    while i < len {
+        let q = toml_rt_find_byte(src, i, len, 34u32);
+        if q == TOML_NONE { return u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR); }
+        let bs = toml_rt_find_byte(src, i, q, 92u32);
+        let check_end = if bs == TOML_NONE { q } else { bs };
+        var k = i;
+        while k < check_end {
+            if toml_is_bad_ctrl(src[k]) {
+                return u32_pair(TOML_NONE, if src[k] == 10u8 || src[k] == 13u8 { TOML_ERR_UNTERM_STR } else { TOML_ERR_SYNTAX });
+            }
+            k = k + 1u32;
+        }
+        if bs == TOML_NONE {
+            return u32_pair(q + 1u32, toml_pack_str_flags(TOML_STYLE_BASIC, escaped));
+        }
+        escaped = true;
+        if bs + 1u32 >= len { return u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR); }
+        let ec = src[bs + 1u32];
+        if ec == 98u8 || ec == 116u8 || ec == 110u8 || ec == 102u8 || ec == 114u8 || ec == 34u8 || ec == 92u8 {
+            i = bs + 2u32;
+        } else if ec == 117u8 { // \uXXXX
+            if bs + 6u32 > len { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+            var cp = 0u32;
+            var j = 0u32;
+            while j < 4u32 {
+                let d = toml_hex_val(src[bs + 2u32 + j]);
+                if d == 16u32 { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                cp = (cp << 4u32) | d;
+                j = j + 1u32;
+            }
+            if cp >= 0xd800u32 && cp <= 0xdfffu32 { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+            i = bs + 6u32;
+        } else if ec == 85u8 { // \UXXXXXXXX
+            if bs + 10u32 > len { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+            var cp = 0u32;
+            var j = 0u32;
+            while j < 8u32 {
+                let d = toml_hex_val(src[bs + 2u32 + j]);
+                if d == 16u32 { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                cp = (cp << 4u32) | d;
+                j = j + 1u32;
+            }
+            if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+            i = bs + 10u32;
+        } else {
+            return u32_pair(TOML_NONE, TOML_ERR_ESCAPE);
+        }
+    }
+    u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR)
+}
+
+// Scans single-line literal string '...' starting at pos (src[pos] == '\'').
+fn toml_scan_lit_str(src: Ref<Array<U8>>, pos: U32, len: U32) -> U64 {
+    let q = toml_rt_find_byte(src, pos + 1u32, len, 39u32);
+    if q == TOML_NONE { return u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR); }
+    var k = pos + 1u32;
+    while k < q {
+        if toml_is_bad_ctrl(src[k]) {
+            return u32_pair(TOML_NONE, if src[k] == 10u8 || src[k] == 13u8 { TOML_ERR_UNTERM_STR } else { TOML_ERR_SYNTAX });
+        }
+        k = k + 1u32;
+    }
+    u32_pair(q + 1u32, toml_pack_str_flags(TOML_STYLE_RAW, false))
+}
+
+// Scans multiline basic string """...""" starting at pos and adds a node to doc.
+// Returns u32_pair(end_after_delim, node_id) or u32_pair(TOML_NONE, err_code).
+fn toml_scan_ml_basic_str(src: Ref<Array<U8>>, pos: U32, len: U32, doc: Ref<TomlDoc>) -> U64 {
+    var s = pos + 3u32;
+    if s < len && src[s] == 13u8 && s + 1u32 < len && src[s + 1u32] == 10u8 { s = s + 2u32; }
+    else if s < len && src[s] == 10u8 { s = s + 1u32; }
+    var i = s;
+    var escaped = false;
+    while i < len {
+        let q = toml_rt_find_byte(src, i, len, 34u32);
+        if q == TOML_NONE { return u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR); }
+        let bs = toml_rt_find_byte(src, i, q, 92u32);
+        let check_end = if bs == TOML_NONE { q } else { bs };
+        var k = i;
+        while k < check_end {
+            if toml_is_bad_ml_byte(src, k, len) {
+                return u32_pair(TOML_NONE, TOML_ERR_SYNTAX);
+            }
+            k = k + 1u32;
+        }
+        if bs != TOML_NONE {
+            escaped = true;
+            if bs + 1u32 >= len { return u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR); }
+            let ec = src[bs + 1u32];
+            if ec == 98u8 || ec == 116u8 || ec == 110u8 || ec == 102u8 || ec == 114u8 || ec == 34u8 || ec == 92u8 {
+                i = bs + 2u32;
+            } else if ec == 117u8 {
+                if bs + 6u32 > len { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                var j = 0u32;
+                var cp = 0u32;
+                while j < 4u32 {
+                    let d = toml_hex_val(src[bs + 2u32 + j]);
+                    if d == 16u32 { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                    cp = (cp << 4u32) | d;
+                    j = j + 1u32;
+                }
+                if cp >= 0xd800u32 && cp <= 0xdfffu32 { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                i = bs + 6u32;
+            } else if ec == 85u8 {
+                if bs + 10u32 > len { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                var j = 0u32;
+                var cp = 0u32;
+                while j < 8u32 {
+                    let d = toml_hex_val(src[bs + 2u32 + j]);
+                    if d == 16u32 { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                    cp = (cp << 4u32) | d;
+                    j = j + 1u32;
+                }
+                if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                i = bs + 10u32;
+            } else if toml_is_ws(ec) || toml_is_eol(ec) {
+                // Line-ending backslash: skip ws until LF/CRLF, then skip all ws/LF/CRLF (rejecting bare CR).
+                var j = bs + 1u32;
+                while j < len && toml_is_ws(src[j]) { j = j + 1u32; }
+                if j >= len { return u32_pair(TOML_NONE, TOML_ERR_ESCAPE); }
+                if src[j] == 13u8 {
+                    if j + 1u32 >= len || src[j + 1u32] != 10u8 { return u32_pair(TOML_NONE, TOML_ERR_SYNTAX); }
+                    j = j + 2u32;
+                } else if src[j] == 10u8 {
+                    j = j + 1u32;
+                } else {
+                    return u32_pair(TOML_NONE, TOML_ERR_ESCAPE);
+                }
+                while j < len {
+                    let wb = src[j];
+                    if wb == 32u8 || wb == 9u8 || wb == 10u8 {
+                        j = j + 1u32;
+                    } else if wb == 13u8 {
+                        if j + 1u32 >= len || src[j + 1u32] != 10u8 { return u32_pair(TOML_NONE, TOML_ERR_SYNTAX); }
+                        j = j + 2u32;
+                    } else {
+                        break;
+                    }
+                }
+                i = j;
+            } else {
+                return u32_pair(TOML_NONE, TOML_ERR_ESCAPE);
+            }
+        } else {
+            // Count consecutive '"' starting at q.
+            var cnt = 0u32;
+            while q + cnt < len && src[q + cnt] == 34u8 { cnt = cnt + 1u32; }
+            if cnt < 3u32 {
+                i = q + cnt;
+            } else if cnt <= 5u32 {
+                let extra = cnt - 3u32;
+                let nid = toml_add_node(doc, toml_pack_str_flags(TOML_STYLE_ML_BASIC, escaped), s, q + extra);
+                return u32_pair(q + cnt, nid);
+            } else {
+                return u32_pair(TOML_NONE, TOML_ERR_SYNTAX);
+            }
+        }
+    }
+    u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR)
+}
+
+// Scans multiline literal string '''...''' starting at pos and adds a node to doc.
+fn toml_scan_ml_lit_str(src: Ref<Array<U8>>, pos: U32, len: U32, doc: Ref<TomlDoc>) -> U64 {
+    var s = pos + 3u32;
+    if s < len && src[s] == 13u8 && s + 1u32 < len && src[s + 1u32] == 10u8 { s = s + 2u32; }
+    else if s < len && src[s] == 10u8 { s = s + 1u32; }
+    var i = s;
+    while i < len {
+        let q = toml_rt_find_byte(src, i, len, 39u32);
+        if q == TOML_NONE { return u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR); }
+        var k = i;
+        while k < q {
+            if toml_is_bad_ml_byte(src, k, len) {
+                return u32_pair(TOML_NONE, TOML_ERR_SYNTAX);
+            }
+            k = k + 1u32;
+        }
+        var cnt = 0u32;
+        while q + cnt < len && src[q + cnt] == 39u8 { cnt = cnt + 1u32; }
+        if cnt < 3u32 {
+            i = q + cnt;
+        } else if cnt <= 5u32 {
+            let extra = cnt - 3u32;
+            let nid = toml_add_node(doc, toml_pack_str_flags(TOML_STYLE_ML_LIT, false), s, q + extra);
+            return u32_pair(q + cnt, nid);
+        } else {
+            return u32_pair(TOML_NONE, TOML_ERR_SYNTAX);
+        }
+    }
+    u32_pair(TOML_NONE, TOML_ERR_UNTERM_STR)
+}
+
+// ============================================================================
+// TOML 1.0 Number & RFC 3339 Datetime Parsing/Validation
+// ============================================================================
+
+fn toml_parse_i64_raw(src: Ref<Array<U8>>, start: U32, end: U32) -> Option<I64> {
+    if start >= end || end > src.length { return Option::None; }
+    let n = end - start;
+    // Radix forms: 0x, 0o, 0b (no sign allowed in TOML 1.0).
+    if n >= 3u32 && src[start] == 48u8 && (src[start + 1u32] == 120u8 || src[start + 1u32] == 111u8 || src[start + 1u32] == 98u8) {
+        let kind_b = src[start + 1u32];
+        var i = start + 2u32;
+        var val = 0u64;
+        var prev_us = true; // forbid leading '_'
+        var any_d = false;
+        while i < end {
+            let b = src[i];
+            if b == 95u8 {
+                if prev_us { return Option::None; }
+                prev_us = true;
+                i = i + 1u32;
+            } else {
+                prev_us = false;
+                any_d = true;
+                if kind_b == 120u8 { // hex
+                    let d = toml_hex_val(b);
+                    if d == 16u32 || val > 576460752303423487u64 { return Option::None; }
+                    val = (val << 4u64) | u64_from_u32(d);
+                } else if kind_b == 111u8 { // octal
+                    if b < 48u8 || b > 55u8 || val > 1152921504606846975u64 { return Option::None; }
+                    val = (val << 3u64) | u64_from_u32(u32_from_u8(b - 48u8));
+                } else { // binary
+                    if (b != 48u8 && b != 49u8) || val > 4611686018427387903u64 { return Option::None; }
+                    val = (val << 1u64) | u64_from_u32(u32_from_u8(b - 48u8));
+                }
+                i = i + 1u32;
+            }
+        }
+        if !any_d || prev_us { return Option::None; }
+        return Option::Some(reinterpret::<I64>(val));
+    }
+
+    // Decimal integer: optional +/-, no leading zeros (except single 0), '_' only between digits.
+    var i = start;
+    var neg = false;
+    if src[i] == 45u8 { neg = true; i = i + 1u32; }
+    else if src[i] == 43u8 { i = i + 1u32; }
+    if i >= end { return Option::None; }
+    if src[i] == 48u8 {
+        if i + 1u32 == end { return Option::Some(0i64); }
+        return Option::None; // Leading zero forbidden!
+    }
+    var val = 0i64;
+    var prev_us = true;
+    var any_d = false;
+    while i < end {
+        let b = src[i];
+        if b == 95u8 {
+            if prev_us { return Option::None; }
+            prev_us = true;
+            i = i + 1u32;
+        } else if b >= 48u8 && b <= 57u8 {
+            prev_us = false;
+            any_d = true;
+            let d = reinterpret::<I64>(u64_from_u32(u32_from_u8(b - 48u8)));
+            if neg {
+                if val < (-9223372036854775808i64 + d) / 10i64 { return Option::None; }
+                val = val * 10i64 - d;
+            } else {
+                if val > (9223372036854775807i64 - d) / 10i64 { return Option::None; }
+                val = val * 10i64 + d;
+            }
+            i = i + 1u32;
+        } else {
+            return Option::None;
+        }
+    }
+    if !any_d || prev_us { return Option::None; }
+    Option::Some(val)
+}
+
+fn toml_f64_from_u32(n: U32) -> F64 {
+    reinterpret::<F64>(0x4330000000000000u64 | u64_from_u32(n)) - 4503599627370496.0
+}
+
+fn toml_f64_from_u64(n: U64) -> F64 {
+    toml_f64_from_u32(u32_high(n)) * 4294967296.0 + toml_f64_from_u32(u32_low(n))
+}
+
+fn toml_pow10_f64(exp: I32) -> F64 {
+    let e = if exp < 0 { 0 - exp } else { exp };
+    if e >= 309 { return reinterpret::<F64>(0x7ff0000000000000u64); }
+    var acc = 1.0;
+    if (e & 1) != 0 { acc = acc * 10.0; }
+    if (e & 2) != 0 { acc = acc * 1e2; }
+    if (e & 4) != 0 { acc = acc * 1e4; }
+    if (e & 8) != 0 { acc = acc * 1e8; }
+    if (e & 16) != 0 { acc = acc * 1e16; }
+    if (e & 32) != 0 { acc = acc * 1e32; }
+    if (e & 64) != 0 { acc = acc * 1e64; }
+    if (e & 128) != 0 { acc = acc * 1e128; }
+    if (e & 256) != 0 { acc = acc * 1e256; }
+    acc
+}
+
+fn toml_parse_f64_raw(src: Ref<Array<U8>>, start: U32, end: U32) -> Option<F64> {
+    if start >= end || end > src.length { return Option::None; }
+    var i = start;
+    var neg = false;
+    if src[i] == 45u8 { neg = true; i = i + 1u32; }
+    else if src[i] == 43u8 { i = i + 1u32; }
+    if i >= end { return Option::None; }
+
+    if toml_slice_eq_lit(src, i, end, "inf") {
+        return Option::Some(reinterpret::<F64>(if neg { 0xfff0000000000000u64 } else { 0x7ff0000000000000u64 }));
+    }
+    if toml_slice_eq_lit(src, i, end, "nan") {
+        return Option::Some(reinterpret::<F64>(0x7ff8000000000000u64));
+    }
+
+    // Integer part: must start with digit; no leading zeros unless followed by '.' or 'e'/'E'.
+    if src[i] < 48u8 || src[i] > 57u8 { return Option::None; }
+    var mant = 0u64;
+    var sig = 0u32;
+    var exp10 = 0i32;
+
+    if src[i] == 48u8 {
+        i = i + 1u32;
+        if i < end && src[i] != 46u8 && src[i] != 101u8 && src[i] != 69u8 { return Option::None; }
+    } else {
+        var prev_us = false;
+        while i < end {
+            let b = src[i];
+            if b == 95u8 {
+                if prev_us { return Option::None; }
+                prev_us = true;
+                i = i + 1u32;
+            } else if b >= 48u8 && b <= 57u8 {
+                prev_us = false;
+                let d = u32_from_u8(b - 48u8);
+                if sig < 19u32 {
+                    mant = mant * 10u64 + u64_from_u32(d);
+                    sig = sig + 1u32;
+                } else {
+                    exp10 = exp10 + 1;
+                }
+                i = i + 1u32;
+            } else {
+                break;
+            }
+        }
+        if prev_us { return Option::None; }
+    }
+
+    var has_float = false;
+    if i < end && src[i] == 46u8 {
+        has_float = true;
+        i = i + 1u32;
+        if i >= end || src[i] < 48u8 || src[i] > 57u8 { return Option::None; }
+        var prev_us = false;
+        while i < end {
+            let b = src[i];
+            if b == 95u8 {
+                if prev_us { return Option::None; }
+                prev_us = true;
+                i = i + 1u32;
+            } else if b >= 48u8 && b <= 57u8 {
+                prev_us = false;
+                let d = u32_from_u8(b - 48u8);
+                if sig == 0u32 && d == 0u32 {
+                    exp10 = exp10 - 1;
+                } else if sig < 19u32 {
+                    mant = mant * 10u64 + u64_from_u32(d);
+                    sig = sig + 1u32;
+                    exp10 = exp10 - 1;
+                }
+                i = i + 1u32;
+            } else {
+                break;
+            }
+        }
+        if prev_us { return Option::None; }
+    }
+
+    if i < end && (src[i] == 101u8 || src[i] == 69u8) {
+        has_float = true;
+        i = i + 1u32;
+        if i >= end { return Option::None; }
+        var exp_neg = false;
+        if src[i] == 45u8 { exp_neg = true; i = i + 1u32; }
+        else if src[i] == 43u8 { i = i + 1u32; }
+        if i >= end || src[i] < 48u8 || src[i] > 57u8 { return Option::None; }
+        var ev = 0i32;
+        var prev_us = false;
+        while i < end {
+            let b = src[i];
+            if b == 95u8 {
+                if prev_us { return Option::None; }
+                prev_us = true;
+                i = i + 1u32;
+            } else if b >= 48u8 && b <= 57u8 {
+                prev_us = false;
+                if ev < 10000 {
+                    ev = ev * 10 + reinterpret::<I32>(u32_from_u8(b - 48u8));
+                }
+                i = i + 1u32;
+            } else {
+                break;
+            }
+        }
+        if prev_us { return Option::None; }
+        exp10 = if exp_neg { exp10 - ev } else { exp10 + ev };
+    }
+
+    if !has_float || i != end { return Option::None; }
+
+    var res = toml_f64_from_u64(mant);
+    if mant != 0u64 {
+        let sig_i = reinterpret::<I32>(sig);
+        if exp10 > 308 {
+            res = reinterpret::<F64>(0x7ff0000000000000u64);
+        } else if exp10 + sig_i < -325 {
+            res = 0.0;
+        } else if exp10 > 0 {
+            res = res * toml_pow10_f64(exp10);
+        } else if exp10 < 0 {
+            let neg_e = 0 - exp10;
+            if neg_e > 300 {
+                res = res / toml_pow10_f64(300) / toml_pow10_f64(neg_e - 300);
+            } else {
+                res = res / toml_pow10_f64(neg_e);
+            }
+        }
+    }
+    if neg { res = reinterpret::<F64>(reinterpret::<U64>(res) | 0x8000000000000000u64); }
+    Option::Some(res)
+}
+
+fn toml_read_2digits(src: Ref<Array<U8>>, pos: U32, end: U32) -> U32 {
+    if pos + 2u32 > end { return 999u32; }
+    let a = src[pos];
+    let b = src[pos + 1u32];
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 { return 999u32; }
+    u32_from_u8(a - 48u8) * 10u32 + u32_from_u8(b - 48u8)
+}
+
+fn toml_is_valid_time(src: Ref<Array<U8>>, pos: U32, end: U32) -> U32 {
+    // Returns end of HH:MM:SS(.frac)? or TOML_NONE
+    if pos + 8u32 > end { return TOML_NONE; }
+    let hh = toml_read_2digits(src, pos, end);
+    if hh > 23u32 || src[pos + 2u32] != 58u8 { return TOML_NONE; }
+    let mm = toml_read_2digits(src, pos + 3u32, end);
+    if mm > 59u32 || src[pos + 5u32] != 58u8 { return TOML_NONE; }
+    let ss = toml_read_2digits(src, pos + 6u32, end);
+    if ss > 60u32 { return TOML_NONE; }
+    var i = pos + 8u32;
+    if i < end && src[i] == 46u8 {
+        i = i + 1u32;
+        if i >= end || src[i] < 48u8 || src[i] > 57u8 { return TOML_NONE; }
+        while i < end && src[i] >= 48u8 && src[i] <= 57u8 { i = i + 1u32; }
+    }
+    i
+}
+
+fn toml_is_valid_datetime(src: Ref<Array<U8>>, start: U32, end: U32) -> Bool {
+    let n = end - start;
+    // Local time: HH:MM:SS(.frac)?
+    if n >= 8u32 && src[start + 2u32] == 58u8 {
+        return toml_is_valid_time(src, start, end) == end;
+    }
+    // Date: YYYY-MM-DD
+    if n < 10u32 { return false; }
+    let y1 = toml_read_2digits(src, start, end);
+    let y2 = toml_read_2digits(src, start + 2u32, end);
+    if y1 > 99u32 || y2 > 99u32 || src[start + 4u32] != 45u8 { return false; }
+    let mo = toml_read_2digits(src, start + 5u32, end);
+    if mo < 1u32 || mo > 12u32 || src[start + 7u32] != 45u8 { return false; }
+    let dd = toml_read_2digits(src, start + 8u32, end);
+    if dd < 1u32 || dd > 31u32 { return false; }
+    if (mo == 4u32 || mo == 6u32 || mo == 9u32 || mo == 11u32) && dd > 30u32 { return false; }
+    if mo == 2u32 {
+        let year = y1 * 100u32 + y2;
+        let leap = (year % 4u32 == 0u32 && year % 100u32 != 0u32) || (year % 400u32 == 0u32);
+        let feb_max = if leap { 29u32 } else { 28u32 };
+        if dd > feb_max { return false; }
+    }
+    if n == 10u32 { return true; }
+    let sep = src[start + 10u32];
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 { return false; }
+    let te = toml_is_valid_time(src, start + 11u32, end);
+    if te == TOML_NONE { return false; }
+    if te == end { return true; }
+    // Timezone offset: Z/z or [+-]HH:MM
+    let tz = src[te];
+    if (tz == 90u8 || tz == 122u8) && te + 1u32 == end { return true; }
+    if (tz == 43u8 || tz == 45u8) && te + 6u32 == end && src[te + 3u32] == 58u8 {
+        let oh = toml_read_2digits(src, te + 1u32, end);
+        let om = toml_read_2digits(src, te + 4u32, end);
+        return oh <= 23u32 && om <= 59u32;
+    }
+    false
+}
+
+// ============================================================================
+// String Decoding (shared by navigation and key matching)
+// ============================================================================
+
+fn toml_decode_basic_slice(src: Ref<Array<U8>>, start: U32, end: U32, multiline: Bool, out: Ref<Array<U8>>) -> Bool {
+    var i = start;
+    while i < end {
+        let bs = toml_rt_find_byte(src, i, end, 92u32);
+        if bs == TOML_NONE {
+            let _ = toml_rt_append_slice(out, src, i, end);
+            return true;
+        }
+        if bs > i {
+            let _ = toml_rt_append_slice(out, src, i, bs);
+        }
+        if bs + 1u32 >= end { return false; }
+        let ec = src[bs + 1u32];
+        if ec == 98u8 { out.push(8u8); i = bs + 2u32; }
+        else if ec == 116u8 { out.push(9u8); i = bs + 2u32; }
+        else if ec == 110u8 { out.push(10u8); i = bs + 2u32; }
+        else if ec == 102u8 { out.push(12u8); i = bs + 2u32; }
+        else if ec == 114u8 { out.push(13u8); i = bs + 2u32; }
+        else if ec == 34u8 { out.push(34u8); i = bs + 2u32; }
+        else if ec == 92u8 { out.push(92u8); i = bs + 2u32; }
+        else if ec == 117u8 && bs + 6u32 <= end {
+            var cp = 0u32;
+            var j = 0u32;
+            while j < 4u32 { cp = (cp << 4u32) | toml_hex_val(src[bs + 2u32 + j]); j = j + 1u32; }
+            if !toml_push_utf8(out, cp) { return false; }
+            i = bs + 6u32;
+        } else if ec == 85u8 && bs + 10u32 <= end {
+            var cp = 0u32;
+            var j = 0u32;
+            while j < 8u32 { cp = (cp << 4u32) | toml_hex_val(src[bs + 2u32 + j]); j = j + 1u32; }
+            if !toml_push_utf8(out, cp) { return false; }
+            i = bs + 10u32;
+        } else if multiline && (toml_is_ws(ec) || toml_is_eol(ec)) {
+            var j = bs + 1u32;
+            while j < end && (toml_is_ws(src[j]) || toml_is_eol(src[j])) { j = j + 1u32; }
+            i = j;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn toml_decode_key_into(src: Ref<Array<U8>>, flags: U32, s: U32, e: U32, out: Ref<Array<U8>>) -> Bool {
+    let _ = toml_rt_truncate_u8(out, 0u32);
+    let style = (flags >> 8u32) & 7u32;
+    let esc = (flags & TOML_FLAG_ESCAPED) != 0u32;
+    if !esc || style == TOML_STYLE_RAW || style == TOML_STYLE_ML_LIT {
+        let _ = toml_rt_append_slice(out, src, s, e);
+        return true;
+    }
+    toml_decode_basic_slice(src, s, e, style == TOML_STYLE_ML_BASIC, out)
+}
+
+// ============================================================================
+// Table Lookup & Dotted-Key Resolution Helpers
+// ============================================================================
+
+fn toml_table_find_decoded(
+    src: Ref<Array<U8>>,
+    doc: Ref<TomlDoc>,
+    tbl_id: U32,
+    key_bytes: Ref<Array<U8>>,
+    scratch: Ref<Array<U8>>,
+) -> U32 {
+    let tbase = TOML_HDR_WORDS + tbl_id * TOML_NODE_WORDS;
+    let klen = key_bytes.length;
+    var k_id = doc[tbase + 4u32];
+    while k_id != TOML_NONE {
+        let kbase = TOML_HDR_WORDS + k_id * TOML_NODE_WORDS;
+        let v_id = doc[kbase + 5u32];
+        if v_id == TOML_NONE { break; }
+        let kflags = doc[kbase];
+        let kesc = (kflags & TOML_FLAG_ESCAPED) != 0u32;
+        let ks = doc[kbase + 1u32];
+        let ke = doc[kbase + 2u32];
+        if !kesc {
+            if ke - ks == klen && toml_rt_equal(src, ks, key_bytes, 0u32, klen) {
+                return v_id;
+            }
+        } else {
+            if toml_decode_key_into(src, kflags, ks, ke, scratch) && scratch.length == klen && toml_rt_equal(scratch, 0u32, key_bytes, 0u32, klen) {
+                return v_id;
+            }
+        }
+        k_id = doc[TOML_HDR_WORDS + v_id * TOML_NODE_WORDS + 5u32];
+    }
+    TOML_NONE
+}
+
+// Parses a dotted key sequence (k1.k2.k3) starting at pos into segs: [flags, start, end, ...].
+// Returns next position after key, or TOML_NONE on error (error set on doc).
+fn toml_parse_key_path(
+    src: Ref<Array<U8>>,
+    pos: U32,
+    len: U32,
+    doc: Ref<TomlDoc>,
+    segs: Ref<Array<U32>>,
+) -> U32 {
+    let _ = toml_rt_truncate_u32(segs, 0u32);
+    var i = pos;
+    while true {
+        i = toml_skip_ws(src, i, len);
+        if i >= len {
+            let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+            return TOML_NONE;
+        }
+        let b = src[i];
+        if b == 34u8 {
+            if i + 2u32 < len && src[i + 1u32] == 34u8 && src[i + 2u32] == 34u8 {
+                let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                return TOML_NONE;
+            }
+            let r = toml_scan_basic_str(src, i, len);
+            let eq = u32_low(r);
+            if eq == TOML_NONE {
+                let _ = toml_set_err(doc, u32_high(r), i);
+                return TOML_NONE;
+            }
+            segs.push(u32_high(r));
+            segs.push(i + 1u32);
+            segs.push(eq - 1u32);
+            i = eq;
+        } else if b == 39u8 {
+            if i + 2u32 < len && src[i + 1u32] == 39u8 && src[i + 2u32] == 39u8 {
+                let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                return TOML_NONE;
+            }
+            let r = toml_scan_lit_str(src, i, len);
+            let eq = u32_low(r);
+            if eq == TOML_NONE {
+                let _ = toml_set_err(doc, u32_high(r), i);
+                return TOML_NONE;
+            }
+            segs.push(u32_high(r));
+            segs.push(i + 1u32);
+            segs.push(eq - 1u32);
+            i = eq;
+        } else {
+            let ks = i;
+            while i < len && toml_is_bare_key_char(src[i]) { i = i + 1u32; }
+            if i == ks {
+                let _ = toml_set_err(doc, TOML_ERR_SYNTAX, ks);
+                return TOML_NONE;
+            }
+            segs.push(toml_pack_str_flags(TOML_STYLE_RAW, false));
+            segs.push(ks);
+            segs.push(i);
+        }
+        i = toml_skip_ws(src, i, len);
+        if i < len && src[i] == 46u8 { // '.'
+            i = i + 1u32;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+// Navigates intermediate segments segs[0..count-1) starting from base_tbl.
+// For headers, implicit tables are non-explicit/non-dotted; for dotted keys, marked TOML_TBL_DOTTED.
+// Returns target table id or TOML_NONE on duplicate/conflict error.
+fn toml_resolve_parent_table(
+    src: Ref<Array<U8>>,
+    doc: Ref<TomlDoc>,
+    segs: Ref<Array<U32>>,
+    tbl_meta: U64,
+    kbuf: Ref<Array<U8>>,
+    scratch: Ref<Array<U8>>,
+) -> U32 {
+    var tbl = u32_low(tbl_meta);
+    let meta_hi = u32_high(tbl_meta);
+    let seg_count = meta_hi >> 1u32;
+    let for_dotted_key = (meta_hi & 1u32) != 0u32;
+    var sidx = 0u32;
+    while sidx + 1u32 < seg_count {
+        let sf = segs[sidx * 3u32];
+        let ss = segs[sidx * 3u32 + 1u32];
+        let se = segs[sidx * 3u32 + 2u32];
+        let _ = toml_decode_key_into(src, sf, ss, se, kbuf);
+        let found = toml_table_find_decoded(src, doc, tbl, kbuf, scratch);
+        if found == TOML_NONE {
+            let flags = if for_dotted_key { TOML_TABLE | TOML_TBL_DOTTED } else { TOML_TABLE };
+            let kid = toml_add_node(doc, sf, ss, se);
+            let ntbl = toml_add_container(doc, flags);
+            toml_attach(doc, tbl, kid, false);
+            toml_attach(doc, tbl, ntbl, true);
+            tbl = ntbl;
+        } else {
+            let fbase = TOML_HDR_WORDS + found * TOML_NODE_WORDS;
+            let ff = doc[fbase];
+            let fk = ff & 255u32;
+            if fk == TOML_TABLE {
+                if (ff & TOML_TBL_INLINE) != 0u32 {
+                    let _ = toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ss);
+                    return TOML_NONE;
+                }
+                if for_dotted_key {
+                    if (ff & TOML_TBL_EXPLICIT) != 0u32 {
+                        let _ = toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ss);
+                        return TOML_NONE;
+                    }
+                    doc[fbase] = ff | TOML_TBL_HAS_DOTTED;
+                }
+                tbl = found;
+            } else if fk == TOML_ARRAY && (ff & TOML_ARR_AOT) != 0u32 && !for_dotted_key {
+                let last_el = doc[fbase + 2u32];
+                if last_el == TOML_NONE {
+                    let _ = toml_set_err(doc, TOML_ERR_SYNTAX, ss);
+                    return TOML_NONE;
+                }
+                tbl = last_el;
+            } else {
+                let _ = toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ss);
+                return TOML_NONE;
+            }
+        }
+        sidx = sidx + 1u32;
+    }
+    tbl
+}
+
+// ============================================================================
+// Iterative Value Parser (scalars, arrays [...], inline tables {...})
+// ============================================================================
+
+// Scans a bare scalar token (bool, int, float, datetime) starting at pos.
+// Returns end offset.
+fn toml_scan_bare_value_end(src: Ref<Array<U8>>, pos: U32, len: U32) -> U32 {
+    var i = pos;
+    while i < len {
+        let b = src[i];
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 || b == 93u8 || b == 125u8 || b == 35u8 {
+            break;
+        }
+        i = i + 1u32;
+    }
+    // Check RFC 3339 datetime with space separator: YYYY-MM-DD HH:MM:SS...
+    if i - pos == 10u32 && i + 6u32 < len && src[i] == 32u8 && src[pos + 4u32] == 45u8 && src[pos + 7u32] == 45u8 {
+        if src[i + 1u32] >= 48u8 && src[i + 1u32] <= 57u8 && src[i + 2u32] >= 48u8 && src[i + 2u32] <= 57u8 && src[i + 3u32] == 58u8 {
+            i = i + 1u32;
+            while i < len {
+                let b = src[i];
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 || b == 93u8 || b == 125u8 || b == 35u8 {
+                    break;
+                }
+                i = i + 1u32;
+            }
+        }
+    }
+    i
+}
+
+// Parses a scalar value starting at pos and attaches it to parent_id (with inc_count).
+// Returns next pos after scalar, or TOML_NONE on error.
+fn toml_parse_scalar(
+    src: Ref<Array<U8>>,
+    pos_inc: U64,
+    doc: Ref<TomlDoc>,
+    parent_id: U32,
+) -> U32 {
+    let pos = u32_low(pos_inc);
+    let inc_count = u32_high(pos_inc) != 0u32;
+    let len = src.length;
+    if pos >= len {
+        let _ = toml_set_err(doc, TOML_ERR_SYNTAX, pos);
+        return TOML_NONE;
+    }
+    let b = src[pos];
+    if b == 34u8 {
+        if pos + 2u32 < len && src[pos + 1u32] == 34u8 && src[pos + 2u32] == 34u8 {
+            let r = toml_scan_ml_basic_str(src, pos, len, doc);
+            let ep = u32_low(r);
+            if ep == TOML_NONE {
+                let _ = toml_set_err(doc, u32_high(r), pos);
+                return TOML_NONE;
+            }
+            toml_attach(doc, parent_id, u32_high(r), inc_count);
+            return ep;
+        }
+        let r = toml_scan_basic_str(src, pos, len);
+        let ep = u32_low(r);
+        if ep == TOML_NONE {
+            let _ = toml_set_err(doc, u32_high(r), pos);
+            return TOML_NONE;
+        }
+        let nid = toml_add_node(doc, u32_high(r), pos + 1u32, ep - 1u32);
+        toml_attach(doc, parent_id, nid, inc_count);
+        return ep;
+    }
+    if b == 39u8 {
+        if pos + 2u32 < len && src[pos + 1u32] == 39u8 && src[pos + 2u32] == 39u8 {
+            let r = toml_scan_ml_lit_str(src, pos, len, doc);
+            let ep = u32_low(r);
+            if ep == TOML_NONE {
+                let _ = toml_set_err(doc, u32_high(r), pos);
+                return TOML_NONE;
+            }
+            toml_attach(doc, parent_id, u32_high(r), inc_count);
+            return ep;
+        }
+        let r = toml_scan_lit_str(src, pos, len);
+        let ep = u32_low(r);
+        if ep == TOML_NONE {
+            let _ = toml_set_err(doc, u32_high(r), pos);
+            return TOML_NONE;
+        }
+        let nid = toml_add_node(doc, u32_high(r), pos + 1u32, ep - 1u32);
+        toml_attach(doc, parent_id, nid, inc_count);
+        return ep;
+    }
+
+    let end = toml_scan_bare_value_end(src, pos, len);
+    if end == pos {
+        let _ = toml_set_err(doc, TOML_ERR_SYNTAX, pos);
+        return TOML_NONE;
+    }
+    if toml_slice_eq_lit(src, pos, end, "true") || toml_slice_eq_lit(src, pos, end, "false") {
+        let nid = toml_add_node(doc, TOML_BOOL, pos, end);
+        toml_attach(doc, parent_id, nid, inc_count);
+        return end;
+    }
+    // Check datetime before int/float if contains '-' or ':' after digits.
+    if b >= 48u8 && b <= 57u8 && toml_is_valid_datetime(src, pos, end) {
+        let nid = toml_add_node(doc, TOML_DATETIME, pos, end);
+        toml_attach(doc, parent_id, nid, inc_count);
+        return end;
+    }
+    if toml_parse_i64_raw(src, pos, end) is Some(_) {
+        let nid = toml_add_node(doc, TOML_INT, pos, end);
+        toml_attach(doc, parent_id, nid, inc_count);
+        return end;
+    }
+    if toml_parse_f64_raw(src, pos, end) is Some(_) {
+        let nid = toml_add_node(doc, TOML_FLOAT, pos, end);
+        toml_attach(doc, parent_id, nid, inc_count);
+        return end;
+    }
+    let dt_n = end - pos;
+    let looks_dt = (dt_n >= 3u32 && src[pos + 2u32] == 58u8 && toml_read_2digits(src, pos, end) <= 99u32) ||
+        (dt_n >= 5u32 && src[pos + 4u32] == 45u8 && toml_read_2digits(src, pos, end) <= 99u32 && toml_read_2digits(src, pos + 2u32, end) <= 99u32);
+    let _ = toml_set_err(doc, if looks_dt { TOML_ERR_DATETIME } else { TOML_ERR_NUMBER }, pos);
+    TOML_NONE
+}
+
+// Parses any TOML value (scalar, array, or inline table) iteratively and attaches it to parent_id.
+fn toml_parse_value(
+    src: Ref<Array<U8>>,
+    pos_inc: U64,
+    doc: Ref<TomlDoc>,
+    parent_id: U32,
+    kbuf: Ref<Array<U8>>,
+    scratch: Ref<Array<U8>>,
+) -> U32 {
+    let pos = u32_low(pos_inc);
+    let inc_count = u32_high(pos_inc) != 0u32;
+    let len = src.length;
+    if pos >= len {
+        let _ = toml_set_err(doc, TOML_ERR_SYNTAX, pos);
+        return TOML_NONE;
+    }
+    let b0 = src[pos];
+    if b0 != 91u8 && b0 != 123u8 {
+        return toml_parse_scalar(src, pos_inc, doc, parent_id);
+    }
+    let isegs: Array<U32> = [];
+
+    // vstk entries (3 U32s): [container_id, kind (ARR/ITBL), state]
+    // ARR states: 0=expect_val_or_close, 1=expect_comma_or_close
+    // ITBL states: 0=expect_key_or_close (initial), 1=expect_comma_or_close, 2=expect_key_after_comma
+    let vstk: Array<U32> = [];
+    let first_id = if b0 == 91u8 { toml_add_container(doc, TOML_ARRAY) } else { toml_add_container(doc, TOML_TABLE | TOML_TBL_INLINE) };
+    toml_attach(doc, parent_id, first_id, inc_count);
+    vstk.push(first_id);
+    vstk.push(if b0 == 91u8 { TOML_VSTK_ARR } else { TOML_VSTK_ITBL });
+    vstk.push(0u32);
+
+    var i = pos + 1u32;
+    while vstk.length > 0u32 {
+        let top = vstk.length - 3u32;
+        let cid = vstk[top];
+        let vk = vstk[top + 1u32];
+        let st = vstk[top + 2u32];
+
+        if vk == TOML_VSTK_ARR {
+            let next_i = toml_skip_ws_nl_comments(src, i, len);
+            if next_i == TOML_NONE || next_i >= len {
+                let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                return TOML_NONE;
+            }
+            i = next_i;
+            let b = src[i];
+            if b == 93u8 { // ']'
+                let _ = toml_rt_truncate_u32(&vstk, top);
+                i = i + 1u32;
+            } else if st == 1u32 {
+                if b == 44u8 { // ','
+                    vstk[top + 2u32] = 0u32;
+                    i = i + 1u32;
+                } else {
+                    let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                    return TOML_NONE;
+                }
+            } else {
+                if b == 91u8 || b == 123u8 {
+                    if vstk.length / 3u32 >= TOML_MAX_DEPTH {
+                        let _ = toml_set_err(doc, TOML_ERR_DEPTH, i);
+                        return TOML_NONE;
+                    }
+                    let nid = if b == 91u8 { toml_add_container(doc, TOML_ARRAY) } else { toml_add_container(doc, TOML_TABLE | TOML_TBL_INLINE) };
+                    toml_attach(doc, cid, nid, true);
+                    vstk[top + 2u32] = 1u32;
+                    vstk.push(nid);
+                    vstk.push(if b == 91u8 { TOML_VSTK_ARR } else { TOML_VSTK_ITBL });
+                    vstk.push(0u32);
+                    i = i + 1u32;
+                } else {
+                    let np = toml_parse_scalar(src, u32_pair(i, 1u32), doc, cid);
+                    if np == TOML_NONE { return TOML_NONE; }
+                    vstk[top + 2u32] = 1u32;
+                    i = np;
+                }
+            }
+        } else {
+            // Inline table: single-line ws only, no trailing comma in TOML 1.0.
+            i = toml_skip_ws(src, i, len);
+            if i >= len {
+                let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                return TOML_NONE;
+            }
+            let b = src[i];
+            if b == 125u8 { // '}'
+                if st == 2u32 {
+                    // Trailing comma forbidden in TOML 1.0 inline tables!
+                    let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                    return TOML_NONE;
+                }
+                let _ = toml_rt_truncate_u32(&vstk, top);
+                i = i + 1u32;
+            } else if st == 1u32 {
+                if b == 44u8 {
+                    vstk[top + 2u32] = 2u32;
+                    i = i + 1u32;
+                } else {
+                    let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                    return TOML_NONE;
+                }
+            } else {
+                // Parse dotted key = value inside inline table.
+                let kp = toml_parse_key_path(src, i, len, doc, &isegs);
+                if kp == TOML_NONE { return TOML_NONE; }
+                i = toml_skip_ws(src, kp, len);
+                if i >= len || src[i] != 61u8 { // '='
+                    let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                    return TOML_NONE;
+                }
+                i = toml_skip_ws(src, i + 1u32, len);
+                let sc = isegs.length / 3u32;
+                let target_tbl = toml_resolve_parent_table(src, doc, &isegs, u32_pair(cid, (sc << 1u32) | 1u32), kbuf, scratch);
+                if target_tbl == TOML_NONE { return TOML_NONE; }
+                let lf = isegs[(sc - 1u32) * 3u32];
+                let ls = isegs[(sc - 1u32) * 3u32 + 1u32];
+                let le = isegs[(sc - 1u32) * 3u32 + 2u32];
+                let _ = toml_decode_key_into(src, lf, ls, le, kbuf);
+                if toml_table_find_decoded(src, doc, target_tbl, kbuf, scratch) != TOML_NONE {
+                    let _ = toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ls);
+                    return TOML_NONE;
+                }
+                let kid = toml_add_node(doc, lf, ls, le);
+                toml_attach(doc, target_tbl, kid, false);
+                if i >= len {
+                    let _ = toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                    return TOML_NONE;
+                }
+                let vb = src[i];
+                if vb == 91u8 || vb == 123u8 {
+                    if vstk.length / 3u32 >= TOML_MAX_DEPTH {
+                        let _ = toml_set_err(doc, TOML_ERR_DEPTH, i);
+                        return TOML_NONE;
+                    }
+                    let nid = if vb == 91u8 { toml_add_container(doc, TOML_ARRAY) } else { toml_add_container(doc, TOML_TABLE | TOML_TBL_INLINE) };
+                    toml_attach(doc, target_tbl, nid, true);
+                    vstk[top + 2u32] = 1u32;
+                    vstk.push(nid);
+                    vstk.push(if vb == 91u8 { TOML_VSTK_ARR } else { TOML_VSTK_ITBL });
+                    vstk.push(0u32);
+                    i = i + 1u32;
+                } else {
+                    let np = toml_parse_scalar(src, u32_pair(i, 1u32), doc, target_tbl);
+                    if np == TOML_NONE { return TOML_NONE; }
+                    vstk[top + 2u32] = 1u32;
+                    i = np;
+                }
+            }
+        }
+    }
+    i
+}
+
+// ============================================================================
+// Main TOML 1.0 Parser
+// ============================================================================
+
+pub fn toml_parse(src: Ref<Array<U8>>, doc: Ref<TomlDoc>) -> Bool {
+    let _ = toml_rt_truncate_u32(doc, 0u32);
+    let len = src.length;
+    doc.push(TOML_OK);
+    doc.push(0u32);
+    doc.push(0u32);
+    doc.push(0u32);
+    if !toml_rt_utf8_valid(src) {
+        return toml_set_err(doc, TOML_ERR_SYNTAX, 0u32);
+    }
+    let est_nodes = len / 4u32 + 16u32;
+    let capped_nodes = if est_nodes > 16777216u32 { 16777216u32 } else { est_nodes };
+    let est = TOML_HDR_WORDS + capped_nodes * TOML_NODE_WORDS;
+    let _ = toml_rt_reserve_u32(doc, est);
+
+    // Root table is always node 0.
+    let root_id = toml_add_container(doc, TOML_TABLE);
+    toml_attach(doc, TOML_NONE, root_id, false);
+    var cur_tbl = root_id;
+
+    let segs: Array<U32> = [];
+    let kbuf: Array<U8> = [];
+    let scratch: Array<U8> = [];
+
+    var pos = 0u32;
+    if len >= 3u32 && src[0u32] == 0xefu8 && src[1u32] == 0xbbu8 && src[2u32] == 0xbfu8 {
+        pos = 3u32;
+    }
+
+    while pos < len {
+        let next_pos = toml_skip_ws_nl_comments(src, pos, len);
+        if next_pos == TOML_NONE {
+            return toml_set_err(doc, TOML_ERR_SYNTAX, pos);
+        }
+        pos = next_pos;
+        if pos >= len { break; }
+
+        let b = src[pos];
+        if b == 91u8 { // '[' table header or '[[' array-of-tables header
+            let is_aot = pos + 1u32 < len && src[pos + 1u32] == 91u8;
+            let kp = toml_parse_key_path(src, pos + (if is_aot { 2u32 } else { 1u32 }), len, doc, &segs);
+            if kp == TOML_NONE { return false; }
+            var i = toml_skip_ws(src, kp, len);
+            if is_aot {
+                if i + 1u32 >= len || src[i] != 93u8 || src[i + 1u32] != 93u8 {
+                    return toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                }
+                i = i + 2u32;
+            } else {
+                if i >= len || src[i] != 93u8 {
+                    return toml_set_err(doc, TOML_ERR_SYNTAX, i);
+                }
+                i = i + 1u32;
+            }
+            let eol = toml_expect_eol(src, i, len);
+            if eol == TOML_NONE { return toml_set_err(doc, TOML_ERR_SYNTAX, i); }
+
+            let sc = segs.length / 3u32;
+            let parent_tbl = toml_resolve_parent_table(src, doc, &segs, u32_pair(root_id, sc << 1u32), &kbuf, &scratch);
+            if parent_tbl == TOML_NONE { return false; }
+            let lf = segs[(sc - 1u32) * 3u32];
+            let ls = segs[(sc - 1u32) * 3u32 + 1u32];
+            let le = segs[(sc - 1u32) * 3u32 + 2u32];
+            let _ = toml_decode_key_into(src, lf, ls, le, &kbuf);
+            let existing = toml_table_find_decoded(src, doc, parent_tbl, &kbuf, &scratch);
+
+            if is_aot {
+                var arr_id = existing;
+                if arr_id == TOML_NONE {
+                    let kid = toml_add_node(doc, lf, ls, le);
+                    arr_id = toml_add_container(doc, TOML_ARRAY | TOML_ARR_AOT);
+                    toml_attach(doc, parent_tbl, kid, false);
+                    toml_attach(doc, parent_tbl, arr_id, true);
+                } else {
+                    let abase = TOML_HDR_WORDS + arr_id * TOML_NODE_WORDS;
+                    let af = doc[abase];
+                    if (af & 255u32) != TOML_ARRAY || (af & TOML_ARR_AOT) == 0u32 {
+                        return toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ls);
+                    }
+                }
+                let new_tbl = toml_add_container(doc, TOML_TABLE | TOML_TBL_EXPLICIT);
+                toml_attach(doc, arr_id, new_tbl, true);
+                cur_tbl = new_tbl;
+            } else {
+                if existing == TOML_NONE {
+                    let kid = toml_add_node(doc, lf, ls, le);
+                    let new_tbl = toml_add_container(doc, TOML_TABLE | TOML_TBL_EXPLICIT);
+                    toml_attach(doc, parent_tbl, kid, false);
+                    toml_attach(doc, parent_tbl, new_tbl, true);
+                    cur_tbl = new_tbl;
+                } else {
+                    let ebase = TOML_HDR_WORDS + existing * TOML_NODE_WORDS;
+                    let ef = doc[ebase];
+                    if (ef & 255u32) != TOML_TABLE || (ef & (TOML_TBL_EXPLICIT | TOML_TBL_INLINE | TOML_TBL_DOTTED | TOML_TBL_HAS_DOTTED)) != 0u32 {
+                        return toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ls);
+                    }
+                    doc[ebase] = ef | TOML_TBL_EXPLICIT;
+                    cur_tbl = existing;
+                }
+            }
+            pos = eol;
+        } else {
+            // Key = Value statement
+            let kp = toml_parse_key_path(src, pos, len, doc, &segs);
+            if kp == TOML_NONE { return false; }
+            var i = toml_skip_ws(src, kp, len);
+            if i >= len || src[i] != 61u8 { // '='
+                return toml_set_err(doc, TOML_ERR_SYNTAX, i);
+            }
+            i = toml_skip_ws(src, i + 1u32, len);
+            let sc = segs.length / 3u32;
+            let target_tbl = toml_resolve_parent_table(src, doc, &segs, u32_pair(cur_tbl, (sc << 1u32) | 1u32), &kbuf, &scratch);
+            if target_tbl == TOML_NONE { return false; }
+            let lf = segs[(sc - 1u32) * 3u32];
+            let ls = segs[(sc - 1u32) * 3u32 + 1u32];
+            let le = segs[(sc - 1u32) * 3u32 + 2u32];
+            let _ = toml_decode_key_into(src, lf, ls, le, &kbuf);
+            if toml_table_find_decoded(src, doc, target_tbl, &kbuf, &scratch) != TOML_NONE {
+                return toml_set_err(doc, TOML_ERR_DUPLICATE_KEY, ls);
+            }
+            let kid = toml_add_node(doc, lf, ls, le);
+            toml_attach(doc, target_tbl, kid, false);
+            let vp = toml_parse_value(src, u32_pair(i, 1u32), doc, target_tbl, &kbuf, &scratch);
+            if vp == TOML_NONE { return false; }
+            let eol = toml_expect_eol(src, vp, len);
+            if eol == TOML_NONE { return toml_set_err(doc, TOML_ERR_SYNTAX, vp); }
+            pos = eol;
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Zero-rescan Navigation & Typed Value Getters
+// ============================================================================
+
+fn toml_valid_id(doc: Ref<TomlDoc>, id: U32) -> Bool {
+    doc.length >= TOML_HDR_WORDS && doc[0u32] == TOML_OK && id < doc[2u32]
+}
+
+pub fn toml_node_kind(doc: Ref<TomlDoc>, id: U32) -> U32 {
+    if !toml_valid_id(doc, id) { return TOML_NONE; }
+    doc[TOML_HDR_WORDS + id * TOML_NODE_WORDS] & 255u32
+}
+
+pub fn toml_len(doc: Ref<TomlDoc>, id: U32) -> U32 {
+    if !toml_valid_id(doc, id) { return 0u32; }
+    let base = TOML_HDR_WORDS + id * TOML_NODE_WORDS;
+    let kind = doc[base] & 255u32;
+    if kind == TOML_TABLE || kind == TOML_ARRAY {
+        return doc[base + 1u32];
+    }
+    0u32
+}
+
+pub fn toml_first_child(doc: Ref<TomlDoc>, node: U32) -> U32 {
+    if !toml_valid_id(doc, node) { return TOML_NONE; }
+    doc[TOML_HDR_WORDS + node * TOML_NODE_WORDS + 4u32]
+}
+
+pub fn toml_next_sibling(doc: Ref<TomlDoc>, node: U32) -> U32 {
+    if !toml_valid_id(doc, node) { return TOML_NONE; }
+    doc[TOML_HDR_WORDS + node * TOML_NODE_WORDS + 5u32]
+}
+
+pub fn toml_as_raw_bounds(doc: Ref<TomlDoc>, id: U32) -> U64 {
+    if !toml_valid_id(doc, id) { return 0u64; }
+    let base = TOML_HDR_WORDS + id * TOML_NODE_WORDS;
+    let kind = doc[base] & 255u32;
+    if kind == TOML_TABLE || kind == TOML_ARRAY { return 0u64; }
+    u32_pair(doc[base + 1u32], doc[base + 2u32])
+}
+
+pub fn toml_is_datetime(doc: Ref<TomlDoc>, id: U32) -> Bool {
+    toml_node_kind(doc, id) == TOML_DATETIME
+}
+
+pub fn toml_as_bool(src: Ref<Array<U8>>, doc: Ref<TomlDoc>, id: U32) -> Option<Bool> {
+    if !toml_valid_id(doc, id) { return Option::None; }
+    let base = TOML_HDR_WORDS + id * TOML_NODE_WORDS;
+    if (doc[base] & 255u32) != TOML_BOOL { return Option::None; }
+    let s = doc[base + 1u32];
+    let e = doc[base + 2u32];
+    if s >= e || e > src.length { return Option::None; }
+    if src[s] == 116u8 { Option::Some(true) } else { Option::Some(false) }
+}
+
+pub fn toml_as_i64(src: Ref<Array<U8>>, doc: Ref<TomlDoc>, id: U32) -> Option<I64> {
+    if !toml_valid_id(doc, id) { return Option::None; }
+    let base = TOML_HDR_WORDS + id * TOML_NODE_WORDS;
+    if (doc[base] & 255u32) != TOML_INT { return Option::None; }
+    toml_parse_i64_raw(src, doc[base + 1u32], doc[base + 2u32])
+}
+
+pub fn toml_as_f64(src: Ref<Array<U8>>, doc: Ref<TomlDoc>, id: U32) -> Option<F64> {
+    if !toml_valid_id(doc, id) { return Option::None; }
+    let base = TOML_HDR_WORDS + id * TOML_NODE_WORDS;
+    let kind = doc[base] & 255u32;
+    if kind == TOML_FLOAT {
+        return toml_parse_f64_raw(src, doc[base + 1u32], doc[base + 2u32]);
+    }
+    if kind == TOML_INT {
+        return match toml_parse_i64_raw(src, doc[base + 1u32], doc[base + 2u32]) {
+            Some(iv) => {
+                if iv < 0i64 {
+                    Option::Some(0.0 - toml_f64_from_u64(0u64 - reinterpret::<U64>(iv)))
+                } else {
+                    Option::Some(toml_f64_from_u64(reinterpret::<U64>(iv)))
+                }
+            }
+            None => Option::None
+        };
+    }
+    Option::None
+}
+
+pub fn toml_as_str(src: Ref<Array<U8>>, doc: Ref<TomlDoc>, id: U32, out: Ref<Array<U8>>) -> Bool {
+    if !toml_valid_id(doc, id) { return false; }
+    let base = TOML_HDR_WORDS + id * TOML_NODE_WORDS;
+    let flags = doc[base];
+    let kind = flags & 255u32;
+    if kind == TOML_TABLE || kind == TOML_ARRAY { return false; }
+    let start = doc[base + 1u32];
+    let end = doc[base + 2u32];
+    if end > src.length || start > end { return false; }
+    let style = (flags >> 8u32) & 7u32;
+    let esc = (flags & TOML_FLAG_ESCAPED) != 0u32;
+    if kind != TOML_STR || !esc || style == TOML_STYLE_RAW || style == TOML_STYLE_ML_LIT {
+        let _ = toml_rt_append_slice(out, src, start, end);
+        return true;
+    }
+    let saved_len = out.length;
+    if !toml_decode_basic_slice(src, start, end, style == TOML_STYLE_ML_BASIC, out) {
+        let _ = toml_rt_truncate_u8(out, saved_len);
+        return false;
+    }
+    true
+}
+
+pub fn toml_array_get(doc: Ref<TomlDoc>, arr_id: U32, index: U32) -> Option<U32> {
+    if !toml_valid_id(doc, arr_id) { return Option::None; }
+    let base = TOML_HDR_WORDS + arr_id * TOML_NODE_WORDS;
+    if (doc[base] & 255u32) != TOML_ARRAY { return Option::None; }
+    if index >= doc[base + 1u32] { return Option::None; }
+    var cur = doc[base + 4u32];
+    var i = 0u32;
+    while cur != TOML_NONE && i < index {
+        cur = doc[TOML_HDR_WORDS + cur * TOML_NODE_WORDS + 5u32];
+        i = i + 1u32;
+    }
+    if cur == TOML_NONE { Option::None } else { Option::Some(cur) }
+}
+
+fn toml_key_matches_escaped_bytes(src: Ref<Array<U8>>, kflags: U32, ks: U32, ke: U32, key: Ref<Array<U8>>) -> Bool {
+    let scratch: Array<U8> = [];
+    toml_decode_key_into(src, kflags, ks, ke, &scratch) && scratch.length == key.length && toml_rt_equal(&scratch, 0u32, key, 0u32, key.length)
+}
+
+fn toml_key_matches_escaped_lit(src: Ref<Array<U8>>, kflags: U32, ks: U32, ke: U32, lit: String, range: U64) -> Bool {
+    let lstart = u32_low(range);
+    let lend = u32_high(range);
+    let klen = lend - lstart;
+    let scratch: Array<U8> = [];
+    if !toml_decode_key_into(src, kflags, ks, ke, &scratch) || scratch.length != klen {
+        return false;
+    }
+    var j = 0u32;
+    while j < klen {
+        if scratch[j] != lit[lstart + j] { return false; }
+        j = j + 1u32;
+    }
+    true
+}
+
+pub fn toml_table_get_bytes(src: Ref<Array<U8>>, doc: Ref<TomlDoc>, tbl_id: U32, key: Ref<Array<U8>>) -> Option<U32> {
+    if !toml_valid_id(doc, tbl_id) { return Option::None; }
+    let tbase = TOML_HDR_WORDS + tbl_id * TOML_NODE_WORDS;
+    if (doc[tbase] & 255u32) != TOML_TABLE { return Option::None; }
+    let klen = key.length;
+    var k_id = doc[tbase + 4u32];
+    while k_id != TOML_NONE {
+        let kbase = TOML_HDR_WORDS + k_id * TOML_NODE_WORDS;
+        let v_id = doc[kbase + 5u32];
+        if v_id == TOML_NONE { break; }
+        let kflags = doc[kbase];
+        let kesc = (kflags & TOML_FLAG_ESCAPED) != 0u32;
+        let ks = doc[kbase + 1u32];
+        let ke = doc[kbase + 2u32];
+        if !kesc {
+            if ke - ks == klen && toml_rt_equal(src, ks, key, 0u32, klen) {
+                return Option::Some(v_id);
+            }
+        } else {
+            if toml_key_matches_escaped_bytes(src, kflags, ks, ke, key) {
+                return Option::Some(v_id);
+            }
+        }
+        k_id = doc[TOML_HDR_WORDS + v_id * TOML_NODE_WORDS + 5u32];
+    }
+    Option::None
+}
+
+fn toml_table_find_lit_range(
+    src: Ref<Array<U8>>,
+    doc: Ref<TomlDoc>,
+    tbl_id: U32,
+    lit: String,
+    range: U64,
+) -> U32 {
+    let lstart = u32_low(range);
+    let lend = u32_high(range);
+    let tbase = TOML_HDR_WORDS + tbl_id * TOML_NODE_WORDS;
+    let klen = lend - lstart;
+    var k_id = doc[tbase + 4u32];
+    while k_id != TOML_NONE {
+        let kbase = TOML_HDR_WORDS + k_id * TOML_NODE_WORDS;
+        let v_id = doc[kbase + 5u32];
+        if v_id == TOML_NONE { break; }
+        let kflags = doc[kbase];
+        let kesc = (kflags & TOML_FLAG_ESCAPED) != 0u32;
+        let ks = doc[kbase + 1u32];
+        let ke = doc[kbase + 2u32];
+        if !kesc {
+            if ke - ks == klen {
+                var eq = true;
+                var j = 0u32;
+                while j < klen {
+                    if src[ks + j] != lit[lstart + j] { eq = false; break; }
+                    j = j + 1u32;
+                }
+                if eq { return v_id; }
+            }
+        } else {
+            if toml_key_matches_escaped_lit(src, kflags, ks, ke, lit, range) {
+                return v_id;
+            }
+        }
+        k_id = doc[TOML_HDR_WORDS + v_id * TOML_NODE_WORDS + 5u32];
+    }
+    TOML_NONE
+}
+
+pub fn toml_table_get(src: Ref<Array<U8>>, doc: Ref<TomlDoc>, tbl_id: U32, key: String) -> Option<U32> {
+    if key == null || !toml_valid_id(doc, tbl_id) { return Option::None; }
+    if toml_node_kind(doc, tbl_id) != TOML_TABLE { return Option::None; }
+    let hit = toml_table_find_lit_range(src, doc, tbl_id, key, u32_pair(0u32, key.len));
+    if hit == TOML_NONE { Option::None } else { Option::Some(hit) }
+}
+
+// Dotted path lookup from root (e.g. "database.ports" or "a.b.c").
+pub fn toml_path_get(src: Ref<Array<U8>>, doc: Ref<TomlDoc>, path: String) -> Option<U32> {
+    if path == null || path.len == 0u32 || !toml_valid_id(doc, 0u32) { return Option::None; }
+    var cur = 0u32;
+    var i = 0u32;
+    let plen = path.len;
+    while i <= plen {
+        var dot = i;
+        while dot < plen && path[dot] != 46u8 { dot = dot + 1u32; }
+        if dot == i { return Option::None; }
+        if toml_node_kind(doc, cur) != TOML_TABLE { return Option::None; }
+        let hit = toml_table_find_lit_range(src, doc, cur, path, u32_pair(i, dot));
+        if hit == TOML_NONE { return Option::None; }
+        cur = hit;
+        if dot >= plen { return Option::Some(cur); }
+        i = dot + 1u32;
+    }
+    Option::None
+}
+
+// ============================================================================
+// Bulk-append TOML Writer
+// ============================================================================
+
+fn toml_push_lit(out: Ref<Array<U8>>, lit: String) -> U32 {
+    if lit == null || lit.len == 0u32 { return out.length; }
+    var i = 0u32;
+    while i < lit.len { out.push(lit[i]); i = i + 1u32; }
+    out.length
+}
+
+fn toml_write_key_segment(out: Ref<Array<U8>>, key: String, start: U32, end: U32) -> U32 {
+    var bare = end > start;
+    var i = start;
+    while i < end {
+        if !toml_is_bare_key_char(key[i]) { bare = false; break; }
+        i = i + 1u32;
+    }
+    if bare {
+        i = start;
+        while i < end { out.push(key[i]); i = i + 1u32; }
+        return out.length;
+    }
+    out.push(34u8);
+    i = start;
+    while i < end {
+        let c = key[i];
+        if c == 34u8 { out.push(92u8); out.push(34u8); }
+        else if c == 92u8 { out.push(92u8); out.push(92u8); }
+        else if c == 8u8 { out.push(92u8); out.push(98u8); }
+        else if c == 9u8 { out.push(92u8); out.push(116u8); }
+        else if c == 10u8 { out.push(92u8); out.push(110u8); }
+        else if c == 12u8 { out.push(92u8); out.push(102u8); }
+        else if c == 13u8 { out.push(92u8); out.push(114u8); }
+        else if c < 32u8 || c == 127u8 {
+            let hex = "0123456789abcdef";
+            out.push(92u8);
+            out.push(117u8);
+            out.push(48u8);
+            out.push(48u8);
+            out.push(hex[(u32_from_u8(c) >> 4u32) & 15u32]);
+            out.push(hex[u32_from_u8(c) & 15u32]);
+        } else {
+            out.push(c);
+        }
+        i = i + 1u32;
+    }
+    out.push(34u8);
+    out.length
+}
+
+fn toml_write_dotted_name(out: Ref<Array<U8>>, name: String) -> U32 {
+    if name == null || name.len == 0u32 {
+        out.push(34u8);
+        out.push(34u8);
+        return out.length;
+    }
+    var i = 0u32;
+    let n = name.len;
+    while i <= n {
+        if i > 0u32 { out.push(46u8); }
+        var dot = i;
+        while dot < n && name[dot] != 46u8 { dot = dot + 1u32; }
+        let _ = toml_write_key_segment(out, name, i, dot);
+        if dot >= n { break; }
+        i = dot + 1u32;
+    }
+    out.length
+}
+
+pub fn toml_write_table_header(out: Ref<Array<U8>>, name: String) -> U32 {
+    out.push(91u8);
+    let _ = toml_write_dotted_name(out, name);
+    out.push(93u8);
+    out.push(10u8);
+    out.length
+}
+
+pub fn toml_write_array_table_header(out: Ref<Array<U8>>, name: String) -> U32 {
+    out.push(91u8);
+    out.push(91u8);
+    let _ = toml_write_dotted_name(out, name);
+    out.push(93u8);
+    out.push(93u8);
+    out.push(10u8);
+    out.length
+}
+
+pub fn toml_write_str_value(out: Ref<Array<U8>>, val: Ref<Array<U8>>) -> U32 {
+    let n = val.length;
+    if n <= 4294967227u32 - out.length {
+        let _ = toml_rt_reserve_u8(out, out.length + n + 4u32);
+    }
+    out.push(34u8);
+    var seg = 0u32;
+    var i = 0u32;
+    while i < n {
+        let c = val[i];
+        if c == 34u8 || c == 92u8 || c < 32u8 || c == 127u8 {
+            if i > seg { let _ = toml_rt_append_slice(out, val, seg, i); }
+            if c == 34u8 { out.push(92u8); out.push(34u8); }
+            else if c == 92u8 { out.push(92u8); out.push(92u8); }
+            else if c == 8u8 { out.push(92u8); out.push(98u8); }
+            else if c == 9u8 { out.push(92u8); out.push(116u8); }
+            else if c == 10u8 { out.push(92u8); out.push(110u8); }
+            else if c == 12u8 { out.push(92u8); out.push(102u8); }
+            else if c == 13u8 { out.push(92u8); out.push(114u8); }
+            else {
+                let hex = "0123456789abcdef";
+                out.push(92u8);
+                out.push(117u8);
+                out.push(48u8);
+                out.push(48u8);
+                out.push(hex[(u32_from_u8(c) >> 4u32) & 15u32]);
+                out.push(hex[u32_from_u8(c) & 15u32]);
+            }
+            seg = i + 1u32;
+        }
+        i = i + 1u32;
+    }
+    if seg < n { let _ = toml_rt_append_slice(out, val, seg, n); }
+    out.push(34u8);
+    out.length
+}
+
+pub fn toml_write_str_lit(out: Ref<Array<U8>>, val: String) -> U32 {
+    let n = if val == null { 0u32 } else { val.len };
+    if n <= 4294967227u32 - out.length {
+        let _ = toml_rt_reserve_u8(out, out.length + n + 4u32);
+    }
+    out.push(34u8);
+    var i = 0u32;
+    while i < n {
+        let c = val[i];
+        if c == 34u8 { out.push(92u8); out.push(34u8); }
+        else if c == 92u8 { out.push(92u8); out.push(92u8); }
+        else if c == 8u8 { out.push(92u8); out.push(98u8); }
+        else if c == 9u8 { out.push(92u8); out.push(116u8); }
+        else if c == 10u8 { out.push(92u8); out.push(110u8); }
+        else if c == 12u8 { out.push(92u8); out.push(102u8); }
+        else if c == 13u8 { out.push(92u8); out.push(114u8); }
+        else if c < 32u8 || c == 127u8 {
+            let hex = "0123456789abcdef";
+            out.push(92u8);
+            out.push(117u8);
+            out.push(48u8);
+            out.push(48u8);
+            out.push(hex[(u32_from_u8(c) >> 4u32) & 15u32]);
+            out.push(hex[u32_from_u8(c) & 15u32]);
+        } else {
+            out.push(c);
+        }
+        i = i + 1u32;
+    }
+    out.push(34u8);
+    out.length
+}
+
+pub fn toml_write_key_str(out: Ref<Array<U8>>, key: String, val: Ref<Array<U8>>) -> U32 {
+    let _ = toml_write_key_segment(out, key, 0u32, if key == null { 0u32 } else { key.len });
+    let _ = toml_push_lit(out, " = ");
+    let _ = toml_write_str_value(out, val);
+    out.push(10u8);
+    out.length
+}
+
+pub fn toml_write_key_str_lit(out: Ref<Array<U8>>, key: String, val: String) -> U32 {
+    let _ = toml_write_key_segment(out, key, 0u32, if key == null { 0u32 } else { key.len });
+    let _ = toml_push_lit(out, " = ");
+    let _ = toml_write_str_lit(out, val);
+    out.push(10u8);
+    out.length
+}
+
+pub fn toml_write_key_i64(out: Ref<Array<U8>>, key: String, value: I64) -> U32 {
+    let _ = toml_write_key_segment(out, key, 0u32, if key == null { 0u32 } else { key.len });
+    let _ = toml_push_lit(out, " = ");
+    if value >= 0i64 {
+        var div = 1i64;
+        while div <= 100000000000000000i64 && value / div >= 10i64 { div = div * 10i64; }
+        while div != 0i64 {
+            let d = (value / div) % 10i64;
+            out.push(u8_from_u32_trunc(48u32 + u32_low(reinterpret::<U64>(d))));
+            div = div / 10i64;
+        }
+    } else {
+        out.push(45u8);
+        var div = 1i64;
+        while div <= 100000000000000000i64 && value / div <= -10i64 { div = div * 10i64; }
+        while div != 0i64 {
+            let d = 0i64 - ((value / div) % 10i64);
+            out.push(u8_from_u32_trunc(48u32 + u32_low(reinterpret::<U64>(d))));
+            div = div / 10i64;
+        }
+    }
+    out.push(10u8);
+    out.length
+}
+
+fn toml_f64_trunc_u64(x: F64) -> U64 {
+    if x <= 0.0 || ((reinterpret::<U64>(x) >> 52u64) & 2047u64) >= 2047u64 { return 0u64; }
+    let bits = reinterpret::<U64>(x);
+    let exp_biased = u32_low((bits >> 52u64) & 2047u64);
+    if exp_biased < 1023u32 { return 0u64; }
+    let e = exp_biased - 1023u32;
+    if e >= 64u32 { return 18446744073709551615u64; }
+    let mant = 4503599627370496u64 | (bits & 4503599627370495u64);
+    if e <= 52u32 { mant >> u64_from_u32(52u32 - e) } else { mant << u64_from_u32(e - 52u32) }
+}
+
+pub fn toml_write_key_f64(out: Ref<Array<U8>>, key: String, val: F64) -> U32 {
+    let _ = toml_write_key_segment(out, key, 0u32, if key == null { 0u32 } else { key.len });
+    let _ = toml_push_lit(out, " = ");
+    if val != val {
+        let _ = toml_push_lit(out, "nan\n");
+        return out.length;
+    }
+    let bits = reinterpret::<U64>(val);
+    if ((bits >> 52u64) & 2047u64) >= 2047u64 {
+        let _ = toml_push_lit(out, if val < 0.0 { "-inf\n" } else { "inf\n" });
+        return out.length;
+    }
+    let neg = (bits >> 63u64) != 0u64;
+    let v = reinterpret::<F64>(bits & 0x7fffffffffffffffu64);
+    if v == 0.0 {
+        if neg { out.push(45u8); }
+        let _ = toml_push_lit(out, "0.0\n");
+        return out.length;
+    }
+    if v >= 1e16 || v < 1e-4 {
+        if neg { out.push(45u8); }
+        var m = v;
+        var exp = 0i32;
+        if m >= 1e256 { m = m / 1e256; exp = exp + 256; }
+        if m >= 1e128 { m = m / 1e128; exp = exp + 128; }
+        if m >= 1e64 { m = m / 1e64; exp = exp + 64; }
+        if m >= 1e32 { m = m / 1e32; exp = exp + 32; }
+        if m >= 1e16 { m = m / 1e16; exp = exp + 16; }
+        if m >= 1e8 { m = m / 1e8; exp = exp + 8; }
+        if m >= 1e4 { m = m / 1e4; exp = exp + 4; }
+        if m >= 1e2 { m = m / 1e2; exp = exp + 2; }
+        if m >= 10.0 { m = m / 10.0; exp = exp + 1; }
+        if m < 1e-255 { m = m * 1e256; exp = exp - 256; }
+        if m < 1e-127 { m = m * 1e128; exp = exp - 128; }
+        if m < 1e-63 { m = m * 1e64; exp = exp - 64; }
+        if m < 1e-31 { m = m * 1e32; exp = exp - 32; }
+        if m < 1e-15 { m = m * 1e16; exp = exp - 16; }
+        if m < 1e-7 { m = m * 1e8; exp = exp - 8; }
+        if m < 1e-3 { m = m * 1e4; exp = exp - 4; }
+        if m < 1e-1 { m = m * 1e2; exp = exp - 2; }
+        while m < 1.0 { m = m * 10.0; exp = exp - 1; }
+        while m >= 10.0 { m = m / 10.0; exp = exp + 1; }
+        let m_hi_f = m * 100000000.0;
+        var hi_i = toml_f64_trunc_u64(m_hi_f);
+        let rem_f = m_hi_f - toml_f64_from_u64(hi_i);
+        let rem_fc = if rem_f < 0.0 { 0.0 } else { rem_f };
+        var lo_i = toml_f64_trunc_u64(rem_fc * 100000000.0 + 0.5);
+        if lo_i >= 100000000u64 {
+            lo_i = 0u64;
+            hi_i = hi_i + 1u64;
+        }
+        if hi_i >= 1000000000u64 {
+            hi_i = 100000000u64;
+            lo_i = 0u64;
+            exp = exp + 1;
+        }
+        if exp == 308 && (hi_i > 179769313u64 || (hi_i == 179769313u64 && lo_i > 48623157u64)) {
+            hi_i = 179769313u64;
+            lo_i = 48623157u64;
+        }
+        let lead = hi_i / 100000000u64;
+        let hi_frac = hi_i % 100000000u64;
+        out.push(u8_from_u32_trunc(48u32 + u32_low(lead)));
+        out.push(46u8);
+        if hi_frac == 0u64 && lo_i == 0u64 {
+            out.push(48u8);
+        } else {
+            var last_nz = out.length;
+            var rem = hi_frac;
+            var fdiv = 10000000u64; // 1e7
+            var k = 0u32;
+            while k < 8u32 {
+                let dig = u32_low(rem / fdiv);
+                out.push(u8_from_u32_trunc(48u32 + dig));
+                if dig != 0u32 { last_nz = out.length; }
+                rem = rem % fdiv;
+                if fdiv >= 10u64 { fdiv = fdiv / 10u64; }
+                k = k + 1u32;
+            }
+            if lo_i != 0u64 {
+                rem = lo_i;
+                fdiv = 10000000u64; // 1e7
+                k = 0u32;
+                while k < 8u32 {
+                    let dig = u32_low(rem / fdiv);
+                    out.push(u8_from_u32_trunc(48u32 + dig));
+                    if dig != 0u32 { last_nz = out.length; }
+                    rem = rem % fdiv;
+                    if fdiv >= 10u64 { fdiv = fdiv / 10u64; }
+                    k = k + 1u32;
+                }
+            }
+            let _ = toml_rt_truncate_u8(out, last_nz);
+        }
+        out.push(101u8); // 'e'
+        if exp < 0 { out.push(45u8); } else { out.push(43u8); }
+        let ae = reinterpret::<U32>(if exp < 0 { 0 - exp } else { exp });
+        if ae < 10u32 {
+            out.push(48u8);
+            out.push(u8_from_u32_trunc(48u32 + ae));
+        } else if ae < 100u32 {
+            out.push(u8_from_u32_trunc(48u32 + ae / 10u32));
+            out.push(u8_from_u32_trunc(48u32 + ae % 10u32));
+        } else {
+            out.push(u8_from_u32_trunc(48u32 + ae / 100u32));
+            out.push(u8_from_u32_trunc(48u32 + (ae / 10u32) % 10u32));
+            out.push(u8_from_u32_trunc(48u32 + ae % 10u32));
+        }
+        out.push(10u8);
+        return out.length;
+    }
+    let scale = 1000000u64;
+    var int_part = toml_f64_trunc_u64(v);
+    var frac = 0u64;
+    if v < 4503599627370496.0 {
+        let fr = v - toml_f64_from_u64(int_part);
+        let fc = if fr < 0.0 { 0.0 } else { fr };
+        frac = toml_f64_trunc_u64(fc * 1000000.0 + 0.5);
+        if frac >= scale {
+            frac = frac - scale;
+            int_part = int_part + 1u64;
+        }
+    }
+    if neg { out.push(45u8); }
+    var udiv = 1u64;
+    while udiv <= 1000000000000000000u64 && int_part / udiv >= 10u64 { udiv = udiv * 10u64; }
+    while udiv != 0u64 {
+        out.push(u8_from_u32_trunc(48u32 + u32_low((int_part / udiv) % 10u64)));
+        udiv = udiv / 10u64;
+    }
+    out.push(46u8);
+    if frac == 0u64 {
+        out.push(48u8);
+    } else {
+        var rem = frac;
+        var fdiv = 100000u64;
+        var last_nz = out.length;
+        var k = 0u32;
+        while k < 6u32 {
+            let dig = u32_low(rem / fdiv);
+            out.push(u8_from_u32_trunc(48u32 + dig));
+            if dig != 0u32 { last_nz = out.length; }
+            rem = rem % fdiv;
+            if fdiv >= 10u64 { fdiv = fdiv / 10u64; }
+            k = k + 1u32;
+        }
+        let _ = toml_rt_truncate_u8(out, last_nz);
+    }
+    out.push(10u8);
+    out.length
+}
+
+pub fn toml_write_key_bool(out: Ref<Array<U8>>, key: String, val: Bool) -> U32 {
+    let _ = toml_write_key_segment(out, key, 0u32, if key == null { 0u32 } else { key.len });
+    let _ = toml_push_lit(out, if val { " = true\n" } else { " = false\n" });
+    out.length
+}

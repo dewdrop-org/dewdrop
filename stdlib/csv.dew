@@ -3,6 +3,9 @@
 
 extern "rt" {
     fn csv_rt_truncate_u32(buf: Ref<Array<U32>>, new_len: U32) -> U32 = "ds_bytes_truncate"
+    fn csv_rt_find_byte(buf: Ref<Array<U8>>, start: U32, end: U32, needle: U32) -> U32 = "ds_bytes_find_byte"
+    fn csv_rt_append_slice(dst: Ref<Array<U8>>, src: Ref<Array<U8>>, start: U32, end: U32) -> U32 = "ds_bytes_append_slice"
+    fn csv_rt_reserve(buf: Ref<Array<U8>>, capacity: U32) -> Bool = "ds_bytes_reserve"
 }
 
 pub const CSV_EOF_OR_ERR: U64 = 18446744073709551615u64;
@@ -17,20 +20,22 @@ pub fn csv_parse_row(
     delim: U8,
     bounds_out: Ref<Array<U32>>,
 ) -> U64 {
-    if pos >= input.length { return CSV_EOF_OR_ERR; }
+    let len = input.length;
+    if pos >= len { return CSV_EOF_OR_ERR; }
     let saved_len = bounds_out.length;
+    let max_sp = if delim > 34u8 { delim } else { 34u8 };
     var i = pos;
     var count = 0u32;
 
     while true {
         let field_start = i;
-        if i < input.length && input[i] == 34u8 {
-            // Quoted field
+        if i < len && input[i] == 34u8 {
+            // Quoted field: tight inline scan (avoids FFI overhead on typical short fields).
             i = i + 1u32;
             var closed = false;
-            while i < input.length {
+            while i < len {
                 if input[i] == 34u8 {
-                    if i + 1u32 < input.length && input[i + 1u32] == 34u8 {
+                    if i + 1u32 < len && input[i + 1u32] == 34u8 {
                         i = i + 2u32;
                     } else {
                         i = i + 1u32;
@@ -45,48 +50,55 @@ pub fn csv_parse_row(
                 let _ = csv_rt_truncate_u32(bounds_out, saved_len);
                 return CSV_EOF_OR_ERR;
             }
-            let field_end = i;
             bounds_out.push(field_start);
-            bounds_out.push(field_end);
+            bounds_out.push(i);
             count = count + 1u32;
 
-            if i >= input.length {
+            if i >= len {
                 return u32_pair(count, i);
             }
-            if input[i] == delim {
+            let term = input[i];
+            if term == delim {
                 i = i + 1u32;
                 continue;
             }
-            if input[i] == 13u8 && i + 1u32 < input.length && input[i + 1u32] == 10u8 {
+            if term == 13u8 && i + 1u32 < len && input[i + 1u32] == 10u8 {
                 return u32_pair(count, i + 2u32);
             }
-            if input[i] == 10u8 || input[i] == 13u8 {
+            if term == 10u8 || term == 13u8 {
                 return u32_pair(count, i + 1u32);
             }
             // Trailing non-delimiter garbage after closing quote.
             let _ = csv_rt_truncate_u32(bounds_out, saved_len);
             return CSV_EOF_OR_ERR;
         } else {
-            // Unquoted field
-            while i < input.length && input[i] != delim && input[i] != 10u8 && input[i] != 13u8 {
-                if input[i] == 34u8 {
+            // Unquoted field: tight single-loop scan (avoids extra bounds checks on short fields).
+            while i < len {
+                let b = input[i];
+                if b > max_sp {
+                    i = i + 1u32;
+                } else if b == delim || b == 10u8 || b == 13u8 {
+                    break;
+                } else if b == 34u8 {
                     let _ = csv_rt_truncate_u32(bounds_out, saved_len);
                     return CSV_EOF_OR_ERR;
+                } else {
+                    i = i + 1u32;
                 }
-                i = i + 1u32;
             }
             bounds_out.push(field_start);
             bounds_out.push(i);
             count = count + 1u32;
 
-            if i >= input.length {
+            if i >= len {
                 return u32_pair(count, i);
             }
-            if input[i] == delim {
+            let term = input[i];
+            if term == delim {
                 i = i + 1u32;
                 continue;
             }
-            if input[i] == 13u8 && i + 1u32 < input.length && input[i + 1u32] == 10u8 {
+            if term == 13u8 && i + 1u32 < len && input[i + 1u32] == 10u8 {
                 return u32_pair(count, i + 2u32);
             }
             return u32_pair(count, i + 1u32);
@@ -98,45 +110,125 @@ pub fn csv_parse_row(
 // Decodes a field span [start, end) from input into out, unescaping quoted "" -> ".
 pub fn csv_decode_field(input: Ref<Array<U8>>, start: U32, end: U32, out: Ref<Array<U8>>) -> U32 {
     if start >= end || end > input.length { return out.length; }
-    if end - start >= 2u32 && input[start] == 34u8 && input[end - 1u32] == 34u8 {
+    let span = end - start;
+    if span >= 2u32 && input[start] == 34u8 && input[end - 1u32] == 34u8 {
         var i = start + 1u32;
         let stop = end - 1u32;
+        if span <= 96u32 {
+            while i < stop {
+                let b = input[i];
+                if b == 34u8 && i + 1u32 < stop && input[i + 1u32] == 34u8 {
+                    out.push(34u8);
+                    i = i + 2u32;
+                } else {
+                    out.push(b);
+                    i = i + 1u32;
+                }
+            }
+            return out.length;
+        }
         while i < stop {
-            if input[i] == 34u8 && i + 1u32 < stop && input[i + 1u32] == 34u8 {
-                out.push(34u8);
-                i = i + 2u32;
+            let hit = csv_rt_find_byte(input, i, stop, 34u32);
+            if hit == 4294967295u32 {
+                return csv_rt_append_slice(out, input, i, stop);
+            }
+            let _ = csv_rt_append_slice(out, input, i, hit + 1u32);
+            if hit + 1u32 < stop && input[hit + 1u32] == 34u8 {
+                i = hit + 2u32;
             } else {
-                out.push(input[i]);
-                i = i + 1u32;
+                i = hit + 1u32;
             }
         }
         return out.length;
     }
-    var i = start;
-    while i < end { out.push(input[i]); i = i + 1u32; }
-    out.length
+    if span <= 32u32 {
+        var i = start;
+        while i < end { out.push(input[i]); i = i + 1u32; }
+        return out.length;
+    }
+    csv_rt_append_slice(out, input, start, end)
 }
 
 // Writes one RFC 4180 CSV field to out, automatically quoting and escaping '"' when needed.
+// Single-pass scan + bulk slice append (no double-scanning of unquoted prefix).
 pub fn csv_write_field(field: Ref<Array<U8>>, delim: U8, out: Ref<Array<U8>>) -> U32 {
-    var needs_quote = false;
+    let len = field.length;
+    if len == 0u32 { return out.length; }
+    let max_sp = if delim > 34u8 { delim } else { 34u8 };
     var i = 0u32;
-    while i < field.length {
+    while i < len {
+        while i + 4u32 <= len && field[i] > max_sp && field[i + 1u32] > max_sp && field[i + 2u32] > max_sp && field[i + 3u32] > max_sp {
+            i = i + 4u32;
+        }
+        if i >= len { break; }
         let b = field[i];
         if b == delim || b == 34u8 || b == 10u8 || b == 13u8 {
-            needs_quote = true;
             break;
         }
         i = i + 1u32;
     }
-    if !needs_quote {
+    if i == len {
+        return csv_rt_append_slice(out, field, 0u32, len);
+    }
+    // Needs quoting: [0..i) is already verified free of '"' and special bytes.
+    out.push(34u8);
+    var seg = 0u32;
+    var scan = i;
+    if field[i] == 34u8 {
+        let _ = csv_rt_append_slice(out, field, 0u32, i + 1u32);
+        out.push(34u8);
+        seg = i + 1u32;
+        scan = seg;
+    } else {
+        scan = i + 1u32;
+    }
+    while scan < len {
+        let hit = csv_rt_find_byte(field, scan, len, 34u32);
+        if hit == 4294967295u32 { break; }
+        let _ = csv_rt_append_slice(out, field, seg, hit + 1u32);
+        out.push(34u8);
+        seg = hit + 1u32;
+        scan = seg;
+    }
+    if seg < len {
+        let _ = csv_rt_append_slice(out, field, seg, len);
+    }
+    out.push(34u8);
+    out.length
+}
+
+pub fn csv_write_field_str(field: String, delim: U8, out: Ref<Array<U8>>) -> U32 {
+    if field == null || field.len == 0u32 { return out.length; }
+    let len = field.len;
+    let max_sp = if delim > 34u8 { delim } else { 34u8 };
+    var first_special = len;
+    var i = 0u32;
+    while i < len {
+        let b = field[i];
+        if b <= max_sp && (b == delim || b == 34u8 || b == 10u8 || b == 13u8) {
+            first_special = i;
+            break;
+        }
+        i = i + 1u32;
+    }
+    if first_special == len {
+        if len <= 4294967231u32 - out.length {
+            let _ = csv_rt_reserve(out, out.length + len);
+        }
         i = 0u32;
-        while i < field.length { out.push(field[i]); i = i + 1u32; }
+        while i < len { out.push(field[i]); i = i + 1u32; }
         return out.length;
+    }
+    if len <= 4294967227u32 - out.length {
+        let _ = csv_rt_reserve(out, out.length + len + 4u32);
     }
     out.push(34u8);
     i = 0u32;
-    while i < field.length {
+    while i < first_special {
+        out.push(field[i]);
+        i = i + 1u32;
+    }
+    while i < len {
         let b = field[i];
         if b == 34u8 { out.push(34u8); }
         out.push(b);
@@ -144,13 +236,4 @@ pub fn csv_write_field(field: Ref<Array<U8>>, delim: U8, out: Ref<Array<U8>>) ->
     }
     out.push(34u8);
     out.length
-}
-
-pub fn csv_write_field_str(field: String, delim: U8, out: Ref<Array<U8>>) -> U32 {
-    let fb: Array<U8> = [];
-    if field != null {
-        var i = 0u32;
-        while i < field.len { fb.push(field[i]); i = i + 1u32; }
-    }
-    csv_write_field(&fb, delim, out)
 }

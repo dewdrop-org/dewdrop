@@ -15,16 +15,17 @@ independent of the checked Dew aggregate layout.
 | 128 | Eight 32-byte roots |
 | 512 | 256 scratch slots, each 32 bytes |
 | 8704 | 256 arena slots, each 32 bytes |
-| 16896 | 64 scratch buffers of 256 U32 words each |
-| 82432 | 192 scratch buffers of eight U32 words each |
-| 88576 | 256 arena buffers of 256 U32 words each |
+| 16896 | 64 scratch buffers of 1024 bytes each (64-byte aligned; 256 U32 words or 960 bytes + 64B zeroed slack) |
+| 82432 | 192 scratch buffers of 128 bytes each (64-byte aligned; 8 U32 words or 64 bytes + 64B zeroed slack) |
+| 107008 | 256 arena buffers of 256 U32 words each |
 
 A slot stores its U32 element/word length at offset 0, generation and flags at 4,
 live identity at 8, element/word capacity at 12, zero-extended storage address at
 16, and allocated extent in bytes at 24. The low 24 bits of the generation
 word hold the generation. Bit 29 (`SLOT_BYTES`, `0x2000_0000`) marks compact
-1-byte `Array<U8>` storage (inline capacity 1024 for scratch handles 0..63 and
-32 for 64..255; mapped capacity is the extent in bytes). Bit 30 records that it
+1-byte `Array<U8>` storage with a 64-byte aligned base and at least 64 bytes of
+zeroed slack past `len` (`[len .. storage_bytes) == 0`; inline capacity is 960
+for scratch handles 0..63 and 64 for 64..255; mapped capacity is `extent - 64`). Bit 30 records that it
 has been observed and bit 31 allows growth. The live identity is the complement
 of the high word of the public reference, or zero when the slot has no live
 reference. Scratch restoration clears the live identity before releasing memory.
@@ -34,7 +35,7 @@ capacity is the extent in words, saturated at the largest U32 length.
 A root stores its U64 address at offset 0 and U32 count, stride, capacity,
 committed bytes, and reserved bytes at offsets 8, 12, 16, 20, and 24.
 
-The owner context ends at byte 350720. Linux places per-class reusable scratch
+The owner context ends at byte 369152. Linux places per-class reusable scratch
 slab caches directly after that context. Standard Linux executables cache up to
 four slabs per class from 64 KiB through 8 MiB (counts at offset `+256`). Linux
 compiler hosts (`compiler_host == "true"`) use a 16 KiB minimum slab, 1.25×

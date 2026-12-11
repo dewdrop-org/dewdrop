@@ -10,7 +10,7 @@ import struct
 import subprocess
 import tempfile
 
-from checked_runtime import add_runtime_selection, runtime_compiler
+from checked_runtime import add_runtime_selection, demand_groups_for_symbols, runtime_compiler
 from codeview import CodeView
 from dwarf_elf import (DEBUG_INSPECT, DEBUG_OPTIMIZED, DebugElf, DebugRecords, materialize_dwarf, native_debug_flags,
                        object_debug_model, validate_debug_model)
@@ -420,9 +420,9 @@ def bench_objects(args, work, arch):
 
 
 def link_dew_linux(args, work, arch, artifact, providers, foreign_objects, *,
-                   tasks, host_tls=False, host_libc=False, link_dirs=(), link_libs=(), link_args=()):
+                   tasks, host_tls=False, host_libc=False, link_dirs=(), link_libs=(), link_args=(), demand_groups=None):
     uses_libc = host_libc or host_tls
-    objects = linux_objects(args, work, arch, tasks=tasks, host_tls=host_tls, host_libc=uses_libc)
+    objects = linux_objects(args, work, arch, tasks=tasks, host_tls=host_tls, host_libc=uses_libc, demand_groups=demand_groups)
     if args.fixture_host:
         objects.extend(assemble_linux(args.clang, arch, work, CALLBACK_HOST))
     if args.bench_entry:
@@ -558,9 +558,17 @@ def native_link(args, work):
             shutil.copy2(obj, output / obj.name)
         return
     if host == "linux":
+        demand_groups = demand_groups_for_symbols(
+            undef,
+            host_tls=uses_tls,
+            debugger_host=getattr(args, "debugger_host", False),
+            bench_entry=bool(args.bench_entry),
+            all_optional=bool(providers or foreign_objects or args.native_debug_inspect),
+        )
         link_dew_linux(args, work, arch, artifact, providers, foreign_objects,
                        tasks=bool(required_tasks), host_tls=uses_tls, host_libc=uses_libc,
-                       link_dirs=link_dirs, link_libs=tuple(link_libs), link_args=link_args)
+                       link_dirs=link_dirs, link_libs=tuple(link_libs), link_args=link_args,
+                       demand_groups=demand_groups)
     else:
         link_checked_desktop(args, work, arch, artifact, providers, foreign_objects,
                              translate=translate, verify_providers=verify_providers,

@@ -1,0 +1,302 @@
+// Step 5 compression tests: deferred-modulo Adler-32, slicing-by-8 CRC-32,
+// 9-bit table-driven inflate, bulk/RLE/doubling LZ77 copy, lazy-matching dynamic
+// Huffman deflate, multi-block streams, and RFC 1951/1950/1952 error handling.
+
+fn cperf_lcg_bytes(out: Ref<Array<U8>>, count: U32, seed: U64) -> Unit {
+    var s = seed;
+    var i = 0u32;
+    while i < count {
+        s = s * 6364136223846793005u64 + 1442695040888963407u64;
+        out.push(u8_from_u32_trunc(u32_high(s) & 255u32));
+        i = i + 1u32;
+    }
+}
+
+fn cperf_fill_logs(out: Ref<Array<U8>>, target_len: U32) -> Unit {
+    var i = 0u32;
+    while out.length < target_len {
+        let _ = bytes_append_string(out, "2026-12-10T20:38:04Z INFO worker=");
+        let _ = append_u32_decimal(out, i & 15u32);
+        let _ = bytes_append_string(out, " req_id=");
+        let _ = append_u32_decimal(out, 100000u32 + i);
+        let _ = bytes_append_string(out, " path=/api/v1/items/");
+        let _ = append_u32_decimal(out, (i * 7u32) & 255u32);
+        let _ = bytes_append_string(out, " status=200 latency_us=");
+        let _ = append_u32_decimal(out, 120u32 + ((i * 37u32) & 511u32));
+        out.push(10u8);
+        i = i + 1u32;
+    }
+    let _ = bytes_buf_truncate(out, target_len);
+}
+
+fn cperf_roundtrip_all(payload: Ref<Array<U8>>, max_out: U32) -> Unit {
+    let dc: Array<U8> = [];
+    let _ = deflate_compress(payload, &dc);
+    let dd: Array<U8> = [];
+    assert(deflate_decompress(&dc, &dd, max_out));
+    assert(bytes_buf_equal(payload, &dd));
+
+    let zc: Array<U8> = [];
+    let _ = zlib_compress(payload, &zc);
+    let zd: Array<U8> = [];
+    assert(zlib_decompress(&zc, &zd, max_out));
+    assert(bytes_buf_equal(payload, &zd));
+
+    let gc: Array<U8> = [];
+    let _ = gzip_compress(payload, &gc);
+    let gd: Array<U8> = [];
+    assert(gzip_decompress(&gc, &gd, max_out));
+    assert(bytes_buf_equal(payload, &gd));
+}
+
+test "adler32 NMAX=5552 deferred modulo boundaries, 0xFF overflow stress, and incremental update" {
+    let empty: Array<U8> = [];
+    assert(adler32(&empty) == 0x00000001u32);
+
+    let ff1: Array<U8> = [255u8];
+    assert(adler32(&ff1) == 0x01000100u32);
+
+    let ff15: Array<U8> = [];
+    var i = 0u32;
+    while i < 15u32 { ff15.push(255u8); i = i + 1u32; }
+    assert(adler32(&ff15) == 0x77970ef2u32);
+    ff15.push(255u8);
+    assert(adler32(&ff15) == 0x87880ff1u32);
+    ff15.push(255u8);
+    assert(adler32(&ff15) == 0x987810f0u32);
+
+    // Exact NMAX = 5552 boundary and multi-chunk 0xFF worst-case overflow test.
+    let buf: Array<U8> = [];
+    while buf.length < 5551u32 { buf.push(255u8); }
+    assert(adler32(&buf) == 0x56039a8du32);
+    buf.push(255u8); // 5552
+    assert(adler32(&buf) == 0xf18f9b8cu32);
+    buf.push(255u8); // 5553
+    assert(adler32(&buf) == 0x8e299c8bu32);
+    while buf.length < 11104u32 { buf.push(255u8); }
+    assert(adler32(&buf) == 0xff6f3726u32);
+    while buf.length < 16656u32 { buf.push(255u8); }
+    assert(adler32(&buf) == 0x29a0d2b1u32);
+
+    // Incremental adler32_update must match single-pass adler32.
+    let part1: Array<U8> = [];
+    let part2: Array<U8> = [];
+    cperf_lcg_bytes(&part1, 6000u32, 111u64);
+    cperf_lcg_bytes(&part2, 6000u32, 222u64);
+    let combined: Array<U8> = [];
+    let _ = bytes_append_buf(&combined, &part1);
+    let _ = bytes_append_buf(&combined, &part2);
+    let inc = adler32_update(adler32(&part1), &part2);
+    assert(inc == adler32(&combined));
+}
+
+test "compress empty, tiny (1B/2B/3B), RLE, overlapping dist<len, and exact 32KiB distance" {
+    let empty: Array<U8> = [];
+    cperf_roundtrip_all(&empty, 64u32);
+
+    let b1: Array<U8> = [65u8];
+    cperf_roundtrip_all(&b1, 64u32);
+
+    let b2: Array<U8> = [65u8, 66u8];
+    cperf_roundtrip_all(&b2, 64u32);
+
+    let b3: Array<U8> = [65u8, 66u8, 67u8];
+    cperf_roundtrip_all(&b3, 64u32);
+
+    // Highly repetitive RLE (dist == 1 fast fill path in inflate).
+    let rle: Array<U8> = [];
+    var i = 0u32;
+    while i < 16384u32 { rle.push(88u8); i = i + 1u32; }
+    let rle_c: Array<U8> = [];
+    let _ = deflate_compress(&rle, &rle_c);
+    assert(rle_c.length < 128u32);
+    let rle_d: Array<U8> = [];
+    assert(deflate_decompress(&rle_c, &rle_d, 32768u32));
+    assert(bytes_buf_equal(&rle, &rle_d));
+
+    // Overlapping periods (dist == 2, 3, 7 doubling copy path in inflate).
+    let p2: Array<U8> = [];
+    i = 0u32;
+    while i < 2000u32 { p2.push(65u8); p2.push(66u8); i = i + 1u32; }
+    cperf_roundtrip_all(&p2, 8192u32);
+
+    let p7: Array<U8> = [];
+    i = 0u32;
+    while i < 1000u32 {
+        let _ = bytes_append_string(&p7, "1234567");
+        i = i + 1u32;
+    }
+    cperf_roundtrip_all(&p7, 16384u32);
+
+    // Exact dist == 32768 self-cycle guard check.
+    let d32k: Array<U8> = [];
+    let _ = bytes_append_string(&d32k, "MATCH_AT_32768!!");
+    cperf_lcg_bytes(&d32k, 32752u32, 99991u64);
+    let _ = bytes_append_string(&d32k, "MATCH_AT_32768!!");
+    assert(d32k.length == 32784u32);
+    cperf_roundtrip_all(&d32k, 65536u32);
+}
+
+test "compress 64KiB logs uses dynamic Huffman (<7KiB) and incompressible uses stored blocks" {
+    // 64 KiB structured logs: must emit BTYPE=2 (Dynamic Huffman) and compress below 7000 B.
+    let logs: Array<U8> = [];
+    cperf_fill_logs(&logs, 65536u32);
+    let comp: Array<U8> = [];
+    let _ = deflate_compress(&logs, &comp);
+    let btype = (u32_from_u8(comp[0u32]) >> 1u32) & 3u32;
+    assert(btype == 2u32);
+    assert(comp.length < 7000u32);
+
+    let dec: Array<U8> = [];
+    assert(deflate_decompress(&comp, &dec, 131072u32));
+    assert(bytes_buf_equal(&logs, &dec));
+    cperf_roundtrip_all(&logs, 131072u32);
+
+    // Incompressible random data: must emit BTYPE=0 (Stored block).
+    let rnd: Array<U8> = [];
+    cperf_lcg_bytes(&rnd, 4096u32, 0x123456789abcdef0u64);
+    let rcomp: Array<U8> = [];
+    let _ = deflate_compress(&rnd, &rcomp);
+    let rbtype = (u32_from_u8(rcomp[0u32]) >> 1u32) & 3u32;
+    assert(rbtype == 0u32);
+    assert(rcomp.length == 4096u32 + 5u32);
+    cperf_roundtrip_all(&rnd, 8192u32);
+
+    // Multi-block > 65535 B incompressible + mixed multi-block > 80 KiB.
+    let rnd_big: Array<U8> = [];
+    cperf_lcg_bytes(&rnd_big, 70000u32, 0xfedcba9876543210u64);
+    cperf_roundtrip_all(&rnd_big, 131072u32);
+
+    let mixed: Array<U8> = [];
+    var k = 0u32;
+    while k < 3u32 {
+        cperf_fill_logs(&mixed, mixed.length + 12000u32);
+        cperf_lcg_bytes(&mixed, 12000u32, 700u64 + u32_pair(k, 0u32));
+        var r = 0u32;
+        while r < 4000u32 { mixed.push(90u8); r = r + 1u32; }
+        k = k + 1u32;
+    }
+    assert(mixed.length > 80000u32);
+    cperf_roundtrip_all(&mixed, 131072u32);
+}
+
+test "compress Kraft length-limiting stress (deep natural Huffman tree) and C-zlib subtable interop" {
+    // Skewed frequencies to exercise >15-bit Huffman clamping & 10..15-bit decode subtables.
+    let skew: Array<U8> = [];
+    var cnt = 1u32;
+    var sym = 0u32;
+    while sym < 20u32 {
+        let take = if cnt > 2000u32 { 2000u32 } else { cnt };
+        var j = 0u32;
+        while j < take {
+            skew.push(u8_from_u32_trunc(sym));
+            if j % 3u32 == 0u32 {
+                skew.push(u8_from_u32_trunc(200u32 + ((sym * 31u32 + j) % 50u32)));
+            }
+            j = j + 1u32;
+        }
+        cnt = cnt + (cnt >> 1u32) + 1u32;
+        sym = sym + 1u32;
+    }
+    cperf_roundtrip_all(&skew, 65536u32);
+
+    // Real Python C-zlib Z_HUFFMAN_ONLY dynamic block with 10..15-bit secondary subtable codes.
+    let sub_hex: Array<U8> = [];
+    let _ = bytes_append_string(&sub_hex, "05c1856118410c04c0964c31c6fc4762edf6df8b676e6eefee1ffe3d3e3dbfbcbefd7ffff8fcfafef9bdaeeb1a638c31e69c73ce39d75a6badb5d6da7befbdf7de7bef73ce39e79c73ce394744444444444444445555555555555555d5ccccccccccccccccccccdddddddddddddddddddd3d222222222222222222222222333333333333333333333333b3aaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbb1b000000000000000000000080244992244992244992244992fc03");
+    let sub_bin: Array<U8> = [];
+    assert(hex_decode(&sub_hex, &sub_bin));
+    let sub_out: Array<U8> = [];
+    assert(deflate_decompress(&sub_bin, &sub_out, 4096u32));
+    assert(sub_out.length == 324u32);
+    assert(adler32(&sub_out) == 0xe95460cfu32);
+
+    // Real Python gzip vector with FEXTRA + FNAME + FCOMMENT + FHCRC header flags.
+    let gzf_hex: Array<U8> = [];
+    let _ = bytes_append_string(&gzf_hex, "1f8b081e0000000000ff040044455721746573742e747874006f6b00560873492d4f29ca2f5048afca2c50c8484d4c492d5248cb494c2f56c8cc2b4905c92467a426672b0200de7a266228000000");
+    let gzf_bin: Array<U8> = [];
+    assert(hex_decode(&gzf_hex, &gzf_bin));
+    let gzf_out: Array<U8> = [];
+    assert(gzip_decompress(&gzf_bin, &gzf_out, 1024u32));
+    assert(bytes_buf_eq_str(&gzf_out, "Dewdrop gzip header flags interop check!"));
+}
+
+test "compress RFC 1951/1950/1952 error rejection and rollback invariants" {
+    let guard_buf: Array<U8> = [42u8, 99u8];
+
+    // 1. Invalid BTYPE = 3 (bits: bfinal=1, btype=11 -> 0x07).
+    let bad_btype: Array<U8> = [0x07u8, 0x00u8];
+    assert(!deflate_decompress(&bad_btype, &guard_buf, 1024u32));
+    assert(guard_buf.length == 2u32 && guard_buf[0u32] == 42u8 && guard_buf[1u32] == 99u8);
+
+    // 2. Stored block with bad NLEN (~LEN mismatch).
+    let bad_stored: Array<U8> = [0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 65u8, 66u8, 67u8];
+    assert(!deflate_decompress(&bad_stored, &guard_buf, 1024u32));
+    assert(guard_buf.length == 2u32);
+
+    // 3. OOB backreference: fixed block with immediate length=3 (0000001 -> rev 0x40 at bit 3 -> 0x0203),
+    //    dist=1 (00000) must reject even though guard_buf already has 2 pre-existing bytes!
+    let oob_backref: Array<U8> = [0x03u8, 0x02u8, 0x00u8];
+    assert(!deflate_decompress(&oob_backref, &guard_buf, 1024u32));
+    assert(guard_buf.length == 2u32 && guard_buf[0u32] == 42u8 && guard_buf[1u32] == 99u8);
+
+    // 4. Truncated dynamic stream rejected with rollback.
+    let logs: Array<U8> = [];
+    cperf_fill_logs(&logs, 2048u32);
+    let comp: Array<U8> = [];
+    let _ = deflate_compress(&logs, &comp);
+    let trunc: Array<U8> = [];
+    let _ = bytes_slice_append(&trunc, &comp, 0u32, comp.length - 1u32);
+    assert(!deflate_decompress(&trunc, &guard_buf, 8192u32));
+    assert(guard_buf.length == 2u32);
+
+    // 5. Corrupted gzip CRC-32 & ISIZE rejected with rollback.
+    let gz: Array<U8> = [];
+    let _ = gzip_compress(&logs, &gz);
+    gz[gz.length - 5u32] = gz[gz.length - 5u32] ^ 0x80u8;
+    assert(!gzip_decompress(&gz, &guard_buf, 8192u32));
+    assert(guard_buf.length == 2u32);
+    gz[gz.length - 5u32] = gz[gz.length - 5u32] ^ 0x80u8;
+    gz[gz.length - 1u32] = gz[gz.length - 1u32] ^ 0x01u8;
+    assert(!gzip_decompress(&gz, &guard_buf, 8192u32));
+    assert(guard_buf.length == 2u32);
+
+    // 6. Corrupted gzip FHCRC (flg & 2, 1-bit flip in header CRC16) rejected with rollback.
+    let gzf_hex: Array<U8> = [];
+    let _ = bytes_append_string(&gzf_hex, "1f8b081e0000000000ff040044455721746573742e747874006f6b00560873492d4f29ca2f5048afca2c50c8484d4c492d5248cb494c2f56c8cc2b4905c92467a426672b0200de7a266228000000");
+    let gzf_bad: Array<U8> = [];
+    assert(hex_decode(&gzf_hex, &gzf_bad));
+    // Bytes 28..29 hold the 16-bit FHCRC (0x56, 0x08). Flip 1 bit in low byte, then high byte.
+    gzf_bad[28u32] = gzf_bad[28u32] ^ 0x01u8;
+    assert(!gzip_decompress(&gzf_bad, &guard_buf, 1024u32));
+    assert(guard_buf.length == 2u32 && guard_buf[0u32] == 42u8 && guard_buf[1u32] == 99u8);
+    gzf_bad[28u32] = gzf_bad[28u32] ^ 0x01u8;
+    gzf_bad[29u32] = gzf_bad[29u32] ^ 0x01u8;
+    assert(!gzip_decompress(&gzf_bad, &guard_buf, 1024u32));
+    assert(guard_buf.length == 2u32 && guard_buf[0u32] == 42u8 && guard_buf[1u32] == 99u8);
+
+    // 7. Trailing byte after zlib/gzip DEFLATE stream (before trailer) rejected with out rollback.
+    let zc: Array<U8> = [];
+    let _ = zlib_compress(&logs, &zc);
+    let zc_trail: Array<U8> = [];
+    let _ = bytes_slice_append(&zc_trail, &zc, 0u32, zc.length - 4u32);
+    zc_trail.push(0x00u8);
+    let _ = bytes_slice_append(&zc_trail, &zc, zc.length - 4u32, zc.length);
+    assert(!zlib_decompress(&zc_trail, &guard_buf, 8192u32));
+    assert(guard_buf.length == 2u32 && guard_buf[0u32] == 42u8 && guard_buf[1u32] == 99u8);
+
+    let gz_ok: Array<U8> = [];
+    let _ = gzip_compress(&logs, &gz_ok);
+    let gz_trail: Array<U8> = [];
+    let _ = bytes_slice_append(&gz_trail, &gz_ok, 0u32, gz_ok.length - 8u32);
+    gz_trail.push(0x00u8);
+    let _ = bytes_slice_append(&gz_trail, &gz_ok, gz_ok.length - 8u32, gz_ok.length);
+    assert(!gzip_decompress(&gz_trail, &guard_buf, 8192u32));
+    assert(guard_buf.length == 2u32 && guard_buf[0u32] == 42u8 && guard_buf[1u32] == 99u8);
+
+    // 8. Zip-bomb max_out cap rejected cleanly with rollback.
+    assert(!zlib_decompress(&zc, &guard_buf, 512u32));
+    assert(guard_buf.length == 2u32 && guard_buf[0u32] == 42u8 && guard_buf[1u32] == 99u8);
+    // And succeeds with sufficient cap, preserving pre-existing guard_buf prefix!
+    assert(zlib_decompress(&zc, &guard_buf, 4096u32));
+    assert(guard_buf.length == 2u32 + logs.length && guard_buf[0u32] == 42u8 && guard_buf[1u32] == 99u8);
+}

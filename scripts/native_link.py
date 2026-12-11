@@ -36,10 +36,10 @@ def assemble_linux(clang, target, work, sources, *, flags=()):
     return objects
 
 
-def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=False):
+def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=False, demand_groups=None):
     rt_target = getattr(args, "runtime_target", None) or target
     uses_libc = host_libc or host_tls
-    runtime = compile_checked(args, work, rt_target, "linux", host_tls=host_tls, host_libc=uses_libc, tasks=tasks)
+    runtime = compile_checked(args, work, rt_target, "linux", host_tls=host_tls, host_libc=uses_libc, tasks=tasks, demand_groups=demand_groups)
     inspect = getattr(args, "native_debug_inspect", False)
     if getattr(args, "native_debug_info", "none") != "none":
         output = work / "runtime-debug.o"
@@ -49,8 +49,16 @@ def linux_objects(args, work, target, *, tasks=False, host_tls=False, host_libc=
                "runtime/checked/native_entry.S", "runtime/foundation/linux_syscalls.S",
                native_storage(work, "linux", compiler_host=args.compiler_host, tasks=tasks, inspect=inspect)]
     if not args.compiler_host:
-        sources.extend(("runtime/checked/stdlib_io_linux.S", "runtime/checked/stdlib_proc_linux.S",
-                        "runtime/checked/net_linux.S"))
+        if demand_groups is None:
+            sources.extend(("runtime/checked/stdlib_io_linux.S", "runtime/checked/stdlib_proc_linux.S",
+                            "runtime/checked/net_linux.S"))
+        else:
+            if "io_files" in demand_groups:
+                sources.append("runtime/checked/stdlib_io_linux.S")
+            if "proc" in demand_groups:
+                sources.append("runtime/checked/stdlib_proc_linux.S")
+            if "fs_net_streams_tls" in demand_groups:
+                sources.append("runtime/checked/net_linux.S")
     if uses_libc:
         sources.append("runtime/linux/host_libc_main.c")
     if args.compiler_host:

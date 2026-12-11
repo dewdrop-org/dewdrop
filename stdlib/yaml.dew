@@ -1,0 +1,2241 @@
+// Pure-Dew SWAR/bulk-accelerated YAML 1.2 parser, zero-rescan navigator, and writer.
+// Non-AST flat node table: 4-word header + 6 U32 words per node, referencing caller's src buffer.
+// Standalone module; works on all native and WebAssembly targets.
+
+extern "rt" {
+    fn yaml_rt_truncate_u32(buf: Ref<Array<U32>>, new_len: U32) -> U32 = "ds_bytes_truncate"
+    fn yaml_rt_reserve_u32(buf: Ref<Array<U32>>, capacity: U32) -> Bool = "ds_bytes_reserve"
+    fn yaml_rt_truncate_u8(buf: Ref<Array<U8>>, new_len: U32) -> U32 = "ds_bytes_truncate"
+    fn yaml_rt_reserve_u8(buf: Ref<Array<U8>>, capacity: U32) -> Bool = "ds_bytes_reserve"
+    fn yaml_rt_equal(a: Ref<Array<U8>>, a_off: U32, b: Ref<Array<U8>>, b_off: U32, len: U32) -> Bool = "ds_bytes_equal"
+    fn yaml_rt_find_byte(buf: Ref<Array<U8>>, start: U32, end: U32, needle: U32) -> U32 = "ds_bytes_find_byte"
+    fn yaml_rt_append_slice(dst: Ref<Array<U8>>, src: Ref<Array<U8>>, start: U32, end: U32) -> U32 = "ds_bytes_append_slice"
+    fn yaml_rt_fill(dst: Ref<Array<U8>>, byte: U32, count: U32) -> U32 = "ds_bytes_fill"
+    fn yaml_rt_utf8_valid(buf: Ref<Array<U8>>) -> Bool = "ds_utf8_valid"
+}
+
+type YamlDoc = Array<U32>;
+
+pub const YAML_NONE: U32 = 4294967295u32;
+pub const YAML_NULL: U32 = 0u32;
+pub const YAML_BOOL: U32 = 1u32;
+pub const YAML_INT: U32 = 2u32;
+pub const YAML_FLOAT: U32 = 3u32;
+pub const YAML_STR: U32 = 4u32;
+pub const YAML_SEQ: U32 = 5u32;
+pub const YAML_MAP: U32 = 6u32;
+
+pub const YAML_OK: U32 = 0u32;
+pub const YAML_ERR_SYNTAX: U32 = 1u32;
+pub const YAML_ERR_INDENT: U32 = 2u32;
+pub const YAML_ERR_UNTERM_QUOTE: U32 = 3u32;
+pub const YAML_ERR_UNTERM_FLOW: U32 = 4u32;
+pub const YAML_ERR_ESCAPE: U32 = 5u32;
+pub const YAML_ERR_DEPTH: U32 = 6u32;
+pub const YAML_ERR_DUPLICATE_KEY: U32 = 7u32;
+
+// Header layout in YamlDoc: [error_code, error_pos, node_count, root_id]
+// Node layout (6 U32s per node at 4 + id * 6):
+//   +0: kind_flags (bits 0..7 kind, 8..10 style, 11 escaped, 12..13 chomp, 16..27 block_indent)
+//   +1: start (scalar) / child_count (map pairs or seq items)
+//   +2: end (scalar) / last_child (container)
+//   +3: parent
+//   +4: first_child
+//   +5: next_sibling
+const YAML_HDR_WORDS: U32 = 4u32;
+const YAML_NODE_WORDS: U32 = 6u32;
+
+const YAML_STYLE_PLAIN: U32 = 0u32;
+const YAML_STYLE_SQUOTE: U32 = 1u32;
+const YAML_STYLE_DQUOTE: U32 = 2u32;
+const YAML_STYLE_LITERAL: U32 = 3u32;
+const YAML_STYLE_FOLDED: U32 = 4u32;
+
+const YAML_FLAG_ESCAPED: U32 = 2048u32; // 1 << 11
+
+const YAML_CHOMP_CLIP: U32 = 0u32;
+const YAML_CHOMP_STRIP: U32 = 1u32;
+const YAML_CHOMP_KEEP: U32 = 2u32;
+
+const YAML_FRAME_MAP: U32 = 1u32;
+const YAML_FRAME_SEQ: U32 = 2u32;
+
+const YAML_FLOW_SEQ: U32 = 1u32;
+const YAML_FLOW_MAP: U32 = 2u32;
+
+const YAML_MAX_DEPTH: U32 = 128u32;
+
+pub fn yaml_doc_new() -> YamlDoc {
+    let d: Array<U32> = [];
+    d
+}
+
+pub fn yaml_root() -> U32 { 0u32 }
+
+pub fn yaml_error_code(doc: Ref<YamlDoc>) -> U32 {
+    if doc.length < YAML_HDR_WORDS { return YAML_ERR_SYNTAX; }
+    doc[0u32]
+}
+
+pub fn yaml_error_pos(doc: Ref<YamlDoc>) -> U32 {
+    if doc.length < YAML_HDR_WORDS { return 0u32; }
+    doc[1u32]
+}
+
+pub fn yaml_node_count(doc: Ref<YamlDoc>) -> U32 {
+    if doc.length < YAML_HDR_WORDS { return 0u32; }
+    doc[2u32]
+}
+
+fn yaml_set_err(doc: Ref<YamlDoc>, code: U32, pos: U32) -> Bool {
+    if doc.length >= YAML_HDR_WORDS {
+        doc[0u32] = code;
+        doc[1u32] = pos;
+        doc[3u32] = YAML_NONE;
+    }
+    false
+}
+
+fn yaml_pack_flags(kind: U32, style: U32, escaped: Bool, chomp: U32, bindent: U32) -> U32 {
+    let esc_bit = if escaped { YAML_FLAG_ESCAPED } else { 0u32 };
+    let ind_clamped = if bindent > 4095u32 { 4095u32 } else { bindent };
+    (kind & 255u32) | ((style & 7u32) << 8u32) | esc_bit | ((chomp & 3u32) << 12u32) | (ind_clamped << 16u32)
+}
+
+fn yaml_add_node(doc: Ref<YamlDoc>, kind_flags: U32, f1: U32, f2: U32) -> U32 {
+    let id = doc[2u32];
+    doc[2u32] = id + 1u32;
+    doc.push(kind_flags);
+    doc.push(f1);
+    doc.push(f2);
+    doc.push(YAML_NONE);
+    doc.push(YAML_NONE);
+    doc.push(YAML_NONE);
+    id
+}
+
+fn yaml_add_container(doc: Ref<YamlDoc>, kind: U32) -> U32 {
+    yaml_add_node(doc, kind, 0u32, YAML_NONE)
+}
+
+fn yaml_attach(doc: Ref<YamlDoc>, parent_id: U32, child_id: U32, inc_count: Bool) -> Unit {
+    let cbase = YAML_HDR_WORDS + child_id * YAML_NODE_WORDS;
+    doc[cbase + 3u32] = parent_id;
+    if parent_id == YAML_NONE {
+        doc[3u32] = child_id;
+        return;
+    }
+    let pbase = YAML_HDR_WORDS + parent_id * YAML_NODE_WORDS;
+    let last = doc[pbase + 2u32];
+    if last == YAML_NONE {
+        doc[pbase + 4u32] = child_id;
+    } else {
+        let lbase = YAML_HDR_WORDS + last * YAML_NODE_WORDS;
+        doc[lbase + 5u32] = child_id;
+    }
+    doc[pbase + 2u32] = child_id;
+    if inc_count {
+        doc[pbase + 1u32] = doc[pbase + 1u32] + 1u32;
+    }
+}
+
+fn yaml_is_eol(b: U8) -> Bool { b == 10u8 || b == 13u8 }
+fn yaml_is_hspace(b: U8) -> Bool { b == 32u8 || b == 9u8 }
+fn yaml_is_ws_or_eol(b: U8) -> Bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+fn yaml_is_flow_indicator(b: U8) -> Bool {
+    b == 44u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+}
+
+fn yaml_find_eol(src: Ref<Array<U8>>, start: U32, len: U32) -> U32 {
+    let lf = yaml_rt_find_byte(src, start, len, 10u32);
+    let lim = if lf == YAML_NONE { len } else { lf };
+    let cr = yaml_rt_find_byte(src, start, lim, 13u32);
+    if cr == YAML_NONE { return lim; }
+    if cr + 1u32 < len && src[cr + 1u32] == 10u8 { return cr + 1u32; }
+    cr
+}
+
+fn yaml_line_content_end(src: Ref<Array<U8>>, line_start: U32, line_eol: U32, limit: U32) -> U32 {
+    if line_eol > line_start && line_eol < limit && src[line_eol] == 10u8 && src[line_eol - 1u32] == 13u8 {
+        return line_eol - 1u32;
+    }
+    line_eol
+}
+
+fn yaml_slice_eq_lit(src: Ref<Array<U8>>, s: U32, e: U32, lit: String) -> Bool {
+    if e < s || e - s != lit.len { return false; }
+    var i = 0u32;
+    while i < lit.len {
+        if src[s + i] != lit[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn yaml_hex_val(b: U8) -> U32 {
+    if b >= 48u8 && b <= 57u8 { u32_from_u8(b - 48u8) }
+    else if b >= 97u8 && b <= 102u8 { u32_from_u8(b - 87u8) }
+    else if b >= 65u8 && b <= 70u8 { u32_from_u8(b - 55u8) }
+    else { 16u32 }
+}
+
+fn yaml_push_utf8(out: Ref<Array<U8>>, cp: U32) -> Bool {
+    if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return false; }
+    if cp < 0x80u32 {
+        out.push(u8_from_u32_trunc(cp));
+    } else if cp < 0x800u32 {
+        out.push(u8_from_u32_trunc(0xc0u32 | (cp >> 6u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3fu32)));
+    } else if cp < 0x10000u32 {
+        out.push(u8_from_u32_trunc(0xe0u32 | (cp >> 12u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 6u32) & 0x3fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3fu32)));
+    } else {
+        out.push(u8_from_u32_trunc(0xf0u32 | (cp >> 18u32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 12u32) & 0x3fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | ((cp >> 6u32) & 0x3fu32)));
+        out.push(u8_from_u32_trunc(0x80u32 | (cp & 0x3fu32)));
+    }
+    true
+}
+
+// ============================================================================
+// YAML 1.2 Core Schema scalar classification & numeric parsing
+// ============================================================================
+
+fn yaml_parse_i64_raw(src: Ref<Array<U8>>, start: U32, end: U32) -> Option<I64> {
+    if start >= end || end > src.length { return Option::None; }
+    let n = end - start;
+    if n >= 3u32 && src[start] == 48u8 && src[start + 1u32] == 120u8 { // 0x hex
+        var i = start + 2u32;
+        var val = 0u64;
+        while i < end {
+            let d = yaml_hex_val(src[i]);
+            if d == 16u32 || val > 576460752303423487u64 { return Option::None; }
+            val = (val << 4u64) | u64_from_u32(d);
+            i = i + 1u32;
+        }
+        return Option::Some(reinterpret::<I64>(val));
+    }
+    if n >= 3u32 && src[start] == 48u8 && src[start + 1u32] == 111u8 { // 0o octal
+        var i = start + 2u32;
+        var val = 0u64;
+        while i < end {
+            let b = src[i];
+            if b < 48u8 || b > 55u8 { return Option::None; }
+            let d = u64_from_u32(u32_from_u8(b - 48u8));
+            if val > 1152921504606846975u64 { return Option::None; }
+            val = (val << 3u64) | d;
+            i = i + 1u32;
+        }
+        return Option::Some(reinterpret::<I64>(val));
+    }
+    var i = start;
+    var neg = false;
+    if src[i] == 45u8 { neg = true; i = i + 1u32; }
+    else if src[i] == 43u8 { i = i + 1u32; }
+    if i >= end { return Option::None; }
+    var val = 0i64;
+    while i < end {
+        let b = src[i];
+        if b < 48u8 || b > 57u8 { return Option::None; }
+        let d = reinterpret::<I64>(u64_from_u32(u32_from_u8(b - 48u8)));
+        if neg {
+            if val < (-9223372036854775808i64 + d) / 10i64 { return Option::None; }
+            val = val * 10i64 - d;
+        } else {
+            if val > (9223372036854775807i64 - d) / 10i64 { return Option::None; }
+            val = val * 10i64 + d;
+        }
+        i = i + 1u32;
+    }
+    Option::Some(val)
+}
+
+fn yaml_f64_from_u32(n: U32) -> F64 {
+    reinterpret::<F64>(0x4330000000000000u64 | u64_from_u32(n)) - 4503599627370496.0
+}
+
+fn yaml_f64_from_u64(n: U64) -> F64 {
+    yaml_f64_from_u32(u32_high(n)) * 4294967296.0 + yaml_f64_from_u32(u32_low(n))
+}
+
+fn yaml_pow10_f64(exp: I32) -> F64 {
+    let e = if exp < 0 { 0 - exp } else { exp };
+    if e >= 309 { return reinterpret::<F64>(0x7ff0000000000000u64); }
+    var acc = 1.0;
+    if (e & 1) != 0 { acc = acc * 10.0; }
+    if (e & 2) != 0 { acc = acc * 1e2; }
+    if (e & 4) != 0 { acc = acc * 1e4; }
+    if (e & 8) != 0 { acc = acc * 1e8; }
+    if (e & 16) != 0 { acc = acc * 1e16; }
+    if (e & 32) != 0 { acc = acc * 1e32; }
+    if (e & 64) != 0 { acc = acc * 1e64; }
+    if (e & 128) != 0 { acc = acc * 1e128; }
+    if (e & 256) != 0 { acc = acc * 1e256; }
+    acc
+}
+
+fn yaml_parse_f64_raw(src: Ref<Array<U8>>, start: U32, end: U32, require_float_syntax: Bool) -> Option<F64> {
+    if start >= end || end > src.length { return Option::None; }
+    var i = start;
+    var neg = false;
+    if src[i] == 45u8 { neg = true; i = i + 1u32; }
+    else if src[i] == 43u8 { i = i + 1u32; }
+    if i >= end { return Option::None; }
+
+    if yaml_slice_eq_lit(src, i, end, ".inf") || yaml_slice_eq_lit(src, i, end, ".Inf") || yaml_slice_eq_lit(src, i, end, ".INF") {
+        let bits = if neg { 0xfff0000000000000u64 } else { 0x7ff0000000000000u64 };
+        return Option::Some(reinterpret::<F64>(bits));
+    }
+    if !neg && src[start] != 43u8 {
+        if yaml_slice_eq_lit(src, i, end, ".nan") || yaml_slice_eq_lit(src, i, end, ".NaN") || yaml_slice_eq_lit(src, i, end, ".NAN") {
+            return Option::Some(reinterpret::<F64>(0x7ff8000000000000u64));
+        }
+    }
+
+    var mant = 0u64;
+    var sig = 0u32;
+    var any_digits = false;
+    var has_dot_or_exp = false;
+    var exp10 = 0i32;
+
+    while i < end && src[i] >= 48u8 && src[i] <= 57u8 {
+        any_digits = true;
+        let d = u32_from_u8(src[i] - 48u8);
+        if sig == 0u32 && d == 0u32 {
+            // skip leading zero
+        } else if sig < 19u32 {
+            mant = mant * 10u64 + u64_from_u32(d);
+            sig = sig + 1u32;
+        } else {
+            exp10 = exp10 + 1;
+        }
+        i = i + 1u32;
+    }
+    if i < end && src[i] == 46u8 {
+        has_dot_or_exp = true;
+        i = i + 1u32;
+        while i < end && src[i] >= 48u8 && src[i] <= 57u8 {
+            any_digits = true;
+            let d = u32_from_u8(src[i] - 48u8);
+            if sig == 0u32 && d == 0u32 {
+                exp10 = exp10 - 1;
+            } else if sig < 19u32 {
+                mant = mant * 10u64 + u64_from_u32(d);
+                sig = sig + 1u32;
+                exp10 = exp10 - 1;
+            }
+            i = i + 1u32;
+        }
+    }
+    if !any_digits { return Option::None; }
+    if i < end && (src[i] == 101u8 || src[i] == 69u8) {
+        has_dot_or_exp = true;
+        i = i + 1u32;
+        if i >= end { return Option::None; }
+        var exp_neg = false;
+        if src[i] == 45u8 { exp_neg = true; i = i + 1u32; }
+        else if src[i] == 43u8 { i = i + 1u32; }
+        if i >= end || src[i] < 48u8 || src[i] > 57u8 { return Option::None; }
+        var ev = 0i32;
+        while i < end && src[i] >= 48u8 && src[i] <= 57u8 {
+            if ev < 10000 {
+                ev = ev * 10 + reinterpret::<I32>(u32_from_u8(src[i] - 48u8));
+            }
+            i = i + 1u32;
+        }
+        exp10 = if exp_neg { exp10 - ev } else { exp10 + ev };
+    }
+    if i != end { return Option::None; }
+    if require_float_syntax && !has_dot_or_exp { return Option::None; }
+
+    var res = yaml_f64_from_u64(mant);
+    if mant != 0u64 {
+        let sig_i = reinterpret::<I32>(sig);
+        if exp10 > 308 {
+            res = reinterpret::<F64>(0x7ff0000000000000u64);
+        } else if exp10 + sig_i < -325 {
+            res = 0.0;
+        } else if exp10 > 0 {
+            res = res * yaml_pow10_f64(exp10);
+        } else if exp10 < 0 {
+            let neg_e = 0 - exp10;
+            if neg_e > 300 {
+                res = res / yaml_pow10_f64(300) / yaml_pow10_f64(neg_e - 300);
+            } else {
+                res = res / yaml_pow10_f64(neg_e);
+            }
+        }
+    }
+    if neg { res = reinterpret::<F64>(reinterpret::<U64>(res) | 0x8000000000000000u64); }
+    Option::Some(res)
+}
+
+fn yaml_classify_plain(src: Ref<Array<U8>>, s: U32, e: U32) -> U32 {
+    if s >= e { return YAML_NULL; }
+    let n = e - s;
+    let b0 = src[s];
+    // Fast null check: ~, null, Null, NULL
+    if n == 1u32 && b0 == 126u8 { return YAML_NULL; }
+    if n == 4u32 {
+        if (b0 == 110u8 || b0 == 78u8) && (yaml_slice_eq_lit(src, s, e, "null") || yaml_slice_eq_lit(src, s, e, "Null") || yaml_slice_eq_lit(src, s, e, "NULL")) {
+            return YAML_NULL;
+        }
+        if (b0 == 116u8 || b0 == 84u8) && (yaml_slice_eq_lit(src, s, e, "true") || yaml_slice_eq_lit(src, s, e, "True") || yaml_slice_eq_lit(src, s, e, "TRUE")) {
+            return YAML_BOOL;
+        }
+        if b0 == 46u8 && (yaml_slice_eq_lit(src, s, e, ".inf") || yaml_slice_eq_lit(src, s, e, ".Inf") || yaml_slice_eq_lit(src, s, e, ".INF") || yaml_slice_eq_lit(src, s, e, ".nan") || yaml_slice_eq_lit(src, s, e, ".NaN") || yaml_slice_eq_lit(src, s, e, ".NAN")) {
+            return YAML_FLOAT;
+        }
+    }
+    if n == 5u32 {
+        if (b0 == 102u8 || b0 == 70u8) && (yaml_slice_eq_lit(src, s, e, "false") || yaml_slice_eq_lit(src, s, e, "False") || yaml_slice_eq_lit(src, s, e, "FALSE")) {
+            return YAML_BOOL;
+        }
+        if (b0 == 45u8 || b0 == 43u8) && (yaml_slice_eq_lit(src, s + 1u32, e, ".inf") || yaml_slice_eq_lit(src, s + 1u32, e, ".Inf") || yaml_slice_eq_lit(src, s + 1u32, e, ".INF")) {
+            return YAML_FLOAT;
+        }
+    }
+    // Only bytes starting with digit, '+', '-', '.' can be YAML numbers.
+    if (b0 >= 48u8 && b0 <= 57u8) || b0 == 45u8 || b0 == 43u8 || b0 == 46u8 {
+        if yaml_parse_i64_raw(src, s, e) is Some(_) { return YAML_INT; }
+        if yaml_parse_f64_raw(src, s, e, true) is Some(_) { return YAML_FLOAT; }
+    }
+    YAML_STR
+}
+
+// ============================================================================
+// Quoted string scanning (bulk SWAR scanning for closing quote / backslash)
+// ============================================================================
+
+// Scans single-quoted scalar starting at pos (src[pos] == '\'').
+// Returns u32_pair(end_after_quote, flags) or u32_pair(YAML_NONE, 0) on unterminated quote.
+// Inner content is src[pos+1 .. end_after_quote-1].
+fn yaml_scan_squote(src: Ref<Array<U8>>, pos: U32, len: U32) -> U64 {
+    var i = pos + 1u32;
+    var escaped = false;
+    while i < len {
+        let hit = yaml_rt_find_byte(src, i, len, 39u32);
+        if hit == YAML_NONE { return u32_pair(YAML_NONE, 0u32); }
+        if hit + 1u32 < len && src[hit + 1u32] == 39u8 {
+            escaped = true;
+            i = hit + 2u32;
+        } else {
+            let fl = yaml_pack_flags(YAML_STR, YAML_STYLE_SQUOTE, escaped, 0u32, 0u32);
+            return u32_pair(hit + 1u32, fl);
+        }
+    }
+    u32_pair(YAML_NONE, 0u32)
+}
+
+// Scans and validates double-quoted scalar starting at pos (src[pos] == '"').
+// Returns u32_pair(end_after_quote, flags) or u32_pair(YAML_NONE, err_code) on error.
+fn yaml_scan_dquote(src: Ref<Array<U8>>, pos: U32, len: U32) -> U64 {
+    var i = pos + 1u32;
+    var escaped = false;
+    while i < len {
+        let q = yaml_rt_find_byte(src, i, len, 34u32);
+        if q == YAML_NONE { return u32_pair(YAML_NONE, YAML_ERR_UNTERM_QUOTE); }
+        let bs = yaml_rt_find_byte(src, i, q, 92u32);
+        if bs == YAML_NONE {
+            let fl = yaml_pack_flags(YAML_STR, YAML_STYLE_DQUOTE, escaped, 0u32, 0u32);
+            return u32_pair(q + 1u32, fl);
+        }
+        escaped = true;
+        if bs + 1u32 >= len { return u32_pair(YAML_NONE, YAML_ERR_UNTERM_QUOTE); }
+        let ec = src[bs + 1u32];
+        if ec == 117u8 { // \uXXXX
+            if bs + 6u32 > len { return u32_pair(YAML_NONE, YAML_ERR_ESCAPE); }
+            var cp = 0u32;
+            var k = 0u32;
+            while k < 4u32 {
+                let d = yaml_hex_val(src[bs + 2u32 + k]);
+                if d == 16u32 { return u32_pair(YAML_NONE, YAML_ERR_ESCAPE); }
+                cp = (cp << 4u32) | d;
+                k = k + 1u32;
+            }
+            if cp >= 0xd800u32 && cp <= 0xdfffu32 { return u32_pair(YAML_NONE, YAML_ERR_ESCAPE); }
+            i = bs + 6u32;
+        } else if ec == 85u8 { // \UXXXXXXXX
+            if bs + 10u32 > len { return u32_pair(YAML_NONE, YAML_ERR_ESCAPE); }
+            var cp = 0u32;
+            var k = 0u32;
+            while k < 8u32 {
+                let d = yaml_hex_val(src[bs + 2u32 + k]);
+                if d == 16u32 { return u32_pair(YAML_NONE, YAML_ERR_ESCAPE); }
+                cp = (cp << 4u32) | d;
+                k = k + 1u32;
+            }
+            if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) { return u32_pair(YAML_NONE, YAML_ERR_ESCAPE); }
+            i = bs + 10u32;
+        } else if ec == 120u8 { // \xXX
+            if bs + 4u32 > len { return u32_pair(YAML_NONE, YAML_ERR_ESCAPE); }
+            if yaml_hex_val(src[bs + 2u32]) == 16u32 || yaml_hex_val(src[bs + 3u32]) == 16u32 {
+                return u32_pair(YAML_NONE, YAML_ERR_ESCAPE);
+            }
+            i = bs + 4u32;
+        } else if ec == 10u8 || ec == 13u8 || ec == 34u8 || ec == 92u8 || ec == 47u8 || ec == 110u8 || ec == 114u8 || ec == 116u8 || ec == 98u8 || ec == 102u8 || ec == 48u8 || ec == 97u8 || ec == 118u8 || ec == 101u8 || ec == 32u8 || ec == 9u8 || ec == 78u8 || ec == 95u8 || ec == 76u8 || ec == 80u8 {
+            if ec == 13u8 && bs + 2u32 < len && src[bs + 2u32] == 10u8 {
+                i = bs + 3u32;
+            } else {
+                i = bs + 2u32;
+            }
+        } else {
+            return u32_pair(YAML_NONE, YAML_ERR_ESCAPE);
+        }
+    }
+    u32_pair(YAML_NONE, YAML_ERR_UNTERM_QUOTE)
+}
+
+// ============================================================================
+// Iterative Flow Parser ([...] and {...})
+// ============================================================================
+
+fn yaml_skip_flow_ws(src: Ref<Array<U8>>, start: U32, len: U32) -> U32 {
+    var i = start;
+    while i < len {
+        let b = src[i];
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u32;
+        } else if b == 35u8 { // '#' comment to end of line
+            let nl = yaml_find_eol(src, i, len);
+            i = if nl < len { nl + 1u32 } else { len };
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+// Parses a flow container starting at pos (src[pos] == '[' or '{') and attaches it to parent_id.
+// Returns next position after closing ']' or '}', or YAML_NONE on error (error set on doc).
+fn yaml_parse_flow(
+    src: Ref<Array<U8>>,
+    pos: U32,
+    len: U32,
+    doc: Ref<YamlDoc>,
+    parent_id: U32,
+    inc_parent_count: Bool,
+) -> U32 {
+    // fstk entries (3 U32s): [container_id, flow_kind, state]
+    // state for SEQ: 0=expect_item_or_close, 1=expect_comma_or_close
+    // state for MAP: 0=expect_key_or_close, 1=expect_colon, 2=expect_val, 3=expect_comma_or_close
+    let fstk: Array<U32> = [];
+    let open_b = src[pos];
+    let root_kind = if open_b == 91u8 { YAML_SEQ } else { YAML_MAP };
+    let root_fk = if open_b == 91u8 { YAML_FLOW_SEQ } else { YAML_FLOW_MAP };
+    let root_c = yaml_add_container(doc, root_kind);
+    yaml_attach(doc, parent_id, root_c, inc_parent_count);
+    fstk.push(root_c);
+    fstk.push(root_fk);
+    fstk.push(0u32);
+
+    var i = pos + 1u32;
+    while fstk.length > 0u32 {
+        i = yaml_skip_flow_ws(src, i, len);
+        if i >= len {
+            let _ = yaml_set_err(doc, YAML_ERR_UNTERM_FLOW, i);
+            return YAML_NONE;
+        }
+        let top = fstk.length - 3u32;
+        let cid = fstk[top];
+        let fk = fstk[top + 1u32];
+        let st = fstk[top + 2u32];
+        let b = src[i];
+
+        if fk == YAML_FLOW_SEQ {
+            if b == 93u8 { // ']'
+                let _ = yaml_rt_truncate_u32(&fstk, top);
+                i = i + 1u32;
+            } else if st == 1u32 {
+                if b == 44u8 { // ','
+                    fstk[top + 2u32] = 0u32;
+                    i = i + 1u32;
+                } else {
+                    let _ = yaml_set_err(doc, YAML_ERR_UNTERM_FLOW, i);
+                    return YAML_NONE;
+                }
+            } else {
+                // Expect value item
+                if b == 91u8 || b == 123u8 {
+                    if fstk.length / 3u32 >= YAML_MAX_DEPTH {
+                        let _ = yaml_set_err(doc, YAML_ERR_DEPTH, i);
+                        return YAML_NONE;
+                    }
+                    let nk = if b == 91u8 { YAML_SEQ } else { YAML_MAP };
+                    let nfk = if b == 91u8 { YAML_FLOW_SEQ } else { YAML_FLOW_MAP };
+                    let nid = yaml_add_container(doc, nk);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 1u32;
+                    fstk.push(nid);
+                    fstk.push(nfk);
+                    fstk.push(0u32);
+                    i = i + 1u32;
+                } else if b == 39u8 {
+                    let sr = yaml_scan_squote(src, i, len);
+                    let end_q = u32_low(sr);
+                    if end_q == YAML_NONE {
+                        let _ = yaml_set_err(doc, YAML_ERR_UNTERM_QUOTE, i);
+                        return YAML_NONE;
+                    }
+                    let nid = yaml_add_node(doc, u32_high(sr), i + 1u32, end_q - 1u32);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 1u32;
+                    i = end_q;
+                } else if b == 34u8 {
+                    let dr = yaml_scan_dquote(src, i, len);
+                    let end_q = u32_low(dr);
+                    if end_q == YAML_NONE {
+                        let _ = yaml_set_err(doc, u32_high(dr), i);
+                        return YAML_NONE;
+                    }
+                    let nid = yaml_add_node(doc, u32_high(dr), i + 1u32, end_q - 1u32);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 1u32;
+                    i = end_q;
+                } else if b == 125u8 || b == 44u8 {
+                    let _ = yaml_set_err(doc, YAML_ERR_SYNTAX, i);
+                    return YAML_NONE;
+                } else {
+                    // Plain flow scalar
+                    let s_start = i;
+                    while i < len {
+                        let c = src[i];
+                        if yaml_is_flow_indicator(c) || yaml_is_eol(c) { break; }
+                        if c == 35u8 && i > s_start && yaml_is_hspace(src[i - 1u32]) { break; }
+                        i = i + 1u32;
+                    }
+                    var s_end = i;
+                    while s_end > s_start && yaml_is_hspace(src[s_end - 1u32]) { s_end = s_end - 1u32; }
+                    let kind = yaml_classify_plain(src, s_start, s_end);
+                    let nid = yaml_add_node(doc, kind, s_start, s_end);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 1u32;
+                }
+            }
+        } else {
+            // YAML_FLOW_MAP
+            if b == 125u8 { // '}'
+                if st == 2u32 {
+                    // Key with empty value before '}': {a:}
+                    let nid = yaml_add_node(doc, YAML_NULL, i, i);
+                    yaml_attach(doc, cid, nid, true);
+                } else if st == 1u32 {
+                    let _ = yaml_set_err(doc, YAML_ERR_SYNTAX, i);
+                    return YAML_NONE;
+                }
+                let _ = yaml_rt_truncate_u32(&fstk, top);
+                i = i + 1u32;
+            } else if st == 3u32 {
+                if b == 44u8 {
+                    fstk[top + 2u32] = 0u32;
+                    i = i + 1u32;
+                } else {
+                    let _ = yaml_set_err(doc, YAML_ERR_UNTERM_FLOW, i);
+                    return YAML_NONE;
+                }
+            } else if st == 1u32 {
+                if b == 58u8 { // ':'
+                    fstk[top + 2u32] = 2u32;
+                    i = i + 1u32;
+                } else {
+                    let _ = yaml_set_err(doc, YAML_ERR_SYNTAX, i);
+                    return YAML_NONE;
+                }
+            } else if st == 0u32 {
+                // Expect map key
+                if b == 39u8 {
+                    let sr = yaml_scan_squote(src, i, len);
+                    let end_q = u32_low(sr);
+                    if end_q == YAML_NONE {
+                        let _ = yaml_set_err(doc, YAML_ERR_UNTERM_QUOTE, i);
+                        return YAML_NONE;
+                    }
+                    let ks = i + 1u32;
+                    let ke = end_q - 1u32;
+                    if yaml_map_has_key(src, doc, cid, u32_high(sr), ks, ke) {
+                        let _ = yaml_set_err(doc, YAML_ERR_DUPLICATE_KEY, i);
+                        return YAML_NONE;
+                    }
+                    let kid = yaml_add_node(doc, u32_high(sr), ks, ke);
+                    yaml_attach(doc, cid, kid, false);
+                    fstk[top + 2u32] = 1u32;
+                    i = end_q;
+                } else if b == 34u8 {
+                    let dr = yaml_scan_dquote(src, i, len);
+                    let end_q = u32_low(dr);
+                    if end_q == YAML_NONE {
+                        let _ = yaml_set_err(doc, u32_high(dr), i);
+                        return YAML_NONE;
+                    }
+                    let ks = i + 1u32;
+                    let ke = end_q - 1u32;
+                    if yaml_map_has_key(src, doc, cid, u32_high(dr), ks, ke) {
+                        let _ = yaml_set_err(doc, YAML_ERR_DUPLICATE_KEY, i);
+                        return YAML_NONE;
+                    }
+                    let kid = yaml_add_node(doc, u32_high(dr), ks, ke);
+                    yaml_attach(doc, cid, kid, false);
+                    fstk[top + 2u32] = 1u32;
+                    i = end_q;
+                } else if b == 91u8 || b == 93u8 || b == 123u8 || b == 44u8 {
+                    let _ = yaml_set_err(doc, YAML_ERR_SYNTAX, i);
+                    return YAML_NONE;
+                } else {
+                    let k_start = i;
+                    while i < len {
+                        let c = src[i];
+                        if yaml_is_flow_indicator(c) || yaml_is_eol(c) { break; }
+                        if c == 58u8 && (i + 1u32 >= len || yaml_is_ws_or_eol(src[i + 1u32]) || yaml_is_flow_indicator(src[i + 1u32])) {
+                            break;
+                        }
+                        if c == 35u8 && i > k_start && yaml_is_hspace(src[i - 1u32]) { break; }
+                        i = i + 1u32;
+                    }
+                    var k_end = i;
+                    while k_end > k_start && yaml_is_hspace(src[k_end - 1u32]) { k_end = k_end - 1u32; }
+                    if k_end == k_start {
+                        let _ = yaml_set_err(doc, YAML_ERR_SYNTAX, k_start);
+                        return YAML_NONE;
+                    }
+                    if yaml_map_has_key(src, doc, cid, YAML_STR, k_start, k_end) {
+                        let _ = yaml_set_err(doc, YAML_ERR_DUPLICATE_KEY, k_start);
+                        return YAML_NONE;
+                    }
+                    let kid = yaml_add_node(doc, YAML_STR, k_start, k_end);
+                    yaml_attach(doc, cid, kid, false);
+                    fstk[top + 2u32] = 1u32;
+                }
+            } else {
+                // st == 2u32: expect map value
+                if b == 44u8 {
+                    // Empty value before ','
+                    let nid = yaml_add_node(doc, YAML_NULL, i, i);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 0u32;
+                    i = i + 1u32;
+                } else if b == 91u8 || b == 123u8 {
+                    if fstk.length / 3u32 >= YAML_MAX_DEPTH {
+                        let _ = yaml_set_err(doc, YAML_ERR_DEPTH, i);
+                        return YAML_NONE;
+                    }
+                    let nk = if b == 91u8 { YAML_SEQ } else { YAML_MAP };
+                    let nfk = if b == 91u8 { YAML_FLOW_SEQ } else { YAML_FLOW_MAP };
+                    let nid = yaml_add_container(doc, nk);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 3u32;
+                    fstk.push(nid);
+                    fstk.push(nfk);
+                    fstk.push(0u32);
+                    i = i + 1u32;
+                } else if b == 39u8 {
+                    let sr = yaml_scan_squote(src, i, len);
+                    let end_q = u32_low(sr);
+                    if end_q == YAML_NONE {
+                        let _ = yaml_set_err(doc, YAML_ERR_UNTERM_QUOTE, i);
+                        return YAML_NONE;
+                    }
+                    let nid = yaml_add_node(doc, u32_high(sr), i + 1u32, end_q - 1u32);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 3u32;
+                    i = end_q;
+                } else if b == 34u8 {
+                    let dr = yaml_scan_dquote(src, i, len);
+                    let end_q = u32_low(dr);
+                    if end_q == YAML_NONE {
+                        let _ = yaml_set_err(doc, u32_high(dr), i);
+                        return YAML_NONE;
+                    }
+                    let nid = yaml_add_node(doc, u32_high(dr), i + 1u32, end_q - 1u32);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 3u32;
+                    i = end_q;
+                } else if b == 93u8 {
+                    let _ = yaml_set_err(doc, YAML_ERR_UNTERM_FLOW, i);
+                    return YAML_NONE;
+                } else {
+                    let v_start = i;
+                    while i < len {
+                        let c = src[i];
+                        if yaml_is_flow_indicator(c) || yaml_is_eol(c) { break; }
+                        if c == 35u8 && i > v_start && yaml_is_hspace(src[i - 1u32]) { break; }
+                        i = i + 1u32;
+                    }
+                    var v_end = i;
+                    while v_end > v_start && yaml_is_hspace(src[v_end - 1u32]) { v_end = v_end - 1u32; }
+                    let kind = yaml_classify_plain(src, v_start, v_end);
+                    let nid = yaml_add_node(doc, kind, v_start, v_end);
+                    yaml_attach(doc, cid, nid, true);
+                    fstk[top + 2u32] = 3u32;
+                }
+            }
+        }
+    }
+    i
+}
+
+// ============================================================================
+// Block Scalar Parser (|, |-, |+, >, >-, >+)
+// ============================================================================
+
+// Parses a block scalar header starting at pos (src[pos] == '|' or '>') and consumes its lines.
+// Attaches the resulting YAML_STR node to parent_id.
+// Returns next line start position, or YAML_NONE on error.
+fn yaml_parse_block_scalar(
+    src: Ref<Array<U8>>,
+    pos_indent: U64,
+    doc: Ref<YamlDoc>,
+    parent_id: U32,
+    inc_parent_count: Bool,
+) -> U32 {
+    let pos = u32_low(pos_indent);
+    let parent_indent = u32_high(pos_indent);
+    let len = src.length;
+    let style = if src[pos] == 124u8 { YAML_STYLE_LITERAL } else { YAML_STYLE_FOLDED };
+    var chomp = YAML_CHOMP_CLIP;
+    var explicit_indent = 0u32;
+    let line_lf = yaml_find_eol(src, pos, len);
+    let line_end = yaml_line_content_end(src, pos, line_lf, len);
+
+    var i = pos + 1u32;
+    while i < line_end {
+        let c = src[i];
+        if c == 45u8 && chomp == YAML_CHOMP_CLIP {
+            chomp = YAML_CHOMP_STRIP;
+            i = i + 1u32;
+        } else if c == 43u8 && chomp == YAML_CHOMP_CLIP {
+            chomp = YAML_CHOMP_KEEP;
+            i = i + 1u32;
+        } else if c >= 49u8 && c <= 57u8 && explicit_indent == 0u32 {
+            explicit_indent = u32_from_u8(c - 48u8);
+            i = i + 1u32;
+        } else if yaml_is_hspace(c) {
+            i = i + 1u32;
+            break;
+        } else {
+            let _ = yaml_set_err(doc, YAML_ERR_SYNTAX, i);
+            return YAML_NONE;
+        }
+    }
+    while i < line_end && yaml_is_hspace(src[i]) { i = i + 1u32; }
+    if i < line_end && src[i] != 35u8 {
+        let _ = yaml_set_err(doc, YAML_ERR_SYNTAX, i);
+        return YAML_NONE;
+    }
+
+    let block_start = if line_lf < len { line_lf + 1u32 } else { len };
+    let is_root = parent_id == YAML_NONE;
+    var content_indent = if explicit_indent > 0u32 {
+        if is_root { explicit_indent } else { parent_indent + explicit_indent }
+    } else { 0u32 };
+
+    // Auto-detect content_indent from first non-empty line if not explicitly specified.
+    var scan = block_start;
+    if explicit_indent == 0u32 {
+        var max_blank_spaces = 0u32;
+        var max_blank_pos = block_start;
+        var found_content = false;
+        while scan < len {
+            let nl = yaml_find_eol(src, scan, len);
+            let ce = yaml_line_content_end(src, scan, nl, len);
+            var sp = 0u32;
+            while scan + sp < ce && src[scan + sp] == 32u8 { sp = sp + 1u32; }
+            if scan + sp == ce {
+                if sp > max_blank_spaces {
+                    max_blank_spaces = sp;
+                    max_blank_pos = scan;
+                }
+                scan = if nl < len { nl + 1u32 } else { len };
+            } else {
+                if is_root && sp == 0u32 && (yaml_is_doc_marker(src, scan, ce, 45u8) || yaml_is_doc_marker(src, scan, ce, 46u8)) {
+                    break;
+                }
+                if is_root || sp > parent_indent {
+                    content_indent = sp;
+                    found_content = true;
+                }
+                break;
+            }
+        }
+        if found_content {
+            if max_blank_spaces > content_indent {
+                let _ = yaml_set_err(doc, YAML_ERR_INDENT, max_blank_pos);
+                return YAML_NONE;
+            }
+        } else {
+            content_indent = if max_blank_spaces > parent_indent {
+                max_blank_spaces
+            } else if is_root {
+                0u32
+            } else {
+                parent_indent + 1u32
+            };
+        }
+    }
+
+    // Consume all lines belonging to this block scalar.
+    var cur = block_start;
+    var block_end = block_start;
+    while cur < len {
+        let nl = yaml_find_eol(src, cur, len);
+        let ce = yaml_line_content_end(src, cur, nl, len);
+        let next_cur = if nl < len { nl + 1u32 } else { len };
+        var sp = 0u32;
+        while cur + sp < ce && src[cur + sp] == 32u8 { sp = sp + 1u32; }
+        if cur + sp == ce {
+            // Blank line inside block scalar.
+            block_end = next_cur;
+            cur = next_cur;
+        } else if is_root && sp == 0u32 && (yaml_is_doc_marker(src, cur, ce, 45u8) || yaml_is_doc_marker(src, cur, ce, 46u8)) {
+            break;
+        } else if sp >= content_indent {
+            block_end = next_cur;
+            cur = next_cur;
+        } else {
+            break;
+        }
+    }
+
+    let fl = yaml_pack_flags(YAML_STR, style, false, chomp, content_indent);
+    let nid = yaml_add_node(doc, fl, block_start, block_end);
+    yaml_attach(doc, parent_id, nid, inc_parent_count);
+    cur
+}
+
+// ============================================================================
+// Block Line Helpers
+// ============================================================================
+
+// Checks if trailing portion src[pos..line_end) contains only spaces/tabs and optional '# ...'.
+fn yaml_check_trailing_clean(src: Ref<Array<U8>>, pos: U32, line_end: U32) -> Bool {
+    var i = pos;
+    while i < line_end && yaml_is_hspace(src[i]) { i = i + 1u32; }
+    i >= line_end || src[i] == 35u8
+}
+
+// Finds ':' followed by ws/eol/EOF on a plain block line [pos..line_end), ignoring '#' after space.
+// Returns colon byte index or YAML_NONE.
+fn yaml_find_block_colon(src: Ref<Array<U8>>, pos: U32, line_end: U32) -> U32 {
+    var i = pos;
+    while i < line_end {
+        let hit = yaml_rt_find_byte(src, i, line_end, 58u32);
+        if hit == YAML_NONE { return YAML_NONE; }
+        // Ensure no comment ' #' appeared before hit.
+        let hash = yaml_rt_find_byte(src, pos, hit, 35u32);
+        if hash != YAML_NONE {
+            var h = hash;
+            while h < hit {
+                if h == pos || yaml_is_hspace(src[h - 1u32]) { return YAML_NONE; }
+                let nh = yaml_rt_find_byte(src, h + 1u32, hit, 35u32);
+                if nh == YAML_NONE { break; }
+                h = nh;
+            }
+        }
+        if hit + 1u32 >= line_end || yaml_is_hspace(src[hit + 1u32]) {
+            return hit;
+        }
+        i = hit + 1u32;
+    }
+    YAML_NONE
+}
+
+// Strips trailing comment (' #' or '\t#') and trailing spaces/tabs from plain block scalar.
+fn yaml_trim_plain_block_end(src: Ref<Array<U8>>, start: U32, line_end: U32) -> U32 {
+    var end = line_end;
+    var i = start;
+    while i < line_end {
+        let h = yaml_rt_find_byte(src, i, line_end, 35u32);
+        if h == YAML_NONE { break; }
+        if h > start && yaml_is_hspace(src[h - 1u32]) {
+            end = h;
+            break;
+        }
+        i = h + 1u32;
+    }
+    while end > start && yaml_is_hspace(src[end - 1u32]) { end = end - 1u32; }
+    end
+}
+
+fn yaml_is_doc_marker(src: Ref<Array<U8>>, pos: U32, line_end: U32, ch: U8) -> Bool {
+    if line_end < pos + 3u32 { return false; }
+    if src[pos] != ch || src[pos + 1u32] != ch || src[pos + 2u32] != ch { return false; }
+    line_end == pos + 3u32 || yaml_is_hspace(src[pos + 3u32])
+}
+
+// ============================================================================
+// Main YAML 1.2 Parser
+// ============================================================================
+
+pub fn yaml_parse(src: Ref<Array<U8>>, doc: Ref<YamlDoc>) -> Bool {
+    let _ = yaml_rt_truncate_u32(doc, 0u32);
+    let len = src.length;
+    doc.push(YAML_OK);
+    doc.push(0u32);
+    doc.push(0u32);
+    doc.push(YAML_NONE);
+    if !yaml_rt_utf8_valid(src) {
+        return yaml_set_err(doc, YAML_ERR_SYNTAX, 0u32);
+    }
+    let est_nodes = len / 4u32 + 16u32;
+    let capped_nodes = if est_nodes > 16777216u32 { 16777216u32 } else { est_nodes };
+    let est = YAML_HDR_WORDS + capped_nodes * YAML_NODE_WORDS;
+    let _ = yaml_rt_reserve_u32(doc, est);
+
+    var pos = 0u32;
+    // Skip UTF-8 BOM if present.
+    if len >= 3u32 && src[0u32] == 0xefu8 && src[1u32] == 0xbbu8 && src[2u32] == 0xbfu8 {
+        pos = 3u32;
+    }
+
+    // Block container stack: 3 U32s per frame [node_id, indent, frame_kind]
+    let stk: Array<U32> = [];
+    var pending_parent = YAML_NONE;
+    var pending_min_indent = 0u32;
+    var pending_is_map_key = false;
+    var has_root = false;
+
+    while pos < len {
+        let line_start = pos;
+        let line_lf = yaml_find_eol(src, line_start, len);
+        let line_end = yaml_line_content_end(src, line_start, line_lf, len);
+        let next_line = if line_lf < len { line_lf + 1u32 } else { len };
+
+        // Count leading spaces; reject tabs used for indentation before content.
+        var col = 0u32;
+        while line_start + col < line_end && src[line_start + col] == 32u8 {
+            col = col + 1u32;
+        }
+        var cur = line_start + col;
+        // Check blank or comment-only line (tabs allowed on blank/comment lines).
+        var check_ws = cur;
+        while check_ws < line_end && yaml_is_hspace(src[check_ws]) { check_ws = check_ws + 1u32; }
+        if check_ws >= line_end || src[check_ws] == 35u8 {
+            pos = next_line;
+            continue;
+        }
+        // Tab indentation before real content is forbidden in YAML 1.2!
+        if src[cur] == 9u8 {
+            return yaml_set_err(doc, YAML_ERR_INDENT, cur);
+        }
+
+        // Document markers at column 0.
+        if col == 0u32 && yaml_is_doc_marker(src, cur, line_end, 46u8) { // '...'
+            break;
+        }
+        if col == 0u32 && yaml_is_doc_marker(src, cur, line_end, 45u8) { // '---'
+            if has_root {
+                break;
+            }
+            var after = cur + 3u32;
+            while after < line_end && yaml_is_hspace(src[after]) { after = after + 1u32; }
+            if after >= line_end || src[after] == 35u8 {
+                pos = next_line;
+                continue;
+            }
+            // Inline value after '--- ' starts at root indentation 0.
+            cur = after;
+            col = 0u32;
+        }
+
+        // Process current line (may loop inline for '- - item' or '- key: val').
+        var line_done = false;
+        while !line_done {
+            let b = src[cur];
+            let is_seq_dash = b == 45u8 && (cur + 1u32 >= line_end || yaml_is_hspace(src[cur + 1u32]));
+
+            // Handle pending value slot from previous map key or '-' line.
+            var use_pending = false;
+            if pending_parent != YAML_NONE {
+                if col > pending_min_indent || (pending_is_map_key && is_seq_dash && col == pending_min_indent) {
+                    use_pending = true;
+                } else {
+                    // Pending slot was empty -> attach YAML_NULL and clear pending.
+                    let nid = yaml_add_node(doc, YAML_NULL, cur, cur);
+                    yaml_attach(doc, pending_parent, nid, true);
+                    pending_parent = YAML_NONE;
+                    pending_is_map_key = false;
+                }
+            }
+
+            if is_seq_dash {
+                // Block sequence item: '-'
+                var seq_id = YAML_NONE;
+                if use_pending {
+                    seq_id = yaml_add_container(doc, YAML_SEQ);
+                    yaml_attach(doc, pending_parent, seq_id, true);
+                    pending_parent = YAML_NONE;
+                    pending_is_map_key = false;
+                    if stk.length / 3u32 >= YAML_MAX_DEPTH {
+                        return yaml_set_err(doc, YAML_ERR_DEPTH, cur);
+                    }
+                    stk.push(seq_id);
+                    stk.push(col);
+                    stk.push(YAML_FRAME_SEQ);
+                } else if !has_root {
+                    seq_id = yaml_add_container(doc, YAML_SEQ);
+                    yaml_attach(doc, YAML_NONE, seq_id, false);
+                    has_root = true;
+                    stk.push(seq_id);
+                    stk.push(col);
+                    stk.push(YAML_FRAME_SEQ);
+                } else {
+                    // Pop frames with indent > col.
+                    while stk.length > 0u32 && stk[stk.length - 2u32] > col {
+                        let _ = yaml_rt_truncate_u32(&stk, stk.length - 3u32);
+                    }
+                    if stk.length == 0u32 || stk[stk.length - 2u32] != col || stk[stk.length - 1u32] != YAML_FRAME_SEQ {
+                        return yaml_set_err(doc, YAML_ERR_INDENT, cur);
+                    }
+                    seq_id = stk[stk.length - 3u32];
+                }
+
+                // Advance past '-' and spaces/tabs.
+                var item_pos = cur + 1u32;
+                while item_pos < line_end && yaml_is_hspace(src[item_pos]) { item_pos = item_pos + 1u32; }
+                if item_pos >= line_end || src[item_pos] == 35u8 {
+                    // Value starts on next line (or null if dedented).
+                    pending_parent = seq_id;
+                    pending_min_indent = col;
+                    pending_is_map_key = false;
+                    pos = next_line;
+                    line_done = true;
+                } else {
+                    let ib = src[item_pos];
+                    if ib == 45u8 && (item_pos + 1u32 >= line_end || yaml_is_hspace(src[item_pos + 1u32])) {
+                        // Nested inline '- - ...'
+                        pending_parent = seq_id;
+                        pending_min_indent = col;
+                        pending_is_map_key = false;
+                        cur = item_pos;
+                        col = item_pos - line_start;
+                    } else if ib == 124u8 || ib == 62u8 {
+                        // Block scalar item: '- |' or '- >'
+                        let np = yaml_parse_block_scalar(src, u32_pair(item_pos, col), doc, seq_id, true);
+                        if np == YAML_NONE { return false; }
+                        pos = np;
+                        line_done = true;
+                    } else if ib == 91u8 || ib == 123u8 {
+                        // Flow container item: '- [...]' or '- {...}'
+                        let np = yaml_parse_flow(src, item_pos, len, doc, seq_id, true);
+                        if np == YAML_NONE { return false; }
+                        let nl2 = yaml_find_eol(src, np, len);
+                        let le2 = yaml_line_content_end(src, np, nl2, len);
+                        if !yaml_check_trailing_clean(src, np, le2) {
+                            return yaml_set_err(doc, YAML_ERR_SYNTAX, np);
+                        }
+                        pos = if nl2 < len { nl2 + 1u32 } else { len };
+                        line_done = true;
+                    } else {
+                        // Check if inline mapping entry starts here: '- key: val'
+                        var is_inline_map = false;
+                        if ib == 39u8 {
+                            let sr = yaml_scan_squote(src, item_pos, len);
+                            let eq = u32_low(sr);
+                            if eq != YAML_NONE && eq <= line_end {
+                                var p2 = eq;
+                                while p2 < line_end && yaml_is_hspace(src[p2]) { p2 = p2 + 1u32; }
+                                if p2 < line_end && src[p2] == 58u8 && (p2 + 1u32 >= line_end || yaml_is_hspace(src[p2 + 1u32])) {
+                                    is_inline_map = true;
+                                }
+                            }
+                        } else if ib == 34u8 {
+                            let dr = yaml_scan_dquote(src, item_pos, len);
+                            let eq = u32_low(dr);
+                            if eq != YAML_NONE && eq <= line_end {
+                                var p2 = eq;
+                                while p2 < line_end && yaml_is_hspace(src[p2]) { p2 = p2 + 1u32; }
+                                if p2 < line_end && src[p2] == 58u8 && (p2 + 1u32 >= line_end || yaml_is_hspace(src[p2 + 1u32])) {
+                                    is_inline_map = true;
+                                }
+                            }
+                        } else if yaml_find_block_colon(src, item_pos, line_end) != YAML_NONE {
+                            is_inline_map = true;
+                        }
+
+                        if is_inline_map {
+                            pending_parent = seq_id;
+                            pending_min_indent = col;
+                            pending_is_map_key = false;
+                            cur = item_pos;
+                            col = item_pos - line_start;
+                        } else if ib == 39u8 {
+                            let sr = yaml_scan_squote(src, item_pos, len);
+                            let eq = u32_low(sr);
+                            if eq == YAML_NONE { return yaml_set_err(doc, YAML_ERR_UNTERM_QUOTE, item_pos); }
+                            let nl2 = yaml_find_eol(src, eq, len);
+                            let le2 = yaml_line_content_end(src, eq, nl2, len);
+                            if !yaml_check_trailing_clean(src, eq, le2) {
+                                return yaml_set_err(doc, YAML_ERR_SYNTAX, eq);
+                            }
+                            let nid = yaml_add_node(doc, u32_high(sr), item_pos + 1u32, eq - 1u32);
+                            yaml_attach(doc, seq_id, nid, true);
+                            pos = if nl2 < len { nl2 + 1u32 } else { len };
+                            line_done = true;
+                        } else if ib == 34u8 {
+                            let dr = yaml_scan_dquote(src, item_pos, len);
+                            let eq = u32_low(dr);
+                            if eq == YAML_NONE { return yaml_set_err(doc, u32_high(dr), item_pos); }
+                            let nl2 = yaml_find_eol(src, eq, len);
+                            let le2 = yaml_line_content_end(src, eq, nl2, len);
+                            if !yaml_check_trailing_clean(src, eq, le2) {
+                                return yaml_set_err(doc, YAML_ERR_SYNTAX, eq);
+                            }
+                            let nid = yaml_add_node(doc, u32_high(dr), item_pos + 1u32, eq - 1u32);
+                            yaml_attach(doc, seq_id, nid, true);
+                            pos = if nl2 < len { nl2 + 1u32 } else { len };
+                            line_done = true;
+                        } else {
+                            let s_end = yaml_trim_plain_block_end(src, item_pos, line_end);
+                            let kind = yaml_classify_plain(src, item_pos, s_end);
+                            let nid = yaml_add_node(doc, kind, item_pos, s_end);
+                            yaml_attach(doc, seq_id, nid, true);
+                            pos = next_line;
+                            line_done = true;
+                        }
+                    }
+                }
+            } else {
+                // Not a block sequence item: check if block mapping key, flow container, or scalar.
+                var colon_pos = YAML_NONE;
+                var key_flags = YAML_STR;
+                var key_s = cur;
+                var key_e = cur;
+
+                if b == 39u8 {
+                    let sr = yaml_scan_squote(src, cur, len);
+                    let eq = u32_low(sr);
+                    if eq == YAML_NONE { return yaml_set_err(doc, YAML_ERR_UNTERM_QUOTE, cur); }
+                    if eq <= line_end {
+                        var p2 = eq;
+                        while p2 < line_end && yaml_is_hspace(src[p2]) { p2 = p2 + 1u32; }
+                        if p2 < line_end && src[p2] == 58u8 && (p2 + 1u32 >= line_end || yaml_is_hspace(src[p2 + 1u32])) {
+                            colon_pos = p2;
+                            key_flags = u32_high(sr);
+                            key_s = cur + 1u32;
+                            key_e = eq - 1u32;
+                        }
+                    }
+                } else if b == 34u8 {
+                    let dr = yaml_scan_dquote(src, cur, len);
+                    let eq = u32_low(dr);
+                    if eq == YAML_NONE { return yaml_set_err(doc, u32_high(dr), cur); }
+                    if eq <= line_end {
+                        var p2 = eq;
+                        while p2 < line_end && yaml_is_hspace(src[p2]) { p2 = p2 + 1u32; }
+                        if p2 < line_end && src[p2] == 58u8 && (p2 + 1u32 >= line_end || yaml_is_hspace(src[p2 + 1u32])) {
+                            colon_pos = p2;
+                            key_flags = u32_high(dr);
+                            key_s = cur + 1u32;
+                            key_e = eq - 1u32;
+                        }
+                    }
+                } else if b != 91u8 && b != 123u8 && b != 124u8 && b != 62u8 {
+                    let cp = yaml_find_block_colon(src, cur, line_end);
+                    if cp != YAML_NONE {
+                        colon_pos = cp;
+                        key_s = cur;
+                        key_e = cp;
+                        while key_e > key_s && yaml_is_hspace(src[key_e - 1u32]) { key_e = key_e - 1u32; }
+                    }
+                }
+
+                if colon_pos != YAML_NONE {
+                    // Block mapping entry: key: val
+                    var map_id = YAML_NONE;
+                    if use_pending {
+                        map_id = yaml_add_container(doc, YAML_MAP);
+                        yaml_attach(doc, pending_parent, map_id, true);
+                        pending_parent = YAML_NONE;
+                        pending_is_map_key = false;
+                        if stk.length / 3u32 >= YAML_MAX_DEPTH {
+                            return yaml_set_err(doc, YAML_ERR_DEPTH, cur);
+                        }
+                        stk.push(map_id);
+                        stk.push(col);
+                        stk.push(YAML_FRAME_MAP);
+                    } else if !has_root {
+                        map_id = yaml_add_container(doc, YAML_MAP);
+                        yaml_attach(doc, YAML_NONE, map_id, false);
+                        has_root = true;
+                        stk.push(map_id);
+                        stk.push(col);
+                        stk.push(YAML_FRAME_MAP);
+                    } else {
+                        while stk.length > 0u32 && (stk[stk.length - 2u32] > col || (stk[stk.length - 2u32] == col && stk[stk.length - 1u32] == YAML_FRAME_SEQ)) {
+                            let _ = yaml_rt_truncate_u32(&stk, stk.length - 3u32);
+                        }
+                        if stk.length == 0u32 || stk[stk.length - 2u32] != col || stk[stk.length - 1u32] != YAML_FRAME_MAP {
+                            return yaml_set_err(doc, YAML_ERR_INDENT, cur);
+                        }
+                        map_id = stk[stk.length - 3u32];
+                    }
+
+                    if yaml_map_has_key(src, doc, map_id, key_flags, key_s, key_e) {
+                        return yaml_set_err(doc, YAML_ERR_DUPLICATE_KEY, key_s);
+                    }
+                    let kid = yaml_add_node(doc, key_flags, key_s, key_e);
+                    yaml_attach(doc, map_id, kid, false);
+
+                    var val_pos = colon_pos + 1u32;
+                    while val_pos < line_end && yaml_is_hspace(src[val_pos]) { val_pos = val_pos + 1u32; }
+                    if val_pos >= line_end || src[val_pos] == 35u8 {
+                        pending_parent = map_id;
+                        pending_min_indent = col;
+                        pending_is_map_key = true;
+                        pos = next_line;
+                    } else {
+                        let vb = src[val_pos];
+                        if vb == 124u8 || vb == 62u8 {
+                            let np = yaml_parse_block_scalar(src, u32_pair(val_pos, col), doc, map_id, true);
+                            if np == YAML_NONE { return false; }
+                            pos = np;
+                        } else if vb == 91u8 || vb == 123u8 {
+                            let np = yaml_parse_flow(src, val_pos, len, doc, map_id, true);
+                            if np == YAML_NONE { return false; }
+                            let nl2 = yaml_find_eol(src, np, len);
+                            let le2 = yaml_line_content_end(src, np, nl2, len);
+                            if !yaml_check_trailing_clean(src, np, le2) {
+                                return yaml_set_err(doc, YAML_ERR_SYNTAX, np);
+                            }
+                            pos = if nl2 < len { nl2 + 1u32 } else { len };
+                        } else if vb == 39u8 {
+                            let sr = yaml_scan_squote(src, val_pos, len);
+                            let eq = u32_low(sr);
+                            if eq == YAML_NONE { return yaml_set_err(doc, YAML_ERR_UNTERM_QUOTE, val_pos); }
+                            let nl2 = yaml_find_eol(src, eq, len);
+                            let le2 = yaml_line_content_end(src, eq, nl2, len);
+                            if !yaml_check_trailing_clean(src, eq, le2) {
+                                return yaml_set_err(doc, YAML_ERR_SYNTAX, eq);
+                            }
+                            let vid = yaml_add_node(doc, u32_high(sr), val_pos + 1u32, eq - 1u32);
+                            yaml_attach(doc, map_id, vid, true);
+                            pos = if nl2 < len { nl2 + 1u32 } else { len };
+                        } else if vb == 34u8 {
+                            let dr = yaml_scan_dquote(src, val_pos, len);
+                            let eq = u32_low(dr);
+                            if eq == YAML_NONE { return yaml_set_err(doc, u32_high(dr), val_pos); }
+                            let nl2 = yaml_find_eol(src, eq, len);
+                            let le2 = yaml_line_content_end(src, eq, nl2, len);
+                            if !yaml_check_trailing_clean(src, eq, le2) {
+                                return yaml_set_err(doc, YAML_ERR_SYNTAX, eq);
+                            }
+                            let vid = yaml_add_node(doc, u32_high(dr), val_pos + 1u32, eq - 1u32);
+                            yaml_attach(doc, map_id, vid, true);
+                            pos = if nl2 < len { nl2 + 1u32 } else { len };
+                        } else {
+                            let s_end = yaml_trim_plain_block_end(src, val_pos, line_end);
+                            let kind = yaml_classify_plain(src, val_pos, s_end);
+                            let vid = yaml_add_node(doc, kind, val_pos, s_end);
+                            yaml_attach(doc, map_id, vid, true);
+                            pos = next_line;
+                        }
+                    }
+                    line_done = true;
+                } else {
+                    // Standalone flow container, block scalar, or scalar (root or pending value).
+                    var target_parent = YAML_NONE;
+                    var inc_cnt = false;
+                    if use_pending {
+                        target_parent = pending_parent;
+                        inc_cnt = true;
+                        pending_parent = YAML_NONE;
+                        pending_is_map_key = false;
+                    } else if !has_root {
+                        has_root = true;
+                    } else {
+                        return yaml_set_err(doc, YAML_ERR_SYNTAX, cur);
+                    }
+
+                    if b == 91u8 || b == 123u8 {
+                        let np = yaml_parse_flow(src, cur, len, doc, target_parent, inc_cnt);
+                        if np == YAML_NONE { return false; }
+                        let nl2 = yaml_find_eol(src, np, len);
+                        let le2 = yaml_line_content_end(src, np, nl2, len);
+                        if !yaml_check_trailing_clean(src, np, le2) {
+                            return yaml_set_err(doc, YAML_ERR_SYNTAX, np);
+                        }
+                        pos = if nl2 < len { nl2 + 1u32 } else { len };
+                    } else if b == 124u8 || b == 62u8 {
+                        let p_ind = if target_parent == YAML_NONE { 0u32 } else { pending_min_indent };
+                        let np = yaml_parse_block_scalar(src, u32_pair(cur, p_ind), doc, target_parent, inc_cnt);
+                        if np == YAML_NONE { return false; }
+                        pos = np;
+                    } else if b == 39u8 {
+                        let sr = yaml_scan_squote(src, cur, len);
+                        let eq = u32_low(sr);
+                        if eq == YAML_NONE { return yaml_set_err(doc, YAML_ERR_UNTERM_QUOTE, cur); }
+                        let nl2 = yaml_find_eol(src, eq, len);
+                        let le2 = yaml_line_content_end(src, eq, nl2, len);
+                        if !yaml_check_trailing_clean(src, eq, le2) {
+                            return yaml_set_err(doc, YAML_ERR_SYNTAX, eq);
+                        }
+                        let nid = yaml_add_node(doc, u32_high(sr), cur + 1u32, eq - 1u32);
+                        yaml_attach(doc, target_parent, nid, inc_cnt);
+                        pos = if nl2 < len { nl2 + 1u32 } else { len };
+                    } else if b == 34u8 {
+                        let dr = yaml_scan_dquote(src, cur, len);
+                        let eq = u32_low(dr);
+                        if eq == YAML_NONE { return yaml_set_err(doc, u32_high(dr), cur); }
+                        let nl2 = yaml_find_eol(src, eq, len);
+                        let le2 = yaml_line_content_end(src, eq, nl2, len);
+                        if !yaml_check_trailing_clean(src, eq, le2) {
+                            return yaml_set_err(doc, YAML_ERR_SYNTAX, eq);
+                        }
+                        let nid = yaml_add_node(doc, u32_high(dr), cur + 1u32, eq - 1u32);
+                        yaml_attach(doc, target_parent, nid, inc_cnt);
+                        pos = if nl2 < len { nl2 + 1u32 } else { len };
+                    } else {
+                        let s_end = yaml_trim_plain_block_end(src, cur, line_end);
+                        let kind = yaml_classify_plain(src, cur, s_end);
+                        let nid = yaml_add_node(doc, kind, cur, s_end);
+                        yaml_attach(doc, target_parent, nid, inc_cnt);
+                        pos = next_line;
+                    }
+                    line_done = true;
+                }
+            }
+        }
+    }
+
+    if pending_parent != YAML_NONE {
+        let nid = yaml_add_node(doc, YAML_NULL, len, len);
+        yaml_attach(doc, pending_parent, nid, true);
+    }
+    if !has_root {
+        let nid = yaml_add_node(doc, YAML_NULL, 0u32, 0u32);
+        yaml_attach(doc, YAML_NONE, nid, false);
+    }
+    true
+}
+
+// ============================================================================
+// Zero-rescan Navigation & Typed Value Getters
+// ============================================================================
+
+fn yaml_valid_id(doc: Ref<YamlDoc>, id: U32) -> Bool {
+    doc.length >= YAML_HDR_WORDS && doc[0u32] == YAML_OK && id < doc[2u32]
+}
+
+pub fn yaml_node_kind(doc: Ref<YamlDoc>, id: U32) -> U32 {
+    if !yaml_valid_id(doc, id) { return YAML_NONE; }
+    doc[YAML_HDR_WORDS + id * YAML_NODE_WORDS] & 255u32
+}
+
+pub fn yaml_len(doc: Ref<YamlDoc>, id: U32) -> U32 {
+    if !yaml_valid_id(doc, id) { return 0u32; }
+    let base = YAML_HDR_WORDS + id * YAML_NODE_WORDS;
+    let kind = doc[base] & 255u32;
+    if kind == YAML_MAP || kind == YAML_SEQ {
+        return doc[base + 1u32];
+    }
+    0u32
+}
+
+pub fn yaml_first_child(doc: Ref<YamlDoc>, node: U32) -> U32 {
+    if !yaml_valid_id(doc, node) { return YAML_NONE; }
+    doc[YAML_HDR_WORDS + node * YAML_NODE_WORDS + 4u32]
+}
+
+pub fn yaml_next_sibling(doc: Ref<YamlDoc>, node: U32) -> U32 {
+    if !yaml_valid_id(doc, node) { return YAML_NONE; }
+    doc[YAML_HDR_WORDS + node * YAML_NODE_WORDS + 5u32]
+}
+
+pub fn yaml_as_raw_bounds(doc: Ref<YamlDoc>, id: U32) -> U64 {
+    if !yaml_valid_id(doc, id) { return 0u64; }
+    let base = YAML_HDR_WORDS + id * YAML_NODE_WORDS;
+    let kind = doc[base] & 255u32;
+    if kind == YAML_MAP || kind == YAML_SEQ { return 0u64; }
+    u32_pair(doc[base + 1u32], doc[base + 2u32])
+}
+
+pub fn yaml_is_null(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, id: U32) -> Bool {
+    let _ = src.length;
+    yaml_node_kind(doc, id) == YAML_NULL
+}
+
+pub fn yaml_as_bool(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, id: U32) -> Option<Bool> {
+    if !yaml_valid_id(doc, id) { return Option::None; }
+    let base = YAML_HDR_WORDS + id * YAML_NODE_WORDS;
+    if (doc[base] & 255u32) != YAML_BOOL { return Option::None; }
+    let s = doc[base + 1u32];
+    let e = doc[base + 2u32];
+    if s >= e || e > src.length { return Option::None; }
+    if src[s] == 116u8 || src[s] == 84u8 { Option::Some(true) } else { Option::Some(false) }
+}
+
+pub fn yaml_as_i64(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, id: U32) -> Option<I64> {
+    if !yaml_valid_id(doc, id) { return Option::None; }
+    let base = YAML_HDR_WORDS + id * YAML_NODE_WORDS;
+    if (doc[base] & 255u32) != YAML_INT { return Option::None; }
+    yaml_parse_i64_raw(src, doc[base + 1u32], doc[base + 2u32])
+}
+
+pub fn yaml_as_f64(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, id: U32) -> Option<F64> {
+    if !yaml_valid_id(doc, id) { return Option::None; }
+    let base = YAML_HDR_WORDS + id * YAML_NODE_WORDS;
+    let kind = doc[base] & 255u32;
+    if kind == YAML_FLOAT {
+        return yaml_parse_f64_raw(src, doc[base + 1u32], doc[base + 2u32], false);
+    }
+    if kind == YAML_INT {
+        return match yaml_parse_i64_raw(src, doc[base + 1u32], doc[base + 2u32]) {
+            Some(iv) => {
+                if iv < 0i64 {
+                    let mag = 0u64 - reinterpret::<U64>(iv);
+                    Option::Some(0.0 - yaml_f64_from_u64(mag))
+                } else {
+                    Option::Some(yaml_f64_from_u64(reinterpret::<U64>(iv)))
+                }
+            }
+            None => Option::None
+        };
+    }
+    Option::None
+}
+
+fn yaml_decode_dquote(src: Ref<Array<U8>>, start: U32, end: U32, out: Ref<Array<U8>>) -> Bool {
+    var i = start;
+    while i < end {
+        let bs = yaml_rt_find_byte(src, i, end, 92u32);
+        if bs == YAML_NONE {
+            let _ = yaml_rt_append_slice(out, src, i, end);
+            return true;
+        }
+        if bs > i {
+            let _ = yaml_rt_append_slice(out, src, i, bs);
+        }
+        if bs + 1u32 >= end { return false; }
+        let ec = src[bs + 1u32];
+        if ec == 110u8 { out.push(10u8); i = bs + 2u32; }
+        else if ec == 114u8 { out.push(13u8); i = bs + 2u32; }
+        else if ec == 116u8 || ec == 9u8 { out.push(9u8); i = bs + 2u32; }
+        else if ec == 34u8 { out.push(34u8); i = bs + 2u32; }
+        else if ec == 92u8 { out.push(92u8); i = bs + 2u32; }
+        else if ec == 47u8 { out.push(47u8); i = bs + 2u32; }
+        else if ec == 98u8 { out.push(8u8); i = bs + 2u32; }
+        else if ec == 102u8 { out.push(12u8); i = bs + 2u32; }
+        else if ec == 48u8 { out.push(0u8); i = bs + 2u32; }
+        else if ec == 97u8 { out.push(7u8); i = bs + 2u32; }
+        else if ec == 118u8 { out.push(11u8); i = bs + 2u32; }
+        else if ec == 101u8 { out.push(27u8); i = bs + 2u32; }
+        else if ec == 32u8 { out.push(32u8); i = bs + 2u32; }
+        else if ec == 78u8 { let _ = yaml_push_utf8(out, 0x85u32); i = bs + 2u32; }
+        else if ec == 95u8 { let _ = yaml_push_utf8(out, 0xa0u32); i = bs + 2u32; }
+        else if ec == 76u8 { let _ = yaml_push_utf8(out, 0x2028u32); i = bs + 2u32; }
+        else if ec == 80u8 { let _ = yaml_push_utf8(out, 0x2029u32); i = bs + 2u32; }
+        else if ec == 10u8 || ec == 13u8 {
+            // Escaped line break: skip newline and leading horizontal spaces on next line.
+            i = if ec == 13u8 && bs + 2u32 < end && src[bs + 2u32] == 10u8 { bs + 3u32 } else { bs + 2u32 };
+            while i < end && yaml_is_hspace(src[i]) { i = i + 1u32; }
+        } else if ec == 120u8 && bs + 4u32 <= end {
+            let cp = (yaml_hex_val(src[bs + 2u32]) << 4u32) | yaml_hex_val(src[bs + 3u32]);
+            if !yaml_push_utf8(out, cp) { return false; }
+            i = bs + 4u32;
+        } else if ec == 117u8 && bs + 6u32 <= end {
+            var cp = 0u32;
+            var k = 0u32;
+            while k < 4u32 { cp = (cp << 4u32) | yaml_hex_val(src[bs + 2u32 + k]); k = k + 1u32; }
+            if !yaml_push_utf8(out, cp) { return false; }
+            i = bs + 6u32;
+        } else if ec == 85u8 && bs + 10u32 <= end {
+            var cp = 0u32;
+            var k = 0u32;
+            while k < 8u32 { cp = (cp << 4u32) | yaml_hex_val(src[bs + 2u32 + k]); k = k + 1u32; }
+            if !yaml_push_utf8(out, cp) { return false; }
+            i = bs + 10u32;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn yaml_decode_squote(src: Ref<Array<U8>>, start: U32, end: U32, out: Ref<Array<U8>>) -> Bool {
+    var i = start;
+    while i < end {
+        let hit = yaml_rt_find_byte(src, i, end, 39u32);
+        if hit == YAML_NONE {
+            let _ = yaml_rt_append_slice(out, src, i, end);
+            return true;
+        }
+        let _ = yaml_rt_append_slice(out, src, i, hit + 1u32);
+        if hit + 1u32 < end && src[hit + 1u32] == 39u8 {
+            i = hit + 2u32;
+        } else {
+            i = hit + 1u32;
+        }
+    }
+    true
+}
+
+fn yaml_decode_block_scalar(
+    src: Ref<Array<U8>>,
+    start: U32,
+    end: U32,
+    flags: U32,
+    out: Ref<Array<U8>>,
+) -> Bool {
+    let style = (flags >> 8u32) & 7u32;
+    let is_folded = style == YAML_STYLE_FOLDED;
+    let chomp = (flags >> 12u32) & 3u32;
+    let indent = (flags >> 16u32) & 4095u32;
+    if start >= end { return true; }
+    var cur = start;
+    var trailing_empty = 0u32;
+    var had_content = false;
+    var prev_more_indented = false;
+
+    while cur < end {
+        let nl = yaml_find_eol(src, cur, end);
+        let ce = yaml_line_content_end(src, cur, nl, end);
+        let next_cur = if nl < end { nl + 1u32 } else { end };
+        var sp = 0u32;
+        while cur + sp < ce && src[cur + sp] == 32u8 { sp = sp + 1u32; }
+
+        if cur + sp == ce && sp <= indent {
+            // Blank line with at most `indent` spaces.
+            trailing_empty = trailing_empty + 1u32;
+            cur = next_cur;
+        } else {
+            let strip = if sp >= indent { indent } else { sp };
+            let text_s = cur + strip;
+            let more_indented = sp > indent;
+
+            if had_content {
+                if !is_folded {
+                    let _ = yaml_rt_fill(out, 10u32, trailing_empty + 1u32);
+                } else {
+                    if trailing_empty > 0u32 {
+                        let _ = yaml_rt_fill(out, 10u32, trailing_empty);
+                        if prev_more_indented || more_indented {
+                            out.push(10u8);
+                        }
+                    } else if prev_more_indented || more_indented {
+                        out.push(10u8);
+                    } else {
+                        out.push(32u8);
+                    }
+                }
+            } else if trailing_empty > 0u32 {
+                let _ = yaml_rt_fill(out, 10u32, trailing_empty);
+            }
+
+            let _ = yaml_rt_append_slice(out, src, text_s, ce);
+            had_content = true;
+            trailing_empty = 0u32;
+            prev_more_indented = more_indented;
+            cur = next_cur;
+        }
+    }
+
+    if chomp == YAML_CHOMP_STRIP {
+        // No trailing newline.
+    } else if chomp == YAML_CHOMP_KEEP {
+        if had_content {
+            let _ = yaml_rt_fill(out, 10u32, trailing_empty + 1u32);
+        } else if trailing_empty > 0u32 {
+            let _ = yaml_rt_fill(out, 10u32, trailing_empty);
+        }
+    } else {
+        // YAML_CHOMP_CLIP: single trailing newline if content existed.
+        if had_content {
+            out.push(10u8);
+        }
+    }
+    true
+}
+
+pub fn yaml_as_str(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, id: U32, out: Ref<Array<U8>>) -> Bool {
+    if !yaml_valid_id(doc, id) { return false; }
+    let base = YAML_HDR_WORDS + id * YAML_NODE_WORDS;
+    let flags = doc[base];
+    let kind = flags & 255u32;
+    if kind == YAML_MAP || kind == YAML_SEQ { return false; }
+    let style = (flags >> 8u32) & 7u32;
+    let escaped = (flags & YAML_FLAG_ESCAPED) != 0u32;
+    let start = doc[base + 1u32];
+    let end = doc[base + 2u32];
+    if end > src.length || start > end { return false; }
+
+    if style == YAML_STYLE_PLAIN || !escaped && (style == YAML_STYLE_SQUOTE || style == YAML_STYLE_DQUOTE) {
+        let _ = yaml_rt_append_slice(out, src, start, end);
+        return true;
+    }
+    let saved_len = out.length;
+    let ok = if style == YAML_STYLE_SQUOTE {
+        yaml_decode_squote(src, start, end, out)
+    } else if style == YAML_STYLE_DQUOTE {
+        yaml_decode_dquote(src, start, end, out)
+    } else {
+        yaml_decode_block_scalar(src, start, end, flags, out)
+    };
+    if !ok {
+        let _ = yaml_rt_truncate_u8(out, saved_len);
+        return false;
+    }
+    true
+}
+
+pub fn yaml_seq_get(doc: Ref<YamlDoc>, seq_id: U32, index: U32) -> Option<U32> {
+    if !yaml_valid_id(doc, seq_id) { return Option::None; }
+    let base = YAML_HDR_WORDS + seq_id * YAML_NODE_WORDS;
+    if (doc[base] & 255u32) != YAML_SEQ { return Option::None; }
+    if index >= doc[base + 1u32] { return Option::None; }
+    var cur = doc[base + 4u32];
+    var i = 0u32;
+    while cur != YAML_NONE && i < index {
+        cur = doc[YAML_HDR_WORDS + cur * YAML_NODE_WORDS + 5u32];
+        i = i + 1u32;
+    }
+    if cur == YAML_NONE { Option::None } else { Option::Some(cur) }
+}
+
+fn yaml_key_matches_escaped_bytes(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, k_id: U32, key: Ref<Array<U8>>) -> Bool {
+    let tmp: Array<U8> = [];
+    yaml_as_str(src, doc, k_id, &tmp) && tmp.length == key.length && yaml_rt_equal(&tmp, 0u32, key, 0u32, key.length)
+}
+
+fn yaml_key_matches_escaped_slice(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, k_id: U32, key_s: U32, key_e: U32) -> Bool {
+    let klen = key_e - key_s;
+    let tmp: Array<U8> = [];
+    yaml_as_str(src, doc, k_id, &tmp) && tmp.length == klen && yaml_rt_equal(&tmp, 0u32, src, key_s, klen)
+}
+
+fn yaml_key_matches_escaped(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, k_id: U32, key: String) -> Bool {
+    let tmp: Array<U8> = [];
+    yaml_as_str(src, doc, k_id, &tmp) && tmp.length == key.len && yaml_slice_eq_lit(&tmp, 0u32, key.len, key)
+}
+
+fn yaml_map_has_key_escaped(
+    src: Ref<Array<U8>>,
+    doc: Ref<YamlDoc>,
+    map_id: U32,
+    key_flags: U32,
+    key_s: U32,
+    key_e: U32,
+) -> Bool {
+    let style = (key_flags >> 8u32) & 7u32;
+    let kbuf: Array<U8> = [];
+    let ok = if style == YAML_STYLE_SQUOTE {
+        yaml_decode_squote(src, key_s, key_e, &kbuf)
+    } else if style == YAML_STYLE_DQUOTE {
+        yaml_decode_dquote(src, key_s, key_e, &kbuf)
+    } else {
+        let _ = yaml_rt_append_slice(&kbuf, src, key_s, key_e);
+        true
+    };
+    if !ok { return false; }
+    let mbase = YAML_HDR_WORDS + map_id * YAML_NODE_WORDS;
+    let klen = kbuf.length;
+    var k_id = doc[mbase + 4u32];
+    while k_id != YAML_NONE {
+        let kbase = YAML_HDR_WORDS + k_id * YAML_NODE_WORDS;
+        let v_id = doc[kbase + 5u32];
+        let kf = doc[kbase];
+        let ks_style = (kf >> 8u32) & 7u32;
+        let kesc = (kf & YAML_FLAG_ESCAPED) != 0u32;
+        let ks = doc[kbase + 1u32];
+        let ke = doc[kbase + 2u32];
+        if !kesc && ks_style <= YAML_STYLE_DQUOTE {
+            if ke - ks == klen && yaml_rt_equal(src, ks, &kbuf, 0u32, klen) {
+                return true;
+            }
+        } else {
+            if yaml_key_matches_escaped_bytes(src, doc, k_id, &kbuf) {
+                return true;
+            }
+        }
+        if v_id == YAML_NONE { break; }
+        k_id = doc[YAML_HDR_WORDS + v_id * YAML_NODE_WORDS + 5u32];
+    }
+    false
+}
+
+fn yaml_map_has_key(
+    src: Ref<Array<U8>>,
+    doc: Ref<YamlDoc>,
+    map_id: U32,
+    key_flags: U32,
+    key_s: U32,
+    key_e: U32,
+) -> Bool {
+    let style = (key_flags >> 8u32) & 7u32;
+    let escaped = (key_flags & YAML_FLAG_ESCAPED) != 0u32;
+    if escaped || style > YAML_STYLE_DQUOTE {
+        return yaml_map_has_key_escaped(src, doc, map_id, key_flags, key_s, key_e);
+    }
+    let mbase = YAML_HDR_WORDS + map_id * YAML_NODE_WORDS;
+    let klen = key_e - key_s;
+    var k_id = doc[mbase + 4u32];
+    while k_id != YAML_NONE {
+        let kbase = YAML_HDR_WORDS + k_id * YAML_NODE_WORDS;
+        let v_id = doc[kbase + 5u32];
+        let kf = doc[kbase];
+        let ks_style = (kf >> 8u32) & 7u32;
+        let kesc = (kf & YAML_FLAG_ESCAPED) != 0u32;
+        let ks = doc[kbase + 1u32];
+        let ke = doc[kbase + 2u32];
+        if !kesc && ks_style <= YAML_STYLE_DQUOTE {
+            if ke - ks == klen && yaml_rt_equal(src, ks, src, key_s, klen) {
+                return true;
+            }
+        } else {
+            if yaml_key_matches_escaped_slice(src, doc, k_id, key_s, key_e) {
+                return true;
+            }
+        }
+        if v_id == YAML_NONE { break; }
+        k_id = doc[YAML_HDR_WORDS + v_id * YAML_NODE_WORDS + 5u32];
+    }
+    false
+}
+
+pub fn yaml_map_get_bytes(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, map_id: U32, key: Ref<Array<U8>>) -> Option<U32> {
+    if !yaml_valid_id(doc, map_id) { return Option::None; }
+    let mbase = YAML_HDR_WORDS + map_id * YAML_NODE_WORDS;
+    if (doc[mbase] & 255u32) != YAML_MAP { return Option::None; }
+    let klen = key.length;
+    var k_id = doc[mbase + 4u32];
+    while k_id != YAML_NONE {
+        let kbase = YAML_HDR_WORDS + k_id * YAML_NODE_WORDS;
+        let v_id = doc[kbase + 5u32];
+        if v_id == YAML_NONE { break; }
+        let kflags = doc[kbase];
+        let kstyle = (kflags >> 8u32) & 7u32;
+        let kesc = (kflags & YAML_FLAG_ESCAPED) != 0u32;
+        let ks = doc[kbase + 1u32];
+        let ke = doc[kbase + 2u32];
+        if !kesc && kstyle <= YAML_STYLE_DQUOTE {
+            if ke - ks == klen && yaml_rt_equal(src, ks, key, 0u32, klen) {
+                return Option::Some(v_id);
+            }
+        } else {
+            if yaml_key_matches_escaped_bytes(src, doc, k_id, key) {
+                return Option::Some(v_id);
+            }
+        }
+        k_id = doc[YAML_HDR_WORDS + v_id * YAML_NODE_WORDS + 5u32];
+    }
+    Option::None
+}
+
+pub fn yaml_map_get(src: Ref<Array<U8>>, doc: Ref<YamlDoc>, map_id: U32, key: String) -> Option<U32> {
+    if key == null || !yaml_valid_id(doc, map_id) { return Option::None; }
+    let mbase = YAML_HDR_WORDS + map_id * YAML_NODE_WORDS;
+    if (doc[mbase] & 255u32) != YAML_MAP { return Option::None; }
+    let klen = key.len;
+    var k_id = doc[mbase + 4u32];
+    while k_id != YAML_NONE {
+        let kbase = YAML_HDR_WORDS + k_id * YAML_NODE_WORDS;
+        let v_id = doc[kbase + 5u32];
+        if v_id == YAML_NONE { break; }
+        let kflags = doc[kbase];
+        let kstyle = (kflags >> 8u32) & 7u32;
+        let kesc = (kflags & YAML_FLAG_ESCAPED) != 0u32;
+        let ks = doc[kbase + 1u32];
+        let ke = doc[kbase + 2u32];
+        if !kesc && kstyle <= YAML_STYLE_DQUOTE {
+            if ke - ks == klen && yaml_slice_eq_lit(src, ks, ke, key) {
+                return Option::Some(v_id);
+            }
+        } else {
+            if yaml_key_matches_escaped(src, doc, k_id, key) {
+                return Option::Some(v_id);
+            }
+        }
+        k_id = doc[YAML_HDR_WORDS + v_id * YAML_NODE_WORDS + 5u32];
+    }
+    Option::None
+}
+
+// ============================================================================
+// Bulk-append YAML Writer
+// ============================================================================
+
+fn yaml_push_lit(out: Ref<Array<U8>>, lit: String) -> U32 {
+    if lit == null || lit.len == 0u32 { return out.length; }
+    var i = 0u32;
+    while i < lit.len { out.push(lit[i]); i = i + 1u32; }
+    out.length
+}
+
+fn yaml_str_needs_quote(s: Ref<Array<U8>>) -> Bool {
+    let n = s.length;
+    if n == 0u32 { return true; }
+    let b0 = s[0u32];
+    let blast = s[n - 1u32];
+    if b0 == 32u8 || b0 == 9u8 || blast == 32u8 || blast == 9u8 { return true; }
+    if b0 == 45u8 || b0 == 63u8 || b0 == 58u8 || b0 == 44u8 || b0 == 91u8 || b0 == 93u8 || b0 == 123u8 || b0 == 125u8 || b0 == 35u8 || b0 == 38u8 || b0 == 42u8 || b0 == 33u8 || b0 == 124u8 || b0 == 62u8 || b0 == 39u8 || b0 == 34u8 || b0 == 37u8 || b0 == 64u8 || b0 == 96u8 {
+        return true;
+    }
+    // Quote document markers "..." / "---" (and prefixes like "... ").
+    if n >= 3u32 && ((b0 == 46u8 && s[1u32] == 46u8 && s[2u32] == 46u8) || (b0 == 45u8 && s[1u32] == 45u8 && s[2u32] == 45u8)) {
+        if n == 3u32 || s[3u32] == 32u8 || s[3u32] == 9u8 { return true; }
+    }
+    if yaml_classify_plain(s, 0u32, n) != YAML_STR { return true; }
+    var i = 0u32;
+    while i < n {
+        let c = s[i];
+        if c < 32u8 || c == 127u8 { return true; }
+        if c == 58u8 && (i + 1u32 == n || s[i + 1u32] == 32u8 || s[i + 1u32] == 9u8) { return true; }
+        if c == 35u8 && i > 0u32 && (s[i - 1u32] == 32u8 || s[i - 1u32] == 9u8) { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn yaml_lit_eq(a: String, b: String) -> Bool {
+    if a.len != b.len { return false; }
+    var i = 0u32;
+    while i < a.len {
+        if a[i] != b[i] { return false; }
+        i = i + 1u32;
+    }
+    true
+}
+
+fn yaml_lit_needs_quote(s: String) -> Bool {
+    if s == null || s.len == 0u32 { return true; }
+    let n = s.len;
+    let b0 = s[0u32];
+    let blast = s[n - 1u32];
+    if b0 == 32u8 || b0 == 9u8 || blast == 32u8 || blast == 9u8 { return true; }
+    if b0 == 45u8 || b0 == 63u8 || b0 == 58u8 || b0 == 44u8 || b0 == 91u8 || b0 == 93u8 || b0 == 123u8 || b0 == 125u8 || b0 == 35u8 || b0 == 38u8 || b0 == 42u8 || b0 == 33u8 || b0 == 124u8 || b0 == 62u8 || b0 == 39u8 || b0 == 34u8 || b0 == 37u8 || b0 == 64u8 || b0 == 96u8 {
+        return true;
+    }
+    if n >= 3u32 && ((b0 == 46u8 && s[1u32] == 46u8 && s[2u32] == 46u8) || (b0 == 45u8 && s[1u32] == 45u8 && s[2u32] == 45u8)) {
+        if n == 3u32 || s[3u32] == 32u8 || s[3u32] == 9u8 { return true; }
+    }
+    if n == 1u32 && b0 == 126u8 { return true; }
+    if n == 4u32 {
+        if (b0 == 110u8 || b0 == 78u8) && (yaml_lit_eq(s, "null") || yaml_lit_eq(s, "Null") || yaml_lit_eq(s, "NULL")) { return true; }
+        if (b0 == 116u8 || b0 == 84u8) && (yaml_lit_eq(s, "true") || yaml_lit_eq(s, "True") || yaml_lit_eq(s, "TRUE")) { return true; }
+        if b0 == 46u8 && (yaml_lit_eq(s, ".inf") || yaml_lit_eq(s, ".Inf") || yaml_lit_eq(s, ".INF") || yaml_lit_eq(s, ".nan") || yaml_lit_eq(s, ".NaN") || yaml_lit_eq(s, ".NAN")) { return true; }
+    }
+    if n == 5u32 {
+        if (b0 == 102u8 || b0 == 70u8) && (yaml_lit_eq(s, "false") || yaml_lit_eq(s, "False") || yaml_lit_eq(s, "FALSE")) { return true; }
+        if b0 == 43u8 && (yaml_lit_eq(s, "+.inf") || yaml_lit_eq(s, "+.Inf") || yaml_lit_eq(s, "+.INF")) { return true; }
+    }
+    if (b0 >= 48u8 && b0 <= 57u8) || b0 == 43u8 || b0 == 46u8 {
+        var all_num = true;
+        var k = 0u32;
+        while k < n {
+            let c = s[k];
+            let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8) || c == 120u8 || c == 111u8 || c == 46u8 || c == 43u8 || c == 45u8;
+            if !ok { all_num = false; break; }
+            k = k + 1u32;
+        }
+        if all_num { return true; }
+    }
+    var i = 0u32;
+    while i < n {
+        let c = s[i];
+        if c < 32u8 || c == 127u8 { return true; }
+        if c == 58u8 && (i + 1u32 == n || s[i + 1u32] == 32u8 || s[i + 1u32] == 9u8) { return true; }
+        if c == 35u8 && i > 0u32 && (s[i - 1u32] == 32u8 || s[i - 1u32] == 9u8) { return true; }
+        i = i + 1u32;
+    }
+    false
+}
+
+fn yaml_write_quoted_lit(out: Ref<Array<U8>>, s: String) -> U32 {
+    let n = if s == null { 0u32 } else { s.len };
+    if n <= 4294967227u32 - out.length {
+        let _ = yaml_rt_reserve_u8(out, out.length + n + 4u32);
+    }
+    out.push(34u8);
+    var i = 0u32;
+    while i < n {
+        let c = s[i];
+        if c == 34u8 { out.push(92u8); out.push(34u8); }
+        else if c == 92u8 { out.push(92u8); out.push(92u8); }
+        else if c == 10u8 { out.push(92u8); out.push(110u8); }
+        else if c == 13u8 { out.push(92u8); out.push(114u8); }
+        else if c == 9u8 { out.push(92u8); out.push(116u8); }
+        else if c == 8u8 { out.push(92u8); out.push(98u8); }
+        else if c == 12u8 { out.push(92u8); out.push(102u8); }
+        else if c == 0u8 { out.push(92u8); out.push(48u8); }
+        else if c < 32u8 || c == 127u8 {
+            let hex = "0123456789abcdef";
+            out.push(92u8);
+            out.push(120u8);
+            out.push(hex[(u32_from_u8(c) >> 4u32) & 15u32]);
+            out.push(hex[u32_from_u8(c) & 15u32]);
+        } else {
+            out.push(c);
+        }
+        i = i + 1u32;
+    }
+    out.push(34u8);
+    out.length
+}
+
+fn yaml_write_quoted_bytes(out: Ref<Array<U8>>, s: Ref<Array<U8>>) -> U32 {
+    let n = s.length;
+    if n <= 4294967227u32 - out.length {
+        let _ = yaml_rt_reserve_u8(out, out.length + n + 4u32);
+    }
+    out.push(34u8);
+    var seg = 0u32;
+    var i = 0u32;
+    while i < n {
+        let c = s[i];
+        if c == 34u8 || c == 92u8 || c < 32u8 || c == 127u8 {
+            if i > seg { let _ = yaml_rt_append_slice(out, s, seg, i); }
+            if c == 34u8 { out.push(92u8); out.push(34u8); }
+            else if c == 92u8 { out.push(92u8); out.push(92u8); }
+            else if c == 10u8 { out.push(92u8); out.push(110u8); }
+            else if c == 13u8 { out.push(92u8); out.push(114u8); }
+            else if c == 9u8 { out.push(92u8); out.push(116u8); }
+            else if c == 8u8 { out.push(92u8); out.push(98u8); }
+            else if c == 12u8 { out.push(92u8); out.push(102u8); }
+            else if c == 0u8 { out.push(92u8); out.push(48u8); }
+            else {
+                let hex = "0123456789abcdef";
+                out.push(92u8);
+                out.push(120u8);
+                out.push(hex[(u32_from_u8(c) >> 4u32) & 15u32]);
+                out.push(hex[u32_from_u8(c) & 15u32]);
+            }
+            seg = i + 1u32;
+        }
+        i = i + 1u32;
+    }
+    if seg < n { let _ = yaml_rt_append_slice(out, s, seg, n); }
+    out.push(34u8);
+    out.length
+}
+
+pub fn yaml_write_indent(out: Ref<Array<U8>>, spaces: U32) -> U32 {
+    if spaces == 0u32 { return out.length; }
+    yaml_rt_fill(out, 32u32, spaces)
+}
+
+pub fn yaml_write_str(out: Ref<Array<U8>>, s: Ref<Array<U8>>) -> U32 {
+    if !yaml_str_needs_quote(s) {
+        return yaml_rt_append_slice(out, s, 0u32, s.length);
+    }
+    yaml_write_quoted_bytes(out, s)
+}
+
+pub fn yaml_write_str_lit(out: Ref<Array<U8>>, s: String) -> U32 {
+    if !yaml_lit_needs_quote(s) {
+        return yaml_push_lit(out, s);
+    }
+    yaml_write_quoted_lit(out, s)
+}
+
+pub fn yaml_write_key_bytes(out: Ref<Array<U8>>, key: Ref<Array<U8>>) -> U32 {
+    let _ = yaml_write_str(out, key);
+    out.push(58u8);
+    out.push(32u8);
+    out.length
+}
+
+pub fn yaml_write_key(out: Ref<Array<U8>>, key: String) -> U32 {
+    let _ = yaml_write_str_lit(out, key);
+    out.push(58u8);
+    out.push(32u8);
+    out.length
+}
+
+pub fn yaml_write_seq_item(out: Ref<Array<U8>>, indent: U32) -> U32 {
+    let _ = yaml_write_indent(out, indent);
+    out.push(45u8);
+    out.push(32u8);
+    out.length
+}
+
+pub fn yaml_write_bool(out: Ref<Array<U8>>, v: Bool) -> U32 {
+    if v { yaml_push_lit(out, "true") } else { yaml_push_lit(out, "false") }
+}
+
+pub fn yaml_write_null(out: Ref<Array<U8>>) -> U32 {
+    yaml_push_lit(out, "null")
+}
+
+pub fn yaml_write_i64(out: Ref<Array<U8>>, value: I64) -> U32 {
+    if value >= 0i64 {
+        var div = 1i64;
+        while div <= 100000000000000000i64 && value / div >= 10i64 { div = div * 10i64; }
+        while div != 0i64 {
+            let d = (value / div) % 10i64;
+            out.push(u8_from_u32_trunc(48u32 + u32_low(reinterpret::<U64>(d))));
+            div = div / 10i64;
+        }
+    } else {
+        out.push(45u8);
+        var div = 1i64;
+        while div <= 100000000000000000i64 && value / div <= -10i64 { div = div * 10i64; }
+        while div != 0i64 {
+            let d = 0i64 - ((value / div) % 10i64);
+            out.push(u8_from_u32_trunc(48u32 + u32_low(reinterpret::<U64>(d))));
+            div = div / 10i64;
+        }
+    }
+    out.length
+}
+
+fn yaml_f64_trunc_u64(x: F64) -> U64 {
+    if x <= 0.0 || ((reinterpret::<U64>(x) >> 52u64) & 2047u64) >= 2047u64 { return 0u64; }
+    let bits = reinterpret::<U64>(x);
+    let exp_biased = u32_low((bits >> 52u64) & 2047u64);
+    if exp_biased < 1023u32 { return 0u64; }
+    let e = exp_biased - 1023u32;
+    if e >= 64u32 { return 18446744073709551615u64; }
+    let mant = 4503599627370496u64 | (bits & 4503599627370495u64);
+    if e <= 52u32 { mant >> u64_from_u32(52u32 - e) } else { mant << u64_from_u32(e - 52u32) }
+}
+
+pub fn yaml_write_f64(out: Ref<Array<U8>>, val: F64) -> U32 {
+    if val != val { return yaml_push_lit(out, ".nan"); }
+    let bits = reinterpret::<U64>(val);
+    if ((bits >> 52u64) & 2047u64) >= 2047u64 {
+        return if val < 0.0 { yaml_push_lit(out, "-.inf") } else { yaml_push_lit(out, ".inf") };
+    }
+    let neg = (bits >> 63u64) != 0u64;
+    let v = reinterpret::<F64>(bits & 0x7fffffffffffffffu64);
+    if v == 0.0 {
+        if neg { out.push(45u8); }
+        out.push(48u8);
+        out.push(46u8);
+        out.push(48u8);
+        return out.length;
+    }
+    if v >= 1e16 || v < 1e-4 {
+        if neg { out.push(45u8); }
+        var m = v;
+        var exp = 0i32;
+        if m >= 1e256 { m = m / 1e256; exp = exp + 256; }
+        if m >= 1e128 { m = m / 1e128; exp = exp + 128; }
+        if m >= 1e64 { m = m / 1e64; exp = exp + 64; }
+        if m >= 1e32 { m = m / 1e32; exp = exp + 32; }
+        if m >= 1e16 { m = m / 1e16; exp = exp + 16; }
+        if m >= 1e8 { m = m / 1e8; exp = exp + 8; }
+        if m >= 1e4 { m = m / 1e4; exp = exp + 4; }
+        if m >= 1e2 { m = m / 1e2; exp = exp + 2; }
+        if m >= 10.0 { m = m / 10.0; exp = exp + 1; }
+        if m < 1e-255 { m = m * 1e256; exp = exp - 256; }
+        if m < 1e-127 { m = m * 1e128; exp = exp - 128; }
+        if m < 1e-63 { m = m * 1e64; exp = exp - 64; }
+        if m < 1e-31 { m = m * 1e32; exp = exp - 32; }
+        if m < 1e-15 { m = m * 1e16; exp = exp - 16; }
+        if m < 1e-7 { m = m * 1e8; exp = exp - 8; }
+        if m < 1e-3 { m = m * 1e4; exp = exp - 4; }
+        if m < 1e-1 { m = m * 1e2; exp = exp - 2; }
+        while m < 1.0 { m = m * 10.0; exp = exp - 1; }
+        while m >= 10.0 { m = m / 10.0; exp = exp + 1; }
+        let m_hi_f = m * 100000000.0;
+        var hi_i = yaml_f64_trunc_u64(m_hi_f);
+        let rem_f = m_hi_f - yaml_f64_from_u64(hi_i);
+        let rem_fc = if rem_f < 0.0 { 0.0 } else { rem_f };
+        var lo_i = yaml_f64_trunc_u64(rem_fc * 100000000.0 + 0.5);
+        if lo_i >= 100000000u64 {
+            lo_i = 0u64;
+            hi_i = hi_i + 1u64;
+        }
+        if hi_i >= 1000000000u64 {
+            hi_i = 100000000u64;
+            lo_i = 0u64;
+            exp = exp + 1;
+        }
+        if exp == 308 && (hi_i > 179769313u64 || (hi_i == 179769313u64 && lo_i > 48623157u64)) {
+            hi_i = 179769313u64;
+            lo_i = 48623157u64;
+        }
+        let lead = hi_i / 100000000u64;
+        let hi_frac = hi_i % 100000000u64;
+        out.push(u8_from_u32_trunc(48u32 + u32_low(lead)));
+        out.push(46u8);
+        if hi_frac == 0u64 && lo_i == 0u64 {
+            out.push(48u8);
+        } else {
+            var last_nz = out.length;
+            var rem = hi_frac;
+            var fdiv = 10000000u64; // 1e7
+            var k = 0u32;
+            while k < 8u32 {
+                let dig = u32_low(rem / fdiv);
+                out.push(u8_from_u32_trunc(48u32 + dig));
+                if dig != 0u32 { last_nz = out.length; }
+                rem = rem % fdiv;
+                if fdiv >= 10u64 { fdiv = fdiv / 10u64; }
+                k = k + 1u32;
+            }
+            if lo_i != 0u64 {
+                rem = lo_i;
+                fdiv = 10000000u64; // 1e7
+                k = 0u32;
+                while k < 8u32 {
+                    let dig = u32_low(rem / fdiv);
+                    out.push(u8_from_u32_trunc(48u32 + dig));
+                    if dig != 0u32 { last_nz = out.length; }
+                    rem = rem % fdiv;
+                    if fdiv >= 10u64 { fdiv = fdiv / 10u64; }
+                    k = k + 1u32;
+                }
+            }
+            let _ = yaml_rt_truncate_u8(out, last_nz);
+        }
+        out.push(101u8); // 'e'
+        if exp < 0 {
+            out.push(45u8);
+        } else {
+            out.push(43u8);
+        }
+        let ae = reinterpret::<U32>(if exp < 0 { 0 - exp } else { exp });
+        if ae < 10u32 {
+            out.push(48u8);
+            out.push(u8_from_u32_trunc(48u32 + ae));
+        } else if ae < 100u32 {
+            out.push(u8_from_u32_trunc(48u32 + ae / 10u32));
+            out.push(u8_from_u32_trunc(48u32 + ae % 10u32));
+        } else {
+            out.push(u8_from_u32_trunc(48u32 + ae / 100u32));
+            out.push(u8_from_u32_trunc(48u32 + (ae / 10u32) % 10u32));
+            out.push(u8_from_u32_trunc(48u32 + ae % 10u32));
+        }
+        return out.length;
+    }
+    let scale = 1000000u64;
+    var int_part = yaml_f64_trunc_u64(v);
+    var frac = 0u64;
+    if v < 4503599627370496.0 {
+        let fr = v - yaml_f64_from_u64(int_part);
+        let fc = if fr < 0.0 { 0.0 } else { fr };
+        frac = yaml_f64_trunc_u64(fc * 1000000.0 + 0.5);
+        if frac >= scale {
+            frac = frac - scale;
+            int_part = int_part + 1u64;
+        }
+    }
+    if neg { out.push(45u8); }
+    var udiv = 1u64;
+    while udiv <= 1000000000000000000u64 && int_part / udiv >= 10u64 { udiv = udiv * 10u64; }
+    while udiv != 0u64 {
+        out.push(u8_from_u32_trunc(48u32 + u32_low((int_part / udiv) % 10u64)));
+        udiv = udiv / 10u64;
+    }
+    out.push(46u8);
+    if frac == 0u64 {
+        out.push(48u8);
+        return out.length;
+    }
+    var rem = frac;
+    var fdiv = 100000u64;
+    var last_nz = out.length;
+    var k = 0u32;
+    while k < 6u32 {
+        let dig = u32_low(rem / fdiv);
+        out.push(u8_from_u32_trunc(48u32 + dig));
+        if dig != 0u32 { last_nz = out.length; }
+        rem = rem % fdiv;
+        if fdiv >= 10u64 { fdiv = fdiv / 10u64; }
+        k = k + 1u32;
+    }
+    let _ = yaml_rt_truncate_u8(out, last_nz);
+    out.length
+}

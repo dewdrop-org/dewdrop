@@ -517,6 +517,186 @@ class Host:
             trap("array storage exhausted")
         return 0
 
+    def _bytes_view(self, caller, reference):
+        return self.slot(self.rt_open_array(caller, reference)).words
+
+    def rt_ds_bytes_reserve(self, caller, output, capacity):
+        self._bytes_view(caller, output)
+        return 1 if (capacity & U32_MAX) <= 1073741824 else 0
+
+    def rt_ds_bytes_truncate(self, caller, buf_ref, new_len):
+        words = self._bytes_view(caller, buf_ref)
+        n = new_len & U32_MAX
+        if n < len(words):
+            del words[n:]
+        return len(words)
+
+    def rt_ds_bytes_append_zeros(self, caller, output, count):
+        words = self._bytes_view(caller, output)
+        c = count & U32_MAX
+        if c > U32_MAX - len(words):
+            trap("array storage exhausted")
+        words.extend(repeat(0, c))
+        return len(words)
+
+    def rt_ds_bytes_equal(self, caller, a_ref, a_start, b_ref, b_start, count):
+        a = self._bytes_view(caller, a_ref)
+        b = self._bytes_view(caller, b_ref)
+        as_, bs_, n = a_start & U32_MAX, b_start & U32_MAX, count & U32_MAX
+        if as_ > len(a) or n > len(a) - as_ or bs_ > len(b) or n > len(b) - bs_:
+            return 0
+        for i in range(n):
+            if (a[as_ + i] & 0xff) != (b[bs_ + i] & 0xff):
+                return 0
+        return 1
+
+    def rt_ds_bytes_compare(self, caller, a_ref, a_off, a_cnt, b_ref, b_off, b_cnt):
+        a = self._bytes_view(caller, a_ref)
+        b = self._bytes_view(caller, b_ref)
+        ao, ac = a_off & U32_MAX, a_cnt & U32_MAX
+        bo, bc = b_off & U32_MAX, b_cnt & U32_MAX
+        la = 0 if ao >= len(a) else min(ac, len(a) - ao)
+        lb = 0 if bo >= len(b) else min(bc, len(b) - bo)
+        for i in range(min(la, lb)):
+            ba, bb = a[ao + i] & 0xff, b[bo + i] & 0xff
+            if ba != bb:
+                return (-1 if ba < bb else 1) & U32_MAX
+        if la < lb:
+            return (-1) & U32_MAX
+        return 1 if la > lb else 0
+
+    def rt_ds_bytes_find_byte(self, caller, hay_ref, start, end, needle):
+        h = self._bytes_view(caller, hay_ref)
+        s = start & U32_MAX
+        stop = min(end & U32_MAX, len(h))
+        nb = needle & 0xff
+        if s >= stop:
+            return U32_MAX
+        for i in range(s, stop):
+            if (h[i] & 0xff) == nb:
+                return i
+        return U32_MAX
+
+    def rt_ds_bytes_rfind_byte(self, caller, buf_ref, end_arg, needle):
+        h = self._bytes_view(caller, buf_ref)
+        stop = min(end_arg & U32_MAX, len(h))
+        nb = needle & 0xff
+        for i in range(stop - 1, -1, -1):
+            if (h[i] & 0xff) == nb:
+                return i
+        return U32_MAX
+
+    def rt_ds_bytes_find_slice(self, caller, hay_ref, first, needle_ref):
+        h = self._bytes_view(caller, hay_ref)
+        nd = self._bytes_view(caller, needle_ref)
+        f = first & U32_MAX
+        if f > len(h):
+            return U32_MAX
+        if not nd:
+            return f
+        if len(nd) > len(h) - f:
+            return U32_MAX
+        hb = bytes(x & 0xff for x in h[f:])
+        nb = bytes(x & 0xff for x in nd)
+        idx = hb.find(nb)
+        return (f + idx) if idx >= 0 else U32_MAX
+
+    def rt_ds_bytes_append_slice(self, caller, dst_ref, src_ref, start, end):
+        dst = self._bytes_view(caller, dst_ref)
+        src = self._bytes_view(caller, src_ref)
+        s = start & U32_MAX
+        lim = min(end & U32_MAX, len(src))
+        if s >= lim:
+            return len(dst)
+        count = lim - s
+        if count > 4294967231 - len(dst):
+            trap("array storage exhausted")
+        chunk = [x & 0xff for x in src[s:lim]]
+        dst.extend(chunk)
+        return len(dst)
+
+    def rt_ds_bytes_fill(self, caller, dst_ref, byte, count):
+        dst = self._bytes_view(caller, dst_ref)
+        b, c = byte & 0xff, count & U32_MAX
+        if c == 0:
+            return len(dst)
+        if c > 4294967231 - len(dst):
+            trap("array storage exhausted")
+        dst.extend(repeat(b, c))
+        return len(dst)
+
+    def rt_ds_bytes_patch_slice(self, caller, dst_ref, dst_off, src_ref, src_off, count):
+        n = count & U32_MAX
+        if n == 0:
+            return 0
+        dst = self._bytes_view(caller, dst_ref)
+        src = self._bytes_view(caller, src_ref)
+        off, s = dst_off & U32_MAX, src_off & U32_MAX
+        if off > len(dst) or n > len(dst) - off or s > len(src) or n > len(src) - s:
+            trap("array index out of bounds")
+        chunk = array("I", (x & 0xff for x in src[s:s + n]))
+        dst[off:off + n] = chunk
+        return 0
+
+    def rt_ds_bytes_ascii_case(self, caller, buf_ref, to_upper):
+        buf = self._bytes_view(caller, buf_ref)
+        if to_upper:
+            for i, x in enumerate(buf):
+                b = x & 0xff
+                if 97 <= b <= 122:
+                    buf[i] = b - 32
+        else:
+            for i, x in enumerate(buf):
+                b = x & 0xff
+                if 65 <= b <= 90:
+                    buf[i] = b + 32
+        return len(buf)
+
+    def rt_ds_bytes_eq_ci(self, caller, a_ref, a_start, b_ref, b_start, count):
+        a = self._bytes_view(caller, a_ref)
+        b = self._bytes_view(caller, b_ref)
+        as_, bs_, n = a_start & U32_MAX, b_start & U32_MAX, count & U32_MAX
+        if as_ > len(a) or n > len(a) - as_ or bs_ > len(b) or n > len(b) - bs_:
+            return 0
+        for i in range(n):
+            ba, bb = a[as_ + i] & 0xff, b[bs_ + i] & 0xff
+            if 65 <= ba <= 90:
+                ba += 32
+            if 65 <= bb <= 90:
+                bb += 32
+            if ba != bb:
+                return 0
+        return 1
+
+    def rt_ds_bytes_ascii_prefix(self, caller, src_ref, start):
+        src = self._bytes_view(caller, src_ref)
+        s = start & U32_MAX
+        if s >= len(src):
+            return 0
+        i = s
+        while i < len(src) and (src[i] & 0xff) < 128:
+            i += 1
+        return i - s
+
+    def rt_ds_utf8_valid(self, caller, src_ref):
+        src = self._bytes_view(caller, src_ref)
+        if len(src) > 1073741824:
+            return 0
+        try:
+            bytes(x & 0xff for x in src).decode("utf-8")
+            return 1
+        except UnicodeDecodeError:
+            return 0
+
+    def rt_ds_utf8_char_count(self, caller, src_ref):
+        src = self._bytes_view(caller, src_ref)
+        if len(src) > 1073741824:
+            return U32_MAX
+        try:
+            return len(bytes(x & 0xff for x in src).decode("utf-8"))
+        except UnicodeDecodeError:
+            return U32_MAX
+
     def rt_view_len64(self, caller, reference):
         return self.rt_array_length64(caller, self.rt_open_array(caller, reference))
 
