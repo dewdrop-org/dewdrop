@@ -4430,6 +4430,44 @@ fn mvn_dom_event_safe(tape: Words, local_fresh: Words, mut_ev: Words, loops: Wor
     true
 }
 
+fn mvn_vec_lane_offset(tape: Words, base: U32, idx: U32, max_lanes: U32) -> U32 {
+    if idx == base { return 0; }
+    if tape[base] == OP_CONST && tape[idx] == OP_CONST {
+        let bv = constant_bits_at(tape, base);
+        let iv = constant_bits_at(tape, idx);
+        if iv >= bv && iv - bv < u32_pair(max_lanes, 0) { return u32_low(iv - bv); }
+        return U32_MAX;
+    }
+    if tape[idx] == OP_I32_ADD {
+        let il = unalias(tape, tape[idx + 1]);
+        let ir = unalias(tape, tape[idx + 2]);
+        if il == base && tape[ir] == OP_CONST {
+            let off = constant_bits_at(tape, ir);
+            if off < u32_pair(max_lanes, 0) { return u32_low(off); }
+        } else if ir == base && tape[il] == OP_CONST {
+            let off = constant_bits_at(tape, il);
+            if off < u32_pair(max_lanes, 0) { return u32_low(off); }
+        } else if tape[base] == OP_I32_ADD {
+            let bl = unalias(tape, tape[base + 1]);
+            let br = unalias(tape, tape[base + 2]);
+            var b_root = 0u32;
+            var b_off = 0u64;
+            if tape[br] == OP_CONST { b_root = bl; b_off = constant_bits_at(tape, br); }
+            else if tape[bl] == OP_CONST { b_root = br; b_off = constant_bits_at(tape, bl); }
+            if b_root != 0 {
+                var i_root = 0u32;
+                var i_off = 0u64;
+                if tape[ir] == OP_CONST { i_root = il; i_off = constant_bits_at(tape, ir); }
+                else if tape[il] == OP_CONST { i_root = ir; i_off = constant_bits_at(tape, il); }
+                if i_root == b_root && i_off >= b_off && i_off - b_off < u32_pair(max_lanes, 0) {
+                    return u32_low(i_off - b_off);
+                }
+            }
+        }
+    }
+    U32_MAX
+}
+
 // Per-owner Memory Value Numbering + Dominator Load/Len CSE + bounded Store-to-Load Forwarding:
 // CSE identical checked array/view loads and lengths across dominating blocks and forward recent
 // dominating stores, preserving valid facts across unrelated memory operations, provably distinct
@@ -4546,6 +4584,11 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
     let dom_next = &dom_next_buf;
     if !has_match { append_zero_words(dom_head, 256); }
     var carry_blk = 0u32;
+    var vst_own = 0u32;
+    var vst_base = 0u32;
+    var vst_vec = 0u32;
+    var vst_op = 0u32;
+    var vst_row = 0u32;
     row = 7;
     while row < end {
         let op = tape[row];
@@ -4554,6 +4597,7 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
             continue;
         }
         if op == OP_BLOCK {
+            vst_vec = 0;
             if row != carry_blk {
                 var ti = 0u32;
                 while ti < tab.length { tab[ti + 3] = 0; ti = ti + 5; }
@@ -4563,6 +4607,7 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
             continue;
         }
         if op == OP_BRANCH {
+            vst_vec = 0;
             var nb = row + 7;
             while nb < end {
                 let nop = tape[nb];
@@ -4605,6 +4650,40 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
                 if mvn_scalar_val_type(rty) && args_ok {
                     let own = unalias(tape, tape[args + 1]);
                     let idx = if is_len { 0u32 } else { unalias(tape, tape[tape[args + 2] + 1]) };
+                    // Intra-block vector store/load -> scalar load forwarding (eliminates STLF stalls).
+                    if is_load && vst_vec != 0 && own == vst_own &&
+                        row > vst_row && x86_schedule_span(tape, vst_row, row) <= 32 * 7 {
+                        let v_ok_u64 = (vst_op == 588 || vst_op == 584) &&
+                            (svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET64) && (rty == TY_U64 || rty == TY_I64);
+                        let v_ok_u32 = (vst_op == 587 || vst_op == 583) &&
+                            (svc == SVC_ARRAY_GET32 || svc == SVC_VIEW_GET32) && (rty == TY_U32 || rty == TY_I32);
+                        let v_ok_f64 = (vst_op == 586 || vst_op == 582) &&
+                            (svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET64) && rty == TY_F64;
+                        if v_ok_u64 || v_ok_u32 || v_ok_f64 {
+                            let nlanes = if v_ok_u32 { 8u32 } else { 4u32 };
+                            let lane = mvn_vec_lane_offset(tape, vst_base, idx, nlanes);
+                            if lane < nlanes {
+                                var lnk_v = tape[row + 2];
+                                while lnk_v != 0 && tape[lnk_v] == OP_ARG_LINK {
+                                    let nxt_v = tape[lnk_v + 2];
+                                    tape[lnk_v] = OP_TOMBSTONE;
+                                    tape[lnk_v + 1] = 0;
+                                    tape[lnk_v + 2] = 0;
+                                    tape[lnk_v + 3] = 0;
+                                    tape[lnk_v + 4] = 0;
+                                    tape[lnk_v + 5] = 0;
+                                    lnk_v = nxt_v;
+                                }
+                                tape[row] = OP_VEC_EXTRACT_BASE + lane;
+                                tape[row + 1] = vst_vec;
+                                tape[row + 2] = 0;
+                                tape[6] = tape[6] | 64u32;
+                                changed = true;
+                                row = row + 7;
+                                continue;
+                            }
+                        }
+                    }
                     var hit = 0u32;
                     var ti = 0u32;
                     while ti < tab.length {
@@ -4676,6 +4755,7 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
                     }
                 }
             } else if is_store {
+                vst_vec = 0;
                 let args = tape[row + 2];
                 let a1 = if args >= 7 && args < end { tape[args + 2] } else { 0u32 };
                 let a2 = if a1 >= 7 && a1 < end { tape[a1 + 2] } else { 0u32 };
@@ -4707,6 +4787,7 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
                     while ti < tab.length { tab[ti + 3] = 0; ti = ti + 5; }
                 }
             } else if is_push {
+                vst_vec = 0;
                 let args = tape[row + 2];
                 if args >= 7 && args < end {
                     let own = unalias(tape, tape[args + 1]);
@@ -4722,6 +4803,7 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
                     while ti < tab.length { tab[ti + 3] = 0; ti = ti + 5; }
                 }
             } else if !is_readonly {
+                vst_vec = 0;
                 var ti = 0u32;
                 while ti < tab.length {
                     if tab[ti + 3] != 0 {
@@ -4740,6 +4822,7 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
             }
         } else if op == OP_CALL {
             if !total_leaf(module, tape[row + 1]) {
+                vst_vec = 0;
                 var ti = 0u32;
                 while ti < tab.length {
                     if tab[ti + 3] != 0 {
@@ -4755,8 +4838,26 @@ fn x86_cse_dominating_loads(tape: Words, module: Words, result_node: U32) -> Boo
             op == 24 || op == 38 || op == 6 || op == 8 || op == 14 || op == 15 ||
             (op >= 18 && op <= 20) || op == 43 || op == 47 ||
             op == OP_UNREACHABLE || op == OP_TRAP || packed_mem_op(op) || native_effect_op(op) || byte_reduce_opcode(op) {
+            vst_vec = 0;
             var ti = 0u32;
             while ti < tab.length { tab[ti + 3] = 0; ti = ti + 5; }
+            if op == 586 || op == 587 || op == 588 || op == 582 || op == 583 || op == 584 {
+                let args_v = tape[row + 2];
+                let a1_v = if args_v >= 7 && args_v < end { tape[args_v + 2] } else { 0u32 };
+                if a1_v >= 7 && a1_v < end {
+                    let is_vst = op >= 586;
+                    let a2_v = if is_vst { tape[a1_v + 2] } else { 0u32 };
+                    let vval = if is_vst { if a2_v >= 7 && a2_v < end { unalias(tape, tape[a2_v + 1]) } else { 0u32 } } else { row };
+                    let exp_ty = if op == 586 || op == 582 { 48u32 } else if op == 587 || op == 583 { 46u32 } else { 47u32 };
+                    if vval >= 7 && vval < end && tape[vval + 6] == exp_ty {
+                        vst_own = unalias(tape, tape[args_v + 1]);
+                        vst_base = unalias(tape, tape[a1_v + 1]);
+                        vst_vec = vval;
+                        vst_op = op;
+                        vst_row = row;
+                    }
+                }
+            }
         }
         row = row + 7;
     }
