@@ -3,8 +3,8 @@
  * `wasm32-unknown` modules directly in the browser playground.
  *
  * Implements Dew's bounded region semantics:
- *   - 80 LIFO activation scratch slots with O(1) mark/restore reclamation
- *   - Fixed structs/enums (`object`) and growable arrays (`array`, `array_u8`)
+ *   - 256 LIFO activation scratch slots with O(1) mark/restore reclamation
+ *   - Fixed structs/enums (`object`) and growable arrays (`array`, `array_u8`, multi-word elements)
  *   - Zero-copy borrowed views (`borrow_array`, `view_*`)
  *   - Generational element references (`array_ref`, `ref_*`)
  *   - Bounded 256-frame recursion guards (`recur_enter`, `recur_leave`)
@@ -28,7 +28,6 @@ interface ScratchSlot {
   gen: number;
   live: boolean;
   words: number[];
-  words64: bigint[];
   bytes: number[];
 }
 
@@ -52,7 +51,9 @@ export interface ExecutionResult {
   peakScratchSlots: number;
 }
 
-const MAX_SCRATCH_SLOTS = 80;
+const MAX_SCRATCH_SLOTS = 256;
+const MAX_ARENA_SLOTS = 256;
+const ARENA_HANDLE = 0x80000000;
 const MAX_RECUR_DEPTH = 256;
 
 const NUMERIC_TRAP_REASONS: Record<number, string> = {
@@ -68,6 +69,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
   const startMs = performance.now();
   const stdoutLines: string[] = [];
   const slots: ScratchSlot[] = [];
+  const arenaSlots: ScratchSlot[] = [];
   let scratchTop = 0;
   let peakScratchSlots = 0;
   let recurDepth = 0;
@@ -78,7 +80,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
 
   function allocSlot(kind: ScratchSlot['kind'], initialWords = 0): number {
     if (scratchTop >= MAX_SCRATCH_SLOTS) {
-      throw new DewRuntimeTrap('scratch region exhausted (80-slot limit)');
+      throw new DewRuntimeTrap(`scratch region exhausted (${MAX_SCRATCH_SLOTS}-slot limit)`);
     }
     const id = scratchTop++;
     if (scratchTop > peakScratchSlots) peakScratchSlots = scratchTop;
@@ -89,15 +91,38 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       gen,
       live: true,
       words: initialWords > 0 ? new Array<number>(initialWords).fill(0) : [],
-      words64: initialWords > 0 ? new Array<bigint>(Math.ceil(initialWords / 2)).fill(0n) : [],
       bytes: [],
     };
     return id;
   }
 
-  function getLiveSlot(id: number): ScratchSlot {
+  function allocArena(initialWords: number): number {
+    if (arenaSlots.length >= MAX_ARENA_SLOTS) {
+      throw new DewRuntimeTrap(`recursive arena exhausted (${MAX_ARENA_SLOTS}-slot limit)`);
+    }
+    const idx = arenaSlots.length;
+    arenaSlots.push({
+      kind: 'object',
+      gen: 1,
+      live: true,
+      words: initialWords > 0 ? new Array<number>(initialWords).fill(0) : [],
+      bytes: [],
+    });
+    return (ARENA_HANDLE | idx) | 0;
+  }
+
+  function getLiveSlot(rawId: number): ScratchSlot {
+    const id = rawId >>> 0;
+    if ((id & ARENA_HANDLE) !== 0) {
+      const aIdx = id & ~ARENA_HANDLE;
+      const slot = arenaSlots[aIdx];
+      if (!slot || !slot.live) {
+        throw new DewRuntimeTrap(`invalid arena handle (${aIdx})`);
+      }
+      return slot;
+    }
     const slot = slots[id];
-    if (!slot || !slot.live || id < 0 || id >= scratchTop) {
+    if (!slot || !slot.live || id >= scratchTop) {
       throw new DewRuntimeTrap(`invalid or reclaimed scratch handle (${id})`);
     }
     return slot;
@@ -167,28 +192,37 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
 
   function read64(slot: ScratchSlot, index: number): bigint {
     const i = index >>> 0;
-    if (i >= slot.words64.length) {
-      throw new DewRuntimeTrap(`64-bit index ${i} out of bounds (len ${slot.words64.length})`);
+    const off = i * 2;
+    if (off + 1 >= slot.words.length) {
+      throw new DewRuntimeTrap(`64-bit index ${i} out of bounds (len ${slot.words.length >>> 1})`);
     }
-    return slot.words64[i];
+    const lo = BigInt(slot.words[off] >>> 0);
+    const hi = BigInt(slot.words[off + 1] >>> 0);
+    return BigInt.asIntN(64, lo | (hi << 32n));
   }
 
   function write64(slot: ScratchSlot, index: number, val: bigint): bigint {
     const i = index >>> 0;
-    if (slot.kind === 'array' && i === slot.words64.length) {
-      slot.words64.push(val);
+    const off = i * 2;
+    const u = BigInt.asUintN(64, val);
+    const lo = Number(u & 0xffffffffn) | 0;
+    const hi = Number((u >> 32n) & 0xffffffffn) | 0;
+    if (slot.kind === 'array' && off === slot.words.length) {
+      slot.words.push(lo, hi);
       return val;
     }
-    if (i >= slot.words64.length) {
-      throw new DewRuntimeTrap(`64-bit write index ${i} out of bounds (len ${slot.words64.length})`);
+    if (off + 1 >= slot.words.length) {
+      throw new DewRuntimeTrap(`64-bit write index ${i} out of bounds (len ${slot.words.length >>> 1})`);
     }
-    slot.words64[i] = val;
+    slot.words[off] = lo;
+    slot.words[off + 1] = hi;
     return val;
   }
 
   function push64(slot: ScratchSlot, val: bigint): number {
-    const idx = slot.words64.length;
-    slot.words64.push(val);
+    const idx = slot.words.length >>> 1;
+    const u = BigInt.asUintN(64, val);
+    slot.words.push(Number(u & 0xffffffffn) | 0, Number((u >> 32n) & 0xffffffffn) | 0);
     return idx;
   }
 
@@ -225,20 +259,20 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       if (callPermits > 0) callPermits -= 1;
       return 0;
     },
-    object: (words: number) => allocSlot('object', words >>> 0),
+    object: (words: number, arena = 0) => (arena ? allocArena(words >>> 0) : allocSlot('object', words >>> 0)),
     array: () => allocSlot('array', 0),
     array_u8: () => allocSlot('array_u8', 0),
     array_length: (id: number) => {
       const s = getLiveSlot(id);
       return s.kind === 'array_u8' ? s.bytes.length : s.words.length;
     },
-    array_length64: (id: number) => getLiveSlot(id).words64.length,
+    array_length64: (id: number) => getLiveSlot(id).words.length >>> 1,
     copy: (id: number) => {
       const src = getLiveSlot(id);
-      const dstId = allocSlot(src.kind, 0);
-      const dst = slots[dstId];
+      const isArena = ((id >>> 0) & ARENA_HANDLE) !== 0;
+      const dstId = isArena ? allocArena(src.words.length) : allocSlot(src.kind, 0);
+      const dst = getLiveSlot(dstId);
       dst.words = src.words.slice();
-      dst.words64 = src.words64.slice();
       dst.bytes = src.bytes.slice();
       return dstId;
     },
@@ -247,7 +281,6 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       const src = getLiveSlot(srcId);
       dst.kind = src.kind;
       dst.words = src.words.slice();
-      dst.words64 = src.words64.slice();
       dst.bytes = src.bytes.slice();
       return dstId;
     },
@@ -257,6 +290,62 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     get64: (id: number, idx: number) => read64(getLiveSlot(id), idx),
     set64: (id: number, idx: number, val: bigint) => write64(getLiveSlot(id), idx, val),
     push64: (id: number, val: bigint) => push64(getLiveSlot(id), val),
+    push_words: (id: number, srcId: number, srcOff: number, words: number) => {
+      const slot = getLiveSlot(id);
+      const source = getLiveSlot(srcId);
+      const off = srcOff >>> 0;
+      const count = words >>> 0;
+      if (slot.kind !== 'array') {
+        throw new DewRuntimeTrap('array storage exhausted');
+      }
+      if (off > source.words.length || count > source.words.length - off) {
+        throw new DewRuntimeTrap('invalid aggregate field extent');
+      }
+      const oldWords = slot.words.length;
+      for (let k = 0; k < count; k += 1) {
+        slot.words.push(source.words[off + k] | 0);
+      }
+      return oldWords;
+    },
+    get_words: (id: number, index: number, dstId: number, words: number) => {
+      const slot = getLiveSlot(id);
+      const target = getLiveSlot(dstId);
+      const count = words >>> 0;
+      if (count === 0 || count > target.words.length) {
+        throw new DewRuntimeTrap('invalid aggregate field extent');
+      }
+      const off = (index >>> 0) * count;
+      if (off >= slot.words.length || count > slot.words.length - off) {
+        throw new DewRuntimeTrap(`array index ${index >>> 0} out of bounds`);
+      }
+      for (let k = 0; k < count; k += 1) {
+        target.words[k] = slot.words[off + k] | 0;
+      }
+      return dstId;
+    },
+    set_words: (id: number, index: number, srcId: number, srcOff: number, words: number) => {
+      const slot = getLiveSlot(id);
+      const source = getLiveSlot(srcId);
+      const offSrc = srcOff >>> 0;
+      const count = words >>> 0;
+      if (count === 0 || offSrc > source.words.length || count > source.words.length - offSrc) {
+        throw new DewRuntimeTrap('invalid aggregate field extent');
+      }
+      const off = (index >>> 0) * count;
+      if (off < slot.words.length && count <= slot.words.length - off) {
+        for (let k = 0; k < count; k += 1) {
+          slot.words[off + k] = source.words[offSrc + k] | 0;
+        }
+        return 0;
+      }
+      if (off === slot.words.length && slot.kind === 'array') {
+        for (let k = 0; k < count; k += 1) {
+          slot.words.push(source.words[offSrc + k] | 0);
+        }
+        return 0;
+      }
+      throw new DewRuntimeTrap(`array index ${index >>> 0} out of bounds`);
+    },
     borrow_array: (id: number) => {
       const s = getLiveSlot(id);
       const h = nextHandle++;
@@ -273,7 +362,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
       const s = resolveView(h);
       return s.kind === 'array_u8' ? s.bytes.length : s.words.length;
     },
-    view_len64: (h: bigint) => resolveView(h).words64.length,
+    view_len64: (h: bigint) => resolveView(h).words.length >>> 1,
     view_get: (h: bigint, idx: number) => read32(resolveView(h), idx),
     view_get64: (h: bigint, idx: number) => read64(resolveView(h), idx),
     view_set: (h: bigint, idx: number, val: number) => write32(resolveView(h), idx, val),
@@ -283,7 +372,7 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     array_ref: (id: number, idx: number) => {
       const s = getLiveSlot(id);
       const i = idx >>> 0;
-      const len = Math.max(s.words.length, s.words64.length, s.bytes.length);
+      const len = Math.max(s.words.length, s.bytes.length);
       if (i >= len) throw new DewRuntimeTrap(`reference index ${i} out of bounds (len ${len})`);
       const h = nextHandle++;
       refs.set(h, { slot: id, gen: s.gen, index: i });
@@ -308,7 +397,20 @@ export async function runCompiledWasm(wasmBytes: Uint8Array): Promise<ExecutionR
     numeric_trap: (reason: number) => {
       throw new DewRuntimeTrap(NUMERIC_TRAP_REASONS[reason] ?? `checked runtime trap (code ${reason})`);
     },
-    region: () => 0,
+    region: (destId: number, offset: number, srcId: number, origin: number, words: number) => {
+      const target = getLiveSlot(destId).words;
+      const source = getLiveSlot(srcId).words;
+      const dstOff = offset >>> 0;
+      const srcOff = origin >>> 0;
+      const count = words >>> 0;
+      if (dstOff + count > target.length || srcOff + count > source.length) {
+        throw new DewRuntimeTrap('invalid aggregate field extent');
+      }
+      for (let k = 0; k < count; k += 1) {
+        target[dstOff + k] = source[srcOff + k] | 0;
+      }
+      return 0;
+    },
     slot_probe: () => 0,
     view_probe: () => 0,
     checked_state: () => 0,

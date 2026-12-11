@@ -34,9 +34,9 @@ test "only runs under Wasmtime" {
 1. **Automatic project discovery:** If you pass no file paths, `dew test` walks upward from the current directory to the nearest `dew.json` (falling back to the current directory). It collects:
    - `src/**/*.dew` (or `<root>/*.dew` if there is no `src/` directory), **plus**
    - `tests/**/*.dew`, sorted deterministically.
-2. **Explicit file lists:** Pass files directly when you want full control (including stdlib files):
+2. **Explicit file lists & automatic stdlib resolution:** Pass files directly when you want to test a subset—`dew` automatically resolves any referenced `stdlib/*.dew` modules (or reads `"stdlib"` from `dew.json`; pass `--no-auto-stdlib` to opt out):
    ```sh
-   ./dew test app.dew stdlib/numbers.dew stdlib/bytes.dew
+   ./dew test app.dew
    ```
 3. **Compilation & isolation:** The runner invokes `<compiler> --test` once to compile all active tests into exported test entries (suppressing `main`/`run`), then links and executes each test in its own fresh process in source order. Returning normally passes; trapping (including `assert(false)`) fails that test and continues running the remaining tests.
 
@@ -115,8 +115,8 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 | `-Dtarget` value | Output Format | Default `-Dos` | Other Allowed `-Dos` |
 | --- | --- | --- | --- |
 | `x86_64`, `x86_64-fp16` | Relocatable ELF64 object (x86-64-v3 AVX2/FMA/BMI by default; scalar-only under `-Dno_simd=true` / `-Dprofile=kernel`) | Host OS (`linux`, `macos`, `windows`) | `linux`, `macos`, `windows`, `unknown`, `none` |
-| `aarch64`, `aarch64-fp16` | Relocatable ELF64 object | Host OS | `linux`, `macos`, `windows`, `unknown` |
-| `riscv64`, `riscv64-fp16` | Relocatable ELF64 object | Host OS | `linux`, `unknown` |
+| `aarch64`, `aarch64-fp16` | Relocatable ELF64 object (128-bit NEON auto-vectorization) | Host OS | `linux`, `macos`, `windows`, `unknown` |
+| `riscv64`, `riscv64-fp16` | Relocatable ELF64 object (scalar RV64GC default; `-Drvv=true` enables VLEN-agnostic RVV 1.0 auto-vectorization) | Host OS | `linux`, `unknown` |
 | `wasm32-wasi`, `wasm32-wasi-fp16` | Multi-memory core Wasm module | `wasi` | *(only `wasi`)* |
 | `wasm32-unknown`, `wasm32-unknown-fp16` | Multi-memory core Wasm module | `unknown` | `facet` |
 | `wasm32-js` (`wasm-js`), `wasm32-js-fp16` *(self-hosted)* | Multi-memory Wasm + `DEWJS01` ESM metadata | `js` | *(only `js`)* |
@@ -127,9 +127,9 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 
 | Platform | Linking Model | Runtime Characteristics |
 | --- | --- | --- |
-| **Linux x86-64 / AArch64 / RV64** | Static ELF, **zero libc** (`lld -flavor gnu -static`; auto-links OpenSSL only if `stdlib/tls.dew` is used) | Full checked runtime, parallel scoped tasks, streams/sync FS, IPv4/IPv6 TCP+UDP, DNS, HTTP/TLS, RVV 1.0 SIMD on RV64, self-hosted compiler host |
-| **macOS x86-64 / AArch64** | ELF translated to Mach-O, links `libSystem` | Checked runtime, `MAP_JIT` code publication, parallel scoped tasks (pthreads), self-hosted compiler host |
-| **Windows x86-64 / AArch64** | ELF translated to COFF, imports `kernel32` | Checked runtime, parallel scoped tasks (Win32), SysV-to-Win64 thunks; x86-64 supports compiler host |
+| **Linux x86-64 / AArch64 / RV64** | Static ELF, **zero libc** (`dewlink` / `lld -flavor gnu -static`; on-demand runtime linking, executable DCE, auto-links OpenSSL only if `stdlib/tls.dew` is used) | Full checked runtime, parallel scoped tasks, streams/sync FS, IPv4/IPv6 TCP+UDP, DNS, HTTP/TLS, AVX2 / 128-bit NEON / opt-in `-Drvv=true` RVV 1.0 auto-vectorization, self-hosted compiler host |
+| **macOS x86-64 / AArch64** | ELF translated to Mach-O, links `libSystem` | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS), `MAP_JIT` code publication, parallel scoped tasks (pthreads), self-hosted compiler host *(host TLS remains Linux-only; desktop archives ship native `dewdrop`/`dewbug`/`dewdis` + Python `dew` wrapper + Wasm fmt/LSP)* |
+| **Windows x86-64 / AArch64** | ELF translated to COFF, imports `kernel32` (and `ws2_32.dll` on demand when networking is used) | Full native checked runtime & stdlib parity (streams, sync FS, clocks, args/env, processes, IPv4/IPv6 TCP+UDP/DNS via Winsock2 thunks), parallel scoped tasks (Win32), SysV-to-Win64 thunks; x86-64 supports compiler host *(host TLS remains Linux-only)* |
 | **Wasm WASI Preview 1** | Core Wasm merged with checked runtime + `wasi.wat` | Multi-memory command (`_start` + `memory`), files (preopen), clocks, serial tasks, WASI self-hosted compiler |
 | **Wasm WASI 0.2 (pure `--wasi2`)** | Adapter-free WASI 0.2 component (`link_wasm.py --wasi2`) | Native WASI 0.2 FS, streams, clocks, and IPv4/IPv6 TCP + UDP with zero Preview 1 adapter |
 | **Wasm WASI 0.2 Sockets (legacy)** | Component wrapped via `wasm-tools` + `--wasi-sockets-adapter` | Preview 1 command + WASI 0.2 IPv4 TCP (`net.dew`, `http.dew`) |
@@ -140,7 +140,7 @@ Select output targets with `-Dtarget=TARGET` and override the OS seen by `#featu
 
 ## 4. Linking Executables, WebAssembly Commands & ESM Bundles
 
-The compiler always emits an unlinked object (`.o`) or core module (`.wasm`). Dewdrop includes three linkers in `scripts/` that automatically compile, cache, and link the checked Dew runtime for you:
+The compiler always emits an unlinked object (`.o`) or core module (`.wasm`). Dewdrop's self-hosted `dewlink` (`dew link` / `dew build`, plus the reference linkers in `scripts/`) automatically compiles, caches, and links only the required checked runtime groups on demand, applying executable dead-function elimination (DCE) to keep binaries compact:
 
 ### Native linking (`dew build` and `scripts/link_native.py`)
 
@@ -169,7 +169,7 @@ Useful native linking flags (accepted by `link_native.py`, `dew build`, and `dew
 - `--link-arg ARG` — pass an extra raw flag to the native linker (e.g., `--link-arg=-Wl,--gc-sections` or `--link-arg=-Wl,-rpath,$ORIGIN`).
 - `--lockfile path/to/dew.lock` — supply an explicit package lockfile.
 - `--host-tls` — explicitly link the Linux host OpenSSL provider (auto-enabled when `ds_tls_*` symbols are referenced).
-- `--runtime-dew build/dewdrop-dew` *(for `link_native.py`)* — compile the checked runtime with the self-hosted compiler (default uses `build/dewdrop`).
+- `--runtime-dew build/dewdrop-dew` *(for `link_native.py`)* — specify the self-hosted compiler binary used to compile runtime objects.
 - `--compiler-host` / `--debugger-host` *(for `link_native.py`)* — link the compiler-driver I/O layer or `dewbug` OS debugger host adapter.
 
 ### WebAssembly linking (`scripts/link_wasm.py`)
@@ -270,7 +270,7 @@ extern fn ping(code: U32) -> U32
 
 ### Foreign ABI rules
 
-- **Up to 32 scalar parameters** in the self-hosted compiler (standard ABI stack spillover past 6 int / 8 FP on SysV x86-64 or 8 int / 8 FP on AAPCS64 and RV64; Goose bootstrap supports up to 6) and either a scalar result or `Unit` (void ABI / zero-result Wasm type).
+- **Up to 32 scalar parameters** (standard ABI stack spillover past 6 int / 8 FP on SysV x86-64 or 8 int / 8 FP on AAPCS64 and RV64) and either a scalar result or `Unit` (void ABI / zero-result Wasm type).
 - **No dynamic aggregates, `String`, SIMD vectors, or `Ref<...>`** at native/core-Wasm foreign or `export fn` boundaries (only the runtime's internal `extern "rt"` `ds_*` helpers can take checked array references; `wasm32-js` additionally hoists strings, structs, enums, and arrays across the JS ESM boundary). Keep foreign objects on the foreign side behind opaque `U64`/`U32` handles.
 - **Runtime gates:** Every non-freestanding foreign call is automatically bracketed with `dd_enter`/`dd_leave` runtime gates.
 - **No unwinding through Dew frames:** Dew's normal return path reclaims scratch slots and updates recursion/foreign-call depth. Never let a Rust panic or C++ exception unwind across a Dew boundary—catch it inside the foreign `extern "C"` wrapper (e.g., `std::panic::catch_unwind`) and return a scalar status/sentinel value.
@@ -342,7 +342,7 @@ extern "@example/math" {
      }
    }
    ```
-   Top-level `"libc"` and `"libs"` fields inside `"native"` apply to all native platforms and can be extended or overridden per platform under `"platforms"`.
+   Top-level `"libc"` and `"libs"` fields inside `"native"` apply to all native platforms and can be extended or overridden per platform under `"platforms"`. Application manifests can also declare `"stdlib": ["io", "flags", ...]` to pin standard library modules explicitly alongside automatic symbol-based resolution.
 3. Unmatched namespaces become host imports on Wasm, or an unresolved-namespace error on native (unless bound via `--link-provider` or permitted via `--allow-extern`).
 
 **Next:** [Scoped Concurrency & SIMD Programming →](07-concurrency-and-simd.md)

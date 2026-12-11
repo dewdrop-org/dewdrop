@@ -18,7 +18,7 @@ export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
   },
   {
     id: 'borrows',
-    label: 'Borrows & Arrays',
+    label: 'Borrows, Arrays & for',
     filename: 'borrows.dew',
     code: `fn push_copy(items: Array<U32>, value: U32) -> U32 {
     items.push(value)
@@ -27,24 +27,78 @@ export const PLAYGROUND_EXAMPLES: PlaygroundExample[] = [
 fn fill_squares(dst: Ref<Array<U32>>, count: U32) -> U32 {
     guard count == 0 return 0
     var i: U32 = 1
-    var sum: U32 = 0
     while i <= count {
-        let sq = i * i
-        dst.push(sq)
-        sum = sum + sq
+        dst.push(i * i)
         i = i + 1
     }
-    sum
+    dst.len
 }
 
 pub fn main() -> U32 {
     let nums: Array<U32> = []
-    let sum = fill_squares(&nums, 6)
+    // Dot-call auto-borrows owned Array<U32> -> Ref<Array<U32>> (zero copy)
+    let filled = nums.fill_squares(6)
     let copy_len = push_copy(nums, 999)
 
-    write("borrowed len = "); log_u32(nums.len)
+    var sum: U32 = 0
+    for sq in nums {
+        sum = sum + sq
+    }
+
+    write("borrowed len = "); log_u32(filled)
     write("by-value len = "); log_u32(copy_len)
     write("sum of squares = "); log_u32(sum)
+    0
+}
+`,
+  },
+  {
+    id: 'struct-arrays',
+    label: 'Struct Arrays & Methods',
+    filename: 'points.dew',
+    code: `struct Point {
+    x: U32
+    y: U32
+}
+
+struct Path {
+    points: Array<Point>
+    mut scale: U32
+}
+
+fn Point::new(x: U32, y: U32) -> Point {
+    Point::{ x: x; y: y }
+}
+
+fn Point::manhattan(p: Point) -> U32 {
+    p.x + p.y
+}
+
+fn sum_distances(points: Ref<Array<Point>>) -> U32 {
+    guard points.len == 0 return 0
+    var total: U32 = 0
+    for p in points {
+        total = total + p.manhattan()
+    }
+    total
+}
+
+fn Path::total_score(path: Path) -> U32 {
+    path.points.sum_distances() * path.scale
+}
+
+pub fn main() -> U32 {
+    let route = Path::{
+        points: [Point::new(3, 4), Point::new(5, 12)]
+        scale: 1
+    }
+    route.points.push(Point::new(8, 10))
+
+    let dist = route.points.sum_distances()
+    let score = route.total_score()
+    write("points = "); log_u32(route.points.len)
+    write("dist   = "); log_u32(dist)
+    write("score  = "); log_u32(score)
     0
 }
 `,
@@ -58,13 +112,17 @@ pub fn main() -> U32 {
     y: U32
 }
 
+fn Vec2::new(x: U32, y: U32) -> Vec2 {
+    Vec2::{ x: x; y: y }
+}
+
 fn divide_or_zero(a: U32, b: U32) -> U32 {
     guard b == 0 return 0
     a / b
 }
 
 pub fn main() -> U32 {
-    let p = Vec2::{ x: 20; y: 22 }
+    let p = Vec2::new(20, 22)
     let safe_zero = divide_or_zero(100, 0)
     let quotient = divide_or_zero(126, 3)
 
@@ -78,7 +136,7 @@ pub fn main() -> U32 {
   },
   {
     id: 'enums',
-    label: 'Enums & Match',
+    label: 'Enums, Match & Array<Enum>',
     filename: 'shapes.dew',
     code: `enum Shape {
     Empty
@@ -86,7 +144,7 @@ pub fn main() -> U32 {
     Rect { width: U32; height: U32 }
 }
 
-fn area(s: Shape) -> U32 {
+fn Shape::area(s: Shape) -> U32 {
     match s {
         Empty => 0
         Circle(r) => r * r * 3
@@ -100,15 +158,22 @@ fn safe_div(a: U32, b: U32) -> Option<U32> {
 }
 
 pub fn main() -> U32 {
-    let a = area(Shape::Circle(5))
-    let b = area(Shape::Rect::{ width: 6; height: 7 })
-    let avg = match safe_div(a + b, 3) {
+    let shapes: Array<Shape> = [
+        Shape::Circle(5),
+        Shape::Rect::{ width: 6; height: 7 },
+        Shape::Empty,
+    ]
+    var total: U32 = 0
+    for s in shapes {
+        total = total + s.area()
+    }
+    let avg = match safe_div(total, 3) {
         Some(v) => v
         None => 0
     }
 
-    write("circle ~ "); log_u32(a)
-    write("rect   = "); log_u32(b)
+    write("shapes = "); log_u32(shapes.len)
+    write("total  = "); log_u32(total)
     write("ratio  = "); log_u32(avg)
     0
 }
@@ -116,22 +181,26 @@ pub fn main() -> U32 {
   },
   {
     id: 'dot-calls',
-    label: 'Generics & Dot Chains',
+    label: 'Type Methods & Dot Chains',
     filename: 'chains.dew',
     code: `struct Vec2 {
     x: U32
     y: U32
 }
 
-fn translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
+fn Vec2::new(x: U32, y: U32) -> Vec2 {
+    Vec2::{ x: x; y: y }
+}
+
+fn Vec2::translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
     Vec2::{ x: v.x + dx; y: v.y + dy }
 }
 
-fn scale(v: Vec2, k: U32) -> Vec2 {
+fn Vec2::scale(v: Vec2, k: U32) -> Vec2 {
     Vec2::{ x: v.x * k; y: v.y * k }
 }
 
-fn manhattan(v: Vec2) -> U32 {
+fn Vec2::manhattan(v: Vec2) -> U32 {
     v.x + v.y
 }
 
@@ -140,7 +209,7 @@ fn identity<t>(x: t) -> t {
 }
 
 pub fn main() -> U32 {
-    let dist = Vec2::{ x: 3; y: 4 }
+    let dist = Vec2::new(3, 4)
         .translate(2, 1)
         .scale(4)
         .manhattan()

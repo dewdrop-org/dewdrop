@@ -53,11 +53,11 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | Path | Role |
 | --- | --- |
 | `self_host/` | Self-hosted Dew compiler (build order lives in `self_host/sources.txt`). |
-| `runtime/checked/` | Production checked runtime written in `freestanding;` Dew (memory, references, traps, tasks, collections, streams/FS/sockets/TLS, stdlib `ds_*` intrinsics). |
+| `runtime/checked/` | Production checked runtime written in `freestanding;` Dew (memory, packed `Array<U8>`, references, traps, tasks, collections, Linux/macOS/Windows streams/FS/proc/sockets/TLS, SWAR/SIMD & stdlib `ds_*` intrinsics). |
 | `runtime/driver/` | Freestanding Dew compiler host (CLI options, feature B-tree, sliding source windows, tape packing, `test` launcher). |
 | `runtime/bench/` | Freestanding native benchmark harness for `dew bench`. |
-| `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly, WAT adapters, and WASI 0.2 WIT interfaces. |
-| `stdlib/` | 46 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`). |
+| `runtime/linux/`, `runtime/foundation/`, `runtime/wasm/` | Minimal OS/ABI assembly (Linux, macOS, Windows/Winsock2 thunks), WAT adapters, and WASI 0.2 WIT interfaces. |
+| `stdlib/` | 58 standard library `.dew` modules (`stdlib/README.md` and `docs/guide/05-stdlib-handbook.md`), with type-namespaced methods across 39 modules. |
 | `tooling/` | Self-hosted Dew developer tooling: `dew`, `dewlink`, `dewtest`, `dewbench`, `dewfmt`, `dewbug`, the Linux package installer `dewpkg` (`tooling/dewpkg/`, host OpenSSL), and the Wasm-backed language service core (`tooling/analysis/`). |
 | `dewbug/` | 100% self-hosted Dew-native debugger (DWARF/PDB/Mach-O/PE decoders, `in_tape_reter`, stdio DAP server, OS hosts). |
 | `debugger/` | Frozen Python DAP debugger reference oracle (LLDB/Wasmtime). |
@@ -68,7 +68,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | `dew` | Top-level CLI wrapper (`./dew` compiles to stdout; `./dew build`, `./dew fmt`, `./dew test`, `./dew bench`, `./dew dump ir`). |
 
 ### Self-hosted compiler (`build/dewdrop-dew`)
-- **`build/dewdrop-dew` (via `./dew`):** Self-hosted Dew compiler (the former Goose Stage-0 bootstrap was retired after `v0.1.0` / tag `bootstrap-goose-final`). Multi-file inputs or **seekable** stdin (pipes fail with exit `2`), writes artifact to stdout. Supports `x86_64` (AVX2/FMA/BMI v3 by default), `aarch64`, `riscv64`, `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), up to 32 parameters (warning above 6 on x86-64, 8 on AArch64/RV64), `spawn`/`join`, `guard`, `--test`, `--bench`, `--time-passes`, and `--debug-info=line|full` (`line` only on Wasm; not a bare boolean flag).
+- **`build/dewdrop-dew` (via `./dew`):** Self-hosted Dew compiler (the former Goose Stage-0 bootstrap was retired after `v0.1.0` / tag `bootstrap-goose-final`). Multi-file inputs or **seekable** stdin (pipes fail with exit `2`), writes artifact to stdout; `./dew` auto-resolves stdlib modules via `dew.json` and `stdlib/manifest.json` (`--no-auto-stdlib` to opt out). Supports `x86_64` (AVX2/FMA/BMI v3 by default), `aarch64` (128-bit NEON auto-vectorization), `riscv64` (scalar RV64GC default; `-Drvv=true` for VLEN-agnostic RVV 1.0 auto-vectorization), `wasm32-wasi`, `wasm32-unknown`, `wasm32-js` (`wasm-js`) (+ `-fp16`), general `Array<T>` element types & struct-owned growable arrays, type-namespaced functions (`fn Type::name<t>(...) -> Ret`) with value/ref method aliasing, on-demand runtime linking & executable DCE, up to 32 parameters (warning above 6 on x86-64, 8 on AArch64/RV64), `spawn`/`join`, `guard`, `--test`, `--bench`, `--time-passes`, and `--debug-info=line|full` (`line` only on Wasm; not a bare boolean flag).
 - **Seed bootstrap (`just self-host`):** Compiles `self_host/` through a 3-stage fixed point (`seed -> stage1 -> stage2 -> stage3`, verifying `cmp stage2 stage3`) using `DEW_SEED_COMPILER`, an existing local/installed `dewdrop`, or the latest published GitHub release fetched and SHA-256-verified by `scripts/install.sh`.
 
 ---
@@ -88,7 +88,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 
 ### Dew & Compiler Invariants
 - **Check the spec first:** Read [`docs/dew-syntax.md`](docs/dew-syntax.md) (and [`docs/runtime-foundation.md`](docs/runtime-foundation.md) for freestanding runtime work) before changing syntax, semantics, or ABI behavior.
-- **Named-field & decorator syntax:** Separate struct/enum named fields, constructors (`Point::{ x: 1; y: 2 }`), and named patterns (`Point { x; y }`) with **newlines or semicolons (`;`)**, never commas. Decorators always use `#` (`#repr`, `#align`, `#non_zero`, `#section`, `#locality`, `#feature`), never `@`.
+- **Named-field, method & decorator syntax:** Separate struct/enum named fields, constructors (`Point::{ x: 1; y: 2 }`), and named patterns (`Point { x; y }`) with **newlines or semicolons (`;`)**, never commas. Decorators always use `#` (`#repr`, `#align`, `#non_zero`, `#section`, `#locality`, `#feature`), never `@`. Type-namespaced functions use `fn Type::name<t>(...) -> Ret`; transparent `type` aliases require explicit `Alias::name(...)` qualification while concrete structs/enums/built-ins support dot-calls with automatic `T` ↔ `Ref<T>` aliasing.
 - **Seed-release compatibility in `self_host/`:** Ensure `self_host/` remains compilable by the latest published Dewdrop release (which CI downloads as the stage-0 seed compiler) before introducing new syntax into the compiler's own source.
 - **Freestanding purity & safety:** Any file compiled with `freestanding;` must not introduce implicit runtime calls, checked traps, or managed allocations. Freestanding `ds_*` kernels must validate all caller-mutable `Array<U64>` header fields against actual backing capacities before dereferencing, and remember that freestanding compilation does not automatically inline private helpers on hot paths.
 - **SSA constants & `OP_DEBUG` preservation:** Use named constants in `self_host/ir_opcodes.dew` (`OP_*`, `CODE_FLAG_*`, `MOD_*`) instead of raw opcode literals (`op == 4`, `op == 16`) or ad-hoc bit numbers. Every optimization pass that scans or rewrites SSA tape rows must preserve `OP_DEBUG` (`op == 16`) so `--opt=release --debug-info=full` emits byte-identical `.text` to `--opt=release`.

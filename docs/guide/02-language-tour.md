@@ -153,25 +153,41 @@ fn check_positive(n: I32) -> Unit {
 ```
 
 Key rules:
-- **Up to 32 parameters** per function in the self-hosted compiler (31 if returning a dynamic aggregate, since the hidden destination uses one ABI slot). When ABI parameters exceed the target's register argument count (**6** on x86-64, **8** on AArch64 and RV64; silent on Wasm), arguments spill cleanly on the stack and the compiler emits a target-aware spill warning. *(The Goose bootstrap compiler is limited to 6 ABI parameters.)*
+- **Up to 32 parameters** per function (31 if returning a dynamic aggregate, since the hidden destination uses one ABI slot). When ABI parameters exceed the target's register argument count (**6** on x86-64, **8** on AArch64 and RV64; silent on Wasm), arguments spill cleanly on the stack and the compiler emits a target-aware spill warning.
 - **Explicit early return:** `return expr` exits early; bare `return` returns `Unit`.
 - **Visibility:** `pub fn` exports a function at the native/Wasm ABI boundary *if* its parameters and return type are host-representable scalars (or JS-hoistable types on `wasm32-js`); otherwise it remains callable within the Dew package.
 - **Evaluation order:** Function arguments, struct initializers, array elements, and binary operands always evaluate strictly **left to right**.
 
-### First-parameter method calls
+### Type-namespaced functions & method calls
 
-Any free function taking at least one parameter can be called with dot-call syntax, where the receiver is passed as the first argument (`value.f(arg)` is syntax sugar for `f(value, arg)`):
+You can declare functions directly inside a type's namespace with `fn Type::name<t>(...) -> Ret` (where `Type` is a `struct`, `enum`, `type` alias, or built-in type such as `Array`, `String`, `U32`, or `F64`), or write ordinary free functions. Both can be called positionally (`Type::name(value, arg)`, `f(value, arg)`) or with **first-parameter method call** syntax (`value.name(arg)`, `value.f(arg)`):
 
 ```dew
-fn scale(n: U32, factor: U32) -> U32 { n * factor }
+struct Vec2 { x: U32; y: U32 }
+
+fn Vec2::new(x: U32, y: U32) -> Vec2 { Vec2::{ x: x; y: y } }
+fn Vec2::translate(v: Vec2, dx: U32, dy: U32) -> Vec2 {
+    Vec2::{ x: v.x + dx; y: v.y + dy }
+}
+fn Vec2::manhattan(v: Vec2) -> U32 { v.x + v.y }
+
 fn identity<t>(x: t) -> t { x }
 
-let total = (21u32)
-    .scale(2u32)
+let total = Vec2::new(10, 12)
+    .translate(8, 12)
+    .manhattan()
     .identity::<U32>() // 42
 ```
 
-First-parameter method calls work with primitives, structs, enums, strings, arrays, `Ref<Array<T>>`, and generic functions (both inferred and with explicit `::<Type>` arguments). Member and method chains starting with `.` may continue across lines without parentheses. The receiver evaluates before the remaining arguments, and by-value copy vs. `Ref<...>` borrow semantics are identical to a positional call. Built-in array `.push(item)` always takes precedence on arrays.
+Method resolution and **value/ref aliasing** rules:
+- **Type namespace first:** `receiver.method(args...)` checks `Type::method` on the receiver's type namespace first (unwrapping `Ref<T>` and `Ref<Array<T>>` to `T`/`Array`), then falls back to a free function `method`. Type-namespaced methods never collide with free functions or identically named methods on other types.
+- **Automatic `T` ↔ `Ref<T>` receiver aliasing:** Exact receiver matches win first; otherwise:
+  - An owned `Array<T>` receiver auto-borrows to `Ref<Array<T>>` (so `items.append_in_place(3)` works without `&items`).
+  - A borrowed `Ref<Array<T>>` receiver opens to `Array<T>` (keeping by-value copy semantics).
+  - An element reference `Ref<T>` receiver dereferences to `T`.
+- **Transparent `type` aliases:** Aliases such as `type HashMap = Array<U64>` or `type Flags = Array<U8>` erase to their underlying type during type resolution—call their namespaced functions with explicit qualification (`Flags::new(...)`, `Flags::parse(&cli)`, `HashMap::put(&m, k, v)`), while dot-calls dispatch on the underlying type (`Array`).
+- **Built-in `.push`:** On growable arrays and views, built-in `items.push(item)` is used unless a user-defined `fn Array::push` is declared in scope.
+- **Multi-line chains:** Member and method chains starting with `.` may continue across lines without extra parentheses. The receiver always evaluates before the remaining arguments.
 
 ### Function guards (`guard`)
 
@@ -237,23 +253,29 @@ fn sum_up_to(limit: U32) -> U32 {
 
 `break` and `continue` target the innermost loop and do not carry values.
 
-### Iterating over arrays
+### Iterating over arrays (`for` and `while`)
 
-In the self-hosted compiler, iterate over a growable `Array<T>` or borrowed `Ref<Array<T>>` with an indexed `while` loop:
+Use `for` loops to iterate directly over any growable `Array<T>` or borrowed `Ref<Array<T>>` (including tuple destructuring on `Array<(A, B)>`), or use an indexed `while` loop when you need the element index:
 
 ```dew
 fn sum_array(items: Ref<Array<I32>>) -> I32 {
-    var i = 0u32
     var total = 0
-    while i < items.len {
-        total = total + items[i]
-        i = i + 1
+    for value in items {
+        total = total + value
+    }
+    total
+}
+
+fn sum_pairs(pairs: Ref<Array<(U32, U32)>>) -> U32 {
+    var total = 0u32
+    for (a, b) in pairs {
+        total = total + a + b
     }
     total
 }
 ```
 
-> **Note:** Dew does not have general range syntax (`0..10`) or iterator protocols. `for entry in array { ... }` is accepted by the Goose bootstrap compiler, while indexed `while` loops work in both compilers.
+> **Note:** Dew does not have general range syntax (`0..10`) or iterator protocols—use `for item in array` for array traversal and `while` for numeric ranges or index-based loops.
 
 ---
 
@@ -305,18 +327,19 @@ Built-in features always defined by the compiler:
 - `target` — e.g., `"x86_64"`, `"aarch64"`, `"riscv64"`, `"wasm32-wasi"`, `"wasm32-unknown"`, `"wasm32-js"`, or their `"-fp16"` variants.
 - `os` — `"linux"`, `"macos"`, `"windows"`, `"wasi"`, `"facet"`, `"js"`, or `"unknown"`.
 - `runtime` — set automatically by `dew test` (`"native"`, `"wasmtime"`, or `"slipstream"`).
+- `rvv` — pass `-Drvv=true` on `riscv64` to opt into VLEN-agnostic RVV 1.0 auto-vectorization (default `riscv64` stays scalar RV64GC).
 
 Expressions support `==`, `!=`, `&&` (higher precedence), `||`, and parentheses. Unset custom flags make `==` false and `!=` true. Excluded declarations are skipped by the lexer, so keep their braces and string literals balanced.
 
 ---
 
-## 9. Five Things That Surprise Newcomers
+## 9. Six Things That Surprise Newcomers
 
-1. **Strings don't support `==` on content:** `a == b` on `String` is only valid when comparing against `null` (`s != null`). Use `bytes_equal(a, b)` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings--builders-stdlibbytesdew-stdlibbuffersdew) to compare string contents.
+1. **Strings don't support `==` on content:** `a == b` on `String` is only valid when comparing against `null` (`s != null`). Use `String::eq(a, b)` or `bytes_equal(a, b)` from [`stdlib/bytes.dew`](05-stdlib-handbook.md#5-bytes-strings--builders-stdlibbytesdew-stdlibbuffersdew) to compare string contents.
 2. **Named fields use newlines or `;`, not commas:** Write `Point::{ x: 1; y: 2 }` (or put each field on its own line), never `Point::{ x: 1, y: 2 }`. The same rule applies to struct definitions, named enum variants, and named patterns.
-3. **Arrays are copied on by-value calls:** Passing `items: Array<U32>` gives the callee an independent copy! To mutate an array—or avoid copying it—pass `&items` to a parameter of type `Ref<Array<U32>>`.
+3. **Arrays are copied on by-value calls:** Passing `items: Array<U32>` gives the callee an independent copy! To mutate an array—or avoid copying it—pass `&items` to a parameter of type `Ref<Array<U32>>` (or dot-call a `Ref<Array<U32>>` method, which auto-borrows `&items`).
 4. **No implicit integer widening:** `1u8 + 1u32` is a compile error. Write `u32_from_u8(1u8) + 1u32`.
 5. **Unsuffixed integers default to `I32`, not `U32`:** When writing a `U32` loop counter without a type annotation, write `var i = 0u32` (or `var i: U32 = 0`).
-6. **No `import` statements:** Pass all files belonging to your package (including any `stdlib/*.dew` modules you use) together on the command line.
+6. **No `import` statements:** Project `.dew` files share one flat scope (`dew` auto-discovers `src/**/*.dew` next to `dew.json` and auto-resolves `stdlib/*.dew` modules from referenced symbols or `dew.json` `"stdlib"`; pass `--no-auto-stdlib` or invoke `dewdrop-dew` directly if you want manual stdlib file lists).
 
 **Next:** [Data Modeling, Generics & Pattern Matching →](03-types-and-patterns.md)
