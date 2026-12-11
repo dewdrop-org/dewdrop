@@ -3625,6 +3625,104 @@ fn x86_compact_live_probes(raw_probes: Words, out_probes: Words, actions: Words)
     }
 }
 
+// Analyze a loop-header OP_MUTABLE_PHI: verify every forward incoming edge provides
+// a U32 constant and every backedge increments `phi` by a small positive U32 constant
+// (or preserves `phi`). Returns `u32_pair(min_init, max_step)` with `max_init` checked
+// against `max_init_lim`, or `U64_MAX` if not provable.
+fn x86_loop_phi_const_monotonic(tape: Words, phi: U32, blk: U32, lb: U32, max_init_lim: U64) -> U64 {
+    var min_init = U64_MAX;
+    var max_init = 0u64;
+    var max_step = 0u64;
+    var have_init = false;
+    var have_back = false;
+    var e = 7u32;
+    while e < tape.length {
+        if tape[e] == OP_EDGE && tape[e + 2] == blk {
+            var v = 0u32;
+            if tape[e + 6] == phi {
+                v = unalias(tape, tape[e + 1]);
+            } else {
+                var mv = tape[e + 3];
+                while mv != 0 {
+                    if live_move(tape, mv) && tape[mv + 6] == phi {
+                        v = unalias(tape, tape[mv + 1]);
+                        break;
+                    }
+                    mv = tape[mv + 2];
+                }
+            }
+            if v == 0 { return U64_MAX; }
+            if e < blk {
+                if tape[v] != OP_CONST { return U64_MAX; }
+                let cv = constant_bits_at(tape, v);
+                if cv > 4294967295u64 || cv > max_init_lim { return U64_MAX; }
+                if cv < min_init { min_init = cv; }
+                if cv > max_init { max_init = cv; }
+                have_init = true;
+            } else if e > blk && e <= lb {
+                if v == phi {
+                    have_back = true;
+                } else if tape[v] == OP_I32_ADD {
+                    let al = unalias(tape, tape[v + 1]);
+                    let ar = unalias(tape, tape[v + 2]);
+                    var step = 0u64;
+                    if al == phi && tape[ar] == OP_CONST { step = constant_bits_at(tape, ar); }
+                    else if ar == phi && tape[al] == OP_CONST { step = constant_bits_at(tape, al); }
+                    else { return U64_MAX; }
+                    if step == 0u64 || step > 1048576u64 { return U64_MAX; }
+                    if step > max_step { max_step = step; }
+                    have_back = true;
+                } else {
+                    return U64_MAX;
+                }
+            } else {
+                return U64_MAX;
+            }
+        }
+        e = e + 7;
+    }
+    if !have_init || !have_back { return U64_MAX; }
+    u32_pair(u32_low(min_init), u32_low(max_step))
+}
+
+fn x86_u32_sub_no_underflow(tape: Words, base: U32, c: U64, at_row: U32) -> Bool {
+    if base < 7 || c == 0u64 || c >= 2147483648u64 { return false; }
+    let bop = tape[base];
+    if bop == OP_I32_ADD {
+        let al = unalias(tape, tape[base + 1]);
+        let ar = unalias(tape, tape[base + 2]);
+        if tape[ar] == OP_CONST && constant_bits_at(tape, ar) >= c &&
+            x86_u32_add_no_wrap(tape, al, constant_bits_at(tape, ar), base) { return true; }
+        if tape[al] == OP_CONST && constant_bits_at(tape, al) >= c &&
+            x86_u32_add_no_wrap(tape, ar, constant_bits_at(tape, al), base) { return true; }
+        return false;
+    }
+    if bop == OP_MUTABLE_PHI {
+        let blk = tape[base + 2];
+        if blk >= 7 && blk < tape.length && tape[blk] == OP_BLOCK && tape[blk + 2] > blk {
+            let lb = tape[blk + 2];
+            var br = blk + 7;
+            while br < lb && tape[br] != OP_BRANCH && tape[br] != OP_EDGE && tape[br] != OP_BLOCK { br = br + 7; }
+            if at_row > br && at_row < lb && br < lb && tape[br] == OP_BRANCH && tape[br + 2] > br && tape[br + 2] < lb && tape[br + 6] > lb {
+                let p = unalias(tape, tape[br + 1]);
+                if p >= 7 && (tape[p] == OP_I32_LT_U || tape[p] == OP_I32_LE_U) && unalias(tape, tape[p + 1]) == base {
+                    let mono = x86_loop_phi_const_monotonic(tape, base, blk, lb, 4294967295u64);
+                    if mono != U64_MAX && u32_pair(u32_low(mono), 0) >= c {
+                        let max_step = u32_pair(u32_high(mono), 0);
+                        let pr = unalias(tape, tape[p + 2]);
+                        if pr >= 7 && tape[pr] == OP_CONST && constant_bits_at(tape, pr) + max_step <= 4294967295u64 { return true; }
+                        if pr >= 7 && tape[pr] == OP_RUNTIME_CALL {
+                            let rsvc = tape[pr + 1] & RUNTIME_SVC_MASK;
+                            if rsvc == 5 || rsvc == 12 || rsvc == 19 || rsvc == 20 { return true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn x86_u32_add_no_wrap(tape: Words, base: U32, c: U64, at_row: U32) -> Bool {
     if base < 7 || c >= 2147483648u64 { return false; }
     let bop = tape[base];
@@ -3653,12 +3751,48 @@ fn x86_u32_add_no_wrap(tape: Words, base: U32, c: U64, at_row: U32) -> Bool {
             while br < lb && tape[br] != OP_BRANCH && tape[br] != OP_EDGE && tape[br] != OP_BLOCK { br = br + 7; }
             if at_row > br && at_row < lb && br < lb && tape[br] == OP_BRANCH && tape[br + 2] > br && tape[br + 2] < lb && tape[br + 6] > lb {
                 let p = unalias(tape, tape[br + 1]);
-                if p >= 7 && (tape[p] == OP_I32_LT_U || tape[p] == OP_I32_LE_U) && unalias(tape, tape[p + 1]) == base {
+                if p >= 7 && (tape[p] == OP_I32_LT_U || tape[p] == OP_I32_LE_U) {
+                    let pl = unalias(tape, tape[p + 1]);
                     let pr = unalias(tape, tape[p + 2]);
-                    if pr >= 7 && tape[pr] == OP_CONST && constant_bits_at(tape, pr) + c <= 4294967295u64 { return true; }
-                    if pr >= 7 && tape[pr] == OP_RUNTIME_CALL {
-                        let rsvc = tape[pr + 1] & RUNTIME_SVC_MASK;
-                        if (rsvc == 5 || rsvc == 12 || rsvc == 19 || rsvc == 20) && c <= 2147483647u64 { return true; }
+                    if pl == base {
+                        if pr >= 7 && tape[pr] == OP_CONST && constant_bits_at(tape, pr) + c <= 4294967295u64 { return true; }
+                        if pr >= 7 && tape[pr] == OP_RUNTIME_CALL {
+                            let rsvc = tape[pr + 1] & RUNTIME_SVC_MASK;
+                            if (rsvc == 5 || rsvc == 12 || rsvc == 19 || rsvc == 20) && c <= 2147483647u64 { return true; }
+                        }
+                    } else if pl >= 7 && tape[pl] == OP_I32_ADD {
+                        let al = unalias(tape, tape[pl + 1]);
+                        let ar = unalias(tape, tape[pl + 2]);
+                        var k_add = 0u64;
+                        if al == base && tape[ar] == OP_CONST { k_add = constant_bits_at(tape, ar); }
+                        else if ar == base && tape[al] == OP_CONST { k_add = constant_bits_at(tape, al); }
+                        if k_add >= c && k_add <= 1048576u64 {
+                            let mono = x86_loop_phi_const_monotonic(tape, base, blk, lb, 2147483647u64 - k_add);
+                            if mono != U64_MAX {
+                                let max_step = u32_pair(u32_high(mono), 0);
+                                if pr >= 7 && tape[pr] == OP_CONST && constant_bits_at(tape, pr) + max_step <= 4294967295u64 { return true; }
+                                if pr >= 7 && tape[pr] == OP_RUNTIME_CALL {
+                                    let rsvc = tape[pr + 1] & RUNTIME_SVC_MASK;
+                                    if rsvc == 5 || rsvc == 12 || rsvc == 19 || rsvc == 20 { return true; }
+                                }
+                            }
+                        }
+                    }
+                } else if p >= 7 && (tape[p] == OP_I32_GE_U || tape[p] == OP_I32_GT_U) {
+                    let pl = unalias(tape, tape[p + 1]);
+                    let pr = unalias(tape, tape[p + 2]);
+                    if pl >= 7 && tape[pl] == OP_I32_SUB && unalias(tape, tape[pl + 2]) == base &&
+                        pr >= 7 && tape[pr] == OP_CONST {
+                        let sub_n = unalias(tape, tape[pl + 1]);
+                        if sub_n >= 7 && tape[sub_n] == OP_CONST {
+                            let n_val = constant_bits_at(tape, sub_n);
+                            let m_raw = constant_bits_at(tape, pr);
+                            let m_val = if tape[p] == OP_I32_GT_U { m_raw + 1u64 } else { m_raw };
+                            if n_val <= 2147483647u64 && c <= m_val {
+                                let mono = x86_loop_phi_const_monotonic(tape, base, blk, lb, n_val);
+                                if mono != U64_MAX && u32_pair(u32_high(mono), 0) <= m_val { return true; }
+                            }
+                        }
                     }
                 }
             }
