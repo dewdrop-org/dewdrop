@@ -1617,6 +1617,426 @@ fn native_local_pure_cse(tape: Words, result: U32) -> Unit {
     }
 }
 
+// Height-reducing associative integer addition reassociation (OP_DEBUG-invariant).
+fn native_reassoc_int_adds(tape: Words, result: U32) -> U32 {
+    let end = tape.length;
+    if end < 35 { return result; }
+    let n_rows = row_index(end);
+    // Quick check: need at least two integer adds in the tape.
+    var add_cnt = 0u32;
+    var chk = 7u32;
+    while chk < end {
+        let cop = tape[chk];
+        if cop == OP_I32_ADD || cop == OP_I64_ADD {
+            add_cnt = add_cnt + 1;
+            if add_cnt >= 2 { break; }
+        }
+        chk = chk + 7;
+    }
+    if add_cnt < 2 { return result; }
+
+    let ucnt_buf: Array<U32> = [];
+    let blk_buf: Array<U32> = [];
+    let seq_buf: Array<U32> = [];
+    let ht_buf: Array<U32> = [];
+    let ucnt = &ucnt_buf;
+    let blk_id = &blk_buf;
+    let seq = &seq_buf;
+    let ht = &ht_buf;
+    native_licm_build_ucnt(tape, result, ucnt);
+    append_zero_words(blk_id, n_rows);
+    append_zero_words(seq, n_rows);
+    append_zero_words(ht, n_rows);
+
+    var cur_blk = 1u32;
+    var cur_seq = 1u32;
+    var r = 7u32;
+    var ri = 1u32;
+    while r < end {
+        let op = tape[r];
+        if op == OP_DEBUG || op == OP_TOMBSTONE {
+            blk_id[ri] = cur_blk;
+            r = r + 7;
+            ri = ri + 1;
+            continue;
+        }
+        if op == OP_BLOCK || op == OP_BRANCH || op == OP_EDGE || op == OP_RETURN ||
+            op == OP_MATCH_TABLE || op == OP_TRAP || op == OP_UNREACHABLE {
+            cur_blk = cur_blk + 1;
+        }
+        blk_id[ri] = cur_blk;
+        seq[ri] = cur_seq;
+        cur_seq = cur_seq + 1;
+        var h_val = 0u32;
+        if op == OP_CONST || op == OP_PARAM || op == OP_PHI || op == OP_MUTABLE_PHI || op == OP_ARG_LINK {
+            h_val = 0;
+        } else if op == OP_ALIAS {
+            let ua = unalias(tape, tape[r + 1]);
+            if ua >= 7 && ua < end && blk_id[row_index(ua)] == cur_blk { h_val = ht[row_index(ua)]; }
+        } else if op == OP_RUNTIME_CALL {
+            let svc = tape[r + 1] & RUNTIME_SVC_MASK;
+            if svc == SVC_ARRAY_GET32 || svc == SVC_ARRAY_GET64 || svc == SVC_VIEW_GET32 || svc == SVC_VIEW_GET64 {
+                let a0 = tape[r + 2];
+                let a1 = if a0 >= 7 && a0 < end { tape[a0 + 2] } else { 0u32 };
+                var ih = 0u32;
+                if a1 >= 7 && a1 < end {
+                    let idx_n = unalias(tape, tape[a1 + 1]);
+                    if idx_n >= 7 && idx_n < end && blk_id[row_index(idx_n)] == cur_blk {
+                        ih = ht[row_index(idx_n)];
+                    }
+                }
+                h_val = ih + 1;
+            } else {
+                h_val = 1;
+            }
+        } else if is_instruction(op) && op != OP_CALL && op != OP_BYTES_LITERAL &&
+            op != OP_OBJECT_ELIDED && op != OP_OBJECT_ALLOC && op != OP_SCRATCH_MARK &&
+            op != OP_PARAM_U8 && !packed_mem_op(op) && !native_effect_op(op) {
+            let raw_l = tape[r + 1];
+            var hl = 0u32;
+            if raw_l >= 7 && raw_l < end && row_index(raw_l) * 7 == raw_l {
+                let l = unalias(tape, raw_l);
+                if l >= 7 && l < end && blk_id[row_index(l)] == cur_blk { hl = ht[row_index(l)]; }
+            }
+            var hr = 0u32;
+            if binary_instruction(op) {
+                let raw_r = tape[r + 2];
+                if raw_r >= 7 && raw_r < end && row_index(raw_r) * 7 == raw_r {
+                    let rn = unalias(tape, raw_r);
+                    if rn >= 7 && rn < end && blk_id[row_index(rn)] == cur_blk { hr = ht[row_index(rn)]; }
+                }
+            }
+            h_val = (if hl > hr { hl } else { hr }) + 1;
+        }
+        ht[ri] = h_val;
+        r = r + 7;
+        ri = ri + 1;
+    }
+
+    // Track single-use add parents so we only reassociate maximal roots.
+    let parent_add_buf: Array<U32> = [];
+    let parent_add = &parent_add_buf;
+    append_zero_words(parent_add, n_rows);
+    r = 7;
+    ri = 1;
+    while r < end {
+        let op = tape[r];
+        if op == OP_I32_ADD || op == OP_I64_ADD {
+            let ty = tape[r + 6];
+            if ty == TY_U32 || ty == TY_I32 || ty == TY_U64 || ty == TY_I64 {
+                let rb = blk_id[ri];
+                let rs = seq[ri];
+                var s = 1u32;
+                while s <= 2 {
+                    let ch = unalias(tape, tape[r + s]);
+                    if ch >= 7 && ch < r && tape[ch] == op && tape[ch + 6] == ty {
+                        let chi = row_index(ch);
+                        if ucnt[chi] == 1 && ch != tape[5] && blk_id[chi] == rb && rs - seq[chi] <= 24 {
+                            parent_add[chi] = r;
+                        }
+                    }
+                    s = s + 1;
+                }
+            }
+        }
+        r = r + 7;
+        ri = ri + 1;
+    }
+
+    // Plan reassociations:
+    // skip_row[ri] = 1 for dead intermediate adds;
+    // plan_off[ri] = 1-based offset into plan_ops [count, (op_l, op_r)*count] for rewritten roots.
+    let skip_buf: Array<U32> = [];
+    let poff_buf: Array<U32> = [];
+    let pops_buf: Array<U32> = [];
+    let skip_row = &skip_buf;
+    let plan_off = &poff_buf;
+    let plan_ops = &pops_buf;
+    append_zero_words(skip_row, n_rows);
+    append_zero_words(plan_off, n_rows);
+
+    let stk_buf: Array<U32> = [];
+    let lf_buf: Array<U32> = [];
+    let lh_buf: Array<U32> = [];
+    let ls_buf: Array<U32> = [];
+    let int_buf: Array<U32> = [];
+    let tmp_l_buf: Array<U32> = [];
+    let tmp_r_buf: Array<U32> = [];
+    let stk = &stk_buf;
+    let lf = &lf_buf;
+    let lh = &lh_buf;
+    let ls = &ls_buf;
+    let internals = &int_buf;
+    let tmp_l = &tmp_l_buf;
+    let tmp_r = &tmp_r_buf;
+    var any_changed = false;
+
+    r = 7;
+    ri = 1;
+    while r < end {
+        let op = tape[r];
+        if (op == OP_I32_ADD || op == OP_I64_ADD) && parent_add[ri] == 0 && r != tape[5] {
+            let ty = tape[r + 6];
+            if ty == TY_U32 || ty == TY_I32 || ty == TY_U64 || ty == TY_I64 {
+                let rb = blk_id[ri];
+                let rs = seq[ri];
+                var stk_len = 0u32;
+                var lf_len = 0u32;
+                var int_len = 0u32;
+                var ok_tree = true;
+                // Push root's two children onto stack.
+                let rl0 = unalias(tape, tape[r + 1]);
+                let rr0 = unalias(tape, tape[r + 2]);
+                if stk.length < 2 { stk.push(rl0); stk.push(rr0); } else { stk[0] = rl0; stk[1] = rr0; }
+                stk_len = 2;
+                while stk_len > 0 && ok_tree {
+                    stk_len = stk_len - 1;
+                    let cur = stk[stk_len];
+                    let ci = if cur >= 7 && cur < r { row_index(cur) } else { 0u32 };
+                    if ci != 0 && tape[cur] == op && tape[cur + 6] == ty &&
+                        ucnt[ci] == 1 && cur != tape[5] && blk_id[ci] == rb && rs - seq[ci] <= 24 {
+                        if int_len >= 7 { ok_tree = false; break; }
+                        if int_len < internals.length { internals[int_len] = cur; } else { internals.push(cur); }
+                        int_len = int_len + 1;
+                        let cl = unalias(tape, tape[cur + 1]);
+                        let cr = unalias(tape, tape[cur + 2]);
+                        if stk_len + 2 > 16 { ok_tree = false; break; }
+                        if stk_len < stk.length { stk[stk_len] = cl; } else { stk.push(cl); }
+                        stk_len = stk_len + 1;
+                        if stk_len < stk.length { stk[stk_len] = cr; } else { stk.push(cr); }
+                        stk_len = stk_len + 1;
+                    } else {
+                        if cur < 7 || cur >= r || lf_len >= 8 { ok_tree = false; break; }
+                        let ch_h = if ci != 0 && blk_id[ci] == rb { ht[ci] } else { 0u32 };
+                        let ch_s = if ci != 0 { seq[ci] } else { 0u32 };
+                        if lf_len < lf.length {
+                            lf[lf_len] = cur; lh[lf_len] = ch_h; ls[lf_len] = ch_s;
+                        } else {
+                            lf.push(cur); lh.push(ch_h); ls.push(ch_s);
+                        }
+                        lf_len = lf_len + 1;
+                    }
+                }
+                if ok_tree && lf_len >= 3 && int_len >= 1 {
+                    let old_h = ht[ri];
+                    // Check if any leaf is an immediately preceding array/view load (preserve x86_try_slot_alu_fuse).
+                    var adj_load = U32_MAX;
+                    var li_a = 0u32;
+                    while li_a < lf_len {
+                        let ln = lf[li_a];
+                        if ln >= 7 && ln < r && tape[ln] == OP_RUNTIME_CALL && ucnt[row_index(ln)] == 1 &&
+                            native_next_real(tape, ln) == r {
+                            let lsvc = tape[ln + 1] & RUNTIME_SVC_MASK;
+                            if lsvc == SVC_ARRAY_GET32 || lsvc == SVC_ARRAY_GET64 ||
+                                lsvc == SVC_VIEW_GET32 || lsvc == SVC_VIEW_GET64 {
+                                adj_load = li_a;
+                                break;
+                            }
+                        }
+                        li_a = li_a + 1;
+                    }
+                    // Build greedy min-height pair schedule into temporary pairs (encoded: < end = orig row, >= U32_SIGN_BIT = step index).
+                    var rem = lf_len;
+                    var step = 0u32;
+                    if adj_load != U32_MAX {
+                        // Pair adj_load with the lowest-height other leaf first so it stays immediately after the load.
+                        var best_j = U32_MAX;
+                        var j = 0u32;
+                        while j < rem {
+                            if j != adj_load {
+                                if best_j == U32_MAX || lh[j] < lh[best_j] || (lh[j] == lh[best_j] && ls[j] < ls[best_j]) {
+                                    best_j = j;
+                                }
+                            }
+                            j = j + 1;
+                        }
+                        let a_n = lf[best_j];
+                        let b_n = lf[adj_load];
+                        let nh = (if lh[best_j] > lh[adj_load] { lh[best_j] } else { lh[adj_load] }) + 1;
+                        if step < tmp_l.length { tmp_l[step] = a_n; tmp_r[step] = b_n; }
+                        else { tmp_l.push(a_n); tmp_r.push(b_n); }
+                        // Compact best_j and adj_load out, replacing with synthetic step 0.
+                        let keep_i = if best_j < adj_load { best_j } else { adj_load };
+                        let drop_i = if best_j < adj_load { adj_load } else { best_j };
+                        lf[keep_i] = U32_SIGN_BIT | step;
+                        lh[keep_i] = nh;
+                        ls[keep_i] = rs + step;
+                        rem = rem - 1;
+                        if drop_i < rem {
+                            lf[drop_i] = lf[rem];
+                            lh[drop_i] = lh[rem];
+                            ls[drop_i] = ls[rem];
+                        }
+                        step = step + 1;
+                    }
+                    while rem > 1 {
+                        // Pick two items with smallest height (tie-break by seq).
+                        var b1 = 0u32;
+                        var j = 1u32;
+                        while j < rem {
+                            if lh[j] < lh[b1] || (lh[j] == lh[b1] && ls[j] < ls[b1]) { b1 = j; }
+                            j = j + 1;
+                        }
+                        var b2 = if b1 == 0 { 1u32 } else { 0u32 };
+                        j = 0;
+                        while j < rem {
+                            if j != b1 && (lh[j] < lh[b2] || (lh[j] == lh[b2] && ls[j] < ls[b2])) { b2 = j; }
+                            j = j + 1;
+                        }
+                        let nh = (if lh[b1] > lh[b2] { lh[b1] } else { lh[b2] }) + 1;
+                        if step < tmp_l.length { tmp_l[step] = lf[b1]; tmp_r[step] = lf[b2]; }
+                        else { tmp_l.push(lf[b1]); tmp_r.push(lf[b2]); }
+                        let keep_i = if b1 < b2 { b1 } else { b2 };
+                        let drop_i = if b1 < b2 { b2 } else { b1 };
+                        lf[keep_i] = U32_SIGN_BIT | step;
+                        lh[keep_i] = nh;
+                        ls[keep_i] = rs + step;
+                        rem = rem - 1;
+                        if drop_i < rem {
+                            lf[drop_i] = lf[rem];
+                            lh[drop_i] = lh[rem];
+                            ls[drop_i] = ls[rem];
+                        }
+                        step = step + 1;
+                    }
+                    let new_h = lh[0];
+                    if new_h + 2 <= old_h {
+                        ht[ri] = new_h;
+                        any_changed = true;
+                        var ii = 0u32;
+                        while ii < int_len {
+                            skip_row[row_index(internals[ii])] = 1;
+                            ii = ii + 1;
+                        }
+                        plan_off[ri] = plan_ops.length + 1;
+                        plan_ops.push(step);
+                        var si = 0u32;
+                        while si < step {
+                            plan_ops.push(tmp_l[si]);
+                            plan_ops.push(tmp_r[si]);
+                            si = si + 1;
+                        }
+                    }
+                }
+            }
+        }
+        r = r + 7;
+        ri = ri + 1;
+    }
+    if !any_changed { return result; }
+
+    // Single linear tape rebuild omitting dead intermediate adds and emitting balanced adds at roots.
+    let out_buf: Array<U32> = [];
+    let is_orig_buf: Array<U32> = [];
+    let remap_buf: Array<U32> = [];
+    let out = &out_buf;
+    let is_orig = &is_orig_buf;
+    let remap = &remap_buf;
+    append_zero_words(remap, n_rows + 1);
+    var hi_c = 0u32;
+    while hi_c < 7 { out.push(tape[hi_c]); hi_c = hi_c + 1; }
+    is_orig.push(1);
+    let step_rows_buf: Array<U32> = [];
+    let step_rows = &step_rows_buf;
+
+    r = 7;
+    ri = 1;
+    while r < end {
+        if skip_row[ri] != 0 {
+            let nr = out.length;
+            remap[ri] = nr;
+            out.push(OP_TOMBSTONE); out.push(0); out.push(0); out.push(0); out.push(0); out.push(0); out.push(0);
+            is_orig.push(0);
+            r = r + 7;
+            ri = ri + 1;
+            continue;
+        }
+        let po = plan_off[ri];
+        if po != 0 {
+            let op = tape[r];
+            let ty = tape[r + 6];
+            let cnt = plan_ops[po - 1];
+            var si = 0u32;
+            var last_emitted = 0u32;
+            while si < cnt {
+                let raw_l = plan_ops[po + si * 2];
+                let raw_r = plan_ops[po + si * 2 + 1];
+                let rl = if raw_l >= U32_SIGN_BIT {
+                    step_rows[raw_l & U32_LOW31_MASK]
+                } else if raw_l >= 7 && raw_l < end && remap[row_index(raw_l)] != 0 {
+                    remap[row_index(raw_l)]
+                } else { raw_l };
+                let rr = if raw_r >= U32_SIGN_BIT {
+                    step_rows[raw_r & U32_LOW31_MASK]
+                } else if raw_r >= 7 && raw_r < end && remap[row_index(raw_r)] != 0 {
+                    remap[row_index(raw_r)]
+                } else { raw_r };
+                let nr = native_licm_binop(out, is_orig, op, rl, rr, ty);
+                if si < step_rows.length { step_rows[si] = nr; } else { step_rows.push(nr); }
+                last_emitted = nr;
+                si = si + 1;
+            }
+            remap[ri] = last_emitted;
+        } else {
+            let nr = out.length;
+            remap[ri] = nr;
+            var k = 0u32;
+            while k < 7 { out.push(tape[r + k]); k = k + 1; }
+            is_orig.push(1);
+        }
+        r = r + 7;
+        ri = ri + 1;
+    }
+    remap[n_rows] = out.length;
+
+    var hf = 1u32;
+    while hf <= 5 {
+        let hv = out[hf];
+        if hv >= 7 && hv <= end && row_index(hv) * 7 == hv {
+            let hrm = remap[row_index(hv)];
+            if hrm != 0 { out[hf] = hrm; }
+        }
+        hf = hf + 1;
+    }
+    let out_end = out.length;
+    var orow = 7u32;
+    var ori = 1u32;
+    while orow < out_end {
+        if is_orig[ori] != 0 {
+            let op = out[orow];
+            let lmask = native_licm_reloc_mask(out, orow);
+            var lf_r = 1u32;
+            while (lmask >> lf_r) != 0 {
+                if (lmask & (1u32 << lf_r)) != 0 {
+                    let a = out[orow + lf_r];
+                    if a >= 7 && a < end {
+                        let ari = row_index(a);
+                        if ari * 7 == a && remap[ari] != 0 {
+                            out[orow + lf_r] = remap[ari];
+                        }
+                    }
+                }
+                lf_r = lf_r + 1;
+            }
+            if op == OP_CALL && out[orow + 5] >= U32_SIGN_BIT {
+                let a = out[orow + 5] & U32_LOW31_MASK;
+                if a >= 7 && a < end {
+                    let ari = row_index(a);
+                    if ari * 7 == a && remap[ari] != 0 {
+                        out[orow + 5] = U32_SIGN_BIT | remap[ari];
+                    }
+                }
+            }
+        }
+        orow = orow + 7;
+        ori = ori + 1;
+    }
+    let _ = copy_code_words(tape, 0, out, 0, end);
+    var wi_r = end;
+    while wi_r < out_end { tape.push(out[wi_r]); wi_r = wi_r + 1; }
+    if result >= 7 && result < end && remap[row_index(result)] != 0 { remap[row_index(result)] } else { result }
+}
+
 fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile) -> U32 {
     var result = result_in;
     let pflags = target_profile_flags(prof);
@@ -1629,6 +2049,7 @@ fn native_run_ssa_mid_end(tape: Words, result_in: U32, prof: TargetProfile) -> U
     if (pflags & TPROF_RUN_LICM) != 0 {
         result = native_loop_licm_ivsr(tape, result, prof);
     }
+    result = native_reassoc_int_adds(tape, result);
     if (pflags & TPROF_DEAD_SIMD_LANES) != 0 {
         if x86_elim_dead_simd_lanes(tape, result) {
             var ar = 7u32;
