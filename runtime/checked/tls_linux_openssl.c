@@ -85,7 +85,11 @@ static int tcp_connect_host(const char *host, uint32_t port) {
         tv.tv_usec = 0;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (connect(s, it->ai_addr, it->ai_addrlen) == 0) {
+        int rc;
+        do {
+            rc = connect(s, it->ai_addr, it->ai_addrlen);
+        } while (rc < 0 && errno == EINTR);
+        if (rc == 0 || (rc < 0 && errno == EISCONN)) {
             fd = s;
             break;
         }
@@ -224,11 +228,16 @@ int32_t dd_tls_prov_read(uint64_t handle, uint64_t out_addr, uint32_t count) {
     if (!conn || !conn->ssl) return -12;
     if (count == 0) return 0;
     int req = count > 2147483647u ? 2147483647 : (int)count;
-    ERR_clear_error();
-    errno = 0;
-    int got = SSL_read(conn->ssl, (void *)(uintptr_t)out_addr, req);
-    if (got > 0) return (int32_t)got;
-    int err = SSL_get_error(conn->ssl, got);
+    int got, err;
+    for (;;) {
+        ERR_clear_error();
+        errno = 0;
+        got = SSL_read(conn->ssl, (void *)(uintptr_t)out_addr, req);
+        if (got > 0) return (int32_t)got;
+        err = SSL_get_error(conn->ssl, got);
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        break;
+    }
     if (err == SSL_ERROR_ZERO_RETURN) return 0;
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return -4;
     if (err == SSL_ERROR_SYSCALL) {
@@ -255,11 +264,16 @@ int32_t dd_tls_prov_write(uint64_t handle, uint64_t in_addr, uint32_t count) {
     if (!conn || !conn->ssl) return -12;
     if (count == 0) return 0;
     int req = count > 2147483647u ? 2147483647 : (int)count;
-    ERR_clear_error();
-    errno = 0;
-    int wrote = SSL_write(conn->ssl, (const void *)(uintptr_t)in_addr, req);
-    if (wrote > 0) return (int32_t)wrote;
-    int err = SSL_get_error(conn->ssl, wrote);
+    int wrote, err;
+    for (;;) {
+        ERR_clear_error();
+        errno = 0;
+        wrote = SSL_write(conn->ssl, (const void *)(uintptr_t)in_addr, req);
+        if (wrote > 0) return (int32_t)wrote;
+        err = SSL_get_error(conn->ssl, wrote);
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        break;
+    }
     if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return -4;
     if (err == SSL_ERROR_SYSCALL && errno == EPIPE) return -7;
     if (err == SSL_ERROR_SYSCALL && (errno == EAGAIN || errno == EWOULDBLOCK)) return -4;
