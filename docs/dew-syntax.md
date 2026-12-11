@@ -703,9 +703,21 @@ purely in registers with zero allocations and zero runtime calls.
 
 ### 3.5 Aliases, generics, and `Self`
 
-`type Name = T` is a transparent alias. Aliases may have type parameters, may
-appear during generic inference, and do not create a distinct runtime type.
-Recursive alias cycles are rejected.
+`type Name = T` is a **transparent alias**. Aliases may have type parameters,
+may appear during generic inference, and erase completely to their underlying
+type `T` during type resolution—they do not create a distinct nominal or
+runtime type. Recursive alias cycles are rejected.
+
+Because a transparent alias erases to `T`:
+- Values typed as `Name` are interchangeable with `T` (so operators and
+  functions expecting `T` accept `Name` directly without wrapping).
+- Dot-method dispatch (`value.method(...)`) searches the underlying resolved
+  type `T`, not the alias name `Name`.
+- If you want a zero-overhead distinct nominal type that owns its own dot-method
+  dispatch (`h.method(...)`), declare a **thin single-value newtype enum**
+  instead: `enum Name { Name(T) }` (see §3.4). Thin newtypes carry no
+  discriminant tag or runtime overhead while preserving a distinct compile-time
+  type namespace.
 
 Structs, enums, aliases, and free functions may declare at most six type
 parameters. Generic routines are monomorphized. A call may infer arguments or
@@ -939,10 +951,13 @@ methods on other types, but they may not share a name with a variant on the
 same `enum` or collide with a free function sharing the mangled ABI name
 `Type__name`.
 
-Transparent `type` aliases (such as `type HashMap = Array<U64>`) erase to their
-underlying type during type resolution: their namespaced functions are called
-with explicit qualification (`HashMap::put(&m, k, v)`), while dot-call syntax
-dispatches on the underlying resolved type (`Array`).
+Transparent `type` aliases (such as `type Handle = U64` or `type HashMap = Array<U64>`)
+erase to their underlying type during type resolution: their namespaced
+functions are called with explicit qualification (`Handle::foo(h)`,
+`HashMap::put(&m, k, v)`), while dot-call syntax (`h.foo()`, `m.put(...)`)
+dispatches on the underlying resolved type (`U64` or `Array`). When nominal
+dot-method dispatch is desired without runtime overhead, wrap the underlying
+type in a thin single-value newtype enum (`enum Handle { Handle(U64) }`).
 
 When calling `receiver.method(args...)` (or `receiver.method::<T>(args...)`):
 1. The compiler looks up `Type::method` on the receiver's type namespace first

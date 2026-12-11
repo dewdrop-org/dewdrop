@@ -293,24 +293,37 @@ def render_manifest(manifest: dict) -> str:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="verify stdlib/manifest.json is up to date")
+    parser.add_argument("--stdlib-dir", type=Path, default=STDLIB_DIR, help="path to stdlib directory")
+    parser.add_argument("--manifest", type=Path, default=None, help="path to manifest.json (default: <stdlib-dir>/manifest.json)")
     args = parser.parse_args(argv)
 
-    manifest = build_manifest(STDLIB_DIR)
+    stdlib_dir = args.stdlib_dir
+    manifest_path = args.manifest if args.manifest is not None else (stdlib_dir / "manifest.json")
+
+    manifest = build_manifest(stdlib_dir)
     rendered = render_manifest(manifest)
 
     if args.check:
-        if not MANIFEST_PATH.is_file():
-            print(f"{MANIFEST_PATH}: missing; run scripts/generate_stdlib_manifest.py", file=sys.stderr)
+        if not manifest_path.is_file():
+            print(
+                f"{manifest_path}: missing; regenerate with: "
+                "python3 scripts/generate_stdlib_manifest.py (or `just update-stdlib-manifest`)",
+                file=sys.stderr,
+            )
             return 1
-        existing = MANIFEST_PATH.read_text(encoding="utf-8")
+        existing = manifest_path.read_text(encoding="utf-8")
         if existing != rendered:
-            print(f"{MANIFEST_PATH}: out of date; run scripts/generate_stdlib_manifest.py", file=sys.stderr)
+            print(
+                f"{manifest_path}: out of date with stdlib/*.dew; regenerate with: "
+                "python3 scripts/generate_stdlib_manifest.py (or `just update-stdlib-manifest`)",
+                file=sys.stderr,
+            )
             return 1
-        print(f"Verified {MANIFEST_PATH} ({len(manifest['modules'])} modules)")
+        print(f"Verified {manifest_path} ({len(manifest['modules'])} modules)")
         return 0
 
-    MANIFEST_PATH.write_text(rendered, encoding="utf-8")
-    print(f"Wrote {MANIFEST_PATH} ({len(manifest['modules'])} modules, {len(rendered)} bytes)")
+    manifest_path.write_text(rendered, encoding="utf-8")
+    print(f"Wrote {manifest_path} ({len(manifest['modules'])} modules, {len(rendered)} bytes)")
     return 0
 
 

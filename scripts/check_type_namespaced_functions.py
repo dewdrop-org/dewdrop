@@ -444,6 +444,211 @@ pub fn main() -> I32 {
         if proc.returncode == 0:
             raise AssertionError(f"negative case {label} unexpectedly compiled cleanly")
 
+    # Verify rich diagnostics for unresolved Type::method, dot-methods, and transparent type aliases
+    diag_cases = [
+        (
+            "unresolved_struct_static_method",
+            """struct Point { x: U32 }
+pub fn main() -> I32 {
+    let _ = Point::missing(1u32);
+    0
+}
+""",
+            [
+                "no method `missing` found on type `Point`",
+                ":3:13",
+                "^^^^^^^^^^^^^^",
+            ],
+        ),
+        (
+            "unresolved_builtin_static_method",
+            """pub fn main() -> I32 {
+    let _ = U32::does_not_exist(1u32);
+    0
+}
+""",
+            [
+                "no method `does_not_exist` found on type `U32`",
+                ":2:13",
+                "^^^^^^^^^^^^^^^^^^^",
+            ],
+        ),
+        (
+            "static_method_free_fn_hint",
+            """fn helper(x: U32) -> U32 { x + 1u32 }
+pub fn main() -> I32 {
+    let _ = U32::helper(1u32);
+    0
+}
+""",
+            [
+                "no method `helper` found on type `U32`",
+                "exists as a free function; call `helper(...)` directly",
+            ],
+        ),
+        (
+            "static_method_other_type_hint",
+            """struct Point { x: U32 }
+struct Vec2 { x: U32 }
+fn Vec2::length_sq(v: Vec2) -> U32 { v.x * v.x }
+pub fn main() -> I32 {
+    let _ = Point::length_sq(Point::{ x: 1u32 });
+    0
+}
+""",
+            [
+                "no method `length_sq` found on type `Point`",
+                "a method named `length_sq` exists on type `Vec2` (`Vec2::length_sq`)",
+            ],
+        ),
+        (
+            "static_transparent_alias_erasure",
+            """type Handle = U64
+pub fn main() -> I32 {
+    let _ = Handle::foo(1u64);
+    0
+}
+""",
+            [
+                "no method `foo` found on type `Handle`",
+                ":3:13",
+                "`Handle` is a transparent type alias that erases to `U64`",
+                "call methods on `U64` (e.g. `U64::foo(...)`)",
+                "enum Handle { Handle(U64) }",
+            ],
+        ),
+        (
+            "static_transparent_alias_underlying_exists",
+            """type Handle = U64
+fn U64::bump(v: U64) -> U64 { v + 1u64 }
+pub fn main() -> I32 {
+    let _ = Handle::bump(1u64);
+    0
+}
+""",
+            [
+                "no method `bump` found on type `Handle`",
+                "`Handle` is a transparent type alias that erases to `U64`",
+                "call `U64::bump(...)` directly",
+                "enum Handle { Handle(U64) }",
+            ],
+        ),
+        (
+            "dot_transparent_alias_method_exists",
+            """type Handle = U64
+fn Handle::foo(h: Handle) -> U64 { h + 1u64 }
+pub fn main() -> I32 {
+    let h: Handle = 1u64;
+    let _ = h.foo();
+    0
+}
+""",
+            [
+                "no method `foo` found for type `U64`",
+                ":5:15",
+                "`Handle` is a transparent type alias that erases to `U64`",
+                "call `Handle::foo(...)` explicitly",
+                "enum Handle { Handle(U64) }",
+            ],
+        ),
+        (
+            "dot_transparent_alias_annotated_missing",
+            """type Handle = U64
+pub fn main() -> I32 {
+    let h: Handle = 1u64;
+    let _ = h.missing();
+    0
+}
+""",
+            [
+                "no method `missing` found for type `U64`",
+                ":4:15",
+                "`Handle` is a transparent type alias that erases to `U64`",
+                "enum Handle { Handle(U64) }",
+            ],
+        ),
+        (
+            "dot_transparent_alias_return_missing",
+            """type Handle = U64
+fn make_handle() -> Handle { 1u64 }
+pub fn main() -> I32 {
+    let h = make_handle();
+    let _ = h.missing();
+    0
+}
+""",
+            [
+                "no method `missing` found for type `U64`",
+                ":5:15",
+                "`Handle` is a transparent type alias that erases to `U64`",
+                "enum Handle { Handle(U64) }",
+            ],
+        ),
+        (
+            "dot_array_alias_method_exists",
+            """type Bag = Array<U64>
+fn Bag::new() -> Bag { [] }
+fn Bag::insert(b: Ref<Bag>, v: U64) -> U32 { b.push(v) }
+pub fn main() -> I32 {
+    let b = Bag::new();
+    let _ = b.insert(42u64);
+    0
+}
+""",
+            [
+                "no method `insert` found for type `Array`",
+                ":6:15",
+                "`Bag` is a transparent type alias that erases to `Array<U64>`",
+                "call `Bag::insert(...)` explicitly",
+                "enum Bag { Bag(Array<U64>) }",
+            ],
+        ),
+        (
+            "dot_zero_arity_hint",
+            """struct Point { x: U32 }
+fn Point::origin() -> Point { Point::{ x: 0u32 } }
+pub fn main() -> I32 {
+    let p = Point::{ x: 1u32 };
+    let _ = p.origin();
+    0
+}
+""",
+            [
+                "`origin` takes no receiver parameter",
+                ":5:15",
+                "call `Point::origin(...)` directly instead of using dot syntax",
+            ],
+        ),
+        (
+            "dot_receiver_type_mismatch_detail",
+            """struct Point { x: U32 }
+fn Point::take_u32(v: U32) -> U32 { v }
+pub fn main() -> I32 {
+    let p = Point::{ x: 1u32 };
+    let _ = p.take_u32();
+    0
+}
+""",
+            [
+                "receiver type `Point` does not match first parameter of `take_u32` (expected `U32`)",
+                ":5:15",
+                "call `Point::take_u32(...)` with a `U32` first argument",
+            ],
+        ),
+    ]
+    for label, code, expected_snippets in diag_cases:
+        f = tmp / f"diag_{label}.dew"
+        f.write_text(code, encoding="utf-8")
+        proc = run([str(compiler), "-Dtarget=x86_64", str(f)], check=False)
+        if proc.returncode == 0:
+            raise AssertionError(f"diagnostic case {label} unexpectedly compiled cleanly")
+        stderr = proc.stderr.decode("utf-8", "replace")
+        for snippet in expected_snippets:
+            if snippet not in stderr:
+                raise AssertionError(
+                    f"diagnostic case {label} missing {snippet!r}\nactual stderr:\n{stderr}"
+                )
+
     # Cross-module opaque ADT boundary must still hold inside `fn Secret::leak` declared in another package directory
     opaque_lib_dir = tmp / "opaque_lib"
     opaque_app_dir = tmp / "opaque_app"
