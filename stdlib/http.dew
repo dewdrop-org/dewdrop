@@ -56,3 +56,391 @@ pub fn http_header_get(headers: Ref<Array<U8>>, name: String, out: Ref<Array<U8>
     }
     false
 }
+
+// ============================================================================
+// Pure-Dew HTTP/1.1 wire codec (server request parsing, response formatting,
+// header iteration, chunked transfer encoding, and redirect resolution)
+// ============================================================================
+
+pub struct HttpRequestHead {
+    method_start: U32
+    method_end: U32
+    target_start: U32
+    target_end: U32
+    minor_version: U32
+    body_offset: U32
+}
+
+pub struct HttpResponseHead {
+    status: U32
+    minor_version: U32
+    reason_start: U32
+    reason_end: U32
+    body_offset: U32
+}
+
+pub struct HttpFollowOpts {
+    max_body: U32
+    max_redirects: U32
+}
+
+pub fn http_status_reason(code: U32) -> String {
+    match code {
+        200u32 => "OK"
+        201u32 => "Created"
+        204u32 => "No Content"
+        301u32 => "Moved Permanently"
+        302u32 => "Found"
+        303u32 => "See Other"
+        304u32 => "Not Modified"
+        307u32 => "Temporary Redirect"
+        308u32 => "Permanent Redirect"
+        400u32 => "Bad Request"
+        401u32 => "Unauthorized"
+        403u32 => "Forbidden"
+        404u32 => "Not Found"
+        405u32 => "Method Not Allowed"
+        409u32 => "Conflict"
+        413u32 => "Payload Too Large"
+        429u32 => "Too Many Requests"
+        500u32 => "Internal Server Error"
+        502u32 => "Bad Gateway"
+        503u32 => "Service Unavailable"
+        _ => "Unknown"
+    }
+}
+
+fn http_find_crlf(buf: Ref<Array<U8>>, from: U32) -> U32 {
+    var i = from;
+    while i + 1u32 < buf.length {
+        if buf[i] == 13u8 && buf[i + 1u32] == 10u8 { return i; }
+        i = i + 1u32;
+    }
+    4294967295u32
+}
+
+fn http_parse_version(buf: Ref<Array<U8>>, start: U32, end: U32) -> Option<U32> {
+    if end - start != 8u32 { return Option::None; }
+    if !bytes_slice_eq_str(buf, start, start + 7u32, "HTTP/1.") { return Option::None; }
+    let d = buf[start + 7u32];
+    if d == 48u8 { return Option::Some(0u32); }
+    if d == 49u8 { return Option::Some(1u32); }
+    Option::None
+}
+
+// Parses an HTTP/1.x request head ("METHOD target HTTP/1.x\r\nheaders\r\n\r\n").
+// Appends normalized CRLF header lines to headers_out; returns body_offset inside buf.
+pub fn http_parse_request_head(buf: Ref<Array<U8>>, headers_out: Ref<Array<U8>>) -> Option<HttpRequestHead> {
+    let saved = headers_out.length;
+    let line_end = http_find_crlf(buf, 0u32);
+    if line_end == 4294967295u32 || line_end == 0u32 { return Option::None; }
+    var sp1 = 0u32;
+    while sp1 < line_end && buf[sp1] != 32u8 { sp1 = sp1 + 1u32; }
+    if sp1 == 0u32 || sp1 >= line_end { return Option::None; }
+    var sp2 = sp1 + 1u32;
+    while sp2 < line_end && buf[sp2] != 32u8 { sp2 = sp2 + 1u32; }
+    if sp2 == sp1 + 1u32 || sp2 >= line_end { return Option::None; }
+    let minor = match http_parse_version(buf, sp2 + 1u32, line_end) {
+        Some(m) => m
+        None => { return Option::None; }
+    };
+
+    var pos = line_end + 2u32;
+    while pos < buf.length {
+        let nl = http_find_crlf(buf, pos);
+        if nl == 4294967295u32 {
+            let _ = bytes_buf_truncate(headers_out, saved);
+            return Option::None;
+        }
+        if nl == pos {
+            return Option::Some(HttpRequestHead::{
+                method_start: 0u32
+                method_end: sp1
+                target_start: sp1 + 1u32
+                target_end: sp2
+                minor_version: minor
+                body_offset: nl + 2u32
+            });
+        }
+        let _ = bytes_slice_append(headers_out, buf, pos, nl + 2u32);
+        pos = nl + 2u32;
+    }
+    let _ = bytes_buf_truncate(headers_out, saved);
+    Option::None
+}
+
+// Parses an HTTP/1.x response head ("HTTP/1.x 200 OK\r\nheaders\r\n\r\n").
+pub fn http_parse_response_head(buf: Ref<Array<U8>>, headers_out: Ref<Array<U8>>) -> Option<HttpResponseHead> {
+    let saved = headers_out.length;
+    let line_end = http_find_crlf(buf, 0u32);
+    if line_end == 4294967295u32 || line_end < 12u32 { return Option::None; }
+    let minor = match http_parse_version(buf, 0u32, 8u32) {
+        Some(m) => m
+        None => { return Option::None; }
+    };
+    if buf[8u32] != 32u8 { return Option::None; }
+    if !ascii_is_digit(buf[9u32]) || !ascii_is_digit(buf[10u32]) || !ascii_is_digit(buf[11u32]) {
+        return Option::None;
+    }
+    let status = u32_from_u8(buf[9u32] - 48u8) * 100u32 +
+        u32_from_u8(buf[10u32] - 48u8) * 10u32 +
+        u32_from_u8(buf[11u32] - 48u8);
+    let r_start = if line_end > 12u32 && buf[12u32] == 32u8 { 13u32 } else { 12u32 };
+
+    var pos = line_end + 2u32;
+    while pos < buf.length {
+        let nl = http_find_crlf(buf, pos);
+        if nl == 4294967295u32 {
+            let _ = bytes_buf_truncate(headers_out, saved);
+            return Option::None;
+        }
+        if nl == pos {
+            return Option::Some(HttpResponseHead::{
+                status: status
+                minor_version: minor
+                reason_start: r_start
+                reason_end: line_end
+                body_offset: nl + 2u32
+            });
+        }
+        let _ = bytes_slice_append(headers_out, buf, pos, nl + 2u32);
+        pos = nl + 2u32;
+    }
+    let _ = bytes_buf_truncate(headers_out, saved);
+    Option::None
+}
+
+fn http_append_u32_dec(out: Ref<Array<U8>>, val: U32) -> Unit {
+    if val == 0u32 { out.push(48u8); return; }
+    let rev: Array<U8> = [];
+    var n = val;
+    while n > 0u32 {
+        rev.push(u8_from_u32_trunc(48u32 + (n % 10u32)));
+        n = n / 10u32;
+    }
+    var i = rev.length;
+    while i > 0u32 { i = i - 1u32; out.push(rev[i]); }
+}
+
+// Writes an HTTP/1.1 response head (status line + Content-Length + extra CRLF headers + blank line).
+pub fn http_write_response_head(status: U32, extra_headers: Ref<Array<U8>>, body_len: U32, out: Ref<Array<U8>>) -> U32 {
+    let _ = bytes_append_string(out, "HTTP/1.1 ");
+    http_append_u32_dec(out, status);
+    out.push(32u8);
+    let _ = bytes_append_string(out, http_status_reason(status));
+    let _ = bytes_append_string(out, "\r\nContent-Length: ");
+    http_append_u32_dec(out, body_len);
+    let _ = bytes_append_string(out, "\r\n");
+    let _ = bytes_append_buf(out, extra_headers);
+    let _ = bytes_append_string(out, "\r\n");
+    out.length
+}
+
+// Iterates CRLF header lines starting at cursor; appends name and trimmed value to outputs.
+// Returns next cursor (> cursor) if a header was read, or 0u32 when exhausted.
+pub fn http_header_iter(headers: Ref<Array<U8>>, cursor: U32, name_out: Ref<Array<U8>>, val_out: Ref<Array<U8>>) -> U32 {
+    var pos = cursor;
+    while pos < headers.length {
+        var line_end = pos;
+        while line_end < headers.length && headers[line_end] != 10u8 { line_end = line_end + 1u32; }
+        var trim_end = line_end;
+        if trim_end > pos && headers[trim_end - 1u32] == 13u8 { trim_end = trim_end - 1u32; }
+        let next = if line_end < headers.length { line_end + 1u32 } else { headers.length };
+        var colon = pos;
+        while colon < trim_end && headers[colon] != 58u8 { colon = colon + 1u32; }
+        if colon > pos && colon < trim_end {
+            let _ = bytes_slice_append(name_out, headers, pos, colon);
+            let bounds = bytes_slice_trim_bounds(headers, colon + 1u32, trim_end);
+            let _ = bytes_slice_append(val_out, headers, u32_low(bounds), u32_high(bounds));
+            return next;
+        }
+        pos = next;
+    }
+    0u32
+}
+
+fn http_append_hex_u32(out: Ref<Array<U8>>, val: U32) -> Unit {
+    if val == 0u32 { out.push(48u8); return; }
+    let rev: Array<U8> = [];
+    var n = val;
+    while n > 0u32 {
+        let d = n & 15u32;
+        rev.push(u8_from_u32_trunc(if d < 10u32 { 48u32 + d } else { 87u32 + d }));
+        n = n >> 4u32;
+    }
+    var i = rev.length;
+    while i > 0u32 { i = i - 1u32; out.push(rev[i]); }
+}
+
+// Encodes body using HTTP/1.1 Transfer-Encoding: chunked framing.
+pub fn http_chunked_encode(body: Ref<Array<U8>>, out: Ref<Array<U8>>) -> U32 {
+    if body.length > 0u32 {
+        http_append_hex_u32(out, body.length);
+        let _ = bytes_append_string(out, "\r\n");
+        let _ = bytes_append_buf(out, body);
+        let _ = bytes_append_string(out, "\r\n");
+    }
+    let _ = bytes_append_string(out, "0\r\n\r\n");
+    out.length
+}
+
+// Decodes HTTP/1.1 Transfer-Encoding: chunked payload into out; returns bytes consumed from encoded.
+// Rolls back out on malformed framing.
+pub fn http_chunked_decode(encoded: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Option<U32> {
+    let saved = out.length;
+    var pos = 0u32;
+    while true {
+        let line_end = http_find_crlf(encoded, pos);
+        if line_end == 4294967295u32 || line_end == pos {
+            let _ = bytes_buf_truncate(out, saved);
+            return Option::None;
+        }
+        // Parse hex chunk size (stopping before optional ';ext')
+        var sz = 0u64;
+        var digits = 0u32;
+        var i = pos;
+        while i < line_end && encoded[i] != 59u8 && encoded[i] != 32u8 {
+            let b = encoded[i];
+            let d = if b >= 48u8 && b <= 57u8 { u32_from_u8(b - 48u8) }
+                    else if b >= 97u8 && b <= 102u8 { u32_from_u8(b - 87u8) }
+                    else if b >= 65u8 && b <= 70u8 { u32_from_u8(b - 55u8) }
+                    else { 16u32 };
+            if d >= 16u32 {
+                let _ = bytes_buf_truncate(out, saved);
+                return Option::None;
+            }
+            sz = (sz << 4u64) | u64_from_u32(d);
+            if sz > 0x7fffffffu64 {
+                let _ = bytes_buf_truncate(out, saved);
+                return Option::None;
+            }
+            digits = digits + 1u32;
+            i = i + 1u32;
+        }
+        if digits == 0u32 {
+            let _ = bytes_buf_truncate(out, saved);
+            return Option::None;
+        }
+        let chunk_len = u32_low(sz);
+        pos = line_end + 2u32;
+        if chunk_len == 0u32 {
+            // Skip optional trailer headers until empty CRLF.
+            while pos < encoded.length {
+                let nl = http_find_crlf(encoded, pos);
+                if nl == 4294967295u32 {
+                    let _ = bytes_buf_truncate(out, saved);
+                    return Option::None;
+                }
+                if nl == pos { return Option::Some(nl + 2u32); }
+                pos = nl + 2u32;
+            }
+            let _ = bytes_buf_truncate(out, saved);
+            return Option::None;
+        }
+        if pos + chunk_len + 2u32 > encoded.length {
+            let _ = bytes_buf_truncate(out, saved);
+            return Option::None;
+        }
+        if encoded[pos + chunk_len] != 13u8 || encoded[pos + chunk_len + 1u32] != 10u8 {
+            let _ = bytes_buf_truncate(out, saved);
+            return Option::None;
+        }
+        let _ = bytes_slice_append(out, encoded, pos, pos + chunk_len);
+        pos = pos + chunk_len + 2u32;
+    }
+    Option::None
+}
+
+// Resolves a Location header (absolute, scheme-relative, origin-relative, or relative) against base_url.
+pub fn http_resolve_location(base_url: Ref<Array<U8>>, location: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Bool {
+    if location.length == 0u32 { return false; }
+    if bytes_buf_starts_with_str(location, "http://") || bytes_buf_starts_with_str(location, "https://") {
+        let _ = bytes_append_buf(out, location);
+        return true;
+    }
+    // Find scheme + authority in base_url
+    let sep = match bytes_buf_find_str(base_url, "://") {
+        Some(idx) => idx
+        None => { return false; }
+    };
+    let auth_start = sep + 3u32;
+    var path_start = auth_start;
+    while path_start < base_url.length && base_url[path_start] != 47u8 {
+        path_start = path_start + 1u32;
+    }
+    if bytes_buf_starts_with_str(location, "//") {
+        let _ = bytes_slice_append(out, base_url, 0u32, sep + 1u32); // "http:" / "https:"
+        let _ = bytes_append_buf(out, location);
+        return true;
+    }
+    if location[0u32] == 47u8 {
+        let _ = bytes_slice_append(out, base_url, 0u32, path_start);
+        let _ = bytes_append_buf(out, location);
+        return true;
+    }
+    // Relative to directory of base_url path
+    let _ = bytes_slice_append(out, base_url, 0u32, path_start);
+    var last_slash = base_url.length;
+    var i = base_url.length;
+    while i > path_start {
+        if base_url[i - 1u32] == 47u8 { last_slash = i; break; }
+        i = i - 1u32;
+    }
+    if last_slash == base_url.length && path_start == base_url.length {
+        out.push(47u8);
+    } else if last_slash <= base_url.length && last_slash > path_start {
+        let _ = bytes_slice_append(out, base_url, path_start, last_slash);
+    } else {
+        out.push(47u8);
+    }
+    let _ = bytes_append_buf(out, location);
+    true
+}
+
+fn http_is_redirect(code: U32) -> Bool {
+    code == 301u32 || code == 302u32 || code == 303u32 || code == 307u32 || code == 308u32
+}
+
+// Blocking cleartext HTTP/1.1 request that follows 301/302/303/307/308 redirects up to opts.max_redirects.
+pub fn http_request_follow(
+    url: Ref<Array<U8>>,
+    method: String,
+    input: Ref<Array<U8>>,
+    headers: Ref<Array<U8>>,
+    output: Ref<Array<U8>>,
+    opts: HttpFollowOpts,
+) -> U32 {
+    if method == null { return 0u32; }
+    let cur_url: Array<U8> = [];
+    let _ = bytes_append_buf(&cur_url, url);
+    let cur_method: Array<U8> = [];
+    let _ = bytes_append_string(&cur_method, method);
+    let cur_body: Array<U8> = [];
+    let _ = bytes_append_buf(&cur_body, input);
+
+    let saved_hdr = headers.length;
+    let saved_out = output.length;
+    var hops = 0u32;
+    while true {
+        let _ = bytes_buf_truncate(headers, saved_hdr);
+        let _ = bytes_buf_truncate(output, saved_out);
+        let status = http_request_bytes(&cur_url, &cur_method, &cur_body, headers, output, opts.max_body);
+        if status == 0u32 || !http_is_redirect(status) || hops >= opts.max_redirects {
+            return status;
+        }
+        let loc: Array<U8> = [];
+        if !http_header_get(headers, "Location", &loc) { return status; }
+        let next_url: Array<U8> = [];
+        if !http_resolve_location(&cur_url, &loc, &next_url) { return status; }
+        if !bytes_buf_starts_with_str(&next_url, "http://") { return status; }
+        let _ = bytes_buf_clear(&cur_url);
+        let _ = bytes_append_buf(&cur_url, &next_url);
+        if status == 303u32 || ((status == 301u32 || status == 302u32) && bytes_buf_eq_str(&cur_method, "POST")) {
+            let _ = bytes_buf_clear(&cur_method);
+            let _ = bytes_append_string(&cur_method, "GET");
+            let _ = bytes_buf_clear(&cur_body);
+        }
+        hops = hops + 1u32;
+    }
+    0u32
+}
