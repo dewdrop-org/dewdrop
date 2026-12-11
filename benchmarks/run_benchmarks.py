@@ -189,14 +189,14 @@ def run_cmd(cmd: list[str], cwd: Path = ROOT, stdout_path: Path | None = None) -
     )
 
 
-def _rv64_cc_wrapper_dir(build_root: Path) -> Path:
-    bin_dir = build_root / ".rv64-bin"
+def _cross_cc_wrapper_dir(build_root: Path, zig_target: str) -> Path:
+    bin_dir = build_root / f".{zig_target}-bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     cc_path = bin_dir / "cc"
     cxx_path = bin_dir / "c++"
     zig_bin = ZIG
-    cc_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" cc -target riscv64-linux-musl "$@"\n', encoding="utf-8")
-    cxx_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" c++ -target riscv64-linux-musl "$@"\n', encoding="utf-8")
+    cc_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" cc -target {zig_target} "$@"\n', encoding="utf-8")
+    cxx_path.write_text(f'#!/bin/sh\nexec "{zig_bin}" c++ -target {zig_target} "$@"\n', encoding="utf-8")
     cc_path.chmod(0o755)
     cxx_path.chmod(0o755)
     return bin_dir
@@ -206,8 +206,9 @@ def build_c(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     src = BENCH_DIR / "c" / f"{suite_id}.c"
     out = (BUILD_DIR / target / "c" / suite_id) if target != "x86_64" else (BUILD_DIR / "c" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
-    if target == "riscv64":
-        cmd = [ZIG, "cc", "-target", "riscv64-linux-musl", "-O3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
+    if target in ("riscv64", "aarch64"):
+        zig_target = f"{target}-linux-musl"
+        cmd = [ZIG, "cc", "-target", zig_target, "-O3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     else:
         cmd = [CLANG, "-O3", "-march=x86-64-v3", "-fno-math-errno", "-I", str(BENCH_DIR / "c"), str(src), "-o", str(out), "-lm"]
     rc, _, err, ms = run_cmd(cmd)
@@ -220,14 +221,15 @@ def build_rust(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]
     src = BENCH_DIR / "rust" / f"{suite_id}.rs"
     out = (BUILD_DIR / target / "rust" / suite_id) if target != "x86_64" else (BUILD_DIR / "rust" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
-    if target == "riscv64":
+    if target in ("riscv64", "aarch64"):
+        rust_target = "riscv64gc-unknown-linux-musl" if target == "riscv64" else "aarch64-unknown-linux-musl"
         cmd = [
             RUSTC,
             "--edition=2021",
             "-C", "opt-level=3",
             "-C", "lto=fat",
             "-C", "codegen-units=1",
-            "--target", "riscv64gc-unknown-linux-musl",
+            "--target", rust_target,
             "-C", "target-feature=+crt-static",
             "-C", "link-self-contained=yes",
             "-C", "linker-flavor=ld.lld",
@@ -258,12 +260,12 @@ def build_zig(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int]:
     cache_dir = (BUILD_DIR / target / "zig" / ".zig-cache" / suite_id) if target != "x86_64" else (BUILD_DIR / "zig" / ".zig-cache" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    if target == "riscv64":
+    if target in ("riscv64", "aarch64"):
         cmd = [
             ZIG,
             "build-exe",
             "-OReleaseFast",
-            "-target", "riscv64-linux-musl",
+            "-target", f"{target}-linux-musl",
             "--cache-dir", str(cache_dir),
             f"-femit-bin={out}",
             str(src),
@@ -289,9 +291,9 @@ def build_goose(suite_id: str, target: str = "x86_64") -> tuple[Path, float, int
     out = (BUILD_DIR / target / "goose" / suite_id) if target != "x86_64" else (BUILD_DIR / "goose" / suite_id)
     out.parent.mkdir(parents=True, exist_ok=True)
     cmd = [GOOSE, "build", str(src), "-O2", "-o", str(out)]
-    if target == "riscv64":
+    if target in ("riscv64", "aarch64"):
         env = os.environ.copy()
-        bin_dir = _rv64_cc_wrapper_dir(BUILD_DIR / target)
+        bin_dir = _cross_cc_wrapper_dir(BUILD_DIR / target, f"{target}-linux-musl")
         env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
         env["GOOSE_HOME"] = str(BUILD_DIR / target / ".goose-home")
         t0 = time.perf_counter()
@@ -434,13 +436,31 @@ def generate_markdown(data: dict) -> str:
         "",
         f"- **CPU**: `{data['meta']['cpu']}`",
     ]
-    configs = {
-        "c": f"**C**: `{data['meta']['c_version']}` (`-O3 -march=x86-64-v3 -fno-math-errno -lm`)",
-        "rust": f"**Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
-        "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
-        "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
-        "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64` (x86-64-v3, static zero-libc Linux binary)",
-    }
+    target = data["meta"].get("target", "x86_64")
+    if target == "aarch64":
+        configs = {
+            "c": f"**C**: `{data['meta']['c_version']}` (`zig cc -target aarch64-linux-musl -O3 -fno-math-errno -lm`)",
+            "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--target aarch64-unknown-linux-musl -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-feature=+crt-static`)",
+            "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target aarch64-linux-musl -OReleaseFast`)",
+            "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target aarch64-linux-musl`, upstream release)",
+            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=aarch64 -Dos=linux` (128-bit NEON, static zero-libc Linux binary)",
+        }
+    elif target == "riscv64":
+        configs = {
+            "c": f"**C**: `{data['meta']['c_version']}` (`zig cc -target riscv64-linux-musl -O3 -fno-math-errno -lm`)",
+            "rust": f"**Rust**: `{data['meta']['rust_version']}` (`--target riscv64gc-unknown-linux-musl -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-feature=+crt-static`)",
+            "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -target riscv64-linux-musl -OReleaseFast`)",
+            "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2` via `zig cc -target riscv64-linux-musl`, upstream release)",
+            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=riscv64 -Dos=linux` (RV64GC, static zero-libc Linux binary)",
+        }
+    else:
+        configs = {
+            "c": f"**C**: `{data['meta']['c_version']}` (`-O3 -march=x86-64-v3 -fno-math-errno -lm`)",
+            "rust": f"**Rust**: `{data['meta']['rust_version']}` (`-C opt-level=3 -C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1`)",
+            "zig": f"**Zig**: `{data['meta'].get('zig_version', 'unknown')}` (`zig build-exe -OReleaseFast -mcpu=x86_64_v3`)",
+            "goose": f"**Goose**: `{data['meta']['goose_version']}` (`goose build -O2`, upstream release)",
+            "dew": "**Dewdrop**: Self-hosted `build/dewdrop-dew -Dtarget=x86_64` (x86-64-v3, static zero-libc Linux binary)",
+        }
     lines.extend("- " + configs[lang] for lang in langs)
     lines.append("")
 
@@ -786,6 +806,7 @@ def get_cpu_model() -> str:
 def run_remote_suites(
     ssh_host: str,
     ssh_key: str | None,
+    ssh_port: int | None,
     cpu: int | None,
     selected_suites: list[dict],
     selected_langs: list[str],
@@ -803,32 +824,47 @@ def run_remote_suites(
             tar_cmd.extend(["-C", str(exe.parent.parent), rel])
             run_entries.append((lang, sid, rel))
 
-    pin = f"taskset --cpu-list {cpu} " if cpu is not None else ""
     run_lines = []
     for lang, sid, rel in run_entries:
         run_lines.append(f'echo "BEGIN {lang} {sid}"')
-        run_lines.append(f'{pin}./{rel}')
+        if cpu is not None:
+            run_lines.append(f'run_pinned ./{rel}')
+        else:
+            run_lines.append(f'./{rel}')
         run_lines.append(f'echo "END {lang} {sid}"')
 
+    cpu_idx = cpu if cpu is not None else 0
+    pin_candidates = " ".join(str(c) for c in dict.fromkeys([cpu_idx, 7, 6, 5, 4]))
     remote_script = f"""
 set -e
-rm -rf /tmp/dewdrop-corpus
-mkdir -p /tmp/dewdrop-corpus
-cd /tmp/dewdrop-corpus
+run_pinned() {{
+    for _c in {pin_candidates}; do
+        if taskset -c "$_c" true 2>/dev/null; then
+            taskset -c "$_c" "$@" && return 0
+        fi
+    done
+    "$@"
+}}
+WORK="${{TMPDIR:-/tmp}}/dewdrop-corpus"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+cd "$WORK"
 tar -xzf -
-OLD_GOV=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo schedutil)
+OLD_GOV=$(cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/scaling_governor 2>/dev/null || echo schedutil)
 cleanup() {{
-    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo "$OLD_GOV" > "$g" 2>/dev/null || true; done
-    rm -rf /tmp/dewdrop-corpus
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo "$OLD_GOV" > "$g" 2>/dev/null || true; done
+    rm -rf "$WORK"
 }}
 trap cleanup EXIT
-for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g" 2>/dev/null || true; done
-MODEL=$(grep -m1 -E "uarch|model name|isa" /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs || uname -m)
-FREQ=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo n/a)
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w "$g" ] && echo performance > "$g" 2>/dev/null || true; done
+MODEL=$(lscpu 2>/dev/null | grep -E "Model name:" | tail -n 1 | cut -d: -f2- | xargs || grep -m1 -E "uarch|model name|Hardware|isa" /proc/cpuinfo 2>/dev/null | cut -d: -f2- | xargs || uname -m)
+FREQ=$(cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/scaling_cur_freq 2>/dev/null || cat /sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/cpuinfo_max_freq 2>/dev/null || echo n/a)
 echo "REMOTE_CPU $MODEL (${{FREQ}} kHz)"
 {chr(10).join(run_lines)}
 """
-    ssh_cmd = ["ssh", "-o", "ServerAliveInterval=15"]
+    ssh_cmd = ["ssh", "-o", "ServerAliveInterval=15", "-o", "BatchMode=yes"]
+    if ssh_port is not None:
+        ssh_cmd.extend(["-p", str(ssh_port)])
     if ssh_key:
         ssh_cmd.extend(["-i", ssh_key, "-o", "IdentitiesOnly=yes"])
     ssh_cmd.extend([ssh_host, remote_script])
@@ -876,9 +912,10 @@ def main():
     parser = argparse.ArgumentParser(description="Build, verify, and run Dewdrop vs C vs Rust vs Zig vs Goose benchmarks.")
     parser.add_argument("--suite", action="append", choices=[s["id"] for s in SUITES], help="Filter suite IDs (e.g. 01_float_sci)")
     parser.add_argument("--lang", action="append", choices=ALL_LANGS, help="Filter languages")
-    parser.add_argument("--target", choices=["x86_64", "riscv64"], default="x86_64", help="Target architecture (default: x86_64)")
+    parser.add_argument("--target", choices=["x86_64", "aarch64", "riscv64"], default="x86_64", help="Target architecture (default: x86_64)")
     parser.add_argument("--remote", default=None, help="Run compiled binaries over SSH on this remote host (e.g. root@visionfive2)")
     parser.add_argument("--ssh-key", default=None, help="SSH identity file for --remote")
+    parser.add_argument("--ssh-port", type=int, default=None, help="SSH port for --remote (e.g. 8022 for Termux)")
     parser.add_argument("--build-only", action="store_true", help="Only compile suites without running")
     parser.add_argument("--no-report", action="store_true", help="Skip writing RESULTS.md and report.html")
     parser.add_argument("--cpu", type=int, help="Pin timed runs to this Linux logical CPU and rotate language order per suite")
@@ -909,7 +946,7 @@ def main():
             "target": args.target,
             "cpu": get_cpu_model(),
             "timing_cpu": args.cpu,
-            "c_version": get_tool_version([ZIG, "cc", "--version"]) if args.target == "riscv64" else get_tool_version([CLANG, "--version"]),
+            "c_version": get_tool_version([ZIG, "cc", "--version"]) if args.target in ("riscv64", "aarch64") else get_tool_version([CLANG, "--version"]),
             "rust_version": get_tool_version([RUSTC, "--version"]),
             "zig_version": get_tool_version([ZIG, "version"]),
             "goose_version": goose_version,
@@ -952,7 +989,7 @@ def main():
     if args.remote:
         print(f"\n=== Running {len(selected_suites)} suites x {len(selected_langs)} langs on {args.remote} ===", flush=True)
         remote_runs, remote_cpu = run_remote_suites(
-            args.remote, args.ssh_key, args.cpu, selected_suites, selected_langs, binaries
+            args.remote, args.ssh_key, args.ssh_port, args.cpu, selected_suites, selected_langs, binaries
         )
         results["runs"] = remote_runs
         results["meta"]["cpu"] = remote_cpu

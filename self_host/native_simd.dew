@@ -72,9 +72,9 @@ fn native_vector_slot(code: Words, reg: U32, home: U32, reading: Bool) -> U32 {
         if distance <= 256 {
             return arm_word(code, 1015022496u32 | access | (((0u32 - distance) & 511) << 12) | reg);
         }
-        arm_immediate(code, 11, u32_pair(distance, 0), false);
-        arm_word(code, 3406496683u32); // sub x11,x29,x11
-        return arm_word(code, 1031799136u32 | access | reg);
+        arm_immediate(code, 16, u32_pair(distance, 0), false);
+        arm_word(code, 3406824368u32); // sub x16,x29,x16
+        return arm_word(code, 1031799296u32 | access | reg);
     }
     if x86_v3(code) { return x86_vex_vec_slot(code, reg, home, reading, true); }
     code_bytes(code, 243, 1); // movdqu
@@ -548,8 +548,13 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
     let options = u32_high(context);
     let x86 = (options & 1) == 0;
     let v3_opts = (options & 8) != 0;
+    let arm_vec = (options & 16) != 0;
+    let arm_entry_probe = (options & 32) != 0;
     var base = if !x86 { 16u32 } else { 4u32 };
-    var reg_limit = if x86 { 12u32 } else { 8u32 };
+    var reg_limit = if arm_vec { 16u32 } else if x86 { 12u32 } else { 8u32 };
+    if arm_vec && !debug_tape_preserved(tape) {
+        x86_coalesce_vec_reinterprets(tape, homes);
+    }
     if x86 && v3_opts && !debug_tape_preserved(tape) {
         x86_coalesce_vec_reinterprets(tape, homes);
         // Forward single-use adjacent vsqrtpd / vpermpd directly in ymm0 so they never steal a YMM home.
@@ -639,9 +644,16 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
     let loops_buf: Array<U32> = [];
     let calls = &calls_buf;
     let loops = &loops_buf;
-    if x86 && !debug_tape_preserved(tape) {
-        let fg_flags = (if frame { 1u32 } else { 0u32 }) | (if v3_opts { 2u32 } else { 0u32 });
+    if (x86 || arm_vec) && !debug_tape_preserved(tape) {
+        let fg_flags = (if frame { 1u32 } else { 0u32 }) | (if x86 && v3_opts { 2u32 } else { 0u32 });
         x86_mark_vector_spills(tape, assigned, calls, loops, u32_pair(homes, fg_flags), module);
+        if arm_vec && arm_entry_probe {
+            var ap = 0u32;
+            while ap < arity && ap < homes {
+                assigned[ap] = 1;
+                ap = ap + 1;
+            }
+        }
     } else {
         let first_call = native_vector_horizon(tape, assigned, module, rv);
         var rv_vec_params = 0u32;
@@ -680,8 +692,8 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
     var ordinal = 0u32;
     let yint_buf: Array<U32> = [];
     let yints = &yint_buf; // [reg_offset, lo, hi]
-    if x86 && v3_opts && !debug_tape_preserved(tape) {
-        // Loop-weighted disjoint-interval YMM allocator across ymm4..ymm15.
+    if ((x86 && v3_opts) || arm_vec) && !debug_tape_preserved(tape) {
+        // Loop-weighted disjoint-interval vector allocator.
         let v_lo_buf: Array<U32> = [];
         let v_hi_buf: Array<U32> = [];
         let v_w_buf: Array<U32> = [];
@@ -831,7 +843,8 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
                     place = placed[home];
                 } else {
                     if extent < min_spill_extent { extent = min_spill_extent; }
-                    extent = ((extent + 3) & 4294967292u32) + 4;
+                    let vstride = if v3_opts { 4u32 } else { 2u32 };
+                    extent = ((extent + vstride - 1) & (0u32 - vstride)) + vstride;
                     place = extent - 1;
                 }
             }
@@ -876,7 +889,7 @@ fn place_native_vectors(tape: Words, slots: Words, assigned: Words, arity: U32, 
         }
         row = row + 7;
     }
-    if x86 && v3_opts && !debug_tape_preserved(tape) {
+    if ((x86 && v3_opts) || arm_vec) && !debug_tape_preserved(tape) {
         row = 7;
         while row < tape.length {
             let op = tape[row];
@@ -1592,10 +1605,135 @@ fn x86_emit_vec_rotl_shift(code: Words, sflag: U32, dreg: U32, sreg: U32, imm_wi
     }
 }
 
+fn arm_vector_instruction_direct(code: Words, tape: Words, row: U32, op: U32, shape: U32, lane_log: U32) -> U32 {
+    let source = unalias(tape, tape[row + 1]);
+    let dhome = tape[row + 5];
+    let dreg = if dhome >= HOME_XMM_TAG && tape[row + 3] != 0 { dhome & 31 } else { 0u32 };
+    let ret_ok = if dreg != 0 { 1u32 } else { 0u32 };
+    if op == 513 {
+        let shome = tape[source + 5];
+        if dreg != 0 && shome >= HOME_XMM_TAG && (shome & 31) == dreg { return 1; }
+        native_vector_read(code, tape, source, dreg);
+        return ret_ok;
+    }
+    if op == 512 && shape != 41 {
+        if (shape == 42 || shape == 43) && float_type(tape[source + 6]) {
+            let sf = arm_fp_operand(code, tape, source, 0);
+            let dup_b = if shape == 43 { 1309148160u32 } else { 1308886016u32 }; // dup vD.2d/4s, vS.d/s[0]
+            arm_word(code, dup_b | (sf << 5) | dreg);
+            return ret_ok;
+        }
+        let sg = arm_gp_operand(code, tape, source, 0, 0);
+        arm_word(code, 1308625920u32 | (1u32 << (16u32 + lane_log)) | (sg << 5) | dreg); // dup vD, wS/xS
+        return ret_ok;
+    }
+    if op == 527 && (shape == 42 || shape == 43) {
+        let shome = tape[source + 5];
+        let sreg = if shome >= HOME_XMM_TAG { shome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+        let sq = if shape == 43 { 1860302848u32 } else { 1856108544u32 }; // fsqrt vD.2d/4s, vS
+        arm_word(code, sq | (sreg << 5) | dreg);
+        return ret_ok;
+    }
+    if (op == OP_VEC_FMADD || op == OP_VEC_FNMADD || op == OP_VEC_FMSUB) && (shape == 42 || shape == 43) {
+        let acc = source;
+        let mul = tape[row + 2];
+        let x = unalias(tape, tape[mul + 1]);
+        let y = unalias(tape, tape[mul + 2]);
+        let xhome = tape[x + 5];
+        let yhome = tape[y + 5];
+        let ahome = tape[acc + 5];
+        let xreg = if xhome >= HOME_XMM_TAG && (xhome & 31) != dreg { xhome & 31 }
+            else { native_vector_read(code, tape, x, 1); 1u32 };
+        let yreg = if yhome >= HOME_XMM_TAG && (yhome & 31) != dreg { yhome & 31 }
+            else if y == x { xreg }
+            else { native_vector_read(code, tape, y, 2); 2u32 };
+        let is_f64 = shape == 43;
+        if op == OP_VEC_FMSUB {
+            let areg = if ahome >= HOME_XMM_TAG { ahome & 31 } else { native_vector_read(code, tape, acc, 3); 3u32 };
+            let fneg_b = if is_f64 { 1860237312u32 } else { 1856043008u32 };
+            arm_word(code, fneg_b | (areg << 5) | dreg);
+            let fmla_b = if is_f64 { 1314966528u32 } else { 1310772224u32 };
+            arm_word(code, fmla_b | (yreg << 16) | (xreg << 5) | dreg);
+            return ret_ok;
+        }
+        if !(ahome >= HOME_XMM_TAG && (ahome & 31) == dreg) {
+            native_vector_read(code, tape, acc, dreg);
+        }
+        let fma_b = if op == OP_VEC_FNMADD {
+            if is_f64 { 1323355136u32 } else { 1319160832u32 } // fmls
+        } else {
+            if is_f64 { 1314966528u32 } else { 1310772224u32 } // fmla
+        };
+        arm_word(code, fma_b | (yreg << 16) | (xreg << 5) | dreg);
+        return ret_ok;
+    }
+    if (op == 576 || op == 577) && (lane_log == 2 || lane_log == 3) {
+        let imm = tape[row + 2];
+        let width = 8u32 << lane_log;
+        if imm > 0 && imm < width {
+            let shome = tape[source + 5];
+            let sreg = if shome >= HOME_XMM_TAG { shome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+            let bits = if op == 576 {
+                (if lane_log == 3 { 1329615872u32 } else { 1327518720u32 }) | (imm << 16)
+            } else {
+                (if lane_log == 3 { 1866466304u32 } else { 1864369152u32 }) | ((width - imm) << 16)
+            };
+            arm_word(code, bits | (sreg << 5) | dreg);
+            return ret_ok;
+        }
+    }
+    if ((op >= 515 && op <= 522) || ((op >= 523 && op <= 525) && (shape == 42 || shape == 43))) &&
+        shape != 41 && !(op == 517 && lane_log == 3) {
+        let right = unalias(tape, tape[row + 2]);
+        let lhome = tape[source + 5];
+        let rhome = tape[right + 5];
+        let lreg = if lhome >= HOME_XMM_TAG { lhome & 31 } else { native_vector_read(code, tape, source, 0); 0u32 };
+        let rreg = if rhome >= HOME_XMM_TAG { rhome & 31 }
+            else if right == source { lreg }
+            else { native_vector_read(code, tape, right, 1); 1u32 };
+        if op == 522 {
+            // andnot(l, r) = (~l) & r = bic vD.16b, vR.16b, vL.16b
+            arm_word(code, 1314921472u32 | (lreg << 16) | (rreg << 5) | dreg);
+            return ret_ok;
+        }
+        if op >= 519 && op <= 521 {
+            let b: U32 = match op { 519 => 1310727168; 520 => 1319115776; _ => 1847598080 };
+            arm_word(code, b | (rreg << 16) | (lreg << 5) | dreg);
+            return ret_ok;
+        }
+        if shape == 42 || shape == 43 {
+            let sz = (shape - 42u32) << 22;
+            if op == 523 {
+                arm_word(code, 1310778368u32 | sz | (rreg << 16) | (lreg << 5) | dreg); // fcmeq
+                return ret_ok;
+            }
+            if op == 524 {
+                arm_word(code, 1856037888u32 | sz | (lreg << 16) | (rreg << 5) | dreg); // fcmgt(r, l)
+                return ret_ok;
+            }
+            if op == 525 {
+                arm_word(code, 1847649280u32 | sz | (lreg << 16) | (rreg << 5) | dreg); // fcmge(r, l)
+                return ret_ok;
+            }
+            let fb: U32 = match op { 515 => 1310774272; 516 => 1319162880; 517 => 1847647232; _ => 1847655424 };
+            arm_word(code, fb | sz | (rreg << 16) | (lreg << 5) | dreg);
+            return ret_ok;
+        }
+        let ib: U32 = match op { 515 => 1310753792; 516 => 1847624704; _ => 1310759936 };
+        arm_word(code, ib | (lane_log << 22) | (rreg << 16) | (lreg << 5) | dreg);
+        return ret_ok;
+    }
+    2
+}
+
 fn native_vector_instruction(code: Words, tape: Words, row: U32, op: U32, rot_homes: U64) -> U32 {
     let source = tape[row + 1];
     let shape = if op == 512 { tape[row + 6] } else { tape[source + 6] };
     let lane_log = lane_size(shape);
+    if arm_target(code) && !arm_win(code) {
+        let arm_res = arm_vector_instruction_direct(code, tape, row, op, shape, lane_log);
+        if arm_res != 2 { return arm_res; }
+    }
     let v3 = x86_v3(code);
     if op == 512 {
         if v3 && wide_vector_type(shape) {
