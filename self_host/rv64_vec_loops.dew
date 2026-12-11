@@ -154,7 +154,7 @@ fn rv_vl_emit_stream_setup(
     }
     // Check end_idx (t1) <= len (ptr_reg temp)
     rv_vl_load_home(code, aux_home, ptr_reg, false);    // ptr_reg = len (zext)
-    rv_branch_cond_regs(code, 134, 6, ptr_reg, 8, false); // bleu t1, len -> +8 (i.e. bgeu len, t1, +8)
+    rv_branch_cond_regs(code, 131, ptr_reg, 6, 8, false); // bgeu len, end_idx, +8
     exits.push(rv_word(code, 111u32));                  // j .done
     // Load data_ptr into ptr_reg and add start_idx (t0) << scale
     rv_vl_load_home(code, slot_home, ptr_reg, true);
@@ -229,6 +229,12 @@ fn rv_vl_emit_byte_count(
     rv_vl_emit_entry(code, tape, idx_home, lim_node, 4u32 | signed_flag, exits);
     rv_vl_emit_stream_setup(code, tape, probes, s0, 11, exits); // a1 = src_ptr
     rv_vl_read_gp(code, tape, target_node, 6, false);           // t1 = target
+    if tape[target_node + 6] != TY_U8 {
+        // Non-U8 target >= 256 (or negative I32) cannot equal any byte; bail to scalar.
+        rv_i(code, 8, 6, 5, 5, 19);                             // srli t0, t1, 8
+        rv_branch_cond_regs(code, 132, 5, 0, 8, false);         // beqz t0, +8
+        exits.push(rv_word(code, 111u32));                      // j .done
+    }
     rv_vl_load_home(code, acc_home, 12, false);                 // a2 = acc (running count)
     let loop_pc = code[0];
     rv_vl_vsetvli(code, 5, 10, 0, false);                       // vsetvli t0, a0, e8, m1, ta, ma
@@ -282,9 +288,7 @@ fn rv_vl_try_byte_count_diamond(
     else { return false; }
     let yes_blk = tape[inner_br + 2];
     let no_blk = tape[inner_br + 6];
-    let inc_blk = if icop == OP_I32_EQ { yes_blk } else { no_blk };
-    let skip_blk = if icop == OP_I32_EQ { no_blk } else { yes_blk };
-    if inc_blk <= inner_br || inc_blk >= lb || skip_blk <= inner_br || skip_blk >= lb { return false; }
+    if yes_blk <= inner_br || yes_blk >= lb || no_blk <= inner_br || no_blk >= lb || yes_blk == no_blk { return false; }
     var join_phi = 0u32;
     var mv0 = tape[lb + 3];
     while mv0 != 0 {
@@ -297,39 +301,65 @@ fn rv_vl_try_byte_count_diamond(
     if join_phi <= inner_br || join_phi >= lb { return false; }
     let jop = tape[join_phi];
     if jop != OP_PHI && jop != OP_MUTABLE_PHI { return false; }
-    var inc_ok = false;
-    var skip_ok = false;
+    var cur_blk = 0u32;
+    var join_blk = 0u32;
+    var yes_act = 0u32; // 1 = skip, 2 = inc
+    var no_act = 0u32;
     var r = inner_br + 7;
     while r < lb {
-        if tape[r] == OP_EDGE {
+        let rop = tape[r];
+        if rop == OP_BLOCK {
+            cur_blk = r;
+        } else if rop == OP_EDGE {
+            if cur_blk != yes_blk && cur_blk != no_blk { return false; }
+            let tgt_b = tape[r + 2];
+            if tgt_b <= r || tgt_b >= lb { return false; }
+            if join_blk == 0 { join_blk = tgt_b; }
+            else if join_blk != tgt_b { return false; }
             var sv = 0u32;
-            if jop == OP_PHI && tape[r + 6] == join_phi {
+            if jop == OP_PHI {
+                if tape[r + 6] != join_phi || tape[r + 3] != 0 { return false; }
                 sv = unalias(tape, tape[r + 1]);
-            } else if jop == OP_MUTABLE_PHI {
+            } else {
+                if tape[r + 6] != 0 { return false; }
                 var emv = tape[r + 3];
+                var mcnt = 0u32;
                 while emv != 0 {
-                    if live_move(tape, emv) && tape[emv + 6] == join_phi {
+                    if live_move(tape, emv) {
+                        if tape[emv + 6] != join_phi { return false; }
                         sv = unalias(tape, tape[emv + 1]);
-                        break;
+                        mcnt = mcnt + 1;
                     }
                     emv = tape[emv + 2];
                 }
+                if mcnt != 1 { return false; }
             }
+            var act = 0u32;
             if sv == acc_phi {
-                skip_ok = true;
+                act = 1;
             } else if sv != 0 && tape[sv] == OP_I32_ADD {
                 let al = unalias(tape, tape[sv + 1]);
                 let ar = unalias(tape, tape[sv + 2]);
                 if (al == acc_phi && tape[ar] == OP_CONST && constant_bits_at(tape, ar) == 1u64) ||
                     (ar == acc_phi && tape[al] == OP_CONST && constant_bits_at(tape, al) == 1u64) {
-                    inc_ok = true;
+                    act = 2;
                 }
+            }
+            if act == 0 { return false; }
+            if cur_blk == yes_blk {
+                if yes_act != 0 { return false; }
+                yes_act = act;
+            } else {
+                if no_act != 0 { return false; }
+                no_act = act;
             }
         }
         r = r + 7;
     }
-    if !inc_ok || !skip_ok { return false; }
-    let bc_meta: Array<U32> = [tape[idx_phi + 5], acc_home, lim_node, signed_flag, 0u32];
+    if !((yes_act == 2 && no_act == 1) || (yes_act == 1 && no_act == 2)) { return false; }
+    let yes_increments = yes_act == 2;
+    let is_ne = if (icop == OP_I32_NE) == yes_increments { 1u32 } else { 0u32 };
+    let bc_meta: Array<U32> = [tape[idx_phi + 5], acc_home, lim_node, signed_flag, is_ne];
     rv_vl_emit_byte_count(code, tape, s0, target_node, &bc_meta, probes)
 }
 
@@ -407,6 +437,11 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
             if inner_br != 0 { return false; }
             inner_br = scan;
         } else if sop == OP_CALL || sop == OP_RETURN || sop == OP_TRAP ||
+            sop == OP_GUARD_NULL || sop == OP_GUARD_BOUNDS ||
+            (sop >= OP_GUARD_ZERO && sop <= OP_BLACK_BOX) ||
+            sop == OP_UNREACHABLE || sop == OP_OBJECT_SLICE || sop == OP_MATCH_TABLE ||
+            (sop >= OP_I32_DIV_S && sop <= OP_I32_REM_U) || (sop >= OP_I64_DIV_S && sop <= OP_I64_REM_U) ||
+            (sop == OP_EDGE && inner_br == 0) ||
             packed_mem_op(sop) || native_effect_op(sop) ||
             sop == OP_OBJECT_ELIDED || sop == OP_OBJECT_ALLOC || sop == OP_OBJECT_STORE ||
             sop == OP_OBJECT_LOAD || sop == OP_OBJECT_REPLACE ||
@@ -459,7 +494,7 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
             let exits = &exits_buf;
             rv_vl_emit_entry(code, tape, idx_home, lim_node, min_rem | signed_flag, exits);
             rv_vl_emit_stream_setup(code, tape, probes, s_dst, 11, exits); // a1 = dst_ptr
-            rv_vl_vsetvli(code, 5, 10, sew, false);
+            rv_vl_vsetvli(code, 5, 0, sew, false); // vl = VLMAX for splat
             if is_fp {
                 rv_vl_read_fp_fa0(code, tape, val_node, dst_scale == 3);
                 rv_word(code, 1577406679u32); // vfmv.v.f v1, fa0 (0x5e0550d7)
@@ -544,12 +579,12 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                     let exits_buf: Array<U32> = [];
                     let exits = &exits_buf;
                     rv_vl_emit_entry(code, tape, idx_home, lim_node, 2u32 | signed_flag, exits);
+                    rv_vl_read_fp_fa0(code, tape, k_node, wide_f); // load before t4 (x_ptr) is set up
                     rv_vl_emit_stream_setup(code, tape, probes, s_dst, 11, exits); // a1 = dst_ptr
                     rv_vl_emit_stream_setup(code, tape, probes, s_y, 12, exits);   // a2 = y_ptr
                     rv_vl_emit_stream_setup(code, tape, probes, s_x, 29, exits);   // t4 = x_ptr
                     rv_vl_emit_no_overlap(code, 11, 12, dst_scale, exits);
                     rv_vl_emit_no_overlap(code, 11, 29, dst_scale, exits);
-                    rv_vl_read_fp_fa0(code, tape, k_node, wide_f);
                     let loop_pc = code[0];
                     rv_vl_vsetvli(code, 5, 10, sew, false);
                     rv_vl_vle(code, dst_scale, 1, 12); // v1 = y
@@ -702,7 +737,7 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                         rv_vl_emit_entry(code, tape, idx_home, lim_node, 2u32 | signed_flag, exits);
                         rv_vl_emit_stream_setup(code, tape, probes, s0, 11, exits); // a1 = src_ptr
                         rv_vl_read_fp_fa0(code, tape, acc_phi, wide_f);
-                        rv_vl_vsetvli(code, 0, 0, sew, false);
+                        rv_vl_vsetvli(code, 5, 0, sew, false); // vl = VLMAX
                         rv_word(code, 1107644759u32); // vfmv.s.f v2, fa0 (v2[0] = acc)
                         let loop_pc = code[0];
                         rv_vl_vsetvli(code, 5, 10, sew, false);
@@ -712,7 +747,7 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                         rv_r(code, 32, 5, 10, 0, (10u32 << 7) | 51u32);
                         rv_vl_ptr_bump(code, 11, 5, exp_scale);
                         rv_branch_cond_regs(code, 133, 10, 0, loop_pc - code[0], false);
-                        rv_vl_vsetvli(code, 0, 0, sew, false);
+                        rv_vl_vsetvli(code, 5, 0, sew, false); // vl = VLMAX
                         rv_word(code, 1109398871u32); // vfmv.f.s fa0, v2
                         if acc_home >= U32_SIGN_BIT {
                             let fr = rv_fp_home_reg(acc_home & 31);
@@ -750,7 +785,7 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                             rv_vl_emit_stream_setup(code, tape, probes, s0, 11, exits); // a1 = a_ptr
                             rv_vl_emit_stream_setup(code, tape, probes, s1, 12, exits); // a2 = b_ptr
                             rv_vl_read_fp_fa0(code, tape, acc_phi, wide_f);
-                            rv_vl_vsetvli(code, 0, 0, sew, false);
+                            rv_vl_vsetvli(code, 5, 0, sew, false); // vl = VLMAX
                             rv_word(code, 1107644759u32); // vfmv.s.f v2, fa0
                             let loop_pc = code[0];
                             rv_vl_vsetvli(code, 5, 10, sew, false);
@@ -764,7 +799,7 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                             rv_vl_ptr_bump(code, 11, 5, exp_scale);
                             rv_vl_ptr_bump(code, 12, 5, exp_scale);
                             rv_branch_cond_regs(code, 133, 10, 0, loop_pc - code[0], false);
-                            rv_vl_vsetvli(code, 0, 0, sew, false);
+                            rv_vl_vsetvli(code, 5, 0, sew, false); // vl = VLMAX
                             rv_word(code, 1109398871u32); // vfmv.f.s fa0, v2
                             if acc_home >= U32_SIGN_BIT {
                                 let fr = rv_fp_home_reg(acc_home & 31);
@@ -797,11 +832,13 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                     let s0 = arm_vl_parse_stream(tape, u32_pair(load0, hdr), idx_phi, inv_phis, probes, actions);
                     if s0 != U64_MAX {
                         let sc = (u32_low(s0) >> 24) & 3u32;
-                        // Folded branchless U8 byte count: acc += (a[i] == target) or (a[i] != target)
-                        if sc == 0 && !wide_a && is_add && (tape[other] == OP_I32_EQ || tape[other] == OP_I32_NE) {
-                            let is_ne = if tape[other] == OP_I32_NE { 1u32 } else { 0u32 };
-                            let cl = unalias(tape, tape[other + 1]);
-                            let cr = unalias(tape, tape[other + 2]);
+                        // Folded branchless U8 byte count: acc += (a[i] == target), (a[i] != target), or eqz(...)
+                        let bc_inv = tape[other] == OP_I32_EQZ;
+                        let bc_cmp = if bc_inv { unalias(tape, tape[other + 1]) } else { other };
+                        if sc == 0 && !wide_a && is_add && (tape[bc_cmp] == OP_I32_EQ || tape[bc_cmp] == OP_I32_NE) {
+                            let is_ne = if (tape[bc_cmp] == OP_I32_NE) != bc_inv { 1u32 } else { 0u32 };
+                            let cl = unalias(tape, tape[bc_cmp + 1]);
+                            let cr = unalias(tape, tape[bc_cmp + 2]);
                             let cl_u = if tape[cl] == OP_U32_FROM_U8 { unalias(tape, tape[cl + 1]) } else { cl };
                             let cr_u = if tape[cr] == OP_U32_FROM_U8 { unalias(tape, tape[cr + 1]) } else { cr };
                             var target_node = 0u32;
@@ -821,13 +858,19 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                             rv_vl_emit_entry(code, tape, idx_home, lim_node, 4u32 | signed_flag, exits);
                             rv_vl_emit_stream_setup(code, tape, probes, s0, 11, exits); // a1 = src_ptr
                             rv_vl_load_home(code, acc_home, 12, false);                 // a2 = acc
+                            rv_vl_vsetvli(code, 7, 0, 1, false);                        // e16, m1, ta, ma
+                            rv_word(code, 1107321175u32);                               // vmv.s.x v2, x0 (full 16-bit zero)
                             let loop_pc = code[0];
-                            rv_vl_vsetvli(code, 5, 10, 0, false);                       // e8, m1, ta, ma
+                            // Cap AVL to 256 so 16-bit vwredsumu.vs never overflows even on VLEN >= 4096.
+                            rv_i(code, 256, 0, 0, 6, 19);                               // li t1, 256
+                            rv_branch_cond_regs(code, 131, 10, 6, 8, false);            // bgeu a0, t1, +8
+                            rv_i(code, 0, 10, 0, 6, 19);                                // mv t1, a0
+                            rv_vl_vsetvli(code, 5, 6, 0, false);                        // vsetvli t0, t1, e8, m1, ta, ma
                             rv_vl_vle(code, 0, 1, 11);                                  // vle8.v v1, (a1)
-                            rv_word(code, 1107321175u32);                               // vmv.s.x v2, x0
                             rv_word(code, 3255894359u32);                               // vwredsumu.vs v2, v1, v2
-                            rv_vl_vsetvli(code, 0, 0, 1, false);                        // e16, m1, ta, ma
+                            rv_vl_vsetvli(code, 7, 0, 1, false);                        // vsetvli t2, x0, e16, m1, ta, ma (preserves t0!)
                             rv_word(code, 1109402583u32);                               // vmv.x.s t2, v2 (0x422023d7)
+                            rv_word(code, 1107321175u32);                               // vmv.s.x v2, x0 (re-zero 16-bit v2[0])
                             rv_i(code, 48, 7, 1, 7, 19);                                // slli t2, t2, 48
                             rv_i(code, 48, 7, 5, 7, 19);                                // srli t2, t2, 48 (zext u16)
                             rv_r(code, 0, 7, 12, 0, (12u32 << 7) | 59u32);              // addw a2, a2, t2
@@ -847,7 +890,7 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                             let exits = &exits_buf;
                             rv_vl_emit_entry(code, tape, idx_home, lim_node, 2u32 | signed_flag, exits);
                             rv_vl_emit_stream_setup(code, tape, probes, s0, 11, exits); // a1 = src_ptr
-                            rv_vl_vsetvli(code, 0, 0, sew, true);                       // vl = VLMAX, tu, ma
+                            rv_vl_vsetvli(code, 5, 0, sew, true);                       // vl = VLMAX, tu, ma
                             rv_word(code, 1577070935u32);                               // vmv.v.i v2, 0
                             let loop_pc = code[0];
                             rv_vl_vsetvli(code, 5, 10, sew, true);                      // vsetvli t0, a0, e{W}, m1, tu, ma
@@ -857,7 +900,7 @@ fn rv_try_vec_loop(code: Words, tape: Words, hdr: U32, probes: Words, actions: W
                             rv_r(code, 32, 5, 10, 0, (10u32 << 7) | 51u32);             // sub a0, a0, t0
                             rv_vl_ptr_bump(code, 11, 5, sc);
                             rv_branch_cond_regs(code, 133, 10, 0, loop_pc - code[0], false);
-                            rv_vl_vsetvli(code, 0, 0, sew, false);                      // full VLMAX
+                            rv_vl_vsetvli(code, 5, 0, sew, false);                      // full VLMAX
                             rv_word(code, 1107321047u32);                               // vmv.s.x v1, x0
                             if is_add { rv_word(code, 35692759u32); }                   // vredsum.vs v1, v2, v1
                             else { rv_word(code, 237019351u32); }                       // vredxor.vs v1, v2, v1

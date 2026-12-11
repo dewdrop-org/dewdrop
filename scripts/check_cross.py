@@ -122,6 +122,17 @@ def check_target(args, work, target, qemu):
             cnt_u8 = body(args, obj, "count_u8_diamond", extra_objdump)
             if b"cmeq" not in cnt_u8:
                 raise AssertionError(f"missing AArch64 NEON cmeq in auto-vec-loops.dew count_u8_diamond:\n{cnt_u8.decode()}")
+            cnt_ne = body(args, obj, "count_u8_ne_diamond", extra_objdump)
+            if b"cmeq" not in cnt_ne or b"bic" not in cnt_ne:
+                raise AssertionError(f"missing AArch64 NEON cmeq+bic in auto-vec-loops.dew count_u8_ne_diamond:\n{cnt_ne.decode()}")
+            # Verify guard traps inside counted loops are NOT bypassed by AArch64 NEON vectorization.
+            gt_obj = work / f"{target}-auto-vec-guard-trap.o"
+            gt_exe = work / f"{target}-auto-vec-guard-trap"
+            compile_dew(args.compiler, profile, ROOT / "fixtures/auto-vec-guard-trap.dew", gt_obj)
+            link_program(args, work, target, shared, gt_obj, gt_exe)
+            gt_out, gt_err = run(qemu, gt_exe, status=70)
+            if gt_out or b"assertion failed" not in gt_err:
+                raise AssertionError(f"aarch64 auto-vec-guard-trap.dew expected assertion trap, got {gt_out!r} {gt_err!r}")
         if not arm and fixture in ("simd-lanes.dew", "simd-loops.dew", "simd-fp16.dew", "rvv-variant-pressure.dew"):
             assembly, _ = run(args.objdump, "-d", *extra_objdump, obj)
             if re.search(rb"\bv(?:2[4-9]|3[01])\b", assembly):
@@ -170,15 +181,27 @@ def check_target(args, work, target, qemu):
                 ("sum_u32", b"vredsum.vs"),
                 ("sum_u8", b"vwredsumu.vs"),
                 ("count_u8_diamond", b"vcpop.m"),
+                ("count_u8_ne_diamond", b"vmsne.vx"),
             ):
                 fn_asm = body(args, rvv_obj, sym, extra_objdump)
                 if pat not in fn_asm:
                     raise AssertionError(f"missing RVV {pat.decode()} in -Drvv=true {sym}:\n{fn_asm.decode()}")
+                if b"vsetvli\tzero, zero," in fn_asm:
+                    raise AssertionError(f"illegal vsetvli zero, zero in -Drvv=true {sym}:\n{fn_asm.decode()}")
             link_program(args, work, target, shared, rvv_obj, rvv_exe)
             for vlen in (128, 256):
                 out, err = run(qemu, "-cpu", f"{RVV_CPU},vlen={vlen}", rvv_exe, status=42)
                 if out or err:
                     raise AssertionError(f"auto-vec-loops.dew -Drvv=true at VLEN={vlen} produced {out!r} {err!r}")
+            # Verify guard traps inside counted loops are NOT bypassed by RV64 RVV vectorization.
+            gt_obj = work / f"{target}-rvv-auto-vec-guard-trap.o"
+            gt_exe = work / f"{target}-rvv-auto-vec-guard-trap"
+            compile_dew(args.compiler, profile, ROOT / "fixtures/auto-vec-guard-trap.dew", gt_obj, ("-Drvv=true",))
+            link_program(args, work, target, shared, gt_obj, gt_exe)
+            for vlen in (128, 256):
+                gt_out, gt_err = run(qemu, "-cpu", f"{RVV_CPU},vlen={vlen}", gt_exe, status=70)
+                if gt_out or b"assertion failed" not in gt_err:
+                    raise AssertionError(f"rv64 -Drvv=true VLEN={vlen} auto-vec-guard-trap.dew expected assertion trap, got {gt_out!r} {gt_err!r}")
     print(f"{target}: {len(FIXTURES)} fixtures passed")
 
 
