@@ -91,10 +91,98 @@ pub fn main() -> I32 {
     )
     compile_and_run_both(compiler, [flagship], tmp, "flagship", expected_exit=0)
 
-    # Verify IR dump emits Type::method names cleanly
+    # Verify IR dump emits Type::method names cleanly, including guard-cloned unchecked routines
     ir = run([str(compiler), "--dump-ir", str(fixture)]).stdout.decode("utf-8", "replace")
     if "Point::countdown" not in ir or "Point::new" not in ir:
         raise AssertionError("expected Point::countdown and Point::new in --dump-ir output")
+    ir_dbg = run([str(compiler), "--opt=debug", "--dump-ir", str(fixture)]).stdout.decode("utf-8", "replace")
+    if "func Point::checked_div__" not in ir_dbg:
+        raise AssertionError("expected guard-cloned Point::checked_div__<id> in --opt=debug --dump-ir output")
+
+    # Verify --debug-info=full compiles cleanly on x86-64 (DWARF subprograms + inlined Type::method)
+    dbg_obj = tmp / "core_dbg.o"
+    dbg_obj.write_bytes(run([str(compiler), "-Dtarget=x86_64", "--debug-info=full", str(fixture)]).stdout)
+    if dbg_obj.stat().st_size == 0:
+        raise AssertionError("expected non-empty --debug-info=full object")
+
+    # Verify review regressions: ro_params aliasing safety, Ref::push vs Array::push,
+    # 256-bit SIMD namespaces, Ref<narrow/bool/string> auto-deref, Array<Struct>, and turbofish dot-calls.
+    edge_src = tmp / "ns_edges.dew"
+    edge_src.write_text(
+        """
+struct Item { v: U32 }
+
+fn Array::alias_check(a: Array<U32>, b: Ref<Array<U32>>) -> U32 {
+    let _ = b.push(99u32);
+    a.length
+}
+
+fn Array::push_item(xs: Ref<Array<Item>>, x: Item) -> U32 {
+    xs.push(x)
+}
+
+fn Array::count_copy<t>(xs: Array<t>) -> U32 {
+    xs.length
+}
+
+fn Ref::push<t>(v: Ref<Array<t>>, x: t) -> U32 {
+    let _ = v;
+    let _ = x;
+    999u32
+}
+
+fn Ref::only_on_ref<t>(v: Ref<Array<t>>) -> U32 {
+    v.length + 7u32
+}
+
+fn U8x32::tag() -> U32 { 32u32 }
+fn F64x4::tag() -> U32 { 4u32 }
+fn I8::neg_abs(x: I8) -> I8 { if x < 0i8 { 0i8 - x } else { x } }
+fn Bool::as_u32(b: Bool) -> U32 { if b { 1u32 } else { 0u32 } }
+fn String::is_nonempty(s: String) -> Bool { s.len > 0u32 }
+
+fn run() -> U32 {
+    // ro_params aliasing safety: view.alias_check(view) must copy `a` before `b.push(99u32)`
+    let nums: Array<U32> = [10u32];
+    let nv: Ref<Array<U32>> = &nums;
+    let saw_len = nv.alias_check(nv);
+    if saw_len != 1u32 || nums.length != 2u32 { return 1u32; }
+
+    // Ref::push must NOT override built-in .push on Ref<Array<T>>, while Ref::only_on_ref resolves
+    let new_len = nv.push(30u32);
+    if new_len != 3u32 || nums.length != 3u32 { return 2u32; }
+    if nv.only_on_ref() != 10u32 { return 3u32; }
+
+    // Array<Struct> auto-borrow + turbofish dot-call auto-deref
+    let items: Array<Item> = [Item::{ v: 1u32 }];
+    if items.push_item(Item::{ v: 2u32 }) != 2u32 { return 4u32; }
+    let iv: Ref<Array<Item>> = &items;
+    if iv.count_copy::<Item>() != 2u32 { return 5u32; }
+
+    // 256-bit SIMD namespaces
+    if U8x32::tag() + F64x4::tag() != 36u32 { return 6u32; }
+
+    // Ref<I8>, Ref<Bool>, Ref<String> auto-deref
+    let i8s: Array<I8> = [-5i8];
+    let ri8: Ref<I8> = &i8s[0u32];
+    if ri8.neg_abs() != 5i8 { return 7u32; }
+    let bs: Array<Bool> = [true];
+    let rb: Ref<Bool> = &bs[0u32];
+    if rb.as_u32() != 1u32 { return 8u32; }
+    let ss: Array<String> = ["ok"];
+    let rs: Ref<String> = &ss[0u32];
+    if !rs.is_nonempty() { return 9u32; }
+
+    42u32
+}
+
+pub fn main() -> I32 {
+    if run() == 42u32 { 0 } else { 1 }
+}
+""",
+        encoding="utf-8",
+    )
+    compile_and_run_both(compiler, [edge_src], tmp, "ns_edges", expected_exit=0)
 
     # Verify native fn_ptr(Type::method) and fn-value coercion
     fnptr_src = tmp / "fnptr_ns.dew"
@@ -131,6 +219,7 @@ fn run() -> U32 {
     if !xs.is_sorted_u32() { return 2u32; }
     let sr = xs.binary_search_u32(20u32);
     if !sr.is_found() { return 3u32; }
+    if xs.binary_search_u32_pos(20u32) >= xs.length { return 38u32; }
     let uniq = xs.dedup_u32();
     if uniq != 3u32 { return 4u32; }
     if !xs.contains_u32(30u32) { return 5u32; }
@@ -140,6 +229,7 @@ fn run() -> U32 {
     if !greeting.starts_with("hello") { return 6u32; }
     if !greeting.ends_with("dew") { return 7u32; }
     if !greeting.contains("_") { return 8u32; }
+    if greeting.compare("hello_dew") != 0i32 { return 39u32; }
     let digit: U8 = 53u8; // '5'
     if !digit.is_ascii_digit() { return 9u32; }
     let lower_a: U8 = 97u8;
@@ -148,10 +238,10 @@ fn run() -> U32 {
     // types (Option, Result, Ordering, Range, scalar clamp/min/max)
     let some_v: Option<U32> = Option::Some(9u32);
     let none_v: Option<U32> = Option::None;
-    if !some_v.is_some() || some_v.unwrap_or(0u32) != 9u32 { return 11u32; }
+    if !some_v.is_some() || some_v.unwrap_or(0u32) != 9u32 || some_v.unwrap() != 9u32 { return 11u32; }
     if none_v.unwrap_or(7u32) != 7u32 { return 12u32; }
     let ok_v: Result<U32, U32> = Result::Ok(12u32);
-    if !ok_v.is_ok() || ok_v.unwrap_or(0u32) != 12u32 { return 13u32; }
+    if !ok_v.is_ok() || ok_v.unwrap_or(0u32) != 12u32 || ok_v.unwrap() != 12u32 { return 13u32; }
     let ord = (5u32).cmp(10u32);
     if !ord.is_less() || !ord.reverse().is_greater() { return 14u32; }
     if (15i32).clamp(0i32, 10i32) != 10i32 { return 15u32; }
@@ -174,7 +264,7 @@ fn run() -> U32 {
         Option::Some(v) => v
         Option::None => { return 24u32; }
     };
-    if u.version() != 4u32 { return 25u32; }
+    if u.version() != 4u32 || !u.eq(u) { return 25u32; }
     let sv_opt = SemVer::parse("1.2.3");
     let sv = match sv_opt {
         Option::Some(v) => v
@@ -284,6 +374,47 @@ fn Point::take_u32(v: U32) -> U32 { v }
 pub fn main() -> I32 {
     let p = Point::{ x: 1u32 };
     let _ = p.take_u32();
+    0
+}
+""",
+        ),
+        (
+            "enum_variant_collision",
+            """
+enum Color { Red; Blue }
+fn Color::Red() -> U32 { 1u32 }
+pub fn main() -> I32 { 0 }
+""",
+        ),
+        (
+            "prelude_enum_variant_collision",
+            """
+fn Option::Some() -> U32 { 1u32 }
+pub fn main() -> I32 { 0 }
+""",
+        ),
+        (
+            "abi_mangled_collision",
+            """
+struct Foo { x: U32 }
+pub fn Foo::bar() -> U32 { 1u32 }
+pub fn Foo__bar() -> U32 { 2u32 }
+pub fn main() -> I32 { 0 }
+""",
+        ),
+        (
+            "cross_spelling_builtin_duplicate",
+            """
+fn u32::dup(x: U32) -> U32 { x }
+fn U32::dup(x: U32) -> U32 { x + 1u32 }
+pub fn main() -> I32 { 0 }
+""",
+        ),
+        (
+            "unknown_builtin_method",
+            """
+pub fn main() -> I32 {
+    let _ = U32::does_not_exist(1u32);
     0
 }
 """,

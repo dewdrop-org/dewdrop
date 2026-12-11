@@ -931,9 +931,18 @@ items.push(2u32) // resolves to Array::push(&items, 2u32) via value/ref receiver
 
 In a type-namespaced declaration `fn Type::name<...>(...) -> Ret`, `Type` must
 name a built-in type (`Array`, `String`, `Ref`, scalar, or SIMD type) or a
-declared `struct`, `enum`, or `type` alias. Type-namespaced functions live in
-their type's namespace and do not collide with free functions or identically
-named methods on other types.
+declared `struct`, `enum`, or `type` alias. Lowercase built-in spellings
+(`u32`, `f64`, `string`, etc.) canonicalize to their uppercase built-in
+namespace (`U32`, `F64`, `String`). Type-namespaced functions live in their
+type's namespace and do not collide with free functions or identically named
+methods on other types, but they may not share a name with a variant on the
+same `enum` or collide with a free function sharing the mangled ABI name
+`Type__name`.
+
+Transparent `type` aliases (such as `type HashMap = Array<U64>`) erase to their
+underlying type during type resolution: their namespaced functions are called
+with explicit qualification (`HashMap::put(&m, k, v)`), while dot-call syntax
+dispatches on the underlying resolved type (`Array`).
 
 When calling `receiver.method(args...)` (or `receiver.method::<T>(args...)`):
 1. The compiler looks up `Type::method` on the receiver's type namespace first
@@ -948,6 +957,11 @@ When calling `receiver.method(args...)` (or `receiver.method::<T>(args...)`):
    - An element reference `Ref<T>` receiver dereferences to `T`.
 3. On growable arrays and array views, built-in `items.push(value)` is used
    unless a user-defined `fn Array::push` is declared in scope.
+4. Automatic standard-library resolution in `dew` and the LSP triggers on
+   qualified `Type::method` calls and stdlib-declared type names; bare dot-calls
+   on prelude/built-in types (`xs.reverse()`, `s.starts_with(...)`) require at
+   least one qualified `Type::method` reference or an explicit `"stdlib"` entry
+   in `dew.json`.
 
 The receiver is evaluated before the remaining arguments, and ownership,
 borrowing, generic type inference, and explicit `::<Type>` arguments follow the

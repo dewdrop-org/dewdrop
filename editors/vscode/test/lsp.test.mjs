@@ -1325,10 +1325,12 @@ async function testGeneralArraysAndMultiArrayStructs() {
 
 async function testTypeNamespacedFunctionsLsp() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-nsfn-'));
+  const libPath = path.join(tmpDir, 'point.dew');
   const filePath = path.join(tmpDir, 'nsfn.dew');
+  const libUri = pathToFileURL(libPath).href;
   const fileUri = pathToFileURL(filePath).href;
-  const src = [
-    'struct Point {',
+  const libSrc = [
+    'pub struct Point {',
     '    x: U32',
     '    y: U32',
     '}',
@@ -1341,6 +1343,20 @@ async function testTypeNamespacedFunctionsLsp() {
     '    p.x + p.y',
     '}',
     '',
+    'pub fn Point::add_k(p: Point, k: U32) -> U32 {',
+    '    p.x + p.y + k',
+    '}',
+    '',
+    'pub fn score(p: Point) -> U32 {',
+    '    p.x',
+    '}',
+    '',
+    'pub fn u32::triple(x: U32) -> U32 {',
+    '    x * 3u32',
+    '}',
+    '',
+  ].join('\n');
+  const src = [
     'fn Array::add<t>(val: Ref<Array<t>>, a: t) -> U32 {',
     '    val.push(a)',
     '}',
@@ -1348,13 +1364,17 @@ async function testTypeNamespacedFunctionsLsp() {
     'pub fn main() -> I32 {',
     '    let p = Point::new(20u32, 22u32);',
     '    let s = p.sum();',
+    '    let k = p.add_k(5u32);',
+    '    let c = Point::new(1u32, 2u32).sum();',
+    '    let t = U32::triple(4u32);',
     '    let xs: Array<U32> = [1u32];',
     '    let n = Array::add(&xs, 2u32);',
     '    let m = xs.add(3u32);',
-    '    if s == 42u32 && n == 2u32 && m == 3u32 { 0 } else { 1 }',
+    '    if s == 42u32 && k == 47u32 && c == 3u32 && t == 12u32 && n == 2u32 && m == 3u32 { 0 } else { 1 }',
     '}',
     '',
   ].join('\n');
+  fs.writeFileSync(libPath, libSrc, 'utf8');
   fs.writeFileSync(filePath, src, 'utf8');
 
   const child = spawn(process.execPath, [SERVER_PATH], {
@@ -1370,50 +1390,128 @@ async function testTypeNamespacedFunctionsLsp() {
     });
     client.notify('initialized', {});
     client.notify('textDocument/didOpen', {
+      textDocument: { uri: libUri, languageId: 'dew', version: 1, text: libSrc },
+    });
+    assert.deepEqual(await client.waitForDiagnostics(libUri), []);
+    client.clearNotifications();
+    client.notify('textDocument/didOpen', {
       textDocument: { uri: fileUri, languageId: 'dew', version: 1, text: src },
     });
     const diags = await client.waitForDiagnostics(fileUri);
     assert.deepEqual(diags, [], `Expected 0 diagnostics for type-namespaced functions, got ${JSON.stringify(diags)}`);
 
-    // Go-to-definition on `Point::new` (line 18, `new` starts at col 19)
+    // Cross-file go-to-definition on `Point::new` (line 5, `new` at col 19)
     const defNew = await client.request('textDocument/definition', {
       textDocument: { uri: fileUri },
-      position: { line: 18, character: 20 },
+      position: { line: 5, character: 20 },
     });
-    assert.ok(defNew && defNew.range.start.line === 5, `Expected def of Point::new on line 5, got ${JSON.stringify(defNew)}`);
+    assert.ok(defNew && defNew.uri === libUri && defNew.range.start.line === 5, `Expected def of Point::new in point.dew:5, got ${JSON.stringify(defNew)}`);
 
-    // Go-to-definition on `p.sum()` (line 19, `sum` starts at col 14)
+    // Cross-file go-to-definition on `p.sum()` (line 6, `sum` at col 14)
     const defSum = await client.request('textDocument/definition', {
       textDocument: { uri: fileUri },
-      position: { line: 19, character: 15 },
+      position: { line: 6, character: 15 },
     });
-    assert.ok(defSum && defSum.range.start.line === 9, `Expected def of Point::sum on line 9, got ${JSON.stringify(defSum)}`);
+    assert.ok(defSum && defSum.uri === libUri && defSum.range.start.line === 9, `Expected def of Point::sum in point.dew:9, got ${JSON.stringify(defSum)}`);
 
-    // Hover on `Array::add` (line 21, `add` starts at col 19)
+    // Chained call go-to-definition: `Point::new(1u32, 2u32).sum()` (line 8, `sum` at col 35)
+    const defChain = await client.request('textDocument/definition', {
+      textDocument: { uri: fileUri },
+      position: { line: 8, character: 36 },
+    });
+    assert.ok(defChain && defChain.uri === libUri && defChain.range.start.line === 9, `Expected chained def of .sum() in point.dew:9, got ${JSON.stringify(defChain)}`);
+
+    // Lowercase built-in canonicalization: `U32::triple` -> `fn u32::triple` (line 9, `triple` at col 17)
+    const defCanon = await client.request('textDocument/definition', {
+      textDocument: { uri: fileUri },
+      position: { line: 9, character: 18 },
+    });
+    assert.ok(defCanon && defCanon.uri === libUri && defCanon.range.start.line === 21, `Expected U32::triple -> u32::triple at point.dew:21, got ${JSON.stringify(defCanon)}`);
+
+    // Hover on `Array::add` (line 11, `add` at col 19)
     const hoverAdd = await client.request('textDocument/hover', {
       textDocument: { uri: fileUri },
-      position: { line: 21, character: 20 },
+      position: { line: 11, character: 20 },
     });
     assert.ok(hoverAdd && hoverAdd.contents.value.includes('add'), `Expected hover on Array::add, got ${JSON.stringify(hoverAdd)}`);
 
-    // Go-to-definition on `xs.add(3u32)` (line 22, `add` starts at col 15)
+    // Go-to-definition on `xs.add(3u32)` (line 12, `add` at col 15)
     const defDotAdd = await client.request('textDocument/definition', {
       textDocument: { uri: fileUri },
-      position: { line: 22, character: 16 },
+      position: { line: 12, character: 16 },
     });
-    assert.ok(defDotAdd && defDotAdd.range.start.line === 13, `Expected def of xs.add on line 13, got ${JSON.stringify(defDotAdd)}`);
+    assert.ok(defDotAdd && defDotAdd.range.start.line === 0, `Expected def of xs.add on line 0, got ${JSON.stringify(defDotAdd)}`);
 
-    // Qualified completion after `Point::` (line 18, col 19) and `Array::` (line 21, col 19)
+    // Cross-file find references on `Point::sum` from point.dew (line 9, `sum` at col 14)
+    const refsSum = await client.request('textDocument/references', {
+      textDocument: { uri: libUri },
+      position: { line: 9, character: 15 },
+      context: { includeDeclaration: true },
+    });
+    assert.ok(refsSum.some((r) => r.uri === fileUri && r.range.start.line === 6), `Expected cross-file ref to p.sum(), got ${JSON.stringify(refsSum)}`);
+    assert.ok(refsSum.some((r) => r.uri === fileUri && r.range.start.line === 8), `Expected cross-file ref to chained .sum(), got ${JSON.stringify(refsSum)}`);
+
+    // Rename `Point::sum` -> `score` (allowed despite free fn `score`!) must ONLY replace `sum` span in `pub fn Point::sum`, preserving `Point::`
+    const renameSum = await client.request('textDocument/rename', {
+      textDocument: { uri: libUri },
+      position: { line: 9, character: 15 },
+      newName: 'score',
+    });
+    const libEdits = renameSum.changes[libUri] || [];
+    assert.equal(libEdits.length, 1, `Expected 1 edit in point.dew, got ${JSON.stringify(libEdits)}`);
+    assert.equal(libEdits[0].range.start.line, 9);
+    assert.equal(libEdits[0].range.start.character, 14, `Rename must preserve Point:: prefix, got ${JSON.stringify(libEdits[0])}`);
+    assert.equal(libEdits[0].range.end.character, 17);
+    assert.ok((renameSum.changes[fileUri] || []).length >= 2, `Expected >=2 call-site edits in nsfn.dew, got ${JSON.stringify(renameSum.changes)}`);
+
+    // Rename `struct Point` -> `Vec2` must also rename `Point` in `pub fn Point::new` and `pub fn Point::sum`
+    const renamePt = await client.request('textDocument/rename', {
+      textDocument: { uri: libUri },
+      position: { line: 0, character: 12 },
+      newName: 'Vec2',
+    });
+    const ptLibLines = (renamePt.changes[libUri] || []).map((e) => e.range.start.line);
+    assert.ok(ptLibLines.includes(5) && ptLibLines.includes(9), `Expected struct rename to update Point::new and Point::sum, got lines ${JSON.stringify(ptLibLines)}`);
+
+    // Signature help on `Point::new(20u32, 22u32)` (line 5, col 31 = 2nd arg) and `p.add_k(5u32)` (line 7, col 21 = 2nd param after receiver)
+    const sigNs = await client.request('textDocument/signatureHelp', {
+      textDocument: { uri: fileUri },
+      position: { line: 5, character: 31 },
+    });
+    assert.ok(sigNs && sigNs.signatures.length === 1 && sigNs.activeParameter === 1, `Expected Point::new sigHelp active=1, got ${JSON.stringify(sigNs)}`);
+
+    const sigDot = await client.request('textDocument/signatureHelp', {
+      textDocument: { uri: fileUri },
+      position: { line: 7, character: 21 },
+    });
+    assert.ok(sigDot && sigDot.signatures.length === 1 && sigDot.activeParameter === 1, `Expected p.add_k sigHelp active=1, got ${JSON.stringify(sigDot)}`);
+
+    // Dot completion on `p.` (line 6, col 14) offers both fields (`x`, `y`) and methods (`sum`, `add_k`)
+    const compDot = await client.request('textDocument/completion', {
+      textDocument: { uri: fileUri },
+      position: { line: 6, character: 14 },
+    });
+    const dotLabels = new Set(compDot.map((c) => c.label));
+    assert.ok(dotLabels.has('x') && dotLabels.has('y') && dotLabels.has('sum') && dotLabels.has('add_k'),
+      `Expected Point fields and methods on p., got ${[...dotLabels]}`);
+
+    // Qualified completion after `Point::`, `U32::`, and `Array::`
     const compNs = await client.request('textDocument/completion', {
       textDocument: { uri: fileUri },
-      position: { line: 18, character: 19 },
+      position: { line: 5, character: 19 },
     });
     const nsLabels = new Set(compNs.map((c) => c.label));
     assert.ok(nsLabels.has('new') && nsLabels.has('sum'), `Expected Point::new and Point::sum in completion, got ${[...nsLabels]}`);
 
+    const compU32 = await client.request('textDocument/completion', {
+      textDocument: { uri: fileUri },
+      position: { line: 9, character: 17 },
+    });
+    assert.ok(compU32.some((c) => c.label === 'triple'), `Expected u32::triple under U32:: completion, got ${JSON.stringify(compU32)}`);
+
     const compArrNs = await client.request('textDocument/completion', {
       textDocument: { uri: fileUri },
-      position: { line: 21, character: 19 },
+      position: { line: 11, character: 19 },
     });
     const arrNsLabels = new Set(compArrNs.map((c) => c.label));
     assert.ok(arrNsLabels.has('add'), `Expected Array::add in completion, got ${[...arrNsLabels]}`);
