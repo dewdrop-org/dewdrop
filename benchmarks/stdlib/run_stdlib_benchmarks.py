@@ -35,6 +35,8 @@ DEW_STDLIB_FILES = [
     "stdlib/http.dew",
     "stdlib/url.dew",
     "stdlib/glob.dew",
+    "stdlib/yaml.dew",
+    "stdlib/toml.dew",
     "stdlib/arena.dew",
     "stdlib/time.dew",
     "stdlib/args.dew",
