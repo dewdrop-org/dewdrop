@@ -140,19 +140,58 @@ fn x86_clobber_last_use(tape: Words, loops: Words, value: U32, definition: U32) 
     last
 }
 
-fn x86_clobber_call_conflict(tape: Words, owners: Words, live_until: Words, call_res: U64, saved_mask: U32) -> U32 {
-    // The Dew x86-64 calling convention preserves RBX and R12..R15.
+fn x86_clobber_raw_op_mask(tape: Words, module: Words, row: U32) -> U32 {
+    if tape[row] != OP_CALL { return 0; }
+    let callee = tape[row + 1];
+    if module[callee + 3] != 2 { return 0; }
+    let raw = module[callee + 11];
+    if raw == 0 || raw == 273 || (module[callee + 22] & U32_BIT29) != 0 { return 0; }
+    if raw == RAW_LOAD32 || raw == RAW_LOAD64 || raw == RAW_LOAD8 || raw == RAW_LOAD16 ||
+        raw == RAW_STORE32 || raw == RAW_STORE64 || raw == RAW_STORE8 || raw == RAW_STORE16 ||
+        raw == RAW_ATOMIC_LOAD64_ACQUIRE || raw == RAW_HARDWARE_TRAP || raw == 283 ||
+        raw == RAW_LINUX_THREAD_KEY || raw == raw_symbol_opcode() {
+        return 0;
+    }
+    var n_int = 0u32;
+    var n_fp = 0u32;
+    var arg = tape[row + 2];
+    while arg != 0 {
+        let av = unalias(tape, tape[arg + 1]);
+        let aty = tape[av + 6];
+        if float_type(aty) || vector_type(aty) { n_fp = n_fp + 1; } else { n_int = n_int + 1; }
+        arg = tape[arg + 2];
+    }
+    var mask = 1u32 << X86_REG_RAX;
+    let win = (module[module_info(module) + 25] & 16) != 0;
+    if win {
+        if n_int >= 1 { mask = mask | (1u32 << X86_REG_RCX); }
+        if n_int >= 2 { mask = mask | (1u32 << X86_REG_RDX); }
+        if n_int >= 3 { mask = mask | (1u32 << X86_REG_R8); }
+        if n_int >= 4 { mask = mask | (1u32 << X86_REG_R9); }
+    } else {
+        if n_int >= 1 { mask = mask | (1u32 << X86_REG_RDI); }
+        if n_int >= 2 { mask = mask | (1u32 << X86_REG_RSI); }
+        if n_int >= 3 { mask = mask | (1u32 << X86_REG_RDX); }
+        if n_int >= 4 { mask = mask | (1u32 << X86_REG_RCX); }
+        if n_int >= 5 { mask = mask | (1u32 << X86_REG_R8); }
+        if n_int >= 6 { mask = mask | (1u32 << X86_REG_R9); }
+    }
+    if raw == 284 || raw == 285 { mask = mask | (1u32 << X86_REG_RDX); }
+    if n_fp >= 1 || raw == 281 || raw == 282 { mask = mask | (1u32 << 16); }
+    mask
+}
+
+fn x86_clobber_mask_conflict(tape: Words, owners: Words, live_until: Words, call_res: U64, clobber_mask: U32) -> U32 {
     let call = u32_low(call_res);
     let result_node = u32_high(call_res);
-    let volatile = ((65535u32 << 16) | 4039u32) & (U32_MAX ^ saved_mask);
     let is_plain_call = call >= 7 && call < tape.length && (call % 7) == 0 && tape[call] == OP_CALL;
     var reg = 0u32;
     while reg < 32 {
-        if ((volatile >> reg) & 1) != 0 && live_until[reg] > call {
+        if ((clobber_mask >> reg) & 1) != 0 && live_until[reg] > call {
             let own = owners[reg];
             if reg < 16 && is_plain_call && own >= 7 && own < tape.length &&
-                tape[own + 5] == (HOME_GP_TAG | reg) &&
-                !x86_vgp_call_reaches_val(tape, call, own, result_node) {
+                (clobber_dead_after_exact(tape, own, call, result_node) ||
+                    (tape[own + 5] == (HOME_GP_TAG | reg) && !x86_vgp_call_reaches_val(tape, call, own, result_node))) {
                 reg = reg + 1;
                 continue;
             }
@@ -161,6 +200,12 @@ fn x86_clobber_call_conflict(tape: Words, owners: Words, live_until: Words, call
         reg = reg + 1;
     }
     0
+}
+
+fn x86_clobber_call_conflict(tape: Words, owners: Words, live_until: Words, call_res: U64, saved_mask: U32) -> U32 {
+    // The Dew x86-64 calling convention preserves RBX and R12..R15.
+    let volatile = ((65535u32 << 16) | 4039u32) & (U32_MAX ^ saved_mask);
+    x86_clobber_mask_conflict(tape, owners, live_until, call_res, volatile)
 }
 
 fn x86_clobber_edge_phi(tape: Words, value: U32) -> U32 {
@@ -312,9 +357,26 @@ fn x86_clobber_claim(code: Words, tape: Words, owners: Words, live_until: Words,
     0
 }
 
+struct X86ClobberCtx {
+    code: Words
+    tape: Words
+    module: Words
+    constants: Words
+    calls: Words
+    gp_saves: Words
+    result_node: U32
+}
+
 // Diagnostic IDs 128..159 identify overlapping owners and 160..191
 // identify caller-saved registers whose values must survive the call.
-fn x86_check_register_clobbers(code: Words, tape: Words, constants: Words, calls: Words, gp_saves: Words, result_node: U32) -> U32 {
+fn x86_check_register_clobbers(ctx: X86ClobberCtx) -> U32 {
+    let code = ctx.code;
+    let tape = ctx.tape;
+    let module = ctx.module;
+    let constants = ctx.constants;
+    let calls = ctx.calls;
+    let gp_saves = ctx.gp_saves;
+    let result_node = ctx.result_node;
     let owner_buf: Array<U32> = [];
     let live_until_buf: Array<U32> = [];
     let loop_buf: Array<U32> = [];
@@ -376,6 +438,11 @@ fn x86_check_register_clobbers(code: Words, tape: Words, constants: Words, calls
             next_call = next_call + 1;
         }
         if row == end { break; }
+        let raw_mask = x86_clobber_raw_op_mask(tape, module, row);
+        if raw_mask != 0 {
+            let raw_conflict = x86_clobber_mask_conflict(tape, owners, live_until, u32_pair(row, result_node), raw_mask);
+            if raw_conflict != 0 { return raw_conflict; }
+        }
         let op = tape[row];
         if control && op == 21 {
             var phi = phi_heads[row / 7];
