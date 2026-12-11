@@ -374,6 +374,14 @@ fn rv_decode_one(
     dis_hex_u32(out, insn);
 }
 
+fn rv_clear_auipc(auipc_valid: Ref<Array<U32>>) -> Unit {
+    var i = 0u32;
+    while i < 32u32 {
+        auipc_valid[i] = 0u32;
+        i = i + 1u32;
+    }
+}
+
 pub fn disasm_riscv64(data: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
     let sym_offs: Array<U32> = [];
     let sym_nstarts: Array<U32> = [];
@@ -393,11 +401,20 @@ pub fn disasm_riscv64(data: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
     }
 
     let text_base = view.text_off;
-    let text_end = text_base + view.text_size;
+    let code_end = text_base + view.code_size;
+    let pool_refs: Array<U32> = [];
+    let auipc_valid: Array<U32> = [];
+    let auipc_base: Array<U32> = [];
+    var ai = 0u32;
+    while ai < 32u32 {
+        auipc_valid.push(0u32);
+        auipc_base.push(0u32);
+        ai = ai + 1u32;
+    }
     var cur = text_base;
     var sym_i = 0u32;
 
-    while cur + 2u32 <= text_end {
+    while cur + 2u32 <= code_end {
         let rel = cur - text_base;
         while sym_i < sym_offs.length && sym_offs[sym_i] <= rel {
             if sym_offs[sym_i] == rel {
@@ -407,32 +424,92 @@ pub fn disasm_riscv64(data: Ref<Array<U8>>, out: Ref<Array<U8>>) -> Unit {
                 dis_nl(out);
                 dis_slice(out, data, sym_nstarts[sym_i], sym_nends[sym_i]);
                 dis_str(out, ":\n");
+                rv_clear_auipc(&auipc_valid);
             }
             sym_i = sym_i + 1u32;
         }
 
         let lo16 = dis_rd_u16(data, cur);
-        if (lo16 & 3u32) != 3u32 || cur + 4u32 > text_end {
+        if (lo16 & 3u32) != 3u32 || cur + 4u32 > code_end {
             // 16-bit compressed RVC fallback
             dis_str(out, "  .half ");
             dis_hex_u32(out, lo16);
             dis_str(out, "    # ");
             dis_hex_pad(out, u32_pair(rel, 0u32), 4u32);
             dis_nl(out);
+            rv_clear_auipc(&auipc_valid);
             cur = cur + 2u32;
             continue;
         }
 
+        let insn = dis_rd_u32(data, cur);
         dis_str(out, "  ");
         rv_decode_one(
-            dis_rd_u32(data, cur), rel, data,
+            insn, rel, data,
             &sym_offs, &sym_nstarts, &sym_nends,
             &rel_offs, &rel_nstarts, &rel_nends,
             out,
         );
         dis_str(out, "    # ");
         dis_hex_pad(out, u32_pair(rel, 0u32), 4u32);
+
+        let opcode = insn & 127u32;
+        let rd = (insn >> 7u32) & 31u32;
+        let funct3 = (insn >> 12u32) & 7u32;
+        let rs1 = (insn >> 15u32) & 31u32;
+        let has_reloc = elf_find_reloc(&rel_offs, rel, rel + 4u32) != 4294967295u32;
+
+        if opcode == 23u32 {
+            // AUIPC
+            if !has_reloc && rd != 0u32 {
+                let base = u32_low(u32_pair(rel, 0u32) + dis_sign_ext(insn & 4294963200u32, 32u32));
+                auipc_valid[rd] = 1u32;
+                auipc_base[rd] = base;
+            } else if rd != 0u32 {
+                auipc_valid[rd] = 0u32;
+            }
+        } else if opcode == 19u32 && funct3 == 0u32 {
+            // ADDI / MV / LI
+            let imm = dis_sign_ext((insn >> 20u32) & 4095u32, 12u32);
+            if !has_reloc && rs1 != 0u32 && auipc_valid[rs1] != 0u32 {
+                let target = u32_low(u32_pair(auipc_base[rs1], 0u32) + imm);
+                if target >= view.pool_rel && target < view.text_size {
+                    elf_add_pool_ref(&pool_refs, target);
+                    elf_annotate_pool_ref(out, data, text_base, view.text_size, view.pool_rel, target);
+                } else if target < view.code_size {
+                    let sidx = elf_find_sym_at(&sym_offs, target);
+                    if sidx != 4294967295u32 {
+                        dis_str(out, " -> ");
+                        dis_slice(out, data, sym_nstarts[sidx], sym_nends[sidx]);
+                    }
+                }
+            }
+            if rd != 0u32 { auipc_valid[rd] = 0u32; }
+        } else if opcode == 103u32 {
+            // JALR
+            let imm = dis_sign_ext((insn >> 20u32) & 4095u32, 12u32);
+            if !has_reloc && rs1 != 0u32 && auipc_valid[rs1] != 0u32 {
+                let target = u32_low(u32_pair(auipc_base[rs1], 0u32) + imm);
+                if target < view.code_size {
+                    let sidx = elf_find_sym_at(&sym_offs, target);
+                    if sidx != 4294967295u32 {
+                        dis_str(out, " -> ");
+                        dis_slice(out, data, sym_nstarts[sidx], sym_nends[sidx]);
+                    }
+                }
+            }
+            rv_clear_auipc(&auipc_valid);
+        } else if opcode == 111u32 || opcode == 99u32 {
+            // JAL / branches
+            rv_clear_auipc(&auipc_valid);
+        } else if opcode != 35u32 && opcode != 39u32 && rd != 0u32 {
+            auipc_valid[rd] = 0u32;
+        }
+
         dis_nl(out);
         cur = cur + 4u32;
     }
+
+    elf_emit_literal_pool(out, data, view, &pool_refs, "#", ".word");
+    elf_emit_rodata_section(out, data, view);
 }
