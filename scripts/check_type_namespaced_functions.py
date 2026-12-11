@@ -313,6 +313,21 @@ fn run() -> U32 {
         Result::Err(_) => { return 37u32; }
     }
 
+    // yaml / toml YamlDoc / TomlDoc
+    let ysrc: Array<U8> = [];
+    let _ = bytes_append_string(&ysrc, "answer: 42\\n");
+    let ydoc = YamlDoc::new();
+    if !YamlDoc::parse(&ysrc, &ydoc) { return 40u32; }
+    let ynode = YamlDoc::map_get(&ysrc, &ydoc, YamlDoc::root(), "answer").unwrap_or(0u32);
+    if YamlDoc::as_i64(&ysrc, &ydoc, ynode).unwrap_or(0i64) != 42i64 { return 41u32; }
+
+    let tsrc: Array<U8> = [];
+    let _ = bytes_append_string(&tsrc, "answer = 42\\n");
+    let tdoc = TomlDoc::new();
+    if !TomlDoc::parse(&tsrc, &tdoc) { return 43u32; }
+    let tnode = TomlDoc::table_get(&tsrc, &tdoc, TomlDoc::root(), "answer").unwrap_or(0u32);
+    if TomlDoc::as_i64(&tsrc, &tdoc, tnode).unwrap_or(0i64) != 42i64 { return 44u32; }
+
     42u32
 }
 
@@ -343,6 +358,8 @@ pub fn main() -> I32 {
             "arena.dew",
             "bloom.dew",
             "io.dew",
+            "yaml.dew",
+            "toml.dew",
         )
     ]
     compile_and_run_both(compiler, [src, *stdlib_files], tmp, "stdlib_methods", expected_exit=0)
