@@ -2,6 +2,7 @@
 
 export type BenchLang = 'dew' | 'c' | 'rust' | 'zig' | 'goose';
 export type BenchScope = 'all' | 'idiomatic' | 'optimized';
+export type BenchArch = 'x86_64' | 'aarch64';
 
 export interface BenchCase {
   name: string;
@@ -27,6 +28,7 @@ export interface SelfHostStat {
 
 export interface BenchmarkDataset {
   cpu: string;
+  resultsFile?: string;
   totalCases: number;
   idiomaticCases: number;
   optimizedCases: number;
@@ -34,7 +36,7 @@ export interface BenchmarkDataset {
   buildSummary: {
     medianCompileMs: Record<BenchLang, number>;
     medianBinKiB: Record<BenchLang, number>;
-    peakRssMiB: Record<BenchLang, number>;
+    peakRssMiB?: Record<BenchLang, number>;
     selfHost: SelfHostStat[];
   };
   suites: BenchSuite[];
@@ -2418,4 +2420,2384 @@ export const BENCHMARKS: BenchmarkDataset = {
       }
     }
   ]
+};
+
+// Generated from build/benchmarks/results_aarch64.json (99 cases, 12 suites, OnePlus 8 5G Cortex-A77 CPU 7).
+export const BENCHMARKS_AARCH64: BenchmarkDataset = {
+  "cpu": "Snapdragon 865 \u00b7 Cortex-A77 (Android)",
+  "resultsFile": "RESULTS_AARCH64.md",
+  "totalCases": 99,
+  "idiomaticCases": 51,
+  "optimizedCases": 48,
+  "summary": {
+    "all": {
+      "dew": 0.8887,
+      "c": 1.0,
+      "rust": 1.1152,
+      "zig": 0.9499,
+      "goose": 0.7232
+    },
+    "idiomatic": {
+      "dew": 0.977,
+      "c": 1.0,
+      "rust": 1.0514,
+      "zig": 1.069,
+      "goose": 0.9136
+    },
+    "optimized": {
+      "dew": 0.8035,
+      "c": 1.0,
+      "rust": 1.1872,
+      "zig": 0.8378,
+      "goose": 0.5641
+    }
+  },
+  "buildSummary": {
+    "medianCompileMs": {
+      "dew": 13.1,
+      "c": 21.1,
+      "rust": 1803.2,
+      "zig": 663.6,
+      "goose": 473.5
+    },
+    "medianBinKiB": {
+      "dew": 266.0,
+      "c": 1444.3,
+      "rust": 2214.7,
+      "zig": 1241.2,
+      "goose": 2157.5
+    },
+    "selfHost": [
+      {
+        "target": "x86_64 rel",
+        "time": "440.9 ms",
+        "rss": "26.1 MiB"
+      },
+      {
+        "target": "x86_64 dbg",
+        "time": "182.1 ms",
+        "rss": "16.9 MiB"
+      },
+      {
+        "target": "aarch64",
+        "time": "221.8 ms",
+        "rss": "22.3 MiB"
+      },
+      {
+        "target": "riscv64",
+        "time": "366.0 ms",
+        "rss": "24.7 MiB"
+      },
+      {
+        "target": "wasm32",
+        "time": "225.7 ms",
+        "rss": "19.9 MiB"
+      }
+    ]
+  },
+  "suites": [
+    {
+      "id": "01_float_sci",
+      "name": "Float & Sci",
+      "cases": [
+        {
+          "name": "nbody",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 4370260,
+            "c": 3385234,
+            "rust": 3804826,
+            "zig": 4147708,
+            "goose": 4198125
+          },
+          "ratios": {
+            "dew": 1.291,
+            "c": 1.0,
+            "rust": 1.1239,
+            "zig": 1.2252,
+            "goose": 1.2401
+          }
+        },
+        {
+          "name": "nbody",
+          "variant": "optimized",
+          "ns": {
+            "dew": 4459375,
+            "c": 3390169,
+            "rust": 3798958,
+            "zig": 3145143,
+            "goose": 3354505
+          },
+          "ratios": {
+            "dew": 1.3154,
+            "c": 1.0,
+            "rust": 1.1206,
+            "zig": 0.9277,
+            "goose": 0.9895
+          }
+        },
+        {
+          "name": "mandelbrot",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 12865573,
+            "c": 12331979,
+            "rust": 13856510,
+            "zig": 13895364,
+            "goose": 13889687
+          },
+          "ratios": {
+            "dew": 1.0433,
+            "c": 1.0,
+            "rust": 1.1236,
+            "zig": 1.1268,
+            "goose": 1.1263
+          }
+        },
+        {
+          "name": "mandelbrot",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1146128,
+            "c": 1487615,
+            "rust": 1234659,
+            "zig": 969788,
+            "goose": 931631
+          },
+          "ratios": {
+            "dew": 0.7704,
+            "c": 1.0,
+            "rust": 0.83,
+            "zig": 0.6519,
+            "goose": 0.6263
+          }
+        },
+        {
+          "name": "matmul",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 3074335,
+            "c": 3027031,
+            "rust": 3028945,
+            "zig": 3031536,
+            "goose": 3144414
+          },
+          "ratios": {
+            "dew": 1.0156,
+            "c": 1.0,
+            "rust": 1.0006,
+            "zig": 1.0015,
+            "goose": 1.0388
+          }
+        },
+        {
+          "name": "matmul",
+          "variant": "optimized",
+          "ns": {
+            "dew": 662495,
+            "c": 3026497,
+            "rust": 3028541,
+            "zig": 228570,
+            "goose": 424113
+          },
+          "ratios": {
+            "dew": 0.2189,
+            "c": 1.0,
+            "rust": 1.0007,
+            "zig": 0.0755,
+            "goose": 0.1401
+          }
+        },
+        {
+          "name": "spectral_norm",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 11312708,
+            "c": 11312239,
+            "rust": 11614271,
+            "zig": 11633958,
+            "goose": 11895677
+          },
+          "ratios": {
+            "dew": 1.0,
+            "c": 1.0,
+            "rust": 1.0267,
+            "zig": 1.0284,
+            "goose": 1.0516
+          }
+        },
+        {
+          "name": "spectral_norm",
+          "variant": "optimized",
+          "ns": {
+            "dew": 3547448,
+            "c": 11311823,
+            "rust": 11608438,
+            "zig": 11300052,
+            "goose": 11322031
+          },
+          "ratios": {
+            "dew": 0.3136,
+            "c": 1.0,
+            "rust": 1.0262,
+            "zig": 0.999,
+            "goose": 1.0009
+          }
+        },
+        {
+          "name": "raytrace_spheres",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 988427,
+            "c": 955194,
+            "rust": 1026075,
+            "zig": 984534,
+            "goose": 1081430
+          },
+          "ratios": {
+            "dew": 1.0348,
+            "c": 1.0,
+            "rust": 1.0742,
+            "zig": 1.0307,
+            "goose": 1.1322
+          }
+        },
+        {
+          "name": "raytrace_spheres",
+          "variant": "optimized",
+          "ns": {
+            "dew": 845352,
+            "c": 954864,
+            "rust": 1026313,
+            "zig": 448837,
+            "goose": 576595
+          },
+          "ratios": {
+            "dew": 0.8853,
+            "c": 1.0,
+            "rust": 1.0748,
+            "zig": 0.4701,
+            "goose": 0.6039
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 0.7835,
+          "c": 1.0,
+          "rust": 1.0365,
+          "zig": 0.7075,
+          "goose": 0.7866
+        },
+        "idiomatic": {
+          "dew": 1.072,
+          "c": 1.0,
+          "rust": 1.0686,
+          "zig": 1.0795,
+          "goose": 1.1155
+        },
+        "optimized": {
+          "dew": 0.5727,
+          "c": 1.0,
+          "rust": 1.0053,
+          "zig": 0.4637,
+          "goose": 0.5546
+        }
+      },
+      "buildMs": {
+        "dew": 11.2,
+        "c": 21.2,
+        "rust": 1794.2,
+        "zig": 642.1,
+        "goose": 421.8
+      },
+      "binKiB": {
+        "dew": 266.0,
+        "c": 1438.1,
+        "rust": 2214.6,
+        "zig": 1237.0,
+        "goose": 2130.5
+      }
+    },
+    {
+      "id": "02_int_crypto",
+      "name": "Int & Crypto",
+      "cases": [
+        {
+          "name": "sieve",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 3016354,
+            "c": 2952031,
+            "rust": 2559323,
+            "zig": 2776927,
+            "goose": 2126875
+          },
+          "ratios": {
+            "dew": 1.0218,
+            "c": 1.0,
+            "rust": 0.867,
+            "zig": 0.9407,
+            "goose": 0.7205
+          }
+        },
+        {
+          "name": "sieve",
+          "variant": "optimized",
+          "ns": {
+            "dew": 449552,
+            "c": 679348,
+            "rust": 2533448,
+            "zig": 564327,
+            "goose": 823832
+          },
+          "ratios": {
+            "dew": 0.6617,
+            "c": 1.0,
+            "rust": 3.7292,
+            "zig": 0.8307,
+            "goose": 1.2127
+          }
+        },
+        {
+          "name": "sha256",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 1262665,
+            "c": 1062143,
+            "rust": 1058645,
+            "zig": 1029129,
+            "goose": 1049609
+          },
+          "ratios": {
+            "dew": 1.1888,
+            "c": 1.0,
+            "rust": 0.9967,
+            "zig": 0.9689,
+            "goose": 0.9882
+          }
+        },
+        {
+          "name": "sha256",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1197788,
+            "c": 846001,
+            "rust": 1111490,
+            "zig": 830865,
+            "goose": 869537
+          },
+          "ratios": {
+            "dew": 1.4158,
+            "c": 1.0,
+            "rust": 1.3138,
+            "zig": 0.9821,
+            "goose": 1.0278
+          }
+        },
+        {
+          "name": "chacha20",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 2626937,
+            "c": 1810898,
+            "rust": 1807194,
+            "zig": 1803489,
+            "goose": 1822018
+          },
+          "ratios": {
+            "dew": 1.4506,
+            "c": 1.0,
+            "rust": 0.998,
+            "zig": 0.9959,
+            "goose": 1.0061
+          }
+        },
+        {
+          "name": "chacha20",
+          "variant": "optimized",
+          "ns": {
+            "dew": 2502739,
+            "c": 1810885,
+            "rust": 1807532,
+            "zig": 1243424,
+            "goose": 1413927
+          },
+          "ratios": {
+            "dew": 1.3821,
+            "c": 1.0,
+            "rust": 0.9981,
+            "zig": 0.6866,
+            "goose": 0.7808
+          }
+        },
+        {
+          "name": "fft",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 279049,
+            "c": 241981,
+            "rust": 260375,
+            "zig": 262904,
+            "goose": 270937
+          },
+          "ratios": {
+            "dew": 1.1532,
+            "c": 1.0,
+            "rust": 1.076,
+            "zig": 1.0865,
+            "goose": 1.1197
+          }
+        },
+        {
+          "name": "fft",
+          "variant": "optimized",
+          "ns": {
+            "dew": 167261,
+            "c": 109678,
+            "rust": 260338,
+            "zig": 100352,
+            "goose": 169477
+          },
+          "ratios": {
+            "dew": 1.525,
+            "c": 1.0,
+            "rust": 2.3737,
+            "zig": 0.915,
+            "goose": 1.5452
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 1.1897,
+          "c": 1.0,
+          "rust": 1.346,
+          "zig": 0.9183,
+          "goose": 1.0237
+        },
+        "idiomatic": {
+          "dew": 1.1939,
+          "c": 1.0,
+          "rust": 0.9815,
+          "zig": 0.9965,
+          "goose": 0.9464
+        },
+        "optimized": {
+          "dew": 1.1854,
+          "c": 1.0,
+          "rust": 1.8458,
+          "zig": 0.8461,
+          "goose": 1.1074
+        }
+      },
+      "buildMs": {
+        "dew": 14.1,
+        "c": 20.2,
+        "rust": 1730.6,
+        "zig": 627.3,
+        "goose": 503.7
+      },
+      "binKiB": {
+        "dew": 266.0,
+        "c": 1463.4,
+        "rust": 2203.7,
+        "zig": 1231.8,
+        "goose": 2152.5
+      }
+    },
+    {
+      "id": "03_parsing_codecs",
+      "name": "Parsing & Codecs",
+      "cases": [
+        {
+          "name": "json_parse",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 196175,
+            "c": 182095,
+            "rust": 128937,
+            "zig": 104835,
+            "goose": 233528
+          },
+          "ratios": {
+            "dew": 1.0773,
+            "c": 1.0,
+            "rust": 0.7081,
+            "zig": 0.5757,
+            "goose": 1.2825
+          }
+        },
+        {
+          "name": "json_parse",
+          "variant": "optimized",
+          "ns": {
+            "dew": 161211,
+            "c": 182449,
+            "rust": 128856,
+            "zig": 130459,
+            "goose": 92737
+          },
+          "ratios": {
+            "dew": 0.8836,
+            "c": 1.0,
+            "rust": 0.7063,
+            "zig": 0.715,
+            "goose": 0.5083
+          }
+        },
+        {
+          "name": "csv_parse",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 896295,
+            "c": 791628,
+            "rust": 867322,
+            "zig": 808261,
+            "goose": 789232
+          },
+          "ratios": {
+            "dew": 1.1322,
+            "c": 1.0,
+            "rust": 1.0956,
+            "zig": 1.021,
+            "goose": 0.997
+          }
+        },
+        {
+          "name": "csv_parse",
+          "variant": "optimized",
+          "ns": {
+            "dew": 864157,
+            "c": 790570,
+            "rust": 867772,
+            "zig": 684781,
+            "goose": 711552
+          },
+          "ratios": {
+            "dew": 1.0931,
+            "c": 1.0,
+            "rust": 1.0977,
+            "zig": 0.8662,
+            "goose": 0.9
+          }
+        },
+        {
+          "name": "base64",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 354534,
+            "c": 335986,
+            "rust": 394437,
+            "zig": 338723,
+            "goose": 408903
+          },
+          "ratios": {
+            "dew": 1.0552,
+            "c": 1.0,
+            "rust": 1.174,
+            "zig": 1.0081,
+            "goose": 1.217
+          }
+        },
+        {
+          "name": "base64",
+          "variant": "optimized",
+          "ns": {
+            "dew": 265515,
+            "c": 246700,
+            "rust": 246009,
+            "zig": 273796,
+            "goose": 304594
+          },
+          "ratios": {
+            "dew": 1.0763,
+            "c": 1.0,
+            "rust": 0.9972,
+            "zig": 1.1098,
+            "goose": 1.2347
+          }
+        },
+        {
+          "name": "lz_compress",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 404977,
+            "c": 336202,
+            "rust": 383531,
+            "zig": 336400,
+            "goose": 412060
+          },
+          "ratios": {
+            "dew": 1.2046,
+            "c": 1.0,
+            "rust": 1.1408,
+            "zig": 1.0006,
+            "goose": 1.2256
+          }
+        },
+        {
+          "name": "lz_compress",
+          "variant": "optimized",
+          "ns": {
+            "dew": 293581,
+            "c": 235135,
+            "rust": 234411,
+            "zig": 233843,
+            "goose": 355562
+          },
+          "ratios": {
+            "dew": 1.2486,
+            "c": 1.0,
+            "rust": 0.9969,
+            "zig": 0.9945,
+            "goose": 1.5122
+          }
+        },
+        {
+          "name": "expr_eval",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 789476,
+            "c": 566441,
+            "rust": 585116,
+            "zig": 492748,
+            "goose": 651184
+          },
+          "ratios": {
+            "dew": 1.3937,
+            "c": 1.0,
+            "rust": 1.033,
+            "zig": 0.8699,
+            "goose": 1.1496
+          }
+        },
+        {
+          "name": "expr_eval",
+          "variant": "optimized",
+          "ns": {
+            "dew": 636814,
+            "c": 494919,
+            "rust": 487408,
+            "zig": 437428,
+            "goose": 499734
+          },
+          "ratios": {
+            "dew": 1.2867,
+            "c": 1.0,
+            "rust": 0.9848,
+            "zig": 0.8838,
+            "goose": 1.0097
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 1.1369,
+          "c": 1.0,
+          "rust": 0.9797,
+          "zig": 0.89,
+          "goose": 1.0658
+        },
+        "idiomatic": {
+          "dew": 1.1666,
+          "c": 1.0,
+          "rust": 1.0142,
+          "zig": 0.876,
+          "goose": 1.17
+        },
+        "optimized": {
+          "dew": 1.108,
+          "c": 1.0,
+          "rust": 0.9463,
+          "zig": 0.9041,
+          "goose": 0.9708
+        }
+      },
+      "buildMs": {
+        "dew": 17.4,
+        "c": 21.1,
+        "rust": 1858.4,
+        "zig": 1380.9,
+        "goose": 464.8
+      },
+      "binKiB": {
+        "dew": 266.0,
+        "c": 1455.3,
+        "rust": 2224.3,
+        "zig": 1555.1,
+        "goose": 2167.0
+      }
+    },
+    {
+      "id": "04_sorting_search",
+      "name": "Sorting & Search",
+      "cases": [
+        {
+          "name": "sort_u64",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 2349229,
+            "c": 4591641,
+            "rust": 1614062,
+            "zig": 4552604,
+            "goose": 2034279
+          },
+          "ratios": {
+            "dew": 0.5116,
+            "c": 1.0,
+            "rust": 0.3515,
+            "zig": 0.9915,
+            "goose": 0.443
+          }
+        },
+        {
+          "name": "sort_u64",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1010688,
+            "c": 744094,
+            "rust": 751104,
+            "zig": 736000,
+            "goose": 734343
+          },
+          "ratios": {
+            "dew": 1.3583,
+            "c": 1.0,
+            "rust": 1.0094,
+            "zig": 0.9891,
+            "goose": 0.9869
+          }
+        },
+        {
+          "name": "sort_u32",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 2306562,
+            "c": 4538871,
+            "rust": 1560097,
+            "zig": 4317361,
+            "goose": 1987254
+          },
+          "ratios": {
+            "dew": 0.5082,
+            "c": 1.0,
+            "rust": 0.3437,
+            "zig": 0.9512,
+            "goose": 0.4378
+          }
+        },
+        {
+          "name": "sort_u32",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1001566,
+            "c": 642206,
+            "rust": 639934,
+            "zig": 642538,
+            "goose": 634024
+          },
+          "ratios": {
+            "dew": 1.5596,
+            "c": 1.0,
+            "rust": 0.9965,
+            "zig": 1.0005,
+            "goose": 0.9873
+          }
+        },
+        {
+          "name": "binary_search",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 9344219,
+            "c": 9466666,
+            "rust": 9314375,
+            "zig": 9493125,
+            "goose": 9526145
+          },
+          "ratios": {
+            "dew": 0.9871,
+            "c": 1.0,
+            "rust": 0.9839,
+            "zig": 1.0028,
+            "goose": 1.0063
+          }
+        },
+        {
+          "name": "binary_search",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1433530,
+            "c": 4245833,
+            "rust": 3888541,
+            "zig": 4019253,
+            "goose": 2928854
+          },
+          "ratios": {
+            "dew": 0.3376,
+            "c": 1.0,
+            "rust": 0.9158,
+            "zig": 0.9466,
+            "goose": 0.6898
+          }
+        },
+        {
+          "name": "string_search",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 3256914,
+            "c": 4693958,
+            "rust": 5947474,
+            "zig": 4106215,
+            "goose": 3418763
+          },
+          "ratios": {
+            "dew": 0.6939,
+            "c": 1.0,
+            "rust": 1.267,
+            "zig": 0.8748,
+            "goose": 0.7283
+          }
+        },
+        {
+          "name": "string_search",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1118463,
+            "c": 5072995,
+            "rust": 5720703,
+            "zig": 2562520,
+            "goose": 8286511
+          },
+          "ratios": {
+            "dew": 0.2205,
+            "c": 1.0,
+            "rust": 1.1277,
+            "zig": 0.5051,
+            "goose": 1.6335
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 0.6398,
+          "c": 1.0,
+          "rust": 0.7931,
+          "zig": 0.8894,
+          "goose": 0.7928
+        },
+        "idiomatic": {
+          "dew": 0.6496,
+          "c": 1.0,
+          "rust": 0.623,
+          "zig": 0.9537,
+          "goose": 0.614
+        },
+        "optimized": {
+          "dew": 0.6302,
+          "c": 1.0,
+          "rust": 1.0096,
+          "zig": 0.8294,
+          "goose": 1.0236
+        }
+      },
+      "buildMs": {
+        "dew": 45.6,
+        "c": 20.0,
+        "rust": 1812.1,
+        "zig": 843.6,
+        "goose": 446.5
+      },
+      "binKiB": {
+        "dew": 461.6,
+        "c": 1438.0,
+        "rust": 2219.7,
+        "zig": 1245.5,
+        "goose": 2156.0
+      }
+    },
+    {
+      "id": "05_graphs",
+      "name": "Graphs",
+      "cases": [
+        {
+          "name": "dijkstra",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 1169583,
+            "c": 900716,
+            "rust": 1457882,
+            "zig": 1079270,
+            "goose": 1056843
+          },
+          "ratios": {
+            "dew": 1.2985,
+            "c": 1.0,
+            "rust": 1.6186,
+            "zig": 1.1982,
+            "goose": 1.1733
+          }
+        },
+        {
+          "name": "dijkstra",
+          "variant": "optimized",
+          "ns": {
+            "dew": 401876,
+            "c": 591685,
+            "rust": 575033,
+            "zig": 586666,
+            "goose": 603677
+          },
+          "ratios": {
+            "dew": 0.6792,
+            "c": 1.0,
+            "rust": 0.9719,
+            "zig": 0.9915,
+            "goose": 1.0203
+          }
+        },
+        {
+          "name": "kruskal_mst",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 1761399,
+            "c": 2803958,
+            "rust": 1183718,
+            "zig": 2912278,
+            "goose": 1400432
+          },
+          "ratios": {
+            "dew": 0.6282,
+            "c": 1.0,
+            "rust": 0.4222,
+            "zig": 1.0386,
+            "goose": 0.4994
+          }
+        },
+        {
+          "name": "kruskal_mst",
+          "variant": "optimized",
+          "ns": {
+            "dew": 454227,
+            "c": 385214,
+            "rust": 375243,
+            "zig": 379026,
+            "goose": 422783
+          },
+          "ratios": {
+            "dew": 1.1792,
+            "c": 1.0,
+            "rust": 0.9741,
+            "zig": 0.9839,
+            "goose": 1.0975
+          }
+        },
+        {
+          "name": "graph_scc_bfs",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 870725,
+            "c": 644059,
+            "rust": 863524,
+            "zig": 634257,
+            "goose": 573888
+          },
+          "ratios": {
+            "dew": 1.3519,
+            "c": 1.0,
+            "rust": 1.3408,
+            "zig": 0.9848,
+            "goose": 0.891
+          }
+        },
+        {
+          "name": "graph_scc_bfs",
+          "variant": "optimized",
+          "ns": {
+            "dew": 420341,
+            "c": 365460,
+            "rust": 374630,
+            "zig": 375415,
+            "goose": 399500
+          },
+          "ratios": {
+            "dew": 1.1502,
+            "c": 1.0,
+            "rust": 1.0251,
+            "zig": 1.0272,
+            "goose": 1.0931
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 1.0026,
+          "c": 1.0,
+          "rust": 0.9806,
+          "zig": 1.0349,
+          "goose": 0.9281
+        },
+        "idiomatic": {
+          "dew": 1.0331,
+          "c": 1.0,
+          "rust": 0.9712,
+          "zig": 1.0702,
+          "goose": 0.8053
+        },
+        "optimized": {
+          "dew": 0.973,
+          "c": 1.0,
+          "rust": 0.9901,
+          "zig": 1.0007,
+          "goose": 1.0697
+        }
+      },
+      "buildMs": {
+        "dew": 42.9,
+        "c": 21.2,
+        "rust": 1725.5,
+        "zig": 678.0,
+        "goose": 502.5
+      },
+      "binKiB": {
+        "dew": 330.0,
+        "c": 1440.5,
+        "rust": 2205.6,
+        "zig": 1271.7,
+        "goose": 2134.7
+      }
+    },
+    {
+      "id": "06_stdlib_collections",
+      "name": "Stdlib",
+      "cases": [
+        {
+          "name": "hashmap_u64",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 4710104,
+            "c": 4835886,
+            "rust": 2823385,
+            "zig": 6001667,
+            "goose": 3340468
+          },
+          "ratios": {
+            "dew": 0.974,
+            "c": 1.0,
+            "rust": 0.5838,
+            "zig": 1.2411,
+            "goose": 0.6908
+          }
+        },
+        {
+          "name": "hashmap_u64",
+          "variant": "optimized",
+          "ns": {
+            "dew": 3264974,
+            "c": 1901744,
+            "rust": 1877395,
+            "zig": 1858791,
+            "goose": 1873177
+          },
+          "ratios": {
+            "dew": 1.7168,
+            "c": 1.0,
+            "rust": 0.9872,
+            "zig": 0.9774,
+            "goose": 0.985
+          }
+        },
+        {
+          "name": "hashmap_str",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 1091927,
+            "c": 684769,
+            "rust": 2697364,
+            "zig": 650934,
+            "goose": 419390
+          },
+          "ratios": {
+            "dew": 1.5946,
+            "c": 1.0,
+            "rust": 3.9391,
+            "zig": 0.9506,
+            "goose": 0.6125
+          }
+        },
+        {
+          "name": "hashmap_str",
+          "variant": "optimized",
+          "ns": {
+            "dew": 239036,
+            "c": 252926,
+            "rust": 232231,
+            "zig": 231385,
+            "goose": 252060
+          },
+          "ratios": {
+            "dew": 0.9451,
+            "c": 1.0,
+            "rust": 0.9182,
+            "zig": 0.9148,
+            "goose": 0.9966
+          }
+        },
+        {
+          "name": "btree_ordered",
+          "variant": "stdlib",
+          "ns": {
+            "dew": 6092057,
+            "c": 5169792,
+            "rust": 6156250,
+            "zig": 5109948,
+            "goose": 5422708
+          },
+          "ratios": {
+            "dew": 1.1784,
+            "c": 1.0,
+            "rust": 1.1908,
+            "zig": 0.9884,
+            "goose": 1.0489
+          }
+        },
+        {
+          "name": "bitset_ops",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 4844687,
+            "c": 4044010,
+            "rust": 3148880,
+            "zig": 4154219,
+            "goose": 4071354
+          },
+          "ratios": {
+            "dew": 1.198,
+            "c": 1.0,
+            "rust": 0.7787,
+            "zig": 1.0273,
+            "goose": 1.0068
+          }
+        },
+        {
+          "name": "bitset_ops",
+          "variant": "optimized",
+          "ns": {
+            "dew": 9973,
+            "c": 653251,
+            "rust": 3130052,
+            "zig": 723919,
+            "goose": 761278
+          },
+          "ratios": {
+            "dew": 0.0153,
+            "c": 1.0,
+            "rust": 4.7915,
+            "zig": 1.1082,
+            "goose": 1.1654
+          }
+        },
+        {
+          "name": "lru_cache",
+          "variant": "stdlib",
+          "ns": {
+            "dew": 1440306,
+            "c": 756544,
+            "rust": 1308963,
+            "zig": 3713142,
+            "goose": 1132845
+          },
+          "ratios": {
+            "dew": 1.9038,
+            "c": 1.0,
+            "rust": 1.7302,
+            "zig": 4.908,
+            "goose": 1.4974
+          }
+        },
+        {
+          "name": "fenwick_tree",
+          "variant": "stdlib",
+          "ns": {
+            "dew": 3932014,
+            "c": 2933424,
+            "rust": 3140182,
+            "zig": 2941145,
+            "goose": 3075846
+          },
+          "ratios": {
+            "dew": 1.3404,
+            "c": 1.0,
+            "rust": 1.0705,
+            "zig": 1.0026,
+            "goose": 1.0486
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 0.8029,
+          "c": 1.0,
+          "rust": 1.3714,
+          "zig": 1.2166,
+          "goose": 0.9758
+        },
+        "idiomatic": {
+          "dew": 1.3324,
+          "c": 1.0,
+          "rust": 1.2573,
+          "zig": 1.344,
+          "goose": 0.9426
+        },
+        "optimized": {
+          "dew": 0.2915,
+          "c": 1.0,
+          "rust": 1.6316,
+          "zig": 0.997,
+          "goose": 1.0458
+        }
+      },
+      "buildMs": {
+        "dew": 12.2,
+        "c": 21.6,
+        "rust": 2109.8,
+        "zig": 863.5,
+        "goose": 492.0
+      },
+      "binKiB": {
+        "dew": 334.2,
+        "c": 1460.3,
+        "rust": 2248.3,
+        "zig": 1291.2,
+        "goose": 2169.2
+      }
+    },
+    {
+      "id": "07_numerical_linalg",
+      "name": "Linear Algebra",
+      "cases": [
+        {
+          "name": "lu_solve",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 343290,
+            "c": 359118,
+            "rust": 717586,
+            "zig": 571250,
+            "goose": 332235
+          },
+          "ratios": {
+            "dew": 0.9559,
+            "c": 1.0,
+            "rust": 1.9982,
+            "zig": 1.5907,
+            "goose": 0.9251
+          }
+        },
+        {
+          "name": "lu_solve",
+          "variant": "optimized",
+          "ns": {
+            "dew": 417835,
+            "c": 386507,
+            "rust": 714762,
+            "zig": 268793,
+            "goose": 298303
+          },
+          "ratios": {
+            "dew": 1.0811,
+            "c": 1.0,
+            "rust": 1.8493,
+            "zig": 0.6954,
+            "goose": 0.7718
+          }
+        },
+        {
+          "name": "conv2d_blur",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 567028,
+            "c": 660771,
+            "rust": 615460,
+            "zig": 1354924,
+            "goose": 565101
+          },
+          "ratios": {
+            "dew": 0.8581,
+            "c": 1.0,
+            "rust": 0.9314,
+            "zig": 2.0505,
+            "goose": 0.8552
+          }
+        },
+        {
+          "name": "conv2d_blur",
+          "variant": "optimized",
+          "ns": {
+            "dew": 468413,
+            "c": 384371,
+            "rust": 615978,
+            "zig": 377498,
+            "goose": 396830
+          },
+          "ratios": {
+            "dew": 1.2186,
+            "c": 1.0,
+            "rust": 1.6026,
+            "zig": 0.9821,
+            "goose": 1.0324
+          }
+        },
+        {
+          "name": "prefix_hist",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 265434,
+            "c": 1565550,
+            "rust": 733815,
+            "zig": 863437,
+            "goose": 259348
+          },
+          "ratios": {
+            "dew": 0.1695,
+            "c": 1.0,
+            "rust": 0.4687,
+            "zig": 0.5515,
+            "goose": 0.1657
+          }
+        },
+        {
+          "name": "prefix_hist",
+          "variant": "optimized",
+          "ns": {
+            "dew": 202063,
+            "c": 181256,
+            "rust": 712173,
+            "zig": 225327,
+            "goose": 181630
+          },
+          "ratios": {
+            "dew": 1.1148,
+            "c": 1.0,
+            "rust": 3.9291,
+            "zig": 1.2431,
+            "goose": 1.0021
+          }
+        },
+        {
+          "name": "monte_carlo_pi",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 3767430,
+            "c": 3275312,
+            "rust": 4327847,
+            "zig": 4325104,
+            "goose": 4338420
+          },
+          "ratios": {
+            "dew": 1.1503,
+            "c": 1.0,
+            "rust": 1.3214,
+            "zig": 1.3205,
+            "goose": 1.3246
+          }
+        },
+        {
+          "name": "monte_carlo_pi",
+          "variant": "optimized",
+          "ns": {
+            "dew": 3886631,
+            "c": 3293515,
+            "rust": 4349635,
+            "zig": 3097044,
+            "goose": 26
+          },
+          "ratios": {
+            "dew": 1.1801,
+            "c": 1.0,
+            "rust": 1.3207,
+            "zig": 0.9403,
+            "goose": 0.0
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 0.8518,
+          "c": 1.0,
+          "rust": 1.4324,
+          "zig": 1.0833,
+          "goose": 0.1798
+        },
+        "idiomatic": {
+          "dew": 0.6324,
+          "c": 1.0,
+          "rust": 1.0362,
+          "zig": 1.2415,
+          "goose": 0.6455
+        },
+        "optimized": {
+          "dew": 1.1474,
+          "c": 1.0,
+          "rust": 1.9803,
+          "zig": 0.9453,
+          "goose": 0.0501
+        }
+      },
+      "buildMs": {
+        "dew": 11.0,
+        "c": 21.7,
+        "rust": 1664.4,
+        "zig": 532.0,
+        "goose": 468.1
+      },
+      "binKiB": {
+        "dew": 266.0,
+        "c": 1437.8,
+        "rust": 2202.3,
+        "zig": 1191.9,
+        "goose": 2152.1
+      }
+    },
+    {
+      "id": "08_codecs_hashing",
+      "name": "Hashing & UTF-8",
+      "cases": [
+        {
+          "name": "crc32",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 2612093,
+            "c": 2603567,
+            "rust": 2598203,
+            "zig": 2603906,
+            "goose": 2602948
+          },
+          "ratios": {
+            "dew": 1.0033,
+            "c": 1.0,
+            "rust": 0.9979,
+            "zig": 1.0001,
+            "goose": 0.9998
+          }
+        },
+        {
+          "name": "crc32",
+          "variant": "optimized",
+          "ns": {
+            "dew": 567472,
+            "c": 463378,
+            "rust": 652808,
+            "zig": 461495,
+            "goose": 389666
+          },
+          "ratios": {
+            "dew": 1.2246,
+            "c": 1.0,
+            "rust": 1.4088,
+            "zig": 0.9959,
+            "goose": 0.8409
+          }
+        },
+        {
+          "name": "xxhash64",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 93163,
+            "c": 104593,
+            "rust": 663184,
+            "zig": 104467,
+            "goose": 93240
+          },
+          "ratios": {
+            "dew": 0.8907,
+            "c": 1.0,
+            "rust": 6.3406,
+            "zig": 0.9988,
+            "goose": 0.8915
+          }
+        },
+        {
+          "name": "xxhash64",
+          "variant": "optimized",
+          "ns": {
+            "dew": 93672,
+            "c": 93512,
+            "rust": 93988,
+            "zig": 94162,
+            "goose": 93020
+          },
+          "ratios": {
+            "dew": 1.0017,
+            "c": 1.0,
+            "rust": 1.0051,
+            "zig": 1.007,
+            "goose": 0.9947
+          }
+        },
+        {
+          "name": "varint_codec",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 1636132,
+            "c": 1395306,
+            "rust": 1416855,
+            "zig": 1411545,
+            "goose": 1562675
+          },
+          "ratios": {
+            "dew": 1.1726,
+            "c": 1.0,
+            "rust": 1.0154,
+            "zig": 1.0116,
+            "goose": 1.12
+          }
+        },
+        {
+          "name": "varint_codec",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1524924,
+            "c": 1207326,
+            "rust": 1172868,
+            "zig": 1234100,
+            "goose": 1451406
+          },
+          "ratios": {
+            "dew": 1.2631,
+            "c": 1.0,
+            "rust": 0.9715,
+            "zig": 1.0222,
+            "goose": 1.2022
+          }
+        },
+        {
+          "name": "utf8_count",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 279339,
+            "c": 289577,
+            "rust": 260654,
+            "zig": 316492,
+            "goose": 290526
+          },
+          "ratios": {
+            "dew": 0.9646,
+            "c": 1.0,
+            "rust": 0.9001,
+            "zig": 1.0929,
+            "goose": 1.0033
+          }
+        },
+        {
+          "name": "utf8_count",
+          "variant": "optimized",
+          "ns": {
+            "dew": 191039,
+            "c": 291720,
+            "rust": 231208,
+            "zig": 133515,
+            "goose": 106657
+          },
+          "ratios": {
+            "dew": 0.6549,
+            "c": 1.0,
+            "rust": 0.7926,
+            "zig": 0.4577,
+            "goose": 0.3656
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 1.0032,
+          "c": 1.0,
+          "rust": 1.2588,
+          "zig": 0.9211,
+          "goose": 0.8826
+        },
+        "idiomatic": {
+          "dew": 1.0027,
+          "c": 1.0,
+          "rust": 1.5508,
+          "zig": 1.0252,
+          "goose": 1.0004
+        },
+        "optimized": {
+          "dew": 1.0037,
+          "c": 1.0,
+          "rust": 1.0218,
+          "zig": 0.8276,
+          "goose": 0.7787
+        }
+      },
+      "buildMs": {
+        "dew": 10.8,
+        "c": 20.1,
+        "rust": 1746.2,
+        "zig": 482.7,
+        "goose": 426.7
+      },
+      "binKiB": {
+        "dew": 266.0,
+        "c": 1430.1,
+        "rust": 2212.8,
+        "zig": 1159.2,
+        "goose": 2128.7
+      }
+    },
+    {
+      "id": "09_dp_search",
+      "name": "DP & Search",
+      "cases": [
+        {
+          "name": "knapsack_dp",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 486309,
+            "c": 469455,
+            "rust": 655052,
+            "zig": 485642,
+            "goose": 527522
+          },
+          "ratios": {
+            "dew": 1.0359,
+            "c": 1.0,
+            "rust": 1.3953,
+            "zig": 1.0345,
+            "goose": 1.1237
+          }
+        },
+        {
+          "name": "knapsack_dp",
+          "variant": "optimized",
+          "ns": {
+            "dew": 267553,
+            "c": 381772,
+            "rust": 644603,
+            "zig": 157826,
+            "goose": 275480
+          },
+          "ratios": {
+            "dew": 0.7008,
+            "c": 1.0,
+            "rust": 1.6885,
+            "zig": 0.4134,
+            "goose": 0.7216
+          }
+        },
+        {
+          "name": "edit_distance",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 356609,
+            "c": 500449,
+            "rust": 492192,
+            "zig": 498816,
+            "goose": 485887
+          },
+          "ratios": {
+            "dew": 0.7126,
+            "c": 1.0,
+            "rust": 0.9835,
+            "zig": 0.9967,
+            "goose": 0.9709
+          }
+        },
+        {
+          "name": "edit_distance",
+          "variant": "optimized",
+          "ns": {
+            "dew": 19461,
+            "c": 17727,
+            "rust": 17592,
+            "zig": 18071,
+            "goose": 18069
+          },
+          "ratios": {
+            "dew": 1.0978,
+            "c": 1.0,
+            "rust": 0.9924,
+            "zig": 1.0194,
+            "goose": 1.0193
+          }
+        },
+        {
+          "name": "nqueens_bt",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 50812552,
+            "c": 39383177,
+            "rust": 37664479,
+            "zig": 39269948,
+            "goose": 39085313
+          },
+          "ratios": {
+            "dew": 1.2902,
+            "c": 1.0,
+            "rust": 0.9564,
+            "zig": 0.9971,
+            "goose": 0.9924
+          }
+        },
+        {
+          "name": "nqueens_bt",
+          "variant": "optimized",
+          "ns": {
+            "dew": 2926458,
+            "c": 2599927,
+            "rust": 2592062,
+            "zig": 2605448,
+            "goose": 20
+          },
+          "ratios": {
+            "dew": 1.1256,
+            "c": 1.0,
+            "rust": 0.997,
+            "zig": 1.0021,
+            "goose": 0.0
+          }
+        },
+        {
+          "name": "astar_grid",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 2060382,
+            "c": 1986362,
+            "rust": 1974305,
+            "zig": 2187100,
+            "goose": 1933677
+          },
+          "ratios": {
+            "dew": 1.0373,
+            "c": 1.0,
+            "rust": 0.9939,
+            "zig": 1.1011,
+            "goose": 0.9735
+          }
+        },
+        {
+          "name": "astar_grid",
+          "variant": "optimized",
+          "ns": {
+            "dew": 820150,
+            "c": 1203683,
+            "rust": 1192432,
+            "zig": 1210217,
+            "goose": 1306687
+          },
+          "ratios": {
+            "dew": 0.6814,
+            "c": 1.0,
+            "rust": 0.9907,
+            "zig": 1.0054,
+            "goose": 1.0856
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 0.9348,
+          "c": 1.0,
+          "rust": 1.101,
+          "zig": 0.9125,
+          "goose": 0.2246
+        },
+        "idiomatic": {
+          "dew": 0.997,
+          "c": 1.0,
+          "rust": 1.0687,
+          "zig": 1.0315,
+          "goose": 1.0132
+        },
+        "optimized": {
+          "dew": 0.8764,
+          "c": 1.0,
+          "rust": 1.1342,
+          "zig": 0.8072,
+          "goose": 0.0498
+        }
+      },
+      "buildMs": {
+        "dew": 10.7,
+        "c": 21.6,
+        "rust": 1718.9,
+        "zig": 565.3,
+        "goose": 478.8
+      },
+      "binKiB": {
+        "dew": 334.2,
+        "c": 1445.1,
+        "rust": 2208.0,
+        "zig": 1205.2,
+        "goose": 2159.7
+      }
+    },
+    {
+      "id": "10_text_encoding",
+      "name": "Text & Routing",
+      "cases": [
+        {
+          "name": "huffman_codec",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 3319414,
+            "c": 3060052,
+            "rust": 3118411,
+            "zig": 3022135,
+            "goose": 3132682
+          },
+          "ratios": {
+            "dew": 1.0848,
+            "c": 1.0,
+            "rust": 1.0191,
+            "zig": 0.9876,
+            "goose": 1.0237
+          }
+        },
+        {
+          "name": "huffman_codec",
+          "variant": "optimized",
+          "ns": {
+            "dew": 598113,
+            "c": 644856,
+            "rust": 639156,
+            "zig": 646721,
+            "goose": 656673
+          },
+          "ratios": {
+            "dew": 0.9275,
+            "c": 1.0,
+            "rust": 0.9912,
+            "zig": 1.0029,
+            "goose": 1.0183
+          }
+        },
+        {
+          "name": "hex_codec",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 3068645,
+            "c": 2389140,
+            "rust": 4386875,
+            "zig": 4535599,
+            "goose": 847521
+          },
+          "ratios": {
+            "dew": 1.2844,
+            "c": 1.0,
+            "rust": 1.8362,
+            "zig": 1.8984,
+            "goose": 0.3547
+          }
+        },
+        {
+          "name": "hex_codec",
+          "variant": "optimized",
+          "ns": {
+            "dew": 509739,
+            "c": 651770,
+            "rust": 720130,
+            "zig": 733979,
+            "goose": 597470
+          },
+          "ratios": {
+            "dew": 0.7821,
+            "c": 1.0,
+            "rust": 1.1049,
+            "zig": 1.1261,
+            "goose": 0.9167
+          }
+        },
+        {
+          "name": "glob_match",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 118657135,
+            "c": 119854115,
+            "rust": 130855052,
+            "zig": 126484010,
+            "goose": 178035312
+          },
+          "ratios": {
+            "dew": 0.99,
+            "c": 1.0,
+            "rust": 1.0918,
+            "zig": 1.0553,
+            "goose": 1.4854
+          }
+        },
+        {
+          "name": "glob_match",
+          "variant": "optimized",
+          "ns": {
+            "dew": 568812,
+            "c": 1771458,
+            "rust": 1856309,
+            "zig": 1775136,
+            "goose": 2174123
+          },
+          "ratios": {
+            "dew": 0.3211,
+            "c": 1.0,
+            "rust": 1.0479,
+            "zig": 1.0021,
+            "goose": 1.2273
+          }
+        },
+        {
+          "name": "ip_cidr_match",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 3907239,
+            "c": 4157100,
+            "rust": 3692222,
+            "zig": 4155573,
+            "goose": 6688073
+          },
+          "ratios": {
+            "dew": 0.9399,
+            "c": 1.0,
+            "rust": 0.8882,
+            "zig": 0.9996,
+            "goose": 1.6088
+          }
+        },
+        {
+          "name": "ip_cidr_match",
+          "variant": "optimized",
+          "ns": {
+            "dew": 376360,
+            "c": 383659,
+            "rust": 407454,
+            "zig": 390885,
+            "goose": 389886
+          },
+          "ratios": {
+            "dew": 0.981,
+            "c": 1.0,
+            "rust": 1.062,
+            "zig": 1.0188,
+            "goose": 1.0162
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 0.8589,
+          "c": 1.0,
+          "rust": 1.1043,
+          "zig": 1.1086,
+          "goose": 1.0013
+        },
+        "idiomatic": {
+          "dew": 1.0671,
+          "c": 1.0,
+          "rust": 1.1606,
+          "zig": 1.1859,
+          "goose": 0.9652
+        },
+        "optimized": {
+          "dew": 0.6914,
+          "c": 1.0,
+          "rust": 1.0507,
+          "zig": 1.0362,
+          "goose": 1.0388
+        }
+      },
+      "buildMs": {
+        "dew": 13.6,
+        "c": 19.9,
+        "rust": 1869.4,
+        "zig": 711.2,
+        "goose": 986.8
+      },
+      "binKiB": {
+        "dew": 266.0,
+        "c": 1445.4,
+        "rust": 2224.1,
+        "zig": 1249.2,
+        "goose": 2226.3
+      }
+    },
+    {
+      "id": "11_geometry_spatial",
+      "name": "Geometry",
+      "cases": [
+        {
+          "name": "convex_hull",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 2734253,
+            "c": 4066770,
+            "rust": 2252265,
+            "zig": 4118489,
+            "goose": 2488989
+          },
+          "ratios": {
+            "dew": 0.6723,
+            "c": 1.0,
+            "rust": 0.5538,
+            "zig": 1.0127,
+            "goose": 0.612
+          }
+        },
+        {
+          "name": "convex_hull",
+          "variant": "optimized",
+          "ns": {
+            "dew": 291753,
+            "c": 374364,
+            "rust": 375940,
+            "zig": 372816,
+            "goose": 365504
+          },
+          "ratios": {
+            "dew": 0.7793,
+            "c": 1.0,
+            "rust": 1.0042,
+            "zig": 0.9959,
+            "goose": 0.9763
+          }
+        },
+        {
+          "name": "aabb_broadphase",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 936888,
+            "c": 3022721,
+            "rust": 3214492,
+            "zig": 2920494,
+            "goose": 3022890
+          },
+          "ratios": {
+            "dew": 0.3099,
+            "c": 1.0,
+            "rust": 1.0634,
+            "zig": 0.9662,
+            "goose": 1.0001
+          }
+        },
+        {
+          "name": "aabb_broadphase",
+          "variant": "optimized",
+          "ns": {
+            "dew": 57802,
+            "c": 34498,
+            "rust": 37014,
+            "zig": 38458,
+            "goose": 33729
+          },
+          "ratios": {
+            "dew": 1.6755,
+            "c": 1.0,
+            "rust": 1.0729,
+            "zig": 1.1148,
+            "goose": 0.9777
+          }
+        },
+        {
+          "name": "kdtree_nn",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 54896406,
+            "c": 39377188,
+            "rust": 42089844,
+            "zig": 38659948,
+            "goose": 40795989
+          },
+          "ratios": {
+            "dew": 1.3941,
+            "c": 1.0,
+            "rust": 1.0689,
+            "zig": 0.9818,
+            "goose": 1.036
+          }
+        },
+        {
+          "name": "kdtree_nn",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1184010,
+            "c": 2000963,
+            "rust": 1979278,
+            "zig": 1926571,
+            "goose": 2114409
+          },
+          "ratios": {
+            "dew": 0.5917,
+            "c": 1.0,
+            "rust": 0.9892,
+            "zig": 0.9628,
+            "goose": 1.0567
+          }
+        },
+        {
+          "name": "triangle_raster",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 1414307,
+            "c": 2885195,
+            "rust": 2695039,
+            "zig": 2836549,
+            "goose": 2635494
+          },
+          "ratios": {
+            "dew": 0.4902,
+            "c": 1.0,
+            "rust": 0.9341,
+            "zig": 0.9831,
+            "goose": 0.9135
+          }
+        },
+        {
+          "name": "triangle_raster",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1351088,
+            "c": 3124622,
+            "rust": 2683500,
+            "zig": 1172022,
+            "goose": 1919754
+          },
+          "ratios": {
+            "dew": 0.4324,
+            "c": 1.0,
+            "rust": 0.8588,
+            "zig": 0.3751,
+            "goose": 0.6144
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 0.6834,
+          "c": 1.0,
+          "rust": 0.9255,
+          "zig": 0.8857,
+          "goose": 0.8798
+        },
+        "idiomatic": {
+          "dew": 0.6143,
+          "c": 1.0,
+          "rust": 0.8757,
+          "zig": 0.9858,
+          "goose": 0.8724
+        },
+        "optimized": {
+          "dew": 0.7603,
+          "c": 1.0,
+          "rust": 0.9781,
+          "zig": 0.7957,
+          "goose": 0.8873
+        }
+      },
+      "buildMs": {
+        "dew": 46.0,
+        "c": 20.7,
+        "rust": 1982.3,
+        "zig": 8612.5,
+        "goose": 628.8
+      },
+      "binKiB": {
+        "dew": 330.0,
+        "c": 1443.5,
+        "rust": 2217.6,
+        "zig": 3964.5,
+        "goose": 2201.6
+      }
+    },
+    {
+      "id": "12_math_sim",
+      "name": "Math & Sim",
+      "cases": [
+        {
+          "name": "bigint_mul",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 2086406,
+            "c": 2856796,
+            "rust": 2863385,
+            "zig": 2853255,
+            "goose": 2855859
+          },
+          "ratios": {
+            "dew": 0.7303,
+            "c": 1.0,
+            "rust": 1.0023,
+            "zig": 0.9988,
+            "goose": 0.9997
+          }
+        },
+        {
+          "name": "bigint_mul",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1160829,
+            "c": 875692,
+            "rust": 870125,
+            "zig": 879892,
+            "goose": 923984
+          },
+          "ratios": {
+            "dew": 1.3256,
+            "c": 1.0,
+            "rust": 0.9936,
+            "zig": 1.0048,
+            "goose": 1.0551
+          }
+        },
+        {
+          "name": "game_of_life",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 26044427,
+            "c": 20930313,
+            "rust": 37424219,
+            "zig": 25679271,
+            "goose": 14071719
+          },
+          "ratios": {
+            "dew": 1.2443,
+            "c": 1.0,
+            "rust": 1.788,
+            "zig": 1.2269,
+            "goose": 0.6723
+          }
+        },
+        {
+          "name": "game_of_life",
+          "variant": "optimized",
+          "ns": {
+            "dew": 502494,
+            "c": 465910,
+            "rust": 525480,
+            "zig": 469257,
+            "goose": 496788
+          },
+          "ratios": {
+            "dew": 1.0785,
+            "c": 1.0,
+            "rust": 1.1279,
+            "zig": 1.0072,
+            "goose": 1.0663
+          }
+        },
+        {
+          "name": "sparse_spmv",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 6319792,
+            "c": 5583333,
+            "rust": 5963021,
+            "zig": 5819115,
+            "goose": 5973125
+          },
+          "ratios": {
+            "dew": 1.1319,
+            "c": 1.0,
+            "rust": 1.068,
+            "zig": 1.0422,
+            "goose": 1.0698
+          }
+        },
+        {
+          "name": "sparse_spmv",
+          "variant": "optimized",
+          "ns": {
+            "dew": 386741,
+            "c": 2099650,
+            "rust": 5913072,
+            "zig": 1876882,
+            "goose": 2212474
+          },
+          "ratios": {
+            "dew": 0.1842,
+            "c": 1.0,
+            "rust": 2.8162,
+            "zig": 0.8939,
+            "goose": 1.0537
+          }
+        },
+        {
+          "name": "bloom_filter",
+          "variant": "idiomatic",
+          "ns": {
+            "dew": 2215295,
+            "c": 1499843,
+            "rust": 1441857,
+            "zig": 1427523,
+            "goose": 1430167
+          },
+          "ratios": {
+            "dew": 1.477,
+            "c": 1.0,
+            "rust": 0.9613,
+            "zig": 0.9518,
+            "goose": 0.9535
+          }
+        },
+        {
+          "name": "bloom_filter",
+          "variant": "optimized",
+          "ns": {
+            "dew": 1642552,
+            "c": 910234,
+            "rust": 889697,
+            "zig": 897545,
+            "goose": 829768
+          },
+          "ratios": {
+            "dew": 1.8045,
+            "c": 1.0,
+            "rust": 0.9774,
+            "zig": 0.9861,
+            "goose": 0.9116
+          }
+        }
+      ],
+      "geomean": {
+        "all": {
+          "dew": 0.9601,
+          "c": 1.0,
+          "rust": 1.2424,
+          "zig": 1.0102,
+          "goose": 0.9632
+        },
+        "idiomatic": {
+          "dew": 1.1102,
+          "c": 1.0,
+          "rust": 1.1647,
+          "zig": 1.05,
+          "goose": 0.91
+        },
+        "optimized": {
+          "dew": 0.8303,
+          "c": 1.0,
+          "rust": 1.3253,
+          "zig": 0.9718,
+          "goose": 1.0196
+        }
+      },
+      "buildMs": {
+        "dew": 12.5,
+        "c": 21.5,
+        "rust": 1841.0,
+        "zig": 649.2,
+        "goose": 391.1
+      },
+      "binKiB": {
+        "dew": 266.0,
+        "c": 1458.4,
+        "rust": 2214.8,
+        "zig": 1225.4,
+        "goose": 2159.0
+      }
+    }
+  ]
+};
+
+export const BENCHMARK_DATASETS: Record<BenchArch, BenchmarkDataset> = {
+  x86_64: BENCHMARKS,
+  aarch64: BENCHMARKS_AARCH64,
 };
