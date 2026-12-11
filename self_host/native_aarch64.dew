@@ -213,10 +213,30 @@ fn arm_collect_vgp_mask(tape: Words, probes: Words) -> U32 {
 fn arm_can_volatile_leaf(tape: Words, module: Words, arity: U32, homes: U32) -> Bool {
     if homes > 17 || arity > 8 || (tape[6] & 64) != 0 || (tape[6] & TAPE_HAS_ALLOCA_BIT) != 0 { return false; }
     if debug_tape_preserved(tape) { return false; }
+    let end = tape.length;
+    let fs_mod = freestanding_module(module);
+    let loop_buf: Array<U32> = [];
+    let loops = &loop_buf;
+    var lrow = 7u32;
+    while lrow < end {
+        if tape[lrow] == OP_EDGE && tape[lrow + 2] < lrow {
+            loops.push(tape[lrow + 2]);
+            loops.push(lrow);
+        }
+        lrow = lrow + 7;
+    }
+    var seen_branch = false;
+    var has_float = false;
+    var cold_calls = 0u32;
     var row = 7u32;
-    while row < tape.length {
+    while row < end {
         let op = tape[row];
-        if op == OP_CALL || op == OP_RUNTIME_CALL || packed_mem_op(op) ||
+        if op == OP_BRANCH { seen_branch = true; }
+        if (is_instruction(op) || op == OP_PHI || op == OP_MUTABLE_PHI || op == OP_CONST || op == OP_PARAM) &&
+            float_type(tape[row + 6]) {
+            has_float = true;
+        }
+        if op == OP_RUNTIME_CALL || packed_mem_op(op) ||
             op == OP_OBJECT_ELIDED || op == OP_OBJECT_ALLOC || op == OP_OBJECT_STORE ||
             op == OP_OBJECT_LOAD || op == OP_OBJECT_REPLACE ||
             (op >= OP_SCRATCH_MARK && op <= OP_SCRATCH_RESTORE) || op == OP_OBJECT_REGION || byte_reduce_opcode(op) ||
@@ -224,9 +244,92 @@ fn arm_can_volatile_leaf(tape: Words, module: Words, arity: U32, homes: U32) -> 
             (op >= OP_GUARD_ZERO && op <= OP_GUARD_TRUE) || op == OP_TRAP {
             return false;
         }
+        if op == OP_CALL {
+            let callee = tape[row + 1];
+            let raw_ok = fs_mod && module[callee + 3] == CALLEE_KIND_EXTERN && module[callee + 11] != 0 &&
+                module[callee + 11] != 273 && module[callee + 2] <= 3;
+            let noreturn_ok = (module[callee + 22] & U32_BIT29) != 0;
+            if !raw_ok && !noreturn_ok {
+                if !fs_mod || !seen_branch || cold_calls >= 3 || module[callee + 3] == CALLEE_KIND_EXTERN ||
+                    float_type(tape[row + 6]) || vector_type(tape[row + 6]) {
+                    return false;
+                }
+                var in_lp = false;
+                var li = 0u32;
+                while li < loops.length {
+                    if row >= loops[li] && row <= loops[li + 1] { in_lp = true; break; }
+                    li = li + 2;
+                }
+                if in_lp { return false; }
+                var acnt = 0u32;
+                var fwd_cnt = 0u32;
+                var arg = tape[row + 2];
+                while arg != 0 {
+                    let av = unalias(tape, tape[arg + 1]);
+                    let aty = tape[av + 6];
+                    if float_type(aty) || vector_type(aty) || acnt >= 8 { return false; }
+                    if tape[av] != OP_CONST && tape[av] != OP_PARAM {
+                        let ah = tape[av + 5];
+                        if ah == 0 && native_forwarded(tape, av) {
+                            fwd_cnt = fwd_cnt + 1;
+                            if fwd_cnt > 1 { return false; }
+                        } else if (ah >= 17 && ah < U32_BIT30) || ah >= U32_SIGN_BIT {
+                            return false;
+                        }
+                    }
+                    acnt = acnt + 1;
+                    arg = tape[arg + 2];
+                }
+                cold_calls = cold_calls + 1;
+            }
+        }
         row = row + 7;
     }
+    if cold_calls > 0 && has_float { return false; }
     true
+}
+
+// Emit a cold non-loop call inside an AArch64 volatile-leaf function, preserving lr + x9..x15 on stack.
+fn arm_emit_vleaf_call(code: Words, tape: Words, row: U32, fixups: Words, module: Words, prior: U32) -> Bool {
+    let callee = tape[row + 1];
+    if prior != 0 { arm_move_reg(code, 16, 0, true); }
+    arm_stack_immediate(code, 64, false);
+    arm_stp_sp(code, 30, 9, 0, false);
+    arm_stp_sp(code, 10, 11, 2, false);
+    arm_stp_sp(code, 12, 13, 4, false);
+    arm_stp_sp(code, 14, 15, 6, false);
+    var arg = tape[row + 2];
+    var idx = 0u32;
+    while arg != 0 && idx < 8 {
+        let av = unalias(tape, tape[arg + 1]);
+        if prior != 0 && av == prior {
+            arm_move_reg(code, idx, 16, true);
+        } else if tape[av] == OP_CONST {
+            arm_immediate(code, idx, constant_bits_at(tape, av), is_wide(tape[av + 6]));
+        } else {
+            let ah = if tape[av] == OP_PARAM { tape[av + 1] } else { tape[av + 5] };
+            let src_r = arm_home_reg(code, ah);
+            arm_move_reg(code, idx, src_r, true);
+        }
+        idx = idx + 1;
+        arg = tape[arg + 2];
+    }
+    native_call(code, fixups, module[callee + 10]);
+    arm_stp_sp(code, 30, 9, 0, true);
+    arm_stp_sp(code, 10, 11, 2, true);
+    arm_stp_sp(code, 12, 13, 4, true);
+    arm_stp_sp(code, 14, 15, 6, true);
+    arm_stack_immediate(code, 64, true);
+    let used = tape[row + 3];
+    if used == 0 { return false; }
+    let dhome = tape[row + 5];
+    if dhome == 0 { return true; }
+    let dreg = arm_home_reg(code, dhome);
+    if dreg < 32 {
+        arm_move_reg(code, dreg, 0, true);
+        return false;
+    }
+    arm_store_gp_home(code, 0, dhome, is_wide(tape[row + 6]))
 }
 
 // Assign FP homes (16 caller-saved d16..d31 + 8 callee-saved d8..d15) for AArch64.
@@ -2046,19 +2149,21 @@ fn arm_tst_bit_imm(code: Words, wide: Bool, rn: U32, bit: U32) -> Unit {
     }
 }
 
-// Match single-use `x & (1 << bit)` immediately feeding `fused_branch_compare` `(and == 0)` / `(and != 0)`.
+// Match single-use `x & (1 << bit)` or `(x >> 31/63)` immediately feeding `fused_branch_compare` `(v == 0)` / `(v != 0)`.
 // Returns `u32_pair(src_node, bit)` when fusible, or `0u64` otherwise.
 fn arm_tbz_and_info(tape: Words, row: U32) -> U64 {
     if row < 7 || row >= tape.length { return 0u64; }
     let op = tape[row];
-    if op != OP_I32_AND && op != OP_I64_AND { return 0u64; }
+    let is_and = op == OP_I32_AND || op == OP_I64_AND;
+    let is_shr = op == OP_I32_SHR_U || op == OP_I64_SHR_U;
+    if !is_and && !is_shr { return 0u64; }
     if (tape[row + 3] & (U32_SIGN_BIT | U32_LOW28_MASK)) != 1 { return 0u64; }
     let cmp = native_next_real(tape, row);
     if cmp == 0 || tape[row + 4] != cmp { return 0u64; }
     let entry = tape[5];
     if row < entry && entry <= cmp { return 0u64; }
     let cop = tape[cmp];
-    let wide = op == OP_I64_AND;
+    let wide = op == OP_I64_AND || op == OP_I64_SHR_U;
     if wide {
         if cop != OP_I64_EQ && cop != OP_I64_NE { return 0u64; }
     } else {
@@ -2072,6 +2177,13 @@ fn arm_tbz_and_info(tape: Words, row: U32) -> U64 {
     if !cmp_ok { return 0u64; }
     let al = unalias(tape, tape[row + 1]);
     let ar = unalias(tape, tape[row + 2]);
+    if is_shr {
+        if tape[ar] != OP_CONST || tape[al] == OP_CONST { return 0u64; }
+        let sh = u32_low(constant_bits_at(tape, ar)) & (if wide { 63u32 } else { 31u32 });
+        let want = if wide { 63u32 } else { 31u32 };
+        if sh != want { return 0u64; }
+        return u32_pair(al, want);
+    }
     var src = 0u32;
     var mask = 0u64;
     if tape[ar] == OP_CONST && tape[al] != OP_CONST { src = al; mask = constant_bits_at(tape, ar); }
