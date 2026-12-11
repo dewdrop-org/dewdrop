@@ -4,16 +4,27 @@ export interface DocTableRow {
   col3: string;
 }
 
+export interface DocCodeBlock {
+  filename: string;
+  lang?: 'dew' | 'sh' | 'js' | 'wat' | 'plain';
+  playgroundExample?: string;
+  source: string;
+}
+
+export interface DocCallout {
+  title: string;
+  body: string;
+  tone?: 'note' | 'warning';
+}
+
 export interface DocSection {
   id: string;
   heading: string;
   paragraphs?: string[];
-  code?: {
-    filename: string;
-    lang?: 'dew' | 'sh' | 'plain';
-    playgroundExample?: string;
-    source: string;
-  };
+  steps?: string[];
+  callout?: DocCallout;
+  code?: DocCodeBlock;
+  codes?: DocCodeBlock[];
   table?: {
     headers: [string, string, string];
     rows: DocTableRow[];
@@ -551,9 +562,456 @@ pub fn main() -> U32 {
               col3: 'Add `--wasi2` to emit WASI 0.2 components.',
             },
             {
+              col1: '-Dtarget=wasm32-unknown',
+              col2: 'Core Wasm (.wasm)',
+              col3: 'Standalone multi-memory Wasm module. Pair with `freestanding;` for zero runtime imports (see **Wasm Freestanding ABI**).',
+            },
+            {
               col1: '-Dtarget=wasm32-js',
               col2: '.wasm + .mjs + .d.ts',
               col3: 'Generates a typed ESM bundle with string and array marshalling.',
+            },
+          ],
+        },
+      },
+    ],
+  },
+  {
+    slug: 'wasm-freestanding-abi',
+    group: 'Standard Library & Targets',
+    title: 'WebAssembly Freestanding ABI Tutorial',
+    shortTitle: 'Wasm Freestanding ABI',
+    lead: 'Build zero-runtime, zero-import WebAssembly modules with `freestanding;` and `-Dtarget=wasm32-unknown`. Learn the two-memory contract, the compiler-provided host stack API, passive-data UTF-8 strings, and how complicated `#repr(C)` structs are returned on the stack via `sret`.',
+    sections: [
+      {
+        id: 'overview',
+        heading: 'When to use freestanding Wasm',
+        paragraphs: [
+          'If you want automatic JavaScript and TypeScript bindings for Dew’s managed collections, compile with `-Dtarget=wasm-js`. Reach for `freestanding;` with `-Dtarget=wasm32-unknown` when you want a tiny, standalone core Wasm module with **zero checked-runtime (`rt.*`) imports**—ideal for plugins, compute/DSP kernels, custom JS/Rust/Go/Wasmtime embedders, or writing a runtime itself.',
+          'Place `freestanding;` as the very first tokens of your first source file and compile directly to a `.wasm` binary. Neither `dew compile` nor `dew build` links the checked runtime for `wasm32-unknown`.',
+        ],
+        code: {
+          filename: 'build.sh',
+          lang: 'sh',
+          source: `# Compile a freestanding Dew module straight to a standalone core Wasm binary
+dew compile -Dtarget=wasm32-unknown -o abi_demo.wasm abi_demo.dew
+
+# Equivalent: dew build emits the core module directly for wasm32-unknown
+dew build -Dtarget=wasm32-unknown -o abi_demo.wasm abi_demo.dew`,
+        },
+      },
+      {
+        id: 'abi-contract',
+        heading: 'The binary contract: two memories, globals & types',
+        paragraphs: [
+          'A `freestanding;` Wasm module strips all implicit scratch marks, restores, recursion counters, and checked-runtime calls. Every `export fn` and `pub fn` is exported under its exact Dew name, private `fn` stays internal, and only explicit `extern "<ns>"` blocks you declare appear as Wasm imports.',
+          'To keep host data completely isolated from internal runtime state, the compiler defines and exports **two** linear memories (each starting at 1 page / 64 KiB, completely zeroed at startup): **memory `0` (`"memory"`)** is untouched by the host ABI and reserved for low-level internal storage (`extern "dew.raw"` `load*`/`store*`), while **memory `1` (`"$application"`)** is the dedicated host-facing stack used by `Ptr<T>`/`MutPtr<T>`, `raw_read`/`raw_write`/`raw_mem_*`, strings, local stack allocations, and `#repr(C)` structs.',
+        ],
+        callout: {
+          tone: 'note',
+          title: 'On-demand host stack & true void () returns',
+          body: 'The compiler only emits the host stack pointer global (`$__host_sp`) and the `__dew_stack_*` exports when your module actually uses the host stack, strings, `#repr(C)` structs, or stack locals—minimal scalar/memory-0 modules emit no extra globals or exports. Exported `-> Unit` and `sret` functions emit true WebAssembly void `()` (0 results), matching `extern` `-> Unit` imports.',
+        },
+        table: {
+          headers: ['Dew boundary type', 'Wasm signature', 'Host contract (JS / embedder)'],
+          rows: [
+            {
+              col1: 'Bool · U8 · U16 · U32 · USize',
+              col2: 'i32',
+              col3: 'Unsigned / zero-extended (`USize` is 32-bit on `wasm32`). In JS, normalize unsigned `U32`/`USize` returns with `>>> 0` and `Bool` with `!== 0`.',
+            },
+            {
+              col1: 'I8 · I16 · I32 · ISize',
+              col2: 'i32',
+              col3: 'Signed two’s complement; Dew sign-extends narrow `I8`/`I16` parameters on entry.',
+            },
+            {
+              col1: 'U64 · I64',
+              col2: 'i64',
+              col3: 'Passed and returned as `BigInt` in JS (use `BigInt.asUintN(64, v)` for unsigned `U64`).',
+            },
+            {
+              col1: 'F32 · F64',
+              col2: 'f32 · f64',
+              col3: 'Standard IEEE-754 numbers (`number` in JS).',
+            },
+            {
+              col1: 'opaque enum Id { Id(U32) }',
+              col2: 'Inner scalar',
+              col3: 'Single-variant, single-payload tuple enums erase completely to their inner scalar with zero tag word.',
+            },
+            {
+              col1: 'Unit (return only)',
+              col2: '() (void)',
+              col3: 'Zero Wasm results for both exported Dew `-> Unit` functions (`undefined` in JS) and `extern` `-> Unit` imports.',
+            },
+            {
+              col1: 'Ptr<T> · MutPtr<T>',
+              col2: 'i32',
+              col3: 'Byte offset in memory `1` (`$application`). Works with `stdlib/ptr.dew` directly in freestanding mode.',
+            },
+            {
+              col1: 'String',
+              col2: 'i32',
+              col3: 'Pointer to UTF-8 byte `0` in memory `1` (`$application`), preceded by a 4-byte LE `byte_len` at `ptr - 4` and terminated by `0x00` at `ptr + len`.',
+            },
+            {
+              col1: '#repr(C) struct (param)',
+              col2: 'i32',
+              col3: 'Pointer to a caller-allocated struct in memory `1` (`$application`), matching `sizeof`/`alignof`/`offsetof`.',
+            },
+            {
+              col1: '#repr(C) struct (return)',
+              col2: 'leading param 0: i32 -> ()',
+              col3: 'Caller allocates the output slot on `$application` and passes its offset as the **first** Wasm argument (`$out`); the function writes the struct and returns void `()`.',
+            },
+          ],
+        },
+      },
+      {
+        id: 'host-stack-api',
+        heading: 'The built-in host stack & globals (what functions to call)',
+        paragraphs: [
+          'You do **not** need to write a stack allocator by hand. Whenever a freestanding Wasm module uses strings, `#repr(C)` structs, `host_stack_*`, or local stack buffers, the compiler emits a mutable Wasm global stack pointer (`$__host_sp`, global `0`, initialized to `64` so addresses `0..63` stay reserved as a null-pointer guard) and exports four host stack functions operating on memory `1` (`$application`).',
+          'Guest Dew code gets matching built-in intrinsics (`host_stack_save`, `host_stack_alloc`, `host_stack_restore`, `host_stack_reset`) with zero boilerplate, plus direct Wasm global intrinsics (`host_sp_get`, `host_sp_set`, `global_get`, `global_set`) for scalar `static` and `static mut` globals. Allocations automatically call `memory.grow 1` when needed, and invalid restores (`mark < 64` or `mark > sp`) or non-power-of-two alignments trap deterministically.',
+        ],
+        table: {
+          headers: ['Host export (Wasm)', 'Guest intrinsic (Dew)', 'Behavior on memory 1 (`$application`)'],
+          rows: [
+            {
+              col1: '__dew_stack_save() -> i32',
+              col2: 'host_stack_save() -> USize',
+              col3: 'Returns the current `$__host_sp` watermark (starts at `64`).',
+            },
+            {
+              col1: '__dew_stack_alloc(size, align) -> i32',
+              col2: 'host_stack_alloc(size, align) -> USize',
+              col3: 'Aligns `$__host_sp` up to `align` (power of two), grows memory `1` if needed, advances `$__host_sp`, and returns the allocated offset.',
+            },
+            {
+              col1: '__dew_stack_restore(mark) -> ()',
+              col2: 'host_stack_restore(mark) -> Unit',
+              col3: 'Rewinds `$__host_sp` to `mark`, reclaiming the whole frame in O(1). Traps if `mark < 64` or `mark > sp`.',
+            },
+            {
+              col1: '__dew_stack_reset() -> ()',
+              col2: 'host_stack_reset() -> Unit',
+              col3: 'Resets `$__host_sp` back to `64` (useful between top-level host requests).',
+            },
+            {
+              col1: '— (Wasm globals)',
+              col2: 'global_get(G) / unsafe { global_set(G, v) }',
+              col3: 'Reads or updates a scalar `static` / `static mut` Wasm global (`host_sp_get` / `host_sp_set` target global `0`).',
+            },
+          ],
+        },
+        codes: [
+          {
+            filename: 'abi_demo.dew (globals & stack)',
+            lang: 'dew',
+            source: `freestanding;
+
+// Scalar static mut lowers directly to a mutable WebAssembly global.
+static mut CALL_COUNT: U32 = 0u32
+
+export fn next_call_id() -> U32 {
+    let next = unsafe { global_get(CALL_COUNT) } + 1u32
+    unsafe { global_set(CALL_COUNT, next) }
+    next
+}
+
+// Guest code can allocate directly on memory 1 ($application) using host_stack_alloc.
+export fn alloc_scratch_u64(val: U64) -> USize {
+    let p = host_stack_alloc(8usize, 8usize)
+    unsafe { raw_write::<U64>(p, val) }
+    p
+}`,
+          },
+          {
+            filename: 'host_frame.mjs',
+            lang: 'js',
+            source: `// Wrap every host call in a save/restore frame on memory 1 ($application).
+function withStackFrame(wasm, fn) {
+  const mark = wasm.__dew_stack_save() >>> 0;
+  try {
+    return fn();
+  } finally {
+    wasm.__dew_stack_restore(mark);
+  }
+}`,
+          },
+        ],
+      },
+      {
+        id: 'strings',
+        heading: 'Passing and extracting UTF-8 strings',
+        paragraphs: [
+          'Ordinary `"..."` string literals, `const` strings, and `b"..."` byte arrays work directly in `freestanding;` Wasm with **zero checked-runtime imports**. The compiler stores literal bytes in a **WebAssembly passive data segment** (keeping both `memory` and `$application` completely zeroed at startup) and copies a literal onto memory `1`’s stack on demand with `memory.init`.',
+          'Every `String` crossing the freestanding ABI uses a single 32-bit pointer `ptr` into memory `1` (`$application`) with a length prefix and trailing NUL byte: `[u32 byte_len (4B LE)][UTF-8 bytes...][0x00]`, where `ptr` points directly to byte `0` of the UTF-8 payload (`ptr - 4` holds `byte_len`, `ptr + byte_len` holds `0`). To read a returned string in JS, read `len` at `ptr - 4` and decode `[ptr .. ptr + len)` from a **fresh** `wasm["$application"].buffer`.',
+        ],
+        codes: [
+          {
+            filename: 'abi_demo.dew (strings)',
+            lang: 'dew',
+            source: `const PREFIX: String = "Hello, "
+
+// Returning a string literal copies from the passive data segment onto $application.
+export fn get_greeting() -> String {
+    "Hello, Dewdrop 💧!"
+}
+
+// Build a dynamic string in [u32 len][utf8...][0] format on memory 1 ($application).
+export fn concat_greeting(name: String) -> String {
+    let p_len = usize_from_u32(PREFIX.len)
+    let n_len = usize_from_u32(name.len)
+    let total = p_len + n_len + 1usize
+    let base = host_stack_alloc(4usize + total + 1usize, 4usize)
+    let out = base + 4usize
+    unsafe {
+        raw_write::<U32>(base, u32_from_usize_trunc(total))
+        raw_mem_copy(out, str_ptr(PREFIX), p_len)
+        raw_mem_copy(out + p_len, str_ptr(name), n_len)
+        raw_write::<U8>(out + p_len + n_len, u8_from_u32_trunc('!'))
+        raw_write::<U8>(out + total, 0u8)
+        str_from_ptr(out)
+    }
+}`,
+          },
+          {
+            filename: 'host_strings.mjs',
+            lang: 'js',
+            source: `const utf8Enc = new TextEncoder();
+const utf8Dec = new TextDecoder('utf-8');
+
+function pushString(wasm, str) {
+  const raw = utf8Enc.encode(str);
+  const base = wasm.__dew_stack_alloc(4 + raw.length + 1, 4) >>> 0;
+  // Always read wasm["$application"].buffer fresh — memory.grow detaches older views!
+  const dv = new DataView(wasm['$application'].buffer);
+  const u8 = new Uint8Array(wasm['$application'].buffer);
+  dv.setUint32(base, raw.length, true);
+  u8.set(raw, base + 4);
+  u8[base + 4 + raw.length] = 0;
+  return base + 4;
+}
+
+function readString(wasm, ptr) {
+  const p = ptr >>> 0;
+  if (p === 0) return null;
+  const dv = new DataView(wasm['$application'].buffer);
+  const u8 = new Uint8Array(wasm['$application'].buffer);
+  const len = dv.getUint32(p - 4, true);
+  return utf8Dec.decode(u8.subarray(p, p + len));
+}
+
+const greeting = withStackFrame(wasm, () => {
+  const namePtr = pushString(wasm, 'Wasm');
+  return readString(wasm, wasm.concat_greeting(namePtr)); // "Hello, Wasm!"
+});`,
+          },
+        ],
+      },
+      {
+        id: 'structs-on-stack',
+        heading: 'Returning complicated `#repr(C)` structs on the stack (`sret`)',
+        paragraphs: [
+          'Freestanding Wasm supports `#repr(C)` structs directly in function signatures—including nested structs, mixed scalar widths, `String` fields, and inline `[U8; N]` arrays—using the same **caller-allocated leading `sret`** convention as C and Rust on `wasm32-unknown-unknown`.',
+          'In Dew, return the struct by value (`export fn build_report(...) -> Report`). In WebAssembly, the compiler adds a hidden first parameter `$out: i32` pointing to caller-allocated memory in `$application` and changes the Wasm return type to void `()`. Export `sizeof`, `alignof`, and `offsetof` queries (each folds to a single `i32.const`) so the host reads every field at the exact compiler-computed byte offset without guessing padding.',
+        ],
+        table: {
+          headers: ['Field', 'Type', 'Byte offset in `$application` (wasm32 `#repr(C)`)'],
+          rows: [
+            {
+              col1: 'header',
+              col2: 'Header (`U16`, `U8`, pad 1B, `U32`)',
+              col3: 'Offset `0` (8 bytes; `version` @ +0, `flags` @ +2, `id` @ +4).',
+            },
+            {
+              col1: 'total',
+              col2: 'U64',
+              col3: 'Offset `8` (8-byte aligned little-endian unsigned 64-bit integer).',
+            },
+            {
+              col1: 'score',
+              col2: 'F64',
+              col3: 'Offset `16` (8-byte aligned IEEE-754 double).',
+            },
+            {
+              col1: 'label',
+              col2: 'String (`i32` ptr in `$application`)',
+              col3: 'Offset `24` (4-byte pointer to `[len][utf8...][0]` on the same stack frame).',
+            },
+            {
+              col1: 'tag',
+              col2: '[U8; 4]',
+              col3: 'Offset `28` (4 inline bytes → **32 bytes total, align 8**).',
+            },
+          ],
+        },
+        codes: [
+          {
+            filename: 'abi_demo.dew (structs)',
+            lang: 'dew',
+            source: `#repr(C)
+struct Header {
+    version: U16
+    flags: U8
+    id: U32
+}
+
+#repr(C)
+struct Report {
+    header: Header
+    total: U64
+    score: F64
+    label: String
+    tag: [U8; 4]
+}
+
+// Layout queries fold to i32.const on wasm32 — query once at startup.
+export fn report_size() -> USize { sizeof::<Report>() }
+export fn report_align() -> USize { alignof::<Report>() }
+export fn report_off_header() -> USize { offsetof::<Report>("header") }
+export fn report_off_total() -> USize { offsetof::<Report>("total") }
+export fn report_off_score() -> USize { offsetof::<Report>("score") }
+export fn report_off_label() -> USize { offsetof::<Report>("label") }
+export fn report_off_tag() -> USize { offsetof::<Report>("tag") }
+export fn header_off_version() -> USize { offsetof::<Header>("version") }
+export fn header_off_flags() -> USize { offsetof::<Header>("flags") }
+export fn header_off_id() -> USize { offsetof::<Header>("id") }
+
+fn make_header(id: U32) -> Header {
+    Header::{ version: 2u16; flags: 5u8; id: id }
+}
+
+// Wasm signature: (param $out i32, name i32, id i32, total i64, score f64) -> ()
+export fn build_report(name: String, id: U32, total: U64, score: F64) -> Report {
+    let _ = next_call_id()
+    Report::{
+        header: make_header(id)
+        total: total
+        score: score
+        label: concat_greeting(name)
+        tag: b"DEW\\0"
+    }
+}
+
+// Passing a #repr(C) struct back into Dew takes its i32 offset in $application.
+export fn sum_report_fields(r: Report) -> U64 {
+    let id = u64_from_u32(r.header.id)
+    let label_len = u64_from_u32(r.label.len)
+    let first_tag = u64_from_u32(u32_from_u8(r.tag[0]))
+    r.total + id + label_len + first_tag
+}`,
+          },
+          {
+            filename: 'host_struct.mjs',
+            lang: 'js',
+            source: `import fs from 'node:fs/promises';
+
+const wasmBytes = await fs.readFile('./abi_demo.wasm');
+const { instance } = await WebAssembly.instantiate(wasmBytes);
+const wasm = instance.exports;
+
+// Read #repr(C) layout once at startup (size: 32, align: 8)
+const layout = {
+  size: wasm.report_size() >>> 0,
+  align: wasm.report_align() >>> 0,
+  header: wasm.report_off_header() >>> 0,
+  total: wasm.report_off_total() >>> 0,
+  score: wasm.report_off_score() >>> 0,
+  label: wasm.report_off_label() >>> 0,
+  tag: wasm.report_off_tag() >>> 0,
+  hdrVersion: wasm.header_off_version() >>> 0,
+  hdrFlags: wasm.header_off_flags() >>> 0,
+  hdrId: wasm.header_off_id() >>> 0,
+};
+
+function callBuildReport(name, id, total, score) {
+  return withStackFrame(wasm, () => {
+    const out = wasm.__dew_stack_alloc(layout.size, layout.align) >>> 0;
+    const namePtr = pushString(wasm, name);
+
+    // Leading sret argument ($out) comes first; return value is void (undefined)
+    wasm.build_report(out, namePtr, id >>> 0, BigInt(total), score);
+
+    // Re-read $application.buffer AFTER calling into Wasm
+    const dv = new DataView(wasm['$application'].buffer);
+    const bytes = new Uint8Array(wasm['$application'].buffer);
+    const hdr = out + layout.header;
+    const labelPtr = dv.getUint32(out + layout.label, true);
+
+    return {
+      header: {
+        version: dv.getUint16(hdr + layout.hdrVersion, true),
+        flags: dv.getUint8(hdr + layout.hdrFlags),
+        id: dv.getUint32(hdr + layout.hdrId, true),
+      },
+      total: dv.getBigUint64(out + layout.total, true),
+      score: dv.getFloat64(out + layout.score, true),
+      label: readString(wasm, labelPtr),
+      tag: Array.from(bytes.subarray(out + layout.tag, out + layout.tag + 4)),
+      checksum: wasm.sum_report_fields(out),
+    };
+  });
+}
+
+console.log(callBuildReport('Wasm', 77, 12345678901234567n, 98.5));`,
+          },
+        ],
+      },
+      {
+        id: 'call-order',
+        heading: 'Host lifecycle: what to call, in order',
+        paragraphs: [
+          'Whether your host is JavaScript, Rust (`wasmtime`), Go (`wazero`), or C, follow the same five-step sequence on every call into a freestanding Wasm module:',
+        ],
+        steps: [
+          '**Instantiate once:** Pass only your own `extern` namespaces (or none at all). Both `memory` (0) and `$application` (1) start zeroed with zero `rt.*` or WASI imports.',
+          '**Query `#repr(C)` layout constants once:** Cache `sizeof`, `alignof`, and `offsetof` exports at startup so your host never hardcodes C struct alignment or padding.',
+          '**Open a host stack frame before each call:** Call `const mark = wasm.__dew_stack_save() >>> 0` and wrap the call in `try { ... } finally { wasm.__dew_stack_restore(mark) }`.',
+          '**Stage inputs & reserve `sret` slots:** Call `wasm.__dew_stack_alloc(size, align)` on `$application` for any input strings, input structs, or leading `sret` output struct, copy input bytes in, and invoke the Dew export (passing `$out` as argument `0` for struct returns).',
+          '**Re-acquire `wasm["$application"].buffer` before reading outputs:** Because `__dew_stack_alloc` or guest `host_stack_alloc` may invoke `memory.grow 1`, always create fresh `DataView` / `Uint8Array` views *after* the Wasm call returns, extract all strings and struct fields into host values, and let `finally` call `wasm.__dew_stack_restore(mark)`.',
+        ],
+      },
+      {
+        id: 'sharp-edges',
+        heading: 'Sharp edges & freestanding rules to keep in mind',
+        paragraphs: [
+          'Freestanding Wasm stays intentionally close to raw WebAssembly. Keep these six rules in mind to avoid subtle bugs:',
+        ],
+        table: {
+          headers: ['Rule / Gotcha', 'What happens', 'What to do instead'],
+          rows: [
+            {
+              col1: 'Detached ArrayBuffer',
+              col2: 'Any `memory.grow 1` inside `__dew_stack_alloc` or guest `host_stack_alloc` detaches previously created JS `Uint8Array` / `DataView` views.',
+              col3: 'Never cache `wasm["$application"].buffer` across calls; construct fresh views right after each Wasm call returns.',
+            },
+            {
+              col1: 'Multi-memory & bulk-memory',
+              col2: 'Freestanding modules export `memory` (0) and `$application` (1) and use `memory.copy` / `memory.init` (enabled by default in Node.js 20+, modern browsers, and Wasmtime).',
+              col3: 'If embedding an older Wasm engine or disassembler, enable the multi-memory and bulk-memory proposals (`wasm2wat --enable-all`).',
+            },
+            {
+              col1: 'addr_of(static) on Wasm',
+              col2: 'Scalar `static` / `static mut` items live in Wasm globals, which have no linear-memory address, so `addr_of(G)` is rejected at compile time on Wasm.',
+              col3: 'Read and write scalar globals with `global_get(G)` and `unsafe { global_set(G, v) }`, or store addressable state in memory `0` / `1`.',
+            },
+            {
+              col1: 'Non-constant `/` and `%`',
+              col2: 'Ordinary integer division/remainder inserts a `numeric_trap` guard, which freestanding rejects unless the divisor is a nonzero constant.',
+              col3: 'Check `b == 0` yourself and call `extern "dew.raw"` `u32_div_nonzero` / `u32_rem_nonzero`.',
+            },
+            {
+              col1: 'JS unsigned sign bits',
+              col2: 'WebAssembly `i32` values arrive in JS as signed 32-bit ints, so pointers or `U32` values above `2^31 - 1` look negative.',
+              col3: 'Always apply `>>> 0` on returned `U32`/`USize` values and `BigInt.asUintN(64, v)` on `U64` values.',
+            },
+            {
+              col1: 'Stack frame lifetime',
+              col2: 'Pointers to returned strings or structs in `$application` are invalidated as soon as `__dew_stack_restore(mark)` or `__dew_stack_reset()` runs.',
+              col3: 'Decode strings and copy struct fields into host objects before restoring the stack mark.',
             },
           ],
         },
