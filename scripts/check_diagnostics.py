@@ -284,6 +284,8 @@ def check_cases(compiler, work):
         ("f32x4_shl.dew", "-Dtarget=x86_64", "export fn f(a: F32x4) -> F32x4 { simd_shl(a, 1) }\n"),
         ("f64x2_shr.dew", "-Dtarget=x86_64", "export fn f(a: F64x2) -> F64x2 { simd_shr(a, 1) }\n"),
         ("f64x4_rotl.dew", "-Dtarget=x86_64", "export fn f(a: F64x4) -> F64x4 { simd_rotl(a, 1) }\n"),
+        ("tuple_unit_first.dew", "-Dtarget=x86_64", "fn f(x: U32) -> (U32, U32) { var y = x; (if x > 0u32 { y = 1u32; }, y) }\npub fn main() -> U32 { let (a, b) = f(1u32); a + b }\n"),
+        ("tuple_unit_second.dew", "-Dtarget=x86_64", "fn f(x: U32) -> (U32, U32) { var y = x; (y, if x > 0u32 { y = 1u32; }) }\npub fn main() -> U32 { let (a, b) = f(1u32); a + b }\n"),
     )
     for name, target_flag, src in invalid_simd_cases:
         p = work / name
