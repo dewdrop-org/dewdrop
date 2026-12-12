@@ -647,6 +647,72 @@ def check_indirect_call_no_hoist(compiler: Path, work: Path):
     print("  [ok] OP_CALL_INDIRECT wrapper non-resizing / slot-reload check passed", flush=True)
 
 
+def check_loop_version_soundness(compiler: Path, work: Path):
+    """Audit #13: loop versioning must reject OP_CALL_INDIRECT and pre-read OP_GUARD_TRUE/ZERO/DIV_OVERFLOW."""
+    src = work / "loop_ver_sound.dew"
+    src.write_text(
+        "fn noop_cb(x: U32) -> U32 { x + 1u32 }\n"
+        "fn sum_with_indirect(a: Ref<Array<U32>>, n: U32, cb: fn(U32) -> U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        acc = acc + a[i] + a[i];\n"
+        "        acc = acc + cb(i);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "fn outer_const_with_assert(a: Ref<Array<U32>>, n: U32, ok: Bool) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        assert(ok);\n"
+        "        acc = acc + a[0] + a[1] + a[2] + a[3];\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "fn outer_const_clean(a: Ref<Array<U32>>, n: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        acc = acc + a[0] + a[1] + a[2] + a[3];\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    let cb: fn(U32) -> U32 = noop_cb;\n"
+        "    let r = sum_with_indirect(&a, black_box(4u32), black_box(cb))\n"
+        "        + outer_const_with_assert(&a, black_box(4u32), black_box(true))\n"
+        "        + outer_const_clean(&a, black_box(4u32));\n"
+        "    if r == 0u32 { 1 } else { 0 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_cmd([str(compiler), "--dump-ir", str(src)], timeout=30)
+    if res.returncode != 0:
+        raise AssertionError(f"loop_ver_sound --dump-ir failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    ir = res.stdout.decode("utf-8", "replace")
+
+    def fn_ir(name: str) -> str:
+        marker = f"func {name}:"
+        start = ir.find(marker)
+        if start < 0:
+            raise AssertionError(f"missing {marker} in IR dump")
+        nxt = ir.find("\nfunc ", start + len(marker))
+        return ir[start:] if nxt < 0 else ir[start:nxt]
+
+    if "runtime.view_len" in fn_ir("sum_with_indirect"):
+        raise AssertionError(f"sum_with_indirect must not loop-version across OP_CALL_INDIRECT:\n{fn_ir('sum_with_indirect')}")
+    if "runtime.view_len" in fn_ir("outer_const_with_assert"):
+        raise AssertionError(f"outer_const_with_assert must not hoist view_len above guard.true:\n{fn_ir('outer_const_with_assert')}")
+    if "runtime.view_len" not in fn_ir("outer_const_clean"):
+        raise AssertionError(f"outer_const_clean should still loop-version cleanly:\n{fn_ir('outer_const_clean')}")
+    print("  [ok] loop versioning soundness (OP_CALL_INDIRECT & guard ops) check passed", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -664,6 +730,7 @@ def main() -> int:
         check_e2e_pr95_fault_injection(compiler, work)
         check_capacity_overflows(compiler, work)
         check_indirect_call_no_hoist(compiler, work)
+        check_loop_version_soundness(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0
