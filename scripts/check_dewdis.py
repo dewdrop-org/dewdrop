@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -117,6 +118,41 @@ def check_rodata_static(compiler: Path, dewdis: Path, work: Path) -> None:
             raise AssertionError(f"[x86_64 static .rodata] missing {snippet!r} in:\n{dis}")
 
 
+def check_corrupt_elf64_no_trap(dewdis: Path, work: Path) -> None:
+    """Audit #27: wrap-around ELF64 offsets/sizes must never trap (exit 70)."""
+    # Case 1: e_shoff + e_shstrndx * e_shentsize wraps modulo 2^32 to 0xffff_ffe0
+    # so shstr_hdr + 24 == 0xffff_fff8 (previously triggered dis_rd_u64 wrap -> trap 70).
+    hdr1 = bytearray(128)
+    hdr1[0:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", hdr1, 18, 62)
+    struct.pack_into("<Q", hdr1, 40, 0x7F80_FFE0)
+    struct.pack_into("<HHH", hdr1, 58, 0xFF00, 0x8101, 0x8100)
+    bad1 = work / "corrupt_shstr_wrap.o"
+    bad1.write_bytes(hdr1)
+
+    # Case 2: 64-bit sh_offset > U32_MAX (0x1_0000_0000) and wrap-around sh_name/st_name.
+    hdr2 = bytearray(320)
+    hdr2[0:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", hdr2, 18, 62)
+    struct.pack_into("<Q", hdr2, 40, 64)
+    struct.pack_into("<HHH", hdr2, 58, 64, 3, 1)
+    # Section 1 (.shstrtab) at offset 256, size 64
+    hdr2[256:263] = b"\x00.text\x00"
+    struct.pack_into("<IIQQQQIIQQ", hdr2, 64 + 64, 0, 3, 0, 0, 256, 64, 0, 0, 1, 0)
+    # Section 2 (.text) with sh_offset = (1 << 32) | 64, sh_size = 0xffff_ffff
+    struct.pack_into("<IIQQQQIIQQ", hdr2, 64 + 128, 1, 1, 6, 0, (1 << 32) | 64, 0xFFFF_FFFF, 0, 0, 1, 0)
+    bad2 = work / "corrupt_u64_trunc.o"
+    bad2.write_bytes(hdr2)
+
+    for p in (bad1, bad2):
+        proc = subprocess.run([str(dewdis), str(p)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode == 70 or proc.returncode < 0:
+            raise AssertionError(
+                f"dewdis trapped/crashed (rc={proc.returncode}) on {p.name}: "
+                f"{proc.stderr.decode('utf-8', errors='replace')}"
+            )
+
+
 def check_wasm_parity(dewdis: Path, wasm_mjs: Path, objs: dict[str, tuple[int, Path]]) -> None:
     wasm_bin = wasm_mjs.with_suffix(".wasm")
     if not (wasm_mjs.is_file() and wasm_bin.is_file() and shutil.which("node")):
@@ -165,6 +201,7 @@ def main(argv: list[str]) -> int:
         for arch, kind in (("x86_64", 2), ("aarch64", 3), ("riscv64", 4)):
             objs[arch] = (kind, check_target(args.compiler, args.dewdis, work, arch, multi_path, nolit_path))
         check_rodata_static(args.compiler, args.dewdis, work)
+        check_corrupt_elf64_no_trap(args.dewdis, work)
         check_wasm_parity(args.dewdis, args.wasm_mjs, objs)
 
     print("check_dewdis: x86_64, aarch64, riscv64 literal-pool + .rodata + wasm parity PASSED")
