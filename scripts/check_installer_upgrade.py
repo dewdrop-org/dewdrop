@@ -1,8 +1,10 @@
 """A rejected compiler upgrade must leave the previous installation usable."""
 
+import hashlib
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -51,6 +53,89 @@ def check(archive: Path, work: Path) -> None:
             raise AssertionError(f"{name}: failed to retain the previous compiler")
         if not subprocess.check_output([install / compiler, "-Dtarget=wasm32-wasi", source]).startswith(b"\0asm"):
             raise AssertionError(f"{name}: restored compiler did not compile")
+    if not windows:
+        check_unix_checksum_fail_closed(work)
+
+
+def check_unix_checksum_fail_closed(work: Path) -> None:
+    """Audit #31: install.sh must compare SHA-256 case-insensitively and fail closed."""
+    script = (ROOT / "scripts/install.sh").read_text(encoding="utf-8")
+    lib = script.rsplit('\nmain "$@"\n', 1)[0] + "\n"
+    lib_path = work / "install_lib.sh"
+    lib_path.write_text(lib, encoding="utf-8")
+    sample = work / "sample.tar.gz"
+    sample.write_bytes(b"dewdrop-checksum-test")
+    digest_upper = hashlib.sha256(sample.read_bytes()).hexdigest().upper()
+
+    r_ok = subprocess.run(
+        ["sh", "-eu", "-c", f'. "{lib_path}" && verify_sha256 "{sample}" "{digest_upper}"'],
+        capture_output=True, text=True,
+    )
+    if r_ok.returncode != 0:
+        raise AssertionError(f"uppercase SHA-256 rejected: {r_ok.stdout} {r_ok.stderr}")
+
+    fakebin = work / "nohash-bin"
+    fakebin.mkdir(exist_ok=True)
+    for tool in ("tr", "grep", "awk", "basename"):
+        resolved = shutil.which(tool)
+        if resolved:
+            dest = fakebin / tool
+            if not dest.exists():
+                os.symlink(resolved, dest)
+    r_no_tool = subprocess.run(
+        ["/bin/sh", "-eu", "-c", f'. "{lib_path}" && verify_sha256 "{sample}" "{digest_upper}"'],
+        env=dict(os.environ, PATH=str(fakebin)),
+        capture_output=True, text=True,
+    )
+    if r_no_tool.returncode == 0:
+        raise AssertionError("install.sh failed open when no SHA-256 tool was available")
+
+    r_no_asset = subprocess.run(
+        ["sh", "-eu", "-c", (
+            f'. "{lib_path}"\n'
+            'resolve_release_asset() {\n'
+            '  ASSET_URL="https://example.invalid/dewdrop.tar.gz"\n'
+            '  ASSET_NAME="dewdrop.tar.gz"\n'
+            '  CHECKSUM_URL=""\n'
+            '  SHA256SUMS_URL=""\n'
+            '  return 0\n'
+            '}\n'
+            f'download_file() {{ cp "{sample}" "$2"; }}\n'
+            f'main --dir "{work}/inst-unverified" --no-modify-path\n'
+        )],
+        capture_output=True, text=True,
+    )
+    if r_no_asset.returncode == 0:
+        raise AssertionError("install.sh failed open when release had no checksum assets")
+
+    # Bug #58: configure_path must shell-quote DEW_INSTALL_DIR and pass `--` to grep -F.
+    fake_home = work / "home_58"
+    fake_home.mkdir()
+    pwned = work / "pwned_58"
+    tricky_dir = f"-dir $(touch '{pwned}')"
+    test_env = os.environ.copy()
+    test_env["HOME"] = str(fake_home)
+    test_env["SHELL"] = "/bin/bash"
+    test_env["DEW_INSTALL_DIR"] = tricky_dir
+    r_path = subprocess.run(
+        ["sh", "-eu", "-c", (
+            f'. "{lib_path}"\n'
+            'PLATFORM_OS="linux"\n'
+            'DEW_NO_MODIFY_PATH=0\n'
+            'configure_path\n'
+            'configure_path\n'
+        )],
+        env=test_env, capture_output=True, text=True,
+    )
+    if r_path.returncode != 0:
+        raise AssertionError(f"configure_path failed on tricky path: {r_path.stderr}")
+    bashrc = (fake_home / ".bashrc").read_text(encoding="utf-8")
+    # Sourcing the written .bashrc must NOT execute the $(touch ...) payload and must only add once.
+    r_src = subprocess.run(["bash", "-c", f'. "{fake_home}/.bashrc"'], capture_output=True, text=True)
+    if r_src.returncode != 0 or pwned.exists():
+        raise AssertionError(f"configure_path wrote unescaped command execution into .bashrc:\n{bashrc}")
+    if bashrc.count("export PATH=") != 1:
+        raise AssertionError(f"configure_path duplicated PATH line on second run:\n{bashrc}")
 
 
 if __name__ == "__main__":

@@ -109,6 +109,18 @@ def tls_server(work: Path):
                                     b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
                                     b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal"
                                 )
+                            elif b"GET /redir-query" in data:
+                                resp = (
+                                    b"HTTP/1.1 302 Found\r\n"
+                                    + f"Location: https://localhost:{port}?q=1#frag\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+                                )
+                            elif data == b"GET /?q=1 HTTP/1.1\r\n":
+                                body = b"query-ok"
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                                    + body
+                                )
                             elif b"GET /hello" in data:
                                 body = b"hello-over-tls"
                                 resp = (
@@ -210,6 +222,44 @@ def main():
              str(mtime_obj), str(mtime_bin)), cwd=ROOT)
         run((str(mtime_bin),), status=42, cwd=work)
         print("Linux statx modification-time mapping passed", flush=True)
+
+        # 4b. Audit #23: fs_remove_all must unlink directory symlinks and dangling symlinks without following targets.
+        sym_target = work / "sym-target-dir"
+        sym_target.mkdir()
+        sentinel = sym_target / "keep.txt"
+        sentinel.write_text("intact")
+        dir_link = work / "dir-link"
+        dir_link.symlink_to(sym_target)
+        dangling_link = work / "dangling-link"
+        dangling_link.symlink_to(work / "nonexistent-target")
+        sym_src = work / "symlink_remove_probe.dew"
+        sym_src.write_text(
+            "pub fn main() -> U32 {\n"
+            "    if !(fs_remove_all(\"dir-link\") is Result::Ok(_)) { return 1u32; }\n"
+            "    if !(fs_remove_all(\"dangling-link\") is Result::Ok(_)) { return 2u32; }\n"
+            "    42u32\n"
+            "}\n"
+        )
+        sym_obj = work / "symlink-remove.o"
+        sym_bin = work / "symlink-remove"
+        with sym_obj.open("wb") as out:
+            run((
+                str(COMPILER), "-Dtarget=x86_64", str(sym_src),
+                str(ROOT / "stdlib/types.dew"),
+                str(ROOT / "stdlib/bytes.dew"),
+                str(ROOT / "stdlib/io.dew"),
+                str(ROOT / "stdlib/fs.dew"),
+            ), stdout=out)
+        run((sys.executable, str(ROOT / "scripts/link_native.py"), "linux-x86_64",
+             str(sym_obj), str(sym_bin)), cwd=ROOT)
+        run((str(sym_bin),), status=42, cwd=work)
+        if dir_link.is_symlink() or dir_link.exists():
+            raise AssertionError("fs_remove_all left dir-link behind")
+        if dangling_link.is_symlink() or dangling_link.exists():
+            raise AssertionError("fs_remove_all left dangling-link behind")
+        if not sentinel.is_file() or sentinel.read_text() != "intact":
+            raise AssertionError("fs_remove_all followed dir-link and damaged target directory")
+        print("fs_remove_all directory-symlink and dangling-symlink safety check passed", flush=True)
 
         # 5. Real end-to-end host TLS 1.3 + X.509 CA verification + ALPN + streaming HTTPS
         with tls_server(work) as port:

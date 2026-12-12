@@ -18,6 +18,7 @@ Exercises:
 """
 
 import argparse
+import shutil
 import os
 from pathlib import Path
 import platform
@@ -595,6 +596,211 @@ def check_capacity_overflows(compiler: Path, work: Path):
     print("  [ok] 5 loud capacity-overflow diagnostics + private_argument_record growth check passed", flush=True)
 
 
+def check_indirect_call_no_hoist(compiler: Path, work: Path):
+    """Audit #4: wrapper functions containing OP_CALL_INDIRECT must not be treated as non-resizing."""
+    objdump = shutil.which("objdump") or shutil.which("llvm-objdump")
+    if not objdump:
+        return
+    src = work / "indirect_no_hoist.dew"
+    src.write_text(
+        "fn noop_cb(x: U32) -> U32 { x + 1u32 }\n"
+        "fn invoke_cb(a: Ref<Array<U32>>, cb: fn(U32) -> U32, x: U32) -> U32 {\n"
+        "    let _ = a;\n"
+        "    cb(x)\n"
+        "}\n"
+        "fn sum_across_indirect(a: Ref<Array<U32>>, cb: fn(U32) -> U32, n: U32) -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    var s = 0u32;\n"
+        "    while i < n {\n"
+        "        if i < a.length { s = s + a[i]; }\n"
+        "        let _ = invoke_cb(a, cb, i);\n"
+        "        if i < a.length { s = s + a[i]; }\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    s\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    let cb: fn(U32) -> U32 = noop_cb;\n"
+        "    if sum_across_indirect(&a, black_box(cb), black_box(4u32)) == 200u32 { 0 } else { 1 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    obj = work / "indirect_no_hoist.o"
+    res = run_cmd([str(compiler), "--target", "x86_64", "--opt=release", str(src)], timeout=30)
+    if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(f"indirect_no_hoist compile failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    obj.write_bytes(res.stdout)
+    dis = subprocess.check_output((objdump, "-d", str(obj)), text=True, timeout=30)
+    marker = "<dw_sum_across_indirect>:"
+    start = dis.find(marker)
+    if start < 0:
+        raise AssertionError(f"missing {marker} in disassembly")
+    end = dis.find("\n\n", start)
+    fn_dis = dis[start:] if end < 0 else dis[start:end]
+    call_idx = fn_dis.find("<dw_invoke_cb>")
+    if call_idx < 0:
+        raise AssertionError(f"missing call to dw_invoke_cb:\n{fn_dis}")
+    after_call = fn_dis[call_idx:]
+    if "0x10(" not in after_call:
+        raise AssertionError(f"array data pointer was hoisted across OP_CALL_INDIRECT wrapper:\n{fn_dis}")
+    print("  [ok] OP_CALL_INDIRECT wrapper non-resizing / slot-reload check passed", flush=True)
+
+
+def check_loop_version_soundness(compiler: Path, work: Path):
+    """Audit #13: loop versioning must reject OP_CALL_INDIRECT and pre-read OP_GUARD_TRUE/ZERO/DIV_OVERFLOW."""
+    src = work / "loop_ver_sound.dew"
+    src.write_text(
+        "fn noop_cb(x: U32) -> U32 { x + 1u32 }\n"
+        "fn sum_with_indirect(a: Ref<Array<U32>>, n: U32, cb: fn(U32) -> U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        acc = acc + a[i] + a[i];\n"
+        "        acc = acc + cb(i);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "fn outer_const_with_assert(a: Ref<Array<U32>>, n: U32, ok: Bool) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        assert(ok);\n"
+        "        acc = acc + a[0] + a[1] + a[2] + a[3];\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "fn outer_const_clean(a: Ref<Array<U32>>, n: U32) -> U32 {\n"
+        "    var acc = 0u32;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        acc = acc + a[0] + a[1] + a[2] + a[3];\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    let cb: fn(U32) -> U32 = noop_cb;\n"
+        "    let r = sum_with_indirect(&a, black_box(4u32), black_box(cb))\n"
+        "        + outer_const_with_assert(&a, black_box(4u32), black_box(true))\n"
+        "        + outer_const_clean(&a, black_box(4u32));\n"
+        "    if r == 0u32 { 1 } else { 0 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_cmd([str(compiler), "--dump-ir", str(src)], timeout=30)
+    if res.returncode != 0:
+        raise AssertionError(f"loop_ver_sound --dump-ir failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    ir = res.stdout.decode("utf-8", "replace")
+
+    def fn_ir(name: str) -> str:
+        marker = f"func {name}:"
+        start = ir.find(marker)
+        if start < 0:
+            raise AssertionError(f"missing {marker} in IR dump")
+        nxt = ir.find("\nfunc ", start + len(marker))
+        return ir[start:] if nxt < 0 else ir[start:nxt]
+
+    if "runtime.view_len" in fn_ir("sum_with_indirect"):
+        raise AssertionError(f"sum_with_indirect must not loop-version across OP_CALL_INDIRECT:\n{fn_ir('sum_with_indirect')}")
+    if "runtime.view_len" in fn_ir("outer_const_with_assert"):
+        raise AssertionError(f"outer_const_with_assert must not hoist view_len above guard.true:\n{fn_ir('outer_const_with_assert')}")
+    if "runtime.view_len" not in fn_ir("outer_const_clean"):
+        raise AssertionError(f"outer_const_clean should still loop-version cleanly:\n{fn_ir('outer_const_clean')}")
+    print("  [ok] loop versioning soundness (OP_CALL_INDIRECT & guard ops) check passed", flush=True)
+
+
+def check_phi_zext_dirty_upper32(compiler: Path, work: Path):
+    """Audit #17: x86-64 must not elide 32-to-64 zero-extension on OP_PHI/OP_MUTABLE_PHI receiving dirty upper 32 bits."""
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc or sys.platform != "linux":
+        print("  [skip] phi zext dirty-upper-32 check skipped (requires Linux host cc)", flush=True)
+        return
+    src = work / "phi_zext_dirty.dew"
+    src.write_text(
+        "freestanding;\n"
+        "export fn extend_if_call(start: U32, flag: Bool, base: U64, cb: fn(U32) -> U32) -> U64 {\n"
+        "    var acc = start;\n"
+        "    if flag {\n"
+        "        acc = cb(1u32);\n"
+        "    }\n"
+        "    base + u64_from_u32(acc)\n"
+        "}\n"
+        "export fn extend_loop_call(start: U32, n: U32, base: U64, cb: fn(U32) -> U32) -> U64 {\n"
+        "    var acc = start;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        acc = cb(i);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    base + u64_from_u32(acc)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    obj = work / "phi_zext_dirty.o"
+    res = run_cmd([str(compiler), "--target", "x86_64", "--opt=release", str(src)], timeout=30)
+    if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(f"phi_zext_dirty compile failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    obj.write_bytes(res.stdout)
+    c_src = work / "phi_zext_caller.c"
+    c_src.write_text(
+        "#include <stdint.h>\n"
+        "uint64_t dirty_cb(uint32_t x) { return 0xdeadbeef00000000ULL | (x + 4u); }\n"
+        "extern uint64_t extend_if_call(uint64_t start, uint64_t flag, uint64_t base, void *cb);\n"
+        "extern uint64_t extend_loop_call(uint64_t start, uint64_t n, uint64_t base, void *cb);\n"
+        "int main(void) {\n"
+        "    uint64_t dirty = 0xcafebabe00000005ULL;\n"
+        "    if (extend_if_call(dirty, 1, 100, (void *)dirty_cb) != 105ULL) return 1;\n"
+        "    if (extend_if_call(dirty, 0, 100, (void *)dirty_cb) != 105ULL) return 2;\n"
+        "    if (extend_loop_call(dirty, 1, 100, (void *)dirty_cb) != 104ULL) return 3;\n"
+        "    if (extend_loop_call(dirty, 0, 100, (void *)dirty_cb) != 105ULL) return 4;\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = work / "phi_zext_run"
+    link = run_cmd([cc, "-O2", str(c_src), str(obj), "-o", str(exe)], timeout=30)
+    if link.returncode != 0:
+        raise AssertionError(f"phi_zext_dirty C link failed: rc={link.returncode}\n{link.stderr.decode('utf-8', 'replace')}")
+    run = run_cmd([str(exe)], timeout=15)
+    if run.returncode != 0:
+        raise AssertionError(f"phi_zext_dirty runtime check failed: rc={run.returncode}")
+    print("  [ok] x86-64 OP_PHI/OP_MUTABLE_PHI dirty upper-32 zero-extension check passed", flush=True)
+
+
+def check_outer_const_no_orphan_scratch_mark(compiler: Path, work: Path) -> None:
+    """Audit #32: outer-const loop versioning must tombstone loop_mark (OP_SCRATCH_MARK)."""
+    src = work / "outer_const_mark.dew"
+    src.write_text(
+        "pub fn sum_const_idx(a: Ref<Array<U32>>, n: U32) -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    var s = 0u32;\n"
+        "    while i < n {\n"
+        "        s = s + a[0u32] + a[1u32] + a[2u32] + a[3u32] + a[4u32] + a[5u32];\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    s\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let a: Array<U32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32];\n"
+        "    var n = 100u32;\n"
+        "    if a[0u32] == 99u32 { n = 200u32; }\n"
+        "    sum_const_idx(&a, n)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_cmd([str(compiler), "-Dtarget=x86_64", "--dump-ir", str(src)], timeout=30)
+    if res.returncode != 0:
+        raise AssertionError(f"outer_const_mark --dump-ir failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    ir = res.stdout.decode("utf-8", "replace")
+    if "scratch.mark" in ir and "scratch.restore" not in ir:
+        raise AssertionError(f"outer-const loop versioning leaked an orphaned scratch.mark:\n{ir}")
+    print("  [ok] outer-const loop versioning scratch.mark tombstone check passed", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -611,6 +817,10 @@ def main() -> int:
         check_synthetic_unit_tests(compiler, work)
         check_e2e_pr95_fault_injection(compiler, work)
         check_capacity_overflows(compiler, work)
+        check_indirect_call_no_hoist(compiler, work)
+        check_loop_version_soundness(compiler, work)
+        check_phi_zext_dirty_upper32(compiler, work)
+        check_outer_const_no_orphan_scratch_mark(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0

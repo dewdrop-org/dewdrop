@@ -126,6 +126,22 @@ def check(args, directory):
         module = build(ROOT / "fixtures" / fixture, Path(fixture).stem)
         assert run_wasi(engine, module, directory) == (42, b"", b"")
 
+    # Audit #22: ds_proc_exit must forward code & 255 on WASI and Facet instead of hardcoding 1.
+    for code in (0, 42):
+        exit_src = directory / f"proc-exit-{code}.dew"
+        exit_src.write_text(
+            'extern "rt" {\n'
+            '    fn proc_exit(code: I32) -> Unit = "ds_proc_exit";\n'
+            '}\n'
+            'pub fn main() -> I32 {\n'
+            f'    proc_exit({code});\n'
+            '    99\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        assert run_wasi(engine, build(exit_src, f"proc-exit-{code}"), directory) == (code, b"", b"")
+        assert run_facet(engine, build(exit_src, f"proc-exit-{code}", facet=True)) == (code, b"", b"")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

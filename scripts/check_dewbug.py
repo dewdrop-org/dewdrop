@@ -579,6 +579,105 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         rc, stderr = c14.close()
     assert rc == 0, f"DAP session 14 (0-based breakpointLocations) exited {rc}: {stderr!r}"
 
+    # Session 15 (Audit #29): stepping (`next`, `stepIn`, `stepOut`) must report non-trap faults
+    # (`SIGSEGV`) as `"reason": "exception"` and transition signal-terminated targets (`SIGKILL`)
+    # cleanly to `terminated` instead of leaving the session wedged in `DAP_PHASE_STOPPED`.
+    fault_src = work / "audit29_fault.dew"
+    fault_src.write_text(
+        'freestanding;\n'
+        'extern "dew.raw" {\n'
+        '    fn raw_load64(addr: U64) -> U64 = "load64";\n'
+        '}\n'
+        'fn trigger_fault(x: U64) -> U64 {\n'
+        '    let a = x + 1u64;\n'
+        '    let b = raw_load64(0u64);\n'
+        '    a + b\n'
+        '}\n'
+        'export fn dw_main() -> I32 {\n'
+        '    let r = trigger_fault(1u64);\n'
+        '    if r == 0u64 { 0 } else { 1 }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    fault_bin = work / "audit29-fault"
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/build_debug.py"),
+         "--compiler", str(ROOT / "build/dewdrop-dew"), "--platform", "linux-x86_64",
+         "--source", str(fault_src),
+         "--opt", "debug", "--debug-info", "full", "--debug-runtime", "off",
+         "--output", str(fault_bin)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    for step_cmd, bp_line in (("next", 7), ("stepIn", 7), ("stepOut", 6)):
+        cf = DapClient(dap_bin)
+        try:
+            assert cf.request("initialize")["success"]
+            cf.wait_event("initialized")
+            assert cf.request("launch", {"program": str(fault_bin)})["success"]
+            r_bp = cf.request("setBreakpoints", {
+                "source": {"path": str(fault_src)},
+                "breakpoints": [{"line": bp_line}],
+            })
+            assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+            assert cf.request("configurationDone")["success"]
+            assert cf.wait_event("stopped")["body"]["reason"] == "breakpoint"
+            assert cf.request(step_cmd, {"threadId": 1})["success"]
+            ev = cf.wait_event("stopped")
+            assert ev["body"]["reason"] == "exception", f"{step_cmd} on SIGSEGV got {ev!r}"
+            assert cf.request("disconnect")["success"]
+        finally:
+            rc, stderr = cf.close()
+        assert rc == 0, f"DAP session 15 ({step_cmd} on SIGSEGV) exited {rc}: {stderr!r}"
+
+    sigkill_src = work / "audit29_sigkill.dew"
+    sigkill_src.write_text(
+        'freestanding;\n'
+        'extern "dew.platform" {\n'
+        '    fn rt_proc_pid() -> U32 = "ds_proc_pid";\n'
+        '    fn ll_sys_kill(pid: U64, sig: U64) -> U64 = "ll_sys_kill";\n'
+        '}\n'
+        'fn trigger_sigkill() -> U32 {\n'
+        '    let pid = u32_pair(rt_proc_pid(), 0u32);\n'
+        '    let _ = ll_sys_kill(pid, 9u64);\n'
+        '    0u32\n'
+        '}\n'
+        'export fn dw_main() -> I32 {\n'
+        '    let _ = trigger_sigkill();\n'
+        '    0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    sigkill_o = work / "audit29_sigkill.o"
+    sigkill_bin = work / "audit29-sigkill"
+    compile_dew(ROOT / "build/dewdrop-dew", "x86_64", ["-Dos=linux", "--opt=debug", "--debug-info=full"], [str(sigkill_src)], sigkill_o)
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/link_native.py"),
+         "linux-x86_64", "--debugger-host", str(sigkill_o), str(sigkill_bin)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    for step_cmd, bp_line in (("next", 8), ("stepIn", 8), ("stepOut", 7)):
+        ck = DapClient(dap_bin)
+        try:
+            assert ck.request("initialize")["success"]
+            ck.wait_event("initialized")
+            assert ck.request("launch", {"program": str(sigkill_bin)})["success"]
+            r_bp = ck.request("setBreakpoints", {
+                "source": {"path": str(sigkill_src)},
+                "breakpoints": [{"line": bp_line}],
+            })
+            assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+            assert ck.request("configurationDone")["success"]
+            assert ck.wait_event("stopped")["body"]["reason"] == "breakpoint"
+            assert ck.request(step_cmd, {"threadId": 1})["success"]
+            ck.wait_event("terminated")
+            # Session must no longer be in DAP_PHASE_STOPPED (stepping a dead target must fail).
+            r_after = ck.request("next", {"threadId": 1})
+            assert r_after["success"] is False, f"{step_cmd} after SIGKILL left session stopped: {r_after!r}"
+            assert ck.request("disconnect")["success"]
+        finally:
+            rc, stderr = ck.close()
+        assert rc == 0, f"DAP session 15 ({step_cmd} on SIGKILL) exited {rc}: {stderr!r}"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -831,6 +930,42 @@ def main():
                     assert check_fn(dis), f"Windows ABI regression for {triple}:\n{dis}"
                 print("  [ok] dewbug Windows x86-64 & ARM64 CreateProcessW ABI thunk checks passed")
 
+                # Regression check (Audit #6): Windows x86-64 debug leaf prologue/epilogue stack balance.
+                win_leaf_src = work / "win_debug_leaf.dew"
+                win_leaf_src.write_text(
+                    "export fn win_leaf5(a: U64, b: U64, c: U64, d: U64) -> U64 {\n"
+                    "    let x = a + b;\n"
+                    "    let y = c + d;\n"
+                    "    (x * 3u64) ^ (y * 5u64)\n"
+                    "}\n"
+                    "export fn win_leaf2(a: U64, b: U64) -> U64 { a + b }\n",
+                    encoding="utf-8",
+                )
+                for mode_name, extra_flags in (
+                    ("line", ["-Dos=windows", "--debug-info=line"]),
+                    ("release-full", ["-Dos=windows", "--opt=release", "--debug-info=full"]),
+                ):
+                    win_leaf_o = work / f"win_debug_leaf_{mode_name}.o"
+                    compile_dew(args.compiler, "x86_64", extra_flags, [win_leaf_src], win_leaf_o)
+                    dis5 = subprocess.check_output(
+                        (objdump, "-d", "--disassemble-symbols=dw_win_leaf5", str(win_leaf_o)),
+                        text=True, timeout=30,
+                    )
+                    assert "subq\t$0x10, %rsp" in dis5 or "sub\t$0x10,%rsp" in dis5 or "subq\t$16, %rsp" in dis5, (
+                        f"win_leaf5 ({mode_name}) missing expected 0x10 prologue sub:\n{dis5}"
+                    )
+                    assert "addq\t$0x10, %rsp" in dis5 or "add\t$0x10,%rsp" in dis5 or "addq\t$16, %rsp" in dis5, (
+                        f"win_leaf5 ({mode_name}) epilogue RSP mismatch:\n{dis5}"
+                    )
+                    dis2 = subprocess.check_output(
+                        (objdump, "-d", "--disassemble-symbols=dw_win_leaf2", str(win_leaf_o)),
+                        text=True, timeout=30,
+                    )
+                    assert "subq" not in dis2 and "addq" not in dis2 and "sub\t" not in dis2 and "add\t" not in dis2, (
+                        f"win_leaf2 ({mode_name}) unexpectedly adjusted RSP in 0-frame leaf:\n{dis2}"
+                    )
+                print("  [ok] Windows x86-64 debug leaf prologue/epilogue stack balance checks passed")
+
             mac_arm64_dir = work / "dewbug-macos-arm64"
             subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
                             "--compiler", str(args.compiler), "--platform", "macos-aarch64",
@@ -873,6 +1008,97 @@ def main():
         if dwarfdump:
             subprocess.run((dwarfdump, "--verify", str(dwarf_o)), check=True, capture_output=True, timeout=30)
         print("  [ok] dewbug release BUILD-04 code identity and DWARF 5 verification passed")
+
+        # 7. Audit #30: Windows CodeView emitter must encode constant-folded and register-allocated
+        # optimized variables via S_CONSTANT / S_DEFRANGE_REGISTER / IsOptimizedOut (never bogus [frame+bias]).
+        from codeview import CodeView, S_CONSTANT, S_DEFRANGE_REGISTER, S_DEFRANGE_REGISTER_REL, cv_numeric
+        from dwarf_elf import Binding, DebugRecords, Function, Scope, Source, object_debug_model
+        from link_native import assembly_bytes, object_sections, translated_assembly
+        assert cv_numeric(42, 7, 4) == b"\x2a\x00"
+        assert cv_numeric(-5, 5, 4) == b"\x00\x80\xfb"
+        assert cv_numeric(0x10000, 7, 4) == b"\x04\x80\x00\x00\x01\x00"
+        const_fn = Function(
+            "const_fn", "const_fn", 0, 1, 0, 16, [],
+            Scope(0, 16, [Binding("k", "U32", 4, 7, 0, 1, 0, 16, 0, constant=42)]),
+            [],
+        )
+        const_asm = "\n".join(CodeView([Source("c.dew")], [const_fn], 62, assembly_bytes).assembly({"const_fn"}))
+        assert f".short {S_CONSTANT}" in const_asm and f".short {S_DEFRANGE_REGISTER_REL}" not in const_asm, const_asm
+        clang = shutil.which("clang")
+        lld = shutil.which("lld")
+        pdbutil = shutil.which("llvm-pdbutil")
+        for arch, mach, triple, lld_mach in (
+            ("x86_64", 62, "x86_64-pc-windows-msvc", "x64"),
+            ("aarch64", 183, "aarch64-pc-windows-msvc", "arm64"),
+        ):
+            opt_win_o = work / f"opt_win_{arch}.o"
+            compile_dew(
+                args.compiler, arch,
+                ["-Dos=windows", "--opt=release", "--debug-info=full"],
+                [str(ROOT / "fixtures/debug/native/optimized.dew")],
+                opt_win_o,
+            )
+            raw_obj = opt_win_o.read_bytes()
+            parts = object_sections(raw_obj, mach)
+            d_elf = DebugElf(raw_obj)
+            d_recs = DebugRecords(parts[".dew.debug"][1])
+            d_srcs, d_fns, _ = object_debug_model(d_elf, d_recs)
+            writer = CodeView(d_srcs, d_fns, mach, assembly_bytes)
+            cv_text = "\n".join(writer.assembly({fn.linkage for fn in d_fns}))
+            assert f".short {S_CONSTANT}" in cv_text, f"[{arch}] missing S_CONSTANT in CodeView"
+            assert f".short {S_DEFRANGE_REGISTER}" in cv_text, f"[{arch}] missing S_DEFRANGE_REGISTER in CodeView"
+            assert f".short {S_DEFRANGE_REGISTER_REL}" not in cv_text, (
+                f"[{arch}] unexpected bogus S_DEFRANGE_REGISTER_REL for optimized variables"
+            )
+            if clang and lld and pdbutil:
+                s_path = work / f"opt_win_{arch}.s"
+                obj_path = work / f"opt_win_{arch}.obj"
+                exe_path = work / f"opt_win_{arch}.exe"
+                pdb_path = work / f"opt_win_{arch}.pdb"
+                s_path.write_text("\n".join(translated_assembly(raw_obj, mach, "windows")) + "\n", encoding="utf-8")
+                subprocess.run((clang, f"--target={triple}", "-c", str(s_path), "-o", str(obj_path)),
+                               check=True, capture_output=True, timeout=30)
+                subprocess.run((lld, "-flavor", "link", f"/machine:{lld_mach}", "/subsystem:console",
+                                "/entry:dw_main", "/force:unresolved", "/debug",
+                                f"/pdb:{pdb_path}", f"/out:{exe_path}", str(obj_path)),
+                               check=True, capture_output=True, timeout=30)
+                dump = subprocess.check_output((pdbutil, "dump", "-symbols", str(pdb_path)), text=True, timeout=30)
+                assert "S_CONSTANT" in dump and "`folded`" in dump and "value = 42" in dump, dump
+                assert "S_DEFRANGE_REGISTER" in dump and "`x`" in dump, dump
+                assert "S_DEFRANGE_REGISTER_REL" not in dump, dump
+        print("  [ok] Windows CodeView optimized constant/register location checks passed (x86_64 + aarch64)")
+
+        # Wave 3D regression checks (#57, #61, #67)
+        sys.path.insert(0, str(ROOT))
+        from debugger.evaluate import Value as EvalValue, evaluate as eval_dew
+        from types import SimpleNamespace
+        from link_native import resolve_named_providers
+        import bench_dew
+
+        # Bug #61: nested tuple access t.0.1 and >32-bit unsuffixed integer literals
+        inner = EvalValue("Tuple", None, field=lambda k: EvalValue("I32", 99) if k == "1" else EvalValue("I32", 11))
+        outer = EvalValue("Tuple", None, field=lambda k: inner if k == "0" else EvalValue("I32", 0))
+        assert eval_dew("t.0.1", lambda n: outer).data == 99
+        assert eval_dew("5000000000 + 1", lambda n: outer).data == 5000000001
+        assert eval_dew("0x1_0000_0000 == 0", lambda n: outer).data is False
+        assert eval_dew("-5000000000 + 1", lambda n: outer).data == -4999999999
+
+        # Bug #57: non-ds_* extern "rt" under SimpleNamespace without compiler_host must not AttributeError
+        try:
+            resolve_named_providers({".dew.extern": (0, b"rt\x00custom_rt_sym\x00")},
+                                    SimpleNamespace(lockfile=None, platform="linux-x86_64"))
+            raise AssertionError("expected ValueError for unresolved rt symbol")
+        except ValueError as err:
+            assert "unresolved native extern namespace" in str(err)
+
+        # Bug #67: bench_dew.run_with_rusage fallback must not deadlock on large stderr output
+        import os as _os
+        rc_b, out_b, err_b, _ = bench_dew.run_with_rusage(
+            (sys.executable, "-c", "import sys; sys.stderr.write('e' * 200000); sys.stderr.flush(); sys.stdout.write('ok')"),
+            cwd=work, env=_os.environ.copy(), measure_helper=None,
+        )
+        assert rc_b == 0 and out_b == b"ok" and len(err_b) == 200000
+        print("  [ok] Wave 3D regression checks passed (#57, #61, #67)")
 
     print("100% self-hosted dewbug verification PASSED.")
 

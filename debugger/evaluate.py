@@ -126,6 +126,10 @@ class Parser:
                 member = self.take()
                 if member[0] == "name" or member[0] == "literal" and member[1].isdigit() and member[2] is None:
                     lhs = ("field", lhs, member[1])
+                elif (member[0] == "literal" and member[2] is None and "." in member[1]
+                      and all(part.isdigit() for part in member[1].split("."))):
+                    for part in member[1].split("."):
+                        lhs = ("field", lhs, part)
                 else:
                     raise EvaluationError("expected a Dew field name")
             elif symbol == "[":
@@ -195,7 +199,15 @@ def convert(value, kind):
 def binary(symbol, left, right):
     if left.kind == "literal" or right.kind == "literal":
         kind = right.kind if left.kind == "literal" else left.kind
-        kind = kind if kind != "literal" else "I32"
+        if kind == "literal":
+            lo = min(left.data, right.data)
+            hi = max(left.data, right.data)
+            if -(1 << 31) <= lo and hi < (1 << 31):
+                kind = "I32"
+            elif -(1 << 63) <= lo and hi < (1 << 63):
+                kind = "I64"
+            else:
+                kind = "U64"
         if kind not in CASTS:
             raise EvaluationError("Dew operands have different types")
         if left.kind == "literal":

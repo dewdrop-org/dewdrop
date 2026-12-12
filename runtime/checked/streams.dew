@@ -893,6 +893,61 @@ fn stream_store_u32_under_1e8(dst: Address, v: U32) -> U32 {
     n
 }
 
+// Write `count` (<= 24) formatted bytes packed little-endian across local registers (w0, w1, w2),
+// avoiding `checked_context() + 96` which may be clobbered by platform clocks during a flush.
+fn writer_write_reg_bytes(w_ref: U64, w_slot: Address, w0: U64, w1: U64, w2: U64, count: U32) -> I32 {
+    var base = raw_load64(w_slot + 16);
+    let existing = stream_get_err(base);
+    if existing < 0 { return existing; }
+    let kind = raw_load32(base + 4);
+    if kind == 5 {
+        raw_store64(base + 32, raw_load64(base + 32) + u32_pair(count, 0));
+        return 0;
+    }
+    if kind == 6 {
+        let end = raw_load32(base + 20);
+        if end > 134217728u32 || count > 134217728u32 - end { return stream_set_err(base, -8); }
+        if end + count > raw_load32(base + 24) {
+            base = writer_grow_memory(w_slot, end + count);
+        }
+        let dst = base + 48 + u32_pair(end, 0);
+        var i = 0u32;
+        while i < count {
+            let word = if i < 8 { w0 } else if i < 16 { w1 } else { w2 };
+            let b = u32_low(word >> u32_pair((i & 7) << 3, 0)) & 255u32;
+            raw_store8(dst + u32_pair(i, 0), b);
+            i = i + 1;
+        }
+        raw_store32(base + 20, end + count);
+        raw_store64(base + 32, raw_load64(base + 32) + u32_pair(count, 0));
+        return 0;
+    }
+    let end = raw_load32(base + 20);
+    let cap = raw_load32(base + 24);
+    if cap - end >= count {
+        let dst = base + 48 + u32_pair(end, 0);
+        var i = 0u32;
+        while i < count {
+            let word = if i < 8 { w0 } else if i < 16 { w1 } else { w2 };
+            let b = u32_low(word >> u32_pair((i & 7) << 3, 0)) & 255u32;
+            raw_store8(dst + u32_pair(i, 0), b);
+            i = i + 1;
+        }
+        raw_store32(base + 20, end + count);
+        raw_store64(base + 32, raw_load64(base + 32) + u32_pair(count, 0));
+        return 0;
+    }
+    var i = 0u32;
+    while i < count {
+        let word = if i < 8 { w0 } else if i < 16 { w1 } else { w2 };
+        let b = u32_low(word >> u32_pair((i & 7) << 3, 0)) & 255u32;
+        let status = ds_writer_write_byte(w_ref, b);
+        if status < 0 { return status; }
+        i = i + 1;
+    }
+    0
+}
+
 export fn ds_writer_write_dec_u64(w_ref: U64, value: U64) -> I32 {
     let w_slot = borrowed_slot(w_ref);
     var base = stream_validate(w_slot, stream_writer_magic());
@@ -914,31 +969,39 @@ export fn ds_writer_write_dec_u64(w_ref: U64, value: U64) -> I32 {
         }
     }
     if value == 0 { return ds_writer_write_byte(w_ref, 48); }
-    let scratch = checked_context() + 96;
+    var w0 = 0u64;
+    var w1 = 0u64;
+    var w2 = 0u64;
+    var count = 0u32;
     var v = value;
-    var pos = 20u32;
     while v >= 100u64 {
         let q = v / 100u64;
         let r = u32_low(v - q * 100u64);
         let d1 = (r * 205u32) >> 11;
         let d0 = r - d1 * 10;
-        pos = pos - 2;
-        raw_store8(scratch + u32_pair(pos, 0), 48 + d1);
-        raw_store8(scratch + u32_pair(pos + 1, 0), 48 + d0);
+        let pair = u32_pair((48 + d1) | ((48 + d0) << 8), 0);
+        w2 = (w2 << 16) | (w1 >> 48);
+        w1 = (w1 << 16) | (w0 >> 48);
+        w0 = (w0 << 16) | pair;
+        count = count + 2;
         v = q;
     }
     let rem = u32_low(v);
     if rem >= 10 {
         let d1 = (rem * 205u32) >> 11;
         let d0 = rem - d1 * 10;
-        pos = pos - 2;
-        raw_store8(scratch + u32_pair(pos, 0), 48 + d1);
-        raw_store8(scratch + u32_pair(pos + 1, 0), 48 + d0);
+        let pair = u32_pair((48 + d1) | ((48 + d0) << 8), 0);
+        w2 = (w2 << 16) | (w1 >> 48);
+        w1 = (w1 << 16) | (w0 >> 48);
+        w0 = (w0 << 16) | pair;
+        count = count + 2;
     } else if rem > 0 {
-        pos = pos - 1;
-        raw_store8(scratch + u32_pair(pos, 0), 48 + rem);
+        w2 = (w2 << 8) | (w1 >> 56);
+        w1 = (w1 << 8) | (w0 >> 56);
+        w0 = (w0 << 8) | u32_pair(48 + rem, 0);
+        count = count + 1;
     }
-    writer_write_packed(w_slot, scratch + u32_pair(pos, 0), 20u32 - pos)
+    writer_write_reg_bytes(w_ref, w_slot, w0, w1, w2, count)
 }
 
 export fn ds_writer_write_dec_i64(w_ref: U64, value: I64) -> I32 {
@@ -955,17 +1018,20 @@ export fn ds_writer_write_hex_u64(w_ref: U64, value: U64, upper: Bool) -> I32 {
     let w_slot = borrowed_slot(w_ref);
     stream_validate(w_slot, stream_writer_magic());
     if value == 0 { return ds_writer_write_byte(w_ref, 48); }
-    let scratch = checked_context() + 96;
     let alpha = if upper { 55u32 } else { 87u32 };
+    var w0 = 0u64;
+    var w1 = 0u64;
+    var count = 0u32;
     var v = value;
-    var pos = 16u32;
     while v > 0 {
-        pos = pos - 1;
         let d = u32_low(v & 15u64);
-        raw_store8(scratch + u32_pair(pos, 0), if d < 10 { 48 + d } else { alpha + d });
+        let ch = if d < 10 { 48u32 + d } else { alpha + d };
+        w1 = (w1 << 8) | (w0 >> 56);
+        w0 = (w0 << 8) | u32_pair(ch, 0);
+        count = count + 1;
         v = v >> 4;
     }
-    writer_write_packed(w_slot, scratch + u32_pair(pos, 0), 16 - pos)
+    writer_write_reg_bytes(w_ref, w_slot, w0, w1, 0u64, count)
 }
 
 export fn ds_writer_copy_bytes(w_ref: U64, out_ref: U64) -> U32 {

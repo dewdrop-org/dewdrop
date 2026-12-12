@@ -347,6 +347,47 @@ export fn bump(addr: U64) -> U32 {
     assert b"  raw.hardware_trap\n" in ir
 
 
+def check_audit34_simd_packed_rebrand(compiler: Path, work: Path):
+    """Audit #34: packed_mem_op (582..594), SIMD 522..527 / 576..581, and OP_REBRAND."""
+    src = work / "audit34.dew"
+    src.write_text(
+        """
+enum UserId { Id(U32) }
+
+pub fn simd_shifts(a: U32, b: U32) -> U32 {
+    let va = simd_u32x4(a, b, a, b)
+    let s1 = black_box(simd_shl(va, 2))
+    let s2 = black_box(simd_shr(s1, 1))
+    let s3 = black_box(simd_rotl(s2, 3))
+    let m = black_box(simd_andnot(s3, va))
+    simd_extract(m, 0)
+}
+
+fn packed_rw(buf: Ref<Array<U64>>, idx: U32, v: U32) -> U32 {
+    packed_set_u32(buf, idx, v);
+    packed_get_u32(buf, idx)
+}
+
+pub fn run_packed(idx: U32, v: U32) -> U32 {
+    let buf: Array<U64> = [0u64, 0u64, 0u64, 0u64];
+    packed_rw(&buf, idx, v)
+}
+
+pub fn rebrand_id(x: U32) -> U32 {
+    let u = black_box(UserId::Id(x));
+    match u { UserId::Id(n) => n }
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+    ir = run_cmd([str(compiler), "-Dtarget=x86_64", "--dump-ir", str(src)]).stdout
+    check_ir_invariants(ir, expected_hash=fnv1a64(src.read_bytes()), expected_stage="pre-lowering")
+    assert b"f16x8.extract_lane 16" not in ir and b"f16x8.extract_lane 17" not in ir and b"f16x8.extract_lane 18" not in ir, ir.decode()
+    assert b" = u32x4.shl " in ir and b" = u32x4.shr " in ir and b" = u32x4.rotl " in ir, ir.decode()
+    assert b" = u32x4.andnot " in ir, ir.decode()
+    assert b"  packed.store_u32 " in ir and b" = packed.load_u32 " in ir, ir.decode()
+
+
 def check_self_host(compiler: Path):
     sources = [str(ROOT / "self_host" / name) for name in (ROOT / "self_host" / "sources.txt").read_text().splitlines() if name]
     for flags, stage, expect_guards in (
@@ -367,6 +408,7 @@ def main():
         work = Path(tmp)
         check_core_features(compiler, work)
         check_freestanding(compiler, work)
+        check_audit34_simd_packed_rebrand(compiler, work)
     check_self_host(compiler)
     print("IR disassembler checks passed (features, guards, freestanding, CLI, and full self-host).")
 
