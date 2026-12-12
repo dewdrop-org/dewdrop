@@ -1556,6 +1556,69 @@ async function testTypeNamespacedFunctionsLsp() {
   }
 }
 
+async function testWave3cLspRegressions() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dew-lsp-wave3c-'));
+  try {
+    // Bug #46: unterminated /* comment at EOF must not leak final byte as live syntax.
+    const cmtPath = path.join(tmpDir, 'unterminated.dew');
+    const cmtSrc = 'pub fn f() -> U32 {\n    1u32\n}\n/* unterminated\n}';
+    fs.writeFileSync(cmtPath, cmtSrc);
+
+    // Bug #66: cross-file dot-method CodeLens when receiver factory lives in a sibling
+    // file that never mentions the method name.
+    const typesPath = path.join(tmpDir, 'types.dew');
+    const methodsPath = path.join(tmpDir, 'methods.dew');
+    const callerPath = path.join(tmpDir, 'caller.dew');
+    const typesSrc = 'pub struct Boxed {\n    val: U32\n}\npub fn make_boxed() -> Boxed {\n    Boxed::{ val: 7u32 }\n}\n';
+    const methodsSrc = 'pub fn Boxed::read_val(b: Boxed) -> U32 {\n    b.val\n}\n';
+    const callerSrc = 'pub fn main() -> U32 {\n    let b = make_boxed();\n    b.read_val()\n}\n';
+    fs.writeFileSync(typesPath, typesSrc);
+    fs.writeFileSync(methodsPath, methodsSrc);
+    fs.writeFileSync(callerPath, callerSrc);
+
+    const child = spawn(process.execPath, [SERVER_PATH], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const client = new LspTestClient(child);
+    try {
+      await client.request('initialize', {
+        processId: null,
+        rootUri: pathToFileURL(tmpDir).toString(),
+        capabilities: {},
+      });
+      client.notify('initialized', {});
+
+      const cmtUri = pathToFileURL(cmtPath).toString();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: cmtUri, languageId: 'dew', version: 1, text: cmtSrc },
+      });
+      const folds = await client.request('textDocument/foldingRange', {
+        textDocument: { uri: cmtUri },
+      });
+      assert.ok(Array.isArray(folds) && folds.some((r) => r.startLine === 3 && r.endLine === 4),
+        `expected comment fold across lines 3..4, got ${JSON.stringify(folds)}`);
+
+      const methodsUri = pathToFileURL(methodsPath).toString();
+      client.notify('textDocument/didOpen', {
+        textDocument: { uri: methodsUri, languageId: 'dew', version: 1, text: methodsSrc },
+      });
+      const lenses = await client.request('textDocument/codeLens', {
+        textDocument: { uri: methodsUri },
+      });
+      const refLens = lenses.find((l) => l.command && l.command.title && l.command.title.includes('reference'));
+      assert.ok(refLens && refLens.command.title === '1 reference',
+        `expected 1 reference CodeLens for Boxed::read_val, got ${JSON.stringify(lenses)}`);
+
+      await client.request('shutdown');
+      client.notify('exit');
+    } finally {
+      child.kill();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   assert.ok(fs.existsSync(MODULE_PATH), `Missing ${MODULE_PATH}; run python3 scripts/build_language_service.py first.`);
   await testDirectWasmModule();
@@ -1566,6 +1629,7 @@ async function main() {
   await testStdlibAutoResolutionLsp();
   await testGeneralArraysAndMultiArrayStructs();
   await testTypeNamespacedFunctionsLsp();
+  await testWave3cLspRegressions();
   console.log('DEW LANGUAGE SERVICE TESTS PASSED');
 }
 

@@ -202,10 +202,98 @@ def main(argv: list[str]) -> int:
             objs[arch] = (kind, check_target(args.compiler, args.dewdis, work, arch, multi_path, nolit_path))
         check_rodata_static(args.compiler, args.dewdis, work)
         check_corrupt_elf64_no_trap(args.dewdis, work)
+        check_wave3c_disasm_regressions(args.dewdis, work)
         check_wasm_parity(args.dewdis, args.wasm_mjs, objs)
 
     print("check_dewdis: x86_64, aarch64, riscv64 literal-pool + .rodata + wasm parity PASSED")
     return 0
+
+
+def _build_minimal_elf64(machine: int, text: bytes) -> bytes:
+    import struct
+    shstr = b"\x00.text\x00.shstrtab\x00"
+    text_off = 64
+    shstr_off = text_off + len(text)
+    shoff = (shstr_off + len(shstr) + 7) & ~7
+    pad = b"\x00" * (shoff - (shstr_off + len(shstr)))
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        1, machine, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 3, 2,
+    )
+    sh_null = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    sh_text = struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, text_off, len(text), 0, 0, 4, 0)
+    sh_shstr = struct.pack("<IIQQQQIIQQ", 7, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
+    return ehdr + text + shstr + pad + sh_null + sh_text + sh_shstr
+
+
+def check_wave3c_disasm_regressions(dewdis: Path, work: Path) -> None:
+    import struct
+
+    # Bug #47: RISC-V Zbb andn, orn, xnor (funct7=0x20)
+    rv_words = struct.pack("<III", 0x40C5F533, 0x40C5E533, 0x40C5C533)
+    rv_obj = work / "rv_zbb.o"
+    rv_obj.write_bytes(_build_minimal_elf64(243, rv_words))
+    rv_out = run([str(dewdis), str(rv_obj)]).stdout.decode("utf-8")
+    assert "andn a0, a1, a2" in rv_out, f"missing Zbb andn:\n{rv_out}"
+    assert "orn a0, a1, a2" in rv_out, f"missing Zbb orn:\n{rv_out}"
+    assert "xnor a0, a1, a2" in rv_out, f"missing Zbb xnor:\n{rv_out}"
+
+    # Bug #48: Truncated x86-64 ALU eax, imm32 (0x05 + 2 bytes) must not fall through to ModRM
+    x86_obj = work / "x86_trunc_alu.o"
+    x86_obj.write_bytes(_build_minimal_elf64(62, bytes([0x05, 0xC0, 0x11])))
+    x86_out = run([str(dewdis), str(x86_obj)]).stdout.decode("utf-8")
+    assert "add eax," not in x86_out and "add eax, eax" not in x86_out, f"truncated 0x05 fell through:\n{x86_out}"
+    assert ".byte 0x5" in x86_out, f"expected .byte 0x5 fallback:\n{x86_out}"
+
+    # Bug #49 & #50: Wasm table+tag imports before func import + Wasm 2.0 select t*, table.get/set, ref.*
+    def sec(sid: int, payload: bytes) -> bytes:
+        return bytes([sid, len(payload)]) + payload
+
+    type_sec = sec(1, bytes([
+        2,
+        0x60, 0, 0,               # type 0: () -> ()
+        0x60, 0, 1, 0x7F,         # type 1: () -> i32
+    ]))
+    imp_payload = bytes([
+        3,
+        1, ord("m"), 1, ord("t"), 1, 0x70, 1, 1, 4,  # table 1 4 funcref
+        1, ord("m"), 1, ord("e"), 4, 0, 0,           # tag (type 0)
+        1, ord("m"), 1, ord("f"), 0, 0,              # func (;0;) (type 0)
+    ])
+    import_sec = sec(2, imp_payload)
+    func_sec = sec(3, bytes([1, 1]))
+    body = bytes([
+        0,                  # 0 locals
+        0x41, 1,            # i32.const 1
+        0x41, 2,            # i32.const 2
+        0x41, 1,            # i32.const 1
+        0x1C, 1, 0x7F,      # select (result i32)
+        0x1A,               # drop
+        0x41, 0,            # i32.const 0
+        0x25, 0,            # table.get 0
+        0x1A,               # drop
+        0x41, 0,            # i32.const 0
+        0xD0, 0x70,         # ref.null func
+        0x26, 0,            # table.set 0
+        0xD2, 0,            # ref.func 0
+        0xD1,               # ref.is_null
+        0x1A,               # drop
+        0x41, 42,           # i32.const 42
+        0x0B,               # end
+    ])
+    code_sec = sec(10, bytes([1, len(body)]) + body)
+    wasm_path = work / "wasm20.wasm"
+    wasm_path.write_bytes(b"\x00asm\x01\x00\x00\x00" + type_sec + import_sec + func_sec + code_sec)
+    wat_out = run([str(dewdis), str(wasm_path)]).stdout.decode("utf-8")
+    assert '(import "m" "t" (table 1 4 funcref))' in wat_out, f"missing table import:\n{wat_out}"
+    assert '(import "m" "e" (tag (type 0)))' in wat_out, f"missing tag import:\n{wat_out}"
+    assert '(import "m" "f" (func (;0;) (type 0)))' in wat_out, f"missing func import after table/tag:\n{wat_out}"
+    assert "(func (;1;) (type 1)" in wat_out, f"defined func index shifted:\n{wat_out}"
+    assert "select (result i32)" in wat_out, f"missing typed select:\n{wat_out}"
+    assert "table.get 0" in wat_out and "table.set 0" in wat_out, f"missing table.get/set:\n{wat_out}"
+    assert "ref.null func" in wat_out and "ref.func 0" in wat_out and "ref.is_null" in wat_out, f"missing ref ops:\n{wat_out}"
+    assert "i32.const 42" in wat_out and "unknown opcode" not in wat_out, f"stream desynced:\n{wat_out}"
 
 
 if __name__ == "__main__":
