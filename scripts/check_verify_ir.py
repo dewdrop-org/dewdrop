@@ -713,6 +713,64 @@ def check_loop_version_soundness(compiler: Path, work: Path):
     print("  [ok] loop versioning soundness (OP_CALL_INDIRECT & guard ops) check passed", flush=True)
 
 
+def check_phi_zext_dirty_upper32(compiler: Path, work: Path):
+    """Audit #17: x86-64 must not elide 32-to-64 zero-extension on OP_PHI/OP_MUTABLE_PHI receiving dirty upper 32 bits."""
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc or sys.platform != "linux":
+        print("  [skip] phi zext dirty-upper-32 check skipped (requires Linux host cc)", flush=True)
+        return
+    src = work / "phi_zext_dirty.dew"
+    src.write_text(
+        "freestanding;\n"
+        "export fn extend_if_call(start: U32, flag: Bool, base: U64, cb: fn(U32) -> U32) -> U64 {\n"
+        "    var acc = start;\n"
+        "    if flag {\n"
+        "        acc = cb(1u32);\n"
+        "    }\n"
+        "    base + u64_from_u32(acc)\n"
+        "}\n"
+        "export fn extend_loop_call(start: U32, n: U32, base: U64, cb: fn(U32) -> U32) -> U64 {\n"
+        "    var acc = start;\n"
+        "    var i = 0u32;\n"
+        "    while i < n {\n"
+        "        acc = cb(i);\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    base + u64_from_u32(acc)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    obj = work / "phi_zext_dirty.o"
+    res = run_cmd([str(compiler), "--target", "x86_64", "--opt=release", str(src)], timeout=30)
+    if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(f"phi_zext_dirty compile failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    obj.write_bytes(res.stdout)
+    c_src = work / "phi_zext_caller.c"
+    c_src.write_text(
+        "#include <stdint.h>\n"
+        "uint64_t dirty_cb(uint32_t x) { return 0xdeadbeef00000000ULL | (x + 4u); }\n"
+        "extern uint64_t extend_if_call(uint64_t start, uint64_t flag, uint64_t base, void *cb);\n"
+        "extern uint64_t extend_loop_call(uint64_t start, uint64_t n, uint64_t base, void *cb);\n"
+        "int main(void) {\n"
+        "    uint64_t dirty = 0xcafebabe00000005ULL;\n"
+        "    if (extend_if_call(dirty, 1, 100, (void *)dirty_cb) != 105ULL) return 1;\n"
+        "    if (extend_if_call(dirty, 0, 100, (void *)dirty_cb) != 105ULL) return 2;\n"
+        "    if (extend_loop_call(dirty, 1, 100, (void *)dirty_cb) != 104ULL) return 3;\n"
+        "    if (extend_loop_call(dirty, 0, 100, (void *)dirty_cb) != 105ULL) return 4;\n"
+        "    return 0;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    exe = work / "phi_zext_run"
+    link = run_cmd([cc, "-O2", str(c_src), str(obj), "-o", str(exe)], timeout=30)
+    if link.returncode != 0:
+        raise AssertionError(f"phi_zext_dirty C link failed: rc={link.returncode}\n{link.stderr.decode('utf-8', 'replace')}")
+    run = run_cmd([str(exe)], timeout=15)
+    if run.returncode != 0:
+        raise AssertionError(f"phi_zext_dirty runtime check failed: rc={run.returncode}")
+    print("  [ok] x86-64 OP_PHI/OP_MUTABLE_PHI dirty upper-32 zero-extension check passed", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -731,6 +789,7 @@ def main() -> int:
         check_capacity_overflows(compiler, work)
         check_indirect_call_no_hoist(compiler, work)
         check_loop_version_soundness(compiler, work)
+        check_phi_zext_dirty_upper32(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0
