@@ -18,6 +18,7 @@ Exercises:
 """
 
 import argparse
+import shutil
 import os
 from pathlib import Path
 import platform
@@ -595,6 +596,57 @@ def check_capacity_overflows(compiler: Path, work: Path):
     print("  [ok] 5 loud capacity-overflow diagnostics + private_argument_record growth check passed", flush=True)
 
 
+def check_indirect_call_no_hoist(compiler: Path, work: Path):
+    """Audit #4: wrapper functions containing OP_CALL_INDIRECT must not be treated as non-resizing."""
+    objdump = shutil.which("objdump") or shutil.which("llvm-objdump")
+    if not objdump:
+        return
+    src = work / "indirect_no_hoist.dew"
+    src.write_text(
+        "fn noop_cb(x: U32) -> U32 { x + 1u32 }\n"
+        "fn invoke_cb(a: Ref<Array<U32>>, cb: fn(U32) -> U32, x: U32) -> U32 {\n"
+        "    let _ = a;\n"
+        "    cb(x)\n"
+        "}\n"
+        "fn sum_across_indirect(a: Ref<Array<U32>>, cb: fn(U32) -> U32, n: U32) -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    var s = 0u32;\n"
+        "    while i < n {\n"
+        "        if i < a.length { s = s + a[i]; }\n"
+        "        let _ = invoke_cb(a, cb, i);\n"
+        "        if i < a.length { s = s + a[i]; }\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    s\n"
+        "}\n"
+        "pub fn main() -> I32 {\n"
+        "    let a: Array<U32> = [10u32, 20u32, 30u32, 40u32];\n"
+        "    let cb: fn(U32) -> U32 = noop_cb;\n"
+        "    if sum_across_indirect(&a, black_box(cb), black_box(4u32)) == 200u32 { 0 } else { 1 }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    obj = work / "indirect_no_hoist.o"
+    res = run_cmd([str(compiler), "--target", "x86_64", "--opt=release", str(src)], timeout=30)
+    if res.returncode != 0 or not res.stdout.startswith(b"\x7fELF"):
+        raise AssertionError(f"indirect_no_hoist compile failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    obj.write_bytes(res.stdout)
+    dis = subprocess.check_output((objdump, "-d", str(obj)), text=True, timeout=30)
+    marker = "<dw_sum_across_indirect>:"
+    start = dis.find(marker)
+    if start < 0:
+        raise AssertionError(f"missing {marker} in disassembly")
+    end = dis.find("\n\n", start)
+    fn_dis = dis[start:] if end < 0 else dis[start:end]
+    call_idx = fn_dis.find("<dw_invoke_cb>")
+    if call_idx < 0:
+        raise AssertionError(f"missing call to dw_invoke_cb:\n{fn_dis}")
+    after_call = fn_dis[call_idx:]
+    if "0x10(" not in after_call:
+        raise AssertionError(f"array data pointer was hoisted across OP_CALL_INDIRECT wrapper:\n{fn_dis}")
+    print("  [ok] OP_CALL_INDIRECT wrapper non-resizing / slot-reload check passed", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -611,6 +663,7 @@ def main() -> int:
         check_synthetic_unit_tests(compiler, work)
         check_e2e_pr95_fault_injection(compiler, work)
         check_capacity_overflows(compiler, work)
+        check_indirect_call_no_hoist(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0
