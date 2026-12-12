@@ -11125,6 +11125,43 @@ fn x86_soa_emit_nodes(code: Words, nodes: Words, n_reg: Words, start_n: U32, end
     }
 }
 
+// Validate a condition branch terminator: either a direct `OP_BRANCH` testing `expected_cmp`,
+// or an `OP_EDGE` forwarding `expected_cmp` into a clean single-phi `TY_BOOL` join block `jb..br`.
+fn x86_soa_resolve_cond_branch(tape: Words, term: U32, expected_cmp: U32, limit_blk: U32) -> U32 {
+    if term == 0 || expected_cmp == 0 { return 0; }
+    if tape[term] == OP_BRANCH {
+        return if unalias(tape, tape[term + 1]) == expected_cmp { term } else { 0u32 };
+    }
+    if tape[term] != OP_EDGE { return 0; }
+    let jb = tape[term + 2];
+    if jb <= term || jb >= limit_blk || tape[jb] != OP_BLOCK { return 0; }
+    var phi_row = 0u32;
+    var mv = tape[term + 3];
+    while mv != 0 {
+        if live_move(tape, mv) {
+            let d = tape[mv + 6];
+            let s = unalias(tape, tape[mv + 1]);
+            if phi_row == 0 && tape[d] == OP_PHI && tape[d + 2] == jb && tape[d + 6] == TY_BOOL && s == expected_cmp {
+                phi_row = d;
+            } else {
+                return 0;
+            }
+        }
+        mv = tape[mv + 2];
+    }
+    if phi_row == 0 { return 0; }
+    var jr = jb + VEC_TAPE_STRIDE;
+    while jr < limit_blk {
+        let jop = tape[jr];
+        if jop == OP_BRANCH {
+            return if unalias(tape, tape[jr + 1]) == phi_row { jr } else { 0u32 };
+        }
+        if jr != phi_row && !x86_vec_meta(jop) { return 0; }
+        jr = jr + VEC_TAPE_STRIDE;
+    }
+    0
+}
+
 // General 4-wide AVX2 F64 SoA Predicated Argmin Loop:
 // `while i < n { if dag1(a[i]) > thresh { t = dag2(...); if t > eps && t < best_t { best_t = t; best_i = i; } } }`
 fn x86_try_vec_f64_pred_argmin(code: Words, tape: Words, hdr: U32, probes: Words, actions: Words, tidx: Words) -> Bool {
@@ -11231,23 +11268,16 @@ fn x86_try_vec_f64_pred_argmin(code: Words, tape: Words, hdr: U32, probes: Words
     let chk_lt_blk = tape[br2 + 2];
     if chk_lt_blk <= br2 || chk_lt_blk >= merge_blk || tape[chk_lt_blk] != OP_BLOCK { return false; }
     var cmp3 = 0u32;
-    var br3 = 0u32;
+    var term3 = 0u32;
     var r = chk_lt_blk + VEC_TAPE_STRIDE;
     while r < merge_blk {
         let op = tape[r];
-        if op == OP_BRANCH { br3 = r; break; }
-        if op == OP_EDGE {
-            let jb = tape[r + 2];
-            if jb <= r || jb >= merge_blk || tape[jb] != OP_BLOCK { return false; }
-            var jr = jb + VEC_TAPE_STRIDE;
-            while jr < merge_blk && tape[jr] != OP_BRANCH { jr = jr + VEC_TAPE_STRIDE; }
-            if jr < merge_blk { br3 = jr; }
-            break;
-        }
+        if op == OP_BRANCH || op == OP_EDGE { term3 = r; break; }
         if op == OP_F64_LT && cmp3 == 0 { cmp3 = r; }
         else if !x86_vec_meta(op) { return false; }
         r = r + VEC_TAPE_STRIDE;
     }
+    let br3 = x86_soa_resolve_cond_branch(tape, term3, cmp3, merge_blk);
     if cmp3 == 0 || br3 == 0 { return false; }
     if unalias(tape, tape[cmp3 + 1]) != cand_row || unalias(tape, tape[cmp3 + 2]) != best_t { return false; }
 
@@ -11578,19 +11608,8 @@ fn x86_try_vec_f64_pred_any_skip(code: Words, tape: Words, hdr: U32, probes: Wor
     meta[0] = hit_blk; meta[4] = 0; meta[5] = 0;
     if !x86_soa_parse_region(tape, probes, actions, &meta, &nodes, false) { return false; }
     let cmp2 = meta[4];
-    var br2 = meta[5];
+    let br2 = x86_soa_resolve_cond_branch(tape, meta[5], cmp2, cont_blk);
     if cmp2 == 0 || br2 == 0 { return false; }
-    if tape[br2] == OP_EDGE {
-        let jb = tape[br2 + 2];
-        if jb <= br2 || jb >= cont_blk || tape[jb] != OP_BLOCK { return false; }
-        var jr = jb + VEC_TAPE_STRIDE;
-        br2 = 0;
-        while jr < cont_blk {
-            if tape[jr] == OP_BRANCH { br2 = jr; break; }
-            jr = jr + VEC_TAPE_STRIDE;
-        }
-        if br2 == 0 { return false; }
-    }
     if tape[cmp2] != OP_F64_GT && tape[cmp2] != OP_F64_GE { return false; }
     let cand_row = unalias(tape, tape[cmp2 + 1]);
     let eps_row = unalias(tape, tape[cmp2 + 2]);
@@ -11607,6 +11626,16 @@ fn x86_try_vec_f64_pred_any_skip(code: Words, tape: Words, hdr: U32, probes: Wor
     }
     // Verify false arm of `br1` reaches `cont_blk` without side effects.
     if !x86_u32_filter_reaches_skip(tape, tape[br1 + 6], cont_blk, lb, cmp1) { return false; }
+    // Verify `cont_blk..lb` has no side effects or extra computations beyond `i += 1`.
+    var cr = cont_blk + VEC_TAPE_STRIDE;
+    while cr < lb {
+        let cop = tape[cr];
+        if cop != OP_PHI && cop != OP_MUTABLE_PHI && cop != OP_I32_ADD && !x86_vec_meta(cop) {
+            return false;
+        }
+        if cop == OP_I32_ADD && cr != i_upd { return false; }
+        cr = cr + VEC_TAPE_STRIDE;
+    }
 
     let n_reg: Array<U32> = [];
     if !x86_soa_alloc_regs(&nodes, 6, disc_idx, cand_idx, &n_reg) { return false; }
