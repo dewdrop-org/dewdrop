@@ -62,10 +62,8 @@ Alongside the human-readable guides above, this repository maintains normative t
 | --- | --- |
 | [Dew Language Specification](dew-syntax.md) | Normative grammar, type system, memory model, ABI rules, limits, and front-end discrepancies. |
 | [Self-Host Compiler Notes](self-host.md) | Self-hosted compiler build, release stripping, coverage summary, and fixed-point verification. |
-| [Runtime Platform Contract](runtime-platform.md) | Native OS services, scoped task executor contract, and native/Wasm command linking. |
-| [Freestanding Runtime Foundation](runtime-foundation.md) | `freestanding;` unit rules, `dew.raw` / `dew.platform` / `dew.address`, atomics, and OS syscall tables. |
-| [Production Runtime Migration](runtime-migration.md) | Target support & verification matrix, clean no-Zig build steps, and performance measurements. |
-| [Runtime Dependency Inventory](runtime-inventory.md) | Inventory of checked runtime primitives and platform contracts. |
+| [Runtime Specification & Platform Contract](runtime.md) | `freestanding;` ABI, `dew.raw`/`dew.platform`/`dew.address`, atomics, OS syscall tables, scoped task executor, linking, component inventory, target support matrix, and performance measurements. |
+| [Tape Optimization TODO](tape-optimization-todo.md) | Active SSA-tape scaling blockers and high-impact benchmark passes (with parked ideas and completed audit history in [archive/tape-ideas.md](archive/tape-ideas.md)). |
 | [Binary Encoders](encoders.md) | Machine-code and Wasm encoder APIs, opcode catalogs, and regeneration instructions. |
 | [Lean proofs](../proofs/README.md) | Which source programs, emitted artifacts, analyzer transformations and runtime operations have machine-checked guarantees, and how to run the checks. |
 | [Retained-Tape Scaling](retained-tape-scaling.md) | Wall-time and peak-RSS scaling benchmarks (up to 16,384 routines) and 40-file self-build timings. |
