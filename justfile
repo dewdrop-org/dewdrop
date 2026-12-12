@@ -650,10 +650,14 @@ check-ir-dump *args: dew
 check-verify-ir: self-host
     {{ quote(PYTHON) }} scripts/check_verify_ir.py --compiler {{ quote(SELF_HOST_EXE) }}
 
+# Verify cross-backend isolation boundaries in self_host/.
+check-backend-isolation:
+    {{ quote(PYTHON) }} scripts/check_backend_isolation.py
+
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
 # check-stdlib-modules, check-native-ffi, check-ir-dump) in separate `just` calls.
-pre-pr: self-host check-stdlib-manifest
+pre-pr: self-host check-stdlib-manifest check-backend-isolation
     {{ quote(just_executable()) }} check
     {{ quote(just_executable()) }} check-diagnostics
     {{ quote(just_executable()) }} check-verify-ir
