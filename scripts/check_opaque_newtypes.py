@@ -187,11 +187,14 @@ pub fn main() -> U32 {
         expect_ok=False,
     )
 
-    # 5. `opaque` is rejected on non-ADTs.
+    # 5. `opaque` is rejected on non-ADTs, and `static` scalar initializers cannot forge
+    #    thin newtype enums or violate `#non_zero` invariants (Audit #9).
     for kw, decl in [
         ("fn", "opaque fn f() -> U32 { 0u32 }\n"),
         ("type", "opaque type Alias = U32\n"),
         ("const", "opaque const X: U32 = 1u32\n"),
+        ("static_nonzero", "#non_zero\nopaque enum NonZeroId { Id(U32) }\nstatic ZERO: NonZeroId = 0u32\npub fn main() -> U32 { 0u32 }\n"),
+        ("static_newtype", "opaque enum WrapId { Id(U32) }\nstatic FAKE: WrapId = 42u32\npub fn main() -> U32 { 0u32 }\n"),
     ]:
         bad_decl = mod_dir / f"bad_opaque_{kw}.dew"
         bad_decl.write_text(decl, encoding="utf-8")
