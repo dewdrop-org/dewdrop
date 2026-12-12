@@ -109,6 +109,18 @@ def tls_server(work: Path):
                                     b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
                                     b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal"
                                 )
+                            elif b"GET /redir-query" in data:
+                                resp = (
+                                    b"HTTP/1.1 302 Found\r\n"
+                                    + f"Location: https://localhost:{port}?q=1#frag\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+                                )
+                            elif data == b"GET /?q=1 HTTP/1.1\r\n":
+                                body = b"query-ok"
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                                    + body
+                                )
                             elif b"GET /hello" in data:
                                 body = b"hello-over-tls"
                                 resp = (
