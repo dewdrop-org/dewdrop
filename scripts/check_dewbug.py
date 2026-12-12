@@ -1009,6 +1009,65 @@ def main():
             subprocess.run((dwarfdump, "--verify", str(dwarf_o)), check=True, capture_output=True, timeout=30)
         print("  [ok] dewbug release BUILD-04 code identity and DWARF 5 verification passed")
 
+        # 7. Audit #30: Windows CodeView emitter must encode constant-folded and register-allocated
+        # optimized variables via S_CONSTANT / S_DEFRANGE_REGISTER / IsOptimizedOut (never bogus [frame+bias]).
+        from codeview import CodeView, S_CONSTANT, S_DEFRANGE_REGISTER, S_DEFRANGE_REGISTER_REL, cv_numeric
+        from dwarf_elf import Binding, DebugRecords, Function, Scope, Source, object_debug_model
+        from link_native import assembly_bytes, object_sections, translated_assembly
+        assert cv_numeric(42, 7, 4) == b"\x2a\x00"
+        assert cv_numeric(-5, 5, 4) == b"\x00\x80\xfb"
+        assert cv_numeric(0x10000, 7, 4) == b"\x04\x80\x00\x00\x01\x00"
+        const_fn = Function(
+            "const_fn", "const_fn", 0, 1, 0, 16, [],
+            Scope(0, 16, [Binding("k", "U32", 4, 7, 0, 1, 0, 16, 0, constant=42)]),
+            [],
+        )
+        const_asm = "\n".join(CodeView([Source("c.dew")], [const_fn], 62, assembly_bytes).assembly({"const_fn"}))
+        assert f".short {S_CONSTANT}" in const_asm and f".short {S_DEFRANGE_REGISTER_REL}" not in const_asm, const_asm
+        clang = shutil.which("clang")
+        lld = shutil.which("lld")
+        pdbutil = shutil.which("llvm-pdbutil")
+        for arch, mach, triple, lld_mach in (
+            ("x86_64", 62, "x86_64-pc-windows-msvc", "x64"),
+            ("aarch64", 183, "aarch64-pc-windows-msvc", "arm64"),
+        ):
+            opt_win_o = work / f"opt_win_{arch}.o"
+            compile_dew(
+                args.compiler, arch,
+                ["-Dos=windows", "--opt=release", "--debug-info=full"],
+                [str(ROOT / "fixtures/debug/native/optimized.dew")],
+                opt_win_o,
+            )
+            raw_obj = opt_win_o.read_bytes()
+            parts = object_sections(raw_obj, mach)
+            d_elf = DebugElf(raw_obj)
+            d_recs = DebugRecords(parts[".dew.debug"][1])
+            d_srcs, d_fns, _ = object_debug_model(d_elf, d_recs)
+            writer = CodeView(d_srcs, d_fns, mach, assembly_bytes)
+            cv_text = "\n".join(writer.assembly({fn.linkage for fn in d_fns}))
+            assert f".short {S_CONSTANT}" in cv_text, f"[{arch}] missing S_CONSTANT in CodeView"
+            assert f".short {S_DEFRANGE_REGISTER}" in cv_text, f"[{arch}] missing S_DEFRANGE_REGISTER in CodeView"
+            assert f".short {S_DEFRANGE_REGISTER_REL}" not in cv_text, (
+                f"[{arch}] unexpected bogus S_DEFRANGE_REGISTER_REL for optimized variables"
+            )
+            if clang and lld and pdbutil:
+                s_path = work / f"opt_win_{arch}.s"
+                obj_path = work / f"opt_win_{arch}.obj"
+                exe_path = work / f"opt_win_{arch}.exe"
+                pdb_path = work / f"opt_win_{arch}.pdb"
+                s_path.write_text("\n".join(translated_assembly(raw_obj, mach, "windows")) + "\n", encoding="utf-8")
+                subprocess.run((clang, f"--target={triple}", "-c", str(s_path), "-o", str(obj_path)),
+                               check=True, capture_output=True, timeout=30)
+                subprocess.run((lld, "-flavor", "link", f"/machine:{lld_mach}", "/subsystem:console",
+                                "/entry:dw_main", "/force:unresolved", "/debug",
+                                f"/pdb:{pdb_path}", f"/out:{exe_path}", str(obj_path)),
+                               check=True, capture_output=True, timeout=30)
+                dump = subprocess.check_output((pdbutil, "dump", "-symbols", str(pdb_path)), text=True, timeout=30)
+                assert "S_CONSTANT" in dump and "`folded`" in dump and "value = 42" in dump, dump
+                assert "S_DEFRANGE_REGISTER" in dump and "`x`" in dump, dump
+                assert "S_DEFRANGE_REGISTER_REL" not in dump, dump
+        print("  [ok] Windows CodeView optimized constant/register location checks passed (x86_64 + aarch64)")
+
     print("100% self-hosted dewbug verification PASSED.")
 
 

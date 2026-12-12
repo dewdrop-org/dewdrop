@@ -9,11 +9,13 @@ from dwarf_elf import Line, scope_ranges
 
 S_END = 0x0006
 S_BLOCK32 = 0x1103
+S_CONSTANT = 0x1107
 S_GPROC32_ID = 0x1147
 S_LPROC32_ID = 0x1146
 S_PROC_ID_END = 0x114F
 S_COMPILE3 = 0x113C
 S_LOCAL = 0x113E
+S_DEFRANGE_REGISTER = 0x1141
 S_DEFRANGE_REGISTER_REL = 0x1145
 DEBUG_S_SYMBOLS = 0xF1
 DEBUG_S_LINES = 0xF2
@@ -37,6 +39,65 @@ SCALARS = {
 }
 # Machine type, CodeView frame register, and CFA-to-frame-register bias.
 MACHINES = {62: (0xD0, 334, 0), 183: (0xF6, 79, 16)}
+
+# DWARF register -> CodeView register IDs for x86-64 GP registers (RAX, RDX, RCX, RBX, RSI, RDI, RBP, RSP, R8..R15).
+X64_GP_REGS = {
+    1: (1, 3, 2, 4, 326, 327, 325, 324, 344, 345, 346, 347, 348, 349, 350, 351),
+    2: (9, 11, 10, 12, 15, 16, 14, 13, 352, 353, 354, 355, 356, 357, 358, 359),
+    4: (17, 19, 18, 20, 23, 24, 22, 21, 360, 361, 362, 363, 364, 365, 366, 367),
+    8: (328, 331, 330, 329, 333, 332, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343),
+}
+
+
+def cv_register(machine, dwarf_reg, size):
+    if machine == 62:
+        if 0 <= dwarf_reg < 16:
+            table = X64_GP_REGS.get(size, X64_GP_REGS[8])
+            return table[dwarf_reg]
+        if 17 <= dwarf_reg <= 24:
+            return 154 + (dwarf_reg - 17)  # CV_AMD64_XMM0..XMM7
+        if 25 <= dwarf_reg <= 32:
+            return 252 + (dwarf_reg - 25)  # CV_AMD64_XMM8..XMM15
+        return None
+    if machine == 183:
+        if 0 <= dwarf_reg <= 31:
+            if size <= 4 and dwarf_reg <= 30:
+                return 18 + dwarf_reg  # CV_ARM64_W0..W30
+            return 50 + dwarf_reg      # CV_ARM64_X0..X28, FP(79), LR(80), SP(81)
+        if 64 <= dwarf_reg <= 95:
+            idx = dwarf_reg - 64
+            if size == 2:
+                return 124 + idx  # CV_ARM64_H0..H31
+            if size == 4:
+                return 156 + idx  # CV_ARM64_S0..S31
+            if size == 8:
+                return 188 + idx  # CV_ARM64_D0..D31
+            return 220 + idx      # CV_ARM64_Q0..Q31
+        return None
+    return None
+
+
+def cv_numeric(value, encoding, width):
+    if encoding not in (2, 5, 7) or width not in (1, 2, 4, 8):
+        return None
+    bits = width * 8
+    raw = value & ((1 << bits) - 1)
+    if encoding == 5 and raw >= (1 << (bits - 1)):
+        signed = raw - (1 << bits)
+        if -128 <= signed <= 127:
+            return struct.pack("<Hb", 0x8000, signed)
+        if -32768 <= signed <= 32767:
+            return struct.pack("<Hh", 0x8001, signed)
+        if -(1 << 31) <= signed < (1 << 31):
+            return struct.pack("<Hi", 0x8003, signed)
+        return struct.pack("<Hq", 0x8009, signed)
+    if raw < 0x8000:
+        return struct.pack("<H", raw)
+    if raw <= 0xFFFF:
+        return struct.pack("<HH", 0x8002, raw)
+    if raw <= 0xFFFFFFFF:
+        return struct.pack("<HI", 0x8004, raw)
+    return struct.pack("<HQ", 0x800A, raw)
 
 
 def record_padding(size):
@@ -98,6 +159,7 @@ class CodeView:
     def __init__(self, sources, functions, machine, assembly_bytes):
         self.sources = sources
         self.functions = functions
+        self.machine = machine
         self.cpu, self.frame_register, self.frame_bias = MACHINES[machine]
         self.assembly_bytes = assembly_bytes
         self.types = Types()
@@ -135,6 +197,79 @@ class CodeView:
         yield f".secidx {target}"
 
     def variable(self, binding, first, end):
+        if binding.constant is not None:
+            if not binding.parameter:
+                leaf = cv_numeric(binding.constant, binding.encoding, binding.width)
+                if leaf is not None:
+                    yield from self.record(S_CONSTANT, (
+                        f".long {self.types.binding(binding)}",
+                        *self.assembly_bytes(leaf),
+                        *self.string(binding.name),
+                    ))
+                    return
+            flags = int(binding.parameter) | 0x100
+            yield from self.record(S_LOCAL, (
+                f".long {self.types.binding(binding)}", f".short {flags}", *self.string(binding.name),
+            ))
+            return
+
+        if binding.locations is not None:
+            clipped = []
+            for entry in binding.locations:
+                lo, hi = max(first, entry.first), min(end, entry.end)
+                if lo < hi:
+                    clipped.append((lo, hi, entry.pieces))
+            if (not binding.parameter and clipped and
+                    all(len(pieces) == 1 and pieces[0].kind == 1 for _, _, pieces in clipped)):
+                values = {pieces[0].value for _, _, pieces in clipped}
+                if len(values) == 1:
+                    leaf = cv_numeric(next(iter(values)), binding.encoding, binding.width)
+                    if leaf is not None:
+                        yield from self.record(S_CONSTANT, (
+                            f".long {self.types.binding(binding)}",
+                            *self.assembly_bytes(leaf),
+                            *self.string(binding.name),
+                        ))
+                        return
+            defranges = []
+            for begin, stop, pieces in clipped:
+                if len(pieces) != 1:
+                    continue
+                piece = pieces[0]
+                if piece.kind == 2:
+                    reg = cv_register(self.machine, piece.value, piece.size or binding.width)
+                    if reg is None:
+                        continue
+                    for start in range(begin, stop, 0xFFFC):
+                        defranges.append((S_DEFRANGE_REGISTER, (
+                            f".short {reg}, 0",
+                            *self.address(start), f".short {min(0xFFFC, stop - start)}",
+                        )))
+                elif piece.kind == 3:
+                    for start in range(begin, stop, 0xFFFC):
+                        defranges.append((S_DEFRANGE_REGISTER_REL, (
+                            f".short {self.frame_register}, 0",
+                            f".long {piece.offset + self.frame_bias}",
+                            *self.address(start), f".short {min(0xFFFC, stop - start)}",
+                        )))
+                elif piece.kind == 4:
+                    reg = cv_register(self.machine, piece.value, 8)
+                    if reg is None:
+                        continue
+                    for start in range(begin, stop, 0xFFFC):
+                        defranges.append((S_DEFRANGE_REGISTER_REL, (
+                            f".short {reg}, 0",
+                            f".long {piece.offset}",
+                            *self.address(start), f".short {min(0xFFFC, stop - start)}",
+                        )))
+            flags = int(binding.parameter) | (0 if defranges else 0x100)
+            yield from self.record(S_LOCAL, (
+                f".long {self.types.binding(binding)}", f".short {flags}", *self.string(binding.name),
+            ))
+            for kind, fields in defranges:
+                yield from self.record(kind, fields)
+            return
+
         ranges = binding.ranges if binding.ranges is not None else ((binding.first, binding.end),)
         ranges = [(max(first, a), min(end, b)) for a, b in ranges if a < end and b > first]
         flags = int(binding.parameter) | (0 if ranges else 0x100)
