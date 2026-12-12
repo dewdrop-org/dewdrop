@@ -907,8 +907,14 @@ async function testModernDewAndLsp317() {
       });
       assert.ok(Array.isArray(lenses) && lenses.length >= 5, `Expected >=5 code lenses, got ${JSON.stringify(lenses)}`);
       assert.ok(lenses.some((l) => l.command?.title?.includes('reference')), 'Expected reference count CodeLens');
-      assert.ok(lenses.some((l) => l.command?.title?.includes('Run Test')), 'Expected Run Test CodeLens');
-      assert.ok(lenses.some((l) => l.command?.title?.includes('Run Bench')), 'Expected Run Bench CodeLens');
+      const runTestLens = lenses.find((l) => l.command?.title?.includes('Run Test'));
+      const runBenchLens = lenses.find((l) => l.command?.title?.includes('Run Bench'));
+      assert.ok(runTestLens, 'Expected Run Test CodeLens');
+      assert.ok(runBenchLens, 'Expected Run Bench CodeLens');
+      assert.strictEqual(runTestLens.command.arguments?.[1], 'modern smoke',
+        `Run Test CodeLens must pass unquoted test name, got ${JSON.stringify(runTestLens.command.arguments)}`);
+      assert.strictEqual(runBenchLens.command.arguments?.[1], 'modern bench',
+        `Run Bench CodeLens must pass unquoted bench name, got ${JSON.stringify(runBenchLens.command.arguments)}`);
 
       // Code Action quick-fixes (`E009` comma->semicolon, `E007` insert `-> Unit`)
       const fixPath = path.join(tmpDir, 'fixes.dew');

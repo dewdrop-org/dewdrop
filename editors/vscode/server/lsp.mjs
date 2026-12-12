@@ -1246,6 +1246,34 @@ export function createLanguageService(dew, notify = () => {}) {
     return out;
   }
 
+  function unquoteDewString(raw) {
+    if (raw.length < 2 || raw[0] !== '"' || raw[raw.length - 1] !== '"') return raw;
+    const inner = raw.slice(1, -1);
+    let out = '';
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch === '\\' && i + 1 < inner.length) {
+        const next = inner[++i];
+        if (next === 'n') out += '\n';
+        else if (next === 'r') out += '\r';
+        else if (next === 't') out += '\t';
+        else if (next === '0') out += '\0';
+        else if (next === '\\') out += '\\';
+        else if (next === '"') out += '"';
+        else if (next === "'") out += "'";
+        else if (next === 'x' && i + 2 < inner.length && /^[0-9a-fA-F]{2}$/.test(inner.slice(i + 1, i + 3))) {
+          out += String.fromCharCode(parseInt(inner.slice(i + 1, i + 3), 16));
+          i += 2;
+        } else {
+          out += next;
+        }
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
   function handleCodeLens(params) {
     const proj = assembleProject(params.textDocument.uri);
     const cached = proj.cache.codeLensesByFile.get(proj.targetIndex);
@@ -1262,7 +1290,7 @@ export function createLanguageService(dew, notify = () => {}) {
       const ec = raw[i + 6];
       const count = raw[i + 7];
       if (kind === 6) {
-        const name = sliceBytes(view.sourceBytes, raw[i + 1], raw[i + 2]);
+        const name = unquoteDewString(sliceBytes(view.sourceBytes, raw[i + 1], raw[i + 2]));
         const lineText = sliceBytes(view.sourceBytes, view.fileStarts[proj.targetIndex], raw[i + 1]);
         const isBench = /\bbench\s*$/.test(lineText);
         lenses.push({
