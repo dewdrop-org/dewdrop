@@ -771,6 +771,36 @@ def check_phi_zext_dirty_upper32(compiler: Path, work: Path):
     print("  [ok] x86-64 OP_PHI/OP_MUTABLE_PHI dirty upper-32 zero-extension check passed", flush=True)
 
 
+def check_outer_const_no_orphan_scratch_mark(compiler: Path, work: Path) -> None:
+    """Audit #32: outer-const loop versioning must tombstone loop_mark (OP_SCRATCH_MARK)."""
+    src = work / "outer_const_mark.dew"
+    src.write_text(
+        "pub fn sum_const_idx(a: Ref<Array<U32>>, n: U32) -> U32 {\n"
+        "    var i = 0u32;\n"
+        "    var s = 0u32;\n"
+        "    while i < n {\n"
+        "        s = s + a[0u32] + a[1u32] + a[2u32] + a[3u32] + a[4u32] + a[5u32];\n"
+        "        i = i + 1u32;\n"
+        "    }\n"
+        "    s\n"
+        "}\n"
+        "pub fn main() -> U32 {\n"
+        "    let a: Array<U32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32];\n"
+        "    var n = 100u32;\n"
+        "    if a[0u32] == 99u32 { n = 200u32; }\n"
+        "    sum_const_idx(&a, n)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_cmd([str(compiler), "-Dtarget=x86_64", "--dump-ir", str(src)], timeout=30)
+    if res.returncode != 0:
+        raise AssertionError(f"outer_const_mark --dump-ir failed: rc={res.returncode}\n{res.stderr.decode('utf-8', 'replace')}")
+    ir = res.stdout.decode("utf-8", "replace")
+    if "scratch.mark" in ir and "scratch.restore" not in ir:
+        raise AssertionError(f"outer-const loop versioning leaked an orphaned scratch.mark:\n{ir}")
+    print("  [ok] outer-const loop versioning scratch.mark tombstone check passed", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify --verify-ir SSA verifier and capacity guards.")
     parser.add_argument("--compiler", type=Path, default=ROOT / "build/dewdrop-dew")
@@ -790,6 +820,7 @@ def main() -> int:
         check_indirect_call_no_hoist(compiler, work)
         check_loop_version_soundness(compiler, work)
         check_phi_zext_dirty_upper32(compiler, work)
+        check_outer_const_no_orphan_scratch_mark(compiler, work)
 
     print("All --verify-ir & capacity-guard checks passed.")
     return 0
