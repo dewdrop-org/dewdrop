@@ -271,6 +271,30 @@ def check_cases(compiler, work):
         if res.returncode != 1 or res.stdout or res.stderr != want:
             raise AssertionError(f"{name} mismatch:\ngot:  {res.stderr!r}\nwant: {want!r}")
 
+    # 12. Unsupported SIMD operand/type combinations must be rejected rather than silently miscompiled.
+    invalid_simd_cases = (
+        ("f16_cmpeq.dew", "-Dtarget=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_cmpeq(a, b) }\n"),
+        ("f16_lt.dew", "-Dtarget=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_lt(a, b) }\n"),
+        ("f16_le.dew", "-Dtarget=x86_64", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_le(a, b) }\n"),
+        ("f16_cmpeq_fp16.dew", "-Dtarget=x86_64-fp16", "export fn f(a: F16x8, b: F16x8) -> F16x8 { simd_cmpeq(a, b) }\n"),
+        ("v128_cmpeq.dew", "-Dtarget=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_cmpeq(a, b) }\n"),
+        ("v128_lt.dew", "-Dtarget=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_lt(a, b) }\n"),
+        ("v128_le.dew", "-Dtarget=x86_64", "export fn f(a: V128, b: V128) -> V128 { simd_le(a, b) }\n"),
+        ("v128_movemask.dew", "-Dtarget=x86_64", "export fn f(a: V128) -> U32 { simd_movemask(a) }\n"),
+        ("f32x4_shl.dew", "-Dtarget=x86_64", "export fn f(a: F32x4) -> F32x4 { simd_shl(a, 1) }\n"),
+        ("f64x2_shr.dew", "-Dtarget=x86_64", "export fn f(a: F64x2) -> F64x2 { simd_shr(a, 1) }\n"),
+        ("f64x4_rotl.dew", "-Dtarget=x86_64", "export fn f(a: F64x4) -> F64x4 { simd_rotl(a, 1) }\n"),
+    )
+    for name, target_flag, src in invalid_simd_cases:
+        p = work / name
+        p.write_text(src, encoding="utf-8")
+        res = run_compiler(compiler, target_flag, "-Dos=linux", p)
+        if res.returncode != 1 or res.stdout or not res.stderr:
+            raise AssertionError(
+                f"{name} ({target_flag}) should fail cleanly, got rc={res.returncode}, "
+                f"stdout={len(res.stdout)}B, stderr={res.stderr!r}"
+            )
+
 
 def check_rss(compiler, work):
     if sys.platform != "linux":

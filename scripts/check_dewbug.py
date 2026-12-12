@@ -831,6 +831,42 @@ def main():
                     assert check_fn(dis), f"Windows ABI regression for {triple}:\n{dis}"
                 print("  [ok] dewbug Windows x86-64 & ARM64 CreateProcessW ABI thunk checks passed")
 
+                # Regression check (Audit #6): Windows x86-64 debug leaf prologue/epilogue stack balance.
+                win_leaf_src = work / "win_debug_leaf.dew"
+                win_leaf_src.write_text(
+                    "export fn win_leaf5(a: U64, b: U64, c: U64, d: U64) -> U64 {\n"
+                    "    let x = a + b;\n"
+                    "    let y = c + d;\n"
+                    "    (x * 3u64) ^ (y * 5u64)\n"
+                    "}\n"
+                    "export fn win_leaf2(a: U64, b: U64) -> U64 { a + b }\n",
+                    encoding="utf-8",
+                )
+                for mode_name, extra_flags in (
+                    ("line", ["-Dos=windows", "--debug-info=line"]),
+                    ("release-full", ["-Dos=windows", "--opt=release", "--debug-info=full"]),
+                ):
+                    win_leaf_o = work / f"win_debug_leaf_{mode_name}.o"
+                    compile_dew(args.compiler, "x86_64", extra_flags, [win_leaf_src], win_leaf_o)
+                    dis5 = subprocess.check_output(
+                        (objdump, "-d", "--disassemble-symbols=dw_win_leaf5", str(win_leaf_o)),
+                        text=True, timeout=30,
+                    )
+                    assert "subq\t$0x10, %rsp" in dis5 or "sub\t$0x10,%rsp" in dis5 or "subq\t$16, %rsp" in dis5, (
+                        f"win_leaf5 ({mode_name}) missing expected 0x10 prologue sub:\n{dis5}"
+                    )
+                    assert "addq\t$0x10, %rsp" in dis5 or "add\t$0x10,%rsp" in dis5 or "addq\t$16, %rsp" in dis5, (
+                        f"win_leaf5 ({mode_name}) epilogue RSP mismatch:\n{dis5}"
+                    )
+                    dis2 = subprocess.check_output(
+                        (objdump, "-d", "--disassemble-symbols=dw_win_leaf2", str(win_leaf_o)),
+                        text=True, timeout=30,
+                    )
+                    assert "subq" not in dis2 and "addq" not in dis2 and "sub\t" not in dis2 and "add\t" not in dis2, (
+                        f"win_leaf2 ({mode_name}) unexpectedly adjusted RSP in 0-frame leaf:\n{dis2}"
+                    )
+                print("  [ok] Windows x86-64 debug leaf prologue/epilogue stack balance checks passed")
+
             mac_arm64_dir = work / "dewbug-macos-arm64"
             subprocess.run((sys.executable, str(ROOT / "scripts/build_dewbug.py"),
                             "--compiler", str(args.compiler), "--platform", "macos-aarch64",
