@@ -173,6 +173,10 @@ def add_compiler_options(parser, *, default_compiler=None) -> None:
                         help="add a source file belonging to an external module namespace")
     parser.add_argument("--no-auto-stdlib", action="store_true",
                         help="disable automatic symbol-based stdlib module resolution")
+    parser.add_argument("--verify-ir", action="store_true",
+                        help="run the SSA IR verifier at major pass boundaries")
+    parser.add_argument("--verify-after-each-pass", action="store_true",
+                        help="run the SSA IR verifier after every major mid-end optimization pass")
 
 
 def add_native_link_options(parser, *, include_macos_sdk: bool = True) -> None:
@@ -205,6 +209,10 @@ def build_compiler_flags(args, defines: dict[str, str], *, skip_runtime_define: 
         flags.append(f"-D{name}={value}")
     if getattr(args, "no_optimize", False):
         flags.append("--no-optimize")
+    if getattr(args, "verify_ir", False):
+        flags.append("--verify-ir")
+    if getattr(args, "verify_after_each_pass", False):
+        flags.append("--verify-after-each-pass")
     if getattr(args, "opt", None):
         flags.append(f"--opt={args.opt}")
     debug_info = getattr(args, "debug_info", None)
