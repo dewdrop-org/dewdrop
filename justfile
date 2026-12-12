@@ -654,10 +654,14 @@ check-verify-ir: self-host
 check-backend-isolation:
     {{ quote(PYTHON) }} scripts/check_backend_isolation.py
 
+# Verify IR schema single-source-of-truth and raw-numeric comparison ratchet in self_host/.
+check-ir-schema:
+    {{ quote(PYTHON) }} scripts/check_ir_schema.py
+
 # Run the CI-critical local pre-PR verification gates in one command.
 # Note: invoke variadic `*args` recipes (check, check-foundation, check-checked-runtime,
 # check-stdlib-modules, check-native-ffi, check-ir-dump) in separate `just` calls.
-pre-pr: self-host check-stdlib-manifest check-backend-isolation
+pre-pr: self-host check-stdlib-manifest check-backend-isolation check-ir-schema
     {{ quote(just_executable()) }} check
     {{ quote(just_executable()) }} check-diagnostics
     {{ quote(just_executable()) }} check-verify-ir
