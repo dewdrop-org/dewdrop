@@ -214,8 +214,17 @@ int32_t dd_tls_prov_connect(uint64_t req_addr, uint64_t out_handle_addr) {
         close(fd);
         return -17;
     }
-    ERR_clear_error();
-    if (SSL_connect(ssl) != 1) {
+    int rc = 0;
+    for (;;) {
+        ERR_clear_error();
+        errno = 0;
+        rc = SSL_connect(ssl);
+        if (rc == 1) break;
+        int err = SSL_get_error(ssl, rc);
+        if (err == SSL_ERROR_SYSCALL && errno == EINTR) continue;
+        break;
+    }
+    if (rc != 1) {
         ERR_clear_error();
         SSL_free(ssl);
         SSL_CTX_free(ctx);
