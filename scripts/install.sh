@@ -10,6 +10,7 @@
 #       --archive PATH      Install from a local dewdrop-*.tar.gz or .zip    [DEW_ARCHIVE]
 #       --from-source       Clone and build from source with mise + just     [DEW_FROM_SOURCE=1]
 #       --no-modify-path    Do not edit shell profile files                  [DEW_NO_MODIFY_PATH=1]
+#       --skip-verify       Skip SHA-256 checksum verification               [DEW_SKIP_VERIFY=1]
 #   -h, --help              Show this help text
 
 set -eu
@@ -20,6 +21,7 @@ DEW_INSTALL_DIR="${DEW_INSTALL_DIR:-$HOME/.dewdrop}"
 DEW_ARCHIVE="${DEW_ARCHIVE:-}"
 DEW_FROM_SOURCE="${DEW_FROM_SOURCE:-0}"
 DEW_NO_MODIFY_PATH="${DEW_NO_MODIFY_PATH:-0}"
+DEW_SKIP_VERIFY="${DEW_SKIP_VERIFY:-0}"
 
 # --- Styling (auto-disabled when not a TTY or NO_COLOR is set) ---
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -66,6 +68,7 @@ Options:
       --archive PATH      Install from a local dewdrop-*.tar.gz or .zip archive
       --from-source       Clone and build Dewdrop from source (requires git, just, python3, clang/lld)
       --no-modify-path    Skip updating shell profile PATH configuration
+      --skip-verify       Skip SHA-256 checksum verification of downloaded archives
   -h, --help              Show this help message
 
 Environment variables:
@@ -74,6 +77,7 @@ Environment variables:
   DEW_ARCHIVE             Path to a local release archive (.tar.gz or .zip)
   DEW_FROM_SOURCE=1       Build from source instead of downloading a release archive
   DEW_NO_MODIFY_PATH=1    Skip shell PATH modification
+  DEW_SKIP_VERIFY=1       Skip SHA-256 checksum verification of downloaded archives
   DEW_REPO                Override GitHub repository (default: jtenner/dewdrop)
   NO_COLOR=1              Disable ANSI color output
 EOF
@@ -103,6 +107,10 @@ parse_args() {
                 ;;
             --no-modify-path)
                 DEW_NO_MODIFY_PATH=1
+                shift
+                ;;
+            --skip-verify)
+                DEW_SKIP_VERIFY=1
                 shift
                 ;;
             -h|--help)
@@ -212,16 +220,22 @@ extract_archive() {
 verify_sha256() {
     file_path="$1"
     expected="$2"
+    expected_norm="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+    if ! printf '%s\n' "$expected_norm" | grep -qE '^[0-9a-f]{64}$'; then
+        fail "Invalid SHA-256 checksum for $(basename "$file_path"): $expected"
+    fi
     if command -v sha256sum >/dev/null 2>&1; then
         actual="$(sha256sum "$file_path" | awk '{print $1}')"
     elif command -v shasum >/dev/null 2>&1; then
         actual="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+    elif command -v openssl >/dev/null 2>&1; then
+        actual="$(openssl dgst -sha256 "$file_path" | awk '{print $NF}')"
     else
-        warn "Neither sha256sum nor shasum found; skipping checksum verification."
-        return 0
+        fail "Cannot verify SHA-256 checksum: neither sha256sum, shasum, nor openssl was found (pass --skip-verify or set DEW_SKIP_VERIFY=1 to override)."
     fi
-    if [ "$actual" != "$expected" ]; then
-        fail "Checksum mismatch for $(basename "$file_path"): expected $expected, got $actual"
+    actual_norm="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+    if [ "$actual_norm" != "$expected_norm" ]; then
+        fail "Checksum mismatch for $(basename "$file_path"): expected $expected_norm, got $actual_norm"
     fi
     ok "SHA-256 checksum verified"
 }
@@ -478,7 +492,9 @@ main() {
             archive_file="$TMP_DIR/${ASSET_NAME}"
             info "Downloading ${ASSET_URL}"
             download_file "$ASSET_URL" "$archive_file"
-            if [ -n "$CHECKSUM_URL" ] || [ -n "$SHA256SUMS_URL" ]; then
+            if [ "$DEW_SKIP_VERIFY" = "1" ]; then
+                warn "Skipping SHA-256 verification because --skip-verify / DEW_SKIP_VERIFY=1 was requested."
+            else
                 expected_hash=""
                 if [ -n "$CHECKSUM_URL" ]; then
                     checksum_text=""
@@ -493,7 +509,7 @@ main() {
                     fi
                 fi
                 if [ -z "$expected_hash" ]; then
-                    fail "Failed to retrieve SHA-256 checksum for ${ASSET_NAME}."
+                    fail "No valid SHA-256 checksum found for ${ASSET_NAME}; aborting download (pass --skip-verify or set DEW_SKIP_VERIFY=1 to override)."
                 fi
                 verify_sha256 "$archive_file" "$expected_hash"
             fi
