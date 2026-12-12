@@ -579,6 +579,105 @@ def run_live_dap_checks(dap_bin, probe_dbg, probe_rt, probe_fail, probe_opt, pro
         rc, stderr = c14.close()
     assert rc == 0, f"DAP session 14 (0-based breakpointLocations) exited {rc}: {stderr!r}"
 
+    # Session 15 (Audit #29): stepping (`next`, `stepIn`, `stepOut`) must report non-trap faults
+    # (`SIGSEGV`) as `"reason": "exception"` and transition signal-terminated targets (`SIGKILL`)
+    # cleanly to `terminated` instead of leaving the session wedged in `DAP_PHASE_STOPPED`.
+    fault_src = work / "audit29_fault.dew"
+    fault_src.write_text(
+        'freestanding;\n'
+        'extern "dew.raw" {\n'
+        '    fn raw_load64(addr: U64) -> U64 = "load64";\n'
+        '}\n'
+        'fn trigger_fault(x: U64) -> U64 {\n'
+        '    let a = x + 1u64;\n'
+        '    let b = raw_load64(0u64);\n'
+        '    a + b\n'
+        '}\n'
+        'export fn dw_main() -> I32 {\n'
+        '    let r = trigger_fault(1u64);\n'
+        '    if r == 0u64 { 0 } else { 1 }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    fault_bin = work / "audit29-fault"
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/build_debug.py"),
+         "--compiler", str(ROOT / "build/dewdrop-dew"), "--platform", "linux-x86_64",
+         "--source", str(fault_src),
+         "--opt", "debug", "--debug-info", "full", "--debug-runtime", "off",
+         "--output", str(fault_bin)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    for step_cmd, bp_line in (("next", 7), ("stepIn", 7), ("stepOut", 6)):
+        cf = DapClient(dap_bin)
+        try:
+            assert cf.request("initialize")["success"]
+            cf.wait_event("initialized")
+            assert cf.request("launch", {"program": str(fault_bin)})["success"]
+            r_bp = cf.request("setBreakpoints", {
+                "source": {"path": str(fault_src)},
+                "breakpoints": [{"line": bp_line}],
+            })
+            assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+            assert cf.request("configurationDone")["success"]
+            assert cf.wait_event("stopped")["body"]["reason"] == "breakpoint"
+            assert cf.request(step_cmd, {"threadId": 1})["success"]
+            ev = cf.wait_event("stopped")
+            assert ev["body"]["reason"] == "exception", f"{step_cmd} on SIGSEGV got {ev!r}"
+            assert cf.request("disconnect")["success"]
+        finally:
+            rc, stderr = cf.close()
+        assert rc == 0, f"DAP session 15 ({step_cmd} on SIGSEGV) exited {rc}: {stderr!r}"
+
+    sigkill_src = work / "audit29_sigkill.dew"
+    sigkill_src.write_text(
+        'freestanding;\n'
+        'extern "dew.platform" {\n'
+        '    fn rt_proc_pid() -> U32 = "ds_proc_pid";\n'
+        '    fn ll_sys_kill(pid: U64, sig: U64) -> U64 = "ll_sys_kill";\n'
+        '}\n'
+        'fn trigger_sigkill() -> U32 {\n'
+        '    let pid = u32_pair(rt_proc_pid(), 0u32);\n'
+        '    let _ = ll_sys_kill(pid, 9u64);\n'
+        '    0u32\n'
+        '}\n'
+        'export fn dw_main() -> I32 {\n'
+        '    let _ = trigger_sigkill();\n'
+        '    0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    sigkill_o = work / "audit29_sigkill.o"
+    sigkill_bin = work / "audit29-sigkill"
+    compile_dew(ROOT / "build/dewdrop-dew", "x86_64", ["-Dos=linux", "--opt=debug", "--debug-info=full"], [str(sigkill_src)], sigkill_o)
+    subprocess.run(
+        (sys.executable, str(ROOT / "scripts/link_native.py"),
+         "linux-x86_64", "--debugger-host", str(sigkill_o), str(sigkill_bin)),
+        cwd=ROOT, check=True, timeout=60,
+    )
+    for step_cmd, bp_line in (("next", 8), ("stepIn", 8), ("stepOut", 7)):
+        ck = DapClient(dap_bin)
+        try:
+            assert ck.request("initialize")["success"]
+            ck.wait_event("initialized")
+            assert ck.request("launch", {"program": str(sigkill_bin)})["success"]
+            r_bp = ck.request("setBreakpoints", {
+                "source": {"path": str(sigkill_src)},
+                "breakpoints": [{"line": bp_line}],
+            })
+            assert r_bp["success"] and r_bp["body"]["breakpoints"][0]["verified"] is True, r_bp
+            assert ck.request("configurationDone")["success"]
+            assert ck.wait_event("stopped")["body"]["reason"] == "breakpoint"
+            assert ck.request(step_cmd, {"threadId": 1})["success"]
+            ck.wait_event("terminated")
+            # Session must no longer be in DAP_PHASE_STOPPED (stepping a dead target must fail).
+            r_after = ck.request("next", {"threadId": 1})
+            assert r_after["success"] is False, f"{step_cmd} after SIGKILL left session stopped: {r_after!r}"
+            assert ck.request("disconnect")["success"]
+        finally:
+            rc, stderr = ck.close()
+        assert rc == 0, f"DAP session 15 ({step_cmd} on SIGKILL) exited {rc}: {stderr!r}"
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
