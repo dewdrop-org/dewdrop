@@ -11,9 +11,6 @@ LLVM_OBJCOPY := env("LLVM_OBJCOPY", "llvm-objcopy")
 READELF := env("READELF", "readelf")
 READOBJ := env("READOBJ", "llvm-readobj")
 WASM_TOOLS := env("WASM_TOOLS", "wasm-tools")
-cargo_path := env("HOME", ".") / ".cargo/bin/cargo"
-default_cargo := if path_exists(cargo_path) == "true" { cargo_path } else { "cargo" }
-CARGO := env("CARGO", default_cargo)
 STRIP := env("STRIP", "strip")
 STRIP_FLAGS := "-s --strip-section-headers --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.comment"
 WINE := env("WINE", "")
@@ -158,10 +155,10 @@ check-stdlib: self-host check-stdlib-manifest
     {{ quote(PYTHON) }} scripts/check_stdlib.py --compiler {{ quote(SELF_HOST_EXE) }} \
         --wasm-validate {{ quote(WASM_VALIDATE) }}
 
-check-encoders:
+check-encoders: self-host
     {{ quote(PYTHON) }} scripts/check_encoders.py \
-        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }} \
-        --wasm-tools {{ quote(WASM_TOOLS) }} --cargo {{ quote(CARGO) }}
+        --compiler {{ quote(SELF_HOST_EXE) }} \
+        --llvm-mc {{ quote(LLVM_MC) }} --llvm-objcopy {{ quote(LLVM_OBJCOPY) }}
 
 check-cross: self-host
     {{ quote(PYTHON) }} scripts/check_cross.py --compiler {{ quote(SELF_HOST_EXE) }} --objdump {{ quote(OBJDUMP) }} --readelf {{ quote(READELF) }}
