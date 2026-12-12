@@ -400,6 +400,14 @@ verify_installation() {
     fi
 }
 
+shell_quote_sq() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+fish_quote_sq() {
+    printf "'%s'" "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g")"
+}
+
 configure_path() {
     case ":${PATH}:" in
         *":${DEW_INSTALL_DIR}:"*)
@@ -408,9 +416,10 @@ configure_path() {
             ;;
     esac
 
+    posix_quoted_dir="$(shell_quote_sq "$DEW_INSTALL_DIR")"
     if [ "$DEW_NO_MODIFY_PATH" = "1" ]; then
         info "Skipped PATH update (--no-modify-path). Add this to your shell profile:"
-        info "  export PATH=\"${DEW_INSTALL_DIR}:\$PATH\""
+        info "  export PATH=${posix_quoted_dir}:\"\$PATH\""
         return 0
     fi
 
@@ -418,7 +427,7 @@ configure_path() {
     case "$shell_name" in
         zsh)
             rc_file="$HOME/.zshrc"
-            path_line="export PATH=\"${DEW_INSTALL_DIR}:\$PATH\""
+            path_line="export PATH=${posix_quoted_dir}:\"\$PATH\""
             ;;
         bash)
             if [ "$PLATFORM_OS" = "macos" ] && [ -f "$HOME/.bash_profile" ]; then
@@ -426,20 +435,20 @@ configure_path() {
             else
                 rc_file="$HOME/.bashrc"
             fi
-            path_line="export PATH=\"${DEW_INSTALL_DIR}:\$PATH\""
+            path_line="export PATH=${posix_quoted_dir}:\"\$PATH\""
             ;;
         fish)
             rc_file="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
-            path_line="fish_add_path \"${DEW_INSTALL_DIR}\""
+            path_line="fish_add_path $(fish_quote_sq "$DEW_INSTALL_DIR")"
             ;;
         *)
             rc_file="$HOME/.profile"
-            path_line="export PATH=\"${DEW_INSTALL_DIR}:\$PATH\""
+            path_line="export PATH=${posix_quoted_dir}:\"\$PATH\""
             ;;
     esac
 
     mkdir -p "$(dirname "$rc_file")"
-    if [ -f "$rc_file" ] && grep -F "$DEW_INSTALL_DIR" "$rc_file" >/dev/null 2>&1; then
+    if [ -f "$rc_file" ] && { grep -F -- "$path_line" "$rc_file" >/dev/null 2>&1 || grep -F -- "$DEW_INSTALL_DIR" "$rc_file" >/dev/null 2>&1; }; then
         ok "PATH entry already present in ${rc_file}"
     else
         {

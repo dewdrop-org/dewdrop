@@ -483,11 +483,33 @@ fn dap_compact_bp_strs(state: Ref<Array<U32>>, sess_u32: Ref<Array<U32>>) -> Uni
     state[DAP_ST_BP_STRS_LEN] = tmp.length;
 }
 
+fn dap_bp_strs_can_fit(state: Ref<Array<U32>>, sess_u32: Ref<Array<U32>>, need: U32) -> Bool {
+    if need == 0u32 { return true; }
+    if state[DAP_ST_BP_STRS_LEN] + need <= DAP_U32_BP_STRS_CAP { return true; }
+    dap_compact_bp_strs(state, sess_u32);
+    state[DAP_ST_BP_STRS_LEN] + need <= DAP_U32_BP_STRS_CAP
+}
+
+fn dap_bp_meta_has_slot(state: Ref<Array<U32>>, sess_u32: Ref<Array<U32>>) -> Bool {
+    let cur_len = state[DAP_ST_BP_META_LEN];
+    var mb = 0u32;
+    while mb + 11u32 < cur_len {
+        if sess_u32[DAP_U32_BP_META_OFF + mb] == 0u32 { return true; }
+        mb = mb + 12u32;
+    }
+    mb + 12u32 <= DAP_U32_BP_META_CAP
+}
+
 fn dap_bp_strs_append(state: Ref<Array<U32>>, sess_u32: Ref<Array<U32>>, src: Ref<Array<U8>>, s: U32, e: U32) -> U64 {
+    let lim = if e < src.length { e } else { src.length };
+    let need = if lim > s { lim - s } else { 0u32 };
+    if need > 0u32 && state[DAP_ST_BP_STRS_LEN] + need > DAP_U32_BP_STRS_CAP {
+        dap_compact_bp_strs(state, sess_u32);
+    }
     let cur = state[DAP_ST_BP_STRS_LEN];
     var at = cur;
     var i = s;
-    while i < e && i < src.length && at < DAP_U32_BP_STRS_CAP {
+    while i < lim && at < DAP_U32_BP_STRS_CAP {
         sess_u32[DAP_U32_BP_STRS_OFF + at] = u32_from_u8(src[i]);
         at = at + 1u32;
         i = i + 1u32;
@@ -932,24 +954,36 @@ fn dap_eval_checked_ref_var(
     let elem_w = if slot.is_bytes { 1u32 }
         else if tinfo[1u32] >= 4u32 && tinfo[1u32] <= 1024u32 && (tinfo[1u32] & 3u32) == 0u32 { tinfo[1u32] }
         else { 4u32 };
+    let elem_enc = if slot.is_bytes { 7u32 } else { tinfo[2u32] };
     let count = if slot.is_bytes { slot.words } else { slot.words / (elem_w >> 2u32) };
     if dkind == 4u32 || (dkind == 5u32 && elem_idx == 4294967295u32) {
         bytes_append_string(out_val, "[len=");
         dap_push_u64(out_val, u32_pair(count, 0u32));
         bytes_append_string(out_val, "]");
         out_meta[0u32] = count;
-        out_meta[1u32] = elem_w;
+        out_meta[1u32] = elem_w | (elem_enc << 16u32);
         out_meta[2u32] = 1u32;
         return slot.storage;
     }
     if dkind == 6u32 && elem_idx < count {
-        let addr = slot.storage + u32_pair(elem_idx * elem_w, 0u32);
+        let addr = slot.storage + u32_pair(elem_idx, 0u32) * u32_pair(elem_w, 0u32);
         let ebuf: Array<U8> = [];
         if ll_proc_read_mem(pid, addr, elem_w, &ebuf) {
-            let v = if elem_w == 8u32 { ll_read_u64_le(&ebuf, 0u32) }
-                else if elem_w == 1u32 { u32_pair(u32_from_u8(ebuf[0u32]), 0u32) }
-                else { u32_pair(ll_read_u32_le(&ebuf, 0u32), 0u32) };
-            dap_push_u64(out_val, v);
+            if elem_w == 8u32 {
+                let v = ll_read_u64_le(&ebuf, 0u32);
+                dap_push_scalar_val(out_val, if elem_enc == 5u32 { 5u32 } else { 6u32 }, v);
+            } else if elem_w == 1u32 {
+                let v = u32_pair(u32_from_u8(ebuf[0u32]), 0u32);
+                dap_push_scalar_val(out_val, if elem_enc == 2u32 { 1u32 } else { 2u32 }, v);
+            } else if elem_w == 4u32 {
+                let v = u32_pair(ll_read_u32_le(&ebuf, 0u32), 0u32);
+                let sk = if elem_enc == 5u32 { 3u32 } else if elem_enc == 2u32 { 1u32 } else { 4u32 };
+                dap_push_scalar_val(out_val, sk, v);
+            } else {
+                bytes_append_string(out_val, "<");
+                dap_push_u64(out_val, u32_pair(elem_w, 0u32));
+                bytes_append_string(out_val, " bytes>");
+            }
             out_meta[2u32] = 1u32;
         }
     }
@@ -1175,32 +1209,62 @@ fn dap_append_array_page(
     pid: U32,
     storage: U64,
     start_and_count: U64,
-    elem_w: U32,
+    elem_spec: U32,
     body: Ref<Array<U8>>,
 ) -> Bool {
     let start = u32_low(start_and_count);
     let count = u32_high(start_and_count);
     if count == 0u32 { return true; }
-    let byte_len = count * elem_w;
-    let addr = storage + u32_pair(start * elem_w, 0u32);
+    let elem_w = elem_spec & 65535u32;
+    let elem_enc = elem_spec >> 16u32;
+    if elem_w == 0u32 || elem_w > 65536u32 { return false; }
+    let max_per_chunk = 65536u32 / elem_w;
+    let chunk_cap = if max_per_chunk == 0u32 { 1u32 } else { max_per_chunk };
     let page: Array<U8> = [];
-    if !ll_proc_read_mem(pid, addr, byte_len, &page) { return false; }
-    var i = 0u32;
-    while i < count {
-        if i > 0u32 { body.push(44u8); }
-        bytes_append_string(body, "{\"name\":\"[");
-        dap_push_u64(body, u32_pair(start + i, 0u32));
-        bytes_append_string(body, "]\",\"value\":\"");
-        let v = if elem_w == 8u32 { ll_read_u64_le(&page, i * 8u32) }
-            else if elem_w == 1u32 { u32_pair(u32_from_u8(page[i]), 0u32) }
-            else { u32_pair(ll_read_u32_le(&page, i * 4u32), 0u32) };
-        dap_push_u64(body, v);
-        bytes_append_string(body, "\",\"type\":\"");
-        if elem_w == 8u32 { bytes_append_string(body, "U64"); }
-        else if elem_w == 1u32 { bytes_append_string(body, "U8"); }
-        else { bytes_append_string(body, "U32"); }
-        bytes_append_string(body, "\",\"variablesReference\":0}");
-        i = i + 1u32;
+    var done = 0u32;
+    while done < count {
+        let rem = count - done;
+        let batch = if rem < chunk_cap { rem } else { chunk_cap };
+        let byte_len = batch * elem_w;
+        let addr = storage + u32_pair(start + done, 0u32) * u32_pair(elem_w, 0u32);
+        ll_clear_u8(&page);
+        if !ll_proc_read_mem(pid, addr, byte_len, &page) { return false; }
+        var bi = 0u32;
+        while bi < batch {
+            let idx = done + bi;
+            let off = bi * elem_w;
+            if idx > 0u32 { body.push(44u8); }
+            bytes_append_string(body, "{\"name\":\"[");
+            dap_push_u64(body, u32_pair(start + idx, 0u32));
+            bytes_append_string(body, "]\",\"value\":\"");
+            if elem_w == 8u32 {
+                let v = ll_read_u64_le(&page, off);
+                let sk = if elem_enc == 5u32 { 5u32 } else { 6u32 };
+                dap_push_scalar_val(body, sk, v);
+                bytes_append_string(body, "\",\"type\":\"");
+                bytes_append_string(body, dap_kind_name(sk));
+            } else if elem_w == 1u32 {
+                let v = u32_pair(u32_from_u8(page[off]), 0u32);
+                let sk = if elem_enc == 2u32 { 1u32 } else { 2u32 };
+                dap_push_scalar_val(body, sk, v);
+                bytes_append_string(body, "\",\"type\":\"");
+                bytes_append_string(body, dap_kind_name(sk));
+            } else if elem_w == 4u32 {
+                let v = u32_pair(ll_read_u32_le(&page, off), 0u32);
+                let sk = if elem_enc == 5u32 { 3u32 } else if elem_enc == 2u32 { 1u32 } else { 4u32 };
+                dap_push_scalar_val(body, sk, v);
+                bytes_append_string(body, "\",\"type\":\"");
+                bytes_append_string(body, dap_kind_name(sk));
+            } else {
+                bytes_append_string(body, "<");
+                dap_push_u64(body, u32_pair(elem_w, 0u32));
+                bytes_append_string(body, " bytes>");
+                bytes_append_string(body, "\",\"type\":\"Value");
+            }
+            bytes_append_string(body, "\",\"variablesReference\":0}");
+            bi = bi + 1u32;
+        }
+        done = done + batch;
     }
     true
 }
@@ -1341,14 +1405,14 @@ fn dap_add_logical_bp(
     addr: U64,
     cond_b: U64,
     hit_log_own: Ref<Array<U32>>,
-) -> Unit {
+) -> Bool {
     let cur_len = state[DAP_ST_BP_META_LEN];
     var mb = 0u32;
     while mb + 11u32 < cur_len {
         if sess_u32[DAP_U32_BP_META_OFF + mb] == 0u32 { break; }
         mb = mb + 12u32;
     }
-    if mb + 12u32 > DAP_U32_BP_META_CAP { return; }
+    if mb + 12u32 > DAP_U32_BP_META_CAP { return false; }
     if mb + 12u32 > cur_len {
         state[DAP_ST_BP_META_LEN] = mb + 12u32;
     }
@@ -1365,6 +1429,7 @@ fn dap_add_logical_bp(
     sess_u32[base + 9u32] = hit_log_own[5u32];
     sess_u32[base + 10u32] = u32_low(addr);
     sess_u32[base + 11u32] = u32_high(addr);
+    true
 }
 
 // Evaluate all logical breakpoints sharing address `hbp`.
@@ -1634,7 +1699,16 @@ fn dap_step_target(
     out_wire: Ref<Array<U8>>,
 ) -> Unit {
     let pc_reg = ll_arch_pc_reg();
-    let start_line = ll_dwarf_pc_to_line(rows, dregs[pc_reg]).line;
+    if pc_reg >= dregs.length {
+        state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
+        let exb: Array<U8> = [];
+        bytes_append_string(&exb, "{\"reason\":\"exception\",\"threadId\":1,\"allThreadsStopped\":true}");
+        dap_emit_event(state, "stopped", &exb, out_wire);
+        return;
+    }
+    let start_ln = ll_dwarf_pc_to_line(rows, dregs[pc_reg]);
+    let start_line = start_ln.line;
+    let start_file = start_ln.file_idx;
     let hit_bp_state = u32_pair(state[DAP_ST_HIT_BP_LO], state[DAP_ST_HIT_BP_HI]);
     let hit_bp = if hit_bp_state != 0u64 { hit_bp_state } else { dap_armed_bp_at(bps, dregs[pc_reg]) };
     state[DAP_ST_HIT_BP_HI] = 0u32;
@@ -1688,12 +1762,19 @@ fn dap_step_target(
         return;
     }
     if stepped {
-        ll_proc_get_regs(state[DAP_ST_PID], uregs, dregs);
+        if !ll_proc_get_regs(state[DAP_ST_PID], uregs, dregs) || pc_reg >= dregs.length {
+            state[DAP_ST_PHASE] = DAP_PHASE_STOPPED;
+            dap_refresh_runtime(state);
+            let sb_err: Array<U8> = [];
+            bytes_append_string(&sb_err, "{\"reason\":\"step\",\"threadId\":1,\"allThreadsStopped\":true}");
+            dap_emit_event(state, "stopped", &sb_err, out_wire);
+            return;
+        }
         var landed_bp = dap_armed_bp_at(bps, dregs[pc_reg]);
         var steps = 0u32;
-        while landed_bp == 0u64 && steps < 64u32 {
+        while landed_bp == 0u64 && steps < 64u32 && pc_reg < dregs.length {
             let cur_ln = ll_dwarf_pc_to_line(rows, dregs[pc_reg]);
-            if cur_ln.found && cur_ln.line != start_line { break; }
+            if cur_ln.found && (cur_ln.line != start_line || cur_ln.file_idx != start_file) { break; }
             let cur_bp = dap_armed_bp_at(bps, dregs[pc_reg]);
             if cur_bp != 0u64 {
                 let sig_box2: Array<U32> = [0u32, 0u32];
@@ -2026,9 +2107,16 @@ fn dap_cmd_set_breakpoints(
         if line_heads.length == 1024u32 &&
             ll_dwarf_lookup_indexed_line(&rows, &line_heads, &line_nodes, u32_pair(req_line, 0u32), &pcs) >= 1u32 {
             var cond_b = 0u64;
+            let need_strs = (if own_stored { 0u32 } else { src_path.length }) +
+                (req_meta[rb + 2u32] - req_meta[rb + 1u32]) +
+                (req_meta[rb + 4u32] - req_meta[rb + 3u32]) +
+                (req_meta[rb + 6u32] - req_meta[rb + 5u32]);
+            let strs_ok = dap_bp_strs_can_fit(state, sess_u32, need_strs);
             var pi = 0u32;
-            while pi < pcs.length {
+            while pi < pcs.length && strs_ok {
                 let cand_pc = pcs[pi];
+                if !dap_bp_meta_has_slot(state, sess_u32) { break; }
+                let already_armed = ll_bp_find(&bps, cand_pc) != 4294967295u32;
                 if ll_bp_insert(state[DAP_ST_PID], &bps, cand_pc) {
                     if !verified {
                         pc_hit = cand_pc;
@@ -2044,7 +2132,10 @@ fn dap_cmd_set_breakpoints(
                         hlo[2u32] = u32_low(log_b); hlo[3u32] = u32_high(log_b);
                         hlo[4u32] = u32_low(own_b); hlo[5u32] = u32_high(own_b);
                     }
-                    dap_add_logical_bp(state, sess_u32, bpid, cand_pc, cond_b, &hlo);
+                    if !dap_add_logical_bp(state, sess_u32, bpid, cand_pc, cond_b, &hlo) {
+                        if !already_armed { ll_bp_remove(state[DAP_ST_PID], &bps, cand_pc); }
+                        break;
+                    }
                 }
                 pi = pi + 1u32;
             }
@@ -2113,9 +2204,17 @@ fn dap_cmd_set_fn_breakpoints(
         let fn_i = ll_dwarf_find_fn_by_name(elf, &fns, &fname);
         var verified = false;
         var pc_hit = 0u64;
-        if fn_i != 4294967295u32 {
+        var already_armed = false;
+        let fn_need_strs = (if own_stored { 0u32 } else { owner_tag.length }) +
+            (req_meta[rb + 3u32] - req_meta[rb + 2u32]) +
+            (req_meta[rb + 5u32] - req_meta[rb + 4u32]);
+        if fn_i != 4294967295u32 && dap_bp_meta_has_slot(state, sess_u32) &&
+            dap_bp_strs_can_fit(state, sess_u32, fn_need_strs) {
             pc_hit = ll_dwarf_fn_first_pc(&fns, &rows, fn_i);
-            if pc_hit != 0u64 { verified = ll_bp_insert(state[DAP_ST_PID], &bps, pc_hit); }
+            if pc_hit != 0u64 {
+                already_armed = ll_bp_find(&bps, pc_hit) != 4294967295u32;
+                verified = ll_bp_insert(state[DAP_ST_PID], &bps, pc_hit);
+            }
         }
         let bpid = state[DAP_ST_NEXT_BP_ID];
         state[DAP_ST_NEXT_BP_ID] = bpid + 1u32;
@@ -2129,7 +2228,10 @@ fn dap_cmd_set_fn_breakpoints(
             hlo[0u32] = u32_low(hit_b); hlo[1u32] = u32_high(hit_b);
             hlo[2u32] = 0u32; hlo[3u32] = 0u32;
             hlo[4u32] = u32_low(own_b); hlo[5u32] = u32_high(own_b);
-            dap_add_logical_bp(state, sess_u32, bpid, pc_hit, cond_b, &hlo);
+            if !dap_add_logical_bp(state, sess_u32, bpid, pc_hit, cond_b, &hlo) {
+                if !already_armed { ll_bp_remove(state[DAP_ST_PID], &bps, pc_hit); }
+                verified = false;
+            }
         }
         bytes_append_string(&body, "{\"id\":");
         dap_push_u64(&body, u32_pair(bpid, 0u32));
@@ -2667,7 +2769,8 @@ fn dap_cmd_next(
     dap_u64_load_slice(sess_u64, DAP_U64_UREGS_OFF, state[DAP_ST_UREGS_LEN], &uregs);
     dap_u64_load_slice(sess_u64, DAP_U64_DREGS_OFF, state[DAP_ST_DREGS_LEN], &dregs);
 
-    let start_fn = ll_dwarf_find_fn(&fns, dregs[ll_arch_pc_reg()]);
+    let pc_reg = ll_arch_pc_reg();
+    let start_fn = if pc_reg < dregs.length { ll_dwarf_find_fn(&fns, dregs[pc_reg]) } else { 4294967295u32 };
     if start_fn != 4294967295u32 {
         let sfb = start_fn * 12u32;
         state[DAP_ST_NEXT_FN_LO_LO] = fns[sfb + 4u32];

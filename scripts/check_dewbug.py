@@ -1068,6 +1068,38 @@ def main():
                 assert "S_DEFRANGE_REGISTER_REL" not in dump, dump
         print("  [ok] Windows CodeView optimized constant/register location checks passed (x86_64 + aarch64)")
 
+        # Wave 3D regression checks (#57, #61, #67)
+        sys.path.insert(0, str(ROOT))
+        from debugger.evaluate import Value as EvalValue, evaluate as eval_dew
+        from types import SimpleNamespace
+        from link_native import resolve_named_providers
+        import bench_dew
+
+        # Bug #61: nested tuple access t.0.1 and >32-bit unsuffixed integer literals
+        inner = EvalValue("Tuple", None, field=lambda k: EvalValue("I32", 99) if k == "1" else EvalValue("I32", 11))
+        outer = EvalValue("Tuple", None, field=lambda k: inner if k == "0" else EvalValue("I32", 0))
+        assert eval_dew("t.0.1", lambda n: outer).data == 99
+        assert eval_dew("5000000000 + 1", lambda n: outer).data == 5000000001
+        assert eval_dew("0x1_0000_0000 == 0", lambda n: outer).data is False
+        assert eval_dew("-5000000000 + 1", lambda n: outer).data == -4999999999
+
+        # Bug #57: non-ds_* extern "rt" under SimpleNamespace without compiler_host must not AttributeError
+        try:
+            resolve_named_providers({".dew.extern": (0, b"rt\x00custom_rt_sym\x00")},
+                                    SimpleNamespace(lockfile=None, platform="linux-x86_64"))
+            raise AssertionError("expected ValueError for unresolved rt symbol")
+        except ValueError as err:
+            assert "unresolved native extern namespace" in str(err)
+
+        # Bug #67: bench_dew.run_with_rusage fallback must not deadlock on large stderr output
+        import os as _os
+        rc_b, out_b, err_b, _ = bench_dew.run_with_rusage(
+            (sys.executable, "-c", "import sys; sys.stderr.write('e' * 200000); sys.stderr.flush(); sys.stdout.write('ok')"),
+            cwd=work, env=_os.environ.copy(), measure_helper=None,
+        )
+        assert rc_b == 0 and out_b == b"ok" and len(err_b) == 200000
+        print("  [ok] Wave 3D regression checks passed (#57, #61, #67)")
+
     print("100% self-hosted dewbug verification PASSED.")
 
 

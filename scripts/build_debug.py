@@ -164,7 +164,7 @@ def build(args):
         parts = object_sections(artifact.read_bytes(), machine)
         if ".dew.debug" not in parts:
             raise ValueError("compiler emitted an object without a native debug model")
-        providers = named_providers(parts, SimpleNamespace(lockfile=lockfile, platform=args.platform))
+        providers = named_providers(parts, SimpleNamespace(lockfile=lockfile, platform=args.platform, compiler_host=False))
         protect_output(output, providers)
         payload = work / output.name if args.directory else work
         if args.directory:

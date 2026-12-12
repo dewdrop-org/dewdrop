@@ -584,16 +584,30 @@ def run_with_rusage(command: tuple, cwd: Path, env: dict[str, str], measure_help
         return res.returncode, res.stdout, b"".join(cleaned_err), rss_bytes
     proc = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if hasattr(os, "wait4"):
+        import selectors
         out_fd, err_fd = proc.stdout, proc.stderr
         assert out_fd is not None and err_fd is not None
-        stdout_data = out_fd.read()
-        stderr_data = err_fd.read()
-        out_fd.close()
-        err_fd.close()
+        sel = selectors.DefaultSelector()
+        out_chunks: list[bytes] = []
+        err_chunks: list[bytes] = []
+        sel.register(out_fd, selectors.EVENT_READ, out_chunks)
+        sel.register(err_fd, selectors.EVENT_READ, err_chunks)
+        try:
+            while sel.get_map():
+                for key, _ in sel.select():
+                    chunk = os.read(key.fd, 65536)
+                    if chunk:
+                        key.data.append(chunk)
+                    else:
+                        sel.unregister(key.fileobj)
+        finally:
+            sel.close()
+            out_fd.close()
+            err_fd.close()
         _, status, rusage = os.wait4(proc.pid, 0)
         proc.returncode = os.waitstatus_to_exitcode(status)
         rss_bytes = int(rusage.ru_maxrss * (1 if sys.platform == "darwin" else 1024))
-        return proc.returncode, stdout_data, stderr_data, rss_bytes
+        return proc.returncode, b"".join(out_chunks), b"".join(err_chunks), rss_bytes
     stdout_data, stderr_data = proc.communicate()
     return proc.returncode or 0, stdout_data, stderr_data, 0
 

@@ -58,9 +58,10 @@ def package_lock(explicit):
                 or any(c in location for c in "\\:\x00")):
             raise ValueError(f"{lock}: invalid path for package {name}: {location!r}")
         root = lock.parent
+        root_resolved = root.resolve()
         package = root / location
         directory = (package.parent if package.name == "dew.json" else package).resolve()
-        if not package.resolve().is_relative_to(root.resolve()):
+        if not directory.is_relative_to(root_resolved) or not package.resolve().is_relative_to(root_resolved):
             raise ValueError(f"{lock}: package {name} escapes the project")
         packages[name] = (version, directory)
     return packages

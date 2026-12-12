@@ -260,6 +260,29 @@ uint32_t increment(uint32_t value) { return value + delta; }
         rejected = run(*link_wasm, raw, command, status=1, capture_output=True)
         assert diagnostic in rejected.stderr, rejected.stderr
 
+    # Bug #59: package_lock must reject symlinked package directory even when location ends in /dew.json
+    import json as _json
+    from package_link import package_lock
+    esc_root = work / "pkg59_root"
+    esc_outside = work / "pkg59_outside"
+    esc_root.mkdir()
+    esc_outside.mkdir()
+    inside_manifest = esc_root / "real_dew.json"
+    inside_manifest.write_text('{"name":"@t/esc","version":"0.1.0"}\n')
+    (esc_outside / "dew.json").symlink_to(inside_manifest)
+    (esc_root / "vendor").mkdir()
+    (esc_root / "vendor" / "esc").symlink_to(esc_outside)
+    lock59 = esc_root / "dew.lock"
+    lock59.write_text(_json.dumps({
+        "lockfileVersion": 1,
+        "packages": [{"name": "@t/esc", "version": "0.1.0", "path": "vendor/esc/dew.json"}],
+    }))
+    try:
+        package_lock(lock59)
+        raise AssertionError("package_lock failed to reject escaping package directory symlink")
+    except ValueError as err:
+        assert "escapes the project" in str(err), str(err)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
