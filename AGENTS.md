@@ -64,7 +64,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 | `editors/vscode/` | VS Code extension (TextMate grammar, snippets, Wasm-backed LSP server, formatting, `dewbug`/LLDB debugging). |
 | `scripts/` | Build, link (`link_native.py`, `link_wasm.py`, `link_wasm_js.py`), install (`install.sh`, `install.ps1`), Python env wrapper (`dew-python`), and verification scripts. |
 | `fixtures/` | Language, stdlib, runtime, encoder, debug, tooling, and regression test fixtures. |
-| `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`), debugging docs, and normative specs (`docs/dew-syntax.md`, `docs/runtime-foundation.md`, `docs/runtime-platform.md`, `docs/self-host.md`, `docs/ir-opcodes.md`). |
+| `docs/` | Human-readable guides (`docs/README.md`, `docs/guide/`), debugging docs, and normative specs (`docs/dew-syntax.md`, `docs/runtime.md`, `docs/self-host.md`, `docs/ir-opcodes.md`). |
 | `dew` | Top-level CLI wrapper (`./dew` compiles to stdout; `./dew build`, `./dew fmt`, `./dew test`, `./dew bench`, `./dew dump ir`). |
 
 ### Self-hosted compiler (`build/dewdrop-dew`)
@@ -87,7 +87,7 @@ Dewdrop is a self-hosted, ahead-of-time (AOT) compiler for the **Dew** programmi
 - **Use `--time-passes` for compiler latency:** Run `build/dewdrop-dew --time-passes ...` to profile compiler phases without `perf` or ad-hoc `gdb` loops.
 
 ### Dew & Compiler Invariants
-- **Check the spec first:** Read [`docs/dew-syntax.md`](docs/dew-syntax.md) (and [`docs/runtime-foundation.md`](docs/runtime-foundation.md) for freestanding runtime work) before changing syntax, semantics, or ABI behavior.
+- **Check the spec first:** Read [`docs/dew-syntax.md`](docs/dew-syntax.md) (and [`docs/runtime.md`](docs/runtime.md#compilation-and-effect-contract) for freestanding runtime work) before changing syntax, semantics, or ABI behavior.
 - **Named-field, method & decorator syntax:** Separate struct/enum named fields, constructors (`Point::{ x: 1; y: 2 }`), and named patterns (`Point { x; y }`) with **newlines or semicolons (`;`)**, never commas. Decorators always use `#` (`#repr`, `#align`, `#non_zero`, `#section`, `#locality`, `#feature`), never `@`. Type-namespaced functions use `fn Type::name<t>(...) -> Ret`; transparent `type` aliases require explicit `Alias::name(...)` qualification while concrete structs/enums/built-ins support dot-calls with automatic `T` ↔ `Ref<T>` aliasing.
 - **Seed-release compatibility in `self_host/`:** Ensure `self_host/` remains compilable by the latest published Dewdrop release (which CI downloads as the stage-0 seed compiler) before introducing new syntax into the compiler's own source.
 - **Freestanding purity & safety:** Any file compiled with `freestanding;` must not introduce implicit runtime calls, checked traps, or managed allocations. Freestanding `ds_*` kernels must validate all caller-mutable `Array<U64>` header fields against actual backing capacities before dereferencing, and remember that freestanding compilation does not automatically inline private helpers on hot paths.

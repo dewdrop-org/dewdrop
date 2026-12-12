@@ -73,7 +73,7 @@ build/measure-process build/self-rebuild/dewdrop-native -Dtarget=wasm32-wasi \
 ```
 
 The monitor reports elapsed nanoseconds and peak RSS in bytes for the compiler
-process. The [migration performance record](runtime-migration.md#performance-measurements) describes comparable build and execution measurements. The former Linux x86-64 budgets are recorded in the [optimization history](tape-optimization-todo.md).
+process. The [migration performance record](runtime.md#performance-measurements) describes comparable build and execution measurements. The former Linux x86-64 budgets are recorded in the [archived optimization history](archive/tape-ideas.md#historical-self-build-budget-milestones).
 
 The [retained-tape scaling benchmark](retained-tape-scaling.md) generates up to
 16,384 input-dependent public routines and records raw wall-time and peak-RSS

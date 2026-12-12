@@ -43,7 +43,7 @@ Three trusted `extern` namespaces become available (and are rejected in ordinary
 
 On Wasm, freestanding units emit two memories (`memory` = memory 0 for runtime state, `$application` = memory 1) with zero `rt.*` imports.
 
-> For the complete freestanding ABI, syscall tables, and memory ordering rules, see the [Freestanding Runtime Foundation](../runtime-foundation.md) and [Checked Storage Layout](../../runtime/checked/layout.md).
+> For the complete freestanding ABI, syscall tables, and memory ordering rules, see the [Runtime Specification & Platform Contract](../runtime.md#compilation-and-effect-contract) and [Checked Storage Layout](../../runtime/checked/layout.md).
 
 ---
 

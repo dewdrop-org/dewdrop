@@ -174,7 +174,7 @@ patterns in `match` arms.
 
 ## 2. Module grammar and declarations
 
-Trusted runtime units can start with `freestanding;`. The [foundation contract](runtime-foundation.md#compilation-and-effect-contract) specifies its scalar ABI, permitted raw bindings, and rejection of implicit runtime dependencies.
+Trusted runtime units can start with `freestanding;`. The [foundation contract](runtime.md#compilation-and-effect-contract) specifies its scalar ABI, permitted raw bindings, and rejection of implicit runtime dependencies.
 
 The following grammar is descriptive EBNF. `line-end` means a physical line
 break, semicolon, closing brace, or end of input where the parser accepts an
@@ -480,7 +480,7 @@ binary. Test sources can check the selected runtime with
 
 Supply any additional library declarations as source paths. WASI test
 execution needs WABT, Binaryen and the selected runtime. Native test
-execution uses the platform tools for the [native linker](runtime-platform.md).
+execution uses the platform tools for the [native linker](runtime.md#linking-commands-and-target-capabilities).
 
 ### 2.4 Benchmark declarations
 
@@ -1327,7 +1327,7 @@ entries.
 
 ### 10.2 Native platform interface files
 
-The [runtime platform contract](runtime-platform.md) specifies the native OS boundary. A platform implementation
+The [runtime platform contract](runtime.md#runtime-platform-contract) specifies the native OS boundary. A platform implementation
 provides:
 
 | Symbol | Requirement |
@@ -1618,5 +1618,5 @@ namespaces, closures, or derives. The implementation has no such inference.
 [generic type fixture](../fixtures/generic-types.dew),
 [native ABI specification](native-abi.md),
 [memory model specification](memory-model.md), and
-[runtime platform contract](runtime-platform.md) provide implementation
+[runtime platform contract](runtime.md#runtime-platform-contract) provide implementation
 examples for this specification.
