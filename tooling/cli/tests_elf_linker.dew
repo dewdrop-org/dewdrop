@@ -537,3 +537,621 @@ test "elf_linker: corrupt ELF headers, truncated sections, OOB relocs, and wrapa
 
     cli_remove_tree(&work);
 }
+
+fn tel_find_sym_val(bin: Ref<Array<U8>>, name: String, out_val: Ref<Array<U64>>) -> Bool {
+    let shoff = u32_low(binbuf_read_u64_le(bin, 40u32));
+    let shentsize = u32_from_u16(binbuf_read_u16_le(bin, 58u32));
+    let shnum = u32_from_u16(binbuf_read_u16_le(bin, 60u32));
+    var sym_off = 0u32;
+    var sym_sz = 0u32;
+    var str_off = 0u32;
+    var str_sz = 0u32;
+    var si = 0u32;
+    while si < shnum {
+        let off = shoff + si * shentsize;
+        if binbuf_read_u32_le(bin, off + 4u32) == 2u32 {
+            sym_off = u32_low(binbuf_read_u64_le(bin, off + 24u32));
+            sym_sz = u32_low(binbuf_read_u64_le(bin, off + 32u32));
+            let link = binbuf_read_u32_le(bin, off + 40u32);
+            let loff = shoff + link * shentsize;
+            str_off = u32_low(binbuf_read_u64_le(bin, loff + 24u32));
+            str_sz = u32_low(binbuf_read_u64_le(bin, loff + 32u32));
+        }
+        si = si + 1u32;
+    }
+    if sym_sz == 0u32 || str_sz == 0u32 { return false; }
+    var so = 0u32;
+    while so + 24u32 <= sym_sz {
+        let name_i = binbuf_read_u32_le(bin, sym_off + so);
+        if name_i < str_sz {
+            var nend = str_off + name_i;
+            while nend < str_off + str_sz && bin[nend] != 0u8 { nend = nend + 1u32; }
+            if el_slice_eq_str(bin, str_off + name_i, nend - (str_off + name_i), name) {
+                let v = binbuf_read_u64_le(bin, sym_off + so + 8u32);
+                if out_val.length == 0u32 { out_val.push(v); } else { out_val[0u32] = v; }
+                return true;
+            }
+        }
+        so = so + 24u32;
+    }
+    false
+}
+
+fn tel_sign_ext64(v: U64, bits: U32) -> U64 {
+    let shift = u64_from_u32(64u32 - bits);
+    let shifted = reinterpret::<I64>(v << shift);
+    reinterpret::<U64>(shifted >> reinterpret::<I64>(shift))
+}
+
+fn tel_decode_rv_auipc_addi(bin: Ref<Array<U8>>, off: U32, pc: U64) -> U64 {
+    let insn0 = binbuf_read_u32_le(bin, off);
+    let insn1 = binbuf_read_u32_le(bin, off + 4u32);
+    let hi20 = tel_sign_ext64(u64_from_u32(insn0 & 4294963200u32), 32u32);
+    let lo12 = tel_sign_ext64(u64_from_u32((insn1 >> 20u32) & 4095u32), 12u32);
+    pc + hi20 + lo12
+}
+
+fn tel_decode_rv_lui_addi(bin: Ref<Array<U8>>, off: U32) -> U64 {
+    let insn0 = binbuf_read_u32_le(bin, off);
+    let insn1 = binbuf_read_u32_le(bin, off + 4u32);
+    let hi20 = tel_sign_ext64(u64_from_u32(insn0 & 4294963200u32), 32u32);
+    let lo12 = tel_sign_ext64(u64_from_u32((insn1 >> 20u32) & 4095u32), 12u32);
+    hi20 + lo12
+}
+
+fn tel_decode_arm64_adrp_add(bin: Ref<Array<U8>>, off: U32, pc: U64) -> U64 {
+    let insn0 = binbuf_read_u32_le(bin, off);
+    let insn1 = binbuf_read_u32_le(bin, off + 4u32);
+    let immlo = (insn0 >> 29u32) & 3u32;
+    let immhi = (insn0 >> 5u32) & 524287u32;
+    let imm21 = (immhi << 2u32) | immlo;
+    let pg_delta = tel_sign_ext64(u64_from_u32(imm21), 21u32) << 12u64;
+    let lo12 = u64_from_u32((insn1 >> 10u32) & 4095u32);
+    let pc_page = pc & (0u64 - 4096u64);
+    pc_page + pg_delta + lo12
+}
+
+test "elf_linker: bare-metal RV64 at 0x80200000 with .text.boot ordering, 4KiB segments, and linker symbols" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-bm-rv64-", &work));
+
+    let s_kern: Array<U8> = [];
+    let s_boot: Array<U8> = [];
+    let o_kern: Array<U8> = [];
+    let o_boot: Array<U8> = [];
+    let elf_out: Array<U8> = [];
+    path_join_str(&work, "kernel.S", &s_kern);
+    path_join_str(&work, "boot.S", &s_boot);
+    path_join_str(&work, "kernel.o", &o_kern);
+    path_join_str(&work, "boot.o", &o_boot);
+    path_join_str(&work, "kernel.elf", &elf_out);
+
+    // Put kernel.o FIRST (with .text and .text.boot.1) and boot.o SECOND (with .text.boot and .text.boot.0)
+    // to prove .text.boot is strictly at 0x80200000 regardless of object order!
+    let k_asm: Array<U8> = [];
+    let _ = binbuf_write_str(&k_asm, ".section .text,\"ax\",@progbits\n.balign 4\n.globl kmain\nkmain:\n  addi a0, zero, 7\n  ret\n");
+    let _ = binbuf_write_str(&k_asm, ".section .text.boot.1,\"ax\",@progbits\n.balign 4\n.globl boot_stage1\nboot_stage1:\n  nop\n  ret\n");
+    let _ = binbuf_write_str(&k_asm, ".section .rodata,\"a\",@progbits\n.balign 8\n.globl ro_table\nro_table:\n  .quad __text_start\n  .quad __data_start\n  .quad __bss_start\n  .quad __bss_end\n  .quad __stack_top\n  .quad __bss_end - __bss_start\n");
+    let _ = binbuf_write_str(&k_asm, ".section .data,\"aw\",@progbits\n.balign 8\n.globl data_magic\ndata_magic:\n  .quad 0x1122334455667788\n");
+    let _ = binbuf_write_str(&k_asm, ".section .bss,\"aw\",@nobits\n.balign 8\n.globl bss_buf\nbss_buf:\n  .zero 40\n");
+    assert(cli_write_file_all(&s_kern, &k_asm));
+
+    let b_asm: Array<U8> = [];
+    let _ = binbuf_write_str(&b_asm, ".section .text.boot,\"ax\",@progbits\n.balign 4\n.globl _start\n_start:\n");
+    let _ = binbuf_write_str(&b_asm, "1:\n  auipc sp, %pcrel_hi(__stack_top)\n  addi sp, sp, %pcrel_lo(1b)\n");
+    let _ = binbuf_write_str(&b_asm, "2:\n  auipc t0, %pcrel_hi(__bss_start)\n  addi t0, t0, %pcrel_lo(2b)\n");
+    let _ = binbuf_write_str(&b_asm, "3:\n  auipc t1, %pcrel_hi(__bss_end)\n  addi t1, t1, %pcrel_lo(3b)\n");
+    let _ = binbuf_write_str(&b_asm, "  call kmain\n  j _start\n");
+    let _ = binbuf_write_str(&b_asm, ".section .text.boot.0,\"ax\",@progbits\n.balign 4\n.globl boot_stage0\nboot_stage0:\n  nop\n  ret\n");
+    assert(cli_write_file_all(&s_boot, &b_asm));
+
+    assert(tel_run_clang_asm("riscv64", &s_kern, &o_kern));
+    assert(tel_run_clang_asm("riscv64", &s_boot, &o_boot));
+
+    let objs: Array<U8> = [];
+    cli_pack_push_bytes(&objs, &o_kern);
+    cli_pack_push_bytes(&objs, &o_boot);
+
+    let opts: Array<U8> = [];
+    cli_pack_push_str(&opts, "M:1");
+    cli_pack_push_str(&opts, "B:0x80200000");
+    cli_pack_push_str(&opts, "S:0x4000");
+
+    assert(el_link_static_elf64(&objs, &opts, &elf_out, 243u32) == 0);
+
+    let bin: Array<U8> = [];
+    assert(cli_read_file_all(&elf_out, &bin));
+    assert(ew_check_freestanding_elf(&bin));
+
+    // Entry point must be strictly 0x80200000 (.text.boot).
+    let base: U64 = 2149580800u64; // 0x80200000
+    assert(binbuf_read_u64_le(&bin, 24u32) == base);
+
+    // Validate ELF64 Program Headers: 3 PT_LOAD segments (RX, RO, RW), 4 KiB aligned, no PT_GNU_STACK.
+    let phoff = u32_low(binbuf_read_u64_le(&bin, 32u32));
+    let phnum = u32_from_u16(binbuf_read_u16_le(&bin, 56u32));
+    assert(phnum == 3u32);
+
+    var pi = 0u32;
+    while pi < phnum {
+        let po = phoff + pi * 56u32;
+        let p_type = binbuf_read_u32_le(&bin, po);
+        let p_flags = binbuf_read_u32_le(&bin, po + 4u32);
+        let p_off = binbuf_read_u64_le(&bin, po + 8u32);
+        let p_vaddr = binbuf_read_u64_le(&bin, po + 16u32);
+        let p_paddr = binbuf_read_u64_le(&bin, po + 24u32);
+        let p_filesz = binbuf_read_u64_le(&bin, po + 32u32);
+        let p_memsz = binbuf_read_u64_le(&bin, po + 40u32);
+        let p_align = binbuf_read_u64_le(&bin, po + 48u32);
+        assert(p_type == 1u32); // PT_LOAD
+        assert(p_align == 4096u64);
+        assert(p_vaddr == p_paddr);
+        assert(p_filesz <= p_memsz);
+        assert((p_off & 4095u64) == (p_vaddr & 4095u64));
+        assert((p_vaddr & 4095u64) == 0u64);
+        if pi == 0u32 {
+            assert(p_flags == 5u32); // RX
+            assert(p_off == 4096u64);
+            assert(p_vaddr == base);
+            assert(p_filesz == p_memsz);
+        } else if pi == 1u32 {
+            assert(p_flags == 4u32); // RO
+            assert(p_vaddr == base + 4096u64);
+            assert(p_filesz == p_memsz);
+        } else {
+            assert(p_flags == 6u32); // RW
+            assert(p_vaddr == base + 8192u64);
+            assert(p_filesz == 8u64);
+            assert(p_memsz > p_filesz);
+        }
+        pi = pi + 1u32;
+    }
+
+    // Check section ordering via symbols: _start (0x80200000) < boot_stage0 < boot_stage1 < kmain.
+    let sv: Array<U64> = [];
+    assert(tel_find_sym_val(&bin, "_start", &sv)); let v_start = sv[0u32];
+    assert(tel_find_sym_val(&bin, "boot_stage0", &sv)); let v_b0 = sv[0u32];
+    assert(tel_find_sym_val(&bin, "boot_stage1", &sv)); let v_b1 = sv[0u32];
+    assert(tel_find_sym_val(&bin, "kmain", &sv)); let v_kmain = sv[0u32];
+    assert(v_start == base);
+    assert(v_start < v_b0 && v_b0 < v_b1 && v_b1 < v_kmain);
+
+    // Check synthesized linker symbols.
+    assert(tel_find_sym_val(&bin, "__text_start", &sv)); let v_text_start = sv[0u32];
+    assert(tel_find_sym_val(&bin, "__data_start", &sv)); let v_data_start = sv[0u32];
+    assert(tel_find_sym_val(&bin, "__bss_start", &sv)); let v_bss_start = sv[0u32];
+    assert(tel_find_sym_val(&bin, "__bss_end", &sv)); let v_bss_end = sv[0u32];
+    assert(tel_find_sym_val(&bin, "__stack_top", &sv)); let v_stack_top = sv[0u32];
+    assert(v_text_start == base);
+    assert(v_data_start == base + 8192u64);
+    assert(v_bss_start == v_data_start + 8u64);
+    assert(v_bss_end == v_bss_start + 40u64);
+    assert((v_stack_top & 15u64) == 0u64);
+    assert(v_stack_top == ((v_bss_end + 15u64) & (0u64 - 16u64)) + 16384u64);
+
+    // Verify RW PT_LOAD p_memsz covers up to __stack_top.
+    let rw_memsz = binbuf_read_u64_le(&bin, phoff + 2u32 * 56u32 + 40u32);
+    assert(v_data_start + rw_memsz == v_stack_top);
+
+    // Verify patched RV64 auipc+addi instructions at file offset 0x1000 (.text.boot).
+    assert(tel_decode_rv_auipc_addi(&bin, 4096u32, base) == v_stack_top);
+    assert(tel_decode_rv_auipc_addi(&bin, 4096u32 + 8u32, base + 8u64) == v_bss_start);
+    assert(tel_decode_rv_auipc_addi(&bin, 4096u32 + 16u32, base + 16u64) == v_bss_end);
+    // Verify call kmain (auipc+jalr) at offset +24.
+    assert(tel_decode_rv_auipc_addi(&bin, 4096u32 + 24u32, base + 24u64) == v_kmain);
+
+    // Verify patched .rodata 64-bit pointers & ADD64/SUB64 difference at file offset 0x2000.
+    let ro_off = u32_low(binbuf_read_u64_le(&bin, phoff + 56u32 + 8u32));
+    assert(binbuf_read_u64_le(&bin, ro_off) == v_text_start);
+    assert(binbuf_read_u64_le(&bin, ro_off + 8u32) == v_data_start);
+    assert(binbuf_read_u64_le(&bin, ro_off + 16u32) == v_bss_start);
+    assert(binbuf_read_u64_le(&bin, ro_off + 24u32) == v_bss_end);
+    assert(binbuf_read_u64_le(&bin, ro_off + 32u32) == v_stack_top);
+    assert(binbuf_read_u64_le(&bin, ro_off + 40u32) == 40u64); // __bss_end - __bss_start
+
+    // Verify flat binary extraction with llvm-objcopy -O binary (if available):
+    // byte 0 of flat image MUST match byte 0 of .text.boot (not ELF magic!).
+    let objcopy: Array<U8> = [];
+    if process_find_str_in_path("llvm-objcopy", &objcopy) {
+        let flat_out: Array<U8> = [];
+        path_join_str(&work, "kernel.bin", &flat_out);
+        let cwd: Array<U8> = [];
+        let _ = binbuf_write_str(&cwd, ".");
+        let av: Array<U8> = [];
+        argv_push_bytes(&av, &objcopy);
+        argv_push_str(&av, "-O");
+        argv_push_str(&av, "binary");
+        argv_push_bytes(&av, &elf_out);
+        argv_push_bytes(&av, &flat_out);
+        let r = process_run(&objcopy, &av, &cwd);
+        assert(r.spawn_err == 0 && r.exit_code == 0);
+        let flat: Array<U8> = [];
+        assert(cli_read_file_all(&flat_out, &flat));
+        assert(flat.length >= 8200u32);
+        // First 4 bytes are the patched auipc instruction, identical to ELF offset 0x1000.
+        assert(binbuf_read_u32_le(&flat, 0u32) == binbuf_read_u32_le(&bin, 4096u32));
+        // .rodata at flat offset 0x1000, .data magic at flat offset 0x2000.
+        assert(binbuf_read_u64_le(&flat, 4096u32 + 32u32) == v_stack_top);
+        assert(binbuf_read_u64_le(&flat, 8192u32) == 1234605616436508552u64); // 0x1122334455667788
+    }
+
+    // Also verify RV64 lui+addi (R_RISCV_HI20/LO12_I) at signed-32-reachable base 0x40000000.
+    let s_hi: Array<U8> = [];
+    let o_hi: Array<U8> = [];
+    let e_hi: Array<U8> = [];
+    path_join_str(&work, "rv_hi.S", &s_hi);
+    path_join_str(&work, "rv_hi.o", &o_hi);
+    path_join_str(&work, "rv_hi.elf", &e_hi);
+    let hi_asm: Array<U8> = [];
+    let _ = binbuf_write_str(&hi_asm, ".section .text.boot,\"ax\",@progbits\n.globl _start\n_start:\n");
+    let _ = binbuf_write_str(&hi_asm, "  lui sp, %hi(__stack_top)\n  addi sp, sp, %lo(__stack_top)\n");
+    let _ = binbuf_write_str(&hi_asm, "  lui t0, %hi(__bss_start)\n  addi t0, t0, %lo(__bss_start)\n  ret\n");
+    let _ = binbuf_write_str(&hi_asm, ".section .bss,\"aw\",@nobits\n.zero 64\n");
+    assert(cli_write_file_all(&s_hi, &hi_asm));
+    assert(tel_run_clang_asm("riscv64", &s_hi, &o_hi));
+    let objs_hi: Array<U8> = [];
+    cli_pack_push_bytes(&objs_hi, &o_hi);
+    let opts_hi: Array<U8> = [];
+    cli_pack_push_str(&opts_hi, "B:0x40000000");
+    assert(el_link_static_elf64(&objs_hi, &opts_hi, &e_hi, 243u32) == 0);
+    let bin_hi: Array<U8> = [];
+    assert(cli_read_file_all(&e_hi, &bin_hi));
+    assert(tel_find_sym_val(&bin_hi, "__stack_top", &sv)); let hi_sp = sv[0u32];
+    assert(tel_find_sym_val(&bin_hi, "__bss_start", &sv)); let hi_bss = sv[0u32];
+    assert(tel_decode_rv_lui_addi(&bin_hi, 4096u32) == hi_sp);
+    assert(tel_decode_rv_lui_addi(&bin_hi, 4096u32 + 8u32) == hi_bss);
+
+    cli_remove_tree(&work);
+}
+
+test "elf_linker: bare-metal x86_64 higher-half (0xFFFFFFFF80000000) and AArch64 (0x80200000)" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-bm-xarch-", &work));
+
+    // 1. x86_64 higher-half kernel at 0xFFFFFFFF80000000 (full 64-bit U64 base, no 32-bit truncation!)
+    let sx: Array<U8> = [];
+    let ox: Array<U8> = [];
+    let ex: Array<U8> = [];
+    path_join_str(&work, "x64_bm.S", &sx);
+    path_join_str(&work, "x64_bm.o", &ox);
+    path_join_str(&work, "x64_bm.elf", &ex);
+    let x_asm: Array<U8> = [];
+    let _ = binbuf_write_str(&x_asm, ".section .text,\"ax\",@progbits\n.globl kmain\nkmain:\n  ret\n");
+    let _ = binbuf_write_str(&x_asm, ".section .text.boot,\"ax\",@progbits\n.globl _start\n_start:\n");
+    let _ = binbuf_write_str(&x_asm, "  movabsq $__stack_top, %rsp\n  leaq __bss_start(%rip), %rdi\n  leaq __bss_end(%rip), %rsi\n  call kmain\n");
+    let _ = binbuf_write_str(&x_asm, ".section .data,\"aw\",@progbits\n.balign 8\n.globl x64_ptrs\nx64_ptrs:\n  .quad __bss_start\n  .quad __bss_end\n  .quad __stack_top\n");
+    let _ = binbuf_write_str(&x_asm, ".section .bss,\"aw\",@nobits\n.balign 16\n.zero 128\n");
+    assert(cli_write_file_all(&sx, &x_asm));
+    assert(tel_run_clang_asm("x86_64", &sx, &ox));
+
+    let objs_x: Array<U8> = [];
+    cli_pack_push_bytes(&objs_x, &ox);
+    let opts_x: Array<U8> = [];
+    cli_pack_push_str(&opts_x, "B:0xFFFFFFFF80000000");
+    cli_pack_push_str(&opts_x, "S:0x2000");
+    assert(el_link_static_elf64(&objs_x, &opts_x, &ex, 62u32) == 0);
+
+    let bin_x: Array<U8> = [];
+    assert(cli_read_file_all(&ex, &bin_x));
+    assert(ew_check_freestanding_elf(&bin_x));
+    let hh_base: U64 = 18446744071562067968u64; // 0xFFFFFFFF80000000
+    assert(binbuf_read_u64_le(&bin_x, 24u32) == hh_base);
+    let sv: Array<U64> = [];
+    assert(tel_find_sym_val(&bin_x, "__bss_start", &sv)); let xbss0 = sv[0u32];
+    assert(tel_find_sym_val(&bin_x, "__bss_end", &sv)); let xbss1 = sv[0u32];
+    assert(tel_find_sym_val(&bin_x, "__stack_top", &sv)); let xsp = sv[0u32];
+    assert(xbss0 > hh_base && xbss1 == xbss0 + 128u64);
+    assert(xsp == ((xbss1 + 15u64) & (0u64 - 16u64)) + 8192u64);
+    // Verify movabsq $__stack_top, %rsp (opcode 48 bc + 8-byte U64 immediate at offset 0x1002).
+    assert(bin_x[4096u32] == 72u8 && bin_x[4097u32] == 188u8);
+    assert(binbuf_read_u64_le(&bin_x, 4098u32) == xsp);
+    // Verify RW segment data pointers match full 64-bit addresses.
+    let phoff_x = u32_low(binbuf_read_u64_le(&bin_x, 32u32));
+    let phnum_x = u32_from_u16(binbuf_read_u16_le(&bin_x, 56u32));
+    assert(phnum_x == 2u32); // RX + RW (empty RO omitted!)
+    let rw_off_x = u32_low(binbuf_read_u64_le(&bin_x, phoff_x + 56u32 + 8u32));
+    assert(binbuf_read_u64_le(&bin_x, rw_off_x) == xbss0);
+    assert(binbuf_read_u64_le(&bin_x, rw_off_x + 8u32) == xbss1);
+    assert(binbuf_read_u64_le(&bin_x, rw_off_x + 16u32) == xsp);
+
+    // 2. AArch64 bare-metal at 0x80200000 (4 KiB segments, ADRP+ADD for __stack_top/__bss_start)
+    let sa: Array<U8> = [];
+    let oa: Array<U8> = [];
+    let ea: Array<U8> = [];
+    path_join_str(&work, "arm_bm.S", &sa);
+    path_join_str(&work, "arm_bm.o", &oa);
+    path_join_str(&work, "arm_bm.elf", &ea);
+    let a_asm: Array<U8> = [];
+    let _ = binbuf_write_str(&a_asm, ".section .text,\"ax\",@progbits\n.globl kmain\nkmain:\n  ret\n");
+    let _ = binbuf_write_str(&a_asm, ".section .text.boot,\"ax\",@progbits\n.globl _start\n_start:\n");
+    let _ = binbuf_write_str(&a_asm, "  adrp x0, __stack_top\n  add x0, x0, :lo12:__stack_top\n  mov sp, x0\n");
+    let _ = binbuf_write_str(&a_asm, "  adrp x1, __bss_start\n  add x1, x1, :lo12:__bss_start\n");
+    let _ = binbuf_write_str(&a_asm, "  adrp x2, __bss_end\n  add x2, x2, :lo12:__bss_end\n  bl kmain\n");
+    let _ = binbuf_write_str(&a_asm, ".section .bss,\"aw\",@nobits\n.balign 8\n.zero 64\n");
+    assert(cli_write_file_all(&sa, &a_asm));
+    assert(tel_run_clang_asm("aarch64", &sa, &oa));
+
+    let objs_a: Array<U8> = [];
+    cli_pack_push_bytes(&objs_a, &oa);
+    let opts_a: Array<U8> = [];
+    cli_pack_push_str(&opts_a, "B:0x80200000");
+    assert(el_link_static_elf64(&objs_a, &opts_a, &ea, 183u32) == 0);
+
+    let bin_a: Array<U8> = [];
+    assert(cli_read_file_all(&ea, &bin_a));
+    assert(ew_check_freestanding_elf(&bin_a));
+    let arm_base: U64 = 2149580800u64; // 0x80200000
+    assert(binbuf_read_u64_le(&bin_a, 24u32) == arm_base);
+    let phoff_a = u32_low(binbuf_read_u64_le(&bin_a, 32u32));
+    let phnum_a = u32_from_u16(binbuf_read_u16_le(&bin_a, 56u32));
+    assert(phnum_a == 2u32); // RX + RW
+    // Must use 4 KiB p_align on bare-metal AArch64 (not 64 KiB Linux userspace alignment).
+    assert(binbuf_read_u64_le(&bin_a, phoff_a + 48u32) == 4096u64);
+    assert(binbuf_read_u64_le(&bin_a, phoff_a + 56u32 + 48u32) == 4096u64);
+    assert(binbuf_read_u64_le(&bin_a, phoff_a + 56u32 + 16u32) == arm_base + 4096u64);
+    assert(tel_find_sym_val(&bin_a, "__stack_top", &sv)); let asp = sv[0u32];
+    assert(tel_find_sym_val(&bin_a, "__bss_start", &sv)); let abss0 = sv[0u32];
+    assert(tel_find_sym_val(&bin_a, "__bss_end", &sv)); let abss1 = sv[0u32];
+    assert(tel_decode_arm64_adrp_add(&bin_a, 4096u32, arm_base) == asp);
+    assert(tel_decode_arm64_adrp_add(&bin_a, 4096u32 + 12u32, arm_base + 12u64) == abss0);
+    assert(tel_decode_arm64_adrp_add(&bin_a, 4096u32 + 20u32, arm_base + 20u64) == abss1);
+
+    cli_remove_tree(&work);
+}
+
+test "elf_linker: bare-metal option validation rejects unaligned base, invalid hex, and U64 overflow" {
+    // Direct parser checks
+    let out_u64: Array<U64> = [];
+    let s: Array<U8> = [];
+    let _ = binbuf_write_str(&s, "0x80200000");
+    assert(el_parse_u64_addr(&s, 0u32, s.length, &out_u64) && out_u64[0u32] == 2149580800u64);
+    binbuf_clear(&s); let _ = binbuf_write_str(&s, "0xFFFFFFFF80000000");
+    assert(el_parse_u64_addr(&s, 0u32, s.length, &out_u64) && out_u64[0u32] == 18446744071562067968u64);
+    binbuf_clear(&s); let _ = binbuf_write_str(&s, "18446744073709551615");
+    assert(el_parse_u64_addr(&s, 0u32, s.length, &out_u64) && out_u64[0u32] == 18446744073709551615u64);
+    binbuf_clear(&s); let _ = binbuf_write_str(&s, "18446744073709551616");
+    assert(!el_parse_u64_addr(&s, 0u32, s.length, &out_u64));
+    binbuf_clear(&s); let _ = binbuf_write_str(&s, "0x10000000000000000");
+    assert(!el_parse_u64_addr(&s, 0u32, s.length, &out_u64));
+    binbuf_clear(&s); let _ = binbuf_write_str(&s, "0x");
+    assert(!el_parse_u64_addr(&s, 0u32, s.length, &out_u64));
+    binbuf_clear(&s); let _ = binbuf_write_str(&s, "0x8020g000");
+    assert(!el_parse_u64_addr(&s, 0u32, s.length, &out_u64));
+    binbuf_clear(&s); let _ = binbuf_write_str(&s, "-0x1000");
+    assert(!el_parse_u64_addr(&s, 0u32, s.length, &out_u64));
+
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-bm-neg-", &work));
+    let obj: Array<U8> = [];
+    let exe: Array<U8> = [];
+    path_join_str(&work, "ok.o", &obj);
+    path_join_str(&work, "out.elf", &exe);
+    let buf: Array<U8> = [];
+    tel_build_synthetic_elf64(&buf);
+    assert(cli_write_file_all(&obj, &buf));
+    let objs: Array<U8> = [];
+    cli_pack_push_bytes(&objs, &obj);
+
+    let opts: Array<U8> = [];
+    // Unaligned bases -> rc 1
+    cli_pack_push_str(&opts, "B:0x80200001");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "B:0x80200800");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    // Zero base -> rc 1
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "B:0x0");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    // Invalid hex / empty -> rc 1
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "B:0xZZZZ");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "B:");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    // Parse overflow (> U64_MAX) -> rc 1
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "B:0x10000000000000000");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    // Virtual address space overflow (base = 0xFFFFFFFFFFFFF000 + stack 0x10000 wraps U64) -> rc 1
+    binbuf_clear(&opts);
+    cli_pack_push_str(&opts, "B:0xFFFFFFFFFFFFF000");
+    cli_pack_push_str(&opts, "S:0x10000");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    // Invalid stack sizes (0, non-16-aligned, overflow, bad hex) -> rc 1
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "S:0");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "S:17");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "S:0x10000000000000000");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "S:not_hex");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+
+    // Bare-metal section alignment > 4096 (0x2000) must fail cleanly (rc 1).
+    tel_build_synthetic_elf64(&buf);
+    binbuf_patch_u64_le(&buf, 232u32 + 128u32 + 48u32, 8192u64); // .text sh_addralign = 8192
+    assert(cli_write_file_all(&obj, &buf));
+    binbuf_clear(&opts); cli_pack_push_str(&opts, "B:0x80200000");
+    assert(el_link_static_elf64(&objs, &opts, &exe, 62u32) == 1);
+
+    cli_remove_tree(&work);
+}
+
+// Build a deterministic RV64 ET_REL object with:
+//   - 0-byte 16-byte-aligned .text.boot
+//   - 12-byte 4-byte-aligned .text defining _start at offset 0 (ends at unaligned +12)
+//   - 0-byte 16-byte-aligned .data
+// Avoids assembler version differences (e.g. LLVM 18 emitting R_RISCV_ALIGN for .balign 16 in code).
+fn tel_build_synthetic_bm_empty_secs(out: Ref<Array<U8>>) -> Unit {
+    binbuf_clear(out);
+    // [0..64): ELF64 header (ET_REL, EM_RISCV=243, shoff=224, shnum=7, shstrndx=1)
+    let _ = binbuf_write_u8(out, 127u8);
+    let _ = binbuf_write_str(out, "ELF");
+    let _ = binbuf_write_u8(out, 2u8); // ELFCLASS64
+    let _ = binbuf_write_u8(out, 1u8); // ELFDATA2LSB
+    let _ = binbuf_write_u8(out, 1u8); // EV_CURRENT
+    let _ = binbuf_write_zeros(out, 9u32);
+    let _ = binbuf_write_u16_le(out, 1u16);   // ET_REL
+    let _ = binbuf_write_u16_le(out, 243u16); // EM_RISCV
+    let _ = binbuf_write_u32_le(out, 1u32);
+    let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 224u64); // e_shoff
+    let _ = binbuf_write_u32_le(out, 4u32);   // EF_RISCV_FLOAT_ABI_DOUBLE
+    let _ = binbuf_write_u16_le(out, 64u16);
+    let _ = binbuf_write_u16_le(out, 0u16);
+    let _ = binbuf_write_u16_le(out, 0u16);
+    let _ = binbuf_write_u16_le(out, 64u16);
+    let _ = binbuf_write_u16_le(out, 7u16);   // e_shnum
+    let _ = binbuf_write_u16_le(out, 1u16);   // e_shstrndx
+
+    // [64..128): .shstrtab
+    // off 1:".shstrtab", 11:".text.boot", 22:".text", 28:".data", 34:".symtab", 42:".strtab"
+    let shstr_start = out.length;
+    let _ = binbuf_write_u8(out, 0u8);
+    let _ = binbuf_write_cstr(out, ".shstrtab");
+    let _ = binbuf_write_cstr(out, ".text.boot");
+    let _ = binbuf_write_cstr(out, ".text");
+    let _ = binbuf_write_cstr(out, ".data");
+    let _ = binbuf_write_cstr(out, ".symtab");
+    let _ = binbuf_write_cstr(out, ".strtab");
+    let _ = binbuf_write_zeros(out, 64u32 - (out.length - shstr_start));
+
+    // [128..140): .text (12 bytes: nop; nop; ret) + [140..144) pad
+    let _ = binbuf_write_u32_le(out, 19u32);    // nop (addi x0, x0, 0)
+    let _ = binbuf_write_u32_le(out, 19u32);    // nop
+    let _ = binbuf_write_u32_le(out, 32871u32); // ret (jalr x0, x1, 0)
+    let _ = binbuf_write_zeros(out, 4u32);
+
+    // [144..192): .symtab (null + GLOBAL FUNC _start in sec 3)
+    let _ = binbuf_write_zeros(out, 24u32);
+    let _ = binbuf_write_u32_le(out, 1u32);
+    let _ = binbuf_write_u8(out, 18u8);
+    let _ = binbuf_write_u8(out, 0u8);
+    let _ = binbuf_write_u16_le(out, 3u16);
+    let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 12u64);
+
+    // [192..224): .strtab
+    let str_start = out.length;
+    let _ = binbuf_write_u8(out, 0u8);
+    let _ = binbuf_write_cstr(out, "_start");
+    let _ = binbuf_write_zeros(out, 32u32 - (out.length - str_start));
+
+    // [224..672): 7 section headers
+    // 0: SHT_NULL
+    let _ = binbuf_write_zeros(out, 64u32);
+    // 1: .shstrtab
+    let _ = binbuf_write_u32_le(out, 1u32); let _ = binbuf_write_u32_le(out, 3u32);
+    let _ = binbuf_write_u64_le(out, 0u64); let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 64u64); let _ = binbuf_write_u64_le(out, 64u64);
+    let _ = binbuf_write_u32_le(out, 0u32); let _ = binbuf_write_u32_le(out, 0u32);
+    let _ = binbuf_write_u64_le(out, 1u64); let _ = binbuf_write_u64_le(out, 0u64);
+    // 2: .text.boot (size=0, align=16, AX)
+    let _ = binbuf_write_u32_le(out, 11u32); let _ = binbuf_write_u32_le(out, 1u32);
+    let _ = binbuf_write_u64_le(out, 6u64); let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 128u64); let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u32_le(out, 0u32); let _ = binbuf_write_u32_le(out, 0u32);
+    let _ = binbuf_write_u64_le(out, 16u64); let _ = binbuf_write_u64_le(out, 0u64);
+    // 3: .text (size=12, align=4, AX)
+    let _ = binbuf_write_u32_le(out, 22u32); let _ = binbuf_write_u32_le(out, 1u32);
+    let _ = binbuf_write_u64_le(out, 6u64); let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 128u64); let _ = binbuf_write_u64_le(out, 12u64);
+    let _ = binbuf_write_u32_le(out, 0u32); let _ = binbuf_write_u32_le(out, 0u32);
+    let _ = binbuf_write_u64_le(out, 4u64); let _ = binbuf_write_u64_le(out, 0u64);
+    // 4: .data (size=0, align=16, WA)
+    let _ = binbuf_write_u32_le(out, 28u32); let _ = binbuf_write_u32_le(out, 1u32);
+    let _ = binbuf_write_u64_le(out, 3u64); let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 140u64); let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u32_le(out, 0u32); let _ = binbuf_write_u32_le(out, 0u32);
+    let _ = binbuf_write_u64_le(out, 16u64); let _ = binbuf_write_u64_le(out, 0u64);
+    // 5: .symtab (link=6, info=1, entsize=24)
+    let _ = binbuf_write_u32_le(out, 34u32); let _ = binbuf_write_u32_le(out, 2u32);
+    let _ = binbuf_write_u64_le(out, 0u64); let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 144u64); let _ = binbuf_write_u64_le(out, 48u64);
+    let _ = binbuf_write_u32_le(out, 6u32); let _ = binbuf_write_u32_le(out, 1u32);
+    let _ = binbuf_write_u64_le(out, 8u64); let _ = binbuf_write_u64_le(out, 24u64);
+    // 6: .strtab
+    let _ = binbuf_write_u32_le(out, 42u32); let _ = binbuf_write_u32_le(out, 3u32);
+    let _ = binbuf_write_u64_le(out, 0u64); let _ = binbuf_write_u64_le(out, 0u64);
+    let _ = binbuf_write_u64_le(out, 192u64); let _ = binbuf_write_u64_le(out, 32u64);
+    let _ = binbuf_write_u32_le(out, 0u32); let _ = binbuf_write_u32_le(out, 0u32);
+    let _ = binbuf_write_u64_le(out, 1u64); let _ = binbuf_write_u64_le(out, 0u64);
+}
+
+test "elf_linker: bare-metal edge cases (0-byte aligned .data, user symbol override, SHN_COMMON)" {
+    let work: Array<U8> = [];
+    assert(cli_make_temp_dir("dew-el-bm-edge-", &work));
+
+    // 1. 0-byte 16B-aligned .data and 0-byte 16B-aligned .text.boot after 12B .text
+    //    must NOT fabricate a phantom RW PT_LOAD or shift _start off 0x80200000.
+    let o1: Array<U8> = [];
+    let e1: Array<U8> = [];
+    path_join_str(&work, "empty_data.o", &o1);
+    path_join_str(&work, "empty_data.elf", &e1);
+    let synth1: Array<U8> = [];
+    tel_build_synthetic_bm_empty_secs(&synth1);
+    assert(cli_write_file_all(&o1, &synth1));
+    let objs1: Array<U8> = [];
+    cli_pack_push_bytes(&objs1, &o1);
+    let opts1: Array<U8> = [];
+    cli_pack_push_str(&opts1, "B:0x80200000");
+    assert(el_link_static_elf64(&objs1, &opts1, &e1, 243u32) == 0);
+    let bin1: Array<U8> = [];
+    assert(cli_read_file_all(&e1, &bin1));
+    assert(binbuf_read_u64_le(&bin1, 24u32) == 2149580800u64); // _start at exact 0x80200000
+    assert(u32_from_u16(binbuf_read_u16_le(&bin1, 56u32)) == 1u32); // ONLY RX PT_LOAD (no phantom RW!)
+    let phoff1 = u32_low(binbuf_read_u64_le(&bin1, 32u32));
+    assert(binbuf_read_u64_le(&bin1, phoff1 + 32u32) == 12u64); // RX p_filesz == 12
+    assert(binbuf_read_u64_le(&bin1, phoff1 + 40u32) == 12u64); // RX p_memsz == 12
+
+    // 2. User-defined __bss_start / __stack_top override linker synthesis.
+    let s2: Array<U8> = [];
+    let o2: Array<U8> = [];
+    let e2: Array<U8> = [];
+    path_join_str(&work, "override.S", &s2);
+    path_join_str(&work, "override.o", &o2);
+    path_join_str(&work, "override.elf", &e2);
+    let asm2: Array<U8> = [];
+    let _ = binbuf_write_str(&asm2, ".globl __bss_start\n.set __bss_start, 0x80300000\n");
+    let _ = binbuf_write_str(&asm2, ".globl __stack_top\n.set __stack_top, 0x80400000\n");
+    let _ = binbuf_write_str(&asm2, ".section .text.boot,\"ax\",@progbits\n.globl _start\n_start:\n  ret\n");
+    let _ = binbuf_write_str(&asm2, ".section .rodata,\"a\",@progbits\n.balign 8\n  .quad __bss_start\n  .quad __stack_top\n");
+    assert(cli_write_file_all(&s2, &asm2));
+    assert(tel_run_clang_asm("riscv64", &s2, &o2));
+    let objs2: Array<U8> = [];
+    cli_pack_push_bytes(&objs2, &o2);
+    assert(el_link_static_elf64(&objs2, &opts1, &e2, 243u32) == 0);
+    let bin2: Array<U8> = [];
+    assert(cli_read_file_all(&e2, &bin2));
+    let sv: Array<U64> = [];
+    assert(tel_find_sym_val(&bin2, "__bss_start", &sv) && sv[0u32] == 2150629376u64); // 0x80300000
+    assert(tel_find_sym_val(&bin2, "__stack_top", &sv) && sv[0u32] == 2151677952u64); // 0x80400000
+
+    // 3. SHN_COMMON symbol is covered by [__bss_start, __bss_end) and precedes __stack_top.
+    let s3: Array<U8> = [];
+    let o3: Array<U8> = [];
+    let e3: Array<U8> = [];
+    path_join_str(&work, "bm_comm.S", &s3);
+    path_join_str(&work, "bm_comm.o", &o3);
+    path_join_str(&work, "bm_comm.elf", &e3);
+    let asm3: Array<U8> = [];
+    let _ = binbuf_write_str(&asm3, ".comm bm_common_buf, 64, 16\n");
+    let _ = binbuf_write_str(&asm3, ".section .text.boot,\"ax\",@progbits\n.globl _start\n_start:\n  ret\n");
+    let _ = binbuf_write_str(&asm3, ".section .rodata,\"a\",@progbits\n.balign 8\n  .quad __bss_start\n  .quad __bss_end\n  .quad __stack_top\n  .quad bm_common_buf\n");
+    assert(cli_write_file_all(&s3, &asm3));
+    assert(tel_run_clang_asm("riscv64", &s3, &o3));
+    let objs3: Array<U8> = [];
+    cli_pack_push_bytes(&objs3, &o3);
+    let opts3: Array<U8> = [];
+    cli_pack_push_str(&opts3, "B:0x80200000");
+    cli_pack_push_str(&opts3, "S:0x1000");
+    assert(el_link_static_elf64(&objs3, &opts3, &e3, 243u32) == 0);
+    let bin3: Array<U8> = [];
+    assert(cli_read_file_all(&e3, &bin3));
+    assert(tel_find_sym_val(&bin3, "__bss_start", &sv)); let c_b0 = sv[0u32];
+    assert(tel_find_sym_val(&bin3, "__bss_end", &sv)); let c_b1 = sv[0u32];
+    assert(tel_find_sym_val(&bin3, "__stack_top", &sv)); let c_sp = sv[0u32];
+    assert(tel_find_sym_val(&bin3, "bm_common_buf", &sv)); let c_sym = sv[0u32];
+    assert(c_sym >= c_b0 && c_sym + 64u64 <= c_b1);
+    assert(c_sp >= c_b1 + 4096u64);
+
+    cli_remove_tree(&work);
+}

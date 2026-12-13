@@ -33,7 +33,7 @@ Running `just tools` produces compact, static binaries in `build/` (and in Linux
 | `dew bench [OPTIONS] [SOURCE ...]` | Discover, compile, link, and statistically measure `bench "..." { ... }` cases. |
 | `dew fmt [OPTIONS] [FILE ...]` | Format Dew source files using the zero-AST streaming formatter. |
 | `dew dump ir [OPTIONS] [SOURCE ...]` | Print the retained SSA IR tape (stdout by default, or `-o PATH` / `--file PATH`). |
-| `dew link [OPTIONS] OBJECT -o OUTPUT` | Link a pre-compiled Dew `.o` or `.wasm` artifact using the native, WASI, or Wasm-JS linker. |
+| `dew link [OPTIONS] OBJECT [OBJECT ...] -o OUTPUT` | Link one or more pre-compiled Dew `.o` or `.wasm` artifacts using the native, bare-metal, WASI, or Wasm-JS linker. |
 | `dew debug [OPTIONS] ...` | Launch `dewbug` or build a split-symbol debug bundle. |
 | `dew install [PACKAGE ...]` | Install and lock `dew.json` package dependencies (dispatches to `dewpkg install`). |
 | `dew help [SUBCOMMAND]` | Show top-level or subcommand usage. |
@@ -108,6 +108,8 @@ Shared by `build`, `run`, `test`, `bench`, and `link`:
 | `-L DIR` / `--link-dir DIR` | Add native library search directory (repeatable). |
 | `-l LIB` / `--link-lib LIB` | Link a system/external library (repeatable). |
 | `--link-arg ARG` | Pass a raw argument to the native linker (repeatable). |
+| `--text-base ADDR` / `--image-base ADDR` | With `--os none`, set the 4 KiB-aligned bare-metal ELF64 load/text base address (hex `0x...` or decimal U64, e.g. `0x80200000`), placing `.text.boot` strictly at `ADDR` with 4 KiB `PT_LOAD` segments and synthesized `__bss_start`/`__bss_end`/`__stack_top` symbols. |
+| `--stack-size BYTES` | With `--os none`, reserve a 16-byte-aligned bare-metal stack above `__bss_end` for `__stack_top` (default `65536` bytes when `__stack_top` is referenced). |
 | `--host-tls` | Link the Linux host OpenSSL TLS provider. |
 | `--macos-sdk PATH` | macOS SDK path for macOS native linking. |
 | `--esm-import NS[=SPEC]` | Declare a static ESM import for `wasm32-js` (repeatable). |
