@@ -1,0 +1,1711 @@
+// Deterministic SplitMix64 direct 7-word SSA-tape & schedule generator (`dewtapefuzz`).
+//
+// Bypasses the Dew expression/statement parser by emitting raw 7-word SSA tapes
+// `[op, a, b, c, d, e, ty]` directly via `--tape-ir` bodies, stressing:
+//   - Randomized DAG & CFG shapes (diamonds with OP_PHI + OP_MUTABLE_PHI, 3/4-way
+//     multi-predecessor merge blocks, nested loops with continue/break edges, early
+//     OP_RETURN paths, OP_UNREACHABLE blocks with dead pure rows & shared OP_CONST,
+//     standalone OP_SELECT targeting OP_PHI, and multi-hop OP_ALIAS chains)
+//   - Randomized topological operand schedules via Kahn's algorithm with SplitMix64
+//     ready-frontier selection (interleaving independent chains, long live ranges
+//     crossing nested loops, branches, and calls to stress Belady's MIN & spilling)
+//   - Diverse scalar types (I32, U32, I64, U64, Bool, F64), bitwise/shifts/comparisons/
+//     selects/guarded div-rem/const-LHS ops, conversions, and multi-function OP_CALLs
+//   - Bit-exact deterministic U64 checksum across x86_64, aarch64, riscv64, wasm32-wasi
+//     in both `--opt=debug` and `--opt=release` with `--verify-after-each-pass` and `-Dclobber=true`.
+
+// ============================================================================
+// SSA Tape Schema Constants (matching self_host/ir_opcodes.dew)
+// ============================================================================
+const TF_STRIDE: U32 = 7
+const TF_FIRST_ROW: U32 = 7
+
+const TF_TY_VOID: U32 = 0
+const TF_TY_U32: U32 = 1
+const TF_TY_I32: U32 = 2
+const TF_TY_U64: U32 = 3
+const TF_TY_I64: U32 = 4
+const TF_TY_BOOL: U32 = 5
+const TF_TY_F64: U32 = 9
+
+const TF_OP_CONST: U32 = 0
+const TF_OP_PARAM: U32 = 1
+const TF_OP_BINDING: U32 = 2
+const TF_OP_ALIAS: U32 = 3
+const TF_OP_CALL: U32 = 4
+const TF_OP_ARG_LINK: U32 = 5
+const TF_OP_U32_LOW: U32 = 9
+const TF_OP_U32_HIGH: U32 = 10
+const TF_OP_U32_PAIR: U32 = 11
+const TF_OP_BLOCK: U32 = 21
+const TF_OP_BRANCH: U32 = 22
+const TF_OP_EDGE: U32 = 23
+const TF_OP_PHI: U32 = 24
+const TF_OP_RETURN: U32 = 25
+const TF_OP_SELECT: U32 = 26
+const TF_OP_EDGE_MOVE: U32 = 36
+const TF_OP_MUTABLE_PHI: U32 = 38
+const TF_OP_GUARD_ZERO: U32 = 40
+const TF_OP_GUARD_DIV_OVERFLOW: U32 = 41
+const TF_OP_GUARD_TRUE: U32 = 42
+const TF_OP_BLACK_BOX: U32 = 43
+const TF_OP_UNREACHABLE: U32 = 46
+const TF_OP_TRAP: U32 = 56
+const TF_OP_U32_FROM_U8: U32 = 63
+
+const TF_OP_I32_EQZ: U32 = 69
+const TF_OP_I32_EQ: U32 = 70
+const TF_OP_I32_NE: U32 = 71
+const TF_OP_I32_LT_S: U32 = 72
+const TF_OP_I32_LT_U: U32 = 73
+const TF_OP_I32_GT_S: U32 = 74
+const TF_OP_I32_GT_U: U32 = 75
+const TF_OP_I32_LE_S: U32 = 76
+const TF_OP_I32_LE_U: U32 = 77
+const TF_OP_I32_GE_S: U32 = 78
+const TF_OP_I32_GE_U: U32 = 79
+
+const TF_OP_I64_EQZ: U32 = 80
+const TF_OP_I64_EQ: U32 = 81
+const TF_OP_I64_NE: U32 = 82
+const TF_OP_I64_LT_S: U32 = 83
+const TF_OP_I64_LT_U: U32 = 84
+const TF_OP_I64_GT_S: U32 = 85
+const TF_OP_I64_GT_U: U32 = 86
+const TF_OP_I64_LE_S: U32 = 87
+const TF_OP_I64_LE_U: U32 = 88
+const TF_OP_I64_GE_S: U32 = 89
+const TF_OP_I64_GE_U: U32 = 90
+
+const TF_OP_F64_EQ: U32 = 97
+const TF_OP_F64_NE: U32 = 98
+const TF_OP_F64_LT: U32 = 99
+const TF_OP_F64_GT: U32 = 100
+const TF_OP_F64_LE: U32 = 101
+const TF_OP_F64_GE: U32 = 102
+
+const TF_OP_I32_ADD: U32 = 106
+const TF_OP_I32_SUB: U32 = 107
+const TF_OP_I32_MUL: U32 = 108
+const TF_OP_I32_DIV_S: U32 = 109
+const TF_OP_I32_DIV_U: U32 = 110
+const TF_OP_I32_REM_S: U32 = 111
+const TF_OP_I32_REM_U: U32 = 112
+const TF_OP_I32_AND: U32 = 113
+const TF_OP_I32_OR: U32 = 114
+const TF_OP_I32_XOR: U32 = 115
+const TF_OP_I32_SHL: U32 = 116
+const TF_OP_I32_SHR_S: U32 = 117
+const TF_OP_I32_SHR_U: U32 = 118
+
+const TF_OP_I64_ADD: U32 = 124
+const TF_OP_I64_SUB: U32 = 125
+const TF_OP_I64_MUL: U32 = 126
+const TF_OP_I64_DIV_S: U32 = 127
+const TF_OP_I64_DIV_U: U32 = 128
+const TF_OP_I64_REM_S: U32 = 129
+const TF_OP_I64_REM_U: U32 = 130
+const TF_OP_I64_AND: U32 = 131
+const TF_OP_I64_OR: U32 = 132
+const TF_OP_I64_XOR: U32 = 133
+const TF_OP_I64_SHL: U32 = 134
+const TF_OP_I64_SHR_S: U32 = 135
+const TF_OP_I64_SHR_U: U32 = 136
+
+const TF_OP_F64_NEG: U32 = 154
+const TF_OP_F64_SQRT: U32 = 159
+const TF_OP_F64_ADD: U32 = 160
+const TF_OP_F64_SUB: U32 = 161
+const TF_OP_F64_MUL: U32 = 162
+const TF_OP_F64_DIV: U32 = 163
+
+const TF_OP_I64_EXTEND_I32_S: U32 = 172
+const TF_OP_I64_EXTEND_I32_U: U32 = 173
+const TF_OP_I64_REINTERPRET_F64: U32 = 189
+const TF_OP_F64_REINTERPRET_I64: U32 = 191
+
+// ============================================================================
+// In-Memory 7-Word SSA Tape Builder
+// ============================================================================
+
+fn tb_init(tape: Ref<Array<U32>>) -> Unit {
+    tape.push(TF_OP_BINDING);
+    tape.push(0u32);
+    tape.push(0u32);
+    tape.push(0u32);
+    tape.push(0u32);
+    tape.push(0u32);
+    tape.push(0u32);
+}
+
+fn tb_push(tape: Ref<Array<U32>>, op: U32, a: U32, b: U32, c: U32, ty: U32) -> U32 {
+    let row = tape.length;
+    tape.push(op);
+    tape.push(a);
+    tape.push(b);
+    tape.push(c);
+    tape.push(0u32);
+    tape.push(0u32);
+    tape.push(ty);
+    row
+}
+
+fn tb_row(tape: Ref<Array<U32>>, op: U32, a: U32, b: U32, ty: U32) -> U32 {
+    tb_push(tape, op, a, b, 0u32, ty)
+}
+
+fn tb_const32(tape: Ref<Array<U32>>, ty: U32, val: U32) -> U32 {
+    tb_push(tape, TF_OP_CONST, val, 0u32, 0u32, ty)
+}
+
+fn tb_const64(tape: Ref<Array<U32>>, ty: U32, val: U64) -> U32 {
+    tb_push(tape, TF_OP_CONST, u32_low(val), u32_high(val), 0u32, ty)
+}
+
+fn tb_rand_i32_bits(r: Ref<Array<U64>>) -> U32 {
+    let pick = fuzz_rng_range(r, 10u32);
+    if pick == 0u32 { return 0u32; }
+    if pick == 1u32 { return 1u32; }
+    if pick == 2u32 { return 0xFFFF_FFFFu32; }
+    if pick == 3u32 { return 0x7FFF_FFFFu32; }
+    if pick == 4u32 { return 0x8000_0000u32; }
+    if pick == 5u32 { return 0xFFFF_FF80u32; }
+    if pick < 8u32 { return fuzz_rng_range(r, 513u32) - 256u32; }
+    fuzz_rng_u32(r)
+}
+
+fn tb_rand_u32_bits(r: Ref<Array<U64>>) -> U32 {
+    let pick = fuzz_rng_range(r, 10u32);
+    if pick == 0u32 { return 0u32; }
+    if pick == 1u32 { return 1u32; }
+    if pick == 2u32 { return 0xFFFF_FFFFu32; }
+    if pick == 3u32 { return 0x8000_0000u32; }
+    if pick == 4u32 { return 255u32; }
+    if pick == 5u32 { return 65535u32; }
+    if pick < 8u32 { return fuzz_rng_range(r, 1024u32); }
+    fuzz_rng_u32(r)
+}
+
+fn tb_rand_u64_bits(r: Ref<Array<U64>>) -> U64 {
+    let pick = fuzz_rng_range(r, 10u32);
+    if pick == 0u32 { return 0u64; }
+    if pick == 1u32 { return 1u64; }
+    if pick == 2u32 { return 0xFFFF_FFFF_FFFF_FFFFu64; }
+    if pick == 3u32 { return 0x8000_0000_0000_0000u64; }
+    if pick == 4u32 { return 0x7FFF_FFFF_FFFF_FFFFu64; }
+    if pick == 5u32 { return 0x9E37_79B9_7F4A_7C15u64; }
+    if pick < 8u32 { return u64_from_u32(fuzz_rng_range(r, 4096u32)); }
+    fuzz_rng_u64(r)
+}
+
+// Exact small dyadic IEEE-754 F64 bit patterns (multiples of 0.25 in [-12.0, +8.25])
+// so arithmetic stays bit-exact across native FMA and Wasm/debug unfused mul+add.
+fn tb_dyadic_f64_bits(pick: U32) -> U64 {
+    match pick % 16u32 {
+        0u32 => 0x0000_0000_0000_0000u64 // 0.0
+        1u32 => 0x3FD0_0000_0000_0000u64 // 0.25
+        2u32 => 0xBFD0_0000_0000_0000u64 // -0.25
+        3u32 => 0x3FE0_0000_0000_0000u64 // 0.5
+        4u32 => 0xBFE0_0000_0000_0000u64 // -0.5
+        5u32 => 0x3FE8_0000_0000_0000u64 // 0.75
+        6u32 => 0xBFE8_0000_0000_0000u64 // -0.75
+        7u32 => 0x3FF0_0000_0000_0000u64 // 1.0
+        8u32 => 0xBFF0_0000_0000_0000u64 // -1.0
+        9u32 => 0x3FF4_0000_0000_0000u64 // 1.25
+        10u32 => 0xBFF8_0000_0000_0000u64 // -1.5
+        11u32 => 0x4000_0000_0000_0000u64 // 2.0
+        12u32 => 0xC000_0000_0000_0000u64 // -2.0
+        13u32 => 0x4004_0000_0000_0000u64 // 2.5
+        14u32 => 0xC00A_0000_0000_0000u64 // -3.25
+        _ => 0x4010_0000_0000_0000u64 // 4.0
+    }
+}
+
+// Exact shrinking/unit power-of-two multipliers (keeps loop/DAG magnitudes bounded).
+fn tb_pow2_f64_bits(pick: U32) -> U64 {
+    match pick % 6u32 {
+        0u32 => 0x3FD0_0000_0000_0000u64 // 0.25
+        1u32 => 0xBFD0_0000_0000_0000u64 // -0.25
+        2u32 => 0x3FE0_0000_0000_0000u64 // 0.5
+        3u32 => 0xBFE0_0000_0000_0000u64 // -0.5
+        4u32 => 0x3FF0_0000_0000_0000u64 // 1.0
+        _ => 0xBFF0_0000_0000_0000u64 // -1.0
+    }
+}
+
+fn tb_div_pow2_f64_bits(pick: U32) -> U64 {
+    match pick % 4u32 {
+        0u32 => 0x4000_0000_0000_0000u64 // 2.0
+        1u32 => 0xC000_0000_0000_0000u64 // -2.0
+        2u32 => 0x4010_0000_0000_0000u64 // 4.0
+        _ => 0x4020_0000_0000_0000u64 // 8.0
+    }
+}
+
+fn tb_exact_square_f64_bits(pick: U32) -> U64 {
+    match pick % 4u32 {
+        0u32 => 0x3FD0_0000_0000_0000u64 // 0.25 -> 0.5
+        1u32 => 0x3FF0_0000_0000_0000u64 // 1.0  -> 1.0
+        2u32 => 0x4010_0000_0000_0000u64 // 4.0  -> 2.0
+        _ => 0x4022_0000_0000_0000u64 // 9.0  -> 3.0
+    }
+}
+
+// Optionally wrap `val` in a 1..4 hop OP_ALIAS chain to stress tape_normalize.dew.
+fn tb_maybe_alias(tape: Ref<Array<U32>>, r: Ref<Array<U64>>, val: U32, ty: U32, num: U32, den: U32) -> U32 {
+    if !fuzz_rng_chance(r, num, den) { return val; }
+    let hops = 1u32 + fuzz_rng_range(r, 4u32);
+    var cur = val;
+    var i = 0u32;
+    while i < hops {
+        cur = tb_row(tape, TF_OP_ALIAS, cur, 0u32, ty);
+        i = i + 1u32;
+    }
+    cur
+}
+
+// Exact replica of self_host/variables.dew:edge_move (doubly-linked edge list + phi list).
+fn tb_add_edge_move(tape: Ref<Array<U32>>, edge: U32, phi: U32, val: U32) -> U32 {
+    let mv = tb_push(tape, TF_OP_EDGE_MOVE, val, 0u32, 0u32, phi);
+    let tail = tape[edge + 5u32];
+    if tail == 0u32 {
+        tape[edge + 3u32] = mv;
+    } else {
+        tape[tail + 2u32] = mv;
+    }
+    tape[edge + 5u32] = mv;
+    tape[mv + 3u32] = tail;
+    tape[mv + 4u32] = edge;
+    tape[mv + 5u32] = tape[phi + 1u32];
+    tape[phi + 1u32] = mv;
+    mv
+}
+
+// Standalone OP_SELECT targeting an OP_PHI row.
+fn tb_select(tape: Ref<Array<U32>>, cond: U32, yes_v: U32, no_v: U32, ty: U32) -> U32 {
+    let sel = tb_push(tape, TF_OP_SELECT, yes_v, no_v, 0u32, cond);
+    let phi = tb_push(tape, TF_OP_PHI, sel, 0u32, 0u32, ty);
+    tape[sel + 3u32] = phi;
+    phi
+}
+
+// Guarded 32-bit div/rem with guaranteed safe non-zero, non-(-1) divisor.
+fn tb_safe_div_rem32(
+    tape: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    lhs: U32,
+    rhs: U32,
+    ty: U32,
+    is_rem: Bool
+) -> U32 {
+    let mask = tb_const32(tape, ty, 0x7FFFu32);
+    let one = tb_const32(tape, ty, 1u32);
+    let masked = tb_row(tape, TF_OP_I32_AND, rhs, mask, ty);
+    let safe = tb_row(tape, TF_OP_I32_OR, masked, one, ty);
+    let safe_use = tb_maybe_alias(tape, r, safe, ty, 1u32, 3u32);
+    let _ = tb_row(tape, TF_OP_GUARD_ZERO, safe_use, 0u32, TF_TY_VOID);
+    if ty == TF_TY_I32 {
+        let _ = tb_row(tape, TF_OP_GUARD_DIV_OVERFLOW, lhs, safe_use, TF_TY_VOID);
+        let op = if is_rem { TF_OP_I32_REM_S } else { TF_OP_I32_DIV_S };
+        return tb_row(tape, op, lhs, safe_use, ty);
+    }
+    let op = if is_rem { TF_OP_I32_REM_U } else { TF_OP_I32_DIV_U };
+    tb_row(tape, op, lhs, safe_use, ty)
+}
+
+// Guarded 64-bit div/rem with guaranteed safe non-zero, non-(-1) divisor.
+fn tb_safe_div_rem64(
+    tape: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    lhs: U32,
+    rhs: U32,
+    ty: U32,
+    is_rem: Bool
+) -> U32 {
+    let mask = tb_const64(tape, ty, 0x7FFFu64);
+    let one = tb_const64(tape, ty, 1u64);
+    let masked = tb_row(tape, TF_OP_I64_AND, rhs, mask, ty);
+    let safe = tb_row(tape, TF_OP_I64_OR, masked, one, ty);
+    let safe_use = tb_maybe_alias(tape, r, safe, ty, 1u32, 3u32);
+    let _ = tb_row(tape, TF_OP_GUARD_ZERO, safe_use, 0u32, TF_TY_VOID);
+    if ty == TF_TY_I64 {
+        let _ = tb_row(tape, TF_OP_GUARD_DIV_OVERFLOW, lhs, safe_use, TF_TY_VOID);
+        let op = if is_rem { TF_OP_I64_REM_S } else { TF_OP_I64_DIV_S };
+        return tb_row(tape, op, lhs, safe_use, ty);
+    }
+    let op = if is_rem { TF_OP_I64_REM_U } else { TF_OP_I64_DIV_U };
+    tb_row(tape, op, lhs, safe_use, ty)
+}
+
+// Canonicalize F64 -> U64 bits (normalizing NaN and -0.0) directly in SSA tape.
+fn tb_f64_to_u64(tape: Ref<Array<U32>>, fval: U32) -> U32 {
+    let zero_f = tb_const64(tape, TF_TY_F64, 0u64);
+    let is_nan = tb_row(tape, TF_OP_F64_NE, fval, fval, TF_TY_BOOL);
+    let is_zero = tb_row(tape, TF_OP_F64_EQ, fval, zero_f, TF_TY_BOOL);
+    let raw_i64 = tb_row(tape, TF_OP_I64_REINTERPRET_F64, fval, 0u32, TF_TY_I64);
+    let raw_u64 = tb_row(tape, TF_OP_U32_FROM_U8, raw_i64, 0u32, TF_TY_U64);
+    let zero_u = tb_const64(tape, TF_TY_U64, 0u64);
+    let nan_u = tb_const64(tape, TF_TY_U64, 0x7FF8_0000_0000_0000u64);
+    let nz = tb_select(tape, is_zero, zero_u, raw_u64, TF_TY_U64);
+    tb_select(tape, is_nan, nan_u, nz, TF_TY_U64)
+}
+
+// Emit a SplitMix64 mixing step directly in 7-word SSA rows.
+fn tb_mix64(tape: Ref<Array<U32>>, h: U32, v: U32) -> U32 {
+    let k1 = tb_const64(tape, TF_TY_U64, 0x9E37_79B9_7F4A_7C15u64);
+    let k2 = tb_const64(tape, TF_TY_U64, 0xBF58_476D_1CE4_E5B9u64);
+    let k3 = tb_const64(tape, TF_TY_U64, 0x94D0_49BB_1331_11EBu64);
+    let s6 = tb_const64(tape, TF_TY_U64, 6u64);
+    let s2 = tb_const64(tape, TF_TY_U64, 2u64);
+    let s30 = tb_const64(tape, TF_TY_U64, 30u64);
+    let s27 = tb_const64(tape, TF_TY_U64, 27u64);
+    let s31 = tb_const64(tape, TF_TY_U64, 31u64);
+    let t0 = tb_row(tape, TF_OP_I64_ADD, v, k1, TF_TY_U64);
+    let t1 = tb_row(tape, TF_OP_I64_SHL, h, s6, TF_TY_U64);
+    let t2 = tb_row(tape, TF_OP_I64_SHR_U, h, s2, TF_TY_U64);
+    let t3 = tb_row(tape, TF_OP_I64_ADD, t0, t1, TF_TY_U64);
+    let t4 = tb_row(tape, TF_OP_I64_ADD, t3, t2, TF_TY_U64);
+    let x0 = tb_row(tape, TF_OP_I64_XOR, h, t4, TF_TY_U64);
+    let x1 = tb_row(tape, TF_OP_I64_SHR_U, x0, s30, TF_TY_U64);
+    let x2 = tb_row(tape, TF_OP_I64_XOR, x0, x1, TF_TY_U64);
+    let x3 = tb_row(tape, TF_OP_I64_MUL, x2, k2, TF_TY_U64);
+    let x4 = tb_row(tape, TF_OP_I64_SHR_U, x3, s27, TF_TY_U64);
+    let x5 = tb_row(tape, TF_OP_I64_XOR, x3, x4, TF_TY_U64);
+    let x6 = tb_row(tape, TF_OP_I64_MUL, x5, k3, TF_TY_U64);
+    let x7 = tb_row(tape, TF_OP_I64_SHR_U, x6, s31, TF_TY_U64);
+    tb_row(tape, TF_OP_I64_XOR, x6, x7, TF_TY_U64)
+}
+
+fn tb_mix_typed(tape: Ref<Array<U32>>, h: U32, val: U32, ty: U32) -> U32 {
+    if ty == TF_TY_U64 {
+        return tb_mix64(tape, h, val);
+    }
+    if ty == TF_TY_I64 {
+        let u = tb_row(tape, TF_OP_U32_FROM_U8, val, 0u32, TF_TY_U64);
+        return tb_mix64(tape, h, u);
+    }
+    if ty == TF_TY_U32 {
+        let u = tb_row(tape, TF_OP_I64_EXTEND_I32_U, val, 0u32, TF_TY_U64);
+        return tb_mix64(tape, h, u);
+    }
+    if ty == TF_TY_I32 {
+        let bits = tb_row(tape, TF_OP_U32_FROM_U8, val, 0u32, TF_TY_U32);
+        let u = tb_row(tape, TF_OP_I64_EXTEND_I32_U, bits, 0u32, TF_TY_U64);
+        return tb_mix64(tape, h, u);
+    }
+    if ty == TF_TY_BOOL {
+        let c_t = tb_const64(tape, TF_TY_U64, 0xA5A5_A5A5_5A5A_5A5Au64);
+        let c_f = tb_const64(tape, TF_TY_U64, 0x5A5A_5A5A_A5A5_A5A5u64);
+        let b = tb_select(tape, val, c_t, c_f, TF_TY_U64);
+        return tb_mix64(tape, h, b);
+    }
+    let fb = tb_f64_to_u64(tape, val);
+    tb_mix64(tape, h, fb)
+}
+
+fn tb_emit_call(
+    tape: Ref<Array<U32>>,
+    call_rows: Ref<Array<U32>>,
+    call_ids: Ref<Array<U32>>,
+    callee_id: U32,
+    args: Ref<Array<U32>>,
+    ret_ty: U32
+) -> U32 {
+    var first = 0u32;
+    var last = 0u32;
+    var i = 0u32;
+    while i < args.length {
+        let link = tb_row(tape, TF_OP_ARG_LINK, args[i], 0u32, TF_TY_VOID);
+        if first == 0u32 { first = link; } else { tape[last + 2u32] = link; }
+        last = link;
+        i = i + 1u32;
+    }
+    let crow = tb_row(tape, TF_OP_CALL, 0u32, first, ret_ty);
+    call_rows.push(crow);
+    call_ids.push(callee_id);
+    crow
+}
+
+// ============================================================================
+// Live Pool Bundle (flat 6-bucket Ref<Array<U32>>, stride 256 words/type)
+//   bucket b in 0..5 -> base = b * 256
+//   pools[base]             = live count (0..255)
+//   pools[base + 1 + idx]   = SSA tape row
+// ============================================================================
+
+const POOL_STRIDE: U32 = 256
+const POOL_CAP: U32 = 255
+
+fn pool_bucket(ty: U32) -> U32 {
+    if ty == TF_TY_I32 { return 0u32; }
+    if ty == TF_TY_U32 { return 1u32; }
+    if ty == TF_TY_I64 { return 2u32; }
+    if ty == TF_TY_U64 { return 3u32; }
+    if ty == TF_TY_F64 { return 4u32; }
+    5u32
+}
+
+fn pools_new() -> Array<U32> {
+    let arr: Array<U32> = [];
+    var i = 0u32;
+    while i < 6u32 * POOL_STRIDE {
+        arr.push(0u32);
+        i = i + 1u32;
+    }
+    arr
+}
+
+fn pools_count(p: Ref<Array<U32>>, ty: U32) -> U32 {
+    p[pool_bucket(ty) * POOL_STRIDE]
+}
+
+fn pools_at(p: Ref<Array<U32>>, ty: U32, idx: U32) -> U32 {
+    p[pool_bucket(ty) * POOL_STRIDE + 1u32 + idx]
+}
+
+fn pools_pick(p: Ref<Array<U32>>, r: Ref<Array<U64>>, ty: U32) -> U32 {
+    let base = pool_bucket(ty) * POOL_STRIDE;
+    let cnt = p[base];
+    p[base + 1u32 + fuzz_rng_range(r, cnt)]
+}
+
+fn pools_push(p: Ref<Array<U32>>, ty: U32, row: U32) -> Unit {
+    let base = pool_bucket(ty) * POOL_STRIDE;
+    let cnt = p[base];
+    if cnt < POOL_CAP {
+        p[base + 1u32 + cnt] = row;
+        p[base] = cnt + 1u32;
+    } else {
+        p[base + POOL_CAP] = row;
+    }
+}
+
+fn pools_snapshot_lens(p: Ref<Array<U32>>) -> Array<U32> {
+    let lens: Array<U32> = [
+        p[0u32], p[POOL_STRIDE], p[2u32 * POOL_STRIDE],
+        p[3u32 * POOL_STRIDE], p[4u32 * POOL_STRIDE], p[5u32 * POOL_STRIDE]
+    ];
+    lens
+}
+
+fn pools_restore_lens(p: Ref<Array<U32>>, lens: Ref<Array<U32>>) -> Unit {
+    p[0u32] = lens[0u32];
+    p[POOL_STRIDE] = lens[1u32];
+    p[2u32 * POOL_STRIDE] = lens[2u32];
+    p[3u32 * POOL_STRIDE] = lens[3u32];
+    p[4u32 * POOL_STRIDE] = lens[4u32];
+    p[5u32 * POOL_STRIDE] = lens[5u32];
+}
+
+fn pool_put(arr: Ref<Array<U32>>, idx: U32, row: U32) -> U32 {
+    if idx < arr.length {
+        arr[idx] = row;
+    } else {
+        arr.push(row);
+    }
+    idx + 1u32
+}
+
+// ============================================================================
+// Randomized Topological DAG Builder + Kahn Schedule Shuffler
+// ============================================================================
+//
+// Constructs `count` abstract SSA nodes with dependencies on earlier abstract nodes
+// or live pool values, then emits them in a uniformly randomized topological order
+// (interleaving independent chains, inserting const-LHS ops, OP_ALIAS chains, and
+// occasional dead unreferenced pure rows).
+
+// Virtual node kinds:
+//   0 = normal unary/binary op (op, a, b)
+//   1 = OP_SELECT (a=yes, b=no, c=cond)
+//   2 = guarded div/rem32 (op=0 div / 1 rem, a=lhs, b=rhs)
+//   3 = guarded div/rem64 (op=0 div / 1 rem, a=lhs, b=rhs)
+//   4 = const32 (a=bits)
+//   5 = const64 (a=lo, b=hi)
+//   6 = OP_ALIAS chain of depth 1..3 (a=target)
+//   7 = OP_F64_SQRT of exact positive square (a=pick)
+// Operand encoding:
+//   `is_v == 1`: operand is virtual node index `val`
+//   `is_v == 0`: operand is already-emitted tape row `val`
+//   `is_v == 2`: synthesize fresh OP_CONST (const-LHS / const-RHS!) of type `val`
+
+fn pick_dag_operand(
+    p: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    v_ty: Ref<Array<U32>>,
+    ty: U32,
+    allow_const_synth: Bool
+) -> U64 {
+    // Returns u32_pair(val, is_v)
+    if allow_const_synth && fuzz_rng_chance(r, 1u32, 4u32) {
+        return u32_pair(ty, 2u32);
+    }
+    // Collect matching virtual nodes already defined
+    let cand: Array<U32> = [];
+    var i = 0u32;
+    while i < v_ty.length {
+        if v_ty[i] == ty { cand.push(i); }
+        i = i + 1u32;
+    }
+    if cand.length > 0u32 && fuzz_rng_chance(r, 2u32, 3u32) {
+        return u32_pair(cand[fuzz_rng_range(r, cand.length)], 1u32);
+    }
+    u32_pair(pools_pick(p, r, ty), 0u32)
+}
+
+fn resolve_dag_operand(
+    tape: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    v_real: Ref<Array<U32>>,
+    v_ty: Ref<Array<U32>>,
+    packed_op: U64,
+    allow_alias: Bool
+) -> U32 {
+    let val = u32_low(packed_op);
+    let is_v = u32_high(packed_op);
+    var row = 0u32;
+    var ty = TF_TY_U32;
+    if is_v == 1u32 {
+        row = v_real[val];
+        ty = v_ty[val];
+    } else if is_v == 2u32 {
+        ty = val;
+        if ty == TF_TY_I32 { row = tb_const32(tape, ty, tb_rand_i32_bits(r)); }
+        else if ty == TF_TY_U32 { row = tb_const32(tape, ty, tb_rand_u32_bits(r)); }
+        else if ty == TF_TY_I64 { row = tb_const64(tape, ty, tb_rand_u64_bits(r)); }
+        else if ty == TF_TY_U64 { row = tb_const64(tape, ty, tb_rand_u64_bits(r)); }
+        else if ty == TF_TY_F64 { row = tb_const64(tape, ty, tb_dyadic_f64_bits(fuzz_rng_u32(r))); }
+        else { row = tb_const32(tape, TF_TY_BOOL, fuzz_rng_range(r, 2u32)); }
+    } else {
+        row = val;
+        ty = tape[row + 6u32];
+    }
+    if allow_alias {
+        row = tb_maybe_alias(tape, r, row, ty, 1u32, 6u32);
+    }
+    row
+}
+
+fn tb_emit_random_dag(
+    tape: Ref<Array<U32>>,
+    p: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    count: U32,
+    allow_dead: Bool
+) -> Unit {
+    let v_kind: Array<U32> = [];
+    let v_op: Array<U32> = [];
+    let v_ty: Array<U32> = [];
+    let v_a: Array<U32> = [];
+    let v_ai: Array<U32> = [];
+    let v_b: Array<U32> = [];
+    let v_bi: Array<U32> = [];
+    let v_c: Array<U32> = [];
+    let v_ci: Array<U32> = [];
+    let indeg: Array<U32> = [];
+
+    var k = 0u32;
+    while k < count {
+        let cat = fuzz_rng_range(r, 12u32);
+        var kind = 0u32;
+        var op = 0u32;
+        var ty = TF_TY_U32;
+        var a = 0u32;
+        var ai = 0u32;
+        var b = 0u32;
+        var bi = 0u32;
+        var c = 0u32;
+        var ci = 0u32;
+
+        if cat == 0u32 || cat == 1u32 {
+            // 32-bit integer arithmetic/bitwise/shift/div-rem (I32 or U32)
+            ty = if fuzz_rng_bool(r) { TF_TY_I32 } else { TF_TY_U32 };
+            let sub = fuzz_rng_range(r, 13u32);
+            let oa = pick_dag_operand(p, r, &v_ty, ty, true);
+            a = u32_low(oa); ai = u32_high(oa);
+            let ob = pick_dag_operand(p, r, &v_ty, ty, ai != 2u32);
+            b = u32_low(ob); bi = u32_high(ob);
+            if sub == 0u32 { op = TF_OP_I32_ADD; }
+            else if sub == 1u32 { op = TF_OP_I32_SUB; }
+            else if sub == 2u32 { op = TF_OP_I32_MUL; }
+            else if sub == 3u32 { op = TF_OP_I32_AND; }
+            else if sub == 4u32 { op = TF_OP_I32_OR; }
+            else if sub == 5u32 { op = TF_OP_I32_XOR; }
+            else if sub == 6u32 { op = TF_OP_I32_SHL; }
+            else if sub == 7u32 { op = if ty == TF_TY_I32 { TF_OP_I32_SHR_S } else { TF_OP_I32_SHR_U }; }
+            else if sub == 8u32 { op = TF_OP_I32_SHR_U; }
+            else if sub == 9u32 { kind = 2u32; op = 0u32; } // guarded div32
+            else if sub == 10u32 { kind = 2u32; op = 1u32; } // guarded rem32
+            else if sub == 11u32 {
+                // Const-LHS explicitly forced!
+                ai = 2u32; a = ty;
+                let pick_cl = fuzz_rng_range(r, 5u32);
+                op = if pick_cl == 0u32 { TF_OP_I32_SUB }
+                     else if pick_cl == 1u32 { TF_OP_I32_SHL }
+                     else if pick_cl == 2u32 { TF_OP_I32_SHR_U }
+                     else if pick_cl == 3u32 { TF_OP_I32_XOR }
+                     else { TF_OP_I32_MUL };
+            } else {
+                // Narrow/convert from 64-bit or bitcast I32<->U32
+                let src_ty = if fuzz_rng_bool(r) { TF_TY_U64 } else { TF_TY_I64 };
+                let os = pick_dag_operand(p, r, &v_ty, src_ty, false);
+                a = u32_low(os); ai = u32_high(os);
+                b = 0u32; bi = 0u32;
+                op = if fuzz_rng_bool(r) { TF_OP_U32_LOW } else { TF_OP_U32_HIGH };
+                ty = TF_TY_U32;
+            }
+        } else if cat == 2u32 || cat == 3u32 || cat == 4u32 {
+            // 64-bit integer arithmetic/bitwise/shift/div-rem/pair/extend (I64 or U64)
+            ty = if fuzz_rng_bool(r) { TF_TY_U64 } else { TF_TY_I64 };
+            let sub = fuzz_rng_range(r, 14u32);
+            let oa = pick_dag_operand(p, r, &v_ty, ty, true);
+            a = u32_low(oa); ai = u32_high(oa);
+            let ob = pick_dag_operand(p, r, &v_ty, ty, ai != 2u32);
+            b = u32_low(ob); bi = u32_high(ob);
+            if sub == 0u32 { op = TF_OP_I64_ADD; }
+            else if sub == 1u32 { op = TF_OP_I64_SUB; }
+            else if sub == 2u32 { op = TF_OP_I64_MUL; }
+            else if sub == 3u32 { op = TF_OP_I64_AND; }
+            else if sub == 4u32 { op = TF_OP_I64_OR; }
+            else if sub == 5u32 { op = TF_OP_I64_XOR; }
+            else if sub == 6u32 { op = TF_OP_I64_SHL; }
+            else if sub == 7u32 { op = if ty == TF_TY_I64 { TF_OP_I64_SHR_S } else { TF_OP_I64_SHR_U }; }
+            else if sub == 8u32 { op = TF_OP_I64_SHR_U; }
+            else if sub == 9u32 { kind = 3u32; op = 0u32; } // guarded div64
+            else if sub == 10u32 { kind = 3u32; op = 1u32; } // guarded rem64
+            else if sub == 11u32 {
+                // Const-LHS 64-bit op!
+                ai = 2u32; a = ty;
+                let pick_cl = fuzz_rng_range(r, 5u32);
+                op = if pick_cl == 0u32 { TF_OP_I64_SUB }
+                     else if pick_cl == 1u32 { TF_OP_I64_SHL }
+                     else if pick_cl == 2u32 { TF_OP_I64_SHR_S }
+                     else if pick_cl == 3u32 { TF_OP_I64_AND }
+                     else { TF_OP_I64_MUL };
+            } else if sub == 12u32 {
+                // Extend 32 -> 64
+                let s32 = if ty == TF_TY_I64 { TF_TY_I32 } else { TF_TY_U32 };
+                let os = pick_dag_operand(p, r, &v_ty, s32, false);
+                a = u32_low(os); ai = u32_high(os);
+                b = 0u32; bi = 0u32;
+                op = if ty == TF_TY_I64 { TF_OP_I64_EXTEND_I32_S } else { TF_OP_I64_EXTEND_I32_U };
+            } else {
+                // OP_U32_PAIR(lo, hi) -> U64
+                let ol = pick_dag_operand(p, r, &v_ty, TF_TY_U32, false);
+                let oh = pick_dag_operand(p, r, &v_ty, TF_TY_U32, false);
+                a = u32_low(ol); ai = u32_high(ol);
+                b = u32_low(oh); bi = u32_high(oh);
+                op = TF_OP_U32_PAIR;
+                ty = TF_TY_U64;
+            }
+        } else if cat == 5u32 || cat == 6u32 {
+            // Exact bounded F64 arithmetic (FMA-safe dyadic operands / pow2 factors)
+            ty = TF_TY_F64;
+            let sub = fuzz_rng_range(r, 7u32);
+            let oa = pick_dag_operand(p, r, &v_ty, TF_TY_F64, false);
+            a = u32_low(oa); ai = u32_high(oa);
+            if sub == 0u32 {
+                op = TF_OP_F64_ADD;
+                b = TF_TY_F64; bi = 2u32; // dyadic const
+            } else if sub == 1u32 {
+                op = TF_OP_F64_SUB;
+                if fuzz_rng_bool(r) {
+                    // Const-LHS F64 sub!
+                    b = a; bi = ai;
+                    a = TF_TY_F64; ai = 2u32;
+                } else {
+                    b = TF_TY_F64; bi = 2u32;
+                }
+            } else if sub == 2u32 {
+                // Exact pow2 mul (zero rounding error under FMA!)
+                op = TF_OP_F64_MUL;
+                let cb = tb_pow2_f64_bits(fuzz_rng_u32(r));
+                let cr = tb_const64(tape, TF_TY_F64, cb);
+                b = cr; bi = 0u32;
+            } else if sub == 3u32 {
+                // Exact pow2 div (shrinks magnitude, exact!)
+                op = TF_OP_F64_DIV;
+                let cb = tb_div_pow2_f64_bits(fuzz_rng_u32(r));
+                let cr = tb_const64(tape, TF_TY_F64, cb);
+                b = cr; bi = 0u32;
+            } else if sub == 4u32 {
+                op = TF_OP_F64_NEG;
+                b = 0u32; bi = 0u32;
+            } else if sub == 5u32 {
+                kind = 7u32; // exact sqrt
+                a = fuzz_rng_u32(r); ai = 0u32;
+                b = 0u32; bi = 0u32;
+            } else {
+                // Combine two live F64 values with ADD or SUB (both bounded dyadic)
+                let ob = pick_dag_operand(p, r, &v_ty, TF_TY_F64, false);
+                b = u32_low(ob); bi = u32_high(ob);
+                op = if fuzz_rng_bool(r) { TF_OP_F64_ADD } else { TF_OP_F64_SUB };
+            }
+        } else if cat == 7u32 || cat == 8u32 {
+            // Comparisons producing Bool (I32, U32, I64, U64, F64, EQZ, const-LHS!)
+            ty = TF_TY_BOOL;
+            let cmp_grp = fuzz_rng_range(r, 6u32);
+            if cmp_grp == 0u32 {
+                let st = if fuzz_rng_bool(r) { TF_TY_I32 } else { TF_TY_U32 };
+                let oa = pick_dag_operand(p, r, &v_ty, st, true);
+                let ob = pick_dag_operand(p, r, &v_ty, st, u32_high(oa) != 2u32);
+                a = u32_low(oa); ai = u32_high(oa);
+                b = u32_low(ob); bi = u32_high(ob);
+                let sub = fuzz_rng_range(r, 6u32);
+                if sub == 0u32 { op = TF_OP_I32_EQ; }
+                else if sub == 1u32 { op = TF_OP_I32_NE; }
+                else if sub == 2u32 { op = if st == TF_TY_I32 { TF_OP_I32_LT_S } else { TF_OP_I32_LT_U }; }
+                else if sub == 3u32 { op = if st == TF_TY_I32 { TF_OP_I32_GT_S } else { TF_OP_I32_GT_U }; }
+                else if sub == 4u32 { op = if st == TF_TY_I32 { TF_OP_I32_LE_S } else { TF_OP_I32_LE_U }; }
+                else { op = if st == TF_TY_I32 { TF_OP_I32_GE_S } else { TF_OP_I32_GE_U }; }
+            } else if cmp_grp == 1u32 {
+                let st = if fuzz_rng_bool(r) { TF_TY_I64 } else { TF_TY_U64 };
+                let oa = pick_dag_operand(p, r, &v_ty, st, true);
+                let ob = pick_dag_operand(p, r, &v_ty, st, u32_high(oa) != 2u32);
+                a = u32_low(oa); ai = u32_high(oa);
+                b = u32_low(ob); bi = u32_high(ob);
+                let sub = fuzz_rng_range(r, 6u32);
+                if sub == 0u32 { op = TF_OP_I64_EQ; }
+                else if sub == 1u32 { op = TF_OP_I64_NE; }
+                else if sub == 2u32 { op = if st == TF_TY_I64 { TF_OP_I64_LT_S } else { TF_OP_I64_LT_U }; }
+                else if sub == 3u32 { op = if st == TF_TY_I64 { TF_OP_I64_GT_S } else { TF_OP_I64_GT_U }; }
+                else if sub == 4u32 { op = if st == TF_TY_I64 { TF_OP_I64_LE_S } else { TF_OP_I64_LE_U }; }
+                else { op = if st == TF_TY_I64 { TF_OP_I64_GE_S } else { TF_OP_I64_GE_U }; }
+            } else if cmp_grp == 2u32 {
+                let oa = pick_dag_operand(p, r, &v_ty, TF_TY_F64, true);
+                let ob = pick_dag_operand(p, r, &v_ty, TF_TY_F64, u32_high(oa) != 2u32);
+                a = u32_low(oa); ai = u32_high(oa);
+                b = u32_low(ob); bi = u32_high(ob);
+                op = TF_OP_F64_EQ + fuzz_rng_range(r, 6u32);
+            } else if cmp_grp == 3u32 {
+                // EQZ on I32/U32/Bool
+                let ep = fuzz_rng_range(r, 3u32);
+                let st = if ep == 0u32 { TF_TY_I32 } else if ep == 1u32 { TF_TY_U32 } else { TF_TY_BOOL };
+                let oa = pick_dag_operand(p, r, &v_ty, st, false);
+                a = u32_low(oa); ai = u32_high(oa);
+                op = TF_OP_I32_EQZ;
+            } else if cmp_grp == 4u32 {
+                // EQZ on I64/U64
+                let st = if fuzz_rng_bool(r) { TF_TY_I64 } else { TF_TY_U64 };
+                let oa = pick_dag_operand(p, r, &v_ty, st, false);
+                a = u32_low(oa); ai = u32_high(oa);
+                op = TF_OP_I64_EQZ;
+            } else {
+                // Bool AND / OR / XOR
+                let oa = pick_dag_operand(p, r, &v_ty, TF_TY_BOOL, false);
+                let ob = pick_dag_operand(p, r, &v_ty, TF_TY_BOOL, false);
+                a = u32_low(oa); ai = u32_high(oa);
+                b = u32_low(ob); bi = u32_high(ob);
+                let sub = fuzz_rng_range(r, 3u32);
+                op = if sub == 0u32 { TF_OP_I32_AND } else if sub == 1u32 { TF_OP_I32_OR } else { TF_OP_I32_XOR };
+            }
+        } else if cat == 9u32 {
+            // Standalone OP_SELECT -> OP_PHI across any scalar type!
+            kind = 1u32;
+            let tp = fuzz_rng_range(r, 6u32);
+            ty = if tp == 0u32 { TF_TY_I32 }
+                 else if tp == 1u32 { TF_TY_U32 }
+                 else if tp == 2u32 { TF_TY_I64 }
+                 else if tp == 3u32 { TF_TY_U64 }
+                 else if tp == 4u32 { TF_TY_F64 }
+                 else { TF_TY_BOOL };
+            let oa = pick_dag_operand(p, r, &v_ty, ty, true);
+            let ob = pick_dag_operand(p, r, &v_ty, ty, true);
+            let oc = pick_dag_operand(p, r, &v_ty, TF_TY_BOOL, false);
+            a = u32_low(oa); ai = u32_high(oa);
+            b = u32_low(ob); bi = u32_high(ob);
+            c = u32_low(oc); ci = u32_high(oc);
+        } else if cat == 10u32 {
+            // Explicit OP_ALIAS chain node (stressing tape_normalize.dew)
+            kind = 6u32;
+            let tp = fuzz_rng_range(r, 5u32);
+            ty = if tp == 0u32 { TF_TY_I32 }
+                 else if tp == 1u32 { TF_TY_U32 }
+                 else if tp == 2u32 { TF_TY_I64 }
+                 else if tp == 3u32 { TF_TY_U64 }
+                 else { TF_TY_F64 };
+            let oa = pick_dag_operand(p, r, &v_ty, ty, false);
+            a = u32_low(oa); ai = u32_high(oa);
+        } else {
+            // Same-width bitcast (I32<->U32 or I64<->U64)
+            let tp = fuzz_rng_range(r, 4u32);
+            let src_ty = if tp == 0u32 { TF_TY_I32 } else if tp == 1u32 { TF_TY_U32 } else if tp == 2u32 { TF_TY_I64 } else { TF_TY_U64 };
+            ty = if tp == 0u32 { TF_TY_U32 } else if tp == 1u32 { TF_TY_I32 } else if tp == 2u32 { TF_TY_U64 } else { TF_TY_I64 };
+            let oa = pick_dag_operand(p, r, &v_ty, src_ty, false);
+            a = u32_low(oa); ai = u32_high(oa);
+            op = TF_OP_U32_FROM_U8;
+        }
+
+        v_kind.push(kind);
+        v_op.push(op);
+        v_ty.push(ty);
+        v_a.push(a);
+        v_ai.push(ai);
+        v_b.push(b);
+        v_bi.push(bi);
+        v_c.push(c);
+        v_ci.push(ci);
+
+        var deg = 0u32;
+        if ai == 1u32 { deg = deg + 1u32; }
+        if bi == 1u32 && !(ai == 1u32 && b == a) { deg = deg + 1u32; }
+        if ci == 1u32 && !(ai == 1u32 && c == a) && !(bi == 1u32 && c == b) { deg = deg + 1u32; }
+        indeg.push(deg);
+        k = k + 1u32;
+    }
+
+    // Build randomized topological order via Kahn's algorithm with SplitMix64 frontier selection.
+    let v_real: Array<U32> = [];
+    var z = 0u32;
+    while z < count {
+        v_real.push(0u32);
+        z = z + 1u32;
+    }
+    let ready: Array<U32> = [];
+    var ready_n = 0u32;
+    z = 0u32;
+    while z < count {
+        if indeg[z] == 0u32 {
+            ready_n = pool_put(&ready, ready_n, z);
+        }
+        z = z + 1u32;
+    }
+
+    while ready_n > 0u32 {
+        let pick_idx = fuzz_rng_range(r, ready_n);
+        let nid = ready[pick_idx];
+        ready_n = ready_n - 1u32;
+        if pick_idx < ready_n { ready[pick_idx] = ready[ready_n]; }
+
+        // Occasionally inject an unreferenced dead pure row to stress DCE / liveness!
+        if allow_dead && fuzz_rng_chance(r, 1u32, 7u32) {
+            let d1 = pools_pick(p, r, TF_TY_U64);
+            let d2 = tb_const64(tape, TF_TY_U64, tb_rand_u64_bits(r));
+            let dead_r = tb_row(tape, TF_OP_I64_XOR, d1, d2, TF_TY_U64);
+            let _ = tb_maybe_alias(tape, r, dead_r, TF_TY_U64, 1u32, 2u32);
+        }
+
+        let kind = v_kind[nid];
+        let op = v_op[nid];
+        let ty = v_ty[nid];
+        var emitted = 0u32;
+
+        if kind == 0u32 {
+            let ra = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_a[nid], v_ai[nid]), true);
+            let is_unary = op == TF_OP_U32_LOW || op == TF_OP_U32_HIGH ||
+                op == TF_OP_U32_FROM_U8 || op == TF_OP_I32_EQZ || op == TF_OP_I64_EQZ ||
+                op == TF_OP_F64_NEG || op == TF_OP_I64_EXTEND_I32_S || op == TF_OP_I64_EXTEND_I32_U;
+            if is_unary {
+                emitted = tb_row(tape, op, ra, 0u32, ty);
+            } else {
+                let rb = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_b[nid], v_bi[nid]), true);
+                emitted = tb_row(tape, op, ra, rb, ty);
+            }
+        } else if kind == 1u32 {
+            let ra = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_a[nid], v_ai[nid]), true);
+            let rb = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_b[nid], v_bi[nid]), true);
+            let rc = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_c[nid], v_ci[nid]), true);
+            emitted = tb_select(tape, rc, ra, rb, ty);
+        } else if kind == 2u32 {
+            let ra = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_a[nid], v_ai[nid]), true);
+            let rb = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_b[nid], v_bi[nid]), true);
+            emitted = tb_safe_div_rem32(tape, r, ra, rb, ty, op != 0u32);
+        } else if kind == 3u32 {
+            let ra = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_a[nid], v_ai[nid]), true);
+            let rb = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_b[nid], v_bi[nid]), true);
+            emitted = tb_safe_div_rem64(tape, r, ra, rb, ty, op != 0u32);
+        } else if kind == 6u32 {
+            let ra = resolve_dag_operand(tape, r, &v_real, &v_ty, u32_pair(v_a[nid], v_ai[nid]), false);
+            emitted = tb_maybe_alias(tape, r, ra, ty, 1u32, 1u32);
+        } else {
+            let sq = tb_const64(tape, TF_TY_F64, tb_exact_square_f64_bits(v_a[nid]));
+            emitted = tb_row(tape, TF_OP_F64_SQRT, sq, 0u32, TF_TY_F64);
+        }
+
+        v_real[nid] = emitted;
+        pools_push(p, ty, emitted);
+
+        // Decrement in-degree of dependent virtual nodes (only j > nid can depend on nid).
+        var j = nid + 1u32;
+        while j < count {
+            let d_a = v_ai[j] == 1u32 && v_a[j] == nid;
+            let d_b = v_bi[j] == 1u32 && v_b[j] == nid;
+            let d_c = v_ci[j] == 1u32 && v_c[j] == nid;
+            if d_a || d_b || d_c {
+                indeg[j] = indeg[j] - 1u32;
+                if indeg[j] == 0u32 {
+                    ready_n = pool_put(&ready, ready_n, j);
+                }
+            }
+            j = j + 1u32;
+        }
+    }
+}
+
+// ============================================================================
+// Structured CFG Synthesizers (Diamonds, Multi-Predecessor Merges, Nested Loops,
+// Early Returns, Unreachable Dead Blocks w/ Shared OP_CONST, Spill Gauntlets)
+// ============================================================================
+
+// Diamond CFG with OP_PHI + 3 OP_MUTABLE_PHIs, optional early return in one arm,
+// and optional OP_UNREACHABLE block holding a dead pure op & a shared OP_CONST.
+fn tb_emit_diamond(
+    tape: Ref<Array<U32>>,
+    p: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    dag_size: U32,
+    allow_early_ret: Bool,
+    ret_is_u64: Bool
+) -> Unit {
+    let cond = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_BOOL), TF_TY_BOOL, 1u32, 3u32);
+    let br = tb_push(tape, TF_OP_BRANCH, cond, 0u32, 0u32, 0u32);
+    let snap = pools_snapshot_lens(p);
+
+    // Yes arm
+    let yes_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+    tape[br + 2u32] = yes_blk;
+    tb_emit_random_dag(tape, p, r, dag_size, true);
+
+    let do_early_ret = allow_early_ret && ret_is_u64 && fuzz_rng_chance(r, 1u32, 4u32);
+    var yes_edge = 0u32;
+    var y_i32 = 0u32;
+    var y_u64 = 0u32;
+    var y_f64 = 0u32;
+    if do_early_ret {
+        // Early OP_RETURN on a rare condition so we still reach the rest of the function most of the time,
+        // or return directly from a nested sub-branch.
+        let r_val = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 2u32);
+        let _ = tb_row(tape, TF_OP_RETURN, r_val, 0u32, TF_TY_VOID);
+    } else {
+        let y_phi_v = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 3u32);
+        y_i32 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_I32), TF_TY_I32, 1u32, 3u32);
+        y_u64 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 3u32);
+        y_f64 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_F64), TF_TY_F64, 1u32, 3u32);
+        yes_edge = tb_push(tape, TF_OP_EDGE, y_phi_v, 0u32, 0u32, 0u32);
+    }
+
+    // Optional OP_UNREACHABLE block with dead pure row + shared OP_CONST (PR #95 stress!)
+    var shared_const = 0u32;
+    if fuzz_rng_chance(r, 1u32, 2u32) {
+        let _ = tb_push(tape, TF_OP_UNREACHABLE, 0u32, 0u32, 0u32, TF_TY_VOID);
+        let dead_lhs = pools_pick(p, r, TF_TY_U64);
+        let _ = tb_row(tape, TF_OP_I64_ADD, dead_lhs, dead_lhs, TF_TY_U64);
+        shared_const = tb_const64(tape, TF_TY_U64, tb_rand_u64_bits(r));
+    }
+
+    // Restore pools to pre-branch dominating set for the No arm
+    pools_restore_lens(p, &snap);
+
+    // No arm
+    let no_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+    tape[br + 6u32] = no_blk;
+    tb_emit_random_dag(tape, p, r, dag_size, true);
+    let n_phi_v = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 3u32);
+    let n_i32 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_I32), TF_TY_I32, 1u32, 3u32);
+    let n_u64 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 3u32);
+    let n_f64 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_F64), TF_TY_F64, 1u32, 3u32);
+    let no_edge = tb_push(tape, TF_OP_EDGE, n_phi_v, 0u32, 0u32, 0u32);
+
+    pools_restore_lens(p, &snap);
+
+    // Merge block
+    let merge_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+    if yes_edge != 0u32 { tape[yes_edge + 2u32] = merge_blk; }
+    tape[no_edge + 2u32] = merge_blk;
+
+    let phi24 = tb_push(tape, TF_OP_PHI, yes_edge, no_edge, 0u32, TF_TY_U64);
+    if yes_edge != 0u32 { tape[yes_edge + 6u32] = phi24; }
+    tape[no_edge + 6u32] = phi24;
+
+    let m_i32 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, merge_blk, 0u32, TF_TY_I32);
+    let m_u64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, merge_blk, 0u32, TF_TY_U64);
+    let m_f64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, merge_blk, 0u32, TF_TY_F64);
+    if yes_edge != 0u32 {
+        let _ = tb_add_edge_move(tape, yes_edge, m_i32, y_i32);
+        let _ = tb_add_edge_move(tape, yes_edge, m_u64, y_u64);
+        let _ = tb_add_edge_move(tape, yes_edge, m_f64, y_f64);
+    }
+    let _ = tb_add_edge_move(tape, no_edge, m_i32, n_i32);
+    let _ = tb_add_edge_move(tape, no_edge, m_u64, n_u64);
+    let _ = tb_add_edge_move(tape, no_edge, m_f64, n_f64);
+
+    if shared_const != 0u32 {
+        let sc_use = tb_row(tape, TF_OP_I64_XOR, phi24, shared_const, TF_TY_U64);
+        pools_push(p, TF_TY_U64, sc_use);
+    } else {
+        pools_push(p, TF_TY_U64, phi24);
+    }
+    pools_push(p, TF_TY_I32, m_i32);
+    pools_push(p, TF_TY_U64, m_u64);
+    pools_push(p, TF_TY_F64, m_f64);
+}
+
+// Multi-predecessor (3-way or 4-way) fan-in merge block using OP_MUTABLE_PHI + OP_EDGE_MOVE.
+fn tb_emit_multi_merge(
+    tape: Ref<Array<U32>>,
+    p: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    ways: U32,
+    dag_size: U32
+) -> Unit {
+    let snap = pools_snapshot_lens(p);
+    let edges: Array<U32> = [];
+    let v_i32: Array<U32> = [];
+    let v_u32: Array<U32> = [];
+    let v_i64: Array<U32> = [];
+    let v_u64: Array<U32> = [];
+    let v_f64: Array<U32> = [];
+
+    var cur_br = 0u32;
+    var w = 0u32;
+    while w < ways {
+        if w + 1u32 < ways {
+            let cond = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_BOOL), TF_TY_BOOL, 1u32, 3u32);
+            cur_br = tb_push(tape, TF_OP_BRANCH, cond, 0u32, 0u32, 0u32);
+            let arm_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+            tape[cur_br + 2u32] = arm_blk;
+        }
+        tb_emit_random_dag(tape, p, r, dag_size, true);
+        v_i32.push(tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_I32), TF_TY_I32, 1u32, 3u32));
+        v_u32.push(tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U32), TF_TY_U32, 1u32, 3u32));
+        v_i64.push(tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_I64), TF_TY_I64, 1u32, 3u32));
+        v_u64.push(tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 3u32));
+        v_f64.push(tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_F64), TF_TY_F64, 1u32, 3u32));
+        let e = tb_push(tape, TF_OP_EDGE, 0u32, 0u32, 0u32, 0u32);
+        edges.push(e);
+
+        pools_restore_lens(p, &snap);
+        if w + 1u32 < ways {
+            let next_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+            tape[cur_br + 6u32] = next_blk;
+        }
+        w = w + 1u32;
+    }
+
+    let merge_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+    let m_i32 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, merge_blk, 0u32, TF_TY_I32);
+    let m_u32 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, merge_blk, 0u32, TF_TY_U32);
+    let m_i64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, merge_blk, 0u32, TF_TY_I64);
+    let m_u64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, merge_blk, 0u32, TF_TY_U64);
+    let m_f64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, merge_blk, 0u32, TF_TY_F64);
+
+    w = 0u32;
+    while w < ways {
+        let e = edges[w];
+        tape[e + 2u32] = merge_blk;
+        let _ = tb_add_edge_move(tape, e, m_i32, v_i32[w]);
+        let _ = tb_add_edge_move(tape, e, m_u32, v_u32[w]);
+        let _ = tb_add_edge_move(tape, e, m_i64, v_i64[w]);
+        let _ = tb_add_edge_move(tape, e, m_u64, v_u64[w]);
+        let _ = tb_add_edge_move(tape, e, m_f64, v_f64[w]);
+        w = w + 1u32;
+    }
+
+    pools_push(p, TF_TY_I32, m_i32);
+    pools_push(p, TF_TY_U32, m_u32);
+    pools_push(p, TF_TY_I64, m_i64);
+    pools_push(p, TF_TY_U64, m_u64);
+    pools_push(p, TF_TY_F64, m_f64);
+}
+
+// Nested counted loops with OP_MUTABLE_PHI induction + accumulators, conditional
+// continue & early-break edges, inner loop, and pre-loop live anchors folded post-loop.
+fn tb_emit_nested_loop(
+    tape: Ref<Array<U32>>,
+    p: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    outer_iters: U32,
+    inner_iters: U32,
+    dag_size: U32
+) -> Unit {
+    // Capture 6 pre-loop live values (will stay live across the entire nested loop!)
+    let anc_i32 = pools_pick(p, r, TF_TY_I32);
+    let anc_u32 = pools_pick(p, r, TF_TY_U32);
+    let anc_i64 = pools_pick(p, r, TF_TY_I64);
+    let anc_u64 = pools_pick(p, r, TF_TY_U64);
+    let anc_f64 = pools_pick(p, r, TF_TY_F64);
+    let anc_u64_b = pools_pick(p, r, TF_TY_U64);
+
+    let init_i = tb_const32(tape, TF_TY_U32, 0u32);
+    let init_i32 = pools_pick(p, r, TF_TY_I32);
+    let init_u64 = pools_pick(p, r, TF_TY_U64);
+    let init_f64 = pools_pick(p, r, TF_TY_F64);
+    let o_limit = tb_const32(tape, TF_TY_U32, outer_iters);
+    let one_u32 = tb_const32(tape, TF_TY_U32, 1u32);
+
+    let pre_edge = tb_push(tape, TF_OP_EDGE, 0u32, 0u32, 0u32, 0u32);
+    let hdr_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+    tape[pre_edge + 2u32] = hdr_blk;
+
+    let phi_i = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, hdr_blk, 0u32, TF_TY_U32);
+    let phi_i32 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, hdr_blk, 0u32, TF_TY_I32);
+    let phi_u64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, hdr_blk, 0u32, TF_TY_U64);
+    let phi_f64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, hdr_blk, 0u32, TF_TY_F64);
+    let _ = tb_add_edge_move(tape, pre_edge, phi_i, init_i);
+    let _ = tb_add_edge_move(tape, pre_edge, phi_i32, init_i32);
+    let _ = tb_add_edge_move(tape, pre_edge, phi_u64, init_u64);
+    let _ = tb_add_edge_move(tape, pre_edge, phi_f64, init_f64);
+
+    let o_cond = tb_row(tape, TF_OP_I32_LT_U, phi_i, o_limit, TF_TY_BOOL);
+    let o_br = tb_push(tape, TF_OP_BRANCH, o_cond, 0u32, 0u32, 0u32);
+
+    let snap_outer = pools_snapshot_lens(p);
+    let body_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+    tape[o_br + 2u32] = body_blk;
+
+    pools_push(p, TF_TY_U32, phi_i);
+    pools_push(p, TF_TY_I32, phi_i32);
+    pools_push(p, TF_TY_U64, phi_u64);
+    pools_push(p, TF_TY_F64, phi_f64);
+
+    // Increment outer index right away so any continue edge is strictly progress-making.
+    let next_i = tb_row(tape, TF_OP_I32_ADD, phi_i, one_u32, TF_TY_U32);
+    tb_emit_random_dag(tape, p, r, dag_size, true);
+
+    // Inner loop (when inner_iters > 0)
+    if inner_iters > 0u32 {
+        let in_init_j = tb_const32(tape, TF_TY_U32, 0u32);
+        let in_limit = tb_const32(tape, TF_TY_U32, inner_iters);
+        let in_init_u64 = pools_pick(p, r, TF_TY_U64);
+        let in_init_i32 = pools_pick(p, r, TF_TY_I32);
+
+        let in_pre = tb_push(tape, TF_OP_EDGE, 0u32, 0u32, 0u32, 0u32);
+        let in_hdr = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+        tape[in_pre + 2u32] = in_hdr;
+
+        let in_phi_j = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, in_hdr, 0u32, TF_TY_U32);
+        let in_phi_u64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, in_hdr, 0u32, TF_TY_U64);
+        let in_phi_i32 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, in_hdr, 0u32, TF_TY_I32);
+        let _ = tb_add_edge_move(tape, in_pre, in_phi_j, in_init_j);
+        let _ = tb_add_edge_move(tape, in_pre, in_phi_u64, in_init_u64);
+        let _ = tb_add_edge_move(tape, in_pre, in_phi_i32, in_init_i32);
+
+        let in_cond = tb_row(tape, TF_OP_I32_LT_U, in_phi_j, in_limit, TF_TY_BOOL);
+        let in_br = tb_push(tape, TF_OP_BRANCH, in_cond, 0u32, 0u32, 0u32);
+
+        let snap_in = pools_snapshot_lens(p);
+        let in_body = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+        tape[in_br + 2u32] = in_body;
+
+        pools_push(p, TF_TY_U32, in_phi_j);
+        pools_push(p, TF_TY_U64, in_phi_u64);
+        pools_push(p, TF_TY_I32, in_phi_i32);
+
+        let next_j = tb_row(tape, TF_OP_I32_ADD, in_phi_j, one_u32, TF_TY_U32);
+        tb_emit_random_dag(tape, p, r, dag_size / 2u32 + 2u32, true);
+
+        // Optional conditional inner continue edge (2nd backedge to in_hdr!)
+        if fuzz_rng_chance(r, 1u32, 2u32) {
+            let cont_c = pools_pick(p, r, TF_TY_BOOL);
+            let cont_br = tb_push(tape, TF_OP_BRANCH, cont_c, 0u32, 0u32, 0u32);
+            let cont_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+            tape[cont_br + 2u32] = cont_blk;
+            let cu = tb_row(tape, TF_OP_I64_XOR, in_phi_u64, tb_const64(tape, TF_TY_U64, 0x1234_5678u64), TF_TY_U64);
+            let cont_edge = tb_push(tape, TF_OP_EDGE, 0u32, in_hdr, 0u32, 0u32);
+            let _ = tb_add_edge_move(tape, cont_edge, in_phi_j, next_j);
+            let _ = tb_add_edge_move(tape, cont_edge, in_phi_u64, cu);
+            let _ = tb_add_edge_move(tape, cont_edge, in_phi_i32, in_phi_i32);
+
+            let after_cont = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+            tape[cont_br + 6u32] = after_cont;
+        }
+
+        let in_next_u64 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 3u32);
+        let in_next_i32 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_I32), TF_TY_I32, 1u32, 3u32);
+        let in_back = tb_push(tape, TF_OP_EDGE, 0u32, in_hdr, 0u32, 0u32);
+        let _ = tb_add_edge_move(tape, in_back, in_phi_j, next_j);
+        let _ = tb_add_edge_move(tape, in_back, in_phi_u64, in_next_u64);
+        let _ = tb_add_edge_move(tape, in_back, in_phi_i32, in_next_i32);
+
+        pools_restore_lens(p, &snap_in);
+        let in_exit = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+        tape[in_br + 6u32] = in_exit;
+        pools_push(p, TF_TY_U64, in_phi_u64);
+        pools_push(p, TF_TY_I32, in_phi_i32);
+    }
+
+    // Optional early-break edge from outer loop body to outer_exit!
+    var break_edge = 0u32;
+    var brk_i32 = 0u32;
+    var brk_u64 = 0u32;
+    var brk_f64 = 0u32;
+    if fuzz_rng_chance(r, 1u32, 2u32) {
+        let brk_c = pools_pick(p, r, TF_TY_BOOL);
+        let brk_br = tb_push(tape, TF_OP_BRANCH, brk_c, 0u32, 0u32, 0u32);
+        let brk_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+        tape[brk_br + 2u32] = brk_blk;
+        brk_i32 = pools_pick(p, r, TF_TY_I32);
+        brk_u64 = pools_pick(p, r, TF_TY_U64);
+        // Keep F64 bounded by halving phi_f64 + small dyadic
+        let half_c = tb_const64(tape, TF_TY_F64, 0x3FE0_0000_0000_0000u64);
+        let d_c = tb_const64(tape, TF_TY_F64, tb_dyadic_f64_bits(fuzz_rng_u32(r)));
+        let hf = tb_row(tape, TF_OP_F64_MUL, phi_f64, half_c, TF_TY_F64);
+        brk_f64 = tb_row(tape, TF_OP_F64_ADD, hf, d_c, TF_TY_F64);
+        break_edge = tb_push(tape, TF_OP_EDGE, 0u32, 0u32, 0u32, 0u32);
+
+        let post_brk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+        tape[brk_br + 6u32] = post_brk;
+    }
+
+    // Update outer loop accumulators (F64 shrinks by 0.5 + small dyadic so it never grows)
+    let o_next_i32 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_I32), TF_TY_I32, 1u32, 3u32);
+    let o_next_u64 = tb_maybe_alias(tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 3u32);
+    let half_c2 = tb_const64(tape, TF_TY_F64, 0x3FE0_0000_0000_0000u64);
+    let d_c2 = tb_const64(tape, TF_TY_F64, tb_dyadic_f64_bits(fuzz_rng_u32(r)));
+    let hf2 = tb_row(tape, TF_OP_F64_MUL, phi_f64, half_c2, TF_TY_F64);
+    let o_next_f64 = tb_row(tape, TF_OP_F64_ADD, hf2, d_c2, TF_TY_F64);
+
+    let back_edge = tb_push(tape, TF_OP_EDGE, 0u32, hdr_blk, 0u32, 0u32);
+    let _ = tb_add_edge_move(tape, back_edge, phi_i, next_i);
+    let _ = tb_add_edge_move(tape, back_edge, phi_i32, o_next_i32);
+    let _ = tb_add_edge_move(tape, back_edge, phi_u64, o_next_u64);
+    let _ = tb_add_edge_move(tape, back_edge, phi_f64, o_next_f64);
+
+    pools_restore_lens(p, &snap_outer);
+
+    // Normal exit trampoline -> outer_exit merge block (merges normal exit & early break)
+    let norm_exit_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+    tape[o_br + 6u32] = norm_exit_blk;
+    let norm_edge = tb_push(tape, TF_OP_EDGE, 0u32, 0u32, 0u32, 0u32);
+
+    let exit_blk = tb_push(tape, TF_OP_BLOCK, 0u32, 0u32, 0u32, TF_TY_VOID);
+    tape[norm_edge + 2u32] = exit_blk;
+    if break_edge != 0u32 { tape[break_edge + 2u32] = exit_blk; }
+
+    let ex_i32 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, exit_blk, 0u32, TF_TY_I32);
+    let ex_u64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, exit_blk, 0u32, TF_TY_U64);
+    let ex_f64 = tb_push(tape, TF_OP_MUTABLE_PHI, 0u32, exit_blk, 0u32, TF_TY_F64);
+    let _ = tb_add_edge_move(tape, norm_edge, ex_i32, phi_i32);
+    let _ = tb_add_edge_move(tape, norm_edge, ex_u64, phi_u64);
+    let _ = tb_add_edge_move(tape, norm_edge, ex_f64, phi_f64);
+    if break_edge != 0u32 {
+        let _ = tb_add_edge_move(tape, break_edge, ex_i32, brk_i32);
+        let _ = tb_add_edge_move(tape, break_edge, ex_u64, brk_u64);
+        let _ = tb_add_edge_move(tape, break_edge, ex_f64, brk_f64);
+    }
+
+    // Fold ALL pre-loop anchor values after the loop so their live ranges span the entire nested loop!
+    let f1 = tb_row(tape, TF_OP_I32_XOR, ex_i32, anc_i32, TF_TY_I32);
+    let f2 = tb_row(tape, TF_OP_I64_ADD, ex_u64, anc_u64, TF_TY_U64);
+    let f3 = tb_row(tape, TF_OP_I64_XOR, f2, anc_u64_b, TF_TY_U64);
+    let f4 = tb_row(tape, TF_OP_I64_ADD, tb_row(tape, TF_OP_I64_EXTEND_I32_U, anc_u32, 0u32, TF_TY_U64), f3, TF_TY_U64);
+    let f5 = tb_row(tape, TF_OP_I64_XOR, f4, tb_row(tape, TF_OP_U32_FROM_U8, anc_i64, 0u32, TF_TY_U64), TF_TY_U64);
+    let f6 = tb_row(tape, TF_OP_F64_ADD, ex_f64, anc_f64, TF_TY_F64);
+
+    pools_push(p, TF_TY_I32, f1);
+    pools_push(p, TF_TY_U64, f5);
+    pools_push(p, TF_TY_F64, f6);
+}
+
+// High-register-pressure spill gauntlet: builds 14..18 live values, keeps ALL of them
+// live across a diamond branch AND an optional OP_CALL, then folds every one into U64.
+// `call_cfg = u32_pair(callee_id_or_max, live_count)` (callee_id == 0xFFFF_FFFF disables call).
+fn tb_emit_spill_gauntlet(
+    tape: Ref<Array<U32>>,
+    p: Ref<Array<U32>>,
+    r: Ref<Array<U64>>,
+    call_rows: Ref<Array<U32>>,
+    call_ids: Ref<Array<U32>>,
+    call_cfg: U64
+) -> Unit {
+    let callee_id = u32_low(call_cfg);
+    let callee_has_call = callee_id != 0xFFFF_FFFFu32;
+    let live_count = u32_high(call_cfg);
+    let live_u64: Array<U32> = [];
+    let live_i32: Array<U32> = [];
+    let live_f64: Array<U32> = [];
+
+    // Produce interleaved live values across GP (32/64) and FP (F64) register files
+    var i = 0u32;
+    while i < live_count {
+        let kind = i % 3u32;
+        if kind == 0u32 {
+            let a = pools_pick(p, r, TF_TY_U64);
+            let c = tb_const64(tape, TF_TY_U64, tb_rand_u64_bits(r));
+            let op = if (i & 1u32) == 0u32 { TF_OP_I64_ADD } else { TF_OP_I64_XOR };
+            let v = tb_row(tape, op, a, c, TF_TY_U64);
+            live_u64.push(v);
+            pools_push(p, TF_TY_U64, v);
+        } else if kind == 1u32 {
+            let a = pools_pick(p, r, TF_TY_I32);
+            let c = tb_const32(tape, TF_TY_I32, tb_rand_i32_bits(r));
+            let op = if (i & 1u32) == 0u32 { TF_OP_I32_SUB } else { TF_OP_I32_MUL };
+            let v = tb_row(tape, op, a, c, TF_TY_I32);
+            live_i32.push(v);
+            pools_push(p, TF_TY_I32, v);
+        } else {
+            let a = pools_pick(p, r, TF_TY_F64);
+            let p2 = tb_const64(tape, TF_TY_F64, tb_pow2_f64_bits(fuzz_rng_u32(r)));
+            let d = tb_const64(tape, TF_TY_F64, tb_dyadic_f64_bits(fuzz_rng_u32(r)));
+            let m = tb_row(tape, TF_OP_F64_MUL, a, p2, TF_TY_F64);
+            let v = tb_row(tape, TF_OP_F64_ADD, m, d, TF_TY_F64);
+            live_f64.push(v);
+            pools_push(p, TF_TY_F64, v);
+        }
+        i = i + 1u32;
+    }
+
+    // Execute a call + diamond while ALL `live_*` values remain live!
+    if callee_has_call {
+        let args: Array<U32> = [
+            pools_pick(p, r, TF_TY_I32),
+            pools_pick(p, r, TF_TY_U32),
+            pools_pick(p, r, TF_TY_I64),
+            pools_pick(p, r, TF_TY_U64),
+            pools_pick(p, r, TF_TY_F64),
+            pools_pick(p, r, TF_TY_BOOL)
+        ];
+        let cres = tb_emit_call(tape, call_rows, call_ids, callee_id, &args, TF_TY_U64);
+        pools_push(p, TF_TY_U64, cres);
+    }
+
+    tb_emit_diamond(tape, p, r, 4u32, false, false);
+
+    // Fold every single live value in randomized order
+    var acc = pools_pick(p, r, TF_TY_U64);
+    i = 0u32;
+    while i < live_u64.length {
+        acc = tb_row(tape, TF_OP_I64_XOR, acc, live_u64[i], TF_TY_U64);
+        acc = tb_row(tape, TF_OP_I64_ADD, acc, tb_const64(tape, TF_TY_U64, 0x9E37_79B9u64), TF_TY_U64);
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < live_i32.length {
+        let w = tb_row(tape, TF_OP_I64_EXTEND_I32_S, live_i32[i], 0u32, TF_TY_I64);
+        let u = tb_row(tape, TF_OP_U32_FROM_U8, w, 0u32, TF_TY_U64);
+        acc = tb_row(tape, TF_OP_I64_XOR, acc, u, TF_TY_U64);
+        i = i + 1u32;
+    }
+    i = 0u32;
+    while i < live_f64.length {
+        let fb = tb_f64_to_u64(tape, live_f64[i]);
+        acc = tb_row(tape, TF_OP_I64_ADD, acc, fb, TF_TY_U64);
+        i = i + 1u32;
+    }
+    pools_push(p, TF_TY_U64, acc);
+}
+
+// Fold the tail of all 6 type pools into a deterministic U64 digest.
+fn tb_fold_pools(tape: Ref<Array<U32>>, p: Ref<Array<U32>>, seed_salt: U64) -> U32 {
+    var h = tb_const64(tape, TF_TY_U64, seed_salt);
+    let types: Array<U32> = [TF_TY_I32, TF_TY_U32, TF_TY_I64, TF_TY_U64, TF_TY_F64, TF_TY_BOOL];
+    let caps: Array<U32> = [4u32, 4u32, 4u32, 4u32, 3u32, 3u32];
+    var ti = 0u32;
+    while ti < 6u32 {
+        let ty = types[ti];
+        let cnt = pools_count(p, ty);
+        let take = if cnt > caps[ti] { caps[ti] } else { cnt };
+        var k = 0u32;
+        while k < take {
+            h = tb_mix_typed(tape, h, pools_at(p, ty, cnt - 1u32 - k), ty);
+            k = k + 1u32;
+        }
+        ti = ti + 1u32;
+    }
+    h
+}
+
+// ============================================================================
+// Tape Serializer (`tape_ir <flags> <result_row>` + 7-word rows)
+// ============================================================================
+
+fn find_call_target_id(call_rows: Ref<Array<U32>>, call_ids: Ref<Array<U32>>, row: U32) -> U32 {
+    var i = 0u32;
+    while i < call_rows.length {
+        if call_rows[i] == row { return call_ids[i]; }
+        i = i + 1u32;
+    }
+    0u32
+}
+
+fn serialize_tape_body(
+    out: Ref<Array<U8>>,
+    tape: Ref<Array<U32>>,
+    call_rows: Ref<Array<U32>>,
+    call_ids: Ref<Array<U32>>,
+    result_row: U32
+) -> Unit {
+    emit_s(out, "    tape_ir 0 ");
+    emit_u32_raw(out, result_row);
+    emit_nl(out);
+    var r = TF_FIRST_ROW;
+    while r < tape.length {
+        let op = tape[r];
+        emit_s(out, "    ");
+        emit_u32_raw(out, op);
+        emit_s(out, " ");
+        if op == TF_OP_CALL {
+            let cid = find_call_target_id(call_rows, call_ids, r);
+            emit_s(out, "@tape_h");
+            emit_u32_raw(out, cid);
+        } else {
+            emit_u32_raw(out, tape[r + 1u32]);
+        }
+        var wi = 2u32;
+        while wi < TF_STRIDE {
+            emit_s(out, " ");
+            emit_u32_raw(out, tape[r + wi]);
+            wi = wi + 1u32;
+        }
+        emit_nl(out);
+        r = r + TF_STRIDE;
+    }
+}
+
+// ============================================================================
+// Function Generators (tape_h0, tape_h1, tape_h2, tape_entry, tape_trap)
+// ============================================================================
+
+fn gen_helper_fn(
+    out: Ref<Array<U8>>,
+    r: Ref<Array<U64>>,
+    id: U32,
+    complexity: U32,
+    can_call_prev: Bool
+) -> Unit {
+    // 6-param mixed-type signature: (I32, U32, I64, U64, F64, Bool) -> U64
+    emit_s(out, "fn tape_h");
+    emit_u32_raw(out, id);
+    emit_s(out, "(p0: I32, p1: U32, p2: I64, p3: U64, p4: F64, p5: Bool) -> U64 {\n");
+
+    let tape: Array<U32> = [];
+    let call_rows: Array<U32> = [];
+    let call_ids: Array<U32> = [];
+    tb_init(&tape);
+    let p_buf = pools_new();
+    let p = &p_buf;
+
+    // Parameters
+    let r0 = tb_row(&tape, TF_OP_PARAM, 0u32, 0u32, TF_TY_I32);
+    let r1 = tb_row(&tape, TF_OP_PARAM, 1u32, 0u32, TF_TY_U32);
+    let r2 = tb_row(&tape, TF_OP_PARAM, 2u32, 0u32, TF_TY_I64);
+    let r3 = tb_row(&tape, TF_OP_PARAM, 3u32, 0u32, TF_TY_U64);
+    let r4 = tb_row(&tape, TF_OP_PARAM, 4u32, 0u32, TF_TY_F64);
+    let r5 = tb_row(&tape, TF_OP_PARAM, 5u32, 0u32, TF_TY_BOOL);
+    pools_push(p, TF_TY_I32, r0);
+    pools_push(p, TF_TY_U32, r1);
+    pools_push(p, TF_TY_I64, r2);
+    pools_push(p, TF_TY_U64, r3);
+    pools_push(p, TF_TY_F64, r4);
+    pools_push(p, TF_TY_BOOL, r5);
+
+    // Seed each pool with an extra random constant
+    pools_push(p, TF_TY_I32, tb_const32(&tape, TF_TY_I32, tb_rand_i32_bits(r)));
+    pools_push(p, TF_TY_U32, tb_const32(&tape, TF_TY_U32, tb_rand_u32_bits(r)));
+    pools_push(p, TF_TY_I64, tb_const64(&tape, TF_TY_I64, tb_rand_u64_bits(r)));
+    pools_push(p, TF_TY_U64, tb_const64(&tape, TF_TY_U64, tb_rand_u64_bits(r)));
+    pools_push(p, TF_TY_F64, tb_const64(&tape, TF_TY_F64, tb_dyadic_f64_bits(fuzz_rng_u32(r))));
+    pools_push(p, TF_TY_BOOL, tb_const32(&tape, TF_TY_BOOL, fuzz_rng_range(r, 2u32)));
+
+    let dag_n = 8u32 + complexity * 4u32;
+    tb_emit_random_dag(&tape, p, r, dag_n, true);
+
+    // Mix of CFG shapes based on helper id & seed
+    if id == 0u32 {
+        tb_emit_diamond(&tape, p, r, 4u32 + complexity * 2u32, true, true);
+        let o_it = 2u32 + fuzz_rng_range(r, 3u32);
+        let i_it = if complexity >= 2u32 { 2u32 + fuzz_rng_range(r, 2u32) } else { 0u32 };
+        tb_emit_nested_loop(&tape, p, r, o_it, i_it, 4u32 + complexity);
+    } else if id == 1u32 {
+        let ways = 3u32 + fuzz_rng_range(r, 2u32); // 3-way or 4-way merge!
+        tb_emit_multi_merge(&tape, p, r, ways, 3u32 + complexity);
+        tb_emit_spill_gauntlet(
+            &tape, p, r, &call_rows, &call_ids,
+            u32_pair(if can_call_prev { 0u32 } else { 0xFFFF_FFFFu32 }, 10u32 + complexity * 3u32)
+        );
+    } else {
+        tb_emit_diamond(&tape, p, r, 4u32 + complexity, true, true);
+        let o_it = 2u32 + fuzz_rng_range(r, 3u32);
+        tb_emit_nested_loop(&tape, p, r, o_it, 2u32, 4u32);
+        if can_call_prev {
+            let target_id = fuzz_rng_range(r, id);
+            let args: Array<U32> = [
+                pools_pick(p, r, TF_TY_I32),
+                pools_pick(p, r, TF_TY_U32),
+                pools_pick(p, r, TF_TY_I64),
+                pools_pick(p, r, TF_TY_U64),
+                pools_pick(p, r, TF_TY_F64),
+                pools_pick(p, r, TF_TY_BOOL)
+            ];
+            let cres = tb_emit_call(&tape, &call_rows, &call_ids, target_id, &args, TF_TY_U64);
+            pools_push(p, TF_TY_U64, cres);
+        }
+    }
+
+    tb_emit_random_dag(&tape, p, r, 4u32 + complexity * 2u32, true);
+    let digest = tb_fold_pools(&tape, p, fuzz_rng_u64(r));
+    let final_val = tb_maybe_alias(&tape, r, digest, TF_TY_U64, 1u32, 2u32);
+
+    // Either fallthrough result or explicit OP_RETURN (exercises both termination paths!)
+    var res_row = final_val;
+    if fuzz_rng_bool(r) {
+        let _ = tb_row(&tape, TF_OP_RETURN, final_val, 0u32, TF_TY_VOID);
+        res_row = 0u32;
+    }
+
+    serialize_tape_body(out, &tape, &call_rows, &call_ids, res_row);
+    emit_s(out, "}\n\n");
+}
+
+fn gen_entry_fn(
+    out: Ref<Array<U8>>,
+    r: Ref<Array<U64>>,
+    complexity: U32,
+    num_helpers: U32
+) -> Unit {
+    emit_s(out, "fn tape_entry(s0: I32, s1: U32, s2: I64, s3: U64) -> U64 {\n");
+
+    let tape: Array<U32> = [];
+    let call_rows: Array<U32> = [];
+    let call_ids: Array<U32> = [];
+    tb_init(&tape);
+    let p_buf = pools_new();
+    let p = &p_buf;
+
+    // Parameters wrapped immediately in OP_BLACK_BOX directly on the SSA tape so
+    // nothing collapses to a compile-time constant across interprocedural passes.
+    let p0 = tb_row(&tape, TF_OP_PARAM, 0u32, 0u32, TF_TY_I32);
+    let p1 = tb_row(&tape, TF_OP_PARAM, 1u32, 0u32, TF_TY_U32);
+    let p2 = tb_row(&tape, TF_OP_PARAM, 2u32, 0u32, TF_TY_I64);
+    let p3 = tb_row(&tape, TF_OP_PARAM, 3u32, 0u32, TF_TY_U64);
+    let b0 = tb_row(&tape, TF_OP_BLACK_BOX, p0, 0u32, TF_TY_I32);
+    let b1 = tb_row(&tape, TF_OP_BLACK_BOX, p1, 0u32, TF_TY_U32);
+    let b2 = tb_row(&tape, TF_OP_BLACK_BOX, p2, 0u32, TF_TY_I64);
+    let b3 = tb_row(&tape, TF_OP_BLACK_BOX, p3, 0u32, TF_TY_U64);
+    let f0 = tb_row(&tape, TF_OP_BLACK_BOX, tb_const64(&tape, TF_TY_F64, tb_dyadic_f64_bits(fuzz_rng_u32(r))), 0u32, TF_TY_F64);
+    let f1 = tb_row(&tape, TF_OP_BLACK_BOX, tb_const64(&tape, TF_TY_F64, tb_dyadic_f64_bits(fuzz_rng_u32(r))), 0u32, TF_TY_F64);
+    let cond0 = tb_row(&tape, TF_OP_I32_NE, tb_row(&tape, TF_OP_I32_AND, b1, tb_const32(&tape, TF_TY_U32, 1u32), TF_TY_U32), tb_const32(&tape, TF_TY_U32, 0u32), TF_TY_BOOL);
+    let cond1 = tb_row(&tape, TF_OP_I64_LT_S, b2, tb_const64(&tape, TF_TY_I64, 0u64), TF_TY_BOOL);
+
+    pools_push(p, TF_TY_I32, b0);
+    pools_push(p, TF_TY_U32, b1);
+    pools_push(p, TF_TY_I64, b2);
+    pools_push(p, TF_TY_U64, b3);
+    pools_push(p, TF_TY_F64, f0);
+    pools_push(p, TF_TY_F64, f1);
+    pools_push(p, TF_TY_BOOL, cond0);
+    pools_push(p, TF_TY_BOOL, cond1);
+
+    // Initial randomized topological DAG
+    tb_emit_random_dag(&tape, p, r, 10u32 + complexity * 4u32, true);
+
+    // Call every generated direct-tape helper function
+    var h = 0u32;
+    while h < num_helpers {
+        let args: Array<U32> = [
+            tb_maybe_alias(&tape, r, pools_pick(p, r, TF_TY_I32), TF_TY_I32, 1u32, 3u32),
+            tb_maybe_alias(&tape, r, pools_pick(p, r, TF_TY_U32), TF_TY_U32, 1u32, 3u32),
+            tb_maybe_alias(&tape, r, pools_pick(p, r, TF_TY_I64), TF_TY_I64, 1u32, 3u32),
+            tb_maybe_alias(&tape, r, pools_pick(p, r, TF_TY_U64), TF_TY_U64, 1u32, 3u32),
+            tb_maybe_alias(&tape, r, pools_pick(p, r, TF_TY_F64), TF_TY_F64, 1u32, 3u32),
+            tb_maybe_alias(&tape, r, pools_pick(p, r, TF_TY_BOOL), TF_TY_BOOL, 1u32, 3u32)
+        ];
+        let cres = tb_emit_call(&tape, &call_rows, &call_ids, h, &args, TF_TY_U64);
+        pools_push(p, TF_TY_U64, cres);
+        h = h + 1u32;
+    }
+
+    // Exercise multi-predecessor merge + nested loop + high-pressure spill gauntlet in entry too
+    tb_emit_multi_merge(&tape, p, r, 3u32 + (fuzz_rng_u32(r) & 1u32), 4u32 + complexity);
+    tb_emit_nested_loop(&tape, p, r, 2u32 + fuzz_rng_range(r, 3u32), 2u32, 4u32 + complexity);
+    tb_emit_spill_gauntlet(
+        &tape, p, r, &call_rows, &call_ids,
+        u32_pair(fuzz_rng_range(r, num_helpers), 12u32 + complexity * 3u32)
+    );
+
+    let digest = tb_fold_pools(&tape, p, fuzz_rng_u64(r));
+    let final_val = tb_maybe_alias(&tape, r, digest, TF_TY_U64, 1u32, 2u32);
+    serialize_tape_body(out, &tape, &call_rows, &call_ids, final_val);
+    emit_s(out, "}\n\n");
+}
+
+// Direct SSA-tape trap trigger for `--allow-traps` seeds (seed % 10 == 9).
+fn gen_trap_fn(out: Ref<Array<U8>>, r: Ref<Array<U64>>) -> Unit {
+    emit_s(out, "fn tape_trap_trigger(x: U32) -> U32 {\n");
+    let tape: Array<U32> = [];
+    let call_rows: Array<U32> = [];
+    let call_ids: Array<U32> = [];
+    tb_init(&tape);
+    let px = tb_row(&tape, TF_OP_PARAM, 0u32, 0u32, TF_TY_U32);
+    let bx = tb_row(&tape, TF_OP_BLACK_BOX, px, 0u32, TF_TY_U32);
+    let pick = fuzz_rng_range(r, 3u32);
+    var res_row = bx;
+    if pick == 0u32 {
+        // Guarded div-by-zero (x & 0 == 0)
+        let z = tb_row(&tape, TF_OP_I32_AND, bx, tb_const32(&tape, TF_TY_U32, 0u32), TF_TY_U32);
+        let _ = tb_row(&tape, TF_OP_GUARD_ZERO, z, 0u32, TF_TY_VOID);
+        res_row = tb_row(&tape, TF_OP_I32_DIV_U, bx, z, TF_TY_U32);
+    } else if pick == 1u32 {
+        // Guarded signed div overflow (INT_MIN / -1)
+        let lo = tb_row(&tape, TF_OP_I32_OR, tb_row(&tape, TF_OP_I32_AND, bx, tb_const32(&tape, TF_TY_U32, 0u32), TF_TY_U32), tb_const32(&tape, TF_TY_U32, 0x8000_0000u32), TF_TY_U32);
+        let lhs = tb_row(&tape, TF_OP_U32_FROM_U8, lo, 0u32, TF_TY_I32);
+        let rhs = tb_const32(&tape, TF_TY_I32, 0xFFFF_FFFFu32);
+        let _ = tb_row(&tape, TF_OP_GUARD_DIV_OVERFLOW, lhs, rhs, TF_TY_VOID);
+        let q = tb_row(&tape, TF_OP_I32_DIV_S, lhs, rhs, TF_TY_I32);
+        res_row = tb_row(&tape, TF_OP_U32_FROM_U8, q, 0u32, TF_TY_U32);
+    } else {
+        // Explicit OP_GUARD_TRUE(false)
+        let is_nz = tb_row(&tape, TF_OP_I32_NE, tb_row(&tape, TF_OP_I32_AND, bx, tb_const32(&tape, TF_TY_U32, 0u32), TF_TY_U32), tb_const32(&tape, TF_TY_U32, 0u32), TF_TY_BOOL);
+        let _ = tb_row(&tape, TF_OP_GUARD_TRUE, is_nz, 0u32, TF_TY_VOID);
+    }
+    serialize_tape_body(out, &tape, &call_rows, &call_ids, res_row);
+    emit_s(out, "}\n\n");
+}
+
+// ============================================================================
+// Top-level Program Generator
+// ============================================================================
+
+pub fn tape_fuzz_generate(seed: U64, complexity: U32, allow_traps: Bool, out: Ref<Array<U8>>) -> Unit {
+    let r = fuzz_rng_new(seed ^ 0x7A9E_F022_C0DE_55A1u64);
+    let is_trap = allow_traps && (seed % 10u64 == 9u64);
+
+    emit_s(out, "// Generated by dewtapefuzz (seed=");
+    emit_u64_raw(out, seed);
+    emit_s(out, ", complexity=");
+    emit_u32_raw(out, complexity);
+    emit_s(out, ")\n");
+    emit_s(out, "extern \"rt\" {\n");
+    emit_s(out, "    fn rt_writer_init(w: Ref<Array<U64>>, kind: U32, handle: U32, cap: U32) -> U32 = \"ds_writer_init\"\n");
+    emit_s(out, "    fn rt_writer_write_hex_u64(w: Ref<Array<U64>>, value: U64, upper: Bool) -> I32 = \"ds_writer_write_hex_u64\"\n");
+    emit_s(out, "    fn rt_writer_write_byte(w: Ref<Array<U64>>, byte: U32) -> I32 = \"ds_writer_write_byte\"\n");
+    emit_s(out, "    fn rt_writer_flush(w: Ref<Array<U64>>) -> I32 = \"ds_writer_flush\"\n");
+    emit_s(out, "}\n\n");
+
+    let num_helpers = if complexity <= 1u32 { 2u32 } else { 3u32 };
+    var hi = 0u32;
+    while hi < num_helpers {
+        gen_helper_fn(out, &r, hi, complexity, hi > 0u32);
+        hi = hi + 1u32;
+    }
+    gen_entry_fn(out, &r, complexity, num_helpers);
+    if is_trap {
+        gen_trap_fn(out, &r);
+    }
+
+    let s0 = i32_from_u32_bits(tb_rand_i32_bits(&r));
+    let s1 = tb_rand_u32_bits(&r);
+    let s2 = i64_from_u64_bits(tb_rand_u64_bits(&r));
+    let s3 = tb_rand_u64_bits(&r);
+
+    emit_s(out, "pub fn main() -> U32 {\n");
+    emit_s(out, "    let h = tape_entry(");
+    emit_i32_lit(out, s0);
+    emit_s(out, ", ");
+    emit_u32_lit(out, s1);
+    emit_s(out, ", ");
+    emit_i64_lit(out, s2);
+    emit_s(out, ", ");
+    emit_u64_lit(out, s3);
+    emit_s(out, ");\n");
+    emit_s(out, "    let w: Array<U64> = [];\n");
+    emit_s(out, "    let _ = rt_writer_init(&w, 2u32, 1u32, 256u32);\n");
+    emit_s(out, "    let _ = rt_writer_write_hex_u64(&w, h, false);\n");
+    emit_s(out, "    let _ = rt_writer_write_byte(&w, 10u32);\n");
+    emit_s(out, "    let _ = rt_writer_flush(&w);\n");
+    if is_trap {
+        emit_s(out, "    let _ = tape_trap_trigger(u32_low(h));\n");
+    }
+    emit_s(out, "    u32_low(h) & 63u32\n");
+    emit_s(out, "}\n");
+}
